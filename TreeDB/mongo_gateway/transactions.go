@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/snissn/gomap/TreeDB/collections"
+	backenddb "github.com/snissn/gomap/TreeDB/db"
 	"github.com/snissn/gomap/TreeDB/mongo_gateway/wire"
 	"go.mongodb.org/mongo-driver/v2/bson"
 )
@@ -40,6 +41,7 @@ type mongoTxnOutcomeKind uint8
 const (
 	mongoTxnOutcomeCommitted mongoTxnOutcomeKind = 1
 	mongoTxnOutcomeAborted   mongoTxnOutcomeKind = 2
+	mongoTxnOutcomeAmbiguous mongoTxnOutcomeKind = 3
 )
 
 type mongoTxnOutcome struct {
@@ -81,7 +83,8 @@ type mongoTxnManager struct {
 	nextSeq        uint64
 	idleTimeout    time.Duration
 	onTxnClosed    func(mongoTxnKey)
-	onBeforeCommit func(mongoTxnKey) // optional test hook invoked while commit is in flight
+	onBeforeCommit func(mongoTxnKey)                                                  // optional test hook invoked while commit is in flight
+	onCommit       func(context.Context, mongoTxnKey, *collections.Transaction) error // optional test hook overriding tx.Commit
 }
 
 func newMongoTxnManager() *mongoTxnManager {
@@ -342,6 +345,12 @@ func mongoTransientTxnError(code int32, codeName, message string) (wire.Document
 	})
 }
 
+func mongoUnknownCommitResultError(code int32, codeName, message string) (wire.Document, error) {
+	return commandErrorWithFields(code, codeName, message, bson.D{
+		{Key: "errorLabels", Value: bson.A{"UnknownTransactionCommitResult"}},
+	})
+}
+
 func (s *Server) acquireTxnForCommand(ctx context.Context, hdr mongoTxnHeader) (*mongoActiveTxn, wire.Document, error) {
 	if s.Collections == nil {
 		doc, err := commandError(commandCodeBadValue, "BadValue", "Mongo gateway collection manager is not configured")
@@ -363,8 +372,12 @@ func (s *Server) acquireTxnForCommand(ctx context.Context, hdr mongoTxnHeader) (
 		if out, done := mgr.completed[hdr.key]; done {
 			mgr.mu.Unlock()
 			abortMongoTxnEntries(expired, mgr.onTxnClosed)
-			if out.kind == mongoTxnOutcomeCommitted {
+			switch out.kind {
+			case mongoTxnOutcomeCommitted:
 				doc, err := commandError(mongoTxnCodeTransactionCommitted, "TransactionCommitted", "transaction already committed for (lsid, txnNumber)")
+				return nil, doc, err
+			case mongoTxnOutcomeAmbiguous:
+				doc, err := mongoUnknownCommitResultError(mongoTxnCodeInternalError, "InternalError", "transaction commit outcome is ambiguous for (lsid, txnNumber)")
 				return nil, doc, err
 			}
 			doc, err := commandError(commandCodeBadValue, "BadValue", "transaction already aborted for (lsid, txnNumber)")
@@ -399,8 +412,12 @@ func (s *Server) acquireTxnForCommand(ctx context.Context, hdr mongoTxnHeader) (
 			mgr.mu.Unlock()
 			abortMongoTxnEntries(expired2, mgr.onTxnClosed)
 			_ = tx.Abort()
-			if out.kind == mongoTxnOutcomeCommitted {
+			switch out.kind {
+			case mongoTxnOutcomeCommitted:
 				doc, err := commandError(mongoTxnCodeTransactionCommitted, "TransactionCommitted", "transaction already committed for (lsid, txnNumber)")
+				return nil, doc, err
+			case mongoTxnOutcomeAmbiguous:
+				doc, err := mongoUnknownCommitResultError(mongoTxnCodeInternalError, "InternalError", "transaction commit outcome is ambiguous for (lsid, txnNumber)")
 				return nil, doc, err
 			}
 			doc, err := commandError(commandCodeBadValue, "BadValue", "transaction already aborted for (lsid, txnNumber)")
@@ -428,9 +445,18 @@ func (s *Server) acquireTxnForCommand(ctx context.Context, hdr mongoTxnHeader) (
 		out, done := mgr.completed[hdr.key]
 		mgr.mu.Unlock()
 		abortMongoTxnEntries(expired, mgr.onTxnClosed)
-		if done && out.kind == mongoTxnOutcomeCommitted {
-			doc, err := commandError(mongoTxnCodeTransactionCommitted, "TransactionCommitted", "transaction already committed")
-			return nil, doc, err
+		if done {
+			switch out.kind {
+			case mongoTxnOutcomeCommitted:
+				doc, err := commandError(mongoTxnCodeTransactionCommitted, "TransactionCommitted", "transaction already committed")
+				return nil, doc, err
+			case mongoTxnOutcomeAmbiguous:
+				if len(out.reply) > 0 {
+					return nil, append(wire.Document(nil), out.reply...), nil
+				}
+				doc, err := mongoUnknownCommitResultError(mongoTxnCodeInternalError, "InternalError", "transaction commit outcome is ambiguous")
+				return nil, doc, err
+			}
 		}
 		doc, err := mongoTransientTxnError(mongoTxnCodeNoSuchTransaction, "NoSuchTransaction", "no active transaction for (lsid, txnNumber)")
 		return nil, doc, err
@@ -445,8 +471,15 @@ func (s *Server) acquireTxnForCommand(ctx context.Context, hdr mongoTxnHeader) (
 			doc, err := commandError(mongoTxnCodeInternalError, "InternalError", ctx.Err().Error())
 			return nil, doc, err
 		}
-		if entry.commitKind == mongoTxnOutcomeCommitted {
+		switch entry.commitKind {
+		case mongoTxnOutcomeCommitted:
 			doc, err := commandError(mongoTxnCodeTransactionCommitted, "TransactionCommitted", "transaction already committed")
+			return nil, doc, err
+		case mongoTxnOutcomeAmbiguous:
+			if len(entry.commitReply) > 0 {
+				return nil, append(wire.Document(nil), entry.commitReply...), nil
+			}
+			doc, err := mongoUnknownCommitResultError(mongoTxnCodeInternalError, "InternalError", "transaction commit outcome is ambiguous")
 			return nil, doc, err
 		}
 		doc, err := mongoTransientTxnError(mongoTxnCodeNoSuchTransaction, "NoSuchTransaction", "no active transaction for (lsid, txnNumber)")
@@ -488,11 +521,19 @@ func (s *Server) commitTransactionResponse(ctx context.Context, command wire.Doc
 		out, done := mgr.completed[hdr.key]
 		mgr.mu.Unlock()
 		abortMongoTxnEntries(expired, mgr.onTxnClosed)
-		if done && out.kind == mongoTxnOutcomeCommitted {
-			if len(out.reply) > 0 {
-				return append(wire.Document(nil), out.reply...), nil
+		if done {
+			switch out.kind {
+			case mongoTxnOutcomeCommitted:
+				if len(out.reply) > 0 {
+					return append(wire.Document(nil), out.reply...), nil
+				}
+				return marshalDocument(bson.D{{Key: "ok", Value: 1.0}})
+			case mongoTxnOutcomeAmbiguous:
+				if len(out.reply) > 0 {
+					return append(wire.Document(nil), out.reply...), nil
+				}
+				return mongoUnknownCommitResultError(mongoTxnCodeInternalError, "InternalError", "transaction commit outcome is ambiguous")
 			}
-			return marshalDocument(bson.D{{Key: "ok", Value: 1.0}})
 		}
 		return mongoTransientTxnError(mongoTxnCodeNoSuchTransaction, "NoSuchTransaction", "no active transaction to commit")
 	}
@@ -516,6 +557,7 @@ func (s *Server) commitTransactionResponse(ctx context.Context, command wire.Doc
 	entry.committing = true
 	entry.commitDone = make(chan struct{})
 	beforeCommit := mgr.onBeforeCommit
+	onCommit := mgr.onCommit
 	mgr.mu.Unlock()
 	abortMongoTxnEntries(expired, mgr.onTxnClosed)
 
@@ -548,11 +590,30 @@ func (s *Server) commitTransactionResponse(ctx context.Context, command wire.Doc
 	if beforeCommit != nil {
 		beforeCommit(hdr.key)
 	}
-	commitErr := entry.tx.Commit(ctx)
+	var commitErr error
+	if onCommit != nil {
+		commitErr = onCommit(ctx, hdr.key, entry.tx)
+	} else {
+		commitErr = entry.tx.Commit(ctx)
+	}
 	entry.closed = true
 	entry.mu.Unlock()
 
 	if commitErr != nil {
+		if backenddb.CommitPublicationAccepted(commitErr) {
+			outcomeKind = mongoTxnOutcomeCommitted
+			if okDoc, okErr := marshalDocument(bson.D{{Key: "ok", Value: 1.0}}); okErr == nil {
+				storedReply = okDoc
+			}
+			reply, replyErr = mongoUnknownCommitResultError(mongoTxnCodeInternalError, "InternalError", commitErr.Error())
+			return reply, replyErr
+		}
+		if errors.Is(commitErr, collections.ErrCommitAmbiguous) {
+			outcomeKind = mongoTxnOutcomeAmbiguous
+			reply, replyErr = mongoUnknownCommitResultError(mongoTxnCodeInternalError, "InternalError", commitErr.Error())
+			storedReply = reply
+			return reply, replyErr
+		}
 		if errors.Is(commitErr, collections.ErrTxnConflict) {
 			reply, replyErr = mongoTransientTxnError(mongoTxnCodeWriteConflict, "WriteConflict", "WriteConflict error: this operation conflicted with another operation")
 			return reply, replyErr
@@ -565,11 +626,11 @@ func (s *Server) commitTransactionResponse(ctx context.Context, command wire.Doc
 		return reply, replyErr
 	}
 
+	outcomeKind = mongoTxnOutcomeCommitted
 	reply, replyErr = marshalDocument(bson.D{{Key: "ok", Value: 1.0}})
 	if replyErr != nil {
 		return nil, replyErr
 	}
-	outcomeKind = mongoTxnOutcomeCommitted
 	storedReply = reply
 	return reply, nil
 }
@@ -605,13 +666,20 @@ func (s *Server) abortTransactionResponse(ctx context.Context, command wire.Docu
 		mgr.mu.Unlock()
 		abortMongoTxnEntries(expired, mgr.onTxnClosed)
 		if done {
-			if out.kind == mongoTxnOutcomeAborted {
+			switch out.kind {
+			case mongoTxnOutcomeAborted:
 				if len(out.reply) > 0 {
 					return append(wire.Document(nil), out.reply...), nil
 				}
 				return marshalDocument(bson.D{{Key: "ok", Value: 1.0}})
+			case mongoTxnOutcomeAmbiguous:
+				if len(out.reply) > 0 {
+					return append(wire.Document(nil), out.reply...), nil
+				}
+				return mongoUnknownCommitResultError(mongoTxnCodeInternalError, "InternalError", "transaction commit outcome is ambiguous")
+			default:
+				return commandError(mongoTxnCodeTransactionCommitted, "TransactionCommitted", "cannot abort already committed transaction")
 			}
-			return commandError(mongoTxnCodeTransactionCommitted, "TransactionCommitted", "cannot abort already committed transaction")
 		}
 		return mongoTransientTxnError(mongoTxnCodeNoSuchTransaction, "NoSuchTransaction", "no active transaction to abort")
 	}
@@ -624,10 +692,17 @@ func (s *Server) abortTransactionResponse(ctx context.Context, command wire.Docu
 		case <-ctx.Done():
 			return commandError(mongoTxnCodeInternalError, "InternalError", ctx.Err().Error())
 		}
-		if entry.commitKind == mongoTxnOutcomeCommitted {
+		switch entry.commitKind {
+		case mongoTxnOutcomeCommitted:
 			return commandError(mongoTxnCodeTransactionCommitted, "TransactionCommitted", "cannot abort already committed transaction")
+		case mongoTxnOutcomeAmbiguous:
+			if len(entry.commitReply) > 0 {
+				return append(wire.Document(nil), entry.commitReply...), nil
+			}
+			return mongoUnknownCommitResultError(mongoTxnCodeInternalError, "InternalError", "transaction commit outcome is ambiguous")
+		default:
+			return marshalDocument(bson.D{{Key: "ok", Value: 1.0}})
 		}
-		return marshalDocument(bson.D{{Key: "ok", Value: 1.0}})
 	}
 	delete(mgr.active, hdr.key)
 	mgr.mu.Unlock()
@@ -1332,6 +1407,20 @@ func (s *Server) txnFindAndModifyResponse(tx *collections.Transaction, command w
 	if err != nil {
 		return commandError(commandCodeBadValue, "BadValue", err.Error())
 	}
+	var updateDoc wire.Document
+	if remove {
+		if !bson.Raw(command).Lookup("update").IsZero() {
+			return commandError(commandCodeBadValue, "BadValue", "Mongo gateway findAndModify cannot specify both remove and update")
+		}
+		if upsert || newImage {
+			return commandError(commandCodeBadValue, "BadValue", "Mongo gateway findAndModify remove cannot be combined with upsert or new")
+		}
+	} else {
+		updateDoc, err = requiredDocumentField(command, "update")
+		if err != nil {
+			return commandError(commandCodeFailedToParse, "FailedToParse", err.Error())
+		}
+	}
 
 	// Build filter plan from query.
 	filterCmd, err := marshalDocument(bson.D{{Key: "filter", Value: bson.Raw(query)}})
@@ -1393,10 +1482,6 @@ func (s *Server) txnFindAndModifyResponse(tx *collections.Transaction, command w
 		})
 	}
 
-	updateDoc, err := requiredDocumentField(command, "update")
-	if err != nil {
-		return commandError(commandCodeFailedToParse, "FailedToParse", err.Error())
-	}
 	if len(query) == 0 {
 		query, _ = marshalDocument(bson.D{})
 	}

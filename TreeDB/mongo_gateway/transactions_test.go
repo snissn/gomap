@@ -1,7 +1,9 @@
 package mongogateway
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"sync"
 	"testing"
@@ -1990,5 +1992,275 @@ func TestMongoTxn_NativeNoNetMutationsCommit(t *testing.T) {
 	}
 	if len(vals) != 0 {
 		t.Fatalf("expected k1 absent after commit, got %d docs", len(vals))
+	}
+}
+
+type testAcceptedCommitError struct {
+	err error
+}
+
+func (e *testAcceptedCommitError) Error() string {
+	return e.err.Error()
+}
+
+func (e *testAcceptedCommitError) Unwrap() error {
+	return e.err
+}
+
+func (e *testAcceptedCommitError) CommitPublicationAccepted() bool {
+	return true
+}
+
+func assertHasErrorLabel(t *testing.T, resp bson.Raw, wantLabel string) {
+	t.Helper()
+	arr, ok := resp.Lookup("errorLabels").ArrayOK()
+	if !ok {
+		t.Fatalf("missing errorLabels in response: %v", resp)
+	}
+	vals, err := arr.Values()
+	if err != nil {
+		t.Fatalf("errorLabels values: %v", err)
+	}
+	for _, v := range vals {
+		if s, ok := v.StringValueOK(); ok && s == wantLabel {
+			return
+		}
+	}
+	t.Fatalf("errorLabels does not contain %q: %v", wantLabel, resp)
+}
+
+func assertLacksErrorLabel(t *testing.T, resp bson.Raw, forbiddenLabel string) {
+	t.Helper()
+	arr, ok := resp.Lookup("errorLabels").ArrayOK()
+	if !ok {
+		return
+	}
+	vals, err := arr.Values()
+	if err != nil {
+		t.Fatalf("errorLabels values: %v", err)
+	}
+	for _, v := range vals {
+		if s, ok := v.StringValueOK(); ok && s == forbiddenLabel {
+			t.Fatalf("errorLabels unexpectedly contains %q: %v", forbiddenLabel, resp)
+		}
+	}
+}
+
+func TestMongoTxn_CommitOutcomePreservedAfterAcceptedAndAmbiguousErrors(t *testing.T) {
+	t.Run("CommitPublicationAccepted", func(t *testing.T) {
+		server := newMongoCompatibilityMatrixServer(t)
+		assertOK(t, serveCommand(t, server, 1, bson.D{
+			{Key: "insert", Value: "items"},
+			{Key: "documents", Value: bson.A{bson.D{{Key: "_id", Value: "seed"}, {Key: "v", Value: int64(1)}}}},
+			{Key: "$db", Value: "app"},
+		}))
+
+		lsid := makeTestLSID(0x61)
+		txnNum := int64(1)
+
+		assertOK(t, serveCommand(t, server, 2, bson.D{
+			{Key: "insert", Value: "items"},
+			{Key: "documents", Value: bson.A{bson.D{{Key: "_id", Value: "k1"}, {Key: "v", Value: int64(42)}}}},
+			{Key: "lsid", Value: lsid},
+			{Key: "txnNumber", Value: txnNum},
+			{Key: "startTransaction", Value: true},
+			{Key: "autocommit", Value: false},
+			{Key: "$db", Value: "app"},
+		}))
+
+		server.txnManagerForServer().onCommit = func(ctx context.Context, _ mongoTxnKey, tx *collections.Transaction) error {
+			if err := tx.Commit(ctx); err != nil {
+				return err
+			}
+			return &testAcceptedCommitError{err: errors.New("post-publish finalize error")}
+		}
+
+		firstCommit := serveCommand(t, server, 3, bson.D{
+			{Key: "commitTransaction", Value: int32(1)},
+			{Key: "lsid", Value: lsid},
+			{Key: "txnNumber", Value: txnNum},
+			{Key: "autocommit", Value: false},
+			{Key: "$db", Value: "admin"},
+		})
+		assertLacksErrorLabel(t, firstCommit, "TransientTransactionError")
+		if code, ok := firstCommit.Lookup("code").Int32OK(); ok && code == mongoTxnCodeNoSuchTransaction {
+			t.Fatalf("initial commit must not return NoSuchTransaction: %v", firstCommit)
+		}
+
+		// Retrying commitTransaction MUST return ok: 1 (committed), NEVER NoSuchTransaction + TransientTransactionError.
+		retryCommit := serveCommand(t, server, 4, bson.D{
+			{Key: "commitTransaction", Value: int32(1)},
+			{Key: "lsid", Value: lsid},
+			{Key: "txnNumber", Value: txnNum},
+			{Key: "autocommit", Value: false},
+			{Key: "$db", Value: "admin"},
+		})
+		assertOK(t, retryCommit)
+		assertLacksErrorLabel(t, retryCommit, "TransientTransactionError")
+
+		// Subsequent abortTransaction must report TransactionCommitted.
+		abortAfter := serveCommand(t, server, 5, bson.D{
+			{Key: "abortTransaction", Value: int32(1)},
+			{Key: "lsid", Value: lsid},
+			{Key: "txnNumber", Value: txnNum},
+			{Key: "autocommit", Value: false},
+			{Key: "$db", Value: "admin"},
+		})
+		assertCommandErrorCode(t, abortAfter, mongoTxnCodeTransactionCommitted, "TransactionCommitted")
+	})
+
+	t.Run("ErrCommitAmbiguous", func(t *testing.T) {
+		server := newMongoCompatibilityMatrixServer(t)
+		assertOK(t, serveCommand(t, server, 1, bson.D{
+			{Key: "insert", Value: "items"},
+			{Key: "documents", Value: bson.A{bson.D{{Key: "_id", Value: "seed"}, {Key: "v", Value: int64(1)}}}},
+			{Key: "$db", Value: "app"},
+		}))
+
+		lsid := makeTestLSID(0x62)
+		txnNum := int64(1)
+
+		assertOK(t, serveCommand(t, server, 2, bson.D{
+			{Key: "insert", Value: "items"},
+			{Key: "documents", Value: bson.A{bson.D{{Key: "_id", Value: "k2"}, {Key: "v", Value: int64(99)}}}},
+			{Key: "lsid", Value: lsid},
+			{Key: "txnNumber", Value: txnNum},
+			{Key: "startTransaction", Value: true},
+			{Key: "autocommit", Value: false},
+			{Key: "$db", Value: "app"},
+		}))
+
+		server.txnManagerForServer().onCommit = func(_ context.Context, _ mongoTxnKey, tx *collections.Transaction) error {
+			_ = tx.Abort()
+			return fmt.Errorf("injected ambiguous commit: %w", collections.ErrCommitAmbiguous)
+		}
+
+		firstCommit := serveCommand(t, server, 3, bson.D{
+			{Key: "commitTransaction", Value: int32(1)},
+			{Key: "lsid", Value: lsid},
+			{Key: "txnNumber", Value: txnNum},
+			{Key: "autocommit", Value: false},
+			{Key: "$db", Value: "admin"},
+		})
+		assertCommandErrorCode(t, firstCommit, mongoTxnCodeInternalError, "InternalError")
+		assertHasErrorLabel(t, firstCommit, "UnknownTransactionCommitResult")
+		assertLacksErrorLabel(t, firstCommit, "TransientTransactionError")
+
+		// Retrying commitTransaction MUST return UnknownTransactionCommitResult, NEVER NoSuchTransaction or TransientTransactionError.
+		retryCommit := serveCommand(t, server, 4, bson.D{
+			{Key: "commitTransaction", Value: int32(1)},
+			{Key: "lsid", Value: lsid},
+			{Key: "txnNumber", Value: txnNum},
+			{Key: "autocommit", Value: false},
+			{Key: "$db", Value: "admin"},
+		})
+		assertCommandErrorCode(t, retryCommit, mongoTxnCodeInternalError, "InternalError")
+		assertHasErrorLabel(t, retryCommit, "UnknownTransactionCommitResult")
+		assertLacksErrorLabel(t, retryCommit, "TransientTransactionError")
+
+		// Subsequent abortTransaction must NOT claim ok: 1.
+		abortAfter := serveCommand(t, server, 5, bson.D{
+			{Key: "abortTransaction", Value: int32(1)},
+			{Key: "lsid", Value: lsid},
+			{Key: "txnNumber", Value: txnNum},
+			{Key: "autocommit", Value: false},
+			{Key: "$db", Value: "admin"},
+		})
+		assertCommandErrorCode(t, abortAfter, mongoTxnCodeInternalError, "InternalError")
+		assertHasErrorLabel(t, abortAfter, "UnknownTransactionCommitResult")
+	})
+}
+
+func TestMongoTxn_FindAndModifyRejectsConflictingRemoveOptions(t *testing.T) {
+	server := newMongoCompatibilityMatrixServer(t)
+
+	assertOK(t, serveCommand(t, server, 1, bson.D{
+		{Key: "insert", Value: "items"},
+		{Key: "documents", Value: bson.A{
+			bson.D{{Key: "_id", Value: "doc1"}, {Key: "v", Value: int64(10)}},
+		}},
+		{Key: "$db", Value: "app"},
+	}))
+
+	lsid := makeTestLSID(0x63)
+
+	cases := []struct {
+		name     string
+		extra    bson.D
+		wantCode int32
+		wantName string
+	}{
+		{
+			name: "remove_and_update",
+			extra: bson.D{
+				{Key: "remove", Value: true},
+				{Key: "update", Value: bson.D{{Key: "$set", Value: bson.D{{Key: "v", Value: int64(20)}}}}},
+			},
+			wantCode: commandCodeBadValue,
+			wantName: "BadValue",
+		},
+		{
+			name: "remove_and_upsert",
+			extra: bson.D{
+				{Key: "remove", Value: true},
+				{Key: "upsert", Value: true},
+			},
+			wantCode: commandCodeBadValue,
+			wantName: "BadValue",
+		},
+		{
+			name: "remove_and_new",
+			extra: bson.D{
+				{Key: "remove", Value: true},
+				{Key: "new", Value: true},
+			},
+			wantCode: commandCodeBadValue,
+			wantName: "BadValue",
+		},
+		{
+			name:     "neither_remove_nor_update",
+			extra:    nil,
+			wantCode: commandCodeFailedToParse,
+			wantName: "FailedToParse",
+		},
+	}
+
+	reqID := int32(2)
+	for i, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cmd := bson.D{
+				{Key: "findAndModify", Value: "items"},
+				{Key: "query", Value: bson.D{{Key: "_id", Value: "doc1"}}},
+			}
+			cmd = append(cmd, tc.extra...)
+			cmd = append(cmd,
+				bson.E{Key: "lsid", Value: lsid},
+				bson.E{Key: "txnNumber", Value: int64(i + 1)},
+				bson.E{Key: "startTransaction", Value: true},
+				bson.E{Key: "autocommit", Value: false},
+				bson.E{Key: "$db", Value: "app"},
+			)
+			resp := serveCommand(t, server, reqID, cmd)
+			reqID++
+			assertCommandErrorCode(t, resp, tc.wantCode, tc.wantName)
+		})
+	}
+
+	findResp := serveCommand(t, server, reqID, bson.D{
+		{Key: "find", Value: "items"},
+		{Key: "filter", Value: bson.D{{Key: "_id", Value: "doc1"}}},
+		{Key: "$db", Value: "app"},
+	})
+	assertOK(t, findResp)
+	arr, ok := findResp.Lookup("cursor", "firstBatch").ArrayOK()
+	if !ok {
+		t.Fatalf("missing cursor.firstBatch: %v", findResp)
+	}
+	vals, err := arr.Values()
+	if err != nil {
+		t.Fatalf("firstBatch values: %v", err)
+	}
+	if len(vals) != 1 {
+		t.Fatalf("expected doc1 to survive rejected findAndModify calls, got %d docs", len(vals))
 	}
 }
