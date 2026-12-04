@@ -885,7 +885,7 @@ func projectResolvedPrimaryDocs(
 		rowVals := make([]ProjectedScalar, len(outSlots))
 		for i, slotIdx := range outSlots {
 			sv := slots[slotIdx]
-			if sv.Kind == ProjectedScalarString && len(sv.Bytes) > 0 {
+			if (sv.Kind == ProjectedScalarString || sv.Kind == ProjectedScalarBytes) && len(sv.Bytes) > 0 {
 				sv.Bytes = bytes.Clone(sv.Bytes)
 			}
 			rowVals[i] = sv
@@ -897,7 +897,7 @@ func projectResolvedPrimaryDocs(
 			k := make([]ProjectedScalar, numOrderFields)
 			for i := 0; i < numOrderFields; i++ {
 				sv := orderSlots[i]
-				if sv.Kind == ProjectedScalarString && len(sv.Bytes) > 0 {
+				if (sv.Kind == ProjectedScalarString || sv.Kind == ProjectedScalarBytes) && len(sv.Bytes) > 0 {
 					sv.Bytes = bytes.Clone(sv.Bytes)
 				}
 				k[i] = sv

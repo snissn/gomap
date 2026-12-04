@@ -5226,15 +5226,28 @@ are persistent compression metadata and may be reclaimed only by
 
 Collections configured with `DocumentFormat="template-v1"` store primary-root
 documents as compact `TD1D` records referencing collection-local numeric
-template IDs in `<collection>/templates`. Objects with 4 or more fields use
-slotted encoding: root `TD1D` documents carry a leading `0x00` sentinel byte
-immediately after `"TD1D"` followed by `uvarint(root_id)`, `uvarint(meta)`,
-a `(field_count-1)` little-endian `uint16`/`uint32` offset table, and
-concatenated field values; nested objects with 4 or more fields use value kind
-`12` (`templateV1KindSlottedObject`) with the same `meta` + offset-table layout.
+template IDs in `<collection>/templates`. Objects with 4 or more fields (and
+all root documents in collections declaring `options.row_schema` with 1 or more
+columns) use slotted encoding: root `TD1D` documents carry a leading `0x00`
+sentinel byte immediately after `"TD1D"` followed by `uvarint(root_id)`,
+`uvarint(meta)`, a `(field_count-1)` little-endian `uint16`/`uint32` offset
+table, and concatenated field values; nested objects with 4 or more fields use
+value kind `8` (`templateV1KindSlottedObject`) with the same `meta` +
+offset-table layout.
+
+In addition to JSON-compatible value kinds `0..8`, `TD1D` supports three
+backward-compatible native binary scalar kinds:
+
+- `9` (`templateV1KindInt64`): 8-byte little-endian `int64` (exact 64-bit
+  integer precision without `float64` truncation or ASCII parse/format).
+- `10` (`templateV1KindUint64`): 8-byte little-endian `uint64`.
+- `11` (`templateV1KindBytes`): `uvarint(len)` followed by raw binary bytes
+  (stored verbatim with zero base64 expansion; JSON materialization encodes
+  as a standard base64 JSON string only when JSON text is requested).
+
 See [collections-document-formats.md](collections-document-formats.md) for the
 complete wire and storage specification, including arbitrary non-NUL UTF-8 field
-names and backward compatibility with unslotted `TD1D` and `kind = 9` objects.
+names and backward compatibility with unslotted `TD1D` and `kind = 5` objects.
 
 ### Collection Engine Preset, Primary Layout, and Projected Column Sidecar Metadata
 
@@ -5265,11 +5278,21 @@ Collection metadata under `options` supports an explicit `engine` field
 - Any other value (including `"kv"`): rejected fail-closed during metadata
   normalization before catalog or command-WAL mutation.
 
+Collection metadata under `options` also supports an optional `row_schema`
+field (`CollectionOptions.RowSchema`, JSON key `"row_schema"`, omitted when
+nil) declaring an immutable ordered list of strict typed columns (`int64`,
+`uint64`, `float64`, `bool`, `string`, `bytes`, `json`, `float32_vector`, each
+with `nullable` and optional single `primary_key` flags). `options.row_schema`
+is permitted only on `EngineRow` and `EngineHybrid` collections using
+`DocumentFormat="template-v1"`, and is rejected fail-closed on `EngineDocument`,
+`EngineColumn`, `EngineVector`, `EngineDefault`, or non-`template-v1` document
+formats.
+
 Over `nativewire`, collection metadata carrying non-empty `options.engine`,
-non-empty `options.primary_layout`, or non-nil `options.column_sidecars` is
-encoded using collection metadata wire version `7` (canonical command-WAL
-catalog payload), while legacy metadata without v7 fields retains existing
-`v5`/`v6` wire encoding.
+non-empty `options.primary_layout`, non-nil `options.row_schema`, or non-nil
+`options.column_sidecars` is encoded using collection metadata wire version `7`
+(canonical command-WAL catalog payload), while legacy metadata without v7
+fields retains existing `v5`/`v6` wire encoding.
 
 `StorageLayoutSummary` exposes the effective `engine` (`StorageLayoutSummary.Engine`)
 alongside `primary_layout`, `document_format`, `has_column_sidecars`, column

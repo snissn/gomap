@@ -69,6 +69,9 @@ type collectionOptions struct {
 	typedProjection          *trustedFloat32Projection
 	allowArrayValuesInIndex  bool
 	documentFormat           DocumentFormat
+	rowSchema                *RowSchema
+	compiledRowSchema        *compiledRowSchema
+	trustedRowSchema         bool
 	trustedBSONDocuments     bool
 	templateResolver         templateV1Resolver
 	learnTemplateIDs         bool

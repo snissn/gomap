@@ -1195,3 +1195,54 @@ func TestCollectionMetaEngineV7RoundTrip(t *testing.T) {
 		}
 	}
 }
+
+func TestCollectionMetaV7RowSchemaRoundTrip(t *testing.T) {
+	schema := &collections.RowSchema{
+		Columns: []collections.RowColumnDef{
+			{Name: "id", Type: collections.RowColInt64, PrimaryKey: true},
+			{Name: "u64", Type: collections.RowColUint64},
+			{Name: "payload", Type: collections.RowColBytes, Nullable: true},
+			{Name: "meta", Type: collections.RowColJSON, Nullable: true},
+		},
+	}
+	opts, err := collections.NewRowCollectionOptionsWithSchema(collections.DocumentFormatTemplateV1, schema)
+	if err != nil {
+		t.Fatalf("NewRowCollectionOptionsWithSchema: %v", err)
+	}
+	meta := collections.CollectionMeta{
+		Name:    "strict_rows",
+		Options: opts,
+		Indexes: []collections.IndexDefinition{
+			{Name: "idx_u64", Field: "u64", ValueType: collections.IndexValueInt64},
+		},
+	}
+	if !collectionMetaNeedsV7(meta) {
+		t.Fatal("expected collectionMetaNeedsV7=true for RowSchema")
+	}
+	encoded, err := encodeCollectionMeta(meta)
+	if err != nil {
+		t.Fatalf("encodeCollectionMeta: %v", err)
+	}
+	ver, _, err := readUvarint(encoded)
+	if err != nil || ver != 7 {
+		t.Fatalf("wire version = %d (err=%v), want 7", ver, err)
+	}
+	decoded, err := decodeCollectionMeta(encoded)
+	if err != nil {
+		t.Fatalf("decodeCollectionMeta: %v", err)
+	}
+	wantNorm, err := collections.NormalizeCollectionMetaV1(meta)
+	if err != nil {
+		t.Fatalf("NormalizeCollectionMetaV1(want): %v", err)
+	}
+	gotNorm, err := collections.NormalizeCollectionMetaV1(decoded)
+	if err != nil {
+		t.Fatalf("NormalizeCollectionMetaV1(got): %v", err)
+	}
+	if !reflect.DeepEqual(gotNorm, wantNorm) {
+		t.Fatalf("RowSchema v7 round-trip mismatch:\ngot:  %+v\nwant: %+v", gotNorm, wantNorm)
+	}
+	if gotNorm.Options.RowSchema == nil || !reflect.DeepEqual(gotNorm.Options.RowSchema, schema) {
+		t.Fatalf("decoded RowSchema = %+v, want %+v", gotNorm.Options.RowSchema, schema)
+	}
+}

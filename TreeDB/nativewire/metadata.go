@@ -56,6 +56,7 @@ func collectionMetaNeedsV7(meta collections.CollectionMeta) bool {
 	if len(meta.TextIndexes) != 0 ||
 		meta.Options.Engine != "" ||
 		meta.Options.PrimaryLayout != "" ||
+		meta.Options.RowSchema != nil ||
 		meta.Options.ColumnSidecars != nil {
 		return true
 	}

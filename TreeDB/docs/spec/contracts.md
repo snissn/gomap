@@ -1120,6 +1120,33 @@ effective engine with deterministic precedence:
 4. `len(meta.VectorIndexes) > 0`: `EngineVector`.
 5. Otherwise: `EngineDocument`.
 
+`CollectionOptions.RowSchema` (`options.row_schema`) optionally declares an
+immutable strict column schema on `EngineRow` and `EngineHybrid` collections
+backed by `DocumentFormatTemplateV1`. Schema creation fails closed on empty
+columns, duplicate/empty/dotted/NUL column names, unsupported `RowColumnType`
+values, multiple primary keys, nullable primary keys, or incompatible engines
+(`EngineDocument`, `EngineColumn`, `EngineVector`, `EngineDefault`).
+`CreateCollection` compares `RowSchema` as part of schema equality so schema
+mismatches fail closed.
+
+Typed row APIs on `*Collection` (`InsertRowBatch`, `GetRow`, `PatchRow`) operate
+directly on native slotted `TD1D` binary records (including 8-byte little-endian
+`int64`/`uint64` and raw `bytes` kinds `9..11`) without JSON parsing, map
+allocation, or base64 expansion:
+
+- `InsertRowBatch(ids, rows)` validates all rows fail-closed before publishing
+  through the standard collection index, sidecar, and Command-WAL path.
+- `GetRow(id, dst)` decodes stored `TD1D` rows directly into caller-owned
+  `[]RowValue`, returning `(dst[:0], false, nil)` when absent and copying byte
+  slices so callers own the result safely after `GetRow` returns.
+- `PatchRow(id, patches)` validates patched column names, types, and nullability
+  fail-closed and delegates to slotted `TD1D` byte-splice patching
+  (`UpdateTemplateV1Patch`), preserving secondary/unique index enforcement and
+  Command-WAL durability.
+- Generic `InsertBatch`, `UpdateTemplateV1Patch`, and `MutateDocument` writes on
+  a `RowSchema` collection enforce the declared column names, nullability, and
+  types fail-closed.
+
 `CollectionOptions.PrimaryLayout` declares whether a collection stores full
 primary documents in its primary B+Tree (`PrimaryLayoutRow = "row"`, the
 default when unspecified) or stores declared columns primarily in shredded

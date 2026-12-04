@@ -1,0 +1,1465 @@
+package collections
+
+import (
+	"bytes"
+	"encoding/base64"
+	"encoding/binary"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"math"
+	"slices"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+)
+
+// RowColumnType declares the strict column type of a RowSchema column.
+type RowColumnType string
+
+const (
+	RowColInt64         RowColumnType = "int64"
+	RowColUint64        RowColumnType = "uint64"
+	RowColFloat64       RowColumnType = "float64"
+	RowColBool          RowColumnType = "bool"
+	RowColString        RowColumnType = "string"
+	RowColBytes         RowColumnType = "bytes"
+	RowColJSON          RowColumnType = "json"
+	RowColFloat32Vector RowColumnType = "float32_vector"
+)
+
+// RowColumnDef defines one column in a strict RowSchema.
+type RowColumnDef struct {
+	Name       string        `json:"name"`
+	Type       RowColumnType `json:"type"`
+	Nullable   bool          `json:"nullable,omitempty"`
+	PrimaryKey bool          `json:"primary_key,omitempty"`
+}
+
+// RowSchema defines an immutable, strict column schema for EngineRow and
+// EngineHybrid collections backed by native binary TD1D storage.
+type RowSchema struct {
+	Columns []RowColumnDef `json:"columns"`
+}
+
+// RowValue is a value-typed, zero-boxing typed cell value for RowSchema APIs.
+// For RowColJSON columns, Bytes holds raw UTF-8 JSON bytes (or String when
+// Bytes is nil and String is non-empty).
+type RowValue struct {
+	IsNull        bool
+	Int64         int64
+	Uint64        uint64
+	Float64       float64
+	Bool          bool
+	String        string
+	Bytes         []byte
+	Float32Vector []float32
+}
+
+// RowNull returns a NULL RowValue.
+func RowNull() RowValue { return RowValue{IsNull: true} }
+
+// RowInt64 returns an int64 RowValue.
+func RowInt64(v int64) RowValue { return RowValue{Int64: v} }
+
+// RowUint64 returns a uint64 RowValue.
+func RowUint64(v uint64) RowValue { return RowValue{Uint64: v} }
+
+// RowFloat64 returns a float64 RowValue.
+func RowFloat64(v float64) RowValue { return RowValue{Float64: v} }
+
+// RowBool returns a bool RowValue.
+func RowBool(v bool) RowValue { return RowValue{Bool: v} }
+
+// RowString returns a string RowValue.
+func RowString(v string) RowValue { return RowValue{String: v} }
+
+// RowBytes returns a raw binary []byte RowValue.
+func RowBytes(v []byte) RowValue { return RowValue{Bytes: v} }
+
+// RowJSON returns a raw JSON []byte RowValue.
+func RowJSON(v []byte) RowValue { return RowValue{Bytes: v} }
+
+// RowFloat32Vector returns a float32 vector RowValue.
+func RowFloat32Vector(v []float32) RowValue { return RowValue{Float32Vector: v} }
+
+// RowFieldPatch describes one typed column update for Collection.PatchRow.
+type RowFieldPatch struct {
+	Column string
+	Value  RowValue
+}
+
+// InsertBatchStats reports summary metrics for a typed InsertRowBatch call.
+type InsertBatchStats struct {
+	Rows           int
+	StoredBytes    int64
+	TemplateReused bool
+}
+
+// ValidateRowSchema validates schema fail-closed.
+func ValidateRowSchema(schema *RowSchema) error {
+	if schema == nil {
+		return nil
+	}
+	if len(schema.Columns) == 0 {
+		return errors.New("collections: row_schema requires at least one column")
+	}
+	seen := make(map[string]struct{}, len(schema.Columns))
+	pkCount := 0
+	for i, col := range schema.Columns {
+		if col.Name == "" {
+			return fmt.Errorf("collections: row_schema column[%d] name cannot be empty", i)
+		}
+		if strings.IndexByte(col.Name, '.') >= 0 {
+			return fmt.Errorf("collections: row_schema column %q cannot contain '.'", col.Name)
+		}
+		if strings.IndexByte(col.Name, 0) >= 0 {
+			return fmt.Errorf("collections: row_schema column %q cannot contain NUL byte", col.Name)
+		}
+		if err := validateTemplateV1FieldName(col.Name); err != nil {
+			return fmt.Errorf("collections: row_schema column %q: %w", col.Name, err)
+		}
+		if _, dup := seen[col.Name]; dup {
+			return fmt.Errorf("collections: row_schema duplicate column name %q", col.Name)
+		}
+		seen[col.Name] = struct{}{}
+		switch col.Type {
+		case RowColInt64, RowColUint64, RowColFloat64, RowColBool, RowColString, RowColBytes, RowColJSON, RowColFloat32Vector:
+		default:
+			return fmt.Errorf("collections: row_schema column %q has unsupported type %q", col.Name, col.Type)
+		}
+		if col.PrimaryKey {
+			pkCount++
+			if pkCount > 1 {
+				return fmt.Errorf("collections: row_schema allows at most one primary_key column (second: %q)", col.Name)
+			}
+			if col.Nullable {
+				return fmt.Errorf("collections: row_schema primary_key column %q cannot be nullable", col.Name)
+			}
+		}
+	}
+	return nil
+}
+
+func copyRowSchema(s *RowSchema) *RowSchema {
+	if s == nil {
+		return nil
+	}
+	return &RowSchema{
+		Columns: slices.Clone(s.Columns),
+	}
+}
+
+func rowSchemaEqual(a, b *RowSchema) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	if len(a.Columns) != len(b.Columns) {
+		return false
+	}
+	for i := range a.Columns {
+		if a.Columns[i] != b.Columns[i] {
+			return false
+		}
+	}
+	return true
+}
+
+type compiledRowSchema struct {
+	schema         RowSchema
+	sortedFields   []string
+	sortedToCol    []int
+	colToSorted    []int
+	colByName      map[string]int
+	hasJSONColumn  bool
+	templateRecord templateV1Record
+	templateHash   [32]byte
+}
+
+func compileRowSchema(schema *RowSchema) (*compiledRowSchema, error) {
+	if schema == nil {
+		return nil, errors.New("collections: collection has no row_schema configured")
+	}
+	if err := ValidateRowSchema(schema); err != nil {
+		return nil, err
+	}
+	n := len(schema.Columns)
+	cols := slices.Clone(schema.Columns)
+	colByName := make(map[string]int, n)
+	sortedIdx := make([]int, n)
+	hasJSON := false
+	for i, col := range cols {
+		colByName[col.Name] = i
+		sortedIdx[i] = i
+		if col.Type == RowColJSON {
+			hasJSON = true
+		}
+	}
+	sort.Slice(sortedIdx, func(i, j int) bool {
+		return cols[sortedIdx[i]].Name < cols[sortedIdx[j]].Name
+	})
+	sortedFields := make([]string, n)
+	colToSorted := make([]int, n)
+	for slotIdx, colIdx := range sortedIdx {
+		sortedFields[slotIdx] = cols[colIdx].Name
+		colToSorted[colIdx] = slotIdx
+	}
+	rec, err := buildTemplateV1Record(sortedFields)
+	if err != nil {
+		return nil, err
+	}
+	return &compiledRowSchema{
+		schema:         RowSchema{Columns: cols},
+		sortedFields:   sortedFields,
+		sortedToCol:    sortedIdx,
+		colToSorted:    colToSorted,
+		colByName:      colByName,
+		hasJSONColumn:  hasJSON,
+		templateRecord: rec,
+		templateHash:   rec.hash,
+	}, nil
+}
+
+func (c *Collection) compiledRowSchema() (*compiledRowSchema, error) {
+	if c == nil {
+		return nil, errCollectionNil
+	}
+	if compiled := c.rowSchemaCompiled.Load(); compiled != nil {
+		return compiled, nil
+	}
+	meta := c.currentMeta()
+	if meta.Options.RowSchema == nil {
+		return nil, errors.New("collections: collection does not declare a row_schema")
+	}
+	compiled, err := compileRowSchema(meta.Options.RowSchema)
+	if err != nil {
+		return nil, err
+	}
+	c.rowSchemaCompiled.Store(compiled)
+	return compiled, nil
+}
+
+func validateRowColumnValue(col RowColumnDef, v RowValue) error {
+	if v.IsNull {
+		if !col.Nullable {
+			return fmt.Errorf("collections: row_schema column %q is NOT NULL", col.Name)
+		}
+		return nil
+	}
+	switch col.Type {
+	case RowColInt64:
+		if v.Uint64 != 0 || v.Float64 != 0 || v.Bool || v.String != "" || v.Bytes != nil || v.Float32Vector != nil {
+			return fmt.Errorf("collections: row_schema column %q expects int64 value", col.Name)
+		}
+		return nil
+	case RowColUint64:
+		if v.Int64 != 0 || v.Float64 != 0 || v.Bool || v.String != "" || v.Bytes != nil || v.Float32Vector != nil {
+			return fmt.Errorf("collections: row_schema column %q expects uint64 value", col.Name)
+		}
+		return nil
+	case RowColFloat64:
+		if v.Int64 != 0 || v.Uint64 != 0 || v.Bool || v.String != "" || v.Bytes != nil || v.Float32Vector != nil {
+			return fmt.Errorf("collections: row_schema column %q expects float64 value", col.Name)
+		}
+		if math.IsNaN(v.Float64) || math.IsInf(v.Float64, 0) {
+			return fmt.Errorf("collections: row_schema column %q float64 must be finite", col.Name)
+		}
+		return nil
+	case RowColBool:
+		if v.Int64 != 0 || v.Uint64 != 0 || v.Float64 != 0 || v.String != "" || v.Bytes != nil || v.Float32Vector != nil {
+			return fmt.Errorf("collections: row_schema column %q expects bool value", col.Name)
+		}
+		return nil
+	case RowColString:
+		if v.Int64 != 0 || v.Uint64 != 0 || v.Float64 != 0 || v.Bool || v.Bytes != nil || v.Float32Vector != nil {
+			return fmt.Errorf("collections: row_schema column %q expects string value", col.Name)
+		}
+		return nil
+	case RowColBytes:
+		if v.Int64 != 0 || v.Uint64 != 0 || v.Float64 != 0 || v.Bool || v.String != "" || v.Float32Vector != nil {
+			return fmt.Errorf("collections: row_schema column %q expects bytes value", col.Name)
+		}
+		return nil
+	case RowColJSON:
+		if v.Int64 != 0 || v.Uint64 != 0 || v.Float64 != 0 || v.Bool || v.Float32Vector != nil {
+			return fmt.Errorf("collections: row_schema column %q expects json value", col.Name)
+		}
+		raw := rowValueJSONBytes(v)
+		trimmed := bytes.TrimSpace(raw)
+		if len(trimmed) == 0 || !json.Valid(trimmed) {
+			return fmt.Errorf("collections: row_schema column %q has invalid JSON payload", col.Name)
+		}
+		if bytes.Equal(trimmed, []byte("null")) && !col.Nullable {
+			return fmt.Errorf("collections: row_schema column %q is NOT NULL", col.Name)
+		}
+		return nil
+	case RowColFloat32Vector:
+		if v.Int64 != 0 || v.Uint64 != 0 || v.Float64 != 0 || v.Bool || v.String != "" || v.Bytes != nil {
+			return fmt.Errorf("collections: row_schema column %q expects float32_vector value", col.Name)
+		}
+		if len(v.Float32Vector) == 0 {
+			return fmt.Errorf("collections: row_schema column %q float32_vector cannot be empty", col.Name)
+		}
+		for i, elem := range v.Float32Vector {
+			f := float64(elem)
+			if math.IsNaN(f) || math.IsInf(f, 0) {
+				return fmt.Errorf("collections: row_schema column %q float32_vector[%d] must be finite", col.Name, i)
+			}
+		}
+		return nil
+	default:
+		return fmt.Errorf("collections: row_schema unsupported column type %q", col.Type)
+	}
+}
+
+func rowValueJSONBytes(v RowValue) []byte {
+	if len(v.Bytes) > 0 {
+		return v.Bytes
+	}
+	if len(v.String) > 0 {
+		return []byte(v.String)
+	}
+	return v.Bytes
+}
+
+func appendEncodedRowColumnValue(dst []byte, col RowColumnDef, v RowValue, state *templateV1BuildState) ([]byte, error) {
+	if v.IsNull {
+		return append(dst, templateV1KindNull), nil
+	}
+	switch col.Type {
+	case RowColInt64:
+		var buf [9]byte
+		buf[0] = templateV1KindInt64
+		binary.LittleEndian.PutUint64(buf[1:], uint64(v.Int64))
+		return append(dst, buf[:]...), nil
+	case RowColUint64:
+		var buf [9]byte
+		buf[0] = templateV1KindUint64
+		binary.LittleEndian.PutUint64(buf[1:], v.Uint64)
+		return append(dst, buf[:]...), nil
+	case RowColFloat64:
+		var buf [9]byte
+		buf[0] = templateV1KindFloat64
+		binary.BigEndian.PutUint64(buf[1:], math.Float64bits(v.Float64))
+		return append(dst, buf[:]...), nil
+	case RowColBool:
+		if v.Bool {
+			return append(dst, templateV1KindTrue), nil
+		}
+		return append(dst, templateV1KindFalse), nil
+	case RowColString:
+		dst = append(dst, templateV1KindString)
+		dst = appendTemplateV1Uvarint(dst, uint64(len(v.String)))
+		return append(dst, v.String...), nil
+	case RowColBytes:
+		dst = append(dst, templateV1KindBytes)
+		dst = appendTemplateV1Uvarint(dst, uint64(len(v.Bytes)))
+		return append(dst, v.Bytes...), nil
+	case RowColFloat32Vector:
+		dst = append(dst, templateV1KindArray)
+		dst = appendTemplateV1Uvarint(dst, uint64(len(v.Float32Vector)))
+		var buf [9]byte
+		buf[0] = templateV1KindFloat64
+		for _, elem := range v.Float32Vector {
+			binary.BigEndian.PutUint64(buf[1:], math.Float64bits(float64(elem)))
+			dst = append(dst, buf[:]...)
+		}
+		return dst, nil
+	case RowColJSON:
+		raw := rowValueJSONBytes(v)
+		dec := json.NewDecoder(bytes.NewReader(raw))
+		dec.UseNumber()
+		var parsed any
+		if err := dec.Decode(&parsed); err != nil {
+			return nil, fmt.Errorf("collections: row_schema json column %q decode: %w", col.Name, err)
+		}
+		return state.appendValue(dst, parsed)
+	default:
+		return nil, fmt.Errorf("collections: row_schema unsupported column type %q", col.Type)
+	}
+}
+
+func estimateRowEncodedSize(compiled *compiledRowSchema, row []RowValue) int {
+	n := 32 + len(compiled.schema.Columns)*4
+	for i, col := range compiled.schema.Columns {
+		v := row[i]
+		if v.IsNull {
+			n++
+			continue
+		}
+		switch col.Type {
+		case RowColInt64, RowColUint64, RowColFloat64:
+			n += 9
+		case RowColBool:
+			n++
+		case RowColString:
+			n += 5 + len(v.String)
+		case RowColBytes:
+			n += 5 + len(v.Bytes)
+		case RowColFloat32Vector:
+			n += 5 + len(v.Float32Vector)*9
+		case RowColJSON:
+			n += 16 + len(v.Bytes) + len(v.String)
+		}
+	}
+	return n
+}
+
+var rowGetBufPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, 0, 8192)
+		return &b
+	},
+}
+
+// InsertRowBatch validates every row against the collection's RowSchema
+// fail-closed, encodes rows directly to native slotted TD1D binary format
+// (using native 8-byte LE int64/uint64 and raw binary bytes with zero JSON
+// parsing and zero base64 encoding), and publishes atomically through the
+// collection's standard insert/index/sidecar/Command-WAL path.
+func (c *Collection) InsertRowBatch(ids [][]byte, rows [][]RowValue) (InsertBatchStats, error) {
+	if c == nil {
+		return InsertBatchStats{}, errCollectionNil
+	}
+	if len(ids) != len(rows) {
+		return InsertBatchStats{}, fmt.Errorf("collections: InsertRowBatch ids len=%d != rows len=%d", len(ids), len(rows))
+	}
+	compiled, err := c.compiledRowSchema()
+	if err != nil {
+		return InsertBatchStats{}, err
+	}
+	if len(rows) == 0 {
+		return InsertBatchStats{}, nil
+	}
+
+	numCols := len(compiled.schema.Columns)
+	totalEst := 0
+	for rowIdx, row := range rows {
+		if len(ids[rowIdx]) == 0 {
+			return InsertBatchStats{}, fmt.Errorf("collections: InsertRowBatch row[%d] has empty id", rowIdx)
+		}
+		if len(row) != numCols {
+			return InsertBatchStats{}, fmt.Errorf("collections: InsertRowBatch row[%d] has %d columns, want %d", rowIdx, len(row), numCols)
+		}
+		for colIdx, col := range compiled.schema.Columns {
+			if err := validateRowColumnValue(col, row[colIdx]); err != nil {
+				return InsertBatchStats{}, fmt.Errorf("row[%d]: %w", rowIdx, err)
+			}
+		}
+		totalEst += estimateRowEncodedSize(compiled, row)
+	}
+
+	tid := c.rowTemplateID.Load()
+	docs := make([][]byte, len(rows))
+	var storedBytes int64
+
+	if tid != 0 && !compiled.hasJSONColumn {
+		// Fast path: directly emit slotted TD1D for every row into one contiguous
+		// arena slice (zero JSON, zero TD1H conversion, zero per-row allocs).
+		arena := make([]byte, 0, totalEst)
+		var stackOffsets [32]int
+		var offsets []int
+		if numCols-1 <= len(stackOffsets) {
+			offsets = stackOffsets[:numCols-1]
+		} else {
+			offsets = make([]int, numCols-1)
+		}
+		valBuf := make([]byte, 0, totalEst/len(rows)+64)
+
+		for rowIdx, row := range rows {
+			valBuf = valBuf[:0]
+			for slotIdx := 0; slotIdx < numCols; slotIdx++ {
+				if slotIdx > 0 {
+					offsets[slotIdx-1] = len(valBuf)
+				}
+				colIdx := compiled.sortedToCol[slotIdx]
+				valBuf, err = appendEncodedRowColumnValue(valBuf, compiled.schema.Columns[colIdx], row[colIdx], nil)
+				if err != nil {
+					return InsertBatchStats{}, err
+				}
+			}
+			docStart := len(arena)
+			arena = append(arena, templateV1StoredMagic...)
+			arena = append(arena, td1sSlottedRootSentinel)
+			arena = appendTemplateV1Uvarint(arena, tid)
+			arena = td1sAppendSlottedPayload(arena, numCols, offsets, valBuf)
+			docs[rowIdx] = arena[docStart:len(arena):len(arena)]
+			storedBytes += int64(len(docs[rowIdx]))
+		}
+
+		enc := &TemplateV1Encoder{
+			ids:      map[[32]byte]uint64{compiled.templateHash: tid},
+			scope:    templateV1EncoderScopeForCollection(c),
+			hasScope: true,
+		}
+		if _, err := c.insertBatchWithTemplateV1EncoderTrusted(ids, docs, enc, true); err != nil {
+			return InsertBatchStats{}, err
+		}
+		return InsertBatchStats{
+			Rows:           len(rows),
+			StoredBytes:    storedBytes,
+			TemplateReused: true,
+		}, nil
+	}
+
+	// Cold / JSON-column path: emit TD1I+TD1H for row 0 (and any row introducing
+	// nested JSON templates), TD1H for remaining rows, and learn the numeric ID.
+	enc := &TemplateV1Encoder{}
+	arena := make([]byte, 0, totalEst+len(compiled.templateRecord.raw)+64)
+	for rowIdx, row := range rows {
+		var state templateV1BuildState
+		state.addRecord(compiled.templateRecord)
+		valBuf := make([]byte, 0, estimateRowEncodedSize(compiled, row))
+		valBuf = append(valBuf, templateV1InsertDocumentMagic...)
+		valBuf = append(valBuf, compiled.templateHash[:]...)
+		for slotIdx := 0; slotIdx < numCols; slotIdx++ {
+			colIdx := compiled.sortedToCol[slotIdx]
+			valBuf, err = appendEncodedRowColumnValue(valBuf, compiled.schema.Columns[colIdx], row[colIdx], &state)
+			if err != nil {
+				return InsertBatchStats{}, err
+			}
+		}
+		docBytes, err := encodeTemplateV1RootWithRecords(valBuf, &state, enc.includeTemplateV1Record)
+		if err != nil {
+			return InsertBatchStats{}, err
+		}
+		docStart := len(arena)
+		arena = append(arena, docBytes...)
+		docs[rowIdx] = arena[docStart:len(arena):len(arena)]
+		storedBytes += int64(len(docs[rowIdx]))
+	}
+
+	if _, err := c.insertBatchWithTemplateV1EncoderTrusted(ids, docs, enc, true); err != nil {
+		return InsertBatchStats{}, err
+	}
+	if learnedID := enc.ids[compiled.templateHash]; learnedID != 0 {
+		c.rowTemplateID.Store(learnedID)
+	}
+	return InsertBatchStats{
+		Rows:           len(rows),
+		StoredBytes:    storedBytes,
+		TemplateReused: false,
+	}, nil
+}
+
+// GetRow reads the stored TD1D row identified by id directly into dst[:len(schema.Columns)]
+// with zero JSON decoding and zero map allocations. Missing rows return (dst[:0], false, nil).
+// Returned []byte slices are copied so the caller owns them safely after GetRow returns.
+func (c *Collection) GetRow(id []byte, dst []RowValue) ([]RowValue, bool, error) {
+	if c == nil {
+		return dst[:0], false, errCollectionNil
+	}
+	compiled, err := c.compiledRowSchema()
+	if err != nil {
+		return dst[:0], false, err
+	}
+	bufPtr := rowGetBufPool.Get().(*[]byte)
+	raw, found, err := c.GetInto(id, (*bufPtr)[:0])
+	if cap(raw) <= 1<<20 {
+		*bufPtr = raw[:0]
+	}
+	defer rowGetBufPool.Put(bufPtr)
+	if err != nil || !found {
+		return dst[:0], false, err
+	}
+
+	root, err := parseTemplateV1StoredDocument(raw)
+	if err != nil {
+		return dst[:0], false, err
+	}
+
+	numCols := len(compiled.schema.Columns)
+	if cap(dst) < numCols {
+		dst = make([]RowValue, numCols)
+	} else {
+		dst = dst[:numCols]
+	}
+
+	cachedTID := c.rowTemplateID.Load()
+	if cachedTID != 0 && root.templateID == cachedTID && !compiled.hasJSONColumn {
+		if err := decodeCanonicalTD1DRow(compiled, root, nil, dst); err != nil {
+			return dst[:0], false, err
+		}
+		return dst, true, nil
+	}
+
+	mat, err := c.NewStoredDocumentJSONMaterializer()
+	if err != nil {
+		return dst[:0], false, err
+	}
+	defer func() { _ = mat.Close() }()
+	resolver := mat.activeTemplateV1Resolver()
+	if resolver == nil {
+		return dst[:0], false, errTemplateV1MissingResolver
+	}
+	tpl, err := resolver.lookupTemplateV1(root.templateID)
+	if err != nil {
+		return dst[:0], false, err
+	}
+	if tpl.hash == compiled.templateHash {
+		c.rowTemplateID.Store(root.templateID)
+		if err := decodeCanonicalTD1DRow(compiled, root, resolver, dst); err != nil {
+			return dst[:0], false, err
+		}
+		return dst, true, nil
+	}
+
+	// General fallback for rows inserted via JSON with omitted nullable columns.
+	for i := range dst {
+		dst[i] = RowValue{IsNull: true}
+	}
+	var fieldValues []byte
+	if root.slotted {
+		_, fieldValues, err = td1sSplitSlottedBody(root.values, root.wide, len(tpl.fields))
+		if err != nil {
+			return dst[:0], false, err
+		}
+	} else {
+		fieldValues = root.values
+	}
+	pos := 0
+	for _, fieldName := range tpl.fields {
+		colIdx, ok := compiled.colByName[fieldName]
+		if !ok {
+			if err := skipTemplateV1Value(fieldValues, &pos, resolver); err != nil {
+				return dst[:0], false, err
+			}
+			continue
+		}
+		val, err := decodeTD1DValueIntoRowValue(compiled.schema.Columns[colIdx], fieldValues, &pos, resolver)
+		if err != nil {
+			return dst[:0], false, err
+		}
+		dst[colIdx] = val
+	}
+	if pos != len(fieldValues) {
+		return dst[:0], false, errors.New("collections: trailing template-v1 row bytes")
+	}
+	return dst, true, nil
+}
+
+func decodeCanonicalTD1DRow(compiled *compiledRowSchema, root templateV1ObjectRef, resolver templateV1Resolver, dst []RowValue) error {
+	numCols := len(compiled.schema.Columns)
+	fieldValues := root.values
+	if root.slotted {
+		var err error
+		_, fieldValues, err = td1sSplitSlottedBody(root.values, root.wide, numCols)
+		if err != nil {
+			return err
+		}
+	}
+	pos := 0
+	for slotIdx := 0; slotIdx < numCols; slotIdx++ {
+		colIdx := compiled.sortedToCol[slotIdx]
+		val, err := decodeTD1DValueIntoRowValue(compiled.schema.Columns[colIdx], fieldValues, &pos, resolver)
+		if err != nil {
+			return err
+		}
+		dst[colIdx] = val
+	}
+	if pos != len(fieldValues) {
+		return errors.New("collections: trailing template-v1 row bytes")
+	}
+	return nil
+}
+
+func decodeTD1DValueIntoRowValue(col RowColumnDef, raw []byte, pos *int, resolver templateV1Resolver) (RowValue, error) {
+	if *pos >= len(raw) {
+		return RowValue{}, errors.New("collections: malformed template-v1 value")
+	}
+	start := *pos
+	kind := raw[start]
+	if kind == templateV1KindNull {
+		*pos = start + 1
+		return RowValue{IsNull: true}, nil
+	}
+	switch col.Type {
+	case RowColInt64:
+		switch kind {
+		case templateV1KindInt64:
+			if len(raw)-start < 9 {
+				return RowValue{}, errors.New("collections: malformed template-v1 int64")
+			}
+			v := int64(binary.LittleEndian.Uint64(raw[start+1 : start+9]))
+			*pos = start + 9
+			return RowValue{Int64: v}, nil
+		case templateV1KindJSONNumber:
+			*pos = start + 1
+			nb, err := readTemplateV1JSONNumberBytes(raw, pos)
+			if err != nil {
+				return RowValue{}, err
+			}
+			v, ok := parseInt64Bytes(nb)
+			if !ok {
+				return RowValue{}, fmt.Errorf("collections: row_schema column %q value %q is not int64", col.Name, string(nb))
+			}
+			return RowValue{Int64: v}, nil
+		case templateV1KindFloat64:
+			if len(raw)-start < 9 {
+				return RowValue{}, errors.New("collections: malformed template-v1 float64")
+			}
+			f := math.Float64frombits(binary.BigEndian.Uint64(raw[start+1 : start+9]))
+			*pos = start + 9
+			v, err := exactFloat64AsInt64(f)
+			if err != nil {
+				return RowValue{}, err
+			}
+			return RowValue{Int64: v}, nil
+		default:
+			return RowValue{}, fmt.Errorf("collections: row_schema column %q expected int64, got td1d kind %d", col.Name, kind)
+		}
+	case RowColUint64:
+		switch kind {
+		case templateV1KindUint64:
+			if len(raw)-start < 9 {
+				return RowValue{}, errors.New("collections: malformed template-v1 uint64")
+			}
+			v := binary.LittleEndian.Uint64(raw[start+1 : start+9])
+			*pos = start + 9
+			return RowValue{Uint64: v}, nil
+		case templateV1KindInt64:
+			if len(raw)-start < 9 {
+				return RowValue{}, errors.New("collections: malformed template-v1 int64")
+			}
+			iv := int64(binary.LittleEndian.Uint64(raw[start+1 : start+9]))
+			*pos = start + 9
+			if iv < 0 {
+				return RowValue{}, fmt.Errorf("collections: row_schema column %q negative value %d for uint64", col.Name, iv)
+			}
+			return RowValue{Uint64: uint64(iv)}, nil
+		case templateV1KindJSONNumber:
+			*pos = start + 1
+			nb, err := readTemplateV1JSONNumberBytes(raw, pos)
+			if err != nil {
+				return RowValue{}, err
+			}
+			u, err := strconv.ParseUint(string(nb), 10, 64)
+			if err != nil {
+				return RowValue{}, fmt.Errorf("collections: row_schema column %q value %q is not uint64", col.Name, string(nb))
+			}
+			return RowValue{Uint64: u}, nil
+		default:
+			return RowValue{}, fmt.Errorf("collections: row_schema column %q expected uint64, got td1d kind %d", col.Name, kind)
+		}
+	case RowColFloat64:
+		switch kind {
+		case templateV1KindFloat64:
+			if len(raw)-start < 9 {
+				return RowValue{}, errors.New("collections: malformed template-v1 float64")
+			}
+			f := math.Float64frombits(binary.BigEndian.Uint64(raw[start+1 : start+9]))
+			*pos = start + 9
+			return RowValue{Float64: f}, nil
+		case templateV1KindInt64:
+			if len(raw)-start < 9 {
+				return RowValue{}, errors.New("collections: malformed template-v1 int64")
+			}
+			iv := int64(binary.LittleEndian.Uint64(raw[start+1 : start+9]))
+			*pos = start + 9
+			return RowValue{Float64: float64(iv)}, nil
+		case templateV1KindUint64:
+			if len(raw)-start < 9 {
+				return RowValue{}, errors.New("collections: malformed template-v1 uint64")
+			}
+			uv := binary.LittleEndian.Uint64(raw[start+1 : start+9])
+			*pos = start + 9
+			return RowValue{Float64: float64(uv)}, nil
+		case templateV1KindJSONNumber:
+			*pos = start + 1
+			nb, err := readTemplateV1JSONNumberBytes(raw, pos)
+			if err != nil {
+				return RowValue{}, err
+			}
+			f, err := strconv.ParseFloat(string(nb), 64)
+			if err != nil {
+				return RowValue{}, err
+			}
+			return RowValue{Float64: f}, nil
+		default:
+			return RowValue{}, fmt.Errorf("collections: row_schema column %q expected float64, got td1d kind %d", col.Name, kind)
+		}
+	case RowColBool:
+		switch kind {
+		case templateV1KindFalse:
+			*pos = start + 1
+			return RowValue{Bool: false}, nil
+		case templateV1KindTrue:
+			*pos = start + 1
+			return RowValue{Bool: true}, nil
+		default:
+			return RowValue{}, fmt.Errorf("collections: row_schema column %q expected bool, got td1d kind %d", col.Name, kind)
+		}
+	case RowColString:
+		if kind != templateV1KindString {
+			return RowValue{}, fmt.Errorf("collections: row_schema column %q expected string, got td1d kind %d", col.Name, kind)
+		}
+		*pos = start + 1
+		n, err := readTemplateV1Uvarint(raw, pos)
+		if err != nil || n > uint64(len(raw)-*pos) {
+			return RowValue{}, errors.New("collections: malformed template-v1 string")
+		}
+		end := *pos + int(n)
+		s := string(raw[*pos:end])
+		*pos = end
+		return RowValue{String: s}, nil
+	case RowColBytes:
+		switch kind {
+		case templateV1KindBytes:
+			*pos = start + 1
+			n, err := readTemplateV1Uvarint(raw, pos)
+			if err != nil || n > uint64(len(raw)-*pos) {
+				return RowValue{}, errors.New("collections: malformed template-v1 bytes")
+			}
+			end := *pos + int(n)
+			var out []byte
+			if n == 0 {
+				out = []byte{}
+			} else {
+				out = make([]byte, int(n))
+				copy(out, raw[*pos:end])
+			}
+			*pos = end
+			return RowValue{Bytes: out}, nil
+		case templateV1KindString:
+			// Interoperability for rows inserted via JSON base64 strings.
+			*pos = start + 1
+			n, err := readTemplateV1Uvarint(raw, pos)
+			if err != nil || n > uint64(len(raw)-*pos) {
+				return RowValue{}, errors.New("collections: malformed template-v1 bytes string")
+			}
+			end := *pos + int(n)
+			b64 := raw[*pos:end]
+			*pos = end
+			decoded := make([]byte, base64.StdEncoding.DecodedLen(len(b64)))
+			dn, err := base64.StdEncoding.Decode(decoded, b64)
+			if err != nil {
+				return RowValue{}, fmt.Errorf("collections: row_schema bytes column %q base64 decode: %w", col.Name, err)
+			}
+			return RowValue{Bytes: decoded[:dn]}, nil
+		default:
+			return RowValue{}, fmt.Errorf("collections: row_schema column %q expected bytes, got td1d kind %d", col.Name, kind)
+		}
+	case RowColFloat32Vector:
+		if kind != templateV1KindArray {
+			return RowValue{}, fmt.Errorf("collections: row_schema column %q expected float32_vector array, got td1d kind %d", col.Name, kind)
+		}
+		*pos = start + 1
+		count, err := readTemplateV1Uvarint(raw, pos)
+		if err != nil {
+			return RowValue{}, err
+		}
+		if err := validateTemplateV1ArrayCount(raw, pos, count); err != nil {
+			return RowValue{}, err
+		}
+		vec := make([]float32, int(count))
+		for i := uint64(0); i < count; i++ {
+			if *pos >= len(raw) {
+				return RowValue{}, errors.New("collections: malformed template-v1 vector element")
+			}
+			ek := raw[*pos]
+			*pos++
+			switch ek {
+			case templateV1KindFloat64:
+				if len(raw)-*pos < 8 {
+					return RowValue{}, errors.New("collections: malformed template-v1 vector float64")
+				}
+				vec[i] = float32(math.Float64frombits(binary.BigEndian.Uint64(raw[*pos : *pos+8])))
+				*pos += 8
+			case templateV1KindInt64:
+				if len(raw)-*pos < 8 {
+					return RowValue{}, errors.New("collections: malformed template-v1 vector int64")
+				}
+				vec[i] = float32(int64(binary.LittleEndian.Uint64(raw[*pos : *pos+8])))
+				*pos += 8
+			case templateV1KindUint64:
+				if len(raw)-*pos < 8 {
+					return RowValue{}, errors.New("collections: malformed template-v1 vector uint64")
+				}
+				vec[i] = float32(binary.LittleEndian.Uint64(raw[*pos : *pos+8]))
+				*pos += 8
+			case templateV1KindJSONNumber:
+				nb, err := readTemplateV1JSONNumberBytes(raw, pos)
+				if err != nil {
+					return RowValue{}, err
+				}
+				f, err := strconv.ParseFloat(string(nb), 32)
+				if err != nil {
+					return RowValue{}, err
+				}
+				vec[i] = float32(f)
+			default:
+				return RowValue{}, fmt.Errorf("collections: row_schema vector element kind %d", ek)
+			}
+		}
+		return RowValue{Float32Vector: vec}, nil
+	case RowColJSON:
+		jsonBytes, err := appendTemplateV1ValueJSON(nil, raw, pos, resolver)
+		if err != nil {
+			return RowValue{}, err
+		}
+		return RowValue{Bytes: jsonBytes}, nil
+	default:
+		return RowValue{}, fmt.Errorf("collections: row_schema unsupported column type %q", col.Type)
+	}
+}
+
+// PatchRow validates every patched column name, type, and nullability against
+// the collection's RowSchema fail-closed, converts them into typed
+// TemplateV1FieldPatch values, and applies them via byte-splice patching
+// (updating secondary indexes and Command-WAL durability atomically).
+func (c *Collection) PatchRow(id []byte, patches []RowFieldPatch) (modified bool, stats TemplateV1PatchStats, err error) {
+	if c == nil {
+		return false, TemplateV1PatchStats{}, errCollectionNil
+	}
+	if len(id) == 0 {
+		return false, TemplateV1PatchStats{}, errors.New("collections: document id cannot be empty")
+	}
+	compiled, err := c.compiledRowSchema()
+	if err != nil {
+		return false, TemplateV1PatchStats{}, err
+	}
+	if len(patches) == 0 {
+		return false, TemplateV1PatchStats{UnchangedNoOp: 1}, nil
+	}
+
+	var inline [8]TemplateV1FieldPatch
+	var fieldPatches []TemplateV1FieldPatch
+	if len(patches) <= len(inline) {
+		fieldPatches = inline[:0]
+	} else {
+		fieldPatches = make([]TemplateV1FieldPatch, 0, len(patches))
+	}
+
+	var seenMask uint64
+	var seenMap map[int]struct{}
+	useMask := len(compiled.schema.Columns) <= 64
+	if !useMask {
+		seenMap = make(map[int]struct{}, len(patches))
+	}
+
+	for _, patch := range patches {
+		colIdx, ok := compiled.colByName[patch.Column]
+		if !ok {
+			return false, TemplateV1PatchStats{}, fmt.Errorf("collections: row_schema unknown column %q", patch.Column)
+		}
+		if useMask {
+			bit := uint64(1) << uint(colIdx)
+			if seenMask&bit != 0 {
+				return false, TemplateV1PatchStats{}, fmt.Errorf("collections: duplicate PatchRow column %q", patch.Column)
+			}
+			seenMask |= bit
+		} else {
+			if _, dup := seenMap[colIdx]; dup {
+				return false, TemplateV1PatchStats{}, fmt.Errorf("collections: duplicate PatchRow column %q", patch.Column)
+			}
+			seenMap[colIdx] = struct{}{}
+		}
+		col := compiled.schema.Columns[colIdx]
+		if err := validateRowColumnValue(col, patch.Value); err != nil {
+			return false, TemplateV1PatchStats{}, err
+		}
+		fp, err := rowFieldPatchToTemplateV1Patch(col, patch.Value)
+		if err != nil {
+			return false, TemplateV1PatchStats{}, err
+		}
+		fieldPatches = append(fieldPatches, fp)
+	}
+
+	_, modified, stats, err = c.updateTemplateV1PatchValidated(id, fieldPatches, true)
+	return modified, stats, err
+}
+
+func rowFieldPatchToTemplateV1Patch(col RowColumnDef, v RowValue) (TemplateV1FieldPatch, error) {
+	if v.IsNull {
+		return PatchSetNull(col.Name), nil
+	}
+	switch col.Type {
+	case RowColInt64:
+		return PatchSetInt64(col.Name, v.Int64), nil
+	case RowColUint64:
+		return PatchSetUint64(col.Name, v.Uint64), nil
+	case RowColFloat64:
+		return PatchSetFloat64(col.Name, v.Float64), nil
+	case RowColBool:
+		return PatchSetBool(col.Name, v.Bool), nil
+	case RowColString:
+		return PatchSetString(col.Name, v.String), nil
+	case RowColBytes:
+		return PatchSetBytes(col.Name, v.Bytes), nil
+	case RowColJSON:
+		return PatchSetRawJSON(col.Name, rowValueJSONBytes(v)), nil
+	case RowColFloat32Vector:
+		return PatchSetFloat32Vector(col.Name, v.Float32Vector), nil
+	default:
+		return TemplateV1FieldPatch{}, fmt.Errorf("collections: row_schema unsupported column type %q", col.Type)
+	}
+}
+
+// validateTemplateV1DocumentsAgainstRowSchema validates prepared TD1D documents
+// against schema fail-closed (no unknown fields, all NOT NULL columns present
+// and non-null, and every field value kind compatible with declared column type).
+func validateTemplateV1DocumentsAgainstRowSchema(documents [][]byte, schema *RowSchema, compiled *compiledRowSchema, resolver templateV1Resolver) error {
+	if schema == nil || len(documents) == 0 {
+		return nil
+	}
+	if resolver == nil {
+		return errTemplateV1MissingResolver
+	}
+	var err error
+	if compiled == nil {
+		compiled, err = compileRowSchema(schema)
+		if err != nil {
+			return err
+		}
+	}
+	numCols := len(compiled.schema.Columns)
+	var lastID uint64
+	var lastTpl *templateV1Template
+	var lastSlotToCol []int
+
+	for docIdx, doc := range documents {
+		root, err := parseTemplateV1StoredDocument(doc)
+		if err != nil {
+			return err
+		}
+		if lastTpl == nil || root.templateID != lastID {
+			tpl, err := resolver.lookupTemplateV1(root.templateID)
+			if err != nil {
+				return err
+			}
+			slotToCol := make([]int, len(tpl.fields))
+			present := make([]bool, numCols)
+			for i, f := range tpl.fields {
+				colIdx, ok := compiled.colByName[f]
+				if !ok {
+					return fmt.Errorf("collections: row_schema document[%d] contains undeclared field %q", docIdx, f)
+				}
+				slotToCol[i] = colIdx
+				present[colIdx] = true
+			}
+			for colIdx, col := range compiled.schema.Columns {
+				if !present[colIdx] && !col.Nullable {
+					return fmt.Errorf("collections: row_schema document[%d] missing required NOT NULL column %q", docIdx, col.Name)
+				}
+			}
+			lastID = root.templateID
+			lastTpl = tpl
+			lastSlotToCol = slotToCol
+		}
+		fieldValues := root.values
+		if root.slotted {
+			_, fieldValues, err = td1sSplitSlottedBody(root.values, root.wide, len(lastTpl.fields))
+			if err != nil {
+				return err
+			}
+		}
+		pos := 0
+		for _, colIdx := range lastSlotToCol {
+			col := compiled.schema.Columns[colIdx]
+			if err := validateTD1DValueAgainstRowColumn(col, fieldValues, &pos, resolver); err != nil {
+				return fmt.Errorf("collections: row_schema document[%d] column %q: %w", docIdx, col.Name, err)
+			}
+		}
+		if pos != len(fieldValues) {
+			return errors.New("collections: trailing template-v1 bytes")
+		}
+	}
+	return nil
+}
+
+func validateTD1DValueAgainstRowColumn(col RowColumnDef, raw []byte, pos *int, resolver templateV1Resolver) error {
+	if *pos >= len(raw) {
+		return errors.New("malformed template-v1 value")
+	}
+	start := *pos
+	kind := raw[start]
+	if kind == templateV1KindNull {
+		*pos = start + 1
+		if !col.Nullable {
+			return errors.New("column is NOT NULL")
+		}
+		return nil
+	}
+	switch col.Type {
+	case RowColInt64:
+		switch kind {
+		case templateV1KindInt64:
+			if len(raw)-start < 9 {
+				return errors.New("malformed int64")
+			}
+			*pos = start + 9
+			return nil
+		case templateV1KindJSONNumber:
+			*pos = start + 1
+			nb, err := readTemplateV1JSONNumberBytes(raw, pos)
+			if err != nil {
+				return err
+			}
+			if _, ok := parseInt64Bytes(nb); !ok {
+				return fmt.Errorf("value %q is not a valid int64", string(nb))
+			}
+			return nil
+		case templateV1KindFloat64:
+			if len(raw)-start < 9 {
+				return errors.New("malformed float64")
+			}
+			f := math.Float64frombits(binary.BigEndian.Uint64(raw[start+1 : start+9]))
+			*pos = start + 9
+			if _, err := exactFloat64AsInt64(f); err != nil {
+				return err
+			}
+			return nil
+		default:
+			return fmt.Errorf("expected int64, got kind %d", kind)
+		}
+	case RowColUint64:
+		switch kind {
+		case templateV1KindUint64:
+			if len(raw)-start < 9 {
+				return errors.New("malformed uint64")
+			}
+			*pos = start + 9
+			return nil
+		case templateV1KindInt64:
+			if len(raw)-start < 9 {
+				return errors.New("malformed int64")
+			}
+			iv := int64(binary.LittleEndian.Uint64(raw[start+1 : start+9]))
+			*pos = start + 9
+			if iv < 0 {
+				return errors.New("uint64 cannot be negative")
+			}
+			return nil
+		case templateV1KindJSONNumber:
+			*pos = start + 1
+			nb, err := readTemplateV1JSONNumberBytes(raw, pos)
+			if err != nil {
+				return err
+			}
+			if _, err := strconv.ParseUint(string(nb), 10, 64); err != nil {
+				return fmt.Errorf("value %q is not a valid uint64", string(nb))
+			}
+			return nil
+		default:
+			return fmt.Errorf("expected uint64, got kind %d", kind)
+		}
+	case RowColFloat64:
+		switch kind {
+		case templateV1KindFloat64:
+			if len(raw)-start < 9 {
+				return errors.New("malformed float64")
+			}
+			f := math.Float64frombits(binary.BigEndian.Uint64(raw[start+1 : start+9]))
+			*pos = start + 9
+			if math.IsNaN(f) || math.IsInf(f, 0) {
+				return errors.New("float64 must be finite")
+			}
+			return nil
+		case templateV1KindInt64, templateV1KindUint64:
+			if len(raw)-start < 9 {
+				return errors.New("malformed integer")
+			}
+			*pos = start + 9
+			return nil
+		case templateV1KindJSONNumber:
+			*pos = start + 1
+			nb, err := readTemplateV1JSONNumberBytes(raw, pos)
+			if err != nil {
+				return err
+			}
+			f, err := strconv.ParseFloat(string(nb), 64)
+			if err != nil || math.IsNaN(f) || math.IsInf(f, 0) {
+				return fmt.Errorf("value %q is not a finite float64", string(nb))
+			}
+			return nil
+		default:
+			return fmt.Errorf("expected float64, got kind %d", kind)
+		}
+	case RowColBool:
+		if kind != templateV1KindFalse && kind != templateV1KindTrue {
+			return fmt.Errorf("expected bool, got kind %d", kind)
+		}
+		*pos = start + 1
+		return nil
+	case RowColString:
+		if kind != templateV1KindString {
+			return fmt.Errorf("expected string, got kind %d", kind)
+		}
+		*pos = start + 1
+		n, err := readTemplateV1Uvarint(raw, pos)
+		if err != nil || n > uint64(len(raw)-*pos) {
+			return errors.New("malformed string")
+		}
+		*pos += int(n)
+		return nil
+	case RowColBytes:
+		switch kind {
+		case templateV1KindBytes:
+			*pos = start + 1
+			n, err := readTemplateV1Uvarint(raw, pos)
+			if err != nil || n > uint64(len(raw)-*pos) {
+				return errors.New("malformed bytes")
+			}
+			*pos += int(n)
+			return nil
+		case templateV1KindString:
+			*pos = start + 1
+			n, err := readTemplateV1Uvarint(raw, pos)
+			if err != nil || n > uint64(len(raw)-*pos) {
+				return errors.New("malformed bytes string")
+			}
+			b64 := raw[*pos : *pos+int(n)]
+			*pos += int(n)
+			buf := make([]byte, base64.StdEncoding.DecodedLen(len(b64)))
+			if _, err := base64.StdEncoding.Decode(buf, b64); err != nil {
+				return fmt.Errorf("expected bytes or valid base64 string: %w", err)
+			}
+			return nil
+		default:
+			return fmt.Errorf("expected bytes, got kind %d", kind)
+		}
+	case RowColFloat32Vector:
+		if kind != templateV1KindArray {
+			return fmt.Errorf("expected float32_vector array, got kind %d", kind)
+		}
+		*pos = start + 1
+		count, err := readTemplateV1Uvarint(raw, pos)
+		if err != nil {
+			return err
+		}
+		if count == 0 {
+			return errors.New("float32_vector cannot be empty")
+		}
+		if err := validateTemplateV1ArrayCount(raw, pos, count); err != nil {
+			return err
+		}
+		for i := uint64(0); i < count; i++ {
+			if *pos >= len(raw) {
+				return errors.New("malformed vector element")
+			}
+			ek := raw[*pos]
+			*pos++
+			switch ek {
+			case templateV1KindFloat64:
+				if len(raw)-*pos < 8 {
+					return errors.New("malformed vector float64")
+				}
+				f := math.Float64frombits(binary.BigEndian.Uint64(raw[*pos : *pos+8]))
+				*pos += 8
+				if math.IsNaN(f) || math.IsInf(f, 0) || math.Abs(f) > math.MaxFloat32 {
+					return fmt.Errorf("vector[%d] out of finite float32 range", i)
+				}
+			case templateV1KindInt64, templateV1KindUint64:
+				if len(raw)-*pos < 8 {
+					return errors.New("malformed vector integer")
+				}
+				*pos += 8
+			case templateV1KindJSONNumber:
+				nb, err := readTemplateV1JSONNumberBytes(raw, pos)
+				if err != nil {
+					return err
+				}
+				f, err := strconv.ParseFloat(string(nb), 32)
+				if err != nil || math.IsNaN(f) || math.IsInf(f, 0) {
+					return fmt.Errorf("vector[%d] invalid float32", i)
+				}
+			default:
+				return fmt.Errorf("vector[%d] expected numeric element, got kind %d", i, ek)
+			}
+		}
+		return nil
+	case RowColJSON:
+		return skipTemplateV1Value(raw, pos, resolver)
+	default:
+		return fmt.Errorf("unsupported column type %q", col.Type)
+	}
+}
+
+func validateTemplateV1PatchesAgainstRowSchema(patches []TemplateV1FieldPatch, schema *RowSchema) error {
+	if schema == nil || len(patches) == 0 {
+		return nil
+	}
+	colByName := make(map[string]RowColumnDef, len(schema.Columns))
+	for _, col := range schema.Columns {
+		colByName[col.Name] = col
+	}
+	for _, p := range patches {
+		if idx := strings.IndexByte(p.Path, '.'); idx >= 0 {
+			top := p.Path[:idx]
+			col, ok := colByName[top]
+			if !ok {
+				return fmt.Errorf("collections: row_schema unknown column %q", top)
+			}
+			if col.Type != RowColJSON {
+				return fmt.Errorf("collections: row_schema nested path %q only allowed on json columns", p.Path)
+			}
+			continue
+		}
+		col, ok := colByName[p.Path]
+		if !ok {
+			return fmt.Errorf("collections: row_schema unknown column %q", p.Path)
+		}
+		switch p.Op {
+		case TemplateV1PatchUnset:
+			if !col.Nullable {
+				return fmt.Errorf("collections: row_schema cannot unset NOT NULL column %q", col.Name)
+			}
+		case TemplateV1PatchInc, TemplateV1PatchMul:
+			if col.Type != RowColInt64 && col.Type != RowColUint64 && col.Type != RowColFloat64 {
+				return fmt.Errorf("collections: row_schema numeric op not allowed on %s column %q", col.Type, col.Name)
+			}
+		case TemplateV1PatchSet, TemplateV1PatchMin, TemplateV1PatchMax, TemplateV1PatchCurrentDate:
+			if p.Value.Kind == TemplateV1PatchValueNull {
+				if !col.Nullable {
+					return fmt.Errorf("collections: row_schema column %q is NOT NULL", col.Name)
+				}
+				continue
+			}
+			switch col.Type {
+			case RowColInt64:
+				switch p.Value.Kind {
+				case TemplateV1PatchValueInt64:
+				case TemplateV1PatchValueJSONNumber:
+					if _, ok := parseInt64Bytes([]byte(p.Value.Str)); !ok {
+						return fmt.Errorf("collections: row_schema column %q requires int64", col.Name)
+					}
+				default:
+					return fmt.Errorf("collections: row_schema column %q requires int64", col.Name)
+				}
+			case RowColUint64:
+				switch p.Value.Kind {
+				case TemplateV1PatchValueUint64:
+				case TemplateV1PatchValueInt64:
+					if p.Value.Int64 < 0 {
+						return fmt.Errorf("collections: row_schema column %q requires non-negative uint64", col.Name)
+					}
+				case TemplateV1PatchValueJSONNumber:
+					if _, err := strconv.ParseUint(p.Value.Str, 10, 64); err != nil {
+						return fmt.Errorf("collections: row_schema column %q requires uint64", col.Name)
+					}
+				default:
+					return fmt.Errorf("collections: row_schema column %q requires uint64", col.Name)
+				}
+			case RowColFloat64:
+				switch p.Value.Kind {
+				case TemplateV1PatchValueFloat64, TemplateV1PatchValueInt64, TemplateV1PatchValueUint64, TemplateV1PatchValueJSONNumber:
+				default:
+					return fmt.Errorf("collections: row_schema column %q requires float64", col.Name)
+				}
+			case RowColBool:
+				if p.Value.Kind != TemplateV1PatchValueBool {
+					return fmt.Errorf("collections: row_schema column %q requires bool", col.Name)
+				}
+			case RowColString:
+				if p.Value.Kind != TemplateV1PatchValueString {
+					return fmt.Errorf("collections: row_schema column %q requires string", col.Name)
+				}
+			case RowColBytes:
+				if p.Value.Kind != TemplateV1PatchValueBytes && p.Value.Kind != TemplateV1PatchValueString {
+					return fmt.Errorf("collections: row_schema column %q requires bytes", col.Name)
+				}
+			case RowColFloat32Vector:
+				if p.Value.Kind != TemplateV1PatchValueFloat32Vector && p.Value.Kind != TemplateV1PatchValueRawJSON {
+					return fmt.Errorf("collections: row_schema column %q requires float32_vector", col.Name)
+				}
+			case RowColJSON:
+				// Any valid patch value allowed.
+			}
+		}
+	}
+	return nil
+}
+
+func validateDocumentMutationAgainstRowSchema(mut DocumentMutation, schema *RowSchema) error {
+	if schema == nil {
+		return nil
+	}
+	colByName := make(map[string]RowColumnDef, len(schema.Columns))
+	for _, col := range schema.Columns {
+		colByName[col.Name] = col
+	}
+	checkPath := func(path string) (RowColumnDef, bool, error) {
+		if dot := strings.IndexByte(path, '.'); dot >= 0 {
+			top := path[:dot]
+			col, ok := colByName[top]
+			if !ok {
+				return RowColumnDef{}, false, fmt.Errorf("collections: row_schema unknown column %q", top)
+			}
+			if col.Type != RowColJSON {
+				return RowColumnDef{}, false, fmt.Errorf("collections: row_schema nested path %q only allowed on json columns", path)
+			}
+			return col, true, nil
+		}
+		col, ok := colByName[path]
+		if !ok {
+			return RowColumnDef{}, false, fmt.Errorf("collections: row_schema unknown column %q", path)
+		}
+		return col, false, nil
+	}
+	for _, op := range mut.Ops {
+		if op.Op == FieldOpRename {
+			return errors.New("collections: row_schema does not allow $rename")
+		}
+		col, nested, err := checkPath(op.Path)
+		if err != nil {
+			return err
+		}
+		if nested {
+			continue
+		}
+		switch op.Op {
+		case FieldOpUnset:
+			if !col.Nullable {
+				return fmt.Errorf("collections: row_schema cannot unset NOT NULL column %q", col.Name)
+			}
+		case FieldOpSet, FieldOpSetOnInsert, FieldOpMin, FieldOpMax:
+			if op.Value.Kind == FieldValueNull {
+				if !col.Nullable {
+					return fmt.Errorf("collections: row_schema column %q is NOT NULL", col.Name)
+				}
+				continue
+			}
+			switch col.Type {
+			case RowColInt64:
+				if op.Value.Kind != FieldValueInt64 && op.Value.Kind != FieldValueInt32 {
+					return fmt.Errorf("collections: row_schema column %q requires int64", col.Name)
+				}
+			case RowColUint64:
+				if (op.Value.Kind != FieldValueInt64 && op.Value.Kind != FieldValueInt32) || op.Value.Int64 < 0 {
+					return fmt.Errorf("collections: row_schema column %q requires non-negative uint64", col.Name)
+				}
+			case RowColFloat64:
+				if op.Value.Kind != FieldValueFloat64 && op.Value.Kind != FieldValueInt64 && op.Value.Kind != FieldValueInt32 {
+					return fmt.Errorf("collections: row_schema column %q requires float64", col.Name)
+				}
+			case RowColBool:
+				if op.Value.Kind != FieldValueBool {
+					return fmt.Errorf("collections: row_schema column %q requires bool", col.Name)
+				}
+			case RowColString:
+				if op.Value.Kind != FieldValueString {
+					return fmt.Errorf("collections: row_schema column %q requires string", col.Name)
+				}
+			case RowColBytes:
+				if op.Value.Kind != FieldValueBytes && op.Value.Kind != FieldValueString {
+					return fmt.Errorf("collections: row_schema column %q requires bytes", col.Name)
+				}
+			case RowColFloat32Vector:
+				if op.Value.Kind != FieldValueRawJSON {
+					return fmt.Errorf("collections: row_schema column %q requires float32_vector", col.Name)
+				}
+			case RowColJSON:
+			}
+		case FieldOpInc, FieldOpMul:
+			if col.Type != RowColInt64 && col.Type != RowColUint64 && col.Type != RowColFloat64 {
+				return fmt.Errorf("collections: row_schema numeric op not allowed on %s column %q", col.Type, col.Name)
+			}
+		case FieldOpPush, FieldOpAddToSet, FieldOpPop, FieldOpPull, FieldOpPullAll:
+			if col.Type != RowColJSON {
+				return fmt.Errorf("collections: row_schema array op not allowed on %s column %q", col.Type, col.Name)
+			}
+		}
+	}
+	return nil
+}

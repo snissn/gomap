@@ -195,6 +195,8 @@ func ValueFromProjectedScalar(ps collections.ProjectedScalar) Value {
 		return Value{Kind: KindFloat64, F64: ps.Float64}
 	case collections.ProjectedScalarString:
 		return Value{Kind: KindString, Bytes: ps.Bytes}
+	case collections.ProjectedScalarBytes:
+		return Value{Kind: KindBytes, Bytes: ps.Bytes}
 	default:
 		if len(ps.Bytes) > 0 {
 			return Value{Kind: KindBytes, Bytes: ps.Bytes}
@@ -253,6 +255,8 @@ func ValueToProjectedScalar(v Value) (collections.ProjectedScalar, bool) {
 		return collections.ProjectedScalar{Kind: collections.ProjectedScalarFloat64, Float64: v.F64}, true
 	case KindString:
 		return collections.ProjectedScalar{Kind: collections.ProjectedScalarString, Bytes: v.Bytes}, true
+	case KindBytes:
+		return collections.ProjectedScalar{Kind: collections.ProjectedScalarBytes, Bytes: v.Bytes}, true
 	default:
 		return collections.ProjectedScalar{}, false
 	}

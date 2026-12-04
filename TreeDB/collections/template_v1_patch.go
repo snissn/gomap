@@ -46,16 +46,22 @@ const (
 	TemplateV1PatchValueJSONNumber
 	TemplateV1PatchValueString
 	TemplateV1PatchValueRawJSON
+	TemplateV1PatchValueUint64
+	TemplateV1PatchValueBytes
+	TemplateV1PatchValueFloat32Vector
 )
 
 // TemplateV1PatchValue is a value-typed field payload with zero interface boxing.
 type TemplateV1PatchValue struct {
-	Kind    TemplateV1PatchValueKind
-	Bool    bool
-	Int64   int64
-	Float64 float64
-	Str     string
-	RawJSON []byte
+	Kind          TemplateV1PatchValueKind
+	Bool          bool
+	Int64         int64
+	Uint64        uint64
+	Float64       float64
+	Str           string
+	Bytes         []byte
+	RawJSON       []byte
+	Float32Vector []float32
 }
 
 // TemplateV1FieldPatch describes one field mutation ($set, $inc, or $unset).
@@ -85,6 +91,42 @@ func PatchSetInt64(path string, val int64) TemplateV1FieldPatch {
 		Value: TemplateV1PatchValue{
 			Kind:  TemplateV1PatchValueInt64,
 			Int64: val,
+		},
+	}
+}
+
+// PatchSetUint64 constructs a $set patch for a native uint64 value.
+func PatchSetUint64(path string, val uint64) TemplateV1FieldPatch {
+	return TemplateV1FieldPatch{
+		Path: path,
+		Op:   TemplateV1PatchSet,
+		Value: TemplateV1PatchValue{
+			Kind:   TemplateV1PatchValueUint64,
+			Uint64: val,
+		},
+	}
+}
+
+// PatchSetBytes constructs a $set patch for a native binary []byte value.
+func PatchSetBytes(path string, val []byte) TemplateV1FieldPatch {
+	return TemplateV1FieldPatch{
+		Path: path,
+		Op:   TemplateV1PatchSet,
+		Value: TemplateV1PatchValue{
+			Kind:  TemplateV1PatchValueBytes,
+			Bytes: val,
+		},
+	}
+}
+
+// PatchSetFloat32Vector constructs a $set patch for a float32 vector value.
+func PatchSetFloat32Vector(path string, val []float32) TemplateV1FieldPatch {
+	return TemplateV1FieldPatch{
+		Path: path,
+		Op:   TemplateV1PatchSet,
+		Value: TemplateV1PatchValue{
+			Kind:          TemplateV1PatchValueFloat32Vector,
+			Float32Vector: val,
 		},
 	}
 }
@@ -386,7 +428,18 @@ func validateTemplateV1PatchOpValue(p *TemplateV1FieldPatch) error {
 	switch p.Op {
 	case TemplateV1PatchSet:
 		switch p.Value.Kind {
-		case TemplateV1PatchValueNull, TemplateV1PatchValueBool, TemplateV1PatchValueInt64, TemplateV1PatchValueString:
+		case TemplateV1PatchValueNull, TemplateV1PatchValueBool, TemplateV1PatchValueInt64, TemplateV1PatchValueUint64, TemplateV1PatchValueString, TemplateV1PatchValueBytes:
+			return nil
+		case TemplateV1PatchValueFloat32Vector:
+			if len(p.Value.Float32Vector) == 0 {
+				return errors.New("collections: template-v1 patch float32_vector cannot be empty")
+			}
+			for _, elem := range p.Value.Float32Vector {
+				f := float64(elem)
+				if math.IsNaN(f) || math.IsInf(f, 0) {
+					return errors.New("collections: template-v1 patch float32_vector cannot contain NaN or Inf")
+				}
+			}
 			return nil
 		case TemplateV1PatchValueFloat64:
 			if math.IsNaN(p.Value.Float64) || math.IsInf(p.Value.Float64, 0) {
@@ -420,7 +473,7 @@ func validateTemplateV1PatchOpValue(p *TemplateV1FieldPatch) error {
 		}
 	case TemplateV1PatchMin, TemplateV1PatchMax:
 		switch p.Value.Kind {
-		case TemplateV1PatchValueNull, TemplateV1PatchValueBool, TemplateV1PatchValueInt64, TemplateV1PatchValueString:
+		case TemplateV1PatchValueNull, TemplateV1PatchValueBool, TemplateV1PatchValueInt64, TemplateV1PatchValueUint64, TemplateV1PatchValueString:
 			return nil
 		case TemplateV1PatchValueFloat64:
 			if math.IsNaN(p.Value.Float64) || math.IsInf(p.Value.Float64, 0) {
@@ -618,10 +671,15 @@ func appendEncodedScalarPatchValue(dst []byte, v TemplateV1PatchValue, numBuf *[
 		}
 		return append(dst, templateV1KindFalse), false, nil
 	case TemplateV1PatchValueInt64:
-		nb := strconv.AppendInt(numBuf[:0], v.Int64, 10)
-		dst = append(dst, templateV1KindJSONNumber)
-		dst = appendTemplateV1Uvarint(dst, uint64(len(nb)))
-		return append(dst, nb...), false, nil
+		var buf [9]byte
+		buf[0] = templateV1KindInt64
+		binary.LittleEndian.PutUint64(buf[1:], uint64(v.Int64))
+		return append(dst, buf[:]...), false, nil
+	case TemplateV1PatchValueUint64:
+		var buf [9]byte
+		buf[0] = templateV1KindUint64
+		binary.LittleEndian.PutUint64(buf[1:], v.Uint64)
+		return append(dst, buf[:]...), false, nil
 	case TemplateV1PatchValueFloat64:
 		dst = append(dst, templateV1KindFloat64)
 		var buf [8]byte
@@ -635,6 +693,20 @@ func appendEncodedScalarPatchValue(dst []byte, v TemplateV1PatchValue, numBuf *[
 		dst = append(dst, templateV1KindString)
 		dst = appendTemplateV1Uvarint(dst, uint64(len(v.Str)))
 		return append(dst, v.Str...), false, nil
+	case TemplateV1PatchValueBytes:
+		dst = append(dst, templateV1KindBytes)
+		dst = appendTemplateV1Uvarint(dst, uint64(len(v.Bytes)))
+		return append(dst, v.Bytes...), false, nil
+	case TemplateV1PatchValueFloat32Vector:
+		dst = append(dst, templateV1KindArray)
+		dst = appendTemplateV1Uvarint(dst, uint64(len(v.Float32Vector)))
+		var buf [9]byte
+		buf[0] = templateV1KindFloat64
+		for _, elem := range v.Float32Vector {
+			binary.BigEndian.PutUint64(buf[1:], math.Float64bits(float64(elem)))
+			dst = append(dst, buf[:]...)
+		}
+		return dst, false, nil
 	case TemplateV1PatchValueRawJSON:
 		trimmed := bytes.TrimSpace(v.RawJSON)
 		if len(trimmed) == 0 {
@@ -688,6 +760,16 @@ func exactInt64EqualsFloat64(i int64, f float64) bool {
 	return int64(f) == i
 }
 
+func exactUint64EqualsFloat64(u uint64, f float64) bool {
+	if math.IsNaN(f) || f < 0 || f >= 18446744073709551616.0 {
+		return false
+	}
+	if math.Trunc(f) != f {
+		return false
+	}
+	return uint64(f) == u
+}
+
 func isIntegerJSONNumberBytes(b []byte) bool {
 	if len(b) == 0 {
 		return false
@@ -705,27 +787,103 @@ func slotNumericEqual(slotRaw []byte, v TemplateV1PatchValue) bool {
 		return false
 	}
 	switch slotRaw[0] {
-	case templateV1KindJSONNumber:
-		if v.Kind != TemplateV1PatchValueFloat64 {
+	case templateV1KindInt64:
+		if len(slotRaw) != 9 {
 			return false
 		}
+		curI := int64(binary.LittleEndian.Uint64(slotRaw[1:9]))
+		switch v.Kind {
+		case TemplateV1PatchValueInt64:
+			return curI == v.Int64
+		case TemplateV1PatchValueUint64:
+			return curI >= 0 && uint64(curI) == v.Uint64
+		case TemplateV1PatchValueFloat64:
+			return exactInt64EqualsFloat64(curI, v.Float64)
+		case TemplateV1PatchValueJSONNumber:
+			trimmed := bytes.TrimSpace(unsafe.Slice(unsafe.StringData(v.Str), len(v.Str)))
+			if vI, ok := parseInt64Bytes(trimmed); ok {
+				return curI == vI
+			}
+			if isIntegerJSONNumberBytes(trimmed) {
+				return false
+			}
+			f, err := parseFloat64Bytes(trimmed)
+			if err != nil {
+				return false
+			}
+			return exactInt64EqualsFloat64(curI, f)
+		}
+	case templateV1KindUint64:
+		if len(slotRaw) != 9 {
+			return false
+		}
+		curU := binary.LittleEndian.Uint64(slotRaw[1:9])
+		switch v.Kind {
+		case TemplateV1PatchValueUint64:
+			return curU == v.Uint64
+		case TemplateV1PatchValueInt64:
+			return v.Int64 >= 0 && curU == uint64(v.Int64)
+		case TemplateV1PatchValueFloat64:
+			return exactUint64EqualsFloat64(curU, v.Float64)
+		case TemplateV1PatchValueJSONNumber:
+			trimmed := bytes.TrimSpace(unsafe.Slice(unsafe.StringData(v.Str), len(v.Str)))
+			if vU, err := strconv.ParseUint(string(trimmed), 10, 64); err == nil {
+				return curU == vU
+			}
+			if isIntegerJSONNumberBytes(trimmed) {
+				return false
+			}
+			f, err := parseFloat64Bytes(trimmed)
+			if err != nil {
+				return false
+			}
+			return exactUint64EqualsFloat64(curU, f)
+		}
+	case templateV1KindJSONNumber:
 		pos := 1
 		n, err := readTemplateV1Uvarint(slotRaw, &pos)
 		if err != nil || pos+int(n) != len(slotRaw) {
 			return false
 		}
 		numBytes := slotRaw[pos : pos+int(n)]
-		if curI, ok := parseInt64Bytes(numBytes); ok {
-			return exactInt64EqualsFloat64(curI, v.Float64)
+		switch v.Kind {
+		case TemplateV1PatchValueInt64:
+			if curI, ok := parseInt64Bytes(numBytes); ok {
+				return curI == v.Int64
+			}
+			if isIntegerJSONNumberBytes(numBytes) {
+				return false
+			}
+			f, err := parseFloat64Bytes(numBytes)
+			if err != nil {
+				return false
+			}
+			return exactInt64EqualsFloat64(v.Int64, f)
+		case TemplateV1PatchValueUint64:
+			if curU, err := strconv.ParseUint(string(numBytes), 10, 64); err == nil {
+				return curU == v.Uint64
+			}
+			if isIntegerJSONNumberBytes(numBytes) {
+				return false
+			}
+			f, err := parseFloat64Bytes(numBytes)
+			if err != nil {
+				return false
+			}
+			return exactUint64EqualsFloat64(v.Uint64, f)
+		case TemplateV1PatchValueFloat64:
+			if curI, ok := parseInt64Bytes(numBytes); ok {
+				return exactInt64EqualsFloat64(curI, v.Float64)
+			}
+			if isIntegerJSONNumberBytes(numBytes) {
+				return false
+			}
+			f, err := parseFloat64Bytes(numBytes)
+			if err != nil {
+				return false
+			}
+			return math.Float64bits(f) == math.Float64bits(v.Float64)
 		}
-		if isIntegerJSONNumberBytes(numBytes) {
-			return false
-		}
-		f, err := parseFloat64Bytes(numBytes)
-		if err != nil {
-			return false
-		}
-		return math.Float64bits(f) == math.Float64bits(v.Float64)
 	case templateV1KindFloat64:
 		if len(slotRaw) != 9 {
 			return false
@@ -734,6 +892,8 @@ func slotNumericEqual(slotRaw []byte, v TemplateV1PatchValue) bool {
 		switch v.Kind {
 		case TemplateV1PatchValueInt64:
 			return exactInt64EqualsFloat64(v.Int64, curF)
+		case TemplateV1PatchValueUint64:
+			return exactUint64EqualsFloat64(v.Uint64, curF)
 		case TemplateV1PatchValueJSONNumber:
 			trimmed := bytes.TrimSpace(unsafe.Slice(unsafe.StringData(v.Str), len(v.Str)))
 			if vI, ok := parseInt64Bytes(trimmed); ok {
@@ -759,6 +919,75 @@ func appendIncSlotValue(dst []byte, existing []byte, delta TemplateV1PatchValue,
 		return dst, false, errors.New("collections: malformed template-v1 slot value")
 	}
 	switch existing[0] {
+	case templateV1KindInt64:
+		if len(existing) != 9 {
+			return dst, false, errors.New("collections: malformed template-v1 int64")
+		}
+		cur := int64(binary.LittleEndian.Uint64(existing[1:9]))
+		if delta.Kind == TemplateV1PatchValueInt64 {
+			d := delta.Int64
+			if d == 0 {
+				return dst, false, nil
+			}
+			if (d > 0 && cur > math.MaxInt64-d) || (d < 0 && cur < math.MinInt64-d) {
+				return dst, false, errors.New("collections: template-v1 $inc int64 overflow")
+			}
+			var buf [9]byte
+			buf[0] = templateV1KindInt64
+			binary.LittleEndian.PutUint64(buf[1:], uint64(cur+d))
+			return append(dst, buf[:]...), true, nil
+		}
+		if delta.Float64 == 0 {
+			return dst, false, nil
+		}
+		nextF := float64(cur) + delta.Float64
+		if math.IsNaN(nextF) || math.IsInf(nextF, 0) {
+			return dst, false, errors.New("collections: template-v1 $inc float64 overflow")
+		}
+		var buf [9]byte
+		buf[0] = templateV1KindFloat64
+		binary.BigEndian.PutUint64(buf[1:], math.Float64bits(nextF))
+		return append(dst, buf[:]...), true, nil
+	case templateV1KindUint64:
+		if len(existing) != 9 {
+			return dst, false, errors.New("collections: malformed template-v1 uint64")
+		}
+		cur := binary.LittleEndian.Uint64(existing[1:9])
+		if delta.Kind == TemplateV1PatchValueInt64 {
+			d := delta.Int64
+			if d == 0 {
+				return dst, false, nil
+			}
+			var next uint64
+			if d > 0 {
+				ud := uint64(d)
+				if cur > math.MaxUint64-ud {
+					return dst, false, errors.New("collections: template-v1 $inc uint64 overflow")
+				}
+				next = cur + ud
+			} else {
+				mag := uint64(-(d + 1)) + 1
+				if cur < mag {
+					return dst, false, errors.New("collections: template-v1 $inc uint64 underflow")
+				}
+				next = cur - mag
+			}
+			var buf [9]byte
+			buf[0] = templateV1KindUint64
+			binary.LittleEndian.PutUint64(buf[1:], next)
+			return append(dst, buf[:]...), true, nil
+		}
+		if delta.Float64 == 0 {
+			return dst, false, nil
+		}
+		nextF := float64(cur) + delta.Float64
+		if math.IsNaN(nextF) || math.IsInf(nextF, 0) {
+			return dst, false, errors.New("collections: template-v1 $inc float64 overflow")
+		}
+		var buf [9]byte
+		buf[0] = templateV1KindFloat64
+		binary.BigEndian.PutUint64(buf[1:], math.Float64bits(nextF))
+		return append(dst, buf[:]...), true, nil
 	case templateV1KindJSONNumber:
 		pos := 1
 		n, err := readTemplateV1Uvarint(existing, &pos)
@@ -875,6 +1104,65 @@ func appendMulSlotValue(dst []byte, existing []byte, factor TemplateV1PatchValue
 		return dst, false, errors.New("collections: malformed template-v1 slot value")
 	}
 	switch existing[0] {
+	case templateV1KindInt64:
+		if len(existing) != 9 {
+			return dst, false, errors.New("collections: malformed template-v1 int64")
+		}
+		cur := int64(binary.LittleEndian.Uint64(existing[1:9]))
+		if factor.Kind == TemplateV1PatchValueInt64 {
+			next, ok := checkedMulInt64Patch(cur, factor.Int64)
+			if !ok {
+				return dst, false, errors.New("collections: template-v1 $mul int64 overflow")
+			}
+			if next == cur {
+				return dst, false, nil
+			}
+			var buf [9]byte
+			buf[0] = templateV1KindInt64
+			binary.LittleEndian.PutUint64(buf[1:], uint64(next))
+			return append(dst, buf[:]...), true, nil
+		}
+		nextF := float64(cur) * factor.Float64
+		if math.IsNaN(nextF) || math.IsInf(nextF, 0) {
+			return dst, false, errors.New("collections: template-v1 $mul float64 overflow")
+		}
+		if exactInt64EqualsFloat64(cur, nextF) {
+			return dst, false, nil
+		}
+		var buf [9]byte
+		buf[0] = templateV1KindFloat64
+		binary.BigEndian.PutUint64(buf[1:], math.Float64bits(nextF))
+		return append(dst, buf[:]...), true, nil
+	case templateV1KindUint64:
+		if len(existing) != 9 {
+			return dst, false, errors.New("collections: malformed template-v1 uint64")
+		}
+		cur := binary.LittleEndian.Uint64(existing[1:9])
+		if factor.Kind == TemplateV1PatchValueInt64 {
+			if factor.Int64 < 0 {
+				return dst, false, errors.New("collections: template-v1 $mul uint64 negative factor")
+			}
+			uf := uint64(factor.Int64)
+			if cur > 0 && uf > 0 && cur > math.MaxUint64/uf {
+				return dst, false, errors.New("collections: template-v1 $mul uint64 overflow")
+			}
+			next := cur * uf
+			if next == cur {
+				return dst, false, nil
+			}
+			var buf [9]byte
+			buf[0] = templateV1KindUint64
+			binary.LittleEndian.PutUint64(buf[1:], next)
+			return append(dst, buf[:]...), true, nil
+		}
+		nextF := float64(cur) * factor.Float64
+		if math.IsNaN(nextF) || math.IsInf(nextF, 0) {
+			return dst, false, errors.New("collections: template-v1 $mul float64 overflow")
+		}
+		var buf [9]byte
+		buf[0] = templateV1KindFloat64
+		binary.BigEndian.PutUint64(buf[1:], math.Float64bits(nextF))
+		return append(dst, buf[:]...), true, nil
 	case templateV1KindJSONNumber:
 		pos := 1
 		n, err := readTemplateV1Uvarint(existing, &pos)
@@ -962,7 +1250,7 @@ func templateV1SlotScalarRank(existing []byte) (int, error) {
 	switch existing[0] {
 	case templateV1KindNull:
 		return 1, nil
-	case templateV1KindJSONNumber, templateV1KindFloat64:
+	case templateV1KindJSONNumber, templateV1KindFloat64, templateV1KindInt64, templateV1KindUint64:
 		return 2, nil
 	case templateV1KindString:
 		return 3, nil
@@ -977,7 +1265,7 @@ func templateV1PatchValueRank(v TemplateV1PatchValue) (int, error) {
 	switch v.Kind {
 	case TemplateV1PatchValueNull:
 		return 1, nil
-	case TemplateV1PatchValueInt64, TemplateV1PatchValueFloat64, TemplateV1PatchValueJSONNumber:
+	case TemplateV1PatchValueInt64, TemplateV1PatchValueUint64, TemplateV1PatchValueFloat64, TemplateV1PatchValueJSONNumber:
 		return 2, nil
 	case TemplateV1PatchValueString:
 		return 3, nil
@@ -1010,7 +1298,24 @@ func compareTemplateV1SlotWithPatchValue(existing []byte, target TemplateV1Patch
 		var ef float64
 		var ei int64
 		var eIsInt bool
-		if existing[0] == templateV1KindJSONNumber {
+		switch existing[0] {
+		case templateV1KindInt64:
+			if len(existing) != 9 {
+				return 0, errors.New("collections: malformed template-v1 int64")
+			}
+			ei = int64(binary.LittleEndian.Uint64(existing[1:9]))
+			eIsInt = true
+			ef = float64(ei)
+		case templateV1KindUint64:
+			if len(existing) != 9 {
+				return 0, errors.New("collections: malformed template-v1 uint64")
+			}
+			eu := binary.LittleEndian.Uint64(existing[1:9])
+			if eu <= math.MaxInt64 {
+				ei, eIsInt = int64(eu), true
+			}
+			ef = float64(eu)
+		case templateV1KindJSONNumber:
 			pos := 1
 			n, err := readTemplateV1Uvarint(existing, &pos)
 			if err != nil || n > uint64(len(existing)-pos) || pos+int(n) != len(existing) {
@@ -1026,7 +1331,7 @@ func compareTemplateV1SlotWithPatchValue(existing []byte, target TemplateV1Patch
 					return 0, err
 				}
 			}
-		} else {
+		default:
 			if len(existing) != 9 {
 				return 0, errors.New("collections: malformed template-v1 float64")
 			}
@@ -1039,6 +1344,11 @@ func compareTemplateV1SlotWithPatchValue(existing []byte, target TemplateV1Patch
 		case TemplateV1PatchValueInt64:
 			ti, tIsInt = target.Int64, true
 			tf = float64(target.Int64)
+		case TemplateV1PatchValueUint64:
+			if target.Uint64 <= math.MaxInt64 {
+				ti, tIsInt = int64(target.Uint64), true
+			}
+			tf = float64(target.Uint64)
 		case TemplateV1PatchValueFloat64:
 			tf = target.Float64
 		case TemplateV1PatchValueJSONNumber:
@@ -1226,7 +1536,7 @@ func patchSlottedRootFastPath(
 		return nil, false, false, false, err
 	}
 	fieldCount := len(tpl.fields)
-	if fieldCount < td1sSlottedMinFields {
+	if fieldCount < 1 {
 		return nil, false, false, true, nil
 	}
 	table, fieldValues, err := td1sSplitSlottedBody(root.values, root.wide, fieldCount)
@@ -1637,7 +1947,7 @@ func patchSlottedNestedFastPath(
 		return dst, false, false, err
 	}
 	fieldCount := len(tpl.fields)
-	if fieldCount < td1sSlottedMinFields {
+	if fieldCount < 1 {
 		return dst, false, true, nil
 	}
 	table, fieldValues, err := td1sSplitSlottedBody(obj.values, obj.wide, fieldCount)
@@ -2170,12 +2480,12 @@ func (b *patchGeneralBuilder) buildPatchedObject(
 	return obj, nil
 }
 
-func emitStoredPatchedObject(dst []byte, obj *patchedTemplateObject, isRoot bool) ([]byte, error) {
+func emitStoredPatchedObject(dst []byte, obj *patchedTemplateObject, isRoot bool, forceSlottedRoot bool) ([]byte, error) {
 	if obj.persisted == nil {
 		return nil, errors.New("collections: missing persisted template ID for stored object")
 	}
 	fieldCount := len(obj.fields)
-	slotted := fieldCount >= td1sSlottedMinFields
+	slotted := fieldCount >= td1sSlottedMinFields || (isRoot && forceSlottedRoot && fieldCount >= 1)
 	var valBuf []byte
 	var offsets []int
 	if slotted {
@@ -2188,7 +2498,7 @@ func emitStoredPatchedObject(dst []byte, obj *patchedTemplateObject, isRoot bool
 		v := &obj.values[i]
 		if v.childObj != nil {
 			var err error
-			valBuf, err = emitStoredPatchedObject(valBuf, v.childObj, false)
+			valBuf, err = emitStoredPatchedObject(valBuf, v.childObj, false, false)
 			if err != nil {
 				return nil, err
 			}
@@ -2237,13 +2547,13 @@ func appendStoredValueAsHashValue(dst []byte, raw []byte, pos *int, resolver tem
 	case templateV1KindNull, templateV1KindFalse, templateV1KindTrue:
 		*pos++
 		return append(dst, kind), nil
-	case templateV1KindFloat64:
+	case templateV1KindFloat64, templateV1KindInt64, templateV1KindUint64:
 		if len(raw)-start < 9 {
-			return nil, errors.New("collections: malformed template-v1 float64")
+			return nil, errors.New("collections: malformed template-v1 number")
 		}
 		*pos += 9
 		return append(dst, raw[start:*pos]...), nil
-	case templateV1KindString, templateV1KindJSONNumber:
+	case templateV1KindString, templateV1KindJSONNumber, templateV1KindBytes:
 		*pos++
 		n, err := readTemplateV1Uvarint(raw, pos)
 		if err != nil || n > uint64(len(raw)-*pos) {
@@ -2369,7 +2679,7 @@ func patchTemplateV1General(
 	}
 
 	if !b.needsNewTemplate {
-		out, err := emitStoredPatchedObject(dst[:0], patchedRoot, true)
+		out, err := emitStoredPatchedObject(dst[:0], patchedRoot, true, root.slotted)
 		if err != nil {
 			return nil, false, TemplateV1PatchStats{}, err
 		}
@@ -2405,14 +2715,25 @@ func patchTemplateV1General(
 // UpdateTemplateV1Patch applies value-typed field patches ($set/$inc/$unset) to
 // a single document in a template-v1 collection.
 func (c *Collection) UpdateTemplateV1Patch(docID []byte, patches []TemplateV1FieldPatch) (matched, modified bool, stats TemplateV1PatchStats, err error) {
+	return c.updateTemplateV1PatchValidated(docID, patches, false)
+}
+
+func (c *Collection) updateTemplateV1PatchValidated(docID []byte, patches []TemplateV1FieldPatch, prevalidated bool) (matched, modified bool, stats TemplateV1PatchStats, err error) {
 	if c == nil {
 		return false, false, TemplateV1PatchStats{}, errCollectionNil
+	}
+	if !prevalidated {
+		if schema := c.currentMeta().Options.RowSchema; schema != nil {
+			if err := validateTemplateV1PatchesAgainstRowSchema(patches, schema); err != nil {
+				return false, false, TemplateV1PatchStats{}, err
+			}
+		}
 	}
 	if c.nativeJSON == nil {
 		return c.legacyUpdateTemplateV1PatchSingle(docID, patches)
 	}
 	items := [1]TemplateV1PatchBatchItem{{DocumentID: docID, Patches: patches}}
-	results, stats, err := c.UpdateTemplateV1PatchBatch(items[:])
+	results, stats, err := c.updateTemplateV1PatchBatchValidated(items[:], true)
 	if err != nil {
 		return false, false, TemplateV1PatchStats{}, err
 	}
@@ -2425,8 +2746,21 @@ func (c *Collection) UpdateTemplateV1Patch(docID []byte, patches []TemplateV1Fie
 // UpdateTemplateV1PatchBatch applies value-typed field patches ($set/$inc/$unset)
 // atomically across a batch of documents in a template-v1 collection.
 func (c *Collection) UpdateTemplateV1PatchBatch(items []TemplateV1PatchBatchItem) ([]UpdateBatchResult, TemplateV1PatchStats, error) {
+	return c.updateTemplateV1PatchBatchValidated(items, false)
+}
+
+func (c *Collection) updateTemplateV1PatchBatchValidated(items []TemplateV1PatchBatchItem, prevalidated bool) ([]UpdateBatchResult, TemplateV1PatchStats, error) {
 	if c == nil {
 		return nil, TemplateV1PatchStats{}, errCollectionNil
+	}
+	if !prevalidated {
+		if schema := c.currentMeta().Options.RowSchema; schema != nil {
+			for i := range items {
+				if err := validateTemplateV1PatchesAgainstRowSchema(items[i].Patches, schema); err != nil {
+					return nil, TemplateV1PatchStats{}, err
+				}
+			}
+		}
 	}
 	if c.nativeJSON != nil {
 		return c.nativeUpdateTemplateV1PatchBatch(items)

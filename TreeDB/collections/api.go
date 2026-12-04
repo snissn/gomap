@@ -400,6 +400,7 @@ func collectionPlannerOptionsForDB(db *backenddb.DB, meta CollectionMeta) (colle
 		db:                      db,
 		allowArrayValuesInIndex: meta.Options.AllowArrayValuesInIndex,
 		documentFormat:          documentFormat,
+		rowSchema:               meta.Options.RowSchema,
 		dataStoragePolicy:       dataPolicy,
 		indexStateStoragePolicy: indexStatePolicy,
 	}, nil
@@ -517,6 +518,9 @@ type Collection struct {
 
 	onlineVectorStateMu sync.Mutex
 	onlineVectorState   *onlineVectorCollectionState
+
+	rowSchemaCompiled atomic.Pointer[compiledRowSchema]
+	rowTemplateID     atomic.Uint64
 }
 
 // CollectionDocumentScanStats describes the most recent ScanDocumentsFunc
@@ -585,6 +589,16 @@ func (m *StoredDocumentJSONMaterializer) Close() error {
 	m.nativeRead = nil
 	m.templateResolver = nil
 	return closeFn()
+}
+
+func (m *StoredDocumentJSONMaterializer) activeTemplateV1Resolver() templateV1Resolver {
+	if m == nil {
+		return nil
+	}
+	if m.nativeRead != nil {
+		return m.nativeRead.templateResolver(func(uint64) error { return nil })
+	}
+	return m.templateResolver
 }
 
 // DocumentFormat returns the collection storage format this materializer was
@@ -1305,6 +1319,9 @@ type CollectionOptions struct {
 	// preserves legacy backward-compatible inference and defaults.
 	Engine         CollectionEngine `json:"engine,omitempty"`
 	DocumentFormat DocumentFormat   `json:"document_format,omitempty"`
+	// RowSchema declares an optional strict column schema for EngineRow and
+	// EngineHybrid collections backed by native binary TD1D storage.
+	RowSchema *RowSchema `json:"row_schema,omitempty"`
 	// PrimaryLayout declares whether the collection stores full primary rows
 	// ("row") or column-shredded parts ("column_shredded"). Empty defaults to
 	// row-primary unless a shredded ColumnStore is explicitly configured.
@@ -5635,15 +5652,28 @@ func (c *Collection) canUseCommandWALIndexedInsertBuffer(meta CollectionMeta, fo
 		return false
 	}
 	switch normalizedDocumentFormat(format) {
-	case DocumentFormatJSON, DocumentFormatBSON:
+	case DocumentFormatJSON, DocumentFormatBSON, DocumentFormatTemplateV1:
 		return true
 	default:
 		return false
 	}
 }
 
-func (c *Collection) canBufferCommandWALIndexedInsertBatch(meta CollectionMeta, format DocumentFormat, commandWALIntent *backenddb.CommandWALIntent, documentCount int) bool {
+func templateV1BatchHasInputEnvelope(documents [][]byte) bool {
+	for _, doc := range documents {
+		if len(doc) >= 4 && doc[0] == 'T' && doc[1] == 'D' && doc[2] == '1' && doc[3] == 'I' {
+			return true
+		}
+	}
+	return false
+}
+
+func (c *Collection) canBufferCommandWALIndexedInsertBatch(meta CollectionMeta, format DocumentFormat, commandWALIntent *backenddb.CommandWALIntent, documents [][]byte) bool {
+	documentCount := len(documents)
 	if documentCount <= 0 || !c.canUseCommandWALIndexedInsertBuffer(meta, format, commandWALIntent) {
+		return false
+	}
+	if normalizedDocumentFormat(format) == DocumentFormatTemplateV1 && templateV1BatchHasInputEnvelope(documents) {
 		return false
 	}
 	return documentCount < DefaultIndexedWriteMemtableDirectBatchDocuments ||
@@ -12470,6 +12500,10 @@ func (c *Collection) insertBatchWithStats(ids, documents [][]byte) ([][]byte, Co
 // EncodeDocument calls on the same encoder can then emit compact TD1D stored
 // documents directly instead of hash-addressed TD1H insert documents.
 func (c *Collection) InsertBatchWithTemplateV1Encoder(ids, documents [][]byte, encoder *TemplateV1Encoder) ([][]byte, error) {
+	return c.insertBatchWithTemplateV1EncoderTrusted(ids, documents, encoder, false)
+}
+
+func (c *Collection) insertBatchWithTemplateV1EncoderTrusted(ids, documents [][]byte, encoder *TemplateV1Encoder, trustedRowSchema bool) ([][]byte, error) {
 	if encoder == nil {
 		return nil, errors.New("collections: template-v1 encoder cannot be nil")
 	}
@@ -12481,8 +12515,13 @@ func (c *Collection) InsertBatchWithTemplateV1Encoder(ids, documents [][]byte, e
 	admissionState := c.lockCollectionCommandWALAdmission()
 	admission := &admissionState
 	defer admission.unlock()
-	resultIDs, err := c.insertBatchSchemaLocked(ids, documents, false, encoder, admission)
-	if err == nil {
+	needResultIDs := !trustedRowSchema || len(c.currentMeta().VectorIndexes) > 0
+	resultIDs, err := c.insertBatchWithCommandWALIntentSchemaLocked(ids, documents, false, encoder, nil, insertBatchExecutionOptions{
+		admission:        admission,
+		returnResultIDs:  needResultIDs,
+		trustedRowSchema: trustedRowSchema,
+	})
+	if err == nil && len(resultIDs) > 0 {
 		err = commitAmbiguousError("InsertBatchWithTemplateV1Encoder vector index maintenance", c.notifyVectorIndexesUpsert(resultIDs))
 	}
 	return resultIDs, c.invalidateVectorIndexCoverageOnAcceptedMutation(err)
@@ -12772,6 +12811,7 @@ type insertBatchExecutionOptions struct {
 	returnResultIDs          bool
 	insertStats              *CollectionInsertStats
 	trustedFloat32Projection *trustedFloat32Projection
+	trustedRowSchema         bool
 	prepared                 *PreparedInsertBatch
 	templateEncoder          *TemplateV1Encoder
 	rawCommandDocuments      [][]byte
@@ -13421,7 +13461,7 @@ func (c *Collection) insertBatchOnceWithLockState(
 	commandWALNoIndexBufferEnabled := c.canUseCommandWALNoIndexInsertBuffer(meta, plannerOptions.documentFormat, commandWALIntent)
 	commandWALNoIndexBufferedMode := c.canBufferCommandWALNoIndexInsertBatch(meta, plannerOptions.documentFormat, commandWALIntent, len(documents))
 	commandWALIndexedBufferEnabled := c.canUseCommandWALIndexedInsertBuffer(meta, plannerOptions.documentFormat, commandWALIntent)
-	commandWALIndexedBufferedMode := c.canBufferCommandWALIndexedInsertBatch(meta, plannerOptions.documentFormat, commandWALIntent, len(documents))
+	commandWALIndexedBufferedMode := c.canBufferCommandWALIndexedInsertBatch(meta, plannerOptions.documentFormat, commandWALIntent, documents)
 	commandWALBufferedMode := commandWALNoIndexBufferedMode || commandWALIndexedBufferedMode
 	indexedMemtablesEnabled := (!commandWALActive && c.shouldBufferIndexedInserts(meta)) || commandWALNoIndexBufferEnabled || commandWALIndexedBufferEnabled
 	bufferIndexedInserts := (!commandWALActive && c.shouldBufferIndexedInsertBatch(meta, len(documents))) || commandWALBufferedMode
@@ -13477,7 +13517,7 @@ func (c *Collection) insertBatchOnceWithLockState(
 		commandWALNoIndexBufferEnabled = c.canUseCommandWALNoIndexInsertBuffer(meta, plannerOptions.documentFormat, commandWALIntent)
 		commandWALNoIndexBufferedMode = c.canBufferCommandWALNoIndexInsertBatch(meta, plannerOptions.documentFormat, commandWALIntent, len(documents))
 		commandWALIndexedBufferEnabled = c.canUseCommandWALIndexedInsertBuffer(meta, plannerOptions.documentFormat, commandWALIntent)
-		commandWALIndexedBufferedMode = c.canBufferCommandWALIndexedInsertBatch(meta, plannerOptions.documentFormat, commandWALIntent, len(documents))
+		commandWALIndexedBufferedMode = c.canBufferCommandWALIndexedInsertBatch(meta, plannerOptions.documentFormat, commandWALIntent, documents)
 		commandWALBufferedMode = commandWALNoIndexBufferedMode || commandWALIndexedBufferedMode
 		indexedMemtablesEnabled = (!commandWALActive && c.shouldBufferIndexedInserts(meta)) || commandWALNoIndexBufferEnabled || commandWALIndexedBufferEnabled
 		bufferIndexedInserts = (!commandWALActive && c.shouldBufferIndexedInsertBatch(meta, len(documents))) || commandWALBufferedMode
@@ -13504,7 +13544,7 @@ func (c *Collection) insertBatchOnceWithLockState(
 				commandWALNoIndexBufferEnabled = c.canUseCommandWALNoIndexInsertBuffer(meta, plannerOptions.documentFormat, commandWALIntent)
 				commandWALNoIndexBufferedMode = c.canBufferCommandWALNoIndexInsertBatch(meta, plannerOptions.documentFormat, commandWALIntent, len(documents))
 				commandWALIndexedBufferEnabled = c.canUseCommandWALIndexedInsertBuffer(meta, plannerOptions.documentFormat, commandWALIntent)
-				commandWALIndexedBufferedMode = c.canBufferCommandWALIndexedInsertBatch(meta, plannerOptions.documentFormat, commandWALIntent, len(documents))
+				commandWALIndexedBufferedMode = c.canBufferCommandWALIndexedInsertBatch(meta, plannerOptions.documentFormat, commandWALIntent, documents)
 				commandWALBufferedMode = commandWALNoIndexBufferedMode || commandWALIndexedBufferedMode
 				indexedMemtablesEnabled = (!commandWALActive && c.shouldBufferIndexedInserts(meta)) || commandWALNoIndexBufferEnabled || commandWALIndexedBufferEnabled
 				bufferIndexedInserts = (!commandWALActive && c.shouldBufferIndexedInsertBatch(meta, len(documents))) || commandWALBufferedMode
@@ -13533,6 +13573,7 @@ func (c *Collection) insertBatchOnceWithLockState(
 		}
 	}
 	plannerOptions.typedProjection = execOpts.trustedFloat32Projection
+	plannerOptions.trustedRowSchema = execOpts.trustedRowSchema
 	baseSystemRoot := snapshotSystemRoot(snap)
 	baseCommitSeq := snapshotCommitSeq(snap)
 	if len(meta.Indexes) == 0 && !commandWALIndexedBufferedMode && execOpts.splitInsert == nil && !commandWALNoIndexBufferedMode {
@@ -21222,6 +21263,20 @@ func (c *Collection) buildUpdateBatchPlan(items []updateBatchItem, mode updateBa
 		preparedDocuments = changedDocuments
 	} else {
 		var err error
+		if plannerOptions.rowSchema != nil {
+			allTemplatePatches := true
+			for i := range changed {
+				if !items[changed[i].itemIndex].allowTemplateV1StoredDocument {
+					allTemplatePatches = false
+					break
+				}
+			}
+			if allTemplatePatches {
+				plannerOptions.trustedRowSchema = true
+			} else if compiled := c.rowSchemaCompiled.Load(); compiled != nil {
+				plannerOptions.compiledRowSchema = compiled
+			}
+		}
 		preparedDocuments, templateRecords, _, templateResolver, err = prepareInsertDocuments(changedDocuments, plannerOptions)
 		stats.PrepareDocuments += updateBatchStatsSince(detailedStats, phaseStart)
 		if err != nil {
