@@ -77,10 +77,18 @@ func (m *CollectionManager) dropCollectionWithCommandWALIntent(name string, repl
 	}
 
 	var (
-		coord            *collectionSchemaCoordinator
-		schemaLocked     bool
-		releaseAsyncHold func()
+		coord                 *collectionSchemaCoordinator
+		schemaLocked          bool
+		releaseAsyncHold      func()
+		inlineUnlocks         [2]collectionMutationUnlock
+		domainMutationUnlocks = inlineUnlocks[:0]
 	)
+	releaseDomainMutationLocks := func() {
+		for i := len(domainMutationUnlocks) - 1; i >= 0; i-- {
+			domainMutationUnlocks[i].Unlock()
+		}
+		domainMutationUnlocks = domainMutationUnlocks[:0]
+	}
 	if replay == nil {
 		coord = collectionSchemaCoordinatorForDBCollection(m.db, name)
 		if coord != nil {
@@ -89,6 +97,7 @@ func (m *CollectionManager) dropCollectionWithCommandWALIntent(name string, repl
 		}
 	}
 	defer func() {
+		releaseDomainMutationLocks()
 		if schemaLocked {
 			coord.schemaMu.Unlock()
 		}
@@ -139,14 +148,19 @@ func (m *CollectionManager) dropCollectionWithCommandWALIntent(name string, repl
 
 	// Without CommandWAL (e.g. no_wal_fast), buffered writes in retiring
 	// domains are purely in-memory and belong solely to the collection being
-	// dropped. Hold and wait for any already-running async flush before reading
-	// the catalog snapshot so catalog.roots/rootOverlays are exact, without
-	// wastefully flushing buffered writes to disk right before tombstoning.
+	// dropped. Hold and wait for any already-running async flush, then acquire
+	// each retiring domain's mutation lock before reading the catalog snapshot
+	// so neither async flushes nor concurrent synchronous FlushAll()/Flush()
+	// calls can publish new roots after the snapshot is taken or resurrect
+	// dropped documents after tombstone publication.
 	skipDomainFlush := !m.db.CommandWALEnabled() && replay == nil
 	if skipDomainFlush && len(retiringDomains) > 0 {
 		releaseAsyncHold = m.holdIndexedAsyncFlushForSync(retiringDomains)
 		for _, domain := range retiringDomains {
 			domain.waitIndexedAsyncFlush()
+		}
+		for _, domain := range retiringDomains {
+			domainMutationUnlocks = append(domainMutationUnlocks, lockCollectionDomainMutation(domain))
 		}
 	}
 
@@ -292,7 +306,7 @@ func (m *CollectionManager) dropCollectionWithCommandWALIntent(name string, repl
 		domain.dropped.Store(true)
 		domain.closingWrites.Store(true)
 		if skipDomainFlush {
-			discardDroppedCollectionWriteDomain(domain)
+			discardDroppedCollectionWriteDomainMutationLocked(domain)
 		}
 		if owner := domain.manager; owner != nil {
 			owner.domainMu.Lock()
@@ -313,6 +327,8 @@ func (m *CollectionManager) dropCollectionWithCommandWALIntent(name string, repl
 		m.domainMu.Unlock()
 	}
 
+	releaseDomainMutationLocks()
+
 	// Release schemaMu before draining/stopping update combiners so workers
 	// waiting on lockCollectionSchemaRead can unblock, observe dropped=true,
 	// fail closed, and exit cleanly without deadlocking.
@@ -327,15 +343,14 @@ func (m *CollectionManager) dropCollectionWithCommandWALIntent(name string, repl
 	return true, nil
 }
 
-// discardDroppedCollectionWriteDomain clears any unpersisted in-memory buffers
-// on a retiring write domain after its collection tombstones have published so
-// stale handles cannot resurrect dropped documents on a subsequent Flush().
-func discardDroppedCollectionWriteDomain(domain *collectionWriteDomain) {
+// discardDroppedCollectionWriteDomainMutationLocked clears any unpersisted
+// in-memory buffers on a retiring write domain after its collection tombstones
+// have published so stale handles cannot resurrect dropped documents on a
+// subsequent Flush() or FlushAll(). Caller must hold domain.mutationMu.
+func discardDroppedCollectionWriteDomainMutationLocked(domain *collectionWriteDomain) {
 	if domain == nil {
 		return
 	}
-	unlockMutation := lockCollectionDomainMutation(domain)
-	defer unlockMutation.Unlock()
 	domain.mu.Lock()
 	defer domain.mu.Unlock()
 	domain.setBufferedCountLocked(0)

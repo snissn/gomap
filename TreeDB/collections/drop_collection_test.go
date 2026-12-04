@@ -584,3 +584,96 @@ func TestDropCollectionsByPrefix(t *testing.T) {
 		})
 	}
 }
+
+func TestDropCollectionConcurrentFlushAllCannotResurrectInNoWALFast(t *testing.T) {
+	dir := t.TempDir()
+	db, err := backenddb.Open(backenddb.Options{
+		Dir:        dir,
+		CommandWAL: false,
+		Durability: backenddb.DurabilityWALOffRelaxed,
+	})
+	if err != nil {
+		t.Fatalf("open db: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+
+	mgr := NewCollectionManager(db)
+	defer func() { _ = mgr.Close() }()
+
+	meta := &CollectionMeta{
+		Name: "app.flushall_race",
+		Options: CollectionOptions{
+			DocumentFormat:        DocumentFormatJSON,
+			BufferedIndexedWrites: true,
+		},
+		Indexes: []IndexDefinition{
+			{Name: "tag_1", Field: "tag", ValueType: IndexValueString},
+		},
+	}
+	if _, err := mgr.CreateCollection(meta); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection(meta.Name)
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+	// Buffer k1 in memory without flushing so no collection_root exists on disk yet.
+	if _, err := col.Insert([]byte("k1"), []byte(`{"_id":"k1","tag":"buffered"}`)); err != nil {
+		t.Fatalf("Insert k1: %v", err)
+	}
+
+	var triggered atomic.Bool
+	flushDone := make(chan error, 1)
+	restore := setTestCollectionCatalogLoadHookForTest(func(ctx collectionCatalogLoadFaultContext) error {
+		if ctx.Collection == meta.Name && ctx.Stage == collectionCatalogLoadFaultMeta && triggered.CompareAndSwap(false, true) {
+			started := make(chan struct{})
+			go func() {
+				close(started)
+				flushDone <- mgr.FlushAll()
+			}()
+			<-started
+			// Give FlushAll time to reach domain.mutationMu; it must stay
+			// blocked until DropCollection finishes publishing tombstones and
+			// discards the retiring write domain.
+			select {
+			case err := <-flushDone:
+				return fmt.Errorf("FlushAll completed before DropCollection released domain mutation lock (err=%v)", err)
+			case <-time.After(25 * time.Millisecond):
+			}
+		}
+		return nil
+	})
+	defer restore()
+
+	dropped, err := mgr.DropCollection(meta.Name)
+	if err != nil || !dropped {
+		t.Fatalf("DropCollection dropped=%v err=%v", dropped, err)
+	}
+	if !triggered.Load() {
+		t.Fatal("catalog load hook did not trigger during DropCollection")
+	}
+	select {
+	case flushErr := <-flushDone:
+		if flushErr != nil {
+			t.Fatalf("concurrent FlushAll failed: %v", flushErr)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("concurrent FlushAll did not finish after DropCollection")
+	}
+
+	// Recreate the same collection name and verify k1 was NOT resurrected.
+	if _, err := mgr.CreateCollection(meta); err != nil {
+		t.Fatalf("recreate CreateCollection: %v", err)
+	}
+	recreated, err := mgr.OpenCollection(meta.Name)
+	if err != nil {
+		t.Fatalf("recreated OpenCollection: %v", err)
+	}
+	doc, err := recreated.Get([]byte("k1"))
+	if err != nil {
+		t.Fatalf("recreated Get(k1): %v", err)
+	}
+	if len(doc) != 0 {
+		t.Fatalf("concurrent FlushAll resurrected dropped document: %q", doc)
+	}
+}
