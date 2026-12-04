@@ -626,6 +626,51 @@ func TestEstimatedDocumentCount_DeleteChunkedDocument(t *testing.T) {
 	assertEstimatedAndEmptyCount(t, col, 0, "after-delete-chunked")
 }
 
+func TestEstimatedDocumentCount_PreparedInsertCommitWithSealReceipt(t *testing.T) {
+	db, err := backenddb.Open(backenddb.Options{Dir: t.TempDir()})
+	if err != nil {
+		t.Fatalf("open legacy db: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+	mgr := NewCollectionManager(db)
+	defer func() { _ = mgr.Close() }()
+
+	_, err = mgr.CreateCollection(&CollectionMeta{
+		Name:    "prep_items",
+		Options: CollectionOptions{DocumentFormat: DocumentFormatJSON},
+	})
+	if err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection("prep_items")
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+
+	// Initialize cached liveDocCount to 0.
+	assertEstimatedAndEmptyCount(t, col, 0, "before-prepared-insert")
+
+	prepared, err := col.PrepareInsertBatchOwned(
+		[][]byte{[]byte("p1")},
+		[][]byte{[]byte(`{"_id":"p1","age":30}`)},
+		preparedInsertTestRequestLimit,
+	)
+	if err != nil {
+		t.Fatalf("PrepareInsertBatchOwned: %v", err)
+	}
+	ids, receipt, err := prepared.CommitWithSealReceipt()
+	if err != nil {
+		t.Fatalf("CommitWithSealReceipt: %v", err)
+	}
+	if err := receipt.Wait(context.Background()); err != nil {
+		t.Fatalf("receipt.Wait: %v", err)
+	}
+	if len(ids) != 1 {
+		t.Fatalf("CommitWithSealReceipt returned %d ids want 1", len(ids))
+	}
+	assertEstimatedAndEmptyCount(t, col, 1, "after-prepared-insert")
+}
+
 func BenchmarkEstimatedDocumentCount(b *testing.B) {
 	sizes := []int{100, 5000}
 	modes := []struct {
