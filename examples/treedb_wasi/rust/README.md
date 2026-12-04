@@ -28,3 +28,14 @@ root=$(mktemp -d)
 The Rust host acquires a nonblocking Linux exclusive flock on the actual root directory descriptor and preopens that same directory as guest `/`. The guest opens only `/db`. The custom `treedb_host.lease_present` import checks the live preopen owner. The `treedb_host.sync_dir` import only accepts `/` or normalized `/db` paths, opens nested directories relative to the held descriptor without following symlinks, and reports success only after `File::sync_all` succeeds. No cwd, host environment, or network is inherited; runtime diagnostics may go to stderr. The flock coordinates cooperating Rust hosts on this exact root; do not open the same files concurrently by a different tool that ignores this lease. This example is not intended to load an untrusted module.
 
 The Rust code verifies checked copies from and to Wasm linear memory. `treedb_call` returns nonnegative output length, -1 for missing key, or -2 for guest error. The input/output pointer and capacity come from `treedb_buffer` and `treedb_capacity`; guest error text length comes from `treedb_error_len`. Set encodes a pair as little-endian u32 length of each field, followed by the binary key and value. Batch prepends the u32 pair count; scan supplies lower and upper bounds as a pair and returns counted ordered pairs. The `probe` command exercises only lifecycle and import/export ABI; it is not a storage test.
+
+## Benchmark runner
+
+With the same engine and host binaries, run this against a separate fresh private root per trial:
+
+```sh
+root=$(mktemp -d)
+./treedb-rust-wasi /path/to/treedb.wasm "$root" bench 1024 --echo
+```
+
+The benchmark writes `n` individual synced records and another `n` records in 64-row synced batches, checkpoints, warms and byte-checks `n` permuted point reads, then measures the same checked points and 64-row half-open scans. Both key ranges use 8-byte big-endian absolute indices; value byte `j` is `(key_index*17+j*29+7) & 255`. `n` is a power of 2 from 64 to 65536 (default 1024). Startup includes Wasm read, compilation and initialization and is separated from Open, checkpoint, and operation phases. Scan and batch throughput count rows; request latency percentiles count the entire 64-row call. The optional echo phase times a checked 128-byte round trip to the guest with no database access; it is not a database read benchmark.
