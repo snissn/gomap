@@ -285,19 +285,37 @@ const (
 	FilterOpLt
 	FilterOpLte
 	FilterOpIn
+	FilterOpNe
+	FilterOpNin
+	FilterOpExists
+	FilterOpRegex
+	FilterOpElemMatch
+	FilterOpSize
+	FilterOpType
+	FilterOpAll
+	FilterOpMod
 )
 
-// FieldPredicate matches a single field against a scalar value or set of values.
+// FieldPredicate matches a single field against a scalar value, set of values,
+// regex, array predicate, type mask, or modulo constraint.
 type FieldPredicate struct {
-	Field  string
-	Op     FilterOp
-	Value  FieldValue
-	Values []FieldValue // used by FilterOpIn
+	Field        string
+	Op           FilterOp
+	Value        FieldValue
+	Values       []FieldValue    // used by FilterOpIn, FilterOpNin, FilterOpAll, FilterOpType
+	RegexOptions string          // used by FilterOpRegex ("i", "m", "s")
+	ElemMatch    *DocumentFilter // used by FilterOpElemMatch
+	ModDivisor   int64           // used by FilterOpMod (must be != 0)
+	ModRemainder int64           // used by FilterOpMod
 }
 
-// DocumentFilter is an AND-conjunction of FieldPredicates with an optional scan cap.
+// DocumentFilter is an AND-conjunction of FieldPredicates and optional logical
+// combinators ($or, $nor, $not) with an optional scan cap.
 type DocumentFilter struct {
 	Predicates       []FieldPredicate
+	Or               []DocumentFilter
+	Nor              []DocumentFilter
+	Not              *DocumentFilter
 	MaxScanDocuments int
 }
 
@@ -446,7 +464,7 @@ func (c *Collection) upsertMutatedDocument(id []byte, format DocumentFormat, fil
 	}
 	// If this upsert came from a filtered mutation, atomically recheck the filter
 	// against the existing document rather than modifying a non-matching doc.
-	if filter != nil && len(filter.Predicates) > 0 {
+	if filter != nil && !filter.IsEmpty() {
 		matched, modified, mErr := c.mutateIfFilterMatches(id, format, *filter, mut)
 		if mErr != nil {
 			return MutateResult{}, mErr
@@ -494,6 +512,10 @@ func (c *Collection) MutateByFilter(ctx context.Context, filter DocumentFilter, 
 		return MutateResult{}, err
 	}
 	if err := mut.Validate(); err != nil {
+		return MutateResult{}, err
+	}
+	compiledFilter, err := compileDocumentFilter(filter)
+	if err != nil {
 		return MutateResult{}, err
 	}
 	maxScan := opts.MaxScanDocuments
@@ -555,7 +577,7 @@ func (c *Collection) MutateByFilter(ctx context.Context, filter DocumentFilter, 
 
 	// Multi-document filter update: chunked batch execution for high throughput.
 	var total MatchedModifiedAccumulator
-	if format == DocumentFormatTemplateV1 && len(filter.Predicates) == 0 {
+	if format == DocumentFormatTemplateV1 && filter.IsEmpty() {
 		if patches, ok := documentMutationToTemplateV1Patches(mut); ok {
 			items := make([]TemplateV1PatchBatchItem, 0, min(batchSize, len(candidateIDs)))
 			for start := 0; start < len(candidateIDs); start += batchSize {
@@ -621,7 +643,7 @@ func (c *Collection) MutateByFilter(ctx context.Context, filter DocumentFilter, 
 				DocumentID: docID,
 				Update: func(current []byte) ([]byte, bool, error) {
 					matchedFlags[slot] = false
-					ok, err := matchStoredDocumentFilter(format, current, filter, mat, &jsonScratch)
+					ok, err := matchCompiledStoredDocumentFilter(format, current, compiledFilter, mat, &jsonScratch)
 					if err != nil || !ok {
 						return nil, false, err
 					}
@@ -663,6 +685,10 @@ func (a MatchedModifiedAccumulator) result() MutateResult {
 }
 
 func (c *Collection) mutateIfFilterMatches(id []byte, format DocumentFormat, filter DocumentFilter, mut DocumentMutation) (bool, bool, error) {
+	compiledFilter, err := compileDocumentFilter(filter)
+	if err != nil {
+		return false, false, err
+	}
 	var mat *StoredDocumentJSONMaterializer
 	if format == DocumentFormatTemplateV1 {
 		var err error
@@ -675,7 +701,7 @@ func (c *Collection) mutateIfFilterMatches(id []byte, format DocumentFormat, fil
 	var jsonScratch []byte
 	filterMatched := false
 	_, modified, err := c.Update(id, func(current []byte) ([]byte, bool, error) {
-		ok, err := matchStoredDocumentFilter(format, current, filter, mat, &jsonScratch)
+		ok, err := matchCompiledStoredDocumentFilter(format, current, compiledFilter, mat, &jsonScratch)
 		if err != nil || !ok {
 			filterMatched = false
 			return nil, false, err
@@ -701,13 +727,16 @@ func (c *Collection) DeleteByFilter(ctx context.Context, filter DocumentFilter, 
 	if err := ctx.Err(); err != nil {
 		return 0, err
 	}
+	compiledFilter, err := compileDocumentFilter(filter)
+	if err != nil {
+		return 0, err
+	}
 	maxScan := opts.MaxScanDocuments
 	if maxScan <= 0 {
 		maxScan = filter.MaxScanDocuments
 	}
 	format := normalizedDocumentFormat(c.currentMeta().Options.DocumentFormat)
 	var mat *StoredDocumentJSONMaterializer
-	var err error
 	if format == DocumentFormatTemplateV1 {
 		mat, err = c.NewStoredDocumentJSONMaterializer()
 		if err != nil {
@@ -719,7 +748,7 @@ func (c *Collection) DeleteByFilter(ctx context.Context, filter DocumentFilter, 
 	if !opts.Multi {
 		applied, err := c.applyFirstMatchingCandidate(ctx, filter, maxScan, "filter", func(id []byte) (bool, error) {
 			return c.DeleteDocumentIf(id, func(current []byte) (bool, error) {
-				return matchStoredDocumentFilter(format, current, filter, mat, &jsonScratch)
+				return matchCompiledStoredDocumentFilter(format, current, compiledFilter, mat, &jsonScratch)
 			})
 		})
 		if err != nil {
@@ -742,7 +771,7 @@ func (c *Collection) DeleteByFilter(ctx context.Context, filter DocumentFilter, 
 	// Unconditional empty-filter delete can safely delete directly in batches.
 	// Filtered deletes must atomically recheck predicates via DeleteDocumentIf
 	// so concurrent mutations cannot cause non-matching documents to be deleted.
-	if len(filter.Predicates) == 0 {
+	if filter.IsEmpty() {
 		batchSize := opts.BatchSize
 		if batchSize <= 0 {
 			batchSize = defaultMutateByFilterBatchSize
@@ -768,7 +797,7 @@ func (c *Collection) DeleteByFilter(ctx context.Context, filter DocumentFilter, 
 			return deletedTotal, err
 		}
 		deleted, err := c.DeleteDocumentIf(id, func(current []byte) (bool, error) {
-			return matchStoredDocumentFilter(format, current, filter, mat, &jsonScratch)
+			return matchCompiledStoredDocumentFilter(format, current, compiledFilter, mat, &jsonScratch)
 		})
 		if err != nil {
 			return deletedTotal, err
@@ -815,6 +844,10 @@ func (c *Collection) runBeforeSingleCandidateRecheckHook(id []byte) {
 // atomic predicate recheck to reject the candidate, unindexed scans resume strictly
 // after that ID while enforcing the cumulative maxScan budget across continuations.
 func (c *Collection) applyFirstMatchingCandidate(ctx context.Context, filter DocumentFilter, maxScan int, scanErrVerb string, tryApply func(id []byte) (bool, error)) (bool, error) {
+	compiledFilter, err := compileDocumentFilter(filter)
+	if err != nil {
+		return false, err
+	}
 	meta := c.currentMeta()
 	if idx, opts, empty, ok := c.planIndexRangeForFilter(meta, filter, maxScan); ok {
 		if empty {
@@ -858,7 +891,7 @@ func (c *Collection) applyFirstMatchingCandidate(ctx context.Context, filter Doc
 		if err := ctx.Err(); err != nil {
 			return false, err
 		}
-		if format == DocumentFormatTemplateV1 && len(filter.Predicates) > 0 {
+		if format == DocumentFormatTemplateV1 && !filter.IsEmpty() {
 			if mat != nil {
 				_ = mat.Close()
 				mat = nil
@@ -875,7 +908,7 @@ func (c *Collection) applyFirstMatchingCandidate(ctx context.Context, filter Doc
 		}
 		var selectedID []byte
 		var err error
-		if len(filter.Predicates) == 0 && afterID == nil {
+		if filter.IsEmpty() && afterID == nil {
 			_, err = c.ScanDocumentIDsFunc(stepLimit, func(id []byte) (bool, error) {
 				if err := ctx.Err(); err != nil {
 					return false, err
@@ -896,8 +929,8 @@ func (c *Collection) applyFirstMatchingCandidate(ctx context.Context, filter Doc
 				if maxScan > 0 && scanned > maxScan {
 					return false, fmt.Errorf("collections: %s exceeded max scan limit %d", scanErrVerb, maxScan)
 				}
-				if len(filter.Predicates) > 0 {
-					ok, matchErr := matchStoredDocumentFilter(format, rec.Document, filter, mat, &jsonScratch)
+				if !filter.IsEmpty() {
+					ok, matchErr := matchCompiledStoredDocumentFilter(format, rec.Document, compiledFilter, mat, &jsonScratch)
 					if matchErr != nil {
 						return false, matchErr
 					}
@@ -928,6 +961,10 @@ func (c *Collection) applyFirstMatchingCandidate(ctx context.Context, filter Doc
 }
 
 func (c *Collection) selectCandidateIDsForMultiFilter(ctx context.Context, filter DocumentFilter, maxScan int) ([][]byte, error) {
+	compiledFilter, err := compileDocumentFilter(filter)
+	if err != nil {
+		return nil, err
+	}
 	meta := c.currentMeta()
 	// Check if a secondary index can narrow the candidate set (or prove an empty intersection).
 	if idx, opts, empty, ok := c.planIndexRangeForFilter(meta, filter, maxScan); ok {
@@ -946,7 +983,7 @@ func (c *Collection) selectCandidateIDsForMultiFilter(ctx context.Context, filte
 	// Fallback: bounded primary scan.
 	format := normalizedDocumentFormat(meta.Options.DocumentFormat)
 	var mat *StoredDocumentJSONMaterializer
-	if format == DocumentFormatTemplateV1 && len(filter.Predicates) > 0 {
+	if format == DocumentFormatTemplateV1 && !filter.IsEmpty() {
 		var err error
 		mat, err = c.NewStoredDocumentJSONMaterializer()
 		if err != nil {
@@ -957,7 +994,7 @@ func (c *Collection) selectCandidateIDsForMultiFilter(ctx context.Context, filte
 	var jsonScratch []byte
 	var ids [][]byte
 	scanned := 0
-	if len(filter.Predicates) == 0 {
+	if filter.IsEmpty() {
 		limit := math.MaxInt
 		if maxScan > 0 {
 			limit = maxScan + 1
@@ -979,7 +1016,7 @@ func (c *Collection) selectCandidateIDsForMultiFilter(ctx context.Context, filte
 	if maxScan > 0 {
 		limit = maxScan + 1
 	}
-	_, err := c.ScanDocumentsFunc(limit, func(rec DocumentRecord) (bool, error) {
+	_, err = c.ScanDocumentsFunc(limit, func(rec DocumentRecord) (bool, error) {
 		if err := ctx.Err(); err != nil {
 			return false, err
 		}
@@ -987,7 +1024,7 @@ func (c *Collection) selectCandidateIDsForMultiFilter(ctx context.Context, filte
 		if maxScan > 0 && scanned > maxScan {
 			return false, fmt.Errorf("collections: filter exceeded max scan limit %d", maxScan)
 		}
-		ok, err := matchStoredDocumentFilter(format, rec.Document, filter, mat, &jsonScratch)
+		ok, err := matchCompiledStoredDocumentFilter(format, rec.Document, compiledFilter, mat, &jsonScratch)
 		if err != nil {
 			return false, err
 		}
@@ -1074,23 +1111,12 @@ func applyStoredDocumentMutation(format DocumentFormat, current []byte, mut Docu
 }
 
 func matchStoredDocumentFilter(format DocumentFormat, current []byte, filter DocumentFilter, mat *StoredDocumentJSONMaterializer, jsonScratch *[]byte) (bool, error) {
-	if len(filter.Predicates) == 0 {
+	if filter.IsEmpty() {
 		return true, nil
 	}
-	switch format {
-	case DocumentFormatBSON:
-		return matchBSONDocumentFilter(current, filter)
-	case DocumentFormatTemplateV1:
-		if mat == nil {
-			return false, errors.New("collections: missing template-v1 materializer")
-		}
-		raw, err := mat.MaterializeJSONInto((*jsonScratch)[:0], current)
-		if err != nil {
-			return false, err
-		}
-		*jsonScratch = raw
-		return matchJSONDocumentFilter(raw, filter)
-	default:
-		return matchJSONDocumentFilter(current, filter)
+	compiled, err := compileDocumentFilter(filter)
+	if err != nil {
+		return false, err
 	}
+	return matchCompiledStoredDocumentFilter(format, current, compiled, mat, jsonScratch)
 }

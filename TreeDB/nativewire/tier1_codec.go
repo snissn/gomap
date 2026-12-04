@@ -181,9 +181,28 @@ func (r *tier1Reader) readFieldValue() (collections.FieldValue, error) {
 	return v, err
 }
 
+const (
+	documentFilterWireLogicalFlag   uint64 = 1 << 62
+	documentFilterWireMaxPredicates uint64 = 1024
+	documentFilterWireMaxValues     uint64 = 4096
+	documentFilterWireMaxBranches   uint64 = 256
+	documentFilterWireMaxDepth      int    = 16
+	documentFilterWireMaxRegexLen   int    = 4096
+
+	documentFilterLogicalFlagOr  byte = 1 << 0
+	documentFilterLogicalFlagNor byte = 1 << 1
+	documentFilterLogicalFlagNot byte = 1 << 2
+	documentFilterLogicalMask    byte = documentFilterLogicalFlagOr | documentFilterLogicalFlagNor | documentFilterLogicalFlagNot
+)
+
 func appendDocumentFilter(dst []byte, f collections.DocumentFilter) []byte {
 	dst = appendVarintU64(dst, uint64(f.MaxScanDocuments))
-	dst = appendVarintU64(dst, uint64(len(f.Predicates)))
+	hasLogical := len(f.Or) > 0 || len(f.Nor) > 0 || f.Not != nil
+	predHeader := uint64(len(f.Predicates))
+	if hasLogical {
+		predHeader |= documentFilterWireLogicalFlag
+	}
+	dst = appendVarintU64(dst, predHeader)
 	for i := range f.Predicates {
 		p := &f.Predicates[i]
 		dst = appendLenString(dst, p.Field)
@@ -193,20 +212,71 @@ func appendDocumentFilter(dst []byte, f collections.DocumentFilter) []byte {
 		for j := range p.Values {
 			dst = appendFieldValue(dst, p.Values[j])
 		}
+		switch p.Op {
+		case collections.FilterOpRegex:
+			dst = appendLenString(dst, p.RegexOptions)
+		case collections.FilterOpElemMatch:
+			if p.ElemMatch != nil {
+				dst = appendBoolByte(dst, true)
+				dst = appendDocumentFilter(dst, *p.ElemMatch)
+			} else {
+				dst = appendBoolByte(dst, false)
+			}
+		case collections.FilterOpMod:
+			dst = appendVarintI64(dst, p.ModDivisor)
+			dst = appendVarintI64(dst, p.ModRemainder)
+		}
+	}
+	if hasLogical {
+		var flags byte
+		if len(f.Or) > 0 {
+			flags |= documentFilterLogicalFlagOr
+		}
+		if len(f.Nor) > 0 {
+			flags |= documentFilterLogicalFlagNor
+		}
+		if f.Not != nil {
+			flags |= documentFilterLogicalFlagNot
+		}
+		dst = append(dst, flags)
+		if len(f.Or) > 0 {
+			dst = appendVarintU64(dst, uint64(len(f.Or)))
+			for i := range f.Or {
+				dst = appendDocumentFilter(dst, f.Or[i])
+			}
+		}
+		if len(f.Nor) > 0 {
+			dst = appendVarintU64(dst, uint64(len(f.Nor)))
+			for i := range f.Nor {
+				dst = appendDocumentFilter(dst, f.Nor[i])
+			}
+		}
+		if f.Not != nil {
+			dst = appendDocumentFilter(dst, *f.Not)
+		}
 	}
 	return dst
 }
 
 func (r *tier1Reader) readDocumentFilter() (collections.DocumentFilter, error) {
+	return r.readDocumentFilterDepth(0)
+}
+
+func (r *tier1Reader) readDocumentFilterDepth(depth int) (collections.DocumentFilter, error) {
+	if depth > documentFilterWireMaxDepth {
+		return collections.DocumentFilter{}, protocolError(iwire.ErrResourceExhausted, "filter nesting depth %d exceeds max %d", depth, documentFilterWireMaxDepth)
+	}
 	maxScan, err := r.readUvarint()
 	if err != nil {
 		return collections.DocumentFilter{}, err
 	}
-	nPreds, err := r.readUvarint()
+	rawPreds, err := r.readUvarint()
 	if err != nil {
 		return collections.DocumentFilter{}, err
 	}
-	if nPreds > 1024 {
+	hasLogical := (rawPreds & documentFilterWireLogicalFlag) != 0
+	nPreds := rawPreds &^ documentFilterWireLogicalFlag
+	if nPreds > documentFilterWireMaxPredicates {
 		return collections.DocumentFilter{}, protocolError(iwire.ErrResourceExhausted, "too many filter predicates %d", nPreds)
 	}
 	f := collections.DocumentFilter{MaxScanDocuments: int(maxScan)}
@@ -218,10 +288,11 @@ func (r *tier1Reader) readDocumentFilter() (collections.DocumentFilter, error) {
 		if err != nil {
 			return collections.DocumentFilter{}, err
 		}
-		op, err := r.readByte()
+		opByte, err := r.readByte()
 		if err != nil {
 			return collections.DocumentFilter{}, err
 		}
+		op := collections.FilterOp(opByte)
 		val, err := r.readFieldValue()
 		if err != nil {
 			return collections.DocumentFilter{}, err
@@ -230,7 +301,7 @@ func (r *tier1Reader) readDocumentFilter() (collections.DocumentFilter, error) {
 		if err != nil {
 			return collections.DocumentFilter{}, err
 		}
-		if nVals > 4096 {
+		if nVals > documentFilterWireMaxValues {
 			return collections.DocumentFilter{}, protocolError(iwire.ErrResourceExhausted, "too many predicate values %d", nVals)
 		}
 		var vals []collections.FieldValue
@@ -243,11 +314,98 @@ func (r *tier1Reader) readDocumentFilter() (collections.DocumentFilter, error) {
 				}
 			}
 		}
-		f.Predicates[i] = collections.FieldPredicate{
+		pred := collections.FieldPredicate{
 			Field:  field,
-			Op:     collections.FilterOp(op),
+			Op:     op,
 			Value:  val,
 			Values: vals,
+		}
+		switch op {
+		case collections.FilterOpRegex:
+			if val.Kind == collections.FieldValueString && len(val.Str) > documentFilterWireMaxRegexLen {
+				return collections.DocumentFilter{}, protocolError(iwire.ErrResourceExhausted, "regex pattern length %d exceeds max %d", len(val.Str), documentFilterWireMaxRegexLen)
+			}
+			pred.RegexOptions, err = r.readString()
+			if err != nil {
+				return collections.DocumentFilter{}, err
+			}
+			if len(pred.RegexOptions) > 16 {
+				return collections.DocumentFilter{}, protocolError(iwire.ErrMalformedFrame, "regex options too long: %d", len(pred.RegexOptions))
+			}
+		case collections.FilterOpElemMatch:
+			hasSub, err := r.readBool()
+			if err != nil {
+				return collections.DocumentFilter{}, err
+			}
+			if hasSub {
+				sub, err := r.readDocumentFilterDepth(depth + 1)
+				if err != nil {
+					return collections.DocumentFilter{}, err
+				}
+				pred.ElemMatch = &sub
+			}
+		case collections.FilterOpMod:
+			pred.ModDivisor, err = r.readVarint()
+			if err != nil {
+				return collections.DocumentFilter{}, err
+			}
+			pred.ModRemainder, err = r.readVarint()
+			if err != nil {
+				return collections.DocumentFilter{}, err
+			}
+		}
+		f.Predicates[i] = pred
+	}
+	if hasLogical {
+		flags, err := r.readByte()
+		if err != nil {
+			return collections.DocumentFilter{}, err
+		}
+		if flags&^documentFilterLogicalMask != 0 {
+			return collections.DocumentFilter{}, protocolError(iwire.ErrMalformedFrame, "unknown document filter logical flags 0x%x", flags)
+		}
+		if flags&documentFilterLogicalFlagOr != 0 {
+			nOr, err := r.readUvarint()
+			if err != nil {
+				return collections.DocumentFilter{}, err
+			}
+			if nOr > documentFilterWireMaxBranches {
+				return collections.DocumentFilter{}, protocolError(iwire.ErrResourceExhausted, "too many $or branches %d", nOr)
+			}
+			if nOr > 0 {
+				f.Or = make([]collections.DocumentFilter, int(nOr))
+				for i := 0; i < int(nOr); i++ {
+					f.Or[i], err = r.readDocumentFilterDepth(depth + 1)
+					if err != nil {
+						return collections.DocumentFilter{}, err
+					}
+				}
+			}
+		}
+		if flags&documentFilterLogicalFlagNor != 0 {
+			nNor, err := r.readUvarint()
+			if err != nil {
+				return collections.DocumentFilter{}, err
+			}
+			if nNor > documentFilterWireMaxBranches {
+				return collections.DocumentFilter{}, protocolError(iwire.ErrResourceExhausted, "too many $nor branches %d", nNor)
+			}
+			if nNor > 0 {
+				f.Nor = make([]collections.DocumentFilter, int(nNor))
+				for i := 0; i < int(nNor); i++ {
+					f.Nor[i], err = r.readDocumentFilterDepth(depth + 1)
+					if err != nil {
+						return collections.DocumentFilter{}, err
+					}
+				}
+			}
+		}
+		if flags&documentFilterLogicalFlagNot != 0 {
+			sub, err := r.readDocumentFilterDepth(depth + 1)
+			if err != nil {
+				return collections.DocumentFilter{}, err
+			}
+			f.Not = &sub
 		}
 	}
 	return f, nil

@@ -2706,3 +2706,296 @@ func TestNativeWireDropRecreateAndDeleteConcurrentRace(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestNativeWireTier2DocumentFilterRoundTrip(t *testing.T) {
+	formats := []collections.DocumentFormat{
+		collections.DocumentFormatBSON,
+		collections.DocumentFormatJSON,
+		collections.DocumentFormatTemplateV1,
+	}
+	for _, format := range formats {
+		t.Run(string(format), func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			defer cancel()
+
+			client, _, _ := serveCollectionPipe(t)
+			if err := client.Hello(ctx); err != nil {
+				t.Fatalf("Hello: %v", err)
+			}
+
+			meta := collections.CollectionMeta{
+				Name:    "app.tier2_wire",
+				Options: collections.CollectionOptions{DocumentFormat: format},
+				Indexes: []collections.IndexDefinition{
+					{Name: "name_1", Field: "name", ValueType: collections.IndexValueBSONOrderedV2},
+					{Name: "score_1", Field: "score", ValueType: collections.IndexValueBSONOrderedV2},
+				},
+			}
+			if _, err := client.CreateCollection(ctx, meta); err != nil {
+				t.Fatalf("CreateCollection: %v", err)
+			}
+			ref := CollectionNameRef("app.tier2_wire")
+
+			ids := [][]byte{[]byte("w1"), []byte("w2"), []byte("w3"), []byte("w4")}
+			docs := [][]byte{
+				encodeWireTestDoc(t, format, `{"_id":"w1","name":"Alpha-01","dept":"eng","score":10,"tags":["go","db","fast"],"items":[{"k":"a","v":15},{"k":"b","v":5}]}`),
+				encodeWireTestDoc(t, format, `{"_id":"w2","name":"alpha-02","dept":"eng","score":15,"tags":["go","net"],"items":[{"k":"a","v":30}]}`),
+				encodeWireTestDoc(t, format, `{"_id":"w3","name":"Beta-01","dept":"ops","score":21,"tags":["ops"],"items":[{"k":"b","v":10}],"extra":null}`),
+				encodeWireTestDoc(t, format, `{"_id":"w4","name":"Gamma-01","dept":"sales","score":"text","tags":[],"items":[]}`),
+			}
+			if _, err := client.InsertBatch(ctx, meta.Name, format, ids, docs, AckVisible); err != nil {
+				t.Fatalf("InsertBatch: %v", err)
+			}
+
+			cases := []struct {
+				name   string
+				filter collections.DocumentFilter
+				want   int64
+			}{
+				{
+					name: "regex_case_insensitive",
+					filter: collections.DocumentFilter{
+						Predicates: []collections.FieldPredicate{
+							{Field: "name", Op: collections.FilterOpRegex, Value: collections.FieldString("^alpha-"), RegexOptions: "i"},
+						},
+					},
+					want: 2,
+				},
+				{
+					name: "elemMatch",
+					filter: collections.DocumentFilter{
+						Predicates: []collections.FieldPredicate{
+							{
+								Field: "items",
+								Op:    collections.FilterOpElemMatch,
+								ElemMatch: &collections.DocumentFilter{
+									Predicates: []collections.FieldPredicate{
+										{Field: "k", Op: collections.FilterOpEq, Value: collections.FieldString("a")},
+										{Field: "v", Op: collections.FilterOpGte, Value: collections.FieldInt64(20)},
+									},
+								},
+							},
+						},
+					},
+					want: 1,
+				},
+				{
+					name: "size_and_all",
+					filter: collections.DocumentFilter{
+						Predicates: []collections.FieldPredicate{
+							{Field: "tags", Op: collections.FilterOpSize, Value: collections.FieldInt64(3)},
+							{Field: "tags", Op: collections.FilterOpAll, Values: []collections.FieldValue{collections.FieldString("db"), collections.FieldString("go")}},
+						},
+					},
+					want: 1,
+				},
+				{
+					name: "type_and_mod",
+					filter: collections.DocumentFilter{
+						Predicates: []collections.FieldPredicate{
+							{Field: "score", Op: collections.FilterOpType, Value: collections.FieldString("number")},
+							{Field: "score", Op: collections.FilterOpMod, ModDivisor: 5, ModRemainder: 0},
+						},
+					},
+					want: 2,
+				},
+				{
+					name: "ne_nin_exists",
+					filter: collections.DocumentFilter{
+						Predicates: []collections.FieldPredicate{
+							{Field: "dept", Op: collections.FilterOpNe, Value: collections.FieldString("sales")},
+							{Field: "dept", Op: collections.FilterOpNin, Values: []collections.FieldValue{collections.FieldString("ops")}},
+							{Field: "extra", Op: collections.FilterOpExists, Value: collections.FieldBool(false)},
+						},
+					},
+					want: 2,
+				},
+				{
+					name: "or_nor_not",
+					filter: collections.DocumentFilter{
+						Or: []collections.DocumentFilter{
+							{Predicates: []collections.FieldPredicate{{Field: "dept", Op: collections.FilterOpEq, Value: collections.FieldString("eng")}}},
+							{Predicates: []collections.FieldPredicate{{Field: "dept", Op: collections.FilterOpEq, Value: collections.FieldString("ops")}}},
+						},
+						Not: &collections.DocumentFilter{
+							Predicates: []collections.FieldPredicate{{Field: "score", Op: collections.FilterOpEq, Value: collections.FieldInt64(10)}},
+						},
+					},
+					want: 2,
+				},
+			}
+
+			for _, tc := range cases {
+				t.Run(tc.name, func(t *testing.T) {
+					cnt, err := client.CountDocuments(ctx, ref, tc.filter, collections.CountOptions{})
+					if err != nil {
+						t.Fatalf("CountDocuments: %v", err)
+					}
+					if cnt.Count != tc.want {
+						t.Fatalf("CountDocuments = %d, want %d", cnt.Count, tc.want)
+					}
+					scanRes, err := client.OpenScanFilter(ctx, meta.Name, tc.filter, 100, CursorLimits{})
+					if err != nil {
+						t.Fatalf("OpenScanFilter: %v", err)
+					}
+					if int64(len(scanRes.IDs)) != tc.want {
+						t.Fatalf("OpenScanFilter len = %d, want %d", len(scanRes.IDs), tc.want)
+					}
+				})
+			}
+
+			// MutateByFilter over TCP with $or + $regex.
+			mutRes, err := client.MutateByFilter(ctx, ref, collections.DocumentFilter{
+				Or: []collections.DocumentFilter{
+					{Predicates: []collections.FieldPredicate{{Field: "name", Op: collections.FilterOpRegex, Value: collections.FieldString("^Beta-")}}},
+					{Predicates: []collections.FieldPredicate{{Field: "score", Op: collections.FilterOpMod, ModDivisor: 3, ModRemainder: 0}}},
+				},
+			}, collections.DocumentMutation{
+				Ops: []collections.FieldMutation{{Op: collections.FieldOpSet, Path: "tagged", Value: collections.FieldBool(true)}},
+			}, collections.MutateByFilterOptions{Multi: true})
+			if err != nil {
+				t.Fatalf("MutateByFilter: %v", err)
+			}
+			if mutRes.MatchedCount != 2 || mutRes.ModifiedCount != 2 {
+				t.Fatalf("MutateByFilter = %+v, want matched=2 modified=2", mutRes)
+			}
+
+			// FindAndModify over TCP with $not.
+			famRes, err := client.FindAndModify(ctx, ref, collections.FindAndModifyRequest{
+				Filter: collections.DocumentFilter{
+					Not: &collections.DocumentFilter{
+						Predicates: []collections.FieldPredicate{{Field: "dept", Op: collections.FilterOpEq, Value: collections.FieldString("sales")}},
+					},
+					Predicates: []collections.FieldPredicate{{Field: "score", Op: collections.FilterOpMod, ModDivisor: 5, ModRemainder: 0}},
+				},
+				Sort: &collections.FindAndModifySort{Field: "score", Descending: true},
+				Mutation: &collections.DocumentMutation{
+					Ops: []collections.FieldMutation{{Op: collections.FieldOpSet, Path: "winner", Value: collections.FieldBool(true)}},
+				},
+				ReturnNew: true,
+			})
+			if err != nil {
+				t.Fatalf("FindAndModify: %v", err)
+			}
+			if !famRes.Found {
+				t.Fatalf("FindAndModify Found=false, want true")
+			}
+
+			// DeleteByFilter over TCP with $nor.
+			deleted, err := client.DeleteByFilter(ctx, ref, collections.DocumentFilter{
+				Nor: []collections.DocumentFilter{
+					{Predicates: []collections.FieldPredicate{{Field: "dept", Op: collections.FilterOpEq, Value: collections.FieldString("eng")}}},
+					{Predicates: []collections.FieldPredicate{{Field: "dept", Op: collections.FilterOpEq, Value: collections.FieldString("ops")}}},
+				},
+			}, collections.DeleteByFilterOptions{Multi: true})
+			if err != nil {
+				t.Fatalf("DeleteByFilter: %v", err)
+			}
+			if deleted != 1 {
+				t.Fatalf("DeleteByFilter = %d, want 1", deleted)
+			}
+		})
+	}
+}
+
+func TestNativeWireTier2DocumentFilterV1BackwardCompat(t *testing.T) {
+	v1Filter := collections.DocumentFilter{
+		MaxScanDocuments: 500,
+		Predicates: []collections.FieldPredicate{
+			{Field: "dept", Op: collections.FilterOpEq, Value: collections.FieldString("eng")},
+			{Field: "age", Op: collections.FilterOpIn, Values: []collections.FieldValue{collections.FieldInt64(25), collections.FieldInt64(30)}},
+		},
+	}
+
+	// Build exact legacy v1 wire bytes independently.
+	var want []byte
+	want = appendVarintU64(want, 500)
+	want = appendVarintU64(want, 2)
+	want = appendLenString(want, "dept")
+	want = append(want, byte(collections.FilterOpEq))
+	want = appendFieldValue(want, collections.FieldString("eng"))
+	want = appendVarintU64(want, 0)
+	want = appendLenString(want, "age")
+	want = append(want, byte(collections.FilterOpIn))
+	want = appendFieldValue(want, collections.FieldValue{})
+	want = appendVarintU64(want, 2)
+	want = appendFieldValue(want, collections.FieldInt64(25))
+	want = appendFieldValue(want, collections.FieldInt64(30))
+
+	got := appendDocumentFilter(nil, v1Filter)
+	if !bytes.Equal(got, want) {
+		t.Fatalf("v1 DocumentFilter wire bytes changed:\ngot  %x\nwant %x", got, want)
+	}
+	r := tier1Reader{b: want}
+	decoded, err := r.readDocumentFilter()
+	if err != nil {
+		t.Fatalf("readDocumentFilter(v1): %v", err)
+	}
+	if r.off != len(want) {
+		t.Fatalf("readDocumentFilter did not consume all bytes: off=%d len=%d", r.off, len(want))
+	}
+	if decoded.MaxScanDocuments != 500 || len(decoded.Predicates) != 2 || decoded.Predicates[0].Field != "dept" || len(decoded.Predicates[1].Values) != 2 {
+		t.Fatalf("decoded v1 filter mismatch: %+v", decoded)
+	}
+}
+
+func TestNativeWireTier2DocumentFilterMalformedWireFailClosed(t *testing.T) {
+	// 1. Unknown logical flag bit.
+	var badFlags []byte
+	badFlags = appendVarintU64(badFlags, 0)
+	badFlags = appendVarintU64(badFlags, documentFilterWireLogicalFlag)
+	badFlags = append(badFlags, 0x80)
+	if _, err := (&tier1Reader{b: badFlags}).readDocumentFilter(); err == nil {
+		t.Fatalf("expected error for unknown logical flags")
+	}
+
+	// 2. Excessive predicate count.
+	var tooManyPreds []byte
+	tooManyPreds = appendVarintU64(tooManyPreds, 0)
+	tooManyPreds = appendVarintU64(tooManyPreds, documentFilterWireMaxPredicates+1)
+	if _, err := (&tier1Reader{b: tooManyPreds}).readDocumentFilter(); err == nil {
+		t.Fatalf("expected error for excessive predicate count")
+	}
+
+	// 3. Excessive $or branch count.
+	var tooManyOr []byte
+	tooManyOr = appendVarintU64(tooManyOr, 0)
+	tooManyOr = appendVarintU64(tooManyOr, documentFilterWireLogicalFlag)
+	tooManyOr = append(tooManyOr, documentFilterLogicalFlagOr)
+	tooManyOr = appendVarintU64(tooManyOr, documentFilterWireMaxBranches+1)
+	if _, err := (&tier1Reader{b: tooManyOr}).readDocumentFilter(); err == nil {
+		t.Fatalf("expected error for excessive $or branches")
+	}
+
+	// 4. Excessive nesting depth (> 16).
+	deep := collections.DocumentFilter{Predicates: []collections.FieldPredicate{{Field: "a", Op: collections.FilterOpEq, Value: collections.FieldInt64(1)}}}
+	for i := 0; i <= documentFilterWireMaxDepth; i++ {
+		next := deep
+		deep = collections.DocumentFilter{Not: &next}
+	}
+	deepBytes := appendDocumentFilter(nil, deep)
+	if _, err := (&tier1Reader{b: deepBytes}).readDocumentFilter(); err == nil {
+		t.Fatalf("expected error for excessive nesting depth")
+	}
+
+	// 5. Excessive regex pattern length (> 4096).
+	longRegex := collections.DocumentFilter{
+		Predicates: []collections.FieldPredicate{
+			{Field: "name", Op: collections.FilterOpRegex, Value: collections.FieldString(strings.Repeat("a", documentFilterWireMaxRegexLen+1))},
+		},
+	}
+	longRegexBytes := appendDocumentFilter(nil, longRegex)
+	if _, err := (&tier1Reader{b: longRegexBytes}).readDocumentFilter(); err == nil {
+		t.Fatalf("expected error for excessive regex pattern length")
+	}
+
+	// 6. Truncated $mod payload.
+	modBytes := appendDocumentFilter(nil, collections.DocumentFilter{
+		Predicates: []collections.FieldPredicate{
+			{Field: "x", Op: collections.FilterOpMod, ModDivisor: 5, ModRemainder: 2},
+		},
+	})
+	if _, err := (&tier1Reader{b: modBytes[:len(modBytes)-1]}).readDocumentFilter(); err == nil {
+		t.Fatalf("expected error for truncated $mod payload")
+	}
+}
