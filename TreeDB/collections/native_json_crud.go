@@ -10,6 +10,7 @@ import (
 	"unsafe"
 
 	backenddb "github.com/snissn/gomap/TreeDB/db"
+	"github.com/snissn/gomap/TreeDB/internal/commitlog"
 	"github.com/snissn/gomap/TreeDB/internal/durabilitycut"
 	"github.com/snissn/gomap/TreeDB/internal/memtable"
 	"github.com/snissn/gomap/TreeDB/internal/txnhistory"
@@ -305,8 +306,17 @@ func (c *Collection) nativeDeleteBatch(ids [][]byte) (count int, resultErr error
 	if len(tx.members) == 0 {
 		return 0, nil
 	}
+	var deletedIDs [][]byte
+	if count > 0 && c.manager.changeStreamEnabled() && tx.members[0].PayloadFormat == commitlog.PayloadFormatCollectionDeleteBatchByIDV1 {
+		if decoded, decErr := commitlog.DecodeCollectionDeleteBatchByIDPayload(tx.members[0].Payload); decErr == nil {
+			deletedIDs = decoded.IDs
+		}
+	}
 	if err = tx.Commit(); err != nil {
 		return 0, err
+	}
+	if len(deletedIDs) > 0 {
+		c.emitDeleteBatchChangeEvents(deletedIDs)
 	}
 
 	return count, nil

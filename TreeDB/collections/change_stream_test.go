@@ -689,3 +689,117 @@ func BenchmarkChangeStreamActiveDispatch(b *testing.B) {
 	_ = cs.Close()
 	<-done
 }
+
+func TestChangeStreamReplayBufferHeadroom(t *testing.T) {
+	database, mgr := openChangeStreamTestManager(t, t.TempDir())
+	defer func() {
+		_ = mgr.Close()
+		_ = database.Close()
+	}()
+
+	if err := mgr.EnableChangeStreamHistory(1000); err != nil {
+		t.Fatalf("EnableChangeStreamHistory: %v", err)
+	}
+	col := mustCreateAndOpenCollection(t, mgr, "app.replay_headroom")
+
+	w0, err := mgr.Watch(context.Background(), WatchOptions{Collection: "app.replay_headroom"})
+	if err != nil {
+		t.Fatalf("Watch w0: %v", err)
+	}
+	if _, err := col.Insert([]byte("doc-seed"), []byte(`{"_id":"doc-seed"}`)); err != nil {
+		t.Fatalf("Insert seed: %v", err)
+	}
+	seedEv, err := w0.Next(context.Background())
+	if err != nil {
+		t.Fatalf("Next seed: %v", err)
+	}
+	_ = w0.Close()
+
+	const replayCount = defaultChangeStreamBuffer + 44 // 300 > 256
+	for i := 0; i < replayCount; i++ {
+		id := []byte(fmt.Sprintf("doc-%04d", i))
+		doc := []byte(fmt.Sprintf(`{"_id":"doc-%04d"}`, i))
+		if _, err := col.Insert(id, doc); err != nil {
+			t.Fatalf("Insert %d: %v", i, err)
+		}
+	}
+
+	resumeTok := seedEv.Token
+	w1, err := mgr.Watch(context.Background(), WatchOptions{
+		Collection:  "app.replay_headroom",
+		ResumeAfter: &resumeTok,
+	})
+	if err != nil {
+		t.Fatalf("Watch w1: %v", err)
+	}
+	defer func() { _ = w1.Close() }()
+
+	// Concurrent live write arrives before the consumer drains the replay backlog.
+	if _, err := col.Insert([]byte("doc-live"), []byte(`{"_id":"doc-live"}`)); err != nil {
+		t.Fatalf("Insert live: %v", err)
+	}
+
+	totalExpected := replayCount + 1
+	for i := 0; i < totalExpected; i++ {
+		ev, err := w1.Next(context.Background())
+		if err != nil {
+			t.Fatalf("Next(%d): %v", i, err)
+		}
+		if i == totalExpected-1 && string(ev.DocumentID) != "doc-live" {
+			t.Fatalf("last event docID=%q, want doc-live", string(ev.DocumentID))
+		}
+	}
+}
+
+func TestChangeStreamDeleteBatchNoPhantomDeletes(t *testing.T) {
+	database, mgr := openChangeStreamTestManager(t, t.TempDir())
+	defer func() {
+		_ = mgr.Close()
+		_ = database.Close()
+	}()
+
+	col := mustCreateAndOpenCollection(t, mgr, "app.delete_batch_phantom")
+	if _, err := col.Insert([]byte("doc-1"), []byte(`{"_id":"doc-1"}`)); err != nil {
+		t.Fatalf("Insert doc-1: %v", err)
+	}
+	if _, err := col.Insert([]byte("doc-3"), []byte(`{"_id":"doc-3"}`)); err != nil {
+		t.Fatalf("Insert doc-3: %v", err)
+	}
+
+	cs, err := mgr.Watch(context.Background(), WatchOptions{Collection: "app.delete_batch_phantom"})
+	if err != nil {
+		t.Fatalf("Watch: %v", err)
+	}
+	defer func() { _ = cs.Close() }()
+
+	deleted, err := col.DeleteBatch([][]byte{
+		[]byte("doc-1"),
+		[]byte("doc-missing-2"),
+		[]byte("doc-3"),
+		[]byte("doc-missing-4"),
+	})
+	if err != nil {
+		t.Fatalf("DeleteBatch: %v", err)
+	}
+	if deleted != 2 {
+		t.Fatalf("DeleteBatch deleted=%d, want 2", deleted)
+	}
+
+	var got []string
+	for {
+		ev, ok, err := cs.TryNext()
+		if err != nil {
+			t.Fatalf("TryNext: %v", err)
+		}
+		if !ok {
+			break
+		}
+		if ev.OperationType != ChangeOpDelete {
+			t.Fatalf("op=%q, want delete", ev.OperationType)
+		}
+		got = append(got, string(ev.DocumentID))
+	}
+	if len(got) != 2 || got[0] != "doc-1" || got[1] != "doc-3" {
+		t.Fatalf("delete events=%v, want [doc-1 doc-3]", got)
+	}
+}

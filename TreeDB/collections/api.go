@@ -15379,11 +15379,7 @@ func (c *Collection) deleteDocumentIf(documentID []byte, predicate func(current 
 // partial batch; post-commit failures must be commit-ambiguous.
 func (c *Collection) DeleteBatch(documentIDs [][]byte) (int, error) {
 	if c != nil && c.nativeJSON != nil {
-		deleted, err := c.nativeDeleteBatch(documentIDs)
-		if err == nil && deleted > 0 && c.manager.changeStreamEnabled() {
-			c.emitDeleteBatchChangeEvents(documentIDs)
-		}
-		return deleted, err
+		return c.nativeDeleteBatch(documentIDs)
 	}
 	if c == nil {
 		return 0, errCollectionNil
@@ -15436,15 +15432,20 @@ func (c *Collection) DeleteBatch(documentIDs [][]byte) (int, error) {
 			return 0, err
 		}
 	}
-	deleted, err := c.deleteBatchWithCommandWALIntent(ids, nil, admission)
+	var deletedIDs [][]byte
+	var deletedIDsOut *[][]byte
+	if c.manager.changeStreamEnabled() {
+		deletedIDsOut = &deletedIDs
+	}
+	deleted, err := c.deleteBatchWithCommandWALIntentOut(ids, nil, deletedIDsOut, admission)
 	if err == nil && deleted > 0 {
 		unlockMutation.Unlock()
 		mutationLocked = false
 		err = commitAmbiguousError("DeleteBatch vector index maintenance", c.notifyVectorIndexesDelete(ids))
 	}
 	err = c.invalidateVectorIndexCoverageOnAcceptedMutation(err)
-	if err == nil && deleted > 0 && c.manager.changeStreamEnabled() {
-		c.emitDeleteBatchChangeEvents(ids)
+	if err == nil && deleted > 0 && len(deletedIDs) > 0 && c.manager.changeStreamEnabled() {
+		c.emitDeleteBatchChangeEvents(deletedIDs)
 	}
 	return deleted, err
 }
@@ -15515,6 +15516,10 @@ func (c *Collection) DeleteBatchWithCommandWALIntent(documentIDs [][]byte, comma
 }
 
 func (c *Collection) deleteBatchWithCommandWALIntent(ids [][]byte, commandWALIntent *backenddb.CommandWALIntent, admissions ...*collectionCommandWALAdmission) (deleted int, resultErr error) {
+	return c.deleteBatchWithCommandWALIntentOut(ids, commandWALIntent, nil, admissions...)
+}
+
+func (c *Collection) deleteBatchWithCommandWALIntentOut(ids [][]byte, commandWALIntent *backenddb.CommandWALIntent, deletedIDsOut *[][]byte, admissions ...*collectionCommandWALAdmission) (deleted int, resultErr error) {
 	if coord := c.collectionSchemaCoordinator(); coord != nil && len(ids) > 0 {
 		coord.liveDocCount.beginMutation()
 		defer func() {
@@ -15535,7 +15540,7 @@ func (c *Collection) deleteBatchWithCommandWALIntent(ids [][]byte, commandWALInt
 	}
 	var lastErr error
 	for attempt := 0; attempt < maxCollectionMutationRetries; attempt++ {
-		deleted, err := c.deleteBatchOnce(ids, commandWALIntent, admissions...)
+		deleted, err := c.deleteBatchOnce(ids, commandWALIntent, deletedIDsOut, admissions...)
 		if (commandWALIntent == nil || commandWALIntent.AssignedLSN() == 0) && errors.Is(err, ErrConcurrentMutation) {
 			lastErr = err
 			if flushErr := c.flushBufferedWritesWithVectorAdmissionLocked(); flushErr != nil {
@@ -15549,7 +15554,7 @@ func (c *Collection) deleteBatchWithCommandWALIntent(ids [][]byte, commandWALInt
 	return 0, collectionMutationRetryExhausted(lastErr)
 }
 
-func (c *Collection) deleteBatchOnce(documentIDs [][]byte, commandWALIntent *backenddb.CommandWALIntent, admissions ...*collectionCommandWALAdmission) (int, error) {
+func (c *Collection) deleteBatchOnce(documentIDs [][]byte, commandWALIntent *backenddb.CommandWALIntent, deletedIDsOut *[][]byte, admissions ...*collectionCommandWALAdmission) (int, error) {
 	admission := collectionCommandWALAdmissionArgument(admissions)
 	snap := c.db.AcquireSnapshot()
 	if snap == nil {
@@ -15865,6 +15870,13 @@ func (c *Collection) deleteBatchOnce(documentIDs [][]byte, commandWALIntent *bac
 	c.clearWriteDomainPrimaryDocumentCache()
 	if c.writeDomain != nil {
 		c.writeDomain.observeRootDeltaPlan(deltaStats)
+	}
+	if deletedIDsOut != nil {
+		out := make([][]byte, len(existing))
+		for i := range existing {
+			out[i] = existing[i].id
+		}
+		*deletedIDsOut = out
 	}
 	return len(existing), nil
 }

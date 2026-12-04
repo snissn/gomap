@@ -432,7 +432,7 @@ func (m *CollectionManager) Watch(ctx context.Context, opts WatchOptions) (*Chan
 		collection:       opts.Collection,
 		collectionPrefix: opts.CollectionPrefix,
 		fullDocument:     opts.FullDocument,
-		maxBuffer:        bufSize,
+		maxBuffer:        max(bufSize, len(replay)+bufSize),
 		queue:            replay,
 		lastToken:        initialToken,
 		notify:           make(chan struct{}, 1),

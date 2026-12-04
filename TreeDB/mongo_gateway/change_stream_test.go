@@ -1,10 +1,12 @@
 package mongogateway
 
 import (
+	"context"
 	"fmt"
 	"testing"
 	"time"
 
+	"github.com/snissn/gomap/TreeDB/collections"
 	"go.mongodb.org/mongo-driver/v2/bson"
 )
 
@@ -576,5 +578,209 @@ func TestMongoChangeStream_TransactionCommitOnly(t *testing.T) {
 	}
 	if id, _ := evs1[0].Lookup("documentKey", "_id").StringValueOK(); id != "committed1" {
 		t.Fatalf("committed txn event id=%q, want committed1", id)
+	}
+}
+
+func TestMongoChangeStream_KillCursorsWakesBlockedGetMore(t *testing.T) {
+	server := newMongoCompatibilityMatrixServer(t)
+
+	openResp := serveCommand(t, server, 1, bson.D{
+		{Key: "aggregate", Value: "events"},
+		{Key: "pipeline", Value: bson.A{
+			bson.D{{Key: "$changeStream", Value: bson.D{}}},
+		}},
+		{Key: "cursor", Value: bson.D{}},
+		{Key: "$db", Value: "app"},
+	})
+	cursorID, _, _, _ := extractCursorFromResp(t, openResp, "firstBatch")
+
+	type getMoreRes struct {
+		resp bson.Raw
+		err  error
+		dur  time.Duration
+	}
+	done := make(chan getMoreRes, 1)
+	go func() {
+		start := time.Now()
+		resp, err := serveCommandResult(server, 2, bson.D{
+			{Key: "getMore", Value: cursorID},
+			{Key: "collection", Value: "events"},
+			{Key: "maxTimeMS", Value: int32(5000)},
+			{Key: "$db", Value: "app"},
+		})
+		done <- getMoreRes{resp: bson.Raw(resp), err: err, dur: time.Since(start)}
+	}()
+
+	time.Sleep(50 * time.Millisecond)
+
+	killStart := time.Now()
+	killDone := make(chan error, 1)
+	go func() {
+		_, err := serveCommandResult(server, 3, bson.D{
+			{Key: "killCursors", Value: "events"},
+			{Key: "cursors", Value: bson.A{cursorID}},
+			{Key: "$db", Value: "app"},
+		})
+		killDone <- err
+	}()
+
+	select {
+	case err := <-killDone:
+		if err != nil {
+			t.Fatalf("killCursors err: %v", err)
+		}
+		if elapsed := time.Since(killStart); elapsed > 500*time.Millisecond {
+			t.Fatalf("killCursors blocked for %v, want <500ms", elapsed)
+		}
+	case <-time.After(1 * time.Second):
+		t.Fatal("killCursors deadlocked while getMore was waiting")
+	}
+
+	select {
+	case res := <-done:
+		if res.err != nil {
+			t.Fatalf("getMore transport err: %v", res.err)
+		}
+		if res.dur > 500*time.Millisecond {
+			t.Fatalf("getMore took %v after killCursors, want <500ms", res.dur)
+		}
+		if okVal, ok := res.resp.Lookup("ok").DoubleOK(); !ok || okVal != 0 {
+			t.Fatalf("expected error response on killed cursor, got %v", res.resp)
+		}
+		if code, _ := res.resp.Lookup("code").Int32OK(); code != commandCodeCursorNotFound {
+			t.Fatalf("expected CursorNotFound (%d), got %d (%v)", commandCodeCursorNotFound, code, res.resp)
+		}
+	case <-time.After(1 * time.Second):
+		t.Fatal("getMore did not wake promptly after killCursors")
+	}
+}
+
+func TestMongoChangeStream_ServerCloseWakesBlockedGetMore(t *testing.T) {
+	server := newMongoCompatibilityMatrixServer(t)
+
+	openResp := serveCommand(t, server, 1, bson.D{
+		{Key: "aggregate", Value: "events"},
+		{Key: "pipeline", Value: bson.A{
+			bson.D{{Key: "$changeStream", Value: bson.D{}}},
+		}},
+		{Key: "cursor", Value: bson.D{}},
+		{Key: "$db", Value: "app"},
+	})
+	cursorID, _, _, _ := extractCursorFromResp(t, openResp, "firstBatch")
+
+	done := make(chan time.Duration, 1)
+	go func() {
+		start := time.Now()
+		_, _ = serveCommandResult(server, 2, bson.D{
+			{Key: "getMore", Value: cursorID},
+			{Key: "collection", Value: "events"},
+			{Key: "maxTimeMS", Value: int32(5000)},
+			{Key: "$db", Value: "app"},
+		})
+		done <- time.Since(start)
+	}()
+
+	time.Sleep(50 * time.Millisecond)
+
+	closeStart := time.Now()
+	closeDone := make(chan error, 1)
+	go func() {
+		closeDone <- server.Close()
+	}()
+
+	select {
+	case err := <-closeDone:
+		if err != nil {
+			t.Fatalf("server.Close err: %v", err)
+		}
+		if elapsed := time.Since(closeStart); elapsed > 500*time.Millisecond {
+			t.Fatalf("server.Close blocked for %v, want <500ms", elapsed)
+		}
+	case <-time.After(1 * time.Second):
+		t.Fatal("server.Close deadlocked while getMore was waiting")
+	}
+
+	select {
+	case dur := <-done:
+		if dur > 500*time.Millisecond {
+			t.Fatalf("getMore took %v after server.Close, want <500ms", dur)
+		}
+	case <-time.After(1 * time.Second):
+		t.Fatal("getMore did not wake promptly after server.Close")
+	}
+}
+
+func TestMongoChangeStream_GetMorePropagatesExtraDrainError(t *testing.T) {
+	server := newMongoCompatibilityMatrixServer(t)
+	mgr := server.Collections
+
+	cs, err := mgr.Watch(context.Background(), collections.WatchOptions{
+		Collection: "app.overflow",
+		BufferSize: 1,
+	})
+	if err != nil {
+		t.Fatalf("Watch: %v", err)
+	}
+	csCursor := &mongoChangeStreamCursor{
+		stream: cs,
+	}
+	cursorID := server.nextCursorID.Add(1)
+	server.cursorMu.Lock()
+	server.addCursorLocked(cursorID, &serverCursor{
+		ns:           "app.overflow",
+		owner:        0,
+		changeStream: csCursor,
+		lastUsed:     time.Now(),
+	})
+	server.cursorMu.Unlock()
+
+	type res struct {
+		doc bson.Raw
+		err error
+	}
+	done := make(chan res, 1)
+	go func() {
+		doc, handled, err := server.changeStreamGetMoreResponse(context.Background(), cursorID, "app.overflow", 0, 10, 2000)
+		if !handled {
+			done <- res{err: fmt.Errorf("not handled")}
+			return
+		}
+		done <- res{doc: bson.Raw(doc), err: err}
+	}()
+
+	time.Sleep(30 * time.Millisecond)
+
+	// Insert 4 documents into a BufferSize=1 stream: the first wakes Next(),
+	// and the remaining 3 overflow the buffer so drainImmediateLocked returns
+	// ErrChangeStreamHistoryLost as extraErr.
+	_, err = mgr.CreateCollection(&collections.CollectionMeta{Name: "app.overflow"})
+	if err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection("app.overflow")
+	if err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	for i := 0; i < 4; i++ {
+		id := []byte(fmt.Sprintf("o-%d", i))
+		doc := []byte(fmt.Sprintf(`{"_id":"o-%d"}`, i))
+		if _, err := col.Insert(id, doc); err != nil {
+			t.Fatalf("Insert %d: %v", i, err)
+		}
+	}
+
+	select {
+	case r := <-done:
+		if r.err != nil {
+			t.Fatalf("getMore error: %v", r.err)
+		}
+		if okVal, ok := r.doc.Lookup("ok").DoubleOK(); !ok || okVal != 0 {
+			t.Fatalf("expected error response for extraErr overflow, got %v", r.doc)
+		}
+		if code, _ := r.doc.Lookup("code").Int32OK(); code != commandCodeChangeStreamHistoryLost {
+			t.Fatalf("code=%d, want ChangeStreamHistoryLost (%d)", code, commandCodeChangeStreamHistoryLost)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for getMore")
 	}
 }

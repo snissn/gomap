@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/snissn/gomap/TreeDB/collections"
@@ -30,23 +31,15 @@ type mongoChangeStreamCursor struct {
 	stream    *collections.ChangeStream
 	stages    []mongoChangeStreamStage
 	lastToken collections.ChangeResumeToken
-	closed    bool
+	closed    atomic.Bool
 }
 
 func (c *mongoChangeStreamCursor) close() {
-	if c == nil {
+	if c == nil || !c.closed.CompareAndSwap(false, true) {
 		return
 	}
-	c.mu.Lock()
-	if c.closed {
-		c.mu.Unlock()
-		return
-	}
-	c.closed = true
-	stream := c.stream
-	c.mu.Unlock()
-	if stream != nil {
-		_ = stream.Close()
+	if c.stream != nil {
+		_ = c.stream.Close()
 	}
 }
 
@@ -430,7 +423,6 @@ func (c *mongoChangeStreamCursor) drainImmediateLocked(limit int) ([]wire.Docume
 		if !ok {
 			break
 		}
-		c.lastToken = ev.Token
 		doc, err := formatChangeEventDocument(ev)
 		if err != nil {
 			return nil, c.lastToken, err
@@ -439,6 +431,7 @@ func (c *mongoChangeStreamCursor) drainImmediateLocked(limit int) ([]wire.Docume
 		if err != nil {
 			return nil, c.lastToken, err
 		}
+		c.lastToken = ev.Token
 		if keep {
 			batch = append(batch, filtered)
 		}
@@ -461,6 +454,19 @@ func (s *Server) lookupChangeStreamCursor(cursorID int64, ns string, owner int64
 	return cursor.changeStream, true
 }
 
+func changeStreamCommandError(cursorID int64, err error) (wire.Document, bool, error) {
+	if errors.Is(err, collections.ErrChangeStreamHistoryLost) {
+		doc, err2 := commandError(commandCodeChangeStreamHistoryLost, "ChangeStreamHistoryLost", err.Error())
+		return doc, true, err2
+	}
+	if errors.Is(err, collections.ErrChangeStreamClosed) {
+		doc, err2 := commandError(commandCodeCursorNotFound, "CursorNotFound", fmt.Sprintf("cursor closed: %d", cursorID))
+		return doc, true, err2
+	}
+	doc, err2 := commandError(commandCodeBadValue, "BadValue", err.Error())
+	return doc, true, err2
+}
+
 func (s *Server) changeStreamGetMoreResponse(ctx context.Context, cursorID int64, ns string, owner int64, batchSize int, maxTimeMS int64) (wire.Document, bool, error) {
 	csCursor, ok := s.lookupChangeStreamCursor(cursorID, ns, owner)
 	if !ok {
@@ -473,21 +479,21 @@ func (s *Server) changeStreamGetMoreResponse(ctx context.Context, cursorID int64
 	}
 
 	csCursor.mu.Lock()
-	defer csCursor.mu.Unlock()
+	csLocked := true
+	defer func() {
+		if csLocked {
+			csCursor.mu.Unlock()
+		}
+	}()
 
-	if csCursor.closed {
+	if csCursor.closed.Load() {
 		doc, err := commandError(commandCodeCursorNotFound, "CursorNotFound", fmt.Sprintf("cursor not found: %d", cursorID))
 		return doc, true, err
 	}
 
 	batch, postToken, err := csCursor.drainImmediateLocked(limit)
 	if err != nil {
-		if errors.Is(err, collections.ErrChangeStreamHistoryLost) {
-			doc, err2 := commandError(commandCodeChangeStreamHistoryLost, "ChangeStreamHistoryLost", err.Error())
-			return doc, true, err2
-		}
-		doc, err2 := commandError(commandCodeBadValue, "BadValue", err.Error())
-		return doc, true, err2
+		return changeStreamCommandError(cursorID, err)
 	}
 
 	if len(batch) == 0 && maxTimeMS > 0 {
@@ -510,19 +516,8 @@ func (s *Server) changeStreamGetMoreResponse(ctx context.Context, cursorID int64
 					}
 					break
 				}
-				if errors.Is(nextErr, collections.ErrChangeStreamHistoryLost) {
-					doc, err2 := commandError(commandCodeChangeStreamHistoryLost, "ChangeStreamHistoryLost", nextErr.Error())
-					return doc, true, err2
-				}
-				if errors.Is(nextErr, collections.ErrChangeStreamClosed) {
-					doc, err2 := commandError(commandCodeCursorNotFound, "CursorNotFound", fmt.Sprintf("cursor closed: %d", cursorID))
-					return doc, true, err2
-				}
-				doc, err2 := commandError(commandCodeBadValue, "BadValue", nextErr.Error())
-				return doc, true, err2
+				return changeStreamCommandError(cursorID, nextErr)
 			}
-			csCursor.lastToken = ev.Token
-			postToken = ev.Token
 			doc, fmtErr := formatChangeEventDocument(ev)
 			if fmtErr != nil {
 				errDoc, err2 := commandError(commandCodeBadValue, "BadValue", fmtErr.Error())
@@ -533,20 +528,26 @@ func (s *Server) changeStreamGetMoreResponse(ctx context.Context, cursorID int64
 				errDoc, err2 := commandError(commandCodeBadValue, "BadValue", stErr.Error())
 				return errDoc, true, err2
 			}
+			csCursor.lastToken = ev.Token
+			postToken = ev.Token
 			if keep {
 				batch = append(batch, filtered)
 				// Drain any additional immediately queued events up to limit.
 				if limit <= 0 || len(batch) < limit {
 					extra, extraTok, extraErr := csCursor.drainImmediateLocked(limit - len(batch))
-					if extraErr == nil {
-						batch = append(batch, extra...)
-						postToken = extraTok
+					if extraErr != nil {
+						return changeStreamCommandError(cursorID, extraErr)
 					}
+					batch = append(batch, extra...)
+					postToken = extraTok
 				}
 				break
 			}
 		}
 	}
+
+	csCursor.mu.Unlock()
+	csLocked = false
 
 	s.cursorMu.Lock()
 	if cur := s.cursors[cursorID]; cur != nil {
