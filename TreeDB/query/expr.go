@@ -2058,6 +2058,9 @@ func parseJSONParserValueOpts(raw []byte, dt jsonparser.ValueType, arena *ByteAr
 		if i64, err := jsonparser.ParseInt(raw); err == nil {
 			return Int64Value(i64), nil
 		}
+		if u64, err := strconv.ParseUint(string(raw), 10, 64); err == nil {
+			return Uint64Value(u64), nil
+		}
 		if f64, err := jsonparser.ParseFloat(raw); err == nil {
 			return Float64Value(f64), nil
 		}

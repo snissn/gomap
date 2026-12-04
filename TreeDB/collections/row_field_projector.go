@@ -531,12 +531,34 @@ func parseProjectedNumberBytes(b []byte) (ProjectedScalar, error) {
 	if v, ok := parseASCIIInt64(b); ok {
 		return ProjectedScalar{Kind: ProjectedScalarInt64, Int64: v}, nil
 	}
+	if u, ok := parseASCIIUint64(b); ok {
+		return ProjectedScalar{Kind: ProjectedScalarUint64, Uint64: u}, nil
+	}
 	s := unsafe.String(unsafe.SliceData(b), len(b))
 	f, err := strconv.ParseFloat(s, 64)
 	if err != nil {
 		return ProjectedScalar{}, fmt.Errorf("collections: malformed number: %w", err)
 	}
 	return ProjectedScalar{Kind: ProjectedScalarFloat64, Float64: f}, nil
+}
+
+func parseASCIIUint64(b []byte) (uint64, bool) {
+	if len(b) == 0 {
+		return 0, false
+	}
+	var acc uint64
+	for i := 0; i < len(b); i++ {
+		c := b[i]
+		if c < '0' || c > '9' {
+			return 0, false
+		}
+		d := uint64(c - '0')
+		if acc > (math.MaxUint64-d)/10 {
+			return 0, false
+		}
+		acc = acc*10 + d
+	}
+	return acc, true
 }
 
 func parseASCIIInt64(b []byte) (int64, bool) {

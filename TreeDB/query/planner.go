@@ -1866,10 +1866,10 @@ func (cp *CompiledPlan) tryPlanCoveringIndex(meta collections.CollectionMeta) bo
 				}
 				return coveringNumericUnknown
 			}
-			if meta.Options.DocumentFormat == collections.DocumentFormatTemplateV1 {
-				return coveringNumericUnknown
+			if meta.Options.DocumentFormat == collections.DocumentFormatBSON {
+				return coveringNumericFloat64
 			}
-			return coveringNumericFloat64
+			return coveringNumericUnknown
 		}
 		var groupNumericKinds []coveringNumericSchemaKind
 		if len(wantGroupFields) > 0 {

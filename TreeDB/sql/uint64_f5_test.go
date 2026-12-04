@@ -116,3 +116,34 @@ func TestSQLCoveringDistinctDoubleVsUint64TypeParity(t *testing.T) {
 		t.Fatalf("SELECT DISTINCT u returned %d, want 9223372036854775808", gotU)
 	}
 }
+
+func TestSQLJSONDocumentUint64LiteralParity(t *testing.T) {
+	ctx := context.Background()
+	rawDB, err := backenddb.Open(backenddb.Options{Dir: t.TempDir(), Durability: backenddb.DurabilityWALOffRelaxed})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer rawDB.Close()
+	mgr := collections.NewCollectionManager(rawDB)
+	defer mgr.Close()
+
+	if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+		Name:    "json_u64_f5",
+		Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatJSON},
+	}); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	db := tdbsql.OpenDB(mgr)
+	defer db.Close()
+
+	if _, err := db.ExecContext(ctx, `INSERT INTO json_u64_f5 (_id, n) VALUES ('1', 9223372036854775809)`); err != nil {
+		t.Fatalf("INSERT: %v", err)
+	}
+	var cnt int64
+	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM json_u64_f5 WHERE n = 9223372036854775809`).Scan(&cnt); err != nil {
+		t.Fatalf("SELECT COUNT(*): %v", err)
+	}
+	if cnt != 1 {
+		t.Fatalf("got COUNT(*)=%d, want 1", cnt)
+	}
+}
