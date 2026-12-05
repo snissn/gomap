@@ -3573,10 +3573,16 @@ func (cs *collSession) handleQueryOpen(p []byte, out []byte) ([]byte, error) {
 			wp := wirePreds[0]
 			colName := entry.spec.Columns[wp.colIdx].Name
 			var idxName string
+			colType := entry.spec.Columns[wp.colIdx].Type
 			for _, idxDef := range entry.col.Meta().Indexes {
 				if idxDef.Field == colName && len(idxDef.Components) <= 1 && !idxDef.Sparse && idxDef.PartialFilter == nil {
-					idxName = idxDef.Name
-					break
+					exact := (idxDef.ValueType == collections.IndexValueInt64 && (colType == colTypeInt8 || colType == colTypeInt4) && wp.litType == collLitInt64) ||
+						(idxDef.ValueType == collections.IndexValueBool && colType == colTypeBool && wp.litType == collLitBool) ||
+						(idxDef.ValueType == collections.IndexValueString && colType == colTypeText && wp.litType == collLitText)
+					if exact {
+						idxName = idxDef.Name
+						break
+					}
 				}
 			}
 			if idxName != "" {
