@@ -922,6 +922,9 @@ func (v *CollectionReadView) clearDerivedRowFetchCaches() {
 // refs in input order using the read view's persisted point locator. Missing
 // or deleted documents return Found=false.
 func (v *CollectionReadView) LookupDocumentRowRefsByID(ids [][]byte, opts DocumentFetchOptions) (DocumentRowRefLookupResponse, error) {
+	if v != nil && v.rlsEnforce {
+		return DocumentRowRefLookupResponse{}, ErrRLSDenied
+	}
 	endForegroundRead := v.beginForegroundRead()
 	defer endForegroundRead()
 	start := time.Now()
@@ -1463,6 +1466,9 @@ func (v *CollectionReadView) pointRowScanProjection(view columnPhysicalScanSnaps
 // fetches are strict: a missing primary-root document, stale ref, or physical
 // mismatch fails the request instead of silently returning a partial batch.
 func (v *CollectionReadView) FetchDocumentsByRowRef(refs []DocumentRowRef, opts DocumentFetchOptions) (DocumentFetchResponse, error) {
+	if v != nil && v.rlsEnforce {
+		return DocumentFetchResponse{}, ErrRLSDenied
+	}
 	endForegroundRead := v.beginForegroundRead()
 	defer endForegroundRead()
 	start := time.Now()

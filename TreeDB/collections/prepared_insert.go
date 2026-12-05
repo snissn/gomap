@@ -372,6 +372,9 @@ func preparedTypedBatchBackingBytes(prepared *typedColumnAdapterPreparedBatch) i
 // InsertBatch only on configuration ineligibility; resource-limit errors must
 // fail closed in bounded callers.
 func (c *Collection) PrepareInsertBatchOwned(ids, documents [][]byte, maxOwnedBytes int64) (*PreparedInsertBatch, error) {
+	if c.RLSEnabled() {
+		return nil, ErrRLSMissingPrincipal
+	}
 	if c == nil {
 		return nil, errCollectionNil
 	}
@@ -751,6 +754,9 @@ func (p *PreparedInsertBatch) Commit() ([][]byte, error) {
 }
 
 func (p *PreparedInsertBatch) CommitWithSealReceipt() ([][]byte, PreparedInsertSealReceipt, error) {
+	if p != nil && p.collection != nil && p.collection.RLSEnabled() {
+		return nil, PreparedInsertSealReceipt{}, ErrRLSMissingPrincipal
+	}
 	if p == nil || !p.state.CompareAndSwap(0, 1) {
 		return nil, PreparedInsertSealReceipt{}, errors.New("collections: prepared insert already consumed")
 	}

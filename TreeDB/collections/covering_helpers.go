@@ -1492,6 +1492,9 @@ type PrimaryKeyRangeCursor struct {
 // collection requires native or column-reconstructed scanning (callers should
 // fall back to ScanBorrowedDocumentsRangeFunc).
 func (c *Collection) OpenPrimaryKeyRangeCursor(opts PrimaryKeyRangeScanOptions) (*PrimaryKeyRangeCursor, error) {
+	if c.RLSEnabled() {
+		return nil, ErrRLSMissingPrincipal
+	}
 	if c == nil {
 		return nil, errCollectionNil
 	}
