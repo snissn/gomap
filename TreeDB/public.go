@@ -71,8 +71,8 @@ func DefaultCOWMemtableLimits() COWMemtableLimits { return db.DefaultCOWMemtable
 // allocation charges; process RSS also includes memory outside the COW owner.
 func StandaloneCOWMemtableLimits() COWMemtableLimits {
 	limits := DefaultCOWMemtableLimits()
-	limits.MaxSources = 128
-	limits.MaxGenerations = 256
+	limits.MaxSources = 512
+	limits.MaxGenerations = 1024
 	limits.MaxResources = 4096
 	limits.MaxInFlightBytes = 1 << 30
 	limits.MaxGenerationBytes = 512 << 20

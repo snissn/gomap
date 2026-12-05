@@ -7,6 +7,12 @@ func TestStandaloneCOWMemtableLimits(t *testing.T) {
 	if err := limits.Validate(); err != nil {
 		t.Fatalf("StandaloneCOWMemtableLimits().Validate() = %v, want nil", err)
 	}
+	if limits.MaxSources < 512 {
+		t.Fatalf("MaxSources = %d, want >= 512", limits.MaxSources)
+	}
+	if limits.MaxGenerations < 1024 {
+		t.Fatalf("MaxGenerations = %d, want >= 1024", limits.MaxGenerations)
+	}
 	if limits.MaxResources < 4096 {
 		t.Fatalf("MaxResources = %d, want >= 4096", limits.MaxResources)
 	}
