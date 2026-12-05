@@ -196,14 +196,25 @@ func storagefuzzSortedKeys(m map[string]struct{}) []string {
 	return out
 }
 
-// resyncModelFromCollection is used ONLY when a mutation returns ErrCommitAmbiguous,
-// where the write may or may not have been durably accepted. Only pre-acceptance
-// refusal (ErrMutationNotAccepted) may assume absence.
-func resyncModelFromCollection(tb testing.TB, col *Collection, keySpace []string, oracle *storagefuzz.HistoryOracle) *storagefuzz.Model {
+// resyncAmbiguousMutation is used ONLY when a live mutation returns
+// ErrCommitAmbiguous, where that single in-flight write may or may not have
+// been accepted. Unlike crash recovery, a live DB must NOT drop earlier
+// acknowledged writes: the live state must match either the immediately prior
+// acknowledged state (not applied) or that state with applyInFlight applied
+// atomically (applied). Both model and oracle remain strictly synchronized.
+func resyncAmbiguousMutation(
+	tb testing.TB,
+	col *Collection,
+	keySpace []string,
+	opLabel string,
+	model *storagefuzz.Model,
+	oracle *storagefuzz.HistoryOracle,
+	applyInFlight func(*storagefuzz.Model),
+) *storagefuzz.Model {
 	tb.Helper()
 	mat, err := col.NewStoredDocumentJSONMaterializer()
 	if err != nil {
-		tb.Fatalf("resync NewStoredDocumentJSONMaterializer: %v", err)
+		tb.Fatalf("%s resync NewStoredDocumentJSONMaterializer: %v", opLabel, err)
 	}
 	defer func() { _ = mat.Close() }()
 
@@ -211,25 +222,40 @@ func resyncModelFromCollection(tb testing.TB, col *Collection, keySpace []string
 	for _, id := range keySpace {
 		raw, found, err := col.GetInto([]byte(id), nil)
 		if err != nil {
-			tb.Fatalf("resync GetInto(%s): %v", id, err)
+			tb.Fatalf("%s resync GetInto(%s): %v", opLabel, id, err)
 		}
 		if !found {
 			continue
 		}
 		jsonBytes, err := mat.MaterializeJSONInto(nil, raw)
 		if err != nil {
-			tb.Fatalf("resync MaterializeJSONInto(%s): %v", id, err)
+			tb.Fatalf("%s resync MaterializeJSONInto(%s): %v", opLabel, id, err)
 		}
 		got[id] = mustParseStoragefuzzDoc(tb, jsonBytes).canonicalJSON()
 	}
-	if err := oracle.ValidateRecovered(got, storagefuzz.RecoveryCrash); err != nil {
-		tb.Fatalf("ambiguous commit left illegal state: %v", err)
+
+	// Live state must equal either prior acknowledged state (not applied) or
+	// prior acknowledged state + applyInFlight applied atomically (applied).
+	if errNotApplied := model.EqualMap(got); errNotApplied == nil {
+		if err := oracle.Current().EqualMap(got); err != nil {
+			tb.Fatalf("%s ambiguous resync: oracle out of sync with prior model: %v", opLabel, err)
+		}
+		return model
+	} else {
+		applied := model.Clone()
+		applyInFlight(applied)
+		if errApplied := applied.EqualMap(got); errApplied == nil {
+			oracle.RecordWrite(opLabel+"_ambiguous_applied", false, applyInFlight)
+			if err := oracle.Current().EqualMap(got); err != nil {
+				tb.Fatalf("%s ambiguous resync: oracle out of sync with applied model: %v", opLabel, err)
+			}
+			return applied
+		} else {
+			tb.Fatalf("%s ambiguous commit left illegal live state (neither prior acknowledged state [%v] nor atomically applied state [%v])",
+				opLabel, errNotApplied, errApplied)
+			return model
+		}
 	}
-	m := storagefuzz.NewModel()
-	for k, v := range got {
-		m.Set([]byte(k), v)
-	}
-	return m
 }
 
 func runStoragefuzzBufferedRelaxedFixture(t *testing.T, seed int64, steps int, hasIndexes bool) {
@@ -390,9 +416,10 @@ func runStoragefuzzBufferedRelaxedFixture(t *testing.T, seed int64, steps int, h
 			return false
 		}
 		if errors.Is(err, ErrCommitAmbiguous) {
-			// Honest ambiguity handling: record in-flight possibility and resync against collection.
-			oracle.RecordInFlightWrite(opLabel+"_ambiguous", applyInFlight)
-			model = resyncModelFromCollection(t, col, keySpace, oracle)
+			// Honest ambiguity handling: allow only the single in-flight op (applied
+			// or not applied relative to the immediately prior acknowledged state)
+			// and keep model and oracle strictly synchronized.
+			model = resyncAmbiguousMutation(t, col, keySpace, opLabel, model, oracle, applyInFlight)
 			return false
 		}
 		t.Fatalf("%s unexpected error: %v", opLabel, err)
@@ -484,12 +511,17 @@ func runStoragefuzzBufferedRelaxedFixture(t *testing.T, seed int64, steps int, h
 			}
 
 		case op < 68:
-			// DeleteBatch with mix of live and absent keys.
+			// DeleteBatch with mix of live and absent keys (unique IDs per batch).
 			n := 1 + rng.Intn(3)
 			delIDs := make([][]byte, 0, n)
+			seenDel := make(map[string]struct{}, n)
 			wantDeleted := make(map[string]struct{}, n)
 			for j := 0; j < n; j++ {
 				id := keySpace[rng.Intn(numKeys)]
+				if _, dup := seenDel[id]; dup {
+					continue
+				}
+				seenDel[id] = struct{}{}
 				delIDs = append(delIDs, []byte(id))
 				if _, exists := model.Get([]byte(id)); exists {
 					wantDeleted[id] = struct{}{}
@@ -597,6 +629,9 @@ func runStoragefuzzBufferedRelaxedFixture(t *testing.T, seed int64, steps int, h
 		t.Fatalf("final OpenCollection after reopen: %v", err)
 	}
 	verifyStoragefuzzCollectionParity(t, col, model, keySpace, groups, scores, hasIndexes, "final_reopen")
+	if err := oracle.ValidateRecovered(model.SnapshotMap(), storagefuzz.RecoveryClean); err != nil {
+		t.Fatalf("final_reopen: oracle diverged from model: %v", err)
+	}
 }
 
 func runStoragefuzzTemplateGenContention(t *testing.T, workers, batchesPerWorker int) {

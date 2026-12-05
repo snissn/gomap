@@ -124,12 +124,17 @@ func runStoragefuzzAssetReachabilityAndPins(t *testing.T) {
 		t.Fatalf("initial Checkpoint: %v", err)
 	}
 
-	// Hold an older snapshot across compaction to exercise held snapshot pin retention.
-	olderSnap := d.AcquireSnapshot()
-	olderSnapClosed := false
+	// Hold an older CollectionReadView (pinning a backend snapshot) across
+	// compaction and durable-fallback advancement so we prove the held snapshot
+	// pin itself protects superseded .tca segments and serves historical reads.
+	olderView, err := col.OpenCollectionReadView()
+	if err != nil {
+		t.Fatalf("OpenCollectionReadView(older): %v", err)
+	}
+	olderViewClosed := false
 	defer func() {
-		if !olderSnapClosed {
-			_ = olderSnap.Close()
+		if !olderViewClosed {
+			_ = olderView.Close()
 		}
 	}()
 
@@ -154,7 +159,17 @@ func runStoragefuzzAssetReachabilityAndPins(t *testing.T) {
 		t.Fatalf("expected superseded .tca segment on disk before GC: %v", err)
 	}
 
-	// 1. PlanColumnAssetReachability while older snapshot is held must be complete
+	// Advance checkpoint + durable fallback BEFORE releasing olderView so the
+	// older recoverable root no longer references the superseded segments: only
+	// the held snapshot pin itself can protect supersededPath from ColumnAssetGC.
+	if err := d.Checkpoint(); err != nil {
+		t.Fatalf("Checkpoint after compaction: %v", err)
+	}
+	if err := col.AdvanceColumnAssetDurableFallback(ctx); err != nil {
+		t.Fatalf("AdvanceColumnAssetDurableFallback: %v", err)
+	}
+
+	// 1. PlanColumnAssetReachability while olderView is held must be complete
 	// with zero unknown segments, and ProtectCandidateRefsForOlderSnapshots retains superseded refs.
 	planPinned, err := col.PlanColumnAssetReachability(ctx, ColumnAssetReachabilityOptions{
 		Detailed:                              true,
@@ -169,51 +184,39 @@ func runStoragefuzzAssetReachabilityAndPins(t *testing.T) {
 	}
 
 	gcPinned, err := col.ColumnAssetGC(ctx, ColumnAssetGCOptions{
+		DryRun:                   !exactDeleteSupported,
 		TruncateUnpublishedTails: false,
 		Detailed:                 true,
 		CandidateRefs:            mergeStats.SupersededRefs,
 	})
 	if err != nil {
-		t.Fatalf("ColumnAssetGC(while snapshot pinned): %v", err)
+		t.Fatalf("ColumnAssetGC(while snapshot pinned after fallback advance): %v", err)
 	}
-	if gcPinned.SegmentsDeleted != 0 {
-		t.Fatalf("ColumnAssetGC deleted %d segments while older snapshot pinned, want 0", gcPinned.SegmentsDeleted)
+	if gcPinned.SegmentsDeleted != 0 || gcPinned.SegmentsEligible != 0 {
+		t.Fatalf("ColumnAssetGC marked/deleted segments while older snapshot pinned (deleted=%d eligible=%d), want 0/0",
+			gcPinned.SegmentsDeleted, gcPinned.SegmentsEligible)
 	}
 	if _, err := os.Stat(supersededPath); err != nil {
 		t.Fatalf("superseded .tca segment disappeared while snapshot pinned: %v", err)
 	}
 
-	// 2. Release older snapshot, but do NOT advance durable fallback yet: older
-	// recoverable root still protects the superseded segment from destructive GC.
-	if err := olderSnap.Close(); err != nil {
-		t.Fatalf("olderSnap.Close: %v", err)
-	}
-	olderSnapClosed = true
-
-	if exactDeleteSupported {
-		gcBeforeFallback, err := col.ColumnAssetGC(ctx, ColumnAssetGCOptions{
-			TruncateUnpublishedTails: false,
-			Detailed:                 true,
-			CandidateRefs:            mergeStats.SupersededRefs,
-		})
-		if err != nil {
-			t.Fatalf("ColumnAssetGC(older recoverable root active): %v", err)
+	// Verify historical reads through the pinned snapshot remain valid across
+	// compaction, fallback advancement, and GC.
+	for id := range model.SnapshotMap() {
+		raw, _, found, err := olderView.GetIntoWithFormat([]byte(id), nil)
+		if err != nil || !found || len(raw) == 0 {
+			t.Fatalf("pinned olderView.GetIntoWithFormat(%s) = (len=%d, found=%v, err=%v)", id, len(raw), found, err)
 		}
-		if gcBeforeFallback.SegmentsDeleted != 0 {
-			t.Fatalf("ColumnAssetGC deleted %d segments while older recoverable root still referenced them", gcBeforeFallback.SegmentsDeleted)
-		}
-		if _, err := os.Stat(supersededPath); err != nil {
-			t.Fatalf("superseded .tca segment removed while older recoverable root active: %v", err)
+		if !strings.Contains(string(raw), fmt.Sprintf(`"did:plc:%s"`, strings.TrimPrefix(id, "evt-"))) {
+			t.Fatalf("pinned olderView.GetIntoWithFormat(%s) reconstructed unexpected doc %s", id, string(raw))
 		}
 	}
 
-	// Advance checkpoint + durable fallback so superseded segment becomes wholly reclaimable.
-	if err := d.Checkpoint(); err != nil {
-		t.Fatalf("Checkpoint after compaction: %v", err)
+	// 2. Release olderView so the superseded segment is no longer pinned by any snapshot.
+	if err := olderView.Close(); err != nil {
+		t.Fatalf("olderView.Close: %v", err)
 	}
-	if err := col.AdvanceColumnAssetDurableFallback(ctx); err != nil {
-		t.Fatalf("AdvanceColumnAssetDurableFallback: %v", err)
-	}
+	olderViewClosed = true
 
 	// 3. Inject an unknown .tca segment in the collection's asset namespace and prove
 	// fail-closed refusal (ErrColumnAssetReachabilityIncomplete, Complete==false,
@@ -366,12 +369,27 @@ func runStoragefuzzAssetConcurrentCompactAndGC(t *testing.T, writeBatches, compa
 	var ackedIDs []string
 
 	// Seed 2 initial batches before launching concurrent workers.
+	const seededCount = 16
 	for b := 0; b < 2; b++ {
 		insertStoragefuzzColumnBatch(t, col, model, b*8, 8)
 		for i := 0; i < 8; i++ {
 			ackedIDs = append(ackedIDs, fmt.Sprintf("evt-%05d", b*8+i))
 		}
 	}
+
+	// Pin a long-lived CollectionReadView on the initial seeded batches so the
+	// concurrent reader verifies historical snapshot reads remain valid across
+	// concurrent compaction and GC rounds.
+	pinnedView, err := col.OpenCollectionReadView()
+	if err != nil {
+		t.Fatalf("OpenCollectionReadView(concurrent pinned): %v", err)
+	}
+	pinnedViewClosed := false
+	defer func() {
+		if !pinnedViewClosed {
+			_ = pinnedView.Close()
+		}
+	}()
 
 	var (
 		wg            sync.WaitGroup
@@ -385,7 +403,7 @@ func runStoragefuzzAssetConcurrentCompactAndGC(t *testing.T, writeBatches, compa
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		base := 16
+		base := seededCount
 		for b := 0; b < writeBatches; b++ {
 			ids := make([][]byte, 0, 6)
 			docs := make([][]byte, 0, 6)
@@ -409,7 +427,8 @@ func runStoragefuzzAssetConcurrentCompactAndGC(t *testing.T, writeBatches, compa
 		}
 	}()
 
-	// Reader goroutine: holds/releases snapshots and verifies random acknowledged docs remain readable.
+	// Reader goroutine: reads through both the long-lived pinned historical
+	// snapshot view and freshly opened pinned snapshot views across compaction/GC.
 	var readerWG sync.WaitGroup
 	readerWG.Add(1)
 	go func() {
@@ -420,7 +439,20 @@ func runStoragefuzzAssetConcurrentCompactAndGC(t *testing.T, writeBatches, compa
 			case <-stopReaders:
 				return
 			default:
-				snap := d.AcquireSnapshot()
+				// 1. Historical read through the long-lived pinned snapshot.
+				histID := fmt.Sprintf("evt-%05d", iter%seededCount)
+				histRaw, _, histFound, histErr := pinnedView.GetIntoWithFormat([]byte(histID), nil)
+				if histErr != nil || !histFound || len(histRaw) == 0 {
+					errCh <- fmt.Errorf("concurrent pinnedView.GetIntoWithFormat(%s) = (len=%d, found=%v, err=%v)", histID, len(histRaw), histFound, histErr)
+					return
+				}
+				if !strings.Contains(string(histRaw), fmt.Sprintf(`"did:plc:%s"`, strings.TrimPrefix(histID, "evt-"))) {
+					errCh <- fmt.Errorf("concurrent pinnedView.GetIntoWithFormat(%s) unexpected doc %s", histID, string(histRaw))
+					return
+				}
+
+				// 2. Pick an already-acknowledged doc BEFORE opening a fresh pinned read view,
+				// then read it through that pinned view.
 				ackMu.Lock()
 				var sampleID string
 				if len(ackedIDs) > 0 {
@@ -428,15 +460,25 @@ func runStoragefuzzAssetConcurrentCompactAndGC(t *testing.T, writeBatches, compa
 				}
 				ackMu.Unlock()
 				if sampleID != "" {
-					if raw, err := col.Get([]byte(sampleID)); err != nil || len(raw) == 0 {
-						_ = snap.Close()
-						errCh <- fmt.Errorf("concurrent Get(%s) = (len=%d, err=%v)", sampleID, len(raw), err)
+					view, viewErr := col.OpenCollectionReadView()
+					if viewErr != nil {
+						errCh <- fmt.Errorf("concurrent OpenCollectionReadView: %w", viewErr)
 						return
 					}
-				}
-				if err := snap.Close(); err != nil {
-					errCh <- fmt.Errorf("concurrent snap.Close: %w", err)
-					return
+					raw, _, found, readErr := view.GetIntoWithFormat([]byte(sampleID), nil)
+					closeErr := view.Close()
+					if readErr != nil || !found || len(raw) == 0 {
+						errCh <- fmt.Errorf("concurrent view.GetIntoWithFormat(%s) = (len=%d, found=%v, err=%v)", sampleID, len(raw), found, readErr)
+						return
+					}
+					if !strings.Contains(string(raw), fmt.Sprintf(`"did:plc:%s"`, strings.TrimPrefix(sampleID, "evt-"))) {
+						errCh <- fmt.Errorf("concurrent view.GetIntoWithFormat(%s) unexpected doc %s", sampleID, string(raw))
+						return
+					}
+					if closeErr != nil {
+						errCh <- fmt.Errorf("concurrent view.Close: %w", closeErr)
+						return
+					}
 				}
 				iter++
 			}
@@ -512,9 +554,20 @@ func runStoragefuzzAssetConcurrentCompactAndGC(t *testing.T, writeBatches, compa
 				errCh <- fmt.Errorf("concurrent ColumnAssetGC round %d: %w (plan=%+v)", r, err, gcStats.Plan.Segments)
 				return
 			}
-			if gcStats.Plan.Segments.Unknown > 0 {
-				errCh <- fmt.Errorf("concurrent ColumnAssetGC round %d succeeded with unknown_segments=%d: %+v",
-					r, gcStats.Plan.Segments.Unknown, gcStats.Plan.Segments)
+			if gcOpts.DryRun && !gcStats.Plan.Complete {
+				// On platforms where ColumnAssetGC runs dry-run (e.g. Windows),
+				// a concurrent append between snapshot and directory scan can
+				// legitimately return err == nil with an incomplete plan
+				// (column_asset_gc.go); assert fail-closed zero deletion.
+				if gcStats.SegmentsDeleted != 0 || gcStats.BytesDeleted != 0 {
+					errCh <- fmt.Errorf("concurrent dry-run ColumnAssetGC round %d incomplete plan deleted data: stats=%+v", r, gcStats)
+					return
+				}
+				continue
+			}
+			if !gcStats.Plan.Complete || gcStats.Plan.Segments.Unknown > 0 {
+				errCh <- fmt.Errorf("concurrent ColumnAssetGC round %d succeeded with incomplete/unknown plan: complete=%v unknown_segments=%d (%+v)",
+					r, gcStats.Plan.Complete, gcStats.Plan.Segments.Unknown, gcStats.Plan.Segments)
 				return
 			}
 		}
@@ -523,6 +576,10 @@ func runStoragefuzzAssetConcurrentCompactAndGC(t *testing.T, writeBatches, compa
 	wg.Wait()
 	close(stopReaders)
 	readerWG.Wait()
+	if err := pinnedView.Close(); err != nil {
+		t.Fatalf("pinnedView.Close: %v", err)
+	}
+	pinnedViewClosed = true
 	close(errCh)
 	for err := range errCh {
 		t.Fatalf("concurrent asset worker error: %v", err)

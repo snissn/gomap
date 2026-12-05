@@ -14,6 +14,7 @@ import (
 	"time"
 
 	backenddb "github.com/snissn/gomap/TreeDB/db"
+	"github.com/snissn/gomap/TreeDB/internal/storagefuzz"
 )
 
 const (
@@ -22,7 +23,100 @@ const (
 	storagefuzzCrashModeEnv   = "TREEDB_STORAGEFUZZ_CRASH_MODE"
 	storagefuzzCrashColName   = "sf_crash_buffered_relaxed"
 	storagefuzzCrashReadyLine = "STORAGEFUZZ_CRASH_READY"
+	storagefuzzCrashLoopSteps = 500
 )
+
+var (
+	storagefuzzCrashGroups = []string{"g0", "g1", "g2", "g3"}
+	storagefuzzCrashScores = []int64{10, 20, 30, 40}
+)
+
+func storagefuzzCrashBaselineDocs() []storagefuzzDoc {
+	docs := make([]storagefuzzDoc, 12)
+	for i := 0; i < 12; i++ {
+		docs[i] = storagefuzzDoc{
+			ID:       fmt.Sprintf("c-%03d", i),
+			Group:    storagefuzzCrashGroups[i%len(storagefuzzCrashGroups)],
+			Score:    storagefuzzCrashScores[i%len(storagefuzzCrashScores)],
+			Priority: int64(100 - i),
+			Tag:      int64(i + 1),
+		}
+	}
+	return docs
+}
+
+func storagefuzzCrashTD1IAddBatchDocs() []storagefuzzDoc {
+	docs := make([]storagefuzzDoc, 6)
+	for i := 0; i < 6; i++ {
+		docs[i] = storagefuzzDoc{
+			ID:       fmt.Sprintf("c-%03d", 12+i),
+			Group:    storagefuzzCrashGroups[(12+i)%len(storagefuzzCrashGroups)],
+			Score:    storagefuzzCrashScores[(12+i)%len(storagefuzzCrashScores)],
+			Priority: int64(200 + i),
+			Tag:      int64(100 + i),
+			Extra:    fmt.Sprintf("live-%d", i),
+		}
+	}
+	return docs
+}
+
+func storagefuzzCrashTD1ILoopDoc(step int) storagefuzzDoc {
+	return storagefuzzDoc{
+		ID:       fmt.Sprintf("c-%03d", 18+(step%10)),
+		Group:    storagefuzzCrashGroups[step%len(storagefuzzCrashGroups)],
+		Score:    storagefuzzCrashScores[step%len(storagefuzzCrashScores)],
+		Priority: int64(300 + step),
+		Tag:      int64(500 + step),
+		Extra:    fmt.Sprintf("loop-%d", step),
+	}
+}
+
+// buildStoragefuzzCrashOracle constructs the exact whole-history oracle for the
+// deterministic child workload so SIGKILL recovery validates all-or-nothing
+// atomic InsertBatch / DeleteBatch outcomes and strict prefix ordering.
+func buildStoragefuzzCrashOracle(mode string) *storagefuzz.HistoryOracle {
+	oracle := storagefuzz.NewHistoryOracle()
+	baseDocs := storagefuzzCrashBaselineDocs()
+	oracle.RecordWrite("baseline_insert_batch_12", true, func(m *storagefuzz.Model) {
+		for _, d := range baseDocs {
+			m.Set([]byte(d.ID), d.canonicalJSON())
+		}
+	})
+	oracle.RecordBarrier("baseline_checkpoint")
+
+	switch mode {
+	case "buffered_td1i":
+		addDocs := storagefuzzCrashTD1IAddBatchDocs()
+		// Atomic 6-doc InsertBatch: crash recovery must observe all 6 or none.
+		oracle.RecordWrite("td1i_insert_batch_6", false, func(m *storagefuzz.Model) {
+			for _, d := range addDocs {
+				m.Set([]byte(d.ID), d.canonicalJSON())
+			}
+		})
+		for step := 0; step < storagefuzzCrashLoopSteps; step++ {
+			d := storagefuzzCrashTD1ILoopDoc(step)
+			oracle.RecordDelete([]byte(d.ID), false)
+			oracle.RecordSet([]byte(d.ID), d.canonicalJSON(), false)
+		}
+
+	case "buffered_deletes":
+		// 1. FindAndModify(Remove: true, Sort: priority ASC) removes c-011 (priority 89).
+		oracle.RecordDelete([]byte("c-011"), false)
+		// 2. DeleteDocument("c-000").
+		oracle.RecordDelete([]byte("c-000"), false)
+		// 3. Atomic 2-ID DeleteBatch(["c-001", "c-002"]): crash recovery must observe both deleted or neither.
+		oracle.RecordWrite("delete_batch_2", false, func(m *storagefuzz.Model) {
+			m.Delete([]byte("c-001"))
+			m.Delete([]byte("c-002"))
+		})
+		// 4. Subsequent single-doc buffered deletes c-003..c-007.
+		for i := 3; i < 8; i++ {
+			oracle.RecordDelete([]byte(fmt.Sprintf("c-%03d", i)), false)
+		}
+	}
+
+	return oracle
+}
 
 func runStoragefuzzCrashChild(t *testing.T, dir, mode string) {
 	ctx := context.Background()
@@ -54,20 +148,11 @@ func runStoragefuzzCrashChild(t *testing.T, dir, mode string) {
 		t.Fatalf("child OpenCollection: %v", err)
 	}
 
-	groups := []string{"g0", "g1", "g2", "g3"}
-	scores := []int64{10, 20, 30, 40}
-
 	// Durable baseline checkpointed before buffered relaxed phase.
-	baseIDs := make([][]byte, 12)
-	baseDocs := make([][]byte, 12)
-	for i := 0; i < 12; i++ {
-		d := storagefuzzDoc{
-			ID:       fmt.Sprintf("c-%03d", i),
-			Group:    groups[i%len(groups)],
-			Score:    scores[i%len(scores)],
-			Priority: int64(100 - i),
-			Tag:      int64(i + 1),
-		}
+	baseStructs := storagefuzzCrashBaselineDocs()
+	baseIDs := make([][]byte, len(baseStructs))
+	baseDocs := make([][]byte, len(baseStructs))
+	for i, d := range baseStructs {
 		baseIDs[i] = []byte(d.ID)
 		baseDocs[i] = mustEncodeTemplateV1JSON(t, string(d.canonicalJSON()))
 	}
@@ -84,20 +169,12 @@ func runStoragefuzzCrashChild(t *testing.T, dir, mode string) {
 
 	switch mode {
 	case "buffered_td1i":
-		// Stage uncheckpointed buffered TD1I inserts + updates across new template shapes.
-		addIDs := make([][]byte, 6)
-		addDocs := make([][]byte, 6)
-		for i := 0; i < 6; i++ {
-			id := fmt.Sprintf("c-%03d", 12+i)
-			d := storagefuzzDoc{
-				ID:       id,
-				Group:    groups[(12+i)%len(groups)],
-				Score:    scores[(12+i)%len(scores)],
-				Priority: int64(200 + i),
-				Tag:      int64(100 + i),
-				Extra:    fmt.Sprintf("live-%d", i),
-			}
-			addIDs[i] = []byte(id)
+		// Stage uncheckpointed atomic 6-doc buffered TD1I InsertBatch across new template shapes.
+		addStructs := storagefuzzCrashTD1IAddBatchDocs()
+		addIDs := make([][]byte, len(addStructs))
+		addDocs := make([][]byte, len(addStructs))
+		for i, d := range addStructs {
+			addIDs[i] = []byte(d.ID)
 			addDocs[i] = mustEncodeTemplateV1JSON(t, string(d.canonicalJSON()))
 		}
 		if _, err := col.InsertBatch(addIDs, addDocs); err != nil {
@@ -106,20 +183,13 @@ func runStoragefuzzCrashChild(t *testing.T, dir, mode string) {
 		assertStoragefuzzBufferedTD1IActive(t, col, "child uncheckpointed TD1I")
 		fmt.Println(storagefuzzCrashReadyLine)
 		// Keep doing small buffered TD1I mutations until SIGKILL arrives.
-		for step := 0; step < 500; step++ {
-			id := fmt.Sprintf("c-%03d", 18+(step%10))
-			d := storagefuzzDoc{
-				ID:       id,
-				Group:    groups[step%len(groups)],
-				Score:    scores[step%len(scores)],
-				Priority: int64(300 + step),
-				Tag:      int64(500 + step),
-				Extra:    fmt.Sprintf("loop-%d", step),
-			}
-			_, _ = col.DeleteDocument([]byte(id))
-			_, _ = col.InsertBatch([][]byte{[]byte(id)}, [][]byte{mustEncodeTemplateV1JSON(t, string(d.canonicalJSON()))})
+		for step := 0; step < storagefuzzCrashLoopSteps; step++ {
+			d := storagefuzzCrashTD1ILoopDoc(step)
+			_, _ = col.DeleteDocument([]byte(d.ID))
+			_, _ = col.InsertBatch([][]byte{[]byte(d.ID)}, [][]byte{mustEncodeTemplateV1JSON(t, string(d.canonicalJSON()))})
 			time.Sleep(2 * time.Millisecond)
 		}
+		time.Sleep(30 * time.Second)
 
 	case "buffered_deletes":
 		// Stage uncheckpointed buffered deletes (FindAndModify Remove + DeleteDocument + DeleteBatch).
@@ -243,8 +313,8 @@ func TestStorageCollectionsBufferedCrashReopen(t *testing.T) {
 			}
 			defer func() { _ = mat.Close() }()
 
-			groups := []string{"g0", "g1", "g2", "g3"}
-			scores := []int64{10, 20, 30, 40}
+			groups := storagefuzzCrashGroups
+			scores := storagefuzzCrashScores
 			wantByGroup := make(map[string]map[string]struct{}, len(groups))
 			wantByScore := make(map[int64]map[string]struct{}, len(scores))
 			for _, g := range groups {
@@ -255,6 +325,7 @@ func TestStorageCollectionsBufferedCrashReopen(t *testing.T) {
 			}
 
 			surviving := make(map[string]storagefuzzDoc)
+			gotMap := make(map[string][]byte)
 			for i := 0; i < 32; i++ {
 				id := fmt.Sprintf("c-%03d", i)
 				raw, found, err := col.GetInto([]byte(id), nil)
@@ -273,25 +344,34 @@ func TestStorageCollectionsBufferedCrashReopen(t *testing.T) {
 					t.Fatalf("reopen doc _id=%q, want %q", doc.ID, id)
 				}
 				surviving[id] = doc
+				gotMap[id] = doc.canonicalJSON()
 				wantByGroup[doc.Group][id] = struct{}{}
 				wantByScore[doc.Score][id] = struct{}{}
 			}
 
-			// Verify durable baseline survival invariants.
+			// Validate recovered documents against the exact legal atomic batch outcomes
+			// (all-or-nothing InsertBatch / DeleteBatch and strict whole-history prefix order).
+			crashOracle := buildStoragefuzzCrashOracle(mode)
+			if err := crashOracle.ValidateRecovered(gotMap, storagefuzz.RecoveryCrash); err != nil {
+				t.Fatalf("SIGKILL recovery violated atomic batch / whole-history prefix invariants: %v", err)
+			}
+
+			// Explicit atomic batch boundary assertions for clear diagnostics.
 			if mode == "buffered_td1i" {
-				for i := 0; i < 12; i++ {
-					id := fmt.Sprintf("c-%03d", i)
-					if _, ok := surviving[id]; !ok {
-						t.Fatalf("durable baseline doc %s lost after SIGKILL", id)
+				addPresent := 0
+				for _, d := range storagefuzzCrashTD1IAddBatchDocs() {
+					if _, ok := surviving[d.ID]; ok {
+						addPresent++
 					}
 				}
+				if addPresent != 0 && addPresent != 6 {
+					t.Fatalf("partial atomic InsertBatch recovered after SIGKILL: %d of 6 docs present", addPresent)
+				}
 			} else {
-				// In buffered_deletes, c-008..c-010 were never targeted for delete (c-011 had lowest priority 89).
-				for i := 8; i <= 10; i++ {
-					id := fmt.Sprintf("c-%03d", i)
-					if _, ok := surviving[id]; !ok {
-						t.Fatalf("untouched baseline doc %s lost after SIGKILL", id)
-					}
+				_, has001 := surviving["c-001"]
+				_, has002 := surviving["c-002"]
+				if has001 != has002 {
+					t.Fatalf("partial atomic DeleteBatch recovered after SIGKILL: c-001 present=%v c-002 present=%v", has001, has002)
 				}
 			}
 
@@ -301,7 +381,7 @@ func TestStorageCollectionsBufferedCrashReopen(t *testing.T) {
 				t.Fatalf("reopen EstimatedDocumentCount=%d, want %d", est, len(surviving))
 			}
 
-			// Verify strict primary vs secondary index parity after SIGKILL recovery.
+			// Verify strict primary vs secondary index parity against the validated legal atomic state.
 			for _, g := range groups {
 				idxIDs, err := col.FindByIndexValue("group_1", g)
 				if err != nil {
