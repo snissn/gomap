@@ -345,6 +345,22 @@ func (c *Collection) ScanDocumentsByFilter(ctx context.Context, filter DocumentF
 	if maxResults < 0 {
 		return nil, false, fmt.Errorf("collections: max results must not be negative")
 	}
+	var (
+		rlsEnforce   bool
+		rlsPrincipal Principal
+		rlsPolicy    RLSPolicy
+	)
+	if c.RLSEnabled() {
+		p, policy, bypass, rlsErr := c.ResolveRLSPrincipal(ctx)
+		if rlsErr != nil {
+			return nil, false, rlsErr
+		}
+		if !bypass {
+			rlsEnforce = true
+			rlsPrincipal = p
+			rlsPolicy = policy
+		}
+	}
 	compiledFilter, err := compileDocumentFilter(filter)
 	if err != nil {
 		return nil, false, err
@@ -359,16 +375,18 @@ func (c *Collection) ScanDocumentsByFilter(ctx context.Context, filter DocumentF
 
 	meta := c.currentMeta()
 	format := normalizedDocumentFormat(meta.Options.DocumentFormat)
-	if len(filter.Or) == 0 {
-		if idx, rangeOpts, empty, ok := planFilterIndexScan(meta, filter, scanCap); ok {
-			return c.scanDocumentsByIndexPlan(ctx, meta, format, compiledFilter, idx, rangeOpts, empty, maxResults, scanCap)
-		}
-	} else {
-		if branches, allEmpty, ok := planFilterIndexUnion(meta, filter, scanCap); ok {
-			return c.scanDocumentsByIndexUnion(ctx, meta, format, compiledFilter, branches, allEmpty, maxResults, scanCap)
-		}
-		if idx, rangeOpts, empty, ok := planFilterIndexScan(meta, filter, scanCap); ok {
-			return c.scanDocumentsByIndexPlan(ctx, meta, format, compiledFilter, idx, rangeOpts, empty, maxResults, scanCap)
+	if !rlsEnforce {
+		if len(filter.Or) == 0 {
+			if idx, rangeOpts, empty, ok := planFilterIndexScan(meta, filter, scanCap); ok {
+				return c.scanDocumentsByIndexPlan(ctx, meta, format, compiledFilter, idx, rangeOpts, empty, maxResults, scanCap)
+			}
+		} else {
+			if branches, allEmpty, ok := planFilterIndexUnion(meta, filter, scanCap); ok {
+				return c.scanDocumentsByIndexUnion(ctx, meta, format, compiledFilter, branches, allEmpty, maxResults, scanCap)
+			}
+			if idx, rangeOpts, empty, ok := planFilterIndexScan(meta, filter, scanCap); ok {
+				return c.scanDocumentsByIndexPlan(ctx, meta, format, compiledFilter, idx, rangeOpts, empty, maxResults, scanCap)
+			}
 		}
 	}
 	var mat *StoredDocumentJSONMaterializer
@@ -390,6 +408,15 @@ func (c *Collection) ScanDocumentsByFilter(ctx context.Context, filter DocumentF
 	scanTruncated, err := c.scanBorrowedDocumentsFunc(nil, scanCap, func(rec BorrowedDocumentRecord) (bool, error) {
 		if err := ctx.Err(); err != nil {
 			return false, err
+		}
+		if rlsEnforce {
+			allowed, rlsErr := c.checkRLSReadWithMaterializer(ctx, rlsPrincipal, rlsPolicy, format, rec.Document, mat, &jsonScratch)
+			if rlsErr != nil {
+				return false, rlsErr
+			}
+			if !allowed {
+				return true, nil
+			}
 		}
 		ok, err := matchCompiledStoredDocumentFilter(format, rec.Document, compiledFilter, mat, &jsonScratch)
 		if err != nil {

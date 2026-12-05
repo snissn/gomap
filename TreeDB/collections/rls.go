@@ -31,6 +31,8 @@ var (
 	// collection and the caller context lacks a valid Principal (or has an
 	// empty TenantID without AllowBypass).
 	ErrRLSMissingPrincipal = errors.New("collections: row-level security missing principal")
+
+	errRLSHiddenTarget = errors.New("collections: rls hidden target")
 )
 
 // Principal identifies the authenticated caller bound to a request context for
@@ -670,13 +672,16 @@ func (c *Collection) ReplaceContext(ctx context.Context, documentID, document []
 			return nil, false, err
 		}
 		if !allowed {
-			return nil, false, ErrNotFound
+			return nil, false, errRLSHiddenTarget
 		}
 		if bytes.Equal(current, document) {
 			return current, false, nil
 		}
 		return document, true, nil
 	}, ChangeOpReplace, document)
+	if errors.Is(err, errRLSHiddenTarget) {
+		return false, nil
+	}
 	return matched, err
 }
 
@@ -707,13 +712,13 @@ func (c *Collection) UpdateContext(ctx context.Context, documentID []byte, updat
 		defer func() { _ = mat.Close() }()
 	}
 	var jsonScratch []byte
-	return c.updateWithChangeOpUnchecked(documentID, func(current []byte) ([]byte, bool, error) {
+	matched, modified, err := c.updateWithChangeOpUnchecked(documentID, func(current []byte) ([]byte, bool, error) {
 		allowed, err := c.checkRLSReadWithMaterializer(ctx, p, policy, format, current, mat, &jsonScratch)
 		if err != nil {
 			return nil, false, err
 		}
 		if !allowed {
-			return nil, false, ErrNotFound
+			return nil, false, errRLSHiddenTarget
 		}
 		replacement, changed, err := update(current)
 		if err != nil || !changed {
@@ -724,6 +729,10 @@ func (c *Collection) UpdateContext(ctx context.Context, documentID []byte, updat
 		}
 		return replacement, true, nil
 	}, ChangeOpUpdate, nil)
+	if errors.Is(err, errRLSHiddenTarget) {
+		return false, false, nil
+	}
+	return matched, modified, err
 }
 
 // DeleteContext deletes a document by ID while enforcing RLS ReadPredicate
@@ -759,16 +768,20 @@ func (c *Collection) DeleteDocumentContext(ctx context.Context, documentID []byt
 		defer func() { _ = mat.Close() }()
 	}
 	var jsonScratch []byte
-	return c.deleteDocumentIfUnchecked(documentID, func(current []byte) (bool, error) {
+	deleted, err := c.deleteDocumentIfUnchecked(documentID, func(current []byte) (bool, error) {
 		allowed, err := c.checkRLSReadWithMaterializer(ctx, p, policy, format, current, mat, &jsonScratch)
 		if err != nil {
 			return false, err
 		}
 		if !allowed {
-			return false, ErrNotFound
+			return false, errRLSHiddenTarget
 		}
 		return true, nil
 	})
+	if errors.Is(err, errRLSHiddenTarget) {
+		return false, nil
+	}
+	return deleted, err
 }
 
 // DeleteBatchContext deletes a batch of documents while enforcing RLS

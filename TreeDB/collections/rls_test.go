@@ -221,13 +221,14 @@ func TestRLS_PointCRUD_JSONAndBSON(t *testing.T) {
 				t.Fatalf("missing GetContext err=%v, want ErrNotFound", err)
 			}
 
-			// Cross-tenant Update must fail with ErrNotFound and NEVER invoke callback on victim doc.
+			// Cross-tenant Update must conceal existence (matched=false, modified=false, err=nil,
+			// indistinguishable from a missing ID) and NEVER invoke callback on victim doc.
 			callbackInvoked := false
-			if _, _, err := col.UpdateContext(ctxA, []byte("b1"), func(cur []byte) ([]byte, bool, error) {
+			if matched, modified, err := col.UpdateContext(ctxA, []byte("b1"), func(cur []byte) ([]byte, bool, error) {
 				callbackInvoked = true
 				return makeDoc("b1", "tenant-a", "hijacked"), true, nil
-			}); !errors.Is(err, ErrNotFound) {
-				t.Fatalf("cross-tenant UpdateContext err=%v, want ErrNotFound", err)
+			}); err != nil || matched || modified {
+				t.Fatalf("cross-tenant UpdateContext matched=%v modified=%v err=%v, want false/false/nil", matched, modified, err)
 			}
 			if callbackInvoked {
 				t.Fatalf("UpdateContext invoked callback on cross-tenant victim document")
@@ -240,13 +241,13 @@ func TestRLS_PointCRUD_JSONAndBSON(t *testing.T) {
 				t.Fatalf("re-tagging UpdateContext err=%v, want ErrRLSDenied", err)
 			}
 
-			// Cross-tenant Replace must fail without modifying victim.
-			if _, err := col.ReplaceContext(ctxA, []byte("b1"), makeDoc("b1", "tenant-a", "overwritten")); !errors.Is(err, ErrNotFound) {
-				t.Fatalf("cross-tenant ReplaceContext err=%v, want ErrNotFound", err)
+			// Cross-tenant Replace must conceal existence (matched=false, err=nil) without modifying victim.
+			if matched, err := col.ReplaceContext(ctxA, []byte("b1"), makeDoc("b1", "tenant-a", "overwritten")); err != nil || matched {
+				t.Fatalf("cross-tenant ReplaceContext matched=%v err=%v, want false/nil", matched, err)
 			}
-			// Cross-tenant Delete / DeleteBatch must fail without deleting victim.
-			if err := col.DeleteContext(ctxA, []byte("b1")); !errors.Is(err, ErrNotFound) {
-				t.Fatalf("cross-tenant DeleteContext err=%v, want ErrNotFound", err)
+			// Cross-tenant DeleteDocument must conceal existence (deleted=false, err=nil) without deleting victim.
+			if deleted, err := col.DeleteDocumentContext(ctxA, []byte("b1")); err != nil || deleted {
+				t.Fatalf("cross-tenant DeleteDocumentContext deleted=%v err=%v, want false/nil", deleted, err)
 			}
 			if _, err := col.DeleteBatchContext(ctxA, [][]byte{[]byte("a2"), []byte("b1")}); !errors.Is(err, ErrNotFound) {
 				t.Fatalf("mixed DeleteBatchContext err=%v, want ErrNotFound", err)
@@ -1204,11 +1205,11 @@ func TestRLS_TemplateV1CRUD(t *testing.T) {
 		t.Fatalf("CountDocuments(A, template_v1) = %+v err=%v, want 2", cntA, err)
 	}
 
-	// UpdateContext: cross-tenant denied, tenant-reassignment denied, own-tenant update succeeds.
-	if _, _, err := col.UpdateContext(ctxB, []byte("a1"), func(_ []byte) ([]byte, bool, error) {
+	// UpdateContext: cross-tenant concealed (false/false/nil), tenant-reassignment denied, own-tenant update succeeds.
+	if matched, modified, err := col.UpdateContext(ctxB, []byte("a1"), func(_ []byte) ([]byte, bool, error) {
 		return []byte(`{"tenant_id":"tenant-b","val":999}`), true, nil
-	}); !errors.Is(err, ErrNotFound) {
-		t.Fatalf("UpdateContext(B on a1) err=%v, want ErrNotFound", err)
+	}); err != nil || matched || modified {
+		t.Fatalf("UpdateContext(B on a1) matched=%v modified=%v err=%v, want false/false/nil", matched, modified, err)
 	}
 	if _, _, err := col.UpdateContext(ctxA, []byte("a1"), func(_ []byte) ([]byte, bool, error) {
 		return td1iB, true, nil
@@ -1226,9 +1227,9 @@ func TestRLS_TemplateV1CRUD(t *testing.T) {
 		t.Fatalf("UpdateContext(A on a1) matched=%v modified=%v err=%v, want true/true/nil", matched, modified, err)
 	}
 
-	// DeleteContext: cross-tenant denied, owning tenant succeeds.
-	if err := col.DeleteContext(ctxB, []byte("a1")); !errors.Is(err, ErrNotFound) {
-		t.Fatalf("DeleteContext(B on a1) err=%v, want ErrNotFound", err)
+	// DeleteDocumentContext: cross-tenant concealed (false/nil), owning tenant succeeds.
+	if deleted, err := col.DeleteDocumentContext(ctxB, []byte("a1")); err != nil || deleted {
+		t.Fatalf("DeleteDocumentContext(B on a1) deleted=%v err=%v, want false/nil", deleted, err)
 	}
 	if err := col.DeleteContext(ctxA, []byte("a1")); err != nil {
 		t.Fatalf("DeleteContext(A on a1): %v", err)
