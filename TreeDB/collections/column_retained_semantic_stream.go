@@ -63,7 +63,7 @@ var (
 
 var columnRetainedSemanticStreamV1RawBlockScratchPool = make(chan []byte, columnRetainedSemanticStreamV1RawBlockScratchPoolSlots)
 var columnRetainedSemanticStreamV1ZSTDEncoderPool = make(chan *zstd.Encoder, max(columnRetainedSemanticStreamV1RawBlockScratchPoolSlots, min(runtime.GOMAXPROCS(0), 32)))
-var columnDeclaredValueSlabPool = make(chan []columnDeclaredValue, 8)
+var columnDeclaredValueSlabPool sync.Pool
 
 type columnRetainedSemanticStreamSpan struct {
 	start uint32
@@ -2575,23 +2575,24 @@ func newColumnRetainedSemanticStreamV1StoredBlockEncoder() (*columnRetainedSeman
 	return newColumnRetainedSemanticStreamV1StoredBlockEncoderConstruction(false)
 }
 
-const columnDeclaredValueSlabPoolMaxElements = 25000
+const columnDeclaredValueSlabPoolMaxElements = 262144
 
 func acquireColumnDeclaredValueSlab(n int) []columnDeclaredValue {
 	if n <= 0 {
 		return nil
 	}
 	if n <= columnDeclaredValueSlabPoolMaxElements {
-		select {
-		case pooled := <-columnDeclaredValueSlabPool:
-			if cap(pooled) == n {
+		maxCap := n * 2
+		if n+4096 > maxCap {
+			maxCap = n + 4096
+		}
+		if raw := columnDeclaredValueSlabPool.Get(); raw != nil {
+			holder := raw.(*[]columnDeclaredValue)
+			pooled := *holder
+			if cap(pooled) >= n && cap(pooled) <= maxCap {
 				return pooled[:n]
 			}
-			select {
-			case columnDeclaredValueSlabPool <- pooled[:0]:
-			default:
-			}
-		default:
+			columnDeclaredValueSlabPool.Put(holder)
 		}
 	}
 	return make([]columnDeclaredValue, n)
@@ -2603,10 +2604,8 @@ func releaseColumnDeclaredValueSlabs(slabs [][]columnDeclaredValue) {
 			continue
 		}
 		clear(slab)
-		select {
-		case columnDeclaredValueSlabPool <- slab[:0]:
-		default:
-		}
+		s := slab[:0]
+		columnDeclaredValueSlabPool.Put(&s)
 	}
 }
 

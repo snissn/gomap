@@ -7615,11 +7615,18 @@ func decodeTypedColumnAdapterValue(column typedColumnAdapterColumn, raw int64) (
 	case ColumnStoreValueDouble:
 		value.Double = math.Float64frombits(uint64(raw))
 	case ColumnStoreValueString:
-		text, ok := column.ReverseDictionary[raw]
-		if !ok {
-			return columnDeclaredValue{}, fmt.Errorf("missing dictionary value for code %d", raw)
+		if len(column.DictionaryValuesByCode) > 0 {
+			if raw < 0 || raw >= int64(len(column.DictionaryValuesByCode)) {
+				return columnDeclaredValue{}, fmt.Errorf("missing dictionary value for code %d", raw)
+			}
+			value.String = column.DictionaryValuesByCode[raw]
+		} else {
+			text, ok := column.ReverseDictionary[raw]
+			if !ok {
+				return columnDeclaredValue{}, fmt.Errorf("missing dictionary value for code %d", raw)
+			}
+			value.String = text
 		}
-		value.String = text
 	default:
 		return columnDeclaredValue{}, fmt.Errorf("%w: %s", errTypedColumnAdapterUnsupportedType, column.Field.ValueType)
 	}
