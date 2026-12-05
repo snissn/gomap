@@ -5,41 +5,19 @@ import (
 	"fmt"
 	"strings"
 
-	hashdb "github.com/snissn/gomap/HashDB"
 	treedb "github.com/snissn/gomap/TreeDB"
 	"github.com/snissn/gomap/kvstore"
-	hashdbadapter "github.com/snissn/gomap/kvstore/adapters/hashdb"
 	treedbadapter "github.com/snissn/gomap/kvstore/adapters/treedb"
 )
 
 // OpenEngine opens the configured backend and returns a kvstore wrapper.
 func OpenEngine(cfg Config) (kvstore.DB, error) {
 	switch strings.ToLower(strings.TrimSpace(cfg.Engine)) {
-	case "hashdb", "gomap":
-		return openHashDB(cfg)
-	case "treedb":
+	case "", "treedb":
 		return openTreeDB(cfg)
 	default:
 		return nil, fmt.Errorf("unknown engine: %s", cfg.Engine)
 	}
-}
-
-func openHashDB(cfg Config) (kvstore.DB, error) {
-	if cfg.Dir == "" {
-		return nil, errors.New("db dir required")
-	}
-	store := &hashdb.HashDB{}
-	var err error
-	if cfg.HashDBShards > 0 {
-		err = store.NewWithShards(cfg.Dir, cfg.HashDBShards)
-	} else {
-		err = store.New(cfg.Dir)
-	}
-	if err != nil {
-		return nil, err
-	}
-	store.SetCompression(cfg.HashDBCompression)
-	return hashdbadapter.Wrap(store), nil
 }
 
 func openTreeDB(cfg Config) (kvstore.DB, error) {

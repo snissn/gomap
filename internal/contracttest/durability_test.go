@@ -58,8 +58,6 @@ func TestHelperContractDurabilityWriter(t *testing.T) {
 
 func TestContract_DurableWritesSurviveCrash(t *testing.T) {
 	engines := []engine{
-		engineFunc{name: "hashdb-single", open: func(dir string) (kv, error) { return openEngine("hashdb-single", dir) }},
-		engineFunc{name: "hashdb-sharded", open: func(dir string) (kv, error) { return openEngine("hashdb-sharded", dir) }},
 		engineFunc{name: "treedb-cached", open: func(dir string) (kv, error) { return openEngine("treedb-cached", dir) }},
 	}
 

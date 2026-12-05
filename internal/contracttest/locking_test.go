@@ -4,7 +4,6 @@ import (
 	"errors"
 	"testing"
 
-	"github.com/snissn/gomap/HashDB"
 	"github.com/snissn/gomap/TreeDB"
 )
 
@@ -14,8 +13,6 @@ func TestContract_ExclusiveOpenLock(t *testing.T) {
 		engine    string
 		wantIsErr func(error) bool
 	}{
-		{name: "hashdb-single", engine: "hashdb-single", wantIsErr: func(err error) bool { return errors.Is(err, hashdb.ErrLocked) }},
-		{name: "hashdb-sharded", engine: "hashdb-sharded", wantIsErr: func(err error) bool { return errors.Is(err, hashdb.ErrLocked) }},
 		{name: "treedb-cached", engine: "treedb-cached", wantIsErr: func(err error) bool { return errors.Is(err, treedb.ErrLocked) }},
 	}
 

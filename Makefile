@@ -65,14 +65,11 @@ hooks:
 	git config core.hooksPath .githooks
 	chmod +x .githooks/pre-commit
 
-.PHONY: test test-root test-hashdb test-treedb test-unified-bench
+.PHONY: test test-root test-treedb test-unified-bench
 test: test-root test-treedb test-unified-bench
 
 test-root:
 	go test ./...
-
-test-hashdb:
-	cd $(HASHDB_DIR) && go test ./...
 
 test-treedb:
 	cd $(TREEDB_DIR) && go test ./...
@@ -82,16 +79,13 @@ test-unified-bench:
 
 .PHONY: test-race
 test-race:
-	go test -race ./HashDB/... ./TreeDB/db ./TreeDB/caching ./TreeDB/internal/merging
+	go test -race ./TreeDB/db ./TreeDB/caching ./TreeDB/internal/merging
 
-.PHONY: vet vet-root vet-hashdb vet-treedb vet-unified-bench
+.PHONY: vet vet-root vet-treedb vet-unified-bench
 vet: vet-root vet-treedb vet-unified-bench
 
 vet-root:
 	go vet ./...
-
-vet-hashdb:
-	cd $(HASHDB_DIR) && go vet ./...
 
 vet-treedb:
 	cd $(TREEDB_DIR) && go vet ./...
@@ -111,16 +105,8 @@ deps:
 docs-check:
 	bash ./scripts/docs_check.sh
 
-.PHONY: build build-hashdb build-treedb build-mongo-gateway treemap treemap-bin unified-bench benchprof collection-load-fixture collection-bench-matrix collection-canonical-bench-bin collection-canonical-bench treedb-out-of-core-smoke-bin treedb-out-of-core-smoke
-build: build-hashdb build-treedb build-mongo-gateway unified-bench benchprof collection-load-fixture collection-bench-matrix collection-canonical-bench-bin treedb-out-of-core-smoke-bin
-
-build-hashdb:
-	mkdir -p $(BIN_DIR)
-	cd $(HASHDB_DIR) && go build -o ../$(BIN_DIR)/hashdb-benchmark ./cmd/benchmarkmain
-	cd $(HASHDB_DIR) && go build -o ../$(BIN_DIR)/hashdb-redis-wrapper ./redisserver
-	cd $(HASHDB_DIR) && go build -o ../$(BIN_DIR)/hashdb-loadfactorbench ./cmd/loadfactorbench
-	cd $(HASHDB_DIR) && go build -o ../$(BIN_DIR)/hashdb-resizebench ./cmd/resizebench
-	cd $(HASHDB_DIR) && go build -o ../$(BIN_DIR)/hashdb-shardbench ./cmd/shardbench
+.PHONY: build build-treedb build-mongo-gateway treemap treemap-bin unified-bench benchprof collection-load-fixture collection-bench-matrix collection-canonical-bench-bin collection-canonical-bench treedb-out-of-core-smoke-bin treedb-out-of-core-smoke
+build: build-treedb build-mongo-gateway unified-bench benchprof collection-load-fixture collection-bench-matrix collection-canonical-bench-bin treedb-out-of-core-smoke-bin
 
 build-treedb:
 	mkdir -p $(BIN_DIR)

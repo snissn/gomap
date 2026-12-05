@@ -486,34 +486,6 @@ jobs:
         shard: [1, 2]
     steps: *root_steps
 
-  hashdb-windows:
-    name: HashDB (windows)
-    needs: guard
-    if: ${{ needs.guard.outputs.should_run == 'true' && needs.guard.outputs.run_windows == 'true' }}
-    runs-on: windows-latest
-    timeout-minutes: 20
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-
-      - name: Setup Go (cached)
-        uses: ./.github/actions/setup-go-cached
-        with:
-          profile: windows
-
-      - name: HashDB vet & test
-        working-directory: HashDB
-        shell: bash
-        env:
-          GOWORK: "off"
-        run: |
-          set -euo pipefail
-          go clean -testcache
-          go vet -trimpath ./...
-          go test -trimpath -timeout 15m ./...
-
   unified-bench-linux:
     name: unified_bench & suites (linux)
     needs: guard
@@ -894,7 +866,6 @@ jobs:
       - treedb-race
       - root-ubuntu
       - root-macos
-      - hashdb-windows
       - unified-bench-linux
       - unified-bench-macos
       - perf-smoke
@@ -919,7 +890,6 @@ jobs:
           RACE_RESULT: ${{ needs.treedb-race.result }}
           ROOT_UBUNTU_RESULT: ${{ needs.root-ubuntu.result }}
           ROOT_MACOS_RESULT: ${{ needs.root-macos.result }}
-          HASHDB_WIN_RESULT: ${{ needs.hashdb-windows.result }}
           UNIFIED_LINUX_RESULT: ${{ needs.unified-bench-linux.result }}
           UNIFIED_MACOS_RESULT: ${{ needs.unified-bench-macos.result }}
           PERF_RESULT: ${{ needs.perf-smoke.result }}
@@ -954,7 +924,6 @@ jobs:
           check "treedb-race" "$RUN_RACE" "$RACE_RESULT" || failed=1
           check "root-ubuntu" "true" "$ROOT_UBUNTU_RESULT" || failed=1
           check "root-macos" "$RUN_MACOS" "$ROOT_MACOS_RESULT" || failed=1
-          check "hashdb-windows" "$RUN_WINDOWS" "$HASHDB_WIN_RESULT" || failed=1
           check "unified-bench-linux" "true" "$UNIFIED_LINUX_RESULT" || failed=1
           check "unified-bench-macos" "$RUN_MACOS" "$UNIFIED_MACOS_RESULT" || failed=1
           check "perf-smoke" "$RUN_PERF" "$PERF_RESULT" || failed=1

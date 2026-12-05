@@ -7,7 +7,7 @@ type Config struct {
 	Addr string
 	Dir  string
 
-	Engine string // "hashdb" or "treedb"
+	Engine string // "treedb"
 
 	// Authentication. Empty means AUTH is not required.
 	Auth string
@@ -17,10 +17,6 @@ type Config struct {
 	BatchSize             int
 	BatchFlushOnNonset    bool
 	BatchFlushOnNonsetSet bool
-
-	// HashDB options.
-	HashDBShards      int
-	HashDBCompression bool
 
 	// TreeDB options.
 	TreeDBFlushThreshold    int64
@@ -50,7 +46,7 @@ func (c *Config) setDefaults() {
 		c.Addr = ":6380"
 	}
 	if c.Engine == "" {
-		c.Engine = "hashdb"
+		c.Engine = "treedb"
 	}
 	if c.BatchSize <= 0 {
 		c.BatchSize = 16

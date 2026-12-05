@@ -3,14 +3,10 @@ package contracttest
 import (
 	"bytes"
 	"testing"
-
-	"github.com/snissn/gomap/HashDB"
 )
 
 func TestContract_SnapshotRestoreRoundTrip(t *testing.T) {
 	engines := []engine{
-		engineFunc{name: "hashdb-single", open: func(dir string) (kv, error) { return openEngine("hashdb-single", dir) }},
-		engineFunc{name: "hashdb-sharded", open: func(dir string) (kv, error) { return openEngine("hashdb-sharded", dir) }},
 		engineFunc{name: "treedb-cached", open: func(dir string) (kv, error) { return openEngine("treedb-cached", dir) }},
 	}
 
@@ -34,14 +30,14 @@ func TestContract_SnapshotRestoreRoundTrip(t *testing.T) {
 				t.Fatalf("engine %q missing iteration api", eng.Name())
 			}
 
-			ops := []hashdb.BatchOp{
-				hashdb.PutOp([]byte("a"), []byte("va1")),
-				hashdb.PutOp([]byte("b"), []byte("vb1")),
-				hashdb.PutOp([]byte("c"), []byte("vc1")),
-				hashdb.PutOp([]byte("d"), []byte("vd1")),
-				hashdb.DeleteOp([]byte("c")),
-				hashdb.PutOp([]byte("b"), []byte("vb2")),
-				hashdb.PutOp([]byte("e"), bytes.Repeat([]byte("x"), 128)),
+			ops := []batchOp{
+				putOp([]byte("a"), []byte("va1")),
+				putOp([]byte("b"), []byte("vb1")),
+				putOp([]byte("c"), []byte("vc1")),
+				putOp([]byte("d"), []byte("vd1")),
+				deleteOp([]byte("c")),
+				putOp([]byte("b"), []byte("vb2")),
+				putOp([]byte("e"), bytes.Repeat([]byte("x"), 128)),
 			}
 
 			expected := map[string][]byte{
@@ -91,9 +87,9 @@ func TestContract_SnapshotRestoreRoundTrip(t *testing.T) {
 				t.Fatalf("engine %q missing batch api", eng.Name())
 			}
 
-			var restoreOps []hashdb.BatchOp
+			var restoreOps []batchOp
 			for k, v := range snap {
-				restoreOps = append(restoreOps, hashdb.PutOp([]byte(k), v))
+				restoreOps = append(restoreOps, putOp([]byte(k), v))
 			}
 			if err := bdst.ApplyBatchSync(restoreOps); err != nil {
 				t.Fatalf("restore apply batch sync: %v", err)

@@ -204,7 +204,7 @@ func startTestServerWithBatchMode(t *testing.T, engine string, batch bool, flush
 }
 
 func TestSETGET(t *testing.T) {
-	for _, engine := range []string{"hashdb", "treedb"} {
+	for _, engine := range []string{"treedb"} {
 		t.Run(engine, func(t *testing.T) {
 			addr, cleanup := startTestServer(t, engine, false)
 			defer cleanup()
@@ -227,7 +227,7 @@ func TestSETGET(t *testing.T) {
 }
 
 func TestHelloResp3(t *testing.T) {
-	addr, cleanup := startTestServer(t, "hashdb", false)
+	addr, cleanup := startTestServer(t, "treedb", false)
 	defer cleanup()
 	c := newRespClient(t, addr)
 	defer c.Close()
@@ -239,7 +239,7 @@ func TestHelloResp3(t *testing.T) {
 }
 
 func TestClientReplyOffSuppressesOK(t *testing.T) {
-	addr, cleanup := startTestServer(t, "hashdb", false)
+	addr, cleanup := startTestServer(t, "treedb", false)
 	defer cleanup()
 	c := newRespClient(t, addr)
 	defer c.Close()
@@ -268,7 +268,7 @@ func TestClientReplyOffSuppressesOK(t *testing.T) {
 }
 
 func TestClientReplyOffStillReturnsErrors(t *testing.T) {
-	addr, cleanup := startTestServer(t, "hashdb", false)
+	addr, cleanup := startTestServer(t, "treedb", false)
 	defer cleanup()
 	c := newRespClient(t, addr)
 	defer c.Close()
@@ -295,7 +295,7 @@ func TestClientReplyOffStillReturnsErrors(t *testing.T) {
 }
 
 func TestClientReplyOnRestoresReplies(t *testing.T) {
-	addr, cleanup := startTestServer(t, "hashdb", false)
+	addr, cleanup := startTestServer(t, "treedb", false)
 	defer cleanup()
 	c := newRespClient(t, addr)
 	defer c.Close()
@@ -323,7 +323,7 @@ func TestClientReplyOnRestoresReplies(t *testing.T) {
 }
 
 func TestMSETMGET(t *testing.T) {
-	for _, engine := range []string{"hashdb", "treedb"} {
+	for _, engine := range []string{"treedb"} {
 		t.Run(engine, func(t *testing.T) {
 			addr, cleanup := startTestServer(t, engine, false)
 			defer cleanup()
@@ -345,7 +345,7 @@ func TestMSETMGET(t *testing.T) {
 }
 
 func TestINCR(t *testing.T) {
-	for _, engine := range []string{"hashdb", "treedb"} {
+	for _, engine := range []string{"treedb"} {
 		t.Run(engine, func(t *testing.T) {
 			addr, cleanup := startTestServer(t, engine, false)
 			defer cleanup()
@@ -379,7 +379,7 @@ func TestINCR(t *testing.T) {
 }
 
 func TestBatchSetsFlushOnClose(t *testing.T) {
-	for _, engine := range []string{"hashdb", "treedb"} {
+	for _, engine := range []string{"treedb"} {
 		t.Run(engine, func(t *testing.T) {
 			addr, cleanup := startTestServerWithBatchMode(t, engine, true, false)
 			defer cleanup()
@@ -432,7 +432,7 @@ func multiSetRaw(pairs [][2]string) []byte {
 }
 
 func TestFLUSHDB(t *testing.T) {
-	for _, engine := range []string{"hashdb", "treedb"} {
+	for _, engine := range []string{"treedb"} {
 		t.Run(engine, func(t *testing.T) {
 			addr, cleanup := startTestServer(t, engine, false)
 			defer cleanup()
@@ -469,7 +469,7 @@ func TestTreeDBCommandWALAdminCompactionUnsupported(t *testing.T) {
 }
 
 func TestScanAndKeys(t *testing.T) {
-	for _, engine := range []string{"hashdb", "treedb"} {
+	for _, engine := range []string{"treedb"} {
 		t.Run(engine, func(t *testing.T) {
 			addr, cleanup := startTestServer(t, engine, false)
 			defer cleanup()
@@ -495,7 +495,7 @@ func TestScanAndKeys(t *testing.T) {
 }
 
 func TestStringOps(t *testing.T) {
-	for _, engine := range []string{"hashdb", "treedb"} {
+	for _, engine := range []string{"treedb"} {
 		t.Run(engine, func(t *testing.T) {
 			addr, cleanup := startTestServer(t, engine, false)
 			defer cleanup()
@@ -553,7 +553,7 @@ func TestStringOps(t *testing.T) {
 }
 
 func TestRenameAndDBSize(t *testing.T) {
-	for _, engine := range []string{"hashdb", "treedb"} {
+	for _, engine := range []string{"treedb"} {
 		t.Run(engine, func(t *testing.T) {
 			addr, cleanup := startTestServer(t, engine, false)
 			defer cleanup()
