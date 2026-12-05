@@ -229,6 +229,10 @@ func TestDocs_VectorProjectionFetchGuidance(t *testing.T) {
 			"do not time final",
 			"ProjectionOrientedVectorDocumentFetchPreset",
 		},
+		filepath.Join(repoRoot, "cmd", "treedb_vector_demo", "README.md"): {
+			"explicit full-document/embedding-echo",
+			"ProjectionOrientedVectorDocumentFetchPreset",
+		},
 	}
 	for path, needles := range checks {
 		data, err := os.ReadFile(path)
