@@ -361,6 +361,124 @@ func TestPITRBackupRestoreFailClosed(t *testing.T) {
 	})
 }
 
+func TestPITRMaxLSN(t *testing.T) {
+	frames := make([]commandWALV2PhysicalFrame, 2)
+	frames[0].Envelope.LSN = 3
+	frames[1].Envelope.LSN = 8
+	if got := pitrMaxLSN(5, frames); got != 8 {
+		t.Errorf("post-checkpoint WAL: got %d, want 8", got)
+	}
+	if got := pitrMaxLSN(10, frames); got != 10 {
+		t.Errorf("covered WAL: got %d, want 10", got)
+	}
+	if got := pitrMaxLSN(10, nil); got != 10 {
+		t.Errorf("no WAL: got %d, want 10", got)
+	}
+}
+
+func TestPITRRestoreRejectsInconsistentMaxLSN(t *testing.T) {
+	database, _, _ := buildPITRFiveLSNDB(t)
+	archive := filepath.Join(t.TempDir(), "archive")
+	original, err := ExportPITRBackup(database, archive)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if original.MaxLSN != 5 || original.MinWALLSN != 1 {
+		t.Fatalf("unexpected exported bounds: %+v", original)
+	}
+
+	for _, tc := range []struct {
+		name            string
+		maximum, target uint64
+	}{
+		{"understated_latest", 4, 0},
+		{"overstated_latest", 6, 0},
+		{"understated_prefix", 4, 2},
+		{"overstated_prefix", 6, 2},
+		{"understated_requested_above_manifest", 4, 5},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			manifest := original
+			manifest.MaxLSN = tc.maximum
+			raw, err := json.Marshal(manifest)
+			if err != nil {
+				t.Fatal(err)
+			}
+			manifestPath := filepath.Join(archive, pitrManifestFileName)
+			if err := os.WriteFile(manifestPath, raw, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			parent := t.TempDir()
+			_, err = RestorePITRBackup(archive, filepath.Join(parent, "restore"), PITRRestoreOptions{TargetLSN: tc.target})
+			if !errors.Is(err, ErrPITRInvalidArchive) {
+				t.Errorf("restore error = %v, want ErrPITRInvalidArchive", err)
+			}
+			if entries, err := os.ReadDir(parent); err != nil || len(entries) != 0 {
+				t.Errorf("restore parent entries = %v, err = %v", entries, err)
+			}
+			if got, err := os.ReadFile(manifestPath); err != nil || !bytes.Equal(got, raw) {
+				t.Errorf("manifest changed during restore, read error = %v", err)
+			}
+			if _, err := loadAndVerifyPITRArchive(archive); err != nil {
+				t.Errorf("archive files after restore: %v", err)
+			}
+		})
+	}
+}
+
+func TestPITRRestoreCheckpointWithoutWAL(t *testing.T) {
+	// A database created without the command WAL still has a restorable physical checkpoint.
+	database, err := Open(Options{Dir: t.TempDir(), DisableBackgroundPrune: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := database.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	writePITRTestBatch(t, database, map[string][]byte{"marker": []byte("checkpoint value")})
+	archive := filepath.Join(t.TempDir(), "archive")
+	manifest, err := ExportPITRBackup(database, archive)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if manifest.BaseLSN != 0 || manifest.MaxLSN != 0 || manifest.MinWALLSN != 0 {
+		t.Fatalf("expected checkpoint-only bounds, got base=%d max=%d minWAL=%d", manifest.BaseLSN, manifest.MaxLSN, manifest.MinWALLSN)
+	}
+	frames, err := scanAndValidatePITRWALEntries(archive, manifest.Files)
+	if err != nil || len(frames) != 0 {
+		t.Fatalf("checkpoint-only archive has %d WAL frames, err = %v", len(frames), err)
+	}
+	target := filepath.Join(t.TempDir(), "restored")
+	result, err := RestorePITRBackup(archive, target, PITRRestoreOptions{})
+	if !rootpublication.StableRelativeNamespaceSupported() {
+		if !errors.Is(err, rootpublication.ErrNamespacePersistenceUnsupported) {
+			t.Fatalf("restore error = %v, want unsupported namespace", err)
+		}
+		if _, statErr := os.Stat(target); !os.IsNotExist(statErr) {
+			t.Fatalf("partial target state left behind: %v", statErr)
+		}
+		return
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.RestoredLSN != manifest.BaseLSN || result.ReplayedFrames != 0 {
+		t.Fatalf("restore = %+v", result)
+	}
+	reopened, err := Open(Options{Dir: target, DisableBackgroundPrune: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := reopened.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
+	assertDBValue(t, reopened, "marker", "checkpoint value")
+}
+
 func copyDirForPITRTest(t testing.TB, src, dst string) {
 	t.Helper()
 	err := filepath.Walk(src, func(path string, info os.FileInfo, walkErr error) error {
