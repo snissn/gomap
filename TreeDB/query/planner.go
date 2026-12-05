@@ -62,6 +62,7 @@ type CompiledPlan struct {
 	indexResidual             bool // true if filter has predicates not fully covered by indexPreds
 	vectorIndex               string
 	textIndex                 string
+	rlsReadCheck              func(doc []byte) (bool, error)
 }
 
 type compiledNamedExpr struct {
@@ -182,6 +183,10 @@ func (cp *CompiledPlan) Explain() ExplainPlan {
 // Compile validates plan and selects the lowest-cost physical execution route
 // for col given its indexes, typed storage layout, and query options.
 func Compile(col *collections.Collection, resolver CollectionResolver, plan QueryPlan, opts QueryOptions) (*CompiledPlan, error) {
+	return compileInternal(col, resolver, plan, opts, nil)
+}
+
+func compileInternal(col *collections.Collection, resolver CollectionResolver, plan QueryPlan, opts QueryOptions, rlsReadCheck func(doc []byte) (bool, error)) (*CompiledPlan, error) {
 	if col == nil {
 		return nil, fmt.Errorf("%w: collection is nil", ErrUnsupportedPlan)
 	}
@@ -227,6 +232,8 @@ func Compile(col *collections.Collection, resolver CollectionResolver, plan Quer
 		lookupLocalIdx:  -1,
 		lookupAsIdx:     -1,
 		indexCombinator: collections.IndexedPredicateAnd,
+		rlsReadCheck:    rlsReadCheck,
+		scanNeedsRawDoc: rlsReadCheck != nil,
 	}
 
 	// Track virtual/computed slots that should NOT be requested from RowFieldProjector.
@@ -743,12 +750,12 @@ func (cp *CompiledPlan) selectRoute() error {
 	}
 
 	// 4. Column Sidecar / Typed Storage Analytical Query.
-	if cp.tryPlanColumnSidecar(meta) {
+	if cp.rlsReadCheck == nil && cp.tryPlanColumnSidecar(meta) {
 		return nil
 	}
 
 	// 5. Covering Index-Only Query (PrimaryDocsRead == 0).
-	if cp.tryPlanCoveringIndex(meta) {
+	if cp.rlsReadCheck == nil && cp.tryPlanCoveringIndex(meta) {
 		return nil
 	}
 
@@ -762,12 +769,12 @@ func (cp *CompiledPlan) selectRoute() error {
 
 	// 5b. General Columnar Projected Scan over typedcolumn granules (PrimaryDocsRead == 0).
 	// Preserve selective indexed scans (Route 7) when index predicates are present.
-	if len(cp.indexPreds) == 0 && cp.tryPlanColumnarScan(meta) {
+	if cp.rlsReadCheck == nil && len(cp.indexPreds) == 0 && cp.tryPlanColumnarScan(meta) {
 		return nil
 	}
 
 	// 6. Late-Materialized Top-N.
-	if cp.tryPlanLateMaterializedTopN(meta) {
+	if cp.rlsReadCheck == nil && cp.tryPlanLateMaterializedTopN(meta) {
 		return nil
 	}
 

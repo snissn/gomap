@@ -749,6 +749,9 @@ func (r *ColumnPhysicalQueryRunner) Run() (ColumnPhysicalQueryResult, error) {
 }
 
 func (c *Collection) runColumnPhysicalQueryAggregateMetadataInSnapshotView(view columnPhysicalScanSnapshotView, req ColumnPhysicalQueryRequest) (ColumnPhysicalQueryResult, error) {
+	if view.rlsEnforced {
+		return ColumnPhysicalQueryResult{}, fmt.Errorf("%w: aggregate metadata shortcut is disabled when RLS is enabled", ErrColumnQueryPlanUnsupported)
+	}
 	if view.MutationParts != 0 {
 		return ColumnPhysicalQueryResult{}, fmt.Errorf("%w: aggregate metadata physical query requires insert-only manifest", ErrColumnQueryPlanUnsupported)
 	}

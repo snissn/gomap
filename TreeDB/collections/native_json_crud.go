@@ -873,6 +873,7 @@ func (c *Collection) nativeDeleteDocumentIfOnce(id []byte, predicate func([]byte
 		return false, err
 	}
 	defer func() { resultErr = errors.Join(resultErr, tx.releasePooled()) }()
+	var priorDoc []byte
 	if predicate != nil {
 		current, err := tx.Get(id)
 		if errors.Is(err, tree.ErrKeyNotFound) {
@@ -885,6 +886,13 @@ func (c *Collection) nativeDeleteDocumentIfOnce(id []byte, predicate func([]byte
 		if err != nil || !accepted {
 			return false, err
 		}
+		if c.RLSEnabled() && c.manager.changeStreamEnabled() {
+			priorDoc = bytes.Clone(current)
+		}
+	} else if c.RLSEnabled() && c.manager.changeStreamEnabled() {
+		if current, getErr := tx.Get(id); getErr == nil {
+			priorDoc = bytes.Clone(current)
+		}
 	}
 	count, err := tx.DeleteBatch([][]byte{id})
 	if err != nil || count == 0 {
@@ -893,7 +901,7 @@ func (c *Collection) nativeDeleteDocumentIfOnce(id []byte, predicate func([]byte
 	csCaptured, csExclusive := c.manager.enterChangeStreamCommit()
 	err = tx.Commit()
 	if (err == nil || backenddb.CommitPublicationAccepted(err) || errors.Is(err, ErrCommitAmbiguous)) && csCaptured {
-		c.manager.emitChangeEvent(ChangeOpDelete, c.name, id, nil, c.currentDocumentFormat())
+		c.manager.emitChangeEventWithPrior(ChangeOpDelete, c.name, id, priorDoc, nil, c.currentDocumentFormat())
 	}
 	c.manager.exitChangeStreamCommit(csExclusive)
 	if err != nil {

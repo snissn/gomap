@@ -849,6 +849,31 @@ func (c *Collection) RunColumnAnalyticalQuery(ctx context.Context, req ColumnPhy
 	if c == nil {
 		return ColumnPhysicalQueryResult{}, errCollectionNil
 	}
+	if c.RLSEnabled() {
+		p, policy, bypass, err := c.ResolveRLSPrincipal(ctx)
+		if err != nil {
+			return ColumnPhysicalQueryResult{}, err
+		}
+		if !bypass {
+			if req.AggregateMetadataName != "" {
+				return ColumnPhysicalQueryResult{}, fmt.Errorf("%w: aggregate metadata shortcut is disabled when RLS is enabled", ErrColumnQueryPlanUnsupported)
+			}
+			if policy.ReadPredicate != nil {
+				return ColumnPhysicalQueryResult{}, fmt.Errorf("%w: custom RLS ReadPredicate requires row-level evaluation", ErrColumnQueryPlanUnsupported)
+			}
+			tenantField := policy.EffectiveTenantField()
+			hasTenantEq := false
+			for _, pred := range req.Predicates {
+				if pred.Column == tenantField && (pred.Kind == "" || pred.Kind == ColumnPhysicalQueryPredicateEqual) && pred.Value == p.TenantID {
+					hasTenantEq = true
+					break
+				}
+			}
+			if !hasTenantEq {
+				return ColumnPhysicalQueryResult{}, fmt.Errorf("%w: analytical column query missing RLS tenant predicate", ErrColumnQueryPlanUnsupported)
+			}
+		}
+	}
 	if err := validateColumnPhysicalQueryRequest(req); err != nil {
 		return ColumnPhysicalQueryResult{}, err
 	}

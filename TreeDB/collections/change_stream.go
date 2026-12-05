@@ -210,6 +210,10 @@ type ChangeStream struct {
 	fullDocument     string
 	maxBuffer        int
 
+	rlsCtx       context.Context
+	rlsPrincipal Principal
+	rlsHasPrinc  bool
+
 	mu          sync.Mutex
 	queue       []ChangeEvent
 	head        int
@@ -595,6 +599,13 @@ func (m *CollectionManager) Watch(ctx context.Context, opts WatchOptions) (*Chan
 		return nil, fmt.Errorf("collections: unsupported FullDocument option %q", opts.FullDocument)
 	}
 
+	rlsPrincipal, rlsHasPrinc := PrincipalFromContext(ctx)
+	if m.rlsEnabledForScope(opts.Collection, opts.CollectionPrefix) {
+		if !rlsHasPrinc || (!rlsPrincipal.AllowBypass && rlsPrincipal.TenantID == "") {
+			return nil, ErrRLSMissingPrincipal
+		}
+	}
+
 	var resumeTok *ChangeResumeToken
 	if opts.ResumeAfter != nil {
 		resumeTok = opts.ResumeAfter
@@ -621,6 +632,18 @@ func (m *CollectionManager) Watch(ctx context.Context, opts WatchOptions) (*Chan
 		return nil, err
 	}
 
+	cs := &ChangeStream{
+		manager:          m,
+		collection:       opts.Collection,
+		collectionPrefix: opts.CollectionPrefix,
+		fullDocument:     opts.FullDocument,
+		rlsCtx:           ctx,
+		rlsPrincipal:     rlsPrincipal,
+		rlsHasPrinc:      rlsHasPrinc,
+		notify:           make(chan struct{}, 1),
+		done:             make(chan struct{}),
+	}
+
 	var replay []ChangeEvent
 	initialToken := hub.lastToken
 	if resumeTok != nil {
@@ -637,23 +660,15 @@ func (m *CollectionManager) Watch(ctx context.Context, opts WatchOptions) (*Chan
 		}
 		initialToken = tok
 		for i := range hub.history {
-			if hub.history[i].Token.Compare(tok) > 0 && matchesWatchEvent(opts.Collection, opts.CollectionPrefix, hub.history[i]) {
+			if hub.history[i].Token.Compare(tok) > 0 && matchesWatchEvent(opts.Collection, opts.CollectionPrefix, hub.history[i]) && cs.allowsRLSEvent(hub.history[i]) {
 				replay = append(replay, cloneChangeEventForOptions(hub.history[i], opts.FullDocument))
 			}
 		}
 	}
 
-	cs := &ChangeStream{
-		manager:          m,
-		collection:       opts.Collection,
-		collectionPrefix: opts.CollectionPrefix,
-		fullDocument:     opts.FullDocument,
-		maxBuffer:        max(bufSize, len(replay)+bufSize),
-		queue:            replay,
-		lastToken:        initialToken,
-		notify:           make(chan struct{}, 1),
-		done:             make(chan struct{}),
-	}
+	cs.maxBuffer = max(bufSize, len(replay)+bufSize)
+	cs.queue = replay
+	cs.lastToken = initialToken
 	if len(replay) > 0 {
 		cs.notify <- struct{}{}
 	}
@@ -661,6 +676,47 @@ func (m *CollectionManager) Watch(ctx context.Context, opts WatchOptions) (*Chan
 	m.changeStreamActive.Store(true)
 	hub.mu.Unlock()
 	return cs, nil
+}
+
+func (cs *ChangeStream) allowsRLSEvent(ev ChangeEvent) bool {
+	if cs == nil || cs.manager == nil || !cs.manager.rlsAnyEnabled.Load() {
+		return true
+	}
+	policy := cs.manager.CollectionRLSPolicy(ev.Collection)
+	if !policy.Enabled {
+		return true
+	}
+	if !cs.rlsHasPrinc {
+		return false
+	}
+	if cs.rlsPrincipal.AllowBypass {
+		return true
+	}
+	if cs.rlsPrincipal.TenantID == "" {
+		return false
+	}
+	var doc []byte
+	switch ev.OperationType {
+	case ChangeOpInsert, ChangeOpReplace:
+		doc = ev.FullDocument
+	case ChangeOpUpdate:
+		if len(ev.FullDocument) > 0 {
+			doc = ev.FullDocument
+		} else if len(ev.UpdatedDocument) > 0 {
+			doc = ev.UpdatedDocument
+		} else {
+			doc = ev.PriorDocument
+		}
+	case ChangeOpDelete:
+		doc = ev.PriorDocument
+	default:
+		return false
+	}
+	if len(doc) == 0 {
+		return false
+	}
+	ok, err := checkRLSDocRead(cs.rlsCtx, cs.rlsPrincipal, policy, ev.DocumentFormat, doc)
+	return err == nil && ok
 }
 
 func matchesWatchEvent(exact, prefix string, ev ChangeEvent) bool {
@@ -796,7 +852,16 @@ func (cs *ChangeStream) maybePopulateUpdateLookup(ev ChangeEvent) ChangeEvent {
 		return ev
 	}
 	if col, err := cs.manager.OpenCollection(ev.Collection); err == nil && col != nil {
-		if doc, err := col.Get(ev.DocumentID); err == nil && len(doc) > 0 {
+		var (
+			doc []byte
+			err error
+		)
+		if cs.manager.rlsAnyEnabled.Load() {
+			doc, err = col.GetContext(cs.rlsCtx, ev.DocumentID)
+		} else {
+			doc, err = col.Get(ev.DocumentID)
+		}
+		if err == nil && len(doc) > 0 {
 			ev.FullDocument = doc
 			ev.FullDocumentNull = false
 			if ev.SnapshotDocumentFormat == "" {
@@ -1269,7 +1334,7 @@ func (m *CollectionManager) emitChangeEvents(drafts []changeEventDraft) {
 
 	for w := range hub.watchers {
 		for i := range emitted {
-			if matchesWatchEvent(w.collection, w.collectionPrefix, emitted[i]) {
+			if matchesWatchEvent(w.collection, w.collectionPrefix, emitted[i]) && w.allowsRLSEvent(emitted[i]) {
 				w.enqueue(emitted[i])
 			}
 		}

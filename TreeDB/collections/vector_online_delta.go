@@ -1192,7 +1192,7 @@ func (c *Collection) recordOnlineVectorDeletes(docIDs [][]byte) {
 		if len(id) == 0 {
 			continue
 		}
-		raw, ok, getErr := c.GetInto(id, scratch[:0])
+		raw, ok, getErr := c.getIntoUnchecked(id, scratch[:0])
 		if getErr != nil {
 			cs.markAllUnhydrated()
 			return
@@ -2030,7 +2030,7 @@ func (c *Collection) recordOnlineVectorUpsertIDs(documentIDs [][]byte) {
 		if len(id) == 0 {
 			continue
 		}
-		raw, ok, getErr := c.GetInto(id, scratch[:0])
+		raw, ok, getErr := c.getIntoUnchecked(id, scratch[:0])
 		if getErr != nil {
 			cs.markAllUnhydrated()
 			return

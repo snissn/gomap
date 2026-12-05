@@ -233,7 +233,7 @@ func (c *Collection) CountDocuments(ctx context.Context, filter DocumentFilter, 
 			if err := ctx.Err(); err != nil {
 				return CountResult{}, err
 			}
-			doc, found, err := c.GetInto(id, docScratch[:0])
+			doc, found, err := c.getIntoUnchecked(id, docScratch[:0])
 			if err != nil {
 				return CountResult{}, err
 			}
@@ -486,7 +486,7 @@ func (c *Collection) Distinct(ctx context.Context, field string, filter Document
 			if err := ctx.Err(); err != nil {
 				return DistinctResult{}, err
 			}
-			doc, found, err := c.GetInto(id, docScratch[:0])
+			doc, found, err := c.getIntoUnchecked(id, docScratch[:0])
 			if err != nil {
 				return DistinctResult{}, err
 			}
