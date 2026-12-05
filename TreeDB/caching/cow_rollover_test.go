@@ -1,8 +1,11 @@
 package caching
 
 import (
+	"context"
+	"errors"
 	"testing"
 
+	backenddb "github.com/snissn/gomap/TreeDB/db"
 	"github.com/snissn/gomap/TreeDB/internal/memtable"
 )
 
@@ -189,4 +192,85 @@ func TestCOWParkedSuccessorNotPinnedByViewAtClose(t *testing.T) {
 	if stats := c.budget.Stats(); stats.TotalBytes != 0 || stats.Generations != 0 || stats.Sources != 0 {
 		t.Fatalf("final ownership: %+v", stats)
 	}
+}
+
+func TestCOWPrepareRolloverAfterCloseReturnsErrClosed(t *testing.T) {
+	_, c := cowCutFixture(t)
+	if err := c.close(); err != nil {
+		t.Fatal(err)
+	}
+	c.writerMu.Lock()
+	rollover, err := c.prepareRollover()
+	c.writerMu.Unlock()
+	if rollover != nil {
+		_ = rollover.drain()
+		t.Fatal("expected nil rollover after close")
+	}
+	if !errors.Is(err, backenddb.ErrClosed) {
+		t.Fatalf("prepareRollover after close err=%v want %v", err, backenddb.ErrClosed)
+	}
+}
+
+func TestCOWCheckpointClosingRaceDoesNotNilDerefRollover(t *testing.T) {
+	t.Run("AfterCloseUnderFlushMu", func(t *testing.T) {
+		cache, _ := nativeBridgeFixture(t, true)
+		if err := cache.Close(); err != nil {
+			t.Fatal(err)
+		}
+		cache.flushMu.Lock()
+		err := cache.materializeCOWPrefixProjectedLocked(context.Background(), false, nil, cowCheckpointMaterialization, nil, false)
+		cache.flushMu.Unlock()
+		if !errors.Is(err, errDBClosing) {
+			t.Fatalf("materializeCOWPrefixProjectedLocked after close err=%v want %v", err, errDBClosing)
+		}
+	})
+
+	t.Run("ConcurrentCheckpointAndClose", func(t *testing.T) {
+		for iter := 0; iter < 24; iter++ {
+			cache, _ := nativeBridgeFixture(t, true)
+			entered := make(chan struct{})
+			release := make(chan struct{})
+			cache.testBeforeCheckpointFrontierCapture = func() {
+				cache.testBeforeCheckpointFrontierCapture = nil
+				close(entered)
+				<-release
+			}
+
+			cp1Done := make(chan error, 1)
+			go func() {
+				cp1Done <- cache.Checkpoint()
+			}()
+			<-entered
+
+			// Queue a background checkpoint (same flushMu contention path as
+			// vlogGenerationLoop -> checkpointCOWContext) before Close sets closing.
+			bgStarted := make(chan struct{})
+			bgDone := make(chan error, 1)
+			go func() {
+				close(bgStarted)
+				bgDone <- cache.checkpointCOWContext(context.Background(), false)
+			}()
+			<-bgStarted
+
+			closeDone := make(chan error, 1)
+			go func() {
+				closeDone <- cache.Close()
+			}()
+
+			close(release)
+
+			if err := <-cp1Done; err != nil {
+				t.Fatalf("iter %d: initial checkpoint err=%v", iter, err)
+			}
+			if err := <-bgDone; err != nil && !errors.Is(err, errDBClosing) && !errors.Is(err, backenddb.ErrClosed) {
+				t.Fatalf("iter %d: background checkpoint unexpected err=%v", iter, err)
+			}
+			if err := <-closeDone; err != nil {
+				t.Fatalf("iter %d: close err=%v", iter, err)
+			}
+			if stats := cache.COWMemoryStats(); stats.TotalBytes != 0 {
+				t.Fatalf("iter %d: final charge retained: %+v", iter, stats)
+			}
+		}
+	})
 }
