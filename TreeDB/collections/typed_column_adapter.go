@@ -10120,14 +10120,54 @@ func typedColumnAdapterDecodeProjectedBatch(
 							clear(dict)
 							clear(dictBytes)
 						}
+						totalBytes := 0
 						for s, code := range col.Dictionary {
 							if code >= 0 && code <= maxCode {
 								dict[code] = s
-								dictBytes[code] = []byte(s)
+								totalBytes += len(s)
+							}
+						}
+						// Pack all dictionary entries into one worker-reused
+						// contiguous byte arena (zero per-entry []byte heap
+						// allocations) and record DictOffsets for single-pass
+						// vectorized/grep-style string search over DictArena.
+						var dictArena []byte
+						var dictOffsets []uint32
+						if totalBytes <= math.MaxUint32 {
+							dictArena = prev.DictArena
+							if cap(dictArena) < totalBytes {
+								dictArena = make([]byte, 0, totalBytes)
+							} else {
+								dictArena = dictArena[:0]
+							}
+							dictOffsets = prev.DictOffsets
+							if cap(dictOffsets) < need+1 {
+								dictOffsets = make([]uint32, need+1)
+							} else {
+								dictOffsets = dictOffsets[:need+1]
+							}
+							for code := 0; code < need; code++ {
+								start := len(dictArena)
+								dictOffsets[code] = uint32(start)
+								if s := dict[code]; len(s) > 0 {
+									dictArena = append(dictArena, s...)
+									dictBytes[code] = dictArena[start:len(dictArena)]
+								} else {
+									dictBytes[code] = nil
+								}
+							}
+							dictOffsets[need] = uint32(len(dictArena))
+						} else {
+							for code := 0; code < need; code++ {
+								if s := dict[code]; len(s) > 0 {
+									dictBytes[code] = []byte(s)
+								}
 							}
 						}
 						dst.Dict = dict
 						dst.DictBytes = dictBytes
+						dst.DictArena = dictArena
+						dst.DictOffsets = dictOffsets
 						dst.DictCodes = scanned.Columns[col.Definition.Name]
 						batch.Columns[i] = dst
 						continue

@@ -49,18 +49,20 @@ func projectedColumnKindForValueType(vt ColumnStoreValueType) ProjectedColumnKin
 // Exactly one value slice (or Dict+DictBytes+DictCodes) is populated according
 // to Kind. Valid is nil when every row in the batch is present and non-null.
 type ProjectedColumnSlice struct {
-	Name      string
-	Kind      ProjectedColumnKind
-	Int64s    []int64
-	Float64s  []float64
-	Bools     []bool
-	Strings   []string
-	Bytes     [][]byte
-	Dict      []string
-	DictBytes [][]byte
-	DictCodes []int64
-	Valid     []bool
-	Missing   []bool // nil when no row in the batch is missing
+	Name        string
+	Kind        ProjectedColumnKind
+	Int64s      []int64
+	Float64s    []float64
+	Bools       []bool
+	Strings     []string
+	Bytes       [][]byte
+	Dict        []string
+	DictBytes   [][]byte
+	DictArena   []byte   // contiguous backing bytes for DictBytes when non-nil
+	DictOffsets []uint32 // len(Dict)+1 byte offsets into DictArena: DictBytes[i] == DictArena[DictOffsets[i]:DictOffsets[i+1]]
+	DictCodes   []int64
+	Valid       []bool
+	Missing     []bool // nil when no row in the batch is missing
 }
 
 // ProjectedColumnBatch is a batch of projected columnar slices for one physical
@@ -94,6 +96,24 @@ type ColumnarBatchScanStats struct {
 	GranulesPruned  int64
 	PartsScanned    int64
 	PartsPruned     int64
+}
+
+// HasPreparedQueryReadyColumnGeneration reports whether the collection already
+// has a prepared query-ready (QRBG) generation cached in memory. Callers can
+// use this to prefer direct parallel typed_column_part scans over triggering an
+// on-the-fly QRBG build on ad-hoc high-cardinality GROUP BY queries.
+func (c *Collection) HasPreparedQueryReadyColumnGeneration() bool {
+	if c == nil {
+		return false
+	}
+	if c.hasCollectionQueryReadyGenerationCache() {
+		return true
+	}
+	state := queryReadyAutoStateFor(c)
+	state.mu.Lock()
+	ready := state.valid
+	state.mu.Unlock()
+	return ready
 }
 
 // ColumnarProjectedScanSupportsType reports whether a declared typed-storage

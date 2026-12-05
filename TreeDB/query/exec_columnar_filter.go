@@ -17,6 +17,7 @@ const (
 	colPredIntGte
 	colPredIntIn
 	colPredDictLike
+	colPredDictMultiLike
 	colPredDictEq
 	colPredDictNeq
 	colPredDictIn
@@ -26,17 +27,20 @@ const (
 // directly on a ProjectedColumnBatch (compressed-domain int64 / dictionary-LUT)
 // before materializing row tuples or calling EvalBool.
 type columnarFastPred struct {
-	slotIdx         int
-	kind            columnarFastPredKind
-	intVal          int64
-	intSet          map[int64]struct{}
-	strVal          []byte
-	strSet          map[string]struct{}
-	likeFast        likeFastKind
-	likeNeedle      []byte
-	likePattern     []byte
-	caseInsensitive bool
-	negated         bool
+	slotIdx          int
+	kind             columnarFastPredKind
+	intVal           int64
+	intSet           map[int64]struct{}
+	strVal           []byte
+	strSet           map[string]struct{}
+	likeFast         likeFastKind
+	likeNeedle       []byte
+	likePattern      []byte
+	prefilterLiteral []byte
+	ac               *ahoCorasickMatcher
+	acNeedles        [][]byte
+	caseInsensitive  bool
+	negated          bool
 }
 
 // compileColumnarFastFilter compiles an AND-conjunction of simple int64
@@ -94,8 +98,23 @@ func compileColumnarFastFilter(ce *CompiledExpr) ([]columnarFastPred, bool) {
 				return true
 			}
 		}
+		if e.kind == ExprBinary && e.binOp == OpOr {
+			if slot, needles, ok := extractOrContainsLike(e); ok {
+				var ac *ahoCorasickMatcher
+				if len(needles) >= ahoCorasickNeedleThreshold {
+					ac = compileAhoCorasick(needles)
+				}
+				out = append(out, columnarFastPred{
+					slotIdx:   slot,
+					kind:      colPredDictMultiLike,
+					ac:        ac,
+					acNeedles: needles,
+				})
+				return true
+			}
+		}
 		if e.kind == ExprLike && e.child != nil && e.child.kind == ExprFieldRef && e.child.slotIdx >= 0 && len(e.child.subPath) == 0 {
-			out = append(out, columnarFastPred{
+			pred := columnarFastPred{
 				slotIdx:         e.child.slotIdx,
 				kind:            colPredDictLike,
 				likeFast:        e.likeFast,
@@ -103,7 +122,13 @@ func compileColumnarFastFilter(ce *CompiledExpr) ([]columnarFastPred, bool) {
 				likePattern:     e.patternBytes,
 				caseInsensitive: e.caseInsensitive,
 				negated:         e.negated,
-			})
+			}
+			if !pred.caseInsensitive && pred.likeFast == likeFastGeneral {
+				if lit := extractLongestLikeLiteral(pred.likePattern); len(lit) >= 2 {
+					pred.prefilterLiteral = lit
+				}
+			}
+			out = append(out, pred)
 			return true
 		}
 		if e.kind == ExprBinary && e.left != nil && e.right != nil {
@@ -196,7 +221,7 @@ func evalColumnarFastFilterMask(
 			if col.Kind != collections.ProjectedColumnInt64 || len(col.Int64s) != n {
 				return nil, false
 			}
-		case colPredDictLike, colPredDictEq, colPredDictNeq, colPredDictIn:
+		case colPredDictLike, colPredDictMultiLike, colPredDictEq, colPredDictNeq, colPredDictIn:
 			if col.Kind != collections.ProjectedColumnString || col.DictBytes == nil || len(col.DictCodes) != n {
 				return nil, false
 			}
@@ -207,10 +232,11 @@ func evalColumnarFastFilterMask(
 	luts := make([][]uint8, len(preds))
 	for i := range preds {
 		p := &preds[i]
-		if p.kind != colPredDictLike && p.kind != colPredDictEq && p.kind != colPredDictNeq && p.kind != colPredDictIn {
+		if p.kind != colPredDictLike && p.kind != colPredDictMultiLike && p.kind != colPredDictEq && p.kind != colPredDictNeq && p.kind != colPredDictIn {
 			continue
 		}
-		dict := batch.Columns[p.slotIdx].DictBytes
+		col := &batch.Columns[p.slotIdx]
+		dict := col.DictBytes
 		var lut []uint8
 		if len(preds) == 1 && lutScratch != nil {
 			if cap(*lutScratch) < len(dict) {
@@ -222,6 +248,28 @@ func evalColumnarFastFilterMask(
 		} else {
 			lut = make([]uint8, len(dict))
 		}
+		// Grep-style contiguous-buffer fast paths over DictArena + DictOffsets:
+		// avoids per-entry function calls and scans raw bytes in a single pass.
+		hasArena := col.DictArena != nil && len(col.DictOffsets) == len(dict)+1
+		if hasArena && p.kind == colPredDictLike && !p.caseInsensitive {
+			if p.likeFast == likeFastContains {
+				evalDictContainsContiguous(col.DictArena, col.DictOffsets, p.likeNeedle, p.negated, nil, lut)
+				luts[i] = lut
+				continue
+			}
+			if p.likeFast == likeFastGeneral && len(p.prefilterLiteral) >= 2 {
+				evalDictContainsContiguous(col.DictArena, col.DictOffsets, p.prefilterLiteral, p.negated, func(b []byte) bool {
+					return matchSQLLike(b, p.likePattern, false)
+				}, lut)
+				luts[i] = lut
+				continue
+			}
+		}
+		if hasArena && p.kind == colPredDictMultiLike {
+			evalDictMultiLikeContiguous(col.DictArena, col.DictOffsets, p.acNeedles, p.ac, p.negated, lut)
+			luts[i] = lut
+			continue
+		}
 		for code, b := range dict {
 			var m bool
 			switch p.kind {
@@ -231,6 +279,16 @@ func evalColumnarFastFilterMask(
 				m = !bytes.Equal(b, p.strVal)
 			case colPredDictIn:
 				_, m = p.strSet[string(b)]
+				if p.negated {
+					m = !m
+				}
+			case colPredDictMultiLike:
+				for _, needle := range p.acNeedles {
+					if bytes.Contains(b, needle) {
+						m = true
+						break
+					}
+				}
 				if p.negated {
 					m = !m
 				}
@@ -325,7 +383,7 @@ func evalColumnarFastFilterMask(
 				out = append(out, r)
 			}
 		}
-	case colPredDictLike, colPredDictEq, colPredDictNeq, colPredDictIn:
+	case colPredDictLike, colPredDictMultiLike, colPredDictEq, colPredDictNeq, colPredDictIn:
 		codes, lut := col0.DictCodes, luts[0]
 		lutLen := int64(len(lut))
 		for r := 0; r < n; r++ {
@@ -402,7 +460,7 @@ func evalColumnarFastFilterMask(
 					w++
 				}
 			}
-		case colPredDictLike, colPredDictEq, colPredDictNeq, colPredDictIn:
+		case colPredDictLike, colPredDictMultiLike, colPredDictEq, colPredDictNeq, colPredDictIn:
 			codes, lut := col.DictCodes, luts[pi]
 			lutLen := int64(len(lut))
 			for _, r := range out {

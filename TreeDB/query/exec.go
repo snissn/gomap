@@ -90,6 +90,15 @@ func (cp *CompiledPlan) Execute(ctx context.Context) (*QueryResult, error) {
 // --- Route 1: Column Sidecar / Typed Storage Analytical Query ---
 
 func (cp *CompiledPlan) execColumnSidecar(ctx context.Context, stats *ExecutionStats) ([]Row, error) {
+	if len(cp.columnarFields) > 0 && !cp.col.HasPreparedQueryReadyColumnGeneration() && cp.columnReq.AggregateMetadataName == "" &&
+		(cp.columnReq.Kind == collections.ColumnPhysicalQueryGroupCount ||
+			cp.columnReq.Kind == collections.ColumnPhysicalQueryGroupCountDistinct ||
+			cp.columnReq.Kind == collections.ColumnPhysicalQueryGroupCountAndDistinct) {
+		// Avoid triggering an unrequested multi-second on-the-fly QRBG build
+		// on ad-hoc high-cardinality GROUP BY queries (e.g. ClickBench Q33);
+		// delegate directly to parallel typed_column_part scans (CB-3).
+		return cp.execColumnarScan(ctx, stats)
+	}
 	res, err := cp.col.RunColumnAnalyticalQuery(ctx, *cp.columnReq)
 	if err != nil {
 		if errors.Is(err, collections.ErrColumnQueryPlanUnsupported) || errors.Is(err, collections.ErrColumnInt64SumOverflow) {
@@ -890,158 +899,171 @@ func (cp *CompiledPlan) execLateMaterializedTopN(ctx context.Context, stats *Exe
 		}
 		winners = heap.sortedEntries()
 	} else {
-		// Phase 1b: Parallel borrowed scan projecting ONLY Filter + OrderBy fields.
-		var baseProj *collections.RowFieldProjector
-		if len(cp.lateMatScanFields) > 0 {
-			var err error
-			baseProj, err = cp.col.NewRowFieldProjector(cp.lateMatScanFields, collections.RowFieldProjectorOptions{})
+		usedColumnarPhase1 := false
+		if len(cp.lateMatColumnarCols) > 0 {
+			colWinners, used, err := cp.execLateMaterializedTopNColumnar(ctx, stats, topKLimit, maxMem, workers)
 			if err != nil {
 				return nil, err
 			}
-			defer baseProj.Close()
+			if used {
+				winners = colWinners
+				usedColumnarPhase1 = true
+			}
 		}
-		docFmt := cp.col.StorageLayoutSummary().DocumentFormat
-		var (
-			scanCount   atomic.Int64
-			heapMem     atomic.Int64
-			mu          sync.Mutex
-			workerHeaps = make([]*queryTopKHeap, workers)
-		)
-		err := cp.col.ScanBorrowedDocumentsParallel(ctx, collections.ParallelRowScanOptions{Workers: workers}, func(workerID int, next func() (collections.BorrowedDocumentRecord, bool, error)) error {
-			var proj *collections.RowFieldProjector
-			if baseProj != nil {
-				var pErr error
-				proj, pErr = baseProj.Clone()
-				if pErr != nil {
-					return pErr
-				}
-				defer proj.Close()
-			}
-			var mat *collections.StoredDocumentJSONMaterializer
-			if docFmt == collections.DocumentFormatTemplateV1 {
-				var mErr error
-				mat, mErr = cp.col.NewStoredDocumentJSONMaterializer()
-				if mErr != nil {
-					return mErr
-				}
-			}
-			defer func() {
-				if mat != nil {
-					_ = mat.Close()
-				}
-			}()
-			scratch := AcquireExecutorScratch(maxMem)
-			defer scratch.Release()
-			scratch.EnsureTuple(len(cp.lateMatScanFields))
-
-			localHeap := newQueryTopKHeap(cp.lateMatOrderBy, cp.opts.NullSemantics, topKLimit, maxMem, &heapMem)
-			keyBuf := make([]Value, len(cp.lateMatOrderBy))
-			var localScanned int64
-
-			for {
-				if localScanned&1023 == 0 {
-					if err := ctx.Err(); err != nil {
-						return err
-					}
-				}
-				rec, ok, err := next()
+		if !usedColumnarPhase1 {
+			// Phase 1b: Parallel borrowed scan projecting ONLY Filter + OrderBy fields.
+			var baseProj *collections.RowFieldProjector
+			if len(cp.lateMatScanFields) > 0 {
+				var err error
+				baseProj, err = cp.col.NewRowFieldProjector(cp.lateMatScanFields, collections.RowFieldProjectorOptions{})
 				if err != nil {
-					return err
+					return nil, err
 				}
-				if !ok {
-					break
-				}
-				localScanned++
-				if cp.opts.MaxScanDocs > 0 && scanCount.Add(1) > cp.opts.MaxScanDocs {
-					return ErrScanLimitExceeded
-				}
-				clear(scratch.Tuple)
-				if proj != nil {
-					if _, err := proj.Extract(rec.Document, scratch.Projected[:len(cp.lateMatScanFields)]); err != nil {
-						return err
+				defer baseProj.Close()
+			}
+			docFmt := cp.col.StorageLayoutSummary().DocumentFormat
+			var (
+				scanCount   atomic.Int64
+				heapMem     atomic.Int64
+				mu          sync.Mutex
+				workerHeaps = make([]*queryTopKHeap, workers)
+			)
+			err := cp.col.ScanBorrowedDocumentsParallel(ctx, collections.ParallelRowScanOptions{Workers: workers}, func(workerID int, next func() (collections.BorrowedDocumentRecord, bool, error)) error {
+				var proj *collections.RowFieldProjector
+				if baseProj != nil {
+					var pErr error
+					proj, pErr = baseProj.Clone()
+					if pErr != nil {
+						return pErr
 					}
-					for pi := range cp.lateMatScanFields {
-						if scratch.Projected[pi].Kind == collections.ProjectedScalarOther {
-							if docFmt == collections.DocumentFormatTemplateV1 && mat == nil {
-								var mErr error
-								mat, mErr = cp.col.NewStoredDocumentJSONMaterializer()
-								if mErr != nil {
-									return mErr
-								}
-							}
-							v, sErr := extractStructuredFieldValue(docFmt, rec.Document, cp.lateMatScanFields[pi], mat, scratch, cp.opts.NullSemantics == NullSemanticsMongo)
-							if sErr != nil {
-								return sErr
-							}
-							scratch.Tuple[pi] = v
-						} else {
-							scratch.Tuple[pi] = ValueFromProjectedScalar(scratch.Projected[pi])
-							if cp.opts.NullSemantics == NullSemanticsMongo && scratch.Tuple[pi].Kind == KindMissing && cp.lateMatScanFields[pi] == "_id" && len(rec.ID) > 0 {
-								scratch.Tuple[pi] = StringBytesValue(rec.ID)
-							}
+					defer proj.Close()
+				}
+				var mat *collections.StoredDocumentJSONMaterializer
+				if docFmt == collections.DocumentFormatTemplateV1 {
+					var mErr error
+					mat, mErr = cp.col.NewStoredDocumentJSONMaterializer()
+					if mErr != nil {
+						return mErr
+					}
+				}
+				defer func() {
+					if mat != nil {
+						_ = mat.Close()
+					}
+				}()
+				scratch := AcquireExecutorScratch(maxMem)
+				defer scratch.Release()
+				scratch.EnsureTuple(len(cp.lateMatScanFields))
+
+				localHeap := newQueryTopKHeap(cp.lateMatOrderBy, cp.opts.NullSemantics, topKLimit, maxMem, &heapMem)
+				keyBuf := make([]Value, len(cp.lateMatOrderBy))
+				var localScanned int64
+
+				for {
+					if localScanned&1023 == 0 {
+						if err := ctx.Err(); err != nil {
+							return err
 						}
 					}
-				}
-				meta := cp.makeRowMeta(rec.ID, 0, false, rec.Document, mat)
-				if cp.lateMatFilter != nil {
-					ok, err := cp.lateMatFilter.EvalBool(scratch.Tuple, meta, &scratch.RowArena, cp.opts.NullSemantics)
+					rec, ok, err := next()
 					if err != nil {
 						return err
 					}
 					if !ok {
-						scratch.RowArena.Reset()
-						continue
+						break
 					}
-				}
-				for oi, ob := range cp.lateMatOrderBy {
-					v, err := ob.expr.Eval(scratch.Tuple, meta, &scratch.RowArena, cp.opts.NullSemantics)
-					if err != nil {
+					localScanned++
+					if cp.opts.MaxScanDocs > 0 && scanCount.Add(1) > cp.opts.MaxScanDocs {
+						return ErrScanLimitExceeded
+					}
+					clear(scratch.Tuple)
+					if proj != nil {
+						if _, err := proj.Extract(rec.Document, scratch.Projected[:len(cp.lateMatScanFields)]); err != nil {
+							return err
+						}
+						for pi := range cp.lateMatScanFields {
+							if scratch.Projected[pi].Kind == collections.ProjectedScalarOther {
+								if docFmt == collections.DocumentFormatTemplateV1 && mat == nil {
+									var mErr error
+									mat, mErr = cp.col.NewStoredDocumentJSONMaterializer()
+									if mErr != nil {
+										return mErr
+									}
+								}
+								v, sErr := extractStructuredFieldValue(docFmt, rec.Document, cp.lateMatScanFields[pi], mat, scratch, cp.opts.NullSemantics == NullSemanticsMongo)
+								if sErr != nil {
+									return sErr
+								}
+								scratch.Tuple[pi] = v
+							} else {
+								scratch.Tuple[pi] = ValueFromProjectedScalar(scratch.Projected[pi])
+								if cp.opts.NullSemantics == NullSemanticsMongo && scratch.Tuple[pi].Kind == KindMissing && cp.lateMatScanFields[pi] == "_id" && len(rec.ID) > 0 {
+									scratch.Tuple[pi] = StringBytesValue(rec.ID)
+								}
+							}
+						}
+					}
+					meta := cp.makeRowMeta(rec.ID, 0, false, rec.Document, mat)
+					if cp.lateMatFilter != nil {
+						ok, err := cp.lateMatFilter.EvalBool(scratch.Tuple, meta, &scratch.RowArena, cp.opts.NullSemantics)
+						if err != nil {
+							return err
+						}
+						if !ok {
+							scratch.RowArena.Reset()
+							continue
+						}
+					}
+					for oi, ob := range cp.lateMatOrderBy {
+						v, err := ob.expr.Eval(scratch.Tuple, meta, &scratch.RowArena, cp.opts.NullSemantics)
+						if err != nil {
+							return err
+						}
+						keyBuf[oi] = v
+					}
+					if err := localHeap.consider(rec.ID, keyBuf); err != nil {
 						return err
 					}
-					keyBuf[oi] = v
+					scratch.RowArena.Reset()
 				}
-				if err := localHeap.consider(rec.ID, keyBuf); err != nil {
-					return err
+				if cp.opts.MaxScanDocs <= 0 {
+					scanCount.Add(localScanned)
 				}
-				scratch.RowArena.Reset()
+				mu.Lock()
+				if workerID >= 0 && workerID < len(workerHeaps) {
+					workerHeaps[workerID] = localHeap
+				} else {
+					workerHeaps = append(workerHeaps, localHeap)
+				}
+				mu.Unlock()
+				return nil
+			})
+			if err != nil {
+				return nil, err
 			}
-			if cp.opts.MaxScanDocs <= 0 {
-				scanCount.Add(localScanned)
-			}
-			mu.Lock()
-			if workerID >= 0 && workerID < len(workerHeaps) {
-				workerHeaps[workerID] = localHeap
-			} else {
-				workerHeaps = append(workerHeaps, localHeap)
-			}
-			mu.Unlock()
-			return nil
-		})
-		if err != nil {
-			return nil, err
-		}
-		stats.RowsExamined = scanCount.Load()
-		stats.PrimaryDocsRead = stats.RowsExamined
+			stats.RowsExamined = scanCount.Load()
+			stats.PrimaryDocsRead = stats.RowsExamined
 
-		if used := heapMem.Load(); used > stats.MemoryBytesUsed {
-			stats.MemoryBytesUsed = used
-		}
-		var mergeMem atomic.Int64
-		merged := newQueryTopKHeap(cp.lateMatOrderBy, cp.opts.NullSemantics, topKLimit, maxMem, &mergeMem)
-		for _, wh := range workerHeaps {
-			if wh == nil {
-				continue
+			if used := heapMem.Load(); used > stats.MemoryBytesUsed {
+				stats.MemoryBytesUsed = used
 			}
-			for i := range wh.entries {
-				if err := merged.consider(wh.entries[i].id, wh.entries[i].keys); err != nil {
-					return nil, err
+			var mergeMem atomic.Int64
+			merged := newQueryTopKHeap(cp.lateMatOrderBy, cp.opts.NullSemantics, topKLimit, maxMem, &mergeMem)
+			for _, wh := range workerHeaps {
+				if wh == nil {
+					continue
+				}
+				for i := range wh.entries {
+					if err := merged.consider(wh.entries[i].id, wh.entries[i].keys); err != nil {
+						return nil, err
+					}
 				}
 			}
+			if used := mergeMem.Load(); used > stats.MemoryBytesUsed {
+				stats.MemoryBytesUsed = used
+			}
+			winners = merged.sortedEntries()
 		}
-		if used := mergeMem.Load(); used > stats.MemoryBytesUsed {
-			stats.MemoryBytesUsed = used
-		}
-		winners = merged.sortedEntries()
 	}
 
 	if cp.plan.Offset >= len(winners) {
