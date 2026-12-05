@@ -46,20 +46,22 @@ type CompiledPlan struct {
 	scanNeedsRawDoc bool
 
 	// Route-specific lowered requests.
-	columnReq         *collections.ColumnPhysicalQueryRequest
-	columnAggMap      []int // maps AggSpec index -> column result kind (0=count, 1=distinct, 2=int64)
-	columnarFields    []string
-	coveringReq       *collections.CoveringIndexQueryRequest
-	coveringPlan      *coveringLoweringInfo
-	pkRange           *pkRangeSpec
-	lateMatScanFields []string
-	lateMatFilter     *CompiledExpr
-	lateMatOrderBy    []compiledOrderBy
-	indexPreds        []collections.IndexedScalarPredicate
-	indexCombinator   collections.IndexedPredicateCombinator
-	indexResidual     bool // true if filter has predicates not fully covered by indexPreds
-	vectorIndex       string
-	textIndex         string
+	columnReq                 *collections.ColumnPhysicalQueryRequest
+	columnAggMap              []int // maps AggSpec index -> column result kind (0=count, 1=distinct, 2=int64)
+	columnarFields            []string
+	coveringReq               *collections.CoveringIndexQueryRequest
+	coveringPlan              *coveringLoweringInfo
+	pkRange                   *pkRangeSpec
+	lateMatScanFields         []string
+	lateMatFilter             *CompiledExpr
+	lateMatOrderBy            []compiledOrderBy
+	lateMatColumnarCols       []string
+	lateMatColumnarFastFilter []columnarFastPred
+	indexPreds                []collections.IndexedScalarPredicate
+	indexCombinator           collections.IndexedPredicateCombinator
+	indexResidual             bool // true if filter has predicates not fully covered by indexPreds
+	vectorIndex               string
+	textIndex                 string
 }
 
 type compiledNamedExpr struct {
@@ -754,7 +756,7 @@ func (cp *CompiledPlan) selectRoute() error {
 	}
 
 	// 6. Late-Materialized Top-N.
-	if cp.tryPlanLateMaterializedTopN() {
+	if cp.tryPlanLateMaterializedTopN(meta) {
 		return nil
 	}
 
@@ -1437,6 +1439,9 @@ func (cp *CompiledPlan) tryPlanColumnSidecar(meta collections.CollectionMeta) bo
 
 	cp.columnReq = &req
 	cp.columnAggMap = aggMap
+	if colFields, ok := cp.resolveColumnarFields(meta); ok {
+		cp.columnarFields = colFields
+	}
 	cp.explain.Route = RouteColumnSidecar
 	cp.explain.PushedPredicates = pushed
 	cp.explain.Notes = append(cp.explain.Notes, fmt.Sprintf("lowered onto Collection.RunColumnAnalyticalQuery (%s)", req.Kind))
@@ -1445,14 +1450,14 @@ func (cp *CompiledPlan) tryPlanColumnSidecar(meta collections.CollectionMeta) bo
 
 // --- Route 5b: General Projected Columnar Scan over typedcolumn parts ---
 
-func (cp *CompiledPlan) tryPlanColumnarScan(meta collections.CollectionMeta) bool {
+func (cp *CompiledPlan) resolveColumnarFields(meta collections.CollectionMeta) ([]string, bool) {
 	plan := cp.plan
 	if cp.needsFullDoc || plan.Unnest != nil || plan.Lookup != nil {
-		return false
+		return nil, false
 	}
 	layout, err := collections.ResolveTypedStorageLayout(meta)
 	if err != nil || !layout.Enabled || len(layout.Fields) == 0 {
-		return false
+		return nil, false
 	}
 	fieldByPath := make(map[string]collections.TypedStorageField, len(layout.Fields))
 	for _, f := range layout.Fields {
@@ -1467,11 +1472,11 @@ func (cp *CompiledPlan) tryPlanColumnarScan(meta collections.CollectionMeta) boo
 	colFields := make([]string, len(cp.projectedFields))
 	for i, path := range cp.projectedFields {
 		if isMetadataField(path) {
-			return false
+			return nil, false
 		}
 		f, ok := fieldByPath[path]
 		if !ok || f.Owner != collections.TypedStorageOwnerColumnPart || !collections.ColumnarProjectedScanSupportsType(f.ValueType) {
-			return false
+			return nil, false
 		}
 		name := f.Name
 		if name == "" {
@@ -1481,34 +1486,42 @@ func (cp *CompiledPlan) tryPlanColumnarScan(meta collections.CollectionMeta) boo
 	}
 	// Do not route when expressions reference _id or _score metadata directly.
 	if exprReferencesMetadata(plan.Filter) || exprReferencesMetadata(plan.Having) {
-		return false
+		return nil, false
 	}
 	for _, pp := range plan.PreProject {
 		if exprReferencesMetadata(pp.Expr) {
-			return false
+			return nil, false
 		}
 	}
 	for _, pp := range plan.PostProject {
 		if exprReferencesMetadata(pp.Expr) {
-			return false
+			return nil, false
 		}
 	}
 	for _, ob := range plan.OrderBy {
 		if isMetadataField(ob.Field) || exprReferencesMetadata(ob.Expr) {
-			return false
+			return nil, false
 		}
 	}
 	if plan.GroupBy != nil {
 		for _, k := range plan.GroupBy.Keys {
 			if exprReferencesMetadata(k.Expr) {
-				return false
+				return nil, false
 			}
 		}
 		for _, a := range plan.GroupBy.Aggs {
 			if exprReferencesMetadata(a.Expr) {
-				return false
+				return nil, false
 			}
 		}
+	}
+	return colFields, true
+}
+
+func (cp *CompiledPlan) tryPlanColumnarScan(meta collections.CollectionMeta) bool {
+	colFields, ok := cp.resolveColumnarFields(meta)
+	if !ok {
+		return false
 	}
 	cp.columnarFields = colFields
 	cp.explain.Route = RouteColumnarScan
@@ -2071,7 +2084,7 @@ func extractPKRangeSpec(filter *Expr, params []Value) (pkRangeSpec, []string, bo
 
 // --- Route 6: Late-Materialized Top-N ---
 
-func (cp *CompiledPlan) tryPlanLateMaterializedTopN() bool {
+func (cp *CompiledPlan) tryPlanLateMaterializedTopN(meta collections.CollectionMeta) bool {
 	plan := cp.plan
 	if plan.GroupBy != nil || plan.Unnest != nil || plan.Lookup != nil || plan.Distinct || len(plan.PreProject) > 0 {
 		return false
@@ -2210,6 +2223,40 @@ func (cp *CompiledPlan) tryPlanLateMaterializedTopN() bool {
 	cp.lateMatScanFields = scanFields
 	cp.lateMatFilter = filterExpr
 	cp.lateMatOrderBy = compiledOrders
+	if len(cp.indexPreds) == 0 && len(scanFields) > 0 && !cp.scanNeedsRawDoc && !exprReferencesMetadata(plan.Filter) {
+		if layout, err := collections.ResolveTypedStorageLayout(meta); err == nil && layout.Enabled && len(layout.Fields) > 0 {
+			fieldByPath := make(map[string]collections.TypedStorageField, len(layout.Fields))
+			for _, f := range layout.Fields {
+				key := f.Path
+				if key == "" {
+					key = f.Name
+				}
+				if key != "" {
+					fieldByPath[key] = f
+				}
+			}
+			colCols := make([]string, len(scanFields))
+			allCovered := true
+			for i, path := range scanFields {
+				f, ok := fieldByPath[path]
+				if !ok || f.Owner != collections.TypedStorageOwnerColumnPart || !collections.ColumnarProjectedScanSupportsType(f.ValueType) {
+					allCovered = false
+					break
+				}
+				name := f.Name
+				if name == "" {
+					name = f.Path
+				}
+				colCols[i] = name
+			}
+			if allCovered {
+				cp.lateMatColumnarCols = colCols
+				if fastPreds, ok := compileColumnarFastFilter(filterExpr); ok {
+					cp.lateMatColumnarFastFilter = fastPreds
+				}
+			}
+		}
+	}
 	cp.explain.Route = RouteLateMaterializedTopN
 	cp.explain.Notes = append(cp.explain.Notes, fmt.Sprintf("two-phase late-materialized Top-N (Limit=%d, scanFields=%d)", plan.Limit, len(scanFields)))
 	return true

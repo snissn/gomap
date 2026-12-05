@@ -398,8 +398,12 @@ func DecodeCatalogCreateCollectionCommandWALPayload(raw []byte, create bool) (Co
 	if err != nil {
 		return CollectionMeta{}, err
 	}
+	metaJSON, err := decodeCollectionMetaEnvelope(payload.Metadata)
+	if err != nil {
+		return CollectionMeta{}, err
+	}
 	var disk collectionMetaDisk
-	dec := json.NewDecoder(bytes.NewReader(payload.Metadata))
+	dec := json.NewDecoder(bytes.NewReader(metaJSON))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(&disk); err != nil {
 		return CollectionMeta{}, err
