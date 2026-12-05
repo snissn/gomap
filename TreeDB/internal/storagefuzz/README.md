@@ -15,7 +15,7 @@
 - **Concurrent `-race` Chaos, Linearizability & Goroutine Leak Detection (`race_test.go`, `leak_test.go`):**
   - Multi-worker concurrent writers, snapshot readers, iterators, checkpoints, and maintenance under `-race`, with a shared-key linearizability checker (`TestStorageRaceSmoke_LinearizabilityChecker`) and package-wide `goleak.VerifyTestMain` (`leak_test.go`).
 - **Physical Maintenance Across All Codecs (`maintenance_test.go`):**
-  - `ValueLogGC`, `ValueLogRewriteOnline`, `CompactIndex`, `VacuumIndexOnline` catch-up under concurrent writers, and background storage compaction admission across every value-log codec (`off`, `snappy`, `lz4`, `zstd`, `dict`, `auto`).
+  - `ValueLogGC` and `ValueLogRewriteOnline` across every value-log codec (`off`, `snappy`, `lz4`, `zstd`, `dict`, `auto`), plus dedicated `CompactIndex` (no-WAL positive control), `VacuumIndexOnline` catch-up under concurrent writers, and `RunBackgroundStorageCompactionOnce` admission subtests.
 
 ## Running & Replaying Locally
 
@@ -31,7 +31,7 @@ GOWORK=off go test -trimpath -race -count=1 -run '^TestStorage(RaceSmoke|Mainten
 # Replay a specific deterministic KV seed across all three profiles
 TREEDB_FUZZ_SEED=42 GOWORK=off go test -trimpath -count=1 -v -run '^TestStorageKVReplay$' ./TreeDB/internal/storagefuzz
 
-# Replay only the checked-in FuzzStorageKV seed corpus (or one specific corpus hash)
+# Replay the 5 built-in f.Add seeds plus the 4 checked-in FuzzStorageKV corpus files (or one specific corpus hash)
 GOWORK=off go test -trimpath -count=1 -run '^FuzzStorageKV$' ./TreeDB/internal/storagefuzz
 GOWORK=off go test -trimpath -count=1 -v -run '^FuzzStorageKV/<corpus_hash>$' ./TreeDB/internal/storagefuzz
 
@@ -58,8 +58,8 @@ All `storagefuzz` verification runs directly on GitHub Actions CI (no separate n
 
 | Workflow / Trigger | Platforms | What Runs |
 | --- | --- | --- |
-| **PR CI** (`.github/workflows/ci.yml`, Tier 1 surgical & `main_fast`) | Linux (`ubuntu-latest`); macOS/Windows on OS-escalated paths | Automatically includes `./TreeDB/internal/storagefuzz` whenever core TreeDB storage or durability-testing paths change (`TestStorageKVSmoke`, `TestStorageKVReplay`, `TestStorageCutMatrixSmoke`, `TestStorageDamagedFormat`, `TestStorageProcessKillSmoke`, `TestStorageRaceSmoke`, `TestStorageMaintenanceSmoke`, and checked-in `FuzzStorageKV` corpus). Touching `TreeDB/internal/storagefuzz` also runs `-race` on Linux. |
-| **Full Matrix Sweep** (`.github/workflows/ci-full-sweep.yml`, `[ci full]`, `ci:full` label, 8h schedule, `workflow_dispatch`) | Linux (`ubuntu-latest`), macOS (`macos-latest`), Windows (`windows-latest`) | Full `./TreeDB/internal/storagefuzz` package on Linux, macOS, Windows (shard 7), and Linux `-race` (`treedb-race`), plus bounded native coverage-guided fuzzing (`go test -trimpath -run '^$' -fuzz '^FuzzStorageKV$' -parallel=1 -fuzztime=10s -fuzzminimizetime=5s ./internal/storagefuzz`) on Linux shard 1. |
+| **PR CI** (`.github/workflows/ci.yml`, Tier 1 surgical & `main_fast`) | Linux (`ubuntu-latest`); macOS/Windows when `TreeDB/internal/storagefuzz` itself is touched on OS-escalated paths | Automatically includes `./TreeDB/internal/storagefuzz` on Linux whenever core TreeDB storage or durability-testing paths change (`TestStorageKVSmoke`, `TestStorageKVReplay`, `TestStorageCutMatrixSmoke`, `TestStorageDamagedFormat`, `TestStorageProcessKillSmoke`, `TestStorageRaceSmoke`, `TestStorageMaintenanceSmoke`, and checked-in `FuzzStorageKV` corpus; hosted Linux smoke ~`11.4s`). Touching `TreeDB/internal/storagefuzz` on PRs also runs Linux `-race` (note `main_fast` skips touched-package `-race`). |
+| **Full Matrix Sweep** (`.github/workflows/ci-full-sweep.yml`, `[ci full]`, `ci:full` label, 8h schedule, `workflow_dispatch`) | Linux (`ubuntu-latest`), macOS (`macos-latest`), Windows (`windows-latest`) | Full `./TreeDB/internal/storagefuzz` package on Linux, macOS, Windows (shard 7), and Linux `-race` (`treedb-race`), plus `TREEDB_STORAGEFUZZ_STRESS=1` (`TestStorage(CutMatrix|ProcessKill)` + bounded `-fuzz '^FuzzStorageKV$' -fuzztime=10s` on `treedb-ubuntu` shard 1, and `TestStorageRaceStress` on `treedb-race` shard 1). |
 
 ## Platform Notes
 
