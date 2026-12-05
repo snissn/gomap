@@ -175,7 +175,7 @@ func TestCanBufferCommandWALNoIndexInsertBatchThresholdAndCustomMaxDocs(t *testi
 	}
 
 	defaultMeta := CollectionMeta{Name: "docs"}
-	for _, format := range []DocumentFormat{DocumentFormatJSON, DocumentFormatBSON} {
+	for _, format := range []DocumentFormat{DocumentFormatJSON, DocumentFormatBSON, DocumentFormatTemplateV1} {
 		if !col.canBufferCommandWALNoIndexInsertBatch(defaultMeta, format, nil, DefaultNoIndexCommandWALDirectBatchDocuments-1) {
 			t.Fatalf("format=%s below threshold should buffer", format)
 		}
@@ -191,8 +191,5 @@ func TestCanBufferCommandWALNoIndexInsertBatchThresholdAndCustomMaxDocs(t *testi
 		if !col.canBufferCommandWALNoIndexInsertBatch(customMeta, format, nil, DefaultNoIndexCommandWALDirectBatchDocuments) {
 			t.Fatalf("format=%s with custom non-default max docs should keep buffering", format)
 		}
-	}
-	if col.canBufferCommandWALNoIndexInsertBatch(defaultMeta, DocumentFormatTemplateV1, nil, 1) {
-		t.Fatal("template-v1 should not use command-WAL no-index buffer")
 	}
 }
