@@ -399,6 +399,29 @@ func (m *BTree) Len() int {
 
 func (m *BTree) Freeze() {}
 
+// PreferSortedPointProbes reports whether a sorted batch of point probes should
+// use individual B-tree lookups instead of a linear range scan from first to
+// last. For sparse or small batches, O(k log N) point probes avoid scanning
+// unrelated keys between first and last.
+func (m *BTree) PreferSortedPointProbes(first, last []byte, refCount int) bool {
+	if m == nil || refCount <= 0 {
+		return false
+	}
+	if refCount == 1 {
+		return true
+	}
+	if first64, ok := appendOnlyKeyU64(first); ok {
+		if last64, ok := appendOnlyKeyU64(last); ok && last64 >= first64 {
+			span := last64 - first64 + 1
+			if span <= uint64(refCount*4) {
+				return false
+			}
+		}
+	}
+	count := m.Len()
+	return refCount*4 < count || refCount <= 256
+}
+
 func (m *BTree) NewIterator(start, end []byte) iterator.UnsafeIterator {
 	startKey := ""
 	if start != nil {
