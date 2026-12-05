@@ -204,11 +204,14 @@ func (c *Collection) openColumnHNSWSearchPackPreparedViewForReaderNoTimerWithSou
 	if err != nil {
 		return nil, columnHNSWSearchPackPreparedStatusInvalid, err
 	}
-	view, err := newColumnHNSWSearchPackPreparedViewFromHandle(manager, handle, columnHNSWSearchPackDecodeOptions{ExpectedBaseIdentity: columnHNSWSearchPackBaseIdentity{
-		ManifestGeneration: graph.BaseManifestGeneration,
-		ManifestChecksum:   graph.BaseManifestChecksum,
-		SchemaHash:         graph.BaseSchemaHash,
-	}})
+	view, err := newColumnHNSWSearchPackPreparedViewFromHandle(manager, handle, columnHNSWSearchPackDecodeOptions{
+		DecryptRootDir: c.db.ColumnAssetRootDir(),
+		ExpectedBaseIdentity: columnHNSWSearchPackBaseIdentity{
+			ManifestGeneration: graph.BaseManifestGeneration,
+			ManifestChecksum:   graph.BaseManifestChecksum,
+			SchemaHash:         graph.BaseSchemaHash,
+		},
+	})
 	if err != nil {
 		releaseErr := handle.Release()
 		return nil, columnHNSWSearchPackPreparedStatusInvalid, errors.Join(err, releaseErr)
@@ -273,6 +276,15 @@ func newColumnHNSWSearchPackPreparedViewFromHandleWithContext(ctx context.Contex
 	}
 	if err := validateColumnHNSWSearchPackHandleChecksumWithContext(ctx, handle); err != nil {
 		return nil, err
+	}
+	if hasColumnAssetEncryptedEnvelope(raw) {
+		key := handle.Key()
+		fc := columnAssetCipherForRoot(opts.DecryptRootDir)
+		plain, decErr := OpenColumnAssetBlock(fc, key.FileID, key.Offset, raw)
+		if decErr != nil {
+			return nil, decErr
+		}
+		raw = plain
 	}
 	pack, opts, err := decodeColumnHNSWSearchPackEnvelopeWithContext(ctx, raw, opts)
 	if err != nil {

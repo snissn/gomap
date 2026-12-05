@@ -226,7 +226,7 @@ func (c *Collection) planInsertOnlyCompactionMergeWindowsForState(state columnSt
 			return false, err
 		}
 		logicalLen := int(ref.Length)
-		if columnAssetCipherForRoot(readCache.rootDir) != nil && ref.Length > columnAssetEncryptedOverhead {
+		if columnAssetIsEncryptedOnDisk(readCache.rootDir, ref) {
 			logicalLen = int(ref.Length - columnAssetEncryptedOverhead)
 		}
 		if manifestBytes > logicalLen {

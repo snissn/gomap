@@ -430,11 +430,14 @@ func validateColumnHNSWSearchPackAssetPayloadWithManager(rootDir string, ref Col
 		}
 		return err
 	}
-	view, err := newColumnHNSWSearchPackPreparedViewFromHandle(manager, handle, columnHNSWSearchPackDecodeOptions{ExpectedBaseIdentity: columnHNSWSearchPackBaseIdentity{
-		ManifestGeneration: graph.BaseManifestGeneration,
-		ManifestChecksum:   graph.BaseManifestChecksum,
-		SchemaHash:         graph.BaseSchemaHash,
-	}})
+	view, err := newColumnHNSWSearchPackPreparedViewFromHandle(manager, handle, columnHNSWSearchPackDecodeOptions{
+		DecryptRootDir: rootDir,
+		ExpectedBaseIdentity: columnHNSWSearchPackBaseIdentity{
+			ManifestGeneration: graph.BaseManifestGeneration,
+			ManifestChecksum:   graph.BaseManifestChecksum,
+			SchemaHash:         graph.BaseSchemaHash,
+		},
+	})
 	if err != nil {
 		return errors.Join(err, handle.Release())
 	}

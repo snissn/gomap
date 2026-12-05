@@ -1,6 +1,10 @@
 package collections
 
-import "github.com/snissn/gomap/TreeDB/internal/crypto"
+import (
+	"os"
+
+	"github.com/snissn/gomap/TreeDB/internal/crypto"
+)
 
 const (
 	columnAssetEncryptedHeaderLen = 5
@@ -82,4 +86,28 @@ func OpenColumnAssetBlock(fc *crypto.FrameCipher, fileID uint32, blockOffset int
 	var aadBuf [20]byte
 	aad := crypto.AppendTCAAAD(aadBuf[:0], uint64(fileID), uint64(blockOffset))
 	return fc.OpenFrame(nil, raw[columnAssetEncryptedHeaderLen:], aad)
+}
+
+// columnAssetIsEncryptedOnDisk probes the first 5 bytes of ref on disk to check
+// whether this specific asset carries the TCAE\x01 encrypted envelope header
+// (so mixed plaintext + encrypted databases never miscompute logical lengths).
+func columnAssetIsEncryptedOnDisk(rootDir string, ref ColumnAssetRef) bool {
+	if ref.Length < columnAssetEncryptedOverhead {
+		return false
+	}
+	path, err := columnAssetSegmentPath(rootDir, ref)
+	if err != nil {
+		return false
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return false
+	}
+	defer func() { _ = f.Close() }()
+	var hdr [columnAssetEncryptedHeaderLen]byte
+	n, err := f.ReadAt(hdr[:], ref.Offset)
+	if err != nil || n < columnAssetEncryptedHeaderLen {
+		return false
+	}
+	return hasColumnAssetEncryptedMagic(hdr[:])
 }
