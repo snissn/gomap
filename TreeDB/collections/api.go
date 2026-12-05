@@ -21845,6 +21845,7 @@ func (c *Collection) buildUpdateBatchPlan(items []updateBatchItem, mode updateBa
 		plan := newUpdateBatchPlan()
 		stats = updateCollectionUpdateStatsCounts(stats, results, len(rootNames))
 		*plan = updateBatchPlan{
+			items:                       items,
 			changeStreamPriorDocs:       changeStreamPriorDocs,
 			changeStreamUpdatedDocs:     changeStreamUpdatedDocs,
 			results:                     results,
@@ -22082,6 +22083,7 @@ func (c *Collection) buildUpdateBatchPlan(items []updateBatchItem, mode updateBa
 	plan := newUpdateBatchPlan()
 	stats = updateCollectionUpdateStatsCounts(stats, results, len(deltaTables))
 	*plan = updateBatchPlan{
+		items:                       items,
 		changeStreamPriorDocs:       changeStreamPriorDocs,
 		changeStreamUpdatedDocs:     changeStreamUpdatedDocs,
 		results:                     results,
@@ -22640,6 +22642,13 @@ func (c *Collection) bufferDirectUpdateBatchPlanLocked(plan *updateBatchPlan) (b
 		tableAppendDuration := updateBatchStatsSince(detailedStats, tableAppendStart)
 		plan.stats.BufferStagePrimaryAppend += tableAppendDuration
 		plan.stats.BufferStageRootAppend += tableAppendDuration
+		if err == nil && buffered && !plan.skipChangeStreamEmit {
+			csCaptured, csExclusive := c.manager.enterChangeStreamCommit()
+			if csCaptured {
+				c.emitUpdateBatchOwnedChangeEvents(plan.items, plan.results, plan.changeStreamPriorDocs, plan.changeStreamUpdatedDocs)
+			}
+			c.manager.exitChangeStreamCommit(csExclusive)
+		}
 		return buffered, err
 	}
 	if canStageDirectPrimaryOverlay(plan, direct, primaryOnlyDirectUpdate, shouldAutoFlushAfterAdding || overlayWouldFlush) {
@@ -22651,6 +22660,13 @@ func (c *Collection) bufferDirectUpdateBatchPlanLocked(plan *updateBatchPlan) (b
 		if err == nil && buffered {
 			if err := recordPendingCommandWAL(); err != nil {
 				return false, err
+			}
+			if !plan.skipChangeStreamEmit {
+				csCaptured, csExclusive := c.manager.enterChangeStreamCommit()
+				if csCaptured {
+					c.emitUpdateBatchOwnedChangeEvents(plan.items, plan.results, plan.changeStreamPriorDocs, plan.changeStreamUpdatedDocs)
+				}
+				c.manager.exitChangeStreamCommit(csExclusive)
 			}
 		}
 		return buffered, err

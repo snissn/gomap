@@ -1395,6 +1395,9 @@ func (t *NativeJSONTxn) updatePrimaryOnlyBSONSetBatchIntoDst(name string, input 
 		spec := specs[i]
 		triedSameShape := false
 		if row.currentExclusive && len(row.current) >= 4 && int(binary.LittleEndian.Uint32(row.current[:4])) == len(row.current) {
+			if len(row.opening) > 0 && &row.opening[0] == &row.current[0] {
+				row.opening = bytes.Clone(row.opening)
+			}
 			triedSameShape = true
 			modified, sameShape, patchErr := callBSONSetUpdatePatchInPlace(spec, row.current)
 			if patchErr != nil {

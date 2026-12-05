@@ -16,6 +16,7 @@ import (
 
 	treedb "github.com/snissn/gomap/TreeDB"
 	backenddb "github.com/snissn/gomap/TreeDB/db"
+	"go.mongodb.org/mongo-driver/v2/bson"
 )
 
 func mustCreateAndOpenCollection(t testing.TB, mgr *CollectionManager, name string) *Collection {
@@ -3361,4 +3362,100 @@ func TestChangeStream_LegacyUpdateBatchMidBatchWatcherActivationPreservesImages(
 	if !bytes.Contains(ev2.PriorDocument, []byte(`"v":1`)) || !bytes.Contains(ev2.UpdatedDocument, []byte(`"v":20`)) {
 		t.Fatalf("ev2 missing images across mid-batch activation: prior=%q updated=%q", string(ev2.PriorDocument), string(ev2.UpdatedDocument))
 	}
+}
+
+func TestChangeStream_NativeBSONSameShapeUpdatePreservesPreimage(t *testing.T) {
+	runCase := func(t *testing.T, native bool) {
+		var (
+			database *backenddb.DB
+			cleanup  func() error
+			err      error
+		)
+		if native {
+			opts := treedb.OptionsFor(treedb.ProfileCommandWALRelaxed, t.TempDir())
+			opts.MemtableMode = "cow_btree"
+			opts.FlushThreshold = 1 << 30
+			opts.BackgroundCheckpointInterval = -1
+			opts.BackgroundCheckpointIdleDuration = -1
+			owner, openErr := treedb.Open(opts)
+			if openErr != nil {
+				t.Fatalf("treedb.Open: %v", openErr)
+			}
+			defer func() { _ = owner.Close() }()
+			database, err = owner.NativeSemanticBackend()
+			if err != nil {
+				t.Fatalf("NativeSemanticBackend: %v", err)
+			}
+			_ = cleanup
+		} else {
+			database, err = backenddb.Open(backenddb.Options{
+				Dir:             t.TempDir(),
+				ResolvedProfile: backenddb.ProfileCommandWALDurable,
+				CommandWAL:      true,
+			})
+			if err != nil {
+				t.Fatalf("open db: %v", err)
+			}
+			defer func() { _ = database.Close() }()
+		}
+		mgr := NewCollectionManager(database)
+
+		if _, err := mgr.CreateCollection(&CollectionMeta{
+			Name: "bson_sameshape",
+			Options: CollectionOptions{
+				DocumentFormat: DocumentFormatBSON,
+			},
+		}); err != nil {
+			t.Fatalf("CreateCollection: %v", err)
+		}
+		col, err := mgr.OpenCollection("bson_sameshape")
+		if err != nil {
+			t.Fatalf("OpenCollection: %v", err)
+		}
+		if native && col.nativeJSON == nil {
+			t.Fatalf("expected nativeJSON to be active")
+		}
+		initial, err := bson.Marshal(bson.D{
+			{Key: "_id", Value: "b1"},
+			{Key: "n", Value: int32(1)},
+		})
+		if err != nil {
+			t.Fatalf("marshal initial: %v", err)
+		}
+		if _, err := col.Insert([]byte("b1"), initial); err != nil {
+			t.Fatalf("Insert: %v", err)
+		}
+		if err := database.Checkpoint(); err != nil {
+			t.Fatalf("Checkpoint: %v", err)
+		}
+
+		w, err := mgr.Watch(context.Background(), WatchOptions{Collection: "bson_sameshape"})
+		if err != nil {
+			t.Fatalf("Watch: %v", err)
+		}
+		defer func() { _ = w.Close() }()
+
+		setDoc, err := bson.Marshal(bson.D{{Key: "n", Value: int32(2)}})
+		if err != nil {
+			t.Fatalf("marshal setDoc: %v", err)
+		}
+		matched, modified, err := col.UpdateBSONSet([]byte("b1"), []BSONSetField{{Key: "n", Value: bson.Raw(setDoc).Lookup("n")}})
+		if err != nil || !matched || !modified {
+			t.Fatalf("UpdateBSONSet: matched=%v modified=%v err=%v", matched, modified, err)
+		}
+		ev := nextChangeEventWithTimeout(t, w, 2*time.Second)
+		if ev.OperationType != ChangeOpUpdate {
+			t.Fatalf("expected update event, got %s", ev.OperationType)
+		}
+		priorN := bson.Raw(ev.PriorDocument).Lookup("n")
+		updN := bson.Raw(ev.UpdatedDocument).Lookup("n")
+		if priorN.Type != bson.TypeInt32 || priorN.Int32() != 1 {
+			t.Fatalf("expected prior n=1, got %v (bytes=%x)", priorN, ev.PriorDocument)
+		}
+		if updN.Type != bson.TypeInt32 || updN.Int32() != 2 {
+			t.Fatalf("expected updated n=2, got %v (bytes=%x)", updN, ev.UpdatedDocument)
+		}
+	}
+	t.Run("native", func(t *testing.T) { runCase(t, true) })
+	t.Run("legacy", func(t *testing.T) { runCase(t, false) })
 }
