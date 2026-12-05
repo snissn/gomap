@@ -917,10 +917,170 @@ func (m *CollectionManager) emitDropCollectionChangeEvent(collection string) {
 	m.emitChangeEvents(drafts[:])
 }
 
+func (r *NativeJSONRead) templateInsertDocumentJSON(document []byte) ([]byte, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.capture == nil || r.closing || r.failure != nil {
+		return nil, backenddb.ErrClosed
+	}
+	lease, err := r.capture.NativeAllocator().AdmitNativeBytes(0)
+	if err != nil {
+		return nil, err
+	}
+	defer lease.Close()
+	var charge uint64
+	admit := func(n uint64) error {
+		if n > ^uint64(0)-charge {
+			return errors.New("collections: native template materialization charge overflow")
+		}
+		if err := lease.Resize(charge + n); err != nil {
+			return err
+		}
+		charge += n
+		return nil
+	}
+	wrapped := &nativeCachedTemplateResolver{read: r, admit: admit}
+	prepared, _, _, nextResolver, err := prepareTemplateV1InsertDocuments([][]byte{document}, wrapped, false, false)
+	if err != nil {
+		return nil, err
+	}
+	return templateV1StoredDocumentJSON(prepared[0], nextResolver)
+}
+
+func (m *CollectionManager) materializeTemplateV1ChangeEventDrafts(drafts []changeEventDraft) {
+	var (
+		batchResolvers map[string]templateV1Resolver
+		nativeReads    map[string]*NativeJSONRead
+		snap           *backenddb.Snapshot
+		snapResolvers  map[string]templateV1Resolver
+	)
+	defer func() {
+		for _, r := range nativeReads {
+			if r != nil {
+				_ = r.Close()
+			}
+		}
+		if snap != nil {
+			_ = snap.Close()
+		}
+	}()
+
+	getNativeRead := func(coll string) *NativeJSONRead {
+		if m == nil || m.nativeJSON == nil || coll == "" {
+			return nil
+		}
+		read, ok := nativeReads[coll]
+		if !ok {
+			if nativeReads == nil {
+				nativeReads = make(map[string]*NativeJSONRead, 1)
+			}
+			if captured, err := m.nativeJSON.Capture(coll); err == nil {
+				nativeReads[coll] = captured
+				read = captured
+			} else {
+				nativeReads[coll] = nil
+			}
+		}
+		return read
+	}
+
+	getSnapResolver := func(coll string) templateV1Resolver {
+		if m == nil || m.db == nil || coll == "" {
+			return nil
+		}
+		if snap == nil {
+			snap = m.db.AcquireSnapshot()
+			if snap == nil {
+				return nil
+			}
+			snap.DetachForegroundRead()
+		}
+		resolver, ok := snapResolvers[coll]
+		if !ok {
+			if snapResolvers == nil {
+				snapResolvers = make(map[string]templateV1Resolver, 1)
+			}
+			if catalog, err := loadCollectionCatalog(snap, coll); err == nil && catalog != nil {
+				opts := collectionOptionsWithTemplateV1Resolver(collectionOptions{documentFormat: DocumentFormatTemplateV1}, snap, catalog)
+				resolver = opts.templateResolver
+			}
+			snapResolvers[coll] = resolver
+		}
+		return resolver
+	}
+
+	for i := range drafts {
+		d := &drafts[i]
+		if d.documentFormat != DocumentFormatTemplateV1 || len(d.fullDocument) == 0 {
+			continue
+		}
+		doc := d.fullDocument
+		if hasTemplateV1Magic(doc, templateV1InputMagic) || hasTemplateV1Magic(doc, templateV1InsertDocumentMagic) {
+			var fallback templateV1Resolver
+			if batchResolvers != nil {
+				fallback = batchResolvers[d.collection]
+			}
+			if prepared, _, _, nextResolver, err := prepareTemplateV1InsertDocuments([][]byte{doc}, fallback, false, false); err == nil {
+				if nextResolver != nil && d.collection != "" {
+					if batchResolvers == nil {
+						batchResolvers = make(map[string]templateV1Resolver, 1)
+					}
+					batchResolvers[d.collection] = nextResolver
+				}
+				if materialized, err := templateV1StoredDocumentJSON(prepared[0], nextResolver); err == nil {
+					d.fullDocument = materialized
+					d.documentFormat = DocumentFormatJSON
+					continue
+				}
+			}
+			// Cross-batch TD1H referencing templates already committed in the collection.
+			if read := getNativeRead(d.collection); read != nil {
+				if materialized, err := read.templateInsertDocumentJSON(doc); err == nil {
+					d.fullDocument = materialized
+					d.documentFormat = DocumentFormatJSON
+				}
+				continue
+			}
+			if resolver := getSnapResolver(d.collection); resolver != nil {
+				if prepared, _, _, nextResolver, err := prepareTemplateV1InsertDocuments([][]byte{doc}, resolver, false, false); err == nil {
+					if materialized, err := templateV1StoredDocumentJSON(prepared[0], nextResolver); err == nil {
+						d.fullDocument = materialized
+						d.documentFormat = DocumentFormatJSON
+					}
+				}
+			}
+			continue
+		}
+		if !hasTemplateV1Magic(doc, templateV1StoredMagic) {
+			// Already JSON (e.g. caller JSON input or reconstructed typed payload).
+			d.documentFormat = DocumentFormatJSON
+			continue
+		}
+		// Stored template-v1 payload (TD1D / slotted): resolve via a lock-free
+		// snapshot capture while the collection and its templates are still live,
+		// respecting txnCommitMu -> schemaMu -> mutationMu -> vectorDDLMutationMu
+		// -> domain.mu -> changeStreamCommitMu -> hub.mu.
+		if read := getNativeRead(d.collection); read != nil {
+			if materialized, err := read.templateJSON(doc); err == nil {
+				d.fullDocument = materialized
+				d.documentFormat = DocumentFormatJSON
+			}
+			continue
+		}
+		if resolver := getSnapResolver(d.collection); resolver != nil {
+			if materialized, err := templateV1StoredDocumentJSON(doc, resolver); err == nil {
+				d.fullDocument = materialized
+				d.documentFormat = DocumentFormatJSON
+			}
+		}
+	}
+}
+
 func (m *CollectionManager) emitChangeEvents(drafts []changeEventDraft) {
 	if !m.changeStreamEnabled() || len(drafts) == 0 {
 		return
 	}
+	m.materializeTemplateV1ChangeEventDrafts(drafts)
 	hub := m.getChangeStreamHub()
 	hub.mu.Lock()
 	defer hub.mu.Unlock()

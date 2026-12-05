@@ -1192,11 +1192,12 @@ func TestChangeStream_NativeTemplateV1EncoderInserts(t *testing.T) {
 		if string(ev.DocumentID) != wantID {
 			t.Fatalf("ev%d id=%q, want %q", i+1, string(ev.DocumentID), wantID)
 		}
-		if ev.DocumentFormat != DocumentFormatTemplateV1 {
-			t.Fatalf("ev%d format=%q, want %q", i+1, ev.DocumentFormat, DocumentFormatTemplateV1)
+		if ev.DocumentFormat != DocumentFormatJSON {
+			t.Fatalf("ev%d format=%q, want %q", i+1, ev.DocumentFormat, DocumentFormatJSON)
 		}
-		if len(ev.FullDocument) == 0 {
-			t.Fatalf("ev%d FullDocument empty", i+1)
+		wantJSON := fmt.Sprintf(`{"kind":"event","n":%d}`, i+1)
+		if string(ev.FullDocument) != wantJSON {
+			t.Fatalf("ev%d FullDocument=%q, want %q", i+1, string(ev.FullDocument), wantJSON)
 		}
 	}
 

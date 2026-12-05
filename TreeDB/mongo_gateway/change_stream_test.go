@@ -1571,3 +1571,128 @@ func TestMongoChangeStream_NonBSONDocumentFormatFullDocument(t *testing.T) {
 		}
 	})
 }
+
+func TestMongoChangeStream_TemplateV1InsertSurvivesCollectionDrop(t *testing.T) {
+	server := newMongoCompatibilityMatrixServer(t)
+	if err := server.Collections.EnableChangeStreamHistory(64); err != nil {
+		t.Fatalf("EnableChangeStreamHistory: %v", err)
+	}
+	if _, err := server.Collections.CreateCollection(&collections.CollectionMeta{
+		Name:    "app.tpl_drop",
+		Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatTemplateV1},
+	}); err != nil {
+		t.Fatalf("CreateCollection tpl_drop: %v", err)
+	}
+
+	openResp := serveCommand(t, server, 603, bson.D{
+		{Key: "aggregate", Value: "tpl_drop"},
+		{Key: "pipeline", Value: bson.A{bson.D{{Key: "$changeStream", Value: bson.D{}}}}},
+		{Key: "cursor", Value: bson.D{{Key: "batchSize", Value: int32(1)}}},
+		{Key: "$db", Value: "app"},
+	})
+	cursorID, _, _, _ := extractCursorFromResp(t, openResp, "firstBatch")
+
+	// Seed a first document and consume its event to obtain a resume token before
+	// the target insert + drop sequence.
+	assertOK(t, serveCommand(t, server, 603, bson.D{
+		{Key: "insert", Value: "tpl_drop"},
+		{Key: "documents", Value: bson.A{
+			bson.D{{Key: "_id", Value: "seed"}, {Key: "n", Value: int32(1)}},
+		}},
+		{Key: "$db", Value: "app"},
+	}))
+	seedMore := serveCommand(t, server, 603, bson.D{
+		{Key: "getMore", Value: cursorID},
+		{Key: "collection", Value: "tpl_drop"},
+		{Key: "batchSize", Value: int32(1)},
+		{Key: "$db", Value: "app"},
+	})
+	cursorID, _, seedBatch, _ := extractCursorFromResp(t, seedMore, "nextBatch")
+	if len(seedBatch) != 1 {
+		t.Fatalf("expected 1 seed event, got %d", len(seedBatch))
+	}
+	seedTokDoc, ok := seedBatch[0].Lookup("_id").DocumentOK()
+	if !ok {
+		t.Fatalf("expected _id resume token on seed event: %v", seedBatch[0])
+	}
+	seedTokHex, _ := seedTokDoc.Lookup("_data").StringValueOK()
+	if seedTokHex == "" {
+		t.Fatalf("expected _id._data resume token on seed event: %v", seedBatch[0])
+	}
+
+	// Insert the target template-v1 document and immediately drop the collection
+	// before fetching queued events.
+	assertOK(t, serveCommand(t, server, 603, bson.D{
+		{Key: "insert", Value: "tpl_drop"},
+		{Key: "documents", Value: bson.A{
+			bson.D{
+				{Key: "_id", Value: "t1"},
+				{Key: "n", Value: int32(42)},
+				{Key: "label", Value: "survived"},
+				{Key: "nested", Value: bson.D{{Key: "k", Value: "v"}}},
+			},
+		}},
+		{Key: "$db", Value: "app"},
+	}))
+	assertOK(t, serveCommand(t, server, 603, bson.D{
+		{Key: "drop", Value: "tpl_drop"},
+		{Key: "$db", Value: "app"},
+	}))
+
+	verifyPostDropBatch := func(t *testing.T, label string, batch []bson.Raw, nextCursorID int64) {
+		t.Helper()
+		if nextCursorID != 0 {
+			t.Fatalf("%s: expected cursor id=0 after drop + invalidate, got %d", label, nextCursorID)
+		}
+		if len(batch) != 3 {
+			t.Fatalf("%s: expected 3 events (insert, drop, invalidate), got %d: %v", label, len(batch), batch)
+		}
+		op0, _ := batch[0].Lookup("operationType").StringValueOK()
+		op1, _ := batch[1].Lookup("operationType").StringValueOK()
+		op2, _ := batch[2].Lookup("operationType").StringValueOK()
+		if op0 != "insert" || op1 != "drop" || op2 != "invalidate" {
+			t.Fatalf("%s: ops=[%q %q %q], want [insert drop invalidate]", label, op0, op1, op2)
+		}
+		fullDoc, ok := batch[0].Lookup("fullDocument").DocumentOK()
+		if !ok {
+			t.Fatalf("%s: expected fullDocument on template-v1 insert event after drop: %v", label, batch[0])
+		}
+		if id, _ := fullDoc.Lookup("_id").StringValueOK(); id != "t1" {
+			t.Fatalf("%s: fullDocument._id = %q, want t1; fullDocument=%v", label, id, fullDoc)
+		}
+		if nVal := fullDoc.Lookup("n"); nVal.Type != bson.TypeInt32 || nVal.Int32() != 42 {
+			t.Fatalf("%s: fullDocument.n = (%s, %v), want (int32, 42); fullDocument=%v", label, nVal.Type, nVal, fullDoc)
+		}
+		if lbl, _ := fullDoc.Lookup("label").StringValueOK(); lbl != "survived" {
+			t.Fatalf("%s: fullDocument.label = %q, want survived; fullDocument=%v", label, lbl, fullDoc)
+		}
+		nested, ok := fullDoc.Lookup("nested").DocumentOK()
+		if !ok {
+			t.Fatalf("%s: expected fullDocument.nested document; fullDocument=%v", label, fullDoc)
+		}
+		if k, _ := nested.Lookup("k").StringValueOK(); k != "v" {
+			t.Fatalf("%s: fullDocument.nested.k = %q, want v", label, k)
+		}
+	}
+
+	// 1. Live queued delivery after drop.
+	getMoreResp := serveCommand(t, server, 603, bson.D{
+		{Key: "getMore", Value: cursorID},
+		{Key: "collection", Value: "tpl_drop"},
+		{Key: "$db", Value: "app"},
+	})
+	nextID, _, batch, _ := extractCursorFromResp(t, getMoreResp, "nextBatch")
+	verifyPostDropBatch(t, "live_after_drop", batch, nextID)
+
+	// 2. Persisted replay via resumeAfter from before the insert after the collection is dropped.
+	resumeResp := serveCommand(t, server, 603, bson.D{
+		{Key: "aggregate", Value: "tpl_drop"},
+		{Key: "pipeline", Value: bson.A{bson.D{{Key: "$changeStream", Value: bson.D{
+			{Key: "resumeAfter", Value: bson.D{{Key: "_data", Value: seedTokHex}}},
+		}}}}},
+		{Key: "cursor", Value: bson.D{}},
+		{Key: "$db", Value: "app"},
+	})
+	resumeCursorID, _, resumeBatch, _ := extractCursorFromResp(t, resumeResp, "firstBatch")
+	verifyPostDropBatch(t, "resume_after_drop", resumeBatch, resumeCursorID)
+}
