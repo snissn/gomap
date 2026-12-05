@@ -1314,3 +1314,126 @@ func TestMongoChangeStream_DeferredDropStillInvalidatesAndCloses(t *testing.T) {
 		t.Fatalf("batch2 ops=[%q %q], want [drop invalidate]", op0, op1)
 	}
 }
+
+func TestMongoChangeStream_ResumeFromDropTokenDeliversInvalidateAndCloses(t *testing.T) {
+	server := newMongoCompatibilityMatrixServer(t)
+	if err := server.Collections.EnableChangeStreamHistory(64); err != nil {
+		t.Fatalf("EnableChangeStreamHistory: %v", err)
+	}
+
+	// Open collection-scoped watch with batchSize: 1.
+	aggResp := serveCommand(t, server, 550, bson.D{
+		{Key: "aggregate", Value: "ephem_resume"},
+		{Key: "pipeline", Value: bson.A{
+			bson.D{{Key: "$changeStream", Value: bson.D{}}},
+		}},
+		{Key: "cursor", Value: bson.D{{Key: "batchSize", Value: int32(1)}}},
+		{Key: "$db", Value: "app"},
+	})
+	curID, _, _, _ := extractCursorFromResp(t, aggResp, "firstBatch")
+	if curID == 0 {
+		t.Fatal("expected open cursor id")
+	}
+
+	// Insert doc, drop collection, then recreate collection and insert after_recreate.
+	assertOK(t, serveCommand(t, server, 551, bson.D{
+		{Key: "insert", Value: "ephem_resume"},
+		{Key: "documents", Value: bson.A{
+			bson.D{{Key: "_id", Value: "before_drop"}},
+		}},
+		{Key: "$db", Value: "app"},
+	}))
+	assertOK(t, serveCommand(t, server, 551, bson.D{
+		{Key: "drop", Value: "ephem_resume"},
+		{Key: "$db", Value: "app"},
+	}))
+	assertOK(t, serveCommand(t, server, 551, bson.D{
+		{Key: "insert", Value: "ephem_resume"},
+		{Key: "documents", Value: bson.A{
+			bson.D{{Key: "_id", Value: "after_recreate"}},
+		}},
+		{Key: "$db", Value: "app"},
+	}))
+
+	// getMore #1 (batchSize: 1): consumes insert(before_drop).
+	gm1 := serveCommand(t, server, 550, bson.D{
+		{Key: "getMore", Value: curID},
+		{Key: "collection", Value: "ephem_resume"},
+		{Key: "batchSize", Value: int32(1)},
+		{Key: "$db", Value: "app"},
+	})
+	id1, _, batch1, _ := extractCursorFromResp(t, gm1, "nextBatch")
+	if id1 == 0 {
+		t.Fatal("expected cursor to remain open after insert")
+	}
+	if len(batch1) != 1 {
+		t.Fatalf("batch1 len=%d, want 1", len(batch1))
+	}
+	if op0, _ := batch1[0].Lookup("operationType").StringValueOK(); op0 != "insert" {
+		t.Fatalf("batch1[0] operationType=%q, want insert", op0)
+	}
+
+	// getMore #2 (batchSize: 1): returns ONLY drop with token T_drop.
+	gm2 := serveCommand(t, server, 550, bson.D{
+		{Key: "getMore", Value: id1},
+		{Key: "collection", Value: "ephem_resume"},
+		{Key: "batchSize", Value: int32(1)},
+		{Key: "$db", Value: "app"},
+	})
+	id2, _, batch2, _ := extractCursorFromResp(t, gm2, "nextBatch")
+	if id2 == 0 {
+		t.Fatal("expected cursor to remain open when invalidate is deferred by batchSize: 1")
+	}
+	if len(batch2) != 1 {
+		t.Fatalf("batch2 len=%d, want 1 (drop only)", len(batch2))
+	}
+	if op0, _ := batch2[0].Lookup("operationType").StringValueOK(); op0 != "drop" {
+		t.Fatalf("batch2[0] operationType=%q, want drop", op0)
+	}
+	dropTokDoc, ok := batch2[0].Lookup("_id").DocumentOK()
+	if !ok {
+		t.Fatal("drop event missing _id resume token")
+	}
+	dropTokHex, _ := dropTokDoc.Lookup("_data").StringValueOK()
+	if dropTokHex == "" {
+		t.Fatal("drop event missing _id._data")
+	}
+
+	// Close the original cursor (simulating client disconnect after receiving drop).
+	assertOK(t, serveCommand(t, server, 550, bson.D{
+		{Key: "killCursors", Value: "ephem_resume"},
+		{Key: "cursors", Value: bson.A{id2}},
+		{Key: "$db", Value: "app"},
+	}))
+
+	// Reconnect with resumeAfter: T_drop -> MUST deliver invalidate with a distinct token,
+	// close the cursor (cursor.id == 0), and NEVER deliver after_recreate.
+	resumeResp := serveCommand(t, server, 552, bson.D{
+		{Key: "aggregate", Value: "ephem_resume"},
+		{Key: "pipeline", Value: bson.A{
+			bson.D{{Key: "$changeStream", Value: bson.D{
+				{Key: "resumeAfter", Value: bson.D{{Key: "_data", Value: dropTokHex}}},
+			}}},
+		}},
+		{Key: "cursor", Value: bson.D{}},
+		{Key: "$db", Value: "app"},
+	})
+	resumeID, _, resumeBatch, _ := extractCursorFromResp(t, resumeResp, "firstBatch")
+	if resumeID != 0 {
+		t.Fatalf("expected resumed cursor to close (id=0) after invalidate, got %d", resumeID)
+	}
+	if len(resumeBatch) != 1 {
+		t.Fatalf("resumeBatch len=%d, want 1 (invalidate only); got %v", len(resumeBatch), resumeBatch)
+	}
+	if op0, _ := resumeBatch[0].Lookup("operationType").StringValueOK(); op0 != "invalidate" {
+		t.Fatalf("resumeBatch[0] operationType=%q, want invalidate", op0)
+	}
+	invTokDoc, ok := resumeBatch[0].Lookup("_id").DocumentOK()
+	if !ok {
+		t.Fatal("invalidate event missing _id resume token")
+	}
+	invTokHex, _ := invTokDoc.Lookup("_data").StringValueOK()
+	if invTokHex == "" || invTokHex == dropTokHex {
+		t.Fatalf("invalidate token %q must be non-empty and distinct from drop token %q", invTokHex, dropTokHex)
+	}
+}

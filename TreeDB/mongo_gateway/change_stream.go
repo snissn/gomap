@@ -30,20 +30,16 @@ type mongoChangeStreamStage struct {
 }
 
 type mongoChangeStreamCursor struct {
-	mu                sync.Mutex
-	stream            *collections.ChangeStream
-	stages            []mongoChangeStreamStage
-	dbWide            bool
-	dbName            string
-	lastToken         collections.ChangeResumeToken
-	pendingDoc        wire.Document
-	pendingToken      collections.ChangeResumeToken
-	hasPending        bool
-	pendingInvalidate bool
-	pendingEvent      collections.ChangeEvent
-	hasPendingEvent   bool
-	invalidated       bool
-	closed            atomic.Bool
+	mu              sync.Mutex
+	stream          *collections.ChangeStream
+	stages          []mongoChangeStreamStage
+	dbWide          bool
+	dbName          string
+	lastToken       collections.ChangeResumeToken
+	pendingEvent    collections.ChangeEvent
+	hasPendingEvent bool
+	invalidated     bool
+	closed          atomic.Bool
 }
 
 func (s *Server) maxChangeStreamBatchBytes() int {
@@ -282,6 +278,9 @@ func encodeChangeEventFullDocument(ev collections.ChangeEvent) (bson.Raw, bool) 
 }
 
 func formatChangeEventDocument(ev collections.ChangeEvent) (wire.Document, error) {
+	if ev.OperationType == collections.ChangeOpInvalidate {
+		return formatInvalidateEventDocument(ev.Token, ev.ClusterTime)
+	}
 	nsDB, nsColl := ev.Collection, ""
 	if idx := strings.IndexByte(ev.Collection, '.'); idx >= 0 {
 		nsDB = ev.Collection[:idx]
@@ -435,7 +434,7 @@ func (s *Server) changeStreamAggregateResponse(ctx context.Context, command wire
 		// Drain any immediately available replay events into firstBatch.
 		csCursor.mu.Lock()
 		firstBatch, postToken, err = csCursor.drainImmediateIntoLocked(nil, 0, batchSize, s.maxChangeStreamBatchBytes())
-		if err == nil && len(firstBatch) == 0 && !csCursor.hasPending && !csCursor.hasPendingEvent && !csCursor.invalidated {
+		if err == nil && len(firstBatch) == 0 && !csCursor.hasPendingEvent && !csCursor.invalidated {
 			if scanned := csCursor.stream.LatestScannedToken(); scanned.Compare(csCursor.lastToken) > 0 {
 				csCursor.lastToken = scanned
 				postToken = scanned
@@ -496,61 +495,8 @@ func (c *mongoChangeStreamCursor) drainImmediate(limit, maxBatchBytes int) ([]wi
 	return c.drainImmediateIntoLocked(nil, 0, limit, maxBatchBytes)
 }
 
-func (c *mongoChangeStreamCursor) queueInvalidateAfterDropLocked(ev collections.ChangeEvent) error {
-	// Close the underlying ChangeStream immediately so a collection-scoped watch
-	// never observes events from a newly recreated collection of the same name.
-	if c.stream != nil {
-		_ = c.stream.Close()
-	}
-	invDoc, err := formatInvalidateEventDocument(ev.Token, ev.ClusterTime)
-	if err != nil {
-		c.invalidated = true
-		return err
-	}
-	filtered, keep, err := applyChangeStreamStages(invDoc, c.stages)
-	if err != nil {
-		c.invalidated = true
-		return err
-	}
-	if !keep {
-		c.invalidated = true
-		return nil
-	}
-	c.pendingDoc = filtered
-	c.pendingToken = ev.Token
-	c.hasPending = true
-	c.pendingInvalidate = true
-	return nil
-}
-
 func (c *mongoChangeStreamCursor) drainImmediateIntoLocked(batch []wire.Document, batchBytes int, limit, maxBatchBytes int) ([]wire.Document, collections.ChangeResumeToken, error) {
 	for !c.invalidated && (limit <= 0 || len(batch) < limit) {
-		if c.hasPending {
-			docBytes := findBatchDocumentBytes(c.pendingDoc, len(batch))
-			if findBatchOverheadBytes+docBytes > maxBatchBytes {
-				if len(batch) > 0 {
-					break
-				}
-				return nil, c.lastToken, errChangeStreamEventTooLarge
-			}
-			if len(batch) > 0 && findBatchOverheadBytes+batchBytes+docBytes > maxBatchBytes {
-				break
-			}
-			batch = append(batch, c.pendingDoc)
-			batchBytes += docBytes
-			c.lastToken = c.pendingToken
-			wasInvalidate := c.pendingInvalidate
-			c.pendingDoc = nil
-			c.pendingToken = collections.ChangeResumeToken{}
-			c.hasPending = false
-			c.pendingInvalidate = false
-			if wasInvalidate {
-				c.invalidated = true
-				break
-			}
-			continue
-		}
-
 		var (
 			ev  collections.ChangeEvent
 			ok  bool
@@ -589,16 +535,15 @@ func (c *mongoChangeStreamCursor) drainImmediateIntoLocked(batch []wire.Document
 			}
 			return nil, c.lastToken, err
 		}
-		isCollDrop := !c.dbWide && ev.OperationType == collections.ChangeOpDrop
+		isInvalidate := !c.dbWide && ev.OperationType == collections.ChangeOpInvalidate
 		if !keep {
 			c.lastToken = ev.Token
-			if isCollDrop {
-				if invErr := c.queueInvalidateAfterDropLocked(ev); invErr != nil {
-					if len(batch) > 0 {
-						break
-					}
-					return nil, c.lastToken, invErr
+			if isInvalidate {
+				c.invalidated = true
+				if c.stream != nil {
+					_ = c.stream.Close()
 				}
+				break
 			}
 			continue
 		}
@@ -619,10 +564,12 @@ func (c *mongoChangeStreamCursor) drainImmediateIntoLocked(batch []wire.Document
 		c.lastToken = ev.Token
 		batch = append(batch, filtered)
 		batchBytes += docBytes
-		if isCollDrop {
-			if invErr := c.queueInvalidateAfterDropLocked(ev); invErr != nil {
-				break
+		if isInvalidate {
+			c.invalidated = true
+			if c.stream != nil {
+				_ = c.stream.Close()
 			}
+			break
 		}
 	}
 	return batch, c.lastToken, nil
@@ -727,20 +674,16 @@ func (s *Server) changeStreamGetMoreResponse(ctx context.Context, cursorID int64
 				errDoc, err2 := commandError(commandCodeBadValue, "BadValue", stErr.Error())
 				return errDoc, true, err2
 			}
-			isCollDrop := !csCursor.dbWide && ev.OperationType == collections.ChangeOpDrop
+			isInvalidate := !csCursor.dbWide && ev.OperationType == collections.ChangeOpInvalidate
 			if !keep {
 				csCursor.lastToken = ev.Token
 				postToken = ev.Token
-				if isCollDrop {
-					if invErr := csCursor.queueInvalidateAfterDropLocked(ev); invErr != nil {
-						return changeStreamCommandError(cursorID, invErr)
+				if isInvalidate {
+					csCursor.invalidated = true
+					if csCursor.stream != nil {
+						_ = csCursor.stream.Close()
 					}
-					if csCursor.hasPending {
-						batch, postToken, err = csCursor.drainImmediateIntoLocked(batch, 0, limit, maxBatchBytes)
-						if err != nil {
-							return changeStreamCommandError(cursorID, err)
-						}
-					}
+					break
 				}
 				continue
 			}
@@ -753,10 +696,12 @@ func (s *Server) changeStreamGetMoreResponse(ctx context.Context, cursorID int64
 			csCursor.lastToken = ev.Token
 			postToken = ev.Token
 			batch = append(batch, filtered)
-			if isCollDrop {
-				if invErr := csCursor.queueInvalidateAfterDropLocked(ev); invErr != nil {
-					break
+			if isInvalidate {
+				csCursor.invalidated = true
+				if csCursor.stream != nil {
+					_ = csCursor.stream.Close()
 				}
+				break
 			}
 			// Drain any additional immediately queued events (including invalidate) up to limit and byte budget.
 			if !csCursor.invalidated && (limit <= 0 || len(batch) < limit) {
@@ -770,7 +715,7 @@ func (s *Server) changeStreamGetMoreResponse(ctx context.Context, cursorID int64
 		}
 	}
 
-	if len(batch) == 0 && !csCursor.hasPending && !csCursor.hasPendingEvent && !csCursor.invalidated {
+	if len(batch) == 0 && !csCursor.hasPendingEvent && !csCursor.invalidated {
 		if scanned := csCursor.stream.LatestScannedToken(); scanned.Compare(csCursor.lastToken) > 0 {
 			csCursor.lastToken = scanned
 			postToken = scanned

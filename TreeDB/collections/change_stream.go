@@ -20,11 +20,12 @@ import (
 type ChangeOperationType string
 
 const (
-	ChangeOpInsert  ChangeOperationType = "insert"
-	ChangeOpUpdate  ChangeOperationType = "update"
-	ChangeOpReplace ChangeOperationType = "replace"
-	ChangeOpDelete  ChangeOperationType = "delete"
-	ChangeOpDrop    ChangeOperationType = "drop"
+	ChangeOpInsert     ChangeOperationType = "insert"
+	ChangeOpUpdate     ChangeOperationType = "update"
+	ChangeOpReplace    ChangeOperationType = "replace"
+	ChangeOpDelete     ChangeOperationType = "delete"
+	ChangeOpDrop       ChangeOperationType = "drop"
+	ChangeOpInvalidate ChangeOperationType = "invalidate"
 )
 
 const (
@@ -576,7 +577,7 @@ func (m *CollectionManager) Watch(ctx context.Context, opts WatchOptions) (*Chan
 		}
 		initialToken = tok
 		for i := range hub.history {
-			if hub.history[i].Token.Compare(tok) > 0 && matchesWatchScope(opts.Collection, opts.CollectionPrefix, hub.history[i].Collection) {
+			if hub.history[i].Token.Compare(tok) > 0 && matchesWatchEvent(opts.Collection, opts.CollectionPrefix, hub.history[i]) {
 				replay = append(replay, cloneChangeEventForOptions(hub.history[i], opts.FullDocument))
 			}
 		}
@@ -600,6 +601,13 @@ func (m *CollectionManager) Watch(ctx context.Context, opts WatchOptions) (*Chan
 	m.changeStreamActive.Store(true)
 	hub.mu.Unlock()
 	return cs, nil
+}
+
+func matchesWatchEvent(exact, prefix string, ev ChangeEvent) bool {
+	if ev.OperationType == ChangeOpInvalidate {
+		return exact != "" && ev.Collection == exact
+	}
+	return matchesWatchScope(exact, prefix, ev.Collection)
 }
 
 func matchesWatchScope(exact, prefix, coll string) bool {
@@ -842,6 +850,22 @@ func (m *CollectionManager) emitChangeEvent(op ChangeOperationType, collection s
 	m.emitChangeEvents(single[:])
 }
 
+func (m *CollectionManager) emitDropCollectionChangeEvent(collection string) {
+	if !m.changeStreamEnabled() {
+		return
+	}
+	var drafts [2]changeEventDraft
+	drafts[0] = changeEventDraft{
+		op:         ChangeOpDrop,
+		collection: collection,
+	}
+	drafts[1] = changeEventDraft{
+		op:         ChangeOpInvalidate,
+		collection: collection,
+	}
+	m.emitChangeEvents(drafts[:])
+}
+
 func (m *CollectionManager) emitChangeEvents(drafts []changeEventDraft) {
 	if !m.changeStreamEnabled() || len(drafts) == 0 {
 		return
@@ -951,7 +975,7 @@ func (m *CollectionManager) emitChangeEvents(drafts []changeEventDraft) {
 
 	for w := range hub.watchers {
 		for i := range emitted {
-			if matchesWatchScope(w.collection, w.collectionPrefix, emitted[i].Collection) {
+			if matchesWatchEvent(w.collection, w.collectionPrefix, emitted[i]) {
 				w.enqueue(emitted[i])
 			}
 		}

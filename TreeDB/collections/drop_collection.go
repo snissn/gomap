@@ -73,7 +73,7 @@ func (m *CollectionManager) dropCollectionWithCommandWALIntent(name string, repl
 		csCaptured, csExclusive := m.enterChangeStreamCommit()
 		dropped, err := m.nativeJSON.DropCollection(name)
 		if err == nil && dropped && csCaptured {
-			m.emitChangeEvent(ChangeOpDrop, name, nil, nil, "")
+			m.emitDropCollectionChangeEvent(name)
 		}
 		m.exitChangeStreamCommit(csExclusive)
 		return dropped, err
@@ -296,7 +296,7 @@ func (m *CollectionManager) dropCollectionWithCommandWALIntent(name string, repl
 	}
 	if replay == nil {
 		if (publishErr == nil || backenddb.CommitPublicationAccepted(publishErr) || errors.Is(publishErr, ErrCommitAmbiguous)) && csCaptured {
-			m.emitChangeEvent(ChangeOpDrop, name, nil, nil, "")
+			m.emitDropCollectionChangeEvent(name)
 		}
 		m.exitChangeStreamCommit(csExclusive)
 	}
