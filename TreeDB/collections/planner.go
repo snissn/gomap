@@ -319,6 +319,7 @@ type insertBatchPlan struct {
 	skipChangeStreamEmit       bool
 	changeStreamIDs            [][]byte
 	changeStreamDocs           [][]byte
+	changeStreamProjection     *trustedFloat32Projection
 }
 
 func (plan *insertBatchPlan) releaseScratch() {

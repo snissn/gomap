@@ -5946,7 +5946,8 @@ func (c *Collection) bufferNoIndexInsertBatch(
 	if !execOpts.skipChangeStreamEmit && len(documents) > 0 {
 		csCaptured, csExclusive := c.manager.enterChangeStreamCommit()
 		if csCaptured {
-			c.emitInsertBatchChangeEvents(resultIDs, ids, documents)
+			emitDocs := c.reconstructTrustedTypedProjectionDocs(resultIDs, ids, documents, execOpts.trustedFloat32Projection)
+			c.emitInsertBatchChangeEvents(resultIDs, ids, emitDocs)
 		}
 		c.manager.exitChangeStreamCommit(csExclusive)
 	}
@@ -6645,7 +6646,8 @@ func (c *Collection) bufferIndexedInsertPlanLocked(snap *backenddb.Snapshot, cat
 		if (err == nil || backenddb.CommitPublicationAccepted(err) || errors.Is(err, ErrCommitAmbiguous)) && !plan.skipChangeStreamEmit && len(plan.changeStreamDocs) > 0 {
 			csCaptured, csExclusive := c.manager.enterChangeStreamCommit()
 			if csCaptured {
-				c.emitInsertBatchChangeEvents(plan.resultIDs, plan.changeStreamIDs, plan.changeStreamDocs)
+				emitDocs := c.reconstructTrustedTypedProjectionDocs(plan.resultIDs, plan.changeStreamIDs, plan.changeStreamDocs, plan.changeStreamProjection)
+				c.emitInsertBatchChangeEvents(plan.resultIDs, plan.changeStreamIDs, emitDocs)
 			}
 			c.manager.exitChangeStreamCommit(csExclusive)
 		}
@@ -6795,7 +6797,8 @@ func (c *Collection) bufferIndexedInsertPlanLocked(snap *backenddb.Snapshot, cat
 	if !plan.skipChangeStreamEmit && len(plan.changeStreamDocs) > 0 {
 		csCaptured, csExclusive := c.manager.enterChangeStreamCommit()
 		if csCaptured {
-			c.emitInsertBatchChangeEvents(plan.resultIDs, plan.changeStreamIDs, plan.changeStreamDocs)
+			emitDocs := c.reconstructTrustedTypedProjectionDocs(plan.resultIDs, plan.changeStreamIDs, plan.changeStreamDocs, plan.changeStreamProjection)
+			c.emitInsertBatchChangeEvents(plan.resultIDs, plan.changeStreamIDs, emitDocs)
 		}
 		c.manager.exitChangeStreamCommit(csExclusive)
 	}
@@ -13415,6 +13418,7 @@ func (c *Collection) insertBatchOnceWithOptimisticPlanning(ids, documents [][]by
 	plan.skipChangeStreamEmit = execOpts.skipChangeStreamEmit
 	plan.changeStreamIDs = ids
 	plan.changeStreamDocs = documents
+	plan.changeStreamProjection = execOpts.trustedFloat32Projection
 	bufferFlushElapsed, err := c.bufferIndexedInsertPlanLocked(pin, currentCatalog, pinCommitSeq, pinSystemRoot, plan, nil, nil, nil, 0, nil, false, nil)
 	_ = pin.Close()
 	if err != nil {
@@ -13992,6 +13996,7 @@ func (c *Collection) insertBatchOnceWithLockState(
 		plan.skipChangeStreamEmit = execOpts.skipChangeStreamEmit
 		plan.changeStreamIDs = ids
 		plan.changeStreamDocs = documents
+		plan.changeStreamProjection = execOpts.trustedFloat32Projection
 		bufferFlushElapsed, err := c.bufferIndexedInsertPlanLocked(pin, currentCatalog, pinCommitSeq, pinSystemRoot, plan, columnDocuments, fullDocumentOverlay, preparedTextInserts, columnCommandBytes, bufferedCommandWALIntent, bufferedCommandWALIntent != nil && c.db != nil, releaseCommandWALRawStage)
 		_ = pin.Close()
 		if err != nil {
@@ -14214,7 +14219,8 @@ func (c *Collection) insertBatchOnceWithLockState(
 	plan.stats.Publish = time.Since(publishStart)
 	if !execOpts.skipChangeStreamEmit && len(documents) > 0 {
 		if (err == nil || backenddb.CommitPublicationAccepted(err) || errors.Is(err, ErrCommitAmbiguous)) && csCaptured {
-			c.emitInsertBatchChangeEvents(plan.resultIDs, ids, documents)
+			emitDocs := c.reconstructTrustedTypedProjectionDocs(plan.resultIDs, ids, documents, execOpts.trustedFloat32Projection)
+			c.emitInsertBatchChangeEvents(plan.resultIDs, ids, emitDocs)
 		}
 		c.manager.exitChangeStreamCommit(csExclusive)
 	}
@@ -15260,6 +15266,7 @@ func (c *Collection) insertBatchNoIndex(
 				if len(execOpts.rawCommandDocuments) == len(documents) {
 					emitDocs = execOpts.rawCommandDocuments
 				}
+				emitDocs = c.reconstructTrustedTypedProjectionDocs(resultIDs, ids, emitDocs, execOpts.trustedFloat32Projection)
 				c.emitInsertBatchChangeEvents(resultIDs, ids, emitDocs)
 			}
 			c.manager.exitChangeStreamCommit(csExclusive)
@@ -15319,6 +15326,7 @@ func (c *Collection) insertBatchNoIndex(
 			if len(execOpts.rawCommandDocuments) == len(documents) {
 				emitDocs = execOpts.rawCommandDocuments
 			}
+			emitDocs = c.reconstructTrustedTypedProjectionDocs(resultIDs, ids, emitDocs, execOpts.trustedFloat32Projection)
 			c.emitInsertBatchChangeEvents(resultIDs, ids, emitDocs)
 		}
 		c.manager.exitChangeStreamCommit(csExclusive)
@@ -21621,7 +21629,11 @@ func (c *Collection) buildUpdateBatchPlan(items []updateBatchItem, mode updateBa
 				changeStreamUpdatedDocs = make([][]byte, len(items))
 			}
 			changeStreamPriorDocs[i] = bytes.Clone(current.value)
-			changeStreamUpdatedDocs[i] = bytes.Clone(document)
+			if item.typedProjection != nil {
+				changeStreamUpdatedDocs[i] = bytes.Clone(c.reconstructTrustedTypedProjectionDoc(item.DocumentID, document, item.typedProjection))
+			} else {
+				changeStreamUpdatedDocs[i] = bytes.Clone(document)
+			}
 		}
 		changed = append(changed, prepared)
 		changedDocuments = append(changedDocuments, appendUpdateBatchPlanScratchDocument(scratch, document))

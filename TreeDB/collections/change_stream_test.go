@@ -3182,3 +3182,77 @@ func TestChangeStream_NativeTypedUpdateCapturesPreAndPostImages(t *testing.T) {
 		t.Fatalf("replay missing pre/post images: prior=%q updated=%q", string(rep.PriorDocument), string(rep.UpdatedDocument))
 	}
 }
+
+func TestChangeStream_LegacyTypedInsertBatchReconstructsDeclaredColumns(t *testing.T) {
+	db := openTypedMinimaDB(t, t.TempDir())
+	mgr := NewCollectionManager(db)
+	defer func() {
+		_ = mgr.Close()
+		_ = db.Close()
+	}()
+
+	if err := mgr.EnableChangeStreamHistory(64); err != nil {
+		t.Fatalf("EnableChangeStreamHistory: %v", err)
+	}
+
+	const colName = "legacy_typed_insert_events"
+	var meta CollectionMeta
+	if err := json.Unmarshal([]byte(`{
+		"name": "legacy_typed_insert_events",
+		"options": {
+			"primary_layout": "column_shredded",
+			"column_store": {
+				"enabled": true,
+				"retained_payload": "non-column",
+				"retained_payload_encoding": "json",
+				"columns": [
+					{"name": "tag", "path": "tag", "value_type": "string", "owner": "`+string(TypedStorageOwnerRowAsset)+`"}
+				]
+			}
+		}
+	}`), &meta); err != nil {
+		t.Fatalf("unmarshal meta: %v", err)
+	}
+	if _, err := mgr.CreateCollection(&meta); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection(colName)
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+	// Force the legacy non-native InsertTypedBatchWithStats path.
+	col.nativeJSON = nil
+
+	w, err := mgr.Watch(context.Background(), WatchOptions{Collection: colName})
+	if err != nil {
+		t.Fatalf("Watch: %v", err)
+	}
+	defer func() { _ = w.Close() }()
+
+	_, _, err = col.InsertTypedBatchWithStats(
+		[][]byte{[]byte("d1"), []byte("d2")},
+		[][]byte{[]byte(`{"id":"d1","n":1}`), []byte(`{"id":"d2","n":2}`)},
+		[]TypedColumnBatch{{Name: "tag", Strings: []string{"alpha", "beta"}}},
+	)
+	if err != nil {
+		t.Fatalf("InsertTypedBatchWithStats: %v", err)
+	}
+
+	ev1 := nextChangeEventWithTimeout(t, w, 2*time.Second)
+	ev2 := nextChangeEventWithTimeout(t, w, 2*time.Second)
+	assertTypedChangeEventMatchesGet(t, col, ev1, "alpha", 1)
+	assertTypedChangeEventMatchesGet(t, col, ev2, "beta", 2)
+
+	// Verify retained replay also includes the reconstructed declared column.
+	tok1 := ev1.Token
+	wReplay, err := mgr.Watch(context.Background(), WatchOptions{
+		Collection:  colName,
+		ResumeAfter: &tok1,
+	})
+	if err != nil {
+		t.Fatalf("Watch(ResumeAfter): %v", err)
+	}
+	defer func() { _ = wReplay.Close() }()
+	rep := nextChangeEventWithTimeout(t, wReplay, 2*time.Second)
+	assertTypedChangeEventMatchesGet(t, col, rep, "beta", 2)
+}
