@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"fmt"
 	"math"
+	"runtime"
+	"runtime/debug"
 	"slices"
 	"sync"
 	"testing"
@@ -835,6 +837,17 @@ func TestWave10SeenIDSetPool400kReuse(t *testing.T) {
 	wantDups := (totalUnique + 7) / 8
 
 	// Warm pass allocates and grows the table to 1M slots (~16 MiB) and >4 MiB slab.
+	// When not running under -race, pin GOMAXPROCS(1) and disable automatic GC so
+	// sync.Pool's per-P private slot is deterministic across the reuse check.
+	if !collectionsRaceEnabled {
+		prevProcs := runtime.GOMAXPROCS(1)
+		prevGC := debug.SetGCPercent(-1)
+		defer func() {
+			debug.SetGCPercent(prevGC)
+			runtime.GOMAXPROCS(prevProcs)
+		}()
+	}
+
 	tbl1, uniq1, dup1 := runPass()
 	if uniq1 != totalUnique || dup1 != wantDups {
 		t.Fatalf("pass 1 counts: unique=%d (want %d) dup=%d (want %d)", uniq1, totalUnique, dup1, wantDups)
@@ -857,7 +870,7 @@ func TestWave10SeenIDSetPool400kReuse(t *testing.T) {
 	if !collectionsRaceEnabled {
 		// Under -race, sync.Pool.Put intentionally drops ~25% of entries and
 		// AllocsPerRun is not stable; assert strict reuse and 0 allocs/op when
-		// running without the race detector.
+		// running without the race detector (with GOMAXPROCS(1) and GC paused).
 		if tbl2 != tbl1 {
 			t.Fatalf("expected pooled seenIDTable reuse (%p != %p)", tbl2, tbl1)
 		}
