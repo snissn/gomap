@@ -25014,6 +25014,11 @@ type IndexRangeOptions struct {
 	Upper IndexRangeBound
 	Limit int
 	Desc  bool
+	// BorrowIDs, when true, allows ScanIndexRange to pass a borrowed ID slice
+	// directly to the callback without per-ID cloning. The slice is only valid
+	// for the duration of that callback invocation and must not be retained or
+	// mutated by the caller.
+	BorrowIDs bool
 }
 
 // CompoundIndexRangeOptions describes a direct BSON v2 index scan. Prefix
@@ -26070,7 +26075,7 @@ func (c *Collection) scanIndexRange(indexName string, opts IndexRangeOptions, fn
 				}
 				exactPrefixLen := len(exactPrefix)
 				emitted := 0
-				var seen map[string]struct{}
+				var seen seenIDSet
 				return view.VisitKeysAtRoot(secIdx.rootID, start, end, false, func(key []byte, _ bool) (bool, error) {
 					var rawID []byte
 					var idErr error
@@ -26082,24 +26087,18 @@ func (c *Collection) scanIndexRange(indexName string, opts IndexRangeOptions, fn
 					if idErr != nil {
 						return false, idErr
 					}
-					if secIdx.dedupeDocIDs {
-						if seen == nil {
-							if opts.Limit > 0 {
-								seen = make(map[string]struct{}, opts.Limit)
-							} else {
-								seen = make(map[string]struct{})
-							}
-						}
-						if _, dup := seen[string(rawID)]; dup {
-							return true, nil
-						}
-						seen[string(rawID)] = struct{}{}
+					if secIdx.dedupeDocIDs && !seen.add(rawID, opts.Limit) {
+						return true, nil
 					}
 					if opts.Limit > 0 && emitted >= opts.Limit {
 						truncated = true
 						return false, nil
 					}
-					cont, cbErr := fn(bytes.Clone(rawID))
+					emitID := rawID
+					if !opts.BorrowIDs {
+						emitID = bytes.Clone(rawID)
+					}
+					cont, cbErr := fn(emitID)
 					if cbErr != nil || !cont {
 						return false, cbErr
 					}
@@ -26122,10 +26121,49 @@ func (c *Collection) scanIndexRange(indexName string, opts IndexRangeOptions, fn
 			domainLocked = false
 		}
 	}
-	return c.scanIndexRangeWithCloneMode(indexName, opts, true, fn)
+	return c.scanIndexRangeWithCloneMode(indexName, opts, !opts.BorrowIDs, fn)
+}
+
+type seenIDSet struct {
+	seen map[string]struct{}
+	slab []byte
+	off  int
+}
+
+func (s *seenIDSet) add(raw []byte, limitHint int) bool {
+	if s.seen == nil {
+		if limitHint > 0 {
+			s.seen = make(map[string]struct{}, limitHint)
+		} else {
+			s.seen = make(map[string]struct{})
+		}
+	}
+	if _, dup := s.seen[string(raw)]; dup {
+		return false
+	}
+	var key string
+	if n := len(raw); n > 0 {
+		if s.off+n > len(s.slab) {
+			chunkSize := indexResultChunkMax
+			if n > chunkSize {
+				chunkSize = n
+			}
+			s.slab = make([]byte, chunkSize)
+			s.off = 0
+		}
+		start := s.off
+		copy(s.slab[start:start+n], raw)
+		s.off += n
+		key = unsafe.String(&s.slab[start], n)
+	}
+	s.seen[key] = struct{}{}
+	return true
 }
 
 func (c *Collection) scanIndexRangeWithCloneMode(indexName string, opts IndexRangeOptions, cloneIDs bool, fn func(id []byte) (bool, error)) (bool, bool, error) {
+	if opts.BorrowIDs {
+		cloneIDs = false
+	}
 	if c != nil && c.nativeJSON != nil {
 		return c.scanNativeIndexRange(indexName, opts, false, !cloneIDs, func(id, _ []byte) (bool, error) {
 			return fn(id)
@@ -26698,7 +26736,7 @@ func scanMergedCollectionIndexIDsWithOptionsAndDirectionWorkCap(bufferedIt, pers
 		}
 		return false, collectionIndexIteratorError(persistedIt)
 	}
-	var seen map[string]struct{}
+	var seen seenIDSet
 	var nativeSeen *localIDIndex
 	if opts.DedupeDocumentID {
 		if opts.admitTemporary != nil {
@@ -26707,10 +26745,6 @@ func scanMergedCollectionIndexIDsWithOptionsAndDirectionWorkCap(bufferedIt, pers
 			if err != nil {
 				return false, err
 			}
-		} else if maxResults > 0 {
-			seen = make(map[string]struct{}, maxResults)
-		} else {
-			seen = make(map[string]struct{})
 		}
 	}
 	emitted := 0
@@ -26727,12 +26761,8 @@ func scanMergedCollectionIndexIDsWithOptionsAndDirectionWorkCap(bufferedIt, pers
 				if err := nativeSeen.setCopy(id, 0); err != nil {
 					return false, false, err
 				}
-			} else {
-				idKey := string(id)
-				if _, ok := seen[idKey]; ok {
-					return true, false, nil
-				}
-				seen[idKey] = struct{}{}
+			} else if !seen.add(id, maxResults) {
+				return true, false, nil
 			}
 		}
 		if maxResults > 0 && emitted >= maxResults {

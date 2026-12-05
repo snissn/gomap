@@ -1770,6 +1770,8 @@ func executeTextV2ORBlockMaxSearchAtSnapshot(
 	cache := textV2SearchBlockCache{allowed: allowSet}
 	top := textV2SearchTopK{limit: opts.TopK, candidates: make([]textV2SearchTopCandidate, 0, opts.TopK)}
 	activeScratch := make([]*textV2ANDBlockMaxTermState, 0, len(states))
+	var consecutiveFailedTightens int
+	var tightenSkipRemaining int
 	scanStart := time.Now()
 	for {
 		if err := normalizeTextV2ANDBlockMaxStates(ctx, states, fieldCount); err != nil {
@@ -1791,7 +1793,7 @@ func executeTextV2ORBlockMaxSearchAtSnapshot(
 		textV2ORBlockMaxSortStates(active)
 
 		if threshold, ok := top.threshold(); ok {
-			truncated, progressed, err := skipTextV2ORBlockMaxLowUpperWindow(snap, catalog, ctx, &cache, allowSet, active, fieldCount, maxPostingsScanned, threshold, &top, &response.Stats)
+			truncated, progressed, err := skipTextV2ORBlockMaxLowUpperWindow(snap, catalog, ctx, &cache, allowSet, active, fieldCount, maxPostingsScanned, threshold, &top, &consecutiveFailedTightens, &tightenSkipRemaining, &response.Stats)
 			if err != nil {
 				return textSearchFailClosed(response, textSearchFailClosedStorageCorrupt, err)
 			}
@@ -1996,7 +1998,7 @@ func skipTextV2ORBlockMaxDisallowedBlocks(ctx *textV2SearchContext, states []*te
 	return nil
 }
 
-func skipTextV2ORBlockMaxLowUpperWindow(snap *backenddb.Snapshot, catalog *collectionCatalog, ctx *textV2SearchContext, cache *textV2SearchBlockCache, allowSet *textV2SearchOrdinalAllowSet, states []*textV2ANDBlockMaxTermState, fieldCount, maxPostingsScanned int, threshold float64, top *textV2SearchTopK, stats *TextSearchStats) (bool, bool, error) {
+func skipTextV2ORBlockMaxLowUpperWindow(snap *backenddb.Snapshot, catalog *collectionCatalog, ctx *textV2SearchContext, cache *textV2SearchBlockCache, allowSet *textV2SearchOrdinalAllowSet, states []*textV2ANDBlockMaxTermState, fieldCount, maxPostingsScanned int, threshold float64, top *textV2SearchTopK, consecutiveFailedTightens, tightenSkipRemaining *int, stats *TextSearchStats) (bool, bool, error) {
 	if len(states) == 0 {
 		return false, false, nil
 	}
@@ -2031,17 +2033,32 @@ func skipTextV2ORBlockMaxLowUpperWindow(snap *backenddb.Snapshot, catalog *colle
 	}
 	canSkip := upperSum < threshold
 	if !canSkip {
-		tightUpperSum := 0.0
-		for _, state := range overlapping {
-			if err := tightenTextV2BlockMaxStateUpperBound(snap, catalog, ctx, cache, allowSet, state, stats); err != nil {
+		if tightenSkipRemaining != nil && *tightenSkipRemaining > 0 {
+			*tightenSkipRemaining--
+		} else {
+			tightUpperSum := 0.0
+			for _, state := range overlapping {
+				if err := tightenTextV2BlockMaxStateUpperBound(snap, catalog, ctx, cache, allowSet, state, stats); err != nil {
+					return false, false, err
+				}
+				tightUpperSum += state.upperBound
+			}
+			var err error
+			canSkip, err = textV2SearchTightUpperBoundSkipsRange(snap, catalog, ctx, cache, allowSet, tightUpperSum, windowFirst, windowLast, top)
+			if err != nil {
 				return false, false, err
 			}
-			tightUpperSum += state.upperBound
-		}
-		var err error
-		canSkip, err = textV2SearchTightUpperBoundSkipsRange(snap, catalog, ctx, cache, allowSet, tightUpperSum, windowFirst, windowLast, top)
-		if err != nil {
-			return false, false, err
+			if consecutiveFailedTightens != nil && tightenSkipRemaining != nil {
+				if canSkip {
+					*consecutiveFailedTightens = 0
+				} else {
+					*consecutiveFailedTightens++
+					if *consecutiveFailedTightens >= 2 {
+						*tightenSkipRemaining = 8
+						*consecutiveFailedTightens = 0
+					}
+				}
+			}
 		}
 	}
 	if !canSkip {
@@ -2427,7 +2444,23 @@ func scanTextV2SearchPostingBlocksTermWithCandidateFilter(
 		return false, errMalformedTextStorage("text-v2 term %q document frequency %d has no posting blocks", term, termStats.DocumentFrequency)
 	}
 	prefix := encodeTextV2PostingBlockTermPrefix(term)
-	it, err := collectionIteratorAtCatalogRoot(snap, catalog, ctx.postingBlocksRootName, prefix, textSearchPrefixEnd(prefix), true)
+	endKey := textSearchPrefixEnd(prefix)
+	var hasCandidateBounds bool
+	var candidateMin, candidateMax uint64
+	var upperBounded bool
+	if candidateFilter != nil && len(candidateFilter.sorted) > 0 {
+		hasCandidateBounds = true
+		candidateMin = candidateFilter.sorted[0]
+		candidateMax = candidateFilter.sorted[len(candidateFilter.sorted)-1]
+		if candidateMax < math.MaxUint64 {
+			candidateEnd := encodeTextV2PostingBlockKey(term, candidateMax+1, 0)
+			if endKey == nil || bytes.Compare(candidateEnd, endKey) < 0 {
+				endKey = candidateEnd
+				upperBounded = true
+			}
+		}
+	}
+	it, err := collectionIteratorAtCatalogRoot(snap, catalog, ctx.postingBlocksRootName, prefix, endKey, true)
 	if err != nil {
 		return false, err
 	}
@@ -2438,13 +2471,6 @@ func scanTextV2SearchPostingBlocksTermWithCandidateFilter(
 	var scratch []uint32
 	var scannerStorage textV2PostingBlockEntryScanner
 	var blocksSeen uint64
-	var hasCandidateBounds bool
-	var candidateMin, candidateMax uint64
-	if candidateFilter != nil && len(candidateFilter.sorted) > 0 {
-		hasCandidateBounds = true
-		candidateMin = candidateFilter.sorted[0]
-		candidateMax = candidateFilter.sorted[len(candidateFilter.sorted)-1]
-	}
 	fieldCount := len(ctx.fieldNames)
 	for it.Valid() {
 		keyBytes := it.UnsafeKey()
@@ -2459,7 +2485,17 @@ func scanTextV2SearchPostingBlocksTermWithCandidateFilter(
 		if err != nil {
 			return false, err
 		}
-		scanner, err := initTextV2PostingBlockEntryScanner(&scannerStorage, it.UnsafeValue(), scratch)
+		valBytes := it.UnsafeValue()
+		if candidateFilter != nil && hasCandidateBounds {
+			hdrBlockStart, hdrBlockID, firstOrd, lastOrd, hdrFieldCount, checksumProtected, peekErr := peekTextV2PostingBlockHeader(valBytes)
+			if peekErr == nil && checksumProtected && hdrBlockStart == keyBlockStart && hdrBlockID == keyBlockID && hdrFieldCount == fieldCount && !candidateFilter.intersects(firstOrd, lastOrd) {
+				blocksSeen++
+				stats.TextPostingBlocksSkipped++
+				it.Next()
+				continue
+			}
+		}
+		scanner, err := initTextV2PostingBlockEntryScanner(&scannerStorage, valBytes, scratch)
 		if err != nil {
 			return false, err
 		}
@@ -2536,7 +2572,7 @@ func scanTextV2SearchPostingBlocksTermWithCandidateFilter(
 	if err := it.Error(); err != nil {
 		return false, err
 	}
-	if blocksSeen != termStats.PostingBlockCount {
+	if (!upperBounded && blocksSeen != termStats.PostingBlockCount) || (upperBounded && blocksSeen > termStats.PostingBlockCount) {
 		return false, errMalformedTextStorage("text-v2 term %q posting block count %d does not match scanned blocks %d", term, termStats.PostingBlockCount, blocksSeen)
 	}
 	return false, nil

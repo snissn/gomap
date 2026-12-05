@@ -403,22 +403,36 @@ func appendSingleTextV2IndexMutationDeltas(
 		}
 
 		var nextDoc textV2DocIDValue
+		var monotoneAppend bool
+		var monotoneAddedState textDocumentStateValue
 		switch {
 		case mutation.deleteOld && mutation.setNew:
-			nextDoc = textV2DocIDValue{Ordinal: current.Ordinal, Generation: current.Generation + 1}
-			if nextDoc.Generation == 0 {
-				return errMalformedTextStorage("text-v2 generation overflow for document %q", string(mutation.documentID))
+			if !def.StorePositions {
+				if addedState, fieldLengthDeltas, ok := textV2MonotoneAppendTerms(oldState, newState); ok {
+					monotoneAppend = true
+					monotoneAddedState = addedState
+					nextDoc = textV2DocIDValue{Ordinal: current.Ordinal, Generation: current.Generation}
+					if err := statsDelta.addMonotoneAppend(oldState, newState, addedState, fieldLengthDeltas); err != nil {
+						return err
+					}
+				}
 			}
-			oldUniqueTerms, err := statsDelta.addState(oldState, -1)
-			if err != nil {
-				return err
-			}
-			if oldUniqueTerms > ^uint64(0)-addedStalePostings {
-				return errMalformedTextStorage("text-v2 stale postings overflow")
-			}
-			addedStalePostings += oldUniqueTerms
-			if _, err := statsDelta.addState(newState, 1); err != nil {
-				return err
+			if !monotoneAppend {
+				nextDoc = textV2DocIDValue{Ordinal: current.Ordinal, Generation: current.Generation + 1}
+				if nextDoc.Generation == 0 {
+					return errMalformedTextStorage("text-v2 generation overflow for document %q", string(mutation.documentID))
+				}
+				oldUniqueTerms, err := statsDelta.addState(oldState, -1)
+				if err != nil {
+					return err
+				}
+				if oldUniqueTerms > ^uint64(0)-addedStalePostings {
+					return errMalformedTextStorage("text-v2 stale postings overflow")
+				}
+				addedStalePostings += oldUniqueTerms
+				if _, err := statsDelta.addState(newState, 1); err != nil {
+					return err
+				}
 			}
 		case mutation.deleteOld:
 			nextDoc = textV2DocIDValue{Ordinal: current.Ordinal, Generation: current.Generation + 1, Flags: textV2DocFlagTombstone}
@@ -458,9 +472,11 @@ func appendSingleTextV2IndexMutationDeltas(
 			continue
 		}
 
-		docIDTable.SetSteal(encodeTextV2DocIDKey(mutation.documentID), encodeTextV2DocIDValue(nextDoc))
-		if err := upsertTextV2DocMapMutation(snap, catalog, docMapRootName, docMapBlocks, nextDoc, mutation.documentID, docCache); err != nil {
-			return err
+		if !monotoneAppend {
+			docIDTable.SetSteal(encodeTextV2DocIDKey(mutation.documentID), encodeTextV2DocIDValue(nextDoc))
+			if err := upsertTextV2DocMapMutation(snap, catalog, docMapRootName, docMapBlocks, nextDoc, mutation.documentID, docCache); err != nil {
+				return err
+			}
 		}
 		lengths := textV2FieldLengthsFromState(def, newState)
 		if nextDoc.tombstoned() {
@@ -469,13 +485,19 @@ func appendSingleTextV2IndexMutationDeltas(
 		if err := upsertTextV2NormMutation(snap, catalog, normRootName, normBlocks, nextDoc, lengths, normCache); err != nil {
 			return err
 		}
-		if mutation.deleteOld {
+		if mutation.deleteOld && !monotoneAppend {
 			if _, err := deleteTextV2PositionEntriesForDocumentAdmitted(positionsTable, def, current.Ordinal, oldState, opts.textMaterializationAdmit); err != nil {
 				return err
 			}
 		}
 		if mutation.setNew {
-			if mutation.preparedNew != nil || opts.textMaterializationAdmit != nil {
+			if monotoneAppend {
+				if len(monotoneAddedState.Fields) > 0 {
+					if err := postingBuilder.addDocumentState(def, nextDoc.Ordinal, nextDoc.Generation, monotoneAddedState); err != nil {
+						return err
+					}
+				}
+			} else if mutation.preparedNew != nil || opts.textMaterializationAdmit != nil {
 				if err := postingBuilder.addDocumentState(def, nextDoc.Ordinal, nextDoc.Generation, newState); err != nil {
 					return err
 				}
@@ -1089,6 +1111,134 @@ func (d *textStatsDelta) addState(state textDocumentStateValue, sign int64) (uin
 	}
 	d.Documents += sign
 	return uniqueTerms, nil
+}
+
+func textV2MonotoneAppendTerms(oldState, newState textDocumentStateValue) (addedState textDocumentStateValue, fieldLengthDeltas []uint64, ok bool) {
+	oldFieldsByName := make(map[string]textDocumentFieldState, len(oldState.Fields))
+	oldTermPresent := make(map[string]struct{})
+	for _, field := range oldState.Fields {
+		if _, dup := oldFieldsByName[field.Field]; dup {
+			return textDocumentStateValue{}, nil, false
+		}
+		oldFieldsByName[field.Field] = field
+		for _, term := range field.Terms {
+			if term.Frequency > 0 {
+				oldTermPresent[term.Term] = struct{}{}
+			}
+		}
+	}
+
+	newFieldsByName := make(map[string]struct{}, len(newState.Fields))
+	for _, field := range newState.Fields {
+		if _, dup := newFieldsByName[field.Field]; dup {
+			return textDocumentStateValue{}, nil, false
+		}
+		newFieldsByName[field.Field] = struct{}{}
+	}
+	for name := range oldFieldsByName {
+		if _, exists := newFieldsByName[name]; !exists {
+			return textDocumentStateValue{}, nil, false
+		}
+	}
+
+	fieldLengthDeltas = make([]uint64, len(newState.Fields))
+	var addedFields []textDocumentFieldState
+	for i, newField := range newState.Fields {
+		oldField, hadOldField := oldFieldsByName[newField.Field]
+		if hadOldField {
+			if newField.Length < oldField.Length {
+				return textDocumentStateValue{}, nil, false
+			}
+			fieldLengthDeltas[i] = uint64(newField.Length - oldField.Length)
+		} else {
+			fieldLengthDeltas[i] = uint64(newField.Length)
+		}
+
+		var oldFieldTerms map[string]uint32
+		var oldNonZeroCount int
+		if hadOldField && len(oldField.Terms) > 0 {
+			oldFieldTerms = make(map[string]uint32, len(oldField.Terms))
+			for _, term := range oldField.Terms {
+				if term.Frequency == 0 {
+					continue
+				}
+				oldFieldTerms[term.Term] += term.Frequency
+			}
+			oldNonZeroCount = len(oldFieldTerms)
+		}
+
+		matchedOld := 0
+		var addedTerms []textDocumentTermState
+		for _, term := range newField.Terms {
+			if term.Frequency == 0 {
+				continue
+			}
+			if oldFreq, inOldField := oldFieldTerms[term.Term]; inOldField {
+				if term.Frequency != oldFreq {
+					return textDocumentStateValue{}, nil, false
+				}
+				matchedOld++
+				continue
+			}
+			if _, inAnyOldField := oldTermPresent[term.Term]; inAnyOldField {
+				return textDocumentStateValue{}, nil, false
+			}
+			addedTerms = append(addedTerms, term)
+		}
+		if matchedOld != oldNonZeroCount {
+			return textDocumentStateValue{}, nil, false
+		}
+		if len(addedTerms) > 0 {
+			addedFields = append(addedFields, textDocumentFieldState{
+				Field:  newField.Field,
+				Length: newField.Length,
+				Terms:  addedTerms,
+			})
+		}
+	}
+	return textDocumentStateValue{Fields: addedFields}, fieldLengthDeltas, true
+}
+
+func (d *textStatsDelta) addMonotoneAppend(oldState, newState, addedState textDocumentStateValue, fieldLengthDeltas []uint64) error {
+	oldFieldPresent := make(map[string]struct{}, len(oldState.Fields))
+	for _, field := range oldState.Fields {
+		oldFieldPresent[field.Field] = struct{}{}
+	}
+	for i, field := range newState.Fields {
+		_, hadField := oldFieldPresent[field.Field]
+		lengthDelta := fieldLengthDeltas[i]
+		if hadField && lengthDelta == 0 {
+			continue
+		}
+		value := d.Fields.get(field.Field)
+		if !hadField {
+			value.DocumentCount++
+		}
+		value.TotalTokenCount += signedTextDeltaUint64(lengthDelta, 1)
+		if err := d.Fields.set(field.Field, value); err != nil {
+			return err
+		}
+	}
+	if len(addedState.Fields) == 0 {
+		return nil
+	}
+	seen := textValues[uint64]{admit: d.Terms.admit}
+	for _, field := range addedState.Fields {
+		for _, term := range field.Terms {
+			if err := seen.set(term.Term, seen.get(term.Term)+uint64(term.Frequency)); err != nil {
+				return err
+			}
+		}
+	}
+	for term, frequency := range seen.all {
+		value := d.Terms.get(term)
+		value.DocumentFrequency++
+		value.TotalTermFrequency += signedTextDeltaUint64(frequency, 1)
+		if err := d.Terms.set(term, value); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 func (d *textStatsDelta) addPostingBlocks(counts textValues[uint64]) error {
 	for term, count := range counts.all {
