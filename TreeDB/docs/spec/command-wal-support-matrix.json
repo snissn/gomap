@@ -56,6 +56,7 @@
     {"surface":"mongo_gateway","entry_point":"delete","command":"CollectionDeleteBatchByID","status":"WAL-supported","first_pr":"PR4","tests":["TestMongoCompatibilityMatrix"]},
     {"surface":"mongo_gateway","entry_point":"drop","command":"CatalogDropCollection","status":"WAL-supported","first_pr":"#6082","tests":["TestDropAndDropDatabaseCommands","TestDropCollectionCommandWALRecoveryWithoutCheckpoint"]},
     {"surface":"mongo_gateway","entry_point":"dropDatabase","command":"CatalogDropCollection","status":"WAL-supported","first_pr":"#6082","tests":["TestDropAndDropDatabaseCommands","TestDropCollectionCommandWALRecoveryWithoutCheckpoint"]},
+    {"surface":"mongo_gateway","entry_point":"renameCollection","command":"CatalogRenameCollection","status":"WAL-supported","first_pr":"#6334","tests":["TestRenameCollectionCommand","TestRenameCollectionDurabilityModesAndWALReplay"]},
     {"surface":"mongo_gateway","entry_point":"dropUser","command":"RawKVBatch (fail-closed multi-record)","status":"WAL-supported","first_pr":"#4059","tests":["TestAuthorizationUserManagementAdmissionPrecedesDurableMutation"]},
     {"surface":"mongo_gateway","entry_point":"listCommands","command":"none","status":"read-only","first_pr":"#6082","tests":["TestListCommandsAndSessionCommands"]},
     {"surface":"mongo_gateway","entry_point":"listDatabases","command":"metadata read","status":"WAL-supported","first_pr":"PR2111","tests":["TestMongoCompatibilityMatrix"]},
