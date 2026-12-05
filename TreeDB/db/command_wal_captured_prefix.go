@@ -291,54 +291,65 @@ func (target *CommandWALCapturedPrefix) Sync() (CommandWALBarrierResult, error) 
 			if err == nil {
 				target.journalPool.MarkCapturedPrefixSynced(target.poolCaptures, target.poolFrontier)
 				if target.poolNeedsDurableBarrier && target.poolFrontier != 0 {
-					var (
-						barrierLSN uint64
-						barrierCap *commitlog.CapturedSync
-						barrierErr error
-						depErr     error
-					)
-					// Hold db.commandWALRawPublishMu only across the short
-					// in-memory barrier append + CaptureSync pin so the
-					// deferred barrier cannot split a concurrent writer's
-					// contiguous LSN group, and release it immediately before
-					// running lane 0's fdatasync.
-					func() {
-						db.commandWALRawPublishMu.Lock()
-						defer db.commandWALRawPublishMu.Unlock()
-						barrierLSN, barrierCap, barrierErr = target.journalPool.CaptureContiguousDurableBarrier(
-							capturedLSN,
-							func(depTarget uint64) error {
-								depErr = db.syncCommandWALDependenciesThrough(depTarget, nil)
-								return depErr
-							},
+					// Pre-sync any dirty sibling lanes up to the current
+					// frontier before acquiring commandWALRawPublishMu so
+					// CaptureContiguousDurableBarrier finds zero dirty lanes
+					// in the common case and avoids fdatasync under the lock.
+					if preSyncErr := target.journalPool.SyncDirtyLanesThroughCurrent(); preSyncErr != nil {
+						err = preSyncErr
+					} else {
+						var (
+							barrierLSN uint64
+							barrierCap *commitlog.CapturedSync
+							barrierErr error
+							depErr     error
 						)
-						if barrierErr == nil && barrierLSN == 0 && barrierCap == nil {
-							if depErr = db.syncCommandWALDependenciesThrough(capturedLSN, nil); depErr != nil {
-								barrierErr = depErr
+						// Hold db.commandWALRawPublishMu only across the short
+						// in-memory barrier append + CaptureSync pin so the
+						// deferred barrier cannot split a concurrent writer's
+						// contiguous LSN group, and release it immediately before
+						// running lane 0's fdatasync.
+						func() {
+							db.commandWALRawPublishMu.Lock()
+							defer db.commandWALRawPublishMu.Unlock()
+							barrierLSN, barrierCap, barrierErr = target.journalPool.CaptureContiguousDurableBarrier(
+								capturedLSN,
+								func(depTarget uint64) error {
+									depErr = db.syncCommandWALDependenciesThrough(depTarget, nil)
+									return depErr
+								},
+							)
+							if barrierLSN != 0 {
+								db.registerCommandWALPoolBarrierLSN(barrierLSN)
 							}
-						}
-					}()
-					if barrierCap != nil {
-						syncErr := func() error {
-							defer barrierCap.Release()
-							return barrierCap.Sync()
+							if barrierErr == nil && barrierLSN == 0 && barrierCap == nil {
+								if depErr = db.syncCommandWALDependenciesThrough(capturedLSN, nil); depErr != nil {
+									barrierErr = depErr
+								}
+							}
 						}()
-						barrierErr = target.journalPool.CompleteContiguousDurableBarrier(barrierLSN, syncErr)
-					}
-					if barrierLSN != 0 {
-						target.result.LSN = barrierLSN
-					}
-					if barrierErr != nil {
-						if barrierLSN == 0 && depErr != nil && errors.Is(barrierErr, depErr) && db.commandWALPoisonedError() == nil {
-							preBarrierDepErr = true
+						if barrierCap != nil {
+							syncErr := func() error {
+								defer barrierCap.Release()
+								return barrierCap.Sync()
+							}()
+							barrierErr = target.journalPool.CompleteContiguousDurableBarrier(barrierLSN, syncErr)
 						}
-						err = barrierErr
-					} else if barrierLSN != 0 {
-						if barrierLSN == capturedLSN+1 {
-							commandWALStoreMax(&db.commandWALDurableMarkerLSN, barrierLSN)
-							capturedLSN = barrierLSN
-						} else {
-							commandWALStoreMax(&db.commandWALDurableMarkerLSN, capturedLSN)
+						if barrierLSN != 0 {
+							target.result.LSN = barrierLSN
+						}
+						if barrierErr != nil {
+							if barrierLSN == 0 && depErr != nil && errors.Is(barrierErr, depErr) && db.commandWALPoisonedError() == nil {
+								preBarrierDepErr = true
+							}
+							err = barrierErr
+						} else if barrierLSN != 0 {
+							if barrierLSN == capturedLSN+1 {
+								commandWALStoreMax(&db.commandWALDurableMarkerLSN, barrierLSN)
+								capturedLSN = barrierLSN
+							} else {
+								commandWALStoreMax(&db.commandWALDurableMarkerLSN, capturedLSN)
+							}
 						}
 					}
 				}

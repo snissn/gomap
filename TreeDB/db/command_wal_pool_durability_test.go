@@ -1170,3 +1170,73 @@ func TestDBMultiLaneCommandWAL_RequireNoImplicitBarrierUnderAcceptedPrefix(t *te
 		})
 	})
 }
+
+func TestCommandWALPoolBarrierRegisteredBeforeFsyncAllowsConcurrentRelaxedPublish(t *testing.T) {
+	dir := t.TempDir()
+	opts := Options{
+		Dir:                    dir,
+		Durability:             DurabilityWALOnRelaxed,
+		CommandWAL:             true,
+		JournalLanes:           4,
+		DisableBackgroundPrune: true,
+	}
+	database, err := Open(opts)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = database.Close() }()
+
+	if err := database.Set([]byte("k1"), []byte("v1")); err != nil {
+		t.Fatalf("Set(k1): %v", err)
+	}
+
+	// Capture a barrier under commandWALRawPublishMu and register its LSN
+	// before releasing commandWALRawPublishMu, matching CommandWALCapturedPrefix.Sync.
+	var (
+		barrierLSN uint64
+		barrierCap *commitlog.CapturedSync
+		barrierErr error
+	)
+	func() {
+		database.commandWALRawPublishMu.Lock()
+		defer database.commandWALRawPublishMu.Unlock()
+		barrierLSN, barrierCap, barrierErr = database.commandJournalPool.CaptureContiguousDurableBarrier(1, nil)
+		if barrierLSN != 0 {
+			database.registerCommandWALPoolBarrierLSN(barrierLSN)
+		}
+	}()
+	if barrierErr != nil || barrierLSN == 0 || barrierCap == nil {
+		t.Fatalf("CaptureContiguousDurableBarrier=(%d, %v, %v), want non-zero barrier and capture", barrierLSN, barrierCap, barrierErr)
+	}
+	defer barrierCap.Release()
+
+	// While barrierCap.Sync() has NOT yet completed, a concurrent relaxed write
+	// appends barrierLSN+1 and publishes a root. Because barrierLSN was
+	// registered before releasing commandWALRawPublishMu, root publication must
+	// absorb barrierLSN without hitting ErrCommandWALAppliedLSNNonContig.
+	if err := database.Set([]byte("k2"), []byte("v2")); err != nil {
+		t.Fatalf("concurrent Set(k2) while barrier fsync pending: %v", err)
+	}
+	gotApplied := database.state.Load().AppliedCommandLSN
+	if gotApplied <= barrierLSN {
+		t.Fatalf("AppliedCommandLSN=%d after k2, want > barrierLSN(%d)", gotApplied, barrierLSN)
+	}
+
+	// Prune barriers through the published AppliedCommandLSN, then finish
+	// syncing and completing the barrier; CompleteContiguousDurableBarrier
+	// must not re-insert the already-pruned barrierLSN into
+	// commandWALPoolBarrierLSNs.
+	database.pruneCommandWALPoolBarriersThrough(gotApplied)
+	if err := barrierCap.Sync(); err != nil {
+		t.Fatalf("barrierCap.Sync: %v", err)
+	}
+	if err := database.commandJournalPool.CompleteContiguousDurableBarrier(barrierLSN, nil); err != nil {
+		t.Fatalf("CompleteContiguousDurableBarrier: %v", err)
+	}
+	database.commandWALPoolBarrierMu.Lock()
+	_, stillPresent := database.commandWALPoolBarrierLSNs[barrierLSN]
+	database.commandWALPoolBarrierMu.Unlock()
+	if stillPresent {
+		t.Fatalf("barrierLSN=%d re-inserted into commandWALPoolBarrierLSNs after already pruned by AppliedCommandLSN", barrierLSN)
+	}
+}

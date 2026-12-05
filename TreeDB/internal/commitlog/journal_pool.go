@@ -1350,10 +1350,12 @@ func (p *CommandJournalPool) sealContiguousDurableBarrier(targetLSN uint64) erro
 }
 
 // CaptureContiguousDurableBarrier quiesces multi-lane appends, syncs all
-// unsynced predecessor lanes, invokes beforeBarrier(depTarget) with the
-// requested targetLSN (clamped to the current appended horizon), appends a
-// coalesced CommandKindDurablePrefixBarrier frame on lane 0, and pins lane 0's
-// active segment via CaptureSync — releasing appendRW and barrierMu before any
+// unsynced predecessor lanes, invokes beforeBarrier(preBarrierTarget) with the
+// full pre-barrier appended frontier (barrierLSN-1) so every LSN certified by
+// the durable V2 barrier has its external dependencies synced before the
+// barrier frame is appended, appends a coalesced
+// CommandKindDurablePrefixBarrier frame on lane 0, and pins lane 0's active
+// segment via CaptureSync — releasing appendRW and barrierMu before any
 // fdatasync of the barrier frame.
 //
 // Callers that hold a higher-level publication lock (e.g.
@@ -1420,12 +1422,8 @@ func (p *CommandJournalPool) CaptureContiguousDurableBarrier(
 		}
 		p.frontierMu.Unlock()
 	}
-	depTarget := targetLSN
-	if depTarget > preBarrierTarget {
-		depTarget = preBarrierTarget
-	}
-	if beforeBarrier != nil && depTarget > 0 {
-		if err := beforeBarrier(depTarget); err != nil {
+	if beforeBarrier != nil && preBarrierTarget > 0 {
+		if err := beforeBarrier(preBarrierTarget); err != nil {
 			return 0, nil, err
 		}
 	}
@@ -1494,8 +1492,8 @@ func (p *CommandJournalPool) CompleteContiguousDurableBarrier(barrierLSN uint64,
 
 // SealContiguousDurableBarrierWithHook seals the contiguous durable frontier
 // through at least targetLSN with a coalesced CommandKindDurablePrefixBarrier
-// frame on lane 0. If beforeBarrier is non-nil, it is invoked with targetLSN
-// (clamped to the current appended horizon) after all predecessor lanes are
+// frame on lane 0. If beforeBarrier is non-nil, it is invoked with the full
+// pre-barrier appended frontier (barrierLSN-1) after all predecessor lanes are
 // synced on disk and before the barrier frame is appended. The physical fsync
 // of the barrier frame on lane 0 executes after releasing appendRW so
 // concurrent higher-LSN appends on other lanes are never blocked behind lane
@@ -1508,6 +1506,29 @@ func (p *CommandJournalPool) SealContiguousDurableBarrierWithHook(targetLSN uint
 	defer capSync.Release()
 	syncErr := capSync.Sync()
 	return barrierLSN, p.CompleteContiguousDurableBarrier(barrierLSN, syncErr)
+}
+
+// SyncDirtyLanesThroughCurrent syncs any currently unsynced relaxed LSNs (and
+// recovered closed segments) up to the pool's current appended frontier without
+// holding appendRW or emitting a durable barrier. Callers that will acquire a
+// higher-level publication lock around CaptureContiguousDurableBarrier can call
+// this beforehand so ensureContiguousDurableFrontier finds zero dirty lanes in
+// the common case and avoids fdatasync while holding the publication lock.
+func (p *CommandJournalPool) SyncDirtyLanesThroughCurrent() error {
+	if p == nil {
+		return errors.New("commitlog: command journal pool is closed")
+	}
+	if err := p.poisonedError(); err != nil {
+		return err
+	}
+	p.frontierMu.Lock()
+	target := p.maxAppendedLSN
+	durable := p.durableFrontier
+	p.frontierMu.Unlock()
+	if target == 0 || durable >= target {
+		return p.poisonedError()
+	}
+	return p.ensureContiguousDurableFrontier(target)
 }
 
 // ensureContiguousDurableFrontier advances durableFrontier to at least targetLSN
@@ -1920,6 +1941,11 @@ func (p *CommandJournalPool) CaptureSyncs() ([]*CapturedSync, uint64, error) {
 		}
 	}()
 	if len(p.lanes) == 1 {
+		p.appendRW.Lock()
+		defer p.appendRW.Unlock()
+		if err := p.poisonedError(); err != nil {
+			return nil, 0, err
+		}
 		capSync, err := p.lanes[0].CaptureSync(nil)
 		if err != nil {
 			p.markPoisoned(err)
@@ -1927,11 +1953,11 @@ func (p *CommandJournalPool) CaptureSyncs() ([]*CapturedSync, uint64, error) {
 		}
 		captures[0] = capSync
 		frontier := capSync.LSN
-		if frontier == 0 {
-			p.frontierMu.Lock()
+		p.frontierMu.Lock()
+		if p.maxAppendedLSN > frontier {
 			frontier = p.maxAppendedLSN
-			p.frontierMu.Unlock()
 		}
+		p.frontierMu.Unlock()
 		committed = true
 		return captures, frontier, nil
 	}

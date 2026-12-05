@@ -850,16 +850,28 @@ func (db *DB) observeCommandWALSegmentRotated(closedBytes int64) {
 	db.commandWALClosedBytes.Add(closedBytes)
 }
 
+func (db *DB) registerCommandWALPoolBarrierLSN(barrierLSN uint64) {
+	if db == nil || barrierLSN == 0 {
+		return
+	}
+	if st := db.state.Load(); st != nil && barrierLSN <= st.AppliedCommandLSN {
+		return
+	}
+	db.commandWALPoolBarrierMu.Lock()
+	if st := db.state.Load(); st == nil || barrierLSN > st.AppliedCommandLSN {
+		if db.commandWALPoolBarrierLSNs == nil {
+			db.commandWALPoolBarrierLSNs = make(map[uint64]struct{})
+		}
+		db.commandWALPoolBarrierLSNs[barrierLSN] = struct{}{}
+	}
+	db.commandWALPoolBarrierMu.Unlock()
+}
+
 func (db *DB) recordCommandWALPoolBarrierLSN(barrierLSN uint64) {
 	if db == nil || barrierLSN == 0 {
 		return
 	}
-	db.commandWALPoolBarrierMu.Lock()
-	if db.commandWALPoolBarrierLSNs == nil {
-		db.commandWALPoolBarrierLSNs = make(map[uint64]struct{})
-	}
-	db.commandWALPoolBarrierLSNs[barrierLSN] = struct{}{}
-	db.commandWALPoolBarrierMu.Unlock()
+	db.registerCommandWALPoolBarrierLSN(barrierLSN)
 	db.closeCommandWALDurablePrefixThrough(barrierLSN)
 }
 
