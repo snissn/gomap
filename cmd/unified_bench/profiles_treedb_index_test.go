@@ -703,8 +703,8 @@ func TestApplyProfile_FastAndWALOnFastEnableIndexOptimizations(t *testing.T) {
 	if got := *treedbVlogCompression; got != "block" {
 		t.Fatalf("expected wal_on_fast profile to set treedb-vlog-compression=block, got %q", got)
 	}
-	if got := *treedbVlogBlockCodec; got != "lz4" {
-		t.Fatalf("expected wal_on_fast profile to set treedb-vlog-block-codec=lz4, got %q", got)
+	if got := *treedbVlogBlockCodec; got != "zstd" {
+		t.Fatalf("expected wal_on_fast profile to set treedb-vlog-block-codec=zstd, got %q", got)
 	}
 	if got := *treedbVlogAutoPolicy; got != "balanced" {
 		t.Fatalf("expected wal_on_fast profile to set treedb-vlog-auto-policy=balanced, got %q", got)
