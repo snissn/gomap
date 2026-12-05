@@ -2,6 +2,7 @@ package collections
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"math"
 	"runtime"
@@ -1089,6 +1090,64 @@ func TestWave11TextV2ORBlockMaxLazyScannerAndPrecomputedIDFParity(t *testing.T) 
 			if math.Abs(bmResp.Results[i].Score-refResp.Results[i].Score) > 1e-12 {
 				t.Fatalf("op=%v rank=%d score=%.15g want %.15g", op, i, bmResp.Results[i].Score, refResp.Results[i].Score)
 			}
+		}
+	}
+
+	// Corrupt the last (skipped) posting block's CRC trailer and verify all
+	// Block-Max paths (single-term, AND, OR) still fail closed before pruning.
+	rootName := collectionTextV2PostingBlocksRootName("w11_or_parity", "idx")
+	prefix := encodeTextV2PostingBlockTermPrefix("termalpha")
+	snap := d.AcquireSnapshot()
+	if snap == nil {
+		t.Fatal("AcquireSnapshot returned nil")
+	}
+	catalog, err := col.catalogForSnapshot(snap)
+	if err != nil {
+		_ = snap.Close()
+		t.Fatalf("catalogForSnapshot: %v", err)
+	}
+	it, err := collectionIteratorAtCatalogRoot(snap, catalog, rootName, prefix, textSearchPrefixEnd(prefix), true)
+	if err != nil {
+		_ = snap.Close()
+		t.Fatalf("iterator: %v", err)
+	}
+	var lastKey, lastRaw []byte
+	for it.Valid() {
+		if !it.IsDeleted() && bytes.HasPrefix(it.UnsafeKey(), prefix) {
+			lastKey = append(lastKey[:0], it.UnsafeKey()...)
+			lastRaw = append(lastRaw[:0], it.UnsafeValue()...)
+		}
+		it.Next()
+	}
+	_ = it.Close()
+	_ = snap.Close()
+	if len(lastKey) == 0 || len(lastRaw) <= textV2PostingBlockChecksumBytes {
+		t.Fatalf("missing last posting block for termalpha: keyLen=%d rawLen=%d", len(lastKey), len(lastRaw))
+	}
+	lastRaw[len(lastRaw)-1] ^= 0x5a
+	corruptTextRootValue(t, d, "w11_or_parity", rootName, lastKey, lastRaw)
+
+	for _, tc := range []struct {
+		query string
+		op    TextSearchOperator
+	}{
+		{query: "termalpha", op: TextSearchOperatorOR},
+		{query: "termalpha termbeta", op: TextSearchOperatorOR},
+		{query: "termalpha termbeta", op: TextSearchOperatorAND},
+	} {
+		got, err := col.SearchText(TextSearchOptions{
+			IndexName:          "idx",
+			Query:              tc.query,
+			Operator:           tc.op,
+			TopK:               15,
+			CandidateLimit:     totalDocs * 2,
+			MaxPostingsScanned: totalDocs * 4,
+		})
+		if !errors.Is(err, ErrTextIndexUnavailable) || !errors.Is(err, ErrTextIndexStorageCorrupt) {
+			t.Fatalf("query=%q op=%v err=%v want unavailable/storage corrupt on corrupt skipped block", tc.query, tc.op, err)
+		}
+		if got.Stats.FailClosed != 1 || got.Stats.FailClosedReason != textSearchFailClosedStorageCorrupt {
+			t.Fatalf("query=%q op=%v stats=%+v want fail-closed storage corrupt", tc.query, tc.op, got.Stats)
 		}
 	}
 }

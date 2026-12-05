@@ -907,7 +907,7 @@ func executeTextV2BlockMaxSearchAtSnapshot(
 			return textSearchFailClosed(response, textSearchFailClosedStorageCorrupt, err)
 		}
 		valBytes := it.UnsafeValue()
-		block, checksumProtected, nextScratch, err := peekTextV2PostingBlockSummary(valBytes, scratch)
+		block, entryCur, checksumVerified, nextScratch, err := peekTextV2PostingBlockSummary(valBytes, scratch)
 		scratch = nextScratch
 		if err != nil {
 			return textSearchFailClosed(response, textSearchFailClosedStorageCorrupt, err)
@@ -918,10 +918,11 @@ func executeTextV2BlockMaxSearchAtSnapshot(
 		if len(block.Summary.MaxFieldTermFrequencies) != fieldCount {
 			return textSearchFailClosed(response, textSearchFailClosedStorageCorrupt, errMalformedTextStorage("text-v2 posting block field count %d want %d", len(block.Summary.MaxFieldTermFrequencies), fieldCount))
 		}
-		if !checksumProtected || !textV2PostingBlockKindSupportsBlockMax(block.Kind) || (hasLastBlock && block.Summary.FirstOrdinal <= lastBlockLast) {
+		if !checksumVerified || !textV2PostingBlockKindSupportsBlockMax(block.Kind) || (hasLastBlock && block.Summary.FirstOrdinal <= lastBlockLast) {
 			// These views borrow the abandoned iterator; end them before its
 			// workspace can be reinitialized by recursive exact fallback.
 			scannerStorage = textV2PostingBlockEntryScanner{}
+			entryCur = textCursor{}
 			valBytes = nil
 			keyBytes = nil
 			return fallbackToExactScan()
@@ -963,7 +964,7 @@ func executeTextV2BlockMaxSearchAtSnapshot(
 				continue
 			}
 		}
-		scanner, err := initTextV2PostingBlockEntryScanner(&scannerStorage, valBytes, scratch)
+		scanner, err := initTextV2PostingBlockEntryScannerFromSummary(&scannerStorage, block, entryCur, checksumVerified, scratch)
 		if err != nil {
 			return textSearchFailClosed(response, textSearchFailClosedStorageCorrupt, err)
 		}
@@ -1090,27 +1091,28 @@ func executeTextV2BlockMaxSearchAtSnapshot(
 }
 
 type textV2ANDBlockMaxTermState struct {
-	term              string
-	termStats         textV2TermStatsValue
-	idf               float64
-	prefix            []byte
-	it                iterator.UnsafeIterator
-	scratch           []uint32
-	block             textV2PostingBlockValue
-	rawBlock          []byte
-	checksumProtected bool
-	scanner           *textV2PostingBlockEntryScanner
-	scannerStorage    textV2PostingBlockEntryScanner
-	upperBound        float64
-	upperBoundTight   bool
-	entries           []textV2ANDBlockMaxPostingEntry
-	entryIdx          int
-	decoded           bool
-	exhausted         bool
-	requiresFallback  bool
-	blocksSeen        uint64
-	lastBlockLast     uint64
-	hasLastBlock      bool
+	term             string
+	termStats        textV2TermStatsValue
+	idf              float64
+	prefix           []byte
+	it               iterator.UnsafeIterator
+	scratch          []uint32
+	block            textV2PostingBlockValue
+	entryCur         textCursor
+	hasBlock         bool
+	checksumVerified bool
+	scanner          *textV2PostingBlockEntryScanner
+	scannerStorage   textV2PostingBlockEntryScanner
+	upperBound       float64
+	upperBoundTight  bool
+	entries          []textV2ANDBlockMaxPostingEntry
+	entryIdx         int
+	decoded          bool
+	exhausted        bool
+	requiresFallback bool
+	blocksSeen       uint64
+	lastBlockLast    uint64
+	hasLastBlock     bool
 }
 
 type textV2ANDBlockMaxPostingEntry struct {
@@ -1362,8 +1364,9 @@ func (s *textV2ANDBlockMaxTermState) loadNextBlock(ctx *textV2SearchContext, fie
 		return errMalformedTextStorage("text-v2 AND block-max term state is nil")
 	}
 	s.block = textV2PostingBlockValue{}
-	s.rawBlock = nil
-	s.checksumProtected = false
+	s.entryCur = textCursor{}
+	s.hasBlock = false
+	s.checksumVerified = false
 	s.scanner = nil
 	s.upperBound = 0
 	s.upperBoundTight = false
@@ -1383,8 +1386,7 @@ func (s *textV2ANDBlockMaxTermState) loadNextBlock(ctx *textV2SearchContext, fie
 		if err != nil {
 			return err
 		}
-		valBytes := s.it.UnsafeValue()
-		block, checksumProtected, nextScratch, err := peekTextV2PostingBlockSummary(valBytes, s.scratch)
+		block, entryCur, checksumVerified, nextScratch, err := peekTextV2PostingBlockSummary(s.it.UnsafeValue(), s.scratch)
 		s.scratch = nextScratch
 		if err != nil {
 			return err
@@ -1399,12 +1401,13 @@ func (s *textV2ANDBlockMaxTermState) loadNextBlock(ctx *textV2SearchContext, fie
 		if err != nil {
 			return err
 		}
-		if !textV2PostingBlockKindSupportsBlockMax(block.Kind) || !checksumProtected || (s.hasLastBlock && block.Summary.FirstOrdinal <= s.lastBlockLast) {
+		if !textV2PostingBlockKindSupportsBlockMax(block.Kind) || !checksumVerified || (s.hasLastBlock && block.Summary.FirstOrdinal <= s.lastBlockLast) {
 			s.requiresFallback = true
 		}
 		s.block = block
-		s.rawBlock = valBytes
-		s.checksumProtected = checksumProtected
+		s.entryCur = entryCur
+		s.hasBlock = true
+		s.checksumVerified = checksumVerified
 		s.upperBound = upperBound
 		s.blocksSeen++
 		s.lastBlockLast = block.Summary.LastOrdinal
@@ -1444,7 +1447,7 @@ func (s *textV2ANDBlockMaxTermState) currentLast() uint64 {
 }
 
 func (s *textV2ANDBlockMaxTermState) ensureDecoded(ctx *textV2SearchContext, fieldCount, maxPostingsScanned int, allowSet *textV2SearchOrdinalAllowSet, stats *TextSearchStats) (bool, error) {
-	if s == nil || s.exhausted || (s.scanner == nil && len(s.rawBlock) == 0) {
+	if s == nil || s.exhausted || (s.scanner == nil && !s.hasBlock) {
 		return false, errMalformedTextStorage("text-v2 AND block-max missing current block")
 	}
 	if s.decoded {
@@ -1463,12 +1466,11 @@ func (s *textV2ANDBlockMaxTermState) ensureDecoded(ctx *textV2SearchContext, fie
 		}
 	}
 	if s.scanner == nil {
-		scanner, err := initTextV2PostingBlockEntryScanner(&s.scannerStorage, s.rawBlock, s.scratch)
+		scanner, err := initTextV2PostingBlockEntryScannerFromSummary(&s.scannerStorage, s.block, s.entryCur, s.checksumVerified, s.scratch)
 		if err != nil {
 			return false, err
 		}
 		s.scanner = scanner
-		s.block = scanner.block
 	}
 	if stats != nil {
 		stats.TextPostingBlocksVisited++
@@ -1536,7 +1538,7 @@ func textV2ANDBlockMaxAnyExhausted(states []*textV2ANDBlockMaxTermState) bool {
 
 func textV2ANDBlockMaxNeedsFallback(states []*textV2ANDBlockMaxTermState) bool {
 	for _, state := range states {
-		if state == nil || state.requiresFallback || (!state.exhausted && (!state.checksumProtected || !textV2PostingBlockKindSupportsBlockMax(state.block.Kind))) {
+		if state == nil || state.requiresFallback || (!state.exhausted && (!state.checksumVerified || !textV2PostingBlockKindSupportsBlockMax(state.block.Kind))) {
 			return true
 		}
 	}
