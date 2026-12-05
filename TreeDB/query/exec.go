@@ -341,13 +341,20 @@ func (cp *CompiledPlan) execVectorFilteredANN(ctx context.Context, stats *Execut
 	}
 
 	needDocs := len(cp.projectedFields) > 0 || cp.needsFullDoc || cp.scanNeedsRawDoc || cp.plan.Filter != nil || cp.plan.Unnest != nil
+	efSearch := spec.EfSearch
+	if spec.QueryMode == collections.VectorIndexQueryModeQuantizedRerank && spec.QuantizedRerankCandidates > 0 && efSearch < spec.QuantizedRerankCandidates {
+		efSearch = spec.QuantizedRerankCandidates
+	}
 	vecOpts := collections.VectorIndexSearchOptions{
-		Context:          ctx,
-		IndexName:        cp.vectorIndex,
-		Query:            spec.Query,
-		TopK:             topK,
-		EfSearch:         spec.EfSearch,
-		IncludeDocuments: needDocs,
+		Context:                   ctx,
+		IndexName:                 cp.vectorIndex,
+		Query:                     spec.Query,
+		TopK:                      topK,
+		EfSearch:                  efSearch,
+		IncludeDocuments:          needDocs,
+		QueryMode:                 spec.QueryMode,
+		QuantizedIndexName:        spec.QuantizedIndexName,
+		QuantizedRerankCandidates: spec.QuantizedRerankCandidates,
 	}
 
 	var resp collections.VectorIndexSearchResponse

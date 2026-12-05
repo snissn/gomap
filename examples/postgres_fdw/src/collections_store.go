@@ -3664,9 +3664,12 @@ func (cs *collSession) handleQueryOpen(p []byte, out []byte) ([]byte, error) {
 			return nil, qmErr
 		}
 		vecSpec = &query.VectorSearchSpec{
-			IndexName: entry.vectorIndexName,
-			Query:     qvec,
-			TopK:      topK,
+			IndexName:                 entry.vectorIndexName,
+			Query:                     qvec,
+			TopK:                      topK,
+			QueryMode:                 vecQueryMode,
+			QuantizedIndexName:        vecQuantIdx,
+			QuantizedRerankCandidates: vecRerankCand,
 		}
 	} else if len(p) != 0 {
 		return nil, errBadRequest
