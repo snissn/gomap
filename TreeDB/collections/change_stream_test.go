@@ -3,6 +3,7 @@ package collections
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"sync"
@@ -2066,29 +2067,30 @@ func TestChangeStream_NativeVectorIndexConcurrentInsertAndUpdateNoDeadlock(t *te
 	defer func() { _ = mgr.Close() }()
 
 	const colName = "vec_cs_concurrent"
-	meta := &CollectionMeta{
-		Name: colName,
-		Options: CollectionOptions{
-			ColumnStore: &ColumnStoreConfig{
-				Enabled:                 true,
-				RetainedPayload:         ColumnRetainedPayloadFull,
-				RetainedPayloadEncoding: ColumnRetainedPayloadEncodingJSON,
-				Columns: []ColumnStoreColumn{{
-					Name:       "embedding",
-					Path:       "embedding",
-					ValueType:  ColumnStoreValueFloat32Vector,
-					VectorDims: 2,
-					Owner:      TypedStorageOwnerColumnPart,
-				}},
-			},
+	meta := &CollectionMeta{}
+	if err := json.Unmarshal([]byte(fmt.Sprintf(`{
+		"name": "vec_cs_concurrent",
+		"options": {
+			"primary_layout": "row",
+			"column_sidecars": {
+				"columns": [{
+					"name": "embedding",
+					"path": "embedding",
+					"value_type": "float32_vector",
+					"vector_dims": 2,
+					"owner": %q
+				}]
+			}
 		},
-		VectorIndexes: []VectorIndexDefinition{{
-			Name:       "vec",
-			Field:      "embedding",
-			Dimensions: 2,
-			Metric:     VectorMetricCosine,
-			Strategy:   VectorIndexStrategyColumnGraph,
-		}},
+		"vector_indexes": [{
+			"name": "vec",
+			"field": "embedding",
+			"dimensions": 2,
+			"metric": "cosine",
+			"strategy": "column_graph"
+		}]
+	}`, TypedStorageOwnerColumnPart)), meta); err != nil {
+		t.Fatalf("unmarshal CollectionMeta: %v", err)
 	}
 	if _, err := mgr.CreateCollection(meta); err != nil {
 		t.Fatalf("CreateCollection: %v", err)
