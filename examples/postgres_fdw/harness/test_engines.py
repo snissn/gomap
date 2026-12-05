@@ -1227,6 +1227,47 @@ def run_suite(args):
                 assert recall6 >= 0.95, f"6k PG EngineVector filtered recall@10={recall6:.3f} < 0.95"
                 print(f"  PASS: F4 PG suite (collection_pk_range, rpc_timeout_ms GUC, rebuild helper, emb lifecycle, 6k recall@10={recall6:.3f})")
 
+                # Verify F_SUM_INT8 (SUM(bigint) -> exact arbitrary-precision numeric) pushdown + overflow parity
+                c.query("DROP FOREIGN TABLE IF EXISTS sum_int8_row, sum_int8_col, sum_int8_empty")
+                c.query("""CREATE FOREIGN TABLE sum_int8_row (
+                    id bigint NOT NULL, grp text NOT NULL, v bigint
+                ) SERVER tdb OPTIONS (store 'sum_int8_row', engine 'row', pk 'id')""")
+                c.query("""CREATE FOREIGN TABLE sum_int8_col (
+                    id bigint NOT NULL, grp text NOT NULL, v bigint
+                ) SERVER tdb OPTIONS (store 'sum_int8_col', engine 'column', pk 'id', columns 'id,grp,v', sort_key 'grp')""")
+                c.query("""CREATE FOREIGN TABLE sum_int8_empty (
+                    id bigint NOT NULL, v bigint
+                ) SERVER tdb OPTIONS (store 'sum_int8_empty', engine 'row', pk 'id')""")
+                for tbl in ("sum_int8_row", "sum_int8_col"):
+                    c.query(f"""INSERT INTO {tbl} (id, grp, v) VALUES
+                        (1, 'normal', 100),
+                        (2, 'normal', 250),
+                        (3, 'u64', 9223372036854775807),
+                        (4, 'u64', 9223372036854775807),
+                        (5, 'bigpos', 9223372036854775807),
+                        (6, 'bigpos', 9223372036854775807),
+                        (7, 'bigpos', 9223372036854775807),
+                        (8, 'bigneg', -9223372036854775808),
+                        (9, 'bigneg', -9223372036854775808),
+                        (10, 'allnull', NULL)""")
+                    ex_g = "\n".join(r[0].decode() for r in c.query(f"EXPLAIN SELECT grp, SUM(v) FROM {tbl} GROUP BY grp")[2])
+                    assert "Foreign Scan" in ex_g and "HashAggregate" not in ex_g and "GroupAggregate" not in ex_g, f"{tbl} grouped SUM(bigint) not pushed: {ex_g}"
+                    ex_u = "\n".join(r[0].decode() for r in c.query(f"EXPLAIN SELECT SUM(v) FROM {tbl}")[2])
+                    assert "Foreign Scan" in ex_u and "Aggregate" not in ex_u, f"{tbl} ungrouped SUM(bigint) not pushed: {ex_u}"
+                    rows = {r[0].decode(): (None if r[1] is None else r[1].decode()) for r in c.query(f"SELECT grp, SUM(v) FROM {tbl} GROUP BY grp ORDER BY grp")[2]}
+                    assert rows == {
+                        "allnull": None,
+                        "bigneg": "-18446744073709551616",
+                        "bigpos": "27670116110564327421",
+                        "normal": "350",
+                        "u64": "18446744073709551614",
+                    }, f"{tbl} grouped SUM(bigint) mismatch: {rows}"
+                    ung = c.query(f"SELECT SUM(v) FROM {tbl}")[2][0][0].decode()
+                    assert ung == "27670116110564327769", f"{tbl} ungrouped SUM(bigint) mismatch: {ung}"
+                emp = c.query("SELECT SUM(v) FROM sum_int8_empty")[2][0][0]
+                assert emp is None, f"empty table SUM(bigint) should be NULL, got {emp}"
+                print("  PASS: F_SUM_INT8 (SUM(bigint) -> exact numeric) pushdown + >2^64 / <-2^63 overflow + NULL/empty parity")
+
         print("ALL 9 E4+F4 POSTGRES 17 MULTI-ENGINE E2E SUITES PASSED!")
     except BaseException as exc:
         if "private cluster cleanup failed" in str(exc) or (

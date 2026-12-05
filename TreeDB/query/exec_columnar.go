@@ -131,6 +131,9 @@ func (cp *CompiledPlan) tryExecColumnarMetadataAggs(ctx context.Context, maxScan
 		if !v.HasValue {
 			tup[i] = NullValue()
 		} else if v.IsFloat {
+			if cp.opts.ExactIntSumString && i < len(cp.groupAggs) && cp.groupAggs[i].op == AggSum {
+				return nil, false, nil
+			}
 			tup[i] = Float64Value(v.Float64)
 		} else {
 			tup[i] = Int64Value(v.Int64)
@@ -396,6 +399,7 @@ func (cp *CompiledPlan) execColumnarGroupBy(
 			scratch.Release()
 			return nil, nil, err
 		}
+		tbl.exactIntSumString = cp.opts.ExactIntSumString
 		// Each worker owns its exclusive slot workerID in [0, workers).
 		workerTbl[workerID] = tbl
 		workerScr[workerID] = scratch

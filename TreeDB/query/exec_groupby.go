@@ -67,19 +67,20 @@ const (
 // arenaGroupTable is a worker-local, open-addressed hash table backed by
 // ByteArena and ValueArena for zero-per-row-allocation GROUP BY execution.
 type arenaGroupTable struct {
-	semantics      NullSemantics
-	keyCount       int
-	aggSpecs       []compiledAggSpec
-	buckets        []groupBucket
-	entries        []groupEntry
-	aggs           []aggState
-	aggExtras      []aggExtra
-	byteArena      *ByteArena
-	valArena       *ValueArena
-	maxMemBytes    int64
-	extraBytes     int64 // tracks buckets + entries + aggs + aggExtras + distinct/push overhead
-	sharedMem      *atomic.Int64
-	accountedBytes int64
+	semantics         NullSemantics
+	exactIntSumString bool
+	keyCount          int
+	aggSpecs          []compiledAggSpec
+	buckets           []groupBucket
+	entries           []groupEntry
+	aggs              []aggState
+	aggExtras         []aggExtra
+	byteArena         *ByteArena
+	valArena          *ValueArena
+	maxMemBytes       int64
+	extraBytes        int64 // tracks buckets + entries + aggs + aggExtras + distinct/push overhead
+	sharedMem         *atomic.Int64
+	accountedBytes    int64
 }
 
 func newArenaGroupTable(
@@ -864,6 +865,9 @@ func (t *arenaGroupTable) finalizeAgg(st *aggState) Value {
 			if t.semantics != NullSemanticsMongo && sb.IsUint64() {
 				return Uint64Value(sb.Uint64())
 			}
+			if t.exactIntSumString {
+				return StringValue(sb.String())
+			}
 			f, _ := new(big.Float).SetInt(sb).Float64()
 			return Float64Value(f)
 		}
@@ -917,6 +921,9 @@ func (t *arenaGroupTable) finalizeAggBorrowed(st *aggState) Value {
 			}
 			if t.semantics != NullSemanticsMongo && sb.IsUint64() {
 				return Uint64Value(sb.Uint64())
+			}
+			if t.exactIntSumString {
+				return StringValue(sb.String())
 			}
 			f, _ := new(big.Float).SetInt(sb).Float64()
 			return Float64Value(f)
