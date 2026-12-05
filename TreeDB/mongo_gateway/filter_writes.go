@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/snissn/gomap/TreeDB/collections"
+	backenddb "github.com/snissn/gomap/TreeDB/db"
 	"github.com/snissn/gomap/TreeDB/mongo_gateway/wire"
 	"go.mongodb.org/mongo-driver/v2/bson"
 )
@@ -231,12 +232,36 @@ func (s *Server) selectMongoFilterWriteKeysIndexed(col *collections.Collection, 
 			}
 		}
 		if !hasRange {
-			opts, ok, empty, err := indexRangeOptionsForPredicates(plan.predicates, idx)
-			if err == nil && ok {
-				rangeIdx = idx
-				rangeOpts = opts
-				rangeEmpty = empty
-				hasRange = true
+			arrayCapable := idx.MultiKey || meta.Options.AllowArrayValuesInIndex
+			if arrayCapable {
+				// Array-capable (multikey) indexes evaluate each predicate
+				// independently across array elements: a document like
+				// {score: [2, 9]} satisfies {$gt: 5, $lt: 3} even though no
+				// single element lies in the intersected interval. Probe a
+				// single individual range predicate and verify the remaining
+				// predicates against the fetched document.
+				for i := range plan.predicates {
+					pred := plan.predicates[i]
+					if pred.field != idx.Field || pred.negate || !isRangePredicate(pred.op) {
+						continue
+					}
+					opts, ok, empty, err := indexRangeOptionsForPredicates(plan.predicates[i:i+1], idx)
+					if err == nil && ok {
+						rangeIdx = idx
+						rangeOpts = opts
+						rangeEmpty = empty
+						hasRange = true
+						break
+					}
+				}
+			} else {
+				opts, ok, empty, err := indexRangeOptionsForPredicates(plan.predicates, idx)
+				if err == nil && ok {
+					rangeIdx = idx
+					rangeOpts = opts
+					rangeEmpty = empty
+					hasRange = true
+				}
 			}
 		}
 	}
@@ -258,7 +283,7 @@ func (s *Server) selectMongoFilterWriteKeysIndexed(col *collections.Collection, 
 		if rangeEmpty {
 			return nil, true, false, nil
 		}
-		needVerify = len(plan.norBranches) > 0 || idx.ValueType == collections.IndexValueBSONOrderedV2
+		needVerify = len(plan.norBranches) > 0 || idx.ValueType == collections.IndexValueBSONOrderedV2 || idx.MultiKey || meta.Options.AllowArrayValuesInIndex
 		if !needVerify {
 			for _, pred := range plan.predicates {
 				if pred.field != idx.Field || pred.negate || !isRangePredicate(pred.op) {
@@ -572,6 +597,46 @@ func (s *Server) runMongoFilterUpdateMany(col *collections.Collection, update mo
 			results, err = col.UpdateBatch(chunkItems[:n])
 		}
 		if err != nil {
+			// Both batch APIs abort the entire chunk pre-commit on a callback
+			// or constraint error. When the error is known to be pre-commit and
+			// the chunk has multiple keys, fall back to sequential conditional
+			// updates so earlier matching documents in the chunk still apply
+			// and matched/modified counts match sequential semantics.
+			journalCompleted := update.budget != nil && update.budget.journal != nil && update.budget.journal.completion.Selected()
+			if n > 1 && !journalCompleted && !errors.Is(err, collections.ErrCommitAmbiguous) && !backenddb.CommitPublicationAccepted(err) {
+				for _, key := range chunk {
+					if deadlineErr := update.budget.checkDeadline(); deadlineErr != nil {
+						return matched, modified, false, deadlineErr
+					}
+					item := update
+					item.multi, item.exactID, item.key = false, false, key
+					predMatched := false
+					matchedOne, modifiedOne, seqErr := col.Update(key, func(stored []byte) ([]byte, bool, error) {
+						resetMongoFilterWriteAttempt(&predMatched)
+						raw, matchErr := storedDocumentToBSONWithFormat(col, format, materializer, stored)
+						if matchErr != nil {
+							return nil, false, matchErr
+						}
+						match, matchErr := documentMatchesPlan(raw, update.plan)
+						if matchErr != nil || !match {
+							return nil, false, matchErr
+						}
+						predMatched = true
+						return applyMongoUpdateToStoredDocument(col, materializer, item, stored)
+					})
+					if seqErr != nil {
+						return matched, modified, false, seqErr
+					}
+					reconcileMongoFilterWriteOutcome(&predMatched, matchedOne)
+					if predMatched {
+						matched++
+					}
+					if modifiedOne {
+						modified++
+					}
+				}
+				continue
+			}
 			return matched, modified, false, err
 		}
 		for i, res := range results {
@@ -760,13 +825,10 @@ func (s *Server) selectFindAndModifyCandidateKey(col *collections.Collection, pl
 		}
 	}
 
-	if !hasSort {
-		return s.selectMongoFilterWriteKey(col, plan)
-	}
-
-	// Indexed sort path: when a compound or single-field BSON-v2 index satisfies
-	// both filter and sort order with no residual filters, fetch only the single
-	// winning primary key directly from the index.
+	// Indexed fast path: when a compound or single-field BSON-v2 index
+	// satisfies the filter (and sort order, when sorted) with no residual
+	// filters, fetch only the single winning primary key directly from the
+	// index.
 	if len(plan.orBranches) == 0 && len(plan.norBranches) == 0 {
 		if candidate, ok := compoundIndexPlanFor(meta, plan); ok && compoundPlanPaginationSafe(candidate, plan) && len(candidate.prefixChoices) <= 1 {
 			ids, _, used, err := s.compoundIndexPlanIDsForCandidate(col, plan, candidate)
@@ -777,7 +839,7 @@ func (s *Server) selectFindAndModifyCandidateKey(col *collections.Collection, pl
 				if len(ids) == 0 {
 					return nil, false, nil
 				}
-				if sortHasDottedTerm(plan.sort) {
+				if hasSort && sortHasDottedTerm(plan.sort) {
 					stored, getErr := col.Get(ids[0])
 					if getErr != nil {
 						return nil, false, getErr
@@ -802,9 +864,17 @@ func (s *Server) selectFindAndModifyCandidateKey(col *collections.Collection, pl
 		}
 	}
 
-	// If a secondary filter index applies (even though it does not cover the
-	// sort), delegate to executeFind so we still leverage the selective index.
-	if len(plan.orBranches) == 0 && len(plan.norBranches) == 0 && findPlanHasDirectCandidate(meta, plan.predicates) {
+	// If a secondary filter index or $or index union applies, delegate to
+	// executeFind(limit: 1) so selective indexes are preserved for both sorted
+	// and unsorted findAndModify commands (including when the matching document
+	// lies beyond MaxFindScanDocuments in collection order).
+	useIndexedExecuteFind := len(plan.orBranches) == 0 && len(plan.norBranches) == 0 && findPlanHasDirectCandidate(meta, plan.predicates)
+	if !useIndexedExecuteFind && len(plan.orBranches) > 0 {
+		if _, ok, err := planOrUnion(meta, plan); err == nil && ok {
+			useIndexedExecuteFind = true
+		}
+	}
+	if useIndexedExecuteFind {
 		res, err := s.executeFind(col, plan)
 		if err != nil {
 			return nil, false, err
@@ -821,6 +891,10 @@ func (s *Server) selectFindAndModifyCandidateKey(col *collections.Collection, pl
 			return nil, false, err
 		}
 		return key, true, nil
+	}
+
+	if !hasSort {
+		return s.selectMongoFilterWriteKey(col, plan)
 	}
 
 	// Unindexed streaming top-1 borrowed scan: avoids cloning all documents into

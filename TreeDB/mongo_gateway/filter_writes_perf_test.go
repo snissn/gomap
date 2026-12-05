@@ -438,3 +438,131 @@ func TestFilterWriteFindAndModifySortedEdgeCases(t *testing.T) {
 	})
 	assertCommandError(t, capErr, "BadValue")
 }
+
+func TestFilterWriteUpdateManyArrayCapableDisjointRangeBounds(t *testing.T) {
+	server := newMongoCompatibilityMatrixServer(t)
+	server.DefaultCollectionOptions.AllowArrayValuesInIndex = true
+	assertOK(t, serveCommand(t, server, 1, bson.D{
+		{Key: "createIndexes", Value: "scores"},
+		{Key: "indexes", Value: bson.A{
+			bson.D{{Key: "key", Value: bson.D{{Key: "score", Value: int32(1)}}}, {Key: "name", Value: "score_1"}},
+		}},
+		{Key: "$db", Value: "app"},
+	}))
+	assertOK(t, serveCommand(t, server, 2, bson.D{
+		{Key: "insert", Value: "scores"},
+		{Key: "documents", Value: bson.A{
+			bson.D{{Key: "_id", Value: "m1"}, {Key: "score", Value: bson.A{int32(2), int32(9)}}, {Key: "hit", Value: false}},
+			bson.D{{Key: "_id", Value: "m2"}, {Key: "score", Value: bson.A{int32(4)}}, {Key: "hit", Value: false}},
+		}},
+		{Key: "$db", Value: "app"},
+	}))
+
+	// {score: [2, 9]} satisfies both $gt:5 (via 9) and $lt:3 (via 2).
+	res := serveCommand(t, server, 3, bson.D{
+		{Key: "update", Value: "scores"},
+		{Key: "updates", Value: bson.A{bson.D{
+			{Key: "q", Value: bson.D{{Key: "score", Value: bson.D{{Key: "$gt", Value: int32(5)}, {Key: "$lt", Value: int32(3)}}}}},
+			{Key: "u", Value: bson.D{{Key: "$set", Value: bson.D{{Key: "hit", Value: true}}}}},
+			{Key: "multi", Value: true},
+		}}},
+		{Key: "$db", Value: "app"},
+	})
+	assertOK(t, res)
+	assertInt32(t, res, "n", 1)
+	assertInt32(t, res, "nModified", 1)
+
+	findM1 := serveCommand(t, server, 4, bson.D{{Key: "find", Value: "scores"}, {Key: "filter", Value: bson.D{{Key: "_id", Value: "m1"}}}, {Key: "$db", Value: "app"}})
+	if hit, _ := cursorFirstBatch(t, findM1)[0].Lookup("hit").BooleanOK(); !hit {
+		t.Fatalf("expected m1 to be updated, got %s", findM1)
+	}
+}
+
+func TestFilterWriteUpdateManyBatchFailurePreservesPrefix(t *testing.T) {
+	server := newMongoCompatibilityMatrixServer(t)
+	assertOK(t, serveCommand(t, server, 1, bson.D{
+		{Key: "createIndexes", Value: "prefix_err"},
+		{Key: "indexes", Value: bson.A{
+			bson.D{{Key: "key", Value: bson.D{{Key: "tag", Value: int32(1)}}}, {Key: "name", Value: "tag_1"}},
+		}},
+		{Key: "$db", Value: "app"},
+	}))
+	assertOK(t, serveCommand(t, server, 2, bson.D{
+		{Key: "insert", Value: "prefix_err"},
+		{Key: "documents", Value: bson.A{
+			bson.D{{Key: "_id", Value: int32(1)}, {Key: "tag", Value: "g"}, {Key: "counter", Value: int32(1)}},
+			bson.D{{Key: "_id", Value: int32(2)}, {Key: "tag", Value: "g"}, {Key: "counter", Value: int32(2)}},
+			bson.D{{Key: "_id", Value: int32(3)}, {Key: "tag", Value: "g"}, {Key: "counter", Value: "not-a-number"}},
+		}},
+		{Key: "$db", Value: "app"},
+	}))
+
+	res := serveCommand(t, server, 3, bson.D{
+		{Key: "update", Value: "prefix_err"},
+		{Key: "updates", Value: bson.A{bson.D{
+			{Key: "q", Value: bson.D{{Key: "tag", Value: "g"}}},
+			{Key: "u", Value: bson.D{{Key: "$inc", Value: bson.D{{Key: "counter", Value: int32(1)}}}}},
+			{Key: "multi", Value: true},
+		}}},
+		{Key: "$db", Value: "app"},
+	})
+	assertOK(t, res)
+	if _, ok := bson.Raw(res).Lookup("writeErrors").ArrayOK(); !ok {
+		t.Fatalf("expected writeErrors for non-numeric $inc on doc 3, got %s", res)
+	}
+	assertInt32(t, res, "n", 2)
+	assertInt32(t, res, "nModified", 2)
+
+	for _, tc := range []struct {
+		id   int32
+		want int64
+	}{{1, 2}, {2, 3}} {
+		find := serveCommand(t, server, 4, bson.D{{Key: "find", Value: "prefix_err"}, {Key: "filter", Value: bson.D{{Key: "_id", Value: tc.id}}}, {Key: "$db", Value: "app"}})
+		got, ok := cursorFirstBatch(t, find)[0].Lookup("counter").AsInt64OK()
+		if !ok || got != tc.want {
+			t.Fatalf("doc %d counter=%d ok=%v, want %d", tc.id, got, ok, tc.want)
+		}
+	}
+}
+
+func TestFilterWriteFindAndModifyUnsortedRemoveUsesIndexBeyondScanCap(t *testing.T) {
+	server := newMongoCompatibilityMatrixServer(t)
+	assertOK(t, serveCommand(t, server, 1, bson.D{
+		{Key: "createIndexes", Value: "haystack"},
+		{Key: "indexes", Value: bson.A{
+			bson.D{{Key: "key", Value: bson.D{{Key: "tag", Value: int32(1)}}}, {Key: "name", Value: "tag_1"}},
+		}},
+		{Key: "$db", Value: "app"},
+	}))
+	docs := make(bson.A, 20)
+	for i := 0; i < 20; i++ {
+		tag := "hay"
+		if i == 19 {
+			tag = "needle"
+		}
+		docs[i] = bson.D{{Key: "_id", Value: int32(i)}, {Key: "tag", Value: tag}}
+	}
+	assertOK(t, serveCommand(t, server, 2, bson.D{
+		{Key: "insert", Value: "haystack"},
+		{Key: "documents", Value: docs},
+		{Key: "$db", Value: "app"},
+	}))
+
+	// MaxFindScanDocuments=2 would reject a collection scan before reaching _id=19,
+	// but the secondary index on tag has only 1 matching candidate.
+	server.MaxFindScanDocuments = 2
+	rem := serveCommand(t, server, 3, bson.D{
+		{Key: "findAndModify", Value: "haystack"},
+		{Key: "query", Value: bson.D{{Key: "tag", Value: "needle"}}},
+		{Key: "remove", Value: true},
+		{Key: "$db", Value: "app"},
+	})
+	assertOK(t, rem)
+	valDoc, ok := rem.Lookup("value").DocumentOK()
+	if !ok {
+		t.Fatalf("expected removed document, got %s", rem)
+	}
+	if id, _ := valDoc.Lookup("_id").Int32OK(); id != 19 {
+		t.Fatalf("expected removed _id=19, got %d", id)
+	}
+}
