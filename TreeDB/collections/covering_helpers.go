@@ -1382,11 +1382,13 @@ func (c *Collection) OpenPrimaryKeyRangeCursor(opts PrimaryKeyRangeScanOptions) 
 		_ = snap.Close()
 		return nil, nil
 	}
+	ownedStart := bytes.Clone(startBound)
+	ownedEnd := bytes.Clone(endBound)
 	var it iterator.UnsafeIterator
 	if opts.Reverse {
-		it, err = collectionReverseIteratorAtCatalogRoot(snap, catalog, collectionPrimaryRootName(catalog.meta.Name), startBound, endBound, false)
+		it, err = collectionReverseIteratorAtCatalogRoot(snap, catalog, collectionPrimaryRootName(catalog.meta.Name), ownedStart, ownedEnd, false)
 	} else {
-		it, err = collectionIteratorAtCatalogRoot(snap, catalog, collectionPrimaryRootName(catalog.meta.Name), startBound, endBound, false)
+		it, err = collectionIteratorAtCatalogRoot(snap, catalog, collectionPrimaryRootName(catalog.meta.Name), ownedStart, ownedEnd, false)
 	}
 	if err != nil {
 		_ = snap.Close()
@@ -1399,8 +1401,8 @@ func (c *Collection) OpenPrimaryKeyRangeCursor(opts PrimaryKeyRangeScanOptions) 
 	return &PrimaryKeyRangeCursor{
 		snap:       snap,
 		it:         it,
-		startBound: bytes.Clone(startBound),
-		endBound:   bytes.Clone(endBound),
+		startBound: ownedStart,
+		endBound:   ownedEnd,
 		reverse:    opts.Reverse,
 	}, nil
 }

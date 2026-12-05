@@ -3484,7 +3484,14 @@ func (cs *collSession) handleQueryOpen(p []byte, out []byte) ([]byte, error) {
 	// streams borrowed TD1D rows directly into IPC wire frames via RowFieldProjector,
 	// eliminating intermediate []query.Row / [][]collCell / bytes.Clone copies.
 	_, hasStagedStore := cs.staged[entry.spec.Store]
-	if !isAgg && !isVector && !hasStagedStore && offsetVal == 0 && entry.useRowAPI && canStreamProjectTypes(outTypes) {
+	allPhysicalProj := true
+	for _, ci := range projCols {
+		if int(ci) >= len(entry.spec.Columns) {
+			allPhysicalProj = false
+			break
+		}
+	}
+	if !isAgg && !isVector && !hasStagedStore && offsetVal == 0 && entry.useRowAPI && allPhysicalProj && canStreamProjectTypes(outTypes) {
 		// 4a. RoutePrimaryKeyRange (int8/int4 PK bounds, no non-PK predicates, natural ascending or no ORDER BY)
 		if explain.Route == query.RoutePrimaryKeyRange && len(wirePreds) > 0 &&
 			(pkCol.Type == colTypeInt8 || pkCol.Type == colTypeInt4) &&
@@ -4366,7 +4373,7 @@ func (cs *collSession) encodeStreamPKRangePageLocked(out []byte, cur *collCursor
 		le.PutUint32(out[at:at+4], 1<<31)
 		return out, true, nil
 	}
-	if cur.entry.version.Load() != cur.pinnedVersion {
+	if cur.pkCursor == nil && cur.entry.version.Load() != cur.pinnedVersion {
 		return nil, false, errors.New("ERR_CONFLICT: concurrent write invalidated pinned collection scan snapshot")
 	}
 
@@ -4507,7 +4514,7 @@ func (cs *collSession) encodeStreamDocIDsPageLocked(out []byte, cur *collCursor)
 		le.PutUint32(out[at:at+4], 1<<31)
 		return out, true, nil
 	}
-	if cur.entry.version.Load() != cur.pinnedVersion {
+	if cur.readView == nil && cur.entry.version.Load() != cur.pinnedVersion {
 		return nil, false, errors.New("ERR_CONFLICT: concurrent write invalidated pinned collection scan snapshot")
 	}
 
