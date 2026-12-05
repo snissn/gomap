@@ -105,20 +105,36 @@ func TestOptions_InvalidValueLogAutoPolicy(t *testing.T) {
 	}
 }
 
-func TestOptions_DefaultValueLogCompressionBlock(t *testing.T) {
+func TestOptions_DefaultValueLogCompressionAutoAndNoWALFastBlock(t *testing.T) {
+	// Default Open resolves to ProfileCommandWALDurable, which uses ValueLogCompressionAuto.
 	dir := t.TempDir()
 	db, err := treedb.Open(treedb.Options{Dir: dir})
 	if err != nil {
 		t.Fatalf("open: %v", err)
 	}
-	defer db.Close()
-
 	stats := db.Stats()
-	if _, ok := stats["treedb.cache.vlog_auto.probe_attempts"]; ok {
-		t.Fatalf("did not expect auto compression stats key in default block/lz4 configuration")
+	if _, ok := stats["treedb.cache.vlog_auto.probe_attempts"]; !ok {
+		_ = db.Close()
+		t.Fatalf("expected auto compression stats key in default command_wal_durable configuration")
 	}
-	if _, ok := stats["treedb.cache.vlog_dict.trainer.profile_attempts"]; ok {
-		t.Fatalf("did not expect dict trainer stats key in default block/lz4 configuration")
+	if err := db.Close(); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+
+	// ProfileNoWALFast keeps block/lz4 fast defaults without auto selector stats.
+	fastDir := t.TempDir()
+	fastDB, err := treedb.Open(treedb.OptionsFor(treedb.ProfileNoWALFast, fastDir))
+	if err != nil {
+		t.Fatalf("open no_wal_fast: %v", err)
+	}
+	defer fastDB.Close()
+
+	fastStats := fastDB.Stats()
+	if _, ok := fastStats["treedb.cache.vlog_auto.probe_attempts"]; ok {
+		t.Fatalf("did not expect auto compression stats key in no_wal_fast block/lz4 configuration")
+	}
+	if _, ok := fastStats["treedb.cache.vlog_dict.trainer.profile_attempts"]; ok {
+		t.Fatalf("did not expect dict trainer stats key in no_wal_fast block/lz4 configuration")
 	}
 }
 

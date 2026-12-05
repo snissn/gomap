@@ -303,11 +303,11 @@ func TestApplyProfile_WALOnFastKeepsWALOn(t *testing.T) {
 	if opts.PreferAppendAlloc {
 		t.Fatalf("expected PreferAppendAlloc=false for wal_on_fast profile")
 	}
-	if opts.ValueLog.Compression != ValueLogCompressionBlock {
-		t.Fatalf("expected ValueLog.Compression=ValueLogCompressionBlock for wal_on_fast profile, got %v", opts.ValueLog.Compression)
+	if opts.ValueLog.Compression != ValueLogCompressionAuto {
+		t.Fatalf("expected ValueLog.Compression=ValueLogCompressionAuto for wal_on_fast profile, got %v", opts.ValueLog.Compression)
 	}
-	if opts.ValueLog.BlockCodec != ValueLogBlockLZ4 {
-		t.Fatalf("expected ValueLog.BlockCodec=ValueLogBlockLZ4 for wal_on_fast profile, got %v", opts.ValueLog.BlockCodec)
+	if opts.ValueLog.BlockCodec != ValueLogBlockSnappy {
+		t.Fatalf("expected ValueLog.BlockCodec=ValueLogBlockSnappy (default) for wal_on_fast profile, got %v", opts.ValueLog.BlockCodec)
 	}
 	if opts.ValueLog.AutoPolicy != ValueLogAutoBalanced {
 		t.Fatalf("expected ValueLog.AutoPolicy=ValueLogAutoBalanced for wal_on_fast profile, got %v", opts.ValueLog.AutoPolicy)
@@ -473,6 +473,12 @@ func TestApplyProfile_CommandWALDurableSetsCommandWALAndFastDurablePolicy(t *tes
 	if opts.IndexInternalBaseDelta {
 		t.Fatalf("expected IndexInternalBaseDelta=false for command_wal_durable profile")
 	}
+	if opts.ValueLog.Compression != ValueLogCompressionAuto {
+		t.Fatalf("expected ValueLog.Compression=ValueLogCompressionAuto for command_wal_durable profile, got %v", opts.ValueLog.Compression)
+	}
+	if opts.ValueLog.BlockCodec != ValueLogBlockSnappy {
+		t.Fatalf("expected ValueLog.BlockCodec=ValueLogBlockSnappy (default) for command_wal_durable profile, got %v", opts.ValueLog.BlockCodec)
+	}
 	if opts.WALMaxSegmentBytes != commandWALProfileSegmentBytes {
 		t.Fatalf("WALMaxSegmentBytes=%d want %d", opts.WALMaxSegmentBytes, commandWALProfileSegmentBytes)
 	}
@@ -502,6 +508,12 @@ func TestApplyProfile_CommandWALRelaxedSetsCommandWALAndRelaxedPolicy(t *testing
 	}
 	if opts.IndexInternalBaseDelta {
 		t.Fatalf("expected IndexInternalBaseDelta=false for command_wal_relaxed profile")
+	}
+	if opts.ValueLog.Compression != ValueLogCompressionAuto {
+		t.Fatalf("expected ValueLog.Compression=ValueLogCompressionAuto for command_wal_relaxed profile, got %v", opts.ValueLog.Compression)
+	}
+	if opts.ValueLog.BlockCodec != ValueLogBlockSnappy {
+		t.Fatalf("expected ValueLog.BlockCodec=ValueLogBlockSnappy (default) for command_wal_relaxed profile, got %v", opts.ValueLog.BlockCodec)
 	}
 	if opts.WALMaxSegmentBytes != commandWALProfileSegmentBytes {
 		t.Fatalf("WALMaxSegmentBytes=%d want %d", opts.WALMaxSegmentBytes, commandWALProfileSegmentBytes)

@@ -261,7 +261,7 @@ func (c *Collection) columnStoreCompact(ctx context.Context, opts ColumnStoreCom
 		return stats, err
 	}
 
-	prepared, err := c.prepareColumnStoreCompactionAssets(state, rows)
+	prepared, err := c.prepareColumnStoreCompactionAssets(state, opts, rows)
 	if err != nil {
 		return stats, err
 	}
@@ -570,24 +570,34 @@ func (c *Collection) materializeColumnStoreCompactionRows(ctx context.Context, s
 	return rows, visible.Diagnostics, nil
 }
 
-func (c *Collection) prepareColumnStoreCompactionAssets(state columnStoreCompactionState, rows []columnDeclaredRow) (ColumnPublishPreparedAssets, error) {
+func (c *Collection) prepareColumnStoreCompactionAssets(state columnStoreCompactionState, opts ColumnStoreCompactOptions, rows []columnDeclaredRow) (ColumnPublishPreparedAssets, error) {
 	prepared := ColumnPublishPreparedAssets{RowCount: len(rows)}
 	if len(rows) == 0 {
 		return prepared, nil
 	}
+	prepCfg := state.cfg.copy()
+	allowCompactionZSTD := false
+	if opts.TypedColumnCompression != "" {
+		if opts.TypedColumnCompression == ColumnStoreTypedColumnCompressionZSTD {
+			allowCompactionZSTD = true
+		} else {
+			prepCfg.TypedColumnCompression = opts.TypedColumnCompression
+		}
+	}
 	input := columnWritePublishInput{
-		meta:              state.meta,
-		operation:         ColumnPublishOperationInsert,
-		rows:              len(rows),
-		declaredRows:      rows,
-		declaredRowsReady: true,
+		allowCompactionZSTD: allowCompactionZSTD,
+		meta:                state.meta,
+		operation:           ColumnPublishOperationInsert,
+		rows:                len(rows),
+		declaredRows:        rows,
+		declaredRowsReady:   true,
 	}
 	return c.prepareColumnPhysicalAssetRowsForCompaction(prepared, input, ColumnPublishAssetPrepareInput{
 		Collection:        state.meta.Name,
-		ColumnStore:       state.cfg,
+		ColumnStore:       prepCfg,
 		Operation:         ColumnPublishOperationInsert,
-		AppliedCommandLSN: state.cfg.RecoveryAuthoritativeAppliedCommandLSN,
-		CurrentManifest:   state.cfg.ActiveManifest,
+		AppliedCommandLSN: prepCfg.RecoveryAuthoritativeAppliedCommandLSN,
+		CurrentManifest:   prepCfg.ActiveManifest,
 	}, rows)
 }
 

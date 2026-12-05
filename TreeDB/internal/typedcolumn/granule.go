@@ -837,7 +837,7 @@ func getZstdEncoder() (*zstd.Encoder, error) {
 		}
 	}
 	return zstd.NewWriter(nil,
-		zstd.WithEncoderLevel(zstd.SpeedFastest),
+		zstd.WithEncoderLevel(zstd.SpeedDefault),
 		zstd.WithEncoderConcurrency(1),
 		zstd.WithEncoderCRC(false),
 	)
