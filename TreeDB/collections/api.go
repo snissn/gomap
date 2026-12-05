@@ -5727,9 +5727,21 @@ func (c *Collection) canUseCommandWALIndexedInsertBuffer(meta CollectionMeta, fo
 	}
 }
 
+func templateV1BatchHasInputEnvelope(documents [][]byte) bool {
+	for _, doc := range documents {
+		if len(doc) >= 4 && doc[0] == 'T' && doc[1] == 'D' && doc[2] == '1' && doc[3] == 'I' {
+			return true
+		}
+	}
+	return false
+}
+
 func (c *Collection) canBufferCommandWALIndexedInsertBatch(meta CollectionMeta, format DocumentFormat, commandWALIntent *backenddb.CommandWALIntent, documents [][]byte) bool {
 	documentCount := len(documents)
 	if documentCount <= 0 || !c.canUseCommandWALIndexedInsertBuffer(meta, format, commandWALIntent) {
+		return false
+	}
+	if columnStoreWriteEnabled(meta) && normalizedDocumentFormat(format) == DocumentFormatTemplateV1 && templateV1BatchHasInputEnvelope(documents) {
 		return false
 	}
 	return documentCount < DefaultIndexedWriteMemtableDirectBatchDocuments ||
@@ -14016,8 +14028,16 @@ func (c *Collection) insertBatchOnceWithLockState(
 		var fullDocumentOverlay *bufferedPrimaryOverlay
 		if commandWALBufferedMode {
 			docs := fullRetainedPayloadDocuments
+			useCompactTD1DCommandWAL := normalizedDocumentFormat(plannerOptions.documentFormat) == DocumentFormatTemplateV1 &&
+				!insertBatchPlanHasNewTemplates(plan) &&
+				!columnStoreWriteEnabled(meta) &&
+				len(meta.VectorIndexes) == 0 &&
+				len(meta.TextIndexes) == 0 &&
+				execOpts.trustedFloat32Projection == nil &&
+				catalog != nil &&
+				catalog.rootID(catalog.templateRootName) != 0
 			if normalizedDocumentFormat(plannerOptions.documentFormat) == DocumentFormatTemplateV1 &&
-				(insertBatchPlanHasNewTemplates(plan) || columnStoreWriteEnabled(meta)) &&
+				!useCompactTD1DCommandWAL &&
 				(docs == nil || execOpts.trustedFloat32Projection == nil) {
 				docs, err = collectionDocumentsFromBatchInput(ids, documents)
 			} else if docs == nil {
@@ -21872,8 +21892,15 @@ func (c *Collection) buildUpdateBatchPlan(items []updateBatchItem, mode updateBa
 		plannerOptions.templateResolver = templateResolver
 	}
 	var templateV1CommandWALDocuments []commitlog.CollectionDocument
-	if normalizedDocumentFormat(plannerOptions.documentFormat) == DocumentFormatTemplateV1 &&
-		(len(templateRecords) > 0 || columnStoreWriteEnabled(meta)) {
+	useCompactTD1DUpdateCommandWAL := normalizedDocumentFormat(plannerOptions.documentFormat) == DocumentFormatTemplateV1 &&
+		len(templateRecords) == 0 &&
+		!columnStoreWriteEnabled(meta) &&
+		len(meta.VectorIndexes) == 0 &&
+		len(meta.TextIndexes) == 0 &&
+		plannerOptions.typedProjection == nil &&
+		catalog != nil &&
+		catalog.rootID(templateRootName) != 0
+	if normalizedDocumentFormat(plannerOptions.documentFormat) == DocumentFormatTemplateV1 && !useCompactTD1DUpdateCommandWAL {
 		templateV1CommandWALDocuments = collectionDocumentsFromBatchUpdateDocuments(changed, changedDocuments)
 	}
 	var retainedPrimaryDocuments [][]byte
@@ -24168,6 +24195,20 @@ func (c *Collection) bufferedIndexedDeleteTombstoneLocked(domain *collectionWrit
 	return buffered && !found
 }
 
+const defaultBufferedDeleteMaxBytes int64 = 64 << 20
+
+func bufferedDeleteFlushOptions(meta CollectionMeta) CollectionOptions {
+	opts := meta.Options
+	if opts.BufferedIndexedWriteMaxDocuments <= 0 &&
+		opts.BufferedIndexedWriteMaxBytes <= 0 &&
+		opts.BufferedIndexedWriteMaxRootRuns <= 0 {
+		opts.BufferedIndexedWriteMaxDocuments = DefaultIndexedWriteMemtableMaxDocuments
+		opts.BufferedIndexedWriteMaxBytes = defaultBufferedDeleteMaxBytes
+		opts.BufferedIndexedWriteMaxRootRuns = DefaultIndexedWriteMemtableMaxRootRuns
+	}
+	return opts
+}
+
 func (c *Collection) bufferIndexedDeleteTablesWithCommandWALLocked(
 	catalog *collectionCatalog,
 	baseCommitSeq uint64,
@@ -24282,6 +24323,25 @@ func (c *Collection) bufferIndexedDeleteTablesWithCommandWALLocked(
 		commandWALLSN = lsn
 	}
 
+	flushOpts := bufferedDeleteFlushOptions(meta)
+	var deltaBytesEstimate int64
+	nonEmptyDeltas := 0
+	for _, srcTable := range deltaTables {
+		if srcTable == nil || srcTable.Len() == 0 {
+			continue
+		}
+		nonEmptyDeltas++
+		deltaBytesEstimate = saturatingAddNonNegativeInt64(deltaBytesEstimate, srcTable.Size())
+	}
+	useRollbackAppend := commandWALStageIntent == nil &&
+		shouldFlushBufferedIndexedWritesAfterAdding(domain, flushOpts, deleted, deltaBytesEstimate, nonEmptyDeltas)
+	var rollbackCheckpoint bufferedIndexedCheckpoint
+	var collectionMetaCheckpoint CollectionMeta
+	if useRollbackAppend {
+		rollbackCheckpoint = checkpointBufferedIndexedDomain(domain)
+		collectionMetaCheckpoint = c.currentMeta()
+	}
+
 	if domain.count == 0 {
 		c.initializeWriteDomainFromCatalogLocked(domain, catalog, baseCommitSeq, baseSystemRoot)
 	}
@@ -24299,37 +24359,56 @@ func (c *Collection) bufferIndexedDeleteTablesWithCommandWALLocked(
 
 	var stagedBytes int64
 	stagedRootRuns := 0
-	for i, rootName := range rootNames {
-		srcTable := deltaTables[i]
-		if srcTable == nil || srcTable.Len() == 0 {
-			continue
-		}
-		baseRoot := baseRootIDs[rootName]
-		if _, ok := domain.rootBaseIDs[rootName]; !ok {
-			domain.rootBaseIDs[rootName] = baseRoot
-		}
-		domain.rootPolicies[rootName] = policies[i]
-		dstTable, created := mutableRootRunLocked(domain, rootName)
-		if created {
+	if useRollbackAppend {
+		freezeMutableIndexedRunMapsLocked(domain)
+		for i, rootName := range rootNames {
+			srcTable := deltaTables[i]
+			if srcTable == nil || srcTable.Len() == 0 {
+				continue
+			}
+			baseRoot := baseRootIDs[rootName]
+			if _, ok := domain.rootBaseIDs[rootName]; !ok {
+				domain.rootBaseIDs[rootName] = baseRoot
+			}
+			domain.rootPolicies[rootName] = policies[i]
+			domain.rootRuns[rootName] = append(domain.rootRuns[rootName], srcTable)
+			domain.rootRunCount = saturatingAddNonNegativeInt(domain.rootRunCount, 1)
 			stagedRootRuns++
+			stagedBytes = saturatingAddNonNegativeInt64(stagedBytes, srcTable.Size())
 		}
-		beforeSize := dstTable.Size()
-		it := srcTable.NewIterator(nil, nil)
-		for it.Valid() {
-			dstTable.Delete(it.UnsafeKey())
-			it.Next()
+	} else {
+		for i, rootName := range rootNames {
+			srcTable := deltaTables[i]
+			if srcTable == nil || srcTable.Len() == 0 {
+				continue
+			}
+			baseRoot := baseRootIDs[rootName]
+			if _, ok := domain.rootBaseIDs[rootName]; !ok {
+				domain.rootBaseIDs[rootName] = baseRoot
+			}
+			domain.rootPolicies[rootName] = policies[i]
+			dstTable, created := mutableRootRunLocked(domain, rootName)
+			if created {
+				stagedRootRuns++
+			}
+			beforeSize := dstTable.Size()
+			it := srcTable.NewIterator(nil, nil)
+			for it.Valid() {
+				dstTable.Delete(it.UnsafeKey())
+				it.Next()
+			}
+			iterErr := it.Error()
+			_ = it.Close()
+			if iterErr != nil {
+				return false, iterErr
+			}
+			afterSize := dstTable.Size()
+			if delta := afterSize - beforeSize; delta > 0 {
+				stagedBytes = saturatingAddNonNegativeInt64(stagedBytes, delta)
+			}
+			resetCollectionRunTable(srcTable)
+			deltaTables[i] = nil
 		}
-		iterErr := it.Error()
-		_ = it.Close()
-		if iterErr != nil {
-			return false, iterErr
-		}
-		afterSize := dstTable.Size()
-		if delta := afterSize - beforeSize; delta > 0 {
-			stagedBytes = saturatingAddNonNegativeInt64(stagedBytes, delta)
-		}
-		resetCollectionRunTable(srcTable)
-		deltaTables[i] = nil
 	}
 	domain.loaded = true
 	domain.meta = meta
@@ -24353,11 +24432,20 @@ func (c *Collection) bufferIndexedDeleteTablesWithCommandWALLocked(
 		}
 		releaseCommandWALRawStage()
 	}
-	if shouldFlushBufferedIndexedWrites(domain, meta.Options) {
-		flushElapsed, _, _, flushErr := c.flushBufferedIndexedAfterThresholdLocked(domain, meta.Options)
+	if shouldFlushBufferedIndexedWrites(domain, flushOpts) {
+		flushElapsed, _, _, flushErr := c.flushBufferedIndexedAfterThresholdLocked(domain, flushOpts)
 		_ = flushElapsed
 		if flushErr != nil {
+			if useRollbackAppend && !backenddb.CommitPublicationAccepted(flushErr) && !errors.Is(flushErr, ErrCommitAmbiguous) {
+				rollbackBufferedIndexedDomain(domain, rollbackCheckpoint)
+				c.setMeta(collectionMetaCheckpoint)
+			}
 			return false, flushErr
+		}
+	}
+	if useRollbackAppend {
+		for i := range deltaTables {
+			deltaTables[i] = nil
 		}
 	}
 	if len(emitIDs) > 0 {

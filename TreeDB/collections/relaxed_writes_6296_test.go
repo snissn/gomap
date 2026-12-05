@@ -738,3 +738,165 @@ func TestRelaxedTemplateV1ConcurrentNewTemplatesLinearizable(t *testing.T) {
 		}
 	}
 }
+
+func TestRelaxedBufferedDeleteAutoFlushBoundedUnindexed(t *testing.T) {
+	defaultOpts := bufferedDeleteFlushOptions(CollectionMeta{Name: "unindexed_default"})
+	if defaultOpts.BufferedIndexedWriteMaxDocuments != DefaultIndexedWriteMemtableMaxDocuments {
+		t.Fatalf("default max docs=%d, want %d", defaultOpts.BufferedIndexedWriteMaxDocuments, DefaultIndexedWriteMemtableMaxDocuments)
+	}
+	if defaultOpts.BufferedIndexedWriteMaxBytes != defaultBufferedDeleteMaxBytes {
+		t.Fatalf("default max bytes=%d, want %d", defaultOpts.BufferedIndexedWriteMaxBytes, defaultBufferedDeleteMaxBytes)
+	}
+	if defaultOpts.BufferedIndexedWriteMaxRootRuns != DefaultIndexedWriteMemtableMaxRootRuns {
+		t.Fatalf("default max root runs=%d, want %d", defaultOpts.BufferedIndexedWriteMaxRootRuns, DefaultIndexedWriteMemtableMaxRootRuns)
+	}
+
+	dir := t.TempDir()
+	db, err := backenddb.Open(backenddb.Options{
+		Dir:        dir,
+		CommandWAL: true,
+		Durability: backenddb.DurabilityWALOnRelaxed,
+	})
+	if err != nil {
+		t.Fatalf("open db: %v", err)
+	}
+	mgr := NewCollectionManager(db)
+	defer func() {
+		_ = mgr.Close()
+		_ = db.Close()
+	}()
+
+	const colName = "unindexed_bounded_del"
+	if _, err := mgr.CreateCollection(&CollectionMeta{
+		Name: colName,
+		Options: CollectionOptions{
+			DocumentFormat:                   DocumentFormatJSON,
+			BufferedIndexedWriteMaxDocuments: 4,
+		},
+	}); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection(colName)
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+
+	ids := make([][]byte, 8)
+	docs := make([][]byte, 8)
+	for i := 0; i < 8; i++ {
+		id := fmt.Sprintf("k%d", i)
+		ids[i] = []byte(id)
+		docs[i] = []byte(fmt.Sprintf(`{"_id":%q,"v":%d}`, id, i))
+	}
+	if _, err := col.InsertBatch(ids, docs); err != nil {
+		t.Fatalf("InsertBatch: %v", err)
+	}
+
+	// First 3 deletes stay buffered (< threshold 4).
+	for i := 0; i < 3; i++ {
+		if deleted, err := col.DeleteDocument(ids[i]); err != nil || !deleted {
+			t.Fatalf("DeleteDocument(%s) = (%v, %v)", string(ids[i]), deleted, err)
+		}
+	}
+	if !col.hasBufferedIndexedDeletesOnly() {
+		t.Fatal("expected first 3 unindexed deletes to remain buffered below threshold")
+	}
+
+	// 4th delete hits threshold 4 and auto-flushes.
+	if deleted, err := col.DeleteDocument(ids[3]); err != nil || !deleted {
+		t.Fatalf("DeleteDocument(k3) = (%v, %v)", deleted, err)
+	}
+	if col.hasBufferedIndexedDeletesOnly() {
+		t.Fatal("expected 4th unindexed delete to trigger automatic threshold flush")
+	}
+	for i := 0; i < 8; i++ {
+		_, found, err := col.GetInto(ids[i], nil)
+		if err != nil {
+			t.Fatalf("GetInto(%s): %v", string(ids[i]), err)
+		}
+		wantFound := i >= 4
+		if found != wantFound {
+			t.Fatalf("GetInto(%s) found=%v, want %v", string(ids[i]), found, wantFound)
+		}
+	}
+}
+
+func TestRelaxedWALOffBufferedDeleteThresholdFlushRollback(t *testing.T) {
+	dir := t.TempDir()
+	db, err := backenddb.Open(backenddb.Options{
+		Dir:        dir,
+		CommandWAL: false,
+		Durability: backenddb.DurabilityWALOffRelaxed,
+	})
+	if err != nil {
+		t.Fatalf("open db: %v", err)
+	}
+	mgr := NewCollectionManager(db)
+	defer func() {
+		_ = mgr.Close()
+		_ = db.Close()
+	}()
+
+	const colName = "wal_off_del_rollback"
+	if _, err := mgr.CreateCollection(&CollectionMeta{
+		Name: colName,
+		Options: CollectionOptions{
+			DocumentFormat:                   DocumentFormatJSON,
+			BufferedIndexedWriteMaxDocuments: 2,
+		},
+	}); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection(colName)
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+
+	if _, err := col.InsertBatch(
+		[][]byte{[]byte("d1"), []byte("d2"), []byte("d3")},
+		[][]byte{[]byte(`{"_id":"d1"}`), []byte(`{"_id":"d2"}`), []byte(`{"_id":"d3"}`)},
+	); err != nil {
+		t.Fatalf("InsertBatch: %v", err)
+	}
+
+	// Delete d1: stays buffered (count=1 < threshold 2).
+	if n, err := col.DeleteBatch([][]byte{[]byte("d1")}); err != nil || n != 1 {
+		t.Fatalf("DeleteBatch(d1) = (%d, %v), want (1, nil)", n, err)
+	}
+	if !col.hasBufferedIndexedDeletesOnly() {
+		t.Fatal("expected d1 delete to stay buffered")
+	}
+
+	// Inject a pre-publication flush failure when d2 triggers the threshold flush (count=2).
+	col.writeDomain.mu.Lock()
+	col.writeDomain.indexedPublishingUnits = []indexedFlushUnit{{}}
+	col.writeDomain.mu.Unlock()
+
+	n, err := col.DeleteBatch([][]byte{[]byte("d2")})
+	if err == nil || n != 0 {
+		t.Fatalf("DeleteBatch(d2) with injected flush error = (%d, %v), want (0, error)", n, err)
+	}
+
+	// Clear injected failure and verify d2 was rolled back (still live!) while d1 remains deleted.
+	col.writeDomain.mu.Lock()
+	col.writeDomain.indexedPublishingUnits = nil
+	col.writeDomain.mu.Unlock()
+
+	if _, found, err := col.GetInto([]byte("d2"), nil); err != nil || !found {
+		t.Fatalf("d2 after failed WAL-off threshold flush: found=%v err=%v, want (true, nil)", found, err)
+	}
+	if _, found, err := col.GetInto([]byte("d1"), nil); err != nil || found {
+		t.Fatalf("d1 after rolled-back d2 flush: found=%v err=%v, want (false, nil)", found, err)
+	}
+
+	// Retrying DeleteBatch(d2) now succeeds and flushes both d1 and d2 cleanly.
+	if n, err := col.DeleteBatch([][]byte{[]byte("d2")}); err != nil || n != 1 {
+		t.Fatalf("DeleteBatch(d2) retry = (%d, %v), want (1, nil)", n, err)
+	}
+	if _, found, err := col.GetInto([]byte("d2"), nil); err != nil || found {
+		t.Fatalf("d2 after retry delete: found=%v err=%v, want (false, nil)", found, err)
+	}
+	if _, found, err := col.GetInto([]byte("d3"), nil); err != nil || !found {
+		t.Fatalf("d3 should remain live: found=%v err=%v, want (true, nil)", found, err)
+	}
+}
