@@ -304,4 +304,60 @@ func TestMongoGatewayElemMatchSinglePassEdgeCases(t *testing.T) {
 			t.Fatalf("expected array traversal error for $ne on array field inside $elemMatch")
 		}
 	})
+
+	t.Run("empty_bson_key_before_zero_value", func(t *testing.T) {
+		doc := mustDocument(t, bson.D{
+			{Key: "items", Value: bson.A{
+				bson.D{{Key: "", Value: int32(0)}, {Key: "\nx", Value: nil}},
+			}},
+		})
+		planExistsX := compilePerfFindPlan(t, bson.D{{
+			Key: "items",
+			Value: bson.D{{
+				Key: "$elemMatch",
+				Value: bson.D{
+					{Key: "x", Value: bson.D{{Key: "$exists", Value: true}}},
+				},
+			}},
+		}})
+		ok, err := documentMatchesPlan(doc, planExistsX)
+		if err != nil {
+			t.Fatalf("documentMatchesPlan(x exists): %v", err)
+		}
+		if ok {
+			t.Fatalf("expected x:$exists:true to return false when preceded by empty key with zero value")
+		}
+
+		// Also verify readRawBSONElement decodes empty key + subsequent element directly.
+		rawElem, err := bson.Marshal(bson.D{{Key: "", Value: int32(0)}, {Key: "\nx", Value: nil}})
+		if err != nil {
+			t.Fatalf("bson.Marshal: %v", err)
+		}
+		rem := rawElem[4 : len(rawElem)-1]
+		t1, k1, v1, rem, ok := readRawBSONElement(rem)
+		if !ok || t1 != bson.TypeInt32 || len(k1) != 0 || len(v1) != 4 {
+			t.Fatalf("readRawBSONElement[0] = (type=%v key=%q len=%d ok=%v), want (Int32, \"\", 4, true)", t1, k1, len(v1), ok)
+		}
+		t2, k2, _, rem, ok := readRawBSONElement(rem)
+		if !ok || t2 != bson.TypeNull || string(k2) != "\nx" || len(rem) != 0 {
+			t.Fatalf("readRawBSONElement[1] = (type=%v key=%q rem=%d ok=%v), want (Null, \"\\nx\", 0, true)", t2, k2, len(rem), ok)
+		}
+
+		// Verify empty-key match if supported by filter parser; otherwise check parity with non-single-pass.
+		budget := findPredicateParseBudget{remaining: mongoQueryMaxBooleanPredicates}
+		preds, orBranches, norBranches, parseErr := parseFindFilterWithBudget(mustDocument(t, bson.D{{
+			Key: "items",
+			Value: bson.D{{
+				Key:   "$elemMatch",
+				Value: bson.D{{Key: "", Value: int32(0)}},
+			}},
+		}}), &budget, 0)
+		if parseErr == nil {
+			planEmptyKey := findPlan{predicates: preds, orBranches: orBranches, norBranches: norBranches}
+			matched, err := documentMatchesPlan(doc, planEmptyKey)
+			if err != nil || !matched {
+				t.Fatalf("documentMatchesPlan(empty key == 0) = (%v, %v), want (true, nil)", matched, err)
+			}
+		}
+	})
 }

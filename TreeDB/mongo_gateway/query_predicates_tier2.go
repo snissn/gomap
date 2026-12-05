@@ -1064,7 +1064,9 @@ func readRawBSONElement(rem []byte) (t bson.Type, key []byte, valData []byte, ne
 	t = bson.Type(rem[0])
 	rem = rem[1:]
 	var nul int
-	if len(rem) > 1 && rem[1] == 0 {
+	if rem[0] == 0 {
+		nul = 0
+	} else if len(rem) > 1 && rem[1] == 0 {
 		nul = 1
 	} else {
 		nul = bytes.IndexByte(rem, 0)
