@@ -61,6 +61,44 @@ func (c *Collection) ScanBorrowedDocumentsParallel(
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	if c.RLSEnabled() {
+		p, policy, bypass, rlsErr := c.ResolveRLSPrincipal(ctx)
+		if rlsErr != nil {
+			return rlsErr
+		}
+		if !bypass {
+			format := c.rlsDocFormat()
+			origWorkerFn := workerFn
+			workerFn = func(workerID int, next func() (BorrowedDocumentRecord, bool, error)) error {
+				var mat *StoredDocumentJSONMaterializer
+				if format == DocumentFormatTemplateV1 {
+					var matErr error
+					mat, matErr = c.NewStoredDocumentJSONMaterializer()
+					if matErr != nil {
+						return matErr
+					}
+					defer func() { _ = mat.Close() }()
+				}
+				var jsonScratch []byte
+				filteredNext := func() (BorrowedDocumentRecord, bool, error) {
+					for {
+						rec, ok, err := next()
+						if err != nil || !ok {
+							return rec, ok, err
+						}
+						allowed, rlsCheckErr := c.checkRLSReadWithMaterializer(ctx, p, policy, format, rec.Document, mat, &jsonScratch)
+						if rlsCheckErr != nil {
+							return BorrowedDocumentRecord{}, false, rlsCheckErr
+						}
+						if allowed {
+							return rec, true, nil
+						}
+					}
+				}
+				return origWorkerFn(workerID, filteredNext)
+			}
+		}
+	}
 	workers := opts.Workers
 	if workers <= 0 {
 		workers = runtime.GOMAXPROCS(0)

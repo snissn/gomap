@@ -125,6 +125,61 @@ func (c *Collection) RunCoveringIndexQuery(ctx context.Context, req CoveringInde
 	if req.MaxScanEntries < 0 {
 		return CoveringIndexQueryResult{}, errors.New("collections: covering index query max scan entries cannot be negative")
 	}
+	if c.RLSEnabled() {
+		p, policy, bypass, rlsErr := c.ResolveRLSPrincipal(ctx)
+		if rlsErr != nil {
+			return CoveringIndexQueryResult{}, rlsErr
+		}
+		if !bypass {
+			if policy.ReadPredicate != nil {
+				return CoveringIndexQueryResult{}, ErrRLSDenied
+			}
+			// Require the covering index to enforce strict leading equality on
+			// the tenant field for the authenticated principal.
+			meta := c.currentMeta()
+			var idxDef IndexDefinition
+			foundIdx := false
+			for _, candidate := range meta.Indexes {
+				if candidate.Name == req.IndexName {
+					idxDef = candidate
+					foundIdx = true
+					break
+				}
+			}
+			if !foundIdx {
+				return CoveringIndexQueryResult{}, ErrIndexNotFound
+			}
+			tenantField := policy.EffectiveTenantField()
+			compFields := make([]string, 0, max(1, len(idxDef.Components)))
+			if len(idxDef.Components) > 0 {
+				for _, comp := range idxDef.Components {
+					compFields = append(compFields, comp.Field)
+				}
+			} else if idxDef.Field != "" {
+				compFields = append(compFields, idxDef.Field)
+			}
+			tenantBound := false
+			for i, field := range compFields {
+				if field == tenantField {
+					if i < len(req.Prefix) {
+						if s, ok := req.Prefix[i].(string); ok && s == p.TenantID {
+							tenantBound = true
+						}
+					} else if i == len(req.Prefix) && !req.Lower.Unbounded && !req.Upper.Unbounded && req.Lower.Inclusive && req.Upper.Inclusive {
+						if ls, lok := req.Lower.Value.(string); lok && ls == p.TenantID {
+							if us, uok := req.Upper.Value.(string); uok && us == p.TenantID {
+								tenantBound = true
+							}
+						}
+					}
+					break
+				}
+			}
+			if !tenantBound {
+				return CoveringIndexQueryResult{}, ErrRLSDenied
+			}
+		}
+	}
 
 	if c.nativeJSON != nil {
 		return c.runNativeCoveringIndexQuery(ctx, req)

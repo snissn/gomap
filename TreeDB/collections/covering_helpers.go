@@ -1324,6 +1324,48 @@ func primaryKeyRangeScanBounds(opts PrimaryKeyRangeScanOptions) (startBound, end
 // views valid only until fn returns. Callers must not mutate or retain either
 // slice, and must not reenter Collection from within fn.
 func (c *Collection) ScanBorrowedDocumentsRangeFunc(opts PrimaryKeyRangeScanOptions, maxDocuments int, fn func(BorrowedDocumentRecord) (bool, error)) (bool, error) {
+	if c.RLSEnabled() {
+		return false, ErrRLSMissingPrincipal
+	}
+	return c.scanBorrowedDocumentsRangeFuncUnchecked(opts, maxDocuments, fn)
+}
+
+// ScanBorrowedDocumentsRangeFuncContext is the context-aware form of
+// ScanBorrowedDocumentsRangeFunc that enforces RLS when enabled.
+func (c *Collection) ScanBorrowedDocumentsRangeFuncContext(ctx context.Context, opts PrimaryKeyRangeScanOptions, maxDocuments int, fn func(BorrowedDocumentRecord) (bool, error)) (bool, error) {
+	if !c.RLSEnabled() {
+		return c.scanBorrowedDocumentsRangeFuncUnchecked(opts, maxDocuments, fn)
+	}
+	p, policy, bypass, err := c.ResolveRLSPrincipal(ctx)
+	if err != nil {
+		return false, err
+	}
+	if bypass {
+		return c.scanBorrowedDocumentsRangeFuncUnchecked(opts, maxDocuments, fn)
+	}
+	format := c.rlsDocFormat()
+	var mat *StoredDocumentJSONMaterializer
+	if format == DocumentFormatTemplateV1 {
+		mat, err = c.NewStoredDocumentJSONMaterializer()
+		if err != nil {
+			return false, err
+		}
+		defer func() { _ = mat.Close() }()
+	}
+	var jsonScratch []byte
+	return c.scanBorrowedDocumentsRangeFuncUnchecked(opts, maxDocuments, func(rec BorrowedDocumentRecord) (bool, error) {
+		allowed, rlsErr := c.checkRLSReadWithMaterializer(ctx, p, policy, format, rec.Document, mat, &jsonScratch)
+		if rlsErr != nil {
+			return false, rlsErr
+		}
+		if !allowed {
+			return true, nil
+		}
+		return fn(rec)
+	})
+}
+
+func (c *Collection) scanBorrowedDocumentsRangeFuncUnchecked(opts PrimaryKeyRangeScanOptions, maxDocuments int, fn func(BorrowedDocumentRecord) (bool, error)) (bool, error) {
 	if c == nil {
 		return false, errCollectionNil
 	}

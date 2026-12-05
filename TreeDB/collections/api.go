@@ -12745,6 +12745,9 @@ func (c *Collection) insertBatchUnchecked(ids, documents [][]byte) ([][]byte, er
 // stats from its successful insert attempt. LastInsertStats remains available
 // for legacy callers, but is not safe for attributing concurrent requests.
 func (c *Collection) InsertBatchWithStats(ids, documents [][]byte) ([][]byte, CollectionInsertStats, error) {
+	if c.RLSEnabled() {
+		return nil, CollectionInsertStats{}, ErrRLSMissingPrincipal
+	}
 	return c.insertBatchWithStats(ids, documents)
 }
 
@@ -12753,6 +12756,9 @@ func (c *Collection) InsertBatchWithStats(ids, documents [][]byte) ([][]byte, Co
 // column into the existing typed-storage write plan. The collection still owns
 // duplicate, command-WAL, schema, and publication validation.
 func (c *Collection) InsertBatchWithStatsValidatedFloat32Projection(ids, documents [][]byte, column string, metric VectorMetric, vectors [][]float32, retainedJSONOption ...[][]byte) ([][]byte, CollectionInsertStats, error) {
+	if c.RLSEnabled() {
+		return nil, CollectionInsertStats{}, ErrRLSMissingPrincipal
+	}
 	if len(retainedJSONOption) > 1 {
 		return nil, CollectionInsertStats{}, errors.New("collections: validated float32 projection accepts at most one retained JSON batch")
 	}
@@ -12816,6 +12822,9 @@ func (c *Collection) insertBatchWithStats(ids, documents [][]byte) ([][]byte, Co
 // EncodeDocument calls on the same encoder can then emit compact TD1D stored
 // documents directly instead of hash-addressed TD1H insert documents.
 func (c *Collection) InsertBatchWithTemplateV1Encoder(ids, documents [][]byte, encoder *TemplateV1Encoder) ([][]byte, error) {
+	if c.RLSEnabled() {
+		return nil, ErrRLSMissingPrincipal
+	}
 	return c.insertBatchWithTemplateV1EncoderTrusted(ids, documents, encoder, false)
 }
 
@@ -12848,6 +12857,9 @@ func (c *Collection) insertBatchWithTemplateV1EncoderTrusted(ids, documents [][]
 // BSON while parsing the request and need to avoid a duplicate full-document
 // validation pass on the insert hot path.
 func (c *Collection) InsertBatchValidatedBSON(ids, documents [][]byte) ([][]byte, error) {
+	if c.RLSEnabled() {
+		return nil, ErrRLSMissingPrincipal
+	}
 	if c != nil && c.nativeJSON != nil {
 		return c.nativeInsertBatchWithJournalTrusted(ids, documents, nil, nil, true, false, true, nil)
 	}
@@ -12872,6 +12884,9 @@ func (c *Collection) InsertBatchValidatedBSON(ids, documents [][]byte) ([][]byte
 // Default insert APIs and direct Sync retain their existing physical contract.
 // A selected error is terminal. IDs still report proved logical installation.
 func (c *Collection) InsertBatchValidatedBSONWithJournalReceipt(ids, documents [][]byte) (resultIDs [][]byte, completion backenddb.NativeJournalCompletion, err error) {
+	if c.RLSEnabled() {
+		return nil, completion, ErrRLSMissingPrincipal
+	}
 	if c == nil {
 		return nil, completion, errCollectionNil
 	}
@@ -12897,6 +12912,9 @@ func (c *Collection) InsertBatchValidatedBSONWithJournalReceipt(ids, documents [
 // gateways that discard returned document IDs while participating in shared
 // standalone durable journal completion.
 func (c *Collection) InsertBatchValidatedBSONNoResultIDsWithJournalReceipt(ids, documents [][]byte) (completion backenddb.NativeJournalCompletion, err error) {
+	if c.RLSEnabled() {
+		return completion, ErrRLSMissingPrincipal
+	}
 	if c == nil {
 		return completion, errCollectionNil
 	}
@@ -13054,6 +13072,9 @@ func (c *Collection) preflightReplaceBatchConflictsLocked(ownedItems []updateBat
 // Live append owners use WithPreparedCommandWALMutation before Append; ordinary callers use InsertBatch or
 // InsertBatchValidatedBSON so the collection owns command-WAL creation.
 func (c *Collection) InsertBatchWithCommandWALIntent(ids, documents [][]byte, trustedValidBSON bool, commandWALIntent *backenddb.CommandWALIntent) ([][]byte, error) {
+	if c.RLSEnabled() {
+		return nil, ErrRLSMissingPrincipal
+	}
 	if commandWALIntent == nil {
 		return nil, errors.New("collections: InsertBatchWithCommandWALIntent requires command WAL intent")
 	}
@@ -13077,6 +13098,9 @@ func (c *Collection) InsertBatchWithCommandWALIntent(ids, documents [][]byte, tr
 // non-BSON wire documents and returns the ordinary owned result IDs.
 // Validated BSON wire documents use InsertBatchValidatedBSON.
 func (c *Collection) InsertBatchFromWire(ids, documents [][]byte) ([][]byte, error) {
+	if c.RLSEnabled() {
+		return nil, ErrRLSMissingPrincipal
+	}
 	if c != nil && c.nativeJSON != nil {
 		return c.nativeInsertBatch(ids, documents, false)
 	}
@@ -26497,6 +26521,9 @@ func (c *Collection) FindDocumentsByIndexRange(indexName string, opts IndexRange
 // Descending scans are not supported, and opts.Limit must be positive. General
 // callers should use FindDocumentsByIndexRange.
 func (c *Collection) ScanBorrowedDocumentsByIndexRange(indexName string, opts IndexRangeOptions, fn func(BorrowedDocumentRecord) (bool, error)) (bool, error) {
+	if c.RLSEnabled() {
+		return false, ErrRLSMissingPrincipal
+	}
 	if fn == nil {
 		return false, errors.New("collections: nil borrowed index document range callback")
 	}

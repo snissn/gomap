@@ -1358,7 +1358,7 @@ func (cp *CompiledPlan) execPrimaryKeyRange(ctx context.Context, stats *Executio
 			scratch.GroupKeys = scratch.GroupKeys[:len(cp.groupKeys)]
 		}
 		var scanned int64
-		_, err = cp.col.ScanBorrowedDocumentsRangeFunc(scanOpts, math.MaxInt, func(rec collections.BorrowedDocumentRecord) (bool, error) {
+		_, err = cp.col.ScanBorrowedDocumentsRangeFuncContext(ctx, scanOpts, math.MaxInt, func(rec collections.BorrowedDocumentRecord) (bool, error) {
 			if scanned&1023 == 0 {
 				if err := ctx.Err(); err != nil {
 					return false, err
@@ -1432,7 +1432,7 @@ func (cp *CompiledPlan) execPrimaryKeyRange(ctx context.Context, stats *Executio
 	var stagedMem int64
 	var scanned int64
 
-	_, err := cp.col.ScanBorrowedDocumentsRangeFunc(scanOpts, math.MaxInt, func(rec collections.BorrowedDocumentRecord) (bool, error) {
+	_, err := cp.col.ScanBorrowedDocumentsRangeFuncContext(ctx, scanOpts, math.MaxInt, func(rec collections.BorrowedDocumentRecord) (bool, error) {
 		if scanned&1023 == 0 {
 			if err := ctx.Err(); err != nil {
 				return false, err

@@ -108,6 +108,9 @@ func (m *CollectionManager) openNativeCollection(name string) (collection *Colle
 // InsertBatchValidatedBSONNoResultIDs inserts validated BSON documents without
 // cloning response document IDs when the caller discards the returned slice.
 func (c *Collection) InsertBatchValidatedBSONNoResultIDs(ids, documents [][]byte) error {
+	if c.RLSEnabled() {
+		return ErrRLSMissingPrincipal
+	}
 	if c != nil && c.nativeJSON != nil {
 		_, err := c.nativeInsertBatchWithJournalTrusted(ids, documents, nil, nil, false, true, true, nil)
 		return err
