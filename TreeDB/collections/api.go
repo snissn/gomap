@@ -27130,9 +27130,9 @@ func (c *Collection) scanIndexRange(indexName string, opts IndexRangeOptions, fn
 const (
 	seenIDTableInitialSlots = 1024
 	seenIDTableMaxInitSlots = 65536
-	seenIDTableMaxPoolSlots = 262144  // 262144 * 16B = 4 MiB
-	seenIDTableMaxPoolSlab  = 4 << 20 // 4 MiB
-	seenIDTableInitialSlab  = 8 << 10 // 8 KiB
+	seenIDTableMaxPoolSlots = 1 << 20  // 1,048,576 * 16B = 16 MiB
+	seenIDTableMaxPoolSlab  = 16 << 20 // 16 MiB
+	seenIDTableInitialSlab  = 8 << 10  // 8 KiB
 )
 
 type seenIDSlot struct {

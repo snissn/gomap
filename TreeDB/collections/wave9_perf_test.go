@@ -785,3 +785,127 @@ func TestWave92PostingBlockTightSummaryZeroLookupSkip(t *testing.T) {
 	}
 	verifyORBlockMax("reopened", reopenedCol)
 }
+
+func makeWave10BenchIDs(n int) [][]byte {
+	const idLen = 11 // "doc-0000000" -> 400k * 11B = 4.4 MB (> old 4 MiB slab cap)
+	buf := make([]byte, n*idLen)
+	ids := make([][]byte, n)
+	for i := 0; i < n; i++ {
+		off := i * idLen
+		b := buf[off : off+idLen]
+		b[0], b[1], b[2], b[3] = 'd', 'o', 'c', '-'
+		v := i
+		for j := idLen - 1; j >= 4; j-- {
+			b[j] = byte('0' + v%10)
+			v /= 10
+		}
+		ids[i] = b
+	}
+	return ids
+}
+
+func TestWave10SeenIDSetPool400kReuse(t *testing.T) {
+	const totalUnique = 400_000
+	ids := makeWave10BenchIDs(totalUnique)
+
+	runPass := func() (*seenIDTable, int, int) {
+		var s seenIDSet
+		uniqueCount := 0
+		dupCount := 0
+		for i, id := range ids {
+			if s.add(id, 0) {
+				uniqueCount++
+			} else {
+				dupCount++
+			}
+			// Inject deterministic duplicates on every 8th ID.
+			if i&7 == 0 {
+				if s.add(id, 0) {
+					uniqueCount++
+				} else {
+					dupCount++
+				}
+			}
+		}
+		tbl := s.table
+		s.release()
+		return tbl, uniqueCount, dupCount
+	}
+
+	wantDups := (totalUnique + 7) / 8
+
+	// Warm pass allocates and grows the table to 1M slots (~16 MiB) and >4 MiB slab.
+	tbl1, uniq1, dup1 := runPass()
+	if uniq1 != totalUnique || dup1 != wantDups {
+		t.Fatalf("pass 1 counts: unique=%d (want %d) dup=%d (want %d)", uniq1, totalUnique, dup1, wantDups)
+	}
+	if tbl1 == nil {
+		t.Fatal("expected non-nil seenIDTable")
+	}
+	if len(tbl1.slots) != 1<<20 {
+		t.Fatalf("expected 1M slots (1<<20), got %d", len(tbl1.slots))
+	}
+	if cap(tbl1.slab) <= 4<<20 || cap(tbl1.slab) > seenIDTableMaxPoolSlab {
+		t.Fatalf("unexpected slab cap=%d (want > 4 MiB and <= %d)", cap(tbl1.slab), seenIDTableMaxPoolSlab)
+	}
+
+	// Second pass verifies exact dedup counts after generation bump and pool reuse.
+	tbl2, uniq2, dup2 := runPass()
+	if uniq2 != totalUnique || dup2 != wantDups {
+		t.Fatalf("pass 2 counts: unique=%d (want %d) dup=%d (want %d)", uniq2, totalUnique, dup2, wantDups)
+	}
+	if !collectionsRaceEnabled {
+		// Under -race, sync.Pool.Put intentionally drops ~25% of entries and
+		// AllocsPerRun is not stable; assert strict reuse and 0 allocs/op when
+		// running without the race detector.
+		if tbl2 != tbl1 {
+			t.Fatalf("expected pooled seenIDTable reuse (%p != %p)", tbl2, tbl1)
+		}
+
+		// Warm calls must allocate 0 allocs/op.
+		allocs := testing.AllocsPerRun(2, func() {
+			var s seenIDSet
+			uniq := 0
+			for _, id := range ids {
+				if s.add(id, 0) {
+					uniq++
+				}
+			}
+			s.release()
+			if uniq != totalUnique {
+				t.Fatalf("warm pass unique=%d want %d", uniq, totalUnique)
+			}
+		})
+		if allocs != 0 {
+			t.Fatalf("expected 0 allocs/op on warm 400k seenIDSet reuse, got %.1f", allocs)
+		}
+	}
+}
+
+func BenchmarkWave10SeenIDSet400k(b *testing.B) {
+	const totalUnique = 400_000
+	ids := makeWave10BenchIDs(totalUnique)
+
+	// Warm the pool once before timing so steady-state reuse is measured.
+	var warm seenIDSet
+	for _, id := range ids {
+		warm.add(id, 0)
+	}
+	warm.release()
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		var s seenIDSet
+		uniq := 0
+		for _, id := range ids {
+			if s.add(id, 0) {
+				uniq++
+			}
+		}
+		s.release()
+		if uniq != totalUnique {
+			b.Fatalf("unique=%d want %d", uniq, totalUnique)
+		}
+	}
+}
