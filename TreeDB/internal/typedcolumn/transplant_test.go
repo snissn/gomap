@@ -611,6 +611,9 @@ func TestTypedColumnTransplantNoProductionPublication(t *testing.T) {
 	collectionsDir := filepath.Join(repoRoot, "TreeDB", "collections")
 	allowedImports := map[string]struct{}{
 		filepath.Clean(filepath.Join(collectionsDir, "typed_column_adapter.go")): {},
+		// #6310 compact read-only scalar decoder for insert-only compaction
+		// merge without changing publication ownership.
+		filepath.Clean(filepath.Join(collectionsDir, "typed_column_compact_decode.go")): {},
 		// #5139 reuses the existing BuildCodec in the maintained typed-column
 		// publisher and its captured-prefix materializer. These exact seams
 		// retain the existing asset manager and root publication authority.
