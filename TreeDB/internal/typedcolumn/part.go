@@ -464,6 +464,112 @@ func (s *ColumnPartScanner) ScanProjectedInto(dst map[string][]int64, columns []
 	return out, nil
 }
 
+// ScanProjectedGranulesInto scans only the blocks where keepBlock[bi] is true
+// across all requested columns, packing surviving rows contiguously into dst.
+// Every projected column must share identical block counts and (FirstRow, RowCount)
+// boundaries for kept blocks; otherwise it falls back to ScanProjectedInto.
+func (s *ColumnPartScanner) ScanProjectedGranulesInto(dst map[string][]int64, columns []string, keepBlock []bool) (ProjectedScanResult, bool, error) {
+	if s.part == nil {
+		return ProjectedScanResult{}, false, errors.New("typedcolumn: nil part scanner")
+	}
+	if len(keepBlock) == 0 {
+		res, err := s.ScanProjectedInto(dst, columns)
+		return res, false, err
+	}
+	projection, err := s.validateProjection(columns)
+	if err != nil {
+		return ProjectedScanResult{}, false, err
+	}
+	if len(projection) == 0 {
+		return ProjectedScanResult{Columns: dst}, true, nil
+	}
+	// Verify all projected columns share identical block count and kept-block row ranges.
+	firstCol, ok := s.part.Columns[projection[0]]
+	if !ok || len(firstCol.Blocks) != len(keepBlock) {
+		res, err := s.ScanProjectedInto(dst, columns)
+		return res, false, err
+	}
+	keptRows := 0
+	keptBlocks := 0
+	for bi, keep := range keepBlock {
+		if keep {
+			keptRows += firstCol.Blocks[bi].Descriptor.RowCount
+			keptBlocks++
+		}
+	}
+	for _, name := range projection[1:] {
+		col, ok := s.part.Columns[name]
+		if !ok || len(col.Blocks) != len(keepBlock) {
+			res, err := s.ScanProjectedInto(dst, columns)
+			return res, false, err
+		}
+		for bi, keep := range keepBlock {
+			if !keep {
+				continue
+			}
+			a := firstCol.Blocks[bi].Descriptor
+			b := col.Blocks[bi].Descriptor
+			if a.FirstRow != b.FirstRow || a.RowCount != b.RowCount {
+				res, err := s.ScanProjectedInto(dst, columns)
+				return res, false, err
+			}
+		}
+	}
+	if dst == nil {
+		dst = make(map[string][]int64, len(projection))
+	}
+	out := ProjectedScanResult{
+		Rows:    keptRows,
+		Columns: dst,
+		Diagnostics: PartScanDiagnostics{
+			RowsScanned:        keptRows,
+			ColumnsProjected:   len(projection),
+			GranulesConsidered: len(s.part.Descriptor.Granules),
+		},
+	}
+	next := make(map[string][]int64, len(projection))
+	for _, name := range projection {
+		col := s.part.Columns[name]
+		vals := dst[name]
+		if cap(vals) < keptRows {
+			vals = make([]int64, 0, keptRows)
+		} else {
+			vals = vals[:0]
+		}
+		var colGranules int
+		for bi, keep := range keepBlock {
+			if !keep {
+				continue
+			}
+			block := col.Blocks[bi]
+			decoded, err := s.decodeBlock(col.Definition.Type, block.Granule)
+			if err != nil {
+				return ProjectedScanResult{}, true, err
+			}
+			if len(decoded) != block.Descriptor.RowCount {
+				return ProjectedScanResult{}, true, fmt.Errorf("typedcolumn: block rows=%d decoded=%d", block.Descriptor.RowCount, len(decoded))
+			}
+			vals = append(vals, decoded...)
+			out.Diagnostics.BlocksDecoded++
+			out.Diagnostics.BytesDecoded += block.Granule.RawBytes
+			colGranules += block.Descriptor.LastGranule - block.Descriptor.FirstGranule + 1
+		}
+		if colGranules > out.Diagnostics.GranulesDecoded {
+			out.Diagnostics.GranulesDecoded = colGranules
+		}
+		next[name] = vals
+	}
+	for name := range dst {
+		if _, ok := next[name]; !ok {
+			delete(dst, name)
+		}
+	}
+	for name, values := range next {
+		dst[name] = values
+	}
+	return out, true, nil
+}
+
 func (s *ColumnPartScanner) ScanProjectedRows(columns []string, rows []int) (ProjectedScanResult, error) {
 	return s.ScanProjectedRowsInto(make(map[string][]int64, len(columns)), columns, rows)
 }

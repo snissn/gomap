@@ -10129,6 +10129,161 @@ func typedColumnAdapterParseProjectedPart(
 // typedColumnAdapterDecodeProjectedBatch decodes only the requested columns of
 // part into batch, reusing worker-local ScanProjectedInto buffers and
 // pre-converting dictionary strings to []byte once per part.
+func typedColumnAdapterComputeBlockMask(
+	part *typedColumnAdapterPart,
+	preds []ColumnZonePredicate,
+) (keepBlock []bool, keptBlocks int, totalBlocks int, active bool) {
+	if part == nil || part.Part == nil || len(preds) == 0 {
+		return nil, 0, 0, false
+	}
+	for _, pred := range preds {
+		if pred.IsString {
+			col, ok := part.columnByName(pred.Column)
+			if !ok || !col.Field.Dictionary || col.Field.Nullable || col.Definition.Encoding != typedcolumn.EncodingLowCardinalityUint32 || len(col.Dictionary) == 0 {
+				continue
+			}
+			pc, ok := part.Part.Columns[col.Definition.Name]
+			if !ok || len(pc.Blocks) <= 1 {
+				continue
+			}
+			if keepBlock == nil {
+				totalBlocks = len(pc.Blocks)
+				keepBlock = make([]bool, totalBlocks)
+				for i := range keepBlock {
+					keepBlock[i] = true
+				}
+			} else if len(pc.Blocks) != totalBlocks {
+				continue
+			}
+			switch pred.Op {
+			case ColumnZoneOpEq:
+				code, exists := col.Dictionary[pred.StrVal]
+				if !exists {
+					for i := range keepBlock {
+						keepBlock[i] = false
+					}
+					return keepBlock, 0, totalBlocks, true
+				}
+				for bi, blk := range pc.Blocks {
+					if !keepBlock[bi] || !blk.Granule.HasMinMax {
+						continue
+					}
+					if code < blk.Granule.Min || code > blk.Granule.Max {
+						keepBlock[bi] = false
+					}
+				}
+			case ColumnZoneOpIn:
+				if pred.Negated {
+					continue
+				}
+				var codes []int64
+				for _, cand := range pred.StrSet {
+					if code, exists := col.Dictionary[cand]; exists {
+						codes = append(codes, code)
+					}
+				}
+				if len(codes) == 0 {
+					for i := range keepBlock {
+						keepBlock[i] = false
+					}
+					return keepBlock, 0, totalBlocks, true
+				}
+				for bi, blk := range pc.Blocks {
+					if !keepBlock[bi] || !blk.Granule.HasMinMax {
+						continue
+					}
+					anyIn := false
+					for _, code := range codes {
+						if code >= blk.Granule.Min && code <= blk.Granule.Max {
+							anyIn = true
+							break
+						}
+					}
+					if !anyIn {
+						keepBlock[bi] = false
+					}
+				}
+			}
+			continue
+		}
+
+		colMeta, hasColMeta := part.columnByName(pred.Column)
+		if !hasColMeta || colMeta.Field.Nullable || projectedColumnKindForValueType(colMeta.Field.ValueType) != ProjectedColumnInt64 {
+			continue
+		}
+		pc, ok := part.Part.Columns[colMeta.Definition.Name]
+		if !ok || len(pc.Blocks) <= 1 {
+			continue
+		}
+		if keepBlock == nil {
+			totalBlocks = len(pc.Blocks)
+			keepBlock = make([]bool, totalBlocks)
+			for i := range keepBlock {
+				keepBlock[i] = true
+			}
+		} else if len(pc.Blocks) != totalBlocks {
+			continue
+		}
+		for bi, blk := range pc.Blocks {
+			if !keepBlock[bi] || !blk.Granule.HasMinMax {
+				continue
+			}
+			minV, maxV := blk.Granule.Min, blk.Granule.Max
+			switch pred.Op {
+			case ColumnZoneOpEq:
+				if pred.IntVal < minV || pred.IntVal > maxV {
+					keepBlock[bi] = false
+				}
+			case ColumnZoneOpNeq:
+				if minV == maxV && minV == pred.IntVal && blk.Granule.NullCount == 0 {
+					keepBlock[bi] = false
+				}
+			case ColumnZoneOpLt:
+				if minV >= pred.IntVal {
+					keepBlock[bi] = false
+				}
+			case ColumnZoneOpLte:
+				if minV > pred.IntVal {
+					keepBlock[bi] = false
+				}
+			case ColumnZoneOpGt:
+				if maxV <= pred.IntVal {
+					keepBlock[bi] = false
+				}
+			case ColumnZoneOpGte:
+				if maxV < pred.IntVal {
+					keepBlock[bi] = false
+				}
+			case ColumnZoneOpIn:
+				if !pred.Negated && len(pred.IntSet) > 0 {
+					anyIn := false
+					for _, cand := range pred.IntSet {
+						if cand >= minV && cand <= maxV {
+							anyIn = true
+							break
+						}
+					}
+					if !anyIn {
+						keepBlock[bi] = false
+					}
+				}
+			}
+		}
+	}
+	if keepBlock == nil {
+		return nil, 0, 0, false
+	}
+	for _, keep := range keepBlock {
+		if keep {
+			keptBlocks++
+		}
+	}
+	if keptBlocks == totalBlocks {
+		return nil, totalBlocks, totalBlocks, false
+	}
+	return keepBlock, keptBlocks, totalBlocks, true
+}
+
 func typedColumnAdapterDecodeProjectedBatch(
 	part *typedColumnAdapterPart,
 	names []string,
@@ -10137,6 +10292,19 @@ func typedColumnAdapterDecodeProjectedBatch(
 	scanColNames *[]string,
 	batch *ProjectedColumnBatch,
 ) error {
+	_, _, err := typedColumnAdapterDecodeProjectedBatchWithMask(part, names, fields, scanDst, scanColNames, nil, batch)
+	return err
+}
+
+func typedColumnAdapterDecodeProjectedBatchWithMask(
+	part *typedColumnAdapterPart,
+	names []string,
+	fields []TypedStorageField,
+	scanDst map[string][]int64,
+	scanColNames *[]string,
+	keepBlock []bool,
+	batch *ProjectedColumnBatch,
+) (int, bool, error) {
 	scanner := part.Part.NewScanner()
 	rowCount := batch.Rows
 
@@ -10148,7 +10316,7 @@ func typedColumnAdapterDecodeProjectedBatch(
 		}
 		col, ok := part.columnByName(name)
 		if !ok {
-			return fmt.Errorf("collections: columnar scan missing column %q", name)
+			return 0, false, fmt.Errorf("collections: columnar scan missing column %q", name)
 		}
 		switch field.ValueType {
 		case ColumnStoreValueInt64, ColumnStoreValueBool:
@@ -10162,11 +10330,20 @@ func typedColumnAdapterDecodeProjectedBatch(
 	*scanColNames = batchNames
 
 	var scanned typedcolumn.ProjectedScanResult
+	prunedUsed := false
 	if len(batchNames) > 0 {
 		var err error
-		scanned, err = scanner.ScanProjectedInto(scanDst, batchNames)
+		if len(keepBlock) > 0 && len(batchNames) == len(names) {
+			scanned, prunedUsed, err = scanner.ScanProjectedGranulesInto(scanDst, batchNames, keepBlock)
+		} else {
+			scanned, err = scanner.ScanProjectedInto(scanDst, batchNames)
+		}
 		if err != nil {
-			return err
+			return 0, false, err
+		}
+		if prunedUsed {
+			rowCount = scanned.Rows
+			batch.Rows = rowCount
 		}
 	}
 
@@ -10174,7 +10351,7 @@ func typedColumnAdapterDecodeProjectedBatch(
 		field := fields[i]
 		col, ok := part.columnByName(name)
 		if !ok {
-			return fmt.Errorf("collections: columnar scan missing column %q", name)
+			return 0, false, fmt.Errorf("collections: columnar scan missing column %q", name)
 		}
 		prev := batch.Columns[i]
 		dst := ProjectedColumnSlice{
@@ -10281,7 +10458,7 @@ func typedColumnAdapterDecodeProjectedBatch(
 				if col.Definition.Encoding == typedcolumn.EncodingRawBytesOffsets {
 					bc, err := part.Part.BytesColumn(col.Definition.Name, nil, nil)
 					if err != nil {
-						return err
+						return 0, false, err
 					}
 					strs := prev.Strings
 					if cap(strs) < bc.Rows {
@@ -10292,7 +10469,7 @@ func typedColumnAdapterDecodeProjectedBatch(
 					for r := 0; r < bc.Rows; r++ {
 						rowBytes, err := bc.Row(r)
 						if err != nil {
-							return err
+							return 0, false, err
 						}
 						strs[r] = string(rowBytes)
 					}
@@ -10304,7 +10481,7 @@ func typedColumnAdapterDecodeProjectedBatch(
 			case ColumnStoreValueBytes:
 				bc, err := part.Part.BytesColumn(col.Definition.Name, nil, nil)
 				if err != nil {
-					return err
+					return 0, false, err
 				}
 				out := prev.Bytes
 				if cap(out) < bc.Rows {
@@ -10315,7 +10492,7 @@ func typedColumnAdapterDecodeProjectedBatch(
 				for r := 0; r < bc.Rows; r++ {
 					rowBytes, err := bc.Row(r)
 					if err != nil {
-						return err
+						return 0, false, err
 					}
 					out[r] = rowBytes
 				}
@@ -10328,10 +10505,10 @@ func typedColumnAdapterDecodeProjectedBatch(
 		// Generic fallback for nullable columns, floats, narrow ints, or alternative encodings.
 		vals, err := part.scanColumnValues(col.Definition.Name)
 		if err != nil {
-			return err
+			return 0, false, err
 		}
 		if len(vals) != rowCount {
-			return fmt.Errorf("collections: columnar scan column %q rows=%d want %d", name, len(vals), rowCount)
+			return 0, false, fmt.Errorf("collections: columnar scan column %q rows=%d want %d", name, len(vals), rowCount)
 		}
 		valid := make([]bool, rowCount)
 		missing := make([]bool, rowCount)
@@ -10365,7 +10542,7 @@ func typedColumnAdapterDecodeProjectedBatch(
 				case ColumnStoreValueUint64:
 					// query.Value represents integers as signed int64; fail closed if a uint64 exceeds MaxInt64.
 					if v.Uint64 > math.MaxInt64 {
-						return fmt.Errorf("%w: uint64 value %d in column %q exceeds int64 range", ErrColumnQueryPlanUnsupported, v.Uint64, name)
+						return 0, false, fmt.Errorf("%w: uint64 value %d in column %q exceeds int64 range", ErrColumnQueryPlanUnsupported, v.Uint64, name)
 					}
 					ints[r] = int64(v.Uint64)
 				case ColumnStoreValueUint32:
@@ -10460,7 +10637,7 @@ func typedColumnAdapterDecodeProjectedBatch(
 		}
 		batch.Columns[i] = dst
 	}
-	return nil
+	return scanned.Diagnostics.GranulesDecoded, prunedUsed, nil
 }
 
 // typedColumnAdapterInt64Stats returns the persisted int64 ColumnStats for
@@ -10487,7 +10664,10 @@ func typedColumnAdapterPartMatchesZone(
 	for _, pred := range preds {
 		if pred.IsString {
 			col, ok := part.columnByName(pred.Column)
-			if !ok || !col.Field.Dictionary || col.Field.Nullable || len(col.Dictionary) == 0 {
+			if !ok || !col.Field.Dictionary || len(col.Dictionary) == 0 {
+				continue
+			}
+			if col.Field.Nullable && (pred.Op == ColumnZoneOpNeq || pred.Negated) {
 				continue
 			}
 			matched := false

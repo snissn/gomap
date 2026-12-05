@@ -721,7 +721,14 @@ func parseColumnsAndSortKey(spec fdwTableSpec) ([]collections.ColumnStoreColumn,
 		}
 		vectorDims := 0
 		var owner collections.TypedStorageFieldOwner
-		if vt == collections.ColumnStoreValueFloat32Vector {
+		switch vt {
+		case collections.ColumnStoreValueBool,
+			collections.ColumnStoreValueInt64,
+			collections.ColumnStoreValueFloat32,
+			collections.ColumnStoreValueDouble,
+			collections.ColumnStoreValueString:
+			owner = collections.TypedStorageOwnerColumnPart
+		case collections.ColumnStoreValueFloat32Vector:
 			if spec.VectorCol == "" || path != spec.VectorCol || spec.VectorDim == 0 {
 				return nil, nil, false, fmt.Errorf("ERR_UNSUPPORTED: float4[] column %q cannot be projected into typed column store without matching vector_col and vector_dim", name)
 			}
@@ -779,6 +786,19 @@ func parseColumnsAndSortKey(spec fdwTableSpec) ([]collections.ColumnStoreColumn,
 				Column:    colName,
 				Direction: dir,
 			})
+		}
+	}
+	if len(sortKeys) > 0 {
+		sortSet := make(map[string]struct{}, len(sortKeys))
+		for _, sk := range sortKeys {
+			sortSet[sk.Column] = struct{}{}
+		}
+		for i := range cols {
+			if cols[i].Nullable && cols[i].Owner == collections.TypedStorageOwnerColumnPart {
+				if _, isSK := sortSet[cols[i].Name]; isSK {
+					cols[i].Owner = ""
+				}
+			}
 		}
 	}
 	return cols, sortKeys, hasNestedPath, nil
