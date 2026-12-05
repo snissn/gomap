@@ -428,10 +428,11 @@ func valuelogBlockCodecFromDB(codec ValueLogBlockCodec) valuelog.BlockCodec {
 }
 
 func leafPageBlockCodecFromOptions(compressionMode ValueLogCompressionMode, autoPolicy ValueLogAutoPolicy, configured ValueLogBlockCodec, splitLeafLog bool) valuelog.BlockCodec {
-	return leafPageBlockCodecFromOptionsWithZSTD(compressionMode, autoPolicy, configured, splitLeafLog, false)
+	return leafPageBlockCodecFromOptionsWithZSTD(compressionMode, autoPolicy, configured, splitLeafLog, true)
 }
 
 func leafPageBlockCodecFromOptionsWithZSTD(compressionMode ValueLogCompressionMode, autoPolicy ValueLogAutoPolicy, configured ValueLogBlockCodec, splitLeafLog bool, allowOuterLeafZSTD bool) valuelog.BlockCodec {
+	_ = allowOuterLeafZSTD
 	codec := valuelogBlockCodecFromDB(configured)
 	if !splitLeafLog {
 		return codec
@@ -441,20 +442,15 @@ func leafPageBlockCodecFromOptionsWithZSTD(compressionMode ValueLogCompressionMo
 	}
 	switch compressionMode {
 	case ValueLogCompressionAuto:
-		if allowOuterLeafZSTD && codec == valuelog.BlockCodecZSTD {
-			return valuelog.BlockCodecZSTD
+		if codec == valuelog.BlockCodecLZ4 || codec == valuelog.BlockCodecZSTD {
+			return codec
 		}
-		if autoPolicy != ValueLogAutoThroughput || codec == valuelog.BlockCodecZSTD {
-			return valuelog.BlockCodecLZ4
+		if autoPolicy == ValueLogAutoThroughput {
+			return codec
 		}
-	case ValueLogCompressionBlock:
-		if codec == valuelog.BlockCodecZSTD && !allowOuterLeafZSTD {
-			return valuelog.BlockCodecLZ4
-		}
-	case ValueLogCompressionDict:
-		if allowOuterLeafZSTD && codec == valuelog.BlockCodecZSTD {
-			return valuelog.BlockCodecZSTD
-		}
+		return valuelog.BlockCodecZSTD
+	case ValueLogCompressionBlock, ValueLogCompressionDict:
+		return codec
 	}
 	return codec
 }

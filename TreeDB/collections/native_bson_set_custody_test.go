@@ -159,6 +159,12 @@ func TestNativeBSONSetIndexedCustodyNoLeak(t *testing.T) {
 			if err := owner.Checkpoint(); err != nil {
 				t.Fatal(err)
 			}
+			// Warm one read/update so any one-time reusable physical leaf decoder
+			// (e.g. ZSTD COWBoundedDecoder) is initialized before measuring steady-state
+			// per-op external_bytes growth.
+			if matched, modified, err := col.UpdateBSONSet(ids[0], []BSONSetField{bsonSetInt32Field(t, "score", 99)}); err != nil || !matched || !modified {
+				t.Fatalf("warmup update: matched=%t modified=%t err=%v", matched, modified, err)
+			}
 
 			// Measure external_bytes growth, rollovers, and handoff scans over 1,200 updates.
 			const updates = 1200

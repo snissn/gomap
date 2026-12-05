@@ -520,7 +520,7 @@ func TestChooseValueLogBlockWriteK_LiveLeafLogKeepsLeafTargetAfterObservedRatio(
 	}
 }
 
-func TestPreferLeafPageBlockCodec_CompactedLeafPayloadsPreferLZ4(t *testing.T) {
+func TestPreferLeafPageBlockCodec_CompactedLeafPayloadsPreferZSTD(t *testing.T) {
 	db := &DB{
 		valueLogCompressionMode:    uint8(vlogCompressionAuto),
 		valueLogAutoPolicy:         uint8(vlogAutoBalanced),
@@ -529,8 +529,13 @@ func TestPreferLeafPageBlockCodec_CompactedLeafPayloadsPreferLZ4(t *testing.T) {
 	db.leafLog = lane{id: leafLogLaneID}
 
 	got, ok := db.preferLeafPageBlockCodec(&db.leafLog, 1024, valuelog.BlockCodecSnappy)
-	if !ok || got != valuelog.BlockCodecLZ4 {
-		t.Fatalf("compacted leaf payload codec=%v ok=%t, want lz4 override", got, ok)
+	if !ok || got != valuelog.BlockCodecZSTD {
+		t.Fatalf("compacted leaf payload codec=%v ok=%t, want zstd override", got, ok)
+	}
+
+	got, ok = db.preferLeafPageBlockCodec(&db.leafLog, 1024, valuelog.BlockCodecLZ4)
+	if ok || got != valuelog.BlockCodecLZ4 {
+		t.Fatalf("explicit lz4 compacted leaf codec=%v ok=%t, want configured lz4 without override", got, ok)
 	}
 
 	db.valueLogAutoPolicy = uint8(vlogAutoThroughput)
@@ -1574,7 +1579,7 @@ func TestChooseValueLogRawWriteK_ExternalCommandWAL(t *testing.T) {
 	}
 }
 
-func TestChooseValueLogLeafBlockCodec_AllowOuterLeafZSTDOptIn(t *testing.T) {
+func TestChooseValueLogLeafBlockCodec_HonorsZSTDAndAutoPolicy(t *testing.T) {
 	db := &DB{
 		valueLogCompressionMode:    uint8(vlogCompressionBlock),
 		valueLogAutoPolicy:         uint8(vlogAutoBalanced),
@@ -1583,9 +1588,9 @@ func TestChooseValueLogLeafBlockCodec_AllowOuterLeafZSTDOptIn(t *testing.T) {
 	}
 	db.leafLog = lane{id: leafLogLaneID}
 
-	// Without opt-in, outer-leaf block ZSTD downgrades to LZ4.
-	if got, ok := db.preferLeafPageBlockCodec(&db.leafLog, 4096, valuelog.BlockCodecZSTD); !ok || got != valuelog.BlockCodecLZ4 {
-		t.Fatalf("without opt-in: codec=%v ok=%t want (lz4, true)", got, ok)
+	// Block ZSTD is preserved without requiring AllowOuterLeafZSTD opt-in.
+	if got, ok := db.preferLeafPageBlockCodec(&db.leafLog, 4096, valuelog.BlockCodecZSTD); ok || got != valuelog.BlockCodecZSTD {
+		t.Fatalf("block zstd without opt-in: codec=%v ok=%t want (zstd, false)", got, ok)
 	}
 
 	// With AllowOuterLeafZSTD opt-in, ZSTD is preserved for block and dict modes.
@@ -1597,9 +1602,12 @@ func TestChooseValueLogLeafBlockCodec_AllowOuterLeafZSTDOptIn(t *testing.T) {
 	if !db.valueLogDictAllowOuterLeaf() {
 		t.Fatalf("with opt-in dict: valueLogDictAllowOuterLeaf()=false want true")
 	}
-	// Non-ZSTD candidates (e.g. Snappy in auto/balanced) must remain unaffected by AllowOuterLeafZSTD.
+	// Auto/balanced selects ZSTD for default Snappy candidate, while preserving explicit LZ4.
 	db.valueLogCompressionMode = uint8(vlogCompressionAuto)
-	if got, ok := db.preferLeafPageBlockCodec(&db.leafLog, 4096, valuelog.BlockCodecSnappy); !ok || got != valuelog.BlockCodecLZ4 {
-		t.Fatalf("with opt-in auto/snappy: codec=%v ok=%t want (lz4, true)", got, ok)
+	if got, ok := db.preferLeafPageBlockCodec(&db.leafLog, 4096, valuelog.BlockCodecSnappy); !ok || got != valuelog.BlockCodecZSTD {
+		t.Fatalf("auto/snappy: codec=%v ok=%t want (zstd, true)", got, ok)
+	}
+	if got, ok := db.preferLeafPageBlockCodec(&db.leafLog, 4096, valuelog.BlockCodecLZ4); ok || got != valuelog.BlockCodecLZ4 {
+		t.Fatalf("auto/lz4: codec=%v ok=%t want (lz4, false)", got, ok)
 	}
 }

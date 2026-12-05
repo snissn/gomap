@@ -4375,10 +4375,13 @@ func TestRewriteWriter_LeafPagesUseConfiguredLeafLogDir(t *testing.T) {
 	}
 }
 
-func TestLeafPageBlockCodecFromOptions_AutoBalancedPrefersLZ4(t *testing.T) {
+func TestLeafPageBlockCodecFromOptions_AutoBalancedPrefersZSTD(t *testing.T) {
 	got := leafPageBlockCodecFromOptions(ValueLogCompressionAuto, ValueLogAutoBalanced, ValueLogBlockSnappy, true)
-	if got != valuelog.BlockCodecLZ4 {
-		t.Fatalf("leafPageBlockCodecFromOptions auto/balanced=%v want lz4", got)
+	if got != valuelog.BlockCodecZSTD {
+		t.Fatalf("leafPageBlockCodecFromOptions auto/balanced=%v want zstd", got)
+	}
+	if got := leafPageBlockCodecFromOptions(ValueLogCompressionAuto, ValueLogAutoBalanced, ValueLogBlockLZ4, true); got != valuelog.BlockCodecLZ4 {
+		t.Fatalf("leafPageBlockCodecFromOptions auto/balanced/lz4=%v want lz4", got)
 	}
 }
 
@@ -4389,12 +4392,15 @@ func TestLeafPageBlockCodecFromOptions_ThroughputKeepsConfiguredCodec(t *testing
 	}
 }
 
-func TestLeafPageBlockCodecFromOptions_BlockZSTDOverridesToLZ4(t *testing.T) {
-	if got := leafPageBlockCodecFromOptions(ValueLogCompressionBlock, ValueLogAutoBalanced, ValueLogBlockZSTD, true); got != valuelog.BlockCodecLZ4 {
-		t.Fatalf("leafPageBlockCodecFromOptions block/zstd=%v want lz4", got)
+func TestLeafPageBlockCodecFromOptions_HonorsConfiguredZSTDAndLZ4(t *testing.T) {
+	if got := leafPageBlockCodecFromOptions(ValueLogCompressionBlock, ValueLogAutoBalanced, ValueLogBlockZSTD, true); got != valuelog.BlockCodecZSTD {
+		t.Fatalf("leafPageBlockCodecFromOptions block/zstd=%v want zstd", got)
 	}
-	if got := leafPageBlockCodecFromOptions(ValueLogCompressionAuto, ValueLogAutoThroughput, ValueLogBlockZSTD, true); got != valuelog.BlockCodecLZ4 {
-		t.Fatalf("leafPageBlockCodecFromOptions auto/throughput/zstd=%v want lz4", got)
+	if got := leafPageBlockCodecFromOptions(ValueLogCompressionAuto, ValueLogAutoThroughput, ValueLogBlockZSTD, true); got != valuelog.BlockCodecZSTD {
+		t.Fatalf("leafPageBlockCodecFromOptions auto/throughput/zstd=%v want zstd", got)
+	}
+	if got := leafPageBlockCodecFromOptions(ValueLogCompressionBlock, ValueLogAutoBalanced, ValueLogBlockLZ4, true); got != valuelog.BlockCodecLZ4 {
+		t.Fatalf("leafPageBlockCodecFromOptions block/lz4=%v want lz4", got)
 	}
 	if got := leafPageBlockCodecFromOptions(ValueLogCompressionBlock, ValueLogAutoBalanced, ValueLogBlockSnappy, true); got != valuelog.BlockCodecSnappy {
 		t.Fatalf("leafPageBlockCodecFromOptions block/snappy=%v want snappy", got)

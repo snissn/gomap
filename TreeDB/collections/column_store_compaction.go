@@ -261,7 +261,12 @@ func (c *Collection) columnStoreCompact(ctx context.Context, opts ColumnStoreCom
 		return stats, err
 	}
 
-	prepared, err := c.prepareColumnStoreCompactionAssets(state, rows)
+	allowCompactionZSTD := opts.TypedColumnCompression == "zstd"
+	if opts.TypedColumnCompression != "" && !allowCompactionZSTD {
+		state.cfg = state.cfg.copy()
+		state.cfg.TypedColumnCompression = opts.TypedColumnCompression
+	}
+	prepared, err := c.prepareColumnStoreCompactionAssets(state, allowCompactionZSTD, rows)
 	if err != nil {
 		return stats, err
 	}
@@ -570,17 +575,18 @@ func (c *Collection) materializeColumnStoreCompactionRows(ctx context.Context, s
 	return rows, visible.Diagnostics, nil
 }
 
-func (c *Collection) prepareColumnStoreCompactionAssets(state columnStoreCompactionState, rows []columnDeclaredRow) (ColumnPublishPreparedAssets, error) {
+func (c *Collection) prepareColumnStoreCompactionAssets(state columnStoreCompactionState, allowCompactionZSTD bool, rows []columnDeclaredRow) (ColumnPublishPreparedAssets, error) {
 	prepared := ColumnPublishPreparedAssets{RowCount: len(rows)}
 	if len(rows) == 0 {
 		return prepared, nil
 	}
 	input := columnWritePublishInput{
-		meta:              state.meta,
-		operation:         ColumnPublishOperationInsert,
-		rows:              len(rows),
-		declaredRows:      rows,
-		declaredRowsReady: true,
+		allowCompactionZSTD: allowCompactionZSTD,
+		meta:                state.meta,
+		operation:           ColumnPublishOperationInsert,
+		rows:                len(rows),
+		declaredRows:        rows,
+		declaredRowsReady:   true,
 	}
 	return c.prepareColumnPhysicalAssetRowsForCompaction(prepared, input, ColumnPublishAssetPrepareInput{
 		Collection:        state.meta.Name,

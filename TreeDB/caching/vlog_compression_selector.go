@@ -1611,7 +1611,7 @@ func (db *DB) storageFirstMediumValueLogAuto(unitPayloadBytes int) bool {
 }
 
 func (db *DB) preferLeafPageBlockCodec(l *lane, unitPayloadBytes int, configured valuelog.BlockCodec) (valuelog.BlockCodec, bool) {
-	if db == nil || l == nil || !db.indexOuterLeavesInValueLog || db.allowZSTDLeafLogForTest || (db.valueLogAllowOuterLeafZSTD && configured == valuelog.BlockCodecZSTD) {
+	if db == nil || l == nil || !db.indexOuterLeavesInValueLog || db.allowZSTDLeafLogForTest {
 		return configured, false
 	}
 	if !db.isLeafLogAppendLane(l) {
@@ -1619,14 +1619,14 @@ func (db *DB) preferLeafPageBlockCodec(l *lane, unitPayloadBytes int, configured
 	}
 	switch normalizeVlogCompressionMode(db.valueLogCompressionMode) {
 	case vlogCompressionDefault, vlogCompressionAuto:
-		if normalizeVlogAutoPolicy(db.valueLogAutoPolicy) == vlogAutoThroughput && configured != valuelog.BlockCodecZSTD {
+		if configured == valuelog.BlockCodecLZ4 || configured == valuelog.BlockCodecZSTD {
 			return configured, false
 		}
-		return valuelog.BlockCodecLZ4, true
-	case vlogCompressionBlock:
-		if configured == valuelog.BlockCodecZSTD {
-			return valuelog.BlockCodecLZ4, true
+		if normalizeVlogAutoPolicy(db.valueLogAutoPolicy) == vlogAutoThroughput {
+			return configured, false
 		}
+		return valuelog.BlockCodecZSTD, true
+	case vlogCompressionBlock:
 		return configured, false
 	default:
 		return configured, false

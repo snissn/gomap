@@ -157,8 +157,10 @@ func TestCOWRawBasisWorkspaceLifetime(t *testing.T) {
 	if !ok {
 		t.Fatal("missing basis token")
 	}
-	if _, err := basis.nativeEntryAtRoot(db.cow, nil, token.RootPageID, []byte("a000"), true); !errors.Is(err, valuelog.ErrCOWReadUnsupported) {
-		t.Fatalf("raw initialization changed native codec policy: %v", err)
+	if entry, err := basis.nativeEntryAtRoot(db.cow, nil, token.RootPageID, []byte("a000"), true); err != nil {
+		t.Fatalf("nativeEntryAtRoot failed on dictionary-free ZSTD outer leaf: %v", err)
+	} else if !bytes.Equal(entry.Value, want) {
+		t.Fatalf("nativeEntryAtRoot value=%q want %q", entry.Value, want)
 	}
 	var wg sync.WaitGroup
 	entered := make(chan struct{}, 4)

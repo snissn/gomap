@@ -315,8 +315,8 @@ func OptionsForSemantic(profile Profile, dir string) Options {
 	// Semantic document/collection workloads store structured BSON/JSON
 	// payloads with repeated field names and prefixes. Use bounded Zstd block
 	// compression (no dict training overhead, ~3x-4x faster point-read decode
-	// and tighter ratio than Zstd dict on 8-16 KiB frames) while keeping
-	// outer-leaf pages on fast LZ4 block compression.
+	// and tighter ratio than Zstd dict on 8-16 KiB frames) for both value-log
+	// payloads and outer-leaf pages.
 	opts.ValueLog.Compression = ValueLogCompressionBlock
 	opts.ValueLog.BlockCodec = ValueLogBlockZSTD
 	if opts.LeafPageReadCacheEntries == 0 && strings.TrimSpace(os.Getenv(db.LeafPageReadCacheEntriesEnvKey)) == "" {
@@ -421,6 +421,21 @@ func applyRunCelestiaVLogCompressionProfile(opts *Options) {
 	}
 }
 
+func applyBlockZSTDVLogCompressionProfile(opts *Options) {
+	if opts.ValueLog.Compression == 0 {
+		opts.ValueLog.Compression = ValueLogCompressionBlock
+	}
+	if opts.ValueLog.BlockCodec == 0 {
+		opts.ValueLog.BlockCodec = ValueLogBlockZSTD
+	}
+	if opts.ValueLog.AutoPolicy == 0 {
+		opts.ValueLog.AutoPolicy = ValueLogAutoBalanced
+	}
+	if opts.ValueLog.CompressionAutotune.Mode == AutotuneUnset {
+		opts.ValueLog.CompressionAutotune.Mode = AutotuneMedium
+	}
+}
+
 func applyFastPagerSyncProfile(opts *Options) {
 	if opts.ChunkSize == 0 {
 		opts.ChunkSize = fastProfileChunkSize
@@ -430,13 +445,12 @@ func applyFastPagerSyncProfile(opts *Options) {
 	}
 }
 
-func applyUnsafeFastProfile(opts *Options) {
+func applyUnsafeFastLayoutProfile(opts *Options) {
 	opts.CommandWAL = false
 	opts.Durability = DurabilityWALOffRelaxed
 	opts.ValueLog.ReadIntegrity = IntegritySkipChecksums
 	opts.IndexOuterLeavesInValueLog = true
 	applyFastPagerSyncProfile(opts)
-	applyRunCelestiaVLogCompressionProfile(opts)
 	if opts.ValueLog.DictIncompressibleHoldBytes == 0 {
 		opts.ValueLog.DictIncompressibleHoldBytes = 64 << 20
 	}
@@ -448,13 +462,20 @@ func applyUnsafeFastProfile(opts *Options) {
 	applyIndexOptimizationsProfile(opts)
 }
 
+func applyUnsafeFastProfile(opts *Options) {
+	applyUnsafeFastLayoutProfile(opts)
+	applyRunCelestiaVLogCompressionProfile(opts)
+}
+
 func applyNoWALFastProfile(opts *Options) {
 	applyUnsafeFastProfile(opts)
 	opts.ValueLog.ReadIntegrity = IntegrityVerify
 }
 
 func applyCommandWALDurableProfile(opts *Options) {
-	applyNoWALFastProfile(opts)
+	applyUnsafeFastLayoutProfile(opts)
+	applyBlockZSTDVLogCompressionProfile(opts)
+	opts.ValueLog.ReadIntegrity = IntegrityVerify
 	opts.CommandWAL = true
 	opts.Durability = DurabilityDurable
 	opts.ValueLog.CurrentWritableMmap = false
@@ -462,7 +483,9 @@ func applyCommandWALDurableProfile(opts *Options) {
 }
 
 func applyCommandWALRelaxedProfile(opts *Options) {
-	applyNoWALFastProfile(opts)
+	applyUnsafeFastLayoutProfile(opts)
+	applyBlockZSTDVLogCompressionProfile(opts)
+	opts.ValueLog.ReadIntegrity = IntegrityVerify
 	opts.CommandWAL = true
 	opts.Durability = DurabilityWALOnRelaxed
 	opts.ValueLog.CurrentWritableMmap = false

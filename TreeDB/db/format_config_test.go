@@ -329,18 +329,15 @@ func TestFormatConfig_AllowOuterLeafZSTD_RoundTripAndOmitEmpty(t *testing.T) {
 }
 
 func TestLeafPageBlockCodecFromOptionsWithZSTD(t *testing.T) {
-	// Default (allowOuterLeafZSTD=false) still falls back to LZ4.
-	if got := leafPageBlockCodecFromOptionsWithZSTD(ValueLogCompressionBlock, ValueLogAutoBalanced, ValueLogBlockZSTD, true, false); got != valuelog.BlockCodecLZ4 {
-		t.Fatalf("block/zstd allow=false got %v want lz4", got)
-	}
-	if got := leafPageBlockCodecFromOptionsWithZSTD(ValueLogCompressionAuto, ValueLogAutoBalanced, ValueLogBlockZSTD, true, false); got != valuelog.BlockCodecLZ4 {
-		t.Fatalf("auto/zstd allow=false got %v want lz4", got)
-	}
-
-	// Opt-in (allowOuterLeafZSTD=true) preserves ZSTD for block, dict, and auto modes.
-	for _, mode := range []ValueLogCompressionMode{ValueLogCompressionBlock, ValueLogCompressionDict, ValueLogCompressionAuto} {
-		if got := leafPageBlockCodecFromOptionsWithZSTD(mode, ValueLogAutoBalanced, ValueLogBlockZSTD, true, true); got != valuelog.BlockCodecZSTD {
-			t.Fatalf("mode=%v/zstd allow=true got %v want zstd", mode, got)
+	// ZSTD is honored for block, dict, and auto modes regardless of allowOuterLeafZSTD.
+	for _, allow := range []bool{false, true} {
+		for _, mode := range []ValueLogCompressionMode{ValueLogCompressionBlock, ValueLogCompressionDict, ValueLogCompressionAuto} {
+			if got := leafPageBlockCodecFromOptionsWithZSTD(mode, ValueLogAutoBalanced, ValueLogBlockZSTD, true, allow); got != valuelog.BlockCodecZSTD {
+				t.Fatalf("mode=%v/zstd allow=%t got %v want zstd", mode, allow, got)
+			}
+		}
+		if got := leafPageBlockCodecFromOptionsWithZSTD(ValueLogCompressionBlock, ValueLogAutoBalanced, ValueLogBlockLZ4, true, allow); got != valuelog.BlockCodecLZ4 {
+			t.Fatalf("block/lz4 allow=%t got %v want lz4", allow, got)
 		}
 	}
 }
