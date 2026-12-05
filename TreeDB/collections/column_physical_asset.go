@@ -21,9 +21,6 @@ import (
 
 const (
 	columnPhysicalAssetMagic     = uint32(0x54435041) // TCPA
-	columnPhysicalAssetVersionV1 = uint16(1)
-	columnPhysicalAssetVersionV2 = uint16(2)
-	columnPhysicalAssetVersionV3 = uint16(3)
 	columnPhysicalAssetVersionV4 = uint16(4)
 	columnPhysicalAssetVersionV5 = uint16(5)
 	columnPhysicalAssetVersionV6 = uint16(6)
@@ -1514,10 +1511,8 @@ func decodeColumnPhysicalAsset(raw []byte) (columnPhysicalAsset, error) {
 	}
 	for rowIdx := 0; rowIdx < int(rowCount); rowIdx++ {
 		row := columnDeclaredRow{
-			ID: cur.bytes(),
-		}
-		if version >= columnPhysicalAssetVersionV2 {
-			row.Deleted = cur.bool()
+			ID:      cur.bytes(),
+			Deleted: cur.bool(),
 		}
 		if version == columnPhysicalAssetVersionV9 {
 			row.Preserved = readColumnPreservedRow(&cur, row.ID, header.Generation, header.AppliedCommandLSN, header.Operation, row.Deleted)
@@ -1529,13 +1524,9 @@ func decodeColumnPhysicalAsset(raw []byte) (columnPhysicalAsset, error) {
 					continue
 				}
 				value := columnDeclaredValue{
-					Type: ColumnStoreValueType(cur.string()),
-					Null: cur.bool(),
-				}
-				if version >= columnPhysicalAssetVersionV3 {
-					value.Present = cur.bool()
-				} else {
-					value.Present = true
+					Type:    ColumnStoreValueType(cur.string()),
+					Null:    cur.bool(),
+					Present: cur.bool(),
 				}
 				if !value.Present {
 					if !value.Null {
@@ -1721,7 +1712,7 @@ func validateColumnPhysicalAssetForManifest(raw []byte, ref ColumnAssetRef, cfg 
 
 func isSupportedColumnPhysicalAssetVersion(version uint16) bool {
 	switch version {
-	case columnPhysicalAssetVersionV1, columnPhysicalAssetVersionV2, columnPhysicalAssetVersionV3, columnPhysicalAssetVersionV4, columnPhysicalAssetVersionV5, columnPhysicalAssetVersionV6, columnPhysicalAssetVersionV7, columnPhysicalAssetVersionV8, columnPhysicalAssetVersionV9:
+	case columnPhysicalAssetVersionV4, columnPhysicalAssetVersionV5, columnPhysicalAssetVersionV6, columnPhysicalAssetVersionV7, columnPhysicalAssetVersionV8, columnPhysicalAssetVersionV9:
 		return true
 	default:
 		return false

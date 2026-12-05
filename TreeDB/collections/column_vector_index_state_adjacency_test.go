@@ -147,9 +147,6 @@ func TestColumnVectorIndexStateAdjacencyStatusValidation1987(t *testing.T) {
 		d := openCollectionCommandWALDB(t, t.TempDir())
 		defer func() { _ = d.Close() }()
 		ctx := makeColumnVectorIndexStateAdjacencyStatusContext1987(t, d)
-		if len(ctx.graph.AdjacencyLayerSources) != 0 || ctx.graph.Layer0AdjacencySource.Present {
-			t.Fatalf("test graph unexpectedly has legacy adjacency sources: %+v", ctx.graph)
-		}
 		publishColumnVectorIndexStateAdjacencyContext1987(t, d, ctx)
 		col, err := NewCollectionManager(d).OpenCollection("docs")
 		if err != nil {
@@ -382,16 +379,7 @@ func appendCompleteVectorIndexStateForGraphTest1987(tb testing.TB, d *backenddb.
 }
 
 func nextColumnVectorGraphPartIDAfterGraphSnapshot1987(graph columnVectorGraphManifestSnapshot) uint64 {
-	next := nextColumnVectorGraphPartIDAfter(graph.AssetRef.PartID, graph.AssetRef.PartID)
-	for _, source := range graph.AdjacencyLayerSources {
-		if source.Present {
-			next = nextColumnVectorGraphPartIDAfter(next, source.Ref.PartID)
-		}
-	}
-	if graph.Layer0AdjacencySource.Present {
-		next = nextColumnVectorGraphPartIDAfter(next, graph.Layer0AdjacencySource.Ref.PartID)
-	}
-	return next
+	return nextColumnVectorGraphPartIDAfter(graph.AssetRef.PartID, graph.AssetRef.PartID)
 }
 
 func columnVectorGraphExpectedAdjacencyLayerCountFromAssetRows1989(tb testing.TB, rows []columnVectorGraphAssetRow) int {

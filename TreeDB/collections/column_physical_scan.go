@@ -2223,9 +2223,6 @@ func parseColumnPhysicalAssetScanHeader(raw []byte, ref ColumnAssetRef, expected
 	if !operationOK {
 		return columnPhysicalAssetScanHeader{}, 0, 0, fmt.Errorf("unsupported column physical asset operation %q", operationBytes)
 	}
-	if version == columnPhysicalAssetVersionV1 && header.Operation == ColumnPublishOperationDelete {
-		return columnPhysicalAssetScanHeader{}, 0, 0, errors.New("legacy v1 column physical asset delete operation unsupported")
-	}
 	if err := validateColumnPhysicalAssetScanHeader(header, ref, expectedCollection, cfg); err != nil {
 		return columnPhysicalAssetScanHeader{}, 0, 0, err
 	}
@@ -2307,10 +2304,7 @@ func scanColumnPhysicalAssetRowsWithManifestOperation(raw []byte, ref ColumnAsse
 	var summary columnPhysicalAssetScanSummary
 	for rowIdx := 0; rowIdx < header.RowCount; rowIdx++ {
 		id := cur.bytesView()
-		deleted := false
-		if version >= columnPhysicalAssetVersionV2 {
-			deleted = cur.bool()
-		}
+		deleted := cur.bool()
 		var preserved *columnRowCoordinates
 		if version == columnPhysicalAssetVersionV9 {
 			preserved = readColumnPreservedRow(&cur, id, header.Generation, header.AppliedCommandLSN, header.Operation, deleted)
@@ -2521,12 +2515,9 @@ func scanColumnPhysicalRowValues(cur *manifestCursor, version uint16, cfg *Colum
 		if cur.err != nil {
 			return cur.err
 		}
-		present := true
-		if version >= columnPhysicalAssetVersionV3 {
-			present = cur.bool()
-			if cur.err != nil {
-				return cur.err
-			}
+		present := cur.bool()
+		if cur.err != nil {
+			return cur.err
 		}
 		outputIdx := projection.outputByColumn[colIdx]
 		selected := outputIdx >= 0

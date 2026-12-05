@@ -590,8 +590,8 @@ func TestColumnPhysicalAssetSerialScanRejectsV1DeleteOperationM13A(t *testing.T)
 		t.Fatalf("newColumnPhysicalScanProjection: %v", err)
 	}
 	_, err = scanColumnPhysicalAssetRows(encoded, ref, "events", normalized, projection, nil)
-	if err == nil || !strings.Contains(err.Error(), "legacy v1 column physical asset delete operation unsupported") {
-		t.Fatalf("scan err=%v want legacy v1 delete unsupported", err)
+	if err == nil || !strings.Contains(err.Error(), "unsupported column physical asset version=1") {
+		t.Fatalf("scan err=%v want unsupported version=1", err)
 	}
 }
 

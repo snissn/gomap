@@ -2671,7 +2671,12 @@ those referenced assets reachable. A fold that races with newer metadata retries
 before removing its captured assets. This pre-alpha extension has no migration:
 old binaries reject v9/CRL2 databases.
 
-Version 2 row payloads are:
+Supported `TCPA` versions are `4`–`9`. Pre-alpha `TCPA` versions `1`–`3` are
+rejected fail-closed (`unsupported column physical asset version`) with no
+in-place migration; rebuild or export/import the collection from an older
+pre-alpha binary if upgrading.
+
+Version 4+ generic row payloads are:
 
 ```text
 bytes    RowID
@@ -3028,22 +3033,13 @@ consumption.
 The `column_graph` manifest keeps the row graph asset ref for compatibility and
 controlled fallback. Exact returned document IDs live in vector-index
 `document_ids` state when that state validates; legacy graph row ID bytes are
-fallback only. The legacy all-layer source metadata is an optional compatibility
-manifest trailer with magic `TCGL` and
-version `1`: it records `layer_count`,
-`source_count`, and then one `TCGA` v1 source record per layer in ascending layer
-order. Each source
-record binds the source schema/column name, value type/encoding, layer number,
-source schema hash, row count, value count, offsets/value/padding byte
-accounting, source `tcs1_typed_column_part` ref, base-manifest identity, graph
-schema hash, and graph-asset identity. `source_count` must equal `layer_count`;
-layer `i` must have `Layer=i`; layer 0 is also exposed through the legacy
-optional layer-0 field for older readers. Empty rows and layers are represented
-by equal adjacent offsets in the per-layer offsets array. Old graph manifests
-without the trailer remain row-asset fallback readable. New graph builds leave
+fallback only. The historical `#1989`-quarantined `TCGA`/`TCGL` manifest
+trailers have been removed: decoders now reject any `TCGA`/`TCGL` trailing
+bytes fail-closed (`trailing bytes in column vector graph manifest record`).
+Pre-alpha databases with legacy `TCGA`/`TCGL` trailers must rebuild the vector
+index (`RebuildVectorIndex`) or re-ingest/export-import. New graph builds leave
 these `TCGA`/`TCGL` fields empty and publish typed-column `uint32_list`
-vector-index state instead. Do not add new storage features to this
-`TCGA`/`TCGL` compatibility path.
+vector-index state instead.
 
 Issue #1986 adds a separate vector-index state control record under
 `\x06vector-index-state/v1/index/<index_name>` with magic `TVIS`. Version `2`

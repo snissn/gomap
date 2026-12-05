@@ -2863,15 +2863,6 @@ func nextColumnVectorGraphPartID(records []columnManifestRecord, namespace strin
 			if graph.AssetRef.Namespace == namespace {
 				next = nextColumnVectorGraphPartIDAfter(next, graph.AssetRef.PartID)
 			}
-			if len(graph.AdjacencyLayerSources) > 0 {
-				for _, source := range graph.AdjacencyLayerSources {
-					if source.Present && source.Ref.Namespace == namespace {
-						next = nextColumnVectorGraphPartIDAfter(next, source.Ref.PartID)
-					}
-				}
-			} else if graph.Layer0AdjacencySource.Present && graph.Layer0AdjacencySource.Ref.Namespace == namespace {
-				next = nextColumnVectorGraphPartIDAfter(next, graph.Layer0AdjacencySource.Ref.PartID)
-			}
 			continue
 		}
 		if bytes.HasPrefix(record.key, columnVectorIndexStateRecordPrefixBytes) {

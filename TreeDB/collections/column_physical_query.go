@@ -2024,10 +2024,7 @@ func reduceColumnPhysicalAssetDirect(raw []byte, ref ColumnAssetRef, expectedCol
 	var summary columnPhysicalAssetScanSummary
 	for rowIdx := 0; rowIdx < header.RowCount; rowIdx++ {
 		_ = cur.bytesView()
-		deleted := false
-		if version >= columnPhysicalAssetVersionV2 {
-			deleted = cur.bool()
-		}
+		deleted := cur.bool()
 		if cur.err != nil {
 			return columnPhysicalAssetScanSummary{}, cur.err
 		}
@@ -2116,12 +2113,9 @@ func scanColumnPhysicalDirectQueryRowValues(cur *manifestCursor, version uint16,
 		if cur.err != nil {
 			return nil, false, nil, false, 0, false, cur.err
 		}
-		present := true
-		if version >= columnPhysicalAssetVersionV3 {
-			present = cur.bool()
-			if cur.err != nil {
-				return nil, false, nil, false, 0, false, cur.err
-			}
+		present := cur.bool()
+		if cur.err != nil {
+			return nil, false, nil, false, 0, false, cur.err
 		}
 		if !present {
 			if !null {

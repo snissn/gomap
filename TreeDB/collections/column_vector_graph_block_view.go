@@ -346,10 +346,7 @@ func (v *columnVectorGraphBlockView) indexRow(rowIndex int) error {
 	if err != nil {
 		return err
 	}
-	deleted := false
-	if v.block.version >= columnPhysicalAssetVersionV2 {
-		deleted = cur.bool()
-	}
+	deleted := cur.bool()
 	if cur.err != nil {
 		return cur.err
 	}
@@ -482,12 +479,9 @@ func (v *columnVectorGraphBlockView) readGraphHeader(cur *manifestCursor, versio
 	if cur.err != nil {
 		return cur.err
 	}
-	present := true
-	if version >= columnPhysicalAssetVersionV3 {
-		present = cur.bool()
-		if cur.err != nil {
-			return cur.err
-		}
+	present := cur.bool()
+	if cur.err != nil {
+		return cur.err
 	}
 	if !present {
 		return fmt.Errorf("collections: column_graph %q ordinal=%d missing graph value", v.reader.def.Name, ordinal)
@@ -573,11 +567,9 @@ func (v *columnVectorGraphBlockView) legacyInvNorm(rowIndex int) (float32, error
 	if _, _, err := columnVectorGraphReadBytesSpan(&cur); err != nil {
 		return 0, err
 	}
-	if v.block.version >= columnPhysicalAssetVersionV2 {
-		_ = cur.bool()
-		if cur.err != nil {
-			return 0, cur.err
-		}
+	_ = cur.bool()
+	if cur.err != nil {
+		return 0, cur.err
 	}
 	if _, err := v.indexVector(&cur, ordinal); err != nil {
 		return 0, err

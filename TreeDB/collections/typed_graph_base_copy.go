@@ -145,14 +145,9 @@ func (copy *typedGraphBaseCopy) reserveManifest(def VectorIndexDefinition, rows 
 
 func typedGraphCaptureGraphRecordBound(def VectorIndexDefinition, namespace string, layers int) uint64 {
 	// encodeColumnVectorGraphManifestRecord: 6-byte tag, 6 string lengths,
-	// 16 uint64s; all-layer envelope: 6-byte tag and 2 uint64s.
-	n := uint64(6 + 6*8 + 16*8 + 6 + 2*8 + len(def.Name) + len(def.Field) + len(def.Metric.String()) + len(def.Encoding.String()) + len(string(ColumnAssetKindTCS1TypedColumnPart)) + len(namespace))
-	for layer := 0; layer < layers; layer++ {
-		// encodeColumnVectorGraphLayer0AdjacencySource: 6-byte tag,
-		// 6 string lengths, 24 fixed-width numeric fields.
-		n += uint64(6 + 6*8 + 24*8 + len(columnVectorGraphAdjacencySourceSchema(layer)) + len(columnVectorGraphAdjacencySourceColumnName(layer)) + len(string(ColumnStoreValueAdjacencyList)) + len(columnVectorIndexStateEncodingRawUint32List) + len(string(ColumnAssetKindTCS1TypedColumnPart)) + len(namespace))
-	}
-	return n
+	// 16 uint64s.
+	_ = layers
+	return uint64(6 + 6*8 + 16*8 + len(def.Name) + len(def.Field) + len(def.Metric.String()) + len(def.Encoding.String()) + len(string(ColumnAssetKindTCS1TypedColumnPart)) + len(namespace))
 }
 
 // A complete replacement expressed as a sorted delta, retaining raw pointer

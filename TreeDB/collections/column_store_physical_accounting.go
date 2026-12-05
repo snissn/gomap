@@ -439,9 +439,6 @@ func columnStoreRowAssetPayloadAccounting(raw []byte, ref ColumnAssetRef, expect
 	if !operationOK {
 		return ColumnStoreRowAssetByteAccounting{}, fmt.Errorf("unsupported column physical asset operation %q", operationBytes)
 	}
-	if version == columnPhysicalAssetVersionV1 && header.Operation == ColumnPublishOperationDelete {
-		return ColumnStoreRowAssetByteAccounting{}, errors.New("legacy v1 column physical asset delete operation unsupported")
-	}
 	if err := validateColumnPhysicalAssetScanHeader(header, ref, expectedCollection, &cfg); err != nil {
 		return ColumnStoreRowAssetByteAccounting{}, err
 	}
@@ -607,15 +604,12 @@ func columnStoreRowAssetPayloadAccounting(raw []byte, ref ColumnAssetRef, expect
 		}
 		out.RowIDStoredBytes = addColumnStorePhysicalAccountingBytes(out.RowIDStoredBytes, int64(cur.pos-idStart))
 		out.RowIDValueBytes = addColumnStorePhysicalAccountingBytes(out.RowIDValueBytes, int64(len(id)))
-		deleted := false
-		if version >= columnPhysicalAssetVersionV2 {
-			deletedStart := cur.pos
-			deleted = cur.bool()
-			if cur.err != nil {
-				return ColumnStoreRowAssetByteAccounting{}, cur.err
-			}
-			out.RowDeletedFlagBytes = addColumnStorePhysicalAccountingBytes(out.RowDeletedFlagBytes, int64(cur.pos-deletedStart))
+		deletedStart := cur.pos
+		deleted := cur.bool()
+		if cur.err != nil {
+			return ColumnStoreRowAssetByteAccounting{}, cur.err
 		}
+		out.RowDeletedFlagBytes = addColumnStorePhysicalAccountingBytes(out.RowDeletedFlagBytes, int64(cur.pos-deletedStart))
 		if version == columnPhysicalAssetVersionV9 {
 			start := cur.pos
 			_ = readColumnPreservedRow(&cur, id, header.Generation, header.AppliedCommandLSN, header.Operation, deleted)
@@ -650,12 +644,9 @@ func columnStoreRowAssetPayloadAccounting(raw []byte, ref ColumnAssetRef, expect
 			if cur.err != nil {
 				return ColumnStoreRowAssetByteAccounting{}, cur.err
 			}
-			present := true
-			if version >= columnPhysicalAssetVersionV3 {
-				present = cur.bool()
-				if cur.err != nil {
-					return ColumnStoreRowAssetByteAccounting{}, cur.err
-				}
+			present := cur.bool()
+			if cur.err != nil {
+				return ColumnStoreRowAssetByteAccounting{}, cur.err
 			}
 			valueHeaderBytes := int64(cur.pos - valueHeaderStart)
 			out.RowValueHeaderBytes = addColumnStorePhysicalAccountingBytes(out.RowValueHeaderBytes, valueHeaderBytes)
