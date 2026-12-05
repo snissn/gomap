@@ -438,16 +438,16 @@ func TestEvalBinaryUint64ExactArithmetic(t *testing.T) {
 		{"u_plus_0", query.OpAdd, query.Uint64Value(u), query.Int64Value(0), query.KindUint64, u, 0},
 		{"0_plus_u", query.OpAdd, query.Int64Value(0), query.Uint64Value(u), query.KindUint64, u, 0},
 		{"u_plus_1", query.OpAdd, query.Uint64Value(u), query.Int64Value(1), query.KindUint64, u + 1, 0},
-		{"u_plus_neg10", query.OpAdd, query.Uint64Value(u), query.Int64Value(-10), query.KindUint64, u - 10, 0},
+		{"u_plus_neg10", query.OpAdd, query.Uint64Value(u), query.Int64Value(-10), query.KindInt64, 0, int64(u - 10)},
 		{"neg5_plus_u3", query.OpAdd, query.Int64Value(-5), query.Uint64Value(3), query.KindInt64, 0, -2},
 		{"u_minus_0", query.OpSub, query.Uint64Value(u), query.Int64Value(0), query.KindUint64, u, 0},
 		{"u_minus_1", query.OpSub, query.Uint64Value(u), query.Int64Value(1), query.KindUint64, u - 1, 0},
 		{"u10_minus_u20", query.OpSub, query.Uint64Value(10), query.Uint64Value(20), query.KindInt64, 0, -10},
 		{"u0_minus_minint64mag", query.OpSub, query.Uint64Value(0), query.Uint64Value(uint64(1) << 63), query.KindInt64, 0, math.MinInt64},
 		{"u_mul_1", query.OpMul, query.Uint64Value(u), query.Int64Value(1), query.KindUint64, u, 0},
-		{"u_mul_0", query.OpMul, query.Uint64Value(u), query.Int64Value(0), query.KindUint64, 0, 0},
+		{"u_mul_0", query.OpMul, query.Uint64Value(u), query.Int64Value(0), query.KindInt64, 0, 0},
 		{"minint64mag_mul_neg1", query.OpMul, query.Uint64Value(uint64(1) << 63), query.Int64Value(-1), query.KindInt64, 0, math.MinInt64},
-		{"u_mod_2", query.OpMod, query.Uint64Value(u), query.Int64Value(2), query.KindUint64, 1, 0},
+		{"u_mod_2", query.OpMod, query.Uint64Value(u), query.Int64Value(2), query.KindInt64, 0, 1},
 		{"neg7_mod_u3", query.OpMod, query.Int64Value(-7), query.Uint64Value(3), query.KindInt64, 0, -1},
 	}
 
@@ -568,5 +568,37 @@ func TestUint64ArithmeticInTimestampFunctions(t *testing.T) {
 	}
 	if dtGot.Kind != query.KindString || dtGot.AsString() != "1970-01-01 00:00:00" {
 		t.Fatalf("DATE_TRUNC('year', u - u) = %v, want 1970-01-01 00:00:00", dtGot)
+	}
+}
+
+func TestUint64OperandsInMongoMod(t *testing.T) {
+	const u uint64 = 9223372036854775808
+	sub := &query.Expr{
+		Kind:  query.ExprBinary,
+		BinOp: query.OpSub,
+		Left:  query.Lit(query.Uint64Value(u)),
+		Right: query.Lit(query.Uint64Value(u)),
+	}
+	for _, tc := range []struct {
+		name string
+		args []*query.Expr
+	}{
+		{"sub_remainder", []*query.Expr{query.Lit(query.Int64Value(4)), query.Lit(query.Int64Value(2)), sub}},
+		{"direct_uint64_div_rem", []*query.Expr{query.Lit(query.Int64Value(4)), query.Lit(query.Uint64Value(2)), query.Lit(query.Uint64Value(0))}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			expr := &query.Expr{Kind: query.ExprFunc, FuncName: "MONGO_MOD", Args: tc.args}
+			ce, err := query.CompileExpr(expr, nil, nil)
+			if err != nil {
+				t.Fatalf("CompileExpr: %v", err)
+			}
+			got, err := ce.Eval(nil, query.RowMeta{}, nil, query.NullSemanticsMongo)
+			if err != nil {
+				t.Fatalf("Eval: %v", err)
+			}
+			if got.Kind != query.KindBool || !got.Bool {
+				t.Fatalf("got %v, want true", got)
+			}
+		})
 	}
 }

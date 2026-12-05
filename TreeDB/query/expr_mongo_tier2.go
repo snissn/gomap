@@ -261,6 +261,11 @@ func truncateValueToInt64(v Value) (int64, bool) {
 	switch v.Kind {
 	case KindInt64:
 		return v.I64, true
+	case KindUint64:
+		if v.U64 > math.MaxInt64 {
+			return 0, false
+		}
+		return int64(v.U64), true
 	case KindFloat64:
 		if math.IsNaN(v.F64) || math.IsInf(v.F64, 0) {
 			return 0, false

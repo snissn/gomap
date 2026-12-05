@@ -3411,9 +3411,16 @@ func intOrUintSignMag(v Value) (neg bool, mag uint64) {
 	return false, uint64(v.I64)
 }
 
+func nonNegMagnitudeValue(mag uint64) Value {
+	if mag <= math.MaxInt64 {
+		return Int64Value(int64(mag))
+	}
+	return Uint64Value(mag)
+}
+
 func signedNegMagnitudeValue(mag uint64, fallback float64) Value {
 	if mag == 0 {
-		return Uint64Value(0)
+		return Int64Value(0)
 	}
 	const minInt64Mag = uint64(1) << 63
 	if mag == minInt64Mag {
@@ -3444,7 +3451,7 @@ func evalUnsignedOrMixedIntBinary(op BinaryOp, lv, rv Value, semantics NullSeman
 				if negA {
 					return signedNegMagnitudeValue(sum, lf+rf), nil
 				}
-				return Uint64Value(sum), nil
+				return nonNegMagnitudeValue(sum), nil
 			}
 			return Float64Value(lf + rf), nil
 		}
@@ -3453,13 +3460,13 @@ func evalUnsignedOrMixedIntBinary(op BinaryOp, lv, rv Value, semantics NullSeman
 			if negA {
 				return signedNegMagnitudeValue(diff, lf+rf), nil
 			}
-			return Uint64Value(diff), nil
+			return nonNegMagnitudeValue(diff), nil
 		}
 		diff := magB - magA
 		if negB {
 			return signedNegMagnitudeValue(diff, lf+rf), nil
 		}
-		return Uint64Value(diff), nil
+		return nonNegMagnitudeValue(diff), nil
 
 	case OpSub:
 		// a - b == a + (-b)
@@ -3470,7 +3477,7 @@ func evalUnsignedOrMixedIntBinary(op BinaryOp, lv, rv Value, semantics NullSeman
 				if negA {
 					return signedNegMagnitudeValue(sum, lf-rf), nil
 				}
-				return Uint64Value(sum), nil
+				return nonNegMagnitudeValue(sum), nil
 			}
 			return Float64Value(lf - rf), nil
 		}
@@ -3479,17 +3486,17 @@ func evalUnsignedOrMixedIntBinary(op BinaryOp, lv, rv Value, semantics NullSeman
 			if negA {
 				return signedNegMagnitudeValue(diff, lf-rf), nil
 			}
-			return Uint64Value(diff), nil
+			return nonNegMagnitudeValue(diff), nil
 		}
 		diff := magB - magA
 		if negB {
 			return signedNegMagnitudeValue(diff, lf-rf), nil
 		}
-		return Uint64Value(diff), nil
+		return nonNegMagnitudeValue(diff), nil
 
 	case OpMul:
 		if magA == 0 || magB == 0 {
-			return Uint64Value(0), nil
+			return nonNegMagnitudeValue(0), nil
 		}
 		hi, lo := bits.Mul64(magA, magB)
 		if hi != 0 {
@@ -3498,7 +3505,7 @@ func evalUnsignedOrMixedIntBinary(op BinaryOp, lv, rv Value, semantics NullSeman
 		if negA != negB {
 			return signedNegMagnitudeValue(lo, lf*rf), nil
 		}
-		return Uint64Value(lo), nil
+		return nonNegMagnitudeValue(lo), nil
 
 	case OpDiv:
 		if magB == 0 {
@@ -3518,12 +3525,12 @@ func evalUnsignedOrMixedIntBinary(op BinaryOp, lv, rv Value, semantics NullSeman
 		}
 		rem := magA % magB
 		if rem == 0 {
-			return Uint64Value(0), nil
+			return nonNegMagnitudeValue(0), nil
 		}
 		if negA {
 			return signedNegMagnitudeValue(rem, math.Mod(lf, rf)), nil
 		}
-		return Uint64Value(rem), nil
+		return nonNegMagnitudeValue(rem), nil
 	}
 	return NullValue(), nil
 }
