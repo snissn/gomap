@@ -1339,11 +1339,11 @@ func testCachedRepeatedRewriteVacuumLeafRefsRemainReopenable(t *testing.T, disab
 		_ = b.Close()
 	}
 
-	seedBatches := 4
+	seedBatches := 8
 	rounds := 3
 	postRoundWrites := 512
 	if !disableWAL {
-		seedBatches = 6
+		seedBatches = 8
 		rounds = 4
 		postRoundWrites = 768
 		if runtime.GOOS == "windows" {
