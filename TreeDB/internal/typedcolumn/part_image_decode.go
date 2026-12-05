@@ -6,6 +6,7 @@ import (
 	"math"
 	"sort"
 	"time"
+	"unsafe"
 
 	"github.com/golang/snappy"
 	"github.com/pierrec/lz4/v4"
@@ -2205,6 +2206,423 @@ func decodeDenseDictionarySectionForColumn(dictionaryBytes []byte, target string
 	return nil, false, nil
 }
 
+type DictionaryDecodeMode struct {
+	Forward      bool
+	Reverse      bool
+	ValuesByCode bool
+}
+
+type DecodedDictionaries struct {
+	Forward      map[string]map[string]int64
+	Reverse      map[string]map[int64]string
+	ValuesByCode map[string][]string
+}
+
+func (i ColumnPartImage) DictionariesForModes(modes map[string]DictionaryDecodeMode) (DecodedDictionaries, error) {
+	if err := i.validateForRead(); err != nil {
+		return DecodedDictionaries{}, err
+	}
+	lowCardinality, err := i.lowCardinalityColumnCardinalities()
+	if err != nil {
+		return DecodedDictionaries{}, err
+	}
+	sections := i.sectionsByKind(ColumnPartImageSectionDictionaries)
+	if len(sections) == 0 {
+		for name := range lowCardinality {
+			return DecodedDictionaries{}, fmt.Errorf("typedcolumn: missing dictionary for low-cardinality column %s", name)
+		}
+		return DecodedDictionaries{}, nil
+	}
+	if len(sections) != 1 {
+		return DecodedDictionaries{}, fmt.Errorf("typedcolumn: image has %d dictionary sections, want 1", len(sections))
+	}
+	dictionaryBytes, err := i.dictionarySectionBytes(sections[0])
+	if err != nil {
+		return DecodedDictionaries{}, err
+	}
+	switch sections[0].Encoding {
+	case 0:
+		return decodeRawDictionarySectionForModes(dictionaryBytes, modes, lowCardinality)
+	case EncodingDictionaryDense:
+		return decodeDenseDictionarySectionForModes(dictionaryBytes, modes, lowCardinality)
+	default:
+		return DecodedDictionaries{}, fmt.Errorf("typedcolumn: dictionaries encoding=%s is unsupported", sections[0].Encoding)
+	}
+}
+
+func dictionaryDecodeModeFor(modes map[string]DictionaryDecodeMode, name string) DictionaryDecodeMode {
+	if modes == nil {
+		return DictionaryDecodeMode{Forward: true}
+	}
+	return modes[name]
+}
+
+func decodeRawDictionarySectionForModes(dictionaryBytes []byte, modes map[string]DictionaryDecodeMode, lowCardinality map[string]uint32) (DecodedDictionaries, error) {
+	dec := columnPartImageDecoder{data: dictionaryBytes}
+	count, err := dec.u32()
+	if err != nil {
+		return DecodedDictionaries{}, err
+	}
+	total, err := dec.boundedCount(count, 8, "dictionaries")
+	if err != nil {
+		return DecodedDictionaries{}, err
+	}
+	out := DecodedDictionaries{
+		Forward:      make(map[string]map[string]int64),
+		Reverse:      make(map[string]map[int64]string),
+		ValuesByCode: make(map[string][]string),
+	}
+	seenNames := make(map[string]struct{}, total)
+	for idx := 0; idx < total; idx++ {
+		name, err := dec.str()
+		if err != nil {
+			return DecodedDictionaries{}, err
+		}
+		if _, exists := seenNames[name]; exists {
+			return DecodedDictionaries{}, fmt.Errorf("typedcolumn: duplicate dictionary %s", name)
+		}
+		seenNames[name] = struct{}{}
+		entryCount, err := dec.u32()
+		if err != nil {
+			return DecodedDictionaries{}, err
+		}
+		entries, err := dec.boundedCount(entryCount, 12, "dictionary entries")
+		if err != nil {
+			return DecodedDictionaries{}, err
+		}
+		cardinality, isLowCard := lowCardinality[name]
+		mode := dictionaryDecodeModeFor(modes, name)
+		if !mode.Forward && !mode.Reverse && !mode.ValuesByCode {
+			if isLowCard && uint64(entries) != uint64(cardinality) {
+				return DecodedDictionaries{}, fmt.Errorf("typedcolumn: dictionary %s entry count %d does not match cardinality %d", name, entries, cardinality)
+			}
+			for j := 0; j < entries; j++ {
+				if _, err := dec.i64(); err != nil {
+					return DecodedDictionaries{}, err
+				}
+				if _, err := dec.strBytes(); err != nil {
+					return DecodedDictionaries{}, err
+				}
+			}
+			continue
+		}
+		if !mode.Forward && !mode.Reverse && mode.ValuesByCode {
+			targetCard := entries
+			if isLowCard {
+				if uint64(entries) != uint64(cardinality) {
+					return DecodedDictionaries{}, fmt.Errorf("typedcolumn: dictionary %s entry count %d does not match cardinality %d", name, entries, cardinality)
+				}
+				targetCard = int(cardinality)
+			}
+			colStart := dec.offset
+			totalStrBytes := 0
+			inOrder := true
+			for j := 0; j < entries; j++ {
+				code, err := dec.i64()
+				if err != nil {
+					return DecodedDictionaries{}, err
+				}
+				if code < 0 || uint64(code) >= uint64(targetCard) {
+					return DecodedDictionaries{}, fmt.Errorf("typedcolumn: dictionary %s code %d outside cardinality %d", name, code, targetCard)
+				}
+				if code != int64(j) {
+					inOrder = false
+				}
+				rawStr, err := dec.strBytes()
+				if err != nil {
+					return DecodedDictionaries{}, err
+				}
+				totalStrBytes += len(rawStr)
+			}
+			colEnd := dec.offset
+			valuesByCode := make([]string, targetCard)
+			var arena []byte
+			if totalStrBytes > 0 {
+				arena = make([]byte, totalStrBytes)
+			}
+			var seen []bool
+			if !inOrder {
+				seen = make([]bool, targetCard)
+			}
+			pos := 0
+			scan := columnPartImageDecoder{data: dictionaryBytes[:colEnd], offset: colStart}
+			for j := 0; j < entries; j++ {
+				code, _ := scan.i64()
+				rawStr, _ := scan.strBytes()
+				codeIdx := int(code)
+				if !inOrder {
+					if seen[codeIdx] {
+						return DecodedDictionaries{}, fmt.Errorf("typedcolumn: duplicate dictionary code %d in %s", code, name)
+					}
+					seen[codeIdx] = true
+				}
+				if len(rawStr) == 0 {
+					valuesByCode[codeIdx] = ""
+				} else {
+					copy(arena[pos:pos+len(rawStr)], rawStr)
+					valuesByCode[codeIdx] = unsafe.String(&arena[pos], len(rawStr))
+					pos += len(rawStr)
+				}
+			}
+			out.ValuesByCode[name] = valuesByCode
+			continue
+		}
+		if isLowCard && uint64(entries) != uint64(cardinality) {
+			return DecodedDictionaries{}, fmt.Errorf("typedcolumn: dictionary %s entry count %d does not match cardinality %d", name, entries, cardinality)
+		}
+		colStart := dec.offset
+		totalStrBytes := 0
+		for j := 0; j < entries; j++ {
+			if _, err := dec.i64(); err != nil {
+				return DecodedDictionaries{}, err
+			}
+			rawStr, err := dec.strBytes()
+			if err != nil {
+				return DecodedDictionaries{}, err
+			}
+			totalStrBytes += len(rawStr)
+		}
+		colEnd := dec.offset
+		var arena []byte
+		if totalStrBytes > 0 {
+			arena = make([]byte, totalStrBytes)
+		}
+		var values map[string]int64
+		if mode.Forward {
+			values = make(map[string]int64, entries)
+		}
+		var reverse map[int64]string
+		if mode.Reverse {
+			reverse = make(map[int64]string, entries)
+		}
+		var valuesByCode []string
+		if mode.ValuesByCode {
+			valuesByCode = make([]string, entries)
+		}
+		seenDense := make([]bool, entries)
+		var denseValues []string
+		if !mode.Reverse && valuesByCode == nil {
+			denseValues = make([]string, entries)
+		}
+		var seenSparse map[int64]string
+		pos := 0
+		scan := columnPartImageDecoder{data: dictionaryBytes[:colEnd], offset: colStart}
+		for j := 0; j < entries; j++ {
+			code, _ := scan.i64()
+			rawStr, _ := scan.strBytes()
+			var value string
+			if len(rawStr) > 0 {
+				copy(arena[pos:pos+len(rawStr)], rawStr)
+				value = unsafe.String(&arena[pos], len(rawStr))
+				pos += len(rawStr)
+			}
+			if isLowCard && (code < 0 || uint64(code) >= uint64(cardinality)) {
+				return DecodedDictionaries{}, fmt.Errorf("typedcolumn: dictionary %s value %q code %d outside cardinality %d", name, value, code, cardinality)
+			}
+			if mode.Forward {
+				if _, exists := values[value]; exists {
+					return DecodedDictionaries{}, fmt.Errorf("typedcolumn: duplicate dictionary value %s in %s", value, name)
+				}
+				values[value] = code
+			}
+			if code >= 0 && int64(entries) > code {
+				codeIdx := int(code)
+				if seenDense[codeIdx] {
+					prev := ""
+					if valuesByCode != nil {
+						prev = valuesByCode[codeIdx]
+					} else if denseValues != nil {
+						prev = denseValues[codeIdx]
+					} else if reverse != nil {
+						prev = reverse[code]
+					}
+					return DecodedDictionaries{}, fmt.Errorf("typedcolumn: duplicate dictionary code %d in %s for %q and %q", code, name, prev, value)
+				}
+				seenDense[codeIdx] = true
+				if valuesByCode != nil {
+					valuesByCode[codeIdx] = value
+				} else if denseValues != nil {
+					denseValues[codeIdx] = value
+				}
+			} else {
+				if mode.ValuesByCode {
+					return DecodedDictionaries{}, fmt.Errorf("typedcolumn: dictionary %s code %d outside cardinality %d", name, code, entries)
+				}
+				if seenSparse == nil {
+					seenSparse = make(map[int64]string)
+				}
+				if prev, exists := seenSparse[code]; exists {
+					return DecodedDictionaries{}, fmt.Errorf("typedcolumn: duplicate dictionary code %d in %s for %q and %q", code, name, prev, value)
+				}
+				seenSparse[code] = value
+			}
+			if reverse != nil {
+				reverse[code] = value
+			}
+		}
+		if isLowCard {
+			for code := 0; code < int(cardinality); code++ {
+				if !seenDense[code] {
+					return DecodedDictionaries{}, fmt.Errorf("typedcolumn: missing dictionary code %d in %s", code, name)
+				}
+			}
+		}
+		if mode.Forward {
+			out.Forward[name] = values
+		}
+		if mode.Reverse {
+			out.Reverse[name] = reverse
+		}
+		if mode.ValuesByCode {
+			out.ValuesByCode[name] = valuesByCode
+		}
+	}
+	if err := dec.finish(); err != nil {
+		return DecodedDictionaries{}, err
+	}
+	for name := range lowCardinality {
+		if _, ok := seenNames[name]; !ok {
+			return DecodedDictionaries{}, fmt.Errorf("typedcolumn: missing dictionary for low-cardinality column %s", name)
+		}
+	}
+	return out, nil
+}
+
+func decodeDenseDictionarySectionForModes(dictionaryBytes []byte, modes map[string]DictionaryDecodeMode, lowCardinality map[string]uint32) (DecodedDictionaries, error) {
+	dec := columnPartImageDecoder{data: dictionaryBytes}
+	magic, err := dec.u32()
+	if err != nil {
+		return DecodedDictionaries{}, err
+	}
+	if magic != dictionaryDenseMagic {
+		return DecodedDictionaries{}, fmt.Errorf("typedcolumn: invalid dense dictionary magic 0x%x", magic)
+	}
+	version, err := dec.u16()
+	if err != nil {
+		return DecodedDictionaries{}, err
+	}
+	if version != dictionaryDenseVersion {
+		return DecodedDictionaries{}, fmt.Errorf("typedcolumn: unsupported dense dictionary version %d", version)
+	}
+	if reserved, err := dec.u16(); err != nil {
+		return DecodedDictionaries{}, err
+	} else if reserved != 0 {
+		return DecodedDictionaries{}, fmt.Errorf("typedcolumn: dense dictionary reserved=%d want 0", reserved)
+	}
+	count, err := dec.u32()
+	if err != nil {
+		return DecodedDictionaries{}, err
+	}
+	total, err := dec.boundedCount(count, 8, "dictionaries")
+	if err != nil {
+		return DecodedDictionaries{}, err
+	}
+	out := DecodedDictionaries{
+		Forward:      make(map[string]map[string]int64),
+		Reverse:      make(map[string]map[int64]string),
+		ValuesByCode: make(map[string][]string),
+	}
+	seenNames := make(map[string]struct{}, total)
+	for idx := 0; idx < total; idx++ {
+		name, err := dec.str()
+		if err != nil {
+			return DecodedDictionaries{}, err
+		}
+		if _, exists := seenNames[name]; exists {
+			return DecodedDictionaries{}, fmt.Errorf("typedcolumn: duplicate dictionary %s", name)
+		}
+		seenNames[name] = struct{}{}
+		entryCount, err := dec.u32()
+		if err != nil {
+			return DecodedDictionaries{}, err
+		}
+		entries, err := dec.boundedCount(entryCount, 4, "dictionary entries")
+		if err != nil {
+			return DecodedDictionaries{}, err
+		}
+		cardinality, isLowCard := lowCardinality[name]
+		if isLowCard && uint64(entries) != uint64(cardinality) {
+			return DecodedDictionaries{}, fmt.Errorf("typedcolumn: dictionary %s entry count %d does not match cardinality %d", name, entries, cardinality)
+		}
+		mode := dictionaryDecodeModeFor(modes, name)
+		if !mode.Forward && !mode.Reverse && !mode.ValuesByCode {
+			for j := 0; j < entries; j++ {
+				if _, err := dec.strBytes(); err != nil {
+					return DecodedDictionaries{}, err
+				}
+			}
+			continue
+		}
+		colStart := dec.offset
+		totalStrBytes := 0
+		for j := 0; j < entries; j++ {
+			rawStr, err := dec.strBytes()
+			if err != nil {
+				return DecodedDictionaries{}, err
+			}
+			totalStrBytes += len(rawStr)
+		}
+		colEnd := dec.offset
+		var arena []byte
+		if totalStrBytes > 0 {
+			arena = make([]byte, totalStrBytes)
+		}
+		var values map[string]int64
+		if mode.Forward {
+			values = make(map[string]int64, entries)
+		}
+		var reverse map[int64]string
+		if mode.Reverse {
+			reverse = make(map[int64]string, entries)
+		}
+		var valuesByCode []string
+		if mode.ValuesByCode {
+			valuesByCode = make([]string, entries)
+		}
+		pos := 0
+		scan := columnPartImageDecoder{data: dictionaryBytes[:colEnd], offset: colStart}
+		for j := 0; j < entries; j++ {
+			rawStr, _ := scan.strBytes()
+			var value string
+			if len(rawStr) > 0 {
+				copy(arena[pos:pos+len(rawStr)], rawStr)
+				value = unsafe.String(&arena[pos], len(rawStr))
+				pos += len(rawStr)
+			}
+			if mode.Forward {
+				if _, exists := values[value]; exists {
+					return DecodedDictionaries{}, fmt.Errorf("typedcolumn: duplicate dictionary value %s in %s", value, name)
+				}
+				values[value] = int64(j)
+			}
+			if reverse != nil {
+				reverse[int64(j)] = value
+			}
+			if valuesByCode != nil {
+				valuesByCode[j] = value
+			}
+		}
+		if mode.Forward {
+			out.Forward[name] = values
+		}
+		if mode.Reverse {
+			out.Reverse[name] = reverse
+		}
+		if mode.ValuesByCode {
+			out.ValuesByCode[name] = valuesByCode
+		}
+	}
+	if err := dec.finish(); err != nil {
+		return DecodedDictionaries{}, err
+	}
+	for name := range lowCardinality {
+		if _, ok := seenNames[name]; !ok {
+			return DecodedDictionaries{}, fmt.Errorf("typedcolumn: missing dictionary for low-cardinality column %s", name)
+		}
+	}
+	return out, nil
+}
+
 func (i ColumnPartImage) Dictionaries() (map[string]map[string]int64, error) {
 	if err := i.validateForRead(); err != nil {
 		return nil, err
@@ -2269,7 +2687,9 @@ func decodeRawDictionarySection(dictionaryBytes []byte) (map[string]map[string]i
 			return nil, err
 		}
 		values := make(map[string]int64, entries)
-		codes := make(map[int64]string, entries)
+		seenDense := make([]bool, entries)
+		denseValues := make([]string, entries)
+		var seenSparse map[int64]string
 		for j := 0; j < entries; j++ {
 			code, err := dec.i64()
 			if err != nil {
@@ -2282,11 +2702,23 @@ func decodeRawDictionarySection(dictionaryBytes []byte) (map[string]map[string]i
 			if _, exists := values[value]; exists {
 				return nil, fmt.Errorf("typedcolumn: duplicate dictionary value %s in %s", value, name)
 			}
-			if previous, exists := codes[code]; exists {
-				return nil, fmt.Errorf("typedcolumn: duplicate dictionary code %d in %s for %q and %q", code, name, previous, value)
+			if code >= 0 && int64(entries) > code {
+				codeIdx := int(code)
+				if seenDense[codeIdx] {
+					return nil, fmt.Errorf("typedcolumn: duplicate dictionary code %d in %s for %q and %q", code, name, denseValues[codeIdx], value)
+				}
+				seenDense[codeIdx] = true
+				denseValues[codeIdx] = value
+			} else {
+				if seenSparse == nil {
+					seenSparse = make(map[int64]string)
+				}
+				if previous, exists := seenSparse[code]; exists {
+					return nil, fmt.Errorf("typedcolumn: duplicate dictionary code %d in %s for %q and %q", code, name, previous, value)
+				}
+				seenSparse[code] = value
 			}
 			values[value] = code
-			codes[code] = value
 		}
 		out[name] = values
 	}
@@ -2361,14 +2793,14 @@ func decodeDenseDictionarySection(dictionaryBytes []byte) (map[string]map[string
 	return out, nil
 }
 
-func (i ColumnPartImage) validateDictionariesForDescriptor(dictionaries map[string]map[string]int64) error {
+func (i ColumnPartImage) lowCardinalityColumnCardinalities() (map[string]uint32, error) {
 	descriptorSection, err := i.singleSection(ColumnPartImageSectionDescriptor)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	_, columns, err := decodeColumnPartDescriptorSection(i.sectionBytes(descriptorSection))
 	if err != nil {
-		return fmt.Errorf("typedcolumn: decode descriptor for dictionaries: %w", err)
+		return nil, fmt.Errorf("typedcolumn: decode descriptor for dictionaries: %w", err)
 	}
 	lowCardinality := make(map[string]uint32)
 	for name, column := range columns {
@@ -2380,12 +2812,20 @@ func (i ColumnPartImage) validateDictionariesForDescriptor(dictionaries map[stri
 			Type: column.Definition.Type,
 		}, column)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		if cardinality == 0 && column.Definition.Encoding == EncodingNullableInt64 {
 			continue
 		}
 		lowCardinality[name] = cardinality
+	}
+	return lowCardinality, nil
+}
+
+func (i ColumnPartImage) validateDictionariesForDescriptor(dictionaries map[string]map[string]int64) error {
+	lowCardinality, err := i.lowCardinalityColumnCardinalities()
+	if err != nil {
+		return err
 	}
 	for name, values := range dictionaries {
 		cardinality, ok := lowCardinality[name]
@@ -3243,6 +3683,26 @@ func (d *columnPartImageDecoder) boolean() (bool, error) {
 	default:
 		return false, fmt.Errorf("typedcolumn: invalid boolean value %d", v)
 	}
+}
+
+func (d *columnPartImageDecoder) strBytes() ([]byte, error) {
+	length, err := d.u32()
+	if err != nil {
+		return nil, err
+	}
+	lengthInt, err := d.countToInt(length, "string bytes")
+	if err != nil {
+		return nil, err
+	}
+	if lengthInt > maxColumnPartImageStringBytes {
+		return nil, fmt.Errorf("typedcolumn: string bytes=%d exceeds max=%d", lengthInt, maxColumnPartImageStringBytes)
+	}
+	if err := d.require(lengthInt); err != nil {
+		return nil, err
+	}
+	v := d.data[d.offset : d.offset+lengthInt]
+	d.offset += lengthInt
+	return v, nil
 }
 
 func (d *columnPartImageDecoder) str() (string, error) {
