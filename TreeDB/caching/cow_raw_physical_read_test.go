@@ -159,8 +159,8 @@ func TestCOWRawBasisWorkspaceLifetime(t *testing.T) {
 	}
 	if entry, err := basis.nativeEntryAtRoot(db.cow, nil, token.RootPageID, []byte("a000"), true); err != nil {
 		t.Fatalf("nativeEntryAtRoot failed on dictionary-free ZSTD outer leaf: %v", err)
-	} else if !bytes.Equal(entry.Key, []byte("a000")) {
-		t.Fatalf("nativeEntryAtRoot key=%q want a000", entry.Key)
+	} else if !bytes.Equal(entry.Value, want) {
+		t.Fatalf("nativeEntryAtRoot value=%q want %q", entry.Value, want)
 	}
 	var wg sync.WaitGroup
 	entered := make(chan struct{}, 4)

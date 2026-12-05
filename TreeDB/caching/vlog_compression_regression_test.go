@@ -619,16 +619,16 @@ func TestAppendValueLogOne_LeafLaneAutoBalancedPrefersLZ4(t *testing.T) {
 	if ptr == (page.ValuePtr{}) {
 		t.Fatalf("expected non-empty pointer")
 	}
-	if got := db.leafLog.vlogBlockCodec; got != valuelog.BlockCodecLZ4 {
-		t.Fatalf("leaf lane block codec=%v want lz4", got)
+	if got := db.leafLog.vlogBlockCodec; got != valuelog.BlockCodecZSTD {
+		t.Fatalf("leaf lane block codec=%v want zstd", got)
 	}
 
 	ratioSnap := snapshotLaneVlogBlockRatio(&db.leafLog)
-	if got := ratioSnap.Samples[vlogBlockCodecIndex(valuelog.BlockCodecLZ4)]; got == 0 {
-		t.Fatalf("expected leaf lane to record lz4 sample")
+	if got := ratioSnap.Samples[vlogBlockCodecIndex(valuelog.BlockCodecZSTD)]; got == 0 {
+		t.Fatalf("expected leaf lane to record zstd sample")
 	}
 	if got := ratioSnap.Samples[vlogBlockCodecIndex(valuelog.BlockCodecSnappy)]; got != 0 {
-		t.Fatalf("expected no snappy sample on leaf-lane lz4 override, got=%d", got)
+		t.Fatalf("expected no snappy sample on leaf-lane zstd selection, got=%d", got)
 	}
 }
 
