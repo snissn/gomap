@@ -616,6 +616,10 @@ func (tx *Transaction) commitWithCommandWALIntent(ctx context.Context, replayInt
 		return backenddb.ErrClosed
 	}
 
+	if replayIntent == nil && m.changeStreamEnabled() {
+		m.changeStreamCommitMu.Lock()
+		defer m.changeStreamCommitMu.Unlock()
+	}
 	m.txnCommitMu.Lock()
 	defer m.txnCommitMu.Unlock()
 

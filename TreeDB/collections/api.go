@@ -452,9 +452,10 @@ type CollectionManager struct {
 	txnKeyVer      map[txnKeyID]uint64
 	txnEvictedSeq  uint64
 
-	changeStreamActive atomic.Bool
-	changeStreamInitMu sync.Mutex
-	changeStreams      *changeStreamHub
+	changeStreamActive   atomic.Bool
+	changeStreamCommitMu sync.Mutex
+	changeStreamInitMu   sync.Mutex
+	changeStreams        *changeStreamHub
 }
 
 type collectionManagerOptions struct {
@@ -5372,6 +5373,10 @@ func (c *Collection) Insert(id, document []byte) ([]byte, error) {
 	}
 	if c.db == nil {
 		return nil, errCollectionDBNil
+	}
+	if c != nil && c.manager != nil && c.manager.changeStreamEnabled() {
+		c.manager.changeStreamCommitMu.Lock()
+		defer c.manager.changeStreamCommitMu.Unlock()
 	}
 	if err := c.ensureWriteDomainOpen(); err != nil {
 		return nil, err
@@ -12451,6 +12456,10 @@ func (c *Collection) InsertBatch(ids, documents [][]byte) ([][]byte, error) {
 	if c != nil && c.nativeJSON != nil {
 		return c.nativeInsertBatch(ids, documents, true)
 	}
+	if c != nil && c.manager != nil && c.manager.changeStreamEnabled() {
+		c.manager.changeStreamCommitMu.Lock()
+		defer c.manager.changeStreamCommitMu.Unlock()
+	}
 	unlockSchema := c.lockCollectionSchemaRead()
 	defer unlockSchema()
 	admissionState := c.lockCollectionCommandWALAdmission()
@@ -12493,6 +12502,10 @@ func (c *Collection) InsertBatchWithStatsValidatedFloat32Projection(ids, documen
 			return result, stats, err
 		}
 	}
+	if c != nil && c.manager != nil && c.manager.changeStreamEnabled() {
+		c.manager.changeStreamCommitMu.Lock()
+		defer c.manager.changeStreamCommitMu.Unlock()
+	}
 	unlockSchema := c.lockCollectionSchemaRead()
 	defer unlockSchema()
 	admissionState := c.lockCollectionCommandWALAdmission()
@@ -12515,6 +12528,10 @@ func (c *Collection) insertBatchWithStats(ids, documents [][]byte) ([][]byte, Co
 		var stats CollectionInsertStats
 		ids, err := c.nativeInsertBatchWithStats(ids, documents, &stats)
 		return ids, stats, err
+	}
+	if c != nil && c.manager != nil && c.manager.changeStreamEnabled() {
+		c.manager.changeStreamCommitMu.Lock()
+		defer c.manager.changeStreamCommitMu.Unlock()
 	}
 	unlockSchema := c.lockCollectionSchemaRead()
 	defer unlockSchema()
@@ -12544,6 +12561,10 @@ func (c *Collection) insertBatchWithTemplateV1EncoderTrusted(ids, documents [][]
 	if c != nil && c.nativeJSON != nil {
 		return c.nativeInsertTemplateBatch(ids, documents, encoder)
 	}
+	if c != nil && c.manager != nil && c.manager.changeStreamEnabled() {
+		c.manager.changeStreamCommitMu.Lock()
+		defer c.manager.changeStreamCommitMu.Unlock()
+	}
 	unlockSchema := c.lockCollectionSchemaRead()
 	defer unlockSchema()
 	admissionState := c.lockCollectionCommandWALAdmission()
@@ -12568,6 +12589,10 @@ func (c *Collection) insertBatchWithTemplateV1EncoderTrusted(ids, documents [][]
 func (c *Collection) InsertBatchValidatedBSON(ids, documents [][]byte) ([][]byte, error) {
 	if c != nil && c.nativeJSON != nil {
 		return c.nativeInsertBatchWithJournalTrusted(ids, documents, nil, nil, true, false, true, nil)
+	}
+	if c != nil && c.manager != nil && c.manager.changeStreamEnabled() {
+		c.manager.changeStreamCommitMu.Lock()
+		defer c.manager.changeStreamCommitMu.Unlock()
 	}
 	unlockSchema := c.lockCollectionSchemaRead()
 	defer unlockSchema()
@@ -12810,6 +12835,10 @@ func (c *Collection) NativewireInsertBatchNoResultIDs(ids, documents [][]byte, t
 		_, err := c.nativeInsertBatchWithResultIDs(ids, documents, nil, nil, false, false)
 		return err
 	}
+	if c != nil && c.manager != nil && c.manager.changeStreamEnabled() {
+		c.manager.changeStreamCommitMu.Lock()
+		defer c.manager.changeStreamCommitMu.Unlock()
+	}
 	unlockSchema := c.lockCollectionSchemaRead()
 	defer unlockSchema()
 	admissionState := c.lockCollectionCommandWALAdmission()
@@ -12862,6 +12891,10 @@ func (c *Collection) recordInsertBatchStats(stats CollectionInsertStats, execOpt
 }
 
 func (c *Collection) insertBatchWithCommandWALIntent(ids, documents [][]byte, trustedValidBSON bool, templateEncoder *TemplateV1Encoder, commandWALIntent *backenddb.CommandWALIntent, execOpts insertBatchExecutionOptions) ([][]byte, error) {
+	if commandWALIntent == nil && c != nil && c.manager != nil && c.manager.changeStreamEnabled() {
+		c.manager.changeStreamCommitMu.Lock()
+		defer c.manager.changeStreamCommitMu.Unlock()
+	}
 	unlockSchema := c.lockCollectionSchemaRead()
 	defer unlockSchema()
 	admissionState := c.lockCollectionCommandWALAdmission()
@@ -15302,6 +15335,10 @@ func (c *Collection) DeleteDocumentIf(documentID []byte, predicate func(current 
 }
 
 func (c *Collection) deleteDocumentIf(documentID []byte, predicate func(current []byte) (bool, error)) (bool, error) {
+	if c != nil && c.manager != nil && c.manager.changeStreamEnabled() {
+		c.manager.changeStreamCommitMu.Lock()
+		defer c.manager.changeStreamCommitMu.Unlock()
+	}
 	if c != nil && c.nativeJSON != nil {
 		deleted, err := c.nativeDeleteDocumentIf(documentID, predicate)
 		if err == nil && deleted && c.manager.changeStreamEnabled() {
@@ -15378,6 +15415,10 @@ func (c *Collection) deleteDocumentIf(documentID []byte, predicate func(current 
 // delete batch recoverable as one mutation boundary. Pre-commit errors expose no
 // partial batch; post-commit failures must be commit-ambiguous.
 func (c *Collection) DeleteBatch(documentIDs [][]byte) (int, error) {
+	if c != nil && c.manager != nil && c.manager.changeStreamEnabled() {
+		c.manager.changeStreamCommitMu.Lock()
+		defer c.manager.changeStreamCommitMu.Unlock()
+	}
 	if c != nil && c.nativeJSON != nil {
 		return c.nativeDeleteBatch(documentIDs)
 	}
@@ -16251,6 +16292,10 @@ func (c *Collection) Update(documentID []byte, update func(current []byte) (repl
 }
 
 func (c *Collection) updateWithChangeOp(documentID []byte, update func(current []byte) (replacement []byte, changed bool, err error), changeOp ChangeOperationType, replaceDoc []byte) (bool, bool, error) {
+	if c != nil && c.manager != nil && c.manager.changeStreamEnabled() {
+		c.manager.changeStreamCommitMu.Lock()
+		defer c.manager.changeStreamCommitMu.Unlock()
+	}
 	if c != nil && c.nativeJSON != nil {
 		matched, modified, err := c.nativeUpdateDocument(documentID, update)
 		if err == nil && modified && c.manager.changeStreamEnabled() {
@@ -16493,6 +16538,10 @@ func (c *Collection) updateDirectBSONSet(documentID []byte, spec bsonSetUpdate, 
 // pre-commit unless explicitly documented otherwise and must expose no partial
 // batch. Post-commit failures must be commit-ambiguous for the whole batch.
 func (c *Collection) UpdateBatch(items []UpdateBatchItem) ([]UpdateBatchResult, error) {
+	if c != nil && c.manager != nil && c.manager.changeStreamEnabled() {
+		c.manager.changeStreamCommitMu.Lock()
+		defer c.manager.changeStreamCommitMu.Unlock()
+	}
 	if c != nil && c.nativeJSON != nil {
 		results, err := c.nativeUpdateBatch(items)
 		if err == nil && c.manager.changeStreamEnabled() {
@@ -16533,6 +16582,10 @@ func (c *Collection) UpdateBatch(items []UpdateBatchItem) ([]UpdateBatchResult, 
 // present so callers can preserve ordered per-document update semantics. When
 // batched=false and err=nil, the returned results are zero-valued with len(items).
 func (c *Collection) UpdateBatchIfNoSecondaryUniqueIndexes(items []UpdateBatchItem) ([]UpdateBatchResult, bool, error) {
+	if c != nil && c.manager != nil && c.manager.changeStreamEnabled() {
+		c.manager.changeStreamCommitMu.Lock()
+		defer c.manager.changeStreamCommitMu.Unlock()
+	}
 	if c != nil && c.nativeJSON != nil {
 		results, batched, err := c.nativeUpdateBatchMode(items, updateBatchModeNoSecondaryUniqueIndexes, nil)
 		if err == nil && batched && c.manager.changeStreamEnabled() {
@@ -16563,6 +16616,10 @@ func (c *Collection) UpdateBatchIfNoSecondaryUniqueIndexes(items []UpdateBatchIt
 // for unique value mutations. When batched=false and err=nil, the returned
 // results are zero-valued with len(items).
 func (c *Collection) UpdateBatchIfNoSecondaryUniqueIndexChanges(items []UpdateBatchItem) ([]UpdateBatchResult, bool, error) {
+	if c != nil && c.manager != nil && c.manager.changeStreamEnabled() {
+		c.manager.changeStreamCommitMu.Lock()
+		defer c.manager.changeStreamCommitMu.Unlock()
+	}
 	if c != nil && c.nativeJSON != nil {
 		results, batched, err := c.nativeUpdateBatchMode(items, updateBatchModeNoSecondaryUniqueIndexChanges, nil)
 		if err == nil && batched && c.manager.changeStreamEnabled() {

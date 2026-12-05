@@ -591,16 +591,38 @@ func (cs *ChangeStream) Close() error {
 		hub.mu.Lock()
 		delete(hub.watchers, cs)
 		if !hub.historyPersist && len(hub.watchers) == 0 {
-			cs.manager.changeStreamActive.Store(false)
+			hub.disableCaptureLocked(cs.manager)
 		}
 		hub.mu.Unlock()
 	}
 	return nil
 }
 
+func (h *changeStreamHub) disableCaptureLocked(m *CollectionManager) {
+	m.changeStreamActive.Store(false)
+	if !h.lastToken.IsZero() && h.lastToken.Compare(h.trimmedThrough) > 0 {
+		h.trimmedThrough = h.lastToken
+	}
+	var evicted []ChangeEvent
+	if len(h.history) > 0 {
+		if !h.persistedUpTo.IsZero() {
+			for i := range h.history {
+				if h.history[i].Token.Compare(h.persistedUpTo) <= 0 {
+					evicted = append(evicted, h.history[i])
+				}
+			}
+		}
+		clear(h.history)
+		h.history = h.history[:0]
+	}
+	if len(evicted) > 0 || !h.persistedUpTo.IsZero() {
+		_ = h.persistDeltaLocked(m, nil, evicted)
+	}
+}
+
 func (cs *ChangeStream) enqueue(ev ChangeEvent) {
 	cs.mu.Lock()
-	if cs.closed {
+	if cs.closed || cs.overflowErr != nil {
 		cs.mu.Unlock()
 		return
 	}
@@ -650,7 +672,7 @@ func (m *CollectionManager) emitChangeEvents(drafts []changeEventDraft) {
 		return
 	}
 	if !hub.historyPersist && len(hub.watchers) == 0 {
-		m.changeStreamActive.Store(false)
+		hub.disableCaptureLocked(m)
 		return
 	}
 
@@ -691,13 +713,30 @@ func (m *CollectionManager) emitChangeEvents(drafts []changeEventDraft) {
 		hub.lastToken = tok
 	}
 
-	var evicted []ChangeEvent
+	var (
+		evictedPersisted []ChangeEvent
+		retainedEmitted  []ChangeEvent
+	)
 	if hub.maxHistory > 0 {
+		prevLen := len(hub.history)
 		hub.history = append(hub.history, emitted...)
+		retainedEmitted = emitted
 		if len(hub.history) > hub.maxHistory {
 			trimCount := len(hub.history) - hub.maxHistory
-			evicted = append([]ChangeEvent(nil), hub.history[:trimCount]...)
-			hub.trimmedThrough = evicted[len(evicted)-1].Token
+			hub.trimmedThrough = hub.history[trimCount-1].Token
+			if trimCount <= prevLen {
+				evictedPersisted = append([]ChangeEvent(nil), hub.history[:trimCount]...)
+			} else {
+				if prevLen > 0 {
+					evictedPersisted = append([]ChangeEvent(nil), hub.history[:prevLen]...)
+				}
+				droppedFromEmitted := trimCount - prevLen
+				if droppedFromEmitted >= len(emitted) {
+					retainedEmitted = nil
+				} else {
+					retainedEmitted = emitted[droppedFromEmitted:]
+				}
+			}
 			remaining := copy(hub.history, hub.history[trimCount:])
 			clear(hub.history[remaining:])
 			hub.history = hub.history[:remaining]
@@ -705,7 +744,7 @@ func (m *CollectionManager) emitChangeEvents(drafts []changeEventDraft) {
 	}
 
 	if hub.historyPersist {
-		_ = hub.persistDeltaLocked(m, emitted, evicted)
+		_ = hub.persistDeltaLocked(m, retainedEmitted, evictedPersisted)
 	}
 
 	for w := range hub.watchers {

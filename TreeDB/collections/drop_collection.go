@@ -69,6 +69,10 @@ func (m *CollectionManager) dropCollectionWithCommandWALIntent(name string, repl
 	if strings.TrimSpace(name) == "" {
 		return false, fmt.Errorf("collections: collection name must be non-empty")
 	}
+	if replay == nil && m.changeStreamEnabled() {
+		m.changeStreamCommitMu.Lock()
+		defer m.changeStreamCommitMu.Unlock()
+	}
 	if m.nativeJSON != nil && replay == nil {
 		dropped, err := m.nativeJSON.DropCollection(name)
 		if err == nil && dropped && m.changeStreamEnabled() {

@@ -5,9 +5,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync"
 	"testing"
 	"time"
 
+	treedb "github.com/snissn/gomap/TreeDB"
 	backenddb "github.com/snissn/gomap/TreeDB/db"
 )
 
@@ -801,5 +803,310 @@ func TestChangeStreamDeleteBatchNoPhantomDeletes(t *testing.T) {
 	}
 	if len(got) != 2 || got[0] != "doc-1" || got[1] != "doc-3" {
 		t.Fatalf("delete events=%v, want [doc-1 doc-3]", got)
+	}
+}
+
+func TestChangeStream_RejectResumeAcrossCaptureDisabledPeriod(t *testing.T) {
+	database, mgr := openChangeStreamTestManager(t, t.TempDir())
+	defer func() {
+		_ = mgr.Close()
+		_ = database.Close()
+	}()
+
+	// Do NOT call EnableChangeStreamHistory: capture is only active while a watcher is attached.
+	col := mustCreateAndOpenCollection(t, mgr, "app.capture_gap")
+	w0, err := mgr.Watch(context.Background(), WatchOptions{Collection: "app.capture_gap"})
+	if err != nil {
+		t.Fatalf("Watch w0: %v", err)
+	}
+	if _, err := col.Insert([]byte("a"), []byte(`{"_id":"a"}`)); err != nil {
+		t.Fatalf("Insert a: %v", err)
+	}
+	evA := nextChangeEventWithTimeout(t, w0, 2*time.Second)
+	tokA := evA.Token
+
+	// Close the last watcher -> event capture becomes disabled.
+	if err := w0.Close(); err != nil {
+		t.Fatalf("Close w0: %v", err)
+	}
+
+	// Write B while capture is disabled; this mutation cannot be replayed.
+	if _, err := col.Insert([]byte("b"), []byte(`{"_id":"b"}`)); err != nil {
+		t.Fatalf("Insert b: %v", err)
+	}
+
+	// Resuming after A across the capture-disabled period MUST fail closed.
+	w1, err := mgr.Watch(context.Background(), WatchOptions{
+		Collection:  "app.capture_gap",
+		ResumeAfter: &tokA,
+	})
+	if w1 != nil {
+		_ = w1.Close()
+	}
+	if !errors.Is(err, ErrChangeStreamHistoryLost) {
+		t.Fatalf("Watch(ResumeAfter: A) across capture-disabled period err=%v, want ErrChangeStreamHistoryLost", err)
+	}
+}
+
+func TestChangeStream_OverflowStopsEnqueuingSubsequentEvents(t *testing.T) {
+	database, mgr := openChangeStreamTestManager(t, t.TempDir())
+	defer func() {
+		_ = mgr.Close()
+		_ = database.Close()
+	}()
+
+	col := mustCreateAndOpenCollection(t, mgr, "app.overflow_stop")
+	w, err := mgr.Watch(context.Background(), WatchOptions{
+		Collection: "app.overflow_stop",
+		BufferSize: 1,
+	})
+	if err != nil {
+		t.Fatalf("Watch: %v", err)
+	}
+	defer func() { _ = w.Close() }()
+
+	// A fills BufferSize=1; B overflows and is dropped.
+	if _, err := col.Insert([]byte("a"), []byte(`{"_id":"a"}`)); err != nil {
+		t.Fatalf("Insert a: %v", err)
+	}
+	if _, err := col.Insert([]byte("b"), []byte(`{"_id":"b"}`)); err != nil {
+		t.Fatalf("Insert b: %v", err)
+	}
+
+	// Consume pre-overflow event A, freeing buffer space.
+	evA, ok, err := w.TryNext()
+	if err != nil || !ok || string(evA.DocumentID) != "a" {
+		t.Fatalf("TryNext(A) = (%q, %v, %v), want (a, true, nil)", evA.DocumentID, ok, err)
+	}
+
+	// Insert C after overflow: watcher MUST NOT accept C past dropped event B.
+	if _, err := col.Insert([]byte("c"), []byte(`{"_id":"c"}`)); err != nil {
+		t.Fatalf("Insert c: %v", err)
+	}
+
+	evNext, ok, err := w.TryNext()
+	if ok {
+		t.Fatalf("TryNext after overflow delivered event %q past dropped event B", evNext.DocumentID)
+	}
+	if !errors.Is(err, ErrChangeStreamHistoryLost) {
+		t.Fatalf("TryNext after overflow err=%v, want ErrChangeStreamHistoryLost", err)
+	}
+}
+
+func TestChangeStream_ConcurrentReplaceMatchesFinalStateOrder(t *testing.T) {
+	runMode := func(t *testing.T, native bool) {
+		t.Helper()
+		dir := t.TempDir()
+		var (
+			mgr     *CollectionManager
+			cleanup func()
+		)
+		if native {
+			opts := treedb.OptionsFor(treedb.ProfileCommandWALDurable, dir)
+			opts.MemtableMode = "cow_btree"
+			db, err := treedb.Open(opts)
+			if err != nil {
+				t.Fatalf("treedb.Open: %v", err)
+			}
+			handle, err := db.NativeSemanticBackend()
+			if err != nil {
+				_ = db.Close()
+				t.Fatalf("NativeSemanticBackend: %v", err)
+			}
+			mgr = NewCollectionManager(handle)
+			cleanup = func() {
+				_ = mgr.Close()
+				_ = db.Close()
+			}
+		} else {
+			database, m := openChangeStreamTestManager(t, dir)
+			mgr = m
+			cleanup = func() {
+				_ = mgr.Close()
+				_ = database.Close()
+			}
+		}
+		defer cleanup()
+
+		col := mustCreateAndOpenCollection(t, mgr, "app.concurrent_order")
+		docID := []byte("hot")
+		if _, err := col.Insert(docID, []byte(`{"_id":"hot","v":0}`)); err != nil {
+			t.Fatalf("Insert seed: %v", err)
+		}
+
+		const (
+			rounds     = 6
+			goroutines = 8
+			perG       = 20
+		)
+		for round := 0; round < rounds; round++ {
+			w, err := mgr.Watch(context.Background(), WatchOptions{
+				Collection: "app.concurrent_order",
+				BufferSize: goroutines*perG + 64,
+			})
+			if err != nil {
+				t.Fatalf("Watch round %d: %v", round, err)
+			}
+
+			var wg sync.WaitGroup
+			errCh := make(chan error, goroutines*perG)
+			start := make(chan struct{})
+			for g := 0; g < goroutines; g++ {
+				wg.Add(1)
+				go func(gid int) {
+					defer wg.Done()
+					<-start
+					for i := 0; i < perG; i++ {
+						seq := round*10000 + gid*100 + i + 1
+						doc := []byte(fmt.Sprintf(`{"_id":"hot","v":%d}`, seq))
+						matched, err := col.Replace(docID, doc)
+						if err != nil {
+							errCh <- fmt.Errorf("Replace(v=%d): %w", seq, err)
+							return
+						}
+						if !matched {
+							errCh <- fmt.Errorf("Replace(v=%d): matched=false", seq)
+							return
+						}
+					}
+				}(g)
+			}
+			close(start)
+			wg.Wait()
+			close(errCh)
+			for err := range errCh {
+				_ = w.Close()
+				t.Fatal(err)
+			}
+
+			finalDoc, err := col.Get(docID)
+			if err != nil {
+				_ = w.Close()
+				t.Fatalf("Get final doc round %d: %v", round, err)
+			}
+
+			var (
+				prevTok ChangeResumeToken
+				lastEv  ChangeEvent
+				count   int
+			)
+			for {
+				ev, ok, err := w.TryNext()
+				if err != nil {
+					_ = w.Close()
+					t.Fatalf("TryNext round %d: %v", round, err)
+				}
+				if !ok {
+					break
+				}
+				if count > 0 && ev.Token.Compare(prevTok) <= 0 {
+					_ = w.Close()
+					t.Fatalf("round %d non-monotonic token: %+v <= %+v", round, ev.Token, prevTok)
+				}
+				prevTok = ev.Token
+				lastEv = ev
+				count++
+			}
+			_ = w.Close()
+
+			if count != goroutines*perG {
+				t.Fatalf("round %d got %d events, want %d", round, count, goroutines*perG)
+			}
+			if !bytes.Equal(lastEv.FullDocument, finalDoc) {
+				t.Fatalf("round %d last change event fullDocument=%s does not match final stored document=%s", round, lastEv.FullDocument, finalDoc)
+			}
+		}
+	}
+
+	t.Run("legacy", func(t *testing.T) { runMode(t, false) })
+	t.Run("native", func(t *testing.T) { runMode(t, true) })
+}
+
+func TestChangeStream_BatchExceedingMaxHistoryDoesNotLeakEvictedPersistedEvents(t *testing.T) {
+	dir := t.TempDir()
+	database, mgr := openChangeStreamTestManager(t, dir)
+
+	if err := mgr.EnableChangeStreamHistory(3); err != nil {
+		t.Fatalf("EnableChangeStreamHistory(3): %v", err)
+	}
+	col := mustCreateAndOpenCollection(t, mgr, "app.batch_evict")
+
+	const batchSize = 10
+	ids := make([][]byte, batchSize)
+	docs := make([][]byte, batchSize)
+	for i := 0; i < batchSize; i++ {
+		ids[i] = []byte(fmt.Sprintf("d%02d", i))
+		docs[i] = []byte(fmt.Sprintf(`{"_id":"d%02d","n":%d}`, i, i))
+	}
+	if _, err := col.InsertBatch(ids, docs); err != nil {
+		t.Fatalf("InsertBatch: %v", err)
+	}
+
+	if err := mgr.Close(); err != nil {
+		t.Fatalf("mgr.Close: %v", err)
+	}
+	if err := database.Close(); err != nil {
+		t.Fatalf("database.Close: %v", err)
+	}
+
+	database2, mgr2 := openChangeStreamTestManager(t, dir)
+	defer func() {
+		_ = mgr2.Close()
+		_ = database2.Close()
+	}()
+
+	// Scan persistent system KV directly for change-stream event keys.
+	snap := database2.AcquireSnapshot()
+	if snap == nil {
+		t.Fatal("AcquireSnapshot returned nil")
+	}
+	state, ok := snap.StateToken()
+	if !ok || state.SystemRootPageID == 0 {
+		_ = snap.Close()
+		t.Fatal("missing system root")
+	}
+	prefix := []byte(systemChangeStreamEventPrefix)
+	it, err := snap.IteratorAtRootWithOptions(state.SystemRootPageID, prefix, prefixEnd(prefix), backenddb.IteratorOptions{})
+	if err != nil {
+		_ = snap.Close()
+		t.Fatalf("IteratorAtRootWithOptions: %v", err)
+	}
+	var persistedCount int
+	for it.Valid() {
+		if !bytes.HasPrefix(it.UnsafeKey(), prefix) {
+			break
+		}
+		if !it.IsDeleted() {
+			persistedCount++
+		}
+		it.Next()
+	}
+	iterErr := it.Error()
+	_ = it.Close()
+	_ = snap.Close()
+	if iterErr != nil {
+		t.Fatalf("system iterator error: %v", iterErr)
+	}
+	if persistedCount != 3 {
+		t.Fatalf("persisted change-stream event count=%d, want 3 (evicted batch events leaked into storage)", persistedCount)
+	}
+
+	// Trigger loadPersistedLocked via Watch and verify in-memory history has only d07, d08, d09.
+	w, err := mgr2.Watch(context.Background(), WatchOptions{Collection: "app.batch_evict"})
+	if err != nil {
+		t.Fatalf("Watch after reopen: %v", err)
+	}
+	defer func() { _ = w.Close() }()
+
+	hub := mgr2.getChangeStreamHub()
+	hub.mu.Lock()
+	histLen := len(hub.history)
+	gotIDs := make([]string, histLen)
+	for i := range hub.history {
+		gotIDs[i] = string(hub.history[i].DocumentID)
+	}
+	hub.mu.Unlock()
+	if histLen != 3 || gotIDs[0] != "d07" || gotIDs[1] != "d08" || gotIDs[2] != "d09" {
+		t.Fatalf("reopened history=%v, want [d07 d08 d09]", gotIDs)
 	}
 }

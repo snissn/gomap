@@ -156,6 +156,10 @@ func (c *Collection) nativeInsertBatchWithJournal(ids, documents [][]byte, reque
 }
 
 func (c *Collection) nativeInsertBatchWithJournalTrusted(ids, documents [][]byte, requested *CollectionInsertStats, projection *trustedFloat32Projection, returnResultIDs, retryProjectedGeneration, trustedBSON bool, journal *nativeOperationJournal) (outIDs [][]byte, outErr error) {
+	if c != nil && c.manager != nil && c.manager.changeStreamEnabled() {
+		c.manager.changeStreamCommitMu.Lock()
+		defer c.manager.changeStreamCommitMu.Unlock()
+	}
 	defer func() {
 		if outErr == nil && c != nil && c.manager.changeStreamEnabled() && len(documents) > 0 {
 			c.emitInsertBatchChangeEvents(outIDs, ids, documents)

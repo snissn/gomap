@@ -57,6 +57,10 @@ var bsonSetBatchDocumentIDHashSeed = maphash.MakeSeed()
 // updates append their deterministic command frame before returning, and
 // Flush/Close later publishes the covered roots.
 func (c *Collection) UpdateBSONSet(documentID []byte, fields []BSONSetField) (bool, bool, error) {
+	if c != nil && c.manager != nil && c.manager.changeStreamEnabled() {
+		c.manager.changeStreamCommitMu.Lock()
+		defer c.manager.changeStreamCommitMu.Unlock()
+	}
 	if c != nil && c.nativeJSON != nil {
 		matched, modified, err := c.nativeUpdateBSONSet(documentID, fields)
 		if err == nil && modified && c.manager.changeStreamEnabled() {
@@ -111,6 +115,10 @@ func (c *Collection) CanParallelNativeBSONSet() bool {
 // keys to serialized batch coalescing.
 func (c *Collection) UpdateBSONSetParallel(documentID []byte, fields []BSONSetField) (matched, modified, contended bool, err error) {
 	if c != nil && c.nativeJSON != nil {
+		if c.manager != nil && c.manager.changeStreamEnabled() {
+			c.manager.changeStreamCommitMu.Lock()
+			defer c.manager.changeStreamCommitMu.Unlock()
+		}
 		matched, modified, _, contended, err = c.nativeUpdateBSONSetWithJournalObserved(documentID, fields, false)
 		if err == nil && modified && c.manager.changeStreamEnabled() {
 			c.manager.emitChangeEvent(ChangeOpUpdate, c.name, documentID, nil, c.currentDocumentFormat())
@@ -125,6 +133,10 @@ func (c *Collection) UpdateBSONSetParallel(documentID []byte, fields []BSONSetFi
 // returns any checked journal completion from its final attempt.
 func (c *Collection) UpdateBSONSetWithJournalReceipt(documentID []byte, fields []BSONSetField) (matched, modified bool, completion backenddb.NativeJournalCompletion, err error) {
 	if c != nil && c.nativeJSON != nil && c.manager != nil && c.manager.CanShareStandaloneJournalBoundary() {
+		if c.manager.changeStreamEnabled() {
+			c.manager.changeStreamCommitMu.Lock()
+			defer c.manager.changeStreamCommitMu.Unlock()
+		}
 		matched, modified, completion, err = c.nativeUpdateBSONSetWithJournal(documentID, fields, true)
 		if !c.nativeJSON.db.OwnsNativeJournalCompletion(completion) {
 			completion = backenddb.NativeJournalCompletion{}
@@ -207,6 +219,10 @@ func (c *Collection) updateBSONSetDirect(documentID []byte, spec bsonSetUpdate, 
 // value changes in the planning snapshot. This is the BSON-set equivalent of
 // UpdateBatchIfNoSecondaryUniqueIndexChanges.
 func (c *Collection) UpdateBSONSetBatchIfNoSecondaryUniqueIndexChanges(items []BSONSetUpdateBatchItem) ([]UpdateBatchResult, bool, error) {
+	if c != nil && c.manager != nil && c.manager.changeStreamEnabled() {
+		c.manager.changeStreamCommitMu.Lock()
+		defer c.manager.changeStreamCommitMu.Unlock()
+	}
 	if c != nil && c.nativeJSON != nil {
 		if items == nil {
 			items = []BSONSetUpdateBatchItem{}
@@ -247,6 +263,10 @@ func (c *Collection) UpdateBSONSetBatchIfNoSecondaryUniqueIndexChangesWithJourna
 	if c.nativeJSON == nil || c.manager == nil || !c.manager.CanShareStandaloneJournalBoundary() || len(items) == 0 {
 		results, batched, err = c.UpdateBSONSetBatchIfNoSecondaryUniqueIndexChanges(items)
 		return
+	}
+	if c.manager.changeStreamEnabled() {
+		c.manager.changeStreamCommitMu.Lock()
+		defer c.manager.changeStreamCommitMu.Unlock()
 	}
 	journal := nativeOperationJournal{requested: true}
 	results, batched, err = c.nativeUpdateBatchModeWithJournal(nil, updateBatchModeNoSecondaryUniqueIndexChanges, items, nil, &journal)
