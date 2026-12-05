@@ -236,7 +236,18 @@ func prepHybridExtractDeclaredRowsChunk(
 				return cloned, nil
 			}
 			const chunkCharge = int64(columnDeclaredStringArenaChunkSize)
-			if usedStrBytes.Add(chunkCharge) <= strBudget {
+			reservedChunk := false
+			for {
+				cur := usedStrBytes.Load()
+				if cur > strBudget-chunkCharge {
+					break
+				}
+				if usedStrBytes.CompareAndSwap(cur, cur+chunkCharge) {
+					reservedChunk = true
+					break
+				}
+			}
+			if reservedChunk {
 				strArena = make([]byte, 0, columnDeclaredStringArenaChunkSize)
 				strArena = append(strArena, b...)
 				cloned = unsafe.String(&strArena[0], len(b))
@@ -244,7 +255,6 @@ func prepHybridExtractDeclaredRowsChunk(
 				stringBackingBytes = saturatingAddNonNegativeInt64(stringBackingBytes, chunkCharge)
 				return cloned, nil
 			}
-			usedStrBytes.Add(-chunkCharge)
 		}
 		charge := int64(len(b))
 		if usedStrBytes.Add(charge) > strBudget {
