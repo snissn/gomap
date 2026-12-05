@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"runtime"
 	"os"
 	"path/filepath"
 	"slices"
@@ -140,55 +141,247 @@ type collEntry struct {
 	vectorMetric    collections.VectorMetric
 	version         *atomic.Uint64
 
-	vecSearcherMu  sync.Mutex
-	vecSearcher    *collections.VectorIndexSearcher
-	vecSearcherVer uint64
+	vecSearcherMu       sync.Mutex
+	vecSearcherPool     []*collections.VectorIndexSearcher
+	vecSearcherVer      uint64
+	vecSearcherReady    bool
+	vecSearcherReadyVer uint64
+	vecFilterCacheVer     uint64
+	vecOrdinalFilterCache map[string]*collections.VectorIndexOrdinalFilter
 }
 
 func (e *collEntry) closeVectorSearcherLocked() {
 	e.vecSearcherMu.Lock()
-	if e.vecSearcher != nil {
-		_ = e.vecSearcher.Close()
-		e.vecSearcher = nil
-		e.vecSearcherVer = 0
+	for _, s := range e.vecSearcherPool {
+		if s != nil {
+			_ = s.Close()
+		}
 	}
+	e.vecSearcherPool = nil
+	e.vecSearcherVer = 0
+	e.vecSearcherReady = false
+	e.vecSearcherReadyVer = 0
+	e.vecOrdinalFilterCache = nil
+	e.vecFilterCacheVer = 0
 	e.vecSearcherMu.Unlock()
 }
 
-// getOrOpenVectorSearcherUnderRLock returns a cached VectorIndexSearcher for the
+// acquireVectorSearcherUnderRLock returns a pooled VectorIndexSearcher for the
 // current entry version when the HNSW graph is cleanly built with zero online deltas.
-// Caller must hold e.mu.RLock(). Returns (nil, nil) if online deltas or rebuild needed.
-func (e *collEntry) getOrOpenVectorSearcherUnderRLock() (*collections.VectorIndexSearcher, error) {
+// Caller must hold e.mu.RLock() and call releaseVectorSearcher(s, ver) when done.
+// Returns (nil, 0, nil) if online deltas or rebuild needed.
+func (e *collEntry) acquireVectorSearcherUnderRLock() (*collections.VectorIndexSearcher, uint64, error) {
 	if e.vectorIndexName == "" {
-		return nil, nil
+		return nil, 0, nil
 	}
 	curVer := e.version.Load()
 	e.vecSearcherMu.Lock()
-	defer e.vecSearcherMu.Unlock()
-	if e.vecSearcher != nil && e.vecSearcherVer == curVer {
-		return e.vecSearcher, nil
+	if e.vecSearcherVer != curVer {
+		for _, s := range e.vecSearcherPool {
+			if s != nil {
+				_ = s.Close()
+			}
+		}
+		e.vecSearcherPool = nil
+		e.vecSearcherVer = curVer
 	}
-	if e.vecSearcher != nil {
-		_ = e.vecSearcher.Close()
-		e.vecSearcher = nil
-		e.vecSearcherVer = 0
+	if n := len(e.vecSearcherPool); n > 0 {
+		s := e.vecSearcherPool[n-1]
+		e.vecSearcherPool[n-1] = nil
+		e.vecSearcherPool = e.vecSearcherPool[:n-1]
+		e.vecSearcherMu.Unlock()
+		return s, curVer, nil
 	}
-	st, err := e.col.VectorIndexStatus(e.vectorIndexName)
-	if err != nil || st.RebuildNeeded || st.OnlineDeltaActive || st.OnlineDeltaVectors != 0 || st.OnlineDeltaTombstones != 0 {
-		return nil, nil
+	readyKnown := e.vecSearcherReadyVer == curVer
+	ready := e.vecSearcherReady
+	e.vecSearcherMu.Unlock()
+
+	if readyKnown && !ready {
+		return nil, 0, nil
+	}
+	if !readyKnown {
+		st, err := e.col.VectorIndexStatus(e.vectorIndexName)
+		isReady := err == nil && !st.RebuildNeeded && !st.OnlineDeltaActive && st.OnlineDeltaVectors == 0 && st.OnlineDeltaTombstones == 0
+		e.vecSearcherMu.Lock()
+		if e.version.Load() == curVer {
+			e.vecSearcherReadyVer = curVer
+			e.vecSearcherReady = isReady
+		}
+		e.vecSearcherMu.Unlock()
+		if !isReady {
+			return nil, 0, nil
+		}
 	}
 	s, err := e.col.OpenVectorIndexSearcher(collections.VectorIndexSearcherOptions{
 		IndexName: e.vectorIndexName,
 	})
 	if err != nil {
 		if errors.Is(err, collections.ErrVectorIndexSearchUnavailable) {
-			return nil, nil
+			return nil, 0, nil
 		}
-		return nil, err
+		return nil, 0, err
 	}
-	e.vecSearcher = s
-	e.vecSearcherVer = curVer
-	return s, nil
+	return s, curVer, nil
+}
+
+func (e *collEntry) releaseVectorSearcher(s *collections.VectorIndexSearcher, ver uint64) {
+	if s == nil {
+		return
+	}
+	maxPool := runtime.GOMAXPROCS(0) * 2
+	if maxPool < 8 {
+		maxPool = 8
+	}
+	e.vecSearcherMu.Lock()
+	if ver == e.vecSearcherVer && e.version.Load() == ver && len(e.vecSearcherPool) < maxPool {
+		e.vecSearcherPool = append(e.vecSearcherPool, s)
+		e.vecSearcherMu.Unlock()
+		return
+	}
+	e.vecSearcherMu.Unlock()
+	_ = s.Close()
+}
+
+// getOrEvalVecOrdinalFilterUnderRLock resolves indexed scalar equality predicates
+// into a version-cached immutable VectorIndexOrdinalFilter compiled against s's
+// already-open prepared search pack. Returns (nil, false) if any predicate is
+// not an indexed equality or cannot be compiled against the search pack.
+type wirePredSpec struct {
+	colIdx  uint16
+	jpath   string
+	op      byte
+	litType byte
+	i64     int64
+	f64     float64
+	b       bool
+	str     string
+}
+
+func (e *collEntry) getOrEvalVecOrdinalFilterUnderRLock(ctx context.Context, searcher *collections.VectorIndexSearcher, preds []wirePredSpec) (*collections.VectorIndexOrdinalFilter, bool) {
+	if len(preds) == 0 || searcher == nil || e.col == nil {
+		return nil, false
+	}
+	metaIndexes := e.col.Meta().Indexes
+	if len(metaIndexes) == 0 {
+		return nil, false
+	}
+	idxByField := make(map[string]collections.IndexDefinition, len(metaIndexes))
+	for _, d := range metaIndexes {
+		if len(d.Components) <= 1 && !d.Sparse && d.PartialFilter == nil {
+			idxByField[d.Field] = d
+		}
+	}
+	var keyBuf strings.Builder
+	indexPreds := make([]collections.IndexedScalarPredicate, 0, len(preds))
+	for _, wp := range preds {
+		if wp.op != collPredEq || wp.jpath != "" || int(wp.colIdx) >= len(e.spec.Columns) {
+			return nil, false
+		}
+		col := e.spec.Columns[wp.colIdx]
+		idef, ok := idxByField[col.Name]
+		if !ok {
+			return nil, false
+		}
+		var val any
+		switch idef.ValueType {
+		case collections.IndexValueInt64:
+			if (col.Type != colTypeInt8 && col.Type != colTypeInt4) || wp.litType != collLitInt64 {
+				return nil, false
+			}
+			val = wp.i64
+			fmt.Fprintf(&keyBuf, "%s=i:%d;", idef.Name, wp.i64)
+		case collections.IndexValueDouble:
+			// Only allow double index on float8 columns (never int8 where >2^53 collides).
+			if col.Type != colTypeFloat8 {
+				return nil, false
+			}
+			if wp.litType == collLitFloat64 {
+				if math.IsNaN(wp.f64) {
+					return nil, false
+				}
+				val = wp.f64
+			} else if wp.litType == collLitInt64 {
+				val = float64(wp.i64)
+			} else {
+				return nil, false
+			}
+			fmt.Fprintf(&keyBuf, "%s=f:%x;", idef.Name, math.Float64bits(val.(float64)))
+		case collections.IndexValueBool:
+			if col.Type != colTypeBool || wp.litType != collLitBool {
+				return nil, false
+			}
+			val = wp.b
+			fmt.Fprintf(&keyBuf, "%s=b:%t;", idef.Name, wp.b)
+		case collections.IndexValueString:
+			if col.Type != colTypeText || wp.litType != collLitText {
+				return nil, false
+			}
+			val = wp.str
+			fmt.Fprintf(&keyBuf, "%s=s:%d:%s;", idef.Name, len(wp.str), wp.str)
+		default:
+			return nil, false
+		}
+		indexPreds = append(indexPreds, collections.IndexedScalarPredicate{
+			IndexName: idef.Name,
+			Op:        collections.IndexedPredicateEq,
+			Value:     val,
+		})
+	}
+	cacheKey := keyBuf.String()
+	curVer := e.version.Load()
+	e.vecSearcherMu.Lock()
+	if e.vecFilterCacheVer == curVer && e.vecOrdinalFilterCache != nil {
+		if ordFilter, ok := e.vecOrdinalFilterCache[cacheKey]; ok {
+			e.vecSearcherMu.Unlock()
+			return ordFilter, true
+		}
+	}
+	e.vecSearcherMu.Unlock()
+
+	var allowSet collections.SortedDocIDSet
+	for i, ip := range indexPreds {
+		idSet, ierr := e.col.EvaluateIndexPredicate(ctx, ip)
+		if ierr != nil {
+			return nil, false
+		}
+		if i == 0 {
+			allowSet = idSet
+		} else {
+			prev := make(map[string]struct{}, len(allowSet.IDs))
+			for _, id := range allowSet.IDs {
+				prev[string(id)] = struct{}{}
+			}
+			var inter [][]byte
+			for _, id := range idSet.IDs {
+				if _, ok := prev[string(id)]; ok {
+					inter = append(inter, id)
+				}
+			}
+			allowSet = collections.NewSortedDocIDSet(inter)
+		}
+		if len(allowSet.IDs) == 0 {
+			break
+		}
+	}
+
+	ordFilter, cerr := searcher.CompileOrdinalFilter(allowSet)
+	if cerr != nil || ordFilter == nil {
+		return nil, false
+	}
+
+	e.vecSearcherMu.Lock()
+	if e.version.Load() == curVer {
+		if e.vecFilterCacheVer != curVer || e.vecOrdinalFilterCache == nil {
+			e.vecFilterCacheVer = curVer
+			e.vecOrdinalFilterCache = make(map[string]*collections.VectorIndexOrdinalFilter, 16)
+		}
+		if len(e.vecOrdinalFilterCache) >= 64 {
+			clear(e.vecOrdinalFilterCache)
+		}
+		e.vecOrdinalFilterCache[cacheKey] = ordFilter
+	}
+	e.vecSearcherMu.Unlock()
+	return ordFilter, true
 }
 
 type fdwColumnSpec struct {
@@ -3049,16 +3242,7 @@ func (cs *collSession) handleQueryOpen(p []byte, out []byte) ([]byte, error) {
 	if numPreds > 256 {
 		return nil, errBadRequest
 	}
-	type wirePredSpec struct {
-		colIdx  uint16
-		jpath   string
-		op      byte
-		litType byte
-		i64     int64
-		f64     float64
-		b       bool
-		str     string
-	}
+
 	var wirePreds []wirePredSpec
 	var filterExpr *query.Expr
 	pkCol := entry.spec.Columns[entry.spec.PKIdx]
@@ -3709,7 +3893,7 @@ func (cs *collSession) handleQueryOpen(p []byte, out []byte) ([]byte, error) {
 	// (ExcludePaths: [vector_col]) and filter in score order; if < topK match
 	// (very low selectivity), fall back seamlessly to SearchVectorIndexFiltered.
 	vecFastDone := false
-	if isVector && !isAgg && !explicit && len(orders) == 0 && offsetVal == 0 && vecSpec != nil {
+	if isVector && !isAgg && !explicit && !hasStagedStore && len(orders) == 0 && offsetVal == 0 && vecSpec != nil {
 		vecColIdx := vecColIndexByName(entry.spec, entry.spec.VectorCol)
 		canEvalPreds := true
 		for _, wp := range wirePreds {
@@ -3724,140 +3908,219 @@ func (cs *collSession) handleQueryOpen(p []byte, out []byte) ([]byte, error) {
 			}
 		}
 		if canEvalPreds {
-			searcher, serr := entry.getOrOpenVectorSearcherUnderRLock()
+			searcher, searcherVer, serr := entry.acquireVectorSearcherUnderRLock()
 			if serr == nil && searcher != nil {
-				projNeedsVec := false
-				projNeedsNonPK := false
-				for _, ci := range projCols {
-					if ci == collColScore || ci == entry.spec.PKIdx {
-						continue
-					}
-					projNeedsNonPK = true
-					if int(ci) == vecColIdx {
-						projNeedsVec = true
-					}
-				}
-				searchTopK := vecSpec.TopK
-				efSearch := 0
-				incDocs := projNeedsNonPK
-				var docFetchOpts collections.DocumentFetchOptions
-				if len(wirePreds) > 0 {
-					searchTopK = vecSpec.TopK * 24
-					if searchTopK < 256 {
-						searchTopK = 256
-					}
-					if searchTopK > 512 {
-						searchTopK = 512
-					}
-					efSearch = searchTopK * 4
-					if efSearch > 1280 {
-						efSearch = 1280
-					}
-					incDocs = true
-					docFetchOpts = collections.DocumentFetchOptions{ExcludePaths: []string{entry.spec.VectorCol}}
-				} else if incDocs && !projNeedsVec {
-					docFetchOpts = collections.DocumentFetchOptions{ExcludePaths: []string{entry.spec.VectorCol}}
-				}
-				entry.vecSearcherMu.Lock()
-				vResp, verr := searcher.Search(collections.VectorIndexSearcherSearchOptions{
-					Query:                vecSpec.Query,
-					TopK:                 searchTopK,
-					EfSearch:             efSearch,
-					IncludeDocuments:     incDocs,
-					DocumentFetchOptions: docFetchOpts,
-					StatsMode:            collections.VectorIndexSearchStatsModeMinimal,
-				})
-				entry.vecSearcherMu.Unlock()
-				if verr == nil {
-					slices.SortFunc(vResp.Results, func(a, b collections.VectorIndexSearchResult) int {
-						if a.Score > b.Score {
-							return -1
+				var fastLimitErr error
+				func() {
+					defer entry.releaseVectorSearcher(searcher, searcherVer)
+					projNeedsVec := false
+					projNeedsNonPK := false
+					for _, ci := range projCols {
+						if ci == collColScore || ci == entry.spec.PKIdx {
+							continue
 						}
-						if a.Score < b.Score {
-							return 1
+						projNeedsNonPK = true
+						if int(ci) == vecColIdx {
+							projNeedsVec = true
 						}
-						return bytes.Compare(a.ID, b.ID)
-					})
-					matches := make([][]collCell, 0, min(vecSpec.TopK, len(vResp.Results)))
-					var fastResultBytes int64
-					fastErr := error(nil)
-					for _, hit := range vResp.Results {
-						var cells []collCell
-						if incDocs {
-							var derr error
-							cells, derr = cs.decodeStoredDocumentForEntry(entry, hit.Document)
-							if derr != nil {
-								fastErr = derr
-								break
+					}
+					if len(wirePreds) > 0 {
+						if ordFilter, ok := entry.getOrEvalVecOrdinalFilterUnderRLock(ctx, searcher, wirePreds); ok {
+							if ordFilter.EligibleCount() == 0 {
+								resultRows = nil
+								vecFastDone = true
+								return
+							}
+							vResp, verr := searcher.SearchFiltered(ctx, collections.VectorIndexSearcherSearchOptions{
+								Query:              vecSpec.Query,
+								TopK:               vecSpec.TopK,
+								ExactFilterMaxDocs: 8192,
+								IncludeDocuments:   false,
+								StatsMode:          collections.VectorIndexSearchStatsModeMinimal,
+							}, ordFilter)
+							if verr == nil {
+								slices.SortFunc(vResp.Results, func(a, b collections.VectorIndexSearchResult) int {
+									if a.Score > b.Score {
+										return -1
+									}
+									if a.Score < b.Score {
+										return 1
+									}
+									return bytes.Compare(a.ID, b.ID)
+								})
+								matches := make([][]collCell, 0, len(vResp.Results))
+								var fastResultBytes int64
+								fastErr := error(nil)
+								for _, hit := range vResp.Results {
+									var cells []collCell
+									if projNeedsNonPK {
+										rawDoc, gerr := entry.col.Get(hit.ID)
+										if gerr != nil {
+											fastErr = gerr
+											break
+										}
+										cells, fastErr = cs.decodeStoredDocumentForEntry(entry, rawDoc)
+										if fastErr != nil {
+											break
+										}
+									}
+									row := make([]collCell, len(projCols))
+									for i, ci := range projCols {
+										if ci == collColScore {
+											row[i] = collCell{f64: vectorScoreToDistance(hit.Score, vecMetric)}
+										} else if !projNeedsNonPK && ci == entry.spec.PKIdx {
+											pkCell, perr := decodePKBytes(pkCol.Type, hit.ID)
+											if perr != nil {
+												fastErr = perr
+												break
+											}
+											row[i] = pkCell
+										} else {
+											row[i] = cells[ci]
+										}
+									}
+									if fastErr != nil {
+										break
+									}
+									rowBytes := int64(len(row)) * 32
+									for _, cell := range row {
+										rowBytes += int64(len(cell.str) + len(cell.raw) + len(cell.vec)*4)
+									}
+									fastResultBytes += rowBytes
+									if collMaxQueryResultBytes > 0 && fastResultBytes > collMaxQueryResultBytes {
+										fastLimitErr = fmt.Errorf("ERR_QUERY_LIMIT: query result exceeded %d byte limit", collMaxQueryResultBytes)
+										return
+									}
+									matches = append(matches, row)
+								}
+								if fastErr == nil {
+									resultRows = matches
+									vecFastDone = true
+									return
+								}
 							}
 						}
-						if len(wirePreds) > 0 {
-							ok := true
-							for _, wp := range wirePreds {
-								if !evalWirePredCell(entry.spec.Columns[wp.colIdx].Type, cells[wp.colIdx], wp.op, wp.litType, wp.i64, wp.f64, wp.b, wp.str) {
-									ok = false
+					}
+
+					searchTopK := vecSpec.TopK
+					efSearch := 0
+					incDocs := projNeedsNonPK
+					var docFetchOpts collections.DocumentFetchOptions
+					if len(wirePreds) > 0 {
+						searchTopK = vecSpec.TopK * 24
+						if searchTopK < 256 {
+							searchTopK = 256
+						}
+						if searchTopK > 512 {
+							searchTopK = 512
+						}
+						efSearch = searchTopK * 4
+						if efSearch > 1280 {
+							efSearch = 1280
+						}
+						incDocs = true
+						docFetchOpts = collections.DocumentFetchOptions{ExcludePaths: []string{entry.spec.VectorCol}}
+					} else if incDocs && !projNeedsVec {
+						docFetchOpts = collections.DocumentFetchOptions{ExcludePaths: []string{entry.spec.VectorCol}}
+					}
+					vResp, verr := searcher.Search(collections.VectorIndexSearcherSearchOptions{
+						Query:                vecSpec.Query,
+						TopK:                 searchTopK,
+						EfSearch:             efSearch,
+						IncludeDocuments:     incDocs,
+						DocumentFetchOptions: docFetchOpts,
+						StatsMode:            collections.VectorIndexSearchStatsModeMinimal,
+					})
+					if verr == nil {
+						slices.SortFunc(vResp.Results, func(a, b collections.VectorIndexSearchResult) int {
+							if a.Score > b.Score {
+								return -1
+							}
+							if a.Score < b.Score {
+								return 1
+							}
+							return bytes.Compare(a.ID, b.ID)
+						})
+						matches := make([][]collCell, 0, min(vecSpec.TopK, len(vResp.Results)))
+						var fastResultBytes int64
+						fastErr := error(nil)
+						for _, hit := range vResp.Results {
+							var cells []collCell
+							if incDocs {
+								var derr error
+								cells, derr = cs.decodeStoredDocumentForEntry(entry, hit.Document)
+								if derr != nil {
+									fastErr = derr
 									break
 								}
 							}
-							if !ok {
-								continue
+							if len(wirePreds) > 0 {
+								ok := true
+								for _, wp := range wirePreds {
+									if !evalWirePredCell(entry.spec.Columns[wp.colIdx].Type, cells[wp.colIdx], wp.op, wp.litType, wp.i64, wp.f64, wp.b, wp.str) {
+										ok = false
+										break
+									}
+								}
+								if !ok {
+									continue
+								}
 							}
-						}
-						if projNeedsVec && len(docFetchOpts.ExcludePaths) > 0 {
-							rawFull, gerr := entry.col.Get(hit.ID)
-							if gerr != nil {
-								fastErr = gerr
-								break
+							if projNeedsVec && len(docFetchOpts.ExcludePaths) > 0 {
+								rawFull, gerr := entry.col.Get(hit.ID)
+								if gerr != nil {
+									fastErr = gerr
+									break
+								}
+								cells, fastErr = cs.decodeStoredDocumentForEntry(entry, rawFull)
+								if fastErr != nil {
+									break
+								}
 							}
-							cells, fastErr = cs.decodeStoredDocumentForEntry(entry, rawFull)
+							row := make([]collCell, len(projCols))
+							for i, ci := range projCols {
+								if ci == collColScore {
+									row[i] = collCell{f64: vectorScoreToDistance(hit.Score, vecMetric)}
+								} else if !incDocs && ci == entry.spec.PKIdx {
+									pkCell, perr := decodePKBytes(pkCol.Type, hit.ID)
+									if perr != nil {
+										fastErr = perr
+										break
+									}
+									row[i] = pkCell
+								} else {
+									row[i] = cells[ci]
+								}
+							}
 							if fastErr != nil {
 								break
 							}
-						}
-						row := make([]collCell, len(projCols))
-						for i, ci := range projCols {
-							if ci == collColScore {
-								row[i] = collCell{f64: vectorScoreToDistance(hit.Score, vecMetric)}
-							} else if !incDocs && ci == entry.spec.PKIdx {
-								pkCell, perr := decodePKBytes(pkCol.Type, hit.ID)
-								if perr != nil {
-									fastErr = perr
-									break
-								}
-								row[i] = pkCell
-							} else {
-								row[i] = cells[ci]
+							rowBytes := int64(len(row)) * 32
+							for _, cell := range row {
+								rowBytes += int64(len(cell.str) + len(cell.raw) + len(cell.vec)*4)
+							}
+							fastResultBytes += rowBytes
+							if collMaxQueryResultBytes > 0 && fastResultBytes > collMaxQueryResultBytes {
+								fastLimitErr = fmt.Errorf("ERR_QUERY_LIMIT: query result exceeded %d byte limit", collMaxQueryResultBytes)
+								return
+							}
+							matches = append(matches, row)
+							if len(matches) >= vecSpec.TopK {
+								break
 							}
 						}
-						if fastErr != nil {
-							break
-						}
-						rowBytes := int64(len(row)) * 32
-						for _, cell := range row {
-							rowBytes += int64(len(cell.str) + len(cell.raw) + len(cell.vec)*4)
-						}
-						fastResultBytes += rowBytes
-						if collMaxQueryResultBytes > 0 && fastResultBytes > collMaxQueryResultBytes {
-							return nil, fmt.Errorf("ERR_QUERY_LIMIT: query result exceeded %d byte limit", collMaxQueryResultBytes)
-						}
-						matches = append(matches, row)
-						if len(matches) >= vecSpec.TopK {
-							break
+						if fastErr == nil && (len(matches) >= vecSpec.TopK || len(vResp.Results) < searchTopK) {
+							resultRows = matches
+							vecFastDone = true
 						}
 					}
-					if fastErr == nil && (len(matches) >= vecSpec.TopK || len(vResp.Results) < searchTopK) {
-						resultRows = matches
-						vecFastDone = true
-					}
+				}()
+				if fastLimitErr != nil {
+					return nil, fastLimitErr
 				}
 			}
 		}
 	}
-
-	// Special correctness path for vector search with an UNINDEXED WHERE filter:
-	// pre-filter document IDs via TreeDB/query, then execute SearchVectorIndexFiltered
-	// (with automatic RebuildVectorIndex fallback if online delta exceeded) so filtered
-	// top-K NEVER starves on selective unindexed predicates!
 	if vecFastDone {
 		// Already satisfied by cached VectorIndexSearcher fast path.
 	} else if isVector && filterExpr != nil && len(explain.PushedPredicates) < numPreds {

@@ -105,6 +105,9 @@ type VectorIndexSearcherSearchOptions struct {
 	TopK int
 	// EfSearch bounds graph exploration. Zero uses the persisted index default.
 	EfSearch int
+	// ExactFilterMaxDocs optionally raises the exact-bitmap SIMD scoring
+	// threshold used by SearchFiltered. Zero uses the default planner threshold.
+	ExactFilterMaxDocs int
 	// IncludeDocuments materializes documents after top-k selection.
 	IncludeDocuments bool
 	// DocumentFetchOptions controls optional projected final-fetch materialization.
