@@ -3,6 +3,8 @@ package collections
 import (
 	"context"
 	"testing"
+
+	backenddb "github.com/snissn/gomap/TreeDB/db"
 )
 
 func TestCollectionManagerAutoRegistersStorageMaintenanceHook(t *testing.T) {
@@ -36,5 +38,41 @@ func TestCollectionManagerAutoRegistersStorageMaintenanceHook(t *testing.T) {
 	}
 	if mgr.storageMaintainUnregister != nil {
 		t.Fatal("expected mgr.Close to clear storageMaintainUnregister")
+	}
+}
+
+func TestHasActionableCollectionMaintenanceDebt_IgnoresUnsupportedIndexVacuum(t *testing.T) {
+	unsupportedOnly := CompactStorageStats{
+		Storage: backenddb.CompactStorageStats{
+			RemainingDebt: backenddb.CompactStorageDebt{
+				IndexVacuumRequired: true,
+				IndexVacuumReason:   "chunk_slack",
+			},
+			Phases: []backenddb.CompactStoragePhaseStats{{
+				Name:     "index-vacuum",
+				Required: true,
+				Status:   backenddb.CompactStoragePhaseStatusUnsupported,
+				Skipped:  true,
+			}},
+		},
+	}
+	if hasActionableCollectionMaintenanceDebt(unsupportedOnly) {
+		t.Fatal("expected unsupported index-vacuum-only debt not to be actionable")
+	}
+
+	plannedVacuum := unsupportedOnly
+	plannedVacuum.Storage.Phases = []backenddb.CompactStoragePhaseStats{{
+		Name:     "index-vacuum",
+		Required: true,
+		Status:   backenddb.CompactStoragePhaseStatusPlanned,
+	}}
+	if !hasActionableCollectionMaintenanceDebt(plannedVacuum) {
+		t.Fatal("expected planned index-vacuum debt to be actionable")
+	}
+
+	withOtherDebt := unsupportedOnly
+	withOtherDebt.Storage.RemainingDebt.ValueLogGCSegments = 1
+	if !hasActionableCollectionMaintenanceDebt(withOtherDebt) {
+		t.Fatal("expected non-vacuum storage debt to remain actionable even when index-vacuum is unsupported")
 	}
 }

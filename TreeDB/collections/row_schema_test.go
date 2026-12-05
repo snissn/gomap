@@ -113,8 +113,9 @@ func copyDirForCrashSim(t testing.TB, src, dst string) {
 		if rel == "." {
 			return os.MkdirAll(dst, 0o755)
 		}
-		// Skip lock files if present.
-		if filepath.Base(rel) == "LOCK" {
+		// Skip lock files if present (Windows mandatory locking rejects reads).
+		base := filepath.Base(rel)
+		if base == "LOCK" || base == "INIT.LOCK" || strings.HasSuffix(base, ".lock") {
 			return nil
 		}
 		target := filepath.Join(dst, rel)
@@ -741,6 +742,13 @@ func TestEngineRowCrashRecoveryWithoutCheckpoint(t *testing.T) {
 	})
 	d := openCollectionCommandWALDB(t, dir)
 	mgr := NewCollectionManager(d)
+	closed1 := false
+	defer func() {
+		if !closed1 {
+			_ = mgr.Close()
+			_ = d.Close()
+		}
+	}()
 	col, err := mgr.OpenCollection("wal_rows")
 	if err != nil {
 		_ = d.Close()
@@ -771,6 +779,7 @@ func TestEngineRowCrashRecoveryWithoutCheckpoint(t *testing.T) {
 	crashDir := t.TempDir()
 	copyDirForCrashSim(t, dir, crashDir)
 
+	closed1 = true
 	_ = mgr.Close()
 	_ = d.Close()
 

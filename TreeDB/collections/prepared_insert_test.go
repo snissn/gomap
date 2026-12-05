@@ -1616,6 +1616,12 @@ func TestPreparedInsertSealReceiptWaitAfterVacuumIndexOnline(t *testing.T) {
 	dir := t.TempDir()
 	enableColumnRetainedPlacementCommandWAL(t, dir)
 	d := openColumnRetainedPlacementDB(t, dir, backenddb.Options{})
+	closed := false
+	defer func() {
+		if !closed {
+			_ = d.Close()
+		}
+	}()
 	col := createColumnRetainedSemanticStreamCollection(t, d, "events")
 
 	const batches = 4
@@ -1657,6 +1663,7 @@ func TestPreparedInsertSealReceiptWaitAfterVacuumIndexOnline(t *testing.T) {
 			t.Fatalf("receipt %d Wait after VacuumIndexOnline: %v", i, err)
 		}
 	}
+	closed = true
 	if err := d.Close(); err != nil {
 		t.Fatalf("close db: %v", err)
 	}
