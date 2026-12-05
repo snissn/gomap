@@ -5456,3 +5456,11 @@ and filtered-ANN delta/tombstone helper hooks.
   verifies end-to-end `$match` (`$type`, `$mod`, `$all`, `$elemMatch`) parity
   with `find`, late-materialized Top-N exact winner materialization counts,
   computed `$project` with raw-BSON `$type`, and positional index termination.
+
+## Experimental js/wasm verification
+
+See the [browser Worker replay](../../../examples/treedb_browser/README.md) for
+Chromium CRUD and range ordering, an exclusive mount, checkpoint and clean
+reopen, and acknowledged command-WAL writes surviving forced Worker termination.
+The browser scope does not change the native verification matrix or establish
+power-loss guarantees for OPFS.

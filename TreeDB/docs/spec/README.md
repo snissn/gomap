@@ -57,6 +57,9 @@ Given pre-alpha status, this is a living spec that tracks implementation.
 
 ### Practical guides (non-normative)
 
+- [Experimental browser Worker / OPFS](../../../examples/treedb_browser/README.md)
+  - local Go/Wasm engine, storage limits, and reproducible browser recovery and benchmark checks.
+
 - `TreeDB/docs/guides/README.md`
   - index for typed-storage quickstarts, performance profiling, and vector typed-column guidance.
 - [Native indexed typed rows](../guides/typed-row-store.md)
