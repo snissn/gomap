@@ -670,13 +670,20 @@ func TestWave92PostingBlockTightSummaryZeroLookupSkip(t *testing.T) {
 	}
 
 	// End-to-end 5,000 uniform-score documents: verify OR Block-Max matches
-	// exact reference bit-for-bit AND skips blocks with near-zero norm lookups.
+	// exact reference bit-for-bit AND skips blocks with near-zero norm lookups,
+	// both before and after closing and reopening the persisted database.
 	const (
 		totalDocs = 5000
 		batchSize = 500
 	)
-	d := openTextV2TestDB(t, t.TempDir(), false)
-	defer func() { _ = d.Close() }()
+	dbDir := t.TempDir()
+	d := openTextV2TestDB(t, dbDir, false)
+	closed := false
+	defer func() {
+		if !closed {
+			_ = d.Close()
+		}
+	}()
 
 	mgr := NewCollectionManager(d)
 	if _, err := mgr.CreateCollection(&CollectionMeta{Name: "wave92_tight_summary"}); err != nil {
@@ -712,51 +719,69 @@ func TestWave92PostingBlockTightSummaryZeroLookupSkip(t *testing.T) {
 		}
 	}
 
-	bmResp, err := col.SearchText(TextSearchOptions{
-		IndexName:          "idx",
-		Query:              "termalpha termbeta",
-		Operator:           TextSearchOperatorOR,
-		TopK:               10,
-		CandidateLimit:     totalDocs * 2,
-		MaxPostingsScanned: totalDocs * 4,
-	})
-	if err != nil {
-		t.Fatalf("SearchText(OR block-max): %v", err)
-	}
-	refResp, err := col.SearchText(TextSearchOptions{
-		IndexName:             "idx",
-		Query:                 "termalpha termbeta",
-		Operator:              TextSearchOperatorOR,
-		TopK:                  10,
-		CandidateLimit:        totalDocs * 2,
-		MaxPostingsScanned:    totalDocs * 4,
-		textV2DisableBlockMax: true,
-	})
-	if err != nil {
-		t.Fatalf("SearchText(OR reference): %v", err)
-	}
-	if len(bmResp.Results) != 10 || len(refResp.Results) != 10 {
-		t.Fatalf("len bm=%d ref=%d want 10", len(bmResp.Results), len(refResp.Results))
-	}
-	if bmResp.Stats.TextBlockMaxFallbacks != 0 {
-		t.Fatalf("expected OR Block-Max without fallback, got fallbacks=%d", bmResp.Stats.TextBlockMaxFallbacks)
-	}
-	for i := range refResp.Results {
-		if !bytes.Equal(bmResp.Results[i].DocumentID, refResp.Results[i].DocumentID) {
-			t.Fatalf("rank=%d id=%q want %q", i, bmResp.Results[i].DocumentID, refResp.Results[i].DocumentID)
+	verifyORBlockMax := func(stage string, c *Collection) {
+		t.Helper()
+		bmResp, err := c.SearchText(TextSearchOptions{
+			IndexName:          "idx",
+			Query:              "termalpha termbeta",
+			Operator:           TextSearchOperatorOR,
+			TopK:               10,
+			CandidateLimit:     totalDocs * 2,
+			MaxPostingsScanned: totalDocs * 4,
+		})
+		if err != nil {
+			t.Fatalf("%s: SearchText(OR block-max): %v", stage, err)
 		}
-		if math.Abs(bmResp.Results[i].Score-refResp.Results[i].Score) > 1e-12 {
-			t.Fatalf("rank=%d score=%.15g want %.15g", i, bmResp.Results[i].Score, refResp.Results[i].Score)
+		refResp, err := c.SearchText(TextSearchOptions{
+			IndexName:             "idx",
+			Query:                 "termalpha termbeta",
+			Operator:              TextSearchOperatorOR,
+			TopK:                  10,
+			CandidateLimit:        totalDocs * 2,
+			MaxPostingsScanned:    totalDocs * 4,
+			textV2DisableBlockMax: true,
+		})
+		if err != nil {
+			t.Fatalf("%s: SearchText(OR reference): %v", stage, err)
+		}
+		if len(bmResp.Results) != 10 || len(refResp.Results) != 10 {
+			t.Fatalf("%s: len bm=%d ref=%d want 10", stage, len(bmResp.Results), len(refResp.Results))
+		}
+		if bmResp.Stats.TextBlockMaxFallbacks != 0 {
+			t.Fatalf("%s: expected OR Block-Max without fallback, got fallbacks=%d", stage, bmResp.Stats.TextBlockMaxFallbacks)
+		}
+		for i := range refResp.Results {
+			if !bytes.Equal(bmResp.Results[i].DocumentID, refResp.Results[i].DocumentID) {
+				t.Fatalf("%s: rank=%d id=%q want %q", stage, i, bmResp.Results[i].DocumentID, refResp.Results[i].DocumentID)
+			}
+			if math.Abs(bmResp.Results[i].Score-refResp.Results[i].Score) > 1e-12 {
+				t.Fatalf("%s: rank=%d score=%.15g want %.15g", stage, i, bmResp.Results[i].Score, refResp.Results[i].Score)
+			}
+		}
+		// 5,000 docs / 32 postings per micro block = ~157 blocks per term (~314 total).
+		// Nearly all blocks after the first must be skipped without norm lookups!
+		if bmResp.Stats.TextPostingBlocksSkipped < 250 {
+			t.Fatalf("%s: expected >=250 skipped posting blocks, got skipped=%d visited=%d normLookups=%d",
+				stage, bmResp.Stats.TextPostingBlocksSkipped, bmResp.Stats.TextPostingBlocksVisited, bmResp.Stats.TextNormLookups)
+		}
+		if bmResp.Stats.TextNormLookups > 40 {
+			t.Fatalf("%s: expected near-zero norm lookups on skipped blocks (<=40), got normLookups=%d skipped=%d visited=%d",
+				stage, bmResp.Stats.TextNormLookups, bmResp.Stats.TextPostingBlocksSkipped, bmResp.Stats.TextPostingBlocksVisited)
 		}
 	}
-	// 5,000 docs / 32 postings per micro block = ~157 blocks per term (~314 total).
-	// Nearly all blocks after the first must be skipped without norm lookups!
-	if bmResp.Stats.TextPostingBlocksSkipped < 250 {
-		t.Fatalf("expected >=250 skipped posting blocks, got skipped=%d visited=%d normLookups=%d",
-			bmResp.Stats.TextPostingBlocksSkipped, bmResp.Stats.TextPostingBlocksVisited, bmResp.Stats.TextNormLookups)
+
+	verifyORBlockMax("live", col)
+
+	if err := d.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
 	}
-	if bmResp.Stats.TextNormLookups > 40 {
-		t.Fatalf("expected near-zero norm lookups on skipped blocks (<=40), got normLookups=%d skipped=%d visited=%d",
-			bmResp.Stats.TextNormLookups, bmResp.Stats.TextPostingBlocksSkipped, bmResp.Stats.TextPostingBlocksVisited)
+	closed = true
+
+	reopened := openTextV2TestDB(t, dbDir, false)
+	defer func() { _ = reopened.Close() }()
+	reopenedCol, err := NewCollectionManager(reopened).OpenCollection("wave92_tight_summary")
+	if err != nil {
+		t.Fatalf("OpenCollection(reopened): %v", err)
 	}
+	verifyORBlockMax("reopened", reopenedCol)
 }
