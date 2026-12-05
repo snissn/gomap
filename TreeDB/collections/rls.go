@@ -932,17 +932,21 @@ func (c *Collection) buildRLSAllowedDocIDSet(ctx context.Context, p Principal, p
 		return NewSortedDocIDSet(allowedIDs), nil
 	}
 
-	// Fast path: when using default equality on TenantField and a secondary
-	// index covers TenantField, use EvaluateIndexPredicate directly.
+	// Fast path: when using default equality on TenantField and a complete
+	// single-field string secondary index covers TenantField, use
+	// EvaluateIndexPredicate directly.
 	if policy.ReadPredicate == nil {
 		tenantField := policy.EffectiveTenantField()
 		meta := c.MetaView()
 		for _, idx := range meta.Indexes {
+			if idx.PartialFilter != nil || idx.Sparse || idx.MultiKey || len(idx.Components) > 1 {
+				continue
+			}
 			firstField := idx.Field
-			if len(idx.Components) > 0 {
+			if len(idx.Components) == 1 {
 				firstField = idx.Components[0].Field
 			}
-			if firstField == tenantField {
+			if firstField == tenantField && idx.ValueType == IndexValueString {
 				set, err := c.EvaluateIndexPredicate(ctx, IndexedScalarPredicate{
 					IndexName: idx.Name,
 					Op:        IndexedPredicateEq,
@@ -951,7 +955,6 @@ func (c *Collection) buildRLSAllowedDocIDSet(ctx context.Context, p Principal, p
 				if err == nil {
 					return set, nil
 				}
-				break
 			}
 		}
 	}

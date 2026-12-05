@@ -16004,7 +16004,9 @@ func (c *Collection) deleteBatchOnceWithPredicate(documentIDs [][]byte, commandW
 		state        documentIndexState
 		document     []byte
 		primaryValue []byte
+		priorDoc     []byte
 	}
+	captureRLSPriors := !isReplay && c.RLSEnabled() && c.manager.changeStreamEnabled()
 	existing := make([]existingDelete, 0, len(documentIDs))
 	for _, documentID := range documentIDs {
 		if c.writeDomain != nil {
@@ -16054,6 +16056,33 @@ func (c *Collection) deleteBatchOnceWithPredicate(documentIDs [][]byte, commandW
 			docResolved = true
 		}
 		item := existingDelete{id: documentID}
+		if captureRLSPriors {
+			priorDoc := resolvedDoc
+			if !docResolved {
+				priorDoc = entry.Value
+				if entry.Flags&node.FlagPointer != 0 {
+					var found bool
+					priorDoc, found, err = collectionGetAppendAtCatalogRoot(snap, catalog, primaryRootName, documentID, nil)
+					if err != nil {
+						_ = snap.Close()
+						return 0, err
+					}
+					if !found {
+						continue
+					}
+				}
+				resolvedDoc = priorDoc
+				docResolved = true
+			}
+			if len(priorDoc) > 0 && columnStoreCanReconstructDocument(c.currentMeta()) {
+				priorDoc, err = c.reconstructColumnDocumentAtSnapshot(snap, catalog, documentID, priorDoc)
+				if err != nil {
+					_ = snap.Close()
+					return 0, err
+				}
+			}
+			item.priorDoc = bytes.Clone(priorDoc)
+		}
 		if columnStoreRetainedPayloadUsesSemanticStreamV1(c.currentMeta().Options.ColumnStore) {
 			primaryValue, ok, err := columnRetainedSemanticStreamV1PrimaryValueForReclaim(snap, catalog, primaryRootName, documentID, entry)
 			if err != nil {
@@ -16107,8 +16136,15 @@ func (c *Collection) deleteBatchOnceWithPredicate(documentIDs [][]byte, commandW
 		return 0, nil
 	}
 	deleteIDs := make([][]byte, len(existing))
+	var deletePriors [][]byte
+	if captureRLSPriors {
+		deletePriors = make([][]byte, len(existing))
+	}
 	for i := range existing {
 		deleteIDs[i] = existing[i].id
+		if captureRLSPriors {
+			deletePriors[i] = existing[i].priorDoc
+		}
 	}
 	rootNames := []string{primaryRootName}
 	baseRootIDs := map[string]uint64{primaryRootName: primaryRoot}
@@ -16252,7 +16288,7 @@ func (c *Collection) deleteBatchOnceWithPredicate(documentIDs [][]byte, commandW
 		})
 		if !isReplay {
 			if (err == nil || backenddb.CommitPublicationAccepted(err) || errors.Is(err, ErrCommitAmbiguous)) && csCaptured {
-				c.emitDeleteBatchChangeEvents(deleteIDs)
+				c.emitDeleteBatchChangeEventsWithPriors(deleteIDs, deletePriors)
 			}
 			c.manager.exitChangeStreamCommit(csExclusive)
 		}
@@ -16290,7 +16326,7 @@ func (c *Collection) deleteBatchOnceWithPredicate(documentIDs [][]byte, commandW
 	}
 	if !isReplay {
 		if (err == nil || backenddb.CommitPublicationAccepted(err) || errors.Is(err, ErrCommitAmbiguous)) && csCaptured {
-			c.emitDeleteBatchChangeEvents(deleteIDs)
+			c.emitDeleteBatchChangeEventsWithPriors(deleteIDs, deletePriors)
 		}
 		c.manager.exitChangeStreamCommit(csExclusive)
 	}
@@ -16423,6 +16459,7 @@ func (c *Collection) deleteDocumentOnce(documentID []byte, predicate func(curren
 		}
 		return false, nil
 	}
+	var rlsPriorDoc []byte
 	if predicate != nil {
 		current, found, err := collectionGetAppendAtCatalogRoot(snap, catalog, primaryRootName, documentID, nil)
 		if err != nil {
@@ -16449,12 +16486,35 @@ func (c *Collection) deleteDocumentOnce(documentID []byte, predicate func(curren
 			_ = snap.Close()
 			return false, nil
 		}
+		rlsPriorDoc = current
 		if commandWALIntent == nil && commandWALActive {
 			commandWALIntent, err = c.newCollectionDeleteCommandWALIntent([][]byte{documentID}, nil)
 			if err != nil {
 				_ = snap.Close()
 				return false, err
 			}
+		}
+	}
+	if rlsPriorDoc == nil && !isReplay && c.RLSEnabled() && c.manager.changeStreamEnabled() {
+		if entry.Flags&node.FlagPointer != 0 {
+			resolved, found, err := collectionGetAppendAtCatalogRoot(snap, catalog, primaryRootName, documentID, nil)
+			if err != nil {
+				_ = snap.Close()
+				return false, err
+			}
+			if found {
+				rlsPriorDoc = resolved
+			}
+		} else {
+			rlsPriorDoc = entry.Value
+		}
+		if len(rlsPriorDoc) > 0 && columnStoreCanReconstructDocument(c.currentMeta()) {
+			reconstructed, err := c.reconstructColumnDocumentAtSnapshot(snap, catalog, documentID, rlsPriorDoc)
+			if err != nil {
+				_ = snap.Close()
+				return false, err
+			}
+			rlsPriorDoc = reconstructed
 		}
 	}
 	var semanticReclaimValue []byte
@@ -16631,11 +16691,7 @@ func (c *Collection) deleteDocumentOnce(documentID []byte, predicate func(curren
 	}
 	if !isReplay {
 		if (err == nil || backenddb.CommitPublicationAccepted(err) || errors.Is(err, ErrCommitAmbiguous)) && csCaptured {
-			var priorDoc []byte
-			if c.RLSEnabled() {
-				priorDoc = entry.Value
-			}
-			c.manager.emitChangeEventWithPrior(ChangeOpDelete, c.name, documentID, priorDoc, nil, c.currentDocumentFormat())
+			c.manager.emitChangeEventWithPrior(ChangeOpDelete, c.name, documentID, rlsPriorDoc, nil, c.currentDocumentFormat())
 		}
 		c.manager.exitChangeStreamCommit(csExclusive)
 	}

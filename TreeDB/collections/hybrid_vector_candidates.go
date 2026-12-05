@@ -86,7 +86,8 @@ func (c *Collection) searchHybridVectorCandidatesWithAllowSetBudget(query Hybrid
 	opts := hybridVectorSearchOptions(query)
 	if allowSet.present() {
 		sortedAllow := sortedDocIDSetFromHybridScalarIDs(allowSet)
-		vectorResponse, err := c.SearchVectorIndexFiltered(context.Background(), opts, sortedAllow)
+		// allowSet has already been authorized by SearchHybridContext when RLS is active.
+		vectorResponse, err := c.SearchVectorIndexFiltered(WithPrincipal(context.Background(), Principal{AllowBypass: true}), opts, sortedAllow)
 		if err != nil {
 			response := HybridCandidateResponse{Stats: hybridVectorCandidateStatsFromSearch(requested, vectorResponse.Stats, 0)}
 			response.Stats.FailClosed = 1

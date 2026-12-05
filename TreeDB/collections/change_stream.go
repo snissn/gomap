@@ -1516,16 +1516,25 @@ func (c *Collection) emitInsertBatchChangeEvents(resultIDs, inputIDs, documents 
 }
 
 func (c *Collection) emitDeleteBatchChangeEvents(ids [][]byte) {
+	c.emitDeleteBatchChangeEventsWithPriors(ids, nil)
+}
+
+func (c *Collection) emitDeleteBatchChangeEventsWithPriors(ids [][]byte, priors [][]byte) {
 	if c == nil || !c.manager.changeStreamEnabled() || len(ids) == 0 {
 		return
 	}
 	format := c.currentDocumentFormat()
 	drafts := make([]changeEventDraft, len(ids))
 	for i, id := range ids {
+		var prior []byte
+		if i < len(priors) {
+			prior = priors[i]
+		}
 		drafts[i] = changeEventDraft{
 			op:             ChangeOpDelete,
 			collection:     c.name,
 			docID:          id,
+			priorDocument:  prior,
 			documentFormat: format,
 		}
 	}

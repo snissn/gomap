@@ -1330,8 +1330,33 @@ func TestRLS_ColumnPhysicalQueryFailClosed(t *testing.T) {
 		t.Fatalf("ScanProjectedColumnsParallel(RLS, no principal) err=%v, want ErrRLSMissingPrincipal", err)
 	}
 
-	// Context-aware RunColumnAnalyticalQuery with tenant predicate continues to work.
+	// Non-bypass principal must fail closed (ErrColumnQueryPlanUnsupported) and never invoke callback.
 	ctxA := WithPrincipal(context.Background(), Principal{TenantID: "tenant-a"})
+	projectedInvoked := false
+	if _, err := col.ScanProjectedColumnsParallel(ctxA, []string{"category"}, ColumnarBatchScanOptions{}, func(_ int, _ *ProjectedColumnBatch) error {
+		projectedInvoked = true
+		return nil
+	}); !errors.Is(err, ErrColumnQueryPlanUnsupported) {
+		t.Fatalf("ScanProjectedColumnsParallel(RLS, tenant-a) err=%v, want ErrColumnQueryPlanUnsupported", err)
+	}
+	if projectedInvoked {
+		t.Fatalf("ScanProjectedColumnsParallel(RLS, tenant-a) invoked callback for non-bypass principal")
+	}
+
+	// Bypass admin can still run ScanProjectedColumnsParallel.
+	ctxBypass := WithPrincipal(context.Background(), Principal{TenantID: "admin", AllowBypass: true})
+	var bypassRows int
+	if _, err := col.ScanProjectedColumnsParallel(ctxBypass, []string{"category"}, ColumnarBatchScanOptions{}, func(_ int, batch *ProjectedColumnBatch) error {
+		bypassRows += batch.Rows
+		return nil
+	}); err != nil {
+		t.Fatalf("ScanProjectedColumnsParallel(RLS, bypass): %v", err)
+	}
+	if bypassRows != 2 {
+		t.Fatalf("ScanProjectedColumnsParallel(RLS, bypass) rows=%d, want 2", bypassRows)
+	}
+
+	// Context-aware RunColumnAnalyticalQuery with tenant predicate continues to work.
 	res, err := col.RunColumnAnalyticalQuery(ctxA, ColumnPhysicalQueryRequest{
 		Kind:        ColumnPhysicalQueryGroupCount,
 		GroupColumn: "category",
@@ -1513,5 +1538,327 @@ func TestRLS_SearchTextVisibilityBeforeTopK(t *testing.T) {
 	}
 	if len(resp.Results) != 1 || string(resp.Results[0].DocumentID) != "z_owned" {
 		t.Fatalf("SearchTextContext(A, TopK=1) got=%+v, want only z_owned", resp.Results)
+	}
+}
+
+func TestRLS_PartialTenantIndexFallsBackToScan(t *testing.T) {
+	_, mgr := openRLSTestManager(t)
+	meta := &CollectionMeta{
+		Name: "rls_partial_idx",
+		Indexes: []IndexDefinition{
+			{
+				Name:      "tenant_active_only",
+				Field:     "tenant_id",
+				ValueType: IndexValueString,
+				PartialFilter: &IndexPartialFilter{
+					Conditions: []IndexPartialCondition{
+						{Field: "active", Op: IndexPartialOpEq, Value: true},
+					},
+				},
+			},
+		},
+		TextIndexes: []TextIndexDefinition{
+			{
+				Name:   "body_idx",
+				Fields: []TextIndexField{{Field: "body", Weight: 1}},
+			},
+		},
+		VectorIndexes: []VectorIndexDefinition{
+			{
+				Name:       "vec_idx",
+				Field:      "embedding",
+				Metric:     VectorMetricCosine,
+				Dimensions: 3,
+				Strategy:   VectorIndexStrategyColumnGraph,
+			},
+		},
+	}
+	if _, err := mgr.CreateCollection(meta); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection("rls_partial_idx")
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+	if _, err := col.InsertBatch(
+		[][]byte{[]byte("a_active"), []byte("a_inactive"), []byte("b_active")},
+		[][]byte{
+			[]byte(`{"tenant_id":"tenant-a","active":true,"body":"shared token","embedding":[1,0,0]}`),
+			[]byte(`{"tenant_id":"tenant-a","active":false,"body":"shared token","embedding":[1,0,0]}`),
+			[]byte(`{"tenant_id":"tenant-b","active":true,"body":"shared token","embedding":[1,0,0]}`),
+		},
+	); err != nil {
+		t.Fatalf("InsertBatch: %v", err)
+	}
+	if err := col.Flush(); err != nil {
+		t.Fatalf("Flush: %v", err)
+	}
+
+	col.SetRLSPolicy(RLSPolicy{Enabled: true, TenantField: "tenant_id"})
+	ctxA := WithPrincipal(context.Background(), Principal{TenantID: "tenant-a"})
+
+	textResp, err := col.SearchTextContext(ctxA, TextSearchOptions{
+		IndexName: "body_idx",
+		Query:     "shared",
+		TopK:      10,
+	})
+	if err != nil {
+		t.Fatalf("SearchTextContext(A): %v", err)
+	}
+	gotText := make(map[string]bool, len(textResp.Results))
+	for _, r := range textResp.Results {
+		gotText[string(r.DocumentID)] = true
+	}
+	if len(gotText) != 2 || !gotText["a_active"] || !gotText["a_inactive"] {
+		t.Fatalf("SearchTextContext(A) got=%v, want {a_active, a_inactive}", gotText)
+	}
+
+	vecResp, err := col.SearchVectorIndexContext(ctxA, VectorIndexSearchOptions{
+		IndexName: "vec_idx",
+		Query:     []float32{1, 0, 0},
+		TopK:      10,
+	})
+	if err != nil {
+		t.Fatalf("SearchVectorIndexContext(A): %v", err)
+	}
+	gotVec := make(map[string]bool, len(vecResp.Results))
+	for _, r := range vecResp.Results {
+		gotVec[string(r.ID)] = true
+	}
+	if len(gotVec) != 2 || !gotVec["a_active"] || !gotVec["a_inactive"] {
+		t.Fatalf("SearchVectorIndexContext(A) got=%v, want {a_active, a_inactive}", gotVec)
+	}
+}
+
+func TestRLS_HybridSearchVisibilityBeforeTopK(t *testing.T) {
+	_, mgr := openRLSTestManager(t)
+	meta := &CollectionMeta{
+		Name: "rls_hybrid_topk",
+		TextIndexes: []TextIndexDefinition{
+			{
+				Name:   "body_idx",
+				Fields: []TextIndexField{{Field: "body", Weight: 1}},
+			},
+		},
+	}
+	if _, err := mgr.CreateCollection(meta); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection("rls_hybrid_topk")
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+
+	ids := make([][]byte, 0, 65)
+	docs := make([][]byte, 0, 65)
+	for i := 0; i < 64; i++ {
+		ids = append(ids, []byte(fmt.Sprintf("b%02d", i)))
+		docs = append(docs, []byte(`{"tenant_id":"tenant-b","body":"confidential alpha report"}`))
+	}
+	ids = append(ids, []byte("z_owned"))
+	docs = append(docs, []byte(`{"tenant_id":"tenant-a","body":"confidential alpha report"}`))
+	if _, err := col.InsertBatch(ids, docs); err != nil {
+		t.Fatalf("InsertBatch: %v", err)
+	}
+	if err := col.Flush(); err != nil {
+		t.Fatalf("Flush: %v", err)
+	}
+
+	col.SetRLSPolicy(RLSPolicy{Enabled: true, TenantField: "tenant_id"})
+	ctxA := WithPrincipal(context.Background(), Principal{TenantID: "tenant-a"})
+
+	resp, err := col.SearchHybrid(HybridSearchOptions{
+		Context: ctxA,
+		TopK:    1,
+		Text: &HybridTextQuery{
+			IndexName:      "body_idx",
+			Query:          "confidential",
+			CandidateLimit: 100,
+		},
+		IncludeDocuments: true,
+	})
+	if err != nil {
+		t.Fatalf("SearchHybrid(A): %v", err)
+	}
+	if len(resp.Results) != 1 || string(resp.Results[0].ID) != "z_owned" {
+		t.Fatalf("SearchHybrid(A, TopK=1, CandidateLimit=100) got=%+v, want only z_owned", resp.Results)
+	}
+}
+
+func TestRLS_VectorFilteredSnapshotBinding(t *testing.T) {
+	_, mgr := openRLSTestManager(t)
+	meta := &CollectionMeta{
+		Name: "rls_vec_snap_bind",
+		VectorIndexes: []VectorIndexDefinition{
+			{
+				Name:       "vec_idx",
+				Field:      "embedding",
+				Metric:     VectorMetricCosine,
+				Dimensions: 3,
+				Strategy:   VectorIndexStrategyColumnGraph,
+			},
+		},
+	}
+	if _, err := mgr.CreateCollection(meta); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection("rls_vec_snap_bind")
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+	if _, err := col.InsertBatch(
+		[][]byte{[]byte("d1"), []byte("d2")},
+		[][]byte{
+			[]byte(`{"tenant_id":"tenant-a","secret":"orig-a","embedding":[1,0,0]}`),
+			[]byte(`{"tenant_id":"tenant-a","secret":"stay-a","embedding":[0,1,0]}`),
+		},
+	); err != nil {
+		t.Fatalf("InsertBatch: %v", err)
+	}
+	if err := col.Flush(); err != nil {
+		t.Fatalf("Flush: %v", err)
+	}
+
+	col.SetRLSPolicy(RLSPolicy{Enabled: true, TenantField: "tenant_id"})
+	ctxA := WithPrincipal(context.Background(), Principal{TenantID: "tenant-a"})
+	ctxAdmin := WithPrincipal(context.Background(), Principal{TenantID: "admin", AllowBypass: true})
+
+	// Simulate a bypass admin reassigning d1 from tenant-a to tenant-b right
+	// after buildRLSAllowedDocIDSet finishes on attempt 1.
+	var reassigned bool
+	rlsVectorAfterAllowSetTestHook = func() {
+		if reassigned {
+			return
+		}
+		reassigned = true
+		if _, err := col.ReplaceContext(ctxAdmin, []byte("d1"), []byte(`{"tenant_id":"tenant-b","secret":"secret-b","embedding":[1,0,0]}`)); err != nil {
+			t.Errorf("ReplaceContext(admin): %v", err)
+		}
+	}
+	t.Cleanup(func() { rlsVectorAfterAllowSetTestHook = nil })
+
+	allow := NewSortedDocIDSet([][]byte{[]byte("d1"), []byte("d2")})
+	resp, err := col.SearchVectorIndexFiltered(ctxA, VectorIndexSearchOptions{
+		IndexName:        "vec_idx",
+		Query:            []float32{1, 0, 0},
+		TopK:             5,
+		IncludeDocuments: true,
+	}, allow)
+	if err != nil {
+		t.Fatalf("SearchVectorIndexFiltered(A): %v", err)
+	}
+	for _, r := range resp.Results {
+		if string(r.ID) == "d1" || bytes.Contains(r.Document, []byte("secret-b")) {
+			t.Fatalf("SearchVectorIndexFiltered(A) leaked reassigned tenant-b doc: id=%q doc=%q", r.ID, r.Document)
+		}
+	}
+	if len(resp.Results) != 1 || string(resp.Results[0].ID) != "d2" {
+		t.Fatalf("SearchVectorIndexFiltered(A) got=%+v, want only d2", resp.Results)
+	}
+}
+
+func TestRLS_LegacyDeleteBatchEmitsPreimage(t *testing.T) {
+	_, mgr := openRLSTestManager(t)
+	col := mustCreateAndOpenCollection(t, mgr, "rls_legacy_del_batch_cs")
+	if _, err := col.Insert([]byte("a1"), []byte(`{"tenant_id":"tenant-a","v":1}`)); err != nil {
+		t.Fatalf("Insert: %v", err)
+	}
+	col.SetRLSPolicy(RLSPolicy{Enabled: true, TenantField: "tenant_id"})
+
+	ctxA := WithPrincipal(context.Background(), Principal{TenantID: "tenant-a"})
+	ctxB := WithPrincipal(context.Background(), Principal{TenantID: "tenant-b"})
+	ctxAdmin := WithPrincipal(context.Background(), Principal{TenantID: "admin", AllowBypass: true})
+
+	wA, err := mgr.Watch(ctxA, WatchOptions{Collection: "rls_legacy_del_batch_cs"})
+	if err != nil {
+		t.Fatalf("Watch(A): %v", err)
+	}
+	defer func() { _ = wA.Close() }()
+	wB, err := mgr.Watch(ctxB, WatchOptions{Collection: "rls_legacy_del_batch_cs"})
+	if err != nil {
+		t.Fatalf("Watch(B): %v", err)
+	}
+	defer func() { _ = wB.Close() }()
+	wAdmin, err := mgr.Watch(ctxAdmin, WatchOptions{Collection: "rls_legacy_del_batch_cs"})
+	if err != nil {
+		t.Fatalf("Watch(admin): %v", err)
+	}
+	defer func() { _ = wAdmin.Close() }()
+
+	deleted, err := col.DeleteBatchContext(ctxA, [][]byte{[]byte("a1")})
+	if err != nil || deleted != 1 {
+		t.Fatalf("DeleteBatchContext(A): deleted=%d err=%v", deleted, err)
+	}
+
+	evA := nextChangeEventWithTimeout(t, wA, 2*time.Second)
+	if evA.OperationType != ChangeOpDelete || string(evA.DocumentID) != "a1" {
+		t.Fatalf("wA got op=%v id=%q, want delete a1", evA.OperationType, evA.DocumentID)
+	}
+	evAdmin := nextChangeEventWithTimeout(t, wAdmin, 2*time.Second)
+	if evAdmin.OperationType != ChangeOpDelete || string(evAdmin.DocumentID) != "a1" {
+		t.Fatalf("wAdmin got op=%v id=%q, want delete a1", evAdmin.OperationType, evAdmin.DocumentID)
+	}
+	if evB, ok, err := wB.TryNext(); err != nil || ok {
+		t.Fatalf("wB leaked tenant-a delete event: ok=%v ev=%+v err=%v", ok, evB, err)
+	}
+}
+
+func TestRLS_DeletePointerBackedEmitsPreimage(t *testing.T) {
+	database, err := backenddb.Open(backenddb.Options{
+		Dir:        t.TempDir(),
+		Durability: backenddb.DurabilityWALOnRelaxed,
+		ValueLog: backenddb.ValueLogOptions{
+			ForcePointers: true,
+		},
+	})
+	if err != nil {
+		t.Fatalf("open db: %v", err)
+	}
+	mgr := NewCollectionManager(database)
+	t.Cleanup(func() {
+		_ = mgr.Close()
+		_ = database.Close()
+	})
+
+	col := mustCreateAndOpenCollection(t, mgr, "rls_ptr_del_cs")
+	if _, err := col.Insert([]byte("a1"), []byte(`{"tenant_id":"tenant-a","payload":"pointer-backed-document"}`)); err != nil {
+		t.Fatalf("Insert: %v", err)
+	}
+	col.SetRLSPolicy(RLSPolicy{Enabled: true, TenantField: "tenant_id"})
+
+	ctxA := WithPrincipal(context.Background(), Principal{TenantID: "tenant-a"})
+	ctxB := WithPrincipal(context.Background(), Principal{TenantID: "tenant-b"})
+	ctxAdmin := WithPrincipal(context.Background(), Principal{TenantID: "admin", AllowBypass: true})
+
+	wA, err := mgr.Watch(ctxA, WatchOptions{Collection: "rls_ptr_del_cs"})
+	if err != nil {
+		t.Fatalf("Watch(A): %v", err)
+	}
+	defer func() { _ = wA.Close() }()
+	wB, err := mgr.Watch(ctxB, WatchOptions{Collection: "rls_ptr_del_cs"})
+	if err != nil {
+		t.Fatalf("Watch(B): %v", err)
+	}
+	defer func() { _ = wB.Close() }()
+	wAdmin, err := mgr.Watch(ctxAdmin, WatchOptions{Collection: "rls_ptr_del_cs"})
+	if err != nil {
+		t.Fatalf("Watch(admin): %v", err)
+	}
+	defer func() { _ = wAdmin.Close() }()
+
+	if err := col.DeleteContext(ctxA, []byte("a1")); err != nil {
+		t.Fatalf("DeleteContext(A): %v", err)
+	}
+
+	evA := nextChangeEventWithTimeout(t, wA, 2*time.Second)
+	if evA.OperationType != ChangeOpDelete || string(evA.DocumentID) != "a1" {
+		t.Fatalf("wA got op=%v id=%q, want delete a1", evA.OperationType, evA.DocumentID)
+	}
+	evAdmin := nextChangeEventWithTimeout(t, wAdmin, 2*time.Second)
+	if evAdmin.OperationType != ChangeOpDelete || string(evAdmin.DocumentID) != "a1" {
+		t.Fatalf("wAdmin got op=%v id=%q, want delete a1", evAdmin.OperationType, evAdmin.DocumentID)
+	}
+	if evB, ok, err := wB.TryNext(); err != nil || ok {
+		t.Fatalf("wB leaked tenant-a pointer-backed delete event: ok=%v ev=%+v err=%v", ok, evB, err)
 	}
 }

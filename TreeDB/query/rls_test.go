@@ -346,12 +346,13 @@ func TestQueryRLS_AllRoutesAndConcurrentPlanReuse(t *testing.T) {
 		}
 	}
 
-	// 9. Custom ReadPredicate (ABAC: only dept=="eng" within tenant-a).
+	// 9. Custom ReadPredicate (ABAC: only dept=="eng" within caller's tenant).
 	col.SetRLSPolicy(collections.RLSPolicy{
 		Enabled:     true,
 		TenantField: "tenant_id",
 		ReadPredicate: func(_ context.Context, p collections.Principal, doc []byte) (bool, error) {
-			return strings.Contains(string(doc), `"dept":"eng"`), nil
+			return strings.Contains(string(doc), `"tenant_id":"`+p.TenantID+`"`) &&
+				strings.Contains(string(doc), `"dept":"eng"`), nil
 		},
 	})
 	abacResA, err := scanPlan.Execute(ctxA)
@@ -518,5 +519,70 @@ func TestQueryRLS_LookupJoinForeignIsolation(t *testing.T) {
 	}
 	if len(res.Rows) != 1 || res.Rows[0].Values[0].Kind != KindArray || len(res.Rows[0].Values[0].Elems) != 1 {
 		t.Fatalf("joinPlan(A) leaked foreign cross-tenant row: got=%+v", res.Rows)
+	}
+}
+
+func TestQueryRLS_CustomReadPredicateSharedDocument(t *testing.T) {
+	_, mgr := openQueryRLSTestDB(t)
+	if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+		Name: "q_rls_shared_pred",
+		Indexes: []collections.IndexDefinition{
+			{Name: "by_tenant", Field: "tenant_id", ValueType: collections.IndexValueString},
+		},
+	}); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection("q_rls_shared_pred")
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+	if _, err := col.InsertBatch(
+		[][]byte{[]byte("a1"), []byte("b_shared"), []byte("b_private")},
+		[][]byte{
+			[]byte(`{"tenant_id":"tenant-a","shared":false,"title":"owned"}`),
+			[]byte(`{"tenant_id":"tenant-b","shared":true,"title":"shared-with-all"}`),
+			[]byte(`{"tenant_id":"tenant-b","shared":false,"title":"private-b"}`),
+		},
+	); err != nil {
+		t.Fatalf("InsertBatch: %v", err)
+	}
+
+	col.SetRLSPolicy(collections.RLSPolicy{
+		Enabled:     true,
+		TenantField: "tenant_id",
+		ReadPredicate: func(_ context.Context, p collections.Principal, doc []byte) (bool, error) {
+			s := string(doc)
+			return strings.Contains(s, `"tenant_id":"`+p.TenantID+`"`) || strings.Contains(s, `"shared":true`), nil
+		},
+	})
+
+	ctxA := collections.WithPrincipal(context.Background(), collections.Principal{TenantID: "tenant-a"})
+
+	// Collection.GetContext allows the shared document.
+	if _, err := col.GetContext(ctxA, []byte("b_shared")); err != nil {
+		t.Fatalf("GetContext(A, b_shared): %v", err)
+	}
+	if _, err := col.GetContext(ctxA, []byte("b_private")); err == nil {
+		t.Fatalf("GetContext(A, b_private) should fail closed")
+	}
+
+	// CompiledPlan.Execute must honor the same custom ReadPredicate without injecting tenant_id == tenant-a.
+	plan, err := Compile(col, mgr, QueryPlan{
+		CollectionName: "q_rls_shared_pred",
+		PostProject:    []NamedExpr{{Name: "title", Expr: Field("title")}},
+	}, QueryOptions{})
+	if err != nil {
+		t.Fatalf("Compile: %v", err)
+	}
+	res, err := plan.Execute(ctxA)
+	if err != nil {
+		t.Fatalf("Execute(A): %v", err)
+	}
+	gotIDs := make(map[string]bool, len(res.Rows))
+	for _, r := range res.Rows {
+		gotIDs[string(r.ID)] = true
+	}
+	if len(gotIDs) != 2 || !gotIDs["a1"] || !gotIDs["b_shared"] || gotIDs["b_private"] {
+		t.Fatalf("Execute(A) got IDs=%v, want {a1, b_shared}", gotIDs)
 	}
 }

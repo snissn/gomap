@@ -1193,11 +1193,7 @@ func (c *Collection) SearchVectorIndex(opts VectorIndexSearchOptions) (VectorInd
 			return VectorIndexSearchResponse{}, err
 		}
 		if !bypass {
-			allowSet, err := c.buildRLSAllowedDocIDSet(opts.Context, p, policy, nil)
-			if err != nil {
-				return VectorIndexSearchResponse{}, err
-			}
-			return c.searchVectorIndexFilteredUnchecked(opts.Context, opts, allowSet)
+			return c.searchVectorIndexFilteredWithRLS(opts.Context, opts, p, policy, nil)
 		}
 	}
 	if c != nil && c.nativeJSON != nil && c.typedGraphServingPolicy() == nil {

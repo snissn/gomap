@@ -33,6 +33,10 @@ func (c *Collection) searchHybridTextCandidatesWithScanBudget(query HybridTextQu
 }
 
 func (c *Collection) searchHybridTextCandidatesWithScanBudgetAtReadView(query HybridTextQuery, allowSet hybridScalarIDs, scanBudget int, view *CollectionReadView) (HybridCandidateResponse, error) {
+	return c.searchHybridTextCandidatesWithScanBudgetAndRLSAtReadView(query, allowSet, hybridScalarIDs{}, scanBudget, view)
+}
+
+func (c *Collection) searchHybridTextCandidatesWithScanBudgetAndRLSAtReadView(query HybridTextQuery, allowSet, rlsAllowedIDs hybridScalarIDs, scanBudget int, view *CollectionReadView) (HybridCandidateResponse, error) {
 	if c == nil {
 		return HybridCandidateResponse{}, errCollectionNil
 	}
@@ -73,6 +77,7 @@ func (c *Collection) searchHybridTextCandidatesWithScanBudgetAtReadView(query Hy
 		MaxPostingsScanned: query.MaxPostingsScanned,
 		IncludeDocuments:   false,
 		textV2AllowedIDs:   allowSet,
+		rlsAllowedIDs:      rlsAllowedIDs,
 	}
 	var textResponse TextSearchResponse
 	var err error

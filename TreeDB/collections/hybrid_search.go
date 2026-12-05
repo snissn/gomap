@@ -231,6 +231,10 @@ type HybridSearchOptions struct {
 	DocumentFetchOptions DocumentFetchOptions     `json:"document_fetch_options,omitempty"`
 	Consistency          HybridConsistencyOptions `json:"consistency,omitempty"`
 	Debug                HybridSearchDebugOptions `json:"debug,omitempty"`
+	// rlsAllowedIDs is an internal fail-closed allow-set populated by
+	// SearchHybrid when RLS is enforced so foreign documents are excluded
+	// before candidate selection, fusion, and top-K truncation.
+	rlsAllowedIDs hybridScalarIDs
 }
 
 // HybridTextMatch carries text attribution when the lexical source can provide
@@ -431,17 +435,16 @@ func (c *Collection) SearchHybrid(opts HybridSearchOptions) (HybridSearchRespons
 	if bypass {
 		return c.searchHybrid(opts)
 	}
+	allowedSet, err := c.buildRLSAllowedDocIDSet(opts.Context, p, policy, nil)
+	if err != nil {
+		return HybridSearchResponse{}, err
+	}
 	wantDocs := opts.IncludeDocuments
 	reqTopK := opts.TopK
 	fetchOpts := opts
-	fetchOpts.IncludeDocuments = true
-	if fetchOpts.TopK > 0 {
-		const rlsHybridOverfetchFactor = 8
-		over := fetchOpts.TopK * rlsHybridOverfetchFactor
-		if over < 64 {
-			over = 64
-		}
-		fetchOpts.TopK = over
+	fetchOpts.rlsAllowedIDs = sortedScalarIDs(&allowedSet)
+	if fetchOpts.ResultMode == "" || fetchOpts.ResultMode == HybridResultModeFull {
+		fetchOpts.IncludeDocuments = true
 	}
 	resp, err := c.searchHybrid(fetchOpts)
 	if err != nil {

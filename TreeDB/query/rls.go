@@ -21,17 +21,17 @@ func (cp *CompiledPlan) executeWithRLS(ctx context.Context) (*QueryResult, error
 	}
 
 	boundPlan := cp.plan
-	tenantPred := Eq(Field(policy.EffectiveTenantField()), Lit(StringValue(p.TenantID)))
-	if boundPlan.Filter == nil {
-		boundPlan.Filter = tenantPred
-	} else {
-		boundPlan.Filter = And(boundPlan.Filter, tenantPred)
-	}
-
 	var readCheck func(doc []byte) (bool, error)
 	if policy.ReadPredicate != nil {
 		readCheck = func(doc []byte) (bool, error) {
 			return policy.ReadPredicate(ctx, p, doc)
+		}
+	} else {
+		tenantPred := Eq(Field(policy.EffectiveTenantField()), Lit(StringValue(p.TenantID)))
+		if boundPlan.Filter == nil {
+			boundPlan.Filter = tenantPred
+		} else {
+			boundPlan.Filter = And(boundPlan.Filter, tenantPred)
 		}
 	}
 

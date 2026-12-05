@@ -385,6 +385,40 @@ func (v *columnHNSWSearchPackPreparedView) eligibleOrdinalsForHybridScalarIDs(al
 	return ordinals, bits
 }
 
+// rlsVectorAfterAllowSetTestHook is an optional test-only hook invoked between
+// RLS allow-set construction and filtered vector execution so tests can
+// deterministically exercise concurrent tenant reassignment.
+var rlsVectorAfterAllowSetTestHook func()
+
+func (c *Collection) searchVectorIndexFilteredWithRLS(ctx context.Context, opts VectorIndexSearchOptions, p Principal, policy RLSPolicy, candidateSet *SortedDocIDSet) (VectorIndexSearchResponse, error) {
+	const maxRLSAttempts = 3
+	for attempt := 0; attempt < maxRLSAttempts; attempt++ {
+		beforeTok, tokErr := c.CaptureStateToken()
+		if tokErr != nil {
+			return VectorIndexSearchResponse{IndexName: opts.IndexName}, tokErr
+		}
+		rlsAllowSet, buildErr := c.buildRLSAllowedDocIDSet(ctx, p, policy, candidateSet)
+		if buildErr != nil {
+			return VectorIndexSearchResponse{}, buildErr
+		}
+		if hook := rlsVectorAfterAllowSetTestHook; hook != nil {
+			hook()
+		}
+		resp, searchErr := c.searchVectorIndexFilteredUnchecked(ctx, opts, rlsAllowSet)
+		if searchErr != nil {
+			return resp, searchErr
+		}
+		afterTok, tokErr := c.CaptureStateToken()
+		if tokErr != nil {
+			return VectorIndexSearchResponse{IndexName: opts.IndexName}, tokErr
+		}
+		if beforeTok.Available() && afterTok.Available() && beforeTok == afterTok {
+			return resp, nil
+		}
+	}
+	return VectorIndexSearchResponse{IndexName: opts.IndexName}, ErrVectorIndexSnapshotMismatch
+}
+
 // SearchVectorIndexFiltered executes a 3-route cost-based filtered ANN search
 // restricted to allowSet across base column_graph/hnsw_search_pack rows and the
 // online delta buffer. It supports Cosine, L2, and InnerProduct metrics across
@@ -402,10 +436,7 @@ func (c *Collection) SearchVectorIndexFiltered(ctx context.Context, opts VectorI
 			return VectorIndexSearchResponse{}, err
 		}
 		if !bypass {
-			allowSet, err = c.buildRLSAllowedDocIDSet(ctx, p, policy, &allowSet)
-			if err != nil {
-				return VectorIndexSearchResponse{}, err
-			}
+			return c.searchVectorIndexFilteredWithRLS(ctx, opts, p, policy, &allowSet)
 		}
 	}
 	return c.searchVectorIndexFilteredUnchecked(ctx, opts, allowSet)
