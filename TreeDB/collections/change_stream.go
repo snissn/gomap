@@ -159,6 +159,7 @@ type WatchOptions struct {
 }
 
 type changeStreamPersistedMeta struct {
+	HistoryPersist bool              `json:"historyPersist,omitempty"`
 	LastLSN        uint64            `json:"lastLsn"`
 	LastToken      ChangeResumeToken `json:"lastToken"`
 	TrimmedThrough ChangeResumeToken `json:"trimmedThrough"`
@@ -261,6 +262,9 @@ func (h *changeStreamHub) loadPersistedLocked(m *CollectionManager) error {
 	if len(rawMeta) > 0 {
 		var meta changeStreamPersistedMeta
 		if err := json.Unmarshal(rawMeta, &meta); err == nil {
+			if meta.HistoryPersist {
+				h.historyPersist = true
+			}
 			if meta.LastLSN > h.lastLSN {
 				h.lastLSN = meta.LastLSN
 			}
@@ -352,14 +356,52 @@ func (m *CollectionManager) EnableChangeStreamHistory(maxEvents int) error {
 	}
 	hub.historyPersist = true
 	hub.maxHistory = maxEvents
+	var evicted []ChangeEvent
 	if len(hub.history) > maxEvents {
-		evicted := hub.history[:len(hub.history)-maxEvents]
+		evicted = hub.history[:len(hub.history)-maxEvents]
 		hub.trimmedThrough = evicted[len(evicted)-1].Token
 		hub.history = append([]ChangeEvent(nil), hub.history[len(hub.history)-maxEvents:]...)
-		_ = hub.persistDeltaLocked(m, nil, evicted)
+	}
+	if err := hub.persistDeltaLocked(m, nil, evicted); err != nil {
+		return err
 	}
 	m.changeStreamActive.Store(true)
 	return nil
+}
+
+// restoreChangeStreamHistoryOnOpen performs a single lightweight point lookup
+// on collections/changestream/meta during CollectionManager initialization. If
+// durable change-stream history was previously enabled, it restores retained
+// history and activates change-stream capture before any mutations are admitted.
+// When no meta record exists or historyPersist is false, changeStreamActive
+// remains false to preserve the zero-overhead inactive write fast path.
+func (m *CollectionManager) restoreChangeStreamHistoryOnOpen() {
+	if m == nil {
+		return
+	}
+	db := m.backendDBForChangeStream()
+	if db == nil || db.IsClosing() {
+		return
+	}
+	rawMeta, err := db.GetSystem([]byte(systemChangeStreamMetaKey))
+	if err != nil || len(rawMeta) == 0 {
+		return
+	}
+	var meta changeStreamPersistedMeta
+	if err := json.Unmarshal(rawMeta, &meta); err != nil || !meta.HistoryPersist {
+		return
+	}
+	hub := m.getChangeStreamHub()
+	hub.mu.Lock()
+	defer hub.mu.Unlock()
+	if hub.closed {
+		return
+	}
+	if err := hub.loadPersistedLocked(m); err != nil {
+		return
+	}
+	hub.historyPersist = true
+	m.changeStreamActive.Store(true)
 }
 
 // Watch opens a resumable ChangeStream on this CollectionManager.
@@ -779,6 +821,7 @@ func (h *changeStreamHub) persistDeltaLocked(m *CollectionManager, added, evicte
 		})
 	}
 	meta := changeStreamPersistedMeta{
+		HistoryPersist: h.historyPersist,
 		LastLSN:        h.lastLSN,
 		LastToken:      h.lastToken,
 		TrimmedThrough: h.trimmedThrough,
@@ -922,6 +965,27 @@ func (c *Collection) emitUpdateBatchChangeEvents(items []UpdateBatchItem, result
 }
 
 func (c *Collection) emitBSONSetBatchChangeEvents(items []BSONSetUpdateBatchItem, results []UpdateBatchResult) {
+	if c == nil || !c.manager.changeStreamEnabled() || len(items) == 0 || len(results) != len(items) {
+		return
+	}
+	format := c.currentDocumentFormat()
+	var drafts []changeEventDraft
+	for i, res := range results {
+		if res.Modified {
+			drafts = append(drafts, changeEventDraft{
+				op:             ChangeOpUpdate,
+				collection:     c.name,
+				docID:          items[i].DocumentID,
+				documentFormat: format,
+			})
+		}
+	}
+	if len(drafts) > 0 {
+		c.manager.emitChangeEvents(drafts)
+	}
+}
+
+func (c *Collection) emitTemplateV1PatchBatchChangeEvents(items []TemplateV1PatchBatchItem, results []UpdateBatchResult) {
 	if c == nil || !c.manager.changeStreamEnabled() || len(items) == 0 || len(results) != len(items) {
 		return
 	}

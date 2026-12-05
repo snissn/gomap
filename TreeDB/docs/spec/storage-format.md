@@ -5479,6 +5479,7 @@ Each committed change event is identified by a monotonic `ChangeResumeToken` `(L
 ### System-KV key layout
 
 - `collections/changestream/meta`: UTF-8 JSON metadata record tracking retention state:
+  - `historyPersist` (`bool`, optional): when `true`, durable change-stream history retention is enabled and `CollectionManager` restores capture and persisted history on open before admitting mutations.
   - `lastLsn` (`uint64`): highest committed LSN observed by the change-stream hub.
   - `lastToken` (`{"lsn": uint64, "opIndex": uint32}`): highest committed resume token.
   - `trimmedThrough` (`{"lsn": uint64, "opIndex": uint32}`): highest resume token evicted or invalidated due to retention trimming or a capture gap.
@@ -5497,4 +5498,4 @@ Each committed change event is identified by a monotonic `ChangeResumeToken` `(L
 
 - **Bounded retention and eviction:** When retained events exceed `maxEvents`, the oldest events are evicted from memory and deleted from `collections/changestream/ev/`, `trimmedThrough` advances to the highest evicted token, and the updated `collections/changestream/meta` record is persisted atomically in the same system batch.
 - **Capture-gap invalidation (fail-closed):** If durable history persistence is disabled and the last active watcher closes, capture disables, `trimmedThrough` advances to `lastToken`, and any retained history is cleared/evicted so subsequent `Watch` calls with `ResumeAfter`/`StartAfter` at or before `trimmedThrough` (or beyond `lastToken`) fail closed with `ErrChangeStreamHistoryLost` (Mongo gateway code `286`).
-- **Persistence and reopen:** On reopen, `CollectionManager` lazily loads `collections/changestream/meta` and scans `collections/changestream/ev/` from `SystemRootPageID` in key order, restoring `lastLsn`, `lastToken`, `trimmedThrough`, `maxEvents`, and the ordered replay window so callers can resume across restarts without losing committed events within the retained window.
+- **Persistence and reopen:** On open, `CollectionManager` checks `collections/changestream/meta` via a single point lookup; if `historyPersist` is `true`, it immediately loads `collections/changestream/meta` and scans `collections/changestream/ev/` from `SystemRootPageID` in key order, restoring `historyPersist`, `lastLsn`, `lastToken`, `trimmedThrough`, `maxEvents`, and the ordered replay window and activating change-stream capture before admitting any post-reopen mutations. When `collections/changestream/meta` is absent or `historyPersist` is `false`, capture remains inactive on open to preserve the zero-overhead inactive write path.

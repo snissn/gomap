@@ -1954,6 +1954,7 @@ func newCollectionManager(database *backenddb.DB, opts collectionManagerOptions)
 				if opts.registerBackendHooks {
 					manager.closeUnregister = database.RegisterCloseHookBefore(manager.closeForBackend)
 				}
+				manager.restoreChangeStreamHistoryOnOpen()
 				return manager
 			}
 			err = nativeErr
@@ -1979,6 +1980,7 @@ func newCollectionManager(database *backenddb.DB, opts collectionManagerOptions)
 			manager.closeUnregister = database.RegisterCloseHookBefore(manager.closeForBackend)
 			manager.storageMaintainUnregister = database.RegisterStorageMaintenanceHook("collections", manager.maintainStorageIfNeeded)
 		}
+		manager.restoreChangeStreamHistoryOnOpen()
 	}
 	return manager
 }

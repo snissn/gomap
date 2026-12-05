@@ -2848,10 +2848,24 @@ func (c *Collection) updateTemplateV1PatchBatchValidated(items []TemplateV1Patch
 			}
 		}
 	}
-	if c.nativeJSON != nil {
-		return c.nativeUpdateTemplateV1PatchBatch(items, trustedRowSchema)
+	if c.manager != nil && c.manager.changeStreamEnabled() {
+		c.manager.changeStreamCommitMu.Lock()
+		defer c.manager.changeStreamCommitMu.Unlock()
 	}
-	return c.legacyUpdateTemplateV1PatchBatch(items, trustedRowSchema)
+	var (
+		results []UpdateBatchResult
+		stats   TemplateV1PatchStats
+		err     error
+	)
+	if c.nativeJSON != nil {
+		results, stats, err = c.nativeUpdateTemplateV1PatchBatch(items, trustedRowSchema)
+	} else {
+		results, stats, err = c.legacyUpdateTemplateV1PatchBatch(items, trustedRowSchema)
+	}
+	if err == nil && c.manager != nil && c.manager.changeStreamEnabled() {
+		c.emitTemplateV1PatchBatchChangeEvents(items, results)
+	}
+	return results, stats, err
 }
 
 func convertStoredTemplateV1ToHashDocument(dst []byte, stored []byte, resolver templateV1Resolver) ([]byte, error) {
@@ -3487,6 +3501,10 @@ func (t *NativeJSONTxn) updateTemplateV1PatchBatchInto(name string, items []Temp
 }
 
 func (c *Collection) legacyUpdateTemplateV1PatchSingle(docID []byte, patches []TemplateV1FieldPatch, trustedRowSchema bool) (matched, modified bool, stats TemplateV1PatchStats, err error) {
+	if c != nil && c.manager != nil && c.manager.changeStreamEnabled() {
+		c.manager.changeStreamCommitMu.Lock()
+		defer c.manager.changeStreamCommitMu.Unlock()
+	}
 	if c.db == nil {
 		return false, false, TemplateV1PatchStats{}, errCollectionDBNil
 	}
@@ -3547,6 +3565,9 @@ func (c *Collection) legacyUpdateTemplateV1PatchSingle(docID []byte, patches []T
 	}
 	if !matched {
 		return false, false, TemplateV1PatchStats{}, nil
+	}
+	if modified && c.manager != nil && c.manager.changeStreamEnabled() {
+		c.manager.emitChangeEvent(ChangeOpUpdate, c.name, docID, nil, c.currentDocumentFormat())
 	}
 	return matched, modified, attemptStats, nil
 }

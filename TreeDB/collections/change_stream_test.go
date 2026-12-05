@@ -1212,3 +1212,251 @@ func TestChangeStream_NativeTemplateV1EncoderInserts(t *testing.T) {
 		t.Fatalf("replayed IDs = [%q %q], want [t2 t3]", string(r2.DocumentID), string(r3.DocumentID))
 	}
 }
+
+func TestChangeStream_ReopenCapturesMutationsBeforeFirstWatch(t *testing.T) {
+	dir := t.TempDir()
+	database, mgr := openChangeStreamTestManager(t, dir)
+
+	if err := mgr.EnableChangeStreamHistory(64); err != nil {
+		t.Fatalf("EnableChangeStreamHistory: %v", err)
+	}
+	col := mustCreateAndOpenCollection(t, mgr, "app.reopen_capture")
+
+	w0, err := mgr.Watch(context.Background(), WatchOptions{Collection: "app.reopen_capture"})
+	if err != nil {
+		t.Fatalf("Watch w0: %v", err)
+	}
+	if _, err := col.Insert([]byte("a"), []byte(`{"_id":"a","v":1}`)); err != nil {
+		t.Fatalf("Insert a: %v", err)
+	}
+	evA := nextChangeEventWithTimeout(t, w0, 2*time.Second)
+	tokA := evA.Token
+	if err := w0.Close(); err != nil {
+		t.Fatalf("Close w0: %v", err)
+	}
+	if err := mgr.Close(); err != nil {
+		t.Fatalf("Close mgr: %v", err)
+	}
+	if err := database.Close(); err != nil {
+		t.Fatalf("Close db: %v", err)
+	}
+
+	// Reopen DB and CollectionManager, and write B BEFORE calling Watch or
+	// EnableChangeStreamHistory. Durable history capture must already be active.
+	database2, mgr2 := openChangeStreamTestManager(t, dir)
+	defer func() {
+		_ = mgr2.Close()
+		_ = database2.Close()
+	}()
+
+	col2, err := mgr2.OpenCollection("app.reopen_capture")
+	if err != nil {
+		t.Fatalf("OpenCollection after reopen: %v", err)
+	}
+	if _, err := col2.Insert([]byte("b"), []byte(`{"_id":"b","v":2}`)); err != nil {
+		t.Fatalf("Insert b before Watch: %v", err)
+	}
+
+	w1, err := mgr2.Watch(context.Background(), WatchOptions{
+		Collection:  "app.reopen_capture",
+		ResumeAfter: &tokA,
+	})
+	if err != nil {
+		t.Fatalf("Watch(ResumeAfter: A) after reopen: %v", err)
+	}
+	defer func() { _ = w1.Close() }()
+
+	evB := nextChangeEventWithTimeout(t, w1, 2*time.Second)
+	if string(evB.DocumentID) != "b" {
+		t.Fatalf("replayed event after reopen got id=%q, want b", string(evB.DocumentID))
+	}
+	if evB.Token.Compare(tokA) <= 0 {
+		t.Fatalf("event B token %+v did not advance past token A %+v", evB.Token, tokA)
+	}
+
+	// Confirm that a DB without durable history does NOT activate change streams on open.
+	freshDB, freshMgr := openChangeStreamTestManager(t, t.TempDir())
+	defer func() {
+		_ = freshMgr.Close()
+		_ = freshDB.Close()
+	}()
+	if freshMgr.changeStreamEnabled() {
+		t.Fatal("fresh CollectionManager without persisted durable history should keep changeStreamActive=false")
+	}
+}
+
+func TestChangeStream_TemplateV1PatchAndBatch(t *testing.T) {
+	run := func(t *testing.T, native bool) {
+		var (
+			mgr     *CollectionManager
+			cleanup func()
+		)
+		if native {
+			opts := treedb.OptionsFor(treedb.ProfileCommandWALRelaxed, t.TempDir())
+			opts.MemtableMode = "cow_btree"
+			opts.FlushThreshold = 1 << 30
+			opts.BackgroundCheckpointInterval = -1
+			opts.BackgroundCheckpointIdleDuration = -1
+			owner, err := treedb.Open(opts)
+			if err != nil {
+				t.Fatalf("treedb.Open: %v", err)
+			}
+			backend, err := owner.NativeSemanticBackend()
+			if err != nil {
+				_ = owner.Close()
+				t.Fatalf("NativeSemanticBackend: %v", err)
+			}
+			mgr = NewCollectionManager(backend)
+			cleanup = func() {
+				_ = mgr.Close()
+				_ = owner.Close()
+			}
+		} else {
+			db, m := openChangeStreamTestManager(t, t.TempDir())
+			mgr = m
+			cleanup = func() {
+				_ = mgr.Close()
+				_ = db.Close()
+			}
+		}
+		defer cleanup()
+
+		if err := mgr.EnableChangeStreamHistory(64); err != nil {
+			t.Fatalf("EnableChangeStreamHistory: %v", err)
+		}
+		collName := "app.tpl_patch"
+		if _, err := mgr.CreateCollection(&CollectionMeta{
+			Name: collName,
+			Options: CollectionOptions{
+				DocumentFormat: DocumentFormatTemplateV1,
+			},
+		}); err != nil {
+			t.Fatalf("CreateCollection: %v", err)
+		}
+		col, err := mgr.OpenCollection(collName)
+		if err != nil {
+			t.Fatalf("OpenCollection: %v", err)
+		}
+		if native && col.nativeJSON == nil {
+			t.Fatal("expected native-backed collection")
+		}
+		if !native && col.nativeJSON != nil {
+			t.Fatal("expected legacy-backed collection")
+		}
+
+		var enc TemplateV1Encoder
+		d1, err := enc.EncodeDocument([]string{"_id", "n"}, []any{"p1", int64(1)})
+		if err != nil {
+			t.Fatalf("EncodeDocument p1: %v", err)
+		}
+		d2, err := enc.EncodeDocument([]string{"_id", "n"}, []any{"p2", int64(2)})
+		if err != nil {
+			t.Fatalf("EncodeDocument p2: %v", err)
+		}
+		d3, err := enc.EncodeDocument([]string{"_id", "n"}, []any{"p3", int64(3)})
+		if err != nil {
+			t.Fatalf("EncodeDocument p3: %v", err)
+		}
+		if _, err := col.InsertBatchWithTemplateV1Encoder(
+			[][]byte{[]byte("p1"), []byte("p2"), []byte("p3")},
+			[][]byte{d1, d2, d3},
+			&enc,
+		); err != nil {
+			t.Fatalf("InsertBatchWithTemplateV1Encoder: %v", err)
+		}
+
+		w, err := mgr.Watch(context.Background(), WatchOptions{
+			Collection:   collName,
+			FullDocument: "updateLookup",
+		})
+		if err != nil {
+			t.Fatalf("Watch: %v", err)
+		}
+		defer func() { _ = w.Close() }()
+
+		// 1. Single UpdateTemplateV1Patch (modified=true).
+		matched, modified, _, err := col.UpdateTemplateV1Patch([]byte("p1"), []TemplateV1FieldPatch{
+			PatchSetInt64("n", 10),
+		})
+		if err != nil || !matched || !modified {
+			t.Fatalf("UpdateTemplateV1Patch p1: matched=%v modified=%v err=%v", matched, modified, err)
+		}
+		ev1 := nextChangeEventWithTimeout(t, w, 2*time.Second)
+		if ev1.OperationType != ChangeOpUpdate || string(ev1.DocumentID) != "p1" {
+			t.Fatalf("ev1 got op=%q id=%q, want update/p1", ev1.OperationType, string(ev1.DocumentID))
+		}
+		if ev1.DocumentFormat != DocumentFormatTemplateV1 {
+			t.Fatalf("ev1 format=%q, want %q", ev1.DocumentFormat, DocumentFormatTemplateV1)
+		}
+		ev1JSON, err := col.StoredDocumentJSON(ev1.FullDocument)
+		if err != nil {
+			t.Fatalf("StoredDocumentJSON ev1: %v", err)
+		}
+		if !bytes.Contains(ev1JSON, []byte(`"n":10`)) {
+			t.Fatalf("ev1 FullDocument JSON=%s, want updated n:10", string(ev1JSON))
+		}
+
+		// 2. Single UpdateTemplateV1Patch no-op (modified=false) must NOT emit an event.
+		matched, modified, _, err = col.UpdateTemplateV1Patch([]byte("p1"), []TemplateV1FieldPatch{
+			PatchSetInt64("n", 10),
+		})
+		if err != nil || !matched || modified {
+			t.Fatalf("UpdateTemplateV1Patch p1 no-op: matched=%v modified=%v err=%v", matched, modified, err)
+		}
+
+		// 3. Batch UpdateTemplateV1PatchBatch: p2 modified, p3 no-op, missing unmatched.
+		results, _, err := col.UpdateTemplateV1PatchBatch([]TemplateV1PatchBatchItem{
+			{DocumentID: []byte("p2"), Patches: []TemplateV1FieldPatch{PatchSetInt64("n", 20)}},
+			{DocumentID: []byte("p3"), Patches: []TemplateV1FieldPatch{PatchSetInt64("n", 3)}},
+			{DocumentID: []byte("missing"), Patches: []TemplateV1FieldPatch{PatchSetInt64("n", 99)}},
+		})
+		if err != nil {
+			t.Fatalf("UpdateTemplateV1PatchBatch: %v", err)
+		}
+		if len(results) != 3 || !results[0].Modified || results[1].Modified || results[2].Matched {
+			t.Fatalf("unexpected batch results: %+v", results)
+		}
+
+		ev2 := nextChangeEventWithTimeout(t, w, 2*time.Second)
+		if ev2.OperationType != ChangeOpUpdate || string(ev2.DocumentID) != "p2" {
+			t.Fatalf("ev2 got op=%q id=%q, want update/p2", ev2.OperationType, string(ev2.DocumentID))
+		}
+		ev2JSON, err := col.StoredDocumentJSON(ev2.FullDocument)
+		if err != nil {
+			t.Fatalf("StoredDocumentJSON ev2: %v", err)
+		}
+		if !bytes.Contains(ev2JSON, []byte(`"n":20`)) {
+			t.Fatalf("ev2 FullDocument JSON=%s, want updated n:20", string(ev2JSON))
+		}
+		if extra, ok, err := w.TryNext(); err != nil || ok {
+			t.Fatalf("unexpected extra event after no-op/missing patch items: ok=%v ev=%+v err=%v", ok, extra, err)
+		}
+
+		// 4. Verify replay history retains patch events for ResumeAfter.
+		tok1 := ev1.Token
+		resumed, err := mgr.Watch(context.Background(), WatchOptions{
+			Collection:   collName,
+			ResumeAfter:  &tok1,
+			FullDocument: "updateLookup",
+		})
+		if err != nil {
+			t.Fatalf("Watch ResumeAfter: %v", err)
+		}
+		defer func() { _ = resumed.Close() }()
+
+		replayed := nextChangeEventWithTimeout(t, resumed, 2*time.Second)
+		if replayed.OperationType != ChangeOpUpdate || string(replayed.DocumentID) != "p2" {
+			t.Fatalf("replayed got op=%q id=%q, want update/p2", replayed.OperationType, string(replayed.DocumentID))
+		}
+		replayedJSON, err := col.StoredDocumentJSON(replayed.FullDocument)
+		if err != nil {
+			t.Fatalf("StoredDocumentJSON replayed: %v", err)
+		}
+		if !bytes.Contains(replayedJSON, []byte(`"n":20`)) {
+			t.Fatalf("replayed FullDocument JSON=%s, want updated n:20", string(replayedJSON))
+		}
+	}
+
+	t.Run("legacy", func(t *testing.T) { run(t, false) })
+	t.Run("native", func(t *testing.T) { run(t, true) })
+}
