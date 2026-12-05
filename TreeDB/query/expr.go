@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"math/bits"
 	"regexp"
 	"regexp/syntax"
 	"strconv"
@@ -1171,6 +1172,11 @@ func (ce *CompiledExpr) evalBinary(tuple []Value, meta RowMeta, arena *ByteArena
 				switch v.Kind {
 				case KindInt64:
 					return v.I64, nil
+				case KindUint64:
+					if v.U64 > math.MaxInt64 {
+						return 0, errors.New("date arithmetic offset out of int64 range")
+					}
+					return int64(v.U64), nil
 				case KindFloat64:
 					if math.IsNaN(v.F64) || math.IsInf(v.F64, 0) {
 						return 0, errors.New("date arithmetic offset must be finite")
@@ -1282,6 +1288,9 @@ func (ce *CompiledExpr) evalBinary(tuple []Value, meta RowMeta, arena *ByteArena
 				}
 				return Int64Value(lv.I64 % rv.I64), nil
 			}
+		}
+		if (lv.Kind == KindInt64 || lv.Kind == KindUint64) && (rv.Kind == KindInt64 || rv.Kind == KindUint64) {
+			return evalUnsignedOrMixedIntBinary(ce.binOp, lv, rv, semantics)
 		}
 		lf, lok := lv.AsFloat64()
 		rf, rok := rv.AsFloat64()
@@ -3383,4 +3392,131 @@ func replaceAllRegexpBounded(re *regexp.Regexp, mode regexpMatchMode, src, repl 
 		}
 		return finalize(src[lastEnd:])
 	}
+}
+
+func intOrUintSignMag(v Value) (neg bool, mag uint64) {
+	if v.Kind == KindUint64 {
+		return false, v.U64
+	}
+	if v.I64 < 0 {
+		return true, uint64(-(v.I64 + 1)) + 1
+	}
+	return false, uint64(v.I64)
+}
+
+func signedNegMagnitudeValue(mag uint64, fallback float64) Value {
+	if mag == 0 {
+		return Uint64Value(0)
+	}
+	const minInt64Mag = uint64(1) << 63
+	if mag == minInt64Mag {
+		return Int64Value(math.MinInt64)
+	}
+	if mag < minInt64Mag {
+		return Int64Value(-int64(mag))
+	}
+	return Float64Value(fallback)
+}
+
+// evalUnsignedOrMixedIntBinary evaluates exact integer arithmetic when at least
+// one operand is KindUint64 and both operands are integer kinds (KindInt64 or
+// KindUint64). Results that fit exactly in int64 or uint64 preserve full 64-bit
+// precision; overflow outside [math.MinInt64, math.MaxUint64] falls back to
+// float64.
+func evalUnsignedOrMixedIntBinary(op BinaryOp, lv, rv Value, semantics NullSemantics) (Value, error) {
+	negA, magA := intOrUintSignMag(lv)
+	negB, magB := intOrUintSignMag(rv)
+	lf, _ := lv.AsFloat64()
+	rf, _ := rv.AsFloat64()
+
+	switch op {
+	case OpAdd:
+		if negA == negB {
+			sum, carry := bits.Add64(magA, magB, 0)
+			if carry == 0 {
+				if negA {
+					return signedNegMagnitudeValue(sum, lf+rf), nil
+				}
+				return Uint64Value(sum), nil
+			}
+			return Float64Value(lf + rf), nil
+		}
+		if magA >= magB {
+			diff := magA - magB
+			if negA {
+				return signedNegMagnitudeValue(diff, lf+rf), nil
+			}
+			return Uint64Value(diff), nil
+		}
+		diff := magB - magA
+		if negB {
+			return signedNegMagnitudeValue(diff, lf+rf), nil
+		}
+		return Uint64Value(diff), nil
+
+	case OpSub:
+		// a - b == a + (-b)
+		negB = !negB
+		if negA == negB {
+			sum, carry := bits.Add64(magA, magB, 0)
+			if carry == 0 {
+				if negA {
+					return signedNegMagnitudeValue(sum, lf-rf), nil
+				}
+				return Uint64Value(sum), nil
+			}
+			return Float64Value(lf - rf), nil
+		}
+		if magA >= magB {
+			diff := magA - magB
+			if negA {
+				return signedNegMagnitudeValue(diff, lf-rf), nil
+			}
+			return Uint64Value(diff), nil
+		}
+		diff := magB - magA
+		if negB {
+			return signedNegMagnitudeValue(diff, lf-rf), nil
+		}
+		return Uint64Value(diff), nil
+
+	case OpMul:
+		if magA == 0 || magB == 0 {
+			return Uint64Value(0), nil
+		}
+		hi, lo := bits.Mul64(magA, magB)
+		if hi != 0 {
+			return Float64Value(lf * rf), nil
+		}
+		if negA != negB {
+			return signedNegMagnitudeValue(lo, lf*rf), nil
+		}
+		return Uint64Value(lo), nil
+
+	case OpDiv:
+		if magB == 0 {
+			if semantics == NullSemanticsMongo {
+				return Value{}, errors.New("can't  by zero")
+			}
+			return NullValue(), nil
+		}
+		return Float64Value(lf / rf), nil
+
+	case OpMod:
+		if magB == 0 {
+			if semantics == NullSemanticsMongo {
+				return Value{}, errors.New("can't  by zero")
+			}
+			return NullValue(), nil
+		}
+		rem := magA % magB
+		if rem == 0 {
+			return Uint64Value(0), nil
+		}
+		if negA {
+			return signedNegMagnitudeValue(rem, math.Mod(lf, rf)), nil
+		}
+		return Uint64Value(rem), nil
+	}
+	return NullValue(), nil
 }

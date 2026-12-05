@@ -421,3 +421,101 @@ func TestValueFromAnyAndMongoTypeUint64(t *testing.T) {
 		t.Fatalf("MONGO_TYPE(n, number) got %d rows, want 1", len(resType.Rows))
 	}
 }
+
+func TestEvalBinaryUint64ExactArithmetic(t *testing.T) {
+	const u uint64 = 9223372036854775809 // math.MaxInt64 + 2 (not exact in float64)
+	mkBin := func(op query.BinaryOp, l, r *query.Expr) *query.Expr {
+		return &query.Expr{Kind: query.ExprBinary, BinOp: op, Left: l, Right: r}
+	}
+	cases := []struct {
+		name     string
+		op       query.BinaryOp
+		lv, rv   query.Value
+		wantKind query.ValueKind
+		wantU64  uint64
+		wantI64  int64
+	}{
+		{"u_plus_0", query.OpAdd, query.Uint64Value(u), query.Int64Value(0), query.KindUint64, u, 0},
+		{"0_plus_u", query.OpAdd, query.Int64Value(0), query.Uint64Value(u), query.KindUint64, u, 0},
+		{"u_plus_1", query.OpAdd, query.Uint64Value(u), query.Int64Value(1), query.KindUint64, u + 1, 0},
+		{"u_plus_neg10", query.OpAdd, query.Uint64Value(u), query.Int64Value(-10), query.KindUint64, u - 10, 0},
+		{"neg5_plus_u3", query.OpAdd, query.Int64Value(-5), query.Uint64Value(3), query.KindInt64, 0, -2},
+		{"u_minus_0", query.OpSub, query.Uint64Value(u), query.Int64Value(0), query.KindUint64, u, 0},
+		{"u_minus_1", query.OpSub, query.Uint64Value(u), query.Int64Value(1), query.KindUint64, u - 1, 0},
+		{"u10_minus_u20", query.OpSub, query.Uint64Value(10), query.Uint64Value(20), query.KindInt64, 0, -10},
+		{"u0_minus_minint64mag", query.OpSub, query.Uint64Value(0), query.Uint64Value(uint64(1) << 63), query.KindInt64, 0, math.MinInt64},
+		{"u_mul_1", query.OpMul, query.Uint64Value(u), query.Int64Value(1), query.KindUint64, u, 0},
+		{"u_mul_0", query.OpMul, query.Uint64Value(u), query.Int64Value(0), query.KindUint64, 0, 0},
+		{"minint64mag_mul_neg1", query.OpMul, query.Uint64Value(uint64(1) << 63), query.Int64Value(-1), query.KindInt64, 0, math.MinInt64},
+		{"u_mod_2", query.OpMod, query.Uint64Value(u), query.Int64Value(2), query.KindUint64, 1, 0},
+		{"neg7_mod_u3", query.OpMod, query.Int64Value(-7), query.Uint64Value(3), query.KindInt64, 0, -1},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			expr := mkBin(tc.op, query.Lit(tc.lv), query.Lit(tc.rv))
+			ce, err := query.CompileExpr(expr, nil, nil)
+			if err != nil {
+				t.Fatalf("CompileExpr: %v", err)
+			}
+			got, err := ce.Eval(nil, query.RowMeta{}, nil, query.NullSemanticsSQL)
+			if err != nil {
+				t.Fatalf("Eval: %v", err)
+			}
+			if got.Kind != tc.wantKind {
+				t.Fatalf("got kind %v (%v), want %v", got.Kind, got, tc.wantKind)
+			}
+			if tc.wantKind == query.KindUint64 && got.U64 != tc.wantU64 {
+				t.Fatalf("got %d, want %d", got.U64, tc.wantU64)
+			}
+			if tc.wantKind == query.KindInt64 && got.I64 != tc.wantI64 {
+				t.Fatalf("got %d, want %d", got.I64, tc.wantI64)
+			}
+		})
+	}
+
+	// Regression: (9223372036854775809 + 0) = 9223372036854775809 must be true.
+	eqExpr := mkBin(query.OpEq, mkBin(query.OpAdd, query.Lit(query.Uint64Value(u)), query.Lit(query.Int64Value(0))), query.Lit(query.Uint64Value(u)))
+	ce, err := query.CompileExpr(eqExpr, nil, nil)
+	if err != nil {
+		t.Fatalf("CompileExpr eq: %v", err)
+	}
+	for _, sem := range []query.NullSemantics{query.NullSemanticsSQL, query.NullSemanticsMongo} {
+		got, err := ce.Eval(nil, query.RowMeta{}, nil, sem)
+		if err != nil {
+			t.Fatalf("Eval sem=%v: %v", sem, err)
+		}
+		if got.Kind != query.KindBool || !got.Bool {
+			t.Fatalf("sem=%v: got %v, want true", sem, got)
+		}
+	}
+
+	// Overflow beyond MaxUint64 falls back to float64 cleanly.
+	ovExpr := mkBin(query.OpAdd, query.Lit(query.Uint64Value(math.MaxUint64)), query.Lit(query.Int64Value(1)))
+	ovCE, err := query.CompileExpr(ovExpr, nil, nil)
+	if err != nil {
+		t.Fatalf("CompileExpr overflow: %v", err)
+	}
+	ovGot, err := ovCE.Eval(nil, query.RowMeta{}, nil, query.NullSemanticsSQL)
+	if err != nil {
+		t.Fatalf("Eval overflow: %v", err)
+	}
+	if ovGot.Kind != query.KindFloat64 {
+		t.Fatalf("overflow got kind %v, want KindFloat64", ovGot.Kind)
+	}
+
+	// Division/modulo by zero preserves SQL NULL vs Mongo error semantics.
+	for _, op := range []query.BinaryOp{query.OpDiv, query.OpMod} {
+		zCE, err := query.CompileExpr(mkBin(op, query.Lit(query.Uint64Value(u)), query.Lit(query.Int64Value(0))), nil, nil)
+		if err != nil {
+			t.Fatalf("CompileExpr zero %v: %v", op, err)
+		}
+		sqlGot, err := zCE.Eval(nil, query.RowMeta{}, nil, query.NullSemanticsSQL)
+		if err != nil || sqlGot.Kind != query.KindNull {
+			t.Fatalf("SQL %v by 0: got (%v, %v), want (NULL, nil)", op, sqlGot, err)
+		}
+		if _, err := zCE.Eval(nil, query.RowMeta{}, nil, query.NullSemanticsMongo); err == nil {
+			t.Fatalf("Mongo %v by 0: expected error, got nil", op)
+		}
+	}
+}
