@@ -170,6 +170,24 @@ func TestSQLJSONDocumentUint64LiteralParity(t *testing.T) {
 	if cntFloat != 1 {
 		t.Fatalf("got COUNT(*)=%d for 9223372036854775809.0 == 9223372036854775808, want 1", cntFloat)
 	}
+	if _, err := db.ExecContext(ctx, `UPDATE json_u64_f5 SET n = n + 0 WHERE _id = '1'`); err != nil {
+		t.Fatalf("UPDATE json_u64_f5 n = n + 0: %v", err)
+	}
+	if err := db.QueryRowContext(ctx, `SELECT n FROM json_u64_f5 WHERE _id = '1'`).Scan(&gotN); err != nil {
+		t.Fatalf("SELECT n after n + 0: %v", err)
+	}
+	if gotN != 9223372036854775809 {
+		t.Fatalf("got n=%d after n + 0, want 9223372036854775809", gotN)
+	}
+	if _, err := db.ExecContext(ctx, `UPDATE json_u64_f5 SET n = n + 4096 WHERE _id = '1'`); err != nil {
+		t.Fatalf("UPDATE json_u64_f5 n = n + 4096: %v", err)
+	}
+	if err := db.QueryRowContext(ctx, `SELECT n FROM json_u64_f5 WHERE _id = '1'`).Scan(&gotN); err != nil {
+		t.Fatalf("SELECT n after n + 4096: %v", err)
+	}
+	if gotN != 9223372036854775809+4096 {
+		t.Fatalf("got n=%d after n + 4096, want %d", gotN, uint64(9223372036854775809+4096))
+	}
 }
 
 func TestSQLBSONDocumentUint64InsertAndUpdate(t *testing.T) {

@@ -1013,6 +1013,24 @@ func patchBSONDocument(current []byte, ops []compiledUpdateOp) ([]byte, bool, er
 	return out, !bytes.Equal(current, out), nil
 }
 
+func applyUint64Inc(u uint64, op compiledUpdateOp) any {
+	if op.IsFloat {
+		return float64(u) + op.DeltaF64
+	}
+	if op.DeltaI64 >= 0 {
+		d := uint64(op.DeltaI64)
+		if u <= math.MaxUint64-d {
+			return u + d
+		}
+		return float64(u) + float64(op.DeltaI64)
+	}
+	mag := uint64(-(op.DeltaI64 + 1)) + 1
+	if u >= mag {
+		return u - mag
+	}
+	return int64(u) + op.DeltaI64
+}
+
 func applyOpsToMap(m map[string]any, ops []compiledUpdateOp) error {
 	for _, op := range ops {
 		switch op.Kind {
@@ -1054,42 +1072,12 @@ func applyOpsToMap(m map[string]any, ops []compiledUpdateOp) error {
 					setNestedMap(m, op.Path, cv+float64(op.DeltaI64))
 				}
 			case uint64:
-				if op.IsFloat {
-					setNestedMap(m, op.Path, float64(cv)+op.DeltaF64)
-				} else if op.DeltaI64 >= 0 {
-					d := uint64(op.DeltaI64)
-					if cv <= math.MaxUint64-d {
-						setNestedMap(m, op.Path, cv+d)
-					} else {
-						setNestedMap(m, op.Path, float64(cv)+float64(op.DeltaI64))
-					}
-				} else {
-					mag := uint64(-(op.DeltaI64 + 1)) + 1
-					if cv >= mag {
-						setNestedMap(m, op.Path, cv-mag)
-					} else {
-						setNestedMap(m, op.Path, int64(cv)+op.DeltaI64)
-					}
-				}
+				setNestedMap(m, op.Path, applyUint64Inc(cv, op))
 			case bson.Decimal128:
 				decStr := cv.String()
 				if !op.IsFloat {
 					if u, err := strconv.ParseUint(decStr, 10, 64); err == nil {
-						if op.DeltaI64 >= 0 {
-							d := uint64(op.DeltaI64)
-							if u <= math.MaxUint64-d {
-								setNestedMap(m, op.Path, u+d)
-							} else {
-								setNestedMap(m, op.Path, float64(u)+float64(op.DeltaI64))
-							}
-						} else {
-							mag := uint64(-(op.DeltaI64 + 1)) + 1
-							if u >= mag {
-								setNestedMap(m, op.Path, u-mag)
-							} else {
-								setNestedMap(m, op.Path, int64(u)+op.DeltaI64)
-							}
-						}
+						setNestedMap(m, op.Path, applyUint64Inc(u, op))
 						continue
 					}
 				}
@@ -1110,6 +1098,10 @@ func applyOpsToMap(m map[string]any, ops []compiledUpdateOp) error {
 							return err
 						}
 						setNestedMap(m, op.Path, sum)
+						continue
+					}
+					if u, err := strconv.ParseUint(cv.String(), 10, 64); err == nil {
+						setNestedMap(m, op.Path, applyUint64Inc(u, op))
 						continue
 					}
 				}
