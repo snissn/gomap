@@ -145,6 +145,16 @@ go build -o ./bin/treemap ./TreeDB/cmd/treemap
 | `--buffer-size` | `262144` | Buffered writer size in bytes |
 | `--rw` | `false` | Open read-write (only needed if uncheckpointed WAL replay is required) |
 
+For `--out PATH`, use an existing destination directory outside the source
+TreeDB directory. An existing destination must be a regular file. The CLI
+rejects directories, symbolic links, and special files as named destinations.
+The CLI streams the export to a temporary file in the destination directory
+with POSIX mode `0600`, subject to the process umask. After the stream finishes
+and that file closes, the CLI renames it into place and writes the receipt to
+stderr. Failures before publication preserve existing dumps and leave new
+destination paths absent. Publication uses a rename without a file or directory
+sync. Use `--out -` to stream to stdout for pipes or other sinks.
+
 **`treemap collections-import-jsonl <db-dir> [flags]`**
 
 | Flag | Default | Description |

@@ -3,6 +3,9 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
+	"io"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -148,6 +151,9 @@ func TestTreemapCollectionsJSONL_CLIRoundTrip(t *testing.T) {
 
 	// Export via CLI to a .jsonl.zst file (default read-only open!).
 	exportPath := filepath.Join(t.TempDir(), "migration.jsonl.zst")
+	if err := os.WriteFile(exportPath, []byte("previous export"), 0o644); err != nil {
+		t.Fatal(err)
+	}
 	var expStdout, expStderr bytes.Buffer
 	if err := execCollectionsExportJSONL(
 		srcDir,
@@ -290,5 +296,227 @@ func TestTreemapCollectionsJSONL_CLIRoundTrip(t *testing.T) {
 	}
 	if !strings.Contains(pipeImpOut.String(), "imported collections=1 documents=2") {
 		t.Fatalf("unexpected pipe import summary: %q", pipeImpOut.String())
+	}
+}
+
+func TestTreemapCollectionsJSONL_FailedExportPreservesFiles(t *testing.T) {
+	srcDir := makeJSONLExportSource(t)
+	outDir := t.TempDir()
+	existing := filepath.Join(outDir, "existing.jsonl")
+	var stdout, stderr bytes.Buffer
+	if err := execCollectionsExportJSONL(srcDir, []string{"--out", existing}, &stdout, &stderr); err != nil {
+		t.Fatalf("seed export: %v", err)
+	}
+	previous, err := os.ReadFile(existing)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, name := range []string{"existing.jsonl", "new.jsonl"} {
+		t.Run(name, func(t *testing.T) {
+			stdout.Reset()
+			stderr.Reset()
+			out := filepath.Join(outDir, name)
+			args := []string{"--out", out, "--collections", "missing"}
+			if err := execCollectionsExportJSONL(srcDir, args, &stdout, &stderr); err == nil || !strings.Contains(err.Error(), "missing") {
+				t.Errorf("export error = %v, want missing collection error", err)
+			}
+			if stdout.Len() != 0 || stderr.Len() != 0 {
+				t.Errorf("failed export wrote stdout=%q or stderr=%q", &stdout, &stderr)
+			}
+			got, err := os.ReadFile(existing)
+			if err != nil || !bytes.Equal(got, previous) {
+				t.Errorf("existing dump changed after failed export: got %d bytes, want %d, error %v", len(got), len(previous), err)
+			}
+			entries, err := os.ReadDir(outDir)
+			if err != nil || len(entries) != 1 || entries[0].Name() != "existing.jsonl" {
+				t.Errorf("output directory after failed export: %v, error %v", entries, err)
+			}
+		})
+	}
+}
+
+func makeJSONLExportSource(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	backend, cleanup, err := treedb.OpenBackend(treedb.Options{Dir: dir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := cleanup(); err != nil {
+			t.Error(err)
+		}
+	}()
+	mgr := collections.NewCollectionManager(backend)
+	if _, err := mgr.CreateCollection(&collections.CollectionMeta{Name: "docs"}); err != nil {
+		t.Fatal(err)
+	}
+	col, err := mgr.OpenCollection("docs")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := col.InsertBatch([][]byte{[]byte("d1")}, [][]byte{[]byte(`{"v":1}`)}); err != nil {
+		t.Fatal(err)
+	}
+	if err := mgr.FlushAll(); err != nil {
+		t.Fatal(err)
+	}
+	if err := mgr.CheckpointStorage(); err != nil {
+		t.Fatal(err)
+	}
+	return dir
+}
+
+func TestTreemapCollectionsJSONL_RejectsInvalidNamedDestinations(t *testing.T) {
+	srcDir := makeJSONLExportSource(t)
+	outDir := t.TempDir()
+	const sentinel = "unchanged contents"
+	marker := filepath.Join(srcDir, "sentinel")
+	if err := os.WriteFile(marker, []byte(sentinel), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	reject := func(t *testing.T, out, wantErr string) {
+		t.Helper()
+		var stdout, stderr bytes.Buffer
+		err := execCollectionsExportJSONL(srcDir, []string{"--out", out}, &stdout, &stderr)
+		if err == nil || !strings.Contains(err.Error(), wantErr) {
+			t.Errorf("export error = %v, want %q", err, wantErr)
+		}
+		if stdout.Len() != 0 || stderr.Len() != 0 {
+			t.Errorf("rejected export wrote stdout=%q or stderr=%q", &stdout, &stderr)
+		}
+	}
+	assertUnchanged := func(t *testing.T, path string) {
+		t.Helper()
+		if got, err := os.ReadFile(path); err != nil || string(got) != sentinel {
+			t.Errorf("sentinel %q changed: got %q, error %v", path, got, err)
+		}
+	}
+
+	t.Run("source file", func(t *testing.T) {
+		reject(t, marker, "inside source database")
+		assertUnchanged(t, marker)
+	})
+	t.Run("new file inside source subdirectory", func(t *testing.T) {
+		nested := filepath.Join(srcDir, "sandbox")
+		if err := os.Mkdir(nested, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		reject(t, filepath.Join(nested, "new.jsonl"), "inside source database")
+		if entries, err := os.ReadDir(nested); err != nil || len(entries) != 0 {
+			t.Errorf("source subdirectory after rejected export: %v, error %v", entries, err)
+		}
+	})
+	t.Run("symlinked parent inside source", func(t *testing.T) {
+		alias := filepath.Join(outDir, "source-alias")
+		if err := os.Symlink(srcDir, alias); err != nil {
+			t.Skipf("directory symlinks unavailable: %v", err)
+		}
+		reject(t, filepath.Join(alias, filepath.Base(marker)), "inside source database")
+		assertUnchanged(t, marker)
+	})
+	t.Run("directory destination", func(t *testing.T) {
+		dir := filepath.Join(outDir, "directory")
+		if err := os.Mkdir(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		reject(t, dir, "not a regular file")
+		if info, err := os.Lstat(dir); err != nil || !info.IsDir() {
+			t.Errorf("directory changed: info %v, error %v", info, err)
+		}
+	})
+	t.Run("symlink destination", func(t *testing.T) {
+		target := filepath.Join(outDir, "symlink-target")
+		if err := os.WriteFile(target, []byte(sentinel), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		link := filepath.Join(outDir, "symlink.jsonl")
+		if err := os.Symlink(target, link); err != nil {
+			t.Skipf("file symlinks unavailable: %v", err)
+		}
+		reject(t, link, "not a regular file")
+		assertUnchanged(t, target)
+		if got, err := os.Readlink(link); err != nil || got != target {
+			t.Errorf("symlink changed: target %q, error %v", got, err)
+		}
+	})
+
+	var stdout, stderr bytes.Buffer
+	if err := execCollectionsExportJSONL(srcDir, nil, &stdout, &stderr); err != nil {
+		t.Fatalf("reopen source and stream after rejected exports: %v", err)
+	}
+	if !bytes.Contains(stdout.Bytes(), []byte(`"doc":{"v":1}`)) || !strings.Contains(stderr.String(), "collections=1 documents=1") {
+		t.Fatalf("reopened source export: stdout=%q, stderr=%q", &stdout, &stderr)
+	}
+}
+
+func TestTreemapCollectionsJSONL_StdoutWriteError(t *testing.T) {
+	srcDir := makeJSONLExportSource(t)
+	writeErr := errors.New("test writer stopped")
+	var stderr bytes.Buffer
+	if err := execCollectionsExportJSONL(srcDir, nil, jsonlErrorWriter{writeErr}, &stderr); !errors.Is(err, writeErr) {
+		t.Fatalf("export stdout error = %v, want %v", err, writeErr)
+	}
+	if stderr.Len() != 0 {
+		t.Fatalf("failed stdout export wrote stderr=%q", &stderr)
+	}
+}
+
+type jsonlErrorWriter struct{ err error }
+
+func (w jsonlErrorWriter) Write([]byte) (int, error) { return 0, w.err }
+
+func TestTreemapCollectionsJSONL_RejectsLateDirectoryDestination(t *testing.T) {
+	dbDir := t.TempDir()
+	outDir := t.TempDir()
+	out := filepath.Join(outDir, "dump.jsonl")
+	var stderr bytes.Buffer
+	err := exportCollectionsJSONL(dbDir, out, io.Discard, &stderr, func(w io.Writer) (collections.ExportJSONLStats, error) {
+		if _, err := io.WriteString(w, "staged export"); err != nil {
+			return collections.ExportJSONLStats{}, err
+		}
+		return collections.ExportJSONLStats{}, os.Mkdir(out, 0o700)
+	})
+	if err == nil || !strings.Contains(err.Error(), "publish export") || !strings.Contains(err.Error(), "not a regular file") {
+		t.Errorf("publication error = %v, want late directory rejection", err)
+	}
+	if stderr.Len() != 0 {
+		t.Errorf("failed publication wrote stderr=%q", &stderr)
+	}
+	entries, err := os.ReadDir(outDir)
+	if err != nil || len(entries) != 1 || entries[0].Name() != "dump.jsonl" || !entries[0].IsDir() {
+		t.Errorf("output directory after failed publication: %v, error %v", entries, err)
+	}
+}
+
+func TestTreemapCollectionsJSONL_CloseErrorPreservesOutput(t *testing.T) {
+	dbDir := t.TempDir()
+	outDir := t.TempDir()
+	out := filepath.Join(outDir, "dump.jsonl")
+	const previous = "previous export"
+	if err := os.WriteFile(out, []byte(previous), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var stderr bytes.Buffer
+	err := exportCollectionsJSONL(dbDir, out, io.Discard, &stderr, func(w io.Writer) (collections.ExportJSONLStats, error) {
+		if _, err := io.WriteString(w, "staged export"); err != nil {
+			return collections.ExportJSONLStats{}, err
+		}
+		return collections.ExportJSONLStats{}, w.(io.Closer).Close()
+	})
+	if !errors.Is(err, os.ErrClosed) {
+		t.Errorf("export error = %v, want closed staging file error", err)
+	}
+	if stderr.Len() != 0 {
+		t.Errorf("failed close wrote stderr=%q", &stderr)
+	}
+	if got, err := os.ReadFile(out); err != nil || string(got) != previous {
+		t.Errorf("existing dump changed after failed close: got %q, error %v", got, err)
+	}
+	entries, err := os.ReadDir(outDir)
+	if err != nil || len(entries) != 1 || entries[0].Name() != "dump.jsonl" {
+		t.Errorf("output directory after failed close: %v, error %v", entries, err)
 	}
 }

@@ -1,10 +1,14 @@
 package main
 
 import (
+	"crypto/rand"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
+	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -127,29 +131,29 @@ func execCollectionsExportJSONL(dir string, args []string, stdout, stderr io.Wri
 
 	mgr := collections.NewCollectionManager(backend)
 
-	var writer io.Writer = stdout
-	var outFile *os.File
-	if outPath != "-" {
-		f, err := os.Create(outPath)
-		if err != nil {
-			return fmt.Errorf("create output %q: %w", outPath, err)
-		}
-		outFile = f
-		writer = f
-	}
-
-	stats, exportErr := collections.ExportManagerJSONL(mgr, writer, collections.ExportJSONLOptions{
+	opts := collections.ExportJSONLOptions{
 		Collections: selectedCols,
 		Compression: collections.JSONLCompression(*compression),
 		BufferSize:  *bufferSize,
+	}
+	return exportCollectionsJSONL(backend.Dir(), outPath, stdout, stderr, func(w io.Writer) (collections.ExportJSONLStats, error) {
+		return collections.ExportManagerJSONL(mgr, w, opts)
 	})
-	if outFile != nil {
-		if closeErr := outFile.Close(); closeErr != nil && exportErr == nil {
-			exportErr = closeErr
+}
+
+func exportCollectionsJSONL(dbDir, outPath string, stdout, stderr io.Writer, export func(io.Writer) (collections.ExportJSONLStats, error)) error {
+	var stats collections.ExportJSONLStats
+	var err error
+	if outPath == "-" {
+		stats, err = export(stdout)
+	} else {
+		stats, err = exportCollectionsJSONLFile(dbDir, outPath, export)
+		if err != nil {
+			return fmt.Errorf("export output %q: %w", outPath, err)
 		}
 	}
-	if exportErr != nil {
-		return exportErr
+	if err != nil {
+		return err
 	}
 
 	fmt.Fprintf(
@@ -161,6 +165,106 @@ func execCollectionsExportJSONL(dir string, args []string, stdout, stderr io.Wri
 		stats.SHA256,
 		stats.Duration,
 	)
+	return nil
+}
+
+func exportCollectionsJSONLFile(dbDir, outPath string, export func(io.Writer) (collections.ExportJSONLStats, error)) (stats collections.ExportJSONLStats, err error) {
+	parent, name := filepath.Split(outPath)
+	if name == "." || name == ".." || !filepath.IsLocal(name) {
+		return stats, errors.New("destination must name a regular file")
+	}
+	// Keep operations bound to one directory for the whole export. Split
+	// leaves the separator in parent, so adding "." also handles a path
+	// in the working directory without cleaning away symlink traversal.
+	root, err := os.OpenRoot(parent + ".")
+	if err != nil {
+		return stats, fmt.Errorf("open output directory: %w", err)
+	}
+	defer root.Close()
+	source, err := os.Stat(dbDir)
+	if err != nil {
+		return stats, fmt.Errorf("inspect source database directory: %w", err)
+	}
+	if err := checkJSONLExportDestination(source, root, name); err != nil {
+		return stats, err
+	}
+
+	tempName := ".treemap-jsonl-" + rand.Text()
+	for strings.EqualFold(tempName, name) {
+		tempName = ".treemap-jsonl-" + rand.Text()
+	}
+	temp, err := root.OpenFile(tempName, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		return stats, fmt.Errorf("stage export: %w", err)
+	}
+	published := false
+	defer func() {
+		if !published {
+			if removeErr := root.Remove(tempName); removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {
+				err = errors.Join(err, fmt.Errorf("remove staged export: %w", removeErr))
+			}
+		}
+	}()
+
+	stats, err = export(temp)
+	if closeErr := temp.Close(); closeErr != nil {
+		err = errors.Join(err, fmt.Errorf("close staged export: %w", closeErr))
+	}
+	if err != nil {
+		return stats, err
+	}
+	if err := checkJSONLExportDestination(source, root, name); err != nil {
+		return stats, fmt.Errorf("publish export: %w", err)
+	}
+	if err := root.Rename(tempName, name); err != nil {
+		return stats, fmt.Errorf("publish export: %w", err)
+	}
+	published = true
+	return stats, nil
+}
+
+func checkJSONLExportDestination(source fs.FileInfo, root *os.Root, name string) error {
+	opened, err := root.Stat(".")
+	if err != nil {
+		return fmt.Errorf("inspect opened output directory: %w", err)
+	}
+	parent, err := filepath.EvalSymlinks(root.Name())
+	if err != nil {
+		return fmt.Errorf("resolve output directory: %w", err)
+	}
+	parent, err = filepath.Abs(parent)
+	if err != nil {
+		return fmt.Errorf("resolve output directory: %w", err)
+	}
+
+	// Compare directory identities so case aliases and symlinked parents
+	// cannot put a dump in the source database tree.
+	for dir := parent; ; dir = filepath.Dir(dir) {
+		info, err := os.Stat(dir)
+		if err != nil {
+			return fmt.Errorf("inspect output directory: %w", err)
+		}
+		if dir == parent && !os.SameFile(info, opened) {
+			return errors.New("output directory no longer resolves to the opened directory")
+		}
+		if os.SameFile(info, source) {
+			return errors.New("destination is inside source database directory")
+		}
+		if filepath.Dir(dir) == dir {
+			break
+		}
+	}
+
+	info, err := root.Lstat(name)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("inspect destination: %w", err)
+	}
+	if !info.Mode().IsRegular() {
+		return errors.New("destination is not a regular file")
+	}
 	return nil
 }
 
