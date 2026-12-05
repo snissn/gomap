@@ -1216,6 +1216,40 @@ func TestDocumentFilterTier2JSONSinglePassEdgeCases(t *testing.T) {
 			t.Fatalf("matchJSON(array fallback) = (%v, %v), want (true, nil)", ok, err)
 		}
 	})
+
+	t.Run("indexed_array_parent_path", func(t *testing.T) {
+		raw := []byte(`{"items":[{"k":"a"}],"dept":"eng"}`)
+		cfMatch, err := compileDocumentFilter(DocumentFilter{
+			Predicates: []FieldPredicate{
+				{Field: "items.[0].k", Op: FilterOpEq, Value: FieldString("a")},
+				{Field: "dept", Op: FilterOpEq, Value: FieldString("eng")},
+			},
+		})
+		if err != nil {
+			t.Fatalf("compileDocumentFilter(match): %v", err)
+		}
+		if !cfMatch.jsonSinglePass {
+			t.Fatalf("expected jsonSinglePass=true")
+		}
+		ok, err := cfMatch.matchJSON(raw)
+		if err != nil || !ok {
+			t.Fatalf("matchJSON(items.[0].k==a) = (%v, %v), want (true, nil)", ok, err)
+		}
+
+		cfExistsFalse, err := compileDocumentFilter(DocumentFilter{
+			Predicates: []FieldPredicate{
+				{Field: "items.[0].k", Op: FilterOpExists, Value: FieldBool(false)},
+				{Field: "dept", Op: FilterOpEq, Value: FieldString("eng")},
+			},
+		})
+		if err != nil {
+			t.Fatalf("compileDocumentFilter(exists=false): %v", err)
+		}
+		ok, err = cfExistsFalse.matchJSON(raw)
+		if err != nil || ok {
+			t.Fatalf("matchJSON(items.[0].k exists=false) = (%v, %v), want (false, nil)", ok, err)
+		}
+	})
 }
 
 func TestDocumentFilterTier2ZeroAllocs(t *testing.T) {

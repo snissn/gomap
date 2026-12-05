@@ -1345,7 +1345,7 @@ func (cf *compiledDocumentFilter) matchJSONPredicatesSinglePass(raw []byte) (mat
 							return false, true, mErr
 						}
 					} else {
-						if dt != jsonparser.Object {
+						if dt != jsonparser.Object && dt != jsonparser.Array {
 							if !p.matchesMissingField() {
 								return false, true, nil
 							}
