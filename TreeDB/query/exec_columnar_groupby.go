@@ -211,11 +211,43 @@ func fastIntAggColumnsReady(batch *collections.ProjectedColumnBatch, aggs []fast
 			return false
 		}
 		c := &batch.Columns[a.colSlot]
-		if c.Valid != nil || c.Missing != nil || c.Kind != collections.ProjectedColumnInt64 || len(c.Int64s) != n {
+		if c.Kind != collections.ProjectedColumnInt64 || len(c.Int64s) != n {
 			return false
 		}
 	}
 	return true
+}
+
+func updateFastIntAggsRow(batch *collections.ProjectedColumnBatch, aggs []fastIntAggSpec, dst []fastIntAggAccum, r int) {
+	for ai, a := range aggs {
+		acc := &dst[ai]
+		if a.op == AggCountStar {
+			acc.count++
+			continue
+		}
+		col := &batch.Columns[a.colSlot]
+		if (col.Missing != nil && col.Missing[r]) || (col.Valid != nil && !col.Valid[r]) {
+			continue
+		}
+		switch a.op {
+		case AggCount:
+			acc.count++
+		case AggSum, AggAvg:
+			acc.addInt(col.Int64s[r])
+		case AggMin:
+			v := col.Int64s[r]
+			if acc.count == 0 || v < acc.ext {
+				acc.ext = v
+			}
+			acc.count++
+		case AggMax:
+			v := col.Int64s[r]
+			if acc.count == 0 || v > acc.ext {
+				acc.ext = v
+			}
+			acc.count++
+		}
+	}
 }
 
 // accumulateDictKeyPart performs O(1) dictionary-code direct-indexed
@@ -234,7 +266,10 @@ func accumulateDictKeyPart(
 		return false, nil
 	}
 	keyCol := &batch.Columns[keySlot]
-	if keyCol.Valid != nil || keyCol.Missing != nil || keyCol.Kind != collections.ProjectedColumnString || keyCol.DictBytes == nil || len(keyCol.DictCodes) != batch.Rows {
+	if keyCol.Kind != collections.ProjectedColumnString || keyCol.DictBytes == nil || len(keyCol.DictCodes) != batch.Rows {
+		return false, nil
+	}
+	if keyCol.Missing != nil && tbl.semantics != NullSemanticsSQL {
 		return false, nil
 	}
 	if !fastIntAggColumnsReady(batch, aggs) {
@@ -245,9 +280,6 @@ func accumulateDictKeyPart(
 	}
 
 	dictLen := len(keyCol.DictBytes)
-	if dictLen == 0 {
-		return true, nil
-	}
 	numAggs := len(aggs)
 	// Decline the part-local direct-indexed array if its workspace would
 	// exceed half the query memory budget so selective queries can still run.
@@ -257,8 +289,19 @@ func accumulateDictKeyPart(
 	active := make([]uint8, dictLen)
 	partAggs := make([]fastIntAggAccum, dictLen*numAggs)
 	codes := keyCol.DictCodes
+	keyNullable := keyCol.Valid != nil || keyCol.Missing != nil
+	var hasNullKey bool
+	var nullAggs []fastIntAggAccum
 
 	updateRow := func(r int) {
+		if keyNullable && columnarRowIsNullOrMissing(keyCol, r) {
+			if !hasNullKey {
+				hasNullKey = true
+				nullAggs = make([]fastIntAggAccum, numAggs)
+			}
+			updateFastIntAggsRow(batch, aggs, nullAggs, r)
+			return
+		}
 		c := codes[r]
 		if c < 0 || int(c) >= dictLen {
 			return
@@ -266,27 +309,7 @@ func accumulateDictKeyPart(
 		ci := int(c)
 		active[ci] = 1
 		base := ci * numAggs
-		for ai, a := range aggs {
-			acc := &partAggs[base+ai]
-			switch a.op {
-			case AggCountStar, AggCount:
-				acc.count++
-			case AggSum, AggAvg:
-				acc.addInt(batch.Columns[a.colSlot].Int64s[r])
-			case AggMin:
-				v := batch.Columns[a.colSlot].Int64s[r]
-				if acc.count == 0 || v < acc.ext {
-					acc.ext = v
-				}
-				acc.count++
-			case AggMax:
-				v := batch.Columns[a.colSlot].Int64s[r]
-				if acc.count == 0 || v > acc.ext {
-					acc.ext = v
-				}
-				acc.count++
-			}
-		}
+		updateFastIntAggsRow(batch, aggs, partAggs[base:base+numAggs], r)
 	}
 
 	if filtered {
@@ -317,6 +340,19 @@ func accumulateDictKeyPart(
 		pBase := ci * numAggs
 		for ai, a := range aggs {
 			if err := partAggs[pBase+ai].applyToArenaState(tbl, &tbl.aggs[aggBase+ai], a.op); err != nil {
+				return true, err
+			}
+		}
+	}
+	if hasNullKey {
+		scratch.GroupKeys[0] = NullValue()
+		entryIdx, err := tbl.findOrCreateGroup(scratch.GroupKeys)
+		if err != nil {
+			return true, err
+		}
+		aggBase := entryIdx * numAggs
+		for ai, a := range aggs {
+			if err := nullAggs[ai].applyToArenaState(tbl, &tbl.aggs[aggBase+ai], a.op); err != nil {
 				return true, err
 			}
 		}
@@ -419,7 +455,10 @@ func accumulateInt64KeyPart(
 		return false, nil
 	}
 	keyCol := &batch.Columns[keySlot]
-	if keyCol.Valid != nil || keyCol.Missing != nil || keyCol.Kind != collections.ProjectedColumnInt64 || len(keyCol.Int64s) != batch.Rows {
+	if keyCol.Kind != collections.ProjectedColumnInt64 || len(keyCol.Int64s) != batch.Rows {
+		return false, nil
+	}
+	if keyCol.Missing != nil && tbl.semantics != NullSemanticsSQL {
 		return false, nil
 	}
 	if !fastIntAggColumnsReady(batch, aggs) {
@@ -437,8 +476,19 @@ func accumulateInt64KeyPart(
 		}
 	}
 	keys := keyCol.Int64s
+	keyNullable := keyCol.Valid != nil || keyCol.Missing != nil
+	var hasNullKey bool
+	var nullAggs []fastIntAggAccum
 
 	updateRow := func(r int) error {
+		if keyNullable && columnarRowIsNullOrMissing(keyCol, r) {
+			if !hasNullKey {
+				hasNullKey = true
+				nullAggs = make([]fastIntAggAccum, numAggs)
+			}
+			updateFastIntAggsRow(batch, aggs, nullAggs, r)
+			return nil
+		}
 		prevLen := len(local.keys)
 		gi := local.findOrInsert(keys[r])
 		if tbl.maxMemBytes > 0 && len(local.keys) > prevLen && (len(local.keys)&63 == 0 || len(local.keys) == 1) {
@@ -447,27 +497,7 @@ func accumulateInt64KeyPart(
 			}
 		}
 		base := gi * numAggs
-		for ai, a := range aggs {
-			acc := &local.aggs[base+ai]
-			switch a.op {
-			case AggCountStar, AggCount:
-				acc.count++
-			case AggSum, AggAvg:
-				acc.addInt(batch.Columns[a.colSlot].Int64s[r])
-			case AggMin:
-				v := batch.Columns[a.colSlot].Int64s[r]
-				if acc.count == 0 || v < acc.ext {
-					acc.ext = v
-				}
-				acc.count++
-			case AggMax:
-				v := batch.Columns[a.colSlot].Int64s[r]
-				if acc.count == 0 || v > acc.ext {
-					acc.ext = v
-				}
-				acc.count++
-			}
-		}
+		updateFastIntAggsRow(batch, aggs, local.aggs[base:base+numAggs], r)
 		return nil
 	}
 
@@ -499,6 +529,19 @@ func accumulateInt64KeyPart(
 		lBase := i * numAggs
 		for ai, a := range aggs {
 			if err := local.aggs[lBase+ai].applyToArenaState(tbl, &tbl.aggs[aggBase+ai], a.op); err != nil {
+				return true, err
+			}
+		}
+	}
+	if hasNullKey {
+		scratch.GroupKeys[0] = NullValue()
+		entryIdx, err := tbl.findOrCreateGroup(scratch.GroupKeys)
+		if err != nil {
+			return true, err
+		}
+		aggBase := entryIdx * numAggs
+		for ai, a := range aggs {
+			if err := nullAggs[ai].applyToArenaState(tbl, &tbl.aggs[aggBase+ai], a.op); err != nil {
 				return true, err
 			}
 		}
@@ -691,7 +734,7 @@ func (cp *CompiledPlan) execColumnarPairHashCountDistinct(
 			var selRows []int
 			var lutScratch []uint8
 			var ok bool
-			matched, ok = evalColumnarFastFilterMask(batch, fastFilter, selRows, &lutScratch)
+			matched, ok = evalColumnarFastFilterMask(batch, fastFilter, selRows, &lutScratch, cp.opts.NullSemantics)
 			if !ok {
 				fallbackMu.Lock()
 				fallbackHit = true
