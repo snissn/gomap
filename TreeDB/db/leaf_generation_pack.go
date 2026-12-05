@@ -381,6 +381,7 @@ func (db *DB) leafGenerationPackLocked(ctx context.Context, opts LeafGenerationP
 			return stats, err
 		}
 		writer := newRewriteWriter(layout.valueVLogDir, 0, 0, 0, db.valueLogIdentityPins)
+		writer.cipher = db.frameCipher
 		writer.ConfigureLeafLog(privateLeafDir, rewriteLeafLogLaneID, leafStartSeq)
 		writer.configureLeafStaging(stagingDir)
 		writer.setLeafPageLogSeqAllocator(seqAlloc)

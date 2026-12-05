@@ -237,3 +237,116 @@ func TestCommitLogEncryptionDirectAndLargeV2CommandPaths(t *testing.T) {
 	}
 	_ = rNoKey.Close()
 }
+
+func TestCommitLogEncryptionReadBatchOwnsSlices(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "commit-l0-000001.log")
+	fc := testWALFrameCipher(t, 1, 0x41)
+
+	w, err := NewWriterWithOptions(path, Options{
+		Cipher:    fc,
+		LaneID:    0,
+		SegmentID: 1,
+	})
+	if err != nil {
+		t.Fatalf("NewWriterWithOptions: %v", err)
+	}
+	k1, v1 := []byte("owned-batch-key-1"), []byte("owned-batch-value-1-aaaa")
+	k2, v2 := []byte("owned-batch-key-2"), []byte("owned-batch-value-2-bbbb")
+	if err := w.AppendBatch([]Record{{Op: OpSetInline, Key: k1, Value: v1, Seq: 1}}); err != nil {
+		t.Fatalf("AppendBatch(1): %v", err)
+	}
+	if err := w.AppendBatch([]Record{{Op: OpSetInline, Key: k2, Value: v2, Seq: 2}}); err != nil {
+		t.Fatalf("AppendBatch(2): %v", err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	r, err := NewReaderWithOptions(path, Options{
+		Cipher:    fc,
+		LaneID:    0,
+		SegmentID: 1,
+	})
+	if err != nil {
+		t.Fatalf("NewReaderWithOptions: %v", err)
+	}
+	defer func() { _ = r.Close() }()
+
+	batch1, err := r.ReadBatch()
+	if err != nil || len(batch1) != 1 {
+		t.Fatalf("ReadBatch(1) = %v, err=%v", batch1, err)
+	}
+	batch2, err := r.ReadBatch()
+	if err != nil || len(batch2) != 1 {
+		t.Fatalf("ReadBatch(2) = %v, err=%v", batch2, err)
+	}
+	if !bytes.Equal(batch1[0].Key, k1) || !bytes.Equal(batch1[0].Value, v1) {
+		t.Fatalf("batch1 aliased/overwritten by batch2: got key=%q val=%q", batch1[0].Key, batch1[0].Value)
+	}
+	if !bytes.Equal(batch2[0].Key, k2) || !bytes.Equal(batch2[0].Value, v2) {
+		t.Fatalf("batch2 mismatch: got key=%q val=%q", batch2[0].Key, batch2[0].Value)
+	}
+}
+
+func TestCommitLogEncryptionMaxSegmentSizeIncludesOverhead(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "commit-l0-000001.log")
+	fc := testWALFrameCipher(t, 1, 0x42)
+
+	// Plaintext batch of 1 record: batchHeaderSize(5) + recordHeaderSize(23) + len(k) + len(v).
+	key := []byte("k")
+	val := bytes.Repeat([]byte("x"), 100)
+	plainSize := int64(batchHeaderSize + recordHeaderSize + len(key) + len(val))
+
+	// MaxSegmentSize == plainSize: plaintext fits, but sealed (plainSize + FrameOverhead) exceeds cap.
+	wTooSmall, err := NewWriterWithOptions(path, Options{
+		MaxSegmentSize: plainSize,
+		Cipher:         fc,
+		LaneID:         0,
+		SegmentID:      1,
+	})
+	if err != nil {
+		t.Fatalf("NewWriterWithOptions(tooSmall): %v", err)
+	}
+	if err := wTooSmall.AppendBatch([]Record{{Op: OpSetInline, Key: key, Value: val, Seq: 1}}); !errors.Is(err, ErrRecordTooLarge) {
+		_ = wTooSmall.Close()
+		t.Fatalf("AppendBatch(tooSmall) err=%v want ErrRecordTooLarge", err)
+	}
+	_ = wTooSmall.Close()
+
+	// MaxSegmentSize == plainSize + crypto.FrameOverhead: must write AND read cleanly.
+	pathExact := filepath.Join(dir, "commit-l0-000002.log")
+	exactLimit := plainSize + int64(crypto.FrameOverhead)
+	wExact, err := NewWriterWithOptions(pathExact, Options{
+		MaxSegmentSize: exactLimit,
+		Cipher:         fc,
+		LaneID:         0,
+		SegmentID:      2,
+	})
+	if err != nil {
+		t.Fatalf("NewWriterWithOptions(exact): %v", err)
+	}
+	if err := wExact.AppendBatch([]Record{{Op: OpSetInline, Key: key, Value: val, Seq: 1}}); err != nil {
+		_ = wExact.Close()
+		t.Fatalf("AppendBatch(exact): %v", err)
+	}
+	if err := wExact.Close(); err != nil {
+		t.Fatalf("Close(exact): %v", err)
+	}
+
+	rExact, err := NewReaderWithOptions(pathExact, Options{
+		MaxSegmentSize: exactLimit,
+		Cipher:         fc,
+		LaneID:         0,
+		SegmentID:      2,
+	})
+	if err != nil {
+		t.Fatalf("NewReaderWithOptions(exact): %v", err)
+	}
+	defer func() { _ = rExact.Close() }()
+	got, err := rExact.ReadBatch()
+	if err != nil || len(got) != 1 || !bytes.Equal(got[0].Value, val) {
+		t.Fatalf("ReadBatch(exact) = %d recs, err=%v", len(got), err)
+	}
+}

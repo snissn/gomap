@@ -668,7 +668,7 @@ func inspectCOWRecord(f *os.File, ptr page.ValuePtr, limits COWReadLimits, leaf 
 }
 
 func inspectCOWValuePrefix(f *os.File, ptr page.ValuePtr, s COWRecordShape, leaf bool, metadata []byte) (COWRecordShape, error) {
-	if !s.Compressed {
+	if !s.Compressed && !s.Encrypted {
 		var valuePrefix [compactLeafPagePayloadHeaderSize]byte
 		v := min(uint64(len(valuePrefix)), s.ValueBytes)
 		start := uint64(HeaderSize) + uint64(s.prefix) + uint64(s.valueStart)
@@ -992,7 +992,7 @@ func inspectCOWMetadataCoreRemote(r *remoteSegmentSource, ptr page.ValuePtr, lim
 	if err != nil {
 		return COWRecordShape{}, err
 	}
-	if !s.Compressed {
+	if !s.Compressed && !s.Encrypted {
 		var valuePrefix [compactLeafPagePayloadHeaderSize]byte
 		v := min(uint64(len(valuePrefix)), s.ValueBytes)
 		start := uint64(HeaderSize) + uint64(s.prefix) + uint64(s.valueStart)

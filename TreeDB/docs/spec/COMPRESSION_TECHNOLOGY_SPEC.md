@@ -810,7 +810,7 @@ over a caller-supplied `EncryptionKeyRing`):
   key fails closed with typed errors (`ErrMissingKeyRing`, `ErrKeyNotFound`,
   `ErrAuthFailed`).
 - **Lazy DEK rotation**: `EncryptionKeyRing` serves an active write `key_id` plus
-  historical read keys; `ValueLogRewriteOnline` / `CompactStorage` re-encrypts
+  historical read keys; `ValueLogRewriteOnline` / full segment rewrite re-encrypts
   live frames under the active `key_id`, and `ValueLogGC` reclaims evacuated
   old-key segments.
 

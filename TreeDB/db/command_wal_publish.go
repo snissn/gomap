@@ -728,9 +728,10 @@ type commandWALSegmentScanOptions struct {
 	seenLSNAppliedLSN uint64
 	seenLSNMax        uint64
 	maxWorkers        int
+	cipher            *crypto.FrameCipher
 }
 
-func requireNoUnappliedCommandWALFrames(dir string, appliedLSN uint64, maxSegmentBytes int64) error {
+func requireNoUnappliedCommandWALFrames(dir string, appliedLSN uint64, maxSegmentBytes int64, fc *crypto.FrameCipher) error {
 	segments, err := listWALSegments(dir)
 	if err != nil {
 		return err
@@ -744,7 +745,11 @@ func requireNoUnappliedCommandWALFrames(dir string, appliedLSN uint64, maxSegmen
 		if !isCommandWALLaneSegment(seg) {
 			continue
 		}
-		scan, err := scanCommandWALSegmentWithSeen(seg.path, maxSegmentBytes, seg.seq == activeByLane[seg.lane], seenLSNs, appliedLSN)
+		scan, err := scanCommandWALSegmentWithOptions(seg.path, maxSegmentBytes, seg.seq == activeByLane[seg.lane], commandWALSegmentScanOptions{
+			seenLSNs:          seenLSNs,
+			seenLSNAppliedLSN: appliedLSN,
+			cipher:            fc,
+		})
 		if err != nil {
 			return err
 		}
@@ -794,7 +799,17 @@ func scanCommandWALSegmentWithOptions(path string, maxSegmentBytes int64, allowT
 	// payloads. TODO(command-wal): cache validated per-segment min/max LSN
 	// summaries once the cleanup manifest/catalog is introduced so restart
 	// does not rescan old covered typed bytes.
-	r, err := commitlog.NewReaderWithOptions(path, commitlog.Options{MaxSegmentSize: maxSegmentBytes})
+	readOpts := commitlog.Options{
+		MaxSegmentSize: maxSegmentBytes,
+		Cipher:         opts.cipher,
+	}
+	if opts.cipher != nil {
+		if lane, seq, isVLog, ok := parseLogSeq(filepath.Base(path)); ok && !isVLog {
+			readOpts.LaneID = uint32(lane)
+			readOpts.SegmentID = uint32(seq)
+		}
+	}
+	r, err := commitlog.NewReaderWithOptions(path, readOpts)
 	if err != nil {
 		return commandWALSegmentScanResult{}, err
 	}

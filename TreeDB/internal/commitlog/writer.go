@@ -657,8 +657,18 @@ func (w *Writer) pendingBatchBytes() int64 {
 
 func (w *Writer) pendingAppendBatchLimit(recLen int) int {
 	limit := pendingAppendBatchMaxPayload
-	if w != nil && w.maxSegmentSize > 0 && int64(limit) > w.maxSegmentSize {
-		limit = int(w.maxSegmentSize)
+	maxPlain := int64(0)
+	if w != nil {
+		maxPlain = w.maxSegmentSize
+		if w.cipher != nil && maxPlain > 0 {
+			maxPlain -= int64(crypto.FrameOverhead)
+			if maxPlain < 0 {
+				maxPlain = 0
+			}
+		}
+	}
+	if maxPlain > 0 && int64(limit) > maxPlain {
+		limit = int(maxPlain)
 	}
 	if limit > int(segmentLenMask) {
 		limit = int(segmentLenMask)
@@ -1331,10 +1341,14 @@ func (w *Writer) AppendCommandV2(env CommandEnvelope) error {
 }
 
 func (w *Writer) commandFrameSizeError(size int) error {
-	if w.maxSegmentSize > 0 && int64(size) > w.maxSegmentSize {
+	total := int64(size)
+	if w != nil && w.cipher != nil {
+		total += int64(crypto.FrameOverhead)
+	}
+	if w.maxSegmentSize > 0 && total > w.maxSegmentSize {
 		return ErrRecordTooLarge
 	}
-	if size > int(segmentLenMask) {
+	if total > int64(segmentLenMask) {
 		return ErrRecordTooLarge
 	}
 	return nil
@@ -2154,7 +2168,7 @@ func (w *Writer) flushBufferedCommandFrames() error {
 			if err != nil {
 				return w.poisonCommandBuffer(err)
 			}
-			if len(sealed) > int(segmentLenMask) {
+			if len(sealed) > int(segmentLenMask) || (w.maxSegmentSize > 0 && int64(len(sealed)) > w.maxSegmentSize) {
 				return w.poisonCommandBuffer(ErrRecordTooLarge)
 			}
 			header := w.headerBuf[:]
@@ -2289,7 +2303,7 @@ func (w *Writer) writeSegment(payload []byte) error {
 		if err != nil {
 			return err
 		}
-		if len(sealed) > int(segmentLenMask) {
+		if len(sealed) > int(segmentLenMask) || (w.maxSegmentSize > 0 && int64(len(sealed)) > w.maxSegmentSize) {
 			return ErrRecordTooLarge
 		}
 		length = uint32(len(sealed)) | segmentFlagEncrypted
@@ -2358,7 +2372,7 @@ func (w *Writer) writeRawSegmentWithChecksumNoPending(payload []byte, wantCRC ui
 		if err != nil {
 			return err
 		}
-		if len(sealed) > int(segmentLenMask) {
+		if len(sealed) > int(segmentLenMask) || (w.maxSegmentSize > 0 && int64(len(sealed)) > w.maxSegmentSize) {
 			return ErrRecordTooLarge
 		}
 		payload = sealed

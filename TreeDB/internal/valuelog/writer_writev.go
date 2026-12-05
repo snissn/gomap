@@ -135,7 +135,7 @@ func predictRawFallbackFlushes(records []Record, k, maxBytes, existingBuffered i
 }
 
 func (w *Writer) shouldUseRawWritev(records []Record, k int, rawPayloadBytes int) bool {
-	if w == nil || !writevSupported || w.f == nil {
+	if w == nil || w.cipher != nil || !writevSupported || w.f == nil {
 		return false
 	}
 	minAvgBytes, minBatchRecs := w.rawWritevStrategy()
@@ -450,6 +450,24 @@ func (w *Writer) AppendRawFramesBufferedInto(records []Record, k int, dst []page
 		if rawPayloadBytes < 0 || rawPayloadBytes > int(^uint32(0)) {
 			return nil, FrameStats{}, ErrRecordTooLarge
 		}
+	}
+
+	if w.cipher != nil {
+		stats := FrameStats{Kept: false}
+		for i := 0; i < len(records); i += k {
+			end := i + k
+			if end > len(records) {
+				end = len(records)
+			}
+			_, frameStats, err := w.AppendFrameWithStatsInto(0, nil, records[i:end], dst[i:end])
+			if err != nil {
+				return nil, FrameStats{}, err
+			}
+			stats.Records += frameStats.Records
+			stats.RawPayloadBytes += frameStats.RawPayloadBytes
+			stats.StoredPayloadBytes += frameStats.StoredPayloadBytes
+		}
+		return dst, stats, nil
 	}
 
 	meta := w.rawWritevMeta[:0]

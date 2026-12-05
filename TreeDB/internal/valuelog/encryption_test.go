@@ -302,6 +302,62 @@ func TestValueLogCompressThenEncryptPreservesRatio(t *testing.T) {
 	}
 }
 
+func TestValueLogAppendRawFramesBufferedEncrypted(t *testing.T) {
+	dir := t.TempDir()
+	fileID, err := EncodeFileID(0, 1)
+	if err != nil {
+		t.Fatalf("EncodeFileID: %v", err)
+	}
+	path := filepath.Join(dir, "value-l0-000001.log")
+	fc := newTestFrameCipher(t, 1, 0x63)
+
+	w, err := NewWriter(path, fileID)
+	if err != nil {
+		t.Fatalf("NewWriter: %v", err)
+	}
+	w.SetCipher(fc)
+
+	records := []Record{
+		{RID: 1, Value: []byte("buffered-raw-secret-payload-alpha-111111")},
+		{RID: 2, Value: []byte("buffered-raw-secret-payload-beta-2222222")},
+		{RID: 3, Value: []byte("buffered-raw-secret-payload-gamma-333333")},
+	}
+	dst := make([]page.ValuePtr, len(records))
+	ptrs, _, err := w.AppendRawFramesBufferedInto(records, 2, dst)
+	if err != nil {
+		t.Fatalf("AppendRawFramesBufferedInto: %v", err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	rawDisk, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("ReadFile: %v", err)
+	}
+	for _, rec := range records {
+		if bytes.Contains(rawDisk, rec.Value) {
+			t.Fatalf("plaintext %q leaked on disk via AppendRawFramesBufferedInto", rec.Value)
+		}
+	}
+
+	mgr, err := NewManager(dir)
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	defer mgr.Close()
+	mgr.SetCipher(fc)
+	for i, ptr := range ptrs {
+		got, err := mgr.Read(ptr)
+		if err != nil {
+			t.Fatalf("mgr.Read(%d): %v", i, err)
+		}
+		if !bytes.Equal(got, records[i].Value) {
+			t.Fatalf("mgr.Read(%d) mismatch: got %q want %q", i, got, records[i].Value)
+		}
+	}
+}
+
 func BenchmarkWriterBlockCompressionSingleRecord4096_Encrypted(b *testing.B) {
 	fc := newTestFrameCipher(b, 1, 0x77)
 	w := NewWriterWithSink(discardSink{}, 1)
