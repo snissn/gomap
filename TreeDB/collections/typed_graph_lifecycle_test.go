@@ -323,7 +323,7 @@ func TestTypedGraphLifecycleRegistryManagerCloseRace(t *testing.T) {
 	}
 	workers.Wait()
 	closed := NewCollectionManager(db)
-	if !closed.isClosing() || closed.closeUnregister != nil || closed.commandWALRawUnregister != nil {
+	if !closed.isClosing() || closed.closeUnregister != nil || closed.commandWALRawUnregister != nil || closed.storageMaintainUnregister != nil {
 		t.Fatal("failed closed construction retained manager hooks")
 	}
 	if err := ensureColumnAssetLifecycleRegistryDB(db); err == nil {
