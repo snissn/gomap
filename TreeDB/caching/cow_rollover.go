@@ -30,6 +30,9 @@ type cowRollover struct {
 
 func (c *cowCache) prepareRollover() (*cowRollover, error) {
 	old := c.cut
+	if c.closed || old == nil {
+		return nil, backenddb.ErrClosed
+	}
 	count := 0
 	for _, successor := range c.successors {
 		if successor.writer != nil {
