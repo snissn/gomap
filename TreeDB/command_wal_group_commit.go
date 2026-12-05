@@ -1052,10 +1052,14 @@ func (group *publicCommandWALGroupCommit) failPanickedCompletion(tdb *DB) {
 // generic and force callers retain awaitRegistered and its retryable errors.
 func (group *publicCommandWALGroupCommit) syncAndCompleteGroup(tdb *DB, batch *publicCommandWALCapturedGroup, ordinaryTicket uint64) (ready bool, err error) {
 	group.syncs.Add(1)
+	priorBarrierLSN := batch.barrier.LSN
 	if batch.err == nil {
 		batch.barrier, batch.err = batch.target.Sync()
+		if batch.barrier.LSN != 0 && batch.barrier.LSN != priorBarrierLSN {
+			tdb.recordPublicCommandWALPendingLSN(batch.barrier.LSN)
+		}
 	}
-	retryableForceOnlyErr := batch.err != nil && batch.target == nil && batch.barrier.LSN == 0 && batch.commits == 0
+	retryableForceOnlyErr := batch.err != nil && (batch.target == nil || batch.target.PreAssignmentDependencyError()) && batch.barrier.LSN == 0 && batch.commits == 0
 	if batch.err != nil {
 		group.errors.Add(1)
 		if !retryableForceOnlyErr {
