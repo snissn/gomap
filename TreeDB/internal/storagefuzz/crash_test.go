@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -18,7 +19,9 @@ import (
 	"github.com/snissn/gomap/TreeDB/internal/durabilitycut"
 	"github.com/snissn/gomap/TreeDB/internal/powerlossoracle"
 	"github.com/snissn/gomap/TreeDB/internal/powerlossreopen"
+	"github.com/snissn/gomap/TreeDB/internal/rootpublication"
 	"github.com/snissn/gomap/TreeDB/internal/storagefuzz"
+	"github.com/snissn/gomap/TreeDB/page"
 )
 
 type crashProfileConfig struct {
@@ -129,11 +132,101 @@ func crashEventBelongsToRoot(root string, event durabilitycut.Event) bool {
 }
 
 type capturedCutSnapshot struct {
-	point      durabilitycut.Point
-	occurrence int
-	model      *powerlossoracle.Model
-	oracle     *storagefuzz.HistoryOracle
-	event      durabilitycut.Event
+	point            durabilitycut.Point
+	occurrence       int
+	sealedAppliedLSN uint64
+	model            *powerlossoracle.Model
+	oracle           *storagefuzz.HistoryOracle
+	event            durabilitycut.Event
+}
+
+func readMetaRecordAppliedLSN(event durabilitycut.Event) (uint64, bool) {
+	if event.Resource != durabilitycut.ResourceMeta || event.Path == "" {
+		return 0, false
+	}
+	if (event.Offset != 0 && event.Offset != page.PageSize) || event.Length != page.PageSize {
+		return 0, false
+	}
+	f, err := os.Open(event.Path)
+	if err != nil {
+		return 0, false
+	}
+	defer f.Close()
+	buf := make([]byte, page.PageSize)
+	if _, err := f.ReadAt(buf, event.Offset); err != nil {
+		return 0, false
+	}
+	if !page.VerifyChecksumNonMutating(buf) || page.DecodeHeader(buf).PageID != uint64(event.Offset/page.PageSize) {
+		return 0, false
+	}
+	meta, err := page.DecodeDurableMetaV1(buf[page.PageHeaderSize:])
+	if err != nil {
+		return 0, false
+	}
+	if _, err := f.ReadAt(buf, int64(meta.RootRecordPageID)*page.PageSize); err != nil {
+		return 0, false
+	}
+	rec, err := rootpublication.DecodeDurableRootRecordV1(buf, meta.RootRecordPageID, meta.RootRecordDigest)
+	if err != nil {
+		return 0, false
+	}
+	return rec.AppliedCommandLSN, true
+}
+
+func requireUnappliedCommandWALEvidence(
+	t testing.TB,
+	model *powerlossoracle.Model,
+	sealedAppliedLSN uint64,
+	rwRes *powerlossreopen.Result,
+	label string,
+) {
+	t.Helper()
+	var walRelPaths []string
+	for _, p := range model.StablePaths() {
+		slashed := filepath.ToSlash(p)
+		if strings.HasPrefix(slashed, "wal/commit-") && strings.HasSuffix(slashed, ".log") {
+			walRelPaths = append(walRelPaths, slashed)
+		}
+	}
+	if len(walRelPaths) == 0 {
+		t.Fatalf("%s (ro=true): ErrRecoveryRequired returned without any stable Command WAL segments in image", label)
+	}
+	inspectDir := t.TempDir()
+	if err := model.MaterializeStable(inspectDir); err != nil {
+		t.Fatalf("%s (ro=true): MaterializeStable for WAL inspection: %v", label, err)
+	}
+	var maxCommandLSN uint64
+	for _, rel := range walRelPaths {
+		segPath := filepath.Join(inspectDir, filepath.FromSlash(rel))
+		r, err := commitlog.NewReader(segPath)
+		if err != nil {
+			continue
+		}
+		for {
+			lsn, err := r.ReadValidatedCommandFrameLSN()
+			if err != nil {
+				if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, commitlog.ErrCorrupt) {
+					break
+				}
+				break
+			}
+			if lsn > maxCommandLSN {
+				maxCommandLSN = lsn
+			}
+		}
+		_ = r.Close()
+	}
+	if maxCommandLSN <= sealedAppliedLSN {
+		t.Fatalf("%s (ro=true): ErrRecoveryRequired returned without unapplied Command WAL frames (max_wal_lsn=%d sealed_applied_lsn=%d segments=%v)",
+			label, maxCommandLSN, sealedAppliedLSN, walRelPaths)
+	}
+	if rwRes != nil {
+		durableLSN, _ := strconv.ParseUint(rwRes.Stats["treedb.command_wal.durable_wal_lsn"], 10, 64)
+		if rwRes.AppliedLSN <= sealedAppliedLSN && durableLSN <= sealedAppliedLSN {
+			t.Fatalf("%s (ro=true): ErrRecoveryRequired lacks RW recovery evidence (rw_applied_lsn=%d rw_durable_wal_lsn=%d sealed_applied_lsn=%d max_wal_lsn=%d)",
+				label, rwRes.AppliedLSN, durableLSN, sealedAppliedLSN, maxCommandLSN)
+		}
+	}
 }
 
 func validateStableReopen(
@@ -143,6 +236,8 @@ func validateStableReopen(
 	profile treedb.Profile,
 	oracle *storagefuzz.HistoryOracle,
 	readOnly bool,
+	sealedAppliedLSN uint64,
+	rwRes *powerlossreopen.Result,
 	label string,
 ) powerlossreopen.Result {
 	t.Helper()
@@ -159,9 +254,10 @@ func validateStableReopen(
 	}()
 	if res.Rejected || res.Err != nil {
 		// On Command WAL profiles, a ReadOnly reopen intentionally fails closed
-		// with ErrRecoveryRequired when the stable crash image contains unapplied
-		// WAL frames beyond the sealed root's AppliedCommandLSN.
+		// with ErrRecoveryRequired ONLY when the stable crash image genuinely
+		// contains unapplied WAL frames beyond the sealed root's AppliedCommandLSN.
 		if readOnly && profile != treedb.ProfileNoWALFast && errors.Is(res.Err, treedb.ErrRecoveryRequired) {
+			requireUnappliedCommandWALEvidence(t, model, sealedAppliedLSN, rwRes, label)
 			return res
 		}
 		t.Fatalf("%s (ro=%t): reopen rejected=%t err=%v", label, readOnly, res.Rejected, res.Err)
@@ -268,6 +364,7 @@ func runModeledPowerLossProfile(t *testing.T, cfg crashProfileConfig, maxSamples
 	}
 	committed = append(committed, recordedHistoryStep{label: "seed/Checkpoint", barrier: true})
 
+	seedAppliedLSN, _ := strconv.ParseUint(seedDB.Stats()["treedb.applied_command_lsn"], 10, 64)
 	seedOracle := buildHistoryOracle(committed, nil)
 	if err := seedOracle.ValidateRecovered(dumpDBMap(t, seedDB), storagefuzz.RecoveryClean); err != nil {
 		_ = seedDB.Close()
@@ -286,11 +383,13 @@ func runModeledPowerLossProfile(t *testing.T, cfg crashProfileConfig, maxSamples
 
 	// Step 2: Install serialized durabilitycut observer and execute workload.
 	var (
-		mu             sync.Mutex
-		observing      = true
-		inFlight       *recordedHistoryStep
-		countsByPoint  = make(map[durabilitycut.Point]int)
-		samplesByPoint = make(map[durabilitycut.Point][]capturedCutSnapshot)
+		mu              sync.Mutex
+		observing       = true
+		inFlight        *recordedHistoryStep
+		latestSealedLSN = seedAppliedLSN
+		pendingMetaLSN  uint64
+		countsByPoint   = make(map[durabilitycut.Point]int)
+		samplesByPoint  = make(map[durabilitycut.Point][]capturedCutSnapshot)
 	)
 
 	requiredPoints := []durabilitycut.Point{
@@ -328,6 +427,15 @@ func runModeledPowerLossProfile(t *testing.T, cfg crashProfileConfig, maxSamples
 		if err := model.Observe(dir, event); err != nil {
 			return err
 		}
+		if event.Point == durabilitycut.AfterMetaWrite {
+			if lsn, ok := readMetaRecordAppliedLSN(event); ok {
+				pendingMetaLSN = lsn
+			}
+		} else if event.Point == durabilitycut.AfterMetaSync {
+			if pendingMetaLSN > latestSealedLSN {
+				latestSealedLSN = pendingMetaLSN
+			}
+		}
 		if event.Point == "" {
 			return nil
 		}
@@ -335,11 +443,12 @@ func runModeledPowerLossProfile(t *testing.T, cfg crashProfileConfig, maxSamples
 		countsByPoint[event.Point] = occ + 1
 		if requiredSet[event.Point] {
 			snap := capturedCutSnapshot{
-				point:      event.Point,
-				occurrence: occ,
-				model:      model.Clone(),
-				oracle:     buildHistoryOracle(committed, inFlight),
-				event:      event,
+				point:            event.Point,
+				occurrence:       occ,
+				sealedAppliedLSN: latestSealedLSN,
+				model:            model.Clone(),
+				oracle:           buildHistoryOracle(committed, inFlight),
+				event:            event,
 			}
 			cur := samplesByPoint[event.Point]
 			if maxSamplesPerCut <= 0 || len(cur) < maxSamplesPerCut {
@@ -526,10 +635,10 @@ func runModeledPowerLossProfile(t *testing.T, cfg crashProfileConfig, maxSamples
 		}
 		for _, snap := range samples {
 			label := fmt.Sprintf("%s/%s#%d", cfg.name, point, snap.occurrence)
+			// Fresh independent RW image first to provide post-recovery evidence.
+			rwRes := validateStableReopen(t, snap.model, opts, cfg.profile, snap.oracle, false, snap.sealedAppliedLSN, nil, label)
 			// Fresh independent RO image.
-			validateStableReopen(t, snap.model, opts, cfg.profile, snap.oracle, true, label)
-			// Fresh independent RW image.
-			validateStableReopen(t, snap.model, opts, cfg.profile, snap.oracle, false, label)
+			validateStableReopen(t, snap.model, opts, cfg.profile, snap.oracle, true, snap.sealedAppliedLSN, &rwRes, label)
 		}
 	}
 
@@ -556,6 +665,38 @@ func runModeledPowerLossProfile(t *testing.T, cfg crashProfileConfig, maxSamples
 	}
 }
 
+func downgradeSyncCutPoint(event durabilitycut.Event) durabilitycut.Event {
+	switch event.Point {
+	case durabilitycut.AfterDependencyFileSync:
+		event.Point = durabilitycut.BeforeDependencyFileSync
+	case durabilitycut.AfterNewFileDirectorySync:
+		event.Point = durabilitycut.BeforeNewFileDirectorySync
+	case durabilitycut.AfterIndexDataSync:
+		event.Point = durabilitycut.BeforeIndexDataSync
+	case durabilitycut.AfterMetaSync:
+		event.Point = durabilitycut.BeforeMetaSync
+	case durabilitycut.AfterDeletionDirectorySync:
+		event.Point = durabilitycut.BeforeDeletionDirectorySync
+	}
+	return event
+}
+
+func pathWithinDir(root, path string) bool {
+	if path == "" {
+		return false
+	}
+	cleanRoot := filepath.Clean(root)
+	cleanPath := filepath.Clean(path)
+	if cleanPath == cleanRoot {
+		return true
+	}
+	rel, err := filepath.Rel(cleanRoot, cleanPath)
+	if err != nil {
+		return false
+	}
+	return rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
+}
+
 func runModeledPartialWritebackVariants(t *testing.T) {
 	t.Helper()
 	t.Setenv("TREEDB_DISABLE_VLOG_GENERATION_GC", "1")
@@ -570,46 +711,44 @@ func runModeledPartialWritebackVariants(t *testing.T) {
 	opts.ValueLog.ForcePointers = true
 	opts.IndexOuterLeavesInValueLog = true
 
-	// Step 1: Checked, closed, sealed seed.
-	var committed []recordedHistoryStep
-	seedDB, err := treedb.Open(opts)
+	// Step 1: Open, seed, and checkpoint before capturing baseline on the live
+	// sealed generation (matching TestPowerLossOracleCounterexampleNewMetaMissingClosure)
+	// so format.json is already stable and not replaced across a close/reopen.
+	db, err := treedb.Open(opts)
 	if err != nil {
 		t.Fatalf("open variant seed: %v", err)
 	}
-	verifyResolvedProfile(t, seedDB, treedb.ProfileNoWALFast, "variants/seed")
+	verifyResolvedProfile(t, db, treedb.ProfileNoWALFast, "variants/seed")
 	seedKey := []byte("variant/seed")
 	seedVal := []byte("seed-stable-value")
-	if err := seedDB.SetSync(seedKey, seedVal); err != nil {
-		_ = seedDB.Close()
+	if err := db.SetSync(seedKey, seedVal); err != nil {
+		_ = db.Close()
 		t.Fatalf("seed SetSync: %v", err)
 	}
-	committed = append(committed, recordedHistoryStep{
-		label:   "seed/SetSync",
-		durable: true,
-		apply:   func(m *storagefuzz.Model) { m.Set(seedKey, seedVal) },
-	})
-	if err := seedDB.Checkpoint(); err != nil {
-		_ = seedDB.Close()
+	if err := db.Checkpoint(); err != nil {
+		_ = db.Close()
 		t.Fatalf("seed Checkpoint: %v", err)
 	}
-	committed = append(committed, recordedHistoryStep{label: "seed/Checkpoint", barrier: true})
-	baseSeq, err := strconv.ParseUint(seedDB.Stats()["treedb.commit_seq"], 10, 64)
+	baseSeq, err := strconv.ParseUint(db.Stats()["treedb.commit_seq"], 10, 64)
 	if err != nil || baseSeq == 0 {
-		_ = seedDB.Close()
-		t.Fatalf("seed commit_seq=%q err=%v", seedDB.Stats()["treedb.commit_seq"], err)
+		_ = db.Close()
+		t.Fatalf("seed commit_seq=%q err=%v", db.Stats()["treedb.commit_seq"], err)
 	}
-	if err := seedDB.Close(); err != nil {
-		t.Fatalf("seed Close: %v", err)
-	}
-	committed = append(committed, recordedHistoryStep{label: "seed/Close", barrier: true})
+	oldModel := storagefuzz.NewModel()
+	oldModel.Set(seedKey, seedVal)
 
 	baseline, err := powerlossoracle.Capture(dir)
 	if err != nil {
+		_ = db.Close()
 		t.Fatalf("Capture baseline: %v", err)
 	}
 
-	// Step 2: Reopen and stop at AfterMetaWrite on index.db.primary.
+	// Step 2: Observe all intervening namespace/identity transitions in both
+	// observed (real sync boundaries) and unsynced (stable held at baseline,
+	// volatile + namespace/replacement history preserved) until AfterMetaWrite
+	// on index.db.primary.
 	observed := baseline.Clone()
+	unsynced := baseline.Clone()
 	cutErr := errors.New("storagefuzz: stop at AfterMetaWrite")
 	targetPrimary := filepath.Clean(filepath.Join(dir, "index.db.primary"))
 	var (
@@ -642,6 +781,9 @@ func runModeledPartialWritebackVariants(t *testing.T) {
 		if err := observed.Observe(dir, event); err != nil {
 			return err
 		}
+		if err := unsynced.Observe(dir, downgradeSyncCutPoint(event)); err != nil {
+			return err
+		}
 		if event.Point == durabilitycut.AfterDependencyFileSync {
 			for _, p := range event.Paths {
 				rel, relErr := filepath.Rel(dir, p)
@@ -652,10 +794,7 @@ func runModeledPartialWritebackVariants(t *testing.T) {
 		}
 		if targetMeta {
 			actual := observed.Clone()
-			captured := baseline.Clone()
-			if err := captured.Overlay(dir); err != nil {
-				return err
-			}
+			captured := unsynced.Clone()
 			if err := captured.UseObservedTrace(actual); err != nil {
 				return err
 			}
@@ -678,33 +817,16 @@ func runModeledPartialWritebackVariants(t *testing.T) {
 	}
 	defer deactivate()
 
-	db, err := treedb.Open(opts)
-	if err != nil {
-		deactivate()
-		t.Fatalf("reopen for variant cut: %v", err)
-	}
-	var batchSteps []struct {
-		k []byte
-		v []byte
-	}
+	newModel := oldModel.Clone()
 	for i := 0; i < 64; i++ {
 		k := []byte(fmt.Sprintf("variant/ptr/%03d", i))
 		v := bytes.Repeat([]byte{byte(i + 1)}, 2048)
-		batchSteps = append(batchSteps, struct{ k, v []byte }{k: k, v: v})
+		newModel.Set(k, v)
 		if err := db.Set(k, v); err != nil {
 			deactivate()
 			_ = db.Close()
 			t.Fatalf("stage Set(%d): %v", i, err)
 		}
-	}
-	inFlight := recordedHistoryStep{
-		label:   "variant/staged-batch",
-		durable: false,
-		apply: func(m *storagefuzz.Model) {
-			for _, kv := range batchSteps {
-				m.Set(kv.k, kv.v)
-			}
-		},
 	}
 	cpErr := db.Checkpoint()
 	deactivate()
@@ -714,9 +836,13 @@ func runModeledPartialWritebackVariants(t *testing.T) {
 		t.Fatalf("did not stop cleanly at AfterMetaWrite: captured=%t err=%v", cutCaptured, cpErr)
 	}
 
-	// Keep already-synced ancillary leaf_vlog JSON manifests intact in the overlay model.
+	// Keep already-synced ancillary leaf_vlog JSON manifests intact in the partial-writeback model.
 	for _, p := range snapshot.VolatilePaths() {
 		if strings.HasPrefix(filepath.ToSlash(p), "leaf_vlog/") && strings.HasSuffix(p, ".json") {
+			actualDirty, err := actualSnapshot.ChangedRanges(p)
+			if err != nil || len(actualDirty) != 0 {
+				t.Fatalf("ancillary manifest was not already synced at authority cut: path=%s dirty=%v err=%v", p, actualDirty, err)
+			}
 			if err := snapshot.SyncFile(p); err != nil {
 				t.Fatalf("SyncFile(%s): %v", p, err)
 			}
@@ -851,7 +977,6 @@ func runModeledPartialWritebackVariants(t *testing.T) {
 		MaxVariants: 32,
 	}
 
-	oracle := buildHistoryOracle(committed, &inFlight)
 	completeResources := func(gen string) []powerlossoracle.Resource {
 		return []powerlossoracle.Resource{
 			{Kind: powerlossoracle.ResourceIndex, ID: gen + "-index", Stable: true, Live: true},
@@ -869,25 +994,54 @@ func runModeledPartialWritebackVariants(t *testing.T) {
 	coverage, err := powerlossoracle.VisitVariants(spec, func(v powerlossoracle.Variant) error {
 		visited++
 		for _, ro := range []bool{true, false} {
-			res := validateStableReopen(t, v.Model, opts, treedb.ProfileNoWALFast, oracle, ro, v.ID)
+			res, reopened, closeFn, reopenErr := powerlossreopen.Stable(v.Model, opts, ro)
+			if reopenErr != nil {
+				return fmt.Errorf("%s (ro=%t): powerlossreopen.Stable error: %w", v.ID, ro, reopenErr)
+			}
+			var gotMap map[string][]byte
+			if !res.Rejected && res.Err == nil && reopened != nil {
+				verifyResolvedProfile(t, reopened, treedb.ProfileNoWALFast, fmt.Sprintf("%s(ro=%t)", v.ID, ro))
+				gotMap = dumpDBMap(t, reopened)
+			}
+			if closeFn != nil {
+				if cerr := closeFn(); cerr != nil {
+					return fmt.Errorf("%s (ro=%t): closeFn error: %w", v.ID, ro, cerr)
+				}
+			}
+			if res.Rejected || res.Err != nil || reopened == nil {
+				return fmt.Errorf("%s (ro=%t): reopen rejected=%t err=%v", v.ID, ro, res.Rejected, res.Err)
+			}
+
 			wantSeq := baseSeq
 			latestSealed := baseSeq
+			wantModel := oldModel
 			gens := []powerlossoracle.Generation{{
 				Sequence:    baseSeq,
 				Recoverable: true,
 				Resources:   completeResources("base"),
 			}}
-			if v.Expected == powerlossoracle.ExpectedNewRoot {
+			switch v.Expected {
+			case powerlossoracle.ExpectedOldRoot:
+				wantSeq = baseSeq
+				latestSealed = baseSeq
+				wantModel = oldModel
+			case powerlossoracle.ExpectedNewRoot:
 				wantSeq = baseSeq + 1
 				latestSealed = baseSeq + 1
+				wantModel = newModel
 				gens = append(gens, powerlossoracle.Generation{
 					Sequence:    baseSeq + 1,
 					Recoverable: true,
 					Resources:   completeResources("new"),
 				})
+			default:
+				return fmt.Errorf("%s (ro=%t): unexpected variant expectation %q", v.ID, ro, v.Expected)
 			}
 			if res.CommitSeq != wantSeq {
 				return fmt.Errorf("%s (ro=%t): commit_seq=%d want %d (expected=%s)", v.ID, ro, res.CommitSeq, wantSeq, v.Expected)
+			}
+			if err := wantModel.EqualMap(gotMap); err != nil {
+				return fmt.Errorf("%s (ro=%t): recovered map does not match %s: %w", v.ID, ro, v.Expected, err)
 			}
 			scenario := powerlossoracle.Scenario{
 				Name:                 v.ID,
@@ -933,7 +1087,13 @@ func runModeledStableChildFreshRoot(t *testing.T) {
 	const childRel = "childdb"
 	childDir := filepath.Join(parentDir, childRel)
 
-	// Create a checked, closed, sealed child seed under parentDir before Capture(parentDir).
+	// Capture the empty parent directory BEFORE creating/sealing childDir so
+	// the child-directory creation barrier is genuinely part of the modeled namespace.
+	model, err := powerlossoracle.Capture(parentDir)
+	if err != nil {
+		t.Fatalf("Capture(parentDir): %v", err)
+	}
+
 	cfg := crashProfileConfig{
 		name:             "stable-child/durable",
 		profile:          treedb.ProfileCommandWALDurable,
@@ -942,36 +1102,21 @@ func runModeledStableChildFreshRoot(t *testing.T) {
 		indexOuterLeaves: true,
 	}
 	opts := buildCrashOptions(childDir, cfg)
-	seedDB, err := treedb.Open(opts)
-	if err != nil {
-		t.Fatalf("Open child seed DB: %v", err)
-	}
-	verifyResolvedProfile(t, seedDB, cfg.profile, cfg.name+"/seed")
-	seedK := []byte("child/seed")
-	seedV := []byte("seed-val")
-	if err := seedDB.SetSync(seedK, seedV); err != nil {
-		_ = seedDB.Close()
-		t.Fatalf("child seed SetSync: %v", err)
-	}
-	if err := seedDB.Checkpoint(); err != nil {
-		_ = seedDB.Close()
-		t.Fatalf("child seed Checkpoint: %v", err)
-	}
-	if err := seedDB.Close(); err != nil {
-		t.Fatalf("child seed Close: %v", err)
-	}
 
-	model, err := powerlossoracle.Capture(parentDir)
-	if err != nil {
-		t.Fatalf("Capture(parentDir): %v", err)
-	}
-
+	cleanParent := filepath.Clean(parentDir)
 	var (
-		mu             sync.Mutex
-		observing      = true
-		afterMetaModel *powerlossoracle.Model
+		mu                    sync.Mutex
+		observing             = true
+		beforeChildDirBarrier *powerlossoracle.Model
+		afterChildDirBarrier  *powerlossoracle.Model
 	)
 	restore := durabilitycut.Install(func(event durabilitycut.Event) error {
+		if event.Path != "" && !pathWithinDir(parentDir, event.Path) {
+			// Writable open conservatively repairs ancestors above the modeled
+			// parent. That parent was captured as the stable oracle root, so its
+			// own ancestor barriers are outside this crash image.
+			return nil
+		}
 		if !crashEventBelongsToRoot(parentDir, event) {
 			return nil
 		}
@@ -983,8 +1128,11 @@ func runModeledStableChildFreshRoot(t *testing.T) {
 		if err := model.Observe(parentDir, event); err != nil {
 			return err
 		}
-		if event.Point == durabilitycut.AfterMetaSync {
-			afterMetaModel = model.Clone()
+		if event.Point == durabilitycut.BeforeNewFileDirectorySync && filepath.Clean(event.Path) == cleanParent && beforeChildDirBarrier == nil {
+			beforeChildDirBarrier = model.Clone()
+		}
+		if event.Point == durabilitycut.AfterNewFileDirectorySync && filepath.Clean(event.Path) == cleanParent && afterChildDirBarrier == nil {
+			afterChildDirBarrier = model.Clone()
 		}
 		return nil
 	})
@@ -1002,58 +1150,89 @@ func runModeledStableChildFreshRoot(t *testing.T) {
 	db, err := treedb.Open(opts)
 	if err != nil {
 		deactivate()
-		t.Fatalf("Reopen child DB: %v", err)
+		t.Fatalf("Open fresh child DB: %v", err)
 	}
 	verifyResolvedProfile(t, db, cfg.profile, cfg.name)
-
-	k := []byte("child/k0")
-	v := bytes.Repeat([]byte("C"), 512)
-	if err := db.SetSync(k, v); err != nil {
-		deactivate()
-		_ = db.Close()
-		t.Fatalf("child SetSync: %v", err)
-	}
-	if err := db.Checkpoint(); err != nil {
-		deactivate()
-		_ = db.Close()
-		t.Fatalf("child Checkpoint: %v", err)
-	}
 	mu.Lock()
-	snap := afterMetaModel
+	preBarrierSnap := beforeChildDirBarrier
+	postBarrierSnap := afterChildDirBarrier
 	mu.Unlock()
 	deactivate()
 	if err := db.Close(); err != nil {
 		t.Fatalf("child Close: %v", err)
 	}
-	if snap == nil {
-		t.Fatalf("child DB never reached AfterMetaSync")
+	if preBarrierSnap == nil || postBarrierSnap == nil {
+		t.Fatalf("fresh child DB did not exercise parent-directory creation barrier (before=%t after=%t)", preBarrierSnap != nil, postBarrierSnap != nil)
 	}
 
-	oracle := storagefuzz.NewHistoryOracle()
-	oracle.RecordSet(seedK, seedV, true)
-	oracle.RecordBarrier("SeedClose")
-	oracle.RecordSet(k, v, true)
-	oracle.RecordBarrier("Checkpoint")
+	// Verify childdb is absent before the parent-directory barrier and present
+	// after it, and that StableChild fails closed for RO and recovers cleanly
+	// for RW at both cuts (matching TestPowerLossCertificationFreshFlat* semantics).
+	checkBarrierCut := func(name string, snap *powerlossoracle.Model, wantChildDir bool) {
+		t.Helper()
+		img := t.TempDir()
+		if err := snap.MaterializeStable(img); err != nil {
+			t.Fatalf("%s: MaterializeStable: %v", name, err)
+		}
+		info, statErr := os.Stat(filepath.Join(img, childRel))
+		if wantChildDir {
+			if statErr != nil || !info.IsDir() {
+				t.Fatalf("%s: expected child directory %q after parent-directory barrier (statErr=%v)", name, childRel, statErr)
+			}
+		} else if !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("%s: child directory %q unexpectedly durable before parent-directory barrier (statErr=%v)", name, childRel, statErr)
+		}
 
-	for _, ro := range []bool{true, false} {
-		res, reopened, closeFn, err := powerlossreopen.StableChild(snap, childRel, opts, ro)
+		// ReadOnly reopen must reject uninitialized/absent child root.
+		roRes, roDB, roClose, err := powerlossreopen.StableChild(snap, childRel, opts, true)
 		if err != nil {
-			t.Fatalf("StableChild(ro=%t) error: %v", ro, err)
+			t.Fatalf("%s: StableChild(ro=true) error: %v", name, err)
 		}
-		if res.Rejected || res.Err != nil {
-			_ = closeFn()
-			t.Fatalf("StableChild(ro=%t) rejected=%t err=%v", ro, res.Rejected, res.Err)
+		if roClose != nil {
+			if cerr := roClose(); cerr != nil {
+				t.Fatalf("%s: StableChild(ro=true) closeFn: %v", name, cerr)
+			}
 		}
-		verifyResolvedProfile(t, reopened, cfg.profile, fmt.Sprintf("StableChild(ro=%t)", ro))
-		gotMap := dumpDBMap(t, reopened)
-		if err := oracle.ValidateRecovered(gotMap, storagefuzz.RecoveryCrash); err != nil {
-			_ = closeFn()
-			t.Fatalf("StableChild(ro=%t) ValidateRecovered: %v", ro, err)
+		if !roRes.Rejected || roDB != nil {
+			t.Fatalf("%s: StableChild(ro=true) unexpectedly succeeded on uninitialized child root", name)
 		}
-		if err := closeFn(); err != nil {
-			t.Fatalf("StableChild(ro=%t) closeFn: %v", ro, err)
+
+		// Writable reopen must recover cleanly and be durably writable.
+		rwRes, rwDB, rwClose, err := powerlossreopen.StableChild(snap, childRel, opts, false)
+		if err != nil {
+			t.Fatalf("%s: StableChild(ro=false) error: %v", name, err)
+		}
+		if rwRes.Rejected || rwRes.Err != nil || rwDB == nil {
+			_ = rwClose()
+			t.Fatalf("%s: StableChild(ro=false) rejected=%t err=%v", name, rwRes.Rejected, rwRes.Err)
+		}
+		verifyResolvedProfile(t, rwDB, cfg.profile, name+"/rw")
+		if err := storagefuzz.NewModel().EqualMap(dumpDBMap(t, rwDB)); err != nil {
+			_ = rwClose()
+			t.Fatalf("%s: StableChild(ro=false) expected empty fresh DB: %v", name, err)
+		}
+		k := []byte("child/recovered/" + name)
+		v := bytes.Repeat([]byte("C"), 512)
+		if err := rwDB.SetSync(k, v); err != nil {
+			_ = rwClose()
+			t.Fatalf("%s: recovered SetSync: %v", name, err)
+		}
+		if err := rwDB.Checkpoint(); err != nil {
+			_ = rwClose()
+			t.Fatalf("%s: recovered Checkpoint: %v", name, err)
+		}
+		got, err := rwDB.Get(k)
+		if err != nil || !bytes.Equal(got, v) {
+			_ = rwClose()
+			t.Fatalf("%s: recovered Get mismatch len=%d err=%v", name, len(got), err)
+		}
+		if err := rwClose(); err != nil {
+			t.Fatalf("%s: StableChild(ro=false) closeFn: %v", name, err)
 		}
 	}
+
+	checkBarrierCut("before-parent-dir-sync", preBarrierSnap, false)
+	checkBarrierCut("after-parent-dir-sync", postBarrierSnap, true)
 }
 
 func TestStorageCutMatrixSmoke(t *testing.T) {

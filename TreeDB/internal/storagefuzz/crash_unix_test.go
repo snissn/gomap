@@ -191,6 +191,17 @@ func TestStorageProcessKillHelper(t *testing.T) {
 		if err := writeTranscriptLine(transcript, "issued %d\n", i); err != nil {
 			t.Fatalf("write issued %d: %v", i, err)
 		}
+		if mode == "midop" && i == targetIdx {
+			// Continuously execute the idempotent target op until SIGKILL lands
+			// mid-operation; never emit acked/barrier/ready.
+			deadline := time.Now().Add(30 * time.Second)
+			for time.Now().Before(deadline) {
+				if err := applyOpToDB(db, op); err != nil {
+					t.Fatalf("child midop[%d] (%s): %v", i, op.Kind, err)
+				}
+			}
+			t.Fatal("child timed out waiting for midop SIGKILL")
+		}
 		if err := applyOpToDB(db, op); err != nil {
 			t.Fatalf("child op[%d] (%s): %v", i, op.Kind, err)
 		}
@@ -213,6 +224,9 @@ func TestStorageProcessKillHelper(t *testing.T) {
 		}
 	}
 
+	if mode == "midop" {
+		t.Fatalf("midop target index %d was not reached in %d-op program", targetIdx, len(prog.Ops))
+	}
 	if err := writeTranscriptLine(transcript, "ready\n"); err != nil {
 		t.Fatalf("write ready (end): %v", err)
 	}
@@ -339,8 +353,24 @@ func makeCrashProgram(seed int64) storagefuzz.Program {
 	}
 }
 
+func isMidOpTargetable(op storagefuzz.Op) bool {
+	if op.Kind == storagefuzz.OpCheckpoint {
+		return true
+	}
+	_, mutates, _ := opModelMutator(op)
+	return mutates
+}
+
 func runProcessKillCase(t *testing.T, tc processKillCase) {
 	t.Helper()
+	if tc.mode == "midop" {
+		if tc.killOpIdx < 0 || tc.killOpIdx >= len(tc.prog.Ops) {
+			t.Fatalf("%s: invalid midop killOpIdx=%d for %d ops", tc.name, tc.killOpIdx, len(tc.prog.Ops))
+		}
+		if !isMidOpTargetable(tc.prog.Ops[tc.killOpIdx]) {
+			t.Fatalf("%s: midop target op[%d]=%s does not mutate DB", tc.name, tc.killOpIdx, tc.prog.Ops[tc.killOpIdx].Kind)
+		}
+	}
 	dir := t.TempDir()
 	progBytes := storagefuzz.EncodeProgram(tc.prog)
 
@@ -410,7 +440,10 @@ func runProcessKillCase(t *testing.T, tc processKillCase) {
 				continue
 			}
 			issuedIdx = idx
-			if tc.mode == "midop" && idx >= tc.killOpIdx {
+			if tc.mode == "midop" && idx == tc.killOpIdx {
+				// Give the child a brief window to enter its active write loop
+				// so SIGKILL lands genuinely mid-operation.
+				time.Sleep(2 * time.Millisecond)
 				killChild()
 			}
 		case "acked":
@@ -420,6 +453,10 @@ func runProcessKillCase(t *testing.T, tc processKillCase) {
 			idx, convErr := strconv.Atoi(parts[1])
 			if convErr != nil || idx < 0 || idx >= len(tc.prog.Ops) {
 				continue
+			}
+			if tc.mode == "midop" && idx >= tc.killOpIdx {
+				killChild()
+				t.Fatalf("%s: midop child unexpectedly acked target op[%d] before SIGKILL", tc.name, idx)
 			}
 			op := tc.prog.Ops[idx]
 			if label, mutates, apply := opModelMutator(op); mutates {
@@ -436,11 +473,19 @@ func runProcessKillCase(t *testing.T, tc processKillCase) {
 			if convErr != nil {
 				continue
 			}
+			if tc.mode == "midop" && idx >= tc.killOpIdx {
+				killChild()
+				t.Fatalf("%s: midop child unexpectedly completed barrier op[%d] before SIGKILL", tc.name, idx)
+			}
 			oracle.RecordBarrier(fmt.Sprintf("op[%d]/Checkpoint", idx))
 			if issuedIdx == idx {
 				issuedIdx = -1
 			}
 		case "ready":
+			if tc.mode == "midop" {
+				killChild()
+				t.Fatalf("%s: midop child unexpectedly reached ready before SIGKILL", tc.name)
+			}
 			killChild()
 		}
 	}
@@ -451,6 +496,9 @@ func runProcessKillCase(t *testing.T, tc processKillCase) {
 	waitErr := cmd.Wait()
 	if !killed {
 		t.Fatalf("%s: child exited before SIGKILL (waitErr=%v)\nchild output:\n%s", tc.name, waitErr, childOut.String())
+	}
+	if tc.mode == "midop" && issuedIdx != tc.killOpIdx {
+		t.Fatalf("%s: midop SIGKILL did not land while target op[%d] was in flight (issuedIdx=%d)\nchild output:\n%s", tc.name, tc.killOpIdx, issuedIdx, childOut.String())
 	}
 	var exitErr *exec.ExitError
 	if !errors.As(waitErr, &exitErr) {
@@ -634,6 +682,23 @@ func TestStorageProcessKill(t *testing.T) {
 				t.Fatalf("DecodeProgram(%d): %v", seed, err)
 			}
 			killIdx := len(prog.Ops) / 2
+			if mode == "midop" {
+				found := -1
+				for delta := 0; delta < len(prog.Ops); delta++ {
+					if idx := killIdx + delta; idx < len(prog.Ops) && isMidOpTargetable(prog.Ops[idx]) {
+						found = idx
+						break
+					}
+					if idx := killIdx - delta; idx >= 0 && isMidOpTargetable(prog.Ops[idx]) {
+						found = idx
+						break
+					}
+				}
+				if found < 0 {
+					t.Fatalf("generated program for seed=%d has no targetable midop op", seed)
+				}
+				killIdx = found
+			}
 			tc := processKillCase{
 				name:      fmt.Sprintf("%s/%s/seed=%d", prof.name, mode, seed),
 				profile:   prof.profile,
