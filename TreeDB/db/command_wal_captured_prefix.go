@@ -22,10 +22,18 @@ type CommandWALCapturedPrefix struct {
 	journalPool                *commitlog.CommandJournalPool
 	poolCaptures               []*commitlog.CapturedSync
 	poolFrontier               uint64
+	poolNeedsDurableBarrier    bool
+	preAssignmentDepErr        bool
 	result                     CommandWALBarrierResult
 	deferRotationNamespaceSync bool
 	once                       sync.Once
 	err                        error
+}
+
+// PreAssignmentDependencyError reports whether Sync failed while draining
+// non-WAL dependencies before any deferred barrier LSN was assigned.
+func (target *CommandWALCapturedPrefix) PreAssignmentDependencyError() bool {
+	return target != nil && target.preAssignmentDepErr
 }
 
 // CaptureCommandWALPrefix drains publishers, appends the existing durable V2
@@ -145,7 +153,9 @@ func (db *DB) captureCommandWALPrefixLocked(owner *transactionowner.Owner, targe
 		result.AttemptedDependencyEntries = db.commandWALDebt.entryCountThrough(frontier)
 	}
 	deferRotNS := db.commandJournalPool == nil && !durabilitycut.Enabled() && db.commandJournal.CanShareFixedWriter()
-	if frontier != 0 && db.commandWALDurableLSN.Load() < frontier && db.commandWALDurableMarkerLSN.Load() < frontier {
+	poolDeferBarrier := db.commandJournalPool != nil && db.commandJournalPool.LaneCount() > 1 && barrier == nil && db.acceptedPrefix.Load() == nil
+	needsDurableBarrier := frontier != 0 && db.commandWALDurableLSN.Load() < frontier && db.commandWALDurableMarkerLSN.Load() < frontier
+	if needsDurableBarrier && !poolDeferBarrier {
 		// The barrier's beforeAppend hook drains all existing dependency debt
 		// under the journal mutex, before rotation, LSN assignment or marker
 		// bytes. On fixed-container WALs when durabilitycut is inactive,
@@ -182,6 +192,7 @@ func (db *DB) captureCommandWALPrefixLocked(owner *transactionowner.Owner, targe
 		target.journalPool = db.commandJournalPool
 		target.poolCaptures = captures
 		target.poolFrontier = capturedFrontier
+		target.poolNeedsDurableBarrier = needsDurableBarrier && poolDeferBarrier
 		return target, result, nil
 	}
 	flushStarted := time.Now()
@@ -238,36 +249,110 @@ func (target *CommandWALCapturedPrefix) Sync() (CommandWALBarrierResult, error) 
 		}()
 		started := time.Now()
 		var err error
+		preBarrierDepErr := false
 		if target.journalPool != nil {
 			closedErr := target.journalPool.SyncRecoveredClosedSegments()
-			errs := make([]error, len(target.poolCaptures)+1)
-			panics := make([]any, len(target.poolCaptures))
-			errs[0] = closedErr
-			var wg sync.WaitGroup
-			for i, capSync := range target.poolCaptures {
-				if capSync == nil {
-					continue
-				}
-				wg.Add(1)
-				go func(idx int, cs *commitlog.CapturedSync) {
-					defer wg.Done()
-					defer func() {
-						if r := recover(); r != nil {
-							panics[idx] = r
-						}
-					}()
-					errs[idx+1] = cs.Sync()
-				}(i, capSync)
-			}
-			wg.Wait()
-			for _, r := range panics {
-				if r != nil {
-					panic(r)
+			var activeCaptures []*commitlog.CapturedSync
+			for _, capSync := range target.poolCaptures {
+				if capSync != nil {
+					activeCaptures = append(activeCaptures, capSync)
 				}
 			}
-			err = errors.Join(errs...)
+			switch len(activeCaptures) {
+			case 0:
+				err = closedErr
+			case 1:
+				err = errors.Join(closedErr, activeCaptures[0].Sync())
+			default:
+				errs := make([]error, len(activeCaptures)+1)
+				panics := make([]any, len(activeCaptures))
+				errs[0] = closedErr
+				var wg sync.WaitGroup
+				wg.Add(len(activeCaptures))
+				for i, capSync := range activeCaptures {
+					go func(idx int, cs *commitlog.CapturedSync) {
+						defer wg.Done()
+						defer func() {
+							if r := recover(); r != nil {
+								panics[idx] = r
+							}
+						}()
+						errs[idx+1] = cs.Sync()
+					}(i, capSync)
+				}
+				wg.Wait()
+				for _, r := range panics {
+					if r != nil {
+						panic(r)
+					}
+				}
+				err = errors.Join(errs...)
+			}
 			if err == nil {
 				target.journalPool.MarkCapturedPrefixSynced(target.poolCaptures, target.poolFrontier)
+				if target.poolNeedsDurableBarrier && target.poolFrontier != 0 {
+					// Pre-sync any dirty sibling lanes up to the current
+					// frontier before acquiring commandWALRawPublishMu so
+					// CaptureContiguousDurableBarrier finds zero dirty lanes
+					// in the common case and avoids fdatasync under the lock.
+					if preSyncErr := target.journalPool.SyncDirtyLanesThroughCurrent(); preSyncErr != nil {
+						err = preSyncErr
+					} else {
+						var (
+							barrierLSN uint64
+							barrierCap *commitlog.CapturedSync
+							barrierErr error
+							depErr     error
+						)
+						// Hold db.commandWALRawPublishMu only across the short
+						// in-memory barrier append + CaptureSync pin so the
+						// deferred barrier cannot split a concurrent writer's
+						// contiguous LSN group, and release it immediately before
+						// running lane 0's fdatasync.
+						func() {
+							db.commandWALRawPublishMu.Lock()
+							defer db.commandWALRawPublishMu.Unlock()
+							barrierLSN, barrierCap, barrierErr = target.journalPool.CaptureContiguousDurableBarrier(
+								capturedLSN,
+								func(depTarget uint64) error {
+									depErr = db.syncCommandWALDependenciesThrough(depTarget, nil)
+									return depErr
+								},
+							)
+							if barrierLSN != 0 {
+								db.registerCommandWALPoolBarrierLSN(barrierLSN)
+							}
+							if barrierErr == nil && barrierLSN == 0 && barrierCap == nil {
+								if depErr = db.syncCommandWALDependenciesThrough(capturedLSN, nil); depErr != nil {
+									barrierErr = depErr
+								}
+							}
+						}()
+						if barrierCap != nil {
+							syncErr := func() error {
+								defer barrierCap.Release()
+								return barrierCap.Sync()
+							}()
+							barrierErr = target.journalPool.CompleteContiguousDurableBarrier(barrierLSN, syncErr)
+						}
+						if barrierLSN != 0 {
+							target.result.LSN = barrierLSN
+						}
+						if barrierErr != nil {
+							if barrierLSN == 0 && depErr != nil && errors.Is(barrierErr, depErr) && db.commandWALPoisonedError() == nil {
+								preBarrierDepErr = true
+							}
+							err = barrierErr
+						} else if barrierLSN != 0 {
+							if barrierLSN == capturedLSN+1 {
+								commandWALStoreMax(&db.commandWALDurableMarkerLSN, barrierLSN)
+								capturedLSN = barrierLSN
+							} else {
+								commandWALStoreMax(&db.commandWALDurableMarkerLSN, capturedLSN)
+							}
+						}
+					}
+				}
 			}
 		} else if target.deferRotationNamespaceSync && target.journal.LSN != 0 && db.commandWALDebt.hasPendingRotationNamespacesThrough(target.journal.LSN) {
 			nsErrCh := make(chan error, 1)
@@ -302,8 +387,13 @@ func (target *CommandWALCapturedPrefix) Sync() (CommandWALBarrierResult, error) 
 		db.commandWALRawPublishMu.Lock()
 		rawPublishHeld = true
 		if err != nil {
-			db.commandWALFlushPoisoned.Store(true)
-			target.err = errors.Join(err, ErrRecoveryRequired)
+			if preBarrierDepErr {
+				target.preAssignmentDepErr = true
+				target.err = err
+			} else {
+				db.commandWALFlushPoisoned.Store(true)
+				target.err = errors.Join(err, ErrRecoveryRequired)
+			}
 		} else if poison := db.commandWALPoisonedError(); poison != nil {
 			target.err = poison
 		} else {

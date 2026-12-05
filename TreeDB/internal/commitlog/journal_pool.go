@@ -72,6 +72,7 @@ const (
 type poolLSNEntry struct {
 	lane        int
 	state       poolLSNState
+	durable     bool   // True when this frame was emitted with CommandDurabilityDurable (payload or barrier).
 	segmentPath string // Non-empty for recovered closed/unconfigured segments synced via retained handle.
 }
 
@@ -136,14 +137,16 @@ type CommandJournalPool struct {
 
 	closedHandles map[string]*retainedClosedSegment
 
-	frontierMu      sync.Mutex
-	frontierCond    *sync.Cond
-	durableFrontier uint64
-	sealedFrontier  uint64 // Highest contiguous LSN sealed by a durable barrier (or direct durable append when Lanes == 1).
-	lsnStates       map[uint64]poolLSNEntry
-	maxAppendedLSN  uint64
-	poisoned        atomic.Bool
-	poisonErr       error
+	frontierMu        sync.Mutex
+	frontierCond      *sync.Cond
+	durableFrontier   uint64
+	syncedDurableLSN  uint64 // Highest durable-class LSN whose own lane/barrier fsync has completed.
+	sealedFrontier    uint64 // Highest contiguous LSN sealed by a synced durable barrier (or synced durable frame).
+	lsnStates         map[uint64]poolLSNEntry
+	maxAppendedLSN    uint64
+	emittedDurableLSN atomic.Uint64 // Highest LSN emitted with CommandDurabilityDurable (payload or barrier).
+	poisoned          atomic.Bool
+	poisonErr         error
 
 	barrierMu sync.Mutex
 	appendRW  sync.RWMutex // RLock for parallel payload appends; Lock briefly only while sealing a durable-prefix barrier.
@@ -274,6 +277,7 @@ func openCommandJournalPool(walDir string, opts CommandJournalPoolOptions, produ
 		lanes:                    make([]*CommandJournal, laneCount),
 		closedHandles:            closedHandles,
 		durableFrontier:          durableStart,
+		syncedDurableLSN:         durableStart,
 		sealedFrontier:           durableStart,
 		lsnStates:                make(map[uint64]poolLSNEntry, len(scan.unsyncedSuffix)),
 		maxAppendedLSN:           seedLSN,
@@ -298,6 +302,7 @@ func openCommandJournalPool(walDir string, opts CommandJournalPoolOptions, produ
 	}
 	pool.frontierCond = sync.NewCond(&pool.frontierMu)
 	pool.closeCond = sync.NewCond(&pool.closeMu)
+	pool.emittedDurableLSN.Store(durableStart)
 	pool.advanceFrontierLocked()
 
 	userOnError := opts.OnFileSyncError
@@ -540,11 +545,12 @@ func commandJournalPoolInitialScan(
 		closedHandles:              make(map[string]*retainedClosedSegment),
 	}
 	type pendingTailRepair struct {
-		segName     string
-		targetLane  int
-		segFile     *os.File
-		completeEnd int64
-		isFixed     bool
+		segName        string
+		targetLane     int
+		isTargetActive bool
+		segFile        *os.File
+		completeEnd    int64
+		isFixed        bool
 	}
 	var pendingRepairs []pendingTailRepair
 	cleanupHandles := func() {
@@ -632,7 +638,7 @@ func commandJournalPoolInitialScan(
 		}
 		deferredRepair := false
 		if completeEnd < logicalSize {
-			coveredActiveTail := allowCoveredActiveTerminalTails && isTargetActive &&
+			coveredActiveTail := allowCoveredActiveTerminalTails && isActive &&
 				(!typed || maxLSN <= opts.InitialLSN) && tailLSN != 0 && tailLSN <= opts.InitialLSN
 			if !coveredActiveTail {
 				_ = segFile.Close()
@@ -654,11 +660,12 @@ func commandJournalPoolInitialScan(
 			}
 			seenTailLSNs[tailLSN] = struct{}{}
 			pendingRepairs = append(pendingRepairs, pendingTailRepair{
-				segName:     seg.name,
-				targetLane:  targetLane,
-				segFile:     segFile,
-				completeEnd: completeEnd,
-				isFixed:     isFixed,
+				segName:        seg.name,
+				targetLane:     targetLane,
+				isTargetActive: isTargetActive,
+				segFile:        segFile,
+				completeEnd:    completeEnd,
+				isFixed:        isFixed,
 			})
 			deferredRepair = true
 			logicalSize = completeEnd
@@ -715,12 +722,14 @@ func commandJournalPoolInitialScan(
 				cleanupHandles()
 				return res, fmt.Errorf("commitlog: repair covered fixed command journal tail %s: %w", rep.segName, truncErr)
 			}
-			repairedID, idErr := rootpublication.StableIdentityFromFile(rep.segFile)
-			if idErr != nil {
-				cleanupHandles()
-				return res, fmt.Errorf("commitlog: stat repaired active command segment %s: %w", rep.segName, idErr)
+			if rep.isTargetActive {
+				repairedID, idErr := rootpublication.StableIdentityFromFile(rep.segFile)
+				if idErr != nil {
+					cleanupHandles()
+					return res, fmt.Errorf("commitlog: stat repaired active command segment %s: %w", rep.segName, idErr)
+				}
+				res.activeIdentityByLane[rep.targetLane] = repairedID
 			}
-			res.activeIdentityByLane[rep.targetLane] = repairedID
 		} else {
 			// Truncate and sync the covered stream terminal tail directly on the
 			// scanned descriptor so the reopened stream writer never appends
@@ -815,6 +824,30 @@ func (p *CommandJournalPool) DurableFrontier() uint64 {
 	return v
 }
 
+// EmittedDurableLSN returns the highest LSN emitted with CommandDurabilityDurable
+// across any lane in the pool (including direct durable frames and barriers).
+func (p *CommandJournalPool) EmittedDurableLSN() uint64 {
+	if p == nil {
+		return 0
+	}
+	return p.emittedDurableLSN.Load()
+}
+
+func (p *CommandJournalPool) storeMaxEmittedDurableLSN(lsn uint64) {
+	if p == nil || lsn == 0 {
+		return
+	}
+	for {
+		cur := p.emittedDurableLSN.Load()
+		if lsn <= cur {
+			return
+		}
+		if p.emittedDurableLSN.CompareAndSwap(cur, lsn) {
+			return
+		}
+	}
+}
+
 func (p *CommandJournalPool) markPoisoned(cause error) {
 	if p == nil {
 		return
@@ -860,17 +893,35 @@ func (p *CommandJournalPool) advanceFrontierLocked() {
 		delete(p.lsnStates, next)
 		p.durableFrontier = next
 	}
+	seal := p.durableFrontier
+	if seal > p.syncedDurableLSN {
+		seal = p.syncedDurableLSN
+	}
+	if seal > p.sealedFrontier {
+		p.sealedFrontier = seal
+	}
 	p.frontierCond.Broadcast()
 }
 
 func (p *CommandJournalPool) recordLaneAppended(laneIdx int, lsn uint64) {
+	p.recordLaneAppendedWithClass(laneIdx, lsn, false)
+}
+
+func (p *CommandJournalPool) recordLaneAppendedWithClass(laneIdx int, lsn uint64, durable bool) {
 	p.frontierMu.Lock()
 	if lsn > p.maxAppendedLSN {
 		p.maxAppendedLSN = lsn
 	}
 	if lsn > p.durableFrontier {
 		if cur, exists := p.lsnStates[lsn]; !exists || cur.state != poolLSNStateSynced {
-			p.lsnStates[lsn] = poolLSNEntry{lane: laneIdx, state: poolLSNStateRelaxed}
+			p.lsnStates[lsn] = poolLSNEntry{lane: laneIdx, state: poolLSNStateRelaxed, durable: durable}
+		} else if durable && !cur.durable {
+			cur.durable = true
+			p.lsnStates[lsn] = cur
+			if lsn > p.syncedDurableLSN {
+				p.syncedDurableLSN = lsn
+			}
+			p.advanceFrontierLocked()
 		}
 	}
 	p.frontierCond.Broadcast()
@@ -878,17 +929,33 @@ func (p *CommandJournalPool) recordLaneAppended(laneIdx int, lsn uint64) {
 }
 
 func (p *CommandJournalPool) markLaneActiveLSNsSynced(laneIdx int, upToLSN uint64) uint64 {
+	return p.markLaneActiveLSNsSyncedWithClass(laneIdx, upToLSN, false)
+}
+
+func (p *CommandJournalPool) markLaneActiveLSNsSyncedWithClass(laneIdx int, upToLSN uint64, upToDurable bool) uint64 {
 	p.frontierMu.Lock()
 	for lsn, entry := range p.lsnStates {
 		if entry.lane == laneIdx && entry.segmentPath == "" && lsn <= upToLSN {
 			entry.state = poolLSNStateSynced
+			if upToDurable && lsn == upToLSN {
+				entry.durable = true
+			}
 			p.lsnStates[lsn] = entry
+			if entry.durable && lsn > p.syncedDurableLSN {
+				p.syncedDurableLSN = lsn
+			}
 		}
 	}
 	if upToLSN > p.durableFrontier {
 		if cur, exists := p.lsnStates[upToLSN]; !exists || (cur.lane == laneIdx && cur.segmentPath == "") {
-			p.lsnStates[upToLSN] = poolLSNEntry{lane: laneIdx, state: poolLSNStateSynced}
+			durable := upToDurable || (exists && cur.durable)
+			p.lsnStates[upToLSN] = poolLSNEntry{lane: laneIdx, state: poolLSNStateSynced, durable: durable}
+			if durable && upToLSN > p.syncedDurableLSN {
+				p.syncedDurableLSN = upToLSN
+			}
 		}
+	} else if upToDurable && upToLSN > p.syncedDurableLSN {
+		p.syncedDurableLSN = upToLSN
 	}
 	p.advanceFrontierLocked()
 	frontier := p.durableFrontier
@@ -1007,11 +1074,15 @@ func (p *CommandJournalPool) AppendCommandOnLane(
 					if lsn > p.durableFrontier {
 						p.durableFrontier = lsn
 					}
+					if lsn > p.syncedDurableLSN {
+						p.syncedDurableLSN = lsn
+					}
 					if lsn > p.sealedFrontier {
 						p.sealedFrontier = lsn
 					}
 					p.frontierCond.Broadcast()
 					p.frontierMu.Unlock()
+					p.storeMaxEmittedDurableLSN(lsn)
 					if pErr := p.poisonedError(); pErr != nil {
 						return lsn, fixedFlushDeferred, true, 0, pErr
 					}
@@ -1024,6 +1095,57 @@ func (p *CommandJournalPool) AppendCommandOnLane(
 					if syncErr := p.ensureContiguousDurableFrontier(needSyncTarget); syncErr != nil {
 						return 0, false, syncErr
 					}
+				}
+			}
+		} else if writeEnv.DurabilityClass == CommandDurabilityDurable {
+			// Uncontended captured-durable fast path: when all prior LSNs across
+			// all lanes are already durably synced on disk and no other lane is
+			// concurrently appending, emit this payload directly with
+			// CommandDurabilityDurable (unsynced) so the caller's single-lane
+			// CapturedSync.Sync() certifies it in one fdatasync without needing
+			// an extra CommandKindDurablePrefixBarrier round.
+			if p.appendRW.TryLock() {
+				lsn, fixedFlushDeferred, handled, err := func() (uint64, bool, bool, error) {
+					defer p.appendRW.Unlock()
+					if err := p.poisonedError(); err != nil {
+						return 0, false, true, err
+					}
+					p.frontierMu.Lock()
+					maxAppended := p.maxAppendedLSN
+					allSynced := p.durableFrontier == maxAppended && len(p.lsnStates) == 0
+					p.frontierMu.Unlock()
+					if !allSynced {
+						return 0, false, false, nil
+					}
+					if writeEnv.Kind == CommandKindRawKVBatch && writeEnv.Payload == nil {
+						payload, encErr := EncodeRawKVBatchPayload(nil)
+						if encErr != nil {
+							return 0, false, true, encErr
+						}
+						writeEnv.Payload = payload
+					}
+					lsn, fixedFlushDeferred, err := p.lanes[laneIdx].AppendCommandObservedWithOptionsAndFlush(writeEnv, opts, false, beforeAppend, afterAppend)
+					if err != nil {
+						if lsn != 0 || errors.Is(err, ErrCommandWALNonTailRollback) {
+							p.markPoisoned(err)
+						}
+						return lsn, fixedFlushDeferred, true, err
+					}
+					p.recordLaneAppendedWithClass(laneIdx, lsn, true)
+					p.storeMaxEmittedDurableLSN(lsn)
+					if pErr := p.poisonedError(); pErr != nil {
+						return lsn, fixedFlushDeferred, true, pErr
+					}
+					return lsn, fixedFlushDeferred, true, nil
+				}()
+				if handled {
+					if err == nil && !opts.DeferFixedFlush {
+						if flushErr := p.lanes[laneIdx].FlushObserved(false); flushErr != nil {
+							p.markPoisoned(flushErr)
+							return lsn, fixedFlushDeferred, p.poisonedError()
+						}
+					}
+					return lsn, fixedFlushDeferred, err
 				}
 			}
 		}
@@ -1089,7 +1211,11 @@ func (p *CommandJournalPool) AppendCommandOnLane(
 			return lsn, fixedFlushDeferred, 0, err
 		}
 		if !syncWrite {
-			p.recordLaneAppended(laneIdx, lsn)
+			durableClass := !multiLane && writeEnv.DurabilityClass == CommandDurabilityDurable
+			p.recordLaneAppendedWithClass(laneIdx, lsn, durableClass)
+			if durableClass {
+				p.storeMaxEmittedDurableLSN(lsn)
+			}
 			return lsn, fixedFlushDeferred, 0, nil
 		}
 		p.frontierMu.Lock()
@@ -1097,7 +1223,11 @@ func (p *CommandJournalPool) AppendCommandOnLane(
 			p.maxAppendedLSN = lsn
 		}
 		p.frontierMu.Unlock()
-		frontier := p.markLaneActiveLSNsSynced(laneIdx, lsn)
+		durableSync := !multiLane && writeEnv.DurabilityClass == CommandDurabilityDurable
+		if durableSync {
+			p.storeMaxEmittedDurableLSN(lsn)
+		}
+		frontier := p.markLaneActiveLSNsSyncedWithClass(laneIdx, lsn, durableSync)
 		return lsn, fixedFlushDeferred, frontier, nil
 	}()
 	if err != nil {
@@ -1187,14 +1317,18 @@ func (p *CommandJournalPool) appendExplicitDurableBarrier(
 				if lsn > p.durableFrontier {
 					p.durableFrontier = lsn
 				}
+				if lsn > p.syncedDurableLSN {
+					p.syncedDurableLSN = lsn
+				}
 				if lsn > p.sealedFrontier {
 					p.sealedFrontier = lsn
 				}
 			} else {
-				p.lsnStates[lsn] = poolLSNEntry{lane: 0, state: poolLSNStateRelaxed}
+				p.lsnStates[lsn] = poolLSNEntry{lane: 0, state: poolLSNStateRelaxed, durable: true}
 			}
 			p.frontierCond.Broadcast()
 			p.frontierMu.Unlock()
+			p.storeMaxEmittedDurableLSN(lsn)
 			if pErr := p.poisonedError(); pErr != nil {
 				return lsn, fixedFlushDeferred, false, 0, pErr
 			}
@@ -1215,10 +1349,35 @@ func (p *CommandJournalPool) appendExplicitDurableBarrier(
 // whose targetLSN is already covered by sealedFrontier share the barrier with
 // zero extra fsyncs.
 func (p *CommandJournalPool) sealContiguousDurableBarrier(targetLSN uint64) error {
+	_, err := p.SealContiguousDurableBarrierWithHook(targetLSN, nil)
+	return err
+}
+
+// CaptureContiguousDurableBarrier quiesces multi-lane appends, syncs all
+// unsynced predecessor lanes, invokes beforeBarrier(preBarrierTarget) with the
+// full pre-barrier appended frontier (barrierLSN-1) so every LSN certified by
+// the durable V2 barrier has its external dependencies synced before the
+// barrier frame is appended, appends a coalesced
+// CommandKindDurablePrefixBarrier frame on lane 0, and pins lane 0's active
+// segment via CaptureSync — releasing appendRW and barrierMu before any
+// fdatasync of the barrier frame.
+//
+// Callers that hold a higher-level publication lock (e.g.
+// db.commandWALRawPublishMu) should hold it only across
+// CaptureContiguousDurableBarrier and release it before invoking
+// capSync.Sync() and CompleteContiguousDurableBarrier.
+//
+// If a barrier LSN was assigned before an append or post-append capture error,
+// CaptureContiguousDurableBarrier always returns that non-zero barrierLSN
+// alongside the error so callers never lose pending-LSN bookkeeping.
+func (p *CommandJournalPool) CaptureContiguousDurableBarrier(
+	targetLSN uint64,
+	beforeBarrier func(depTarget uint64) error,
+) (uint64, *CapturedSync, error) {
 	p.frontierMu.Lock()
 	if p.sealedFrontier >= targetLSN {
 		p.frontierMu.Unlock()
-		return p.poisonedError()
+		return 0, nil, p.poisonedError()
 	}
 	p.frontierMu.Unlock()
 
@@ -1226,12 +1385,12 @@ func (p *CommandJournalPool) sealContiguousDurableBarrier(targetLSN uint64) erro
 	defer p.barrierMu.Unlock()
 
 	if err := p.poisonedError(); err != nil {
-		return err
+		return 0, nil, err
 	}
 	p.frontierMu.Lock()
 	if p.sealedFrontier >= targetLSN {
 		p.frontierMu.Unlock()
-		return nil
+		return 0, nil, nil
 	}
 	p.frontierMu.Unlock()
 
@@ -1239,23 +1398,37 @@ func (p *CommandJournalPool) sealContiguousDurableBarrier(targetLSN uint64) erro
 	// unsynced relaxed LSN across all lanes BEFORE reserving or writing the
 	// durable barrier frame, guaranteeing 100% of predecessors (< barrierLSN)
 	// are already durably on disk before the barrier bytes can reach disk.
+	// Release appendRW as soon as the barrier frame is appended and its file
+	// handle is pinned via CaptureSync so lane 0's fdatasync runs concurrently
+	// with subsequent higher-LSN appends on sibling lanes.
 	p.appendRW.Lock()
 	defer p.appendRW.Unlock()
 
 	if err := p.poisonedError(); err != nil {
-		return err
+		return 0, nil, err
 	}
 	p.frontierMu.Lock()
 	if p.sealedFrontier >= targetLSN {
 		p.frontierMu.Unlock()
-		return nil
+		return 0, nil, nil
 	}
 	preBarrierTarget := p.maxAppendedLSN
 	p.frontierMu.Unlock()
 
 	if preBarrierTarget > p.DurableFrontier() {
 		if err := p.ensureContiguousDurableFrontier(preBarrierTarget); err != nil {
-			return err
+			return 0, nil, err
+		}
+		p.frontierMu.Lock()
+		if p.sealedFrontier >= targetLSN {
+			p.frontierMu.Unlock()
+			return 0, nil, nil
+		}
+		p.frontierMu.Unlock()
+	}
+	if beforeBarrier != nil && preBarrierTarget > 0 {
+		if err := beforeBarrier(preBarrierTarget); err != nil {
+			return 0, nil, err
 		}
 	}
 
@@ -1266,36 +1439,105 @@ func (p *CommandJournalPool) sealContiguousDurableBarrier(targetLSN uint64) erro
 		Scope:           CommandScopeSystem,
 		PayloadFormat:   PayloadFormatDurablePrefixBarrierV1,
 	}
+	var capturedRotations []*CommandJournalStableRotation
 	barrierLSN, _, err := p.lanes[0].AppendCommandObservedWithOptionsAndFlush(
 		barrierEnv,
 		CommandAppendOptions{ImmutableHooks: true, TrustedPayload: true},
-		true,
+		false,
 		nil,
-		defaultReleaseStableRotations,
+		func(_ uint64, rotations []*CommandJournalStableRotation) error {
+			if len(rotations) > 0 {
+				capturedRotations = append(capturedRotations, rotations...)
+			}
+			return nil
+		},
 	)
 	if err != nil {
-		p.markPoisoned(err)
+		defaultReleaseStableRotations(0, capturedRotations)
+		if barrierLSN != 0 || errors.Is(err, ErrCommandWALNonTailRollback) {
+			p.markPoisoned(err)
+			return barrierLSN, nil, p.poisonedError()
+		}
+		return barrierLSN, nil, err
+	}
+	var rotTokens []*rootpublication.StableResourceToken
+	if len(capturedRotations) > 0 {
+		rotTokens = make([]*rootpublication.StableResourceToken, 0, len(capturedRotations))
+		for _, r := range capturedRotations {
+			if r != nil && r.Closed != nil {
+				rotTokens = append(rotTokens, r.Closed)
+			}
+		}
+	}
+	capSync, capErr := p.lanes[0].CaptureSync(rotTokens)
+	defaultReleaseStableRotations(0, capturedRotations)
+	if capErr != nil {
+		p.markPoisoned(capErr)
+		return barrierLSN, nil, p.poisonedError()
+	}
+	p.recordLaneAppendedWithClass(0, barrierLSN, true)
+	p.storeMaxEmittedDurableLSN(barrierLSN)
+	return barrierLSN, capSync, nil
+}
+
+// CompleteContiguousDurableBarrier finalizes a barrier captured by
+// CaptureContiguousDurableBarrier after capSync.Sync() completes.
+func (p *CommandJournalPool) CompleteContiguousDurableBarrier(barrierLSN uint64, syncErr error) error {
+	if syncErr != nil {
+		p.markPoisoned(syncErr)
 		return p.poisonedError()
 	}
-	p.frontierMu.Lock()
-	if barrierLSN > p.maxAppendedLSN {
-		p.maxAppendedLSN = barrierLSN
-	}
-	p.frontierMu.Unlock()
-	p.markLaneActiveLSNsSynced(0, barrierLSN)
-	p.frontierMu.Lock()
-	if barrierLSN > p.sealedFrontier {
-		p.sealedFrontier = barrierLSN
-	}
-	p.frontierMu.Unlock()
+	p.markLaneActiveLSNsSyncedWithClass(0, barrierLSN, true)
 	if p.onDurableBarrierAppended != nil {
 		p.onDurableBarrierAppended(barrierLSN)
 	}
 	return p.poisonedError()
 }
 
+// SealContiguousDurableBarrierWithHook seals the contiguous durable frontier
+// through at least targetLSN with a coalesced CommandKindDurablePrefixBarrier
+// frame on lane 0. If beforeBarrier is non-nil, it is invoked with the full
+// pre-barrier appended frontier (barrierLSN-1) after all predecessor lanes are
+// synced on disk and before the barrier frame is appended. The physical fsync
+// of the barrier frame on lane 0 executes after releasing appendRW so
+// concurrent higher-LSN appends on other lanes are never blocked behind lane
+// 0's fdatasync.
+func (p *CommandJournalPool) SealContiguousDurableBarrierWithHook(targetLSN uint64, beforeBarrier func(depTarget uint64) error) (uint64, error) {
+	barrierLSN, capSync, err := p.CaptureContiguousDurableBarrier(targetLSN, beforeBarrier)
+	if err != nil || capSync == nil {
+		return barrierLSN, err
+	}
+	defer capSync.Release()
+	syncErr := capSync.Sync()
+	return barrierLSN, p.CompleteContiguousDurableBarrier(barrierLSN, syncErr)
+}
+
+// SyncDirtyLanesThroughCurrent syncs any currently unsynced relaxed LSNs (and
+// recovered closed segments) up to the pool's current appended frontier without
+// holding appendRW or emitting a durable barrier. Callers that will acquire a
+// higher-level publication lock around CaptureContiguousDurableBarrier can call
+// this beforehand so ensureContiguousDurableFrontier finds zero dirty lanes in
+// the common case and avoids fdatasync while holding the publication lock.
+func (p *CommandJournalPool) SyncDirtyLanesThroughCurrent() error {
+	if p == nil {
+		return errors.New("commitlog: command journal pool is closed")
+	}
+	if err := p.poisonedError(); err != nil {
+		return err
+	}
+	p.frontierMu.Lock()
+	target := p.maxAppendedLSN
+	durable := p.durableFrontier
+	p.frontierMu.Unlock()
+	if target == 0 || durable >= target {
+		return p.poisonedError()
+	}
+	return p.ensureContiguousDurableFrontier(target)
+}
+
 // ensureContiguousDurableFrontier advances durableFrontier to at least targetLSN
-// without ever depending on LSNs > targetLSN.
+// without ever depending on LSNs > targetLSN. Dirty lanes with relaxed LSNs <=
+// targetLSN are synced in parallel.
 func (p *CommandJournalPool) ensureContiguousDurableFrontier(targetLSN uint64) error {
 	for {
 		p.frontierMu.Lock()
@@ -1311,42 +1553,119 @@ func (p *CommandJournalPool) ensureContiguousDurableFrontier(targetLSN uint64) e
 			p.frontierMu.Unlock()
 			return nil
 		}
-		next := p.durableFrontier + 1
-		entry, known := p.lsnStates[next]
-		if known && entry.state == poolLSNStateRelaxed {
-			if entry.segmentPath != "" {
-				closedPath := entry.segmentPath
-				handle := p.closedHandles[closedPath]
-				p.frontierMu.Unlock()
-				if handle == nil {
-					err := fmt.Errorf("commitlog: missing retained handle for recovered segment %s", filepath.Base(closedPath))
-					p.markPoisoned(err)
-					return p.poisonedError()
-				}
-				if err := handle.syncAndClose(); err != nil {
-					p.markPoisoned(err)
-					return p.poisonedError()
-				}
-				p.markClosedSegmentSynced(closedPath)
+		var closedPaths []string
+		var seenClosed map[string]struct{}
+		dirtyLaneMax := make([]uint64, len(p.lanes))
+		dirtyLaneCount := 0
+		onlyDirtyLane := -1
+		for lsn, entry := range p.lsnStates {
+			if entry.state != poolLSNStateRelaxed || lsn > targetLSN {
 				continue
 			}
-			laneToFlush := entry.lane
-			snapLSN := next
-			for lsn, e := range p.lsnStates {
-				if e.lane == laneToFlush && e.segmentPath == "" && lsn > snapLSN {
-					snapLSN = lsn
+			if entry.segmentPath != "" {
+				if seenClosed == nil {
+					seenClosed = make(map[string]struct{})
+				}
+				if _, ok := seenClosed[entry.segmentPath]; !ok {
+					seenClosed[entry.segmentPath] = struct{}{}
+					closedPaths = append(closedPaths, entry.segmentPath)
+				}
+				continue
+			}
+			if entry.lane >= 0 && entry.lane < len(dirtyLaneMax) {
+				if dirtyLaneMax[entry.lane] == 0 {
+					dirtyLaneCount++
+					onlyDirtyLane = entry.lane
+				}
+				if lsn > dirtyLaneMax[entry.lane] {
+					dirtyLaneMax[entry.lane] = lsn
 				}
 			}
+		}
+		if len(closedPaths) == 0 && dirtyLaneCount == 0 {
+			p.frontierCond.Wait()
 			p.frontierMu.Unlock()
-			if err := p.lanes[laneToFlush].FlushObserved(true); err != nil {
+			continue
+		}
+		// Extend each dirty lane's high-water mark to include any higher relaxed
+		// LSNs already recorded on that same lane so a single fdatasync covers them.
+		if dirtyLaneCount > 0 {
+			for lsn, entry := range p.lsnStates {
+				if entry.segmentPath == "" && entry.lane >= 0 && entry.lane < len(dirtyLaneMax) && dirtyLaneMax[entry.lane] > 0 && lsn > dirtyLaneMax[entry.lane] {
+					dirtyLaneMax[entry.lane] = lsn
+				}
+			}
+		}
+		handles := make([]*retainedClosedSegment, len(closedPaths))
+		for i, cp := range closedPaths {
+			handles[i] = p.closedHandles[cp]
+		}
+		p.frontierMu.Unlock()
+
+		for i, cp := range closedPaths {
+			handle := handles[i]
+			if handle == nil {
+				err := fmt.Errorf("commitlog: missing retained handle for recovered segment %s", filepath.Base(cp))
 				p.markPoisoned(err)
 				return p.poisonedError()
 			}
-			p.markLaneActiveLSNsSynced(laneToFlush, snapLSN)
-			continue
+			if err := handle.syncAndClose(); err != nil {
+				p.markPoisoned(err)
+				return p.poisonedError()
+			}
+			p.markClosedSegmentSynced(cp)
 		}
-		p.frontierCond.Wait()
-		p.frontierMu.Unlock()
+
+		if dirtyLaneCount == 1 {
+			if err := p.lanes[onlyDirtyLane].FlushObserved(true); err != nil {
+				p.markPoisoned(err)
+				return p.poisonedError()
+			}
+			p.markLaneActiveLSNsSynced(onlyDirtyLane, dirtyLaneMax[onlyDirtyLane])
+		} else if dirtyLaneCount > 1 {
+			errs := make([]error, len(p.lanes))
+			panics := make([]any, len(p.lanes))
+			var wg sync.WaitGroup
+			for laneIdx, maxLSN := range dirtyLaneMax {
+				if maxLSN == 0 {
+					continue
+				}
+				wg.Add(1)
+				go func(idx int, j *CommandJournal) {
+					defer wg.Done()
+					defer func() {
+						if r := recover(); r != nil {
+							panics[idx] = r
+						}
+					}()
+					if err := j.FlushObserved(true); err != nil {
+						errs[idx] = err
+					}
+				}(laneIdx, p.lanes[laneIdx])
+			}
+			wg.Wait()
+			for _, r := range panics {
+				if r != nil {
+					panic(r)
+				}
+			}
+			if joined := errors.Join(errs...); joined != nil {
+				p.markPoisoned(joined)
+				return p.poisonedError()
+			}
+			p.frontierMu.Lock()
+			for lsn, entry := range p.lsnStates {
+				if entry.segmentPath == "" && entry.lane >= 0 && entry.lane < len(dirtyLaneMax) && dirtyLaneMax[entry.lane] > 0 && lsn <= dirtyLaneMax[entry.lane] {
+					entry.state = poolLSNStateSynced
+					p.lsnStates[lsn] = entry
+					if entry.durable && lsn > p.syncedDurableLSN {
+						p.syncedDurableLSN = lsn
+					}
+				}
+			}
+			p.advanceFrontierLocked()
+			p.frontierMu.Unlock()
+		}
 	}
 }
 
@@ -1361,9 +1680,14 @@ func (p *CommandJournalPool) FlushObserved(syncWrite bool) error {
 	}
 	p.frontierMu.Lock()
 	snapByLane := make([]uint64, len(p.lanes))
+	dirtyCount := 0
+	onlyDirtyLane := -1
 	closedPaths := make([]string, 0)
 	seenClosed := make(map[string]struct{})
 	for lsn, entry := range p.lsnStates {
+		if entry.state != poolLSNStateRelaxed {
+			continue
+		}
 		if entry.segmentPath != "" {
 			if _, ok := seenClosed[entry.segmentPath]; !ok {
 				seenClosed[entry.segmentPath] = struct{}{}
@@ -1371,8 +1695,14 @@ func (p *CommandJournalPool) FlushObserved(syncWrite bool) error {
 			}
 			continue
 		}
-		if entry.lane >= 0 && entry.lane < len(p.lanes) && lsn > snapByLane[entry.lane] {
-			snapByLane[entry.lane] = lsn
+		if entry.lane >= 0 && entry.lane < len(p.lanes) {
+			if snapByLane[entry.lane] == 0 {
+				dirtyCount++
+				onlyDirtyLane = entry.lane
+			}
+			if lsn > snapByLane[entry.lane] {
+				snapByLane[entry.lane] = lsn
+			}
 		}
 	}
 	p.frontierMu.Unlock()
@@ -1416,11 +1746,26 @@ func (p *CommandJournalPool) FlushObserved(syncWrite bool) error {
 		return p.poisonedError()
 	}
 
+	if dirtyCount == 0 {
+		return p.poisonedError()
+	}
+	if dirtyCount == 1 {
+		if err := p.lanes[onlyDirtyLane].FlushObserved(true); err != nil {
+			p.markPoisoned(err)
+			return p.poisonedError()
+		}
+		p.markLaneActiveLSNsSynced(onlyDirtyLane, snapByLane[onlyDirtyLane])
+		return p.poisonedError()
+	}
+
 	errs := make([]error, len(p.lanes))
 	panics := make([]any, len(p.lanes))
 	var wg sync.WaitGroup
-	wg.Add(len(p.lanes))
 	for i, lane := range p.lanes {
+		if snapByLane[i] == 0 {
+			continue
+		}
+		wg.Add(1)
 		go func(idx int, j *CommandJournal) {
 			defer wg.Done()
 			defer func() {
@@ -1443,17 +1788,18 @@ func (p *CommandJournalPool) FlushObserved(syncWrite bool) error {
 		p.markPoisoned(joined)
 		return p.poisonedError()
 	}
-	if syncWrite {
-		p.frontierMu.Lock()
-		for lsn, entry := range p.lsnStates {
-			if entry.segmentPath == "" && entry.lane >= 0 && entry.lane < len(snapByLane) && lsn <= snapByLane[entry.lane] {
-				entry.state = poolLSNStateSynced
-				p.lsnStates[lsn] = entry
+	p.frontierMu.Lock()
+	for lsn, entry := range p.lsnStates {
+		if entry.segmentPath == "" && entry.lane >= 0 && entry.lane < len(snapByLane) && snapByLane[entry.lane] > 0 && lsn <= snapByLane[entry.lane] {
+			entry.state = poolLSNStateSynced
+			p.lsnStates[lsn] = entry
+			if entry.durable && lsn > p.syncedDurableLSN {
+				p.syncedDurableLSN = lsn
 			}
 		}
-		p.advanceFrontierLocked()
-		p.frontierMu.Unlock()
 	}
+	p.advanceFrontierLocked()
+	p.frontierMu.Unlock()
 	return p.poisonedError()
 }
 
@@ -1575,8 +1921,11 @@ func (p *CommandJournalPool) RotateActiveSegments(_ bool) error {
 }
 
 // CaptureSyncs flushes and pins the exact active segment descriptor on every
-// lane in the pool, returning the captured sync handles and the highest
-// appended LSN across all lanes. Callers must Release every returned handle.
+// dirty lane in the pool (skipping clean lanes when LaneCount() > 1 so callers
+// never issue redundant fdatasync syscalls on unwritten lanes), returning the
+// lane-indexed captured sync handles and the exact global appended frontier
+// sampled atomically with the dirty-lane set. Callers must Release every
+// non-nil returned handle.
 func (p *CommandJournalPool) CaptureSyncs() ([]*CapturedSync, uint64, error) {
 	if p == nil {
 		return nil, 0, errors.New("commitlog: command journal pool is closed")
@@ -1584,7 +1933,7 @@ func (p *CommandJournalPool) CaptureSyncs() ([]*CapturedSync, uint64, error) {
 	if err := p.poisonedError(); err != nil {
 		return nil, 0, err
 	}
-	captures := make([]*CapturedSync, 0, len(p.lanes))
+	captures := make([]*CapturedSync, len(p.lanes))
 	committed := false
 	defer func() {
 		if !committed {
@@ -1595,23 +1944,60 @@ func (p *CommandJournalPool) CaptureSyncs() ([]*CapturedSync, uint64, error) {
 			}
 		}
 	}()
-	var maxLSN uint64
-	for _, lane := range p.lanes {
+	if len(p.lanes) == 1 {
+		p.appendRW.Lock()
+		defer p.appendRW.Unlock()
+		if err := p.poisonedError(); err != nil {
+			return nil, 0, err
+		}
+		capSync, err := p.lanes[0].CaptureSync(nil)
+		if err != nil {
+			p.markPoisoned(err)
+			return nil, 0, p.poisonedError()
+		}
+		captures[0] = capSync
+		frontier := capSync.LSN
+		p.frontierMu.Lock()
+		if p.maxAppendedLSN > frontier {
+			frontier = p.maxAppendedLSN
+		}
+		p.frontierMu.Unlock()
+		committed = true
+		return captures, frontier, nil
+	}
+
+	// Hold appendRW.Lock() across the dirty-lane snapshot and CaptureSync pins
+	// so the dirty-lane set, pinned active descriptors, and returned frontier
+	// correspond to the exact same append cut (never allowing a concurrent
+	// append on a clean lane to advance the returned frontier without its
+	// handle being captured).
+	p.appendRW.Lock()
+	defer p.appendRW.Unlock()
+	if err := p.poisonedError(); err != nil {
+		return nil, 0, err
+	}
+	dirty := make([]bool, len(p.lanes))
+	p.frontierMu.Lock()
+	frontier := p.maxAppendedLSN
+	for lsn, entry := range p.lsnStates {
+		if lsn <= frontier && entry.state == poolLSNStateRelaxed && entry.segmentPath == "" && entry.lane >= 0 && entry.lane < len(dirty) {
+			dirty[entry.lane] = true
+		}
+	}
+	p.frontierMu.Unlock()
+	for i, lane := range p.lanes {
+		if !dirty[i] {
+			continue
+		}
 		capSync, err := lane.CaptureSync(nil)
 		if err != nil {
 			p.markPoisoned(err)
 			return nil, 0, p.poisonedError()
 		}
-		if capSync.LSN > maxLSN {
-			maxLSN = capSync.LSN
-		}
-		captures = append(captures, capSync)
-	}
-	if app := p.AppendedLSN(); app > maxLSN {
-		maxLSN = app
+		captures[i] = capSync
 	}
 	committed = true
-	return captures, maxLSN, nil
+	return captures, frontier, nil
 }
 
 // MarkCapturedPrefixSynced advances the pool's per-lane synced state after
@@ -1629,13 +2015,13 @@ func (p *CommandJournalPool) MarkCapturedPrefixSynced(captures []*CapturedSync, 
 			if entry.segmentPath == "" && entry.lane == laneIdx && lsn <= cs.LSN {
 				entry.state = poolLSNStateSynced
 				p.lsnStates[lsn] = entry
+				if entry.durable && lsn > p.syncedDurableLSN {
+					p.syncedDurableLSN = lsn
+				}
 			}
 		}
 	}
 	p.advanceFrontierLocked()
-	if frontier > p.sealedFrontier && p.durableFrontier >= frontier {
-		p.sealedFrontier = frontier
-	}
 	p.frontierMu.Unlock()
 }
 
@@ -1893,11 +2279,15 @@ func (p *CommandJournalPool) AppendRawKVPointCommandV2ObservedAndFlush(
 					if lsn > p.durableFrontier {
 						p.durableFrontier = lsn
 					}
+					if lsn > p.syncedDurableLSN {
+						p.syncedDurableLSN = lsn
+					}
 					if lsn > p.sealedFrontier {
 						p.sealedFrontier = lsn
 					}
 					p.frontierCond.Broadcast()
 					p.frontierMu.Unlock()
+					p.storeMaxEmittedDurableLSN(lsn)
 					if pErr := p.poisonedError(); pErr != nil {
 						return lsn, true, true, 0, pErr
 					}
@@ -1910,6 +2300,45 @@ func (p *CommandJournalPool) AppendRawKVPointCommandV2ObservedAndFlush(
 					if syncErr := p.ensureContiguousDurableFrontier(needSyncTarget); syncErr != nil {
 						return 0, false, syncErr
 					}
+				}
+			}
+		} else if class == CommandDurabilityDurable {
+			// Uncontended captured-durable fast path for point commands: when
+			// all prior LSNs are already durably on disk and no sibling lane is
+			// appending, emit CommandDurabilityDurable directly so the caller's
+			// CapturedSync.Sync() certifies it in a single fdatasync.
+			if p.appendRW.TryLock() {
+				lsn, flushAttempted, handled, err := func() (uint64, bool, bool, error) {
+					defer p.appendRW.Unlock()
+					if err := p.poisonedError(); err != nil {
+						return 0, false, true, err
+					}
+					p.frontierMu.Lock()
+					maxAppended := p.maxAppendedLSN
+					allSynced := p.durableFrontier == maxAppended && len(p.lsnStates) == 0
+					p.frontierMu.Unlock()
+					if !allSynced {
+						return 0, false, false, nil
+					}
+					lsn, flushAttempted, err := p.lanes[laneIdx].AppendRawKVPointCommandV2ObservedAndFlush(
+						CommandDurabilityDurable, baseAppliedLSN, op, key, value, revision,
+						flush, false, beforeAppend, afterAppend,
+					)
+					if err != nil {
+						if lsn != 0 || errors.Is(err, ErrCommandWALNonTailRollback) {
+							p.markPoisoned(err)
+						}
+						return lsn, flushAttempted, true, err
+					}
+					p.recordLaneAppendedWithClass(laneIdx, lsn, true)
+					p.storeMaxEmittedDurableLSN(lsn)
+					if pErr := p.poisonedError(); pErr != nil {
+						return lsn, flushAttempted, true, pErr
+					}
+					return lsn, flushAttempted, true, nil
+				}()
+				if handled {
+					return lsn, flushAttempted, err
 				}
 			}
 		}
@@ -1955,7 +2384,11 @@ func (p *CommandJournalPool) AppendRawKVPointCommandV2ObservedAndFlush(
 			return lsn, flushAttempted, 0, err
 		}
 		if !syncWrite {
-			p.recordLaneAppended(laneIdx, lsn)
+			durableClass := !multiLane && effectiveClass == CommandDurabilityDurable
+			p.recordLaneAppendedWithClass(laneIdx, lsn, durableClass)
+			if durableClass {
+				p.storeMaxEmittedDurableLSN(lsn)
+			}
 			return lsn, flushAttempted, 0, nil
 		}
 		p.frontierMu.Lock()
@@ -1963,7 +2396,11 @@ func (p *CommandJournalPool) AppendRawKVPointCommandV2ObservedAndFlush(
 			p.maxAppendedLSN = lsn
 		}
 		p.frontierMu.Unlock()
-		frontier := p.markLaneActiveLSNsSynced(laneIdx, lsn)
+		durableSync := !multiLane && effectiveClass == CommandDurabilityDurable
+		if durableSync {
+			p.storeMaxEmittedDurableLSN(lsn)
+		}
+		frontier := p.markLaneActiveLSNsSyncedWithClass(laneIdx, lsn, durableSync)
 		return lsn, flushAttempted, frontier, nil
 	}()
 	if err != nil {

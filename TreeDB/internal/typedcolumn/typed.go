@@ -245,6 +245,20 @@ func (r *GranuleReader) DecodeNullableInt64Into(dst []int64, nulls []bool, defau
 		PayloadRef:  PayloadRef{Kind: PayloadRefInline, Length: len(header.encodedValues)},
 		Payload:     header.encodedValues,
 	}
+	if nullCount == 0 && defaultCount == 0 {
+		out, err := decodeInt64Payload(dst[:0], header.encodedValues, storedGranule)
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		if len(out) != g.Rows {
+			return nil, nil, nil, errors.New("typedcolumn: nullable int64 stored values length mismatch")
+		}
+		nullOut := ensureBoolLen(nulls, g.Rows)
+		defaultOut := ensureBoolLen(defaults, g.Rows)
+		clear(nullOut)
+		clear(defaultOut)
+		return out, nullOut, defaultOut, nil
+	}
 	stored, err := decodeInt64Payload(r.stored64[:0], header.encodedValues, storedGranule)
 	if err != nil {
 		return nil, nil, nil, err
@@ -254,23 +268,112 @@ func (r *GranuleReader) DecodeNullableInt64Into(dst []int64, nulls []bool, defau
 	out := ensureInt64Len(dst, g.Rows)
 	nullOut := ensureBoolLen(nulls, g.Rows)
 	defaultOut := ensureBoolLen(defaults, g.Rows)
+	if nullCount == g.Rows {
+		if len(stored) != 0 {
+			return nil, nil, nil, errors.New("typedcolumn: nullable int64 stored values overflow")
+		}
+		clear(out)
+		for i := range nullOut {
+			nullOut[i] = true
+		}
+		clear(defaultOut)
+		return out, nullOut, defaultOut, nil
+	}
+	if defaultCount == g.Rows {
+		if len(stored) != 0 {
+			return nil, nil, nil, errors.New("typedcolumn: nullable int64 stored values overflow")
+		}
+		defVal := header.defaultValue
+		for i := range out {
+			out[i] = defVal
+			defaultOut[i] = true
+		}
+		clear(nullOut)
+		return out, nullOut, defaultOut, nil
+	}
 	storedIndex := 0
-	for i := 0; i < g.Rows; i++ {
-		isNull := bitmapBit(header.nullMask, i)
-		isDefault := bitmapBit(header.defaultMask, i)
-		nullOut[i] = isNull
-		defaultOut[i] = isDefault
-		switch {
-		case isNull:
-			out[i] = 0
-		case isDefault:
-			out[i] = header.defaultValue
-		default:
-			if storedIndex >= len(stored) {
+	fullBytes := g.Rows / 8
+	defVal := header.defaultValue
+	nullMask := header.nullMask
+	defaultMask := header.defaultMask
+	for b := 0; b < fullBytes; b++ {
+		base := b * 8
+		nb := nullMask[b]
+		db := defaultMask[b]
+		if nb == 0 && db == 0 {
+			if storedIndex+8 > len(stored) {
 				return nil, nil, nil, errors.New("typedcolumn: nullable int64 stored values underflow")
 			}
-			out[i] = stored[storedIndex]
-			storedIndex++
+			copy(out[base:base+8], stored[storedIndex:storedIndex+8])
+			clear(nullOut[base : base+8])
+			clear(defaultOut[base : base+8])
+			storedIndex += 8
+			continue
+		}
+		if nb == 0xFF {
+			clear(out[base : base+8])
+			nSlice := nullOut[base : base+8]
+			nSlice[0], nSlice[1], nSlice[2], nSlice[3] = true, true, true, true
+			nSlice[4], nSlice[5], nSlice[6], nSlice[7] = true, true, true, true
+			clear(defaultOut[base : base+8])
+			continue
+		}
+		if db == 0xFF {
+			oSlice := out[base : base+8]
+			oSlice[0], oSlice[1], oSlice[2], oSlice[3] = defVal, defVal, defVal, defVal
+			oSlice[4], oSlice[5], oSlice[6], oSlice[7] = defVal, defVal, defVal, defVal
+			clear(nullOut[base : base+8])
+			dSlice := defaultOut[base : base+8]
+			dSlice[0], dSlice[1], dSlice[2], dSlice[3] = true, true, true, true
+			dSlice[4], dSlice[5], dSlice[6], dSlice[7] = true, true, true, true
+			continue
+		}
+		for bit := 0; bit < 8; bit++ {
+			idx := base + bit
+			isNull := (nb & 1) != 0
+			isDefault := (db & 1) != 0
+			nb >>= 1
+			db >>= 1
+			nullOut[idx] = isNull
+			defaultOut[idx] = isDefault
+			switch {
+			case isNull:
+				out[idx] = 0
+			case isDefault:
+				out[idx] = defVal
+			default:
+				if storedIndex >= len(stored) {
+					return nil, nil, nil, errors.New("typedcolumn: nullable int64 stored values underflow")
+				}
+				out[idx] = stored[storedIndex]
+				storedIndex++
+			}
+		}
+	}
+	if rem := g.Rows % 8; rem != 0 {
+		base := fullBytes * 8
+		nb := nullMask[fullBytes]
+		db := defaultMask[fullBytes]
+		for bit := 0; bit < rem; bit++ {
+			idx := base + bit
+			isNull := (nb & 1) != 0
+			isDefault := (db & 1) != 0
+			nb >>= 1
+			db >>= 1
+			nullOut[idx] = isNull
+			defaultOut[idx] = isDefault
+			switch {
+			case isNull:
+				out[idx] = 0
+			case isDefault:
+				out[idx] = defVal
+			default:
+				if storedIndex >= len(stored) {
+					return nil, nil, nil, errors.New("typedcolumn: nullable int64 stored values underflow")
+				}
+				out[idx] = stored[storedIndex]
+				storedIndex++
+			}
 		}
 	}
 	if storedIndex != len(stored) {
@@ -1206,7 +1309,17 @@ func nullableBitmapCounts(nullMask []byte, defaultMask []byte, rows int) (int, i
 	defaults := 0
 	overlap := -1
 	fullBytes := rows / 8
-	for i := 0; i < fullBytes; i++ {
+	i := 0
+	for ; i+8 <= fullBytes; i += 8 {
+		nw := binary.LittleEndian.Uint64(nullMask[i : i+8])
+		dw := binary.LittleEndian.Uint64(defaultMask[i : i+8])
+		nulls += bits.OnesCount64(nw)
+		defaults += bits.OnesCount64(dw)
+		if both := nw & dw; both != 0 && overlap < 0 {
+			overlap = i*8 + bits.TrailingZeros64(both)
+		}
+	}
+	for ; i < fullBytes; i++ {
 		nullByte := nullMask[i]
 		defaultByte := defaultMask[i]
 		nulls += bits.OnesCount8(nullByte)

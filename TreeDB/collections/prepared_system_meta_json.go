@@ -54,15 +54,19 @@ func preparedInsertSystemDeltaSourceLimit(collection string, rootNames []string)
 // process-wide encodeState pool can lend it a buffer whose capacity is
 // unrelated to this request's admitted metadata size.
 func encodePreparedColumnPublishedMeta(raw []byte, base, updated CollectionMeta) ([]byte, error) {
-	if len(raw) == 0 || len(raw) > preparedInsertMaxSystemMetaJSONBytes || !json.Valid(raw) ||
+	if len(raw) == 0 || len(raw) > preparedInsertMaxSystemMetaJSONBytes ||
 		base.Options.ColumnStore == nil || updated.Options.ColumnStore == nil {
 		return nil, fmt.Errorf("%w: prepared system metadata is absent, oversized, or invalid", ErrPreparedInsertResourceLimit)
 	}
-	columnStore, kind, _, err := jsonparser.Get(raw, "options", "column_store")
+	rawJSON, err := decodeCollectionMetaEnvelope(raw)
+	if err != nil || len(rawJSON) == 0 || len(rawJSON) > preparedInsertMaxSystemMetaJSONBytes || !json.Valid(rawJSON) {
+		return nil, fmt.Errorf("%w: prepared system metadata is absent, oversized, or invalid", ErrPreparedInsertResourceLimit)
+	}
+	columnStore, kind, _, err := jsonparser.Get(rawJSON, "options", "column_store")
 	if err != nil || kind != jsonparser.Object || len(columnStore) == 0 {
 		return nil, fmt.Errorf("%w: prepared system metadata has no column_store object", ErrPreparedInsertResourceLimit)
 	}
-	decoded, err := decodeCollectionMeta(raw)
+	decoded, err := decodeCollectionMeta(rawJSON)
 	if err != nil || !sameCollectionMeta(decoded, base) ||
 		!sameCollectionMetaIgnoringColumnManifestProgress(base, updated) ||
 		base.Options.ColumnStore.PhysicalMutationParts != updated.Options.ColumnStore.PhysicalMutationParts {
@@ -83,7 +87,7 @@ func encodePreparedColumnPublishedMeta(raw []byte, base, updated CollectionMeta)
 	lsn := strconv.AppendUint(make([]byte, 0, 20), cfg.RecoveryAuthoritativeAppliedCommandLSN, 10)
 	// Set may keep the old value while allocating the next one, so the caller
 	// reserves three full bounded JSON images plus these small replacements.
-	out, err := jsonparser.Set(raw, active, "options", "column_store", "active_manifest")
+	out, err := jsonparser.Set(rawJSON, active, "options", "column_store", "active_manifest")
 	if err == nil {
 		out, err = jsonparser.Set(out, recovery, "options", "column_store", "recovery_authoritative_manifest")
 	}
@@ -97,7 +101,11 @@ func encodePreparedColumnPublishedMeta(raw []byte, base, updated CollectionMeta)
 	if err != nil || !sameCollectionMeta(decoded, updated) {
 		return nil, fmt.Errorf("%w: prepared system metadata patch changed the schema", ErrPreparedInsertResourceLimit)
 	}
-	return out, nil
+	encoded, err := encodeCollectionMetaEnvelope(out)
+	if err != nil || len(encoded) > preparedInsertMaxPublishedMetaJSONBytes {
+		return nil, fmt.Errorf("%w: prepared system metadata envelope exceeds bound: %v", ErrPreparedInsertResourceLimit, err)
+	}
+	return encoded, nil
 }
 
 func preparedManifestIdentityJSON(identity ColumnManifestIdentity) ([]byte, error) {

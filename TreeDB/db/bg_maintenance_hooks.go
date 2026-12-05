@@ -93,3 +93,66 @@ func (db *DB) RunStorageMaintenanceHooks(ctx context.Context) (bool, error) {
 	}
 	return anyCompacted, nil
 }
+
+type statsProviderEntry struct {
+	id uint64
+	fn func(map[string]string)
+}
+
+// RegisterStatsProvider registers a higher-layer stats callback on the backend
+// DB so direct backenddb.DB.Stats() callers observe higher-layer telemetry
+// (such as treedb.bg_storage_compact.*). The returned function unregisters the
+// provider idempotently.
+func (db *DB) RegisterStatsProvider(fn func(map[string]string)) func() {
+	if db == nil || fn == nil {
+		return func() {}
+	}
+	db.statsProvidersMu.Lock()
+	if db.closing.Load() {
+		db.statsProvidersMu.Unlock()
+		return func() {}
+	}
+	db.nextStatsProviderID++
+	id := db.nextStatsProviderID
+	db.statsProviders = append(db.statsProviders, statsProviderEntry{
+		id: id,
+		fn: fn,
+	})
+	db.statsProvidersMu.Unlock()
+
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			db.statsProvidersMu.Lock()
+			for i := range db.statsProviders {
+				if db.statsProviders[i].id == id {
+					db.statsProviders = append(
+						db.statsProviders[:i],
+						db.statsProviders[i+1:]...,
+					)
+					break
+				}
+			}
+			db.statsProvidersMu.Unlock()
+		})
+	}
+}
+
+func (db *DB) appendRegisteredStats(out map[string]string) {
+	if db == nil || out == nil {
+		return
+	}
+	db.statsProvidersMu.Lock()
+	if len(db.statsProviders) == 0 {
+		db.statsProvidersMu.Unlock()
+		return
+	}
+	providers := append([]statsProviderEntry(nil), db.statsProviders...)
+	db.statsProvidersMu.Unlock()
+
+	for _, p := range providers {
+		if p.fn != nil {
+			p.fn(out)
+		}
+	}
+}

@@ -380,6 +380,9 @@ type DB struct {
 	storageMaintenanceHooksMu    sync.Mutex
 	storageMaintenanceHooks      []storageMaintenanceHookEntry
 	nextStorageMaintenanceHookID uint64
+	statsProvidersMu             sync.Mutex
+	statsProviders               []statsProviderEntry
+	nextStatsProviderID          uint64
 	// closeHooksClosed is set when close hook draining begins. Close hooks run
 	// while writes are still available, so registrations after that point would
 	// otherwise be silently lost.

@@ -1971,8 +1971,8 @@ func newCollectionManager(database *backenddb.DB, opts collectionManagerOptions)
 		manager.commandWALCoordinator = collectionCommandWALCoordinatorForDB(database)
 		if opts.registerBackendHooks {
 			manager.commandWALRawUnregister = database.RegisterCommandWALRawPublishBarrier(manager.flushPendingCommandWALBeforeRawPublish)
-			manager.closeUnregister = database.RegisterCloseHookBefore(manager.closeForBackend)
 			manager.storageMaintainUnregister = database.RegisterStorageMaintenanceHook("collections", manager.maintainStorageIfNeeded)
+			manager.closeUnregister = database.RegisterCloseHookBefore(manager.closeForBackend)
 		}
 	}
 	return manager
@@ -28358,7 +28358,7 @@ func encodeCollectionMeta(meta CollectionMeta) ([]byte, error) {
 // encodeNormalizedCollectionMeta requires meta to already be normalized by
 // normalizeCollectionMeta so disk metadata preserves canonical defaults/order.
 func encodeNormalizedCollectionMeta(meta CollectionMeta) ([]byte, error) {
-	return json.Marshal(collectionMetaDisk{
+	raw, err := json.Marshal(collectionMetaDisk{
 		Version:       collectionMetaVersion,
 		Name:          meta.Name,
 		Options:       meta.Options,
@@ -28366,9 +28366,17 @@ func encodeNormalizedCollectionMeta(meta CollectionMeta) ([]byte, error) {
 		VectorIndexes: meta.VectorIndexes,
 		TextIndexes:   meta.TextIndexes,
 	})
+	if err != nil {
+		return nil, err
+	}
+	return encodeCollectionMetaEnvelope(raw)
 }
 
 func decodeCollectionMeta(raw []byte) (CollectionMeta, error) {
+	raw, err := decodeCollectionMetaEnvelope(raw)
+	if err != nil {
+		return CollectionMeta{}, err
+	}
 	var disk collectionMetaDisk
 	if err := json.Unmarshal(raw, &disk); err != nil {
 		return CollectionMeta{}, err

@@ -850,16 +850,28 @@ func (db *DB) observeCommandWALSegmentRotated(closedBytes int64) {
 	db.commandWALClosedBytes.Add(closedBytes)
 }
 
+func (db *DB) registerCommandWALPoolBarrierLSN(barrierLSN uint64) {
+	if db == nil || barrierLSN == 0 {
+		return
+	}
+	if st := db.state.Load(); st != nil && barrierLSN <= st.AppliedCommandLSN {
+		return
+	}
+	db.commandWALPoolBarrierMu.Lock()
+	if st := db.state.Load(); st == nil || barrierLSN > st.AppliedCommandLSN {
+		if db.commandWALPoolBarrierLSNs == nil {
+			db.commandWALPoolBarrierLSNs = make(map[uint64]struct{})
+		}
+		db.commandWALPoolBarrierLSNs[barrierLSN] = struct{}{}
+	}
+	db.commandWALPoolBarrierMu.Unlock()
+}
+
 func (db *DB) recordCommandWALPoolBarrierLSN(barrierLSN uint64) {
 	if db == nil || barrierLSN == 0 {
 		return
 	}
-	db.commandWALPoolBarrierMu.Lock()
-	if db.commandWALPoolBarrierLSNs == nil {
-		db.commandWALPoolBarrierLSNs = make(map[uint64]struct{})
-	}
-	db.commandWALPoolBarrierLSNs[barrierLSN] = struct{}{}
-	db.commandWALPoolBarrierMu.Unlock()
+	db.registerCommandWALPoolBarrierLSN(barrierLSN)
 	db.closeCommandWALDurablePrefixThrough(barrierLSN)
 }
 
@@ -3086,7 +3098,7 @@ func (db *DB) appendRawKVPointCommandWALV2Direct(op commitlog.RawKVOp, key, valu
 			}
 			return lsn, err
 		}
-		if capturedDurable && db.commandJournalPool == nil {
+		if capturedDurable && (db.commandJournalPool == nil || db.commandJournalPool.EmittedDurableLSN() >= lsn) {
 			commandWALStoreMax(&db.commandWALDurableMarkerLSN, lsn)
 		}
 		db.observeCommandWALAccepted(lsn)
@@ -3617,7 +3629,7 @@ func (db *DB) appendCommandWALIntentWithTiming(intent *commandWALBatchIntent, sy
 		}
 		return lsn, err
 	}
-	if intent.capturedDurable && (db.commandJournalPool == nil || intent.kind == commitlog.CommandKindDurablePrefixBarrier) {
+	if intent.capturedDurable && (db.commandJournalPool == nil || intent.kind == commitlog.CommandKindDurablePrefixBarrier || db.commandJournalPool.EmittedDurableLSN() >= lsn) {
 		commandWALStoreMax(&db.commandWALDurableMarkerLSN, lsn)
 	}
 	actualSync := sync

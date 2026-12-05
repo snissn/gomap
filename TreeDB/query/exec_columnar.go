@@ -967,3 +967,164 @@ func (h *columnarTopKHeap) siftDown(idx int) {
 		idx = best
 	}
 }
+
+// execLateMaterializedTopNColumnar executes Phase 1 of RouteLateMaterializedTopN
+// (e.g. ClickBench Q23: SELECT * FROM hits WHERE URL LIKE '%google%' ORDER BY
+// EventTime LIMIT 10) directly over typed_column_part columns (PrimaryDocsRead == 0)
+// using compressed-domain / grep-style contiguous dictionary filtering, returning
+// only the winning <= topKLimit document IDs for Phase 2 full-document fetch.
+func (cp *CompiledPlan) execLateMaterializedTopNColumnar(
+	ctx context.Context,
+	stats *ExecutionStats,
+	topKLimit int,
+	maxMem int64,
+	workers int,
+) ([]queryTopKEntry, bool, error) {
+	var (
+		scanCount   atomic.Int64
+		heapMem     atomic.Int64
+		workerHeaps = make([]*queryTopKHeap, workers)
+		workerScrat = make([]*ExecutorScratch, workers)
+		workerMatch = make([][]int, workers)
+		workerLUT   = make([][]uint8, workers)
+	)
+	defer func() {
+		for _, s := range workerScrat {
+			if s != nil {
+				s.Release()
+			}
+		}
+	}()
+
+	fastPreds := cp.lateMatColumnarFastFilter
+	numFields := len(cp.lateMatScanFields)
+
+	scanStats, err := cp.col.ScanProjectedColumnsParallel(ctx, cp.lateMatColumnarCols, collections.ColumnarBatchScanOptions{
+		Workers:       workers,
+		ReadIntegrity: collections.ColumnAssetReadIntegrityVerify,
+		IncludeDocIDs: true,
+	}, func(workerID int, batch *collections.ProjectedColumnBatch) error {
+		if workerID < 0 || workerID >= len(workerHeaps) {
+			return errors.New("query: late-mat columnar workerID out of range")
+		}
+		scratch := workerScrat[workerID]
+		if scratch == nil {
+			scratch = AcquireExecutorScratch(maxMem)
+			scratch.EnsureTuple(numFields)
+			workerScrat[workerID] = scratch
+		}
+		localHeap := workerHeaps[workerID]
+		if localHeap == nil {
+			localHeap = newQueryTopKHeap(cp.lateMatOrderBy, cp.opts.NullSemantics, topKLimit, maxMem, &heapMem)
+			workerHeaps[workerID] = localHeap
+		}
+		keyBuf := make([]Value, len(cp.lateMatOrderBy))
+
+		if batch.Rows == 0 {
+			return nil
+		}
+		vis := batch.Visible
+		var visCount int64
+		if vis == nil {
+			visCount = int64(batch.Rows)
+		} else {
+			for r := 0; r < batch.Rows; r++ {
+				if vis[r] {
+					visCount++
+				}
+			}
+		}
+		if cp.opts.MaxScanDocs > 0 && scanCount.Add(visCount) > cp.opts.MaxScanDocs {
+			return ErrScanLimitExceeded
+		}
+
+		// Fast path: compressed-domain + grep-style contiguous dictionary filter.
+		if len(fastPreds) > 0 {
+			if matched, ok := evalColumnarFastFilterMask(batch, fastPreds, workerMatch[workerID], &workerLUT[workerID]); ok {
+				workerMatch[workerID] = matched
+				for _, r := range matched {
+					if r < 0 || r >= len(batch.DocIDs) || len(batch.DocIDs[r]) == 0 {
+						continue
+					}
+					fillTupleFromColumnBatch(scratch.Tuple[:numFields], batch.Columns, r)
+					meta := RowMeta{ID: batch.DocIDs[r]}
+					for oi, ob := range cp.lateMatOrderBy {
+						v, eErr := ob.expr.Eval(scratch.Tuple, meta, &scratch.RowArena, cp.opts.NullSemantics)
+						if eErr != nil {
+							return eErr
+						}
+						keyBuf[oi] = v
+					}
+					if err := localHeap.consider(batch.DocIDs[r], keyBuf); err != nil {
+						return err
+					}
+					scratch.RowArena.Reset()
+				}
+				return nil
+			}
+		}
+
+		// General columnar filter fallback (still zero primary document reads).
+		for r := 0; r < batch.Rows; r++ {
+			if vis != nil && !vis[r] {
+				continue
+			}
+			if r&1023 == 0 {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+			}
+			if r >= len(batch.DocIDs) || len(batch.DocIDs[r]) == 0 {
+				continue
+			}
+			fillTupleFromColumnBatch(scratch.Tuple[:numFields], batch.Columns, r)
+			meta := RowMeta{ID: batch.DocIDs[r]}
+			if cp.lateMatFilter != nil {
+				ok, fErr := cp.lateMatFilter.EvalBool(scratch.Tuple, meta, &scratch.RowArena, cp.opts.NullSemantics)
+				if fErr != nil {
+					return fErr
+				}
+				if !ok {
+					scratch.RowArena.Reset()
+					continue
+				}
+			}
+			for oi, ob := range cp.lateMatOrderBy {
+				v, eErr := ob.expr.Eval(scratch.Tuple, meta, &scratch.RowArena, cp.opts.NullSemantics)
+				if eErr != nil {
+					return eErr
+				}
+				keyBuf[oi] = v
+			}
+			if err := localHeap.consider(batch.DocIDs[r], keyBuf); err != nil {
+				return err
+			}
+			scratch.RowArena.Reset()
+		}
+		return nil
+	})
+	if err != nil {
+		if errors.Is(err, collections.ErrColumnQueryPlanUnsupported) {
+			return nil, false, nil
+		}
+		return nil, false, err
+	}
+
+	stats.RowsExamined += scanStats.VisibleRows
+	if used := heapMem.Load(); used > stats.MemoryBytesUsed {
+		stats.MemoryBytesUsed = used
+	}
+
+	merged := newQueryTopKHeap(cp.lateMatOrderBy, cp.opts.NullSemantics, topKLimit, maxMem, &heapMem)
+	for _, lh := range workerHeaps {
+		if lh == nil {
+			continue
+		}
+		for _, e := range lh.entries {
+			if err := merged.consider(e.id, e.keys); err != nil {
+				return nil, false, err
+			}
+		}
+	}
+	return merged.sortedEntries(), true, nil
+}

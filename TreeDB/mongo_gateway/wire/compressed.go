@@ -56,6 +56,7 @@ var zstdDecoderPool = sync.Pool{
 	New: func() any {
 		dec, err := zstd.NewReader(
 			nil,
+			zstd.WithDecoderConcurrency(1),
 			zstd.WithDecodeAllCapLimit(true),
 			zstd.WithDecoderMaxMemory(uint64(DefaultMaxMessageLength)),
 		)
@@ -68,11 +69,21 @@ var zstdDecoderPool = sync.Pool{
 
 var zstdEncoderPool = sync.Pool{
 	New: func() any {
-		enc, err := zstd.NewWriter(nil, zstd.WithEncoderLevel(zstd.SpeedDefault))
+		enc, err := zstd.NewWriter(
+			nil,
+			zstd.WithEncoderLevel(zstd.SpeedFastest),
+			zstd.WithEncoderConcurrency(1),
+		)
 		if err != nil {
 			panic(err)
 		}
 		return enc
+	},
+}
+
+var zlibWriterPool = sync.Pool{
+	New: func() any {
+		return zlib.NewWriter(io.Discard)
 	},
 }
 
@@ -227,14 +238,21 @@ func AppendCompressedMessage(dst []byte, innerMessage []byte, compressorID Compr
 		dst = enc.EncodeAll(innerBody, dst)
 	case CompressorZlib:
 		var buf bytes.Buffer
-		zw := zlib.NewWriter(&buf)
+		zw := zlibWriterPool.Get().(*zlib.Writer)
+		zw.Reset(&buf)
 		if _, err := zw.Write(innerBody); err != nil {
 			_ = zw.Close()
+			zw.Reset(io.Discard)
+			zlibWriterPool.Put(zw)
 			return nil, err
 		}
 		if err := zw.Close(); err != nil {
+			zw.Reset(io.Discard)
+			zlibWriterPool.Put(zw)
 			return nil, err
 		}
+		zw.Reset(io.Discard)
+		zlibWriterPool.Put(zw)
 		dst = append(dst, buf.Bytes()...)
 	default:
 		return nil, fmt.Errorf("%w: compressor id %d", ErrUnsupported, compressorID)

@@ -314,22 +314,19 @@ func (s *Server) findAndModifyRemoveResponse(name string, query wire.Document, s
 		sort:        sortSpec,
 		limit:       1,
 	})
+	format := col.MetaView().Options.DocumentFormat
 	for attempt := 0; attempt < mongoFilterWriteMaxAttempts; attempt++ {
-		res, err := s.executeFind(col, plan)
+		key, found, err := s.selectFindAndModifyCandidateKey(col, plan)
 		if err != nil {
 			return commandError(commandCodeBadValue, "BadValue", err.Error())
 		}
-		if len(res.docs) == 0 {
+		if !found {
 			return marshalFindAndModifyRemoveResponse(nil, false, projection)
-		}
-		key, _, err := prepareInsertDocument(res.docs[0], col.MetaView().Options.DocumentFormat)
-		if err != nil {
-			return commandError(commandCodeBadValue, "BadValue", err.Error())
 		}
 		if s.filterWriteSelectedHook != nil {
 			s.filterWriteSelectedHook()
 		}
-		materializer, err := storedDocumentMaterializerForCollection(col)
+		decoder, err := newFindDocumentDecoder(col, format)
 		if err != nil {
 			return commandError(commandCodeBadValue, "BadValue", err.Error())
 		}
@@ -342,7 +339,7 @@ func (s *Server) findAndModifyRemoveResponse(name string, query wire.Document, s
 			predicateMatched = false
 			before = before[:0]
 			resp = nil
-			raw, err := storedDocumentToBSON(col, materializer, stored)
+			raw, err := decoder.decode(stored)
 			if err != nil {
 				return false, err
 			}
@@ -362,9 +359,7 @@ func (s *Server) findAndModifyRemoveResponse(name string, query wire.Document, s
 			resp = candidateResp
 			return true, nil
 		})
-		if materializer != nil {
-			_ = materializer.Close()
-		}
+		_ = decoder.Close()
 		if delErr != nil {
 			return commandError(commandCodeBadValue, "BadValue", delErr.Error())
 		}

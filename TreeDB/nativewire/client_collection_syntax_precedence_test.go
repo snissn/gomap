@@ -3,6 +3,7 @@ package nativewire
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"reflect"
@@ -166,16 +167,23 @@ func TestNormalizeClientCollectionMetaVectorV5KeepsExistingSizeLimits(t *testing
 	for i := 0; i < 8192; i++ {
 		input.VectorIndexes = append(input.VectorIndexes, collections.VectorIndexDefinition{Name: fmt.Sprintf("embedding_%04d", i), Field: "embedding", Dimensions: 2})
 	}
-	payload, err := collections.EncodeCatalogCreateCollectionCommandWALPayload(input)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(payload) <= collections.CatalogCreateCollectionWireMaxBytesV1 {
-		t.Fatal("fixture must exceed the full catalog create payload bound")
-	}
 	normalized, err := normalizeClientCollectionMeta(input)
 	if err != nil {
 		t.Fatalf("V5 vector declarations gained a full catalog payload limit: %v", err)
+	}
+	rawJSON, err := json.Marshal(normalized)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rawJSON) <= collections.CatalogCreateCollectionWireMaxBytesV1 {
+		t.Fatal("fixture must exceed the full catalog create payload bound")
+	}
+	if payload, err := collections.EncodeCatalogCreateCollectionCommandWALPayload(input); err != nil {
+		if !strings.Contains(err.Error(), "exceeds maximum decoded size") {
+			t.Fatalf("unexpected catalog create payload error: %v", err)
+		}
+	} else if len(payload) <= collections.CatalogCreateCollectionWireMaxBytesV1 {
+		t.Fatal("fixture must exceed the full catalog create payload bound")
 	}
 	raw, err := encodeCollectionMeta(normalized)
 	if err != nil {

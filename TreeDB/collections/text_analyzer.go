@@ -196,6 +196,12 @@ func AnalyzeTextToSinkWithOptions(analyzer TextAnalyzer, options *TextAnalyzerOp
 	if err != nil {
 		return err
 	}
+	if normalized == TextAnalyzerTrigram {
+		if _, err := normalizeTextAnalyzerOptions(normalized, options); err != nil {
+			return err
+		}
+		return analyzeTrigramTextToSink(text, sink)
+	}
 	if admit != nil {
 		words, err := nativeTextStopWords(normalized, options, admit)
 		if err != nil {
@@ -278,6 +284,93 @@ func (s textEnglishStemmerSink) AddTextToken(token TextToken) error {
 	}
 	token.Term = stemmed
 	return s.sink.AddTextToken(token)
+}
+
+func analyzeTrigramTextToSink(text string, sink TextTokenSink) error {
+	if text == "" {
+		return nil
+	}
+	hasUpperASCII := false
+	hasNonASCII := false
+	for i := 0; i < len(text); i++ {
+		b := text[i]
+		if b >= utf8.RuneSelf {
+			hasNonASCII = true
+			break
+		}
+		if b >= 'A' && b <= 'Z' {
+			hasUpperASCII = true
+		}
+	}
+	if !hasNonASCII {
+		if len(text) < 3 {
+			return nil
+		}
+		lower := text
+		if hasUpperASCII {
+			lower = strings.ToLower(text)
+		}
+		for i := 0; i+3 <= len(lower); i++ {
+			if err := sink.AddTextToken(TextToken{
+				Term:        lower[i : i+3],
+				Position:    i,
+				StartOffset: i,
+				EndOffset:   i + 3,
+			}); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+
+	lower := strings.ToLower(text)
+	var lowerStarts [3]int
+	var srcStarts [3]int
+	count := 0
+	pos := 0
+	si := 0
+	li := 0
+	for si < len(text) && li < len(lower) {
+		var sWidth, lWidth int
+		if text[si] < utf8.RuneSelf {
+			sWidth = 1
+		} else {
+			_, sWidth = utf8.DecodeRuneInString(text[si:])
+		}
+		if lower[li] < utf8.RuneSelf {
+			lWidth = 1
+		} else {
+			_, lWidth = utf8.DecodeRuneInString(lower[li:])
+		}
+		if count < 3 {
+			srcStarts[count] = si
+			lowerStarts[count] = li
+			count++
+		} else {
+			srcStarts[0] = srcStarts[1]
+			srcStarts[1] = srcStarts[2]
+			srcStarts[2] = si
+			lowerStarts[0] = lowerStarts[1]
+			lowerStarts[1] = lowerStarts[2]
+			lowerStarts[2] = li
+		}
+		sEnd := si + sWidth
+		lEnd := li + lWidth
+		if count == 3 {
+			if err := sink.AddTextToken(TextToken{
+				Term:        lower[lowerStarts[0]:lEnd],
+				Position:    pos,
+				StartOffset: srcStarts[0],
+				EndOffset:   sEnd,
+			}); err != nil {
+				return err
+			}
+			pos++
+		}
+		si = sEnd
+		li = lEnd
+	}
+	return nil
 }
 
 func analyzeCodeTextToSinkAdmitted(text string, maxTokenBytes int, sink TextTokenSink, admit func(uint64) error) error {
