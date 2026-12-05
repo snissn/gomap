@@ -2,10 +2,12 @@ package mongogateway
 
 import (
 	"bytes"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"math"
 	"math/big"
+	"math/bits"
 	"regexp"
 	"regexp/syntax"
 	"strings"
@@ -303,9 +305,11 @@ type findTier2Spec struct {
 }
 
 type findElemMatchSpec struct {
-	isScalar    bool
-	scalarPreds []findPredicate
-	docPlan     findPlan
+	isScalar       bool
+	scalarPreds    []findPredicate
+	docPlan        findPlan
+	docSinglePass  bool
+	docAllPredMask uint64
 }
 
 type findAllItemKind uint8
@@ -379,7 +383,11 @@ func cloneFindElemMatchSpec(in *findElemMatchSpec) *findElemMatchSpec {
 	if in == nil {
 		return nil
 	}
-	out := &findElemMatchSpec{isScalar: in.isScalar}
+	out := &findElemMatchSpec{
+		isScalar:       in.isScalar,
+		docSinglePass:  in.docSinglePass,
+		docAllPredMask: in.docAllPredMask,
+	}
 	if in.isScalar {
 		out.scalarPreds = cloneFindPredicatesForCursor(in.scalarPreds)
 	} else {
@@ -728,14 +736,32 @@ func parseElemMatchSpec(value bson.RawValue, budget *findPredicateParseBudget, d
 	if err != nil {
 		return nil, err
 	}
-	return &findElemMatchSpec{
+	spec := &findElemMatchSpec{
 		isScalar: false,
 		docPlan: findPlan{
 			predicates:  preds,
 			orBranches:  orBranches,
 			norBranches: norBranches,
 		},
-	}, nil
+	}
+	if len(preds) >= 1 && len(preds) <= 64 {
+		allTopLevel := true
+		for i := range preds {
+			if preds[i].field == "" || strings.IndexByte(preds[i].field, '.') >= 0 {
+				allTopLevel = false
+				break
+			}
+		}
+		if allTopLevel {
+			spec.docSinglePass = true
+			if len(preds) == 64 {
+				spec.docAllPredMask = ^uint64(0)
+			} else {
+				spec.docAllPredMask = (uint64(1) << uint(len(preds))) - 1
+			}
+		}
+	}
+	return spec, nil
 }
 
 func parseAllOperand(value bson.RawValue, budget *findPredicateParseBudget, depth int) ([]findAllItem, error) {
@@ -1028,6 +1054,295 @@ func int64ModMatches(v, divisor, remainder int64) bool {
 	return v%divisor == remainder
 }
 
+// readRawBSONElement decodes the next BSON element from a document or array
+// payload (without the 4-byte length header or trailing NUL) in a single pass
+// without heap allocations.
+func readRawBSONElement(rem []byte) (t bson.Type, key []byte, valData []byte, next []byte, ok bool) {
+	if len(rem) < 2 {
+		return 0, nil, nil, nil, false
+	}
+	t = bson.Type(rem[0])
+	rem = rem[1:]
+	var nul int
+	if len(rem) > 1 && rem[1] == 0 {
+		nul = 1
+	} else {
+		nul = bytes.IndexByte(rem, 0)
+		if nul < 0 {
+			return 0, nil, nil, nil, false
+		}
+	}
+	key = rem[:nul]
+	rem = rem[nul+1:]
+
+	switch t {
+	case bson.TypeString, bson.TypeJavaScript, bson.TypeSymbol:
+		if len(rem) < 5 {
+			return 0, nil, nil, nil, false
+		}
+		n := int(int32(binary.LittleEndian.Uint32(rem[:4])))
+		if n < 1 || 4+n > len(rem) || rem[4+n-1] != 0 {
+			return 0, nil, nil, nil, false
+		}
+		return t, key, rem[:4+n], rem[4+n:], true
+	case bson.TypeEmbeddedDocument, bson.TypeArray:
+		if len(rem) < 5 {
+			return 0, nil, nil, nil, false
+		}
+		n := int(int32(binary.LittleEndian.Uint32(rem[:4])))
+		if n < 5 || n > len(rem) || rem[n-1] != 0 {
+			return 0, nil, nil, nil, false
+		}
+		return t, key, rem[:n], rem[n:], true
+	case bson.TypeInt32:
+		if len(rem) < 4 {
+			return 0, nil, nil, nil, false
+		}
+		return t, key, rem[:4], rem[4:], true
+	case bson.TypeInt64, bson.TypeDouble, bson.TypeDateTime, bson.TypeTimestamp:
+		if len(rem) < 8 {
+			return 0, nil, nil, nil, false
+		}
+		return t, key, rem[:8], rem[8:], true
+	case bson.TypeBoolean:
+		if len(rem) < 1 {
+			return 0, nil, nil, nil, false
+		}
+		return t, key, rem[:1], rem[1:], true
+	case bson.TypeNull, bson.TypeUndefined, bson.TypeMinKey, bson.TypeMaxKey:
+		return t, key, nil, rem, true
+	case bson.TypeObjectID:
+		if len(rem) < 12 {
+			return 0, nil, nil, nil, false
+		}
+		return t, key, rem[:12], rem[12:], true
+	case bson.TypeDecimal128:
+		if len(rem) < 16 {
+			return 0, nil, nil, nil, false
+		}
+		return t, key, rem[:16], rem[16:], true
+	default:
+		val, tail, valid := bsoncore.ReadValue(rem, bsoncore.Type(t))
+		if !valid {
+			return 0, nil, nil, nil, false
+		}
+		return t, key, val.Data, tail, true
+	}
+}
+
+// matchScalarPredicateFast evaluates common scalar equality/range predicates
+// directly on raw BSON bytes without convertToCoreValue/NaN/rank dispatch.
+// Returns handled=false for complex types (Double/Decimal128/etc.) or ops so
+// the caller falls back to valueMatchesPredicateWithBudget.
+func matchScalarPredicateFast(item bson.RawValue, pred *findPredicate) (matched bool, handled bool) {
+	switch pred.op {
+	case findPredicateEq, findPredicateNE, findPredicateGT, findPredicateGTE, findPredicateLT, findPredicateLTE:
+	default:
+		return false, false
+	}
+	if len(pred.values) != 1 {
+		return false, false
+	}
+	target := pred.values[0]
+	switch target.Type {
+	case bson.TypeString:
+		if item.Type != bson.TypeString {
+			return pred.op == findPredicateNE, true
+		}
+		if len(item.Value) < 5 || len(target.Value) < 5 {
+			return false, false
+		}
+		a := item.Value[4 : len(item.Value)-1]
+		b := target.Value[4 : len(target.Value)-1]
+		switch pred.op {
+		case findPredicateEq:
+			return bytes.Equal(a, b), true
+		case findPredicateNE:
+			return !bytes.Equal(a, b), true
+		case findPredicateGT:
+			return bytes.Compare(a, b) > 0, true
+		case findPredicateGTE:
+			return bytes.Compare(a, b) >= 0, true
+		case findPredicateLT:
+			return bytes.Compare(a, b) < 0, true
+		default:
+			return bytes.Compare(a, b) <= 0, true
+		}
+	case bson.TypeInt32, bson.TypeInt64:
+		var rhs int64
+		if target.Type == bson.TypeInt32 {
+			if len(target.Value) < 4 {
+				return false, false
+			}
+			rhs = int64(int32(binary.LittleEndian.Uint32(target.Value[:4])))
+		} else {
+			if len(target.Value) < 8 {
+				return false, false
+			}
+			rhs = int64(binary.LittleEndian.Uint64(target.Value[:8]))
+		}
+		var lhs int64
+		switch item.Type {
+		case bson.TypeInt32:
+			if len(item.Value) < 4 {
+				return false, false
+			}
+			lhs = int64(int32(binary.LittleEndian.Uint32(item.Value[:4])))
+		case bson.TypeInt64:
+			if len(item.Value) < 8 {
+				return false, false
+			}
+			lhs = int64(binary.LittleEndian.Uint64(item.Value[:8]))
+		case bson.TypeDouble, bson.TypeDecimal128:
+			return false, false
+		default:
+			return pred.op == findPredicateNE, true
+		}
+		switch pred.op {
+		case findPredicateEq:
+			return lhs == rhs, true
+		case findPredicateNE:
+			return lhs != rhs, true
+		case findPredicateGT:
+			return lhs > rhs, true
+		case findPredicateGTE:
+			return lhs >= rhs, true
+		case findPredicateLT:
+			return lhs < rhs, true
+		default:
+			return lhs <= rhs, true
+		}
+	case bson.TypeBoolean:
+		if item.Type != bson.TypeBoolean {
+			return pred.op == findPredicateNE, true
+		}
+		if len(item.Value) < 1 || len(target.Value) < 1 {
+			return false, false
+		}
+		lhs := item.Value[0] != 0
+		rhs := target.Value[0] != 0
+		switch pred.op {
+		case findPredicateEq:
+			return lhs == rhs, true
+		case findPredicateNE:
+			return lhs != rhs, true
+		case findPredicateGT:
+			return lhs && !rhs, true
+		case findPredicateGTE:
+			return lhs || !rhs, true
+		case findPredicateLT:
+			return !lhs && rhs, true
+		default:
+			return !lhs || rhs, true
+		}
+	default:
+		return false, false
+	}
+}
+
+func matchElemMatchDocSinglePass(doc []byte, spec *findElemMatchSpec, remainingDecimal128Normalizations *int) (bool, error) {
+	if len(doc) < 5 {
+		return documentMatchesPlanWithBudget(wire.Document(doc), spec.docPlan, remainingDecimal128Normalizations)
+	}
+	size := int(int32(binary.LittleEndian.Uint32(doc[:4])))
+	if size < 5 || size > len(doc) || doc[size-1] != 0 {
+		return documentMatchesPlanWithBudget(wire.Document(doc), spec.docPlan, remainingDecimal128Normalizations)
+	}
+
+	preds := spec.docPlan.predicates
+	allMask := spec.docAllPredMask
+	var seen uint64
+	rem := doc[4 : size-1]
+
+	for len(rem) > 0 {
+		t, keyBytes, valData, next, ok := readRawBSONElement(rem)
+		if !ok {
+			return documentMatchesPlanWithBudget(wire.Document(doc), spec.docPlan, remainingDecimal128Normalizations)
+		}
+		rem = next
+
+		var matchBits uint64
+		for u := allMask &^ seen; u != 0; {
+			i := bits.TrailingZeros64(u)
+			u &= u - 1
+			field := preds[i].field
+			if len(keyBytes) == len(field) && string(keyBytes) == field {
+				matchBits |= uint64(1) << uint(i)
+			}
+		}
+		if matchBits == 0 {
+			continue
+		}
+
+		seen |= matchBits
+		val := bson.RawValue{Type: t, Value: valData}
+		for m := matchBits; m != 0; {
+			i := bits.TrailingZeros64(m)
+			m &= m - 1
+			pred := &preds[i]
+			if t == bson.TypeArray && predicateRejectsArrayTraversal(*pred) {
+				return false, fmt.Errorf("Mongo gateway %s predicate does not support array path %q", findPredicateName(*pred), pred.field)
+			}
+			var matched bool
+			var err error
+			if t != bson.TypeArray {
+				if fastMatch, handled := matchScalarPredicateFast(val, pred); handled {
+					matched = fastMatch
+				} else {
+					matched, err = valueMatchesPredicateWithBudget(val, *pred, remainingDecimal128Normalizations)
+				}
+			} else {
+				matched, err = topLevelValueMatchesPredicateWithBudget(val, *pred, remainingDecimal128Normalizations)
+			}
+			if err != nil {
+				return false, err
+			}
+			if matched == pred.negate {
+				return false, nil
+			}
+		}
+		if seen == allMask {
+			break
+		}
+	}
+
+	for u := allMask &^ seen; u != 0; {
+		i := bits.TrailingZeros64(u)
+		u &= u - 1
+		pred := preds[i]
+		if missingValueMatchesPredicate(pred) == pred.negate {
+			return false, nil
+		}
+	}
+
+	if len(spec.docPlan.orBranches) != 0 {
+		orMatched := false
+		for _, branch := range spec.docPlan.orBranches {
+			branchMatch, err := documentMatchesPredicatesWithBudget(wire.Document(doc), branch, remainingDecimal128Normalizations)
+			if err != nil {
+				return false, err
+			}
+			if branchMatch {
+				orMatched = true
+				break
+			}
+		}
+		if !orMatched {
+			return false, nil
+		}
+	}
+	for _, branch := range spec.docPlan.norBranches {
+		branchMatch, err := documentMatchesPredicatesWithBudget(wire.Document(doc), branch, remainingDecimal128Normalizations)
+		if err != nil {
+			return false, err
+		}
+		if branchMatch {
+			return false, nil
+		}
+	}
+	return true, nil
+}
+
 func valueMatchesElemMatch(value bson.RawValue, spec *findElemMatchSpec, remainingDecimal128Normalizations *int) (bool, error) {
 	if spec == nil || value.Type != bson.TypeArray {
 		return false, nil
@@ -1037,16 +1352,12 @@ func valueMatchesElemMatch(value bson.RawValue, spec *findElemMatchSpec, remaini
 		return false, errors.New("Mongo gateway invalid BSON array")
 	}
 	for len(contents) != 0 {
-		elem, next, ok := bsoncore.ReadElement(contents)
+		t, _, valData, next, ok := readRawBSONElement(contents)
 		if !ok {
 			return false, errors.New("Mongo gateway invalid BSON array")
 		}
-		rawVal, err := elem.ValueErr()
-		if err != nil {
-			return false, err
-		}
-		item := bson.RawValue{Type: bson.Type(rawVal.Type), Value: rawVal.Data}
 		if spec.isScalar {
+			item := bson.RawValue{Type: t, Value: valData}
 			matched, err := scalarValueMatchesElemPredicates(item, spec.scalarPreds, remainingDecimal128Normalizations)
 			if err != nil {
 				return false, err
@@ -1054,8 +1365,14 @@ func valueMatchesElemMatch(value bson.RawValue, spec *findElemMatchSpec, remaini
 			if matched {
 				return true, nil
 			}
-		} else if item.Type == bson.TypeEmbeddedDocument {
-			matched, err := documentMatchesPlanWithBudget(wire.Document(item.Value), spec.docPlan, remainingDecimal128Normalizations)
+		} else if t == bson.TypeEmbeddedDocument {
+			var matched bool
+			var err error
+			if spec.docSinglePass {
+				matched, err = matchElemMatchDocSinglePass(valData, spec, remainingDecimal128Normalizations)
+			} else {
+				matched, err = documentMatchesPlanWithBudget(wire.Document(valData), spec.docPlan, remainingDecimal128Normalizations)
+			}
 			if err != nil {
 				return false, err
 			}
@@ -1069,13 +1386,16 @@ func valueMatchesElemMatch(value bson.RawValue, spec *findElemMatchSpec, remaini
 }
 
 func scalarValueMatchesElemPredicates(item bson.RawValue, preds []findPredicate, remainingDecimal128Normalizations *int) (bool, error) {
-	for _, pred := range preds {
+	for i := range preds {
+		pred := &preds[i]
 		var matched bool
 		var err error
 		if pred.op == findPredicateType && item.Type == bson.TypeArray {
 			matched, err = arrayOrElementMatchesType(item, pred.tier2.typeMask)
+		} else if fastMatch, handled := matchScalarPredicateFast(item, pred); handled {
+			matched = fastMatch
 		} else {
-			matched, err = valueMatchesPredicateWithBudget(item, pred, remainingDecimal128Normalizations)
+			matched, err = valueMatchesPredicateWithBudget(item, *pred, remainingDecimal128Normalizations)
 		}
 		if err != nil {
 			return false, err
