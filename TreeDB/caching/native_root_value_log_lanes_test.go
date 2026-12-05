@@ -2,6 +2,8 @@ package caching
 
 import (
 	"bytes"
+	"context"
+	"os"
 	"strconv"
 	"strings"
 	"testing"
@@ -177,5 +179,139 @@ func TestCachingValueLogAppenderSyncsAuxiliaryHotWriters(t *testing.T) {
 		if got := writer.syncs.Load(); got != 1 {
 			t.Fatalf("writer %d syncs=%d want 1", i, got)
 		}
+	}
+}
+
+func TestReconcileSplitValueLogWritersDoesNotSpuriouslyRotateSharedNativeRootLanes(t *testing.T) {
+	dir := t.TempDir()
+	backend, err := backenddb.Open(backenddb.Options{Dir: dir, Durability: backenddb.DurabilityDurable})
+	if err != nil {
+		t.Fatalf("backend Open: %v", err)
+	}
+	db, err := Open(dir, backend, Options{
+		JournalLanes:             3,
+		ValueLogGenerationPolicy: uint8(backenddb.ValueLogGenerationHotWarmCold),
+	})
+	if err != nil {
+		_ = backend.Close()
+		t.Fatalf("caching Open: %v", err)
+	}
+	defer func() {
+		_ = db.Close()
+		_ = backend.Close()
+	}()
+
+	db.initNativeRootValueLogAppendLanesWithWidth(4)
+	lanes := db.nativeRootValueLogAppendLanesSnapshot()
+	if len(lanes) != 4 || !db.nativeRootValueLogAppendShared {
+		t.Fatalf("expected 4 shared native-root append lanes, got len=%d shared=%v", len(lanes), db.nativeRootValueLogAppendShared)
+	}
+	db.valueLogReader.SetMultiCurrentWritableLane(0, true)
+	backend.SetMultiCurrentWritableValueLogLane(0, true)
+
+	appender := newCachingValueLogAppender(db, &db.lanes[0])
+	values := make([][]byte, 16)
+	for i := range values {
+		values[i] = bytes.Repeat([]byte{byte('a' + i)}, 256)
+	}
+	if _, err := appender.AppendValues(values); err != nil {
+		t.Fatalf("AppendValues: %v", err)
+	}
+	if err := appender.Flush(); err != nil {
+		t.Fatalf("Flush: %v", err)
+	}
+
+	beforeSeq := make([]int, len(lanes))
+	beforePath := make([]string, len(lanes))
+	for i, l := range lanes {
+		l.vlogMu.Lock()
+		beforeSeq[i] = l.vlogSeq
+		beforePath[i] = l.vlogPath
+		l.vlogMu.Unlock()
+	}
+
+	beforeEntries, err := os.ReadDir(db.valueLogDir)
+	if err != nil {
+		t.Fatalf("ReadDir before reconcile: %v", err)
+	}
+	beforeNames := make(map[string]struct{}, len(beforeEntries))
+	for _, entry := range beforeEntries {
+		beforeNames[entry.Name()] = struct{}{}
+	}
+
+	if err := db.reconcileSplitValueLogWritersAfterBackendMaintenance(); err != nil {
+		t.Fatalf("reconcileSplitValueLogWritersAfterBackendMaintenance: %v", err)
+	}
+
+	for i, l := range lanes {
+		l.vlogMu.Lock()
+		gotSeq := l.vlogSeq
+		gotPath := l.vlogPath
+		l.vlogMu.Unlock()
+		if gotSeq != beforeSeq[i] || gotPath != beforePath[i] {
+			t.Fatalf("lane %d spuriously rotated during reconcile: before=(%d, %q) after=(%d, %q)", i, beforeSeq[i], beforePath[i], gotSeq, gotPath)
+		}
+	}
+
+	entries, err := os.ReadDir(db.valueLogDir)
+	if err != nil {
+		t.Fatalf("ReadDir valueLogDir: %v", err)
+	}
+	for _, entry := range entries {
+		if _, existed := beforeNames[entry.Name()]; !existed {
+			t.Fatalf("reconcile unexpectedly created value-log file: %s", entry.Name())
+		}
+		if strings.HasPrefix(entry.Name(), "value-l0-") {
+			info, err := entry.Info()
+			if err != nil {
+				t.Fatalf("Info %s: %v", entry.Name(), err)
+			}
+			if info.Size() == 0 {
+				t.Fatalf("unexpected zero-byte lane-0 value-log file: %s", entry.Name())
+			}
+		}
+	}
+}
+
+func TestBeginValueLogMaintenanceFenceSkipsEmptySegments(t *testing.T) {
+	dir := t.TempDir()
+	backend, err := backenddb.Open(backenddb.Options{Dir: dir, Durability: backenddb.DurabilityDurable})
+	if err != nil {
+		t.Fatalf("backend Open: %v", err)
+	}
+	db, err := Open(dir, backend, Options{
+		JournalLanes: 1,
+	})
+	if err != nil {
+		_ = backend.Close()
+		t.Fatalf("caching Open: %v", err)
+	}
+	defer func() {
+		_ = db.Close()
+		_ = backend.Close()
+	}()
+
+	l := &db.lanes[0]
+	l.vlogMu.Lock()
+	if err := db.rotateValueLogMuHeld(l); err != nil {
+		l.vlogMu.Unlock()
+		t.Fatalf("initial rotate: %v", err)
+	}
+	beforeSeq := l.vlogSeq
+	beforePath := l.vlogPath
+	l.vlogMu.Unlock()
+
+	unlock, err := db.BeginValueLogMaintenanceFence(context.Background())
+	if err != nil {
+		t.Fatalf("BeginValueLogMaintenanceFence: %v", err)
+	}
+	unlock()
+
+	l.vlogMu.Lock()
+	afterSeq := l.vlogSeq
+	afterPath := l.vlogPath
+	l.vlogMu.Unlock()
+	if afterSeq != beforeSeq || afterPath != beforePath {
+		t.Fatalf("BeginValueLogMaintenanceFence rotated empty segment: before=(%d, %q) after=(%d, %q)", beforeSeq, beforePath, afterSeq, afterPath)
 	}
 }

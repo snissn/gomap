@@ -850,45 +850,6 @@ func (db *DB) compactStorageWithOwner(ctx context.Context, opts CompactStorageOp
 		}
 	}
 
-	// Leaf-pack/GC can make pre-compact leaf generations unreachable before
-	// index-vacuum has cloned the current index. Keep a public snapshot pinned
-	// through vacuum so those source leaf-log files remain readable.
-	var indexVacuumLeafGuard *Snapshot
-	if db.indexOuterLeavesInValueLog {
-		indexVacuumLeafGuard = db.AcquireSnapshot()
-		if indexVacuumLeafGuard == nil {
-			return stats, ErrClosed
-		}
-		defer func() {
-			if indexVacuumLeafGuard != nil {
-				_ = indexVacuumLeafGuard.Close()
-			}
-		}()
-	}
-	releaseIndexVacuumLeafGuard := func() error {
-		if indexVacuumLeafGuard == nil {
-			return nil
-		}
-		err := indexVacuumLeafGuard.Close()
-		indexVacuumLeafGuard = nil
-		return err
-	}
-	releaseIndexVacuumLeafGuardValueLogPin := func() error {
-		if indexVacuumLeafGuard == nil || !indexVacuumLeafGuard.vlogPinned {
-			return nil
-		}
-		if indexVacuumLeafGuard.state == nil || indexVacuumLeafGuard.vlogManager == nil {
-			return nil
-		}
-		set := indexVacuumLeafGuard.state.ValueLogSet
-		if set == nil {
-			return nil
-		}
-		err := indexVacuumLeafGuard.vlogManager.Release(set)
-		indexVacuumLeafGuard.vlogPinned = false
-		return err
-	}
-
 	if err := db.runCompactStoragePhase(&stats, "value-log-rewrite", func() error {
 		protectedPaths := compactStorageOnlineRewriteProtectedPaths(opts)
 		protectedRootIDs, protectedSystemRootIDs := db.compactStorageLeafGenerationProtectedRootIDPair(opts)
@@ -923,6 +884,47 @@ func (db *DB) compactStorageWithOwner(ctx context.Context, opts CompactStorageOp
 		return db.checkpoint(maintenanceLocked)
 	}); err != nil {
 		return stats, err
+	}
+
+	// Leaf-pack/GC can make pre-compact leaf generations unreachable before
+	// index-vacuum has cloned the current index. Acquire the guard after
+	// value-log-gc so it never pins unreferenced value_vlog segments during
+	// initial value-log reclamation, and keep it through vacuum so source
+	// leaf-log files remain readable.
+	var indexVacuumLeafGuard *Snapshot
+	if db.indexOuterLeavesInValueLog {
+		indexVacuumLeafGuard = db.AcquireSnapshot()
+		if indexVacuumLeafGuard == nil {
+			return stats, ErrClosed
+		}
+		defer func() {
+			if indexVacuumLeafGuard != nil {
+				_ = indexVacuumLeafGuard.Close()
+			}
+		}()
+	}
+	releaseIndexVacuumLeafGuard := func() error {
+		if indexVacuumLeafGuard == nil {
+			return nil
+		}
+		err := indexVacuumLeafGuard.Close()
+		indexVacuumLeafGuard = nil
+		return err
+	}
+	releaseIndexVacuumLeafGuardValueLogPin := func() error {
+		if indexVacuumLeafGuard == nil || !indexVacuumLeafGuard.vlogPinned {
+			return nil
+		}
+		if indexVacuumLeafGuard.state == nil || indexVacuumLeafGuard.vlogManager == nil {
+			return nil
+		}
+		set := indexVacuumLeafGuard.state.ValueLogSet
+		if set == nil {
+			return nil
+		}
+		err := indexVacuumLeafGuard.vlogManager.Release(set)
+		indexVacuumLeafGuard.vlogPinned = false
+		return err
 	}
 
 	compactLeafPackCreatedFileIDs := make(map[uint32]struct{})
@@ -1158,6 +1160,15 @@ func (db *DB) compactStorageWithOwner(ctx context.Context, opts CompactStorageOp
 	if indexVacuumRetainedGuard {
 		if err := releaseIndexVacuumLeafGuardValueLogPin(); err != nil {
 			return stats, err
+		}
+	}
+	if stats.ValueLogGC.SegmentsPending > 0 && db.valueLogManager != nil {
+		if err := db.valueLogManager.RemoveUnpinnedZombies(); err != nil {
+			return stats, err
+		}
+		if zombieSegments, _, _, _, _, _ := db.valueLogManager.ZombieStats(); zombieSegments == 0 {
+			stats.ValueLogGC.SegmentsPending = 0
+			stats.ValueLogGC.BytesPending = 0
 		}
 	}
 
