@@ -858,7 +858,9 @@ func (c *Collection) SearchTextContext(ctx context.Context, opts TextSearchOptio
 	wantDocs := opts.IncludeDocuments
 	fetchOpts := opts
 	fetchOpts.IncludeDocuments = true
-	fetchOpts.textV2AllowedIDs = sortedScalarIDs(&allowedSet)
+	rlsIDs := sortedScalarIDs(&allowedSet)
+	fetchOpts.textV2AllowedIDs = rlsIDs
+	fetchOpts.rlsAllowedIDs = rlsIDs
 	resp, err := c.searchTextUnchecked(fetchOpts)
 	if err != nil {
 		return resp, err

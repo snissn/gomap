@@ -119,6 +119,7 @@ type TextSearchOptions struct {
 	// snapshot checks.
 	textV2AllowedDocumentIDs hybridScalarAllowSet
 	textV2AllowedIDs         hybridScalarIDs
+	rlsAllowedIDs            hybridScalarIDs
 	textV2DisableBlockMax    bool
 }
 
@@ -548,9 +549,9 @@ func executeTextSearchAtSnapshot(
 			}
 		}
 	}
-	if allowed := opts.scalarAllowedIDs(); allowed.present() {
+	if opts.rlsAllowedIDs.present() {
 		for key := range candidates {
-			if !allowed.contains(key) {
+			if !opts.rlsAllowedIDs.contains(key) {
 				delete(candidates, key)
 			}
 		}
