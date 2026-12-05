@@ -1,4 +1,3 @@
-HASHDB_DIR := HashDB
 TREEDB_DIR := TreeDB
 UNIFIED_BENCH_DIR := cmd/unified_bench
 BENCHPROF_DIR := cmd/benchprof
@@ -39,8 +38,6 @@ help:
 	@echo "  make build-mongo-gateway - build TreeDB MongoDB gateway server"
 	@echo "  make run-mongo-gateway - run TreeDB MongoDB gateway server"
 	@echo "  make bench          - run unified bench"
-	@echo "  make bench-readme   - regenerate HashDB README benchmark snapshot"
-	@echo "  make benchmark-all  - run HashDB redis-benchmark suite (legacy)"
 	@echo "  make unified-bench  - build unified bench binary"
 	@echo "  make benchprof      - build profile analyzer binary"
 	@echo "  make collection-load-fixture - build kept TreeDB collection load fixture"
@@ -158,12 +155,9 @@ treedb-out-of-core-smoke-bin:
 
 treedb-out-of-core-smoke: treedb-out-of-core-smoke-bin
 
-.PHONY: bench bench-readme
+.PHONY: bench
 bench: unified-bench
 	./$(BIN_DIR)/unified-bench
-
-bench-readme: unified-bench
-	./$(BIN_DIR)/unified-bench -suite readme -format markdown -seed 1 -keycounts "$(BENCH_KEYCOUNTS)" -valsize "$(BENCH_VALSIZE)" -batchsize "$(BENCH_BATCHSIZE)" -range-queries "$(BENCH_RANGE_QUERIES)" -range-span "$(BENCH_RANGE_SPAN)" -outdir "$(BENCH_OUTDIR)" -progress=false | sed 's#($(BENCH_OUTDIR)/#(../$(BENCH_OUTDIR)/#g' | go run ./scripts/update_readme_bench.go -readme HashDB/README.md
 
 .PHONY: bench-collections-canonical
 bench-collections-canonical:
@@ -173,25 +167,11 @@ bench-collections-canonical:
 bench-out-of-core-smoke:
 	./scripts/bench_out_of_core_smoke.sh
 
-.PHONY: benchmark-all benchmark-quick
-benchmark-all: build-hashdb
-	cd $(HASHDB_DIR) && ../$(BIN_DIR)/hashdb-benchmark --engines=hashdb,badger --keycounts=1000,10000,100000,500000,1000000,5000000,10000000,20000000,30000000,40000000,50000000 --csv=benchmark/results.csv
-
-benchmark-quick: build-hashdb
-	cd $(HASHDB_DIR) && ../$(BIN_DIR)/hashdb-benchmark --engines=hashdb,badger --keycounts=1000,10000 --csv=benchmark/results_quick.csv
-
-.PHONY: run-mongo-gateway run-hashdb run-badger
+.PHONY: run-mongo-gateway
 
 run-mongo-gateway:
 	$(MONGO_GATEWAY_GO_ENV) go run ./$(MONGO_GATEWAY_SERVER) -addr "$(MONGO_GATEWAY_ADDR)" -dir "$(MONGO_GATEWAY_DIR)" -profile "$(MONGO_GATEWAY_PROFILE)" -document-format "$(MONGO_GATEWAY_DOCUMENT_FORMAT)"
 
-run-hashdb:
-	cd $(HASHDB_DIR) && go run ./redisserver/main.go hashdb /tmp/hashdb-benchmark
-
-run-badger:
-	cd $(HASHDB_DIR) && go run ./redisserver/main.go badger /tmp/badger-benchmark
-
 .PHONY: clean
 clean:
 	rm -rf $(BIN_DIR)/
-	rm -rf /tmp/hashdb-benchmark /tmp/badger-benchmark
