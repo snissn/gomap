@@ -1741,10 +1741,12 @@ type collectionWriteDomain struct {
 	baseCommitSeq             uint64
 	baseSystemRoot            uint64
 	primaryRoot               uint64
+	templateRoot              uint64
 	storagePolicy             backenddb.OrderedRootStoragePolicy
 	commandWALCoordinator     atomic.Pointer[collectionCommandWALCoordinator]
 	schemaCoordinator         *collectionSchemaCoordinator
 	table                     memtable.Table
+	templateTable             memtable.Table
 	indexedPublishingUnits    []indexedFlushUnit
 	indexedFlushUnits         []indexedFlushUnit
 	rootRuns                  map[string][]memtable.Table
@@ -5825,8 +5827,9 @@ func (c *Collection) bufferNoIndexInsertBatch(
 	if err != nil {
 		return nil, true, mutationNotAcceptedError(err)
 	}
+	var templateEntries []directBufferedRootEntry
 	if len(templateRecords) > 0 {
-		return nil, false, nil
+		templateEntries = buildDirectBufferedTemplateRootEntries(templateRecords)
 	}
 	n := len(preparedDocuments)
 	presorted := true
@@ -5925,6 +5928,14 @@ func (c *Collection) bufferNoIndexInsertBatch(
 		}
 	}
 	domain.storagePolicy = currentOptions.dataStoragePolicy
+	if len(templateEntries) > 0 {
+		if domain.templateTable == nil {
+			domain.templateTable = newCollectionRunTable(len(templateEntries))
+		}
+		if err := applyDirectBufferedRootEntries(domain.templateTable, templateEntries); err != nil {
+			return nil, true, err
+		}
+	}
 	if ao, ok := domain.table.(*memtable.AppendOnly); ok {
 		ao.ApplyCopyEntryFunc(n, func(i int) ([]byte, []byte, page.ValuePtr, byte) {
 			idx := indexAt(i)
@@ -6048,6 +6059,7 @@ func (c *Collection) ensureWriteDomainLocked(domain *collectionWriteDomain) (*co
 	domain.baseSystemRoot = baseSystemRoot
 	domain.publishCatalogCacheLocked()
 	domain.primaryRoot = catalog.rootID(rootName)
+	domain.templateRoot = catalog.rootID(collectionTemplateRootName(catalog.meta.Name))
 	domain.storagePolicy = options.dataStoragePolicy
 	return catalog, options, len(catalog.meta.Indexes) > 0, nil
 }
@@ -6130,6 +6142,15 @@ func (c *Collection) revalidateBufferedWriteDomainAtSnapshotLocked(domain *colle
 		if !uint64SlicesEqual(catalog.overlayRootIDs(primaryRootName), domain.catalog.overlayRootIDs(primaryRootName)) {
 			return nil, errConcurrentRootModification(domain.meta.Name, primaryRootName)
 		}
+		if domain.templateTable != nil && domain.templateTable.Len() > 0 {
+			templateRootName := collectionTemplateRootName(domain.meta.Name)
+			if rootID := catalog.rootID(templateRootName); rootID != domain.templateRoot {
+				return nil, errConcurrentRootModification(domain.meta.Name, templateRootName)
+			}
+			if !uint64SlicesEqual(catalog.overlayRootIDs(templateRootName), domain.catalog.overlayRootIDs(templateRootName)) {
+				return nil, errConcurrentRootModification(domain.meta.Name, templateRootName)
+			}
+		}
 	}
 	options, err := collectionPlannerOptionsForDB(c.db, catalog.meta)
 	if err != nil {
@@ -6141,6 +6162,7 @@ func (c *Collection) revalidateBufferedWriteDomainAtSnapshotLocked(domain *colle
 	domain.baseSystemRoot = currentSystemRoot
 	domain.publishCatalogCacheLocked()
 	domain.primaryRoot = catalog.rootID(primaryRootName)
+	domain.templateRoot = catalog.rootID(collectionTemplateRootName(domain.meta.Name))
 	domain.storagePolicy = options.dataStoragePolicy
 	c.setMeta(catalog.meta)
 	c.rememberCatalogAtSystemRoot(currentSystemRoot, catalog)
@@ -6355,7 +6377,20 @@ func (c *Collection) flushBufferedNoIndexLocked(domain *collectionWriteDomain, r
 	}
 	baseSystemRoot := snapshotSystemRoot(pin)
 	baseCommitSeq := snapshotCommitSeq(pin)
-	baseRootIDs := map[string]uint64{rootName: baseRoot}
+	hasTemplateWrites := domain.templateTable != nil && domain.templateTable.Len() > 0
+	var templateRootName string
+	var baseTemplateRoot uint64
+	if hasTemplateWrites {
+		templateRootName = collectionTemplateRootName(meta.Name)
+		baseTemplateRoot = domain.templateRoot
+		if got := pinnedCatalog.rootID(templateRootName); got != baseTemplateRoot {
+			return errConcurrentRootModification(meta.Name, templateRootName)
+		}
+	}
+	rootNames := make([]string, 1, 2)
+	rootNames[0] = rootName
+	baseRootIDs := make(map[string]uint64, 2)
+	baseRootIDs[rootName] = baseRoot
 	commandWALIntent, commandWALApplied, err := domain.pendingCommandWALCoverageIntentLocked(c.db)
 	if err != nil {
 		return err
@@ -6370,39 +6405,62 @@ func (c *Collection) flushBufferedNoIndexLocked(domain *collectionWriteDomain, r
 	}
 	iter := publishTable.NewIterator(nil, nil)
 
-	ordered := []backenddb.OrderedRootDeltaPublishInput{{
+	ordered := make([]backenddb.OrderedRootDeltaPublishInput, 1, 2)
+	ordered[0] = backenddb.OrderedRootDeltaPublishInput{
 		BaseRoot:      baseRoot,
 		Iter:          iter,
 		StoragePolicy: domain.storagePolicy,
-	}}
+	}
+	var templateIter iterator.UnsafeIterator
+	if hasTemplateWrites {
+		publishTemplateTable, templatePointerized, err := pointerizeCollectionRunTableValuesForRoot(c.db, meta, templateRootName, domain.templateTable)
+		if err != nil {
+			_ = iter.Close()
+			return err
+		}
+		if templatePointerized {
+			defer resetCollectionRunTable(publishTemplateTable)
+		}
+		templateIter = publishTemplateTable.NewIterator(nil, nil)
+		rootNames = append(rootNames, templateRootName)
+		baseRootIDs[templateRootName] = baseTemplateRoot
+		ordered = append(ordered, backenddb.OrderedRootDeltaPublishInput{
+			BaseRoot:      baseTemplateRoot,
+			Iter:          templateIter,
+			StoragePolicy: domain.storagePolicy,
+		})
+	}
 	preflight := func() error {
-		return c.validateRootDescriptorSystemDelta(baseCommitSeq, baseSystemRoot, []string{rootName}, baseRootIDs)
+		return c.validateRootDescriptorSystemDelta(baseCommitSeq, baseSystemRoot, rootNames, baseRootIDs)
 	}
 	var newSystemRoot uint64
 	var rootIDs []uint64
 	if commandWALIntent != nil {
 		if rawPublishLocked || c.commandWALRawPublishLocked {
 			newSystemRoot, rootIDs, err = c.db.PublishStagedOrderedRootDeltaGroupWithPreflightCommandWALAndSystemDeltaBuilder(ordered, preflight, commandWALIntent, func(rootIDs []uint64) (iterator.UnsafeIterator, error) {
-				return c.buildRootDescriptorSystemDeltaIterator(baseCommitSeq, baseSystemRoot, []string{rootName}, baseRootIDs, rootIDs)
+				return c.buildRootDescriptorSystemDeltaIterator(baseCommitSeq, baseSystemRoot, rootNames, baseRootIDs, rootIDs)
 			})
 		} else {
 			newSystemRoot, rootIDs, err = c.db.PublishOrderedRootDeltaGroupWithPreflightCommandWALAndSystemDeltaBuilder(ordered, preflight, commandWALIntent, func(rootIDs []uint64) (iterator.UnsafeIterator, error) {
-				return c.buildRootDescriptorSystemDeltaIterator(baseCommitSeq, baseSystemRoot, []string{rootName}, baseRootIDs, rootIDs)
+				return c.buildRootDescriptorSystemDeltaIterator(baseCommitSeq, baseSystemRoot, rootNames, baseRootIDs, rootIDs)
 			})
 		}
 	} else {
 		newSystemRoot, rootIDs, err = c.db.PublishOrderedRootDeltaGroupWithPreflightAndSystemDeltaBuilder(ordered, preflight, func(rootIDs []uint64) (iterator.UnsafeIterator, error) {
-			return c.buildRootDescriptorSystemDeltaIterator(baseCommitSeq, baseSystemRoot, []string{rootName}, baseRootIDs, rootIDs)
+			return c.buildRootDescriptorSystemDeltaIterator(baseCommitSeq, baseSystemRoot, rootNames, baseRootIDs, rootIDs)
 		})
 	}
 	_ = iter.Close()
+	if templateIter != nil {
+		_ = templateIter.Close()
+	}
 	if err != nil {
 		return err
 	}
-	if len(rootIDs) != 1 {
-		return unexpectedOrderedRootCountError(meta.Name, 1, len(rootIDs))
+	if len(rootIDs) != len(rootNames) {
+		return unexpectedOrderedRootCountError(meta.Name, len(rootNames), len(rootIDs))
 	}
-	nextCatalog := cloneCatalogWithRootUpdates(domain.catalog, meta, []string{rootName}, rootIDs)
+	nextCatalog := cloneCatalogWithRootUpdates(domain.catalog, meta, rootNames, rootIDs)
 	domain.loaded = true
 	domain.meta = meta
 	domain.catalog = nextCatalog
@@ -6410,6 +6468,12 @@ func (c *Collection) flushBufferedNoIndexLocked(domain *collectionWriteDomain, r
 	domain.baseSystemRoot = newSystemRoot
 	domain.publishCatalogCacheLocked()
 	domain.primaryRoot = rootIDs[0]
+	var oldTemplateTable memtable.Table
+	if hasTemplateWrites {
+		domain.templateRoot = rootIDs[1]
+		oldTemplateTable = domain.templateTable
+		domain.templateTable = nil
+	}
 	domain.table = newCollectionRunTable(0)
 	domain.hasNoIndexTableWrites.Store(false)
 	domain.setBufferedCountLocked(0)
@@ -6424,6 +6488,9 @@ func (c *Collection) flushBufferedNoIndexLocked(domain *collectionWriteDomain, r
 	c.setMeta(meta)
 	c.rememberCatalogAtSystemRoot(newSystemRoot, nextCatalog)
 	resetCollectionRunTable(table)
+	if oldTemplateTable != nil {
+		resetCollectionRunTable(oldTemplateTable)
+	}
 	return nil
 }
 
@@ -10056,10 +10123,22 @@ func cloneCollectionRunTableSnapshots(snapshots []collectionRunTableSnapshot) ([
 func bufferedTemplateRunSnapshotsLocked(domain *collectionWriteDomain, collectionName string) []collectionRunTableSnapshot {
 	rootName := collectionTemplateRootName(collectionName)
 	pendingRuns := pendingIndexedRootRunsLocked(domain, rootName)
-	if len(pendingRuns) == 0 {
+	hasNoIndexTemplateTable := domain != nil && domain.templateTable != nil && domain.templateTable.Len() > 0
+	if len(pendingRuns) == 0 && !hasNoIndexTemplateTable {
 		return nil
 	}
-	snapshots := make([]collectionRunTableSnapshot, 0, len(pendingRuns))
+	extra := 0
+	if hasNoIndexTemplateTable {
+		extra = 1
+	}
+	snapshots := make([]collectionRunTableSnapshot, 0, len(pendingRuns)+extra)
+	if hasNoIndexTemplateTable {
+		length := domain.templateTable.Len()
+		snapshots = append(snapshots, collectionRunTableSnapshot{
+			iter: domain.templateTable.NewIterator(nil, nil),
+			len:  length,
+		})
+	}
 	for _, run := range pendingRuns {
 		if run == nil {
 			continue
@@ -13641,7 +13720,12 @@ func (c *Collection) insertBatchOnceWithLockState(
 		indexedMemtablesEnabled = (!commandWALActive && c.shouldBufferIndexedInserts(meta)) || commandWALNoIndexBufferEnabled || commandWALIndexedBufferEnabled
 		bufferIndexedInserts = (!commandWALActive && c.shouldBufferIndexedInsertBatch(meta, len(documents))) || commandWALBufferedMode
 	}
-	if bufferIndexedInserts {
+	noIndexTemplateBufferCandidate := !commandWALActive &&
+		len(meta.Indexes) == 0 &&
+		len(meta.TextIndexes) == 0 &&
+		c.canBufferNoIndexInsertBatchAck() &&
+		normalizedDocumentFormat(plannerOptions.documentFormat) == DocumentFormatTemplateV1
+	if bufferIndexedInserts || noIndexTemplateBufferCandidate {
 		if normalizedDocumentFormat(plannerOptions.documentFormat) == DocumentFormatTemplateV1 {
 			bufferedTemplateRuns, err = cloneBufferedTemplateV1Runs(c.writeDomain, meta.Name)
 			if err != nil {
@@ -13671,12 +13755,9 @@ func (c *Collection) insertBatchOnceWithLockState(
 		}
 	}
 	execOpts.templateEncoder = templateEncoder
-	templateV1HasPersistedTemplates := normalizedDocumentFormat(plannerOptions.documentFormat) != DocumentFormatTemplateV1 ||
-		(catalog != nil && catalog.rootID(catalog.templateRootName) != 0)
 	if !commandWALActive &&
 		len(meta.Indexes) == 0 &&
 		len(meta.TextIndexes) == 0 &&
-		templateV1HasPersistedTemplates &&
 		c.canBufferNoIndexInsertBatchAck() &&
 		canBufferNoIndexInsertBatchFormat(plannerOptions.documentFormat, trustedValidBSON) {
 		if resultIDs, buffered, err := c.bufferNoIndexInsertBatch(c.writeDomain, catalog, snap, plannerOptions, ids, documents, execOpts); buffered {
@@ -20443,7 +20524,10 @@ func (c *Collection) shouldUseDirectBufferedUpdatePlan(meta CollectionMeta, opts
 	if !canBuffer {
 		return false
 	}
-	return !persistIndexStateForOptions(opts)
+	// When !secondaryIndexChanges.any, JSON indexState entries are unchanged so
+	// primary-only direct buffering preserves indexState coherency just as in
+	// the command-WAL branch above.
+	return !persistIndexStateForOptions(opts) || !secondaryIndexChanges.any
 }
 
 func (c *Collection) updateBatchOnce(items []updateBatchItem, mode updateBatchMode, commandWALIntent *backenddb.CommandWALIntent, admissions ...*collectionCommandWALAdmission) ([]UpdateBatchResult, error) {
@@ -21255,7 +21339,14 @@ func snapshotUpdateBatchBufferedReadLocked(db *backenddb.DB, domain *collectionW
 		}
 		var templateRuns []memtable.Table
 		if normalizedDocumentFormat(documentFormat) == DocumentFormatTemplateV1 {
-			templateRuns, err = cloneCollectionRunTables(pendingIndexedRootRunsLocked(domain, collectionTemplateRootName(bufferedCollectionName)))
+			pendingTemplates := pendingIndexedRootRunsLocked(domain, collectionTemplateRootName(bufferedCollectionName))
+			if domain.templateTable != nil && domain.templateTable.Len() > 0 {
+				combined := make([]memtable.Table, 0, len(pendingTemplates)+1)
+				combined = append(combined, domain.templateTable)
+				combined = append(combined, pendingTemplates...)
+				pendingTemplates = combined
+			}
+			templateRuns, err = cloneCollectionRunTables(pendingTemplates)
 			if err != nil {
 				return updateBatchBufferedRead{}, nil, false, false, false, err
 			}
@@ -21754,7 +21845,7 @@ func (c *Collection) buildUpdateBatchPlan(items []updateBatchItem, mode updateBa
 	}
 	rowRemainderBytes := preparedBatchUpdatesPrimaryDocumentBytes(changed)
 	var secondaryIndexChanges updateBatchSecondaryIndexChangeSummary
-	if c.commandWALActive(nil) {
+	if c.commandWALActive(nil) || persistIndexStateForOptions(plannerOptions) {
 		secondaryIndexChanges = summarizeUpdateBatchSecondaryIndexChanges(runtimes, changed)
 	} else {
 		secondaryIndexChanges.unique = updateBatchChangesSecondaryUniqueIndex(runtimes, changed)
@@ -23526,11 +23617,30 @@ func (c *Collection) commitSeqForSystemRoot(systemRoot uint64) uint64 {
 	return commitSeq
 }
 
+func catalogTemplateRootID(catalog *collectionCatalog) uint64 {
+	if catalog == nil {
+		return 0
+	}
+	if catalog.templateRootName != "" {
+		return catalog.rootID(catalog.templateRootName)
+	}
+	if catalog.meta.Name != "" {
+		return catalog.rootID(collectionTemplateRootName(catalog.meta.Name))
+	}
+	return 0
+}
+
 func (d *collectionWriteDomain) publishCatalogCacheLocked() {
 	if d == nil {
 		return
 	}
-	if !d.loaded || d.catalog == nil || d.baseSystemRoot == 0 {
+	if !d.loaded || d.catalog == nil {
+		d.templateRoot = 0
+		d.catalogCache.Store(nil)
+		return
+	}
+	d.templateRoot = catalogTemplateRootID(d.catalog)
+	if d.baseSystemRoot == 0 {
 		d.catalogCache.Store(nil)
 		return
 	}

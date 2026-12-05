@@ -373,6 +373,9 @@ func discardDroppedCollectionWriteDomainMutationLocked(domain *collectionWriteDo
 	domain.mutableBytes = 0
 	domain.rootRunCount = 0
 	domain.table = nil
+	domain.templateTable = nil
+	domain.templateRoot = 0
+	domain.hasNoIndexTableWrites.Store(false)
 	domain.indexedPublishingUnits = nil
 	domain.indexedFlushUnits = nil
 	domain.indexedAsyncFlushDeferred = false
