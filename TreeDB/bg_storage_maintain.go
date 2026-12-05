@@ -26,7 +26,8 @@ type bgStorageMaintainWorker struct {
 	kickCh   chan struct{}
 	cancel   context.CancelFunc
 
-	runMu           sync.Mutex
+	runSemOnce      sync.Once
+	runSem          chan struct{}
 	runs            atomic.Uint64
 	compactions     atomic.Uint64
 	lastRunUnix     atomic.Int64
@@ -99,6 +100,18 @@ func (w *bgStorageMaintainWorker) Stop() {
 	})
 }
 
+func (w *bgStorageMaintainWorker) acquireRunLock(ctx context.Context) error {
+	w.runSemOnce.Do(func() {
+		w.runSem = make(chan struct{}, 1)
+	})
+	select {
+	case w.runSem <- struct{}{}:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
 func (w *bgStorageMaintainWorker) runOnce(ctx context.Context, db *DB) (bool, error) {
 	if db == nil || db.backend == nil || db.backend.IsClosing() {
 		return false, nil
@@ -110,8 +123,10 @@ func (w *bgStorageMaintainWorker) runOnce(ctx context.Context, db *DB) (bool, er
 		return false, err
 	}
 
-	w.runMu.Lock()
-	defer w.runMu.Unlock()
+	if err := w.acquireRunLock(ctx); err != nil {
+		return false, err
+	}
+	defer func() { <-w.runSem }()
 
 	now := time.Now()
 	if db.backend == nil || db.backend.IsClosing() {
