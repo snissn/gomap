@@ -17,6 +17,7 @@ import (
 
 	"github.com/snissn/compress/zstd"
 	"github.com/snissn/gomap/TreeDB/internal/crc"
+	"github.com/snissn/gomap/TreeDB/internal/crypto"
 	"github.com/snissn/gomap/TreeDB/internal/durabilitycut"
 	"github.com/snissn/gomap/TreeDB/internal/limits"
 	"github.com/snissn/gomap/TreeDB/internal/retainedalloc"
@@ -173,6 +174,36 @@ type Writer struct {
 	keepIoNsPerStoredByte  float64
 	keepEncodeNsPerRawByte float64
 	keepSafetyMargin       float64
+	cipher                 *crypto.FrameCipher
+	cipherScratch          []byte
+}
+
+// SetCipher configures an optional FrameCipher for encrypt-after-compress
+// value-log frame writes. Passing nil disables encryption (zero-overhead path).
+func (w *Writer) SetCipher(c *crypto.FrameCipher) {
+	if w == nil {
+		return
+	}
+	w.cipher = c
+}
+
+// Cipher returns the configured FrameCipher, or nil when encryption is disabled.
+func (w *Writer) Cipher() *crypto.FrameCipher {
+	if w == nil {
+		return nil
+	}
+	return w.cipher
+}
+
+func (w *Writer) sealPayloadAt(payload []byte, frameOffset uint64) ([]byte, error) {
+	var aadBuf [16]byte
+	aad := crypto.AppendValueLogAAD(aadBuf[:0], w.fileID, frameOffset)
+	sealed, err := w.cipher.SealFrame(w.cipherScratch[:0], payload, aad)
+	if err != nil {
+		return nil, err
+	}
+	w.cipherScratch = sealed[:0]
+	return sealed, nil
 }
 
 func (w *Writer) stableRotationFailStopError() error {
@@ -380,6 +411,7 @@ func (w *Writer) trimTransientScratchBuffers() {
 	w.rawScratch = trimTransientWriterScratch(w.rawScratch)
 	w.encScratch = trimTransientWriterScratch(w.encScratch)
 	w.blockScratch = trimTransientWriterScratch(w.blockScratch)
+	w.cipherScratch = trimTransientWriterScratch(w.cipherScratch)
 	w.encLimiter.buf = nil
 	w.encLimiter.limit = 0
 }
@@ -392,6 +424,7 @@ func (w *Writer) releaseTransientScratchBuffers() {
 	w.rawScratch = nil
 	w.encScratch = nil
 	w.blockScratch = nil
+	w.cipherScratch = nil
 	w.encLimiter.buf = nil
 	w.encLimiter.limit = 0
 }
@@ -1292,13 +1325,13 @@ func (w *Writer) Append(dictID uint64, dict []byte, rid uint64, value []byte) (p
 	if rid == 0 {
 		return page.ValuePtr{}, errors.New("valuelog: missing rid")
 	}
-	if dictID == 0 && w.blockCompression {
+	if (dictID == 0 && w.blockCompression) || w.cipher != nil {
 		var (
 			rec [1]Record
 			dst [1]page.ValuePtr
 		)
 		rec[0] = Record{RID: rid, Value: value}
-		ptrs, _, err := w.AppendFrameWithStatsInto(0, nil, rec[:], dst[:])
+		ptrs, _, err := w.AppendFrameWithStatsInto(dictID, dict, rec[:], dst[:])
 		if err != nil {
 			return page.ValuePtr{}, err
 		}
@@ -1532,6 +1565,51 @@ func (w *Writer) AppendEncodedFrameOne(body []byte) (page.ValuePtr, error) {
 
 	recordLen := HeaderSize + len(body)
 	start := w.size
+	if w.cipher != nil && body[1]&FrameFlagEncrypted == 0 {
+		prefixLen := FrameHeaderSize + 8 + 2*4
+		if len(body) < prefixLen {
+			return page.ValuePtr{}, ErrCorrupt
+		}
+		sealed, err := w.sealPayloadAt(body[prefixLen:], uint64(start))
+		if err != nil {
+			return page.ValuePtr{}, err
+		}
+		encBodyLen := prefixLen + len(sealed)
+		if encBodyLen > int(^uint32(0)) || recordSizeExceedsMax(uint32(encBodyLen)) {
+			return page.ValuePtr{}, ErrRecordTooLarge
+		}
+		bodyLen = uint32(encBodyLen)
+		recordLen = HeaderSize + encBodyLen
+		if cap(w.scratch) < recordLen {
+			w.scratch = make([]byte, recordLen)
+		}
+		buf := w.scratch[:recordLen]
+		buf[4] = Version
+		buf[5] = recordFlagGrouped
+		buf[6] = 0
+		buf[7] = 0
+		binary.LittleEndian.PutUint64(buf[8:16], 0)
+		binary.LittleEndian.PutUint32(buf[16:20], bodyLen)
+		copy(buf[HeaderSize:HeaderSize+prefixLen], body[:prefixLen])
+		buf[HeaderSize+1] |= FrameFlagEncrypted
+		copy(buf[HeaderSize+prefixLen:], sealed)
+		sum := crc.Checksum(buf[4:])
+		binary.LittleEndian.PutUint32(buf[0:4], sum)
+		if err := w.writeBytes(buf); err != nil {
+			return page.ValuePtr{}, err
+		}
+		w.size += int64(recordLen)
+		recordLenHint := uint32(headerWithoutCRC) + bodyLen
+		if recordLenHint > page.ValuePtrGroupedMaxRecordLen {
+			recordLenHint = 0
+		}
+		hdr := producedFrameHeader(buf[HeaderSize:])
+		return w.observeProducedPointer(hdr, page.ValuePtr{
+			Offset: uint64(start + 4),
+			Length: page.ValuePtrMarkGrouped(recordLenHint, 0),
+			FileID: w.fileID,
+		}), nil
+	}
 	if cap(w.scratch) < recordLen {
 		w.scratch = make([]byte, recordLen)
 	}
@@ -1603,6 +1681,54 @@ func (w *Writer) AppendEncodedFrameInto(body []byte, k int, dst []page.ValuePtr)
 
 	recordLen := HeaderSize + len(body)
 	start := w.size
+	if w.cipher != nil && body[1]&FrameFlagEncrypted == 0 {
+		prefixLen := FrameHeaderSize + (k * 8) + ((k + 1) * 4)
+		if len(body) < prefixLen {
+			return nil, ErrCorrupt
+		}
+		sealed, err := w.sealPayloadAt(body[prefixLen:], uint64(start))
+		if err != nil {
+			return nil, err
+		}
+		encBodyLen := prefixLen + len(sealed)
+		if encBodyLen > int(^uint32(0)) || recordSizeExceedsMax(uint32(encBodyLen)) {
+			return nil, ErrRecordTooLarge
+		}
+		bodyLen = uint32(encBodyLen)
+		recordLen = HeaderSize + encBodyLen
+		if cap(w.scratch) < recordLen {
+			w.scratch = make([]byte, recordLen)
+		}
+		buf := w.scratch[:recordLen]
+		buf[4] = Version
+		buf[5] = recordFlagGrouped
+		buf[6] = 0
+		buf[7] = 0
+		binary.LittleEndian.PutUint64(buf[8:16], 0)
+		binary.LittleEndian.PutUint32(buf[16:20], bodyLen)
+		copy(buf[HeaderSize:HeaderSize+prefixLen], body[:prefixLen])
+		buf[HeaderSize+1] |= FrameFlagEncrypted
+		copy(buf[HeaderSize+prefixLen:], sealed)
+		sum := crc.Checksum(buf[4:])
+		binary.LittleEndian.PutUint32(buf[0:4], sum)
+		if err := w.writeBytes(buf); err != nil {
+			return nil, err
+		}
+		w.size += int64(recordLen)
+		recordLenHint := uint32(headerWithoutCRC) + bodyLen
+		if recordLenHint > page.ValuePtrGroupedMaxRecordLen {
+			recordLenHint = 0
+		}
+		for i := 0; i < k; i++ {
+			dst[i] = page.ValuePtr{
+				Offset: uint64(start + 4),
+				Length: page.ValuePtrMarkGrouped(recordLenHint, uint8(i)),
+				FileID: w.fileID,
+			}
+		}
+		w.observeProducedFrame(producedFrameHeader(buf[HeaderSize:]), dst[0], k)
+		return dst[:k], nil
+	}
 	if cap(w.scratch) < recordLen {
 		w.scratch = make([]byte, recordLen)
 	}
@@ -1658,7 +1784,7 @@ func (w *Writer) AppendFrameWithStatsInto(dictID uint64, dict []byte, records []
 		return nil, FrameStats{}, errors.New("valuelog: dst too small")
 	}
 	dst = dst[:len(records)]
-	if len(records) == 1 && dictID == 0 && !w.blockCompression {
+	if len(records) == 1 && dictID == 0 && !w.blockCompression && w.cipher == nil {
 		rec := records[0]
 		if rec.RID == 0 {
 			return nil, FrameStats{}, errors.New("valuelog: missing rid")
@@ -1741,6 +1867,21 @@ func (w *Writer) AppendFrameWithStatsInto(dictID uint64, dict []byte, records []
 		k := len(records)
 		if k <= 0 || k > MaxFrameK {
 			return nil, FrameStats{}, ErrRecordTooLarge
+		}
+		if w.cipher != nil {
+			var offsets [MaxFrameK + 1]uint32
+			off := uint32(0)
+			for i := 0; i < k; i++ {
+				if records[i].RID == 0 {
+					return nil, FrameStats{}, errors.New("valuelog: missing rid")
+				}
+				if len(records[i].Value) > int(^uint32(0)) {
+					return nil, FrameStats{}, ErrRecordTooLarge
+				}
+				off += uint32(len(records[i].Value))
+				offsets[i+1] = off
+			}
+			return w.appendRawFrameWithDictID(0, records, &offsets, rawPayloadBytes, dst)
 		}
 		if rawPayloadBytes > int(^uint32(0)) {
 			return nil, FrameStats{}, ErrRecordTooLarge
@@ -2005,7 +2146,7 @@ func (w *Writer) AppendFrameWithStatsInto(dictID uint64, dict []byte, records []
 		}
 
 		canDirectEncodeAll := w.f != nil && (k == 1 || rawPayloadBytes <= (1<<20))
-		if canDirectEncodeAll {
+		if canDirectEncodeAll && w.cipher == nil {
 			recordMaxLen := HeaderSize + prefixLen + enc.MaxEncodedSize(rawPayloadBytes)
 			// EncodeAllParts can emit more blocks than EncodeAll (but still within a
 			// single frame). Block overhead is 3 bytes, so add a small margin that
@@ -2018,7 +2159,7 @@ func (w *Writer) AppendFrameWithStatsInto(dictID uint64, dict []byte, records []
 			}
 		}
 
-		if canDirectEncodeAll {
+		if canDirectEncodeAll && w.cipher == nil {
 			recordMaxLen := HeaderSize + prefixLen + enc.MaxEncodedSize(rawPayloadBytes)
 			if k > 1 {
 				recordMaxLen += 3 * (k - 1)
@@ -2237,6 +2378,16 @@ func (w *Writer) AppendFrameWithStatsInto(dictID uint64, dict []byte, records []
 		w.noBenefit = 0
 		w.skipRemain = 0
 
+		flags := FrameFlagCompressed
+		if w.cipher != nil {
+			var sealErr error
+			encoded, sealErr = w.sealPayloadAt(encoded, uint64(start))
+			if sealErr != nil {
+				return nil, FrameStats{}, sealErr
+			}
+			flags = FrameFlagCompressed | FrameFlagEncrypted
+		}
+
 		bodyLen := FrameHeaderSize + (k * 8) + ((k + 1) * 4) + len(encoded)
 		if limits.MaxRecordSize > 0 && int64(HeaderSize+bodyLen) > limits.MaxRecordSize {
 			return nil, FrameStats{}, ErrRecordTooLarge
@@ -2262,7 +2413,7 @@ func (w *Writer) AppendFrameWithStatsInto(dictID uint64, dict []byte, records []
 		prefix := w.prefixBuf[:prefixLen]
 		prefixOff := 0
 		prefix[prefixOff] = FrameVersion
-		prefix[prefixOff+1] = FrameFlagCompressed
+		prefix[prefixOff+1] = flags
 		prefix[prefixOff+2] = byte(k)
 		prefix[prefixOff+3] = 0
 		binary.LittleEndian.PutUint64(prefix[prefixOff+4:prefixOff+12], dictID)
@@ -2307,7 +2458,7 @@ func (w *Writer) AppendFrameWithStatsInto(dictID uint64, dict []byte, records []
 			}
 		}
 
-		w.observeProducedFrame(FrameHeader{Version: FrameVersion, Flags: FrameFlagCompressed, K: uint8(k), DictID: dictID}, dst[0], k)
+		w.observeProducedFrame(FrameHeader{Version: FrameVersion, Flags: flags, K: uint8(k), DictID: dictID}, dst[0], k)
 		return dst, FrameStats{
 			Records:            k,
 			RawPayloadBytes:    rawPayloadBytes,
@@ -2321,6 +2472,25 @@ func (w *Writer) AppendFrameWithStatsInto(dictID uint64, dict []byte, records []
 	body, header, err := EncodeFrameWithOptions(dictID, dict, records, w.dictFrameEncodeLevel, w.dictFrameEnableEntropy)
 	if err != nil {
 		return nil, FrameStats{}, err
+	}
+	if w.cipher != nil {
+		ptrs, err := w.AppendEncodedFrameInto(body, len(records), dst)
+		if err != nil {
+			return nil, FrameStats{}, err
+		}
+		k := len(records)
+		headerEnd := FrameHeaderSize + (k * 8) + ((k + 1) * 4)
+		storedPayloadBytes := len(body) - headerEnd
+		if storedPayloadBytes < 0 {
+			storedPayloadBytes = 0
+		}
+		return ptrs, FrameStats{
+			Records:            k,
+			RawPayloadBytes:    rawPayloadBytes,
+			StoredPayloadBytes: storedPayloadBytes,
+			Attempted:          dictID != 0 && len(dict) > 0 && rawPayloadBytes > 0,
+			Kept:               header.Flags&FrameFlagCompressed != 0,
+		}, nil
 	}
 	if len(body) > int(^uint32(0)) {
 		return nil, FrameStats{}, ErrRecordTooLarge
@@ -2529,6 +2699,17 @@ func (w *Writer) appendBlockFrameWithStats(records []Record, rawPayloadBytes int
 	w.noBenefit = 0
 	w.skipRemain = 0
 
+	flags := FrameFlagCompressed
+	if w.cipher != nil {
+		var sealErr error
+		encoded, sealErr = w.sealPayloadAt(encoded, uint64(w.size))
+		if sealErr != nil {
+			return nil, FrameStats{}, sealErr
+		}
+		encodedFrame = nil
+		flags = FrameFlagCompressed | FrameFlagEncrypted
+	}
+
 	bodyLen := FrameHeaderSize + (k * 8) + ((k + 1) * 4) + len(encoded)
 	if limits.MaxRecordSize > 0 && int64(HeaderSize+bodyLen) > limits.MaxRecordSize {
 		return nil, FrameStats{}, ErrRecordTooLarge
@@ -2561,7 +2742,7 @@ func (w *Writer) appendBlockFrameWithStats(records []Record, rawPayloadBytes int
 
 	frameOff := HeaderSize
 	buf[frameOff] = FrameVersion
-	buf[frameOff+1] = FrameFlagCompressed
+	buf[frameOff+1] = flags
 	buf[frameOff+2] = byte(k)
 	buf[frameOff+3] = byte(w.blockCodec)
 	binary.LittleEndian.PutUint64(buf[frameOff+4:frameOff+12], 0)
@@ -2597,7 +2778,7 @@ func (w *Writer) appendBlockFrameWithStats(records []Record, rawPayloadBytes int
 		}
 	}
 
-	w.observeProducedFrame(FrameHeader{Version: FrameVersion, Flags: FrameFlagCompressed, K: uint8(k), Reserved: uint8(w.blockCodec)}, dst[0], k)
+	w.observeProducedFrame(FrameHeader{Version: FrameVersion, Flags: flags, K: uint8(k), Reserved: uint8(w.blockCodec)}, dst[0], k)
 	return dst, FrameStats{
 		Records:            k,
 		RawPayloadBytes:    rawPayloadBytes,
@@ -2623,6 +2804,92 @@ func (w *Writer) appendRawFrameWithDictID(dictID uint64, records []Record, offse
 		return nil, FrameStats{}, errors.New("valuelog: dst too small")
 	}
 	dst = dst[:k]
+
+	if w.cipher != nil {
+		var rawPayload []byte
+		if k == 1 {
+			rawPayload = records[0].Value
+		} else {
+			if cap(w.rawScratch) < rawPayloadBytes {
+				w.rawScratch = make([]byte, rawPayloadBytes)
+			}
+			rawPayload = w.rawScratch[:rawPayloadBytes]
+			off := 0
+			for i := 0; i < k; i++ {
+				off += copy(rawPayload[off:], records[i].Value)
+			}
+		}
+		start := w.size
+		sealed, err := w.sealPayloadAt(rawPayload, uint64(start))
+		if err != nil {
+			return nil, FrameStats{}, err
+		}
+		prefixLen := FrameHeaderSize + (k * 8) + ((k + 1) * 4)
+		bodyLen := prefixLen + len(sealed)
+		if limits.MaxRecordSize > 0 && int64(HeaderSize+bodyLen) > limits.MaxRecordSize {
+			return nil, FrameStats{}, ErrRecordTooLarge
+		}
+		if bodyLen > int(^uint32(0)) || recordSizeExceedsMax(uint32(bodyLen)) {
+			return nil, FrameStats{}, ErrRecordTooLarge
+		}
+		recordLen := HeaderSize + bodyLen
+		if cap(w.scratch) < recordLen {
+			w.scratch = make([]byte, recordLen)
+		}
+		buf := w.scratch[:recordLen]
+		buf[4] = Version
+		buf[5] = recordFlagGrouped
+		buf[6] = 0
+		buf[7] = 0
+		binary.LittleEndian.PutUint64(buf[8:16], 0)
+		binary.LittleEndian.PutUint32(buf[16:20], uint32(bodyLen))
+
+		off := HeaderSize
+		buf[off] = FrameVersion
+		buf[off+1] = FrameFlagEncrypted
+		buf[off+2] = byte(k)
+		buf[off+3] = 0
+		binary.LittleEndian.PutUint64(buf[off+4:off+12], dictID)
+		off += FrameHeaderSize
+		for i := 0; i < k; i++ {
+			rid := records[i].RID
+			if rid == 0 {
+				return nil, FrameStats{}, errors.New("valuelog: missing rid")
+			}
+			binary.LittleEndian.PutUint64(buf[off:off+8], rid)
+			off += 8
+		}
+		for i := 0; i < k+1; i++ {
+			binary.LittleEndian.PutUint32(buf[off:off+4], offsets[i])
+			off += 4
+		}
+		copy(buf[off:], sealed)
+
+		sum := crc.Checksum(buf[4:])
+		binary.LittleEndian.PutUint32(buf[0:4], sum)
+		if err := w.writeBytes(buf); err != nil {
+			return nil, FrameStats{}, err
+		}
+		w.size += int64(recordLen)
+
+		recordLenHint := uint32(headerWithoutCRC) + uint32(bodyLen)
+		if recordLenHint > page.ValuePtrGroupedMaxRecordLen {
+			recordLenHint = 0
+		}
+		for i := 0; i < k; i++ {
+			dst[i] = page.ValuePtr{
+				Offset: uint64(start + 4),
+				Length: page.ValuePtrMarkGrouped(recordLenHint, uint8(i)),
+				FileID: w.fileID,
+			}
+		}
+		w.observeProducedFrame(FrameHeader{Version: FrameVersion, Flags: FrameFlagEncrypted, K: uint8(k), DictID: dictID}, dst[0], k)
+		return dst, FrameStats{
+			Records:            k,
+			RawPayloadBytes:    rawPayloadBytes,
+			StoredPayloadBytes: rawPayloadBytes,
+		}, nil
+	}
 
 	bodyLen := FrameHeaderSize + (k * 8) + ((k + 1) * 4) + rawPayloadBytes
 	if limits.MaxRecordSize > 0 && int64(HeaderSize+bodyLen) > limits.MaxRecordSize {

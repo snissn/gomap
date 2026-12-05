@@ -225,8 +225,12 @@ func (c *Collection) planInsertOnlyCompactionMergeWindowsForState(state columnSt
 		if err != nil {
 			return false, err
 		}
-		if manifestBytes > int(ref.Length) {
-			return false, fmt.Errorf("collections: typed-column part manifest bytes=%d exceed ref length=%d", manifestBytes, ref.Length)
+		logicalLen := int(ref.Length)
+		if columnAssetCipherForRoot(readCache.rootDir) != nil && ref.Length > columnAssetEncryptedOverhead {
+			logicalLen = int(ref.Length - columnAssetEncryptedOverhead)
+		}
+		if manifestBytes > logicalLen {
+			return false, fmt.Errorf("collections: typed-column part manifest bytes=%d exceed ref length=%d", manifestBytes, logicalLen)
 		}
 		manifest := header
 		if manifestBytes > len(header) {
@@ -235,7 +239,7 @@ func (c *Collection) planInsertOnlyCompactionMergeWindowsForState(state columnSt
 				return false, err
 			}
 		}
-		image, err := typedcolumn.ParseColumnPartImageManifest(manifest, int(ref.Length))
+		image, err := typedcolumn.ParseColumnPartImageManifest(manifest, logicalLen)
 		if err != nil {
 			return false, err
 		}

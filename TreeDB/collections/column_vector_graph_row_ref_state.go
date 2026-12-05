@@ -370,7 +370,7 @@ func appendColumnVectorGraphRowRefStatePayload(appender *columnPhysicalAssetSegm
 }
 
 func validateColumnVectorGraphPreparedRowRefStateRef(payload columnVectorGraphPreparedRowRefStatePayload, ref ColumnAssetRef, generation uint64) error {
-	if ref.Namespace != payload.Config.AssetManager.Namespace || ref.Kind != ColumnAssetKindTCS1TypedColumnPart || ref.Generation != generation || ref.PartID != payload.PartID || ref.Length != payload.Bytes {
+	if ref.Namespace != payload.Config.AssetManager.Namespace || ref.Kind != ColumnAssetKindTCS1TypedColumnPart || ref.Generation != generation || ref.PartID != payload.PartID || !columnAssetMatchesDecryptedRefLen(payload.Bytes, ref) {
 		return fmt.Errorf("collections: invalid column_graph row-ref state asset ref %+v", ref)
 	}
 	if ref.Offset%8 != 0 {

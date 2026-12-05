@@ -15,6 +15,7 @@ import (
 	"github.com/snissn/compress/s2"
 	"github.com/snissn/compress/zstd"
 	"github.com/snissn/gomap/TreeDB/internal/crc"
+	"github.com/snissn/gomap/TreeDB/internal/crypto"
 )
 
 const (
@@ -4321,12 +4322,14 @@ func (r *Reader) ScanValidatedCommandFrameLSNs(maxWorkers int, onFrame func(lsn 
 	)
 	workers := min(maxWorkers, min(procs, 8))
 	type streamScanFrame struct {
-		data       []byte
-		wantCRC    uint32
-		compressed bool
-		endOffset  int64
-		lsn        uint64
-		err        error
+		data        []byte
+		wantCRC     uint32
+		compressed  bool
+		encrypted   bool
+		startOffset int64
+		endOffset   int64
+		lsn         uint64
+		err         error
 	}
 	slots := make([]streamScanFrame, workers)
 	rawBufs := make([][]byte, workers)
@@ -4357,6 +4360,21 @@ func (r *Reader) ScanValidatedCommandFrameLSNs(maxWorkers int, onFrame func(lsn 
 			return
 		}
 		payload := slot.data
+		if slot.encrypted {
+			if r.cipher == nil {
+				slot.err = crypto.ErrMissingKeyRing
+				return
+			}
+			var aadBuf [20]byte
+			aad := crypto.AppendWALAAD(aadBuf[:0], r.laneID, r.segmentID, uint64(slot.startOffset))
+			plain, err := r.cipher.OpenFrame(r.cipherScratch[:0], payload, aad)
+			if err != nil {
+				slot.err = err
+				return
+			}
+			r.cipherScratch = plain[:0]
+			payload = plain
+		}
 		if slot.compressed {
 			if len(payload) < 4 {
 				slot.err = ErrCorrupt
@@ -4404,6 +4422,15 @@ func (r *Reader) ScanValidatedCommandFrameLSNs(maxWorkers int, onFrame func(lsn 
 		var readErr error
 
 		for batchLen < workers {
+			var startOffset int64
+			if r.cipher != nil {
+				var offErr error
+				startOffset, offErr = currentOffset()
+				if offErr != nil {
+					readErr = offErr
+					break
+				}
+			}
 			n, err := io.ReadFull(r.input, header[:])
 			if err != nil {
 				if n > 0 && (err == io.EOF || err == io.ErrUnexpectedEOF) {
@@ -4416,6 +4443,11 @@ func (r *Reader) ScanValidatedCommandFrameLSNs(maxWorkers int, onFrame func(lsn 
 			lengthField := binary.LittleEndian.Uint32(header[0:4])
 			wantCRC := binary.LittleEndian.Uint32(header[4:8])
 			compressed := lengthField&segmentFlagCompressed != 0
+			encrypted := lengthField&segmentFlagEncrypted != 0
+			if encrypted && r.cipher == nil {
+				readErr = crypto.ErrMissingKeyRing
+				break
+			}
 			length := lengthField & segmentLenMask
 			if r.maxSegmentSize > 0 && int64(length) > r.maxSegmentSize {
 				readErr = ErrCorrupt
@@ -4440,12 +4472,14 @@ func (r *Reader) ScanValidatedCommandFrameLSNs(maxWorkers int, onFrame func(lsn 
 				break
 			}
 			slots[batchLen] = streamScanFrame{
-				data:       buf,
-				wantCRC:    wantCRC,
-				compressed: compressed,
-				endOffset:  endOffset,
+				data:        buf,
+				wantCRC:     wantCRC,
+				compressed:  compressed,
+				encrypted:   encrypted,
+				startOffset: startOffset,
+				endOffset:   endOffset,
 			}
-			anyCompressed = anyCompressed || compressed
+			anyCompressed = anyCompressed || compressed || encrypted
 			batchBytes += int64(length)
 			batchLen++
 			if batchBytes >= streamScanMaxBatchBytes {

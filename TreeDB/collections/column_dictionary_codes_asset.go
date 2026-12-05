@@ -238,10 +238,11 @@ func decodeColumnDictionaryCodesAssetPayload(raw []byte, ref ColumnAssetRef, cfg
 	if ref.Kind != ColumnAssetKindTCS1DictionaryCodes {
 		return columnDictionaryCodesAsset{}, columnDictionaryCodesAssetPayload{}, fmt.Errorf("collections: dictionary codes asset ref kind=%q want %q", ref.Kind, ColumnAssetKindTCS1DictionaryCodes)
 	}
-	if int64(len(raw)) != ref.Length {
+	encrypted, ok := columnAssetMatchesDecryptedRef(raw, ref)
+	if !ok {
 		return columnDictionaryCodesAsset{}, columnDictionaryCodesAssetPayload{}, fmt.Errorf("collections: dictionary codes asset length=%d does not match ref length=%d", len(raw), ref.Length)
 	}
-	if verifyChecksum {
+	if verifyChecksum && !encrypted {
 		if checksum := page.Checksum(raw); checksum != ref.Checksum {
 			return columnDictionaryCodesAsset{}, columnDictionaryCodesAssetPayload{}, fmt.Errorf("collections: dictionary codes asset checksum=%d does not match ref checksum=%d", checksum, ref.Checksum)
 		}
@@ -330,10 +331,11 @@ func decodeColumnDictionaryCodesAssetHeader(raw []byte, ref ColumnAssetRef, cfg 
 	if ref.Kind != ColumnAssetKindTCS1DictionaryCodes {
 		return manifestCursor{}, 0, 0, fmt.Errorf("collections: dictionary codes asset ref kind=%q want %q", ref.Kind, ColumnAssetKindTCS1DictionaryCodes)
 	}
-	if int64(len(raw)) != ref.Length {
+	encrypted, ok := columnAssetMatchesDecryptedRef(raw, ref)
+	if !ok {
 		return manifestCursor{}, 0, 0, fmt.Errorf("collections: dictionary codes asset length=%d does not match ref length=%d", len(raw), ref.Length)
 	}
-	if verifyChecksum {
+	if verifyChecksum && !encrypted {
 		if checksum := page.Checksum(raw); checksum != ref.Checksum {
 			return manifestCursor{}, 0, 0, fmt.Errorf("collections: dictionary codes asset checksum=%d does not match ref checksum=%d", checksum, ref.Checksum)
 		}

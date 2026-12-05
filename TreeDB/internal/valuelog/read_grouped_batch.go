@@ -191,7 +191,7 @@ func parseGroupedFramePayloadAll(payload []byte) (FrameHeader, int, [MaxFrameK +
 	if len(framePayload) == 0 && rawLen != 0 {
 		return FrameHeader{}, 0, offsets, 0, nil, ErrCorrupt
 	}
-	if frame.Flags&FrameFlagCompressed == 0 && uint32(len(framePayload)) != rawLen {
+	if frame.Flags&frameFlagEncoded == 0 && uint32(len(framePayload)) != rawLen {
 		return FrameHeader{}, 0, offsets, 0, nil, ErrCorrupt
 	}
 	return frame, k, offsets, rawLen, framePayload, nil
@@ -250,10 +250,10 @@ func (f *File) appendGroupedRecordBatchFromRecord(header []byte, payload []byte,
 
 	raw := framePayload
 	pooledRaw := false
-	if frame.Flags&FrameFlagCompressed != 0 {
+	if frame.Flags&frameFlagEncoded != 0 {
 		decodeDst := f.takeDecodeScratch(int(rawLen))
 		pooledRaw = true
-		raw, err = decodeFramePayloadTo(frame, framePayload, f.dictLookup, rawLen, decodeDst)
+		raw, err = decodeFramePayloadWithCipherTo(frame, framePayload, f.dictLookup, f.cipher, first.FileID, first.Offset-4, rawLen, decodeDst)
 		if err != nil {
 			f.releaseDecodeScratch(decodeDst)
 			return err

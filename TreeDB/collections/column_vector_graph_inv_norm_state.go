@@ -224,7 +224,7 @@ func columnVectorGraphInvNormStateColumnStoreConfig(collection string, base Colu
 }
 
 func validateColumnVectorGraphPreparedInvNormStateRef(payload columnVectorGraphPreparedInvNormStatePayload, ref ColumnAssetRef, generation uint64) error {
-	if ref.Namespace != payload.Config.AssetManager.Namespace || ref.Kind != ColumnAssetKindTCS1TypedColumnPart || ref.Generation != generation || ref.PartID != payload.PartID || ref.Length != payload.Bytes {
+	if ref.Namespace != payload.Config.AssetManager.Namespace || ref.Kind != ColumnAssetKindTCS1TypedColumnPart || ref.Generation != generation || ref.PartID != payload.PartID || !columnAssetMatchesDecryptedRefLen(payload.Bytes, ref) {
 		return fmt.Errorf("collections: invalid column_graph inv_norm state asset ref %+v", ref)
 	}
 	if ref.Offset%4 != 0 {

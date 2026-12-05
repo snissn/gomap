@@ -17,6 +17,7 @@ import (
 
 	"github.com/snissn/compress/zstd"
 	"github.com/snissn/gomap/TreeDB/internal/crc"
+	"github.com/snissn/gomap/TreeDB/internal/crypto"
 	"github.com/snissn/gomap/TreeDB/internal/durabilitycut"
 	"github.com/snissn/gomap/TreeDB/internal/limits"
 	"github.com/snissn/gomap/TreeDB/internal/rootpublication"
@@ -201,6 +202,11 @@ type Writer struct {
 	writtenFileBytes       int64
 	compress               bool
 	enc                    *zstd.Encoder
+	cipher                 *crypto.FrameCipher
+	laneID                 uint32
+	segmentID              uint32
+	cipherPlainScratch     []byte
+	cipherOutScratch       []byte
 	syncFn                 func(*os.File) error
 	journalFileSync        *journalFileSync
 	closeRotateFn          func(*os.File) error
@@ -350,6 +356,9 @@ func NewWriterWithOptions(path string, opts Options) (*Writer, error) {
 			return nil, e
 		}
 		if info.Size() == 0 {
+			if opts.Cipher != nil {
+				opts.fixedCapacity = 0
+			}
 			selection = selectWALContainer(f, opts.fixedCapacity, opts.productionMediumPolicy, opts.preferExt4Stream)
 			if selection.fixed {
 				state, loadErr = initializeFixedWAL(&f, opts.fixedCapacity, nil)
@@ -408,7 +417,42 @@ func NewWriterWithOptions(path string, opts Options) (*Writer, error) {
 	}
 	w.maxSegmentSize = normalizeMaxSegmentSize(opts.MaxSegmentSize)
 	w.compress = opts.Compress
+	w.cipher = opts.Cipher
+	w.laneID = opts.LaneID
+	w.segmentID = opts.SegmentID
 	return w, nil
+}
+
+// SetCipher configures an optional FrameCipher for encrypt-after-compress WAL
+// writes. Passing nil disables encryption.
+func (w *Writer) SetCipher(c *crypto.FrameCipher) {
+	if w == nil {
+		return
+	}
+	w.cipher = c
+	if c != nil {
+		w.fixedBudget = 0
+	}
+}
+
+// SetAADIdentity updates the (lane_id, segment_id) tuple bound into WAL AEAD AAD.
+func (w *Writer) SetAADIdentity(laneID, segmentID uint32) {
+	if w == nil {
+		return
+	}
+	w.laneID = laneID
+	w.segmentID = segmentID
+}
+
+func (w *Writer) sealWALPayloadAt(plaintext []byte, offset uint64) ([]byte, error) {
+	var aadBuf [20]byte
+	aad := crypto.AppendWALAAD(aadBuf[:0], w.laneID, w.segmentID, offset)
+	sealed, err := w.cipher.SealFrame(w.cipherOutScratch[:0], plaintext, aad)
+	if err != nil {
+		return nil, err
+	}
+	w.cipherOutScratch = sealed[:0]
+	return sealed, nil
 }
 
 // DurabilityStats returns a lock-free cumulative snapshot. Writer callers
@@ -1309,9 +1353,9 @@ func (w *Writer) appendCommandV2Prepared(plan commandFrameV2Encoding) error {
 		return err
 	}
 	var err error
-	if w.fixed != nil {
+	if w.cipher == nil && w.fixed != nil {
 		err = w.appendFixedCommandV2Prepared(plan)
-	} else if len(plan.env.Payload) >= directCommandPayloadMinLen {
+	} else if w.cipher == nil && len(plan.env.Payload) >= directCommandPayloadMinLen {
 		// Emit large V2 command frames on stream segments via zero-copy
 		// writev([segHdr||frameHdr, payload, sections?]) instead of copying
 		// multi-MiB payloads through w.scratch and w.bw.
@@ -1473,7 +1517,7 @@ func (w *Writer) appendRawKVPointCommandV2Direct(class CommandDurabilityClass, l
 		return err
 	}
 	var err error
-	if w.fixed != nil {
+	if w.cipher == nil && w.fixed != nil {
 		err = w.appendFixedRawKVPointCommandV2Direct(class, lsn, baseAppliedLSN, op, key, value, revision, valueLen, payloadLen, size)
 	} else {
 		frame := encodeTrustedRawKVPointCommandFrameV2SizedTo(w.scratch[:0], class, lsn, baseAppliedLSN, op, key, value, revision, valueLen, payloadLen, size)
@@ -1561,6 +1605,18 @@ func (w *Writer) AppendRawKVSingleCommandDirect(lsn, baseAppliedLSN uint64, op R
 	if err := w.flushBufferedCommandFrames(); err != nil {
 		return err
 	}
+	if w.cipher != nil {
+		if cap(w.scratch) < size {
+			w.scratch = make([]byte, size)
+		}
+		frame, err := encodeRawKVSingleCommandFrameTo(w.scratch[:0:size], lsn, baseAppliedLSN, op)
+		if err != nil {
+			return err
+		}
+		frame = frame[:size]
+		w.scratch = frame
+		return w.writeRawSegmentWithChecksumNoPending(frame, 0)
+	}
 	total := segmentHeaderSize + size
 	if cap(w.scratch) < total {
 		w.scratch = make([]byte, total)
@@ -1611,6 +1667,17 @@ func (w *Writer) appendRawKVPointCommandDirectTrustedSizedWithRevision(lsn, base
 	}
 	total := segmentHeaderSize + size
 	if !w.canBufferCommandFrame(total) {
+		if w.cipher != nil {
+			if cap(w.scratch) < size {
+				w.scratch = make([]byte, size)
+			}
+			frame, err := encodeTrustedRawKVPointCommandFrameWithRevisionSizedTo(w.scratch[:size], lsn, baseAppliedLSN, op, key, value, revision, valueLen, payloadLen, size)
+			if err != nil {
+				return err
+			}
+			w.scratch = frame
+			return w.writeRawSegmentWithChecksumNoPending(frame, 0)
+		}
 		if cap(w.scratch) < total {
 			w.scratch = make([]byte, total)
 		}
@@ -1810,6 +1877,15 @@ func (w *Writer) appendRawKVBatchPayloadCommandDirect(lsn, baseAppliedLSN uint64
 	if err := w.flushBufferedCommandFrames(); err != nil {
 		return err
 	}
+	if w.cipher != nil {
+		if cap(w.scratch) < size {
+			w.scratch = make([]byte, size)
+		}
+		frame := w.scratch[:size]
+		fillRawKVCommandFrameHeader(frame[:commandFrameHeaderSize], lsn, baseAppliedLSN, len(payload))
+		copy(frame[commandFrameHeaderSize:], payload)
+		return w.writeRawSegmentWithChecksumNoPending(frame, 0)
+	}
 	var prefix [segmentHeaderSize + commandFrameHeaderSize]byte
 	frameHeader := prefix[segmentHeaderSize:]
 	fillRawKVCommandFrameHeader(frameHeader, lsn, baseAppliedLSN, len(payload))
@@ -1844,6 +1920,21 @@ func (w *Writer) appendRawKVBatchPayloadScanCommandDirect(lsn, baseAppliedLSN ui
 	}
 	if err := w.flushBufferedCommandFrames(); err != nil {
 		return err
+	}
+	if w.cipher != nil {
+		if cap(w.scratch) < size {
+			w.scratch = make([]byte, size)
+		}
+		frame := w.scratch[:size]
+		fillRawKVCommandFrameHeader(frame[:commandFrameHeaderSize], lsn, baseAppliedLSN, plan.PayloadLen)
+		n, err := writeRawKVBatchPayloadTo(frame[commandFrameHeaderSize:], plan, scan)
+		if err != nil {
+			return err
+		}
+		if n != plan.PayloadLen {
+			return ErrCorrupt
+		}
+		return w.writeRawSegmentWithChecksumNoPending(frame, 0)
 	}
 	var prefix [segmentHeaderSize + commandFrameHeaderSize]byte
 	frameHeader := prefix[segmentHeaderSize:]
@@ -1914,6 +2005,15 @@ func (w *Writer) appendCommandPayloadDirectTrusted(lsn, baseAppliedLSN uint64, k
 	}
 	if err := w.flushBufferedCommandFrames(); err != nil {
 		return err
+	}
+	if w.cipher != nil {
+		if cap(w.scratch) < size {
+			w.scratch = make([]byte, size)
+		}
+		frame := w.scratch[:size]
+		fillTrustedCommandFrameHeader(frame[:commandFrameHeaderSize], lsn, baseAppliedLSN, kind, scope, format, len(payload))
+		copy(frame[commandFrameHeaderSize:], payload)
+		return w.writeRawSegmentWithChecksumNoPending(frame, 0)
 	}
 	var prefix [segmentHeaderSize + commandFrameHeaderSize]byte
 	frameHeader := prefix[segmentHeaderSize:]
@@ -2031,6 +2131,44 @@ func (w *Writer) flushBufferedCommandFrames() error {
 	if w.f == nil {
 		return w.poisonCommandBuffer(errors.New("commitlog: nil writer"))
 	}
+	if w.cipher != nil {
+		if err := w.bw.Flush(); err != nil {
+			return w.poisonCommandBuffer(err)
+		}
+		for off := 0; off < len(w.commandBuf); {
+			if len(w.commandBuf)-off < segmentHeaderSize {
+				return w.poisonCommandBuffer(ErrCorrupt)
+			}
+			size := int(binary.LittleEndian.Uint32(w.commandBuf[off:off+4]) & segmentLenMask)
+			frameStart := off + segmentHeaderSize
+			frameEnd := frameStart + size
+			if size < commandFrameHeaderSize || frameEnd > len(w.commandBuf) {
+				return w.poisonCommandBuffer(ErrCorrupt)
+			}
+			frame := w.commandBuf[frameStart:frameEnd]
+			payloadLen := int(binary.LittleEndian.Uint32(frame[56:60]))
+			if commandFrameHeaderSize+payloadLen > size {
+				return w.poisonCommandBuffer(ErrCorrupt)
+			}
+			sealed, err := w.sealWALPayloadAt(frame, uint64(w.size))
+			if err != nil {
+				return w.poisonCommandBuffer(err)
+			}
+			if len(sealed) > int(segmentLenMask) {
+				return w.poisonCommandBuffer(ErrRecordTooLarge)
+			}
+			header := w.headerBuf[:]
+			binary.LittleEndian.PutUint32(header[0:4], uint32(len(sealed))|segmentFlagEncrypted)
+			binary.LittleEndian.PutUint32(header[4:8], crc.Checksum(sealed))
+			if err := w.writev([][]byte{header, sealed}); err != nil {
+				return w.poisonCommandBuffer(err)
+			}
+			w.size += int64(segmentHeaderSize) + int64(len(sealed))
+			off = frameEnd
+		}
+		w.trimCommandBufferAfterFlush()
+		return nil
+	}
 	for off := 0; off < len(w.commandBuf); {
 		if len(w.commandBuf)-off < segmentHeaderSize {
 			return w.poisonCommandBuffer(ErrCorrupt)
@@ -2133,16 +2271,46 @@ func (w *Writer) writeSegment(payload []byte) error {
 		}
 	}
 
+	if w.cipher != nil {
+		var plain []byte
+		isCompressed := length&segmentFlagCompressed != 0
+		if isCompressed {
+			need := len(rawLenPrefix) + len(stored)
+			if cap(w.cipherPlainScratch) < need {
+				w.cipherPlainScratch = make([]byte, need)
+			}
+			plain = w.cipherPlainScratch[:need]
+			copy(plain, rawLenPrefix)
+			copy(plain[len(rawLenPrefix):], stored)
+		} else {
+			plain = stored
+		}
+		sealed, err := w.sealWALPayloadAt(plain, uint64(w.size))
+		if err != nil {
+			return err
+		}
+		if len(sealed) > int(segmentLenMask) {
+			return ErrRecordTooLarge
+		}
+		length = uint32(len(sealed)) | segmentFlagEncrypted
+		if isCompressed {
+			length |= segmentFlagCompressed
+		}
+		wantCRC = crc.Checksum(sealed)
+		stored = sealed
+	}
+
 	header := w.headerBuf[:]
 	binary.LittleEndian.PutUint32(header[0:4], length)
 	binary.LittleEndian.PutUint32(header[4:8], wantCRC)
 
 	storedLen := int(length & segmentLenMask)
+	writeRawLenPrefix := length&segmentFlagCompressed != 0 && length&segmentFlagEncrypted == 0
 	if segmentHeaderSize+storedLen >= directSegmentPayloadMinLen {
 		if err := w.bw.Flush(); err != nil {
 			return err
 		}
-		if length&segmentFlagCompressed != 0 {
+		if writeRawLenPrefix {
 			if err := w.writev([][]byte{header, rawLenPrefix, stored}); err != nil {
 				return err
 			}
@@ -2156,7 +2324,7 @@ func (w *Writer) writeSegment(payload []byte) error {
 	if _, err := w.bw.Write(header); err != nil {
 		return err
 	}
-	if length&segmentFlagCompressed != 0 {
+	if writeRawLenPrefix {
 		if _, err := w.bw.Write(rawLenPrefix); err != nil {
 			return err
 		}
@@ -2185,11 +2353,23 @@ func (w *Writer) writeRawSegmentWithChecksumNoPending(payload []byte, wantCRC ui
 		return ErrRecordTooLarge
 	}
 	length := uint32(len(payload))
+	if w.cipher != nil {
+		sealed, err := w.sealWALPayloadAt(payload, uint64(w.size))
+		if err != nil {
+			return err
+		}
+		if len(sealed) > int(segmentLenMask) {
+			return ErrRecordTooLarge
+		}
+		payload = sealed
+		length = uint32(len(sealed)) | segmentFlagEncrypted
+		wantCRC = crc.Checksum(sealed)
+	}
 	header := w.headerBuf[:]
 	binary.LittleEndian.PutUint32(header[0:4], length)
 	binary.LittleEndian.PutUint32(header[4:8], wantCRC)
 
-	storedLen := int(length)
+	storedLen := int(length & segmentLenMask)
 	if segmentHeaderSize+storedLen >= directSegmentPayloadMinLen {
 		if err := w.bw.Flush(); err != nil {
 			return err

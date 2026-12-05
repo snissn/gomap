@@ -410,7 +410,7 @@ func appendColumnVectorGraphQuantizedPreparedAssetWithStableAuthority(assetRootD
 	if closeErr != nil {
 		return columnVectorGraphPreparedQuantizedAsset{}, closeErr
 	}
-	if ref.Namespace != sourceCfg.AssetManager.Namespace || ref.Kind != ColumnAssetKindTCS1TypedColumnPart || ref.Generation != generation || ref.PartID != partID || ref.Length != int64(len(payload)) {
+	if ref.Namespace != sourceCfg.AssetManager.Namespace || ref.Kind != ColumnAssetKindTCS1TypedColumnPart || ref.Generation != generation || ref.PartID != partID || !columnAssetMatchesDecryptedRefLen(int64(len(payload)), ref) {
 		return columnVectorGraphPreparedQuantizedAsset{}, fmt.Errorf("collections: invalid column_graph quantized asset ref %+v", ref)
 	}
 	return columnVectorGraphPreparedQuantizedAsset{Definition: q, Role: role, AssetID: assetID, Config: sourceCfg, Ref: ref, Bytes: ref.Length, Rows: rows, SchemaHash: sourceCfg.SchemaHash}, nil

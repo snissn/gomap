@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/snissn/gomap/TreeDB/internal/crc"
+	"github.com/snissn/gomap/TreeDB/internal/crypto"
 	"github.com/snissn/gomap/TreeDB/internal/limits"
 	"github.com/snissn/gomap/TreeDB/page"
 	templ "github.com/snissn/gomap/TreeDB/template"
@@ -638,13 +639,13 @@ func (f *File) readViaMmapView(ptr page.ValuePtr, verifyCRC bool) ([]byte, error
 		return nil, ErrCorrupt, true
 	}
 
-	if fFlags&FrameFlagCompressed == 0 && readViaMmapViewPrefixCacheEnabled && f.cacheStart.Load() == start {
+	if fFlags&frameFlagEncoded == 0 && readViaMmapViewPrefixCacheEnabled && f.cacheStart.Load() == start {
 		f.cacheMu.Lock()
 		hit := f.cacheStart.Load() == start &&
 			f.cacheK > 0 &&
 			f.cacheLen > 0 &&
 			subIndex < f.cacheK &&
-			(f.cacheFlags&FrameFlagCompressed) == 0
+			(f.cacheFlags&frameFlagEncoded) == 0
 		if hit {
 			cPrefixLen := f.cacheLen
 			valStart := f.cacheOffs[subIndex]
@@ -687,7 +688,7 @@ func (f *File) readViaMmapView(ptr page.ValuePtr, verifyCRC bool) ([]byte, error
 	if limits.MaxRecordSize > 0 && int64(rawLen) > limits.MaxRecordSize {
 		return nil, ErrRecordTooLarge, true
 	}
-	if fFlags&FrameFlagCompressed == 0 && prefixLen+int(rawLen) != int(valueLen) {
+	if fFlags&frameFlagEncoded == 0 && prefixLen+int(rawLen) != int(valueLen) {
 		return nil, ErrCorrupt, true
 	}
 	valStart := offsets[subIndex]
@@ -696,7 +697,10 @@ func (f *File) readViaMmapView(ptr page.ValuePtr, verifyCRC bool) ([]byte, error
 		return nil, ErrCorrupt, true
 	}
 
-	if fFlags&FrameFlagCompressed != 0 {
+	if fFlags&frameFlagEncoded != 0 {
+		if fFlags&FrameFlagEncrypted != 0 && f.cipher == nil {
+			return nil, crypto.ErrMissingKeyRing, true
+		}
 		if val, _, err, hit := f.groupedFrameCacheReadTo(start, verifyCRC, k, &offsets, rawLen, subIndex, nil); hit {
 			if err != nil {
 				return nil, err, true
@@ -723,7 +727,7 @@ func (f *File) readViaMmapView(ptr page.ValuePtr, verifyCRC bool) ([]byte, error
 		// to avoid an intermediate decode scratch + copy.
 		if f.templateLookup == nil && k == 1 && valStart == 0 && valEnd == rawLen {
 			out := make([]byte, 0, int(rawLen))
-			out, err := decodeFramePayloadTo(frame, payload[prefixLen:], f.dictLookup, rawLen, out)
+			out, err := decodeFramePayloadWithCipherTo(frame, payload[prefixLen:], f.dictLookup, f.cipher, f.ID, uint64(start), rawLen, out)
 			if err != nil {
 				return nil, err, true
 			}
@@ -746,7 +750,7 @@ func (f *File) readViaMmapView(ptr page.ValuePtr, verifyCRC bool) ([]byte, error
 			raw = f.takeDecodeScratch(int(rawLen))
 		}
 
-		raw, err := decodeFramePayloadTo(frame, payload[prefixLen:], f.dictLookup, rawLen, raw)
+		raw, err := decodeFramePayloadWithCipherTo(frame, payload[prefixLen:], f.dictLookup, f.cipher, f.ID, uint64(start), rawLen, raw)
 		if err != nil {
 			if pooledRaw {
 				f.releaseDecodeScratch(raw)
@@ -965,7 +969,7 @@ func (f *File) readViaMmapViewTo(ptr page.ValuePtr, verifyCRC bool, dst []byte) 
 	if limits.MaxRecordSize > 0 && int64(rawLen) > limits.MaxRecordSize {
 		return nil, false, ErrRecordTooLarge, true
 	}
-	if fFlags&FrameFlagCompressed == 0 && prefixLen+int(rawLen) != int(valueLen) {
+	if fFlags&frameFlagEncoded == 0 && prefixLen+int(rawLen) != int(valueLen) {
 		return nil, false, ErrCorrupt, true
 	}
 	valStart := offsets[subIndex]
@@ -974,7 +978,10 @@ func (f *File) readViaMmapViewTo(ptr page.ValuePtr, verifyCRC bool, dst []byte) 
 		return nil, false, ErrCorrupt, true
 	}
 
-	if fFlags&FrameFlagCompressed != 0 {
+	if fFlags&frameFlagEncoded != 0 {
+		if fFlags&FrameFlagEncrypted != 0 && f.cipher == nil {
+			return nil, false, crypto.ErrMissingKeyRing, true
+		}
 		if val, usedDst, err, hit := f.groupedFrameCacheReadTo(start, verifyCRC, k, &offsets, rawLen, subIndex, dst); hit {
 			if err != nil {
 				return nil, false, err, true
@@ -990,7 +997,7 @@ func (f *File) readViaMmapViewTo(ptr page.ValuePtr, verifyCRC bool, dst []byte) 
 		}
 	}
 
-	if fFlags&FrameFlagCompressed == 0 {
+	if fFlags&frameFlagEncoded == 0 {
 		srcStart := prefixLen + int(valStart)
 		srcEnd := prefixLen + int(valEnd)
 		if srcStart < 0 || srcEnd < srcStart || srcEnd > len(payload) {
@@ -1028,7 +1035,7 @@ func (f *File) readViaMmapViewTo(ptr page.ValuePtr, verifyCRC bool, dst []byte) 
 		decodeDst = f.takeDecodeScratch(int(rawLen))
 		rawPooled = true
 	}
-	raw, err := decodeFramePayloadTo(frame, payload[prefixLen:], f.dictLookup, rawLen, decodeDst)
+	raw, err := decodeFramePayloadWithCipherTo(frame, payload[prefixLen:], f.dictLookup, f.cipher, f.ID, uint64(start), rawLen, decodeDst)
 	if err != nil {
 		if rawPooled {
 			f.releaseDecodeScratch(decodeDst)
@@ -1161,7 +1168,7 @@ func (f *File) readViaMmapAppend(ptr page.ValuePtr, verifyCRC bool, dst []byte) 
 	}
 	fFlags := frameHeader[1]
 
-	if fFlags&FrameFlagCompressed == 0 {
+	if fFlags&frameFlagEncoded == 0 {
 		subIndex := int(page.ValuePtrSubIndex(ptr))
 		if subIndex < 0 || subIndex >= k {
 			return nil, ErrCorrupt, true
@@ -1175,7 +1182,7 @@ func (f *File) readViaMmapAppend(ptr page.ValuePtr, verifyCRC bool, dst []byte) 
 
 		if f.cacheStart.Load() == start {
 			f.cacheMu.Lock()
-			hit := f.cacheStart.Load() == start && f.cacheK > 0 && f.cacheLen > 0 && subIndex < f.cacheK && f.cacheFlags&FrameFlagCompressed == 0
+			hit := f.cacheStart.Load() == start && f.cacheK > 0 && f.cacheLen > 0 && subIndex < f.cacheK && f.cacheFlags&frameFlagEncoded == 0
 			if hit {
 				cPrefixLen := f.cacheLen
 				valStart := f.cacheOffs[subIndex]
@@ -1285,6 +1292,9 @@ func (f *File) readViaMmapAppend(ptr page.ValuePtr, verifyCRC bool, dst []byte) 
 		return nil, ErrCorrupt, true
 	}
 
+	if fFlags&FrameFlagEncrypted != 0 && f.cipher == nil {
+		return nil, crypto.ErrMissingKeyRing, true
+	}
 	if cachedDst, _, err, hit := f.groupedFrameCacheReadAppend(start, verifyCRC, k, &offsets, rawLen, subIndex, dst); hit {
 		if err != nil {
 			return nil, err, true
@@ -1312,7 +1322,7 @@ func (f *File) readViaMmapAppend(ptr page.ValuePtr, verifyCRC bool, dst []byte) 
 		oldLen := len(dst)
 		noteGrowReadAppendCurrentMmapDirectDecode(int(rawLen))
 		dst = grow(dst, int(rawLen))
-		out, err := decodeFramePayloadTo(frame, payload[prefixLen:], f.dictLookup, rawLen, dst[oldLen:oldLen])
+		out, err := decodeFramePayloadWithCipherTo(frame, payload[prefixLen:], f.dictLookup, f.cipher, f.ID, uint64(start), rawLen, dst[oldLen:oldLen])
 		if err != nil {
 			return nil, err, true
 		}
@@ -1348,7 +1358,7 @@ func (f *File) readViaMmapAppend(ptr page.ValuePtr, verifyCRC bool, dst []byte) 
 	// allocations in random-read parallel miss paths.
 	raw := f.takeDecodeScratch(int(rawLen))
 	pooledRaw := true
-	raw, err := decodeFramePayloadTo(frame, payload[prefixLen:], f.dictLookup, rawLen, raw)
+	raw, err := decodeFramePayloadWithCipherTo(frame, payload[prefixLen:], f.dictLookup, f.cipher, f.ID, uint64(start), rawLen, raw)
 	if err != nil {
 		if pooledRaw {
 			f.releaseDecodeScratch(raw)
