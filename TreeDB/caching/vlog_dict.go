@@ -182,10 +182,6 @@ func (db *DB) valueLogDictTrainingEnabled() bool {
 	if db.dictStore == nil {
 		return false
 	}
-	// Dict compression is only used for split value-log records.
-	if !db.splitValueLogEnabled() {
-		return false
-	}
 	return true
 }
 

@@ -76,21 +76,6 @@ type Opened struct {
 	KV      *treedbadapter.DB
 }
 
-// ParseProfile parses the common downstream profile vocabulary and falls back
-// to fallback for empty or unknown values.
-//
-// Deprecated: use ParsePublicProfile at env/CLI boundaries that must reject
-// deprecated TreeDB profiles.
-func ParseProfile(raw string, fallback treedb.Profile) treedb.Profile {
-	if fallback == "" {
-		fallback = treedb.ProfileCommandWALRelaxed
-	}
-	if profile, ok := treedb.ParseProfile(raw, fallback); ok {
-		return profile
-	}
-	return fallback
-}
-
 // ParsePublicProfile parses the public downstream profile vocabulary. Empty
 // input falls back to fallback, but the fallback must also be a public profile.
 func ParsePublicProfile(raw string, fallback treedb.Profile) (treedb.Profile, error) {

@@ -198,7 +198,6 @@ func BenchmarkComponentNativeRootValueLogAppendWriters(b *testing.B) {
 		b.Run(fmt.Sprintf("writers_%d", width), func(b *testing.B) {
 			db := &DB{
 				closeCh:                  make(chan struct{}),
-				splitValueLog:            true,
 				disableJournal:           true,
 				forceValueLogPointers:    true,
 				valueLogCompressionMode:  uint8(vlogCompressionBlock),

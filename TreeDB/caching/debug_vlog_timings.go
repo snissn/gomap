@@ -49,13 +49,12 @@ func (db *DB) debugVlogEvent(label string, laneID int, lock string) {
 		return
 	}
 	fmt.Fprintf(os.Stderr,
-		"treedb debug vlog_event label=%s lane=%d lock=%s disableJournal=%t relaxedSync=%t splitValueLog=%t\n",
+		"treedb debug vlog_event label=%s lane=%d lock=%s disableJournal=%t relaxedSync=%t splitValueLog=true\n",
 		label,
 		laneID,
 		lock,
 		db.disableJournal,
 		db.relaxedSync,
-		db.splitValueLogEnabled(),
 	)
 }
 
@@ -71,7 +70,7 @@ func (db *DB) debugVlogTiming(label string, laneID int, lock string, waited, dur
 		return
 	}
 	fmt.Fprintf(os.Stderr,
-		"treedb debug vlog_timing label=%s lane=%d lock=%s waited_ms=%.3f dur_ms=%.3f disableJournal=%t relaxedSync=%t splitValueLog=%t\n",
+		"treedb debug vlog_timing label=%s lane=%d lock=%s waited_ms=%.3f dur_ms=%.3f disableJournal=%t relaxedSync=%t splitValueLog=true\n",
 		label,
 		laneID,
 		lock,
@@ -79,6 +78,5 @@ func (db *DB) debugVlogTiming(label string, laneID int, lock string, waited, dur
 		float64(dur.Microseconds())/1000,
 		db.disableJournal,
 		db.relaxedSync,
-		db.splitValueLogEnabled(),
 	)
 }

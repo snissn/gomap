@@ -103,7 +103,7 @@ func waitBool(t *testing.T, ch <-chan bool, label string) bool {
 }
 
 func TestFlushValueLogLane_WaitsForBarrierBeforeDirtyCheck(t *testing.T) {
-	db := &DB{closeCh: make(chan struct{}), splitValueLog: true}
+	db := &DB{closeCh: make(chan struct{})}
 	l := &lane{id: 0}
 	w := &vlogDirtyOrderWriter{}
 	l.vlog = w
@@ -126,7 +126,7 @@ func TestFlushValueLogLane_WaitsForBarrierBeforeDirtyCheck(t *testing.T) {
 }
 
 func TestFlushValueLogLaneWithSize_ReturnsFlushedWriterSize(t *testing.T) {
-	db := &DB{closeCh: make(chan struct{}), splitValueLog: true}
+	db := &DB{closeCh: make(chan struct{})}
 	l := &lane{id: 0}
 	w := &vlogDirtyOrderWriter{size: 4096}
 	l.vlog = w
@@ -145,7 +145,7 @@ func TestFlushValueLogLaneWithSize_ReturnsFlushedWriterSize(t *testing.T) {
 }
 
 func TestAppendValueLog_SetsDirtyBeforeUnlock(t *testing.T) {
-	db := &DB{closeCh: make(chan struct{}), splitValueLog: true}
+	db := &DB{closeCh: make(chan struct{})}
 	l := &lane{id: 0}
 	w := &vlogDirtyOrderWriter{}
 	l.vlog = w
@@ -184,7 +184,7 @@ func TestAppendValueLog_SetsDirtyBeforeUnlock(t *testing.T) {
 }
 
 func TestAppendValueLogOne_DirectSetsDirtyBeforeUnlock(t *testing.T) {
-	db := &DB{closeCh: make(chan struct{}), splitValueLog: true}
+	db := &DB{closeCh: make(chan struct{})}
 	l := &lane{id: 0}
 	w := &vlogDirtyOrderWriter{}
 	l.vlog = w
@@ -221,7 +221,7 @@ func TestAppendValueLogOne_DirectSetsDirtyBeforeUnlock(t *testing.T) {
 }
 
 func TestAppendValueLogOne_QueuedFastPathSetsDirtyBeforeUnlock(t *testing.T) {
-	db := &DB{closeCh: make(chan struct{}), splitValueLog: true}
+	db := &DB{closeCh: make(chan struct{})}
 	l := &lane{id: 0}
 	w := &vlogDirtyOrderWriter{}
 	l.vlog = w

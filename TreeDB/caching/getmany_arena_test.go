@@ -33,10 +33,6 @@ func TestGetMany_MemtablePointerValues_DefensiveCopyAndCapacityCapped(t *testing
 	backendOwnedByDB = true
 	t.Cleanup(func() { _ = cdb.Close() })
 
-	if !cdb.memtableValueLogPointers {
-		t.Fatalf("expected memtableValueLogPointers enabled under ForceValueLogPointers")
-	}
-
 	b := cdb.NewBatch()
 	if err := b.Set([]byte("k1"), []byte("ABCD")); err != nil {
 		t.Fatalf("Set(k1): %v", err)

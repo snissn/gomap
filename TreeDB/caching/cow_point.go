@@ -401,7 +401,7 @@ func (db *DB) WritePrivateCOWInlinePoint(owner *transactionowner.Owner, key, val
 	key = normalizeRawKVPointKey(key)
 	if put {
 		value = normalizeRawKVValue(value)
-		if db.valueLogEnabled() && db.allowValueLogPointers() && db.memtableValueLogPointers && db.shouldWriteViaValueLogForKeyValue(key, value) {
+		if db.valueLogEnabled() && db.allowValueLogPointers() && db.shouldWriteViaValueLogForKeyValue(key, value) {
 			return false, nil
 		}
 	} else {
