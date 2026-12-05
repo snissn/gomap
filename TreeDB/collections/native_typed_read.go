@@ -298,9 +298,9 @@ func (r *NativeJSONRead) reconstructTyped(id, value []byte) (result []byte, resu
 			}
 		}
 		raw := uint64(len(block))
-		compressed := bytes.HasPrefix(block, columnRetainedSemanticStreamV1BlockZSTDMagic)
+		magic, compressed := columnRetainedSemanticStreamV1CompressedBlockMagic(block)
 		if compressed {
-			raw, _, err = readColumnRetainedSemanticStreamV1Uvarint(block, len(columnRetainedSemanticStreamV1BlockZSTDMagic), "zstd raw block length")
+			raw, _, err = readColumnRetainedSemanticStreamV1Uvarint(block, len(magic), "compressed raw block length")
 			if err != nil {
 				return nil, err
 			}

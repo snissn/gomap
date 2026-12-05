@@ -1681,18 +1681,28 @@ bytes[9]  Magic = "crss1blk\0"
 ...       Raw block body above
 ```
 
-or, when compression is smaller and the raw block is within the implementation
-compression limit:
+or, when compression is enabled, smaller than the raw block, and the raw block
+is within the implementation compression limit:
 
 ```text
-bytes[9]  Magic = "crss1zst\0"
+bytes[9]  Magic = "crss1zst\0" | "crss1lz4\0" | "crss1snp\0"
 uvarint   DecodedRawBlockByteLength
-bytes     zstd frame for the complete raw "crss1blk\0" block
+bytes     Compressed payload for the complete raw "crss1blk\0" block:
+            - "crss1zst\0": standard ZSTD frame
+            - "crss1lz4\0": raw LZ4 block (`lz4.CompressBlock` / `lz4.UncompressBlock`)
+            - "crss1snp\0": Snappy block (`snappy.Encode` / `snappy.Decode`)
 ```
 
-Decoders must accept both raw `crss1blk\0` blocks and compressed `crss1zst\0`
-wrappers. A `crss1zst\0` wrapper decodes to one complete raw block, and the
-decoded byte length must exactly match `DecodedRawBlockByteLength`.
+Stored-block codec selection follows `ColumnStoreConfig.TypedColumnSectionCompression`
+(defaulting to ZSTD `crss1zst\0`; explicit `lz4` selects `crss1lz4\0`, `snappy`
+selects `crss1snp\0`, and `none` stores raw `crss1blk\0`). If the compressed
+wrapper is not strictly smaller than the raw block (or the raw block exceeds the
+compression limit), encoders fall back to storing the raw `crss1blk\0` block.
+
+Decoders must accept raw `crss1blk\0` blocks and all three compressed wrappers
+(`crss1zst\0`, `crss1lz4\0`, and `crss1snp\0`). Every compressed wrapper decodes
+to one complete raw `crss1blk\0` block, and the decoded byte length must exactly
+match `DecodedRawBlockByteLength`.
 
 ## 3.3 Collection Text Index Root Payloads
 

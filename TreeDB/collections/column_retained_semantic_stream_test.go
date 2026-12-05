@@ -691,3 +691,116 @@ func BenchmarkColumnRetainedSemanticStreamV2ClusteredStorageBytes(b *testing.B) 
 		b.ReportMetric(float64(lastLeaf+lastValue)/float64(totalDocs), "total_vlog_B/row")
 	})
 }
+
+func TestColumnRetainedSemanticStreamV1StoredBlockCodecsRoundTripAndReopen(t *testing.T) {
+	ctx := context.Background()
+	cases := []struct {
+		name        string
+		compression ColumnStoreTypedColumnCompression
+		wantMagic   []byte
+	}{
+		{name: "zstd", compression: ColumnStoreTypedColumnCompressionDefault, wantMagic: columnRetainedSemanticStreamV1BlockZSTDMagic},
+		{name: "lz4", compression: ColumnStoreTypedColumnCompressionLZ4, wantMagic: columnRetainedSemanticStreamV1BlockLZ4Magic},
+		{name: "snappy", compression: ColumnStoreTypedColumnCompressionSnappy, wantMagic: columnRetainedSemanticStreamV1BlockSnappyMagic},
+		{name: "none", compression: ColumnStoreTypedColumnCompressionNone, wantMagic: columnRetainedSemanticStreamV1BlockMagic},
+	}
+
+	ids, docs := makeHeterogeneousSemanticStreamDocs(512, 0)
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			openDB := func() (*backenddb.DB, func() error, *Collection) {
+				opts := treedb.OptionsFor(treedb.ProfileDurable, dir)
+				opts.DisableBackgroundPrune = true
+				opts.IndexOuterLeavesInValueLog = true
+				opts.ValueLog.PointerThreshold = 1
+				d, cleanup, err := treedb.OpenBackendWithCachedLeafLog(opts)
+				if err != nil {
+					t.Fatalf("OpenBackendWithCachedLeafLog: %v", err)
+				}
+				mgr := NewCollectionManager(d)
+				col, err := mgr.OpenCollection("events")
+				if err != nil {
+					csCfg := semanticStreamV2TestConfig()
+					csCfg.ProfileSupport = ColumnStoreProfileBenchmarkRelaxed
+					csCfg.TypedColumnCompression = tc.compression
+					if _, err := mgr.CreateCollection(&CollectionMeta{
+						Name: "events",
+						Options: CollectionOptions{
+							DocumentFormat:          DocumentFormatJSON,
+							ColumnStore:             csCfg,
+							DataRootStoragePolicy:   RootStorageCompressed,
+							IndexStateStoragePolicy: RootStorageCompressed,
+						},
+					}); err != nil {
+						_ = cleanup()
+						t.Fatalf("CreateCollection: %v", err)
+					}
+					col, err = mgr.OpenCollection("events")
+					if err != nil {
+						_ = cleanup()
+						t.Fatalf("OpenCollection: %v", err)
+					}
+				}
+				return d, cleanup, col
+			}
+
+			d, cleanup, col := openDB()
+			if _, err := col.InsertBatch(ids, docs); err != nil {
+				_ = cleanup()
+				t.Fatalf("InsertBatch: %v", err)
+			}
+
+			// Verify the stored side-root block uses the requested codec magic.
+			snap := d.AcquireSnapshot()
+			catalog, err := col.catalogForSnapshot(snap)
+			if err != nil {
+				_ = snap.Close()
+				_ = cleanup()
+				t.Fatalf("catalogForSnapshot: %v", err)
+			}
+			it, err := collectionIteratorAtCatalogRoot(snap, catalog, collectionRetainedSemanticStreamRootName(catalog.meta.Name), nil, nil, false)
+			if err != nil {
+				_ = snap.Close()
+				_ = cleanup()
+				t.Fatalf("iterator: %v", err)
+			}
+			seenBlocks := 0
+			for ; it.Valid(); it.Next() {
+				val := it.ValueCopy(nil)
+				if !bytes.HasPrefix(val, tc.wantMagic) {
+					_ = it.Close()
+					_ = snap.Close()
+					_ = cleanup()
+					t.Fatalf("codec %s stored block prefix=%q want %q", tc.name, val[:min(len(val), len(tc.wantMagic))], tc.wantMagic)
+				}
+				seenBlocks++
+			}
+			_ = it.Close()
+			_ = snap.Close()
+			if seenBlocks == 0 {
+				_ = cleanup()
+				t.Fatalf("expected at least 1 stored semantic-stream block")
+			}
+
+			if _, err := col.CompactStorage(ctx, CompactStorageOptions{SyncEachPhase: true}); err != nil {
+				_ = cleanup()
+				t.Fatalf("CompactStorage: %v", err)
+			}
+			if err := cleanup(); err != nil {
+				t.Fatalf("Close: %v", err)
+			}
+
+			// Reopen and verify lossless document reconstruction.
+			_, cleanup, col = openDB()
+			defer func() { _ = cleanup() }()
+			for _, idx := range []int{0, 1, 63, 255, 511} {
+				got, err := col.Get(ids[idx])
+				if err != nil {
+					t.Fatalf("Get(%d): %v", idx, err)
+				}
+				assertJSONEqualSemanticStream(t, ids[idx], got, docs[idx])
+			}
+		})
+	}
+}
