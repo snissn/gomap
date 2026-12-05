@@ -13112,6 +13112,9 @@ func (c *Collection) InsertBatchFromWire(ids, documents [][]byte) ([][]byte, err
 // fast path; public callers that need returned IDs should keep using
 // InsertBatch or InsertBatchValidatedBSON.
 func (c *Collection) NativewireInsertBatchNoResultIDs(ids, documents [][]byte, trustedValidBSON bool) error {
+	if c.RLSEnabled() {
+		return ErrRLSMissingPrincipal
+	}
 	if c != nil && c.nativeJSON != nil {
 		if trustedValidBSON && normalizedDocumentFormat(c.currentMeta().Options.DocumentFormat) != DocumentFormatBSON {
 			return errors.New("collections: trusted BSON insert requires BSON document format")
@@ -26484,6 +26487,9 @@ func (c *Collection) FindByCompoundIndexRange(indexName string, opts CompoundInd
 // write-domain read lock while pairing secondary IDs with buffered primary
 // documents, callers must provide a positive Limit.
 func (c *Collection) FindDocumentsByIndexRange(indexName string, opts IndexRangeOptions) ([]DocumentRecord, bool, error) {
+	if c.RLSEnabled() {
+		return nil, false, ErrRLSMissingPrincipal
+	}
 	capHint := defaultIndexRangeResultCap
 	if opts.Limit > 0 && opts.Limit < capHint {
 		capHint = opts.Limit

@@ -422,6 +422,9 @@ var rowGetBufPool = sync.Pool{
 // parsing and zero base64 encoding), and publishes atomically through the
 // collection's standard insert/index/sidecar/Command-WAL path.
 func (c *Collection) InsertRowBatch(ids [][]byte, rows [][]RowValue) (InsertBatchStats, error) {
+	if c.RLSEnabled() {
+		return InsertBatchStats{}, ErrRLSMissingPrincipal
+	}
 	if c == nil {
 		return InsertBatchStats{}, errCollectionNil
 	}
@@ -550,6 +553,9 @@ func (c *Collection) InsertRowBatch(ids [][]byte, rows [][]RowValue) (InsertBatc
 // with zero JSON decoding and zero map allocations. Missing rows return (dst[:0], false, nil).
 // Returned []byte slices are copied so the caller owns them safely after GetRow returns.
 func (c *Collection) GetRow(id []byte, dst []RowValue) ([]RowValue, bool, error) {
+	if c.RLSEnabled() {
+		return dst[:0], false, ErrRLSMissingPrincipal
+	}
 	if c == nil {
 		return dst[:0], false, errCollectionNil
 	}
@@ -912,6 +918,9 @@ func decodeTD1DValueIntoRowValue(col RowColumnDef, raw []byte, pos *int, resolve
 // TemplateV1FieldPatch values, and applies them via byte-splice patching
 // (updating secondary indexes and Command-WAL durability atomically).
 func (c *Collection) PatchRow(id []byte, patches []RowFieldPatch) (modified bool, stats TemplateV1PatchStats, err error) {
+	if c.RLSEnabled() {
+		return false, TemplateV1PatchStats{}, ErrRLSMissingPrincipal
+	}
 	if c == nil {
 		return false, TemplateV1PatchStats{}, errCollectionNil
 	}

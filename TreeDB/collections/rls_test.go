@@ -1863,3 +1863,63 @@ func TestRLS_DeletePointerBackedEmitsPreimage(t *testing.T) {
 		t.Fatalf("wB leaked tenant-a pointer-backed delete event: ok=%v ev=%+v err=%v", ok, evB, err)
 	}
 }
+
+func TestRLS_IndexRangeWireAndRowSchemaFailClosed(t *testing.T) {
+	_, mgr := openRLSTestManager(t)
+	rowMeta := &CollectionMeta{
+		Name: "rls_row_schema_guard",
+		Options: CollectionOptions{
+			Engine:         EngineRow,
+			DocumentFormat: DocumentFormatTemplateV1,
+			RowSchema: &RowSchema{
+				Columns: []RowColumnDef{
+					{Name: "tenant_id", Type: RowColString},
+					{Name: "status", Type: RowColString},
+				},
+			},
+		},
+		Indexes: []IndexDefinition{
+			{Name: "status_idx", Field: "status"},
+		},
+	}
+	if _, err := mgr.CreateCollection(rowMeta); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection("rls_row_schema_guard")
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+	if _, err := col.InsertRowBatch(
+		[][]byte{[]byte("a1")},
+		[][]RowValue{{RowString("tenant-a"), RowString("open")}},
+	); err != nil {
+		t.Fatalf("InsertRowBatch setup: %v", err)
+	}
+
+	col.SetRLSPolicy(RLSPolicy{Enabled: true, TenantField: "tenant_id"})
+
+	if _, _, err := col.FindDocumentsByIndexRange("status_idx", IndexRangeOptions{Limit: 10}); !errors.Is(err, ErrRLSMissingPrincipal) {
+		t.Fatalf("FindDocumentsByIndexRange err=%v, want ErrRLSMissingPrincipal", err)
+	}
+	if err := col.NativewireInsertBatchNoResultIDs(
+		[][]byte{[]byte("b1")},
+		[][]byte{[]byte(`{"tenant_id":"tenant-b","status":"open"}`)},
+		false,
+	); !errors.Is(err, ErrRLSMissingPrincipal) {
+		t.Fatalf("NativewireInsertBatchNoResultIDs err=%v, want ErrRLSMissingPrincipal", err)
+	}
+	if _, err := col.InsertRowBatch(
+		[][]byte{[]byte("b2")},
+		[][]RowValue{{RowString("tenant-b"), RowString("open")}},
+	); !errors.Is(err, ErrRLSMissingPrincipal) {
+		t.Fatalf("InsertRowBatch err=%v, want ErrRLSMissingPrincipal", err)
+	}
+	if _, _, err := col.GetRow([]byte("a1"), nil); !errors.Is(err, ErrRLSMissingPrincipal) {
+		t.Fatalf("GetRow err=%v, want ErrRLSMissingPrincipal", err)
+	}
+	if _, _, err := col.PatchRow([]byte("a1"), []RowFieldPatch{
+		{Column: "tenant_id", Value: RowString("tenant-b")},
+	}); !errors.Is(err, ErrRLSMissingPrincipal) {
+		t.Fatalf("PatchRow err=%v, want ErrRLSMissingPrincipal", err)
+	}
+}
