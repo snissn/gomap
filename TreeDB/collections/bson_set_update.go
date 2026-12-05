@@ -57,13 +57,14 @@ var bsonSetBatchDocumentIDHashSeed = maphash.MakeSeed()
 // updates append their deterministic command frame before returning, and
 // Flush/Close later publishes the covered roots.
 func (c *Collection) UpdateBSONSet(documentID []byte, fields []BSONSetField) (bool, bool, error) {
-	if c != nil && c.manager != nil && c.manager.changeStreamEnabled() {
+	csCaptured := c != nil && c.manager != nil && c.manager.changeStreamEnabled()
+	if csCaptured {
 		c.manager.changeStreamCommitMu.Lock()
 		defer c.manager.changeStreamCommitMu.Unlock()
 	}
 	if c != nil && c.nativeJSON != nil {
 		matched, modified, err := c.nativeUpdateBSONSet(documentID, fields)
-		if err == nil && modified && c.manager.changeStreamEnabled() {
+		if (err == nil || backenddb.CommitPublicationAccepted(err) || errors.Is(err, ErrCommitAmbiguous)) && modified && csCaptured {
 			c.manager.emitChangeEvent(ChangeOpUpdate, c.name, documentID, nil, c.currentDocumentFormat())
 		}
 		return matched, modified, err
@@ -95,7 +96,7 @@ func (c *Collection) UpdateBSONSet(documentID []byte, fields []BSONSetField) (bo
 		matched, modified, err = c.updateBSONSetDirect(documentID, spec)
 	}
 	err = c.invalidateVectorIndexCoverageOnAcceptedMutation(err)
-	if err == nil && modified && c.manager.changeStreamEnabled() {
+	if (err == nil || backenddb.CommitPublicationAccepted(err) || errors.Is(err, ErrCommitAmbiguous)) && modified && csCaptured {
 		c.manager.emitChangeEvent(ChangeOpUpdate, c.name, documentID, nil, c.currentDocumentFormat())
 	}
 	return matched, modified, err
@@ -115,12 +116,13 @@ func (c *Collection) CanParallelNativeBSONSet() bool {
 // keys to serialized batch coalescing.
 func (c *Collection) UpdateBSONSetParallel(documentID []byte, fields []BSONSetField) (matched, modified, contended bool, err error) {
 	if c != nil && c.nativeJSON != nil {
-		if c.manager != nil && c.manager.changeStreamEnabled() {
+		csCaptured := c.manager != nil && c.manager.changeStreamEnabled()
+		if csCaptured {
 			c.manager.changeStreamCommitMu.Lock()
 			defer c.manager.changeStreamCommitMu.Unlock()
 		}
 		matched, modified, _, contended, err = c.nativeUpdateBSONSetWithJournalObserved(documentID, fields, false)
-		if err == nil && modified && c.manager.changeStreamEnabled() {
+		if (err == nil || backenddb.CommitPublicationAccepted(err) || errors.Is(err, ErrCommitAmbiguous)) && modified && csCaptured {
 			c.manager.emitChangeEvent(ChangeOpUpdate, c.name, documentID, nil, c.currentDocumentFormat())
 		}
 		return matched, modified, contended, err
@@ -133,7 +135,8 @@ func (c *Collection) UpdateBSONSetParallel(documentID []byte, fields []BSONSetFi
 // returns any checked journal completion from its final attempt.
 func (c *Collection) UpdateBSONSetWithJournalReceipt(documentID []byte, fields []BSONSetField) (matched, modified bool, completion backenddb.NativeJournalCompletion, err error) {
 	if c != nil && c.nativeJSON != nil && c.manager != nil && c.manager.CanShareStandaloneJournalBoundary() {
-		if c.manager.changeStreamEnabled() {
+		csCaptured := c.manager.changeStreamEnabled()
+		if csCaptured {
 			c.manager.changeStreamCommitMu.Lock()
 			defer c.manager.changeStreamCommitMu.Unlock()
 		}
@@ -141,7 +144,7 @@ func (c *Collection) UpdateBSONSetWithJournalReceipt(documentID []byte, fields [
 		if !c.nativeJSON.db.OwnsNativeJournalCompletion(completion) {
 			completion = backenddb.NativeJournalCompletion{}
 		}
-		if err == nil && modified && c.manager.changeStreamEnabled() {
+		if (err == nil || completion.Installed()) && modified && csCaptured {
 			c.manager.emitChangeEvent(ChangeOpUpdate, c.name, documentID, nil, c.currentDocumentFormat())
 		}
 		return
@@ -219,7 +222,8 @@ func (c *Collection) updateBSONSetDirect(documentID []byte, spec bsonSetUpdate, 
 // value changes in the planning snapshot. This is the BSON-set equivalent of
 // UpdateBatchIfNoSecondaryUniqueIndexChanges.
 func (c *Collection) UpdateBSONSetBatchIfNoSecondaryUniqueIndexChanges(items []BSONSetUpdateBatchItem) ([]UpdateBatchResult, bool, error) {
-	if c != nil && c.manager != nil && c.manager.changeStreamEnabled() {
+	csCaptured := c != nil && c.manager != nil && c.manager.changeStreamEnabled()
+	if csCaptured {
 		c.manager.changeStreamCommitMu.Lock()
 		defer c.manager.changeStreamCommitMu.Unlock()
 	}
@@ -228,7 +232,7 @@ func (c *Collection) UpdateBSONSetBatchIfNoSecondaryUniqueIndexChanges(items []B
 			items = []BSONSetUpdateBatchItem{}
 		}
 		results, batched, err := c.nativeUpdateBatchMode(nil, updateBatchModeNoSecondaryUniqueIndexChanges, items)
-		if err == nil && batched && c.manager.changeStreamEnabled() {
+		if (err == nil || backenddb.CommitPublicationAccepted(err) || errors.Is(err, ErrCommitAmbiguous)) && batched && csCaptured {
 			c.emitBSONSetBatchChangeEvents(items, results)
 		}
 		return results, batched, err
@@ -239,11 +243,12 @@ func (c *Collection) UpdateBSONSetBatchIfNoSecondaryUniqueIndexChanges(items []B
 	admission := &admissionState
 	defer admission.unlock()
 	results, batched, err := c.updateBSONSetBatchSchemaLocked(items, updateBatchModeNoSecondaryUniqueIndexChanges, admission)
-	if err == nil && batched {
+	committed := err == nil && batched
+	if committed {
 		err = commitAmbiguousError("UpdateBSONSetBatchIfNoSecondaryUniqueIndexChanges vector index maintenance", c.notifyVectorIndexesBSONSetUpdateBatch(items, results))
 	}
 	err = c.invalidateVectorIndexCoverageOnAcceptedMutation(err)
-	if err == nil && batched && c.manager.changeStreamEnabled() {
+	if (committed || (batched && (backenddb.CommitPublicationAccepted(err) || errors.Is(err, ErrCommitAmbiguous)))) && csCaptured {
 		c.emitBSONSetBatchChangeEvents(items, results)
 	}
 	return results, batched, err
@@ -264,7 +269,8 @@ func (c *Collection) UpdateBSONSetBatchIfNoSecondaryUniqueIndexChangesWithJourna
 		results, batched, err = c.UpdateBSONSetBatchIfNoSecondaryUniqueIndexChanges(items)
 		return
 	}
-	if c.manager.changeStreamEnabled() {
+	csCaptured := c.manager.changeStreamEnabled()
+	if csCaptured {
 		c.manager.changeStreamCommitMu.Lock()
 		defer c.manager.changeStreamCommitMu.Unlock()
 	}
@@ -275,7 +281,7 @@ func (c *Collection) UpdateBSONSetBatchIfNoSecondaryUniqueIndexChangesWithJourna
 	if !c.nativeJSON.db.OwnsNativeJournalCompletion(completion) {
 		completion = backenddb.NativeJournalCompletion{}
 	}
-	if err == nil && batched && c.manager.changeStreamEnabled() {
+	if (err == nil || completion.Installed()) && batched && csCaptured {
 		c.emitBSONSetBatchChangeEvents(items, results)
 	}
 	return

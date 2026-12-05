@@ -176,6 +176,7 @@ type changeStreamHub struct {
 	trimmedThrough ChangeResumeToken
 	history        []ChangeEvent
 	persistedUpTo  ChangeResumeToken
+	persistDirty   bool
 	watchers       map[*ChangeStream]struct{}
 	closed         bool
 }
@@ -249,11 +250,21 @@ func (h *changeStreamHub) loadPersistedLocked(m *CollectionManager) error {
 	if h.loaded {
 		return nil
 	}
-	h.loaded = true
 	db := m.backendDBForChangeStream()
-	if db == nil || db.IsClosing() {
+	if db == nil {
+		h.loaded = true
 		return nil
 	}
+	if db.IsClosing() {
+		return backenddb.ErrClosed
+	}
+
+	historyPersist := h.historyPersist
+	lastLSN := h.lastLSN
+	lastToken := h.lastToken
+	trimmedThrough := h.trimmedThrough
+	maxHistory := h.maxHistory
+	persistedUpTo := h.persistedUpTo
 
 	rawMeta, err := db.GetSystem([]byte(systemChangeStreamMetaKey))
 	if err != nil && !errors.Is(err, tree.ErrKeyNotFound) {
@@ -261,73 +272,80 @@ func (h *changeStreamHub) loadPersistedLocked(m *CollectionManager) error {
 	}
 	if len(rawMeta) > 0 {
 		var meta changeStreamPersistedMeta
-		if err := json.Unmarshal(rawMeta, &meta); err == nil {
-			if meta.HistoryPersist {
-				h.historyPersist = true
-			}
-			if meta.LastLSN > h.lastLSN {
-				h.lastLSN = meta.LastLSN
-			}
-			if meta.LastToken.Compare(h.lastToken) > 0 {
-				h.lastToken = meta.LastToken
-			}
-			if meta.TrimmedThrough.Compare(h.trimmedThrough) > 0 {
-				h.trimmedThrough = meta.TrimmedThrough
-			}
-			if meta.MaxEvents > 0 {
-				h.maxHistory = meta.MaxEvents
-			}
-			h.persistedUpTo = h.lastToken
+		if err := json.Unmarshal(rawMeta, &meta); err != nil {
+			return fmt.Errorf("collections: corrupt change stream metadata %q: %w", systemChangeStreamMetaKey, err)
+		}
+		if meta.HistoryPersist {
+			historyPersist = true
+		}
+		if meta.LastLSN > lastLSN {
+			lastLSN = meta.LastLSN
+		}
+		if meta.LastToken.Compare(lastToken) > 0 {
+			lastToken = meta.LastToken
+		}
+		if meta.TrimmedThrough.Compare(trimmedThrough) > 0 {
+			trimmedThrough = meta.TrimmedThrough
+		}
+		if meta.MaxEvents > 0 {
+			maxHistory = meta.MaxEvents
+		}
+		if lastToken.Compare(persistedUpTo) > 0 {
+			persistedUpTo = lastToken
 		}
 	}
-
-	snap := db.AcquireSnapshot()
-	if snap == nil {
-		return nil
-	}
-	defer func() { _ = snap.Close() }()
-	state, ok := snap.StateToken()
-	if !ok || state.SystemRootPageID == 0 {
-		return nil
-	}
-
-	prefix := []byte(systemChangeStreamEventPrefix)
-	it, err := snap.IteratorAtRootWithOptions(state.SystemRootPageID, prefix, prefixEnd(prefix), backenddb.IteratorOptions{})
-	if errors.Is(err, tree.ErrKeyNotFound) {
-		return nil
-	}
-	if err != nil {
-		return err
-	}
-	defer func() { _ = it.Close() }()
 
 	var loaded []ChangeEvent
-	for it.Valid() {
-		if !bytes.HasPrefix(it.UnsafeKey(), prefix) {
-			break
-		}
-		if !it.IsDeleted() {
-			val := it.ValueCopy(nil)
-			var ev ChangeEvent
-			if err := json.Unmarshal(val, &ev); err == nil {
-				loaded = append(loaded, ev)
-				if ev.Token.LSN > h.lastLSN {
-					h.lastLSN = ev.Token.LSN
+	snap := db.AcquireSnapshot()
+	if snap != nil {
+		defer func() { _ = snap.Close() }()
+		if state, ok := snap.StateToken(); ok && state.SystemRootPageID != 0 {
+			prefix := []byte(systemChangeStreamEventPrefix)
+			it, err := snap.IteratorAtRootWithOptions(state.SystemRootPageID, prefix, prefixEnd(prefix), backenddb.IteratorOptions{})
+			if err != nil && !errors.Is(err, tree.ErrKeyNotFound) {
+				return err
+			}
+			if err == nil {
+				defer func() { _ = it.Close() }()
+				for it.Valid() {
+					if !bytes.HasPrefix(it.UnsafeKey(), prefix) {
+						break
+					}
+					if !it.IsDeleted() {
+						val := it.ValueCopy(nil)
+						var ev ChangeEvent
+						if err := json.Unmarshal(val, &ev); err != nil {
+							return fmt.Errorf("collections: corrupt change stream event %q: %w", string(it.UnsafeKey()), err)
+						}
+						loaded = append(loaded, ev)
+						if ev.Token.LSN > lastLSN {
+							lastLSN = ev.Token.LSN
+						}
+						if ev.Token.Compare(lastToken) > 0 {
+							lastToken = ev.Token
+						}
+					}
+					it.Next()
 				}
-				if ev.Token.Compare(h.lastToken) > 0 {
-					h.lastToken = ev.Token
+				if err := it.Error(); err != nil {
+					return err
 				}
 			}
 		}
-		it.Next()
 	}
-	if err := it.Error(); err != nil {
-		return err
-	}
+
+	h.historyPersist = historyPersist
+	h.lastLSN = lastLSN
+	h.lastToken = lastToken
+	h.trimmedThrough = trimmedThrough
+	h.maxHistory = maxHistory
 	if len(loaded) > 0 {
 		h.history = loaded
 		h.persistedUpTo = loaded[len(loaded)-1].Token
+	} else {
+		h.persistedUpTo = persistedUpTo
 	}
+	h.loaded = true
 	return nil
 }
 
@@ -347,25 +365,65 @@ func (m *CollectionManager) EnableChangeStreamHistory(maxEvents int) error {
 	}
 	hub := m.getChangeStreamHub()
 	hub.mu.Lock()
-	defer hub.mu.Unlock()
 	if hub.closed {
+		hub.mu.Unlock()
 		return backenddb.ErrClosed
 	}
 	if err := hub.loadPersistedLocked(m); err != nil {
+		hub.mu.Unlock()
 		return err
 	}
+
+	prevHistoryPersist := hub.historyPersist
+	prevMaxHistory := hub.maxHistory
+	prevTrimmedThrough := hub.trimmedThrough
+	prevHistory := hub.history
+	prevPersistDirty := hub.persistDirty
+
+	var evictedFromKV []ChangeEvent
+	nextHistory := hub.history
+	if len(hub.history) > maxEvents {
+		evicted := hub.history[:len(hub.history)-maxEvents]
+		if evicted[len(evicted)-1].Token.Compare(hub.trimmedThrough) > 0 {
+			hub.trimmedThrough = evicted[len(evicted)-1].Token
+		}
+		if !hub.persistedUpTo.IsZero() {
+			for i := range evicted {
+				if evicted[i].Token.Compare(hub.persistedUpTo) <= 0 {
+					evictedFromKV = append(evictedFromKV, evicted[i])
+				}
+			}
+		}
+		nextHistory = append([]ChangeEvent(nil), hub.history[len(hub.history)-maxEvents:]...)
+	}
+
+	var pending []ChangeEvent
+	for i := range nextHistory {
+		if nextHistory[i].Token.Compare(hub.persistedUpTo) > 0 {
+			pending = append(pending, nextHistory[i])
+		}
+	}
+
 	hub.historyPersist = true
 	hub.maxHistory = maxEvents
-	var evicted []ChangeEvent
-	if len(hub.history) > maxEvents {
-		evicted = hub.history[:len(hub.history)-maxEvents]
-		hub.trimmedThrough = evicted[len(evicted)-1].Token
-		hub.history = append([]ChangeEvent(nil), hub.history[len(hub.history)-maxEvents:]...)
-	}
-	if err := hub.persistDeltaLocked(m, nil, evicted); err != nil {
+	hub.history = nextHistory
+	if err := hub.persistDeltaLocked(m, pending, evictedFromKV); err != nil {
+		hub.historyPersist = prevHistoryPersist
+		hub.maxHistory = prevMaxHistory
+		hub.trimmedThrough = prevTrimmedThrough
+		hub.history = prevHistory
+		hub.persistDirty = prevPersistDirty
+		hub.mu.Unlock()
 		return err
 	}
+	hub.persistDirty = false
 	m.changeStreamActive.Store(true)
+	hub.mu.Unlock()
+
+	// Establish a happens-before barrier with any in-flight mutation that began
+	// before activation flipped changeStreamActive to true.
+	m.changeStreamCommitMu.Lock()
+	m.changeStreamCommitMu.Unlock()
 	return nil
 }
 
@@ -375,33 +433,43 @@ func (m *CollectionManager) EnableChangeStreamHistory(maxEvents int) error {
 // history and activates change-stream capture before any mutations are admitted.
 // When no meta record exists or historyPersist is false, changeStreamActive
 // remains false to preserve the zero-overhead inactive write fast path.
-func (m *CollectionManager) restoreChangeStreamHistoryOnOpen() {
+func (m *CollectionManager) restoreChangeStreamHistoryOnOpen() error {
 	if m == nil {
-		return
+		return nil
 	}
 	db := m.backendDBForChangeStream()
 	if db == nil || db.IsClosing() {
-		return
+		return nil
 	}
 	rawMeta, err := db.GetSystem([]byte(systemChangeStreamMetaKey))
-	if err != nil || len(rawMeta) == 0 {
-		return
+	if errors.Is(err, tree.ErrKeyNotFound) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if len(rawMeta) == 0 {
+		return nil
 	}
 	var meta changeStreamPersistedMeta
-	if err := json.Unmarshal(rawMeta, &meta); err != nil || !meta.HistoryPersist {
-		return
+	if err := json.Unmarshal(rawMeta, &meta); err != nil {
+		return fmt.Errorf("collections: corrupt change stream metadata %q: %w", systemChangeStreamMetaKey, err)
+	}
+	if !meta.HistoryPersist {
+		return nil
 	}
 	hub := m.getChangeStreamHub()
 	hub.mu.Lock()
 	defer hub.mu.Unlock()
 	if hub.closed {
-		return
+		return nil
 	}
 	if err := hub.loadPersistedLocked(m); err != nil {
-		return
+		return err
 	}
 	hub.historyPersist = true
 	m.changeStreamActive.Store(true)
+	return nil
 }
 
 // Watch opens a resumable ChangeStream on this CollectionManager.
@@ -441,11 +509,12 @@ func (m *CollectionManager) Watch(ctx context.Context, opts WatchOptions) (*Chan
 
 	hub := m.getChangeStreamHub()
 	hub.mu.Lock()
-	defer hub.mu.Unlock()
 	if hub.closed || m.isClosing() {
+		hub.mu.Unlock()
 		return nil, backenddb.ErrClosed
 	}
 	if err := hub.loadPersistedLocked(m); err != nil {
+		hub.mu.Unlock()
 		return nil, err
 	}
 
@@ -456,9 +525,11 @@ func (m *CollectionManager) Watch(ctx context.Context, opts WatchOptions) (*Chan
 		// Fail closed if the requested resume token was trimmed or lies beyond
 		// the known commit horizon.
 		if !hub.trimmedThrough.IsZero() && tok.Compare(hub.trimmedThrough) <= 0 {
+			hub.mu.Unlock()
 			return nil, ErrChangeStreamHistoryLost
 		}
 		if tok.Compare(hub.lastToken) > 0 {
+			hub.mu.Unlock()
 			return nil, ErrChangeStreamHistoryLost
 		}
 		initialToken = tok
@@ -484,7 +555,13 @@ func (m *CollectionManager) Watch(ctx context.Context, opts WatchOptions) (*Chan
 		cs.notify <- struct{}{}
 	}
 	hub.watchers[cs] = struct{}{}
-	m.changeStreamActive.Store(true)
+	wasActive := m.changeStreamActive.Swap(true)
+	hub.mu.Unlock()
+
+	if !wasActive {
+		m.changeStreamCommitMu.Lock()
+		m.changeStreamCommitMu.Unlock()
+	}
 	return cs, nil
 }
 
@@ -612,6 +689,28 @@ func (cs *ChangeStream) ResumeToken() ChangeResumeToken {
 	return tok
 }
 
+// LatestScannedToken returns the latest committed manager token when this
+// stream has no buffered matching events waiting to be consumed; otherwise it
+// returns the last delivered token of this stream.
+func (cs *ChangeStream) LatestScannedToken() ChangeResumeToken {
+	if cs == nil {
+		return ChangeResumeToken{}
+	}
+	if cs.manager == nil {
+		return cs.ResumeToken()
+	}
+	hub := cs.manager.getChangeStreamHub()
+	hub.mu.Lock()
+	cs.mu.Lock()
+	tok := cs.lastToken
+	if !cs.closed && cs.overflowErr == nil && cs.head == len(cs.queue) && hub.lastToken.Compare(tok) > 0 {
+		tok = hub.lastToken
+	}
+	cs.mu.Unlock()
+	hub.mu.Unlock()
+	return tok
+}
+
 // Close unregisters the ChangeStream and wakes any blocked Next call.
 func (cs *ChangeStream) Close() error {
 	if cs == nil {
@@ -657,8 +756,11 @@ func (h *changeStreamHub) disableCaptureLocked(m *CollectionManager) {
 		clear(h.history)
 		h.history = h.history[:0]
 	}
-	if len(evicted) > 0 || !h.persistedUpTo.IsZero() {
-		_ = h.persistDeltaLocked(m, nil, evicted)
+	if len(evicted) > 0 || !h.persistedUpTo.IsZero() || !h.trimmedThrough.IsZero() {
+		if err := h.persistDeltaLocked(m, nil, evicted); err == nil {
+			h.persistedUpTo = ChangeResumeToken{}
+			h.persistDirty = false
+		}
 	}
 }
 
@@ -785,8 +887,29 @@ func (m *CollectionManager) emitChangeEvents(drafts []changeEventDraft) {
 		}
 	}
 
+	var evictedFromKV []ChangeEvent
+	if len(evictedPersisted) > 0 && !hub.persistedUpTo.IsZero() {
+		for i := range evictedPersisted {
+			if evictedPersisted[i].Token.Compare(hub.persistedUpTo) <= 0 {
+				evictedFromKV = append(evictedFromKV, evictedPersisted[i])
+			}
+		}
+	}
 	if hub.historyPersist {
-		_ = hub.persistDeltaLocked(m, retainedEmitted, evictedPersisted)
+		if err := hub.persistDeltaLocked(m, retainedEmitted, evictedFromKV); err != nil {
+			if hub.lastToken.Compare(hub.trimmedThrough) > 0 {
+				hub.trimmedThrough = hub.lastToken
+			}
+			clear(hub.history)
+			hub.history = hub.history[:0]
+			hub.persistDirty = true
+		} else {
+			hub.persistDirty = false
+		}
+	} else if len(evictedFromKV) > 0 {
+		if err := hub.persistDeltaLocked(m, nil, evictedFromKV); err != nil {
+			hub.persistDirty = true
+		}
 	}
 
 	for w := range hub.watchers {
@@ -813,7 +936,7 @@ func (h *changeStreamHub) persistDeltaLocked(m *CollectionManager, added, evicte
 	for i := range added {
 		raw, err := json.Marshal(added[i])
 		if err != nil {
-			continue
+			return fmt.Errorf("collections: marshal change stream event %s: %w", added[i].Token.EncodeHex(), err)
 		}
 		ops = append(ops, backenddb.SystemKVOp{
 			Key:   changeStreamEventKey(added[i].Token),
@@ -828,19 +951,20 @@ func (h *changeStreamHub) persistDeltaLocked(m *CollectionManager, added, evicte
 		MaxEvents:      h.maxHistory,
 	}
 	rawMeta, err := json.Marshal(meta)
-	if err == nil {
-		ops = append(ops, backenddb.SystemKVOp{
-			Key:   []byte(systemChangeStreamMetaKey),
-			Value: rawMeta,
-		})
+	if err != nil {
+		return fmt.Errorf("collections: marshal change stream metadata: %w", err)
 	}
+	ops = append(ops, backenddb.SystemKVOp{
+		Key:   []byte(systemChangeStreamMetaKey),
+		Value: rawMeta,
+	})
 	if len(ops) == 0 {
 		return nil
 	}
-	if err := db.ApplySystemOps(ops, false); err != nil {
+	if err := db.ApplySystemOps(ops, db.CommandWALEnabled()); err != nil {
 		return err
 	}
-	if len(added) > 0 {
+	if len(added) > 0 && added[len(added)-1].Token.Compare(h.persistedUpTo) > 0 {
 		h.persistedUpTo = added[len(added)-1].Token
 	}
 	return nil
@@ -860,16 +984,21 @@ func (m *CollectionManager) closeChangeStreams() {
 	hub.mu.Lock()
 	hub.closed = true
 	m.changeStreamActive.Store(false)
-	// Flush any unpersisted retained history so clean Close + reopen preserves
-	// resume tokens even when EnableChangeStreamHistory was not called explicitly.
-	if len(hub.history) > 0 && hub.lastToken.Compare(hub.persistedUpTo) > 0 {
+	if !hub.historyPersist {
+		// Record a durable loss boundary so reopening without durable history
+		// fails closed instead of silently skipping mutations committed before
+		// the next Watch.
+		hub.disableCaptureLocked(m)
+	} else if (len(hub.history) > 0 && hub.lastToken.Compare(hub.persistedUpTo) > 0) || hub.persistDirty {
 		var pending []ChangeEvent
 		for i := range hub.history {
 			if hub.history[i].Token.Compare(hub.persistedUpTo) > 0 {
 				pending = append(pending, hub.history[i])
 			}
 		}
-		_ = hub.persistDeltaLocked(m, pending, nil)
+		if err := hub.persistDeltaLocked(m, pending, nil); err == nil {
+			hub.persistDirty = false
+		}
 	}
 	watchers := make([]*ChangeStream, 0, len(hub.watchers))
 	for w := range hub.watchers {

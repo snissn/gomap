@@ -2848,7 +2848,8 @@ func (c *Collection) updateTemplateV1PatchBatchValidated(items []TemplateV1Patch
 			}
 		}
 	}
-	if c.manager != nil && c.manager.changeStreamEnabled() {
+	csCaptured := c.manager != nil && c.manager.changeStreamEnabled()
+	if csCaptured {
 		c.manager.changeStreamCommitMu.Lock()
 		defer c.manager.changeStreamCommitMu.Unlock()
 	}
@@ -2862,7 +2863,7 @@ func (c *Collection) updateTemplateV1PatchBatchValidated(items []TemplateV1Patch
 	} else {
 		results, stats, err = c.legacyUpdateTemplateV1PatchBatch(items, trustedRowSchema)
 	}
-	if err == nil && c.manager != nil && c.manager.changeStreamEnabled() {
+	if (err == nil || backenddb.CommitPublicationAccepted(err) || errors.Is(err, ErrCommitAmbiguous)) && csCaptured {
 		c.emitTemplateV1PatchBatchChangeEvents(items, results)
 	}
 	return results, stats, err
@@ -3501,7 +3502,8 @@ func (t *NativeJSONTxn) updateTemplateV1PatchBatchInto(name string, items []Temp
 }
 
 func (c *Collection) legacyUpdateTemplateV1PatchSingle(docID []byte, patches []TemplateV1FieldPatch, trustedRowSchema bool) (matched, modified bool, stats TemplateV1PatchStats, err error) {
-	if c != nil && c.manager != nil && c.manager.changeStreamEnabled() {
+	csCaptured := c != nil && c.manager != nil && c.manager.changeStreamEnabled()
+	if csCaptured {
 		c.manager.changeStreamCommitMu.Lock()
 		defer c.manager.changeStreamCommitMu.Unlock()
 	}
@@ -3566,7 +3568,7 @@ func (c *Collection) legacyUpdateTemplateV1PatchSingle(docID []byte, patches []T
 	if !matched {
 		return false, false, TemplateV1PatchStats{}, nil
 	}
-	if modified && c.manager != nil && c.manager.changeStreamEnabled() {
+	if modified && csCaptured {
 		c.manager.emitChangeEvent(ChangeOpUpdate, c.name, docID, nil, c.currentDocumentFormat())
 	}
 	return matched, modified, attemptStats, nil

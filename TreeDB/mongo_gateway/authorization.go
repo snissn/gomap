@@ -759,6 +759,9 @@ func commandAuthorizationTarget(name string, command wire.Document) (authorizati
 	if err != nil {
 		return target, err
 	}
+	if name == "getMore" && bytes.Equal(collection, []byte("$cmd.aggregate")) {
+		return target, nil
+	}
 	target.collectionRaw = collection
 	return target, nil
 }

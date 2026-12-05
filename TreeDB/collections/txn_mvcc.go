@@ -616,7 +616,8 @@ func (tx *Transaction) commitWithCommandWALIntent(ctx context.Context, replayInt
 		return backenddb.ErrClosed
 	}
 
-	if replayIntent == nil && m.changeStreamEnabled() {
+	csCaptured := replayIntent == nil && m.changeStreamEnabled()
+	if csCaptured {
 		m.changeStreamCommitMu.Lock()
 		defer m.changeStreamCommitMu.Unlock()
 	}
@@ -646,7 +647,7 @@ func (tx *Transaction) commitWithCommandWALIntent(ctx context.Context, replayInt
 
 	newSeq := m.txnSeq.Add(1)
 	tx.recordCommittedKeysLocked(newSeq)
-	if m.changeStreamEnabled() {
+	if csCaptured {
 		tx.emitChangeStreamEventsLocked()
 	}
 	if closeErr := tx.closeLocked(true); closeErr != nil {

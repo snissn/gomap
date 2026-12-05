@@ -156,12 +156,14 @@ func (c *Collection) nativeInsertBatchWithJournal(ids, documents [][]byte, reque
 }
 
 func (c *Collection) nativeInsertBatchWithJournalTrusted(ids, documents [][]byte, requested *CollectionInsertStats, projection *trustedFloat32Projection, returnResultIDs, retryProjectedGeneration, trustedBSON bool, journal *nativeOperationJournal) (outIDs [][]byte, outErr error) {
-	if c != nil && c.manager != nil && c.manager.changeStreamEnabled() {
+	csCaptured := c != nil && c.manager != nil && c.manager.changeStreamEnabled()
+	if csCaptured {
 		c.manager.changeStreamCommitMu.Lock()
 		defer c.manager.changeStreamCommitMu.Unlock()
 	}
 	defer func() {
-		if outErr == nil && c != nil && c.manager.changeStreamEnabled() && len(documents) > 0 {
+		installed := outErr == nil || (journal != nil && journal.completion.Installed())
+		if installed && csCaptured && len(documents) > 0 {
 			c.emitInsertBatchChangeEvents(outIDs, ids, documents)
 		}
 	}()
@@ -532,12 +534,14 @@ func (v *CollectionReadView) fetchNativeDocuments(ids [][]byte, opts DocumentFet
 // The existing public encoder uses the SAME private native transaction. Learned
 // IDs become caller state only after original publication succeeds.
 func (c *Collection) nativeInsertTemplateBatch(ids, documents [][]byte, encoder *TemplateV1Encoder) (result [][]byte, resultErr error) {
-	if c != nil && c.manager != nil && c.manager.changeStreamEnabled() {
+	csCaptured := c != nil && c.manager != nil && c.manager.changeStreamEnabled()
+	if csCaptured {
 		c.manager.changeStreamCommitMu.Lock()
 		defer c.manager.changeStreamCommitMu.Unlock()
 	}
+	committed := false
 	defer func() {
-		if resultErr == nil && c != nil && c.manager.changeStreamEnabled() && len(documents) > 0 {
+		if (resultErr == nil || committed) && csCaptured && len(documents) > 0 {
 			c.emitInsertBatchChangeEvents(result, ids, documents)
 		}
 	}()
@@ -577,6 +581,7 @@ func (c *Collection) nativeInsertTemplateBatch(ids, documents [][]byte, encoder 
 	if err = tx.Commit(); err != nil {
 		return nil, err
 	}
+	committed = true
 	encoder.learnTemplateV1Templates(c, learned)
 	return result, nil
 }

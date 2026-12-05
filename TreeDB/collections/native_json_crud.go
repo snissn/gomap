@@ -282,7 +282,7 @@ func bsonSetFieldsMayTouchSecondaryUniqueIndex(meta CollectionMeta, items []BSON
 	}
 	return false
 }
-func (c *Collection) nativeDeleteBatch(ids [][]byte) (count int, resultErr error) {
+func (c *Collection) nativeDeleteBatch(ids [][]byte, csCaptured bool) (count int, resultErr error) {
 	if c.manager.isClosing() {
 		return 0, backenddb.ErrClosed
 	}
@@ -307,7 +307,7 @@ func (c *Collection) nativeDeleteBatch(ids [][]byte) (count int, resultErr error
 		return 0, nil
 	}
 	var deletedIDs [][]byte
-	if count > 0 && c.manager.changeStreamEnabled() && tx.members[0].PayloadFormat == commitlog.PayloadFormatCollectionDeleteBatchByIDV1 {
+	if count > 0 && csCaptured && tx.members[0].PayloadFormat == commitlog.PayloadFormatCollectionDeleteBatchByIDV1 {
 		if decoded, decErr := commitlog.DecodeCollectionDeleteBatchByIDPayload(tx.members[0].Payload); decErr == nil {
 			deletedIDs = decoded.IDs
 		}

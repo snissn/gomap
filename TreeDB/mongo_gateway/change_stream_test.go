@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/snissn/gomap/TreeDB/collections"
+	"github.com/snissn/gomap/TreeDB/mongo_gateway/wire"
 	"go.mongodb.org/mongo-driver/v2/bson"
 )
 
@@ -116,14 +117,17 @@ func TestMongoChangeStream_CollectionWatchInsertUpdateDeleteDrop(t *testing.T) {
 		{Key: "$db", Value: "app"},
 	})
 	nextID, _, events, postTok := extractCursorFromResp(t, moreResp, "nextBatch")
-	if nextID != cursorID {
-		t.Fatalf("cursor id changed: %d vs %d", nextID, cursorID)
+	if nextID != 0 {
+		t.Fatalf("expected cursor id=0 after collection drop + invalidate, got %d", nextID)
 	}
 	if len(postTok) == 0 {
 		t.Fatal("expected postBatchResumeToken")
 	}
-	if len(events) != 4 {
-		t.Fatalf("expected 4 events (insert, update, delete, drop), got %d: %v", len(events), events)
+	if len(events) != 5 {
+		t.Fatalf("expected 5 events (insert, update, delete, drop, invalidate), got %d: %v", len(events), events)
+	}
+	if invOp, _ := events[4].Lookup("operationType").StringValueOK(); invOp != "invalidate" {
+		t.Fatalf("event[4].operationType=%q, want invalidate", invOp)
 	}
 	wantOps := []string{"insert", "update", "delete", "drop"}
 	for i, want := range wantOps {
@@ -1007,5 +1011,228 @@ func TestMongoChangeStream_ExplicitZeroBatchSizeEmptyFirstBatch(t *testing.T) {
 	id1, _ := dk1.Lookup("_id").StringValueOK()
 	if id0 != "z2" || id1 != "z3" {
 		t.Fatalf("nextBatch IDs=[%q %q], want [z2 z3]", id0, id1)
+	}
+}
+
+func TestMongoChangeStream_ProjectExcludingIDRejected(t *testing.T) {
+	server := newMongoCompatibilityMatrixServer(t)
+
+	cases := []struct {
+		name string
+		proj bson.D
+	}{
+		{name: "id_zero", proj: bson.D{{Key: "_id", Value: int32(0)}, {Key: "operationType", Value: int32(1)}}},
+		{name: "id_false", proj: bson.D{{Key: "_id", Value: false}, {Key: "operationType", Value: int32(1)}}},
+		{name: "id_data_zero", proj: bson.D{{Key: "_id._data", Value: int32(0)}}},
+	}
+	for i, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			resp := serveCommand(t, server, int32(500+i), bson.D{
+				{Key: "aggregate", Value: "proj_items"},
+				{Key: "pipeline", Value: bson.A{
+					bson.D{{Key: "$changeStream", Value: bson.D{}}},
+					bson.D{{Key: "$project", Value: tc.proj}},
+				}},
+				{Key: "cursor", Value: bson.D{}},
+				{Key: "$db", Value: "app"},
+			})
+			assertCommandErrorCode(t, resp, commandCodeBadValue, "BadValue")
+		})
+	}
+}
+
+func TestMongoChangeStream_RegisterAfterCloseRejected(t *testing.T) {
+	server := newMongoCompatibilityMatrixServer(t)
+	cmdDoc, err := marshalDocument(bson.D{
+		{Key: "aggregate", Value: "closed_items"},
+		{Key: "pipeline", Value: bson.A{
+			bson.D{{Key: "$changeStream", Value: bson.D{}}},
+		}},
+		{Key: "cursor", Value: bson.D{}},
+		{Key: "$db", Value: "app"},
+	})
+	if err != nil {
+		t.Fatalf("marshalDocument: %v", err)
+	}
+	stageDoc, err := marshalDocument(bson.D{{Key: "$changeStream", Value: bson.D{}}})
+	if err != nil {
+		t.Fatalf("marshalDocument stage: %v", err)
+	}
+	// Simulate shutdown starting right before cursor registration.
+	server.closed.Store(true)
+	resp, err := server.changeStreamAggregateResponse(context.Background(), cmdDoc, []wire.Document{stageDoc}, 510)
+	if err != nil {
+		t.Fatalf("changeStreamAggregateResponse: %v", err)
+	}
+	assertCommandErrorCode(t, bson.Raw(resp), commandCodeShutdownInProgress, "ShutdownInProgress")
+	if server.cursorCount.Load() != 0 {
+		t.Fatalf("expected 0 registered cursors after shutdown, got %d", server.cursorCount.Load())
+	}
+}
+
+func TestMongoChangeStream_EmptyBatchAdvancesPostBatchResumeToken(t *testing.T) {
+	server := newMongoCompatibilityMatrixServer(t)
+
+	if err := server.Collections.EnableChangeStreamHistory(2); err != nil {
+		t.Fatalf("EnableChangeStreamHistory: %v", err)
+	}
+	// Open a watch on quiet collection.
+	aggResp := serveCommand(t, server, 520, bson.D{
+		{Key: "aggregate", Value: "quiet"},
+		{Key: "pipeline", Value: bson.A{
+			bson.D{{Key: "$changeStream", Value: bson.D{}}},
+		}},
+		{Key: "cursor", Value: bson.D{}},
+		{Key: "$db", Value: "app"},
+	})
+	curID, _, _, initTok := extractCursorFromResp(t, aggResp, "firstBatch")
+	initHex, _ := initTok.Lookup("_data").StringValueOK()
+
+	// Perform 4 writes on an unrelated collection, trimming global history past initTok.
+	for i := 0; i < 4; i++ {
+		insResp := serveCommand(t, server, 521, bson.D{
+			{Key: "insert", Value: "noisy"},
+			{Key: "documents", Value: bson.A{bson.D{{Key: "_id", Value: fmt.Sprintf("n%d", i)}, {Key: "v", Value: i}}}},
+			{Key: "$db", Value: "app"},
+		})
+		assertOK(t, insResp)
+	}
+
+	// getMore on quiet collection returns empty nextBatch, but postBatchResumeToken must advance.
+	gmResp := serveCommand(t, server, 520, bson.D{
+		{Key: "getMore", Value: curID},
+		{Key: "collection", Value: "quiet"},
+		{Key: "$db", Value: "app"},
+	})
+	_, _, nextBatch, postTok := extractCursorFromResp(t, gmResp, "nextBatch")
+	if len(nextBatch) != 0 {
+		t.Fatalf("expected empty nextBatch on quiet collection, got %d", len(nextBatch))
+	}
+	postHex, _ := postTok.Lookup("_data").StringValueOK()
+	if postHex == initHex {
+		t.Fatalf("expected postBatchResumeToken to advance beyond %q after unrelated writes", initHex)
+	}
+
+	// Resuming a new watch with postTok must succeed (not code 286 ChangeStreamHistoryLost).
+	resumeResp := serveCommand(t, server, 522, bson.D{
+		{Key: "aggregate", Value: "quiet"},
+		{Key: "pipeline", Value: bson.A{
+			bson.D{{Key: "$changeStream", Value: bson.D{
+				{Key: "resumeAfter", Value: bson.D{{Key: "_data", Value: postHex}}},
+			}}},
+		}},
+		{Key: "cursor", Value: bson.D{}},
+		{Key: "$db", Value: "app"},
+	})
+	assertOK(t, resumeResp)
+}
+
+func TestMongoChangeStream_CollectionDropEmitsInvalidateAndClosesCursor(t *testing.T) {
+	server := newMongoCompatibilityMatrixServer(t)
+
+	// Open collection-scoped watch on app.ephem and database-scoped watch on app.
+	collAgg := serveCommand(t, server, 530, bson.D{
+		{Key: "aggregate", Value: "ephem"},
+		{Key: "pipeline", Value: bson.A{
+			bson.D{{Key: "$changeStream", Value: bson.D{}}},
+		}},
+		{Key: "cursor", Value: bson.D{}},
+		{Key: "$db", Value: "app"},
+	})
+	collCurID, _, _, _ := extractCursorFromResp(t, collAgg, "firstBatch")
+
+	dbAgg := serveCommand(t, server, 531, bson.D{
+		{Key: "aggregate", Value: int32(1)},
+		{Key: "pipeline", Value: bson.A{
+			bson.D{{Key: "$changeStream", Value: bson.D{}}},
+		}},
+		{Key: "cursor", Value: bson.D{}},
+		{Key: "$db", Value: "app"},
+	})
+	dbCurID, _, _, _ := extractCursorFromResp(t, dbAgg, "firstBatch")
+
+	// Insert doc1, drop collection, then recreate and insert doc2.
+	assertOK(t, serveCommand(t, server, 532, bson.D{
+		{Key: "insert", Value: "ephem"},
+		{Key: "documents", Value: bson.A{bson.D{{Key: "_id", Value: "d1"}}}},
+		{Key: "$db", Value: "app"},
+	}))
+	assertOK(t, serveCommand(t, server, 532, bson.D{
+		{Key: "drop", Value: "ephem"},
+		{Key: "$db", Value: "app"},
+	}))
+	assertOK(t, serveCommand(t, server, 532, bson.D{
+		{Key: "insert", Value: "ephem"},
+		{Key: "documents", Value: bson.A{bson.D{{Key: "_id", Value: "d2"}}}},
+		{Key: "$db", Value: "app"},
+	}))
+
+	// Collection-scoped watch must deliver insert(d1), drop, invalidate, and close (cursor.id == 0), never seeing d2.
+	collGM := serveCommand(t, server, 530, bson.D{
+		{Key: "getMore", Value: collCurID},
+		{Key: "collection", Value: "ephem"},
+		{Key: "$db", Value: "app"},
+	})
+	nextCollID, _, collBatch, _ := extractCursorFromResp(t, collGM, "nextBatch")
+	if nextCollID != 0 {
+		t.Fatalf("expected collection-scoped change stream cursor to close (id=0) after invalidate, got %d", nextCollID)
+	}
+	if len(collBatch) != 3 {
+		t.Fatalf("collBatch len=%d, want 3 (insert, drop, invalidate)", len(collBatch))
+	}
+	op0, _ := collBatch[0].Lookup("operationType").StringValueOK()
+	op1, _ := collBatch[1].Lookup("operationType").StringValueOK()
+	op2, _ := collBatch[2].Lookup("operationType").StringValueOK()
+	if op0 != "insert" || op1 != "drop" || op2 != "invalidate" {
+		t.Fatalf("collBatch ops=[%q %q %q], want [insert drop invalidate]", op0, op1, op2)
+	}
+
+	// Database-scoped watch must remain open and observe insert(d1), drop, and insert(d2).
+	dbGM := serveCommand(t, server, 531, bson.D{
+		{Key: "getMore", Value: dbCurID},
+		{Key: "collection", Value: "$cmd.aggregate"},
+		{Key: "$db", Value: "app"},
+	})
+	nextDBID, _, dbBatch, _ := extractCursorFromResp(t, dbGM, "nextBatch")
+	if nextDBID == 0 {
+		t.Fatal("expected database-scoped change stream cursor to stay open after single collection drop")
+	}
+	if len(dbBatch) != 3 {
+		t.Fatalf("dbBatch len=%d, want 3 (insert, drop, insert)", len(dbBatch))
+	}
+	dop0, _ := dbBatch[0].Lookup("operationType").StringValueOK()
+	dop1, _ := dbBatch[1].Lookup("operationType").StringValueOK()
+	dop2, _ := dbBatch[2].Lookup("operationType").StringValueOK()
+	if dop0 != "insert" || dop1 != "drop" || dop2 != "insert" {
+		t.Fatalf("dbBatch ops=[%q %q %q], want [insert drop insert]", dop0, dop1, dop2)
+	}
+}
+
+func TestMongoChangeStream_DatabaseGetMoreRequiresDatabaseReadPrivilege(t *testing.T) {
+	// Verify commandAuthorizationTarget treats getMore on $cmd.aggregate as
+	// database-wide (empty collection), so a collection-level grant on
+	// "$cmd.aggregate" can never satisfy database-level change stream getMore.
+	cmdDoc, err := marshalDocument(bson.D{
+		{Key: "getMore", Value: int64(1)},
+		{Key: "collection", Value: "$cmd.aggregate"},
+		{Key: "$db", Value: "app"},
+	})
+	if err != nil {
+		t.Fatalf("marshalDocument: %v", err)
+	}
+	target, err := commandAuthorizationTarget("getMore", cmdDoc)
+	if err != nil {
+		t.Fatalf("commandAuthorizationTarget: %v", err)
+	}
+	if len(target.collectionRaw) != 0 || target.collection != "" {
+		t.Fatalf("expected empty collection target for $cmd.aggregate getMore, got %q/%q", string(target.collectionRaw), target.collection)
+	}
+	collOnlyGrant := AuthRoleGrant{Role: AuthRoleRead, Database: "app", Collection: "$cmd.aggregate"}
+	if roleAllows(collOnlyGrant, target) {
+		t.Fatal("collection-scoped grant on $cmd.aggregate must NOT authorize database-level change stream getMore")
+	}
+	dbWideGrant := AuthRoleGrant{Role: AuthRoleRead, Database: "app"}
+	if !roleAllows(dbWideGrant, target) {
+		t.Fatal("database-wide read grant on app must authorize database-level change stream getMore")
 	}
 }

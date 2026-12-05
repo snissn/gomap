@@ -1460,3 +1460,370 @@ func TestChangeStream_TemplateV1PatchAndBatch(t *testing.T) {
 	t.Run("legacy", func(t *testing.T) { run(t, false) })
 	t.Run("native", func(t *testing.T) { run(t, true) })
 }
+
+func TestChangeStream_EnableHistoryPersistsAlreadyRetainedEvents(t *testing.T) {
+	dir := t.TempDir()
+	db, mgr := openChangeStreamTestManager(t, dir)
+	col := mustCreateAndOpenCollection(t, mgr, "persist_retained")
+
+	// Start a watcher without EnableChangeStreamHistory so events stay unpersisted in memory.
+	cs, err := mgr.Watch(context.Background(), WatchOptions{Collection: "persist_retained"})
+	if err != nil {
+		t.Fatalf("Watch: %v", err)
+	}
+	if _, err := col.Insert([]byte("k1"), []byte(`{"v":1}`)); err != nil {
+		t.Fatalf("Insert k1: %v", err)
+	}
+	if _, err := col.Insert([]byte("k2"), []byte(`{"v":2}`)); err != nil {
+		t.Fatalf("Insert k2: %v", err)
+	}
+	ev1 := nextChangeEventWithTimeout(t, cs, 2*time.Second)
+	ev2 := nextChangeEventWithTimeout(t, cs, 2*time.Second)
+
+	// Enable durable history AFTER k1 and k2 were emitted.
+	if err := mgr.EnableChangeStreamHistory(64); err != nil {
+		t.Fatalf("EnableChangeStreamHistory: %v", err)
+	}
+
+	// Verify k1 and k2 are immediately persisted in system KV (before Close).
+	for _, ev := range []ChangeEvent{ev1, ev2} {
+		raw, err := db.GetSystem(changeStreamEventKey(ev.Token))
+		if err != nil || len(raw) == 0 {
+			t.Fatalf("expected retained event %s to be persisted in system KV immediately, got len=%d err=%v", ev.Token.EncodeHex(), len(raw), err)
+		}
+	}
+
+	_ = cs.Close()
+	if err := mgr.Close(); err != nil {
+		t.Fatalf("mgr.Close: %v", err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatalf("db.Close: %v", err)
+	}
+
+	// Reopen and resume after ev1 -> must replay ev2.
+	db2, mgr2 := openChangeStreamTestManager(t, dir)
+	defer func() {
+		_ = mgr2.Close()
+		_ = db2.Close()
+	}()
+	tok1 := ev1.Token
+	resumed, err := mgr2.Watch(context.Background(), WatchOptions{
+		Collection:  "persist_retained",
+		ResumeAfter: &tok1,
+	})
+	if err != nil {
+		t.Fatalf("Watch ResumeAfter: %v", err)
+	}
+	defer func() { _ = resumed.Close() }()
+	replayed := nextChangeEventWithTimeout(t, resumed, 2*time.Second)
+	if string(replayed.DocumentID) != "k2" {
+		t.Fatalf("replayed id=%q, want k2", string(replayed.DocumentID))
+	}
+}
+
+func TestChangeStream_LoadPersistedRejectsCorruptEventAndPropagatesOnOpen(t *testing.T) {
+	dir := t.TempDir()
+	db, mgr := openChangeStreamTestManager(t, dir)
+	if err := mgr.EnableChangeStreamHistory(64); err != nil {
+		t.Fatalf("EnableChangeStreamHistory: %v", err)
+	}
+	col := mustCreateAndOpenCollection(t, mgr, "corrupt_ev")
+	if _, err := col.Insert([]byte("c1"), []byte(`{"v":1}`)); err != nil {
+		t.Fatalf("Insert: %v", err)
+	}
+	if err := mgr.Close(); err != nil {
+		t.Fatalf("mgr.Close: %v", err)
+	}
+	// Inject a malformed event JSON record into system KV.
+	badTok := ChangeResumeToken{LSN: 999999, OpIndex: 0}
+	if err := db.ApplySystemOps([]backenddb.SystemKVOp{{
+		Key:   changeStreamEventKey(badTok),
+		Value: []byte("{not-valid-json"),
+	}}, true); err != nil {
+		t.Fatalf("ApplySystemOps: %v", err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatalf("db.Close: %v", err)
+	}
+
+	// Reopen: restoreChangeStreamHistoryOnOpen must surface the corruption via initializationError.
+	db2, mgr2 := openChangeStreamTestManager(t, dir)
+	defer func() {
+		_ = mgr2.Close()
+		_ = db2.Close()
+	}()
+	if _, err := mgr2.Watch(context.Background(), WatchOptions{Collection: "corrupt_ev"}); err == nil {
+		t.Fatal("expected Watch on reopened manager with corrupt durable change stream history to fail, got nil")
+	}
+}
+
+func TestChangeStream_CloseWithoutDurableHistoryRecordsLossBoundary(t *testing.T) {
+	dir := t.TempDir()
+	db, mgr := openChangeStreamTestManager(t, dir)
+	col := mustCreateAndOpenCollection(t, mgr, "ephemeral_close")
+
+	// Do NOT call EnableChangeStreamHistory.
+	cs, err := mgr.Watch(context.Background(), WatchOptions{Collection: "ephemeral_close"})
+	if err != nil {
+		t.Fatalf("Watch: %v", err)
+	}
+	if _, err := col.Insert([]byte("e1"), []byte(`{"v":1}`)); err != nil {
+		t.Fatalf("Insert e1: %v", err)
+	}
+	ev1 := nextChangeEventWithTimeout(t, cs, 2*time.Second)
+	// Close manager while watcher is still open and HistoryPersist == false.
+	if err := mgr.Close(); err != nil {
+		t.Fatalf("mgr.Close: %v", err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatalf("db.Close: %v", err)
+	}
+
+	// Reopen, write e2 before Watch, then attempt to resume after ev1.
+	// Must fail closed with ErrChangeStreamHistoryLost rather than silently skipping e2.
+	db2, mgr2 := openChangeStreamTestManager(t, dir)
+	defer func() {
+		_ = mgr2.Close()
+		_ = db2.Close()
+	}()
+	col2, err := mgr2.OpenCollection("ephemeral_close")
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+	if _, err := col2.Insert([]byte("e2"), []byte(`{"v":2}`)); err != nil {
+		t.Fatalf("Insert e2: %v", err)
+	}
+	tok1 := ev1.Token
+	if _, err := mgr2.Watch(context.Background(), WatchOptions{
+		Collection:  "ephemeral_close",
+		ResumeAfter: &tok1,
+	}); !errors.Is(err, ErrChangeStreamHistoryLost) {
+		t.Fatalf("Watch ResumeAfter after ephemeral close err=%v, want ErrChangeStreamHistoryLost", err)
+	}
+}
+
+func TestChangeStream_InsertOneBufferedDelegatedEmitsOnce(t *testing.T) {
+	dir := t.TempDir()
+	db, err := backenddb.Open(backenddb.Options{
+		Dir:        dir,
+		Durability: backenddb.DurabilityWALOffRelaxed,
+	})
+	if err != nil {
+		t.Fatalf("open db: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+	mgr := NewCollectionManager(db)
+	defer func() { _ = mgr.Close() }()
+
+	if _, err := mgr.CreateCollection(&CollectionMeta{
+		Name: "bson_once",
+		Options: CollectionOptions{
+			DocumentFormat: DocumentFormatBSON,
+		},
+	}); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection("bson_once")
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+
+	cs, err := mgr.Watch(context.Background(), WatchOptions{Collection: "bson_once"})
+	if err != nil {
+		t.Fatalf("Watch: %v", err)
+	}
+	defer func() { _ = cs.Close() }()
+
+	emptyBSON := []byte{5, 0, 0, 0, 0}
+	if _, err := col.Insert([]byte("t1"), emptyBSON); err != nil {
+		t.Fatalf("Insert: %v", err)
+	}
+	ev1 := nextChangeEventWithTimeout(t, cs, 2*time.Second)
+	if ev1.OperationType != ChangeOpInsert || string(ev1.DocumentID) != "t1" {
+		t.Fatalf("ev1 got op=%q id=%q, want insert/t1", ev1.OperationType, string(ev1.DocumentID))
+	}
+	if ev2, ok, err := cs.TryNext(); err != nil || ok {
+		t.Fatalf("expected exactly 1 insert event, got duplicate ok=%v ev=%+v err=%v", ok, ev2, err)
+	}
+}
+
+func TestChangeStream_DeleteBatchPopulatesDeletedIDsOnBufferedIndexedPath(t *testing.T) {
+	dir := t.TempDir()
+	db, err := backenddb.Open(backenddb.Options{
+		Dir:        dir,
+		Durability: backenddb.DurabilityWALOffRelaxed,
+	})
+	if err != nil {
+		t.Fatalf("open db: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+	mgr := NewCollectionManager(db)
+	defer func() { _ = mgr.Close() }()
+
+	if _, err := mgr.CreateCollection(&CollectionMeta{
+		Name: "buf_idx_del",
+		Options: CollectionOptions{
+			BufferedIndexedWrites: true,
+		},
+		Indexes: []IndexDefinition{{
+			Name:      "idx_v",
+			Field:     "v",
+			ValueType: IndexValueInt64,
+		}},
+	}); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection("buf_idx_del")
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+	if _, err := col.Insert([]byte("d1"), []byte(`{"v":1}`)); err != nil {
+		t.Fatalf("Insert d1: %v", err)
+	}
+	if _, err := col.Insert([]byte("d2"), []byte(`{"v":2}`)); err != nil {
+		t.Fatalf("Insert d2: %v", err)
+	}
+
+	cs, err := mgr.Watch(context.Background(), WatchOptions{Collection: "buf_idx_del"})
+	if err != nil {
+		t.Fatalf("Watch: %v", err)
+	}
+	defer func() { _ = cs.Close() }()
+
+	deleted, err := col.DeleteBatch([][]byte{[]byte("d1"), []byte("missing"), []byte("d2")})
+	if err != nil {
+		t.Fatalf("DeleteBatch: %v", err)
+	}
+	if deleted != 2 {
+		t.Fatalf("deleted=%d, want 2", deleted)
+	}
+
+	ev1 := nextChangeEventWithTimeout(t, cs, 2*time.Second)
+	ev2 := nextChangeEventWithTimeout(t, cs, 2*time.Second)
+	got := []string{string(ev1.DocumentID), string(ev2.DocumentID)}
+	if ev1.OperationType != ChangeOpDelete || ev2.OperationType != ChangeOpDelete {
+		t.Fatalf("unexpected ops: %q, %q", ev1.OperationType, ev2.OperationType)
+	}
+	if !(got[0] == "d1" && got[1] == "d2") && !(got[0] == "d2" && got[1] == "d1") {
+		t.Fatalf("deleted IDs=%v, want [d1 d2]", got)
+	}
+}
+
+func TestChangeStream_UpdateCallbackWritesOtherCollectionNoDeadlock(t *testing.T) {
+	dir := t.TempDir()
+	db, mgr := openChangeStreamTestManager(t, dir)
+	defer func() {
+		_ = mgr.Close()
+		_ = db.Close()
+	}()
+	colA := mustCreateAndOpenCollection(t, mgr, "cb_a")
+	colB := mustCreateAndOpenCollection(t, mgr, "cb_b")
+	if _, err := colA.Insert([]byte("a1"), []byte(`{"v":1}`)); err != nil {
+		t.Fatalf("Insert a1: %v", err)
+	}
+	if _, err := colA.Insert([]byte("a2"), []byte(`{"v":2}`)); err != nil {
+		t.Fatalf("Insert a2: %v", err)
+	}
+
+	cs, err := mgr.Watch(context.Background(), WatchOptions{})
+	if err != nil {
+		t.Fatalf("Watch: %v", err)
+	}
+	defer func() { _ = cs.Close() }()
+
+	done := make(chan error, 1)
+	go func() {
+		_, _, err := colA.Update([]byte("a1"), func(cur []byte) ([]byte, bool, error) {
+			if _, insErr := colB.Insert([]byte("b1"), []byte(`{"from":"update"}`)); insErr != nil {
+				return nil, false, insErr
+			}
+			return []byte(`{"v":10}`), true, nil
+		})
+		if err != nil {
+			done <- err
+			return
+		}
+		_, err = colA.DeleteDocumentIf([]byte("a2"), func(cur []byte) (bool, error) {
+			if _, insErr := colB.Insert([]byte("b2"), []byte(`{"from":"delete_if"}`)); insErr != nil {
+				return false, insErr
+			}
+			return true, nil
+		})
+		done <- err
+	}()
+
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("callback mutations failed: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("deadlock detected while executing Update / DeleteDocumentIf callback writing to another collection")
+	}
+
+	ev1 := nextChangeEventWithTimeout(t, cs, 2*time.Second)
+	ev2 := nextChangeEventWithTimeout(t, cs, 2*time.Second)
+	ev3 := nextChangeEventWithTimeout(t, cs, 2*time.Second)
+	ev4 := nextChangeEventWithTimeout(t, cs, 2*time.Second)
+	if ev1.Collection != "cb_b" || string(ev1.DocumentID) != "b1" {
+		t.Fatalf("ev1=%s/%s, want cb_b/b1", ev1.Collection, string(ev1.DocumentID))
+	}
+	if ev2.Collection != "cb_a" || string(ev2.DocumentID) != "a1" || ev2.OperationType != ChangeOpUpdate {
+		t.Fatalf("ev2=%s/%s/%s, want cb_a/a1/update", ev2.Collection, string(ev2.DocumentID), ev2.OperationType)
+	}
+	if ev3.Collection != "cb_b" || string(ev3.DocumentID) != "b2" {
+		t.Fatalf("ev3=%s/%s, want cb_b/b2", ev3.Collection, string(ev3.DocumentID))
+	}
+	if ev4.Collection != "cb_a" || string(ev4.DocumentID) != "a2" || ev4.OperationType != ChangeOpDelete {
+		t.Fatalf("ev4=%s/%s/%s, want cb_a/a2/delete", ev4.Collection, string(ev4.DocumentID), ev4.OperationType)
+	}
+}
+
+func TestChangeStream_EvictsPersistedRecordsEvenWhenHistoryPersistDisabled(t *testing.T) {
+	dir := t.TempDir()
+	db, mgr := openChangeStreamTestManager(t, dir)
+	defer func() {
+		_ = mgr.Close()
+		_ = db.Close()
+	}()
+	if err := mgr.EnableChangeStreamHistory(2); err != nil {
+		t.Fatalf("EnableChangeStreamHistory: %v", err)
+	}
+	col := mustCreateAndOpenCollection(t, mgr, "evict_kv")
+	cs, err := mgr.Watch(context.Background(), WatchOptions{Collection: "evict_kv"})
+	if err != nil {
+		t.Fatalf("Watch: %v", err)
+	}
+	defer func() { _ = cs.Close() }()
+
+	if _, err := col.Insert([]byte("k1"), []byte(`{"v":1}`)); err != nil {
+		t.Fatalf("Insert k1: %v", err)
+	}
+	ev1 := nextChangeEventWithTimeout(t, cs, 2*time.Second)
+	if _, err := col.Insert([]byte("k2"), []byte(`{"v":2}`)); err != nil {
+		t.Fatalf("Insert k2: %v", err)
+	}
+	_ = nextChangeEventWithTimeout(t, cs, 2*time.Second)
+
+	// Confirm k1 is persisted in system KV.
+	if raw, err := db.GetSystem(changeStreamEventKey(ev1.Token)); err != nil || len(raw) == 0 {
+		t.Fatalf("expected k1 persisted in KV, got len=%d err=%v", len(raw), err)
+	}
+
+	// Simulate close-time-only retention mode (historyPersist=false) while persisted records exist.
+	hub := mgr.getChangeStreamHub()
+	hub.mu.Lock()
+	hub.historyPersist = false
+	hub.mu.Unlock()
+
+	// Insert k3: evicts k1 from bounded history (maxHistory=2). k1 must be deleted from system KV.
+	if _, err := col.Insert([]byte("k3"), []byte(`{"v":3}`)); err != nil {
+		t.Fatalf("Insert k3: %v", err)
+	}
+	_ = nextChangeEventWithTimeout(t, cs, 2*time.Second)
+
+	if raw, err := db.GetSystem(changeStreamEventKey(ev1.Token)); err == nil && len(raw) > 0 {
+		t.Fatalf("expected evicted persisted event k1 to be deleted from system KV even when historyPersist=false")
+	}
+}
