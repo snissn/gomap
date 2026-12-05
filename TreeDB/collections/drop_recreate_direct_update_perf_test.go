@@ -315,6 +315,115 @@ func TestTemplateV1NoWALFastDropCollectionConcurrentFlushAllRace(t *testing.T) {
 	}
 }
 
+func TestTemplateV1NoWALFastReopenInsertNewSchemaFlushReopen(t *testing.T) {
+	dir := t.TempDir()
+	openOpts := backenddb.Options{
+		Dir:        dir,
+		CommandWAL: false,
+		Durability: backenddb.DurabilityWALOffRelaxed,
+	}
+	meta := &CollectionMeta{
+		Name: "app.template_v1_reopen_new_schema",
+		Options: CollectionOptions{
+			DocumentFormat: DocumentFormatTemplateV1,
+		},
+	}
+
+	// Session 1: insert schema A, flush, close.
+	db1, err := backenddb.Open(openOpts)
+	if err != nil {
+		t.Fatalf("open db1: %v", err)
+	}
+	mgr1 := NewCollectionManager(db1)
+	if _, err := mgr1.CreateCollection(meta); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col1, err := mgr1.OpenCollection(meta.Name)
+	if err != nil {
+		t.Fatalf("OpenCollection db1: %v", err)
+	}
+	if err := col1.NativewireInsertBatchNoResultIDs(
+		[][]byte{[]byte("a1")},
+		[][]byte{mustEncodeTemplateV1JSON(t, `{"_id":"a1","schema":"A","v":1}`)},
+		false,
+	); err != nil {
+		t.Fatalf("insert schema A: %v", err)
+	}
+	if err := col1.Flush(); err != nil {
+		t.Fatalf("flush schema A: %v", err)
+	}
+	if err := mgr1.Close(); err != nil {
+		t.Fatalf("close mgr1: %v", err)
+	}
+	if err := db1.Close(); err != nil {
+		t.Fatalf("close db1: %v", err)
+	}
+
+	// Session 2: reopen, open collection (installs cached catalog via noteWriteDomainCatalog),
+	// insert new schema B, flush, close.
+	db2, err := backenddb.Open(openOpts)
+	if err != nil {
+		t.Fatalf("open db2: %v", err)
+	}
+	mgr2 := NewCollectionManager(db2)
+	col2, err := mgr2.OpenCollection(meta.Name)
+	if err != nil {
+		t.Fatalf("OpenCollection db2: %v", err)
+	}
+	if err := col2.NativewireInsertBatchNoResultIDs(
+		[][]byte{[]byte("b1")},
+		[][]byte{mustEncodeTemplateV1JSON(t, `{"_id":"b1","schema":"B","extra":"ok","n":2}`)},
+		false,
+	); err != nil {
+		t.Fatalf("insert schema B after reopen: %v", err)
+	}
+	if err := col2.Flush(); err != nil {
+		t.Fatalf("flush schema B after reopen: %v", err)
+	}
+	if err := mgr2.Close(); err != nil {
+		t.Fatalf("close mgr2: %v", err)
+	}
+	if err := db2.Close(); err != nil {
+		t.Fatalf("close db2: %v", err)
+	}
+
+	// Session 3: reopen and verify both schema A and schema B documents decode cleanly.
+	db3, err := backenddb.Open(openOpts)
+	if err != nil {
+		t.Fatalf("open db3: %v", err)
+	}
+	defer func() { _ = db3.Close() }()
+	mgr3 := NewCollectionManager(db3)
+	defer func() { _ = mgr3.Close() }()
+	col3, err := mgr3.OpenCollection(meta.Name)
+	if err != nil {
+		t.Fatalf("OpenCollection db3: %v", err)
+	}
+	for _, check := range []struct {
+		id         string
+		wantSchema string
+	}{
+		{id: "a1", wantSchema: "A"},
+		{id: "b1", wantSchema: "B"},
+	} {
+		raw, err := col3.Get([]byte(check.id))
+		if err != nil {
+			t.Fatalf("Get(%s): %v", check.id, err)
+		}
+		decoded, err := col3.StoredDocumentJSON(raw)
+		if err != nil {
+			t.Fatalf("StoredDocumentJSON(%s): %v", check.id, err)
+		}
+		var obj map[string]any
+		if err := json.Unmarshal(decoded, &obj); err != nil {
+			t.Fatalf("json.Unmarshal(%s): %v", check.id, err)
+		}
+		if obj["schema"] != check.wantSchema {
+			t.Fatalf("doc %s schema=%v want %q", check.id, obj["schema"], check.wantSchema)
+		}
+	}
+}
+
 func TestJSONNoWALFastDirectBufferedUpdatePlanAlignment(t *testing.T) {
 	dir := t.TempDir()
 	openOpts := backenddb.Options{

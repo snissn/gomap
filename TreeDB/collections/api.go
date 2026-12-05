@@ -23617,11 +23617,30 @@ func (c *Collection) commitSeqForSystemRoot(systemRoot uint64) uint64 {
 	return commitSeq
 }
 
+func catalogTemplateRootID(catalog *collectionCatalog) uint64 {
+	if catalog == nil {
+		return 0
+	}
+	if catalog.templateRootName != "" {
+		return catalog.rootID(catalog.templateRootName)
+	}
+	if catalog.meta.Name != "" {
+		return catalog.rootID(collectionTemplateRootName(catalog.meta.Name))
+	}
+	return 0
+}
+
 func (d *collectionWriteDomain) publishCatalogCacheLocked() {
 	if d == nil {
 		return
 	}
-	if !d.loaded || d.catalog == nil || d.baseSystemRoot == 0 {
+	if !d.loaded || d.catalog == nil {
+		d.templateRoot = 0
+		d.catalogCache.Store(nil)
+		return
+	}
+	d.templateRoot = catalogTemplateRootID(d.catalog)
+	if d.baseSystemRoot == 0 {
 		d.catalogCache.Store(nil)
 		return
 	}
