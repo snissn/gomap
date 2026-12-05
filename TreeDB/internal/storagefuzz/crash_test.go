@@ -375,13 +375,23 @@ func runModeledPowerLossProfile(t *testing.T, cfg crashProfileConfig, maxSamples
 	}
 	committed = append(committed, recordedHistoryStep{label: "seed/Close", barrier: true})
 
-	// Capture stable baseline on the closed, sealed seed.
+	// Step 2: Reopen the seeded DB before installing durabilitycut so Open's
+	// INIT.LOCK acquisition/release on Windows never races with overlay capture.
+	db, err := treedb.Open(opts)
+	if err != nil {
+		t.Fatalf("%s: reopen for workload: %v", cfg.name, err)
+	}
+	verifyResolvedProfile(t, db, cfg.profile, cfg.name+"/workload")
+
+	// Capture stable baseline after Open releases INIT.LOCK (and includes any
+	// fresh WAL segment headers opened for this session).
 	model, err := powerlossoracle.Capture(dir)
 	if err != nil {
+		_ = db.Close()
 		t.Fatalf("%s: powerlossoracle.Capture(seed): %v", cfg.name, err)
 	}
 
-	// Step 2: Install serialized durabilitycut observer and execute workload.
+	// Step 3: Install serialized durabilitycut observer and execute workload.
 	var (
 		mu              sync.Mutex
 		observing       = true
@@ -471,20 +481,12 @@ func runModeledPowerLossProfile(t *testing.T, cfg crashProfileConfig, maxSamples
 			restore()
 		})
 	}
-	defer deactivate()
-
-	db, err := treedb.Open(opts)
-	if err != nil {
-		deactivate()
-		t.Fatalf("%s: reopen for workload: %v", cfg.name, err)
-	}
 	defer func() {
 		deactivate()
 		if db != nil {
 			_ = db.Close()
 		}
 	}()
-	verifyResolvedProfile(t, db, cfg.profile, cfg.name+"/workload")
 
 	ordinaryDurable := cfg.profile == treedb.ProfileCommandWALDurable
 	runWrite := func(label string, durable bool, apply func(*storagefuzz.Model), execFn func() error) {
