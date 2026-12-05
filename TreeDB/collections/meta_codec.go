@@ -56,6 +56,9 @@ func getCollectionMetaZstdDecoder() (*zstd.Decoder, error) {
 // when it exceeds collectionMetaZstdThreshold and compression shrinks it.
 // Small metadata (<= 2 KiB) is returned untouched as plain JSON.
 func encodeCollectionMetaEnvelope(rawJSON []byte) ([]byte, error) {
+	if len(rawJSON) > collectionMetaZstdMaxDecodedBytes {
+		return nil, errors.New("collections: collection metadata exceeds maximum decoded size")
+	}
 	if len(rawJSON) <= collectionMetaZstdThreshold {
 		return rawJSON, nil
 	}
