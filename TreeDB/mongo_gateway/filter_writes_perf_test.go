@@ -643,3 +643,64 @@ func TestFilterWriteUpdateManyUniqueKeyShiftPreservesDuplicateKeyError(t *testin
 	assertInt32(t, res, "n", 0)
 	assertInt32(t, res, "nModified", 0)
 }
+
+func TestFilterWriteUpdateManyIndexedResidualLargeDocuments(t *testing.T) {
+	standalone, err := OpenStandaloneServer(StandaloneOptions{Dir: t.TempDir()})
+	if err != nil {
+		t.Fatalf("OpenStandaloneServer: %v", err)
+	}
+	defer func() { _ = standalone.Close() }()
+	server := standalone.Server
+	assertOK(t, serveCommand(t, server, 1, bson.D{
+		{Key: "createIndexes", Value: "large_resid"},
+		{Key: "indexes", Value: bson.A{
+			bson.D{{Key: "key", Value: bson.D{{Key: "bucket", Value: int32(1)}}}, {Key: "name", Value: "bucket_1"}},
+		}},
+		{Key: "$db", Value: "app"},
+	}))
+
+	payload := strings.Repeat("x", 64*1024)
+	const totalDocs = 24
+	for i := 0; i < totalDocs; i++ {
+		ins := serveCommand(t, server, int32(10+i), bson.D{
+			{Key: "insert", Value: "large_resid"},
+			{Key: "documents", Value: bson.A{bson.D{
+				{Key: "_id", Value: int32(i)},
+				{Key: "bucket", Value: "hot"},
+				{Key: "keep", Value: i%4 == 0},
+				{Key: "updated", Value: false},
+				{Key: "blob", Value: payload},
+			}}},
+			{Key: "$db", Value: "app"},
+		})
+		assertOK(t, ins)
+		assertInt32(t, ins, "n", 1)
+	}
+
+	res := serveCommand(t, server, 100, bson.D{
+		{Key: "update", Value: "large_resid"},
+		{Key: "updates", Value: bson.A{bson.D{
+			{Key: "q", Value: bson.D{{Key: "bucket", Value: "hot"}, {Key: "keep", Value: true}}},
+			{Key: "u", Value: bson.D{{Key: "$set", Value: bson.D{{Key: "updated", Value: true}}}}},
+			{Key: "multi", Value: true},
+		}}},
+		{Key: "$db", Value: "app"},
+	})
+	assertOK(t, res)
+	assertInt32(t, res, "n", totalDocs/4)
+	assertInt32(t, res, "nModified", totalDocs/4)
+
+	for i := 0; i < totalDocs; i++ {
+		find := serveCommand(t, server, int32(200+i), bson.D{
+			{Key: "find", Value: "large_resid"},
+			{Key: "filter", Value: bson.D{{Key: "_id", Value: int32(i)}}},
+			{Key: "projection", Value: bson.D{{Key: "updated", Value: int32(1)}}},
+			{Key: "$db", Value: "app"},
+		})
+		got, _ := cursorFirstBatch(t, find)[0].Lookup("updated").BooleanOK()
+		want := i%4 == 0
+		if got != want {
+			t.Fatalf("doc %d updated=%v, want %v", i, got, want)
+		}
+	}
+}

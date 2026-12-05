@@ -407,7 +407,9 @@ func (s *Server) selectMongoFilterWriteKeysIndexed(col *collections.Collection, 
 		return keys, true, false, nil
 	}
 
-	// Verify residual predicates against candidate documents via a single read view.
+	// Verify residual predicates against candidate documents one at a time via
+	// a single read view, reusing one scratch buffer so memory stays O(1) even
+	// when many large documents match the index probe.
 	view, err := col.OpenCollectionReadView()
 	if err != nil {
 		return nil, true, false, err
@@ -419,16 +421,25 @@ func (s *Server) selectMongoFilterWriteKeysIndexed(col *collections.Collection, 
 	}
 	defer func() { _ = decoder.Close() }()
 
-	resp, err := view.FetchDocumentsByID(keys, collections.DocumentFetchOptions{})
-	if err != nil {
-		return nil, true, false, err
-	}
 	matchedKeys := keys[:0]
-	for i, item := range resp.Results {
-		if !item.Found || len(item.Document) == 0 {
+	var docScratch []byte
+	for i, key := range keys {
+		if i&63 == 0 {
+			if err := budget.checkDeadline(); err != nil {
+				return nil, true, false, err
+			}
+		}
+		docBytes, _, found, getErr := view.GetIntoWithFormat(key, docScratch[:0])
+		if cap(docBytes) > 0 {
+			docScratch = docBytes
+		}
+		if getErr != nil {
+			return nil, true, false, getErr
+		}
+		if !found || len(docBytes) == 0 {
 			continue
 		}
-		doc, decErr := decoder.decode(item.Document)
+		doc, decErr := decoder.decode(docBytes)
 		if decErr != nil {
 			return nil, true, false, decErr
 		}
@@ -443,10 +454,10 @@ func (s *Server) selectMongoFilterWriteKeysIndexed(col *collections.Collection, 
 		if id.IsZero() {
 			return nil, true, false, errors.New("Mongo gateway selected document has no _id")
 		}
-		if err := budget.reserveTargetKey(len(keys[i])); err != nil {
+		if err := budget.reserveTargetKey(len(key)); err != nil {
 			return nil, true, false, err
 		}
-		matchedKeys = append(matchedKeys, keys[i])
+		matchedKeys = append(matchedKeys, key)
 	}
 	return matchedKeys, true, false, nil
 }
