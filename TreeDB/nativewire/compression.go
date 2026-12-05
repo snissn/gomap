@@ -8,8 +8,8 @@ import (
 	"io"
 	"sync"
 
-	"github.com/golang/snappy"
 	"github.com/klauspost/compress/zstd"
+	"github.com/snissn/compress/s2"
 	iwire "github.com/snissn/gomap/TreeDB/internal/nativewire"
 )
 
@@ -115,13 +115,13 @@ func compressFrameBody(codec CompressionCodec, raw []byte, dst []byte) ([]byte, 
 		dst = enc.EncodeAll(raw, dst)
 		zstdEncoderPool.Put(enc)
 	case CompressionSnappy:
-		maxLen := snappy.MaxEncodedLen(len(raw))
+		maxLen := s2.MaxEncodedLen(len(raw))
 		if cap(dst) < prefixLen+maxLen {
 			grown := make([]byte, prefixLen, prefixLen+maxLen)
 			copy(grown, dst[:prefixLen])
 			dst = grown
 		}
-		encoded := snappy.Encode(dst[prefixLen:prefixLen+maxLen], raw)
+		encoded := s2.EncodeSnappy(dst[prefixLen:prefixLen+maxLen], raw)
 		dst = dst[:prefixLen+len(encoded)]
 	case CompressionZlib:
 		var buf bytes.Buffer
@@ -190,7 +190,7 @@ func decompressFrameBody(compressed []byte, limits iwire.Limits, dst []byte) ([]
 		return out, nil
 
 	case CompressionSnappy:
-		decLen, err := snappy.DecodedLen(payload)
+		decLen, err := s2.DecodedLen(payload)
 		if err != nil {
 			return nil, protocolError(iwire.ErrMalformedFrame, "snappy header invalid: %v", err)
 		}
@@ -202,7 +202,7 @@ func decompressFrameBody(compressed []byte, limits iwire.Limits, dst []byte) ([]
 		} else {
 			dst = dst[:wantLen]
 		}
-		out, err := snappy.Decode(dst, payload)
+		out, err := s2.Decode(dst, payload)
 		if err != nil {
 			return nil, protocolError(iwire.ErrMalformedFrame, "snappy decode failed: %v", err)
 		}

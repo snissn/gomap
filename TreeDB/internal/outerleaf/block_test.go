@@ -5,7 +5,7 @@ import (
 	"fmt"
 	"testing"
 
-	"github.com/golang/snappy"
+	"github.com/snissn/compress/s2"
 	"github.com/snissn/gomap/TreeDB/internal/limits"
 	"github.com/snissn/gomap/TreeDB/page"
 )
@@ -158,7 +158,7 @@ func TestEncodePayloadCompressibleKeepsCodec(t *testing.T) {
 
 func TestEncodePayloadSnappyReusesDstNoAllocs(t *testing.T) {
 	raw := bytes.Repeat([]byte("outerleaf-compressible-payload|"), 256)
-	dst := make([]byte, 0, snappy.MaxEncodedLen(len(raw)))
+	dst := make([]byte, 0, s2.MaxEncodedLen(len(raw)))
 	encoded, gotCodec, err := encodePayload(0, raw, dst[:0])
 	if err != nil {
 		t.Fatalf("encodePayload: %v", err)
@@ -184,7 +184,7 @@ func TestEncodePayloadSnappyReusesDstNoAllocs(t *testing.T) {
 
 func TestDecodePayloadSnappyPreallocatedDstRoundTrip(t *testing.T) {
 	raw := bytes.Repeat([]byte("outerleaf-decode-payload|"), 256)
-	encoded := snappy.Encode(nil, raw)
+	encoded := s2.EncodeSnappy(nil, raw)
 	dst := make([]byte, 0, len(raw))
 
 	decoded, err := decodePayload(blockCodecSnappy, encoded, len(raw), dst[:0])
@@ -201,7 +201,7 @@ func TestDecodePayloadSnappyPreallocatedDstRoundTrip(t *testing.T) {
 
 func TestDecodePayloadSnappyPreallocatedDstNoAllocs(t *testing.T) {
 	raw := bytes.Repeat([]byte("outerleaf-decode-payload|"), 256)
-	encoded := snappy.Encode(nil, raw)
+	encoded := s2.EncodeSnappy(nil, raw)
 	dst := make([]byte, len(raw))
 
 	allocs := testing.AllocsPerRun(1000, func() {

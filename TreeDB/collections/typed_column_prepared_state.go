@@ -7,13 +7,13 @@ import (
 	"sort"
 	"time"
 
-	"github.com/golang/snappy"
-	"github.com/pierrec/lz4/v4"
+	"github.com/snissn/compress/s2"
 	"github.com/snissn/compress/zstd"
 	"github.com/snissn/gomap/TreeDB/internal/columnlayout"
 	"github.com/snissn/gomap/TreeDB/internal/columnsemantics"
 	"github.com/snissn/gomap/TreeDB/internal/typedcolumn"
 	"github.com/snissn/gomap/TreeDB/internal/typedkernel"
+	"github.com/snissn/lz4/v4"
 )
 
 const maxTypedColumnPreparedCompressedDictionarySectionRawBytes = 256 << 20
@@ -1457,14 +1457,14 @@ func decodeTypedColumnPreparedDictionarySectionBytes(section typedcolumn.ColumnP
 		if rawBytes > maxTypedColumnPreparedCompressedDictionarySectionRawBytes {
 			return nil, fmt.Errorf("collections: typed-column prepared dictionaries compressed raw bytes=%d exceeds max=%d", rawBytes, maxTypedColumnPreparedCompressedDictionarySectionRawBytes)
 		}
-		decodedLen, err := snappy.DecodedLen(stored)
+		decodedLen, err := s2.DecodedLen(stored)
 		if err != nil {
 			return nil, fmt.Errorf("collections: typed-column prepared dictionaries snappy decoded length: %w", err)
 		}
 		if decodedLen != rawBytes {
 			return nil, fmt.Errorf("collections: typed-column prepared dictionaries snappy decoded length=%d want=%d", decodedLen, rawBytes)
 		}
-		out, err := snappy.Decode(make([]byte, decodedLen), stored)
+		out, err := s2.Decode(make([]byte, decodedLen), stored)
 		if err != nil {
 			return nil, fmt.Errorf("collections: typed-column prepared dictionaries snappy decode: %w", err)
 		}

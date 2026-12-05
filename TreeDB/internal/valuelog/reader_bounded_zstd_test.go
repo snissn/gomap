@@ -5,7 +5,7 @@ import (
 	"errors"
 	"testing"
 
-	"github.com/golang/snappy"
+	"github.com/snissn/compress/s2"
 	"github.com/snissn/compress/zstd"
 )
 
@@ -166,7 +166,7 @@ func TestNoDictFrameDecodeAcceptsEncodeAllPartsOutput(t *testing.T) {
 }
 
 func TestSnappyBlockRejectsDeclaredLengthBeforeDecode(t *testing.T) {
-	payload := snappy.Encode(nil, bytes.Repeat([]byte("oversized"), 1<<17))
+	payload := s2.EncodeSnappy(nil, bytes.Repeat([]byte("oversized"), 1<<17))
 	_, err := decodeBlockPayload(uint8(BlockCodecSnappy), payload, 32, nil)
 	if !errors.Is(err, ErrCorrupt) {
 		t.Fatalf("snappy decoded-length mismatch error=%v, want early corrupt-record rejection", err)

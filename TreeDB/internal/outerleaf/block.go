@@ -9,11 +9,11 @@ import (
 	"sort"
 	"sync"
 
-	"github.com/golang/snappy"
-	"github.com/pierrec/lz4/v4"
+	"github.com/snissn/compress/s2"
 	"github.com/snissn/gomap/TreeDB/internal/crc"
 	"github.com/snissn/gomap/TreeDB/internal/limits"
 	"github.com/snissn/gomap/TreeDB/page"
+	"github.com/snissn/lz4/v4"
 )
 
 const (
@@ -396,13 +396,13 @@ func encodePayload(codec uint8, raw []byte, dst []byte) ([]byte, uint8, error) {
 		// Fall through to snappy on lz4 miss for deterministic behavior.
 		fallthrough
 	default:
-		need := snappy.MaxEncodedLen(len(raw))
+		need := s2.MaxEncodedLen(len(raw))
 		if cap(dst) < need {
 			dst = make([]byte, need)
 		} else {
 			dst = dst[:need]
 		}
-		enc := snappy.Encode(dst, raw)
+		enc := s2.EncodeSnappy(dst, raw)
 		if keepCompressedPayload(len(raw), len(enc)) {
 			return enc, blockCodecSnappy, nil
 		}
@@ -438,7 +438,7 @@ func decodePayloadInto(codec uint8, payload []byte, rawLen int, dst []byte, pref
 		copy(dst, payload)
 		return dst, pooled, nil
 	case blockCodecSnappy:
-		decodedLen, err := snappy.DecodedLen(payload)
+		decodedLen, err := s2.DecodedLen(payload)
 		if err != nil {
 			return nil, false, err
 		}
@@ -457,7 +457,7 @@ func decodePayloadInto(codec uint8, payload []byte, rawLen int, dst []byte, pref
 		} else {
 			dst = dst[:rawLen]
 		}
-		out, err := snappy.Decode(dst, payload)
+		out, err := s2.Decode(dst, payload)
 		if err != nil {
 			if pooled {
 				putPooledBytes(dst)
@@ -867,7 +867,7 @@ func encodedPayloadBound(codec uint8, rawLen int) int {
 	if normalizeCodec(codec) == blockCodecLZ4 {
 		return lz4.CompressBlockBound(rawLen)
 	}
-	return snappy.MaxEncodedLen(rawLen)
+	return s2.MaxEncodedLen(rawLen)
 }
 
 func encodeV1SingleCore(dst, key, value []byte, codec uint8, restartInterval int, rawScratch, encScratch *[]byte) ([]byte, error) {

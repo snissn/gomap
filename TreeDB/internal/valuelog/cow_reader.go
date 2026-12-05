@@ -13,12 +13,12 @@ import (
 	"sync/atomic"
 	"unsafe"
 
-	"github.com/golang/snappy"
-	"github.com/pierrec/lz4/v4"
+	"github.com/snissn/compress/s2"
 	"github.com/snissn/compress/zstd"
 	"github.com/snissn/gomap/TreeDB/internal/crc"
 	"github.com/snissn/gomap/TreeDB/page"
 	templ "github.com/snissn/gomap/TreeDB/template"
+	"github.com/snissn/lz4/v4"
 )
 
 var (
@@ -1314,12 +1314,12 @@ func (d *COWDecoder) Decode(frame FrameHeader, payload, dst []byte) ([]byte, err
 		out, err = d.decoder.DecodeAll(payload, dst[:0])
 	case BlockCodecSnappy:
 		var n int
-		n, err = snappy.DecodedLen(payload)
+		n, err = s2.DecodedLen(payload)
 		if err == nil && n != need {
 			return nil, ErrCorrupt
 		}
 		if err == nil {
-			out, err = snappy.Decode(dst, payload)
+			out, err = s2.Decode(dst, payload)
 		}
 	case BlockCodecLZ4:
 		var n int

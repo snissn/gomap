@@ -6,7 +6,7 @@ import (
 	"fmt"
 	"math"
 
-	"github.com/golang/snappy"
+	"github.com/snissn/compress/s2"
 	"github.com/snissn/gomap/TreeDB/page"
 )
 
@@ -133,7 +133,7 @@ func encodeColumnVectorIndexStateRecord(snapshot columnVectorIndexStateSnapshot)
 			columnVectorIndexStateMaxDecodedBytes,
 		)
 	}
-	compressed := snappy.Encode(nil, raw)
+	compressed := s2.EncodeSnappy(nil, raw)
 	var b bytes.Buffer
 	writeManifestUint32(&b, columnVectorIndexStateMagic)
 	writeManifestUint16(&b, columnVectorIndexStateVersion)
@@ -207,7 +207,7 @@ func columnVectorIndexStateRecordDecodedLength(raw []byte) (int, []byte, error) 
 		return 0, nil, fmt.Errorf("collections: compressed vector-index state decoded bytes=%d exceed limit=%d", decodedBytes, columnVectorIndexStateMaxDecodedBytes)
 	}
 	compressed := raw[cur.pos:]
-	n, err := snappy.DecodedLen(compressed)
+	n, err := s2.DecodedLen(compressed)
 	if err != nil {
 		return 0, nil, fmt.Errorf("collections: decode compressed vector-index state length: %w", err)
 	}
@@ -223,7 +223,7 @@ func decodeColumnVectorIndexStateRecord(raw []byte) (columnVectorIndexStateSnaps
 		return columnVectorIndexStateSnapshot{}, err
 	}
 	if compressed != nil {
-		decoded, err := snappy.Decode(make([]byte, 0, n), compressed)
+		decoded, err := s2.Decode(make([]byte, 0, n), compressed)
 		if err != nil {
 			return columnVectorIndexStateSnapshot{}, fmt.Errorf("collections: decode compressed vector-index state: %w", err)
 		}

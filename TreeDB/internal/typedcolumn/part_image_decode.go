@@ -8,8 +8,8 @@ import (
 	"time"
 	"unsafe"
 
-	"github.com/golang/snappy"
-	"github.com/pierrec/lz4/v4"
+	"github.com/snissn/compress/s2"
+	"github.com/snissn/lz4/v4"
 )
 
 const maxColumnPartImageStringBytes = 1 << 20
@@ -3330,14 +3330,14 @@ func sectionPayloadBytesWithKnownRawLength(section ColumnPartImageSection, paylo
 		if rawBytes > maxRawBytes {
 			return nil, fmt.Errorf("typedcolumn: %s compressed raw bytes=%d exceeds max=%d", label, rawBytes, maxRawBytes)
 		}
-		decodedLen, err := snappy.DecodedLen(payload)
+		decodedLen, err := s2.DecodedLen(payload)
 		if err != nil {
 			return nil, fmt.Errorf("typedcolumn: %s snappy decoded length: %w", label, err)
 		}
 		if decodedLen != rawBytes {
 			return nil, fmt.Errorf("typedcolumn: %s snappy decoded length=%d want=%d", label, decodedLen, rawBytes)
 		}
-		out, err := snappy.Decode(make([]byte, decodedLen), payload)
+		out, err := s2.Decode(make([]byte, decodedLen), payload)
 		if err != nil {
 			return nil, fmt.Errorf("typedcolumn: %s snappy decode: %w", label, err)
 		}
