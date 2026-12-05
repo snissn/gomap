@@ -69,6 +69,17 @@ type mongoTxnOrderItem struct {
 	seq uint64
 }
 
+type mongoTxnSessionHighWater struct {
+	maxTxnNumber int64
+	updatedAt    int64 // unix nanos
+	seq          uint64
+}
+
+type mongoTxnSessionOrderItem struct {
+	key mongoSessionKey
+	seq uint64
+}
+
 type mongoActiveTxn struct {
 	mu           sync.Mutex
 	tx           *collections.Transaction
@@ -95,29 +106,32 @@ type mongoAbortedTxn struct {
 }
 
 type mongoTxnManager struct {
-	mu             sync.Mutex
-	active         map[mongoTxnKey]*mongoActiveTxn
-	sessionActive  map[mongoSessionKey]mongoTxnKey
-	completed      map[mongoTxnKey]mongoTxnOutcome
-	order          []mongoTxnOrderItem
-	nextSeq        uint64
-	idleTimeout    time.Duration
-	stopCh         chan struct{}
-	reaperWG       sync.WaitGroup
-	reaperStarted  bool
-	closed         bool
-	onTxnClosed    func(mongoTxnKey)
-	onBeforeCommit func(mongoTxnKey)                                                  // optional test hook invoked while commit is in flight
-	onBeforeAbort  func(mongoTxnKey)                                                  // optional test hook invoked while abort is in flight
-	onCommit       func(context.Context, mongoTxnKey, *collections.Transaction) error // optional test hook overriding tx.Commit
+	mu               sync.Mutex
+	active           map[mongoTxnKey]*mongoActiveTxn
+	sessionActive    map[mongoSessionKey]mongoTxnKey
+	sessionHighWater map[mongoSessionKey]mongoTxnSessionHighWater
+	hwOrder          []mongoTxnSessionOrderItem
+	completed        map[mongoTxnKey]mongoTxnOutcome
+	order            []mongoTxnOrderItem
+	nextSeq          uint64
+	idleTimeout      time.Duration
+	stopCh           chan struct{}
+	reaperWG         sync.WaitGroup
+	reaperStarted    bool
+	closed           bool
+	onTxnClosed      func(mongoTxnKey)
+	onBeforeCommit   func(mongoTxnKey)                                                  // optional test hook invoked while commit is in flight
+	onBeforeAbort    func(mongoTxnKey)                                                  // optional test hook invoked while abort is in flight
+	onCommit         func(context.Context, mongoTxnKey, *collections.Transaction) error // optional test hook overriding tx.Commit
 }
 
 func newMongoTxnManager() *mongoTxnManager {
 	return &mongoTxnManager{
-		active:        make(map[mongoTxnKey]*mongoActiveTxn, 16),
-		sessionActive: make(map[mongoSessionKey]mongoTxnKey, 16),
-		completed:     make(map[mongoTxnKey]mongoTxnOutcome, 64),
-		idleTimeout:   mongoTxnIdleTimeout,
+		active:           make(map[mongoTxnKey]*mongoActiveTxn, 16),
+		sessionActive:    make(map[mongoSessionKey]mongoTxnKey, 16),
+		sessionHighWater: make(map[mongoSessionKey]mongoTxnSessionHighWater, 16),
+		completed:        make(map[mongoTxnKey]mongoTxnOutcome, 64),
+		idleTimeout:      mongoTxnIdleTimeout,
 	}
 }
 
@@ -254,10 +268,56 @@ func (m *mongoTxnManager) sweepLocked(now int64) []mongoAbortedTxn {
 		}
 		break
 	}
+	for len(m.hwOrder) > 0 {
+		head := m.hwOrder[0]
+		hw, ok := m.sessionHighWater[head.key]
+		if !ok || hw.seq != head.seq {
+			m.hwOrder = m.hwOrder[1:]
+			continue
+		}
+		if now-hw.updatedAt > ttlNanos || len(m.sessionHighWater) > mongoTxnMaxCompleted {
+			delete(m.sessionHighWater, head.key)
+			m.hwOrder = m.hwOrder[1:]
+			continue
+		}
+		break
+	}
+	if len(m.hwOrder) == 0 {
+		m.hwOrder = nil
+	}
 	return toAbort
 }
 
+func (m *mongoTxnManager) recordSessionHighWaterLocked(sessKey mongoSessionKey, txnNumber int64, now int64) {
+	if cur, ok := m.sessionHighWater[sessKey]; ok && cur.maxTxnNumber > txnNumber {
+		txnNumber = cur.maxTxnNumber
+	}
+	m.nextSeq++
+	seq := m.nextSeq
+	m.sessionHighWater[sessKey] = mongoTxnSessionHighWater{
+		maxTxnNumber: txnNumber,
+		updatedAt:    now,
+		seq:          seq,
+	}
+	m.hwOrder = append(m.hwOrder, mongoTxnSessionOrderItem{key: sessKey, seq: seq})
+	for len(m.hwOrder) > 0 {
+		head := m.hwOrder[0]
+		cur, ok := m.sessionHighWater[head.key]
+		if !ok || cur.seq != head.seq {
+			m.hwOrder = m.hwOrder[1:]
+			continue
+		}
+		if len(m.sessionHighWater) > mongoTxnMaxCompleted {
+			delete(m.sessionHighWater, head.key)
+			m.hwOrder = m.hwOrder[1:]
+			continue
+		}
+		break
+	}
+}
+
 func (m *mongoTxnManager) recordCompletedLocked(key mongoTxnKey, kind mongoTxnOutcomeKind, reply wire.Document, now int64) {
+	m.recordSessionHighWaterLocked(key.sessionKey(), key.txnNumber, now)
 	m.nextSeq++
 	seq := m.nextSeq
 	var stored wire.Document
@@ -307,6 +367,22 @@ func (m *mongoTxnManager) DropSession(principal AuthUser, sessionUUID [16]byte) 
 		}
 		clear(m.order[len(kept):])
 		m.order = kept
+	}
+	sessKey := mongoSessionKey{
+		sessionUUID: sessionUUID,
+		principal:   principal,
+	}
+	delete(m.sessionHighWater, sessKey)
+	if len(m.hwOrder) > 0 {
+		kept := m.hwOrder[:0]
+		for _, item := range m.hwOrder {
+			if item.key == sessKey {
+				continue
+			}
+			kept = append(kept, item)
+		}
+		clear(m.hwOrder[len(kept):])
+		m.hwOrder = kept
 	}
 	onClosed := m.onTxnClosed
 	m.mu.Unlock()
@@ -516,6 +592,12 @@ func (s *Server) acquireTxnForCommand(ctx context.Context, hdr mongoTxnHeader) (
 				doc, err := commandError(commandCodeBadValue, "BadValue", "transaction already aborted for (lsid, txnNumber)")
 				return nil, doc, err
 			}
+			if hw, hasHW := mgr.sessionHighWater[sessKey]; hasHW && hdr.key.txnNumber < hw.maxTxnNumber {
+				mgr.mu.Unlock()
+				abortMongoTxnEntries(expired, mgr.onTxnClosed)
+				doc, err := commandError(mongoTxnCodeTransactionTooOld, "TransactionTooOld", "transaction number is older than highest transaction number seen on session")
+				return nil, doc, err
+			}
 			if activeKey, hasSessionTxn := mgr.sessionActive[sessKey]; hasSessionTxn && activeKey != hdr.key {
 				if hdr.key.txnNumber < activeKey.txnNumber {
 					mgr.mu.Unlock()
@@ -594,6 +676,13 @@ func (s *Server) acquireTxnForCommand(ctx context.Context, hdr mongoTxnHeader) (
 				doc, err := commandError(commandCodeBadValue, "BadValue", "transaction already aborted for (lsid, txnNumber)")
 				return nil, doc, err
 			}
+			if hw, hasHW := mgr.sessionHighWater[sessKey]; hasHW && hdr.key.txnNumber < hw.maxTxnNumber {
+				mgr.mu.Unlock()
+				abortMongoTxnEntries(expired2, mgr.onTxnClosed)
+				_ = tx.Abort()
+				doc, err := commandError(mongoTxnCodeTransactionTooOld, "TransactionTooOld", "transaction number is older than highest transaction number seen on session")
+				return nil, doc, err
+			}
 			if activeKey, hasSessionTxn := mgr.sessionActive[sessKey]; hasSessionTxn && activeKey != hdr.key {
 				if hdr.key.txnNumber < activeKey.txnNumber {
 					mgr.mu.Unlock()
@@ -639,6 +728,7 @@ func (s *Server) acquireTxnForCommand(ctx context.Context, hdr mongoTxnHeader) (
 			}
 			mgr.active[hdr.key] = entry
 			mgr.sessionActive[sessKey] = hdr.key
+			mgr.recordSessionHighWaterLocked(sessKey, hdr.key.txnNumber, now)
 			mgr.startReaperLocked()
 			mgr.mu.Unlock()
 			abortMongoTxnEntries(expired2, mgr.onTxnClosed)

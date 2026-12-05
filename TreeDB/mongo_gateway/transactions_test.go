@@ -2804,3 +2804,120 @@ func TestMongoTxn_CommitTransactionRetryMajorityWriteConcern(t *testing.T) {
 		{Key: "$db", Value: "admin"},
 	}))
 }
+
+func TestMongoTxn_SessionHighWaterMarkRejectsOlderTxnNumberAfterCommitOrAbort(t *testing.T) {
+	server := newMongoCompatibilityMatrixServer(t)
+	lsid := makeTestLSID(99)
+
+	// 1. Start + commit txnNumber: 2.
+	assertOK(t, serveCommand(t, server, 1, bson.D{
+		{Key: "insert", Value: "items"},
+		{Key: "documents", Value: bson.A{bson.D{{Key: "_id", Value: "hw_2"}}}},
+		{Key: "lsid", Value: lsid},
+		{Key: "txnNumber", Value: int64(2)},
+		{Key: "startTransaction", Value: true},
+		{Key: "autocommit", Value: false},
+		{Key: "$db", Value: "testdb"},
+	}))
+	assertOK(t, serveCommand(t, server, 2, bson.D{
+		{Key: "commitTransaction", Value: int32(1)},
+		{Key: "lsid", Value: lsid},
+		{Key: "txnNumber", Value: int64(2)},
+		{Key: "autocommit", Value: false},
+		{Key: "$db", Value: "admin"},
+	}))
+
+	// Attempting to start unseen older txnNumber: 1 on the same session must fail with TransactionTooOld (225).
+	tooOldAfterCommit := serveCommand(t, server, 3, bson.D{
+		{Key: "insert", Value: "items"},
+		{Key: "documents", Value: bson.A{bson.D{{Key: "_id", Value: "hw_1"}}}},
+		{Key: "lsid", Value: lsid},
+		{Key: "txnNumber", Value: int64(1)},
+		{Key: "startTransaction", Value: true},
+		{Key: "autocommit", Value: false},
+		{Key: "$db", Value: "testdb"},
+	})
+	assertCommandErrorCode(t, tooOldAfterCommit, mongoTxnCodeTransactionTooOld, "TransactionTooOld")
+
+	// 2. Start + abort txnNumber: 4.
+	assertOK(t, serveCommand(t, server, 4, bson.D{
+		{Key: "insert", Value: "items"},
+		{Key: "documents", Value: bson.A{bson.D{{Key: "_id", Value: "hw_4"}}}},
+		{Key: "lsid", Value: lsid},
+		{Key: "txnNumber", Value: int64(4)},
+		{Key: "startTransaction", Value: true},
+		{Key: "autocommit", Value: false},
+		{Key: "$db", Value: "testdb"},
+	}))
+	assertOK(t, serveCommand(t, server, 5, bson.D{
+		{Key: "abortTransaction", Value: int32(1)},
+		{Key: "lsid", Value: lsid},
+		{Key: "txnNumber", Value: int64(4)},
+		{Key: "autocommit", Value: false},
+		{Key: "$db", Value: "admin"},
+	}))
+
+	// Attempting to start unseen older txnNumber: 3 on the same session must fail with TransactionTooOld (225).
+	tooOldAfterAbort := serveCommand(t, server, 6, bson.D{
+		{Key: "insert", Value: "items"},
+		{Key: "documents", Value: bson.A{bson.D{{Key: "_id", Value: "hw_3"}}}},
+		{Key: "lsid", Value: lsid},
+		{Key: "txnNumber", Value: int64(3)},
+		{Key: "startTransaction", Value: true},
+		{Key: "autocommit", Value: false},
+		{Key: "$db", Value: "testdb"},
+	})
+	assertCommandErrorCode(t, tooOldAfterAbort, mongoTxnCodeTransactionTooOld, "TransactionTooOld")
+
+	// 3. Retrying commitTransaction on completed txnNumber: 2 still returns {ok: 1} even when txnNumber: 4 is the high-water mark.
+	assertOK(t, serveCommand(t, server, 7, bson.D{
+		{Key: "commitTransaction", Value: int32(1)},
+		{Key: "lsid", Value: lsid},
+		{Key: "txnNumber", Value: int64(2)},
+		{Key: "autocommit", Value: false},
+		{Key: "$db", Value: "admin"},
+	}))
+
+	// Retrying abortTransaction on completed txnNumber: 4 still returns {ok: 1}.
+	assertOK(t, serveCommand(t, server, 8, bson.D{
+		{Key: "abortTransaction", Value: int32(1)},
+		{Key: "lsid", Value: lsid},
+		{Key: "txnNumber", Value: int64(4)},
+		{Key: "autocommit", Value: false},
+		{Key: "$db", Value: "admin"},
+	}))
+
+	// 4. DropSession clears the high-water mark for the session.
+	var uuid [16]byte
+	uuid[0] = 99
+	uuid[15] = 99
+	server.txnManagerForServer().DropSession(AuthUser{}, uuid)
+
+	assertOK(t, serveCommand(t, server, 9, bson.D{
+		{Key: "insert", Value: "items"},
+		{Key: "documents", Value: bson.A{bson.D{{Key: "_id", Value: "hw_1_after_drop"}}}},
+		{Key: "lsid", Value: lsid},
+		{Key: "txnNumber", Value: int64(1)},
+		{Key: "startTransaction", Value: true},
+		{Key: "autocommit", Value: false},
+		{Key: "$db", Value: "testdb"},
+	}))
+	assertOK(t, serveCommand(t, server, 10, bson.D{
+		{Key: "commitTransaction", Value: int32(1)},
+		{Key: "lsid", Value: lsid},
+		{Key: "txnNumber", Value: int64(1)},
+		{Key: "autocommit", Value: false},
+		{Key: "$db", Value: "admin"},
+	}))
+
+	// 5. Sweep evicts expired high-water marks after mongoTxnCompletedOutcomeTT.
+	mgr := server.txnManagerForServer()
+	mgr.Sweep(time.Now().Add(mongoTxnCompletedOutcomeTT + time.Second).UnixNano())
+	mgr.mu.Lock()
+	gotHW := len(mgr.sessionHighWater)
+	gotHWOrder := len(mgr.hwOrder)
+	mgr.mu.Unlock()
+	if gotHW != 0 || gotHWOrder != 0 {
+		t.Fatalf("after TTL sweep: len(sessionHighWater)=%d len(hwOrder)=%d, want 0, 0", gotHW, gotHWOrder)
+	}
+}
