@@ -1,0 +1,425 @@
+{
+  "artifact_sha256": {
+    "guest_wasm": "686b9992b4f049dd8eb23b120a88dd836a9caeced77c33f07f0e3ac505073006",
+    "native_go": "a8ca5c6989fda9251472d49494fc2e8b70d3a265a6f0b73193f248e3dd205883",
+    "rust_wasi_host": "3434b4da10d615c85e92f88ce5fab8100d921bf6b477bc21fd1a6624351edeec",
+    "wasmtime_distribution": "aa12b1d4f6e58999017e2bd68bbece45b880ea1f350e4f108545ba89e00b28df"
+  },
+  "count_per_phase": 4096,
+  "device_id": 39,
+  "durability": "wal_on_sync; synced single and 64-row batch; checkpoint before reads",
+  "environment_details": {
+    "cpu": "AMD EPYC 9V74; one client; Go native GOMAXPROCS=1",
+    "file_placement": "same tmpfs, fresh directory each trial; no hardware durability result",
+    "go": "go1.26.0 linux/amd64",
+    "guest_wasm_bytes": 36591291,
+    "phase_data": "8-byte big-endian keys, 128-byte values, 1 MiB WAL segment target",
+    "rust": "rustc 1.88.0 (6b00bc388 2025-06-23)",
+    "wasmtime": "38.0.4 Linux x86_64 C API; Cranelift opt-level none, parallel compilation disabled"
+  },
+  "filesystem": "tmpfs",
+  "medians": {
+    "native": {
+      "checkpoint_ms": 18.977313,
+      "close_ms": 0.423357,
+      "get": {
+        "ops_per_second": 807685.9521406635,
+        "p50_us": 1.112,
+        "p95_us": 1.242,
+        "p99_us": 3.446
+      },
+      "open_ms": 7.070645,
+      "scan64": {
+        "ops_per_second": 6250715.337601196,
+        "p50_us": 8.844,
+        "p95_us": 13.951,
+        "p99_us": 59.069
+      },
+      "set_sync": {
+        "ops_per_second": 314006.18613651954,
+        "p50_us": 2.334,
+        "p95_us": 3.926,
+        "p99_us": 6.77
+      },
+      "startup_ms": 0,
+      "write_sync_batch": {
+        "ops_per_second": 1544320.0241300005,
+        "p50_us": 33.661,
+        "p95_us": 66.079,
+        "p99_us": 195.795
+      }
+    },
+    "wasi": {
+      "checkpoint_ms": 93.938123,
+      "close_ms": 3.668407,
+      "echo": {
+        "ops_per_second": 1376188.71,
+        "p50_us": 0.581,
+        "p95_us": 0.691,
+        "p99_us": 5.168
+      },
+      "get": {
+        "ops_per_second": 92438.389,
+        "p50_us": 10.136,
+        "p95_us": 11.227,
+        "p99_us": 29.213
+      },
+      "open_ms": 31.911887,
+      "scan64": {
+        "ops_per_second": 676435.791,
+        "p50_us": 86.471,
+        "p95_us": 133.691,
+        "p99_us": 400.643
+      },
+      "set_sync": {
+        "ops_per_second": 9769.511,
+        "p50_us": 88.854,
+        "p95_us": 154.662,
+        "p99_us": 250.777
+      },
+      "startup_ms": 23097.8495,
+      "write_sync_batch": {
+        "ops_per_second": 167575.163,
+        "p50_us": 318.69,
+        "p95_us": 512.781,
+        "p99_us": 2631.648
+      }
+    }
+  },
+  "platform": "Linux-6.18.64-x86_64-with-glibc2.41",
+  "raw_measurement_sha256": "70a8ef056caba0a7da86a86e013c77ca2ba69446e9003ef342a7a594c68c303c",
+  "repetitions": 3,
+  "runs": {
+    "native": [
+      {
+        "batch_size": 64,
+        "checkpoint_ms": 105.183193,
+        "close_ms": 0.388224,
+        "get": {
+          "elapsed_ms": 5.071278,
+          "operations": 4096,
+          "ops_per_second": 807685.9521406635,
+          "p50_us": 1.112,
+          "p95_us": 1.242,
+          "p99_us": 3.446,
+          "requests": 4096
+        },
+        "open_ms": 25.75108,
+        "records": 4096,
+        "scan64": {
+          "elapsed_ms": 0.690619,
+          "operations": 4096,
+          "ops_per_second": 5930911.2549756095,
+          "p50_us": 8.834,
+          "p95_us": 14.011,
+          "p99_us": 59.069,
+          "requests": 64
+        },
+        "set_sync": {
+          "elapsed_ms": 28.920697,
+          "operations": 4096,
+          "ops_per_second": 141628.67513186144,
+          "p50_us": 2.403,
+          "p95_us": 14.662,
+          "p99_us": 45.047,
+          "requests": 4096
+        },
+        "startup_ms": 0,
+        "write_sync_batch": {
+          "elapsed_ms": 13.60382,
+          "operations": 4096,
+          "ops_per_second": 301091.89918714005,
+          "p50_us": 148.103,
+          "p95_us": 485.641,
+          "p99_us": 1062.658,
+          "requests": 64
+        }
+      },
+      {
+        "batch_size": 64,
+        "checkpoint_ms": 17.568263,
+        "close_ms": 0.423357,
+        "get": {
+          "elapsed_ms": 5.690018,
+          "operations": 4096,
+          "ops_per_second": 719857.1252322928,
+          "p50_us": 1.122,
+          "p95_us": 1.513,
+          "p99_us": 4.427,
+          "requests": 4096
+        },
+        "open_ms": 6.735962,
+        "records": 4096,
+        "scan64": {
+          "elapsed_ms": 0.655285,
+          "operations": 4096,
+          "ops_per_second": 6250715.337601196,
+          "p50_us": 8.973,
+          "p95_us": 11.707,
+          "p99_us": 60.351,
+          "requests": 64
+        },
+        "set_sync": {
+          "elapsed_ms": 11.569391,
+          "operations": 4096,
+          "ops_per_second": 354037.6498641977,
+          "p50_us": 2.113,
+          "p95_us": 3.585,
+          "p99_us": 6.77,
+          "requests": 4096
+        },
+        "startup_ms": 0,
+        "write_sync_batch": {
+          "elapsed_ms": 2.233329,
+          "operations": 4096,
+          "ops_per_second": 1834033.4093185554,
+          "p50_us": 27.251,
+          "p95_us": 65.208,
+          "p99_us": 167.512,
+          "requests": 64
+        }
+      },
+      {
+        "batch_size": 64,
+        "checkpoint_ms": 18.977313,
+        "close_ms": 0.496597,
+        "get": {
+          "elapsed_ms": 5.037467,
+          "operations": 4096,
+          "ops_per_second": 813107.0635301431,
+          "p50_us": 1.102,
+          "p95_us": 1.241,
+          "p99_us": 3.335,
+          "requests": 4096
+        },
+        "open_ms": 7.070645,
+        "records": 4096,
+        "scan64": {
+          "elapsed_ms": 0.654604,
+          "operations": 4096,
+          "ops_per_second": 6257218.1043806635,
+          "p50_us": 8.844,
+          "p95_us": 13.951,
+          "p99_us": 54.151,
+          "requests": 64
+        },
+        "set_sync": {
+          "elapsed_ms": 13.044329,
+          "operations": 4096,
+          "ops_per_second": 314006.18613651954,
+          "p50_us": 2.334,
+          "p95_us": 3.926,
+          "p99_us": 5.568,
+          "requests": 4096
+        },
+        "startup_ms": 0,
+        "write_sync_batch": {
+          "elapsed_ms": 2.6523,
+          "operations": 4096,
+          "ops_per_second": 1544320.0241300005,
+          "p50_us": 33.661,
+          "p95_us": 66.079,
+          "p99_us": 195.795,
+          "requests": 64
+        }
+      }
+    ],
+    "wasi": [
+      {
+        "batch_size": 64,
+        "batch_writes_ns": 75105462,
+        "checkpoint_ms": 137.246824,
+        "checkpoint_ns": 137246824,
+        "close_ms": 3.864493,
+        "close_ns": 3864493,
+        "echo": {
+          "elapsed_ms": 2.976336,
+          "operations": 4096,
+          "ops_per_second": 1376188.71,
+          "p50_us": 0.571,
+          "p95_us": 0.691,
+          "p99_us": 5.158,
+          "requests": 4096
+        },
+        "echo_ns": 2976336,
+        "get": {
+          "elapsed_ms": 50.835197,
+          "operations": 4096,
+          "ops_per_second": 80574.095,
+          "p50_us": 10.326,
+          "p95_us": 16.615,
+          "p99_us": 74.082,
+          "requests": 4096
+        },
+        "open_ms": 34.066938,
+        "open_ns": 34066938,
+        "point_reads_ns": 50835197,
+        "point_writes_ns": 510546596,
+        "records": 4096,
+        "scan64": {
+          "elapsed_ms": 6.055268,
+          "operations": 4096,
+          "ops_per_second": 676435.791,
+          "p50_us": 86.471,
+          "p95_us": 123.666,
+          "p99_us": 400.643,
+          "requests": 64
+        },
+        "scan_ns": 6055268,
+        "set_sync": {
+          "elapsed_ms": 510.546596,
+          "operations": 4096,
+          "ops_per_second": 8022.774,
+          "p50_us": 82.875,
+          "p95_us": 214.913,
+          "p99_us": 411.549,
+          "requests": 4096
+        },
+        "startup_ms": 23097.8495,
+        "startup_ns": 23097849500,
+        "value_bytes": 128,
+        "write_sync_batch": {
+          "elapsed_ms": 75.105462,
+          "operations": 4096,
+          "ops_per_second": 54536.646,
+          "p50_us": 517.979,
+          "p95_us": 2148.261,
+          "p99_us": 21733.338,
+          "requests": 64
+        }
+      },
+      {
+        "batch_size": 64,
+        "batch_writes_ns": 23613480,
+        "checkpoint_ms": 93.938123,
+        "checkpoint_ns": 93938123,
+        "close_ms": 3.668407,
+        "close_ns": 3668407,
+        "echo": {
+          "elapsed_ms": 2.976266,
+          "operations": 4096,
+          "ops_per_second": 1376221.077,
+          "p50_us": 0.581,
+          "p95_us": 0.671,
+          "p99_us": 5.168,
+          "requests": 4096
+        },
+        "echo_ns": 2976266,
+        "get": {
+          "elapsed_ms": 44.005586,
+          "operations": 4096,
+          "ops_per_second": 93079.092,
+          "p50_us": 10.136,
+          "p95_us": 11.127,
+          "p99_us": 29.213,
+          "requests": 4096
+        },
+        "open_ms": 31.911887,
+        "open_ns": 31911887,
+        "point_reads_ns": 44005586,
+        "point_writes_ns": 418643504,
+        "records": 4096,
+        "scan64": {
+          "elapsed_ms": 6.778796,
+          "operations": 4096,
+          "ops_per_second": 604237.095,
+          "p50_us": 89.184,
+          "p95_us": 207.101,
+          "p99_us": 412.541,
+          "requests": 64
+        },
+        "scan_ns": 6778796,
+        "set_sync": {
+          "elapsed_ms": 418.643504,
+          "operations": 4096,
+          "ops_per_second": 9783.981,
+          "p50_us": 93.53,
+          "p95_us": 154.662,
+          "p99_us": 217.167,
+          "requests": 4096
+        },
+        "startup_ms": 23963.736141,
+        "startup_ns": 23963736141,
+        "value_bytes": 128,
+        "write_sync_batch": {
+          "elapsed_ms": 23.61348,
+          "operations": 4096,
+          "ops_per_second": 173460.244,
+          "p50_us": 303.726,
+          "p95_us": 460.723,
+          "p99_us": 2631.648,
+          "requests": 64
+        }
+      },
+      {
+        "batch_size": 64,
+        "batch_writes_ns": 24442763,
+        "checkpoint_ms": 77.229947,
+        "checkpoint_ns": 77229947,
+        "close_ms": 3.096667,
+        "close_ns": 3096667,
+        "echo": {
+          "elapsed_ms": 3.223027,
+          "operations": 4096,
+          "ops_per_second": 1270855.007,
+          "p50_us": 0.601,
+          "p95_us": 0.711,
+          "p99_us": 5.368,
+          "requests": 4096
+        },
+        "echo_ns": 3223027,
+        "get": {
+          "elapsed_ms": 44.310595,
+          "operations": 4096,
+          "ops_per_second": 92438.389,
+          "p50_us": 10.065,
+          "p95_us": 11.227,
+          "p99_us": 27.592,
+          "requests": 4096
+        },
+        "open_ms": 31.904656,
+        "open_ns": 31904656,
+        "point_reads_ns": 44310595,
+        "point_writes_ns": 419263583,
+        "records": 4096,
+        "scan64": {
+          "elapsed_ms": 6.045442,
+          "operations": 4096,
+          "ops_per_second": 677535.241,
+          "p50_us": 85.359,
+          "p95_us": 133.691,
+          "p99_us": 343.116,
+          "requests": 64
+        },
+        "scan_ns": 6045442,
+        "set_sync": {
+          "elapsed_ms": 419.263583,
+          "operations": 4096,
+          "ops_per_second": 9769.511,
+          "p50_us": 88.854,
+          "p95_us": 151.608,
+          "p99_us": 250.777,
+          "requests": 4096
+        },
+        "startup_ms": 22826.004735,
+        "startup_ns": 22826004735,
+        "value_bytes": 128,
+        "write_sync_batch": {
+          "elapsed_ms": 24.442763,
+          "operations": 4096,
+          "ops_per_second": 167575.163,
+          "p50_us": 318.69,
+          "p95_us": 512.781,
+          "p99_us": 2442.514,
+          "requests": 64
+        }
+      }
+    ]
+  },
+  "trial_order": [
+    "Go, Rust/Wasm",
+    "Rust/Wasm, Go",
+    "Go, Rust/Wasm"
+  ],
+  "warm_rows_checked": true
+}
