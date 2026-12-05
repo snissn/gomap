@@ -199,6 +199,8 @@ class TestWorkflowYAMLContracts(unittest.TestCase):
         self.assertNotIn("windows-caching-heavy-1", raw)
         self.assertIn("go vet -trimpath", raw)
         self.assertIn("go test -trimpath", raw)
+        self.assertIn("-fuzz '^FuzzStorageKV$'", raw)
+        self.assertIn("-fuzztime=10s", raw)
         # No non-matrix job in ci-full-sweep.yml may reference matrix.*
         for job_name, job in doc["jobs"].items():
             if isinstance(job, dict) and "strategy" not in job:
@@ -267,6 +269,36 @@ class TestCIScopeRouter(unittest.TestCase):
         self.assertIn(
             "github.com/snissn/gomap/TreeDB/internal/authorityinventory",
             plan["test_packages"],
+        )
+
+    def test_surgical_treedb_storage_change_includes_storagefuzz(self) -> None:
+        pkg_to_dir = dict(
+            SAMPLE_PKG_TO_DIR,
+            **{"github.com/snissn/gomap/TreeDB/internal/storagefuzz": "TreeDB/internal/storagefuzz"},
+        )
+        pkg_to_imports = dict(
+            SAMPLE_PKG_TO_IMPORTS,
+            **{"github.com/snissn/gomap/TreeDB/internal/storagefuzz": []},
+        )
+        db_plan = self._plan(
+            changed_files=["TreeDB/db/db.go"],
+            pkg_to_dir=pkg_to_dir,
+            pkg_to_imports=pkg_to_imports,
+        )
+        self.assertEqual(db_plan["tier"], "surgical")
+        self.assertIn(
+            "github.com/snissn/gomap/TreeDB/internal/storagefuzz",
+            db_plan["test_packages"],
+        )
+        # Unrelated downstream packages (like mongo_gateway) stay narrow.
+        gw_plan = self._plan(
+            changed_files=["TreeDB/mongo_gateway/server.go"],
+            pkg_to_dir=pkg_to_dir,
+            pkg_to_imports=pkg_to_imports,
+        )
+        self.assertNotIn(
+            "github.com/snissn/gomap/TreeDB/internal/storagefuzz",
+            gw_plan["test_packages"],
         )
 
     def test_tier05_draft_pr_preflight_only(self) -> None:

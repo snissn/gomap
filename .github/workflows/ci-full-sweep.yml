@@ -199,6 +199,18 @@ jobs:
             xargs go test -trimpath -json -timeout 30m -p 1 < "$tmp_dir/shard.txt" | tee treedb-test.jsonl
           fi
 
+      - name: Run bounded storagefuzz native fuzz smoke (Linux)
+        if: ${{ runner.os == 'Linux' && matrix.shard == 1 }}
+        working-directory: TreeDB
+        shell: bash
+        env:
+          GOWORK: "off"
+          GOMEMLIMIT: 4GiB
+          GOMAXPROCS: 2
+        run: |
+          set -euo pipefail
+          go test -trimpath -run '^$' -fuzz '^FuzzStorageKV$' -parallel=1 -fuzztime=10s -fuzzminimizetime=5s ./internal/storagefuzz
+
       - name: Summarize test timings
         if: always()
         working-directory: TreeDB

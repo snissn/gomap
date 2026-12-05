@@ -40,6 +40,7 @@ NORMAL_WEIGHTS: dict[str, float] = {
     "github.com/snissn/gomap/TreeDB/internal/raftcluster": 80.0,
     "github.com/snissn/gomap/cmd/unified_bench": 73.0,
     "github.com/snissn/gomap/TreeDB/mongo_gateway": 47.0,
+    "github.com/snissn/gomap/TreeDB/internal/storagefuzz": 35.0,
     "github.com/snissn/gomap/TreeDB/mvcc": 34.0,
     "github.com/snissn/gomap/TreeDB/internal/commitlog": 25.0,
     "github.com/snissn/gomap/TreeDB/cmd/treedb_rag_benchmark": 20.0,
@@ -66,6 +67,7 @@ RACE_WEIGHTS: dict[str, float] = {
     "github.com/snissn/gomap/TreeDB/documentservice": 86.0,
     "github.com/snissn/gomap/TreeDB/internal/raftcluster": 84.0,
     "github.com/snissn/gomap/TreeDB/mvcc": 81.0,
+    "github.com/snissn/gomap/TreeDB/internal/storagefuzz": 45.0,
 }
 
 # Known slow tests pinned across distinct slices via LPT during package test splitting.
@@ -138,6 +140,7 @@ MACOS_WEIGHTS: dict[str, float] = {
     "github.com/snissn/gomap/cmd/unified_bench": 75.0,
     "github.com/snissn/gomap/TreeDB/mongo_gateway": 60.0,
     "github.com/snissn/gomap/TreeDB/mvcc": 45.0,
+    "github.com/snissn/gomap/TreeDB/internal/storagefuzz": 45.0,
     "github.com/snissn/gomap/TreeDB/internal/commitlog": 30.0,
     "github.com/snissn/gomap/TreeDB/internal/rootpublication": 18.0,
 }
@@ -150,6 +153,7 @@ WINDOWS_WEIGHTS: dict[str, float] = {
     "github.com/snissn/gomap/TreeDB/caching": 200.0,
     "github.com/snissn/gomap/TreeDB/mongo_gateway": 130.0,
     "github.com/snissn/gomap/TreeDB/mvcc": 100.0,
+    "github.com/snissn/gomap/TreeDB/internal/storagefuzz": 60.0,
     "github.com/snissn/gomap/TreeDB/internal/commitlog": 60.0,
     "github.com/snissn/gomap/TreeDB/internal/rootpublication": 15.0,
 }
@@ -821,6 +825,26 @@ def build_plan(
             and any(f.startswith("TreeDB/") for f in files)
         ):
             surgical_tests.append(authority_pkg)
+            surgical_tests.sort()
+        # TreeDB/internal/storagefuzz imports TreeDB only from external *_test.go
+        # files (not production .Imports), so include its fast smoke & corpus suite
+        # whenever a PR touches core TreeDB storage or durability-testing paths.
+        storagefuzz_pkg = f"{MODULE_PREFIX}/TreeDB/internal/storagefuzz"
+        storagefuzz_prefixes = (
+            "TreeDB/internal/durabilitycut/",
+            "TreeDB/internal/powerlossoracle/",
+            "TreeDB/internal/powerlossreopen/",
+            "TreeDB/internal/storagefuzz/",
+        )
+        if (
+            storagefuzz_pkg in pkg_to_dir
+            and storagefuzz_pkg not in surgical_tests
+            and (
+                f"{MODULE_PREFIX}/TreeDB" in prod_cone
+                or any(f.startswith(storagefuzz_prefixes) for f in files)
+            )
+        ):
+            surgical_tests.append(storagefuzz_pkg)
             surgical_tests.sort()
         test_packages = surgical_tests
         race_packages = [p for p in touched_packages if p not in RACE_EXCLUDED_PACKAGES]
