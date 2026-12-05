@@ -1866,9 +1866,6 @@ func (cp *CompiledPlan) tryPlanCoveringIndex(meta collections.CollectionMeta) bo
 				}
 				return coveringNumericUnknown
 			}
-			if meta.Options.DocumentFormat == collections.DocumentFormatBSON {
-				return coveringNumericFloat64
-			}
 			return coveringNumericUnknown
 		}
 		var groupNumericKinds []coveringNumericSchemaKind

@@ -1691,6 +1691,22 @@ func (p *RowFieldProjector) scanBSONObject(doc []byte, node *projectorPathNode, 
 				}
 				out[slot] = sc
 			}
+		case bson.TypeDecimal128:
+			sc := ProjectedScalar{Kind: ProjectedScalarOther}
+			if len(val) == 16 {
+				l := binary.LittleEndian.Uint64(val[:8])
+				h := binary.LittleEndian.Uint64(val[8:16])
+				d := bson.NewDecimal128(h, l)
+				if u, err := strconv.ParseUint(d.String(), 10, 64); err == nil && u > math.MaxInt64 {
+					sc = ProjectedScalar{Kind: ProjectedScalarUint64, Uint64: u}
+				}
+			}
+			for _, slot := range child.slotIndices {
+				if out[slot].Kind == ProjectedScalarMissing {
+					remaining--
+				}
+				out[slot] = sc
+			}
 		case bson.TypeBoolean:
 			sc := ProjectedScalar{Kind: ProjectedScalarBool, Bool: val[0] != 0}
 			for _, slot := range child.slotIndices {

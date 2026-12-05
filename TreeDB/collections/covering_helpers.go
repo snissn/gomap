@@ -427,15 +427,8 @@ func (c *Collection) Distinct(ctx context.Context, field string, filter Document
 				coveringOK = false
 				break
 			}
-			dup := false
-			for _, existing := range vals {
-				if fieldValuesEqual(existing, fv) {
-					dup = true
-					dupCollapsed = true
-					break
-				}
-			}
-			if dup {
+			if len(vals) > 0 && fieldValuesEqual(vals[len(vals)-1], fv) {
+				dupCollapsed = true
 				continue
 			}
 			vals = append(vals, fv)

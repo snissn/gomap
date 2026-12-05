@@ -191,17 +191,30 @@ func TestSQLBSONDocumentUint64InsertAndUpdate(t *testing.T) {
 	db := tdbsql.OpenDB(mgr)
 	defer db.Close()
 
-	if _, err := db.ExecContext(ctx, `INSERT INTO bson_u64_f5 (_id, n) VALUES ('a', 9223372036854775808)`); err != nil {
+	if _, err := db.ExecContext(ctx, `INSERT INTO bson_u64_f5 (_id, n) VALUES ('a', 9223372036854775809)`); err != nil {
 		t.Fatalf("INSERT into BSON collection: %v", err)
 	}
-	if _, err := db.ExecContext(ctx, `UPDATE bson_u64_f5 SET n = 9223372036854775808 WHERE _id = 'a'`); err != nil {
+	var cntMatch, cntMiss int64
+	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM bson_u64_f5 WHERE n = 9223372036854775809`).Scan(&cntMatch); err != nil {
+		t.Fatalf("SELECT COUNT(*) exact match: %v", err)
+	}
+	if cntMatch != 1 {
+		t.Fatalf("got COUNT(*)=%d for exact uint64 match, want 1", cntMatch)
+	}
+	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM bson_u64_f5 WHERE n = 9223372036854775808`).Scan(&cntMiss); err != nil {
+		t.Fatalf("SELECT COUNT(*) neighbor: %v", err)
+	}
+	if cntMiss != 0 {
+		t.Fatalf("got COUNT(*)=%d for neighbor 9223372036854775808, want 0", cntMiss)
+	}
+	if _, err := db.ExecContext(ctx, `UPDATE bson_u64_f5 SET n = 9223372036854775809 WHERE _id = 'a'`); err != nil {
 		t.Fatalf("UPDATE BSON collection: %v", err)
 	}
-	var got float64
+	var got uint64
 	if err := db.QueryRowContext(ctx, `SELECT n FROM bson_u64_f5 WHERE _id = 'a'`).Scan(&got); err != nil {
 		t.Fatalf("SELECT n from BSON collection: %v", err)
 	}
-	if got != 9223372036854775808.0 {
-		t.Fatalf("got n=%v, want 9223372036854775808.0", got)
+	if got != 9223372036854775809 {
+		t.Fatalf("got n=%d, want 9223372036854775809", got)
 	}
 }

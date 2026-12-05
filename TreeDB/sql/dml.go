@@ -1274,6 +1274,9 @@ func sanitizeForBSON(v any) any {
 		if x <= math.MaxInt64 {
 			return int64(x)
 		}
+		if d, err := bson.ParseDecimal128(strconv.FormatUint(x, 10)); err == nil {
+			return d
+		}
 		return float64(x)
 	case []any:
 		out := make([]any, len(x))
