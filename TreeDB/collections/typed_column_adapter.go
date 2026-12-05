@@ -1551,7 +1551,7 @@ func typedColumnAdapterPartFromDecodedImageWithDiagnostics(opts typedColumnAdapt
 		dictModes := make(map[string]typedcolumn.DictionaryDecodeMode, len(opts.DictionaryModes)+1)
 		dictModes[typedColumnAdapterMetadataDictionary] = typedcolumn.DictionaryDecodeMode{Forward: true}
 		for i := range columns {
-			if columns[i].Field.ValueType != ColumnStoreValueString {
+			if columns[i].Definition.Type != typedcolumn.ColumnTypeLowCardinalityCode {
 				continue
 			}
 			mode := typedColumnAdapterDictionaryModeForColumn(opts, columns[i].Definition.Name)
@@ -1577,7 +1577,7 @@ func typedColumnAdapterPartFromDecodedImageWithDiagnostics(opts typedColumnAdapt
 			return nil, err
 		}
 		for i := range columns {
-			if columns[i].Field.ValueType != ColumnStoreValueString {
+			if columns[i].Definition.Type != typedcolumn.ColumnTypeLowCardinalityCode {
 				continue
 			}
 			partColumn := part.Columns[columns[i].Definition.Name]
