@@ -169,7 +169,7 @@ type TextIndexDefinition struct {
     Name    string
     Fields  []TextIndexField
     Analyzer TextAnalyzer
-    Version TextIndexVersion     // "v2" default for new indexes; explicit "v1" is compatibility/opt-out
+    Version TextIndexVersion     // "v2" only; legacy "v1" is retired and fails closed
     Rollout TextIndexRolloutMode // "primary" default today
     // existing position/offset/storage/schema fields...
 }
@@ -177,12 +177,12 @@ type TextIndexDefinition struct {
 
 `TextIndexVersion` values:
 
-- `""` / `"v2"`: default B-tree-native v2 physical contract for newly-created text indexes. Root-state creation, writable posting/norm/docmap maintenance, exact BM25F serving over posting blocks, scalar-pruned hybrid candidates, block-max skipping, lazy compact/detailed field-term summaries, rewrite/merge, and normal TreeDB physical maintenance are supported.
-- `"v1"`: explicit compatibility/opt-out path for the legacy per-`(term, documentID)` text index and existing v1 on-disk indexes. V1 remains readable/writable, but new default-sensitive callers must request it explicitly.
+- `""` / `"v2"`: sole supported B-tree-native v2 physical contract for collection text indexes. Root-state creation, writable posting/norm/docmap maintenance, exact BM25F serving over posting blocks, scalar-pruned hybrid candidates, block-max skipping, lazy compact/detailed field-term summaries, rewrite/merge, and normal TreeDB physical maintenance are supported.
+- `"v1"`: **retired (pre-alpha)** — rejected fail-closed on declaration and persisted catalog decode. Existing pre-alpha v1 directories must be rebuilt on v2.
 
 `TextIndexRolloutMode` values:
 
-- `""` / `"primary"`: active production read/write path. V2 is the default readable/searchable path for newly-created text indexes. Explicit v1 indexes remain readable/writable for compatibility. V2 serves BM25F from posting/norm/docmap roots, supports scalar-pruned hybrid candidate generation, and builds lazy compact/detailed field-term summaries for final results with an optional positions/offset payload lane for `StorePositions` indexes.
+- `""` / `"primary"`: active production read/write path. V2 serves BM25F from posting/norm/docmap roots, supports scalar-pruned hybrid candidate generation, and builds lazy compact/detailed field-term summaries for final results with an optional positions/offset payload lane for `StorePositions` indexes.
 - `"shadow"`: future v2 build/validate without serving reads.
 - `"dual_write"`: future v1+v2 mutation maintenance with explicit read choice.
 - `"disabled"`: future metadata-present but non-serving/non-writing state.
@@ -196,7 +196,7 @@ status, benchmark, and downgrade/fail-closed tests.
 - version and rollout mode;
 - ready/readable/writable booleans;
 - fail-closed reason when unavailable;
-- active root names (v2 by default, v1 for explicit compatibility indexes) and reserved v2 roots;
+- active v2 root names and reserved v2 roots;
 - required counter names;
 - lightweight rewrite/merge readiness (`ready` for v2) and TreeDB
   physical reclamation path;

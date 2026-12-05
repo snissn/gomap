@@ -15,7 +15,7 @@ import (
 // The native catalog must preserve the maintained analyzer/ranking contract,
 // including validation before any accepted schema effect.
 func TestNativeTextAnalyzerPublicContract(t *testing.T) {
-	for _, version := range []TextIndexVersion{TextIndexVersionV1, TextIndexVersionV2} {
+	for _, version := range []TextIndexVersion{TextIndexVersionV2} {
 		t.Run(string(version), func(t *testing.T) {
 			_, _, c := openNativeTextPublic(t, t.TempDir(), treedb.ProfileNoWALFast, true, version)
 			for _, bad := range []TextIndexDefinition{

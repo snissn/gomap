@@ -1151,7 +1151,6 @@ func BenchmarkTextV2PostingBlockRangeScanVsV1Synthetic2625(b *testing.B) {
 		if docs > 100 {
 			name = "common"
 		}
-		v1 := syntheticTextV1PostingRows2625("refund", docs)
 		v2Blocks, err := buildTextV2PostingBlockKVs("refund", syntheticTextV2PostingEntries2625(docs, 2), 2, textV2PostingBlockBuildOptions{})
 		if err != nil {
 			b.Fatalf("build v2 docs=%d: %v", docs, err)
@@ -1160,25 +1159,6 @@ func BenchmarkTextV2PostingBlockRangeScanVsV1Synthetic2625(b *testing.B) {
 		for _, kv := range v2Blocks {
 			v2Bytes += len(kv.Key) + len(kv.Value)
 		}
-		b.Run(fmt.Sprintf("%s_%d/v1_per_doc_decode", name, docs), func(b *testing.B) {
-			b.ReportAllocs()
-			b.ReportMetric(float64(len(v1)), "postings/op")
-			for i := 0; i < b.N; i++ {
-				var sum uint64
-				prefix := encodeTextPostingTermPrefix("refund")
-				for _, row := range v1 {
-					if _, err := decodeTextPostingKeyDocumentIDForPrefix(row.key, prefix); err != nil {
-						b.Fatal(err)
-					}
-					posting, err := decodeTextPostingValueForSearch(row.value, []string{"body", "title"})
-					if err != nil {
-						b.Fatal(err)
-					}
-					sum += uint64(posting.TermFrequency)
-				}
-				textV2PostingBlockBenchSink2625 += sum
-			}
-		})
 		b.Run(fmt.Sprintf("%s_%d/v2_block_scan", name, docs), func(b *testing.B) {
 			b.ReportAllocs()
 			b.ReportMetric(float64(docs), "postings/op")
@@ -1327,28 +1307,6 @@ func postingParityEqual2625(a, b map[uint64]textV2PostingParityPosting2625) bool
 		}
 	}
 	return true
-}
-
-type textV1SyntheticPostingRow2625 struct {
-	key   []byte
-	value []byte
-}
-
-func syntheticTextV1PostingRows2625(term string, docs int) []textV1SyntheticPostingRow2625 {
-	rows := make([]textV1SyntheticPostingRow2625, 0, docs)
-	for i := 0; i < docs; i++ {
-		docID := []byte(fmt.Sprintf("doc-%08d", i+1))
-		body := uint32(1 + i%3)
-		title := uint32(i % 2)
-		rows = append(rows, textV1SyntheticPostingRow2625{
-			key: encodeTextPostingKey(term, docID),
-			value: encodeTextPostingValue(textPostingValue{TermFrequency: body + title, Fields: []textPostingFieldValue{
-				{Field: "body", Frequency: body},
-				{Field: "title", Frequency: title},
-			}}),
-		})
-	}
-	return rows
 }
 
 func syntheticTextV2PostingEntries2625(docs int, fieldCount uint32) []textV2PostingBlockEntry {

@@ -76,7 +76,7 @@ func TestTypedGraphTextEncodedBoundOverflow(t *testing.T) {
 	if got, err := typedGraphTextInsertEncodedBound(def, nil, nil, 0, 0); got != 0 || err != nil {
 		t.Fatalf("empty receipt=%d err=%v", got, err)
 	}
-	def.Version = TextIndexVersionV1
+	def.Version = TextIndexVersion("v1")
 	if _, err := typedGraphTextInsertEncodedBound(def, docs, states, 0, 0); !errors.Is(err, ErrHybridSearchUnsupported) {
 		t.Fatalf("unsupported version err=%v", err)
 	}

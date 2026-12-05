@@ -56,16 +56,14 @@ type TextAnalyzerOptions struct {
 	Synonyms      map[string][]string `json:"synonyms,omitempty"`
 }
 
-// TextIndexVersion selects the physical text-index contract. For new text
-// index declarations, the zero value normalizes to TextIndexVersionV2. Existing
-// persisted v1 metadata remains v1, and callers that need the legacy root format
-// can still set TextIndexVersionV1 explicitly. Unsupported versions fail closed
+// TextIndexVersion selects the physical text-index contract. Only
+// TextIndexVersionV2 is supported; the zero value normalizes to
+// TextIndexVersionV2. Legacy v1 and other unsupported versions fail closed
 // rather than silently falling back to another format.
 type TextIndexVersion string
 
 const (
 	TextIndexVersionDefault TextIndexVersion = ""
-	TextIndexVersionV1      TextIndexVersion = "v1"
 	TextIndexVersionV2      TextIndexVersion = "v2"
 )
 
@@ -285,8 +283,6 @@ func normalizeTextIndexVersion(version TextIndexVersion) (TextIndexVersion, erro
 	switch version {
 	case TextIndexVersionDefault, TextIndexVersionV2:
 		return TextIndexVersionV2, nil
-	case TextIndexVersionV1:
-		return TextIndexVersionV1, nil
 	default:
 		return "", fmt.Errorf("unsupported text index version %q", version)
 	}
@@ -405,40 +401,12 @@ func findTextIndex(indexes []TextIndexDefinition, name string) (TextIndexDefinit
 	return TextIndexDefinition{}, false
 }
 
-func collectionTextIndexRootName(collection, indexName string) string {
-	return collection + "/text-index/" + indexName
-}
-
-func collectionTextStateRootName(collection, indexName string) string {
-	return collection + "/text-state/" + indexName
-}
-
-func collectionTextStatsRootName(collection, indexName string) string {
-	return collection + "/text-stats/" + indexName
-}
-
-func collectionTextRootNames(collection, indexName string) []string {
-	return []string{
-		collectionTextIndexRootName(collection, indexName),
-		collectionTextStateRootName(collection, indexName),
-		collectionTextStatsRootName(collection, indexName),
-	}
-}
-
 func collectionTextRootNamesForDefinition(collection string, def TextIndexDefinition) []string {
-	version := def.Version
-	if version == TextIndexVersionDefault {
-		version = TextIndexVersionV2
-	}
-	if version == TextIndexVersionV2 {
-		return collectionTextV2RootNames(collection, def.Name)
-	}
-	return collectionTextRootNames(collection, def.Name)
+	return collectionTextV2RootNames(collection, def.Name)
 }
 
 func collectionTextAllRootNames(collection, indexName string) []string {
-	roots := collectionTextRootNames(collection, indexName)
-	return append(roots, collectionTextV2RootNames(collection, indexName)...)
+	return collectionTextV2RootNames(collection, indexName)
 }
 
 func collectionTextV2DocIDRootName(collection, indexName string) string {
@@ -598,15 +566,7 @@ func textIndexStatusForDefinition(collection string, def TextIndexDefinition) Te
 		status.FailClosedReason = "text_index_rollout_mode_unavailable"
 		return status
 	}
-	if version == TextIndexVersionV2 {
-		status.Ready = true
-		status.Readable = true
-		status.Writable = true
-		status.ActiveRootNames = collectionTextV2RootNames(collection, def.Name)
-		status.RewriteMergeState = TextIndexRewriteMergeStateReady
-		return status
-	}
-	if version != TextIndexVersionV1 {
+	if version != TextIndexVersionV2 {
 		status.FailClosed = true
 		status.FailClosedReason = "text_index_version_unavailable"
 		return status
@@ -614,7 +574,8 @@ func textIndexStatusForDefinition(collection string, def TextIndexDefinition) Te
 	status.Ready = true
 	status.Readable = true
 	status.Writable = true
-	status.ActiveRootNames = collectionTextRootNames(collection, def.Name)
+	status.ActiveRootNames = collectionTextV2RootNames(collection, def.Name)
+	status.RewriteMergeState = TextIndexRewriteMergeStateReady
 	return status
 }
 

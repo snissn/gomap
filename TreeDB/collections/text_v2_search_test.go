@@ -477,12 +477,6 @@ func TestTextV2PhraseUnsupportedShapesFailClosed2733(t *testing.T) {
 		t.Fatalf("invalid phrase response=%+v err=%v want fail-closed unavailable without docs", invalidPhrase, err)
 	}
 
-	v1 := createTextSearchCollection2627(t, d, "docs_v1", TextIndexDefinition{Name: "lexical", Version: TextIndexVersionV1, StorePositions: true, Fields: []TextIndexField{{Field: "body"}}}, [][]byte{[]byte("d1")}, [][]byte{[]byte(`{"body":"refund policy"}`)})
-	legacy, err := v1.SearchText(TextSearchOptions{IndexName: "lexical", Phrase: &TextSearchPhraseQuery{Query: "refund policy"}, TopK: 1})
-	if !errors.Is(err, ErrTextIndexUnavailable) || legacy.Stats.FailClosed != 1 || legacy.Stats.FailClosedReason != textSearchFailClosedUnsupported || legacy.Stats.DocumentsFetched != 0 {
-		t.Fatalf("v1 phrase response=%+v err=%v want fail-closed unavailable without docs", legacy, err)
-	}
-
 	var tooManyTerms bytes.Buffer
 	for i := 0; i <= textSearchMaxPhraseTerms; i++ {
 		if i > 0 {

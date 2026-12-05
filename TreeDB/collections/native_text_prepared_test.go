@@ -1,7 +1,6 @@
 package collections
 
 import (
-	"bytes"
 	"errors"
 	"reflect"
 	"strings"
@@ -27,7 +26,7 @@ func TestNativeTextPreparedStateOwnership(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		want := encodeTextDocumentStateValue(textDocumentStateValueFromAnalysis(analysis))
+		want := textDocumentStateValueFromAnalysis(analysis)
 		values := make([]jsonParserIndexValue, len(def.Fields))
 		if handled, err := selectTextIndexDocumentJSONRootValues(def, doc, values); !handled || err != nil || !nativeTextCanPrepare(def, collectionOptions{}, values) {
 			t.Fatalf("eligible selection handled=%v err=%v", handled, err)
@@ -38,7 +37,7 @@ func TestNativeTextPreparedStateOwnership(t *testing.T) {
 			t.Fatalf("prepare charge=%d err=%v", charged, err)
 		}
 		clear(doc)
-		if got := encodeTextDocumentStateValue(state); !bytes.Equal(got, want) {
+		if !reflect.DeepEqual(state, want) {
 			t.Fatalf("prepared state differs from maintained state or borrowed overwritten input: positions=%v offsets=%v", flags.positions, flags.offsets)
 		}
 	}
@@ -64,11 +63,6 @@ func TestNativeTextPreparedStateOwnership(t *testing.T) {
 	def.Fields[0].Field = "article.content"
 	if nativeTextCanPrepare(def, collectionOptions{}, nil) {
 		t.Fatal("nested field prepared without decoder cohorts")
-	}
-	def.Fields[0].Field = "content"
-	def.Version = TextIndexVersionV1
-	if nativeTextCanPrepare(def, collectionOptions{}, selected[:]) {
-		t.Fatal("V1 prepared without its reconstruction cohorts")
 	}
 }
 

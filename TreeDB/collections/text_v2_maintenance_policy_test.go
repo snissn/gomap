@@ -372,43 +372,20 @@ func TestTextV2MaintenancePolicyConcurrentSearch2732(t *testing.T) {
 	}
 }
 
-func TestTextV2MaintenancePolicyMaxIndexesIgnoresTrailingV1Indexes2732(t *testing.T) {
-	d := openTextV2TestDB(t, t.TempDir(), false)
-	defer func() { _ = d.Close() }()
-	col, _ := createTextV2MaintenancePolicyFixture2732(t, d, 24)
-	if _, _, err := col.CreateTextIndex(TextIndexDefinition{Name: "legacy", Version: TextIndexVersionV1, Fields: []TextIndexField{{Field: "body"}}}); err != nil {
-		t.Fatalf("CreateTextIndex v1: %v", err)
-	}
-
-	stats, err := col.MaintainTextIndexes(context.Background(), TextIndexMaintenanceOptions{
-		Policy:     TextIndexMaintenancePolicy{MinDeletedDocuments: 1_000},
-		MaxIndexes: 1,
-	})
-	if err != nil {
-		t.Fatalf("MaintainTextIndexes: %v", err)
-	}
-	if stats.BudgetExhausted || stats.BudgetExhaustedReason != "" || stats.IndexesScanned != 1 {
-		t.Fatalf("stats=%+v want single v2 index processed without max-index exhaustion from trailing v1", stats)
-	}
-}
-
 func TestTextV2MaintenancePolicyManagerMaxIndexesIgnoresCollectionsWithoutV22732(t *testing.T) {
 	d := openTextV2TestDB(t, t.TempDir(), false)
 	defer func() { _ = d.Close() }()
 	createTextV2MaintenancePolicyNamedFixture2732(t, d, "docs_v2", 24)
 	mgr := NewCollectionManager(d)
-	if _, err := mgr.CreateCollection(&CollectionMeta{Name: "legacy_only"}); err != nil {
-		t.Fatalf("CreateCollection legacy_only: %v", err)
+	if _, err := mgr.CreateCollection(&CollectionMeta{Name: "no_text_index"}); err != nil {
+		t.Fatalf("CreateCollection no_text_index: %v", err)
 	}
-	legacy, err := mgr.OpenCollection("legacy_only")
+	noText, err := mgr.OpenCollection("no_text_index")
 	if err != nil {
-		t.Fatalf("OpenCollection legacy_only: %v", err)
+		t.Fatalf("OpenCollection no_text_index: %v", err)
 	}
-	if _, err := legacy.InsertBatch([][]byte{[]byte("doc-1")}, [][]byte{[]byte(`{"body":"legacy text"}`)}); err != nil {
-		t.Fatalf("InsertBatch legacy_only: %v", err)
-	}
-	if _, _, err := legacy.CreateTextIndex(TextIndexDefinition{Name: "legacy", Version: TextIndexVersionV1, Fields: []TextIndexField{{Field: "body"}}}); err != nil {
-		t.Fatalf("CreateTextIndex legacy_only: %v", err)
+	if _, err := noText.InsertBatch([][]byte{[]byte("doc-1")}, [][]byte{[]byte(`{"body":"plain text"}`)}); err != nil {
+		t.Fatalf("InsertBatch no_text_index: %v", err)
 	}
 
 	stats, err := mgr.MaintainTextIndexes(context.Background(), TextIndexMaintenanceOptions{
@@ -419,7 +396,7 @@ func TestTextV2MaintenancePolicyManagerMaxIndexesIgnoresCollectionsWithoutV22732
 		t.Fatalf("manager MaintainTextIndexes: %v", err)
 	}
 	if stats.BudgetExhausted || stats.BudgetExhaustedReason != "" || stats.IndexesScanned != 1 {
-		t.Fatalf("manager stats=%+v want no max-index exhaustion from trailing non-v2 collection", stats)
+		t.Fatalf("manager stats=%+v want no max-index exhaustion from trailing collection without text indexes", stats)
 	}
 }
 

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -291,10 +292,16 @@ func TestTextIndexDefaultCreateTextIndexBackfillUpdateDeleteReopenSearch2690(t *
 	assertZeroDocV2SearchStats2690(t, reopenedSearch.Stats)
 }
 
-func TestTextIndexExplicitV1AndDefaultV2Coexist2690(t *testing.T) {
+func TestTextIndexRejectsRetiredV1AndDefaultsToV2(t *testing.T) {
 	d := openTextV2TestDB(t, t.TempDir(), false)
 	defer func() { _ = d.Close() }()
 	mgr := NewCollectionManager(d)
+	if _, err := mgr.CreateCollection(&CollectionMeta{
+		Name:        "docs_v1_rejected",
+		TextIndexes: []TextIndexDefinition{{Name: "legacy", Version: TextIndexVersion("v1"), Fields: []TextIndexField{{Field: "body"}}}},
+	}); err == nil || !strings.Contains(err.Error(), `unsupported text index version "v1"`) {
+		t.Fatalf("CreateCollection with retired v1 err=%v want unsupported text index version", err)
+	}
 	if _, err := mgr.CreateCollection(&CollectionMeta{Name: "docs"}); err != nil {
 		t.Fatalf("CreateCollection: %v", err)
 	}
@@ -305,35 +312,23 @@ func TestTextIndexExplicitV1AndDefaultV2Coexist2690(t *testing.T) {
 	if _, err := col.InsertBatch([][]byte{[]byte("d1"), []byte("d2")}, [][]byte{[]byte(`{"body":"refund policy"}`), []byte(`{"body":"shipping policy"}`)}); err != nil {
 		t.Fatalf("InsertBatch: %v", err)
 	}
-	if _, _, err := col.CreateTextIndex(TextIndexDefinition{Name: "legacy", Version: TextIndexVersionV1, Fields: []TextIndexField{{Field: "body"}}, StorePositions: true}); err != nil {
-		t.Fatalf("CreateTextIndex explicit v1: %v", err)
+	if _, _, err := col.CreateTextIndex(TextIndexDefinition{Name: "legacy", Version: TextIndexVersion("v1"), Fields: []TextIndexField{{Field: "body"}}, StorePositions: true}); err == nil || !strings.Contains(err.Error(), `unsupported text index version "v1"`) {
+		t.Fatalf("CreateTextIndex retired v1 err=%v want unsupported text index version", err)
 	}
 	if _, _, err := col.CreateTextIndex(TextIndexDefinition{Name: "lexical", Fields: []TextIndexField{{Field: "body"}}, StorePositions: true}); err != nil {
 		t.Fatalf("CreateTextIndex default v2: %v", err)
-	}
-	legacyStatus, err := col.TextIndexStatus("legacy")
-	if err != nil {
-		t.Fatalf("TextIndexStatus legacy: %v", err)
 	}
 	defaultStatus, err := col.TextIndexStatus("lexical")
 	if err != nil {
 		t.Fatalf("TextIndexStatus lexical: %v", err)
 	}
-	if legacyStatus.Version != TextIndexVersionV1 || !slicesEqualStrings(legacyStatus.ActiveRootNames, collectionTextRootNames("docs", "legacy")) {
-		t.Fatalf("legacy status=%+v want explicit v1 roots", legacyStatus)
-	}
 	if defaultStatus.Version != TextIndexVersionV2 || !slicesEqualStrings(defaultStatus.ActiveRootNames, collectionTextV2RootNames("docs", "lexical")) {
 		t.Fatalf("default status=%+v want default v2 roots", defaultStatus)
-	}
-	legacySearch, err := col.SearchText(TextSearchOptions{IndexName: "legacy", Query: "refund", TopK: 10, ResultMode: TextSearchResultModeScoreOnly})
-	if err != nil {
-		t.Fatalf("SearchText legacy: %v", err)
 	}
 	defaultSearch, err := col.SearchText(TextSearchOptions{IndexName: "lexical", Query: "refund", TopK: 10, ResultMode: TextSearchResultModeScoreOnly})
 	if err != nil {
 		t.Fatalf("SearchText default v2: %v", err)
 	}
-	assertSearchIDs2690(t, legacySearch, []string{"d1"})
 	assertSearchIDs2690(t, defaultSearch, []string{"d1"})
 	if defaultSearch.Stats.TextStateLookups != 0 || defaultSearch.Stats.DocumentsFetched != 0 || defaultSearch.Stats.FullDocumentScanFallbacks != 0 {
 		t.Fatalf("default v2 stats=%+v want no v1 state/doc fallback", defaultSearch.Stats)
@@ -380,7 +375,7 @@ func TestHybridTextCandidatesDefaultV2ZeroDocumentWork2690(t *testing.T) {
 	}
 }
 
-func TestLegacyDiskTextIndexMissingVersionDecodesAsV12690(t *testing.T) {
+func TestLegacyDiskTextIndexV1FailsClosedOnReopen(t *testing.T) {
 	dir := t.TempDir()
 	d := openTextV2TestDB(t, dir, false)
 	mgr := NewCollectionManager(d)
@@ -391,14 +386,11 @@ func TestLegacyDiskTextIndexMissingVersionDecodesAsV12690(t *testing.T) {
 	if err != nil {
 		t.Fatalf("OpenCollection: %v", err)
 	}
-	if _, err := col.Insert([]byte("d1"), []byte(`{"body":"refund policy"}`)); err != nil {
-		t.Fatalf("Insert: %v", err)
-	}
-	if _, _, err := col.CreateTextIndex(TextIndexDefinition{Name: "legacy", Version: TextIndexVersionV1, Fields: []TextIndexField{{Field: "body"}}, StorePositions: true}); err != nil {
-		t.Fatalf("CreateTextIndex explicit v1: %v", err)
+	if _, _, err := col.CreateTextIndex(TextIndexDefinition{Name: "legacy", Version: TextIndexVersionV2, Fields: []TextIndexField{{Field: "body"}}, StorePositions: true}); err != nil {
+		t.Fatalf("CreateTextIndex v2: %v", err)
 	}
 	legacyMeta := col.Meta()
-	legacyMeta.TextIndexes[0].Version = TextIndexVersionDefault
+	legacyMeta.TextIndexes[0].Version = TextIndexVersion("v1")
 	legacyMeta.TextIndexes[0].Rollout = TextIndexRolloutDefault
 	raw, err := json.Marshal(collectionMetaDisk{
 		Version:       collectionMetaVersion,
@@ -429,19 +421,9 @@ func TestLegacyDiskTextIndexMissingVersionDecodesAsV12690(t *testing.T) {
 	}
 	reopened := openTextV2TestDB(t, dir, false)
 	defer func() { _ = reopened.Close() }()
-	reopenedCol, err := NewCollectionManager(reopened).OpenCollection("docs")
-	if err != nil {
-		t.Fatalf("OpenCollection reopened: %v", err)
+	if _, err := NewCollectionManager(reopened).OpenCollection("docs"); !errors.Is(err, backenddb.ErrNativeSemanticUnsupported) {
+		t.Fatalf("OpenCollection reopened legacy v1 err=%v want ErrNativeSemanticUnsupported", err)
 	}
-	reopenedMeta := reopenedCol.Meta()
-	if len(reopenedMeta.TextIndexes) != 1 || reopenedMeta.TextIndexes[0].Version != TextIndexVersionV1 {
-		t.Fatalf("reopened metadata=%+v want missing disk version preserved as v1", reopenedMeta.TextIndexes)
-	}
-	got, err := reopenedCol.SearchText(TextSearchOptions{IndexName: "legacy", Query: "refund", TopK: 10, ResultMode: TextSearchResultModeScoreOnly})
-	if err != nil {
-		t.Fatalf("SearchText reopened legacy v1: %v", err)
-	}
-	assertSearchIDs2690(t, got, []string{"d1"})
 }
 
 func assertDefaultV2StatusAndEmptyRoots2690(t *testing.T, d *backenddb.DB, col *Collection, indexName string) {

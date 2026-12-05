@@ -1,9 +1,9 @@
 package collections
 
 import (
-	"bytes"
 	"errors"
 	"fmt"
+	"reflect"
 
 	treedb "github.com/snissn/gomap/TreeDB"
 	"github.com/snissn/gomap/TreeDB/internal/memtable"
@@ -62,7 +62,7 @@ func TestNativeTextDeterministicTermConstruction(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if charge == 0 || !bytes.Equal(encodeTextDocumentStateValue(state), encodeTextDocumentStateValue(textDocumentStateValueFromAnalysis(legacy))) {
+			if charge == 0 || !reflect.DeepEqual(state, textDocumentStateValueFromAnalysis(legacy)) {
 				t.Fatal("semantic state differs")
 			}
 			census, err := nativeTextRootValueTermBound(def, selected[0], admit)
@@ -179,7 +179,7 @@ func TestNativeTextNestedConcreteAnalysisParity(t *testing.T) {
 		if (err == nil) != (oldErr == nil) {
 			t.Fatalf("case%d error differs: old=%v new=%v", i, oldErr, err)
 		}
-		if err == nil && (!bytes.Equal(encodeTextDocumentStateValue(got), encodeTextDocumentStateValue(textDocumentStateValueFromAnalysis(legacy))) || charge == 0) {
+		if err == nil && (!reflect.DeepEqual(got, textDocumentStateValueFromAnalysis(legacy)) || charge == 0) {
 			t.Fatalf("case%d nested state differs", i)
 		}
 	}
@@ -188,7 +188,7 @@ func TestNativeTextNestedConcreteAnalysisParity(t *testing.T) {
 // A real ordinary native phase covers both one document crossing the original
 // Swiss cardinality boundary and a union of individually small documents.
 func TestNativeTextPublicConstructorUnion897(t *testing.T) {
-	for _, version := range []TextIndexVersion{TextIndexVersionV1, TextIndexVersionV2} {
+	for _, version := range []TextIndexVersion{TextIndexVersionV2} {
 		t.Run(string(version), func(t *testing.T) {
 			owner, manager, c := openNativeTextPublic(t, t.TempDir(), treedb.ProfileNoWALFast, true, version)
 			read, err := c.nativeJSON.Capture(c.name)

@@ -8,7 +8,6 @@ import (
 	"testing"
 
 	backenddb "github.com/snissn/gomap/TreeDB/db"
-	"github.com/snissn/gomap/TreeDB/internal/iterator"
 )
 
 func TestSearchTextSingleTermRankedSearchM4(t *testing.T) {
@@ -84,7 +83,7 @@ func TestSearchTextLiteralModeM4(t *testing.T) {
 	defer func() { _ = d.Close() }()
 	col := createTextSearchCollection2627(t, d, "docs", TextIndexDefinition{
 		Name:            "lexical",
-		Version:         TextIndexVersionV1,
+		Version:         TextIndexVersionV2,
 		AnalyzerOptions: &TextAnalyzerOptions{StopWords: []string{"why"}},
 		Fields:          []TextIndexField{{Field: "body"}},
 	}, [][]byte{[]byte("all"), []byte("partial")}, [][]byte{
@@ -186,27 +185,6 @@ func TestSearchTextSeesUnflushedTextIndexedInsertM4(t *testing.T) {
 	}
 }
 
-func TestSearchTextTombstonedPostingsConsumeScanBudgetM4(t *testing.T) {
-	d := openTextTestDB(t)
-	defer func() { _ = d.Close() }()
-	col := createTextSearchM4Collection(t, d, []TextIndexField{{Field: "body"}})
-	if _, err := col.InsertBatch([][]byte{[]byte("a"), []byte("b")}, [][]byte{
-		[]byte(`{"body":"refund"}`),
-		[]byte(`{"body":"refund"}`),
-	}); err != nil {
-		t.Fatalf("InsertBatch: %v", err)
-	}
-	publishTextPostingOverlayTombstone(t, d, "docs", "lexical", "refund", []byte("a"))
-
-	got, err := col.SearchText(TextSearchOptions{IndexName: "lexical", Query: "refund", TopK: 1, MaxPostingsScanned: 1})
-	if !errors.Is(err, ErrTextIndexUnavailable) {
-		t.Fatalf("SearchText err=%v want ErrTextIndexUnavailable", err)
-	}
-	if got.Stats.TextPostingsScanned != 1 || !got.Stats.Truncated || got.Stats.FailClosedReason != textSearchFailClosedPostingsLimit {
-		t.Fatalf("stats=%+v want tombstoned posting charged to scan budget", got.Stats)
-	}
-}
-
 func TestSearchTextFailClosedWrapsStorageCorruptionM4(t *testing.T) {
 	d := openTextTestDB(t)
 	defer func() { _ = d.Close() }()
@@ -214,7 +192,7 @@ func TestSearchTextFailClosedWrapsStorageCorruptionM4(t *testing.T) {
 	if _, err := col.Insert([]byte("d1"), []byte(`{"body":"refund policy"}`)); err != nil {
 		t.Fatalf("Insert: %v", err)
 	}
-	corruptTextRootValue(t, d, "docs", collectionTextStatsRootName("docs", "lexical"), encodeTextStatsCorpusKey(), []byte{99})
+	corruptTextRootValue(t, d, "docs", collectionTextV2GenerationsRootName("docs", "lexical"), encodeTextV2StatusKey(), []byte{99})
 
 	got, err := col.SearchText(TextSearchOptions{IndexName: "lexical", Query: "refund", TopK: 1})
 	if !errors.Is(err, ErrTextIndexUnavailable) || !errors.Is(err, ErrTextIndexStorageCorrupt) {
@@ -320,7 +298,7 @@ func BenchmarkSearchTextM4(b *testing.B) {
 	if err != nil {
 		b.Fatalf("OpenCollection: %v", err)
 	}
-	if _, _, err := col.CreateTextIndex(TextIndexDefinition{Name: "lexical", Version: TextIndexVersionV1, Fields: []TextIndexField{{Field: "title", Weight: 3}, {Field: "body"}}, StorePositions: true}); err != nil {
+	if _, _, err := col.CreateTextIndex(TextIndexDefinition{Name: "lexical", Version: TextIndexVersionV2, Fields: []TextIndexField{{Field: "title", Weight: 3}, {Field: "body"}}, StorePositions: true}); err != nil {
 		b.Fatalf("CreateTextIndex: %v", err)
 	}
 	ids := make([][]byte, docCount)
@@ -365,34 +343,6 @@ func BenchmarkSearchTextM4(b *testing.B) {
 	}
 }
 
-func publishTextPostingOverlayTombstone(t *testing.T, d *backenddb.DB, collection, indexName, term string, documentID []byte) {
-	t.Helper()
-	rootName := collectionTextIndexRootName(collection, indexName)
-	table := newCollectionRunTable(1)
-	table.DeleteSteal(encodeTextPostingKey(term, documentID))
-	table.Freeze()
-	defer resetCollectionRunTable(table)
-	iter := table.NewIterator(nil, nil)
-	defer func() { _ = iter.Close() }()
-	_, rootIDs, err := d.PublishOrderedRootGroupWithSystemBuilder([]backenddb.OrderedRootPublishInput{{BaseRoot: 0, Iter: iter}}, func(rootIDs []uint64) (iterator.UnsafeIterator, error) {
-		if len(rootIDs) != 1 {
-			return nil, fmt.Errorf("unexpected overlay root ids %d", len(rootIDs))
-		}
-		snap := d.AcquireSnapshot()
-		if snap == nil {
-			return nil, backenddb.ErrClosed
-		}
-		defer func() { _ = snap.Close() }()
-		return buildSystemTargetIterator(snap, map[string][]byte{systemCollectionRootOverlayKey(rootName): encodeRootIDList([]uint64{rootIDs[0]})})
-	})
-	if err != nil {
-		t.Fatalf("publish text posting overlay tombstone: %v", err)
-	}
-	if len(rootIDs) != 1 {
-		t.Fatalf("overlay root ids=%d want 1", len(rootIDs))
-	}
-}
-
 func createTextSearchM4Collection(t *testing.T, d *backenddb.DB, fields []TextIndexField) *Collection {
 	t.Helper()
 	mgr := NewCollectionManager(d)
@@ -403,7 +353,7 @@ func createTextSearchM4Collection(t *testing.T, d *backenddb.DB, fields []TextIn
 	if err != nil {
 		t.Fatalf("OpenCollection: %v", err)
 	}
-	if _, _, err := col.CreateTextIndex(TextIndexDefinition{Name: "lexical", Version: TextIndexVersionV1, Fields: fields, StorePositions: true}); err != nil {
+	if _, _, err := col.CreateTextIndex(TextIndexDefinition{Name: "lexical", Version: TextIndexVersionV2, Fields: fields, StorePositions: true}); err != nil {
 		t.Fatalf("CreateTextIndex: %v", err)
 	}
 	return col

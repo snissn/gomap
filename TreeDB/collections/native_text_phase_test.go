@@ -16,7 +16,7 @@ import (
 // publication consumes them after the same original lease loses ended credit.
 // Rebuilding from the unchanged capture is the existing reprepare contract.
 func TestNativeTextPhaseSuccess(t *testing.T) {
-	for _, version := range []TextIndexVersion{TextIndexVersionV1, TextIndexVersionV2} {
+	for _, version := range []TextIndexVersion{TextIndexVersionV2} {
 		for _, format := range []DocumentFormat{DocumentFormatJSON, DocumentFormatTemplateV1} {
 			t.Run(string(version)+"/"+string(format), func(t *testing.T) {
 				var budget nativeHNSWAdmissionBudget

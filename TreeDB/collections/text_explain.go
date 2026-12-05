@@ -9,7 +9,6 @@ type TextSearchExplainServingPath string
 
 const (
 	TextSearchExplainPathUnset          TextSearchExplainServingPath = ""
-	TextSearchExplainPathV1Postings     TextSearchExplainServingPath = "v1_postings"
 	TextSearchExplainPathExactPostings  TextSearchExplainServingPath = "exact_postings_scan"
 	TextSearchExplainPathBlockMaxSingle TextSearchExplainServingPath = "blockmax_single_term"
 	TextSearchExplainPathBlockMaxAND    TextSearchExplainServingPath = "blockmax_and"

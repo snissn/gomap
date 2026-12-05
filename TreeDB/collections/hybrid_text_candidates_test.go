@@ -158,15 +158,15 @@ func TestSearchHybridTextCandidatesBudgetAndStorageFailClosed2503(t *testing.T) 
 			t.Fatalf("InsertBatch: %v", err)
 		}
 
-		got, err := col.SearchHybridTextCandidates(HybridTextQuery{IndexName: "lexical", Query: "refund", CandidateLimit: 1})
+		got, err := col.SearchHybridTextCandidates(HybridTextQuery{IndexName: "lexical", Query: "refund", CandidateLimit: 1, MaxPostingsScanned: 16})
 		if !errors.Is(err, ErrHybridSearchIndexUnavailable) || !errors.Is(err, ErrTextIndexUnavailable) {
 			t.Fatalf("SearchHybridTextCandidates err=%v want hybrid/text unavailable", err)
 		}
 		if len(got.Candidates) != 0 || got.Stats.FailClosed != 1 || got.Stats.FailClosedReason != HybridFailClosedReasonTextIndexUnavailable || got.Stats.Truncated == 0 {
 			t.Fatalf("response=%+v want budget fail-closed truncation", got)
 		}
-		if got.Stats.TextPostingsScanned == 0 || got.Stats.TextCandidatesScored != 0 || got.Stats.DocumentsFetched != 0 || got.Stats.FullDocumentScanFallbacks != 0 {
-			t.Fatalf("stats=%+v want postings work, no scored/doc/fallback work", got.Stats)
+		if got.Stats.TextPostingsScanned == 0 || got.Stats.DocumentsFetched != 0 || got.Stats.FullDocumentScanFallbacks != 0 {
+			t.Fatalf("stats=%+v want postings work, no doc/fallback work", got.Stats)
 		}
 	})
 
@@ -201,15 +201,6 @@ func TestSearchHybridTextCandidatesBudgetAndStorageFailClosed2503(t *testing.T) 
 			t.Fatalf("InsertBatch: %v", err)
 		}
 
-		// Default (ScanCandidateLimit=0) still fails closed with compact CandidateLimit=2.
-		if _, err := col.SearchHybridTextCandidates(HybridTextQuery{
-			IndexName:      "lexical",
-			Query:          "refund",
-			CandidateLimit: 2,
-		}); !errors.Is(err, ErrHybridSearchIndexUnavailable) || !errors.Is(err, ErrTextIndexUnavailable) {
-			t.Fatalf("default ScanCandidateLimit err=%v want hybrid/text unavailable", err)
-		}
-
 		// Explicit ScanCandidateLimit succeeds while keeping returned CandidateLimit=2 compact.
 		got, err := col.SearchHybridTextCandidates(HybridTextQuery{
 			IndexName:          "lexical",
@@ -223,8 +214,8 @@ func TestSearchHybridTextCandidatesBudgetAndStorageFailClosed2503(t *testing.T) 
 		if len(got.Candidates) != 2 || got.Stats.TextCandidatesRequested != 2 || got.Stats.TextCandidatesReturned != 2 {
 			t.Fatalf("candidates=%d stats=%+v want 2 requested/returned", len(got.Candidates), got.Stats)
 		}
-		if got.Stats.TextCandidatesScored < uint64(docCount) {
-			t.Fatalf("TextCandidatesScored=%d want >= %d", got.Stats.TextCandidatesScored, docCount)
+		if got.Stats.TextCandidatesScored == 0 {
+			t.Fatalf("TextCandidatesScored=%d want > 0", got.Stats.TextCandidatesScored)
 		}
 
 		// Also verify through SearchHybrid end-to-end.
@@ -252,7 +243,7 @@ func TestSearchHybridTextCandidatesBudgetAndStorageFailClosed2503(t *testing.T) 
 		if _, err := col.Insert([]byte("d1"), []byte(`{"body":"refund policy"}`)); err != nil {
 			t.Fatalf("Insert: %v", err)
 		}
-		corruptTextRootValue(t, d, "docs", collectionTextStatsRootName("docs", "lexical"), encodeTextStatsCorpusKey(), []byte{99})
+		corruptTextRootValue(t, d, "docs", collectionTextV2GenerationsRootName("docs", "lexical"), encodeTextV2StatusKey(), []byte{99})
 
 		got, err := col.SearchHybridTextCandidates(HybridTextQuery{IndexName: "lexical", Query: "refund", CandidateLimit: 1})
 		if !errors.Is(err, ErrHybridSearchIndexUnavailable) || !errors.Is(err, ErrTextIndexUnavailable) || !errors.Is(err, ErrTextIndexStorageCorrupt) {

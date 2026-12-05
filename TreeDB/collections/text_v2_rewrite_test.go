@@ -426,36 +426,25 @@ func TestTextV2CoexistenceAndDefaultSelection2630(t *testing.T) {
 	if _, err := col.InsertBatch([][]byte{[]byte("d1"), []byte("d2")}, [][]byte{[]byte(`{"body":"refund policy"}`), []byte(`{"body":"shipping policy"}`)}); err != nil {
 		t.Fatalf("InsertBatch: %v", err)
 	}
-	if _, _, err := col.CreateTextIndex(TextIndexDefinition{Name: "lexical_v1", Version: TextIndexVersionV1, Fields: []TextIndexField{{Field: "body"}}}); err != nil {
-		t.Fatalf("CreateTextIndex explicit v1: %v", err)
+	if _, _, err := col.CreateTextIndex(TextIndexDefinition{Name: "lexical_v1", Version: TextIndexVersion("v1"), Fields: []TextIndexField{{Field: "body"}}}); err == nil {
+		t.Fatalf("CreateTextIndex retired v1: expected error")
 	}
 	if _, _, err := col.CreateTextIndex(TextIndexDefinition{Name: "lexical_v2", Version: TextIndexVersionV2, Fields: []TextIndexField{{Field: "body"}}}); err != nil {
 		t.Fatalf("CreateTextIndex explicit v2: %v", err)
-	}
-	v1Status, err := col.TextIndexStatus("lexical_v1")
-	if err != nil {
-		t.Fatalf("TextIndexStatus v1: %v", err)
 	}
 	v2Status, err := col.TextIndexStatus("lexical_v2")
 	if err != nil {
 		t.Fatalf("TextIndexStatus v2: %v", err)
 	}
-	if v1Status.Version != TextIndexVersionV1 || !v1Status.Ready || !slicesEqualStrings(v1Status.ActiveRootNames, collectionTextRootNames("docs", "lexical_v1")) {
-		t.Fatalf("v1 status=%+v want explicit v1 roots", v1Status)
-	}
 	if v2Status.Version != TextIndexVersionV2 || !v2Status.Ready || v2Status.RewriteMergeState != TextIndexRewriteMergeStateReady || !slicesEqualStrings(v2Status.ActiveRootNames, collectionTextV2RootNames("docs", "lexical_v2")) {
 		t.Fatalf("v2 status=%+v want explicit v2 roots", v2Status)
-	}
-	v1, err := col.SearchText(TextSearchOptions{IndexName: "lexical_v1", Query: "refund", TopK: 10, ResultMode: TextSearchResultModeScoreOnly})
-	if err != nil {
-		t.Fatalf("SearchText v1: %v", err)
 	}
 	v2, err := col.SearchText(TextSearchOptions{IndexName: "lexical_v2", Query: "refund", TopK: 10, ResultMode: TextSearchResultModeScoreOnly})
 	if err != nil {
 		t.Fatalf("SearchText v2: %v", err)
 	}
-	if len(v1.Results) != 1 || len(v2.Results) != 1 || !bytes.Equal(v1.Results[0].DocumentID, v2.Results[0].DocumentID) {
-		t.Fatalf("coexistence v1=%+v v2=%+v want same refund doc", v1.Results, v2.Results)
+	if len(v2.Results) != 1 || !bytes.Equal(v2.Results[0].DocumentID, []byte("d1")) {
+		t.Fatalf("v2=%+v want refund doc d1", v2.Results)
 	}
 	if v2.Stats.TextStateLookups != 0 || v2.Stats.DocumentsFetched != 0 || v2.Stats.TextMatchDetailsBuilt != 0 {
 		t.Fatalf("v2 stats=%+v want score-only zero-doc/no-state", v2.Stats)

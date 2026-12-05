@@ -251,7 +251,6 @@ func TestSimpleTextAnalyzerOversizedBlobsOrdinaryAndNativeCOW(t *testing.T) {
 	}{
 		{name: "ordinary/v2/backfill=false", version: TextIndexVersionV2, backfill: false, sizes: []int{4 * 1024, 64 * 1024, 473 * 1024}, open: openOrdinaryBlobTestCollection},
 		{name: "ordinary/v2/backfill=true", version: TextIndexVersionV2, backfill: true, sizes: []int{4 * 1024, 64 * 1024, 473 * 1024}, open: openOrdinaryBlobTestCollection},
-		{name: "ordinary/v1/backfill=false", version: TextIndexVersionV1, backfill: false, sizes: []int{4 * 1024, 64 * 1024, 473 * 1024}, open: openOrdinaryBlobTestCollection},
 		{name: "native_cow/v2/backfill=false", version: TextIndexVersionV2, backfill: false, sizes: []int{4 * 1024, 64 * 1024, 473 * 1024}, open: openNativeCOWBlobTestCollection},
 		{name: "native_cow/v2/backfill=true/default_limits_4k", version: TextIndexVersionV2, backfill: true, sizes: []int{4 * 1024}, open: openNativeCOWBlobTestCollection},
 		{
@@ -266,15 +265,6 @@ func TestSimpleTextAnalyzerOversizedBlobsOrdinaryAndNativeCOW(t *testing.T) {
 			sizes:    []int{4 * 1024, 64 * 1024, 473 * 1024},
 			open: func(t *testing.T, dir string, create bool, meta *CollectionMeta) (*CollectionManager, *Collection, func() error) {
 				return openNativeCOWBlobTestCollectionWithLimits(t, dir, create, meta, 2<<30)
-			},
-		},
-		{
-			name:     "native_cow/v1/backfill=false/4k_64k_473k",
-			version:  TextIndexVersionV1,
-			backfill: false,
-			sizes:    []int{4 * 1024, 64 * 1024, 473 * 1024},
-			open: func(t *testing.T, dir string, create bool, meta *CollectionMeta) (*CollectionManager, *Collection, func() error) {
-				return openNativeCOWBlobTestCollectionWithLimits(t, dir, create, meta, 1<<30)
 			},
 		},
 	}

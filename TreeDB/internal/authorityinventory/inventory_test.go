@@ -69,21 +69,16 @@ func TestAuthorityEnumsAreExhaustive(t *testing.T) {
 }
 
 func TestTextRootFamiliesAreExhaustive(t *testing.T) {
-	v1 := inventorySuffixes("collections.TextV1Root.")
 	v2 := inventorySuffixes("collections.TextV2Root.")
 	path := treeDBRoot(t, "collections/text_index.go")
-	wantV1 := returnedFunctionCalls(t, path, "collectionTextRootNames")
 	wantV2 := returnedFunctionCalls(t, path, "collectionTextV2RootNames")
-	if len(wantV1) != 3 || len(wantV2) != 7 {
-		t.Fatalf("text root source families v1=%d v2=%d, want 3 and 7", len(wantV1), len(wantV2))
-	}
-	if !reflect.DeepEqual(v1, wantV1) {
-		t.Fatalf("v1 roots = %v, want %v", v1, wantV1)
+	if len(wantV2) != 7 {
+		t.Fatalf("text root source families v2=%d, want 7", len(wantV2))
 	}
 	if !reflect.DeepEqual(v2, wantV2) {
 		t.Fatalf("v2 roots = %v, want %v", v2, wantV2)
 	}
-	for _, name := range append(wantV1, wantV2...) {
+	for _, name := range wantV2 {
 		if !declaresFunction(t, path, name) {
 			t.Fatalf("inventory names missing source function %s", name)
 		}
