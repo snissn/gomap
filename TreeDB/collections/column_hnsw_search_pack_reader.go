@@ -341,6 +341,17 @@ func newColumnHNSWSearchPackPreparedViewFromSectionHandlesWithContext(ctx contex
 	if err := validateColumnHNSWSearchPackHandleChecksumWithContext(ctx, root); err != nil {
 		return nil, err
 	}
+	if hasColumnAssetEncryptedEnvelope(raw) {
+		rk := root.Key()
+		plain, decErr := OpenColumnAssetBlock(columnAssetCipherForRoot(opts.DecryptRootDir), rk.FileID, rk.Offset, raw)
+		if decErr != nil {
+			return nil, decErr
+		}
+		raw = plain
+		if len(raw) < columnHNSWSearchPackHeaderSizeV2 {
+			return nil, errors.New("collections: chunked hnsw_search_pack_v1 root is truncated")
+		}
+	}
 	totalLength := hnswPackU64(raw, columnHNSWSearchPackHeaderTotalLengthOffset)
 	pack, opts, err := decodeColumnHNSWSearchPackEnvelopeMetadataWithContext(ctx, raw, totalLength, opts, false)
 	if err != nil {
@@ -367,20 +378,33 @@ func newColumnHNSWSearchPackPreparedViewFromSectionHandlesWithContext(ctx contex
 		var length uint64
 		var checksum uint32
 		for _, h := range handles {
-			if h == nil || h.Released() || len(h.Bytes()) == 0 || uint64(len(h.Bytes())) > section.Length-length {
+			if h == nil || h.Released() || len(h.Bytes()) == 0 {
 				return nil, fmt.Errorf("collections: chunked hnsw_search_pack_v1 section %s[%d] extent", section.Kind, section.Index)
 			}
 			if err := validateColumnHNSWSearchPackHandleChecksumWithContext(ctx, h); err != nil {
 				return nil, err
 			}
 			bytes := h.Bytes()
+			decryptedChunk := false
+			if hasColumnAssetEncryptedEnvelope(bytes) {
+				hk := h.Key()
+				plain, decErr := OpenColumnAssetBlock(columnAssetCipherForRoot(opts.DecryptRootDir), hk.FileID, hk.Offset, bytes)
+				if decErr != nil {
+					return nil, decErr
+				}
+				bytes = plain
+				decryptedChunk = true
+			}
+			if len(bytes) == 0 || uint64(len(bytes)) > section.Length-length {
+				return nil, fmt.Errorf("collections: chunked hnsw_search_pack_v1 section %s[%d] extent", section.Kind, section.Index)
+			}
 			length += uint64(len(bytes))
 			checksum = internalcrc.Update(checksum, bytes)
 			sectionChunks[key] = append(sectionChunks[key], bytes)
 			allHandles = append(allHandles, h)
-			if h.Source() == mappedresource.SourceMapped {
+			if !decryptedChunk && h.Source() == mappedresource.SourceMapped {
 				view.mappedBytes += uint64(h.AccountedBytes())
-			} else if h.Source() == mappedresource.SourceHeapCopy {
+			} else if decryptedChunk || h.Source() == mappedresource.SourceHeapCopy {
 				view.heapCopyBytes += uint64(len(bytes))
 				allMapped = false
 			} else {

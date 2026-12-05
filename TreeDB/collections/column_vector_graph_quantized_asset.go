@@ -1897,6 +1897,14 @@ func readColumnVectorGraphQuantizedAssetResourceBytesWithSourceAccess(ctx contex
 				return nil, nil, "", err
 			}
 		}
+		if hasColumnAssetEncryptedEnvelope(raw) {
+			plain, openErr := OpenColumnAssetBlock(columnAssetCipherForRoot(rootDir), ref.FileID, ref.Offset, raw)
+			if openErr != nil {
+				_ = handle.Release()
+				return nil, nil, "", openErr
+			}
+			return plain, &columnVectorGraphQuantizedAssetResource{manager: manager, handle: handle}, mappedresource.SourceHeapCopy, nil
+		}
 		return raw, &columnVectorGraphQuantizedAssetResource{manager: manager, handle: handle}, handle.Source(), nil
 	}
 	readCache, err := newColumnPhysicalAssetReadCache(rootDir, ref.Namespace)
@@ -1923,6 +1931,15 @@ func readColumnVectorGraphQuantizedAssetResourceBytesWithSourceAccess(ctx contex
 			_ = readCache.close()
 			return nil, nil, "", err
 		}
+		if hasColumnAssetEncryptedEnvelope(raw) {
+			plain, openErr := OpenColumnAssetBlock(columnAssetCipherForRoot(rootDir), ref.FileID, ref.Offset, raw)
+			if openErr != nil {
+				_ = handle.Release()
+				_ = readCache.close()
+				return nil, nil, "", openErr
+			}
+			return plain, &columnVectorGraphQuantizedAssetResource{manager: manager, handle: handle, readCache: &readCache}, mappedresource.SourceHeapCopy, nil
+		}
 		return raw, &columnVectorGraphQuantizedAssetResource{manager: manager, handle: handle, readCache: &readCache}, mappedresource.SourceMapped, nil
 	}
 	raw, err := readColumnPhysicalAssetFromReaderAtWithChecksum(reader.readerAt(), ref, nil, false)
@@ -1940,6 +1957,14 @@ func readColumnVectorGraphQuantizedAssetResourceBytesWithSourceAccess(ctx contex
 	handle, err := manager.AcquireBytes(key, scope, mappedresource.SourceHeapCopy, raw, opts)
 	if err != nil {
 		return nil, nil, "", err
+	}
+	if hasColumnAssetEncryptedEnvelope(raw) {
+		plain, openErr := OpenColumnAssetBlock(columnAssetCipherForRoot(rootDir), ref.FileID, ref.Offset, raw)
+		if openErr != nil {
+			_ = handle.Release()
+			return nil, nil, "", openErr
+		}
+		return plain, &columnVectorGraphQuantizedAssetResource{manager: manager, handle: handle}, mappedresource.SourceHeapCopy, nil
 	}
 	return raw, &columnVectorGraphQuantizedAssetResource{manager: manager, handle: handle}, mappedresource.SourceHeapCopy, nil
 }

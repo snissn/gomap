@@ -3528,7 +3528,13 @@ func (c *Collection) openVectorPartitionLocalSearcherForPreparedAssetsWithSource
 		view, err = newColumnHNSWSearchPackPreparedViewFromHandle(manager, h, decodeOpts)
 	} else {
 		rootRaw := h.Bytes()
-		if len(rootRaw) < columnHNSWSearchPackHeaderSizeV2 {
+		if hasColumnAssetEncryptedEnvelope(rootRaw) {
+			hk := h.Key()
+			rootRaw, err = OpenColumnAssetBlock(columnAssetCipherForRoot(decodeOpts.DecryptRootDir), hk.FileID, hk.Offset, rootRaw)
+		}
+		if err != nil {
+			// handled below
+		} else if len(rootRaw) < columnHNSWSearchPackHeaderSizeV2 {
 			err = errors.New("chunked root header")
 		} else {
 			metadata, _, decodeErr := decodeColumnHNSWSearchPackEnvelopeMetadataWithContext(ctx, rootRaw, hnswPackU64(rootRaw, columnHNSWSearchPackHeaderTotalLengthOffset), decodeOpts, false)

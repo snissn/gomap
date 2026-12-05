@@ -3491,7 +3491,7 @@ func (c *columnPhysicalAssetReadCache) read(ref ColumnAssetRef, dst []byte) ([]b
 				if openErr != nil {
 					return nil, openErr
 				}
-				if _, err := c.trackResourceRead(ref, plain, mappedresource.SourceHeapCopy, ""); err != nil {
+				if _, err := c.trackResourceRead(ref, raw, mappedresource.SourceMapped, ""); err != nil {
 					return nil, err
 				}
 				c.mmapHits++
@@ -3528,6 +3528,7 @@ func (c *columnPhysicalAssetReadCache) read(ref ColumnAssetRef, dst []byte) ([]b
 	if err := c.verifyReadChecksum(raw, ref, reader); err != nil {
 		return nil, err
 	}
+	physRaw := raw
 	if hasColumnAssetEncryptedEnvelope(raw) {
 		plain, openErr := OpenColumnAssetBlock(columnAssetCipherForRoot(c.rootDir), ref.FileID, ref.Offset, raw)
 		if openErr != nil {
@@ -3539,7 +3540,7 @@ func (c *columnPhysicalAssetReadCache) read(ref ColumnAssetRef, dst []byte) ([]b
 	if c.returnViews {
 		fallback = mappedresource.FallbackReadAt
 	}
-	if _, err := c.trackResourceRead(ref, raw, mappedresource.SourceHeapCopy, fallback); err != nil {
+	if _, err := c.trackResourceRead(ref, physRaw, mappedresource.SourceHeapCopy, fallback); err != nil {
 		return nil, err
 	}
 	c.rememberVerifiedRowIndexRead(ref, reader)
@@ -3576,10 +3577,10 @@ func (c *columnPhysicalAssetReadCache) readServingAsset(ref ColumnAssetRef, dst 
 				if openErr != nil {
 					return openErr
 				}
-				raw = plain
-				if _, err := c.trackResourceRead(ref, raw, mappedresource.SourceHeapCopy, ""); err != nil {
+				if _, err := c.trackResourceRead(ref, raw, mappedresource.SourceMapped, ""); err != nil {
 					return err
 				}
+				raw = plain
 				c.lastView = false
 				return nil
 			}
@@ -3613,6 +3614,7 @@ func (c *columnPhysicalAssetReadCache) readServingAsset(ref ColumnAssetRef, dst 
 		if err := c.verifyReadChecksumWithIdentity(raw, ref, identity); err != nil {
 			return err
 		}
+		physRaw := raw
 		if hasColumnAssetEncryptedEnvelope(raw) {
 			plain, openErr := OpenColumnAssetBlock(columnAssetCipherForRoot(c.rootDir), ref.FileID, ref.Offset, raw)
 			if openErr != nil {
@@ -3620,7 +3622,7 @@ func (c *columnPhysicalAssetReadCache) readServingAsset(ref ColumnAssetRef, dst 
 			}
 			raw = plain
 		}
-		if _, err := c.trackResourceRead(ref, raw, mappedresource.SourceHeapCopy, mappedresource.FallbackReadAt); err != nil {
+		if _, err := c.trackResourceRead(ref, physRaw, mappedresource.SourceHeapCopy, mappedresource.FallbackReadAt); err != nil {
 			return err
 		}
 		c.rememberVerifiedRowIndexReadWithIdentity(ref, identity)
