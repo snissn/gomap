@@ -38,7 +38,7 @@ on:
         required: false
         default: true
       run_windows:
-        description: "Run Windows TreeDB (7 balanced shards) and HashDB suites"
+        description: "Run Windows TreeDB (7 balanced shards) suites"
         type: boolean
         required: false
         default: true
@@ -844,7 +844,7 @@ jobs:
           BENCH_VALSIZE: 128
           BENCH_CONCURRENCY: 30
           BENCH_PIPELINE: 8
-          BENCH_SERVERS: "hashdb,treedb,redis,valkey,dragonfly"
+          BENCH_SERVERS: "treedb,redis,valkey,dragonfly"
           USE_DOCKER: "1"
         run: |
           set -euo pipefail

@@ -11,7 +11,7 @@ RESULTS_MD="$ART_DIR/noreply_bench_results.md"
 BENCH_DOCS_DIR="${BENCH_DOCS_DIR:-}"
 
 NR_ENGINES="${NR_ENGINES:-}"
-NR_SERVERS="${NR_SERVERS:-${NR_ENGINES:-hashdb,treedb,redis,valkey,dragonfly}}"
+NR_SERVERS="${NR_SERVERS:-${NR_ENGINES:-treedb,redis,valkey,dragonfly}}"
 NR_ADDR="${NR_ADDR:-127.0.0.1}"
 NR_BASE_PORT="${NR_BASE_PORT:-6390}"
 NR_CLIENTS="${NR_CLIENTS:-}"
@@ -27,7 +27,6 @@ NR_RESP3="${NR_RESP3:-1}"
 NR_REPLY_OFF="${NR_REPLY_OFF:-1}"
 
 REDISSERVER_ARGS_ALL="${REDISSERVER_ARGS_ALL:-}"
-REDISSERVER_ARGS_HASHDB="${REDISSERVER_ARGS_HASHDB:-}"
 REDISSERVER_ARGS_TREEDB="${REDISSERVER_ARGS_TREEDB:-}"
 
 REDIS_IMAGE="${REDIS_IMAGE:-redis:8.4.0}"
@@ -85,7 +84,6 @@ start_redisserver() {
   local dir="$3"
   local extra="$REDISSERVER_ARGS_ALL"
   case "$engine" in
-    hashdb) extra="$extra $REDISSERVER_ARGS_HASHDB" ;;
     treedb) extra="$extra $REDISSERVER_ARGS_TREEDB" ;;
   esac
   # shellcheck disable=SC2086
@@ -186,7 +184,7 @@ main() {
           fi
 
           case "$server" in
-            hashdb|treedb)
+            treedb)
               log "starting $server"
               tmpdir="$(mktemp -d)"
               pid=$(start_redisserver "$server" "$port" "$tmpdir")
@@ -259,7 +257,7 @@ main() {
             log "noreply bench failed for $server: $output"
             # Likely unsupported CLIENT REPLY OFF; skip.
             case "$server" in
-              hashdb|treedb)
+              treedb)
                 stop_pid "$pid"
                 rm -rf "$tmpdir"
                 ;;
@@ -286,7 +284,7 @@ main() {
           echo "${server},${scenario},${rps}" >> "$RESULTS_CSV"
 
           case "$server" in
-            hashdb|treedb)
+            treedb)
               stop_pid "$pid"
               rm -rf "$tmpdir"
               ;;

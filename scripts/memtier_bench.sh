@@ -12,11 +12,10 @@ BENCH_DOCS_DIR="${BENCH_DOCS_DIR:-}"
 MEMTIER_IMAGE="${MEMTIER_IMAGE:-redislabs/memtier_benchmark:latest}"
 MEMTIER_USE_DOCKER="${MEMTIER_USE_DOCKER:-auto}"
 
-BENCH_SERVERS="${BENCH_SERVERS:-hashdb,treedb,redis,valkey,dragonfly}"
+BENCH_SERVERS="${BENCH_SERVERS:-treedb,redis,valkey,dragonfly}"
 BASE_PORT="${BASE_PORT:-6380}"
 
 REDISSERVER_ARGS_ALL="${REDISSERVER_ARGS_ALL:-}"
-REDISSERVER_ARGS_HASHDB="${REDISSERVER_ARGS_HASHDB:-}"
 REDISSERVER_ARGS_TREEDB="${REDISSERVER_ARGS_TREEDB:-}"
 
 # Matrix inputs (comma-separated).
@@ -90,7 +89,6 @@ start_redisserver() {
   local dir="$3"
   local extra="$REDISSERVER_ARGS_ALL"
   case "$engine" in
-    hashdb) extra="$extra $REDISSERVER_ARGS_HASHDB" ;;
     treedb) extra="$extra $REDISSERVER_ARGS_TREEDB" ;;
   esac
   # shellcheck disable=SC2086
@@ -252,7 +250,7 @@ main() {
       continue
     fi
     case "$server" in
-      hashdb|treedb)
+      treedb)
         log "starting $server"
         tmpdir="$(mktemp -d)"
         pid=$(start_redisserver "$server" "$port" "$tmpdir")
@@ -345,7 +343,7 @@ main() {
     done
 
     case "$server" in
-      hashdb|treedb)
+      treedb)
         stop_pid "$pid"
         rm -rf "$tmpdir"
         ;;
