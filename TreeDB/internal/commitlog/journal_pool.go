@@ -545,11 +545,12 @@ func commandJournalPoolInitialScan(
 		closedHandles:              make(map[string]*retainedClosedSegment),
 	}
 	type pendingTailRepair struct {
-		segName     string
-		targetLane  int
-		segFile     *os.File
-		completeEnd int64
-		isFixed     bool
+		segName        string
+		targetLane     int
+		isTargetActive bool
+		segFile        *os.File
+		completeEnd    int64
+		isFixed        bool
 	}
 	var pendingRepairs []pendingTailRepair
 	cleanupHandles := func() {
@@ -637,7 +638,7 @@ func commandJournalPoolInitialScan(
 		}
 		deferredRepair := false
 		if completeEnd < logicalSize {
-			coveredActiveTail := allowCoveredActiveTerminalTails && isTargetActive &&
+			coveredActiveTail := allowCoveredActiveTerminalTails && isActive &&
 				(!typed || maxLSN <= opts.InitialLSN) && tailLSN != 0 && tailLSN <= opts.InitialLSN
 			if !coveredActiveTail {
 				_ = segFile.Close()
@@ -659,11 +660,12 @@ func commandJournalPoolInitialScan(
 			}
 			seenTailLSNs[tailLSN] = struct{}{}
 			pendingRepairs = append(pendingRepairs, pendingTailRepair{
-				segName:     seg.name,
-				targetLane:  targetLane,
-				segFile:     segFile,
-				completeEnd: completeEnd,
-				isFixed:     isFixed,
+				segName:        seg.name,
+				targetLane:     targetLane,
+				isTargetActive: isTargetActive,
+				segFile:        segFile,
+				completeEnd:    completeEnd,
+				isFixed:        isFixed,
 			})
 			deferredRepair = true
 			logicalSize = completeEnd
@@ -720,12 +722,14 @@ func commandJournalPoolInitialScan(
 				cleanupHandles()
 				return res, fmt.Errorf("commitlog: repair covered fixed command journal tail %s: %w", rep.segName, truncErr)
 			}
-			repairedID, idErr := rootpublication.StableIdentityFromFile(rep.segFile)
-			if idErr != nil {
-				cleanupHandles()
-				return res, fmt.Errorf("commitlog: stat repaired active command segment %s: %w", rep.segName, idErr)
+			if rep.isTargetActive {
+				repairedID, idErr := rootpublication.StableIdentityFromFile(rep.segFile)
+				if idErr != nil {
+					cleanupHandles()
+					return res, fmt.Errorf("commitlog: stat repaired active command segment %s: %w", rep.segName, idErr)
+				}
+				res.activeIdentityByLane[rep.targetLane] = repairedID
 			}
-			res.activeIdentityByLane[rep.targetLane] = repairedID
 		} else {
 			// Truncate and sync the covered stream terminal tail directly on the
 			// scanned descriptor so the reopened stream writer never appends
