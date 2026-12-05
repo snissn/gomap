@@ -789,15 +789,24 @@ func parseColumnsAndSortKey(spec fdwTableSpec) ([]collections.ColumnStoreColumn,
 		}
 	}
 	if len(sortKeys) > 0 {
-		sortSet := make(map[string]struct{}, len(sortKeys))
+		const maxTypedPartSortCols = 8
+		sortDirByCol := make(map[string]collections.ColumnSortDirection, len(sortKeys))
 		for _, sk := range sortKeys {
-			sortSet[sk.Column] = struct{}{}
+			sortDirByCol[sk.Column] = sk.Direction
 		}
 		for i := range cols {
-			if cols[i].Nullable && cols[i].Owner == collections.TypedStorageOwnerColumnPart {
-				if _, isSK := sortSet[cols[i].Name]; isSK {
-					cols[i].Owner = ""
-				}
+			if cols[i].Owner != collections.TypedStorageOwnerColumnPart {
+				continue
+			}
+			dir, isSK := sortDirByCol[cols[i].Name]
+			if !isSK {
+				continue
+			}
+			typeSupported := cols[i].ValueType == collections.ColumnStoreValueBool ||
+				cols[i].ValueType == collections.ColumnStoreValueInt64 ||
+				cols[i].ValueType == collections.ColumnStoreValueString
+			if len(sortKeys) > maxTypedPartSortCols || cols[i].Nullable || dir == collections.ColumnSortDescending || !typeSupported {
+				cols[i].Owner = ""
 			}
 		}
 	}

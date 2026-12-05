@@ -9,6 +9,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+
+	"github.com/snissn/gomap/TreeDB/collections"
 )
 
 func openTestOwner(t *testing.T, dir string) (*fdwOwner, func()) {
@@ -1856,5 +1858,66 @@ func TestCollectionPR6204_AutocommitDeleteReturningAndReadOnlyKVCoexistence(t *t
 	tc.mustCall([]byte{collOpPrefix, collSubTxnEnd, 1})
 	if ok, s3 := getRow(3, 0); !ok || s3 != "three" {
 		t.Fatalf("expected row 3=three preserved across read-only KV 'A', got ok=%v %q", ok, s3)
+	}
+}
+
+func TestCollectionSortKeyFallbackPreservesDescAndFloat8(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		columnsOpt string
+		sortKeyOpt string
+		cols       []fdwColumnSpec
+	}{
+		{
+			name:       "desc_int64",
+			columnsOpt: "bucket, kind",
+			sortKeyOpt: "bucket:desc",
+			cols: []fdwColumnSpec{
+				{Name: "id", Type: colTypeInt8, NotNull: true},
+				{Name: "bucket", Type: colTypeInt8, NotNull: true},
+				{Name: "kind", Type: colTypeText, NotNull: true},
+			},
+		},
+		{
+			name:       "float8_asc",
+			columnsOpt: "score, kind",
+			sortKeyOpt: "score",
+			cols: []fdwColumnSpec{
+				{Name: "id", Type: colTypeInt8, NotNull: true},
+				{Name: "score", Type: colTypeFloat8, NotNull: true},
+				{Name: "kind", Type: colTypeText, NotNull: true},
+			},
+		},
+		{
+			name:       "nullable_asc",
+			columnsOpt: "kind, bucket",
+			sortKeyOpt: "kind",
+			cols: []fdwColumnSpec{
+				{Name: "id", Type: colTypeInt8, NotNull: true},
+				{Name: "kind", Type: colTypeText, NotNull: false},
+				{Name: "bucket", Type: colTypeInt8, NotNull: true},
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			spec := fdwTableSpec{
+				Store:      "sk_" + tc.name,
+				Engine:     wireEngineColumn,
+				PKIdx:      0,
+				ColumnsOpt: tc.columnsOpt,
+				SortKeyOpt: tc.sortKeyOpt,
+				Columns:    tc.cols,
+			}
+			colDefs, sortKeys, _, err := parseColumnsAndSortKey(spec)
+			if err != nil {
+				t.Fatalf("parseColumnsAndSortKey: %v", err)
+			}
+			if _, err := collections.NewColumnCollectionOptions(collections.EnginePresetConfig{
+				Columns: colDefs,
+				SortKey: sortKeys,
+			}); err != nil {
+				t.Fatalf("NewColumnCollectionOptions failed for %s: %v", tc.name, err)
+			}
+		})
 	}
 }
