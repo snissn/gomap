@@ -2559,7 +2559,7 @@ func columnTypedColumnPhysicalQueryDensePreparedRequests(plan columnTypedColumnP
 			return nil, true, err
 		}
 	case columnTypedColumnPhysicalQueryUseTimeOrderTopK(plan, req):
-		if err := addString(plan.GroupColumn, typedcolumn.ColumnRoleProjection, columnsemantics.OpDictionaryGroupBy, false); err != nil {
+		if err := addString(plan.GroupColumn, typedcolumn.ColumnRoleProjection, columnsemantics.OpDictionaryGroupBy, true); err != nil {
 			return nil, true, err
 		}
 		if err := addInt64(plan.ValueColumn); err != nil {
@@ -4682,6 +4682,7 @@ func denseDictionaryValue(dictionary []string, dictionaryByCode map[int64]string
 type columnTypedColumnTimeOrderCodeColumn struct {
 	PartColumn       typedcolumn.ColumnPartColumn
 	Cardinality      int
+	Dictionary       []string
 	DictionaryByCode map[int64]string
 	Nullable         bool
 }
@@ -4843,7 +4844,7 @@ func decodeTypedColumnPhysicalQueryTimeOrderTopKPart(plan columnTypedColumnPhysi
 		return columnTypedColumnPhysicalQueryPart{}, err
 	}
 
-	group := columnTypedColumnTimeOrderCodeColumn{PartColumn: groupPartColumn, Cardinality: cardinality, DictionaryByCode: groupColumn.ReverseDictionary, Nullable: groupColumn.Field.Nullable}
+	group := columnTypedColumnTimeOrderCodeColumn{PartColumn: groupPartColumn, Cardinality: cardinality, Dictionary: groupColumn.DictionaryValuesByCode, DictionaryByCode: groupColumn.ReverseDictionary, Nullable: groupColumn.Field.Nullable}
 	predicates := make([]columnTypedColumnTimeOrderPredicateColumn, 0, len(plan.PredicateSpecs))
 	for _, spec := range plan.PredicateSpecs {
 		if spec.column == plan.GroupColumn {
@@ -4936,7 +4937,7 @@ func decodeTypedColumnPhysicalQueryTimeOrderTopKPreparedPart(plan columnTypedCol
 		return columnTypedColumnPhysicalQueryPart{}, err
 	}
 
-	group := columnTypedColumnTimeOrderCodeColumn{PartColumn: groupPartColumn, Cardinality: cardinality, DictionaryByCode: groupColumn.ReverseDictionary, Nullable: groupColumn.Field.Nullable}
+	group := columnTypedColumnTimeOrderCodeColumn{PartColumn: groupPartColumn, Cardinality: cardinality, Dictionary: groupColumn.DictionaryValuesByCode, DictionaryByCode: groupColumn.ReverseDictionary, Nullable: groupColumn.Field.Nullable}
 	predicates := make([]columnTypedColumnTimeOrderPredicateColumn, 0, len(plan.PredicateSpecs))
 	for _, spec := range plan.PredicateSpecs {
 		if spec.column == plan.GroupColumn {
@@ -4983,6 +4984,96 @@ func decodeTypedColumnPhysicalQueryTimeOrderTopKPreparedPart(plan columnTypedCol
 			decodedGranule: -1,
 		},
 	}, nil
+}
+
+type columnTypedColumnTimeOrderTopKPartMeta struct {
+	input              columnTypedColumnPhysicalQueryPartDecodeInput
+	minTime            int64
+	hasRows            bool
+	rows               int
+	metaBytes          int64
+	sections           int
+	sectionBytes       uint64
+	granulesConsidered int
+	sortKeyMarkChecks  int
+	prepareDiagnostics columnTypedColumnPhysicalQueryPrepareDiagnostics
+}
+
+func decodeTypedColumnPhysicalQueryTimeOrderTopKPartMetaFromRanges(plan columnTypedColumnPhysicalQueryPlan, req ColumnPhysicalQueryRequest, schemaHash uint64, input columnTypedColumnPhysicalQueryPartDecodeInput, readCache *columnPhysicalAssetReadCache, prepareDiagnostics *columnTypedColumnPhysicalQueryPrepareDiagnostics) (columnTypedColumnTimeOrderTopKPartMeta, bool, error) {
+	if !typedColumnStringUseTargetedRanges(req.ColumnAssetReadIntegrity) || readCache == nil {
+		return columnTypedColumnTimeOrderTopKPartMeta{}, false, nil
+	}
+	valueColumn, ok, err := typedColumnInt64PredicateAdapterColumn(plan.Fields, plan.ValueColumn)
+	if err != nil {
+		return columnTypedColumnTimeOrderTopKPartMeta{}, true, err
+	}
+	if !ok {
+		return columnTypedColumnTimeOrderTopKPartMeta{}, true, fmt.Errorf("collections: time-order topK value column %q is not owned by typed_column_part", plan.ValueColumn)
+	}
+	if valueColumn.Field.Nullable || valueColumn.Definition.Type != typedcolumn.ColumnTypeInt64 {
+		return columnTypedColumnTimeOrderTopKPartMeta{}, true, fmt.Errorf("%w: time-order topK value column %q is not a non-null int64", ErrColumnQueryPlanUnsupported, plan.ValueColumn)
+	}
+	requests := []typedColumnPreparedColumnRequest{{
+		Field:                  valueColumn.Field,
+		Role:                   typedcolumn.ColumnRoleMeasure,
+		Operation:              columnsemantics.OpMin,
+		IncludeDictionaries:    false,
+		IncludeSortKeyMetadata: true,
+		IncludeSortKeyMarks:    true,
+	}}
+	reader := &columnTypedColumnPhysicalRangePartReader{
+		readCache:          readCache,
+		ref:                input.typedRef.Ref,
+		integrity:          req.ColumnAssetReadIntegrity,
+		measureDiagnostics: prepareDiagnostics != nil,
+	}
+	if err := reader.ensureFullAssetValidated(); err != nil {
+		return columnTypedColumnTimeOrderTopKPartMeta{}, true, err
+	}
+	prepared, diag, err := typedColumnPreparePartStateFromRangesWithOptions(input.typedRef.Ref, input.physical.Ref, input.typedRef.Rows, input.physical.Rows, plan.Fields, schemaHash, requests, reader.readRange, nil, typedColumnPreparePartStateOptions{
+		CoalescePreparedMetadataReads: true,
+	})
+	if prepareDiagnostics != nil {
+		prepareDiagnostics.ReadImageNanos += diag.ReadImageNanos
+		prepareDiagnostics.StateBuildNanos += diag.StateBuildNanos
+		prepareDiagnostics.DictionaryNanos += diag.DictionaryNanos
+		prepareDiagnostics.PruningNanos += diag.PruningNanos
+		prepareDiagnostics.SortKeyNanos += diag.SortKeyNanos
+		prepareDiagnostics.StatsNanos += diag.StatsNanos
+		prepareDiagnostics.RangeReadNanos += reader.readNanos
+		prepareDiagnostics.RangeReadBytes += reader.bytesRead
+	}
+	if err != nil {
+		return columnTypedColumnTimeOrderTopKPartMeta{}, true, err
+	}
+	if prepared == nil {
+		return columnTypedColumnTimeOrderTopKPartMeta{}, false, nil
+	}
+	defer prepared.close()
+	if diag.Fallback {
+		return columnTypedColumnTimeOrderTopKPartMeta{}, false, nil
+	}
+	summary, err := typedColumnPhysicalQueryPreparedSummary(prepared, plan, input.typedRef, input.physical)
+	if err != nil {
+		return columnTypedColumnTimeOrderTopKPartMeta{}, true, err
+	}
+	if err := validateTypedColumnTimeOrderTopKMarks(&typedcolumn.ColumnPart{Descriptor: prepared.Descriptor, Marks: prepared.Marks}, valueColumn.Definition.Name); err != nil {
+		return columnTypedColumnTimeOrderTopKPartMeta{}, true, err
+	}
+	meta := columnTypedColumnTimeOrderTopKPartMeta{
+		input:              input,
+		rows:               summary.Rows,
+		metaBytes:          reader.bytesRead,
+		sections:           summary.Sections,
+		sectionBytes:       summary.SectionBytes,
+		granulesConsidered: len(prepared.Descriptor.Granules),
+		sortKeyMarkChecks:  len(prepared.Marks),
+	}
+	if summary.Rows > 0 && len(prepared.Marks) > 0 {
+		meta.hasRows = true
+		meta.minTime = prepared.Marks[0].Prefixes[0].Lower.Values[0]
+	}
+	return meta, true, nil
 }
 
 func validateTypedColumnTimeOrderTopKMarks(part *typedcolumn.ColumnPart, valueColumn string) error {
@@ -5168,7 +5259,14 @@ func (p *columnTypedColumnTimeOrderTopKPart) evaluateTimeOrderTopKRow(granuleIdx
 	if uint64(groupCode) >= uint64(p.Group.Cardinality) {
 		return "", false, decoded, blocks, decodedBytes, fmt.Errorf("collections: time-order topK group code=%d outside cardinality=%d", groupCode, p.Group.Cardinality)
 	}
-	group, ok := p.Group.DictionaryByCode[int64(groupCode)]
+	var group string
+	var ok bool
+	if int(groupCode) < len(p.Group.Dictionary) {
+		group = p.Group.Dictionary[groupCode]
+		ok = true
+	} else if p.Group.DictionaryByCode != nil {
+		group, ok = p.Group.DictionaryByCode[int64(groupCode)]
+	}
 	if !ok {
 		return "", false, decoded, blocks, decodedBytes, fmt.Errorf("collections: time-order topK dictionary missing group code %d", groupCode)
 	}
