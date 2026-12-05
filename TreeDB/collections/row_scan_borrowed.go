@@ -16,6 +16,9 @@ import (
 // views valid only until fn returns. Callers must not mutate or retain either
 // slice, and must not reenter Collection from within fn.
 func (c *Collection) ScanBorrowedDocumentsFunc(maxDocuments int, fn func(BorrowedDocumentRecord) (bool, error)) (bool, error) {
+	if c.RLSEnabled() {
+		return false, ErrRLSMissingPrincipal
+	}
 	return c.scanBorrowedDocumentsFunc(nil, maxDocuments, fn)
 }
 
@@ -23,6 +26,9 @@ func (c *Collection) ScanBorrowedDocumentsFunc(maxDocuments int, fn func(Borrowe
 // ScanBorrowedDocumentsFunc. It visits live documents whose IDs sort strictly
 // after afterID.
 func (c *Collection) ScanBorrowedDocumentsAfterFunc(afterID []byte, maxDocuments int, fn func(BorrowedDocumentRecord) (bool, error)) (bool, error) {
+	if c.RLSEnabled() {
+		return false, ErrRLSMissingPrincipal
+	}
 	return c.scanBorrowedDocumentsFunc(afterID, maxDocuments, fn)
 }
 

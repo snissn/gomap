@@ -17037,6 +17037,9 @@ func (c *Collection) UpdateBatch(items []UpdateBatchItem) ([]UpdateBatchResult, 
 // present so callers can preserve ordered per-document update semantics. When
 // batched=false and err=nil, the returned results are zero-valued with len(items).
 func (c *Collection) UpdateBatchIfNoSecondaryUniqueIndexes(items []UpdateBatchItem) ([]UpdateBatchResult, bool, error) {
+	if c.RLSEnabled() {
+		return nil, false, ErrRLSMissingPrincipal
+	}
 	if c != nil && c.nativeJSON != nil {
 		return c.nativeUpdateBatchMode(items, updateBatchModeNoSecondaryUniqueIndexes, nil)
 	}
@@ -17060,6 +17063,9 @@ func (c *Collection) UpdateBatchIfNoSecondaryUniqueIndexes(items []UpdateBatchIt
 // for unique value mutations. When batched=false and err=nil, the returned
 // results are zero-valued with len(items).
 func (c *Collection) UpdateBatchIfNoSecondaryUniqueIndexChanges(items []UpdateBatchItem) ([]UpdateBatchResult, bool, error) {
+	if c.RLSEnabled() {
+		return nil, false, ErrRLSMissingPrincipal
+	}
 	if c != nil && c.nativeJSON != nil {
 		return c.nativeUpdateBatchMode(items, updateBatchModeNoSecondaryUniqueIndexChanges, nil)
 	}
@@ -24673,13 +24679,13 @@ func (c *Collection) bufferIndexedDeleteTablesWithCommandWALLocked(
 // buffered writes, typed-column reconstruction, or concurrent root drift.
 func (c *Collection) scanBorrowedDocumentsSkipFlushOnBufferedDeletes(maxDocuments int, fn func(BorrowedDocumentRecord) (bool, error)) (bool, error) {
 	if c == nil || c.db == nil || c.nativeJSON != nil || c.writeDomain == nil || maxDocuments <= 0 || fn == nil {
-		return c.ScanBorrowedDocumentsFunc(maxDocuments, fn)
+		return c.scanBorrowedDocumentsFunc(nil, maxDocuments, fn)
 	}
 	domain := c.writeDomain
 	domain.mu.RLock()
 	if domain.count == 0 || !domain.indexedDeletesOnly || domain.catalog == nil || columnStoreCanReconstructDocument(domain.meta) {
 		domain.mu.RUnlock()
-		return c.ScanBorrowedDocumentsFunc(maxDocuments, fn)
+		return c.scanBorrowedDocumentsFunc(nil, maxDocuments, fn)
 	}
 	baseCommitSeq := domain.baseCommitSeq
 	baseSystemRoot := domain.baseSystemRoot
@@ -24703,13 +24709,13 @@ func (c *Collection) scanBorrowedDocumentsSkipFlushOnBufferedDeletes(maxDocument
 			_ = runIt.Close()
 			if iterErr != nil {
 				domain.mu.RUnlock()
-				return c.ScanBorrowedDocumentsFunc(maxDocuments, fn)
+				return c.scanBorrowedDocumentsFunc(nil, maxDocuments, fn)
 			}
 		}
 	}
 	domain.mu.RUnlock()
 	if len(tombstones) == 0 {
-		return c.ScanBorrowedDocumentsFunc(maxDocuments, fn)
+		return c.scanBorrowedDocumentsFunc(nil, maxDocuments, fn)
 	}
 
 	snap := c.db.AcquireSnapshot()
@@ -24718,7 +24724,7 @@ func (c *Collection) scanBorrowedDocumentsSkipFlushOnBufferedDeletes(maxDocument
 	}
 	if snapshotCommitSeq(snap) != baseCommitSeq || snapshotSystemRoot(snap) != baseSystemRoot {
 		_ = snap.Close()
-		return c.ScanBorrowedDocumentsFunc(maxDocuments, fn)
+		return c.scanBorrowedDocumentsFunc(nil, maxDocuments, fn)
 	}
 	defer func() { _ = snap.Close() }()
 	catalog, err := c.catalogForSnapshot(snap)
@@ -24729,7 +24735,7 @@ func (c *Collection) scanBorrowedDocumentsSkipFlushOnBufferedDeletes(maxDocument
 		return false, errCollectionNotFound
 	}
 	if columnStoreCanReconstructDocument(catalog.meta) {
-		return c.ScanBorrowedDocumentsFunc(maxDocuments, fn)
+		return c.scanBorrowedDocumentsFunc(nil, maxDocuments, fn)
 	}
 	it, err := collectionIteratorAtCatalogRoot(snap, catalog, primaryRootName, nil, nil, false)
 	if err != nil {
@@ -28698,12 +28704,18 @@ func (c *Collection) ScanDocumentIDsPhysicalFunc(maxEntries int, fn func([]byte)
 // collection is exhausted, or fn returns false. The returned boolean is true
 // only when additional documents were present beyond the maxDocuments limit.
 func (c *Collection) ScanDocumentsFunc(maxDocuments int, fn func(DocumentRecord) (bool, error)) (bool, error) {
+	if c.RLSEnabled() {
+		return false, ErrRLSMissingPrincipal
+	}
 	return c.scanDocumentsFunc(nil, maxDocuments, fn, false)
 }
 
 // ScanDocumentsAfterFunc is the bounded cursor form of ScanDocumentsFunc.
 // It returns documents whose IDs sort strictly after afterID.
 func (c *Collection) ScanDocumentsAfterFunc(afterID []byte, maxDocuments int, fn func(DocumentRecord) (bool, error)) (bool, error) {
+	if c.RLSEnabled() {
+		return false, ErrRLSMissingPrincipal
+	}
 	return c.scanDocumentsFunc(afterID, maxDocuments, fn, false)
 }
 

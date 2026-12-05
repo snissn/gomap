@@ -292,7 +292,7 @@ func (c *Collection) CountDocuments(ctx context.Context, filter DocumentFilter, 
 	if maxScan > 0 {
 		limit = maxScan + 1
 	}
-	_, err = c.ScanBorrowedDocumentsFunc(limit, func(rec BorrowedDocumentRecord) (bool, error) {
+	_, err = c.scanBorrowedDocumentsFunc(nil, limit, func(rec BorrowedDocumentRecord) (bool, error) {
 		if err := ctx.Err(); err != nil {
 			return false, err
 		}
@@ -387,7 +387,7 @@ func (c *Collection) ScanDocumentsByFilter(ctx context.Context, filter DocumentF
 	}
 	out := make([]DocumentRecord, 0, initialCap)
 	reachedLimit := false
-	scanTruncated, err := c.ScanBorrowedDocumentsFunc(scanCap, func(rec BorrowedDocumentRecord) (bool, error) {
+	scanTruncated, err := c.scanBorrowedDocumentsFunc(nil, scanCap, func(rec BorrowedDocumentRecord) (bool, error) {
 		if err := ctx.Err(); err != nil {
 			return false, err
 		}
@@ -583,7 +583,7 @@ func (c *Collection) Distinct(ctx context.Context, field string, filter Document
 	if maxScan > 0 {
 		limit = maxScan + 1
 	}
-	_, err = c.ScanDocumentsFunc(limit, func(rec DocumentRecord) (bool, error) {
+	_, err = c.scanDocumentsFunc(nil, limit, func(rec DocumentRecord) (bool, error) {
 		if err := ctx.Err(); err != nil {
 			return false, err
 		}
@@ -613,7 +613,7 @@ func (c *Collection) Distinct(ctx context.Context, field string, filter Document
 			}
 		}
 		return true, nil
-	})
+	}, false)
 	if err != nil {
 		return DistinctResult{}, err
 	}

@@ -273,7 +273,7 @@ func (c *Collection) searchVectorsExactWithRead(query []float32, opts VectorSear
 			return visit(record)
 		})
 	} else {
-		_, err = c.ScanDocumentsFunc(maxCollectionInt, visit)
+		_, err = c.scanDocumentsFunc(nil, maxCollectionInt, visit, false)
 	}
 	if err != nil {
 		return nil, err

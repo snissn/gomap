@@ -782,7 +782,11 @@ func (c *Collection) DeleteBatchContext(ctx context.Context, documentIDs [][]byt
 		return 0, err
 	}
 	if bypass {
-		return c.deleteBatchUnchecked(documentIDs)
+		// Use the predicate batch-delete path so preimages are captured for
+		// authorized tenant ChangeStream subscribers even on bypass deletes.
+		return c.deleteBatchUncheckedWithPredicate(documentIDs, func([]byte) (bool, error) {
+			return true, nil
+		})
 	}
 	format := c.rlsDocFormat()
 	var mat *StoredDocumentJSONMaterializer
@@ -971,7 +975,7 @@ func (c *Collection) buildRLSAllowedDocIDSet(ctx context.Context, p Principal, p
 		defer mat.Close()
 	}
 	var matBuf []byte
-	_, scanErr := c.ScanBorrowedDocumentsFunc(maxCollectionInt, func(rec BorrowedDocumentRecord) (bool, error) {
+	_, scanErr := c.scanBorrowedDocumentsFunc(nil, maxCollectionInt, func(rec BorrowedDocumentRecord) (bool, error) {
 		if ctx != nil {
 			if err := ctx.Err(); err != nil {
 				return false, err

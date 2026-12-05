@@ -1634,7 +1634,7 @@ func (c *Collection) rehydrateOnlineVectorIndexStateAtSnapshotWithAutoCompact(st
 		}
 		overflowed := false
 
-		_, scanErr := c.ScanDocumentsFunc(maxCollectionInt, func(record DocumentRecord) (bool, error) {
+		_, scanErr := c.scanDocumentsFunc(nil, maxCollectionInt, func(record DocumentRecord) (bool, error) {
 			vec, ok, vecErr := vectorFromStoredDocument(materializer, record.Document, fieldPath)
 			if vecErr != nil {
 				ok = false
@@ -1679,7 +1679,7 @@ func (c *Collection) rehydrateOnlineVectorIndexStateAtSnapshotWithAutoCompact(st
 				})
 			}
 			return true, nil
-		})
+		}, false)
 		_ = materializer.Close()
 		if basePack != nil {
 			_ = basePack.Close()
