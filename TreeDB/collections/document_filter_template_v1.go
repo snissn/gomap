@@ -6,8 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"math"
-	"sort"
 	"strconv"
+	"strings"
 	"unicode/utf8"
 
 	"github.com/buger/jsonparser"
@@ -17,19 +17,22 @@ import (
 
 const templateV1MaxExactFloat64Int = 1 << 53
 
-// templateV1LookupCache is a stack-allocated 2-slot cache of resolved templates
+// templateV1LookupCache is a stack-allocated 4-slot cache of resolved templates
 // passed by pointer through direct TD1D filter evaluation. Slot 0 keeps the
-// root document template hot while slot 1 caches the most recent nested object
-// template (for example, repeated $elemMatch element objects) with zero heap
-// allocations.
+// root document template hot while slots 1..3 cache recent nested object
+// templates (for example, repeated $elemMatch element objects and nested
+// sub-objects) with zero heap allocations.
 type templateV1LookupCache struct {
-	id0      uint64
-	tpl0     *templateV1Template
-	invalid0 bool
-	id1      uint64
-	tpl1     *templateV1Template
-	invalid1 bool
-	admit    func(uint64) error
+	id0   uint64
+	tpl0  *templateV1Template
+	id1   uint64
+	tpl1  *templateV1Template
+	id2   uint64
+	tpl2  *templateV1Template
+	id3   uint64
+	tpl3  *templateV1Template
+	next  uint8
+	admit func(uint64) error
 }
 
 func (c *templateV1LookupCache) admitBytes(n int) error {
@@ -39,49 +42,59 @@ func (c *templateV1LookupCache) admitBytes(n int) error {
 	return c.admit(memtable.COWAllocationCharge(uint64(n)))
 }
 
-func templateV1HasInvalidUTF8Field(fields []string) bool {
-	for _, f := range fields {
-		if !utf8.ValidString(f) {
-			return true
+func isASCIIString(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] >= utf8.RuneSelf {
+			return false
 		}
 	}
-	return false
+	return true
 }
 
 func (c *templateV1LookupCache) lookup(id uint64, resolver templateV1Resolver) (*templateV1Template, error) {
-	tpl, _, err := c.lookupWithFlags(id, resolver)
-	return tpl, err
-}
-
-func (c *templateV1LookupCache) lookupWithFlags(id uint64, resolver templateV1Resolver) (*templateV1Template, bool, error) {
 	if c != nil {
 		if c.tpl0 != nil && c.id0 == id {
-			return c.tpl0, c.invalid0, nil
+			return c.tpl0, nil
 		}
 		if c.tpl1 != nil && c.id1 == id {
-			return c.tpl1, c.invalid1, nil
+			return c.tpl1, nil
+		}
+		if c.tpl2 != nil && c.id2 == id {
+			return c.tpl2, nil
+		}
+		if c.tpl3 != nil && c.id3 == id {
+			return c.tpl3, nil
 		}
 	}
 	if resolver == nil {
-		return nil, false, errTemplateV1MissingResolver
+		return nil, errTemplateV1MissingResolver
 	}
 	tpl, err := resolver.lookupTemplateV1(id)
 	if err != nil {
-		return nil, false, err
+		return nil, err
 	}
-	hasInvalid := templateV1HasInvalidUTF8Field(tpl.fields)
 	if c != nil {
 		if c.tpl0 == nil {
 			c.id0 = id
 			c.tpl0 = tpl
-			c.invalid0 = hasInvalid
 		} else {
-			c.id1 = id
-			c.tpl1 = tpl
-			c.invalid1 = hasInvalid
+			switch c.next {
+			case 0:
+				c.id1 = id
+				c.tpl1 = tpl
+				c.next = 1
+			case 1:
+				c.id2 = id
+				c.tpl2 = tpl
+				c.next = 2
+			default:
+				c.id3 = id
+				c.tpl3 = tpl
+				c.next = 0
+			}
 		}
 	}
-	return tpl, hasInvalid, nil
+	return tpl, nil
 }
 
 func (cf *compiledDocumentFilter) matchTemplateV1(root templateV1ObjectRef, resolver templateV1Resolver) (bool, error) {
@@ -119,7 +132,16 @@ func (cf *compiledDocumentFilter) matchTemplateV1NativeRead(r *NativeJSONRead, r
 func (cf *compiledDocumentFilter) matchTemplateV1Cached(root templateV1ObjectRef, resolver templateV1Resolver, cache *templateV1LookupCache) (bool, error) {
 	for i := range cf.predicates {
 		p := &cf.predicates[i]
-		val, found, err := lookupTemplateV1PathSegs(root, p.pathSegments(), resolver, cache)
+		var (
+			val   []byte
+			found bool
+			err   error
+		)
+		if p.isSingleSegment() {
+			val, found, err = lookupTemplateV1ObjectField(root, p.firstSegment(), resolver, cache)
+		} else {
+			val, found, err = lookupTemplateV1PathSegs(root, p.pathSegments(), resolver, cache)
+		}
 		if err != nil {
 			return false, err
 		}
@@ -171,6 +193,254 @@ func (cf *compiledDocumentFilter) matchTemplateV1Cached(root templateV1ObjectRef
 		}
 	}
 	return true, nil
+}
+
+func matchTemplateV1ElemPredicateValue(p *compiledFieldPredicate, val []byte, resolver templateV1Resolver, cache *templateV1LookupCache) (bool, error) {
+	if !p.isSingleSegment() {
+		subVal, found, err := lookupTemplateV1SubPath(val, p.pathSegments()[1:], resolver, cache)
+		if err != nil {
+			return false, err
+		}
+		if !found {
+			return p.matchesMissingField(), nil
+		}
+		val = subVal
+	}
+	return p.matchTemplateV1Value(val, resolver, cache)
+}
+
+func (cf *compiledDocumentFilter) matchTemplateV1ArrayElemMatch(raw []byte, pos int, count uint64, resolver templateV1Resolver, cache *templateV1LookupCache) (bool, error) {
+	const maxFastPreds = 16
+	if len(cf.or) == 0 && len(cf.nor) == 0 && cf.not == nil && len(cf.predicates) > 0 {
+		allField := true
+		allScalar := true
+		for i := range cf.predicates {
+			if cf.predicates[i].field == "" {
+				allField = false
+			} else {
+				allScalar = false
+			}
+		}
+		if allScalar {
+			for i := uint64(0); i < count; i++ {
+				start := pos
+				if err := skipTemplateV1ValueCached(raw, &pos, resolver, cache); err != nil {
+					return false, err
+				}
+				elem := raw[start:pos:pos]
+				matched := true
+				for j := range cf.predicates {
+					ok, err := cf.predicates[j].matchTemplateV1Value(elem, resolver, cache)
+					if err != nil {
+						return false, err
+					}
+					if !ok {
+						matched = false
+						break
+					}
+				}
+				if matched {
+					return true, nil
+				}
+			}
+			return false, nil
+		}
+		if allField && len(cf.predicates) <= maxFastPreds {
+			var (
+				cachedTplID   uint64
+				cachedTpl     *templateV1Template
+				cachedOrds    [maxFastPreds]int
+				cachedMissing bool
+				cachedMaxOrd  int
+				cachedMask    uint64
+				cachedUseMask bool
+			)
+			for i := uint64(0); i < count; i++ {
+				if pos >= len(raw) {
+					return false, errors.New("collections: malformed template-v1 value")
+				}
+				kind := raw[pos]
+				if kind != templateV1KindObject && kind != templateV1KindSlottedObject {
+					if err := skipTemplateV1ValueCached(raw, &pos, resolver, cache); err != nil {
+						return false, err
+					}
+					if !cf.requiresDocument {
+						allMatchMissing := true
+						for j := range cf.predicates {
+							if !cf.predicates[j].matchesMissingField() {
+								allMatchMissing = false
+								break
+							}
+						}
+						if allMatchMissing {
+							return true, nil
+						}
+					}
+					continue
+				}
+				var (
+					templateID uint64
+					slottedObj templateV1ObjectRef
+					isSlotted  bool
+				)
+				if kind == templateV1KindSlottedObject {
+					pos++
+					var err error
+					slottedObj, err = td1sReadStoredSlottedObject(raw, &pos)
+					if err != nil {
+						return false, err
+					}
+					templateID = slottedObj.templateID
+					isSlotted = true
+				} else {
+					pPos := pos + 1
+					if pPos < len(raw) && raw[pPos] > 0 && raw[pPos] < 0x80 {
+						templateID = uint64(raw[pPos])
+						pos = pPos + 1
+					} else {
+						pos = pPos
+						var err error
+						templateID, err = readTemplateV1TemplateID(raw, &pos)
+						if err != nil {
+							return false, fmt.Errorf("collections: malformed template-v1 object: %w", err)
+						}
+					}
+				}
+				if cachedTpl == nil || cachedTplID != templateID {
+					tpl, err := cache.lookup(templateID, resolver)
+					if err != nil {
+						return false, err
+					}
+					cachedTplID = templateID
+					cachedTpl = tpl
+					cachedMissing = false
+					cachedMaxOrd = -1
+					cachedMask = 0
+					cachedUseMask = len(tpl.fields) <= 64
+					for j := range cf.predicates {
+						p := &cf.predicates[j]
+						ord, err := findTemplateV1FieldOrdinal(tpl.fields, p.firstSegment(), cache)
+						if err != nil {
+							return false, err
+						}
+						cachedOrds[j] = ord
+						if ord < 0 {
+							if !p.matchesMissingField() {
+								cachedMissing = true
+							}
+						} else {
+							if ord > cachedMaxOrd {
+								cachedMaxOrd = ord
+							}
+							if cachedUseMask {
+								cachedMask |= uint64(1) << uint(ord)
+							}
+						}
+					}
+				}
+				fieldCount := len(cachedTpl.fields)
+				if isSlotted {
+					if cachedMissing {
+						continue
+					}
+					if cachedMaxOrd < 0 {
+						return true, nil
+					}
+					table, fieldValues, err := td1sSplitSlottedBody(slottedObj.values, slottedObj.wide, fieldCount)
+					if err != nil {
+						return false, err
+					}
+					matched := true
+					for j := range cf.predicates {
+						ord := cachedOrds[j]
+						if ord < 0 {
+							continue
+						}
+						start, end, err := td1sSlotRange(table, fieldValues, slottedObj.wide, fieldCount, ord)
+						if err != nil {
+							return false, err
+						}
+						ok, err := matchTemplateV1ElemPredicateValue(&cf.predicates[j], fieldValues[start:end:end], resolver, cache)
+						if err != nil {
+							return false, err
+						}
+						if !ok {
+							matched = false
+							break
+						}
+					}
+					if matched {
+						return true, nil
+					}
+					continue
+				}
+				// Unslotted templateV1KindObject: single-pass streaming evaluation.
+				if cachedMissing {
+					for fIdx := 0; fIdx < fieldCount; fIdx++ {
+						if err := skipTemplateV1ValueCached(raw, &pos, resolver, cache); err != nil {
+							return false, err
+						}
+					}
+					continue
+				}
+				if cachedMaxOrd < 0 {
+					return true, nil
+				}
+				matched := true
+				for fIdx := 0; fIdx < fieldCount; fIdx++ {
+					need := matched && fIdx <= cachedMaxOrd
+					if need && cachedUseMask {
+						need = (cachedMask & (uint64(1) << uint(fIdx))) != 0
+					}
+					if !need {
+						if err := skipTemplateV1ValueCached(raw, &pos, resolver, cache); err != nil {
+							return false, err
+						}
+						continue
+					}
+					valStart := pos
+					if err := skipTemplateV1ValueCached(raw, &pos, resolver, cache); err != nil {
+						return false, err
+					}
+					val := raw[valStart:pos:pos]
+					for j := range cf.predicates {
+						if cachedOrds[j] != fIdx {
+							continue
+						}
+						ok, err := matchTemplateV1ElemPredicateValue(&cf.predicates[j], val, resolver, cache)
+						if err != nil {
+							return false, err
+						}
+						if !ok {
+							matched = false
+							break
+						}
+					}
+					if matched && fIdx == cachedMaxOrd {
+						return true, nil
+					}
+				}
+				if matched {
+					return true, nil
+				}
+			}
+			return false, nil
+		}
+	}
+	for i := uint64(0); i < count; i++ {
+		start := pos
+		if err := skipTemplateV1ValueCached(raw, &pos, resolver, cache); err != nil {
+			return false, err
+		}
+		ok, err := cf.matchTemplateV1Element(raw[start:pos:pos], resolver, cache)
+		if err != nil {
+			return false, err
+		}
+		if ok {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 func (cf *compiledDocumentFilter) matchTemplateV1Element(elemRaw []byte, resolver templateV1Resolver, cache *templateV1LookupCache) (bool, error) {
@@ -257,41 +527,61 @@ func (cf *compiledDocumentFilter) matchTemplateV1Element(elemRaw []byte, resolve
 	return true, nil
 }
 
-func lookupTemplateV1ObjectField(obj templateV1ObjectRef, field string, resolver templateV1Resolver, cache *templateV1LookupCache) ([]byte, bool, error) {
-	tpl, hasInvalidUTF8, err := cache.lookupWithFlags(obj.templateID, resolver)
-	if err != nil {
-		return nil, false, err
-	}
-	var ord int
-	if !hasInvalidUTF8 {
-		ord = sort.SearchStrings(tpl.fields, field)
-		if ord >= len(tpl.fields) || tpl.fields[ord] != field {
-			return nil, false, nil
+func findTemplateV1FieldOrdinal(fields []string, field string, cache *templateV1LookupCache) (int, error) {
+	if !isASCIIString(field) {
+		if !utf8.ValidString(field) {
+			return -1, nil
 		}
-	} else {
-		ord = -1
-		if utf8.ValidString(field) {
-			for i, candidate := range tpl.fields {
+		if strings.Contains(field, "\ufffd") {
+			for i, candidate := range fields {
 				if utf8.ValidString(candidate) {
 					if candidate == field {
-						ord = i
-						break
+						return i, nil
 					}
 					continue
 				}
 				norm, normErr := normalizeTemplateV1UTF8String(candidate, cache)
 				if normErr != nil {
-					return nil, false, normErr
+					return -1, normErr
 				}
-				if compareBytesToString(norm, field) == 0 {
-					ord = i
-					break
+				if string(norm) == field {
+					return i, nil
 				}
 			}
+			return -1, nil
 		}
-		if ord < 0 {
-			return nil, false, nil
+	}
+	if len(fields) <= 4 {
+		for i := 0; i < len(fields); i++ {
+			if fields[i] == field {
+				return i, nil
+			}
 		}
+		return -1, nil
+	}
+	lo, hi := 0, len(fields)
+	for lo < hi {
+		mid := int(uint(lo+hi) >> 1)
+		if fields[mid] < field {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
+	}
+	if lo < len(fields) && fields[lo] == field {
+		return lo, nil
+	}
+	return -1, nil
+}
+
+func lookupTemplateV1ObjectField(obj templateV1ObjectRef, field string, resolver templateV1Resolver, cache *templateV1LookupCache) ([]byte, bool, error) {
+	tpl, err := cache.lookup(obj.templateID, resolver)
+	if err != nil {
+		return nil, false, err
+	}
+	ord, err := findTemplateV1FieldOrdinal(tpl.fields, field, cache)
+	if err != nil || ord < 0 {
+		return nil, false, err
 	}
 	if obj.slotted {
 		table, fieldValues, err := td1sSplitSlottedBody(obj.values, obj.wide, len(tpl.fields))
@@ -336,16 +626,41 @@ func lookupTemplateV1PathSegs(root templateV1ObjectRef, segs []string, resolver 
 	if err != nil || !found {
 		return nil, found, err
 	}
-	for i := 1; i < len(segs); i++ {
+	if len(segs) == 1 {
+		return val, true, nil
+	}
+	return lookupTemplateV1SubPath(val, segs[1:], resolver, cache)
+}
+
+func lookupTemplateV1SubPath(val []byte, segs []string, resolver templateV1Resolver, cache *templateV1LookupCache) ([]byte, bool, error) {
+	for i := 0; i < len(segs); i++ {
 		if len(val) == 0 {
 			return nil, false, errors.New("collections: malformed template-v1 value")
 		}
 		switch val[0] {
-		case templateV1KindObject, templateV1KindSlottedObject:
+		case templateV1KindObject:
+			var obj templateV1ObjectRef
+			if len(val) > 1 && val[1] > 0 && val[1] < 0x80 {
+				obj = templateV1ObjectRef{templateID: uint64(val[1]), values: val[2:]}
+			} else {
+				var err error
+				obj, err = templateV1ObjectValue(val)
+				if err != nil {
+					return nil, false, err
+				}
+			}
+			var found bool
+			var err error
+			val, found, err = lookupTemplateV1ObjectField(obj, segs[i], resolver, cache)
+			if err != nil || !found {
+				return nil, found, err
+			}
+		case templateV1KindSlottedObject:
 			obj, err := templateV1ObjectValue(val)
 			if err != nil {
 				return nil, false, err
 			}
+			var found bool
 			val, found, err = lookupTemplateV1ObjectField(obj, segs[i], resolver, cache)
 			if err != nil || !found {
 				return nil, found, err
@@ -437,9 +752,31 @@ func skipTemplateV1ValueCached(raw []byte, pos *int, resolver templateV1Resolver
 		*pos = p + 8
 		return nil
 	case templateV1KindJSONNumber:
-		*pos = p
-		_, err := readTemplateV1JSONNumberBytes(raw, pos)
-		return err
+		var n uint64
+		if p < len(raw) && raw[p] < 0x80 {
+			n = uint64(raw[p])
+			p++
+		} else {
+			*pos = p
+			var err error
+			n, err = readTemplateV1Uvarint(raw, pos)
+			if err != nil {
+				return err
+			}
+			p = *pos
+		}
+		if n == 0 {
+			return errors.New("collections: empty template-v1 JSON number")
+		}
+		if n > uint64(len(raw)-p) {
+			return errors.New("collections: malformed template-v1 JSON number")
+		}
+		numBytes := raw[p : p+int(n)]
+		*pos = p + int(n)
+		if !isFastValidTemplateV1JSONInt(numBytes) && !isValidTemplateV1JSONNumber(numBytes) {
+			return fmt.Errorf("collections: invalid template-v1 JSON number %q", string(numBytes))
+		}
+		return nil
 	case templateV1KindString, templateV1KindBytes:
 		var n uint64
 		if p < len(raw) && raw[p] < 0x80 {
@@ -515,26 +852,105 @@ func skipTemplateV1ValueCached(raw []byte, pos *int, resolver templateV1Resolver
 	}
 }
 
-func compareBytesToString(b []byte, s string) int {
-	n := len(b)
-	if len(s) < n {
-		n = len(s)
+func isFastValidTemplateV1JSONInt(b []byte) bool {
+	if len(b) == 0 {
+		return false
 	}
-	for i := 0; i < n; i++ {
-		if b[i] != s[i] {
-			if b[i] < s[i] {
-				return -1
-			}
-			return 1
+	i := 0
+	if b[0] == '-' {
+		i = 1
+		if i == len(b) {
+			return false
 		}
 	}
-	if len(b) < len(s) {
+	if b[i] == '0' {
+		return i+1 == len(b)
+	}
+	if b[i] < '1' || b[i] > '9' {
+		return false
+	}
+	for i++; i < len(b); i++ {
+		if b[i] < '0' || b[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func parseTemplateV1StrictJSONInt64(b []byte) (int64, bool) {
+	if len(b) == 0 || len(b) > 20 {
+		return 0, false
+	}
+	i := 0
+	neg := false
+	if b[0] == '-' {
+		neg = true
+		i = 1
+		if i == len(b) {
+			return 0, false
+		}
+	}
+	if b[i] == '0' {
+		if i+1 == len(b) {
+			return 0, true
+		}
+		return 0, false
+	}
+	if b[i] < '1' || b[i] > '9' {
+		return 0, false
+	}
+	var acc uint64
+	const maxPos = uint64(math.MaxInt64)
+	const maxNeg = uint64(math.MaxInt64) + 1
+	limit := maxPos
+	if neg {
+		limit = maxNeg
+	}
+	for ; i < len(b); i++ {
+		c := b[i]
+		if c < '0' || c > '9' {
+			return 0, false
+		}
+		d := uint64(c - '0')
+		if acc > (limit-d)/10 {
+			return 0, false
+		}
+		acc = acc*10 + d
+	}
+	if neg {
+		if acc == maxNeg {
+			return math.MinInt64, true
+		}
+		return -int64(acc), true
+	}
+	return int64(acc), true
+}
+
+func compareBytesToString(b []byte, s string) int {
+	if string(b) == s {
+		return 0
+	}
+	if string(b) < s {
 		return -1
 	}
-	if len(b) > len(s) {
-		return 1
+	return 1
+}
+
+func compareTemplateV1Int64WithFieldValue(iv int64, target FieldValue) (int, bool) {
+	switch target.Kind {
+	case FieldValueInt64, FieldValueInt32:
+		if iv < target.Int64 {
+			return -1, true
+		}
+		if iv > target.Int64 {
+			return 1, true
+		}
+		return 0, true
+	case FieldValueString, FieldValueBool, FieldValueNull, FieldValueBytes, FieldValueObjectID, FieldValueDateTime:
+		return 0, false
+	default:
+		return compareTemplateV1FieldValue(FieldInt64(iv), target)
 	}
-	return 0
 }
 
 func compareTemplateV1FieldValue(fv FieldValue, target FieldValue) (int, bool) {
@@ -649,8 +1065,11 @@ func normalizeTemplateV1UTF8String(s string, cache *templateV1LookupCache) ([]by
 }
 
 func compareTemplateV1JSONNumberBytesWithFieldValue(numBytes []byte, target FieldValue) (int, bool) {
+	if iv, ok := parseTemplateV1StrictJSONInt64(numBytes); ok {
+		return compareTemplateV1Int64WithFieldValue(iv, target)
+	}
 	if iv, ok := parseInt64Bytes(numBytes); ok {
-		return compareTemplateV1FieldValue(FieldInt64(iv), target)
+		return compareTemplateV1Int64WithFieldValue(iv, target)
 	}
 	fv, err := parseFloat64Bytes(numBytes)
 	if err != nil {
@@ -680,12 +1099,36 @@ func compareTemplateV1ScalarWithFieldValue(raw []byte, target FieldValue, cache 
 	}
 	switch raw[0] {
 	case templateV1KindNull:
+		if target.Kind == FieldValueNull {
+			return 0, true, nil
+		}
+		if target.Kind != FieldValueRawBSON {
+			return 0, false, nil
+		}
 		cmp, ok := compareTemplateV1FieldValue(FieldNull(), target)
 		return cmp, ok, nil
 	case templateV1KindFalse:
+		if target.Kind == FieldValueBool {
+			if !target.Bool {
+				return 0, true, nil
+			}
+			return -1, true, nil
+		}
+		if target.Kind != FieldValueRawBSON {
+			return 0, false, nil
+		}
 		cmp, ok := compareTemplateV1FieldValue(FieldBool(false), target)
 		return cmp, ok, nil
 	case templateV1KindTrue:
+		if target.Kind == FieldValueBool {
+			if target.Bool {
+				return 0, true, nil
+			}
+			return 1, true, nil
+		}
+		if target.Kind != FieldValueRawBSON {
+			return 0, false, nil
+		}
 		cmp, ok := compareTemplateV1FieldValue(FieldBool(true), target)
 		return cmp, ok, nil
 	case templateV1KindString:
@@ -714,7 +1157,7 @@ func compareTemplateV1ScalarWithFieldValue(raw []byte, target FieldValue, cache 
 			return 0, false, errors.New("collections: malformed template-v1 int64")
 		}
 		iv := int64(binary.LittleEndian.Uint64(raw[1:9]))
-		cmp, ok := compareTemplateV1FieldValue(FieldInt64(iv), target)
+		cmp, ok := compareTemplateV1Int64WithFieldValue(iv, target)
 		return cmp, ok, nil
 	case templateV1KindUint64:
 		if len(raw) != 9 {
@@ -722,7 +1165,7 @@ func compareTemplateV1ScalarWithFieldValue(raw []byte, target FieldValue, cache 
 		}
 		uv := binary.LittleEndian.Uint64(raw[1:9])
 		if uv <= math.MaxInt64 {
-			cmp, ok := compareTemplateV1FieldValue(FieldInt64(int64(uv)), target)
+			cmp, ok := compareTemplateV1Int64WithFieldValue(int64(uv), target)
 			return cmp, ok, nil
 		}
 		norm, ok := normalizeScalarFieldValue(target)
@@ -761,10 +1204,37 @@ func compareTemplateV1ScalarWithFieldValue(raw []byte, target FieldValue, cache 
 		cmp, ok := compareTemplateV1FieldValue(FieldFloat64(fv), target)
 		return cmp, ok, nil
 	case templateV1KindJSONNumber:
-		pos := 1
-		numBytes, err := readTemplateV1JSONNumberBytes(raw, &pos)
-		if err != nil {
-			return 0, false, err
+		if len(raw) < 2 {
+			return 0, false, errors.New("collections: malformed template-v1 JSON number")
+		}
+		var (
+			n   uint64
+			pos int
+		)
+		if raw[1] < 0x80 {
+			n = uint64(raw[1])
+			pos = 2
+		} else {
+			pos = 1
+			var err error
+			n, err = readTemplateV1Uvarint(raw, &pos)
+			if err != nil {
+				return 0, false, err
+			}
+		}
+		if n == 0 {
+			return 0, false, errors.New("collections: empty template-v1 JSON number")
+		}
+		if n > uint64(len(raw)-pos) {
+			return 0, false, errors.New("collections: malformed template-v1 JSON number")
+		}
+		numBytes := raw[pos : pos+int(n)]
+		if iv, ok := parseTemplateV1StrictJSONInt64(numBytes); ok {
+			cmp, matched := compareTemplateV1Int64WithFieldValue(iv, target)
+			return cmp, matched, nil
+		}
+		if !isValidTemplateV1JSONNumber(numBytes) {
+			return 0, false, fmt.Errorf("collections: invalid template-v1 JSON number %q", string(numBytes))
 		}
 		cmp, ok := compareTemplateV1JSONNumberBytesWithFieldValue(numBytes, target)
 		return cmp, ok, nil
@@ -943,9 +1413,45 @@ func templateV1NumericModMatch(raw []byte, divisor, remainder int64) (bool, erro
 func (p *compiledFieldPredicate) matchTemplateV1Scalar(raw []byte, cache *templateV1LookupCache) (bool, error) {
 	switch p.op {
 	case FilterOpEq:
+		if len(raw) > 0 && raw[0] == templateV1KindString && p.value.Kind == FieldValueString {
+			strBytes, err := readTemplateV1LengthPrefixedPayload(raw)
+			if err != nil {
+				return false, err
+			}
+			if string(strBytes) == p.value.Str {
+				if isASCIIString(p.value.Str) || utf8.ValidString(p.value.Str) {
+					return true, nil
+				}
+			} else if isASCIIString(p.value.Str) || !strings.Contains(p.value.Str, "\ufffd") {
+				return false, nil
+			}
+			strBytes, err = normalizeTemplateV1UTF8Bytes(strBytes, cache)
+			if err != nil {
+				return false, err
+			}
+			return string(strBytes) == p.value.Str, nil
+		}
 		cmp, ok, err := compareTemplateV1ScalarWithFieldValue(raw, p.value, cache)
 		return err == nil && ok && cmp == 0, err
 	case FilterOpNe:
+		if len(raw) > 0 && raw[0] == templateV1KindString && p.value.Kind == FieldValueString {
+			strBytes, err := readTemplateV1LengthPrefixedPayload(raw)
+			if err != nil {
+				return false, err
+			}
+			if string(strBytes) == p.value.Str {
+				if isASCIIString(p.value.Str) || utf8.ValidString(p.value.Str) {
+					return false, nil
+				}
+			} else if isASCIIString(p.value.Str) || !strings.Contains(p.value.Str, "\ufffd") {
+				return true, nil
+			}
+			strBytes, err = normalizeTemplateV1UTF8Bytes(strBytes, cache)
+			if err != nil {
+				return false, err
+			}
+			return string(strBytes) != p.value.Str, nil
+		}
 		cmp, ok, err := compareTemplateV1ScalarWithFieldValue(raw, p.value, cache)
 		if err != nil {
 			return false, err
@@ -1028,20 +1534,10 @@ func (p *compiledFieldPredicate) matchTemplateV1Value(raw []byte, resolver templ
 		if err != nil {
 			return false, err
 		}
-		for i := uint64(0); i < count; i++ {
-			start := pos
-			if err := skipTemplateV1ValueCached(raw, &pos, resolver, cache); err != nil {
-				return false, err
-			}
-			ok, err := p.elemMatch.matchTemplateV1Element(raw[start:pos:pos], resolver, cache)
-			if err != nil {
-				return false, err
-			}
-			if ok {
-				return true, nil
-			}
+		if count == 0 {
+			return false, nil
 		}
-		return false, nil
+		return p.elemMatch.matchTemplateV1ArrayElemMatch(raw, pos, count, resolver, cache)
 	case FilterOpAll:
 		if len(p.values) == 0 {
 			return false, nil
