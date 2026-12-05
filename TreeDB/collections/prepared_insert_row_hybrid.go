@@ -226,21 +226,31 @@ func prepHybridExtractDeclaredRowsChunk(
 		if existing, ok := intern[string(b)]; ok {
 			return existing, nil
 		}
+		var cloned string
+		if len(b) <= columnDeclaredStringArenaChunkSize/2 {
+			if cap(strArena)-len(strArena) >= len(b) {
+				off := len(strArena)
+				strArena = append(strArena, b...)
+				cloned = unsafe.String(&strArena[off], len(b))
+				intern[cloned] = cloned
+				return cloned, nil
+			}
+			const chunkCharge = int64(columnDeclaredStringArenaChunkSize)
+			if usedStrBytes.Add(chunkCharge) <= strBudget {
+				strArena = make([]byte, 0, columnDeclaredStringArenaChunkSize)
+				strArena = append(strArena, b...)
+				cloned = unsafe.String(&strArena[0], len(b))
+				intern[cloned] = cloned
+				stringBackingBytes = saturatingAddNonNegativeInt64(stringBackingBytes, chunkCharge)
+				return cloned, nil
+			}
+			usedStrBytes.Add(-chunkCharge)
+		}
 		charge := int64(len(b))
 		if usedStrBytes.Add(charge) > strBudget {
 			return "", fmt.Errorf("%w: declared string backing exceeds remaining credit %d", ErrPreparedInsertResourceLimit, strBudget)
 		}
-		var cloned string
-		if len(b) <= columnDeclaredStringArenaChunkSize/2 {
-			if cap(strArena)-len(strArena) < len(b) {
-				strArena = make([]byte, 0, columnDeclaredStringArenaChunkSize)
-			}
-			off := len(strArena)
-			strArena = append(strArena, b...)
-			cloned = unsafe.String(&strArena[off], len(b))
-		} else {
-			cloned = string(b)
-		}
+		cloned = string(b)
 		intern[cloned] = cloned
 		stringBackingBytes = saturatingAddNonNegativeInt64(stringBackingBytes, charge)
 		return cloned, nil
@@ -403,8 +413,19 @@ func prepHybridExtractDeclaredRowsParallel(
 
 	rows := make([]columnDeclaredRow, n)
 	var valueSlab []columnDeclaredValue
+	var excessSlabBytes int64
 	if len(slabOut) > 0 && slabOut[0] != nil {
 		valueSlab = acquireColumnDeclaredValueSlab(n * numCols)
+		if cap(valueSlab) > n*numCols {
+			excess := preparedInsertMul(int64(cap(valueSlab)-n*numCols), int64(unsafe.Sizeof(columnDeclaredValue{})))
+			if saturatingAddNonNegativeInt64(declaredBacking, excess) > remainingCredit {
+				releaseColumnDeclaredValueSlabs([][]columnDeclaredValue{valueSlab})
+				valueSlab = make([]columnDeclaredValue, n*numCols)
+			} else {
+				excessSlabBytes = excess
+				strBudget -= excess
+			}
+		}
 		*slabOut[0] = valueSlab
 	} else {
 		valueSlab = make([]columnDeclaredValue, n*numCols)
@@ -424,7 +445,7 @@ func prepHybridExtractDeclaredRowsParallel(
 		if err != nil {
 			return nil, 0, err
 		}
-		return rows, strBytes, nil
+		return rows, saturatingAddNonNegativeInt64(strBytes, excessSlabBytes), nil
 	}
 
 	chunkSize := (n + workers - 1) / workers
@@ -457,7 +478,7 @@ func prepHybridExtractDeclaredRowsParallel(
 		}
 		totalStrBytes = saturatingAddNonNegativeInt64(totalStrBytes, strBytesPerWorker[w])
 	}
-	return rows, totalStrBytes, nil
+	return rows, saturatingAddNonNegativeInt64(totalStrBytes, excessSlabBytes), nil
 }
 
 func prepHybridExtractDeclaredRowsBSONChunk(
