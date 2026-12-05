@@ -86,6 +86,7 @@ func (s *Server) dropDatabaseResponse(_ context.Context, command wire.Document) 
 		}
 		s.evictCollectionRuntimeState(meta.Name)
 	}
+	s.Collections.EmitDropDatabaseChangeEvent(db)
 	return marshalDocument(bson.D{
 		{Key: "dropped", Value: db},
 		{Key: "ok", Value: 1.0},

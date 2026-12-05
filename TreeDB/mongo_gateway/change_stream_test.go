@@ -2039,3 +2039,72 @@ func TestMongoChangeStream_GetMoreDefaultAwaitWhenMaxTimeMSOmitted(t *testing.T)
 		t.Fatalf("expected getMore to await delayed insert, returned too fast in %v", elapsed)
 	}
 }
+
+func TestMongoChangeStream_DropDatabaseInvalidatesDBWideStream(t *testing.T) {
+	server := newMongoCompatibilityMatrixServer(t)
+
+	serveCommand(t, server, 951, bson.D{
+		{Key: "insert", Value: "items"},
+		{Key: "documents", Value: bson.A{
+			bson.D{{Key: "_id", Value: "i1"}},
+		}},
+		{Key: "$db", Value: "dropdb_test"},
+	})
+
+	// Open database-wide change stream (aggregate: 1).
+	openResp := serveCommand(t, server, 952, bson.D{
+		{Key: "aggregate", Value: int32(1)},
+		{Key: "pipeline", Value: bson.A{
+			bson.D{{Key: "$changeStream", Value: bson.D{}}},
+		}},
+		{Key: "cursor", Value: bson.D{}},
+		{Key: "$db", Value: "dropdb_test"},
+	})
+	cursorID, _, _, _ := extractCursorFromResp(t, openResp, "firstBatch")
+	if cursorID == 0 {
+		t.Fatalf("expected non-zero DB-wide change stream cursor id")
+	}
+
+	// Drop the database.
+	serveCommand(t, server, 953, bson.D{
+		{Key: "dropDatabase", Value: int32(1)},
+		{Key: "$db", Value: "dropdb_test"},
+	})
+
+	// Recreate the database & insert a new document; the invalidated DB-wide stream must NOT see it.
+	serveCommand(t, server, 954, bson.D{
+		{Key: "insert", Value: "items"},
+		{Key: "documents", Value: bson.A{
+			bson.D{{Key: "_id", Value: "after-recreate"}},
+		}},
+		{Key: "$db", Value: "dropdb_test"},
+	})
+
+	gm := serveCommand(t, server, 952, bson.D{
+		{Key: "getMore", Value: cursorID},
+		{Key: "collection", Value: "$cmd.aggregate"},
+		{Key: "maxTimeMS", Value: int32(0)},
+		{Key: "$db", Value: "dropdb_test"},
+	})
+	nextID, _, batch, _ := extractCursorFromResp(t, gm, "nextBatch")
+	if nextID != 0 {
+		t.Fatalf("expected DB-wide cursor to terminate with id=0 after dropDatabase, got id=%d", nextID)
+	}
+	ops := make([]string, 0, len(batch))
+	for _, ev := range batch {
+		op, _ := ev.Lookup("operationType").StringValueOK()
+		ops = append(ops, op)
+	}
+	if len(ops) < 3 || ops[len(ops)-2] != "dropDatabase" || ops[len(ops)-1] != "invalidate" {
+		t.Fatalf("expected batch ending with [dropDatabase, invalidate], got %v", ops)
+	}
+	// Verify dropDatabase event has ns.db == "dropdb_test" and no ns.coll.
+	ddbEv := batch[len(batch)-2]
+	dbVal, ok := ddbEv.Lookup("ns", "db").StringValueOK()
+	if !ok || dbVal != "dropdb_test" {
+		t.Fatalf("expected dropDatabase ns.db=dropdb_test, got %q (ok=%v)", dbVal, ok)
+	}
+	if collVal := ddbEv.Lookup("ns", "coll"); collVal.Type != bson.Type(0) {
+		t.Fatalf("expected dropDatabase event to omit ns.coll, got %v", collVal)
+	}
+}

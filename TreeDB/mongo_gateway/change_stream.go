@@ -369,8 +369,12 @@ func buildChangeEventUpdateDescription(mgr *collections.CollectionManager, ev co
 	if len(updatedPayload) == 0 {
 		updatedPayload = ev.FullDocument
 	}
-	priorRaw, priorOK := encodeChangeEventDocumentBytes(mgr, ev.Collection, ev.DocumentFormat, ev.PriorDocument)
-	updatedRaw, updatedOK := encodeChangeEventDocumentBytes(mgr, ev.Collection, ev.DocumentFormat, updatedPayload)
+	snapFormat := ev.SnapshotDocumentFormat
+	if snapFormat == "" {
+		snapFormat = ev.DocumentFormat
+	}
+	priorRaw, priorOK := encodeChangeEventDocumentBytes(mgr, ev.Collection, snapFormat, ev.PriorDocument)
+	updatedRaw, updatedOK := encodeChangeEventDocumentBytes(mgr, ev.Collection, snapFormat, updatedPayload)
 	if priorOK && updatedOK {
 		var removed []string
 		diffChangeEventDocuments("", priorRaw, updatedRaw, &updatedFields, &removed)
@@ -399,16 +403,17 @@ func formatChangeEventDocument(mgr *collections.CollectionManager, ev collection
 	if !ev.ClusterTime.IsZero() && ev.ClusterTime.Unix() > 0 {
 		tsSec = uint32(ev.ClusterTime.Unix())
 	}
+	nsDoc := bson.D{{Key: "db", Value: nsDB}}
+	if ev.OperationType != collections.ChangeOpDropDatabase {
+		nsDoc = append(nsDoc, bson.E{Key: "coll", Value: nsColl})
+	}
 	doc := bson.D{
 		{Key: "_id", Value: bson.D{{Key: "_data", Value: ev.Token.EncodeHex()}}},
 		{Key: "operationType", Value: string(ev.OperationType)},
 		{Key: "clusterTime", Value: bson.Timestamp{T: tsSec, I: ev.Token.OpIndex + 1}},
-		{Key: "ns", Value: bson.D{
-			{Key: "db", Value: nsDB},
-			{Key: "coll", Value: nsColl},
-		}},
+		{Key: "ns", Value: nsDoc},
 	}
-	if ev.OperationType != collections.ChangeOpDrop && len(ev.DocumentID) > 0 {
+	if ev.OperationType != collections.ChangeOpDrop && ev.OperationType != collections.ChangeOpDropDatabase && len(ev.DocumentID) > 0 {
 		doc = append(doc, bson.E{
 			Key:   "documentKey",
 			Value: bson.D{{Key: "_id", Value: decodeChangeEventDocumentKey(ev.DocumentID)}},
@@ -653,7 +658,7 @@ func (c *mongoChangeStreamCursor) drainImmediateIntoLocked(batch []wire.Document
 			}
 			return nil, c.lastToken, err
 		}
-		isInvalidate := !c.dbWide && ev.OperationType == collections.ChangeOpInvalidate
+		isInvalidate := ev.OperationType == collections.ChangeOpInvalidate
 		if !keep {
 			c.lastToken = ev.Token
 			if isInvalidate {
@@ -708,6 +713,23 @@ func (s *Server) lookupChangeStreamCursor(cursorID int64, ns string, owner int64
 	return cursor.changeStream, true
 }
 
+func (s *Server) touchChangeStreamCursor(cursorID int64) {
+	s.cursorMu.Lock()
+	if cur := s.cursors[cursorID]; cur != nil {
+		cur.lastUsed = time.Now()
+	}
+	s.cursorMu.Unlock()
+}
+
+func (s *Server) changeStreamCommandErrorAndCleanup(cursorID int64, err error) (wire.Document, bool, error) {
+	if errors.Is(err, collections.ErrChangeStreamHistoryLost) || errors.Is(err, collections.ErrChangeStreamClosed) {
+		s.cursorMu.Lock()
+		s.deleteCursorLocked(cursorID)
+		s.cursorMu.Unlock()
+	}
+	return changeStreamCommandError(cursorID, err)
+}
+
 func changeStreamCommandError(cursorID int64, err error) (wire.Document, bool, error) {
 	if errors.Is(err, collections.ErrChangeStreamHistoryLost) {
 		doc, err2 := commandError(commandCodeChangeStreamHistoryLost, "ChangeStreamHistoryLost", err.Error())
@@ -732,6 +754,7 @@ func (s *Server) changeStreamGetMoreResponse(ctx context.Context, cursorID int64
 	if !ok {
 		return nil, false, nil
 	}
+	defer s.touchChangeStreamCursor(cursorID)
 	if csCursor.dbWide && !s.authorizedResource(owner, csCursor.dbName, "", authorizationRead) {
 		s.authorizationDenied.Add(1)
 		doc, err := commandError(13, "Unauthorized", "not authorized for command getMore")
@@ -759,7 +782,7 @@ func (s *Server) changeStreamGetMoreResponse(ctx context.Context, cursorID int64
 	maxBatchBytes := s.maxChangeStreamBatchBytes()
 	batch, postToken, err := csCursor.drainImmediateIntoLocked(nil, 0, limit, maxBatchBytes)
 	if err != nil {
-		return changeStreamCommandError(cursorID, err)
+		return s.changeStreamCommandErrorAndCleanup(cursorID, err)
 	}
 
 	var awaitDuration time.Duration
@@ -776,6 +799,9 @@ func (s *Server) changeStreamGetMoreResponse(ctx context.Context, cursorID int64
 		defer cancel()
 
 		for len(batch) == 0 && !csCursor.invalidated {
+			if waitCtx.Err() != nil {
+				break
+			}
 			ev, nextErr := csCursor.stream.Next(waitCtx)
 			if nextErr != nil {
 				if errors.Is(nextErr, context.DeadlineExceeded) {
@@ -788,7 +814,7 @@ func (s *Server) changeStreamGetMoreResponse(ctx context.Context, cursorID int64
 					}
 					break
 				}
-				return changeStreamCommandError(cursorID, nextErr)
+				return s.changeStreamCommandErrorAndCleanup(cursorID, nextErr)
 			}
 			doc, fmtErr := formatChangeEventDocument(s.Collections, ev)
 			if fmtErr != nil {
@@ -800,7 +826,7 @@ func (s *Server) changeStreamGetMoreResponse(ctx context.Context, cursorID int64
 				errDoc, err2 := commandError(commandCodeBadValue, "BadValue", stErr.Error())
 				return errDoc, true, err2
 			}
-			isInvalidate := !csCursor.dbWide && ev.OperationType == collections.ChangeOpInvalidate
+			isInvalidate := ev.OperationType == collections.ChangeOpInvalidate
 			if !keep {
 				csCursor.lastToken = ev.Token
 				postToken = ev.Token

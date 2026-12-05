@@ -20,12 +20,13 @@ import (
 type ChangeOperationType string
 
 const (
-	ChangeOpInsert     ChangeOperationType = "insert"
-	ChangeOpUpdate     ChangeOperationType = "update"
-	ChangeOpReplace    ChangeOperationType = "replace"
-	ChangeOpDelete     ChangeOperationType = "delete"
-	ChangeOpDrop       ChangeOperationType = "drop"
-	ChangeOpInvalidate ChangeOperationType = "invalidate"
+	ChangeOpInsert       ChangeOperationType = "insert"
+	ChangeOpUpdate       ChangeOperationType = "update"
+	ChangeOpReplace      ChangeOperationType = "replace"
+	ChangeOpDelete       ChangeOperationType = "delete"
+	ChangeOpDrop         ChangeOperationType = "drop"
+	ChangeOpDropDatabase ChangeOperationType = "dropDatabase"
+	ChangeOpInvalidate   ChangeOperationType = "invalidate"
 )
 
 const (
@@ -128,17 +129,18 @@ func ParseChangeResumeTokenHex(s string) (ChangeResumeToken, error) {
 
 // ChangeEvent represents one committed mutation on a collection.
 type ChangeEvent struct {
-	Token            ChangeResumeToken   `json:"token"`
-	OperationType    ChangeOperationType `json:"operationType"`
-	Collection       string              `json:"collection"`
-	DocumentID       []byte              `json:"documentId,omitempty"`
-	FullDocument     []byte              `json:"fullDocument,omitempty"`
-	PriorDocument    []byte              `json:"priorDocument,omitempty"`
-	UpdatedDocument  []byte              `json:"-"`
-	FullDocumentNull bool                `json:"-"`
-	DocumentFormat   DocumentFormat      `json:"documentFormat,omitempty"`
-	ClusterTime      time.Time           `json:"clusterTime"`
-	CommittedLSN     uint64              `json:"committedLsn"`
+	Token                  ChangeResumeToken   `json:"token"`
+	OperationType          ChangeOperationType `json:"operationType"`
+	Collection             string              `json:"collection"`
+	DocumentID             []byte              `json:"documentId,omitempty"`
+	FullDocument           []byte              `json:"fullDocument,omitempty"`
+	PriorDocument          []byte              `json:"priorDocument,omitempty"`
+	UpdatedDocument        []byte              `json:"-"`
+	FullDocumentNull       bool                `json:"-"`
+	SnapshotDocumentFormat DocumentFormat      `json:"-"`
+	DocumentFormat         DocumentFormat      `json:"documentFormat,omitempty"`
+	ClusterTime            time.Time           `json:"clusterTime"`
+	CommittedLSN           uint64              `json:"committedLsn"`
 }
 
 // WatchOptions configures a CollectionManager.Watch stream.
@@ -659,8 +661,14 @@ func (m *CollectionManager) Watch(ctx context.Context, opts WatchOptions) (*Chan
 }
 
 func matchesWatchEvent(exact, prefix string, ev ChangeEvent) bool {
+	if ev.OperationType == ChangeOpDropDatabase {
+		return prefix != "" && ev.Collection == prefix
+	}
 	if ev.OperationType == ChangeOpInvalidate {
-		return exact != "" && ev.Collection == exact
+		if exact != "" && ev.Collection == exact {
+			return true
+		}
+		return prefix != "" && ev.Collection == prefix
 	}
 	return matchesWatchScope(exact, prefix, ev.Collection)
 }
@@ -788,6 +796,9 @@ func (cs *ChangeStream) maybePopulateUpdateLookup(ev ChangeEvent) ChangeEvent {
 		if doc, err := col.Get(ev.DocumentID); err == nil && len(doc) > 0 {
 			ev.FullDocument = doc
 			ev.FullDocumentNull = false
+			if ev.SnapshotDocumentFormat == "" {
+				ev.SnapshotDocumentFormat = ev.DocumentFormat
+			}
 			ev.DocumentFormat = col.currentDocumentFormat()
 			return ev
 		}
@@ -1296,6 +1307,8 @@ func (m *CollectionManager) closeChangeStreams() {
 		return
 	}
 
+	m.changeStreamCommitMu.Lock()
+	defer m.changeStreamCommitMu.Unlock()
 	hub.mu.Lock()
 	hub.closed = true
 	m.changeStreamActive.Store(false)
@@ -1691,4 +1704,32 @@ func (c *Collection) buildReplaceTypedSourceChangeEvents(g *nativeJSONTxnBinding
 		})
 	}
 	return drafts
+}
+
+// EmitDropDatabaseChangeEvent atomically emits a dropDatabase event followed by
+// a database-scoped invalidate event so database-wide change streams terminate
+// with a resumable invalidation boundary.
+func (m *CollectionManager) EmitDropDatabaseChangeEvent(dbName string) {
+	if m == nil || dbName == "" {
+		return
+	}
+	prefix := dbName
+	if !strings.HasSuffix(prefix, ".") {
+		prefix += "."
+	}
+	csCaptured, csExclusive := m.enterChangeStreamCommit()
+	if csCaptured {
+		drafts := []changeEventDraft{
+			{
+				op:         ChangeOpDropDatabase,
+				collection: prefix,
+			},
+			{
+				op:         ChangeOpInvalidate,
+				collection: prefix,
+			},
+		}
+		m.emitChangeEvents(drafts)
+	}
+	m.exitChangeStreamCommit(csExclusive)
 }

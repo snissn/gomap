@@ -21845,7 +21845,7 @@ func (c *Collection) buildUpdateBatchPlan(items []updateBatchItem, mode updateBa
 		plan := newUpdateBatchPlan()
 		stats = updateCollectionUpdateStatsCounts(stats, results, len(rootNames))
 		*plan = updateBatchPlan{
-			items:                       items,
+			items:                       slices.Clone(items),
 			changeStreamPriorDocs:       changeStreamPriorDocs,
 			changeStreamUpdatedDocs:     changeStreamUpdatedDocs,
 			results:                     results,
@@ -22083,7 +22083,7 @@ func (c *Collection) buildUpdateBatchPlan(items []updateBatchItem, mode updateBa
 	plan := newUpdateBatchPlan()
 	stats = updateCollectionUpdateStatsCounts(stats, results, len(deltaTables))
 	*plan = updateBatchPlan{
-		items:                       items,
+		items:                       slices.Clone(items),
 		changeStreamPriorDocs:       changeStreamPriorDocs,
 		changeStreamUpdatedDocs:     changeStreamUpdatedDocs,
 		results:                     results,
