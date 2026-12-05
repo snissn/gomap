@@ -295,16 +295,10 @@ by zero padding and an aligned little-endian `int64` stream. Row-touching
 dictionary and int64 reducers use sidecar-specific payload-view helpers instead
 of per-row manifest big-endian decoding.
 
-The low-level comparison harness exposes this as
-`q3_group_hour_count`:
-
-```sh
-TREEDB_JSONBENCH_COMPARE_ROWS=1000000 \
-  go test ./experiments/colgranule \
-    -run '^$' \
-    -bench '^BenchmarkJSONBenchColumnStoreCompare/rows_1000000/treedb_column_store_prepared/q3_group_hour_count$' \
-    -benchmem -benchtime=5x -count=1
-```
+To profile this production physical reducer directly, run the `unified-bench`
+`column_store` suite or `scripts/treedb_column_store_slope_profile.sh` (the
+historical `experiments/colgranule` prototype comparison harness has been
+retired).
 
 ### Selecting #1808 matrix shapes and distributions
 

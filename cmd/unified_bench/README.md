@@ -784,10 +784,8 @@ RUN_DIR=/tmp/treedb_column_store_slope_$(date +%Y%m%d_%H%M%S) \
 The harness builds `unified-bench`, runs routed production `column_store` cases
 into per-keycount/per-path profile directories, captures direct production
 package benchmarks for the TCPA asset scanner / collection scanner / query
-adapter, captures the older `experiments/colgranule` encoded-kernel baselines,
-and writes `summary.tsv` plus `summary.md`. Use the generated HTML reports for
-review and keep ClickHouse-equivalent JSONBench context tied to
-`experiments/colgranule/JSONBENCH_COMPARISON_REPORT.md`.
+adapter, and writes `summary.tsv` plus `summary.md`. Use the generated HTML
+reports for review.
 
 ## Notes
 
