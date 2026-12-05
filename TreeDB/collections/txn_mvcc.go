@@ -59,9 +59,11 @@ const (
 )
 
 type txnStagedWrite struct {
-	op       txnStagedOp
-	docID    []byte
-	document []byte // owned non-nil copy for txnOpPut; nil for txnOpDelete
+	op            txnStagedOp
+	changeOp      ChangeOperationType
+	docID         []byte
+	document      []byte // owned non-nil copy for txnOpPut; nil for txnOpDelete
+	priorDocument []byte
 }
 
 func cloneTxnDocumentBytes(doc []byte) []byte {
@@ -372,6 +374,7 @@ func (tx *Transaction) Insert(collectionName string, id, document []byte) ([]byt
 	ownedDoc := cloneTxnDocumentBytes(document)
 	tx.stageWriteLocked(st, txnStagedWrite{
 		op:       txnOpPut,
+		changeOp: ChangeOpInsert,
 		docID:    ownedID,
 		document: ownedDoc,
 	})
@@ -408,6 +411,7 @@ func (tx *Transaction) Replace(collectionName string, id, document []byte) (bool
 	}
 	tx.stageWriteLocked(st, txnStagedWrite{
 		op:       txnOpPut,
+		changeOp: ChangeOpReplace,
 		docID:    append([]byte(nil), id...),
 		document: cloneTxnDocumentBytes(document),
 	})
@@ -462,6 +466,7 @@ func (tx *Transaction) Update(collectionName string, id []byte, update func(curr
 			return false, false, nil
 		}
 	}
+	priorDoc := cloneTxnDocumentBytes(current)
 	replacement, changed, err := update(current)
 	if err != nil {
 		return true, false, err
@@ -473,9 +478,11 @@ func (tx *Transaction) Update(collectionName string, id []byte, update func(curr
 		return true, false, err
 	}
 	tx.stageWriteLocked(st, txnStagedWrite{
-		op:       txnOpPut,
-		docID:    ownedID,
-		document: cloneTxnDocumentBytes(replacement),
+		op:            txnOpPut,
+		changeOp:      ChangeOpUpdate,
+		docID:         ownedID,
+		document:      cloneTxnDocumentBytes(replacement),
+		priorDocument: priorDoc,
 	})
 	return true, true, nil
 }
@@ -929,7 +936,16 @@ func (tx *Transaction) stageWriteLocked(st *txnCollectionState, w txnStagedWrite
 	if st.writes == nil {
 		st.writes = make(map[string]txnStagedWrite, 4)
 	}
-	st.writes[string(w.docID)] = w
+	key := string(w.docID)
+	if prev, ok := st.writes[key]; ok && w.op == txnOpPut && w.changeOp == ChangeOpUpdate {
+		if len(prev.priorDocument) > 0 {
+			w.priorDocument = prev.priorDocument
+		} else if prev.op == txnOpPut && prev.changeOp == ChangeOpReplace {
+			w.changeOp = ChangeOpReplace
+			w.priorDocument = nil
+		}
+	}
+	st.writes[key] = w
 	st.hasWrites = true
 }
 
@@ -1964,14 +1980,21 @@ func (tx *Transaction) emitChangeStreamEventsLocked() {
 			switch w.op {
 			case txnOpPut:
 				op := ChangeOpInsert
+				var priorDoc []byte
 				if existed {
-					op = ChangeOpReplace
+					if w.changeOp == ChangeOpUpdate {
+						op = ChangeOpUpdate
+						priorDoc = w.priorDocument
+					} else {
+						op = ChangeOpReplace
+					}
 				}
 				drafts = append(drafts, changeEventDraft{
 					op:             op,
 					collection:     colName,
 					docID:          w.docID,
 					fullDocument:   w.document,
+					priorDocument:  priorDoc,
 					documentFormat: format,
 				})
 			case txnOpDelete:

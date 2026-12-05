@@ -2108,3 +2108,111 @@ func TestMongoChangeStream_DropDatabaseInvalidatesDBWideStream(t *testing.T) {
 		t.Fatalf("expected dropDatabase event to omit ns.coll, got %v", collVal)
 	}
 }
+
+func TestMongoChangeStream_TransactionUpdateEmitsUpdateWithDescription(t *testing.T) {
+	server := newMongoCompatibilityMatrixServer(t)
+
+	serveCommand(t, server, 960, bson.D{
+		{Key: "insert", Value: "txn_orders"},
+		{Key: "documents", Value: bson.A{
+			bson.D{{Key: "_id", Value: "u1"}, {Key: "status", Value: "pending"}, {Key: "note", Value: "old"}},
+			bson.D{{Key: "_id", Value: "r1"}, {Key: "status", Value: "pending"}},
+		}},
+		{Key: "$db", Value: "app"},
+	})
+
+	openResp := serveCommand(t, server, 961, bson.D{
+		{Key: "aggregate", Value: "txn_orders"},
+		{Key: "pipeline", Value: bson.A{
+			bson.D{{Key: "$changeStream", Value: bson.D{}}},
+		}},
+		{Key: "cursor", Value: bson.D{}},
+		{Key: "$db", Value: "app"},
+	})
+	cursorID, _, _, _ := extractCursorFromResp(t, openResp, "firstBatch")
+
+	lsid := bson.D{{Key: "id", Value: bson.Binary{Subtype: 4, Data: []byte("0123456789abcdef")}}}
+	// Start transaction with an operator $set/$unset update on u1.
+	serveCommand(t, server, 962, bson.D{
+		{Key: "update", Value: "txn_orders"},
+		{Key: "updates", Value: bson.A{
+			bson.D{
+				{Key: "q", Value: bson.D{{Key: "_id", Value: "u1"}}},
+				{Key: "u", Value: bson.D{
+					{Key: "$set", Value: bson.D{{Key: "status", Value: "shipped"}}},
+					{Key: "$unset", Value: bson.D{{Key: "note", Value: ""}}},
+				}},
+			},
+		}},
+		{Key: "lsid", Value: lsid},
+		{Key: "txnNumber", Value: int64(1)},
+		{Key: "startTransaction", Value: true},
+		{Key: "autocommit", Value: false},
+		{Key: "$db", Value: "app"},
+	})
+	// Also stage a full-document replace on r1 in the same transaction.
+	serveCommand(t, server, 962, bson.D{
+		{Key: "update", Value: "txn_orders"},
+		{Key: "updates", Value: bson.A{
+			bson.D{
+				{Key: "q", Value: bson.D{{Key: "_id", Value: "r1"}}},
+				{Key: "u", Value: bson.D{{Key: "_id", Value: "r1"}, {Key: "status", Value: "replaced"}}},
+			},
+		}},
+		{Key: "lsid", Value: lsid},
+		{Key: "txnNumber", Value: int64(1)},
+		{Key: "autocommit", Value: false},
+		{Key: "$db", Value: "app"},
+	})
+	serveCommand(t, server, 962, bson.D{
+		{Key: "commitTransaction", Value: int32(1)},
+		{Key: "lsid", Value: lsid},
+		{Key: "txnNumber", Value: int64(1)},
+		{Key: "autocommit", Value: false},
+		{Key: "$db", Value: "admin"},
+	})
+
+	gm := serveCommand(t, server, 961, bson.D{
+		{Key: "getMore", Value: cursorID},
+		{Key: "collection", Value: "txn_orders"},
+		{Key: "maxTimeMS", Value: int32(0)},
+		{Key: "$db", Value: "app"},
+	})
+	_, _, batch, _ := extractCursorFromResp(t, gm, "nextBatch")
+	if len(batch) != 2 {
+		t.Fatalf("expected 2 transactional events (replace r1 + update u1), got %d", len(batch))
+	}
+	var sawUpdate, sawReplace bool
+	for _, ev := range batch {
+		op, _ := ev.Lookup("operationType").StringValueOK()
+		id, _ := ev.Lookup("documentKey", "_id").StringValueOK()
+		switch id {
+		case "u1":
+			if op != "update" {
+				t.Fatalf("u1 operationType=%q, want update", op)
+			}
+			updDesc := ev.Lookup("updateDescription").Document()
+			stVal := updDesc.Lookup("updatedFields", "status")
+			if stVal.Type != bson.TypeString || stVal.StringValue() != "shipped" {
+				t.Fatalf("u1 updatedFields.status=%v, want shipped", stVal)
+			}
+			remArr, ok := updDesc.Lookup("removedFields").ArrayOK()
+			if !ok {
+				t.Fatalf("u1 missing removedFields")
+			}
+			vals, _ := remArr.Values()
+			if len(vals) != 1 || vals[0].StringValue() != "note" {
+				t.Fatalf("u1 removedFields=%v, want [note]", vals)
+			}
+			sawUpdate = true
+		case "r1":
+			if op != "replace" {
+				t.Fatalf("r1 operationType=%q, want replace", op)
+			}
+			sawReplace = true
+		}
+	}
+	if !sawUpdate || !sawReplace {
+		t.Fatalf("expected both update and replace events, sawUpdate=%v sawReplace=%v", sawUpdate, sawReplace)
+	}
+}
