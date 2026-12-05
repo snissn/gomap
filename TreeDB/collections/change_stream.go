@@ -160,26 +160,39 @@ type WatchOptions struct {
 }
 
 type changeStreamPersistedMeta struct {
-	HistoryPersist bool              `json:"historyPersist,omitempty"`
-	LastLSN        uint64            `json:"lastLsn"`
-	LastToken      ChangeResumeToken `json:"lastToken"`
-	TrimmedThrough ChangeResumeToken `json:"trimmedThrough"`
-	MaxEvents      int               `json:"maxEvents"`
+	HistoryPersist    bool              `json:"historyPersist,omitempty"`
+	LastLSN           uint64            `json:"lastLsn"`
+	LastCommandWALLSN uint64            `json:"lastCommandWalLsn,omitempty"`
+	LastToken         ChangeResumeToken `json:"lastToken"`
+	TrimmedThrough    ChangeResumeToken `json:"trimmedThrough"`
+	MaxEvents         int               `json:"maxEvents"`
 }
 
 type changeStreamHub struct {
-	mu             sync.Mutex
-	loaded         bool
-	historyPersist bool
-	maxHistory     int
-	lastLSN        uint64
-	lastToken      ChangeResumeToken
-	trimmedThrough ChangeResumeToken
-	history        []ChangeEvent
-	persistedUpTo  ChangeResumeToken
-	persistDirty   bool
-	watchers       map[*ChangeStream]struct{}
-	closed         bool
+	mu                sync.Mutex
+	loaded            bool
+	historyPersist    bool
+	maxHistory        int
+	lastLSN           uint64
+	lastCommandWALLSN uint64
+	lastToken         ChangeResumeToken
+	trimmedThrough    ChangeResumeToken
+	history           []ChangeEvent
+	persistedUpTo     ChangeResumeToken
+	persistDirty      bool
+	watchers          map[*ChangeStream]struct{}
+	closed            bool
+}
+
+func currentCommandWALLSN(db *backenddb.DB) uint64 {
+	if db == nil || !db.CommandWALEnabled() {
+		return 0
+	}
+	next := db.CommandWALNextLSN()
+	if next <= 1 {
+		return 0
+	}
+	return next - 1
 }
 
 // ChangeStream delivers committed ChangeEvents matching its WatchOptions.
@@ -303,6 +316,7 @@ func (h *changeStreamHub) loadPersistedLocked(m *CollectionManager) error {
 
 	historyPersist := h.historyPersist
 	lastLSN := h.lastLSN
+	lastCommandWALLSN := h.lastCommandWALLSN
 	lastToken := h.lastToken
 	trimmedThrough := h.trimmedThrough
 	maxHistory := h.maxHistory
@@ -312,16 +326,23 @@ func (h *changeStreamHub) loadPersistedLocked(m *CollectionManager) error {
 	if err != nil && !errors.Is(err, tree.ErrKeyNotFound) {
 		return err
 	}
+	hasMeta := false
+	metaCommandWALLSN := uint64(0)
 	if len(rawMeta) > 0 {
+		hasMeta = true
 		var meta changeStreamPersistedMeta
 		if err := json.Unmarshal(rawMeta, &meta); err != nil {
 			return fmt.Errorf("collections: corrupt change stream metadata %q: %w", systemChangeStreamMetaKey, err)
 		}
+		metaCommandWALLSN = meta.LastCommandWALLSN
 		if meta.HistoryPersist {
 			historyPersist = true
 		}
 		if meta.LastLSN > lastLSN {
 			lastLSN = meta.LastLSN
+		}
+		if meta.LastCommandWALLSN > lastCommandWALLSN {
+			lastCommandWALLSN = meta.LastCommandWALLSN
 		}
 		if meta.LastToken.Compare(lastToken) > 0 {
 			lastToken = meta.LastToken
@@ -376,11 +397,41 @@ func (h *changeStreamHub) loadPersistedLocked(m *CollectionManager) error {
 		}
 	}
 
+	currentWALLSN := currentCommandWALLSN(db)
+	walRecoveredGap := hasMeta && db.CommandWALEnabled() && currentWALLSN > 0 && currentWALLSN > metaCommandWALLSN
+	if walRecoveredGap {
+		if currentWALLSN > lastLSN {
+			lastLSN = currentWALLSN
+		}
+		if currentWALLSN > lastToken.LSN {
+			lastToken = ChangeResumeToken{LSN: currentWALLSN}
+		}
+		if !lastToken.IsZero() && lastToken.Compare(trimmedThrough) > 0 {
+			trimmedThrough = lastToken
+		}
+		lastCommandWALLSN = currentWALLSN
+	}
+
 	h.historyPersist = historyPersist
 	h.lastLSN = lastLSN
+	h.lastCommandWALLSN = lastCommandWALLSN
 	h.lastToken = lastToken
 	h.trimmedThrough = trimmedThrough
 	h.maxHistory = maxHistory
+	if walRecoveredGap {
+		staleEvents := loaded
+		h.history = nil
+		h.persistedUpTo = ChangeResumeToken{}
+		h.loaded = true
+		if err := h.persistDeltaLocked(m, nil, staleEvents); err != nil {
+			if !errors.Is(err, backenddb.ErrReadOnly) {
+				h.persistDirty = true
+			}
+		} else {
+			h.persistDirty = false
+		}
+		return nil
+	}
 	if len(loaded) > 0 {
 		h.history = loaded
 		h.persistedUpTo = loaded[len(loaded)-1].Token
@@ -1004,12 +1055,17 @@ func (h *changeStreamHub) persistDeltaLocked(m *CollectionManager, added, evicte
 			Value: raw,
 		})
 	}
+	lastCommandWALLSN := h.lastCommandWALLSN
+	if walLSN := currentCommandWALLSN(db); walLSN > lastCommandWALLSN {
+		lastCommandWALLSN = walLSN
+	}
 	meta := changeStreamPersistedMeta{
-		HistoryPersist: h.historyPersist,
-		LastLSN:        h.lastLSN,
-		LastToken:      h.lastToken,
-		TrimmedThrough: h.trimmedThrough,
-		MaxEvents:      h.maxHistory,
+		HistoryPersist:    h.historyPersist,
+		LastLSN:           h.lastLSN,
+		LastCommandWALLSN: lastCommandWALLSN,
+		LastToken:         h.lastToken,
+		TrimmedThrough:    h.trimmedThrough,
+		MaxEvents:         h.maxHistory,
 	}
 	rawMeta, err := json.Marshal(meta)
 	if err != nil {
@@ -1025,6 +1081,7 @@ func (h *changeStreamHub) persistDeltaLocked(m *CollectionManager, added, evicte
 	if err := db.ApplySystemOps(ops, db.CommandWALEnabled()); err != nil {
 		return err
 	}
+	h.lastCommandWALLSN = lastCommandWALLSN
 	if len(added) > 0 && added[len(added)-1].Token.Compare(h.persistedUpTo) > 0 {
 		h.persistedUpTo = added[len(added)-1].Token
 	}
@@ -1050,7 +1107,7 @@ func (m *CollectionManager) closeChangeStreams() {
 		// fails closed instead of silently skipping mutations committed before
 		// the next Watch.
 		hub.disableCaptureLocked(m)
-	} else if (len(hub.history) > 0 && hub.lastToken.Compare(hub.persistedUpTo) > 0) || hub.persistDirty {
+	} else if (len(hub.history) > 0 && hub.lastToken.Compare(hub.persistedUpTo) > 0) || hub.persistDirty || currentCommandWALLSN(m.backendDBForChangeStream()) > hub.lastCommandWALLSN {
 		var pending []ChangeEvent
 		for i := range hub.history {
 			if hub.history[i].Token.Compare(hub.persistedUpTo) > 0 {
@@ -1221,4 +1278,105 @@ func (c *Collection) emitUpdateBatchOwnedChangeEvents(items []updateBatchItem, r
 	if len(drafts) > 0 {
 		c.manager.emitChangeEvents(drafts)
 	}
+}
+
+func (c *Collection) emitReplaceTypedBatchChangeEvents(ids, retained [][]byte, results []UpdateBatchResult) {
+	if c == nil || !c.manager.changeStreamEnabled() || len(ids) == 0 || len(results) != len(ids) {
+		return
+	}
+	format := c.currentDocumentFormat()
+	var drafts []changeEventDraft
+	for i, res := range results {
+		if !res.Modified {
+			continue
+		}
+		var doc []byte
+		if i < len(retained) {
+			doc = retained[i]
+		}
+		drafts = append(drafts, changeEventDraft{
+			op:             ChangeOpReplace,
+			collection:     c.name,
+			docID:          ids[i],
+			fullDocument:   doc,
+			documentFormat: format,
+		})
+	}
+	if len(drafts) > 0 {
+		c.manager.emitChangeEvents(drafts)
+	}
+}
+
+func (c *Collection) buildReplaceTypedSourceChangeEvents(g *nativeJSONTxnBinding, deleted, ids, retained [][]byte, results []UpdateBatchResult, upsert bool) []changeEventDraft {
+	if c == nil || (len(deleted) == 0 && len(ids) == 0) {
+		return nil
+	}
+	format := c.currentDocumentFormat()
+	drafts := make([]changeEventDraft, 0, len(deleted)+len(ids))
+	if !upsert {
+		var replacedIDs map[string]struct{}
+		if len(deleted) > 0 && len(ids) > 0 {
+			replacedIDs = make(map[string]struct{}, len(ids))
+			for _, id := range ids {
+				replacedIDs[string(id)] = struct{}{}
+			}
+		}
+		for _, id := range deleted {
+			if _, ok := replacedIDs[string(id)]; ok {
+				continue
+			}
+			if g != nil {
+				found, _, err := g.probe.typedRowEqual(id, nil, nil)
+				if err != nil || !found {
+					continue
+				}
+			}
+			drafts = append(drafts, changeEventDraft{
+				op:             ChangeOpDelete,
+				collection:     c.name,
+				docID:          id,
+				documentFormat: format,
+			})
+		}
+		for i, id := range ids {
+			op := ChangeOpInsert
+			if i < len(results) && results[i].Matched {
+				op = ChangeOpReplace
+			}
+			var doc []byte
+			if i < len(retained) {
+				doc = retained[i]
+			}
+			drafts = append(drafts, changeEventDraft{
+				op:             op,
+				collection:     c.name,
+				docID:          id,
+				fullDocument:   doc,
+				documentFormat: format,
+			})
+		}
+		return drafts
+	}
+	for i, id := range ids {
+		matched := i < len(results) && results[i].Matched
+		if matched && !results[i].Modified {
+			continue
+		}
+		op := ChangeOpInsert
+		if matched {
+			op = ChangeOpReplace
+		}
+		var doc []byte
+		if i < len(retained) {
+			doc = retained[i]
+		}
+		drafts = append(drafts, changeEventDraft{
+			op:             op,
+			collection:     c.name,
+			docID:          id,
+			fullDocument:   doc,
+			documentFormat: format,
+		})
+	}
+	return drafts
 }

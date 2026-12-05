@@ -6,6 +6,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"os"
+	"path/filepath"
 	"sync"
 	"testing"
 	"time"
@@ -2299,5 +2302,407 @@ func TestChangeStream_NativeVectorIndexConcurrentInsertAndUpdateNoDeadlock(t *te
 	if gotInserts != expectedInserts || gotUpdates != expectedUpdates {
 		t.Fatalf("event count mismatch: inserts=%d (want %d), updates=%d (want %d)",
 			gotInserts, expectedInserts, gotUpdates, expectedUpdates)
+	}
+}
+
+func copyDirExcludingLocks(t *testing.T, srcDir, dstDir string) {
+	t.Helper()
+	err := filepath.Walk(srcDir, func(path string, info os.FileInfo, err error) error {
+		if err != nil {
+			return err
+		}
+		rel, err := filepath.Rel(srcDir, path)
+		if err != nil {
+			return err
+		}
+		if info.Name() == "LOCK" {
+			return nil
+		}
+		dst := filepath.Join(dstDir, rel)
+		if info.IsDir() {
+			return os.MkdirAll(dst, 0o755)
+		}
+		in, err := os.Open(path)
+		if err != nil {
+			return err
+		}
+		defer func() { _ = in.Close() }()
+		if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+			return err
+		}
+		out, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, info.Mode())
+		if err != nil {
+			return err
+		}
+		if _, err := io.Copy(out, in); err != nil {
+			_ = out.Close()
+			return err
+		}
+		return out.Close()
+	})
+	if err != nil {
+		t.Fatalf("copyDirExcludingLocks(%q -> %q): %v", srcDir, dstDir, err)
+	}
+}
+
+func TestChangeStream_CommandWALCrashRecoveryInvalidatesResumeHistory(t *testing.T) {
+	openNative := func(t *testing.T, dir string) (*treedb.DB, *CollectionManager) {
+		t.Helper()
+		opts := treedb.OptionsFor(treedb.ProfileCommandWALDurable, dir)
+		opts.MemtableMode = "cow_btree"
+		owner, err := treedb.Open(opts)
+		if err != nil {
+			t.Fatalf("treedb.Open(%q): %v", dir, err)
+		}
+		handle, err := owner.NativeSemanticBackend()
+		if err != nil {
+			_ = owner.Close()
+			t.Fatalf("NativeSemanticBackend: %v", err)
+		}
+		return owner, NewCollectionManager(handle)
+	}
+
+	t.Run("NormalCloseAndReopenWithNonEventWALFrame", func(t *testing.T) {
+		dir := t.TempDir()
+		owner, mgr := openNative(t, dir)
+		if err := mgr.EnableChangeStreamHistory(64); err != nil {
+			t.Fatalf("EnableChangeStreamHistory: %v", err)
+		}
+		col := mustCreateAndOpenCollection(t, mgr, "items")
+		w0, err := mgr.Watch(context.Background(), WatchOptions{Collection: "items"})
+		if err != nil {
+			t.Fatalf("Watch: %v", err)
+		}
+		if _, err := col.Insert([]byte("a"), []byte(`{"_id":"a","v":1}`)); err != nil {
+			t.Fatalf("Insert a: %v", err)
+		}
+		evA := nextChangeEventWithTimeout(t, w0, 2*time.Second)
+		tokA := evA.Token
+		if err := owner.Checkpoint(); err != nil {
+			t.Fatalf("Checkpoint: %v", err)
+		}
+		if _, err := col.Insert([]byte("b"), []byte(`{"_id":"b","v":2}`)); err != nil {
+			t.Fatalf("Insert b: %v", err)
+		}
+		evB := nextChangeEventWithTimeout(t, w0, 2*time.Second)
+		if string(evB.DocumentID) != "b" {
+			t.Fatalf("expected b, got %q", evB.DocumentID)
+		}
+		// Non-event catalog WAL frame before clean Close must not trigger false-positive invalidation.
+		if _, err := mgr.CreateCollection(&CollectionMeta{Name: "other"}); err != nil {
+			t.Fatalf("CreateCollection other: %v", err)
+		}
+		if err := w0.Close(); err != nil {
+			t.Fatalf("Close watcher: %v", err)
+		}
+		if err := mgr.Close(); err != nil {
+			t.Fatalf("Close manager: %v", err)
+		}
+		if err := owner.Close(); err != nil {
+			t.Fatalf("Close owner: %v", err)
+		}
+
+		owner2, mgr2 := openNative(t, dir)
+		defer func() {
+			_ = mgr2.Close()
+			_ = owner2.Close()
+		}()
+		w1, err := mgr2.Watch(context.Background(), WatchOptions{
+			Collection:  "items",
+			ResumeAfter: &tokA,
+		})
+		if err != nil {
+			t.Fatalf("Watch after normal reopen failed: %v", err)
+		}
+		defer func() { _ = w1.Close() }()
+		evReplay := nextChangeEventWithTimeout(t, w1, 2*time.Second)
+		if string(evReplay.DocumentID) != "b" || evReplay.OperationType != ChangeOpInsert {
+			t.Fatalf("reopen replay got (%s, %q), want (insert, b)", evReplay.OperationType, evReplay.DocumentID)
+		}
+	})
+
+	t.Run("CrashAfterWALWithoutPersistedChangeStreamMetaFailsClosed", func(t *testing.T) {
+		dir := t.TempDir()
+
+		owner, mgr := openNative(t, dir)
+		if err := mgr.EnableChangeStreamHistory(64); err != nil {
+			t.Fatalf("EnableChangeStreamHistory: %v", err)
+		}
+		col := mustCreateAndOpenCollection(t, mgr, "items")
+		w0, err := mgr.Watch(context.Background(), WatchOptions{Collection: "items"})
+		if err != nil {
+			t.Fatalf("Watch: %v", err)
+		}
+		if _, err := col.Insert([]byte("a"), []byte(`{"_id":"a","v":1}`)); err != nil {
+			t.Fatalf("Insert a: %v", err)
+		}
+		evA := nextChangeEventWithTimeout(t, w0, 2*time.Second)
+		tokA := evA.Token
+		if err := w0.Close(); err != nil {
+			t.Fatalf("Close watcher: %v", err)
+		}
+		if err := owner.Checkpoint(); err != nil {
+			t.Fatalf("Checkpoint: %v", err)
+		}
+
+		// Capture index.db at Checkpoint(A) (collections/changestream/meta stops at A).
+		indexPath := filepath.Join(dir, "index.db")
+		savedIndex, err := os.ReadFile(indexPath)
+		if err != nil {
+			t.Fatalf("ReadFile index.db at A: %v", err)
+		}
+
+		// Commit B (appends and syncs B into Command WAL on disk).
+		if _, err := col.Insert([]byte("b"), []byte(`{"_id":"b","v":2}`)); err != nil {
+			t.Fatalf("Insert b: %v", err)
+		}
+
+		// Snapshot WAL segments containing B before Close checkpoints/truncates them.
+		walBackup := t.TempDir()
+		copyDirExcludingLocks(t, backenddb.WALDirPath(dir), walBackup)
+
+		_ = mgr.Close()
+		_ = owner.Close()
+
+		// Restore index.db in-place (preserving leaf_vlog physical identities) and restore
+		// the Command WAL segments containing B to reproduce an abrupt crash after B's
+		// WAL frame was synced and before change-stream meta persisted B.
+		if err := os.WriteFile(indexPath, savedIndex, 0o600); err != nil {
+			t.Fatalf("WriteFile index.db: %v", err)
+		}
+		walDir := backenddb.WALDirPath(dir)
+		if err := os.RemoveAll(walDir); err != nil {
+			t.Fatalf("RemoveAll walDir: %v", err)
+		}
+		copyDirExcludingLocks(t, walBackup, walDir)
+
+		// Reopen crashed state: Command WAL recovery must replay B into items,
+		// and change-stream reopen must detect the WAL/meta LSN divergence and fail closed.
+		owner2, mgr2 := openNative(t, dir)
+		col2, err := mgr2.OpenCollection("items")
+		if err != nil {
+			_ = mgr2.Close()
+			_ = owner2.Close()
+			t.Fatalf("OpenCollection items after crash recovery: %v", err)
+		}
+		if gotB, err := col2.Get([]byte("b")); err != nil || len(gotB) == 0 {
+			_ = mgr2.Close()
+			_ = owner2.Close()
+			t.Fatalf("expected b to be recovered from Command WAL: len=%d err=%v", len(gotB), err)
+		}
+
+		if wLost, err := mgr2.Watch(context.Background(), WatchOptions{
+			Collection:  "items",
+			ResumeAfter: &tokA,
+		}); !errors.Is(err, ErrChangeStreamHistoryLost) {
+			if wLost != nil {
+				_ = wLost.Close()
+			}
+			_ = mgr2.Close()
+			_ = owner2.Close()
+			t.Fatalf("Watch(ResumeAfter: tokA) after crash recovery err=%v, want ErrChangeStreamHistoryLost", err)
+		}
+
+		// Post-recovery mutations must still be captured and resumable from new tokens.
+		wLive, err := mgr2.Watch(context.Background(), WatchOptions{Collection: "items"})
+		if err != nil {
+			_ = mgr2.Close()
+			_ = owner2.Close()
+			t.Fatalf("Watch live after crash recovery: %v", err)
+		}
+		if _, err := col2.Insert([]byte("c"), []byte(`{"_id":"c","v":3}`)); err != nil {
+			_ = wLive.Close()
+			_ = mgr2.Close()
+			_ = owner2.Close()
+			t.Fatalf("Insert c after crash recovery: %v", err)
+		}
+		evC := nextChangeEventWithTimeout(t, wLive, 2*time.Second)
+		if string(evC.DocumentID) != "c" || evC.Token.Compare(tokA) <= 0 {
+			_ = wLive.Close()
+			_ = mgr2.Close()
+			_ = owner2.Close()
+			t.Fatalf("post-recovery event got (%q, %+v), want c with token > %+v", evC.DocumentID, evC.Token, tokA)
+		}
+		_ = wLive.Close()
+		_ = mgr2.Close()
+		_ = owner2.Close()
+
+		// Reopening again must still reject tokA (loss boundary was durably persisted).
+		owner3, mgr3 := openNative(t, dir)
+		defer func() {
+			_ = mgr3.Close()
+			_ = owner3.Close()
+		}()
+		if wLost2, err := mgr3.Watch(context.Background(), WatchOptions{
+			Collection:  "items",
+			ResumeAfter: &tokA,
+		}); !errors.Is(err, ErrChangeStreamHistoryLost) {
+			if wLost2 != nil {
+				_ = wLost2.Close()
+			}
+			t.Fatalf("Watch(ResumeAfter: tokA) on second reopen err=%v, want ErrChangeStreamHistoryLost", err)
+		}
+	})
+}
+
+func TestChangeStream_NativeTypedBatchInsertAndReplace(t *testing.T) {
+	opts := nativeTypedGroupOptions(t.TempDir())
+	owner, err := treedb.Open(opts)
+	if err != nil {
+		t.Fatalf("treedb.Open: %v", err)
+	}
+	defer func() { _ = owner.Close() }()
+	backend, err := owner.NativeSemanticBackend()
+	if err != nil {
+		t.Fatalf("NativeSemanticBackend: %v", err)
+	}
+	mgr := NewCollectionManager(backend)
+	defer func() { _ = mgr.Close() }()
+
+	if err := mgr.EnableChangeStreamHistory(64); err != nil {
+		t.Fatalf("EnableChangeStreamHistory: %v", err)
+	}
+
+	const colName = "typed_cs_batch"
+	meta := &CollectionMeta{}
+	if err := json.Unmarshal([]byte(fmt.Sprintf(`{
+		"name": %q,
+		"options": {
+			"primary_layout": "column_shredded",
+			"column_store": {
+				"enabled": true,
+				"retained_payload": %q,
+				"retained_payload_encoding": %q,
+				"columns": [{
+					"name": "tag",
+					"path": "tag",
+					"value_type": "string",
+					"owner": %q
+				}]
+			}
+		}
+	}`, colName, ColumnRetainedPayloadNonColumn, ColumnRetainedPayloadEncodingJSON, TypedStorageOwnerRowAsset)), meta); err != nil {
+		t.Fatalf("unmarshal CollectionMeta: %v", err)
+	}
+	if _, err := mgr.CreateCollection(meta); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection(colName)
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+
+	w, err := mgr.Watch(context.Background(), WatchOptions{Collection: colName})
+	if err != nil {
+		t.Fatalf("Watch: %v", err)
+	}
+	defer func() { _ = w.Close() }()
+
+	// 1. InsertTypedBatchWithStats
+	_, _, err = col.InsertTypedBatchWithStats(
+		[][]byte{[]byte("d1"), []byte("d2")},
+		[][]byte{[]byte(`{"id":"d1","n":1}`), []byte(`{"id":"d2","n":2}`)},
+		[]TypedColumnBatch{{Name: "tag", Strings: []string{"alpha", "beta"}}},
+	)
+	if err != nil {
+		t.Fatalf("InsertTypedBatchWithStats: %v", err)
+	}
+	ev1 := nextChangeEventWithTimeout(t, w, 2*time.Second)
+	ev2 := nextChangeEventWithTimeout(t, w, 2*time.Second)
+	if ev1.OperationType != ChangeOpInsert || string(ev1.DocumentID) != "d1" {
+		t.Fatalf("ev1 got (%s, %q), want (insert, d1)", ev1.OperationType, ev1.DocumentID)
+	}
+	if ev2.OperationType != ChangeOpInsert || string(ev2.DocumentID) != "d2" {
+		t.Fatalf("ev2 got (%s, %q), want (insert, d2)", ev2.OperationType, ev2.DocumentID)
+	}
+	tok1 := ev1.Token
+
+	// 2. ReplaceTypedBatch (modify d1, leave d2 unchanged -> only d1 should emit)
+	results, err := col.ReplaceTypedBatch(
+		[][]byte{[]byte("d1"), []byte("d2")},
+		[][]byte{[]byte(`{"id":"d1","n":10}`), []byte(`{"id":"d2","n":2}`)},
+		[]TypedColumnBatch{{Name: "tag", Strings: []string{"alpha2", "beta"}}},
+	)
+	if err != nil {
+		t.Fatalf("ReplaceTypedBatch: %v", err)
+	}
+	if len(results) != 2 || !results[0].Modified || results[1].Modified {
+		t.Fatalf("unexpected ReplaceTypedBatch results: %+v", results)
+	}
+	ev3 := nextChangeEventWithTimeout(t, w, 2*time.Second)
+	if ev3.OperationType != ChangeOpReplace || string(ev3.DocumentID) != "d1" {
+		t.Fatalf("ev3 got (%s, %q), want (replace, d1)", ev3.OperationType, ev3.DocumentID)
+	}
+
+	// 3. ReplaceTypedSourceByID (delete d2, replace d1, insert d3)
+	matched, err := col.ReplaceTypedSourceByID(
+		[][]byte{[]byte("d1"), []byte("d2")},
+		[][]byte{[]byte("d1"), []byte("d3")},
+		[][]byte{[]byte(`{"id":"d1","n":11}`), []byte(`{"id":"d3","n":3}`)},
+		[]TypedColumnBatch{{Name: "tag", Strings: []string{"alpha3", "gamma"}}},
+	)
+	if err != nil {
+		t.Fatalf("ReplaceTypedSourceByID: %v", err)
+	}
+	if matched != 2 {
+		t.Fatalf("ReplaceTypedSourceByID matched=%d, want 2", matched)
+	}
+	ev4 := nextChangeEventWithTimeout(t, w, 2*time.Second)
+	ev5 := nextChangeEventWithTimeout(t, w, 2*time.Second)
+	ev6 := nextChangeEventWithTimeout(t, w, 2*time.Second)
+	if ev4.OperationType != ChangeOpDelete || string(ev4.DocumentID) != "d2" {
+		t.Fatalf("ev4 got (%s, %q), want (delete, d2)", ev4.OperationType, ev4.DocumentID)
+	}
+	if ev5.OperationType != ChangeOpReplace || string(ev5.DocumentID) != "d1" {
+		t.Fatalf("ev5 got (%s, %q), want (replace, d1)", ev5.OperationType, ev5.DocumentID)
+	}
+	if ev6.OperationType != ChangeOpInsert || string(ev6.DocumentID) != "d3" {
+		t.Fatalf("ev6 got (%s, %q), want (insert, d3)", ev6.OperationType, ev6.DocumentID)
+	}
+
+	// 4. UpsertTypedBatch (leave d1 equal, replace d3, insert d4)
+	if _, err := col.UpsertTypedBatch(
+		[][]byte{[]byte("d1"), []byte("d3"), []byte("d4")},
+		[][]byte{[]byte(`{"id":"d1","n":11}`), []byte(`{"id":"d3","n":30}`), []byte(`{"id":"d4","n":4}`)},
+		[]TypedColumnBatch{{Name: "tag", Strings: []string{"alpha3", "gamma2", "delta"}}},
+	); err != nil {
+		t.Fatalf("UpsertTypedBatch: %v", err)
+	}
+	ev7 := nextChangeEventWithTimeout(t, w, 2*time.Second)
+	ev8 := nextChangeEventWithTimeout(t, w, 2*time.Second)
+	if ev7.OperationType != ChangeOpReplace || string(ev7.DocumentID) != "d3" {
+		t.Fatalf("ev7 got (%s, %q), want (replace, d3)", ev7.OperationType, ev7.DocumentID)
+	}
+	if ev8.OperationType != ChangeOpInsert || string(ev8.DocumentID) != "d4" {
+		t.Fatalf("ev8 got (%s, %q), want (insert, d4)", ev8.OperationType, ev8.DocumentID)
+	}
+
+	// Verify ResumeAfter replay history matches the exact live sequence after d1.
+	wReplay, err := mgr.Watch(context.Background(), WatchOptions{
+		Collection:  colName,
+		ResumeAfter: &tok1,
+	})
+	if err != nil {
+		t.Fatalf("Watch(ResumeAfter: tok1): %v", err)
+	}
+	defer func() { _ = wReplay.Close() }()
+
+	wantReplay := []struct {
+		op ChangeOperationType
+		id string
+	}{
+		{ChangeOpInsert, "d2"},
+		{ChangeOpReplace, "d1"},
+		{ChangeOpDelete, "d2"},
+		{ChangeOpReplace, "d1"},
+		{ChangeOpInsert, "d3"},
+		{ChangeOpReplace, "d3"},
+		{ChangeOpInsert, "d4"},
+	}
+	for i, want := range wantReplay {
+		ev := nextChangeEventWithTimeout(t, wReplay, 2*time.Second)
+		if ev.OperationType != want.op || string(ev.DocumentID) != want.id {
+			t.Fatalf("replay[%d] got (%s, %q), want (%s, %q)", i, ev.OperationType, ev.DocumentID, want.op, want.id)
+		}
 	}
 }
