@@ -6,6 +6,10 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"strings"
+
+	"github.com/buger/jsonparser"
+	"go.mongodb.org/mongo-driver/v2/x/bsonx/bsoncore"
 )
 
 // FindAndModifySort specifies a single-field sort order for FindAndModify.
@@ -79,8 +83,13 @@ func (c *Collection) FindAndModify(ctx context.Context, req FindAndModifyRequest
 			return FindAndModifyResult{}, err
 		}
 	}
-	if err := req.Filter.Validate(); err != nil {
-		return FindAndModifyResult{}, err
+	var compiledFilter *compiledDocumentFilter
+	if !req.Filter.IsEmpty() {
+		var err error
+		compiledFilter, err = compileDocumentFilter(req.Filter)
+		if err != nil {
+			return FindAndModifyResult{}, err
+		}
 	}
 	if req.Mutation != nil && mutationHasPositionalOps(*req.Mutation) {
 		if err := validatePositionalMutationAgainstFilter(*req.Mutation, &req.Filter, req.Upsert); err != nil {
@@ -105,10 +114,10 @@ func (c *Collection) FindAndModify(ctx context.Context, req FindAndModifyRequest
 	if req.Sort != nil && req.Sort.Field != "" {
 		if !req.Sort.Descending {
 			if sortIdx, ok := findSortIndex(meta, req.Sort.Field, req.Filter); ok {
-				return c.findAndModifyBySortIndex(ctx, format, sortIdx.Name, req, maxScan)
+				return c.findAndModifyBySortIndex(ctx, format, sortIdx.Name, req, compiledFilter, maxScan)
 			}
 		}
-		return c.findAndModifyByTop1Scan(ctx, format, req, maxScan)
+		return c.findAndModifyByTop1Scan(ctx, format, req, compiledFilter, maxScan)
 	}
 
 	// Unsorted path: select candidates via index or scan with continued
@@ -125,7 +134,7 @@ func (c *Collection) FindAndModify(ctx context.Context, req FindAndModifyRequest
 	var jsonScratch []byte
 	var famRes FindAndModifyResult
 	applied, err := c.applyFirstMatchingCandidate(ctx, req.Filter, maxScan, "findAndModify", func(id []byte) (bool, error) {
-		res, matched, err := c.tryApplyFindAndModifyToID(id, format, req, mat, &jsonScratch)
+		res, matched, err := c.tryApplyFindAndModifyToID(id, format, req, compiledFilter, mat, &jsonScratch)
 		if err != nil || !matched {
 			return false, err
 		}
@@ -139,7 +148,7 @@ func (c *Collection) FindAndModify(ctx context.Context, req FindAndModifyRequest
 		return famRes, nil
 	}
 	if req.Upsert {
-		return c.findAndModifyUpsert(format, req, mat, &jsonScratch)
+		return c.findAndModifyUpsert(format, req, compiledFilter, mat, &jsonScratch)
 	}
 	return FindAndModifyResult{}, nil
 }
@@ -164,7 +173,7 @@ func findSortIndex(meta CollectionMeta, field string, filter DocumentFilter) (In
 	return IndexDefinition{}, false
 }
 
-func (c *Collection) findAndModifyBySortIndex(ctx context.Context, format DocumentFormat, indexName string, req FindAndModifyRequest, maxScan int) (FindAndModifyResult, error) {
+func (c *Collection) findAndModifyBySortIndex(ctx context.Context, format DocumentFormat, indexName string, req FindAndModifyRequest, compiledFilter *compiledDocumentFilter, maxScan int) (FindAndModifyResult, error) {
 	var mat *StoredDocumentJSONMaterializer
 	defer func() {
 		if mat != nil {
@@ -225,7 +234,7 @@ func (c *Collection) findAndModifyBySortIndex(ctx context.Context, format Docume
 				if err := ctx.Err(); err != nil {
 					return false, err
 				}
-				ok, matchErr := matchStoredDocumentFilter(format, rec.Document, req.Filter, mat, &jsonScratch)
+				ok, matchErr := matchCompiledStoredDocumentFilter(format, rec.Document, compiledFilter, mat, &jsonScratch)
 				if matchErr != nil {
 					return false, matchErr
 				}
@@ -245,11 +254,11 @@ func (c *Collection) findAndModifyBySortIndex(ctx context.Context, format Docume
 				return FindAndModifyResult{}, fmt.Errorf("collections: findAndModify exceeded max scan limit %d", maxScan)
 			}
 			if req.Upsert {
-				return c.findAndModifyUpsert(format, req, mat, &jsonScratch)
+				return c.findAndModifyUpsert(format, req, compiledFilter, mat, &jsonScratch)
 			}
 			return FindAndModifyResult{}, nil
 		}
-		res, matched, err := c.tryApplyFindAndModifyToID(candidateID, format, req, mat, &jsonScratch)
+		res, matched, err := c.tryApplyFindAndModifyToID(candidateID, format, req, compiledFilter, mat, &jsonScratch)
 		if err != nil {
 			return FindAndModifyResult{}, err
 		}
@@ -261,7 +270,7 @@ func (c *Collection) findAndModifyBySortIndex(ctx context.Context, format Docume
 	return FindAndModifyResult{}, errors.New("collections: findAndModify exceeded concurrent drift retry limit")
 }
 
-func (c *Collection) findAndModifyByTop1Scan(ctx context.Context, format DocumentFormat, req FindAndModifyRequest, maxScan int) (FindAndModifyResult, error) {
+func (c *Collection) findAndModifyByTop1Scan(ctx context.Context, format DocumentFormat, req FindAndModifyRequest, compiledFilter *compiledDocumentFilter, maxScan int) (FindAndModifyResult, error) {
 	var mat *StoredDocumentJSONMaterializer
 	if format == DocumentFormatTemplateV1 {
 		var err error
@@ -276,17 +285,17 @@ func (c *Collection) findAndModifyByTop1Scan(ctx context.Context, format Documen
 		if err := ctx.Err(); err != nil {
 			return FindAndModifyResult{}, err
 		}
-		bestID, found, err := c.findBestSortedCandidate(ctx, format, req.Filter, *req.Sort, maxScan, mat, &jsonScratch)
+		bestID, found, err := c.findBestSortedCandidate(ctx, format, compiledFilter, *req.Sort, maxScan, mat, &jsonScratch)
 		if err != nil {
 			return FindAndModifyResult{}, err
 		}
 		if !found {
 			if req.Upsert {
-				return c.findAndModifyUpsert(format, req, mat, &jsonScratch)
+				return c.findAndModifyUpsert(format, req, compiledFilter, mat, &jsonScratch)
 			}
 			return FindAndModifyResult{}, nil
 		}
-		res, matched, err := c.tryApplyFindAndModifyToID(bestID, format, req, mat, &jsonScratch)
+		res, matched, err := c.tryApplyFindAndModifyToID(bestID, format, req, compiledFilter, mat, &jsonScratch)
 		if err != nil {
 			return FindAndModifyResult{}, err
 		}
@@ -298,18 +307,84 @@ func (c *Collection) findAndModifyByTop1Scan(ctx context.Context, format Documen
 	return FindAndModifyResult{}, errors.New("collections: findAndModify exceeded concurrent drift retry limit")
 }
 
-func (c *Collection) findBestSortedCandidate(ctx context.Context, format DocumentFormat, filter DocumentFilter, sortSpec FindAndModifySort, maxScan int, mat *StoredDocumentJSONMaterializer, jsonScratch *[]byte) ([]byte, bool, error) {
+func splitSortFieldPath(field string, buf *[4]string) []string {
+	if strings.IndexByte(field, '.') < 0 {
+		buf[0] = field
+		return buf[:1]
+	}
+	n := 0
+	rem := field
+	for {
+		dot := strings.IndexByte(rem, '.')
+		if dot < 0 {
+			if n < len(buf) {
+				buf[n] = rem
+				return buf[:n+1]
+			}
+			return strings.Split(field, ".")
+		}
+		if n < len(buf) {
+			buf[n] = rem[:dot]
+			n++
+			rem = rem[dot+1:]
+		} else {
+			return strings.Split(field, ".")
+		}
+	}
+}
+
+func cloneFieldValueOwned(v FieldValue) FieldValue {
+	if len(v.Bytes) > 0 {
+		v.Bytes = bytes.Clone(v.Bytes)
+	}
+	return v
+}
+
+func extractStoredSortFieldSegs(format DocumentFormat, current []byte, sortSegs []string, mat *StoredDocumentJSONMaterializer, jsonScratch *[]byte) (FieldValue, bool) {
+	switch format {
+	case DocumentFormatBSON:
+		val, found := lookupBSONPathSegs(bsoncore.Document(current), sortSegs)
+		if !found {
+			return FieldValue{}, false
+		}
+		return bsonCoreValueToFieldValue(val)
+	case DocumentFormatTemplateV1:
+		if mat == nil {
+			return FieldValue{}, false
+		}
+		raw, err := mat.MaterializeJSONInto((*jsonScratch)[:0], current)
+		if err != nil {
+			return FieldValue{}, false
+		}
+		*jsonScratch = raw
+		val, dt, _, err := jsonparser.Get(raw, sortSegs...)
+		if err != nil {
+			return FieldValue{}, false
+		}
+		return jsonRawToFieldValue(val, dt)
+	default:
+		val, dt, _, err := jsonparser.Get(current, sortSegs...)
+		if err != nil {
+			return FieldValue{}, false
+		}
+		return jsonRawToFieldValue(val, dt)
+	}
+}
+
+func (c *Collection) findBestSortedCandidate(ctx context.Context, format DocumentFormat, compiledFilter *compiledDocumentFilter, sortSpec FindAndModifySort, maxScan int, mat *StoredDocumentJSONMaterializer, jsonScratch *[]byte) ([]byte, bool, error) {
 	var (
-		bestID  []byte
-		bestVal FieldValue
-		hasBest bool
-		scanned int
+		bestID      []byte
+		bestVal     FieldValue
+		hasBest     bool
+		scanned     int
+		sortSegsBuf [4]string
 	)
+	sortSegs := splitSortFieldPath(sortSpec.Field, &sortSegsBuf)
 	limit := math.MaxInt
 	if maxScan > 0 {
 		limit = maxScan + 1
 	}
-	_, err := c.ScanDocumentsFunc(limit, func(rec DocumentRecord) (bool, error) {
+	_, err := c.ScanBorrowedDocumentsFunc(limit, func(rec BorrowedDocumentRecord) (bool, error) {
 		if err := ctx.Err(); err != nil {
 			return false, err
 		}
@@ -317,20 +392,20 @@ func (c *Collection) findBestSortedCandidate(ctx context.Context, format Documen
 		if maxScan > 0 && scanned > maxScan {
 			return false, fmt.Errorf("collections: findAndModify exceeded max scan limit %d", maxScan)
 		}
-		ok, err := matchStoredDocumentFilter(format, rec.Document, filter, mat, jsonScratch)
+		ok, err := matchCompiledStoredDocumentFilter(format, rec.Document, compiledFilter, mat, jsonScratch)
 		if err != nil {
 			return false, err
 		}
 		if !ok {
 			return true, nil
 		}
-		val, exists := extractStoredSortField(format, rec.Document, sortSpec.Field, mat, jsonScratch)
+		val, exists := extractStoredSortFieldSegs(format, rec.Document, sortSegs, mat, jsonScratch)
 		if !exists {
 			val = FieldNull()
 		}
 		if !hasBest {
-			bestID = bytes.Clone(rec.ID)
-			bestVal = val
+			bestID = append(bestID[:0], rec.ID...)
+			bestVal = cloneFieldValueOwned(val)
 			hasBest = true
 			return true, nil
 		}
@@ -342,8 +417,8 @@ func (c *Collection) findBestSortedCandidate(ctx context.Context, format Documen
 			better = cmp < 0 || (cmp == 0 && bytes.Compare(rec.ID, bestID) < 0)
 		}
 		if better {
-			bestID = bytes.Clone(rec.ID)
-			bestVal = val
+			bestID = append(bestID[:0], rec.ID...)
+			bestVal = cloneFieldValueOwned(val)
 		}
 		return true, nil
 	})
@@ -353,11 +428,11 @@ func (c *Collection) findBestSortedCandidate(ctx context.Context, format Documen
 	return bestID, hasBest, nil
 }
 
-func (c *Collection) tryApplyFindAndModifyToID(id []byte, format DocumentFormat, req FindAndModifyRequest, mat *StoredDocumentJSONMaterializer, jsonScratch *[]byte) (FindAndModifyResult, bool, error) {
+func (c *Collection) tryApplyFindAndModifyToID(id []byte, format DocumentFormat, req FindAndModifyRequest, compiledFilter *compiledDocumentFilter, mat *StoredDocumentJSONMaterializer, jsonScratch *[]byte) (FindAndModifyResult, bool, error) {
 	if req.Remove {
 		var returned []byte
 		deleted, err := c.DeleteDocumentIf(id, func(current []byte) (bool, error) {
-			ok, err := matchStoredDocumentFilter(format, current, req.Filter, mat, jsonScratch)
+			ok, err := matchCompiledStoredDocumentFilter(format, current, compiledFilter, mat, jsonScratch)
 			if err != nil || !ok {
 				return false, err
 			}
@@ -383,9 +458,12 @@ func (c *Collection) tryApplyFindAndModifyToID(id []byte, format DocumentFormat,
 		}, true, nil
 	}
 
-	compiledFilter, err := compileDocumentFilter(req.Filter)
-	if err != nil {
-		return FindAndModifyResult{}, false, err
+	var err error
+	if compiledFilter == nil && !req.Filter.IsEmpty() {
+		compiledFilter, err = compileDocumentFilter(req.Filter)
+		if err != nil {
+			return FindAndModifyResult{}, false, err
+		}
 	}
 	var (
 		matched  bool
@@ -466,7 +544,7 @@ func (c *Collection) tryApplyFindAndModifyToID(id []byte, format DocumentFormat,
 	}, true, nil
 }
 
-func (c *Collection) findAndModifyUpsert(format DocumentFormat, req FindAndModifyRequest, mat *StoredDocumentJSONMaterializer, jsonScratch *[]byte) (FindAndModifyResult, error) {
+func (c *Collection) findAndModifyUpsert(format DocumentFormat, req FindAndModifyRequest, compiledFilter *compiledDocumentFilter, mat *StoredDocumentJSONMaterializer, jsonScratch *[]byte) (FindAndModifyResult, error) {
 	if len(req.UpsertID) == 0 {
 		return FindAndModifyResult{}, errors.New("collections: findAndModify upsert requires non-empty UpsertID")
 	}
@@ -511,7 +589,7 @@ func (c *Collection) findAndModifyUpsert(format DocumentFormat, req FindAndModif
 	// Concurrent insert won the race: retry as a non-upsert update on UpsertID.
 	retryReq := req
 	retryReq.Upsert = false
-	res, matched, err := c.tryApplyFindAndModifyToID(req.UpsertID, format, retryReq, mat, jsonScratch)
+	res, matched, err := c.tryApplyFindAndModifyToID(req.UpsertID, format, retryReq, compiledFilter, mat, jsonScratch)
 	if err != nil {
 		return FindAndModifyResult{}, err
 	}
