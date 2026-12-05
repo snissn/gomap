@@ -548,6 +548,7 @@ func commandJournalPoolInitialScan(
 		segName        string
 		targetLane     int
 		isTargetActive bool
+		closedPath     string
 		segFile        *os.File
 		completeEnd    int64
 		isFixed        bool
@@ -556,6 +557,10 @@ func commandJournalPoolInitialScan(
 	cleanupHandles := func() {
 		for i := range pendingRepairs {
 			if pendingRepairs[i].segFile != nil {
+				if h, retained := res.closedHandles[pendingRepairs[i].closedPath]; retained && h.file == pendingRepairs[i].segFile {
+					pendingRepairs[i].segFile = nil
+					continue
+				}
 				_ = pendingRepairs[i].segFile.Close()
 				pendingRepairs[i].segFile = nil
 			}
@@ -663,6 +668,7 @@ func commandJournalPoolInitialScan(
 				segName:        seg.name,
 				targetLane:     targetLane,
 				isTargetActive: isTargetActive,
+				closedPath:     closedPath,
 				segFile:        segFile,
 				completeEnd:    completeEnd,
 				isFixed:        isFixed,
@@ -741,6 +747,13 @@ func commandJournalPoolInitialScan(
 			if syncErr := rep.segFile.Sync(); syncErr != nil {
 				cleanupHandles()
 				return res, fmt.Errorf("commitlog: sync truncated command journal tail %s: %w", rep.segName, syncErr)
+			}
+		}
+		if rep.closedPath != "" {
+			if retained, ok := res.closedHandles[rep.closedPath]; ok {
+				retained.file = rep.segFile
+				rep.segFile = nil
+				continue
 			}
 		}
 		_ = rep.segFile.Close()
