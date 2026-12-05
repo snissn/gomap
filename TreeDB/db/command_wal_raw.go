@@ -3080,7 +3080,7 @@ func (db *DB) appendRawKVPointCommandWALV2Direct(op commitlog.RawKVOp, key, valu
 	var err error
 	if db.commandJournalPool != nil {
 		lsn, flushAttempted, err = db.commandJournalPool.AppendRawKVPointCommandV2ObservedAndFlush(
-			db.commandJournalPool.NextLaneIndex(),
+			db.commandJournalPool.NextLaneIndexForAppend(len(key)+len(value), sync || capturedDurable),
 			class, baseAppliedLSN, op, key, value, revision, !capturedDurable, sync, db.acceptedPrefix.Load() != nil, beforeAppend, afterAppend,
 		)
 	} else {
@@ -3566,7 +3566,7 @@ func (db *DB) appendCommandWALIntentWithTiming(intent *commandWALBatchIntent, sy
 	poolHandledFlush := false
 	if db.commandJournalPool != nil {
 		lsn, fixedFlushDeferred, err = db.commandJournalPool.AppendCommandOnLane(
-			db.commandJournalPool.NextLaneIndex(),
+			db.commandJournalPool.NextLaneIndexForAppend(len(intent.payload), sync || intent.capturedDurable),
 			commitlog.CommandEnvelope{
 				Version:         commitlog.CommandFrameVersionV2,
 				DurabilityClass: class,

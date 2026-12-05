@@ -1399,3 +1399,351 @@ func TestCommandJournalPoolSyncDirtyLanesThroughCurrent(t *testing.T) {
 		t.Fatalf("second SyncDirtyLanesThroughCurrent: %v", err)
 	}
 }
+
+func TestCommandJournalPoolAdaptiveLane0SmallCapturedDurableSingleSyncRound(t *testing.T) {
+	dir := t.TempDir()
+	var barrierCount atomic.Int64
+	pool, err := OpenCommandJournalPool(dir, CommandJournalPoolOptions{
+		CommandJournalOptions: CommandJournalOptions{
+			SegmentTargetBytes: 1 << 20,
+		},
+		Lanes: 4,
+		OnDurableBarrierAppended: func(uint64) {
+			barrierCount.Add(1)
+		},
+	})
+	if err != nil {
+		t.Fatalf("OpenCommandJournalPool: %v", err)
+	}
+	defer func() { _ = pool.Close() }()
+
+	// Small durable appends (< AdaptiveLaneFanoutMinBytes) must select lane 0,
+	// while small relaxed appends must still fan out round-robin.
+	for i := 0; i < 8; i++ {
+		if lane := pool.NextLaneIndexForAppend(128, true); lane != 0 {
+			t.Fatalf("small durable NextLaneIndexForAppend=%d, want 0", lane)
+		}
+	}
+	relaxedSeen := make(map[int]bool)
+	for i := 0; i < 4; i++ {
+		relaxedSeen[pool.NextLaneIndexForAppend(128, false)] = true
+	}
+	if len(relaxedSeen) != 4 {
+		t.Fatalf("small relaxed NextLaneIndexForAppend touched %d lanes, want 4", len(relaxedSeen))
+	}
+
+	// Concurrent small capturedDurable point + command appends must all coalesce
+	// onto lane 0 as CommandDurabilityDurable with zero barrier frames.
+	const workers = 8
+	const perWorker = 4
+	const total = workers * perWorker
+	var wg sync.WaitGroup
+	errCh := make(chan error, workers)
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func(workerID int) {
+			defer wg.Done()
+			for i := 0; i < perWorker; i++ {
+				k := []byte(fmt.Sprintf("w%d-k%02d", workerID, i))
+				v := []byte("small-val-128b-payload")
+				if i%2 == 0 {
+					lane := pool.NextLaneIndexForAppend(len(k)+len(v), true)
+					if lane != 0 {
+						errCh <- fmt.Errorf("worker %d iter %d point lane=%d want 0", workerID, i, lane)
+						return
+					}
+					lsn, _, err := pool.AppendRawKVPointCommandV2ObservedAndFlush(
+						lane, CommandDurabilityDurable, 0, RawKVOpSet, k, v, 0,
+						false, false, false, nil, nil,
+					)
+					if err != nil {
+						errCh <- fmt.Errorf("worker %d iter %d point append: %w", workerID, i, err)
+						return
+					}
+					if got := pool.EmittedDurableLSN(); got < lsn {
+						errCh <- fmt.Errorf("worker %d iter %d EmittedDurableLSN=%d < lsn=%d", workerID, i, got, lsn)
+						return
+					}
+				} else {
+					payload, err := makeTestRawKVPayload(string(k), string(v))
+					if err != nil {
+						errCh <- err
+						return
+					}
+					lane := pool.NextLaneIndexForAppend(len(payload), true)
+					if lane != 0 {
+						errCh <- fmt.Errorf("worker %d iter %d cmd lane=%d want 0", workerID, i, lane)
+						return
+					}
+					lsn, _, err := pool.AppendCommandOnLane(
+						lane,
+						testPoolEnvelope(payload, true),
+						CommandAppendOptions{ImmutableHooks: true, TrustedPayload: true, DeferFixedFlush: true},
+						false, nil, nil,
+					)
+					if err != nil {
+						errCh <- fmt.Errorf("worker %d iter %d cmd append: %w", workerID, i, err)
+						return
+					}
+					if got := pool.EmittedDurableLSN(); got < lsn {
+						errCh <- fmt.Errorf("worker %d iter %d EmittedDurableLSN=%d < lsn=%d", workerID, i, got, lsn)
+						return
+					}
+				}
+			}
+		}(w)
+	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatal(err)
+	}
+
+	captures, frontier, err := pool.CaptureSyncs()
+	if err != nil {
+		t.Fatalf("CaptureSyncs: %v", err)
+	}
+	defer func() {
+		for _, c := range captures {
+			if c != nil {
+				c.Release()
+			}
+		}
+	}()
+	if frontier != total {
+		t.Fatalf("CaptureSyncs frontier=%d, want %d", frontier, total)
+	}
+	if captures[0] == nil {
+		t.Fatalf("expected lane 0 to be captured")
+	}
+	for lane := 1; lane < len(captures); lane++ {
+		if captures[lane] != nil {
+			t.Fatalf("expected sibling lane %d to remain clean, got non-nil capture (LSN=%d)", lane, captures[lane].LSN)
+		}
+	}
+	if got := pool.EmittedDurableLSN(); got != total {
+		t.Fatalf("EmittedDurableLSN=%d, want %d", got, total)
+	}
+
+	// Single sync round on lane 0 must advance durableFrontier, syncedDurableLSN,
+	// and sealedFrontier to total with zero barrier frames.
+	if err := captures[0].Sync(); err != nil {
+		t.Fatalf("lane 0 Sync: %v", err)
+	}
+	pool.MarkCapturedPrefixSynced(captures, frontier)
+
+	pool.frontierMu.Lock()
+	gotDurable := pool.durableFrontier
+	gotSyncedDurable := pool.syncedDurableLSN
+	gotSealed := pool.sealedFrontier
+	pool.frontierMu.Unlock()
+	if gotDurable != total || gotSyncedDurable != total || gotSealed != total {
+		t.Fatalf("post-sync frontiers=(durable:%d syncedDurable:%d sealed:%d), want all %d", gotDurable, gotSyncedDurable, gotSealed, total)
+	}
+
+	// CaptureContiguousDurableBarrier must be a zero-barrier no-op since
+	// sealedFrontier already covers frontier.
+	barrierLSN, barrierCap, err := pool.CaptureContiguousDurableBarrier(frontier, nil)
+	if err != nil || barrierLSN != 0 || barrierCap != nil {
+		t.Fatalf("CaptureContiguousDurableBarrier=(%d, %v, %v), want (0, nil, nil)", barrierLSN, barrierCap, err)
+	}
+	if got := barrierCount.Load(); got != 0 {
+		t.Fatalf("OnDurableBarrierAppended called %d times, want 0", got)
+	}
+	if got := pool.AppendedLSN(); got != total {
+		t.Fatalf("AppendedLSN=%d, want %d (no extra barrier LSN)", got, total)
+	}
+}
+
+func TestCommandJournalPoolAdaptiveLargePayloadsFanOutAndSeal(t *testing.T) {
+	dir := t.TempDir()
+	pool, err := OpenCommandJournalPool(dir, CommandJournalPoolOptions{
+		CommandJournalOptions: CommandJournalOptions{
+			SegmentTargetBytes: 2 << 20,
+		},
+		Lanes: 4,
+	})
+	if err != nil {
+		t.Fatalf("OpenCommandJournalPool: %v", err)
+	}
+	defer func() { _ = pool.Close() }()
+
+	largeVal := string(make([]byte, AdaptiveLaneFanoutMinBytes))
+	const frames = 8
+	for i := 0; i < frames; i++ {
+		payload, err := makeTestRawKVPayload(fmt.Sprintf("big-k-%02d", i), largeVal)
+		if err != nil {
+			t.Fatalf("makeTestRawKVPayload(%d): %v", i, err)
+		}
+		if len(payload) < AdaptiveLaneFanoutMinBytes {
+			t.Fatalf("payload len=%d < AdaptiveLaneFanoutMinBytes=%d", len(payload), AdaptiveLaneFanoutMinBytes)
+		}
+		lane := pool.NextLaneIndexForAppend(len(payload), true)
+		if _, _, err := pool.AppendCommandOnLane(
+			lane,
+			testPoolEnvelope(payload, true),
+			CommandAppendOptions{ImmutableHooks: true, TrustedPayload: true, DeferFixedFlush: true},
+			false, nil, nil,
+		); err != nil {
+			t.Fatalf("AppendCommandOnLane(%d): %v", i, err)
+		}
+	}
+
+	captures, frontier, err := pool.CaptureSyncs()
+	if err != nil {
+		t.Fatalf("CaptureSyncs: %v", err)
+	}
+	defer func() {
+		for _, c := range captures {
+			if c != nil {
+				c.Release()
+			}
+		}
+	}()
+	if frontier != frames {
+		t.Fatalf("frontier=%d, want %d", frontier, frames)
+	}
+	dirtyLanes := 0
+	for _, c := range captures {
+		if c != nil {
+			dirtyLanes++
+			if err := c.Sync(); err != nil {
+				t.Fatalf("lane sync: %v", err)
+			}
+		}
+	}
+	if dirtyLanes != 4 {
+		t.Fatalf("large payloads touched %d lanes, want 4", dirtyLanes)
+	}
+	pool.MarkCapturedPrefixSynced(captures, frontier)
+	barrierLSN, barrierCap, err := pool.CaptureContiguousDurableBarrier(frontier, nil)
+	if err != nil || barrierLSN == 0 || barrierCap == nil {
+		t.Fatalf("CaptureContiguousDurableBarrier=(%d, %v, %v), want non-zero barrier", barrierLSN, barrierCap, err)
+	}
+	defer barrierCap.Release()
+	if err := barrierCap.Sync(); err != nil {
+		t.Fatalf("barrier Sync: %v", err)
+	}
+	if err := pool.CompleteContiguousDurableBarrier(barrierLSN, nil); err != nil {
+		t.Fatalf("CompleteContiguousDurableBarrier: %v", err)
+	}
+	if got := pool.DurableFrontier(); got < barrierLSN {
+		t.Fatalf("DurableFrontier=%d, want >= %d", got, barrierLSN)
+	}
+}
+
+func TestCommandJournalPoolAdaptiveMixedSmallAndLargeConcurrentRecovery(t *testing.T) {
+	runWithTimeout(t, 30*time.Second, func() {
+		dir := t.TempDir()
+		pool, err := OpenCommandJournalPool(dir, CommandJournalPoolOptions{
+			CommandJournalOptions: CommandJournalOptions{
+				SegmentTargetBytes: 2 << 20,
+			},
+			Lanes: 4,
+		})
+		if err != nil {
+			t.Fatalf("OpenCommandJournalPool: %v", err)
+		}
+
+		largeVal := string(make([]byte, AdaptiveLaneFanoutMinBytes))
+		const workers = 6
+		const perWorker = 10
+		var wg sync.WaitGroup
+		errCh := make(chan error, workers)
+		for w := 0; w < workers; w++ {
+			wg.Add(1)
+			go func(workerID int) {
+				defer wg.Done()
+				for i := 0; i < perWorker; i++ {
+					isLarge := (workerID+i)%3 == 0
+					syncWrite := (i%2 == 0)
+					val := "tiny-val"
+					if isLarge {
+						val = largeVal
+					}
+					payload, err := makeTestRawKVPayload(fmt.Sprintf("mix-w%d-%02d", workerID, i), val)
+					if err != nil {
+						errCh <- err
+						return
+					}
+					lane := pool.NextLaneIndexForAppend(len(payload), true)
+					lsn, _, err := pool.AppendCommandOnLane(
+						lane,
+						testPoolEnvelope(payload, true),
+						CommandAppendOptions{ImmutableHooks: true, TrustedPayload: true},
+						syncWrite, nil, nil,
+					)
+					if err != nil {
+						errCh <- fmt.Errorf("worker %d iter %d: %w", workerID, i, err)
+						return
+					}
+					if syncWrite {
+						if got := pool.DurableFrontier(); got < lsn {
+							errCh <- fmt.Errorf("worker %d iter %d DurableFrontier=%d < lsn=%d", workerID, i, got, lsn)
+							return
+						}
+					}
+				}
+			}(w)
+		}
+		wg.Wait()
+		close(errCh)
+		for err := range errCh {
+			_ = pool.Close()
+			t.Fatal(err)
+		}
+
+		captures, frontier, err := pool.CaptureSyncs()
+		if err != nil {
+			_ = pool.Close()
+			t.Fatalf("CaptureSyncs: %v", err)
+		}
+		for _, c := range captures {
+			if c != nil {
+				if syncErr := c.Sync(); syncErr != nil {
+					c.Release()
+					_ = pool.Close()
+					t.Fatalf("capture Sync: %v", syncErr)
+				}
+				c.Release()
+			}
+		}
+		pool.MarkCapturedPrefixSynced(captures, frontier)
+		if _, err := pool.SealContiguousDurableBarrierWithHook(frontier, nil); err != nil {
+			_ = pool.Close()
+			t.Fatalf("SealContiguousDurableBarrierWithHook: %v", err)
+		}
+
+		wantMaxLSN := pool.AppendedLSN()
+		pool.frontierMu.Lock()
+		gotDurable := pool.durableFrontier
+		gotSyncedDurable := pool.syncedDurableLSN
+		gotSealed := pool.sealedFrontier
+		pool.frontierMu.Unlock()
+		if gotDurable != wantMaxLSN || gotSyncedDurable != wantMaxLSN || gotSealed != wantMaxLSN {
+			_ = pool.Close()
+			t.Fatalf("frontiers=(durable:%d syncedDurable:%d sealed:%d), want all %d", gotDurable, gotSyncedDurable, gotSealed, wantMaxLSN)
+		}
+		if err := pool.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+
+		// Reopen pool and verify global LSN contiguity & clean recovery across all lanes.
+		reopened, err := OpenCommandJournalPool(dir, CommandJournalPoolOptions{
+			CommandJournalOptions: CommandJournalOptions{
+				SegmentTargetBytes: 2 << 20,
+			},
+			Lanes: 4,
+		})
+		if err != nil {
+			t.Fatalf("reopen OpenCommandJournalPool: %v", err)
+		}
+		defer func() { _ = reopened.Close() }()
+		if got := reopened.AppendedLSN(); got != wantMaxLSN {
+			t.Fatalf("reopened AppendedLSN=%d, want %d", got, wantMaxLSN)
+		}
+		if got := reopened.NextLSN(); got != wantMaxLSN+1 {
+			t.Fatalf("reopened NextLSN=%d, want %d", got, wantMaxLSN+1)
+		}
+	})
+}
