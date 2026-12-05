@@ -559,7 +559,7 @@ func TestTextV2BlockMaxMultiTermANDOverlappingMutationFallsBackExact2688(t *test
 	ids, docs := textV2BlockMaxFixtureDocs2628(256, 8)
 	col := createTextSearchCollection2627(t, d, "docs", TextIndexDefinition{Name: "lexical", Version: TextIndexVersionV2, Fields: []TextIndexField{{Field: "title", Weight: 5}, {Field: "body"}}}, ids, docs)
 	if _, _, err := col.Update([]byte("doc-000042"), func([]byte) ([]byte, bool, error) {
-		return []byte(`{"title":"refund policy","body":"refund policy"}`), true, nil
+		return []byte(`{"title":"refund refund policy","body":"refund policy"}`), true, nil
 	}); err != nil {
 		t.Fatalf("Update: %v", err)
 	}

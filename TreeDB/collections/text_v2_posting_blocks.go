@@ -367,6 +367,95 @@ type textV2PostingBlockEntryScanner struct {
 	finished         bool
 }
 
+func peekTextV2PostingBlockHeader(raw []byte) (blockStart, blockID, firstOrd, lastOrd uint64, fieldCount int, checksumProtected bool, err error) {
+	if len(raw) == 0 {
+		return 0, 0, 0, 0, 0, false, errMalformedTextStorage("empty text-v2 posting block value")
+	}
+	if len(raw) > textV2PostingBlockMaxValueBytes {
+		return 0, 0, 0, 0, 0, false, errMalformedTextStorage("text-v2 posting block value bytes %d exceed max %d", len(raw), textV2PostingBlockMaxValueBytes)
+	}
+	valueVersion := raw[0]
+	if valueVersion != textV2PostingBlockValueVersion && valueVersion != textV2PostingBlockValueVersionV1 {
+		return 0, 0, 0, 0, 0, false, errUnsupportedTextStorageVersion("text-v2 posting block value", raw[0])
+	}
+	payloadEnd := len(raw)
+	if valueVersion == textV2PostingBlockValueVersion {
+		if len(raw) <= textV2PostingBlockChecksumBytes {
+			return 0, 0, 0, 0, 0, false, errMalformedTextStorage("short text-v2 posting block checksum")
+		}
+		payloadEnd -= textV2PostingBlockChecksumBytes
+		checksumProtected = true
+	}
+	cur := textCursor{buf: raw[1:payloadEnd]}
+	formatVersion, err := cur.readUvarint()
+	if err != nil {
+		return 0, 0, 0, 0, 0, false, errMalformedTextStorage("text-v2 posting block format version: %v", err)
+	}
+	if formatVersion != uint64(textV2FormatVersion) {
+		return 0, 0, 0, 0, 0, false, errMalformedTextStorage("unsupported text-v2 posting block format version %d", formatVersion)
+	}
+	if cur.remaining() < 2 {
+		return 0, 0, 0, 0, 0, false, errMalformedTextStorage("text-v2 posting block missing kind/flags")
+	}
+	kind := textV2PostingBlockKind(cur.buf[cur.pos])
+	cur.pos++
+	if !isSupportedTextV2PostingBlockKind(kind) {
+		return 0, 0, 0, 0, 0, false, errMalformedTextStorage("text-v2 posting block unsupported kind %d", byte(kind))
+	}
+	flags := cur.buf[cur.pos]
+	cur.pos++
+	if flags&^textV2PostingBlockValueSupportedFlags != 0 {
+		return 0, 0, 0, 0, 0, false, errMalformedTextStorage("text-v2 posting block unsupported flags 0x%x", flags)
+	}
+	blockStart, err = cur.readUvarint()
+	if err != nil {
+		return 0, 0, 0, 0, 0, false, errMalformedTextStorage("text-v2 posting block start: %v", err)
+	}
+	blockID, err = cur.readUvarint()
+	if err != nil {
+		return 0, 0, 0, 0, 0, false, errMalformedTextStorage("text-v2 posting block id: %v", err)
+	}
+	firstOrd, err = cur.readUvarint()
+	if err != nil {
+		return 0, 0, 0, 0, 0, false, errMalformedTextStorage("text-v2 posting block first ordinal: %v", err)
+	}
+	lastOrd, err = cur.readUvarint()
+	if err != nil {
+		return 0, 0, 0, 0, 0, false, errMalformedTextStorage("text-v2 posting block last ordinal: %v", err)
+	}
+	docCountRaw, err := cur.readUvarint()
+	if err != nil {
+		return 0, 0, 0, 0, 0, false, errMalformedTextStorage("text-v2 posting block doc count: %v", err)
+	}
+	maxTFRaw, err := cur.readUvarint()
+	if err != nil {
+		return 0, 0, 0, 0, 0, false, errMalformedTextStorage("text-v2 posting block max term frequency: %v", err)
+	}
+	fieldCountRaw, err := cur.readUvarint()
+	if err != nil {
+		return 0, 0, 0, 0, 0, false, errMalformedTextStorage("text-v2 posting block field count: %v", err)
+	}
+	fc := checkedTextUint32(fieldCountRaw)
+	docCount := checkedTextUint32(docCountRaw)
+	maxTF := checkedTextUint32(maxTFRaw)
+	if blockStart == 0 || blockID == 0 || firstOrd == 0 || lastOrd == 0 {
+		return 0, 0, 0, 0, 0, false, errMalformedTextStorage("text-v2 posting block zero block id or ordinal")
+	}
+	if firstOrd != blockStart || firstOrd > lastOrd {
+		return 0, 0, 0, 0, 0, false, errMalformedTextStorage("text-v2 posting block invalid ordinal range [%d,%d] for start %d", firstOrd, lastOrd, blockStart)
+	}
+	if uint64(docCount) != docCountRaw || docCount == 0 || docCount > textV2PostingBlockMaxPostings {
+		return 0, 0, 0, 0, 0, false, errMalformedTextStorage("text-v2 posting block doc count invalid")
+	}
+	if uint64(maxTF) != maxTFRaw || maxTF == 0 {
+		return 0, 0, 0, 0, 0, false, errMalformedTextStorage("text-v2 posting block max term frequency invalid")
+	}
+	if uint64(fc) != fieldCountRaw || fc == 0 || fc > textV2PostingBlockMaxFieldCount {
+		return 0, 0, 0, 0, 0, false, errMalformedTextStorage("text-v2 posting block field count invalid")
+	}
+	return blockStart, blockID, firstOrd, lastOrd, int(fc), checksumProtected, nil
+}
+
 func newTextV2PostingBlockEntryScanner(raw []byte, scratch []uint32) (*textV2PostingBlockEntryScanner, error) {
 	return initTextV2PostingBlockEntryScanner(nil, raw, scratch)
 }
