@@ -535,7 +535,11 @@ func executeTextV2SearchWithContextAtSnapshot(
 	scanStart := time.Now()
 	for i, term := range scanTerms {
 		allowNewCandidates := operator != TextSearchOperatorAND || i == 0
-		truncated, err := scanTextV2SearchPostingBlocksTerm(snap, catalog, ctx, &cache, term, candidates, allowNewCandidates, candidateLimit, maxPostingsScanned, allowSet, &response.Stats)
+		var candidateFilter *textV2SearchOrdinalAllowSet
+		if !allowNewCandidates && len(candidates) > 0 {
+			candidateFilter = newTextV2SearchCandidateOrdinalFilter(candidates)
+		}
+		truncated, err := scanTextV2SearchPostingBlocksTermWithCandidateFilter(snap, catalog, ctx, &cache, term, candidates, allowNewCandidates, candidateLimit, maxPostingsScanned, allowSet, candidateFilter, &response.Stats)
 		if err != nil {
 			return textSearchFailClosed(response, textSearchFailClosedStorageCorrupt, err)
 		}
@@ -2369,6 +2373,21 @@ func textV2SearchRemainingPostingBudget(maxPostingsScanned int, stats *TextSearc
 	return maxPostingsScanned - int(stats.TextPostingsScanned)
 }
 
+func newTextV2SearchCandidateOrdinalFilter(candidates map[uint64]*textV2SearchCandidate) *textV2SearchOrdinalAllowSet {
+	if len(candidates) == 0 {
+		return nil
+	}
+	sorted := make([]uint64, 0, len(candidates))
+	for ordinal := range candidates {
+		sorted = append(sorted, ordinal)
+	}
+	slices.Sort(sorted)
+	return &textV2SearchOrdinalAllowSet{
+		sorted: sorted,
+		count:  len(sorted),
+	}
+}
+
 func scanTextV2SearchPostingBlocksTerm(
 	snap *backenddb.Snapshot,
 	catalog *collectionCatalog,
@@ -2379,6 +2398,22 @@ func scanTextV2SearchPostingBlocksTerm(
 	allowNewCandidates bool,
 	candidateLimit, maxPostingsScanned int,
 	allowSet *textV2SearchOrdinalAllowSet,
+	stats *TextSearchStats,
+) (bool, error) {
+	return scanTextV2SearchPostingBlocksTermWithCandidateFilter(snap, catalog, ctx, cache, term, candidates, allowNewCandidates, candidateLimit, maxPostingsScanned, allowSet, nil, stats)
+}
+
+func scanTextV2SearchPostingBlocksTermWithCandidateFilter(
+	snap *backenddb.Snapshot,
+	catalog *collectionCatalog,
+	ctx *textV2SearchContext,
+	cache *textV2SearchBlockCache,
+	term string,
+	candidates map[uint64]*textV2SearchCandidate,
+	allowNewCandidates bool,
+	candidateLimit, maxPostingsScanned int,
+	allowSet *textV2SearchOrdinalAllowSet,
+	candidateFilter *textV2SearchOrdinalAllowSet,
 	stats *TextSearchStats,
 ) (bool, error) {
 	termStats := ctx.termStats[term]
@@ -2403,6 +2438,13 @@ func scanTextV2SearchPostingBlocksTerm(
 	var scratch []uint32
 	var scannerStorage textV2PostingBlockEntryScanner
 	var blocksSeen uint64
+	var hasCandidateBounds bool
+	var candidateMin, candidateMax uint64
+	if candidateFilter != nil && len(candidateFilter.sorted) > 0 {
+		hasCandidateBounds = true
+		candidateMin = candidateFilter.sorted[0]
+		candidateMax = candidateFilter.sorted[len(candidateFilter.sorted)-1]
+	}
 	fieldCount := len(ctx.fieldNames)
 	for it.Valid() {
 		keyBytes := it.UnsafeKey()
@@ -2434,6 +2476,11 @@ func scanTextV2SearchPostingBlocksTerm(
 			it.Next()
 			continue
 		}
+		if candidateFilter != nil && scanner.ChecksumVerified() && !candidateFilter.intersects(scanner.block.Summary.FirstOrdinal, scanner.block.Summary.LastOrdinal) {
+			stats.TextPostingBlocksSkipped++
+			it.Next()
+			continue
+		}
 		stats.TextPostingBlocksVisited++
 		var entry textV2PostingBlockEntry
 		for scanner.remaining > 0 {
@@ -2451,6 +2498,9 @@ func scanTextV2SearchPostingBlocksTerm(
 			}
 			if !allowSet.contains(entry.Ordinal) {
 				stats.TextScalarPostingsRejected++
+				continue
+			}
+			if hasCandidateBounds && (entry.Ordinal < candidateMin || entry.Ordinal > candidateMax) {
 				continue
 			}
 			candidate := candidates[entry.Ordinal]
