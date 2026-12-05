@@ -106,7 +106,7 @@ func TestIngestSourcesAtomicTypedColumnReplacementReopen(t *testing.T) {
 		t.Fatalf("OpenCollection setup: %v", err)
 	}
 	if _, _, err := col.CreateTextIndex(TextIndexDefinition{
-		Name: "lexical", Version: TextIndexVersionV1, Fields: []TextIndexField{{Field: "body"}}, StorePositions: true,
+		Name: "lexical", Version: TextIndexVersionV2, Fields: []TextIndexField{{Field: "body"}}, StorePositions: true,
 	}); err != nil {
 		t.Fatalf("CreateTextIndex: %v", err)
 	}

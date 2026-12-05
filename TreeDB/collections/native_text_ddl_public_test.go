@@ -17,7 +17,7 @@ import (
 // The same ordinary APIs must backfill captured physical plus pending primary
 // rows and keep old text cuts usable after the current declaration is dropped.
 func TestNativeTextPublicDDL(t *testing.T) {
-	for _, version := range []TextIndexVersion{TextIndexVersionV1, TextIndexVersionV2} {
+	for _, version := range []TextIndexVersion{TextIndexVersionV2} {
 		for _, route := range []string{"legacy", "native"} {
 			t.Run(string(version)+"/"+route, func(t *testing.T) {
 				dir := t.TempDir()
@@ -201,7 +201,7 @@ func TestNativeTextPublicDDL(t *testing.T) {
 // refused operation's added receipts. Both create and drop refuse before any
 // assignment; releasing only the blocker makes the identical operation succeed.
 func TestNativeTextPublicDDLAdmissionCleanup(t *testing.T) {
-	for _, version := range []TextIndexVersion{TextIndexVersionV1, TextIndexVersionV2} {
+	for _, version := range []TextIndexVersion{TextIndexVersionV2} {
 		t.Run(string(version), func(t *testing.T) {
 			opts := treedb.OptionsFor(treedb.ProfileNoWALFast, t.TempDir())
 			opts.MemtableMode = "cow_btree"
@@ -336,7 +336,7 @@ func TestNativeTextPublicDDLAdmissionCleanup(t *testing.T) {
 }
 
 func TestNativeTextPublicDDLCommandWALGuard(t *testing.T) {
-	for _, version := range []TextIndexVersion{TextIndexVersionV1, TextIndexVersionV2} {
+	for _, version := range []TextIndexVersion{TextIndexVersionV2} {
 		for _, profile := range []treedb.Profile{treedb.ProfileCommandWALDurable, treedb.ProfileCommandWALRelaxed} {
 			t.Run(string(version)+"/"+string(profile), func(t *testing.T) {
 				owner, _, c := openNativeTextPublic(t, t.TempDir(), profile, true, version)

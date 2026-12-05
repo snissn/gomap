@@ -1063,6 +1063,9 @@ func typedStorageLegacyNameWalkFiles(t *testing.T, repoRoot string, roots []stri
 	for _, root := range roots {
 		rootPath := filepath.Join(repoRoot, root)
 		if _, err := os.Stat(rootPath); err != nil {
+			if root == "experiments" && os.IsNotExist(err) {
+				continue
+			}
 			t.Fatalf("stat legacy-name scan root %s: %v", rootPath, err)
 		}
 		err := filepath.WalkDir(rootPath, func(path string, d fs.DirEntry, walkErr error) error {

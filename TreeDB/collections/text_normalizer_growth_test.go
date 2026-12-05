@@ -1,7 +1,6 @@
 package collections
 
 import (
-	"bytes"
 	"errors"
 	"reflect"
 	"slices"
@@ -270,13 +269,12 @@ func TestNativeTextNormalizerPreparedParityAndCharge(t *testing.T) {
 			values := []jsonParserIndexValue{{valueType: jsonparser.String, raw: []byte(content)}}
 			state, err := nativeTextPrepareCurrent(def, values, func(uint64) error { return nil })
 			want := textDocumentStateValueFromAnalysis(analysis)
-			wantBytes := encodeTextDocumentStateValue(want)
-			if err != nil || !reflect.DeepEqual(state, want) || !bytes.Equal(encodeTextDocumentStateValue(state), wantBytes) {
-				t.Fatalf("full state/bytes parity positions=%v offsets=%v err=%v", positions, offsets, err)
+			if err != nil || !reflect.DeepEqual(state, want) {
+				t.Fatalf("full state parity positions=%v offsets=%v err=%v", positions, offsets, err)
 			}
 			clear(doc)
 			clear(values[0].raw)
-			if !bytes.Equal(encodeTextDocumentStateValue(state), wantBytes) {
+			if !reflect.DeepEqual(state, want) {
 				t.Fatal("prepared term state borrowed input")
 			}
 		}

@@ -16,7 +16,6 @@ import (
 	treedb "github.com/snissn/gomap/TreeDB"
 	backenddb "github.com/snissn/gomap/TreeDB/db"
 	"github.com/snissn/gomap/TreeDB/internal/memtable"
-	"github.com/snissn/gomap/TreeDB/node"
 	"go.mongodb.org/mongo-driver/v2/bson"
 )
 
@@ -160,7 +159,7 @@ func TestNativeTextPublicCrashReplay(t *testing.T) {
 		os.Exit(0)
 	}
 	for _, format := range []DocumentFormat{DocumentFormatJSON, DocumentFormatBSON, DocumentFormatTemplateV1} {
-		for _, version := range []TextIndexVersion{TextIndexVersionV1, TextIndexVersionV2} {
+		for _, version := range []TextIndexVersion{TextIndexVersionV2} {
 			for _, profile := range []treedb.Profile{treedb.ProfileCommandWALDurable, treedb.ProfileCommandWALRelaxed} {
 				for _, mode := range []string{"singleton", "composite"} {
 					name := string(version) + "/" + string(profile) + "/" + mode
@@ -190,7 +189,7 @@ func TestNativeTextPublicCrashReplay(t *testing.T) {
 }
 
 func TestNativeTextPublicStatusConflict(t *testing.T) {
-	for _, version := range []TextIndexVersion{TextIndexVersionV1, TextIndexVersionV2} {
+	for _, version := range []TextIndexVersion{TextIndexVersionV2} {
 		t.Run(string(version), func(t *testing.T) { testNativeTextPublicStatusConflict(t, version) })
 	}
 }
@@ -272,7 +271,7 @@ func testNativeTextPublicStatusConflict(t *testing.T, version TextIndexVersion) 
 }
 
 func TestNativeTextPublicAdmissionCleanup(t *testing.T) {
-	for _, version := range []TextIndexVersion{TextIndexVersionV1, TextIndexVersionV2} {
+	for _, version := range []TextIndexVersion{TextIndexVersionV2} {
 		t.Run(string(version), func(t *testing.T) { testNativeTextPublicAdmissionCleanup(t, version) })
 	}
 }
@@ -466,10 +465,6 @@ func TestNativeTextPublicV2Lifecycle(t *testing.T) {
 	testNativeTextPublicLifecycle(t, TextIndexVersionV2)
 }
 
-func TestNativeTextPublicV1Lifecycle(t *testing.T) {
-	testNativeTextPublicLifecycle(t, TextIndexVersionV1)
-}
-
 func testNativeTextPublicLifecycle(t *testing.T, version TextIndexVersion) {
 	t.Helper()
 	for _, profile := range []treedb.Profile{treedb.ProfileCommandWALDurable, treedb.ProfileCommandWALRelaxed, treedb.ProfileNoWALFast} {
@@ -532,39 +527,21 @@ func testNativeTextPublicLifecycle(t *testing.T, version TextIndexVersion) {
 			}()
 			open(true)
 			status, err := collection.TextIndexStatus("content")
-			wantRoots := 7
-			if version == TextIndexVersionV1 {
-				wantRoots = 3
-			}
+			const wantRoots = 7
 			if err != nil || status.Version != version || !status.Ready || !status.Readable || !status.Writable || len(status.ActiveRootNames) != wantRoots {
 				t.Fatalf("versioned status=%+v err=%v", status, err)
 			}
 			doc := func(content string, x, y int) []byte {
-				payload := ""
-				if version == TextIndexVersionV1 {
-					payload = strings.Repeat("p", 8192)
-				}
-				return []byte(fmt.Sprintf(`{"tenant":"a","content":%q,"embedding":[%d,%d],"payload":%q}`, content, x, y, payload))
+				return []byte(fmt.Sprintf(`{"tenant":"a","content":%q,"embedding":[%d,%d],"payload":""}`, content, x, y))
 			}
 			if _, err := collection.InsertBatch([][]byte{[]byte("a"), []byte("b")}, [][]byte{doc("refund policy", 1, 0), doc("shipping policy", 0, 1)}); err != nil {
 				t.Fatal(err)
-			}
-			if version == TextIndexVersionV1 {
-				if err := owner.Checkpoint(); err != nil {
-					t.Fatal(err)
-				}
 			}
 			old, err := collection.OpenCollectionReadView()
 			if err != nil {
 				t.Fatal(err)
 			}
 			defer old.Close()
-			if version == TextIndexVersionV1 {
-				entry, err := old.nativeRead.getEntry([]byte("a"))
-				if err != nil || entry.Flags&node.FlagPointer == 0 {
-					t.Fatalf("physical pointer fixture flags=%d err=%v", entry.Flags, err)
-				}
-			}
 			search := func(query string, view *CollectionReadView, want ...string) {
 				t.Helper()
 				options := TextSearchOptions{IndexName: "content", Query: query, TopK: 8, IncludeDocuments: true}
@@ -612,16 +589,7 @@ func testNativeTextPublicLifecycle(t *testing.T, version TextIndexVersion) {
 					t.Fatalf("invalid BM25 ranking: %+v", ranked.Results)
 				}
 			}
-			if version == TextIndexVersionV1 {
-				// Maintained V1 deliberately refuses phrase/proximity queries;
-				// the V2 sibling proves the successful phrase contract.
-				_, err := collection.SearchText(TextSearchOptions{IndexName: "content", Phrase: &TextSearchPhraseQuery{Query: "refund policy"}, TopK: 8})
-				if !errors.Is(err, ErrTextIndexUnavailable) {
-					t.Fatalf("V1 phrase refusal=%v", err)
-				}
-			} else {
-				search(`"refund policy"`, nil, "a")
-			}
+			search(`"refund policy"`, nil, "a")
 			matched, modified, err := collection.Update([]byte("a"), func(current []byte) ([]byte, bool, error) {
 				if !bytes.Contains(current, []byte("refund")) {
 					return nil, false, fmt.Errorf("unexpected old document %s", current)

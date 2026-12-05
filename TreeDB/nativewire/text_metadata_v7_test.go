@@ -36,7 +36,7 @@ func textMetadataV7Fixture(format collections.DocumentFormat, version collection
 // The same declarations must cross Client -> Server -> catalog -> reopen -> Client.
 func TestTextMetadataV7PublicCreateListReopen(t *testing.T) {
 	for _, format := range []collections.DocumentFormat{collections.DocumentFormatJSON, collections.DocumentFormatBSON, collections.DocumentFormatTemplateV1} {
-		for _, version := range []collections.TextIndexVersion{collections.TextIndexVersionV1, collections.TextIndexVersionV2} {
+		for _, version := range []collections.TextIndexVersion{collections.TextIndexVersionV2} {
 			t.Run(string(format)+"/"+string(version), func(t *testing.T) {
 				dir := t.TempDir()
 				open := func() (*Client, *collections.CollectionManager, func()) {

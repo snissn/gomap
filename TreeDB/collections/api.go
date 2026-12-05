@@ -4356,16 +4356,6 @@ func (m *CollectionManager) buildCreateCollectionInitialTextV2Plan(meta Collecti
 	if len(meta.TextIndexes) == 0 {
 		return plan, nil
 	}
-	hasV2 := false
-	for _, idx := range meta.TextIndexes {
-		if idx.Version == TextIndexVersionV2 {
-			hasV2 = true
-			break
-		}
-	}
-	if !hasV2 {
-		return plan, nil
-	}
 	snap := m.db.AcquireSnapshot()
 	if snap == nil {
 		return nil, backenddb.ErrClosed
@@ -4377,9 +4367,6 @@ func (m *CollectionManager) buildCreateCollectionInitialTextV2Plan(meta Collecti
 	}
 	catalog := &collectionCatalog{meta: meta, roots: map[string]uint64{}}
 	for _, idx := range meta.TextIndexes {
-		if idx.Version != TextIndexVersionV2 {
-			continue
-		}
 		idxPlan, err := buildCreateTextV2IndexBackfillPlan(snap, catalog, idx, opts)
 		if err != nil {
 			resetCollectionTables(plan.tables)
@@ -28990,19 +28977,10 @@ func collectionRootStoragePolicyForDB(db *backenddb.DB, meta CollectionMeta, roo
 		}
 	}
 	for _, idx := range meta.TextIndexes {
-		if idx.Version == TextIndexVersionV2 {
-			switch rootName {
-			case collectionTextV2DocMapRootName(meta.Name, idx.Name), collectionTextV2PostingBlocksRootName(meta.Name, idx.Name), collectionTextV2NormBlocksRootName(meta.Name, idx.Name), collectionTextV2PositionsRootName(meta.Name, idx.Name):
-				return backendRootStoragePolicy(idx.StoragePolicy)
-			case collectionTextV2DocIDRootName(meta.Name, idx.Name), collectionTextV2TermsRootName(meta.Name, idx.Name), collectionTextV2GenerationsRootName(meta.Name, idx.Name):
-				return backendRootStoragePolicy(meta.Options.IndexStateStoragePolicy)
-			}
-			continue
-		}
 		switch rootName {
-		case collectionTextIndexRootName(meta.Name, idx.Name):
+		case collectionTextV2DocMapRootName(meta.Name, idx.Name), collectionTextV2PostingBlocksRootName(meta.Name, idx.Name), collectionTextV2NormBlocksRootName(meta.Name, idx.Name), collectionTextV2PositionsRootName(meta.Name, idx.Name):
 			return backendRootStoragePolicy(idx.StoragePolicy)
-		case collectionTextStateRootName(meta.Name, idx.Name), collectionTextStatsRootName(meta.Name, idx.Name):
+		case collectionTextV2DocIDRootName(meta.Name, idx.Name), collectionTextV2TermsRootName(meta.Name, idx.Name), collectionTextV2GenerationsRootName(meta.Name, idx.Name):
 			return backendRootStoragePolicy(meta.Options.IndexStateStoragePolicy)
 		}
 	}
@@ -29612,12 +29590,9 @@ func decodeCollectionMeta(raw []byte) (CollectionMeta, error) {
 		VectorIndexes: disk.VectorIndexes,
 		TextIndexes:   disk.TextIndexes,
 	}
-	// Metadata written before the text-index version field may omit `version`
-	// while still owning v1 roots. Preserve those existing on-disk indexes as v1;
-	// only new API declarations use the current default (v2).
-	for i := range meta.TextIndexes {
-		if meta.TextIndexes[i].Version == TextIndexVersionDefault {
-			meta.TextIndexes[i].Version = TextIndexVersionV1
+	for _, def := range meta.TextIndexes {
+		if def.Version != TextIndexVersionV2 {
+			return CollectionMeta{}, fmt.Errorf("%w: stored text index %q has retired or ambiguous version %q; use a fresh database directory", backenddb.ErrNativeSemanticUnsupported, def.Name, def.Version)
 		}
 	}
 	for _, def := range meta.VectorIndexes {

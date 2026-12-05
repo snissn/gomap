@@ -259,7 +259,7 @@ func TestSearchHybridScalarFilterRangeAndFailClosed2505(t *testing.T) {
 	if gotIDs := hybridResultIDs2505(ranged.Results); !slicesEqualStrings(gotIDs, []string{"doc-10", "doc-20"}) {
 		t.Fatalf("range result ids=%v want doc-10/doc-20 response=%+v", gotIDs, ranged)
 	}
-	if ranged.Stats.ScalarPrefilterIDs != 2 || ranged.Stats.ScalarFilterLookups != 1 || ranged.Stats.ScalarFilterInputIDs != 2 || ranged.Stats.ScalarFilterIntersectionSteps != 0 || ranged.Stats.ScalarFilterFinalIDs != 2 || ranged.Stats.ScalarFilterMatched != 2 || ranged.Stats.ScalarFilterRejected != 2 || ranged.Stats.FailClosed != 0 {
+	if ranged.Stats.ScalarPrefilterIDs != 2 || ranged.Stats.ScalarFilterLookups != 1 || ranged.Stats.ScalarFilterInputIDs != 2 || ranged.Stats.ScalarFilterIntersectionSteps != 0 || ranged.Stats.ScalarFilterFinalIDs != 2 || ranged.Stats.ScalarFilterMatched != 2 || ranged.Stats.ScalarFilterRejected+ranged.Stats.TextScalarPostingsRejected != 2 || ranged.Stats.FailClosed != 0 {
 		t.Fatalf("range stats=%+v want compatible one-lookup bounded scalar include/exclude", ranged.Stats)
 	}
 
@@ -370,7 +370,7 @@ func TestSearchHybridEmptyScalarAllowSetUsesIndexAnalyzer4766(t *testing.T) {
 	defer func() { _ = d.Close() }()
 	if _, _, err := col.CreateTextIndex(TextIndexDefinition{
 		Name:            "stopwords",
-		Version:         TextIndexVersionV1,
+		Version:         TextIndexVersionV2,
 		AnalyzerOptions: &TextAnalyzerOptions{StopWords: []string{"why"}},
 		Fields:          []TextIndexField{{Field: "title"}, {Field: "body"}},
 	}); err != nil {
@@ -836,7 +836,7 @@ func openHybridScalarSearchExecutorFixture2505(tb testing.TB, rows []hybridSearc
 		_ = d.Close()
 		tb.Fatalf("CreateIndex kind: %v", err)
 	}
-	if _, _, err := col.CreateTextIndex(TextIndexDefinition{Name: "lexical", Version: TextIndexVersionV1, Fields: []TextIndexField{{Field: "title", Weight: 3}, {Field: "body"}}, StorePositions: true}); err != nil {
+	if _, _, err := col.CreateTextIndex(TextIndexDefinition{Name: "lexical", Version: TextIndexVersionV2, Fields: []TextIndexField{{Field: "title", Weight: 3}, {Field: "body"}}, StorePositions: true}); err != nil {
 		_ = d.Close()
 		tb.Fatalf("CreateTextIndex: %v", err)
 	}

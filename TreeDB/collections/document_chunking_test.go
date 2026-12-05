@@ -50,7 +50,7 @@ func openChunkingTestCollection(t *testing.T) (string, *backenddb.DB, *Collectio
 	}
 	if _, _, err := col.CreateTextIndex(TextIndexDefinition{
 		Name:           "lexical",
-		Version:        TextIndexVersionV1,
+		Version:        TextIndexVersionV2,
 		Fields:         []TextIndexField{{Field: "body"}},
 		StorePositions: true,
 	}); err != nil {

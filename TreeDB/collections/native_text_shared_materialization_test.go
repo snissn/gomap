@@ -1,7 +1,6 @@
 package collections
 
 import (
-	"bytes"
 	"errors"
 	"math"
 	"reflect"
@@ -35,9 +34,9 @@ func TestNativeTextSharedMaterializationParity(t *testing.T) {
 				if err != nil || admitted == 0 {
 					t.Fatalf("prepare: %v", err)
 				}
-				want := encodeTextDocumentStateValue(textDocumentStateValueFromAnalysis(analysis))
+				want := textDocumentStateValueFromAnalysis(analysis)
 				clear(doc)
-				if got := encodeTextDocumentStateValue(state); !bytes.Equal(got, want) {
+				if !reflect.DeepEqual(state, want) {
 					t.Fatalf("state/encoder mismatch positions=%v offsets=%v input=%q", positions, offsets, content)
 				}
 			}
@@ -189,14 +188,14 @@ func TestNativeTextSharedMaterializationDefinitions(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	firstBytes := encodeTextDocumentStateValue(first)
+	firstCopy := textDocumentStateValue{Fields: append([]textDocumentFieldState(nil), first.Fields...)}
 	def.AnalyzerOptions = &TextAnalyzerOptions{StopWords: []string{"refund"}}
 	second, err := nativeTextPrepareCurrent(def, values[:], func(uint64) error { return nil })
 	if err != nil {
 		t.Fatal(err)
 	}
 	clear(doc)
-	if !bytes.Equal(encodeTextDocumentStateValue(first), firstBytes) || bytes.Equal(encodeTextDocumentStateValue(second), firstBytes) {
+	if !reflect.DeepEqual(first, firstCopy) || reflect.DeepEqual(second, firstCopy) {
 		t.Fatal("definition-local state reused or analyzer options lost")
 	}
 }

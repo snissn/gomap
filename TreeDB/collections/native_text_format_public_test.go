@@ -21,7 +21,7 @@ import (
 // the collection preparer assigns persisted and newly staged template definitions.
 func TestNativeTextPublicStoredFormats(t *testing.T) {
 	for _, format := range []DocumentFormat{DocumentFormatBSON, DocumentFormatTemplateV1} {
-		for _, version := range []TextIndexVersion{TextIndexVersionV1, TextIndexVersionV2} {
+		for _, version := range []TextIndexVersion{TextIndexVersionV2} {
 			for _, route := range []string{"legacy", "native", "legacy-import"} {
 				t.Run(string(format)+"/"+string(version)+"/"+route, func(t *testing.T) {
 					native := route == "native"

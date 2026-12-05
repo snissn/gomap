@@ -5,11 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"runtime"
-	"slices"
 	"sort"
 	"sync"
 	"sync/atomic"
-	"unsafe"
 
 	backenddb "github.com/snissn/gomap/TreeDB/db"
 	"github.com/snissn/gomap/TreeDB/internal/memtable"
@@ -21,7 +19,6 @@ type textDocumentMutation struct {
 	deleteOld   bool
 	newDocument []byte
 	preparedNew *textDocumentStateValue
-	preparedOld *textDocumentStateValue
 	setNew      bool
 }
 
@@ -118,83 +115,7 @@ func appendSingleTextIndexMutationDeltas(
 	policies *[]backenddb.OrderedRootStoragePolicy,
 	deltaTables *[]memtable.Table,
 ) error {
-	if def.Version == TextIndexVersionV2 {
-		return appendSingleTextV2IndexMutationDeltas(snap, catalog, opts, def, mutations, rootNames, baseRootIDs, policies, deltaTables)
-	}
-	postingsRootName := collectionTextIndexRootName(catalog.meta.Name, def.Name)
-	stateRootName := collectionTextStateRootName(catalog.meta.Name, def.Name)
-	statsRootName := collectionTextStatsRootName(catalog.meta.Name, def.Name)
-	postingsTable := opts.newTextTable(0)
-	stateTable := opts.newTextTable(len(mutations))
-	statsDelta := textStatsDelta{Terms: textValues[textStatsTermDelta]{admit: opts.textMaterializationAdmit}, Fields: textValues[textStatsFieldDelta]{admit: opts.textMaterializationAdmit}, PostingBlocks: textValues[int64]{admit: opts.textMaterializationAdmit}}
-	success := false
-	defer func() {
-		if success {
-			return
-		}
-		resetCollectionRunTable(postingsTable)
-		resetCollectionRunTable(stateTable)
-	}()
-
-	for _, mutation := range mutations {
-		if len(mutation.documentID) == 0 {
-			return errors.New("collections: text index maintenance document id cannot be empty")
-		}
-		if mutation.deleteOld {
-			oldState, err := loadTextDocumentStateForMutation(snap, catalog, def, mutation.documentID, mutation.oldDocument, opts, mutation.preparedOld)
-			if err != nil {
-				return err
-			}
-			if _, err := deleteTextPostingsForDocument(postingsTable, mutation.documentID, oldState, opts.textMaterializationAdmit); err != nil {
-				return err
-			}
-			stateTable.DeleteSteal(encodeTextStateKey(mutation.documentID))
-			if _, err := statsDelta.addState(oldState, -1); err != nil {
-				return err
-			}
-		}
-		if mutation.setNew {
-			newState, newAnalysis, err := textMutationNewStateAndAnalysis(def, mutation, opts)
-			if err != nil {
-				return err
-			}
-			if opts.textMaterializationAdmit != nil {
-				if err := addNativeTextPostingsForState(postingsTable, mutation.documentID, newState, opts.textMaterializationAdmit); err != nil {
-					return err
-				}
-			} else {
-				addTextPostingsForDocument(postingsTable, mutation.documentID, newAnalysis)
-			}
-			stateTable.SetSteal(encodeTextStateKey(mutation.documentID), encodeTextDocumentStateValue(newState))
-			if _, err := statsDelta.addState(newState, 1); err != nil {
-				return err
-			}
-		}
-	}
-
-	statsTable := opts.newTextTable(0)
-	if err := buildTextStatsDeltaTable(snap, catalog, statsRootName, statsDelta, statsTable); err != nil {
-		resetCollectionRunTable(statsTable)
-		return err
-	}
-	if postingsTable.Len() > 0 {
-		postingsTable.Freeze()
-		appendTextRootDelta(rootNames, baseRootIDs, policies, deltaTables, postingsRootName, catalog.rootID(postingsRootName), mustBackendTextRootStoragePolicy(def.StoragePolicy), postingsTable)
-		postingsTable = nil
-	}
-	if stateTable.Len() > 0 {
-		stateTable.Freeze()
-		appendTextRootDelta(rootNames, baseRootIDs, policies, deltaTables, stateRootName, catalog.rootID(stateRootName), opts.indexStateStoragePolicy, stateTable)
-		stateTable = nil
-	}
-	if statsTable.Len() > 0 {
-		statsTable.Freeze()
-		appendTextRootDelta(rootNames, baseRootIDs, policies, deltaTables, statsRootName, catalog.rootID(statsRootName), opts.indexStateStoragePolicy, statsTable)
-	} else {
-		resetCollectionRunTable(statsTable)
-	}
-	success = true
-	return nil
+	return appendSingleTextV2IndexMutationDeltas(snap, catalog, opts, def, mutations, rootNames, baseRootIDs, policies, deltaTables)
 }
 
 func appendTextRootDelta(rootNames *[]string, baseRootIDs map[string]uint64, policies *[]backenddb.OrderedRootStoragePolicy, deltaTables *[]memtable.Table, rootName string, baseRootID uint64, policy backenddb.OrderedRootStoragePolicy, table memtable.Table) {
@@ -972,73 +893,6 @@ func textMutationNewStateAndAnalysis(def TextIndexDefinition, mutation textDocum
 	return analyzeTextIndexStoredDocumentWithAnalysis(def, mutation.newDocument, opts)
 }
 
-func loadTextDocumentStateForMutation(snap *backenddb.Snapshot, catalog *collectionCatalog, def TextIndexDefinition, documentID, fallbackDocument []byte, opts collectionOptions, preparedOld *textDocumentStateValue) (textDocumentStateValue, error) {
-	stateRootName := collectionTextStateRootName(catalog.meta.Name, def.Name)
-	stateKey := encodeTextStateKey(documentID)
-	raw, ok, err := textMutationCodecRecordAtRoot(snap, catalog, stateRootName, stateKey)
-	if err != nil {
-		return textDocumentStateValue{}, err
-	}
-	if ok {
-		if catalog.nativeText != nil && catalog.nativeText.mutationCodecs {
-			state, err := decodeTextDocumentStateValueAdmitted(raw, catalog.nativeText.admit)
-			if err != nil {
-				return textDocumentStateValue{}, err
-			}
-			// The opening-derived downstream promise applies only to exactly
-			// that state. Arbitrary parseable persisted state retains the
-			// original general record envelope before any reducer key/table
-			// effect. This does not reject mismatches or refund decode custody.
-			if preparedOld == nil || !textDocumentStatesEqual(state, *preparedOld) {
-				if err := catalog.nativeText.admitRecord(memtable.COWAllocationCharge(uint64(len(raw)))); err != nil {
-					return textDocumentStateValue{}, err
-				}
-			}
-			return state, nil
-		}
-		return decodeTextDocumentStateValue(raw)
-	}
-	if fallbackDocument != nil {
-		return analyzeTextIndexStoredDocument(def, fallbackDocument, opts)
-	}
-	return textDocumentStateValue{}, errMalformedTextStorage("missing text-state for collection %q index %q document %q", catalog.meta.Name, def.Name, string(documentID))
-}
-
-// Equality borrows both owned states and allocates no lookup or sorting lane.
-// Check every decoded member, including zero-term fields and zero-frequency
-// terms. A different ordering simply keeps the conservative general promise.
-func textDocumentStatesEqual(a, b textDocumentStateValue) bool {
-	if len(a.Fields) != len(b.Fields) {
-		return false
-	}
-	for i, field := range a.Fields {
-		other := b.Fields[i]
-		if field.Field != other.Field || field.Length != other.Length || len(field.Terms) != len(other.Terms) {
-			return false
-		}
-		for j, term := range field.Terms {
-			compared := other.Terms[j]
-			if term.Term != compared.Term || term.Frequency != compared.Frequency || !slices.Equal(term.Positions, compared.Positions) || !slices.Equal(term.Offsets, compared.Offsets) {
-				return false
-			}
-		}
-	}
-	return true
-}
-
-func deleteTextPostingsForDocument(table memtable.Table, documentID []byte, state textDocumentStateValue, admit func(uint64) error) (int, error) {
-	if table == nil {
-		return 0, nil
-	}
-	terms, err := textDocumentStateTerms(state, admit)
-	if err != nil {
-		return 0, err
-	}
-	for _, term := range terms {
-		table.DeleteSteal(encodeTextPostingKey(term, documentID))
-	}
-	return len(terms), nil
-}
 func textDocumentStateTerms(state textDocumentStateValue, admit func(uint64) error) ([]string, error) {
 	seen := textValues[struct{}]{admit: admit}
 	for _, field := range state.Fields {
@@ -1054,32 +908,6 @@ func textDocumentStateTerms(state textDocumentStateValue, admit func(uint64) err
 	}
 	sort.Strings(terms)
 	return terms, nil
-}
-func addNativeTextPostingsForState(table memtable.Table, id []byte, state textDocumentStateValue, admit func(uint64) error) error {
-	byTerm := textValues[textPostingValue]{admit: admit}
-	for _, field := range state.Fields {
-		for _, term := range field.Terms {
-			posting := byTerm.get(term.Term)
-			posting.TermFrequency += term.Frequency
-			var err error
-			posting.Fields, err = appendTextConstructor(posting.Fields, textPostingFieldValue{Field: field.Field, Frequency: term.Frequency, Positions: term.Positions, Offsets: term.Offsets}, admit)
-			if err != nil {
-				return err
-			}
-			if err = byTerm.set(term.Term, posting); err != nil {
-				return err
-			}
-		}
-	}
-	terms, err := byTerm.keys()
-	if err != nil {
-		return err
-	}
-	sort.Strings(terms)
-	for _, term := range terms {
-		table.SetSteal(encodeTextPostingKey(term, id), encodeTextPostingValue(byTerm.get(term)))
-	}
-	return nil
 }
 
 func textAnalysisFromDocumentState(state textDocumentStateValue) textAnalyzedDocument {
@@ -1284,121 +1112,6 @@ func signedTextDeltaUint64(value uint64, sign int64) int64 {
 		return int64(^uint64(0) >> 1)
 	}
 	return int64(value)
-}
-
-func buildTextStatsDeltaTable(snap *backenddb.Snapshot, catalog *collectionCatalog, rootName string, delta textStatsDelta, table memtable.Table) error {
-	if table == nil {
-		return nil
-	}
-	if delta.Documents != 0 {
-		current, err := readTextStatsCorpusAtRoot(snap, catalog, rootName)
-		if err != nil {
-			return err
-		}
-		next, err := applySignedTextDelta(current.DocumentCount, delta.Documents, "text-stats corpus document count")
-		if err != nil {
-			return err
-		}
-		table.SetSteal(encodeTextStatsCorpusKey(), encodeTextStatsCorpusValue(textStatsCorpusValue{DocumentCount: next}))
-	}
-	if err := admitLocalIDArray(delta.Terms.admit, delta.Terms.len(), uint64(unsafe.Sizeof(string("")))); err != nil {
-		return err
-	}
-	terms := make([]string, 0, delta.Terms.len())
-	for term, termDelta := range delta.Terms.all {
-		if termDelta.DocumentFrequency == 0 && termDelta.TotalTermFrequency == 0 {
-			continue
-		}
-		terms = append(terms, term)
-	}
-	sort.Strings(terms)
-	for _, term := range terms {
-		termDelta := delta.Terms.get(term)
-		current, err := readTextStatsTermAtRoot(snap, catalog, rootName, term)
-		if err != nil {
-			return err
-		}
-		df, err := applySignedTextDelta(current.DocumentFrequency, termDelta.DocumentFrequency, "text-stats term document frequency")
-		if err != nil {
-			return err
-		}
-		tf, err := applySignedTextDelta(current.TotalTermFrequency, termDelta.TotalTermFrequency, "text-stats term total frequency")
-		if err != nil {
-			return err
-		}
-		key := encodeTextStatsTermKey(term)
-		if df == 0 && tf == 0 {
-			table.DeleteSteal(key)
-		} else {
-			table.SetSteal(key, encodeTextStatsTermValue(textStatsTermValue{DocumentFrequency: df, TotalTermFrequency: tf}))
-		}
-	}
-	if err := admitLocalIDArray(delta.Fields.admit, delta.Fields.len(), uint64(unsafe.Sizeof(string("")))); err != nil {
-		return err
-	}
-	fields := make([]string, 0, delta.Fields.len())
-	for field, fieldDelta := range delta.Fields.all {
-		if fieldDelta.DocumentCount == 0 && fieldDelta.TotalTokenCount == 0 {
-			continue
-		}
-		fields = append(fields, field)
-	}
-	sort.Strings(fields)
-	for _, field := range fields {
-		fieldDelta := delta.Fields.get(field)
-		current, err := readTextStatsFieldAtRoot(snap, catalog, rootName, field)
-		if err != nil {
-			return err
-		}
-		docs, err := applySignedTextDelta(current.DocumentCount, fieldDelta.DocumentCount, "text-stats field document count")
-		if err != nil {
-			return err
-		}
-		tokens, err := applySignedTextDelta(current.TotalTokenCount, fieldDelta.TotalTokenCount, "text-stats field token count")
-		if err != nil {
-			return err
-		}
-		key := encodeTextStatsFieldKey(field)
-		if docs == 0 && tokens == 0 {
-			table.DeleteSteal(key)
-		} else {
-			table.SetSteal(key, encodeTextStatsFieldValue(textStatsFieldValue{DocumentCount: docs, TotalTokenCount: tokens}))
-		}
-	}
-	return nil
-}
-
-func readTextStatsCorpusAtRoot(snap *backenddb.Snapshot, catalog *collectionCatalog, rootName string) (textStatsCorpusValue, error) {
-	raw, ok, err := textMutationCodecRecordAtRoot(snap, catalog, rootName, encodeTextStatsCorpusKey())
-	if err != nil {
-		return textStatsCorpusValue{}, err
-	}
-	if !ok {
-		return textStatsCorpusValue{}, nil
-	}
-	return decodeTextStatsCorpusValue(raw)
-}
-
-func readTextStatsTermAtRoot(snap *backenddb.Snapshot, catalog *collectionCatalog, rootName, term string) (textStatsTermValue, error) {
-	raw, ok, err := textMutationCodecRecordAtRoot(snap, catalog, rootName, encodeTextStatsTermKey(term))
-	if err != nil {
-		return textStatsTermValue{}, err
-	}
-	if !ok {
-		return textStatsTermValue{}, nil
-	}
-	return decodeTextStatsTermValue(raw)
-}
-
-func readTextStatsFieldAtRoot(snap *backenddb.Snapshot, catalog *collectionCatalog, rootName, field string) (textStatsFieldValue, error) {
-	raw, ok, err := textMutationCodecRecordAtRoot(snap, catalog, rootName, encodeTextStatsFieldKey(field))
-	if err != nil {
-		return textStatsFieldValue{}, err
-	}
-	if !ok {
-		return textStatsFieldValue{}, nil
-	}
-	return decodeTextStatsFieldValue(raw)
 }
 
 func applySignedTextDelta(current uint64, delta int64, label string) (uint64, error) {

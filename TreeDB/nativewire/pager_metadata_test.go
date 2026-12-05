@@ -35,7 +35,7 @@ func TestPagerMetadataReportingPreservesCreatePolicy(t *testing.T) {
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			meta := textMetadataV7Fixture(collections.DocumentFormatJSON, collections.TextIndexVersionV1)
+			meta := textMetadataV7Fixture(collections.DocumentFormatJSON, collections.TextIndexVersionV2)
 			if tc.version == 6 {
 				meta.TextIndexes = nil
 			}

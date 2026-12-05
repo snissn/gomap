@@ -110,7 +110,7 @@ func TestTextV2ContractCounterGuardrails2623(t *testing.T) {
 	if err != nil {
 		t.Fatalf("SearchHybridTextCandidates: %v", err)
 	}
-	if candidates.Stats.DocumentsFetched != 0 || candidates.Stats.FullDocumentScanFallbacks != 0 || candidates.Stats.TextStateLookups == 0 || candidates.Stats.TextNormLookups == 0 {
+	if candidates.Stats.DocumentsFetched != 0 || candidates.Stats.FullDocumentScanFallbacks != 0 || candidates.Stats.TextStateLookups != 0 || candidates.Stats.TextNormLookups == 0 {
 		t.Fatalf("candidate stats=%+v want zero-doc candidate counters", candidates.Stats)
 	}
 
@@ -1138,7 +1138,7 @@ func createTextV2ContractCollection2623(tb testing.TB, d *backenddb.DB, withText
 func textV2ContractIndexDefinition2623() TextIndexDefinition {
 	return TextIndexDefinition{
 		Name:    textV2ContractIndexName2623,
-		Version: TextIndexVersionV1,
+		Version: TextIndexVersionV2,
 		Fields: []TextIndexField{
 			{Field: "title", Weight: 3},
 			{Field: "body"},

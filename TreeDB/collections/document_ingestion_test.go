@@ -69,7 +69,7 @@ func openIngestTestCollection(t testing.TB, dims int) (string, *backenddb.DB, *C
 	}
 	if _, _, err := col.CreateTextIndex(TextIndexDefinition{
 		Name:           "lexical",
-		Version:        TextIndexVersionV1,
+		Version:        TextIndexVersionV2,
 		Fields:         []TextIndexField{{Field: "body"}},
 		StorePositions: true,
 	}); err != nil {
@@ -104,7 +104,7 @@ func openCommandWALIngestTestCollection(t testing.TB, dims int) (string, *backen
 		t.Fatalf("OpenCollection setup: %v", err)
 	}
 	if _, _, err := col.CreateTextIndex(TextIndexDefinition{
-		Name: "lexical", Version: TextIndexVersionV1, Fields: []TextIndexField{{Field: "body"}}, StorePositions: true,
+		Name: "lexical", Version: TextIndexVersionV2, Fields: []TextIndexField{{Field: "body"}}, StorePositions: true,
 	}); err != nil {
 		t.Fatalf("CreateTextIndex: %v", err)
 	}

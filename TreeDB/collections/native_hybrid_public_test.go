@@ -50,7 +50,7 @@ func requireNativeHybridResult(t *testing.T, c *Collection, opts HybridSearchOpt
 // Real public JSON owners preserve V1/V2 lexical scoring/filtering and one-cut
 // final projection, including a cold physical import with logical sequence zero.
 func TestNativeHybridPublicLifecycle(t *testing.T) {
-	for _, version := range []TextIndexVersion{TextIndexVersionV1, TextIndexVersionV2} {
+	for _, version := range []TextIndexVersion{TextIndexVersionV2} {
 		for _, profile := range []treedb.Profile{treedb.ProfileCommandWALDurable, treedb.ProfileCommandWALRelaxed, treedb.ProfileNoWALFast} {
 			t.Run(string(version)+"/"+string(profile), func(t *testing.T) {
 				dir := t.TempDir()
