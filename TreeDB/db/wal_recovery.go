@@ -751,7 +751,7 @@ func applyCommandWALFrame(db *DB, env commitlog.CommandEnvelope, ridMap map[uint
 	switch env.Kind {
 	case commitlog.CommandKindCollectionDeleteBatchByID:
 		workstats.Replay.DeleteFrames.Add(1)
-	case commitlog.CommandKindCollectionInsertBatchByID, commitlog.CommandKindCollectionUpdateBatchByID, commitlog.CommandKindCollectionReplaceSourceByID:
+	case commitlog.CommandKindCollectionInsertBatchByID, commitlog.CommandKindCollectionUpdateBatchByID, commitlog.CommandKindCollectionReplaceSourceByID, commitlog.CommandKindCollectionTxnBatch:
 		switch env.PayloadFormat {
 		case commitlog.PayloadFormatCollectionTypedBatchByIDV1, commitlog.PayloadFormatCollectionTypedSourceByIDV1, commitlog.PayloadFormatCollectionTypedMetadataByIDV1:
 			workstats.Replay.TypedPayloadFrames.Add(1)

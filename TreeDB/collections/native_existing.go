@@ -386,6 +386,21 @@ func (c *Collection) openNativeReadView() (*CollectionReadView, error) {
 	return &CollectionReadView{collection: c, nativeRead: read, nativeLease: lease}, nil
 }
 
+func (c *Collection) openNativeReadViewFromCapture(capture backenddb.NativeSemanticCapture) (*CollectionReadView, error) {
+	if c.manager.isClosing() {
+		return nil, backenddb.ErrClosed
+	}
+	read, err := c.nativeJSON.captureFromSharedCapture(capture, c.name)
+	if err != nil {
+		return nil, err
+	}
+	lease, err := capture.NativeAllocator().AdmitNativeBytes(memtable.COWAllocationCharge(uint64(unsafe.Sizeof(CollectionReadView{}))))
+	if err != nil {
+		return nil, errors.Join(err, read.Close())
+	}
+	return &CollectionReadView{collection: c, nativeRead: read, nativeLease: lease}, nil
+}
+
 // InspectNativeMeta borrows the current pinned native semantic cut and invokes
 // fn with a read-only view of the collection's CollectionMeta without
 // allocating a CollectionReadView, capturing a new handle, or copying
