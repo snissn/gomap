@@ -218,7 +218,7 @@ func (m *CollectionManager) changeStreamEnabled() bool {
 //
 // Strict global lock order:
 //
-//	txnCommitMu -> schemaMu -> mutationMu -> domain.mu -> changeStreamCommitMu -> hub.mu
+//	txnCommitMu -> schemaMu -> mutationMu -> vectorDDLMutationMu -> domain.mu -> changeStreamCommitMu -> hub.mu
 //
 // Inactive fast path: acquires changeStreamCommitMu.RLock() (0 B/op) so
 // concurrent inactive commits run in parallel while Watch /

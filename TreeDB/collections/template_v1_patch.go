@@ -2849,13 +2849,7 @@ func (c *Collection) updateTemplateV1PatchBatchValidated(items []TemplateV1Patch
 		}
 	}
 	if c.nativeJSON != nil {
-		csCaptured, csExclusive := c.manager.enterChangeStreamCommit()
-		results, stats, err := c.nativeUpdateTemplateV1PatchBatch(items, trustedRowSchema)
-		if (err == nil || backenddb.CommitPublicationAccepted(err) || errors.Is(err, ErrCommitAmbiguous)) && csCaptured {
-			c.emitTemplateV1PatchBatchChangeEvents(items, results)
-		}
-		c.manager.exitChangeStreamCommit(csExclusive)
-		return results, stats, err
+		return c.nativeUpdateTemplateV1PatchBatch(items, trustedRowSchema)
 	}
 	return c.legacyUpdateTemplateV1PatchBatch(items, trustedRowSchema)
 }
@@ -2973,7 +2967,14 @@ func (c *Collection) nativeUpdateTemplateV1PatchBatchCommit(items []TemplateV1Pa
 		return nil, TemplateV1PatchStats{}, false, err
 	}
 	if len(tx.members) != 0 {
-		if err = tx.commitNativePlanWithJournal(false, nil, false, nil, nil, nil, nil, nil); err != nil {
+		csCaptured, csExclusive := c.manager.enterChangeStreamCommit()
+		err = tx.commitNativePlanWithJournal(false, nil, false, nil, nil, nil, nil, nil)
+		accepted := err == nil || backenddb.CommitPublicationAccepted(err) || errors.Is(err, ErrCommitAmbiguous)
+		if accepted && csCaptured {
+			c.emitTemplateV1PatchBatchChangeEvents(items, results)
+		}
+		c.manager.exitChangeStreamCommit(csExclusive)
+		if err != nil {
 			return nil, TemplateV1PatchStats{}, false, err
 		}
 		committed = true

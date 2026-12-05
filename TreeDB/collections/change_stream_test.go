@@ -2050,3 +2050,252 @@ func TestChangeStream_PausedUpdateCallbackEmitsAfterWatchOpens(t *testing.T) {
 	t.Run("legacy", func(t *testing.T) { run(t, false) })
 	t.Run("native", func(t *testing.T) { run(t, true) })
 }
+
+func TestChangeStream_NativeVectorIndexConcurrentInsertAndUpdateNoDeadlock(t *testing.T) {
+	opts := nativeTypedGroupOptions(t.TempDir())
+	owner, err := treedb.Open(opts)
+	if err != nil {
+		t.Fatalf("treedb.Open: %v", err)
+	}
+	defer func() { _ = owner.Close() }()
+	backend, err := owner.NativeSemanticBackend()
+	if err != nil {
+		t.Fatalf("NativeSemanticBackend: %v", err)
+	}
+	mgr := NewCollectionManager(backend)
+	defer func() { _ = mgr.Close() }()
+
+	const colName = "vec_cs_concurrent"
+	meta := &CollectionMeta{
+		Name: colName,
+		Options: CollectionOptions{
+			ColumnStore: &ColumnStoreConfig{
+				Enabled:                 true,
+				RetainedPayload:         ColumnRetainedPayloadFull,
+				RetainedPayloadEncoding: ColumnRetainedPayloadEncodingJSON,
+				Columns: []ColumnStoreColumn{{
+					Name:       "embedding",
+					Path:       "embedding",
+					ValueType:  ColumnStoreValueFloat32Vector,
+					VectorDims: 2,
+					Owner:      TypedStorageOwnerColumnPart,
+				}},
+			},
+		},
+		VectorIndexes: []VectorIndexDefinition{{
+			Name:       "vec",
+			Field:      "embedding",
+			Dimensions: 2,
+			Metric:     VectorMetricCosine,
+			Strategy:   VectorIndexStrategyColumnGraph,
+		}},
+	}
+	if _, err := mgr.CreateCollection(meta); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection(colName)
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+
+	const seedCount = 4
+	for i := 0; i < seedCount; i++ {
+		id := []byte(fmt.Sprintf("seed-%d", i))
+		doc := []byte(`{"embedding":[1,0],"v":0}`)
+		if _, err := col.Insert(id, doc); err != nil {
+			t.Fatalf("seed Insert(%s): %v", id, err)
+		}
+	}
+
+	cs, err := mgr.Watch(context.Background(), WatchOptions{
+		Collection: colName,
+		BufferSize: 512,
+	})
+	if err != nil {
+		t.Fatalf("Watch: %v", err)
+	}
+	defer func() { _ = cs.Close() }()
+
+	// Phase 1: deterministic AB-BA lock-order check between Update (holds
+	// vectorDDLMutationMu before acquiring changeStreamCommitMu) and Insert.
+	inUpdate := make(chan struct{})
+	var inUpdateOnce sync.Once
+	updateErrCh := make(chan error, 1)
+	insertErrCh := make(chan error, 1)
+
+	go func() {
+		matched, modified, err := col.Update([]byte("seed-0"), func(cur []byte) ([]byte, bool, error) {
+			inUpdateOnce.Do(func() { close(inUpdate) })
+			time.Sleep(25 * time.Millisecond)
+			return []byte(`{"embedding":[1,0],"v":1}`), true, nil
+		})
+		if err != nil {
+			updateErrCh <- err
+			return
+		}
+		if !matched || !modified {
+			updateErrCh <- fmt.Errorf("expected matched+modified, got matched=%v modified=%v", matched, modified)
+			return
+		}
+		updateErrCh <- nil
+	}()
+
+	select {
+	case <-inUpdate:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for Update callback to start")
+	}
+
+	go func() {
+		_, err := col.Insert([]byte("det-ins"), []byte(`{"embedding":[0,1],"v":1}`))
+		insertErrCh <- err
+	}()
+
+	deadline := time.After(5 * time.Second)
+	select {
+	case err := <-updateErrCh:
+		if err != nil {
+			t.Fatalf("Phase 1 Update: %v", err)
+		}
+	case <-deadline:
+		t.Fatal("deadlock detected: Phase 1 Update timed out while concurrent Insert ran")
+	}
+	select {
+	case err := <-insertErrCh:
+		if err != nil {
+			t.Fatalf("Phase 1 Insert: %v", err)
+		}
+	case <-deadline:
+		t.Fatal("deadlock detected: Phase 1 Insert timed out while concurrent Update ran")
+	}
+
+	// Phase 2: concurrent Insert, InsertBatch, Update, and UpdateBatch under -race.
+	const (
+		singleInserts = 12
+		batchRounds   = 6
+		batchSize     = 3
+		singleUpdates = 12
+		batchUpdates  = 6
+	)
+	expectedInserts := 1 + singleInserts + batchRounds*batchSize
+	expectedUpdates := 1 + singleUpdates + batchUpdates*2
+
+	var wg sync.WaitGroup
+	errCh := make(chan error, 8)
+	wg.Add(4)
+
+	go func() {
+		defer wg.Done()
+		for i := 0; i < singleInserts; i++ {
+			id := []byte(fmt.Sprintf("ins-%d", i))
+			doc := []byte(fmt.Sprintf(`{"embedding":[1,0],"v":%d}`, i))
+			if _, err := col.Insert(id, doc); err != nil {
+				errCh <- fmt.Errorf("Insert %s: %w", id, err)
+				return
+			}
+		}
+	}()
+
+	go func() {
+		defer wg.Done()
+		for r := 0; r < batchRounds; r++ {
+			ids := make([][]byte, batchSize)
+			docs := make([][]byte, batchSize)
+			for j := 0; j < batchSize; j++ {
+				ids[j] = []byte(fmt.Sprintf("bins-%d-%d", r, j))
+				docs[j] = []byte(fmt.Sprintf(`{"embedding":[0,1],"v":%d}`, r*batchSize+j))
+			}
+			if _, err := col.InsertBatch(ids, docs); err != nil {
+				errCh <- fmt.Errorf("InsertBatch round %d: %w", r, err)
+				return
+			}
+		}
+	}()
+
+	go func() {
+		defer wg.Done()
+		for i := 0; i < singleUpdates; i++ {
+			id := []byte(fmt.Sprintf("seed-%d", i%2))
+			v := i + 10
+			matched, modified, err := col.Update(id, func(cur []byte) ([]byte, bool, error) {
+				return []byte(fmt.Sprintf(`{"embedding":[1,0],"v":%d}`, v)), true, nil
+			})
+			if err != nil {
+				errCh <- fmt.Errorf("Update %s: %w", id, err)
+				return
+			}
+			if !matched || !modified {
+				errCh <- fmt.Errorf("Update %s: matched=%v modified=%v", id, matched, modified)
+				return
+			}
+		}
+	}()
+
+	go func() {
+		defer wg.Done()
+		for i := 0; i < batchUpdates; i++ {
+			v := i + 100
+			items := []UpdateBatchItem{
+				{
+					DocumentID: []byte("seed-2"),
+					Update: func(cur []byte) ([]byte, bool, error) {
+						return []byte(fmt.Sprintf(`{"embedding":[0,1],"v":%d}`, v)), true, nil
+					},
+				},
+				{
+					DocumentID: []byte("seed-3"),
+					Update: func(cur []byte) ([]byte, bool, error) {
+						return []byte(fmt.Sprintf(`{"embedding":[0,1],"v":%d}`, v)), true, nil
+					},
+				},
+			}
+			res, err := col.UpdateBatch(items)
+			if err != nil {
+				errCh <- fmt.Errorf("UpdateBatch round %d: %w", i, err)
+				return
+			}
+			if len(res) != 2 || !res[0].Modified || !res[1].Modified {
+				errCh <- fmt.Errorf("UpdateBatch round %d unexpected results: %+v", i, res)
+				return
+			}
+		}
+	}()
+
+	done := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(15 * time.Second):
+		t.Fatal("deadlock detected: concurrent Insert/InsertBatch/Update/UpdateBatch timed out")
+	}
+	close(errCh)
+	for err := range errCh {
+		t.Fatal(err)
+	}
+
+	gotInserts := 0
+	gotUpdates := 0
+	totalExpected := expectedInserts + expectedUpdates
+	for i := 0; i < totalExpected; i++ {
+		ev := nextChangeEventWithTimeout(t, cs, 2*time.Second)
+		if ev.Collection != colName {
+			t.Fatalf("event %d: unexpected collection %q", i, ev.Collection)
+		}
+		switch ev.OperationType {
+		case ChangeOpInsert:
+			gotInserts++
+		case ChangeOpUpdate:
+			gotUpdates++
+		default:
+			t.Fatalf("event %d: unexpected op %q", i, ev.OperationType)
+		}
+	}
+	if gotInserts != expectedInserts || gotUpdates != expectedUpdates {
+		t.Fatalf("event count mismatch: inserts=%d (want %d), updates=%d (want %d)",
+			gotInserts, expectedInserts, gotUpdates, expectedUpdates)
+	}
+}

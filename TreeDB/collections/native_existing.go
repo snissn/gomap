@@ -155,18 +155,7 @@ func (c *Collection) nativeInsertBatchWithJournal(ids, documents [][]byte, reque
 	return c.nativeInsertBatchWithJournalTrusted(ids, documents, requested, projection, returnResultIDs, retryProjectedGeneration, false, journal)
 }
 
-func (c *Collection) nativeInsertBatchWithJournalTrusted(ids, documents [][]byte, requested *CollectionInsertStats, projection *trustedFloat32Projection, returnResultIDs, retryProjectedGeneration, trustedBSON bool, journal *nativeOperationJournal) (outIDs [][]byte, outErr error) {
-	var csCaptured, csExclusive bool
-	if c != nil && c.manager != nil {
-		csCaptured, csExclusive = c.manager.enterChangeStreamCommit()
-		defer c.manager.exitChangeStreamCommit(csExclusive)
-	}
-	defer func() {
-		installed := outErr == nil || (journal != nil && journal.completion.Installed())
-		if installed && csCaptured && len(documents) > 0 {
-			c.emitInsertBatchChangeEvents(outIDs, ids, documents)
-		}
-	}()
+func (c *Collection) nativeInsertBatchWithJournalTrusted(ids, documents [][]byte, requested *CollectionInsertStats, projection *trustedFloat32Projection, returnResultIDs, retryProjectedGeneration, trustedBSON bool, journal *nativeOperationJournal) ([][]byte, error) {
 	if c.manager.isClosing() {
 		return nil, backenddb.ErrClosed
 	}
@@ -346,7 +335,13 @@ func (c *Collection) nativeInsertPreparedOnceWithJournalTrusted(ids, documents [
 				preElapsed = time.Since(preStarted)
 			}
 		}
+		csCaptured, csExclusive := c.manager.enterChangeStreamCommit()
 		recordStats, retry, err := c.nativeJSON.commitBulkInsertAttempt(coord, c.name, ids, documents, pre, preElapsed, stats, ordinaryOnly, projection, projected, journal, trustedBSON, &releasePrepWaiter)
+		installed := err == nil || (journal != nil && journal.completion.Installed()) || backenddb.CommitPublicationAccepted(err) || errors.Is(err, ErrCommitAmbiguous)
+		if installed && csCaptured && len(documents) > 0 {
+			c.emitInsertBatchChangeEvents(nil, ids, documents)
+		}
+		c.manager.exitChangeStreamCommit(csExclusive)
 		capacityRetry := err != nil && !retry && (projected == nil || *projected == nil) && isRetryableBulkCapacityRefusal(err, journal)
 		return recordStats, retry, capacityRetry, err
 	}
@@ -355,7 +350,13 @@ func (c *Collection) nativeInsertPreparedOnceWithJournalTrusted(ids, documents [
 		return false, false, false, err
 	}
 	defer unlockVector()
+	csCaptured, csExclusive := c.manager.enterChangeStreamCommit()
 	recordStats, retry, err := c.nativeJSON.insertPreparedTrusted(c.name, ids, documents, stats, ordinaryOnly, projection, projected, journal, trustedBSON)
+	installed := err == nil || (journal != nil && journal.completion.Installed()) || backenddb.CommitPublicationAccepted(err) || errors.Is(err, ErrCommitAmbiguous)
+	if installed && csCaptured && len(documents) > 0 {
+		c.emitInsertBatchChangeEvents(nil, ids, documents)
+	}
+	c.manager.exitChangeStreamCommit(csExclusive)
 	capacityRetry := err != nil && !retry && (projected == nil || *projected == nil) && isRetryableBulkCapacityRefusal(err, journal)
 	return recordStats, retry, capacityRetry, err
 }
@@ -534,17 +535,6 @@ func (v *CollectionReadView) fetchNativeDocuments(ids [][]byte, opts DocumentFet
 // The existing public encoder uses the SAME private native transaction. Learned
 // IDs become caller state only after original publication succeeds.
 func (c *Collection) nativeInsertTemplateBatch(ids, documents [][]byte, encoder *TemplateV1Encoder) (result [][]byte, resultErr error) {
-	var csCaptured, csExclusive bool
-	if c != nil && c.manager != nil {
-		csCaptured, csExclusive = c.manager.enterChangeStreamCommit()
-		defer c.manager.exitChangeStreamCommit(csExclusive)
-	}
-	committed := false
-	defer func() {
-		if (resultErr == nil || committed) && csCaptured && len(documents) > 0 {
-			c.emitInsertBatchChangeEvents(result, ids, documents)
-		}
-	}()
 	if c.manager.isClosing() {
 		return nil, backenddb.ErrClosed
 	}
@@ -578,10 +568,16 @@ func (c *Collection) nativeInsertTemplateBatch(ids, documents [][]byte, encoder 
 	// Commit detaches and refunds the stage. Keep only caller-owned scalar
 	// hash/ID pairs for teaching the encoder after publication succeeds.
 	learned := append([]templateV1LearnedTemplate(nil), g.templateLearned...)
-	if err = tx.Commit(); err != nil {
+	csCaptured, csExclusive := c.manager.enterChangeStreamCommit()
+	err = tx.Commit()
+	accepted := err == nil || backenddb.CommitPublicationAccepted(err) || errors.Is(err, ErrCommitAmbiguous)
+	if accepted && csCaptured && len(documents) > 0 {
+		c.emitInsertBatchChangeEvents(result, ids, documents)
+	}
+	c.manager.exitChangeStreamCommit(csExclusive)
+	if err != nil {
 		return nil, err
 	}
-	committed = true
 	encoder.learnTemplateV1Templates(c, learned)
 	return result, nil
 }
