@@ -384,7 +384,7 @@ func (c *Collection) findBestSortedCandidate(ctx context.Context, format Documen
 	if maxScan > 0 {
 		limit = maxScan + 1
 	}
-	_, err := c.ScanBorrowedDocumentsFunc(limit, func(rec BorrowedDocumentRecord) (bool, error) {
+	_, err := c.scanBorrowedDocumentsSkipFlushOnBufferedDeletes(limit, func(rec BorrowedDocumentRecord) (bool, error) {
 		if err := ctx.Err(); err != nil {
 			return false, err
 		}
