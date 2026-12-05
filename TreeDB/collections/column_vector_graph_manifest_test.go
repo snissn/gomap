@@ -79,6 +79,21 @@ func TestColumnVectorGraphManifestRecordRoundTripV2A(t *testing.T) {
 	if _, err := decodeColumnVectorGraphManifestRecord(unknownTrailer); err == nil || !strings.Contains(err.Error(), "trailing bytes") {
 		t.Fatalf("decode unknown trailer err=%v want trailing bytes failure", err)
 	}
+	for _, tc := range []struct {
+		name  string
+		magic uint32
+	}{
+		{name: "TCGA", magic: 0x54434741},
+		{name: "TCGL", magic: 0x5443474c},
+	} {
+		var legacyTrailer bytes.Buffer
+		legacyTrailer.Write(encoded)
+		writeManifestUint32(&legacyTrailer, tc.magic)
+		writeManifestUint16(&legacyTrailer, 1)
+		if _, err := decodeColumnVectorGraphManifestRecord(legacyTrailer.Bytes()); err == nil || !strings.Contains(err.Error(), "trailing bytes") {
+			t.Fatalf("decode legacy %s trailer err=%v want trailing bytes failure", tc.name, err)
+		}
+	}
 }
 
 func TestColumnVectorGraphPhysicalConfigUsesLittleEndianVectorOnlyM1C(t *testing.T) {

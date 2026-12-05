@@ -1065,9 +1065,12 @@ func TestColumnPhysicalAssetDecodeV1CompatibilityM12C(t *testing.T) {
 		Rows:              rows,
 	})
 
-	_, err = decodeColumnPhysicalAsset(encoded)
-	if err == nil || !strings.Contains(err.Error(), "unsupported column physical asset version=1") {
-		t.Fatalf("decodeColumnPhysicalAsset v1 err=%v want unsupported version=1", err)
+	for _, legacyVersion := range []uint16{1, 2, 3} {
+		raw := append([]byte(nil), encoded...)
+		binary.LittleEndian.PutUint16(raw[4:6], legacyVersion)
+		if _, err := decodeColumnPhysicalAsset(raw); err == nil || !strings.Contains(err.Error(), fmt.Sprintf("unsupported column physical asset version=%d", legacyVersion)) {
+			t.Fatalf("decodeColumnPhysicalAsset v%d err=%v want unsupported version=%d", legacyVersion, err, legacyVersion)
+		}
 	}
 }
 
