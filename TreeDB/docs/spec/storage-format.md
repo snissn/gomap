@@ -5460,3 +5460,41 @@ Collection metadata persists the following optional fields on each `IndexDefinit
 - `sparse` (`bool`, optional): when `true`, documents where any indexed component is missing or null emit zero entries in that secondary index root.
 - `partial_filter` (`*IndexPartialFilter`, optional): persists an AND conjunction of `{field, op, value, values}` scalar conditions (`eq`, `ne`, `gt`, `gte`, `lt`, `lte`, `in`, `exists` over string, int64/float64 numeric, and bool). Documents failing the filter emit zero entries in that secondary index root.
 - `expire_after_seconds` (`*int64`, optional, `>= 0`): declares a single-field, non-unique, non-multikey, non-bool TTL secondary index whose stored key values represent timestamps (`bson.DateTime`, `bson.Timestamp` where expiration uses `T` as unix seconds while increment `I` distinguishes ordered keys only, `int64` unix seconds or unix milliseconds, `float64` or `bson.Decimal128` unix seconds, or RFC3339/RFC3339Nano strings).
+
+
+## Collection Change-Stream Persistent History (`collections/changestream/`)
+
+When durable change-stream history retention is enabled via `CollectionManager.EnableChangeStreamHistory(maxEvents)` (default `4096` events when `maxEvents <= 0`), committed collection mutations and retention metadata are persisted in the TreeDB system B+Tree (`SystemRootPageID`) under the `collections/changestream/` key namespace.
+
+### Resume token encoding (`v1`)
+
+Each committed change event is identified by a monotonic `ChangeResumeToken` `(LSN, OpIndex)`:
+
+- **Binary form (13 bytes):**
+  - Byte `0`: version byte (`0x01`).
+  - Bytes `1..8`: `LSN` (`uint64`, big-endian).
+  - Bytes `9..12`: `OpIndex` (`uint32`, big-endian, 0-based event index within the committed batch/transaction).
+- **Hex form (26 lowercase hex characters):** lowercase hex encoding of the 13-byte binary token. Both binary and hex forms preserve exact lexicographical commit order.
+
+### System-KV key layout
+
+- `collections/changestream/meta`: UTF-8 JSON metadata record tracking retention state:
+  - `lastLsn` (`uint64`): highest committed LSN observed by the change-stream hub.
+  - `lastToken` (`{"lsn": uint64, "opIndex": uint32}`): highest committed resume token.
+  - `trimmedThrough` (`{"lsn": uint64, "opIndex": uint32}`): highest resume token evicted or invalidated due to retention trimming or a capture gap.
+  - `maxEvents` (`int`): configured bounded retention window.
+- `collections/changestream/ev/<tokenHex>`: UTF-8 JSON event record keyed by the 26-character lowercase hex `v1` resume token so range scans over `collections/changestream/ev/` iterate in exact commit order:
+  - `token` (`{"lsn": uint64, "opIndex": uint32}`): event resume token.
+  - `operationType` (`string`): `"insert"`, `"update"`, `"replace"`, `"delete"`, or `"drop"`.
+  - `collection` (`string`): logical collection name.
+  - `documentId` (`[]byte`, JSON base64, omitted when empty): raw primary document ID bytes (omitted for `"drop"`).
+  - `fullDocument` (`[]byte`, JSON base64, omitted when empty): captured document payload bytes.
+  - `documentFormat` (`string`, omitted when empty): collection document format (`"json"`, `"template-v1"`, or `"bson"`).
+  - `clusterTime` (`string`, RFC3339Nano UTC): commit timestamp.
+  - `committedLsn` (`uint64`): committed LSN associated with the mutation.
+
+### Retention, capture-gap invalidation, and reopen guarantees
+
+- **Bounded retention and eviction:** When retained events exceed `maxEvents`, the oldest events are evicted from memory and deleted from `collections/changestream/ev/`, `trimmedThrough` advances to the highest evicted token, and the updated `collections/changestream/meta` record is persisted atomically in the same system batch.
+- **Capture-gap invalidation (fail-closed):** If durable history persistence is disabled and the last active watcher closes, capture disables, `trimmedThrough` advances to `lastToken`, and any retained history is cleared/evicted so subsequent `Watch` calls with `ResumeAfter`/`StartAfter` at or before `trimmedThrough` (or beyond `lastToken`) fail closed with `ErrChangeStreamHistoryLost` (Mongo gateway code `286`).
+- **Persistence and reopen:** On reopen, `CollectionManager` lazily loads `collections/changestream/meta` and scans `collections/changestream/ev/` from `SystemRootPageID` in key order, restoring `lastLsn`, `lastToken`, `trimmedThrough`, `maxEvents`, and the ordered replay window so callers can resume across restarts without losing committed events within the retained window.

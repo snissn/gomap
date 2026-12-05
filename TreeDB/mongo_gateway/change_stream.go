@@ -18,7 +18,10 @@ import (
 const (
 	commandCodeInvalidResumeToken      int32 = 260
 	commandCodeChangeStreamHistoryLost int32 = 286
+	commandCodeBSONObjectTooLarge      int32 = 10334
 )
+
+var errChangeStreamEventTooLarge = errors.New("change stream event document exceeds maximum response size")
 
 type mongoChangeStreamStage struct {
 	isMatch   bool
@@ -27,11 +30,29 @@ type mongoChangeStreamStage struct {
 }
 
 type mongoChangeStreamCursor struct {
-	mu        sync.Mutex
-	stream    *collections.ChangeStream
-	stages    []mongoChangeStreamStage
-	lastToken collections.ChangeResumeToken
-	closed    atomic.Bool
+	mu           sync.Mutex
+	stream       *collections.ChangeStream
+	stages       []mongoChangeStreamStage
+	lastToken    collections.ChangeResumeToken
+	pendingDoc   wire.Document
+	pendingToken collections.ChangeResumeToken
+	hasPending   bool
+	closed       atomic.Bool
+}
+
+func (s *Server) maxChangeStreamBatchBytes() int {
+	maxMsg := int(s.maxMessageLength())
+	if maxMsg <= 0 || maxMsg > wire.DefaultMaxMessageLength {
+		maxMsg = wire.DefaultMaxMessageLength
+	}
+	if maxMsg > defaultMaxBSONObjectSize {
+		maxMsg = defaultMaxBSONObjectSize
+	}
+	budget := maxMsg - findBatchResponseReserveBytes
+	if budget < 0 {
+		return 0
+	}
+	return budget
 }
 
 func (c *mongoChangeStreamCursor) close() {
@@ -328,6 +349,7 @@ func (s *Server) changeStreamAggregateResponse(ctx context.Context, command wire
 	if err != nil {
 		return commandError(commandCodeBadValue, "BadValue", err.Error())
 	}
+	explicitZeroBatchSize := batchSizeSet && batchSize == 0
 
 	watchOpts, err := parseChangeStreamOptions(pipeline[0])
 	if err != nil {
@@ -372,14 +394,21 @@ func (s *Server) changeStreamAggregateResponse(ctx context.Context, command wire
 		lastToken: stream.ResumeToken(),
 	}
 
-	// Drain any immediately available replay events into firstBatch.
-	firstBatch, postToken, err := csCursor.drainImmediate(batchSize)
-	if err != nil {
-		csCursor.close()
-		if errors.Is(err, collections.ErrChangeStreamHistoryLost) {
-			return commandError(commandCodeChangeStreamHistoryLost, "ChangeStreamHistoryLost", err.Error())
+	var firstBatch []wire.Document
+	postToken := csCursor.lastToken
+	if !explicitZeroBatchSize {
+		// Drain any immediately available replay events into firstBatch.
+		firstBatch, postToken, err = csCursor.drainImmediate(batchSize, s.maxChangeStreamBatchBytes())
+		if err != nil {
+			csCursor.close()
+			if errors.Is(err, collections.ErrChangeStreamHistoryLost) {
+				return commandError(commandCodeChangeStreamHistoryLost, "ChangeStreamHistoryLost", err.Error())
+			}
+			if errors.Is(err, errChangeStreamEventTooLarge) {
+				return commandError(commandCodeBSONObjectTooLarge, "BSONObjectTooLarge", err.Error())
+			}
+			return commandError(commandCodeBadValue, "BadValue", err.Error())
 		}
-		return commandError(commandCodeBadValue, "BadValue", err.Error())
 	}
 
 	var principal AuthUser
@@ -407,15 +436,34 @@ func (s *Server) changeStreamAggregateResponse(ctx context.Context, command wire
 	return marshalChangeStreamCursorResponse(ns, cursorID, "firstBatch", firstBatch, postToken)
 }
 
-func (c *mongoChangeStreamCursor) drainImmediate(limit int) ([]wire.Document, collections.ChangeResumeToken, error) {
+func (c *mongoChangeStreamCursor) drainImmediate(limit, maxBatchBytes int) ([]wire.Document, collections.ChangeResumeToken, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return c.drainImmediateLocked(limit)
+	return c.drainImmediateIntoLocked(nil, 0, limit, maxBatchBytes)
 }
 
-func (c *mongoChangeStreamCursor) drainImmediateLocked(limit int) ([]wire.Document, collections.ChangeResumeToken, error) {
-	var batch []wire.Document
+func (c *mongoChangeStreamCursor) drainImmediateIntoLocked(batch []wire.Document, batchBytes int, limit, maxBatchBytes int) ([]wire.Document, collections.ChangeResumeToken, error) {
 	for limit <= 0 || len(batch) < limit {
+		if c.hasPending {
+			docBytes := findBatchDocumentBytes(c.pendingDoc, len(batch))
+			if findBatchOverheadBytes+docBytes > maxBatchBytes {
+				if len(batch) > 0 {
+					break
+				}
+				return nil, c.lastToken, errChangeStreamEventTooLarge
+			}
+			if len(batch) > 0 && findBatchOverheadBytes+batchBytes+docBytes > maxBatchBytes {
+				break
+			}
+			batch = append(batch, c.pendingDoc)
+			batchBytes += docBytes
+			c.lastToken = c.pendingToken
+			c.pendingDoc = nil
+			c.pendingToken = collections.ChangeResumeToken{}
+			c.hasPending = false
+			continue
+		}
+
 		ev, ok, err := c.stream.TryNext()
 		if err != nil {
 			return nil, c.lastToken, err
@@ -431,10 +479,29 @@ func (c *mongoChangeStreamCursor) drainImmediateLocked(limit int) ([]wire.Docume
 		if err != nil {
 			return nil, c.lastToken, err
 		}
-		c.lastToken = ev.Token
-		if keep {
-			batch = append(batch, filtered)
+		if !keep {
+			c.lastToken = ev.Token
+			continue
 		}
+		docBytes := findBatchDocumentBytes(filtered, len(batch))
+		if findBatchOverheadBytes+docBytes > maxBatchBytes {
+			c.pendingDoc = filtered
+			c.pendingToken = ev.Token
+			c.hasPending = true
+			if len(batch) > 0 {
+				break
+			}
+			return nil, c.lastToken, errChangeStreamEventTooLarge
+		}
+		if len(batch) > 0 && findBatchOverheadBytes+batchBytes+docBytes > maxBatchBytes {
+			c.pendingDoc = filtered
+			c.pendingToken = ev.Token
+			c.hasPending = true
+			break
+		}
+		c.lastToken = ev.Token
+		batch = append(batch, filtered)
+		batchBytes += docBytes
 	}
 	return batch, c.lastToken, nil
 }
@@ -461,6 +528,10 @@ func changeStreamCommandError(cursorID int64, err error) (wire.Document, bool, e
 	}
 	if errors.Is(err, collections.ErrChangeStreamClosed) {
 		doc, err2 := commandError(commandCodeCursorNotFound, "CursorNotFound", fmt.Sprintf("cursor closed: %d", cursorID))
+		return doc, true, err2
+	}
+	if errors.Is(err, errChangeStreamEventTooLarge) {
+		doc, err2 := commandError(commandCodeBSONObjectTooLarge, "BSONObjectTooLarge", err.Error())
 		return doc, true, err2
 	}
 	doc, err2 := commandError(commandCodeBadValue, "BadValue", err.Error())
@@ -491,7 +562,8 @@ func (s *Server) changeStreamGetMoreResponse(ctx context.Context, cursorID int64
 		return doc, true, err
 	}
 
-	batch, postToken, err := csCursor.drainImmediateLocked(limit)
+	maxBatchBytes := s.maxChangeStreamBatchBytes()
+	batch, postToken, err := csCursor.drainImmediateIntoLocked(nil, 0, limit, maxBatchBytes)
 	if err != nil {
 		return changeStreamCommandError(cursorID, err)
 	}
@@ -528,21 +600,30 @@ func (s *Server) changeStreamGetMoreResponse(ctx context.Context, cursorID int64
 				errDoc, err2 := commandError(commandCodeBadValue, "BadValue", stErr.Error())
 				return errDoc, true, err2
 			}
+			if !keep {
+				csCursor.lastToken = ev.Token
+				postToken = ev.Token
+				continue
+			}
+			docBytes := findBatchDocumentBytes(filtered, 0)
+			if findBatchOverheadBytes+docBytes > maxBatchBytes {
+				csCursor.pendingDoc = filtered
+				csCursor.pendingToken = ev.Token
+				csCursor.hasPending = true
+				return changeStreamCommandError(cursorID, errChangeStreamEventTooLarge)
+			}
 			csCursor.lastToken = ev.Token
 			postToken = ev.Token
-			if keep {
-				batch = append(batch, filtered)
-				// Drain any additional immediately queued events up to limit.
-				if limit <= 0 || len(batch) < limit {
-					extra, extraTok, extraErr := csCursor.drainImmediateLocked(limit - len(batch))
-					if extraErr != nil {
-						return changeStreamCommandError(cursorID, extraErr)
-					}
-					batch = append(batch, extra...)
-					postToken = extraTok
+			batch = append(batch, filtered)
+			// Drain any additional immediately queued events up to limit and byte budget.
+			if limit <= 0 || len(batch) < limit {
+				var extraErr error
+				batch, postToken, extraErr = csCursor.drainImmediateIntoLocked(batch, docBytes, limit, maxBatchBytes)
+				if extraErr != nil {
+					return changeStreamCommandError(cursorID, extraErr)
 				}
-				break
 			}
+			break
 		}
 	}
 

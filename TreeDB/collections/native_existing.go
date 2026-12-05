@@ -532,6 +532,15 @@ func (v *CollectionReadView) fetchNativeDocuments(ids [][]byte, opts DocumentFet
 // The existing public encoder uses the SAME private native transaction. Learned
 // IDs become caller state only after original publication succeeds.
 func (c *Collection) nativeInsertTemplateBatch(ids, documents [][]byte, encoder *TemplateV1Encoder) (result [][]byte, resultErr error) {
+	if c != nil && c.manager != nil && c.manager.changeStreamEnabled() {
+		c.manager.changeStreamCommitMu.Lock()
+		defer c.manager.changeStreamCommitMu.Unlock()
+	}
+	defer func() {
+		if resultErr == nil && c != nil && c.manager.changeStreamEnabled() && len(documents) > 0 {
+			c.emitInsertBatchChangeEvents(result, ids, documents)
+		}
+	}()
 	if c.manager.isClosing() {
 		return nil, backenddb.ErrClosed
 	}

@@ -3,6 +3,7 @@ package mongogateway
 import (
 	"context"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -782,5 +783,229 @@ func TestMongoChangeStream_GetMorePropagatesExtraDrainError(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("timed out waiting for getMore")
+	}
+}
+
+func TestMongoChangeStream_BatchBoundedByMaxMessageSize(t *testing.T) {
+	server := newMongoCompatibilityMatrixServer(t)
+	if err := server.Collections.EnableChangeStreamHistory(64); err != nil {
+		t.Fatalf("EnableChangeStreamHistory: %v", err)
+	}
+
+	// Open a change stream before inserts to capture the initial resume token.
+	openResp := serveCommand(t, server, 1, bson.D{
+		{Key: "aggregate", Value: "bigdocs"},
+		{Key: "pipeline", Value: bson.A{bson.D{{Key: "$changeStream", Value: bson.D{}}}}},
+		{Key: "cursor", Value: bson.D{}},
+		{Key: "$db", Value: "app"},
+	})
+	cursorID, _, firstBatch, _ := extractCursorFromResp(t, openResp, "firstBatch")
+	if len(firstBatch) != 0 {
+		t.Fatalf("initial firstBatch len=%d, want 0", len(firstBatch))
+	}
+
+	// Insert 6 documents each with a 2 KiB payload (~12+ KiB total).
+	payload := strings.Repeat("a", 2*1024)
+	for i := 0; i < 6; i++ {
+		resp := serveCommand(t, server, int32(10+i), bson.D{
+			{Key: "insert", Value: "bigdocs"},
+			{Key: "documents", Value: bson.A{
+				bson.D{{Key: "_id", Value: fmt.Sprintf("d%d", i)}, {Key: "pad", Value: payload}},
+			}},
+			{Key: "$db", Value: "app"},
+		})
+		assertOK(t, resp)
+		if n, _ := resp.Lookup("n").Int32OK(); n != 1 {
+			t.Fatalf("insert %d n=%d, want 1 (resp=%s)", i, n, resp.String())
+		}
+	}
+
+	// Bound wire message size to 10 KiB (budget = 10240 - 4096 = 6144 bytes):
+	// each ~2.2 KiB event fits, 2 fit per batch, and 3 exceed the budget.
+	server.MaxMessageLength = 10 * 1024
+
+	var gotIDs []string
+	var lastPostTok string
+	batches := 0
+	for len(gotIDs) < 6 && batches < 10 {
+		gmResp := serveCommand(t, server, int32(100+batches), bson.D{
+			{Key: "getMore", Value: cursorID},
+			{Key: "collection", Value: "bigdocs"},
+			{Key: "batchSize", Value: int32(100)},
+			{Key: "$db", Value: "app"},
+		})
+		if len(gmResp) > int(server.maxMessageLength()) {
+			t.Fatalf("batch %d response length %d exceeds maxMessageLength %d", batches, len(gmResp), server.maxMessageLength())
+		}
+		gotCurID, _, batch, postTok := extractCursorFromResp(t, gmResp, "nextBatch")
+		if gotCurID != cursorID {
+			t.Fatalf("batch %d cursorID=%d, want %d", batches, gotCurID, cursorID)
+		}
+		if len(batch) == 0 {
+			t.Fatalf("batch %d unexpectedly empty after collecting %d/6 docs; gmResp=%s", batches, len(gotIDs), gmResp.String())
+		}
+		for _, ev := range batch {
+			dk, ok := ev.Lookup("documentKey").DocumentOK()
+			if !ok {
+				t.Fatalf("missing documentKey in %v", ev)
+			}
+			idStr, ok := dk.Lookup("_id").StringValueOK()
+			if !ok {
+				t.Fatalf("missing documentKey._id in %v", ev)
+			}
+			gotIDs = append(gotIDs, idStr)
+		}
+		// postBatchResumeToken must equal the _id._data of the last event delivered in this batch.
+		lastEvIDDoc, _ := batch[len(batch)-1].Lookup("_id").DocumentOK()
+		wantTok, _ := lastEvIDDoc.Lookup("_data").StringValueOK()
+		gotTok, _ := postTok.Lookup("_data").StringValueOK()
+		if gotTok != wantTok {
+			t.Fatalf("batch %d postBatchResumeToken=%q, want last delivered event token %q", batches, gotTok, wantTok)
+		}
+		lastPostTok = gotTok
+		batches++
+	}
+	if batches < 2 {
+		t.Fatalf("expected events to split across multiple batches, got %d batch(es)", batches)
+	}
+	wantIDs := []string{"d0", "d1", "d2", "d3", "d4", "d5"}
+	if len(gotIDs) != len(wantIDs) {
+		t.Fatalf("got %d docs (%v), want %d (%v)", len(gotIDs), gotIDs, len(wantIDs), wantIDs)
+	}
+	for i := range wantIDs {
+		if gotIDs[i] != wantIDs[i] {
+			t.Fatalf("gotIDs[%d]=%q, want %q (all=%v)", i, gotIDs[i], wantIDs[i], gotIDs)
+		}
+	}
+
+	// Single oversized event must return BSONObjectTooLarge (10334) without
+	// advancing lastToken past it, so a later getMore with a larger limit delivers it.
+	server.MaxMessageLength = 64 * 1024
+	resp := serveCommand(t, server, 200, bson.D{
+		{Key: "insert", Value: "bigdocs"},
+		{Key: "documents", Value: bson.A{
+			bson.D{{Key: "_id", Value: "d6"}, {Key: "pad", Value: payload}},
+		}},
+		{Key: "$db", Value: "app"},
+	})
+	assertOK(t, resp)
+	if n, _ := resp.Lookup("n").Int32OK(); n != 1 {
+		t.Fatalf("insert d6 n=%d, want 1 (resp=%s)", n, resp.String())
+	}
+
+	// 5 KiB maxMessageLength leaves 1024 bytes after reserve, smaller than one 2 KiB event.
+	server.MaxMessageLength = 5 * 1024
+	tooLargeResp := serveCommand(t, server, 201, bson.D{
+		{Key: "getMore", Value: cursorID},
+		{Key: "collection", Value: "bigdocs"},
+		{Key: "$db", Value: "app"},
+	})
+	if okVal, ok := tooLargeResp.Lookup("ok").DoubleOK(); !ok || okVal != 0 {
+		t.Fatalf("expected error for oversized single event, got %v", tooLargeResp)
+	}
+	if code, _ := tooLargeResp.Lookup("code").Int32OK(); code != 10334 {
+		t.Fatalf("oversized event code=%d, want 10334 (BSONObjectTooLarge)", code)
+	}
+
+	// Restore limit and verify d6 is still delivered (not skipped) and resumes after lastPostTok.
+	server.MaxMessageLength = 64 * 1024
+	retryResp := serveCommand(t, server, 202, bson.D{
+		{Key: "getMore", Value: cursorID},
+		{Key: "collection", Value: "bigdocs"},
+		{Key: "$db", Value: "app"},
+	})
+	_, _, retryBatch, retryTok := extractCursorFromResp(t, retryResp, "nextBatch")
+	if len(retryBatch) != 1 {
+		t.Fatalf("retryBatch len=%d, want 1 (d6 must not be skipped)", len(retryBatch))
+	}
+	dk, _ := retryBatch[0].Lookup("documentKey").DocumentOK()
+	if idStr, _ := dk.Lookup("_id").StringValueOK(); idStr != "d6" {
+		t.Fatalf("retryBatch[0] _id=%q, want d6", idStr)
+	}
+	if gotTok, _ := retryTok.Lookup("_data").StringValueOK(); gotTok == lastPostTok || gotTok == "" {
+		t.Fatalf("retryTok=%q should advance past %q", gotTok, lastPostTok)
+	}
+}
+
+func TestMongoChangeStream_ExplicitZeroBatchSizeEmptyFirstBatch(t *testing.T) {
+	server := newMongoCompatibilityMatrixServer(t)
+	if err := server.Collections.EnableChangeStreamHistory(64); err != nil {
+		t.Fatalf("EnableChangeStreamHistory: %v", err)
+	}
+
+	// Open a baseline stream to observe doc 1's resume token.
+	baseResp := serveCommand(t, server, 1, bson.D{
+		{Key: "aggregate", Value: "zbatch"},
+		{Key: "pipeline", Value: bson.A{bson.D{{Key: "$changeStream", Value: bson.D{}}}}},
+		{Key: "cursor", Value: bson.D{}},
+		{Key: "$db", Value: "app"},
+	})
+	baseCurID, _, _, _ := extractCursorFromResp(t, baseResp, "firstBatch")
+
+	for i := 1; i <= 3; i++ {
+		resp := serveCommand(t, server, int32(10+i), bson.D{
+			{Key: "insert", Value: "zbatch"},
+			{Key: "documents", Value: bson.A{
+				bson.D{{Key: "_id", Value: fmt.Sprintf("z%d", i)}},
+			}},
+			{Key: "$db", Value: "app"},
+		})
+		assertOK(t, resp)
+	}
+
+	gmBase := serveCommand(t, server, 20, bson.D{
+		{Key: "getMore", Value: baseCurID},
+		{Key: "collection", Value: "zbatch"},
+		{Key: "batchSize", Value: int32(1)},
+		{Key: "$db", Value: "app"},
+	})
+	_, _, baseBatch, _ := extractCursorFromResp(t, gmBase, "nextBatch")
+	if len(baseBatch) != 1 {
+		t.Fatalf("baseBatch len=%d, want 1", len(baseBatch))
+	}
+	tok1Doc, ok := baseBatch[0].Lookup("_id").DocumentOK()
+	if !ok {
+		t.Fatalf("missing _id in baseBatch[0]")
+	}
+	tok1Hex, _ := tok1Doc.Lookup("_data").StringValueOK()
+
+	// Resume after z1 with explicit cursor: {batchSize: 0}.
+	aggResp := serveCommand(t, server, 30, bson.D{
+		{Key: "aggregate", Value: "zbatch"},
+		{Key: "pipeline", Value: bson.A{
+			bson.D{{Key: "$changeStream", Value: bson.D{
+				{Key: "resumeAfter", Value: tok1Doc},
+			}}},
+		}},
+		{Key: "cursor", Value: bson.D{{Key: "batchSize", Value: int32(0)}}},
+		{Key: "$db", Value: "app"},
+	})
+	curID, _, firstBatch, postTok := extractCursorFromResp(t, aggResp, "firstBatch")
+	if curID == 0 {
+		t.Fatal("expected non-zero cursorID for explicit batchSize: 0")
+	}
+	if len(firstBatch) != 0 {
+		t.Fatalf("firstBatch len=%d, want 0 for explicit cursor.batchSize=0", len(firstBatch))
+	}
+	if gotTok, _ := postTok.Lookup("_data").StringValueOK(); gotTok != tok1Hex {
+		t.Fatalf("postBatchResumeToken=%q, want initial resume token %q", gotTok, tok1Hex)
+	}
+
+	// Subsequent getMore must deliver both queued replay events (z2, z3).
+	gmResp := serveCommand(t, server, 31, bson.D{
+		{Key: "getMore", Value: curID},
+		{Key: "collection", Value: "zbatch"},
+		{Key: "$db", Value: "app"},
+	})
+	_, _, nextBatch, _ := extractCursorFromResp(t, gmResp, "nextBatch")
+	if len(nextBatch) != 2 {
+		t.Fatalf("nextBatch len=%d, want 2", len(nextBatch))
+	}
+	dk0, _ := nextBatch[0].Lookup("documentKey").DocumentOK()
+	dk1, _ := nextBatch[1].Lookup("documentKey").DocumentOK()
+	id0, _ := dk0.Lookup("_id").StringValueOK()
+	id1, _ := dk1.Lookup("_id").StringValueOK()
+	if id0 != "z2" || id1 != "z3" {
+		t.Fatalf("nextBatch IDs=[%q %q], want [z2 z3]", id0, id1)
 	}
 }

@@ -1110,3 +1110,105 @@ func TestChangeStream_BatchExceedingMaxHistoryDoesNotLeakEvictedPersistedEvents(
 		t.Fatalf("reopened history=%v, want [d07 d08 d09]", gotIDs)
 	}
 }
+
+func TestChangeStream_NativeTemplateV1EncoderInserts(t *testing.T) {
+	opts := treedb.OptionsFor(treedb.ProfileCommandWALRelaxed, t.TempDir())
+	opts.MemtableMode = "cow_btree"
+	opts.FlushThreshold = 1 << 30
+	opts.BackgroundCheckpointInterval = -1
+	opts.BackgroundCheckpointIdleDuration = -1
+	owner, err := treedb.Open(opts)
+	if err != nil {
+		t.Fatalf("treedb.Open: %v", err)
+	}
+	defer func() { _ = owner.Close() }()
+	backend, err := owner.NativeSemanticBackend()
+	if err != nil {
+		t.Fatalf("NativeSemanticBackend: %v", err)
+	}
+	mgr := NewCollectionManager(backend)
+	defer func() { _ = mgr.Close() }()
+
+	if err := mgr.EnableChangeStreamHistory(64); err != nil {
+		t.Fatalf("EnableChangeStreamHistory: %v", err)
+	}
+	if _, err := mgr.CreateCollection(&CollectionMeta{
+		Name: "app.tpl_native",
+		Options: CollectionOptions{
+			DocumentFormat: DocumentFormatTemplateV1,
+		},
+	}); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection("app.tpl_native")
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+	if col.nativeJSON == nil {
+		t.Fatal("expected native-backed collection for template-v1 test")
+	}
+
+	w, err := mgr.Watch(context.Background(), WatchOptions{Collection: "app.tpl_native"})
+	if err != nil {
+		t.Fatalf("Watch: %v", err)
+	}
+	defer func() { _ = w.Close() }()
+
+	var enc TemplateV1Encoder
+	d1, err := enc.EncodeDocument([]string{"kind", "n"}, []any{"event", int64(1)})
+	if err != nil {
+		t.Fatalf("EncodeDocument 1: %v", err)
+	}
+	d2, err := enc.EncodeDocument([]string{"kind", "n"}, []any{"event", int64(2)})
+	if err != nil {
+		t.Fatalf("EncodeDocument 2: %v", err)
+	}
+	if _, err := col.InsertBatchWithTemplateV1Encoder([][]byte{[]byte("t1"), []byte("t2")}, [][]byte{d1, d2}, &enc); err != nil {
+		t.Fatalf("InsertBatchWithTemplateV1Encoder batch 1: %v", err)
+	}
+
+	// Second batch exercises learned TD1D stored documents on the same encoder.
+	d3, err := enc.EncodeDocument([]string{"kind", "n"}, []any{"event", int64(3)})
+	if err != nil {
+		t.Fatalf("EncodeDocument 3: %v", err)
+	}
+	if _, err := col.InsertBatchWithTemplateV1Encoder([][]byte{[]byte("t3")}, [][]byte{d3}, &enc); err != nil {
+		t.Fatalf("InsertBatchWithTemplateV1Encoder batch 2: %v", err)
+	}
+
+	ev1 := nextChangeEventWithTimeout(t, w, 2*time.Second)
+	ev2 := nextChangeEventWithTimeout(t, w, 2*time.Second)
+	ev3 := nextChangeEventWithTimeout(t, w, 2*time.Second)
+	for i, ev := range []ChangeEvent{ev1, ev2, ev3} {
+		wantID := fmt.Sprintf("t%d", i+1)
+		if ev.OperationType != ChangeOpInsert {
+			t.Fatalf("ev%d op=%q, want insert", i+1, ev.OperationType)
+		}
+		if string(ev.DocumentID) != wantID {
+			t.Fatalf("ev%d id=%q, want %q", i+1, string(ev.DocumentID), wantID)
+		}
+		if ev.DocumentFormat != DocumentFormatTemplateV1 {
+			t.Fatalf("ev%d format=%q, want %q", i+1, ev.DocumentFormat, DocumentFormatTemplateV1)
+		}
+		if len(ev.FullDocument) == 0 {
+			t.Fatalf("ev%d FullDocument empty", i+1)
+		}
+	}
+
+	// Verify replay from retained history after ev1.
+	tok1 := ev1.Token
+	resumed, err := mgr.Watch(context.Background(), WatchOptions{
+		Collection:  "app.tpl_native",
+		ResumeAfter: &tok1,
+	})
+	if err != nil {
+		t.Fatalf("Watch ResumeAfter: %v", err)
+	}
+	defer func() { _ = resumed.Close() }()
+
+	r2 := nextChangeEventWithTimeout(t, resumed, 2*time.Second)
+	r3 := nextChangeEventWithTimeout(t, resumed, 2*time.Second)
+	if string(r2.DocumentID) != "t2" || string(r3.DocumentID) != "t3" {
+		t.Fatalf("replayed IDs = [%q %q], want [t2 t3]", string(r2.DocumentID), string(r3.DocumentID))
+	}
+}
