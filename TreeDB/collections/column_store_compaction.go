@@ -261,7 +261,12 @@ func (c *Collection) columnStoreCompact(ctx context.Context, opts ColumnStoreCom
 		return stats, err
 	}
 
-	prepared, err := c.prepareColumnStoreCompactionAssets(state, opts, rows)
+	allowCompactionZSTD := opts.TypedColumnCompression == "zstd"
+	if opts.TypedColumnCompression != "" && !allowCompactionZSTD {
+		state.cfg = state.cfg.copy()
+		state.cfg.TypedColumnCompression = opts.TypedColumnCompression
+	}
+	prepared, err := c.prepareColumnStoreCompactionAssets(state, allowCompactionZSTD, rows)
 	if err != nil {
 		return stats, err
 	}
@@ -570,19 +575,10 @@ func (c *Collection) materializeColumnStoreCompactionRows(ctx context.Context, s
 	return rows, visible.Diagnostics, nil
 }
 
-func (c *Collection) prepareColumnStoreCompactionAssets(state columnStoreCompactionState, opts ColumnStoreCompactOptions, rows []columnDeclaredRow) (ColumnPublishPreparedAssets, error) {
+func (c *Collection) prepareColumnStoreCompactionAssets(state columnStoreCompactionState, allowCompactionZSTD bool, rows []columnDeclaredRow) (ColumnPublishPreparedAssets, error) {
 	prepared := ColumnPublishPreparedAssets{RowCount: len(rows)}
 	if len(rows) == 0 {
 		return prepared, nil
-	}
-	prepCfg := state.cfg.copy()
-	allowCompactionZSTD := false
-	if opts.TypedColumnCompression != "" {
-		if opts.TypedColumnCompression == ColumnStoreTypedColumnCompressionZSTD {
-			allowCompactionZSTD = true
-		} else {
-			prepCfg.TypedColumnCompression = opts.TypedColumnCompression
-		}
 	}
 	input := columnWritePublishInput{
 		allowCompactionZSTD: allowCompactionZSTD,
@@ -594,10 +590,10 @@ func (c *Collection) prepareColumnStoreCompactionAssets(state columnStoreCompact
 	}
 	return c.prepareColumnPhysicalAssetRowsForCompaction(prepared, input, ColumnPublishAssetPrepareInput{
 		Collection:        state.meta.Name,
-		ColumnStore:       prepCfg,
+		ColumnStore:       state.cfg,
 		Operation:         ColumnPublishOperationInsert,
-		AppliedCommandLSN: prepCfg.RecoveryAuthoritativeAppliedCommandLSN,
-		CurrentManifest:   prepCfg.ActiveManifest,
+		AppliedCommandLSN: state.cfg.RecoveryAuthoritativeAppliedCommandLSN,
+		CurrentManifest:   state.cfg.ActiveManifest,
 	}, rows)
 }
 

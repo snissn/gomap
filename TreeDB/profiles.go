@@ -421,15 +421,15 @@ func applyRunCelestiaVLogCompressionProfile(opts *Options) {
 	}
 }
 
-func applyAutoVLogCompressionProfile(opts *Options) {
+func applyBlockZSTDVLogCompressionProfile(opts *Options) {
 	if opts.ValueLog.Compression == 0 {
-		opts.ValueLog.Compression = ValueLogCompressionAuto
+		opts.ValueLog.Compression = ValueLogCompressionBlock
 	}
-	if opts.ValueLog.AutoPolicy == 0 {
-		opts.ValueLog.AutoPolicy = ValueLogAutoBalanced
+	if opts.ValueLog.BlockCodec == 0 {
+		opts.ValueLog.BlockCodec = ValueLogBlockZSTD
 	}
 	if opts.ValueLog.CompressionAutotune.Mode == AutotuneUnset {
-		opts.ValueLog.CompressionAutotune.Mode = AutotuneMedium
+		opts.ValueLog.CompressionAutotune.Mode = AutotuneOff
 	}
 }
 
@@ -471,7 +471,7 @@ func applyNoWALFastProfile(opts *Options) {
 
 func applyCommandWALDurableProfile(opts *Options) {
 	applyUnsafeFastLayoutProfile(opts)
-	applyAutoVLogCompressionProfile(opts)
+	applyBlockZSTDVLogCompressionProfile(opts)
 	opts.ValueLog.ReadIntegrity = IntegrityVerify
 	opts.CommandWAL = true
 	opts.Durability = DurabilityDurable
@@ -481,7 +481,7 @@ func applyCommandWALDurableProfile(opts *Options) {
 
 func applyCommandWALRelaxedProfile(opts *Options) {
 	applyUnsafeFastLayoutProfile(opts)
-	applyAutoVLogCompressionProfile(opts)
+	applyBlockZSTDVLogCompressionProfile(opts)
 	opts.ValueLog.ReadIntegrity = IntegrityVerify
 	opts.CommandWAL = true
 	opts.Durability = DurabilityWALOnRelaxed
