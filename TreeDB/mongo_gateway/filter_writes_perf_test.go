@@ -566,3 +566,80 @@ func TestFilterWriteFindAndModifyUnsortedRemoveUsesIndexBeyondScanCap(t *testing
 		t.Fatalf("expected removed _id=19, got %d", id)
 	}
 }
+
+func TestFilterWriteUpdateManyNonScalarEqualityFallsBackToScan(t *testing.T) {
+	server := newMongoCompatibilityMatrixServer(t)
+	server.DefaultCollectionOptions.AllowArrayValuesInIndex = true
+	assertOK(t, serveCommand(t, server, 1, bson.D{
+		{Key: "createIndexes", Value: "arr_eq"},
+		{Key: "indexes", Value: bson.A{
+			bson.D{{Key: "key", Value: bson.D{{Key: "score", Value: int32(1)}}}, {Key: "name", Value: "score_1"}},
+		}},
+		{Key: "$db", Value: "app"},
+	}))
+	assertOK(t, serveCommand(t, server, 2, bson.D{
+		{Key: "insert", Value: "arr_eq"},
+		{Key: "documents", Value: bson.A{
+			bson.D{{Key: "_id", Value: "a1"}, {Key: "score", Value: bson.A{int32(2), int32(9)}}, {Key: "hit", Value: false}},
+			bson.D{{Key: "_id", Value: "a2"}, {Key: "score", Value: bson.A{int32(9), int32(2)}}, {Key: "hit", Value: false}},
+		}},
+		{Key: "$db", Value: "app"},
+	}))
+
+	// Exact array equality {score: [2, 9]} cannot be encoded as a single index
+	// scalar; updateMany must fall back to scanning rather than skipping it.
+	res := serveCommand(t, server, 3, bson.D{
+		{Key: "update", Value: "arr_eq"},
+		{Key: "updates", Value: bson.A{bson.D{
+			{Key: "q", Value: bson.D{{Key: "score", Value: bson.A{int32(2), int32(9)}}}},
+			{Key: "u", Value: bson.D{{Key: "$set", Value: bson.D{{Key: "hit", Value: true}}}}},
+			{Key: "multi", Value: true},
+		}}},
+		{Key: "$db", Value: "app"},
+	})
+	assertOK(t, res)
+	assertInt32(t, res, "n", 1)
+	assertInt32(t, res, "nModified", 1)
+
+	findA1 := serveCommand(t, server, 4, bson.D{{Key: "find", Value: "arr_eq"}, {Key: "filter", Value: bson.D{{Key: "_id", Value: "a1"}}}, {Key: "$db", Value: "app"}})
+	if hit, _ := cursorFirstBatch(t, findA1)[0].Lookup("hit").BooleanOK(); !hit {
+		t.Fatalf("expected a1 to be updated via scan fallback, got %s", findA1)
+	}
+}
+
+func TestFilterWriteUpdateManyUniqueKeyShiftPreservesDuplicateKeyError(t *testing.T) {
+	server := newMongoCompatibilityMatrixServer(t)
+	assertOK(t, serveCommand(t, server, 1, bson.D{
+		{Key: "createIndexes", Value: "uniq_shift"},
+		{Key: "indexes", Value: bson.A{
+			bson.D{{Key: "key", Value: bson.D{{Key: "x", Value: int32(1)}}}, {Key: "name", Value: "x_1"}, {Key: "unique", Value: true}},
+		}},
+		{Key: "$db", Value: "app"},
+	}))
+	assertOK(t, serveCommand(t, server, 2, bson.D{
+		{Key: "insert", Value: "uniq_shift"},
+		{Key: "documents", Value: bson.A{
+			bson.D{{Key: "_id", Value: int32(1)}, {Key: "tag", Value: "g"}, {Key: "x", Value: int32(1)}},
+			bson.D{{Key: "_id", Value: int32(2)}, {Key: "tag", Value: "g"}, {Key: "x", Value: int32(2)}},
+		}},
+		{Key: "$db", Value: "app"},
+	}))
+
+	// Incrementing x by 1 on both docs must fail with a duplicate-key error on
+	// doc 1 (x: 1->2 collides with doc 2's x: 2), matching sequential semantics.
+	res := serveCommand(t, server, 3, bson.D{
+		{Key: "update", Value: "uniq_shift"},
+		{Key: "updates", Value: bson.A{bson.D{
+			{Key: "q", Value: bson.D{{Key: "tag", Value: "g"}}},
+			{Key: "u", Value: bson.D{{Key: "$inc", Value: bson.D{{Key: "x", Value: int32(1)}}}}},
+			{Key: "multi", Value: true},
+		}}},
+		{Key: "$db", Value: "app"},
+	})
+	assertOK(t, res)
+	if _, ok := bson.Raw(res).Lookup("writeErrors").ArrayOK(); !ok {
+		t.Fatalf("expected duplicate-key writeErrors on unique key shift, got %s", res)
+	}
+	assertInt32(t, res, "n", 0)
+	assertInt32(t, res, "nModified", 0)
+}

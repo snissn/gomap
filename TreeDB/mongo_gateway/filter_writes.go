@@ -222,6 +222,16 @@ func (s *Server) selectMongoFilterWriteKeysIndexed(col *collections.Collection, 
 				if pred.field != idx.Field || pred.negate || predicateContainsNull(pred) || (pred.op != findPredicateEq && pred.op != findPredicateIn) {
 					continue
 				}
+				allScalarsOK := true
+				for _, value := range pred.values {
+					if _, ok := indexScalarForBSONValue(value, idx.ValueType); !ok {
+						allScalarsOK = false
+						break
+					}
+				}
+				if !allScalarsOK {
+					continue
+				}
 				eqIdx = idx
 				eqPred = pred
 				hasEq = true
@@ -356,7 +366,7 @@ func (s *Server) selectMongoFilterWriteKeysIndexed(col *collections.Collection, 
 		for _, value := range eqPred.values {
 			scalar, ok := indexScalarForBSONValue(value, idx.ValueType)
 			if !ok {
-				continue
+				return nil, false, false, nil
 			}
 			opts := collections.IndexRangeOptions{
 				Lower: collections.IndexRangeBound{Value: scalar, Inclusive: true},
@@ -591,49 +601,62 @@ func (s *Server) runMongoFilterUpdateMany(col *collections.Collection, update mo
 				},
 			}
 		}
+		runSequentialChunk := func() error {
+			for _, key := range chunk {
+				if deadlineErr := update.budget.checkDeadline(); deadlineErr != nil {
+					return deadlineErr
+				}
+				item := update
+				item.multi, item.exactID, item.key = false, false, key
+				predMatched := false
+				matchedOne, modifiedOne, seqErr := col.Update(key, func(stored []byte) ([]byte, bool, error) {
+					resetMongoFilterWriteAttempt(&predMatched)
+					raw, matchErr := storedDocumentToBSONWithFormat(col, format, materializer, stored)
+					if matchErr != nil {
+						return nil, false, matchErr
+					}
+					match, matchErr := documentMatchesPlan(raw, update.plan)
+					if matchErr != nil || !match {
+						return nil, false, matchErr
+					}
+					predMatched = true
+					return applyMongoUpdateToStoredDocument(col, materializer, item, stored)
+				})
+				if seqErr != nil {
+					return seqErr
+				}
+				reconcileMongoFilterWriteOutcome(&predMatched, matchedOne)
+				if predMatched {
+					matched++
+				}
+				if modifiedOne {
+					modified++
+				}
+			}
+			return nil
+		}
+
 		results, batched, err := col.UpdateBatchIfNoSecondaryUniqueIndexChanges(chunkItems[:n])
 		if !batched && err == nil {
-			clear(predicateMatched[:n])
-			results, err = col.UpdateBatch(chunkItems[:n])
+			// Secondary unique index values changed in this chunk. Use
+			// sequential conditional updates rather than UpdateBatch so a
+			// unique key shift (e.g. doc1 x:1->2 while doc2 still holds x:2)
+			// preserves sequential duplicate-key semantics.
+			if seqErr := runSequentialChunk(); seqErr != nil {
+				return matched, modified, false, seqErr
+			}
+			continue
 		}
 		if err != nil {
-			// Both batch APIs abort the entire chunk pre-commit on a callback
-			// or constraint error. When the error is known to be pre-commit and
+			// The batch API aborts the entire chunk pre-commit on a callback or
+			// constraint error. When the error is known to be pre-commit and
 			// the chunk has multiple keys, fall back to sequential conditional
 			// updates so earlier matching documents in the chunk still apply
 			// and matched/modified counts match sequential semantics.
 			journalCompleted := update.budget != nil && update.budget.journal != nil && update.budget.journal.completion.Selected()
 			if n > 1 && !journalCompleted && !errors.Is(err, collections.ErrCommitAmbiguous) && !backenddb.CommitPublicationAccepted(err) {
-				for _, key := range chunk {
-					if deadlineErr := update.budget.checkDeadline(); deadlineErr != nil {
-						return matched, modified, false, deadlineErr
-					}
-					item := update
-					item.multi, item.exactID, item.key = false, false, key
-					predMatched := false
-					matchedOne, modifiedOne, seqErr := col.Update(key, func(stored []byte) ([]byte, bool, error) {
-						resetMongoFilterWriteAttempt(&predMatched)
-						raw, matchErr := storedDocumentToBSONWithFormat(col, format, materializer, stored)
-						if matchErr != nil {
-							return nil, false, matchErr
-						}
-						match, matchErr := documentMatchesPlan(raw, update.plan)
-						if matchErr != nil || !match {
-							return nil, false, matchErr
-						}
-						predMatched = true
-						return applyMongoUpdateToStoredDocument(col, materializer, item, stored)
-					})
-					if seqErr != nil {
-						return matched, modified, false, seqErr
-					}
-					reconcileMongoFilterWriteOutcome(&predMatched, matchedOne)
-					if predMatched {
-						matched++
-					}
-					if modifiedOne {
-						modified++
-					}
+				if seqErr := runSequentialChunk(); seqErr != nil {
+					return matched, modified, false, seqErr
 				}
 				continue
 			}
