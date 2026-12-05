@@ -729,6 +729,8 @@ type commandWALSegmentScanOptions struct {
 	seenLSNMax        uint64
 	maxWorkers        int
 	cipher            *crypto.FrameCipher
+	laneID            uint32
+	segmentID         uint32
 }
 
 func requireNoUnappliedCommandWALFrames(dir string, appliedLSN uint64, maxSegmentBytes int64, fc *crypto.FrameCipher) error {
@@ -818,7 +820,19 @@ func scanCommandWALSegmentWithOptions(path string, maxSegmentBytes int64, allowT
 }
 
 func scanCommandWALSegmentFileWithOptions(file *os.File, maxSegmentBytes int64, allowTerminalTail bool, opts commandWALSegmentScanOptions) (commandWALSegmentScanResult, error) {
-	r, err := commitlog.NewReaderFromFileWithOptions(file, commitlog.Options{MaxSegmentSize: maxSegmentBytes})
+	readOpts := commitlog.Options{
+		MaxSegmentSize: maxSegmentBytes,
+		Cipher:         opts.cipher,
+		LaneID:         opts.laneID,
+		SegmentID:      opts.segmentID,
+	}
+	if readOpts.Cipher != nil && readOpts.LaneID == 0 && readOpts.SegmentID == 0 && file != nil {
+		if lane, seq, isVLog, ok := parseLogSeq(filepath.Base(file.Name())); ok && !isVLog {
+			readOpts.LaneID = uint32(lane)
+			readOpts.SegmentID = uint32(seq)
+		}
+	}
+	r, err := commitlog.NewReaderFromFileWithOptions(file, readOpts)
 	if err != nil {
 		return commandWALSegmentScanResult{}, err
 	}
