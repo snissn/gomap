@@ -128,14 +128,16 @@ func ParseChangeResumeTokenHex(s string) (ChangeResumeToken, error) {
 
 // ChangeEvent represents one committed mutation on a collection.
 type ChangeEvent struct {
-	Token          ChangeResumeToken   `json:"token"`
-	OperationType  ChangeOperationType `json:"operationType"`
-	Collection     string              `json:"collection"`
-	DocumentID     []byte              `json:"documentId,omitempty"`
-	FullDocument   []byte              `json:"fullDocument,omitempty"`
-	DocumentFormat DocumentFormat      `json:"documentFormat,omitempty"`
-	ClusterTime    time.Time           `json:"clusterTime"`
-	CommittedLSN   uint64              `json:"committedLsn"`
+	Token           ChangeResumeToken   `json:"token"`
+	OperationType   ChangeOperationType `json:"operationType"`
+	Collection      string              `json:"collection"`
+	DocumentID      []byte              `json:"documentId,omitempty"`
+	FullDocument    []byte              `json:"fullDocument,omitempty"`
+	PriorDocument   []byte              `json:"priorDocument,omitempty"`
+	UpdatedDocument []byte              `json:"-"`
+	DocumentFormat  DocumentFormat      `json:"documentFormat,omitempty"`
+	ClusterTime     time.Time           `json:"clusterTime"`
+	CommittedLSN    uint64              `json:"committedLsn"`
 }
 
 // WatchOptions configures a CollectionManager.Watch stream.
@@ -219,6 +221,7 @@ type changeEventDraft struct {
 	collection     string
 	docID          []byte
 	fullDocument   []byte
+	priorDocument  []byte
 	documentFormat DocumentFormat
 }
 
@@ -676,8 +679,20 @@ func cloneChangeEventForOptions(ev ChangeEvent, fullDocMode string) ChangeEvent 
 	if len(ev.DocumentID) > 0 {
 		out.DocumentID = bytes.Clone(ev.DocumentID)
 	}
-	if ev.OperationType == ChangeOpUpdate && fullDocMode != "updateLookup" {
-		out.FullDocument = nil
+	if len(ev.PriorDocument) > 0 {
+		out.PriorDocument = bytes.Clone(ev.PriorDocument)
+	}
+	if ev.OperationType == ChangeOpUpdate {
+		if len(ev.FullDocument) > 0 {
+			out.UpdatedDocument = bytes.Clone(ev.FullDocument)
+		} else if len(ev.UpdatedDocument) > 0 {
+			out.UpdatedDocument = bytes.Clone(ev.UpdatedDocument)
+		}
+		if fullDocMode != "updateLookup" {
+			out.FullDocument = nil
+		} else if len(ev.FullDocument) > 0 {
+			out.FullDocument = bytes.Clone(ev.FullDocument)
+		}
 	} else if len(ev.FullDocument) > 0 {
 		out.FullDocument = bytes.Clone(ev.FullDocument)
 	}
@@ -768,6 +783,7 @@ func (cs *ChangeStream) maybePopulateUpdateLookup(ev ChangeEvent) ChangeEvent {
 	if col, err := cs.manager.OpenCollection(ev.Collection); err == nil && col != nil {
 		if doc, err := col.Get(ev.DocumentID); err == nil && len(doc) > 0 {
 			ev.FullDocument = doc
+			ev.DocumentFormat = col.currentDocumentFormat()
 			return ev
 		}
 	}
@@ -887,6 +903,10 @@ func (cs *ChangeStream) enqueue(ev ChangeEvent) {
 }
 
 func (m *CollectionManager) emitChangeEvent(op ChangeOperationType, collection string, docID, fullDoc []byte, format DocumentFormat) {
+	m.emitChangeEventWithPrior(op, collection, docID, nil, fullDoc, format)
+}
+
+func (m *CollectionManager) emitChangeEventWithPrior(op ChangeOperationType, collection string, docID, priorDoc, fullDoc []byte, format DocumentFormat) {
 	if !m.changeStreamEnabled() {
 		return
 	}
@@ -896,6 +916,7 @@ func (m *CollectionManager) emitChangeEvent(op ChangeOperationType, collection s
 		collection:     collection,
 		docID:          docID,
 		fullDocument:   fullDoc,
+		priorDocument:  priorDoc,
 		documentFormat: format,
 	}
 	m.emitChangeEvents(single[:])
@@ -1009,69 +1030,75 @@ func (m *CollectionManager) materializeTemplateV1ChangeEventDrafts(drafts []chan
 		return resolver
 	}
 
-	for i := range drafts {
-		d := &drafts[i]
-		if d.documentFormat != DocumentFormatTemplateV1 || len(d.fullDocument) == 0 {
-			continue
+	materializeDoc := func(coll string, doc []byte) ([]byte, bool) {
+		if len(doc) == 0 {
+			return doc, true
 		}
-		doc := d.fullDocument
 		if hasTemplateV1Magic(doc, templateV1InputMagic) || hasTemplateV1Magic(doc, templateV1InsertDocumentMagic) {
 			var fallback templateV1Resolver
 			if batchResolvers != nil {
-				fallback = batchResolvers[d.collection]
+				fallback = batchResolvers[coll]
 			}
 			if prepared, _, _, nextResolver, err := prepareTemplateV1InsertDocuments([][]byte{doc}, fallback, false, false); err == nil {
-				if nextResolver != nil && d.collection != "" {
+				if nextResolver != nil && coll != "" {
 					if batchResolvers == nil {
 						batchResolvers = make(map[string]templateV1Resolver, 1)
 					}
-					batchResolvers[d.collection] = nextResolver
+					batchResolvers[coll] = nextResolver
 				}
 				if materialized, err := templateV1StoredDocumentJSON(prepared[0], nextResolver); err == nil {
-					d.fullDocument = materialized
-					d.documentFormat = DocumentFormatJSON
-					continue
+					return materialized, true
 				}
 			}
 			// Cross-batch TD1H referencing templates already committed in the collection.
-			if read := getNativeRead(d.collection); read != nil {
+			if read := getNativeRead(coll); read != nil {
 				if materialized, err := read.templateInsertDocumentJSON(doc); err == nil {
-					d.fullDocument = materialized
-					d.documentFormat = DocumentFormatJSON
+					return materialized, true
 				}
-				continue
+				return doc, false
 			}
-			if resolver := getSnapResolver(d.collection); resolver != nil {
+			if resolver := getSnapResolver(coll); resolver != nil {
 				if prepared, _, _, nextResolver, err := prepareTemplateV1InsertDocuments([][]byte{doc}, resolver, false, false); err == nil {
 					if materialized, err := templateV1StoredDocumentJSON(prepared[0], nextResolver); err == nil {
-						d.fullDocument = materialized
-						d.documentFormat = DocumentFormatJSON
+						return materialized, true
 					}
 				}
 			}
-			continue
+			return doc, false
 		}
 		if !hasTemplateV1Magic(doc, templateV1StoredMagic) {
 			// Already JSON (e.g. caller JSON input or reconstructed typed payload).
-			d.documentFormat = DocumentFormatJSON
-			continue
+			return doc, true
 		}
 		// Stored template-v1 payload (TD1D / slotted): resolve via a lock-free
 		// snapshot capture while the collection and its templates are still live,
 		// respecting txnCommitMu -> schemaMu -> mutationMu -> vectorDDLMutationMu
 		// -> domain.mu -> changeStreamCommitMu -> hub.mu.
-		if read := getNativeRead(d.collection); read != nil {
+		if read := getNativeRead(coll); read != nil {
 			if materialized, err := read.templateJSON(doc); err == nil {
-				d.fullDocument = materialized
-				d.documentFormat = DocumentFormatJSON
+				return materialized, true
 			}
+			return doc, false
+		}
+		if resolver := getSnapResolver(coll); resolver != nil {
+			if materialized, err := templateV1StoredDocumentJSON(doc, resolver); err == nil {
+				return materialized, true
+			}
+		}
+		return doc, false
+	}
+
+	for i := range drafts {
+		d := &drafts[i]
+		if d.documentFormat != DocumentFormatTemplateV1 || (len(d.fullDocument) == 0 && len(d.priorDocument) == 0) {
 			continue
 		}
-		if resolver := getSnapResolver(d.collection); resolver != nil {
-			if materialized, err := templateV1StoredDocumentJSON(doc, resolver); err == nil {
-				d.fullDocument = materialized
-				d.documentFormat = DocumentFormatJSON
-			}
+		fullDoc, fullOK := materializeDoc(d.collection, d.fullDocument)
+		priorDoc, priorOK := materializeDoc(d.collection, d.priorDocument)
+		d.fullDocument = fullDoc
+		d.priorDocument = priorDoc
+		if fullOK && priorOK {
+			d.documentFormat = DocumentFormatJSON
 		}
 	}
 }
@@ -1115,12 +1142,17 @@ func (m *CollectionManager) emitChangeEvents(drafts []changeEventDraft) {
 		if len(d.fullDocument) > 0 {
 			docCopy = bytes.Clone(d.fullDocument)
 		}
+		var priorCopy []byte
+		if len(d.priorDocument) > 0 {
+			priorCopy = bytes.Clone(d.priorDocument)
+		}
 		ev := ChangeEvent{
 			Token:          tok,
 			OperationType:  d.op,
 			Collection:     d.collection,
 			DocumentID:     idCopy,
 			FullDocument:   docCopy,
+			PriorDocument:  priorCopy,
 			DocumentFormat: d.documentFormat,
 			ClusterTime:    now,
 			CommittedLSN:   lsn,
@@ -1350,70 +1382,83 @@ func (c *Collection) emitDeleteBatchChangeEvents(ids [][]byte) {
 	c.manager.emitChangeEvents(drafts)
 }
 
-func (c *Collection) emitUpdateBatchChangeEvents(items []UpdateBatchItem, results []UpdateBatchResult) {
-	if c == nil || !c.manager.changeStreamEnabled() || len(items) == 0 || len(results) != len(items) {
-		return
+func (g *nativeJSONTxnBinding) changeStreamUpdateDocs(id []byte) (priorDoc, updatedDoc []byte) {
+	if g == nil || len(id) == 0 {
+		return nil, nil
+	}
+	if row := g.rows.find(id); row != nil {
+		return row.opening, row.current
+	}
+	return nil, nil
+}
+
+func (c *Collection) buildUpdateBatchChangeEvents(g *nativeJSONTxnBinding, items []UpdateBatchItem, results []UpdateBatchResult) []changeEventDraft {
+	if c == nil || len(items) == 0 || len(results) != len(items) {
+		return nil
 	}
 	format := c.currentDocumentFormat()
 	var drafts []changeEventDraft
 	for i, res := range results {
 		if res.Modified {
+			priorDoc, updatedDoc := g.changeStreamUpdateDocs(items[i].DocumentID)
 			drafts = append(drafts, changeEventDraft{
 				op:             ChangeOpUpdate,
 				collection:     c.name,
 				docID:          items[i].DocumentID,
+				fullDocument:   bytes.Clone(updatedDoc),
+				priorDocument:  bytes.Clone(priorDoc),
 				documentFormat: format,
 			})
 		}
 	}
-	if len(drafts) > 0 {
-		c.manager.emitChangeEvents(drafts)
-	}
+	return drafts
 }
 
-func (c *Collection) emitBSONSetBatchChangeEvents(items []BSONSetUpdateBatchItem, results []UpdateBatchResult) {
-	if c == nil || !c.manager.changeStreamEnabled() || len(items) == 0 || len(results) != len(items) {
-		return
+func (c *Collection) buildBSONSetBatchChangeEvents(g *nativeJSONTxnBinding, items []BSONSetUpdateBatchItem, results []UpdateBatchResult) []changeEventDraft {
+	if c == nil || len(items) == 0 || len(results) != len(items) {
+		return nil
 	}
 	format := c.currentDocumentFormat()
 	var drafts []changeEventDraft
 	for i, res := range results {
 		if res.Modified {
+			priorDoc, updatedDoc := g.changeStreamUpdateDocs(items[i].DocumentID)
 			drafts = append(drafts, changeEventDraft{
 				op:             ChangeOpUpdate,
 				collection:     c.name,
 				docID:          items[i].DocumentID,
+				fullDocument:   bytes.Clone(updatedDoc),
+				priorDocument:  bytes.Clone(priorDoc),
 				documentFormat: format,
 			})
 		}
 	}
-	if len(drafts) > 0 {
-		c.manager.emitChangeEvents(drafts)
-	}
+	return drafts
 }
 
-func (c *Collection) emitTemplateV1PatchBatchChangeEvents(items []TemplateV1PatchBatchItem, results []UpdateBatchResult) {
-	if c == nil || !c.manager.changeStreamEnabled() || len(items) == 0 || len(results) != len(items) {
-		return
+func (c *Collection) buildTemplateV1PatchBatchChangeEvents(g *nativeJSONTxnBinding, items []TemplateV1PatchBatchItem, results []UpdateBatchResult) []changeEventDraft {
+	if c == nil || len(items) == 0 || len(results) != len(items) {
+		return nil
 	}
 	format := c.currentDocumentFormat()
 	var drafts []changeEventDraft
 	for i, res := range results {
 		if res.Modified {
+			priorDoc, updatedDoc := g.changeStreamUpdateDocs(items[i].DocumentID)
 			drafts = append(drafts, changeEventDraft{
 				op:             ChangeOpUpdate,
 				collection:     c.name,
 				docID:          items[i].DocumentID,
+				fullDocument:   bytes.Clone(updatedDoc),
+				priorDocument:  bytes.Clone(priorDoc),
 				documentFormat: format,
 			})
 		}
 	}
-	if len(drafts) > 0 {
-		c.manager.emitChangeEvents(drafts)
-	}
+	return drafts
 }
 
-func (c *Collection) emitUpdateBatchOwnedChangeEvents(items []updateBatchItem, results []UpdateBatchResult) {
+func (c *Collection) emitUpdateBatchOwnedChangeEvents(items []updateBatchItem, results []UpdateBatchResult, priorDocs, updatedDocs [][]byte) {
 	if c == nil || !c.manager.changeStreamEnabled() || len(items) == 0 || len(results) != len(items) {
 		return
 	}
@@ -1427,17 +1472,96 @@ func (c *Collection) emitUpdateBatchOwnedChangeEvents(items []updateBatchItem, r
 		if op == "" {
 			op = ChangeOpUpdate
 		}
+		fullDoc := items[i].replaceDoc
+		if len(fullDoc) == 0 && i < len(updatedDocs) {
+			fullDoc = updatedDocs[i]
+		}
+		var priorDoc []byte
+		if op == ChangeOpUpdate && i < len(priorDocs) {
+			priorDoc = priorDocs[i]
+		}
 		drafts = append(drafts, changeEventDraft{
 			op:             op,
 			collection:     c.name,
 			docID:          items[i].DocumentID,
-			fullDocument:   items[i].replaceDoc,
+			fullDocument:   fullDoc,
+			priorDocument:  priorDoc,
 			documentFormat: format,
 		})
 	}
 	if len(drafts) > 0 {
 		c.manager.emitChangeEvents(drafts)
 	}
+}
+
+func (c *Collection) buildSourceReplacementChangeEvents(plan *sourceReplacementPlan, nextCatalog *collectionCatalog) []changeEventDraft {
+	if c == nil || plan == nil || (len(plan.deleteColumnDocs) == 0 && len(plan.insertColumnDocs) == 0) {
+		return nil
+	}
+	format := c.currentDocumentFormat()
+	drafts := make([]changeEventDraft, 0, len(plan.deleteColumnDocs)+len(plan.insertColumnDocs))
+
+	var deletedIDs map[string]struct{}
+	if len(plan.deleteColumnDocs) > 0 {
+		deletedIDs = make(map[string]struct{}, len(plan.deleteColumnDocs))
+		for _, doc := range plan.deleteColumnDocs {
+			deletedIDs[string(doc.ID)] = struct{}{}
+		}
+	}
+	var insertedIDs map[string]struct{}
+	if len(plan.deleteColumnDocs) > 0 && len(plan.insertColumnDocs) > 0 {
+		insertedIDs = make(map[string]struct{}, len(plan.insertColumnDocs))
+		for _, doc := range plan.insertColumnDocs {
+			insertedIDs[string(doc.ID)] = struct{}{}
+		}
+	}
+	for _, doc := range plan.deleteColumnDocs {
+		if _, replaced := insertedIDs[string(doc.ID)]; replaced {
+			continue
+		}
+		drafts = append(drafts, changeEventDraft{
+			op:             ChangeOpDelete,
+			collection:     c.name,
+			docID:          doc.ID,
+			documentFormat: format,
+		})
+	}
+	var postSnap *backenddb.Snapshot
+	defer func() {
+		if postSnap != nil {
+			_ = postSnap.Close()
+		}
+	}()
+	for _, doc := range plan.insertColumnDocs {
+		op := ChangeOpInsert
+		if _, replaced := deletedIDs[string(doc.ID)]; replaced {
+			op = ChangeOpReplace
+		}
+		fullDoc := doc.Document
+		docFormat := format
+		if doc.declaredValuesReady && nextCatalog != nil && c.db != nil {
+			if postSnap == nil {
+				postSnap = c.db.AcquireSnapshot()
+				if postSnap != nil {
+					postSnap.DetachForegroundRead()
+				}
+			}
+			if postSnap != nil {
+				if reconstructed, err := c.reconstructColumnDocumentAtSnapshot(postSnap, nextCatalog, doc.ID, doc.Document); err == nil {
+					fullDoc = reconstructed
+					docFormat = DocumentFormatJSON
+				}
+			}
+		}
+		drafts = append(drafts, changeEventDraft{
+			op:             op,
+			collection:     c.name,
+			docID:          doc.ID,
+			fullDocument:   fullDoc,
+			documentFormat: docFormat,
+		})
+	}
+	return drafts
 }
 
 func (r *NativeJSONRead) reconstructTypedBatchChangeDocuments(ids, retained [][]byte, columns []TypedColumnBatch) [][]byte {

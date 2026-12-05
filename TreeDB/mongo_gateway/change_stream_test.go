@@ -1696,3 +1696,139 @@ func TestMongoChangeStream_TemplateV1InsertSurvivesCollectionDrop(t *testing.T) 
 	resumeCursorID, _, resumeBatch, _ := extractCursorFromResp(t, resumeResp, "firstBatch")
 	verifyPostDropBatch(t, "resume_after_drop", resumeBatch, resumeCursorID)
 }
+
+func TestMongoChangeStream_UpdateDescriptionSetAndUnset(t *testing.T) {
+	server := newMongoCompatibilityMatrixServer(t)
+
+	// Seed one document.
+	serveCommand(t, server, 701, bson.D{
+		{Key: "insert", Value: "orders"},
+		{Key: "documents", Value: bson.A{
+			bson.D{
+				{Key: "_id", Value: "ord1"},
+				{Key: "status", Value: "pending"},
+				{Key: "note", Value: "old-note"},
+				{Key: "count", Value: int32(1)},
+			},
+		}},
+		{Key: "$db", Value: "app"},
+	})
+
+	// Open default watcher (NO fullDocument: "updateLookup") and a second watcher
+	// with a downstream $match on updateDescription.updatedFields.status.
+	openDefaultResp := serveCommand(t, server, 702, bson.D{
+		{Key: "aggregate", Value: "orders"},
+		{Key: "pipeline", Value: bson.A{
+			bson.D{{Key: "$changeStream", Value: bson.D{}}},
+		}},
+		{Key: "cursor", Value: bson.D{}},
+		{Key: "$db", Value: "app"},
+	})
+	defaultCursorID, _, _, _ := extractCursorFromResp(t, openDefaultResp, "firstBatch")
+	if defaultCursorID == 0 {
+		t.Fatalf("expected non-zero default change stream cursor id")
+	}
+
+	openMatchResp := serveCommand(t, server, 703, bson.D{
+		{Key: "aggregate", Value: "orders"},
+		{Key: "pipeline", Value: bson.A{
+			bson.D{{Key: "$changeStream", Value: bson.D{}}},
+			bson.D{{Key: "$match", Value: bson.D{
+				{Key: "updateDescription.updatedFields.status", Value: "shipped"},
+			}}},
+		}},
+		{Key: "cursor", Value: bson.D{}},
+		{Key: "$db", Value: "app"},
+	})
+	matchCursorID, _, _, _ := extractCursorFromResp(t, openMatchResp, "firstBatch")
+	if matchCursorID == 0 {
+		t.Fatalf("expected non-zero $match change stream cursor id")
+	}
+
+	// Run $set + $unset update.
+	serveCommand(t, server, 704, bson.D{
+		{Key: "update", Value: "orders"},
+		{Key: "updates", Value: bson.A{
+			bson.D{
+				{Key: "q", Value: bson.D{{Key: "_id", Value: "ord1"}}},
+				{Key: "u", Value: bson.D{
+					{Key: "$set", Value: bson.D{
+						{Key: "status", Value: "shipped"},
+						{Key: "count", Value: int32(2)},
+					}},
+					{Key: "$unset", Value: bson.D{
+						{Key: "note", Value: ""},
+					}},
+				}},
+			},
+		}},
+		{Key: "$db", Value: "app"},
+	})
+
+	// 1. Default watcher receives update event with updateDescription (and no fullDocument).
+	getMoreDefault := serveCommand(t, server, 702, bson.D{
+		{Key: "getMore", Value: defaultCursorID},
+		{Key: "collection", Value: "orders"},
+		{Key: "$db", Value: "app"},
+	})
+	_, _, batch, _ := extractCursorFromResp(t, getMoreDefault, "nextBatch")
+	if len(batch) != 1 {
+		t.Fatalf("default watcher expected 1 update event, got %d: %v", len(batch), batch)
+	}
+	ev := batch[0]
+	if op, _ := ev.Lookup("operationType").StringValueOK(); op != "update" {
+		t.Fatalf("operationType=%q, want update", op)
+	}
+	if _, err := ev.LookupErr("fullDocument"); err == nil {
+		t.Fatalf("expected default update event to omit fullDocument, got: %v", ev)
+	}
+	updDesc, ok := ev.Lookup("updateDescription").DocumentOK()
+	if !ok {
+		t.Fatalf("expected updateDescription document on update event, got: %v", ev)
+	}
+	updatedFields, ok := updDesc.Lookup("updatedFields").DocumentOK()
+	if !ok {
+		t.Fatalf("expected updateDescription.updatedFields document, got: %v", updDesc)
+	}
+	if st, _ := updatedFields.Lookup("status").StringValueOK(); st != "shipped" {
+		t.Fatalf("updatedFields.status=%q, want shipped (updatedFields=%v)", st, updatedFields)
+	}
+	if cnt := updatedFields.Lookup("count"); cnt.Type != bson.TypeInt32 || cnt.Int32() != 2 {
+		t.Fatalf("updatedFields.count=(%s, %v), want (int32, 2)", cnt.Type, cnt)
+	}
+	if _, err := updatedFields.LookupErr("_id"); err == nil {
+		t.Fatalf("unchanged field _id should not be in updatedFields: %v", updatedFields)
+	}
+	removedArr, ok := updDesc.Lookup("removedFields").ArrayOK()
+	if !ok {
+		t.Fatalf("expected updateDescription.removedFields array, got: %v", updDesc)
+	}
+	removedVals, err := removedArr.Values()
+	if err != nil {
+		t.Fatalf("removedFields.Values: %v", err)
+	}
+	if len(removedVals) != 1 || removedVals[0].StringValue() != "note" {
+		t.Fatalf("removedFields=%v, want [note]", removedVals)
+	}
+	truncArr, ok := updDesc.Lookup("truncatedArrays").ArrayOK()
+	if !ok {
+		t.Fatalf("expected updateDescription.truncatedArrays array, got: %v", updDesc)
+	}
+	if vals, err := truncArr.Values(); err != nil || len(vals) != 0 {
+		t.Fatalf("truncatedArrays=(%v, %v), want empty array", vals, err)
+	}
+
+	// 2. Downstream $match on updateDescription.updatedFields.status matches!
+	getMoreMatch := serveCommand(t, server, 703, bson.D{
+		{Key: "getMore", Value: matchCursorID},
+		{Key: "collection", Value: "orders"},
+		{Key: "$db", Value: "app"},
+	})
+	_, _, matchBatch, _ := extractCursorFromResp(t, getMoreMatch, "nextBatch")
+	if len(matchBatch) != 1 {
+		t.Fatalf("$match watcher expected 1 matched update event, got %d: %v", len(matchBatch), matchBatch)
+	}
+	if op, _ := matchBatch[0].Lookup("operationType").StringValueOK(); op != "update" {
+		t.Fatalf("matched event operationType=%q, want update", op)
+	}
+}

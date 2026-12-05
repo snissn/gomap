@@ -23,24 +23,25 @@ type sourcePublicationHooks struct {
 }
 
 type sourceReplacementPlan struct {
-	sourceImportV2   *sourceImportPublicationV2
-	meta             CollectionMeta
-	catalog          *collectionCatalog
-	snap             *backenddb.Snapshot
-	baseUserRoot     uint64
-	baseSystemRoot   uint64
-	baseCommitSeq    uint64
-	rootNames        []string
-	baseRootIDs      map[string]uint64
-	policies         []backenddb.OrderedRootStoragePolicy
-	deltaTables      []memtable.Table
-	deleteCount      int
-	unchangedCount   int
-	unchanged        []bool
-	oldTextDocuments map[string][]byte
-	deleteColumnDocs []columnWriteDocument
-	insertColumnDocs []columnWriteDocument
-	commandWAL       *backenddb.CommandWALIntent
+	sourceImportV2       *sourceImportPublicationV2
+	meta                 CollectionMeta
+	catalog              *collectionCatalog
+	snap                 *backenddb.Snapshot
+	baseUserRoot         uint64
+	baseSystemRoot       uint64
+	baseCommitSeq        uint64
+	rootNames            []string
+	baseRootIDs          map[string]uint64
+	policies             []backenddb.OrderedRootStoragePolicy
+	deltaTables          []memtable.Table
+	deleteCount          int
+	unchangedCount       int
+	unchanged            []bool
+	oldTextDocuments     map[string][]byte
+	deleteColumnDocs     []columnWriteDocument
+	insertColumnDocs     []columnWriteDocument
+	commandWAL           *backenddb.CommandWALIntent
+	skipChangeStreamEmit bool
 }
 
 type sourceReplacementDeletePlanner func(*backenddb.Snapshot, *collectionCatalog) ([][]byte, error)
@@ -218,7 +219,7 @@ func (c *Collection) buildSourceReplacementPlanWithSourceImportV2(deleteIDs, ins
 	if snap == nil {
 		return nil, backenddb.ErrClosed
 	}
-	plan := &sourceReplacementPlan{snap: snap}
+	plan := &sourceReplacementPlan{snap: snap, skipChangeStreamEmit: replay != nil}
 	fail := func(err error) (*sourceReplacementPlan, error) {
 		plan.close()
 		return nil, err
@@ -711,9 +712,25 @@ func (c *Collection) publishSourceReplacementPlan(plan *sourceReplacementPlan, h
 	if coord != nil {
 		coord.liveDocCount.beginMutation()
 	}
+	var (
+		csCaptured  bool
+		csExclusive bool
+	)
+	if !plan.skipChangeStreamEmit {
+		csCaptured, csExclusive = c.manager.enterChangeStreamCommit()
+	}
 	if err = c.withCommandWALPublishCoordinatorAdmission(plan.commandWAL, collectionCommandWALAdmissionArgument(admissions), preflight, publish); err != nil {
+		accepted := backenddb.CommitPublicationAccepted(err) || errors.Is(err, ErrCommitAmbiguous)
+		if !plan.skipChangeStreamEmit {
+			if accepted && csCaptured {
+				if csDrafts := c.buildSourceReplacementChangeEvents(plan, nil); len(csDrafts) > 0 {
+					c.manager.emitChangeEvents(csDrafts)
+				}
+			}
+			c.manager.exitChangeStreamCommit(csExclusive)
+		}
 		if coord != nil {
-			if backenddb.CommitPublicationAccepted(err) || errors.Is(err, ErrCommitAmbiguous) {
+			if accepted {
 				coord.liveDocCount.endMutationInvalidate()
 			} else {
 				coord.liveDocCount.endMutationNoop()
@@ -721,16 +738,35 @@ func (c *Collection) publishSourceReplacementPlan(plan *sourceReplacementPlan, h
 		}
 		return err
 	}
-	if coord != nil {
-		coord.liveDocCount.endMutationInvalidate()
-	}
 	if len(rootIDs) != len(publishRootNames) {
+		if !plan.skipChangeStreamEmit {
+			if csCaptured {
+				if csDrafts := c.buildSourceReplacementChangeEvents(plan, nil); len(csDrafts) > 0 {
+					c.manager.emitChangeEvents(csDrafts)
+				}
+			}
+			c.manager.exitChangeStreamCommit(csExclusive)
+		}
+		if coord != nil {
+			coord.liveDocCount.endMutationInvalidate()
+		}
 		return &CommitAmbiguousError{
 			Operation: "atomic source replacement root publication",
 			Err:       unexpectedOrderedRootCountError(plan.meta.Name, len(publishRootNames), len(rootIDs)),
 		}
 	}
 	nextCatalog := cloneCatalogWithRootUpdates(plan.catalog, publishMeta, publishRootNames, rootIDs)
+	if !plan.skipChangeStreamEmit {
+		if csCaptured {
+			if csDrafts := c.buildSourceReplacementChangeEvents(plan, nextCatalog); len(csDrafts) > 0 {
+				c.manager.emitChangeEvents(csDrafts)
+			}
+		}
+		c.manager.exitChangeStreamCommit(csExclusive)
+	}
+	if coord != nil {
+		coord.liveDocCount.endMutationInvalidate()
+	}
 	c.setMeta(publishMeta)
 	c.rememberCatalogAtSystemRoot(newSystemRoot, nextCatalog)
 	c.noteWriteDomainCatalog(newSystemRoot, nextCatalog)

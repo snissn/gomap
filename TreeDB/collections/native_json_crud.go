@@ -186,14 +186,13 @@ func (c *Collection) finishPreparedNativeUpdateBatchWithJournalDstChangeStream(t
 	if len(tx.members) != 0 {
 		tx.structuredBSONUpdate = bsonItems != nil
 		csCaptured, csExclusive := c.manager.enterChangeStreamCommit()
-		err = tx.commitNativePlanWithJournal(false, nil, false, nil, nil, retry, nil, journal)
-		accepted := err == nil || (journal != nil && journal.completion.Installed()) || backenddb.CommitPublicationAccepted(err) || errors.Is(err, ErrCommitAmbiguous)
-		if accepted && csCaptured {
+		var csDrafts []changeEventDraft
+		if csCaptured {
 			if bsonItems != nil {
-				c.emitBSONSetBatchChangeEvents(bsonItems, results)
+				csDrafts = c.buildBSONSetBatchChangeEvents(g, bsonItems, results)
 			} else if len(coalesced) == len(results) && len(coalesced) > 0 {
 				format := c.currentDocumentFormat()
-				drafts := make([]changeEventDraft, 0, len(coalesced))
+				csDrafts = make([]changeEventDraft, 0, len(coalesced))
 				for i, it := range coalesced {
 					if !results[i].Modified {
 						continue
@@ -202,22 +201,50 @@ func (c *Collection) finishPreparedNativeUpdateBatchWithJournalDstChangeStream(t
 					if op == "" {
 						op = ChangeOpUpdate
 					}
-					drafts = append(drafts, changeEventDraft{
+					priorDoc, updatedDoc := g.changeStreamUpdateDocs(it.id)
+					fullDoc := it.replaceDoc
+					if len(fullDoc) == 0 {
+						fullDoc = bytes.Clone(updatedDoc)
+					}
+					var priorForOp []byte
+					if op == ChangeOpUpdate {
+						priorForOp = bytes.Clone(priorDoc)
+					}
+					csDrafts = append(csDrafts, changeEventDraft{
 						op:             op,
 						collection:     c.name,
 						docID:          it.id,
-						fullDocument:   it.replaceDoc,
+						fullDocument:   fullDoc,
+						priorDocument:  priorForOp,
 						documentFormat: format,
 					})
 				}
-				if len(drafts) > 0 {
-					c.manager.emitChangeEvents(drafts)
-				}
 			} else if singleChangeOp != "" && len(items) == 1 && len(results) == 1 && results[0].Modified {
-				c.manager.emitChangeEvent(singleChangeOp, c.name, items[0].DocumentID, singleReplaceDoc, c.currentDocumentFormat())
+				priorDoc, updatedDoc := g.changeStreamUpdateDocs(items[0].DocumentID)
+				fullDoc := singleReplaceDoc
+				if len(fullDoc) == 0 {
+					fullDoc = bytes.Clone(updatedDoc)
+				}
+				var priorForOp []byte
+				if singleChangeOp == ChangeOpUpdate {
+					priorForOp = bytes.Clone(priorDoc)
+				}
+				csDrafts = []changeEventDraft{{
+					op:             singleChangeOp,
+					collection:     c.name,
+					docID:          items[0].DocumentID,
+					fullDocument:   fullDoc,
+					priorDocument:  priorForOp,
+					documentFormat: c.currentDocumentFormat(),
+				}}
 			} else if items != nil {
-				c.emitUpdateBatchChangeEvents(items, results)
+				csDrafts = c.buildUpdateBatchChangeEvents(g, items, results)
 			}
+		}
+		err = tx.commitNativePlanWithJournal(false, nil, false, nil, nil, retry, nil, journal)
+		accepted := err == nil || (journal != nil && journal.completion.Installed()) || backenddb.CommitPublicationAccepted(err) || errors.Is(err, ErrCommitAmbiguous)
+		if accepted && len(csDrafts) > 0 {
+			c.manager.emitChangeEvents(csDrafts)
 		}
 		c.manager.exitChangeStreamCommit(csExclusive)
 		if err != nil {
@@ -979,9 +1006,20 @@ func (c *Collection) nativeUpdateDocument(id []byte, update func([]byte) ([]byte
 			bytes.Equal(g.rows.rows[0].id, id)
 		if !canCoalesce {
 			csCaptured, csExclusive := c.manager.enterChangeStreamCommit()
+			var csPriorDoc, csFullDoc []byte
+			if csCaptured {
+				priorDoc, updatedDoc := g.changeStreamUpdateDocs(id)
+				csFullDoc = replaceDoc
+				if len(csFullDoc) == 0 {
+					csFullDoc = bytes.Clone(updatedDoc)
+				}
+				if changeOp == ChangeOpUpdate {
+					csPriorDoc = bytes.Clone(priorDoc)
+				}
+			}
 			commitErr := tx.commitNativePlanWithJournal(false, nil, false, nil, nil, nil, nil, nil)
 			if (commitErr == nil || backenddb.CommitPublicationAccepted(commitErr) || errors.Is(commitErr, ErrCommitAmbiguous)) && csCaptured {
-				c.manager.emitChangeEvent(changeOp, c.name, id, replaceDoc, c.currentDocumentFormat())
+				c.manager.emitChangeEventWithPrior(changeOp, c.name, id, csPriorDoc, csFullDoc, c.currentDocumentFormat())
 			}
 			c.manager.exitChangeStreamCommit(csExclusive)
 			commitErr = errors.Join(commitErr, tx.releasePooled())
@@ -1002,9 +1040,20 @@ func (c *Collection) nativeUpdateDocument(id []byte, update func([]byte) ([]byte
 			coord.nativeUpdateCommitActive = true
 			coord.nativeUpdateCommitMu.Unlock()
 			csCaptured, csExclusive := c.manager.enterChangeStreamCommit()
+			var csPriorDoc, csFullDoc []byte
+			if csCaptured {
+				priorDoc, updatedDoc := g.changeStreamUpdateDocs(id)
+				csFullDoc = replaceDoc
+				if len(csFullDoc) == 0 {
+					csFullDoc = bytes.Clone(updatedDoc)
+				}
+				if changeOp == ChangeOpUpdate {
+					csPriorDoc = bytes.Clone(priorDoc)
+				}
+			}
 			commitErr := tx.commitNativePlanWithJournal(false, nil, false, nil, nil, nil, nil, nil)
 			if (commitErr == nil || backenddb.CommitPublicationAccepted(commitErr) || errors.Is(commitErr, ErrCommitAmbiguous)) && csCaptured {
-				c.manager.emitChangeEvent(changeOp, c.name, id, replaceDoc, c.currentDocumentFormat())
+				c.manager.emitChangeEventWithPrior(changeOp, c.name, id, csPriorDoc, csFullDoc, c.currentDocumentFormat())
 			}
 			c.manager.exitChangeStreamCommit(csExclusive)
 			commitErr = errors.Join(commitErr, tx.releasePooled())

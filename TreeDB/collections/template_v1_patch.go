@@ -2968,10 +2968,14 @@ func (c *Collection) nativeUpdateTemplateV1PatchBatchCommit(items []TemplateV1Pa
 	}
 	if len(tx.members) != 0 {
 		csCaptured, csExclusive := c.manager.enterChangeStreamCommit()
+		var csDrafts []changeEventDraft
+		if csCaptured {
+			csDrafts = c.buildTemplateV1PatchBatchChangeEvents(tx.binding(c.name), items, results)
+		}
 		err = tx.commitNativePlanWithJournal(false, nil, false, nil, nil, nil, nil, nil)
 		accepted := err == nil || backenddb.CommitPublicationAccepted(err) || errors.Is(err, ErrCommitAmbiguous)
-		if accepted && csCaptured {
-			c.emitTemplateV1PatchBatchChangeEvents(items, results)
+		if accepted && len(csDrafts) > 0 {
+			c.manager.emitChangeEvents(csDrafts)
 		}
 		c.manager.exitChangeStreamCommit(csExclusive)
 		if err != nil {

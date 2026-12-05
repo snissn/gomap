@@ -2888,3 +2888,146 @@ func TestChangeStream_PurgeExpiredTTLEmitsDeleteEvents(t *testing.T) {
 	t.Run("legacy", func(t *testing.T) { run(t, false) })
 	t.Run("native", func(t *testing.T) { run(t, true) })
 }
+
+func TestChangeStream_LegacySourceReplacementWrites(t *testing.T) {
+	db := openTypedMinimaDB(t, t.TempDir())
+	mgr := NewCollectionManager(db)
+	defer func() {
+		_ = mgr.Close()
+		_ = db.Close()
+	}()
+
+	if err := mgr.EnableChangeStreamHistory(64); err != nil {
+		t.Fatalf("EnableChangeStreamHistory: %v", err)
+	}
+
+	const colName = "legacy_typed_source_cs"
+	meta := &CollectionMeta{}
+	if err := json.Unmarshal([]byte(fmt.Sprintf(`{
+		"name": %q,
+		"options": {
+			"primary_layout": "column_shredded",
+			"column_store": {
+				"enabled": true,
+				"retained_payload": "non-column",
+				"retained_payload_encoding": "json",
+				"columns": [{
+					"name": "tag",
+					"path": "tag",
+					"value_type": "string",
+					"owner": %q
+				}]
+			}
+		}
+	}`, colName, TypedStorageOwnerRowAsset)), meta); err != nil {
+		t.Fatalf("unmarshal CollectionMeta: %v", err)
+	}
+	if _, err := mgr.CreateCollection(meta); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection(colName)
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+
+	w, err := mgr.Watch(context.Background(), WatchOptions{Collection: colName})
+	if err != nil {
+		t.Fatalf("Watch: %v", err)
+	}
+	defer func() { _ = w.Close() }()
+
+	// 1. UpsertTypedBatch (inserts d1 and d2 via publishSourceReplacementPlan).
+	if _, err := col.UpsertTypedBatch(
+		[][]byte{[]byte("d1"), []byte("d2")},
+		[][]byte{[]byte(`{"id":"d1","n":1}`), []byte(`{"id":"d2","n":2}`)},
+		[]TypedColumnBatch{{Name: "tag", Strings: []string{"alpha", "beta"}}},
+	); err != nil {
+		t.Fatalf("UpsertTypedBatch(initial): %v", err)
+	}
+	ev1 := nextChangeEventWithTimeout(t, w, 2*time.Second)
+	ev2 := nextChangeEventWithTimeout(t, w, 2*time.Second)
+	if ev1.OperationType != ChangeOpInsert || string(ev1.DocumentID) != "d1" {
+		t.Fatalf("ev1 got (%s, %q), want (insert, d1)", ev1.OperationType, ev1.DocumentID)
+	}
+	if ev2.OperationType != ChangeOpInsert || string(ev2.DocumentID) != "d2" {
+		t.Fatalf("ev2 got (%s, %q), want (insert, d2)", ev2.OperationType, ev2.DocumentID)
+	}
+	assertTypedChangeEventMatchesGet(t, col, ev1, "alpha", 1)
+	assertTypedChangeEventMatchesGet(t, col, ev2, "beta", 2)
+	tok1 := ev1.Token
+
+	// 2. ReplaceTypedSourceByID (deletes d2, replaces d1, inserts d3).
+	matched, err := col.ReplaceTypedSourceByID(
+		[][]byte{[]byte("d1"), []byte("d2")},
+		[][]byte{[]byte("d1"), []byte("d3")},
+		[][]byte{[]byte(`{"id":"d1","n":11}`), []byte(`{"id":"d3","n":3}`)},
+		[]TypedColumnBatch{{Name: "tag", Strings: []string{"alpha2", "gamma"}}},
+	)
+	if err != nil {
+		t.Fatalf("ReplaceTypedSourceByID: %v", err)
+	}
+	if matched != 2 {
+		t.Fatalf("ReplaceTypedSourceByID matched=%d, want 2", matched)
+	}
+	ev3 := nextChangeEventWithTimeout(t, w, 2*time.Second)
+	ev4 := nextChangeEventWithTimeout(t, w, 2*time.Second)
+	ev5 := nextChangeEventWithTimeout(t, w, 2*time.Second)
+	if ev3.OperationType != ChangeOpDelete || string(ev3.DocumentID) != "d2" {
+		t.Fatalf("ev3 got (%s, %q), want (delete, d2)", ev3.OperationType, ev3.DocumentID)
+	}
+	if ev4.OperationType != ChangeOpReplace || string(ev4.DocumentID) != "d1" {
+		t.Fatalf("ev4 got (%s, %q), want (replace, d1)", ev4.OperationType, ev4.DocumentID)
+	}
+	if ev5.OperationType != ChangeOpInsert || string(ev5.DocumentID) != "d3" {
+		t.Fatalf("ev5 got (%s, %q), want (insert, d3)", ev5.OperationType, ev5.DocumentID)
+	}
+	assertTypedChangeEventMatchesGet(t, col, ev4, "alpha2", 11)
+	assertTypedChangeEventMatchesGet(t, col, ev5, "gamma", 3)
+
+	// 3. UpsertTypedBatch (leaves d1 unchanged, replaces d3, inserts d4).
+	if _, err := col.UpsertTypedBatch(
+		[][]byte{[]byte("d1"), []byte("d3"), []byte("d4")},
+		[][]byte{[]byte(`{"id":"d1","n":11}`), []byte(`{"id":"d3","n":30}`), []byte(`{"id":"d4","n":4}`)},
+		[]TypedColumnBatch{{Name: "tag", Strings: []string{"alpha2", "gamma2", "delta"}}},
+	); err != nil {
+		t.Fatalf("UpsertTypedBatch(update): %v", err)
+	}
+	ev6 := nextChangeEventWithTimeout(t, w, 2*time.Second)
+	ev7 := nextChangeEventWithTimeout(t, w, 2*time.Second)
+	if ev6.OperationType != ChangeOpReplace || string(ev6.DocumentID) != "d3" {
+		t.Fatalf("ev6 got (%s, %q), want (replace, d3)", ev6.OperationType, ev6.DocumentID)
+	}
+	if ev7.OperationType != ChangeOpInsert || string(ev7.DocumentID) != "d4" {
+		t.Fatalf("ev7 got (%s, %q), want (insert, d4)", ev7.OperationType, ev7.DocumentID)
+	}
+	assertTypedChangeEventMatchesGet(t, col, ev6, "gamma2", 30)
+	assertTypedChangeEventMatchesGet(t, col, ev7, "delta", 4)
+
+	// 4. Verify ResumeAfter replay receives the exact same sequence after d1.
+	wReplay, err := mgr.Watch(context.Background(), WatchOptions{
+		Collection:  colName,
+		ResumeAfter: &tok1,
+	})
+	if err != nil {
+		t.Fatalf("Watch(ResumeAfter: tok1): %v", err)
+	}
+	defer func() { _ = wReplay.Close() }()
+
+	wantReplay := []struct {
+		op ChangeOperationType
+		id string
+	}{
+		{ChangeOpInsert, "d2"},
+		{ChangeOpDelete, "d2"},
+		{ChangeOpReplace, "d1"},
+		{ChangeOpInsert, "d3"},
+		{ChangeOpReplace, "d3"},
+		{ChangeOpInsert, "d4"},
+	}
+	for i, want := range wantReplay {
+		ev := nextChangeEventWithTimeout(t, wReplay, 2*time.Second)
+		if ev.OperationType != want.op || string(ev.DocumentID) != want.id {
+			t.Fatalf("replay[%d] got (%s, %q), want (%s, %q)", i, ev.OperationType, ev.DocumentID, want.op, want.id)
+		}
+	}
+}

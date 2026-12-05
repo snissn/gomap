@@ -18324,6 +18324,28 @@ func mergeDirectBufferedPreparedBatches(prepared []collectionUpdateCombinePrepar
 				return nil, nil, err
 			}
 		}
+		if len(plan.changeStreamPriorDocs) > 0 || len(merged.changeStreamPriorDocs) > 0 {
+			for len(merged.changeStreamPriorDocs) < len(merged.items) {
+				merged.changeStreamPriorDocs = append(merged.changeStreamPriorDocs, nil)
+			}
+			for len(merged.changeStreamUpdatedDocs) < len(merged.items) {
+				merged.changeStreamUpdatedDocs = append(merged.changeStreamUpdatedDocs, nil)
+			}
+			if len(plan.changeStreamPriorDocs) == len(plan.items) {
+				merged.changeStreamPriorDocs = append(merged.changeStreamPriorDocs, plan.changeStreamPriorDocs...)
+			} else {
+				for range plan.items {
+					merged.changeStreamPriorDocs = append(merged.changeStreamPriorDocs, nil)
+				}
+			}
+			if len(plan.changeStreamUpdatedDocs) == len(plan.items) {
+				merged.changeStreamUpdatedDocs = append(merged.changeStreamUpdatedDocs, plan.changeStreamUpdatedDocs...)
+			} else {
+				for range plan.items {
+					merged.changeStreamUpdatedDocs = append(merged.changeStreamUpdatedDocs, nil)
+				}
+			}
+		}
 		merged.items = append(merged.items, plan.items...)
 		merged.results = append(merged.results, plan.results...)
 		addCollectionUpdateStatsForMerge(&merged.stats, plan.stats)
@@ -19619,7 +19641,15 @@ func (c *Collection) updateDocumentOnceApplyChangeOp(documentID []byte, update f
 		if op == "" {
 			op = ChangeOpUpdate
 		}
-		c.manager.emitChangeEvent(op, c.name, documentID, replaceDoc, c.currentDocumentFormat())
+		fullDoc := replaceDoc
+		if len(fullDoc) == 0 {
+			fullDoc = commandWALDocument
+		}
+		var priorDoc []byte
+		if op == ChangeOpUpdate {
+			priorDoc = currentValue
+		}
+		c.manager.emitChangeEventWithPrior(op, c.name, documentID, priorDoc, fullDoc, c.currentDocumentFormat())
 	}
 	c.manager.exitChangeStreamCommit(csExclusive)
 	stats.Publish += updateBatchStatsSince(detailedStats, phaseStart)
@@ -19667,6 +19697,8 @@ type updateBatchPlan struct {
 	templateResolver            templateV1Resolver
 	items                       []updateBatchItem
 	skipChangeStreamEmit        bool
+	changeStreamPriorDocs       [][]byte
+	changeStreamUpdatedDocs     [][]byte
 	results                     []UpdateBatchResult
 	stats                       CollectionUpdateStats
 	meta                        CollectionMeta
@@ -21433,6 +21465,8 @@ func (c *Collection) buildUpdateBatchPlan(items []updateBatchItem, mode updateBa
 	scratchOwnedByPlan := false
 	changed := scratch.changed
 	changedDocuments := scratch.changedDocuments
+	var changeStreamPriorDocs [][]byte
+	var changeStreamUpdatedDocs [][]byte
 	stateArena := &scratch.stateArena
 	rootNames := scratch.rootNames
 	baseRootIDs := scratch.baseRootIDs
@@ -21580,6 +21614,14 @@ func (c *Collection) buildUpdateBatchPlan(items []updateBatchItem, mode updateBa
 				_ = snap.Close()
 				return nil, updateBatchItemError(i, err)
 			}
+		}
+		if c.manager.changeStreamEnabled() {
+			if changeStreamPriorDocs == nil {
+				changeStreamPriorDocs = make([][]byte, len(items))
+				changeStreamUpdatedDocs = make([][]byte, len(items))
+			}
+			changeStreamPriorDocs[i] = bytes.Clone(current.value)
+			changeStreamUpdatedDocs[i] = bytes.Clone(document)
 		}
 		changed = append(changed, prepared)
 		changedDocuments = append(changedDocuments, appendUpdateBatchPlanScratchDocument(scratch, document))
@@ -21791,6 +21833,8 @@ func (c *Collection) buildUpdateBatchPlan(items []updateBatchItem, mode updateBa
 		plan := newUpdateBatchPlan()
 		stats = updateCollectionUpdateStatsCounts(stats, results, len(rootNames))
 		*plan = updateBatchPlan{
+			changeStreamPriorDocs:       changeStreamPriorDocs,
+			changeStreamUpdatedDocs:     changeStreamUpdatedDocs,
 			results:                     results,
 			stats:                       stats,
 			meta:                        meta,
@@ -22026,6 +22070,8 @@ func (c *Collection) buildUpdateBatchPlan(items []updateBatchItem, mode updateBa
 	plan := newUpdateBatchPlan()
 	stats = updateCollectionUpdateStatsCounts(stats, results, len(deltaTables))
 	*plan = updateBatchPlan{
+		changeStreamPriorDocs:       changeStreamPriorDocs,
+		changeStreamUpdatedDocs:     changeStreamUpdatedDocs,
 		results:                     results,
 		typedProjection:             plannerOptions.typedProjection,
 		templateResolver:            plannerOptions.templateResolver,
@@ -22148,7 +22194,7 @@ func (c *Collection) publishUpdateBatchPlanLocked(plan *updateBatchPlan, command
 		})
 		if !plan.skipChangeStreamEmit {
 			if (err == nil || backenddb.CommitPublicationAccepted(err) || errors.Is(err, ErrCommitAmbiguous)) && csCaptured {
-				c.emitUpdateBatchOwnedChangeEvents(plan.items, plan.results)
+				c.emitUpdateBatchOwnedChangeEvents(plan.items, plan.results, plan.changeStreamPriorDocs, plan.changeStreamUpdatedDocs)
 			}
 			c.manager.exitChangeStreamCommit(csExclusive)
 		}
@@ -22185,7 +22231,7 @@ func (c *Collection) publishUpdateBatchPlanLocked(plan *updateBatchPlan, command
 	}
 	if !plan.skipChangeStreamEmit {
 		if (err == nil || backenddb.CommitPublicationAccepted(err) || errors.Is(err, ErrCommitAmbiguous)) && csCaptured {
-			c.emitUpdateBatchOwnedChangeEvents(plan.items, plan.results)
+			c.emitUpdateBatchOwnedChangeEvents(plan.items, plan.results, plan.changeStreamPriorDocs, plan.changeStreamUpdatedDocs)
 		}
 		c.manager.exitChangeStreamCommit(csExclusive)
 	}
@@ -22749,7 +22795,7 @@ func (c *Collection) bufferDirectUpdateBatchPlanLocked(plan *updateBatchPlan) (b
 	if !plan.skipChangeStreamEmit {
 		csCaptured, csExclusive := c.manager.enterChangeStreamCommit()
 		if csCaptured {
-			c.emitUpdateBatchOwnedChangeEvents(plan.items, plan.results)
+			c.emitUpdateBatchOwnedChangeEvents(plan.items, plan.results, plan.changeStreamPriorDocs, plan.changeStreamUpdatedDocs)
 		}
 		c.manager.exitChangeStreamCommit(csExclusive)
 	}
@@ -23039,7 +23085,7 @@ func (c *Collection) bufferUpdateBatchPlanLocked(plan *updateBatchPlan) (bool, e
 	if !plan.skipChangeStreamEmit {
 		csCaptured, csExclusive := c.manager.enterChangeStreamCommit()
 		if csCaptured {
-			c.emitUpdateBatchOwnedChangeEvents(plan.items, plan.results)
+			c.emitUpdateBatchOwnedChangeEvents(plan.items, plan.results, plan.changeStreamPriorDocs, plan.changeStreamUpdatedDocs)
 		}
 		c.manager.exitChangeStreamCommit(csExclusive)
 	}

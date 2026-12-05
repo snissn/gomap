@@ -5491,6 +5491,7 @@ Each committed change event is identified by a monotonic `ChangeResumeToken` `(L
   - `collection` (`string`): logical collection name.
   - `documentId` (`[]byte`, JSON base64, omitted when empty): raw primary document ID bytes (omitted for `"drop"`).
   - `fullDocument` (`[]byte`, JSON base64, omitted when empty): captured document payload bytes.
+  - `priorDocument` (`[]byte`, JSON base64, omitted when empty): pre-update document payload bytes captured on `"update"` events (materialized to JSON for `"template-v1"` collections) for computing `updateDescription` diffs.
   - `documentFormat` (`string`, omitted when empty): collection document format (`"json"`, `"template-v1"`, or `"bson"`).
   - `clusterTime` (`string`, RFC3339Nano UTC): commit timestamp.
   - `committedLsn` (`uint64`): committed LSN associated with the mutation.

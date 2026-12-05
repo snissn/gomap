@@ -1,9 +1,11 @@
 package mongogateway
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -255,14 +257,13 @@ func decodeChangeEventDocumentKey(docID []byte) any {
 	return string(docID)
 }
 
-func encodeChangeEventFullDocument(mgr *collections.CollectionManager, ev collections.ChangeEvent) (bson.Raw, bool) {
-	if len(ev.FullDocument) == 0 {
+func encodeChangeEventDocumentBytes(mgr *collections.CollectionManager, collection string, format collections.DocumentFormat, payload []byte) (bson.Raw, bool) {
+	if len(payload) == 0 {
 		return nil, false
 	}
-	format := ev.DocumentFormat
 	switch format {
 	case collections.DocumentFormatBSON:
-		if doc, err := storedDocumentToBSONWithFormat(nil, format, nil, ev.FullDocument); err == nil {
+		if doc, err := storedDocumentToBSONWithFormat(nil, format, nil, payload); err == nil {
 			raw := bson.Raw(doc)
 			if raw.Validate() == nil {
 				return raw, true
@@ -270,30 +271,96 @@ func encodeChangeEventFullDocument(mgr *collections.CollectionManager, ev collec
 		}
 		return nil, false
 	case collections.DocumentFormatDefault, collections.DocumentFormatJSON:
-		if doc, err := storedDocumentToBSONWithFormat(nil, format, nil, ev.FullDocument); err == nil {
+		if doc, err := storedDocumentToBSONWithFormat(nil, format, nil, payload); err == nil {
 			return bson.Raw(doc), true
 		}
 		if format == collections.DocumentFormatDefault {
-			if raw := bson.Raw(ev.FullDocument); raw.Validate() == nil {
+			if raw := bson.Raw(payload); raw.Validate() == nil {
 				return raw, true
 			}
 		}
 		return nil, false
 	default:
-		if mgr != nil && ev.Collection != "" {
-			if col, err := mgr.OpenCollection(ev.Collection); err == nil {
+		if mgr != nil && collection != "" {
+			if col, err := mgr.OpenCollection(collection); err == nil {
 				if decoder, err := newFindDocumentDecoder(col, format); err == nil {
 					defer func() { _ = decoder.Close() }()
-					if doc, err := decoder.decode(ev.FullDocument); err == nil {
+					if doc, err := decoder.decode(payload); err == nil {
 						return bson.Raw(doc), true
 					}
 				}
 			}
 		}
-		if doc, err := storedDocumentToBSONWithFormat(nil, collections.DocumentFormatJSON, nil, ev.FullDocument); err == nil {
+		if doc, err := storedDocumentToBSONWithFormat(nil, collections.DocumentFormatJSON, nil, payload); err == nil {
 			return bson.Raw(doc), true
 		}
 		return nil, false
+	}
+}
+
+func encodeChangeEventFullDocument(mgr *collections.CollectionManager, ev collections.ChangeEvent) (bson.Raw, bool) {
+	return encodeChangeEventDocumentBytes(mgr, ev.Collection, ev.DocumentFormat, ev.FullDocument)
+}
+
+func buildChangeEventUpdateDescription(mgr *collections.CollectionManager, ev collections.ChangeEvent) bson.D {
+	updatedFields := bson.D{}
+	removedFields := bson.A{}
+	truncatedArrays := bson.A{}
+
+	updatedPayload := ev.UpdatedDocument
+	if len(updatedPayload) == 0 {
+		updatedPayload = ev.FullDocument
+	}
+	priorRaw, priorOK := encodeChangeEventDocumentBytes(mgr, ev.Collection, ev.DocumentFormat, ev.PriorDocument)
+	updatedRaw, updatedOK := encodeChangeEventDocumentBytes(mgr, ev.Collection, ev.DocumentFormat, updatedPayload)
+	if priorOK && updatedOK {
+		priorElems, priorErr := priorRaw.Elements()
+		updatedElems, updatedErr := updatedRaw.Elements()
+		if priorErr == nil && updatedErr == nil {
+			priorByKey := make(map[string]bson.RawValue, len(priorElems))
+			for _, elem := range priorElems {
+				key, err := elem.KeyErr()
+				if err != nil {
+					continue
+				}
+				val, err := elem.ValueErr()
+				if err != nil {
+					continue
+				}
+				priorByKey[key] = val
+			}
+			updatedKeys := make(map[string]struct{}, len(updatedElems))
+			for _, elem := range updatedElems {
+				key, err := elem.KeyErr()
+				if err != nil {
+					continue
+				}
+				val, err := elem.ValueErr()
+				if err != nil {
+					continue
+				}
+				updatedKeys[key] = struct{}{}
+				prev, existed := priorByKey[key]
+				if !existed || prev.Type != val.Type || !bytes.Equal(prev.Value, val.Value) {
+					updatedFields = append(updatedFields, bson.E{Key: key, Value: val})
+				}
+			}
+			var removed []string
+			for key := range priorByKey {
+				if _, ok := updatedKeys[key]; !ok {
+					removed = append(removed, key)
+				}
+			}
+			sort.Strings(removed)
+			for _, key := range removed {
+				removedFields = append(removedFields, key)
+			}
+		}
+	}
+	return bson.D{
+		{Key: "updatedFields", Value: updatedFields},
+		{Key: "removedFields", Value: removedFields},
+		{Key: "truncatedArrays", Value: truncatedArrays},
 	}
 }
 
@@ -323,6 +390,12 @@ func formatChangeEventDocument(mgr *collections.CollectionManager, ev collection
 		doc = append(doc, bson.E{
 			Key:   "documentKey",
 			Value: bson.D{{Key: "_id", Value: decodeChangeEventDocumentKey(ev.DocumentID)}},
+		})
+	}
+	if ev.OperationType == collections.ChangeOpUpdate {
+		doc = append(doc, bson.E{
+			Key:   "updateDescription",
+			Value: buildChangeEventUpdateDescription(mgr, ev),
 		})
 	}
 	if fullRaw, ok := encodeChangeEventFullDocument(mgr, ev); ok {
