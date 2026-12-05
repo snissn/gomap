@@ -30,6 +30,7 @@ import (
 	backenddb "github.com/snissn/gomap/TreeDB/db"
 	"github.com/snissn/gomap/TreeDB/internal/commitlog"
 	"github.com/snissn/gomap/TreeDB/internal/compression"
+	"github.com/snissn/gomap/TreeDB/internal/crypto"
 	"github.com/snissn/gomap/TreeDB/internal/durabilitycut"
 	"github.com/snissn/gomap/TreeDB/internal/iterator"
 	"github.com/snissn/gomap/TreeDB/internal/keyupdate"
@@ -9009,6 +9010,9 @@ type Options struct {
 	// are smaller than the raw payload, so compression never causes size
 	// amplification.
 	JournalCompression bool
+	// EncryptionKeyRing optionally enables Tier-3 compress-then-encrypt AEAD
+	// framing for cached-layer value-log and commitlog segments.
+	EncryptionKeyRing crypto.KeyRing
 	// RelaxedSync disables fsync on Sync operations.
 	RelaxedSync bool
 	// ValueLogPointerThreshold controls when WAL/vlog pointers are used.
@@ -9598,6 +9602,7 @@ type DB struct {
 	valueLogRewriteMinSegmentAge   time.Duration
 	valueLogReaderMu               sync.RWMutex
 	valueLogReader                 *valuelog.Manager
+	frameCipher                    *crypto.FrameCipher
 	retiredVlogReconcileCh         chan struct{}
 	retiredVlogReconcileRunMu      sync.Mutex
 	retiredVlogReconcileErrMu      sync.Mutex
@@ -13377,9 +13382,20 @@ func Open(dir string, backend BackendDB, opts Options) (*DB, error) {
 			valueLogIdentityPins = shared
 		}
 	}
+	var frameCipher *crypto.FrameCipher
+	if opts.EncryptionKeyRing != nil {
+		var fcErr error
+		frameCipher, fcErr = crypto.NewFrameCipher(opts.EncryptionKeyRing)
+		if fcErr != nil {
+			return nil, fcErr
+		}
+	}
 	reader, err := valuelog.NewManagerWithStableResourcePinRegistry(valueLogDir, valueLogIdentityPins)
 	if err != nil {
 		return nil, err
+	}
+	if frameCipher != nil {
+		reader.SetCipher(frameCipher)
 	}
 	if err := reader.AddScanDir(leafLogDir); err != nil {
 		_ = reader.Close()
@@ -13691,6 +13707,7 @@ func Open(dir string, backend BackendDB, opts Options) (*DB, error) {
 		valueLogRewriteMinSegmentAge:               valueLogRewriteMinSegmentAge,
 		indexOuterLeavesInValueLog:                 opts.IndexOuterLeavesInValueLog,
 		valueLogReader:                             valueLogReader,
+		frameCipher:                                frameCipher,
 		valueLogIdentityPins:                       valueLogIdentityPins,
 		valueLogRetain:                             retained,
 		debugFlushPointers:                         debugFlushPointers,
@@ -29910,6 +29927,9 @@ func (db *DB) rotateWALLockedWithOptions(l *lane, rotateValueLog bool) error {
 			}
 			rotationErr = err
 		}
+		if aadSetter, ok := l.wal.(interface{ SetAADIdentity(uint32, uint32) }); ok {
+			aadSetter.SetAADIdentity(uint32(l.id), uint32(nextSeq))
+		}
 		l.walSeq = nextSeq
 		l.walLiveBytes.Store(0)
 		if oldPath != "" {
@@ -29921,7 +29941,13 @@ func (db *DB) rotateWALLockedWithOptions(l *lane, rotateValueLog bool) error {
 			l.walClosedBytes.Add(oldSize - prev)
 		}
 	} else {
-		w, err := commitlog.NewWriterWithOptions(path, commitlog.Options{MaxSegmentSize: db.walMaxSegmentBytes, Compress: db.journalCompression})
+		w, err := commitlog.NewWriterWithOptions(path, commitlog.Options{
+			MaxSegmentSize: db.walMaxSegmentBytes,
+			Compress:       db.journalCompression,
+			Cipher:         db.frameCipher,
+			LaneID:         uint32(l.id),
+			SegmentID:      uint32(nextSeq),
+		})
 		if err != nil {
 			return err
 		}
@@ -30127,6 +30153,7 @@ func (db *DB) rotateValueLogMuHeldToSeqCapture(l *lane, nextSeq int, capture *st
 			l.vlogRotateIdleTotal.Add(1)
 		}
 		w.SetDictFrameEncoderOptions(db.valueLogDictFrameEncodeLevel, db.valueLogDictFrameEnableEntropy)
+		w.SetCipher(db.frameCipher)
 		l.vlogModeSet = false
 		l.vlogModeWriter = nil
 		db.setVlogWriterMode(l, w, db.defaultVlogWriteMode(), db.valueLogBlockCodec)
@@ -30211,6 +30238,7 @@ func (db *DB) restoreValueLogWriterMuHeld(l *lane, path string, seq int) error {
 		return err
 	}
 	w.SetDictFrameEncoderOptions(db.valueLogDictFrameEncodeLevel, db.valueLogDictFrameEnableEntropy)
+	w.SetCipher(db.frameCipher)
 	db.setVlogWriterMode(l, w, db.defaultVlogWriteMode(), db.valueLogBlockCodec)
 	w.SetRawWritevStrategy(db.valueLogRawWritevMinAvgBytes, db.valueLogRawWritevMinRecords)
 	l.vlog = w

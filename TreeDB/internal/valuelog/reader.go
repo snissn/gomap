@@ -13,6 +13,7 @@ import (
 
 	"github.com/snissn/compress/zstd"
 	"github.com/snissn/gomap/TreeDB/internal/crc"
+	"github.com/snissn/gomap/TreeDB/internal/crypto"
 	"github.com/snissn/gomap/TreeDB/internal/limits"
 	"github.com/snissn/gomap/TreeDB/page"
 	templ "github.com/snissn/gomap/TreeDB/template"
@@ -430,6 +431,7 @@ type Reader struct {
 	templateLookup     TemplateLookup
 	templateDecodeOpts templ.DecodeOptions
 	templateDefCache   *templateDefCache
+	cipher             *crypto.FrameCipher
 	pending            []frameEntry
 	pendingIndex       int
 	headerScratch      [HeaderSize]byte
@@ -515,6 +517,13 @@ func (r *Reader) SetTemplateLookup(lookup TemplateLookup, opts templ.DecodeOptio
 	r.templateDefCache = newTemplateDefCache(opts.DefCacheSize)
 }
 
+func (r *Reader) SetCipher(c *crypto.FrameCipher) {
+	if r == nil {
+		return
+	}
+	r.cipher = c
+}
+
 func (r *Reader) ReadNext() (uint64, []byte, page.ValuePtr, error) {
 	if r.pendingIndex < len(r.pending) {
 		entry := r.pending[r.pendingIndex]
@@ -585,10 +594,12 @@ func (r *Reader) ReadNext() (uint64, []byte, page.ValuePtr, error) {
 
 	var raw []byte
 	if r.decodeValues {
-		raw, err = decodeFramePayload(frameHeader, framePayload, r.dictLookup, rawLen)
+		raw, err = decodeFramePayloadWithCipher(frameHeader, framePayload, r.dictLookup, r.cipher, r.fileID, uint64(start), rawLen)
 		if err != nil {
 			return 0, nil, page.ValuePtr{}, err
 		}
+	} else if frameHeader.Flags&FrameFlagEncrypted != 0 && r.cipher == nil {
+		return 0, nil, page.ValuePtr{}, crypto.ErrMissingKeyRing
 	} else if r.validateDicts && frameHeader.Flags&FrameFlagCompressed != 0 && frameHeader.DictID != 0 {
 		if r.dictLookup == nil {
 			return 0, nil, page.ValuePtr{}, ErrMissingDict
@@ -978,6 +989,9 @@ func (r *Reader) Close() error {
 }
 
 func decodeFramePayload(header FrameHeader, payload []byte, dictLookup DictLookup, rawLen uint32) ([]byte, error) {
+	if header.Flags&FrameFlagEncrypted != 0 {
+		return nil, crypto.ErrMissingKeyRing
+	}
 	if header.Flags&FrameFlagCompressed == 0 {
 		if uint32(len(payload)) != rawLen {
 			return nil, ErrCorrupt
@@ -985,6 +999,58 @@ func decodeFramePayload(header FrameHeader, payload []byte, dictLookup DictLooku
 		return payload, nil
 	}
 	return decodeFramePayloadTo(header, payload, dictLookup, rawLen, nil)
+}
+
+func decodeFramePayloadWithCipher(header FrameHeader, payload []byte, dictLookup DictLookup, fc *crypto.FrameCipher, fileID uint32, frameOffset uint64, rawLen uint32) ([]byte, error) {
+	if header.Flags&FrameFlagEncrypted == 0 {
+		return decodeFramePayload(header, payload, dictLookup, rawLen)
+	}
+	return decodeFramePayloadWithCipherTo(header, payload, dictLookup, fc, fileID, frameOffset, rawLen, nil)
+}
+
+func decodeFramePayloadWithCipherTo(header FrameHeader, payload []byte, dictLookup DictLookup, fc *crypto.FrameCipher, fileID uint32, frameOffset uint64, rawLen uint32, dst []byte) ([]byte, error) {
+	if header.Flags&FrameFlagEncrypted == 0 {
+		if header.Flags&FrameFlagCompressed == 0 {
+			if uint32(len(payload)) != rawLen {
+				return nil, ErrCorrupt
+			}
+			return payload, nil
+		}
+		return decodeFramePayloadTo(header, payload, dictLookup, rawLen, dst)
+	}
+	if fc == nil {
+		return nil, crypto.ErrMissingKeyRing
+	}
+	if limits.MaxRecordSize > 0 && int64(rawLen) > limits.MaxRecordSize {
+		return nil, ErrRecordTooLarge
+	}
+	var aadBuf [16]byte
+	aad := crypto.AppendValueLogAAD(aadBuf[:0], fileID, frameOffset)
+	if header.Flags&FrameFlagCompressed == 0 {
+		if dst == nil || cap(dst) < int(rawLen) {
+			dst = make([]byte, 0, rawLen)
+		} else {
+			dst = dst[:0]
+		}
+		plain, err := fc.OpenFrame(dst, payload, aad)
+		if err != nil {
+			return nil, err
+		}
+		if uint32(len(plain)) != rawLen {
+			return nil, ErrCorrupt
+		}
+		return plain, nil
+	}
+	decBuf := fc.GetScratch(len(payload))
+	plain, err := fc.OpenFrame(decBuf[:0], payload, aad)
+	if err != nil {
+		fc.PutScratch(decBuf)
+		return nil, err
+	}
+	header.Flags &^= FrameFlagEncrypted
+	out, err := decodeFramePayloadTo(header, plain, dictLookup, rawLen, dst)
+	fc.PutScratch(plain)
+	return out, err
 }
 
 func decodeFramePayloadTo(header FrameHeader, payload []byte, dictLookup DictLookup, rawLen uint32, dst []byte) (out []byte, err error) {
@@ -1079,6 +1145,10 @@ func ReadAtTo(f io.ReaderAt, ptr page.ValuePtr, verifyCRC bool, dst []byte) ([]b
 }
 
 func ReadAtWithDict(f io.ReaderAt, ptr page.ValuePtr, verifyCRC bool, dictLookup DictLookup, templateLookup TemplateLookup, templateCache *templateDefCache, templateOpts templ.DecodeOptions) ([]byte, error) {
+	return readAtWithDictCipher(f, ptr, verifyCRC, dictLookup, templateLookup, templateCache, templateOpts, nil)
+}
+
+func readAtWithDictCipher(f io.ReaderAt, ptr page.ValuePtr, verifyCRC bool, dictLookup DictLookup, templateLookup TemplateLookup, templateCache *templateDefCache, templateOpts templ.DecodeOptions, fc *crypto.FrameCipher) ([]byte, error) {
 	if isNilReaderAt(f) {
 		return nil, errors.New("valuelog: nil file")
 	}
@@ -1128,7 +1198,7 @@ func ReadAtWithDict(f io.ReaderAt, ptr page.ValuePtr, verifyCRC bool, dictLookup
 			return nil, ErrCorrupt
 		}
 		fFlags := frameHeader[1]
-		if fFlags&FrameFlagCompressed == 0 {
+		if fFlags&frameFlagEncoded == 0 {
 			ridBytes := k * 8
 			offsetBytes := (k + 1) * 4
 			prefixLen := FrameHeaderSize + ridBytes + offsetBytes
@@ -1221,7 +1291,7 @@ func ReadAtWithDict(f io.ReaderAt, ptr page.ValuePtr, verifyCRC bool, dictLookup
 			return nil, ErrCorrupt
 		}
 	}
-	val, err := decodeRecord(header[:], payload, ptr, false, dictLookup, templateLookup, templateCache, templateOpts)
+	val, err := decodeRecordWithCipher(header[:], payload, ptr, false, dictLookup, templateLookup, templateCache, templateOpts, fc)
 	if err != nil {
 		return nil, err
 	}
@@ -1241,6 +1311,10 @@ func ReadAtWithDictTo(f io.ReaderAt, ptr page.ValuePtr, verifyCRC bool, dictLook
 }
 
 func readAtWithDictToScratch(f io.ReaderAt, ptr page.ValuePtr, verifyCRC bool, dictLookup DictLookup, templateLookup TemplateLookup, templateCache *templateDefCache, templateOpts templ.DecodeOptions, dst []byte, getScratch func(int) []byte, putScratch func([]byte)) ([]byte, bool, error) {
+	return readAtWithDictCipherToScratch(f, ptr, verifyCRC, dictLookup, templateLookup, templateCache, templateOpts, nil, dst, getScratch, putScratch)
+}
+
+func readAtWithDictCipherToScratch(f io.ReaderAt, ptr page.ValuePtr, verifyCRC bool, dictLookup DictLookup, templateLookup TemplateLookup, templateCache *templateDefCache, templateOpts templ.DecodeOptions, fc *crypto.FrameCipher, dst []byte, getScratch func(int) []byte, putScratch func([]byte)) ([]byte, bool, error) {
 	if isNilReaderAt(f) {
 		return nil, false, errors.New("valuelog: nil file")
 	}
@@ -1297,7 +1371,7 @@ func readAtWithDictToScratch(f io.ReaderAt, ptr page.ValuePtr, verifyCRC bool, d
 			return nil, false, ErrCorrupt
 		}
 		fFlags := frameHeader[1]
-		if fFlags&FrameFlagCompressed == 0 {
+		if fFlags&frameFlagEncoded == 0 {
 			ridBytes := k * 8
 			offsetBytes := (k + 1) * 4
 			prefixLen := FrameHeaderSize + ridBytes + offsetBytes
@@ -1447,7 +1521,7 @@ func readAtWithDictToScratch(f io.ReaderAt, ptr page.ValuePtr, verifyCRC bool, d
 			return nil, false, ErrCorrupt
 		}
 	}
-	val, usedDst, err := decodeRecordToScratch(header, payload, ptr, false, dictLookup, templateLookup, templateCache, templateOpts, dst, getScratch, putScratch)
+	val, usedDst, err := decodeRecordWithCipherToScratch(header, payload, ptr, false, dictLookup, templateLookup, templateCache, templateOpts, fc, dst, getScratch, putScratch)
 	if err != nil {
 		putScratch(payloadScratch)
 		return nil, false, err
@@ -1470,6 +1544,10 @@ func readAtWithDictToScratch(f io.ReaderAt, ptr page.ValuePtr, verifyCRC bool, d
 }
 
 func decodeRecord(header []byte, payload []byte, ptr page.ValuePtr, verifyCRC bool, dictLookup DictLookup, templateLookup TemplateLookup, templateCache *templateDefCache, templateOpts templ.DecodeOptions) ([]byte, error) {
+	return decodeRecordWithCipher(header, payload, ptr, verifyCRC, dictLookup, templateLookup, templateCache, templateOpts, nil)
+}
+
+func decodeRecordWithCipher(header []byte, payload []byte, ptr page.ValuePtr, verifyCRC bool, dictLookup DictLookup, templateLookup TemplateLookup, templateCache *templateDefCache, templateOpts templ.DecodeOptions, fc *crypto.FrameCipher) ([]byte, error) {
 	if len(header) < HeaderSize {
 		return nil, ErrCorrupt
 	}
@@ -1524,7 +1602,7 @@ func decodeRecord(header []byte, payload []byte, ptr page.ValuePtr, verifyCRC bo
 	if limits.MaxRecordSize > 0 && int64(rawLen) > limits.MaxRecordSize {
 		return nil, ErrRecordTooLarge
 	}
-	if frameHeader.Flags&FrameFlagCompressed != 0 {
+	if frameHeader.Flags&frameFlagEncoded != 0 {
 		// Random-access decode wants only a single value. Decode into a pooled
 		// buffer and then copy just the requested range so we don't retain the
 		// full frame allocation.
@@ -1532,7 +1610,7 @@ func decodeRecord(header []byte, payload []byte, ptr page.ValuePtr, verifyCRC bo
 			return nil, ErrCorrupt
 		}
 		scratch := getDecodeScratch(int(rawLen))
-		raw, err := decodeFramePayloadTo(frameHeader, framePayload, dictLookup, rawLen, scratch)
+		raw, err := decodeFramePayloadWithCipherTo(frameHeader, framePayload, dictLookup, fc, ptr.FileID, ptr.Offset-4, rawLen, scratch)
 		if err != nil {
 			putDecodeScratch(scratch)
 			return nil, err
@@ -1580,6 +1658,10 @@ func decodeRecordTo(header *[HeaderSize]byte, payload []byte, ptr page.ValuePtr,
 }
 
 func decodeRecordToScratch(header *[HeaderSize]byte, payload []byte, ptr page.ValuePtr, verifyCRC bool, dictLookup DictLookup, templateLookup TemplateLookup, templateCache *templateDefCache, templateOpts templ.DecodeOptions, dst []byte, getScratch func(int) []byte, putScratch func([]byte)) ([]byte, bool, error) {
+	return decodeRecordWithCipherToScratch(header, payload, ptr, verifyCRC, dictLookup, templateLookup, templateCache, templateOpts, nil, dst, getScratch, putScratch)
+}
+
+func decodeRecordWithCipherToScratch(header *[HeaderSize]byte, payload []byte, ptr page.ValuePtr, verifyCRC bool, dictLookup DictLookup, templateLookup TemplateLookup, templateCache *templateDefCache, templateOpts templ.DecodeOptions, fc *crypto.FrameCipher, dst []byte, getScratch func(int) []byte, putScratch func([]byte)) ([]byte, bool, error) {
 	if header == nil {
 		return nil, false, ErrCorrupt
 	}
@@ -1649,7 +1731,7 @@ func decodeRecordToScratch(header *[HeaderSize]byte, payload []byte, ptr page.Va
 		return nil, false, ErrCorrupt
 	}
 
-	if frameHeader.Flags&FrameFlagCompressed != 0 {
+	if frameHeader.Flags&frameFlagEncoded != 0 {
 		// Random-access decode wants only a single value. When dst is large
 		// enough for the sub-range, decode into a pooled scratch buffer and copy
 		// into dst to avoid allocating a fresh slice on every read.
@@ -1657,7 +1739,7 @@ func decodeRecordToScratch(header *[HeaderSize]byte, payload []byte, ptr page.Va
 			// If dst can hold the whole decoded frame and we want the entire
 			// payload, decode directly into it and avoid the extra copy.
 			if cap(dst) >= int(rawLen) && start == 0 && end == rawLen {
-				raw, err := decodeFramePayloadTo(frameHeader, framePayload, dictLookup, rawLen, dst)
+				raw, err := decodeFramePayloadWithCipherTo(frameHeader, framePayload, dictLookup, fc, ptr.FileID, ptr.Offset-4, rawLen, dst)
 				if err != nil {
 					return nil, false, err
 				}
@@ -1678,7 +1760,7 @@ func decodeRecordToScratch(header *[HeaderSize]byte, payload []byte, ptr page.Va
 			}
 
 			scratch := getScratch(int(rawLen))
-			raw, err := decodeFramePayloadTo(frameHeader, framePayload, dictLookup, rawLen, scratch)
+			raw, err := decodeFramePayloadWithCipherTo(frameHeader, framePayload, dictLookup, fc, ptr.FileID, ptr.Offset-4, rawLen, scratch)
 			if err != nil {
 				putScratch(scratch)
 				return nil, false, err
@@ -1705,7 +1787,7 @@ func decodeRecordToScratch(header *[HeaderSize]byte, payload []byte, ptr page.Va
 		// Fallback: keep existing behavior (decode into pooled scratch, then copy
 		// into a fresh allocation so we don't retain the full frame).
 		scratch := getScratch(int(rawLen))
-		raw, err := decodeFramePayloadTo(frameHeader, framePayload, dictLookup, rawLen, scratch)
+		raw, err := decodeFramePayloadWithCipherTo(frameHeader, framePayload, dictLookup, fc, ptr.FileID, ptr.Offset-4, rawLen, scratch)
 		if err != nil {
 			putScratch(scratch)
 			return nil, false, err

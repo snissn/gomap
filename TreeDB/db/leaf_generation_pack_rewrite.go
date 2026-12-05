@@ -1482,6 +1482,7 @@ func (db *DB) rewriteLeafRefsOnline(ctx context.Context, writer *rewriteWriter, 
 		return 0, 0, fmt.Errorf("vlog-rewrite: open private leaf reader: %w", err)
 	}
 	privateLeafReader.SetDictLookup(db.valueLogDictLookup)
+	privateLeafReader.SetCipher(db.frameCipher)
 	leafCtx.privateLeafReader = privateLeafReader
 	defer func() {
 		if privateLeafReader == nil {

@@ -12,6 +12,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/snissn/gomap/TreeDB/internal/crypto"
 	"github.com/snissn/gomap/TreeDB/internal/durabilitycut"
 	"github.com/snissn/gomap/TreeDB/internal/lockfile"
 	"github.com/snissn/gomap/TreeDB/internal/rootpublication"
@@ -200,6 +201,8 @@ type CommandJournalOptions struct {
 	DeferredCommandBufferRetainSize int
 	// Compress enables commitlog frame compression.
 	Compress bool
+	// Cipher optionally encrypts command-WAL frames after optional compression.
+	Cipher *crypto.FrameCipher
 	// OnSegmentRotated is called after a successful active segment rotation with
 	// the closed segment bytes, including writer-buffered command frames flushed
 	// by the rotation. The callback runs while the journal mutex is held and must
@@ -397,6 +400,9 @@ func openCommandJournalWithOwner(
 		DeferredCommandBufferSize:       opts.DeferredCommandBufferSize,
 		DeferredCommandBufferRetainSize: opts.DeferredCommandBufferRetainSize,
 		Compress:                        opts.Compress,
+		Cipher:                          opts.Cipher,
+		LaneID:                          uint32(opts.Lane),
+		SegmentID:                       uint32(opts.SegmentSeq),
 	})
 	if err != nil {
 		closeOwnerOnErr()
@@ -450,7 +456,12 @@ func commandJournalInitialLSN(walDir, activePath string, opts CommandJournalOpti
 			// frame tail. NewWriterWithOptions opens them in append mode at offset 0.
 			continue
 		}
-		maxLSN, typed, completeEnd, err := scanCommandSegmentSummary(seg.path, Options{MaxSegmentSize: opts.MaxSegmentSize}, func(lsn uint64) error {
+		maxLSN, typed, completeEnd, err := scanCommandSegmentSummary(seg.path, Options{
+			MaxSegmentSize: opts.MaxSegmentSize,
+			Cipher:         opts.Cipher,
+			LaneID:         uint32(seg.lane),
+			SegmentID:      uint32(seg.seq),
+		}, func(lsn uint64) error {
 			if _, exists := seenLSNs[lsn]; exists {
 				return ErrCommandWALDuplicateLSN
 			}
@@ -793,6 +804,7 @@ func (j *CommandJournal) rotateActiveSegmentLockedObserved(syncCurrent, observe 
 	}
 	j.segmentSeq = nextSeq
 	j.writer.segmentSeq = nextSeq
+	j.writer.SetAADIdentity(uint32(j.lane), uint32(nextSeq))
 	j.path = nextPath
 	if j.capturedFile != nil {
 		j.releaseCapturedFileLocked(j.capturedFile)
@@ -1249,6 +1261,7 @@ func (j *CommandJournal) rotateActiveSegmentWithStableResourcesLocked(syncCurren
 	j.writer.scratch = j.writer.scratch[:0]
 	j.segmentSeq = nextSeq
 	j.writer.segmentSeq = nextSeq
+	j.writer.SetAADIdentity(uint32(j.lane), uint32(nextSeq))
 	j.path = nextPath
 	if j.capturedFile != nil {
 		j.releaseCapturedFileLocked(j.capturedFile)

@@ -26,6 +26,8 @@ const (
 
 const (
 	FrameFlagCompressed byte = 1 << 0
+	FrameFlagEncrypted  byte = 1 << 1
+	frameFlagEncoded    byte = FrameFlagCompressed | FrameFlagEncrypted
 )
 
 var (
@@ -285,7 +287,7 @@ func decodeFrameValueBounds(body []byte, subIndex int) (FrameHeader, uint32, uin
 	if len(payload) == 0 && rawLen != 0 {
 		return FrameHeader{}, 0, 0, 0, nil, ErrCorrupt
 	}
-	if header.Flags&FrameFlagCompressed == 0 {
+	if header.Flags&frameFlagEncoded == 0 {
 		if uint32(len(payload)) != rawLen {
 			return FrameHeader{}, 0, 0, 0, nil, ErrCorrupt
 		}

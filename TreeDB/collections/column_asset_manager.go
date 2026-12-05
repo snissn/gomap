@@ -942,6 +942,15 @@ func writeColumnAssetToManagerSegmentWithStatsAndCapture(rootDir string, cfg Col
 		}
 		offset += int64(padding)
 	}
+	if fc := columnAssetCipherForRoot(rootDir); fc != nil {
+		sealed, sealErr := SealColumnAssetBlock(fc, fileID, offset, payload)
+		if sealErr != nil {
+			return fail(sealErr)
+		}
+		payload = sealed
+		ref.Length = int64(len(payload))
+		ref.Checksum = page.Checksum(payload)
+	}
 	written, err := writeColumnAssetSegmentPayload(file, payload)
 	if err != nil {
 		return fail(err)
@@ -2158,6 +2167,14 @@ func (a *columnPhysicalAssetSegmentAppender) appendKindWithAlignment(payload []b
 			return ColumnAssetRef{}, io.ErrShortWrite
 		}
 	}
+	if fc := columnAssetCipherForRoot(a.namespace.ManagerRootDir); fc != nil {
+		sealed, sealErr := SealColumnAssetBlock(fc, a.fileID, a.offset, payload)
+		if sealErr != nil {
+			a.failed = true
+			return ColumnAssetRef{}, sealErr
+		}
+		payload = sealed
+	}
 	ref := ColumnAssetRef{
 		Kind:       kind,
 		Namespace:  a.cfg.AssetManager.Namespace,
@@ -2923,6 +2940,9 @@ func readColumnPhysicalAssetFromManagerIntoWithIntegrity(rootDir string, ref Col
 		if err := verifyColumnPhysicalAssetReadChecksum(raw, ref, verifyChecksum); err != nil {
 			return nil, err
 		}
+		if hasColumnAssetEncryptedEnvelope(raw) {
+			return OpenColumnAssetBlock(columnAssetCipherForRoot(rootDir), ref.FileID, ref.Offset, raw)
+		}
 		return raw, nil
 	}
 	file, err := os.Open(assetPath)
@@ -2943,6 +2963,9 @@ func readColumnPhysicalAssetFromManagerIntoWithIntegrity(rootDir string, ref Col
 	}
 	if err := verifyColumnPhysicalAssetReadChecksumWithIntegrityForSegment(raw, ref, verifyChecksum, integrity, rootDir, columnAssetVerifiedChecksumFileIdentityFromFile(file)); err != nil {
 		return nil, err
+	}
+	if hasColumnAssetEncryptedEnvelope(raw) {
+		return OpenColumnAssetBlock(columnAssetCipherForRoot(rootDir), ref.FileID, ref.Offset, raw)
 	}
 	return raw, nil
 }
@@ -3321,6 +3344,18 @@ func (c *columnPhysicalAssetReadCache) read(ref ColumnAssetRef, dst []byte) ([]b
 			if err := c.verifyReadChecksum(raw, ref, reader); err != nil {
 				return nil, err
 			}
+			if hasColumnAssetEncryptedEnvelope(raw) {
+				plain, openErr := OpenColumnAssetBlock(columnAssetCipherForRoot(c.rootDir), ref.FileID, ref.Offset, raw)
+				if openErr != nil {
+					return nil, openErr
+				}
+				if _, err := c.trackResourceRead(ref, plain, mappedresource.SourceHeapCopy, ""); err != nil {
+					return nil, err
+				}
+				c.mmapHits++
+				c.lastView = false
+				return plain, nil
+			}
 			if _, err := c.trackResourceRead(ref, raw, mappedresource.SourceMapped, ""); err != nil {
 				return nil, err
 			}
@@ -3350,6 +3385,13 @@ func (c *columnPhysicalAssetReadCache) read(ref ColumnAssetRef, dst []byte) ([]b
 	}
 	if err := c.verifyReadChecksum(raw, ref, reader); err != nil {
 		return nil, err
+	}
+	if hasColumnAssetEncryptedEnvelope(raw) {
+		plain, openErr := OpenColumnAssetBlock(columnAssetCipherForRoot(c.rootDir), ref.FileID, ref.Offset, raw)
+		if openErr != nil {
+			return nil, openErr
+		}
+		raw = plain
 	}
 	var fallback mappedresource.FallbackReason
 	if c.returnViews {
@@ -3387,6 +3429,18 @@ func (c *columnPhysicalAssetReadCache) readServingAsset(ref ColumnAssetRef, dst 
 			if err := c.verifyReadChecksumWithIdentity(raw, ref, identity); err != nil {
 				return err
 			}
+			if hasColumnAssetEncryptedEnvelope(raw) {
+				plain, openErr := OpenColumnAssetBlock(columnAssetCipherForRoot(c.rootDir), ref.FileID, ref.Offset, raw)
+				if openErr != nil {
+					return openErr
+				}
+				raw = plain
+				if _, err := c.trackResourceRead(ref, raw, mappedresource.SourceHeapCopy, ""); err != nil {
+					return err
+				}
+				c.lastView = false
+				return nil
+			}
 			if _, err := c.trackResourceRead(ref, raw, mappedresource.SourceMapped, ""); err != nil {
 				return err
 			}
@@ -3416,6 +3470,13 @@ func (c *columnPhysicalAssetReadCache) readServingAsset(ref ColumnAssetRef, dst 
 		}
 		if err := c.verifyReadChecksumWithIdentity(raw, ref, identity); err != nil {
 			return err
+		}
+		if hasColumnAssetEncryptedEnvelope(raw) {
+			plain, openErr := OpenColumnAssetBlock(columnAssetCipherForRoot(c.rootDir), ref.FileID, ref.Offset, raw)
+			if openErr != nil {
+				return openErr
+			}
+			raw = plain
 		}
 		if _, err := c.trackResourceRead(ref, raw, mappedresource.SourceHeapCopy, mappedresource.FallbackReadAt); err != nil {
 			return err

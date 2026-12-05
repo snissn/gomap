@@ -4,6 +4,7 @@ import (
 	"github.com/snissn/compress/zstd"
 	"github.com/snissn/gomap/TreeDB/db"
 	"github.com/snissn/gomap/TreeDB/internal/compression"
+	"github.com/snissn/gomap/TreeDB/internal/crypto"
 	"github.com/snissn/gomap/TreeDB/internal/valuelog"
 )
 
@@ -95,4 +96,17 @@ const (
 	ZSTDLevelDefault = zstd.SpeedDefault
 	ZSTDLevelBetter  = zstd.SpeedBetterCompression
 	ZSTDLevelBest    = zstd.SpeedBestCompression
+)
+
+// Tier-3 compress-then-encrypt frame cipher types and helpers.
+type EncryptionKeyRing = crypto.KeyRing
+type StaticKeyRing = crypto.StaticKeyRing
+
+var (
+	NewStaticKeyRing         = crypto.NewStaticKeyRing
+	NewSingleKeyRing         = crypto.NewSingleKeyRing
+	ErrMissingKeyRing        = crypto.ErrMissingKeyRing
+	ErrEncryptionKeyNotFound = crypto.ErrKeyNotFound
+	ErrAuthFailed            = crypto.ErrAuthFailed
+	ErrInvalidEncryptionKey  = crypto.ErrInvalidKey
 )

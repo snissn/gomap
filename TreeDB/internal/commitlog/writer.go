@@ -17,6 +17,7 @@ import (
 
 	"github.com/snissn/compress/zstd"
 	"github.com/snissn/gomap/TreeDB/internal/crc"
+	"github.com/snissn/gomap/TreeDB/internal/crypto"
 	"github.com/snissn/gomap/TreeDB/internal/durabilitycut"
 	"github.com/snissn/gomap/TreeDB/internal/limits"
 	"github.com/snissn/gomap/TreeDB/internal/rootpublication"
@@ -201,6 +202,11 @@ type Writer struct {
 	writtenFileBytes       int64
 	compress               bool
 	enc                    *zstd.Encoder
+	cipher                 *crypto.FrameCipher
+	laneID                 uint32
+	segmentID              uint32
+	cipherPlainScratch     []byte
+	cipherOutScratch       []byte
 	syncFn                 func(*os.File) error
 	journalFileSync        *journalFileSync
 	closeRotateFn          func(*os.File) error
@@ -408,7 +414,39 @@ func NewWriterWithOptions(path string, opts Options) (*Writer, error) {
 	}
 	w.maxSegmentSize = normalizeMaxSegmentSize(opts.MaxSegmentSize)
 	w.compress = opts.Compress
+	w.cipher = opts.Cipher
+	w.laneID = opts.LaneID
+	w.segmentID = opts.SegmentID
 	return w, nil
+}
+
+// SetCipher configures an optional FrameCipher for encrypt-after-compress WAL
+// writes. Passing nil disables encryption.
+func (w *Writer) SetCipher(c *crypto.FrameCipher) {
+	if w == nil {
+		return
+	}
+	w.cipher = c
+}
+
+// SetAADIdentity updates the (lane_id, segment_id) tuple bound into WAL AEAD AAD.
+func (w *Writer) SetAADIdentity(laneID, segmentID uint32) {
+	if w == nil {
+		return
+	}
+	w.laneID = laneID
+	w.segmentID = segmentID
+}
+
+func (w *Writer) sealWALPayloadAt(plaintext []byte, offset uint64) ([]byte, error) {
+	var aadBuf [20]byte
+	aad := crypto.AppendWALAAD(aadBuf[:0], w.laneID, w.segmentID, offset)
+	sealed, err := w.cipher.SealFrame(w.cipherOutScratch[:0], plaintext, aad)
+	if err != nil {
+		return nil, err
+	}
+	w.cipherOutScratch = sealed[:0]
+	return sealed, nil
 }
 
 // DurabilityStats returns a lock-free cumulative snapshot. Writer callers
@@ -2031,6 +2069,44 @@ func (w *Writer) flushBufferedCommandFrames() error {
 	if w.f == nil {
 		return w.poisonCommandBuffer(errors.New("commitlog: nil writer"))
 	}
+	if w.cipher != nil {
+		if err := w.bw.Flush(); err != nil {
+			return w.poisonCommandBuffer(err)
+		}
+		for off := 0; off < len(w.commandBuf); {
+			if len(w.commandBuf)-off < segmentHeaderSize {
+				return w.poisonCommandBuffer(ErrCorrupt)
+			}
+			size := int(binary.LittleEndian.Uint32(w.commandBuf[off:off+4]) & segmentLenMask)
+			frameStart := off + segmentHeaderSize
+			frameEnd := frameStart + size
+			if size < commandFrameHeaderSize || frameEnd > len(w.commandBuf) {
+				return w.poisonCommandBuffer(ErrCorrupt)
+			}
+			frame := w.commandBuf[frameStart:frameEnd]
+			payloadLen := int(binary.LittleEndian.Uint32(frame[56:60]))
+			if commandFrameHeaderSize+payloadLen > size {
+				return w.poisonCommandBuffer(ErrCorrupt)
+			}
+			sealed, err := w.sealWALPayloadAt(frame, uint64(w.size))
+			if err != nil {
+				return w.poisonCommandBuffer(err)
+			}
+			if len(sealed) > int(segmentLenMask) {
+				return w.poisonCommandBuffer(ErrRecordTooLarge)
+			}
+			header := w.headerBuf[:]
+			binary.LittleEndian.PutUint32(header[0:4], uint32(len(sealed))|segmentFlagEncrypted)
+			binary.LittleEndian.PutUint32(header[4:8], crc.Checksum(sealed))
+			if err := w.writev([][]byte{header, sealed}); err != nil {
+				return w.poisonCommandBuffer(err)
+			}
+			w.size += int64(segmentHeaderSize) + int64(len(sealed))
+			off = frameEnd
+		}
+		w.trimCommandBufferAfterFlush()
+		return nil
+	}
 	for off := 0; off < len(w.commandBuf); {
 		if len(w.commandBuf)-off < segmentHeaderSize {
 			return w.poisonCommandBuffer(ErrCorrupt)
@@ -2133,16 +2209,46 @@ func (w *Writer) writeSegment(payload []byte) error {
 		}
 	}
 
+	if w.cipher != nil {
+		var plain []byte
+		isCompressed := length&segmentFlagCompressed != 0
+		if isCompressed {
+			need := len(rawLenPrefix) + len(stored)
+			if cap(w.cipherPlainScratch) < need {
+				w.cipherPlainScratch = make([]byte, need)
+			}
+			plain = w.cipherPlainScratch[:need]
+			copy(plain, rawLenPrefix)
+			copy(plain[len(rawLenPrefix):], stored)
+		} else {
+			plain = stored
+		}
+		sealed, err := w.sealWALPayloadAt(plain, uint64(w.size))
+		if err != nil {
+			return err
+		}
+		if len(sealed) > int(segmentLenMask) {
+			return ErrRecordTooLarge
+		}
+		length = uint32(len(sealed)) | segmentFlagEncrypted
+		if isCompressed {
+			length |= segmentFlagCompressed
+		}
+		wantCRC = crc.Checksum(sealed)
+		stored = sealed
+	}
+
 	header := w.headerBuf[:]
 	binary.LittleEndian.PutUint32(header[0:4], length)
 	binary.LittleEndian.PutUint32(header[4:8], wantCRC)
 
 	storedLen := int(length & segmentLenMask)
+	writeRawLenPrefix := length&segmentFlagCompressed != 0 && length&segmentFlagEncrypted == 0
 	if segmentHeaderSize+storedLen >= directSegmentPayloadMinLen {
 		if err := w.bw.Flush(); err != nil {
 			return err
 		}
-		if length&segmentFlagCompressed != 0 {
+		if writeRawLenPrefix {
 			if err := w.writev([][]byte{header, rawLenPrefix, stored}); err != nil {
 				return err
 			}
@@ -2156,7 +2262,7 @@ func (w *Writer) writeSegment(payload []byte) error {
 	if _, err := w.bw.Write(header); err != nil {
 		return err
 	}
-	if length&segmentFlagCompressed != 0 {
+	if writeRawLenPrefix {
 		if _, err := w.bw.Write(rawLenPrefix); err != nil {
 			return err
 		}
@@ -2185,11 +2291,23 @@ func (w *Writer) writeRawSegmentWithChecksumNoPending(payload []byte, wantCRC ui
 		return ErrRecordTooLarge
 	}
 	length := uint32(len(payload))
+	if w.cipher != nil {
+		sealed, err := w.sealWALPayloadAt(payload, uint64(w.size))
+		if err != nil {
+			return err
+		}
+		if len(sealed) > int(segmentLenMask) {
+			return ErrRecordTooLarge
+		}
+		payload = sealed
+		length = uint32(len(sealed)) | segmentFlagEncrypted
+		wantCRC = crc.Checksum(sealed)
+	}
 	header := w.headerBuf[:]
 	binary.LittleEndian.PutUint32(header[0:4], length)
 	binary.LittleEndian.PutUint32(header[4:8], wantCRC)
 
-	storedLen := int(length)
+	storedLen := int(length & segmentLenMask)
 	if segmentHeaderSize+storedLen >= directSegmentPayloadMinLen {
 		if err := w.bw.Flush(); err != nil {
 			return err

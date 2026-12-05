@@ -17,6 +17,7 @@ import (
 	batchpkg "github.com/snissn/gomap/TreeDB/batch"
 	"github.com/snissn/gomap/TreeDB/internal/adaptive"
 	"github.com/snissn/gomap/TreeDB/internal/commitlog"
+	"github.com/snissn/gomap/TreeDB/internal/crypto"
 	"github.com/snissn/gomap/TreeDB/internal/durabilitycut"
 	"github.com/snissn/gomap/TreeDB/internal/rootpublication"
 	"github.com/snissn/gomap/TreeDB/internal/transactionowner"
@@ -933,6 +934,7 @@ type commandWALCleanupScan struct {
 	capturedJournal    *commitlog.CommandJournalCleanupSnapshot
 	options            commandWALSegmentScanOptions
 	maxSegmentBytes    int64
+	cipher             *crypto.FrameCipher
 	beforeSegment      func(string)
 	decisions          []commandWALSegmentCleanupDecision
 	lineageErr         error
@@ -1001,7 +1003,12 @@ func (s *commandWALCleanupScan) scanFile(seg logSegment, file *os.File, active b
 	if active {
 		readBuffer = nil
 	}
-	r, err := readBuffer.Open(file, commitlog.Options{MaxSegmentSize: s.maxSegmentBytes})
+	r, err := readBuffer.Open(file, commitlog.Options{
+		MaxSegmentSize: s.maxSegmentBytes,
+		Cipher:         s.cipher,
+		LaneID:         uint32(seg.lane),
+		SegmentID:      uint32(seg.seq),
+	})
 	if err != nil {
 		s.hardErr = errors.Join(s.hardErr, fmt.Errorf("open reader for command WAL segment %s: %w", filepath.Base(seg.path), err))
 		return false
