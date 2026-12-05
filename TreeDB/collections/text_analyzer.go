@@ -286,52 +286,89 @@ func (s textEnglishStemmerSink) AddTextToken(token TextToken) error {
 	return s.sink.AddTextToken(token)
 }
 
-func lowercaseTrigramText(text string) string {
-	for i := 0; i < len(text); i++ {
-		b := text[i]
-		if b >= utf8.RuneSelf || (b >= 'A' && b <= 'Z') {
-			return strings.ToLower(text)
-		}
-	}
-	return text
-}
-
 func analyzeTrigramTextToSink(text string, sink TextTokenSink) error {
 	if text == "" {
 		return nil
 	}
-	lower := lowercaseTrigramText(text)
-	var starts [3]int
+	hasUpperASCII := false
+	hasNonASCII := false
+	for i := 0; i < len(text); i++ {
+		b := text[i]
+		if b >= utf8.RuneSelf {
+			hasNonASCII = true
+			break
+		}
+		if b >= 'A' && b <= 'Z' {
+			hasUpperASCII = true
+		}
+	}
+	if !hasNonASCII {
+		if len(text) < 3 {
+			return nil
+		}
+		lower := text
+		if hasUpperASCII {
+			lower = strings.ToLower(text)
+		}
+		for i := 0; i+3 <= len(lower); i++ {
+			if err := sink.AddTextToken(TextToken{
+				Term:        lower[i : i+3],
+				Position:    i,
+				StartOffset: i,
+				EndOffset:   i + 3,
+			}); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+
+	lower := strings.ToLower(text)
+	var lowerStarts [3]int
+	var srcStarts [3]int
 	count := 0
 	pos := 0
-	for i := 0; i < len(lower); {
-		var width int
-		if lower[i] < utf8.RuneSelf {
-			width = 1
+	si := 0
+	li := 0
+	for si < len(text) && li < len(lower) {
+		var sWidth, lWidth int
+		if text[si] < utf8.RuneSelf {
+			sWidth = 1
 		} else {
-			_, width = utf8.DecodeRuneInString(lower[i:])
+			_, sWidth = utf8.DecodeRuneInString(text[si:])
+		}
+		if lower[li] < utf8.RuneSelf {
+			lWidth = 1
+		} else {
+			_, lWidth = utf8.DecodeRuneInString(lower[li:])
 		}
 		if count < 3 {
-			starts[count] = i
+			srcStarts[count] = si
+			lowerStarts[count] = li
 			count++
 		} else {
-			starts[0] = starts[1]
-			starts[1] = starts[2]
-			starts[2] = i
+			srcStarts[0] = srcStarts[1]
+			srcStarts[1] = srcStarts[2]
+			srcStarts[2] = si
+			lowerStarts[0] = lowerStarts[1]
+			lowerStarts[1] = lowerStarts[2]
+			lowerStarts[2] = li
 		}
-		end := i + width
+		sEnd := si + sWidth
+		lEnd := li + lWidth
 		if count == 3 {
 			if err := sink.AddTextToken(TextToken{
-				Term:        lower[starts[0]:end],
+				Term:        lower[lowerStarts[0]:lEnd],
 				Position:    pos,
-				StartOffset: starts[0],
-				EndOffset:   end,
+				StartOffset: srcStarts[0],
+				EndOffset:   sEnd,
 			}); err != nil {
 				return err
 			}
 			pos++
 		}
-		i = end
+		si = sEnd
+		li = lEnd
 	}
 	return nil
 }

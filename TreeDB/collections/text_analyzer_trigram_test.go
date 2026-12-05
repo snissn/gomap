@@ -74,10 +74,10 @@ func TestAnalyzeTextTrigram(t *testing.T) {
 				name: "unicode_kelvin_sign",
 				in:   "\u212aelvin",
 				want: []TextToken{
-					{Term: "kel", Position: 0, StartOffset: 0, EndOffset: 3},
-					{Term: "elv", Position: 1, StartOffset: 1, EndOffset: 4},
-					{Term: "lvi", Position: 2, StartOffset: 2, EndOffset: 5},
-					{Term: "vin", Position: 3, StartOffset: 3, EndOffset: 6},
+					{Term: "kel", Position: 0, StartOffset: 0, EndOffset: 5},
+					{Term: "elv", Position: 1, StartOffset: 3, EndOffset: 6},
+					{Term: "lvi", Position: 2, StartOffset: 4, EndOffset: 7},
+					{Term: "vin", Position: 3, StartOffset: 5, EndOffset: 8},
 				},
 			},
 		}
