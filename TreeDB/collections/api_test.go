@@ -17128,7 +17128,9 @@ func TestCollectionUpdateBatchBuildsPrimaryRunIndexForBufferedPlanning(t *testin
 	}
 
 	first, batched, err := col.UpdateBatchIfNoSecondaryUniqueIndexChanges([]UpdateBatchItem{
-		{DocumentID: []byte("u1"), Update: setJSONField("score", 1)},
+		{DocumentID: []byte("u1"), Update: func(current []byte) ([]byte, bool, error) {
+			return []byte(`{"city":"lhr","score":1}`), true, nil
+		}},
 	})
 	if err != nil {
 		t.Fatalf("first UpdateBatchIfNoSecondaryUniqueIndexChanges: %v", err)
