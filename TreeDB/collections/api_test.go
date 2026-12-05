@@ -8661,7 +8661,7 @@ func TestBufferedIndexedUpdateMaintainsPrimaryRunIndexBeforeRead(t *testing.T) {
 	results, err := col.UpdateBatch([]UpdateBatchItem{{
 		DocumentID: []byte("u1"),
 		Update: func(current []byte) ([]byte, bool, error) {
-			return []byte(`{"email":"ada@example.com","city":"lhr"}`), true, nil
+			return []byte(`{"email":"ada2@example.com","city":"lhr"}`), true, nil
 		},
 	}})
 	if err != nil {
@@ -8683,7 +8683,7 @@ func TestBufferedIndexedUpdateMaintainsPrimaryRunIndexBeforeRead(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetInto: %v", err)
 	}
-	if !found || !bytes.Equal(got, []byte(`{"email":"ada@example.com","city":"lhr"}`)) {
+	if !found || !bytes.Equal(got, []byte(`{"email":"ada2@example.com","city":"lhr"}`)) {
 		t.Fatalf("GetInto found=%v value=%q want updated buffered document", found, got)
 	}
 	if got := rebuilds.Load(); got != 0 {
