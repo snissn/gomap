@@ -2092,3 +2092,79 @@ func TestCollectionAutocommitROAndPartialColumnUpdate(t *testing.T) {
 		t.Fatalf("expected ERR_CONFLICT for non-RO read + concurrent write, got %v", err)
 	}
 }
+
+func TestCollectionVectorBuildParams(t *testing.T) {
+	owner, cleanup := openTestOwner(t, t.TempDir())
+	defer cleanup()
+
+	tc, closeClient := startOwnerClient(t, owner)
+	defer closeClient()
+
+	cols := []testColSpec{
+		{name: "id", typ: colTypeInt8, notNull: true},
+		{name: "cat", typ: colTypeText, notNull: true},
+		{name: "emb", typ: colTypeFloat4Array, notNull: true},
+	}
+	openCustom := buildOpenReq(testOpenReq{
+		flags:        collFlagWrite,
+		store:        "w4_vec_custom",
+		engine:       wireEngineVector,
+		pkIdx:        0,
+		indexesOpt:   "cat",
+		vectorCol:    "emb",
+		vectorDim:    4,
+		vectorMetric: "cosine",
+		cols:         cols,
+	})
+	openCustom = appendU16Str(openCustom, "scalar_u8")
+	openCustom = le.AppendUint32(openCustom, 32)
+	openCustom = le.AppendUint32(openCustom, 12)
+	openCustom = le.AppendUint32(openCustom, 64)
+	_ = tc.mustCall(openCustom)
+
+	entry := owner.colHandles["w4_vec_custom"]
+	if entry == nil {
+		t.Fatalf("expected w4_vec_custom entry")
+	}
+	vdef := entry.col.Meta().VectorIndexes[0]
+	if vdef.M != 12 || vdef.EfConstruction != 64 {
+		t.Fatalf("custom M=%d EfConstruction=%d want 12, 64", vdef.M, vdef.EfConstruction)
+	}
+
+	// Default when omitted preserves TreeDB defaults (M=16, EfConstruction=128).
+	openDef := buildOpenReq(testOpenReq{
+		flags:        collFlagWrite,
+		store:        "w4_vec_default",
+		engine:       wireEngineVector,
+		pkIdx:        0,
+		vectorCol:    "emb",
+		vectorDim:    4,
+		vectorMetric: "cosine",
+		cols:         cols,
+	})
+	_ = tc.mustCall(openDef)
+	vdefDef := owner.colHandles["w4_vec_default"].col.Meta().VectorIndexes[0]
+	if vdefDef.M != 16 || vdefDef.EfConstruction != 128 {
+		t.Fatalf("default M=%d EfConstruction=%d want 16, 128", vdefDef.M, vdefDef.EfConstruction)
+	}
+
+	// Reopening with changed vector_ef_construction must fail closed with schema mismatch.
+	openDrift := buildOpenReq(testOpenReq{
+		flags:        collFlagWrite,
+		store:        "w4_vec_custom",
+		engine:       wireEngineVector,
+		pkIdx:        0,
+		indexesOpt:   "cat",
+		vectorCol:    "emb",
+		vectorDim:    4,
+		vectorMetric: "cosine",
+		cols:         cols,
+	})
+	openDrift = appendU16Str(openDrift, "scalar_u8")
+	openDrift = le.AppendUint32(openDrift, 32)
+	openDrift = le.AppendUint32(openDrift, 12)
+	openDrift = le.AppendUint32(openDrift, 96)
+	if _, err := tc.call(openDrift); err == nil {
+		t.Fatalf("expected schema mismatch error when reopening w4_vec_custom with changed vector_ef_construction")
+	}
+}

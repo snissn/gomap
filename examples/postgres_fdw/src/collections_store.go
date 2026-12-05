@@ -407,6 +407,8 @@ type fdwTableSpec struct {
 	VectorMetric           string          `json:"vector_metric,omitempty"`
 	VectorQuant            string          `json:"vector_quant,omitempty"`
 	VectorRerankCandidates uint32          `json:"vector_rerank_candidates,omitempty"`
+	VectorM                uint32          `json:"vector_m,omitempty"`
+	VectorEfConstruction   uint32          `json:"vector_ef_construction,omitempty"`
 	Columns                []fdwColumnSpec `json:"columns"`
 }
 
@@ -748,7 +750,9 @@ func specsEqual(a, b fdwTableSpec) bool {
 		a.ColumnsOpt != b.ColumnsOpt || a.SortKeyOpt != b.SortKeyOpt ||
 		a.VectorCol != b.VectorCol || a.VectorDim != b.VectorDim ||
 		a.VectorMetric != b.VectorMetric || a.VectorQuant != b.VectorQuant ||
-		a.VectorRerankCandidates != b.VectorRerankCandidates || len(a.Columns) != len(b.Columns) {
+		a.VectorRerankCandidates != b.VectorRerankCandidates ||
+		a.VectorM != b.VectorM || a.VectorEfConstruction != b.VectorEfConstruction ||
+		len(a.Columns) != len(b.Columns) {
 		return false
 	}
 	for i := range a.Columns {
@@ -1206,6 +1210,8 @@ func (o *fdwOwner) openOrCreateCollection(spec fdwTableSpec, noCreate bool) (*co
 				Field:            spec.VectorCol,
 				Metric:           metric,
 				Dimensions:       int(spec.VectorDim),
+				M:                int(spec.VectorM),
+				EfConstruction:   int(spec.VectorEfConstruction),
 				QuantizedIndexes: qDefs,
 			},
 		}
@@ -2404,15 +2410,21 @@ func (cs *collSession) handleOpen(p []byte, out []byte) ([]byte, error) {
 		p = rest[2:]
 	}
 	var vecQuant string
-	var vecRerank uint32
+	var vecRerank, vecM, vecEfC uint32
 	if len(p) > 0 {
 		vq, rest, qerr := readU16Str(p)
-		if qerr != nil || len(rest) != 4 {
+		if qerr != nil || (len(rest) != 4 && len(rest) != 12) {
 			return nil, errBadRequest
 		}
 		vecQuant = vq
 		vecRerank = le.Uint32(rest[:4])
-		p = rest[4:]
+		rest = rest[4:]
+		if len(rest) == 8 {
+			vecM = le.Uint32(rest[:4])
+			vecEfC = le.Uint32(rest[4:8])
+			rest = rest[8:]
+		}
+		p = rest
 	}
 	if len(p) != 0 {
 		return nil, errBadRequest
@@ -2431,6 +2443,8 @@ func (cs *collSession) handleOpen(p []byte, out []byte) ([]byte, error) {
 		VectorMetric:           vecMetric,
 		VectorQuant:            vecQuant,
 		VectorRerankCandidates: vecRerank,
+		VectorM:                vecM,
+		VectorEfConstruction:   vecEfC,
 		Columns:                cols,
 	}
 	noCreate := (flags & collFlagNoCreate) != 0
