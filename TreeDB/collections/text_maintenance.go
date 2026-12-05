@@ -278,6 +278,10 @@ func appendSingleTextV2IndexMutationDeltas(
 		normBlocks = make(map[uint64]*textV2NormBlockValue)
 	}
 	postingBuilder := textV2PostingBatchBuilder{admit: opts.textMaterializationAdmit}
+	var docMetaByOrdinal map[uint64]textV2PostingBlockDocMeta
+	if opts.textMaterializationAdmit == nil {
+		docMetaByOrdinal = make(map[uint64]textV2PostingBlockDocMeta, len(orderedMutations))
+	}
 	statsDelta := textStatsDelta{Terms: textValues[textStatsTermDelta]{admit: opts.textMaterializationAdmit}, Fields: textValues[textStatsFieldDelta]{admit: opts.textMaterializationAdmit}, PostingBlocks: textValues[int64]{admit: opts.textMaterializationAdmit}}
 	nextOrdinal := status.NextOrdinal
 	liveDocuments := status.LiveDocuments
@@ -491,6 +495,12 @@ func appendSingleTextV2IndexMutationDeltas(
 			}
 		}
 		if mutation.setNew {
+			if docMetaByOrdinal != nil {
+				docMetaByOrdinal[nextDoc.Ordinal] = textV2PostingBlockDocMeta{
+					FieldLengths: lengths,
+					DocumentID:   mutation.documentID,
+				}
+			}
 			if monotoneAppend {
 				if len(monotoneAddedState.Fields) > 0 {
 					if err := postingBuilder.addDocumentState(def, nextDoc.Ordinal, nextDoc.Generation, monotoneAddedState); err != nil {
@@ -587,7 +597,17 @@ func appendSingleTextV2IndexMutationDeltas(
 	if err != nil {
 		return err
 	}
-	addedMicroBlocks, _, postingBlockCounts, err := buildTextV2PostingBatchTable(postingBlocksTable, &postingBuilder, textV2PostingBlockKindMicro, textV2PostingBlockMicroPostings, mutationBlockIDStart)
+	var docMetaFn func(ordinal uint64) ([]uint32, []byte, bool)
+	if len(docMetaByOrdinal) > 0 {
+		docMetaFn = func(ordinal uint64) ([]uint32, []byte, bool) {
+			meta, ok := docMetaByOrdinal[ordinal]
+			if !ok {
+				return nil, nil, false
+			}
+			return meta.FieldLengths, meta.DocumentID, true
+		}
+	}
+	addedMicroBlocks, _, postingBlockCounts, err := buildTextV2PostingBatchTableWithMeta(postingBlocksTable, &postingBuilder, textV2PostingBlockKindMicro, textV2PostingBlockMicroPostings, mutationBlockIDStart, docMetaFn)
 	if err != nil {
 		return err
 	}

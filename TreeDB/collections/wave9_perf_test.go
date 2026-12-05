@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math"
 	"slices"
+	"sync"
 	"testing"
 )
 
@@ -527,5 +528,235 @@ func TestWave9TextV2ORBlockMaxAdaptiveTightenGate(t *testing.T) {
 		if math.Abs(bmResp.Results[i].Score-refResp.Results[i].Score) > 1e-12 {
 			t.Fatalf("rank=%d score=%.15g want %.15g", i, bmResp.Results[i].Score, refResp.Results[i].Score)
 		}
+	}
+}
+
+func TestWave92SeenIDSetPooledAndOverflow(t *testing.T) {
+	// 1. Pooled reuse and generation wrap-around (gen == 0).
+	var s seenIDSet
+	if !s.add([]byte("alpha"), 16) {
+		t.Fatal("expected first add(alpha) to succeed")
+	}
+	if s.add([]byte("alpha"), 16) {
+		t.Fatal("expected duplicate add(alpha) to return false")
+	}
+	if !s.add([]byte(""), 16) {
+		t.Fatal("expected first add(empty) to succeed")
+	}
+	if s.add([]byte(""), 16) {
+		t.Fatal("expected duplicate add(empty) to return false")
+	}
+	// Force generation wrap-around on next acquire from pool.
+	s.table.gen = math.MaxUint16
+	tblPtr := s.table
+	s.release()
+
+	// Re-acquire; even if sync.Pool returns tblPtr, gen must wrap cleanly to 1
+	// and previously-seen keys must NOT collide with stale generation entries.
+	var s2 seenIDSet
+	if !s2.add([]byte("alpha"), 16) {
+		t.Fatal("expected add(alpha) after gen wrap to succeed")
+	}
+	if s2.table == tblPtr && s2.table.gen != 1 {
+		t.Fatalf("expected wrapped gen == 1, got %d", s2.table.gen)
+	}
+	s2.release()
+
+	// 2. 50,000 unique IDs + duplicate verification + >65535-byte overflow IDs.
+	const totalUnique = 50_000
+	var large seenIDSet
+	defer large.release()
+	for i := 0; i < totalUnique; i++ {
+		id := []byte(fmt.Sprintf("id-%06d", i))
+		if !large.add(id, 0) {
+			t.Fatalf("expected unique id %q to be added", id)
+		}
+		if large.add(id, 0) {
+			t.Fatalf("expected duplicate id %q to be rejected", id)
+		}
+	}
+	for i := 0; i < totalUnique; i += 97 {
+		id := []byte(fmt.Sprintf("id-%06d", i))
+		if large.add(id, 0) {
+			t.Fatalf("expected previously seen id %q to be rejected after growth", id)
+		}
+	}
+	// >65535-byte overflow IDs.
+	hugeA := bytes.Repeat([]byte("a"), 70_000)
+	hugeB := bytes.Repeat([]byte("b"), 70_000)
+	if !large.add(hugeA, 0) {
+		t.Fatal("expected first hugeA add to succeed")
+	}
+	if large.add(hugeA, 0) {
+		t.Fatal("expected duplicate hugeA add to return false")
+	}
+	if !large.add(hugeB, 0) {
+		t.Fatal("expected first hugeB add to succeed")
+	}
+	if large.add(hugeB, 0) {
+		t.Fatal("expected duplicate hugeB add to return false")
+	}
+
+	// 3. Concurrent pooled usage under -race.
+	var wg sync.WaitGroup
+	for g := 0; g < 8; g++ {
+		wg.Add(1)
+		go func(worker int) {
+			defer wg.Done()
+			for iter := 0; iter < 16; iter++ {
+				var local seenIDSet
+				for k := 0; k < 256; k++ {
+					id := []byte(fmt.Sprintf("w%d-k%03d", worker, k))
+					if !local.add(id, 256) {
+						t.Errorf("worker %d iter %d key %q unexpectedly duplicate", worker, iter, id)
+						return
+					}
+					if local.add(id, 256) {
+						t.Errorf("worker %d iter %d key %q unexpectedly unique on second add", worker, iter, id)
+						return
+					}
+				}
+				local.release()
+			}
+		}(g)
+	}
+	wg.Wait()
+}
+
+func TestWave92PostingBlockTightSummaryZeroLookupSkip(t *testing.T) {
+	// Verify round-trip encoding/decoding of HasTightSummary (both set and unset).
+	entries := []textV2PostingBlockEntry{
+		{Ordinal: 1, Generation: 1, TermFrequency: 2, FieldFrequencies: []uint32{1, 1}},
+		{Ordinal: 2, Generation: 1, TermFrequency: 3, FieldFrequencies: []uint32{2, 1}},
+	}
+	withTight, err := buildTextV2PostingBlockKVs("alpha", entries, 2, textV2PostingBlockBuildOptions{
+		Kind: textV2PostingBlockKindMicro,
+		docMeta: func(ordinal uint64) ([]uint32, []byte, bool) {
+			if ordinal == 1 {
+				return []uint32{10, 20}, []byte("doc-0002"), true
+			}
+			return []uint32{5, 30}, []byte("doc-0001"), true
+		},
+	})
+	if err != nil || len(withTight) != 1 {
+		t.Fatalf("buildTextV2PostingBlockKVs(tight): len=%d err=%v", len(withTight), err)
+	}
+	decodedTight, err := decodeTextV2PostingBlockValue(withTight[0].Value)
+	if err != nil {
+		t.Fatalf("decodeTextV2PostingBlockValue(tight): %v", err)
+	}
+	if !decodedTight.Summary.HasTightSummary {
+		t.Fatal("expected HasTightSummary == true")
+	}
+	if !slices.Equal(decodedTight.Summary.MinFieldLengths, []uint32{5, 20}) {
+		t.Fatalf("MinFieldLengths = %v, want [5 20]", decodedTight.Summary.MinFieldLengths)
+	}
+	if !bytes.Equal(decodedTight.Summary.MinDocumentID, []byte("doc-0001")) {
+		t.Fatalf("MinDocumentID = %q, want doc-0001", decodedTight.Summary.MinDocumentID)
+	}
+
+	withoutTight, err := buildTextV2PostingBlockKVs("alpha", entries, 2, textV2PostingBlockBuildOptions{
+		Kind: textV2PostingBlockKindMicro,
+	})
+	if err != nil || len(withoutTight) != 1 {
+		t.Fatalf("buildTextV2PostingBlockKVs(legacy): len=%d err=%v", len(withoutTight), err)
+	}
+	decodedLegacy, err := decodeTextV2PostingBlockValue(withoutTight[0].Value)
+	if err != nil {
+		t.Fatalf("decodeTextV2PostingBlockValue(legacy): %v", err)
+	}
+	if decodedLegacy.Summary.HasTightSummary || decodedLegacy.Flags != 0 {
+		t.Fatalf("expected legacy block Flags=0 HasTightSummary=false, got flags=0x%x tight=%v", decodedLegacy.Flags, decodedLegacy.Summary.HasTightSummary)
+	}
+
+	// End-to-end 5,000 uniform-score documents: verify OR Block-Max matches
+	// exact reference bit-for-bit AND skips blocks with near-zero norm lookups.
+	const (
+		totalDocs = 5000
+		batchSize = 500
+	)
+	d := openTextV2TestDB(t, t.TempDir(), false)
+	defer func() { _ = d.Close() }()
+
+	mgr := NewCollectionManager(d)
+	if _, err := mgr.CreateCollection(&CollectionMeta{Name: "wave92_tight_summary"}); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection("wave92_tight_summary")
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+	if _, _, err := col.CreateTextIndex(TextIndexDefinition{
+		Name:     "idx",
+		Version:  TextIndexVersionV2,
+		Analyzer: TextAnalyzerSimple,
+		Fields:   []TextIndexField{{Field: "body"}},
+	}); err != nil {
+		t.Fatalf("CreateTextIndex: %v", err)
+	}
+
+	for start := 0; start < totalDocs; start += batchSize {
+		end := min(start+batchSize, totalDocs)
+		ids := make([][]byte, 0, end-start)
+		docs := make([][]byte, 0, end-start)
+		for i := start; i < end; i++ {
+			// Uniform length (4 tokens) and uniform TF (1 each) across all 5,000 docs;
+			// IDs are monotonically increasing so after the first block fills TopK=10,
+			// every subsequent block has tightUpperSum == worst.score AND
+			// supersetMinDocID >= worst.documentID and must be skipped inline!
+			ids = append(ids, []byte(fmt.Sprintf("doc-%05d", i)))
+			docs = append(docs, []byte(fmt.Sprintf(`{"body":"termalpha termbeta padword filler%05d"}`, i)))
+		}
+		if _, err := col.InsertBatch(ids, docs); err != nil {
+			t.Fatalf("InsertBatch[%d:%d]: %v", start, end, err)
+		}
+	}
+
+	bmResp, err := col.SearchText(TextSearchOptions{
+		IndexName:          "idx",
+		Query:              "termalpha termbeta",
+		Operator:           TextSearchOperatorOR,
+		TopK:               10,
+		CandidateLimit:     totalDocs * 2,
+		MaxPostingsScanned: totalDocs * 4,
+	})
+	if err != nil {
+		t.Fatalf("SearchText(OR block-max): %v", err)
+	}
+	refResp, err := col.SearchText(TextSearchOptions{
+		IndexName:             "idx",
+		Query:                 "termalpha termbeta",
+		Operator:              TextSearchOperatorOR,
+		TopK:                  10,
+		CandidateLimit:        totalDocs * 2,
+		MaxPostingsScanned:    totalDocs * 4,
+		textV2DisableBlockMax: true,
+	})
+	if err != nil {
+		t.Fatalf("SearchText(OR reference): %v", err)
+	}
+	if len(bmResp.Results) != 10 || len(refResp.Results) != 10 {
+		t.Fatalf("len bm=%d ref=%d want 10", len(bmResp.Results), len(refResp.Results))
+	}
+	if bmResp.Stats.TextBlockMaxFallbacks != 0 {
+		t.Fatalf("expected OR Block-Max without fallback, got fallbacks=%d", bmResp.Stats.TextBlockMaxFallbacks)
+	}
+	for i := range refResp.Results {
+		if !bytes.Equal(bmResp.Results[i].DocumentID, refResp.Results[i].DocumentID) {
+			t.Fatalf("rank=%d id=%q want %q", i, bmResp.Results[i].DocumentID, refResp.Results[i].DocumentID)
+		}
+		if math.Abs(bmResp.Results[i].Score-refResp.Results[i].Score) > 1e-12 {
+			t.Fatalf("rank=%d score=%.15g want %.15g", i, bmResp.Results[i].Score, refResp.Results[i].Score)
+		}
+	}
+	// 5,000 docs / 32 postings per micro block = ~157 blocks per term (~314 total).
+	// Nearly all blocks after the first must be skipped without norm lookups!
+	if bmResp.Stats.TextPostingBlocksSkipped < 250 {
+		t.Fatalf("expected >=250 skipped posting blocks, got skipped=%d visited=%d normLookups=%d",
+			bmResp.Stats.TextPostingBlocksSkipped, bmResp.Stats.TextPostingBlocksVisited, bmResp.Stats.TextNormLookups)
+	}
+	if bmResp.Stats.TextNormLookups > 40 {
+		t.Fatalf("expected near-zero norm lookups on skipped blocks (<=40), got normLookups=%d skipped=%d visited=%d",
+			bmResp.Stats.TextNormLookups, bmResp.Stats.TextPostingBlocksSkipped, bmResp.Stats.TextPostingBlocksVisited)
 	}
 }

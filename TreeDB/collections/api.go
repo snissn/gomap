@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash/maphash"
 	"io"
 	"math"
 	"runtime"
@@ -26076,6 +26077,7 @@ func (c *Collection) scanIndexRange(indexName string, opts IndexRangeOptions, fn
 				exactPrefixLen := len(exactPrefix)
 				emitted := 0
 				var seen seenIDSet
+				defer seen.release()
 				return view.VisitKeysAtRoot(secIdx.rootID, start, end, false, func(key []byte, _ bool) (bool, error) {
 					var rawID []byte
 					var idErr error
@@ -26124,39 +26126,168 @@ func (c *Collection) scanIndexRange(indexName string, opts IndexRangeOptions, fn
 	return c.scanIndexRangeWithCloneMode(indexName, opts, !opts.BorrowIDs, fn)
 }
 
+const (
+	seenIDTableInitialSlots = 1024
+	seenIDTableMaxInitSlots = 65536
+	seenIDTableMaxPoolSlots = 262144  // 262144 * 16B = 4 MiB
+	seenIDTableMaxPoolSlab  = 4 << 20 // 4 MiB
+	seenIDTableInitialSlab  = 8 << 10 // 8 KiB
+)
+
+type seenIDSlot struct {
+	hash   uint64
+	off    uint32
+	length uint16
+	gen    uint16
+}
+
+type seenIDTable struct {
+	slots    []seenIDSlot
+	slab     []byte
+	count    int
+	gen      uint16
+	overflow map[string]struct{}
+}
+
+var (
+	seenIDHashSeed = maphash.MakeSeed()
+	seenIDPool     sync.Pool
+)
+
 type seenIDSet struct {
-	seen map[string]struct{}
-	slab []byte
-	off  int
+	table *seenIDTable
+}
+
+func (s *seenIDSet) acquire(limitHint int) *seenIDTable {
+	if s.table != nil {
+		return s.table
+	}
+	if pooled, ok := seenIDPool.Get().(*seenIDTable); ok && pooled != nil {
+		pooled.gen++
+		if pooled.gen == 0 {
+			clear(pooled.slots)
+			pooled.gen = 1
+		}
+		pooled.slab = pooled.slab[:0]
+		pooled.count = 0
+		if len(pooled.overflow) > 0 {
+			pooled.overflow = nil
+		}
+		s.table = pooled
+		return pooled
+	}
+	slotsCap := seenIDTableInitialSlots
+	if limitHint > 0 {
+		want := limitHint * 2
+		if want > seenIDTableMaxInitSlots {
+			want = seenIDTableMaxInitSlots
+		}
+		for slotsCap < want {
+			slotsCap <<= 1
+		}
+	}
+	t := &seenIDTable{
+		slots: make([]seenIDSlot, slotsCap),
+		slab:  make([]byte, 0, seenIDTableInitialSlab),
+		gen:   1,
+	}
+	s.table = t
+	return t
+}
+
+func (s *seenIDSet) release() {
+	t := s.table
+	if t == nil {
+		return
+	}
+	s.table = nil
+	t.overflow = nil
+	if len(t.slots) <= seenIDTableMaxPoolSlots && cap(t.slab) <= seenIDTableMaxPoolSlab {
+		seenIDPool.Put(t)
+	}
+}
+
+func (t *seenIDTable) grow() {
+	newCap := len(t.slots) * 2
+	if newCap < seenIDTableInitialSlots {
+		newCap = seenIDTableInitialSlots
+	}
+	newSlots := make([]seenIDSlot, newCap)
+	mask := uint64(newCap - 1)
+	gen := t.gen
+	for _, slot := range t.slots {
+		if slot.gen != gen {
+			continue
+		}
+		idx := slot.hash & mask
+		for newSlots[idx].gen == gen {
+			idx = (idx + 1) & mask
+		}
+		newSlots[idx] = slot
+	}
+	t.slots = newSlots
+}
+
+func (t *seenIDTable) addOverflow(raw []byte) bool {
+	if t.overflow == nil {
+		t.overflow = make(map[string]struct{})
+	}
+	if _, dup := t.overflow[string(raw)]; dup {
+		return false
+	}
+	t.overflow[string(raw)] = struct{}{}
+	return true
 }
 
 func (s *seenIDSet) add(raw []byte, limitHint int) bool {
-	if s.seen == nil {
-		if limitHint > 0 {
-			s.seen = make(map[string]struct{}, limitHint)
-		} else {
-			s.seen = make(map[string]struct{})
+	t := s.table
+	if t == nil {
+		t = s.acquire(limitHint)
+	}
+	n := len(raw)
+	if n > math.MaxUint16 {
+		return t.addOverflow(raw)
+	}
+	h := maphash.Bytes(seenIDHashSeed, raw)
+	slots := t.slots
+	slab := t.slab
+	gen := t.gen
+	mask := uint64(len(slots) - 1)
+	idx := h & mask
+	for {
+		slot := slots[idx]
+		if slot.gen != gen {
+			break
 		}
-	}
-	if _, dup := s.seen[string(raw)]; dup {
-		return false
-	}
-	var key string
-	if n := len(raw); n > 0 {
-		if s.off+n > len(s.slab) {
-			chunkSize := indexResultChunkMax
-			if n > chunkSize {
-				chunkSize = n
+		if slot.hash == h && int(slot.length) == n {
+			off := slot.off
+			if bytes.Equal(slab[off:off+uint32(n)], raw) {
+				return false
 			}
-			s.slab = make([]byte, chunkSize)
-			s.off = 0
 		}
-		start := s.off
-		copy(s.slab[start:start+n], raw)
-		s.off += n
-		key = unsafe.String(&s.slab[start], n)
+		idx = (idx + 1) & mask
 	}
-	s.seen[key] = struct{}{}
+	if uint64(len(slab))+uint64(n) > math.MaxUint32 {
+		return t.addOverflow(raw)
+	}
+	if (t.count+1)*10 > len(slots)*6 {
+		t.grow()
+		slots = t.slots
+		mask = uint64(len(slots) - 1)
+		idx = h & mask
+		for slots[idx].gen == gen {
+			idx = (idx + 1) & mask
+		}
+	}
+	off := uint32(len(t.slab))
+	t.slab = append(t.slab, raw...)
+	slots[idx] = seenIDSlot{
+		hash:   h,
+		off:    off,
+		length: uint16(n),
+		gen:    gen,
+	}
+	t.count++
 	return true
 }
 
@@ -26737,6 +26868,7 @@ func scanMergedCollectionIndexIDsWithOptionsAndDirectionWorkCap(bufferedIt, pers
 		return false, collectionIndexIteratorError(persistedIt)
 	}
 	var seen seenIDSet
+	defer seen.release()
 	var nativeSeen *localIDIndex
 	if opts.DedupeDocumentID {
 		if opts.admitTemporary != nil {

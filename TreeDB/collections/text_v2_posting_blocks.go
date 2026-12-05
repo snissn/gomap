@@ -31,7 +31,8 @@ const (
 	textV2PostingBlockInlineTargetBytes        = 16 << 10
 	textV2PostingBlockMaxValueBytes            = 4 << 20
 
-	textV2PostingBlockValueSupportedFlags byte = 0
+	textV2PostingBlockFlagHasTightSummary byte = 1 << 0
+	textV2PostingBlockValueSupportedFlags byte = textV2PostingBlockFlagHasTightSummary
 	textV2PostingBlockEntrySupportedFlags byte = 0
 
 	textV2PostingUpperBoundKindBM25FLaneMax byte = 1
@@ -71,6 +72,9 @@ type textV2PostingBlockSummary struct {
 	MaxTermFrequency        uint32
 	MaxFieldTermFrequencies []uint32
 	UpperBoundKind          byte
+	HasTightSummary         bool
+	MinFieldLengths         []uint32
+	MinDocumentID           []byte
 }
 
 type textV2PostingBlockEntry struct {
@@ -96,6 +100,11 @@ type textV2PostingBlockKV struct {
 	Value []byte
 }
 
+type textV2PostingBlockDocMeta struct {
+	FieldLengths []uint32
+	DocumentID   []byte
+}
+
 type textV2PostingBlockBuildOptions struct {
 	Kind              textV2PostingBlockKind
 	TargetPostings    uint32
@@ -104,6 +113,9 @@ type textV2PostingBlockBuildOptions struct {
 	InlineTargetBytes int
 	// Optional original-operation admission; legacy callers leave it nil.
 	admit func(uint64) error
+	// Optional per-ordinal document metadata used to populate inline tight
+	// summary bounds (MinFieldLengths and MinDocumentID) without extra lookups.
+	docMeta func(ordinal uint64) (fieldLengths []uint32, documentID []byte, ok bool)
 }
 
 func textV2PostingBlockStoragePolicy(def TextIndexDefinition) (backenddb.OrderedRootStoragePolicy, error) {
@@ -185,10 +197,17 @@ func encodeTextV2PostingBlockValue(value textV2PostingBlockValue) []byte {
 
 func encodeTextV2PostingBlockValueFromSorted(value textV2PostingBlockValue, entries []textV2PostingBlockEntry) []byte {
 	fieldCount := uint32(len(value.Summary.MaxFieldTermFrequencies))
+	flags := value.Flags
+	hasTightSummary := value.Summary.HasTightSummary && len(value.Summary.MinFieldLengths) == int(fieldCount)
+	if hasTightSummary {
+		flags |= textV2PostingBlockFlagHasTightSummary
+	} else {
+		flags &^= textV2PostingBlockFlagHasTightSummary
+	}
 	out := make([]byte, 0, estimateTextV2PostingBlockValueLen(value, entries, fieldCount))
 	out = append(out, textV2PostingBlockValueVersion)
 	out = appendTextUvarint(out, uint64(value.FormatVersion))
-	out = append(out, byte(value.Kind), value.Flags)
+	out = append(out, byte(value.Kind), flags)
 	out = appendTextUvarint(out, value.BlockStart)
 	out = appendTextUvarint(out, value.BlockID)
 	out = appendTextUvarint(out, value.Summary.FirstOrdinal)
@@ -200,6 +219,12 @@ func encodeTextV2PostingBlockValueFromSorted(value textV2PostingBlockValue, entr
 		out = appendTextUvarint(out, uint64(maxTF))
 	}
 	out = append(out, value.Summary.UpperBoundKind)
+	if hasTightSummary {
+		for _, minLen := range value.Summary.MinFieldLengths {
+			out = appendTextUvarint(out, uint64(minLen))
+		}
+		out = appendTextBytes(out, value.Summary.MinDocumentID)
+	}
 	out = appendTextUvarint(out, uint64(len(entries)))
 	prev := value.BlockStart - 1
 	for _, entry := range entries {
@@ -225,6 +250,9 @@ func decodeTextV2PostingBlockValue(raw []byte) (textV2PostingBlockValue, error) 
 		return textV2PostingBlockValue{}, err
 	}
 	value := scanner.block
+	if len(value.Summary.MinDocumentID) > 0 {
+		value.Summary.MinDocumentID = bytes.Clone(value.Summary.MinDocumentID)
+	}
 	value.Entries = make([]textV2PostingBlockEntry, 0, scanner.block.Summary.DocCount)
 	fieldCount := len(scanner.block.Summary.MaxFieldTermFrequencies)
 	fieldArena := make([]uint32, 0, int(scanner.block.Summary.DocCount)*fieldCount)
@@ -313,6 +341,7 @@ func buildTextV2PostingBlockKVs(term string, entries []textV2PostingBlockEntry, 
 			if err != nil {
 				return nil, err
 			}
+			populateTextV2PostingBlockTightSummary(&candidate, fieldCount, opts.docMeta)
 			encoded = encodeTextV2PostingBlockValueFromSorted(candidate, candidate.Entries)
 			if len(encoded) <= textV2PostingBlockMaxValueBytes && (len(encoded) <= inlineTarget || chunkLen == 1) {
 				block = candidate
@@ -552,16 +581,24 @@ func initTextV2PostingBlockEntryScanner(dst *textV2PostingBlockEntryScanner, raw
 	if uint64(fieldCount) != fieldCountRaw || fieldCount == 0 || fieldCount > textV2PostingBlockMaxFieldCount {
 		return nil, errMalformedTextStorage("text-v2 posting block field count invalid")
 	}
+	hasTightSummary := flags&textV2PostingBlockFlagHasTightSummary != 0
 	fieldCountInt := int(fieldCount)
 	scratchNeeded := fieldCountInt * 3
+	if hasTightSummary {
+		scratchNeeded = fieldCountInt * 4
+	}
 	if cap(scratch) < scratchNeeded {
 		scratch = make([]uint32, scratchNeeded)
 	}
 	scratch = scratch[:scratchNeeded]
 	fieldScratch := scratch[:fieldCountInt:fieldCountInt]
 	maxFieldTF := scratch[fieldCountInt : fieldCountInt*2 : fieldCountInt*2]
-	computedFieldTF := scratch[fieldCountInt*2 : scratchNeeded : scratchNeeded]
+	computedFieldTF := scratch[fieldCountInt*2 : fieldCountInt*3 : fieldCountInt*3]
 	clear(computedFieldTF)
+	var minFieldLengths []uint32
+	if hasTightSummary {
+		minFieldLengths = scratch[fieldCountInt*3 : fieldCountInt*4 : fieldCountInt*4]
+	}
 	for i := uint32(0); i < fieldCount; i++ {
 		fieldTF, err := cur.readUvarint()
 		if err != nil {
@@ -579,6 +616,23 @@ func initTextV2PostingBlockEntryScanner(dst *textV2PostingBlockEntryScanner, raw
 	cur.pos++
 	if upperBoundKind != textV2PostingUpperBoundKindBM25FLaneMax {
 		return nil, errMalformedTextStorage("text-v2 posting block unsupported upper-bound kind %d", upperBoundKind)
+	}
+	var minDocID []byte
+	if hasTightSummary {
+		for i := uint32(0); i < fieldCount; i++ {
+			minLen, err := cur.readUvarint()
+			if err != nil {
+				return nil, errMalformedTextStorage("text-v2 posting block min field length[%d]: %v", i, err)
+			}
+			if uint64(checkedTextUint32(minLen)) != minLen {
+				return nil, errMalformedTextStorage("text-v2 posting block min field length[%d] overflows uint32", i)
+			}
+			minFieldLengths[i] = uint32(minLen)
+		}
+		minDocID, err = cur.readBytes()
+		if err != nil {
+			return nil, errMalformedTextStorage("text-v2 posting block min document id: %v", err)
+		}
 	}
 	entryCount, err := cur.readUvarint()
 	if err != nil {
@@ -611,6 +665,9 @@ func initTextV2PostingBlockEntryScanner(dst *textV2PostingBlockEntryScanner, raw
 				MaxTermFrequency:        maxTF,
 				MaxFieldTermFrequencies: maxFieldTF,
 				UpperBoundKind:          upperBoundKind,
+				HasTightSummary:         hasTightSummary,
+				MinFieldLengths:         minFieldLengths,
+				MinDocumentID:           minDocID,
 			},
 		},
 		cur:              cur,
@@ -759,6 +816,9 @@ func (s *textV2PostingBlockEntryScanner) finish() {
 	}
 	s.computed.UpperBoundKind = s.block.Summary.UpperBoundKind
 	s.computed.MaxFieldTermFrequencies = s.computedFieldTF
+	s.computed.HasTightSummary = s.block.Summary.HasTightSummary
+	s.computed.MinFieldLengths = s.block.Summary.MinFieldLengths
+	s.computed.MinDocumentID = s.block.Summary.MinDocumentID
 	if !textV2PostingBlockSummaryEqual(s.computed, s.block.Summary) {
 		s.err = errMalformedTextStorage("text-v2 posting block summary/upper-bound metadata mismatch")
 	}
@@ -918,8 +978,79 @@ func isSupportedTextV2PostingBlockKind(kind textV2PostingBlockKind) bool {
 	}
 }
 
+func populateTextV2PostingBlockTightSummary(block *textV2PostingBlockValue, fieldCount uint32, docMeta func(ordinal uint64) (fieldLengths []uint32, documentID []byte, ok bool)) {
+	if block == nil || docMeta == nil || len(block.Entries) == 0 {
+		return
+	}
+	minFieldLengths := make([]uint32, fieldCount)
+	var minDocID []byte
+	for i, entry := range block.Entries {
+		lengths, docID, ok := docMeta(entry.Ordinal)
+		if !ok || len(lengths) != int(fieldCount) || len(docID) == 0 {
+			return
+		}
+		if i == 0 {
+			copy(minFieldLengths, lengths)
+			minDocID = docID
+		} else {
+			for j, l := range lengths {
+				if l < minFieldLengths[j] {
+					minFieldLengths[j] = l
+				}
+			}
+			if bytes.Compare(docID, minDocID) < 0 {
+				minDocID = docID
+			}
+		}
+	}
+	block.Flags |= textV2PostingBlockFlagHasTightSummary
+	block.Summary.HasTightSummary = true
+	block.Summary.MinFieldLengths = minFieldLengths
+	block.Summary.MinDocumentID = bytes.Clone(minDocID)
+}
+
+func buildTextV2PostingBatchTableWithMeta(table memtable.Table, builder *textV2PostingBatchBuilder, kind textV2PostingBlockKind, targetPostings uint32, blockIDStart uint64, docMeta func(ordinal uint64) (fieldLengths []uint32, documentID []byte, ok bool)) (int, uint64, textValues[uint64], error) {
+	if table == nil || builder == nil || builder.byTerm.len() == 0 {
+		return 0, 0, textValues[uint64]{}, nil
+	}
+	terms, err := builder.byTerm.keys()
+	if err != nil {
+		return 0, 0, textValues[uint64]{}, err
+	}
+	slices.Sort(terms)
+	blockCounts := textValues[uint64]{admit: builder.admit}
+	var blocksWritten int
+	var bytesWritten uint64
+	for _, term := range terms {
+		blocks, err := buildTextV2PostingBlockKVs(term, builder.byTerm.get(term), builder.fieldCount, textV2PostingBlockBuildOptions{
+			Kind:           kind,
+			TargetPostings: targetPostings,
+			BlockIDStart:   blockIDStart,
+			FixedBlockID:   kind == textV2PostingBlockKindMicro,
+			docMeta:        docMeta,
+		})
+		if err != nil {
+			return 0, 0, textValues[uint64]{}, err
+		}
+		for _, kv := range blocks {
+			table.SetSteal(kv.Key, kv.Value)
+			blocksWritten++
+			bytesWritten += uint64(len(kv.Key) + len(kv.Value))
+		}
+		if len(blocks) > 0 {
+			if err := blockCounts.set(term, uint64(len(blocks))); err != nil {
+				return 0, 0, textValues[uint64]{}, err
+			}
+		}
+	}
+	return blocksWritten, bytesWritten, blockCounts, nil
+}
+
 func estimateTextV2PostingBlockValueLen(value textV2PostingBlockValue, entries []textV2PostingBlockEntry, fieldCount uint32) int {
 	n := 1 + 2 + 10*10 + int(fieldCount)*binary.MaxVarintLen64
+	if value.Summary.HasTightSummary {
+		n += int(fieldCount)*binary.MaxVarintLen64 + binary.MaxVarintLen64 + len(value.Summary.MinDocumentID)
+	}
 	for _, entry := range entries {
 		n += 3*binary.MaxVarintLen64 + 1 + len(entry.FieldFrequencies)*binary.MaxVarintLen64
 	}
@@ -954,6 +1085,9 @@ func cloneTextV2PostingBlockSummary(summary textV2PostingBlockSummary) textV2Pos
 		MaxTermFrequency:        summary.MaxTermFrequency,
 		MaxFieldTermFrequencies: append([]uint32(nil), summary.MaxFieldTermFrequencies...),
 		UpperBoundKind:          summary.UpperBoundKind,
+		HasTightSummary:         summary.HasTightSummary,
+		MinFieldLengths:         append([]uint32(nil), summary.MinFieldLengths...),
+		MinDocumentID:           bytes.Clone(summary.MinDocumentID),
 	}
 }
 
@@ -963,5 +1097,8 @@ func textV2PostingBlockSummaryEqual(a, b textV2PostingBlockSummary) bool {
 		a.DocCount == b.DocCount &&
 		a.MaxTermFrequency == b.MaxTermFrequency &&
 		a.UpperBoundKind == b.UpperBoundKind &&
-		slices.Equal(a.MaxFieldTermFrequencies, b.MaxFieldTermFrequencies)
+		slices.Equal(a.MaxFieldTermFrequencies, b.MaxFieldTermFrequencies) &&
+		a.HasTightSummary == b.HasTightSummary &&
+		slices.Equal(a.MinFieldLengths, b.MinFieldLengths) &&
+		bytes.Equal(a.MinDocumentID, b.MinDocumentID)
 }
