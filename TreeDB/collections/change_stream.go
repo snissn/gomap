@@ -128,16 +128,17 @@ func ParseChangeResumeTokenHex(s string) (ChangeResumeToken, error) {
 
 // ChangeEvent represents one committed mutation on a collection.
 type ChangeEvent struct {
-	Token           ChangeResumeToken   `json:"token"`
-	OperationType   ChangeOperationType `json:"operationType"`
-	Collection      string              `json:"collection"`
-	DocumentID      []byte              `json:"documentId,omitempty"`
-	FullDocument    []byte              `json:"fullDocument,omitempty"`
-	PriorDocument   []byte              `json:"priorDocument,omitempty"`
-	UpdatedDocument []byte              `json:"-"`
-	DocumentFormat  DocumentFormat      `json:"documentFormat,omitempty"`
-	ClusterTime     time.Time           `json:"clusterTime"`
-	CommittedLSN    uint64              `json:"committedLsn"`
+	Token            ChangeResumeToken   `json:"token"`
+	OperationType    ChangeOperationType `json:"operationType"`
+	Collection       string              `json:"collection"`
+	DocumentID       []byte              `json:"documentId,omitempty"`
+	FullDocument     []byte              `json:"fullDocument,omitempty"`
+	PriorDocument    []byte              `json:"priorDocument,omitempty"`
+	UpdatedDocument  []byte              `json:"-"`
+	FullDocumentNull bool                `json:"-"`
+	DocumentFormat   DocumentFormat      `json:"documentFormat,omitempty"`
+	ClusterTime      time.Time           `json:"clusterTime"`
+	CommittedLSN     uint64              `json:"committedLsn"`
 }
 
 // WatchOptions configures a CollectionManager.Watch stream.
@@ -775,14 +776,18 @@ func (cs *ChangeStream) maybePopulateUpdateLookup(ev ChangeEvent) ChangeEvent {
 	}
 	if cs.fullDocument != "updateLookup" {
 		ev.FullDocument = nil
+		ev.FullDocumentNull = false
 		return ev
 	}
+	ev.FullDocument = nil
+	ev.FullDocumentNull = true
 	if cs.manager == nil || len(ev.DocumentID) == 0 {
 		return ev
 	}
 	if col, err := cs.manager.OpenCollection(ev.Collection); err == nil && col != nil {
 		if doc, err := col.Get(ev.DocumentID); err == nil && len(doc) > 0 {
 			ev.FullDocument = doc
+			ev.FullDocumentNull = false
 			ev.DocumentFormat = col.currentDocumentFormat()
 			return ev
 		}

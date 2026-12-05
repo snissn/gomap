@@ -1832,3 +1832,95 @@ func TestMongoChangeStream_UpdateDescriptionSetAndUnset(t *testing.T) {
 		t.Fatalf("matched event operationType=%q, want update", op)
 	}
 }
+
+func TestMongoChangeStream_UpdateLookupDeletedDocumentEmitsNull(t *testing.T) {
+	server := newMongoCompatibilityMatrixServer(t)
+
+	// Seed one document.
+	serveCommand(t, server, 801, bson.D{
+		{Key: "insert", Value: "orders_lookup_del"},
+		{Key: "documents", Value: bson.A{
+			bson.D{{Key: "_id", Value: "o1"}, {Key: "status", Value: "pending"}},
+		}},
+		{Key: "$db", Value: "app"},
+	})
+
+	// Stream 1: updateLookup without downstream filter.
+	openResp1 := serveCommand(t, server, 802, bson.D{
+		{Key: "aggregate", Value: "orders_lookup_del"},
+		{Key: "pipeline", Value: bson.A{
+			bson.D{{Key: "$changeStream", Value: bson.D{{Key: "fullDocument", Value: "updateLookup"}}}},
+		}},
+		{Key: "cursor", Value: bson.D{}},
+		{Key: "$db", Value: "app"},
+	})
+	cursorID1, _, _, _ := extractCursorFromResp(t, openResp1, "firstBatch")
+
+	// Stream 2: updateLookup with downstream fullDocument.status filter (must NOT match deleted doc).
+	openResp2 := serveCommand(t, server, 803, bson.D{
+		{Key: "aggregate", Value: "orders_lookup_del"},
+		{Key: "pipeline", Value: bson.A{
+			bson.D{{Key: "$changeStream", Value: bson.D{{Key: "fullDocument", Value: "updateLookup"}}}},
+			bson.D{{Key: "$match", Value: bson.D{{Key: "fullDocument.status", Value: "shipped"}}}},
+		}},
+		{Key: "cursor", Value: bson.D{}},
+		{Key: "$db", Value: "app"},
+	})
+	cursorID2, _, _, _ := extractCursorFromResp(t, openResp2, "firstBatch")
+
+	// Update then immediately delete before either watcher polls.
+	serveCommand(t, server, 804, bson.D{
+		{Key: "update", Value: "orders_lookup_del"},
+		{Key: "updates", Value: bson.A{
+			bson.D{
+				{Key: "q", Value: bson.D{{Key: "_id", Value: "o1"}}},
+				{Key: "u", Value: bson.D{{Key: "$set", Value: bson.D{{Key: "status", Value: "shipped"}}}}},
+			},
+		}},
+		{Key: "$db", Value: "app"},
+	})
+	serveCommand(t, server, 805, bson.D{
+		{Key: "delete", Value: "orders_lookup_del"},
+		{Key: "deletes", Value: bson.A{
+			bson.D{
+				{Key: "q", Value: bson.D{{Key: "_id", Value: "o1"}}},
+				{Key: "limit", Value: int32(1)},
+			},
+		}},
+		{Key: "$db", Value: "app"},
+	})
+
+	// Poll Stream 1: update event must emit explicit BSON null fullDocument and intact updateDescription.
+	gm1 := serveCommand(t, server, 802, bson.D{
+		{Key: "getMore", Value: cursorID1},
+		{Key: "collection", Value: "orders_lookup_del"},
+		{Key: "$db", Value: "app"},
+	})
+	_, _, batch1, _ := extractCursorFromResp(t, gm1, "nextBatch")
+	if len(batch1) < 2 {
+		t.Fatalf("expected update and delete events, got %d", len(batch1))
+	}
+	updEv := batch1[0]
+	if op, _ := updEv.Lookup("operationType").StringValueOK(); op != "update" {
+		t.Fatalf("expected update event first, got %q", op)
+	}
+	fdVal := updEv.Lookup("fullDocument")
+	if fdVal.Type != bson.TypeNull {
+		t.Fatalf("expected fullDocument to be BSON null after delete, got type=%v", fdVal.Type)
+	}
+	updStatus := updEv.Lookup("updateDescription", "updatedFields", "status")
+	if updStatus.Type != bson.TypeString || updStatus.StringValue() != "shipped" {
+		t.Fatalf("expected updateDescription.updatedFields.status=shipped, got %v", updStatus)
+	}
+
+	// Poll Stream 2: downstream fullDocument.status == "shipped" filter must NOT match.
+	gm2 := serveCommand(t, server, 803, bson.D{
+		{Key: "getMore", Value: cursorID2},
+		{Key: "collection", Value: "orders_lookup_del"},
+		{Key: "$db", Value: "app"},
+	})
+	_, _, batch2, _ := extractCursorFromResp(t, gm2, "nextBatch")
+	if len(batch2) != 0 {
+		t.Fatalf("expected 0 matching events for fullDocument.status filter after delete, got %d", len(batch2))
+	}
+}

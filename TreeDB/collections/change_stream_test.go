@@ -3031,3 +3031,51 @@ func TestChangeStream_LegacySourceReplacementWrites(t *testing.T) {
 		}
 	}
 }
+
+func TestChangeStream_UpdateLookupDeletedDocumentClearsFullDocument(t *testing.T) {
+	database, mgr := openChangeStreamTestManager(t, t.TempDir())
+	defer func() { _ = database.Close() }()
+	col := mustCreateAndOpenCollection(t, mgr, "orders")
+
+	cs, err := mgr.Watch(context.Background(), WatchOptions{
+		Collection:   "orders",
+		FullDocument: "updateLookup",
+	})
+	if err != nil {
+		t.Fatalf("watch: %v", err)
+	}
+	defer func() { _ = cs.Close() }()
+
+	id := []byte("doc-deleted-lookup")
+	if _, err := col.Insert(id, []byte(`{"_id":"doc-deleted-lookup","status":"pending"}`)); err != nil {
+		t.Fatalf("insert: %v", err)
+	}
+	if _, _, err := col.Update(id, func([]byte) ([]byte, bool, error) {
+		return []byte(`{"_id":"doc-deleted-lookup","status":"shipped"}`), true, nil
+	}); err != nil {
+		t.Fatalf("update: %v", err)
+	}
+	if err := col.Delete(id); err != nil {
+		t.Fatalf("delete: %v", err)
+	}
+
+	// Drain insert event first.
+	ev1, ok, err := cs.TryNext()
+	if err != nil || !ok || ev1.OperationType != ChangeOpInsert {
+		t.Fatalf("expected insert event, got ok=%v op=%q err=%v", ok, ev1.OperationType, err)
+	}
+	// Read update event after document deletion: updateLookup must not return stale post-image.
+	ev2, ok, err := cs.TryNext()
+	if err != nil || !ok || ev2.OperationType != ChangeOpUpdate {
+		t.Fatalf("expected update event, got ok=%v op=%q err=%v", ok, ev2.OperationType, err)
+	}
+	if len(ev2.FullDocument) != 0 {
+		t.Fatalf("expected cleared FullDocument on deleted updateLookup, got %q", string(ev2.FullDocument))
+	}
+	if !ev2.FullDocumentNull {
+		t.Fatalf("expected FullDocumentNull=true on deleted updateLookup")
+	}
+	if len(ev2.UpdatedDocument) == 0 || len(ev2.PriorDocument) == 0 {
+		t.Fatalf("expected PriorDocument and UpdatedDocument preserved for updateDescription")
+	}
+}

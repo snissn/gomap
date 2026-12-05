@@ -398,7 +398,9 @@ func formatChangeEventDocument(mgr *collections.CollectionManager, ev collection
 			Value: buildChangeEventUpdateDescription(mgr, ev),
 		})
 	}
-	if fullRaw, ok := encodeChangeEventFullDocument(mgr, ev); ok {
+	if ev.FullDocumentNull {
+		doc = append(doc, bson.E{Key: "fullDocument", Value: nil})
+	} else if fullRaw, ok := encodeChangeEventFullDocument(mgr, ev); ok {
 		doc = append(doc, bson.E{Key: "fullDocument", Value: fullRaw})
 	}
 	return marshalDocument(doc)
