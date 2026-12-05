@@ -1747,3 +1747,143 @@ func TestCommandJournalPoolAdaptiveMixedSmallAndLargeConcurrentRecovery(t *testi
 		}
 	})
 }
+
+func TestCommandJournalPoolAdaptiveNoDurableDirectBehindUnsyncedRelaxedOnLane0(t *testing.T) {
+	dir := t.TempDir()
+	pool, err := OpenCommandJournalPool(dir, CommandJournalPoolOptions{
+		CommandJournalOptions: CommandJournalOptions{
+			SegmentTargetBytes: 1 << 20,
+		},
+		Lanes: 4,
+	})
+	if err != nil {
+		t.Fatalf("OpenCommandJournalPool: %v", err)
+	}
+	defer func() { _ = pool.Close() }()
+
+	// 1. Append an unsynced CommandDurabilityRelaxed frame n directly on lane 0.
+	relaxedPayload, err := makeTestRawKVPayload("relaxed-k", "relaxed-v")
+	if err != nil {
+		t.Fatalf("makeTestRawKVPayload: %v", err)
+	}
+	lsnRelaxed, _, err := pool.AppendCommandOnLane(
+		0,
+		testPoolEnvelope(relaxedPayload, false),
+		CommandAppendOptions{ImmutableHooks: true, TrustedPayload: true},
+		false, nil, nil,
+	)
+	if err != nil {
+		t.Fatalf("AppendCommandOnLane(relaxed): %v", err)
+	}
+	if got := pool.EmittedDurableLSN(); got != 0 {
+		t.Fatalf("EmittedDurableLSN after relaxed append=%d, want 0", got)
+	}
+	pool.frontierMu.Lock()
+	gotUnsyncedRelaxed := pool.unsyncedRelaxed
+	gotUnsyncedNonLane0 := pool.unsyncedNonLane0
+	gotUnsyncedRotated := pool.unsyncedRotated
+	pool.frontierMu.Unlock()
+	if gotUnsyncedRelaxed != 1 || gotUnsyncedNonLane0 != 0 || gotUnsyncedRotated != 0 {
+		t.Fatalf("counters after lane-0 relaxed=(relaxed:%d nonLane0:%d rotated:%d), want (1, 0, 0)",
+			gotUnsyncedRelaxed, gotUnsyncedNonLane0, gotUnsyncedRotated)
+	}
+
+	// 2. Subsequent small capturedDurable command append n+1 on lane 0 MUST NOT
+	// emit CommandDurabilityDurable directly behind unsynced relaxed frame n.
+	capPayload, err := makeTestRawKVPayload("cap-cmd-k", "cap-cmd-v")
+	if err != nil {
+		t.Fatalf("makeTestRawKVPayload: %v", err)
+	}
+	lsnCapCmd, _, err := pool.AppendCommandOnLane(
+		0,
+		testPoolEnvelope(capPayload, true),
+		CommandAppendOptions{ImmutableHooks: true, TrustedPayload: true, DeferFixedFlush: true},
+		false, nil, nil,
+	)
+	if err != nil {
+		t.Fatalf("AppendCommandOnLane(capturedDurable behind relaxed): %v", err)
+	}
+	if lsnCapCmd != lsnRelaxed+1 {
+		t.Fatalf("lsnCapCmd=%d, want %d", lsnCapCmd, lsnRelaxed+1)
+	}
+	if got := pool.EmittedDurableLSN(); got != 0 {
+		t.Fatalf("EmittedDurableLSN=%d after capturedDurable command behind unsynced relaxed, want 0", got)
+	}
+
+	// 3. Subsequent small capturedDurable point append n+2 on lane 0 MUST ALSO
+	// fall back to Relaxed rather than emitting CommandDurabilityDurable directly.
+	lsnCapPoint, _, err := pool.AppendRawKVPointCommandV2ObservedAndFlush(
+		0, CommandDurabilityDurable, 0, RawKVOpSet, []byte("cap-pt-k"), []byte("cap-pt-v"), 0,
+		false, false, false, nil, nil,
+	)
+	if err != nil {
+		t.Fatalf("AppendRawKVPointCommandV2ObservedAndFlush(capturedDurable behind relaxed): %v", err)
+	}
+	if lsnCapPoint != lsnCapCmd+1 {
+		t.Fatalf("lsnCapPoint=%d, want %d", lsnCapPoint, lsnCapCmd+1)
+	}
+	if got := pool.EmittedDurableLSN(); got != 0 {
+		t.Fatalf("EmittedDurableLSN=%d after capturedDurable point behind unsynced relaxed, want 0", got)
+	}
+
+	// Verify on-disk frames for lsnRelaxed..lsnCapPoint are all Relaxed until sealed.
+	captures, frontier, err := pool.CaptureSyncs()
+	if err != nil {
+		t.Fatalf("CaptureSyncs: %v", err)
+	}
+	if frontier != lsnCapPoint {
+		t.Fatalf("CaptureSyncs frontier=%d, want %d", frontier, lsnCapPoint)
+	}
+	for lane, c := range captures {
+		if lane == 0 {
+			if c == nil {
+				t.Fatalf("expected lane 0 to be captured")
+			}
+			if err := c.Sync(); err != nil {
+				c.Release()
+				t.Fatalf("lane 0 Sync: %v", err)
+			}
+			c.Release()
+		} else if c != nil {
+			c.Release()
+			t.Fatalf("expected sibling lane %d to remain clean", lane)
+		}
+	}
+	pool.MarkCapturedPrefixSynced(captures, frontier)
+
+	pool.frontierMu.Lock()
+	gotUnsyncedRelaxed = pool.unsyncedRelaxed
+	gotSealed := pool.sealedFrontier
+	pool.frontierMu.Unlock()
+	if gotUnsyncedRelaxed != 0 {
+		t.Fatalf("unsyncedRelaxed after sync=%d, want 0", gotUnsyncedRelaxed)
+	}
+	if gotSealed != 0 {
+		t.Fatalf("sealedFrontier before barrier=%d, want 0 (frames were Relaxed)", gotSealed)
+	}
+
+	// Seal with a durable barrier now that all predecessors are synced.
+	barrierLSN, err := pool.SealContiguousDurableBarrierWithHook(frontier, nil)
+	if err != nil {
+		t.Fatalf("SealContiguousDurableBarrierWithHook: %v", err)
+	}
+	if barrierLSN != lsnCapPoint+1 {
+		t.Fatalf("barrierLSN=%d, want %d", barrierLSN, lsnCapPoint+1)
+	}
+	if got := pool.EmittedDurableLSN(); got != barrierLSN {
+		t.Fatalf("EmittedDurableLSN after barrier=%d, want %d", got, barrierLSN)
+	}
+
+	// 4. Now that unsyncedRelaxed == 0, a subsequent small capturedDurable append
+	// on lane 0 MUST emit CommandDurabilityDurable directly again.
+	afterLSN, _, err := pool.AppendRawKVPointCommandV2ObservedAndFlush(
+		0, CommandDurabilityDurable, 0, RawKVOpSet, []byte("after-k"), []byte("after-v"), 0,
+		false, false, false, nil, nil,
+	)
+	if err != nil {
+		t.Fatalf("AppendRawKVPointCommandV2ObservedAndFlush(after seal): %v", err)
+	}
+	if got := pool.EmittedDurableLSN(); got != afterLSN {
+		t.Fatalf("EmittedDurableLSN after seal=%d, want %d", got, afterLSN)
+	}
+}

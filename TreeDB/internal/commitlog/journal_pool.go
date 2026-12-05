@@ -150,6 +150,9 @@ type CommandJournalPool struct {
 	syncedDurableLSN  uint64 // Highest durable-class LSN whose own lane/barrier fsync has completed.
 	sealedFrontier    uint64 // Highest contiguous LSN sealed by a synced durable barrier (or synced durable frame).
 	lsnStates         map[uint64]poolLSNEntry
+	unsyncedNonLane0  int
+	unsyncedRelaxed   int
+	unsyncedRotated   int
 	maxAppendedLSN    uint64
 	emittedDurableLSN atomic.Uint64 // Highest LSN emitted with CommandDurabilityDurable (payload or barrier).
 	poisoned          atomic.Bool
@@ -293,19 +296,19 @@ func openCommandJournalPool(walDir string, opts CommandJournalPoolOptions, produ
 	}
 	for lsn, ref := range scan.unsyncedSuffix {
 		if lsn > durableStart {
-			pool.lsnStates[lsn] = poolLSNEntry{
+			pool.setLSNStateLocked(lsn, poolLSNEntry{
 				lane:        ref.lane,
 				state:       poolLSNStateRelaxed,
 				segmentPath: ref.closedPath,
-			}
+			})
 		}
 	}
 	for lsn := range scan.skippedCovered {
 		if lsn > durableStart {
-			pool.lsnStates[lsn] = poolLSNEntry{
+			pool.setLSNStateLocked(lsn, poolLSNEntry{
 				lane:  -1,
 				state: poolLSNStateSynced,
-			}
+			})
 		}
 	}
 	pool.frontierCond = sync.NewCond(&pool.frontierMu)
@@ -916,6 +919,36 @@ func (p *CommandJournalPool) poisonedError() error {
 	return err
 }
 
+func (p *CommandJournalPool) adjustLSNStateCountersLocked(entry poolLSNEntry, delta int) {
+	if entry.state == poolLSNStateSynced {
+		return
+	}
+	if entry.lane != 0 {
+		p.unsyncedNonLane0 += delta
+	}
+	if !entry.durable {
+		p.unsyncedRelaxed += delta
+	}
+	if entry.segmentPath != "" {
+		p.unsyncedRotated += delta
+	}
+}
+
+func (p *CommandJournalPool) setLSNStateLocked(lsn uint64, entry poolLSNEntry) {
+	if prev, ok := p.lsnStates[lsn]; ok {
+		p.adjustLSNStateCountersLocked(prev, -1)
+	}
+	p.lsnStates[lsn] = entry
+	p.adjustLSNStateCountersLocked(entry, +1)
+}
+
+func (p *CommandJournalPool) deleteLSNStateLocked(lsn uint64) {
+	if prev, ok := p.lsnStates[lsn]; ok {
+		p.adjustLSNStateCountersLocked(prev, -1)
+		delete(p.lsnStates, lsn)
+	}
+}
+
 // canEmitDurableDirectLocked reports whether emitting a CommandDurabilityDurable
 // frame directly on laneIdx preserves strict V2 crash-recovery contiguity
 // without an extra durable-prefix barrier.
@@ -924,33 +957,25 @@ func (p *CommandJournalPool) poisonedError() error {
 //  1. All prior LSNs across all lanes are already durably synced on disk
 //     (durableFrontier == maxAppendedLSN && len(lsnStates) == 0).
 //  2. laneIdx == 0 and every unsynced LSN in (durableFrontier, maxAppendedLSN]
-//     resides exclusively on lane 0's active segment (zero unsynced LSNs on
-//     sibling lanes 1..L-1 or recovered closed/retired segments). Because
-//     appendRW.Lock() excludes concurrent appends and lane 0 writes frames in
-//     strict LSN order (and syncs rotated segments before detaching them), any
-//     crash that observes the new lane-0 durable frame also observes every
-//     lower LSN in (durableFrontier, lsn).
+//     is ALSO a CommandDurabilityDurable frame residing exclusively on lane 0's
+//     active segment (zero unsynced relaxed frames, zero unsynced sibling-lane
+//     frames, and zero unsynced rotated/closed-segment entries). Never emitting
+//     a durable-class frame behind an unsynced relaxed frame prevents a
+//     fixed-WAL crash image from observing a torn durable frame above a
+//     complete relaxed frame (or a reordered durable frame over a torn relaxed
+//     predecessor).
 //
 // Caller must hold appendRW.Lock() and frontierMu.
 func (p *CommandJournalPool) canEmitDurableDirectLocked(laneIdx int) bool {
 	if p.durableFrontier == p.maxAppendedLSN && len(p.lsnStates) == 0 {
 		return true
 	}
-	if laneIdx != 0 {
-		return false
-	}
-	if p.maxAppendedLSN > p.durableFrontier && uint64(len(p.lsnStates)) < p.maxAppendedLSN-p.durableFrontier {
-		return false
-	}
-	for lsn, entry := range p.lsnStates {
-		if lsn <= p.durableFrontier || entry.state == poolLSNStateSynced {
-			continue
-		}
-		if entry.lane != 0 || entry.segmentPath != "" {
-			return false
-		}
-	}
-	return true
+	return laneIdx == 0 &&
+		p.unsyncedNonLane0 == 0 &&
+		p.unsyncedRelaxed == 0 &&
+		p.unsyncedRotated == 0 &&
+		p.maxAppendedLSN >= p.durableFrontier &&
+		uint64(len(p.lsnStates)) == p.maxAppendedLSN-p.durableFrontier
 }
 
 func (p *CommandJournalPool) advanceFrontierLocked() {
@@ -963,7 +988,7 @@ func (p *CommandJournalPool) advanceFrontierLocked() {
 		if !ok || entry.state != poolLSNStateSynced {
 			break
 		}
-		delete(p.lsnStates, next)
+		p.deleteLSNStateLocked(next)
 		p.durableFrontier = next
 	}
 	seal := p.durableFrontier
@@ -987,10 +1012,10 @@ func (p *CommandJournalPool) recordLaneAppendedWithClass(laneIdx int, lsn uint64
 	}
 	if lsn > p.durableFrontier {
 		if cur, exists := p.lsnStates[lsn]; !exists || cur.state != poolLSNStateSynced {
-			p.lsnStates[lsn] = poolLSNEntry{lane: laneIdx, state: poolLSNStateRelaxed, durable: durable}
+			p.setLSNStateLocked(lsn, poolLSNEntry{lane: laneIdx, state: poolLSNStateRelaxed, durable: durable})
 		} else if durable && !cur.durable {
 			cur.durable = true
-			p.lsnStates[lsn] = cur
+			p.setLSNStateLocked(lsn, cur)
 			if lsn > p.syncedDurableLSN {
 				p.syncedDurableLSN = lsn
 			}
@@ -1013,7 +1038,7 @@ func (p *CommandJournalPool) markLaneActiveLSNsSyncedWithClass(laneIdx int, upTo
 			if upToDurable && lsn == upToLSN {
 				entry.durable = true
 			}
-			p.lsnStates[lsn] = entry
+			p.setLSNStateLocked(lsn, entry)
 			if entry.durable && lsn > p.syncedDurableLSN {
 				p.syncedDurableLSN = lsn
 			}
@@ -1022,7 +1047,7 @@ func (p *CommandJournalPool) markLaneActiveLSNsSyncedWithClass(laneIdx int, upTo
 	if upToLSN > p.durableFrontier {
 		if cur, exists := p.lsnStates[upToLSN]; !exists || (cur.lane == laneIdx && cur.segmentPath == "") {
 			durable := upToDurable || (exists && cur.durable)
-			p.lsnStates[upToLSN] = poolLSNEntry{lane: laneIdx, state: poolLSNStateSynced, durable: durable}
+			p.setLSNStateLocked(upToLSN, poolLSNEntry{lane: laneIdx, state: poolLSNStateSynced, durable: durable})
 			if durable && upToLSN > p.syncedDurableLSN {
 				p.syncedDurableLSN = upToLSN
 			}
@@ -1042,7 +1067,7 @@ func (p *CommandJournalPool) markClosedSegmentSynced(closedPath string) {
 		if entry.segmentPath == closedPath {
 			entry.state = poolLSNStateSynced
 			entry.segmentPath = ""
-			p.lsnStates[lsn] = entry
+			p.setLSNStateLocked(lsn, entry)
 		}
 	}
 	p.advanceFrontierLocked()
@@ -1398,7 +1423,7 @@ func (p *CommandJournalPool) appendExplicitDurableBarrier(
 					p.sealedFrontier = lsn
 				}
 			} else {
-				p.lsnStates[lsn] = poolLSNEntry{lane: 0, state: poolLSNStateRelaxed, durable: true}
+				p.setLSNStateLocked(lsn, poolLSNEntry{lane: 0, state: poolLSNStateRelaxed, durable: true})
 			}
 			p.frontierCond.Broadcast()
 			p.frontierMu.Unlock()
@@ -1731,7 +1756,7 @@ func (p *CommandJournalPool) ensureContiguousDurableFrontier(targetLSN uint64) e
 			for lsn, entry := range p.lsnStates {
 				if entry.segmentPath == "" && entry.lane >= 0 && entry.lane < len(dirtyLaneMax) && dirtyLaneMax[entry.lane] > 0 && lsn <= dirtyLaneMax[entry.lane] {
 					entry.state = poolLSNStateSynced
-					p.lsnStates[lsn] = entry
+					p.setLSNStateLocked(lsn, entry)
 					if entry.durable && lsn > p.syncedDurableLSN {
 						p.syncedDurableLSN = lsn
 					}
@@ -1866,7 +1891,7 @@ func (p *CommandJournalPool) FlushObserved(syncWrite bool) error {
 	for lsn, entry := range p.lsnStates {
 		if entry.segmentPath == "" && entry.lane >= 0 && entry.lane < len(snapByLane) && snapByLane[entry.lane] > 0 && lsn <= snapByLane[entry.lane] {
 			entry.state = poolLSNStateSynced
-			p.lsnStates[lsn] = entry
+			p.setLSNStateLocked(lsn, entry)
 			if entry.durable && lsn > p.syncedDurableLSN {
 				p.syncedDurableLSN = lsn
 			}
@@ -2088,7 +2113,7 @@ func (p *CommandJournalPool) MarkCapturedPrefixSynced(captures []*CapturedSync, 
 		for lsn, entry := range p.lsnStates {
 			if entry.segmentPath == "" && entry.lane == laneIdx && lsn <= cs.LSN {
 				entry.state = poolLSNStateSynced
-				p.lsnStates[lsn] = entry
+				p.setLSNStateLocked(lsn, entry)
 				if entry.durable && lsn > p.syncedDurableLSN {
 					p.syncedDurableLSN = lsn
 				}

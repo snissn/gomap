@@ -49,6 +49,7 @@ type commandWALBatchIntent struct {
 	capturedDurable            bool // Durable frame class; physical barrier is completed by an owned capture.
 	deferRotationNamespaceSync bool // Captured fixed-WAL barrier defers wal dir fsync to overlap with active fdatasync.
 	deferredDurableParticipant bool // Group-commit participant whose fixed-WAL flush is completed by the group's owned capture.
+	durableLaneHint            bool // Route small (<32 KiB) multi-lane appends to lane 0 without changing frame durability class.
 	staged                     bool
 	dependencyResources        *rootpublication.StableResourceSet
 	statsPath                  commandWALAppendStatsPath
@@ -111,6 +112,10 @@ func (mode RawKVCommandWALAppendMode) sync() bool {
 
 func (mode RawKVCommandWALAppendMode) allowsMaterializedRID() bool {
 	return mode == RawKVCommandWALAppendDurable || mode == RawKVCommandWALAppendDurablePrefixParticipant || mode == RawKVCommandWALAppendCapturedDurable
+}
+
+func (mode RawKVCommandWALAppendMode) durableLaneHint() bool {
+	return mode != RawKVCommandWALAppendRelaxed
 }
 
 func rawKVCommandWALAppendMode(sync bool) RawKVCommandWALAppendMode {
@@ -1728,6 +1733,7 @@ func (db *DB) AppendRawKVCommandWALOrderedEntriesWithMode(entries []batchpkg.Ent
 		return 0, err
 	}
 	intent.capturedDurable = mode == RawKVCommandWALAppendCapturedDurable
+	intent.durableLaneHint = mode.durableLaneHint()
 	publicIntent := &CommandWALIntent{inner: *intent}
 	defer releaseUnassignedCommandWALIntent(&publicIntent.inner)
 	return db.AppendCommandWALIntent(publicIntent, mode.sync())
@@ -1773,6 +1779,7 @@ func (db *DB) AppendRawKVCommandWALOrderedEntryScanWithHintAndMode(scanEntries f
 		return 0, err
 	}
 	intent.capturedDurable = mode == RawKVCommandWALAppendCapturedDurable
+	intent.durableLaneHint = mode.durableLaneHint()
 	publicIntent := &CommandWALIntent{inner: *intent}
 	defer releaseUnassignedCommandWALIntent(&publicIntent.inner)
 	return db.AppendCommandWALIntent(publicIntent, mode.sync())
@@ -1826,6 +1833,7 @@ func (db *DB) AppendRawKVCommandWALOrderedEntryScanWithHintAndModeMeasured(scanE
 	}
 	defer unlockCommandWALPublish()
 	intent.capturedDurable = mode == RawKVCommandWALAppendCapturedDurable
+	intent.durableLaneHint = mode.durableLaneHint()
 	lsn, err := db.appendCommandWALIntentWithTiming(intent, mode.sync(), &timing)
 	return lsn, timing, err
 }
@@ -2183,6 +2191,7 @@ func (db *DB) appendRawKVCommandWALOrderedEntryScanWithHintPreparedFinalized(pre
 	}
 	intent.rawKVFinalize = finalize
 	intent.capturedDurable = mode == RawKVCommandWALAppendCapturedDurable
+	intent.durableLaneHint = mode.durableLaneHint()
 	if guard != nil {
 		intent.privateCOWOwner = guard.privateCOWOwnerFor(db)
 	}
@@ -3034,7 +3043,9 @@ func (db *DB) appendRawKVPointCommandWALV2Direct(op commitlog.RawKVOp, key, valu
 		return db.appendCommandWALIntent(&commandWALBatchIntent{
 			kind: commitlog.CommandKindRawKVBatch, scope: commitlog.CommandScopeRawKV,
 			payloadFormat: commitlog.PayloadFormatRawKVBatchV1, payload: payload, trustedPayload: true,
-			statsPath: commandWALAppendStatsPoint, statsPathSet: true, capturedDurable: mode == RawKVCommandWALAppendCapturedDurable,
+			statsPath: commandWALAppendStatsPoint, statsPathSet: true,
+			capturedDurable: mode == RawKVCommandWALAppendCapturedDurable,
+			durableLaneHint: mode.durableLaneHint(),
 		}, mode.sync())
 	}
 	tracked, admissionErr := db.beginSemanticBackendOperation(nil, false)
@@ -3080,7 +3091,7 @@ func (db *DB) appendRawKVPointCommandWALV2Direct(op commitlog.RawKVOp, key, valu
 	var err error
 	if db.commandJournalPool != nil {
 		lsn, flushAttempted, err = db.commandJournalPool.AppendRawKVPointCommandV2ObservedAndFlush(
-			db.commandJournalPool.NextLaneIndexForAppend(len(key)+len(value), sync || capturedDurable),
+			db.commandJournalPool.NextLaneIndexForAppend(len(key)+len(value), mode.durableLaneHint()),
 			class, baseAppliedLSN, op, key, value, revision, !capturedDurable, sync, db.acceptedPrefix.Load() != nil, beforeAppend, afterAppend,
 		)
 	} else {
@@ -3260,7 +3271,9 @@ func (db *DB) appendRawKVBatchPayloadCommandWALPreparedCapture(prepare func() ([
 	intent := &commandWALBatchIntent{
 		kind: commitlog.CommandKindRawKVBatch, scope: commitlog.CommandScopeRawKV,
 		payloadFormat: commitlog.PayloadFormatRawKVBatchV1, payload: payload, trustedPayload: trusted,
-		statsPath: commandWALAppendStatsPayload, statsPathSet: true, capturedDurable: mode == RawKVCommandWALAppendCapturedDurable,
+		statsPath: commandWALAppendStatsPayload, statsPathSet: true,
+		capturedDurable: mode == RawKVCommandWALAppendCapturedDurable,
+		durableLaneHint: mode.durableLaneHint(),
 	}
 	lsn, err := db.appendCommandWALIntentWithTiming(intent, mode.sync(), func() *CommandWALRequestTiming {
 		if measured {
@@ -3566,7 +3579,7 @@ func (db *DB) appendCommandWALIntentWithTiming(intent *commandWALBatchIntent, sy
 	poolHandledFlush := false
 	if db.commandJournalPool != nil {
 		lsn, fixedFlushDeferred, err = db.commandJournalPool.AppendCommandOnLane(
-			db.commandJournalPool.NextLaneIndexForAppend(len(intent.payload), sync || intent.capturedDurable),
+			db.commandJournalPool.NextLaneIndexForAppend(len(intent.payload), sync || intent.capturedDurable || intent.deferredDurableParticipant || intent.durableLaneHint),
 			commitlog.CommandEnvelope{
 				Version:         commitlog.CommandFrameVersionV2,
 				DurabilityClass: class,
