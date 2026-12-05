@@ -50,7 +50,13 @@ func (m *CollectionManager) renameCollectionWithCommandWALIntent(from, to string
 		return fmt.Errorf("collections: cannot rename collection %q to itself", from)
 	}
 	if m.nativeJSON != nil && replay == nil {
-		return m.nativeJSON.RenameCollection(from, to, dropTarget)
+		csCaptured, csExclusive := m.enterChangeStreamCommit()
+		droppedTarget, err := m.nativeJSON.renameCollectionWithDroppedTarget(from, to, dropTarget)
+		if (err == nil || backenddb.CommitPublicationAccepted(err) || errors.Is(err, ErrCommitAmbiguous)) && csCaptured {
+			m.emitRenameCollectionChangeEvent(from, to, droppedTarget)
+		}
+		m.exitChangeStreamCommit(csExclusive)
+		return err
 	}
 	if m.db == nil {
 		return fmt.Errorf("collections: nil manager")
@@ -293,8 +299,9 @@ func (m *CollectionManager) renameCollectionWithCommandWALIntent(from, to string
 		}
 	}
 
+	var intent *backenddb.CommandWALIntent
 	if m.db.CommandWALEnabled() || replay != nil {
-		intent := replay
+		intent = replay
 		if intent == nil {
 			payload, encErr := commitlog.EncodeCatalogRenameCollectionPayload(from, to, dropTarget)
 			if encErr != nil {
@@ -310,26 +317,35 @@ func (m *CollectionManager) renameCollectionWithCommandWALIntent(from, to string
 				return err
 			}
 		}
-		if err := m.withCommandWALPublishCoordinatorForIntent(intent, func() error {
-			_, _, publishErr := m.db.PublishStagedOrderedRootDeltaGroupWithPreflightCommandWALContextAndSystemDeltaBuilder(nil, nil, intent, func(_ backenddb.CommandWALPublishContext, _ []uint64) (iterator.UnsafeIterator, error) {
+	}
+	var csCaptured, csExclusive bool
+	if replay == nil {
+		csCaptured, csExclusive = m.enterChangeStreamCommit()
+	}
+	var publishErr error
+	if intent != nil {
+		publishErr = m.withCommandWALPublishCoordinatorForIntent(intent, func() error {
+			_, _, err := m.db.PublishStagedOrderedRootDeltaGroupWithPreflightCommandWALContextAndSystemDeltaBuilder(nil, nil, intent, func(_ backenddb.CommandWALPublishContext, _ []uint64) (iterator.UnsafeIterator, error) {
 				return &systemTargetIterator{entries: entries}, nil
 			})
-			return publishErr
-		}); err != nil {
-			if backenddb.CommitPublicationAccepted(err) || errors.Is(err, ErrCommitAmbiguous) {
-				invalidateCounts()
-			}
 			return err
-		}
+		})
 	} else {
-		if _, _, err := m.db.PublishOrderedRootDeltaGroupWithSystemDeltaBuilder(nil, func([]uint64) (iterator.UnsafeIterator, error) {
+		_, _, publishErr = m.db.PublishOrderedRootDeltaGroupWithSystemDeltaBuilder(nil, func([]uint64) (iterator.UnsafeIterator, error) {
 			return &systemTargetIterator{entries: entries}, nil
-		}); err != nil {
-			if backenddb.CommitPublicationAccepted(err) || errors.Is(err, ErrCommitAmbiguous) {
-				invalidateCounts()
-			}
-			return err
+		})
+	}
+	if replay == nil {
+		if (publishErr == nil || backenddb.CommitPublicationAccepted(publishErr) || errors.Is(publishErr, ErrCommitAmbiguous)) && csCaptured {
+			m.emitRenameCollectionChangeEvent(from, to, toCatalog != nil && dropTarget)
 		}
+		m.exitChangeStreamCommit(csExclusive)
+	}
+	if publishErr != nil {
+		if backenddb.CommitPublicationAccepted(publishErr) || errors.Is(publishErr, ErrCommitAmbiguous) {
+			invalidateCounts()
+		}
+		return publishErr
 	}
 	invalidateCounts()
 	if toCoord != nil {
@@ -410,20 +426,25 @@ func collectRetiringDomainsForCollection(m *CollectionManager, coord *collection
 // RenameCollection atomically renames a collection in the native COW catalog
 // state and persists the catalog delta through the native publication pipeline.
 func (m *NativeJSONManager) RenameCollection(from, to string, dropTarget bool) error {
+	_, err := m.renameCollectionWithDroppedTarget(from, to, dropTarget)
+	return err
+}
+
+func (m *NativeJSONManager) renameCollectionWithDroppedTarget(from, to string, dropTarget bool) (bool, error) {
 	if m == nil || m.db == nil {
-		return backenddb.ErrClosed
+		return false, backenddb.ErrClosed
 	}
 	if strings.TrimSpace(from) == "" || strings.TrimSpace(to) == "" {
-		return fmt.Errorf("collections: collection name must be non-empty")
+		return false, fmt.Errorf("collections: collection name must be non-empty")
 	}
 	if from == to {
-		return fmt.Errorf("collections: cannot rename collection %q to itself", from)
+		return false, fmt.Errorf("collections: cannot rename collection %q to itself", from)
 	}
 	if err := m.db.PrepareNativeProducer(); err != nil {
-		return err
+		return false, err
 	}
 	if collectionDBSchemaCoordinatorForDB(m.db) == nil {
-		return backenddb.ErrClosed
+		return false, backenddb.ErrClosed
 	}
 
 	const maxAttempts = 8
@@ -434,20 +455,21 @@ func (m *NativeJSONManager) RenameCollection(from, to string, dropTarget bool) e
 		// collection-qualified rootKey could persist roots under from's name
 		// and hand them off into the renamed collection.
 		if err := m.db.SyncNativeSemanticPrefix(); err != nil && !errors.Is(err, backenddb.ErrNativeSemanticUnsupported) {
-			return err
+			return false, err
 		}
-		retry, err := m.renameCollectionOnce(from, to, dropTarget)
+		var droppedTarget bool
+		retry, err := m.renameCollectionOnce(from, to, dropTarget, &droppedTarget)
 		if err == nil {
-			return nil
+			return droppedTarget, nil
 		}
 		if !retry {
-			return err
+			return droppedTarget, err
 		}
 	}
-	return ErrConcurrentMutation
+	return false, ErrConcurrentMutation
 }
 
-func (m *NativeJSONManager) renameCollectionOnce(from, to string, dropTarget bool) (retry bool, resultErr error) {
+func (m *NativeJSONManager) renameCollectionOnce(from, to string, dropTarget bool, droppedTarget *bool) (retry bool, resultErr error) {
 	coord := collectionDBSchemaCoordinatorForDB(m.db)
 	if coord == nil {
 		return false, backenddb.ErrClosed
@@ -491,6 +513,9 @@ func (m *NativeJSONManager) renameCollectionOnce(from, to string, dropTarget boo
 	target, targetFound := base.names.Get(to)
 	if targetFound && target != nil && !dropTarget {
 		return false, ErrCollectionExists
+	}
+	if droppedTarget != nil {
+		*droppedTarget = targetFound && target != nil && dropTarget
 	}
 	// If a concurrent writer staged new pending mutations on from (or target)
 	// after SyncNativeSemanticPrefix returned, retry to flush them before

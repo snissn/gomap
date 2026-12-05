@@ -496,3 +496,155 @@ func TestRenameCollectionOfficialGoDriver(t *testing.T) {
 		t.Fatalf("unexpected renamed doc: %v", doc)
 	}
 }
+
+func TestRenameCollectionPreservesCursorsOnRejectedRename(t *testing.T) {
+	server := newMongoCompatibilityMatrixServer(t)
+
+	assertOK(t, serveCommand(t, server, 1, bson.D{
+		{Key: "insert", Value: "src"},
+		{Key: "documents", Value: bson.A{
+			bson.D{{Key: "_id", Value: "s1"}},
+			bson.D{{Key: "_id", Value: "s2"}},
+		}},
+		{Key: "$db", Value: "curpres"},
+	}))
+	assertOK(t, serveCommand(t, server, 2, bson.D{
+		{Key: "insert", Value: "dst"},
+		{Key: "documents", Value: bson.A{
+			bson.D{{Key: "_id", Value: "d1"}},
+			bson.D{{Key: "_id", Value: "d2"}},
+		}},
+		{Key: "$db", Value: "curpres"},
+	}))
+
+	srcFind := serveCommand(t, server, 3, bson.D{{Key: "find", Value: "src"}, {Key: "batchSize", Value: int32(1)}, {Key: "$db", Value: "curpres"}})
+	assertOK(t, srcFind)
+	srcCursorID := cursorIDFromResponse(t, srcFind)
+	dstFind := serveCommand(t, server, 4, bson.D{{Key: "find", Value: "dst"}, {Key: "batchSize", Value: int32(1)}, {Key: "$db", Value: "curpres"}})
+	assertOK(t, dstFind)
+	dstCursorID := cursorIDFromResponse(t, dstFind)
+
+	// Rejected rename (target exists, dropTarget=false) must NOT invalidate ordinary cursors.
+	assertCommandErrorCode(t, serveCommand(t, server, 5, bson.D{
+		{Key: "renameCollection", Value: "curpres.src"},
+		{Key: "to", Value: "curpres.dst"},
+		{Key: "$db", Value: "admin"},
+	}), commandCodeNamespaceExists, "NamespaceExists")
+
+	// Rejected rename (missing source) must NOT invalidate ordinary cursors on target.
+	assertCommandErrorCode(t, serveCommand(t, server, 6, bson.D{
+		{Key: "renameCollection", Value: "curpres.missing"},
+		{Key: "to", Value: "curpres.dst"},
+		{Key: "$db", Value: "admin"},
+	}), commandCodeNamespaceNotFound, "NamespaceNotFound")
+
+	// Both ordinary cursors must still advance cleanly via getMore.
+	srcMore := serveCommand(t, server, 7, bson.D{{Key: "getMore", Value: srcCursorID}, {Key: "collection", Value: "src"}, {Key: "$db", Value: "curpres"}})
+	assertOK(t, srcMore)
+	dstMore := serveCommand(t, server, 8, bson.D{{Key: "getMore", Value: dstCursorID}, {Key: "collection", Value: "dst"}, {Key: "$db", Value: "curpres"}})
+	assertOK(t, dstMore)
+}
+
+func TestRenameCollectionChangeStreamInvalidation(t *testing.T) {
+	server := newMongoCompatibilityMatrixServer(t)
+
+	assertOK(t, serveCommand(t, server, 1, bson.D{
+		{Key: "insert", Value: "src"},
+		{Key: "documents", Value: bson.A{bson.D{{Key: "_id", Value: "s1"}}}},
+		{Key: "$db", Value: "csren"},
+	}))
+	assertOK(t, serveCommand(t, server, 2, bson.D{
+		{Key: "insert", Value: "dst"},
+		{Key: "documents", Value: bson.A{bson.D{{Key: "_id", Value: "d1"}}}},
+		{Key: "$db", Value: "csren"},
+	}))
+
+	// Open collection-level change streams on both src and dst.
+	srcWatch := serveCommand(t, server, 3, bson.D{
+		{Key: "aggregate", Value: "src"},
+		{Key: "pipeline", Value: bson.A{bson.D{{Key: "$changeStream", Value: bson.D{}}}}},
+		{Key: "cursor", Value: bson.D{}},
+		{Key: "$db", Value: "csren"},
+	})
+	assertOK(t, srcWatch)
+	srcCSID := cursorIDFromResponse(t, srcWatch)
+
+	dstWatch := serveCommand(t, server, 4, bson.D{
+		{Key: "aggregate", Value: "dst"},
+		{Key: "pipeline", Value: bson.A{bson.D{{Key: "$changeStream", Value: bson.D{}}}}},
+		{Key: "cursor", Value: bson.D{}},
+		{Key: "$db", Value: "csren"},
+	})
+	assertOK(t, dstWatch)
+	dstCSID := cursorIDFromResponse(t, dstWatch)
+
+	// Rename src -> dst with dropTarget=true.
+	assertOK(t, serveCommand(t, server, 5, bson.D{
+		{Key: "renameCollection", Value: "csren.src"},
+		{Key: "to", Value: "csren.dst"},
+		{Key: "dropTarget", Value: true},
+		{Key: "$db", Value: "admin"},
+	}))
+
+	// Source change stream must emit rename (with to:{db,coll}) + invalidate and close (cursor.id == 0).
+	srcMore := serveCommand(t, server, 6, bson.D{
+		{Key: "getMore", Value: srcCSID},
+		{Key: "collection", Value: "src"},
+		{Key: "maxTimeMS", Value: int32(100)},
+		{Key: "$db", Value: "csren"},
+	})
+	assertOK(t, srcMore)
+	if cursorIDFromResponse(t, srcMore) != 0 {
+		t.Fatalf("expected invalidated source change stream cursor to close (id=0)")
+	}
+	srcCur, _ := srcMore.Lookup("cursor").DocumentOK()
+	srcBatchArr, _ := srcCur.Lookup("nextBatch").ArrayOK()
+	srcVals, _ := srcBatchArr.Values()
+	if len(srcVals) != 2 {
+		t.Fatalf("expected 2 events (rename + invalidate) on src, got %d", len(srcVals))
+	}
+	ev0, _ := srcVals[0].DocumentOK()
+	ev1, _ := srcVals[1].DocumentOK()
+	if op0, _ := ev0.Lookup("operationType").StringValueOK(); op0 != "rename" {
+		t.Fatalf("src ev0 operationType=%q want rename", op0)
+	}
+	toDoc, ok := ev0.Lookup("to").DocumentOK()
+	if !ok {
+		t.Fatalf("rename event missing to document: %s", ev0)
+	}
+	if toDB, _ := toDoc.Lookup("db").StringValueOK(); toDB != "csren" {
+		t.Fatalf("rename event to.db=%q want csren", toDB)
+	}
+	if toColl, _ := toDoc.Lookup("coll").StringValueOK(); toColl != "dst" {
+		t.Fatalf("rename event to.coll=%q want dst", toColl)
+	}
+	if op1, _ := ev1.Lookup("operationType").StringValueOK(); op1 != "invalidate" {
+		t.Fatalf("src ev1 operationType=%q want invalidate", op1)
+	}
+
+	// Overwritten destination change stream must emit drop + invalidate and close (cursor.id == 0).
+	dstMore := serveCommand(t, server, 7, bson.D{
+		{Key: "getMore", Value: dstCSID},
+		{Key: "collection", Value: "dst"},
+		{Key: "maxTimeMS", Value: int32(100)},
+		{Key: "$db", Value: "csren"},
+	})
+	assertOK(t, dstMore)
+	if cursorIDFromResponse(t, dstMore) != 0 {
+		t.Fatalf("expected invalidated destination change stream cursor to close (id=0)")
+	}
+	dstCur, _ := dstMore.Lookup("cursor").DocumentOK()
+	dstBatchArr, _ := dstCur.Lookup("nextBatch").ArrayOK()
+	dstVals, _ := dstBatchArr.Values()
+	if len(dstVals) != 2 {
+		t.Fatalf("expected 2 events (drop + invalidate) on dst, got %d", len(dstVals))
+	}
+	dev0, _ := dstVals[0].DocumentOK()
+	dev1, _ := dstVals[1].DocumentOK()
+	if op0, _ := dev0.Lookup("operationType").StringValueOK(); op0 != "drop" {
+		t.Fatalf("dst ev0 operationType=%q want drop", op0)
+	}
+	if op1, _ := dev1.Lookup("operationType").StringValueOK(); op1 != "invalidate" {
+		t.Fatalf("dst ev1 operationType=%q want invalidate", op1)
+	}
+}

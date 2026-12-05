@@ -297,7 +297,7 @@ func (s *Server) explainDistinctResponse(ctx context.Context, command wire.Docum
 		if err != nil {
 			return 0, err
 		}
-		values, err := s.distinctValues(result.docs, field)
+		values, err := s.distinctValues(ctx, result.docs, field)
 		return int64(len(values)), err
 	})
 }
@@ -391,7 +391,7 @@ func (s *Server) explainAggregateResponse(ctx context.Context, command wire.Docu
 		if err != nil {
 			return 0, err
 		}
-		docs, err := executeAggregateStages(result.docs, remaining)
+		docs, err := executeAggregateStages(ctx, result.docs, remaining)
 		return int64(len(docs)), err
 	})
 }

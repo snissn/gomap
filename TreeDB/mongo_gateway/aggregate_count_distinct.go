@@ -102,7 +102,7 @@ func (s *Server) countResponse(ctx context.Context, command wire.Document) (wire
 	} else if handled {
 		return marshalDocument(bson.D{{Key: "n", Value: n}, {Key: "ok", Value: 1.0}})
 	}
-	result, err := s.executeFind(col, finalizeFindPlan(findPlan{predicates: predicates, orBranches: orBranches, norBranches: norBranches, skip: skip, limit: limit}))
+	result, err := s.executeFindContext(ctx, col, finalizeFindPlan(findPlan{predicates: predicates, orBranches: orBranches, norBranches: norBranches, skip: skip, limit: limit}))
 	if err != nil {
 		return readCommandError(ctx, err)
 	}
@@ -160,14 +160,14 @@ func (s *Server) distinctResponse(ctx context.Context, command wire.Document) (w
 	} else if handled {
 		return marshalDocument(bson.D{{Key: "values", Value: values}, {Key: "ok", Value: 1.0}})
 	}
-	result, err := s.executeFind(col, finalizeFindPlan(findPlan{predicates: predicates, orBranches: orBranches, norBranches: norBranches}))
+	result, err := s.executeFindContext(ctx, col, finalizeFindPlan(findPlan{predicates: predicates, orBranches: orBranches, norBranches: norBranches}))
 	if err != nil {
 		return readCommandError(ctx, err)
 	}
 	if ctx != nil && ctx.Err() != nil {
 		return readCommandError(ctx, ctx.Err())
 	}
-	values, err := s.distinctValues(result.docs, field)
+	values, err := s.distinctValues(ctx, result.docs, field)
 	if err != nil {
 		return readCommandError(ctx, err)
 	}
@@ -177,7 +177,8 @@ func (s *Server) distinctResponse(ctx context.Context, command wire.Document) (w
 	return marshalDocument(bson.D{{Key: "values", Value: values}, {Key: "ok", Value: 1.0}})
 }
 
-func (s *Server) distinctValues(docs []wire.Document, field string) (bson.A, error) {
+func (s *Server) distinctValues(ctx context.Context, docs []wire.Document, field string) (bson.A, error) {
+	hasCtx := ctx != nil && ctx.Done() != nil
 	limit := s.maxFindScanDocuments()
 	values := make(bson.A, 0)
 	rawValues := make([]bson.RawValue, 0)
@@ -188,12 +189,22 @@ func (s *Server) distinctValues(docs []wire.Document, field string) (bson.A, err
 	outputBytes := findBatchOverheadBytes
 	maxOutputBytes := s.maxFindBatchBytes()
 	var keyScratch [64]byte
-	for _, doc := range docs {
+	for docIdx, doc := range docs {
+		if hasCtx && docIdx&63 == 0 {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+		}
 		value := bson.Raw(doc).Lookup(field)
 		if value.IsZero() {
 			continue
 		}
 		visit := func(candidate bson.RawValue) error {
+			if hasCtx && seenValues&63 == 0 {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+			}
 			seenValues++
 			if seenValues > limit {
 				return fmt.Errorf("Mongo gateway distinct requires a bounded value scan and exceeded %d values", limit)
@@ -419,14 +430,14 @@ func (s *Server) aggregateResponse(ctx context.Context, command wire.Document, c
 			return marshalCursorResponseWithID(ns, cursorID, "firstBatch", firstBatch)
 		}
 	}
-	result, err := s.executeFind(col, plan)
+	result, err := s.executeFindContext(ctx, col, plan)
 	if err != nil {
 		return readCommandError(ctx, err)
 	}
 	if ctx != nil && ctx.Err() != nil {
 		return readCommandError(ctx, ctx.Err())
 	}
-	docs, err := executeAggregateStages(result.docs, stages)
+	docs, err := executeAggregateStages(ctx, result.docs, stages)
 	if err != nil {
 		return readCommandError(ctx, err)
 	}
@@ -600,12 +611,23 @@ func validateCountDocumentsGroup(value bson.RawValue) error {
 	return nil
 }
 
-func executeAggregateStages(docs []wire.Document, stages []aggregateStage) ([]wire.Document, error) {
+func executeAggregateStages(ctx context.Context, docs []wire.Document, stages []aggregateStage) ([]wire.Document, error) {
+	hasCtx := ctx != nil && ctx.Done() != nil
 	for _, stage := range stages {
+		if hasCtx {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+		}
 		switch stage.name {
 		case "$match":
 			filtered := make([]wire.Document, 0, len(docs))
-			for _, doc := range docs {
+			for i, doc := range docs {
+				if hasCtx && i&63 == 0 {
+					if err := ctx.Err(); err != nil {
+						return nil, err
+					}
+				}
 				match, err := documentMatchesPlan(doc, stage.plan)
 				if err != nil {
 					return nil, err
@@ -617,7 +639,12 @@ func executeAggregateStages(docs []wire.Document, stages []aggregateStage) ([]wi
 			docs = filtered
 		case "$project":
 			projected := make([]wire.Document, 0, len(docs))
-			for _, doc := range docs {
+			for i, doc := range docs {
+				if hasCtx && i&63 == 0 {
+					if err := ctx.Err(); err != nil {
+						return nil, err
+					}
+				}
 				out, err := projectDocumentWithProjection(doc, stage.projection)
 				if err != nil {
 					return nil, err

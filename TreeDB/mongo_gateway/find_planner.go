@@ -2,6 +2,7 @@ package mongogateway
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -78,6 +79,7 @@ type findHint struct {
 }
 
 type findPlan struct {
+	ctx         context.Context
 	predicates  []findPredicate
 	orBranches  [][]findPredicate
 	norBranches [][]findPredicate
@@ -87,6 +89,13 @@ type findPlan struct {
 	hint        findHint
 	projection  compiledProjection
 	stats       *findExecutionStats
+}
+
+func findPlanContextErr(plan findPlan) error {
+	if plan.ctx == nil || plan.ctx.Done() == nil {
+		return nil
+	}
+	return plan.ctx.Err()
 }
 
 func cloneFindPredicatesForCursor(in []findPredicate) []findPredicate {
@@ -436,6 +445,16 @@ func parseFindHint(command wire.Document) (findHint, error) {
 }
 
 func (s *Server) executeFind(col *collections.Collection, plan findPlan) (findResultSet, error) {
+	return s.executeFindContext(context.Background(), col, plan)
+}
+
+func (s *Server) executeFindContext(ctx context.Context, col *collections.Collection, plan findPlan) (findResultSet, error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return findResultSet{}, err
+		}
+		plan.ctx = ctx
+	}
 	if col == nil {
 		return s.executeFindWithView(nil, collections.CollectionMeta{}, nil, plan)
 	}
@@ -480,7 +499,12 @@ func (s *Server) executeFindWithView(col *collections.Collection, meta collectio
 			return findResultSet{}, err
 		}
 		filtered := make([]wire.Document, 0, len(docs))
-		for _, doc := range docs {
+		for i, doc := range docs {
+			if i&63 == 0 {
+				if err := findPlanContextErr(plan); err != nil {
+					return findResultSet{}, err
+				}
+			}
 			match, err := documentMatchesPlan(doc, plan)
 			if err != nil {
 				return findResultSet{}, err
@@ -531,7 +555,12 @@ func (s *Server) executeFindWithView(col *collections.Collection, meta collectio
 		return findResultSet{}, err
 	}
 	filtered := make([]wire.Document, 0, len(docs))
-	for _, doc := range docs {
+	for i, doc := range docs {
+		if i&63 == 0 {
+			if err := findPlanContextErr(plan); err != nil {
+				return findResultSet{}, err
+			}
+		}
 		match, err := documentMatchesPlan(doc, plan)
 		if err != nil {
 			return findResultSet{}, err
@@ -755,6 +784,9 @@ func (s *Server) findCandidateDocumentsWithView(col *collections.Collection, met
 			return s.limitCandidateDocuments(docs)
 		}
 		plan.recordWinner("bounded_scan", "")
+		if plan.ctx != nil && plan.ctx.Done() != nil {
+			return scanCandidateDocumentsWithContext(col, decoder, plan, maxDocuments)
+		}
 		records, truncated, err := col.ScanDocuments(maxDocuments)
 		if err != nil {
 			return nil, err
@@ -767,7 +799,7 @@ func (s *Server) findCandidateDocumentsWithView(col *collections.Collection, met
 		}
 		out := make([]wire.Document, 0, len(records))
 		for _, record := range records {
-			doc, err := decoder.decode(record.Document)
+			doc, err := decoder.decode(bytes.Clone(record.Document))
 			if err != nil {
 				return nil, err
 			}
@@ -806,6 +838,10 @@ func (s *Server) findCandidateDocumentsWithView(col *collections.Collection, met
 		docs, limitErr := s.limitCandidateDocuments(primaryDocs)
 		return docs, limitErr
 	}
+	if plan.ctx != nil && plan.ctx.Done() != nil {
+		plan.recordWinner("bounded_scan", "")
+		return scanCandidateDocumentsWithContext(col, decoder, plan, maxDocuments)
+	}
 	records, truncated, err := col.ScanDocuments(maxDocuments)
 	if err != nil {
 		return nil, err
@@ -819,11 +855,41 @@ func (s *Server) findCandidateDocumentsWithView(col *collections.Collection, met
 	plan.recordWinner("bounded_scan", "")
 	out := make([]wire.Document, 0, len(records))
 	for _, record := range records {
-		doc, err := decoder.decode(record.Document)
+		doc, err := decoder.decode(bytes.Clone(record.Document))
 		if err != nil {
 			return nil, err
 		}
 		out = append(out, doc)
+	}
+	plan.recordCandidates(len(out))
+	return out, nil
+}
+
+func scanCandidateDocumentsWithContext(col *collections.Collection, decoder findDocumentDecoder, plan findPlan, maxDocuments int) ([]wire.Document, error) {
+	out := make([]wire.Document, 0, 64)
+	examined := 0
+	truncated, err := col.ScanBorrowedDocumentsFunc(maxDocuments, func(record collections.BorrowedDocumentRecord) (bool, error) {
+		if examined&63 == 0 {
+			if err := findPlanContextErr(plan); err != nil {
+				return false, err
+			}
+		}
+		examined++
+		doc, err := decoder.decode(bytes.Clone(record.Document))
+		if err != nil {
+			return false, err
+		}
+		out = append(out, doc)
+		return true, nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	if truncated {
+		for range out {
+			plan.recordCandidate()
+		}
+		return nil, fmt.Errorf("%w: Mongo gateway find requires a bounded scan and exceeded %d documents", errMongoFindScanCapExceeded, maxDocuments)
 	}
 	plan.recordCandidates(len(out))
 	return out, nil
@@ -868,8 +934,16 @@ func (s *Server) findUnsortedScanDocumentsWithoutStats(col *collections.Collecti
 	for attempt := 0; ; attempt++ {
 		docs = docs[:0]
 		matched := 0
+		examined := 0
+		hasCtx := plan.ctx != nil && plan.ctx.Done() != nil
 		decodeFailed := false
 		truncated, err := col.ScanBorrowedDocumentsFunc(maxDocuments, func(record collections.BorrowedDocumentRecord) (bool, error) {
+			if hasCtx && examined&63 == 0 {
+				if err := plan.ctx.Err(); err != nil {
+					return false, err
+				}
+			}
+			examined++
 			var match, ok bool
 			var err error
 			if !hasBoolBranches {
@@ -967,8 +1041,16 @@ func (s *Server) findUnsortedScanDocumentsWithStats(col *collections.Collection,
 		}
 		docs = docs[:0]
 		matched := 0
+		examined := 0
+		hasCtx := plan.ctx != nil && plan.ctx.Done() != nil
 		decodeFailed := false
 		truncated, err := col.ScanBorrowedDocumentsFunc(maxDocuments, func(record collections.BorrowedDocumentRecord) (bool, error) {
+			if hasCtx && examined&63 == 0 {
+				if err := plan.ctx.Err(); err != nil {
+					return false, err
+				}
+			}
+			examined++
 			plan.recordCandidate()
 			var match, ok bool
 			var err error
@@ -2079,7 +2161,7 @@ func documentsForIndexedRange(col *collections.Collection, decoder findDocumentD
 		if len(record.Document) == 0 {
 			continue
 		}
-		doc, err := decoder.decode(record.Document)
+		doc, err := decoder.decode(bytes.Clone(record.Document))
 		if err != nil {
 			return nil, len(out), err
 		}

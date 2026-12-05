@@ -434,7 +434,13 @@ func tryCoveringDistinct(ctx context.Context, col *collections.Collection, field
 
 	out := make(bson.A, 0, len(res.DistinctValues))
 	outputBytes := findBatchOverheadBytes
-	for _, dv := range res.DistinctValues {
+	hasCtx := ctx != nil && ctx.Done() != nil
+	for idxVal, dv := range res.DistinctValues {
+		if hasCtx && idxVal&63 == 0 {
+			if err := ctx.Err(); err != nil {
+				return nil, false, err
+			}
+		}
 		if bv, convOK := coveringIndexValueToBSON(dv); convOK {
 			if maxOutputBytes > 0 {
 				valBytes := coveringBSONValueApproxBytes(bv) + bsonArrayElementOverhead(len(out))
@@ -545,6 +551,11 @@ func tryCoveringDistinct(ctx context.Context, col *collections.Collection, field
 			outputBytes += valBytes
 		}
 		out = append(out, candidate)
+	}
+	if hasCtx {
+		if err := ctx.Err(); err != nil {
+			return nil, false, err
+		}
 	}
 	return out, true, nil
 }

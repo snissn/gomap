@@ -97,7 +97,7 @@ func TestExecuteAggregateStagesMultiFieldSortUsesStableIDTie(t *testing.T) {
 		return raw
 	}
 	stages := []aggregateStage{{name: "$sort", plan: findPlan{sort: findSort{field: "a", terms: []findSortTerm{{field: "a"}, {field: "b", desc: true}}}}}}
-	got, err := executeAggregateStages([]wire.Document{doc("b", 1, 2), doc("a", 1, 2), doc("c", 1, 3)}, stages)
+	got, err := executeAggregateStages(context.Background(), []wire.Document{doc("b", 1, 2), doc("a", 1, 2), doc("c", 1, 3)}, stages)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -509,7 +509,7 @@ func TestMongoDistinctEqualityWorkBounds(t *testing.T) {
 	for i := range comparisonDocs {
 		comparisonDocs[i] = mustDocument(t, bson.D{{Key: "v", Value: bson.D{{Key: "n", Value: int32(i)}}}})
 	}
-	if _, err := server.distinctValues(comparisonDocs, "v"); err == nil || !strings.Contains(err.Error(), "65536 comparisons") {
+	if _, err := server.distinctValues(context.Background(), comparisonDocs, "v"); err == nil || !strings.Contains(err.Error(), "65536 comparisons") {
 		t.Fatalf("comparison bound err=%v", err)
 	}
 
@@ -521,7 +521,7 @@ func TestMongoDistinctEqualityWorkBounds(t *testing.T) {
 		}
 		decimalDocs[i] = mustDocument(t, bson.D{{Key: "v", Value: value}})
 	}
-	if _, err := server.distinctValues(decimalDocs, "v"); err == nil || !strings.Contains(err.Error(), "1024 Decimal128 normalizations") {
+	if _, err := server.distinctValues(context.Background(), decimalDocs, "v"); err == nil || !strings.Contains(err.Error(), "1024 Decimal128 normalizations") {
 		t.Fatalf("Decimal128 bound err=%v", err)
 	}
 }
@@ -737,4 +737,36 @@ func TestMongoAggregateCountDistinctMaxTimeMS(t *testing.T) {
 		t.Fatalf("aggregateResponse(expired): %v", err)
 	}
 	assertCommandErrorCode(t, bson.Raw(aggExpired), commandCodeMaxTimeMSExpired, "MaxTimeMSExpired")
+
+	// 5. Expired deadline on $changeStream aggregate also maps to MaxTimeMSExpired (code 50).
+	csExpired, err := server.aggregateResponse(expiredCtx, mustDocument(t, bson.D{
+		{Key: "aggregate", Value: "users"},
+		{Key: "pipeline", Value: bson.A{bson.D{{Key: "$changeStream", Value: bson.D{}}}}},
+		{Key: "cursor", Value: bson.D{}},
+		{Key: "maxTimeMS", Value: int32(5000)},
+		{Key: "$db", Value: "app"},
+	}), 0)
+	if err != nil {
+		t.Fatalf("aggregateResponse(changeStream expired): %v", err)
+	}
+	assertCommandErrorCode(t, bson.Raw(csExpired), commandCodeMaxTimeMSExpired, "MaxTimeMSExpired")
+
+	// 6. Mid-scan cancellation inside executeFindContext, distinctValues, and executeAggregateStages.
+	col, err := server.openCollectionCached("app.users")
+	if err != nil {
+		t.Fatalf("openCollectionCached(app.users): %v", err)
+	}
+	if _, err := server.executeFindContext(expiredCtx, col, finalizeFindPlan(findPlan{})); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("executeFindContext(expired) err=%v want DeadlineExceeded", err)
+	}
+	allDocs, err := server.executeFind(col, finalizeFindPlan(findPlan{}))
+	if err != nil {
+		t.Fatalf("executeFind: %v", err)
+	}
+	if _, err := server.distinctValues(expiredCtx, allDocs.docs, "city"); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("distinctValues(expired) err=%v want DeadlineExceeded", err)
+	}
+	if _, err := executeAggregateStages(expiredCtx, allDocs.docs, []aggregateStage{{name: "$match"}}); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("executeAggregateStages(expired) err=%v want DeadlineExceeded", err)
+	}
 }

@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/snissn/gomap/TreeDB/collections"
+	backenddb "github.com/snissn/gomap/TreeDB/db"
 	"github.com/snissn/gomap/TreeDB/mongo_gateway/wire"
 	"go.mongodb.org/mongo-driver/v2/bson"
 )
@@ -177,13 +178,20 @@ func (s *Server) renameCollectionResponse(_ context.Context, command wire.Docume
 		return commandError(commandCodeIllegalOperation, "IllegalOperation", "cannot rename collection to itself")
 	}
 
-	s.evictCollectionRuntimeState(fromName)
-	s.evictCollectionRuntimeState(toName)
+	// Evict caches and coalescers before rename so pending buffered writes are
+	// drained before catalog mutation, but preserve ordinary cursors until the
+	// rename commits (or returns an accepted/ambiguous commit error) so a
+	// rejected rename never breaks unrelated open cursors.
+	s.evictCollectionCacheAndCoalescers(fromName)
+	s.evictCollectionCacheAndCoalescers(toName)
 	err = s.Collections.RenameCollection(fromName, toName, dropTarget)
-	// Evict again after rename commits so any concurrent open that populated
-	// the cache before the catalog swap cannot leave a stale handle behind.
-	s.evictCollectionRuntimeState(fromName)
-	s.evictCollectionRuntimeState(toName)
+	if err == nil || backenddb.CommitPublicationAccepted(err) || errors.Is(err, collections.ErrCommitAmbiguous) {
+		s.evictCollectionRuntimeState(fromName)
+		s.evictCollectionRuntimeState(toName)
+	} else {
+		s.evictCollectionCacheAndCoalescers(fromName)
+		s.evictCollectionCacheAndCoalescers(toName)
+	}
 	if err != nil {
 		switch {
 		case errors.Is(err, collections.ErrCollectionNotFound):
@@ -200,7 +208,11 @@ func (s *Server) renameCollectionResponse(_ context.Context, command wire.Docume
 }
 
 func (s *Server) evictCollectionRuntimeState(name string) {
-	s.invalidateCollectionCache(name)
+	s.evictCollectionCacheAndCoalescers(name)
+	s.evictCollectionOrdinaryCursors(name)
+}
+
+func (s *Server) evictCollectionOrdinaryCursors(name string) {
 	if s.cursorCount.Load() > 0 {
 		s.cursorMu.Lock()
 		for id, cur := range s.cursors {
@@ -210,6 +222,10 @@ func (s *Server) evictCollectionRuntimeState(name string) {
 		}
 		s.cursorMu.Unlock()
 	}
+}
+
+func (s *Server) evictCollectionCacheAndCoalescers(name string) {
+	s.invalidateCollectionCache(name)
 	s.updateMu.Lock()
 	if c := s.updateCoalescers[name]; c != nil {
 		delete(s.updateCoalescers, name)

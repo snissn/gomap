@@ -26,6 +26,7 @@ const (
 	ChangeOpDelete       ChangeOperationType = "delete"
 	ChangeOpDrop         ChangeOperationType = "drop"
 	ChangeOpDropDatabase ChangeOperationType = "dropDatabase"
+	ChangeOpRename       ChangeOperationType = "rename"
 	ChangeOpInvalidate   ChangeOperationType = "invalidate"
 )
 
@@ -132,6 +133,7 @@ type ChangeEvent struct {
 	Token                  ChangeResumeToken   `json:"token"`
 	OperationType          ChangeOperationType `json:"operationType"`
 	Collection             string              `json:"collection"`
+	ToCollection           string              `json:"toCollection,omitempty"`
 	DocumentID             []byte              `json:"documentId,omitempty"`
 	FullDocument           []byte              `json:"fullDocument,omitempty"`
 	PriorDocument          []byte              `json:"priorDocument,omitempty"`
@@ -222,6 +224,7 @@ type ChangeStream struct {
 type changeEventDraft struct {
 	op             ChangeOperationType
 	collection     string
+	toCollection   string
 	docID          []byte
 	fullDocument   []byte
 	priorDocument  []byte
@@ -954,6 +957,37 @@ func (m *CollectionManager) emitDropCollectionChangeEvent(collection string) {
 	m.emitChangeEvents(drafts[:])
 }
 
+func (m *CollectionManager) emitRenameCollectionChangeEvent(from, to string, droppedTarget bool) {
+	if !m.changeStreamEnabled() {
+		return
+	}
+	drafts := make([]changeEventDraft, 0, 4)
+	if droppedTarget {
+		drafts = append(drafts,
+			changeEventDraft{
+				op:         ChangeOpDrop,
+				collection: to,
+			},
+			changeEventDraft{
+				op:         ChangeOpInvalidate,
+				collection: to,
+			},
+		)
+	}
+	drafts = append(drafts,
+		changeEventDraft{
+			op:           ChangeOpRename,
+			collection:   from,
+			toCollection: to,
+		},
+		changeEventDraft{
+			op:         ChangeOpInvalidate,
+			collection: from,
+		},
+	)
+	m.emitChangeEvents(drafts)
+}
+
 func (r *NativeJSONRead) templateInsertDocumentJSON(document []byte) ([]byte, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -1166,6 +1200,7 @@ func (m *CollectionManager) emitChangeEvents(drafts []changeEventDraft) {
 			Token:          tok,
 			OperationType:  d.op,
 			Collection:     d.collection,
+			ToCollection:   d.toCollection,
 			DocumentID:     idCopy,
 			FullDocument:   docCopy,
 			PriorDocument:  priorCopy,
