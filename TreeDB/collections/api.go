@@ -15035,7 +15035,7 @@ func (c *Collection) insertBatchNoIndex(
 		overlappedDeclaredRows []columnDeclaredRow
 		overlappedTypedPrepErr error
 	)
-	overlappedTypedPrepActive := execOpts.prepared == nil &&
+	overlappedTypedPrepEligible := execOpts.prepared == nil &&
 		execOpts.trustedFloat32Projection == nil &&
 		len(entries) > 0 &&
 		runtime.GOMAXPROCS(0) > 1 &&
@@ -15043,49 +15043,83 @@ func (c *Collection) insertBatchNoIndex(
 		initMeta.Options.ColumnStore != nil &&
 		columnStoreHasTypedColumnPartOwners(*initMeta.Options.ColumnStore) &&
 		normalizedDocumentFormat(initMeta.Options.DocumentFormat) == DocumentFormatJSON
-	if overlappedTypedPrepActive {
+	if overlappedTypedPrepEligible {
 		if _, normalized := cosineNormalizedF32V1Definition(initMeta); normalized {
-			overlappedTypedPrepActive = false
+			overlappedTypedPrepEligible = false
 		}
 	}
-	if overlappedTypedPrepActive {
+	// When semantic-stream-v1 retained-payload encoding is active, retained
+	// payload preparation already extracts declared rows in parallel in a
+	// single JSON pass. Avoid launching a redundant parallel JSON parse via
+	// prepHybridExtractDeclaredRowsParallel, and instead overlap only typed
+	// column batch/image preparation with post-prepare WAL/run/vlog work once
+	// retainedDeclaredRows are ready.
+	var startOverlappedTypedImagePrep func(rows []columnDeclaredRow)
+	overlappedTypedPrepActive := false
+	if overlappedTypedPrepEligible {
 		prepCfg := initMeta.Options.ColumnStore.copy()
-		overlappedTypedPrepWG.Add(1)
-		go func() {
-			defer overlappedTypedPrepWG.Done()
-			var rows []columnDeclaredRow
-			var prepErr error
-			if columnStoreSupportsFastJSONDeclaredExtraction(prepCfg) {
-				docIDs := make([][]byte, len(entries))
-				docBytes := make([][]byte, len(entries))
-				for i := range entries {
-					docIDs[i] = entries[i].id
-					docBytes[i] = entries[i].document
+		semanticStreamRetainedSinglePass := columnStoreNeedsRetainedPayloadTransform(initMeta) &&
+			prepCfg.RetainedPayload == ColumnRetainedPayloadNonColumn &&
+			columnRetainedPayloadEffectiveEncoding(&prepCfg) == ColumnRetainedPayloadEncodingSemanticStreamV1
+		if semanticStreamRetainedSinglePass {
+			startOverlappedTypedImagePrep = func(rows []columnDeclaredRow) {
+				overlappedTypedPrepActive = true
+				overlappedTypedPrepWG.Add(1)
+				go func() {
+					defer overlappedTypedPrepWG.Done()
+					typedBatch, prepErr := prepareTypedColumnPartBatchFromSource(prepCfg, 0, newTypedColumnDeclaredRowSource(prepCfg.Columns, rows))
+					if prepErr != nil {
+						overlappedTypedPrepErr = prepErr
+						return
+					}
+					typedImage, prepErr := prepareTypedColumnPartImageFromPreparedBatch(typedBatch)
+					if prepErr != nil {
+						overlappedTypedPrepErr = prepErr
+						return
+					}
+					overlappedTypedBatch = typedBatch
+					overlappedTypedImage = typedImage
+				}()
+			}
+		} else {
+			overlappedTypedPrepActive = true
+			overlappedTypedPrepWG.Add(1)
+			go func() {
+				defer overlappedTypedPrepWG.Done()
+				var rows []columnDeclaredRow
+				var prepErr error
+				if columnStoreSupportsFastJSONDeclaredExtraction(prepCfg) {
+					docIDs := make([][]byte, len(entries))
+					docBytes := make([][]byte, len(entries))
+					for i := range entries {
+						docIDs[i] = entries[i].id
+						docBytes[i] = entries[i].document
+					}
+					rows, _, prepErr = prepHybridExtractDeclaredRowsParallel(prepCfg, docIDs, docBytes, math.MaxInt64)
+				} else {
+					docs := columnWriteDocumentsFromNoIndexEntries(entries)
+					rows, prepErr = extractColumnDeclaredRowsFromJSONDocuments(prepCfg, docs)
 				}
-				rows, _, prepErr = prepHybridExtractDeclaredRowsParallel(prepCfg, docIDs, docBytes, math.MaxInt64)
-			} else {
-				docs := columnWriteDocumentsFromNoIndexEntries(entries)
-				rows, prepErr = extractColumnDeclaredRowsFromJSONDocuments(prepCfg, docs)
-			}
-			if prepErr != nil {
-				overlappedTypedPrepErr = prepErr
-				return
-			}
-			typedBatch, prepErr := prepareTypedColumnPartBatchFromSource(prepCfg, 0, newTypedColumnDeclaredRowSource(prepCfg.Columns, rows))
-			if prepErr != nil {
-				overlappedTypedPrepErr = prepErr
-				return
-			}
-			typedImage, prepErr := prepareTypedColumnPartImageFromPreparedBatch(typedBatch)
-			if prepErr != nil {
-				overlappedTypedPrepErr = prepErr
-				return
-			}
-			overlappedDeclaredRows = rows
-			overlappedTypedBatch = typedBatch
-			overlappedTypedImage = typedImage
-		}()
-		defer overlappedTypedPrepWG.Wait()
+				if prepErr != nil {
+					overlappedTypedPrepErr = prepErr
+					return
+				}
+				typedBatch, prepErr := prepareTypedColumnPartBatchFromSource(prepCfg, 0, newTypedColumnDeclaredRowSource(prepCfg.Columns, rows))
+				if prepErr != nil {
+					overlappedTypedPrepErr = prepErr
+					return
+				}
+				typedImage, prepErr := prepareTypedColumnPartImageFromPreparedBatch(typedBatch)
+				if prepErr != nil {
+					overlappedTypedPrepErr = prepErr
+					return
+				}
+				overlappedDeclaredRows = rows
+				overlappedTypedBatch = typedBatch
+				overlappedTypedImage = typedImage
+			}()
+			defer overlappedTypedPrepWG.Wait()
+		}
 	}
 
 	var retainedDocuments [][]byte
@@ -15153,6 +15187,10 @@ func (c *Collection) insertBatchNoIndex(
 		stats.RetainedPayloadSemanticStreamBlockStoredEncode = prepared.semanticStreamPrepareMetrics.BlockStoredEncode
 		stats.RetainedPayloadSemanticStreamBlockFinalize = prepared.semanticStreamPrepareMetrics.BlockFinalize
 		stats.RetainedPayloadSemanticStreamTableBuild = prepared.semanticStreamPrepareMetrics.TableBuild
+	}
+	if startOverlappedTypedImagePrep != nil && retainedDeclaredRowsReady && len(retainedDeclaredRows) == len(entries) {
+		startOverlappedTypedImagePrep(retainedDeclaredRows)
+		defer overlappedTypedPrepWG.Wait()
 	}
 
 	if commandWALIntent == nil && c.commandWALActive(nil) {
