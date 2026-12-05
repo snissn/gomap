@@ -8,7 +8,7 @@ import (
 	"io"
 	"sync"
 
-	"github.com/golang/snappy"
+	"github.com/snissn/compress/s2"
 	"github.com/snissn/compress/zstd"
 )
 
@@ -127,7 +127,7 @@ func ParseCompressedInto(body []byte, dst []byte, maxMessageLength int32) (Compr
 		}
 		out = append(dst[:0], payload...)
 	case CompressorSnappy:
-		decLen, err := snappy.DecodedLen(payload)
+		decLen, err := s2.DecodedLen(payload)
 		if err != nil {
 			return CompressedMessage{}, fmt.Errorf("%w: snappy decoded len: %v", ErrMalformed, err)
 		}
@@ -139,7 +139,7 @@ func ParseCompressedInto(body []byte, dst []byte, maxMessageLength int32) (Compr
 		} else {
 			dst = dst[:decLen]
 		}
-		out, err = snappy.Decode(dst, payload)
+		out, err = s2.Decode(dst, payload)
 		if err != nil {
 			return CompressedMessage{}, fmt.Errorf("%w: snappy decode: %v", ErrMalformed, err)
 		}
@@ -224,13 +224,13 @@ func AppendCompressedMessage(dst []byte, innerMessage []byte, compressorID Compr
 	case CompressorNoop:
 		dst = append(dst, innerBody...)
 	case CompressorSnappy:
-		maxEnc := snappy.MaxEncodedLen(len(innerBody))
+		maxEnc := s2.MaxEncodedLen(len(innerBody))
 		if cap(dst)-len(dst) < maxEnc {
 			grown := make([]byte, len(dst), len(dst)+maxEnc)
 			copy(grown, dst)
 			dst = grown
 		}
-		encoded := snappy.Encode(dst[len(dst):len(dst)+maxEnc], innerBody)
+		encoded := s2.EncodeSnappy(dst[len(dst):len(dst)+maxEnc], innerBody)
 		dst = dst[:len(dst)+len(encoded)]
 	case CompressorZstd:
 		enc := zstdEncoderPool.Get().(*zstd.Encoder)

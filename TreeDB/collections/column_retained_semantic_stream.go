@@ -18,13 +18,13 @@ import (
 	"unsafe"
 
 	"github.com/buger/jsonparser"
-	"github.com/golang/snappy"
-	"github.com/pierrec/lz4/v4"
+	"github.com/snissn/compress/s2"
 	"github.com/snissn/compress/zstd"
 	backenddb "github.com/snissn/gomap/TreeDB/db"
 	"github.com/snissn/gomap/TreeDB/internal/memtable"
 	"github.com/snissn/gomap/TreeDB/node"
 	"github.com/snissn/gomap/TreeDB/page"
+	"github.com/snissn/lz4/v4"
 	"github.com/tidwall/gjson"
 )
 
@@ -2858,7 +2858,7 @@ func (e *columnRetainedSemanticStreamV1StoredBlockEncoder) encodeWithRawLimitBud
 		}
 		return buf[:headerLen+n], nil
 	case ColumnStoreTypedColumnCompressionSnappy:
-		maximumCompressed := snappy.MaxEncodedLen(len(raw))
+		maximumCompressed := s2.MaxEncodedLen(len(raw))
 		if maximumCompressed < 0 {
 			return raw, nil
 		}
@@ -2874,7 +2874,7 @@ func (e *columnRetainedSemanticStreamV1StoredBlockEncoder) encodeWithRawLimitBud
 		buf := make([]byte, headerLen+maximumCompressed)
 		copy(buf, columnRetainedSemanticStreamV1BlockSnappyMagic)
 		copy(buf[len(columnRetainedSemanticStreamV1BlockSnappyMagic):], rawLengthHeader[:headerLen-len(columnRetainedSemanticStreamV1BlockSnappyMagic)])
-		compressed := snappy.Encode(buf[headerLen:], raw)
+		compressed := s2.EncodeSnappy(buf[headerLen:], raw)
 		if headerLen+len(compressed) >= len(raw) {
 			return raw, nil
 		}
@@ -2956,7 +2956,7 @@ func decodeColumnRetainedSemanticStreamV1StoredBlock(block []byte) ([]byte, erro
 		}
 		raw = dst
 	case bytes.Equal(magic, columnRetainedSemanticStreamV1BlockSnappyMagic):
-		decodedLen, err := snappy.DecodedLen(block[off:])
+		decodedLen, err := s2.DecodedLen(block[off:])
 		if err != nil {
 			return nil, fmt.Errorf("collections: decode semantic-stream-v1 retained block snappy length: %w", err)
 		}
@@ -2964,7 +2964,7 @@ func decodeColumnRetainedSemanticStreamV1StoredBlock(block []byte) ([]byte, erro
 			return nil, fmt.Errorf("collections: semantic-stream-v1 retained block snappy decoded length=%d want=%d", decodedLen, rawBytes)
 		}
 		dst := make([]byte, int(rawBytes))
-		raw, err = snappy.Decode(dst, block[off:])
+		raw, err = s2.Decode(dst, block[off:])
 		if err != nil {
 			return nil, fmt.Errorf("collections: decode semantic-stream-v1 retained block snappy payload: %w", err)
 		}
@@ -3829,7 +3829,7 @@ func (c *columnRetainedSemanticStreamV1BlockLayoutCollector) observeBlockCodec(c
 func (c *columnRetainedSemanticStreamV1BlockLayoutCollector) encodeBlockCodec(codec string, raw []byte) (int, bool) {
 	switch codec {
 	case "snappy":
-		return len(snappy.Encode(nil, raw)), true
+		return len(s2.EncodeSnappy(nil, raw)), true
 	case "lz4":
 		dst := make([]byte, len(raw))
 		n, err := lz4.CompressBlock(raw, dst, nil)
