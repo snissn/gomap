@@ -105,6 +105,9 @@ typedef enum TreeEngineKind {
 
 /* Configurable GUC: socket wait timeout in ms (extension.c / client.c) */
 extern int treedb_ipc_rpc_timeout_ms;
+extern char *treedb_ipc_vector_query_mode;
+extern char *treedb_ipc_vector_quant_index;
+extern int treedb_ipc_vector_rerank_candidates;
 
 /* Client transport & protocol (client.c) */
 char *ipc_open(const char *store, bool write, bool oneshot, bool defer_begin);

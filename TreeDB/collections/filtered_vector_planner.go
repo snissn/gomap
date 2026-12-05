@@ -432,12 +432,9 @@ func (c *Collection) SearchVectorIndexFiltered(ctx context.Context, opts VectorI
 	if err != nil {
 		return VectorIndexSearchResponse{}, err
 	}
-	if queryMode != columnVectorGraphNativeSearchQueryModeExact {
-		return VectorIndexSearchResponse{}, fmt.Errorf("%w: vector index %q filtered search does not support quantized query mode %q", ErrVectorIndexSearchUnavailable, opts.IndexName, opts.QueryMode)
-	}
 
-	// Ordinary native JSON column_graph path.
-	if c.nativeJSON != nil && c.typedGraphServingPolicy() == nil {
+	// Ordinary native JSON column_graph path (exact mode).
+	if c.nativeJSON != nil && c.typedGraphServingPolicy() == nil && !queryMode.quantized() {
 		return c.searchNativeVectorFilteredOwned(ctx, opts, allowSet)
 	}
 
@@ -476,6 +473,29 @@ func (c *Collection) SearchVectorIndexFiltered(ctx context.Context, opts VectorI
 		def = onlineSnap.def
 		hasBaseGraph = onlineSnap.baseGraphGeneration != 0 && onlineSnap.baseRowCount > 0
 	} else if status.Loaded {
+		if queryMode.quantized() {
+			searcher, sErr := c.OpenVectorIndexSearcher(VectorIndexSearcherOptions{IndexName: opts.IndexName})
+			if sErr != nil {
+				return VectorIndexSearchResponse{IndexName: opts.IndexName, Strategy: status.Strategy, Status: status}, sErr
+			}
+			defer func() { _ = searcher.Close() }()
+			filter, fErr := searcher.CompileOrdinalFilter(allowSet)
+			if fErr != nil {
+				return VectorIndexSearchResponse{IndexName: opts.IndexName, Strategy: status.Strategy, Status: status}, fErr
+			}
+			return searcher.SearchFiltered(ctx, VectorIndexSearcherSearchOptions{
+				Query:                     opts.Query,
+				QueryMode:                 opts.QueryMode,
+				QuantizedIndexName:        opts.QuantizedIndexName,
+				QuantizedRerankCandidates: opts.QuantizedRerankCandidates,
+				TopK:                      opts.TopK,
+				EfSearch:                  opts.EfSearch,
+				IncludeDocuments:          opts.IncludeDocuments,
+				DocumentFetchOptions:      opts.DocumentFetchOptions,
+				StatsMode:                 opts.StatsMode,
+				scoreBatchMode:            opts.scoreBatchMode,
+			}, filter)
+		}
 		defs, _ := c.currentVectorIndexDefinitions()
 		foundDef, ok := findVectorIndex(defs, opts.IndexName)
 		if !ok {
@@ -496,6 +516,16 @@ func (c *Collection) SearchVectorIndexFiltered(ctx context.Context, opts VectorI
 			Strategy:  status.Strategy,
 			Status:    status,
 		}, ErrVectorIndexSearchUnavailable
+	}
+
+	if queryMode.quantized() {
+		if _, declared := findQuantizedVectorIndex(def, opts.QuantizedIndexName); !declared {
+			return VectorIndexSearchResponse{
+				IndexName: opts.IndexName,
+				Strategy:  def.Strategy,
+				Status:    status,
+			}, fmt.Errorf("%w: quantized vector index %q is not declared on %q", ErrVectorIndexSearchUnavailable, opts.QuantizedIndexName, def.Name)
+		}
 	}
 
 	// Validate query vector and metric even when M == 0 so invalid queries fail closed.
@@ -777,6 +807,7 @@ func (c *Collection) SearchVectorIndexFiltered(ctx context.Context, opts VectorI
 	plan := planFilteredVectorRoute(M, totalLive, opts.TopK, baseEf)
 	var scratch columnVectorGraphNativeSearchScratch
 	searchOpts := columnVectorGraphNativeSearchOptions{
+		Context:                   ctx,
 		TopK:                      opts.TopK,
 		EfSearch:                  baseEf,
 		ScoreBatchMode:            opts.scoreBatchMode,
@@ -786,6 +817,46 @@ func (c *Collection) SearchVectorIndexFiltered(ctx context.Context, opts VectorI
 		QuantizedRerankCandidates: opts.QuantizedRerankCandidates,
 		TombstonedOrdinals:        onlineSnap.TombstoneBitset(),
 		TombstonedDocIDs:          excludedDocIDs,
+	}
+
+	var qView *onlineBaseQuantizedView
+	var releaseQView func()
+	if queryMode.quantized() {
+		if def.Metric != VectorMetricCosine {
+			return resp, fmt.Errorf("%w: column_graph %q quantized filtered search requires cosine metric; got %q", ErrVectorIndexSearchUnavailable, def.Name, def.Metric)
+		}
+		var openStatus VectorIndexStatus
+		var openedGen uint64
+		var openErr error
+		qView, releaseQView, openStatus, openedGen, openErr = c.acquireOnlineBaseQuantizedView(ctx, onlineSnap)
+		if openErr != nil {
+			if openStatus.Name != "" {
+				resp.Status = openStatus
+			}
+			return resp, openErr
+		}
+		if qView == nil || openedGen != onlineSnap.baseGraphGeneration {
+			if releaseQView != nil {
+				releaseQView()
+			}
+			return resp, ErrVectorIndexSnapshotMismatch
+		}
+		defer releaseQView()
+		if valErr := qView.reader.validateQuantizedNativeSearchOptions(queryMode, searchOpts); valErr != nil {
+			resp.Stats = collectionVectorIndexPreparedQuantizedValidationStats(qView.reader, qView.routeStats, opts.QuantizedIndexName, queryMode)
+			return resp, valErr
+		}
+	}
+	runGraphSearch := func(so columnVectorGraphNativeSearchOptions) ([]columnVectorGraphNativeSearchResult, columnVectorGraphNativeSearchStats, error) {
+		if so.QueryMode.quantized() && qView != nil {
+			if so.QueryMode == columnVectorGraphNativeSearchQueryModeQuantizedRerank {
+				if so.QuantizedRerankCandidates > 0 && so.QuantizedRerankCandidates < so.TopK {
+					so.QuantizedRerankCandidates = so.TopK
+				}
+			}
+			return qView.reader.SearchCosine(opts.Query, so, &scratch)
+		}
+		return pack.searchCosineWithContext(ctx, opts.Query, so, &scratch)
 	}
 
 	var rawBase []columnVectorGraphNativeSearchResult
@@ -802,7 +873,7 @@ func (c *Collection) SearchVectorIndexFiltered(ctx context.Context, opts VectorI
 		searchOpts.EfSearch = plan.effectiveEfSearch
 		searchOpts.AllowedOrdinals = allowBitmap
 		searchOpts.HasAllowedOrdinals = true
-		rawBase, searchStats, err = pack.searchCosineWithContext(ctx, opts.Query, searchOpts, &scratch)
+		rawBase, searchStats, err = runGraphSearch(searchOpts)
 		if err != nil {
 			return resp, err
 		}
@@ -820,7 +891,19 @@ func (c *Collection) SearchVectorIndexFiltered(ctx context.Context, opts VectorI
 	default: // FilteredVectorRouteOversampledPostFilter
 		searchOpts.TopK = plan.oversampleTopK
 		searchOpts.EfSearch = plan.effectiveEfSearch
-		rawCandidates, st, searchErr := pack.searchCosineWithContext(ctx, opts.Query, searchOpts, &scratch)
+		if queryMode == columnVectorGraphNativeSearchQueryModeQuantizedRerank && searchOpts.QuantizedRerankCandidates > 0 && opts.TopK > 0 {
+			scaled := int(math.Ceil(float64(searchOpts.QuantizedRerankCandidates) * float64(plan.oversampleTopK) / float64(opts.TopK)))
+			if scaled > pack.Header.Rows {
+				scaled = pack.Header.Rows
+			}
+			if scaled > searchOpts.QuantizedRerankCandidates {
+				searchOpts.QuantizedRerankCandidates = scaled
+			}
+			if searchOpts.EfSearch < searchOpts.QuantizedRerankCandidates {
+				searchOpts.EfSearch = searchOpts.QuantizedRerankCandidates
+			}
+		}
+		rawCandidates, st, searchErr := runGraphSearch(searchOpts)
 		if searchErr != nil {
 			return resp, searchErr
 		}
@@ -852,7 +935,7 @@ func (c *Collection) SearchVectorIndexFiltered(ctx context.Context, opts VectorI
 			gatedOpts.EfSearch = gatedEf
 			gatedOpts.AllowedOrdinals = allowBitmap
 			gatedOpts.HasAllowedOrdinals = true
-			gatedRes, gatedSt, gatedErr := pack.searchCosineWithContext(ctx, opts.Query, gatedOpts, &scratch)
+			gatedRes, gatedSt, gatedErr := runGraphSearch(gatedOpts)
 			if gatedErr != nil {
 				return resp, gatedErr
 			}
@@ -898,7 +981,11 @@ func (c *Collection) SearchVectorIndexFiltered(ctx context.Context, opts VectorI
 
 	resp.Results = merged
 	resp.Stats = vectorIndexSearchStatsFromInternal(searchStats, columnPhysicalRowReaderStats{})
-	resp.Stats.SearchRouteHNSWSearchPack = 1
+	if queryMode.quantized() && qView != nil {
+		vectorIndexSearchRouteStatsForQueryMode(qView.routeStats, queryMode).apply(&resp.Stats)
+	} else {
+		resp.Stats.SearchRouteHNSWSearchPack = 1
+	}
 	resp.Stats.FilteredRoute = plan.route
 	resp.Stats.FilteredEligibleDocs = uint64(M)
 	resp.Stats.FilteredTotalLiveVectors = uint64(totalLive)
@@ -1236,8 +1323,21 @@ func (s *VectorIndexSearcher) SearchFiltered(ctx context.Context, opts VectorInd
 	if err != nil {
 		return resp, err
 	}
-	if queryMode != columnVectorGraphNativeSearchQueryModeExact {
-		return resp, fmt.Errorf("%w: vector index %q filtered search does not support quantized query mode %q", ErrVectorIndexSearchUnavailable, s.indexName, opts.QueryMode)
+	if queryMode.quantized() {
+		var qCheckStats columnVectorGraphNativeSearchStats
+		s.reader.populateQuantizedAssetSearchStats(opts.QuantizedIndexName, &qCheckStats)
+		qCheckOpts := columnVectorGraphNativeSearchOptions{
+			TopK:                      opts.TopK,
+			EfSearch:                  opts.EfSearch,
+			QueryMode:                 queryMode,
+			QuantizedIndexName:        opts.QuantizedIndexName,
+			QuantizedRerankCandidates: opts.QuantizedRerankCandidates,
+		}
+		if err := s.reader.validateQuantizedNativeSearchOptions(queryMode, qCheckOpts); err != nil {
+			resp.Stats = vectorIndexSearchStatsFromInternal(qCheckStats, columnPhysicalRowReaderStats{})
+			vectorIndexSearchRouteStatsForQueryMode(s.routeStats, queryMode).apply(&resp.Stats)
+			return resp, err
+		}
 	}
 	statsMode, err := columnVectorGraphNativeSearchStatsModeFromPublic(opts.StatsMode)
 	if err != nil {
@@ -1287,11 +1387,25 @@ func (s *VectorIndexSearcher) SearchFiltered(ctx context.Context, opts VectorInd
 	}
 
 	searchOpts := columnVectorGraphNativeSearchOptions{
-		TopK:           opts.TopK,
-		EfSearch:       baseEf,
-		ScoreBatchMode: opts.scoreBatchMode,
-		StatsMode:      statsMode,
-		QueryMode:      queryMode,
+		Context:                   ctx,
+		TopK:                      opts.TopK,
+		EfSearch:                  baseEf,
+		ScoreBatchMode:            opts.scoreBatchMode,
+		StatsMode:                 statsMode,
+		QueryMode:                 queryMode,
+		QuantizedIndexName:        opts.QuantizedIndexName,
+		QuantizedRerankCandidates: opts.QuantizedRerankCandidates,
+	}
+	runGraphSearch := func(so columnVectorGraphNativeSearchOptions) ([]columnVectorGraphNativeSearchResult, columnVectorGraphNativeSearchStats, error) {
+		if so.QueryMode.quantized() {
+			if so.QueryMode == columnVectorGraphNativeSearchQueryModeQuantizedRerank {
+				if so.QuantizedRerankCandidates > 0 && so.QuantizedRerankCandidates < so.TopK {
+					so.QuantizedRerankCandidates = so.TopK
+				}
+			}
+			return s.reader.SearchCosine(opts.Query, so, &s.scratch)
+		}
+		return pack.searchCosineWithContext(ctx, opts.Query, so, &s.scratch)
 	}
 
 	var rawBase []columnVectorGraphNativeSearchResult
@@ -1308,7 +1422,7 @@ func (s *VectorIndexSearcher) SearchFiltered(ctx context.Context, opts VectorInd
 		searchOpts.EfSearch = plan.effectiveEfSearch
 		searchOpts.AllowedOrdinals = filter.bitmap
 		searchOpts.HasAllowedOrdinals = true
-		rawBase, searchStats, err = pack.searchCosineWithContext(ctx, opts.Query, searchOpts, &s.scratch)
+		rawBase, searchStats, err = runGraphSearch(searchOpts)
 		if err != nil {
 			return resp, err
 		}
@@ -1325,7 +1439,21 @@ func (s *VectorIndexSearcher) SearchFiltered(ctx context.Context, opts VectorInd
 	default: // FilteredVectorRouteOversampledPostFilter
 		searchOpts.TopK = plan.oversampleTopK
 		searchOpts.EfSearch = plan.effectiveEfSearch
-		rawCandidates, st, searchErr := pack.searchCosineWithContext(ctx, opts.Query, searchOpts, &s.scratch)
+		if queryMode == columnVectorGraphNativeSearchQueryModeQuantizedRerank && searchOpts.QuantizedRerankCandidates > 0 && opts.TopK > 0 {
+			// Scale rerank candidates proportionally to oversample factor so surviving
+			// post-filter candidates preserve the caller's requested rerank budget.
+			scaled := int(math.Ceil(float64(searchOpts.QuantizedRerankCandidates) * float64(plan.oversampleTopK) / float64(opts.TopK)))
+			if scaled > rowCount {
+				scaled = rowCount
+			}
+			if scaled > searchOpts.QuantizedRerankCandidates {
+				searchOpts.QuantizedRerankCandidates = scaled
+			}
+			if searchOpts.EfSearch < searchOpts.QuantizedRerankCandidates {
+				searchOpts.EfSearch = searchOpts.QuantizedRerankCandidates
+			}
+		}
+		rawCandidates, st, searchErr := runGraphSearch(searchOpts)
 		if searchErr != nil {
 			return resp, searchErr
 		}
@@ -1357,7 +1485,7 @@ func (s *VectorIndexSearcher) SearchFiltered(ctx context.Context, opts VectorInd
 			gatedOpts.EfSearch = gatedEf
 			gatedOpts.AllowedOrdinals = filter.bitmap
 			gatedOpts.HasAllowedOrdinals = true
-			gatedRes, gatedSt, gatedErr := pack.searchCosineWithContext(ctx, opts.Query, gatedOpts, &s.scratch)
+			gatedRes, gatedSt, gatedErr := runGraphSearch(gatedOpts)
 			if gatedErr != nil {
 				return resp, gatedErr
 			}
@@ -1399,7 +1527,11 @@ func (s *VectorIndexSearcher) SearchFiltered(ctx context.Context, opts VectorInd
 
 	resp.Results = results
 	resp.Stats = vectorIndexSearchStatsFromInternal(searchStats, columnPhysicalRowReaderStats{})
-	resp.Stats.SearchRouteHNSWSearchPack = 1
+	if queryMode.quantized() {
+		vectorIndexSearchRouteStatsForQueryMode(s.routeStats, queryMode).apply(&resp.Stats)
+	} else {
+		resp.Stats.SearchRouteHNSWSearchPack = 1
+	}
 	resp.Stats.FilteredRoute = plan.route
 	resp.Stats.FilteredEligibleDocs = uint64(M)
 	resp.Stats.FilteredTotalLiveVectors = uint64(rowCount)

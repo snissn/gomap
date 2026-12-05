@@ -224,6 +224,10 @@ static void finish(XactEvent event, void *unused) {
   col_xact_callback(event);
 }
 
+char *treedb_ipc_vector_query_mode = NULL;
+char *treedb_ipc_vector_quant_index = NULL;
+int treedb_ipc_vector_rerank_candidates = 0;
+
 void _PG_init(void) {
   DefineCustomIntVariable(
       "treedb_ipc.rpc_timeout_ms",
@@ -235,6 +239,35 @@ void _PG_init(void) {
       600000,
       PGC_USERSET,
       GUC_UNIT_MS,
+      NULL, NULL, NULL);
+  DefineCustomStringVariable(
+      "treedb_ipc.vector_query_mode",
+      "Vector ANN query mode (auto, exact, quantized_rerank, quantized_only).",
+      NULL,
+      &treedb_ipc_vector_query_mode,
+      "auto",
+      PGC_USERSET,
+      0,
+      NULL, NULL, NULL);
+  DefineCustomStringVariable(
+      "treedb_ipc.vector_quant_index",
+      "Optional quantized vector index name override (scalar_u8, rabitq_1bit).",
+      NULL,
+      &treedb_ipc_vector_quant_index,
+      "",
+      PGC_USERSET,
+      0,
+      NULL, NULL, NULL);
+  DefineCustomIntVariable(
+      "treedb_ipc.vector_rerank_candidates",
+      "Number of quantized candidates to rerank with exact FP32 (0 = auto).",
+      NULL,
+      &treedb_ipc_vector_rerank_candidates,
+      0,
+      0,
+      65536,
+      PGC_USERSET,
+      0,
       NULL, NULL, NULL);
   RegisterXactCallback(finish, NULL);
   prior_executor_run = ExecutorRun_hook;
@@ -278,6 +311,7 @@ Datum treedb_ipc_validator(PG_FUNCTION_ARGS) {
   bool has_store = false, has_engine = false, has_pk = false,
        has_indexes = false, has_columns = false, has_sort_key = false,
        has_vector_col = false, has_vector_dim = false, has_metric = false,
+       has_vector_quant = false, has_vector_rerank = false,
        has_doc_format = false;
   const char *doc_format_val = NULL;
   TreeEngineKind engine = TREE_ENGINE_KV;
@@ -383,6 +417,26 @@ Datum treedb_ipc_validator(PG_FUNCTION_ARGS) {
                  errmsg("invalid vector metric \"%s\" (expected cosine, l2, or ip)",
                         val)));
       has_metric = true;
+    } else if (strcmp(name, "vector_quant") == 0) {
+      if (has_vector_quant)
+        ereport(ERROR, (errcode(ERRCODE_FDW_INVALID_OPTION_NAME),
+                        errmsg("duplicate TreeDB IPC option: %s", name)));
+      if (strlen(val) >= 64)
+        ereport(ERROR, (errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
+                        errmsg("vector_quant option exceeds maximum length 63")));
+      has_vector_quant = true;
+    } else if (strcmp(name, "vector_rerank_candidates") == 0) {
+      char *endp = NULL;
+      long rc;
+      if (has_vector_rerank)
+        ereport(ERROR, (errcode(ERRCODE_FDW_INVALID_OPTION_NAME),
+                        errmsg("duplicate TreeDB IPC option: %s", name)));
+      rc = strtol(val, &endp, 10);
+      if (!endp || *endp != '\0' || rc < 0 || rc > 65536)
+        ereport(ERROR,
+                (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+                 errmsg("vector_rerank_candidates must be an integer between 0 and 65536")));
+      has_vector_rerank = true;
     } else if (strcmp(name, "document_format") == 0) {
       if (has_doc_format)
         ereport(ERROR, (errcode(ERRCODE_FDW_INVALID_OPTION_NAME),
@@ -401,7 +455,7 @@ Datum treedb_ipc_validator(PG_FUNCTION_ARGS) {
 
     if (engine == TREE_ENGINE_KV) {
       if (has_pk || has_indexes || has_columns || has_sort_key ||
-          has_vector_col || has_vector_dim || has_metric || has_doc_format)
+          has_vector_col || has_vector_dim || has_metric || has_vector_quant || has_vector_rerank || has_doc_format)
         ereport(ERROR,
                 (errcode(ERRCODE_FDW_INVALID_OPTION_NAME),
                  errmsg("collection engine options (pk, indexes, columns, "
@@ -436,6 +490,9 @@ Datum treedb_ipc_validator(PG_FUNCTION_ARGS) {
       if (has_metric && !has_vector_col)
         ereport(ERROR, (errcode(ERRCODE_FDW_OPTION_NAME_NOT_FOUND),
                         errmsg("option metric requires vector_col")));
+      if ((has_vector_quant || has_vector_rerank) && !has_vector_col)
+        ereport(ERROR, (errcode(ERRCODE_FDW_OPTION_NAME_NOT_FOUND),
+                        errmsg("options vector_quant/vector_rerank_candidates require vector_col")));
       if (has_doc_format) {
         if (pg_strcasecmp(doc_format_val, "bson") == 0) {
           if (engine == TREE_ENGINE_ROW)
