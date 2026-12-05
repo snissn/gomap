@@ -252,7 +252,8 @@ func (c *Collection) columnAssetRewrite(ctx context.Context, opts columnAssetRew
 		return stats, err
 	}
 
-	patchedRecords, patched, err := patchColumnAssetRewriteManifestRecordsInPlace(state.records, remap.byOldRef, state.cfg.AssetManager.Namespace)
+	encrypted := columnAssetCipherForRoot(c.db.ColumnAssetRootDir()) != nil
+	patchedRecords, patched, err := patchColumnAssetRewriteManifestRecordsWithMode(state.records, remap.byOldRef, state.cfg.AssetManager.Namespace, true, encrypted)
 	if err != nil {
 		stats.Plan = columnAssetRewritePlanForDetail(stats.Plan, opts.Detailed)
 		return stats, err
@@ -468,6 +469,7 @@ func (c *Collection) copyColumnAssetRewriteRefs(ctx context.Context, cfg ColumnS
 		byOldRef:      make(map[ColumnAssetRef]ColumnAssetRef, len(refs)),
 		segmentFileID: appender.fileID,
 	}
+	encrypted := columnAssetCipherForRoot(c.db.ColumnAssetRootDir()) != nil
 	var rawScratch []byte
 	for _, oldRef := range refs {
 		if err := ctx.Err(); err != nil {
@@ -491,8 +493,13 @@ func (c *Collection) copyColumnAssetRewriteRefs(ctx context.Context, cfg ColumnS
 		if err != nil {
 			return columnAssetRewriteCopyResult{}, err
 		}
-		if !columnAssetRewriteSameLogicalRef(oldRef, newRef) {
+		if !columnAssetRewriteSameLogicalRefWithMode(oldRef, newRef, encrypted) {
 			return columnAssetRewriteCopyResult{}, fmt.Errorf("collections: column asset rewrite copied ref %+v to non-equivalent ref %+v", oldRef, newRef)
+		}
+		if encrypted {
+			if !columnAssetMatchesDecryptedRefLen(int64(len(raw)), oldRef) || int64(len(raw))+columnAssetEncryptedOverhead != newRef.Length {
+				return columnAssetRewriteCopyResult{}, fmt.Errorf("collections: column asset rewrite copied encrypted ref %+v (plain_len=%d) to length-mismatched ref %+v", oldRef, len(raw), newRef)
+			}
 		}
 		out.oldRefs = append(out.oldRefs, oldRef)
 		out.newRefs = append(out.newRefs, newRef)
@@ -557,16 +564,16 @@ func validateColumnAssetRewriteRefKinds(refs []ColumnAssetRef) error {
 }
 
 func patchColumnAssetRewriteManifestRecords(records []columnManifestRecord, byOldRef map[ColumnAssetRef]ColumnAssetRef, expectedNamespace string) ([]columnManifestRecord, int, error) {
-	return patchColumnAssetRewriteManifestRecordsWithMode(records, byOldRef, expectedNamespace, false)
+	return patchColumnAssetRewriteManifestRecordsWithMode(records, byOldRef, expectedNamespace, false, false)
 }
 
 func patchColumnAssetRewriteManifestRecordsInPlace(records []columnManifestRecord, byOldRef map[ColumnAssetRef]ColumnAssetRef, expectedNamespace string) ([]columnManifestRecord, int, error) {
-	return patchColumnAssetRewriteManifestRecordsWithMode(records, byOldRef, expectedNamespace, true)
+	return patchColumnAssetRewriteManifestRecordsWithMode(records, byOldRef, expectedNamespace, true, false)
 }
 
 // patchColumnAssetRewriteManifestRecordsWithMode mutates part values only when
 // the caller owns records, as loadColumnAssetRewriteManifestState does.
-func patchColumnAssetRewriteManifestRecordsWithMode(records []columnManifestRecord, byOldRef map[ColumnAssetRef]ColumnAssetRef, expectedNamespace string, inPlace bool) ([]columnManifestRecord, int, error) {
+func patchColumnAssetRewriteManifestRecordsWithMode(records []columnManifestRecord, byOldRef map[ColumnAssetRef]ColumnAssetRef, expectedNamespace string, inPlace bool, encrypted bool) ([]columnManifestRecord, int, error) {
 	if len(records) == 0 {
 		return nil, 0, nil
 	}
@@ -589,7 +596,7 @@ func patchColumnAssetRewriteManifestRecordsWithMode(records []columnManifestReco
 			}
 			changed := false
 			if newRef, ok := byOldRef[graph.AssetRef]; ok {
-				if !columnAssetRewriteSameLogicalRef(graph.AssetRef, newRef) {
+				if !columnAssetRewriteSameLogicalRefWithMode(graph.AssetRef, newRef, encrypted) {
 					return nil, 0, fmt.Errorf("collections: column asset rewrite cannot remap non-equivalent vector graph ref %+v to %+v", graph.AssetRef, newRef)
 				}
 				if err := validateColumnAssetRefForPlan(newRef); err != nil {
@@ -624,7 +631,7 @@ func patchColumnAssetRewriteManifestRecordsWithMode(records []columnManifestReco
 				if !ok {
 					continue
 				}
-				if !columnAssetRewriteSameLogicalRef(oldRef, newRef) {
+				if !columnAssetRewriteSameLogicalRefWithMode(oldRef, newRef, encrypted) {
 					return nil, 0, fmt.Errorf("collections: column asset rewrite cannot remap non-equivalent vector-index state role=%q id=%q ref %+v to %+v", state.Assets[idx].Role, state.Assets[idx].AssetID, oldRef, newRef)
 				}
 				if err := validateColumnAssetRefForPlan(newRef); err != nil {
@@ -683,7 +690,7 @@ func patchColumnAssetRewriteManifestRecordsWithMode(records []columnManifestReco
 		if !ok {
 			continue
 		}
-		if !columnAssetRewriteSameLogicalRef(oldRef, newRef) {
+		if !columnAssetRewriteSameLogicalRefWithMode(oldRef, newRef, encrypted) {
 			return nil, 0, fmt.Errorf("collections: column asset rewrite cannot remap non-equivalent manifest ref %+v to %+v", oldRef, newRef)
 		}
 		if err := validateColumnAssetRefForPlan(newRef); err != nil {
@@ -1068,6 +1075,17 @@ func columnAssetRewriteSameLogicalRef(left, right ColumnAssetRef) bool {
 		left.PartID == right.PartID &&
 		left.Length == right.Length &&
 		left.Checksum == right.Checksum
+}
+
+func columnAssetRewriteSameLogicalRefWithMode(left, right ColumnAssetRef, encrypted bool) bool {
+	if !encrypted {
+		return columnAssetRewriteSameLogicalRef(left, right)
+	}
+	return left.Kind == right.Kind &&
+		left.Namespace == right.Namespace &&
+		left.Generation == right.Generation &&
+		left.PartID == right.PartID &&
+		(left.Length == right.Length || left.Length+columnAssetEncryptedOverhead == right.Length)
 }
 
 func columnAssetRewritePlanForDetail(plan ColumnAssetReachabilityPlan, detailed bool) ColumnAssetReachabilityPlan {

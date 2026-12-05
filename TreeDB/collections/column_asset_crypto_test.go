@@ -2,6 +2,7 @@ package collections
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -323,5 +324,161 @@ func TestColumnAssetEncryptionTypedCollectionInt64AndDictionaryQuery(t *testing.
 	}
 	if tcaCount == 0 {
 		t.Fatalf("expected at least one .tca segment file under %s", dir)
+	}
+}
+
+func TestColumnAssetEncryptionRewrite(t *testing.T) {
+	requireStandaloneColumnProductionAuthorityTest(t)
+	dir := prepareColumnAssetReachabilityCommandWALDirM15A(t)
+	ring := testTCAKeyRing(t, 4, 0x91)
+
+	d, err := backenddb.Open(backenddb.Options{
+		Dir:               dir,
+		CommandWAL:        true,
+		EncryptionKeyRing: ring,
+	})
+	if err != nil {
+		t.Fatalf("Open(encrypted command WAL): %v", err)
+	}
+	defer func() { _ = d.Close() }()
+
+	cfg := testTypedStorageCompatibilityConfig(ColumnRetainedPayloadFull)
+	mgr := NewCollectionManager(d)
+	if _, err := mgr.CreateCollection(&CollectionMeta{
+		Name: "enc_rewrite_events",
+		Options: CollectionOptions{
+			ColumnSidecars: &ProjectedColumnSidecarsConfig{
+				Columns:           cfg.Columns,
+				AggregateMetadata: cfg.AggregateMetadata,
+			},
+		},
+	}); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	if err := d.Checkpoint(); err != nil {
+		t.Fatalf("Checkpoint: %v", err)
+	}
+	col, err := mgr.OpenCollection("enc_rewrite_events")
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+	if _, err := col.InsertBatch([][]byte{[]byte("e1"), []byte("e2"), []byte("e3")}, [][]byte{
+		[]byte(`{"time_us":1,"tag":"classified-rewrite-like","did":"did-secret-1"}`),
+		[]byte(`{"time_us":2,"tag":"classified-rewrite-post","did":"did-secret-2"}`),
+		[]byte(`{"time_us":3,"tag":"classified-rewrite-like","did":"did-secret-3"}`),
+	}); err != nil {
+		t.Fatalf("InsertBatch: %v", err)
+	}
+	if err := d.Checkpoint(); err != nil {
+		t.Fatalf("Checkpoint: %v", err)
+	}
+
+	beforeRefs := columnManifestAssetRefsForCollectionM12A(t, d, col)
+	if len(beforeRefs) == 0 {
+		t.Fatal("manifest refs empty, test requires live physical assets")
+	}
+
+	effectiveCfg := *cfg
+	effectiveCfg.AssetManager = &ColumnAssetManagerConfig{
+		Kind:              ColumnAssetManagerValueLogShaped,
+		IsolatedNamespace: true,
+		Namespace:         beforeRefs[0].Namespace,
+	}
+	// 1) Direct copyColumnAssetRewriteRefs must succeed on encrypted .tca assets
+	//    even though resealing uses a fresh nonce and changes ciphertext checksum.
+	remap, err := col.copyColumnAssetRewriteRefs(context.Background(), effectiveCfg, beforeRefs)
+	if err != nil {
+		t.Fatalf("copyColumnAssetRewriteRefs(encrypted): %v", err)
+	}
+	func() {
+		defer remap.releaseStableResources()
+		if len(remap.newRefs) != len(beforeRefs) {
+			t.Fatalf("copyColumnAssetRewriteRefs newRefs=%d want %d", len(remap.newRefs), len(beforeRefs))
+		}
+		for _, oldRef := range beforeRefs {
+			newRef, ok := remap.byOldRef[oldRef]
+			if !ok {
+				t.Fatalf("missing remap for %+v", oldRef)
+			}
+			if oldRef.Length != newRef.Length {
+				t.Fatalf("encrypted rewrite changed length old=%d new=%d", oldRef.Length, newRef.Length)
+			}
+			oldPlain, err := readColumnPhysicalAssetFromManager(d.ColumnAssetRootDir(), oldRef)
+			if err != nil {
+				t.Fatalf("read oldRef: %v", err)
+			}
+			newPlain, err := readColumnPhysicalAssetFromManager(d.ColumnAssetRootDir(), newRef)
+			if err != nil {
+				t.Fatalf("read newRef: %v", err)
+			}
+			if !bytes.Equal(oldPlain, newPlain) {
+				t.Fatalf("decrypted payload mismatch after encrypted rewrite copy")
+			}
+		}
+	}()
+
+	// 2) Full end-to-end ColumnAssetRewrite on a mixed encrypted segment.
+	candidate, err := writeColumnPhysicalAssetToManager(d.ColumnAssetRootDir(), effectiveCfg, []byte("dead-encrypted-candidate-payload"), 3, 99)
+	if err != nil {
+		t.Fatalf("writeColumnPhysicalAssetToManager(candidate): %v", err)
+	}
+	if candidate.FileID != beforeRefs[0].FileID {
+		t.Fatalf("candidate file_id=%d live file_id=%d, test requires mixed segment", candidate.FileID, beforeRefs[0].FileID)
+	}
+	stats, err := col.ColumnAssetRewrite(context.Background(), ColumnAssetRewriteOptions{
+		CandidateRefs: []ColumnAssetRef{candidate},
+	})
+	if err != nil {
+		t.Fatalf("ColumnAssetRewrite(encrypted): %v", err)
+	}
+	if stats.RefsRemapped != len(beforeRefs) {
+		t.Fatalf("ColumnAssetRewrite RefsRemapped=%d want %d", stats.RefsRemapped, len(beforeRefs))
+	}
+
+	// Verify queries still read back exact logical values after rewrite.
+	res, err := col.RunColumnPhysicalQuery(ColumnPhysicalQueryRequest{
+		Kind:        ColumnPhysicalQueryGroupCount,
+		GroupColumn: "tag",
+	})
+	if err != nil {
+		t.Fatalf("RunColumnPhysicalQuery after encrypted rewrite: %v", err)
+	}
+	counts := make(map[string]int, len(res.Groups))
+	for _, g := range res.Groups {
+		counts[g.Key] = g.Count
+	}
+	if counts["classified-rewrite-like"] != 2 || counts["classified-rewrite-post"] != 1 {
+		t.Fatalf("GroupCount after rewrite = %v want {classified-rewrite-like:2, classified-rewrite-post:1}", counts)
+	}
+
+	// Verify zero plaintext in all .tca files on disk.
+	var tcaCount int
+	if err := filepath.WalkDir(dir, func(path string, entry fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if entry.IsDir() || filepath.Ext(path) != ".tca" {
+			return nil
+		}
+		tcaCount++
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		for _, needle := range [][]byte{
+			[]byte("classified-rewrite-like"),
+			[]byte("classified-rewrite-post"),
+			[]byte("did-secret-"),
+		} {
+			if bytes.Contains(raw, needle) {
+				t.Fatalf("plaintext %q leaked in .tca file %s", needle, path)
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("WalkDir(%s): %v", dir, err)
+	}
+	if tcaCount == 0 {
+		t.Fatalf("expected at least one .tca file under %s", dir)
 	}
 }

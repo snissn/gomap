@@ -651,6 +651,10 @@ func readCommandWALReplayFrames(segments []logSegment, appliedLSN uint64, maxSeg
 }
 
 func commandWALLaneActiveHasTerminalTail(segments []logSegment, lane int, maxSegmentBytes int64) (bool, error) {
+	return commandWALLaneActiveHasTerminalTailWithCipher(segments, lane, maxSegmentBytes, nil)
+}
+
+func commandWALLaneActiveHasTerminalTailWithCipher(segments []logSegment, lane int, maxSegmentBytes int64, fc *crypto.FrameCipher) (bool, error) {
 	activeByLane := commandWALActiveSeqByLane(segments)
 	activeSeq := activeByLane[lane]
 	if activeSeq == 0 {
@@ -660,7 +664,12 @@ func commandWALLaneActiveHasTerminalTail(segments []logSegment, lane int, maxSeg
 		if seg.valueLog || seg.lane != lane || seg.seq != activeSeq || !isCommandWALLaneSegment(seg) {
 			continue
 		}
-		reader, err := commitlog.NewReaderWithOptions(seg.path, commitlog.Options{MaxSegmentSize: maxSegmentBytes})
+		reader, err := commitlog.NewReaderWithOptions(seg.path, commitlog.Options{
+			MaxSegmentSize: maxSegmentBytes,
+			Cipher:         fc,
+			LaneID:         uint32(seg.lane),
+			SegmentID:      uint32(seg.seq),
+		})
 		if err != nil {
 			return false, err
 		}
@@ -1121,6 +1130,7 @@ func newReplayInlineAppenderWithNextRID(db *DB, segments []logSegment, nextRID u
 	}
 	layout := resolveStorageLayout(db.dir)
 	writer := newRewriteWriter(layout.valueVLogDir, 0, maxLane0Seq, maxSegmentBytes, db.valueLogIdentityPins)
+	writer.cipher = db.frameCipher
 	leafStartSeq := maxRewriteLaneSeq(segments, rewriteLeafLogLaneID)
 	writer.ConfigureLeafLog(layout.leafVLogDir, rewriteLeafLogLaneID, leafStartSeq)
 	writer.setLeafPageLogSeqAllocator(newLeafLogSeqAllocator(leafStartSeq))

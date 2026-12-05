@@ -197,3 +197,199 @@ func TestEncryption_PITRExport(t *testing.T) {
 		t.Fatalf("expected exported PITR manifest to contain at least one wal entry")
 	}
 }
+
+func TestEncryption_CommandWALAppendValueLogValues(t *testing.T) {
+	dir := t.TempDir()
+	ring := newTestEncryptionKeyRing(t, 1, 0x63)
+
+	opts := Options{
+		Dir:               dir,
+		CommandWAL:        true,
+		EncryptionKeyRing: ring,
+		ValueLog: ValueLogOptions{
+			Compression: ValueLogCompressionOff,
+		},
+	}
+	d, err := Open(opts)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+
+	const needle = "command-wal-vlog-secret-payload-99887766"
+	want := bytes.Repeat([]byte(needle+"-"), 16)
+	ptrs, err := d.AppendValueLogValues([][]byte{want})
+	if err != nil {
+		_ = d.Close()
+		t.Fatalf("AppendValueLogValues: %v", err)
+	}
+	if len(ptrs) != 1 || ptrs[0].FileID == 0 {
+		_ = d.Close()
+		t.Fatalf("AppendValueLogValues ptrs=%+v want 1 non-zero ptr", ptrs)
+	}
+
+	b := d.NewBatch()
+	ptrBatch, ok := b.(interface {
+		SetPointer(key []byte, ptr page.ValuePtr) error
+	})
+	if !ok {
+		_ = b.Close()
+		_ = d.Close()
+		t.Fatalf("batch does not implement SetPointer")
+	}
+	key := []byte("cmd-vlog-enc-key")
+	if err := ptrBatch.SetPointer(key, ptrs[0]); err != nil {
+		_ = b.Close()
+		_ = d.Close()
+		t.Fatalf("SetPointer: %v", err)
+	}
+	if err := b.WriteSync(); err != nil {
+		_ = b.Close()
+		_ = d.Close()
+		t.Fatalf("WriteSync: %v", err)
+	}
+	_ = b.Close()
+
+	if err := d.Checkpoint(); err != nil {
+		_ = d.Close()
+		t.Fatalf("Checkpoint: %v", err)
+	}
+	got, err := d.Get(key)
+	if err != nil {
+		_ = d.Close()
+		t.Fatalf("Get before reopen: %v", err)
+	}
+	if !bytes.Equal(got, want) {
+		_ = d.Close()
+		t.Fatalf("Get before reopen mismatch: got len=%d want len=%d", len(got), len(want))
+	}
+	if err := d.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	// Verify value_vlog segments exist and contain zero plaintext.
+	entries, err := os.ReadDir(ValueLogDirPath(dir))
+	if err != nil {
+		t.Fatalf("ReadDir(value_vlog): %v", err)
+	}
+	var checked int
+	for _, entry := range entries {
+		if entry.IsDir() {
+			continue
+		}
+		raw, err := os.ReadFile(filepath.Join(ValueLogDirPath(dir), entry.Name()))
+		if err != nil {
+			t.Fatalf("ReadFile(%s): %v", entry.Name(), err)
+		}
+		if len(raw) == 0 {
+			continue
+		}
+		checked++
+		if bytes.Contains(raw, []byte(needle)) {
+			t.Fatalf("plaintext %q leaked in value_vlog segment %s", needle, entry.Name())
+		}
+	}
+	if checked == 0 {
+		t.Fatalf("expected at least one non-empty value_vlog segment")
+	}
+
+	// Reopen with matching key ring and verify clean readback.
+	reopened, err := Open(opts)
+	if err != nil {
+		t.Fatalf("Open(reopen): %v", err)
+	}
+	got, err = reopened.Get(key)
+	if err != nil {
+		_ = reopened.Close()
+		t.Fatalf("Get after reopen: %v", err)
+	}
+	if !bytes.Equal(got, want) {
+		_ = reopened.Close()
+		t.Fatalf("Get after reopen mismatch: got len=%d want len=%d", len(got), len(want))
+	}
+	if err := reopened.Close(); err != nil {
+		t.Fatalf("Close(reopen): %v", err)
+	}
+}
+
+func TestEncryption_CommandWALReopenUncheckpointedV2(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		journalLanes int
+	}{
+		{name: "lane0", journalLanes: 1},
+		{name: "pooled", journalLanes: 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			ring := newTestEncryptionKeyRing(t, 1, 0x71)
+			opts := Options{
+				Dir:               dir,
+				CommandWAL:        true,
+				JournalLanes:      tc.journalLanes,
+				EncryptionKeyRing: ring,
+			}
+			d, err := Open(opts)
+			if err != nil {
+				t.Fatalf("Open(initial): %v", err)
+			}
+
+			const n = 12
+			want := make(map[string][]byte, n)
+			for i := 0; i < n; i++ {
+				k := fmt.Sprintf("reopen-cmdwal-key-%02d", i)
+				v := bytes.Repeat([]byte(fmt.Sprintf("reopen-cmdwal-secret-%02d-", i)), 4)
+				want[k] = v
+				if err := d.SetSync([]byte(k), v); err != nil {
+					_ = d.Close()
+					t.Fatalf("SetSync(%d): %v", i, err)
+				}
+			}
+			// Close without Checkpoint so the active encrypted V2 WAL segment
+			// remains on disk and is probed on reopen.
+			if err := d.Close(); err != nil {
+				t.Fatalf("Close(initial): %v", err)
+			}
+
+			walEntries, err := os.ReadDir(WALDirPath(dir))
+			if err != nil {
+				t.Fatalf("ReadDir(wal): %v", err)
+			}
+			var walNonEmpty int
+			for _, entry := range walEntries {
+				if entry.IsDir() {
+					continue
+				}
+				raw, err := os.ReadFile(filepath.Join(WALDirPath(dir), entry.Name()))
+				if err != nil {
+					t.Fatalf("ReadFile(wal/%s): %v", entry.Name(), err)
+				}
+				if len(raw) == 0 {
+					continue
+				}
+				walNonEmpty++
+				if bytes.Contains(raw, []byte("reopen-cmdwal-secret-")) {
+					t.Fatalf("plaintext leaked in WAL segment %s", entry.Name())
+				}
+			}
+			if walNonEmpty == 0 {
+				t.Fatalf("expected non-empty encrypted WAL segment before reopen")
+			}
+
+			reopened, err := Open(opts)
+			if err != nil {
+				t.Fatalf("Open(reopen encrypted command WAL): %v", err)
+			}
+			defer func() { _ = reopened.Close() }()
+
+			for k, wantVal := range want {
+				got, err := reopened.Get([]byte(k))
+				if err != nil {
+					t.Fatalf("reopened.Get(%q): %v", k, err)
+				}
+				if !bytes.Equal(got, wantVal) {
+					t.Fatalf("reopened.Get(%q) mismatch: got len=%d want len=%d", k, len(got), len(wantVal))
+				}
+			}
+		})
+	}
+}

@@ -3284,7 +3284,7 @@ func openWithLock(opts Options, lock *lockfile.Lock, nativeSemanticOwner bool) (
 		if commandSegmentSeq == ^uint64(0) {
 			return nil, fmt.Errorf("%w: dir=%s lane=0 active_seq=%d", ErrCommandWALSegmentSeqExhausted, WALDirPath(opts.Dir), commandSegmentSeq)
 		}
-		hasTerminalTail, err := commandWALLaneActiveHasTerminalTail(journalSegments, 0, opts.WALMaxSegmentBytes)
+		hasTerminalTail, err := commandWALLaneActiveHasTerminalTailWithCipher(journalSegments, 0, opts.WALMaxSegmentBytes, db.frameCipher)
 		if err != nil {
 			return nil, err
 		}
@@ -3332,7 +3332,7 @@ func openWithLock(opts Options, lock *lockfile.Lock, nativeSemanticOwner bool) (
 				if seq == ^uint64(0) {
 					return nil, fmt.Errorf("%w: dir=%s lane=%d active_seq=%d", ErrCommandWALSegmentSeqExhausted, WALDirPath(opts.Dir), lane, seq)
 				}
-				laneTerminalTail, err := commandWALLaneActiveHasTerminalTail(journalSegments, lane, opts.WALMaxSegmentBytes)
+				laneTerminalTail, err := commandWALLaneActiveHasTerminalTailWithCipher(journalSegments, lane, opts.WALMaxSegmentBytes, db.frameCipher)
 				if err != nil {
 					return nil, err
 				}
