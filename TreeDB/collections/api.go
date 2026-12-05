@@ -6541,11 +6541,11 @@ func (c *Collection) shouldBufferDeletes(meta CollectionMeta, commandWALIntent *
 	if c == nil || c.db == nil || c.writeDomain == nil || commandWALIntent != nil {
 		return false
 	}
-	if columnStoreWriteEnabled(meta) || meta.Options.BufferedIndexedOverlayRoots || len(meta.TextIndexes) != 0 || len(meta.VectorIndexes) != 0 || collectionMetaHasSecondaryUniqueIndex(meta) {
+	if columnStoreWriteEnabled(meta) || len(meta.TextIndexes) != 0 || len(meta.VectorIndexes) != 0 || collectionMetaHasSecondaryUniqueIndex(meta) {
 		return false
 	}
 	if c.db.CommandWALEnabled() {
-		if c.db.DurabilityMode() != backenddb.DurabilityWALOnRelaxed {
+		if c.db.DurabilityMode() != backenddb.DurabilityWALOnRelaxed || meta.Options.BufferedIndexedOverlayRoots {
 			return false
 		}
 		return len(meta.Indexes) == 0 || meta.Options.BufferedIndexedWrites
