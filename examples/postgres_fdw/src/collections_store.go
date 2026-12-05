@@ -10,9 +10,9 @@ import (
 	"errors"
 	"fmt"
 	"math"
-	"runtime"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -141,11 +141,11 @@ type collEntry struct {
 	vectorMetric    collections.VectorMetric
 	version         *atomic.Uint64
 
-	vecSearcherMu       sync.Mutex
-	vecSearcherPool     []*collections.VectorIndexSearcher
-	vecSearcherVer      uint64
-	vecSearcherReady    bool
-	vecSearcherReadyVer uint64
+	vecSearcherMu         sync.Mutex
+	vecSearcherPool       []*collections.VectorIndexSearcher
+	vecSearcherVer        uint64
+	vecSearcherReady      bool
+	vecSearcherReadyVer   uint64
 	vecFilterCacheVer     uint64
 	vecOrdinalFilterCache map[string]*collections.VectorIndexOrdinalFilter
 }

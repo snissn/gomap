@@ -1096,7 +1096,6 @@ func (c *Collection) CaptureStateToken() (CollectionStateToken, error) {
 	return CollectionStateToken{token: tok, onlineDeltaDigest: digest}, nil
 }
 
-
 // VectorIndexOrdinalFilter is an immutable, pre-compiled ordinal allow-set
 // bound to a specific prepared hnsw_search_pack row count. Callers may cache
 // and reuse it across concurrent VectorIndexSearcher.SearchFiltered calls
