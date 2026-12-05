@@ -322,6 +322,10 @@ temporary directory, and promotes it only after verification and replay succeed:
   missing `index.db`, duplicate or unsafe relative paths, `kind: "wal"` entries
   outside `wal/`, non-WAL entries inside `wal/`, or any unmanifested file or
   subdirectory in `archiveDir/wal/` fail closed with `ErrPITRInvalidArchive`.
+- Before selecting a restore target, restore checks that `MaxLSN` equals the
+  greater of the manifest's `BaseLSN` and the highest verified WAL frame LSN.
+  With no WAL frames, `MaxLSN` must equal `BaseLSN`. A mismatch returns
+  `ErrPITRInvalidArchive`, including for an explicitly requested prefix.
 - Every manifest entry is verified for exact byte length and constant-time
   SHA-256 digest before restore proceeds (`ErrPITRChecksumMismatch` on mismatch).
 - Command WAL validation scans only manifest-verified `kind: "wal"` segments
