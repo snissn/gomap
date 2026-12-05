@@ -114,7 +114,12 @@ func TestTypedGraphBaseControlBoundsAndIdentity(t *testing.T) {
 		}
 	}
 	large := meta
-	large.Name = strings.Repeat("x", typedGraphBaseControlMaxBytes)
+	var sb strings.Builder
+	for i := 0; sb.Len() < typedGraphBaseControlMaxBytes*2; i++ {
+		sum := sha256.Sum256([]byte(fmt.Sprintf("oversized-control-chunk-%d", i)))
+		fmt.Fprintf(&sb, "%x", sum)
+	}
+	large.Name = sb.String()
 	if _, err := encodeTypedGraphBaseControl(large); err == nil {
 		t.Fatal("accepted oversized metadata")
 	}
