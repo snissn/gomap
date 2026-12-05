@@ -1252,6 +1252,7 @@ func (cp *CompiledPlan) execPrimaryKeyRange(ctx context.Context, stats *Executio
 				if err != nil {
 					return nil, err
 				}
+				tbl.exactIntSumString = cp.opts.ExactIntSumString
 				return cp.finalizeGroupedTuples(ctx, tbl.Finalize(), stats)
 			}
 			return nil, nil
@@ -1324,6 +1325,7 @@ func (cp *CompiledPlan) execPrimaryKeyRange(ctx context.Context, stats *Executio
 		if err != nil {
 			return nil, err
 		}
+		tbl.exactIntSumString = cp.opts.ExactIntSumString
 		if cap(scratch.GroupKeys) < len(cp.groupKeys) {
 			scratch.GroupKeys = make([]Value, len(cp.groupKeys))
 		} else {
@@ -1546,6 +1548,7 @@ func (cp *CompiledPlan) execIndexedRowScan(ctx context.Context, stats *Execution
 		if err != nil {
 			return nil, err
 		}
+		tbl.exactIntSumString = cp.opts.ExactIntSumString
 		if cap(scratch.GroupKeys) < len(cp.groupKeys) {
 			scratch.GroupKeys = make([]Value, len(cp.groupKeys))
 		} else {
@@ -1967,6 +1970,7 @@ func (cp *CompiledPlan) execParallelGroupBy(
 			scratch.Release()
 			return err
 		}
+		tbl.exactIntSumString = cp.opts.ExactIntSumString
 
 		var mat *collections.StoredDocumentJSONMaterializer
 		if docFmt == collections.DocumentFormatTemplateV1 {
@@ -2094,6 +2098,7 @@ func (cp *CompiledPlan) execParallelGroupBy(
 		if err != nil {
 			return nil, err
 		}
+		emptyTbl.exactIntSumString = cp.opts.ExactIntSumString
 		return cp.finalizeGroupedTuples(ctx, emptyTbl.Finalize(), stats)
 	}
 
@@ -2168,6 +2173,7 @@ func (cp *CompiledPlan) finishStagedPipeline(ctx context.Context, staged []stage
 		if err != nil {
 			return nil, err
 		}
+		tbl.exactIntSumString = cp.opts.ExactIntSumString
 		for i := range staged {
 			if i&1023 == 0 {
 				if err := ctx.Err(); err != nil {

@@ -24,12 +24,13 @@ var (
 
 // QueryOptions configures query semantics, resource limits, parallelism, and bound parameters.
 type QueryOptions struct {
-	NullSemantics  NullSemantics
-	MaxMemoryBytes int64 // <= 0 defaults to DefaultMaxMemoryBytes (64 MiB)
-	MaxScanDocs    int64 // <= 0 means unlimited
-	MaxResultBytes int64 // <= 0 means unlimited
-	Workers        int   // <= 0 defaults to runtime.GOMAXPROCS(0)
-	Params         []Value
+	NullSemantics     NullSemantics
+	MaxMemoryBytes    int64 // <= 0 defaults to DefaultMaxMemoryBytes (64 MiB)
+	MaxScanDocs       int64 // <= 0 means unlimited
+	MaxResultBytes    int64 // <= 0 means unlimited
+	Workers           int   // <= 0 defaults to runtime.GOMAXPROCS(0)
+	Params            []Value
+	ExactIntSumString bool // opt-in: emit exact decimal string instead of lossy float64 when integer SUM overflows int64/uint64
 }
 
 func (o QueryOptions) effectiveMaxMemoryBytes() int64 {

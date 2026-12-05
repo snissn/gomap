@@ -1704,8 +1704,15 @@ void col_add_upper_paths(PlannerInfo *root, UpperRelationKind stage,
       Oid etype = exprType((Node *)ex);
       bool tok = false;
       uint8_t wtype = oid_to_agg_wire_type(etype, &tok);
-      if (!tok)
-        return;
+      if (!tok) {
+        if (IsA(ex, Aggref) && ((Aggref *)ex)->aggfnoid == F_SUM_INT8 &&
+            etype == NUMERICOID) {
+          wtype = COL_TYPE_NUMERIC_TEXT;
+          tok = true;
+        } else {
+          return;
+        }
+      }
 
       if (IsA(ex, Aggref)) {
         Aggref *agg = (Aggref *)ex;
@@ -1729,6 +1736,7 @@ void col_add_upper_paths(PlannerInfo *root, UpperRelationKind stage,
           aop = COLL_AGG_COUNT;
           break;
         case F_SUM_INT4:
+        case F_SUM_INT8:
           aop = COLL_AGG_SUM;
           break;
         case F_MIN_INT8:

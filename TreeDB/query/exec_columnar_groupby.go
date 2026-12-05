@@ -909,6 +909,7 @@ func (cp *CompiledPlan) execColumnarPairHashCountDistinct(
 	if err != nil {
 		return nil, true, err
 	}
+	finalTbl.exactIntSumString = cp.opts.ExactIntSumString
 	numAggs := len(cp.groupAggs)
 	for k, dc := range distinctTotal {
 		scratch.GroupKeys[0] = Int64Value(k)

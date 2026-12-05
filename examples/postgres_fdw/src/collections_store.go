@@ -2084,6 +2084,8 @@ func queryValueToCell(typ byte, v query.Value, useRowAPI bool) (collCell, error)
 		switch v.Kind {
 		case query.KindInt64:
 			return collCell{str: strconv.FormatInt(v.I64, 10)}, nil
+		case query.KindUint64:
+			return collCell{str: strconv.FormatUint(v.U64, 10)}, nil
 		case query.KindFloat64:
 			return collCell{str: strconv.FormatFloat(v.F64, 'g', -1, 64)}, nil
 		case query.KindString:
@@ -3569,12 +3571,20 @@ func (cs *collSession) handleQueryOpen(p []byte, out []byte) ([]byte, error) {
 		plan.PostProject = postProj
 	}
 
+	exactIntSum := false
+	for _, ot := range outTypes {
+		if ot == colTypeNumericText {
+			exactIntSum = true
+			break
+		}
+	}
 	qOpts := query.QueryOptions{
 		NullSemantics:  query.NullSemanticsSQL,
 		MaxMemoryBytes: collMaxQueryMemoryBytes,
 		MaxResultBytes: collMaxQueryResultBytes,
 		// Parallel workers enabled (<=0 defaults to runtime.GOMAXPROCS(0); #6223 fixed).
-		Workers: 0,
+		Workers:           0,
+		ExactIntSumString: exactIntSum,
 	}
 	cp, err := query.Compile(entry.col, cs.owner.colMgr, plan, qOpts)
 	if err != nil {
