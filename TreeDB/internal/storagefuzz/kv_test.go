@@ -2,18 +2,23 @@ package storagefuzz_test
 
 import (
 	"bytes"
+	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	treedb "github.com/snissn/gomap/TreeDB"
 	"github.com/snissn/gomap/TreeDB/caching"
+	"github.com/snissn/gomap/TreeDB/internal/commitlog"
 	"github.com/snissn/gomap/TreeDB/internal/storagefuzz"
+	"github.com/snissn/gomap/TreeDB/internal/valuelog"
 )
 
 type kvConfig struct {
@@ -31,6 +36,9 @@ type kvConfig struct {
 	flushThreshold     int64
 	memtableShards     int
 	maxQueuedMemtables int
+	dictTrain          treedb.TrainConfig
+	disableAutotune    bool
+	dictAdaptiveRatio  float64
 }
 
 func (c kvConfig) isCOW() bool {
@@ -77,6 +85,15 @@ func (c kvConfig) buildOptions(dir string) treedb.Options {
 	}
 	opts.ValueLog.ForcePointers = c.forcePointers
 	opts.ValueLog.AllowOuterLeafZSTD = c.allowOuterLeafZSTD
+	if c.dictTrain.TrainBytes != 0 {
+		opts.ValueLog.DictTrain = c.dictTrain
+	}
+	if c.disableAutotune {
+		opts.ValueLog.CompressionAutotune = treedb.AutotuneOptions{Mode: valuelog.AutotuneOff}
+	}
+	if c.dictAdaptiveRatio != 0 {
+		opts.ValueLog.DictAdaptiveRatio = c.dictAdaptiveRatio
+	}
 
 	if c.indexOuterLeaves {
 		opts.IndexOuterLeavesInValueLog = true
@@ -244,12 +261,42 @@ func dumpDBMap(t testing.TB, db *treedb.DB) map[string][]byte {
 		}
 	}()
 	out := make(map[string][]byte)
+	var prevKey []byte
+	hasPrev := false
 	for it.Valid() {
-		k := string(it.Key())
+		rawKey := it.Key()
+		if hasPrev && bytes.Compare(prevKey, rawKey) >= 0 {
+			t.Fatalf("db.Iterator duplicate or out-of-order key: prev=%q cur=%q", prevKey, rawKey)
+		}
+		prevKey = append(prevKey[:0], rawKey...)
+		hasPrev = true
+		k := string(rawKey)
+		if _, dup := out[k]; dup {
+			t.Fatalf("db.Iterator yielded duplicate key %q", k)
+		}
 		v := it.Value()
-		cp := make([]byte, len(v))
-		copy(cp, v)
-		out[k] = cp
+		if len(v) == 0 {
+			// contracts.md §2.1 requires Get on a present zero-length key to
+			// return a non-nil empty slice, while Iterator.Value() may return
+			// a nil zero-length view. Cross-check Get/Has before normalizing
+			// the present empty value to []byte{} for the reference map.
+			gotVal, gerr := db.Get(rawKey)
+			if gerr != nil {
+				t.Fatalf("db.Get(%q) during dumpDBMap: %v", rawKey, gerr)
+			}
+			if gotVal == nil || len(gotVal) != 0 {
+				t.Fatalf("db.Get(%q) for present empty key returned %#v, want non-nil []byte{}", rawKey, gotVal)
+			}
+			has, herr := db.Has(rawKey)
+			if herr != nil || !has {
+				t.Fatalf("db.Has(%q) for present empty key returned (%v, %v), want (true, nil)", rawKey, has, herr)
+			}
+			out[k] = []byte{}
+		} else {
+			cp := make([]byte, len(v))
+			copy(cp, v)
+			out[k] = cp
+		}
 		it.Next()
 	}
 	if err := it.Error(); err != nil {
@@ -341,6 +388,13 @@ func runProgram(t testing.TB, dir string, cfg kvConfig, prog storagefuzz.Program
 			if len(op.BatchOps) == 0 {
 				continue
 			}
+			hasDeleteRange := false
+			for _, sub := range op.BatchOps {
+				if sub.Kind == storagefuzz.BatchDeleteRange {
+					hasDeleteRange = true
+					break
+				}
+			}
 			b := db.NewBatch()
 			skipBatch := false
 			for j, sub := range op.BatchOps {
@@ -355,11 +409,11 @@ func runProgram(t testing.TB, dir string, cfg kvConfig, prog storagefuzz.Program
 					err = b.DeleteRange(start, end)
 				}
 				if err != nil {
-					if cfg.isCOW() && errors.Is(err, caching.ErrCOWUnsupported) {
+					if sub.Kind == storagefuzz.BatchDeleteRange && cfg.isCOW() && errors.Is(err, caching.ErrCOWUnsupported) {
 						skipBatch = true
 						break
 					}
-					if errors.Is(err, treedb.ErrBatchDeleteRangeTooLarge) {
+					if sub.Kind == storagefuzz.BatchDeleteRange && errors.Is(err, treedb.ErrBatchDeleteRangeTooLarge) {
 						skipBatch = true
 						break
 					}
@@ -379,10 +433,10 @@ func runProgram(t testing.TB, dir string, cfg kvConfig, prog storagefuzz.Program
 			}
 			_ = b.Close()
 			if wErr != nil {
-				if cfg.isCOW() && errors.Is(wErr, caching.ErrCOWUnsupported) {
+				if hasDeleteRange && cfg.isCOW() && errors.Is(wErr, caching.ErrCOWUnsupported) {
 					continue
 				}
-				if errors.Is(wErr, treedb.ErrBatchDeleteRangeTooLarge) {
+				if hasDeleteRange && errors.Is(wErr, treedb.ErrBatchDeleteRangeTooLarge) {
 					continue
 				}
 				t.Fatalf("%s step %d Batch.Write(sync=%v): %v", cfg.name, step, op.Sync, wErr)
@@ -733,11 +787,11 @@ func TestStorageKVSmoke(t *testing.T) {
 					t.Fatalf("%s write failed: %v", cfg.name, err)
 				}
 
-				// Inspect wal/ before Checkpoint cleans up segments: verify >1 lane has non-zero bytes.
-				activeLanes := countNonEmptyCommandWALLanes(t, filepath.Join(dir, "wal"))
+				// Inspect wal/ before Checkpoint cleans up segments: verify >1 lane has decoded command frames.
+				activeLanes, framesByLane := countCommandWALFrameLanes(t, filepath.Join(dir, "wal"))
 				if activeLanes < 2 {
 					_ = db.Close()
-					t.Fatalf("%s expected >1 non-empty command WAL lanes for 36 KiB fan-out payloads, got %d", cfg.name, activeLanes)
+					t.Fatalf("%s expected >1 command WAL lanes with decoded command frames for 36 KiB fan-out payloads, got %d (%v)", cfg.name, activeLanes, framesByLane)
 				}
 
 				if err := db.Checkpoint(); err != nil {
@@ -790,6 +844,243 @@ func TestStorageKVSmoke(t *testing.T) {
 			if n := countNonEmptyLogFiles(t, filepath.Join(dir, "leaf_vlog")); n == 0 {
 				t.Fatalf("expected non-empty leaf_vlog/*.log segment file(s), found 0")
 			}
+			summary := inspectValueLogFrames(t, filepath.Join(dir, "value_vlog"))
+			if summary.blockFrames[valuelog.BlockCodecZSTD] == 0 {
+				t.Fatalf("expected at least 1 ZSTD block-compressed value_vlog frame, got %+v", summary)
+			}
+		})
+
+		t.Run("ValueLogCompressionCodecs", func(t *testing.T) {
+			makeCompressiblePayload := func(i, size int) []byte {
+				base := []byte(fmt.Sprintf(`{"codec_witness":"treedb_storagefuzz","group":"alpha","payload":"compressible_repeated_segment_"}`))
+				out := make([]byte, size)
+				for off := 0; off < len(out); off += len(base) {
+					copy(out[off:], base)
+				}
+				binary.LittleEndian.PutUint32(out[len(out)-4:], uint32(i))
+				return out
+			}
+
+			verifyReopen := func(t *testing.T, dir string, cfg kvConfig, want map[string][]byte) {
+				t.Helper()
+				reopened := openAndVerifyProfile(t, dir, cfg)
+				defer func() {
+					if err := reopened.Close(); err != nil {
+						t.Errorf("%s reopened Close: %v", cfg.name, err)
+					}
+				}()
+				got := dumpDBMap(t, reopened)
+				if len(got) != len(want) {
+					t.Fatalf("%s reopen key count=%d want=%d", cfg.name, len(got), len(want))
+				}
+				for k, wv := range want {
+					gv, ok := got[k]
+					if !ok || !bytes.Equal(gv, wv) {
+						t.Fatalf("%s reopen mismatch for key %q (ok=%v gotLen=%d wantLen=%d)", cfg.name, k, ok, len(gv), len(wv))
+					}
+				}
+			}
+
+			blockAndBasicCases := []struct {
+				name      string
+				cfg       kvConfig
+				wantCodec valuelog.BlockCodec
+				wantOff   bool
+				wantAuto  bool
+			}{
+				{
+					name: "Off",
+					cfg: kvConfig{
+						name:             "codec/off",
+						profile:          treedb.ProfileCommandWALRelaxed,
+						compression:      treedb.ValueLogCompressionOff,
+						pointerThreshold: 64,
+						forcePointers:    true,
+						flushThreshold:   32 << 10,
+					},
+					wantOff: true,
+				},
+				{
+					name: "Block_Snappy",
+					cfg: kvConfig{
+						name:             "codec/block/snappy",
+						profile:          treedb.ProfileNoWALFast,
+						compression:      treedb.ValueLogCompressionBlock,
+						blockCodec:       treedb.ValueLogBlockSnappy,
+						pointerThreshold: 64,
+						flushThreshold:   32 << 10,
+					},
+					wantCodec: valuelog.BlockCodecSnappy,
+				},
+				{
+					name: "Block_LZ4",
+					cfg: kvConfig{
+						name:             "codec/block/lz4",
+						profile:          treedb.ProfileCommandWALRelaxed,
+						compression:      treedb.ValueLogCompressionBlock,
+						blockCodec:       treedb.ValueLogBlockLZ4,
+						pointerThreshold: 64,
+						flushThreshold:   32 << 10,
+					},
+					wantCodec: valuelog.BlockCodecLZ4,
+				},
+				{
+					name: "Block_ZSTD",
+					cfg: kvConfig{
+						name:             "codec/block/zstd",
+						profile:          treedb.ProfileCommandWALDurable,
+						compression:      treedb.ValueLogCompressionBlock,
+						blockCodec:       treedb.ValueLogBlockZSTD,
+						pointerThreshold: 64,
+						flushThreshold:   32 << 10,
+					},
+					wantCodec: valuelog.BlockCodecZSTD,
+				},
+				{
+					name: "Auto",
+					cfg: kvConfig{
+						name:             "codec/auto",
+						profile:          treedb.ProfileCommandWALDurable,
+						compression:      treedb.ValueLogCompressionAuto,
+						pointerThreshold: 64,
+						flushThreshold:   32 << 10,
+					},
+					wantAuto: true,
+				},
+			}
+
+			for _, tc := range blockAndBasicCases {
+				tc := tc
+				t.Run(tc.name, func(t *testing.T) {
+					dir := t.TempDir()
+					db := openAndVerifyProfile(t, dir, tc.cfg)
+					want := make(map[string][]byte, 48)
+					for i := 0; i < 48; i++ {
+						k := fmt.Sprintf("codec-%s-%04d", tc.name, i)
+						v := makeCompressiblePayload(i, 2048)
+						if err := db.Set([]byte(k), v); err != nil {
+							_ = db.Close()
+							t.Fatalf("Set(%s): %v", k, err)
+						}
+						want[k] = v
+					}
+					if err := db.Checkpoint(); err != nil {
+						_ = db.Close()
+						t.Fatalf("Checkpoint: %v", err)
+					}
+					if err := db.Close(); err != nil {
+						t.Fatalf("Close: %v", err)
+					}
+
+					summary := inspectValueLogFrames(t, filepath.Join(dir, "value_vlog"))
+					if summary.totalRecords == 0 {
+						t.Fatalf("%s: expected value_vlog records on disk, got 0", tc.name)
+					}
+					switch {
+					case tc.wantOff:
+						if summary.dictFrames > 0 || len(summary.blockFrames) > 0 {
+							t.Fatalf("%s: expected uncompressed records/frames only, got %+v", tc.name, summary)
+						}
+						if summary.rawRecords+summary.uncompressedFrames == 0 {
+							t.Fatalf("%s: expected uncompressed records/frames, got %+v", tc.name, summary)
+						}
+					case tc.wantAuto:
+						if summary.totalRecords == 0 {
+							t.Fatalf("%s: expected value_vlog writes under Auto, got %+v", tc.name, summary)
+						}
+					default:
+						if summary.blockFrames[tc.wantCodec] == 0 {
+							t.Fatalf("%s: expected at least 1 block frame with codec=%d, got %+v", tc.name, tc.wantCodec, summary)
+						}
+					}
+
+					verifyReopen(t, dir, tc.cfg, want)
+				})
+			}
+
+			t.Run("Dict", func(t *testing.T) {
+				dir := t.TempDir()
+				cfg := kvConfig{
+					name:             "codec/dict",
+					profile:          treedb.ProfileNoWALFast,
+					memtableMode:     "append_only",
+					compression:      treedb.ValueLogCompressionDict,
+					pointerThreshold: 64,
+					forcePointers:    true,
+					flushThreshold:   64 << 10,
+					dictTrain: treedb.TrainConfig{
+						TrainBytes:     64 << 10,
+						DictBytes:      8 << 10,
+						MinRecords:     8,
+						MaxRecordBytes: 16 << 10,
+						SampleStride:   1,
+						DedupWindow:    16,
+					},
+					disableAutotune:   true,
+					dictAdaptiveRatio: -1,
+				}
+				db := openAndVerifyProfile(t, dir, cfg)
+				want := make(map[string][]byte, 128)
+
+				// Phase 1: write compressible samples and checkpoint to trigger dict training.
+				for i := 0; i < 64; i++ {
+					k := fmt.Sprintf("dict-train-%04d", i)
+					v := makeCompressiblePayload(i, 4096)
+					if err := db.Set([]byte(k), v); err != nil {
+						_ = db.Close()
+						t.Fatalf("Set(%s): %v", k, err)
+					}
+					want[k] = v
+				}
+				if err := db.Checkpoint(); err != nil {
+					_ = db.Close()
+					t.Fatalf("Checkpoint(train): %v", err)
+				}
+
+				deadline := time.Now().Add(10 * time.Second)
+				publishedDictID := uint64(0)
+				for time.Now().Before(deadline) {
+					stats := db.Stats()
+					if stats != nil {
+						if rawID := stats["treedb.cache.vlog_dict.last_applied_dict_id"]; rawID != "" && rawID != "0" {
+							if parsed, err := strconv.ParseUint(rawID, 10, 64); err == nil && parsed > 0 {
+								publishedDictID = parsed
+								break
+							}
+						}
+					}
+					time.Sleep(25 * time.Millisecond)
+				}
+				if publishedDictID == 0 {
+					stats := db.Stats()
+					_ = db.Close()
+					t.Fatalf("Dict mode did not publish a dictionary within timeout (last_applied_dict_id=%q)", stats["treedb.cache.vlog_dict.last_applied_dict_id"])
+				}
+
+				// Phase 2: write additional compressible records that must be encoded with the published dictionary.
+				for i := 64; i < 96; i++ {
+					k := fmt.Sprintf("dict-active-%04d", i)
+					v := makeCompressiblePayload(i, 4096)
+					if err := db.Set([]byte(k), v); err != nil {
+						_ = db.Close()
+						t.Fatalf("Set(%s): %v", k, err)
+					}
+					want[k] = v
+				}
+				if err := db.Checkpoint(); err != nil {
+					_ = db.Close()
+					t.Fatalf("Checkpoint(active): %v", err)
+				}
+				if err := db.Close(); err != nil {
+					t.Fatalf("Close: %v", err)
+				}
+
+				summary := inspectValueLogFrames(t, filepath.Join(dir, "value_vlog"))
+				if summary.dictFrames == 0 || len(summary.dictIDs) == 0 {
+					t.Fatalf("Dict mode emitted zero dictionary-backed frames (publishedDictID=%d, summary=%+v)", publishedDictID, summary)
+				}
+				verifyReopen(t, dir, cfg, want)
+			})
 		})
 	})
 }
@@ -920,33 +1211,128 @@ func FuzzStorageKV(f *testing.F) {
 	})
 }
 
-func countNonEmptyCommandWALLanes(t testing.TB, walDir string) int {
+func countCommandWALFrameLanes(t testing.TB, walDir string) (int, map[string]int) {
 	t.Helper()
 	entries, err := os.ReadDir(walDir)
 	if err != nil {
 		t.Fatalf("ReadDir(%s): %v", walDir, err)
 	}
-	lanes := make(map[string]struct{})
+	framesByLane := make(map[string]int)
 	for _, entry := range entries {
 		name := entry.Name()
 		if !strings.HasPrefix(name, "commit-l") || !strings.HasSuffix(name, ".log") {
 			continue
 		}
-		info, err := entry.Info()
-		if err != nil {
-			t.Fatalf("Stat(%s): %v", name, err)
-		}
-		if info.Size() <= 0 {
-			continue
-		}
 		// Parse lane prefix "commit-l<lane>-..."
 		rest := strings.TrimPrefix(name, "commit-l")
 		dash := strings.IndexByte(rest, '-')
-		if dash > 0 {
-			lanes[rest[:dash]] = struct{}{}
+		if dash <= 0 {
+			continue
+		}
+		lane := rest[:dash]
+		r, err := commitlog.NewReader(filepath.Join(walDir, name))
+		if err != nil {
+			t.Fatalf("commitlog.NewReader(%s): %v", name, err)
+		}
+		for {
+			env, err := r.ReadCommandFrame()
+			if errors.Is(err, io.EOF) {
+				break
+			}
+			if err != nil {
+				_ = r.Close()
+				t.Fatalf("ReadCommandFrame(%s): %v", name, err)
+			}
+			if env.LSN > 0 && len(env.Payload) > 0 {
+				framesByLane[lane]++
+			}
+		}
+		if err := r.Close(); err != nil {
+			t.Fatalf("commitlog.Reader.Close(%s): %v", name, err)
 		}
 	}
-	return len(lanes)
+	activeLanes := 0
+	for _, count := range framesByLane {
+		if count > 0 {
+			activeLanes++
+		}
+	}
+	return activeLanes, framesByLane
+}
+
+type vlogFrameSummary struct {
+	totalRecords       int
+	rawRecords         int
+	uncompressedFrames int
+	blockFrames        map[valuelog.BlockCodec]int
+	dictFrames         int
+	dictIDs            map[uint64]struct{}
+}
+
+func inspectValueLogFrames(t testing.TB, vlogDir string) vlogFrameSummary {
+	t.Helper()
+	summary := vlogFrameSummary{
+		blockFrames: make(map[valuelog.BlockCodec]int),
+		dictIDs:     make(map[uint64]struct{}),
+	}
+	entries, err := os.ReadDir(vlogDir)
+	if err != nil {
+		t.Fatalf("ReadDir(%s): %v", vlogDir, err)
+	}
+	for _, entry := range entries {
+		if !strings.HasSuffix(entry.Name(), ".log") {
+			continue
+		}
+		f, err := os.Open(filepath.Join(vlogDir, entry.Name()))
+		if err != nil {
+			t.Fatalf("Open(%s): %v", entry.Name(), err)
+		}
+		var header [valuelog.HeaderSize]byte
+		for {
+			_, err := io.ReadFull(f, header[:])
+			if errors.Is(err, io.EOF) {
+				break
+			}
+			if err != nil {
+				_ = f.Close()
+				t.Fatalf("read valuelog header(%s): %v", entry.Name(), err)
+			}
+			if header[4] != valuelog.Version {
+				_ = f.Close()
+				t.Fatalf("unexpected valuelog version %d in %s", header[4], entry.Name())
+			}
+			flags := header[5]
+			valueLen := binary.LittleEndian.Uint32(header[16:20])
+			payload := make([]byte, int(valueLen))
+			if _, err := io.ReadFull(f, payload); err != nil {
+				_ = f.Close()
+				t.Fatalf("read valuelog payload(%s): %v", entry.Name(), err)
+			}
+			summary.totalRecords++
+			const recordFlagGrouped byte = 1 << 0
+			if flags&recordFlagGrouped == 0 {
+				summary.rawRecords++
+				continue
+			}
+			fh, _, _, _, err := valuelog.DecodeFrame(payload)
+			if err != nil {
+				_ = f.Close()
+				t.Fatalf("DecodeFrame(%s): %v", entry.Name(), err)
+			}
+			if fh.Flags&valuelog.FrameFlagCompressed == 0 {
+				summary.uncompressedFrames++
+			} else if fh.DictID != 0 {
+				summary.dictFrames++
+				summary.dictIDs[fh.DictID] = struct{}{}
+			} else {
+				summary.blockFrames[valuelog.BlockCodec(fh.Reserved)]++
+			}
+		}
+		if err := f.Close(); err != nil {
+			t.Fatalf("Close(%s): %v", entry.Name(), err)
+		}
+	}
+	return summary
 }
 
 func countNonEmptyLogFiles(t testing.TB, dir string) int {

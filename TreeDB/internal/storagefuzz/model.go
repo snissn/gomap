@@ -12,9 +12,12 @@ type KV struct {
 	Value []byte
 }
 
+var emptyValueBytes = []byte{}
+
 // Model is a pure in-memory reference KV model with explicit key presence.
 // Present empty values are stored as non-nil []byte{}; absent keys are not in
-// the underlying map.
+// the underlying map. Stored value slices are immutable after insertion so
+// Clone can share value payloads safely without deep-copying bytes.
 type Model struct {
 	data map[string][]byte
 }
@@ -24,13 +27,13 @@ func NewModel() *Model {
 	return &Model{data: make(map[string][]byte)}
 }
 
-// Clone returns a deep copy of m suitable for versioned snapshot verification.
+// Clone returns an isolated copy of m suitable for versioned snapshot
+// verification. Because stored value slices are immutable, Clone copies only
+// the map entries (O(keys)) rather than duplicating value bytes.
 func (m *Model) Clone() *Model {
 	out := &Model{data: make(map[string][]byte, len(m.data))}
 	for k, v := range m.data {
-		cp := make([]byte, len(v))
-		copy(cp, v)
-		out.data[k] = cp
+		out.data[k] = v
 	}
 	return out
 }
@@ -53,7 +56,12 @@ func (m *Model) Get(key []byte) ([]byte, bool) {
 }
 
 // Set writes key -> val into m. A nil val is normalized to present []byte{}.
+// Input bytes are copied once and treated as immutable thereafter.
 func (m *Model) Set(key, val []byte) {
+	if len(val) == 0 {
+		m.data[string(key)] = emptyValueBytes
+		return
+	}
 	cp := make([]byte, len(val))
 	copy(cp, val)
 	m.data[string(key)] = cp
@@ -230,6 +238,7 @@ type HistoryEntry struct {
 // whole-history legal prefix states.
 type HistoryOracle struct {
 	entries      []HistoryEntry
+	baseIndex    int
 	durableIndex int
 	ackedIndex   int
 }
@@ -247,19 +256,36 @@ func NewHistoryOracle() *HistoryOracle {
 				State:   NewModel(),
 			},
 		},
+		baseIndex:    0,
 		durableIndex: 0,
 		ackedIndex:   0,
 	}
 }
 
+func (o *HistoryOracle) entryAt(idx int) *HistoryEntry {
+	return &o.entries[idx-o.baseIndex]
+}
+
+func (o *HistoryOracle) pruneBeforeDurable() {
+	drop := o.durableIndex - o.baseIndex
+	if drop <= 0 {
+		return
+	}
+	remaining := len(o.entries) - drop
+	copy(o.entries[:remaining], o.entries[drop:])
+	clear(o.entries[remaining:])
+	o.entries = o.entries[:remaining]
+	o.baseIndex = o.durableIndex
+}
+
 // Current returns a read-only view of the latest acknowledged Model.
 func (o *HistoryOracle) Current() *Model {
-	return o.entries[o.ackedIndex].State
+	return o.entryAt(o.ackedIndex).State
 }
 
 // DurableState returns the Model at the highest guaranteed durability barrier.
 func (o *HistoryOracle) DurableState() *Model {
-	return o.entries[o.durableIndex].State
+	return o.entryAt(o.durableIndex).State
 }
 
 // DurableIndex returns the prefix index of the highest durability barrier.
@@ -273,19 +299,19 @@ func (o *HistoryOracle) AckedIndex() int {
 }
 
 // LegalPrefixCount returns the number of legal crash-recovery prefix states
-// currently in [DurableIndex, len(entries)-1].
+// currently in [DurableIndex, latest].
 func (o *HistoryOracle) LegalPrefixCount() int {
-	return len(o.entries) - o.durableIndex
+	return len(o.entries) - (o.durableIndex - o.baseIndex)
 }
 
 // RecordWrite appends an acknowledged atomic write unit to the history.
 // When durable is true (e.g., SetSync, DeleteSync, Batch.WriteSync, or any
 // ordinary write under ProfileCommandWALDurable), the durability barrier
-// advances to this new prefix index.
+// advances to this new prefix index and obsolete pre-barrier states are pruned.
 func (o *HistoryOracle) RecordWrite(label string, durable bool, apply func(m *Model)) int {
 	next := o.entries[len(o.entries)-1].State.Clone()
 	apply(next)
-	idx := len(o.entries)
+	idx := o.baseIndex + len(o.entries)
 	o.entries = append(o.entries, HistoryEntry{
 		Index:   idx,
 		Label:   label,
@@ -296,6 +322,7 @@ func (o *HistoryOracle) RecordWrite(label string, durable bool, apply func(m *Mo
 	o.ackedIndex = idx
 	if durable {
 		o.durableIndex = idx
+		o.pruneBeforeDurable()
 	}
 	return idx
 }
@@ -306,7 +333,7 @@ func (o *HistoryOracle) RecordWrite(label string, durable bool, apply func(m *Mo
 func (o *HistoryOracle) RecordInFlightWrite(label string, apply func(m *Model)) int {
 	next := o.entries[len(o.entries)-1].State.Clone()
 	apply(next)
-	idx := len(o.entries)
+	idx := o.baseIndex + len(o.entries)
 	o.entries = append(o.entries, HistoryEntry{
 		Index:   idx,
 		Label:   label,
@@ -318,10 +345,11 @@ func (o *HistoryOracle) RecordInFlightWrite(label string, apply func(m *Model)) 
 }
 
 // RecordBarrier advances the durability barrier to the current AckedIndex
-// (used for Checkpoint and clean Close).
+// (used for Checkpoint and clean Close) and prunes obsolete pre-barrier states.
 func (o *HistoryOracle) RecordBarrier(label string) {
 	o.durableIndex = o.ackedIndex
-	o.entries[o.durableIndex].Durable = true
+	o.entryAt(o.durableIndex).Durable = true
+	o.pruneBeforeDurable()
 }
 
 // RecordSet records a single Set or SetSync operation.
@@ -367,29 +395,37 @@ func (o *HistoryOracle) RecordBatch(ops []BatchOp, durable bool) int {
 // ValidateRecovered verifies that got matches a legal whole-history state for
 // mode. For RecoveryClean, got must equal the exact AckedIndex state. For
 // RecoveryCrash, got must equal one of the whole-history prefix states
-// entries[i] for durableIndex <= i < len(entries).
+// from DurableIndex through the latest issued atomic write unit. Unknown
+// RecoveryMode values always return an error.
 func (o *HistoryOracle) ValidateRecovered(got map[string][]byte, mode RecoveryMode) error {
-	if mode == RecoveryClean {
-		if err := o.entries[o.ackedIndex].State.EqualMap(got); err != nil {
+	switch mode {
+	case RecoveryClean:
+		acked := o.entryAt(o.ackedIndex)
+		if err := acked.State.EqualMap(got); err != nil {
 			return fmt.Errorf("clean recovery mismatch vs acked prefix %d (%s): %w",
-				o.ackedIndex, o.entries[o.ackedIndex].Label, err)
+				o.ackedIndex, acked.Label, err)
 		}
 		return nil
-	}
-
-	var firstErr error
-	for i := o.durableIndex; i < len(o.entries); i++ {
-		err := o.entries[i].State.EqualMap(got)
-		if err == nil {
-			return nil
+	case RecoveryCrash:
+		latestIdx := o.baseIndex + len(o.entries) - 1
+		var firstErr error
+		for idx := o.durableIndex; idx <= latestIdx; idx++ {
+			err := o.entryAt(idx).State.EqualMap(got)
+			if err == nil {
+				return nil
+			}
+			if idx == o.durableIndex {
+				firstErr = err
+			}
 		}
-		if i == o.durableIndex {
-			firstErr = err
-		}
+		durableEntry := o.entryAt(o.durableIndex)
+		latestEntry := o.entryAt(latestIdx)
+		lastErr := latestEntry.State.EqualMap(got)
+		return fmt.Errorf("crash recovery state does not match any legal whole-history prefix in [%d..%d] (durable=%d %s: %v; latest=%d %s: %v)",
+			o.durableIndex, latestIdx,
+			o.durableIndex, durableEntry.Label, firstErr,
+			latestIdx, latestEntry.Label, lastErr)
+	default:
+		return fmt.Errorf("storagefuzz: unknown recovery mode %d", mode)
 	}
-	lastErr := o.entries[len(o.entries)-1].State.EqualMap(got)
-	return fmt.Errorf("crash recovery state does not match any legal whole-history prefix in [%d..%d] (durable=%d %s: %v; latest=%d %s: %v)",
-		o.durableIndex, len(o.entries)-1,
-		o.durableIndex, o.entries[o.durableIndex].Label, firstErr,
-		len(o.entries)-1, o.entries[len(o.entries)-1].Label, lastErr)
 }

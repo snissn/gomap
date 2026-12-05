@@ -242,4 +242,123 @@ func TestHistoryOracleNegativeControls(t *testing.T) {
 			t.Fatalf("expected present empty-value key to be accepted: %v", err)
 		}
 	})
+
+	t.Run("RejectsUnknownRecoveryMode", func(t *testing.T) {
+		o := NewHistoryOracle()
+		o.RecordSet([]byte("k1"), []byte("v1"), true)
+		state := map[string][]byte{"k1": []byte("v1")}
+		if err := o.ValidateRecovered(state, RecoveryMode(99)); err == nil {
+			t.Fatalf("oracle accepted unknown RecoveryMode(99)")
+		}
+	})
+
+	t.Run("PrunesPreBarrierHistory", func(t *testing.T) {
+		o := NewHistoryOracle()
+		o.RecordSet([]byte("k1"), []byte("v1"), false)
+		o.RecordSet([]byte("k2"), []byte("v2"), false)
+		if got := o.LegalPrefixCount(); got != 3 {
+			t.Fatalf("LegalPrefixCount=%d want 3 before barrier", got)
+		}
+		o.RecordBarrier("Checkpoint")
+		if got := o.LegalPrefixCount(); got != 1 {
+			t.Fatalf("LegalPrefixCount=%d want 1 after barrier", got)
+		}
+		if got := len(o.entries); got != 1 {
+			t.Fatalf("retained entries=%d want 1 after barrier prune", got)
+		}
+		if o.DurableIndex() != 2 || o.AckedIndex() != 2 {
+			t.Fatalf("indices durable=%d acked=%d want 2/2", o.DurableIndex(), o.AckedIndex())
+		}
+		// Pre-barrier state must now be rejected under RecoveryCrash.
+		if err := o.ValidateRecovered(map[string][]byte{"k1": []byte("v1")}, RecoveryCrash); err == nil {
+			t.Fatalf("expected pre-barrier state to be rejected after RecordBarrier")
+		}
+		if err := o.ValidateRecovered(map[string][]byte{"k1": []byte("v1"), "k2": []byte("v2")}, RecoveryCrash); err != nil {
+			t.Fatalf("expected barrier state to be accepted: %v", err)
+		}
+	})
+}
+
+func TestModelCloneSharesImmutableValuesAndIsolatesMutations(t *testing.T) {
+	m := NewModel()
+	orig := []byte("immutable-payload")
+	m.Set([]byte("k1"), orig)
+	// Mutating caller input slice must not mutate Model.
+	orig[0] = 'X'
+
+	c := m.Clone()
+	// Verify underlying byte slice backing is shared without copying.
+	if &m.data["k1"][0] != &c.data["k1"][0] {
+		t.Fatalf("expected Clone to share immutable value slice backing")
+	}
+
+	// Mutating clone key must not affect original Model.
+	c.Set([]byte("k1"), []byte("updated"))
+	c.Set([]byte("k2"), []byte("added"))
+	gotOrig, ok := m.Get([]byte("k1"))
+	if !ok || string(gotOrig) != "immutable-payload" {
+		t.Fatalf("original model mutated: ok=%v got=%q", ok, gotOrig)
+	}
+	if _, ok := m.Get([]byte("k2")); ok {
+		t.Fatalf("original model unexpectedly gained k2 from clone")
+	}
+	// Mutating Get output must not mutate Model.
+	gotOrig[0] = 'Z'
+	gotAgain, _ := m.Get([]byte("k1"))
+	if string(gotAgain) != "immutable-payload" {
+		t.Fatalf("Get returned aliased slice: got=%q", gotAgain)
+	}
+}
+
+func TestDecodeProgramEnforcesMaterializedByteBudget(t *testing.T) {
+	// Construct a program attempting to encode 256 batches of 16 x 64 KiB values (~256 MiB).
+	largeVal := ValueDesc{
+		Class:   ValLargeLaneFanout,
+		Pattern: ValPatternCompressible,
+		Seed:    1,
+		Length:  MaxValueBytes - 1, // 65535 fits in wire uint16
+	}
+	var subs []BatchOp
+	for i := 0; i < MaxBatchSubOps; i++ {
+		subs = append(subs, BatchOp{
+			Kind:  BatchSet,
+			Key:   []byte{byte('a' + i)},
+			Value: largeVal,
+		})
+	}
+	prog := Program{Version: ProgramVersion}
+	for i := 0; i < MaxProgramOps; i++ {
+		prog.Ops = append(prog.Ops, Op{
+			Kind:     OpBatch,
+			BatchOps: subs,
+		})
+	}
+	raw := EncodeProgram(prog)
+	decoded, err := DecodeProgram(raw)
+	if err != nil {
+		t.Fatalf("DecodeProgram: %v", err)
+	}
+
+	totalBytes := 0
+	for _, op := range decoded.Ops {
+		switch op.Kind {
+		case OpSet, OpSetSync:
+			totalBytes += op.Value.EffectiveLength()
+		case OpBatch:
+			for _, sub := range op.BatchOps {
+				if sub.Kind == BatchSet {
+					totalBytes += sub.Value.EffectiveLength()
+				}
+			}
+		}
+	}
+	if totalBytes == 0 {
+		t.Fatalf("expected non-zero decoded value bytes within budget")
+	}
+	if totalBytes > MaxProgramMaterializedBytes {
+		t.Fatalf("decoded materialized bytes=%d exceeds MaxProgramMaterializedBytes=%d", totalBytes, MaxProgramMaterializedBytes)
+	}
+	if len(decoded.Ops) >= MaxProgramOps {
+		t.Fatalf("expected budget cap to stop decoding before MaxProgramOps=%d, got %d ops", MaxProgramOps, len(decoded.Ops))
+	}
 }

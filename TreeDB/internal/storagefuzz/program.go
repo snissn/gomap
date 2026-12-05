@@ -27,6 +27,11 @@ const (
 	// MaxValueBytes bounds decoded materialized value length.
 	MaxValueBytes = 64 << 10
 
+	// MaxProgramMaterializedBytes caps the cumulative materialized value bytes
+	// across all Set/BatchSet operations in a single decoded Program so native
+	// fuzz inputs cannot exhaust worker memory.
+	MaxProgramMaterializedBytes = 4 << 20
+
 	// NumSnapshotSlots is the fixed slot count for held snapshots in a program.
 	NumSnapshotSlots = 4
 )
@@ -662,6 +667,8 @@ func DecodeProgram(data []byte) (Program, error) {
 		}, true
 	}
 
+	materializedBytes := 0
+
 	for pos < len(data) && len(prog.Ops) < MaxProgramOps {
 		rawKind, ok := readByte()
 		if !ok {
@@ -680,6 +687,11 @@ func DecodeProgram(data []byte) (Program, error) {
 			if !ok {
 				return prog, nil
 			}
+			valLen := v.EffectiveLength()
+			if materializedBytes+valLen > MaxProgramMaterializedBytes {
+				return prog, nil
+			}
+			materializedBytes += valLen
 			op.Key = k
 			op.Value = v
 		case OpDelete, OpDeleteSync, OpGet:
@@ -706,6 +718,7 @@ func DecodeProgram(data []byte) (Program, error) {
 			op.Sync = (syncByte & 1) != 0
 			n := int(countByte % (MaxBatchSubOps + 1))
 			subs := make([]BatchOp, 0, n)
+			batchBytes := 0
 			for i := 0; i < n; i++ {
 				rawSub, ok := readByte()
 				if !ok {
@@ -724,6 +737,11 @@ func DecodeProgram(data []byte) (Program, error) {
 					if !ok {
 						return prog, nil
 					}
+					valLen := v.EffectiveLength()
+					if materializedBytes+batchBytes+valLen > MaxProgramMaterializedBytes {
+						return prog, nil
+					}
+					batchBytes += valLen
 					sub.Key = k
 					sub.Value = v
 				case BatchDelete:
@@ -741,6 +759,7 @@ func DecodeProgram(data []byte) (Program, error) {
 				}
 				subs = append(subs, sub)
 			}
+			materializedBytes += batchBytes
 			op.BatchOps = subs
 		case OpAcquireSnapshot, OpVerifySnapshot:
 			slot, ok := readByte()

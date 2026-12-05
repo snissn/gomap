@@ -2,7 +2,9 @@ package treedb_test
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -10,6 +12,7 @@ import (
 	"testing"
 
 	treedb "github.com/snissn/gomap/TreeDB"
+	"github.com/snissn/gomap/TreeDB/internal/commitlog"
 )
 
 func TestPublicMultiLaneCommandWAL_AllProfilesAndLanes(t *testing.T) {
@@ -139,10 +142,10 @@ func TestPublicMultiLaneCommandWAL_AllProfilesAndLanes(t *testing.T) {
 				}
 
 				if p.wantCmdWAL == "true" && lanes > 1 {
-					nonEmptyLanes := countNonEmptyPublicCommandWALLanes(t, filepath.Join(dir, "wal"))
-					if nonEmptyLanes < 2 {
+					activeLanes, framesByLane := countPublicCommandWALFrameLanes(t, filepath.Join(dir, "wal"))
+					if activeLanes < 2 {
 						_ = db.Close()
-						t.Fatalf("expected >1 non-empty command WAL lanes on 36 KiB fan-out payloads (lanes=%d), got %d", lanes, nonEmptyLanes)
+						t.Fatalf("expected >1 command WAL lanes with decoded command frames on 36 KiB fan-out payloads (lanes=%d), got %d (%v)", lanes, activeLanes, framesByLane)
 					}
 				}
 
@@ -183,30 +186,50 @@ func TestPublicMultiLaneCommandWAL_AllProfilesAndLanes(t *testing.T) {
 	}
 }
 
-func countNonEmptyPublicCommandWALLanes(t *testing.T, walDir string) int {
+func countPublicCommandWALFrameLanes(t *testing.T, walDir string) (int, map[string]int) {
 	t.Helper()
 	entries, err := os.ReadDir(walDir)
 	if err != nil {
 		t.Fatalf("ReadDir(%s): %v", walDir, err)
 	}
-	lanes := make(map[string]struct{})
+	framesByLane := make(map[string]int)
 	for _, entry := range entries {
 		name := entry.Name()
 		if !strings.HasPrefix(name, "commit-l") || !strings.HasSuffix(name, ".log") {
 			continue
 		}
-		info, err := entry.Info()
-		if err != nil {
-			t.Fatalf("Stat(%s): %v", name, err)
-		}
-		if info.Size() <= 0 {
-			continue
-		}
 		rest := strings.TrimPrefix(name, "commit-l")
 		dash := strings.IndexByte(rest, '-')
-		if dash > 0 {
-			lanes[rest[:dash]] = struct{}{}
+		if dash <= 0 {
+			continue
+		}
+		lane := rest[:dash]
+		r, err := commitlog.NewReader(filepath.Join(walDir, name))
+		if err != nil {
+			t.Fatalf("commitlog.NewReader(%s): %v", name, err)
+		}
+		for {
+			env, err := r.ReadCommandFrame()
+			if errors.Is(err, io.EOF) {
+				break
+			}
+			if err != nil {
+				_ = r.Close()
+				t.Fatalf("ReadCommandFrame(%s): %v", name, err)
+			}
+			if env.LSN > 0 && len(env.Payload) > 0 {
+				framesByLane[lane]++
+			}
+		}
+		if err := r.Close(); err != nil {
+			t.Fatalf("commitlog.Reader.Close(%s): %v", name, err)
 		}
 	}
-	return len(lanes)
+	activeLanes := 0
+	for _, count := range framesByLane {
+		if count > 0 {
+			activeLanes++
+		}
+	}
+	return activeLanes, framesByLane
 }
