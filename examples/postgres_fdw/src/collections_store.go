@@ -144,6 +144,7 @@ type collEntry struct {
 	vecSearcherMu         sync.Mutex
 	vecSearcherPool       []*collections.VectorIndexSearcher
 	vecSearcherVer        uint64
+	vecSearcherReadySet   bool
 	vecSearcherReady      bool
 	vecSearcherReadyVer   uint64
 	vecFilterCacheVer     uint64
@@ -159,6 +160,7 @@ func (e *collEntry) closeVectorSearcherLocked() {
 	}
 	e.vecSearcherPool = nil
 	e.vecSearcherVer = 0
+	e.vecSearcherReadySet = false
 	e.vecSearcherReady = false
 	e.vecSearcherReadyVer = 0
 	e.vecOrdinalFilterCache = nil
@@ -192,7 +194,7 @@ func (e *collEntry) acquireVectorSearcherUnderRLock() (*collections.VectorIndexS
 		e.vecSearcherMu.Unlock()
 		return s, curVer, nil
 	}
-	readyKnown := e.vecSearcherReadyVer == curVer
+	readyKnown := e.vecSearcherReadySet && e.vecSearcherReadyVer == curVer
 	ready := e.vecSearcherReady
 	e.vecSearcherMu.Unlock()
 
@@ -204,6 +206,7 @@ func (e *collEntry) acquireVectorSearcherUnderRLock() (*collections.VectorIndexS
 		isReady := err == nil && !st.RebuildNeeded && !st.OnlineDeltaActive && st.OnlineDeltaVectors == 0 && st.OnlineDeltaTombstones == 0
 		e.vecSearcherMu.Lock()
 		if e.version.Load() == curVer {
+			e.vecSearcherReadySet = true
 			e.vecSearcherReadyVer = curVer
 			e.vecSearcherReady = isReady
 		}

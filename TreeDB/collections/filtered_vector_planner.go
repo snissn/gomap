@@ -10,6 +10,7 @@ import (
 	"sort"
 
 	backenddb "github.com/snissn/gomap/TreeDB/db"
+	"github.com/snissn/gomap/TreeDB/internal/mappedresource"
 )
 
 const (
@@ -1385,6 +1386,9 @@ func (s *VectorIndexSearcher) SearchFiltered(ctx context.Context, opts VectorInd
 		}
 	}
 	if opts.IncludeDocuments && len(results) > 0 {
+		if s.documentView == nil && s.snapshot != nil && s.catalog != nil {
+			s.documentView = newCollectionReadViewAtSnapshot(s.collection, s.snapshot, s.catalog, false, mappedresource.ScopePreparedSearch)
+		}
 		if s.documentView == nil {
 			return resp, ErrVectorIndexSearchUnavailable
 		}
