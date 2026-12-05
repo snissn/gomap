@@ -592,7 +592,7 @@ static uint32_t col_ensure_open(const ColTableMeta *m, bool write,
         (autocommit_read ||
          (coll_cache[i].opened_xact_seq == coll_xact_seq &&
           (!write || coll_cache[i].opened_write)))) {
-      if (!explain_only && !autocommit_read) {
+      if (!explain_only) {
         coll_xact_active = true;
         if (write) {
           if (!coll_xact_writes) {

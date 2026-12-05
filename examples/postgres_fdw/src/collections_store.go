@@ -1041,6 +1041,9 @@ func newCollSession(owner *fdwOwner) *collSession {
 }
 
 func (cs *collSession) closeAllCursors() {
+	for _, cur := range cs.cursors {
+		cur.close()
+	}
 	clear(cs.cursors)
 }
 

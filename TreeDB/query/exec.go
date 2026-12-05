@@ -543,7 +543,7 @@ func (cp *CompiledPlan) processSearchHits(ctx context.Context, hits []searchHitD
 		unnestParts = splitUnnestPath(cp.plan.Unnest.Path)
 	}
 	var mat *collections.StoredDocumentJSONMaterializer
-	if cp.needsFullDoc && docFmt == collections.DocumentFormatTemplateV1 {
+	if docFmt == collections.DocumentFormatTemplateV1 {
 		var err error
 		mat, err = cp.col.NewStoredDocumentJSONMaterializer()
 		if err != nil {

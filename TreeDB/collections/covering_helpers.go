@@ -1339,6 +1339,7 @@ type PrimaryKeyRangeCursor struct {
 	startBound []byte
 	endBound   []byte
 	reverse    bool
+	started    bool
 	done       bool
 	closed     bool
 }
@@ -1410,6 +1411,9 @@ func (cur *PrimaryKeyRangeCursor) Next() (BorrowedDocumentRecord, bool, error) {
 	if cur == nil || cur.closed || cur.done || cur.it == nil {
 		return BorrowedDocumentRecord{}, false, nil
 	}
+	if cur.started {
+		cur.it.Next()
+	}
 	for cur.it.Valid() {
 		if cur.it.IsDeleted() {
 			cur.it.Next()
@@ -1439,9 +1443,8 @@ func (cur *PrimaryKeyRangeCursor) Next() (BorrowedDocumentRecord, bool, error) {
 				return BorrowedDocumentRecord{}, false, err
 			}
 		}
-		rec := BorrowedDocumentRecord{ID: id, Document: doc}
-		cur.it.Next()
-		return rec, true, nil
+		cur.started = true
+		return BorrowedDocumentRecord{ID: id, Document: doc}, true, nil
 	}
 	cur.done = true
 	if err := cur.it.Error(); err != nil {
