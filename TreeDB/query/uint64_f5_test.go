@@ -527,3 +527,46 @@ func TestEvalBinaryUint64ExactArithmetic(t *testing.T) {
 		}
 	}
 }
+
+func TestUint64ArithmeticInTimestampFunctions(t *testing.T) {
+	const u uint64 = 9223372036854775808 // 1 << 63
+	sub := &query.Expr{
+		Kind:  query.ExprBinary,
+		BinOp: query.OpSub,
+		Left:  query.Lit(query.Uint64Value(u)),
+		Right: query.Lit(query.Uint64Value(u)),
+	}
+	extractYear := &query.Expr{
+		Kind:     query.ExprFunc,
+		FuncName: "EXTRACT",
+		Args:     []*query.Expr{query.Lit(query.StringValue("year")), sub},
+	}
+	ce, err := query.CompileExpr(extractYear, nil, nil)
+	if err != nil {
+		t.Fatalf("CompileExpr EXTRACT: %v", err)
+	}
+	got, err := ce.Eval(nil, query.RowMeta{}, nil, query.NullSemanticsSQL)
+	if err != nil {
+		t.Fatalf("Eval EXTRACT: %v", err)
+	}
+	if got.Kind != query.KindInt64 || got.I64 != 1970 {
+		t.Fatalf("EXTRACT(YEAR FROM u - u) = %v, want 1970", got)
+	}
+
+	dateTrunc := &query.Expr{
+		Kind:     query.ExprFunc,
+		FuncName: "DATE_TRUNC",
+		Args:     []*query.Expr{query.Lit(query.StringValue("year")), sub},
+	}
+	dtCE, err := query.CompileExpr(dateTrunc, nil, nil)
+	if err != nil {
+		t.Fatalf("CompileExpr DATE_TRUNC: %v", err)
+	}
+	dtGot, err := dtCE.Eval(nil, query.RowMeta{}, nil, query.NullSemanticsSQL)
+	if err != nil {
+		t.Fatalf("Eval DATE_TRUNC: %v", err)
+	}
+	if dtGot.Kind != query.KindString || dtGot.AsString() != "1970-01-01 00:00:00" {
+		t.Fatalf("DATE_TRUNC('year', u - u) = %v, want 1970-01-01 00:00:00", dtGot)
+	}
+}

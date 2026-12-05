@@ -1793,6 +1793,8 @@ func (ce *CompiledExpr) evalFunc(tuple []Value, meta RowMeta, arena *ByteArena, 
 			}
 			if dv.Kind == KindInt64 {
 				digits = dv.I64
+			} else if dv.Kind == KindUint64 && dv.U64 <= math.MaxInt64 {
+				digits = int64(dv.U64)
 			}
 		}
 		if digits == 0 {
@@ -2946,6 +2948,11 @@ func parseTimestampValue(v Value) (time.Time, bool) {
 	switch v.Kind {
 	case KindInt64, KindDateTime:
 		return time.Unix(v.I64, 0).UTC(), true
+	case KindUint64:
+		if v.U64 > math.MaxInt64 {
+			return time.Time{}, false
+		}
+		return time.Unix(int64(v.U64), 0).UTC(), true
 	case KindFloat64:
 		if math.IsNaN(v.F64) || math.IsInf(v.F64, 0) {
 			return time.Time{}, false
