@@ -948,3 +948,141 @@ func TestSearchVectorIndexWithBufferReadViewRejectsAllowedDocIDs(t *testing.T) {
 		t.Fatalf("expected ErrVectorIndexSearchUnavailable with empty results for AllowedDocIDs, got resp=%+v view=%v err=%v", resp, view, err)
 	}
 }
+
+func TestVectorIndexSearcherCompileAndSearchFiltered(t *testing.T) {
+	const dim = 16
+	const total = 120
+	dir := t.TempDir()
+	d, mgr, col, def := openOnlineColumnGraphTestCollection(t, dir, VectorMetricCosine, dim, 0)
+	defer func() {
+		_ = mgr.Close()
+		_ = d.Close()
+	}()
+
+	var cat2IDs, halfIDs [][]byte
+	for i := 0; i < total; i++ {
+		id := []byte(fmt.Sprintf("doc-%04d", i))
+		vec := makeDeterministicUnitVec(i, dim)
+		doc := encodeFilteredVectorTestDoc(t, DocumentFormatJSON, string(id), fmt.Sprintf("b%d", i%4), i, "body", vec)
+		if _, err := col.Insert(id, doc); err != nil {
+			t.Fatalf("insert %d: %v", i, err)
+		}
+		if i%4 == 2 {
+			cat2IDs = append(cat2IDs, id)
+		}
+		if i%2 == 0 {
+			halfIDs = append(halfIDs, id)
+		}
+	}
+	if err := col.Flush(); err != nil {
+		t.Fatalf("Flush: %v", err)
+	}
+	if _, err := col.RebuildVectorIndex(def.Name); err != nil {
+		t.Fatalf("RebuildVectorIndex: %v", err)
+	}
+
+	searcher, err := col.OpenVectorIndexSearcher(VectorIndexSearcherOptions{IndexName: def.Name})
+	if err != nil {
+		t.Fatalf("OpenVectorIndexSearcher: %v", err)
+	}
+	defer func() { _ = searcher.Close() }()
+
+	ctx := context.Background()
+	idSet := NewSortedDocIDSet(cat2IDs)
+	ordFilter, err := searcher.CompileOrdinalFilter(idSet)
+	if err != nil {
+		t.Fatalf("CompileOrdinalFilter: %v", err)
+	}
+	if ordFilter.EligibleCount() != len(cat2IDs) {
+		t.Fatalf("EligibleCount=%d, want %d", ordFilter.EligibleCount(), len(cat2IDs))
+	}
+
+	query := makeDeterministicUnitVec(999, dim)
+	ref, err := col.SearchVectorIndexFiltered(ctx, VectorIndexSearchOptions{
+		IndexName: def.Name,
+		Query:     query,
+		TopK:      10,
+	}, idSet)
+	if err != nil {
+		t.Fatalf("SearchVectorIndexFiltered: %v", err)
+	}
+
+	// 1. ExactBitmap route (default threshold 4096 >= 30)
+	exactResp, err := searcher.SearchFiltered(ctx, VectorIndexSearcherSearchOptions{
+		Query: query,
+		TopK:  10,
+	}, ordFilter)
+	if err != nil {
+		t.Fatalf("SearchFiltered ExactBitmap: %v", err)
+	}
+	if exactResp.Stats.FilteredRoute != FilteredVectorRouteExactBitmap {
+		t.Fatalf("route=%q, want %q", exactResp.Stats.FilteredRoute, FilteredVectorRouteExactBitmap)
+	}
+	if len(exactResp.Results) != len(ref.Results) {
+		t.Fatalf("ExactBitmap len=%d, want %d", len(exactResp.Results), len(ref.Results))
+	}
+	for i := range ref.Results {
+		if string(exactResp.Results[i].ID) != string(ref.Results[i].ID) {
+			t.Fatalf("ExactBitmap[%d] id=%q, want %q", i, exactResp.Results[i].ID, ref.Results[i].ID)
+		}
+	}
+
+	// 2. BitmapGatedHNSW route (force threshold=8 so M=30, s=0.25 <= 0.35 triggers BitmapGatedHNSW)
+	prevThresh := filteredVectorExactBitmapThresholdForTest
+	filteredVectorExactBitmapThresholdForTest = 8
+	t.Cleanup(func() { filteredVectorExactBitmapThresholdForTest = prevThresh })
+	gatedResp, err := searcher.SearchFiltered(ctx, VectorIndexSearcherSearchOptions{
+		Query: query,
+		TopK:  10,
+	}, ordFilter)
+	if err != nil {
+		t.Fatalf("SearchFiltered BitmapGatedHNSW: %v", err)
+	}
+	if gatedResp.Stats.FilteredRoute != FilteredVectorRouteBitmapGatedHNSW {
+		t.Fatalf("route=%q, want %q", gatedResp.Stats.FilteredRoute, FilteredVectorRouteBitmapGatedHNSW)
+	}
+	if len(gatedResp.Results) != 10 {
+		t.Fatalf("BitmapGatedHNSW len=%d, want 10", len(gatedResp.Results))
+	}
+
+	// 3. OversampledPostFilter route (60/120 = 0.50 > 0.35)
+	halfFilter, err := searcher.CompileOrdinalFilter(NewSortedDocIDSet(halfIDs))
+	if err != nil {
+		t.Fatalf("CompileOrdinalFilter half: %v", err)
+	}
+	overResp, err := searcher.SearchFiltered(ctx, VectorIndexSearcherSearchOptions{
+		Query: query,
+		TopK:  10,
+	}, halfFilter)
+	if err != nil {
+		t.Fatalf("SearchFiltered OversampledPostFilter: %v", err)
+	}
+	if overResp.Stats.FilteredRoute != FilteredVectorRouteOversampledPostFilter {
+		t.Fatalf("route=%q, want %q", overResp.Stats.FilteredRoute, FilteredVectorRouteOversampledPostFilter)
+	}
+	if len(overResp.Results) != 10 {
+		t.Fatalf("OversampledPostFilter len=%d, want 10", len(overResp.Results))
+	}
+
+	// 4. Empty filter returns 0 results cleanly
+	emptyFilter, err := searcher.CompileOrdinalFilter(SortedDocIDSet{})
+	if err != nil {
+		t.Fatalf("CompileOrdinalFilter empty: %v", err)
+	}
+	emptyResp, err := searcher.SearchFiltered(ctx, VectorIndexSearcherSearchOptions{
+		Query: query,
+		TopK:  10,
+	}, emptyFilter)
+	if err != nil || len(emptyResp.Results) != 0 {
+		t.Fatalf("empty filter: len=%d err=%v", len(emptyResp.Results), err)
+	}
+
+	// 5. Row count mismatch fails closed with ErrVectorIndexSnapshotMismatch
+	staleFilter := &VectorIndexOrdinalFilter{rowCount: total + 1}
+	if _, err := searcher.SearchFiltered(ctx, VectorIndexSearcherSearchOptions{
+		Query: query,
+		TopK:  10,
+	}, staleFilter); !errors.Is(err, ErrVectorIndexSnapshotMismatch) {
+		t.Fatalf("stale filter err=%v, want ErrVectorIndexSnapshotMismatch", err)
+	}
+}
