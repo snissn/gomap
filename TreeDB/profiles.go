@@ -499,6 +499,9 @@ func applyBenchUnsafeProfile(opts *Options) {
 	if opts.BackgroundIndexVacuumInterval == 0 {
 		opts.BackgroundIndexVacuumInterval = -1
 	}
+	if opts.BackgroundStorageCompactionInterval == 0 {
+		opts.BackgroundStorageCompactionInterval = -1
+	}
 	if opts.ValueLog.Generational.Policy == ValueLogGenerationDefault {
 		opts.ValueLog.Generational.Policy = ValueLogGenerationOff
 	}

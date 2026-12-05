@@ -239,6 +239,7 @@ type DB struct {
 	lastCheckpointValueLogReclaimDecrements   atomic.Uint64
 	lastCheckpointValueLogMayHaveUnreferenced atomic.Bool
 	bgVac                                     bgIndexVacuumWorker
+	bgStorageMaintain                         bgStorageMaintainWorker
 	notifyError                               func(error)
 	bgErrMu                                   sync.Mutex
 	bgErr                                     error
@@ -1246,6 +1247,16 @@ func openValidatedWithCacheRole(opts Options, backendOnly bool) (*DB, error) {
 			CollectionRootPages:         opts.BackgroundIndexVacuumCollectionRootPages,
 		})
 	}
+	storageCompactInterval := opts.BackgroundStorageCompactionInterval
+	if storageCompactInterval == 0 {
+		storageCompactInterval = defaultBackgroundStorageCompactionInterval
+	}
+	if storageCompactInterval < 0 {
+		storageCompactInterval = 0
+	}
+	if storageCompactInterval > 0 && !opts.ReadOnly {
+		out.bgStorageMaintain.Start(out, storageCompactInterval)
+	}
 	cached.SetStatsHook(out.publicCachedExpvarStatsInto)
 
 	return out, nil
@@ -1259,6 +1270,7 @@ func (db *DB) publicCachedExpvarStatsInto(stats map[string]string) {
 	db.publicCommandWALGroupStatsInto(stats)
 	db.publicOperationStatsInto(stats)
 	bgIndexVacuumStatsInto(stats, &db.bgVac, db.backend.VacuumOnlinePhase())
+	bgStorageMaintainStatsInto(stats, &db.bgStorageMaintain)
 	maintenanceStatsInto(stats, &db.maintenance)
 }
 
@@ -1786,6 +1798,7 @@ func (db *DB) Close() error {
 		return err
 	}
 	db.bgVac.deferredVectorBuildClosed.Store(true)
+	db.bgStorageMaintain.Stop()
 	db.bgVac.Stop()
 	// A service finalizer also owns runMu while draining, checkpointing,
 	// vacuuming, rebuilding, and publishing. Wait for an in-flight owner before

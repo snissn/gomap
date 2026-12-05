@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"strings"
 
 	backenddb "github.com/snissn/gomap/TreeDB/db"
 	"github.com/snissn/gomap/TreeDB/internal/rootpublication"
@@ -749,4 +750,84 @@ func appendCollectionCompactStorageProtectedRootIDs(dst []uint64, src []uint64) 
 		}
 	}
 	return dst
+}
+
+// maintainStorageIfNeeded is registered on backenddb.DB as a debt-gated
+// storage maintenance hook so TreeDB's background storage auto-maintainer
+// automatically folds collection root overlays, compacts fragmented typed-
+// storage parts, reclaims superseded .tca segments, and runs CompactStorage
+// when debt exists.
+func (m *CollectionManager) maintainStorageIfNeeded(ctx context.Context) (bool, error) {
+	if m == nil || m.isClosing() || m.db == nil {
+		return false, nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	plan, err := m.CompactStoragePlan(ctx, CompactStorageOptions{Mode: backenddb.CompactStorageDefault})
+	if err != nil {
+		if isBenignCollectionAutoMaintainError(err) {
+			return false, nil
+		}
+		return false, err
+	}
+	if !plan.HasDebt() && !m.hasPendingRootOverlays(ctx) {
+		return false, nil
+	}
+	if _, err := m.CompactStorage(ctx, CompactStorageOptions{Mode: backenddb.CompactStorageDefault}); err != nil {
+		if isBenignCollectionAutoMaintainError(err) {
+			return false, nil
+		}
+		return false, err
+	}
+	return true, nil
+}
+
+func (m *CollectionManager) hasPendingRootOverlays(ctx context.Context) bool {
+	if m == nil || m.isClosing() || m.db == nil {
+		return false
+	}
+	if ctx != nil && ctx.Err() != nil {
+		return false
+	}
+	metas, err := m.ListCollections()
+	if err != nil || len(metas) == 0 {
+		return false
+	}
+	snap := m.db.AcquireSnapshot()
+	if snap == nil {
+		return false
+	}
+	defer func() { _ = snap.Close() }()
+	for _, meta := range metas {
+		if ctx != nil && ctx.Err() != nil {
+			return false
+		}
+		col, err := m.OpenCollection(meta.Name)
+		if err != nil || col == nil {
+			continue
+		}
+		catalog, err := col.catalogForSnapshot(snap)
+		if err != nil || catalog == nil {
+			continue
+		}
+		if len(catalog.overlayRootNames()) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func isBenignCollectionAutoMaintainError(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := err.Error()
+	return strings.Contains(msg, "replacement requires two recoverable durable slots") ||
+		strings.Contains(msg, "db closed") ||
+		strings.Contains(msg, "database is closed") ||
+		strings.Contains(msg, "collection manager is closed")
 }

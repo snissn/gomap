@@ -429,6 +429,7 @@ type CollectionManager struct {
 	managerCloseError                       error
 	db                                      *backenddb.DB
 	closeUnregister                         func()
+	storageMaintainUnregister               func()
 	closing                                 atomic.Bool
 	updateBatchDetailedStats                atomic.Bool
 	vectorIndexConstructionDecisionObserver atomic.Bool
@@ -1957,6 +1958,7 @@ func newCollectionManager(database *backenddb.DB, opts collectionManagerOptions)
 		if opts.registerBackendHooks {
 			manager.commandWALRawUnregister = database.RegisterCommandWALRawPublishBarrier(manager.flushPendingCommandWALBeforeRawPublish)
 			manager.closeUnregister = database.RegisterCloseHookBefore(manager.closeForBackend)
+			manager.storageMaintainUnregister = database.RegisterStorageMaintenanceHook("collections", manager.maintainStorageIfNeeded)
 		}
 	}
 	return manager
@@ -2009,6 +2011,12 @@ func (m *CollectionManager) closeManagerOwned() error {
 			release := m.legacyProducerRelease
 			m.legacyProducerRelease = nil
 			release()
+		}
+	}()
+	defer func() {
+		if m.storageMaintainUnregister != nil {
+			m.storageMaintainUnregister()
+			m.storageMaintainUnregister = nil
 		}
 	}()
 	defer func() {

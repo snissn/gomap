@@ -376,6 +376,10 @@ type DB struct {
 	// must drain buffered writes before lower-level resource cleanup hooks run.
 	closeHooksBefore []func() error
 	closeHooks       []func() error
+
+	storageMaintenanceHooksMu    sync.Mutex
+	storageMaintenanceHooks      []storageMaintenanceHookEntry
+	nextStorageMaintenanceHookID uint64
 	// closeHooksClosed is set when close hook draining begins. Close hooks run
 	// while writes are still available, so registrations after that point would
 	// otherwise be silently lost.
@@ -1761,6 +1765,16 @@ type Options struct {
 	// BackgroundIndexVacuumInterval enables periodic online index vacuum passes.
 	// `0` uses a default; `<0` disables.
 	BackgroundIndexVacuumInterval time.Duration
+	// BackgroundStorageCompactionInterval enables periodic debt-gated storage
+	// compaction passes (value-log rewrite/GC, leaf-generation pack/GC, index
+	// vacuum, and registered CollectionManager typed-storage / .tca GC hooks)
+	// for writable DBs.
+	//
+	// Semantics:
+	// - `0` uses a conservative low-frequency default (10m).
+	// - `<0` disables background storage compaction.
+	// - Automatically disabled when ReadOnly is true.
+	BackgroundStorageCompactionInterval time.Duration
 	// BackgroundIndexVacuumSpanRatioPPM sets the user-tree span ratio threshold
 	// that triggers a vacuum pass (0 uses a default).
 	BackgroundIndexVacuumSpanRatioPPM uint32
