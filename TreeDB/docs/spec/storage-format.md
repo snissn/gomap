@@ -3354,6 +3354,36 @@ V2 also reserves command kind `300`, system scope, and payload format `8` for
 `DurablePrefixBarrierV1`. It is a durable, empty/no-op frame whose LSN advances
 the recovery frontier without carrying a user mutation.
 
+#### Multi-lane `CommandJournalPool` durability boundaries
+
+When a store opens multiple command-WAL lanes through `CommandJournalPool`, all
+configured lanes (`0..Lanes-1`) share a single directory-wide `JournalOwner`
+lock and monotonic global LSN allocator while writing to independent per-lane
+segment files:
+
+- **Cross-lane payload emission and barrier sealing:** In multi-lane mode,
+  concurrent payload frames on all lanes are emitted with durability class
+  `CommandDurabilityRelaxed` so recovery can never observe a durable frame on
+  one lane ahead of an unsynced lower-LSN frame on another lane. A durable
+  request synchronizes its own lane, waits/synchronizes every unsynced
+  predecessor lane (and any retained closed/unconfigured recovered segment
+  handles), quiesces concurrent appends, and seals the contiguous prefix by
+  appending and syncing a coalesced `DurablePrefixBarrierV1` frame on lane 0.
+- **Shared-owner rotation synchronization:** Unlike single-lane relaxed appends
+  (which may defer rotation namespace syncs via ordered debt entries), shared-owner
+  lanes inside `CommandJournalPool` always synchronize rotated segments and their
+  parent directory namespace during rotation (`syncRotation=true`,
+  `deferRotationNamespace=false`) so cross-lane durable barriers never depend on
+  unsynced predecessor segment renames.
+- **Descriptor-bound recovery:** Pool open enumerates segment names without
+  pathname size skipping, opens every segment through the retained stable parent
+  handle, decodes strictly with V2 frame validation, rejects duplicate LSNs,
+  non-contiguous LSN holes above `InitialLSN`, incomplete tails, and active
+  legacy payloads, retains `O_RDWR` handles for unsynced closed/unconfigured
+  suffix segments, and verifies each opened active lane writer's physical
+  identity against the scanned descriptor (allowing Linux zero-byte empty
+  segments to promote cleanly to initialized fixed-WAL containers).
+
 Current command kinds:
 
 | Value | Kind | Scope | Payload format | Status |
@@ -3366,6 +3396,7 @@ Current command kinds:
 | 104 | `CollectionReplaceSourceByID` | collection | `CollectionReplaceSourceByIDV1` or `CollectionTypedSourceByIDV1` | atomic explicit delete-and-reinsert source command |
 | 105 | `CollectionPersistPartitionLive` | collection | `CollectionRebuildVectorIndexV1` | deterministic standalone partition-live carrier publication; never authorizes a collection-row or column-graph rebuild |
 | 108 | `CollectionRewriteTextIndex` | collection | `CollectionRewriteTextIndexV1` | deterministic collection text-v2 index rewrite/merge maintenance command |
+| 109 | `CollectionTxnBatch` | collection | `CollectionTxnBatchV1` | deterministic atomic multi-document/multi-collection legacy transaction batch |
 | 200 | `CatalogCreateCollection` | catalog | `CatalogCreateCollectionV1` | deterministic catalog create-collection command; old placeholder name is an alias only |
 | 202 | `CatalogDropCollection` | catalog | `CatalogDropCollectionV1` | deterministic catalog drop-collection command; tombstones collection metadata and registered roots |
 | 203 | `CatalogRenameCollection` | catalog | `CatalogRenameCollectionV1` | deterministic catalog rename-collection command; re-keys collection metadata and registered roots under target name (optionally dropping an existing target) |
@@ -3391,6 +3422,7 @@ Current payload format IDs:
 | 18 | `CollectionRewriteTextIndexV1` |
 | 19 | `CatalogDropCollectionV1` |
 | 20 | `CatalogRenameCollectionV1` |
+| 21 | `CollectionTxnBatchV1` |
 
 Format 19 (`CatalogDropCollectionV1`) is accepted only for catalog drop kind
 202 (`CommandScopeCatalog`). Its payload is the raw non-empty UTF-8 collection
@@ -3888,6 +3920,50 @@ the logical text-v2 rewrite deterministically with the recorded options and
 unbounded budgets, publishing either the resulting ordered-root deltas or a
 no-op command-WAL boundary (`AppliedCommandLSN` advancement) if no rewrite work
 remains.
+
+`CollectionTxnBatchV1` payload (command kind `CollectionTxnBatch` = 109, scope `collection`, payload format 21):
+
+```text
+u16 Version                      // 1
+u32 CollectionCount              // >= 1
+CollectionBatch[CollectionCount]
+
+CollectionBatch:
+u32 CollectionNameLen            // non-zero
+bytes CollectionName[CollectionNameLen]
+u32 PutCount                     // PutCount + DeleteCount >= 1
+Put[PutCount]
+u32 DeleteCount                  // PutCount + DeleteCount >= 1
+Delete[DeleteCount]
+
+Put:
+u32 DocIDLen                     // non-zero
+bytes DocID[DocIDLen]
+u32 DocLen                       // >= 0 (0 preserves an empty non-nil document)
+bytes Doc[DocLen]
+
+Delete:
+u32 DocIDLen                     // non-zero
+bytes DocID[DocIDLen]
+```
+
+Format 21 (`CollectionTxnBatchV1`) is accepted only for command kind 109
+(`CommandKindCollectionTxnBatch`) with `CommandScopeCollection`; scope or format
+mismatches fail closed with `ErrCorrupt`. All integer fields are little-endian.
+Unsupported payload versions (anything other than `1`) fail closed with
+`ErrCommandWALUnsupportedVersion`. `CollectionCount` must be at least 1, each
+`CollectionNameLen` and every put/delete `DocIDLen` must be non-zero, and each
+`CollectionBatch` must contain at least one put or delete
+(`PutCount + DeleteCount >= 1`). `DocLen == 0` is valid and decodes as an empty
+non-nil document (`[]byte{}`) rather than a deletion tombstone. Overflow,
+truncation, or trailing bytes fail closed with `ErrCorrupt`. Read-only or
+zero-net-mutation transactions append zero `CollectionTxnBatch` frames on live
+commit. On crash-recovery replay, the handler opens a single transaction over
+the replay `CollectionManager`, stages all decoded per-collection puts and
+deletes, and commits them in one atomic multi-collection COW B+Tree and system
+catalog publication bound to the replayed command-WAL intent (or publishes a
+no-op command-WAL boundary advancing `AppliedCommandLSN` if no net mutations
+remain).
 
 Command kind `CollectionPersistPartitionLive` (105) deliberately reuses this
 bounded name payload, but its semantics are narrower than kind 103. Replay may

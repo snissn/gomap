@@ -70,6 +70,8 @@
     {"surface":"mongo_gateway","entry_point":"createIndexes (auto-create collection)","command":"CatalogCreateCollection","status":"WAL-supported","first_pr":"PR6","tests":["TestCollectionCommandWALCreateCollectionPublishesAppliedLSN"]},
     {"surface":"mongo_gateway","entry_point":"createIndexes (existing collection)","command":"future catalog index create","status":"WAL-rejected","public_error":"MongoCommandError(BadValue)","first_pr":"PR6","tests":["TestCollectionCommandWALRejectsCatalogIndexMutations"]},
     {"surface":"mongo_gateway","entry_point":"dropIndexes","command":"future catalog index drop","status":"WAL-rejected","public_error":"MongoCommandError(BadValue)","first_pr":"PR6","tests":["TestCollectionCommandWALRejectsCatalogIndexMutations"]},
+    {"surface":"mongo_gateway","entry_point":"commitTransaction","command":"CollectionTransactionCommit","status":"WAL-supported","first_pr":"#6222","tests":["TestMongoTxn_MultiDocMultiCollectionCommitAndReadYourOwnWrites","TestMongoTxn_WriteConflictMapsTo112TransientTransactionError"]},
+    {"surface":"mongo_gateway","entry_point":"abortTransaction","command":"none","status":"read-only","first_pr":"#6222","tests":["TestMongoTxn_AbortAndRetryIdempotency","TestMongoTxn_EndSessionsAbortsOpenTxnAndRejectsMalformed"]},
 
     {"surface":"nativewire","entry_point":"CommandCreateCollection","command":"CatalogCreateCollection","status":"WAL-supported","first_pr":"PR6","tests":["TestCollectionCommandWALCreateCollectionPublishesAppliedLSN"]},
     {"surface":"nativewire","entry_point":"CommandCreateIndex","command":"future catalog index create","status":"WAL-rejected","public_error":"WireError(ErrUnsupportedFeature)","first_pr":"PR6","tests":["TestCollectionCommandWALRejectsCatalogIndexMutations"]},

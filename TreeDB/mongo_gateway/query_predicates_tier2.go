@@ -751,6 +751,8 @@ func parseAllOperand(value bson.RawValue, budget *findPredicateParseBudget, dept
 		return nil, nil
 	}
 	items := make([]findAllItem, 0, len(values))
+	sawElemMatch := false
+	sawNonElemMatch := false
 	for _, elem := range values {
 		if elem.Type == bson.TypeRegex {
 			pattern, options, ok := elem.RegexOK()
@@ -761,6 +763,10 @@ func parseAllOperand(value bson.RawValue, budget *findPredicateParseBudget, dept
 			if err != nil {
 				return nil, err
 			}
+			if sawElemMatch {
+				return nil, errors.New("Mongo gateway $all cannot mix $elemMatch with non-$elemMatch elements")
+			}
+			sawNonElemMatch = true
 			items = append(items, findAllItem{kind: findAllItemRegex, regex: entry})
 			continue
 		}
@@ -794,10 +800,18 @@ func parseAllOperand(value bson.RawValue, budget *findPredicateParseBudget, dept
 				if err != nil {
 					return nil, err
 				}
+				if sawNonElemMatch {
+					return nil, errors.New("Mongo gateway $all cannot mix $elemMatch with non-$elemMatch elements")
+				}
+				sawElemMatch = true
 				items = append(items, findAllItem{kind: findAllItemElemMatch, elemMatch: spec})
 				continue
 			}
 		}
+		if sawElemMatch {
+			return nil, errors.New("Mongo gateway $all cannot mix $elemMatch with non-$elemMatch elements")
+		}
+		sawNonElemMatch = true
 		items = append(items, findAllItem{kind: findAllItemValue, value: elem})
 	}
 	return items, nil

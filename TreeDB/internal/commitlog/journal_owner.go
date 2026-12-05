@@ -83,6 +83,10 @@ func (o *JournalOwner) rollbackReservedLSN(lsn uint64) error {
 	return o.rollbackReservedLSNSerialized(lsn)
 }
 
+// ErrCommandWALNonTailRollback is returned when a failed append cannot roll
+// back its reserved LSN because another lane already reserved a higher LSN.
+var ErrCommandWALNonTailRollback = errors.New("commitlog: cannot rollback non-tail lsn")
+
 // rollbackReservedLSNSerialized rolls back the tail LSN. Callers must serialize
 // owner access by holding either o.mu (direct JournalOwner callers) or the
 // owning CommandJournal's mutex when the owner is private to that journal.
@@ -92,7 +96,7 @@ func (o *JournalOwner) rollbackReservedLSNSerialized(lsn uint64) error {
 	}
 	if lsn == ^uint64(0) {
 		if !o.exhausted {
-			return fmt.Errorf("commitlog: cannot rollback non-tail lsn %d", lsn)
+			return fmt.Errorf("%w %d", ErrCommandWALNonTailRollback, lsn)
 		}
 		// Re-open the final LSN for exactly one retry. A subsequent single-LSN
 		// reservation may reuse MaxUint64; larger ranges still fail exhausted.
@@ -101,7 +105,7 @@ func (o *JournalOwner) rollbackReservedLSNSerialized(lsn uint64) error {
 		return nil
 	}
 	if o.exhausted || o.nextLSN != lsn+1 {
-		return fmt.Errorf("commitlog: cannot rollback non-tail lsn %d", lsn)
+		return fmt.Errorf("%w %d", ErrCommandWALNonTailRollback, lsn)
 	}
 	o.nextLSN = lsn
 	return nil
@@ -230,6 +234,7 @@ type CommandJournal struct {
 	syncCond                    *sync.Cond
 	capturedFile                *capturedJournalFile
 	owner                       *JournalOwner
+	sharedOwner                 bool
 	writer                      *Writer
 	walDir                      string
 	root                        string // Immutable lexical witness root; retained handles own resource identity.
@@ -306,6 +311,21 @@ func OpenCommandJournal(walDir string, opts CommandJournalOptions) (*CommandJour
 // openCommandJournal preserves the same journal lifecycle for explicit low-level
 // fixed-container fixtures and production medium-selected writers.
 func openCommandJournal(walDir string, opts CommandJournalOptions, productionMediumPolicy bool) (*CommandJournal, error) {
+	return openCommandJournalWithOwner(walDir, nil, false, 0, opts, productionMediumPolicy)
+}
+
+// openCommandJournalWithOwner opens a single lane CommandJournal. When owner is
+// non-nil (sharedOwner == true), the caller owns the JournalOwner lifecycle,
+// orphan cleanup, and initial LSN seeding across all lanes in the pool, and
+// provides the pre-scanned activeSegmentMaxLSN for this lane.
+func openCommandJournalWithOwner(
+	walDir string,
+	owner *JournalOwner,
+	sharedOwner bool,
+	preScannedActiveMaxLSN uint64,
+	opts CommandJournalOptions,
+	productionMediumPolicy bool,
+) (*CommandJournal, error) {
 	if walDir == "" {
 		return nil, errors.New("commitlog: command journal dir required")
 	}
@@ -316,43 +336,56 @@ func openCommandJournal(walDir string, opts CommandJournalOptions, productionMed
 	if err != nil {
 		return nil, err
 	}
-	owner, err := AcquireJournalOwnerWithOptions(walDir, JournalOwnerOptions{InitialLSN: opts.InitialLSN})
-	if err != nil {
-		return nil, err
+	closeOwnerOnErr := func() {
+		if !sharedOwner && owner != nil {
+			_ = owner.Close()
+		}
 	}
-	if err := cleanupFixedWALAheadOrphan(walDir); err != nil {
-		_ = owner.Close()
-		return nil, fmt.Errorf("commitlog: clean private WAL ahead reserve: %w", err)
+	if !sharedOwner {
+		owner, err = AcquireJournalOwnerWithOptions(walDir, JournalOwnerOptions{InitialLSN: opts.InitialLSN})
+		if err != nil {
+			return nil, err
+		}
+		if err := cleanupFixedWALAheadOrphan(walDir); err != nil {
+			closeOwnerOnErr()
+			return nil, fmt.Errorf("commitlog: clean private WAL ahead reserve: %w", err)
+		}
+	} else if owner == nil {
+		return nil, errors.New("commitlog: shared journal owner required")
 	}
 	if opts.SegmentSeq == 0 {
 		seq, err := commandJournalLatestSegmentSeq(walDir, opts.Lane)
 		if err != nil {
-			_ = owner.Close()
+			closeOwnerOnErr()
 			return nil, err
 		}
 		opts.SegmentSeq = seq
 	} else {
 		latestSeq, err := commandJournalLatestSegmentSeq(walDir, opts.Lane)
 		if err != nil {
-			_ = owner.Close()
+			closeOwnerOnErr()
 			return nil, err
 		}
 		if opts.SegmentSeq < latestSeq {
-			_ = owner.Close()
+			closeOwnerOnErr()
 			return nil, fmt.Errorf("%w: lane %d segment %d is behind latest segment %d", ErrCommandWALStaleSegment, opts.Lane, opts.SegmentSeq, latestSeq)
 		}
 	}
 	path := filepath.Join(walDir, CommandSegmentName(opts.Lane, opts.SegmentSeq))
-	// The owner lock covers scan/truncate/seed so another writer cannot append
-	// between max-LSN discovery and this journal's first reservation.
-	initialLSN, activeSegmentMaxLSN, err := commandJournalInitialLSN(walDir, path, opts)
-	if err != nil {
-		_ = owner.Close()
-		return nil, err
-	}
-	if err := owner.seedInitialLSN(initialLSN); err != nil {
-		_ = owner.Close()
-		return nil, err
+	activeSegmentMaxLSN := preScannedActiveMaxLSN
+	if !sharedOwner {
+		// The owner lock covers scan/truncate/seed so another writer cannot append
+		// between max-LSN discovery and this journal's first reservation.
+		initialLSN, scannedMaxLSN, err := commandJournalInitialLSN(walDir, path, opts)
+		if err != nil {
+			closeOwnerOnErr()
+			return nil, err
+		}
+		if err := owner.seedInitialLSN(initialLSN); err != nil {
+			closeOwnerOnErr()
+			return nil, err
+		}
+		activeSegmentMaxLSN = scannedMaxLSN
 	}
 	initialCapacity := min(int64(fixedWALDefaultCapacity), budget)
 	writer, err := NewWriterWithOptions(path, Options{
@@ -366,7 +399,7 @@ func openCommandJournal(walDir string, opts CommandJournalOptions, productionMed
 		Compress:                        opts.Compress,
 	})
 	if err != nil {
-		_ = owner.Close()
+		closeOwnerOnErr()
 		return nil, err
 	}
 	if FixedWALCreationSupported() {
@@ -376,12 +409,13 @@ func openCommandJournal(walDir string, opts CommandJournalOptions, productionMed
 	stableParent, stableParentErr := captureStableCommandWALParent(walDir, writer.f)
 	if opts.CaptureStableResources && stableParentErr != nil {
 		_ = writer.Close()
-		_ = owner.Close()
+		closeOwnerOnErr()
 		return nil, fmt.Errorf("commitlog: capture stable command-WAL parent: %w", stableParentErr)
 	}
 	journal := &CommandJournal{
 		fileSync:               journalFileSync{onError: opts.OnFileSyncError},
 		owner:                  owner,
+		sharedOwner:            sharedOwner,
 		writer:                 writer,
 		walDir:                 walDir,
 		root:                   filepath.Dir(walDir),
@@ -1538,6 +1572,10 @@ type CommandAppendOptions struct {
 	// TrustedPayload promises that env.Payload was constructed by the matching
 	// canonical commitlog encoder so redundant payload re-decoding can be skipped.
 	TrustedPayload bool
+	// RequireNoImplicitBarrier instructs CommandJournalPool to sync all prior
+	// lanes and emit this durable frame directly under exclusive appendRW lock
+	// so no extra implicit DurablePrefixBarrier LSN is allocated.
+	RequireNoImplicitBarrier bool
 	// DeferFixedFlush keeps newly appended fixed-container frames in w.fixed.pending
 	// (including across a fresh fixed rotation whose header is already synced) so a
 	// durable group-commit barrier can flush and sync them outside writer locks.
@@ -1611,9 +1649,45 @@ func (j *CommandJournal) AppendCommandObservedWithOptions(
 	return j.appendCommand(env, durabilitycut.Enabled(), beforeAppend, afterAppend, opts)
 }
 
+// AppendCommandObservedWithOptionsAndFlush appends a command frame and, when
+// flushSync is true, flushes and fsyncs the active segment under the same
+// journal mutex acquisition so no later same-lane append can interpose before
+// durability completes.
+func (j *CommandJournal) AppendCommandObservedWithOptionsAndFlush(
+	env CommandEnvelope,
+	opts CommandAppendOptions,
+	flushSync bool,
+	beforeAppend func() error,
+	afterAppend func(uint64, []*CommandJournalStableRotation) error,
+) (uint64, bool, error) {
+	return j.appendCommandWithFlush(env, durabilitycut.Enabled(), flushSync, beforeAppend, afterAppend, opts)
+}
+
+// ActivePath returns the current active segment path safely under j.mu.
+func (j *CommandJournal) ActivePath() string {
+	if j == nil {
+		return ""
+	}
+	j.mu.Lock()
+	path := j.path
+	j.mu.Unlock()
+	return path
+}
+
 func (j *CommandJournal) appendCommand(
 	env CommandEnvelope,
 	observe bool,
+	beforeAppend func() error,
+	afterAppend func(uint64, []*CommandJournalStableRotation) error,
+	opts CommandAppendOptions,
+) (uint64, bool, error) {
+	return j.appendCommandWithFlush(env, observe, false, beforeAppend, afterAppend, opts)
+}
+
+func (j *CommandJournal) appendCommandWithFlush(
+	env CommandEnvelope,
+	observe bool,
+	flushSync bool,
 	beforeAppend func() error,
 	afterAppend func(uint64, []*CommandJournalStableRotation) error,
 	opts CommandAppendOptions,
@@ -1717,8 +1791,8 @@ func (j *CommandJournal) appendCommand(
 			}
 		}
 	}
-	syncRotation := v2 && probe.DurabilityClass == CommandDurabilityDurable
-	deferRotationNamespace := v2 && (probe.DurabilityClass == CommandDurabilityRelaxed || (opts.DeferRotationNamespace && !observe))
+	syncRotation := (v2 && probe.DurabilityClass == CommandDurabilityDurable) || j.sharedOwner
+	deferRotationNamespace := !j.sharedOwner && v2 && (probe.DurabilityClass == CommandDurabilityRelaxed || (opts.DeferRotationNamespace && !observe))
 	previousSegment := j.segmentSeq
 	if err := j.maybeRotateForFrameLockedObservedWithNamespaceDebt(size, syncRotation, deferRotationNamespace, observe); err != nil {
 		return 0, false, err
@@ -1755,6 +1829,14 @@ func (j *CommandJournal) appendCommand(
 		err = j.writer.AppendCommand(env)
 	}
 	if err != nil {
+		if j.sharedOwner {
+			// In a multi-lane shared-owner pool, never release a reserved LSN back
+			// to sibling lanes after a physical write attempt that may have emitted
+			// partial bytes. Trigger the file-sync error hook immediately (poisoning
+			// the pool under lock) and return the reserved LSN.
+			_ = j.fileSync.recordFailure(err)
+			return lsn, false, err
+		}
 		if rollbackErr := j.owner.rollbackReservedLSN(lsn); rollbackErr != nil {
 			return 0, false, errors.Join(err, rollbackErr)
 		}
@@ -1782,6 +1864,11 @@ func (j *CommandJournal) appendCommand(
 	}
 	if err := j.emitDirectCommandWALAppendAfterLocked(observe, lsn); err != nil {
 		return lsn, false, err
+	}
+	if flushSync {
+		if err := j.flushDirectCommandWALLocked(true, observe); err != nil {
+			return lsn, false, err
+		}
 	}
 	return lsn, fixedFlushDeferred, nil
 }
@@ -1827,6 +1914,10 @@ func (j *CommandJournal) AppendRawKVPointCommandV2ObservedAndFlush(
 	}
 	syncRotation := class == CommandDurabilityDurable
 	deferRotationNamespace := class == CommandDurabilityRelaxed
+	if j.sharedOwner {
+		syncRotation = true
+		deferRotationNamespace = false
+	}
 	previousSegment := j.segmentSeq
 	if err := j.maybeRotateForFrameLockedObservedWithNamespaceDebt(size, syncRotation, deferRotationNamespace, observe); err != nil {
 		return 0, false, err
@@ -1844,6 +1935,10 @@ func (j *CommandJournal) AppendRawKVPointCommandV2ObservedAndFlush(
 		return 0, false, err
 	}
 	if err := j.writer.appendRawKVPointCommandV2Direct(class, lsn, baseAppliedLSN, op, key, value, revision, valueLen, payloadLen, size); err != nil {
+		if j.sharedOwner {
+			j.fileSync.recordFailure(err)
+			return lsn, false, err
+		}
 		if rollbackErr := j.owner.rollbackReservedLSN(lsn); rollbackErr != nil {
 			return 0, false, errors.Join(err, rollbackErr)
 		}
@@ -2569,7 +2664,9 @@ func (j *CommandJournal) Close() error {
 		j.writer = nil
 	}
 	if j.owner != nil {
-		closeErrs = append(closeErrs, j.owner.Close())
+		if !j.sharedOwner {
+			closeErrs = append(closeErrs, j.owner.Close())
+		}
 		j.owner = nil
 	}
 	if j.stableParent != nil {

@@ -427,12 +427,16 @@ func ScanCommandFramesV2(path string, opts Options) ([]CommandEnvelope, error) {
 // uses the identity only to decide whether a relaxed tail is strictly above a
 // separately established durable horizon.
 func InspectCommandFrameV2TerminalTail(path string, segmentStart int64) (CommandEnvelope, int64, error) {
-	var env CommandEnvelope
 	f, err := os.Open(path)
 	if err != nil {
-		return env, 0, err
+		return CommandEnvelope{}, 0, err
 	}
 	defer f.Close()
+	return inspectCommandFrameV2TerminalTailFromFile(f, segmentStart)
+}
+
+func inspectCommandFrameV2TerminalTailFromFile(f *os.File, segmentStart int64) (CommandEnvelope, int64, error) {
+	var env CommandEnvelope
 	logicalSize, err := LogicalFileSize(f)
 	if err != nil {
 		return env, 0, err

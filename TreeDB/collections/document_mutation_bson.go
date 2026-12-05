@@ -755,10 +755,21 @@ func compareBSONValueWithFieldValueMode(cur bsoncore.Value, target FieldValue, t
 		return 0, nil
 	case 4:
 		subtype, cbin, _ := cur.BinaryOK()
-		if cmp := bytes.Compare(cbin, target.Bytes); cmp != 0 {
+		targetSubtype := byte(0)
+		targetBytes := target.Bytes
+		if target.Kind == FieldValueRawBSON {
+			if ts, tb, ok := (bsoncore.Value{Type: bsoncore.Type(target.BSONType), Data: target.Bytes}).BinaryOK(); ok {
+				targetSubtype = ts
+				targetBytes = tb
+			}
+		}
+		if cmp := bytes.Compare(cbin, targetBytes); cmp != 0 {
 			return cmp, nil
 		}
-		if subtype != 0 {
+		if subtype != targetSubtype {
+			if subtype < targetSubtype {
+				return -1, nil
+			}
 			return 1, nil
 		}
 		return 0, nil

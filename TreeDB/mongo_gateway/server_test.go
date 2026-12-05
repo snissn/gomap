@@ -3385,12 +3385,7 @@ func TestServerRejectsTransactionalMutations(t *testing.T) {
 	assertIndexName(t, indexes[0], "_id_")
 	assertIndexName(t, indexes[1], "email_1")
 
-	transactionalFind := append(bson.D{
-		{Key: "find", Value: "users"},
-		{Key: "filter", Value: bson.D{{Key: "_id", Value: "u1"}}},
-	}, transactionFields...)
-	transactionalFind = append(transactionalFind, bson.E{Key: "$db", Value: "app"})
-	assertCommandError(t, serveCommand(t, server, 2330, transactionalFind), "BadValue")
+	// Retryable find without autocommit:false, and metadata/DDL commands inside transactions, remain rejected.
 	retryableFind := append(bson.D{
 		{Key: "find", Value: "users"},
 		{Key: "filter", Value: bson.D{{Key: "_id", Value: "u1"}}},
@@ -3408,16 +3403,6 @@ func TestServerRejectsTransactionalMutations(t *testing.T) {
 	transactionalListIndexes = append(transactionalListIndexes, bson.E{Key: "$db", Value: "app"})
 	assertCommandError(t, serveCommand(t, server, 2333, transactionalListIndexes), "BadValue")
 
-	transactionalInsert := append(bson.D{
-		{Key: "insert", Value: "tx_insert"},
-		{Key: "documents", Value: bson.A{bson.D{{Key: "_id", Value: "u2"}}}},
-	}, transactionFields...)
-	transactionalInsert = append(transactionalInsert, bson.E{Key: "$db", Value: "app"})
-	assertCommandError(t, serveCommand(t, server, 2324, transactionalInsert), "BadValue")
-	if _, err := server.Collections.OpenCollection("app.tx_insert"); !errors.Is(err, collections.ErrCollectionNotFound) {
-		t.Fatalf("transactional insert collection err=%v, want collection not found", err)
-	}
-
 	// Standalone single-statement retryable writes (lsid + txnNumber without
 	// multi-document transaction markers) are admitted and replay idempotently.
 	retryableInsert := append(bson.D{
@@ -3432,15 +3417,29 @@ func TestServerRejectsTransactionalMutations(t *testing.T) {
 		t.Fatalf("retryable insert replay n=%d, want 1", n)
 	}
 
+	// Standalone multi-document transaction: find + update + delete are isolated until abort rolls them back.
+	transactionalFind := append(bson.D{
+		{Key: "find", Value: "users"},
+		{Key: "filter", Value: bson.D{{Key: "_id", Value: "u1"}}},
+	}, transactionFields...)
+	transactionalFind = append(transactionalFind, bson.E{Key: "$db", Value: "app"})
+	assertOK(t, serveCommand(t, server, 2330, transactionalFind))
+
+	continueTxn := bson.D{
+		{Key: "lsid", Value: bson.D{{Key: "id", Value: bson.Binary{Subtype: 4, Data: make([]byte, 16)}}}},
+		{Key: "txnNumber", Value: int64(1)},
+		{Key: "autocommit", Value: false},
+	}
 	transactionalUpdate := append(bson.D{
 		{Key: "update", Value: "users"},
 		{Key: "updates", Value: bson.A{bson.D{
 			{Key: "q", Value: bson.D{{Key: "_id", Value: "u1"}}},
 			{Key: "u", Value: bson.D{{Key: "$set", Value: bson.D{{Key: "name", Value: "changed"}}}}},
 		}}},
-	}, transactionFields...)
+	}, continueTxn...)
 	transactionalUpdate = append(transactionalUpdate, bson.E{Key: "$db", Value: "app"})
-	assertCommandError(t, serveCommand(t, server, 2325, transactionalUpdate), "BadValue")
+	assertOK(t, serveCommand(t, server, 2325, transactionalUpdate))
+	// Uncommitted update must not be visible externally.
 	found := serveCommand(t, server, 2326, bson.D{
 		{Key: "find", Value: "users"},
 		{Key: "filter", Value: bson.D{{Key: "_id", Value: "u1"}}},
@@ -3448,15 +3447,12 @@ func TestServerRejectsTransactionalMutations(t *testing.T) {
 	})
 	batch := cursorFirstBatch(t, found)
 	if got, ok := batch[0].Lookup("name").StringValueOK(); !ok || got != "ada" {
-		t.Fatalf("name after rejected transactional update=%q ok=%v want ada", got, ok)
+		t.Fatalf("name before txn commit=%q ok=%v want ada", got, ok)
 	}
-
-	transactionalDelete := append(bson.D{
-		{Key: "delete", Value: "users"},
-		{Key: "deletes", Value: bson.A{bson.D{{Key: "q", Value: bson.D{{Key: "_id", Value: "u1"}}}, {Key: "limit", Value: int32(1)}}}},
-	}, transactionFields...)
-	transactionalDelete = append(transactionalDelete, bson.E{Key: "$db", Value: "app"})
-	assertCommandError(t, serveCommand(t, server, 2327, transactionalDelete), "BadValue")
+	// Abort rolls back cleanly.
+	abortCmd := append(bson.D{{Key: "abortTransaction", Value: int32(1)}}, continueTxn...)
+	abortCmd = append(abortCmd, bson.E{Key: "$db", Value: "admin"})
+	assertOK(t, serveCommand(t, server, 2327, abortCmd))
 	found = serveCommand(t, server, 2328, bson.D{
 		{Key: "find", Value: "users"},
 		{Key: "filter", Value: bson.D{{Key: "_id", Value: "u1"}}},

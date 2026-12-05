@@ -429,6 +429,7 @@ type CollectionManager struct {
 	managerCloseError                       error
 	db                                      *backenddb.DB
 	closeUnregister                         func()
+	storageMaintainUnregister               func()
 	closing                                 atomic.Bool
 	updateBatchDetailedStats                atomic.Bool
 	vectorIndexConstructionDecisionObserver atomic.Bool
@@ -444,6 +445,12 @@ type CollectionManager struct {
 	ttlStop                                 chan struct{}
 	ttlDone                                 chan struct{}
 	ttlRunning                              bool
+
+	txnCommitMu    sync.Mutex
+	txnSeq         atomic.Uint64
+	activeTxnCount atomic.Int64
+	txnKeyVer      map[txnKeyID]uint64
+	txnEvictedSeq  uint64
 }
 
 type collectionManagerOptions struct {
@@ -617,6 +624,14 @@ func (m *StoredDocumentJSONMaterializer) DocumentFormat() DocumentFormat {
 func (m *StoredDocumentJSONMaterializer) StoredDocumentJSON(document []byte) ([]byte, error) {
 	if m == nil {
 		return nil, errCollectionNil
+	}
+	if m.documentFormat == DocumentFormatTemplateV1 &&
+		(hasTemplateV1Magic(document, templateV1InputMagic) || hasTemplateV1Magic(document, templateV1InsertDocumentMagic)) {
+		prepared, _, _, nextResolver, err := prepareTemplateV1InsertDocuments([][]byte{document}, nil, false, false)
+		if err != nil {
+			return nil, err
+		}
+		return templateV1StoredDocumentJSON(prepared[0], nextResolver)
 	}
 	if m.nativeRead != nil && m.documentFormat == DocumentFormatTemplateV1 {
 		return m.nativeRead.templateJSON(document)
@@ -1957,6 +1972,7 @@ func newCollectionManager(database *backenddb.DB, opts collectionManagerOptions)
 		if opts.registerBackendHooks {
 			manager.commandWALRawUnregister = database.RegisterCommandWALRawPublishBarrier(manager.flushPendingCommandWALBeforeRawPublish)
 			manager.closeUnregister = database.RegisterCloseHookBefore(manager.closeForBackend)
+			manager.storageMaintainUnregister = database.RegisterStorageMaintenanceHook("collections", manager.maintainStorageIfNeeded)
 		}
 	}
 	return manager
@@ -2009,6 +2025,12 @@ func (m *CollectionManager) closeManagerOwned() error {
 			release := m.legacyProducerRelease
 			m.legacyProducerRelease = nil
 			release()
+		}
+	}()
+	defer func() {
+		if m.storageMaintainUnregister != nil {
+			m.storageMaintainUnregister()
+			m.storageMaintainUnregister = nil
 		}
 	}()
 	defer func() {

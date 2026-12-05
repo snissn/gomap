@@ -126,6 +126,8 @@ type Server struct {
 	cursors                   map[int64]*serverCursor
 	retryCacheOnce            sync.Once
 	retryCache                *retryWriteCache
+	txnMgrOnce                sync.Once
+	txnMgr                    *mongoTxnManager
 	lastCursorReap            time.Time
 	lastCursorReapUnixNano    atomic.Int64
 	collectionCacheMu         sync.RWMutex
@@ -205,6 +207,8 @@ type serverCursor struct {
 	ns        string
 	owner     int64
 	principal AuthUser
+	txnBound  bool
+	txnKey    mongoTxnKey
 	docs      []wire.Document
 	// compoundIDs is an ordered, bounded index result. Unlike docs it contains
 	// no decoded BSON: getMore fetches and projects only the requested batch.
@@ -324,6 +328,7 @@ func (s *Server) Close() error {
 	s.collectionCacheMu.Unlock()
 	s.closeActiveListeners()
 	s.closeActiveConns()
+	s.txnManagerForServer().Close()
 	s.closeUpdateCoalescers()
 	s.closeInsertCoalescers()
 	s.cursorMu.Lock()
@@ -934,7 +939,7 @@ func (s *Server) handleMsgIntoWithID(ctx context.Context, dst []byte, h wire.Hea
 		return msgResponse, retainRequestBody, err
 	}
 
-	if name == "find" {
+	if name == "find" && (s.clusterSubmitterConfigured() || !hasTransactionMarkersFast(msg.Body)) {
 		// The find path builds a raw OP_MSG response directly.
 		responseID := s.nextResponseIDForConn(nextRespID)
 		var responseOK bool
@@ -1010,6 +1015,9 @@ func (s *Server) commandResponse(ctx context.Context, name string, command wire.
 			return response, err
 		}
 	}
+	if !s.clusterSubmitterConfigured() && isSupportedStandaloneTxnCommand(name) && hasTransactionMarkersFast(command) {
+		return s.dispatchTransactionalCommand(ctx, name, command, sequences, cursorOwner)
+	}
 	if commandRejectsTransactionMarkers(name) {
 		if doc, rejected, err := rejectTransactionalCommand(command, name); rejected {
 			return doc, err
@@ -1064,7 +1072,7 @@ func (s *Server) commandResponse(ctx context.Context, name string, command wire.
 // this gate separate from the handler switch makes a newly added switch case
 // unavailable until it is also added to the executable authorization matrix.
 var mongoGatewaySupportedCommands = map[string]struct{}{
-	"aggregate": {}, "buildInfo": {}, "connectionStatus": {}, "count": {},
+	"abortTransaction": {}, "aggregate": {}, "buildInfo": {}, "commitTransaction": {}, "connectionStatus": {}, "count": {},
 	"collStats": {}, "dbStats": {},
 	"create": {}, "createIndexes": {}, "createUser": {}, "delete": {},
 	"distinct": {}, "drop": {}, "dropDatabase": {}, "dropIndexes": {}, "dropUser": {},
@@ -1112,11 +1120,16 @@ func (s *Server) dispatchCommandResponse(ctx context.Context, name string, comma
 		return startSessionResponse()
 	case "refreshSessions":
 		return refreshSessionsResponse(command)
+	case "commitTransaction":
+		return s.commitTransactionResponse(ctx, command, cursorOwner)
+	case "abortTransaction":
+		return s.abortTransactionResponse(ctx, command, cursorOwner)
 	case "endSessions":
 		if err := validateEndSessionsCommand(command); err != nil {
 			return commandError(commandCodeFailedToParse, "FailedToParse", err.Error())
 		}
 		s.dropRetrySessionsFromEndSessions(command)
+		s.dropTxnSessionsFromEndSessions(command, cursorOwner)
 		return marshalDocument(bson.D{{Key: "ok", Value: 1.0}})
 	case "hostInfo":
 		return marshalDocument(hostInfoResponse())

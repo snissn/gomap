@@ -299,10 +299,10 @@ func (db *DB) materializeCOWPrefixProjected(ctx context.Context, automatic bool,
 		}
 	}
 	defer db.flushMu.Unlock()
+	if db.closing.Load() {
+		return errDBClosing
+	}
 	if mode == cowReservationPressureMaterialization {
-		if db.closing.Load() {
-			return errDBClosing
-		}
 		if db.cow.prefix != nil {
 			f := db.cow.prefix.LogicalFrontiers()
 			if f.V <= f.S.LogicalSequence && f.C <= f.S.CanonicalLSN {
@@ -326,9 +326,6 @@ func (db *DB) materializeCOWPrefixProjected(ctx context.Context, automatic bool,
 			}
 		}
 	} else if waitedForFlushMu && mode == cowSynchronousPressureMaterialization && projected == nil {
-		if db.closing.Load() {
-			return errDBClosing
-		}
 		observed, obsErr := db.cow.nativeProducerPressureState()
 		if obsErr == nil && !observed.underPressure(db.cow.budget.Limits()) {
 			return nil
@@ -340,13 +337,13 @@ func (db *DB) materializeCOWPrefixProjected(ctx context.Context, automatic bool,
 // materializeCOWPrefixProjectedLocked is the original durable materialization;
 // its caller owns flushMu through the final unwind and cleanup.
 func (db *DB) materializeCOWPrefixProjectedLocked(ctx context.Context, automatic bool, operation backenddb.NativeColumnStoreCompaction, mode cowPrefixMaterialization, projected *backenddb.NativeProjectedGenerationPressure, reclaimLeafDebt bool) (retErr error) {
+	if db.closing.Load() {
+		return errDBClosing
+	}
 	deferCommandWALCleanup := mode == cowCheckpointDeferCommandWALCleanup
 	pressureOnly := mode != cowCheckpointMaterialization && !deferCommandWALCleanup
 	generationPressure := mode == cowGenerationPressureMaterialization
 	if generationPressure {
-		if db.closing.Load() {
-			return errDBClosing
-		}
 		defer func() {
 			var refusal *cowGenerationSnapshotAllocationRefusal
 			if cowGenerationRetryableOnly(retErr) && errors.As(retErr, &refusal) {

@@ -936,6 +936,7 @@ func buildTreeDBOptionsWithConfig(dir string, cfg treeDBOptionsBuildConfig) (tre
 		opts.BackgroundCheckpointIdleDuration = -1
 		opts.MaxWALBytes = -1
 		opts.BackgroundIndexVacuumInterval = -1
+		opts.BackgroundStorageCompactionInterval = -1
 	}
 
 	setOptionalVlogTrainConfig(&opts,

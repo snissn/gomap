@@ -16,15 +16,16 @@ import (
 // NativeJSONRead owns one exact complete-cut capture. It exposes no mutable
 // legacy handle; returned values are copied before the captured scratch is reused.
 type NativeJSONRead struct {
-	meta          CollectionMeta
-	database      *backenddb.DB
-	metadataLease *memtable.COWExternalLease
-	mu            sync.Mutex
-	visits        uint32
-	closing       bool
-	capture       backenddb.NativeSemanticCapture
-	domain        nativeDomainRead
-	collection    *nativeCollectionState
+	meta            CollectionMeta
+	database        *backenddb.DB
+	metadataLease   *memtable.COWExternalLease
+	mu              sync.Mutex
+	visits          uint32
+	closing         bool
+	capture         backenddb.NativeSemanticCapture
+	borrowedCapture bool
+	domain          nativeDomainRead
+	collection      *nativeCollectionState
 	// engine borrows the resolved immutable catalog from capture or privateEngine.
 	// Only private successor preparation may produce mutation/publication state.
 	engine             *nativeEngineVersion
@@ -56,12 +57,39 @@ func (m *NativeJSONManager) Capture(name string) (result *NativeJSONRead, result
 	if err != nil {
 		return nil, err
 	}
-	r := &NativeJSONRead{capture: capture, lease: lease, database: m.db}
+	return m.newReadFromCapture(capture, lease, false, name)
+}
+
+// captureFromSharedCapture derives a per-collection NativeJSONRead from an
+// already-pinned NativeSemanticCapture owned by a multi-collection Transaction.
+// Closing the returned NativeJSONRead releases its private leases/engine without
+// closing the shared capture.
+func (m *NativeJSONManager) captureFromSharedCapture(capture backenddb.NativeSemanticCapture, name string) (*NativeJSONRead, error) {
+	if err := ValidateCollectionName(name); err != nil {
+		return nil, err
+	}
+	if m == nil || m.db == nil || capture == nil {
+		return nil, backenddb.ErrClosed
+	}
+	charge := memtable.COWAllocationCharge(uint64(unsafe.Sizeof(NativeJSONRead{})))
+	for _, bytes := range valuelog.COWInspectionMetadataAllocationSizes() {
+		charge += memtable.COWAllocationCharge(bytes)
+	}
+	lease, err := capture.NativeAllocator().AdmitNativeBytes(charge)
+	if err != nil {
+		return nil, err
+	}
+	return m.newReadFromCapture(capture, lease, true, name)
+}
+
+func (m *NativeJSONManager) newReadFromCapture(capture backenddb.NativeSemanticCapture, lease *memtable.COWExternalLease, borrowedCapture bool, name string) (result *NativeJSONRead, resultErr error) {
+	r := &NativeJSONRead{capture: capture, borrowedCapture: borrowedCapture, lease: lease, database: m.db}
 	defer func() {
 		if resultErr != nil {
 			resultErr = errors.Join(resultErr, r.Close())
 		}
 	}()
+	var err error
 	r.engine, r.collection, r.privateEngine, err = resolveNativeCatalog(capture, name)
 	if err != nil {
 		return nil, err
@@ -561,6 +589,73 @@ func (r *NativeJSONRead) Get(id []byte) ([]byte, error) {
 	return r.getAdmitted(id, nil)
 }
 
+// getIntoWithFormat reads one document into dst using this pinned native read
+// snapshot without acquiring a new capture.
+func (r *NativeJSONRead) getIntoWithFormat(id, dst []byte) ([]byte, DocumentFormat, bool, error) {
+	if r == nil {
+		return dst[:0], "", false, backenddb.ErrClosed
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.capture == nil || r.failure != nil || r.closing {
+		return dst[:0], "", false, backenddb.ErrClosed
+	}
+	format := r.meta.Options.DocumentFormat
+	typed := nativeTypedMeta(r.meta)
+	if value, handled, err := r.pendingTypedValueLocked(id, typed, nil); handled {
+		if err != nil {
+			if errors.Is(err, tree.ErrKeyNotFound) {
+				return dst[:0], format, false, nil
+			}
+			return dst[:0], format, false, err
+		}
+		if value == nil {
+			return dst[:0], format, false, nil
+		}
+		return append(dst[:0], value...), format, true, nil
+	}
+	if r.domain.domain == nil {
+		return dst[:0], format, false, nil
+	}
+	entry, _, err := r.lookupEntry(id, true)
+	if err != nil {
+		if errors.Is(err, tree.ErrKeyNotFound) {
+			return dst[:0], format, false, nil
+		}
+		return dst[:0], format, false, err
+	}
+	if entry.Flags&node.FlagTombstone != 0 {
+		return dst[:0], format, false, nil
+	}
+	var out []byte
+	if entry.Flags&node.FlagPointer != 0 {
+		if physical, ok := r.capture.(interface {
+			NativeValueAtPointerInto(page.ValuePtr, []byte, func(uint64) error) ([]byte, error)
+		}); ok {
+			out, err = physical.NativeValueAtPointerInto(entry.ValuePtr, dst[:0], nil)
+		} else {
+			var val []byte
+			val, err = r.readValue(entry.ValuePtr, nil)
+			if err == nil {
+				out = append(dst[:0], val...)
+			}
+		}
+		if err != nil {
+			return dst[:0], format, false, err
+		}
+	} else {
+		out = append(dst[:0], entry.Value...)
+	}
+	if nativeColumnNeedsReconstruct(&r.meta) {
+		reconstructed, rerr := r.reconstructColumnDocument(id, out)
+		if rerr != nil {
+			return dst[:0], format, false, rerr
+		}
+		out = append(dst[:0], reconstructed...)
+	}
+	return out, format, true, nil
+}
+
 // Internal ordinary readers retain their independent output on the enclosing
 // operation's original receipt. Public Get keeps its caller-owned output contract.
 func (r *NativeJSONRead) getAdmitted(id []byte, admitOutput func(uint64) error) ([]byte, error) {
@@ -897,7 +992,13 @@ func (r *NativeJSONRead) Close() error {
 	r.engine = nil
 	privateEngine := r.privateEngine
 	r.privateEngine = nil
-	err = closeNativeCatalog(r.capture, privateEngine)
+	if r.borrowedCapture {
+		if privateEngine != nil {
+			err = finishPrivateNative(privateEngine.Release())
+		}
+	} else {
+		err = closeNativeCatalog(r.capture, privateEngine)
+	}
 	r.failure = err
 	r.capture = nil
 	lease := r.lease

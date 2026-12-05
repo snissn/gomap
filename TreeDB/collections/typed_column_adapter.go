@@ -10123,3 +10123,222 @@ func typedColumnAdapterDecodeProjectedBatch(
 	}
 	return nil
 }
+
+// typedColumnAdapterInt64Stats returns the persisted int64 ColumnStats for
+// columnName if present on part.
+func typedColumnAdapterInt64Stats(part *typedColumnAdapterPart, columnName string) (typedcolumn.Int64ColumnStats, bool) {
+	if part == nil || part.Part == nil {
+		return typedcolumn.Int64ColumnStats{}, false
+	}
+	return part.Part.ColumnStats.Int64Column(columnName)
+}
+
+// typedColumnAdapterPartMatchesZone evaluates conjunctive ColumnZonePredicates
+// and an optional dynamic ColumnTopKBound against part metadata (ColumnStats
+// Min/Max, block Granule Min/Max, and string Dictionary vocabularies) BEFORE
+// decoding any column payload. Returning true is always safe.
+func typedColumnAdapterPartMatchesZone(
+	part *typedColumnAdapterPart,
+	preds []ColumnZonePredicate,
+	topKBound *ColumnTopKBound,
+) bool {
+	if part == nil || part.Part == nil {
+		return true
+	}
+	for _, pred := range preds {
+		if pred.IsString {
+			col, ok := part.columnByName(pred.Column)
+			if !ok || !col.Field.Dictionary || col.Field.Nullable || len(col.Dictionary) == 0 {
+				continue
+			}
+			matched := false
+			for s := range col.Dictionary {
+				var okMatch bool
+				switch pred.Op {
+				case ColumnZoneOpEq:
+					okMatch = s == pred.StrVal
+				case ColumnZoneOpNeq:
+					okMatch = s != pred.StrVal
+				case ColumnZoneOpIn:
+					for _, cand := range pred.StrSet {
+						if s == cand {
+							okMatch = true
+							break
+						}
+					}
+					if pred.Negated {
+						okMatch = !okMatch
+					}
+				case ColumnZoneOpLike:
+					okMatch = matchSimpleLike(s, pred.StrVal, pred.CaseInsensitive)
+					if pred.Negated {
+						okMatch = !okMatch
+					}
+				default:
+					okMatch = true
+				}
+				if okMatch {
+					matched = true
+					break
+				}
+			}
+			if !matched {
+				return false
+			}
+			continue
+		}
+
+		// Integer zone check via ColumnStats (primary) or block Granule Min/Max.
+		// Restrict strictly to logical integer columns (never bool or dict-string codes).
+		colMeta, hasColMeta := part.columnByName(pred.Column)
+		if !hasColMeta || projectedColumnKindForValueType(colMeta.Field.ValueType) != ProjectedColumnInt64 {
+			continue
+		}
+		hasRange := false
+		var minV, maxV int64
+		var nullCount int
+		if st, ok := part.Part.ColumnStats.Int64Column(pred.Column); ok && st.HasMinMax {
+			hasRange = true
+			minV = st.Min
+			maxV = st.Max
+			nullCount = st.NullCount
+		} else if pc, ok := part.Part.Columns[pred.Column]; ok && len(pc.Blocks) > 0 {
+			allHave := true
+			for bi, blk := range pc.Blocks {
+				if !blk.Granule.HasMinMax {
+					allHave = false
+					break
+				}
+				nullCount += blk.Granule.NullCount
+				if bi == 0 {
+					minV = blk.Granule.Min
+					maxV = blk.Granule.Max
+				} else {
+					if blk.Granule.Min < minV {
+						minV = blk.Granule.Min
+					}
+					if blk.Granule.Max > maxV {
+						maxV = blk.Granule.Max
+					}
+				}
+			}
+			hasRange = allHave
+		}
+		if !hasRange {
+			continue
+		}
+		switch pred.Op {
+		case ColumnZoneOpEq:
+			if pred.IntVal < minV || pred.IntVal > maxV {
+				return false
+			}
+		case ColumnZoneOpNeq:
+			if minV == pred.IntVal && maxV == pred.IntVal && nullCount == 0 {
+				return false
+			}
+		case ColumnZoneOpLt:
+			if minV >= pred.IntVal {
+				return false
+			}
+		case ColumnZoneOpLte:
+			if minV > pred.IntVal {
+				return false
+			}
+		case ColumnZoneOpGt:
+			if maxV <= pred.IntVal {
+				return false
+			}
+		case ColumnZoneOpGte:
+			if maxV < pred.IntVal {
+				return false
+			}
+		case ColumnZoneOpIn:
+			if pred.Negated {
+				continue
+			}
+			anyIn := false
+			for _, v := range pred.IntSet {
+				if v >= minV && v <= maxV {
+					anyIn = true
+					break
+				}
+			}
+			if !anyIn {
+				return false
+			}
+		}
+	}
+
+	// Dynamic Top-K bound pruning: skip parts whose [Min, Max] cannot enter the heap.
+	// Require NullCount == 0 and ValueCount == Count (or all granules non-null) so
+	// neither NULL nor Missing rows can be pruned.
+	if boundVal, active := topKBound.Current(); active && topKBound.Column != "" {
+		colMeta, hasColMeta := part.columnByName(topKBound.Column)
+		if hasColMeta && projectedColumnKindForValueType(colMeta.Field.ValueType) == ProjectedColumnInt64 {
+			hasRange := false
+			var minV, maxV int64
+			if st, ok := part.Part.ColumnStats.Int64Column(topKBound.Column); ok && st.HasMinMax && st.NullCount == 0 && st.ValueCount == st.Count {
+				hasRange = true
+				minV = st.Min
+				maxV = st.Max
+			} else if pc, ok := part.Part.Columns[topKBound.Column]; ok && len(pc.Blocks) > 0 && !colMeta.Field.Nullable {
+				allHave := true
+				for bi, blk := range pc.Blocks {
+					if !blk.Granule.HasMinMax || blk.Granule.NullCount != 0 {
+						allHave = false
+						break
+					}
+					if bi == 0 {
+						minV = blk.Granule.Min
+						maxV = blk.Granule.Max
+					} else {
+						if blk.Granule.Min < minV {
+							minV = blk.Granule.Min
+						}
+						if blk.Granule.Max > maxV {
+							maxV = blk.Granule.Max
+						}
+					}
+				}
+				hasRange = allHave
+			}
+			if hasRange {
+				if topKBound.Desc {
+					// Keeping largest K values; if part Max < current worst in heap, skip!
+					if maxV < boundVal {
+						return false
+					}
+				} else {
+					// Keeping smallest K values; if part Min > current worst in heap, skip!
+					if minV > boundVal {
+						return false
+					}
+				}
+			}
+		}
+	}
+	return true
+}
+
+// typedColumnAdapterParseStatsOnly decodes ONLY the ColumnStats section of a
+// raw typed_column_part image without decoding descriptors, dictionaries, or
+// column data sections.
+func typedColumnAdapterParseStatsOnly(raw []byte) (typedcolumn.ColumnPartStats, int, bool, error) {
+	image, err := typedcolumn.ParseColumnPartImage(raw)
+	if err != nil {
+		return typedcolumn.ColumnPartStats{}, 0, false, err
+	}
+	section, ok, err := image.ColumnStatsSection()
+	if err != nil || !ok {
+		return typedcolumn.ColumnPartStats{}, image.Rows, false, err
+	}
+	end := section.Offset + section.Length
+	if section.Offset < 0 || section.Length < 0 || end > len(raw) {
+		return typedcolumn.ColumnPartStats{}, image.Rows, false, fmt.Errorf("collections: column stats section out of bounds")
+	}
+	stats, err := typedcolumn.DecodeColumnPartStatsSection(raw[section.Offset:end])
+	if err != nil {
+		return typedcolumn.ColumnPartStats{}, image.Rows, false, err
+	}
+	return stats, image.Rows, true, nil
+}

@@ -11,6 +11,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/snissn/gomap/TreeDB/internal/rootpublication"
 )
 
 func writePITRTestBatch(t testing.TB, database *DB, sets map[string][]byte, deletes ...string) uint64 {
@@ -159,6 +161,15 @@ func TestPITRBackupRestoreLatestLSN(t *testing.T) {
 
 	restoreDir := filepath.Join(t.TempDir(), "restored-latest")
 	res, err := RestorePITRBackup(archiveDir, restoreDir, PITRRestoreOptions{TargetLSN: 0})
+	if !rootpublication.StableRelativeNamespaceSupported() {
+		if !errors.Is(err, rootpublication.ErrNamespacePersistenceUnsupported) {
+			t.Fatalf("RestorePITRBackup(latest) on unsupported namespace: err=%v want ErrNamespacePersistenceUnsupported", err)
+		}
+		if _, statErr := os.Stat(restoreDir); !os.IsNotExist(statErr) {
+			t.Fatalf("partial target state left behind on unsupported namespace: %v", statErr)
+		}
+		return
+	}
 	if err != nil {
 		t.Fatalf("RestorePITRBackup(latest): %v", err)
 	}

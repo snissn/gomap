@@ -1544,6 +1544,23 @@ func markMatchArrayElem(e *query.Expr) {
 	if e == nil {
 		return
 	}
+	if e.Kind == query.ExprFunc && strings.EqualFold(e.FuncName, "MONGO_ELEM_MATCH") {
+		if len(e.Args) > 0 {
+			markMatchArrayElem(e.Args[0])
+		}
+		// Document-mode $elemMatch allows array-element matching on embedded document fields;
+		// scalar-mode $elemMatch evaluates operators directly on each array element while
+		// preserving MongoDB range type bracketing.
+		docMode := len(e.Args) >= 3 && e.Args[2].Kind == query.ExprLiteral && e.Args[2].Lit.Kind == query.KindBool && e.Args[2].Lit.Bool
+		if len(e.Args) > 1 {
+			if docMode {
+				markMatchArrayElem(e.Args[1])
+			} else {
+				markMongoScalarElemPredicate(e.Args[1])
+			}
+		}
+		return
+	}
 	if e.Kind == query.ExprBinary || e.Kind == query.ExprInList || e.Kind == query.ExprRegex {
 		e.MatchArrayElem = true
 	}
@@ -1552,6 +1569,35 @@ func markMatchArrayElem(e *query.Expr) {
 	markMatchArrayElem(e.Child)
 	for _, a := range e.Args {
 		markMatchArrayElem(a)
+	}
+}
+
+func markMongoScalarElemPredicate(e *query.Expr) {
+	if e == nil {
+		return
+	}
+	if e.Kind == query.ExprFunc && strings.EqualFold(e.FuncName, "MONGO_ELEM_MATCH") {
+		if len(e.Args) > 0 {
+			markMongoScalarElemPredicate(e.Args[0])
+		}
+		docMode := len(e.Args) >= 3 && e.Args[2].Kind == query.ExprLiteral && e.Args[2].Lit.Kind == query.KindBool && e.Args[2].Lit.Bool
+		if len(e.Args) > 1 {
+			if docMode {
+				markMatchArrayElem(e.Args[1])
+			} else {
+				markMongoScalarElemPredicate(e.Args[1])
+			}
+		}
+		return
+	}
+	if e.Kind == query.ExprBinary {
+		e.MongoTypeBracket = true
+	}
+	markMongoScalarElemPredicate(e.Left)
+	markMongoScalarElemPredicate(e.Right)
+	markMongoScalarElemPredicate(e.Child)
+	for _, a := range e.Args {
+		markMongoScalarElemPredicate(a)
 	}
 }
 
@@ -1595,6 +1641,10 @@ func compileMongoFieldPredicate(field string, val bson.RawValue, postGroup bool)
 	} else if !postGroup && (field == "_score" || field == "_doc") {
 		fieldExpr = query.Call("MONGO_PATH", query.Field("_doc"), query.Lit(query.StringValue(field)))
 	}
+	return compileMongoFieldPredicateForExpr(field, fieldExpr, val, postGroup, isDottedRaw, 0)
+}
+
+func compileMongoFieldPredicateForExpr(field string, fieldExpr *query.Expr, val bson.RawValue, postGroup bool, isDottedRaw bool, depth int) (*query.Expr, error) {
 	if val.Type == bson.TypeEmbeddedDocument {
 		subDoc := val.Document()
 		elems, err := subDoc.Elements()
@@ -1752,11 +1802,108 @@ func compileMongoFieldPredicate(field string, val bson.RawValue, postGroup bool)
 					default:
 						return nil, fmt.Errorf("Mongo gateway $not on %q requires an operator document or regex", field)
 					}
-					inner, err := compileMongoFieldPredicate(field, ov, postGroup)
+					inner, err := compileMongoFieldPredicateForExpr(field, fieldExpr, ov, postGroup, isDottedRaw, depth)
 					if err != nil {
 						return nil, err
 					}
 					pred = query.Not(inner)
+				case "$type":
+					if depth > 0 {
+						return nil, fmt.Errorf("Mongo gateway $match does not support nested $type inside $elemMatch on %q", field)
+					}
+					if _, err := parseTypeOperand(ov); err != nil {
+						return nil, err
+					}
+					qv, err := bsonRawToQueryValue(ov)
+					if err != nil {
+						return nil, err
+					}
+					pred = query.Call("MONGO_TYPE", fieldExpr, query.Lit(qv))
+				case "$mod":
+					divisor, remainder, err := parseModOperand(ov)
+					if err != nil {
+						return nil, err
+					}
+					if field == "$elem" {
+						pred = query.Call("MONGO_MOD", fieldExpr, query.Lit(query.Int64Value(divisor)), query.Lit(query.Int64Value(remainder)), query.Lit(query.BoolValue(true)))
+					} else {
+						pred = query.Call("MONGO_MOD", fieldExpr, query.Lit(query.Int64Value(divisor)), query.Lit(query.Int64Value(remainder)))
+					}
+				case "$all":
+					if isDottedRaw {
+						return nil, fmt.Errorf("Mongo gateway $match does not support dotted $all predicate on %q", field)
+					}
+					arr, ok := ov.ArrayOK()
+					if !ok {
+						return nil, fmt.Errorf("Mongo gateway $all on %q must be an array", field)
+					}
+					vals, err := arr.Values()
+					if err != nil {
+						return nil, err
+					}
+					if len(vals) == 0 {
+						pred = query.Call("MONGO_ALL", fieldExpr, query.Lit(query.ArrayValue(nil)))
+					} else {
+						var plainVals []query.Value
+						sawElemMatch := false
+						sawNonElemMatch := false
+						for _, item := range vals {
+							if item.Type == bson.TypeEmbeddedDocument {
+								itemElems, ierr := item.Document().Elements()
+								if ierr != nil {
+									return nil, ierr
+								}
+								if len(itemElems) == 1 && itemElems[0].Key() == "$elemMatch" {
+									if sawNonElemMatch {
+										return nil, fmt.Errorf("Mongo gateway $all on %q cannot mix $elemMatch with non-$elemMatch elements", field)
+									}
+									sawElemMatch = true
+									if isDottedRaw {
+										return nil, fmt.Errorf("Mongo gateway $match does not support dotted $all/$elemMatch predicate on %q", field)
+									}
+									emExpr, emErr := compileMongoElemMatchPredicate(fieldExpr, itemElems[0].Value(), depth+1)
+									if emErr != nil {
+										return nil, emErr
+									}
+									pred = combineAndExpr(pred, emExpr)
+									continue
+								}
+							}
+							if sawElemMatch {
+								return nil, fmt.Errorf("Mongo gateway $all on %q cannot mix $elemMatch with non-$elemMatch elements", field)
+							}
+							sawNonElemMatch = true
+							if item.Type == bson.TypeRegex {
+								p, opts := item.Regex()
+								for _, ch := range opts {
+									if ch != 'i' {
+										return nil, fmt.Errorf("Mongo gateway $all regex on %q does not support option %q", field, string(ch))
+									}
+								}
+								rxExpr := query.Regex(fieldExpr, p, strings.Contains(opts, "i"))
+								rxExpr.MatchArrayElem = true
+								pred = combineAndExpr(pred, rxExpr)
+								continue
+							}
+							qv, qerr := bsonPredicateValueToQueryValue(field, item, postGroup)
+							if qerr != nil {
+								return nil, qerr
+							}
+							plainVals = append(plainVals, qv)
+						}
+						if len(plainVals) > 0 {
+							pred = combineAndExpr(pred, query.Call("MONGO_ALL", fieldExpr, query.Lit(query.ArrayValue(plainVals))))
+						}
+					}
+				case "$elemMatch":
+					if isDottedRaw {
+						return nil, fmt.Errorf("Mongo gateway $match does not support dotted $elemMatch predicate on %q", field)
+					}
+					emExpr, err := compileMongoElemMatchPredicate(fieldExpr, ov, depth+1)
+					if err != nil {
+						return nil, err
+					}
+					pred = emExpr
 				default:
 					return nil, fmt.Errorf("Mongo gateway $match does not support operator %q on field %q", op, field)
 				}
@@ -1782,6 +1929,180 @@ func compileMongoFieldPredicate(field string, val bson.RawValue, postGroup bool)
 		return nil, err
 	}
 	return query.Eq(fieldExpr, query.Lit(qv)), nil
+}
+
+func compileMongoElemMatchPredicate(fieldExpr *query.Expr, ov bson.RawValue, depth int) (*query.Expr, error) {
+	if depth > mongoQueryMaxElemMatchDepth {
+		return nil, fmt.Errorf("Mongo gateway $elemMatch nesting exceeds %d levels", mongoQueryMaxElemMatchDepth)
+	}
+	doc, ok := ov.DocumentOK()
+	if !ok {
+		return nil, errors.New("Mongo gateway $elemMatch operand must be a document")
+	}
+	elems, err := doc.Elements()
+	if err != nil {
+		return nil, err
+	}
+	if len(elems) == 0 {
+		return nil, errors.New("Mongo gateway $elemMatch operand must not be empty")
+	}
+	sawFieldOp := false
+	sawBoolOp := false
+	sawNonOp := false
+	for _, el := range elems {
+		k := el.Key()
+		if strings.HasPrefix(k, "$") {
+			switch k {
+			case "$and", "$or", "$nor":
+				sawBoolOp = true
+			default:
+				sawFieldOp = true
+			}
+		} else {
+			sawNonOp = true
+		}
+		if sawFieldOp && (sawNonOp || sawBoolOp) {
+			return nil, errors.New("Mongo gateway $elemMatch cannot mix element operators and document predicates")
+		}
+	}
+	if sawFieldOp {
+		sub, err := compileMongoFieldPredicateForExpr("$elem", query.Field("$elem"), ov, true, false, depth)
+		if err != nil {
+			return nil, err
+		}
+		return query.Call("MONGO_ELEM_MATCH", fieldExpr, sub, query.Lit(query.BoolValue(false))), nil
+	}
+	sub, err := compileMongoElemMatchDocFilter(wire.Document(doc), depth)
+	if err != nil {
+		return nil, err
+	}
+	return query.Call("MONGO_ELEM_MATCH", fieldExpr, sub, query.Lit(query.BoolValue(true))), nil
+}
+
+func compileMongoElemMatchDocFilter(doc wire.Document, depth int) (*query.Expr, error) {
+	elems, err := bson.Raw(doc).Elements()
+	if err != nil {
+		return nil, err
+	}
+	var root *query.Expr
+	for _, elem := range elems {
+		key := elem.Key()
+		val := elem.Value()
+		var sub *query.Expr
+		switch key {
+		case "$and":
+			arr, ok := val.ArrayOK()
+			if !ok {
+				return nil, errors.New("Mongo gateway $elemMatch $and must be an array")
+			}
+			vals, err := arr.Values()
+			if err != nil {
+				return nil, err
+			}
+			if len(vals) == 0 {
+				return nil, errors.New("Mongo gateway $elemMatch $and must be a non-empty array")
+			}
+			for _, v := range vals {
+				d, ok := v.DocumentOK()
+				if !ok {
+					return nil, errors.New("Mongo gateway $elemMatch $and elements must be documents")
+				}
+				e, err := compileMongoElemMatchDocFilter(wire.Document(d), depth)
+				if err != nil {
+					return nil, err
+				}
+				if e == nil {
+					e = query.Lit(query.BoolValue(true))
+				}
+				sub = combineAndExpr(sub, e)
+			}
+		case "$or":
+			arr, ok := val.ArrayOK()
+			if !ok {
+				return nil, errors.New("Mongo gateway $elemMatch $or must be an array")
+			}
+			vals, err := arr.Values()
+			if err != nil {
+				return nil, err
+			}
+			if len(vals) == 0 {
+				return nil, errors.New("Mongo gateway $elemMatch $or must be a non-empty array")
+			}
+			for _, v := range vals {
+				d, ok := v.DocumentOK()
+				if !ok {
+					return nil, errors.New("Mongo gateway $elemMatch $or elements must be documents")
+				}
+				e, err := compileMongoElemMatchDocFilter(wire.Document(d), depth)
+				if err != nil {
+					return nil, err
+				}
+				if e == nil {
+					e = query.Lit(query.BoolValue(true))
+				}
+				if sub == nil {
+					sub = e
+				} else {
+					sub = query.Or(sub, e)
+				}
+			}
+		case "$nor":
+			arr, ok := val.ArrayOK()
+			if !ok {
+				return nil, errors.New("Mongo gateway $elemMatch $nor must be an array")
+			}
+			vals, err := arr.Values()
+			if err != nil {
+				return nil, err
+			}
+			if len(vals) == 0 {
+				return nil, errors.New("Mongo gateway $elemMatch $nor must be a non-empty array")
+			}
+			var orExpr *query.Expr
+			for _, v := range vals {
+				d, ok := v.DocumentOK()
+				if !ok {
+					return nil, errors.New("Mongo gateway $elemMatch $nor elements must be documents")
+				}
+				e, err := compileMongoElemMatchDocFilter(wire.Document(d), depth)
+				if err != nil {
+					return nil, err
+				}
+				if e == nil {
+					e = query.Lit(query.BoolValue(true))
+				}
+				if orExpr == nil {
+					orExpr = e
+				} else {
+					orExpr = query.Or(orExpr, e)
+				}
+			}
+			if orExpr != nil {
+				sub = query.Not(orExpr)
+			}
+		default:
+			if strings.HasPrefix(key, "$") {
+				return nil, fmt.Errorf("Mongo gateway $elemMatch does not support operator %q", key)
+			}
+			isDotted := strings.Contains(key, ".")
+			var elemFieldExpr *query.Expr
+			if isDotted {
+				elemFieldExpr = query.Call("MONGO_PATH", query.Field("$elem"), query.Lit(query.StringValue(key)))
+			} else {
+				elemFieldExpr = query.Field("$elem." + key)
+			}
+			e, err := compileMongoFieldPredicateForExpr(key, elemFieldExpr, val, true, isDotted, depth)
+			if err != nil {
+				return nil, err
+			}
+			sub = e
+		}
+		root = combineAndExpr(root, sub)
+	}
+	if root == nil {
+		return query.Lit(query.BoolValue(true)), nil
+	}
+	return root, nil
 }
 
 func aggPreProjectSlotName(field string) string {

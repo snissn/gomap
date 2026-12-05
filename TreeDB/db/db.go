@@ -348,6 +348,9 @@ type DB struct {
 	durableRoot                      durableRootRuntimeV1
 	entryRevisionFloor               atomic.Uint64
 	commandJournal                   *commitlog.CommandJournal
+	commandJournalPool               *commitlog.CommandJournalPool
+	commandWALPoolBarrierMu          sync.Mutex
+	commandWALPoolBarrierLSNs        map[uint64]struct{}
 	conditionalActiveTxnCount        atomic.Int64
 	conditionalOracle                conditionalConflictOracle
 
@@ -373,6 +376,10 @@ type DB struct {
 	// must drain buffered writes before lower-level resource cleanup hooks run.
 	closeHooksBefore []func() error
 	closeHooks       []func() error
+
+	storageMaintenanceHooksMu    sync.Mutex
+	storageMaintenanceHooks      []storageMaintenanceHookEntry
+	nextStorageMaintenanceHookID uint64
 	// closeHooksClosed is set when close hook draining begins. Close hooks run
 	// while writes are still available, so registrations after that point would
 	// otherwise be silently lost.
@@ -1758,6 +1765,16 @@ type Options struct {
 	// BackgroundIndexVacuumInterval enables periodic online index vacuum passes.
 	// `0` uses a default; `<0` disables.
 	BackgroundIndexVacuumInterval time.Duration
+	// BackgroundStorageCompactionInterval enables periodic debt-gated storage
+	// compaction passes (value-log rewrite/GC, leaf-generation pack/GC, index
+	// vacuum, and registered CollectionManager typed-storage / .tca GC hooks)
+	// for writable DBs.
+	//
+	// Semantics:
+	// - `0` uses a conservative low-frequency default (10m).
+	// - `<0` disables background storage compaction.
+	// - Automatically disabled when ReadOnly is true.
+	BackgroundStorageCompactionInterval time.Duration
 	// BackgroundIndexVacuumSpanRatioPPM sets the user-tree span ratio threshold
 	// that triggers a vacuum pass (0 uses a default).
 	BackgroundIndexVacuumSpanRatioPPM uint32
@@ -3258,7 +3275,7 @@ func openWithLock(opts Options, lock *lockfile.Lock, nativeSemanticOwner bool) (
 			}
 			preferExt4Stream = cfg.RelaxedStandaloneWALStream
 		}
-		journal, err := commitlog.OpenCommandJournal(WALDirPath(opts.Dir), commitlog.CommandJournalOptions{
+		commandJournalOpts := commitlog.CommandJournalOptions{
 			PreferExt4Stream:                preferExt4Stream,
 			MaxSegmentSize:                  opts.WALMaxSegmentBytes,
 			SegmentTargetBytes:              opts.CommandWALSegmentTargetBytes,
@@ -3271,11 +3288,57 @@ func openWithLock(opts Options, lock *lockfile.Lock, nativeSemanticOwner bool) (
 			InitialLSN:                      db.meta.AppliedCommandLSN,
 			SegmentSeq:                      commandSegmentSeq,
 			CaptureStableResources:          true,
-		})
-		if err != nil {
-			return nil, err
 		}
-		db.commandJournal = journal
+		hasRetiredNonZeroLane := false
+		for lane := range activeSeqByLane {
+			if lane > 0 {
+				hasRetiredNonZeroLane = true
+				break
+			}
+		}
+		if opts.JournalLanes > 1 || hasRetiredNonZeroLane {
+			laneCount := 1
+			if opts.JournalLanes > 1 {
+				laneCount = min(opts.JournalLanes, commitlog.MaxCommandJournalLane+1)
+			}
+			laneSeqs := make(map[int]uint64, laneCount)
+			for lane := 0; lane < laneCount; lane++ {
+				seq := activeSeqByLane[lane]
+				if seq == ^uint64(0) {
+					return nil, fmt.Errorf("%w: dir=%s lane=%d active_seq=%d", ErrCommandWALSegmentSeqExhausted, WALDirPath(opts.Dir), lane, seq)
+				}
+				laneTerminalTail, err := commandWALLaneActiveHasTerminalTail(journalSegments, lane, opts.WALMaxSegmentBytes)
+				if err != nil {
+					return nil, err
+				}
+				if seq != 0 && !laneTerminalTail {
+					seq++
+				}
+				if seq != 0 {
+					laneSeqs[lane] = seq
+				}
+			}
+			pool, err := commitlog.OpenCommandJournalPool(WALDirPath(opts.Dir), commitlog.CommandJournalPoolOptions{
+				CommandJournalOptions:           commandJournalOpts,
+				Lanes:                           laneCount,
+				LaneSegmentSeqs:                 laneSeqs,
+				OnDurableBarrierAppended:        db.recordCommandWALPoolBarrierLSN,
+				DurableInitialLSN:               db.commandWALDurableLSN.Load(),
+				HasDurableInitialLSN:            true,
+				AllowCoveredActiveTerminalTails: true,
+			})
+			if err != nil {
+				return nil, err
+			}
+			db.commandJournalPool = pool
+			db.commandJournal = pool.Lane(0)
+		} else {
+			journal, err := commitlog.OpenCommandJournal(WALDirPath(opts.Dir), commandJournalOpts)
+			if err != nil {
+				return nil, err
+			}
+			db.commandJournal = journal
+		}
 		db.commandWALSessionAppliedLSN = db.meta.AppliedCommandLSN
 		// replayCommandWALIntoBackend records the physically classified durable
 		// frontier. A recovered durable root may advance AppliedCommandLSN beyond
@@ -3958,6 +4021,8 @@ func (db *DB) closeAfterHooks() (outcome, cleanup error) {
 	db.valueLogManager = nil
 	commandJournal := db.commandJournal
 	db.commandJournal = nil
+	commandJournalPool := db.commandJournalPool
+	db.commandJournalPool = nil
 	lock := db.lock
 	db.lock = nil
 	db.mu.Unlock()
@@ -4017,7 +4082,11 @@ func (db *DB) closeAfterHooks() (outcome, cleanup error) {
 			cleanupFailed(err)
 		}
 	}
-	if commandJournal != nil {
+	if commandJournalPool != nil {
+		if err := commandJournalPool.Close(); err != nil {
+			cleanupFailed(err)
+		}
+	} else if commandJournal != nil {
 		if err := commandJournal.Close(); err != nil {
 			cleanupFailed(err)
 		}
@@ -4626,6 +4695,9 @@ func (db *DB) finalizeCommitLockedWithOptions(newRootID uint64, sysRootID uint64
 	nextMeta.FreelistHeadID = idx.allocator.Head()
 	nextMeta.TotalPages = idx.pager.PageCount()
 	if opts.commandWALPublish {
+		if db.commandJournalPool != nil {
+			db.absorbCommandWALPoolBarriersLocked(&opts)
+		}
 		if err := durabilitycut.EmitLSN(durabilitycut.BeforeAppliedLSNAdvance, durabilitycut.ResourceMeta, db.dir, opts.appliedCommandLSN); err != nil {
 			db.mu.Unlock()
 			watermarkHold += time.Since(holdStart)
@@ -4791,6 +4863,9 @@ func (db *DB) finalizeCommitLockedWithOptions(newRootID uint64, sysRootID uint64
 	watermarkWait += time.Since(lockStart)
 	holdStart = time.Now()
 	db.meta = nextMeta
+	if opts.commandWALPublish && db.commandJournalPool != nil {
+		db.pruneCommandWALPoolBarriersThrough(nextMeta.AppliedCommandLSN)
+	}
 	db.advanceEntryRevisionFloor(page.EntryRevision(nextMeta.MaxEntryRevision))
 	db.metaPageID = db.durableRoot.slot
 	post.oldState = db.state.Load()
@@ -5375,7 +5450,7 @@ func (db *DB) prepareCommandWALCoveredPrefixCleanupLocked(automatic bool) (bool,
 	}
 
 	var sealed commitlog.SealedRotationDebt
-	if automatic && db.nativeSemanticActive.Load() && db.durability == DurabilityWALOnRelaxed {
+	if automatic && db.commandJournalPool == nil && db.nativeSemanticActive.Load() && db.durability == DurabilityWALOnRelaxed {
 		candidate, volume := db.commandJournal.SealedDebtForMaintenance()
 		if volume != (rootpublication.StableIdentity{}) {
 			dedicated, err := db.commandWALHasDedicatedVolume(volume)
@@ -5655,7 +5730,7 @@ func (db *DB) closeCommandWALCheckpointPrefixWithDurableApplied(sealed commitlog
 		// Automatic rotations retain exact stable handles in dependency debt.
 		// Sync the current (possibly empty) active target as the final journal
 		// boundary after those older exact handles have crossed their barriers.
-		if err := db.FlushCommandWAL(true); err != nil {
+		if err := db.flushCommandWAL(true, true); err != nil {
 			return false, false, err
 		}
 	}

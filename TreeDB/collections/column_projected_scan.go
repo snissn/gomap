@@ -79,9 +79,11 @@ type ProjectedColumnBatch struct {
 
 // ColumnarBatchScanOptions controls parallel projected columnar scanning.
 type ColumnarBatchScanOptions struct {
-	Workers       int
-	ReadIntegrity ColumnAssetReadIntegrity
-	IncludeDocIDs bool
+	Workers        int
+	ReadIntegrity  ColumnAssetReadIntegrity
+	IncludeDocIDs  bool
+	ZonePredicates []ColumnZonePredicate
+	TopKBound      *ColumnTopKBound
 }
 
 // ColumnarBatchScanStats summarizes a completed parallel projected columnar scan.
@@ -89,7 +91,9 @@ type ColumnarBatchScanStats struct {
 	RowsScanned     int64
 	VisibleRows     int64
 	GranulesScanned int64
+	GranulesPruned  int64
 	PartsScanned    int64
+	PartsPruned     int64
 }
 
 // ColumnarProjectedScanSupportsType reports whether a declared typed-storage
@@ -253,7 +257,9 @@ func (c *Collection) ScanProjectedColumnsParallel(
 		rowsScanned     atomic.Int64
 		visibleRows     atomic.Int64
 		granulesScanned atomic.Int64
+		granulesPruned  atomic.Int64
 		partsScanned    atomic.Int64
+		partsPruned     atomic.Int64
 		firstErr        error
 		errOnce         sync.Once
 		cancelFlag      atomic.Bool
@@ -318,6 +324,13 @@ func (c *Collection) ScanProjectedColumnsParallel(
 				if err != nil {
 					setErr(fmt.Errorf("collections: columnar scan parse generation=%d part_id=%d: %w", task.typedRef.Ref.Generation, task.typedRef.Ref.PartID, err))
 					return
+				}
+
+				if (len(opts.ZonePredicates) > 0 || opts.TopKBound != nil) &&
+					!typedColumnAdapterPartMatchesZone(part, opts.ZonePredicates, opts.TopKBound) {
+					partsPruned.Add(1)
+					granulesPruned.Add(int64(granuleCount))
+					continue
 				}
 
 				batch.Rows = rowCount
@@ -425,7 +438,9 @@ func (c *Collection) ScanProjectedColumnsParallel(
 		RowsScanned:     rowsScanned.Load(),
 		VisibleRows:     visibleRows.Load(),
 		GranulesScanned: granulesScanned.Load(),
+		GranulesPruned:  granulesPruned.Load(),
 		PartsScanned:    partsScanned.Load(),
+		PartsPruned:     partsPruned.Load(),
 	}
 	if firstErr != nil {
 		return stats, firstErr

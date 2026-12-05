@@ -103,6 +103,7 @@ func (db *DB) CanShareNativeCommandWALPrefixForOwner(owner *transactionowner.Own
 	defer db.teardownMu.RUnlock()
 	return owner != nil && owner == db.privateCOWOwner && db.nativeSemanticActive.Load() && !db.closing.Load() &&
 		db.resolvedProfile == ProfileCommandWALDurable && db.commandWAL && db.commandJournal != nil &&
+		db.commandJournalPool == nil &&
 		db.commandWALPoisonedError() == nil && db.commandJournal.CanShareFixedWriter()
 }
 
@@ -214,6 +215,9 @@ func (db *DB) nativeJournalFixedWriter() (bool, error) {
 	if db.commandJournal == nil {
 		return false, db.commandWALJournalUnavailableError()
 	}
+	if db.commandJournalPool != nil {
+		return db.commandJournalPool.HasFixedWriter()
+	}
 	return db.commandJournal.HasFixedWriter()
 }
 
@@ -274,10 +278,16 @@ func (db *DB) SyncPrivateCOWGenerationWAL(owner *transactionowner.Owner) error {
 		return db.commandWALJournalUnavailableError()
 	}
 	started := time.Now()
-	target, err := db.commandJournal.CaptureSync(nil)
-	if err == nil {
-		defer target.Release()
-		err = target.Sync()
+	var err error
+	if db.commandJournalPool != nil {
+		err = db.commandJournalPool.FlushObserved(true)
+	} else {
+		var target *commitlog.CapturedSync
+		target, err = db.commandJournal.CaptureSync(nil)
+		if err == nil {
+			defer target.Release()
+			err = target.Sync()
+		}
 	}
 	if err == nil && db.testFailCommandWALFlush.Load() {
 		err = errTestCommandWALFlushFailpoint
