@@ -492,10 +492,17 @@ func (cp *CompiledPlan) execHybridRRF(ctx context.Context, stats *ExecutionStats
 		}
 	}
 	if vecSpec != nil {
+		efSearch := vecSpec.EfSearch
+		if vecSpec.QueryMode == collections.VectorIndexQueryModeQuantizedRerank && vecSpec.QuantizedRerankCandidates > 0 && efSearch < vecSpec.QuantizedRerankCandidates {
+			efSearch = vecSpec.QuantizedRerankCandidates
+		}
 		opts.Vector = &collections.HybridVectorQuery{
-			IndexName: cp.vectorIndex,
-			Query:     vecSpec.Query,
-			EfSearch:  vecSpec.EfSearch,
+			IndexName:                 cp.vectorIndex,
+			Query:                     vecSpec.Query,
+			EfSearch:                  efSearch,
+			QueryMode:                 vecSpec.QueryMode,
+			QuantizedIndexName:        vecSpec.QuantizedIndexName,
+			QuantizedRerankCandidates: vecSpec.QuantizedRerankCandidates,
 		}
 	}
 	resp, err := cp.col.SearchHybrid(opts)

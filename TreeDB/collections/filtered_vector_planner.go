@@ -518,6 +518,16 @@ func (c *Collection) SearchVectorIndexFiltered(ctx context.Context, opts VectorI
 		}, ErrVectorIndexSearchUnavailable
 	}
 
+	if queryMode.quantized() {
+		if _, declared := findQuantizedVectorIndex(def, opts.QuantizedIndexName); !declared {
+			return VectorIndexSearchResponse{
+				IndexName: opts.IndexName,
+				Strategy:  def.Strategy,
+				Status:    status,
+			}, fmt.Errorf("%w: quantized vector index %q is not declared on %q", ErrVectorIndexSearchUnavailable, opts.QuantizedIndexName, def.Name)
+		}
+	}
+
 	// Validate query vector and metric even when M == 0 so invalid queries fail closed.
 	if len(opts.Query) == 0 {
 		return VectorIndexSearchResponse{}, errors.New("collections: vector query cannot be empty")
