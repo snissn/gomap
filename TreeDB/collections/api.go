@@ -27166,25 +27166,33 @@ func (c *Collection) scanIndexRange(indexName string, opts IndexRangeOptions, fn
 }
 
 const (
-	seenIDTableInitialSlots = 1024
-	seenIDTableMaxInitSlots = 65536
-	seenIDTableMaxPoolSlots = 1 << 20  // 1,048,576 * 16B = 16 MiB
-	seenIDTableMaxPoolSlab  = 16 << 20 // 16 MiB
-	seenIDTableInitialSlab  = 8 << 10  // 8 KiB
+	seenIDTableInitialSlots   = 1024
+	seenIDTableMaxInitSlots   = 65536
+	seenIDTableMaxPoolSlots   = 1 << 20  // 1,048,576 * 8B = 8 MiB
+	seenIDTableMaxPoolSlab    = 16 << 20 // 16 MiB
+	seenIDTableInitialSlab    = 8 << 10  // 8 KiB
+	seenIDTableMaxInlineIDLen = math.MaxUint8
+	seenIDTableMaxSlabBytes   = 1 << 24 // 16 MiB (24-bit slab offset)
+	seenIDSlotGenShift        = 56
+	seenIDSlotHashShift       = 32
+	seenIDSlotOffShift        = 8
+	seenIDSlot24Mask          = 0x00ffffff
+	seenIDSlotMatchMask       = uint64(0xffffffff000000ff)
 )
 
-type seenIDSlot struct {
-	hash   uint64
-	off    uint32
-	length uint16
-	gen    uint16
-}
+// seenIDSlot packs a table entry into 8 bytes (64 bits) so 8 slots fit per
+// 64-byte cache line and 512k slots occupy only 4 MiB:
+//   - bits [63:56] (8 bits):  generation (1..255; 0 = cleared)
+//   - bits [55:32] (24 bits): hash tag
+//   - bits [31:8]  (24 bits): byte offset in slab (up to 16 MiB)
+//   - bits [7:0]   (8 bits):  ID length (0..255 bytes; longer IDs use overflow)
+type seenIDSlot uint64
 
 type seenIDTable struct {
 	slots    []seenIDSlot
 	slab     []byte
 	count    int
-	gen      uint16
+	gen      uint8
 	overflow map[string]struct{}
 }
 
@@ -27253,16 +27261,17 @@ func (t *seenIDTable) grow() {
 	}
 	newSlots := make([]seenIDSlot, newCap)
 	mask := uint64(newCap - 1)
-	gen := t.gen
-	for _, slot := range t.slots {
-		if slot.gen != gen {
+	gen := uint64(t.gen)
+	for _, rawSlot := range t.slots {
+		slot := uint64(rawSlot)
+		if slot>>seenIDSlotGenShift != gen {
 			continue
 		}
-		idx := slot.hash & mask
-		for newSlots[idx].gen == gen {
+		idx := ((slot >> seenIDSlotHashShift) & seenIDSlot24Mask) & mask
+		for uint64(newSlots[idx])>>seenIDSlotGenShift == gen {
 			idx = (idx + 1) & mask
 		}
-		newSlots[idx] = slot
+		newSlots[idx] = rawSlot
 	}
 	t.slots = newSlots
 }
@@ -27284,48 +27293,45 @@ func (s *seenIDSet) add(raw []byte, limitHint int) bool {
 		t = s.acquire(limitHint)
 	}
 	n := len(raw)
-	if n > math.MaxUint16 {
+	if n > seenIDTableMaxInlineIDLen {
 		return t.addOverflow(raw)
 	}
-	h := maphash.Bytes(seenIDHashSeed, raw)
+	h64 := maphash.Bytes(seenIDHashSeed, raw)
+	h24 := (h64 ^ (h64 >> 32)) & seenIDSlot24Mask
 	slots := t.slots
 	slab := t.slab
-	gen := t.gen
+	gen := uint64(t.gen)
+	genHashLen := (gen << seenIDSlotGenShift) | (h24 << seenIDSlotHashShift) | uint64(n)
 	mask := uint64(len(slots) - 1)
-	idx := h & mask
+	idx := h24 & mask
 	for {
-		slot := slots[idx]
-		if slot.gen != gen {
+		slot := uint64(slots[idx])
+		if slot>>seenIDSlotGenShift != gen {
 			break
 		}
-		if slot.hash == h && int(slot.length) == n {
-			off := slot.off
-			if bytes.Equal(slab[off:off+uint32(n)], raw) {
+		if (slot & seenIDSlotMatchMask) == genHashLen {
+			off := (slot >> seenIDSlotOffShift) & seenIDSlot24Mask
+			if bytes.Equal(slab[off:off+uint64(n)], raw) {
 				return false
 			}
 		}
 		idx = (idx + 1) & mask
 	}
-	if uint64(len(slab))+uint64(n) > math.MaxUint32 {
+	if len(slab) >= seenIDTableMaxSlabBytes || len(slab)+n > seenIDTableMaxSlabBytes {
 		return t.addOverflow(raw)
 	}
-	if (t.count+1)*10 > len(slots)*6 {
+	if (t.count+1)*5 > len(slots)*4 {
 		t.grow()
 		slots = t.slots
 		mask = uint64(len(slots) - 1)
-		idx = h & mask
-		for slots[idx].gen == gen {
+		idx = h24 & mask
+		for uint64(slots[idx])>>seenIDSlotGenShift == gen {
 			idx = (idx + 1) & mask
 		}
 	}
-	off := uint32(len(t.slab))
+	off := uint64(len(t.slab))
 	t.slab = append(t.slab, raw...)
-	slots[idx] = seenIDSlot{
-		hash:   h,
-		off:    off,
-		length: uint16(n),
-		gen:    gen,
-	}
+	slots[idx] = seenIDSlot(genHashLen | (off << seenIDSlotOffShift))
 	t.count++
 	return true
 }
