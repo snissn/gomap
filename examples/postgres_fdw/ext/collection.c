@@ -2795,10 +2795,12 @@ void col_begin_modify(ModifyTableState *mtstate, ResultRelInfo *rinfo,
         (rinfo->ri_RelationDesc->trigdesc == NULL ||
          rinfo->ri_RelationDesc->trigdesc->numtriggers == 0)) {
       Bitmapset *ucols = ExecGetUpdatedCols(rinfo, mtstate->ps.state);
-      if (ucols != NULL) {
+      Bitmapset *ecols = ExecGetExtraUpdatedCols(rinfo, mtstate->ps.state);
+      if (ucols != NULL || ecols != NULL) {
         uint64_t umask = 0;
         for (int i = 0; i < ms->meta.ncols; i++) {
-          if (bms_is_member(ms->meta.attnos[i] - FirstLowInvalidHeapAttributeNumber, ucols))
+          int bit = ms->meta.attnos[i] - FirstLowInvalidHeapAttributeNumber;
+          if (bms_is_member(bit, ucols) || bms_is_member(bit, ecols))
             umask |= (1ULL << i);
         }
         ms->updated_mask = umask;
