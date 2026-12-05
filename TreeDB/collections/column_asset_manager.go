@@ -17,6 +17,7 @@ import (
 	"unsafe"
 
 	"github.com/snissn/gomap/TreeDB/internal/crc"
+	"github.com/snissn/gomap/TreeDB/internal/crypto"
 	"github.com/snissn/gomap/TreeDB/internal/durabilitycut"
 	"github.com/snissn/gomap/TreeDB/internal/mappedresource"
 	"github.com/snissn/gomap/TreeDB/internal/remotecolumn"
@@ -603,6 +604,42 @@ func (b *columnAssetBoundedSegmentRW) ReadAt(p []byte, off int64) (int, error) {
 	return b.file.ReadAt(p, b.baseOffset+off)
 }
 
+type columnAssetMemRW struct {
+	buf []byte
+}
+
+func (m *columnAssetMemRW) WriteAt(p []byte, off int64) (int, error) {
+	if off < 0 || off > int64(maxCollectionInt)-int64(len(p)) {
+		return 0, errors.New("collections: column asset stream write offset out of range")
+	}
+	end := int(off) + len(p)
+	if end > len(m.buf) {
+		if end > cap(m.buf) {
+			grown := make([]byte, end, max(end, cap(m.buf)*2))
+			copy(grown, m.buf)
+			m.buf = grown
+		} else {
+			m.buf = m.buf[:end]
+		}
+	}
+	copy(m.buf[int(off):end], p)
+	return len(p), nil
+}
+
+func (m *columnAssetMemRW) ReadAt(p []byte, off int64) (int, error) {
+	if off < 0 {
+		return 0, errors.New("collections: column asset stream read offset out of range")
+	}
+	if off >= int64(len(m.buf)) {
+		return 0, io.EOF
+	}
+	n := copy(p, m.buf[int(off):])
+	if n < len(p) {
+		return n, io.EOF
+	}
+	return n, nil
+}
+
 func writeColumnAssetStreamToManager(rootDir string, cfg ColumnStoreConfig, kind ColumnAssetKind, generation, partID uint64, writeFn func(ColumnAssetStreamReadWriter) (int64, error)) (ColumnAssetRef, error) {
 	ref, _, err := writeColumnAssetStreamToManagerSegmentWithStats(rootDir, cfg, kind, generation, partID, columnAssetM12ASegmentFileID, writeFn)
 	return ref, err
@@ -710,48 +747,74 @@ func writeColumnAssetStreamToManagerSegmentWithStats(rootDir string, cfg ColumnS
 		}
 		offset += int64(padding)
 	}
-	rw := &columnAssetBoundedSegmentRW{file: file, baseOffset: offset}
-	length, err := writeFn(rw)
-	if err != nil {
-		return fail(err)
-	}
-	if length <= 0 {
-		return fail(errors.New("collections: column physical asset stream payload is empty"))
-	}
-	if err := file.Truncate(offset + length); err != nil {
-		return fail(err)
-	}
-	// Compute CRC-32C sequentially via ReadAt without mapping the open file
-	// (Windows-safe: avoids mmap/truncate conflicts on active write handles).
-	const crcChunkBytes = int64(256 << 10)
-	bufLen := crcChunkBytes
-	if length < bufLen {
-		bufLen = length
-	}
-	crcBuf := make([]byte, int(bufLen))
+	var length int64
 	var checksum uint32
-	for pos := int64(0); pos < length; {
-		chunk := length - pos
-		if chunk > int64(len(crcBuf)) {
-			chunk = int64(len(crcBuf))
+	if fc := columnAssetCipherForRoot(rootDir); fc != nil {
+		memRW := &columnAssetMemRW{}
+		plainLen, werr := writeFn(memRW)
+		if werr != nil {
+			return fail(werr)
 		}
-		readBuf := crcBuf[:int(chunk)]
-		var filled int
-		for filled < len(readBuf) {
-			n, rerr := file.ReadAt(readBuf[filled:], offset+pos+int64(filled))
-			filled += n
-			if rerr != nil {
-				if errors.Is(rerr, io.EOF) && filled == len(readBuf) {
-					break
+		if plainLen <= 0 || plainLen > int64(len(memRW.buf)) {
+			return fail(errors.New("collections: column physical asset stream payload is empty"))
+		}
+		sealed, sealErr := SealColumnAssetBlock(fc, fileID, offset, memRW.buf[:int(plainLen)])
+		if sealErr != nil {
+			return fail(sealErr)
+		}
+		written, werr := writeColumnAssetSegmentPayload(file, sealed)
+		if werr != nil {
+			return fail(werr)
+		}
+		if written != len(sealed) {
+			return fail(io.ErrShortWrite)
+		}
+		length = int64(len(sealed))
+		checksum = page.Checksum(sealed)
+	} else {
+		rw := &columnAssetBoundedSegmentRW{file: file, baseOffset: offset}
+		var werr error
+		length, werr = writeFn(rw)
+		if werr != nil {
+			return fail(werr)
+		}
+		if length <= 0 {
+			return fail(errors.New("collections: column physical asset stream payload is empty"))
+		}
+		if err := file.Truncate(offset + length); err != nil {
+			return fail(err)
+		}
+		// Compute CRC-32C sequentially via ReadAt without mapping the open file
+		// (Windows-safe: avoids mmap/truncate conflicts on active write handles).
+		const crcChunkBytes = int64(256 << 10)
+		bufLen := crcChunkBytes
+		if length < bufLen {
+			bufLen = length
+		}
+		crcBuf := make([]byte, int(bufLen))
+		for pos := int64(0); pos < length; {
+			chunk := length - pos
+			if chunk > int64(len(crcBuf)) {
+				chunk = int64(len(crcBuf))
+			}
+			readBuf := crcBuf[:int(chunk)]
+			var filled int
+			for filled < len(readBuf) {
+				n, rerr := file.ReadAt(readBuf[filled:], offset+pos+int64(filled))
+				filled += n
+				if rerr != nil {
+					if errors.Is(rerr, io.EOF) && filled == len(readBuf) {
+						break
+					}
+					return fail(rerr)
 				}
-				return fail(rerr)
+				if n == 0 {
+					return fail(io.ErrUnexpectedEOF)
+				}
 			}
-			if n == 0 {
-				return fail(io.ErrUnexpectedEOF)
-			}
+			checksum = crc.Update(checksum, readBuf)
+			pos += chunk
 		}
-		checksum = crc.Update(checksum, readBuf)
-		pos += chunk
 	}
 	ref.Offset = offset
 	ref.Length = length
@@ -2198,15 +2261,33 @@ func (a *columnPhysicalAssetSegmentAppender) appendKindWithAlignment(payload []b
 type columnAssetReservedPayload struct {
 	writer *columnAssetChecksumWriter
 	file   *os.File
+	buf    []byte
 	start  int64
 	length int64
 }
 
-func (p *columnAssetReservedPayload) Write(b []byte) (int, error) { return p.writer.Write(b) }
+func (p *columnAssetReservedPayload) Write(b []byte) (int, error) {
+	if p.buf != nil {
+		if int64(len(b)) > p.length-int64(len(p.buf)) {
+			return 0, io.ErrShortWrite
+		}
+		p.buf = append(p.buf, b...)
+		return len(b), nil
+	}
+	return p.writer.Write(b)
+}
 
 func (p *columnAssetReservedPayload) Backpatch(offset int64, b []byte) error {
 	if p == nil || offset < 0 || offset > p.length-int64(len(b)) {
 		return io.ErrShortWrite
+	}
+	if p.buf != nil {
+		end := int(offset) + len(b)
+		if end > len(p.buf) {
+			return io.ErrShortWrite
+		}
+		copy(p.buf[int(offset):end], b)
+		return nil
 	}
 	for len(b) > 0 {
 		n, err := p.file.WriteAt(b, p.start+offset)
@@ -2235,11 +2316,22 @@ func (a *columnPhysicalAssetSegmentAppender) appendKindWithReservedPayload(lengt
 			return ColumnAssetRef{}, err
 		}
 	}
+	fc := columnAssetCipherForRoot(a.namespace.ManagerRootDir)
 	padding := columnAssetSegmentPrefixPadding(a.offset, alignment)
-	if length > int64(1<<63-1)-int64(padding) {
+	chargeLen := length
+	if fc != nil {
+		if length > int64(maxCollectionInt) {
+			return ColumnAssetRef{}, errors.New("collections: reserved asset length overflow")
+		}
+		if length > int64(1<<63-1)-columnAssetEncryptedOverhead {
+			return ColumnAssetRef{}, errors.New("collections: reserved asset length overflow")
+		}
+		chargeLen += columnAssetEncryptedOverhead
+	}
+	if chargeLen > int64(1<<63-1)-int64(padding) {
 		return ColumnAssetRef{}, errors.New("collections: reserved asset length overflow")
 	}
-	if err := a.candidateAdmission.charge(int64(padding)+length, 0); err != nil {
+	if err := a.candidateAdmission.charge(int64(padding)+chargeLen, 0); err != nil {
 		return ColumnAssetRef{}, err
 	}
 	if padding > 0 {
@@ -2254,6 +2346,34 @@ func (a *columnPhysicalAssetSegmentAppender) appendKindWithReservedPayload(lengt
 		}
 	}
 	start := a.offset
+	if fc != nil {
+		payload := &columnAssetReservedPayload{buf: make([]byte, 0, int(length)), start: start, length: length}
+		if err := emit(payload); err != nil || int64(len(payload.buf)) != length {
+			a.failed = true
+			if err == nil {
+				err = io.ErrShortWrite
+			}
+			return ColumnAssetRef{}, err
+		}
+		sealed, sealErr := SealColumnAssetBlock(fc, a.fileID, start, payload.buf)
+		if sealErr != nil {
+			a.failed = true
+			return ColumnAssetRef{}, sealErr
+		}
+		written, err := writeColumnAssetSegmentPayload(a.file, sealed)
+		a.offset += int64(written)
+		if err != nil {
+			a.failed = true
+			return ColumnAssetRef{}, err
+		}
+		if written != len(sealed) {
+			a.failed = true
+			return ColumnAssetRef{}, io.ErrShortWrite
+		}
+		ref := ColumnAssetRef{Kind: kind, Namespace: a.cfg.AssetManager.Namespace, Generation: generation, PartID: partID, FileID: a.fileID, Offset: start, Length: int64(len(sealed)), Checksum: page.Checksum(sealed)}
+		a.recordStableRef(ref)
+		return ref, nil
+	}
 	reservedFile, err := a.openReservedPayloadFile()
 	if err != nil {
 		a.failed = true
@@ -2360,6 +2480,11 @@ func (a *columnPhysicalAssetSegmentAppender) appendKinds(items []columnPhysicalA
 	}
 	const maxInt64 = int64(1<<63 - 1)
 	maxInt := int(^uint(0) >> 1)
+	fc := columnAssetCipherForRoot(a.namespace.ManagerRootDir)
+	var sealedItems [][]byte
+	if fc != nil {
+		sealedItems = make([][]byte, len(items))
+	}
 	refs := make([]ColumnAssetRef, len(items))
 	totalLength := 0
 	nextOffset := a.offset
@@ -2376,25 +2501,38 @@ func (a *columnPhysicalAssetSegmentAppender) appendKinds(items []columnPhysicalA
 			}
 		}
 		padding := columnAssetSegmentPrefixPadding(nextOffset, columnAssetSegmentPayloadAlignment(item.kind, a.cfg))
-		if totalLength > maxInt-padding-len(item.payload) {
-			return nil, errors.New("collections: column physical asset append batch is too large")
-		}
-		if nextOffset > maxInt64-int64(padding)-int64(len(item.payload)) {
+		if nextOffset > maxInt64-int64(padding) {
 			return nil, errors.New("collections: column physical asset append offset overflow")
 		}
-		nextOffset += int64(padding)
+		itemOffset := nextOffset + int64(padding)
+		stored := item.payload
+		if fc != nil {
+			sealed, sealErr := SealColumnAssetBlock(fc, a.fileID, itemOffset, item.payload)
+			if sealErr != nil {
+				a.failed = true
+				return nil, sealErr
+			}
+			stored = sealed
+			sealedItems[i] = sealed
+		}
+		if totalLength > maxInt-padding-len(stored) {
+			return nil, errors.New("collections: column physical asset append batch is too large")
+		}
+		if itemOffset > maxInt64-int64(len(stored)) {
+			return nil, errors.New("collections: column physical asset append offset overflow")
+		}
 		refs[i] = ColumnAssetRef{
 			Kind:       item.kind,
 			Namespace:  a.cfg.AssetManager.Namespace,
 			Generation: item.generation,
 			PartID:     item.partID,
 			FileID:     a.fileID,
-			Offset:     nextOffset,
-			Length:     int64(len(item.payload)),
-			Checksum:   page.Checksum(item.payload),
+			Offset:     itemOffset,
+			Length:     int64(len(stored)),
+			Checksum:   page.Checksum(stored),
 		}
-		nextOffset += int64(len(item.payload))
-		totalLength += padding + len(item.payload)
+		nextOffset = itemOffset + int64(len(stored))
+		totalLength += padding + len(stored)
 	}
 	if err := a.candidateAdmission.charge(int64(totalLength), 0); err != nil {
 		return nil, err
@@ -2412,7 +2550,11 @@ func (a *columnPhysicalAssetSegmentAppender) appendKinds(items []columnPhysicalA
 			payload = append(payload, zeros[:chunk]...)
 			padding -= chunk
 		}
-		payload = append(payload, item.payload...)
+		if sealedItems != nil {
+			payload = append(payload, sealedItems[i]...)
+		} else {
+			payload = append(payload, item.payload...)
+		}
 		cursor = refs[i].Offset + refs[i].Length
 	}
 	written, err := writeColumnAssetSegmentPayload(a.file, payload)
@@ -3559,6 +3701,25 @@ func (c *columnPhysicalAssetReadCache) readRangeHandle(ref ColumnAssetRef, relat
 	if end < relativeOffset || end > ref.Length {
 		return nil, nil, fmt.Errorf("collections: column physical asset range offset=%d length=%d outside ref length=%d", relativeOffset, length, ref.Length)
 	}
+	if columnAssetCipherForRoot(c.rootDir) != nil {
+		plain, err := c.read(ref, nil)
+		if err != nil {
+			return nil, nil, err
+		}
+		if end > int64(len(plain)) {
+			return nil, nil, fmt.Errorf("collections: column physical asset range offset=%d length=%d outside decrypted length=%d", relativeOffset, length, len(plain))
+		}
+		sub := plain[relativeOffset:end]
+		rangeRef := ref
+		rangeRef.Offset = ref.Offset + relativeOffset
+		rangeRef.Length = length
+		handle, err := c.trackResourceRead(rangeRef, sub, mappedresource.SourceHeapCopy, "")
+		if err != nil {
+			return nil, nil, err
+		}
+		c.lastView = false
+		return sub, handle, nil
+	}
 	if ref.Offset > int64(^uint64(0)>>1)-relativeOffset {
 		return nil, nil, fmt.Errorf("collections: column physical asset range base offset=%d relative=%d overflows", ref.Offset, relativeOffset)
 	}
@@ -3576,6 +3737,9 @@ func (c *columnPhysicalAssetReadCache) readRangeHandle(ref ColumnAssetRef, relat
 		if raw, ok, err := reader.readView(rangeRef); err != nil {
 			return nil, nil, err
 		} else if ok {
+			if relativeOffset == 0 && hasColumnAssetEncryptedMagic(raw) {
+				return nil, nil, crypto.ErrMissingKeyRing
+			}
 			handle, err := c.trackResourceRead(rangeRef, raw, mappedresource.SourceMapped, "")
 			if err != nil {
 				return nil, nil, err
@@ -3592,6 +3756,9 @@ func (c *columnPhysicalAssetReadCache) readRangeHandle(ref ColumnAssetRef, relat
 	raw, err := readColumnPhysicalAssetFromReaderAtWithChecksum(reader.readerAt(), rangeRef, make([]byte, int(length)), false)
 	if err != nil {
 		return nil, nil, err
+	}
+	if relativeOffset == 0 && hasColumnAssetEncryptedMagic(raw) {
+		return nil, nil, crypto.ErrMissingKeyRing
 	}
 	var fallback mappedresource.FallbackReason
 	if c.returnViews {

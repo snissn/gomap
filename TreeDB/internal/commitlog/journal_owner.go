@@ -408,7 +408,7 @@ func openCommandJournalWithOwner(
 		closeOwnerOnErr()
 		return nil, err
 	}
-	if FixedWALCreationSupported() {
+	if FixedWALCreationSupported() && opts.Cipher == nil {
 		writer.fixedBudget = budget
 	}
 	writer.segmentSeq = opts.SegmentSeq

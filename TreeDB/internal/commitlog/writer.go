@@ -356,6 +356,9 @@ func NewWriterWithOptions(path string, opts Options) (*Writer, error) {
 			return nil, e
 		}
 		if info.Size() == 0 {
+			if opts.Cipher != nil {
+				opts.fixedCapacity = 0
+			}
 			selection = selectWALContainer(f, opts.fixedCapacity, opts.productionMediumPolicy, opts.preferExt4Stream)
 			if selection.fixed {
 				state, loadErr = initializeFixedWAL(&f, opts.fixedCapacity, nil)
@@ -427,6 +430,9 @@ func (w *Writer) SetCipher(c *crypto.FrameCipher) {
 		return
 	}
 	w.cipher = c
+	if c != nil {
+		w.fixedBudget = 0
+	}
 }
 
 // SetAADIdentity updates the (lane_id, segment_id) tuple bound into WAL AEAD AAD.
@@ -1347,9 +1353,9 @@ func (w *Writer) appendCommandV2Prepared(plan commandFrameV2Encoding) error {
 		return err
 	}
 	var err error
-	if w.fixed != nil {
+	if w.cipher == nil && w.fixed != nil {
 		err = w.appendFixedCommandV2Prepared(plan)
-	} else if len(plan.env.Payload) >= directCommandPayloadMinLen {
+	} else if w.cipher == nil && len(plan.env.Payload) >= directCommandPayloadMinLen {
 		// Emit large V2 command frames on stream segments via zero-copy
 		// writev([segHdr||frameHdr, payload, sections?]) instead of copying
 		// multi-MiB payloads through w.scratch and w.bw.
@@ -1511,7 +1517,7 @@ func (w *Writer) appendRawKVPointCommandV2Direct(class CommandDurabilityClass, l
 		return err
 	}
 	var err error
-	if w.fixed != nil {
+	if w.cipher == nil && w.fixed != nil {
 		err = w.appendFixedRawKVPointCommandV2Direct(class, lsn, baseAppliedLSN, op, key, value, revision, valueLen, payloadLen, size)
 	} else {
 		frame := encodeTrustedRawKVPointCommandFrameV2SizedTo(w.scratch[:0], class, lsn, baseAppliedLSN, op, key, value, revision, valueLen, payloadLen, size)
@@ -1599,6 +1605,18 @@ func (w *Writer) AppendRawKVSingleCommandDirect(lsn, baseAppliedLSN uint64, op R
 	if err := w.flushBufferedCommandFrames(); err != nil {
 		return err
 	}
+	if w.cipher != nil {
+		if cap(w.scratch) < size {
+			w.scratch = make([]byte, size)
+		}
+		frame, err := encodeRawKVSingleCommandFrameTo(w.scratch[:0:size], lsn, baseAppliedLSN, op)
+		if err != nil {
+			return err
+		}
+		frame = frame[:size]
+		w.scratch = frame
+		return w.writeRawSegmentWithChecksumNoPending(frame, 0)
+	}
 	total := segmentHeaderSize + size
 	if cap(w.scratch) < total {
 		w.scratch = make([]byte, total)
@@ -1649,6 +1667,17 @@ func (w *Writer) appendRawKVPointCommandDirectTrustedSizedWithRevision(lsn, base
 	}
 	total := segmentHeaderSize + size
 	if !w.canBufferCommandFrame(total) {
+		if w.cipher != nil {
+			if cap(w.scratch) < size {
+				w.scratch = make([]byte, size)
+			}
+			frame, err := encodeTrustedRawKVPointCommandFrameWithRevisionSizedTo(w.scratch[:size], lsn, baseAppliedLSN, op, key, value, revision, valueLen, payloadLen, size)
+			if err != nil {
+				return err
+			}
+			w.scratch = frame
+			return w.writeRawSegmentWithChecksumNoPending(frame, 0)
+		}
 		if cap(w.scratch) < total {
 			w.scratch = make([]byte, total)
 		}
@@ -1848,6 +1877,15 @@ func (w *Writer) appendRawKVBatchPayloadCommandDirect(lsn, baseAppliedLSN uint64
 	if err := w.flushBufferedCommandFrames(); err != nil {
 		return err
 	}
+	if w.cipher != nil {
+		if cap(w.scratch) < size {
+			w.scratch = make([]byte, size)
+		}
+		frame := w.scratch[:size]
+		fillRawKVCommandFrameHeader(frame[:commandFrameHeaderSize], lsn, baseAppliedLSN, len(payload))
+		copy(frame[commandFrameHeaderSize:], payload)
+		return w.writeRawSegmentWithChecksumNoPending(frame, 0)
+	}
 	var prefix [segmentHeaderSize + commandFrameHeaderSize]byte
 	frameHeader := prefix[segmentHeaderSize:]
 	fillRawKVCommandFrameHeader(frameHeader, lsn, baseAppliedLSN, len(payload))
@@ -1882,6 +1920,21 @@ func (w *Writer) appendRawKVBatchPayloadScanCommandDirect(lsn, baseAppliedLSN ui
 	}
 	if err := w.flushBufferedCommandFrames(); err != nil {
 		return err
+	}
+	if w.cipher != nil {
+		if cap(w.scratch) < size {
+			w.scratch = make([]byte, size)
+		}
+		frame := w.scratch[:size]
+		fillRawKVCommandFrameHeader(frame[:commandFrameHeaderSize], lsn, baseAppliedLSN, plan.PayloadLen)
+		n, err := writeRawKVBatchPayloadTo(frame[commandFrameHeaderSize:], plan, scan)
+		if err != nil {
+			return err
+		}
+		if n != plan.PayloadLen {
+			return ErrCorrupt
+		}
+		return w.writeRawSegmentWithChecksumNoPending(frame, 0)
 	}
 	var prefix [segmentHeaderSize + commandFrameHeaderSize]byte
 	frameHeader := prefix[segmentHeaderSize:]
@@ -1952,6 +2005,15 @@ func (w *Writer) appendCommandPayloadDirectTrusted(lsn, baseAppliedLSN uint64, k
 	}
 	if err := w.flushBufferedCommandFrames(); err != nil {
 		return err
+	}
+	if w.cipher != nil {
+		if cap(w.scratch) < size {
+			w.scratch = make([]byte, size)
+		}
+		frame := w.scratch[:size]
+		fillTrustedCommandFrameHeader(frame[:commandFrameHeaderSize], lsn, baseAppliedLSN, kind, scope, format, len(payload))
+		copy(frame[commandFrameHeaderSize:], payload)
+		return w.writeRawSegmentWithChecksumNoPending(frame, 0)
 	}
 	var prefix [segmentHeaderSize + commandFrameHeaderSize]byte
 	frameHeader := prefix[segmentHeaderSize:]

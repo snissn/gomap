@@ -8,6 +8,7 @@ import (
 	"os"
 
 	"github.com/snissn/gomap/TreeDB/internal/crc"
+	"github.com/snissn/gomap/TreeDB/internal/crypto"
 	"github.com/snissn/gomap/TreeDB/internal/limits"
 	templ "github.com/snissn/gomap/TreeDB/template"
 )
@@ -30,6 +31,13 @@ type SegmentCompressionIDs struct {
 // false, frame bodies are streamed through CRC verification into a small fixed
 // buffer without decompressing or allocating per-record payloads.
 func ScanSegmentCompressionIDs(path string, fileID uint32, scanTemplates bool, dictLookup DictLookup) (SegmentCompressionIDs, error) {
+	return ScanSegmentCompressionIDsWithCipher(path, fileID, scanTemplates, dictLookup, nil)
+}
+
+// ScanSegmentCompressionIDsWithCipher scans a value-log or leaf-log segment
+// with an optional FrameCipher for decrypting encrypted grouped frames when
+// scanTemplates is true.
+func ScanSegmentCompressionIDsWithCipher(path string, fileID uint32, scanTemplates bool, dictLookup DictLookup, fc *crypto.FrameCipher) (SegmentCompressionIDs, error) {
 	var res SegmentCompressionIDs
 	if path == "" {
 		return res, errors.New("valuelog: empty segment path")
@@ -50,7 +58,7 @@ func ScanSegmentCompressionIDs(path string, fileID uint32, scanTemplates bool, d
 	if !scanTemplates {
 		return scanSegmentDictIDs(f)
 	}
-	return scanSegmentDictAndTemplateIDs(f, fileID, dictLookup)
+	return scanSegmentDictAndTemplateIDs(f, fileID, dictLookup, fc)
 }
 
 func discardAndUpdateCRC(r io.Reader, n int64, sum uint32, scratch []byte) (uint32, error) {
@@ -159,13 +167,15 @@ func scanSegmentDictIDs(f *os.File) (SegmentCompressionIDs, error) {
 	return res, nil
 }
 
-func scanSegmentDictAndTemplateIDs(f *os.File, _ uint32, dictLookup DictLookup) (SegmentCompressionIDs, error) {
+func scanSegmentDictAndTemplateIDs(f *os.File, fileID uint32, dictLookup DictLookup, fc *crypto.FrameCipher) (SegmentCompressionIDs, error) {
 	var res SegmentCompressionIDs
 	br := bufio.NewReaderSize(f, 64<<10)
 	var hdr [HeaderSize]byte
 	var payloadBuf []byte
+	var recordOffset uint64
 
 	for {
+		frameOffset := recordOffset
 		_, err := io.ReadFull(br, hdr[:])
 		if err != nil {
 			if errors.Is(err, io.EOF) {
@@ -187,6 +197,7 @@ func scanSegmentDictAndTemplateIDs(f *os.File, _ uint32, dictLookup DictLookup) 
 		}
 		res.RecordsScanned++
 		valueLen := int(valueLenU32)
+		recordOffset += uint64(HeaderSize) + uint64(valueLen)
 		if cap(payloadBuf) < valueLen {
 			payloadBuf = make([]byte, valueLen)
 		}
@@ -229,7 +240,7 @@ func scanSegmentDictAndTemplateIDs(f *os.File, _ uint32, dictLookup DictLookup) 
 		if limits.MaxRecordSize > 0 && int64(rawLen) > limits.MaxRecordSize {
 			return res, ErrRecordTooLarge
 		}
-		raw, err := decodeFramePayload(frameHeader, framePayload, dictLookup, rawLen)
+		raw, err := decodeFramePayloadWithCipher(frameHeader, framePayload, dictLookup, fc, fileID, frameOffset, rawLen)
 		if err != nil {
 			return res, err
 		}

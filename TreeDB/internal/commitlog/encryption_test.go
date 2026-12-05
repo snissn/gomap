@@ -123,3 +123,117 @@ func TestCommitLogEncryptionRoundTripTamperAndFailClosed(t *testing.T) {
 	}
 	_ = rTamper.Close()
 }
+
+func TestCommitLogEncryptionDirectAndLargeV2CommandPaths(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "commit-l0-000001.log")
+	fc := testWALFrameCipher(t, 3, 0x41)
+
+	w, err := NewWriterWithOptions(path, Options{
+		fixedCapacity: fixedWALDefaultCapacity,
+		Cipher:        fc,
+		LaneID:        0,
+		SegmentID:     1,
+	})
+	if err != nil {
+		t.Fatalf("NewWriterWithOptions: %v", err)
+	}
+	if w.fixed != nil {
+		t.Fatalf("expected encrypted writer to select stream WAL instead of fixed container")
+	}
+
+	// 1. Unbuffered AppendRawKVPointCommandDirectTrusted (DeferredCommandBufferSize == 0).
+	pointKey := []byte("enc-direct-trusted-key-1")
+	pointVal := []byte("enc-direct-trusted-secret-value-12345")
+	if err := w.AppendRawKVPointCommandDirectTrusted(1, 0, RawKVOpSet, pointKey, pointVal); err != nil {
+		t.Fatalf("AppendRawKVPointCommandDirectTrusted: %v", err)
+	}
+
+	// 2. Large V2 command payload (>= 64 KiB, hitting directCommandPayloadMinLen).
+	largeMarker := []byte("enc-large-v2-command-secret-payload-987654321-")
+	largeVal := bytes.Repeat(largeMarker, (70<<10)/len(largeMarker)+1)
+	largePayload, err := EncodeRawKVBatchPayload([]RawKVOperation{
+		{Op: RawKVOpSet, Key: []byte("large-k"), Value: largeVal},
+	})
+	if err != nil {
+		t.Fatalf("EncodeRawKVBatchPayload: %v", err)
+	}
+	if len(largePayload) < directCommandPayloadMinLen {
+		t.Fatalf("expected large payload >= %d, got %d", directCommandPayloadMinLen, len(largePayload))
+	}
+	if err := w.AppendCommandV2(CommandEnvelope{
+		Version:         CommandFrameVersionV2,
+		DurabilityClass: CommandDurabilityDurable,
+		Kind:            CommandKindRawKVBatch,
+		Scope:           CommandScopeRawKV,
+		LSN:             2,
+		BaseAppliedLSN:  1,
+		PayloadFormat:   PayloadFormatRawKVBatchV1,
+		Payload:         largePayload,
+	}); err != nil {
+		t.Fatalf("AppendCommandV2(large): %v", err)
+	}
+
+	// 3. AppendRawKVBatchPayloadCommandDirectTrusted with >= 64 KiB payload.
+	batchMarker := []byte("enc-batch-direct-secret-payload-555555-")
+	batchVal := bytes.Repeat(batchMarker, (70<<10)/len(batchMarker)+1)
+	batchPayload, err := EncodeRawKVBatchPayload([]RawKVOperation{
+		{Op: RawKVOpSet, Key: []byte("batch-k"), Value: batchVal},
+	})
+	if err != nil {
+		t.Fatalf("EncodeRawKVBatchPayload(batch): %v", err)
+	}
+	if err := w.AppendRawKVBatchPayloadCommandDirectTrusted(3, 2, batchPayload); err != nil {
+		t.Fatalf("AppendRawKVBatchPayloadCommandDirectTrusted: %v", err)
+	}
+
+	if err := w.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	rawDisk, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("ReadFile: %v", err)
+	}
+	for _, needle := range [][]byte{pointKey, pointVal, largeMarker, batchMarker} {
+		if bytes.Contains(rawDisk, needle) {
+			t.Fatalf("plaintext %q leaked in encrypted command WAL on disk", needle)
+		}
+	}
+
+	// Recover all 3 command frames with matching cipher.
+	r, err := NewReaderWithOptions(path, Options{Cipher: fc, LaneID: 0, SegmentID: 1})
+	if err != nil {
+		t.Fatalf("NewReaderWithOptions: %v", err)
+	}
+	defer func() { _ = r.Close() }()
+
+	env1, err := r.ReadCommandFrame()
+	if err != nil || env1.LSN != 1 {
+		t.Fatalf("ReadCommandFrame(1) = LSN %d, err=%v", env1.LSN, err)
+	}
+	ops1, err := DecodeRawKVBatchPayload(env1.Payload)
+	if err != nil || len(ops1) != 1 || !bytes.Equal(ops1[0].Key, pointKey) || !bytes.Equal(ops1[0].Value, pointVal) {
+		t.Fatalf("DecodeRawKVBatchPayload(1) = %+v, err=%v", ops1, err)
+	}
+
+	env2, err := r.ReadCommandFrame()
+	if err != nil || env2.LSN != 2 || !bytes.Equal(env2.Payload, largePayload) {
+		t.Fatalf("ReadCommandFrame(2) = LSN %d payloadLen=%d err=%v", env2.LSN, len(env2.Payload), err)
+	}
+
+	env3, err := r.ReadCommandFrame()
+	if err != nil || env3.LSN != 3 || !bytes.Equal(env3.Payload, batchPayload) {
+		t.Fatalf("ReadCommandFrame(3) = LSN %d payloadLen=%d err=%v", env3.LSN, len(env3.Payload), err)
+	}
+
+	// Fail closed without cipher.
+	rNoKey, err := NewReaderWithOptions(path, Options{})
+	if err != nil {
+		t.Fatalf("NewReaderWithOptions(noKey): %v", err)
+	}
+	if _, err := rNoKey.ReadCommandFrame(); !errors.Is(err, crypto.ErrMissingKeyRing) {
+		t.Fatalf("ReadCommandFrame(noKey) err=%v want ErrMissingKeyRing", err)
+	}
+	_ = rNoKey.Close()
+}

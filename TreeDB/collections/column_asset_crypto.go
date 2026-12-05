@@ -5,6 +5,7 @@ import "github.com/snissn/gomap/TreeDB/internal/crypto"
 const (
 	columnAssetEncryptedHeaderLen = 5
 	columnAssetEncryptedVersion   = byte(1)
+	columnAssetEncryptedOverhead  = int64(columnAssetEncryptedHeaderLen + crypto.FrameOverhead)
 )
 
 var columnAssetEncryptedMagic = [4]byte{'T', 'C', 'A', 'E'}
@@ -25,13 +26,32 @@ func columnAssetCipherForRoot(rootDir string) *crypto.FrameCipher {
 	return crypto.DirCipher(rootDir)
 }
 
-func hasColumnAssetEncryptedEnvelope(raw []byte) bool {
-	return len(raw) >= columnAssetEncryptedHeaderLen+crypto.FrameOverhead &&
+func hasColumnAssetEncryptedMagic(raw []byte) bool {
+	return len(raw) >= columnAssetEncryptedHeaderLen &&
 		raw[0] == columnAssetEncryptedMagic[0] &&
 		raw[1] == columnAssetEncryptedMagic[1] &&
 		raw[2] == columnAssetEncryptedMagic[2] &&
 		raw[3] == columnAssetEncryptedMagic[3] &&
 		raw[4] == columnAssetEncryptedVersion
+}
+
+func hasColumnAssetEncryptedEnvelope(raw []byte) bool {
+	return len(raw) >= columnAssetEncryptedHeaderLen+crypto.FrameOverhead &&
+		hasColumnAssetEncryptedMagic(raw)
+}
+
+func columnAssetMatchesDecryptedRefLen(plainLen int64, ref ColumnAssetRef) bool {
+	return plainLen == ref.Length || plainLen+columnAssetEncryptedOverhead == ref.Length
+}
+
+func columnAssetMatchesDecryptedRef(raw []byte, ref ColumnAssetRef) (encrypted bool, ok bool) {
+	if int64(len(raw)) == ref.Length {
+		return false, true
+	}
+	if int64(len(raw))+columnAssetEncryptedOverhead == ref.Length {
+		return true, true
+	}
+	return false, false
 }
 
 // SealColumnAssetBlock encrypts a .tca asset payload with AAD bound to
