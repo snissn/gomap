@@ -285,6 +285,8 @@ typedef struct ColTableMeta {
   char vector_col[64];
   uint32_t vector_dim;
   char vector_metric[32];
+  char vector_quant[64];
+  uint32_t vector_rerank_candidates;
   char doc_format[32];
 
   int ncols;
@@ -388,7 +390,11 @@ static void col_load_meta(Relation rel, ColTableMeta *m) {
       int mc = parse_metric_code(v);
       copy_opt_checked(m->vector_metric, sizeof(m->vector_metric), k,
                        mc >= 0 ? canonical_metric_name(mc) : v);
-    } else if (strcmp(k, "document_format") == 0)
+    } else if (strcmp(k, "vector_quant") == 0)
+      copy_opt_checked(m->vector_quant, sizeof(m->vector_quant), k, v);
+    else if (strcmp(k, "vector_rerank_candidates") == 0)
+      m->vector_rerank_candidates = (uint32_t)strtoul(v, NULL, 10);
+    else if (strcmp(k, "document_format") == 0)
       copy_opt_checked(m->doc_format, sizeof(m->doc_format), k, v);
   }
   if (m->vector_col[0] && !m->vector_metric[0])
@@ -526,6 +532,8 @@ static uint64_t col_meta_spec_hash(const ColTableMeta *m) {
   h = fnv1a_str(h, m->vector_col);
   h = fnv1a_bytes(h, &m->vector_dim, sizeof(m->vector_dim));
   h = fnv1a_str(h, m->vector_metric);
+  h = fnv1a_str(h, m->vector_quant);
+  h = fnv1a_bytes(h, &m->vector_rerank_candidates, sizeof(m->vector_rerank_candidates));
   h = fnv1a_bytes(h, &m->ncols, sizeof(m->ncols));
   for (int i = 0; i < m->ncols; i++) {
     h = fnv1a_str(h, m->col_names[i]);
@@ -633,6 +641,10 @@ static uint32_t col_ensure_open(const ColTableMeta *m, bool write,
     wb_u16str(&wb, m->col_names[i]);
     wb_u8(&wb, m->col_types[i]);
     wb_u8(&wb, m->col_notnull[i] ? 1 : 0);
+  }
+  if (m->vector_quant[0] || m->vector_rerank_candidates > 0) {
+    wb_u16str(&wb, m->vector_quant);
+    wb_u32(&wb, m->vector_rerank_candidates);
   }
 
   const unsigned char *resp = NULL;
@@ -2317,6 +2329,9 @@ static void build_and_send_query_open(ForeignScanState *node, CollScanState *s,
         wb_u32(&wb, bits);
       }
     }
+    wb_u16str(&wb, treedb_ipc_vector_query_mode ? treedb_ipc_vector_query_mode : "");
+    wb_u16str(&wb, treedb_ipc_vector_quant_index ? treedb_ipc_vector_quant_index : "");
+    wb_u32(&wb, (uint32_t)(treedb_ipc_vector_rerank_candidates > 0 ? treedb_ipc_vector_rerank_candidates : 0));
   }
 
   if (always_false && !explain_only) {

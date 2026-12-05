@@ -1921,3 +1921,54 @@ func TestCollectionSortKeyFallbackPreservesDescAndFloat8(t *testing.T) {
 		})
 	}
 }
+
+func TestCollectionVectorQuantOptionsAndQueryModeResolution(t *testing.T) {
+	defs, norm, err := parseVectorQuantOpt("scalar_u8, rabitq_1bit, sq8")
+	if err != nil {
+		t.Fatalf("parseVectorQuantOpt: %v", err)
+	}
+	if norm != "scalar_u8,rabitq_1bit" || len(defs) != 2 {
+		t.Fatalf("norm=%q len=%d want scalar_u8,rabitq_1bit len=2", norm, len(defs))
+	}
+	if _, _, err := parseVectorQuantOpt("bogus"); err == nil {
+		t.Fatal("expected error for unknown vector_quant codec")
+	}
+
+	spec := fdwTableSpec{
+		Store:        "vq_test",
+		Engine:       wireEngineVector,
+		PKIdx:        0,
+		VectorCol:    "emb",
+		VectorDim:    16,
+		VectorMetric: "cosine",
+		VectorQuant:  "scalar_u8,rabitq_1bit",
+		Columns: []fdwColumnSpec{
+			{Name: "id", Type: colTypeInt8, NotNull: true},
+			{Name: "emb", Type: colTypeFloat4Array, NotNull: true},
+		},
+	}
+	if _, err := normalizeTableSpec(spec); err != nil {
+		t.Fatalf("normalizeTableSpec valid cosine quant: %v", err)
+	}
+	badL2 := spec
+	badL2.VectorMetric = "l2"
+	if _, err := normalizeTableSpec(badL2); err == nil {
+		t.Fatal("expected error for vector_quant with l2 metric")
+	}
+
+	mode, qIdx, rerank, err := resolveVectorQueryModeOptions(spec, "auto", "", 0, 10)
+	if err != nil || mode != collections.VectorIndexQueryModeQuantizedRerank || qIdx != "scalar_u8" || rerank != 64 {
+		t.Fatalf("auto got (%q,%q,%d,%v)", mode, qIdx, rerank, err)
+	}
+	mode, qIdx, rerank, err = resolveVectorQueryModeOptions(spec, "quantized_rerank", "rabitq", 96, 10)
+	if err != nil || mode != collections.VectorIndexQueryModeQuantizedRerank || qIdx != "rabitq_1bit" || rerank != 96 {
+		t.Fatalf("rabitq got (%q,%q,%d,%v)", mode, qIdx, rerank, err)
+	}
+	mode, qIdx, rerank, err = resolveVectorQueryModeOptions(spec, "exact", "", 0, 10)
+	if err != nil || mode != collections.VectorIndexQueryModeExact || qIdx != "" || rerank != 0 {
+		t.Fatalf("exact got (%q,%q,%d,%v)", mode, qIdx, rerank, err)
+	}
+	if _, _, _, err := resolveVectorQueryModeOptions(spec, "quantized_rerank", "missing", 0, 10); err == nil {
+		t.Fatal("expected error for undeclared vector_quant_index")
+	}
+}
