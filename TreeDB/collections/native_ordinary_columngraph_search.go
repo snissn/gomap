@@ -635,7 +635,7 @@ func (c *Collection) searchNativeVectorWithBufferReadView(opts VectorIndexSearch
 	if err := validateCollectionVectorIndexSearchWithBufferOptions(opts, buffer); err != nil {
 		return response, nil, err
 	}
-	view, err := c.OpenCollectionReadView()
+	view, err := c.openCollectionReadViewUnchecked()
 	if err != nil {
 		buffer.Reset()
 		return response, nil, err

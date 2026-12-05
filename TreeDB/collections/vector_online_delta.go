@@ -1817,7 +1817,7 @@ func (c *Collection) populateOnlineVectorResultDocuments(results []VectorIndexSe
 	if len(results) == 0 {
 		return nil
 	}
-	view, err := c.OpenCollectionReadView()
+	view, err := c.openCollectionReadViewUnchecked()
 	if err != nil {
 		return err
 	}

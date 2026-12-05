@@ -200,6 +200,10 @@ type CollectionReadView struct {
 	orderedPointRowRefs             bool // ephemeral GetInto and bounded range views avoid a full part lookup map
 	validatedPointRowRefs           *columnPhysicalScanSnapshotView
 	forceAssetReadAtFallbackForTest bool
+	rlsEnforce                      bool
+	rlsCtx                          context.Context
+	rlsPrincipal                    Principal
+	rlsPolicy                       RLSPolicy
 }
 
 // Meta returns an owned copy of metadata from this view's captured catalog,
@@ -222,6 +226,21 @@ func (v *CollectionReadView) Meta() (CollectionMeta, error) {
 // pinned snapshot and returns the collection's DocumentFormat from the same
 // captured catalog.
 func (v *CollectionReadView) GetIntoWithFormat(documentID []byte, dst []byte) ([]byte, DocumentFormat, bool, error) {
+	out, format, found, err := v.getIntoWithFormatUnchecked(documentID, dst)
+	if err != nil || !found || v == nil || !v.rlsEnforce || v.collection == nil {
+		return out, format, found, err
+	}
+	allowed, rlsErr := v.collection.CheckRLSRead(v.rlsCtx, v.rlsPrincipal, v.rlsPolicy, out)
+	if rlsErr != nil {
+		return dst[:0], format, false, rlsErr
+	}
+	if !allowed {
+		return dst[:0], format, false, nil
+	}
+	return out, format, true, nil
+}
+
+func (v *CollectionReadView) getIntoWithFormatUnchecked(documentID []byte, dst []byte) ([]byte, DocumentFormat, bool, error) {
 	if len(documentID) == 0 {
 		return dst[:0], "", false, errors.New("collections: document id cannot be empty")
 	}
@@ -354,6 +373,46 @@ func (v *CollectionReadView) VisitIndexRangeIDs(indexName string, opts IndexRang
 // Collection.Get visibility at open time; later writes are not visible through
 // the view.
 func (c *Collection) OpenCollectionReadView() (*CollectionReadView, error) {
+	if c.RLSEnabled() {
+		return nil, ErrRLSMissingPrincipal
+	}
+	return c.openCollectionReadViewUnchecked()
+}
+
+// OpenCollectionReadViewContext opens a snapshot-bound document materializer
+// after enforcing the collection's RLS principal requirement (failing closed
+// when RLS is enabled and the context lacks an authorized principal).
+func (c *Collection) OpenCollectionReadViewContext(ctx context.Context) (*CollectionReadView, error) {
+	var (
+		enforce   bool
+		principal Principal
+		policy    RLSPolicy
+	)
+	if c.RLSEnabled() {
+		p, pol, bypass, err := c.ResolveRLSPrincipal(ctx)
+		if err != nil {
+			return nil, err
+		}
+		if !bypass {
+			enforce = true
+			principal = p
+			policy = pol
+		}
+	}
+	view, err := c.openCollectionReadViewUnchecked()
+	if err != nil {
+		return nil, err
+	}
+	if enforce {
+		view.rlsEnforce = true
+		view.rlsCtx = ctx
+		view.rlsPrincipal = principal
+		view.rlsPolicy = policy
+	}
+	return view, nil
+}
+
+func (c *Collection) openCollectionReadViewUnchecked() (*CollectionReadView, error) {
 	if c != nil && c.nativeJSON != nil {
 		return c.openNativeReadView()
 	}
@@ -393,7 +452,10 @@ func (c *Collection) OpenCollectionReadView() (*CollectionReadView, error) {
 // validates it against the opaque combined native publication identity carried
 // by response. The identity is intentionally not part of the public wire shape.
 func (c *Collection) OpenCollectionReadViewForVectorIndexSearch(response VectorIndexSearchResponse) (*CollectionReadView, error) {
-	view, err := c.OpenCollectionReadView()
+	if c.RLSEnabled() {
+		return nil, ErrRLSMissingPrincipal
+	}
+	view, err := c.openCollectionReadViewUnchecked()
 	if err != nil {
 		return nil, err
 	}
@@ -444,6 +506,9 @@ func (c *Collection) OpenCollectionReadViewForVectorIndexSearch(response VectorI
 // SearchVectorIndexWithBufferReadView searches and opens the matching document
 // snapshot while excluding coverage mutations across the combined operation.
 func (c *Collection) SearchVectorIndexWithBufferReadView(opts VectorIndexSearchOptions, buffer *VectorIndexSearchBuffer) (VectorIndexSearchResponse, *CollectionReadView, error) {
+	if c.RLSEnabled() {
+		return VectorIndexSearchResponse{}, nil, ErrRLSMissingPrincipal
+	}
 	if opts.AllowedDocIDs != nil {
 		if buffer != nil {
 			buffer.Reset()
@@ -536,6 +601,45 @@ func (v *CollectionReadView) Close() error {
 // FetchDocumentsByID materializes full documents for ids in input order. Missing
 // documents produce Found=false results without failing the whole fetch.
 func (v *CollectionReadView) FetchDocumentsByID(ids [][]byte, opts DocumentFetchOptions) (DocumentFetchResponse, error) {
+	if v != nil && v.rlsEnforce && v.collection != nil {
+		resp, err := v.fetchDocumentsByIDUnchecked(ids, opts)
+		if err != nil {
+			return resp, err
+		}
+		for i := range resp.Results {
+			if !resp.Results[i].Found {
+				continue
+			}
+			checkDoc := resp.Results[i].Document
+			if len(opts.IncludePaths) > 0 || len(opts.ExcludePaths) > 0 {
+				var found bool
+				checkDoc, _, found, err = v.getIntoWithFormatUnchecked(resp.Results[i].ID, nil)
+				if err != nil {
+					return DocumentFetchResponse{}, err
+				}
+				if !found {
+					resp.Results[i].Found = false
+					resp.Results[i].Document = nil
+					resp.Results[i].RowRef = DocumentRowRef{}
+					continue
+				}
+			}
+			allowed, rlsErr := v.collection.CheckRLSRead(v.rlsCtx, v.rlsPrincipal, v.rlsPolicy, checkDoc)
+			if rlsErr != nil {
+				return DocumentFetchResponse{}, rlsErr
+			}
+			if !allowed {
+				resp.Results[i].Found = false
+				resp.Results[i].Document = nil
+				resp.Results[i].RowRef = DocumentRowRef{}
+			}
+		}
+		return resp, nil
+	}
+	return v.fetchDocumentsByIDUnchecked(ids, opts)
+}
+
+func (v *CollectionReadView) fetchDocumentsByIDUnchecked(ids [][]byte, opts DocumentFetchOptions) (DocumentFetchResponse, error) {
 	if v != nil && v.nativeRead != nil {
 		return v.fetchNativeDocuments(ids, opts)
 	}

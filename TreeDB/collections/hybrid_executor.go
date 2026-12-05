@@ -110,7 +110,7 @@ func (c *Collection) searchHybridWithCandidateBudgetPolicy(opts HybridSearchOpti
 
 	var baseState hybridSearchStateToken
 	if c.nativeJSON != nil {
-		view, openErr := c.OpenCollectionReadView()
+		view, openErr := c.openCollectionReadViewUnchecked()
 		if openErr != nil {
 			return hybridSearchFailClosed(response, HybridFailClosedReasonSnapshotMismatch, openErr)
 		}
@@ -1451,7 +1451,7 @@ func (c *Collection) hybridFetchResultDocuments(response *HybridSearchResponse, 
 	if response == nil || len(response.Results) == 0 {
 		return nil
 	}
-	view, err := c.OpenCollectionReadView()
+	view, err := c.openCollectionReadViewUnchecked()
 	if err != nil {
 		return fmt.Errorf("%w: hybrid final document read view unavailable: %w", ErrHybridSearchIndexUnavailable, err)
 	}

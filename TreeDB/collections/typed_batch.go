@@ -133,6 +133,9 @@ func newTrustedTypedProjection(meta CollectionMeta, ids, retained [][]byte, colu
 // Scalar/text indexes are maintained immediately; column_graph serving remains
 // subject to its existing explicit rebuild and insert-only base restrictions.
 func (c *Collection) InsertTypedBatchWithStats(ids, retained [][]byte, columns []TypedColumnBatch) ([][]byte, CollectionInsertStats, error) {
+	if c.RLSEnabled() {
+		return nil, CollectionInsertStats{}, ErrRLSMissingPrincipal
+	}
 	if c != nil && c.nativeJSON != nil {
 		return c.nativeInsertTypedBatch(ids, retained, columns)
 	}
@@ -242,6 +245,9 @@ func typedDeclaredValuesEqual(values, wanted []columnDeclaredValue) (bool, error
 // all replacements are atomic.
 // A commit-ambiguous error can mean the durable mutation was accepted.
 func (c *Collection) ReplaceTypedBatch(ids, retained [][]byte, columns []TypedColumnBatch) ([]UpdateBatchResult, error) {
+	if c.RLSEnabled() {
+		return nil, ErrRLSMissingPrincipal
+	}
 	if c != nil && c.nativeJSON != nil {
 		return c.nativeReplaceTypedBatch(ids, retained, columns)
 	}

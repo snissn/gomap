@@ -613,7 +613,7 @@ func (c *Collection) searchVectorIndexFilteredUnchecked(ctx context.Context, opt
 			var ownsSnap bool
 			if opts.IncludeDocuments {
 				var rvErr error
-				readView, rvErr = c.OpenCollectionReadView()
+				readView, rvErr = c.openCollectionReadViewUnchecked()
 				if rvErr != nil {
 					return resp, rvErr
 				}
@@ -702,7 +702,7 @@ func (c *Collection) searchVectorIndexFilteredUnchecked(ctx context.Context, opt
 	} else if opts.IncludeDocuments && len(allowSet.IDs) > 0 {
 		for attempt := 0; attempt < 3; attempt++ {
 			var rvErr error
-			readView, rvErr = c.OpenCollectionReadView()
+			readView, rvErr = c.openCollectionReadViewUnchecked()
 			if rvErr != nil {
 				return resp, rvErr
 			}
@@ -968,7 +968,7 @@ func (c *Collection) populateFilteredVectorResultDocuments(ctx context.Context, 
 	}
 	if view == nil {
 		var err error
-		view, err = c.OpenCollectionReadView()
+		view, err = c.openCollectionReadViewUnchecked()
 		if err != nil {
 			return err
 		}
@@ -1022,7 +1022,7 @@ func (c *Collection) searchNativeVectorFilteredOwned(ctx context.Context, opts V
 
 	scalarIDs := sortedScalarIDs(&allowSet)
 
-	view, err := c.OpenCollectionReadView()
+	view, err := c.openCollectionReadViewUnchecked()
 	if err != nil {
 		return response, err
 	}
@@ -1090,7 +1090,7 @@ func (c *Collection) CaptureStateToken() (CollectionStateToken, error) {
 		return CollectionStateToken{}, errCollectionNil
 	}
 	if c.nativeJSON != nil {
-		view, err := c.OpenCollectionReadView()
+		view, err := c.openCollectionReadViewUnchecked()
 		if err != nil {
 			return CollectionStateToken{}, err
 		}

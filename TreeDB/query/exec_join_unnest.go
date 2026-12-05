@@ -399,7 +399,7 @@ func (cp *CompiledPlan) applyLookup(
 	}
 
 	maxMem := cp.opts.effectiveMaxMemoryBytes()
-	foreignView, err := foreignCol.OpenCollectionReadView()
+	foreignView, err := foreignCol.OpenCollectionReadViewContext(ctx)
 	if err != nil {
 		return nil, err
 	}

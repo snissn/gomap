@@ -25,7 +25,7 @@ var errHybridVectorAllowSetScanBudgetExceeded = errors.New("collections: hybrid 
 // materialization or unavailable vector-index state.
 func (c *Collection) SearchHybridVectorCandidates(query HybridVectorQuery) (HybridCandidateResponse, error) {
 	if c != nil && c.nativeJSON != nil && c.typedGraphServingPolicy() == nil {
-		view, err := c.OpenCollectionReadView()
+		view, err := c.openCollectionReadViewUnchecked()
 		if err != nil {
 			return HybridCandidateResponse{}, err
 		}
