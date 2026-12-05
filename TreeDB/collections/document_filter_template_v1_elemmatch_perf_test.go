@@ -29,7 +29,10 @@ func encodeTestTemplateV1Doc(tb testing.TB, docJSON string) ([]byte, *StoredDocu
 		cleanup()
 		tb.Fatalf("NewStoredDocumentJSONMaterializer: %v", err)
 	}
-	return stored, mat, cleanup
+	return stored, mat, func() {
+		_ = mat.Close()
+		cleanup()
+	}
 }
 
 func TestDocumentFilterTemplateV1ElemMatchEdgeCases(t *testing.T) {
