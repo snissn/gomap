@@ -1347,7 +1347,7 @@ func testCachedRepeatedRewriteVacuumLeafRefsRemainReopenable(t *testing.T, disab
 		rounds = 4
 		postRoundWrites = 768
 		if runtime.GOOS == "windows" {
-			seedBatches = 4
+			seedBatches = 8
 			rounds = 3
 			postRoundWrites = 512
 		}
