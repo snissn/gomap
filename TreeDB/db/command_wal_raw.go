@@ -3086,7 +3086,7 @@ func (db *DB) appendRawKVPointCommandWALV2Direct(op commitlog.RawKVOp, key, valu
 			}
 			return lsn, err
 		}
-		if capturedDurable && db.commandJournalPool == nil {
+		if capturedDurable && (db.commandJournalPool == nil || db.commandJournalPool.EmittedDurableLSN() >= lsn) {
 			commandWALStoreMax(&db.commandWALDurableMarkerLSN, lsn)
 		}
 		db.observeCommandWALAccepted(lsn)
@@ -3617,7 +3617,7 @@ func (db *DB) appendCommandWALIntentWithTiming(intent *commandWALBatchIntent, sy
 		}
 		return lsn, err
 	}
-	if intent.capturedDurable && (db.commandJournalPool == nil || intent.kind == commitlog.CommandKindDurablePrefixBarrier) {
+	if intent.capturedDurable && (db.commandJournalPool == nil || intent.kind == commitlog.CommandKindDurablePrefixBarrier || db.commandJournalPool.EmittedDurableLSN() >= lsn) {
 		commandWALStoreMax(&db.commandWALDurableMarkerLSN, lsn)
 	}
 	actualSync := sync
