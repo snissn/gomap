@@ -25,10 +25,20 @@ func nativeSourceRequirementStateCapacityV2(decoded uint64) uint64 {
 	return memtable.COWAllocationCharge(columnVectorIndexStateMaxInlineRecordBytes) + 3*memtable.COWAllocationCharge(decoded) + memtable.COWAllocationCharge((decoded/120)*uint64(unsafe.Sizeof(columnVectorIndexStateAssetSnapshot{}))) + memtable.COWAllocationCharge((decoded/120)*128)
 }
 
+func nativeSourceRequirementLeafSlotCapacityV2() uint64 {
+	const maxRaw = uint64(valuelog.MaxFrameK * page.PageSize)
+	const maxPayload = uint64(2 << 20)
+	blockSizes, _ := valuelog.COWBlockDecoderRetentionSizes(valuelog.BlockCodecLZ4, maxRaw, maxPayload)
+	blockCharge, _ := nativeCOWDecoderCharge(blockSizes, maxPayload, maxRaw, 0)
+	zstdSizes, _ := valuelog.COWBoundedDecoderRetentionSizes(maxRaw, maxPayload, max(maxRaw, 2048))
+	zstdCharge, _ := nativeCOWDecoderCharge(zstdSizes, maxPayload, maxRaw, 0)
+	// Reserve 640 KiB for COWBoundedDecoder internal bounded + fast zstd tables.
+	zstdCharge += 640 << 10
+	return max(blockCharge, zstdCharge)
+}
+
 func nativeSourceRequirementCapacityForStateV2(decoded uint64) uint64 {
-	leaf := memtable.COWAllocationCharge(2<<20) + memtable.COWAllocationCharge(valuelog.MaxFrameK*page.PageSize)
-	sizes, _ := valuelog.COWBlockDecoderRetentionSizes(valuelog.BlockCodecLZ4, valuelog.MaxFrameK*page.PageSize, 2<<20)
-	leaf += memtable.COWAllocationCharge(sizes.OwnerWrapper)
+	leaf := nativeSourceRequirementLeafSlotCapacityV2()
 	// The same maintained sixteen-copy record envelope, but only ONE bounded
 	// inline standard asset record per slot rather than a historical array.
 	record := 16 * (memtable.COWAllocationCharge(uint64(unsafe.Sizeof(columnManifestRecord{}))) + 2*memtable.COWAllocationCharge(3000) + preparedSemanticStreamMapEntryReserveBytes)
@@ -64,8 +74,7 @@ func (s *nativeSourceRequirementStreamV2) readLeaf(ptr page.LeafLogPtr, dst []by
 	return readNativeSnapshotLeafWithAdmission(s.snapshot, 2<<20, func(n uint64) (func(), error) {
 		// The containing original receipt already owns both independent maximum
 		// input/raw/codec slots. Inspection precedes allocation, never new admission.
-		sizes, _ := valuelog.COWBlockDecoderRetentionSizes(valuelog.BlockCodecLZ4, valuelog.MaxFrameK*page.PageSize, 2<<20)
-		maximum := memtable.COWAllocationCharge(2<<20) + memtable.COWAllocationCharge(valuelog.MaxFrameK*page.PageSize) + memtable.COWAllocationCharge(sizes.OwnerWrapper)
+		maximum := nativeSourceRequirementLeafSlotCapacityV2()
 		if n > maximum {
 			return nil, memtable.ErrCOWCapacity
 		}

@@ -6,6 +6,7 @@ import (
 	"unsafe"
 
 	backenddb "github.com/snissn/gomap/TreeDB/db"
+	"github.com/snissn/gomap/TreeDB/internal/iterator"
 	"github.com/snissn/gomap/TreeDB/internal/memtable"
 	"github.com/snissn/gomap/TreeDB/internal/valuelog"
 	"github.com/snissn/gomap/TreeDB/node"
@@ -781,28 +782,24 @@ func (r *NativeJSONRead) readValue(ptr page.ValuePtr, admitOutput func(uint64) e
 	}
 	var sizes valuelog.COWDecoderAllocationSizes
 	if shape.Compressed {
-		if shape.DictID != 0 || (shape.Codec != valuelog.BlockCodecSnappy && shape.Codec != valuelog.BlockCodecLZ4) {
-			return nil, valuelog.ErrCOWReadUnsupported
-		}
-		sizes, err = valuelog.COWBlockDecoderRetentionSizes(shape.Codec, shape.RawBytes, shape.PayloadBytes())
+		sizes, err = nativeCOWDecoderRetentionSizes(shape)
 		if err != nil {
 			return nil, err
 		}
 	}
-	charge := uint64(0)
-	for _, bytes := range [4]uint64{shape.PayloadBytes(), shape.RawBytes, shape.ValueBytes, sizes.OwnerWrapper} {
-		part := memtable.COWAllocationCharge(bytes)
-		if part > ^uint64(0)-charge {
-			return nil, memtable.ErrCOWCapacity
-		}
-		charge += part
+	charge, err := nativeCOWDecoderCharge(sizes, shape.PayloadBytes(), shape.RawBytes, shape.ValueBytes)
+	if err != nil {
+		return nil, err
 	}
 	lease, err := r.capture.NativeAllocator().AdmitNativeBytes(charge)
 	if err != nil {
 		return nil, err
 	}
 	input, raw, output := make([]byte, shape.PayloadBytes()), make([]byte, shape.RawBytes), make([]byte, shape.ValueBytes)
-	var decoder *valuelog.COWDecoder
+	var decoder interface {
+		Decode(valuelog.FrameHeader, []byte, []byte) ([]byte, error)
+		Close()
+	}
 	var decode valuelog.COWDecodeFunc
 	var value []byte
 	defer func() {
@@ -815,12 +812,7 @@ func (r *NativeJSONRead) readValue(ptr page.ValuePtr, admitOutput func(uint64) e
 		lease.Close()
 	}()
 	if shape.Compressed {
-		decoder, err = valuelog.NewCOWBlockDecoder(shape.Codec, shape.RawBytes, shape.PayloadBytes(), func(actual valuelog.COWDecoderAllocationSizes) error {
-			if actual != sizes {
-				return memtable.ErrCOWCapacity
-			}
-			return nil
-		})
+		decoder, err = newNativeCOWDecoder(shape, sizes, lease, charge)
 		if err != nil {
 			return nil, err
 		}
@@ -882,12 +874,12 @@ func readNativeSnapshotLeaf(snapshot *backenddb.Snapshot, allocator backenddb.Na
 }
 
 func readNativeMaintenanceSnapshotLeaf(snapshot *backenddb.Snapshot, allocator backenddb.NativeSemanticAllocator, ptr page.LeafLogPtr, dst []byte, leaves backenddb.NativeMaintenanceLeafReader) ([]byte, error) {
-	return readNativeSnapshotLeafWithMaintenanceAdmission(snapshot, allocator.Limits().MaxInFlightBytes, func(charge uint64) (func(), error) {
+	return readNativeSnapshotLeafWithReceipt(snapshot, allocator.Limits().MaxInFlightBytes, func(charge uint64) (nativeCOWDecoderReceipt, func(), error) {
 		lease, err := allocator.AdmitNativeBytes(charge)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
-		return lease.Close, nil
+		return lease, lease.Close, nil
 	}, ptr, dst, leaves)
 }
 
@@ -898,6 +890,59 @@ func readNativeSnapshotLeafWithAdmission(snapshot *backenddb.Snapshot, limit uin
 }
 
 func readNativeSnapshotLeafWithMaintenanceAdmission(snapshot *backenddb.Snapshot, limit uint64, admit func(uint64) (func(), error), ptr page.LeafLogPtr, dst []byte, leaves backenddb.NativeMaintenanceLeafReader) ([]byte, error) {
+	return readNativeSnapshotLeafWithReceipt(snapshot, limit, func(charge uint64) (nativeCOWDecoderReceipt, func(), error) {
+		finish, err := admit(charge)
+		if err != nil {
+			return nil, nil, err
+		}
+		receipt := &nativeAdmitCOWDecoderReceipt{admit: admit, finish: finish}
+		return receipt, receipt.close, nil
+	}, ptr, dst, leaves)
+}
+
+type nativeCOWDecoderReceipt interface {
+	Resize(uint64) error
+	ResizeWork(uint64, *iterator.OrdinalScanWork) (bool, error)
+}
+
+type nativeAdmitCOWDecoderReceipt struct {
+	admit  func(uint64) (func(), error)
+	finish func()
+}
+
+func (r *nativeAdmitCOWDecoderReceipt) close() {
+	if r.finish != nil {
+		r.finish()
+		r.finish = nil
+	}
+}
+
+func (r *nativeAdmitCOWDecoderReceipt) Resize(target uint64) error {
+	nextFinish, err := r.admit(target)
+	if err != nil {
+		return err
+	}
+	if r.finish != nil {
+		r.finish()
+	}
+	r.finish = nextFinish
+	return nil
+}
+
+func (r *nativeAdmitCOWDecoderReceipt) ResizeWork(target uint64, w *iterator.OrdinalScanWork) (bool, error) {
+	if w == nil {
+		return false, memtable.ErrCOWCapacity
+	}
+	if !w.Reserve(1, memtable.COWRetentionAcquireWorkBytes()) {
+		return false, nil
+	}
+	if err := r.Resize(target); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+func readNativeSnapshotLeafWithReceipt(snapshot *backenddb.Snapshot, limit uint64, admit func(uint64) (nativeCOWDecoderReceipt, func(), error), ptr page.LeafLogPtr, dst []byte, leaves backenddb.NativeMaintenanceLeafReader) ([]byte, error) {
 	f, _, err := snapshot.PinnedValueLogSegment(ptr.ValuePtr().FileID)
 	if err != nil {
 		return nil, err
@@ -914,25 +959,24 @@ func readNativeSnapshotLeafWithMaintenanceAdmission(snapshot *backenddb.Snapshot
 			}
 			return nil, valuelog.ErrCOWReadUnsupported
 		}
-		sizes, err = valuelog.COWBlockDecoderRetentionSizes(shape.Codec, shape.RawBytes, shape.PayloadBytes())
+		sizes, err = nativeCOWDecoderRetentionSizes(shape)
 		if err != nil {
 			return nil, err
 		}
 	}
-	charge := memtable.COWAllocationCharge(shape.PayloadBytes())
-	for _, bytes := range []uint64{shape.RawBytes, sizes.OwnerWrapper} {
-		part := memtable.COWAllocationCharge(bytes)
-		if part > ^uint64(0)-charge {
-			return nil, memtable.ErrCOWCapacity
-		}
-		charge += part
+	charge, err := nativeCOWDecoderCharge(sizes, shape.PayloadBytes(), shape.RawBytes, 0)
+	if err != nil {
+		return nil, err
 	}
-	finish, err := admit(charge)
+	receipt, finish, err := admit(charge)
 	if err != nil {
 		return nil, err
 	}
 	input, raw := make([]byte, shape.PayloadBytes()), make([]byte, shape.RawBytes)
-	var decoder *valuelog.COWDecoder
+	var decoder interface {
+		Decode(valuelog.FrameHeader, []byte, []byte) ([]byte, error)
+		Close()
+	}
 	var decode valuelog.COWDecodeFunc
 	defer func() {
 		if decoder != nil {
@@ -944,18 +988,71 @@ func readNativeSnapshotLeafWithMaintenanceAdmission(snapshot *backenddb.Snapshot
 		finish()
 	}()
 	if shape.Compressed {
-		decoder, err = valuelog.NewCOWBlockDecoder(shape.Codec, shape.RawBytes, shape.PayloadBytes(), func(actual valuelog.COWDecoderAllocationSizes) error {
-			if actual != sizes {
-				return memtable.ErrCOWCapacity
-			}
-			return nil
-		})
+		decoder, err = newNativeCOWDecoder(shape, sizes, receipt, charge)
 		if err != nil {
 			return nil, err
 		}
 		decode = decoder.Decode
 	}
 	return f.ReadCOWLeafPage(ptr.ValuePtr(), shape, input, raw, dst, decode)
+}
+
+func nativeCOWDecoderRetentionSizes(shape valuelog.COWRecordShape) (valuelog.COWDecoderAllocationSizes, error) {
+	if shape.DictID != 0 {
+		return valuelog.COWDecoderAllocationSizes{}, valuelog.ErrCOWReadUnsupported
+	}
+	switch shape.Codec {
+	case valuelog.BlockCodecSnappy, valuelog.BlockCodecLZ4:
+		return valuelog.COWBlockDecoderRetentionSizes(shape.Codec, shape.RawBytes, shape.PayloadBytes())
+	case valuelog.BlockCodecZSTD:
+		return valuelog.COWBoundedDecoderRetentionSizes(shape.RawBytes, shape.PayloadBytes(), max(shape.RawBytes, 2048))
+	default:
+		return valuelog.COWDecoderAllocationSizes{}, valuelog.ErrCOWReadUnsupported
+	}
+}
+
+func nativeCOWDecoderCharge(sizes valuelog.COWDecoderAllocationSizes, payloadBytes, rawBytes, valueBytes uint64) (uint64, error) {
+	charge := uint64(0)
+	parts := [6]uint64{payloadBytes, rawBytes, valueBytes, sizes.OwnerWrapper, sizes.DefinitionCopy, sizes.SequenceBacking}
+	for _, bytes := range parts {
+		if bytes == 0 {
+			continue
+		}
+		part := memtable.COWAllocationCharge(bytes)
+		if part > ^uint64(0)-charge {
+			return 0, memtable.ErrCOWCapacity
+		}
+		charge += part
+	}
+	if sizes.FixedAllocationCount > 0 && sizes.FixedAllocationBytes > 0 {
+		fixedOne := memtable.COWAllocationCharge(sizes.FixedAllocationBytes)
+		count := uint64(sizes.FixedAllocationCount)
+		if fixedOne > 0 && count > (^uint64(0)-charge)/fixedOne {
+			return 0, memtable.ErrCOWCapacity
+		}
+		charge += count * fixedOne
+	}
+	return charge, nil
+}
+
+func newNativeCOWDecoder(shape valuelog.COWRecordShape, sizes valuelog.COWDecoderAllocationSizes, receipt nativeCOWDecoderReceipt, base uint64) (interface {
+	Decode(valuelog.FrameHeader, []byte, []byte) ([]byte, error)
+	Close()
+}, error) {
+	admit := func(actual valuelog.COWDecoderAllocationSizes) error {
+		if actual != sizes {
+			return memtable.ErrCOWCapacity
+		}
+		return nil
+	}
+	switch shape.Codec {
+	case valuelog.BlockCodecSnappy, valuelog.BlockCodecLZ4:
+		return valuelog.NewCOWBlockDecoder(shape.Codec, shape.RawBytes, shape.PayloadBytes(), admit)
+	case valuelog.BlockCodecZSTD:
+		return valuelog.NewCOWBoundedDecoder(0, nil, nil, shape.RawBytes, shape.PayloadBytes(), max(shape.RawBytes, 2048), receipt, base)
+	default:
+		return nil, valuelog.ErrCOWReadUnsupported
+	}
 }
 
 func (r *NativeJSONRead) Close() error {
