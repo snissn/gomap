@@ -42,6 +42,12 @@ func TestIsBudgetedBenchmarkPhase(t *testing.T) {
 		"concurrent_email_find_one_r8",
 		"concurrent_age_range_indexed_r8",
 		"concurrent_id_update_set_w8",
+		"tier1_update_many_indexed",
+		"tier1_drop_recreate",
+		"tier2_regex_anchored",
+		"tier2_elem_match",
+		"tier2_type_size_all",
+		"tier2_or_negation",
 	}
 	for _, name := range budgeted {
 		if !isBudgetedBenchmarkPhase(name) {
