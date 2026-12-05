@@ -22,12 +22,18 @@ import (
 // and one raw point Set in the original P1 batch.
 // Get observes that opening plus its own ordered staged row operations. Commit never reruns the
 // body; only the original immutable mutations are composed after validation.
+type nativeTypedUpdateImage struct {
+	prior   []byte
+	updated []byte
+}
+
 type nativeJSONTxnBinding struct {
 	name               string
 	incarnation        uint64
 	probe              NativeJSONRead
 	plan               *nativeJSONLogicalInsert
 	typed              *nativeTypedDelta
+	typedUpdateImages  map[string]nativeTypedUpdateImage
 	projection         *trustedFloat32Projection
 	effects            []txnhistory.Effect
 	rows               nativeJSONRows

@@ -1394,6 +1394,9 @@ func (g *nativeJSONTxnBinding) changeStreamUpdateDocs(id []byte) (priorDoc, upda
 	if row := g.rows.find(id); row != nil {
 		return row.opening, row.current
 	}
+	if img, ok := g.typedUpdateImages[string(id)]; ok {
+		return img.prior, img.updated
+	}
 	return nil, nil
 }
 

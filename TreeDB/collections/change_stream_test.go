@@ -3079,3 +3079,106 @@ func TestChangeStream_UpdateLookupDeletedDocumentClearsFullDocument(t *testing.T
 		t.Fatalf("expected PriorDocument and UpdatedDocument preserved for updateDescription")
 	}
 }
+
+func TestChangeStream_NativeTypedUpdateCapturesPreAndPostImages(t *testing.T) {
+	database, err := backenddb.Open(backenddb.Options{Dir: t.TempDir(), ResolvedProfile: backenddb.ProfileCommandWALDurable, CommandWAL: true})
+	if err != nil {
+		t.Fatalf("open durable db: %v", err)
+	}
+	defer func() { _ = database.Close() }()
+	mgr := NewCollectionManager(database)
+
+	const colName = "typed_update_events"
+	var meta CollectionMeta
+	if err := json.Unmarshal([]byte(`{
+		"name": "typed_update_events",
+		"options": {
+			"column_sidecars": {
+				"enabled": true,
+				"owner": "column_part",
+				"retained_payload_encoding": "json",
+				"columns": [
+					{"name": "status", "path": "status", "value_type": "string"},
+					{"name": "qty", "path": "qty", "value_type": "int64"}
+				]
+			}
+		}
+	}`), &meta); err != nil {
+		t.Fatalf("unmarshal meta: %v", err)
+	}
+	if _, err := mgr.CreateCollection(&meta); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection(colName)
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+	if _, err := col.Insert([]byte("t1"), []byte(`{"id":"t1","status":"pending","qty":1,"note":"dropme"}`)); err != nil {
+		t.Fatalf("Insert t1: %v", err)
+	}
+	if _, err := col.Insert([]byte("t2"), []byte(`{"id":"t2","status":"open","qty":2}`)); err != nil {
+		t.Fatalf("Insert t2: %v", err)
+	}
+
+	w, err := mgr.Watch(context.Background(), WatchOptions{Collection: colName})
+	if err != nil {
+		t.Fatalf("Watch: %v", err)
+	}
+	defer func() { _ = w.Close() }()
+
+	// Single-doc native typed Update
+	matched, modified, err := col.Update([]byte("t1"), func([]byte) ([]byte, bool, error) {
+		return []byte(`{"id":"t1","status":"shipped","qty":5}`), true, nil
+	})
+	if err != nil || !matched || !modified {
+		t.Fatalf("Update t1: matched=%v modified=%v err=%v", matched, modified, err)
+	}
+	ev1 := nextChangeEventWithTimeout(t, w, 2*time.Second)
+	if ev1.OperationType != ChangeOpUpdate || string(ev1.DocumentID) != "t1" {
+		t.Fatalf("ev1 got (%s, %q), want (update, t1)", ev1.OperationType, ev1.DocumentID)
+	}
+	if len(ev1.PriorDocument) == 0 || len(ev1.UpdatedDocument) == 0 {
+		t.Fatalf("ev1 missing pre/post images: prior=%q updated=%q", string(ev1.PriorDocument), string(ev1.UpdatedDocument))
+	}
+	if !bytes.Contains(ev1.PriorDocument, []byte(`"pending"`)) || !bytes.Contains(ev1.UpdatedDocument, []byte(`"shipped"`)) {
+		t.Fatalf("ev1 unexpected images: prior=%q updated=%q", string(ev1.PriorDocument), string(ev1.UpdatedDocument))
+	}
+
+	// Batch native typed UpdateBatch
+	batchRes, err := col.UpdateBatch([]UpdateBatchItem{
+		{
+			DocumentID: []byte("t2"),
+			Update: func([]byte) ([]byte, bool, error) {
+				return []byte(`{"id":"t2","status":"closed","qty":9}`), true, nil
+			},
+		},
+	})
+	if err != nil || len(batchRes) != 1 || !batchRes[0].Modified {
+		t.Fatalf("UpdateBatch t2: res=%+v err=%v", batchRes, err)
+	}
+	ev2 := nextChangeEventWithTimeout(t, w, 2*time.Second)
+	if ev2.OperationType != ChangeOpUpdate || string(ev2.DocumentID) != "t2" {
+		t.Fatalf("ev2 got (%s, %q), want (update, t2)", ev2.OperationType, ev2.DocumentID)
+	}
+	if !bytes.Contains(ev2.PriorDocument, []byte(`"open"`)) || !bytes.Contains(ev2.UpdatedDocument, []byte(`"closed"`)) {
+		t.Fatalf("ev2 unexpected images: prior=%q updated=%q", string(ev2.PriorDocument), string(ev2.UpdatedDocument))
+	}
+
+	// Verify retained ResumeAfter replay preserves both preimage and postimage for ev2.
+	tok1 := ev1.Token
+	wReplay, err := mgr.Watch(context.Background(), WatchOptions{
+		Collection:  colName,
+		ResumeAfter: &tok1,
+	})
+	if err != nil {
+		t.Fatalf("Watch(ResumeAfter): %v", err)
+	}
+	defer func() { _ = wReplay.Close() }()
+	rep := nextChangeEventWithTimeout(t, wReplay, 2*time.Second)
+	if rep.OperationType != ChangeOpUpdate || string(rep.DocumentID) != "t2" {
+		t.Fatalf("replay got (%s, %q), want (update, t2)", rep.OperationType, rep.DocumentID)
+	}
+	if !bytes.Contains(rep.PriorDocument, []byte(`"open"`)) || !bytes.Contains(rep.UpdatedDocument, []byte(`"closed"`)) {
+		t.Fatalf("replay missing pre/post images: prior=%q updated=%q", string(rep.PriorDocument), string(rep.UpdatedDocument))
+	}
+}
