@@ -76,68 +76,98 @@ func (s *Server) selectMongoFilterWriteKeyWithBudget(col *collections.Collection
 		return nil, false, err
 	}
 	defer func() { _ = decoder.Close() }()
-	var key []byte
+	activeDecoder := decoder
+	var refreshedDecoder *findDocumentDecoder
+	defer func() {
+		if refreshedDecoder != nil {
+			_ = refreshedDecoder.Close()
+		}
+	}()
+	var savedBudget mongoWriteBudget
+	if budget != nil {
+		savedBudget = *budget
+	}
 	limit := s.maxFindScanDocuments()
 	if budget != nil && mongoWriteScanLookahead(budget.examinedRemaining) < limit {
 		limit = mongoWriteScanLookahead(budget.examinedRemaining)
 	}
 	hasBoolBranches := len(plan.orBranches) > 0 || len(plan.norBranches) > 0
-	truncated, err := col.ScanBorrowedDocumentsFunc(limit, func(record collections.BorrowedDocumentRecord) (bool, error) {
-		if err := budget.charge(); err != nil {
+	for attempt := 0; ; attempt++ {
+		if attempt > 0 && budget != nil {
+			*budget = savedBudget
+		}
+		var key []byte
+		decodeFailed := false
+		truncated, scanErr := col.ScanBorrowedDocumentsFunc(limit, func(record collections.BorrowedDocumentRecord) (bool, error) {
+			if err := budget.charge(); err != nil {
+				return false, err
+			}
+			var (
+				doc   wire.Document
+				match bool
+				ok    bool
+				err   error
+			)
+			if !hasBoolBranches {
+				match, ok, err = storedDocumentMatchesPredicatesForFormat(format, record.Document, plan.predicates)
+				if err != nil {
+					return false, err
+				}
+				if ok && !match {
+					return true, nil
+				}
+			}
+			if !ok || hasBoolBranches {
+				doc, err = activeDecoder.decodeBorrowed(record.Document)
+				if err != nil {
+					decodeFailed = true
+					return false, err
+				}
+				match, err = documentMatchesPlan(doc, plan)
+				if err != nil || !match {
+					return err == nil, err
+				}
+			} else {
+				doc, err = activeDecoder.decodeBorrowed(record.Document)
+				if err != nil {
+					decodeFailed = true
+					return false, err
+				}
+			}
+			id := bson.Raw(doc).Lookup("_id")
+			if id.IsZero() {
+				return false, errors.New("Mongo gateway selected document has no _id")
+			}
+			if len(record.ID) != 0 {
+				key = bytes.Clone(record.ID)
+			} else {
+				key, err = encodePrimaryKey(id)
+				if err != nil {
+					return false, err
+				}
+			}
+			err = budget.reserveTargetKey(len(key))
 			return false, err
+		})
+		if scanErr != nil {
+			if decodeFailed && activeDecoder.materializer != nil && attempt < maxBorrowedScanMaterializerRetries {
+				fresh, freshErr := newFindDocumentDecoder(col, format)
+				if freshErr == nil {
+					if refreshedDecoder != nil {
+						_ = refreshedDecoder.Close()
+					}
+					refreshedDecoder = &fresh
+					activeDecoder = fresh
+					continue
+				}
+			}
+			return nil, false, scanErr
 		}
-		var (
-			doc   wire.Document
-			match bool
-			ok    bool
-			err   error
-		)
-		if !hasBoolBranches {
-			match, ok, err = storedDocumentMatchesPredicatesForFormat(format, record.Document, plan.predicates)
-			if err != nil {
-				return false, err
-			}
-			if ok && !match {
-				return true, nil
-			}
+		if truncated {
+			return nil, false, fmt.Errorf("Mongo gateway filter write requires a bounded scan and exceeded %d documents", s.maxFindScanDocuments())
 		}
-		if !ok || hasBoolBranches {
-			doc, err = decoder.decodeBorrowed(record.Document)
-			if err != nil {
-				return false, err
-			}
-			match, err = documentMatchesPlan(doc, plan)
-			if err != nil || !match {
-				return err == nil, err
-			}
-		} else {
-			doc, err = decoder.decodeBorrowed(record.Document)
-			if err != nil {
-				return false, err
-			}
-		}
-		id := bson.Raw(doc).Lookup("_id")
-		if id.IsZero() {
-			return false, errors.New("Mongo gateway selected document has no _id")
-		}
-		if len(record.ID) != 0 {
-			key = bytes.Clone(record.ID)
-		} else {
-			key, err = encodePrimaryKey(id)
-			if err != nil {
-				return false, err
-			}
-		}
-		err = budget.reserveTargetKey(len(key))
-		return false, err
-	})
-	if err != nil {
-		return nil, false, err
+		return key, len(key) != 0, nil
 	}
-	if truncated {
-		return nil, false, fmt.Errorf("Mongo gateway filter write requires a bounded scan and exceeded %d documents", s.maxFindScanDocuments())
-	}
-	return key, len(key) != 0, nil
 }
 
 func mongoStoredDocumentMatchesPlan(col *collections.Collection, materializer *collections.StoredDocumentJSONMaterializer, stored []byte, plan findPlan) (bool, error) {
@@ -468,76 +498,107 @@ func (s *Server) selectMongoFilterWriteKeysBorrowedScan(col *collections.Collect
 		return nil, false, err
 	}
 	defer func() { _ = decoder.Close() }()
+	activeDecoder := decoder
+	var refreshedDecoder *findDocumentDecoder
+	defer func() {
+		if refreshedDecoder != nil {
+			_ = refreshedDecoder.Close()
+		}
+	}()
+	var savedBudget mongoWriteBudget
+	if budget != nil {
+		savedBudget = *budget
+	}
 	keys := make([][]byte, 0)
 	hasBoolBranches := len(plan.orBranches) > 0 || len(plan.norBranches) > 0
-	var keySlab []byte
-	truncated, err := col.ScanBorrowedDocumentsFunc(limit, func(record collections.BorrowedDocumentRecord) (bool, error) {
-		if err := budget.charge(); err != nil {
-			return false, err
+	for attempt := 0; ; attempt++ {
+		if attempt > 0 && budget != nil {
+			*budget = savedBudget
 		}
-		var (
-			doc   wire.Document
-			match bool
-			ok    bool
-			err   error
-		)
-		if !hasBoolBranches {
-			match, ok, err = storedDocumentMatchesPredicatesForFormat(format, record.Document, plan.predicates)
-			if err != nil {
+		keys = keys[:0]
+		var keySlab []byte
+		decodeFailed := false
+		truncated, scanErr := col.ScanBorrowedDocumentsFunc(limit, func(record collections.BorrowedDocumentRecord) (bool, error) {
+			if err := budget.charge(); err != nil {
 				return false, err
 			}
-			if ok && !match {
-				return true, nil
-			}
-		}
-		if !ok || hasBoolBranches {
-			doc, err = decoder.decodeBorrowed(record.Document)
-			if err != nil {
-				return false, err
-			}
-			match, err = documentMatchesPlan(doc, plan)
-			if err != nil || !match {
-				return err == nil, err
-			}
-		} else {
-			doc, err = decoder.decodeBorrowed(record.Document)
-			if err != nil {
-				return false, err
-			}
-		}
-		id := bson.Raw(doc).Lookup("_id")
-		if id.IsZero() {
-			return false, errors.New("Mongo gateway selected document has no _id")
-		}
-		var key []byte
-		if len(record.ID) != 0 {
-			n := len(record.ID)
-			if n <= 2048 {
-				if cap(keySlab)-len(keySlab) < n {
-					keySlab = make([]byte, 0, 4096)
+			var (
+				doc   wire.Document
+				match bool
+				ok    bool
+				err   error
+			)
+			if !hasBoolBranches {
+				match, ok, err = storedDocumentMatchesPredicatesForFormat(format, record.Document, plan.predicates)
+				if err != nil {
+					return false, err
 				}
-				start := len(keySlab)
-				keySlab = append(keySlab, record.ID...)
-				key = keySlab[start : start+n : start+n]
-			} else {
-				key = bytes.Clone(record.ID)
+				if ok && !match {
+					return true, nil
+				}
 			}
-		} else {
-			key, err = encodePrimaryKey(id)
-			if err != nil {
+			if !ok || hasBoolBranches {
+				doc, err = activeDecoder.decodeBorrowed(record.Document)
+				if err != nil {
+					decodeFailed = true
+					return false, err
+				}
+				match, err = documentMatchesPlan(doc, plan)
+				if err != nil || !match {
+					return err == nil, err
+				}
+			} else {
+				doc, err = activeDecoder.decodeBorrowed(record.Document)
+				if err != nil {
+					decodeFailed = true
+					return false, err
+				}
+			}
+			id := bson.Raw(doc).Lookup("_id")
+			if id.IsZero() {
+				return false, errors.New("Mongo gateway selected document has no _id")
+			}
+			var key []byte
+			if len(record.ID) != 0 {
+				n := len(record.ID)
+				if n <= 2048 {
+					if cap(keySlab)-len(keySlab) < n {
+						keySlab = make([]byte, 0, 4096)
+					}
+					start := len(keySlab)
+					keySlab = append(keySlab, record.ID...)
+					key = keySlab[start : start+n : start+n]
+				} else {
+					key = bytes.Clone(record.ID)
+				}
+			} else {
+				key, err = encodePrimaryKey(id)
+				if err != nil {
+					return false, err
+				}
+			}
+			if err := budget.reserveTargetKey(len(key)); err != nil {
 				return false, err
 			}
+			keys = append(keys, key)
+			return true, nil
+		})
+		if scanErr != nil {
+			if decodeFailed && activeDecoder.materializer != nil && attempt < maxBorrowedScanMaterializerRetries {
+				fresh, freshErr := newFindDocumentDecoder(col, format)
+				if freshErr == nil {
+					if refreshedDecoder != nil {
+						_ = refreshedDecoder.Close()
+					}
+					refreshedDecoder = &fresh
+					activeDecoder = fresh
+					continue
+				}
+			}
+			return nil, false, scanErr
 		}
-		if err := budget.reserveTargetKey(len(key)); err != nil {
-			return false, err
-		}
-		keys = append(keys, key)
-		return true, nil
-	})
-	if err != nil {
-		return nil, false, err
+		return keys, truncated, nil
 	}
-	return keys, truncated, nil
 }
 
 // runMongoFilterUpdateMany selects matching document keys (using a secondary

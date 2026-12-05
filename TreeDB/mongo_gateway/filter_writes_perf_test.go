@@ -2,9 +2,12 @@ package mongogateway
 
 import (
 	"context"
+	"fmt"
 	"strings"
+	"sync"
 	"testing"
 
+	"github.com/snissn/gomap/TreeDB/collections"
 	"github.com/snissn/gomap/TreeDB/mongo_gateway/wire"
 	"go.mongodb.org/mongo-driver/v2/bson"
 )
@@ -703,4 +706,94 @@ func TestFilterWriteUpdateManyIndexedResidualLargeDocuments(t *testing.T) {
 			t.Fatalf("doc %d updated=%v, want %v", i, got, want)
 		}
 	}
+}
+
+func TestFilterWriteTemplateV1DecoderRefreshAndBudget(t *testing.T) {
+	server := newMongoCompatibilityMatrixServer(t)
+	server.DefaultCollectionOptions = collections.CollectionOptions{
+		DocumentFormat: collections.DocumentFormatTemplateV1,
+	}
+
+	assertOK(t, serveCommand(t, server, 1, bson.D{
+		{Key: "insert", Value: "tpl_docs"},
+		{Key: "documents", Value: bson.A{
+			bson.D{{Key: "_id", Value: "d1"}, {Key: "kind", Value: "target"}, {Key: "v", Value: int32(1)}},
+			bson.D{{Key: "_id", Value: "d2"}, {Key: "kind", Value: "other"}, {Key: "v", Value: int32(2)}},
+			bson.D{{Key: "_id", Value: "d3"}, {Key: "kind", Value: "target"}, {Key: "v", Value: int32(3)}},
+		}},
+		{Key: "$db", Value: "app"},
+	}))
+
+	col, err := server.openCollectionCached("app.tpl_docs")
+	if err != nil {
+		t.Fatalf("openCollectionCached: %v", err)
+	}
+
+	preds, orB, norB, err := parseFindFilter(mustDocument(t, bson.D{{Key: "kind", Value: "target"}}))
+	if err != nil {
+		t.Fatalf("parseFindFilter: %v", err)
+	}
+	plan := finalizeFindPlan(findPlan{predicates: preds, orBranches: orB, norBranches: norB})
+
+	// 1. Verify exact budget accounting on single-key and multi-key TemplateV1 borrowed scans.
+	budgetOne := newMongoWriteBudget(10)
+	key, found, err := server.selectMongoFilterWriteKeyWithBudget(col, plan, budgetOne)
+	if err != nil || !found || len(key) == 0 {
+		t.Fatalf("selectMongoFilterWriteKeyWithBudget key=%x found=%v err=%v", key, found, err)
+	}
+	if budgetOne.examinedRemaining != 9 || budgetOne.targetsRemaining != 9 {
+		t.Fatalf("selectMongoFilterWriteKeyWithBudget budget examined=%d targets=%d want 9, 9", budgetOne.examinedRemaining, budgetOne.targetsRemaining)
+	}
+
+	budgetMany := newMongoWriteBudget(10)
+	keys, truncated, err := server.selectMongoFilterWriteKeysBorrowedScan(col, collections.DocumentFormatTemplateV1, plan, budgetMany, 10)
+	if err != nil || truncated || len(keys) != 2 {
+		t.Fatalf("selectMongoFilterWriteKeysBorrowedScan keys=%d truncated=%v err=%v", len(keys), truncated, err)
+	}
+	if budgetMany.examinedRemaining != 7 || budgetMany.targetsRemaining != 8 {
+		t.Fatalf("selectMongoFilterWriteKeysBorrowedScan budget examined=%d targets=%d want 7, 8", budgetMany.examinedRemaining, budgetMany.targetsRemaining)
+	}
+
+	// 2. Concurrent new TemplateV1 shape insertions while filter write selectors run.
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 20; i++ {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			fieldName := fmt.Sprintf("extra_shape_%d", i)
+			_ = serveCommand(t, server, int32(100+i), bson.D{
+				{Key: "insert", Value: "tpl_docs"},
+				{Key: "documents", Value: bson.A{bson.D{
+					{Key: "_id", Value: fmt.Sprintf("dyn_%d", i)},
+					{Key: "kind", Value: "target"},
+					{Key: fieldName, Value: i},
+				}}},
+				{Key: "$db", Value: "app"},
+			})
+		}
+	}()
+
+	for iter := 0; iter < 15; iter++ {
+		b1 := newMongoWriteBudget(100)
+		if _, f, selErr := server.selectMongoFilterWriteKeyWithBudget(col, plan, b1); selErr != nil || !f {
+			close(stop)
+			wg.Wait()
+			t.Fatalf("iter %d selectMongoFilterWriteKeyWithBudget: found=%v err=%v", iter, f, selErr)
+		}
+		b2 := newMongoWriteBudget(100)
+		ks, tr, selErr := server.selectMongoFilterWriteKeysBorrowedScan(col, collections.DocumentFormatTemplateV1, plan, b2, 100)
+		if selErr != nil || tr || len(ks) < 2 {
+			close(stop)
+			wg.Wait()
+			t.Fatalf("iter %d selectMongoFilterWriteKeysBorrowedScan: len=%d trunc=%v err=%v", iter, len(ks), tr, selErr)
+		}
+	}
+	close(stop)
+	wg.Wait()
 }
