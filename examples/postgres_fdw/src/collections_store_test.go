@@ -2147,4 +2147,24 @@ func TestCollectionVectorBuildParams(t *testing.T) {
 	if vdefDef.M != 16 || vdefDef.EfConstruction != 128 {
 		t.Fatalf("default M=%d EfConstruction=%d want 16, 128", vdefDef.M, vdefDef.EfConstruction)
 	}
+
+	// Reopening with changed vector_ef_construction must fail closed with schema mismatch.
+	openDrift := buildOpenReq(testOpenReq{
+		flags:        collFlagWrite,
+		store:        "w4_vec_custom",
+		engine:       wireEngineVector,
+		pkIdx:        0,
+		indexesOpt:   "cat",
+		vectorCol:    "emb",
+		vectorDim:    4,
+		vectorMetric: "cosine",
+		cols:         cols,
+	})
+	openDrift = appendU16Str(openDrift, "scalar_u8")
+	openDrift = le.AppendUint32(openDrift, 32)
+	openDrift = le.AppendUint32(openDrift, 12)
+	openDrift = le.AppendUint32(openDrift, 96)
+	if _, err := tc.call(openDrift); err == nil {
+		t.Fatalf("expected schema mismatch error when reopening w4_vec_custom with changed vector_ef_construction")
+	}
 }

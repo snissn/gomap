@@ -750,7 +750,9 @@ func specsEqual(a, b fdwTableSpec) bool {
 		a.ColumnsOpt != b.ColumnsOpt || a.SortKeyOpt != b.SortKeyOpt ||
 		a.VectorCol != b.VectorCol || a.VectorDim != b.VectorDim ||
 		a.VectorMetric != b.VectorMetric || a.VectorQuant != b.VectorQuant ||
-		a.VectorRerankCandidates != b.VectorRerankCandidates || len(a.Columns) != len(b.Columns) {
+		a.VectorRerankCandidates != b.VectorRerankCandidates ||
+		a.VectorM != b.VectorM || a.VectorEfConstruction != b.VectorEfConstruction ||
+		len(a.Columns) != len(b.Columns) {
 		return false
 	}
 	for i := range a.Columns {
