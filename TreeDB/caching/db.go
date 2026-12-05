@@ -29535,7 +29535,12 @@ func (db *DB) rotateMemtableLockedWithCapacity(triggerFlush bool, newCapacity in
 		oldMem.Freeze()
 		memBytes := oldMem.Size()
 		queueLaneID := db.laneForShardIndex(i)
-		enqueueShard := memBytes > 0 || oldLen > 0
+		// Only enqueue shards that actually hold entries. Empty skiplist
+		// memtables report Size() > 0 from arena/head metadata, and
+		// promoteRootDomainMutableLocked skips empty sealed tables; enqueuing
+		// empty shards would desynchronize db.queue / db.queueRangeSpans from
+		// db.rootIteratorState.immutables.
+		enqueueShard := oldLen > 0
 		if enqueueShard {
 			db.queue = append(db.queue, oldMem)
 			db.queueShardIDs = append(db.queueShardIDs, uint16(i))
@@ -29769,7 +29774,12 @@ func (db *DB) rotateMutableShardsWithEmptyReuseLocked(newCapacity int, triggerFl
 		oldMem.Freeze()
 		memBytes := oldMem.Size()
 		queueLaneID := db.laneForShardIndex(i)
-		enqueueShard := memBytes > 0 || oldLen > 0
+		// Only enqueue shards that actually hold entries. Empty skiplist
+		// memtables report Size() > 0 from arena/head metadata, and
+		// promoteRootDomainMutableLocked skips empty sealed tables; enqueuing
+		// empty shards would desynchronize db.queue / db.queueRangeSpans from
+		// db.rootIteratorState.immutables.
+		enqueueShard := oldLen > 0
 		if enqueueShard {
 			db.queue = append(db.queue, oldMem)
 			db.queueShardIDs = append(db.queueShardIDs, uint16(i))
@@ -31496,6 +31506,9 @@ func (db *DB) flushOneLocked(sync bool) bool {
 	}
 	if len(db.queueRanges) > 0 {
 		db.queueRanges = db.queueRanges[1:]
+	}
+	if len(db.queueRangeSpans) > 0 {
+		db.queueRangeSpans = db.queueRangeSpans[1:]
 	}
 	if len(db.queueWALPaths) > 0 {
 		db.queueWALPaths = db.queueWALPaths[1:]
