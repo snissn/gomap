@@ -350,16 +350,23 @@ func AppendTCAAAD(dst []byte, assetID, blockOffset uint64) []byte {
 	return dst
 }
 
+type dirCipherEntry struct {
+	fc   *FrameCipher
+	refs int
+}
+
 var (
 	activeDirCiphers atomic.Int32
 	dirCipherMu      sync.RWMutex
-	dirCiphers       = make(map[string]*FrameCipher)
+	dirCiphers       = make(map[string]dirCipherEntry)
 )
 
 // RegisterDirCipher associates an optional FrameCipher with a database root
 // directory so auxiliary segment layers (such as .tca column assets) can
 // resolve the active cipher without widening persisted authority structs.
-// Passing nil unregisters dir.
+// Registrations are reference-counted so closing one read-only handle on a
+// shared directory does not revoke another live handle's cipher. Passing nil
+// decrements the reference count and removes the entry when it reaches zero.
 func RegisterDirCipher(dir string, fc *FrameCipher) {
 	if dir == "" {
 		return
@@ -368,19 +375,28 @@ func RegisterDirCipher(dir string, fc *FrameCipher) {
 	dirCipherMu.Lock()
 	defer dirCipherMu.Unlock()
 	if fc == nil {
-		if _, ok := dirCiphers[clean]; ok {
-			delete(dirCiphers, clean)
-			activeDirCiphers.Add(-1)
+		if entry, ok := dirCiphers[clean]; ok {
+			entry.refs--
+			if entry.refs <= 0 {
+				delete(dirCiphers, clean)
+				activeDirCiphers.Add(-1)
+			} else {
+				dirCiphers[clean] = entry
+			}
 		}
 		return
 	}
-	if _, ok := dirCiphers[clean]; !ok {
+	entry, ok := dirCiphers[clean]
+	if !ok {
 		activeDirCiphers.Add(1)
 	}
-	dirCiphers[clean] = fc
+	entry.fc = fc
+	entry.refs++
+	dirCiphers[clean] = entry
 }
 
-// UnregisterDirCipher removes any FrameCipher association for dir.
+// UnregisterDirCipher decrements the reference count for dir and removes the
+// FrameCipher association once all registered handles have closed.
 func UnregisterDirCipher(dir string) {
 	RegisterDirCipher(dir, nil)
 }
@@ -394,12 +410,12 @@ func DirCipher(dir string) *FrameCipher {
 	}
 	clean := filepath.Clean(dir)
 	dirCipherMu.RLock()
-	fc := dirCiphers[clean]
-	if fc == nil {
+	entry := dirCiphers[clean]
+	if entry.fc == nil {
 		if parent := filepath.Dir(clean); parent != clean {
-			fc = dirCiphers[parent]
+			entry = dirCiphers[parent]
 		}
 	}
 	dirCipherMu.RUnlock()
-	return fc
+	return entry.fc
 }

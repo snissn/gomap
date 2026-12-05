@@ -69,6 +69,9 @@ type PITRRestoreOptions struct {
 	// TargetLSN stops Command WAL replay at this exact LSN (inclusive).
 	// When 0, restore recovers to Manifest.MaxLSN (latest archived LSN).
 	TargetLSN uint64
+	// EncryptionKeyRing supplies the optional encryption key ring needed to
+	// validate encrypted archived Command WAL segments and open the restored DB.
+	EncryptionKeyRing crypto.KeyRing
 }
 
 // PITRRestoreResult summarizes a completed PITR restore.
@@ -265,8 +268,16 @@ func RestorePITRBackup(archiveDir, targetDir string, opts PITRRestoreOptions) (P
 		return PITRRestoreResult{}, fmt.Errorf("%w: requested=%d below base=%d without complete WAL from LSN 1 (min_wal_lsn=%d)", ErrPITRTargetLSNOutOfRange, targetLSN, manifest.BaseLSN, manifest.MinWALLSN)
 	}
 
+	var restoreCipher *crypto.FrameCipher
+	if opts.EncryptionKeyRing != nil {
+		var cipherErr error
+		restoreCipher, cipherErr = crypto.NewFrameCipher(opts.EncryptionKeyRing)
+		if cipherErr != nil {
+			return PITRRestoreResult{}, fmt.Errorf("treedb: pitr init encryption cipher: %w", cipherErr)
+		}
+	}
 	// Strictly validate all archived WAL segments before mutating anything.
-	walFrames, err := scanAndValidatePITRWALEntries(archiveDir, manifest.Files, nil)
+	walFrames, err := scanAndValidatePITRWALEntries(archiveDir, manifest.Files, restoreCipher)
 	if err != nil {
 		return PITRRestoreResult{}, err
 	}
@@ -338,6 +349,7 @@ func RestorePITRBackup(archiveDir, targetDir string, opts PITRRestoreOptions) (P
 		return PITRRestoreResult{}, fmt.Errorf("treedb: pitr read staged format.json: %w", fmtErr)
 	}
 	// Open the staged DB and replay Command WAL frames up to targetLSN.
+	openOpts.EncryptionKeyRing = opts.EncryptionKeyRing
 	restoredDB, err := Open(openOpts)
 	if err != nil {
 		return PITRRestoreResult{}, fmt.Errorf("treedb: pitr open staged restore: %w", err)
