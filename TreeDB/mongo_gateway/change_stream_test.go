@@ -745,7 +745,7 @@ func TestMongoChangeStream_GetMorePropagatesExtraDrainError(t *testing.T) {
 	}
 	done := make(chan res, 1)
 	go func() {
-		doc, handled, err := server.changeStreamGetMoreResponse(context.Background(), cursorID, "app.overflow", 0, 10, 2000)
+		doc, handled, err := server.changeStreamGetMoreResponse(context.Background(), cursorID, "app.overflow", 0, 10, 2000, true)
 		if !handled {
 			done <- res{err: fmt.Errorf("not handled")}
 			return
@@ -1922,5 +1922,120 @@ func TestMongoChangeStream_UpdateLookupDeletedDocumentEmitsNull(t *testing.T) {
 	_, _, batch2, _ := extractCursorFromResp(t, gm2, "nextBatch")
 	if len(batch2) != 0 {
 		t.Fatalf("expected 0 matching events for fullDocument.status filter after delete, got %d", len(batch2))
+	}
+}
+
+func TestMongoChangeStream_UpdateDescriptionNestedPaths(t *testing.T) {
+	server := newMongoCompatibilityMatrixServer(t)
+
+	serveCommand(t, server, 901, bson.D{
+		{Key: "insert", Value: "nested_orders"},
+		{Key: "documents", Value: bson.A{
+			bson.D{
+				{Key: "_id", Value: "n1"},
+				{Key: "a", Value: bson.D{
+					{Key: "b", Value: int32(1)},
+					{Key: "c", Value: int32(2)},
+				}},
+			},
+		}},
+		{Key: "$db", Value: "app"},
+	})
+
+	openResp := serveCommand(t, server, 902, bson.D{
+		{Key: "aggregate", Value: "nested_orders"},
+		{Key: "pipeline", Value: bson.A{
+			bson.D{{Key: "$changeStream", Value: bson.D{}}},
+		}},
+		{Key: "cursor", Value: bson.D{}},
+		{Key: "$db", Value: "app"},
+	})
+	cursorID, _, _, _ := extractCursorFromResp(t, openResp, "firstBatch")
+
+	// Nested $unset on a.b and nested $set on a.c.
+	serveCommand(t, server, 903, bson.D{
+		{Key: "update", Value: "nested_orders"},
+		{Key: "updates", Value: bson.A{
+			bson.D{
+				{Key: "q", Value: bson.D{{Key: "_id", Value: "n1"}}},
+				{Key: "u", Value: bson.D{
+					{Key: "$unset", Value: bson.D{{Key: "a.b", Value: ""}}},
+					{Key: "$set", Value: bson.D{{Key: "a.c", Value: int32(9)}}},
+				}},
+			},
+		}},
+		{Key: "$db", Value: "app"},
+	})
+
+	gm := serveCommand(t, server, 902, bson.D{
+		{Key: "getMore", Value: cursorID},
+		{Key: "collection", Value: "nested_orders"},
+		{Key: "maxTimeMS", Value: int32(0)},
+		{Key: "$db", Value: "app"},
+	})
+	_, _, batch, _ := extractCursorFromResp(t, gm, "nextBatch")
+	if len(batch) != 1 {
+		t.Fatalf("expected 1 update event, got %d", len(batch))
+	}
+	updDesc := batch[0].Lookup("updateDescription").Document()
+	updFields := updDesc.Lookup("updatedFields").Document()
+	acVal := updFields.Lookup("a.c")
+	if acVal.Type != bson.TypeInt32 || acVal.Int32() != 9 {
+		t.Fatalf("expected updatedFields[a.c]=9, got %v (full updatedFields=%v)", acVal, updFields)
+	}
+	if aVal := updFields.Lookup("a"); aVal.Type != bson.Type(0) {
+		t.Fatalf("expected no coarse top-level updatedFields[a], got %v", aVal)
+	}
+	removedArr, ok := updDesc.Lookup("removedFields").ArrayOK()
+	if !ok {
+		t.Fatalf("expected removedFields array, got %v", updDesc)
+	}
+	vals, err := removedArr.Values()
+	if err != nil {
+		t.Fatalf("removedFields.Values: %v", err)
+	}
+	if len(vals) != 1 || vals[0].StringValue() != "a.b" {
+		t.Fatalf("expected removedFields=[a.b], got %v", vals)
+	}
+}
+
+func TestMongoChangeStream_GetMoreDefaultAwaitWhenMaxTimeMSOmitted(t *testing.T) {
+	server := newMongoCompatibilityMatrixServer(t)
+
+	openResp := serveCommand(t, server, 910, bson.D{
+		{Key: "aggregate", Value: "await_default"},
+		{Key: "pipeline", Value: bson.A{
+			bson.D{{Key: "$changeStream", Value: bson.D{}}},
+		}},
+		{Key: "cursor", Value: bson.D{}},
+		{Key: "$db", Value: "app"},
+	})
+	cursorID, _, _, _ := extractCursorFromResp(t, openResp, "firstBatch")
+
+	// Trigger an insert 120ms later while getMore (with maxTimeMS omitted) is awaiting.
+	go func() {
+		time.Sleep(120 * time.Millisecond)
+		serveCommand(t, server, 911, bson.D{
+			{Key: "insert", Value: "await_default"},
+			{Key: "documents", Value: bson.A{
+				bson.D{{Key: "_id", Value: "w1"}},
+			}},
+			{Key: "$db", Value: "app"},
+		})
+	}()
+
+	start := time.Now()
+	gm := serveCommand(t, server, 910, bson.D{
+		{Key: "getMore", Value: cursorID},
+		{Key: "collection", Value: "await_default"},
+		{Key: "$db", Value: "app"},
+	})
+	elapsed := time.Since(start)
+	_, _, batch, _ := extractCursorFromResp(t, gm, "nextBatch")
+	if len(batch) != 1 {
+		t.Fatalf("expected default-await getMore to receive delayed insert, got %d events in %v", len(batch), elapsed)
+	}
+	if elapsed < 80*time.Millisecond {
+		t.Fatalf("expected getMore to await delayed insert, returned too fast in %v", elapsed)
 	}
 }

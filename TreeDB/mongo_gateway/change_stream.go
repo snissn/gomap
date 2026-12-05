@@ -302,6 +302,64 @@ func encodeChangeEventFullDocument(mgr *collections.CollectionManager, ev collec
 	return encodeChangeEventDocumentBytes(mgr, ev.Collection, ev.DocumentFormat, ev.FullDocument)
 }
 
+func diffChangeEventDocuments(prefix string, priorRaw, updatedRaw bson.Raw, updatedFields *bson.D, removed *[]string) {
+	priorElems, priorErr := priorRaw.Elements()
+	updatedElems, updatedErr := updatedRaw.Elements()
+	if priorErr != nil || updatedErr != nil {
+		return
+	}
+	priorByKey := make(map[string]bson.RawValue, len(priorElems))
+	for _, elem := range priorElems {
+		key, err := elem.KeyErr()
+		if err != nil {
+			continue
+		}
+		val, err := elem.ValueErr()
+		if err != nil {
+			continue
+		}
+		priorByKey[key] = val
+	}
+	updatedKeys := make(map[string]struct{}, len(updatedElems))
+	for _, elem := range updatedElems {
+		key, err := elem.KeyErr()
+		if err != nil {
+			continue
+		}
+		val, err := elem.ValueErr()
+		if err != nil {
+			continue
+		}
+		updatedKeys[key] = struct{}{}
+		path := key
+		if prefix != "" {
+			path = prefix + "." + key
+		}
+		prev, existed := priorByKey[key]
+		if !existed {
+			*updatedFields = append(*updatedFields, bson.E{Key: path, Value: val})
+			continue
+		}
+		if prev.Type == val.Type && bytes.Equal(prev.Value, val.Value) {
+			continue
+		}
+		if prev.Type == bson.TypeEmbeddedDocument && val.Type == bson.TypeEmbeddedDocument {
+			diffChangeEventDocuments(path, bson.Raw(prev.Value), bson.Raw(val.Value), updatedFields, removed)
+			continue
+		}
+		*updatedFields = append(*updatedFields, bson.E{Key: path, Value: val})
+	}
+	for key := range priorByKey {
+		if _, ok := updatedKeys[key]; !ok {
+			path := key
+			if prefix != "" {
+				path = prefix + "." + key
+			}
+			*removed = append(*removed, path)
+		}
+	}
+}
+
 func buildChangeEventUpdateDescription(mgr *collections.CollectionManager, ev collections.ChangeEvent) bson.D {
 	updatedFields := bson.D{}
 	removedFields := bson.A{}
@@ -314,47 +372,11 @@ func buildChangeEventUpdateDescription(mgr *collections.CollectionManager, ev co
 	priorRaw, priorOK := encodeChangeEventDocumentBytes(mgr, ev.Collection, ev.DocumentFormat, ev.PriorDocument)
 	updatedRaw, updatedOK := encodeChangeEventDocumentBytes(mgr, ev.Collection, ev.DocumentFormat, updatedPayload)
 	if priorOK && updatedOK {
-		priorElems, priorErr := priorRaw.Elements()
-		updatedElems, updatedErr := updatedRaw.Elements()
-		if priorErr == nil && updatedErr == nil {
-			priorByKey := make(map[string]bson.RawValue, len(priorElems))
-			for _, elem := range priorElems {
-				key, err := elem.KeyErr()
-				if err != nil {
-					continue
-				}
-				val, err := elem.ValueErr()
-				if err != nil {
-					continue
-				}
-				priorByKey[key] = val
-			}
-			updatedKeys := make(map[string]struct{}, len(updatedElems))
-			for _, elem := range updatedElems {
-				key, err := elem.KeyErr()
-				if err != nil {
-					continue
-				}
-				val, err := elem.ValueErr()
-				if err != nil {
-					continue
-				}
-				updatedKeys[key] = struct{}{}
-				prev, existed := priorByKey[key]
-				if !existed || prev.Type != val.Type || !bytes.Equal(prev.Value, val.Value) {
-					updatedFields = append(updatedFields, bson.E{Key: key, Value: val})
-				}
-			}
-			var removed []string
-			for key := range priorByKey {
-				if _, ok := updatedKeys[key]; !ok {
-					removed = append(removed, key)
-				}
-			}
-			sort.Strings(removed)
-			for _, key := range removed {
-				removedFields = append(removedFields, key)
-			}
+		var removed []string
+		diffChangeEventDocuments("", priorRaw, updatedRaw, &updatedFields, &removed)
+		sort.Strings(removed)
+		for _, path := range removed {
+			removedFields = append(removedFields, path)
 		}
 	}
 	return bson.D{
@@ -703,7 +725,9 @@ func changeStreamCommandError(cursorID int64, err error) (wire.Document, bool, e
 	return doc, true, err2
 }
 
-func (s *Server) changeStreamGetMoreResponse(ctx context.Context, cursorID int64, ns string, owner int64, batchSize int, maxTimeMS int64) (wire.Document, bool, error) {
+const defaultChangeStreamGetMoreAwait = 1000 * time.Millisecond
+
+func (s *Server) changeStreamGetMoreResponse(ctx context.Context, cursorID int64, ns string, owner int64, batchSize int, maxTimeMS int64, maxTimeSet bool) (wire.Document, bool, error) {
 	csCursor, ok := s.lookupChangeStreamCursor(cursorID, ns, owner)
 	if !ok {
 		return nil, false, nil
@@ -738,11 +762,17 @@ func (s *Server) changeStreamGetMoreResponse(ctx context.Context, cursorID int64
 		return changeStreamCommandError(cursorID, err)
 	}
 
-	if len(batch) == 0 && !csCursor.invalidated && maxTimeMS > 0 {
+	var awaitDuration time.Duration
+	if !maxTimeSet {
+		awaitDuration = defaultChangeStreamGetMoreAwait
+	} else if maxTimeMS > 0 {
+		awaitDuration = time.Duration(maxTimeMS) * time.Millisecond
+	}
+	if len(batch) == 0 && !csCursor.invalidated && awaitDuration > 0 {
 		if ctx == nil {
 			ctx = context.Background()
 		}
-		waitCtx, cancel := context.WithTimeout(ctx, time.Duration(maxTimeMS)*time.Millisecond)
+		waitCtx, cancel := context.WithTimeout(ctx, awaitDuration)
 		defer cancel()
 
 		for len(batch) == 0 && !csCursor.invalidated {

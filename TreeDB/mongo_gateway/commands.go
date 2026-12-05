@@ -6119,7 +6119,7 @@ func (s *Server) getMoreResponseWithContext(ctx context.Context, command wire.Do
 	batchSizeValue, batchSizeSet := normalizeGetMoreBatchSize(batchSize, batchSizeSet)
 	ns := db + "." + collection
 	if !txnBound {
-		if csResp, handled, csErr := s.changeStreamGetMoreResponse(ctx, cursorID, ns, cursorOwner, batchSizeValue, maxTimeMS); handled {
+		if csResp, handled, csErr := s.changeStreamGetMoreResponse(ctx, cursorID, ns, cursorOwner, batchSizeValue, maxTimeMS, maxTimeSet); handled {
 			return csResp, csErr
 		}
 	}
