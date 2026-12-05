@@ -305,7 +305,73 @@ func filterManifestRecordsExcludingGenerations(records []columnManifestRecord, e
 	return retained, superseded, nil
 }
 
+type insertOnlyColumnRoute struct {
+	isTyped bool
+	srcIdx  int
+}
+
+func (s columnStoreCompactionState) buildInsertOnlyColumnRoutes() ([]insertOnlyColumnRoute, int, int, error) {
+	columns := s.cfg.Columns
+	routes := make([]insertOnlyColumnRoute, len(columns))
+	rowCols := 0
+	typedCols := 0
+	for i, col := range columns {
+		switch columnStoreColumnOwnerOrRowAsset(col) {
+		case TypedStorageOwnerRowAsset:
+			routes[i] = insertOnlyColumnRoute{isTyped: false, srcIdx: rowCols}
+			rowCols++
+		case TypedStorageOwnerColumnPart:
+			routes[i] = insertOnlyColumnRoute{isTyped: true, srcIdx: typedCols}
+			typedCols++
+		default:
+			return nil, 0, 0, fmt.Errorf("collections: column reconstruction unsupported owner %q for column %q", col.Owner, col.Name)
+		}
+	}
+	return routes, rowCols, typedCols, nil
+}
+
+func (c *Collection) loadInsertOnlyTypedCompactPart(
+	state columnStoreCompactionState,
+	generation uint64,
+	fields []TypedStorageField,
+	dictModes map[string]typedColumnAdapterDictionaryMode,
+	typedCache *typedColumnPartReconstructionCache,
+	dst *typedColumnCompactPart,
+) error {
+	ref, found, err := c.typedColumnPartRefForGenerationWithCache(state.snap, state.baseRoot, state.cfg, generation, typedCache)
+	if err != nil {
+		return err
+	}
+	if !found {
+		return fmt.Errorf("collections: typed-column reconstruction missing typed_column_part asset for generation=%d", generation)
+	}
+	raw, err := typedCache.ReadCache.read(ref.Ref, nil)
+	if err != nil {
+		return fmt.Errorf("collections: typed-column reconstruction read generation=%d part_id=%d: %w", ref.Ref.Generation, ref.Ref.PartID, err)
+	}
+	part, err := typedColumnAdapterPartFromBytesForReconstruction(typedColumnAdapterOptions{
+		Fields:          fields,
+		SchemaVersion:   uint32(state.cfg.SchemaHash),
+		DictionaryModes: dictModes,
+	}, raw)
+	if err != nil {
+		return fmt.Errorf("collections: typed-column reconstruction decode generation=%d part_id=%d: %w", ref.Ref.Generation, ref.Ref.PartID, err)
+	}
+	if err := dst.decodeFromPart(part, typedCache.ReadCache.lastView); err != nil {
+		return err
+	}
+	if len(dst.columns) != len(fields) {
+		return fmt.Errorf("collections: typed-column reconstruction decoded fields=%d want %d", len(dst.columns), len(fields))
+	}
+	return nil
+}
+
 func (c *Collection) materializeInsertOnlyWindowRows(ctx context.Context, state columnStoreCompactionState, genSet map[uint64]struct{}, readIntegrity ColumnAssetReadIntegrity) ([]columnDeclaredRow, int64, error) {
+	rows, _, physBytes, err := c.materializeInsertOnlyWindowRowsWithSlabs(ctx, state, genSet, readIntegrity)
+	return rows, physBytes, err
+}
+
+func (c *Collection) materializeInsertOnlyWindowRowsWithSlabs(ctx context.Context, state columnStoreCompactionState, genSet map[uint64]struct{}, readIntegrity ColumnAssetReadIntegrity) ([]columnDeclaredRow, [][]columnDeclaredValue, int64, error) {
 	view, err := c.prepareColumnPhysicalScanSnapshotViewAtSnapshotWithSidecars(
 		state.snap,
 		state.catalog,
@@ -316,7 +382,7 @@ func (c *Collection) materializeInsertOnlyWindowRows(ctx context.Context, state 
 		columnManifestScanNoSidecars(),
 	)
 	if err != nil {
-		return nil, 0, err
+		return nil, nil, 0, err
 	}
 	filteredAssets := make([]columnManifestAssetRefForScan, 0, len(genSet))
 	for _, ref := range view.AssetRefs {
@@ -333,37 +399,53 @@ func (c *Collection) materializeInsertOnlyWindowRows(ctx context.Context, state 
 	view.AssetRefs = filteredAssets
 	view.TypedColumnPartRefs = filteredTyped
 	if len(view.AssetRefs) == 0 {
-		return nil, 0, nil
+		return nil, nil, 0, nil
 	}
 
+	colRoutes, expectedRowCols, expectedTypedCols, err := state.buildInsertOnlyColumnRoutes()
+	if err != nil {
+		return nil, nil, 0, err
+	}
+
+	hasTypedOwners := columnStoreHasTypedColumnPartOwners(state.cfg) && expectedTypedCols > 0
+	var typedFields []TypedStorageField
+	var typedDictModes map[string]typedColumnAdapterDictionaryMode
 	var typedRefs map[uint64]columnManifestAssetRefForScan
 	typedRefsLoaded := false
-	if columnStoreHasTypedColumnPartOwners(state.cfg) && (state.cfg.ActiveManifest == nil || state.cfg.ActiveManifest.Format != columnSourceDirectoryFormatV2) {
-		refs, err := typedColumnPartRefsByGenerationFromManifestRecords(state.records, state.cfg.AssetManager.Namespace)
-		if err != nil {
-			return nil, 0, err
+	if hasTypedOwners {
+		typedFields = columnStoreTypedColumnPartFields(state.cfg)
+		if len(typedFields) == 0 {
+			hasTypedOwners = false
+		} else {
+			typedDictModes = typedColumnValuesByCodeDictionaryModes(typedFields)
+			if state.cfg.ActiveManifest == nil || state.cfg.ActiveManifest.Format != columnSourceDirectoryFormatV2 {
+				refs, err := typedColumnPartRefsByGenerationFromManifestRecords(state.records, state.cfg.AssetManager.Namespace)
+				if err != nil {
+					return nil, nil, 0, err
+				}
+				typedRefs = refs
+				typedRefsLoaded = true
+			}
 		}
-		typedRefs = refs
-		typedRefsLoaded = true
 	}
 
 	const slabRows = 4096
 	numCols := len(state.cfg.Columns)
 
 	if len(view.AssetRefs) >= 2 && runtime.GOMAXPROCS(0) > 1 {
-		return c.materializeInsertOnlyWindowRowsParallel(ctx, state, view, readIntegrity, typedRefs, typedRefsLoaded, slabRows, numCols)
+		return c.materializeInsertOnlyWindowRowsParallel(ctx, state, view, readIntegrity, colRoutes, expectedRowCols, hasTypedOwners, typedFields, typedDictModes, typedRefs, typedRefsLoaded, slabRows, numCols)
 	}
 
 	readCache, err := newColumnPhysicalAssetReadCacheWithIntegrity(c.db.ColumnAssetRootDir(), state.cfg.AssetManager.Namespace, readIntegrity)
 	if err != nil {
-		return nil, 0, err
+		return nil, nil, 0, err
 	}
 	readCache.operationLocal = c.nativeOperationLocalReads
 	defer func() { _ = readCache.close() }()
 
 	typedReadCache, err := newColumnPhysicalAssetReadCacheWithIntegrity(c.db.ColumnAssetRootDir(), state.cfg.AssetManager.Namespace, readIntegrity)
 	if err != nil {
-		return nil, 0, err
+		return nil, nil, 0, err
 	}
 	typedReadCache.operationLocal = c.nativeOperationLocalReads
 	defer func() { _ = typedReadCache.close() }()
@@ -378,9 +460,12 @@ func (c *Collection) materializeInsertOnlyWindowRows(ctx context.Context, state 
 		shouldCancel = func() bool { return ctx.Err() != nil }
 	}
 	var rows []columnDeclaredRow
-	var typedScratch []columnDeclaredValue
-	var fullScratch []columnDeclaredValue
 	var valuesSlab []columnDeclaredValue
+	var allocatedSlabs [][]columnDeclaredValue
+	var idArena []byte
+	var compactPart typedColumnCompactPart
+	var compactGen uint64
+	compactLoaded := false
 	rowsSinceCheck := 0
 	diag, err := c.scanColumnPhysicalRowsInSnapshotView(view, columnPhysicalScanRequest{
 		ReadIntegrity: readIntegrity,
@@ -396,37 +481,52 @@ func (c *Collection) materializeInsertOnlyWindowRows(ctx context.Context, state 
 			if row.Operation == ColumnPublishOperationDelete {
 				return errors.New("collections: unexpected delete row during insert-only part merge")
 			}
-			rowID := bytes.Clone(row.ID)
-			visRow := columnPhysicalVisibleRow{
-				ID:         rowID,
-				Values:     row.Values,
-				Generation: row.Generation,
-				PartID:     row.PartID,
-				RowIndex:   row.RowIndex,
-				Operation:  row.Operation,
-			}
-			typedValues, err := c.typedColumnPartValuesForVisibleRowAtSnapshotIntoWithCache(state.snap, state.baseRoot, state.cfg, visRow, &typedCache, typedScratch)
-			if err != nil {
-				return err
-			}
-			typedScratch = typedValues.Values
-			fullValues, err := mergeColumnReconstructionValuesInto(state.cfg, row.Values, typedValues.Values, fullScratch)
-			if err != nil {
-				return err
-			}
-			fullScratch = fullValues
-			var rowVals []columnDeclaredValue
-			if len(fullValues) > 0 {
-				if len(valuesSlab) < len(fullValues) {
-					allocCols := numCols
-					if len(fullValues) > allocCols {
-						allocCols = len(fullValues)
-					}
-					valuesSlab = make([]columnDeclaredValue, slabRows*allocCols)
+			if len(row.Values) != expectedRowCols {
+				if len(row.Values) < expectedRowCols {
+					return fmt.Errorf("collections: column reconstruction missing typed_row_asset values=%d want %d", len(row.Values), expectedRowCols)
 				}
-				dst := valuesSlab[:len(fullValues):len(fullValues)]
-				valuesSlab = valuesSlab[len(fullValues):]
-				rowVals = cloneColumnDeclaredValuesInto(dst, fullValues)
+				return fmt.Errorf("collections: column reconstruction unused typed_row_asset values=%d", len(row.Values)-expectedRowCols)
+			}
+			partRow := 0
+			if hasTypedOwners {
+				if !compactLoaded || compactGen != row.Generation {
+					if err := c.loadInsertOnlyTypedCompactPart(state, row.Generation, typedFields, typedDictModes, &typedCache, &compactPart); err != nil {
+						return err
+					}
+					compactGen = row.Generation
+					compactLoaded = true
+				}
+				var err error
+				partRow, err = compactPart.resolveRow(row.RowIndex)
+				if err != nil {
+					return err
+				}
+			}
+			idStart := len(idArena)
+			idArena = append(idArena, row.ID...)
+			rowID := idArena[idStart:len(idArena):len(idArena)]
+			var rowVals []columnDeclaredValue
+			if numCols > 0 {
+				if len(valuesSlab) < numCols {
+					if len(allocatedSlabs) > 0 {
+						lastIdx := len(allocatedSlabs) - 1
+						allocatedSlabs[lastIdx] = allocatedSlabs[lastIdx][:len(allocatedSlabs[lastIdx])-len(valuesSlab)]
+					}
+					valuesSlab = acquireColumnDeclaredValueSlabLoose(slabRows * numCols)
+					allocatedSlabs = append(allocatedSlabs, valuesSlab)
+				}
+				dst := valuesSlab[:numCols:numCols]
+				valuesSlab = valuesSlab[numCols:]
+				for colIdx, route := range colRoutes {
+					if route.isTyped {
+						if err := compactPart.writeValueAt(route.srcIdx, partRow, &dst[colIdx]); err != nil {
+							return err
+						}
+					} else {
+						cloneColumnDeclaredValueInto(&dst[colIdx], row.Values[route.srcIdx])
+					}
+				}
+				rowVals = dst
 			}
 			rows = append(rows, columnDeclaredRow{
 				ID:     rowID,
@@ -435,10 +535,16 @@ func (c *Collection) materializeInsertOnlyWindowRows(ctx context.Context, state 
 			return nil
 		},
 	})
-	if err != nil {
-		return nil, diag.PhysicalBytesScanned, err
+	compactPart.resetRefs()
+	if len(allocatedSlabs) > 0 {
+		lastIdx := len(allocatedSlabs) - 1
+		allocatedSlabs[lastIdx] = allocatedSlabs[lastIdx][:len(allocatedSlabs[lastIdx])-len(valuesSlab)]
 	}
-	return rows, diag.PhysicalBytesScanned, nil
+	if err != nil {
+		releaseColumnDeclaredValueSlabs(allocatedSlabs)
+		return nil, nil, diag.PhysicalBytesScanned, err
+	}
+	return rows, allocatedSlabs, diag.PhysicalBytesScanned, nil
 }
 
 func (c *Collection) materializeInsertOnlyWindowRowsParallel(
@@ -446,11 +552,16 @@ func (c *Collection) materializeInsertOnlyWindowRowsParallel(
 	state columnStoreCompactionState,
 	view columnPhysicalScanSnapshotView,
 	readIntegrity ColumnAssetReadIntegrity,
+	colRoutes []insertOnlyColumnRoute,
+	expectedRowCols int,
+	hasTypedOwners bool,
+	typedFields []TypedStorageField,
+	typedDictModes map[string]typedColumnAdapterDictionaryMode,
 	typedRefs map[uint64]columnManifestAssetRefForScan,
 	typedRefsLoaded bool,
 	slabRows int,
 	numCols int,
-) ([]columnDeclaredRow, int64, error) {
+) ([]columnDeclaredRow, [][]columnDeclaredValue, int64, error) {
 	workCtx := ctx
 	if workCtx == nil {
 		workCtx = context.Background()
@@ -464,6 +575,7 @@ func (c *Collection) materializeInsertOnlyWindowRowsParallel(
 	}
 	perAssetRows := make([][]columnDeclaredRow, len(view.AssetRefs))
 	perAssetBytes := make([]int64, len(view.AssetRefs))
+	perWorkerSlabs := make([][][]columnDeclaredValue, workers)
 
 	var nextIdx atomic.Int64
 	var firstErrMu sync.Mutex
@@ -483,7 +595,7 @@ func (c *Collection) materializeInsertOnlyWindowRowsParallel(
 	var wg sync.WaitGroup
 	wg.Add(workers)
 	for w := 0; w < workers; w++ {
-		go func() {
+		go func(workerIdx int) {
 			defer wg.Done()
 			readCache, err := newColumnPhysicalAssetReadCacheWithIntegrity(c.db.ColumnAssetRootDir(), state.cfg.AssetManager.Namespace, readIntegrity)
 			if err != nil {
@@ -507,9 +619,17 @@ func (c *Collection) materializeInsertOnlyWindowRowsParallel(
 				RefsLoaded: typedRefsLoaded,
 			}
 			shouldCancel := func() bool { return workCtx.Err() != nil }
-			var typedScratch []columnDeclaredValue
-			var fullScratch []columnDeclaredValue
 			var valuesSlab []columnDeclaredValue
+			var workerSlabs [][]columnDeclaredValue
+			var compactPart typedColumnCompactPart
+			defer func() {
+				compactPart.resetRefs()
+				if len(workerSlabs) > 0 {
+					lastIdx := len(workerSlabs) - 1
+					workerSlabs[lastIdx] = workerSlabs[lastIdx][:len(workerSlabs[lastIdx])-len(valuesSlab)]
+				}
+				perWorkerSlabs[workerIdx] = workerSlabs
+			}()
 
 			for {
 				if workCtx.Err() != nil {
@@ -532,13 +652,17 @@ func (c *Collection) materializeInsertOnlyWindowRowsParallel(
 					subView.TypedColumnPartRefs = genTyped
 				}
 				var assetRows []columnDeclaredRow
+				var idArena []byte
 				workerSlabRows := slabRows
 				if hint := view.AssetRefs[idx].Rows; hint > 0 {
 					assetRows = make([]columnDeclaredRow, 0, hint)
+					idArena = make([]byte, 0, hint*24)
 					if hint < workerSlabRows {
 						workerSlabRows = hint
 					}
 				}
+				var compactGen uint64
+				compactLoaded := false
 				rowsSinceCheck := 0
 				diag, err := c.scanColumnPhysicalRowsInSnapshotView(subView, columnPhysicalScanRequest{
 					ReadIntegrity: readIntegrity,
@@ -554,37 +678,52 @@ func (c *Collection) materializeInsertOnlyWindowRowsParallel(
 						if row.Operation == ColumnPublishOperationDelete {
 							return errors.New("collections: unexpected delete row during insert-only part merge")
 						}
-						rowID := bytes.Clone(row.ID)
-						visRow := columnPhysicalVisibleRow{
-							ID:         rowID,
-							Values:     row.Values,
-							Generation: row.Generation,
-							PartID:     row.PartID,
-							RowIndex:   row.RowIndex,
-							Operation:  row.Operation,
-						}
-						typedValues, err := c.typedColumnPartValuesForVisibleRowAtSnapshotIntoWithCache(state.snap, state.baseRoot, state.cfg, visRow, &typedCache, typedScratch)
-						if err != nil {
-							return err
-						}
-						typedScratch = typedValues.Values
-						fullValues, err := mergeColumnReconstructionValuesInto(state.cfg, row.Values, typedValues.Values, fullScratch)
-						if err != nil {
-							return err
-						}
-						fullScratch = fullValues
-						var rowVals []columnDeclaredValue
-						if len(fullValues) > 0 {
-							if len(valuesSlab) < len(fullValues) {
-								allocCols := numCols
-								if len(fullValues) > allocCols {
-									allocCols = len(fullValues)
-								}
-								valuesSlab = make([]columnDeclaredValue, workerSlabRows*allocCols)
+						if len(row.Values) != expectedRowCols {
+							if len(row.Values) < expectedRowCols {
+								return fmt.Errorf("collections: column reconstruction missing typed_row_asset values=%d want %d", len(row.Values), expectedRowCols)
 							}
-							dst := valuesSlab[:len(fullValues):len(fullValues)]
-							valuesSlab = valuesSlab[len(fullValues):]
-							rowVals = cloneColumnDeclaredValuesInto(dst, fullValues)
+							return fmt.Errorf("collections: column reconstruction unused typed_row_asset values=%d", len(row.Values)-expectedRowCols)
+						}
+						partRow := 0
+						if hasTypedOwners {
+							if !compactLoaded || compactGen != row.Generation {
+								if err := c.loadInsertOnlyTypedCompactPart(state, row.Generation, typedFields, typedDictModes, &typedCache, &compactPart); err != nil {
+									return err
+								}
+								compactGen = row.Generation
+								compactLoaded = true
+							}
+							var err error
+							partRow, err = compactPart.resolveRow(row.RowIndex)
+							if err != nil {
+								return err
+							}
+						}
+						idStart := len(idArena)
+						idArena = append(idArena, row.ID...)
+						rowID := idArena[idStart:len(idArena):len(idArena)]
+						var rowVals []columnDeclaredValue
+						if numCols > 0 {
+							if len(valuesSlab) < numCols {
+								if len(workerSlabs) > 0 {
+									lastIdx := len(workerSlabs) - 1
+									workerSlabs[lastIdx] = workerSlabs[lastIdx][:len(workerSlabs[lastIdx])-len(valuesSlab)]
+								}
+								valuesSlab = acquireColumnDeclaredValueSlabLoose(workerSlabRows * numCols)
+								workerSlabs = append(workerSlabs, valuesSlab)
+							}
+							dst := valuesSlab[:numCols:numCols]
+							valuesSlab = valuesSlab[numCols:]
+							for colIdx, route := range colRoutes {
+								if route.isTyped {
+									if err := compactPart.writeValueAt(route.srcIdx, partRow, &dst[colIdx]); err != nil {
+										return err
+									}
+								} else {
+									cloneColumnDeclaredValueInto(&dst[colIdx], row.Values[route.srcIdx])
+								}
+							}
+							rowVals = dst
 						}
 						assetRows = append(assetRows, columnDeclaredRow{
 							ID:     rowID,
@@ -593,6 +732,7 @@ func (c *Collection) materializeInsertOnlyWindowRowsParallel(
 						return nil
 					},
 				})
+				compactPart.resetRefs()
 				perAssetBytes[idx] = diag.PhysicalBytesScanned
 				if err != nil {
 					recordErr(err)
@@ -600,7 +740,7 @@ func (c *Collection) materializeInsertOnlyWindowRowsParallel(
 				}
 				perAssetRows[idx] = assetRows
 			}
-		}()
+		}(w)
 	}
 	wg.Wait()
 
@@ -608,12 +748,22 @@ func (c *Collection) materializeInsertOnlyWindowRowsParallel(
 	for _, b := range perAssetBytes {
 		totalBytes += b
 	}
+	totalSlabs := 0
+	for _, ws := range perWorkerSlabs {
+		totalSlabs += len(ws)
+	}
+	allSlabs := make([][]columnDeclaredValue, 0, totalSlabs)
+	for _, ws := range perWorkerSlabs {
+		allSlabs = append(allSlabs, ws...)
+	}
 	if firstErr != nil {
-		return nil, totalBytes, firstErr
+		releaseColumnDeclaredValueSlabs(allSlabs)
+		return nil, nil, totalBytes, firstErr
 	}
 	if ctx != nil {
 		if err := ctx.Err(); err != nil {
-			return nil, totalBytes, err
+			releaseColumnDeclaredValueSlabs(allSlabs)
+			return nil, nil, totalBytes, err
 		}
 	}
 	totalRows := 0
@@ -624,7 +774,7 @@ func (c *Collection) materializeInsertOnlyWindowRowsParallel(
 	for _, partRows := range perAssetRows {
 		rows = append(rows, partRows...)
 	}
-	return rows, totalBytes, nil
+	return rows, allSlabs, totalBytes, nil
 }
 
 func (c *Collection) prepareColumnStoreCompactionAssetsWithConfig(state columnStoreCompactionState, cfg ColumnStoreConfig, allowCompactionZSTD bool, rows []columnDeclaredRow) (ColumnPublishPreparedAssets, error) {
@@ -747,12 +897,13 @@ func (c *Collection) columnStoreCompactInsertOnlyMerge(ctx context.Context, wind
 					waveEndIdx = idx + 1
 					continue
 				}
-				windowRows, physBytes, err := c.materializeInsertOnlyWindowRows(ctx, state, winGenSet, opts.ReadIntegrity)
+				windowRows, windowSlabs, physBytes, err := c.materializeInsertOnlyWindowRowsWithSlabs(ctx, state, winGenSet, opts.ReadIntegrity)
 				if err != nil {
 					closeState()
 					return stats, cleanupWave(err)
 				}
 				if len(windowRows) == 0 {
+					releaseColumnDeclaredValueSlabs(windowSlabs)
 					waveSkippedPhysBytes += physBytes
 					waveEndIdx = idx + 1
 					continue
@@ -770,6 +921,7 @@ func (c *Collection) columnStoreCompactInsertOnlyMerge(ctx context.Context, wind
 					}
 				}
 				prepared, err := c.prepareColumnStoreCompactionAssetsWithConfig(state, prepCfg, allowCompactionZSTD, windowRows)
+				releaseColumnDeclaredValueSlabs(windowSlabs)
 				if err != nil {
 					closeState()
 					return stats, cleanupWave(err)

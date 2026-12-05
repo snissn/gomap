@@ -727,7 +727,11 @@ func (c *Collection) typedColumnPartValuesForVisibleRowAtSnapshotIntoWithCachePr
 		if cache != nil {
 			cache.PartLoads++
 		}
-		part, err := typedColumnAdapterPartFromBytesForReconstruction(typedColumnAdapterOptions{Fields: fields, SchemaVersion: uint32(cfg.SchemaHash)}, raw)
+		part, err := typedColumnAdapterPartFromBytesForReconstruction(typedColumnAdapterOptions{
+			Fields:          fields,
+			SchemaVersion:   uint32(cfg.SchemaHash),
+			DictionaryModes: typedColumnValuesByCodeDictionaryModes(fields),
+		}, raw)
 		if err != nil {
 			if closeReadCache {
 				if closeErr := readCache.close(); closeErr != nil {

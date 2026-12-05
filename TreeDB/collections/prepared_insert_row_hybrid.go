@@ -217,19 +217,50 @@ func prepHybridExtractDeclaredRowsChunk(
 ) (int64, error) {
 	numCols := len(cfg.Columns)
 	intern := make(map[string]string, 64)
+	var strArena []byte
 	var stringBackingBytes int64
-	internString := func(s string) (string, error) {
-		if s == "" {
+	internBytes := func(b []byte) (string, error) {
+		if len(b) == 0 {
 			return "", nil
 		}
-		if existing, ok := intern[s]; ok {
+		if existing, ok := intern[string(b)]; ok {
 			return existing, nil
 		}
-		charge := int64(len(s))
+		var cloned string
+		if len(b) <= columnDeclaredStringArenaChunkSize/2 {
+			if cap(strArena)-len(strArena) >= len(b) {
+				off := len(strArena)
+				strArena = append(strArena, b...)
+				cloned = unsafe.String(&strArena[off], len(b))
+				intern[cloned] = cloned
+				return cloned, nil
+			}
+			const chunkCharge = int64(columnDeclaredStringArenaChunkSize)
+			reservedChunk := false
+			for {
+				cur := usedStrBytes.Load()
+				if cur > strBudget-chunkCharge {
+					break
+				}
+				if usedStrBytes.CompareAndSwap(cur, cur+chunkCharge) {
+					reservedChunk = true
+					break
+				}
+			}
+			if reservedChunk {
+				strArena = make([]byte, 0, columnDeclaredStringArenaChunkSize)
+				strArena = append(strArena, b...)
+				cloned = unsafe.String(&strArena[0], len(b))
+				intern[cloned] = cloned
+				stringBackingBytes = saturatingAddNonNegativeInt64(stringBackingBytes, chunkCharge)
+				return cloned, nil
+			}
+		}
+		charge := int64(len(b))
 		if usedStrBytes.Add(charge) > strBudget {
 			return "", fmt.Errorf("%w: declared string backing exceeds remaining credit %d", ErrPreparedInsertResourceLimit, strBudget)
 		}
-		cloned := strings.Clone(s)
+		cloned = string(b)
 		intern[cloned] = cloned
 		stringBackingBytes = saturatingAddNonNegativeInt64(stringBackingBytes, charge)
 		return cloned, nil
@@ -267,25 +298,33 @@ func prepHybridExtractDeclaredRowsChunk(
 			off := docIdx * numCols
 			rowVals := dstValues[off : off+numCols : off+numCols]
 			for colIdx, col := range cfg.Columns {
-				value, err := convertColumnDeclaredJSONParserValue(col, valuesRaw[colIdx], &scratch)
+				raw := valuesRaw[colIdx]
+				if col.ValueType == ColumnStoreValueString {
+					exists := raw.valueType != jsonparser.NotExist
+					if !exists || raw.valueType == jsonparser.Null {
+						if col.Nullable {
+							rowVals[colIdx] = columnDeclaredValue{Type: col.ValueType, Present: exists, Null: true}
+							continue
+						}
+						return 0, fmt.Errorf("%w: document[%d] column[%d] %q: missing non-null declared value", ErrColumnDeclaredValueUnsupported, docIdx, colIdx, col.Name)
+					}
+					if raw.valueType != jsonparser.String {
+						return 0, fmt.Errorf("%w: document[%d] column[%d] %q: expected string got %s", ErrColumnDeclaredValueUnsupported, docIdx, colIdx, col.Name, raw.valueType)
+					}
+					unescaped, err := columnJSONParserStringBytes(raw.raw, &scratch)
+					if err != nil {
+						return 0, fmt.Errorf("%w: document[%d] column[%d] %q: %v", ErrColumnDeclaredValueUnsupported, docIdx, colIdx, col.Name, err)
+					}
+					s, err := internBytes(unescaped)
+					if err != nil {
+						return 0, err
+					}
+					rowVals[colIdx] = columnDeclaredValue{Type: col.ValueType, Present: true, String: s}
+					continue
+				}
+				value, err := convertColumnDeclaredJSONParserValue(col, raw, &scratch)
 				if err != nil {
 					return 0, fmt.Errorf("%w: document[%d] column[%d] %q: %v", ErrColumnDeclaredValueUnsupported, docIdx, colIdx, col.Name, err)
-				}
-				if col.ValueType == ColumnStoreValueString && value.Present && !value.Null {
-					if value.String != "" {
-						s, err := internString(value.String)
-						if err != nil {
-							return 0, err
-						}
-						value.String = s
-					} else if len(value.StringBytes) > 0 {
-						s, err := internString(string(value.StringBytes))
-						if err != nil {
-							return 0, err
-						}
-						value.String = s
-						value.StringBytes = nil
-					}
 				}
 				rowVals[colIdx] = value
 			}
@@ -323,25 +362,33 @@ func prepHybridExtractDeclaredRowsChunk(
 		off := docIdx * numCols
 		rowVals := dstValues[off : off+numCols : off+numCols]
 		for colIdx, col := range cfg.Columns {
-			value, err := convertColumnDeclaredJSONParserValue(col, valuesRaw[colIdx], &scratch)
+			raw := valuesRaw[colIdx]
+			if col.ValueType == ColumnStoreValueString {
+				exists := raw.valueType != jsonparser.NotExist
+				if !exists || raw.valueType == jsonparser.Null {
+					if col.Nullable {
+						rowVals[colIdx] = columnDeclaredValue{Type: col.ValueType, Present: exists, Null: true}
+						continue
+					}
+					return 0, fmt.Errorf("%w: document[%d] column[%d] %q: missing non-null declared value", ErrColumnDeclaredValueUnsupported, docIdx, colIdx, col.Name)
+				}
+				if raw.valueType != jsonparser.String {
+					return 0, fmt.Errorf("%w: document[%d] column[%d] %q: expected string got %s", ErrColumnDeclaredValueUnsupported, docIdx, colIdx, col.Name, raw.valueType)
+				}
+				unescaped, err := columnJSONParserStringBytes(raw.raw, &scratch)
+				if err != nil {
+					return 0, fmt.Errorf("%w: document[%d] column[%d] %q: %v", ErrColumnDeclaredValueUnsupported, docIdx, colIdx, col.Name, err)
+				}
+				s, err := internBytes(unescaped)
+				if err != nil {
+					return 0, err
+				}
+				rowVals[colIdx] = columnDeclaredValue{Type: col.ValueType, Present: true, String: s}
+				continue
+			}
+			value, err := convertColumnDeclaredJSONParserValue(col, raw, &scratch)
 			if err != nil {
 				return 0, fmt.Errorf("%w: document[%d] column[%d] %q: %v", ErrColumnDeclaredValueUnsupported, docIdx, colIdx, col.Name, err)
-			}
-			if col.ValueType == ColumnStoreValueString && value.Present && !value.Null {
-				if value.String != "" {
-					s, err := internString(value.String)
-					if err != nil {
-						return 0, err
-					}
-					value.String = s
-				} else if len(value.StringBytes) > 0 {
-					s, err := internString(string(value.StringBytes))
-					if err != nil {
-						return 0, err
-					}
-					value.String = s
-					value.StringBytes = nil
-				}
 			}
 			rowVals[colIdx] = value
 		}
@@ -363,6 +410,7 @@ func prepHybridExtractDeclaredRowsParallel(
 	cfg ColumnStoreConfig,
 	orderedIDs, orderedDocs [][]byte,
 	remainingCredit int64,
+	slabOut ...*[]columnDeclaredValue,
 ) ([]columnDeclaredRow, int64, error) {
 	n := len(orderedDocs)
 	numCols := len(cfg.Columns)
@@ -374,7 +422,24 @@ func prepHybridExtractDeclaredRowsParallel(
 	var usedStrBytes atomic.Int64
 
 	rows := make([]columnDeclaredRow, n)
-	valueSlab := make([]columnDeclaredValue, n*numCols)
+	var valueSlab []columnDeclaredValue
+	var excessSlabBytes int64
+	if len(slabOut) > 0 && slabOut[0] != nil {
+		valueSlab = acquireColumnDeclaredValueSlabLoose(n * numCols)
+		if cap(valueSlab) > n*numCols {
+			excess := preparedInsertMul(int64(cap(valueSlab)-n*numCols), int64(unsafe.Sizeof(columnDeclaredValue{})))
+			if saturatingAddNonNegativeInt64(declaredBacking, excess) > remainingCredit {
+				releaseColumnDeclaredValueSlabs([][]columnDeclaredValue{valueSlab})
+				valueSlab = make([]columnDeclaredValue, n*numCols)
+			} else {
+				excessSlabBytes = excess
+				strBudget -= excess
+			}
+		}
+		*slabOut[0] = valueSlab
+	} else {
+		valueSlab = make([]columnDeclaredValue, n*numCols)
+	}
 
 	fastRoot := true
 	for _, col := range cfg.Columns {
@@ -390,7 +455,7 @@ func prepHybridExtractDeclaredRowsParallel(
 		if err != nil {
 			return nil, 0, err
 		}
-		return rows, strBytes, nil
+		return rows, saturatingAddNonNegativeInt64(strBytes, excessSlabBytes), nil
 	}
 
 	chunkSize := (n + workers - 1) / workers
@@ -423,7 +488,7 @@ func prepHybridExtractDeclaredRowsParallel(
 		}
 		totalStrBytes = saturatingAddNonNegativeInt64(totalStrBytes, strBytesPerWorker[w])
 	}
-	return rows, totalStrBytes, nil
+	return rows, saturatingAddNonNegativeInt64(totalStrBytes, excessSlabBytes), nil
 }
 
 func prepHybridExtractDeclaredRowsBSONChunk(
@@ -872,12 +937,13 @@ func (c *Collection) prepHybridPrepareInsertBatchOwned(meta CollectionMeta, ids,
 		return nil, fmt.Errorf("%w: base owned bytes %d exceed extract limit %d", ErrPreparedInsertResourceLimit, baseOwned, extractMaxOwned)
 	}
 	var declaredRows []columnDeclaredRow
+	var declaredValueSlab []columnDeclaredValue
 	var declaredStrBytes int64
 	var encodedDocBytes int64
 	var err error
 	switch format {
 	case DocumentFormatJSON:
-		declaredRows, declaredStrBytes, err = prepHybridExtractDeclaredRowsParallel(*cfg, orderedIDs, orderedDocs, extractMaxOwned-baseOwned)
+		declaredRows, declaredStrBytes, err = prepHybridExtractDeclaredRowsParallel(*cfg, orderedIDs, orderedDocs, extractMaxOwned-baseOwned, &declaredValueSlab)
 	case DocumentFormatBSON:
 		declaredRows, declaredStrBytes, err = prepHybridExtractDeclaredRowsBSONParallel(*cfg, orderedIDs, orderedDocs, extractMaxOwned-baseOwned)
 	case DocumentFormatTemplateV1:
@@ -889,6 +955,9 @@ func (c *Collection) prepHybridPrepareInsertBatchOwned(meta CollectionMeta, ids,
 		err = fmt.Errorf("%w: unsupported document format %q", ErrPreparedInsertIneligible, format)
 	}
 	if err != nil {
+		if len(declaredValueSlab) > 0 {
+			releaseColumnDeclaredValueSlabs([][]columnDeclaredValue{declaredValueSlab})
+		}
 		waitWAL()
 		return nil, err
 	}
@@ -896,6 +965,9 @@ func (c *Collection) prepHybridPrepareInsertBatchOwned(meta CollectionMeta, ids,
 		declaredRows:               declaredRows,
 		declaredRowsReady:          true,
 		declaredStringBackingBytes: declaredStrBytes,
+	}
+	if len(declaredValueSlab) > 0 {
+		retained.declaredValueSlabs = [][]columnDeclaredValue{declaredValueSlab}
 	}
 
 	ownedBeforeTyped := inputBytes +
