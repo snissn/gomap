@@ -1908,10 +1908,39 @@ func columnTypedColumnDenseGroupCountDistinctCollectShardRankRefsPart(parts []co
 	return nil
 }
 
+type columnTypedColumnDenseGroupCountDistinctHashRankSlot struct {
+	hash        uint32
+	rankPlusOne uint32
+}
+
 type columnTypedColumnDenseGroupCountDistinctHashRankShard struct {
-	ranks      map[uint32]uint32
-	values     []string
-	collisions map[uint32][]uint32
+	slots  []columnTypedColumnDenseGroupCountDistinctHashRankSlot
+	mask   uint32
+	values []string
+}
+
+func columnTypedColumnDenseGroupCountDistinctHashRankSlotCap(capacity int) int {
+	want := columnTypedColumnDenseGroupCountDistinctRankMapCapacity(capacity)
+	// Target <= ~0.65 load factor so linear probing stays within 1-2 probes.
+	minSlots := want*2 + 1
+	if minSlots < 16 {
+		minSlots = 16
+	}
+	n := 16
+	for n < minSlots && n > 0 {
+		n <<= 1
+	}
+	if n <= 0 {
+		return 1 << 30
+	}
+	return n
+}
+
+func columnTypedColumnDenseGroupCountDistinctMixHash(hash uint32) uint32 {
+	// Shard selection uses the low bits of hash, so mix high/low bits before masking.
+	h := hash ^ (hash >> 16)
+	h *= 0x85ebca6b
+	return h ^ (h >> 13)
 }
 
 func newColumnTypedColumnDenseGroupCountDistinctHashRankShard(capacity int) columnTypedColumnDenseGroupCountDistinctHashRankShard {
@@ -1924,10 +1953,33 @@ func newColumnTypedColumnDenseGroupCountDistinctHashRankShardWithValues(capacity
 	} else {
 		values = values[:0]
 	}
+	slotCap := columnTypedColumnDenseGroupCountDistinctHashRankSlotCap(capacity)
 	return columnTypedColumnDenseGroupCountDistinctHashRankShard{
-		ranks:  make(map[uint32]uint32, columnTypedColumnDenseGroupCountDistinctRankMapCapacity(capacity)),
+		slots:  make([]columnTypedColumnDenseGroupCountDistinctHashRankSlot, slotCap),
+		mask:   uint32(slotCap - 1),
 		values: values,
 	}
+}
+
+func (s *columnTypedColumnDenseGroupCountDistinctHashRankShard) grow() {
+	newCap := len(s.slots) * 2
+	if newCap < 16 {
+		newCap = 16
+	}
+	newSlots := make([]columnTypedColumnDenseGroupCountDistinctHashRankSlot, newCap)
+	mask := uint32(newCap - 1)
+	for _, slot := range s.slots {
+		if slot.rankPlusOne == 0 {
+			continue
+		}
+		idx := columnTypedColumnDenseGroupCountDistinctMixHash(slot.hash) & mask
+		for newSlots[idx].rankPlusOne != 0 {
+			idx = (idx + 1) & mask
+		}
+		newSlots[idx] = slot
+	}
+	s.slots = newSlots
+	s.mask = mask
 }
 
 func (s *columnTypedColumnDenseGroupCountDistinctHashRankShard) cardinality() int {
@@ -1938,42 +1990,58 @@ func (s *columnTypedColumnDenseGroupCountDistinctHashRankShard) cardinality() in
 }
 
 func (s *columnTypedColumnDenseGroupCountDistinctHashRankShard) lookupHash(hash uint32, value string) (uint32, bool) {
-	if s == nil || len(s.ranks) == 0 {
+	if s == nil || len(s.values) == 0 || len(s.slots) == 0 {
 		return 0, false
 	}
-	rank, ok := s.ranks[hash]
-	if !ok {
-		return 0, false
-	}
-	if int(rank) < len(s.values) && s.values[rank] == value {
-		return rank, true
-	}
-	for _, collisionRank := range s.collisions[hash] {
-		if int(collisionRank) < len(s.values) && s.values[collisionRank] == value {
-			return collisionRank, true
+	mask := s.mask
+	slots := s.slots
+	values := s.values
+	idx := columnTypedColumnDenseGroupCountDistinctMixHash(hash) & mask
+	for {
+		slot := slots[idx]
+		if slot.rankPlusOne == 0 {
+			return 0, false
 		}
+		if slot.hash == hash {
+			rank := slot.rankPlusOne - 1
+			if int(rank) < len(values) && values[rank] == value {
+				return rank, true
+			}
+		}
+		idx = (idx + 1) & mask
 	}
-	return 0, false
 }
 
 func (s *columnTypedColumnDenseGroupCountDistinctHashRankShard) addHash(hash uint32, value string) (uint32, error) {
-	if rank, ok := s.lookupHash(hash, value); ok {
-		return rank, nil
+	if len(s.slots) == 0 || len(s.values)*10 >= len(s.slots)*7 {
+		s.grow()
 	}
-	if uint64(len(s.values)) >= uint64(^uint32(0)) {
-		return 0, fmt.Errorf("collections: dense grouped count-distinct global dictionary cardinality exceeds uint32")
-	}
-	rank := uint32(len(s.values))
-	if _, exists := s.ranks[hash]; exists {
-		if s.collisions == nil {
-			s.collisions = make(map[uint32][]uint32)
+	mask := s.mask
+	slots := s.slots
+	values := s.values
+	idx := columnTypedColumnDenseGroupCountDistinctMixHash(hash) & mask
+	for {
+		slot := slots[idx]
+		if slot.rankPlusOne == 0 {
+			if uint64(len(values)) >= uint64(^uint32(0)) {
+				return 0, fmt.Errorf("collections: dense grouped count-distinct global dictionary cardinality exceeds uint32")
+			}
+			rank := uint32(len(values))
+			slots[idx] = columnTypedColumnDenseGroupCountDistinctHashRankSlot{
+				hash:        hash,
+				rankPlusOne: rank + 1,
+			}
+			s.values = append(values, value)
+			return rank, nil
 		}
-		s.collisions[hash] = append(s.collisions[hash], rank)
-	} else {
-		s.ranks[hash] = rank
+		if slot.hash == hash {
+			rank := slot.rankPlusOne - 1
+			if int(rank) < len(values) && values[rank] == value {
+				return rank, nil
+			}
+		}
+		idx = (idx + 1) & mask
 	}
-	s.values = append(s.values, value)
-	return rank, nil
 }
 
 func columnTypedColumnDenseGroupCountDistinctBuildHashShardedRanksFromRefPartitions(parts []columnTypedColumnPhysicalQueryPart, partitions columnTypedColumnDenseGroupCountDistinctShardRankRefPartitions, shardCount, emptyShardIdx int, workers int) ([]columnTypedColumnDenseGroupCountDistinctHashRankShard, error) {
@@ -5073,35 +5141,132 @@ func (r *columnTypedColumnPhysicalQueryRunner) runDenseGroupHourCount(view colum
 			rowCount = len(dense.PredicateRows)
 		}
 		var missingHourCounts [24]int
-		for selectedIdx := 0; selectedIdx < rowCount; selectedIdx++ {
-			rowIdx := selectedIdx
-			if preAppliedPredicates {
-				if len(dense.PredicateRows) != 0 {
-					rowIdx = int(dense.PredicateRows[selectedIdx])
-				}
-			} else {
-				rowsScanned++
-				if !columnTypedColumnDensePredicatesMatch(dense.Predicates, rowIdx) {
+		groupCodes := dense.GroupCodes
+		groupValid := dense.GroupValid
+		values := dense.Values
+		localHourCounts := r.denseLocalHourCounts
+		cardU32 := uint32(dense.Cardinality)
+		if !preAppliedPredicates && len(dense.Predicates) == 2 &&
+			dense.Predicates[0].SingleCodeAllowed && dense.Predicates[1].SingleCodeAllowed &&
+			len(dense.Predicates[0].Codes) >= rowCount && len(dense.Predicates[1].Codes) >= rowCount &&
+			(dense.Predicates[0].Valid == nil || len(dense.Predicates[0].Valid) >= rowCount) &&
+			(dense.Predicates[1].Valid == nil || len(dense.Predicates[1].Valid) >= rowCount) {
+			c0, v0, sc0 := dense.Predicates[0].Codes, dense.Predicates[0].Valid, dense.Predicates[0].SingleCode
+			c1, v1, sc1 := dense.Predicates[1].Codes, dense.Predicates[1].Valid, dense.Predicates[1].SingleCode
+			for rowIdx := 0; rowIdx < rowCount; rowIdx++ {
+				if c0[rowIdx] != sc0 || (v0 != nil && !v0[rowIdx]) {
 					continue
 				}
-			}
-			if len(dense.Predicates) != 0 {
+				if c1[rowIdx] != sc1 || (v1 != nil && !v1[rowIdx]) {
+					continue
+				}
 				matchedRows++
+				reduceRows++
+				hour := columnPhysicalQueryUTCHour(values[rowIdx])
+				if groupValid != nil && !groupValid[rowIdx] {
+					missingHourCounts[hour]++
+					continue
+				}
+				code := groupCodes[rowIdx]
+				if code >= cardU32 {
+					diag := r.diagnostics(view, req, rowsScanned+rowIdx+1, matchedRows, reduceRows, time.Since(start).Nanoseconds())
+					diag.DenseGroupHourCountUsed = true
+					return ColumnPhysicalQueryResult{Diagnostics: diag}, fmt.Errorf("collections: dense typed-column group-hour part %d code[%d]=%d outside cardinality=%d", partIdx, rowIdx, code, dense.Cardinality)
+				}
+				localHourCounts[int(code)*24+hour]++
 			}
-			reduceRows++
-			code := dense.GroupCodes[rowIdx]
-			hour := columnPhysicalQueryUTCHour(dense.Values[rowIdx])
-			if !columnTypedColumnDenseCodeValid(dense.GroupValid, rowIdx) {
-				missingHourCounts[hour]++
-				continue
+			rowsScanned += rowCount
+		} else if !preAppliedPredicates && len(dense.Predicates) == 1 &&
+			dense.Predicates[0].SingleCodeAllowed &&
+			len(dense.Predicates[0].Codes) >= rowCount &&
+			(dense.Predicates[0].Valid == nil || len(dense.Predicates[0].Valid) >= rowCount) {
+			c0, v0, sc0 := dense.Predicates[0].Codes, dense.Predicates[0].Valid, dense.Predicates[0].SingleCode
+			for rowIdx := 0; rowIdx < rowCount; rowIdx++ {
+				if c0[rowIdx] != sc0 || (v0 != nil && !v0[rowIdx]) {
+					continue
+				}
+				matchedRows++
+				reduceRows++
+				hour := columnPhysicalQueryUTCHour(values[rowIdx])
+				if groupValid != nil && !groupValid[rowIdx] {
+					missingHourCounts[hour]++
+					continue
+				}
+				code := groupCodes[rowIdx]
+				if code >= cardU32 {
+					diag := r.diagnostics(view, req, rowsScanned+rowIdx+1, matchedRows, reduceRows, time.Since(start).Nanoseconds())
+					diag.DenseGroupHourCountUsed = true
+					return ColumnPhysicalQueryResult{Diagnostics: diag}, fmt.Errorf("collections: dense typed-column group-hour part %d code[%d]=%d outside cardinality=%d", partIdx, rowIdx, code, dense.Cardinality)
+				}
+				localHourCounts[int(code)*24+hour]++
 			}
-			localIdx, ok := columnDictionaryCodeIndex(code, dense.Cardinality)
-			if !ok {
-				diag := r.diagnostics(view, req, rowsScanned, matchedRows, reduceRows, time.Since(start).Nanoseconds())
-				diag.DenseGroupHourCountUsed = true
-				return ColumnPhysicalQueryResult{Diagnostics: diag}, fmt.Errorf("collections: dense typed-column group-hour part %d code[%d]=%d outside cardinality=%d", partIdx, rowIdx, code, dense.Cardinality)
+			rowsScanned += rowCount
+		} else if !preAppliedPredicates && len(dense.Predicates) == 3 &&
+			dense.Predicates[0].SingleCodeAllowed && dense.Predicates[1].SingleCodeAllowed && dense.Predicates[2].SingleCodeAllowed &&
+			len(dense.Predicates[0].Codes) >= rowCount && len(dense.Predicates[1].Codes) >= rowCount && len(dense.Predicates[2].Codes) >= rowCount &&
+			(dense.Predicates[0].Valid == nil || len(dense.Predicates[0].Valid) >= rowCount) &&
+			(dense.Predicates[1].Valid == nil || len(dense.Predicates[1].Valid) >= rowCount) &&
+			(dense.Predicates[2].Valid == nil || len(dense.Predicates[2].Valid) >= rowCount) {
+			c0, v0, sc0 := dense.Predicates[0].Codes, dense.Predicates[0].Valid, dense.Predicates[0].SingleCode
+			c1, v1, sc1 := dense.Predicates[1].Codes, dense.Predicates[1].Valid, dense.Predicates[1].SingleCode
+			c2, v2, sc2 := dense.Predicates[2].Codes, dense.Predicates[2].Valid, dense.Predicates[2].SingleCode
+			for rowIdx := 0; rowIdx < rowCount; rowIdx++ {
+				if c0[rowIdx] != sc0 || (v0 != nil && !v0[rowIdx]) {
+					continue
+				}
+				if c1[rowIdx] != sc1 || (v1 != nil && !v1[rowIdx]) {
+					continue
+				}
+				if c2[rowIdx] != sc2 || (v2 != nil && !v2[rowIdx]) {
+					continue
+				}
+				matchedRows++
+				reduceRows++
+				hour := columnPhysicalQueryUTCHour(values[rowIdx])
+				if groupValid != nil && !groupValid[rowIdx] {
+					missingHourCounts[hour]++
+					continue
+				}
+				code := groupCodes[rowIdx]
+				if code >= cardU32 {
+					diag := r.diagnostics(view, req, rowsScanned+rowIdx+1, matchedRows, reduceRows, time.Since(start).Nanoseconds())
+					diag.DenseGroupHourCountUsed = true
+					return ColumnPhysicalQueryResult{Diagnostics: diag}, fmt.Errorf("collections: dense typed-column group-hour part %d code[%d]=%d outside cardinality=%d", partIdx, rowIdx, code, dense.Cardinality)
+				}
+				localHourCounts[int(code)*24+hour]++
 			}
-			r.denseLocalHourCounts[localIdx*24+hour]++
+			rowsScanned += rowCount
+		} else {
+			for selectedIdx := 0; selectedIdx < rowCount; selectedIdx++ {
+				rowIdx := selectedIdx
+				if preAppliedPredicates {
+					if len(dense.PredicateRows) != 0 {
+						rowIdx = int(dense.PredicateRows[selectedIdx])
+					}
+				} else {
+					rowsScanned++
+					if !columnTypedColumnDensePredicatesMatch(dense.Predicates, rowIdx) {
+						continue
+					}
+				}
+				if len(dense.Predicates) != 0 {
+					matchedRows++
+				}
+				reduceRows++
+				code := groupCodes[rowIdx]
+				hour := columnPhysicalQueryUTCHour(values[rowIdx])
+				if !columnTypedColumnDenseCodeValid(groupValid, rowIdx) {
+					missingHourCounts[hour]++
+					continue
+				}
+				localIdx, ok := columnDictionaryCodeIndex(code, dense.Cardinality)
+				if !ok {
+					diag := r.diagnostics(view, req, rowsScanned, matchedRows, reduceRows, time.Since(start).Nanoseconds())
+					diag.DenseGroupHourCountUsed = true
+					return ColumnPhysicalQueryResult{Diagnostics: diag}, fmt.Errorf("collections: dense typed-column group-hour part %d code[%d]=%d outside cardinality=%d", partIdx, rowIdx, code, dense.Cardinality)
+				}
+				localHourCounts[localIdx*24+hour]++
+			}
 		}
 		var missingByHour [24]int
 		missingSeen := false

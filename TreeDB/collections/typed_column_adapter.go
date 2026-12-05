@@ -1547,6 +1547,111 @@ func typedColumnAdapterPartFromDecodedImageWithDiagnostics(opts typedColumnAdapt
 		prepareDiagnostics.AdapterNanos += time.Since(phaseStart).Nanoseconds()
 		phaseStart = time.Now()
 	}
+	if opts.DictionaryModes != nil {
+		dictModes := make(map[string]typedcolumn.DictionaryDecodeMode, len(opts.DictionaryModes)+1)
+		dictModes[typedColumnAdapterMetadataDictionary] = typedcolumn.DictionaryDecodeMode{Forward: true}
+		for i := range columns {
+			if columns[i].Definition.Type != typedcolumn.ColumnTypeLowCardinalityCode {
+				continue
+			}
+			mode := typedColumnAdapterDictionaryModeForColumn(opts, columns[i].Definition.Name)
+			if mode.Forward || mode.Reverse || mode.ValuesByCode {
+				dictModes[columns[i].Definition.Name] = typedcolumn.DictionaryDecodeMode{
+					Forward:      mode.Forward,
+					Reverse:      mode.Reverse,
+					ValuesByCode: mode.ValuesByCode,
+				}
+			}
+		}
+		decoded, err := image.DictionariesForModes(dictModes)
+		if err != nil {
+			if prepareDiagnostics != nil {
+				prepareDiagnostics.DictionaryNanos += time.Since(phaseStart).Nanoseconds()
+			}
+			return nil, err
+		}
+		if err := validateTypedColumnAdapterMetadata(decoded.Forward, columns); err != nil {
+			if prepareDiagnostics != nil {
+				prepareDiagnostics.DictionaryNanos += time.Since(phaseStart).Nanoseconds()
+			}
+			return nil, err
+		}
+		for i := range columns {
+			if columns[i].Definition.Type != typedcolumn.ColumnTypeLowCardinalityCode {
+				continue
+			}
+			partColumn := part.Columns[columns[i].Definition.Name]
+			columns[i].Definition.Cardinality = partColumn.Definition.Cardinality
+			mode := typedColumnAdapterDictionaryModeForColumn(opts, columns[i].Definition.Name)
+			if !mode.Forward && !mode.Reverse && !mode.ValuesByCode {
+				continue
+			}
+			name := columns[i].Definition.Name
+			if mode.ValuesByCode {
+				valuesByCode := decoded.ValuesByCode[name]
+				if len(valuesByCode) == 0 && !(columns[i].Field.Nullable && partColumn.Definition.Cardinality == 0) {
+					if prepareDiagnostics != nil {
+						prepareDiagnostics.DictionaryNanos += time.Since(phaseStart).Nanoseconds()
+					}
+					return nil, fmt.Errorf("collections: typed-column adapter image missing dictionary for %q", name)
+				}
+				if err := validateTypedColumnAdapterStringDictionaryValuesByCode(columns[i], partColumn.Definition.Cardinality, valuesByCode); err != nil {
+					if prepareDiagnostics != nil {
+						prepareDiagnostics.DictionaryNanos += time.Since(phaseStart).Nanoseconds()
+					}
+					return nil, err
+				}
+				columns[i].DictionaryValuesByCode = valuesByCode
+				if mode.Forward {
+					columns[i].Dictionary = decoded.Forward[name]
+				}
+				if mode.Reverse {
+					columns[i].ReverseDictionary = decoded.Reverse[name]
+				}
+				continue
+			}
+			if mode.Forward {
+				dict := decoded.Forward[name]
+				if len(dict) == 0 && !(columns[i].Field.Nullable && partColumn.Definition.Cardinality == 0) {
+					if prepareDiagnostics != nil {
+						prepareDiagnostics.DictionaryNanos += time.Since(phaseStart).Nanoseconds()
+					}
+					return nil, fmt.Errorf("collections: typed-column adapter image missing dictionary for %q", name)
+				}
+				if err := validateTypedColumnAdapterStringDictionary(columns[i], partColumn.Definition.Cardinality, dict); err != nil {
+					if prepareDiagnostics != nil {
+						prepareDiagnostics.DictionaryNanos += time.Since(phaseStart).Nanoseconds()
+					}
+					return nil, err
+				}
+				columns[i].Dictionary = dict
+				if mode.Reverse {
+					columns[i].ReverseDictionary = decoded.Reverse[name]
+				}
+				continue
+			}
+			if mode.Reverse {
+				rev := decoded.Reverse[name]
+				if len(rev) == 0 && !(columns[i].Field.Nullable && partColumn.Definition.Cardinality == 0) {
+					if prepareDiagnostics != nil {
+						prepareDiagnostics.DictionaryNanos += time.Since(phaseStart).Nanoseconds()
+					}
+					return nil, fmt.Errorf("collections: typed-column adapter image missing dictionary for %q", name)
+				}
+				if err := validateTypedColumnAdapterStringReverseDictionary(columns[i], partColumn.Definition.Cardinality, rev); err != nil {
+					if prepareDiagnostics != nil {
+						prepareDiagnostics.DictionaryNanos += time.Since(phaseStart).Nanoseconds()
+					}
+					return nil, err
+				}
+				columns[i].ReverseDictionary = rev
+			}
+		}
+		if prepareDiagnostics != nil {
+			prepareDiagnostics.DictionaryNanos += time.Since(phaseStart).Nanoseconds()
+		}
+		return &typedColumnAdapterPart{Options: opts, Columns: columns, Part: part, Dictionary: decoded.Forward}, nil
+	}
 	dictionaries, err := image.Dictionaries()
 	if err != nil {
 		if prepareDiagnostics != nil {
@@ -5986,8 +6091,25 @@ func decodeTypedColumnDenseNullableUint32CodesParallel(partColumn typedcolumn.Co
 	if err != nil {
 		return nil, nil, 0, err
 	}
+	hasAnyNullOrDefault := false
+	for _, block := range partColumn.Blocks {
+		if block.Granule.NullCount != 0 || block.Granule.DefaultCount != 0 {
+			hasAnyNullOrDefault = true
+			break
+		}
+	}
 	codes := make([]uint32, rows)
-	valid := make([]bool, rows)
+	var valid []bool
+	if hasAnyNullOrDefault {
+		valid = make([]bool, rows)
+	}
+	cardLimit := uint64(0)
+	if cardinality > 0 {
+		cardLimit = uint64(cardinality)
+		if cardLimit > uint64(^uint32(0))+1 {
+			cardLimit = uint64(^uint32(0)) + 1
+		}
+	}
 	valueScratchByWorker := make([][]int64, workers)
 	nullScratchByWorker := make([][]bool, workers)
 	defaultScratchByWorker := make([][]bool, workers)
@@ -6004,21 +6126,51 @@ func decodeTypedColumnDenseNullableUint32CodesParallel(partColumn typedcolumn.Co
 		if err != nil {
 			return fmt.Errorf("collections: dense typed-column %s block %d: %w", role, blockIdx, err)
 		}
-		if len(values) != block.Descriptor.RowCount || len(nulls) != block.Descriptor.RowCount || len(defaults) != block.Descriptor.RowCount {
-			return fmt.Errorf("collections: dense typed-column %s block %d decoded rows values/nulls/defaults=%d/%d/%d want %d", role, blockIdx, len(values), len(nulls), len(defaults), block.Descriptor.RowCount)
+		n := block.Descriptor.RowCount
+		if len(values) != n || len(nulls) != n || len(defaults) != n {
+			return fmt.Errorf("collections: dense typed-column %s block %d decoded rows values/nulls/defaults=%d/%d/%d want %d", role, blockIdx, len(values), len(nulls), len(defaults), n)
 		}
 		offset := offsets[blockIdx]
-		for row, code := range values {
-			if nulls[row] || defaults[row] {
-				codes[offset+row] = 0
-				valid[offset+row] = false
-				continue
+		if n > 0 {
+			if g.NullCount == 0 && g.DefaultCount == 0 {
+				dstCodes := codes[offset : offset+n]
+				_ = dstCodes[n-1]
+				if valid == nil {
+					for row, code := range values {
+						if uint64(code) >= cardLimit {
+							return fmt.Errorf("collections: dense typed-column %s code=%d outside cardinality=%d", role, code, cardinality)
+						}
+						dstCodes[row] = uint32(code)
+					}
+				} else {
+					dstValid := valid[offset : offset+n]
+					_ = dstValid[n-1]
+					for row, code := range values {
+						if uint64(code) >= cardLimit {
+							return fmt.Errorf("collections: dense typed-column %s code=%d outside cardinality=%d", role, code, cardinality)
+						}
+						dstCodes[row] = uint32(code)
+						dstValid[row] = true
+					}
+				}
+			} else if g.NullCount+g.DefaultCount != n {
+				dstCodes := codes[offset : offset+n]
+				dstValid := valid[offset : offset+n]
+				_ = dstCodes[n-1]
+				_ = dstValid[n-1]
+				_ = nulls[n-1]
+				_ = defaults[n-1]
+				for row, code := range values {
+					if nulls[row] || defaults[row] {
+						continue
+					}
+					if uint64(code) >= cardLimit {
+						return fmt.Errorf("collections: dense typed-column %s code=%d outside cardinality=%d", role, code, cardinality)
+					}
+					dstCodes[row] = uint32(code)
+					dstValid[row] = true
+				}
 			}
-			if code < 0 || uint64(code) >= uint64(cardinality) || code > int64(^uint32(0)) {
-				return fmt.Errorf("collections: dense typed-column %s code=%d outside cardinality=%d", role, code, cardinality)
-			}
-			codes[offset+row] = uint32(code)
-			valid[offset+row] = true
 		}
 		valueScratchByWorker[worker] = values
 		nullScratchByWorker[worker] = nulls
@@ -7693,24 +7845,66 @@ func validateTypedColumnAdapterStringDictionary(column typedColumnAdapterColumn,
 	if uint64(len(dict)) != uint64(cardinality) {
 		return fmt.Errorf("collections: typed-column adapter image dictionary cardinality mismatch for %q: got %d want %d", column.Definition.Name, len(dict), cardinality)
 	}
-	seen := make(map[int64]string, len(dict))
+	values := make([]string, int(cardinality))
+	seen := make([]bool, int(cardinality))
 	for value, code := range dict {
 		if code < 0 || uint64(code) >= uint64(cardinality) {
 			return fmt.Errorf("collections: typed-column adapter image dictionary code %d for %q outside cardinality %d", code, column.Definition.Name, cardinality)
 		}
-		if previous, ok := seen[code]; ok {
-			return fmt.Errorf("collections: typed-column adapter image dictionary duplicate code %d for %q values %q and %q", code, column.Definition.Name, previous, value)
+		idx := int(code)
+		if seen[idx] {
+			return fmt.Errorf("collections: typed-column adapter image dictionary duplicate code %d for %q values %q and %q", code, column.Definition.Name, values[idx], value)
 		}
-		seen[code] = value
+		seen[idx] = true
+		values[idx] = value
+	}
+	for code := 0; code < int(cardinality); code++ {
+		if !seen[code] {
+			return fmt.Errorf("collections: typed-column adapter image dictionary missing code %d for %q", code, column.Definition.Name)
+		}
+		if code > 0 && values[code-1] > values[code] {
+			return fmt.Errorf("collections: typed-column adapter image dictionary for %q is not logical bytewise ascending at code %d (%q > %q)", column.Definition.Name, code, values[code-1], values[code])
+		}
+	}
+	return nil
+}
+
+func validateTypedColumnAdapterStringDictionaryValuesByCode(column typedColumnAdapterColumn, cardinality uint32, valuesByCode []string) error {
+	if cardinality == 0 {
+		if column.Field.Nullable && len(valuesByCode) == 0 {
+			return nil
+		}
+		return fmt.Errorf("collections: typed-column adapter image dictionary for %q has zero cardinality", column.Definition.Name)
+	}
+	if uint64(len(valuesByCode)) != uint64(cardinality) {
+		return fmt.Errorf("collections: typed-column adapter image dictionary cardinality mismatch for %q: got %d want %d", column.Definition.Name, len(valuesByCode), cardinality)
+	}
+	for code := 1; code < len(valuesByCode); code++ {
+		if valuesByCode[code-1] >= valuesByCode[code] {
+			return fmt.Errorf("collections: typed-column adapter image dictionary for %q is not logical bytewise ascending at code %d (%q >= %q)", column.Definition.Name, code, valuesByCode[code-1], valuesByCode[code])
+		}
+	}
+	return nil
+}
+
+func validateTypedColumnAdapterStringReverseDictionary(column typedColumnAdapterColumn, cardinality uint32, reverse map[int64]string) error {
+	if cardinality == 0 {
+		if column.Field.Nullable && len(reverse) == 0 {
+			return nil
+		}
+		return fmt.Errorf("collections: typed-column adapter image dictionary for %q has zero cardinality", column.Definition.Name)
+	}
+	if uint64(len(reverse)) != uint64(cardinality) {
+		return fmt.Errorf("collections: typed-column adapter image dictionary cardinality mismatch for %q: got %d want %d", column.Definition.Name, len(reverse), cardinality)
 	}
 	var previous string
 	for code := int64(0); code < int64(cardinality); code++ {
-		value, ok := seen[code]
+		value, ok := reverse[code]
 		if !ok {
 			return fmt.Errorf("collections: typed-column adapter image dictionary missing code %d for %q", code, column.Definition.Name)
 		}
-		if code > 0 && previous > value {
-			return fmt.Errorf("collections: typed-column adapter image dictionary for %q is not logical bytewise ascending at code %d (%q > %q)", column.Definition.Name, code, previous, value)
+		if code > 0 && previous >= value {
+			return fmt.Errorf("collections: typed-column adapter image dictionary for %q is not logical bytewise ascending at code %d (%q >= %q)", column.Definition.Name, code, previous, value)
 		}
 		previous = value
 	}
