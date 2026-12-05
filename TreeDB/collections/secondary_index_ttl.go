@@ -10,6 +10,7 @@ import (
 	"time"
 
 	backenddb "github.com/snissn/gomap/TreeDB/db"
+	"github.com/snissn/gomap/TreeDB/internal/commitlog"
 	"github.com/snissn/gomap/TreeDB/internal/rootpublication"
 	"github.com/snissn/gomap/TreeDB/tree"
 	"go.mongodb.org/mongo-driver/v2/bson"
@@ -262,7 +263,19 @@ func (c *Collection) tryDeleteNativeVerifiedExpiredTTLOnce(candidateIDs [][]byte
 	if len(tx.members) == 0 {
 		return 0, false, nil
 	}
-	if err = tx.Commit(); err != nil {
+	csCaptured, csExclusive := c.manager.enterChangeStreamCommit()
+	var deletedIDs [][]byte
+	if count > 0 && csCaptured && tx.members[0].PayloadFormat == commitlog.PayloadFormatCollectionDeleteBatchByIDV1 {
+		if decoded, decErr := commitlog.DecodeCollectionDeleteBatchByIDPayload(tx.members[0].Payload); decErr == nil {
+			deletedIDs = decoded.IDs
+		}
+	}
+	err = tx.Commit()
+	if (err == nil || backenddb.CommitPublicationAccepted(err) || errors.Is(err, ErrCommitAmbiguous)) && len(deletedIDs) > 0 {
+		c.emitDeleteBatchChangeEvents(deletedIDs)
+	}
+	c.manager.exitChangeStreamCommit(csExclusive)
+	if err != nil {
 		if errors.Is(err, rootpublication.ErrResourceConflict) {
 			return 0, true, err
 		}

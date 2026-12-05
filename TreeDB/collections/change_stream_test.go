@@ -2746,3 +2746,145 @@ func assertTypedChangeEventMatchesGet(t *testing.T, col *Collection, ev ChangeEv
 		t.Fatalf("event (%s, %q) FullDocument=%s does not match col.Get=%s", ev.OperationType, ev.DocumentID, ev.FullDocument, stored)
 	}
 }
+
+func TestChangeStream_PurgeExpiredTTLEmitsDeleteEvents(t *testing.T) {
+	run := func(t *testing.T, native bool) {
+		var (
+			mgr     *CollectionManager
+			cleanup func()
+		)
+		if native {
+			opts := treedb.OptionsFor(treedb.ProfileCommandWALRelaxed, t.TempDir())
+			opts.MemtableMode = "cow_btree"
+			opts.FlushThreshold = 1 << 30
+			opts.BackgroundCheckpointInterval = -1
+			opts.BackgroundCheckpointIdleDuration = -1
+			owner, err := treedb.Open(opts)
+			if err != nil {
+				t.Fatalf("treedb.Open: %v", err)
+			}
+			backend, err := owner.NativeSemanticBackend()
+			if err != nil {
+				_ = owner.Close()
+				t.Fatalf("NativeSemanticBackend: %v", err)
+			}
+			mgr = NewCollectionManager(backend)
+			cleanup = func() {
+				_ = mgr.Close()
+				_ = owner.Close()
+			}
+		} else {
+			db, m := openChangeStreamTestManager(t, t.TempDir())
+			mgr = m
+			cleanup = func() {
+				_ = mgr.Close()
+				_ = db.Close()
+			}
+		}
+		defer cleanup()
+
+		if err := mgr.EnableChangeStreamHistory(64); err != nil {
+			t.Fatalf("EnableChangeStreamHistory: %v", err)
+		}
+
+		expireSec := int64(60)
+		collName := "app.ttl_events"
+		if _, err := mgr.CreateCollection(&CollectionMeta{
+			Name: collName,
+			Indexes: []IndexDefinition{{
+				Name:               "ttl_created_at",
+				Field:              "created_at",
+				ValueType:          IndexValueInt64,
+				ExpireAfterSeconds: &expireSec,
+			}},
+		}); err != nil {
+			t.Fatalf("CreateCollection: %v", err)
+		}
+		col, err := mgr.OpenCollection(collName)
+		if err != nil {
+			t.Fatalf("OpenCollection: %v", err)
+		}
+		if native && col.nativeJSON == nil {
+			t.Fatal("expected native-backed collection")
+		}
+		if !native && col.nativeJSON != nil {
+			t.Fatal("expected legacy-backed collection")
+		}
+
+		w, err := mgr.Watch(context.Background(), WatchOptions{Collection: collName})
+		if err != nil {
+			t.Fatalf("Watch: %v", err)
+		}
+		defer func() { _ = w.Close() }()
+
+		now := time.Date(2026, 12, 5, 12, 0, 0, 0, time.UTC)
+		expiredTS := now.Add(-120 * time.Second).Unix()
+		freshTS := now.Add(-10 * time.Second).Unix()
+
+		if _, err := col.Insert([]byte("exp1"), []byte(fmt.Sprintf(`{"_id":"exp1","created_at":%d}`, expiredTS))); err != nil {
+			t.Fatalf("Insert exp1: %v", err)
+		}
+		if _, err := col.Insert([]byte("exp2"), []byte(fmt.Sprintf(`{"_id":"exp2","created_at":%d}`, expiredTS))); err != nil {
+			t.Fatalf("Insert exp2: %v", err)
+		}
+		if _, err := col.Insert([]byte("keep1"), []byte(fmt.Sprintf(`{"_id":"keep1","created_at":%d}`, freshTS))); err != nil {
+			t.Fatalf("Insert keep1: %v", err)
+		}
+
+		var afterInsertsTok ChangeResumeToken
+		for i := 0; i < 3; i++ {
+			ev := nextChangeEventWithTimeout(t, w, 2*time.Second)
+			if ev.OperationType != ChangeOpInsert {
+				t.Fatalf("insert[%d] got op=%s, want insert", i, ev.OperationType)
+			}
+			afterInsertsTok = ev.Token
+		}
+
+		stats, err := col.PurgeExpiredTTL(context.Background(), now, 0)
+		if err != nil {
+			t.Fatalf("PurgeExpiredTTL: %v", err)
+		}
+		if stats.DocsDeleted != 2 {
+			t.Fatalf("PurgeExpiredTTL DocsDeleted=%d, want 2", stats.DocsDeleted)
+		}
+
+		liveDeletes := make([]ChangeEvent, 0, 2)
+		gotIDs := make(map[string]bool, 2)
+		for i := 0; i < 2; i++ {
+			ev := nextChangeEventWithTimeout(t, w, 2*time.Second)
+			if ev.OperationType != ChangeOpDelete {
+				t.Fatalf("delete[%d] got op=%s, want delete (id=%q)", i, ev.OperationType, ev.DocumentID)
+			}
+			if ev.Collection != collName {
+				t.Fatalf("delete[%d] got collection=%q, want %q", i, ev.Collection, collName)
+			}
+			liveDeletes = append(liveDeletes, ev)
+			gotIDs[string(ev.DocumentID)] = true
+		}
+		if !gotIDs["exp1"] || !gotIDs["exp2"] || len(gotIDs) != 2 {
+			t.Fatalf("unexpected TTL delete event IDs: %v", gotIDs)
+		}
+
+		// Verify replay history retains the exact same delete events after inserts.
+		wReplay, err := mgr.Watch(context.Background(), WatchOptions{
+			Collection:  collName,
+			ResumeAfter: &afterInsertsTok,
+		})
+		if err != nil {
+			t.Fatalf("Watch(ResumeAfter): %v", err)
+		}
+		defer func() { _ = wReplay.Close() }()
+
+		for i, want := range liveDeletes {
+			got := nextChangeEventWithTimeout(t, wReplay, 2*time.Second)
+			if got.OperationType != ChangeOpDelete || string(got.DocumentID) != string(want.DocumentID) || got.Token != want.Token {
+				t.Fatalf("replay[%d] got (%s, %q, %+v), want (%s, %q, %+v)",
+					i, got.OperationType, got.DocumentID, got.Token,
+					want.OperationType, want.DocumentID, want.Token)
+			}
+		}
+	}
+
+	t.Run("legacy", func(t *testing.T) { run(t, false) })
+	t.Run("native", func(t *testing.T) { run(t, true) })
+}
