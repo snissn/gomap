@@ -196,3 +196,140 @@ func docIDSetMap(ids [][]byte) map[string]struct{} {
 	}
 	return m
 }
+
+func TestCollectionSearchVectorIndexFilteredQuantized(t *testing.T) {
+	ctx := context.Background()
+	const (
+		totalRows = 400
+		dims      = 32
+		topK      = 10
+	)
+	rng := rand.New(rand.NewSource(7337))
+	vecs := make([][]float32, totalRows)
+	ids := make([][]byte, totalRows)
+	docs := make([][]byte, totalRows)
+	for i := 0; i < totalRows; i++ {
+		v := make([]float32, dims)
+		var norm2 float64
+		for d := 0; d < dims; d++ {
+			val := float32(rng.NormFloat64())
+			v[d] = val
+			norm2 += float64(val) * float64(val)
+		}
+		inv := float32(1.0 / math.Sqrt(norm2))
+		for d := 0; d < dims; d++ {
+			v[d] *= inv
+		}
+		vecs[i] = v
+		ids[i] = []byte(fmt.Sprintf("doc-%05d", i))
+		docs[i] = encodeFilteredVectorTestDoc(t, DocumentFormatJSON, string(ids[i]), fmt.Sprintf("b%d", i%5), i, "body", v)
+	}
+	query := make([]float32, dims)
+	copy(query, vecs[0])
+
+	def := VectorIndexDefinition{
+		Name:           "emb_idx",
+		Field:          "embedding",
+		Dimensions:     dims,
+		Metric:         VectorMetricCosine,
+		M:              16,
+		EfConstruction: 100,
+		EfSearch:       64,
+		Encoding:       VectorIndexEncodingFloat32,
+		Strategy:       VectorIndexStrategyColumnGraph,
+		QuantizedIndexes: []QuantizedVectorIndexDefinition{
+			{Name: "scalar_u8", Codec: QuantizedVectorCodecScalarU8, Version: 1},
+			{Name: "rabitq_1bit", Codec: "rabitq_1bit", Version: 1},
+		},
+	}
+	_, d, col, def := openColumnGraphRebuildTestCollectionWithDefV2A(t, t.TempDir(), def, nil)
+	defer func() {
+		_ = col.manager.Close()
+		_ = d.Close()
+	}()
+	if _, err := col.InsertBatch(ids, docs); err != nil {
+		t.Fatalf("InsertBatch: %v", err)
+	}
+	if _, err := col.RebuildVectorIndex(def.Name); err != nil {
+		t.Fatalf("RebuildVectorIndex: %v", err)
+	}
+
+	var gatedIDs, overIDs [][]byte
+	for i := range ids {
+		if i%5 == 0 {
+			gatedIDs = append(gatedIDs, ids[i])
+		}
+		if i%5 != 0 && i%5 != 1 {
+			overIDs = append(overIDs, ids[i])
+		}
+	}
+	gatedSet := NewSortedDocIDSet(gatedIDs)
+	overSet := NewSortedDocIDSet(overIDs)
+
+	for _, tc := range []struct {
+		name     string
+		qIdx     string
+		mode     VectorIndexQueryMode
+		allowSet SortedDocIDSet
+	}{
+		{"static_scalar_u8_rerank_gated", "scalar_u8", VectorIndexQueryModeQuantizedRerank, gatedSet},
+		{"static_scalar_u8_only_over", "scalar_u8", VectorIndexQueryModeQuantizedOnly, overSet},
+		{"static_rabitq_rerank_gated", "rabitq_1bit", VectorIndexQueryModeQuantizedRerank, gatedSet},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rerank := 64
+			if tc.mode == VectorIndexQueryModeQuantizedOnly {
+				rerank = 0
+			}
+			resp, err := col.SearchVectorIndexFiltered(ctx, VectorIndexSearchOptions{
+				IndexName:                 def.Name,
+				Query:                     query,
+				TopK:                      topK,
+				EfSearch:                  64,
+				QueryMode:                 tc.mode,
+				QuantizedIndexName:        tc.qIdx,
+				QuantizedRerankCandidates: rerank,
+				IncludeDocuments:          true,
+			}, tc.allowSet)
+			if err != nil {
+				t.Fatalf("SearchVectorIndexFiltered(%s): %v", tc.name, err)
+			}
+			if len(resp.Results) != topK {
+				t.Fatalf("got %d results want %d", len(resp.Results), topK)
+			}
+			for _, r := range resp.Results {
+				if len(r.Document) == 0 {
+					t.Fatalf("expected non-empty document for %q", r.ID)
+				}
+			}
+		})
+	}
+
+	// Insert one online delta document so onlineSnap != nil && hasBaseGraph,
+	// and verify Collection.SearchVectorIndexFiltered supports quantized modes with online delta.
+	deltaID := []byte("doc-99999")
+	deltaDoc := encodeFilteredVectorTestDoc(t, DocumentFormatJSON, string(deltaID), "b0", 99999, "delta", query)
+	if _, err := col.Insert(deltaID, deltaDoc); err != nil {
+		t.Fatalf("Insert delta: %v", err)
+	}
+	gatedWithDelta := NewSortedDocIDSet(append(append([][]byte(nil), gatedIDs...), deltaID))
+	resp, err := col.SearchVectorIndexFiltered(ctx, VectorIndexSearchOptions{
+		IndexName:                 def.Name,
+		Query:                     query,
+		TopK:                      topK,
+		EfSearch:                  64,
+		QueryMode:                 VectorIndexQueryModeQuantizedRerank,
+		QuantizedIndexName:        "scalar_u8",
+		QuantizedRerankCandidates: 64,
+		IncludeDocuments:          true,
+	}, gatedWithDelta)
+	if err != nil {
+		t.Fatalf("SearchVectorIndexFiltered(online_delta): %v", err)
+	}
+	if len(resp.Results) != topK {
+		t.Fatalf("online_delta got %d results want %d", len(resp.Results), topK)
+	}
+	if string(resp.Results[0].ID) != string(deltaID) && string(resp.Results[0].ID) != string(ids[0]) {
+		t.Fatalf("expected exact-match delta or doc-00000 at rank 0, got %q (score=%.6f)", resp.Results[0].ID, resp.Results[0].Score)
+	}
+}
