@@ -247,3 +247,48 @@ func TestSQLBSONDocumentUint64InsertAndUpdate(t *testing.T) {
 		t.Fatalf("got join n=%d, want %d", gotJoin, wantInc)
 	}
 }
+
+func TestSQLTemplateV1DocumentUint64Increment(t *testing.T) {
+	ctx := context.Background()
+	rawDB, err := backenddb.Open(backenddb.Options{Dir: t.TempDir(), Durability: backenddb.DurabilityWALOffRelaxed})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer rawDB.Close()
+	mgr := collections.NewCollectionManager(rawDB)
+	defer mgr.Close()
+
+	if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+		Name:    "tv1_u64_inc_f5",
+		Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatTemplateV1},
+	}); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	db := tdbsql.OpenDB(mgr)
+	defer db.Close()
+
+	if _, err := db.ExecContext(ctx, `INSERT INTO tv1_u64_inc_f5 (_id, n) VALUES ('a', 9223372036854775809)`); err != nil {
+		t.Fatalf("INSERT: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `UPDATE tv1_u64_inc_f5 SET n = n + 4096 WHERE _id = 'a'`); err != nil {
+		t.Fatalf("UPDATE +4096: %v", err)
+	}
+	const wantAfterAdd uint64 = 9223372036854775809 + 4096
+	var got uint64
+	if err := db.QueryRowContext(ctx, `SELECT n FROM tv1_u64_inc_f5 WHERE _id = 'a'`).Scan(&got); err != nil {
+		t.Fatalf("SELECT after +4096: %v", err)
+	}
+	if got != wantAfterAdd {
+		t.Fatalf("got n=%d after +4096, want %d", got, wantAfterAdd)
+	}
+	if _, err := db.ExecContext(ctx, `UPDATE tv1_u64_inc_f5 SET n = n - 10 WHERE _id = 'a'`); err != nil {
+		t.Fatalf("UPDATE -10: %v", err)
+	}
+	const wantAfterSub uint64 = wantAfterAdd - 10
+	if err := db.QueryRowContext(ctx, `SELECT n FROM tv1_u64_inc_f5 WHERE _id = 'a'`).Scan(&got); err != nil {
+		t.Fatalf("SELECT after -10: %v", err)
+	}
+	if got != wantAfterSub {
+		t.Fatalf("got n=%d after -10, want %d", got, wantAfterSub)
+	}
+}
