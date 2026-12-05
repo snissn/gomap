@@ -3,9 +3,29 @@ package contracttest
 import (
 	"errors"
 
-	"github.com/snissn/gomap/HashDB"
 	"github.com/snissn/gomap/TreeDB"
 )
+
+type batchOpType uint8
+
+const (
+	batchOpPut batchOpType = iota
+	batchOpDelete
+)
+
+type batchOp struct {
+	Type  batchOpType
+	Key   []byte
+	Value []byte
+}
+
+func putOp(key, value []byte) batchOp {
+	return batchOp{Type: batchOpPut, Key: key, Value: value}
+}
+
+func deleteOp(key []byte) batchOp {
+	return batchOp{Type: batchOpDelete, Key: key}
+}
 
 type kv interface {
 	Get(key []byte) ([]byte, error)
@@ -18,8 +38,8 @@ type kv interface {
 
 type batchKV interface {
 	kv
-	ApplyBatch(ops []hashdb.BatchOp) error
-	ApplyBatchSync(ops []hashdb.BatchOp) error
+	ApplyBatch(ops []batchOp) error
+	ApplyBatchSync(ops []batchOp) error
 }
 
 type iterableKV interface {
@@ -40,38 +60,6 @@ type engineFunc struct {
 func (e engineFunc) Name() string                { return e.name }
 func (e engineFunc) Open(dir string) (kv, error) { return e.open(dir) }
 
-type hashdbSingle struct{ db *hashdb.DB }
-
-func (h hashdbSingle) Get(key []byte) ([]byte, error)  { return h.db.Get(key) }
-func (h hashdbSingle) Put(key, value []byte) error     { return h.db.Put(key, value) }
-func (h hashdbSingle) PutSync(key, value []byte) error { return h.db.PutSync(key, value) }
-func (h hashdbSingle) Delete(key []byte) error         { return h.db.Delete(key) }
-func (h hashdbSingle) DeleteSync(key []byte) error     { return h.db.DeleteSync(key) }
-func (h hashdbSingle) ApplyBatch(ops []hashdb.BatchOp) error {
-	return h.db.ApplyBatch(ops)
-}
-func (h hashdbSingle) ApplyBatchSync(ops []hashdb.BatchOp) error {
-	return h.db.ApplyBatchSync(ops)
-}
-func (h hashdbSingle) ForEach(fn func(key, value []byte) error) error { return h.db.ForEach(fn) }
-func (h hashdbSingle) Close() error                                   { return h.db.Close() }
-
-type hashdbSharded struct{ db *hashdb.HashDB }
-
-func (h hashdbSharded) Get(key []byte) ([]byte, error)  { return h.db.Get(key) }
-func (h hashdbSharded) Put(key, value []byte) error     { return h.db.Put(key, value) }
-func (h hashdbSharded) PutSync(key, value []byte) error { return h.db.PutSync(key, value) }
-func (h hashdbSharded) Delete(key []byte) error         { return h.db.Delete(key) }
-func (h hashdbSharded) DeleteSync(key []byte) error     { return h.db.DeleteSync(key) }
-func (h hashdbSharded) ApplyBatch(ops []hashdb.BatchOp) error {
-	return h.db.ApplyBatch(ops)
-}
-func (h hashdbSharded) ApplyBatchSync(ops []hashdb.BatchOp) error {
-	return h.db.ApplyBatchSync(ops)
-}
-func (h hashdbSharded) ForEach(fn func(key, value []byte) error) error { return h.db.ForEach(fn) }
-func (h hashdbSharded) Close() error                                   { return h.db.Close() }
-
 type treedbCached struct{ db *treedb.DB }
 
 func (t treedbCached) Get(key []byte) ([]byte, error)  { return t.db.Get(key) }
@@ -79,7 +67,7 @@ func (t treedbCached) Put(key, value []byte) error     { return t.db.Set(key, va
 func (t treedbCached) PutSync(key, value []byte) error { return t.db.SetSync(key, value) }
 func (t treedbCached) Delete(key []byte) error         { return t.db.Delete(key) }
 func (t treedbCached) DeleteSync(key []byte) error     { return t.db.DeleteSync(key) }
-func (t treedbCached) ApplyBatch(ops []hashdb.BatchOp) error {
+func (t treedbCached) ApplyBatch(ops []batchOp) error {
 	b := t.db.NewBatch()
 	if b == nil {
 		return errors.New("treedb: batch unavailable (db closed)")
@@ -87,11 +75,11 @@ func (t treedbCached) ApplyBatch(ops []hashdb.BatchOp) error {
 	defer b.Close()
 	for _, op := range ops {
 		switch op.Type {
-		case hashdb.BatchOpPut:
+		case batchOpPut:
 			if err := b.Set(op.Key, op.Value); err != nil {
 				return err
 			}
-		case hashdb.BatchOpDelete:
+		case batchOpDelete:
 			if err := b.Delete(op.Key); err != nil {
 				return err
 			}
@@ -101,7 +89,7 @@ func (t treedbCached) ApplyBatch(ops []hashdb.BatchOp) error {
 	}
 	return b.Write()
 }
-func (t treedbCached) ApplyBatchSync(ops []hashdb.BatchOp) error {
+func (t treedbCached) ApplyBatchSync(ops []batchOp) error {
 	b := t.db.NewBatch()
 	if b == nil {
 		return errors.New("treedb: batch unavailable (db closed)")
@@ -109,11 +97,11 @@ func (t treedbCached) ApplyBatchSync(ops []hashdb.BatchOp) error {
 	defer b.Close()
 	for _, op := range ops {
 		switch op.Type {
-		case hashdb.BatchOpPut:
+		case batchOpPut:
 			if err := b.Set(op.Key, op.Value); err != nil {
 				return err
 			}
-		case hashdb.BatchOpDelete:
+		case batchOpDelete:
 			if err := b.Delete(op.Key); err != nil {
 				return err
 			}
@@ -144,18 +132,6 @@ func (t treedbCached) Close() error { return t.db.Close() }
 
 func openEngine(name, dir string) (kv, error) {
 	switch name {
-	case "hashdb-single":
-		db, err := hashdb.OpenSingle(dir)
-		if err != nil {
-			return nil, err
-		}
-		return hashdbSingle{db: db}, nil
-	case "hashdb-sharded":
-		db, err := hashdb.OpenWithShards(dir, 8)
-		if err != nil {
-			return nil, err
-		}
-		return hashdbSharded{db: db}, nil
 	case "treedb-cached":
 		db, err := treedb.Open(treedb.OptionsFor(treedb.ProfileCommandWALDurable, dir))
 		if err != nil {

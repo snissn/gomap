@@ -92,16 +92,13 @@ func registerConfigFlags(fs *flag.FlagSet, cfg *redisserver.Config) {
 
 	fs.StringVar(&cfg.Addr, "addr", ":6380", "listen address")
 	fs.StringVar(&cfg.Dir, "dir", "", "database directory (required)")
-	fs.StringVar(&cfg.Engine, "engine", "hashdb", "engine: hashdb|treedb")
+	fs.StringVar(&cfg.Engine, "engine", "treedb", "engine: treedb")
 	fs.StringVar(&cfg.Auth, "auth", "", "require AUTH with the provided password")
 
 	cfg.BatchFlushOnNonset = true
 	fs.BoolVar(&cfg.BatchSets, "batch-sets", false, "enable per-connection SET batching")
 	fs.IntVar(&cfg.BatchSize, "batch-size", 16, "batch size for batched SETs")
 	fs.Var(&boolFlag{v: &cfg.BatchFlushOnNonset, set: &cfg.BatchFlushOnNonsetSet}, "batch-flush-on-nonset", "flush pending SETs before any non-SET command")
-
-	fs.IntVar(&cfg.HashDBShards, "hashdb-shards", 0, "HashDB shard count (0=default)")
-	fs.BoolVar(&cfg.HashDBCompression, "hashdb-compression", false, "HashDB value compression")
 
 	fs.StringVar(&cfg.TreeDBProfile, "treedb-profile", string(treedb.ProfileCommandWALDurable), "TreeDB profile: "+treedb.ProfileFlagHelp)
 	fs.Int64Var(&cfg.TreeDBFlushThreshold, "treedb-flush-threshold", 64*1024*1024, "TreeDB flush threshold in bytes")

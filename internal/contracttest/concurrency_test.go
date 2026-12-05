@@ -17,7 +17,6 @@ func TestContract_ConcurrentUsage(t *testing.T) {
 		iters    int
 		keySpace int
 	}{
-		{name: "hashdb-sharded", engine: "hashdb-sharded", writers: 4, readers: 4, iters: 2000, keySpace: 64},
 		{name: "treedb-cached", engine: "treedb-cached", writers: 1, readers: 4, iters: 500, keySpace: 32},
 	}
 

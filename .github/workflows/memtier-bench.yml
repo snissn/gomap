@@ -60,7 +60,7 @@ jobs:
         env:
           USE_DOCKER: "1"
           MEMTIER_USE_DOCKER: "1"
-          BENCH_SERVERS: "hashdb,treedb,redis,valkey,dragonfly"
+          BENCH_SERVERS: "treedb,redis,valkey,dragonfly"
           KEYS_LIST: ${{ inputs.keys_list }}
           CLIENTS_LIST: ${{ inputs.clients_list }}
           THREADS_LIST: ${{ inputs.threads_list }}

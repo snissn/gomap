@@ -23,8 +23,5 @@ jobs:
           cache-dependency-path: |
             go.sum
 
-      - name: HashDB (race)
-        run: GOMEMLIMIT=4GiB GOMAXPROCS=2 go test -race -p 1 ./HashDB/...
-
       - name: TreeDB (race, focused)
         run: GOMEMLIMIT=4GiB GOMAXPROCS=2 go test -race -p 1 ./TreeDB/db ./TreeDB/caching ./TreeDB/internal/merging

@@ -15,10 +15,9 @@ BENCH_PIPELINE="${BENCH_PIPELINE:-16}"
 BENCH_EXTRA_PIPELINES="${BENCH_EXTRA_PIPELINES:-64,128}"
 BENCH_RESP3="${BENCH_RESP3:-1}"
 BENCH_CONCURRENCY="${BENCH_CONCURRENCY:-}"
-BENCH_SERVERS="${BENCH_SERVERS:-hashdb,treedb,redis,valkey,dragonfly}"
+BENCH_SERVERS="${BENCH_SERVERS:-treedb,redis,valkey,dragonfly}"
 
 REDISSERVER_ARGS_ALL="${REDISSERVER_ARGS_ALL:-}"
-REDISSERVER_ARGS_HASHDB="${REDISSERVER_ARGS_HASHDB:-}"
 REDISSERVER_ARGS_TREEDB="${REDISSERVER_ARGS_TREEDB:-}"
 
 REDIS_IMAGE="${REDIS_IMAGE:-redis:8.4.0}"
@@ -83,7 +82,6 @@ start_redisserver() {
   local dir="$3"
   local extra="$REDISSERVER_ARGS_ALL"
   case "$engine" in
-    hashdb) extra="$extra $REDISSERVER_ARGS_HASHDB" ;;
     treedb) extra="$extra $REDISSERVER_ARGS_TREEDB" ;;
   esac
   # shellcheck disable=SC2086
@@ -175,7 +173,7 @@ main() {
     fi
 
     case "$server" in
-      hashdb|treedb)
+      treedb)
         log "starting $server"
         tmpdir="$(mktemp -d)"
         pid=$(start_redisserver "$server" "$port" "$tmpdir")
@@ -282,7 +280,7 @@ main() {
     fi
 
     case "$server" in
-      hashdb|treedb)
+      treedb)
         stop_pid "$pid"
         rm -rf "$tmpdir"
         ;;

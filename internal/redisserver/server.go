@@ -13,11 +13,10 @@ import (
 	"github.com/tidwall/redcon"
 
 	"github.com/snissn/gomap/kvstore"
-	hashdbadapter "github.com/snissn/gomap/kvstore/adapters/hashdb"
 	treedbadapter "github.com/snissn/gomap/kvstore/adapters/treedb"
 )
 
-// Server implements a Redis-compatible server backed by TreeDB or HashDB.
+// Server implements a Redis-compatible server backed by TreeDB.
 type Server struct {
 	cfg Config
 
@@ -101,9 +100,6 @@ func (s *Server) attachExtras(db kvstore.DB) {
 			s.compactor = &treeDBCompactor{db: td.DB}
 		}
 		return
-	}
-	if hd, ok := db.(*hashdbadapter.DB); ok {
-		s.compactor = hd
 	}
 }
 

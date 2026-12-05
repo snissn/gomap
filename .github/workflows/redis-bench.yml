@@ -38,7 +38,7 @@ jobs:
           BENCH_VALSIZE: 128
           BENCH_CONCURRENCY: 30
           BENCH_PIPELINE: 8
-          BENCH_SERVERS: "hashdb,treedb,redis,valkey,dragonfly"
+          BENCH_SERVERS: "treedb,redis,valkey,dragonfly"
           USE_DOCKER: "1"
         run: ./scripts/redis_bench.sh
 
