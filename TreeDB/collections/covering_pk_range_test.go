@@ -207,3 +207,111 @@ func TestScanBorrowedDocumentsRangeFunc_CheckpointedNativeReverseStreaming(t *te
 		t.Fatalf("reverse limit 1 got=%v trunc=%v want=[c] trunc=true", got, trunc)
 	}
 }
+
+func TestPrimaryKeyRangeCursor(t *testing.T) {
+	dir := t.TempDir()
+	db, err := backenddb.Open(backenddb.Options{Dir: dir})
+	if err != nil {
+		t.Fatalf("open db: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+	mgr := NewCollectionManager(db)
+	schema := &RowSchema{
+		Columns: []RowColumnDef{
+			{Name: "id", Type: RowColInt64, PrimaryKey: true},
+			{Name: "v", Type: RowColInt64, Nullable: false},
+		},
+	}
+	opts, err := NewRowCollectionOptionsWithSchema(DocumentFormatTemplateV1, schema)
+	if err != nil {
+		t.Fatalf("NewRowCollectionOptionsWithSchema: %v", err)
+	}
+	col := mustCreateAndOpenRowCol(t, mgr, &CollectionMeta{
+		Name:    "pk_cur_test",
+		Options: opts,
+	})
+	var keys [][]byte
+	var rows [][]RowValue
+	for i := 0; i < 10; i++ {
+		keys = append(keys, []byte{byte('a' + i)})
+		rows = append(rows, []RowValue{{Int64: int64(i)}, {Int64: int64(i * 10)}})
+	}
+	if _, err := col.InsertRowBatch(keys, rows); err != nil {
+		t.Fatalf("InsertRowBatch: %v", err)
+	}
+	if err := col.Delete([]byte("d")); err != nil {
+		t.Fatalf("delete d: %v", err)
+	}
+
+	cur, err := col.OpenPrimaryKeyRangeCursor(PrimaryKeyRangeScanOptions{
+		Start:          []byte("b"),
+		HasStart:       true,
+		StartInclusive: true,
+		End:            []byte("g"),
+		HasEnd:         true,
+		EndInclusive:   false,
+	})
+	if err != nil || cur == nil {
+		t.Fatalf("OpenPrimaryKeyRangeCursor: cur=%v err=%v", cur, err)
+	}
+	var got []string
+	for {
+		rec, ok, err := cur.Next()
+		if err != nil {
+			t.Fatalf("Next: %v", err)
+		}
+		if !ok {
+			break
+		}
+		got = append(got, string(rec.ID))
+	}
+	if err := cur.Close(); err != nil {
+		t.Fatalf("Close 1: %v", err)
+	}
+	if err := cur.Close(); err != nil {
+		t.Fatalf("Close 2: %v", err)
+	}
+	want := []string{"b", "c", "e", "f"}
+	if len(got) != len(want) {
+		t.Fatalf("forward got %v, want %v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("forward[%d] = %q, want %q", i, got[i], want[i])
+		}
+	}
+
+	rcur, err := col.OpenPrimaryKeyRangeCursor(PrimaryKeyRangeScanOptions{
+		Start:          []byte("b"),
+		HasStart:       true,
+		StartInclusive: true,
+		End:            []byte("g"),
+		HasEnd:         true,
+		EndInclusive:   false,
+		Reverse:        true,
+	})
+	if err != nil || rcur == nil {
+		t.Fatalf("reverse OpenPrimaryKeyRangeCursor: cur=%v err=%v", rcur, err)
+	}
+	var rgot []string
+	for {
+		rec, ok, err := rcur.Next()
+		if err != nil {
+			t.Fatalf("reverse Next: %v", err)
+		}
+		if !ok {
+			break
+		}
+		rgot = append(rgot, string(rec.ID))
+	}
+	_ = rcur.Close()
+	rwant := []string{"f", "e", "c", "b"}
+	if len(rgot) != len(rwant) {
+		t.Fatalf("reverse got %v, want %v", rgot, rwant)
+	}
+	for i := range rwant {
+		if rgot[i] != rwant[i] {
+			t.Fatalf("reverse[%d] = %q, want %q", i, rgot[i], rwant[i])
+		}
+	}
+}

@@ -949,6 +949,15 @@ type pinnedReadEntry struct {
 	pinnedVersion uint64
 }
 
+type collStreamMode uint8
+
+const (
+	collStreamNone collStreamMode = iota
+	collStreamFullScan
+	collStreamPKRange
+	collStreamDocIDs
+)
+
 type collCursor struct {
 	id       uint64
 	rows     [][]collCell
@@ -956,14 +965,50 @@ type collCursor struct {
 	pos      int
 	active   bool
 
-	// Incremental streaming fields for unfiltered RouteParallelProjectedScan cursors.
+	// Incremental streaming fields for full scans, PK ranges, and indexed scans.
 	stream         bool
+	streamMode     collStreamMode
 	entry          *collEntry
 	projCols       []uint16
 	afterID        []byte
+	nextStartID    []byte
+	endID          []byte
+	docIDs         [][]byte
+	docIDPos       int
+	docBuf         []byte
+	pkCursor       *collections.PrimaryKeyRangeCursor
+	pendingDoc     []byte
+	hasPendingDoc  bool
+	readView       *collections.CollectionReadView
+	proj           *collections.RowFieldProjector
+	projVals       []collections.ProjectedScalar
 	limitRemaining int64 // < 0 means unlimited
 	pinnedVersion  uint64
 	streamDone     bool
+}
+
+func (cur *collCursor) close() {
+	if cur == nil {
+		return
+	}
+	if cur.pkCursor != nil {
+		_ = cur.pkCursor.Close()
+		cur.pkCursor = nil
+	}
+	if cur.readView != nil {
+		_ = cur.readView.Close()
+		cur.readView = nil
+	}
+	if cur.proj != nil {
+		_ = cur.proj.Close()
+		cur.proj = nil
+	}
+	cur.rows = nil
+	cur.docIDs = nil
+	cur.docBuf = nil
+	cur.pendingDoc = nil
+	cur.hasPendingDoc = false
+	cur.active = false
 }
 
 type collSession struct {
@@ -996,6 +1041,9 @@ func newCollSession(owner *fdwOwner) *collSession {
 }
 
 func (cs *collSession) closeAllCursors() {
+	for _, cur := range cs.cursors {
+		cur.close()
+	}
 	clear(cs.cursors)
 }
 
@@ -1347,6 +1395,155 @@ func appendEncodedWireRow(out []byte, types []byte, cells []collCell) []byte {
 		}
 	}
 	return out
+}
+
+func canStreamProjectTypes(types []byte) bool {
+	for _, typ := range types {
+		switch typ {
+		case colTypeInt8, colTypeInt4, colTypeFloat8, colTypeBool, colTypeText, colTypeBytea:
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+func appendProjectedWireRow(out []byte, types []byte, vals []collections.ProjectedScalar) ([]byte, bool) {
+	n := len(types)
+	bmLen := (n + 7) / 8
+	bmStart := len(out)
+	for i := 0; i < bmLen; i++ {
+		out = append(out, 0)
+	}
+	for i, typ := range types {
+		v := vals[i]
+		if v.Kind == collections.ProjectedScalarNull || v.Kind == collections.ProjectedScalarMissing {
+			out[bmStart+i/8] |= 1 << uint(i%8)
+			continue
+		}
+		switch typ {
+		case colTypeInt8:
+			var iv int64
+			switch v.Kind {
+			case collections.ProjectedScalarInt64:
+				iv = v.Int64
+			case collections.ProjectedScalarUint64:
+				iv = int64(v.Uint64)
+			default:
+				return out[:bmStart], false
+			}
+			out = le.AppendUint64(out, uint64(iv))
+		case colTypeInt4:
+			var iv int64
+			switch v.Kind {
+			case collections.ProjectedScalarInt64:
+				iv = v.Int64
+			case collections.ProjectedScalarUint64:
+				iv = int64(v.Uint64)
+			default:
+				return out[:bmStart], false
+			}
+			out = le.AppendUint32(out, uint32(int32(iv)))
+		case colTypeFloat8:
+			var fv float64
+			switch v.Kind {
+			case collections.ProjectedScalarFloat64:
+				fv = v.Float64
+			case collections.ProjectedScalarInt64:
+				fv = float64(v.Int64)
+			case collections.ProjectedScalarUint64:
+				fv = float64(v.Uint64)
+			default:
+				return out[:bmStart], false
+			}
+			out = le.AppendUint64(out, math.Float64bits(fv))
+		case colTypeBool:
+			if v.Kind != collections.ProjectedScalarBool {
+				return out[:bmStart], false
+			}
+			if v.Bool {
+				out = append(out, 1)
+			} else {
+				out = append(out, 0)
+			}
+		case colTypeText:
+			if v.Kind != collections.ProjectedScalarString && v.Kind != collections.ProjectedScalarBytes {
+				return out[:bmStart], false
+			}
+			out = le.AppendUint32(out, uint32(len(v.Bytes)))
+			out = append(out, v.Bytes...)
+		case colTypeBytea:
+			if v.Kind != collections.ProjectedScalarBytes && v.Kind != collections.ProjectedScalarString {
+				return out[:bmStart], false
+			}
+			out = le.AppendUint32(out, uint32(len(v.Bytes)))
+			out = append(out, v.Bytes...)
+		default:
+			return out[:bmStart], false
+		}
+	}
+	return out, true
+}
+
+func computeIntPKRangeBounds(preds []struct {
+	op  byte
+	i64 int64
+}) (startID, endID []byte, empty bool) {
+	var lo int64 = math.MinInt64
+	var hi int64 = math.MaxInt64
+	hasLo := false
+	hasHi := false
+	for _, pr := range preds {
+		switch pr.op {
+		case collPredEq:
+			if !hasLo || pr.i64 > lo {
+				lo = pr.i64
+				hasLo = true
+			}
+			if !hasHi || pr.i64 < hi {
+				hi = pr.i64
+				hasHi = true
+			}
+		case collPredGte:
+			if !hasLo || pr.i64 > lo {
+				lo = pr.i64
+				hasLo = true
+			}
+		case collPredGt:
+			if pr.i64 == math.MaxInt64 {
+				return nil, nil, true
+			}
+			v := pr.i64 + 1
+			if !hasLo || v > lo {
+				lo = v
+				hasLo = true
+			}
+		case collPredLte:
+			if !hasHi || pr.i64 < hi {
+				hi = pr.i64
+				hasHi = true
+			}
+		case collPredLt:
+			if pr.i64 == math.MinInt64 {
+				return nil, nil, true
+			}
+			v := pr.i64 - 1
+			if !hasHi || v < hi {
+				hi = v
+				hasHi = true
+			}
+		}
+	}
+	if hasLo && hasHi && lo > hi {
+		return nil, nil, true
+	}
+	if hasLo {
+		startID, _ = encodePKBytes(colTypeInt8, collCell{i64: lo})
+	}
+	if hasHi && hi < math.MaxInt64 {
+		endID, _ = encodePKBytes(colTypeInt8, collCell{i64: hi + 1})
+	}
+	return startID, endID, false
 }
 
 // --- RowValue & JSON Conversion ---
@@ -3277,9 +3474,207 @@ func (cs *collSession) handleQueryOpen(p []byte, out []byte) ([]byte, error) {
 		}
 		if terminal {
 			le.PutUint64(out[cidPos:cidPos+8], 0)
+			cur.close()
 			delete(cs.cursors, cid)
 		}
 		return out, nil
+	}
+
+	// Zero-copy streaming cursor for EngineRow RoutePrimaryKeyRange and RouteIndexedRowScan:
+	// streams borrowed TD1D rows directly into IPC wire frames via RowFieldProjector,
+	// eliminating intermediate []query.Row / [][]collCell / bytes.Clone copies.
+	_, hasStagedStore := cs.staged[entry.spec.Store]
+	allPhysicalProj := true
+	for _, ci := range projCols {
+		if int(ci) >= len(entry.spec.Columns) {
+			allPhysicalProj = false
+			break
+		}
+	}
+	if !isAgg && !isVector && !hasStagedStore && offsetVal == 0 && entry.useRowAPI && allPhysicalProj && canStreamProjectTypes(outTypes) {
+		// 4a. RoutePrimaryKeyRange (int8/int4 PK bounds, no non-PK predicates, natural ascending or no ORDER BY)
+		if explain.Route == query.RoutePrimaryKeyRange && len(wirePreds) > 0 &&
+			(pkCol.Type == colTypeInt8 || pkCol.Type == colTypeInt4) &&
+			(len(orders) == 0 || (len(orders) == 1 && orders[0].Field == "_id" && !orders[0].Desc)) {
+			allPK := true
+			pkPreds := make([]struct {
+				op  byte
+				i64 int64
+			}, 0, len(wirePreds))
+			for _, wp := range wirePreds {
+				if wp.colIdx != entry.spec.PKIdx || wp.jpath != "" || wp.litType != collLitInt64 ||
+					(wp.op != collPredEq && wp.op != collPredLt && wp.op != collPredLte && wp.op != collPredGt && wp.op != collPredGte) {
+					allPK = false
+					break
+				}
+				pkPreds = append(pkPreds, struct {
+					op  byte
+					i64 int64
+				}{op: wp.op, i64: wp.i64})
+			}
+			if allPK {
+				startID, endID, emptyRange := computeIntPKRangeBounds(pkPreds)
+				if emptyRange || limitVal == 0 {
+					entry.mu.RUnlock()
+					rlocked = false
+					out = le.AppendUint64(out, 0)
+					out = le.AppendUint32(out, 1<<31)
+					return out, nil
+				}
+				projFields := make([]string, len(projCols))
+				for i, ci := range projCols {
+					projFields[i] = entry.spec.Columns[ci].Name
+				}
+				proj, perr := entry.col.NewRowFieldProjector(projFields, collections.RowFieldProjectorOptions{})
+				if perr == nil {
+					pkCur, _ := entry.col.OpenPrimaryKeyRangeCursor(collections.PrimaryKeyRangeScanOptions{
+						Start:          startID,
+						HasStart:       len(startID) > 0,
+						StartInclusive: true,
+						End:            endID,
+						HasEnd:         len(endID) > 0,
+						EndInclusive:   false,
+					})
+					cs.nextCursor++
+					cid := cs.nextCursor
+					cur := &collCursor{
+						id:             cid,
+						outTypes:       outTypes,
+						active:         true,
+						stream:         true,
+						streamMode:     collStreamPKRange,
+						entry:          entry,
+						projCols:       projCols,
+						nextStartID:    startID,
+						endID:          endID,
+						pkCursor:       pkCur,
+						proj:           proj,
+						projVals:       make([]collections.ProjectedScalar, len(projCols)),
+						limitRemaining: limitVal,
+						pinnedVersion:  observedVer,
+					}
+					cs.cursors[cid] = cur
+					cidPos := len(out)
+					out = le.AppendUint64(out, cid)
+					out, terminal, serr := cs.encodeStreamPKRangePageLocked(out, cur)
+					entry.mu.RUnlock()
+					rlocked = false
+					if serr != nil {
+						cur.close()
+						delete(cs.cursors, cid)
+						return nil, serr
+					}
+					if terminal {
+						le.PutUint64(out[cidPos:cidPos+8], 0)
+						cur.close()
+						delete(cs.cursors, cid)
+					}
+					return out, nil
+				}
+			}
+		}
+
+		// 4b. RouteIndexedRowScan (single equality predicate on indexed column, no ORDER BY)
+		if explain.Route == query.RouteIndexedRowScan && len(orders) == 0 && len(wirePreds) == 1 &&
+			wirePreds[0].jpath == "" && wirePreds[0].op == collPredEq && len(explain.PushedPredicates) == 1 {
+			wp := wirePreds[0]
+			colName := entry.spec.Columns[wp.colIdx].Name
+			var idxName string
+			colType := entry.spec.Columns[wp.colIdx].Type
+			for _, idxDef := range entry.col.Meta().Indexes {
+				if idxDef.Field == colName && len(idxDef.Components) <= 1 && !idxDef.Sparse && idxDef.PartialFilter == nil {
+					exact := (idxDef.ValueType == collections.IndexValueInt64 && (colType == colTypeInt8 || colType == colTypeInt4) && wp.litType == collLitInt64) ||
+						(idxDef.ValueType == collections.IndexValueBool && colType == colTypeBool && wp.litType == collLitBool) ||
+						(idxDef.ValueType == collections.IndexValueString && colType == colTypeText && wp.litType == collLitText)
+					if exact {
+						idxName = idxDef.Name
+						break
+					}
+				}
+			}
+			if idxName != "" {
+				var fv any
+				fvOK := true
+				switch wp.litType {
+				case collLitInt64:
+					fv = wp.i64
+				case collLitFloat64:
+					fv = wp.f64
+				case collLitBool:
+					fv = wp.b
+				case collLitText:
+					fv = wp.str
+				default:
+					fvOK = false
+				}
+				if fvOK {
+					if limitVal == 0 {
+						entry.mu.RUnlock()
+						rlocked = false
+						out = le.AppendUint64(out, 0)
+						out = le.AppendUint32(out, 1<<31)
+						return out, nil
+					}
+					idSet, ierr := entry.col.EvaluateIndexPredicate(ctx, collections.IndexedScalarPredicate{
+						IndexName: idxName,
+						Op:        collections.IndexedPredicateEq,
+						Value:     fv,
+					})
+					if ierr == nil {
+						if len(idSet.IDs) == 0 {
+							entry.mu.RUnlock()
+							rlocked = false
+							out = le.AppendUint64(out, 0)
+							out = le.AppendUint32(out, 1<<31)
+							return out, nil
+						}
+						projFields := make([]string, len(projCols))
+						for i, ci := range projCols {
+							projFields[i] = entry.spec.Columns[ci].Name
+						}
+						proj, perr := entry.col.NewRowFieldProjector(projFields, collections.RowFieldProjectorOptions{})
+						if perr == nil {
+							rv, _ := entry.col.OpenCollectionReadView()
+							cs.nextCursor++
+							cid := cs.nextCursor
+							cur := &collCursor{
+								id:             cid,
+								outTypes:       outTypes,
+								active:         true,
+								stream:         true,
+								streamMode:     collStreamDocIDs,
+								entry:          entry,
+								projCols:       projCols,
+								docIDs:         idSet.IDs,
+								docBuf:         make([]byte, 0, 4608),
+								readView:       rv,
+								proj:           proj,
+								projVals:       make([]collections.ProjectedScalar, len(projCols)),
+								limitRemaining: limitVal,
+								pinnedVersion:  observedVer,
+							}
+							cs.cursors[cid] = cur
+							cidPos := len(out)
+							out = le.AppendUint64(out, cid)
+							out, terminal, serr := cs.encodeStreamDocIDsPageLocked(out, cur)
+							entry.mu.RUnlock()
+							rlocked = false
+							if serr != nil {
+								cur.close()
+								delete(cs.cursors, cid)
+								return nil, serr
+							}
+							if terminal {
+								le.PutUint64(out[cidPos:cidPos+8], 0)
+								cur.close()
+								delete(cs.cursors, cid)
+							}
+							return out, nil
+						}
+					}
+				}
+			}
+		}
 	}
 
 	rebuildVectorIndexUnderLock := func() error {
@@ -3956,7 +4351,228 @@ func exactVectorDistance(a, b []float32, metric collections.VectorMetric) (float
 func (cs *collSession) encodeStreamCursorPage(out []byte, cur *collCursor) ([]byte, bool, error) {
 	cur.entry.mu.RLock()
 	defer cur.entry.mu.RUnlock()
-	return cs.encodeStreamCursorPageLocked(out, cur)
+	switch cur.streamMode {
+	case collStreamPKRange:
+		return cs.encodeStreamPKRangePageLocked(out, cur)
+	case collStreamDocIDs:
+		return cs.encodeStreamDocIDsPageLocked(out, cur)
+	default:
+		return cs.encodeStreamCursorPageLocked(out, cur)
+	}
+}
+
+func (cs *collSession) encodeStreamPKRangePageLocked(out []byte, cur *collCursor) ([]byte, bool, error) {
+	at := len(out)
+	out = le.AppendUint32(out, 0)
+	const maxPageRows = 512
+	const maxPageBytes = 1 << 20
+	const maxBodyBytes = maxFrame - frameHeaderLen
+
+	if cur.streamDone || cur.limitRemaining == 0 {
+		cur.streamDone = true
+		le.PutUint32(out[at:at+4], 1<<31)
+		return out, true, nil
+	}
+	if cur.pkCursor == nil && cur.entry.version.Load() != cur.pinnedVersion {
+		return nil, false, errors.New("ERR_CONFLICT: concurrent write invalidated pinned collection scan snapshot")
+	}
+
+	pageMax := maxPageRows
+	if cur.limitRemaining > 0 && cur.limitRemaining < int64(pageMax) {
+		pageMax = int(cur.limitRemaining)
+	}
+
+	startLen := len(out)
+	n := 0
+	if cur.pkCursor != nil {
+		var reachedEnd bool
+		for n < pageMax && len(out)-startLen < maxPageBytes {
+			var doc []byte
+			if cur.hasPendingDoc {
+				doc = cur.pendingDoc
+				cur.hasPendingDoc = false
+			} else {
+				rec, ok, nerr := cur.pkCursor.Next()
+				if nerr != nil {
+					return nil, false, nerr
+				}
+				if !ok {
+					reachedEnd = true
+					break
+				}
+				doc = rec.Document
+			}
+			if len(cur.projCols) > 0 {
+				if _, err := cur.proj.Extract(doc, cur.projVals); err != nil {
+					return nil, false, err
+				}
+			}
+			prevLen := len(out)
+			var ok bool
+			out, ok = appendProjectedWireRow(out, cur.outTypes, cur.projVals)
+			if !ok {
+				return nil, false, errors.New("ERR_UNSUPPORTED: projected value type mismatch on EngineRow stream")
+			}
+			if len(out) > maxBodyBytes {
+				if n > 0 {
+					out = out[:prevLen]
+					cur.pendingDoc = append(cur.pendingDoc[:0], doc...)
+					cur.hasPendingDoc = true
+					break
+				}
+				return nil, false, fmt.Errorf("ERR_FRAME_LIMIT: single result row exceeds maximum IPC frame size (%d bytes)", maxBodyBytes)
+			}
+			n++
+		}
+		if cur.limitRemaining > 0 {
+			cur.limitRemaining -= int64(n)
+		}
+		terminal := (reachedEnd && !cur.hasPendingDoc) || cur.limitRemaining == 0
+		if terminal {
+			cur.streamDone = true
+		}
+		flags := uint32(n)
+		if terminal {
+			flags |= 1 << 31
+		}
+		le.PutUint32(out[at:at+4], flags)
+		return out, terminal, nil
+	}
+	var lastID []byte
+	stoppedEarly := false
+	var cbErr error
+	hasMore, scanErr := cur.entry.col.ScanBorrowedDocumentsRangeFunc(collections.PrimaryKeyRangeScanOptions{
+		Start:          cur.nextStartID,
+		HasStart:       len(cur.nextStartID) > 0,
+		StartInclusive: true,
+		End:            cur.endID,
+		HasEnd:         len(cur.endID) > 0,
+		EndInclusive:   false,
+	}, pageMax, func(rec collections.BorrowedDocumentRecord) (bool, error) {
+		if len(cur.projCols) > 0 {
+			if _, err := cur.proj.Extract(rec.Document, cur.projVals); err != nil {
+				cbErr = err
+				return false, err
+			}
+		}
+		prevLen := len(out)
+		var ok bool
+		out, ok = appendProjectedWireRow(out, cur.outTypes, cur.projVals)
+		if !ok {
+			cbErr = errors.New("ERR_UNSUPPORTED: projected value type mismatch on EngineRow stream")
+			return false, cbErr
+		}
+		if len(out) > maxBodyBytes {
+			if n > 0 {
+				out = out[:prevLen]
+				stoppedEarly = true
+				return false, nil
+			}
+			cbErr = fmt.Errorf("ERR_FRAME_LIMIT: single result row exceeds maximum IPC frame size (%d bytes)", maxBodyBytes)
+			return false, cbErr
+		}
+		n++
+		lastID = append(lastID[:0], rec.ID...)
+		if len(out)-startLen >= maxPageBytes {
+			stoppedEarly = true
+			return false, nil
+		}
+		return true, nil
+	})
+	if cbErr != nil {
+		return nil, false, cbErr
+	}
+	if scanErr != nil {
+		return nil, false, scanErr
+	}
+	if cur.limitRemaining > 0 {
+		cur.limitRemaining -= int64(n)
+	}
+	terminal := (!hasMore && !stoppedEarly) || n == 0 || cur.limitRemaining == 0
+	if !terminal {
+		cur.nextStartID = append(lastID, 0)
+	} else {
+		cur.streamDone = true
+	}
+	flags := uint32(n)
+	if terminal {
+		flags |= 1 << 31
+	}
+	le.PutUint32(out[at:at+4], flags)
+	return out, terminal, nil
+}
+
+func (cs *collSession) encodeStreamDocIDsPageLocked(out []byte, cur *collCursor) ([]byte, bool, error) {
+	at := len(out)
+	out = le.AppendUint32(out, 0)
+	const maxPageRows = 512
+	const maxPageBytes = 1 << 20
+	const maxBodyBytes = maxFrame - frameHeaderLen
+
+	if cur.streamDone || cur.limitRemaining == 0 || cur.docIDPos >= len(cur.docIDs) {
+		cur.streamDone = true
+		le.PutUint32(out[at:at+4], 1<<31)
+		return out, true, nil
+	}
+	if cur.readView == nil && cur.entry.version.Load() != cur.pinnedVersion {
+		return nil, false, errors.New("ERR_CONFLICT: concurrent write invalidated pinned collection scan snapshot")
+	}
+
+	startLen := len(out)
+	n := 0
+	for cur.docIDPos < len(cur.docIDs) && n < maxPageRows && len(out)-startLen < maxPageBytes {
+		if cur.limitRemaining > 0 && int64(n) >= cur.limitRemaining {
+			break
+		}
+		id := cur.docIDs[cur.docIDPos]
+		var found bool
+		var gerr error
+		if cur.readView != nil {
+			cur.docBuf, _, found, gerr = cur.readView.GetIntoWithFormat(id, cur.docBuf[:0])
+		} else {
+			cur.docBuf, found, gerr = cur.entry.col.GetInto(id, cur.docBuf[:0])
+		}
+		if gerr != nil {
+			return nil, false, gerr
+		}
+		if !found {
+			cur.docIDPos++
+			continue
+		}
+		if len(cur.projCols) > 0 {
+			if _, err := cur.proj.Extract(cur.docBuf, cur.projVals); err != nil {
+				return nil, false, err
+			}
+		}
+		prevLen := len(out)
+		var ok bool
+		out, ok = appendProjectedWireRow(out, cur.outTypes, cur.projVals)
+		if !ok {
+			return nil, false, errors.New("ERR_UNSUPPORTED: projected value type mismatch on EngineRow index stream")
+		}
+		if len(out) > maxBodyBytes {
+			if n > 0 {
+				out = out[:prevLen]
+				break
+			}
+			return nil, false, fmt.Errorf("ERR_FRAME_LIMIT: single result row exceeds maximum IPC frame size (%d bytes)", maxBodyBytes)
+		}
+		cur.docIDPos++
+		n++
+	}
+	if cur.limitRemaining > 0 {
+		cur.limitRemaining -= int64(n)
+	}
+	terminal := cur.docIDPos >= len(cur.docIDs) || cur.limitRemaining == 0
+	if terminal {
+		cur.streamDone = true
+	}
+	flags := uint32(n)
+	if terminal {
+		flags |= 1 << 31
+	}
+	le.PutUint32(out[at:at+4], flags)
+	return out, terminal, nil
 }
 
 func (cs *collSession) encodeStreamCursorPageLocked(out []byte, cur *collCursor) ([]byte, bool, error) {
@@ -4106,10 +4722,12 @@ func (cs *collSession) handleQueryNext(p []byte, out []byte) ([]byte, error) {
 	}
 	out, terminal, err := cs.encodeCursorPage(out, cur)
 	if err != nil {
+		cur.close()
 		delete(cs.cursors, cid)
 		return nil, err
 	}
 	if terminal {
+		cur.close()
 		delete(cs.cursors, cid)
 	}
 	return out, nil
@@ -4119,7 +4737,11 @@ func (cs *collSession) handleQueryClose(p []byte, out []byte) ([]byte, error) {
 	if len(p) != 8 {
 		return nil, errBadRequest
 	}
-	delete(cs.cursors, le.Uint64(p))
+	cid := le.Uint64(p)
+	if cur, ok := cs.cursors[cid]; ok {
+		cur.close()
+		delete(cs.cursors, cid)
+	}
 	return out, nil
 }
 

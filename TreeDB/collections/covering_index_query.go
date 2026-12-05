@@ -3,8 +3,11 @@ package collections
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
+	"runtime"
+	"sync"
 	"unsafe"
 
 	backenddb "github.com/snissn/gomap/TreeDB/db"
@@ -172,6 +175,9 @@ func (c *Collection) runLegacyCoveringIndexQuery(ctx context.Context, req Coveri
 	}
 	if catalog == nil {
 		return CoveringIndexQueryResult{}, errCollectionNotFound
+	}
+	if parRes, ok, parErr := tryRunParallelLegacyInt64GroupByLocked(ctx, snap, catalog, domain, req); ok || parErr != nil {
+		return parRes, parErr
 	}
 	return runCoveringIndexQueryAtSnapshot(ctx, req, catalog.meta, func(indexName string, start, end []byte, desc bool, visit func(key []byte) (bool, error)) error {
 		return visitLegacySecondaryIndexRangeWithSnapshotLocked(ctx, snap, catalog, domain, indexName, start, end, desc, visit)
@@ -361,6 +367,34 @@ func runCoveringIndexQueryAtSnapshot(ctx context.Context, req CoveringIndexQuery
 		// Zero-allocation fast path for single-field typed secondary indexes
 		// (Int64/Double/Bool/String): avoids per-key []CoveringIndexValue slice
 		// allocation and compares values directly on the stack.
+		if idx.ValueType == IndexValueInt64 && groupComps == 1 && !req.GroupByComputeMin && !req.GroupByComputeMax {
+			var curGroup *CoveringIndexGroup
+			var curRaw uint64
+			hasCur := false
+			err = visitRange(idx.Name, start, end, false, func(key []byte) (bool, error) {
+				if req.MaxScanEntries > 0 && res.Diagnostics.IndexEntriesScanned >= req.MaxScanEntries {
+					return false, ErrCoveringIndexScanLimitExceeded
+				}
+				res.Diagnostics.IndexEntriesScanned++
+				if len(key) <= 8 {
+					return false, errors.New("collections: malformed secondary index key: missing document id")
+				}
+				raw := binary.BigEndian.Uint64(key[:8])
+				if !hasCur || raw != curRaw {
+					if req.Limit > 0 && len(res.Groups) >= req.Limit {
+						return false, nil
+					}
+					curRaw = raw
+					hasCur = true
+					val := CoveringIndexValue{Kind: ProjectedScalarInt64, Int64: int64(raw ^ (uint64(1) << 63))}
+					res.Groups = append(res.Groups, CoveringIndexGroup{Keys: []CoveringIndexValue{val}})
+					curGroup = &res.Groups[len(res.Groups)-1]
+				}
+				curGroup.Count++
+				return true, nil
+			})
+			return res, err
+		}
 		if idx.ValueType != IndexValueBSONOrderedV2 && groupComps == 1 && !req.GroupByComputeMin && !req.GroupByComputeMax {
 			var curGroup *CoveringIndexGroup
 			var curVal CoveringIndexValue
@@ -679,17 +713,40 @@ func visitLegacySecondaryIndexRangeWithSnapshotLocked(
 		defer func() { _ = bufferedIt.Close() }()
 	}
 	rootName := collectionSecondaryRootName(catalog.meta.Name, indexName)
+	includeDeleted := bufferedIt != nil
 	var persistedIt iterator.UnsafeIterator
 	if desc {
-		persistedIt, err = collectionReverseIteratorAtCatalogRootWithWorkCapAndInspect(snap, catalog, rootName, start, end, true, 0, nil)
+		persistedIt, err = collectionReverseIteratorAtCatalogRootWithWorkCapAndInspect(snap, catalog, rootName, start, end, includeDeleted, 0, nil)
 	} else {
-		persistedIt, err = collectionIteratorAtCatalogRootWithWorkCapAndInspect(snap, catalog, rootName, start, end, true, 0, nil)
+		persistedIt, err = collectionIteratorAtCatalogRootWithWorkCapAndInspect(snap, catalog, rootName, start, end, includeDeleted, 0, nil)
 	}
 	if err != nil {
 		return err
 	}
 	if persistedIt != nil {
 		defer func() { _ = persistedIt.Close() }()
+	}
+	// Fast path: no buffered index writes -> persistedIt already skips tombstones,
+	// so we only call UnsafeKey() without loading empty secondary index values.
+	if bufferedIt == nil {
+		if persistedIt == nil {
+			return nil
+		}
+		var step uint32
+		for persistedIt.Valid() {
+			if ctx != nil && (step&1023) == 0 {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+			}
+			step++
+			cont, verr := visit(persistedIt.UnsafeKey())
+			if verr != nil || !cont {
+				return verr
+			}
+			persistedIt.Next()
+		}
+		return persistedIt.Error()
 	}
 
 	// Merge buffered (higher precedence) over persisted (base + overlays).
@@ -767,4 +824,195 @@ func visitLegacySecondaryIndexRangeWithSnapshotLocked(
 			persistedIt.Next()
 		}
 	}
+}
+
+func tryRunParallelLegacyInt64GroupByLocked(
+	ctx context.Context,
+	snap *backenddb.Snapshot,
+	catalog *collectionCatalog,
+	domain *collectionWriteDomain,
+	req CoveringIndexQueryRequest,
+) (CoveringIndexQueryResult, bool, error) {
+	if req.Kind != CoveringIndexQueryGroupBy || (req.GroupByComponents != 0 && req.GroupByComponents != 1) ||
+		req.GroupByComputeMin || req.GroupByComputeMax || req.Limit > 0 || req.MaxScanEntries > 0 {
+		return CoveringIndexQueryResult{}, false, nil
+	}
+	workers := runtime.GOMAXPROCS(0)
+	if workers < 2 {
+		return CoveringIndexQueryResult{}, false, nil
+	}
+	if workers > 8 {
+		workers = 8
+	}
+	idx, ok := findIndex(catalog.meta.Indexes, req.IndexName)
+	if !ok || idx.ValueType != IndexValueInt64 || len(req.Prefix) != 0 ||
+		shouldDedupeIndexDocumentIDs(idx, catalog.meta.Options) || idx.Sparse || idx.PartialFilter != nil {
+		return CoveringIndexQueryResult{}, false, nil
+	}
+	start, end, empty, err := coveringQueryScanBounds(idx, req.Prefix, req.Lower, req.Upper)
+	if err != nil {
+		return CoveringIndexQueryResult{}, true, err
+	}
+	if empty {
+		return CoveringIndexQueryResult{}, true, nil
+	}
+	// Only use parallel persisted scan when no buffered index writes overlap.
+	bufferedTable, err := bufferedIndexRangeTableLocked(domain, catalog.meta.Name, idx.Name, start, end, 0, nil)
+	if err != nil {
+		return CoveringIndexQueryResult{}, true, err
+	}
+	if bufferedTable != nil {
+		resetCollectionRunTable(bufferedTable)
+		return CoveringIndexQueryResult{}, false, nil
+	}
+	rootName := collectionSecondaryRootName(catalog.meta.Name, idx.Name)
+	// Probe first and last key in O(log N) to find [minRaw, maxRaw].
+	fwdIt, err := collectionIteratorAtCatalogRootWithWorkCapAndInspect(snap, catalog, rootName, start, end, false, 0, nil)
+	if err != nil {
+		return CoveringIndexQueryResult{}, true, err
+	}
+	if fwdIt == nil {
+		return CoveringIndexQueryResult{}, true, nil
+	}
+	if !fwdIt.Valid() {
+		fErr := fwdIt.Error()
+		_ = fwdIt.Close()
+		return CoveringIndexQueryResult{}, true, fErr
+	}
+	fk := fwdIt.UnsafeKey()
+	if len(fk) <= 8 {
+		_ = fwdIt.Close()
+		return CoveringIndexQueryResult{}, false, nil
+	}
+	minRaw := binary.BigEndian.Uint64(fk[:8])
+	_ = fwdIt.Close()
+
+	revIt, err := collectionReverseIteratorAtCatalogRootWithWorkCapAndInspect(snap, catalog, rootName, start, end, false, 0, nil)
+	if err != nil {
+		return CoveringIndexQueryResult{}, true, err
+	}
+	if revIt == nil {
+		return CoveringIndexQueryResult{}, true, nil
+	}
+	if !revIt.Valid() {
+		rErr := revIt.Error()
+		_ = revIt.Close()
+		return CoveringIndexQueryResult{}, true, rErr
+	}
+	lk := revIt.UnsafeKey()
+	if len(lk) <= 8 {
+		_ = revIt.Close()
+		return CoveringIndexQueryResult{}, false, nil
+	}
+	maxRaw := binary.BigEndian.Uint64(lk[:8])
+	_ = revIt.Close()
+
+	span := maxRaw - minRaw
+	if span < uint64(workers) {
+		return CoveringIndexQueryResult{}, false, nil
+	}
+
+	type shardResult struct {
+		groups  []CoveringIndexGroup
+		scanned int64
+		err     error
+	}
+	shards := make([]shardResult, workers)
+	var wg sync.WaitGroup
+	// Partition [minRaw, maxRaw] into disjoint ordered ranges [lo_w, hi_w].
+	// Use exclusive upper bound (hi_w+1) as an 8-byte key prefix for w < workers-1,
+	// and original `end` for the last shard so every key in [start, end) is visited exactly once.
+	// Exact overflow-free half-open interior split boundaries:
+	// b_w = minRaw + (span/W)*w + ((span%W)*w)/W.
+	// Since span >= W, minRaw < b_1 < ... < b_{W-1} < maxRaw strictly holds
+	// with zero overlap, zero missed keys, and zero uint64 overflow even across
+	// [math.MinInt64, math.MaxInt64].
+	W := uint64(workers)
+	quot := span / W
+	rem := span % W
+	boundary := func(w int) uint64 {
+		uw := uint64(w)
+		return minRaw + quot*uw + (rem*uw)/W
+	}
+	for w := 0; w < workers; w++ {
+		var sStart, sEnd []byte
+		if w == 0 {
+			sStart = start
+		} else {
+			var b [8]byte
+			binary.BigEndian.PutUint64(b[:], boundary(w))
+			sStart = b[:]
+		}
+		if w == workers-1 {
+			sEnd = end
+		} else {
+			var b [8]byte
+			binary.BigEndian.PutUint64(b[:], boundary(w+1))
+			sEnd = b[:]
+		}
+		wg.Add(1)
+		go func(idxW int, shStart, shEnd []byte) {
+			defer wg.Done()
+			it, ierr := collectionIteratorAtCatalogRootWithWorkCapAndInspect(snap, catalog, rootName, shStart, shEnd, false, 0, nil)
+			if ierr != nil {
+				shards[idxW].err = ierr
+				return
+			}
+			if it == nil {
+				return
+			}
+			defer func() { _ = it.Close() }()
+			var groups []CoveringIndexGroup
+			var curGroup *CoveringIndexGroup
+			var curRaw uint64
+			hasCur := false
+			var scanned int64
+			for it.Valid() {
+				if ctx != nil && (scanned&1023) == 0 {
+					if cerr := ctx.Err(); cerr != nil {
+						shards[idxW].err = cerr
+						return
+					}
+				}
+				k := it.UnsafeKey()
+				scanned++
+				if len(k) <= 8 {
+					shards[idxW].err = errors.New("collections: malformed secondary index key: missing document id")
+					return
+				}
+				raw := binary.BigEndian.Uint64(k[:8])
+				if !hasCur || raw != curRaw {
+					curRaw = raw
+					hasCur = true
+					val := CoveringIndexValue{Kind: ProjectedScalarInt64, Int64: int64(raw ^ (uint64(1) << 63))}
+					groups = append(groups, CoveringIndexGroup{Keys: []CoveringIndexValue{val}})
+					curGroup = &groups[len(groups)-1]
+				}
+				curGroup.Count++
+				it.Next()
+			}
+			if ierr := it.Error(); ierr != nil {
+				shards[idxW].err = ierr
+				return
+			}
+			shards[idxW].groups = groups
+			shards[idxW].scanned = scanned
+		}(w, sStart, sEnd)
+	}
+	wg.Wait()
+
+	var res CoveringIndexQueryResult
+	totalGroups := 0
+	for w := 0; w < workers; w++ {
+		if shards[w].err != nil {
+			return CoveringIndexQueryResult{}, true, shards[w].err
+		}
+		res.Diagnostics.IndexEntriesScanned += shards[w].scanned
+		totalGroups += len(shards[w].groups)
+	}
+	res.Groups = make([]CoveringIndexGroup, 0, totalGroups)
+	for w := 0; w < workers; w++ {
+		res.Groups = append(res.Groups, shards[w].groups...)
+	}
+	return res, true, nil
 }
