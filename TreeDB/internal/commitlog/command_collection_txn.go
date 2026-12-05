@@ -9,6 +9,10 @@ const (
 	CommandKindCollectionTxnBatch      CommandKind   = 109
 	PayloadFormatCollectionTxnBatchV1  PayloadFormat = 21
 	collectionTxnBatchPayloadVersionV1 uint16        = 1
+
+	minCollectionTxnBatchEntryBytes  = 4 + 1 + 4 + 4 + 5 // nameLen + >=1B name + putCount + delCount + >=1 put/delete
+	minCollectionTxnPutEntryBytes    = 4 + 1 + 4         // idLen + >=1B id + docLen
+	minCollectionTxnDeleteEntryBytes = 4 + 1             // idLen + >=1B id
 )
 
 // CollectionTxnBatch holds the deterministic net mutations for one collection
@@ -97,32 +101,35 @@ func DecodeCollectionTxnBatchPayload(payload []byte) ([]CollectionTxnBatch, erro
 	if version != collectionTxnBatchPayloadVersionV1 {
 		return nil, ErrCommandWALUnsupportedVersion
 	}
-	colCount := int(binary.LittleEndian.Uint32(payload[2:6]))
-	if colCount <= 0 {
+	off := 6
+	colCountU32 := binary.LittleEndian.Uint32(payload[2:6])
+	if colCountU32 == 0 || uint64(colCountU32) > uint64((len(payload)-off)/minCollectionTxnBatchEntryBytes) {
 		return nil, ErrCorrupt
 	}
-	off := 6
+	colCount := int(colCountU32)
 	batches := make([]CollectionTxnBatch, 0, colCount)
 	for c := 0; c < colCount; c++ {
 		if off+4 > len(payload) {
 			return nil, ErrCorrupt
 		}
-		nameLen := int(binary.LittleEndian.Uint32(payload[off : off+4]))
+		nameLenU32 := binary.LittleEndian.Uint32(payload[off : off+4])
 		off += 4
-		if nameLen <= 0 || nameLen > len(payload)-off {
+		if nameLenU32 == 0 || uint64(nameLenU32) > uint64(len(payload)-off) {
 			return nil, ErrCorrupt
 		}
+		nameLen := int(nameLenU32)
 		name := string(payload[off : off+nameLen])
 		off += nameLen
 
 		if off+4 > len(payload) {
 			return nil, ErrCorrupt
 		}
-		putCount := int(binary.LittleEndian.Uint32(payload[off : off+4]))
+		putCountU32 := binary.LittleEndian.Uint32(payload[off : off+4])
 		off += 4
-		if putCount < 0 {
+		if uint64(putCountU32) > uint64((len(payload)-off)/minCollectionTxnPutEntryBytes) {
 			return nil, ErrCorrupt
 		}
+		putCount := int(putCountU32)
 		var puts []CollectionDocument
 		if putCount > 0 {
 			puts = make([]CollectionDocument, 0, putCount)
@@ -131,22 +138,24 @@ func DecodeCollectionTxnBatchPayload(payload []byte) ([]CollectionTxnBatch, erro
 			if off+4 > len(payload) {
 				return nil, ErrCorrupt
 			}
-			idLen := int(binary.LittleEndian.Uint32(payload[off : off+4]))
+			idLenU32 := binary.LittleEndian.Uint32(payload[off : off+4])
 			off += 4
-			if idLen <= 0 || idLen > len(payload)-off {
+			if idLenU32 == 0 || uint64(idLenU32) > uint64(len(payload)-off) {
 				return nil, ErrCorrupt
 			}
+			idLen := int(idLenU32)
 			id := append([]byte(nil), payload[off:off+idLen]...)
 			off += idLen
 
 			if off+4 > len(payload) {
 				return nil, ErrCorrupt
 			}
-			docLen := int(binary.LittleEndian.Uint32(payload[off : off+4]))
+			docLenU32 := binary.LittleEndian.Uint32(payload[off : off+4])
 			off += 4
-			if docLen < 0 || docLen > len(payload)-off {
+			if uint64(docLenU32) > uint64(len(payload)-off) {
 				return nil, ErrCorrupt
 			}
+			docLen := int(docLenU32)
 			var doc []byte
 			if docLen == 0 {
 				doc = []byte{}
@@ -161,11 +170,12 @@ func DecodeCollectionTxnBatchPayload(payload []byte) ([]CollectionTxnBatch, erro
 		if off+4 > len(payload) {
 			return nil, ErrCorrupt
 		}
-		delCount := int(binary.LittleEndian.Uint32(payload[off : off+4]))
+		delCountU32 := binary.LittleEndian.Uint32(payload[off : off+4])
 		off += 4
-		if delCount < 0 || (putCount == 0 && delCount == 0) {
+		if (putCount == 0 && delCountU32 == 0) || uint64(delCountU32) > uint64((len(payload)-off)/minCollectionTxnDeleteEntryBytes) {
 			return nil, ErrCorrupt
 		}
+		delCount := int(delCountU32)
 		var deletes [][]byte
 		if delCount > 0 {
 			deletes = make([][]byte, 0, delCount)
@@ -174,11 +184,12 @@ func DecodeCollectionTxnBatchPayload(payload []byte) ([]CollectionTxnBatch, erro
 			if off+4 > len(payload) {
 				return nil, ErrCorrupt
 			}
-			idLen := int(binary.LittleEndian.Uint32(payload[off : off+4]))
+			idLenU32 := binary.LittleEndian.Uint32(payload[off : off+4])
 			off += 4
-			if idLen <= 0 || idLen > len(payload)-off {
+			if idLenU32 == 0 || uint64(idLenU32) > uint64(len(payload)-off) {
 				return nil, ErrCorrupt
 			}
+			idLen := int(idLenU32)
 			id := append([]byte(nil), payload[off:off+idLen]...)
 			off += idLen
 			deletes = append(deletes, id)

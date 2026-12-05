@@ -1134,6 +1134,7 @@ func newMongoCompatibilityMatrixServer(tb testing.TB) *Server {
 	tb.Cleanup(func() { _ = db.Close() })
 
 	server := NewServer()
+	tb.Cleanup(func() { _ = server.Close() })
 	server.AuthCatalog, err = NewAuthCatalog(db)
 	if err != nil {
 		tb.Fatalf("new auth catalog: %v", err)

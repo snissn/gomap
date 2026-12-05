@@ -1934,3 +1934,240 @@ func TestCollectionTxn_NativeTrackReadSetReadOnlyCollectionAtomicValidation(t *t
 		}
 	})
 }
+
+func TestCollectionTxn_LegacyCommitSerializesWithCreateIndex(t *testing.T) {
+	_, mgr, _ := openTxnTestManager(t)
+	if _, err := mgr.CreateCollection(&CollectionMeta{Name: "items"}); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection("items")
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+
+	const numTxns = 30
+	var (
+		mu        sync.Mutex
+		committed []string
+		wg        sync.WaitGroup
+	)
+	indexCreated := make(chan struct{})
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		defer close(indexCreated)
+		_, idxErr := col.CreateIndex(IndexDefinition{
+			Name:      "tag_idx",
+			Field:     "tag",
+			ValueType: IndexValueString,
+		})
+		if idxErr != nil {
+			t.Errorf("CreateIndex: %v", idxErr)
+		}
+	}()
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < numTxns; i++ {
+			id := fmt.Sprintf("doc-%02d", i)
+			tx, err := mgr.BeginTransaction()
+			if err != nil {
+				t.Errorf("BeginTransaction(%d): %v", i, err)
+				return
+			}
+			if _, err := tx.Insert("items", []byte(id), []byte(`{"tag":"hot"}`)); err != nil {
+				_ = tx.Abort()
+				t.Errorf("Insert(%s): %v", id, err)
+				return
+			}
+			err = tx.Commit(context.Background())
+			if err == nil {
+				mu.Lock()
+				committed = append(committed, id)
+				mu.Unlock()
+			} else if !errors.Is(err, ErrTxnConflict) {
+				t.Errorf("Commit(%s): unexpected err %v", id, err)
+				return
+			}
+		}
+	}()
+	wg.Wait()
+	<-indexCreated
+
+	if len(committed) == 0 {
+		t.Fatal("expected at least one committed transaction")
+	}
+	indexedIDs, err := col.FindByIndex("tag_idx", "hot")
+	if err != nil {
+		t.Fatalf("FindByIndex: %v", err)
+	}
+	indexedSet := make(map[string]struct{}, len(indexedIDs))
+	for _, raw := range indexedIDs {
+		indexedSet[string(raw)] = struct{}{}
+	}
+	for _, id := range committed {
+		if _, ok := indexedSet[id]; !ok {
+			t.Fatalf("committed doc %q missing from newly created index tag_idx (indexed=%d committed=%d)", id, len(indexedSet), len(committed))
+		}
+	}
+}
+
+func TestCollectionTxn_InsertReturnedIDIsIsolatedCopy(t *testing.T) {
+	_, mgr, _ := openTxnTestManager(t)
+	if _, err := mgr.CreateCollection(&CollectionMeta{Name: "items"}); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection("items")
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+
+	tx, err := mgr.BeginTransaction()
+	if err != nil {
+		t.Fatalf("BeginTransaction: %v", err)
+	}
+	retID, err := tx.Insert("items", []byte("doc1"), []byte(`{"v":1}`))
+	if err != nil {
+		t.Fatalf("Insert: %v", err)
+	}
+	// Mutating the returned slice must not corrupt the staged document ID.
+	retID[0] = 'X'
+	if err := tx.Commit(context.Background()); err != nil {
+		t.Fatalf("Commit: %v", err)
+	}
+	got, err := col.Get([]byte("doc1"))
+	if err != nil || string(got) != `{"v":1}` {
+		t.Fatalf("col.Get(doc1) = (%q, %v), want (%q, nil)", got, err, `{"v":1}`)
+	}
+	gotMut, err := col.Get([]byte("Xoc1"))
+	if err != nil || gotMut != nil {
+		t.Fatalf("col.Get(Xoc1) = (%q, %v), want (nil, nil)", gotMut, err)
+	}
+}
+
+func TestCollectionTxn_UpdateTargetIDFixedAcrossCallback(t *testing.T) {
+	_, mgr, _ := openTxnTestManager(t)
+	if _, err := mgr.CreateCollection(&CollectionMeta{Name: "items"}); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection("items")
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+	if _, err := col.Insert([]byte("doc1"), []byte(`{"v":1}`)); err != nil {
+		t.Fatalf("col.Insert: %v", err)
+	}
+
+	tx, err := mgr.BeginTransaction()
+	if err != nil {
+		t.Fatalf("BeginTransaction: %v", err)
+	}
+	callerID := []byte("doc1")
+	found, changed, err := tx.Update("items", callerID, func(current []byte) ([]byte, bool, error) {
+		// Mutate caller-provided ID slice inside callback.
+		callerID[0] = 'Z'
+		return []byte(`{"v":2}`), true, nil
+	})
+	if err != nil || !found || !changed {
+		t.Fatalf("tx.Update = (found=%v, changed=%v, err=%v), want (true, true, nil)", found, changed, err)
+	}
+	if err := tx.Commit(context.Background()); err != nil {
+		t.Fatalf("Commit: %v", err)
+	}
+	got, err := col.Get([]byte("doc1"))
+	if err != nil || string(got) != `{"v":2}` {
+		t.Fatalf("col.Get(doc1) = (%q, %v), want (%q, nil)", got, err, `{"v":2}`)
+	}
+	gotMut, err := col.Get([]byte("Zoc1"))
+	if err != nil || gotMut != nil {
+		t.Fatalf("col.Get(Zoc1) = (%q, %v), want (nil, nil)", gotMut, err)
+	}
+}
+
+func TestCollectionTxn_NativeRejectsReplayIntent(t *testing.T) {
+	mgr := openNativeTxnTestManager(t)
+	if _, err := mgr.CreateCollection(&CollectionMeta{Name: "items"}); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	tx, err := mgr.BeginTransaction()
+	if err != nil {
+		t.Fatalf("BeginTransaction: %v", err)
+	}
+	if _, err := tx.Insert("items", []byte("doc1"), []byte(`{"v":1}`)); err != nil {
+		t.Fatalf("Insert: %v", err)
+	}
+	err = tx.commitWithCommandWALIntent(context.Background(), &backenddb.CommandWALIntent{})
+	if !errors.Is(err, backenddb.ErrNativeSemanticUnsupported) {
+		t.Fatalf("commitWithCommandWALIntent with replayIntent on native manager = %v, want ErrNativeSemanticUnsupported", err)
+	}
+}
+
+func TestCollectionTxn_CommittedCleanupErrorMarkedAccepted(t *testing.T) {
+	sentinel := errors.New("synthetic close failure")
+	err := &txnCommittedCleanupError{err: sentinel}
+	if !backenddb.CommitPublicationAccepted(err) {
+		t.Fatalf("expected backenddb.CommitPublicationAccepted(%v) == true", err)
+	}
+	if !errors.Is(err, sentinel) {
+		t.Fatalf("expected errors.Is(%v, sentinel) == true", err)
+	}
+}
+
+func TestCollectionTxn_NativeMultiCollectionReadOnlyTrackReadSet(t *testing.T) {
+	mgr := openNativeTxnTestManager(t)
+	for _, name := range []string{"roA", "roB"} {
+		if _, err := mgr.CreateCollection(&CollectionMeta{Name: name}); err != nil {
+			t.Fatalf("CreateCollection(%s): %v", name, err)
+		}
+	}
+	colA, err := mgr.OpenCollection("roA")
+	if err != nil {
+		t.Fatalf("OpenCollection(roA): %v", err)
+	}
+	colB, err := mgr.OpenCollection("roB")
+	if err != nil {
+		t.Fatalf("OpenCollection(roB): %v", err)
+	}
+	if _, err := colA.Insert([]byte("a1"), []byte(`{"v":1}`)); err != nil {
+		t.Fatalf("colA.Insert: %v", err)
+	}
+	if _, err := colB.Insert([]byte("b1"), []byte(`{"v":2}`)); err != nil {
+		t.Fatalf("colB.Insert: %v", err)
+	}
+
+	// Clean multi-collection read-only commit succeeds via a single native snapshot cut.
+	txClean, err := mgr.BeginTransaction(TransactionOptions{ReadOnly: true, TrackReadSet: true})
+	if err != nil {
+		t.Fatalf("BeginTransaction clean: %v", err)
+	}
+	if _, err := txClean.Get("roA", []byte("a1")); err != nil {
+		t.Fatalf("txClean.Get roA/a1: %v", err)
+	}
+	if _, err := txClean.Get("roB", []byte("b1")); err != nil {
+		t.Fatalf("txClean.Get roB/b1: %v", err)
+	}
+	if err := txClean.Commit(context.Background()); err != nil {
+		t.Fatalf("txClean.Commit: %v", err)
+	}
+
+	// Conflicting read-only commit detects concurrent modification in second collection.
+	txConflict, err := mgr.BeginTransaction(TransactionOptions{ReadOnly: true, TrackReadSet: true})
+	if err != nil {
+		t.Fatalf("BeginTransaction conflict: %v", err)
+	}
+	if _, err := txConflict.Get("roA", []byte("a1")); err != nil {
+		t.Fatalf("txConflict.Get roA/a1: %v", err)
+	}
+	if _, err := txConflict.Get("roB", []byte("b1")); err != nil {
+		t.Fatalf("txConflict.Get roB/b1: %v", err)
+	}
+	if _, _, err := colB.Update([]byte("b1"), func([]byte) ([]byte, bool, error) {
+		return []byte(`{"v":99}`), true, nil
+	}); err != nil {
+		t.Fatalf("colB.Update: %v", err)
+	}
+	if err := txConflict.Commit(context.Background()); !errors.Is(err, ErrTxnConflict) {
+		t.Fatalf("txConflict.Commit = %v, want ErrTxnConflict", err)
+	}
+}

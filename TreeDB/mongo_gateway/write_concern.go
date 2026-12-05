@@ -30,7 +30,8 @@ const (
 )
 
 type standaloneWriteConcern struct {
-	policy standaloneWriteConcernPolicy
+	policy    standaloneWriteConcernPolicy
+	timeoutMS int64
 }
 
 type standaloneWriteConcernParseError struct {
@@ -276,10 +277,15 @@ func (s *Server) standaloneWriteCommandResponseWithLogical(ctx context.Context, 
 	stats := &s.writeConcernStats
 	stripe := &stats.stripes[int(uint64(cursorOwner)&(standaloneWriteConcernStatStripes-1))]
 	stripe.requests.Add(1)
-	concern, err := parseStandaloneWriteConcern(command)
+	concern, err := parseStandaloneWriteConcernForCommand(name, command)
 	if err != nil {
 		doc, errDoc := s.standaloneWriteConcernRejectionResponse(err)
 		return doc, nil, errDoc
+	}
+	if concern.timeoutMS > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, time.Duration(concern.timeoutMS)*time.Millisecond)
+		defer cancel()
 	}
 	sharedJournal := false
 	if concern.policy == standaloneWriteConcernJournal {
@@ -461,7 +467,12 @@ func (s *Server) syncStandaloneWriteConcern() (physicalSync bool, err error) {
 }
 
 func parseStandaloneWriteConcern(command wire.Document) (standaloneWriteConcern, error) {
+	return parseStandaloneWriteConcernForCommand("", command)
+}
+
+func parseStandaloneWriteConcernForCommand(commandName string, command wire.Document) (standaloneWriteConcern, error) {
 	concern := standaloneWriteConcern{policy: standaloneWriteConcernVisible}
+	allowCommitTxnMajority := commandName == "commitTransaction"
 	contents, ok := rawBSONContainerContents(bson.RawValue{Type: bson.TypeEmbeddedDocument, Value: command})
 	if !ok {
 		return concern, standaloneWriteConcernParseError{code: commandCodeFailedToParse, codeName: "FailedToParse", message: "Mongo command document is malformed"}
@@ -518,8 +529,12 @@ func parseStandaloneWriteConcern(command wire.Document) (standaloneWriteConcern,
 			if err != nil {
 				return concern, standaloneWriteConcernParseError{code: commandCodeFailedToParse, codeName: "FailedToParse", message: fmt.Sprintf("Mongo command field \"writeConcern\" is malformed: %v", err)}
 			}
-			if err := parseStandaloneWriteConcernW(bson.RawValue{Type: bson.Type(rawValue.Type), Value: rawValue.Data}); err != nil {
+			majority, err := parseStandaloneWriteConcernW(bson.RawValue{Type: bson.Type(rawValue.Type), Value: rawValue.Data}, allowCommitTxnMajority)
+			if err != nil {
 				return concern, err
+			}
+			if majority {
+				concern.policy = standaloneWriteConcernJournal
 			}
 		case element.CompareKey(standaloneWriteConcernJournalKey):
 			if seenJournal {
@@ -554,7 +569,11 @@ func parseStandaloneWriteConcern(command wire.Document) (standaloneWriteConcern,
 				return concern, standaloneWriteConcernParseError{code: commandCodeBadValue, codeName: "BadValue", message: "Mongo gateway standalone writeConcern wtimeout must be non-negative"}
 			}
 			if timeout > 0 {
-				return concern, standaloneWriteConcernParseError{code: commandCodeWriteConcernFailed, codeName: "WriteConcernFailed", message: "Mongo gateway standalone does not support positive wtimeout because the TreeDB sync boundary is not interruptible", timeout: true}
+				if allowCommitTxnMajority {
+					concern.timeoutMS = timeout
+				} else {
+					return concern, standaloneWriteConcernParseError{code: commandCodeWriteConcernFailed, codeName: "WriteConcernFailed", message: "Mongo gateway standalone does not support positive wtimeout because the TreeDB sync boundary is not interruptible", timeout: true}
+				}
 			}
 		case element.CompareKey(standaloneWriteConcernTimeoutMSKey):
 			if seenTimeoutMS {
@@ -573,26 +592,29 @@ func parseStandaloneWriteConcern(command wire.Document) (standaloneWriteConcern,
 	return concern, nil
 }
 
-func parseStandaloneWriteConcernW(value bson.RawValue) error {
+func parseStandaloneWriteConcernW(value bson.RawValue, allowMajority bool) (bool, error) {
 	if w, ok := strictBSONInt64(value); ok {
 		switch {
 		case w == 1:
-			return nil
+			return false, nil
 		case w == 0:
-			return standaloneWriteConcernParseError{code: commandCodeWriteConcernFailed, codeName: "WriteConcernFailed", message: "Mongo gateway standalone does not support unacknowledged w:0 writes"}
+			return false, standaloneWriteConcernParseError{code: commandCodeWriteConcernFailed, codeName: "WriteConcernFailed", message: "Mongo gateway standalone does not support unacknowledged w:0 writes"}
 		case w > 1:
-			return standaloneWriteConcernParseError{code: commandCodeWriteConcernFailed, codeName: "WriteConcernFailed", message: "Mongo gateway standalone does not provide replica acknowledgement for numeric w greater than 1"}
+			return false, standaloneWriteConcernParseError{code: commandCodeWriteConcernFailed, codeName: "WriteConcernFailed", message: "Mongo gateway standalone does not provide replica acknowledgement for numeric w greater than 1"}
 		default:
-			return standaloneWriteConcernParseError{code: commandCodeBadValue, codeName: "BadValue", message: "Mongo gateway standalone writeConcern w must be non-negative"}
+			return false, standaloneWriteConcernParseError{code: commandCodeBadValue, codeName: "BadValue", message: "Mongo gateway standalone writeConcern w must be non-negative"}
 		}
 	}
 	if w, ok := value.StringValueOK(); ok {
 		if w == "majority" {
-			return standaloneWriteConcernParseError{code: commandCodeWriteConcernFailed, codeName: "WriteConcernFailed", message: "Mongo gateway standalone cannot satisfy writeConcern majority without replica commit proof"}
+			if allowMajority {
+				return true, nil
+			}
+			return false, standaloneWriteConcernParseError{code: commandCodeWriteConcernFailed, codeName: "WriteConcernFailed", message: "Mongo gateway standalone cannot satisfy writeConcern majority without replica commit proof"}
 		}
-		return standaloneWriteConcernParseError{code: commandCodeWriteConcernFailed, codeName: "WriteConcernFailed", message: fmt.Sprintf("Mongo gateway standalone does not support writeConcern tag %q", w)}
+		return false, standaloneWriteConcernParseError{code: commandCodeWriteConcernFailed, codeName: "WriteConcernFailed", message: fmt.Sprintf("Mongo gateway standalone does not support writeConcern tag %q", w)}
 	}
-	return standaloneWriteConcernParseError{code: commandCodeFailedToParse, codeName: "FailedToParse", message: "Mongo command field \"writeConcern.w\" must be integer 1"}
+	return false, standaloneWriteConcernParseError{code: commandCodeFailedToParse, codeName: "FailedToParse", message: "Mongo command field \"writeConcern.w\" must be integer 1"}
 }
 
 func mongoCommandResponseOK(response wire.Document) bool {

@@ -232,6 +232,9 @@ func (tx *Transaction) GetInto(collectionName string, documentID []byte, dst []b
 
 // Scan visits documents in collectionName in ascending document-ID order,
 // merging the pinned snapshot with the transaction's own staged writes.
+//
+// The callback runs while holding the transaction lock and must not call other
+// methods on the same Transaction.
 func (tx *Transaction) Scan(collectionName string, maxDocuments int, fn func(DocumentRecord) (bool, error)) (bool, error) {
 	tx.mu.Lock()
 	defer tx.mu.Unlock()
@@ -372,7 +375,7 @@ func (tx *Transaction) Insert(collectionName string, id, document []byte) ([]byt
 		docID:    ownedID,
 		document: ownedDoc,
 	})
-	return ownedID, nil
+	return append([]byte(nil), ownedID...), nil
 }
 
 // Replace stages a replacement of an existing document in collectionName.
@@ -413,6 +416,9 @@ func (tx *Transaction) Replace(collectionName string, id, document []byte) (bool
 
 // Update reads the current document in the transaction view, invokes update,
 // and stages the replacement if changed is true.
+//
+// The callback runs while holding the transaction lock and must not call other
+// methods on the same Transaction.
 func (tx *Transaction) Update(collectionName string, id []byte, update func(current []byte) (replacement []byte, changed bool, err error)) (bool, bool, error) {
 	tx.mu.Lock()
 	defer tx.mu.Unlock()
@@ -428,17 +434,18 @@ func (tx *Transaction) Update(collectionName string, id []byte, update func(curr
 	if update == nil {
 		return false, false, errors.New("collections: update callback is nil")
 	}
+	ownedID := append([]byte(nil), id...)
 	st, err := tx.ensureCollectionLocked(collectionName)
 	if err != nil {
 		return false, false, err
 	}
 	if tx.opts.TrackReadSet {
-		tx.recordReadLocked(st, id)
+		tx.recordReadLocked(st, ownedID)
 	}
 	var current []byte
 	var found bool
 	if st.writes != nil {
-		if w, ok := st.writes[string(id)]; ok {
+		if w, ok := st.writes[string(ownedID)]; ok {
 			if w.op == txnOpDelete {
 				return false, false, nil
 			}
@@ -447,7 +454,7 @@ func (tx *Transaction) Update(collectionName string, id []byte, update func(curr
 		}
 	}
 	if !found {
-		current, found, err = tx.readFromViewLocked(st, id, nil)
+		current, found, err = tx.readFromViewLocked(st, ownedID, nil)
 		if err != nil {
 			return false, false, err
 		}
@@ -462,12 +469,12 @@ func (tx *Transaction) Update(collectionName string, id []byte, update func(curr
 	if !changed {
 		return true, false, nil
 	}
-	if err := tx.captureSnapshotBaselineLocked(st, id); err != nil {
+	if err := tx.captureSnapshotBaselineLocked(st, ownedID); err != nil {
 		return true, false, err
 	}
 	tx.stageWriteLocked(st, txnStagedWrite{
 		op:       txnOpPut,
-		docID:    append([]byte(nil), id...),
+		docID:    ownedID,
 		document: cloneTxnDocumentBytes(replacement),
 	})
 	return true, true, nil
@@ -619,7 +626,11 @@ func (tx *Transaction) commitWithCommandWALIntent(ctx context.Context, replayInt
 
 	var err error
 	if m.nativeJSON != nil {
-		err = tx.commitNativeLocked(ctx)
+		if replayIntent != nil {
+			err = backenddb.ErrNativeSemanticUnsupported
+		} else {
+			err = tx.commitNativeLocked(ctx)
+		}
 	} else {
 		err = tx.commitLegacyLocked(ctx, replayIntent)
 	}
@@ -631,7 +642,26 @@ func (tx *Transaction) commitWithCommandWALIntent(ctx context.Context, replayInt
 
 	newSeq := m.txnSeq.Add(1)
 	tx.recordCommittedKeysLocked(newSeq)
-	return tx.closeLocked(true)
+	if closeErr := tx.closeLocked(true); closeErr != nil {
+		return &txnCommittedCleanupError{err: closeErr}
+	}
+	return nil
+}
+
+type txnCommittedCleanupError struct {
+	err error
+}
+
+func (e *txnCommittedCleanupError) Error() string {
+	return fmt.Sprintf("collections: transaction committed but cleanup failed: %v", e.err)
+}
+
+func (e *txnCommittedCleanupError) Unwrap() error {
+	return e.err
+}
+
+func (e *txnCommittedCleanupError) CommitPublicationAccepted() bool {
+	return true
 }
 
 func (tx *Transaction) closeLocked(commitMuHeld bool) error {
@@ -969,39 +999,39 @@ func (tx *Transaction) validateReadOnlyConflictsLocked() error {
 	sort.Strings(colNames)
 
 	if m.nativeJSON != nil {
-		for _, colName := range colNames {
-			st := tx.collections[colName]
-			liveRead, err := m.nativeJSON.Capture(colName)
-			if err != nil {
-				if errors.Is(err, ErrCollectionNotFound) || errors.Is(err, tree.ErrKeyNotFound) {
-					return ErrTxnConflict
-				}
-				return err
-			}
-			if liveRead == nil || liveRead.collection == nil || st.nativeIncarnation == 0 || liveRead.collection.incarnation != st.nativeIncarnation {
-				if liveRead != nil {
-					_ = liveRead.Close()
-				}
+		ntx, err := m.nativeJSON.Begin(colNames[0], colNames[1:]...)
+		if err != nil {
+			if errors.Is(err, ErrCollectionNotFound) || errors.Is(err, tree.ErrKeyNotFound) {
 				return ErrTxnConflict
 			}
+			return err
+		}
+		defer func() { _ = ntx.Close() }()
+
+		for i := range ntx.bindings {
+			b := &ntx.bindings[i]
+			st := tx.collections[b.name]
+			if st == nil || st.nativeIncarnation == 0 || b.incarnation != st.nativeIncarnation {
+				return ErrTxnConflict
+			}
+		}
+		for _, colName := range colNames {
+			st := tx.collections[colName]
 			for docKey := range st.reads {
-				liveDoc, err := liveRead.Get([]byte(docKey))
+				liveDoc, err := ntx.GetFrom(colName, []byte(docKey))
 				if err != nil {
 					if errors.Is(err, tree.ErrKeyNotFound) {
 						liveDoc = nil
 					} else {
-						_ = liveRead.Close()
 						return err
 					}
 				}
 				snapExists := st.snapExisted[docKey]
 				snapDoc := st.snapDocCache[docKey]
 				if snapExists != (liveDoc != nil) || (snapExists && !bytes.Equal(snapDoc, liveDoc)) {
-					_ = liveRead.Close()
 					return ErrTxnConflict
 				}
 			}
-			_ = liveRead.Close()
 		}
 		return nil
 	}
@@ -1277,6 +1307,40 @@ func (tx *Transaction) commitLegacyLocked(ctx context.Context, replayIntent *bac
 		allNames = append(allNames, name)
 	}
 	sort.Strings(allNames)
+
+	// Acquire per-collection schema read locks and mutation locks in
+	// deterministic sorted order (matching createIndexOnce's schemaMu ->
+	// mutationMu -> domain.mu hierarchy) so concurrent schema mutations such
+	// as CreateIndex cannot race with catalog capture and root publication.
+	schemaUnlocks := make([]func(), 0, len(allNames))
+	defer func() {
+		for i := len(schemaUnlocks) - 1; i >= 0; i-- {
+			schemaUnlocks[i]()
+		}
+	}()
+	for _, name := range allNames {
+		st := tx.collections[name]
+		domain := st.legacyDomain
+		if domain == nil || domain.dropped.Load() || m.existingWriteDomainForCollection(name) != domain {
+			return ErrTxnConflict
+		}
+		schemaUnlocks = append(schemaUnlocks, st.col.lockCollectionSchemaRead())
+	}
+
+	mutationUnlocks := make([]collectionMutationUnlock, 0, len(allNames))
+	defer func() {
+		for i := len(mutationUnlocks) - 1; i >= 0; i-- {
+			mutationUnlocks[i].Unlock()
+		}
+	}()
+	for _, name := range allNames {
+		st := tx.collections[name]
+		domain := st.legacyDomain
+		if domain == nil || domain.dropped.Load() || m.existingWriteDomainForCollection(name) != domain {
+			return ErrTxnConflict
+		}
+		mutationUnlocks = append(mutationUnlocks, st.col.lockMutation())
+	}
 
 	// Verify every touched collection still has the same write-domain identity
 	// (not dropped or replaced) before pre-flushing.

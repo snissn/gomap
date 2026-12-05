@@ -6958,6 +6958,16 @@ func cursorTxnMatches(cursor *serverCursor, txnBound bool, txnKey mongoTxnKey) b
 	return true
 }
 
+func cursorOwnerMatches(cursor *serverCursor, owner int64, txnBound bool) bool {
+	if cursor == nil {
+		return false
+	}
+	if txnBound && cursor.txnBound {
+		return true
+	}
+	return cursor.owner == owner
+}
+
 func (s *Server) getMore(cursorID int64, ns string, owner int64, batchSize int, explicitBatchSize bool, defaultBatchSize int) (int64, bson.A, bool, error) {
 	return s.getMoreWithTxn(cursorID, ns, owner, batchSize, explicitBatchSize, defaultBatchSize, false, mongoTxnKey{})
 }
@@ -6978,7 +6988,7 @@ func (s *Server) getMoreWithTxn(cursorID int64, ns string, owner int64, batchSiz
 		s.reapExpiredCursorsLocked(time.Now())
 		cursor := s.cursors[cursorID]
 		principal := s.authUser(owner)
-		if cursor == nil || cursor.ns != ns || cursor.owner != owner || !cursorPrincipalMatches(cursor, principal) || !cursorTxnMatches(cursor, txnBound, txnKey) {
+		if cursor == nil || cursor.ns != ns || !cursorOwnerMatches(cursor, owner, txnBound) || !cursorPrincipalMatches(cursor, principal) || !cursorTxnMatches(cursor, txnBound, txnKey) {
 			s.cursorMu.Unlock()
 			return 0, nil, false, nil
 		}
@@ -6991,7 +7001,7 @@ func (s *Server) getMoreWithTxn(cursorID int64, ns string, owner int64, batchSiz
 			cursor.compoundBatchMu.Lock()
 			s.cursorMu.Lock()
 			current := s.cursors[cursorID]
-			if current == nil || current != cursor || current.ns != ns || current.owner != owner || !cursorPrincipalMatches(current, s.authUser(owner)) || !cursorTxnMatches(current, txnBound, txnKey) {
+			if current == nil || current != cursor || current.ns != ns || !cursorOwnerMatches(current, owner, txnBound) || !cursorPrincipalMatches(current, s.authUser(owner)) || !cursorTxnMatches(current, txnBound, txnKey) {
 				s.cursorMu.Unlock()
 				cursor.compoundBatchMu.Unlock()
 				return 0, nil, false, nil
@@ -7019,7 +7029,7 @@ func (s *Server) getMoreWithTxn(cursorID int64, ns string, owner int64, batchSiz
 			}
 			s.cursorMu.Lock()
 			current = s.cursors[cursorID]
-			if current == nil || current != cursor || current.ns != ns || current.owner != owner || !cursorPrincipalMatches(current, s.authUser(owner)) || !cursorTxnMatches(current, txnBound, txnKey) {
+			if current == nil || current != cursor || current.ns != ns || !cursorOwnerMatches(current, owner, txnBound) || !cursorPrincipalMatches(current, s.authUser(owner)) || !cursorTxnMatches(current, txnBound, txnKey) {
 				s.cursorMu.Unlock()
 				cursor.compoundBatchMu.Unlock()
 				return 0, nil, false, nil
@@ -7059,7 +7069,7 @@ func (s *Server) getMoreWithTxn(cursorID int64, ns string, owner int64, batchSiz
 
 		s.cursorMu.Lock()
 		current := s.cursors[cursorID]
-		if current == nil || current != cursor || current.ns != ns || current.owner != owner || !cursorPrincipalMatches(current, s.authUser(owner)) || !cursorTxnMatches(current, txnBound, txnKey) {
+		if current == nil || current != cursor || current.ns != ns || !cursorOwnerMatches(current, owner, txnBound) || !cursorPrincipalMatches(current, s.authUser(owner)) || !cursorTxnMatches(current, txnBound, txnKey) {
 			s.cursorMu.Unlock()
 			return 0, nil, false, nil
 		}

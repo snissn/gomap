@@ -1,6 +1,7 @@
 package mongogateway
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -12,6 +13,7 @@ import (
 
 	treedb "github.com/snissn/gomap/TreeDB"
 	"github.com/snissn/gomap/TreeDB/collections"
+	"github.com/snissn/gomap/TreeDB/mongo_gateway/wire"
 	"go.mongodb.org/mongo-driver/v2/bson"
 )
 
@@ -1154,6 +1156,7 @@ func TestMongoTxn_CursorBoundToTransactionClosedOnAbortAndRejectedOutsideTxn(t *
 
 func TestMongoGatewayTransaction_PrincipalBindingAndIncarnationIsolation(t *testing.T) {
 	server, catalog := newAuthorizationTestServer(t)
+	t.Cleanup(func() { _ = server.Close() })
 	if err := catalog.UpsertPassword("admin", "root", []byte("root password")); err != nil {
 		t.Fatal(err)
 	}
@@ -1496,6 +1499,7 @@ func TestMongoGatewayTransaction_TemplateV1ScanAndMutations(t *testing.T) {
 	t.Cleanup(func() { _ = mgr.Close() })
 
 	server := NewServer()
+	t.Cleanup(func() { _ = server.Close() })
 	server.Collections = mgr
 	server.DefaultCollectionOptions = collections.CollectionOptions{
 		DocumentFormat: collections.DocumentFormatTemplateV1,
@@ -1931,6 +1935,7 @@ func TestMongoTxn_NativeNoNetMutationsCommit(t *testing.T) {
 	t.Cleanup(func() { _ = mgr.Close() })
 
 	server := NewServer()
+	t.Cleanup(func() { _ = server.Close() })
 	server.Collections = mgr
 
 	// Ensure collection exists first.
@@ -2367,4 +2372,435 @@ func TestMongoTxn_FindHintValidation(t *testing.T) {
 			t.Fatalf("unexpected errmsg %q", errmsg)
 		}
 	})
+}
+
+func serveCommandWithOwner(tb testing.TB, server *Server, owner int64, requestID int32, doc bson.D) wire.Document {
+	tb.Helper()
+	raw, err := bson.Marshal(doc)
+	if err != nil {
+		tb.Fatalf("marshal BSON document: %v", err)
+	}
+	req, err := wire.AppendMsgMessage(nil, requestID, 0, 0, wire.Document(raw))
+	if err != nil {
+		tb.Fatalf("AppendMsgMessage: %v", err)
+	}
+	rw := &readWriter{r: bytes.NewReader(req)}
+	if err := server.ServeOneWithOwner(rw, owner); err != nil {
+		tb.Fatalf("ServeOneWithOwner: %v", err)
+	}
+	resp, err := readMsgResponseResult(rw.w.Bytes(), requestID)
+	if err != nil {
+		tb.Fatalf("readMsgResponseResult: %v", err)
+	}
+	return resp
+}
+
+func TestMongoTxn_GetMoreAcrossPooledConnections(t *testing.T) {
+	server := newMongoCompatibilityMatrixServer(t)
+
+	assertOK(t, serveCommand(t, server, 1, bson.D{
+		{Key: "insert", Value: "items"},
+		{Key: "documents", Value: bson.A{
+			bson.D{{Key: "_id", Value: "d1"}, {Key: "v", Value: int64(1)}},
+			bson.D{{Key: "_id", Value: "d2"}, {Key: "v", Value: int64(2)}},
+			bson.D{{Key: "_id", Value: "d3"}, {Key: "v", Value: int64(3)}},
+		}},
+		{Key: "$db", Value: "testdb"},
+	}))
+
+	lsid := makeTestLSID(90)
+	// Open txn cursor on connection owner=1 with batchSize=1.
+	findResp := serveCommandWithOwner(t, server, 1, 2, bson.D{
+		{Key: "find", Value: "items"},
+		{Key: "batchSize", Value: int32(1)},
+		{Key: "lsid", Value: lsid},
+		{Key: "txnNumber", Value: int64(1)},
+		{Key: "startTransaction", Value: true},
+		{Key: "autocommit", Value: false},
+		{Key: "$db", Value: "testdb"},
+	})
+	assertOK(t, findResp)
+	cursorID, ok := findResp.Lookup("cursor", "id").AsInt64OK()
+	if !ok || cursorID == 0 {
+		t.Fatalf("expected non-zero cursor id, got %v", findResp)
+	}
+
+	// getMore on a DIFFERENT pooled connection (owner=2) with same lsid/txnNumber succeeds.
+	moreResp := serveCommandWithOwner(t, server, 2, 3, bson.D{
+		{Key: "getMore", Value: cursorID},
+		{Key: "collection", Value: "items"},
+		{Key: "batchSize", Value: int32(1)},
+		{Key: "lsid", Value: lsid},
+		{Key: "txnNumber", Value: int64(1)},
+		{Key: "autocommit", Value: false},
+		{Key: "$db", Value: "testdb"},
+	})
+	assertOK(t, moreResp)
+	vals, err := moreResp.Lookup("cursor", "nextBatch").Array().Values()
+	if err != nil || len(vals) != 1 {
+		t.Fatalf("expected 1 doc in nextBatch on conn 2, got err=%v len=%d", err, len(vals))
+	}
+
+	// getMore with a different txnNumber on another session is rejected.
+	otherLSID := makeTestLSID(91)
+	assertOK(t, serveCommandWithOwner(t, server, 2, 4, bson.D{
+		{Key: "find", Value: "items"},
+		{Key: "limit", Value: int32(1)},
+		{Key: "lsid", Value: otherLSID},
+		{Key: "txnNumber", Value: int64(1)},
+		{Key: "startTransaction", Value: true},
+		{Key: "autocommit", Value: false},
+		{Key: "$db", Value: "testdb"},
+	}))
+	wrongTxnResp := serveCommandWithOwner(t, server, 2, 5, bson.D{
+		{Key: "getMore", Value: cursorID},
+		{Key: "collection", Value: "items"},
+		{Key: "lsid", Value: otherLSID},
+		{Key: "txnNumber", Value: int64(1)},
+		{Key: "autocommit", Value: false},
+		{Key: "$db", Value: "testdb"},
+	})
+	assertCommandErrorCode(t, wrongTxnResp, 43, "CursorNotFound")
+
+	// Abort both txns cleanly.
+	assertOK(t, serveCommandWithOwner(t, server, 1, 6, bson.D{
+		{Key: "abortTransaction", Value: int32(1)},
+		{Key: "lsid", Value: lsid},
+		{Key: "txnNumber", Value: int64(1)},
+		{Key: "autocommit", Value: false},
+		{Key: "$db", Value: "admin"},
+	}))
+	assertOK(t, serveCommandWithOwner(t, server, 2, 7, bson.D{
+		{Key: "abortTransaction", Value: int32(1)},
+		{Key: "lsid", Value: otherLSID},
+		{Key: "txnNumber", Value: int64(1)},
+		{Key: "autocommit", Value: false},
+		{Key: "$db", Value: "admin"},
+	}))
+}
+
+func TestMongoTxn_BackgroundReaperAbortsIdleTxnWithoutNewCommand(t *testing.T) {
+	server := newMongoCompatibilityMatrixServer(t)
+	mgr := server.txnManagerForServer()
+	mgr.idleTimeout = 15 * time.Millisecond
+
+	lsid := makeTestLSID(92)
+	assertOK(t, serveCommand(t, server, 1, bson.D{
+		{Key: "insert", Value: "items"},
+		{Key: "documents", Value: bson.A{bson.D{{Key: "_id", Value: "idle1"}}}},
+		{Key: "lsid", Value: lsid},
+		{Key: "txnNumber", Value: int64(1)},
+		{Key: "startTransaction", Value: true},
+		{Key: "autocommit", Value: false},
+		{Key: "$db", Value: "testdb"},
+	}))
+
+	// Do NOT send any other transaction command; wait for background reaper to evict it.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		mgr.mu.Lock()
+		nActive := len(mgr.active)
+		mgr.mu.Unlock()
+		if nActive == 0 {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	mgr.mu.Lock()
+	nActive := len(mgr.active)
+	mgr.mu.Unlock()
+	if nActive != 0 {
+		t.Fatalf("expected background reaper to abort idle txn, still have %d active", nActive)
+	}
+}
+
+func TestMongoTxn_DropSessionBoundsOrderSlice(t *testing.T) {
+	server := newMongoCompatibilityMatrixServer(t)
+	mgr := server.txnManagerForServer()
+	lsid := makeTestLSID(93)
+
+	for i := int64(1); i <= 5; i++ {
+		assertOK(t, serveCommand(t, server, int32(i*2), bson.D{
+			{Key: "insert", Value: "items"},
+			{Key: "documents", Value: bson.A{bson.D{{Key: "_id", Value: fmt.Sprintf("k%d", i)}}}},
+			{Key: "lsid", Value: lsid},
+			{Key: "txnNumber", Value: i},
+			{Key: "startTransaction", Value: true},
+			{Key: "autocommit", Value: false},
+			{Key: "$db", Value: "testdb"},
+		}))
+		assertOK(t, serveCommand(t, server, int32(i*2+1), bson.D{
+			{Key: "commitTransaction", Value: int32(1)},
+			{Key: "lsid", Value: lsid},
+			{Key: "txnNumber", Value: i},
+			{Key: "autocommit", Value: false},
+			{Key: "$db", Value: "admin"},
+		}))
+	}
+
+	var uuid [16]byte
+	uuid[0] = 93
+	uuid[15] = 93
+	mgr.DropSession(AuthUser{}, uuid)
+
+	mgr.mu.Lock()
+	gotOrder := len(mgr.order)
+	gotCompleted := len(mgr.completed)
+	mgr.mu.Unlock()
+	if gotOrder != 0 || gotCompleted != 0 {
+		t.Fatalf("after DropSession: len(order)=%d len(completed)=%d, want 0, 0", gotOrder, gotCompleted)
+	}
+}
+
+func TestMongoTxn_OneActiveTxnPerSession(t *testing.T) {
+	server := newMongoCompatibilityMatrixServer(t)
+	lsid := makeTestLSID(94)
+
+	// Start txnNumber=10.
+	assertOK(t, serveCommand(t, server, 1, bson.D{
+		{Key: "insert", Value: "items"},
+		{Key: "documents", Value: bson.A{bson.D{{Key: "_id", Value: "from_10"}}}},
+		{Key: "lsid", Value: lsid},
+		{Key: "txnNumber", Value: int64(10)},
+		{Key: "startTransaction", Value: true},
+		{Key: "autocommit", Value: false},
+		{Key: "$db", Value: "testdb"},
+	}))
+
+	// Lower txnNumber=9 on the same session is rejected with TransactionTooOld (225).
+	tooOld := serveCommand(t, server, 2, bson.D{
+		{Key: "insert", Value: "items"},
+		{Key: "documents", Value: bson.A{bson.D{{Key: "_id", Value: "from_9"}}}},
+		{Key: "lsid", Value: lsid},
+		{Key: "txnNumber", Value: int64(9)},
+		{Key: "startTransaction", Value: true},
+		{Key: "autocommit", Value: false},
+		{Key: "$db", Value: "testdb"},
+	})
+	assertCommandErrorCode(t, tooOld, mongoTxnCodeTransactionTooOld, "TransactionTooOld")
+
+	// Higher txnNumber=11 on the same session implicitly aborts txnNumber=10.
+	assertOK(t, serveCommand(t, server, 3, bson.D{
+		{Key: "insert", Value: "items"},
+		{Key: "documents", Value: bson.A{bson.D{{Key: "_id", Value: "from_11"}}}},
+		{Key: "lsid", Value: lsid},
+		{Key: "txnNumber", Value: int64(11)},
+		{Key: "startTransaction", Value: true},
+		{Key: "autocommit", Value: false},
+		{Key: "$db", Value: "testdb"},
+	}))
+
+	// Committing implicitly-aborted txnNumber=10 fails with NoSuchTransaction.
+	commit10 := serveCommand(t, server, 4, bson.D{
+		{Key: "commitTransaction", Value: int32(1)},
+		{Key: "lsid", Value: lsid},
+		{Key: "txnNumber", Value: int64(10)},
+		{Key: "autocommit", Value: false},
+		{Key: "$db", Value: "admin"},
+	})
+	assertCommandErrorCode(t, commit10, mongoTxnCodeNoSuchTransaction, "NoSuchTransaction")
+
+	// Commit txnNumber=11 succeeds.
+	assertOK(t, serveCommand(t, server, 5, bson.D{
+		{Key: "commitTransaction", Value: int32(1)},
+		{Key: "lsid", Value: lsid},
+		{Key: "txnNumber", Value: int64(11)},
+		{Key: "autocommit", Value: false},
+		{Key: "$db", Value: "admin"},
+	}))
+
+	// Verify only from_11 exists.
+	findResp := serveCommand(t, server, 6, bson.D{
+		{Key: "find", Value: "items"},
+		{Key: "$db", Value: "testdb"},
+	})
+	assertOK(t, findResp)
+	vals, err := findResp.Lookup("cursor", "firstBatch").Array().Values()
+	if err != nil || len(vals) != 1 || vals[0].Document().Lookup("_id").StringValue() != "from_11" {
+		t.Fatalf("unexpected docs after implicit abort: err=%v vals=%v", err, vals)
+	}
+}
+
+func TestMongoTxn_ConcurrentAbortTransactionRetryWaitsForCleanup(t *testing.T) {
+	server := newMongoCompatibilityMatrixServer(t)
+	mgr := server.txnManagerForServer()
+	lsid := makeTestLSID(95)
+
+	assertOK(t, serveCommand(t, server, 1, bson.D{
+		{Key: "insert", Value: "items"},
+		{Key: "documents", Value: bson.A{bson.D{{Key: "_id", Value: "ab1"}}}},
+		{Key: "lsid", Value: lsid},
+		{Key: "txnNumber", Value: int64(1)},
+		{Key: "startTransaction", Value: true},
+		{Key: "autocommit", Value: false},
+		{Key: "$db", Value: "testdb"},
+	}))
+
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	mgr.onBeforeAbort = func(mongoTxnKey) {
+		close(entered)
+		<-release
+	}
+
+	var wg sync.WaitGroup
+	var resp1, resp2 wire.Document
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		resp1 = serveCommandWithOwner(t, server, 1, 2, bson.D{
+			{Key: "abortTransaction", Value: int32(1)},
+			{Key: "lsid", Value: lsid},
+			{Key: "txnNumber", Value: int64(1)},
+			{Key: "autocommit", Value: false},
+			{Key: "$db", Value: "admin"},
+		})
+	}()
+
+	<-entered
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		resp2 = serveCommandWithOwner(t, server, 2, 3, bson.D{
+			{Key: "abortTransaction", Value: int32(1)},
+			{Key: "lsid", Value: lsid},
+			{Key: "txnNumber", Value: int64(1)},
+			{Key: "autocommit", Value: false},
+			{Key: "$db", Value: "admin"},
+		})
+	}()
+
+	time.Sleep(15 * time.Millisecond)
+	close(release)
+	wg.Wait()
+
+	assertOK(t, resp1)
+	assertOK(t, resp2)
+}
+
+func TestMongoTxn_FindAndModifyExactIDRespectsMaxFindScanDocuments(t *testing.T) {
+	server := newMongoCompatibilityMatrixServer(t)
+	assertOK(t, serveCommand(t, server, 1, bson.D{
+		{Key: "insert", Value: "items"},
+		{Key: "documents", Value: bson.A{
+			bson.D{{Key: "_id", Value: "d1"}, {Key: "v", Value: int64(1)}},
+			bson.D{{Key: "_id", Value: "d2"}, {Key: "v", Value: int64(2)}},
+		}},
+		{Key: "$db", Value: "testdb"},
+	}))
+
+	server.MaxFindScanDocuments = 1
+	lsid := makeTestLSID(96)
+	famResp := serveCommand(t, server, 2, bson.D{
+		{Key: "findAndModify", Value: "items"},
+		{Key: "query", Value: bson.D{{Key: "_id", Value: "d2"}}},
+		{Key: "update", Value: bson.D{{Key: "$set", Value: bson.D{{Key: "v", Value: int64(22)}}}}},
+		{Key: "new", Value: true},
+		{Key: "lsid", Value: lsid},
+		{Key: "txnNumber", Value: int64(1)},
+		{Key: "startTransaction", Value: true},
+		{Key: "autocommit", Value: false},
+		{Key: "$db", Value: "testdb"},
+	})
+	assertOK(t, famResp)
+	if v, _ := famResp.Lookup("value", "v").AsInt64OK(); v != 22 {
+		t.Fatalf("findAndModify exact _id new v=%d, want 22", v)
+	}
+	assertOK(t, serveCommand(t, server, 3, bson.D{
+		{Key: "commitTransaction", Value: int32(1)},
+		{Key: "lsid", Value: lsid},
+		{Key: "txnNumber", Value: int64(1)},
+		{Key: "autocommit", Value: false},
+		{Key: "$db", Value: "admin"},
+	}))
+}
+
+func TestMongoTxn_FindAndModifyOversizedReplyDoesNotStageWrite(t *testing.T) {
+	server := newMongoCompatibilityMatrixServer(t)
+	bigPayload := strings.Repeat("a", 512)
+	assertOK(t, serveCommand(t, server, 1, bson.D{
+		{Key: "insert", Value: "items"},
+		{Key: "documents", Value: bson.A{
+			bson.D{{Key: "_id", Value: "big1"}, {Key: "pad", Value: bigPayload}},
+		}},
+		{Key: "$db", Value: "testdb"},
+	}))
+
+	// Limit maxMessageSizeBytes so the findAndModify reply containing bigPayload overflows.
+	server.MaxMessageLength = 256
+	lsid := makeTestLSID(97)
+	famResp := serveCommand(t, server, 2, bson.D{
+		{Key: "findAndModify", Value: "items"},
+		{Key: "query", Value: bson.D{{Key: "_id", Value: "big1"}}},
+		{Key: "remove", Value: true},
+		{Key: "lsid", Value: lsid},
+		{Key: "txnNumber", Value: int64(1)},
+		{Key: "startTransaction", Value: true},
+		{Key: "autocommit", Value: false},
+		{Key: "$db", Value: "testdb"},
+	})
+	assertCommandErrorCode(t, famResp, commandCodeBadValue, "BadValue")
+
+	// Restore limit; oversized findAndModify aborted the txn without staging the delete.
+	server.MaxMessageLength = 0
+	commitResp := serveCommand(t, server, 3, bson.D{
+		{Key: "commitTransaction", Value: int32(1)},
+		{Key: "lsid", Value: lsid},
+		{Key: "txnNumber", Value: int64(1)},
+		{Key: "autocommit", Value: false},
+		{Key: "$db", Value: "admin"},
+	})
+	assertCommandErrorCode(t, commitResp, mongoTxnCodeNoSuchTransaction, "NoSuchTransaction")
+
+	findResp := serveCommand(t, server, 4, bson.D{
+		{Key: "find", Value: "items"},
+		{Key: "filter", Value: bson.D{{Key: "_id", Value: "big1"}}},
+		{Key: "$db", Value: "testdb"},
+	})
+	assertOK(t, findResp)
+	vals, err := findResp.Lookup("cursor", "firstBatch").Array().Values()
+	if err != nil || len(vals) != 1 {
+		t.Fatalf("expected big1 to remain untouched after oversized findAndModify reply, got err=%v vals=%v", err, vals)
+	}
+}
+
+func TestMongoTxn_CommitTransactionRetryMajorityWriteConcern(t *testing.T) {
+	server := newMongoCompatibilityMatrixServer(t)
+	lsid := makeTestLSID(98)
+
+	assertOK(t, serveCommand(t, server, 1, bson.D{
+		{Key: "insert", Value: "items"},
+		{Key: "documents", Value: bson.A{bson.D{{Key: "_id", Value: "m1"}, {Key: "v", Value: int64(1)}}}},
+		{Key: "lsid", Value: lsid},
+		{Key: "txnNumber", Value: int64(1)},
+		{Key: "startTransaction", Value: true},
+		{Key: "autocommit", Value: false},
+		{Key: "$db", Value: "testdb"},
+	}))
+
+	// Initial commit with driver-shaped majority + wtimeout writeConcern.
+	assertOK(t, serveCommand(t, server, 2, bson.D{
+		{Key: "commitTransaction", Value: int32(1)},
+		{Key: "lsid", Value: lsid},
+		{Key: "txnNumber", Value: int64(1)},
+		{Key: "autocommit", Value: false},
+		{Key: "writeConcern", Value: bson.D{
+			{Key: "w", Value: "majority"},
+			{Key: "wtimeout", Value: int32(10000)},
+		}},
+		{Key: "$db", Value: "admin"},
+	}))
+
+	// Retry commitTransaction with driver-shaped {w: "majority", wtimeout: 10000}.
+	assertOK(t, serveCommand(t, server, 3, bson.D{
+		{Key: "commitTransaction", Value: int32(1)},
+		{Key: "lsid", Value: lsid},
+		{Key: "txnNumber", Value: int64(1)},
+		{Key: "autocommit", Value: false},
+		{Key: "writeConcern", Value: bson.D{
+			{Key: "w", Value: "majority"},
+			{Key: "wtimeout", Value: int32(10000)},
+		}},
+		{Key: "$db", Value: "admin"},
+	}))
 }

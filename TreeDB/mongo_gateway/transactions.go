@@ -18,6 +18,7 @@ import (
 const (
 	mongoTxnCodeInternalError        int32 = 1
 	mongoTxnCodeWriteConflict        int32 = 112
+	mongoTxnCodeTransactionTooOld    int32 = 225
 	mongoTxnCodeNoSuchTransaction    int32 = 251
 	mongoTxnCodeTransactionCommitted int32 = 256
 	mongoTxnCodeDuplicateKey         int32 = 11000
@@ -34,6 +35,18 @@ type mongoTxnKey struct {
 	sessionUUID [16]byte
 	txnNumber   int64
 	principal   AuthUser
+}
+
+type mongoSessionKey struct {
+	sessionUUID [16]byte
+	principal   AuthUser
+}
+
+func (k mongoTxnKey) sessionKey() mongoSessionKey {
+	return mongoSessionKey{
+		sessionUUID: k.sessionUUID,
+		principal:   k.principal,
+	}
 }
 
 type mongoTxnOutcomeKind uint8
@@ -68,6 +81,12 @@ type mongoActiveTxn struct {
 	commitKind  mongoTxnOutcomeKind
 	commitReply wire.Document
 	commitErr   error
+
+	// Guarded by mongoTxnManager.mu until abortDone is closed:
+	aborting   bool
+	abortDone  chan struct{}
+	abortReply wire.Document
+	abortErr   error
 }
 
 type mongoAbortedTxn struct {
@@ -78,21 +97,104 @@ type mongoAbortedTxn struct {
 type mongoTxnManager struct {
 	mu             sync.Mutex
 	active         map[mongoTxnKey]*mongoActiveTxn
+	sessionActive  map[mongoSessionKey]mongoTxnKey
 	completed      map[mongoTxnKey]mongoTxnOutcome
 	order          []mongoTxnOrderItem
 	nextSeq        uint64
 	idleTimeout    time.Duration
+	stopCh         chan struct{}
+	reaperWG       sync.WaitGroup
+	reaperStarted  bool
+	closed         bool
 	onTxnClosed    func(mongoTxnKey)
 	onBeforeCommit func(mongoTxnKey)                                                  // optional test hook invoked while commit is in flight
+	onBeforeAbort  func(mongoTxnKey)                                                  // optional test hook invoked while abort is in flight
 	onCommit       func(context.Context, mongoTxnKey, *collections.Transaction) error // optional test hook overriding tx.Commit
 }
 
 func newMongoTxnManager() *mongoTxnManager {
 	return &mongoTxnManager{
-		active:      make(map[mongoTxnKey]*mongoActiveTxn, 16),
-		completed:   make(map[mongoTxnKey]mongoTxnOutcome, 64),
-		idleTimeout: mongoTxnIdleTimeout,
+		active:        make(map[mongoTxnKey]*mongoActiveTxn, 16),
+		sessionActive: make(map[mongoSessionKey]mongoTxnKey, 16),
+		completed:     make(map[mongoTxnKey]mongoTxnOutcome, 64),
+		idleTimeout:   mongoTxnIdleTimeout,
 	}
+}
+
+func (m *mongoTxnManager) stopReaperLocked() {
+	if m.reaperStarted && m.stopCh != nil {
+		close(m.stopCh)
+		m.stopCh = nil
+		m.reaperStarted = false
+	}
+}
+
+func (m *mongoTxnManager) deleteActiveLocked(k mongoTxnKey) {
+	delete(m.active, k)
+	sessKey := k.sessionKey()
+	if cur, ok := m.sessionActive[sessKey]; ok && cur == k {
+		delete(m.sessionActive, sessKey)
+	}
+	if len(m.active) == 0 {
+		m.stopReaperLocked()
+	}
+}
+
+func (m *mongoTxnManager) startReaperLocked() {
+	if m.reaperStarted || m.closed {
+		return
+	}
+	stopCh := make(chan struct{})
+	m.stopCh = stopCh
+	m.reaperStarted = true
+	interval := m.idleTimeout / 2
+	if interval <= 0 {
+		interval = mongoTxnIdleTimeout / 2
+	}
+	if interval < 5*time.Millisecond {
+		interval = 5 * time.Millisecond
+	} else if interval > 5*time.Second {
+		interval = 5 * time.Second
+	}
+	m.reaperWG.Add(1)
+	go m.reaperLoop(interval, stopCh)
+}
+
+func (m *mongoTxnManager) reaperLoop(interval time.Duration, stopCh <-chan struct{}) {
+	defer m.reaperWG.Done()
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-stopCh:
+			return
+		case <-ticker.C:
+			m.Sweep(time.Now().UnixNano())
+		}
+	}
+}
+
+func (m *mongoTxnManager) Sweep(now int64) {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	expired := m.sweepLocked(now)
+	onClosed := m.onTxnClosed
+	m.mu.Unlock()
+	abortMongoTxnEntries(expired, onClosed)
+}
+
+func (m *mongoTxnManager) Close() {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	m.closed = true
+	m.stopReaperLocked()
+	m.mu.Unlock()
+	m.reaperWG.Wait()
+	m.AbortAll()
 }
 
 func (s *Server) txnManagerForServer() *mongoTxnManager {
@@ -128,11 +230,11 @@ func (m *mongoTxnManager) sweepLocked(now int64) []mongoAbortedTxn {
 	}
 	var toAbort []mongoAbortedTxn
 	for k, entry := range m.active {
-		if entry.committing {
+		if entry.committing || entry.aborting {
 			continue
 		}
 		if now-entry.lastActivity > idleNanos {
-			delete(m.active, k)
+			m.deleteActiveLocked(k)
 			toAbort = append(toAbort, mongoAbortedTxn{key: k, entry: entry})
 			m.recordCompletedLocked(k, mongoTxnOutcomeAborted, nil, now)
 		}
@@ -185,8 +287,8 @@ func (m *mongoTxnManager) DropSession(principal AuthUser, sessionUUID [16]byte) 
 	var toAbort []mongoAbortedTxn
 	m.mu.Lock()
 	for k, entry := range m.active {
-		if k.sessionUUID == sessionUUID && k.principal == principal && !entry.committing {
-			delete(m.active, k)
+		if k.sessionUUID == sessionUUID && k.principal == principal && !entry.committing && !entry.aborting {
+			m.deleteActiveLocked(k)
 			toAbort = append(toAbort, mongoAbortedTxn{key: k, entry: entry})
 		}
 	}
@@ -194,6 +296,17 @@ func (m *mongoTxnManager) DropSession(principal AuthUser, sessionUUID [16]byte) 
 		if k.sessionUUID == sessionUUID && k.principal == principal {
 			delete(m.completed, k)
 		}
+	}
+	if len(m.order) > 0 {
+		kept := m.order[:0]
+		for _, item := range m.order {
+			if item.key.sessionUUID == sessionUUID && item.key.principal == principal {
+				continue
+			}
+			kept = append(kept, item)
+		}
+		clear(m.order[len(kept):])
+		m.order = kept
 	}
 	onClosed := m.onTxnClosed
 	m.mu.Unlock()
@@ -207,10 +320,10 @@ func (m *mongoTxnManager) AbortAll() {
 	var toAbort []mongoAbortedTxn
 	m.mu.Lock()
 	for k, entry := range m.active {
-		if entry.committing {
+		if entry.committing || entry.aborting {
 			continue
 		}
-		delete(m.active, k)
+		m.deleteActiveLocked(k)
 		toAbort = append(toAbort, mongoAbortedTxn{key: k, entry: entry})
 	}
 	onClosed := m.onTxnClosed
@@ -357,138 +470,244 @@ func (s *Server) acquireTxnForCommand(ctx context.Context, hdr mongoTxnHeader) (
 		return nil, doc, err
 	}
 	mgr := s.txnManagerForServer()
-	now := time.Now().UnixNano()
+	sessKey := hdr.key.sessionKey()
 
-	mgr.mu.Lock()
-	expired := mgr.sweepLocked(now)
-
-	if hdr.startTransaction {
-		if _, exists := mgr.active[hdr.key]; exists {
-			mgr.mu.Unlock()
-			abortMongoTxnEntries(expired, mgr.onTxnClosed)
-			doc, err := commandError(commandCodeBadValue, "BadValue", "transaction already active for (lsid, txnNumber)")
-			return nil, doc, err
-		}
-		if out, done := mgr.completed[hdr.key]; done {
-			mgr.mu.Unlock()
-			abortMongoTxnEntries(expired, mgr.onTxnClosed)
-			switch out.kind {
-			case mongoTxnOutcomeCommitted:
-				doc, err := commandError(mongoTxnCodeTransactionCommitted, "TransactionCommitted", "transaction already committed for (lsid, txnNumber)")
-				return nil, doc, err
-			case mongoTxnOutcomeAmbiguous:
-				doc, err := mongoUnknownCommitResultError(mongoTxnCodeInternalError, "InternalError", "transaction commit outcome is ambiguous for (lsid, txnNumber)")
-				return nil, doc, err
-			}
-			doc, err := commandError(commandCodeBadValue, "BadValue", "transaction already aborted for (lsid, txnNumber)")
-			return nil, doc, err
-		}
-		if len(mgr.active) >= mongoTxnMaxActive {
-			mgr.mu.Unlock()
-			abortMongoTxnEntries(expired, mgr.onTxnClosed)
-			doc, err := mongoTransientTxnError(mongoTxnCodeWriteConflict, "WriteConflict", "too many concurrent active transactions")
-			return nil, doc, err
-		}
-		mgr.mu.Unlock()
-		abortMongoTxnEntries(expired, mgr.onTxnClosed)
-
-		tx, err := s.Collections.BeginTransaction()
-		if err != nil {
-			doc, docErr := commandError(mongoTxnCodeInternalError, "InternalError", err.Error())
-			return nil, doc, docErr
-		}
-
-		now = time.Now().UnixNano()
+	for {
+		now := time.Now().UnixNano()
 		mgr.mu.Lock()
-		expired2 := mgr.sweepLocked(now)
-		if _, exists := mgr.active[hdr.key]; exists {
-			mgr.mu.Unlock()
-			abortMongoTxnEntries(expired2, mgr.onTxnClosed)
-			_ = tx.Abort()
-			doc, err := commandError(commandCodeBadValue, "BadValue", "transaction already active for (lsid, txnNumber)")
-			return nil, doc, err
-		}
-		if out, done := mgr.completed[hdr.key]; done {
-			mgr.mu.Unlock()
-			abortMongoTxnEntries(expired2, mgr.onTxnClosed)
-			_ = tx.Abort()
-			switch out.kind {
-			case mongoTxnOutcomeCommitted:
-				doc, err := commandError(mongoTxnCodeTransactionCommitted, "TransactionCommitted", "transaction already committed for (lsid, txnNumber)")
-				return nil, doc, err
-			case mongoTxnOutcomeAmbiguous:
-				doc, err := mongoUnknownCommitResultError(mongoTxnCodeInternalError, "InternalError", "transaction commit outcome is ambiguous for (lsid, txnNumber)")
+		expired := mgr.sweepLocked(now)
+
+		if hdr.startTransaction {
+			if mgr.closed {
+				mgr.mu.Unlock()
+				abortMongoTxnEntries(expired, mgr.onTxnClosed)
+				doc, err := commandError(commandCodeShutdownInProgress, "ShutdownInProgress", "server is shutting down")
 				return nil, doc, err
 			}
-			doc, err := commandError(commandCodeBadValue, "BadValue", "transaction already aborted for (lsid, txnNumber)")
-			return nil, doc, err
-		}
-		if len(mgr.active) >= mongoTxnMaxActive {
+			if existing, exists := mgr.active[hdr.key]; exists {
+				if existing.aborting {
+					doneCh := existing.abortDone
+					mgr.mu.Unlock()
+					abortMongoTxnEntries(expired, mgr.onTxnClosed)
+					select {
+					case <-doneCh:
+					case <-ctx.Done():
+						doc, err := commandError(mongoTxnCodeInternalError, "InternalError", ctx.Err().Error())
+						return nil, doc, err
+					}
+					continue
+				}
+				mgr.mu.Unlock()
+				abortMongoTxnEntries(expired, mgr.onTxnClosed)
+				doc, err := commandError(commandCodeBadValue, "BadValue", "transaction already active for (lsid, txnNumber)")
+				return nil, doc, err
+			}
+			if out, done := mgr.completed[hdr.key]; done {
+				mgr.mu.Unlock()
+				abortMongoTxnEntries(expired, mgr.onTxnClosed)
+				switch out.kind {
+				case mongoTxnOutcomeCommitted:
+					doc, err := commandError(mongoTxnCodeTransactionCommitted, "TransactionCommitted", "transaction already committed for (lsid, txnNumber)")
+					return nil, doc, err
+				case mongoTxnOutcomeAmbiguous:
+					doc, err := mongoUnknownCommitResultError(mongoTxnCodeInternalError, "InternalError", "transaction commit outcome is ambiguous for (lsid, txnNumber)")
+					return nil, doc, err
+				}
+				doc, err := commandError(commandCodeBadValue, "BadValue", "transaction already aborted for (lsid, txnNumber)")
+				return nil, doc, err
+			}
+			if activeKey, hasSessionTxn := mgr.sessionActive[sessKey]; hasSessionTxn && activeKey != hdr.key {
+				if hdr.key.txnNumber < activeKey.txnNumber {
+					mgr.mu.Unlock()
+					abortMongoTxnEntries(expired, mgr.onTxnClosed)
+					doc, err := commandError(mongoTxnCodeTransactionTooOld, "TransactionTooOld", "transaction number is older than active transaction on session")
+					return nil, doc, err
+				}
+				if prevEntry := mgr.active[activeKey]; prevEntry != nil {
+					if prevEntry.committing || prevEntry.aborting {
+						var doneCh chan struct{}
+						if prevEntry.committing {
+							doneCh = prevEntry.commitDone
+						} else {
+							doneCh = prevEntry.abortDone
+						}
+						mgr.mu.Unlock()
+						abortMongoTxnEntries(expired, mgr.onTxnClosed)
+						select {
+						case <-doneCh:
+						case <-ctx.Done():
+							doc, err := commandError(mongoTxnCodeInternalError, "InternalError", ctx.Err().Error())
+							return nil, doc, err
+						}
+						continue
+					}
+					// MongoDB semantics: starting a higher txnNumber implicitly aborts the older open transaction on the session.
+					mgr.deleteActiveLocked(activeKey)
+					mgr.recordCompletedLocked(activeKey, mongoTxnOutcomeAborted, nil, now)
+					expired = append(expired, mongoAbortedTxn{key: activeKey, entry: prevEntry})
+				}
+			}
+			if len(mgr.active) >= mongoTxnMaxActive {
+				mgr.mu.Unlock()
+				abortMongoTxnEntries(expired, mgr.onTxnClosed)
+				doc, err := mongoTransientTxnError(mongoTxnCodeWriteConflict, "WriteConflict", "too many concurrent active transactions")
+				return nil, doc, err
+			}
+			mgr.mu.Unlock()
+			abortMongoTxnEntries(expired, mgr.onTxnClosed)
+
+			tx, err := s.Collections.BeginTransaction()
+			if err != nil {
+				doc, docErr := commandError(mongoTxnCodeInternalError, "InternalError", err.Error())
+				return nil, doc, docErr
+			}
+
+			now = time.Now().UnixNano()
+			mgr.mu.Lock()
+			expired2 := mgr.sweepLocked(now)
+			if mgr.closed {
+				mgr.mu.Unlock()
+				abortMongoTxnEntries(expired2, mgr.onTxnClosed)
+				_ = tx.Abort()
+				doc, err := commandError(commandCodeShutdownInProgress, "ShutdownInProgress", "server is shutting down")
+				return nil, doc, err
+			}
+			if _, exists := mgr.active[hdr.key]; exists {
+				mgr.mu.Unlock()
+				abortMongoTxnEntries(expired2, mgr.onTxnClosed)
+				_ = tx.Abort()
+				doc, err := commandError(commandCodeBadValue, "BadValue", "transaction already active for (lsid, txnNumber)")
+				return nil, doc, err
+			}
+			if out, done := mgr.completed[hdr.key]; done {
+				mgr.mu.Unlock()
+				abortMongoTxnEntries(expired2, mgr.onTxnClosed)
+				_ = tx.Abort()
+				switch out.kind {
+				case mongoTxnOutcomeCommitted:
+					doc, err := commandError(mongoTxnCodeTransactionCommitted, "TransactionCommitted", "transaction already committed for (lsid, txnNumber)")
+					return nil, doc, err
+				case mongoTxnOutcomeAmbiguous:
+					doc, err := mongoUnknownCommitResultError(mongoTxnCodeInternalError, "InternalError", "transaction commit outcome is ambiguous for (lsid, txnNumber)")
+					return nil, doc, err
+				}
+				doc, err := commandError(commandCodeBadValue, "BadValue", "transaction already aborted for (lsid, txnNumber)")
+				return nil, doc, err
+			}
+			if activeKey, hasSessionTxn := mgr.sessionActive[sessKey]; hasSessionTxn && activeKey != hdr.key {
+				if hdr.key.txnNumber < activeKey.txnNumber {
+					mgr.mu.Unlock()
+					abortMongoTxnEntries(expired2, mgr.onTxnClosed)
+					_ = tx.Abort()
+					doc, err := commandError(mongoTxnCodeTransactionTooOld, "TransactionTooOld", "transaction number is older than active transaction on session")
+					return nil, doc, err
+				}
+				if prevEntry := mgr.active[activeKey]; prevEntry != nil {
+					if prevEntry.committing || prevEntry.aborting {
+						var doneCh chan struct{}
+						if prevEntry.committing {
+							doneCh = prevEntry.commitDone
+						} else {
+							doneCh = prevEntry.abortDone
+						}
+						mgr.mu.Unlock()
+						abortMongoTxnEntries(expired2, mgr.onTxnClosed)
+						_ = tx.Abort()
+						select {
+						case <-doneCh:
+						case <-ctx.Done():
+							doc, err := commandError(mongoTxnCodeInternalError, "InternalError", ctx.Err().Error())
+							return nil, doc, err
+						}
+						continue
+					}
+					mgr.deleteActiveLocked(activeKey)
+					mgr.recordCompletedLocked(activeKey, mongoTxnOutcomeAborted, nil, now)
+					expired2 = append(expired2, mongoAbortedTxn{key: activeKey, entry: prevEntry})
+				}
+			}
+			if len(mgr.active) >= mongoTxnMaxActive {
+				mgr.mu.Unlock()
+				abortMongoTxnEntries(expired2, mgr.onTxnClosed)
+				_ = tx.Abort()
+				doc, err := mongoTransientTxnError(mongoTxnCodeWriteConflict, "WriteConflict", "too many concurrent active transactions")
+				return nil, doc, err
+			}
+			entry := &mongoActiveTxn{
+				tx:           tx,
+				lastActivity: now,
+			}
+			mgr.active[hdr.key] = entry
+			mgr.sessionActive[sessKey] = hdr.key
+			mgr.startReaperLocked()
 			mgr.mu.Unlock()
 			abortMongoTxnEntries(expired2, mgr.onTxnClosed)
-			_ = tx.Abort()
-			doc, err := mongoTransientTxnError(mongoTxnCodeWriteConflict, "WriteConflict", "too many concurrent active transactions")
+			return entry, nil, nil
+		}
+
+		entry, ok := mgr.active[hdr.key]
+		if !ok {
+			out, done := mgr.completed[hdr.key]
+			mgr.mu.Unlock()
+			abortMongoTxnEntries(expired, mgr.onTxnClosed)
+			if done {
+				switch out.kind {
+				case mongoTxnOutcomeCommitted:
+					doc, err := commandError(mongoTxnCodeTransactionCommitted, "TransactionCommitted", "transaction already committed")
+					return nil, doc, err
+				case mongoTxnOutcomeAmbiguous:
+					if len(out.reply) > 0 {
+						return nil, append(wire.Document(nil), out.reply...), nil
+					}
+					doc, err := mongoUnknownCommitResultError(mongoTxnCodeInternalError, "InternalError", "transaction commit outcome is ambiguous")
+					return nil, doc, err
+				}
+			}
+			doc, err := mongoTransientTxnError(mongoTxnCodeNoSuchTransaction, "NoSuchTransaction", "no active transaction for (lsid, txnNumber)")
 			return nil, doc, err
 		}
-		entry := &mongoActiveTxn{
-			tx:           tx,
-			lastActivity: now,
-		}
-		mgr.active[hdr.key] = entry
-		mgr.mu.Unlock()
-		abortMongoTxnEntries(expired2, mgr.onTxnClosed)
-		return entry, nil, nil
-	}
-
-	entry, ok := mgr.active[hdr.key]
-	if !ok {
-		out, done := mgr.completed[hdr.key]
-		mgr.mu.Unlock()
-		abortMongoTxnEntries(expired, mgr.onTxnClosed)
-		if done {
-			switch out.kind {
+		if entry.committing {
+			doneCh := entry.commitDone
+			mgr.mu.Unlock()
+			abortMongoTxnEntries(expired, mgr.onTxnClosed)
+			select {
+			case <-doneCh:
+			case <-ctx.Done():
+				doc, err := commandError(mongoTxnCodeInternalError, "InternalError", ctx.Err().Error())
+				return nil, doc, err
+			}
+			switch entry.commitKind {
 			case mongoTxnOutcomeCommitted:
 				doc, err := commandError(mongoTxnCodeTransactionCommitted, "TransactionCommitted", "transaction already committed")
 				return nil, doc, err
 			case mongoTxnOutcomeAmbiguous:
-				if len(out.reply) > 0 {
-					return nil, append(wire.Document(nil), out.reply...), nil
+				if len(entry.commitReply) > 0 {
+					return nil, append(wire.Document(nil), entry.commitReply...), nil
 				}
 				doc, err := mongoUnknownCommitResultError(mongoTxnCodeInternalError, "InternalError", "transaction commit outcome is ambiguous")
 				return nil, doc, err
 			}
+			doc, err := mongoTransientTxnError(mongoTxnCodeNoSuchTransaction, "NoSuchTransaction", "no active transaction for (lsid, txnNumber)")
+			return nil, doc, err
 		}
-		doc, err := mongoTransientTxnError(mongoTxnCodeNoSuchTransaction, "NoSuchTransaction", "no active transaction for (lsid, txnNumber)")
-		return nil, doc, err
-	}
-	if entry.committing {
-		doneCh := entry.commitDone
+		if entry.aborting {
+			doneCh := entry.abortDone
+			mgr.mu.Unlock()
+			abortMongoTxnEntries(expired, mgr.onTxnClosed)
+			select {
+			case <-doneCh:
+			case <-ctx.Done():
+				doc, err := commandError(mongoTxnCodeInternalError, "InternalError", ctx.Err().Error())
+				return nil, doc, err
+			}
+			doc, err := mongoTransientTxnError(mongoTxnCodeNoSuchTransaction, "NoSuchTransaction", "no active transaction for (lsid, txnNumber)")
+			return nil, doc, err
+		}
+		entry.lastActivity = now
 		mgr.mu.Unlock()
 		abortMongoTxnEntries(expired, mgr.onTxnClosed)
-		select {
-		case <-doneCh:
-		case <-ctx.Done():
-			doc, err := commandError(mongoTxnCodeInternalError, "InternalError", ctx.Err().Error())
-			return nil, doc, err
-		}
-		switch entry.commitKind {
-		case mongoTxnOutcomeCommitted:
-			doc, err := commandError(mongoTxnCodeTransactionCommitted, "TransactionCommitted", "transaction already committed")
-			return nil, doc, err
-		case mongoTxnOutcomeAmbiguous:
-			if len(entry.commitReply) > 0 {
-				return nil, append(wire.Document(nil), entry.commitReply...), nil
-			}
-			doc, err := mongoUnknownCommitResultError(mongoTxnCodeInternalError, "InternalError", "transaction commit outcome is ambiguous")
-			return nil, doc, err
-		}
-		doc, err := mongoTransientTxnError(mongoTxnCodeNoSuchTransaction, "NoSuchTransaction", "no active transaction for (lsid, txnNumber)")
-		return nil, doc, err
+		return entry, nil, nil
 	}
-	entry.lastActivity = now
-	mgr.mu.Unlock()
-	abortMongoTxnEntries(expired, mgr.onTxnClosed)
-	return entry, nil, nil
 }
 
 func (s *Server) commitTransactionResponse(ctx context.Context, command wire.Document, cursorOwner int64) (wire.Document, error) {
@@ -554,6 +773,17 @@ func (s *Server) commitTransactionResponse(ctx context.Context, command wire.Doc
 		}
 		return mongoTransientTxnError(mongoTxnCodeNoSuchTransaction, "NoSuchTransaction", "no active transaction to commit")
 	}
+	if entry.aborting {
+		doneCh := entry.abortDone
+		mgr.mu.Unlock()
+		abortMongoTxnEntries(expired, mgr.onTxnClosed)
+		select {
+		case <-doneCh:
+		case <-ctx.Done():
+			return commandError(mongoTxnCodeInternalError, "InternalError", ctx.Err().Error())
+		}
+		return mongoTransientTxnError(mongoTxnCodeNoSuchTransaction, "NoSuchTransaction", "no active transaction to commit")
+	}
 	entry.committing = true
 	entry.commitDone = make(chan struct{})
 	beforeCommit := mgr.onBeforeCommit
@@ -576,7 +806,7 @@ func (s *Server) commitTransactionResponse(ctx context.Context, command wire.Doc
 		}
 		entry.commitErr = replyErr
 		mgr.recordCompletedLocked(hdr.key, outcomeKind, storedReply, time.Now().UnixNano())
-		delete(mgr.active, hdr.key)
+		mgr.deleteActiveLocked(hdr.key)
 		close(entry.commitDone)
 		mgr.mu.Unlock()
 	}()
@@ -704,10 +934,48 @@ func (s *Server) abortTransactionResponse(ctx context.Context, command wire.Docu
 			return marshalDocument(bson.D{{Key: "ok", Value: 1.0}})
 		}
 	}
-	delete(mgr.active, hdr.key)
+	if entry.aborting {
+		doneCh := entry.abortDone
+		mgr.mu.Unlock()
+		abortMongoTxnEntries(expired, mgr.onTxnClosed)
+		select {
+		case <-doneCh:
+		case <-ctx.Done():
+			return commandError(mongoTxnCodeInternalError, "InternalError", ctx.Err().Error())
+		}
+		if entry.abortErr != nil {
+			return nil, entry.abortErr
+		}
+		if len(entry.abortReply) > 0 {
+			return append(wire.Document(nil), entry.abortReply...), nil
+		}
+		return marshalDocument(bson.D{{Key: "ok", Value: 1.0}})
+	}
+	entry.aborting = true
+	entry.abortDone = make(chan struct{})
+	beforeAbort := mgr.onBeforeAbort
 	mgr.mu.Unlock()
 	abortMongoTxnEntries(expired, mgr.onTxnClosed)
 
+	var (
+		reply    wire.Document
+		replyErr error
+	)
+	defer func() {
+		mgr.mu.Lock()
+		if len(reply) > 0 {
+			entry.abortReply = append(wire.Document(nil), reply...)
+		}
+		entry.abortErr = replyErr
+		mgr.recordCompletedLocked(hdr.key, mongoTxnOutcomeAborted, reply, time.Now().UnixNano())
+		mgr.deleteActiveLocked(hdr.key)
+		close(entry.abortDone)
+		mgr.mu.Unlock()
+	}()
+
+	if beforeAbort != nil {
+		beforeAbort(hdr.key)
+	}
 	entry.mu.Lock()
 	if !entry.closed && entry.tx != nil {
 		_ = entry.tx.Abort()
@@ -716,13 +984,10 @@ func (s *Server) abortTransactionResponse(ctx context.Context, command wire.Docu
 	entry.mu.Unlock()
 	s.closeTransactionCursors(hdr.key)
 
-	reply, err := marshalDocument(bson.D{{Key: "ok", Value: 1.0}})
-	if err != nil {
-		return nil, err
+	reply, replyErr = marshalDocument(bson.D{{Key: "ok", Value: 1.0}})
+	if replyErr != nil {
+		return nil, replyErr
 	}
-	mgr.mu.Lock()
-	mgr.recordCompletedLocked(hdr.key, mongoTxnOutcomeAborted, reply, time.Now().UnixNano())
-	mgr.mu.Unlock()
 	return reply, nil
 }
 
@@ -767,8 +1032,8 @@ func (s *Server) dispatchTransactionalCommand(ctx context.Context, name string, 
 		}
 		mgr := s.txnManagerForServer()
 		mgr.mu.Lock()
-		if mgr.active[hdr.key] == entry && !entry.committing {
-			delete(mgr.active, hdr.key)
+		if mgr.active[hdr.key] == entry && !entry.committing && !entry.aborting {
+			mgr.deleteActiveLocked(hdr.key)
 			mgr.recordCompletedLocked(hdr.key, mongoTxnOutcomeAborted, nil, time.Now().UnixNano())
 		}
 		mgr.mu.Unlock()
@@ -1475,7 +1740,19 @@ func (s *Server) txnFindAndModifyResponse(tx *collections.Transaction, command w
 		return commandError(commandCodeBadValue, "BadValue", err.Error())
 	}
 
-	rows, format, col, err := s.txnScanCollectionDocs(tx, colName)
+	var (
+		rows []struct {
+			id  []byte
+			doc wire.Document
+		}
+		format collections.DocumentFormat
+		col    *collections.Collection
+	)
+	if exactID, ok := planExactIDKey(plan); ok {
+		rows, format, col, err = s.txnGetCollectionDoc(tx, colName, exactID)
+	} else {
+		rows, format, col, err = s.txnScanCollectionDocs(tx, colName)
+	}
 	if err != nil {
 		return commandError(mongoTxnCodeInternalError, "InternalError", err.Error())
 	}
@@ -1508,9 +1785,6 @@ func (s *Server) txnFindAndModifyResponse(tx *collections.Transaction, command w
 			})
 		}
 		target := matched[0]
-		if _, err := tx.Delete(colName, target.id); err != nil {
-			return commandError(mongoTxnCodeInternalError, "InternalError", err.Error())
-		}
 		valDoc := target.doc
 		if projection.mode != projectionNone {
 			valDoc, err = projectDocumentWithProjection(valDoc, projection)
@@ -1518,11 +1792,21 @@ func (s *Server) txnFindAndModifyResponse(tx *collections.Transaction, command w
 				return commandError(commandCodeBadValue, "BadValue", err.Error())
 			}
 		}
-		return marshalDocument(bson.D{
+		reply, err := marshalDocument(bson.D{
 			{Key: "lastErrorObject", Value: bson.D{{Key: "n", Value: int32(1)}}},
 			{Key: "value", Value: bson.Raw(valDoc)},
 			{Key: "ok", Value: 1.0},
 		})
+		if err != nil {
+			return nil, err
+		}
+		if s.txnReplyExceedsMaxMessageLength(reply) {
+			return commandError(commandCodeBadValue, "BadValue", "Mongo gateway command response exceeds maxMessageSizeBytes")
+		}
+		if _, err := tx.Delete(colName, target.id); err != nil {
+			return commandError(mongoTxnCodeInternalError, "InternalError", err.Error())
+		}
+		return reply, nil
 	}
 
 	if len(query) == 0 {
@@ -1564,9 +1848,6 @@ func (s *Server) txnFindAndModifyResponse(tx *collections.Transaction, command w
 		if err != nil {
 			return commandError(commandCodeBadValue, "BadValue", err.Error())
 		}
-		if _, err := tx.Insert(colName, id, payload); err != nil {
-			return txnWriteCommandError(err)
-		}
 		var val any = nil
 		if newImage {
 			valDoc := upsertDoc
@@ -1578,7 +1859,7 @@ func (s *Server) txnFindAndModifyResponse(tx *collections.Transaction, command w
 			}
 			val = bson.Raw(valDoc)
 		}
-		return marshalDocument(bson.D{
+		reply, err := marshalDocument(bson.D{
 			{Key: "lastErrorObject", Value: bson.D{
 				{Key: "n", Value: int32(1)},
 				{Key: "updatedExisting", Value: false},
@@ -1587,6 +1868,16 @@ func (s *Server) txnFindAndModifyResponse(tx *collections.Transaction, command w
 			{Key: "value", Value: val},
 			{Key: "ok", Value: 1.0},
 		})
+		if err != nil {
+			return nil, err
+		}
+		if s.txnReplyExceedsMaxMessageLength(reply) {
+			return commandError(commandCodeBadValue, "BadValue", "Mongo gateway command response exceeds maxMessageSizeBytes")
+		}
+		if _, err := tx.Insert(colName, id, payload); err != nil {
+			return txnWriteCommandError(err)
+		}
+		return reply, nil
 	}
 
 	target := matched[0]
@@ -1606,11 +1897,6 @@ func (s *Server) txnFindAndModifyResponse(tx *collections.Transaction, command w
 	if err != nil {
 		return commandError(commandCodeBadValue, "BadValue", err.Error())
 	}
-	if changed {
-		if _, err := tx.Replace(colName, target.id, replacement); err != nil {
-			return txnWriteCommandError(err)
-		}
-	}
 	valDoc := target.doc
 	if newImage {
 		afterBytes := stored
@@ -1628,11 +1914,28 @@ func (s *Server) txnFindAndModifyResponse(tx *collections.Transaction, command w
 			return commandError(commandCodeBadValue, "BadValue", err.Error())
 		}
 	}
-	return marshalDocument(bson.D{
+	reply, err := marshalDocument(bson.D{
 		{Key: "lastErrorObject", Value: bson.D{{Key: "n", Value: int32(1)}, {Key: "updatedExisting", Value: true}}},
 		{Key: "value", Value: bson.Raw(valDoc)},
 		{Key: "ok", Value: 1.0},
 	})
+	if err != nil {
+		return nil, err
+	}
+	if s.txnReplyExceedsMaxMessageLength(reply) {
+		return commandError(commandCodeBadValue, "BadValue", "Mongo gateway command response exceeds maxMessageSizeBytes")
+	}
+	if changed {
+		if _, err := tx.Replace(colName, target.id, replacement); err != nil {
+			return txnWriteCommandError(err)
+		}
+	}
+	return reply, nil
+}
+
+func (s *Server) txnReplyExceedsMaxMessageLength(reply wire.Document) bool {
+	const opMsgEnvelopeOverhead = 16 + 4 + 1 // MsgHeader (16) + flagBits (4) + section kind 0 (1)
+	return opMsgEnvelopeOverhead+len(reply) > int(s.maxMessageLength())
 }
 
 func (s *Server) txnAggregateResponse(tx *collections.Transaction, txnKey mongoTxnKey, command wire.Document, cursorOwner int64) (wire.Document, error) {
