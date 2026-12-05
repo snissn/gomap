@@ -1059,7 +1059,7 @@ func (group *publicCommandWALGroupCommit) syncAndCompleteGroup(tdb *DB, batch *p
 			tdb.recordPublicCommandWALPendingLSN(batch.barrier.LSN)
 		}
 	}
-	retryableForceOnlyErr := batch.err != nil && batch.target == nil && batch.barrier.LSN == 0 && batch.commits == 0
+	retryableForceOnlyErr := batch.err != nil && (batch.target == nil || batch.target.PreAssignmentDependencyError()) && batch.barrier.LSN == 0 && batch.commits == 0
 	if batch.err != nil {
 		group.errors.Add(1)
 		if !retryableForceOnlyErr {

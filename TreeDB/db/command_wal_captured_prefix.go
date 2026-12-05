@@ -23,10 +23,17 @@ type CommandWALCapturedPrefix struct {
 	poolCaptures               []*commitlog.CapturedSync
 	poolFrontier               uint64
 	poolNeedsDurableBarrier    bool
+	preAssignmentDepErr        bool
 	result                     CommandWALBarrierResult
 	deferRotationNamespaceSync bool
 	once                       sync.Once
 	err                        error
+}
+
+// PreAssignmentDependencyError reports whether Sync failed while draining
+// non-WAL dependencies before any deferred barrier LSN was assigned.
+func (target *CommandWALCapturedPrefix) PreAssignmentDependencyError() bool {
+	return target != nil && target.preAssignmentDepErr
 }
 
 // CaptureCommandWALPrefix drains publishers, appends the existing durable V2
@@ -242,6 +249,7 @@ func (target *CommandWALCapturedPrefix) Sync() (CommandWALBarrierResult, error) 
 		}()
 		started := time.Now()
 		var err error
+		preBarrierDepErr := false
 		if target.journalPool != nil {
 			closedErr := target.journalPool.SyncRecoveredClosedSegments()
 			var activeCaptures []*commitlog.CapturedSync
@@ -283,19 +291,54 @@ func (target *CommandWALCapturedPrefix) Sync() (CommandWALBarrierResult, error) 
 			if err == nil {
 				target.journalPool.MarkCapturedPrefixSynced(target.poolCaptures, target.poolFrontier)
 				if target.poolNeedsDurableBarrier && target.poolFrontier != 0 {
-					barrierLSN, barrierErr := target.journalPool.SealContiguousDurableBarrierWithHook(
-						target.poolFrontier,
-						func(preBarrierTarget uint64) error {
-							return db.syncCommandWALDependenciesThrough(preBarrierTarget, nil)
-						},
+					var (
+						barrierLSN uint64
+						barrierCap *commitlog.CapturedSync
+						barrierErr error
+						depErr     error
 					)
+					// Hold db.commandWALRawPublishMu only across the short
+					// in-memory barrier append + CaptureSync pin so the
+					// deferred barrier cannot split a concurrent writer's
+					// contiguous LSN group, and release it immediately before
+					// running lane 0's fdatasync.
+					func() {
+						db.commandWALRawPublishMu.Lock()
+						defer db.commandWALRawPublishMu.Unlock()
+						barrierLSN, barrierCap, barrierErr = target.journalPool.CaptureContiguousDurableBarrier(
+							capturedLSN,
+							func(depTarget uint64) error {
+								depErr = db.syncCommandWALDependenciesThrough(depTarget, nil)
+								return depErr
+							},
+						)
+						if barrierErr == nil && barrierLSN == 0 && barrierCap == nil {
+							if depErr = db.syncCommandWALDependenciesThrough(capturedLSN, nil); depErr != nil {
+								barrierErr = depErr
+							}
+						}
+					}()
+					if barrierCap != nil {
+						syncErr := func() error {
+							defer barrierCap.Release()
+							return barrierCap.Sync()
+						}()
+						barrierErr = target.journalPool.CompleteContiguousDurableBarrier(barrierLSN, syncErr)
+					}
+					if barrierLSN != 0 {
+						target.result.LSN = barrierLSN
+					}
 					if barrierErr != nil {
+						if barrierLSN == 0 && depErr != nil && errors.Is(barrierErr, depErr) && db.commandWALPoisonedError() == nil {
+							preBarrierDepErr = true
+						}
 						err = barrierErr
 					} else if barrierLSN != 0 {
-						target.result.LSN = barrierLSN
-						commandWALStoreMax(&db.commandWALDurableMarkerLSN, barrierLSN)
-						if barrierLSN > capturedLSN {
+						if barrierLSN == capturedLSN+1 {
+							commandWALStoreMax(&db.commandWALDurableMarkerLSN, barrierLSN)
 							capturedLSN = barrierLSN
+						} else {
+							commandWALStoreMax(&db.commandWALDurableMarkerLSN, capturedLSN)
 						}
 					}
 				}
@@ -333,8 +376,13 @@ func (target *CommandWALCapturedPrefix) Sync() (CommandWALBarrierResult, error) 
 		db.commandWALRawPublishMu.Lock()
 		rawPublishHeld = true
 		if err != nil {
-			db.commandWALFlushPoisoned.Store(true)
-			target.err = errors.Join(err, ErrRecoveryRequired)
+			if preBarrierDepErr {
+				target.preAssignmentDepErr = true
+				target.err = err
+			} else {
+				db.commandWALFlushPoisoned.Store(true)
+				target.err = errors.Join(err, ErrRecoveryRequired)
+			}
 		} else if poison := db.commandWALPoisonedError(); poison != nil {
 			target.err = poison
 		} else {
