@@ -12,11 +12,8 @@ BATCHSIZE="${BATCHSIZE:-5000}"
 PATH_LABEL="${PATH_LABEL:-native-fastpath}"
 RUN_ROUTED="${RUN_ROUTED:-true}"
 RUN_DIRECT="${RUN_DIRECT:-true}"
-RUN_EXPERIMENT="${RUN_EXPERIMENT:-true}"
 DIRECT_BENCHTIME="${DIRECT_BENCHTIME:-20x}"
 DIRECT_COUNT="${DIRECT_COUNT:-1}"
-EXPERIMENT_BENCHTIME="${EXPERIMENT_BENCHTIME:-20x}"
-EXPERIMENT_COUNT="${EXPERIMENT_COUNT:-1}"
 
 mkdir -p "$RUN_DIR"
 
@@ -49,7 +46,6 @@ write_index() {
 - batchsize: \`$BATCHSIZE\`
 - execution path label: \`$PATH_LABEL\`
 - direct package benchmarks: \`$RUN_DIRECT\`
-- experiment kernel benchmarks: \`$RUN_EXPERIMENT\`
 
 This bundle separates fixed setup/reporting cost from steady-state scan/reduce
 throughput for the production column-store path. Routed production runs use
@@ -60,14 +56,8 @@ Companion artifacts:
 
 - \`production_package_bench.txt\` captures direct TCPA asset scan, collection
   scanner, and physical query adapter package benchmarks.
-- \`experiment_colgranule_baseline.txt\` captures the older
-  \`experiments/colgranule\` encoded/block reducer and metadata baselines.
 - \`summary.tsv\` contains one row per routed production query.
 - \`summary.md\` is the review-facing rollup.
-- \`experiments/colgranule/JSONBENCH_COMPARISON_REPORT.md\` remains the local
-  ClickHouse-equivalent context for JSONBench-shaped query and storage
-  comparisons; copy exact ClickHouse numbers into PR descriptions only when the
-  relevant query family is discussed.
 
 The slope bundle is attribution evidence, not an automatic optimization gate.
 Use it to classify planner/setup overhead, typed asset-manager/read overhead,
@@ -149,8 +139,7 @@ with summary_md.open("w", encoding="utf-8") as f:
     f.write("# TreeDB Column Store Slope Summary\n\n")
     f.write(f"- routed query rows: `{len(rows)}`\n")
     f.write(f"- summary TSV: `{summary_tsv}`\n")
-    f.write(f"- direct package benchmark: `{root / 'production_package_bench.txt'}`\n")
-    f.write(f"- experiment baseline: `{root / 'experiment_colgranule_baseline.txt'}`\n\n")
+    f.write(f"- direct package benchmark: `{root / 'production_package_bench.txt'}`\n\n")
     f.write("| keys | path | query | rows/s | ns/row | MiB/s | bytes | mat | meta | sched/skip | workers | cache hit/miss | parity |\n")
     f.write("|---:|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|\n")
     for r in rows:
@@ -187,17 +176,6 @@ if is_true "$RUN_DIRECT"; then
 		-benchtime="$DIRECT_BENCHTIME" \
 		-count="$DIRECT_COUNT" \
 		2>&1 | tee "$RUN_DIR/production_package_bench.txt"
-fi
-
-if is_true "$RUN_EXPERIMENT"; then
-	echo "running experiment colgranule kernel baselines"
-	GOWORK=off go test ./experiments/colgranule \
-		-run '^$' \
-		-bench 'BenchmarkJSONBenchEncodedPartQueries|BenchmarkJSONBenchQ4SortOrderFairness|BenchmarkJSONBenchAggregateMetadataQueries' \
-		-benchmem \
-		-benchtime="$EXPERIMENT_BENCHTIME" \
-		-count="$EXPERIMENT_COUNT" \
-		2>&1 | tee "$RUN_DIR/experiment_colgranule_baseline.txt"
 fi
 
 echo "column store slope bundle: $RUN_DIR"
