@@ -312,6 +312,7 @@ Datum treedb_ipc_validator(PG_FUNCTION_ARGS) {
        has_indexes = false, has_columns = false, has_sort_key = false,
        has_vector_col = false, has_vector_dim = false, has_metric = false,
        has_vector_quant = false, has_vector_rerank = false,
+       has_vector_m = false, has_vector_ef_c = false,
        has_doc_format = false;
   const char *doc_format_val = NULL;
   TreeEngineKind engine = TREE_ENGINE_KV;
@@ -437,6 +438,30 @@ Datum treedb_ipc_validator(PG_FUNCTION_ARGS) {
                 (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
                  errmsg("vector_rerank_candidates must be an integer between 0 and 65536")));
       has_vector_rerank = true;
+    } else if (strcmp(name, "vector_m") == 0) {
+      char *endp = NULL;
+      long vm;
+      if (has_vector_m)
+        ereport(ERROR, (errcode(ERRCODE_FDW_INVALID_OPTION_NAME),
+                        errmsg("duplicate TreeDB IPC option: %s", name)));
+      vm = strtol(val, &endp, 10);
+      if (!endp || *endp != '\0' || vm < 4 || vm > 128)
+        ereport(ERROR,
+                (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+                 errmsg("vector_m must be an integer between 4 and 128")));
+      has_vector_m = true;
+    } else if (strcmp(name, "vector_ef_construction") == 0) {
+      char *endp = NULL;
+      long vef;
+      if (has_vector_ef_c)
+        ereport(ERROR, (errcode(ERRCODE_FDW_INVALID_OPTION_NAME),
+                        errmsg("duplicate TreeDB IPC option: %s", name)));
+      vef = strtol(val, &endp, 10);
+      if (!endp || *endp != '\0' || vef < 8 || vef > 2048)
+        ereport(ERROR,
+                (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+                 errmsg("vector_ef_construction must be an integer between 8 and 2048")));
+      has_vector_ef_c = true;
     } else if (strcmp(name, "document_format") == 0) {
       if (has_doc_format)
         ereport(ERROR, (errcode(ERRCODE_FDW_INVALID_OPTION_NAME),
