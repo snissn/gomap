@@ -59,6 +59,9 @@ func (c *Collection) PrepareQueryReadyColumnPhysicalQuery(files QueryReadyColumn
 	if c == nil {
 		return nil, errCollectionNil
 	}
+	if c.RLSEnabled() {
+		return nil, ErrRLSMissingPrincipal
+	}
 	identity, ok := c.ColumnStoreCacheIdentity()
 	if !ok {
 		return nil, errors.New("collections: query-ready execution has no column-store identity")

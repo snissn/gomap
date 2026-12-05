@@ -1237,3 +1237,281 @@ func TestRLS_TemplateV1CRUD(t *testing.T) {
 		t.Fatalf("GetContext(A, deleted a1) err=%v, want ErrNotFound", err)
 	}
 }
+
+func TestRLS_ColumnPhysicalQueryFailClosed(t *testing.T) {
+	opts := treedb.OptionsFor(treedb.ProfileDurable, t.TempDir())
+	opts.BackgroundCheckpointInterval = -1
+	opts.BackgroundCheckpointIdleDuration = -1
+	d, cleanupDB, err := treedb.OpenBackendWithCachedLeafLog(opts)
+	if err != nil {
+		t.Fatalf("open durable backend: %v", err)
+	}
+	mgr := NewCollectionManager(d)
+	t.Cleanup(func() {
+		_ = mgr.Close()
+		_ = cleanupDB()
+	})
+	var meta CollectionMeta
+	if err := json.Unmarshal([]byte(`{
+		"name": "rls_phys_fc",
+		"options": {
+			"column_sidecars": {
+				"columns": [
+					{"name": "tenant_id", "path": "tenant_id", "value_type": "string", "owner": "typed_column_part"},
+					{"name": "category", "path": "category", "value_type": "string", "owner": "typed_column_part"},
+					{"name": "amount", "path": "amount", "value_type": "int64", "owner": "typed_column_part"}
+				]
+			}
+		}
+	}`), &meta); err != nil {
+		t.Fatalf("unmarshal collection meta: %v", err)
+	}
+	if _, err := mgr.CreateCollection(&meta); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection("rls_phys_fc")
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+	if _, err := col.InsertBatch(
+		[][]byte{[]byte("a1"), []byte("b1")},
+		[][]byte{
+			[]byte(`{"tenant_id":"tenant-a","category":"books","amount":10}`),
+			[]byte(`{"tenant_id":"tenant-b","category":"games","amount":200}`),
+		},
+	); err != nil {
+		t.Fatalf("InsertBatch: %v", err)
+	}
+	if err := col.Flush(); err != nil {
+		t.Fatalf("Flush: %v", err)
+	}
+
+	col.SetRLSPolicy(RLSPolicy{Enabled: true, TenantField: "tenant_id"})
+
+	req := ColumnPhysicalQueryRequest{
+		Kind:        ColumnPhysicalQueryGroupCount,
+		GroupColumn: "category",
+	}
+	if _, err := col.RunColumnPhysicalQuery(req); !errors.Is(err, ErrRLSMissingPrincipal) {
+		t.Fatalf("RunColumnPhysicalQuery(RLS) err=%v, want ErrRLSMissingPrincipal", err)
+	}
+	if _, err := col.PrepareColumnPhysicalQuery(req); !errors.Is(err, ErrRLSMissingPrincipal) {
+		t.Fatalf("PrepareColumnPhysicalQuery(RLS) err=%v, want ErrRLSMissingPrincipal", err)
+	}
+	if _, err := col.RunColumnPhysicalQueryParallel(req, 2); !errors.Is(err, ErrRLSMissingPrincipal) {
+		t.Fatalf("RunColumnPhysicalQueryParallel(RLS) err=%v, want ErrRLSMissingPrincipal", err)
+	}
+	if _, err := col.PrepareQueryReadyColumnPhysicalQuery(QueryReadyColumnGenerationFiles{}, req); !errors.Is(err, ErrRLSMissingPrincipal) {
+		t.Fatalf("PrepareQueryReadyColumnPhysicalQuery(RLS) err=%v, want ErrRLSMissingPrincipal", err)
+	}
+	if _, err := col.RunQueryReadyColumnPhysicalQuery(QueryReadyColumnGenerationFiles{}, req); !errors.Is(err, ErrRLSMissingPrincipal) {
+		t.Fatalf("RunQueryReadyColumnPhysicalQuery(RLS) err=%v, want ErrRLSMissingPrincipal", err)
+	}
+	int64ScanReq := TypedColumnInt64PredicateScanRequest{
+		Column: "amount",
+		Kind:   TypedColumnInt64PredicateAll,
+	}
+	if _, err := col.RunTypedColumnInt64PredicateScan(int64ScanReq); !errors.Is(err, ErrRLSMissingPrincipal) {
+		t.Fatalf("RunTypedColumnInt64PredicateScan(RLS) err=%v, want ErrRLSMissingPrincipal", err)
+	}
+	int64AggReq := TypedColumnInt64PredicateAggregateRequest{
+		Column: "amount",
+		Kind:   TypedColumnInt64PredicateAll,
+	}
+	if _, err := col.RunTypedColumnInt64PredicateAggregate(int64AggReq); !errors.Is(err, ErrRLSMissingPrincipal) {
+		t.Fatalf("RunTypedColumnInt64PredicateAggregate(RLS) err=%v, want ErrRLSMissingPrincipal", err)
+	}
+	if _, err := col.PrepareTypedColumnInt64PredicateAggregate(int64AggReq); !errors.Is(err, ErrRLSMissingPrincipal) {
+		t.Fatalf("PrepareTypedColumnInt64PredicateAggregate(RLS) err=%v, want ErrRLSMissingPrincipal", err)
+	}
+	if _, err := col.ScanProjectedColumnsParallel(context.Background(), []string{"category"}, ColumnarBatchScanOptions{}, func(_ int, _ *ProjectedColumnBatch) error {
+		return nil
+	}); !errors.Is(err, ErrRLSMissingPrincipal) {
+		t.Fatalf("ScanProjectedColumnsParallel(RLS, no principal) err=%v, want ErrRLSMissingPrincipal", err)
+	}
+
+	// Context-aware RunColumnAnalyticalQuery with tenant predicate continues to work.
+	ctxA := WithPrincipal(context.Background(), Principal{TenantID: "tenant-a"})
+	res, err := col.RunColumnAnalyticalQuery(ctxA, ColumnPhysicalQueryRequest{
+		Kind:        ColumnPhysicalQueryGroupCount,
+		GroupColumn: "category",
+		Predicates: []ColumnPhysicalQueryPredicate{{
+			Column: "tenant_id",
+			Kind:   ColumnPhysicalQueryPredicateEqual,
+			Value:  "tenant-a",
+		}},
+	})
+	if err != nil {
+		t.Fatalf("RunColumnAnalyticalQuery(ctxA): %v", err)
+	}
+	if len(res.Groups) != 1 || res.Groups[0].Key != "books" || res.Groups[0].Count != 1 {
+		t.Fatalf("RunColumnAnalyticalQuery(ctxA) got=%+v, want [{Key:books Count:1}]", res.Groups)
+	}
+}
+
+func TestRLS_DeleteBatchAtomicOnPredicateFailure(t *testing.T) {
+	errBoom := errors.New("boom predicate failure on doc2")
+	_, mgr := openRLSTestManager(t)
+	col := mustCreateAndOpenCollection(t, mgr, "rls_del_atomic")
+	if _, err := col.Insert([]byte("d1"), []byte(`{"tenant_id":"tenant-a","tag":"ok"}`)); err != nil {
+		t.Fatalf("Insert d1: %v", err)
+	}
+	if _, err := col.Insert([]byte("d2"), []byte(`{"tenant_id":"tenant-a","tag":"fail"}`)); err != nil {
+		t.Fatalf("Insert d2: %v", err)
+	}
+
+	// Subtest 1: ReadPredicate succeeds on d1 and errors on d2 (single-pass atomic check).
+	var calls int
+	col.SetRLSPolicy(RLSPolicy{
+		Enabled:     true,
+		TenantField: "tenant_id",
+		ReadPredicate: func(_ context.Context, _ Principal, doc []byte) (bool, error) {
+			calls++
+			if strings.Contains(string(doc), `"fail"`) {
+				return false, errBoom
+			}
+			return true, nil
+		},
+	})
+	ctxA := WithPrincipal(context.Background(), Principal{TenantID: "tenant-a"})
+	deleted, err := col.DeleteBatchContext(ctxA, [][]byte{[]byte("d1"), []byte("d2")})
+	if !errors.Is(err, errBoom) {
+		t.Fatalf("DeleteBatchContext(error on d2) err=%v, want %v", err, errBoom)
+	}
+	if deleted != 0 {
+		t.Fatalf("DeleteBatchContext(error on d2) deleted=%d, want 0", deleted)
+	}
+	// Verify d1 still exists in storage (no partial commit).
+	ctxAdmin := WithPrincipal(context.Background(), Principal{AllowBypass: true})
+	if _, err := col.GetContext(ctxAdmin, []byte("d1")); err != nil {
+		t.Fatalf("d1 should still exist after failed DeleteBatchContext: %v", err)
+	}
+	if _, err := col.GetContext(ctxAdmin, []byte("d2")); err != nil {
+		t.Fatalf("d2 should still exist after failed DeleteBatchContext: %v", err)
+	}
+
+	// Subtest 2: Stateful ReadPredicate that passes the first 2 evaluations and errors on the 3rd
+	// would have partially deleted d1 if DeleteBatchContext did pre-check + per-ID deletes.
+	// With single atomic mutation, only 2 evaluations happen and both docs delete atomically!
+	// Conversely, failing on the 2nd evaluation (d2 inside the single tx) leaves d1 intact.
+	calls = 0
+	col.SetRLSPolicy(RLSPolicy{
+		Enabled:     true,
+		TenantField: "tenant_id",
+		ReadPredicate: func(_ context.Context, _ Principal, _ []byte) (bool, error) {
+			calls++
+			if calls == 2 {
+				return false, errBoom
+			}
+			return true, nil
+		},
+	})
+	deleted, err = col.DeleteBatchContext(ctxA, [][]byte{[]byte("d1"), []byte("d2")})
+	if !errors.Is(err, errBoom) {
+		t.Fatalf("DeleteBatchContext(stateful error on 2nd eval) err=%v, want %v", err, errBoom)
+	}
+	if deleted != 0 {
+		t.Fatalf("DeleteBatchContext(stateful error on 2nd eval) deleted=%d, want 0", deleted)
+	}
+	if _, err := col.GetContext(ctxAdmin, []byte("d1")); err != nil {
+		t.Fatalf("d1 should still exist after stateful failed DeleteBatchContext: %v", err)
+	}
+
+	// Subtest 3: ReadPredicate denies d2 (returns false, nil) after succeeding on d1.
+	col.SetRLSPolicy(RLSPolicy{
+		Enabled:     true,
+		TenantField: "tenant_id",
+		ReadPredicate: func(_ context.Context, _ Principal, doc []byte) (bool, error) {
+			return !strings.Contains(string(doc), `"fail"`), nil
+		},
+	})
+	deleted, err = col.DeleteBatchContext(ctxA, [][]byte{[]byte("d1"), []byte("d2")})
+	if !errors.Is(err, ErrNotFound) {
+		t.Fatalf("DeleteBatchContext(deny d2) err=%v, want ErrNotFound", err)
+	}
+	if deleted != 0 {
+		t.Fatalf("DeleteBatchContext(deny d2) deleted=%d, want 0", deleted)
+	}
+	if _, err := col.GetContext(ctxAdmin, []byte("d1")); err != nil {
+		t.Fatalf("d1 should still exist after denied DeleteBatchContext: %v", err)
+	}
+
+	// Subtest 4: Both docs allowed -> atomic delete succeeds in a single pass (2 predicate calls).
+	calls = 0
+	col.SetRLSPolicy(RLSPolicy{
+		Enabled:     true,
+		TenantField: "tenant_id",
+		ReadPredicate: func(_ context.Context, _ Principal, _ []byte) (bool, error) {
+			calls++
+			return true, nil
+		},
+	})
+	deleted, err = col.DeleteBatchContext(ctxA, [][]byte{[]byte("d1"), []byte("d2")})
+	if err != nil {
+		t.Fatalf("DeleteBatchContext(both allowed): %v", err)
+	}
+	if deleted != 2 {
+		t.Fatalf("DeleteBatchContext(both allowed) deleted=%d, want 2", deleted)
+	}
+	if calls != 2 {
+		t.Fatalf("DeleteBatchContext(both allowed) evaluated ReadPredicate %d times, want 2 (single atomic pass)", calls)
+	}
+	if _, err := col.GetContext(ctxAdmin, []byte("d1")); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("d1 should be deleted, got err=%v", err)
+	}
+	if _, err := col.GetContext(ctxAdmin, []byte("d2")); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("d2 should be deleted, got err=%v", err)
+	}
+}
+
+func TestRLS_SearchTextVisibilityBeforeTopK(t *testing.T) {
+	_, mgr := openRLSTestManager(t)
+	meta := &CollectionMeta{
+		Name: "rls_text_topk",
+		TextIndexes: []TextIndexDefinition{
+			{
+				Name:   "body_idx",
+				Fields: []TextIndexField{{Field: "body", Weight: 1}},
+			},
+		},
+	}
+	if _, err := mgr.CreateCollection(meta); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection("rls_text_topk")
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+
+	// Insert 64 foreign docs with IDs sorting ahead of the 1 owned doc, all matching
+	// the same term with identical BM25F score.
+	ids := make([][]byte, 0, 65)
+	docs := make([][]byte, 0, 65)
+	for i := 0; i < 64; i++ {
+		ids = append(ids, []byte(fmt.Sprintf("b%02d", i)))
+		docs = append(docs, []byte(`{"tenant_id":"tenant-b","body":"confidential alpha report"}`))
+	}
+	ids = append(ids, []byte("z_owned"))
+	docs = append(docs, []byte(`{"tenant_id":"tenant-a","body":"confidential alpha report"}`))
+	if _, err := col.InsertBatch(ids, docs); err != nil {
+		t.Fatalf("InsertBatch: %v", err)
+	}
+	if err := col.Flush(); err != nil {
+		t.Fatalf("Flush: %v", err)
+	}
+
+	col.SetRLSPolicy(RLSPolicy{Enabled: true, TenantField: "tenant_id"})
+
+	ctxA := WithPrincipal(context.Background(), Principal{TenantID: "tenant-a"})
+	resp, err := col.SearchTextContext(ctxA, TextSearchOptions{
+		IndexName: "body_idx",
+		Query:     "confidential",
+		TopK:      1,
+	})
+	if err != nil {
+		t.Fatalf("SearchTextContext(A): %v", err)
+	}
+	if len(resp.Results) != 1 || string(resp.Results[0].DocumentID) != "z_owned" {
+		t.Fatalf("SearchTextContext(A, TopK=1) got=%+v, want only z_owned", resp.Results)
+	}
+}

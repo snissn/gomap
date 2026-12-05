@@ -548,6 +548,13 @@ func executeTextSearchAtSnapshot(
 			}
 		}
 	}
+	if allowed := opts.scalarAllowedIDs(); allowed.present() {
+		for key := range candidates {
+			if !allowed.contains(key) {
+				delete(candidates, key)
+			}
+		}
+	}
 	if len(candidates) == 0 {
 		response.Results = []TextSearchResult{}
 		return response, nil

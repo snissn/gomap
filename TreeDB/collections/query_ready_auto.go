@@ -887,7 +887,7 @@ func (c *Collection) RunColumnAnalyticalQuery(ctx context.Context, req ColumnPhy
 	// Aggregate metadata fast path is valid only on insert-only state.
 	if req.AggregateMetadataName != "" {
 		if !hasMutations {
-			if res, err := c.RunColumnPhysicalQuery(req); err == nil {
+			if res, err := c.runColumnPhysicalQueryUnchecked(req); err == nil {
 				return res, nil
 			}
 		}
@@ -945,7 +945,7 @@ func (c *Collection) RunColumnAnalyticalQuery(ctx context.Context, req ColumnPhy
 	// so row-primary sidecars get the same columnar physical execution as
 	// column-shredded collections.
 	if meta.Options.ColumnStore != nil && meta.Options.ColumnStore.Enabled {
-		res, err := c.RunColumnPhysicalQuery(req)
+		res, err := c.runColumnPhysicalQueryUnchecked(req)
 		if err == nil {
 			return res, nil
 		}

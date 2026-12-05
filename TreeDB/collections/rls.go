@@ -794,46 +794,16 @@ func (c *Collection) DeleteBatchContext(ctx context.Context, documentIDs [][]byt
 		defer func() { _ = mat.Close() }()
 	}
 	var jsonScratch []byte
-	// Pre-validate every target document before mutating storage so a batch
-	// containing any cross-tenant ID fails closed without partial deletes.
-	var scratch []byte
-	for _, id := range documentIDs {
-		doc, found, err := c.getIntoUnchecked(id, scratch[:0])
+	return c.deleteBatchUncheckedWithPredicate(documentIDs, func(current []byte) (bool, error) {
+		allowed, err := c.checkRLSReadWithMaterializer(ctx, p, policy, format, current, mat, &jsonScratch)
 		if err != nil {
-			return 0, err
-		}
-		scratch = doc
-		if !found {
-			continue
-		}
-		allowed, err := c.checkRLSReadWithMaterializer(ctx, p, policy, format, doc, mat, &jsonScratch)
-		if err != nil {
-			return 0, err
+			return false, err
 		}
 		if !allowed {
-			return 0, ErrNotFound
+			return false, ErrNotFound
 		}
-	}
-	deleted := 0
-	for _, id := range documentIDs {
-		ok, err := c.deleteDocumentIfUnchecked(id, func(current []byte) (bool, error) {
-			allowed, err := c.checkRLSReadWithMaterializer(ctx, p, policy, format, current, mat, &jsonScratch)
-			if err != nil {
-				return false, err
-			}
-			if !allowed {
-				return false, ErrNotFound
-			}
-			return true, nil
-		})
-		if err != nil {
-			return deleted, err
-		}
-		if ok {
-			deleted++
-		}
-	}
-	return deleted, nil
+		return true, nil
+	})
 }
 
 // SearchVectorIndexContext runs SearchVectorIndex with ctx bound for RLS.
@@ -879,29 +849,21 @@ func (c *Collection) SearchTextContext(ctx context.Context, opts TextSearchOptio
 	if bypass {
 		return c.searchTextUnchecked(opts)
 	}
-	// When RLS is active, request documents (or fetch them) and over-fetch
-	// candidates so we can filter out cross-tenant hits before returning topK.
+	// Build the RLS-visible document ID set and apply it inside text search
+	// before TopK truncation so foreign documents never crowd out owned hits.
+	allowedSet, err := c.buildRLSAllowedDocIDSet(ctx, p, policy, nil)
+	if err != nil {
+		return TextSearchResponse{}, err
+	}
 	wantDocs := opts.IncludeDocuments
-	reqTopK := opts.TopK
 	fetchOpts := opts
 	fetchOpts.IncludeDocuments = true
-	if fetchOpts.TopK > 0 {
-		// Over-fetch to compensate for cross-tenant hits in shared indexes.
-		const rlsTextOverfetchFactor = 8
-		over := fetchOpts.TopK * rlsTextOverfetchFactor
-		if over < 64 {
-			over = 64
-		}
-		if fetchOpts.CandidateLimit > 0 && over > fetchOpts.CandidateLimit {
-			over = fetchOpts.CandidateLimit
-		}
-		fetchOpts.TopK = over
-	}
+	fetchOpts.textV2AllowedIDs = sortedScalarIDs(&allowedSet)
 	resp, err := c.searchTextUnchecked(fetchOpts)
 	if err != nil {
 		return resp, err
 	}
-	filtered := make([]TextSearchResult, 0, min(len(resp.Results), max(reqTopK, 0)))
+	filtered := make([]TextSearchResult, 0, len(resp.Results))
 	var scratch []byte
 	for _, r := range resp.Results {
 		doc := r.Document
@@ -926,10 +888,8 @@ func (c *Collection) SearchTextContext(ctx context.Context, opts TextSearchOptio
 		if !wantDocs {
 			r.Document = nil
 		}
+		r.Rank = len(filtered) + 1
 		filtered = append(filtered, r)
-		if reqTopK > 0 && len(filtered) >= reqTopK {
-			break
-		}
 	}
 	resp.Results = filtered
 	return resp, nil

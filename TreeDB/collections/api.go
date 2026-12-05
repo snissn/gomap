@@ -15749,7 +15749,14 @@ func (c *Collection) DeleteBatch(documentIDs [][]byte) (int, error) {
 }
 
 func (c *Collection) deleteBatchUnchecked(documentIDs [][]byte) (int, error) {
+	return c.deleteBatchUncheckedWithPredicate(documentIDs, nil)
+}
+
+func (c *Collection) deleteBatchUncheckedWithPredicate(documentIDs [][]byte, predicate func(current []byte) (bool, error)) (int, error) {
 	if c != nil && c.nativeJSON != nil {
+		if predicate != nil {
+			return c.nativeDeleteBatchIf(documentIDs, predicate)
+		}
 		return c.nativeDeleteBatch(documentIDs)
 	}
 	if c == nil {
@@ -15803,7 +15810,7 @@ func (c *Collection) deleteBatchUnchecked(documentIDs [][]byte) (int, error) {
 			return 0, err
 		}
 	}
-	deleted, err := c.deleteBatchWithCommandWALIntentOut(ids, nil, nil, admission)
+	deleted, err := c.deleteBatchWithCommandWALIntentOutWithPredicate(ids, nil, nil, predicate, admission)
 	committed := err == nil && deleted > 0
 	if committed {
 		unlockMutation.Unlock()
@@ -15884,6 +15891,10 @@ func (c *Collection) deleteBatchWithCommandWALIntent(ids [][]byte, commandWALInt
 }
 
 func (c *Collection) deleteBatchWithCommandWALIntentOut(ids [][]byte, commandWALIntent *backenddb.CommandWALIntent, deletedIDsOut *[][]byte, admissions ...*collectionCommandWALAdmission) (deleted int, resultErr error) {
+	return c.deleteBatchWithCommandWALIntentOutWithPredicate(ids, commandWALIntent, deletedIDsOut, nil, admissions...)
+}
+
+func (c *Collection) deleteBatchWithCommandWALIntentOutWithPredicate(ids [][]byte, commandWALIntent *backenddb.CommandWALIntent, deletedIDsOut *[][]byte, predicate func(current []byte) (bool, error), admissions ...*collectionCommandWALAdmission) (deleted int, resultErr error) {
 	if coord := c.collectionSchemaCoordinator(); coord != nil && len(ids) > 0 {
 		coord.liveDocCount.beginMutation()
 		defer func() {
@@ -15904,7 +15915,7 @@ func (c *Collection) deleteBatchWithCommandWALIntentOut(ids [][]byte, commandWAL
 	}
 	var lastErr error
 	for attempt := 0; attempt < maxCollectionMutationRetries; attempt++ {
-		deleted, err := c.deleteBatchOnce(ids, commandWALIntent, deletedIDsOut, admissions...)
+		deleted, err := c.deleteBatchOnceWithPredicate(ids, commandWALIntent, deletedIDsOut, predicate, admissions...)
 		if (commandWALIntent == nil || commandWALIntent.AssignedLSN() == 0) && errors.Is(err, ErrConcurrentMutation) && isRetriableCollectionMutationError(err) {
 			lastErr = err
 			if flushErr := c.flushBufferedWritesWithVectorAdmissionLocked(); flushErr != nil {
@@ -15919,6 +15930,10 @@ func (c *Collection) deleteBatchWithCommandWALIntentOut(ids [][]byte, commandWAL
 }
 
 func (c *Collection) deleteBatchOnce(documentIDs [][]byte, commandWALIntent *backenddb.CommandWALIntent, deletedIDsOut *[][]byte, admissions ...*collectionCommandWALAdmission) (int, error) {
+	return c.deleteBatchOnceWithPredicate(documentIDs, commandWALIntent, deletedIDsOut, nil, admissions...)
+}
+
+func (c *Collection) deleteBatchOnceWithPredicate(documentIDs [][]byte, commandWALIntent *backenddb.CommandWALIntent, deletedIDsOut *[][]byte, predicate func(current []byte) (bool, error), admissions ...*collectionCommandWALAdmission) (int, error) {
 	isReplay := commandWALIntent != nil
 	admission := collectionCommandWALAdmissionArgument(admissions)
 	snap := c.db.AcquireSnapshot()
@@ -16011,6 +16026,33 @@ func (c *Collection) deleteBatchOnce(documentIDs [][]byte, commandWALIntent *bac
 		if entry.Flags&node.FlagTombstone != 0 {
 			continue
 		}
+		var resolvedDoc []byte
+		docResolved := false
+		if predicate != nil {
+			deleteDoc := entry.Value
+			if entry.Flags&node.FlagPointer != 0 {
+				var found bool
+				deleteDoc, found, err = collectionGetAppendAtCatalogRoot(snap, catalog, primaryRootName, documentID, nil)
+				if err != nil {
+					_ = snap.Close()
+					return 0, err
+				}
+				if !found {
+					continue
+				}
+			}
+			accepted, predErr := predicate(deleteDoc)
+			if predErr != nil {
+				_ = snap.Close()
+				return 0, predErr
+			}
+			if !accepted {
+				_ = snap.Close()
+				return 0, ErrNotFound
+			}
+			resolvedDoc = deleteDoc
+			docResolved = true
+		}
 		item := existingDelete{id: documentID}
 		if columnStoreRetainedPayloadUsesSemanticStreamV1(c.currentMeta().Options.ColumnStore) {
 			primaryValue, ok, err := columnRetainedSemanticStreamV1PrimaryValueForReclaim(snap, catalog, primaryRootName, documentID, entry)
@@ -16026,16 +16068,19 @@ func (c *Collection) deleteBatchOnce(documentIDs [][]byte, commandWALIntent *bac
 			item.document = bytes.Clone(entry.Value)
 		}
 		if len(runtimes) > 0 {
-			deleteDoc := entry.Value
-			if entry.Flags&node.FlagPointer != 0 {
-				var found bool
-				deleteDoc, found, err = collectionGetAppendAtCatalogRoot(snap, catalog, primaryRootName, documentID, nil)
-				if err != nil {
-					_ = snap.Close()
-					return 0, err
-				}
-				if !found {
-					continue
+			deleteDoc := resolvedDoc
+			if !docResolved {
+				deleteDoc = entry.Value
+				if entry.Flags&node.FlagPointer != 0 {
+					var found bool
+					deleteDoc, found, err = collectionGetAppendAtCatalogRoot(snap, catalog, primaryRootName, documentID, nil)
+					if err != nil {
+						_ = snap.Close()
+						return 0, err
+					}
+					if !found {
+						continue
+					}
 				}
 			}
 			item.state, err = loadDeleteIndexState(snap, catalog, documentID, deleteDoc, runtimes, plannerOptions)

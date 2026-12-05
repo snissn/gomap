@@ -145,6 +145,11 @@ func (c *Collection) ScanProjectedColumnsParallel(
 	if err := ctx.Err(); err != nil {
 		return ColumnarBatchScanStats{}, err
 	}
+	if c.RLSEnabled() {
+		if _, _, _, err := c.ResolveRLSPrincipal(ctx); err != nil {
+			return ColumnarBatchScanStats{}, err
+		}
+	}
 
 	if err := c.flushBufferedWrites(); err != nil {
 		return ColumnarBatchScanStats{}, err
