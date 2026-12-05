@@ -718,7 +718,7 @@ func (s *Snapshot) iteratorSources(start, end []byte, reverse bool) ([]merging.I
 		} else {
 			qIter = queue[idx].NewIterator(start, end)
 		}
-		if s.db != nil && s.db.memtableValueLogPointers {
+		if s.db != nil {
 			qIter = newValueLogIterator(qIter, func(key []byte, ptr page.ValuePtr) ([]byte, error) {
 				return s.db.readValueLog(key, ptr)
 			})

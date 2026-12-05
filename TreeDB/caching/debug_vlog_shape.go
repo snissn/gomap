@@ -83,14 +83,13 @@ func (db *DB) emitVlogShapeLog() {
 	if debugVlogShapeBudget.Add(-1) < 0 {
 		return
 	}
-	if !db.valueLogEnabled() || !db.splitValueLogEnabled() {
+	if !db.valueLogEnabled() {
 		ts := time.Now().UTC().Format(time.RFC3339Nano)
-		fmt.Fprintf(os.Stderr, "ts=%s treedb debug vlog_shape db=%s wal_dir=%s value_vlog_dir=%s splitValueLog=%t valueLog=%t\n",
+		fmt.Fprintf(os.Stderr, "ts=%s treedb debug vlog_shape db=%s wal_dir=%s value_vlog_dir=%s splitValueLog=true valueLog=%t\n",
 			ts,
 			filepath.Base(filepath.Dir(db.dir)),
 			db.dir,
 			db.valueLogDir,
-			db.splitValueLogEnabled(),
 			db.valueLogEnabled(),
 		)
 		return

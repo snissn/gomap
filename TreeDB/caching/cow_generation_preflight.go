@@ -26,8 +26,7 @@ func (b *Batch) cowGenerationRollover(allowPressureRollover bool) (_ *cowRollove
 			groups[i] = storage[start : start : start+count]
 			start += count
 		}
-		allowPointers := b.db.valueLogEnabled() && b.db.allowValueLogPointers() &&
-			(!b.db.disableJournal || b.db.memtableValueLogPointers)
+		allowPointers := b.db.valueLogEnabled() && b.db.allowValueLogPointers()
 		for index, entry := range b.entries {
 			m := memtable.COWMutation{Key: entry.Key, Value: entry.Value, Flags: node.FlagInline}
 			if entry.Type == batch.OpDelete {

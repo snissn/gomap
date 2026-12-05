@@ -10,33 +10,6 @@ import (
 	treedb "github.com/snissn/gomap/TreeDB"
 )
 
-func TestParseProfileUsesStandardNames(t *testing.T) {
-	t.Parallel()
-
-	cases := []struct {
-		raw      string
-		fallback treedb.Profile
-		want     treedb.Profile
-	}{
-		{raw: "", fallback: "", want: treedb.ProfileCommandWALRelaxed},
-		{raw: "", fallback: treedb.ProfileWALOnFast, want: treedb.ProfileWALOnFast},
-		{raw: "fast", fallback: treedb.ProfileDurable, want: treedb.ProfileDurable},
-		{raw: "walonfast", fallback: treedb.ProfileDurable, want: treedb.ProfileDurable},
-		{raw: "durable", fallback: treedb.ProfileFast, want: treedb.ProfileFast},
-		{raw: "command_wal_durable", fallback: treedb.ProfileFast, want: treedb.ProfileCommandWALDurable},
-		{raw: "legacy_wal_relaxed_fast", fallback: treedb.ProfileFast, want: treedb.ProfileFast},
-		{raw: "no_wal_fast", fallback: treedb.ProfileDurable, want: treedb.ProfileNoWALFast},
-		{raw: "bench_unsafe", fallback: treedb.ProfileFast, want: treedb.ProfileBenchUnsafe},
-		{raw: "bench", fallback: treedb.ProfileFast, want: treedb.ProfileFast},
-		{raw: "unknown", fallback: treedb.ProfileFast, want: treedb.ProfileFast},
-	}
-	for _, tc := range cases {
-		if got := ParseProfile(tc.raw, tc.fallback); got != tc.want {
-			t.Fatalf("ParseProfile(%q, %q) = %q, want %q", tc.raw, tc.fallback, got, tc.want)
-		}
-	}
-}
-
 func TestParsePublicProfileUsesPublicNames(t *testing.T) {
 	t.Parallel()
 

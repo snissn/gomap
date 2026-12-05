@@ -305,18 +305,6 @@ func (db *DB) flushValueLogLaneForExternalRefFileIDs(l *lane, fileIDs []uint32, 
 	if db == nil || l == nil {
 		return 0, errWALUnavailable
 	}
-	if !db.splitValueLogEnabled() {
-		if err := db.flushValueLogLane(l); err != nil {
-			return 0, err
-		}
-		if sync && !db.relaxedSync {
-			if err := db.syncValueLogLane(l); err != nil {
-				return 0, err
-			}
-		}
-		_, activeFileID, _ := cachingValueLogSegmentForLane(l)
-		return activeFileID, nil
-	}
 	waitStart := time.Now()
 	l.vlogMu.Lock()
 	waited := time.Since(waitStart)

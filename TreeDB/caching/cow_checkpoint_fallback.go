@@ -284,7 +284,7 @@ func (db *DB) RefreshCOWNoWALCheckpointFallback() (converged bool, err error) {
 // writer fence, and only when the COW memtables are completely empty so no
 // unflushed pointers can reference any newly sealed segment.
 func (db *DB) RotateActiveValueLogLanesIfCOWIdle(minActiveBytes int64) (rotated int, clean bool, err error) {
-	if db == nil || db.cow == nil || !db.splitValueLogEnabled() {
+	if db == nil || db.cow == nil {
 		return 0, false, nil
 	}
 	err = db.runWithBackendMaintenanceOptions(backendMaintenanceOptions{skipCheckpoint: true, completeAdmittedCOW: true}, func() error {

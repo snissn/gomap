@@ -2691,7 +2691,7 @@ func (db *DB) recordValueLogMaterializationSyncCoverageMuHeld(l *lane, w valueWr
 }
 
 func (db *DB) flushPendingValueLogLanes(sync bool, syncPath valueLogSyncPath) error {
-	if db == nil || !db.splitValueLogEnabled() {
+	if db == nil {
 		return nil
 	}
 	actualSync := sync && !db.relaxedSync
@@ -2933,10 +2933,6 @@ func (db *DB) valueLogEnabled() bool {
 	return true
 }
 
-func (db *DB) splitValueLogEnabled() bool {
-	return true
-}
-
 // ReserveValueLogRIDs reserves a contiguous RID range from the cached-mode
 // shared allocator and returns the starting RID.
 func (db *DB) ReserveValueLogRIDs(count int) (uint64, error) {
@@ -2981,9 +2977,6 @@ func (db *DB) shouldWriteViaValueLogForKeyValue(key, value []byte) bool {
 // pointer before command-frame encoding.
 func (db *DB) CommandWALPayloadShouldBypassForValue(key, value []byte) bool {
 	if db == nil || len(value) == 0 || !db.valueLogEnabled() || !db.allowValueLogPointers() {
-		return false
-	}
-	if db.disableJournal && !db.memtableValueLogPointers {
 		return false
 	}
 	return db.shouldWriteViaValueLogForKeyValue(key, value)
@@ -3688,15 +3681,9 @@ func (db *DB) currentValueLogPath(l *lane) string {
 	if l == nil {
 		return ""
 	}
-	if db.splitValueLogEnabled() {
-		l.vlogMu.Lock()
-		path := l.vlogPath
-		l.vlogMu.Unlock()
-		return path
-	}
-	l.walMu.Lock()
-	path := l.walPath
-	l.walMu.Unlock()
+	l.vlogMu.Lock()
+	path := l.vlogPath
+	l.vlogMu.Unlock()
 	return path
 }
 
@@ -3704,15 +3691,9 @@ func (db *DB) currentValueLogSeq(l *lane) int {
 	if l == nil {
 		return 0
 	}
-	if db.splitValueLogEnabled() {
-		l.vlogMu.Lock()
-		seq := l.vlogSeq
-		l.vlogMu.Unlock()
-		return seq
-	}
-	l.walMu.Lock()
-	seq := l.walSeq
-	l.walMu.Unlock()
+	l.vlogMu.Lock()
+	seq := l.vlogSeq
+	l.vlogMu.Unlock()
 	return seq
 }
 
@@ -3739,19 +3720,11 @@ func (db *DB) currentValueLogPaths() []string {
 	paths := make([]string, 0, len(db.lanes)+1)
 	for i := range db.lanes {
 		l := &db.lanes[i]
-		if db.splitValueLogEnabled() {
-			l.vlogMu.Lock()
-			if l.vlogPath != "" {
-				paths = append(paths, l.vlogPath)
-			}
-			l.vlogMu.Unlock()
-			continue
+		l.vlogMu.Lock()
+		if l.vlogPath != "" {
+			paths = append(paths, l.vlogPath)
 		}
-		l.walMu.Lock()
-		if l.walPath != "" {
-			paths = append(paths, l.walPath)
-		}
-		l.walMu.Unlock()
+		l.vlogMu.Unlock()
 	}
 	for _, l := range db.nativeRootValueLogAppendAuxLanesSnapshot() {
 		l.vlogMu.Lock()
@@ -3760,7 +3733,7 @@ func (db *DB) currentValueLogPaths() []string {
 		}
 		l.vlogMu.Unlock()
 	}
-	if db.indexOuterLeavesInValueLog && db.splitValueLogEnabled() {
+	if db.indexOuterLeavesInValueLog {
 		for _, l := range db.leafLogAppendLanesSnapshot() {
 			if l == nil {
 				continue
@@ -4162,7 +4135,7 @@ func (db *DB) flushDeferredValueLogMemtable(
 			continue
 		}
 
-		if val == nil && db.memtableValueLogPointers {
+		if val == nil {
 			return 0, errors.New("cachingdb: flush missing value-log ptr for key")
 		}
 
@@ -5250,67 +5223,27 @@ func (db *DB) flushValueLogLaneWithSize(l *lane) (int64, error) {
 		return -1, errWALUnavailable
 	}
 	timingsOn := debugVlogTimingsOn()
-	if db.splitValueLogEnabled() {
-		var waitStart time.Time
-		if timingsOn {
-			waitStart = time.Now()
-		}
-		l.vlogMu.Lock()
-		var waited time.Duration
-		if timingsOn {
-			waited = time.Since(waitStart)
-		}
-		w := l.vlog
-		if w == nil {
-			l.vlogMu.Unlock()
-			return -1, nil
-		}
-		// Always take vlogMu first so flush acts as a write barrier for in-flight appends.
-		if !l.vlogDirty.Load() {
-			if pending, ok := w.(interface{ PendingBytes() int }); !ok || pending.PendingBytes() == 0 {
-				size := w.Size()
-				l.vlogMu.Unlock()
-				return size, nil
-			}
-		}
-		var start time.Time
-		if timingsOn {
-			start = time.Now()
-		}
-		err := w.Flush()
-		if db.testOnVlogFlush != nil {
-			db.testOnVlogFlush(int(l.id))
-		}
-		if timingsOn {
-			db.debugVlogTiming("vlog_flush", int(l.id), "vlogMu", waited, time.Since(start))
-		}
-		if err == nil {
-			l.vlogDirty.Store(false)
-			if db.relaxedSync {
-				l.vlogSyncPending.Store(false)
-			}
-			l.backendReadFlushedSeq.Store(l.backendReadDirtySeq.Load())
-		}
-		size := int64(-1)
-		if err == nil {
-			size = w.Size()
-		}
-		l.vlogMu.Unlock()
-		return size, err
-	}
 	var waitStart time.Time
 	if timingsOn {
 		waitStart = time.Now()
 	}
-	l.walMu.Lock()
+	l.vlogMu.Lock()
 	var waited time.Duration
 	if timingsOn {
 		waited = time.Since(waitStart)
 	}
-	w := l.wal
+	w := l.vlog
 	if w == nil {
-		l.walMu.Unlock()
-		return -1, errWALUnavailable
+		l.vlogMu.Unlock()
+		return -1, nil
+	}
+	// Always take vlogMu first so flush acts as a write barrier for in-flight appends.
+	if !l.vlogDirty.Load() {
+		if pending, ok := w.(interface{ PendingBytes() int }); !ok || pending.PendingBytes() == 0 {
+			size := w.Size()
+			l.vlogMu.Unlock()
+			return size, nil
+		}
 	}
 	var start time.Time
 	if timingsOn {
@@ -5321,16 +5254,20 @@ func (db *DB) flushValueLogLaneWithSize(l *lane) (int64, error) {
 		db.testOnVlogFlush(int(l.id))
 	}
 	if timingsOn {
-		db.debugVlogTiming("wal_flush", int(l.id), "walMu", waited, time.Since(start))
+		db.debugVlogTiming("vlog_flush", int(l.id), "vlogMu", waited, time.Since(start))
 	}
 	if err == nil {
+		l.vlogDirty.Store(false)
+		if db.relaxedSync {
+			l.vlogSyncPending.Store(false)
+		}
 		l.backendReadFlushedSeq.Store(l.backendReadDirtySeq.Load())
 	}
 	size := int64(-1)
 	if err == nil {
 		size = w.Size()
 	}
-	l.walMu.Unlock()
+	l.vlogMu.Unlock()
 	return size, err
 }
 
@@ -5338,49 +5275,28 @@ func (db *DB) syncValueLogLane(l *lane) error {
 	if l == nil {
 		return errWALUnavailable
 	}
-	if db.splitValueLogEnabled() {
-		waitStart := time.Now()
-		l.vlogMu.Lock()
-		waited := time.Since(waitStart)
-		w := l.vlog
-		if w == nil {
-			l.vlogMu.Unlock()
-			return nil
-		}
-		start := time.Now()
-		err := w.Sync()
-		elapsed := time.Since(start)
-		db.observeValueLogSync(valueLogSyncPathExternalRef, waited, elapsed, err)
-		if db.testOnVlogSync != nil {
-			db.testOnVlogSync(int(l.id))
-		}
-		db.debugVlogTiming("vlog_sync", int(l.id), "vlogMu", waited, elapsed)
-		if err == nil {
-			l.vlogDirty.Store(false)
-			l.vlogSyncPending.Store(false)
-			l.backendReadFlushedSeq.Store(l.backendReadDirtySeq.Load())
-		}
-		l.vlogMu.Unlock()
-		return err
-	}
 	waitStart := time.Now()
-	l.walMu.Lock()
+	l.vlogMu.Lock()
 	waited := time.Since(waitStart)
-	w := l.wal
+	w := l.vlog
 	if w == nil {
-		l.walMu.Unlock()
-		return errWALUnavailable
+		l.vlogMu.Unlock()
+		return nil
 	}
 	start := time.Now()
 	err := w.Sync()
+	elapsed := time.Since(start)
+	db.observeValueLogSync(valueLogSyncPathExternalRef, waited, elapsed, err)
 	if db.testOnVlogSync != nil {
 		db.testOnVlogSync(int(l.id))
 	}
-	db.debugVlogTiming("wal_sync", int(l.id), "walMu", waited, time.Since(start))
+	db.debugVlogTiming("vlog_sync", int(l.id), "vlogMu", waited, elapsed)
 	if err == nil {
+		l.vlogDirty.Store(false)
+		l.vlogSyncPending.Store(false)
 		l.backendReadFlushedSeq.Store(l.backendReadDirtySeq.Load())
 	}
-	l.walMu.Unlock()
+	l.vlogMu.Unlock()
 	return err
 }
 
@@ -5571,9 +5487,36 @@ func (db *DB) valueLogRetainedStatsDetailed() valueLogRetainedGenerationStats {
 		pathSizes[path] = size
 		pathClasses[path] = vlogGenerationClassHot
 	}
-	if db.splitValueLogEnabled() {
-		for i := range db.lanes {
-			l := &db.lanes[i]
+	for i := range db.lanes {
+		l := &db.lanes[i]
+		l.vlogMu.Lock()
+		for path, size := range l.vlogClosedSizes {
+			pathSizes[path] = size
+			pathClasses[path] = l.vlogGenerationClass
+		}
+		if l.vlogPath != "" {
+			currentSizes[l.vlogPath] = l.vlogLiveBytes.Load()
+			pathClasses[l.vlogPath] = l.vlogGenerationClass
+		}
+		l.vlogMu.Unlock()
+	}
+	for _, l := range db.nativeRootValueLogAppendAuxLanesSnapshot() {
+		l.vlogMu.Lock()
+		for path, size := range l.vlogClosedSizes {
+			pathSizes[path] = size
+			pathClasses[path] = l.vlogGenerationClass
+		}
+		if l.vlogPath != "" {
+			currentSizes[l.vlogPath] = l.vlogLiveBytes.Load()
+			pathClasses[l.vlogPath] = l.vlogGenerationClass
+		}
+		l.vlogMu.Unlock()
+	}
+	if db.indexOuterLeavesInValueLog {
+		for _, l := range db.leafLogAppendLanesSnapshot() {
+			if l == nil {
+				continue
+			}
 			l.vlogMu.Lock()
 			for path, size := range l.vlogClosedSizes {
 				pathSizes[path] = size
@@ -5584,47 +5527,6 @@ func (db *DB) valueLogRetainedStatsDetailed() valueLogRetainedGenerationStats {
 				pathClasses[l.vlogPath] = l.vlogGenerationClass
 			}
 			l.vlogMu.Unlock()
-		}
-		for _, l := range db.nativeRootValueLogAppendAuxLanesSnapshot() {
-			l.vlogMu.Lock()
-			for path, size := range l.vlogClosedSizes {
-				pathSizes[path] = size
-				pathClasses[path] = l.vlogGenerationClass
-			}
-			if l.vlogPath != "" {
-				currentSizes[l.vlogPath] = l.vlogLiveBytes.Load()
-				pathClasses[l.vlogPath] = l.vlogGenerationClass
-			}
-			l.vlogMu.Unlock()
-		}
-		if db.indexOuterLeavesInValueLog {
-			for _, l := range db.leafLogAppendLanesSnapshot() {
-				if l == nil {
-					continue
-				}
-				l.vlogMu.Lock()
-				for path, size := range l.vlogClosedSizes {
-					pathSizes[path] = size
-					pathClasses[path] = l.vlogGenerationClass
-				}
-				if l.vlogPath != "" {
-					currentSizes[l.vlogPath] = l.vlogLiveBytes.Load()
-					pathClasses[l.vlogPath] = l.vlogGenerationClass
-				}
-				l.vlogMu.Unlock()
-			}
-		}
-	} else {
-		for i := range db.lanes {
-			l := &db.lanes[i]
-			l.walMu.Lock()
-			for path, size := range l.walClosedSizes {
-				pathSizes[path] = size
-			}
-			if l.walPath != "" {
-				currentSizes[l.walPath] = l.walLiveBytes.Load()
-			}
-			l.walMu.Unlock()
 		}
 	}
 
@@ -5999,9 +5901,6 @@ func (db *DB) BeginValueLogMaintenanceFence(ctx context.Context) (func(), error)
 	unlock := func() {
 		db.writeMu.Unlock()
 	}
-	if !db.splitValueLogEnabled() {
-		return unlock, nil
-	}
 	for i := range db.lanes {
 		if err := ctx.Err(); err != nil {
 			unlock()
@@ -6062,7 +5961,7 @@ func (db *DB) BeginValueLogMaintenanceFence(ctx context.Context) (func(), error)
 }
 
 func (db *DB) rotateObservedValueLogSources(ctx context.Context, ids map[uint32]struct{}) error {
-	if db == nil || len(ids) == 0 || !db.splitValueLogEnabled() {
+	if db == nil || len(ids) == 0 {
 		return nil
 	}
 	if ctx == nil {
@@ -6254,41 +6153,22 @@ func (db *DB) valueLogInUsePaths() []string {
 		return nil
 	}
 	inUse := make(map[string]struct{})
-	if db.splitValueLogEnabled() {
-		for _, path := range db.currentValueLogPaths() {
-			if path == "" {
-				continue
-			}
-			inUse[path] = struct{}{}
+	for _, path := range db.currentValueLogPaths() {
+		if path == "" {
+			continue
 		}
-		db.mu.RLock()
-		for _, paths := range db.queueValueLogPaths {
-			for _, path := range paths {
-				if path == "" {
-					continue
-				}
-				inUse[path] = struct{}{}
-			}
-		}
-		db.mu.RUnlock()
-	} else {
-		for _, path := range db.currentWALPaths() {
-			if path == "" {
-				continue
-			}
-			inUse[path] = struct{}{}
-		}
-		db.mu.RLock()
-		for _, paths := range db.queueWALPaths {
-			for _, path := range paths {
-				if path == "" {
-					continue
-				}
-				inUse[path] = struct{}{}
-			}
-		}
-		db.mu.RUnlock()
+		inUse[path] = struct{}{}
 	}
+	db.mu.RLock()
+	for _, paths := range db.queueValueLogPaths {
+		for _, path := range paths {
+			if path == "" {
+				continue
+			}
+			inUse[path] = struct{}{}
+		}
+	}
+	db.mu.RUnlock()
 	if len(inUse) == 0 {
 		return nil
 	}
@@ -6916,23 +6796,21 @@ func (db *DB) allowValueLogPointers() bool {
 		return true
 	}
 	bytes := db.valueLogRetainedClosedBytes.Load()
-	if db.splitValueLogEnabled() {
-		for i := range db.lanes {
-			l := &db.lanes[i]
-			if l.vlogPath != "" && l.vlogPath == l.vlogRetainedPath {
-				bytes += l.vlogLiveBytes.Load()
-			}
+	for i := range db.lanes {
+		l := &db.lanes[i]
+		if l.vlogPath != "" && l.vlogPath == l.vlogRetainedPath {
+			bytes += l.vlogLiveBytes.Load()
 		}
-		for _, l := range db.nativeRootValueLogAppendAuxLanesSnapshot() {
-			if l.vlogPath != "" && l.vlogPath == l.vlogRetainedPath {
-				bytes += l.vlogLiveBytes.Load()
-			}
+	}
+	for _, l := range db.nativeRootValueLogAppendAuxLanesSnapshot() {
+		if l.vlogPath != "" && l.vlogPath == l.vlogRetainedPath {
+			bytes += l.vlogLiveBytes.Load()
 		}
-		if db.indexOuterLeavesInValueLog {
-			for _, l := range db.leafLogAppendLanesSnapshot() {
-				if l != nil && l.vlogPath != "" && l.vlogPath == l.vlogRetainedPath {
-					bytes += l.vlogLiveBytes.Load()
-				}
+	}
+	if db.indexOuterLeavesInValueLog {
+		for _, l := range db.leafLogAppendLanesSnapshot() {
+			if l != nil && l.vlogPath != "" && l.vlogPath == l.vlogRetainedPath {
+				bytes += l.vlogLiveBytes.Load()
 			}
 		}
 	}
@@ -8574,7 +8452,7 @@ func (db *DB) reconcileSplitValueLogWritersAfterBackendMaintenanceAdmitted(admit
 			return err
 		}
 	}
-	if !db.splitValueLogEnabled() || !db.valueLogEnabled() {
+	if !db.valueLogEnabled() {
 		return nil
 	}
 	// In cached mode DB.dir is the wal/ directory, not the DB root.
@@ -9687,10 +9565,6 @@ type DB struct {
 	valueLogRotatedFileSyncNs     atomic.Uint64
 	valueLogRotatedFileSyncErrors atomic.Uint64
 
-	// Legacy flags removed from public options; retained internally for code paths.
-	disableValueLog            bool
-	splitValueLog              bool
-	memtableValueLogPointers   bool
 	indexOuterLeavesInValueLog bool
 	valueLogAllowOuterLeafZSTD bool
 	allowZSTDLeafLogForTest    bool
@@ -13789,8 +13663,6 @@ func Open(dir string, backend BackendDB, opts Options) (*DB, error) {
 		externalCommandWAL:                         opts.ExternalCommandWAL,
 		disablePrivateCOWLeafPack:                  opts.DisablePrivateCOWLeafPack,
 		conditionalTxnUnsupported:                  opts.TransactionOwner != nil && opts.ExternalCommandWAL && opts.MemtableMode != "cow_btree" && opts.MemtableMode != "cow_ordered",
-		disableValueLog:                            false,
-		splitValueLog:                              true,
 		relaxedSync:                                opts.RelaxedSync,
 		notifyError:                                opts.NotifyError,
 		inlineThreshold:                            inlineThreshold,
@@ -13817,7 +13689,6 @@ func Open(dir string, backend BackendDB, opts Options) (*DB, error) {
 		valueLogRewriteTriggerBytes:                valueLogRewriteTriggerBytes,
 		valueLogRewriteTriggerChurn:                valueLogRewriteTriggerChurn,
 		valueLogRewriteMinSegmentAge:               valueLogRewriteMinSegmentAge,
-		memtableValueLogPointers:                   true,
 		indexOuterLeavesInValueLog:                 opts.IndexOuterLeavesInValueLog,
 		valueLogReader:                             valueLogReader,
 		valueLogIdentityPins:                       valueLogIdentityPins,
@@ -13962,15 +13833,13 @@ func Open(dir string, backend BackendDB, opts Options) (*DB, error) {
 			l := db.valueLogLaneByID(seg.lane)
 			if l == nil {
 				if seg.valueLog {
-					if db.splitValueLog {
-						if db.externalVlogClosedSizes == nil {
-							db.externalVlogClosedSizes = make(map[string]int64)
-						}
-						db.externalVlogClosedSizes[seg.path] = seg.size
-						db.externalVlogClosedBytes.Add(seg.size)
-						if _, retained := db.valueLogRetain[seg.path]; retained {
-							db.valueLogRetainedClosedBytes.Add(seg.size)
-						}
+					if db.externalVlogClosedSizes == nil {
+						db.externalVlogClosedSizes = make(map[string]int64)
+					}
+					db.externalVlogClosedSizes[seg.path] = seg.size
+					db.externalVlogClosedBytes.Add(seg.size)
+					if _, retained := db.valueLogRetain[seg.path]; retained {
+						db.valueLogRetainedClosedBytes.Add(seg.size)
 					}
 					continue
 				}
@@ -13979,42 +13848,28 @@ func Open(dir string, backend BackendDB, opts Options) (*DB, error) {
 				}
 				l = &db.lanes[seg.lane]
 			}
-			if db.splitValueLog {
-				if seg.valueLog {
-					if seg.path == l.vlogPath {
-						continue
-					}
-					if l.vlogClosedSizes == nil {
-						l.vlogClosedSizes = make(map[string]int64)
-					}
-					l.vlogClosedSizes[seg.path] = seg.size
-					l.vlogClosedBytes.Add(seg.size)
-					if _, retained := db.valueLogRetain[seg.path]; retained {
-						db.valueLogRetainedClosedBytes.Add(seg.size)
-					}
-				} else {
-					if seg.path == l.walPath {
-						continue
-					}
-					if l.walClosedSizes == nil {
-						l.walClosedSizes = make(map[string]int64)
-					}
-					l.walClosedSizes[seg.path] = seg.size
-					l.walClosedBytes.Add(seg.size)
+			if seg.valueLog {
+				if seg.path == l.vlogPath {
+					continue
 				}
-				continue
+				if l.vlogClosedSizes == nil {
+					l.vlogClosedSizes = make(map[string]int64)
+				}
+				l.vlogClosedSizes[seg.path] = seg.size
+				l.vlogClosedBytes.Add(seg.size)
+				if _, retained := db.valueLogRetain[seg.path]; retained {
+					db.valueLogRetainedClosedBytes.Add(seg.size)
+				}
+			} else {
+				if seg.path == l.walPath {
+					continue
+				}
+				if l.walClosedSizes == nil {
+					l.walClosedSizes = make(map[string]int64)
+				}
+				l.walClosedSizes[seg.path] = seg.size
+				l.walClosedBytes.Add(seg.size)
 			}
-			if seg.valueLog != db.walUsesValueLog() {
-				continue
-			}
-			if seg.path == l.walPath {
-				continue
-			}
-			if l.walClosedSizes == nil {
-				l.walClosedSizes = make(map[string]int64)
-			}
-			l.walClosedSizes[seg.path] = seg.size
-			l.walClosedBytes.Add(seg.size)
 		}
 	}
 	if !db.disableJournal {
@@ -18434,9 +18289,6 @@ func (db *DB) appendValueLogObserved(l *lane, dictID uint64, dict []byte, record
 }
 
 func (db *DB) appendValueLogInternalObserved(l *lane, dictID uint64, dict []byte, records []valuelog.Record, durability journalDurability, capture *stableOuterLeafCapture, observer valuelog.ProducedFrameObserver) ([]page.ValuePtr, *rootpublication.StableResourceSet, error) {
-	if !db.splitValueLogEnabled() {
-		return nil, nil, errWALUnavailable
-	}
 	if len(records) == 0 {
 		if capture == nil {
 			return nil, nil, nil
@@ -19381,9 +19233,6 @@ func (db *DB) appendValueLogOneRaw(l *lane, dictID uint64, dict []byte, rid uint
 }
 
 func (db *DB) appendValueLogOneInternal(l *lane, dictID uint64, dict []byte, rid uint64, value []byte, durability journalDurability, allowQueue bool) (page.ValuePtr, string, error) {
-	if !db.splitValueLogEnabled() {
-		return page.ValuePtr{}, "", errWALUnavailable
-	}
 	if l == nil {
 		return page.ValuePtr{}, "", errWALUnavailable
 	}
@@ -28177,13 +28026,8 @@ func (db *DB) setDirectWithMVCCInput(key, value []byte, sync bool, input mvccadm
 	eligible := db.shouldWriteViaValueLogForKeyValue(key, value)
 	valueLogEnabled := db.valueLogEnabled()
 	allowPointers := eligible && valueLogEnabled && db.allowValueLogPointers()
-	if allowPointers && db.disableJournal && !db.memtableValueLogPointers {
-		// WAL-off: when the journal is disabled, defer value-log appends to the flush boundary
-		// so repeated overwrites can coalesce in the memtable before hitting disk.
-		allowPointers = false
-	}
 	addBytesForLimit := int64(len(key) + len(value))
-	if allowPointers && db.memtableValueLogPointers {
+	if allowPointers {
 		// Pointer-in-memtable mode stores only the key plus packed pointer payload.
 		addBytesForLimit = int64(len(key) + page.ValuePtrSize)
 	}
@@ -28280,17 +28124,7 @@ func (db *DB) setDirectWithMVCCInput(key, value []byte, sync bool, input mvccadm
 	admission.Observe(key, input)
 	shard.mu.Lock()
 	if usePointer {
-		memVal := []byte(nil)
-		if !db.memtableValueLogPointers {
-			memVal = value
-		}
-		if _, ok := shard.mem.(memtable.ValueBorrower); ok && len(memVal) > 0 {
-			owned := shard.appendOnlyDirectValueArena.alloc(len(memVal))
-			copy(owned, memVal)
-			memtableSetDirectBorrowValue(shard.mem, key, owned, ptr, node.FlagPointer, revision)
-		} else {
-			memtableSetDirect(shard.mem, key, memVal, ptr, node.FlagPointer, revision)
-		}
+		memtableSetDirect(shard.mem, key, nil, ptr, node.FlagPointer, revision)
 	} else {
 		if _, ok := shard.mem.(memtable.ValueBorrower); ok && len(value) > 0 {
 			owned := shard.appendOnlyDirectValueArena.alloc(len(value))
@@ -28366,11 +28200,8 @@ func (db *DB) setDirectAfterCommandWALAppendWithMVCCInput(key, value []byte, inp
 	eligible := db.shouldWriteViaValueLogForKeyValue(key, value)
 	valueLogEnabled := db.valueLogEnabled()
 	allowPointers := eligible && valueLogEnabled && db.allowValueLogPointers()
-	if allowPointers && db.disableJournal && !db.memtableValueLogPointers {
-		allowPointers = false
-	}
 	addBytesForLimit := int64(len(key) + len(value))
-	if allowPointers && db.memtableValueLogPointers {
+	if allowPointers {
 		addBytesForLimit = int64(len(key) + page.ValuePtrSize)
 	}
 	if maxMemtableBytesPerShard > 0 {
@@ -28477,17 +28308,7 @@ func (db *DB) setDirectAfterCommandWALAppendWithMVCCInput(key, value []byte, inp
 	admission.Observe(key, input)
 	shard.mu.Lock()
 	if usePointer {
-		memVal := []byte(nil)
-		if !db.memtableValueLogPointers {
-			memVal = value
-		}
-		if _, ok := shard.mem.(memtable.ValueBorrower); ok && len(memVal) > 0 {
-			owned := shard.appendOnlyDirectValueArena.alloc(len(memVal))
-			copy(owned, memVal)
-			memtableSetDirectBorrowValue(shard.mem, key, owned, ptr, node.FlagPointer, revision)
-		} else {
-			memtableSetDirect(shard.mem, key, memVal, ptr, node.FlagPointer, revision)
-		}
+		memtableSetDirect(shard.mem, key, nil, ptr, node.FlagPointer, revision)
 	} else {
 		if _, ok := shard.mem.(memtable.ValueBorrower); ok && len(value) > 0 {
 			owned := shard.appendOnlyDirectValueArena.alloc(len(value))
@@ -30110,7 +29931,7 @@ func (db *DB) rotateWALLockedWithOptions(l *lane, rotateValueLog bool) error {
 	}
 	l.walPath = path
 	l.walLiveBytes.Store(0)
-	if rotateValueLog && db.splitValueLogEnabled() {
+	if rotateValueLog {
 		if err := db.rotateValueLogLocked(l); err != nil {
 			if rotationErr != nil {
 				return errors.Join(rotationErr, err)
@@ -30122,9 +29943,6 @@ func (db *DB) rotateWALLockedWithOptions(l *lane, rotateValueLog bool) error {
 }
 
 func (db *DB) rotateValueLogLocked(l *lane) error {
-	if !db.splitValueLogEnabled() {
-		return nil
-	}
 	if l == nil {
 		return errWALUnavailable
 	}
@@ -30156,9 +29974,6 @@ func (db *DB) rotateValueLogMuHeldCapture(l *lane, capture *stableOuterLeafCaptu
 }
 
 func (db *DB) ensureValueLogWriterMuHeld(l *lane) error {
-	if !db.splitValueLogEnabled() {
-		return nil
-	}
 	if l == nil {
 		return errWALUnavailable
 	}
@@ -33234,7 +33049,6 @@ func (db *DB) Stats() map[string]string {
 	var vlogShapeBytesTotal int64
 	var vlogShapeL0Segments int64
 	var vlogShapeL0Bytes int64
-	splitValueLog := db.splitValueLogEnabled()
 	valueLogOn := db.valueLogEnabled()
 	addValueLogWriterIOStats := func(vlogWriter valueWriter) {
 		if snapper, ok := any(vlogWriter).(interface {
@@ -33313,7 +33127,7 @@ func (db *DB) Stats() map[string]string {
 		l.vlogMu.Unlock()
 		hasCurrent = vlogPath != ""
 
-		if splitValueLog && valueLogOn {
+		if valueLogOn {
 			segs := closedSegs
 			if hasCurrent {
 				segs++
@@ -33368,7 +33182,7 @@ func (db *DB) Stats() map[string]string {
 		bytes := l.vlogClosedBytes.Load() + l.vlogLiveBytes.Load()
 		l.vlogMu.Unlock()
 		addValueLogWriterIOStats(vlogWriter)
-		if splitValueLog && valueLogOn {
+		if valueLogOn {
 			vlogShapeSegmentsTotal += int64(segments)
 			vlogShapeBytesTotal += bytes
 			if l.id == 0 {
@@ -33377,7 +33191,7 @@ func (db *DB) Stats() map[string]string {
 			}
 		}
 	}
-	if splitValueLog && valueLogOn {
+	if valueLogOn {
 		db.valueLogMu.Lock()
 		extSegments := int64(len(db.externalVlogClosedSizes))
 		db.valueLogMu.Unlock()
@@ -36031,11 +35845,9 @@ func (db *DB) Iterator(start, end []byte) (merging.Iterator, error) {
 			continue
 		}
 		qIter := queue[i].NewIterator(start, end)
-		if db.memtableValueLogPointers {
-			qIter = newValueLogIterator(qIter, func(key []byte, ptr page.ValuePtr) ([]byte, error) {
-				return db.readValueLog(key, ptr)
-			})
-		}
+		qIter = newValueLogIterator(qIter, func(key []byte, ptr page.ValuePtr) ([]byte, error) {
+			return db.readValueLog(key, ptr)
+		})
 		qIter = newRangeSpanFilteringIterator(qIter, appendNewerRangeSpansForSource(nil, queueRangeSpans, i), db)
 		sources = append(sources, merging.IteratorSource{
 			Iter:     qIter,
@@ -36482,11 +36294,9 @@ func (db *DB) ReverseIterator(start, end []byte) (merging.Iterator, error) {
 			continue
 		}
 		qIter := queue[i].NewReverseIterator(start, end)
-		if db.memtableValueLogPointers {
-			qIter = newValueLogIterator(qIter, func(key []byte, ptr page.ValuePtr) ([]byte, error) {
-				return db.readValueLog(key, ptr)
-			})
-		}
+		qIter = newValueLogIterator(qIter, func(key []byte, ptr page.ValuePtr) ([]byte, error) {
+			return db.readValueLog(key, ptr)
+		})
 		qIter = newRangeSpanFilteringIterator(qIter, appendNewerRangeSpansForSource(nil, queueRangeSpans, i), db)
 		sources = append(sources, merging.IteratorSource{
 			Iter:     qIter,
@@ -37595,7 +37405,7 @@ func (b *Batch) tryApplySmallSelectedSortedShard(
 	if !b.canApplySmallSelectedSortedShard(shardCounts, allowBatchArenaBorrow, allowStableViewValueBorrow) {
 		return false, nil
 	}
-	storeInlinePtrValues := !b.db.memtableValueLogPointers
+	const storeInlinePtrValues = false
 	for i, count := range shardCounts {
 		if count <= 0 {
 			continue
@@ -38246,7 +38056,7 @@ func (b *Batch) shouldCopyValueToPtrArena(key, value []byte) bool {
 	}
 	// Only split when pointer-in-memtable mode is enabled, meaning the inline
 	// value bytes will be discarded once the value-log pointer is assigned.
-	if !b.db.memtableValueLogPointers || !b.db.valueLogEnabled() {
+	if !b.db.valueLogEnabled() {
 		return false
 	}
 	return b.db.shouldWriteViaValueLogForKeyValue(key, value)
@@ -39990,11 +39800,6 @@ func (b *Batch) writeRegularLocked(syncWrite bool, unlockWriteMu func(), release
 		}
 		eligibleCountTotal = len(eligibleIdxs)
 		allowPointers = eligibleCountTotal > 0 && valueLogEnabled && b.db.allowValueLogPointers()
-		if allowPointers && b.db.disableJournal && !b.db.memtableValueLogPointers {
-			// WAL-off: when the journal is disabled, defer value-log appends to the flush boundary
-			// so repeated overwrites can coalesce in the memtable before hitting disk.
-			allowPointers = false
-		}
 		eligibleCount = len(eligibleIdxs)
 		materializeCommandWALPointers = durability == journalDurabilitySync &&
 			allowPointers &&
@@ -40171,7 +39976,7 @@ func (b *Batch) writeRegularLocked(syncWrite bool, unlockWriteMu func(), release
 					op := &b.entries[idx]
 					op.ValuePtr = lb.ptrs[i]
 					op.IsPtr = true
-					if b.db.cow == nil && b.db.memtableValueLogPointers && !materializeCommandWALPointers {
+					if b.db.cow == nil && !materializeCommandWALPointers {
 						op.Value = nil
 					}
 				}
@@ -40275,7 +40080,7 @@ func (b *Batch) writeRegularLocked(syncWrite bool, unlockWriteMu func(), release
 					op := &b.entries[idx]
 					op.ValuePtr = ptr
 					op.IsPtr = true
-					if b.db.cow == nil && b.db.memtableValueLogPointers && !materializeCommandWALPointers {
+					if b.db.cow == nil && !materializeCommandWALPointers {
 						op.Value = nil
 					}
 					used++
@@ -40346,7 +40151,7 @@ func (b *Batch) writeRegularLocked(syncWrite bool, unlockWriteMu func(), release
 	}
 
 	if b.commandWALAppend != nil {
-		if b.commandWALMaterializedRID && b.db.memtableValueLogPointers {
+		if b.commandWALMaterializedRID {
 			for _, idx := range b.ptrValueIdxs {
 				if idx < 0 || idx >= len(b.entries) {
 					unlockWriteMu()
@@ -40359,7 +40164,7 @@ func (b *Batch) writeRegularLocked(syncWrite bool, unlockWriteMu func(), release
 			return err
 		}
 		commandWALAppended = true
-		if b.commandWALMaterializedRID && b.db.memtableValueLogPointers {
+		if b.commandWALMaterializedRID {
 			// SetMaterializedRID needs the value through the callback above. The
 			// pointer-in-memtable representation needs only ValuePtr, so clear the
 			// serialization copy before any sorted/steal publication path can take
@@ -40528,7 +40333,7 @@ func (b *Batch) writeRegularLocked(syncWrite bool, unlockWriteMu func(), release
 				if useSteal && cachedBatchWriteNeedsBatchArenaRetention(shard.mem) {
 					retainMainMems = appendUniqueMemtable(retainMainMems, shard.mem)
 				}
-				storeInlinePtrValues := !b.db.memtableValueLogPointers
+				const storeInlinePtrValues = false
 				appliedSortedRun := false
 				if useStream {
 					if useSteal {

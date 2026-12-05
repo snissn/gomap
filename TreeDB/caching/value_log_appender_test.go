@@ -25,10 +25,9 @@ func TestCachingValueLogExternalRefSyncCoalescingGuards(t *testing.T) {
 	setup := func(t *testing.T) setupResult {
 		t.Helper()
 		db := &DB{
-			closeCh:       make(chan struct{}),
-			splitValueLog: true,
-			valueLogDir:   t.TempDir(),
-			lanes:         make([]lane, 1),
+			closeCh:     make(chan struct{}),
+			valueLogDir: t.TempDir(),
+			lanes:       make([]lane, 1),
 		}
 		l := &db.lanes[0]
 		l.id = 0
@@ -611,7 +610,7 @@ func TestCachingValueLogAppenderConcurrentAppendsPreserveValues(t *testing.T) {
 
 func TestCachingValueLogAppenderLaneFailureReturnsNoPointers(t *testing.T) {
 	injected := errors.New("injected lane append failure")
-	db := &DB{closeCh: make(chan struct{}), splitValueLog: true, lanes: make([]lane, 2)}
+	db := &DB{closeCh: make(chan struct{}), lanes: make([]lane, 2)}
 	for i := range db.lanes {
 		fileID, err := valuelog.EncodeFileID(uint32(i), 1)
 		if err != nil {
