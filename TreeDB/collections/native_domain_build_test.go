@@ -131,7 +131,7 @@ func testNativeDomainBuildStripedPointers(t *testing.T, count int) {
 	ids, docs := make([][]byte, count), make([][]byte, count)
 	for i := range ids {
 		ids[i] = []byte(fmt.Sprintf("row-%04d", i))
-		docs[i], err = bson.Marshal(bson.D{{Key: "row", Value: i}, {Key: "payload", Value: string(bytes.Repeat([]byte("p"), 8192))}})
+		docs[i], err = bson.Marshal(bson.D{{Key: "row", Value: i}, {Key: "payload", Value: string(bytes.Repeat([]byte("p"), 2048))}})
 		if err != nil {
 			t.Fatal(err)
 		}

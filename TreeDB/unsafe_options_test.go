@@ -105,17 +105,18 @@ func TestOptions_InvalidValueLogAutoPolicy(t *testing.T) {
 	}
 }
 
-func TestOptions_DefaultValueLogCompressionAutoAndNoWALFastBlock(t *testing.T) {
-	// Default Open resolves to ProfileCommandWALDurable, which uses ValueLogCompressionAuto.
+func TestOptions_DefaultValueLogCompressionBlockZSTDAndNoWALFastBlock(t *testing.T) {
+	// Default Open resolves to ProfileCommandWALDurable, which uses dictionary-free
+	// ValueLogCompressionBlock + ValueLogBlockZSTD (no background dict/auto selector).
 	dir := t.TempDir()
 	db, err := treedb.Open(treedb.Options{Dir: dir})
 	if err != nil {
 		t.Fatalf("open: %v", err)
 	}
 	stats := db.Stats()
-	if _, ok := stats["treedb.cache.vlog_auto.probe_attempts"]; !ok {
+	if _, ok := stats["treedb.cache.vlog_auto.probe_attempts"]; ok {
 		_ = db.Close()
-		t.Fatalf("expected auto compression stats key in default command_wal_durable configuration")
+		t.Fatalf("did not expect auto compression stats key in default command_wal_durable block/zstd configuration")
 	}
 	if err := db.Close(); err != nil {
 		t.Fatalf("close: %v", err)

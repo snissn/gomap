@@ -428,8 +428,11 @@ func applyBlockZSTDVLogCompressionProfile(opts *Options) {
 	if opts.ValueLog.BlockCodec == 0 {
 		opts.ValueLog.BlockCodec = ValueLogBlockZSTD
 	}
+	if opts.ValueLog.AutoPolicy == 0 {
+		opts.ValueLog.AutoPolicy = ValueLogAutoBalanced
+	}
 	if opts.ValueLog.CompressionAutotune.Mode == AutotuneUnset {
-		opts.ValueLog.CompressionAutotune.Mode = AutotuneOff
+		opts.ValueLog.CompressionAutotune.Mode = AutotuneMedium
 	}
 }
 
