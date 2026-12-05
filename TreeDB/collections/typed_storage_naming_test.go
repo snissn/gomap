@@ -985,27 +985,6 @@ var typedStorageLegacyNameAllowlist = []typedStorageLegacyNameAllowlistEntry{
 	// Retained benchmark configuration/Stats preserve public compatibility field names.
 	{path: "docs/benchmarks/treedb_quicksilver_generic_20261004/RESULTS.json", classification: typedStorageLegacyCompatibility, matchingLines: 559, occurrences: 559},
 	{path: "docs/benchmarks/treedb_jsonbench_canonical_contract.md", classification: typedStorageLegacyTrueColumn, matchingLines: 1, occurrences: 1},
-	{path: "experiments/colgranule/DEFERRED_ISSUES.md", classification: typedStorageLegacyTrueColumn, matchingLines: 1, occurrences: 1},
-	{path: "experiments/colgranule/README.md", classification: typedStorageLegacyTrueColumn, matchingLines: 4, occurrences: 4},
-	{path: "experiments/colgranule/cmd/jsonbench_compare/main.go", classification: typedStorageLegacyTrueColumn, matchingLines: 1, occurrences: 1},
-	{path: "experiments/colgranule/collection_manifest.go", classification: typedStorageLegacyTrueColumn, matchingLines: 4, occurrences: 5},
-	{path: "experiments/colgranule/collection_manifest_test.go", classification: typedStorageLegacyTrueColumn, matchingLines: 1, occurrences: 1},
-	{path: "experiments/colgranule/granule_bench_test.go", classification: typedStorageLegacyTrueColumn, matchingLines: 2, occurrences: 2},
-	{path: "experiments/colgranule/jsonbench_bench_test.go", classification: typedStorageLegacyTrueColumn, matchingLines: 1, occurrences: 1},
-	{path: "experiments/colgranule/jsonbench_part_build_report.go", classification: typedStorageLegacyTrueColumn, matchingLines: 2, occurrences: 3},
-	{path: "experiments/colgranule/jsonbench_part_queries.go", classification: typedStorageLegacyTrueColumn, matchingLines: 9, occurrences: 9},
-	{path: "experiments/colgranule/jsonbench_treedb_columnstore_bench_test.go", classification: typedStorageLegacyTrueColumn, matchingLines: 37, occurrences: 41},
-	{path: "experiments/colgranule/jsonbench_test.go", classification: typedStorageLegacyTrueColumn, matchingLines: 2, occurrences: 4},
-	{path: "experiments/colgranule/mutation_adapter.go", classification: typedStorageLegacyTrueColumn, matchingLines: 3, occurrences: 3},
-	{path: "experiments/colgranule/mutation_adapter_test.go", classification: typedStorageLegacyTrueColumn, matchingLines: 5, occurrences: 5},
-	{path: "experiments/colgranule/part.go", classification: typedStorageLegacyTrueColumn, matchingLines: 24, occurrences: 26},
-	{path: "experiments/colgranule/part_accounting.go", classification: typedStorageLegacyTrueColumn, matchingLines: 4, occurrences: 4},
-	{path: "experiments/colgranule/part_accounting_test.go", classification: typedStorageLegacyTrueColumn, matchingLines: 1, occurrences: 1},
-	{path: "experiments/colgranule/part_image_decode.go", classification: typedStorageLegacyTrueColumn, matchingLines: 1, occurrences: 1},
-	{path: "experiments/colgranule/part_image_test.go", classification: typedStorageLegacyTrueColumn, matchingLines: 1, occurrences: 1},
-	{path: "experiments/colgranule/part_set.go", classification: typedStorageLegacyTrueColumn, matchingLines: 3, occurrences: 3},
-	{path: "experiments/colgranule/part_set_test.go", classification: typedStorageLegacyTrueColumn, matchingLines: 5, occurrences: 5},
-	{path: "experiments/colgranule/part_test.go", classification: typedStorageLegacyTrueColumn, matchingLines: 2, occurrences: 2},
 }
 
 type typedStorageLegacyNameUsage struct {
