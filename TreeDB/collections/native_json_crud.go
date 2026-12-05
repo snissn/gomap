@@ -72,6 +72,10 @@ func (c *Collection) finishPreparedNativeUpdateBatchWithJournal(tx *NativeJSONTx
 }
 
 func (c *Collection) finishPreparedNativeUpdateBatchWithJournalDst(tx *NativeJSONTxn, items []UpdateBatchItem, mode updateBatchMode, bsonItems []BSONSetUpdateBatchItem, retry *nativeBSONSetRetry, journal *nativeOperationJournal, resultDst []UpdateBatchResult) (results []UpdateBatchResult, complete bool, resultErr error) {
+	return c.finishPreparedNativeUpdateBatchWithJournalDstChangeStream(tx, items, mode, bsonItems, retry, journal, resultDst, "", nil, nil)
+}
+
+func (c *Collection) finishPreparedNativeUpdateBatchWithJournalDstChangeStream(tx *NativeJSONTxn, items []UpdateBatchItem, mode updateBatchMode, bsonItems []BSONSetUpdateBatchItem, retry *nativeBSONSetRetry, journal *nativeOperationJournal, resultDst []UpdateBatchResult, singleChangeOp ChangeOperationType, singleReplaceDoc []byte, coalesced []*nativeUpdateCommitItem) (results []UpdateBatchResult, complete bool, resultErr error) {
 	var err error
 	defer func() {
 		closeErr := tx.releasePooled()
@@ -181,7 +185,42 @@ func (c *Collection) finishPreparedNativeUpdateBatchWithJournalDst(tx *NativeJSO
 	}
 	if len(tx.members) != 0 {
 		tx.structuredBSONUpdate = bsonItems != nil
-		if err = tx.commitNativePlanWithJournal(false, nil, false, nil, nil, retry, nil, journal); err != nil {
+		csCaptured, csExclusive := c.manager.enterChangeStreamCommit()
+		err = tx.commitNativePlanWithJournal(false, nil, false, nil, nil, retry, nil, journal)
+		accepted := err == nil || (journal != nil && journal.completion.Installed()) || backenddb.CommitPublicationAccepted(err) || errors.Is(err, ErrCommitAmbiguous)
+		if accepted && csCaptured {
+			if bsonItems != nil {
+				c.emitBSONSetBatchChangeEvents(bsonItems, results)
+			} else if len(coalesced) == len(results) && len(coalesced) > 0 {
+				format := c.currentDocumentFormat()
+				drafts := make([]changeEventDraft, 0, len(coalesced))
+				for i, it := range coalesced {
+					if !results[i].Modified {
+						continue
+					}
+					op := it.changeOp
+					if op == "" {
+						op = ChangeOpUpdate
+					}
+					drafts = append(drafts, changeEventDraft{
+						op:             op,
+						collection:     c.name,
+						docID:          it.id,
+						fullDocument:   it.replaceDoc,
+						documentFormat: format,
+					})
+				}
+				if len(drafts) > 0 {
+					c.manager.emitChangeEvents(drafts)
+				}
+			} else if singleChangeOp != "" && len(items) == 1 && len(results) == 1 && results[0].Modified {
+				c.manager.emitChangeEvent(singleChangeOp, c.name, items[0].DocumentID, singleReplaceDoc, c.currentDocumentFormat())
+			} else if items != nil {
+				c.emitUpdateBatchChangeEvents(items, results)
+			}
+		}
+		c.manager.exitChangeStreamCommit(csExclusive)
+		if err != nil {
 			if journal != nil && journal.completion.Installed() {
 				return results, true, err
 			}
@@ -282,7 +321,7 @@ func bsonSetFieldsMayTouchSecondaryUniqueIndex(meta CollectionMeta, items []BSON
 	}
 	return false
 }
-func (c *Collection) nativeDeleteBatch(ids [][]byte, csCaptured bool) (count int, resultErr error) {
+func (c *Collection) nativeDeleteBatch(ids [][]byte) (count int, resultErr error) {
 	if c.manager.isClosing() {
 		return 0, backenddb.ErrClosed
 	}
@@ -306,17 +345,20 @@ func (c *Collection) nativeDeleteBatch(ids [][]byte, csCaptured bool) (count int
 	if len(tx.members) == 0 {
 		return 0, nil
 	}
+	csCaptured, csExclusive := c.manager.enterChangeStreamCommit()
 	var deletedIDs [][]byte
 	if count > 0 && csCaptured && tx.members[0].PayloadFormat == commitlog.PayloadFormatCollectionDeleteBatchByIDV1 {
 		if decoded, decErr := commitlog.DecodeCollectionDeleteBatchByIDPayload(tx.members[0].Payload); decErr == nil {
 			deletedIDs = decoded.IDs
 		}
 	}
-	if err = tx.Commit(); err != nil {
-		return 0, err
-	}
-	if len(deletedIDs) > 0 {
+	err = tx.Commit()
+	if (err == nil || backenddb.CommitPublicationAccepted(err) || errors.Is(err, ErrCommitAmbiguous)) && len(deletedIDs) > 0 {
 		c.emitDeleteBatchChangeEvents(deletedIDs)
+	}
+	c.manager.exitChangeStreamCommit(csExclusive)
+	if err != nil {
+		return 0, err
 	}
 
 	return count, nil
@@ -821,7 +863,13 @@ func (c *Collection) nativeDeleteDocumentIfOnce(id []byte, predicate func([]byte
 	if err != nil || count == 0 {
 		return false, err
 	}
-	if err := tx.Commit(); err != nil {
+	csCaptured, csExclusive := c.manager.enterChangeStreamCommit()
+	err = tx.Commit()
+	if (err == nil || backenddb.CommitPublicationAccepted(err) || errors.Is(err, ErrCommitAmbiguous)) && csCaptured {
+		c.manager.emitChangeEvent(ChangeOpDelete, c.name, id, nil, c.currentDocumentFormat())
+	}
+	c.manager.exitChangeStreamCommit(csExclusive)
+	if err != nil {
 		return false, err
 	}
 
@@ -837,6 +885,8 @@ type nativeUpdateCommitItem struct {
 	id          []byte
 	expectedOld []byte
 	stagedNew   []byte
+	changeOp    ChangeOperationType
+	replaceDoc  []byte
 	incarnation uint64
 	matched     bool
 	modified    bool
@@ -853,13 +903,13 @@ var nativeUpdateCommitItemPool = sync.Pool{
 	},
 }
 
-func (c *Collection) nativeUpdateDocument(id []byte, update func([]byte) ([]byte, bool, error)) (bool, bool, error) {
+func (c *Collection) nativeUpdateDocument(id []byte, update func([]byte) ([]byte, bool, error), changeOp ChangeOperationType, replaceDoc []byte) (bool, bool, error) {
 	if c == nil || c.nativeJSON == nil || c.nativeJSON.db == nil || durabilitycut.Enabled() || c.nativeJSON.db.NativeCommandWALGroupCommitActive() {
-		return c.nativeUpdateDocumentSingle(id, update)
+		return c.nativeUpdateDocumentSingle(id, update, changeOp, replaceDoc)
 	}
 	coord := collectionSchemaCoordinatorForDBCollection(c.nativeJSON.db, c.name)
 	if coord == nil || coord.hasNativeVectorIndexes.Load() {
-		return c.nativeUpdateDocumentSingle(id, update)
+		return c.nativeUpdateDocumentSingle(id, update, changeOp, replaceDoc)
 	}
 	var lastErr error
 	for attempt := 0; attempt < maxCollectionMutationRetries; attempt++ {
@@ -928,7 +978,12 @@ func (c *Collection) nativeUpdateDocument(id []byte, update func([]byte) ([]byte
 			len(g.rows.rows) == 1 &&
 			bytes.Equal(g.rows.rows[0].id, id)
 		if !canCoalesce {
+			csCaptured, csExclusive := c.manager.enterChangeStreamCommit()
 			commitErr := tx.commitNativePlanWithJournal(false, nil, false, nil, nil, nil, nil, nil)
+			if (commitErr == nil || backenddb.CommitPublicationAccepted(commitErr) || errors.Is(commitErr, ErrCommitAmbiguous)) && csCaptured {
+				c.manager.emitChangeEvent(changeOp, c.name, id, replaceDoc, c.currentDocumentFormat())
+			}
+			c.manager.exitChangeStreamCommit(csExclusive)
 			commitErr = errors.Join(commitErr, tx.releasePooled())
 			unlockVector()
 			if nativeSingleMutationRetryable(commitErr) {
@@ -946,7 +1001,12 @@ func (c *Collection) nativeUpdateDocument(id []byte, update func([]byte) ([]byte
 		if !coord.nativeUpdateCommitActive {
 			coord.nativeUpdateCommitActive = true
 			coord.nativeUpdateCommitMu.Unlock()
+			csCaptured, csExclusive := c.manager.enterChangeStreamCommit()
 			commitErr := tx.commitNativePlanWithJournal(false, nil, false, nil, nil, nil, nil, nil)
+			if (commitErr == nil || backenddb.CommitPublicationAccepted(commitErr) || errors.Is(commitErr, ErrCommitAmbiguous)) && csCaptured {
+				c.manager.emitChangeEvent(changeOp, c.name, id, replaceDoc, c.currentDocumentFormat())
+			}
+			c.manager.exitChangeStreamCommit(csExclusive)
 			commitErr = errors.Join(commitErr, tx.releasePooled())
 			// Drain queued follower commits while still holding unlockVector so
 			// coalesced commits never re-acquire vectorDDLMutationMu.RLock behind
@@ -970,6 +1030,8 @@ func (c *Collection) nativeUpdateDocument(id []byte, update func([]byte) ([]byte
 		item.id = id
 		item.expectedOld = append(item.expectedOld[:0], row.opening...)
 		item.stagedNew = append(item.stagedNew[:0], row.current...)
+		item.changeOp = changeOp
+		item.replaceDoc = replaceDoc
 		item.incarnation = g.incarnation
 		item.matched = false
 		item.modified = false
@@ -987,6 +1049,8 @@ func (c *Collection) nativeUpdateDocument(id []byte, update func([]byte) ([]byte
 		matched, modified, needRetry, commitErr := item.matched, item.modified, item.needRetry, item.err
 		item.col = nil
 		item.id = nil
+		item.changeOp = ""
+		item.replaceDoc = nil
 		item.err = nil
 		if cap(item.expectedOld) > 64<<10 {
 			item.expectedOld = nil
@@ -1087,7 +1151,7 @@ func (coord *collectionSchemaCoordinator) drainNativeUpdateCommitPending() {
 		if n == 1 {
 			mode = updateBatchModeAny
 		}
-		results, batched, err := firstCol.finishPreparedNativeUpdateBatchWithJournal(btx, updateItems, mode, nil, nil, nil)
+		results, batched, err := firstCol.finishPreparedNativeUpdateBatchWithJournalDstChangeStream(btx, updateItems, mode, nil, nil, nil, nil, "", nil, batch)
 		if err == nil && batched && len(results) == n {
 			for i, it := range batch {
 				it.matched = results[i].Matched
@@ -1140,7 +1204,7 @@ func (coord *collectionSchemaCoordinator) drainNativeUpdateCommitPending() {
 						return it.stagedNew, true, nil
 					},
 				}}
-				ires, _, ierr := it.col.finishPreparedNativeUpdateBatchWithJournal(itx, singleItem[:], updateBatchModeAny, nil, nil, nil)
+				ires, _, ierr := it.col.finishPreparedNativeUpdateBatchWithJournalDstChangeStream(itx, singleItem[:], updateBatchModeAny, nil, nil, nil, nil, it.changeOp, it.replaceDoc, nil)
 				if ierr == nil && len(ires) == 1 {
 					it.matched = ires[0].Matched
 					it.modified = ires[0].Modified
@@ -1162,10 +1226,32 @@ func (coord *collectionSchemaCoordinator) drainNativeUpdateCommitPending() {
 	}
 }
 
-func (c *Collection) nativeUpdateDocumentSingle(id []byte, update func([]byte) ([]byte, bool, error)) (bool, bool, error) {
+func (c *Collection) nativeUpdateDocumentSingle(id []byte, update func([]byte) ([]byte, bool, error), changeOp ChangeOperationType, replaceDoc []byte) (bool, bool, error) {
 	var lastErr error
 	for attempt := 0; attempt < maxCollectionMutationRetries; attempt++ {
-		results, err := c.nativeUpdateBatch([]UpdateBatchItem{{DocumentID: id, Update: update}})
+		items := [...]UpdateBatchItem{{DocumentID: id, Update: update}}
+		var results []UpdateBatchResult
+		var err error
+		if changeOp == ChangeOpReplace {
+			if c.manager.isClosing() {
+				return false, false, backenddb.ErrClosed
+			}
+			lockVector, _, lockErr := c.prepareNativeProducerMutationLock()
+			if lockErr != nil {
+				err = lockErr
+			} else {
+				tx, txErr := c.nativeJSON.beginPreparedPooled(c.name)
+				if txErr != nil {
+					lockVector.unlock()
+					err = txErr
+				} else {
+					results, _, err = c.finishPreparedNativeUpdateBatchWithJournalDstChangeStream(tx, items[:], updateBatchModeAny, nil, nil, nil, nil, changeOp, replaceDoc, nil)
+					lockVector.unlock()
+				}
+			}
+		} else {
+			results, err = c.nativeUpdateBatch(items[:])
+		}
 		if nativeSingleMutationRetryable(err) {
 			lastErr = err
 			waitBeforeCollectionMutationRetry(attempt)

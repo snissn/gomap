@@ -156,10 +156,10 @@ func (c *Collection) nativeInsertBatchWithJournal(ids, documents [][]byte, reque
 }
 
 func (c *Collection) nativeInsertBatchWithJournalTrusted(ids, documents [][]byte, requested *CollectionInsertStats, projection *trustedFloat32Projection, returnResultIDs, retryProjectedGeneration, trustedBSON bool, journal *nativeOperationJournal) (outIDs [][]byte, outErr error) {
-	csCaptured := c != nil && c.manager != nil && c.manager.changeStreamEnabled()
-	if csCaptured {
-		c.manager.changeStreamCommitMu.Lock()
-		defer c.manager.changeStreamCommitMu.Unlock()
+	var csCaptured, csExclusive bool
+	if c != nil && c.manager != nil {
+		csCaptured, csExclusive = c.manager.enterChangeStreamCommit()
+		defer c.manager.exitChangeStreamCommit(csExclusive)
 	}
 	defer func() {
 		installed := outErr == nil || (journal != nil && journal.completion.Installed())
@@ -534,10 +534,10 @@ func (v *CollectionReadView) fetchNativeDocuments(ids [][]byte, opts DocumentFet
 // The existing public encoder uses the SAME private native transaction. Learned
 // IDs become caller state only after original publication succeeds.
 func (c *Collection) nativeInsertTemplateBatch(ids, documents [][]byte, encoder *TemplateV1Encoder) (result [][]byte, resultErr error) {
-	csCaptured := c != nil && c.manager != nil && c.manager.changeStreamEnabled()
-	if csCaptured {
-		c.manager.changeStreamCommitMu.Lock()
-		defer c.manager.changeStreamCommitMu.Unlock()
+	var csCaptured, csExclusive bool
+	if c != nil && c.manager != nil {
+		csCaptured, csExclusive = c.manager.enterChangeStreamCommit()
+		defer c.manager.exitChangeStreamCommit(csExclusive)
 	}
 	committed := false
 	defer func() {

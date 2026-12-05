@@ -286,6 +286,8 @@ type updateBatchItem struct {
 	hasBSONSet                    bool
 	allowTemplateV1StoredDocument bool
 	trustedRowSchema              bool
+	changeOp                      ChangeOperationType
+	replaceDoc                    []byte
 }
 
 func newBSONSetUpdateBatchItem(documentID []byte, spec bsonSetUpdate) updateBatchItem {
@@ -453,7 +455,7 @@ type CollectionManager struct {
 	txnEvictedSeq  uint64
 
 	changeStreamActive   atomic.Bool
-	changeStreamCommitMu sync.Mutex
+	changeStreamCommitMu sync.RWMutex
 	changeStreamInitMu   sync.Mutex
 	changeStreams        *changeStreamHub
 }
@@ -5388,11 +5390,6 @@ func (c *Collection) Insert(id, document []byte) ([]byte, error) {
 	if c.db == nil {
 		return nil, errCollectionDBNil
 	}
-	csCaptured := c != nil && c.manager != nil && c.manager.changeStreamEnabled()
-	if csCaptured {
-		c.manager.changeStreamCommitMu.Lock()
-		defer c.manager.changeStreamCommitMu.Unlock()
-	}
 	if err := c.ensureWriteDomainOpen(); err != nil {
 		return nil, err
 	}
@@ -5418,13 +5415,10 @@ func (c *Collection) Insert(id, document []byte) ([]byte, error) {
 				return nil, err
 			}
 		}
-		insertedID, delegated, err := c.insertOneNoIndexBuffered(id, document, &admission, csCaptured)
-		if err == nil && !delegated && csCaptured {
-			c.manager.emitChangeEvent(ChangeOpInsert, c.name, insertedID, document, c.currentDocumentFormat())
-		}
+		insertedID, _, err := c.insertOneNoIndexBuffered(id, document, &admission, false)
 		return insertedID, err
 	}
-	return c.insertOneViaBatchSchemaLocked(id, document, csCaptured)
+	return c.insertOneViaBatchSchemaLocked(id, document, false)
 }
 
 // Flush publishes buffered collection-local writes for visibility and drains
@@ -5643,6 +5637,7 @@ func (c *Collection) insertOneNoIndexBuffered(id, document []byte, admission *co
 	if coord != nil {
 		coord.liveDocCount.beginMutation()
 	}
+	csCaptured, csExclusive := c.manager.enterChangeStreamCommit()
 	domain.storagePolicy = plannerOptions.dataStoragePolicy
 	resultID := bytes.Clone(id)
 	domain.table.SetEntry(resultID, document, page.ValuePtr{}, node.FlagInline)
@@ -5653,6 +5648,10 @@ func (c *Collection) insertOneNoIndexBuffered(id, document []byte, admission *co
 	if coord != nil {
 		coord.liveDocCount.endMutation(1)
 	}
+	if csCaptured {
+		c.manager.emitChangeEvent(ChangeOpInsert, c.name, resultID, document, c.currentDocumentFormat())
+	}
+	c.manager.exitChangeStreamCommit(csExclusive)
 	domain.mu.Unlock()
 	return resultID, false, nil
 }
@@ -5943,6 +5942,13 @@ func (c *Collection) bufferNoIndexInsertBatch(
 	domain.writeGeneration++
 	if domain.primaryWriteIndex != nil {
 		domain.notePrimaryWriteKeysLocked(resultIDs, domain.writeGeneration)
+	}
+	if !execOpts.skipChangeStreamEmit && len(documents) > 0 {
+		csCaptured, csExclusive := c.manager.enterChangeStreamCommit()
+		if csCaptured {
+			c.emitInsertBatchChangeEvents(resultIDs, ids, documents)
+		}
+		c.manager.exitChangeStreamCommit(csExclusive)
 	}
 	execOpts.templateEncoder.learnTemplateV1Templates(c, learnedTemplates)
 	c.recordInsertBatchStats(CollectionInsertStats{
@@ -6635,7 +6641,15 @@ func (c *Collection) bufferIndexedInsertPlanLocked(snap *backenddb.Snapshot, cat
 		domain.typedReceipts = append(domain.typedReceipts, typedReceipt)
 	}
 	if plan.directBufferedInsert != nil {
-		return c.bufferDirectIndexedInsertPlanLocked(domain, catalog, plan, columnDocuments, fullDocumentOverlay, preparedTextInserts, columnCommandBytes, rawDocumentBytes, publicationBytes, commandWALLSN, releaseCommandWALRawStage)
+		elapsed, err = c.bufferDirectIndexedInsertPlanLocked(domain, catalog, plan, columnDocuments, fullDocumentOverlay, preparedTextInserts, columnCommandBytes, rawDocumentBytes, publicationBytes, commandWALLSN, releaseCommandWALRawStage)
+		if (err == nil || backenddb.CommitPublicationAccepted(err) || errors.Is(err, ErrCommitAmbiguous)) && !plan.skipChangeStreamEmit && len(plan.changeStreamDocs) > 0 {
+			csCaptured, csExclusive := c.manager.enterChangeStreamCommit()
+			if csCaptured {
+				c.emitInsertBatchChangeEvents(plan.resultIDs, plan.changeStreamIDs, plan.changeStreamDocs)
+			}
+			c.manager.exitChangeStreamCommit(csExclusive)
+		}
+		return elapsed, err
 	}
 	autoFlushEnabled := bufferedIndexedAutoFlushEnabled(writeOptions)
 	uniqueIndexes := uniqueCollectionIndexNames(catalog.meta)
@@ -6768,19 +6782,25 @@ func (c *Collection) bufferIndexedInsertPlanLocked(snap *backenddb.Snapshot, cat
 		}
 		return 0, err
 	}
+	var flushElapsed time.Duration
 	if shouldFlushBufferedIndexedWrites(domain, writeOptions) {
-		flushElapsed, _, _, err := c.flushBufferedIndexedAfterThresholdLocked(domain, writeOptions)
+		flushElapsed, _, _, err = c.flushBufferedIndexedAfterThresholdLocked(domain, writeOptions)
 		if err != nil {
 			if takeCheckpoint {
 				rollbackBufferedIndexedDomain(domain, checkpoint)
 			}
 			return 0, err
 		}
-		resetCollectionTables(compactedObsolete)
-		return flushElapsed, nil
+	}
+	if !plan.skipChangeStreamEmit && len(plan.changeStreamDocs) > 0 {
+		csCaptured, csExclusive := c.manager.enterChangeStreamCommit()
+		if csCaptured {
+			c.emitInsertBatchChangeEvents(plan.resultIDs, plan.changeStreamIDs, plan.changeStreamDocs)
+		}
+		c.manager.exitChangeStreamCommit(csExclusive)
 	}
 	resetCollectionTables(compactedObsolete)
-	return 0, nil
+	return flushElapsed, nil
 }
 
 func (c *Collection) bufferDirectIndexedInsertPlanLocked(domain *collectionWriteDomain, catalog *collectionCatalog, plan *insertBatchPlan, columnDocuments []columnWriteDocument, fullDocumentOverlay *bufferedPrimaryOverlay, preparedTextInserts []preparedTextIndexInsert, columnCommandBytes, rawDocumentBytes, publicationBytes int64, commandWALLSN uint64, releaseCommandWALRawStage func()) (time.Duration, error) {
@@ -12413,6 +12433,7 @@ func (c *Collection) insertOneNoIndex(id, document []byte, csCaptured bool) ([]b
 	if coord != nil {
 		coord.liveDocCount.beginMutation()
 	}
+	csCaptured, csExclusive := c.manager.enterChangeStreamCommit()
 	newSystemRoot, rootIDs, err := c.db.PublishOrderedRootDeltaGroupWithSystemDeltaBuilder([]backenddb.OrderedRootDeltaPublishInput{{
 		BaseRoot:      baseRoot,
 		Iter:          iter,
@@ -12420,6 +12441,10 @@ func (c *Collection) insertOneNoIndex(id, document []byte, csCaptured bool) ([]b
 	}}, func(rootIDs []uint64) (iterator.UnsafeIterator, error) {
 		return c.buildRootDescriptorSystemDeltaIterator(baseCommitSeq, baseSystemRoot, []string{rootName}, map[string]uint64{rootName: baseRoot}, rootIDs)
 	})
+	if (err == nil || backenddb.CommitPublicationAccepted(err) || errors.Is(err, ErrCommitAmbiguous)) && csCaptured {
+		c.manager.emitChangeEvent(ChangeOpInsert, c.name, resultID, document, c.currentDocumentFormat())
+	}
+	c.manager.exitChangeStreamCommit(csExclusive)
 	if err != nil {
 		if coord != nil {
 			if backenddb.CommitPublicationAccepted(err) || errors.Is(err, ErrCommitAmbiguous) {
@@ -12453,10 +12478,8 @@ func (c *Collection) insertOneViaBatchWithCoverageLocked(id, document []byte, cs
 		admission = admissions[0]
 	}
 	ids, err := c.insertBatchWithCommandWALIntentSchemaLocked([][]byte{id}, [][]byte{document}, false, nil, nil, insertBatchExecutionOptions{
-		admission:               admission,
-		returnResultIDs:         true,
-		changeStreamCapturedSet: true,
-		changeStreamCaptured:    csCaptured,
+		admission:       admission,
+		returnResultIDs: true,
 	})
 	if err == nil {
 		err = commitAmbiguousError("InsertBatch vector index maintenance", c.notifyVectorIndexesUpsert(ids))
@@ -12483,21 +12506,14 @@ func (c *Collection) InsertBatch(ids, documents [][]byte) ([][]byte, error) {
 	if c != nil && c.nativeJSON != nil {
 		return c.nativeInsertBatch(ids, documents, true)
 	}
-	csCaptured := c != nil && c.manager != nil && c.manager.changeStreamEnabled()
-	if csCaptured {
-		c.manager.changeStreamCommitMu.Lock()
-		defer c.manager.changeStreamCommitMu.Unlock()
-	}
 	unlockSchema := c.lockCollectionSchemaRead()
 	defer unlockSchema()
 	admissionState := c.lockCollectionCommandWALAdmission()
 	admission := &admissionState
 	defer admission.unlock()
 	resultIDs, err := c.insertBatchWithCommandWALIntentSchemaLocked(ids, documents, false, nil, nil, insertBatchExecutionOptions{
-		admission:               admission,
-		returnResultIDs:         true,
-		changeStreamCapturedSet: true,
-		changeStreamCaptured:    csCaptured,
+		admission:       admission,
+		returnResultIDs: true,
 	})
 	if err == nil {
 		err = commitAmbiguousError("InsertBatch vector index maintenance", c.notifyVectorIndexesUpsert(resultIDs))
@@ -12535,11 +12551,6 @@ func (c *Collection) InsertBatchWithStatsValidatedFloat32Projection(ids, documen
 			return result, stats, err
 		}
 	}
-	csCaptured := c != nil && c.manager != nil && c.manager.changeStreamEnabled()
-	if csCaptured {
-		c.manager.changeStreamCommitMu.Lock()
-		defer c.manager.changeStreamCommitMu.Unlock()
-	}
 	unlockSchema := c.lockCollectionSchemaRead()
 	defer unlockSchema()
 	admissionState := c.lockCollectionCommandWALAdmission()
@@ -12550,8 +12561,6 @@ func (c *Collection) InsertBatchWithStatsValidatedFloat32Projection(ids, documen
 		returnResultIDs:          true,
 		insertStats:              &stats,
 		trustedFloat32Projection: projection,
-		changeStreamCapturedSet:  true,
-		changeStreamCaptured:     csCaptured,
 	})
 	if err == nil {
 		err = commitAmbiguousError("InsertBatchWithStatsValidatedFloat32Projection vector index maintenance", c.notifyVectorIndexesUpsert(resultIDs))
@@ -12565,11 +12574,6 @@ func (c *Collection) insertBatchWithStats(ids, documents [][]byte) ([][]byte, Co
 		ids, err := c.nativeInsertBatchWithStats(ids, documents, &stats)
 		return ids, stats, err
 	}
-	csCaptured := c != nil && c.manager != nil && c.manager.changeStreamEnabled()
-	if csCaptured {
-		c.manager.changeStreamCommitMu.Lock()
-		defer c.manager.changeStreamCommitMu.Unlock()
-	}
 	unlockSchema := c.lockCollectionSchemaRead()
 	defer unlockSchema()
 	admissionState := c.lockCollectionCommandWALAdmission()
@@ -12577,11 +12581,9 @@ func (c *Collection) insertBatchWithStats(ids, documents [][]byte) ([][]byte, Co
 	defer admission.unlock()
 	var stats CollectionInsertStats
 	resultIDs, err := c.insertBatchWithCommandWALIntentSchemaLocked(ids, documents, false, nil, nil, insertBatchExecutionOptions{
-		admission:               admission,
-		returnResultIDs:         true,
-		insertStats:             &stats,
-		changeStreamCapturedSet: true,
-		changeStreamCaptured:    csCaptured,
+		admission:       admission,
+		returnResultIDs: true,
+		insertStats:     &stats,
 	})
 	if err == nil {
 		err = commitAmbiguousError("InsertBatch vector index maintenance", c.notifyVectorIndexesUpsert(resultIDs))
@@ -12604,11 +12606,6 @@ func (c *Collection) insertBatchWithTemplateV1EncoderTrusted(ids, documents [][]
 	if c != nil && c.nativeJSON != nil {
 		return c.nativeInsertTemplateBatch(ids, documents, encoder)
 	}
-	csCaptured := c != nil && c.manager != nil && c.manager.changeStreamEnabled()
-	if csCaptured {
-		c.manager.changeStreamCommitMu.Lock()
-		defer c.manager.changeStreamCommitMu.Unlock()
-	}
 	unlockSchema := c.lockCollectionSchemaRead()
 	defer unlockSchema()
 	admissionState := c.lockCollectionCommandWALAdmission()
@@ -12616,11 +12613,9 @@ func (c *Collection) insertBatchWithTemplateV1EncoderTrusted(ids, documents [][]
 	defer admission.unlock()
 	needResultIDs := !trustedRowSchema || len(c.currentMeta().VectorIndexes) > 0
 	resultIDs, err := c.insertBatchWithCommandWALIntentSchemaLocked(ids, documents, false, encoder, nil, insertBatchExecutionOptions{
-		admission:               admission,
-		returnResultIDs:         needResultIDs,
-		trustedRowSchema:        trustedRowSchema,
-		changeStreamCapturedSet: true,
-		changeStreamCaptured:    csCaptured,
+		admission:        admission,
+		returnResultIDs:  needResultIDs,
+		trustedRowSchema: trustedRowSchema,
 	})
 	if err == nil && len(resultIDs) > 0 {
 		err = commitAmbiguousError("InsertBatchWithTemplateV1Encoder vector index maintenance", c.notifyVectorIndexesUpsert(resultIDs))
@@ -12636,21 +12631,14 @@ func (c *Collection) InsertBatchValidatedBSON(ids, documents [][]byte) ([][]byte
 	if c != nil && c.nativeJSON != nil {
 		return c.nativeInsertBatchWithJournalTrusted(ids, documents, nil, nil, true, false, true, nil)
 	}
-	csCaptured := c != nil && c.manager != nil && c.manager.changeStreamEnabled()
-	if csCaptured {
-		c.manager.changeStreamCommitMu.Lock()
-		defer c.manager.changeStreamCommitMu.Unlock()
-	}
 	unlockSchema := c.lockCollectionSchemaRead()
 	defer unlockSchema()
 	admissionState := c.lockCollectionCommandWALAdmission()
 	admission := &admissionState
 	defer admission.unlock()
 	resultIDs, err := c.insertBatchWithCommandWALIntentSchemaLocked(ids, documents, true, nil, nil, insertBatchExecutionOptions{
-		admission:               admission,
-		returnResultIDs:         true,
-		changeStreamCapturedSet: true,
-		changeStreamCaptured:    csCaptured,
+		admission:       admission,
+		returnResultIDs: true,
 	})
 	if err == nil {
 		err = commitAmbiguousError("InsertBatchValidatedBSON vector index maintenance", c.notifyVectorIndexesUpsert(resultIDs))
@@ -12887,21 +12875,14 @@ func (c *Collection) NativewireInsertBatchNoResultIDs(ids, documents [][]byte, t
 		_, err := c.nativeInsertBatchWithResultIDs(ids, documents, nil, nil, false, false)
 		return err
 	}
-	csCaptured := c != nil && c.manager != nil && c.manager.changeStreamEnabled()
-	if csCaptured {
-		c.manager.changeStreamCommitMu.Lock()
-		defer c.manager.changeStreamCommitMu.Unlock()
-	}
 	unlockSchema := c.lockCollectionSchemaRead()
 	defer unlockSchema()
 	admissionState := c.lockCollectionCommandWALAdmission()
 	admission := &admissionState
 	defer admission.unlock()
 	_, err := c.insertBatchWithCommandWALIntentSchemaLocked(ids, documents, trustedValidBSON, nil, nil, insertBatchExecutionOptions{
-		admission:               admission,
-		returnResultIDs:         false,
-		changeStreamCapturedSet: true,
-		changeStreamCaptured:    csCaptured,
+		admission:       admission,
+		returnResultIDs: false,
 	})
 	if err == nil {
 		if trustedValidBSON {
@@ -12928,8 +12909,7 @@ func (c *Collection) insertBatchSchemaLocked(ids, documents [][]byte, trustedVal
 type insertBatchExecutionOptions struct {
 	admission                *collectionCommandWALAdmission
 	borrowMutation           bool
-	changeStreamCapturedSet  bool
-	changeStreamCaptured     bool
+	skipChangeStreamEmit     bool
 	splitInsert              *splitInsertPublicationV1
 	returnResultIDs          bool
 	insertStats              *CollectionInsertStats
@@ -12951,19 +12931,15 @@ func (c *Collection) recordInsertBatchStats(stats CollectionInsertStats, execOpt
 }
 
 func (c *Collection) insertBatchWithCommandWALIntent(ids, documents [][]byte, trustedValidBSON bool, templateEncoder *TemplateV1Encoder, commandWALIntent *backenddb.CommandWALIntent, execOpts insertBatchExecutionOptions) ([][]byte, error) {
-	csCaptured := commandWALIntent == nil && c != nil && c.manager != nil && c.manager.changeStreamEnabled()
-	if csCaptured {
-		c.manager.changeStreamCommitMu.Lock()
-		defer c.manager.changeStreamCommitMu.Unlock()
-	}
 	unlockSchema := c.lockCollectionSchemaRead()
 	defer unlockSchema()
 	admissionState := c.lockCollectionCommandWALAdmission()
 	admission := &admissionState
 	defer admission.unlock()
 	execOpts.admission = admission
-	execOpts.changeStreamCapturedSet = true
-	execOpts.changeStreamCaptured = csCaptured
+	if commandWALIntent != nil {
+		execOpts.skipChangeStreamEmit = true
+	}
 	return c.insertBatchWithCommandWALIntentSchemaLocked(ids, documents, trustedValidBSON, templateEncoder, commandWALIntent, execOpts)
 }
 
@@ -12977,15 +12953,11 @@ func (c *Collection) insertBatchWithCommandWALIntentSchemaLocked(ids, documents 
 		}
 		return c.nativeInsertBatch(ids, documents, false)
 	}
-	csCaptured := execOpts.changeStreamCaptured
-	if !execOpts.changeStreamCapturedSet {
-		csCaptured = commandWALIntent == nil && c != nil && c.manager != nil && c.manager.changeStreamEnabled()
+	if commandWALIntent != nil {
+		execOpts.skipChangeStreamEmit = true
 	}
 	defer func() {
 		resultErr = c.invalidateVectorIndexCoverageOnAcceptedMutation(resultErr)
-		if (resultErr == nil || backenddb.CommitPublicationAccepted(resultErr)) && csCaptured && c != nil && len(documents) > 0 {
-			c.emitInsertBatchChangeEvents(resultIDs, ids, documents)
-		}
 	}()
 
 	if c == nil {
@@ -13440,6 +13412,9 @@ func (c *Collection) insertBatchOnceWithOptimisticPlanning(ids, documents [][]by
 	updateInsertBatchBaseRootIDs(rootNames, baseRootIDs, currentCatalog)
 	pinCommitSeq := snapshotCommitSeq(pin)
 	pinSystemRoot := snapshotSystemRoot(pin)
+	plan.skipChangeStreamEmit = execOpts.skipChangeStreamEmit
+	plan.changeStreamIDs = ids
+	plan.changeStreamDocs = documents
 	bufferFlushElapsed, err := c.bufferIndexedInsertPlanLocked(pin, currentCatalog, pinCommitSeq, pinSystemRoot, plan, nil, nil, nil, 0, nil, false, nil)
 	_ = pin.Close()
 	if err != nil {
@@ -14014,6 +13989,9 @@ func (c *Collection) insertBatchOnceWithLockState(
 			}
 			defer unlockCommandWALStage()
 		}
+		plan.skipChangeStreamEmit = execOpts.skipChangeStreamEmit
+		plan.changeStreamIDs = ids
+		plan.changeStreamDocs = documents
 		bufferFlushElapsed, err := c.bufferIndexedInsertPlanLocked(pin, currentCatalog, pinCommitSeq, pinSystemRoot, plan, columnDocuments, fullDocumentOverlay, preparedTextInserts, columnCommandBytes, bufferedCommandWALIntent, bufferedCommandWALIntent != nil && c.db != nil, releaseCommandWALRawStage)
 		_ = pin.Close()
 		if err != nil {
@@ -14180,6 +14158,10 @@ func (c *Collection) insertBatchOnceWithLockState(
 	var rootIDs []uint64
 	var publishMeta CollectionMeta
 	var publishRootNames []string
+	var csCaptured, csExclusive bool
+	if !execOpts.skipChangeStreamEmit && len(documents) > 0 {
+		csCaptured, csExclusive = c.manager.enterChangeStreamCommit()
+	}
 	if columnStoreWriteEnabled(meta) {
 		err = c.withCommandWALPublishCoordinatorAdmission(commandWALIntent, execOpts.admission, func() error {
 			return c.validateMutationRootDescriptors(pin.Pager(), snapshotUserRoot(pin), baseSystemRoot, baseCommitSeq)
@@ -14230,6 +14212,12 @@ func (c *Collection) insertBatchOnceWithLockState(
 		}
 	}
 	plan.stats.Publish = time.Since(publishStart)
+	if !execOpts.skipChangeStreamEmit && len(documents) > 0 {
+		if (err == nil || backenddb.CommitPublicationAccepted(err) || errors.Is(err, ErrCommitAmbiguous)) && csCaptured {
+			c.emitInsertBatchChangeEvents(plan.resultIDs, ids, documents)
+		}
+		c.manager.exitChangeStreamCommit(csExclusive)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -15216,6 +15204,10 @@ func (c *Collection) insertBatchNoIndex(
 		}
 		var publishMeta CollectionMeta
 		var publishRootNames []string
+		var csCaptured, csExclusive bool
+		if !execOpts.skipChangeStreamEmit && len(documents) > 0 {
+			csCaptured, csExclusive = c.manager.enterChangeStreamCommit()
+		}
 		err = c.withCommandWALPublishCoordinatorAdmission(commandWALIntent, execOpts.admission, func() error {
 			return c.validateMutationRootDescriptors(snap.Pager(), snapshotUserRoot(snap), baseSystemRoot, baseCommitSeq)
 		}, func() error {
@@ -15262,6 +15254,16 @@ func (c *Collection) insertBatchNoIndex(
 			return err
 		})
 		stats.Publish = time.Since(publishStart)
+		if !execOpts.skipChangeStreamEmit && len(documents) > 0 {
+			if (err == nil || backenddb.CommitPublicationAccepted(err) || errors.Is(err, ErrCommitAmbiguous)) && csCaptured {
+				emitDocs := documents
+				if len(execOpts.rawCommandDocuments) == len(documents) {
+					emitDocs = execOpts.rawCommandDocuments
+				}
+				c.emitInsertBatchChangeEvents(resultIDs, ids, emitDocs)
+			}
+			c.manager.exitChangeStreamCommit(csExclusive)
+		}
 		if err != nil {
 			if execOpts.prepared != nil && errors.Is(err, backenddb.ErrOrderedRootDeltaMaterializationLimit) {
 				return nil, fmt.Errorf("%w: ordered root delta: %v", ErrPreparedInsertResourceLimit, err)
@@ -15281,6 +15283,10 @@ func (c *Collection) insertBatchNoIndex(
 		return maybeInsertBatchResultIDs(resultIDs, execOpts), nil
 	}
 
+	var csCaptured, csExclusive bool
+	if !execOpts.skipChangeStreamEmit && len(documents) > 0 {
+		csCaptured, csExclusive = c.manager.enterChangeStreamCommit()
+	}
 	if commandWALIntent != nil {
 		err = c.withCommandWALPublishCoordinatorAdmission(commandWALIntent, execOpts.admission, func() error {
 			return c.validateMutationRootDescriptors(snap.Pager(), snapshotUserRoot(snap), baseSystemRoot, baseCommitSeq)
@@ -15307,6 +15313,16 @@ func (c *Collection) insertBatchNoIndex(
 		})
 	}
 	stats.Publish = time.Since(publishStart)
+	if !execOpts.skipChangeStreamEmit && len(documents) > 0 {
+		if (err == nil || backenddb.CommitPublicationAccepted(err) || errors.Is(err, ErrCommitAmbiguous)) && csCaptured {
+			emitDocs := documents
+			if len(execOpts.rawCommandDocuments) == len(documents) {
+				emitDocs = execOpts.rawCommandDocuments
+			}
+			c.emitInsertBatchChangeEvents(resultIDs, ids, emitDocs)
+		}
+		c.manager.exitChangeStreamCommit(csExclusive)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -15402,26 +15418,8 @@ func (c *Collection) DeleteDocumentIf(documentID []byte, predicate func(current 
 }
 
 func (c *Collection) deleteDocumentIf(documentID []byte, predicate func(current []byte) (bool, error)) (bool, error) {
-	csCaptured := c != nil && c.manager != nil && c.manager.changeStreamEnabled()
-	// Do not hold changeStreamCommitMu across user predicate callbacks to avoid
-	// deadlocking if the callback mutates another collection on the same manager.
-	holdCommitMu := csCaptured && predicate == nil
-	if holdCommitMu {
-		c.manager.changeStreamCommitMu.Lock()
-		defer c.manager.changeStreamCommitMu.Unlock()
-	}
 	if c != nil && c.nativeJSON != nil {
-		deleted, err := c.nativeDeleteDocumentIf(documentID, predicate)
-		if (err == nil || backenddb.CommitPublicationAccepted(err) || errors.Is(err, ErrCommitAmbiguous)) && deleted && csCaptured {
-			if !holdCommitMu {
-				c.manager.changeStreamCommitMu.Lock()
-			}
-			c.manager.emitChangeEvent(ChangeOpDelete, c.name, documentID, nil, c.currentDocumentFormat())
-			if !holdCommitMu {
-				c.manager.changeStreamCommitMu.Unlock()
-			}
-		}
-		return deleted, err
+		return c.nativeDeleteDocumentIf(documentID, predicate)
 	}
 	if c == nil {
 		return false, errCollectionNil
@@ -15476,19 +15474,6 @@ func (c *Collection) deleteDocumentIf(documentID []byte, predicate func(current 
 			err = commitAmbiguousError("DeleteDocument vector index maintenance", c.notifyVectorIndexesDelete([][]byte{documentID}))
 		}
 		err = c.invalidateVectorIndexCoverageOnAcceptedMutation(err)
-		if (committed || (deleted && (backenddb.CommitPublicationAccepted(err) || errors.Is(err, ErrCommitAmbiguous)))) && csCaptured {
-			if !holdCommitMu {
-				if mutationLocked {
-					unlockMutation.Unlock()
-					mutationLocked = false
-				}
-				c.manager.changeStreamCommitMu.Lock()
-			}
-			c.manager.emitChangeEvent(ChangeOpDelete, c.name, documentID, nil, c.currentDocumentFormat())
-			if !holdCommitMu {
-				c.manager.changeStreamCommitMu.Unlock()
-			}
-		}
 		return deleted, err
 	}
 	return false, collectionMutationRetryExhausted(lastErr)
@@ -15503,13 +15488,8 @@ func (c *Collection) deleteDocumentIf(documentID []byte, predicate func(current 
 // delete batch recoverable as one mutation boundary. Pre-commit errors expose no
 // partial batch; post-commit failures must be commit-ambiguous.
 func (c *Collection) DeleteBatch(documentIDs [][]byte) (int, error) {
-	csCaptured := c != nil && c.manager != nil && c.manager.changeStreamEnabled()
-	if csCaptured {
-		c.manager.changeStreamCommitMu.Lock()
-		defer c.manager.changeStreamCommitMu.Unlock()
-	}
 	if c != nil && c.nativeJSON != nil {
-		return c.nativeDeleteBatch(documentIDs, csCaptured)
+		return c.nativeDeleteBatch(documentIDs)
 	}
 	if c == nil {
 		return 0, errCollectionNil
@@ -15562,12 +15542,7 @@ func (c *Collection) DeleteBatch(documentIDs [][]byte) (int, error) {
 			return 0, err
 		}
 	}
-	var deletedIDs [][]byte
-	var deletedIDsOut *[][]byte
-	if csCaptured {
-		deletedIDsOut = &deletedIDs
-	}
-	deleted, err := c.deleteBatchWithCommandWALIntentOut(ids, nil, deletedIDsOut, admission)
+	deleted, err := c.deleteBatchWithCommandWALIntentOut(ids, nil, nil, admission)
 	committed := err == nil && deleted > 0
 	if committed {
 		unlockMutation.Unlock()
@@ -15575,9 +15550,6 @@ func (c *Collection) DeleteBatch(documentIDs [][]byte) (int, error) {
 		err = commitAmbiguousError("DeleteBatch vector index maintenance", c.notifyVectorIndexesDelete(ids))
 	}
 	err = c.invalidateVectorIndexCoverageOnAcceptedMutation(err)
-	if (committed || (deleted > 0 && (backenddb.CommitPublicationAccepted(err) || errors.Is(err, ErrCommitAmbiguous)))) && len(deletedIDs) > 0 && csCaptured {
-		c.emitDeleteBatchChangeEvents(deletedIDs)
-	}
 	return deleted, err
 }
 
@@ -15686,6 +15658,7 @@ func (c *Collection) deleteBatchWithCommandWALIntentOut(ids [][]byte, commandWAL
 }
 
 func (c *Collection) deleteBatchOnce(documentIDs [][]byte, commandWALIntent *backenddb.CommandWALIntent, deletedIDsOut *[][]byte, admissions ...*collectionCommandWALAdmission) (int, error) {
+	isReplay := commandWALIntent != nil
 	admission := collectionCommandWALAdmissionArgument(admissions)
 	snap := c.db.AcquireSnapshot()
 	if snap == nil {
@@ -15915,7 +15888,11 @@ func (c *Collection) deleteBatchOnce(documentIDs [][]byte, commandWALIntent *bac
 		}
 	}
 	if !commandWALActive && len(c.currentMeta().TextIndexes) == 0 {
-		if buffered, err := c.bufferIndexedDeleteTablesLocked(catalog, baseCommitSeq, baseSystemRoot, rootNames, baseRootIDs, policies, deltaTables, len(existing)); buffered || err != nil {
+		var emitIDs [][]byte
+		if !isReplay {
+			emitIDs = deleteIDs
+		}
+		if buffered, err := c.bufferIndexedDeleteTablesLocked(catalog, baseCommitSeq, baseSystemRoot, rootNames, baseRootIDs, policies, deltaTables, len(existing), emitIDs); buffered || err != nil {
 			_ = snap.Close()
 			if err != nil {
 				resetCollectionTables(deltaTables)
@@ -15958,6 +15935,10 @@ func (c *Collection) deleteBatchOnce(documentIDs [][]byte, commandWALIntent *bac
 	}
 	var newSystemRoot uint64
 	var rootIDs []uint64
+	var csCaptured, csExclusive bool
+	if !isReplay {
+		csCaptured, csExclusive = c.manager.enterChangeStreamCommit()
+	}
 	if columnStoreWriteEnabled(c.currentMeta()) {
 		var publishMeta CollectionMeta
 		var publishRootNames []string
@@ -15967,6 +15948,12 @@ func (c *Collection) deleteBatchOnce(documentIDs [][]byte, commandWALIntent *bac
 			newSystemRoot, rootIDs, publishMeta, publishRootNames, err = c.publishRootDeltaBatchGroupMaybeColumn(ordered, nil, immediateColumnInput)
 			return err
 		})
+		if !isReplay {
+			if (err == nil || backenddb.CommitPublicationAccepted(err) || errors.Is(err, ErrCommitAmbiguous)) && csCaptured {
+				c.emitDeleteBatchChangeEvents(deleteIDs)
+			}
+			c.manager.exitChangeStreamCommit(csExclusive)
+		}
 		cleanupDeltas()
 		if err != nil {
 			return 0, err
@@ -15999,6 +15986,12 @@ func (c *Collection) deleteBatchOnce(documentIDs [][]byte, commandWALIntent *bac
 			return c.buildRootDescriptorSystemDeltaIterator(baseCommitSeq, baseSystemRoot, rootNames, baseRootIDs, rootIDs)
 		})
 	}
+	if !isReplay {
+		if (err == nil || backenddb.CommitPublicationAccepted(err) || errors.Is(err, ErrCommitAmbiguous)) && csCaptured {
+			c.emitDeleteBatchChangeEvents(deleteIDs)
+		}
+		c.manager.exitChangeStreamCommit(csExclusive)
+	}
 	cleanupDeltas()
 	if err != nil {
 		return 0, err
@@ -16018,6 +16011,7 @@ func (c *Collection) deleteBatchOnce(documentIDs [][]byte, commandWALIntent *bac
 }
 
 func (c *Collection) deleteDocumentOnce(documentID []byte, predicate func(current []byte) (bool, error), commandWALIntent *backenddb.CommandWALIntent, admissions ...*collectionCommandWALAdmission) (deleted bool, resultErr error) {
+	isReplay := commandWALIntent != nil
 	if coord := c.collectionSchemaCoordinator(); coord != nil {
 		coord.liveDocCount.beginMutation()
 		defer func() {
@@ -16256,7 +16250,13 @@ func (c *Collection) deleteDocumentOnce(documentID []byte, predicate func(curren
 		return false, err
 	}
 	if !commandWALActive && len(c.currentMeta().TextIndexes) == 0 {
-		if buffered, err := c.bufferIndexedDeleteTablesLocked(catalog, baseCommitSeq, baseSystemRoot, rootNames, baseRootIDs, policies, deltaTables, 1); buffered || err != nil {
+		var emitIDs [][]byte
+		if !isReplay {
+			var singleID [1][]byte
+			singleID[0] = documentID
+			emitIDs = singleID[:]
+		}
+		if buffered, err := c.bufferIndexedDeleteTablesLocked(catalog, baseCommitSeq, baseSystemRoot, rootNames, baseRootIDs, policies, deltaTables, 1, emitIDs); buffered || err != nil {
 			_ = snap.Close()
 			if err != nil {
 				resetCollectionTables(deltaTables)
@@ -16301,6 +16301,10 @@ func (c *Collection) deleteDocumentOnce(documentID []byte, predicate func(curren
 	var rootIDs []uint64
 	var publishMeta CollectionMeta
 	var publishRootNames []string
+	var csCaptured, csExclusive bool
+	if !isReplay {
+		csCaptured, csExclusive = c.manager.enterChangeStreamCommit()
+	}
 	if columnStoreWriteEnabled(c.currentMeta()) {
 		err = c.withCommandWALPublishCoordinatorAdmission(commandWALIntent, admission, func() error {
 			return c.validateRootDescriptorSystemDeltaForMeta(c.currentMeta(), baseCommitSeq, baseSystemRoot, rootNames, baseRootIDs)
@@ -16326,6 +16330,12 @@ func (c *Collection) deleteDocumentOnce(documentID []byte, predicate func(curren
 		newSystemRoot, rootIDs, err = c.db.PublishOrderedRootDeltaBatchGroupWithSystemDeltaBuilder(ordered, func(rootIDs []uint64) (iterator.UnsafeIterator, error) {
 			return c.buildRootDescriptorSystemDeltaIterator(baseCommitSeq, baseSystemRoot, rootNames, baseRootIDs, rootIDs)
 		})
+	}
+	if !isReplay {
+		if (err == nil || backenddb.CommitPublicationAccepted(err) || errors.Is(err, ErrCommitAmbiguous)) && csCaptured {
+			c.manager.emitChangeEvent(ChangeOpDelete, c.name, documentID, nil, c.currentDocumentFormat())
+		}
+		c.manager.exitChangeStreamCommit(csExclusive)
 	}
 	cleanupDeltas()
 	if err != nil {
@@ -16387,32 +16397,8 @@ func (c *Collection) Update(documentID []byte, update func(current []byte) (repl
 }
 
 func (c *Collection) updateWithChangeOp(documentID []byte, update func(current []byte) (replacement []byte, changed bool, err error), changeOp ChangeOperationType, replaceDoc []byte) (bool, bool, error) {
-	csCaptured := c != nil && c.manager != nil && c.manager.changeStreamEnabled()
-	// Do not hold changeStreamCommitMu across user update callbacks (Update);
-	// ReplaceDocument uses an internal non-user callback and can hold it safely.
-	holdCommitMu := csCaptured && changeOp == ChangeOpReplace
-	if holdCommitMu {
-		c.manager.changeStreamCommitMu.Lock()
-		defer c.manager.changeStreamCommitMu.Unlock()
-	}
-	emitUpdate := func() {
-		if !csCaptured {
-			return
-		}
-		if !holdCommitMu {
-			c.manager.changeStreamCommitMu.Lock()
-		}
-		c.manager.emitChangeEvent(changeOp, c.name, documentID, replaceDoc, c.currentDocumentFormat())
-		if !holdCommitMu {
-			c.manager.changeStreamCommitMu.Unlock()
-		}
-	}
 	if c != nil && c.nativeJSON != nil {
-		matched, modified, err := c.nativeUpdateDocument(documentID, update)
-		if (err == nil || backenddb.CommitPublicationAccepted(err) || errors.Is(err, ErrCommitAmbiguous)) && modified {
-			emitUpdate()
-		}
-		return matched, modified, err
+		return c.nativeUpdateDocument(documentID, update, changeOp, replaceDoc)
 	}
 	if err := validateCollectionUpdateInput(c, documentID, update); err != nil {
 		return false, false, err
@@ -16432,6 +16418,8 @@ func (c *Collection) updateWithChangeOp(documentID []byte, update func(current [
 				DocumentID: bytes.Clone(documentID),
 				Update:     update,
 			},
+			changeOp:   changeOp,
+			replaceDoc: replaceDoc,
 		}}, updateBatchModeAny, nil, admission)
 		if err != nil {
 			return false, false, c.invalidateVectorIndexCoverageOnAcceptedMutation(err)
@@ -16439,14 +16427,10 @@ func (c *Collection) updateWithChangeOp(documentID []byte, update func(current [
 		if len(results) != 1 {
 			return false, false, fmt.Errorf("collections: update result count %d for single command WAL update", len(results))
 		}
-		committed := results[0].Modified
-		if committed {
+		if results[0].Modified {
 			err = commitAmbiguousError("Update vector index maintenance", c.notifyVectorIndexesUpsert([][]byte{documentID}))
 		}
 		err = c.invalidateVectorIndexCoverageOnAcceptedMutation(err)
-		if committed {
-			emitUpdate()
-		}
 		return results[0].Matched, results[0].Modified, err
 	}
 	unlockSchema()
@@ -16454,20 +16438,17 @@ func (c *Collection) updateWithChangeOp(documentID []byte, update func(current [
 	var matched, modified bool
 	var err error
 	if combiner, domain := c.updateFastPathWithoutCreatingCombiner(); combiner != nil {
-		matched, modified, err = combiner.update(c, documentID, update, bsonSetUpdate{}, false)
+		matched, modified, err = combiner.updateWithChangeOp(c, documentID, update, bsonSetUpdate{}, false, changeOp, replaceDoc)
 	} else if domain != nil {
 		defer domain.finishInlineUpdateWithoutCombiner()
 		domain.observeUpdateCombineInline()
-		matched, modified, err = c.updateSingleInlineWithoutCombiner(domain, documentID, update, bsonSetUpdate{}, false)
+		matched, modified, err = c.updateSingleInlineItemWithoutCombinerChangeOp(domain, documentID, update, nil, false, false, bsonSetUpdate{}, false, changeOp, replaceDoc)
 	} else if combiner := c.updateCombiner(); combiner != nil {
-		matched, modified, err = combiner.update(c, documentID, update, bsonSetUpdate{}, false)
+		matched, modified, err = combiner.updateWithChangeOp(c, documentID, update, bsonSetUpdate{}, false, changeOp, replaceDoc)
 	} else {
-		matched, modified, err = c.updateDirect(documentID, update)
+		matched, modified, err = c.updateDirectWithChangeOp(documentID, update, changeOp, replaceDoc)
 	}
 	err = c.invalidateVectorIndexCoverageOnAcceptedMutation(err)
-	if (err == nil || backenddb.CommitPublicationAccepted(err) || errors.Is(err, ErrCommitAmbiguous)) && modified {
-		emitUpdate()
-	}
 	return matched, modified, err
 }
 
@@ -16505,12 +16486,18 @@ func validateCollectionUpdateDocumentInput(c *Collection, documentID []byte) err
 }
 
 func (c *Collection) updateDirect(documentID []byte, update func(current []byte) (replacement []byte, changed bool, err error), admissions ...*collectionCommandWALAdmission) (bool, bool, error) {
+	return c.updateDirectWithChangeOp(documentID, update, ChangeOpUpdate, nil, admissions...)
+}
+
+func (c *Collection) updateDirectWithChangeOp(documentID []byte, update func(current []byte) (replacement []byte, changed bool, err error), changeOp ChangeOperationType, replaceDoc []byte, admissions ...*collectionCommandWALAdmission) (bool, bool, error) {
 	if c.commandWALActive(nil) {
 		return c.updateDirectOwnedItem(updateBatchItem{
 			UpdateBatchItem: UpdateBatchItem{
 				DocumentID: bytes.Clone(documentID),
 				Update:     update,
 			},
+			changeOp:   changeOp,
+			replaceDoc: replaceDoc,
 		}, admissions...)
 	}
 	admission := collectionCommandWALAdmissionArgument(admissions)
@@ -16542,7 +16529,7 @@ func (c *Collection) updateDirect(documentID []byte, update func(current []byte)
 
 	var lastErr error
 	for attempt := 0; attempt < maxCollectionMutationRetries; attempt++ {
-		matched, modified, err := c.updateDocumentOnce(documentID, update, admission)
+		matched, modified, err := c.updateDocumentOnceApplyChangeOp(documentID, update, bsonSetUpdate{}, false, changeOp, replaceDoc, admission)
 		if isRetriableCollectionMutationError(err) {
 			lastErr = err
 			waitBeforeCollectionMutationRetry(attempt)
@@ -16650,15 +16637,8 @@ func (c *Collection) updateDirectBSONSet(documentID []byte, spec bsonSetUpdate, 
 // pre-commit unless explicitly documented otherwise and must expose no partial
 // batch. Post-commit failures must be commit-ambiguous for the whole batch.
 func (c *Collection) UpdateBatch(items []UpdateBatchItem) ([]UpdateBatchResult, error) {
-	csCaptured := c != nil && c.manager != nil && c.manager.changeStreamEnabled()
 	if c != nil && c.nativeJSON != nil {
-		results, err := c.nativeUpdateBatch(items)
-		if (err == nil || backenddb.CommitPublicationAccepted(err) || errors.Is(err, ErrCommitAmbiguous)) && csCaptured {
-			c.manager.changeStreamCommitMu.Lock()
-			c.emitUpdateBatchChangeEvents(items, results)
-			c.manager.changeStreamCommitMu.Unlock()
-		}
-		return results, err
+		return c.nativeUpdateBatch(items)
 	}
 	unlockSchema := c.lockCollectionSchemaRead()
 	defer unlockSchema()
@@ -16677,16 +16657,10 @@ func (c *Collection) UpdateBatch(items []UpdateBatchItem) ([]UpdateBatchResult, 
 	} else {
 		results, _, err = c.updateBatchSchemaLocked(items, updateBatchModeAny, admission)
 	}
-	committed := err == nil
-	if committed {
+	if err == nil {
 		err = commitAmbiguousError("UpdateBatch vector index maintenance", c.notifyVectorIndexesUpdateBatch(items, results))
 	}
 	err = c.invalidateVectorIndexCoverageOnAcceptedMutation(err)
-	if (committed || backenddb.CommitPublicationAccepted(err) || errors.Is(err, ErrCommitAmbiguous)) && csCaptured {
-		c.manager.changeStreamCommitMu.Lock()
-		c.emitUpdateBatchChangeEvents(items, results)
-		c.manager.changeStreamCommitMu.Unlock()
-	}
 	return results, err
 }
 
@@ -16696,15 +16670,8 @@ func (c *Collection) UpdateBatch(items []UpdateBatchItem) ([]UpdateBatchResult, 
 // present so callers can preserve ordered per-document update semantics. When
 // batched=false and err=nil, the returned results are zero-valued with len(items).
 func (c *Collection) UpdateBatchIfNoSecondaryUniqueIndexes(items []UpdateBatchItem) ([]UpdateBatchResult, bool, error) {
-	csCaptured := c != nil && c.manager != nil && c.manager.changeStreamEnabled()
 	if c != nil && c.nativeJSON != nil {
-		results, batched, err := c.nativeUpdateBatchMode(items, updateBatchModeNoSecondaryUniqueIndexes, nil)
-		if (err == nil || backenddb.CommitPublicationAccepted(err) || errors.Is(err, ErrCommitAmbiguous)) && batched && csCaptured {
-			c.manager.changeStreamCommitMu.Lock()
-			c.emitUpdateBatchChangeEvents(items, results)
-			c.manager.changeStreamCommitMu.Unlock()
-		}
-		return results, batched, err
+		return c.nativeUpdateBatchMode(items, updateBatchModeNoSecondaryUniqueIndexes, nil)
 	}
 	unlockSchema := c.lockCollectionSchemaRead()
 	defer unlockSchema()
@@ -16712,16 +16679,10 @@ func (c *Collection) UpdateBatchIfNoSecondaryUniqueIndexes(items []UpdateBatchIt
 	admission := &admissionState
 	defer admission.unlock()
 	results, batched, err := c.updateBatchSchemaLocked(items, updateBatchModeNoSecondaryUniqueIndexes, admission)
-	committed := err == nil && batched
-	if committed {
+	if err == nil && batched {
 		err = commitAmbiguousError("UpdateBatchIfNoSecondaryUniqueIndexes vector index maintenance", c.notifyVectorIndexesUpdateBatch(items, results))
 	}
 	err = c.invalidateVectorIndexCoverageOnAcceptedMutation(err)
-	if (committed || (batched && (backenddb.CommitPublicationAccepted(err) || errors.Is(err, ErrCommitAmbiguous)))) && csCaptured {
-		c.manager.changeStreamCommitMu.Lock()
-		c.emitUpdateBatchChangeEvents(items, results)
-		c.manager.changeStreamCommitMu.Unlock()
-	}
 	return results, batched, err
 }
 
@@ -16732,16 +16693,8 @@ func (c *Collection) UpdateBatchIfNoSecondaryUniqueIndexes(items []UpdateBatchIt
 // for unique value mutations. When batched=false and err=nil, the returned
 // results are zero-valued with len(items).
 func (c *Collection) UpdateBatchIfNoSecondaryUniqueIndexChanges(items []UpdateBatchItem) ([]UpdateBatchResult, bool, error) {
-	if c != nil && c.manager != nil && c.manager.changeStreamEnabled() {
-		c.manager.changeStreamCommitMu.Lock()
-		defer c.manager.changeStreamCommitMu.Unlock()
-	}
 	if c != nil && c.nativeJSON != nil {
-		results, batched, err := c.nativeUpdateBatchMode(items, updateBatchModeNoSecondaryUniqueIndexChanges, nil)
-		if err == nil && batched && c.manager.changeStreamEnabled() {
-			c.emitUpdateBatchChangeEvents(items, results)
-		}
-		return results, batched, err
+		return c.nativeUpdateBatchMode(items, updateBatchModeNoSecondaryUniqueIndexChanges, nil)
 	}
 	unlockSchema := c.lockCollectionSchemaRead()
 	defer unlockSchema()
@@ -16753,9 +16706,6 @@ func (c *Collection) UpdateBatchIfNoSecondaryUniqueIndexChanges(items []UpdateBa
 		err = commitAmbiguousError("UpdateBatchIfNoSecondaryUniqueIndexChanges vector index maintenance", c.notifyVectorIndexesUpdateBatch(items, results))
 	}
 	err = c.invalidateVectorIndexCoverageOnAcceptedMutation(err)
-	if err == nil && batched && c.manager.changeStreamEnabled() {
-		c.emitUpdateBatchChangeEvents(items, results)
-	}
 	return results, batched, err
 }
 
@@ -17058,6 +17008,8 @@ type collectionUpdateCombineRequest struct {
 	trustedRowSchema              bool
 	bsonSet                       bsonSetUpdate
 	hasBSONSet                    bool
+	changeOp                      ChangeOperationType
+	replaceDoc                    []byte
 	queuedAt                      time.Time
 	done                          chan collectionUpdateCombineResult
 }
@@ -17149,7 +17101,13 @@ func (c *Collection) updateSingleInlineTemplateV1WithoutCombiner(domain *collect
 }
 
 func (c *Collection) updateSingleInlineItemWithoutCombiner(domain *collectionWriteDomain, documentID []byte, update func(current []byte) (replacement []byte, changed bool, err error), updateWithResolver func(current []byte, resolver templateV1Resolver) ([]byte, bool, error), allowTemplateV1StoredDocument bool, trustedRowSchema bool, bsonSet bsonSetUpdate, hasBSONSet bool) (matched bool, modified bool, err error) {
+	return c.updateSingleInlineItemWithoutCombinerChangeOp(domain, documentID, update, updateWithResolver, allowTemplateV1StoredDocument, trustedRowSchema, bsonSet, hasBSONSet, ChangeOpUpdate, nil)
+}
+
+func (c *Collection) updateSingleInlineItemWithoutCombinerChangeOp(domain *collectionWriteDomain, documentID []byte, update func(current []byte) (replacement []byte, changed bool, err error), updateWithResolver func(current []byte, resolver templateV1Resolver) ([]byte, bool, error), allowTemplateV1StoredDocument bool, trustedRowSchema bool, bsonSet bsonSetUpdate, hasBSONSet bool, changeOp ChangeOperationType, replaceDoc []byte) (matched bool, modified bool, err error) {
 	items := domain.prepareInlineUpdateItems(documentID, update, updateWithResolver, allowTemplateV1StoredDocument, trustedRowSchema, bsonSet, hasBSONSet)
+	items[0].changeOp = changeOp
+	items[0].replaceDoc = replaceDoc
 	defer domain.clearInlineUpdateItems()
 	defer func() {
 		if recovered := recover(); recovered != nil {
@@ -17169,7 +17127,7 @@ func (c *Collection) updateSingleInlineItemWithoutCombiner(domain *collectionWri
 		if items[0].updateWithResolver != nil {
 			return c.updateDirectTemplateV1(items[0].DocumentID, items[0].updateWithResolver, items[0].trustedRowSchema)
 		}
-		return c.updateDirect(items[0].DocumentID, items[0].Update)
+		return c.updateDirectWithChangeOp(items[0].DocumentID, items[0].Update, changeOp, replaceDoc)
 	}
 	if err != nil {
 		var itemErr *UpdateBatchItemError
@@ -17358,14 +17316,18 @@ func (domain *collectionWriteDomain) drainUpdateCombiner(mode updateCombinerDrai
 }
 
 func (combiner *collectionUpdateCombiner) update(c *Collection, documentID []byte, update func(current []byte) (replacement []byte, changed bool, err error), bsonSet bsonSetUpdate, hasBSONSet bool) (bool, bool, error) {
-	return combiner.updateItem(c, documentID, update, nil, false, false, bsonSet, hasBSONSet)
+	return combiner.updateItem(c, documentID, update, nil, false, false, bsonSet, hasBSONSet, ChangeOpUpdate, nil)
+}
+
+func (combiner *collectionUpdateCombiner) updateWithChangeOp(c *Collection, documentID []byte, update func(current []byte) (replacement []byte, changed bool, err error), bsonSet bsonSetUpdate, hasBSONSet bool, changeOp ChangeOperationType, replaceDoc []byte) (bool, bool, error) {
+	return combiner.updateItem(c, documentID, update, nil, false, false, bsonSet, hasBSONSet, changeOp, replaceDoc)
 }
 
 func (combiner *collectionUpdateCombiner) updateTemplateV1(c *Collection, documentID []byte, updateWithResolver func(current []byte, resolver templateV1Resolver) ([]byte, bool, error), trustedRowSchema bool) (bool, bool, error) {
-	return combiner.updateItem(c, documentID, nil, updateWithResolver, true, trustedRowSchema, bsonSetUpdate{}, false)
+	return combiner.updateItem(c, documentID, nil, updateWithResolver, true, trustedRowSchema, bsonSetUpdate{}, false, ChangeOpUpdate, nil)
 }
 
-func (combiner *collectionUpdateCombiner) updateItem(c *Collection, documentID []byte, update func(current []byte) (replacement []byte, changed bool, err error), updateWithResolver func(current []byte, resolver templateV1Resolver) ([]byte, bool, error), allowTemplateV1StoredDocument bool, trustedRowSchema bool, bsonSet bsonSetUpdate, hasBSONSet bool) (bool, bool, error) {
+func (combiner *collectionUpdateCombiner) updateItem(c *Collection, documentID []byte, update func(current []byte) (replacement []byte, changed bool, err error), updateWithResolver func(current []byte, resolver templateV1Resolver) ([]byte, bool, error), allowTemplateV1StoredDocument bool, trustedRowSchema bool, bsonSet bsonSetUpdate, hasBSONSet bool, changeOp ChangeOperationType, replaceDoc []byte) (bool, bool, error) {
 	if combiner == nil || combiner.maxBatch <= 1 {
 		if err := c.ensureWriteDomainOpen(); err != nil {
 			return false, false, err
@@ -17376,10 +17338,12 @@ func (combiner *collectionUpdateCombiner) updateItem(c *Collection, documentID [
 		if updateWithResolver != nil {
 			return c.updateDirectTemplateV1(documentID, updateWithResolver, trustedRowSchema)
 		}
-		return c.updateDirect(documentID, update)
+		return c.updateDirectWithChangeOp(documentID, update, changeOp, replaceDoc)
 	}
 	waiter := combiner.getWaiter()
 	req := newCollectionUpdateCombineItemRequest(c, documentID, update, updateWithResolver, allowTemplateV1StoredDocument, trustedRowSchema, bsonSet, hasBSONSet, waiter.ch)
+	req.changeOp = changeOp
+	req.replaceDoc = replaceDoc
 	detailedStats := combiner.domain != nil && combiner.domain.updateBatchDetailedStats.Load()
 	var enqueueStart time.Time
 	if detailedStats {
@@ -17908,6 +17872,8 @@ func (combiner *collectionUpdateCombiner) prepareBatchWithScratch(batch []collec
 			trustedRowSchema:              req.trustedRowSchema,
 			bsonSet:                       req.bsonSet,
 			hasBSONSet:                    req.hasBSONSet,
+			changeOp:                      req.changeOp,
+			replaceDoc:                    req.replaceDoc,
 		}
 	}
 	collection := ownedBatch[0].collection
@@ -18358,6 +18324,7 @@ func mergeDirectBufferedPreparedBatches(prepared []collectionUpdateCombinePrepar
 				return nil, nil, err
 			}
 		}
+		merged.items = append(merged.items, plan.items...)
 		merged.results = append(merged.results, plan.results...)
 		addCollectionUpdateStatsForMerge(&merged.stats, plan.stats)
 		merged.directBufferedUpdate.templateEntries = append(merged.directBufferedUpdate.templateEntries, plan.directBufferedUpdate.templateEntries...)
@@ -18789,6 +18756,8 @@ func (combiner *collectionUpdateCombiner) runBatchWithScratch(batch []collection
 			trustedRowSchema:              req.trustedRowSchema,
 			bsonSet:                       req.bsonSet,
 			hasBSONSet:                    req.hasBSONSet,
+			changeOp:                      req.changeOp,
+			replaceDoc:                    req.replaceDoc,
 		}
 	}
 
@@ -18892,7 +18861,7 @@ func runUpdateCombineDirect(req collectionUpdateCombineRequest) collectionUpdate
 		matched, modified, err := req.collection.updateDirectTemplateV1((&req).documentIDBytes(), req.updateWithResolver, req.trustedRowSchema, admission)
 		return collectionUpdateCombineResult{matched: matched, modified: modified, err: err}
 	}
-	matched, modified, err := req.collection.updateDirect((&req).documentIDBytes(), req.update, admission)
+	matched, modified, err := req.collection.updateDirectWithChangeOp((&req).documentIDBytes(), req.update, req.changeOp, req.replaceDoc, admission)
 	return collectionUpdateCombineResult{matched: matched, modified: modified, err: err}
 }
 
@@ -19187,6 +19156,10 @@ func (c *Collection) updateDocumentBSONSetOnce(documentID []byte, spec bsonSetUp
 }
 
 func (c *Collection) updateDocumentOnceApply(documentID []byte, update func(current []byte) (replacement []byte, changed bool, err error), bsonSet bsonSetUpdate, hasBSONSet bool, admissions ...*collectionCommandWALAdmission) (bool, bool, error) {
+	return c.updateDocumentOnceApplyChangeOp(documentID, update, bsonSet, hasBSONSet, ChangeOpUpdate, nil, admissions...)
+}
+
+func (c *Collection) updateDocumentOnceApplyChangeOp(documentID []byte, update func(current []byte) (replacement []byte, changed bool, err error), bsonSet bsonSetUpdate, hasBSONSet bool, changeOp ChangeOperationType, replaceDoc []byte, admissions ...*collectionCommandWALAdmission) (bool, bool, error) {
 	admission := collectionCommandWALAdmissionArgument(admissions)
 	detailedStats := c.updateBatchDetailedStatsEnabled()
 	snap := c.db.AcquireSnapshot()
@@ -19628,6 +19601,7 @@ func (c *Collection) updateDocumentOnceApply(documentID []byte, update func(curr
 	var rootIDs []uint64
 	var publishMeta CollectionMeta
 	var publishRootNames []string
+	csCaptured, csExclusive := c.manager.enterChangeStreamCommit()
 	if columnStoreWriteEnabled(c.currentMeta()) {
 		err = c.withCommandWALPublishCoordinatorAdmission(commandWALIntent, admission, preflight, func() error {
 			newSystemRoot, rootIDs, publishMeta, publishRootNames, err = c.publishRootDeltaBatchGroupMaybeColumn(ordered, preflight, immediateColumnInput)
@@ -19640,6 +19614,14 @@ func (c *Collection) updateDocumentOnceApply(documentID []byte, update func(curr
 			return c.buildRootDescriptorSystemDeltaIterator(baseCommitSeq, baseSystemRoot, coalescedRootNames, baseRootIDs, rootIDs)
 		})
 	}
+	if (err == nil || backenddb.CommitPublicationAccepted(err) || errors.Is(err, ErrCommitAmbiguous)) && csCaptured {
+		op := changeOp
+		if op == "" {
+			op = ChangeOpUpdate
+		}
+		c.manager.emitChangeEvent(op, c.name, documentID, replaceDoc, c.currentDocumentFormat())
+	}
+	c.manager.exitChangeStreamCommit(csExclusive)
 	stats.Publish += updateBatchStatsSince(detailedStats, phaseStart)
 	cleanupDeltas()
 	if err != nil {
@@ -19683,6 +19665,8 @@ type updateBatchPlan struct {
 	metadataDocuments           []columnWriteDocument
 	typedProjection             *trustedFloat32Projection
 	templateResolver            templateV1Resolver
+	items                       []updateBatchItem
+	skipChangeStreamEmit        bool
 	results                     []UpdateBatchResult
 	stats                       CollectionUpdateStats
 	meta                        CollectionMeta
@@ -21272,7 +21256,13 @@ func collectionWriteDomainSnapshotStale(domain *collectionWriteDomain, baseCommi
 	return updateBatchBufferedSnapshotStaleLocked(domain, baseCommitSeq, baseSystemRoot)
 }
 
-func (c *Collection) buildUpdateBatchPlan(items []updateBatchItem, mode updateBatchMode, useBufferedRead bool, commandWALIntent *backenddb.CommandWALIntent) (*updateBatchPlan, error) {
+func (c *Collection) buildUpdateBatchPlan(items []updateBatchItem, mode updateBatchMode, useBufferedRead bool, commandWALIntent *backenddb.CommandWALIntent) (planOut *updateBatchPlan, errOut error) {
+	defer func() {
+		if planOut != nil {
+			planOut.items = items
+			planOut.skipChangeStreamEmit = commandWALIntent != nil
+		}
+	}()
 	results := make([]UpdateBatchResult, len(items))
 	snap := c.db.AcquireSnapshot()
 	if snap == nil {
@@ -22145,6 +22135,10 @@ func (c *Collection) publishUpdateBatchPlanLocked(plan *updateBatchPlan, command
 	publishStart := updateBatchStatsNow(detailedStats)
 	var newSystemRoot uint64
 	var rootIDs []uint64
+	var csCaptured, csExclusive bool
+	if !plan.skipChangeStreamEmit {
+		csCaptured, csExclusive = c.manager.enterChangeStreamCommit()
+	}
 	if columnStoreWriteEnabled(plan.meta) {
 		var publishMeta CollectionMeta
 		var publishRootNames []string
@@ -22152,6 +22146,12 @@ func (c *Collection) publishUpdateBatchPlanLocked(plan *updateBatchPlan, command
 			newSystemRoot, rootIDs, publishMeta, publishRootNames, err = c.publishRootDeltaBatchGroupMaybeColumn(ordered, preflight, immediateColumnInput)
 			return err
 		})
+		if !plan.skipChangeStreamEmit {
+			if (err == nil || backenddb.CommitPublicationAccepted(err) || errors.Is(err, ErrCommitAmbiguous)) && csCaptured {
+				c.emitUpdateBatchOwnedChangeEvents(plan.items, plan.results)
+			}
+			c.manager.exitChangeStreamCommit(csExclusive)
+		}
 		cleanupDeltas()
 		plan.stats.Publish += updateBatchStatsSince(detailedStats, publishStart)
 		if err != nil {
@@ -22182,6 +22182,12 @@ func (c *Collection) publishUpdateBatchPlanLocked(plan *updateBatchPlan, command
 		newSystemRoot, rootIDs, err = c.db.PublishOrderedRootDeltaBatchGroupWithPreflightAndSystemDeltaBuilder(ordered, preflight, func(rootIDs []uint64) (iterator.UnsafeIterator, error) {
 			return c.buildRootDescriptorSystemDeltaIteratorForMeta(plan.meta, plan.baseCommitSeq, plan.baseSystemRoot, coalescedRootNames, plan.baseRootIDs, rootIDs)
 		})
+	}
+	if !plan.skipChangeStreamEmit {
+		if (err == nil || backenddb.CommitPublicationAccepted(err) || errors.Is(err, ErrCommitAmbiguous)) && csCaptured {
+			c.emitUpdateBatchOwnedChangeEvents(plan.items, plan.results)
+		}
+		c.manager.exitChangeStreamCommit(csExclusive)
 	}
 	cleanupDeltas()
 	plan.stats.Publish += updateBatchStatsSince(detailedStats, publishStart)
@@ -22740,6 +22746,13 @@ func (c *Collection) bufferDirectUpdateBatchPlanLocked(plan *updateBatchPlan) (b
 	if err := recordPendingCommandWAL(); err != nil {
 		return false, err
 	}
+	if !plan.skipChangeStreamEmit {
+		csCaptured, csExclusive := c.manager.enterChangeStreamCommit()
+		if csCaptured {
+			c.emitUpdateBatchOwnedChangeEvents(plan.items, plan.results)
+		}
+		c.manager.exitChangeStreamCommit(csExclusive)
+	}
 	return true, nil
 }
 
@@ -23022,6 +23035,13 @@ func (c *Collection) bufferUpdateBatchPlanLocked(plan *updateBatchPlan) (bool, e
 			}
 			return false, err
 		}
+	}
+	if !plan.skipChangeStreamEmit {
+		csCaptured, csExclusive := c.manager.enterChangeStreamCommit()
+		if csCaptured {
+			c.emitUpdateBatchOwnedChangeEvents(plan.items, plan.results)
+		}
+		c.manager.exitChangeStreamCommit(csExclusive)
 	}
 	resetCollectionTables(compactedObsolete)
 	plan.stats.BufferedBatches = 1
@@ -23902,6 +23922,7 @@ func (c *Collection) bufferIndexedDeleteTablesLocked(
 	policies []backenddb.OrderedRootStoragePolicy,
 	deltaTables []memtable.Table,
 	deleted int,
+	emitIDs [][]byte,
 ) (bool, error) {
 	if c == nil || c.writeDomain == nil || catalog == nil || deleted == 0 || len(deltaTables) == 0 {
 		return false, nil
@@ -24015,6 +24036,13 @@ func (c *Collection) bufferIndexedDeleteTablesLocked(
 			rollback()
 			return false, err
 		}
+	}
+	if len(emitIDs) > 0 {
+		csCaptured, csExclusive := c.manager.enterChangeStreamCommit()
+		if csCaptured {
+			c.emitDeleteBatchChangeEvents(emitIDs)
+		}
+		c.manager.exitChangeStreamCommit(csExclusive)
 	}
 	resetCollectionTables(compactedObsolete)
 	return true, nil

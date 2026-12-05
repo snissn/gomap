@@ -212,6 +212,47 @@ func (m *CollectionManager) changeStreamEnabled() bool {
 	return m != nil && m.changeStreamActive.Load()
 }
 
+// enterChangeStreamCommit enters the linearizable change-stream commit
+// boundary on m. Callers MUST invoke this AFTER acquiring any schemaMu /
+// mutationMu / domain.mu locks and AFTER any user callbacks have returned.
+//
+// Strict global lock order:
+//
+//	txnCommitMu -> schemaMu -> mutationMu -> domain.mu -> changeStreamCommitMu -> hub.mu
+//
+// Inactive fast path: acquires changeStreamCommitMu.RLock() (0 B/op) so
+// concurrent inactive commits run in parallel while Watch /
+// EnableChangeStreamHistory's exclusive changeStreamCommitMu.Lock() waits for
+// in-flight pre-activation commits to finish before returning.
+// Active path: upgrades to changeStreamCommitMu.Lock() and re-checks
+// changeStreamActive so commit and event emission are atomic.
+func (m *CollectionManager) enterChangeStreamCommit() (captured bool, exclusive bool) {
+	if m == nil {
+		return false, false
+	}
+	m.changeStreamCommitMu.RLock()
+	if !m.changeStreamActive.Load() {
+		return false, false
+	}
+	m.changeStreamCommitMu.RUnlock()
+	m.changeStreamCommitMu.Lock()
+	if !m.changeStreamActive.Load() {
+		return false, true
+	}
+	return true, true
+}
+
+func (m *CollectionManager) exitChangeStreamCommit(exclusive bool) {
+	if m == nil {
+		return
+	}
+	if exclusive {
+		m.changeStreamCommitMu.Unlock()
+		return
+	}
+	m.changeStreamCommitMu.RUnlock()
+}
+
 func (m *CollectionManager) backendDBForChangeStream() *backenddb.DB {
 	if m == nil {
 		return nil
@@ -363,6 +404,9 @@ func (m *CollectionManager) EnableChangeStreamHistory(maxEvents int) error {
 	if maxEvents <= 0 {
 		maxEvents = defaultChangeStreamHistory
 	}
+	m.changeStreamCommitMu.Lock()
+	defer m.changeStreamCommitMu.Unlock()
+
 	hub := m.getChangeStreamHub()
 	hub.mu.Lock()
 	if hub.closed {
@@ -419,11 +463,6 @@ func (m *CollectionManager) EnableChangeStreamHistory(maxEvents int) error {
 	hub.persistDirty = false
 	m.changeStreamActive.Store(true)
 	hub.mu.Unlock()
-
-	// Establish a happens-before barrier with any in-flight mutation that began
-	// before activation flipped changeStreamActive to true.
-	m.changeStreamCommitMu.Lock()
-	m.changeStreamCommitMu.Unlock()
 	return nil
 }
 
@@ -507,6 +546,9 @@ func (m *CollectionManager) Watch(ctx context.Context, opts WatchOptions) (*Chan
 		bufSize = defaultChangeStreamBuffer
 	}
 
+	m.changeStreamCommitMu.Lock()
+	defer m.changeStreamCommitMu.Unlock()
+
 	hub := m.getChangeStreamHub()
 	hub.mu.Lock()
 	if hub.closed || m.isClosing() {
@@ -555,13 +597,8 @@ func (m *CollectionManager) Watch(ctx context.Context, opts WatchOptions) (*Chan
 		cs.notify <- struct{}{}
 	}
 	hub.watchers[cs] = struct{}{}
-	wasActive := m.changeStreamActive.Swap(true)
+	m.changeStreamActive.Store(true)
 	hub.mu.Unlock()
-
-	if !wasActive {
-		m.changeStreamCommitMu.Lock()
-		m.changeStreamCommitMu.Unlock()
-	}
 	return cs, nil
 }
 
@@ -1129,6 +1166,33 @@ func (c *Collection) emitTemplateV1PatchBatchChangeEvents(items []TemplateV1Patc
 				documentFormat: format,
 			})
 		}
+	}
+	if len(drafts) > 0 {
+		c.manager.emitChangeEvents(drafts)
+	}
+}
+
+func (c *Collection) emitUpdateBatchOwnedChangeEvents(items []updateBatchItem, results []UpdateBatchResult) {
+	if c == nil || !c.manager.changeStreamEnabled() || len(items) == 0 || len(results) != len(items) {
+		return
+	}
+	format := c.currentDocumentFormat()
+	drafts := make([]changeEventDraft, 0, len(items))
+	for i := range items {
+		if !results[i].Modified {
+			continue
+		}
+		op := items[i].changeOp
+		if op == "" {
+			op = ChangeOpUpdate
+		}
+		drafts = append(drafts, changeEventDraft{
+			op:             op,
+			collection:     c.name,
+			docID:          items[i].DocumentID,
+			fullDocument:   items[i].replaceDoc,
+			documentFormat: format,
+		})
 	}
 	if len(drafts) > 0 {
 		c.manager.emitChangeEvents(drafts)

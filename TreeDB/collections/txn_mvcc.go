@@ -616,11 +616,6 @@ func (tx *Transaction) commitWithCommandWALIntent(ctx context.Context, replayInt
 		return backenddb.ErrClosed
 	}
 
-	csCaptured := replayIntent == nil && m.changeStreamEnabled()
-	if csCaptured {
-		m.changeStreamCommitMu.Lock()
-		defer m.changeStreamCommitMu.Unlock()
-	}
 	m.txnCommitMu.Lock()
 	defer m.txnCommitMu.Unlock()
 
@@ -647,9 +642,6 @@ func (tx *Transaction) commitWithCommandWALIntent(ctx context.Context, replayInt
 
 	newSeq := m.txnSeq.Add(1)
 	tx.recordCommittedKeysLocked(newSeq)
-	if csCaptured {
-		tx.emitChangeStreamEventsLocked()
-	}
 	if closeErr := tx.closeLocked(true); closeErr != nil {
 		return &txnCommittedCleanupError{err: closeErr}
 	}
@@ -1288,7 +1280,13 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context) error {
 	if tx.beforeNativeCommit != nil {
 		tx.beforeNativeCommit()
 	}
-	if err := ntx.Commit(); err != nil {
+	csCaptured, csExclusive := tx.manager.enterChangeStreamCommit()
+	err = ntx.Commit()
+	if (err == nil || backenddb.CommitPublicationAccepted(err) || errors.Is(err, ErrCommitAmbiguous)) && csCaptured {
+		tx.emitChangeStreamEventsLocked()
+	}
+	tx.manager.exitChangeStreamCommit(csExclusive)
+	if err != nil {
 		if errors.Is(err, backenddb.ErrTxnTooOld) || errors.Is(err, backenddb.ErrConcurrentModification) || errors.Is(err, ErrConcurrentMutation) || errors.Is(err, backenddb.ErrRootPublicationBasisMismatch) || errors.Is(err, ErrCollectionNotFound) {
 			return ErrTxnConflict
 		}
@@ -1738,8 +1736,9 @@ func (tx *Transaction) commitLegacyLocked(ctx context.Context, replayIntent *bac
 		}
 		return buildSystemDeltaIterator(updates)
 	}
+	var intent *backenddb.CommandWALIntent
 	if m.db.CommandWALEnabled() || replayIntent != nil {
-		intent := replayIntent
+		intent = replayIntent
 		if intent == nil {
 			payload, err := commitlog.EncodeCollectionTxnBatchPayload(txnBatches)
 			if err != nil {
@@ -1755,6 +1754,12 @@ func (tx *Transaction) commitLegacyLocked(ctx context.Context, replayIntent *bac
 				return err
 			}
 		}
+	}
+	var csCaptured, csExclusive bool
+	if replayIntent == nil {
+		csCaptured, csExclusive = m.enterChangeStreamCommit()
+	}
+	if intent != nil {
 		publishErr = retryOrderedRootPublishConflict(func() error {
 			return m.withCommandWALPublishCoordinatorForIntent(intent, func() error {
 				var pubErr error
@@ -1775,6 +1780,12 @@ func (tx *Transaction) commitLegacyLocked(ctx context.Context, replayIntent *bac
 			)
 			return pubErr
 		})
+	}
+	if replayIntent == nil {
+		if (publishErr == nil || backenddb.CommitPublicationAccepted(publishErr) || errors.Is(publishErr, ErrCommitAmbiguous)) && csCaptured {
+			tx.emitChangeStreamEventsLocked()
+		}
+		m.exitChangeStreamCommit(csExclusive)
 	}
 	if publishErr != nil {
 		return publishErr

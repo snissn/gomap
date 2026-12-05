@@ -1827,3 +1827,226 @@ func TestChangeStream_EvictsPersistedRecordsEvenWhenHistoryPersistDisabled(t *te
 		t.Fatalf("expected evicted persisted event k1 to be deleted from system KV even when historyPersist=false")
 	}
 }
+
+func TestChangeStream_ConcurrentUpdateBatchAndDropNoDeadlock(t *testing.T) {
+	db, mgr := openChangeStreamTestManager(t, t.TempDir())
+	defer func() {
+		_ = mgr.Close()
+		_ = db.Close()
+	}()
+	const colName = "cs_drop_race"
+	cs, err := mgr.Watch(context.Background(), WatchOptions{Collection: colName, BufferSize: 4096})
+	if err != nil {
+		t.Fatalf("Watch: %v", err)
+	}
+	defer func() { _ = cs.Close() }()
+
+	col := mustCreateAndOpenCollection(t, mgr, colName)
+	if _, err := col.Insert([]byte("k1"), []byte(`{"v":0}`)); err != nil {
+		t.Fatalf("Insert seed: %v", err)
+	}
+
+	stop := make(chan struct{})
+	var colMu sync.RWMutex
+	curCol := col
+	var wg sync.WaitGroup
+
+	// Drainer so the change-stream buffer never overflows during stress.
+	drainDone := make(chan struct{})
+	go func() {
+		defer close(drainDone)
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		go func() {
+			<-stop
+			cancel()
+		}()
+		for {
+			if _, err := cs.Next(ctx); err != nil {
+				return
+			}
+		}
+	}()
+
+	// Concurrent UpdateBatch workers holding schemaMu.RLock across callbacks and commit.
+	for w := 0; w < 3; w++ {
+		wg.Add(1)
+		go func(worker int) {
+			defer wg.Done()
+			for i := 0; ; i++ {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				colMu.RLock()
+				c := curCol
+				colMu.RUnlock()
+				payload := []byte(fmt.Sprintf(`{"w":%d,"i":%d}`, worker, i))
+				_, _ = c.UpdateBatch([]UpdateBatchItem{{
+					DocumentID: []byte("k1"),
+					Update: func(cur []byte) ([]byte, bool, error) {
+						return payload, true, nil
+					},
+				}})
+			}
+		}(w)
+	}
+
+	// Concurrent DropCollection + recreate loop acquiring schemaMu.Lock.
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 40; i++ {
+			_, _ = mgr.DropCollection(colName)
+			if _, err := mgr.CreateCollection(&CollectionMeta{Name: colName}); err == nil {
+				if reopened, err := mgr.OpenCollection(colName); err == nil {
+					_, _ = reopened.Insert([]byte("k1"), []byte(`{"v":0}`))
+					colMu.Lock()
+					curCol = reopened
+					colMu.Unlock()
+				}
+			}
+		}
+		close(stop)
+	}()
+
+	done := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("deadlock detected between concurrent UpdateBatch and DropCollection")
+	}
+	<-drainDone
+}
+
+func TestChangeStream_PausedUpdateCallbackEmitsAfterWatchOpens(t *testing.T) {
+	run := func(t *testing.T, native bool) {
+		var (
+			mgr     *CollectionManager
+			cleanup func()
+		)
+		if native {
+			opts := treedb.OptionsFor(treedb.ProfileCommandWALRelaxed, t.TempDir())
+			opts.MemtableMode = "cow_btree"
+			opts.FlushThreshold = 1 << 30
+			opts.BackgroundCheckpointInterval = -1
+			opts.BackgroundCheckpointIdleDuration = -1
+			owner, err := treedb.Open(opts)
+			if err != nil {
+				t.Fatalf("treedb.Open: %v", err)
+			}
+			backend, err := owner.NativeSemanticBackend()
+			if err != nil {
+				_ = owner.Close()
+				t.Fatalf("NativeSemanticBackend: %v", err)
+			}
+			mgr = NewCollectionManager(backend)
+			cleanup = func() {
+				_ = mgr.Close()
+				_ = owner.Close()
+			}
+		} else {
+			db, m := openChangeStreamTestManager(t, t.TempDir())
+			mgr = m
+			cleanup = func() {
+				_ = mgr.Close()
+				_ = db.Close()
+			}
+		}
+		defer cleanup()
+
+		const colName = "paused_cb_watch"
+		col := mustCreateAndOpenCollection(t, mgr, colName)
+		if _, err := col.Insert([]byte("k1"), []byte(`{"v":1}`)); err != nil {
+			t.Fatalf("Insert seed: %v", err)
+		}
+		if mgr.changeStreamEnabled() {
+			t.Fatal("expected changeStreamActive=false before Watch")
+		}
+
+		inCallback := make(chan struct{})
+		releaseCallback := make(chan struct{})
+		var cbOnce sync.Once
+		type updateResult struct {
+			matched  bool
+			modified bool
+			err      error
+		}
+		updateDone := make(chan updateResult, 1)
+		go func() {
+			m, mod, err := col.Update([]byte("k1"), func(cur []byte) ([]byte, bool, error) {
+				cbOnce.Do(func() { close(inCallback) })
+				<-releaseCallback
+				return []byte(`{"v":2}`), true, nil
+			})
+			updateDone <- updateResult{matched: m, modified: mod, err: err}
+		}()
+
+		select {
+		case <-inCallback:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for Update callback to start")
+		}
+
+		watchDone := make(chan struct{})
+		var (
+			cs       *ChangeStream
+			watchErr error
+		)
+		go func() {
+			cs, watchErr = mgr.Watch(context.Background(), WatchOptions{Collection: colName})
+			close(watchDone)
+		}()
+		select {
+		case <-watchDone:
+		case <-time.After(5 * time.Second):
+			close(releaseCallback)
+			t.Fatal("Watch deadlocked while Update callback was paused")
+		}
+		if watchErr != nil {
+			close(releaseCallback)
+			t.Fatalf("Watch: %v", watchErr)
+		}
+		defer func() { _ = cs.Close() }()
+
+		close(releaseCallback)
+
+		select {
+		case res := <-updateDone:
+			if res.err != nil || !res.matched || !res.modified {
+				t.Fatalf("Update failed: matched=%v modified=%v err=%v", res.matched, res.modified, res.err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for Update to finish")
+		}
+
+		ev := nextChangeEventWithTimeout(t, cs, 2*time.Second)
+		if ev.OperationType != ChangeOpUpdate || ev.Collection != colName || string(ev.DocumentID) != "k1" {
+			t.Fatalf("unexpected event: %+v", ev)
+		}
+
+		// Verify the event is also retained in replay history.
+		hub := mgr.getChangeStreamHub()
+		hub.mu.Lock()
+		foundInHistory := false
+		for _, h := range hub.history {
+			if h.Token == ev.Token && h.OperationType == ChangeOpUpdate && h.Collection == colName && string(h.DocumentID) == "k1" {
+				foundInHistory = true
+				break
+			}
+		}
+		hub.mu.Unlock()
+		if !foundInHistory {
+			t.Fatalf("expected committed update event %+v to be retained in replay history", ev.Token)
+		}
+	}
+
+	t.Run("legacy", func(t *testing.T) { run(t, false) })
+	t.Run("native", func(t *testing.T) { run(t, true) })
+}

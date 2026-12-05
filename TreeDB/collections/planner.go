@@ -316,6 +316,9 @@ type insertBatchPlan struct {
 	templateResolver           templateV1Resolver
 	stats                      insertBatchPlanStats
 	scratch                    *insertBatchPlanScratch
+	skipChangeStreamEmit       bool
+	changeStreamIDs            [][]byte
+	changeStreamDocs           [][]byte
 }
 
 func (plan *insertBatchPlan) releaseScratch() {
