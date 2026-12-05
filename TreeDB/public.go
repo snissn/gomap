@@ -240,6 +240,7 @@ type DB struct {
 	lastCheckpointValueLogMayHaveUnreferenced atomic.Bool
 	bgVac                                     bgIndexVacuumWorker
 	bgStorageMaintain                         bgStorageMaintainWorker
+	unregBgStorageStats                       func()
 	notifyError                               func(error)
 	bgErrMu                                   sync.Mutex
 	bgErr                                     error
@@ -1029,7 +1030,13 @@ func openValidatedWithCacheRole(opts Options, backendOnly bool) (*DB, error) {
 	}
 
 	if opts.ReadOnly {
-		return &DB{ownedCloseGuard: backend.OwnedCallbackCloseGuard(), backend: backend, writePath: writePath, notifyError: opts.NotifyError, resolvedProfile: Profile(opts.ResolvedProfile), deprecatedProfileAlias: Profile(opts.DeprecatedProfileAlias), durabilityMode: computeDurabilityMode(opts), valueLogReadIntegrity: valueLogReadIntegrityLabel(opts), dir: rootDir}, nil
+		out := &DB{ownedCloseGuard: backend.OwnedCallbackCloseGuard(), backend: backend, writePath: writePath, notifyError: opts.NotifyError, resolvedProfile: Profile(opts.ResolvedProfile), deprecatedProfileAlias: Profile(opts.DeprecatedProfileAlias), durabilityMode: computeDurabilityMode(opts), valueLogReadIntegrity: valueLogReadIntegrityLabel(opts), dir: rootDir}
+		if out.backend != nil {
+			out.unregBgStorageStats = out.backend.RegisterStatsProvider(func(outStats map[string]string) {
+				bgStorageMaintainStatsInto(outStats, &out.bgStorageMaintain)
+			})
+		}
+		return out, nil
 	}
 
 	normalizeBackpressureDefaults(&opts)
@@ -1256,6 +1263,11 @@ func openValidatedWithCacheRole(opts Options, backendOnly bool) (*DB, error) {
 	}
 	if storageCompactInterval > 0 && !opts.ReadOnly {
 		out.bgStorageMaintain.Start(out, storageCompactInterval)
+	}
+	if out.backend != nil {
+		out.unregBgStorageStats = out.backend.RegisterStatsProvider(func(outStats map[string]string) {
+			bgStorageMaintainStatsInto(outStats, &out.bgStorageMaintain)
+		})
 	}
 	cached.SetStatsHook(out.publicCachedExpvarStatsInto)
 
@@ -1816,6 +1828,11 @@ func (db *DB) Close() error {
 
 	db.lifecycleMu.Lock()
 	defer db.lifecycleMu.Unlock()
+
+	if db.unregBgStorageStats != nil {
+		db.unregBgStorageStats()
+		db.unregBgStorageStats = nil
+	}
 
 	// Unhook backend post-GC reconciliation before closing cached resources so
 	// shutdown never races cached.Close().
