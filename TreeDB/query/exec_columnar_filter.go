@@ -196,24 +196,31 @@ func compileColumnarFastFilter(ce *CompiledExpr) ([]columnarFastPred, bool) {
 // and dictionary LUTs, writing passing row indices into dstRows. Returns
 // (dstRows, true) when all predicates matched fast-path column types, or
 // (nil, false) to fall back to per-row EvalBool.
+func columnarRowIsNullOrMissing(col *collections.ProjectedColumnSlice, r int) bool {
+	return (col.Missing != nil && col.Missing[r]) || (col.Valid != nil && !col.Valid[r])
+}
+
 func evalColumnarFastFilterMask(
 	batch *collections.ProjectedColumnBatch,
 	preds []columnarFastPred,
 	dstRows []int,
 	lutScratch *[]uint8,
+	semantics NullSemantics,
 ) ([]int, bool) {
 	n := batch.Rows
 	if n == 0 {
 		return dstRows[:0], true
 	}
-	// Verify every predicate matches a non-nullable direct slice or DictBytes.
+	// Verify every predicate matches a direct int64 slice or DictBytes.
+	// Nullable columns (Valid/Missing) are supported under SQL null semantics
+	// where any comparison with NULL/Missing evaluates to false.
 	for i := range preds {
 		p := &preds[i]
 		if p.slotIdx < 0 || p.slotIdx >= len(batch.Columns) {
 			return nil, false
 		}
 		col := &batch.Columns[p.slotIdx]
-		if col.Valid != nil || col.Missing != nil {
+		if (col.Valid != nil || col.Missing != nil) && semantics != NullSemanticsSQL {
 			return nil, false
 		}
 		switch p.kind {
@@ -329,53 +336,102 @@ func evalColumnarFastFilterMask(
 	// Evaluate first predicate to seed surviving rows, then refine by remaining predicates.
 	p0 := &preds[0]
 	col0 := &batch.Columns[p0.slotIdx]
+	nullable0 := col0.Valid != nil || col0.Missing != nil
 	switch p0.kind {
 	case colPredIntEq:
 		v, vals := p0.intVal, col0.Int64s
-		for r := 0; r < n; r++ {
-			if (vis == nil || vis[r]) && vals[r] == v {
-				out = append(out, r)
+		if !nullable0 {
+			for r := 0; r < n; r++ {
+				if (vis == nil || vis[r]) && vals[r] == v {
+					out = append(out, r)
+				}
+			}
+		} else {
+			for r := 0; r < n; r++ {
+				if (vis == nil || vis[r]) && !columnarRowIsNullOrMissing(col0, r) && vals[r] == v {
+					out = append(out, r)
+				}
 			}
 		}
 	case colPredIntNeq:
 		v, vals := p0.intVal, col0.Int64s
-		for r := 0; r < n; r++ {
-			if (vis == nil || vis[r]) && vals[r] != v {
-				out = append(out, r)
+		if !nullable0 {
+			for r := 0; r < n; r++ {
+				if (vis == nil || vis[r]) && vals[r] != v {
+					out = append(out, r)
+				}
+			}
+		} else {
+			for r := 0; r < n; r++ {
+				if (vis == nil || vis[r]) && !columnarRowIsNullOrMissing(col0, r) && vals[r] != v {
+					out = append(out, r)
+				}
 			}
 		}
 	case colPredIntLt:
 		v, vals := p0.intVal, col0.Int64s
-		for r := 0; r < n; r++ {
-			if (vis == nil || vis[r]) && vals[r] < v {
-				out = append(out, r)
+		if !nullable0 {
+			for r := 0; r < n; r++ {
+				if (vis == nil || vis[r]) && vals[r] < v {
+					out = append(out, r)
+				}
+			}
+		} else {
+			for r := 0; r < n; r++ {
+				if (vis == nil || vis[r]) && !columnarRowIsNullOrMissing(col0, r) && vals[r] < v {
+					out = append(out, r)
+				}
 			}
 		}
 	case colPredIntLte:
 		v, vals := p0.intVal, col0.Int64s
-		for r := 0; r < n; r++ {
-			if (vis == nil || vis[r]) && vals[r] <= v {
-				out = append(out, r)
+		if !nullable0 {
+			for r := 0; r < n; r++ {
+				if (vis == nil || vis[r]) && vals[r] <= v {
+					out = append(out, r)
+				}
+			}
+		} else {
+			for r := 0; r < n; r++ {
+				if (vis == nil || vis[r]) && !columnarRowIsNullOrMissing(col0, r) && vals[r] <= v {
+					out = append(out, r)
+				}
 			}
 		}
 	case colPredIntGt:
 		v, vals := p0.intVal, col0.Int64s
-		for r := 0; r < n; r++ {
-			if (vis == nil || vis[r]) && vals[r] > v {
-				out = append(out, r)
+		if !nullable0 {
+			for r := 0; r < n; r++ {
+				if (vis == nil || vis[r]) && vals[r] > v {
+					out = append(out, r)
+				}
+			}
+		} else {
+			for r := 0; r < n; r++ {
+				if (vis == nil || vis[r]) && !columnarRowIsNullOrMissing(col0, r) && vals[r] > v {
+					out = append(out, r)
+				}
 			}
 		}
 	case colPredIntGte:
 		v, vals := p0.intVal, col0.Int64s
-		for r := 0; r < n; r++ {
-			if (vis == nil || vis[r]) && vals[r] >= v {
-				out = append(out, r)
+		if !nullable0 {
+			for r := 0; r < n; r++ {
+				if (vis == nil || vis[r]) && vals[r] >= v {
+					out = append(out, r)
+				}
+			}
+		} else {
+			for r := 0; r < n; r++ {
+				if (vis == nil || vis[r]) && !columnarRowIsNullOrMissing(col0, r) && vals[r] >= v {
+					out = append(out, r)
+				}
 			}
 		}
 	case colPredIntIn:
 		set, neg, vals := p0.intSet, p0.negated, col0.Int64s
 		for r := 0; r < n; r++ {
-			if vis != nil && !vis[r] {
+			if (vis != nil && !vis[r]) || (nullable0 && columnarRowIsNullOrMissing(col0, r)) {
 				continue
 			}
 			_, ok := set[vals[r]]
@@ -386,13 +442,25 @@ func evalColumnarFastFilterMask(
 	case colPredDictLike, colPredDictMultiLike, colPredDictEq, colPredDictNeq, colPredDictIn:
 		codes, lut := col0.DictCodes, luts[0]
 		lutLen := int64(len(lut))
-		for r := 0; r < n; r++ {
-			if vis != nil && !vis[r] {
-				continue
+		if !nullable0 {
+			for r := 0; r < n; r++ {
+				if vis != nil && !vis[r] {
+					continue
+				}
+				c := codes[r]
+				if c >= 0 && c < lutLen && lut[c] != 0 {
+					out = append(out, r)
+				}
 			}
-			c := codes[r]
-			if c >= 0 && c < lutLen && lut[c] != 0 {
-				out = append(out, r)
+		} else {
+			for r := 0; r < n; r++ {
+				if (vis != nil && !vis[r]) || columnarRowIsNullOrMissing(col0, r) {
+					continue
+				}
+				c := codes[r]
+				if c >= 0 && c < lutLen && lut[c] != 0 {
+					out = append(out, r)
+				}
 			}
 		}
 	}
@@ -401,12 +469,13 @@ func evalColumnarFastFilterMask(
 	for pi := 1; pi < len(preds) && len(out) > 0; pi++ {
 		p := &preds[pi]
 		col := &batch.Columns[p.slotIdx]
+		nullable := col.Valid != nil || col.Missing != nil
 		w := 0
 		switch p.kind {
 		case colPredIntEq:
 			v, vals := p.intVal, col.Int64s
 			for _, r := range out {
-				if vals[r] == v {
+				if (!nullable || !columnarRowIsNullOrMissing(col, r)) && vals[r] == v {
 					out[w] = r
 					w++
 				}
@@ -414,7 +483,7 @@ func evalColumnarFastFilterMask(
 		case colPredIntNeq:
 			v, vals := p.intVal, col.Int64s
 			for _, r := range out {
-				if vals[r] != v {
+				if (!nullable || !columnarRowIsNullOrMissing(col, r)) && vals[r] != v {
 					out[w] = r
 					w++
 				}
@@ -422,7 +491,7 @@ func evalColumnarFastFilterMask(
 		case colPredIntLt:
 			v, vals := p.intVal, col.Int64s
 			for _, r := range out {
-				if vals[r] < v {
+				if (!nullable || !columnarRowIsNullOrMissing(col, r)) && vals[r] < v {
 					out[w] = r
 					w++
 				}
@@ -430,7 +499,7 @@ func evalColumnarFastFilterMask(
 		case colPredIntLte:
 			v, vals := p.intVal, col.Int64s
 			for _, r := range out {
-				if vals[r] <= v {
+				if (!nullable || !columnarRowIsNullOrMissing(col, r)) && vals[r] <= v {
 					out[w] = r
 					w++
 				}
@@ -438,7 +507,7 @@ func evalColumnarFastFilterMask(
 		case colPredIntGt:
 			v, vals := p.intVal, col.Int64s
 			for _, r := range out {
-				if vals[r] > v {
+				if (!nullable || !columnarRowIsNullOrMissing(col, r)) && vals[r] > v {
 					out[w] = r
 					w++
 				}
@@ -446,7 +515,7 @@ func evalColumnarFastFilterMask(
 		case colPredIntGte:
 			v, vals := p.intVal, col.Int64s
 			for _, r := range out {
-				if vals[r] >= v {
+				if (!nullable || !columnarRowIsNullOrMissing(col, r)) && vals[r] >= v {
 					out[w] = r
 					w++
 				}
@@ -454,6 +523,9 @@ func evalColumnarFastFilterMask(
 		case colPredIntIn:
 			set, neg, vals := p.intSet, p.negated, col.Int64s
 			for _, r := range out {
+				if nullable && columnarRowIsNullOrMissing(col, r) {
+					continue
+				}
 				_, ok := set[vals[r]]
 				if ok != neg {
 					out[w] = r
@@ -464,6 +536,9 @@ func evalColumnarFastFilterMask(
 			codes, lut := col.DictCodes, luts[pi]
 			lutLen := int64(len(lut))
 			for _, r := range out {
+				if nullable && columnarRowIsNullOrMissing(col, r) {
+					continue
+				}
 				c := codes[r]
 				if c >= 0 && c < lutLen && lut[c] != 0 {
 					out[w] = r
