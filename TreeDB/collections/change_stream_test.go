@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -2318,7 +2319,8 @@ func copyDirExcludingLocks(t *testing.T, srcDir, dstDir string) {
 		if err != nil {
 			return err
 		}
-		if info.Name() == "LOCK" {
+		name := info.Name()
+		if name == "LOCK" || name == "INIT.LOCK" || strings.HasSuffix(name, ".lock") {
 			return nil
 		}
 		dst := filepath.Join(dstDir, rel)
@@ -2368,6 +2370,13 @@ func TestChangeStream_CommandWALCrashRecoveryInvalidatesResumeHistory(t *testing
 	t.Run("NormalCloseAndReopenWithNonEventWALFrame", func(t *testing.T) {
 		dir := t.TempDir()
 		owner, mgr := openNative(t, dir)
+		closed1 := false
+		defer func() {
+			if !closed1 {
+				_ = mgr.Close()
+				_ = owner.Close()
+			}
+		}()
 		if err := mgr.EnableChangeStreamHistory(64); err != nil {
 			t.Fatalf("EnableChangeStreamHistory: %v", err)
 		}
@@ -2398,6 +2407,7 @@ func TestChangeStream_CommandWALCrashRecoveryInvalidatesResumeHistory(t *testing
 		if err := w0.Close(); err != nil {
 			t.Fatalf("Close watcher: %v", err)
 		}
+		closed1 = true
 		if err := mgr.Close(); err != nil {
 			t.Fatalf("Close manager: %v", err)
 		}
@@ -2428,6 +2438,13 @@ func TestChangeStream_CommandWALCrashRecoveryInvalidatesResumeHistory(t *testing
 		dir := t.TempDir()
 
 		owner, mgr := openNative(t, dir)
+		closed1 := false
+		defer func() {
+			if !closed1 {
+				_ = mgr.Close()
+				_ = owner.Close()
+			}
+		}()
 		if err := mgr.EnableChangeStreamHistory(64); err != nil {
 			t.Fatalf("EnableChangeStreamHistory: %v", err)
 		}
@@ -2464,6 +2481,7 @@ func TestChangeStream_CommandWALCrashRecoveryInvalidatesResumeHistory(t *testing
 		walBackup := t.TempDir()
 		copyDirExcludingLocks(t, backenddb.WALDirPath(dir), walBackup)
 
+		closed1 = true
 		_ = mgr.Close()
 		_ = owner.Close()
 
