@@ -468,8 +468,12 @@ type CollectionManager struct {
 
 	changeStreamActive   atomic.Bool
 	changeStreamCommitMu sync.RWMutex
-	changeStreamInitMu   sync.Mutex
-	changeStreams        *changeStreamHub
+
+	rlsAnyEnabled      atomic.Bool
+	rlsMu              sync.RWMutex
+	rlsPolicies        map[string]*rlsPolicySlot
+	changeStreamInitMu sync.Mutex
+	changeStreams      *changeStreamHub
 }
 
 type collectionManagerOptions struct {
@@ -550,6 +554,8 @@ type Collection struct {
 
 	rowSchemaCompiled atomic.Pointer[compiledRowSchema]
 	rowTemplateID     atomic.Uint64
+
+	rlsLocal rlsPolicySlot
 }
 
 // CollectionDocumentScanStats describes the most recent ScanDocumentsFunc
@@ -5389,6 +5395,13 @@ func (c *Collection) dropIndexes(names map[string]struct{}, all bool) (*Collecti
 // relaxed success remains process-local until Flush, FlushAll, Checkpoint, or
 // Close covers the write.
 func (c *Collection) Insert(id, document []byte) ([]byte, error) {
+	if c.RLSEnabled() {
+		return nil, ErrRLSMissingPrincipal
+	}
+	return c.insertUnchecked(id, document)
+}
+
+func (c *Collection) insertUnchecked(id, document []byte) ([]byte, error) {
 	if c != nil && c.nativeJSON != nil {
 		ids, err := c.nativeInsertBatch([][]byte{id}, [][]byte{document}, false)
 		if len(ids) == 0 {
@@ -12703,6 +12716,13 @@ func (c *Collection) insertOneViaBatchWithCoverageLocked(id, document []byte, cs
 // batch recoverable as one mutation boundary. Ordinary pre-commit errors expose
 // no partial batch. Post-commit failures must be reported as commit-ambiguous.
 func (c *Collection) InsertBatch(ids, documents [][]byte) ([][]byte, error) {
+	if c.RLSEnabled() {
+		return nil, ErrRLSMissingPrincipal
+	}
+	return c.insertBatchUnchecked(ids, documents)
+}
+
+func (c *Collection) insertBatchUnchecked(ids, documents [][]byte) ([][]byte, error) {
 	if c != nil && c.nativeJSON != nil {
 		return c.nativeInsertBatch(ids, documents, true)
 	}
@@ -15619,6 +15639,9 @@ func rejectNoIndexBatchDocumentConflicts(snap *backenddb.Snapshot, catalog *coll
 // recoverable; WAL-off relaxed success is not durable-at-ack until an explicit
 // persistence boundary covers the write.
 func (c *Collection) Delete(documentID []byte) error {
+	if c.RLSEnabled() {
+		return ErrRLSMissingPrincipal
+	}
 	_, err := c.DeleteDocument(documentID)
 	return err
 }
@@ -15626,7 +15649,10 @@ func (c *Collection) Delete(documentID []byte) error {
 // DeleteDocument removes a document and reports whether this call deleted an
 // existing primary document.
 func (c *Collection) DeleteDocument(documentID []byte) (bool, error) {
-	return c.deleteDocumentIf(documentID, nil)
+	if c.RLSEnabled() {
+		return false, ErrRLSMissingPrincipal
+	}
+	return c.deleteDocumentIfUnchecked(documentID, nil)
 }
 
 // DeleteDocumentIf removes a document only when predicate accepts its current
@@ -15636,13 +15662,16 @@ func (c *Collection) DeleteDocument(documentID []byte) (bool, error) {
 // retried after a retriable publish failure, so it must be side-effect free and
 // safe to invoke more than once.
 func (c *Collection) DeleteDocumentIf(documentID []byte, predicate func(current []byte) (bool, error)) (bool, error) {
+	if c.RLSEnabled() {
+		return false, ErrRLSMissingPrincipal
+	}
 	if predicate == nil {
 		return false, errors.New("collections: delete predicate is nil")
 	}
-	return c.deleteDocumentIf(documentID, predicate)
+	return c.deleteDocumentIfUnchecked(documentID, predicate)
 }
 
-func (c *Collection) deleteDocumentIf(documentID []byte, predicate func(current []byte) (bool, error)) (bool, error) {
+func (c *Collection) deleteDocumentIfUnchecked(documentID []byte, predicate func(current []byte) (bool, error)) (bool, error) {
 	if c != nil && c.nativeJSON != nil {
 		return c.nativeDeleteDocumentIf(documentID, predicate)
 	}
@@ -15713,6 +15742,13 @@ func (c *Collection) deleteDocumentIf(documentID []byte, predicate func(current 
 // delete batch recoverable as one mutation boundary. Pre-commit errors expose no
 // partial batch; post-commit failures must be commit-ambiguous.
 func (c *Collection) DeleteBatch(documentIDs [][]byte) (int, error) {
+	if c.RLSEnabled() {
+		return 0, ErrRLSMissingPrincipal
+	}
+	return c.deleteBatchUnchecked(documentIDs)
+}
+
+func (c *Collection) deleteBatchUnchecked(documentIDs [][]byte) (int, error) {
 	if c != nil && c.nativeJSON != nil {
 		return c.nativeDeleteBatch(documentIDs)
 	}
@@ -16550,7 +16586,11 @@ func (c *Collection) deleteDocumentOnce(documentID []byte, predicate func(curren
 	}
 	if !isReplay {
 		if (err == nil || backenddb.CommitPublicationAccepted(err) || errors.Is(err, ErrCommitAmbiguous)) && csCaptured {
-			c.manager.emitChangeEvent(ChangeOpDelete, c.name, documentID, nil, c.currentDocumentFormat())
+			var priorDoc []byte
+			if c.RLSEnabled() {
+				priorDoc = entry.Value
+			}
+			c.manager.emitChangeEventWithPrior(ChangeOpDelete, c.name, documentID, priorDoc, nil, c.currentDocumentFormat())
 		}
 		c.manager.exitChangeStreamCommit(csExclusive)
 	}
@@ -16573,7 +16613,10 @@ func (c *Collection) deleteDocumentOnce(documentID []byte, predicate func(curren
 }
 
 func (c *Collection) Replace(documentID, document []byte) (bool, error) {
-	matched, modified, err := c.updateWithChangeOp(documentID, func(current []byte) ([]byte, bool, error) {
+	if c.RLSEnabled() {
+		return false, ErrRLSMissingPrincipal
+	}
+	matched, modified, err := c.updateWithChangeOpUnchecked(documentID, func(current []byte) ([]byte, bool, error) {
 		if bytes.Equal(current, document) {
 			return current, false, nil
 		}
@@ -16610,10 +16653,13 @@ func (c *Collection) Replace(documentID, document []byte) (bool, error) {
 // idempotent or protected by an application-level guard or durable idempotency
 // key.
 func (c *Collection) Update(documentID []byte, update func(current []byte) (replacement []byte, changed bool, err error)) (bool, bool, error) {
-	return c.updateWithChangeOp(documentID, update, ChangeOpUpdate, nil)
+	if c.RLSEnabled() {
+		return false, false, ErrRLSMissingPrincipal
+	}
+	return c.updateWithChangeOpUnchecked(documentID, update, ChangeOpUpdate, nil)
 }
 
-func (c *Collection) updateWithChangeOp(documentID []byte, update func(current []byte) (replacement []byte, changed bool, err error), changeOp ChangeOperationType, replaceDoc []byte) (bool, bool, error) {
+func (c *Collection) updateWithChangeOpUnchecked(documentID []byte, update func(current []byte) (replacement []byte, changed bool, err error), changeOp ChangeOperationType, replaceDoc []byte) (bool, bool, error) {
 	if c != nil && c.nativeJSON != nil {
 		return c.nativeUpdateDocument(documentID, update, changeOp, replaceDoc)
 	}
@@ -16854,6 +16900,9 @@ func (c *Collection) updateDirectBSONSet(documentID []byte, spec bsonSetUpdate, 
 // pre-commit unless explicitly documented otherwise and must expose no partial
 // batch. Post-commit failures must be commit-ambiguous for the whole batch.
 func (c *Collection) UpdateBatch(items []UpdateBatchItem) ([]UpdateBatchResult, error) {
+	if c.RLSEnabled() {
+		return nil, ErrRLSMissingPrincipal
+	}
 	if c != nil && c.nativeJSON != nil {
 		return c.nativeUpdateBatch(items)
 	}
@@ -25470,7 +25519,10 @@ func (c *Collection) CheckReadable() error {
 // Missing documents return (nil, nil), matching the existing collection API.
 // Present-but-empty documents return a non-nil empty slice.
 func (c *Collection) Get(documentID []byte) ([]byte, error) {
-	out, found, err := c.GetInto(documentID, nil)
+	if c.RLSEnabled() {
+		return nil, ErrRLSMissingPrincipal
+	}
+	out, found, err := c.getIntoUnchecked(documentID, nil)
 	if err != nil || !found {
 		return nil, err
 	}
@@ -25599,10 +25651,13 @@ func (c *Collection) StoredDocumentJSON(document []byte) ([]byte, error) {
 // the collection's DocumentFormat from the same read view without allocating a
 // CollectionReadView or copying CollectionMeta.
 func (c *Collection) GetIntoWithFormat(documentID []byte, dst []byte) ([]byte, DocumentFormat, bool, error) {
+	if c.RLSEnabled() {
+		return dst[:0], "", false, ErrRLSMissingPrincipal
+	}
 	if c != nil && c.nativeJSON != nil {
 		return c.nativeGetIntoWithFormat(documentID, dst)
 	}
-	val, found, err := c.GetInto(documentID, dst)
+	val, found, err := c.getIntoUnchecked(documentID, dst)
 	if err != nil {
 		return val, "", false, err
 	}
@@ -25610,6 +25665,13 @@ func (c *Collection) GetIntoWithFormat(documentID []byte, dst []byte) ([]byte, D
 }
 
 func (c *Collection) GetInto(documentID []byte, dst []byte) ([]byte, bool, error) {
+	if c.RLSEnabled() {
+		return dst[:0], false, ErrRLSMissingPrincipal
+	}
+	return c.getIntoUnchecked(documentID, dst)
+}
+
+func (c *Collection) getIntoUnchecked(documentID []byte, dst []byte) ([]byte, bool, error) {
 	if c != nil && c.nativeJSON != nil {
 		return c.nativeGetInto(documentID, dst)
 	}

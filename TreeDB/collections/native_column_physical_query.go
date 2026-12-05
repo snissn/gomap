@@ -371,6 +371,7 @@ func (c *Collection) captureNativeColumnPhysicalQuery(req ColumnPhysicalQueryReq
 	scope = &nativeColumnPhysicalQuery{read: read, lease: lease, collection: wrapper, view: view, retainedBytes: header, currentBytes: physical}
 	scope.view.snapshot = read.capture.Snapshot()
 	scope.view.nativePhysical = scope
+	scope.view.rlsEnforced = c.RLSEnabled()
 	return scope, nil
 }
 

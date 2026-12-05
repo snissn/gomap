@@ -560,7 +560,7 @@ func (c *Collection) reconcileLoadedVectorIndexes(documentIDs [][]byte, indexes 
 					document = entry.value
 				}
 			} else {
-				document, err = c.Get(documentID)
+				document, err = c.getUnchecked(documentID)
 				if err != nil {
 					c.invalidateRegisteredVectorIndexDocumentCoverageLocked()
 					return err
@@ -1845,7 +1845,7 @@ func (idx *columnGraphPartitionLiveCarrier) repairPartitionLiveDocument(document
 	runVectorPartitionLiveInsertDocumentBeforePublicationHookForTest()
 	unlock := idx.collection.lockNativeVectorIndexPublicationRead()
 	defer unlock()
-	document, err := idx.collection.Get(documentID)
+	document, err := idx.collection.getUnchecked(documentID)
 	if err != nil {
 		return err
 	}

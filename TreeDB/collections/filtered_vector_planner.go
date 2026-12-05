@@ -396,6 +396,28 @@ func (c *Collection) SearchVectorIndexFiltered(ctx context.Context, opts VectorI
 	if ctx == nil {
 		ctx = opts.Context
 	}
+	if c.RLSEnabled() {
+		p, policy, bypass, err := c.ResolveRLSPrincipal(ctx)
+		if err != nil {
+			return VectorIndexSearchResponse{}, err
+		}
+		if !bypass {
+			allowSet, err = c.buildRLSAllowedDocIDSet(ctx, p, policy, &allowSet)
+			if err != nil {
+				return VectorIndexSearchResponse{}, err
+			}
+		}
+	}
+	return c.searchVectorIndexFilteredUnchecked(ctx, opts, allowSet)
+}
+
+func (c *Collection) searchVectorIndexFilteredUnchecked(ctx context.Context, opts VectorIndexSearchOptions, allowSet SortedDocIDSet) (VectorIndexSearchResponse, error) {
+	if c == nil {
+		return VectorIndexSearchResponse{}, errCollectionNil
+	}
+	if ctx == nil {
+		ctx = opts.Context
+	}
 	if ctx == nil {
 		ctx = context.Background()
 	}

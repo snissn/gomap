@@ -272,6 +272,13 @@ func normalizeTextSearchResultMode(mode TextSearchResultMode) (textSearchResultM
 // SearchText executes a bounded postings-backed lexical search for a declared
 // collection text index. It never scans/ranks all collection documents.
 func (c *Collection) SearchText(opts TextSearchOptions) (TextSearchResponse, error) {
+	if c.RLSEnabled() {
+		return TextSearchResponse{}, ErrRLSMissingPrincipal
+	}
+	return c.searchTextUnchecked(opts)
+}
+
+func (c *Collection) searchTextUnchecked(opts TextSearchOptions) (TextSearchResponse, error) {
 	resultMode, err := normalizeTextSearchResultMode(opts.ResultMode)
 	if err != nil {
 		return TextSearchResponse{}, err

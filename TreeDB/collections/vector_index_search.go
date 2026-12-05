@@ -1187,6 +1187,19 @@ func (c *Collection) SearchVectorIndex(opts VectorIndexSearchOptions) (VectorInd
 	if opts.AllowedDocIDs != nil {
 		return c.SearchVectorIndexFiltered(opts.Context, opts, *opts.AllowedDocIDs)
 	}
+	if c.RLSEnabled() {
+		p, policy, bypass, err := c.ResolveRLSPrincipal(opts.Context)
+		if err != nil {
+			return VectorIndexSearchResponse{}, err
+		}
+		if !bypass {
+			allowSet, err := c.buildRLSAllowedDocIDSet(opts.Context, p, policy, nil)
+			if err != nil {
+				return VectorIndexSearchResponse{}, err
+			}
+			return c.searchVectorIndexFilteredUnchecked(opts.Context, opts, allowSet)
+		}
+	}
 	if c != nil && c.nativeJSON != nil && c.typedGraphServingPolicy() == nil {
 		return c.searchNativeVectorOwned(opts)
 	}

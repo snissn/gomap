@@ -240,6 +240,7 @@ type columnPhysicalScanSnapshotView struct {
 	ManifestCatalogBytes  int64
 	snapshot              *backenddb.Snapshot
 	nativePhysical        *nativeColumnPhysicalQuery
+	rlsEnforced           bool
 }
 
 func columnPhysicalScanSnapshotViewAssetRefs(view columnPhysicalScanSnapshotView) []ColumnAssetRef {
@@ -372,6 +373,12 @@ func (c *Collection) prepareColumnPhysicalScanSnapshotViewWithContextAndSidecars
 		return columnPhysicalScanSnapshotView{}, nil, err
 	}
 	view.snapshot = snap
+	if c.RLSEnabled() {
+		p, ok := PrincipalFromContext(ctx)
+		if !ok || !p.AllowBypass {
+			view.rlsEnforced = true
+		}
+	}
 	return view, closeView, nil
 }
 
