@@ -13,6 +13,8 @@ import (
 	"sync/atomic"
 	"time"
 	"unsafe"
+
+	"github.com/snissn/gomap/TreeDB/internal/colsimd"
 )
 
 // QueryReadyOperatorKind names the shared encoded reductions used by the
@@ -237,8 +239,6 @@ const (
 	queryReadyMaxFusedParallelWorkerBytes = 32 << 20
 	queryReadyDirectMatchBatchSize        = 256
 	queryReadyParallelGroupMergeThreshold = 16384
-	queryReadySWARLo7                     = uint64(0x7f7f7f7f7f7f7f7f)
-	queryReadySWARHi1                     = uint64(0x8080808080808080)
 )
 
 var queryReadyMaxDistinctParallelWorkerBytes = int64(32 << 20)
@@ -1455,6 +1455,9 @@ func nextMatchedDirectBatch1(start, rows int, p0 *queryReadyDirectPredicatePart,
 		a0 := p0.allowed8
 		abs0 := p0.column.absent
 		if len(abs0) == 0 {
+			if p0.singleCode {
+				return colsimd.FilterEq1Uint8Indices(v0, p0.targetCode, start, rows, dst)
+			}
 			for row := start; row < rows; row++ {
 				if a0[v0[row]] {
 					dst[n] = row
@@ -1499,45 +1502,7 @@ func nextMatchedDirectBatch2(start, rows int, p0, p1 *queryReadyDirectPredicateP
 		abs0, abs1 := p0.column.absent, p1.column.absent
 		if len(abs0) == 0 && len(abs1) == 0 {
 			if p0.singleCode && p1.singleCode {
-				c0, c1 := p0.targetCode, p1.targetCode
-				mask0 := uint64(c0) * 0x0101010101010101
-				mask1 := uint64(c1) * 0x0101010101010101
-				row := start
-				for row+8 <= rows && limit-n >= 8 {
-					w := (binary.LittleEndian.Uint64(v1[row:]) ^ mask1) | (binary.LittleEndian.Uint64(v0[row:]) ^ mask0)
-					eq := queryReadySWARHi1 &^ (((w & queryReadySWARLo7) + queryReadySWARLo7) | w)
-					if eq == queryReadySWARHi1 {
-						dst[n] = row
-						dst[n+1] = row + 1
-						dst[n+2] = row + 2
-						dst[n+3] = row + 3
-						dst[n+4] = row + 4
-						dst[n+5] = row + 5
-						dst[n+6] = row + 6
-						dst[n+7] = row + 7
-						n += 8
-					} else {
-						for eq != 0 {
-							dst[n] = row + (bits.TrailingZeros64(eq) >> 3)
-							n++
-							eq &= eq - 1
-						}
-					}
-					row += 8
-				}
-				if n == limit {
-					return row, n
-				}
-				for ; row < rows; row++ {
-					if v1[row] == c1 && v0[row] == c0 {
-						dst[n] = row
-						n++
-						if n == limit {
-							return row + 1, n
-						}
-					}
-				}
-				return rows, n
+				return colsimd.FilterEq2Uint8Indices(v0, v1, p0.targetCode, p1.targetCode, start, rows, dst)
 			}
 			for row := start; row < rows; row++ {
 				if a1[v1[row]] && a0[v0[row]] {
@@ -1587,35 +1552,7 @@ func nextMatchedDirectBatch3(start, rows int, p0, p1, p2 *queryReadyDirectPredic
 		abs0, abs1, abs2 := p0.column.absent, p1.column.absent, p2.column.absent
 		if len(abs0) == 0 && len(abs1) == 0 && len(abs2) == 0 {
 			if p0.singleCode && p1.singleCode && p2.singleCode {
-				c0, c1, c2 := p0.targetCode, p1.targetCode, p2.targetCode
-				mask2 := uint64(c2) * 0x0101010101010101
-				row := start
-				for row+8 <= rows && limit-n >= 8 {
-					w := binary.LittleEndian.Uint64(v2[row:]) ^ mask2
-					eq := queryReadySWARHi1 &^ (((w & queryReadySWARLo7) + queryReadySWARLo7) | w)
-					for eq != 0 {
-						r := row + (bits.TrailingZeros64(eq) >> 3)
-						if v1[r] == c1 && v0[r] == c0 {
-							dst[n] = r
-							n++
-						}
-						eq &= eq - 1
-					}
-					row += 8
-				}
-				if n == limit {
-					return row, n
-				}
-				for ; row < rows; row++ {
-					if v2[row] == c2 && v1[row] == c1 && v0[row] == c0 {
-						dst[n] = row
-						n++
-						if n == limit {
-							return row + 1, n
-						}
-					}
-				}
-				return rows, n
+				return colsimd.FilterEq3Uint8Indices(v0, v1, v2, p0.targetCode, p1.targetCode, p2.targetCode, start, rows, dst)
 			}
 			for row := start; row < rows; row++ {
 				if a2[v2[row]] && a1[v1[row]] && a0[v0[row]] {
@@ -3619,23 +3556,7 @@ func (r *QueryReadyOperator) runDirectSumSecondOfDaySquareParallel(stats QueryRe
 }
 
 func sumSecondOfDaySquareDirect(vals []byte, rows int) int64 {
-	var sum int64
-	b := vals[:rows*8]
-	for len(b) >= 8 {
-		micros := int64(binary.LittleEndian.Uint64(b))
-		b = b[8:]
-		var secondOfDay int64
-		if micros >= 0 {
-			secondOfDay = int64((uint64(micros) / 1_000_000) % 86_400)
-		} else {
-			secondOfDay = floorUnixSeconds(micros) % 86_400
-			if secondOfDay < 0 {
-				secondOfDay += 86_400
-			}
-		}
-		sum += secondOfDay * secondOfDay
-	}
-	return sum
+	return colsimd.SumSecondOfDaySquareLE(vals[:rows*8])
 }
 
 func (r *QueryReadyOperator) runDirectGroupHourCountParallel(stats QueryReadyExecutionStats, workers int) (queryReadyFusedParallelResult, bool) {
@@ -4179,6 +4100,22 @@ func reduceGroupDistinctPred2Code1(
 	localBits []uint64,
 ) (int, int, error) {
 	v0, v1 := p0.column.values[:rows], p1.column.values[:rows]
+	if p0.singleCode && p1.singleCode {
+		var batch [256]int
+		matched := 0
+		for cursor := 0; cursor < rows; {
+			next, n := colsimd.FilterEq2Uint8Indices(v0, v1, p0.targetCode, p1.targetCode, cursor, rows, batch[:])
+			cursor = next
+			if n == 0 {
+				continue
+			}
+			if _, err := reduceGroupDistinctBatchCode1(batch[:n], rows, gVals, distinctColumn, groupMap, groupBase, distinctTranslation, localCounts, localBits); err != nil {
+				return 0, 0, err
+			}
+			matched += n
+		}
+		return matched, matched * 2, nil
+	}
 	a0, a1 := p0.allowed8, p1.allowed8
 	gVals = gVals[:rows]
 	dLen := len(distinctTranslation)
@@ -4513,6 +4450,22 @@ func reduceGroupDistinctPred2Code1Atomic(
 	atomicBits []atomic.Uint64,
 ) (int, int, error) {
 	v0, v1 := p0.column.values[:rows], p1.column.values[:rows]
+	if p0.singleCode && p1.singleCode {
+		var batch [256]int
+		matched := 0
+		for cursor := 0; cursor < rows; {
+			next, n := colsimd.FilterEq2Uint8Indices(v0, v1, p0.targetCode, p1.targetCode, cursor, rows, batch[:])
+			cursor = next
+			if n == 0 {
+				continue
+			}
+			if _, err := reduceGroupDistinctBatchCode1Atomic(batch[:n], rows, gVals, distinctColumn, groupMap, groupBase, distinctTranslation, localCounts, atomicBits); err != nil {
+				return 0, 0, err
+			}
+			matched += n
+		}
+		return matched, matched * 2, nil
+	}
 	a0, a1 := p0.allowed8, p1.allowed8
 	gVals = gVals[:rows]
 	dLen := len(distinctTranslation)

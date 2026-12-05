@@ -4,6 +4,8 @@ import (
 	"errors"
 	"fmt"
 	"math/bits"
+
+	"github.com/snissn/gomap/TreeDB/internal/colsimd"
 )
 
 // Uint32CodeSelectionScratch owns caller/session-scoped temporary storage for
@@ -132,6 +134,12 @@ func validateUint32CodeSelectionRows(g EncodedGranule, selection RowSelection) e
 
 func countUint32CodeSelection(header uint32CodesHeader, selection RowSelection, code uint32) (int, error) {
 	countRange := func(start, end int) (int, error) {
+		if header.width == 1 && header.cardinality >= 256 {
+			return colsimd.CountEqUint8(header.data[start:end], uint8(code)), nil
+		}
+		if header.width == 2 && header.cardinality >= 65536 {
+			return colsimd.CountEqUint16(header.data[start*2:end*2], uint16(code)), nil
+		}
 		count := 0
 		for row := start; row < end; row++ {
 			got, err := readValidUint32Code(header, row)
@@ -371,6 +379,16 @@ func selectUint32CodeSetSelection(header uint32CodesHeader, rows int, selection 
 }
 
 func applyCodeRangeRows(header uint32CodesHeader, code uint32, out []uint64, start int, end int) error {
+	if start == 0 {
+		if header.width == 1 && header.cardinality >= 256 {
+			colsimd.FilterEqUint8Mask(header.data[:end], uint8(code), out)
+			return nil
+		}
+		if header.width == 2 && header.cardinality >= 65536 {
+			colsimd.FilterEqUint16Mask(header.data[:end*2], uint16(code), out)
+			return nil
+		}
+	}
 	for row := start; row < end; row++ {
 		got, err := readValidUint32Code(header, row)
 		if err != nil {

@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"math/bits"
 	"slices"
+
+	"github.com/snissn/gomap/TreeDB/internal/colsimd"
 )
 
 // RowSelectionKind names the concrete representation used for a block-local
@@ -548,16 +550,7 @@ func (s rowSelection) appendRows(dst []int) []int {
 			}
 		}
 	case rowSelectionBitmap:
-		for wordIndex, word := range s.bitmap {
-			for word != 0 {
-				bit := bits.TrailingZeros64(word)
-				row := wordIndex*64 + bit
-				if row < s.rows {
-					dst = append(dst, row)
-				}
-				word &^= uint64(1) << uint(bit)
-			}
-		}
+		dst = colsimd.BitmapExtractIndices(dst, s.bitmap, s.rows)
 	case rowSelectionSparse:
 		dst = append(dst, s.sparse...)
 	}
@@ -627,9 +620,7 @@ func andRowSelections(a rowSelection, b rowSelection) (rowSelection, error) {
 	}
 	if a.kind == rowSelectionBitmap && b.kind == rowSelectionBitmap {
 		words := make([]uint64, len(a.bitmap))
-		for i := range words {
-			words[i] = a.bitmap[i] & b.bitmap[i]
-		}
+		colsimd.BitmapAnd64(words, a.bitmap, b.bitmap)
 		return makeBitmapRowSelection(a.rows, words)
 	}
 	left := a.appendRanges(nil)
@@ -683,10 +674,8 @@ func AndRowSelectionsInto(a RowSelection, b RowSelection, scratch *RowSelectionS
 			scratch.bitmap = make([]uint64, words)
 		}
 		out := scratch.bitmap[:words]
-		for i := range out {
-			out[i] = a.bitmap[i] & b.bitmap[i]
-		}
-		return makeBitmapRowSelectionNoCopy(a.rows, out)
+		count := colsimd.BitmapAndCount64(out, a.bitmap, b.bitmap)
+		return makeBitmapRowSelectionNoCopyWithCount(a.rows, out, count)
 	}
 	scratch.leftRanges = a.appendRanges(scratch.leftRanges[:0])
 	scratch.rightRanges = b.appendRanges(scratch.rightRanges[:0])
@@ -728,6 +717,30 @@ func makeBitmapRowSelectionNoCopy(rows int, bitmap []uint64) (RowSelection, erro
 	for _, word := range bitmap {
 		count += bits.OnesCount64(word)
 	}
+	return finalizeBitmapRowSelectionNoCopy(rows, bitmap, count)
+}
+
+func makeBitmapRowSelectionNoCopyWithCount(rows int, bitmap []uint64, count int) (RowSelection, error) {
+	if rows < 0 {
+		return RowSelection{}, fmt.Errorf("typedcolumn: negative row selection rows %d", rows)
+	}
+	wantWords := rowSelectionBitmapWords(rows)
+	if len(bitmap) != wantWords {
+		return RowSelection{}, fmt.Errorf("typedcolumn: bitmap words=%d want=%d", len(bitmap), wantWords)
+	}
+	if wantWords == 0 {
+		return makeEmptyRowSelection(rows)
+	}
+	if padding := rows % 64; padding != 0 {
+		valid := uint64(1<<uint(padding)) - 1
+		if bitmap[len(bitmap)-1]&^valid != 0 {
+			return RowSelection{}, errors.New("typedcolumn: row selection bitmap has non-zero padding bits")
+		}
+	}
+	return finalizeBitmapRowSelectionNoCopy(rows, bitmap, count)
+}
+
+func finalizeBitmapRowSelectionNoCopy(rows int, bitmap []uint64, count int) (RowSelection, error) {
 	if count == 0 {
 		return makeEmptyRowSelection(rows)
 	}
