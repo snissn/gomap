@@ -494,9 +494,46 @@ typedef struct CollHandleCache {
   Oid relid;
   uint64_t conn_gen;
   uint64_t opened_xact_seq;
+  uint64_t spec_hash;
   uint32_t handle;
   bool opened_write;
 } CollHandleCache;
+
+static uint64_t fnv1a_bytes(uint64_t h, const void *data, size_t n) {
+  const unsigned char *b = (const unsigned char *)data;
+  for (size_t i = 0; i < n; i++) {
+    h ^= (uint64_t)b[i];
+    h *= UINT64_C(1099511628211);
+  }
+  return h;
+}
+
+static uint64_t fnv1a_str(uint64_t h, const char *str) {
+  static const unsigned char sep = 0xff;
+  h = fnv1a_bytes(h, str, strlen(str));
+  return fnv1a_bytes(h, &sep, 1);
+}
+
+static uint64_t col_meta_spec_hash(const ColTableMeta *m) {
+  uint64_t h = UINT64_C(14695981039346656037);
+  h = fnv1a_str(h, m->store);
+  h = fnv1a_bytes(h, &m->engine, sizeof(m->engine));
+  h = fnv1a_bytes(h, &m->pk_idx, sizeof(m->pk_idx));
+  h = fnv1a_str(h, m->doc_format);
+  h = fnv1a_str(h, m->indexes_opt);
+  h = fnv1a_str(h, m->columns_opt);
+  h = fnv1a_str(h, m->sort_key_opt);
+  h = fnv1a_str(h, m->vector_col);
+  h = fnv1a_bytes(h, &m->vector_dim, sizeof(m->vector_dim));
+  h = fnv1a_str(h, m->vector_metric);
+  h = fnv1a_bytes(h, &m->ncols, sizeof(m->ncols));
+  for (int i = 0; i < m->ncols; i++) {
+    h = fnv1a_str(h, m->col_names[i]);
+    h = fnv1a_bytes(h, &m->col_types[i], sizeof(m->col_types[i]));
+    h = fnv1a_bytes(h, &m->col_notnull[i], sizeof(m->col_notnull[i]));
+  }
+  return h;
+}
 
 static CollHandleCache coll_cache[COLL_MAX_HANDLES];
 static int coll_cache_len = 0;
@@ -545,14 +582,17 @@ static uint32_t col_ensure_open(const ColTableMeta *m, bool write,
   }
 
   bool explicit_txn = !explain_only && IsTransactionBlock();
+  bool autocommit_read = !explain_only && !write && !explicit_txn;
   uint64_t gen = ipc_conn_generation();
+  uint64_t shash = col_meta_spec_hash(m);
 
   for (int i = 0; i < coll_cache_len; i++) {
     if (ipc_is_connected() && coll_cache[i].relid == m->relid &&
-        coll_cache[i].conn_gen == gen &&
-        coll_cache[i].opened_xact_seq == coll_xact_seq &&
-        (!write || coll_cache[i].opened_write)) {
-      if (!explain_only) {
+        coll_cache[i].conn_gen == gen && coll_cache[i].spec_hash == shash &&
+        (autocommit_read ||
+         (coll_cache[i].opened_xact_seq == coll_xact_seq &&
+          (!write || coll_cache[i].opened_write)))) {
+      if (!explain_only && !autocommit_read) {
         coll_xact_active = true;
         if (write) {
           if (!coll_xact_writes) {
@@ -623,6 +663,7 @@ static uint32_t col_ensure_open(const ColTableMeta *m, bool write,
     coll_cache[slot].relid = m->relid;
     coll_cache[slot].conn_gen = gen;
     coll_cache[slot].opened_xact_seq = coll_xact_seq;
+    coll_cache[slot].spec_hash = shash;
     coll_cache[slot].handle = handle;
     coll_cache[slot].opened_write = write;
 

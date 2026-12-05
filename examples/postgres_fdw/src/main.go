@@ -37,7 +37,7 @@ const (
 	frameHeaderLen = 40
 	maxCursors     = 16
 	maxReadCache   = 256
-	maxRetainOut   = 1536 << 10
+	maxRetainOut   = 2 << 20
 	maxRetainTmp   = 128 << 10
 
 	defaultPointerThreshold = 1536

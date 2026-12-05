@@ -1330,6 +1330,145 @@ func (c *Collection) ScanBorrowedDocumentsRangeFunc(opts PrimaryKeyRangeScanOpti
 	return truncated, nil
 }
 
+// PrimaryKeyRangeCursor streams live borrowed primary documents over a single
+// snapshot and iterator without reopening snapshots or re-seeking between pages.
+// Callers must always call Close when finished.
+type PrimaryKeyRangeCursor struct {
+	snap       *backenddb.Snapshot
+	it         iterator.UnsafeIterator
+	startBound []byte
+	endBound   []byte
+	reverse    bool
+	done       bool
+	closed     bool
+}
+
+// OpenPrimaryKeyRangeCursor opens a single-snapshot cursor over live primary
+// documents in opts. Returns (nil, nil) when the range is empty or when the
+// collection requires native or column-reconstructed scanning (callers should
+// fall back to ScanBorrowedDocumentsRangeFunc).
+func (c *Collection) OpenPrimaryKeyRangeCursor(opts PrimaryKeyRangeScanOptions) (*PrimaryKeyRangeCursor, error) {
+	if c == nil {
+		return nil, errCollectionNil
+	}
+	startBound, endBound, empty := primaryKeyRangeScanBounds(opts)
+	if empty {
+		return nil, nil
+	}
+	if c.nativeJSON != nil {
+		return nil, nil
+	}
+	if c.db == nil {
+		return nil, errCollectionDBNil
+	}
+	if err := c.flushBufferedWrites(); err != nil {
+		return nil, err
+	}
+	snap := c.db.AcquireSnapshot()
+	if snap == nil {
+		return nil, backenddb.ErrClosed
+	}
+	catalog, err := c.catalogForSnapshot(snap)
+	if err != nil {
+		_ = snap.Close()
+		return nil, err
+	}
+	if catalog == nil {
+		_ = snap.Close()
+		return nil, errCollectionNotFound
+	}
+	if columnStoreCanReconstructDocument(catalog.meta) {
+		_ = snap.Close()
+		return nil, nil
+	}
+	var it iterator.UnsafeIterator
+	if opts.Reverse {
+		it, err = collectionReverseIteratorAtCatalogRoot(snap, catalog, collectionPrimaryRootName(catalog.meta.Name), startBound, endBound, false)
+	} else {
+		it, err = collectionIteratorAtCatalogRoot(snap, catalog, collectionPrimaryRootName(catalog.meta.Name), startBound, endBound, false)
+	}
+	if err != nil {
+		_ = snap.Close()
+		return nil, err
+	}
+	if it == nil {
+		_ = snap.Close()
+		return nil, nil
+	}
+	return &PrimaryKeyRangeCursor{
+		snap:       snap,
+		it:         it,
+		startBound: bytes.Clone(startBound),
+		endBound:   bytes.Clone(endBound),
+		reverse:    opts.Reverse,
+	}, nil
+}
+
+// Next returns the next live primary document. The returned slices are borrowed
+// from the underlying iterator and are only valid until the next Next or Close.
+func (cur *PrimaryKeyRangeCursor) Next() (BorrowedDocumentRecord, bool, error) {
+	if cur == nil || cur.closed || cur.done || cur.it == nil {
+		return BorrowedDocumentRecord{}, false, nil
+	}
+	for cur.it.Valid() {
+		if cur.it.IsDeleted() {
+			cur.it.Next()
+			continue
+		}
+		id := cur.it.UnsafeKey()
+		if len(cur.startBound) > 0 && bytes.Compare(id, cur.startBound) < 0 {
+			if cur.reverse {
+				cur.done = true
+				return BorrowedDocumentRecord{}, false, nil
+			}
+			cur.it.Next()
+			continue
+		}
+		if len(cur.endBound) > 0 && bytes.Compare(id, cur.endBound) >= 0 {
+			if !cur.reverse {
+				cur.done = true
+				return BorrowedDocumentRecord{}, false, nil
+			}
+			cur.it.Next()
+			continue
+		}
+		doc := cur.it.UnsafeValue()
+		if doc == nil {
+			if err := cur.it.Error(); err != nil {
+				cur.done = true
+				return BorrowedDocumentRecord{}, false, err
+			}
+		}
+		rec := BorrowedDocumentRecord{ID: id, Document: doc}
+		cur.it.Next()
+		return rec, true, nil
+	}
+	cur.done = true
+	if err := cur.it.Error(); err != nil {
+		return BorrowedDocumentRecord{}, false, err
+	}
+	return BorrowedDocumentRecord{}, false, nil
+}
+
+// Close releases the underlying iterator and snapshot. Safe to call multiple times.
+func (cur *PrimaryKeyRangeCursor) Close() error {
+	if cur == nil || cur.closed {
+		return nil
+	}
+	cur.closed = true
+	cur.done = true
+	var err error
+	if cur.it != nil {
+		err = errors.Join(err, cur.it.Close())
+		cur.it = nil
+	}
+	if cur.snap != nil {
+		err = errors.Join(err, cur.snap.Close())
+		cur.snap = nil
+	}
+	return err
+}
+
 func (c *Collection) nativeScanBorrowedDocumentsRange(startBound, endBound []byte, reverse bool, maxDocuments int, fn func(BorrowedDocumentRecord) (bool, error)) (truncated bool, resultErr error) {
 	if c.manager.isClosing() {
 		return false, backenddb.ErrClosed
