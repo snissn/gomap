@@ -292,3 +292,66 @@ func TestSQLTemplateV1DocumentUint64Increment(t *testing.T) {
 		t.Fatalf("got n=%d after -10, want %d", got, wantAfterSub)
 	}
 }
+
+func TestSQLUpdateUint64DeltaPreservesPrecisionAcrossFormats(t *testing.T) {
+	const delta uint64 = 9223372036854775809
+	formats := []struct {
+		name string
+		fmt  collections.DocumentFormat
+	}{
+		{"json", collections.DocumentFormatJSON},
+		{"bson", collections.DocumentFormatBSON},
+		{"template_v1", collections.DocumentFormatTemplateV1},
+	}
+	for _, tc := range formats {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			rawDB, err := backenddb.Open(backenddb.Options{Dir: t.TempDir(), Durability: backenddb.DurabilityWALOffRelaxed})
+			if err != nil {
+				t.Fatalf("Open: %v", err)
+			}
+			defer rawDB.Close()
+			mgr := collections.NewCollectionManager(rawDB)
+			defer mgr.Close()
+			if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+				Name:    "u64_delta_f5",
+				Options: collections.CollectionOptions{DocumentFormat: tc.fmt},
+			}); err != nil {
+				t.Fatalf("CreateCollection: %v", err)
+			}
+			db := tdbsql.OpenDB(mgr)
+			defer db.Close()
+
+			if _, err := db.ExecContext(ctx, `INSERT INTO u64_delta_f5 (_id, n) VALUES ('a', 0)`); err != nil {
+				t.Fatalf("INSERT: %v", err)
+			}
+			if _, err := db.ExecContext(ctx, `UPDATE u64_delta_f5 SET n = n + 9223372036854775809 WHERE _id = 'a'`); err != nil {
+				t.Fatalf("UPDATE +u64: %v", err)
+			}
+			var cnt int64
+			if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM u64_delta_f5 WHERE n = 9223372036854775809`).Scan(&cnt); err != nil {
+				t.Fatalf("SELECT COUNT exact: %v", err)
+			}
+			if cnt != 1 {
+				t.Fatalf("got COUNT(*)=%d for exact uint64 delta match, want 1", cnt)
+			}
+			var got uint64
+			if err := db.QueryRowContext(ctx, `SELECT n FROM u64_delta_f5 WHERE _id = 'a'`).Scan(&got); err != nil {
+				t.Fatalf("SELECT n: %v", err)
+			}
+			if got != delta {
+				t.Fatalf("got n=%d, want %d", got, delta)
+			}
+			if _, err := db.ExecContext(ctx, `UPDATE u64_delta_f5 SET n = n - 9223372036854775809 WHERE _id = 'a'`); err != nil {
+				t.Fatalf("UPDATE -u64: %v", err)
+			}
+			var back int64
+			if err := db.QueryRowContext(ctx, `SELECT n FROM u64_delta_f5 WHERE _id = 'a'`).Scan(&back); err != nil {
+				t.Fatalf("SELECT n after sub: %v", err)
+			}
+			if back != 0 {
+				t.Fatalf("got n=%d after subtracting delta, want 0", back)
+			}
+		})
+	}
+}

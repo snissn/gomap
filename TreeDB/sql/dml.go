@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"math/bits"
 	"strconv"
 	"strings"
 
@@ -324,8 +325,11 @@ type compiledUpdateOp struct {
 	Vec      []float32
 	IsVec    bool
 	DeltaI64 int64
+	DeltaU64 uint64
+	DeltaNeg bool
 	DeltaF64 float64
 	IsFloat  bool
+	IsUint   bool
 	RowCol   *collections.RowColumnDef
 }
 
@@ -403,14 +407,25 @@ func compileUpdateOps(assignments []Assignment, params []ParamValue, schema *col
 					})
 					continue
 				case query.KindUint64:
-					if rowCol != nil && rowCol.Type != collections.RowColFloat64 {
-						return nil, fmt.Errorf("treedb/sql: float increment not allowed on %s column %q", rowCol.Type, rowCol.Name)
+					if rowCol != nil && rowCol.Type == collections.RowColFloat64 {
+						ops = append(ops, compiledUpdateOp{
+							Path:     a.Column,
+							Kind:     updateOpInc,
+							DeltaF64: float64(sign) * float64(dv.U64),
+							IsFloat:  true,
+							RowCol:   rowCol,
+						})
+						continue
+					}
+					if rowCol != nil && rowCol.Type != collections.RowColInt64 && rowCol.Type != collections.RowColUint64 {
+						return nil, fmt.Errorf("treedb/sql: numeric increment not allowed on %s column %q", rowCol.Type, rowCol.Name)
 					}
 					ops = append(ops, compiledUpdateOp{
 						Path:     a.Column,
 						Kind:     updateOpInc,
-						DeltaF64: float64(sign) * float64(dv.U64),
-						IsFloat:  true,
+						DeltaU64: dv.U64,
+						DeltaNeg: bin.Op == query.OpSub,
+						IsUint:   true,
 						RowCol:   rowCol,
 					})
 					continue
@@ -1013,22 +1028,127 @@ func patchBSONDocument(current []byte, ops []compiledUpdateOp) ([]byte, bool, er
 	return out, !bytes.Equal(current, out), nil
 }
 
-func applyUint64Inc(u uint64, op compiledUpdateOp) any {
+func opFloatDelta(op compiledUpdateOp) float64 {
 	if op.IsFloat {
-		return float64(u) + op.DeltaF64
+		return op.DeltaF64
+	}
+	if op.IsUint {
+		if op.DeltaNeg {
+			return -float64(op.DeltaU64)
+		}
+		return float64(op.DeltaU64)
+	}
+	return float64(op.DeltaI64)
+}
+
+func applyExactSignedMagInc(curNeg bool, curMag uint64, op compiledUpdateOp) (query.Value, error) {
+	deltaNeg := op.DeltaNeg
+	deltaMag := op.DeltaU64
+	if !op.IsUint {
+		if op.DeltaI64 < 0 {
+			deltaNeg = true
+			deltaMag = uint64(-(op.DeltaI64 + 1)) + 1
+		} else {
+			deltaNeg = false
+			deltaMag = uint64(op.DeltaI64)
+		}
+	}
+	const minInt64Mag = uint64(1) << 63
+	if curNeg == deltaNeg {
+		sum, carry := bits.Add64(curMag, deltaMag, 0)
+		if carry != 0 {
+			return query.Value{}, fmt.Errorf("integer overflow incrementing field %q", op.Path)
+		}
+		if curNeg {
+			if sum == minInt64Mag {
+				return query.Int64Value(math.MinInt64), nil
+			}
+			if sum < minInt64Mag {
+				return query.Int64Value(-int64(sum)), nil
+			}
+			return query.Value{}, fmt.Errorf("integer overflow incrementing field %q", op.Path)
+		}
+		if sum <= math.MaxInt64 {
+			return query.Int64Value(int64(sum)), nil
+		}
+		return query.Uint64Value(sum), nil
+	}
+	if curMag >= deltaMag {
+		diff := curMag - deltaMag
+		if curNeg && diff > 0 {
+			if diff == minInt64Mag {
+				return query.Int64Value(math.MinInt64), nil
+			}
+			if diff < minInt64Mag {
+				return query.Int64Value(-int64(diff)), nil
+			}
+			return query.Value{}, fmt.Errorf("integer overflow incrementing field %q", op.Path)
+		}
+		if diff <= math.MaxInt64 {
+			return query.Int64Value(int64(diff)), nil
+		}
+		return query.Uint64Value(diff), nil
+	}
+	diff := deltaMag - curMag
+	if deltaNeg {
+		if diff == minInt64Mag {
+			return query.Int64Value(math.MinInt64), nil
+		}
+		if diff < minInt64Mag {
+			return query.Int64Value(-int64(diff)), nil
+		}
+		return query.Value{}, fmt.Errorf("integer overflow incrementing field %q", op.Path)
+	}
+	if diff <= math.MaxInt64 {
+		return query.Int64Value(int64(diff)), nil
+	}
+	return query.Uint64Value(diff), nil
+}
+
+func applyInt64Inc(cv int64, op compiledUpdateOp) (any, error) {
+	if op.IsFloat {
+		return float64(cv) + op.DeltaF64, nil
+	}
+	if !op.IsUint {
+		return checkedAddInt64(cv, op.DeltaI64, op.Path)
+	}
+	curNeg := cv < 0
+	var curMag uint64
+	if curNeg {
+		curMag = uint64(-(cv + 1)) + 1
+	} else {
+		curMag = uint64(cv)
+	}
+	v, err := applyExactSignedMagInc(curNeg, curMag, op)
+	if err != nil {
+		return nil, err
+	}
+	return queryValueToGo(v), nil
+}
+
+func applyUint64Inc(u uint64, op compiledUpdateOp) (any, error) {
+	if op.IsFloat {
+		return float64(u) + op.DeltaF64, nil
+	}
+	if op.IsUint {
+		v, err := applyExactSignedMagInc(false, u, op)
+		if err != nil {
+			return nil, err
+		}
+		return queryValueToGo(v), nil
 	}
 	if op.DeltaI64 >= 0 {
 		d := uint64(op.DeltaI64)
 		if u <= math.MaxUint64-d {
-			return u + d
+			return u + d, nil
 		}
-		return float64(u) + float64(op.DeltaI64)
+		return float64(u) + float64(op.DeltaI64), nil
 	}
 	mag := uint64(-(op.DeltaI64 + 1)) + 1
 	if u >= mag {
-		return u - mag
+		return u - mag, nil
 	}
-	return int64(u) + op.DeltaI64
+	return int64(u) + op.DeltaI64, nil
 }
 
 func applyOpsToMap(m map[string]any, ops []compiledUpdateOp) error {
@@ -1046,38 +1166,34 @@ func applyOpsToMap(m map[string]any, ops []compiledUpdateOp) error {
 			}
 			switch cv := cur.(type) {
 			case int64:
-				if op.IsFloat {
-					setNestedMap(m, op.Path, float64(cv)+op.DeltaF64)
-				} else {
-					sum, err := checkedAddInt64(cv, op.DeltaI64, op.Path)
-					if err != nil {
-						return err
-					}
-					setNestedMap(m, op.Path, sum)
+				next, err := applyInt64Inc(cv, op)
+				if err != nil {
+					return err
 				}
+				setNestedMap(m, op.Path, next)
 			case int32:
-				if op.IsFloat {
-					setNestedMap(m, op.Path, float64(cv)+op.DeltaF64)
-				} else {
-					sum, err := checkedAddInt64(int64(cv), op.DeltaI64, op.Path)
-					if err != nil {
-						return err
-					}
-					setNestedMap(m, op.Path, sum)
+				next, err := applyInt64Inc(int64(cv), op)
+				if err != nil {
+					return err
 				}
+				setNestedMap(m, op.Path, next)
 			case float64:
-				if op.IsFloat {
-					setNestedMap(m, op.Path, cv+op.DeltaF64)
-				} else {
-					setNestedMap(m, op.Path, cv+float64(op.DeltaI64))
-				}
+				setNestedMap(m, op.Path, cv+opFloatDelta(op))
 			case uint64:
-				setNestedMap(m, op.Path, applyUint64Inc(cv, op))
+				next, err := applyUint64Inc(cv, op)
+				if err != nil {
+					return err
+				}
+				setNestedMap(m, op.Path, next)
 			case bson.Decimal128:
 				decStr := cv.String()
 				if !op.IsFloat {
 					if u, err := strconv.ParseUint(decStr, 10, 64); err == nil {
-						setNestedMap(m, op.Path, applyUint64Inc(u, op))
+						next, err := applyUint64Inc(u, op)
+						if err != nil {
+							return err
+						}
+						setNestedMap(m, op.Path, next)
 						continue
 					}
 				}
@@ -1085,23 +1201,23 @@ func applyOpsToMap(m map[string]any, ops []compiledUpdateOp) error {
 				if err != nil {
 					return fmt.Errorf("non-numeric field %q (%T) for increment", op.Path, cur)
 				}
-				if op.IsFloat {
-					setNestedMap(m, op.Path, f+op.DeltaF64)
-				} else {
-					setNestedMap(m, op.Path, f+float64(op.DeltaI64))
-				}
+				setNestedMap(m, op.Path, f+opFloatDelta(op))
 			case json.Number:
 				if !op.IsFloat {
 					if i, err := cv.Int64(); err == nil {
-						sum, err := checkedAddInt64(i, op.DeltaI64, op.Path)
+						next, err := applyInt64Inc(i, op)
 						if err != nil {
 							return err
 						}
-						setNestedMap(m, op.Path, sum)
+						setNestedMap(m, op.Path, next)
 						continue
 					}
 					if u, err := strconv.ParseUint(cv.String(), 10, 64); err == nil {
-						setNestedMap(m, op.Path, applyUint64Inc(u, op))
+						next, err := applyUint64Inc(u, op)
+						if err != nil {
+							return err
+						}
+						setNestedMap(m, op.Path, next)
 						continue
 					}
 				}
@@ -1109,11 +1225,7 @@ func applyOpsToMap(m map[string]any, ops []compiledUpdateOp) error {
 				if err != nil {
 					return fmt.Errorf("non-numeric field %q for increment", op.Path)
 				}
-				if op.IsFloat {
-					setNestedMap(m, op.Path, f+op.DeltaF64)
-				} else {
-					setNestedMap(m, op.Path, f+float64(op.DeltaI64))
-				}
+				setNestedMap(m, op.Path, f+opFloatDelta(op))
 			default:
 				return fmt.Errorf("non-numeric field %q (%T) for increment", op.Path, cur)
 			}
@@ -1503,6 +1615,12 @@ func filterTemplateV1IncOpsForDoc(
 	}
 	skip := make([]bool, len(ops))
 	skipCount := 0
+	var rewritten []compiledUpdateOp
+	ensureRewritten := func() {
+		if rewritten == nil {
+			rewritten = append([]compiledUpdateOp(nil), ops...)
+		}
+	}
 	for k, oi := range incOpIdx {
 		v := vals[k]
 		op := ops[oi]
@@ -1511,18 +1629,50 @@ func filterTemplateV1IncOpsForDoc(
 			skip[oi] = true
 			skipCount++
 		case collections.ProjectedScalarInt64:
-			if !op.IsFloat {
+			if op.IsUint {
+				curNeg := v.Int64 < 0
+				var curMag uint64
+				if curNeg {
+					curMag = uint64(-(v.Int64 + 1)) + 1
+				} else {
+					curMag = uint64(v.Int64)
+				}
+				nextVal, err := applyExactSignedMagInc(curNeg, curMag, op)
+				if err != nil {
+					return nil, true, err
+				}
+				ensureRewritten()
+				rewritten[oi] = compiledUpdateOp{Path: op.Path, Kind: updateOpSet, Val: nextVal, RowCol: op.RowCol}
+			} else if !op.IsFloat {
 				if _, err := checkedAddInt64(v.Int64, op.DeltaI64, op.Path); err != nil {
 					return nil, true, err
 				}
 			}
+		case collections.ProjectedScalarUint64:
+			if op.IsUint {
+				nextVal, err := applyExactSignedMagInc(false, v.Uint64, op)
+				if err != nil {
+					return nil, true, err
+				}
+				ensureRewritten()
+				rewritten[oi] = compiledUpdateOp{Path: op.Path, Kind: updateOpSet, Val: nextVal, RowCol: op.RowCol}
+			}
+		case collections.ProjectedScalarFloat64:
+			if op.IsUint {
+				ensureRewritten()
+				rewritten[oi] = compiledUpdateOp{Path: op.Path, Kind: updateOpSet, Val: query.Float64Value(v.Float64 + opFloatDelta(op)), RowCol: op.RowCol}
+			}
 		}
 	}
-	if skipCount == 0 {
-		return ops, true, nil
+	srcOps := ops
+	if rewritten != nil {
+		srcOps = rewritten
 	}
-	out := make([]compiledUpdateOp, 0, len(ops)-skipCount)
-	for i, op := range ops {
+	if skipCount == 0 {
+		return srcOps, true, nil
+	}
+	out := make([]compiledUpdateOp, 0, len(srcOps)-skipCount)
+	for i, op := range srcOps {
 		if !skip[i] {
 			out = append(out, op)
 		}
