@@ -1739,7 +1739,7 @@ absent and belong to a separate positions lane if enabled by a later format.
 u8      ValueVersion  = 2
 uvarint FormatVersion = 1
 u8      BlockKind     // 1=sealed, 2=delta, 3=micro
-u8      Flags         // currently 0
+u8      Flags         // bit 0 (0x01): has inline tight summary (MinFieldLength + MinDocumentID); all other bits 0
 uvarint BlockStartOrdinal
 uvarint BlockID
 
@@ -1751,6 +1751,10 @@ uvarint MaxTermFrequency
 uvarint FieldCount
 uvarint MaxFieldTermFrequency[FieldCount]
 u8      UpperBoundKind // 1=BM25F lane maxima
+// optional tight summary extension (present iff Flags & 0x01 != 0)
+uvarint MinFieldLength[FieldCount] // element-wise min field token length across block entries
+uvarint MinDocumentIDLen
+bytes   MinDocumentID[MinDocumentIDLen] // lexicographically smallest document ID across block entries
 uvarint EntryCount
 
 // repeated EntryCount times
@@ -1787,7 +1791,13 @@ Required validation/fail-closed invariants:
 - `MaxTermFrequency`, `MaxFieldTermFrequency`, first/last ordinal, and doc count
   must exactly summarize the decoded entries.
 - `UpperBoundKind=1` records per-field lane maxima that are admissible BM25F
-  upper-bound inputs for non-negative BM25F weights. A future scorer that cannot
+  upper-bound inputs for non-negative BM25F weights. When `Flags & 0x01 != 0`,
+  the summary also carries admissible lower bounds `MinFieldLength[FieldCount]`
+  and `MinDocumentID` across the block's entries (including any subsequently
+  superseded/tombstoned entries, so lower bounds over the superset remain sound
+  for upper-bound tightening and equal-score tie-break skipping without reading
+  norm or doc-map blocks). Legacy blocks with `Flags == 0` omit these fields
+  and fall back to norm/doc-map block lookups. A future scorer that cannot
   compute/validate an admissible block bound for a query must treat the block as
   unskippable and score exhaustively.
 - Unsupported versions, checksum mismatches, flags, kinds, malformed varints,

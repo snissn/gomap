@@ -943,7 +943,11 @@ func executeTextV2BlockMaxSearchAtSnapshot(
 			if err != nil {
 				return textSearchFailClosed(response, textSearchFailClosedStorageCorrupt, err)
 			}
-			canSkip, err := textV2SearchTightUpperBoundSkipsRange(snap, catalog, ctx, &cache, allowSet, tightUpperBound, scanner.block.Summary.FirstOrdinal, scanner.block.Summary.LastOrdinal, &top)
+			var supersetMinDocID []byte
+			if allowSet == nil && scanner.block.Summary.HasTightSummary && len(scanner.block.Summary.MinDocumentID) > 0 {
+				supersetMinDocID = scanner.block.Summary.MinDocumentID
+			}
+			canSkip, err := textV2SearchTightUpperBoundSkipsRangeWithMinDocID(snap, catalog, ctx, &cache, allowSet, tightUpperBound, scanner.block.Summary.FirstOrdinal, scanner.block.Summary.LastOrdinal, supersetMinDocID, &top)
 			if err != nil {
 				return textSearchFailClosed(response, textSearchFailClosedStorageCorrupt, err)
 			}
@@ -1210,8 +1214,18 @@ func executeTextV2ANDBlockMaxSearchAtSnapshot(
 					}
 					tightCombinedUpperBound += state.upperBound
 				}
+				var andMinDocID []byte
+				if allowSet == nil {
+					for _, state := range states {
+						if state.block.Summary.HasTightSummary && len(state.block.Summary.MinDocumentID) > 0 {
+							if len(andMinDocID) == 0 || bytes.Compare(state.block.Summary.MinDocumentID, andMinDocID) > 0 {
+								andMinDocID = state.block.Summary.MinDocumentID
+							}
+						}
+					}
+				}
 				var err error
-				canSkip, err = textV2SearchTightUpperBoundSkipsRange(snap, catalog, ctx, &cache, allowSet, tightCombinedUpperBound, first, last, &top)
+				canSkip, err = textV2SearchTightUpperBoundSkipsRangeWithMinDocID(snap, catalog, ctx, &cache, allowSet, tightCombinedUpperBound, first, last, andMinDocID, &top)
 				if err != nil {
 					return textSearchFailClosed(response, textSearchFailClosedStorageCorrupt, err)
 				}
@@ -2043,8 +2057,24 @@ func skipTextV2ORBlockMaxLowUpperWindow(snap *backenddb.Snapshot, catalog *colle
 				}
 				tightUpperSum += state.upperBound
 			}
+			var supersetMinDocID []byte
+			if allowSet == nil && len(overlapping) > 0 {
+				allTight := true
+				for _, state := range overlapping {
+					if !state.block.Summary.HasTightSummary || len(state.block.Summary.MinDocumentID) == 0 {
+						allTight = false
+						break
+					}
+					if len(supersetMinDocID) == 0 || bytes.Compare(state.block.Summary.MinDocumentID, supersetMinDocID) < 0 {
+						supersetMinDocID = state.block.Summary.MinDocumentID
+					}
+				}
+				if !allTight {
+					supersetMinDocID = nil
+				}
+			}
 			var err error
-			canSkip, err = textV2SearchTightUpperBoundSkipsRange(snap, catalog, ctx, cache, allowSet, tightUpperSum, windowFirst, windowLast, top)
+			canSkip, err = textV2SearchTightUpperBoundSkipsRangeWithMinDocID(snap, catalog, ctx, cache, allowSet, tightUpperSum, windowFirst, windowLast, supersetMinDocID, top)
 			if err != nil {
 				return false, false, err
 			}
@@ -2629,6 +2659,9 @@ func textV2SearchBlockUpperBound(term string, summary textV2PostingBlockSummary,
 }
 
 func textV2SearchTightBlockUpperBound(snap *backenddb.Snapshot, catalog *collectionCatalog, ctx *textV2SearchContext, cache *textV2SearchBlockCache, allowSet *textV2SearchOrdinalAllowSet, term string, summary textV2PostingBlockSummary, stats *TextSearchStats) (float64, error) {
+	if allowSet == nil && summary.HasTightSummary && len(summary.MinFieldLengths) == len(ctx.fieldNames) {
+		return textV2SearchBlockUpperBoundWithFieldLengthMinimums(term, summary, ctx, summary.MinFieldLengths)
+	}
 	if cache == nil {
 		return 0, errMalformedTextStorage("text-v2 search cache is nil")
 	}
@@ -2699,6 +2732,10 @@ func textV2SearchBlockUpperBoundWithFieldLengthMinimums(term string, summary tex
 }
 
 func textV2SearchTightUpperBoundSkipsRange(snap *backenddb.Snapshot, catalog *collectionCatalog, ctx *textV2SearchContext, cache *textV2SearchBlockCache, allowSet *textV2SearchOrdinalAllowSet, upperBound float64, first, last uint64, top *textV2SearchTopK) (bool, error) {
+	return textV2SearchTightUpperBoundSkipsRangeWithMinDocID(snap, catalog, ctx, cache, allowSet, upperBound, first, last, nil, top)
+}
+
+func textV2SearchTightUpperBoundSkipsRangeWithMinDocID(snap *backenddb.Snapshot, catalog *collectionCatalog, ctx *textV2SearchContext, cache *textV2SearchBlockCache, allowSet *textV2SearchOrdinalAllowSet, upperBound float64, first, last uint64, supersetMinDocID []byte, top *textV2SearchTopK) (bool, error) {
 	worst, ok := top.worst()
 	if !ok {
 		return false, nil
@@ -2708,6 +2745,9 @@ func textV2SearchTightUpperBoundSkipsRange(snap *backenddb.Snapshot, catalog *co
 	}
 	if upperBound > worst.score {
 		return false, nil
+	}
+	if allowSet == nil && len(supersetMinDocID) > 0 && bytes.Compare(supersetMinDocID, worst.documentID) >= 0 {
+		return true, nil
 	}
 	minDocID, hasLive, complete, err := cache.minDocumentIDInAllowedRange(snap, catalog, ctx, allowSet, first, last)
 	if err != nil {
