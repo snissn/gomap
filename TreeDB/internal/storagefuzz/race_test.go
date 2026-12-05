@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"math/rand"
 	"os"
 	"runtime"
@@ -649,6 +650,147 @@ func runStorageRaceScenario(t *testing.T, cfg raceScenarioConfig) {
 	runCloseOverlapEpoch(t, db, dir, opts, &closed)
 }
 
+type linOp struct {
+	isWrite  bool
+	startSeq uint64
+	endSeq   uint64
+	valID    int
+}
+
+type linMemoKey struct {
+	bits  string
+	valID int
+}
+
+// isKeyHistoryLinearizable searches for a single consistent total order over
+// all writes, concurrent reads, and the final quiescent observation on one key
+// that respects all real-time interval precedence edges (a.endSeq < b.startSeq)
+// and single-register read/write semantics.
+func isKeyHistoryLinearizable(
+	initial sharedStateVal,
+	writes []sharedWriteRecord,
+	reads []sharedReadRecord,
+	finalVal sharedStateVal,
+) bool {
+	valIDs := make(map[string]int, len(writes)+2)
+	intern := func(v sharedStateVal) int {
+		var k string
+		if !v.present {
+			k = "\x00"
+		} else {
+			k = "\x01" + string(v.val)
+		}
+		if id, ok := valIDs[k]; ok {
+			return id
+		}
+		id := len(valIDs)
+		valIDs[k] = id
+		return id
+	}
+
+	initID := intern(initial)
+	finalID := intern(finalVal)
+
+	ops := make([]linOp, 0, len(writes)+len(reads)+1)
+	var maxSeq uint64
+	for _, w := range writes {
+		if w.endSeq > maxSeq {
+			maxSeq = w.endSeq
+		}
+		ops = append(ops, linOp{
+			isWrite:  true,
+			startSeq: w.startSeq,
+			endSeq:   w.endSeq,
+			valID:    intern(w.val),
+		})
+	}
+	for _, r := range reads {
+		if r.endSeq > maxSeq {
+			maxSeq = r.endSeq
+		}
+		ops = append(ops, linOp{
+			isWrite:  false,
+			startSeq: r.startSeq,
+			endSeq:   r.endSeq,
+			valID:    intern(r.got),
+		})
+	}
+	// Synthetic final quiescent read strictly after all writes and reads.
+	ops = append(ops, linOp{
+		isWrite:  false,
+		startSeq: maxSeq + 1,
+		endSeq:   maxSeq + 2,
+		valID:    finalID,
+	})
+
+	n := len(ops)
+	done := make([]byte, (n+7)/8)
+	visited := make(map[linMemoKey]struct{})
+
+	var dfs func(curValID int, remaining int) bool
+	dfs = func(curValID int, remaining int) bool {
+		// Greedily linearize every minimal read whose observed value matches
+		// curValID. Reads do not mutate state and moving a matching minimal read
+		// earlier preserves all real-time precedence edges.
+		var greedy []int
+		defer func() {
+			for _, idx := range greedy {
+				done[idx/8] &^= 1 << (idx % 8)
+			}
+		}()
+
+		for remaining > 0 {
+			minEnd := uint64(math.MaxUint64)
+			for i := 0; i < n; i++ {
+				if done[i/8]&(1<<(i%8)) == 0 && ops[i].endSeq < minEnd {
+					minEnd = ops[i].endSeq
+				}
+			}
+			progressed := false
+			for i := 0; i < n; i++ {
+				if done[i/8]&(1<<(i%8)) == 0 && !ops[i].isWrite && ops[i].startSeq <= minEnd && ops[i].valID == curValID {
+					done[i/8] |= 1 << (i % 8)
+					greedy = append(greedy, i)
+					remaining--
+					progressed = true
+				}
+			}
+			if !progressed {
+				break
+			}
+		}
+		if remaining == 0 {
+			return true
+		}
+
+		memoKey := linMemoKey{bits: string(done), valID: curValID}
+		if _, seen := visited[memoKey]; seen {
+			return false
+		}
+		visited[memoKey] = struct{}{}
+
+		minEnd := uint64(math.MaxUint64)
+		for i := 0; i < n; i++ {
+			if done[i/8]&(1<<(i%8)) == 0 && ops[i].endSeq < minEnd {
+				minEnd = ops[i].endSeq
+			}
+		}
+
+		for i := 0; i < n; i++ {
+			if done[i/8]&(1<<(i%8)) == 0 && ops[i].isWrite && ops[i].startSeq <= minEnd {
+				done[i/8] |= 1 << (i % 8)
+				if dfs(ops[i].valID, remaining-1) {
+					return true
+				}
+				done[i/8] &^= 1 << (i % 8)
+			}
+		}
+		return false
+	}
+
+	return dfs(initID, n)
+}
+
 func verifySharedLinearizability(
 	t *testing.T,
 	epoch int,
@@ -664,56 +806,13 @@ func verifySharedLinearizability(
 	for _, w := range writes {
 		writesByKey[w.key] = append(writesByKey[w.key], w)
 	}
-
-	// 1. Check every concurrent Get returned a value legal under interval linearizability.
-	for _, rd := range reads {
-		kw := writesByKey[rd.key]
-		initVal := initial[rd.key]
-		legal := false
-
-		// Initial state is legal if no write strictly finished before rd.startSeq.
-		if rd.got.equal(initVal) {
-			superseded := false
-			for _, w := range kw {
-				if w.endSeq < rd.startSeq {
-					superseded = true
-					break
-				}
-			}
-			if !superseded {
-				legal = true
-			}
-		}
-
-		// Otherwise, some write w starting before rd.endSeq and not strictly
-		// superseded before rd.startSeq must match rd.got.
-		if !legal {
-			for _, w := range kw {
-				if w.startSeq >= rd.endSeq || !rd.got.equal(w.val) {
-					continue
-				}
-				superseded := false
-				for _, s := range kw {
-					if w.endSeq < s.startSeq && s.endSeq < rd.startSeq {
-						superseded = true
-						break
-					}
-				}
-				if !superseded {
-					legal = true
-					break
-				}
-			}
-		}
-
-		if !legal {
-			t.Fatalf("epoch %d: shared key %q concurrent Get [%d,%d] observed non-linearizable value present=%v len=%d (writes=%d)",
-				epoch, rd.key, rd.startSeq, rd.endSeq, rd.got.present, len(rd.got.val), len(kw))
-		}
+	readsByKey := make(map[string][]sharedReadRecord, len(sharedKeys))
+	for _, r := range reads {
+		readsByKey[r.key] = append(readsByKey[r.key], r)
 	}
 
-	// 2. Check the quiescent barrier state of each shared key is a maximal element
-	// in the real-time interval partial order (not naive last-return-wins).
+	// Verify that each shared key has one consistent linearizable total order
+	// across all write intervals, read intervals, and the quiescent final value.
 	for _, sk := range sharedKeys {
 		var observed sharedStateVal
 		got, err := barrierSnap.Get([]byte(sk))
@@ -726,35 +825,82 @@ func verifySharedLinearizability(
 		}
 
 		kw := writesByKey[sk]
-		if len(kw) == 0 {
-			if !observed.equal(initial[sk]) {
-				t.Fatalf("epoch %d: shared key %q had no writes but changed from initial", epoch, sk)
-			}
-			continue
+		kr := readsByKey[sk]
+		if !isKeyHistoryLinearizable(initial[sk], kw, kr, observed) {
+			t.Fatalf("epoch %d: shared key %q history is not linearizable (writes=%d reads=%d finalPresent=%v finalLen=%d)",
+				epoch, sk, len(kw), len(kr), observed.present, len(observed.val))
 		}
+	}
+}
 
-		legalFinal := false
-		for _, w := range kw {
-			if !observed.equal(w.val) {
-				continue
-			}
-			// w can be linearized last iff no other write started strictly after w returned.
-			hasStrictlyLater := false
-			for _, after := range kw {
-				if after.startSeq > w.endSeq {
-					hasStrictlyLater = true
-					break
-				}
-			}
-			if !hasStrictlyLater {
-				legalFinal = true
-				break
-			}
-		}
-		if !legalFinal {
-			t.Fatalf("epoch %d: shared key %q quiescent final state present=%v len=%d is not a legal maximal write in interval order (writes=%d)",
-				epoch, sk, observed.present, len(observed.val), len(kw))
-		}
+func TestStorageRaceSmoke_LinearizabilityChecker(t *testing.T) {
+	valA := sharedStateVal{present: true, val: []byte("A")}
+	valB := sharedStateVal{present: true, val: []byte("B")}
+	absent := sharedStateVal{present: false}
+
+	// Codex counterexample: A[1,9], B[2,10], r1=A[3,4], r2=B[5,6], r3=A[7,8], final=A.
+	// Neither A->B nor B->A permits observing A -> B -> A without another write of A.
+	if isKeyHistoryLinearizable(
+		absent,
+		[]sharedWriteRecord{
+			{key: "k", val: valA, startSeq: 1, endSeq: 9},
+			{key: "k", val: valB, startSeq: 2, endSeq: 10},
+		},
+		[]sharedReadRecord{
+			{key: "k", got: valA, startSeq: 3, endSeq: 4},
+			{key: "k", got: valB, startSeq: 5, endSeq: 6},
+			{key: "k", got: valA, startSeq: 7, endSeq: 8},
+		},
+		valA,
+	) {
+		t.Fatal("expected A->B->A history with only one A and one B write to be rejected")
+	}
+
+	// Valid concurrent linearization: A->B with r1=A[3,4], r2=B[5,6], final=B.
+	if !isKeyHistoryLinearizable(
+		absent,
+		[]sharedWriteRecord{
+			{key: "k", val: valA, startSeq: 1, endSeq: 9},
+			{key: "k", val: valB, startSeq: 2, endSeq: 10},
+		},
+		[]sharedReadRecord{
+			{key: "k", got: valA, startSeq: 3, endSeq: 4},
+			{key: "k", got: valB, startSeq: 5, endSeq: 6},
+		},
+		valB,
+	) {
+		t.Fatal("expected valid A->B linearization to be accepted")
+	}
+
+	// Stale final value: r1=A[3,4], r2=B[5,6] forces A->B, so final=A must be rejected.
+	if isKeyHistoryLinearizable(
+		absent,
+		[]sharedWriteRecord{
+			{key: "k", val: valA, startSeq: 1, endSeq: 9},
+			{key: "k", val: valB, startSeq: 2, endSeq: 10},
+		},
+		[]sharedReadRecord{
+			{key: "k", got: valA, startSeq: 3, endSeq: 4},
+			{key: "k", got: valB, startSeq: 5, endSeq: 6},
+		},
+		valA,
+	) {
+		t.Fatal("expected stale final value inconsistent with read order to be rejected")
+	}
+
+	// Real-time precedence violation: A[1,2] strictly before B[3,4], r1=A[5,6].
+	if isKeyHistoryLinearizable(
+		absent,
+		[]sharedWriteRecord{
+			{key: "k", val: valA, startSeq: 1, endSeq: 2},
+			{key: "k", val: valB, startSeq: 3, endSeq: 4},
+		},
+		[]sharedReadRecord{
+			{key: "k", got: valA, startSeq: 5, endSeq: 6},
+		},
+		valB,
+	) {
+		t.Fatal("expected real-time stale read after B completed to be rejected")
 	}
 }
 
@@ -852,12 +998,14 @@ func runCloseOverlapEpoch(t *testing.T, db *treedb.DB, dir string, opts treedb.O
 
 	startCh := make(chan struct{})
 	var (
-		wg         sync.WaitGroup
-		outcomeMu  sync.Mutex
-		badErrs    []error
-		okOps      atomic.Int64
-		closedOps  atomic.Int64
-		closeErrCh = make(chan error, 1)
+		wg          sync.WaitGroup
+		activeWG    sync.WaitGroup
+		outcomeMu   sync.Mutex
+		badErrs     []error
+		ackedWrites = make(map[string][]byte)
+		okOps       atomic.Int64
+		closedOps   atomic.Int64
+		closeErrCh  = make(chan error, 1)
 	)
 
 	recordOutcome := func(label string, err error) {
@@ -874,27 +1022,67 @@ func runCloseOverlapEpoch(t *testing.T, db *treedb.DB, dir string, opts treedb.O
 		outcomeMu.Unlock()
 	}
 
-	// Writer workers racing with Close().
-	for w := 0; w < 3; w++ {
+	recordAckedWrite := func(k, v []byte) {
+		outcomeMu.Lock()
+		ackedWrites[string(k)] = append([]byte(nil), v...)
+		outcomeMu.Unlock()
+	}
+
+	// Writer workers racing with Close(). Each writer signals activeWG once it
+	// has executed at least one live operation, proving workers are actively
+	// running when Close() fires (no wall-clock sleep).
+	const writerCount = 3
+	activeWG.Add(writerCount + 1) // 3 writers + 1 reader
+
+	for w := 0; w < writerCount; w++ {
 		wg.Add(1)
 		go func(wid int) {
 			defer wg.Done()
+			var signalOnce sync.Once
+			markActive := func() { signalOnce.Do(activeWG.Done) }
+			defer markActive()
+
 			<-startCh
-			val := bytes.Repeat([]byte{byte('a' + wid)}, 256)
-			for i := 0; i < 64; i++ {
-				k := []byte(fmt.Sprintf("close-race/w%d/%03d", wid, i))
-				err := db.Set(k, val)
-				recordOutcome("Set", err)
+			for i := 0; i < 256; i++ {
+				k := []byte(fmt.Sprintf("close-race/w%d/s/%03d", wid, i))
+				val := bytes.Repeat([]byte{byte('a' + wid), byte(i)}, 128)
+				var err error
+				if i%4 == 0 {
+					err = db.SetSync(k, val)
+					recordOutcome("SetSync", err)
+				} else {
+					err = db.Set(k, val)
+					recordOutcome("Set", err)
+				}
+				if err == nil {
+					recordAckedWrite(k, val)
+				}
+				markActive()
 				if err != nil {
 					return
 				}
 				if i%8 == 0 {
+					bk := []byte(fmt.Sprintf("close-race/w%d/b/%03d", wid, i))
+					bval := bytes.Repeat([]byte{byte('A' + wid), byte(i)}, 128)
 					b := db.NewBatch()
 					if b != nil {
-						_ = b.Set(k, val)
-						wErr := b.Write()
+						if setErr := b.Set(bk, bval); setErr != nil {
+							_ = b.Close()
+							recordOutcome("Batch.Set", setErr)
+							return
+						}
+						var wErr error
+						if i%16 == 0 {
+							wErr = b.WriteSync()
+							recordOutcome("Batch.WriteSync", wErr)
+						} else {
+							wErr = b.Write()
+							recordOutcome("Batch.Write", wErr)
+						}
 						_ = b.Close()
-						recordOutcome("Batch.Write", wErr)
+						if wErr == nil {
+							recordAckedWrite(bk, bval)
+						}
 						if wErr != nil {
 							return
 						}
@@ -908,10 +1096,15 @@ func runCloseOverlapEpoch(t *testing.T, db *treedb.DB, dir string, opts treedb.O
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
+		var signalOnce sync.Once
+		markActive := func() { signalOnce.Do(activeWG.Done) }
+		defer markActive()
+
 		<-startCh
-		for i := 0; i < 32; i++ {
+		for i := 0; i < 64; i++ {
 			_, err := db.Get([]byte("w00/k000"))
 			recordOutcome("Get", err)
+			markActive()
 			if err != nil {
 				return
 			}
@@ -942,12 +1135,12 @@ func runCloseOverlapEpoch(t *testing.T, db *treedb.DB, dir string, opts treedb.O
 		recordOutcome("ValueLogGC", gcErr)
 	}()
 
-	// Closer goroutine fires concurrently with admitted workers.
+	// Closer goroutine waits for the active-workers barrier before calling Close().
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
 		<-startCh
-		time.Sleep(2 * time.Millisecond)
+		activeWG.Wait()
 		closeErrCh <- db.Close()
 	}()
 
@@ -961,8 +1154,12 @@ func runCloseOverlapEpoch(t *testing.T, db *treedb.DB, dir string, opts treedb.O
 	if len(badErrs) > 0 {
 		t.Fatalf("Close() overlap produced %d unexpected errors (first: %v)", len(badErrs), badErrs[0])
 	}
+	if len(ackedWrites) == 0 {
+		t.Fatalf("Close() overlap recorded zero acknowledged writes")
+	}
 
-	// Verify clean reopen, readable full scan, and continued writes after Close() overlap.
+	// Verify clean reopen, readable full scan, every acknowledged pre-Close write,
+	// and continued writes after Close() overlap.
 	reopened, err := treedb.Open(opts)
 	if err != nil {
 		t.Fatalf("reopen after Close() overlap: %v", err)
@@ -972,6 +1169,16 @@ func runCloseOverlapEpoch(t *testing.T, db *treedb.DB, dir string, opts treedb.O
 			t.Errorf("close reopened after Close() overlap: %v", cerr)
 		}
 	}()
+
+	for k, wantVal := range ackedWrites {
+		got, err := reopened.Get([]byte(k))
+		if err != nil {
+			t.Fatalf("reopened.Get(%q) after Close() overlap: %v (acknowledged write lost)", k, err)
+		}
+		if !bytes.Equal(got, wantVal) {
+			t.Fatalf("reopened.Get(%q) after Close() overlap: value mismatch gotLen=%d wantLen=%d", k, len(got), len(wantVal))
+		}
+	}
 
 	if err := scanCheckMonotonic(reopened, nil, nil, false); err != nil {
 		t.Fatalf("reopened forward scan after Close() overlap: %v", err)
