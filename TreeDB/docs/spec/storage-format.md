@@ -3562,8 +3562,23 @@ u16 Version        // 1
 u32 CollectionNameLen
 u32 MetadataLen
 bytes CollectionName[CollectionNameLen]
-bytes Metadata[MetadataLen] // canonical collection metadata JSON
+bytes Metadata[MetadataLen] // canonical collection metadata JSON or TMZ1 ZSTD envelope
 ```
+
+Persisted collection metadata values (in both the system-tree catalog and
+`CatalogCreateCollectionV1` command-WAL payloads) are encoded as canonical JSON
+when `len(rawJSON) <= 2048` bytes. When `len(rawJSON) > 2048` bytes and ZSTD
+compression (`SpeedDefault`) produces a strictly smaller payload, the metadata
+is stored in a `TMZ1` envelope:
+
+```text
+bytes Magic[4]     // ASCII "TMZ1"
+bytes ZstdFrame[]  // standard ZSTD frame encoding canonical collection metadata JSON
+```
+
+Decoders detect the 4-byte `"TMZ1"` prefix (plain JSON always begins with `'{'`)
+and enforce a strict `1 MiB` (`1 << 20` bytes) maximum decoded size, failing
+closed on corrupt or oversized frames.
 
 The payload name and decoded metadata name must match. Replay is idempotent only
 when an existing catalog entry has identical normalized metadata; incompatible

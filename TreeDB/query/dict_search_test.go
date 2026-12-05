@@ -36,6 +36,7 @@ func TestDictSearchContiguousExactness(t *testing.T) {
 		"http://news.ycombinator.com/item?id=12345",
 		"https://bing.com/search?q=go",
 		"https://www.google.com/maps/google/extra",
+		`C:\temp\daily_report.txt`,
 		"plain_no_match_at_all",
 	}
 	arena, offsets, dictBytes := buildTestDictArena(entries)
@@ -59,8 +60,8 @@ func TestDictSearchContiguousExactness(t *testing.T) {
 		}
 	}
 
-	// 2. Multi-segment LIKE with longest-literal prefilter.
-	patterns := []string{"%https%google%search%", "%http%search%?%", "%yandex%clickbench%"}
+	// 2. Multi-segment LIKE with longest-literal prefilter (including literal backslashes).
+	patterns := []string{"%https%google%search%", "%http%search%?%", "%yandex%clickbench%", `%C:\temp%report%`}
 	for _, pat := range patterns {
 		pb := []byte(pat)
 		lit := extractLongestLikeLiteral(pb)

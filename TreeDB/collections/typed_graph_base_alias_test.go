@@ -3,6 +3,7 @@ package collections
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -325,8 +326,11 @@ func TestTypedGraphBaseCaptureInlineAdmissionBeforeWAL(t *testing.T) {
 	meta := typedMinimaCollectionMeta() // No active/recovery manifest yet.
 	meta.Name = "wide-control"
 	found := false
-	for n := 0; n < 64; n++ {
-		name := fmt.Sprintf("extra_%02d", n)
+	for n := 0; n < 256; n++ {
+		// Use deterministic high-entropy column names so TMZ1 ZSTD metadata
+		// compression still crosses the inline publication budget boundary.
+		sum := sha256.Sum256([]byte(fmt.Sprintf("wide-control-extra-%03d", n)))
+		name := fmt.Sprintf("extra_%03d_%x", n, sum[:16])
 		column := meta.Options.ColumnStore.Columns[1]
 		column.Name, column.Path = name, name
 		meta.Options.ColumnStore.Columns = append(meta.Options.ColumnStore.Columns, column)

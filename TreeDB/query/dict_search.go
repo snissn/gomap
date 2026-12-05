@@ -99,18 +99,14 @@ func compileAhoCorasick(needles [][]byte) *ahoCorasickMatcher {
 }
 
 // extractLongestLikeLiteral extracts the longest fixed literal run (no '%' or
-// '_', with backslash escapes unescaped) from a case-sensitive SQL LIKE pattern.
+// '_') from a case-sensitive SQL LIKE pattern, preserving backslashes as
+// literal characters to match matchSQLLike semantics exactly.
 // Returns nil if no literal of length >= 2 exists.
 func extractLongestLikeLiteral(pattern []byte) []byte {
 	var best []byte
 	var cur []byte
 	for i := 0; i < len(pattern); i++ {
 		c := pattern[i]
-		if c == '\\' && i+1 < len(pattern) {
-			i++
-			cur = append(cur, pattern[i])
-			continue
-		}
 		if c == '%' || c == '_' {
 			if len(cur) > len(best) {
 				best = append(best[:0], cur...)
