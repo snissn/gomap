@@ -33,7 +33,7 @@ func encodeColumnPhysicalAssetV1ForTest(t *testing.T, input columnPhysicalAssetE
 	t.Helper()
 	var b bytes.Buffer
 	writeManifestUint32(&b, columnPhysicalAssetMagic)
-	writeManifestUint16(&b, columnPhysicalAssetVersionV1)
+	writeManifestUint16(&b, uint16(1))
 	writeManifestString(&b, input.Collection)
 	writeManifestString(&b, input.Namespace)
 	writeManifestUint64(&b, input.Generation)
@@ -1065,36 +1065,9 @@ func TestColumnPhysicalAssetDecodeV1CompatibilityM12C(t *testing.T) {
 		Rows:              rows,
 	})
 
-	decoded, err := decodeColumnPhysicalAsset(encoded)
-	if err != nil {
-		t.Fatalf("decodeColumnPhysicalAsset v1: %v", err)
-	}
-	if decoded.Header.Operation != ColumnPublishOperationInsert || len(decoded.Rows) != 2 {
-		t.Fatalf("unexpected v1 decoded asset: header=%+v rows=%+v", decoded.Header, decoded.Rows)
-	}
-	for i, row := range decoded.Rows {
-		if row.Deleted {
-			t.Fatalf("v1 decoded row[%d] marked deleted", i)
-		}
-		if len(row.Values) != len(normalized.Columns) {
-			t.Fatalf("v1 decoded row[%d] values=%d want %d", i, len(row.Values), len(normalized.Columns))
-		}
-	}
-	if got := decoded.Rows[1].Values[1].String; got != "post" {
-		t.Fatalf("v1 decoded kind row1=%q want post", got)
-	}
-	ref := ColumnAssetRef{
-		Kind:       ColumnAssetKindTCS1PartImage,
-		Namespace:  normalized.AssetManager.Namespace,
-		Generation: 7,
-		PartID:     3,
-		FileID:     1,
-		Offset:     0,
-		Length:     int64(len(encoded)),
-		Checksum:   page.Checksum(encoded),
-	}
-	if err := validateColumnPhysicalAssetForManifest(encoded, ref, *normalized); err != nil {
-		t.Fatalf("validateColumnPhysicalAssetForManifest v1: %v", err)
+	_, err = decodeColumnPhysicalAsset(encoded)
+	if err == nil || !strings.Contains(err.Error(), "unsupported column physical asset version=1") {
+		t.Fatalf("decodeColumnPhysicalAsset v1 err=%v want unsupported version=1", err)
 	}
 }
 

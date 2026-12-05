@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
-	"os"
 	"runtime"
 	"strings"
 	"testing"
@@ -169,64 +168,6 @@ func TestColumnVectorGraphLayer0AdjacencySourceAbsentFallback1919(t *testing.T) 
 	}
 	if len(got) == 0 || stats.AdjacencySourceUnavailable != 1 || stats.AdjacencySourceFallbacks != 1 || stats.AdjacencyPreparedCSRMmapDirectViews != 0 || stats.AdjacencyTypedListMmapDirectViews != 0 || stats.AdjacencyScratchDecodes == 0 || stats.AdjacencyLegacyFallbacks == 0 {
 		t.Fatalf("results=%d stats=%+v want explicit source-unavailable row fallback", len(got), stats)
-	}
-}
-
-func TestColumnVectorGraphLegacyAdjacencySourceChecksumIgnoredWithState1989(t *testing.T) {
-	d, col, def, graph, rows := openManualColumnGraphAllLayerSourceSearchFixture1921(t, nil)
-	defer func() { _ = d.Close() }()
-	if !graph.Layer0AdjacencySource.Present {
-		t.Fatalf("manual compatibility fixture missing legacy layer-0 source: %+v", graph)
-	}
-	raw, err := readColumnPhysicalAssetFromManager(d.ColumnAssetRootDir(), graph.Layer0AdjacencySource.Ref)
-	if err != nil {
-		t.Fatalf("read legacy source: %v", err)
-	}
-	image, err := typedcolumn.ParseColumnPartImage(raw)
-	if err != nil {
-		t.Fatalf("ParseColumnPartImage: %v", err)
-	}
-	offsetsSection, _, ok := image.ColumnOffsetsListSections(columnVectorGraphLayer0AdjacencySourceColumnName)
-	if !ok || offsetsSection.Length < 16 {
-		t.Fatalf("legacy offsets section=%+v ok=%v", offsetsSection, ok)
-	}
-	path, err := columnAssetSegmentPath(d.ColumnAssetRootDir(), graph.Layer0AdjacencySource.Ref)
-	if err != nil {
-		t.Fatalf("columnAssetSegmentPath: %v", err)
-	}
-	file, err := os.OpenFile(path, os.O_WRONLY, 0)
-	if err != nil {
-		t.Fatalf("OpenFile legacy source: %v", err)
-	}
-	corruptByte := []byte{raw[offsetsSection.Offset+8] ^ 0xff}
-	if _, err := file.WriteAt(corruptByte, graph.Layer0AdjacencySource.Ref.Offset+int64(offsetsSection.Offset+8)); err != nil {
-		_ = file.Close()
-		t.Fatalf("WriteAt corrupt legacy source: %v", err)
-	}
-	if err := file.Close(); err != nil {
-		t.Fatalf("Close corrupt legacy source: %v", err)
-	}
-	status, err := col.VectorIndexStatus(def.Name)
-	if err != nil {
-		t.Fatalf("VectorIndexStatus after corrupt compatibility source: %v", err)
-	}
-	assertColumnGraphRebuildLoadedStatusV2A(t, status, def.Name)
-
-	reader, err := col.openColumnVectorGraphPhysicalRowReader(def.Name, columnVectorGraphPhysicalRowReaderOptions{MaxDecodedBlocks: 1})
-	if err != nil {
-		t.Fatalf("open reader after corrupt compatibility source: %v", err)
-	}
-	defer func() { _ = reader.Close() }()
-	if reader.layer0AdjacencySource == nil || reader.adjacencyLayerSources == nil {
-		t.Fatalf("source=%v all_layers=%v fallback=%s want typed adjacency state despite corrupt legacy source", reader.layer0AdjacencySource != nil, reader.adjacencyLayerSources != nil, reader.layer0AdjacencySourceFallbackReason)
-	}
-	var scratch columnVectorGraphNativeSearchScratch
-	got, stats, err := reader.SearchCosine(rows[0].Vector, columnVectorGraphNativeSearchOptions{TopK: 5, EfSearch: len(rows)}, &scratch)
-	if err != nil {
-		t.Fatalf("SearchCosine after corrupt compatibility source: %v", err)
-	}
-	if len(got) == 0 || stats.AdjacencyPreparedCSRMmapDirectViews+stats.AdjacencyTypedListMmapDirectViews+stats.AdjacencyTypedListHeapCopyTypedViews == 0 || stats.AdjacencySourceUnavailable != 0 || stats.AdjacencySourceFallbacks != 0 || stats.AdjacencyLegacyFallbacks != 0 {
-		t.Fatalf("results=%d stats=%+v want prepared/state adjacency and quarantined legacy source corruption", len(got), stats)
 	}
 }
 
@@ -579,85 +520,6 @@ func TestColumnVectorGraphAllLayerAdjacencyDirectSourcesEmptyUpperLayers1921(t *
 	}
 	if got, want := partialCounters.AdjacencyMmapDirectViews+partialCounters.AdjacencyHeapCopyTypedViews, uint64(len(reader.adjacencyLayerSources.sources)-1); got != want {
 		t.Fatalf("partial max-layer counters=%+v want upper-layer direct lookups preserved=%d", partialCounters, want)
-	}
-}
-
-func TestColumnVectorGraphAllLayerAdjacencySourceMissingLayerFallback1921(t *testing.T) {
-	d, col, def, _, rows := openManualColumnGraphAllLayerSourceSearchFixture1921(t, func(graph *columnVectorGraphManifestSnapshot) {
-		if len(graph.AdjacencyLayerSources) < 2 {
-			t.Fatalf("fixture adjacency layers=%d want at least 2", len(graph.AdjacencyLayerSources))
-		}
-		graph.AdjacencyLayerSources[1].Ref.FileID += 1000
-	})
-	defer func() { _ = d.Close() }()
-	reader, err := col.openColumnVectorGraphPhysicalRowReader(def.Name, columnVectorGraphPhysicalRowReaderOptions{MaxDecodedBlocks: 1})
-	if err != nil {
-		t.Fatalf("open reader with missing optional source: %v", err)
-	}
-	defer func() { _ = reader.Close() }()
-	if reader.adjacencyLayerSources == nil || reader.layer0AdjacencySource == nil {
-		t.Fatalf("sources=%v layer0=%v fallback=%s want typed adjacency state despite missing legacy source", reader.adjacencyLayerSources != nil, reader.layer0AdjacencySource != nil, reader.layer0AdjacencySourceFallbackReason)
-	}
-	var scratch columnVectorGraphNativeSearchScratch
-	got, stats, err := reader.SearchCosine(rows[0].Vector, columnVectorGraphNativeSearchOptions{TopK: 2, EfSearch: len(rows)}, &scratch)
-	if err != nil {
-		t.Fatalf("SearchCosine with missing optional source: %v", err)
-	}
-	if len(got) == 0 || stats.AdjacencyPreparedCSRMmapDirectViews+stats.AdjacencyTypedListMmapDirectViews+stats.AdjacencyTypedListHeapCopyTypedViews == 0 || stats.AdjacencySourceUnavailable != 0 || stats.AdjacencySourceFallbacks != 0 || stats.AdjacencyLegacyFallbacks != 0 {
-		t.Fatalf("results=%d stats=%+v want prepared/state adjacency after quarantined missing legacy source", len(got), stats)
-	}
-}
-
-func TestColumnVectorGraphAllLayerAdjacencySourceCorruptLayerFallback1921(t *testing.T) {
-	d, col, def, graph, rows := openManualColumnGraphAllLayerSourceSearchFixture1921(t, nil)
-	defer func() { _ = d.Close() }()
-	if len(graph.AdjacencyLayerSources) < 2 {
-		t.Fatalf("adjacency layer sources=%d want layer 1", len(graph.AdjacencyLayerSources))
-	}
-	source := graph.AdjacencyLayerSources[1]
-	raw, err := readColumnPhysicalAssetFromManager(d.ColumnAssetRootDir(), source.Ref)
-	if err != nil {
-		t.Fatalf("read layer source: %v", err)
-	}
-	image, err := typedcolumn.ParseColumnPartImage(raw)
-	if err != nil {
-		t.Fatalf("ParseColumnPartImage: %v", err)
-	}
-	offsetsSection, _, ok := image.ColumnOffsetsListSections(columnVectorGraphAdjacencySourceColumnName(1))
-	if !ok || offsetsSection.Length < 16 {
-		t.Fatalf("layer 1 offsets section=%+v ok=%v", offsetsSection, ok)
-	}
-	path, err := columnAssetSegmentPath(d.ColumnAssetRootDir(), source.Ref)
-	if err != nil {
-		t.Fatalf("columnAssetSegmentPath: %v", err)
-	}
-	file, err := os.OpenFile(path, os.O_WRONLY, 0)
-	if err != nil {
-		t.Fatalf("OpenFile source: %v", err)
-	}
-	corruptByte := []byte{raw[offsetsSection.Offset+8] ^ 0xff}
-	if _, err := file.WriteAt(corruptByte, source.Ref.Offset+int64(offsetsSection.Offset+8)); err != nil {
-		_ = file.Close()
-		t.Fatalf("WriteAt corrupt source: %v", err)
-	}
-	if err := file.Close(); err != nil {
-		t.Fatalf("Close corrupt source: %v", err)
-	}
-	reader, err := col.openColumnVectorGraphPhysicalRowReader(def.Name, columnVectorGraphPhysicalRowReaderOptions{MaxDecodedBlocks: 1})
-	if err != nil {
-		t.Fatalf("open reader after corrupt optional source: %v", err)
-	}
-	defer func() { _ = reader.Close() }()
-	if reader.adjacencyLayerSources == nil || reader.layer0AdjacencySource == nil {
-		t.Fatalf("sources=%v layer0=%v fallback=%s want typed adjacency state despite corrupt legacy source", reader.adjacencyLayerSources != nil, reader.layer0AdjacencySource != nil, reader.layer0AdjacencySourceFallbackReason)
-	}
-	var scratch columnVectorGraphNativeSearchScratch
-	got, stats, err := reader.SearchCosine(rows[2].Vector, columnVectorGraphNativeSearchOptions{TopK: 2, EfSearch: len(rows)}, &scratch)
-	if err != nil {
-		t.Fatalf("SearchCosine after corrupt optional source: %v", err)
-	}
-	if len(got) == 0 || stats.AdjacencyPreparedCSRMmapDirectViews+stats.AdjacencyTypedListMmapDirectViews+stats.AdjacencyTypedListHeapCopyTypedViews == 0 || stats.AdjacencySourceUnavailable != 0 || stats.AdjacencySourceFallbacks != 0 || stats.AdjacencyLegacyFallbacks != 0 {
-		t.Fatalf("results=%d stats=%+v want prepared/state adjacency after quarantined corrupt legacy source", len(got), stats)
 	}
 }
 

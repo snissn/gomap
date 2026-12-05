@@ -320,7 +320,6 @@ func typedGraphServingMetadataBytes(b *typedGraphServingBaseMetadata, limit int6
 		{cap(v.GraphAssetRefs), reflect.TypeFor[ColumnAssetRef]().Size()},
 		{cap(v.SegmentOwnership), reflect.TypeFor[columnManifestSegmentOwnership]().Size()},
 		{cap(v.VectorIndexState.Assets), reflect.TypeFor[columnVectorIndexStateAssetSnapshot]().Size()},
-		{cap(b.graph.AdjacencyLayerSources), reflect.TypeFor[columnVectorGraphAdjacencySourceSnapshot]().Size()},
 	} {
 		if !add(term.count, term.size) {
 			return 0, errTypedGraphOwnerBudget

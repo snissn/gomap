@@ -3,7 +3,6 @@ package collections
 import (
 	"bytes"
 	"errors"
-	"strings"
 	"testing"
 
 	backenddb "github.com/snissn/gomap/TreeDB/db"
@@ -27,13 +26,13 @@ func TestTypedGraphCaptureDefaultRawWorkEnvelope(t *testing.T) {
 	const manifestRecords uint64 = 65_537
 	const rowRecords = rowStreams * rawRows
 	const records = rowRecords + 2*manifestRecords + 4
-	const bytes = rowRecords*128 + 2*(64<<20+9*manifestRecords) + 17_486
-	if records != 23_531_078 || bytes != 3_130_614_880 {
+	const bytes = rowRecords*128 + 2*(64<<20+9*manifestRecords) + 4_372
+	if records != 23_531_078 || bytes != 3_130_601_766 {
 		t.Fatal("raw envelope arithmetic changed")
 	}
 	def := VectorIndexDefinition{Name: "embedding", Field: "embedding", Metric: VectorMetricCosine}
 	const namespace = "minima/column-assets"
-	if bound := typedGraphCaptureGraphRecordBound(def, namespace, 33); bound != 13_369 {
+	if bound := typedGraphCaptureGraphRecordBound(def, namespace, 33); bound != 255 {
 		t.Fatalf("graph metadata bound=%d; revisit declared envelope", bound)
 	}
 	copy := typedGraphBaseCopy{
@@ -43,7 +42,7 @@ func TestTypedGraphCaptureDefaultRawWorkEnvelope(t *testing.T) {
 	initial := copy.remaining
 	// Leave graph-control growth to the real producer, including header,
 	// identity, record keys/framing and the complete inline vector state.
-	if err := copy.remaining.charge(records-4, bytes-17_486); err != nil {
+	if err := copy.remaining.charge(records-4, bytes-4_372); err != nil {
 		t.Fatalf("default raw capture ceiling cannot admit declared envelope: budget=%+v need_records=%d need_bytes=%d: %v", copy.remaining, records, bytes, err)
 	}
 	adjacency := make([]uint32, 35) // 33 empty layers, maximal admitted level 32.
@@ -51,7 +50,7 @@ func TestTypedGraphCaptureDefaultRawWorkEnvelope(t *testing.T) {
 	if err := copy.reserveManifest(def, []columnVectorGraphAssetRow{{Adjacency: adjacency}}); err != nil {
 		t.Fatal(err)
 	}
-	if copy.manifestLimit != 17_486 || copy.remaining.records != initial.records-records || copy.remaining.bytes != initial.bytes-bytes {
+	if copy.manifestLimit != 4_372 || copy.remaining.records != initial.records-records || copy.remaining.bytes != initial.bytes-bytes {
 		t.Fatalf("remaining/growth=%+v manifest=%d", copy.remaining, copy.manifestLimit)
 	}
 	before := copy.remaining
@@ -168,20 +167,6 @@ func TestTypedGraphCaptureGraphMetadataBound(t *testing.T) {
 	def := catalog.meta.VectorIndexes[0]
 	if uint64(len(raw)) > typedGraphCaptureGraphRecordBound(def, catalog.meta.Options.ColumnStore.AssetManager.Namespace, graph.AdjacencyLayerCount) {
 		t.Fatal("actual graph exceeds bound")
-	}
-	// Exercise maximal-width numeric fields and long producer strings without
-	// asserting these synthetic metadata values describe a valid physical asset.
-	namespace := strings.Repeat("n", 4096)
-	for _, layers := range []int{1, 12, 128} {
-		var encoded bytes.Buffer
-		for layer := 0; layer < layers; layer++ {
-			source := columnVectorGraphAdjacencySourceSnapshot{Schema: columnVectorGraphAdjacencySourceSchema(layer), ColumnName: columnVectorGraphAdjacencySourceColumnName(layer), ValueType: string(ColumnStoreValueAdjacencyList), Encoding: columnVectorIndexStateEncodingRawUint32List, Ref: ColumnAssetRef{Kind: ColumnAssetKindTCS1TypedColumnPart, Namespace: namespace, Generation: ^uint64(0), PartID: ^uint64(0)}, BaseManifestGeneration: ^uint64(0), BaseManifestChecksum: ^uint64(0), GraphSchemaHash: ^uint64(0)}
-			encodeColumnVectorGraphLayer0AdjacencySource(&encoded, source)
-		}
-		layerBound := typedGraphCaptureGraphRecordBound(def, namespace, layers) - typedGraphCaptureGraphRecordBound(def, namespace, 0)
-		if uint64(encoded.Len()) != layerBound {
-			t.Fatalf("layer codec bytes=%d bound=%d", encoded.Len(), layerBound)
-		}
 	}
 }
 

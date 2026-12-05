@@ -317,10 +317,7 @@ func columnVectorGraphDocumentIDsFromReader(reader *columnVectorGraphPhysicalRow
 			ordinal := rowRange.startOrdinal + rowIndex
 			cur := manifestCursor{raw: block.raw, pos: block.rowOffsets[rowIndex]}
 			id := cur.bytesView()
-			deleted := false
-			if block.version >= columnPhysicalAssetVersionV2 {
-				deleted = cur.bool()
-			}
+			deleted := cur.bool()
 			if cur.err != nil {
 				return nil, cur.err
 			}

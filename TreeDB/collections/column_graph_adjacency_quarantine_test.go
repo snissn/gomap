@@ -71,18 +71,6 @@ func TestColumnGraphAdjacencySourceQuarantineAuditDoc(t *testing.T) {
 
 func TestColumnGraphAdjacencySourceQuarantineMarkers(t *testing.T) {
 	markers := map[string][]string{
-		"TreeDB/collections/column_vector_graph_adjacency_source.go": {
-			"Quarantine: graph-specific adjacency-source storage is legacy compatibility",
-			"New graph builds must publish vector-index state uint32_list assets instead",
-		},
-		"TreeDB/collections/column_vector_graph_adjacency_direct_source.go": {
-			"Quarantine: graph-specific adjacency-source storage direct readers keep old",
-			"New graph builds/search use\n// vector-index state uint32_list assets",
-		},
-		"TreeDB/collections/column_vector_graph_manifest.go": {
-			"Quarantine: graph-specific adjacency-source storage refs embedded",
-			"New graph builds leave\n// these fields empty",
-		},
 		"TreeDB/collections/column_store.go": {
 			"must not become the target variable-list datastore primitive",
 			"not the generic uint32_list API",

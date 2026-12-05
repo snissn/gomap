@@ -83,19 +83,6 @@ func TestColumnVectorGraphRawOrdinalAssetConstructorParity(t *testing.T) {
 			if state.OffsetsBytes != int64(a.DeclaredColumnOffsetsBytes) || state.ValuesBytes != int64(a.DeclaredColumnValuesBytes) {
 				t.Fatal("state adjacency accounting differs")
 			}
-			source, err := prepareColumnVectorGraphAdjacencySourcePayloadFromList("unused", "docs", *base, def, 91, 0, list)
-			if err != nil {
-				t.Fatal(err)
-			}
-			_, sourceAdapter, err := columnVectorGraphAdjacencySourceColumnStoreConfig("docs", *base, def, 0)
-			if err != nil {
-				t.Fatal(err)
-			}
-			logical, _ = columnStoreSemanticLogicalType(ColumnStoreValueAdjacencyList)
-			a = check("adjacency source", source.Payload, source.PaddingBytes, source.Config, sourceAdapter, typedcolumn.RawOrdinalColumnValues{Rows: n, Uint32List: list}, map[string]string{sourceAdapter.Definition.Name: string(logical)})
-			if source.OffsetsBytes != int64(a.DeclaredColumnOffsetsBytes) || source.ValuesBytes != int64(a.DeclaredColumnValuesBytes) {
-				t.Fatal("adjacency source accounting differs")
-			}
 			docs, err := prepareColumnVectorGraphDocumentIDStatePayload("docs", *base, def, 91, rows)
 			if err != nil {
 				t.Fatal(err)

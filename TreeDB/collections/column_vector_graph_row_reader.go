@@ -801,10 +801,7 @@ func (r *columnVectorGraphPhysicalRowReader) nativeRowFromReaderOrdinal(reader *
 func (r *columnVectorGraphPhysicalRowReader) nativeGraphRowFromBlock(block *columnPhysicalRowReaderBlock, ordinal, rowIndex int, scratch *columnPhysicalRowReaderScratch) (columnVectorGraphPhysicalRow, error) {
 	cur := manifestCursor{raw: block.raw, pos: block.rowOffsets[rowIndex]}
 	id := cur.bytesView()
-	deleted := false
-	if block.version >= columnPhysicalAssetVersionV2 {
-		deleted = cur.bool()
-	}
+	deleted := cur.bool()
 	if cur.err != nil {
 		return columnVectorGraphPhysicalRow{}, cur.err
 	}
@@ -958,12 +955,9 @@ func (r *columnVectorGraphPhysicalRowReader) readNativeGraphValueHeader(cur *man
 	if cur.err != nil {
 		return cur.err
 	}
-	present := true
-	if version >= columnPhysicalAssetVersionV3 {
-		present = cur.bool()
-		if cur.err != nil {
-			return cur.err
-		}
+	present := cur.bool()
+	if cur.err != nil {
+		return cur.err
 	}
 	if !present {
 		return fmt.Errorf("collections: column_graph %q ordinal=%d missing graph value", r.def.Name, ordinal)

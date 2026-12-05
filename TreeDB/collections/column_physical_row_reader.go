@@ -509,10 +509,7 @@ func (r *columnPhysicalRowReader) decodeRowFromBlock(block *columnPhysicalRowRea
 	}
 	cur := manifestCursor{raw: block.raw, pos: block.rowOffsets[rowIndex]}
 	id := cur.bytesView()
-	deleted := false
-	if block.version >= columnPhysicalAssetVersionV2 {
-		deleted = cur.bool()
-	}
+	deleted := cur.bool()
 	var preserved *columnRowCoordinates
 	if block.version == columnPhysicalAssetVersionV9 {
 		preserved = readColumnPreservedRow(&cur, id, block.header.Generation, block.header.AppliedCommandLSN, block.header.Operation, deleted)
@@ -665,10 +662,7 @@ func indexColumnPhysicalAssetReaderRows(raw []byte, version uint16, rowsOffset i
 		visited++
 		offsets[rowIdx] = cur.pos
 		id := cur.bytesView()
-		deleted := false
-		if version >= columnPhysicalAssetVersionV2 {
-			deleted = cur.bool()
-		}
+		deleted := cur.bool()
 		if version == columnPhysicalAssetVersionV9 {
 			_ = readColumnPreservedRow(&cur, id, header.Generation, header.AppliedCommandLSN, header.Operation, deleted)
 		}
@@ -773,12 +767,9 @@ func skipColumnPhysicalRowValues(cur *manifestCursor, version uint16, cfg *Colum
 		if cur.err != nil {
 			return cur.err
 		}
-		present := true
-		if version >= columnPhysicalAssetVersionV3 {
-			present = cur.bool()
-			if cur.err != nil {
-				return cur.err
-			}
+		present := cur.bool()
+		if cur.err != nil {
+			return cur.err
 		}
 		if !present {
 			if !null {
@@ -862,12 +853,9 @@ func readColumnPhysicalRowValuesIntoScratch(cur *manifestCursor, version uint16,
 		if cur.err != nil {
 			return cur.err
 		}
-		present := true
-		if version >= columnPhysicalAssetVersionV3 {
-			present = cur.bool()
-			if cur.err != nil {
-				return cur.err
-			}
+		present := cur.bool()
+		if cur.err != nil {
+			return cur.err
 		}
 		outputIdx := projection.outputByColumn[colIdx]
 		selected := outputIdx >= 0
