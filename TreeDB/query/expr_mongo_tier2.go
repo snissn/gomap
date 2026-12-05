@@ -152,6 +152,8 @@ func valueToMongoTypeMask(v Value) uint32 {
 			return 1 << uint(bson.TypeInt32)
 		}
 		return 1 << uint(bson.TypeInt64)
+	case KindUint64:
+		return 1 << uint(bson.TypeDouble)
 	case KindFloat64:
 		return 1 << uint(bson.TypeDouble)
 	case KindString:
@@ -282,10 +284,31 @@ func int64MongoModMatches(v, divisor, remainder int64) bool {
 	return v%divisor == remainder
 }
 
+func uint64MongoModMatches(u uint64, divisor, remainder int64) bool {
+	if u <= math.MaxInt64 {
+		return int64MongoModMatches(int64(u), divisor, remainder)
+	}
+	if remainder < 0 {
+		return false
+	}
+	if divisor == 1 || divisor == -1 {
+		return remainder == 0
+	}
+	var d uint64
+	if divisor > 0 {
+		d = uint64(divisor)
+	} else {
+		d = uint64(-(divisor + 1)) + 1
+	}
+	return u%d == uint64(remainder)
+}
+
 func valueMatchesMongoMod(v Value, divisor, remainder int64, scalarOnly bool) bool {
 	switch v.Kind {
 	case KindInt64:
 		return int64MongoModMatches(v.I64, divisor, remainder)
+	case KindUint64:
+		return uint64MongoModMatches(v.U64, divisor, remainder)
 	case KindFloat64:
 		iv, ok := truncateValueToInt64(v)
 		if !ok {
@@ -297,6 +320,12 @@ func valueMatchesMongoMod(v Value, divisor, remainder int64, scalarOnly bool) bo
 			return false
 		}
 		for _, elem := range v.Elems {
+			if elem.Kind == KindUint64 {
+				if uint64MongoModMatches(elem.U64, divisor, remainder) {
+					return true
+				}
+				continue
+			}
 			if elem.Kind == KindInt64 || elem.Kind == KindFloat64 {
 				if iv, ok := truncateValueToInt64(elem); ok && int64MongoModMatches(iv, divisor, remainder) {
 					return true
@@ -1305,7 +1334,7 @@ func bsonCoreValueToQueryValueProjected(rv bsoncore.Value, tree *elemMatchKeyNod
 func unsupportedBSONTypeSharesBracket(bt bsoncore.Type, lit Value) bool {
 	switch bt {
 	case bsoncore.TypeDecimal128:
-		return lit.Kind == KindInt64 || lit.Kind == KindFloat64
+		return lit.Kind == KindInt64 || lit.Kind == KindUint64 || lit.Kind == KindFloat64
 	case bsoncore.TypeArray:
 		return lit.Kind == KindArray
 	case bsoncore.TypeEmbeddedDocument:
@@ -1644,7 +1673,7 @@ func evalScalarElemPredOnUnsupportedBSON(ce *CompiledExpr, elem bsoncore.Value, 
 			} else {
 				return false, false, nil
 			}
-			if elem.Type == bsoncore.TypeDecimal128 && (lit.Kind == KindInt64 || lit.Kind == KindFloat64) {
+			if elem.Type == bsoncore.TypeDecimal128 && (lit.Kind == KindInt64 || lit.Kind == KindUint64 || lit.Kind == KindFloat64) {
 				if _, _, ok := elem.Decimal128OK(); !ok {
 					return false, false, nil
 				}
@@ -1716,7 +1745,7 @@ func evalScalarElemPredOnUnsupportedBSON(ce *CompiledExpr, elem bsoncore.Value, 
 				}
 				matched := false
 				for _, item := range ce.inList {
-					if item.Kind == KindInt64 || item.Kind == KindFloat64 {
+					if item.Kind == KindInt64 || item.Kind == KindUint64 || item.Kind == KindFloat64 {
 						if rawBSONDecimal128EqualsQueryNumber(elem, item) {
 							matched = true
 							break
@@ -2357,7 +2386,7 @@ func rawBSONDecimal128CompareQueryNumber(rv bsoncore.Value, req Value) (int, boo
 	if d.IsNaN() {
 		return 0, false
 	}
-	if req.Kind != KindInt64 && req.Kind != KindFloat64 {
+	if req.Kind != KindInt64 && req.Kind != KindUint64 && req.Kind != KindFloat64 {
 		return 0, false
 	}
 	if req.Kind == KindFloat64 && math.IsNaN(req.F64) {
@@ -2389,6 +2418,8 @@ func rawBSONDecimal128CompareQueryNumber(rv bsoncore.Value, req Value) (int, boo
 	var other *big.Rat
 	if req.Kind == KindInt64 {
 		other = new(big.Rat).SetInt64(req.I64)
+	} else if req.Kind == KindUint64 {
+		other = new(big.Rat).SetInt(new(big.Int).SetUint64(req.U64))
 	} else {
 		other = new(big.Rat).SetFloat64(req.F64)
 		if other == nil {
@@ -2439,7 +2470,7 @@ func rawBSONValueEqualsQueryValue(rv bsoncore.Value, req Value) bool {
 		}
 		oid, ok := rv.ObjectIDOK()
 		return ok && len(req.Bytes) == 12 && bytes.Equal(oid[:], req.Bytes)
-	case KindInt64, KindFloat64:
+	case KindInt64, KindUint64, KindFloat64:
 		switch rv.Type {
 		case bsoncore.TypeInt32:
 			v, ok := rv.Int32OK()

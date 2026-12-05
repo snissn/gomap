@@ -358,3 +358,66 @@ func TestExprUint64MinInt64NegAndAbs(t *testing.T) {
 		t.Fatalf("ABS(-2^63) = %+v, want Uint64Value(%d)", gotAbs, half)
 	}
 }
+
+func TestValueFromAnyAndMongoTypeUint64(t *testing.T) {
+	ctx := context.Background()
+	rawDB, err := backenddb.Open(backenddb.Options{Dir: t.TempDir(), Durability: backenddb.DurabilityWALOffRelaxed})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer rawDB.Close()
+	mgr := collections.NewCollectionManager(rawDB)
+	defer mgr.Close()
+
+	if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+		Name:    "json_u64_any_mongo_f5",
+		Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatJSON},
+	}); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection("json_u64_any_mongo_f5")
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+	if _, err := col.Insert([]byte("d1"), []byte(`{"n":9223372036854775809}`)); err != nil {
+		t.Fatalf("Insert: %v", err)
+	}
+
+	const want uint64 = 9223372036854775809
+	vAny := query.ValueFromAny(want)
+	if vAny.Kind != query.KindUint64 || vAny.U64 != want {
+		t.Fatalf("ValueFromAny(%d) = %+v, want KindUint64", want, vAny)
+	}
+
+	cpEq, err := query.Compile(col, mgr, query.QueryPlan{
+		CollectionName: "json_u64_any_mongo_f5",
+		Filter:         query.Eq(query.Field("n"), query.Lit(vAny)),
+		PostProject:    []query.NamedExpr{{Name: "n", Expr: query.Field("n")}},
+	}, query.QueryOptions{NullSemantics: query.NullSemanticsSQL})
+	if err != nil {
+		t.Fatalf("Compile eq: %v", err)
+	}
+	resEq, err := cpEq.Execute(ctx)
+	if err != nil {
+		t.Fatalf("Execute eq: %v", err)
+	}
+	if len(resEq.Rows) != 1 || resEq.Rows[0].Values[0].Kind != query.KindUint64 || resEq.Rows[0].Values[0].U64 != want {
+		t.Fatalf("ValueFromAny eq got %+v, want 1 row with %d", resEq.Rows, want)
+	}
+
+	cpType, err := query.Compile(col, mgr, query.QueryPlan{
+		CollectionName: "json_u64_any_mongo_f5",
+		Filter:         query.Call("MONGO_TYPE", query.Field("n"), query.Lit(query.StringValue("number"))),
+		PostProject:    []query.NamedExpr{{Name: "n", Expr: query.Field("n")}},
+	}, query.QueryOptions{NullSemantics: query.NullSemanticsMongo})
+	if err != nil {
+		t.Fatalf("Compile MONGO_TYPE: %v", err)
+	}
+	resType, err := cpType.Execute(ctx)
+	if err != nil {
+		t.Fatalf("Execute MONGO_TYPE: %v", err)
+	}
+	if len(resType.Rows) != 1 {
+		t.Fatalf("MONGO_TYPE(n, number) got %d rows, want 1", len(resType.Rows))
+	}
+}

@@ -364,14 +364,17 @@ func ValueFromAny(v any) Value {
 	case int64:
 		return Int64Value(x)
 	case uint:
-		return Int64Value(int64(x))
+		if uint64(x) <= math.MaxInt64 {
+			return Int64Value(int64(x))
+		}
+		return Uint64Value(uint64(x))
 	case uint32:
 		return Int64Value(int64(x))
 	case uint64:
 		if x <= math.MaxInt64 {
 			return Int64Value(int64(x))
 		}
-		return Float64Value(float64(x))
+		return Uint64Value(x)
 	case float32:
 		return Float64Value(float64(x))
 	case float64:
