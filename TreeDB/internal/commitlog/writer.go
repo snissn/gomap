@@ -332,6 +332,9 @@ func NewWriterWithOptions(path string, opts Options) (*Writer, error) {
 		}
 		opts.fixedCapacity = capacity
 	}
+	if opts.Cipher != nil {
+		opts.fixedCapacity = 0
+	}
 	if !FixedWALCreationSupported() {
 		opts.fixedCapacity = 0
 	}
@@ -348,6 +351,10 @@ func NewWriterWithOptions(path string, opts Options) (*Writer, error) {
 		_ = f.Close()
 		return nil, loadErr
 	}
+	if state != nil && opts.Cipher != nil {
+		_ = f.Close()
+		return nil, errors.New("commitlog: encrypted writes are not supported on fixed-container WAL segments")
+	}
 	selection := existingWALContainer(f, state, opts.productionMediumPolicy && opts.preferExt4Stream)
 	if state == nil {
 		info, e := f.Stat()
@@ -356,9 +363,6 @@ func NewWriterWithOptions(path string, opts Options) (*Writer, error) {
 			return nil, e
 		}
 		if info.Size() == 0 {
-			if opts.Cipher != nil {
-				opts.fixedCapacity = 0
-			}
 			selection = selectWALContainer(f, opts.fixedCapacity, opts.productionMediumPolicy, opts.preferExt4Stream)
 			if selection.fixed {
 				state, loadErr = initializeFixedWAL(&f, opts.fixedCapacity, nil)
@@ -1006,6 +1010,9 @@ func (w *Writer) Append(record Record) error {
 		return ErrRecordTooLarge
 	}
 	if version == Version && !w.compress && segmentHeaderSize+payloadLen < directSegmentPayloadMinLen {
+		if w.cipher != nil && w.maxSegmentSize > 0 && total+int64(crypto.FrameOverhead) > w.maxSegmentSize {
+			return ErrRecordTooLarge
+		}
 		return w.appendPendingRecord(record, keyLen, valLen)
 	}
 

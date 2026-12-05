@@ -1729,17 +1729,27 @@ func prepareColumnVectorGraphQuantizedAssetFromImage(def VectorIndexDefinition, 
 
 func prepareColumnVectorGraphQuantizedAssetFromImages(def VectorIndexDefinition, graph columnVectorGraphManifestSnapshot, q QuantizedVectorIndexDefinition, assets columnVectorGraphQuantizedAssetSet, codeImage, alphaImage typedcolumn.ColumnPartImage) (*quantizedasset.Prepared, error) {
 	codeRef := columnVectorGraphQuantizedAssetRefIdentity(assets.Codes.Ref)
+	codeAssetBytes := assets.Codes.AssetBytes
+	if int64(len(codeImage.Bytes)) != codeRef.Length && columnAssetMatchesDecryptedRefLen(int64(len(codeImage.Bytes)), assets.Codes.Ref) {
+		codeRef.Length = int64(len(codeImage.Bytes))
+		codeAssetBytes = int64(len(codeImage.Bytes))
+	}
 	alphaRef := quantizedasset.AssetRefIdentity{}
+	alphaAssetBytes := assets.Alpha.AssetBytes
 	if assets.HasAlpha {
 		alphaRef = columnVectorGraphQuantizedAssetRefIdentity(assets.Alpha.Ref)
+		if int64(len(alphaImage.Bytes)) != alphaRef.Length && columnAssetMatchesDecryptedRefLen(int64(len(alphaImage.Bytes)), assets.Alpha.Ref) {
+			alphaRef.Length = int64(len(alphaImage.Bytes))
+			alphaAssetBytes = int64(len(alphaImage.Bytes))
+		}
 	}
 	schema, err := columnVectorGraphQuantizedAssetSchemaFromAssets(def, graph, q, assets, codeRef, alphaRef)
 	if err != nil {
 		return nil, fmt.Errorf("%w: quantized asset %q schema: %v", errColumnVectorGraphQuantizedAssetInvalid, q.Name, err)
 	}
-	parts := []quantizedasset.PartImageSource{{AssetID: assets.Codes.AssetID, Image: codeImage, Ref: codeRef, AssetBytes: assets.Codes.AssetBytes, SourceSchemaHash: assets.Codes.SourceSchemaHash}}
+	parts := []quantizedasset.PartImageSource{{AssetID: assets.Codes.AssetID, Image: codeImage, Ref: codeRef, AssetBytes: codeAssetBytes, SourceSchemaHash: assets.Codes.SourceSchemaHash}}
 	if assets.HasAlpha {
-		parts = append(parts, quantizedasset.PartImageSource{AssetID: assets.Alpha.AssetID, Image: alphaImage, Ref: alphaRef, AssetBytes: assets.Alpha.AssetBytes, SourceSchemaHash: assets.Alpha.SourceSchemaHash})
+		parts = append(parts, quantizedasset.PartImageSource{AssetID: assets.Alpha.AssetID, Image: alphaImage, Ref: alphaRef, AssetBytes: alphaAssetBytes, SourceSchemaHash: assets.Alpha.SourceSchemaHash})
 	}
 	expectedGranuleCount := schema.GranuleCount
 	if q.Codec == QuantizedVectorCodecScalarU8 && !scalarU8CalibrationIsLegacy(q) {

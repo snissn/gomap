@@ -869,7 +869,7 @@ func replayPITRCommandWALFrames(database *DB, stageDir string, physicalFrames []
 	}
 	var ridMap map[uint64]page.ValuePtr
 	if needsRIDMap {
-		ridMap, err = scanValueLogSegments(vlogSegments, dictLookup)
+		ridMap, err = scanValueLogSegmentsWithCipher(vlogSegments, dictLookup, database.frameCipher)
 		if err != nil {
 			return 0, err
 		}
@@ -903,7 +903,7 @@ func replayPITRCommandWALFrames(database *DB, stageDir string, physicalFrames []
 			return ridMap, nil
 		}
 		var err error
-		ridMap, err = scanValueLogSegments(vlogSegments, dictLookup)
+		ridMap, err = scanValueLogSegmentsWithCipher(vlogSegments, dictLookup, database.frameCipher)
 		if err != nil {
 			return nil, err
 		}

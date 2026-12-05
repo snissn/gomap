@@ -334,7 +334,7 @@ func newColumnVectorGraphDocumentIDStateSourceFromRootWithSourceAccess(rootDir, 
 	if asset.LogicalType != columnVectorIndexStateLogicalTypeBytes || asset.PhysicalEncoding != columnVectorIndexStateEncodingRawBytesOffsets {
 		return nil, typeddecode.ReasonValidationFailed, fmt.Errorf("collections: column_graph %q document-id state type/encoding=(%q,%q) want (%q,%q)", def.Name, asset.LogicalType, asset.PhysicalEncoding, columnVectorIndexStateLogicalTypeBytes, columnVectorIndexStateEncodingRawBytesOffsets)
 	}
-	if asset.RowCount != graph.RowCount || asset.Ref.Generation != graph.BaseManifestGeneration || asset.Ref.Namespace != cfg.AssetManager.Namespace || asset.Ref.Kind != ColumnAssetKindTCS1TypedColumnPart || asset.AssetBytes != asset.Ref.Length {
+	if asset.RowCount != graph.RowCount || asset.Ref.Generation != graph.BaseManifestGeneration || asset.Ref.Namespace != cfg.AssetManager.Namespace || asset.Ref.Kind != ColumnAssetKindTCS1TypedColumnPart || !columnAssetMatchesDecryptedRefLen(asset.AssetBytes, asset.Ref) {
 		return nil, typeddecode.ReasonValidationFailed, fmt.Errorf("collections: column_graph %q document-id state asset identity mismatch", def.Name)
 	}
 	sourceCfg, adapterColumn, err := columnVectorGraphDocumentIDStateColumnStoreConfig(collection, cfg, def)
@@ -370,7 +370,14 @@ func newColumnVectorGraphDocumentIDStateSourceFromRawImage(rootDir, collection s
 }
 
 func newColumnVectorGraphDocumentIDStateSourceFromRawImageWithSourceAccess(rootDir, collection string, def VectorIndexDefinition, sourceCfg ColumnStoreConfig, adapterColumn typedColumnAdapterColumn, state columnVectorIndexStateSnapshot, asset columnVectorIndexStateAssetSnapshot, raw []byte, access *columnVectorGraphSourceAccess) (*columnVectorGraphDocumentIDStateSource, typeddecode.Reason, error) {
-	if int64(len(raw)) != asset.AssetBytes || int64(len(raw)) != asset.Ref.Length {
+	if hasColumnAssetEncryptedEnvelope(raw) {
+		plain, decErr := OpenColumnAssetBlock(columnAssetCipherForRoot(rootDir), asset.Ref.FileID, asset.Ref.Offset, raw)
+		if decErr != nil {
+			return nil, typeddecode.ReasonValidationFailed, decErr
+		}
+		raw = plain
+	}
+	if int64(len(raw)) != asset.AssetBytes || !columnAssetMatchesDecryptedRefLen(int64(len(raw)), asset.Ref) {
 		return nil, typeddecode.ReasonPayloadLengthMismatch, fmt.Errorf("collections: column_graph %q document-id state bytes=%d manifest=%d ref=%d", def.Name, len(raw), asset.AssetBytes, asset.Ref.Length)
 	}
 	image, err := typedcolumn.ParseColumnPartImage(raw)

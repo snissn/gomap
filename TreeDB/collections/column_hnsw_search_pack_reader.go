@@ -277,6 +277,7 @@ func newColumnHNSWSearchPackPreparedViewFromHandleWithContext(ctx context.Contex
 	if err := validateColumnHNSWSearchPackHandleChecksumWithContext(ctx, handle); err != nil {
 		return nil, err
 	}
+	decrypted := false
 	if hasColumnAssetEncryptedEnvelope(raw) {
 		key := handle.Key()
 		fc := columnAssetCipherForRoot(opts.DecryptRootDir)
@@ -285,17 +286,22 @@ func newColumnHNSWSearchPackPreparedViewFromHandleWithContext(ctx context.Contex
 			return nil, decErr
 		}
 		raw = plain
+		decrypted = true
 	}
 	pack, opts, err := decodeColumnHNSWSearchPackEnvelopeWithContext(ctx, raw, opts)
 	if err != nil {
 		return nil, err
+	}
+	viewSource := handle.Source()
+	if decrypted {
+		viewSource = mappedresource.SourceHeapCopy
 	}
 	view := &columnHNSWSearchPackPreparedView{
 		Header:   pack.Header,
 		Sections: append([]columnHNSWSearchPackSection(nil), pack.Sections...),
 		manager:  manager,
 		handle:   handle,
-		source:   handle.Source(),
+		source:   viewSource,
 	}
 	switch view.source {
 	case mappedresource.SourceMapped:
@@ -341,6 +347,7 @@ func newColumnHNSWSearchPackPreparedViewFromSectionHandlesWithContext(ctx contex
 	if err := validateColumnHNSWSearchPackHandleChecksumWithContext(ctx, root); err != nil {
 		return nil, err
 	}
+	decryptedRoot := false
 	if hasColumnAssetEncryptedEnvelope(raw) {
 		rk := root.Key()
 		plain, decErr := OpenColumnAssetBlock(columnAssetCipherForRoot(opts.DecryptRootDir), rk.FileID, rk.Offset, raw)
@@ -348,6 +355,7 @@ func newColumnHNSWSearchPackPreparedViewFromSectionHandlesWithContext(ctx contex
 			return nil, decErr
 		}
 		raw = plain
+		decryptedRoot = true
 		if len(raw) < columnHNSWSearchPackHeaderSizeV2 {
 			return nil, errors.New("collections: chunked hnsw_search_pack_v1 root is truncated")
 		}
@@ -363,10 +371,14 @@ func newColumnHNSWSearchPackPreparedViewFromSectionHandlesWithContext(ctx contex
 	if err := validateColumnHNSWSearchPackChunkedGeometry(raw, pack); err != nil {
 		return nil, err
 	}
+	rootSource := root.Source()
+	if decryptedRoot {
+		rootSource = mappedresource.SourceHeapCopy
+	}
 	allHandles := make([]*mappedresource.Handle, 0)
 	view := &columnHNSWSearchPackPreparedView{
 		Header: pack.Header, Sections: append([]columnHNSWSearchPackSection(nil), pack.Sections...),
-		manager: manager, handle: root, source: root.Source(),
+		manager: manager, handle: root, source: rootSource,
 	}
 	allMapped := view.source == mappedresource.SourceMapped
 	sectionChunks := make(map[columnHNSWSearchPackSectionKey][][]byte, len(pack.Sections))

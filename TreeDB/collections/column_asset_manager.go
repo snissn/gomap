@@ -605,6 +605,7 @@ func (b *columnAssetBoundedSegmentRW) ReadAt(p []byte, off int64) (int, error) {
 }
 
 type columnAssetMemRW struct {
+	mu  sync.Mutex
 	buf []byte
 }
 
@@ -613,6 +614,8 @@ func (m *columnAssetMemRW) WriteAt(p []byte, off int64) (int, error) {
 		return 0, errors.New("collections: column asset stream write offset out of range")
 	}
 	end := int(off) + len(p)
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	if end > len(m.buf) {
 		if end > cap(m.buf) {
 			grown := make([]byte, end, max(end, cap(m.buf)*2))
@@ -630,6 +633,8 @@ func (m *columnAssetMemRW) ReadAt(p []byte, off int64) (int, error) {
 	if off < 0 {
 		return 0, errors.New("collections: column asset stream read offset out of range")
 	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	if off >= int64(len(m.buf)) {
 		return 0, io.EOF
 	}
@@ -759,6 +764,7 @@ func writeColumnAssetStreamToManagerSegmentWithStats(rootDir string, cfg ColumnS
 			return fail(errors.New("collections: column physical asset stream payload is empty"))
 		}
 		sealed, sealErr := SealColumnAssetBlock(fc, fileID, offset, memRW.buf[:int(plainLen)])
+		memRW.buf = nil
 		if sealErr != nil {
 			return fail(sealErr)
 		}

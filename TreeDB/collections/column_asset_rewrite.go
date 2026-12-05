@@ -703,6 +703,7 @@ func patchColumnAssetRewriteManifestRecordsWithMode(records []columnManifestReco
 		binary.BigEndian.PutUint64(value[offsets.fileID:], uint64(newRef.FileID))
 		binary.BigEndian.PutUint64(value[offsets.offset:], uint64(newRef.Offset))
 		binary.BigEndian.PutUint64(value[offsets.length:], uint64(newRef.Length))
+		binary.BigEndian.PutUint64(value[offsets.bytes:], uint64(newRef.Length))
 		binary.BigEndian.PutUint64(value[offsets.checksum:], uint64(newRef.Checksum))
 		patched[i].value = value
 		count++
@@ -714,6 +715,7 @@ type columnAssetRewriteManifestPartPatchOffsets struct {
 	fileID   int
 	offset   int
 	length   int
+	bytes    int
 	checksum int
 }
 
@@ -742,6 +744,7 @@ func columnAssetRewriteManifestPartRefForPatch(raw []byte, expectedNamespace str
 	if version >= columnManifestRecordVersionV2 {
 		rows64 = cur.u64()
 	}
+	offsets.bytes = cur.pos
 	bytes64 := cur.u64()
 	_ = cur.u64() // publish_id; rewrite preserves the original field bytes.
 	_ = cur.u64() // generation_id; rewrite preserves the original field bytes.

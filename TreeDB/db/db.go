@@ -3065,10 +3065,18 @@ func openWithLock(opts Options, lock *lockfile.Lock, nativeSemanticOwner bool) (
 	if err != nil {
 		return nil, err
 	}
+	dirCipherRegistered := false
 	if frameCipher != nil {
 		vm.SetCipher(frameCipher)
 		crypto.RegisterDirCipher(opts.Dir, frameCipher)
+		dirCipherRegistered = true
 	}
+	dirCipherTransferred := false
+	defer func() {
+		if dirCipherRegistered && !dirCipherTransferred {
+			crypto.UnregisterDirCipher(opts.Dir)
+		}
+	}()
 	gen.startupManager, db.valueLogManager = vm, vm
 	if err := vm.AddScanDirForBoundedRecovery(layout.leafVLogDir); err != nil {
 		return nil, err
@@ -3185,6 +3193,7 @@ func openWithLock(opts Options, lock *lockfile.Lock, nativeSemanticOwner bool) (
 	db.ghostManager.start(db)
 	db.idx.Store(gen)
 	gen.startupConstructed = true
+	dirCipherTransferred = true
 	if opts.testCommandWALRecoveryFailAfterLSN != 0 {
 		db.testCommandWALRecoveryFailAfterLSN.Store(opts.testCommandWALRecoveryFailAfterLSN)
 	}

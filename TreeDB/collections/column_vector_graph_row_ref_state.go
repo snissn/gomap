@@ -652,7 +652,14 @@ func openColumnVectorGraphRowRefStateFieldDirectViewWithSourceAccess(rootDir, co
 }
 
 func openColumnVectorGraphRowRefStateFieldDirectViewFromRaw(rootDir, collection string, state columnVectorIndexStateSnapshot, asset columnVectorIndexStateAssetSnapshot, field columnVectorGraphRowRefStateField, manager *mappedresource.Manager, sourceCfg ColumnStoreConfig, adapterColumn typedColumnAdapterColumn, raw []byte, access *columnVectorGraphSourceAccess) (typeddecode.PreparedInt64DirectView, bool, error) {
-	if int64(len(raw)) != asset.AssetBytes || int64(len(raw)) != asset.Ref.Length {
+	if hasColumnAssetEncryptedEnvelope(raw) {
+		plain, decErr := OpenColumnAssetBlock(columnAssetCipherForRoot(rootDir), asset.Ref.FileID, asset.Ref.Offset, raw)
+		if decErr != nil {
+			return typeddecode.PreparedInt64DirectView{}, false, decErr
+		}
+		raw = plain
+	}
+	if int64(len(raw)) != asset.AssetBytes || !columnAssetMatchesDecryptedRefLen(int64(len(raw)), asset.Ref) {
 		return typeddecode.PreparedInt64DirectView{}, false, fmt.Errorf("bytes=%d manifest=%d ref=%d", len(raw), asset.AssetBytes, asset.Ref.Length)
 	}
 	image, err := typedcolumn.ParseColumnPartImage(raw)
