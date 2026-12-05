@@ -21,6 +21,7 @@ import (
 	"github.com/snissn/compress/s2"
 	"github.com/snissn/compress/zstd"
 	backenddb "github.com/snissn/gomap/TreeDB/db"
+	"github.com/snissn/gomap/TreeDB/internal/jsonsimd"
 	"github.com/snissn/gomap/TreeDB/internal/memtable"
 	"github.com/snissn/gomap/TreeDB/node"
 	"github.com/snissn/gomap/TreeDB/page"
@@ -4244,6 +4245,10 @@ func columnRetainedSemanticStreamV1ScanJSONString(doc []byte, pos int) (start, e
 	pos++
 	start = pos
 	for pos < len(doc) {
+		pos = jsonsimd.ScanStringEnd(doc, pos)
+		if pos >= len(doc) {
+			break
+		}
 		c := doc[pos]
 		if c == '"' {
 			return start, pos, pos + 1, true

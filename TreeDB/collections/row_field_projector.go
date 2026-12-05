@@ -15,6 +15,7 @@ import (
 	"unsafe"
 
 	backenddb "github.com/snissn/gomap/TreeDB/db"
+	"github.com/snissn/gomap/TreeDB/internal/jsonsimd"
 	"github.com/snissn/gomap/TreeDB/internal/memtable"
 	"go.mongodb.org/mongo-driver/v2/bson"
 )
@@ -847,28 +848,24 @@ func (p *RowFieldProjector) scanJSONObject(doc []byte, pos *int, node *projector
 func (p *RowFieldProjector) scanJSONKey(doc []byte, pos int) ([]byte, int, error) {
 	// doc[pos] == '"'
 	start := pos + 1
-	i := start
-	n := len(doc)
-	for i < n {
-		c := doc[i]
-		if c == '"' {
-			return doc[start:i], i + 1, nil
-		}
-		if c == '\\' {
-			p.keyBuf = p.keyBuf[:0]
-			var err error
-			p.keyBuf, i, err = appendUnescapedJSONString(p.keyBuf, doc, start, i)
-			if err != nil {
-				return nil, 0, err
-			}
-			return p.keyBuf, i, nil
-		}
-		if c < 0x20 {
-			return nil, 0, errors.New("collections: invalid control character in JSON string")
-		}
-		i++
+	i := jsonsimd.ScanStringEnd(doc, start)
+	if i >= len(doc) {
+		return nil, 0, errors.New("collections: unterminated JSON string")
 	}
-	return nil, 0, errors.New("collections: unterminated JSON string")
+	c := doc[i]
+	if c == '"' {
+		return doc[start:i], i + 1, nil
+	}
+	if c == '\\' {
+		p.keyBuf = p.keyBuf[:0]
+		var err error
+		p.keyBuf, i, err = appendUnescapedJSONString(p.keyBuf, doc, start, i)
+		if err != nil {
+			return nil, 0, err
+		}
+		return p.keyBuf, i, nil
+	}
+	return nil, 0, errors.New("collections: invalid control character in JSON string")
 }
 
 func (p *RowFieldProjector) parseJSONScalar(doc []byte, pos int, needSkipComplex bool) (ProjectedScalar, int, error) {
@@ -876,27 +873,24 @@ func (p *RowFieldProjector) parseJSONScalar(doc []byte, pos int, needSkipComplex
 	switch doc[pos] {
 	case '"':
 		start := pos + 1
-		i := start
-		for i < n {
-			c := doc[i]
-			if c == '"' {
-				return ProjectedScalar{Kind: ProjectedScalarString, Bytes: doc[start:i]}, i + 1, nil
-			}
-			if c == '\\' {
-				bufStart := len(p.unescapeBuf)
-				var err error
-				p.unescapeBuf, i, err = appendUnescapedJSONString(p.unescapeBuf, doc, start, i)
-				if err != nil {
-					return ProjectedScalar{}, 0, err
-				}
-				return ProjectedScalar{Kind: ProjectedScalarString, Bytes: p.unescapeBuf[bufStart:]}, i, nil
-			}
-			if c < 0x20 {
-				return ProjectedScalar{}, 0, errors.New("collections: invalid control character in JSON string")
-			}
-			i++
+		i := jsonsimd.ScanStringEnd(doc, start)
+		if i >= n {
+			return ProjectedScalar{}, 0, errors.New("collections: unterminated JSON string")
 		}
-		return ProjectedScalar{}, 0, errors.New("collections: unterminated JSON string")
+		c := doc[i]
+		if c == '"' {
+			return ProjectedScalar{Kind: ProjectedScalarString, Bytes: doc[start:i]}, i + 1, nil
+		}
+		if c == '\\' {
+			bufStart := len(p.unescapeBuf)
+			var err error
+			p.unescapeBuf, i, err = appendUnescapedJSONString(p.unescapeBuf, doc, start, i)
+			if err != nil {
+				return ProjectedScalar{}, 0, err
+			}
+			return ProjectedScalar{Kind: ProjectedScalarString, Bytes: p.unescapeBuf[bufStart:]}, i, nil
+		}
+		return ProjectedScalar{}, 0, errors.New("collections: invalid control character in JSON string")
 	case 't':
 		if pos+4 <= n && doc[pos+1] == 'r' && doc[pos+2] == 'u' && doc[pos+3] == 'e' {
 			return ProjectedScalar{Kind: ProjectedScalarBool, Bool: true}, pos + 4, nil
@@ -1008,6 +1002,10 @@ func skipJSONString(doc []byte, pos int) (int, error) {
 	i := pos + 1
 	n := len(doc)
 	for i < n {
+		i = jsonsimd.ScanStringEnd(doc, i)
+		if i >= n {
+			break
+		}
 		c := doc[i]
 		if c == '"' {
 			return i + 1, nil
