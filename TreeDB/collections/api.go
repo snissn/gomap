@@ -19298,6 +19298,7 @@ func (c *Collection) updateDocumentOnceApplyChangeOp(documentID []byte, update f
 	}
 
 	phaseStart = updateBatchStatsNow(detailedStats)
+	priorValueSnapshot := bytes.Clone(currentValue)
 	var document []byte
 	var changed bool
 	if hasBSONSet {
@@ -19655,7 +19656,7 @@ func (c *Collection) updateDocumentOnceApplyChangeOp(documentID []byte, update f
 		}
 		var priorDoc []byte
 		if op == ChangeOpUpdate {
-			priorDoc = currentValue
+			priorDoc = priorValueSnapshot
 		}
 		c.manager.emitChangeEventWithPrior(op, c.name, documentID, priorDoc, fullDoc, c.currentDocumentFormat())
 	}
@@ -21580,6 +21581,7 @@ func (c *Collection) buildUpdateBatchPlan(items []updateBatchItem, mode updateBa
 				}
 			}
 		}
+		priorDocSnapshot := bytes.Clone(current.value)
 		if item.typedProjection != nil {
 			document, changedOne = item.typedRetained, true
 			if bytes.Equal(current.value, document) {
@@ -21623,17 +21625,15 @@ func (c *Collection) buildUpdateBatchPlan(items []updateBatchItem, mode updateBa
 				return nil, updateBatchItemError(i, err)
 			}
 		}
-		if c.manager.changeStreamEnabled() {
-			if changeStreamPriorDocs == nil {
-				changeStreamPriorDocs = make([][]byte, len(items))
-				changeStreamUpdatedDocs = make([][]byte, len(items))
-			}
-			changeStreamPriorDocs[i] = bytes.Clone(current.value)
-			if item.typedProjection != nil {
-				changeStreamUpdatedDocs[i] = bytes.Clone(c.reconstructTrustedTypedProjectionDoc(item.DocumentID, document, item.typedProjection))
-			} else {
-				changeStreamUpdatedDocs[i] = bytes.Clone(document)
-			}
+		if changeStreamPriorDocs == nil {
+			changeStreamPriorDocs = make([][]byte, len(items))
+			changeStreamUpdatedDocs = make([][]byte, len(items))
+		}
+		changeStreamPriorDocs[i] = priorDocSnapshot
+		if item.typedProjection != nil {
+			changeStreamUpdatedDocs[i] = bytes.Clone(c.reconstructTrustedTypedProjectionDoc(item.DocumentID, document, item.typedProjection))
+		} else {
+			changeStreamUpdatedDocs[i] = bytes.Clone(document)
 		}
 		changed = append(changed, prepared)
 		changedDocuments = append(changedDocuments, appendUpdateBatchPlanScratchDocument(scratch, document))

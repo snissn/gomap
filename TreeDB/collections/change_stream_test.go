@@ -3256,3 +3256,109 @@ func TestChangeStream_LegacyTypedInsertBatchReconstructsDeclaredColumns(t *testi
 	rep := nextChangeEventWithTimeout(t, wReplay, 2*time.Second)
 	assertTypedChangeEventMatchesGet(t, col, rep, "beta", 2)
 }
+
+func TestChangeStream_LegacyUpdateInPlaceCallbackPreservesPreimage(t *testing.T) {
+	database, mgr := openChangeStreamTestManager(t, t.TempDir())
+	defer func() { _ = database.Close() }()
+	col := mustCreateAndOpenCollection(t, mgr, "legacy_inplace_cb")
+	col.nativeJSON = nil
+
+	if _, err := col.Insert([]byte("d1"), []byte(`{"id":"d1","n":1}`)); err != nil {
+		t.Fatalf("Insert d1: %v", err)
+	}
+	if _, err := col.Insert([]byte("d2"), []byte(`{"id":"d2","n":1}`)); err != nil {
+		t.Fatalf("Insert d2: %v", err)
+	}
+
+	w, err := mgr.Watch(context.Background(), WatchOptions{Collection: "legacy_inplace_cb"})
+	if err != nil {
+		t.Fatalf("Watch: %v", err)
+	}
+	defer func() { _ = w.Close() }()
+
+	mutateInPlace := func(cur []byte) ([]byte, bool, error) {
+		idx := bytes.IndexByte(cur, '1')
+		if idx < 0 {
+			return nil, false, fmt.Errorf("missing 1 in %q", string(cur))
+		}
+		// Find the numeric value '1' after ""n":"
+		nIdx := bytes.Index(cur, []byte(`"n":1`))
+		if nIdx < 0 {
+			return nil, false, fmt.Errorf("missing n:1 in %q", string(cur))
+		}
+		cur[nIdx+4] = '2'
+		return cur, true, nil
+	}
+
+	// Single-doc legacy Update mutating current in place.
+	if matched, modified, err := col.Update([]byte("d1"), mutateInPlace); err != nil || !matched || !modified {
+		t.Fatalf("Update d1: matched=%v modified=%v err=%v", matched, modified, err)
+	}
+	ev1 := nextChangeEventWithTimeout(t, w, 2*time.Second)
+	if !bytes.Contains(ev1.PriorDocument, []byte(`"n":1`)) || !bytes.Contains(ev1.UpdatedDocument, []byte(`"n":2`)) {
+		t.Fatalf("single-doc in-place callback corrupted images: prior=%q updated=%q", string(ev1.PriorDocument), string(ev1.UpdatedDocument))
+	}
+
+	// Batch legacy UpdateBatch mutating current in place.
+	batchRes, err := col.UpdateBatch([]UpdateBatchItem{{DocumentID: []byte("d2"), Update: mutateInPlace}})
+	if err != nil || len(batchRes) != 1 || !batchRes[0].Modified {
+		t.Fatalf("UpdateBatch d2: res=%+v err=%v", batchRes, err)
+	}
+	ev2 := nextChangeEventWithTimeout(t, w, 2*time.Second)
+	if !bytes.Contains(ev2.PriorDocument, []byte(`"n":1`)) || !bytes.Contains(ev2.UpdatedDocument, []byte(`"n":2`)) {
+		t.Fatalf("batch in-place callback corrupted images: prior=%q updated=%q", string(ev2.PriorDocument), string(ev2.UpdatedDocument))
+	}
+}
+
+func TestChangeStream_LegacyUpdateBatchMidBatchWatcherActivationPreservesImages(t *testing.T) {
+	database, mgr := openChangeStreamTestManager(t, t.TempDir())
+	defer func() { _ = database.Close() }()
+	col := mustCreateAndOpenCollection(t, mgr, "legacy_midbatch_watch")
+	col.nativeJSON = nil
+
+	if _, err := col.Insert([]byte("b1"), []byte(`{"id":"b1","v":1}`)); err != nil {
+		t.Fatalf("Insert b1: %v", err)
+	}
+	if _, err := col.Insert([]byte("b2"), []byte(`{"id":"b2","v":1}`)); err != nil {
+		t.Fatalf("Insert b2: %v", err)
+	}
+
+	var w *ChangeStream
+	defer func() {
+		if w != nil {
+			_ = w.Close()
+		}
+	}()
+
+	// No watcher is open when item 1 is planned; item 2 opens Watch mid-batch.
+	res, err := col.UpdateBatch([]UpdateBatchItem{
+		{
+			DocumentID: []byte("b1"),
+			Update: func([]byte) ([]byte, bool, error) {
+				return []byte(`{"id":"b1","v":10}`), true, nil
+			},
+		},
+		{
+			DocumentID: []byte("b2"),
+			Update: func([]byte) ([]byte, bool, error) {
+				var wErr error
+				w, wErr = mgr.Watch(context.Background(), WatchOptions{Collection: "legacy_midbatch_watch"})
+				if wErr != nil {
+					return nil, false, wErr
+				}
+				return []byte(`{"id":"b2","v":20}`), true, nil
+			},
+		},
+	})
+	if err != nil || len(res) != 2 || !res[0].Modified || !res[1].Modified {
+		t.Fatalf("UpdateBatch: res=%+v err=%v", res, err)
+	}
+	ev1 := nextChangeEventWithTimeout(t, w, 2*time.Second)
+	ev2 := nextChangeEventWithTimeout(t, w, 2*time.Second)
+	if !bytes.Contains(ev1.PriorDocument, []byte(`"v":1`)) || !bytes.Contains(ev1.UpdatedDocument, []byte(`"v":10`)) {
+		t.Fatalf("ev1 missing images across mid-batch activation: prior=%q updated=%q", string(ev1.PriorDocument), string(ev1.UpdatedDocument))
+	}
+	if !bytes.Contains(ev2.PriorDocument, []byte(`"v":1`)) || !bytes.Contains(ev2.UpdatedDocument, []byte(`"v":20`)) {
+		t.Fatalf("ev2 missing images across mid-batch activation: prior=%q updated=%q", string(ev2.PriorDocument), string(ev2.UpdatedDocument))
+	}
+}
