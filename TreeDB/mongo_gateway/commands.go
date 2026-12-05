@@ -27,9 +27,14 @@ import (
 const (
 	commandCodeBadValue            int32 = 2
 	commandCodeFailedToParse       int32 = 9
+	commandCodeIllegalOperation    int32 = 20
 	commandCodeNamespaceNotFound   int32 = 26
 	commandCodeIndexNotFound       int32 = 27
 	commandCodeCursorNotFound      int32 = 43
+	commandCodeNamespaceExists     int32 = 48
+	commandCodeMaxTimeMSExpired    int32 = 50
+	commandCodeInvalidNamespace    int32 = 73
+	commandCodeCommandNotSupported int32 = 115
 	commandCodeDuplicateKey        int32 = 11000
 	maxWireMessageLengthInt32Limit       = int64(1<<31 - 1)
 

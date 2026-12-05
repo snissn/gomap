@@ -129,6 +129,56 @@ func mongoCompatibilityMatrixProbes() []mongoCompatibilityMatrixProbe {
 			},
 		},
 		{
+			capabilityID:   "metadata.renamecollection",
+			expectedStatus: MongoCapabilitySupportedSubset,
+			probe: func(t *testing.T, server *Server) {
+				assertOK(t, serveCommand(t, server, 1041, bson.D{{Key: "insert", Value: "rename_src"}, {Key: "documents", Value: bson.A{bson.D{{Key: "_id", Value: "r1"}}}}, {Key: "$db", Value: "renameprobe"}}))
+				assertOK(t, serveCommand(t, server, 1042, bson.D{{Key: "renameCollection", Value: "renameprobe.rename_src"}, {Key: "to", Value: "renameprobe.rename_dst"}, {Key: "$db", Value: "admin"}}))
+				findResp := serveCommand(t, server, 1043, bson.D{{Key: "find", Value: "rename_dst"}, {Key: "filter", Value: bson.D{{Key: "_id", Value: "r1"}}}, {Key: "$db", Value: "renameprobe"}})
+				if len(cursorFirstBatch(t, findResp)) != 1 {
+					t.Fatalf("expected renamed document in renameprobe.rename_dst")
+				}
+				assertOK(t, serveCommand(t, server, 1044, bson.D{{Key: "dropDatabase", Value: int32(1)}, {Key: "$db", Value: "renameprobe"}}))
+			},
+		},
+		{
+			capabilityID:   "query.tier2-regex-array-and-type-predicates",
+			expectedStatus: MongoCapabilitySupportedSubset,
+			probe: func(t *testing.T, server *Server) {
+				resp := serveCommand(t, server, 1045, bson.D{
+					{Key: "find", Value: "users"},
+					{Key: "filter", Value: bson.D{{Key: "city", Value: bson.D{{Key: "$regex", Value: "^sf"}}}}},
+					{Key: "$db", Value: "app"},
+				})
+				assertOK(t, resp)
+				if len(cursorFirstBatch(t, resp)) != 1 {
+					t.Fatalf("expected 1 regex match, got %d", len(cursorFirstBatch(t, resp)))
+				}
+			},
+		},
+		{
+			capabilityID:   "read-command.changestream-resumable",
+			expectedStatus: MongoCapabilitySupportedSubset,
+			probe: func(t *testing.T, server *Server) {
+				resp := serveCommand(t, server, 1046, bson.D{
+					{Key: "aggregate", Value: "users"},
+					{Key: "pipeline", Value: bson.A{bson.D{{Key: "$changeStream", Value: bson.D{}}}}},
+					{Key: "cursor", Value: bson.D{}},
+					{Key: "$db", Value: "app"},
+				})
+				assertOK(t, resp)
+				cursorID := cursorIDFromResponse(t, resp)
+				if cursorID == 0 {
+					t.Fatalf("expected non-zero change stream cursor id")
+				}
+				assertOK(t, serveCommand(t, server, 1047, bson.D{
+					{Key: "killCursors", Value: "users"},
+					{Key: "cursors", Value: bson.A{cursorID}},
+					{Key: "$db", Value: "app"},
+				}))
+			},
+		},
+		{
 			capabilityID:   "session.startsession-refreshsessions-and-listcommands",
 			expectedStatus: MongoCapabilitySupportedSubset,
 			probe: func(t *testing.T, server *Server) {
@@ -972,16 +1022,24 @@ func mongoCompatibilityMatrixProbes() []mongoCompatibilityMatrixProbe {
 			},
 		},
 		{
-			capabilityID:   "read-command-gap.maxtimems-on-aggregate-count-distinct",
-			expectedStatus: MongoCapabilityRejected,
+			capabilityID:   "read-command.maxtimems-on-aggregate-count-distinct",
+			expectedStatus: MongoCapabilitySupportedSubset,
 			probe: func(t *testing.T, server *Server) {
-				commands := []bson.D{
-					{{Key: "aggregate", Value: "users"}, {Key: "pipeline", Value: bson.A{}}, {Key: "cursor", Value: bson.D{}}, {Key: "maxTimeMS", Value: int64(1)}, {Key: "$db", Value: "app"}},
-					{{Key: "count", Value: "users"}, {Key: "maxTimeMS", Value: int64(1)}, {Key: "$db", Value: "app"}},
-					{{Key: "distinct", Value: "users"}, {Key: "key", Value: "city"}, {Key: "maxTimeMS", Value: int64(1)}, {Key: "$db", Value: "app"}},
+				valid := []bson.D{
+					{{Key: "aggregate", Value: "users"}, {Key: "pipeline", Value: bson.A{}}, {Key: "cursor", Value: bson.D{}}, {Key: "maxTimeMS", Value: int64(5000)}, {Key: "$db", Value: "app"}},
+					{{Key: "count", Value: "users"}, {Key: "maxTimeMS", Value: int64(5000)}, {Key: "$db", Value: "app"}},
+					{{Key: "distinct", Value: "users"}, {Key: "key", Value: "city"}, {Key: "maxTimeMS", Value: int64(5000)}, {Key: "$db", Value: "app"}},
 				}
-				for i, command := range commands {
-					assertCommandError(t, serveCommand(t, server, int32(262+i), command), "BadValue")
+				for i, command := range valid {
+					assertOK(t, serveCommand(t, server, int32(262+i), command))
+				}
+				invalid := []bson.D{
+					{{Key: "aggregate", Value: "users"}, {Key: "pipeline", Value: bson.A{}}, {Key: "cursor", Value: bson.D{}}, {Key: "maxTimeMS", Value: int64(-1)}, {Key: "$db", Value: "app"}},
+					{{Key: "count", Value: "users"}, {Key: "maxTimeMS", Value: int64(0)}, {Key: "$db", Value: "app"}},
+					{{Key: "distinct", Value: "users"}, {Key: "key", Value: "city"}, {Key: "maxTimeMS", Value: "bad"}, {Key: "$db", Value: "app"}},
+				}
+				for i, command := range invalid {
+					assertCommandError(t, serveCommand(t, server, int32(272+i), command), "BadValue")
 				}
 			},
 		},

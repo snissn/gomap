@@ -1087,7 +1087,7 @@ var mongoGatewaySupportedCommands = map[string]struct{}{
 	"find": {}, "findAndModify": {}, "getMore": {}, "hello": {},
 	"hostInfo": {}, "insert": {}, "isMaster": {}, "ismaster": {},
 	"killCursors": {}, "listCollections": {}, "listCommands": {}, "listDatabases": {}, "listIndexes": {},
-	"ping": {}, "refreshSessions": {}, "saslContinue": {}, "saslStart": {}, "startSession": {},
+	"ping": {}, "refreshSessions": {}, "renameCollection": {}, "saslContinue": {}, "saslStart": {}, "startSession": {},
 	"update": {}, "updateUser": {},
 	"usersInfo": {}, "serverStatus": {}, "top": {},
 }
@@ -1121,6 +1121,8 @@ func (s *Server) dispatchCommandResponse(ctx context.Context, name string, comma
 		return s.dropResponse(ctx, command)
 	case "dropDatabase":
 		return s.dropDatabaseResponse(ctx, command)
+	case "renameCollection":
+		return s.renameCollectionResponse(ctx, command)
 	case "listCommands":
 		return listCommandsResponse()
 	case "startSession":
@@ -1183,7 +1185,7 @@ func (s *Server) dispatchCommandResponse(ctx context.Context, name string, comma
 
 func commandRejectsTransactionMarkers(name string) bool {
 	switch name {
-	case "aggregate", "count", "create", "createIndexes", "createUser", "delete", "distinct", "drop", "dropDatabase", "dropIndexes", "dropUser", "find", "findAndModify", "getMore", "insert", "killCursors", "listCollections", "listDatabases", "listIndexes", "update", "updateUser", "usersInfo":
+	case "aggregate", "count", "create", "createIndexes", "createUser", "delete", "distinct", "drop", "dropDatabase", "dropIndexes", "dropUser", "find", "findAndModify", "getMore", "insert", "killCursors", "listCollections", "listDatabases", "listIndexes", "renameCollection", "update", "updateUser", "usersInfo":
 		return true
 	default:
 		return false

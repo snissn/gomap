@@ -413,10 +413,21 @@ func formatChangeEventDocument(mgr *collections.CollectionManager, ev collection
 		{Key: "clusterTime", Value: bson.Timestamp{T: tsSec, I: ev.Token.OpIndex + 1}},
 		{Key: "ns", Value: nsDoc},
 	}
-	if ev.OperationType != collections.ChangeOpDrop && ev.OperationType != collections.ChangeOpDropDatabase && len(ev.DocumentID) > 0 {
+	if ev.OperationType != collections.ChangeOpDrop && ev.OperationType != collections.ChangeOpDropDatabase && ev.OperationType != collections.ChangeOpRename && len(ev.DocumentID) > 0 {
 		doc = append(doc, bson.E{
 			Key:   "documentKey",
 			Value: bson.D{{Key: "_id", Value: decodeChangeEventDocumentKey(ev.DocumentID)}},
+		})
+	}
+	if ev.OperationType == collections.ChangeOpRename && ev.ToCollection != "" {
+		toDB, toColl := ev.ToCollection, ""
+		if idx := strings.IndexByte(ev.ToCollection, '.'); idx >= 0 {
+			toDB = ev.ToCollection[:idx]
+			toColl = ev.ToCollection[idx+1:]
+		}
+		doc = append(doc, bson.E{
+			Key:   "to",
+			Value: bson.D{{Key: "db", Value: toDB}, {Key: "coll", Value: toColl}},
 		})
 	}
 	if ev.OperationType == collections.ChangeOpUpdate {
@@ -530,6 +541,9 @@ func (s *Server) changeStreamAggregateResponse(ctx context.Context, command wire
 		return commandError(commandCodeBadValue, "BadValue", err.Error())
 	}
 
+	if ctx != nil && ctx.Err() != nil {
+		return readCommandError(ctx, ctx.Err())
+	}
 	stream, err := s.Collections.Watch(ctx, watchOpts)
 	if err != nil {
 		if errors.Is(err, collections.ErrChangeStreamHistoryLost) {
@@ -538,7 +552,7 @@ func (s *Server) changeStreamAggregateResponse(ctx context.Context, command wire
 		if errors.Is(err, collections.ErrChangeStreamInvalidToken) {
 			return commandError(commandCodeInvalidResumeToken, "InvalidResumeToken", err.Error())
 		}
-		return commandError(commandCodeBadValue, "BadValue", err.Error())
+		return readCommandError(ctx, err)
 	}
 
 	csCursor := &mongoChangeStreamCursor{

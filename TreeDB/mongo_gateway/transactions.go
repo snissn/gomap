@@ -2071,7 +2071,7 @@ func (s *Server) txnAggregateResponse(tx *collections.Transaction, txnKey mongoT
 	for i := range rows {
 		docs[i] = rows[i].doc
 	}
-	resultDocs, err := executeAggregateStages(docs, stages)
+	resultDocs, err := executeAggregateStages(context.Background(), docs, stages)
 	if err != nil {
 		return commandError(commandCodeBadValue, "BadValue", err.Error())
 	}
