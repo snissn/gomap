@@ -2582,6 +2582,23 @@ func acquireColumnDeclaredValueSlab(n int) []columnDeclaredValue {
 		return nil
 	}
 	if n <= columnDeclaredValueSlabPoolMaxElements {
+		if raw := columnDeclaredValueSlabPool.Get(); raw != nil {
+			holder := raw.(*[]columnDeclaredValue)
+			pooled := *holder
+			if cap(pooled) == n {
+				return pooled[:n]
+			}
+			columnDeclaredValueSlabPool.Put(holder)
+		}
+	}
+	return make([]columnDeclaredValue, n)
+}
+
+func acquireColumnDeclaredValueSlabLoose(n int) []columnDeclaredValue {
+	if n <= 0 {
+		return nil
+	}
+	if n <= columnDeclaredValueSlabPoolMaxElements {
 		maxCap := n * 2
 		if n+4096 > maxCap {
 			maxCap = n + 4096

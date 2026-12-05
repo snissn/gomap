@@ -130,7 +130,7 @@ func TestColumnDeclaredValueSlabPoolReuseAndClear(t *testing.T) {
 	slab[n-1] = columnDeclaredValue{Type: "int64", Present: true, Int64: 42}
 	releaseColumnDeclaredValueSlabs([][]columnDeclaredValue{slab})
 
-	reused := acquireColumnDeclaredValueSlab(n - 100)
+	reused := acquireColumnDeclaredValueSlabLoose(n - 100)
 	if len(reused) != n-100 {
 		t.Fatalf("len(reused)=%d want %d", len(reused), n-100)
 	}

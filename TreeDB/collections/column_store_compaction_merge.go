@@ -512,7 +512,7 @@ func (c *Collection) materializeInsertOnlyWindowRowsWithSlabs(ctx context.Contex
 						lastIdx := len(allocatedSlabs) - 1
 						allocatedSlabs[lastIdx] = allocatedSlabs[lastIdx][:len(allocatedSlabs[lastIdx])-len(valuesSlab)]
 					}
-					valuesSlab = acquireColumnDeclaredValueSlab(slabRows * numCols)
+					valuesSlab = acquireColumnDeclaredValueSlabLoose(slabRows * numCols)
 					allocatedSlabs = append(allocatedSlabs, valuesSlab)
 				}
 				dst := valuesSlab[:numCols:numCols]
@@ -709,7 +709,7 @@ func (c *Collection) materializeInsertOnlyWindowRowsParallel(
 									lastIdx := len(workerSlabs) - 1
 									workerSlabs[lastIdx] = workerSlabs[lastIdx][:len(workerSlabs[lastIdx])-len(valuesSlab)]
 								}
-								valuesSlab = acquireColumnDeclaredValueSlab(workerSlabRows * numCols)
+								valuesSlab = acquireColumnDeclaredValueSlabLoose(workerSlabRows * numCols)
 								workerSlabs = append(workerSlabs, valuesSlab)
 							}
 							dst := valuesSlab[:numCols:numCols]

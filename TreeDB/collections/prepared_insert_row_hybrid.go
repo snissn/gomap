@@ -425,7 +425,7 @@ func prepHybridExtractDeclaredRowsParallel(
 	var valueSlab []columnDeclaredValue
 	var excessSlabBytes int64
 	if len(slabOut) > 0 && slabOut[0] != nil {
-		valueSlab = acquireColumnDeclaredValueSlab(n * numCols)
+		valueSlab = acquireColumnDeclaredValueSlabLoose(n * numCols)
 		if cap(valueSlab) > n*numCols {
 			excess := preparedInsertMul(int64(cap(valueSlab)-n*numCols), int64(unsafe.Sizeof(columnDeclaredValue{})))
 			if saturatingAddNonNegativeInt64(declaredBacking, excess) > remainingCredit {
