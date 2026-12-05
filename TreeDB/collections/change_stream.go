@@ -1280,6 +1280,26 @@ func (c *Collection) emitUpdateBatchOwnedChangeEvents(items []updateBatchItem, r
 	}
 }
 
+func (r *NativeJSONRead) reconstructTypedBatchChangeDocuments(ids, retained [][]byte, columns []TypedColumnBatch) [][]byte {
+	if r == nil || len(ids) == 0 || len(ids) != len(retained) {
+		return retained
+	}
+	p, err := newTrustedTypedProjection(r.meta, ids, retained, columns)
+	if err != nil {
+		return retained
+	}
+	docs := make([][]byte, len(retained))
+	for i, id := range ids {
+		row := columnDeclaredRow{Values: p.typedRows[string(id)]}
+		if full, err := r.reconstructPendingTyped(&row, retained[i]); err == nil {
+			docs[i] = full
+			continue
+		}
+		docs[i] = retained[i]
+	}
+	return docs
+}
+
 func (c *Collection) emitReplaceTypedBatchChangeEvents(ids, retained [][]byte, results []UpdateBatchResult) {
 	if c == nil || !c.manager.changeStreamEnabled() || len(ids) == 0 || len(results) != len(ids) {
 		return

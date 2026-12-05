@@ -385,10 +385,14 @@ func (c *Collection) nativeInsertTypedBatch(ids, retained [][]byte, columns []Ty
 	}
 	if len(tx.members) != 0 {
 		csCaptured, csExclusive := c.manager.enterChangeStreamCommit()
+		var docs [][]byte
+		if csCaptured && len(ids) > 0 {
+			docs = tx.bindings[0].probe.reconstructTypedBatchChangeDocuments(ids, retained, columns)
+		}
 		err = tx.Commit()
 		accepted := err == nil || backenddb.CommitPublicationAccepted(err) || errors.Is(err, ErrCommitAmbiguous)
 		if accepted && csCaptured && len(ids) > 0 {
-			c.emitInsertBatchChangeEvents(nil, ids, retained)
+			c.emitInsertBatchChangeEvents(nil, ids, docs)
 		}
 		c.manager.exitChangeStreamCommit(csExclusive)
 		if err != nil {
@@ -413,10 +417,14 @@ func (c *Collection) nativeReplaceTypedBatch(ids, retained [][]byte, columns []T
 	}
 	if len(tx.members) != 0 {
 		csCaptured, csExclusive := c.manager.enterChangeStreamCommit()
+		var docs [][]byte
+		if csCaptured {
+			docs = tx.bindings[0].probe.reconstructTypedBatchChangeDocuments(ids, retained, columns)
+		}
 		err = tx.Commit()
 		accepted := err == nil || backenddb.CommitPublicationAccepted(err) || errors.Is(err, ErrCommitAmbiguous)
 		if accepted && csCaptured {
-			c.emitReplaceTypedBatchChangeEvents(ids, retained, results)
+			c.emitReplaceTypedBatchChangeEvents(ids, docs, results)
 		}
 		c.manager.exitChangeStreamCommit(csExclusive)
 	}
@@ -442,7 +450,8 @@ func (c *Collection) nativeReplaceTypedSource(deleted, ids, retained [][]byte, c
 		csCaptured, csExclusive := c.manager.enterChangeStreamCommit()
 		var drafts []changeEventDraft
 		if csCaptured {
-			drafts = c.buildReplaceTypedSourceChangeEvents(&tx.bindings[0], deleted, ids, retained, results, upsert)
+			docs := tx.bindings[0].probe.reconstructTypedBatchChangeDocuments(ids, retained, columns)
+			drafts = c.buildReplaceTypedSourceChangeEvents(&tx.bindings[0], deleted, ids, docs, results, upsert)
 		}
 		err = tx.Commit()
 		accepted := err == nil || backenddb.CommitPublicationAccepted(err) || errors.Is(err, ErrCommitAmbiguous)

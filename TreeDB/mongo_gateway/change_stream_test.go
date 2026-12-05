@@ -1437,3 +1437,137 @@ func TestMongoChangeStream_ResumeFromDropTokenDeliversInvalidateAndCloses(t *tes
 		t.Fatalf("invalidate token %q must be non-empty and distinct from drop token %q", invTokHex, dropTokHex)
 	}
 }
+
+func TestMongoChangeStream_NonBSONDocumentFormatFullDocument(t *testing.T) {
+	t.Run("DocumentFormatJSON", func(t *testing.T) {
+		server := newMongoCompatibilityMatrixServer(t)
+		if _, err := server.Collections.CreateCollection(&collections.CollectionMeta{
+			Name:    "app.json_docs",
+			Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatJSON},
+		}); err != nil {
+			t.Fatalf("CreateCollection json_docs: %v", err)
+		}
+
+		openResp := serveCommand(t, server, 601, bson.D{
+			{Key: "aggregate", Value: "json_docs"},
+			{Key: "pipeline", Value: bson.A{bson.D{{Key: "$changeStream", Value: bson.D{}}}}},
+			{Key: "cursor", Value: bson.D{}},
+			{Key: "$db", Value: "app"},
+		})
+		cursorID, _, _, _ := extractCursorFromResp(t, openResp, "firstBatch")
+
+		assertOK(t, serveCommand(t, server, 601, bson.D{
+			{Key: "insert", Value: "json_docs"},
+			{Key: "documents", Value: bson.A{
+				bson.D{
+					{Key: "_id", Value: "j1"},
+					{Key: "n", Value: int32(42)},
+					{Key: "big", Value: int64(9007199254740993)},
+					{Key: "label", Value: "hello"},
+				},
+			}},
+			{Key: "$db", Value: "app"},
+		}))
+
+		getMoreResp := serveCommand(t, server, 601, bson.D{
+			{Key: "getMore", Value: cursorID},
+			{Key: "collection", Value: "json_docs"},
+			{Key: "$db", Value: "app"},
+		})
+		_, _, batch, _ := extractCursorFromResp(t, getMoreResp, "nextBatch")
+		if len(batch) != 1 {
+			t.Fatalf("expected 1 insert event, got %d", len(batch))
+		}
+		fullDoc, ok := batch[0].Lookup("fullDocument").DocumentOK()
+		if !ok {
+			t.Fatalf("expected fullDocument in JSON collection insert event: %v", batch[0])
+		}
+		nVal := fullDoc.Lookup("n")
+		if nVal.Type != bson.TypeInt32 || nVal.Int32() != 42 {
+			t.Fatalf("fullDocument.n = (%s, %v), want (int32, 42); fullDocument=%v", nVal.Type, nVal, fullDoc)
+		}
+		bigVal := fullDoc.Lookup("big")
+		if bigVal.Type != bson.TypeInt64 || bigVal.Int64() != 9007199254740993 {
+			t.Fatalf("fullDocument.big = (%s, %v), want (int64, 9007199254740993); fullDocument=%v", bigVal.Type, bigVal, fullDoc)
+		}
+		if label, _ := fullDoc.Lookup("label").StringValueOK(); label != "hello" {
+			t.Fatalf("fullDocument.label = %q, want hello", label)
+		}
+	})
+
+	t.Run("DocumentFormatTemplateV1", func(t *testing.T) {
+		server := newMongoCompatibilityMatrixServer(t)
+		if _, err := server.Collections.CreateCollection(&collections.CollectionMeta{
+			Name:    "app.tpl_docs",
+			Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatTemplateV1},
+		}); err != nil {
+			t.Fatalf("CreateCollection tpl_docs: %v", err)
+		}
+
+		openResp := serveCommand(t, server, 602, bson.D{
+			{Key: "aggregate", Value: "tpl_docs"},
+			{Key: "pipeline", Value: bson.A{bson.D{{Key: "$changeStream", Value: bson.D{{Key: "fullDocument", Value: "updateLookup"}}}}}},
+			{Key: "cursor", Value: bson.D{}},
+			{Key: "$db", Value: "app"},
+		})
+		cursorID, _, _, _ := extractCursorFromResp(t, openResp, "firstBatch")
+
+		assertOK(t, serveCommand(t, server, 602, bson.D{
+			{Key: "insert", Value: "tpl_docs"},
+			{Key: "documents", Value: bson.A{
+				bson.D{
+					{Key: "_id", Value: "t1"},
+					{Key: "n", Value: int32(7)},
+					{Key: "label", Value: "v1"},
+				},
+			}},
+			{Key: "$db", Value: "app"},
+		}))
+		assertOK(t, serveCommand(t, server, 602, bson.D{
+			{Key: "update", Value: "tpl_docs"},
+			{Key: "updates", Value: bson.A{
+				bson.D{
+					{Key: "q", Value: bson.D{{Key: "_id", Value: "t1"}}},
+					{Key: "u", Value: bson.D{
+						{Key: "_id", Value: "t1"},
+						{Key: "n", Value: int32(8)},
+						{Key: "label", Value: "v2"},
+					}},
+				},
+			}},
+			{Key: "$db", Value: "app"},
+		}))
+
+		getMoreResp := serveCommand(t, server, 602, bson.D{
+			{Key: "getMore", Value: cursorID},
+			{Key: "collection", Value: "tpl_docs"},
+			{Key: "$db", Value: "app"},
+		})
+		_, _, batch, _ := extractCursorFromResp(t, getMoreResp, "nextBatch")
+		if len(batch) != 2 {
+			t.Fatalf("expected 2 events (insert + replace), got %d", len(batch))
+		}
+
+		insDoc, ok := batch[0].Lookup("fullDocument").DocumentOK()
+		if !ok {
+			t.Fatalf("expected fullDocument on template-v1 insert event: %v", batch[0])
+		}
+		if nVal := insDoc.Lookup("n"); nVal.Type != bson.TypeInt32 || nVal.Int32() != 7 {
+			t.Fatalf("insert fullDocument.n = (%s, %v), want (int32, 7); fullDocument=%v", nVal.Type, nVal, insDoc)
+		}
+		if label, _ := insDoc.Lookup("label").StringValueOK(); label != "v1" {
+			t.Fatalf("insert fullDocument.label = %q, want v1", label)
+		}
+
+		repDoc, ok := batch[1].Lookup("fullDocument").DocumentOK()
+		if !ok {
+			t.Fatalf("expected fullDocument on template-v1 replace event: %v", batch[1])
+		}
+		if nVal := repDoc.Lookup("n"); nVal.Type != bson.TypeInt32 || nVal.Int32() != 8 {
+			t.Fatalf("replace fullDocument.n = (%s, %v), want (int32, 8); fullDocument=%v", nVal.Type, nVal, repDoc)
+		}
+		if label, _ := repDoc.Lookup("label").StringValueOK(); label != "v2" {
+			t.Fatalf("replace fullDocument.label = %q, want v2", label)
+		}
+	})
+}

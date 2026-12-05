@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"reflect"
 	"sync"
 	"testing"
 	"time"
@@ -2615,6 +2616,8 @@ func TestChangeStream_NativeTypedBatchInsertAndReplace(t *testing.T) {
 	if ev2.OperationType != ChangeOpInsert || string(ev2.DocumentID) != "d2" {
 		t.Fatalf("ev2 got (%s, %q), want (insert, d2)", ev2.OperationType, ev2.DocumentID)
 	}
+	assertTypedChangeEventMatchesGet(t, col, ev1, "alpha", 1)
+	assertTypedChangeEventMatchesGet(t, col, ev2, "beta", 2)
 	tok1 := ev1.Token
 
 	// 2. ReplaceTypedBatch (modify d1, leave d2 unchanged -> only d1 should emit)
@@ -2633,6 +2636,7 @@ func TestChangeStream_NativeTypedBatchInsertAndReplace(t *testing.T) {
 	if ev3.OperationType != ChangeOpReplace || string(ev3.DocumentID) != "d1" {
 		t.Fatalf("ev3 got (%s, %q), want (replace, d1)", ev3.OperationType, ev3.DocumentID)
 	}
+	assertTypedChangeEventMatchesGet(t, col, ev3, "alpha2", 10)
 
 	// 3. ReplaceTypedSourceByID (delete d2, replace d1, insert d3)
 	matched, err := col.ReplaceTypedSourceByID(
@@ -2659,6 +2663,8 @@ func TestChangeStream_NativeTypedBatchInsertAndReplace(t *testing.T) {
 	if ev6.OperationType != ChangeOpInsert || string(ev6.DocumentID) != "d3" {
 		t.Fatalf("ev6 got (%s, %q), want (insert, d3)", ev6.OperationType, ev6.DocumentID)
 	}
+	assertTypedChangeEventMatchesGet(t, col, ev5, "alpha3", 11)
+	assertTypedChangeEventMatchesGet(t, col, ev6, "gamma", 3)
 
 	// 4. UpsertTypedBatch (leave d1 equal, replace d3, insert d4)
 	if _, err := col.UpsertTypedBatch(
@@ -2676,6 +2682,8 @@ func TestChangeStream_NativeTypedBatchInsertAndReplace(t *testing.T) {
 	if ev8.OperationType != ChangeOpInsert || string(ev8.DocumentID) != "d4" {
 		t.Fatalf("ev8 got (%s, %q), want (insert, d4)", ev8.OperationType, ev8.DocumentID)
 	}
+	assertTypedChangeEventMatchesGet(t, col, ev7, "gamma2", 30)
+	assertTypedChangeEventMatchesGet(t, col, ev8, "delta", 4)
 
 	// Verify ResumeAfter replay history matches the exact live sequence after d1.
 	wReplay, err := mgr.Watch(context.Background(), WatchOptions{
@@ -2704,5 +2712,36 @@ func TestChangeStream_NativeTypedBatchInsertAndReplace(t *testing.T) {
 		if ev.OperationType != want.op || string(ev.DocumentID) != want.id {
 			t.Fatalf("replay[%d] got (%s, %q), want (%s, %q)", i, ev.OperationType, ev.DocumentID, want.op, want.id)
 		}
+	}
+}
+
+func assertTypedChangeEventMatchesGet(t *testing.T, col *Collection, ev ChangeEvent, wantTag string, wantN float64) {
+	t.Helper()
+	if len(ev.FullDocument) == 0 {
+		t.Fatalf("event (%s, %q) has empty FullDocument", ev.OperationType, ev.DocumentID)
+	}
+	var got map[string]any
+	if err := json.Unmarshal(ev.FullDocument, &got); err != nil {
+		t.Fatalf("unmarshal FullDocument %q: %v", ev.FullDocument, err)
+	}
+	if got["id"] != string(ev.DocumentID) {
+		t.Fatalf("event (%s, %q) FullDocument id=%v, want %q (doc=%s)", ev.OperationType, ev.DocumentID, got["id"], ev.DocumentID, ev.FullDocument)
+	}
+	if got["n"] != wantN {
+		t.Fatalf("event (%s, %q) FullDocument n=%v, want %v (doc=%s)", ev.OperationType, ev.DocumentID, got["n"], wantN, ev.FullDocument)
+	}
+	if got["tag"] != wantTag {
+		t.Fatalf("event (%s, %q) FullDocument tag=%v, want %q (doc=%s)", ev.OperationType, ev.DocumentID, got["tag"], wantTag, ev.FullDocument)
+	}
+	stored, err := col.Get(ev.DocumentID)
+	if err != nil {
+		t.Fatalf("col.Get(%q): %v", ev.DocumentID, err)
+	}
+	var want map[string]any
+	if err := json.Unmarshal(stored, &want); err != nil {
+		t.Fatalf("unmarshal col.Get(%q) %q: %v", ev.DocumentID, stored, err)
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("event (%s, %q) FullDocument=%s does not match col.Get=%s", ev.OperationType, ev.DocumentID, ev.FullDocument, stored)
 	}
 }

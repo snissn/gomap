@@ -2,7 +2,6 @@ package mongogateway
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -31,6 +30,7 @@ type mongoChangeStreamStage struct {
 
 type mongoChangeStreamCursor struct {
 	mu              sync.Mutex
+	collections     *collections.CollectionManager
 	stream          *collections.ChangeStream
 	stages          []mongoChangeStreamStage
 	dbWide          bool
@@ -255,29 +255,49 @@ func decodeChangeEventDocumentKey(docID []byte) any {
 	return string(docID)
 }
 
-func encodeChangeEventFullDocument(ev collections.ChangeEvent) (bson.Raw, bool) {
+func encodeChangeEventFullDocument(mgr *collections.CollectionManager, ev collections.ChangeEvent) (bson.Raw, bool) {
 	if len(ev.FullDocument) == 0 {
 		return nil, false
 	}
-	if ev.DocumentFormat == collections.DocumentFormatBSON {
-		raw := bson.Raw(ev.FullDocument)
-		if raw.Validate() == nil {
-			return raw, true
+	format := ev.DocumentFormat
+	switch format {
+	case collections.DocumentFormatBSON:
+		if doc, err := storedDocumentToBSONWithFormat(nil, format, nil, ev.FullDocument); err == nil {
+			raw := bson.Raw(doc)
+			if raw.Validate() == nil {
+				return raw, true
+			}
 		}
-	}
-	if raw := bson.Raw(ev.FullDocument); raw.Validate() == nil {
-		return raw, true
-	}
-	var m map[string]any
-	if err := json.Unmarshal(ev.FullDocument, &m); err == nil {
-		if raw, err := bson.Marshal(m); err == nil {
-			return bson.Raw(raw), true
+		return nil, false
+	case collections.DocumentFormatDefault, collections.DocumentFormatJSON:
+		if doc, err := storedDocumentToBSONWithFormat(nil, format, nil, ev.FullDocument); err == nil {
+			return bson.Raw(doc), true
 		}
+		if format == collections.DocumentFormatDefault {
+			if raw := bson.Raw(ev.FullDocument); raw.Validate() == nil {
+				return raw, true
+			}
+		}
+		return nil, false
+	default:
+		if mgr != nil && ev.Collection != "" {
+			if col, err := mgr.OpenCollection(ev.Collection); err == nil {
+				if decoder, err := newFindDocumentDecoder(col, format); err == nil {
+					defer func() { _ = decoder.Close() }()
+					if doc, err := decoder.decode(ev.FullDocument); err == nil {
+						return bson.Raw(doc), true
+					}
+				}
+			}
+		}
+		if doc, err := storedDocumentToBSONWithFormat(nil, collections.DocumentFormatJSON, nil, ev.FullDocument); err == nil {
+			return bson.Raw(doc), true
+		}
+		return nil, false
 	}
-	return nil, false
 }
 
-func formatChangeEventDocument(ev collections.ChangeEvent) (wire.Document, error) {
+func formatChangeEventDocument(mgr *collections.CollectionManager, ev collections.ChangeEvent) (wire.Document, error) {
 	if ev.OperationType == collections.ChangeOpInvalidate {
 		return formatInvalidateEventDocument(ev.Token, ev.ClusterTime)
 	}
@@ -305,7 +325,7 @@ func formatChangeEventDocument(ev collections.ChangeEvent) (wire.Document, error
 			Value: bson.D{{Key: "_id", Value: decodeChangeEventDocumentKey(ev.DocumentID)}},
 		})
 	}
-	if fullRaw, ok := encodeChangeEventFullDocument(ev); ok {
+	if fullRaw, ok := encodeChangeEventFullDocument(mgr, ev); ok {
 		doc = append(doc, bson.E{Key: "fullDocument", Value: fullRaw})
 	}
 	return marshalDocument(doc)
@@ -420,11 +440,12 @@ func (s *Server) changeStreamAggregateResponse(ctx context.Context, command wire
 	}
 
 	csCursor := &mongoChangeStreamCursor{
-		stream:    stream,
-		stages:    stages,
-		dbWide:    dbWide,
-		dbName:    db,
-		lastToken: stream.ResumeToken(),
+		collections: s.Collections,
+		stream:      stream,
+		stages:      stages,
+		dbWide:      dbWide,
+		dbName:      db,
+		lastToken:   stream.ResumeToken(),
 	}
 
 	var firstBatch []wire.Document
@@ -517,7 +538,7 @@ func (c *mongoChangeStreamCursor) drainImmediateIntoLocked(batch []wire.Document
 			}
 		}
 
-		doc, err := formatChangeEventDocument(ev)
+		doc, err := formatChangeEventDocument(c.collections, ev)
 		if err != nil {
 			if len(batch) > 0 {
 				c.pendingEvent = ev
@@ -664,7 +685,7 @@ func (s *Server) changeStreamGetMoreResponse(ctx context.Context, cursorID int64
 				}
 				return changeStreamCommandError(cursorID, nextErr)
 			}
-			doc, fmtErr := formatChangeEventDocument(ev)
+			doc, fmtErr := formatChangeEventDocument(s.Collections, ev)
 			if fmtErr != nil {
 				errDoc, err2 := commandError(commandCodeBadValue, "BadValue", fmtErr.Error())
 				return errDoc, true, err2
