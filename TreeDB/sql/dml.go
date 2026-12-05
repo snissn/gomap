@@ -687,7 +687,7 @@ func buildBSONSetFields(ops []compiledUpdateOp) ([]collections.BSONSetField, err
 			}
 			continue
 		}
-		t, raw, err := bson.MarshalValue(queryValueToGo(op.Val))
+		t, raw, err := bson.MarshalValue(sanitizeForBSON(queryValueToGo(op.Val)))
 		if err != nil {
 			return nil, err
 		}
@@ -1006,7 +1006,7 @@ func patchBSONDocument(current []byte, ops []compiledUpdateOp) ([]byte, bool, er
 	if err := applyOpsToMap(m, ops); err != nil {
 		return nil, false, err
 	}
-	out, err := bson.Marshal(m)
+	out, err := bson.Marshal(sanitizeForBSON(m))
 	if err != nil {
 		return nil, false, err
 	}
@@ -1268,9 +1268,33 @@ func encodeRawDocForFormat(raw []byte, format collections.DocumentFormat, id []b
 	}
 }
 
+func sanitizeForBSON(v any) any {
+	switch x := v.(type) {
+	case uint64:
+		if x <= math.MaxInt64 {
+			return int64(x)
+		}
+		return float64(x)
+	case []any:
+		out := make([]any, len(x))
+		for i, elem := range x {
+			out[i] = sanitizeForBSON(elem)
+		}
+		return out
+	case map[string]any:
+		out := make(map[string]any, len(x))
+		for k, val := range x {
+			out[k] = sanitizeForBSON(val)
+		}
+		return out
+	default:
+		return v
+	}
+}
+
 func encodeMapForFormat(m map[string]any, format collections.DocumentFormat) ([]byte, error) {
 	if format == collections.DocumentFormatBSON {
-		return bson.Marshal(m)
+		return bson.Marshal(sanitizeForBSON(m))
 	}
 	return json.Marshal(m)
 }

@@ -171,3 +171,37 @@ func TestSQLJSONDocumentUint64LiteralParity(t *testing.T) {
 		t.Fatalf("got COUNT(*)=%d for 9223372036854775809.0 == 9223372036854775808, want 1", cntFloat)
 	}
 }
+
+func TestSQLBSONDocumentUint64InsertAndUpdate(t *testing.T) {
+	ctx := context.Background()
+	rawDB, err := backenddb.Open(backenddb.Options{Dir: t.TempDir(), Durability: backenddb.DurabilityWALOffRelaxed})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer rawDB.Close()
+	mgr := collections.NewCollectionManager(rawDB)
+	defer mgr.Close()
+
+	if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+		Name:    "bson_u64_f5",
+		Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatBSON},
+	}); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	db := tdbsql.OpenDB(mgr)
+	defer db.Close()
+
+	if _, err := db.ExecContext(ctx, `INSERT INTO bson_u64_f5 (_id, n) VALUES ('a', 9223372036854775808)`); err != nil {
+		t.Fatalf("INSERT into BSON collection: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `UPDATE bson_u64_f5 SET n = 9223372036854775808 WHERE _id = 'a'`); err != nil {
+		t.Fatalf("UPDATE BSON collection: %v", err)
+	}
+	var got float64
+	if err := db.QueryRowContext(ctx, `SELECT n FROM bson_u64_f5 WHERE _id = 'a'`).Scan(&got); err != nil {
+		t.Fatalf("SELECT n from BSON collection: %v", err)
+	}
+	if got != 9223372036854775808.0 {
+		t.Fatalf("got n=%v, want 9223372036854775808.0", got)
+	}
+}

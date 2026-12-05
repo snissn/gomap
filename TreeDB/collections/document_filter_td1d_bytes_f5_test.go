@@ -303,3 +303,51 @@ func TestDocumentFilterBSONBinarySubtypeEquality(t *testing.T) {
 		t.Fatalf("got count=%d, want 1 (only subtype 0)", cnt.Count)
 	}
 }
+
+func TestDistinct_TemplateV1IntegralFloat64Parity(t *testing.T) {
+	ctx := context.Background()
+	_, mgr := openRowSchemaTestDB(t)
+
+	if _, err := mgr.CreateCollection(&CollectionMeta{
+		Name:    "td1d_distinct_f64_int_f5",
+		Options: CollectionOptions{DocumentFormat: DocumentFormatTemplateV1},
+		Indexes: []IndexDefinition{
+			{Name: "idx_v", Field: "v", ValueType: IndexValueBSONOrderedV2},
+		},
+	}); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection("td1d_distinct_f64_int_f5")
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+	doc, err := EncodeTemplateV1Document([]string{"k", "v"}, []any{int64(1), float64(10)})
+	if err != nil {
+		t.Fatalf("EncodeTemplateV1Document: %v", err)
+	}
+	if _, err := col.Insert([]byte("d1"), doc); err != nil {
+		t.Fatalf("Insert: %v", err)
+	}
+
+	covRes, err := col.Distinct(ctx, "v", DocumentFilter{}, DistinctOptions{})
+	if err != nil {
+		t.Fatalf("covering Distinct: %v", err)
+	}
+	fbRes, err := col.Distinct(ctx, "v", DocumentFilter{
+		Predicates: []FieldPredicate{{Field: "k", Op: FilterOpGt, Value: FieldInt64(0)}},
+	}, DistinctOptions{})
+	if err != nil {
+		t.Fatalf("fallback Distinct: %v", err)
+	}
+	for _, tc := range []struct {
+		name string
+		vals []FieldValue
+	}{
+		{"covering", covRes.Values},
+		{"fallback", fbRes.Values},
+	} {
+		if len(tc.vals) != 1 || tc.vals[0].Kind != FieldValueInt64 || tc.vals[0].Int64 != 10 {
+			t.Fatalf("%s: got %+v, want [FieldValueInt64(10)]", tc.name, tc.vals)
+		}
+	}
+}
