@@ -49,7 +49,10 @@ func BenchmarkFindAndModifyRemoveSortRelaxed(b *testing.B) {
 		for _, format := range formats {
 			b.Run(profile.name+"/"+string(format), func(b *testing.B) {
 				mgr, cleanup := openRelaxedBenchManager(b, profile)
-				defer cleanup()
+				defer func() {
+					b.StopTimer()
+					cleanup()
+				}()
 
 				colName := fmt.Sprintf("bench_fam_remove_sort_%s_%s", profile.name, format)
 				if _, err := mgr.CreateCollection(&CollectionMeta{
@@ -108,7 +111,10 @@ func BenchmarkTemplateV1RelaxedInsertBatch(b *testing.B) {
 		for _, format := range formats {
 			b.Run(profile.name+"/"+string(format)+"/2idx_raw", func(b *testing.B) {
 				mgr, cleanup := openRelaxedBenchManager(b, profile)
-				defer cleanup()
+				defer func() {
+					b.StopTimer()
+					cleanup()
+				}()
 
 				colName := fmt.Sprintf("bench_insert_%s_%s", profile.name, format)
 				if _, err := mgr.CreateCollection(&CollectionMeta{
@@ -165,7 +171,10 @@ func BenchmarkTemplateV1RelaxedUpdateIndexed(b *testing.B) {
 		for _, format := range formats {
 			b.Run(profile.name+"/"+string(format)+"/update_many_indexed", func(b *testing.B) {
 				mgr, cleanup := openRelaxedBenchManager(b, profile)
-				defer cleanup()
+				defer func() {
+					b.StopTimer()
+					cleanup()
+				}()
 
 				colName := fmt.Sprintf("bench_upd_many_%s_%s", profile.name, format)
 				if _, err := mgr.CreateCollection(&CollectionMeta{
@@ -217,7 +226,10 @@ func BenchmarkTemplateV1RelaxedUpdateIndexed(b *testing.B) {
 
 			b.Run(profile.name+"/"+string(format)+"/update_extended", func(b *testing.B) {
 				mgr, cleanup := openRelaxedBenchManager(b, profile)
-				defer cleanup()
+				defer func() {
+					b.StopTimer()
+					cleanup()
+				}()
 
 				colName := fmt.Sprintf("bench_upd_ext_%s_%s", profile.name, format)
 				if _, err := mgr.CreateCollection(&CollectionMeta{
@@ -350,12 +362,21 @@ func TestRelaxedBufferedDeleteAndFindAndModifyCrashRecovery(t *testing.T) {
 					Sort:   &FindAndModifySort{Field: "priority", Descending: false},
 					Remove: true,
 				}
+				var idScratch []byte
 				for step := 0; step < 10; step++ {
 					res, err := col.FindAndModify(ctx, req)
 					if err != nil || !res.Found {
 						t.Fatalf("FindAndModify step %d = (%+v, %v)", step, res, err)
 					}
 					wantID := fmt.Sprintf("d-%03d", totalDocs-1-step)
+					docFormat := format
+					if format == DocumentFormatTemplateV1 && len(res.Document) > 0 && res.Document[0] == '{' {
+						docFormat = DocumentFormatJSON
+					}
+					gotIDVal, exists := extractStoredSortFieldSegs(docFormat, res.Document, []string{"_id"}, nil, &idScratch)
+					if !exists || gotIDVal.Kind != FieldValueString || gotIDVal.Str != wantID {
+						t.Fatalf("FindAndModify step %d returned _id=(exists=%v, %+v), want %q", step, exists, gotIDVal, wantID)
+					}
 					deletedSet[wantID] = struct{}{}
 				}
 				if !col.hasBufferedIndexedDeletesOnly() {
@@ -457,14 +478,28 @@ func TestRelaxedBufferedDeleteAndFindAndModifyCrashRecovery(t *testing.T) {
 					t.Fatalf("crash recovery live count=%d, want %d", gotLive, wantLive)
 				}
 				if len(im.indexes) > 0 {
-					// Verify secondary index agrees with primary state after crash recovery.
-					idxIDs, err := crashCol.FindByIndex("group", "g0")
+					// Verify secondary index agrees exactly with surviving primary docs after crash recovery.
+					idxIDs, err := crashCol.FindByIndexValue("group_1", "g0")
 					if err != nil {
-						t.Fatalf("FindByIndex(group=g0): %v", err)
+						t.Fatalf("FindByIndexValue(group_1=g0): %v", err)
 					}
+					wantGroup0 := make(map[string]struct{})
+					for i := 0; i < totalDocs; i += 3 {
+						id := fmt.Sprintf("d-%03d", i)
+						if _, del := deletedSet[id]; !del {
+							wantGroup0[id] = struct{}{}
+						}
+					}
+					gotGroup0 := make(map[string]struct{}, len(idxIDs))
 					for _, id := range idxIDs {
-						if _, del := deletedSet[string(id)]; del {
-							t.Fatalf("secondary index still contains deleted id %q after crash recovery", string(id))
+						gotGroup0[string(id)] = struct{}{}
+					}
+					if len(gotGroup0) != len(wantGroup0) {
+						t.Fatalf("FindByIndex(group_1=g0) returned %d ids (%v), want %d (%v)", len(gotGroup0), gotGroup0, len(wantGroup0), wantGroup0)
+					}
+					for id := range wantGroup0 {
+						if _, ok := gotGroup0[id]; !ok {
+							t.Fatalf("FindByIndex(group_1=g0) missing expected surviving id %q", id)
 						}
 					}
 				}
@@ -898,5 +933,92 @@ func TestRelaxedWALOffBufferedDeleteThresholdFlushRollback(t *testing.T) {
 	}
 	if _, found, err := col.GetInto([]byte("d3"), nil); err != nil || !found {
 		t.Fatalf("d3 should remain live: found=%v err=%v, want (true, nil)", found, err)
+	}
+}
+
+func TestRelaxedWALOffDeleteThenSingleInsertFlushAndReinsert(t *testing.T) {
+	formats := []DocumentFormat{DocumentFormatJSON, DocumentFormatBSON, DocumentFormatTemplateV1}
+	for _, format := range formats {
+		t.Run(string(format), func(t *testing.T) {
+			dir := t.TempDir()
+			db, err := backenddb.Open(backenddb.Options{
+				Dir:        dir,
+				CommandWAL: false,
+				Durability: backenddb.DurabilityWALOffRelaxed,
+			})
+			if err != nil {
+				t.Fatalf("open db: %v", err)
+			}
+			mgr := NewCollectionManager(db)
+			defer func() {
+				_ = mgr.Close()
+				_ = db.Close()
+			}()
+
+			colName := "wal_off_del_ins_" + string(format)
+			if _, err := mgr.CreateCollection(&CollectionMeta{
+				Name:    colName,
+				Options: CollectionOptions{DocumentFormat: format},
+			}); err != nil {
+				t.Fatalf("CreateCollection: %v", err)
+			}
+			col, err := mgr.OpenCollection(colName)
+			if err != nil {
+				t.Fatalf("OpenCollection: %v", err)
+			}
+
+			docA1 := encodeTestDocForFormat(t, format, `{"_id":"a","v":1}`)
+			docA2 := encodeTestDocForFormat(t, format, `{"_id":"a","v":2}`)
+			docB := encodeTestDocForFormat(t, format, `{"_id":"b","v":10}`)
+
+			// 1. Insert(a) -> Flush -> DeleteDocument(a) -> Insert(b) -> Flush -> GetInto(b)
+			if _, err := col.Insert([]byte("a"), docA1); err != nil {
+				t.Fatalf("Insert(a): %v", err)
+			}
+			if err := col.Flush(); err != nil {
+				t.Fatalf("Flush after Insert(a): %v", err)
+			}
+			if deleted, err := col.DeleteDocument([]byte("a")); err != nil || !deleted {
+				t.Fatalf("DeleteDocument(a) = (%v, %v), want (true, nil)", deleted, err)
+			}
+			if !col.hasBufferedIndexedDeletesOnly() {
+				t.Fatal("expected DeleteDocument(a) to stay buffered")
+			}
+			if _, err := col.Insert([]byte("b"), docB); err != nil {
+				t.Fatalf("Insert(b) after buffered delete: %v", err)
+			}
+			if err := col.Flush(); err != nil {
+				t.Fatalf("Flush after Insert(b): %v", err)
+			}
+			if _, found, err := col.GetInto([]byte("a"), nil); err != nil || found {
+				t.Fatalf("GetInto(a) = (found=%v, err=%v), want (false, nil)", found, err)
+			}
+			if _, found, err := col.GetInto([]byte("b"), nil); err != nil || !found {
+				t.Fatalf("GetInto(b) = (found=%v, err=%v), want (true, nil)", found, err)
+			}
+
+			// 2. Delete(b) -> re-insert b before flush -> Flush -> GetInto(b)
+			if deleted, err := col.DeleteDocument([]byte("b")); err != nil || !deleted {
+				t.Fatalf("DeleteDocument(b) = (%v, %v), want (true, nil)", deleted, err)
+			}
+			if !col.hasBufferedIndexedDeletesOnly() {
+				t.Fatal("expected DeleteDocument(b) to stay buffered")
+			}
+			if _, err := col.Insert([]byte("b"), docB); err != nil {
+				t.Fatalf("re-Insert(b) before flush: %v", err)
+			}
+			if _, err := col.Insert([]byte("a"), docA2); err != nil {
+				t.Fatalf("re-Insert(a): %v", err)
+			}
+			if err := col.Flush(); err != nil {
+				t.Fatalf("Flush after re-inserts: %v", err)
+			}
+			if _, found, err := col.GetInto([]byte("b"), nil); err != nil || !found {
+				t.Fatalf("GetInto(b) after re-insert = (found=%v, err=%v), want (true, nil)", found, err)
+			}
+			if _, found, err := col.GetInto([]byte("a"), nil); err != nil || !found {
+				t.Fatalf("GetInto(a) after re-insert = (found=%v, err=%v), want (true, nil)", found, err)
+			}
+		})
 	}
 }

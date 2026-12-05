@@ -5422,7 +5422,7 @@ func (c *Collection) Insert(id, document []byte) ([]byte, error) {
 	if len(meta.Indexes) == 0 && len(meta.VectorIndexes) == 0 && len(meta.TextIndexes) == 0 && !c.db.CommandWALEnabled() {
 		admission := c.lockCollectionCommandWALAdmission()
 		defer admission.unlock()
-		if c.hasBufferedNoIndexBSONPrimaryOverlayOrRootRuns() {
+		if c.hasBufferedNoIndexPrimaryOverlayOrRootRuns() || c.hasBufferedIndexedDeletesOnly() {
 			if err := c.withMutationLock(func() error {
 				return c.flushBufferedWrites()
 			}); err != nil {
@@ -5766,6 +5766,25 @@ func (c *Collection) canBufferDirectUpdateAck() bool {
 func isBSONDocumentFormat(format DocumentFormat) bool {
 	normalized, err := normalizeDocumentFormat(format)
 	return err == nil && normalized == DocumentFormatBSON
+}
+
+func (c *Collection) hasBufferedNoIndexPrimaryOverlayOrRootRuns() bool {
+	if c == nil || c.writeDomain == nil {
+		return false
+	}
+	domain := c.writeDomain
+	domain.mu.RLock()
+	defer domain.mu.RUnlock()
+	if domain.count == 0 || len(domain.meta.Indexes) != 0 {
+		return false
+	}
+	collectionName := bufferedDomainCollectionName(domain, c.currentMeta().Name)
+	if collectionName == "" {
+		return false
+	}
+	return hasBufferedPrimaryOverlay(domain) ||
+		hasPendingIndexedPrimaryOverlay(domain) ||
+		hasPendingRootRunsForRootLocked(domain, collectionPrimaryRootName(collectionName))
 }
 
 func (c *Collection) hasBufferedNoIndexBSONPrimaryOverlayOrRootRuns() bool {
@@ -6522,7 +6541,7 @@ func (c *Collection) shouldBufferDeletes(meta CollectionMeta, commandWALIntent *
 	if c == nil || c.db == nil || c.writeDomain == nil || commandWALIntent != nil {
 		return false
 	}
-	if columnStoreWriteEnabled(meta) || len(meta.TextIndexes) != 0 || len(meta.VectorIndexes) != 0 || collectionMetaHasSecondaryUniqueIndex(meta) {
+	if columnStoreWriteEnabled(meta) || meta.Options.BufferedIndexedOverlayRoots || len(meta.TextIndexes) != 0 || len(meta.VectorIndexes) != 0 || collectionMetaHasSecondaryUniqueIndex(meta) {
 		return false
 	}
 	if c.db.CommandWALEnabled() {
@@ -6618,10 +6637,10 @@ func insertBatchPlanHasNewTemplates(plan *insertBatchPlan) bool {
 }
 
 func (c *Collection) bufferIndexedInsertPlanLocked(snap *backenddb.Snapshot, catalog *collectionCatalog, baseCommitSeq, baseSystemRoot uint64, plan *insertBatchPlan, columnDocuments []columnWriteDocument, fullDocumentOverlay *bufferedPrimaryOverlay, preparedTextInserts []preparedTextIndexInsert, columnCommandBytes int64, commandWALStageIntent *backenddb.CommandWALIntent, rawStageLocked bool, releaseCommandWALRawStage func()) (elapsed time.Duration, err error) {
-	return c.bufferIndexedInsertPlanWithTemplateGenLocked(snap, catalog, baseCommitSeq, baseSystemRoot, plan, columnDocuments, fullDocumentOverlay, preparedTextInserts, columnCommandBytes, commandWALStageIntent, rawStageLocked, releaseCommandWALRawStage, 0, false)
+	return c.bufferIndexedInsertPlanWithTemplateGenLocked(snap, catalog, baseCommitSeq, baseSystemRoot, plan, columnDocuments, fullDocumentOverlay, preparedTextInserts, columnCommandBytes, commandWALStageIntent, rawStageLocked, releaseCommandWALRawStage, 0, false, 0, nil)
 }
 
-func (c *Collection) bufferIndexedInsertPlanWithTemplateGenLocked(snap *backenddb.Snapshot, catalog *collectionCatalog, baseCommitSeq, baseSystemRoot uint64, plan *insertBatchPlan, columnDocuments []columnWriteDocument, fullDocumentOverlay *bufferedPrimaryOverlay, preparedTextInserts []preparedTextIndexInsert, columnCommandBytes int64, commandWALStageIntent *backenddb.CommandWALIntent, rawStageLocked bool, releaseCommandWALRawStage func(), plannedTemplateWriteGen uint64, hasPlannedTemplateWriteGen bool) (elapsed time.Duration, err error) {
+func (c *Collection) bufferIndexedInsertPlanWithTemplateGenLocked(snap *backenddb.Snapshot, catalog *collectionCatalog, baseCommitSeq, baseSystemRoot uint64, plan *insertBatchPlan, columnDocuments []columnWriteDocument, fullDocumentOverlay *bufferedPrimaryOverlay, preparedTextInserts []preparedTextIndexInsert, columnCommandBytes int64, commandWALStageIntent *backenddb.CommandWALIntent, rawStageLocked bool, releaseCommandWALRawStage func(), plannedTemplateWriteGen uint64, hasPlannedTemplateWriteGen bool, plannedTemplateRootID uint64, plannedTemplateOverlays []uint64) (elapsed time.Duration, err error) {
 	domain := c.writeDomain
 	if domain == nil {
 		return 0, errors.New("collections: missing write domain")
@@ -6745,15 +6764,28 @@ func (c *Collection) bufferIndexedInsertPlanWithTemplateGenLocked(snap *backendd
 		c.initializeWriteDomainFromCatalogLocked(domain, catalog, baseCommitSeq, baseSystemRoot)
 	}
 
-	if insertBatchPlanHasNewTemplates(plan) && hasPlannedTemplateWriteGen && domain.writeGeneration != plannedTemplateWriteGen {
-		// Template-v1 IDs are collection-global; if another batch mutated the
-		// buffered domain after planning released mutationMu (e.g. for raw
-		// staging), retry before WAL append so template IDs stay strictly
-		// ordered with Command-WAL LSN assignment.
+	if domain.count > 0 && domain.indexedDeletesOnly {
+		// A concurrent buffered delete may have entered domain while planning
+		// released mutationMu (e.g. for raw Command-WAL staging). Retry so
+		// InsertBatch drains delete-only runs before staging live rows.
 		if commandWALStageIntent == nil || commandWALStageIntent.AssignedLSN() == 0 {
 			return 0, mutationNotAcceptedError(ErrConcurrentMutation)
 		}
 		return 0, ErrConcurrentMutation
+	}
+	if insertBatchPlanHasNewTemplates(plan) && hasPlannedTemplateWriteGen {
+		templateRootChanged := catalog.rootID(catalog.templateRootName) != plannedTemplateRootID ||
+			!uint64SlicesEqual(catalog.overlayRootIDs(catalog.templateRootName), plannedTemplateOverlays)
+		if domain.writeGeneration != plannedTemplateWriteGen || templateRootChanged {
+			// Template-v1 IDs are collection-global; if another batch mutated the
+			// buffered domain or persisted template root/overlays after planning
+			// released mutationMu, retry before WAL append so template IDs stay
+			// strictly ordered with Command-WAL LSN assignment.
+			if commandWALStageIntent == nil || commandWALStageIntent.AssignedLSN() == 0 {
+				return 0, mutationNotAcceptedError(ErrConcurrentMutation)
+			}
+			return 0, ErrConcurrentMutation
+		}
 	}
 	if err := c.rejectBufferedIndexedInsertConflictsLocked(domain, catalog.meta, plan); err != nil {
 		// This check only probes existing reservations (and may cache their
@@ -13665,6 +13697,8 @@ func (c *Collection) insertBatchOnceWithLockState(
 	var bufferedTemplateRuns []memtable.Table
 	var plannedTemplateWriteGen uint64
 	var hasPlannedTemplateWriteGen bool
+	var plannedTemplateRootID uint64
+	var plannedTemplateOverlays []uint64
 	defer func() { resetCollectionTables(bufferedTemplateRuns) }()
 	snap := c.db.AcquireSnapshot()
 	if snap == nil {
@@ -13819,6 +13853,8 @@ func (c *Collection) insertBatchOnceWithLockState(
 				closePlanningSnapshot()
 				return nil, err
 			}
+			plannedTemplateRootID = catalog.rootID(catalog.templateRootName)
+			plannedTemplateOverlays = slices.Clone(catalog.overlayRootIDs(catalog.templateRootName))
 			if templateV1PlanningSnapshotNeedsRefresh(c.writeDomain, snap, bufferedTemplateRuns) {
 				// Clone buffered template runs first, then refresh the fallback snapshot.
 				// This closes the race where async publish removes a template run from the
@@ -13828,6 +13864,8 @@ func (c *Collection) insertBatchOnceWithLockState(
 					closePlanningSnapshot()
 					return nil, err
 				}
+				plannedTemplateRootID = catalog.rootID(catalog.templateRootName)
+				plannedTemplateOverlays = slices.Clone(catalog.overlayRootIDs(catalog.templateRootName))
 				c.setMeta(meta)
 				plannerOptions.learnTemplateIDs = templateEncoder != nil
 				plannerOptions.allowTemplateV1Stored = templateEncoder.allowsTemplateV1StoredDocuments(c)
@@ -14176,7 +14214,7 @@ func (c *Collection) insertBatchOnceWithLockState(
 		plan.changeStreamIDs = ids
 		plan.changeStreamDocs = documents
 		plan.changeStreamProjection = execOpts.trustedFloat32Projection
-		bufferFlushElapsed, err := c.bufferIndexedInsertPlanWithTemplateGenLocked(pin, currentCatalog, pinCommitSeq, pinSystemRoot, plan, columnDocuments, fullDocumentOverlay, preparedTextInserts, columnCommandBytes, bufferedCommandWALIntent, bufferedCommandWALIntent != nil && c.db != nil, releaseCommandWALRawStage, plannedTemplateWriteGen, hasPlannedTemplateWriteGen)
+		bufferFlushElapsed, err := c.bufferIndexedInsertPlanWithTemplateGenLocked(pin, currentCatalog, pinCommitSeq, pinSystemRoot, plan, columnDocuments, fullDocumentOverlay, preparedTextInserts, columnCommandBytes, bufferedCommandWALIntent, bufferedCommandWALIntent != nil && c.db != nil, releaseCommandWALRawStage, plannedTemplateWriteGen, hasPlannedTemplateWriteGen, plannedTemplateRootID, plannedTemplateOverlays)
 		_ = pin.Close()
 		if err != nil {
 			resetCollectionRunTables(plan.runs)
@@ -15831,7 +15869,7 @@ func (c *Collection) deleteBatchWithCommandWALIntentOut(ids [][]byte, commandWAL
 	var lastErr error
 	for attempt := 0; attempt < maxCollectionMutationRetries; attempt++ {
 		deleted, err := c.deleteBatchOnce(ids, commandWALIntent, deletedIDsOut, admissions...)
-		if (commandWALIntent == nil || commandWALIntent.AssignedLSN() == 0) && errors.Is(err, ErrConcurrentMutation) {
+		if (commandWALIntent == nil || commandWALIntent.AssignedLSN() == 0) && errors.Is(err, ErrConcurrentMutation) && isRetriableCollectionMutationError(err) {
 			lastErr = err
 			if flushErr := c.flushBufferedWritesWithVectorAdmissionLocked(); flushErr != nil {
 				return 0, flushErr
@@ -24244,6 +24282,15 @@ func (c *Collection) bufferIndexedDeleteTablesWithCommandWALLocked(
 	}
 	defer releaseCommandWALRawStage()
 
+	var unlockCommandWALStage func()
+	releaseCommandWALStage := func() {
+		if unlockCommandWALStage != nil {
+			unlockCommandWALStage()
+			unlockCommandWALStage = nil
+		}
+	}
+	defer releaseCommandWALStage()
+
 	var beforeWriteGen uint64
 	checkWriteGen := false
 	if commandWALStageIntent != nil && c.db != nil {
@@ -24276,11 +24323,11 @@ func (c *Collection) bufferIndexedDeleteTablesWithCommandWALLocked(
 			*admission.mutation = reacquired
 			*admission.mutationLocked = true
 		}
-		unlockCommandWALStage, stageErr := c.lockCommandWALStageCoordinatorWithHeldRawPublishLock()
+		var stageErr error
+		unlockCommandWALStage, stageErr = c.lockCommandWALStageCoordinatorWithHeldRawPublishLock()
 		if stageErr != nil {
 			return false, stageErr
 		}
-		defer unlockCommandWALStage()
 	}
 
 	commandWALStageAppended := false
@@ -24292,7 +24339,14 @@ func (c *Collection) bufferIndexedDeleteTablesWithCommandWALLocked(
 	}()
 
 	domain.mu.Lock()
-	defer domain.mu.Unlock()
+	domainLocked := true
+	unlockDomain := func() {
+		if domainLocked {
+			domain.mu.Unlock()
+			domainLocked = false
+		}
+	}
+	defer unlockDomain()
 	if checkWriteGen && domain.writeGeneration != beforeWriteGen {
 		return false, ErrConcurrentMutation
 	}
@@ -24448,6 +24502,11 @@ func (c *Collection) bufferIndexedDeleteTablesWithCommandWALLocked(
 			deltaTables[i] = nil
 		}
 	}
+	// Release domain.mu and all Command-WAL stage locks before acquiring
+	// changeStreamCommitMu to preserve lock ordering with change streams.
+	unlockDomain()
+	releaseCommandWALStage()
+	releaseCommandWALRawStage()
 	if len(emitIDs) > 0 {
 		csCaptured, csExclusive := c.manager.enterChangeStreamCommit()
 		if csCaptured {
@@ -24472,6 +24531,7 @@ func (c *Collection) scanBorrowedDocumentsSkipFlushOnBufferedDeletes(maxDocument
 		domain.mu.RUnlock()
 		return c.ScanBorrowedDocumentsFunc(maxDocuments, fn)
 	}
+	baseCommitSeq := domain.baseCommitSeq
 	baseSystemRoot := domain.baseSystemRoot
 	primaryRootName := collectionPrimaryRootName(domain.meta.Name)
 	pendingRuns := pendingIndexedRootRunsLocked(domain, primaryRootName)
@@ -24506,7 +24566,7 @@ func (c *Collection) scanBorrowedDocumentsSkipFlushOnBufferedDeletes(maxDocument
 	if snap == nil {
 		return false, backenddb.ErrClosed
 	}
-	if snapshotSystemRoot(snap) != baseSystemRoot {
+	if snapshotCommitSeq(snap) != baseCommitSeq || snapshotSystemRoot(snap) != baseSystemRoot {
 		_ = snap.Close()
 		return c.ScanBorrowedDocumentsFunc(maxDocuments, fn)
 	}
