@@ -29585,8 +29585,8 @@ func decodeCollectionMeta(raw []byte) (CollectionMeta, error) {
 		TextIndexes:   disk.TextIndexes,
 	}
 	for _, def := range meta.TextIndexes {
-		if def.Version != TextIndexVersionDefault && def.Version != TextIndexVersionV2 {
-			return CollectionMeta{}, fmt.Errorf("%w: stored text index %q has retired version %q; use a fresh database directory", backenddb.ErrNativeSemanticUnsupported, def.Name, def.Version)
+		if def.Version != TextIndexVersionV2 {
+			return CollectionMeta{}, fmt.Errorf("%w: stored text index %q has retired or ambiguous version %q; use a fresh database directory", backenddb.ErrNativeSemanticUnsupported, def.Name, def.Version)
 		}
 	}
 	for _, def := range meta.VectorIndexes {

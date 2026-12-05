@@ -376,53 +376,63 @@ func TestHybridTextCandidatesDefaultV2ZeroDocumentWork2690(t *testing.T) {
 }
 
 func TestLegacyDiskTextIndexV1FailsClosedOnReopen(t *testing.T) {
-	dir := t.TempDir()
-	d := openTextV2TestDB(t, dir, false)
-	mgr := NewCollectionManager(d)
-	if _, err := mgr.CreateCollection(&CollectionMeta{Name: "docs"}); err != nil {
-		t.Fatalf("CreateCollection: %v", err)
-	}
-	col, err := mgr.OpenCollection("docs")
-	if err != nil {
-		t.Fatalf("OpenCollection: %v", err)
-	}
-	if _, _, err := col.CreateTextIndex(TextIndexDefinition{Name: "legacy", Version: TextIndexVersionV2, Fields: []TextIndexField{{Field: "body"}}, StorePositions: true}); err != nil {
-		t.Fatalf("CreateTextIndex v2: %v", err)
-	}
-	legacyMeta := col.Meta()
-	legacyMeta.TextIndexes[0].Version = TextIndexVersion("v1")
-	legacyMeta.TextIndexes[0].Rollout = TextIndexRolloutDefault
-	raw, err := json.Marshal(collectionMetaDisk{
-		Version:       collectionMetaVersion,
-		Name:          legacyMeta.Name,
-		Options:       legacyMeta.Options,
-		Indexes:       legacyMeta.Indexes,
-		VectorIndexes: legacyMeta.VectorIndexes,
-		TextIndexes:   legacyMeta.TextIndexes,
-	})
-	if err != nil {
-		t.Fatalf("marshal legacy metadata: %v", err)
-	}
-	if _, _, err := d.PublishOrderedRootGroupWithSystemBuilder(nil, func([]uint64) (iterator.UnsafeIterator, error) {
-		snap := d.AcquireSnapshot()
-		if snap == nil {
-			return nil, backenddb.ErrClosed
-		}
-		defer func() { _ = snap.Close() }()
-		return buildSystemTargetIterator(snap, map[string][]byte{systemCollectionMetaKey("docs"): raw})
-	}); err != nil {
-		t.Fatalf("publish legacy metadata: %v", err)
-	}
-	if err := d.Checkpoint(); err != nil {
-		t.Fatalf("Checkpoint: %v", err)
-	}
-	if err := d.Close(); err != nil {
-		t.Fatalf("Close: %v", err)
-	}
-	reopened := openTextV2TestDB(t, dir, false)
-	defer func() { _ = reopened.Close() }()
-	if _, err := NewCollectionManager(reopened).OpenCollection("docs"); !errors.Is(err, backenddb.ErrNativeSemanticUnsupported) {
-		t.Fatalf("OpenCollection reopened legacy v1 err=%v want ErrNativeSemanticUnsupported", err)
+	for _, tc := range []struct {
+		name    string
+		version TextIndexVersion
+	}{
+		{name: "explicit_v1", version: TextIndexVersion("v1")},
+		{name: "omitted_version", version: TextIndexVersionDefault},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			d := openTextV2TestDB(t, dir, false)
+			mgr := NewCollectionManager(d)
+			if _, err := mgr.CreateCollection(&CollectionMeta{Name: "docs"}); err != nil {
+				t.Fatalf("CreateCollection: %v", err)
+			}
+			col, err := mgr.OpenCollection("docs")
+			if err != nil {
+				t.Fatalf("OpenCollection: %v", err)
+			}
+			if _, _, err := col.CreateTextIndex(TextIndexDefinition{Name: "legacy", Version: TextIndexVersionV2, Fields: []TextIndexField{{Field: "body"}}, StorePositions: true}); err != nil {
+				t.Fatalf("CreateTextIndex v2: %v", err)
+			}
+			legacyMeta := col.Meta()
+			legacyMeta.TextIndexes[0].Version = tc.version
+			legacyMeta.TextIndexes[0].Rollout = TextIndexRolloutDefault
+			raw, err := json.Marshal(collectionMetaDisk{
+				Version:       collectionMetaVersion,
+				Name:          legacyMeta.Name,
+				Options:       legacyMeta.Options,
+				Indexes:       legacyMeta.Indexes,
+				VectorIndexes: legacyMeta.VectorIndexes,
+				TextIndexes:   legacyMeta.TextIndexes,
+			})
+			if err != nil {
+				t.Fatalf("marshal legacy metadata: %v", err)
+			}
+			if _, _, err := d.PublishOrderedRootGroupWithSystemBuilder(nil, func([]uint64) (iterator.UnsafeIterator, error) {
+				snap := d.AcquireSnapshot()
+				if snap == nil {
+					return nil, backenddb.ErrClosed
+				}
+				defer func() { _ = snap.Close() }()
+				return buildSystemTargetIterator(snap, map[string][]byte{systemCollectionMetaKey("docs"): raw})
+			}); err != nil {
+				t.Fatalf("publish legacy metadata: %v", err)
+			}
+			if err := d.Checkpoint(); err != nil {
+				t.Fatalf("Checkpoint: %v", err)
+			}
+			if err := d.Close(); err != nil {
+				t.Fatalf("Close: %v", err)
+			}
+			reopened := openTextV2TestDB(t, dir, false)
+			defer func() { _ = reopened.Close() }()
+			if _, err := NewCollectionManager(reopened).OpenCollection("docs"); !errors.Is(err, backenddb.ErrNativeSemanticUnsupported) {
+				t.Fatalf("OpenCollection reopened legacy %s err=%v want ErrNativeSemanticUnsupported", tc.name, err)
+			}
+		})
 	}
 }
 
