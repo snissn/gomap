@@ -854,6 +854,12 @@ func indexValueTypeMatchesFieldValue(vt IndexValueType, v FieldValue) bool {
 	case IndexValueBool:
 		return v.Kind == FieldValueBool
 	case IndexValueBSONOrderedV2:
+		// BSONOrderedV2 retains exact unsigned integers in [2^63, 2^64] while
+		// FieldValue evaluates JSON/TemplateV1 numbers in that range as float64.
+		// Decline pushdown for float64 bounds overlapping that rounding range.
+		if v.Kind == FieldValueFloat64 && v.Float64 >= 9223372036854775808.0 && v.Float64 <= 18446744073709551616.0 {
+			return false
+		}
 		_, rankOK := fieldValueBSONRankOf(v)
 		return rankOK && v.Kind != FieldValueNull
 	default:

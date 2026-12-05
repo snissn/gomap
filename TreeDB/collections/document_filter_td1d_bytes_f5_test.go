@@ -351,3 +351,51 @@ func TestDistinct_TemplateV1IntegralFloat64Parity(t *testing.T) {
 		}
 	}
 }
+
+func TestDocumentFilterJSONUint64Float64RoundingIndexParity(t *testing.T) {
+	ctx := context.Background()
+	_, mgr := openRowSchemaTestDB(t)
+
+	if _, err := mgr.CreateCollection(&CollectionMeta{
+		Name:    "json_u64_round_unidx_f5",
+		Options: CollectionOptions{DocumentFormat: DocumentFormatJSON},
+	}); err != nil {
+		t.Fatalf("CreateCollection unindexed: %v", err)
+	}
+	if _, err := mgr.CreateCollection(&CollectionMeta{
+		Name:    "json_u64_round_idx_f5",
+		Options: CollectionOptions{DocumentFormat: DocumentFormatJSON},
+		Indexes: []IndexDefinition{
+			{Name: "idx_n", Field: "n", ValueType: IndexValueBSONOrderedV2},
+		},
+	}); err != nil {
+		t.Fatalf("CreateCollection indexed: %v", err)
+	}
+	uCol, err := mgr.OpenCollection("json_u64_round_unidx_f5")
+	if err != nil {
+		t.Fatalf("OpenCollection unindexed: %v", err)
+	}
+	iCol, err := mgr.OpenCollection("json_u64_round_idx_f5")
+	if err != nil {
+		t.Fatalf("OpenCollection indexed: %v", err)
+	}
+	for _, col := range []*Collection{uCol, iCol} {
+		if _, err := col.Insert([]byte("d1"), []byte(`{"n":9223372036854775809}`)); err != nil {
+			t.Fatalf("Insert: %v", err)
+		}
+	}
+	filter := DocumentFilter{
+		Predicates: []FieldPredicate{{Field: "n", Op: FilterOpEq, Value: FieldFloat64(9223372036854775808.0)}},
+	}
+	uCnt, err := uCol.CountDocuments(ctx, filter, CountOptions{})
+	if err != nil {
+		t.Fatalf("unindexed CountDocuments: %v", err)
+	}
+	iCnt, err := iCol.CountDocuments(ctx, filter, CountOptions{})
+	if err != nil {
+		t.Fatalf("indexed CountDocuments: %v", err)
+	}
+	if uCnt.Count != 1 || iCnt.Count != 1 {
+		t.Fatalf("CountDocuments parity mismatch: unindexed=%d indexed=%d want=1", uCnt.Count, iCnt.Count)
+	}
+}
