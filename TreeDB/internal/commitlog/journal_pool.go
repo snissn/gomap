@@ -22,6 +22,13 @@ var ErrCommandJournalPoolPoisoned = errors.New("commitlog: command journal pool 
 // detects a non-contiguous LSN gap above the caller's InitialLSN horizon.
 var ErrCommandWALMissingLSN = errors.New("commitlog: missing command WAL lsn in multi-lane recovery")
 
+// AdaptiveLaneFanoutMinBytes is the minimum payload size (32 KiB) at which
+// durable multi-lane appends fan out across lanes 0..L-1. Smaller durable
+// frames coalesce on lane 0 so CaptureSyncs + Sync certifies them in a single
+// fdatasync round without a second durable-prefix barrier round, while larger
+// frames (>= 32 KiB) fan out across all lanes for parallel NVMe throughput.
+const AdaptiveLaneFanoutMinBytes = 32 << 10
+
 // testPoolBeforeOpenActiveLane is an optional unexported test hook invoked
 // between initial recovery scanning and opening each active lane writer.
 var testPoolBeforeOpenActiveLane func(lane int, path string)
@@ -143,13 +150,17 @@ type CommandJournalPool struct {
 	syncedDurableLSN  uint64 // Highest durable-class LSN whose own lane/barrier fsync has completed.
 	sealedFrontier    uint64 // Highest contiguous LSN sealed by a synced durable barrier (or synced durable frame).
 	lsnStates         map[uint64]poolLSNEntry
+	unsyncedNonLane0  int
+	unsyncedRelaxed   int
+	unsyncedRotated   int
 	maxAppendedLSN    uint64
 	emittedDurableLSN atomic.Uint64 // Highest LSN emitted with CommandDurabilityDurable (payload or barrier).
 	poisoned          atomic.Bool
 	poisonErr         error
 
-	barrierMu sync.Mutex
-	appendRW  sync.RWMutex // RLock for parallel payload appends; Lock briefly only while sealing a durable-prefix barrier.
+	barrierMu              sync.Mutex
+	appendRW               sync.RWMutex // RLock for parallel payload appends; Lock briefly only while sealing a durable-prefix barrier.
+	siblingAppendsInFlight atomic.Int64 // Active multi-lane RLock appends on sibling lanes 1..L-1.
 
 	onFileSyncOnce           sync.Once
 	rotateCbMu               sync.Mutex
@@ -285,19 +296,19 @@ func openCommandJournalPool(walDir string, opts CommandJournalPoolOptions, produ
 	}
 	for lsn, ref := range scan.unsyncedSuffix {
 		if lsn > durableStart {
-			pool.lsnStates[lsn] = poolLSNEntry{
+			pool.setLSNStateLocked(lsn, poolLSNEntry{
 				lane:        ref.lane,
 				state:       poolLSNStateRelaxed,
 				segmentPath: ref.closedPath,
-			}
+			})
 		}
 	}
 	for lsn := range scan.skippedCovered {
 		if lsn > durableStart {
-			pool.lsnStates[lsn] = poolLSNEntry{
+			pool.setLSNStateLocked(lsn, poolLSNEntry{
 				lane:  -1,
 				state: poolLSNStateSynced,
-			}
+			})
 		}
 	}
 	pool.frontierCond = sync.NewCond(&pool.frontierMu)
@@ -786,6 +797,21 @@ func (p *CommandJournalPool) NextLaneIndex() int {
 	return int((p.nextLane.Add(1) - 1) % uint64(len(p.lanes)))
 }
 
+// NextLaneIndexForAppend selects the target lane for a command append.
+// Small durable frames (< AdaptiveLaneFanoutMinBytes) coalesce on lane 0 so
+// contiguous lane-0 durable prefixes certify in a single fdatasync round with
+// zero barrier frames, while relaxed frames and large durable frames
+// (>= AdaptiveLaneFanoutMinBytes) fan out round-robin across all lanes.
+func (p *CommandJournalPool) NextLaneIndexForAppend(payloadBytes int, durable bool) int {
+	if p == nil || len(p.lanes) <= 1 {
+		return 0
+	}
+	if durable && payloadBytes < AdaptiveLaneFanoutMinBytes {
+		return 0
+	}
+	return p.NextLaneIndex()
+}
+
 // LanePath returns the current active segment path for laneIdx safely under lane lock.
 func (p *CommandJournalPool) LanePath(laneIdx int) string {
 	if p == nil || laneIdx < 0 || laneIdx >= len(p.lanes) {
@@ -893,6 +919,65 @@ func (p *CommandJournalPool) poisonedError() error {
 	return err
 }
 
+func (p *CommandJournalPool) adjustLSNStateCountersLocked(entry poolLSNEntry, delta int) {
+	if entry.state == poolLSNStateSynced {
+		return
+	}
+	if entry.lane != 0 {
+		p.unsyncedNonLane0 += delta
+	}
+	if !entry.durable {
+		p.unsyncedRelaxed += delta
+	}
+	if entry.segmentPath != "" {
+		p.unsyncedRotated += delta
+	}
+}
+
+func (p *CommandJournalPool) setLSNStateLocked(lsn uint64, entry poolLSNEntry) {
+	if prev, ok := p.lsnStates[lsn]; ok {
+		p.adjustLSNStateCountersLocked(prev, -1)
+	}
+	p.lsnStates[lsn] = entry
+	p.adjustLSNStateCountersLocked(entry, +1)
+}
+
+func (p *CommandJournalPool) deleteLSNStateLocked(lsn uint64) {
+	if prev, ok := p.lsnStates[lsn]; ok {
+		p.adjustLSNStateCountersLocked(prev, -1)
+		delete(p.lsnStates, lsn)
+	}
+}
+
+// canEmitDurableDirectLocked reports whether emitting a CommandDurabilityDurable
+// frame directly on laneIdx preserves strict V2 crash-recovery contiguity
+// without an extra durable-prefix barrier.
+//
+// This holds in two cases:
+//  1. All prior LSNs across all lanes are already durably synced on disk
+//     (durableFrontier == maxAppendedLSN && len(lsnStates) == 0).
+//  2. laneIdx == 0 and every unsynced LSN in (durableFrontier, maxAppendedLSN]
+//     is ALSO a CommandDurabilityDurable frame residing exclusively on lane 0's
+//     active segment (zero unsynced relaxed frames, zero unsynced sibling-lane
+//     frames, and zero unsynced rotated/closed-segment entries). Never emitting
+//     a durable-class frame behind an unsynced relaxed frame prevents a
+//     fixed-WAL crash image from observing a torn durable frame above a
+//     complete relaxed frame (or a reordered durable frame over a torn relaxed
+//     predecessor).
+//
+// Caller must hold appendRW.Lock() and frontierMu.
+func (p *CommandJournalPool) canEmitDurableDirectLocked(laneIdx int) bool {
+	if p.durableFrontier == p.maxAppendedLSN && len(p.lsnStates) == 0 {
+		return true
+	}
+	return laneIdx == 0 &&
+		p.unsyncedNonLane0 == 0 &&
+		p.unsyncedRelaxed == 0 &&
+		p.unsyncedRotated == 0 &&
+		p.maxAppendedLSN >= p.durableFrontier &&
+		uint64(len(p.lsnStates)) == p.maxAppendedLSN-p.durableFrontier
+}
+
 func (p *CommandJournalPool) advanceFrontierLocked() {
 	for {
 		next := p.durableFrontier + 1
@@ -903,7 +988,7 @@ func (p *CommandJournalPool) advanceFrontierLocked() {
 		if !ok || entry.state != poolLSNStateSynced {
 			break
 		}
-		delete(p.lsnStates, next)
+		p.deleteLSNStateLocked(next)
 		p.durableFrontier = next
 	}
 	seal := p.durableFrontier
@@ -927,10 +1012,10 @@ func (p *CommandJournalPool) recordLaneAppendedWithClass(laneIdx int, lsn uint64
 	}
 	if lsn > p.durableFrontier {
 		if cur, exists := p.lsnStates[lsn]; !exists || cur.state != poolLSNStateSynced {
-			p.lsnStates[lsn] = poolLSNEntry{lane: laneIdx, state: poolLSNStateRelaxed, durable: durable}
+			p.setLSNStateLocked(lsn, poolLSNEntry{lane: laneIdx, state: poolLSNStateRelaxed, durable: durable})
 		} else if durable && !cur.durable {
 			cur.durable = true
-			p.lsnStates[lsn] = cur
+			p.setLSNStateLocked(lsn, cur)
 			if lsn > p.syncedDurableLSN {
 				p.syncedDurableLSN = lsn
 			}
@@ -953,7 +1038,7 @@ func (p *CommandJournalPool) markLaneActiveLSNsSyncedWithClass(laneIdx int, upTo
 			if upToDurable && lsn == upToLSN {
 				entry.durable = true
 			}
-			p.lsnStates[lsn] = entry
+			p.setLSNStateLocked(lsn, entry)
 			if entry.durable && lsn > p.syncedDurableLSN {
 				p.syncedDurableLSN = lsn
 			}
@@ -962,7 +1047,7 @@ func (p *CommandJournalPool) markLaneActiveLSNsSyncedWithClass(laneIdx int, upTo
 	if upToLSN > p.durableFrontier {
 		if cur, exists := p.lsnStates[upToLSN]; !exists || (cur.lane == laneIdx && cur.segmentPath == "") {
 			durable := upToDurable || (exists && cur.durable)
-			p.lsnStates[upToLSN] = poolLSNEntry{lane: laneIdx, state: poolLSNStateSynced, durable: durable}
+			p.setLSNStateLocked(upToLSN, poolLSNEntry{lane: laneIdx, state: poolLSNStateSynced, durable: durable})
 			if durable && upToLSN > p.syncedDurableLSN {
 				p.syncedDurableLSN = upToLSN
 			}
@@ -982,7 +1067,7 @@ func (p *CommandJournalPool) markClosedSegmentSynced(closedPath string) {
 		if entry.segmentPath == closedPath {
 			entry.state = poolLSNStateSynced
 			entry.segmentPath = ""
-			p.lsnStates[lsn] = entry
+			p.setLSNStateLocked(lsn, entry)
 		}
 	}
 	p.advanceFrontierLocked()
@@ -1055,7 +1140,7 @@ func (p *CommandJournalPool) AppendCommandOnLane(
 		// single fsync without allocating an extra implicit barrier LSN.
 		if syncWrite {
 			for attempt := 0; opts.RequireNoImplicitBarrier || attempt < 2; attempt++ {
-				if opts.RequireNoImplicitBarrier {
+				if opts.RequireNoImplicitBarrier || (laneIdx == 0 && p.siblingAppendsInFlight.Load() == 0) {
 					p.appendRW.Lock()
 				} else if !p.appendRW.TryLock() {
 					break
@@ -1067,9 +1152,9 @@ func (p *CommandJournalPool) AppendCommandOnLane(
 					}
 					p.frontierMu.Lock()
 					maxAppended := p.maxAppendedLSN
-					allSynced := p.durableFrontier == maxAppended && len(p.lsnStates) == 0
+					canEmitDirect := p.canEmitDurableDirectLocked(laneIdx)
 					p.frontierMu.Unlock()
-					if !allSynced {
+					if !canEmitDirect {
 						return 0, false, false, maxAppended, nil
 					}
 					writeEnv.DurabilityClass = CommandDurabilityDurable
@@ -1084,17 +1169,8 @@ func (p *CommandJournalPool) AppendCommandOnLane(
 					if lsn > p.maxAppendedLSN {
 						p.maxAppendedLSN = lsn
 					}
-					if lsn > p.durableFrontier {
-						p.durableFrontier = lsn
-					}
-					if lsn > p.syncedDurableLSN {
-						p.syncedDurableLSN = lsn
-					}
-					if lsn > p.sealedFrontier {
-						p.sealedFrontier = lsn
-					}
-					p.frontierCond.Broadcast()
 					p.frontierMu.Unlock()
+					p.markLaneActiveLSNsSyncedWithClass(laneIdx, lsn, true)
 					p.storeMaxEmittedDurableLSN(lsn)
 					if pErr := p.poisonedError(); pErr != nil {
 						return lsn, fixedFlushDeferred, true, 0, pErr
@@ -1111,23 +1187,29 @@ func (p *CommandJournalPool) AppendCommandOnLane(
 				}
 			}
 		} else if writeEnv.DurabilityClass == CommandDurabilityDurable {
-			// Uncontended captured-durable fast path: when all prior LSNs across
-			// all lanes are already durably synced on disk and no other lane is
-			// concurrently appending, emit this payload directly with
+			// Captured-durable fast path: when all prior LSNs are already
+			// durably synced on disk (or when laneIdx == 0 and every unsynced
+			// LSN resides on active lane 0), emit this payload directly with
 			// CommandDurabilityDurable (unsynced) so the caller's single-lane
 			// CapturedSync.Sync() certifies it in one fdatasync without needing
 			// an extra CommandKindDurablePrefixBarrier round.
-			if p.appendRW.TryLock() {
+			acquired := false
+			if laneIdx == 0 && p.siblingAppendsInFlight.Load() == 0 {
+				p.appendRW.Lock()
+				acquired = true
+			} else {
+				acquired = p.appendRW.TryLock()
+			}
+			if acquired {
 				lsn, fixedFlushDeferred, handled, err := func() (uint64, bool, bool, error) {
 					defer p.appendRW.Unlock()
 					if err := p.poisonedError(); err != nil {
 						return 0, false, true, err
 					}
 					p.frontierMu.Lock()
-					maxAppended := p.maxAppendedLSN
-					allSynced := p.durableFrontier == maxAppended && len(p.lsnStates) == 0
+					canEmitDirect := p.canEmitDurableDirectLocked(laneIdx)
 					p.frontierMu.Unlock()
-					if !allSynced {
+					if !canEmitDirect {
 						return 0, false, false, nil
 					}
 					if writeEnv.Kind == CommandKindRawKVBatch && writeEnv.Payload == nil {
@@ -1208,6 +1290,10 @@ func (p *CommandJournalPool) AppendCommandOnLane(
 	j := p.lanes[laneIdx]
 	lsn, fixedFlushDeferred, frontier, err := func() (uint64, bool, uint64, error) {
 		if multiLane {
+			if laneIdx != 0 {
+				p.siblingAppendsInFlight.Add(1)
+				defer p.siblingAppendsInFlight.Add(-1)
+			}
 			p.appendRW.RLock()
 			defer p.appendRW.RUnlock()
 			if err := p.poisonedError(); err != nil {
@@ -1337,7 +1423,7 @@ func (p *CommandJournalPool) appendExplicitDurableBarrier(
 					p.sealedFrontier = lsn
 				}
 			} else {
-				p.lsnStates[lsn] = poolLSNEntry{lane: 0, state: poolLSNStateRelaxed, durable: true}
+				p.setLSNStateLocked(lsn, poolLSNEntry{lane: 0, state: poolLSNStateRelaxed, durable: true})
 			}
 			p.frontierCond.Broadcast()
 			p.frontierMu.Unlock()
@@ -1670,7 +1756,7 @@ func (p *CommandJournalPool) ensureContiguousDurableFrontier(targetLSN uint64) e
 			for lsn, entry := range p.lsnStates {
 				if entry.segmentPath == "" && entry.lane >= 0 && entry.lane < len(dirtyLaneMax) && dirtyLaneMax[entry.lane] > 0 && lsn <= dirtyLaneMax[entry.lane] {
 					entry.state = poolLSNStateSynced
-					p.lsnStates[lsn] = entry
+					p.setLSNStateLocked(lsn, entry)
 					if entry.durable && lsn > p.syncedDurableLSN {
 						p.syncedDurableLSN = lsn
 					}
@@ -1805,7 +1891,7 @@ func (p *CommandJournalPool) FlushObserved(syncWrite bool) error {
 	for lsn, entry := range p.lsnStates {
 		if entry.segmentPath == "" && entry.lane >= 0 && entry.lane < len(snapByLane) && snapByLane[entry.lane] > 0 && lsn <= snapByLane[entry.lane] {
 			entry.state = poolLSNStateSynced
-			p.lsnStates[lsn] = entry
+			p.setLSNStateLocked(lsn, entry)
 			if entry.durable && lsn > p.syncedDurableLSN {
 				p.syncedDurableLSN = lsn
 			}
@@ -2027,7 +2113,7 @@ func (p *CommandJournalPool) MarkCapturedPrefixSynced(captures []*CapturedSync, 
 		for lsn, entry := range p.lsnStates {
 			if entry.segmentPath == "" && entry.lane == laneIdx && lsn <= cs.LSN {
 				entry.state = poolLSNStateSynced
-				p.lsnStates[lsn] = entry
+				p.setLSNStateLocked(lsn, entry)
 				if entry.durable && lsn > p.syncedDurableLSN {
 					p.syncedDurableLSN = lsn
 				}
@@ -2258,7 +2344,7 @@ func (p *CommandJournalPool) AppendRawKVPointCommandV2ObservedAndFlush(
 		// single fsync without allocating an extra implicit barrier LSN.
 		if syncWrite {
 			for attempt := 0; requireNoImplicitBarrier || attempt < 2; attempt++ {
-				if requireNoImplicitBarrier {
+				if requireNoImplicitBarrier || (laneIdx == 0 && p.siblingAppendsInFlight.Load() == 0) {
 					p.appendRW.Lock()
 				} else if !p.appendRW.TryLock() {
 					break
@@ -2270,9 +2356,9 @@ func (p *CommandJournalPool) AppendRawKVPointCommandV2ObservedAndFlush(
 					}
 					p.frontierMu.Lock()
 					maxAppended := p.maxAppendedLSN
-					allSynced := p.durableFrontier == maxAppended && len(p.lsnStates) == 0
+					canEmitDirect := p.canEmitDurableDirectLocked(laneIdx)
 					p.frontierMu.Unlock()
-					if !allSynced {
+					if !canEmitDirect {
 						return 0, false, false, maxAppended, nil
 					}
 					lsn, flushAttempted, err := p.lanes[laneIdx].AppendRawKVPointCommandV2ObservedAndFlush(
@@ -2289,17 +2375,8 @@ func (p *CommandJournalPool) AppendRawKVPointCommandV2ObservedAndFlush(
 					if lsn > p.maxAppendedLSN {
 						p.maxAppendedLSN = lsn
 					}
-					if lsn > p.durableFrontier {
-						p.durableFrontier = lsn
-					}
-					if lsn > p.syncedDurableLSN {
-						p.syncedDurableLSN = lsn
-					}
-					if lsn > p.sealedFrontier {
-						p.sealedFrontier = lsn
-					}
-					p.frontierCond.Broadcast()
 					p.frontierMu.Unlock()
+					p.markLaneActiveLSNsSyncedWithClass(laneIdx, lsn, true)
 					p.storeMaxEmittedDurableLSN(lsn)
 					if pErr := p.poisonedError(); pErr != nil {
 						return lsn, true, true, 0, pErr
@@ -2316,21 +2393,28 @@ func (p *CommandJournalPool) AppendRawKVPointCommandV2ObservedAndFlush(
 				}
 			}
 		} else if class == CommandDurabilityDurable {
-			// Uncontended captured-durable fast path for point commands: when
-			// all prior LSNs are already durably on disk and no sibling lane is
-			// appending, emit CommandDurabilityDurable directly so the caller's
-			// CapturedSync.Sync() certifies it in a single fdatasync.
-			if p.appendRW.TryLock() {
+			// Captured-durable fast path for point commands: when all prior LSNs
+			// are already durably on disk (or when laneIdx == 0 and every
+			// unsynced LSN resides on active lane 0), emit CommandDurabilityDurable
+			// directly so the caller's CapturedSync.Sync() certifies it in a
+			// single fdatasync.
+			acquired := false
+			if laneIdx == 0 && p.siblingAppendsInFlight.Load() == 0 {
+				p.appendRW.Lock()
+				acquired = true
+			} else {
+				acquired = p.appendRW.TryLock()
+			}
+			if acquired {
 				lsn, flushAttempted, handled, err := func() (uint64, bool, bool, error) {
 					defer p.appendRW.Unlock()
 					if err := p.poisonedError(); err != nil {
 						return 0, false, true, err
 					}
 					p.frontierMu.Lock()
-					maxAppended := p.maxAppendedLSN
-					allSynced := p.durableFrontier == maxAppended && len(p.lsnStates) == 0
+					canEmitDirect := p.canEmitDurableDirectLocked(laneIdx)
 					p.frontierMu.Unlock()
-					if !allSynced {
+					if !canEmitDirect {
 						return 0, false, false, nil
 					}
 					lsn, flushAttempted, err := p.lanes[laneIdx].AppendRawKVPointCommandV2ObservedAndFlush(
@@ -2378,6 +2462,10 @@ func (p *CommandJournalPool) AppendRawKVPointCommandV2ObservedAndFlush(
 	laneFlush := flush || syncWrite
 	lsn, flushAttempted, frontier, err := func() (uint64, bool, uint64, error) {
 		if multiLane {
+			if laneIdx != 0 {
+				p.siblingAppendsInFlight.Add(1)
+				defer p.siblingAppendsInFlight.Add(-1)
+			}
 			p.appendRW.RLock()
 			defer p.appendRW.RUnlock()
 			if err := p.poisonedError(); err != nil {
