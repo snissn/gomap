@@ -336,12 +336,39 @@ func (s *Server) selectMongoFilterWriteKeysIndexed(col *collections.Collection, 
 	}
 
 	var (
-		keys      [][]byte
-		seen      map[string]struct{}
-		keySlab   []byte
-		examined  int
-		truncated bool
+		keys           [][]byte
+		seen           map[string]struct{}
+		seenBytes      int
+		dedupeExceeded bool
+		keySlab        []byte
+		docScratch     []byte
+		examined       int
+		truncated      bool
+		savedBudget    mongoWriteBudget
+		view           *collections.CollectionReadView
+		decoder        findDocumentDecoder
 	)
+	if budget != nil {
+		savedBudget = *budget
+	}
+	dedupeByteCap := mongoWriteCommandMaxRetainedKeyBytes
+	if budget != nil && budget.retainedKeyBytesRemaining < dedupeByteCap {
+		dedupeByteCap = budget.retainedKeyBytesRemaining
+	}
+	if needVerify {
+		var err error
+		view, err = col.OpenCollectionReadView()
+		if err != nil {
+			return nil, true, false, err
+		}
+		defer func() { _ = view.Close() }()
+		decoder, err = newFindDocumentDecoder(col, meta.Options.DocumentFormat)
+		if err != nil {
+			return nil, true, false, err
+		}
+		defer func() { _ = decoder.Close() }()
+	}
+
 	clonePackedID := func(id []byte) []byte {
 		n := len(id)
 		if n == 0 {
@@ -375,27 +402,73 @@ func (s *Server) selectMongoFilterWriteKeysIndexed(col *collections.Collection, 
 			truncated = true
 			return false, nil
 		}
+		if needVerify && examined&63 == 0 {
+			if err := budget.checkDeadline(); err != nil {
+				return false, err
+			}
+		}
 		if err := budget.charge(); err != nil {
 			return false, err
 		}
 		examined++
-		cloned := clonePackedID(id)
 		if needDedupe {
-			seen[string(cloned)] = struct{}{}
+			if needVerify {
+				if len(id) > dedupeByteCap-seenBytes {
+					dedupeExceeded = true
+					return false, nil
+				}
+				seenBytes += len(id)
+			}
+			seen[string(id)] = struct{}{}
 		}
-		if !needVerify {
-			if err := budget.reserveTargetKey(len(cloned)); err != nil {
-				return false, err
+		if needVerify {
+			docBytes, _, found, getErr := view.GetIntoWithFormat(id, docScratch[:0])
+			if cap(docBytes) > 0 {
+				docScratch = docBytes
+			}
+			if getErr != nil {
+				return false, getErr
+			}
+			if !found || len(docBytes) == 0 {
+				return true, nil
+			}
+			doc, decErr := decoder.decode(docBytes)
+			if decErr != nil {
+				return false, decErr
+			}
+			match, matchErr := documentMatchesPlan(doc, plan)
+			if matchErr != nil {
+				return false, matchErr
+			}
+			if !match {
+				return true, nil
+			}
+			docID := bson.Raw(doc).Lookup("_id")
+			if docID.IsZero() {
+				return false, errors.New("Mongo gateway selected document has no _id")
 			}
 		}
-		keys = append(keys, cloned)
+		if err := budget.reserveTargetKey(len(id)); err != nil {
+			return false, err
+		}
+		keys = append(keys, clonePackedID(id))
 		return true, nil
+	}
+
+	scanRange := func(opts collections.IndexRangeOptions) (bool, error) {
+		if view != nil {
+			return view.VisitIndexRangeIDs(idx.Name, opts, visitID)
+		}
+		return col.ScanIndexRange(idx.Name, opts, visitID)
 	}
 
 	if hasEq {
 		for _, value := range eqPred.values {
 			scalar, ok := indexScalarForBSONValue(value, idx.ValueType)
 			if !ok {
+				if budget != nil {
+					*budget = savedBudget
+				}
 				return nil, false, false, nil
 			}
 			opts := collections.IndexRangeOptions{
@@ -405,9 +478,18 @@ func (s *Server) selectMongoFilterWriteKeysIndexed(col *collections.Collection, 
 			if !needDedupe && len(eqPred.values) == 1 && limit > 0 {
 				opts.Limit = limit
 			}
-			scanTrunc, err := col.ScanIndexRange(idx.Name, opts, visitID)
+			scanTrunc, err := scanRange(opts)
+			if dedupeExceeded {
+				if budget != nil {
+					*budget = savedBudget
+				}
+				return nil, false, false, nil
+			}
 			if err != nil {
-				if errors.Is(err, collections.ErrIndexNotFound) {
+				if errors.Is(err, collections.ErrIndexNotFound) || (view != nil && isMissingIndexLookupError(view, idx.Name, err)) {
+					if budget != nil {
+						*budget = savedBudget
+					}
 					return nil, false, false, nil
 				}
 				return nil, true, false, err
@@ -421,9 +503,18 @@ func (s *Server) selectMongoFilterWriteKeysIndexed(col *collections.Collection, 
 		if !needDedupe && limit > 0 {
 			opts.Limit = limit
 		}
-		scanTrunc, err := col.ScanIndexRange(idx.Name, opts, visitID)
+		scanTrunc, err := scanRange(opts)
+		if dedupeExceeded {
+			if budget != nil {
+				*budget = savedBudget
+			}
+			return nil, false, false, nil
+		}
 		if err != nil {
-			if errors.Is(err, collections.ErrIndexNotFound) {
+			if errors.Is(err, collections.ErrIndexNotFound) || (view != nil && isMissingIndexLookupError(view, idx.Name, err)) {
+				if budget != nil {
+					*budget = savedBudget
+				}
 				return nil, false, false, nil
 			}
 			return nil, true, false, err
@@ -433,63 +524,7 @@ func (s *Server) selectMongoFilterWriteKeysIndexed(col *collections.Collection, 
 		}
 	}
 
-	if !needVerify || len(keys) == 0 {
-		return keys, true, false, nil
-	}
-
-	// Verify residual predicates against candidate documents one at a time via
-	// a single read view, reusing one scratch buffer so memory stays O(1) even
-	// when many large documents match the index probe.
-	view, err := col.OpenCollectionReadView()
-	if err != nil {
-		return nil, true, false, err
-	}
-	defer func() { _ = view.Close() }()
-	decoder, err := newFindDocumentDecoder(col, meta.Options.DocumentFormat)
-	if err != nil {
-		return nil, true, false, err
-	}
-	defer func() { _ = decoder.Close() }()
-
-	matchedKeys := keys[:0]
-	var docScratch []byte
-	for i, key := range keys {
-		if i&63 == 0 {
-			if err := budget.checkDeadline(); err != nil {
-				return nil, true, false, err
-			}
-		}
-		docBytes, _, found, getErr := view.GetIntoWithFormat(key, docScratch[:0])
-		if cap(docBytes) > 0 {
-			docScratch = docBytes
-		}
-		if getErr != nil {
-			return nil, true, false, getErr
-		}
-		if !found || len(docBytes) == 0 {
-			continue
-		}
-		doc, decErr := decoder.decode(docBytes)
-		if decErr != nil {
-			return nil, true, false, decErr
-		}
-		match, matchErr := documentMatchesPlan(doc, plan)
-		if matchErr != nil {
-			return nil, true, false, matchErr
-		}
-		if !match {
-			continue
-		}
-		id := bson.Raw(doc).Lookup("_id")
-		if id.IsZero() {
-			return nil, true, false, errors.New("Mongo gateway selected document has no _id")
-		}
-		if err := budget.reserveTargetKey(len(key)); err != nil {
-			return nil, true, false, err
-		}
-		matchedKeys = append(matchedKeys, key)
-	}
-	return matchedKeys, true, false, nil
+	return keys, true, false, nil
 }
 
 func (s *Server) selectMongoFilterWriteKeysBorrowedScan(col *collections.Collection, format collections.DocumentFormat, plan findPlan, budget *mongoWriteBudget, limit int) ([][]byte, bool, error) {
@@ -963,7 +998,7 @@ func (s *Server) selectFindAndModifyCandidateKey(col *collections.Collection, pl
 	// executeFind(limit: 1) so selective indexes are preserved for both sorted
 	// and unsorted findAndModify commands (including when the matching document
 	// lies beyond MaxFindScanDocuments in collection order).
-	useIndexedExecuteFind := len(plan.orBranches) == 0 && len(plan.norBranches) == 0 && findPlanHasDirectCandidate(meta, plan.predicates)
+	useIndexedExecuteFind := findPlanHasDirectCandidate(meta, plan.predicates)
 	if !useIndexedExecuteFind && len(plan.orBranches) > 0 {
 		if _, ok, err := planOrUnion(meta, plan); err == nil && ok {
 			useIndexedExecuteFind = true

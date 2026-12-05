@@ -797,3 +797,141 @@ func TestFilterWriteTemplateV1DecoderRefreshAndBudget(t *testing.T) {
 	close(stop)
 	wg.Wait()
 }
+
+func TestFilterWriteFindAndModifySortedWithNorUsesIndexBeyondScanCap(t *testing.T) {
+	server := newMongoCompatibilityMatrixServer(t)
+	assertOK(t, serveCommand(t, server, 1, bson.D{
+		{Key: "createIndexes", Value: "nor_sort"},
+		{Key: "indexes", Value: bson.A{
+			bson.D{{Key: "key", Value: bson.D{{Key: "x", Value: int32(1)}}}, {Key: "name", Value: "x_1"}},
+		}},
+		{Key: "$db", Value: "app"},
+	}))
+	assertOK(t, serveCommand(t, server, 2, bson.D{
+		{Key: "insert", Value: "nor_sort"},
+		{Key: "documents", Value: bson.A{
+			bson.D{{Key: "_id", Value: int32(1)}, {Key: "x", Value: int32(1)}, {Key: "priority", Value: int32(5)}, {Key: "gone", Value: false}},
+			bson.D{{Key: "_id", Value: int32(2)}, {Key: "x", Value: int32(2)}, {Key: "priority", Value: int32(10)}, {Key: "gone", Value: false}},
+		}},
+		{Key: "$db", Value: "app"},
+	}))
+
+	// MaxFindScanDocuments=1 rejects a collection scan before reaching _id=2,
+	// but the index on x=2 has only 1 candidate even with a $nor clause + sort.
+	server.MaxFindScanDocuments = 1
+
+	// 1. Sorted update with $nor.
+	upd := serveCommand(t, server, 3, bson.D{
+		{Key: "findAndModify", Value: "nor_sort"},
+		{Key: "query", Value: bson.D{
+			{Key: "x", Value: int32(2)},
+			{Key: "$nor", Value: bson.A{bson.D{{Key: "gone", Value: true}}}},
+		}},
+		{Key: "sort", Value: bson.D{{Key: "priority", Value: int32(1)}}},
+		{Key: "update", Value: bson.D{{Key: "$set", Value: bson.D{{Key: "touched", Value: true}}}}},
+		{Key: "new", Value: true},
+		{Key: "$db", Value: "app"},
+	})
+	assertOK(t, upd)
+	updVal, ok := upd.Lookup("value").DocumentOK()
+	if !ok {
+		t.Fatalf("expected updated document, got %s", upd)
+	}
+	if id, _ := updVal.Lookup("_id").Int32OK(); id != 2 {
+		t.Fatalf("expected updated _id=2, got %d", id)
+	}
+
+	// 2. Sorted remove with $nor.
+	rem := serveCommand(t, server, 4, bson.D{
+		{Key: "findAndModify", Value: "nor_sort"},
+		{Key: "query", Value: bson.D{
+			{Key: "x", Value: int32(2)},
+			{Key: "$nor", Value: bson.A{bson.D{{Key: "gone", Value: true}}}},
+		}},
+		{Key: "sort", Value: bson.D{{Key: "priority", Value: int32(1)}}},
+		{Key: "remove", Value: true},
+		{Key: "$db", Value: "app"},
+	})
+	assertOK(t, rem)
+	remVal, ok := rem.Lookup("value").DocumentOK()
+	if !ok {
+		t.Fatalf("expected removed document, got %s", rem)
+	}
+	if id, _ := remVal.Lookup("_id").Int32OK(); id != 2 {
+		t.Fatalf("expected removed _id=2, got %d", id)
+	}
+}
+
+func TestFilterWriteUpdateManyIndexedResidualDoesNotRetainUnmatchedCandidateKeys(t *testing.T) {
+	server := newMongoCompatibilityMatrixServer(t)
+	assertOK(t, serveCommand(t, server, 1, bson.D{
+		{Key: "createIndexes", Value: "big_ids"},
+		{Key: "indexes", Value: bson.A{
+			bson.D{{Key: "key", Value: bson.D{{Key: "bucket", Value: int32(1)}}}, {Key: "name", Value: "bucket_1"}},
+		}},
+		{Key: "$db", Value: "app"},
+	}))
+
+	// 12 docs with 256-byte _id keys (~3 KiB total), only 1 matches residual keep=true.
+	idPrefix := strings.Repeat("k", 240)
+	docs := make(bson.A, 12)
+	for i := 0; i < 12; i++ {
+		docs[i] = bson.D{
+			{Key: "_id", Value: fmt.Sprintf("%s-%02d", idPrefix, i)},
+			{Key: "bucket", Value: "hot"},
+			{Key: "keep", Value: i == 11},
+		}
+	}
+	assertOK(t, serveCommand(t, server, 2, bson.D{
+		{Key: "insert", Value: "big_ids"},
+		{Key: "documents", Value: docs},
+		{Key: "$db", Value: "app"},
+	}))
+
+	col, err := server.openCollectionCached("app.big_ids")
+	if err != nil {
+		t.Fatalf("openCollectionCached: %v", err)
+	}
+	meta := col.MetaView()
+
+	// Tight retainedKeyBytesRemaining allows only 1 matched ~250-byte key, NOT all 12 candidates.
+	preds, orB, norB, err := parseFindFilter(mustDocument(t, bson.D{{Key: "bucket", Value: "hot"}, {Key: "keep", Value: true}}))
+	if err != nil {
+		t.Fatalf("parseFindFilter: %v", err)
+	}
+	plan := finalizeFindPlan(findPlan{predicates: preds, orBranches: orB, norBranches: norB})
+	budget := newMongoWriteBudget(100)
+	budget.retainedKeyBytesRemaining = 400
+	keys, usedIdx, truncated, err := server.selectMongoFilterWriteKeysIndexed(col, meta, plan, budget, 100)
+	if err != nil || !usedIdx || truncated {
+		t.Fatalf("selectMongoFilterWriteKeysIndexed used=%v trunc=%v err=%v", usedIdx, truncated, err)
+	}
+	if len(keys) != 1 {
+		t.Fatalf("expected 1 matched key, got %d", len(keys))
+	}
+
+	// Multikey / $in dedupe-cap fallback: when seenBytes exceeds dedupeByteCap,
+	// selectMongoFilterWriteKeysIndexed restores budget and declines indexed selection.
+	inPreds, inOr, inNor, err := parseFindFilter(mustDocument(t, bson.D{
+		{Key: "bucket", Value: bson.D{{Key: "$in", Value: bson.A{"hot", "warm"}}}},
+		{Key: "keep", Value: true},
+	}))
+	if err != nil {
+		t.Fatalf("parseFindFilter($in): %v", err)
+	}
+	inPlan := finalizeFindPlan(findPlan{predicates: inPreds, orBranches: inOr, norBranches: inNor})
+	dedupeBudget := newMongoWriteBudget(100)
+	dedupeBudget.retainedKeyBytesRemaining = 400
+	origExamined := dedupeBudget.examinedRemaining
+	origTargets := dedupeBudget.targetsRemaining
+	origBytes := dedupeBudget.retainedKeyBytesRemaining
+	_, usedIdx, truncated, err = server.selectMongoFilterWriteKeysIndexed(col, meta, inPlan, dedupeBudget, 100)
+	if err != nil || truncated || usedIdx {
+		t.Fatalf("expected clean fallback on dedupe cap: used=%v trunc=%v err=%v", usedIdx, truncated, err)
+	}
+	if dedupeBudget.examinedRemaining != origExamined || dedupeBudget.targetsRemaining != origTargets || dedupeBudget.retainedKeyBytesRemaining != origBytes {
+		t.Fatalf("budget not restored on dedupe cap fallback: got (%d,%d,%d) want (%d,%d,%d)",
+			dedupeBudget.examinedRemaining, dedupeBudget.targetsRemaining, dedupeBudget.retainedKeyBytesRemaining,
+			origExamined, origTargets, origBytes)
+	}
+}
