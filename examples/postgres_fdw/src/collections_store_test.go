@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"math"
 	"net"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1970,5 +1971,124 @@ func TestCollectionVectorQuantOptionsAndQueryModeResolution(t *testing.T) {
 	}
 	if _, _, _, err := resolveVectorQueryModeOptions(spec, "quantized_rerank", "missing", 0, 10); err == nil {
 		t.Fatal("expected error for undeclared vector_quant_index")
+	}
+}
+
+func TestCollectionAutocommitROAndPartialColumnUpdate(t *testing.T) {
+	owner, cleanup := openTestOwner(t, t.TempDir())
+	defer cleanup()
+
+	s1, close1 := startOwnerClient(t, owner)
+	defer close1()
+	s2, close2 := startOwnerClient(t, owner)
+	defer close2()
+
+	cols := []testColSpec{
+		{name: "id", typ: colTypeInt8, notNull: true},
+		{name: "bucket", typ: colTypeInt8, notNull: true},
+		{name: "payload", typ: colTypeText, notNull: true},
+	}
+	openReq := buildOpenReq(testOpenReq{
+		flags:      collFlagWrite,
+		store:      "w3_row_test",
+		engine:     wireEngineRow,
+		pkIdx:      0,
+		indexesOpt: "bucket",
+		cols:       cols,
+	})
+	h1 := le.Uint32(s1.mustCall(openReq)[:4])
+	h2 := le.Uint32(s2.mustCall(openReq)[:4])
+
+	// Seed 20 rows via s1.
+	ins := []byte{collOpPrefix, collSubMutBatch}
+	ins = le.AppendUint32(ins, h1)
+	ins = append(ins, 0)
+	ins = le.AppendUint32(ins, 20)
+	for i := int64(1); i <= 20; i++ {
+		ins = append(ins, collMutInsert)
+		ins = encodeTestRow(ins, cols, []testCell{{i64: i}, {i64: i % 5}, {str: "init-" + strconv.FormatInt(i, 10)}})
+	}
+	s1.mustCall(ins)
+	s1.mustCall([]byte{collOpPrefix, collSubTxnEnd, 1})
+
+	getRow := func(c *testClient, h uint32, id int64, flags byte) (bool, int64, string) {
+		req := []byte{collOpPrefix, collSubGet}
+		req = le.AppendUint32(req, h)
+		req = append(req, flags)
+		req = le.AppendUint64(req, uint64(id))
+		req = le.AppendUint64(req, 0)
+		resp := c.mustCall(req)
+		if resp[0] == 0 {
+			return false, 0, ""
+		}
+		got, _ := decodeTestRow(t, resp[1:], []byte{colTypeInt8, colTypeInt8, colTypeText})
+		return true, got[1].i64, got[2].str
+	}
+
+	// 1. Autocommit RO point read must return the row AND NOT record a read version.
+	ok, bkt, pay := getRow(s1, h1, 1, collFlagAutocommitRO)
+	if !ok || bkt != 1 || pay != "init-1" {
+		t.Fatalf("autocommitRO get(1) = (%v,%d,%q), want (true,1,init-1)", ok, bkt, pay)
+	}
+	// Concurrent partial-column update on row 2 via s2 (changedMask = 1<<2, payload only).
+	upd2 := []byte{collOpPrefix, collSubMutBatch}
+	upd2 = le.AppendUint32(upd2, h2)
+	upd2 = append(upd2, 0)
+	upd2 = le.AppendUint32(upd2, 1)
+	upd2 = append(upd2, collMutUpdate)
+	upd2 = le.AppendUint64(upd2, 2)
+	upd2 = le.AppendUint64(upd2, uint64(1)<<2) // payload only; bucket untouched
+	upd2 = encodeTestRow(upd2, cols, []testCell{{i64: 2}, {i64: 2}, {str: "updated-by-s2"}})
+	s2.mustCall(upd2)
+	s2.mustCall([]byte{collOpPrefix, collSubTxnEnd, 1})
+
+	// Because s1 used collFlagAutocommitRO, s1 has no stale readVersion and can commit a batch update cleanly.
+	updBatch := []byte{collOpPrefix, collSubMutBatch}
+	updBatch = le.AppendUint32(updBatch, h1)
+	updBatch = append(updBatch, 0)
+	updBatch = le.AppendUint32(updBatch, 5)
+	for i := int64(3); i <= 7; i++ {
+		updBatch = append(updBatch, collMutUpdate)
+		updBatch = le.AppendUint64(updBatch, uint64(i))
+		updBatch = le.AppendUint64(updBatch, uint64(1)<<2) // payload only
+		updBatch = encodeTestRow(updBatch, cols, []testCell{{i64: i}, {i64: i % 5}, {str: "batch-" + strconv.FormatInt(i, 10)}})
+	}
+	s1.mustCall(updBatch)
+	s1.mustCall([]byte{collOpPrefix, collSubTxnEnd, 1})
+
+	for i := int64(3); i <= 7; i++ {
+		ok, b, p := getRow(s1, h1, i, collFlagAutocommitRO)
+		if !ok || b != i%5 || p != "batch-"+strconv.FormatInt(i, 10) {
+			t.Fatalf("after batch update row %d = (%v,%d,%q)", i, ok, b, p)
+		}
+	}
+
+	// 2. Non-RO read (flags=0) MUST still record readVersion and trigger ERR_CONFLICT on concurrent write.
+	ok, _, _ = getRow(s1, h1, 1, 0)
+	if !ok {
+		t.Fatalf("expected row 1")
+	}
+	upd1 := []byte{collOpPrefix, collSubMutBatch}
+	upd1 = le.AppendUint32(upd1, h2)
+	upd1 = append(upd1, 0)
+	upd1 = le.AppendUint32(upd1, 1)
+	upd1 = append(upd1, collMutUpdate)
+	upd1 = le.AppendUint64(upd1, 1)
+	upd1 = le.AppendUint64(upd1, uint64(1)<<2)
+	upd1 = encodeTestRow(upd1, cols, []testCell{{i64: 1}, {i64: 1}, {str: "conflict-s2"}})
+	s2.mustCall(upd1)
+	s2.mustCall([]byte{collOpPrefix, collSubTxnEnd, 1})
+
+	upd1s1 := []byte{collOpPrefix, collSubMutBatch}
+	upd1s1 = le.AppendUint32(upd1s1, h1)
+	upd1s1 = append(upd1s1, 0)
+	upd1s1 = le.AppendUint32(upd1s1, 1)
+	upd1s1 = append(upd1s1, collMutUpdate)
+	upd1s1 = le.AppendUint64(upd1s1, 1)
+	upd1s1 = le.AppendUint64(upd1s1, uint64(1)<<2)
+	upd1s1 = encodeTestRow(upd1s1, cols, []testCell{{i64: 1}, {i64: 1}, {str: "conflict-s1"}})
+	s1.mustCall(upd1s1)
+	if _, err := s1.call([]byte{collOpPrefix, collSubTxnEnd, 1}); err == nil || !strings.Contains(err.Error(), "ERR_CONFLICT") {
+		t.Fatalf("expected ERR_CONFLICT for non-RO read + concurrent write, got %v", err)
 	}
 }

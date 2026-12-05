@@ -58,6 +58,7 @@ const (
 	collFlagOneShot         byte = 0x04
 	collFlagDeleteReturning byte = 0x08
 	collFlagNoCreate        byte = 0x10
+	collFlagAutocommitRO    byte = 0x20
 
 	collQueryFlagExplicitTxn byte = 0x01
 	collQueryFlagOneShot     byte = 0x02
@@ -1372,6 +1373,8 @@ type collSession struct {
 	nextCursor uint64
 
 	rowValScratch []collections.RowValue
+	cellScratch   []collCell
+	typeScratch   []byte
 }
 
 func newCollSession(owner *fdwOwner) *collSession {
@@ -2547,8 +2550,11 @@ func (cs *collSession) handleGet(p []byte, out []byte) ([]byte, error) {
 			}
 		}
 	} else {
-		if err := cs.recordReadVersionLocked(entry.spec.Store, entry.version.Load()); err != nil {
-			return nil, err
+		autocommitRO := (flags&collFlagAutocommitRO) != 0 && len(cs.staged) == 0 && len(cs.readVersions) == 0
+		if !autocommitRO {
+			if err := cs.recordReadVersionLocked(entry.spec.Store, entry.version.Load()); err != nil {
+				return nil, err
+			}
 		}
 		if entry.useRowAPI {
 			vals, ok, gerr := entry.col.GetRow(pkBytes, cs.rowValScratch[:0])
@@ -2558,7 +2564,11 @@ func (cs *collSession) handleGet(p []byte, out []byte) ([]byte, error) {
 			cs.rowValScratch = vals[:0]
 			found = ok
 			if found {
-				cells = make([]collCell, len(entry.spec.Columns))
+				ncols := len(entry.spec.Columns)
+				if cap(cs.cellScratch) < ncols {
+					cs.cellScratch = make([]collCell, ncols)
+				}
+				cells = cs.cellScratch[:ncols]
 				for i, c := range entry.spec.Columns {
 					cells[i] = rowValueToCell(c, vals[i])
 				}
@@ -2584,7 +2594,11 @@ func (cs *collSession) handleGet(p []byte, out []byte) ([]byte, error) {
 	out = append(out, 1)
 
 	if projMask == 0 {
-		types := make([]byte, len(entry.spec.Columns))
+		ncols := len(entry.spec.Columns)
+		if cap(cs.typeScratch) < ncols {
+			cs.typeScratch = make([]byte, ncols)
+		}
+		types := cs.typeScratch[:ncols]
 		for i, c := range entry.spec.Columns {
 			types[i] = c.Type
 		}
@@ -3008,6 +3022,103 @@ func (cs *collSession) applyOpsToCollection(entry *collEntry, ops []stagedMutOp,
 		}
 		entry.version.Add(1)
 		return nil
+	}
+
+	// Fast path for pure unique-PK TemplateV1 UPDATE batches:
+	// Pre-validate all cells/patches and capture raw stored bytes via one
+	// CollectionReadView.FetchDocumentsByID call (1 snapshot instead of N GetRow
+	// calls, zero cell decoding on the happy path; decode/restore only on error).
+	if entry.isTemplateV1 {
+		allUniqueUpdates := true
+		seenPK := make(map[string]struct{}, len(ops))
+		for _, op := range ops {
+			if op.op != collMutUpdate || !bytes.Equal(op.oldPK, op.newPK) {
+				allUniqueUpdates = false
+				break
+			}
+			k := string(op.oldPK)
+			if _, dup := seenPK[k]; dup {
+				allUniqueUpdates = false
+				break
+			}
+			seenPK[k] = struct{}{}
+		}
+		if allUniqueUpdates {
+			pks := make([][]byte, len(ops))
+			items := make([]collections.TemplateV1PatchBatchItem, 0, len(ops))
+			for k, op := range ops {
+				if err := validateOpCells(entry, op.cells); err != nil {
+					return err
+				}
+				patches, err := buildTemplateV1Patches(entry, op.cells, op.changedMask)
+				if err != nil {
+					return err
+				}
+				pks[k] = op.oldPK
+				if len(patches) > 0 {
+					items = append(items, collections.TemplateV1PatchBatchItem{
+						DocumentID: op.oldPK,
+						Patches:    patches,
+					})
+				}
+			}
+			view, verr := entry.col.OpenCollectionReadView()
+			if verr != nil {
+				return verr
+			}
+			resp, ferr := view.FetchDocumentsByID(pks, collections.DocumentFetchOptions{})
+			_ = view.Close()
+			if ferr != nil {
+				return ferr
+			}
+			if len(resp.Results) != len(pks) {
+				return errMissingRow
+			}
+			for _, r := range resp.Results {
+				if !r.Found {
+					return errMissingRow
+				}
+			}
+			if len(items) > 0 {
+				restoreCaptured := func(cause error) error {
+					var restoreErrs []error
+					for k, pk := range pks {
+						cells, derr := cs.decodeStoredDocumentForEntry(entry, resp.Results[k].Document)
+						if derr != nil {
+							restoreErrs = append(restoreErrs, fmt.Errorf("pk %x decode: %w", pk, derr))
+							continue
+						}
+						if rerr := restoreSingleRowLocked(entry, pk, &collRowSnap{cells: cells}); rerr != nil {
+							restoreErrs = append(restoreErrs, fmt.Errorf("pk %x: %w", pk, rerr))
+						}
+					}
+					if len(restoreErrs) > 0 {
+						entry.version.Add(1)
+						return fmt.Errorf("%w (rollback restore failed: %w)", cause, errors.Join(restoreErrs...))
+					}
+					return cause
+				}
+				results, _, uerr := entry.col.UpdateTemplateV1PatchBatch(items)
+				if uerr != nil {
+					return restoreCaptured(uerr)
+				}
+				if len(results) != len(items) {
+					return restoreCaptured(errMissingRow)
+				}
+				for _, r := range results {
+					if !r.Matched {
+						return restoreCaptured(errMissingRow)
+					}
+				}
+				if syncDurability != nil {
+					if serr := syncDurability(); serr != nil {
+						return restoreCaptured(serr)
+					}
+				}
+				entry.version.Add(1)
+			}
+			return nil
+		}
 	}
 
 	// General atomic path: pre-validate ALL ops against current live state

@@ -554,8 +554,8 @@ static uint64_t coll_xact_seq = 1;
 bool col_xact_has_writes(void) { return coll_xact_writes; }
 bool col_xact_is_active(void) { return coll_xact_active; }
 
-static uint32_t col_ensure_open(const ColTableMeta *m, bool write,
-                                bool explain_only) {
+static uint32_t col_ensure_open_ex(const ColTableMeta *m, bool write,
+                                   bool explain_only, bool autocommit_ro) {
   if (!explain_only) {
     if (GetCurrentTransactionNestLevel() != 1)
       ereport(ERROR,
@@ -601,7 +601,8 @@ static uint32_t col_ensure_open(const ColTableMeta *m, bool write,
          (coll_cache[i].opened_xact_seq == coll_xact_seq &&
           (!write || coll_cache[i].opened_write)))) {
       if (!explain_only) {
-        coll_xact_active = true;
+        if (!autocommit_ro || write || coll_xact_active || coll_xact_writes)
+          coll_xact_active = true;
         if (write) {
           if (!coll_xact_writes) {
             coll_xact_writes = true;
@@ -689,6 +690,11 @@ static uint32_t col_ensure_open(const ColTableMeta *m, bool write,
     }
   }
   return handle;
+}
+
+static uint32_t col_ensure_open(const ColTableMeta *m, bool write,
+                                bool explain_only) {
+  return col_ensure_open_ex(m, write, explain_only, false);
 }
 
 void col_xact_callback(XactEvent event) {
@@ -2088,6 +2094,7 @@ typedef struct CollScanState {
   bool started;
   bool empty;
   bool point_done;
+  bool autocommit_ro;
   bool is_grouped;
   bool synth_empty_agg;
   bool synth_empty_agg_done;
@@ -2441,7 +2448,17 @@ void col_begin_scan(ForeignScanState *node, int eflags) {
     return;
 
   t_check_estate(node->ss.ps.state);
-  s->handle = col_ensure_open(&s->meta, false, false);
+  {
+    EState *es = node->ss.ps.state;
+    s->autocommit_ro = s->is_point && !IsTransactionBlock() &&
+                       !coll_xact_active && !coll_xact_writes &&
+                       GetCurrentTransactionNestLevel() == 1 &&
+                       es != NULL && es->es_plannedstmt != NULL &&
+                       es->es_plannedstmt->commandType == CMD_SELECT &&
+                       !es->es_plannedstmt->hasModifyingCTE &&
+                       list_length(es->es_plannedstmt->rtable) == 1;
+  }
+  s->handle = col_ensure_open_ex(&s->meta, false, false, s->autocommit_ro);
   s->expr_states = ExecInitExprList(fs->fdw_exprs, &node->ss.ps);
   s->row_ctx = AllocSetContextCreate(node->ss.ps.state->es_query_cxt,
                                      "TreeDB coll row", ALLOCSET_SMALL_SIZES);
@@ -2507,7 +2524,7 @@ TupleTableSlot *col_iterate_scan(ForeignScanState *node) {
     wb_u8(&wb, COLL_OP_PREFIX);
     wb_u8(&wb, COLL_SUB_GET);
     wb_u32(&wb, s->handle);
-    wb_u8(&wb, IsTransactionBlock() ? COLL_FLAG_EXPLICIT_TXN : 0);
+    wb_u8(&wb, s->autocommit_ro ? COLL_FLAG_AUTOCOMMIT_RO : (IsTransactionBlock() ? COLL_FLAG_EXPLICIT_TXN : 0));
     uint8_t pk_t = s->meta.col_types[s->meta.pk_idx];
     if (pk_t == COL_TYPE_INT8 && s->pk_rhs_oid == INT4OID)
       wb_u64(&wb, (uint64_t)(int64_t)DatumGetInt32(d));
@@ -2669,6 +2686,7 @@ typedef struct CollModifyState {
   uint32_t handle;
   AttrNumber pk_junk_attr;
   bool batch_writes;
+  uint64_t updated_mask;
   WireBuf batch_buf;
   uint32_t batch_count;
 } CollModifyState;
@@ -2773,6 +2791,19 @@ void col_begin_modify(ModifyTableState *mtstate, ResultRelInfo *rinfo,
         (rinfo->ri_projectReturning == NULL) &&
         (rinfo->ri_RelationDesc->trigdesc == NULL ||
          rinfo->ri_RelationDesc->trigdesc->numtriggers == 0);
+    if (mtstate->operation == CMD_UPDATE && ms->meta.ncols <= 64 &&
+        (rinfo->ri_RelationDesc->trigdesc == NULL ||
+         rinfo->ri_RelationDesc->trigdesc->numtriggers == 0)) {
+      Bitmapset *ucols = ExecGetUpdatedCols(rinfo, mtstate->ps.state);
+      if (ucols != NULL) {
+        uint64_t umask = 0;
+        for (int i = 0; i < ms->meta.ncols; i++) {
+          if (bms_is_member(ms->meta.attnos[i] - FirstLowInvalidHeapAttributeNumber, ucols))
+            umask |= (1ULL << i);
+        }
+        ms->updated_mask = umask;
+      }
+    }
     if (ms->batch_writes)
       col_init_mod_batch(ms);
   }
@@ -2903,7 +2934,7 @@ TupleTableSlot *col_exec_update(EState *estate, ResultRelInfo *rinfo,
     size_t before = ms->batch_buf.len;
     wb_u8(&ms->batch_buf, COLL_MUT_UPDATE);
     encode_pk_datum(&ms->batch_buf, pk_t, old_pk, isnull);
-    wb_u64(&ms->batch_buf, 0);
+    wb_u64(&ms->batch_buf, ms->updated_mask);
     encode_slot_row(&ms->batch_buf, &ms->meta, slot);
     if (ms->batch_count > 0 &&
         ms->batch_buf.len > COLL_MUT_BATCH_LIMIT_BYTES) {
@@ -2911,7 +2942,7 @@ TupleTableSlot *col_exec_update(EState *estate, ResultRelInfo *rinfo,
       col_flush_mod_batch(ms);
       wb_u8(&ms->batch_buf, COLL_MUT_UPDATE);
       encode_pk_datum(&ms->batch_buf, pk_t, old_pk, isnull);
-      wb_u64(&ms->batch_buf, 0);
+      wb_u64(&ms->batch_buf, ms->updated_mask);
       encode_slot_row(&ms->batch_buf, &ms->meta, slot);
     }
     ms->batch_count++;
@@ -2930,7 +2961,7 @@ TupleTableSlot *col_exec_update(EState *estate, ResultRelInfo *rinfo,
   wb_u32(&wb, 1);
   wb_u8(&wb, COLL_MUT_UPDATE);
   encode_pk_datum(&wb, pk_t, old_pk, isnull);
-  wb_u64(&wb, 0);
+  wb_u64(&wb, ms->updated_mask);
   encode_slot_row(&wb, &ms->meta, slot);
   char *err = ipc_raw_call(wb.data, wb.len, NULL, NULL);
   wb_free(&wb);
