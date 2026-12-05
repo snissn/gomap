@@ -316,6 +316,10 @@ type insertBatchPlan struct {
 	templateResolver           templateV1Resolver
 	stats                      insertBatchPlanStats
 	scratch                    *insertBatchPlanScratch
+	skipChangeStreamEmit       bool
+	changeStreamIDs            [][]byte
+	changeStreamDocs           [][]byte
+	changeStreamProjection     *trustedFloat32Projection
 }
 
 func (plan *insertBatchPlan) releaseScratch() {

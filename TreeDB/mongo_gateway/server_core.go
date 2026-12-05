@@ -224,6 +224,7 @@ type serverCursor struct {
 	projection        compiledProjection
 	pos               int
 	lastUsed          time.Time
+	changeStream      *mongoChangeStreamCursor
 }
 
 func NewServer() *Server {
@@ -332,9 +333,15 @@ func (s *Server) Close() error {
 	s.closeUpdateCoalescers()
 	s.closeInsertCoalescers()
 	s.cursorMu.Lock()
+	cursorsToClose := s.cursors
 	s.cursors = nil
 	s.cursorCount.Store(0)
 	s.cursorMu.Unlock()
+	for _, cursor := range cursorsToClose {
+		if cursor != nil && cursor.changeStream != nil {
+			cursor.changeStream.close()
+		}
+	}
 	return nil
 }
 
@@ -1150,7 +1157,7 @@ func (s *Server) dispatchCommandResponse(ctx context.Context, name string, comma
 	case "findAndModify":
 		return s.findAndModifyResponse(ctx, command)
 	case "getMore":
-		return s.getMoreResponse(command, cursorOwner)
+		return s.getMoreResponse(ctx, command, cursorOwner)
 	case "killCursors":
 		return s.killCursorsResponse(command, cursorOwner)
 	case "update":

@@ -1585,7 +1585,7 @@ func (s *Server) txnUpdateResponse(tx *collections.Transaction, command wire.Doc
 					return commandError(commandCodeBadValue, "BadValue", err.Error())
 				}
 				if changed {
-					if _, err := tx.Replace(colName, item.key, replacement); err != nil {
+					if err := stageTxnMongoMutation(tx, colName, item.key, replacement, len(item.mutation.replace) > 0); err != nil {
 						return txnWriteCommandError(err)
 					}
 					modifiedTotal++
@@ -1654,7 +1654,7 @@ func (s *Server) txnUpdateResponse(tx *collections.Transaction, command wire.Doc
 				return commandError(commandCodeBadValue, "BadValue", err.Error())
 			}
 			if changed {
-				if _, err := tx.Replace(colName, row.id, replacement); err != nil {
+				if err := stageTxnMongoMutation(tx, colName, row.id, replacement, len(itemCopy.mutation.replace) > 0); err != nil {
 					return txnWriteCommandError(err)
 				}
 				modifiedTotal++
@@ -2016,7 +2016,7 @@ func (s *Server) txnFindAndModifyResponse(tx *collections.Transaction, command w
 		return commandError(commandCodeBadValue, "BadValue", "Mongo gateway command response exceeds maxMessageSizeBytes")
 	}
 	if changed {
-		if _, err := tx.Replace(colName, target.id, replacement); err != nil {
+		if err := stageTxnMongoMutation(tx, colName, target.id, replacement, len(item.mutation.replace) > 0); err != nil {
 			return txnWriteCommandError(err)
 		}
 	}
@@ -2081,4 +2081,15 @@ func (s *Server) txnAggregateResponse(tx *collections.Transaction, txnKey mongoT
 		return commandError(commandCodeBadValue, "BadValue", err.Error())
 	}
 	return marshalCursorResponseWithID(ns, cursorID, "firstBatch", firstBatch)
+}
+
+func stageTxnMongoMutation(tx *collections.Transaction, colName string, id, replacement []byte, isReplace bool) error {
+	if isReplace {
+		_, err := tx.Replace(colName, id, replacement)
+		return err
+	}
+	_, _, err := tx.Update(colName, id, func([]byte) ([]byte, bool, error) {
+		return replacement, true, nil
+	})
+	return err
 }

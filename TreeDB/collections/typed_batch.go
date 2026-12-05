@@ -32,7 +32,16 @@ func newTrustedTypedProjection(meta CollectionMeta, ids, retained [][]byte, colu
 	if len(columns) == 0 || len(ids) > int(^uint(0)>>1)/len(columns) {
 		return nil, errors.New("collections: typed batch value count overflow")
 	}
-	p := &trustedFloat32Projection{columns: cfg.Columns, schemaHash: cfg.SchemaHash, typedRows: make(map[string][]columnDeclaredValue, len(ids)), retainedJSON: retained}
+	cfgCopy := *cfg
+	p := &trustedFloat32Projection{
+		columns:      cfg.Columns,
+		schemaHash:   cfg.SchemaHash,
+		typedRows:    make(map[string][]columnDeclaredValue, len(ids)),
+		retainedJSON: retained,
+		reconstructDoc: func(retained []byte, values []columnDeclaredValue) ([]byte, error) {
+			return reconstructColumnJSONDocument(cfgCopy, retained, values)
+		},
+	}
 	if err := validateTypedProjectionMeta(meta, p); err != nil {
 		return nil, err
 	}
@@ -665,4 +674,36 @@ func (p insertBatchPlanner) itemIndexState(id, document []byte, runtimes []index
 		return typedIndexState(values, typed.columns, runtimes, encoder)
 	}
 	return orderedIndexStateForDocumentWithArena(document, runtimes, p.options, encoder)
+}
+
+func (c *Collection) reconstructTrustedTypedProjectionDoc(id, retained []byte, projection *trustedFloat32Projection) []byte {
+	if c == nil || projection == nil || projection.reconstructDoc == nil || len(projection.typedRows) == 0 || len(id) == 0 {
+		return retained
+	}
+	values := projection.typedRows[string(id)]
+	if len(values) == 0 {
+		return retained
+	}
+	if full, err := projection.reconstructDoc(retained, values); err == nil && len(full) > 0 {
+		return full
+	}
+	return retained
+}
+
+func (c *Collection) reconstructTrustedTypedProjectionDocs(resultIDs, inputIDs, retained [][]byte, projection *trustedFloat32Projection) [][]byte {
+	if c == nil || projection == nil || len(projection.typedRows) == 0 || len(retained) == 0 {
+		return retained
+	}
+	ids := resultIDs
+	if len(ids) != len(retained) {
+		ids = inputIDs
+	}
+	if len(ids) != len(retained) {
+		return retained
+	}
+	docs := make([][]byte, len(retained))
+	for i, id := range ids {
+		docs[i] = c.reconstructTrustedTypedProjectionDoc(id, retained[i], projection)
+	}
+	return docs
 }

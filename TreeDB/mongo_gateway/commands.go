@@ -6081,11 +6081,15 @@ func (s *Server) dropIndexesResponse(command wire.Document) (wire.Document, erro
 	})
 }
 
-func (s *Server) getMoreResponse(command wire.Document, cursorOwner int64) (wire.Document, error) {
-	return s.getMoreResponseForTxn(command, cursorOwner, false, mongoTxnKey{})
+func (s *Server) getMoreResponse(ctx context.Context, command wire.Document, cursorOwner int64) (wire.Document, error) {
+	return s.getMoreResponseWithContext(ctx, command, cursorOwner, false, mongoTxnKey{})
 }
 
 func (s *Server) getMoreResponseForTxn(command wire.Document, cursorOwner int64, txnBound bool, txnKey mongoTxnKey) (wire.Document, error) {
+	return s.getMoreResponseWithContext(context.Background(), command, cursorOwner, txnBound, txnKey)
+}
+
+func (s *Server) getMoreResponseWithContext(ctx context.Context, command wire.Document, cursorOwner int64, txnBound bool, txnKey mongoTxnKey) (wire.Document, error) {
 	if doc, rejected, err := rejectUnsupportedReadConcern(command); rejected {
 		return doc, err
 	}
@@ -6105,8 +6109,20 @@ func (s *Server) getMoreResponseForTxn(command wire.Document, cursorOwner int64,
 	if err != nil {
 		return commandError(commandCodeFailedToParse, "FailedToParse", err.Error())
 	}
+	maxTimeMS, maxTimeSet, err := optionalInt64Field(command, "maxTimeMS")
+	if err != nil {
+		return commandError(commandCodeFailedToParse, "FailedToParse", err.Error())
+	}
+	if maxTimeSet && maxTimeMS < 0 {
+		return commandError(commandCodeBadValue, "BadValue", "maxTimeMS must be non-negative")
+	}
 	batchSizeValue, batchSizeSet := normalizeGetMoreBatchSize(batchSize, batchSizeSet)
 	ns := db + "." + collection
+	if !txnBound {
+		if csResp, handled, csErr := s.changeStreamGetMoreResponse(ctx, cursorID, ns, cursorOwner, batchSizeValue, maxTimeMS, maxTimeSet); handled {
+			return csResp, csErr
+		}
+	}
 	nextID, nextBatch, ok, err := s.getMoreWithTxn(cursorID, ns, cursorOwner, batchSizeValue, batchSizeSet, maxInt, txnBound, txnKey)
 	if err != nil {
 		return commandError(commandCodeBadValue, "BadValue", err.Error())
@@ -7181,11 +7197,15 @@ func (s *Server) deleteCursorLocked(cursorID int64) bool {
 	if s.cursors == nil {
 		return false
 	}
-	if _, ok := s.cursors[cursorID]; !ok {
+	cursor, ok := s.cursors[cursorID]
+	if !ok {
 		return false
 	}
 	delete(s.cursors, cursorID)
 	s.cursorCount.Add(-1)
+	if cursor != nil && cursor.changeStream != nil {
+		cursor.changeStream.close()
+	}
 	return true
 }
 

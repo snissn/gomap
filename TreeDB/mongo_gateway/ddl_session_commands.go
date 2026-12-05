@@ -86,6 +86,7 @@ func (s *Server) dropDatabaseResponse(_ context.Context, command wire.Document) 
 		}
 		s.evictCollectionRuntimeState(meta.Name)
 	}
+	s.Collections.EmitDropDatabaseChangeEvent(db)
 	return marshalDocument(bson.D{
 		{Key: "dropped", Value: db},
 		{Key: "ok", Value: 1.0},
@@ -97,7 +98,7 @@ func (s *Server) evictCollectionRuntimeState(name string) {
 	if s.cursorCount.Load() > 0 {
 		s.cursorMu.Lock()
 		for id, cur := range s.cursors {
-			if cur != nil && cur.ns == name {
+			if cur != nil && cur.ns == name && cur.changeStream == nil {
 				s.deleteCursorLocked(id)
 			}
 		}

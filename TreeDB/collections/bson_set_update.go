@@ -86,7 +86,8 @@ func (c *Collection) UpdateBSONSet(documentID []byte, fields []BSONSetField) (bo
 	} else {
 		matched, modified, err = c.updateBSONSetDirect(documentID, spec)
 	}
-	return matched, modified, c.invalidateVectorIndexCoverageOnAcceptedMutation(err)
+	err = c.invalidateVectorIndexCoverageOnAcceptedMutation(err)
+	return matched, modified, err
 }
 
 // CanParallelNativeBSONSet reports whether this collection supports concurrent
@@ -208,7 +209,8 @@ func (c *Collection) UpdateBSONSetBatchIfNoSecondaryUniqueIndexChanges(items []B
 	if err == nil && batched {
 		err = commitAmbiguousError("UpdateBSONSetBatchIfNoSecondaryUniqueIndexChanges vector index maintenance", c.notifyVectorIndexesBSONSetUpdateBatch(items, results))
 	}
-	return results, batched, c.invalidateVectorIndexCoverageOnAcceptedMutation(err)
+	err = c.invalidateVectorIndexCoverageOnAcceptedMutation(err)
+	return results, batched, err
 }
 
 // UpdateBSONSetBatchIfNoSecondaryUniqueIndexChangesWithJournalReceipt is the

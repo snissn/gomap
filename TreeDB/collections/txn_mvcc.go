@@ -59,9 +59,11 @@ const (
 )
 
 type txnStagedWrite struct {
-	op       txnStagedOp
-	docID    []byte
-	document []byte // owned non-nil copy for txnOpPut; nil for txnOpDelete
+	op            txnStagedOp
+	changeOp      ChangeOperationType
+	docID         []byte
+	document      []byte // owned non-nil copy for txnOpPut; nil for txnOpDelete
+	priorDocument []byte
 }
 
 func cloneTxnDocumentBytes(doc []byte) []byte {
@@ -372,6 +374,7 @@ func (tx *Transaction) Insert(collectionName string, id, document []byte) ([]byt
 	ownedDoc := cloneTxnDocumentBytes(document)
 	tx.stageWriteLocked(st, txnStagedWrite{
 		op:       txnOpPut,
+		changeOp: ChangeOpInsert,
 		docID:    ownedID,
 		document: ownedDoc,
 	})
@@ -408,6 +411,7 @@ func (tx *Transaction) Replace(collectionName string, id, document []byte) (bool
 	}
 	tx.stageWriteLocked(st, txnStagedWrite{
 		op:       txnOpPut,
+		changeOp: ChangeOpReplace,
 		docID:    append([]byte(nil), id...),
 		document: cloneTxnDocumentBytes(document),
 	})
@@ -462,6 +466,7 @@ func (tx *Transaction) Update(collectionName string, id []byte, update func(curr
 			return false, false, nil
 		}
 	}
+	priorDoc := cloneTxnDocumentBytes(current)
 	replacement, changed, err := update(current)
 	if err != nil {
 		return true, false, err
@@ -473,9 +478,11 @@ func (tx *Transaction) Update(collectionName string, id []byte, update func(curr
 		return true, false, err
 	}
 	tx.stageWriteLocked(st, txnStagedWrite{
-		op:       txnOpPut,
-		docID:    ownedID,
-		document: cloneTxnDocumentBytes(replacement),
+		op:            txnOpPut,
+		changeOp:      ChangeOpUpdate,
+		docID:         ownedID,
+		document:      cloneTxnDocumentBytes(replacement),
+		priorDocument: priorDoc,
 	})
 	return true, true, nil
 }
@@ -929,7 +936,16 @@ func (tx *Transaction) stageWriteLocked(st *txnCollectionState, w txnStagedWrite
 	if st.writes == nil {
 		st.writes = make(map[string]txnStagedWrite, 4)
 	}
-	st.writes[string(w.docID)] = w
+	key := string(w.docID)
+	if prev, ok := st.writes[key]; ok && w.op == txnOpPut && w.changeOp == ChangeOpUpdate {
+		if len(prev.priorDocument) > 0 {
+			w.priorDocument = prev.priorDocument
+		} else if prev.op == txnOpPut && prev.changeOp == ChangeOpReplace {
+			w.changeOp = ChangeOpReplace
+			w.priorDocument = nil
+		}
+	}
+	st.writes[key] = w
 	st.hasWrites = true
 }
 
@@ -1280,7 +1296,13 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context) error {
 	if tx.beforeNativeCommit != nil {
 		tx.beforeNativeCommit()
 	}
-	if err := ntx.Commit(); err != nil {
+	csCaptured, csExclusive := tx.manager.enterChangeStreamCommit()
+	err = ntx.Commit()
+	if (err == nil || backenddb.CommitPublicationAccepted(err) || errors.Is(err, ErrCommitAmbiguous)) && csCaptured {
+		tx.emitChangeStreamEventsLocked()
+	}
+	tx.manager.exitChangeStreamCommit(csExclusive)
+	if err != nil {
 		if errors.Is(err, backenddb.ErrTxnTooOld) || errors.Is(err, backenddb.ErrConcurrentModification) || errors.Is(err, ErrConcurrentMutation) || errors.Is(err, backenddb.ErrRootPublicationBasisMismatch) || errors.Is(err, ErrCollectionNotFound) {
 			return ErrTxnConflict
 		}
@@ -1730,8 +1752,9 @@ func (tx *Transaction) commitLegacyLocked(ctx context.Context, replayIntent *bac
 		}
 		return buildSystemDeltaIterator(updates)
 	}
+	var intent *backenddb.CommandWALIntent
 	if m.db.CommandWALEnabled() || replayIntent != nil {
-		intent := replayIntent
+		intent = replayIntent
 		if intent == nil {
 			payload, err := commitlog.EncodeCollectionTxnBatchPayload(txnBatches)
 			if err != nil {
@@ -1747,6 +1770,12 @@ func (tx *Transaction) commitLegacyLocked(ctx context.Context, replayIntent *bac
 				return err
 			}
 		}
+	}
+	var csCaptured, csExclusive bool
+	if replayIntent == nil {
+		csCaptured, csExclusive = m.enterChangeStreamCommit()
+	}
+	if intent != nil {
 		publishErr = retryOrderedRootPublishConflict(func() error {
 			return m.withCommandWALPublishCoordinatorForIntent(intent, func() error {
 				var pubErr error
@@ -1767,6 +1796,12 @@ func (tx *Transaction) commitLegacyLocked(ctx context.Context, replayIntent *bac
 			)
 			return pubErr
 		})
+	}
+	if replayIntent == nil {
+		if (publishErr == nil || backenddb.CommitPublicationAccepted(publishErr) || errors.Is(publishErr, ErrCommitAmbiguous)) && csCaptured {
+			tx.emitChangeStreamEventsLocked()
+		}
+		m.exitChangeStreamCommit(csExclusive)
 	}
 	if publishErr != nil {
 		return publishErr
@@ -1911,4 +1946,70 @@ func retryOrderedRootPublishConflict(fn func() error) error {
 		}
 	}
 	return err
+}
+
+func (tx *Transaction) emitChangeStreamEventsLocked() {
+	if tx == nil || tx.manager == nil || !tx.manager.changeStreamEnabled() || len(tx.collections) == 0 {
+		return
+	}
+	colNames := make([]string, 0, len(tx.collections))
+	for name, st := range tx.collections {
+		if st != nil && st.hasWrites && len(st.writes) > 0 {
+			colNames = append(colNames, name)
+		}
+	}
+	if len(colNames) == 0 {
+		return
+	}
+	sort.Strings(colNames)
+	var drafts []changeEventDraft
+	for _, colName := range colNames {
+		st := tx.collections[colName]
+		keys := make([]string, 0, len(st.writes))
+		for k := range st.writes {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		format := st.meta.Options.DocumentFormat
+		if format == "" {
+			format = DocumentFormatJSON
+		}
+		for _, k := range keys {
+			w := st.writes[k]
+			existed := st.snapExisted[k]
+			switch w.op {
+			case txnOpPut:
+				op := ChangeOpInsert
+				var priorDoc []byte
+				if existed {
+					if w.changeOp == ChangeOpUpdate {
+						op = ChangeOpUpdate
+						priorDoc = w.priorDocument
+					} else {
+						op = ChangeOpReplace
+					}
+				}
+				drafts = append(drafts, changeEventDraft{
+					op:             op,
+					collection:     colName,
+					docID:          w.docID,
+					fullDocument:   w.document,
+					priorDocument:  priorDoc,
+					documentFormat: format,
+				})
+			case txnOpDelete:
+				if existed {
+					drafts = append(drafts, changeEventDraft{
+						op:             ChangeOpDelete,
+						collection:     colName,
+						docID:          w.docID,
+						documentFormat: format,
+					})
+				}
+			}
+		}
+	}
+	if len(drafts) > 0 {
+		tx.manager.emitChangeEvents(drafts)
+	}
 }

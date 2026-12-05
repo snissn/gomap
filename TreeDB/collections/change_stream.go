@@ -1,0 +1,1735 @@
+package collections
+
+import (
+	"bytes"
+	"context"
+	"encoding/binary"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strings"
+	"sync"
+	"time"
+
+	backenddb "github.com/snissn/gomap/TreeDB/db"
+	"github.com/snissn/gomap/TreeDB/tree"
+)
+
+// ChangeOperationType identifies the mutation represented by a ChangeEvent.
+type ChangeOperationType string
+
+const (
+	ChangeOpInsert       ChangeOperationType = "insert"
+	ChangeOpUpdate       ChangeOperationType = "update"
+	ChangeOpReplace      ChangeOperationType = "replace"
+	ChangeOpDelete       ChangeOperationType = "delete"
+	ChangeOpDrop         ChangeOperationType = "drop"
+	ChangeOpDropDatabase ChangeOperationType = "dropDatabase"
+	ChangeOpInvalidate   ChangeOperationType = "invalidate"
+)
+
+const (
+	changeResumeTokenVersion   byte = 1
+	changeResumeTokenByteLen        = 1 + 8 + 4 // version + LSN (uint64) + OpIndex (uint32)
+	defaultChangeStreamHistory      = 4096
+	defaultChangeStreamBuffer       = 256
+
+	systemChangeStreamPrefix      = "collections/changestream/"
+	systemChangeStreamMetaKey     = systemChangeStreamPrefix + "meta"
+	systemChangeStreamEventPrefix = systemChangeStreamPrefix + "ev/"
+)
+
+var (
+	// ErrChangeStreamHistoryLost is returned when a requested resume token
+	// predates the oldest retained change-stream history or refers to a
+	// position not present in retained history.
+	ErrChangeStreamHistoryLost = errors.New("collections: change stream history lost")
+
+	// ErrChangeStreamInvalidToken is returned when a resume token cannot be
+	// decoded or is structurally invalid.
+	ErrChangeStreamInvalidToken = errors.New("collections: invalid change stream resume token")
+
+	// ErrChangeStreamClosed is returned when reading from a closed ChangeStream.
+	ErrChangeStreamClosed = errors.New("collections: change stream closed")
+)
+
+// ChangeResumeToken uniquely and monotonically identifies a committed change
+// event as (LSN, OpIndex). Its canonical binary and hex encodings preserve
+// exact lexicographical commit order.
+type ChangeResumeToken struct {
+	LSN     uint64 `json:"lsn"`
+	OpIndex uint32 `json:"opIndex"`
+}
+
+// IsZero reports whether the token is the zero value.
+func (t ChangeResumeToken) IsZero() bool {
+	return t.LSN == 0 && t.OpIndex == 0
+}
+
+// Compare orders t against other (-1 if t < other, 0 if equal, +1 if t > other).
+func (t ChangeResumeToken) Compare(other ChangeResumeToken) int {
+	if t.LSN < other.LSN {
+		return -1
+	}
+	if t.LSN > other.LSN {
+		return 1
+	}
+	if t.OpIndex < other.OpIndex {
+		return -1
+	}
+	if t.OpIndex > other.OpIndex {
+		return 1
+	}
+	return 0
+}
+
+// EncodeBytes encodes the token into its canonical 13-byte big-endian form.
+func (t ChangeResumeToken) EncodeBytes() []byte {
+	var buf [changeResumeTokenByteLen]byte
+	buf[0] = changeResumeTokenVersion
+	binary.BigEndian.PutUint64(buf[1:9], t.LSN)
+	binary.BigEndian.PutUint32(buf[9:13], t.OpIndex)
+	return buf[:]
+}
+
+// EncodeHex encodes the token into its canonical 26-character lowercase hex form.
+func (t ChangeResumeToken) EncodeHex() string {
+	var raw [changeResumeTokenByteLen]byte
+	raw[0] = changeResumeTokenVersion
+	binary.BigEndian.PutUint64(raw[1:9], t.LSN)
+	binary.BigEndian.PutUint32(raw[9:13], t.OpIndex)
+	var dst [changeResumeTokenByteLen * 2]byte
+	hex.Encode(dst[:], raw[:])
+	return string(dst[:])
+}
+
+// ParseChangeResumeTokenBytes decodes a canonical binary resume token.
+func ParseChangeResumeTokenBytes(b []byte) (ChangeResumeToken, error) {
+	if len(b) != changeResumeTokenByteLen || b[0] != changeResumeTokenVersion {
+		return ChangeResumeToken{}, ErrChangeStreamInvalidToken
+	}
+	return ChangeResumeToken{
+		LSN:     binary.BigEndian.Uint64(b[1:9]),
+		OpIndex: binary.BigEndian.Uint32(b[9:13]),
+	}, nil
+}
+
+// ParseChangeResumeTokenHex decodes a canonical hex resume token.
+func ParseChangeResumeTokenHex(s string) (ChangeResumeToken, error) {
+	if len(s) != changeResumeTokenByteLen*2 {
+		return ChangeResumeToken{}, ErrChangeStreamInvalidToken
+	}
+	var raw [changeResumeTokenByteLen]byte
+	if _, err := hex.Decode(raw[:], []byte(s)); err != nil {
+		return ChangeResumeToken{}, ErrChangeStreamInvalidToken
+	}
+	return ParseChangeResumeTokenBytes(raw[:])
+}
+
+// ChangeEvent represents one committed mutation on a collection.
+type ChangeEvent struct {
+	Token                  ChangeResumeToken   `json:"token"`
+	OperationType          ChangeOperationType `json:"operationType"`
+	Collection             string              `json:"collection"`
+	DocumentID             []byte              `json:"documentId,omitempty"`
+	FullDocument           []byte              `json:"fullDocument,omitempty"`
+	PriorDocument          []byte              `json:"priorDocument,omitempty"`
+	UpdatedDocument        []byte              `json:"-"`
+	FullDocumentNull       bool                `json:"-"`
+	SnapshotDocumentFormat DocumentFormat      `json:"-"`
+	DocumentFormat         DocumentFormat      `json:"documentFormat,omitempty"`
+	ClusterTime            time.Time           `json:"clusterTime"`
+	CommittedLSN           uint64              `json:"committedLsn"`
+}
+
+// WatchOptions configures a CollectionManager.Watch stream.
+type WatchOptions struct {
+	// Collection restricts events to one exact collection name.
+	Collection string
+	// CollectionPrefix restricts events to collections whose name starts with
+	// this prefix (for example "mydb." for database-level watches). Ignored if
+	// Collection is non-empty.
+	CollectionPrefix string
+	// ResumeAfter replays committed events strictly after this token before
+	// streaming live events. Mutually exclusive with StartAfter.
+	ResumeAfter *ChangeResumeToken
+	// StartAfter replays committed events strictly after this token before
+	// streaming live events. Mutually exclusive with ResumeAfter.
+	StartAfter *ChangeResumeToken
+	// FullDocument controls fullDocument population on update events:
+	// "" or "default" omits FullDocument on update; "updateLookup" populates it.
+	FullDocument string
+	// BufferSize bounds the per-watcher in-memory queue (default 256).
+	BufferSize int
+}
+
+type changeStreamPersistedMeta struct {
+	HistoryPersist    bool              `json:"historyPersist,omitempty"`
+	LastLSN           uint64            `json:"lastLsn"`
+	LastCommandWALLSN uint64            `json:"lastCommandWalLsn,omitempty"`
+	LastToken         ChangeResumeToken `json:"lastToken"`
+	TrimmedThrough    ChangeResumeToken `json:"trimmedThrough"`
+	MaxEvents         int               `json:"maxEvents"`
+}
+
+type changeStreamHub struct {
+	mu                sync.Mutex
+	loaded            bool
+	historyPersist    bool
+	maxHistory        int
+	lastLSN           uint64
+	lastCommandWALLSN uint64
+	lastToken         ChangeResumeToken
+	trimmedThrough    ChangeResumeToken
+	history           []ChangeEvent
+	persistedUpTo     ChangeResumeToken
+	persistDirty      bool
+	watchers          map[*ChangeStream]struct{}
+	closed            bool
+}
+
+func currentCommandWALLSN(db *backenddb.DB) uint64 {
+	if db == nil || !db.CommandWALEnabled() {
+		return 0
+	}
+	next := db.CommandWALNextLSN()
+	if next <= 1 {
+		return 0
+	}
+	return next - 1
+}
+
+// ChangeStream delivers committed ChangeEvents matching its WatchOptions.
+type ChangeStream struct {
+	manager          *CollectionManager
+	collection       string
+	collectionPrefix string
+	fullDocument     string
+	maxBuffer        int
+
+	mu          sync.Mutex
+	queue       []ChangeEvent
+	head        int
+	lastToken   ChangeResumeToken
+	overflowErr error
+	closed      bool
+
+	notify chan struct{}
+	done   chan struct{}
+}
+
+type changeEventDraft struct {
+	op             ChangeOperationType
+	collection     string
+	docID          []byte
+	fullDocument   []byte
+	priorDocument  []byte
+	documentFormat DocumentFormat
+}
+
+func (m *CollectionManager) changeStreamEnabled() bool {
+	return m != nil && m.changeStreamActive.Load()
+}
+
+// enterChangeStreamCommit enters the linearizable change-stream commit
+// boundary on m. Callers MUST invoke this AFTER acquiring any schemaMu /
+// mutationMu / domain.mu locks and AFTER any user callbacks have returned.
+//
+// Strict global lock order:
+//
+//	txnCommitMu -> schemaMu -> mutationMu -> vectorDDLMutationMu -> domain.mu -> changeStreamCommitMu -> hub.mu
+//
+// Inactive fast path: acquires changeStreamCommitMu.RLock() (0 B/op) so
+// concurrent inactive commits run in parallel while Watch /
+// EnableChangeStreamHistory's exclusive changeStreamCommitMu.Lock() waits for
+// in-flight pre-activation commits to finish before returning.
+// Active path: upgrades to changeStreamCommitMu.Lock() and re-checks
+// changeStreamActive so commit and event emission are atomic.
+func (m *CollectionManager) enterChangeStreamCommit() (captured bool, exclusive bool) {
+	if m == nil {
+		return false, false
+	}
+	m.changeStreamCommitMu.RLock()
+	if !m.changeStreamActive.Load() {
+		return false, false
+	}
+	m.changeStreamCommitMu.RUnlock()
+	m.changeStreamCommitMu.Lock()
+	if !m.changeStreamActive.Load() {
+		return false, true
+	}
+	return true, true
+}
+
+func (m *CollectionManager) exitChangeStreamCommit(exclusive bool) {
+	if m == nil {
+		return
+	}
+	if exclusive {
+		m.changeStreamCommitMu.Unlock()
+		return
+	}
+	m.changeStreamCommitMu.RUnlock()
+}
+
+func (m *CollectionManager) backendDBForChangeStream() *backenddb.DB {
+	if m == nil {
+		return nil
+	}
+	if m.nativeJSON != nil {
+		return m.nativeJSON.db
+	}
+	return m.db
+}
+
+func (m *CollectionManager) ensureChangeStreamHubLocked() *changeStreamHub {
+	if m.changeStreams == nil {
+		m.changeStreams = &changeStreamHub{
+			maxHistory: defaultChangeStreamHistory,
+			watchers:   make(map[*ChangeStream]struct{}),
+		}
+	}
+	return m.changeStreams
+}
+
+func (m *CollectionManager) getChangeStreamHub() *changeStreamHub {
+	m.changeStreamInitMu.Lock()
+	hub := m.ensureChangeStreamHubLocked()
+	m.changeStreamInitMu.Unlock()
+	return hub
+}
+
+func changeStreamEventKey(tok ChangeResumeToken) []byte {
+	key := make([]byte, len(systemChangeStreamEventPrefix)+changeResumeTokenByteLen*2)
+	copy(key, systemChangeStreamEventPrefix)
+	copy(key[len(systemChangeStreamEventPrefix):], tok.EncodeHex())
+	return key
+}
+
+func (h *changeStreamHub) loadPersistedLocked(m *CollectionManager) error {
+	if h.loaded {
+		return nil
+	}
+	db := m.backendDBForChangeStream()
+	if db == nil {
+		h.loaded = true
+		return nil
+	}
+	if db.IsClosing() {
+		return backenddb.ErrClosed
+	}
+
+	historyPersist := h.historyPersist
+	lastLSN := h.lastLSN
+	lastCommandWALLSN := h.lastCommandWALLSN
+	lastToken := h.lastToken
+	trimmedThrough := h.trimmedThrough
+	maxHistory := h.maxHistory
+	persistedUpTo := h.persistedUpTo
+
+	rawMeta, err := db.GetSystem([]byte(systemChangeStreamMetaKey))
+	if err != nil && !errors.Is(err, tree.ErrKeyNotFound) {
+		return err
+	}
+	hasMeta := false
+	metaCommandWALLSN := uint64(0)
+	if len(rawMeta) > 0 {
+		hasMeta = true
+		var meta changeStreamPersistedMeta
+		if err := json.Unmarshal(rawMeta, &meta); err != nil {
+			return fmt.Errorf("collections: corrupt change stream metadata %q: %w", systemChangeStreamMetaKey, err)
+		}
+		metaCommandWALLSN = meta.LastCommandWALLSN
+		if meta.HistoryPersist {
+			historyPersist = true
+		}
+		if meta.LastLSN > lastLSN {
+			lastLSN = meta.LastLSN
+		}
+		if meta.LastCommandWALLSN > lastCommandWALLSN {
+			lastCommandWALLSN = meta.LastCommandWALLSN
+		}
+		if meta.LastToken.Compare(lastToken) > 0 {
+			lastToken = meta.LastToken
+		}
+		if meta.TrimmedThrough.Compare(trimmedThrough) > 0 {
+			trimmedThrough = meta.TrimmedThrough
+		}
+		if meta.MaxEvents > 0 {
+			maxHistory = meta.MaxEvents
+		}
+		if lastToken.Compare(persistedUpTo) > 0 {
+			persistedUpTo = lastToken
+		}
+	}
+
+	var loaded []ChangeEvent
+	snap := db.AcquireSnapshot()
+	if snap != nil {
+		defer func() { _ = snap.Close() }()
+		if state, ok := snap.StateToken(); ok && state.SystemRootPageID != 0 {
+			prefix := []byte(systemChangeStreamEventPrefix)
+			it, err := snap.IteratorAtRootWithOptions(state.SystemRootPageID, prefix, prefixEnd(prefix), backenddb.IteratorOptions{})
+			if err != nil && !errors.Is(err, tree.ErrKeyNotFound) {
+				return err
+			}
+			if err == nil {
+				defer func() { _ = it.Close() }()
+				for it.Valid() {
+					if !bytes.HasPrefix(it.UnsafeKey(), prefix) {
+						break
+					}
+					if !it.IsDeleted() {
+						val := it.ValueCopy(nil)
+						var ev ChangeEvent
+						if err := json.Unmarshal(val, &ev); err != nil {
+							return fmt.Errorf("collections: corrupt change stream event %q: %w", string(it.UnsafeKey()), err)
+						}
+						loaded = append(loaded, ev)
+						if ev.Token.LSN > lastLSN {
+							lastLSN = ev.Token.LSN
+						}
+						if ev.Token.Compare(lastToken) > 0 {
+							lastToken = ev.Token
+						}
+					}
+					it.Next()
+				}
+				if err := it.Error(); err != nil {
+					return err
+				}
+			}
+		}
+	}
+
+	currentWALLSN := currentCommandWALLSN(db)
+	walRecoveredGap := hasMeta && db.CommandWALEnabled() && currentWALLSN > 0 && currentWALLSN > metaCommandWALLSN
+	if walRecoveredGap {
+		if currentWALLSN > lastLSN {
+			lastLSN = currentWALLSN
+		}
+		if currentWALLSN > lastToken.LSN {
+			lastToken = ChangeResumeToken{LSN: currentWALLSN}
+		}
+		if !lastToken.IsZero() && lastToken.Compare(trimmedThrough) > 0 {
+			trimmedThrough = lastToken
+		}
+		lastCommandWALLSN = currentWALLSN
+	}
+
+	h.historyPersist = historyPersist
+	h.lastLSN = lastLSN
+	h.lastCommandWALLSN = lastCommandWALLSN
+	h.lastToken = lastToken
+	h.trimmedThrough = trimmedThrough
+	h.maxHistory = maxHistory
+	if walRecoveredGap {
+		staleEvents := loaded
+		h.history = nil
+		h.persistedUpTo = ChangeResumeToken{}
+		h.loaded = true
+		if err := h.persistDeltaLocked(m, nil, staleEvents); err != nil {
+			if !errors.Is(err, backenddb.ErrReadOnly) {
+				h.persistDirty = true
+			}
+		} else {
+			h.persistDirty = false
+		}
+		return nil
+	}
+	if len(loaded) > 0 {
+		h.history = loaded
+		h.persistedUpTo = loaded[len(loaded)-1].Token
+	} else {
+		h.persistedUpTo = persistedUpTo
+	}
+	h.loaded = true
+	return nil
+}
+
+// EnableChangeStreamHistory enables bounded durable change-stream history
+// retention on this CollectionManager so streams can resume across close and
+// reopen even when no watcher was attached at write time. Passing maxEvents <= 0
+// uses the default retention window (4096 events).
+func (m *CollectionManager) EnableChangeStreamHistory(maxEvents int) error {
+	if m == nil {
+		return errCollectionManagerNil
+	}
+	if m.isClosing() {
+		return backenddb.ErrClosed
+	}
+	if maxEvents <= 0 {
+		maxEvents = defaultChangeStreamHistory
+	}
+	m.changeStreamCommitMu.Lock()
+	defer m.changeStreamCommitMu.Unlock()
+
+	hub := m.getChangeStreamHub()
+	hub.mu.Lock()
+	if hub.closed {
+		hub.mu.Unlock()
+		return backenddb.ErrClosed
+	}
+	if err := hub.loadPersistedLocked(m); err != nil {
+		hub.mu.Unlock()
+		return err
+	}
+
+	prevHistoryPersist := hub.historyPersist
+	prevMaxHistory := hub.maxHistory
+	prevTrimmedThrough := hub.trimmedThrough
+	prevHistory := hub.history
+	prevPersistDirty := hub.persistDirty
+
+	var evictedFromKV []ChangeEvent
+	nextHistory := hub.history
+	if len(hub.history) > maxEvents {
+		evicted := hub.history[:len(hub.history)-maxEvents]
+		if evicted[len(evicted)-1].Token.Compare(hub.trimmedThrough) > 0 {
+			hub.trimmedThrough = evicted[len(evicted)-1].Token
+		}
+		if !hub.persistedUpTo.IsZero() {
+			for i := range evicted {
+				if evicted[i].Token.Compare(hub.persistedUpTo) <= 0 {
+					evictedFromKV = append(evictedFromKV, evicted[i])
+				}
+			}
+		}
+		nextHistory = append([]ChangeEvent(nil), hub.history[len(hub.history)-maxEvents:]...)
+	}
+
+	var pending []ChangeEvent
+	for i := range nextHistory {
+		if nextHistory[i].Token.Compare(hub.persistedUpTo) > 0 {
+			pending = append(pending, nextHistory[i])
+		}
+	}
+
+	hub.historyPersist = true
+	hub.maxHistory = maxEvents
+	hub.history = nextHistory
+	if err := hub.persistDeltaLocked(m, pending, evictedFromKV); err != nil {
+		hub.historyPersist = prevHistoryPersist
+		hub.maxHistory = prevMaxHistory
+		hub.trimmedThrough = prevTrimmedThrough
+		hub.history = prevHistory
+		hub.persistDirty = prevPersistDirty
+		hub.mu.Unlock()
+		return err
+	}
+	hub.persistDirty = false
+	m.changeStreamActive.Store(true)
+	hub.mu.Unlock()
+	return nil
+}
+
+// restoreChangeStreamHistoryOnOpen performs a single lightweight point lookup
+// on collections/changestream/meta during CollectionManager initialization. If
+// durable change-stream history was previously enabled, it restores retained
+// history and activates change-stream capture before any mutations are admitted.
+// When no meta record exists or historyPersist is false, changeStreamActive
+// remains false to preserve the zero-overhead inactive write fast path.
+func (m *CollectionManager) restoreChangeStreamHistoryOnOpen() error {
+	if m == nil {
+		return nil
+	}
+	db := m.backendDBForChangeStream()
+	if db == nil || db.IsClosing() {
+		return nil
+	}
+	rawMeta, err := db.GetSystem([]byte(systemChangeStreamMetaKey))
+	if errors.Is(err, tree.ErrKeyNotFound) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if len(rawMeta) == 0 {
+		return nil
+	}
+	var meta changeStreamPersistedMeta
+	if err := json.Unmarshal(rawMeta, &meta); err != nil {
+		return fmt.Errorf("collections: corrupt change stream metadata %q: %w", systemChangeStreamMetaKey, err)
+	}
+	if !meta.HistoryPersist {
+		return nil
+	}
+	hub := m.getChangeStreamHub()
+	hub.mu.Lock()
+	defer hub.mu.Unlock()
+	if hub.closed {
+		return nil
+	}
+	if err := hub.loadPersistedLocked(m); err != nil {
+		return err
+	}
+	hub.historyPersist = true
+	m.changeStreamActive.Store(true)
+	return nil
+}
+
+// Watch opens a resumable ChangeStream on this CollectionManager.
+func (m *CollectionManager) Watch(ctx context.Context, opts WatchOptions) (*ChangeStream, error) {
+	if m == nil {
+		return nil, errCollectionManagerNil
+	}
+	if m.initializationError != nil {
+		return nil, m.initializationError
+	}
+	if m.isClosing() {
+		return nil, backenddb.ErrClosed
+	}
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+	}
+	if opts.ResumeAfter != nil && opts.StartAfter != nil {
+		return nil, errors.New("collections: cannot specify both ResumeAfter and StartAfter")
+	}
+	if opts.FullDocument != "" && opts.FullDocument != "default" && opts.FullDocument != "updateLookup" {
+		return nil, fmt.Errorf("collections: unsupported FullDocument option %q", opts.FullDocument)
+	}
+
+	var resumeTok *ChangeResumeToken
+	if opts.ResumeAfter != nil {
+		resumeTok = opts.ResumeAfter
+	} else if opts.StartAfter != nil {
+		resumeTok = opts.StartAfter
+	}
+
+	bufSize := opts.BufferSize
+	if bufSize <= 0 {
+		bufSize = defaultChangeStreamBuffer
+	}
+
+	m.changeStreamCommitMu.Lock()
+	defer m.changeStreamCommitMu.Unlock()
+
+	hub := m.getChangeStreamHub()
+	hub.mu.Lock()
+	if hub.closed || m.isClosing() {
+		hub.mu.Unlock()
+		return nil, backenddb.ErrClosed
+	}
+	if err := hub.loadPersistedLocked(m); err != nil {
+		hub.mu.Unlock()
+		return nil, err
+	}
+
+	var replay []ChangeEvent
+	initialToken := hub.lastToken
+	if resumeTok != nil {
+		tok := *resumeTok
+		// Fail closed if the requested resume token was trimmed or lies beyond
+		// the known commit horizon.
+		if !hub.trimmedThrough.IsZero() && tok.Compare(hub.trimmedThrough) <= 0 {
+			hub.mu.Unlock()
+			return nil, ErrChangeStreamHistoryLost
+		}
+		if tok.Compare(hub.lastToken) > 0 {
+			hub.mu.Unlock()
+			return nil, ErrChangeStreamHistoryLost
+		}
+		initialToken = tok
+		for i := range hub.history {
+			if hub.history[i].Token.Compare(tok) > 0 && matchesWatchEvent(opts.Collection, opts.CollectionPrefix, hub.history[i]) {
+				replay = append(replay, cloneChangeEventForOptions(hub.history[i], opts.FullDocument))
+			}
+		}
+	}
+
+	cs := &ChangeStream{
+		manager:          m,
+		collection:       opts.Collection,
+		collectionPrefix: opts.CollectionPrefix,
+		fullDocument:     opts.FullDocument,
+		maxBuffer:        max(bufSize, len(replay)+bufSize),
+		queue:            replay,
+		lastToken:        initialToken,
+		notify:           make(chan struct{}, 1),
+		done:             make(chan struct{}),
+	}
+	if len(replay) > 0 {
+		cs.notify <- struct{}{}
+	}
+	hub.watchers[cs] = struct{}{}
+	m.changeStreamActive.Store(true)
+	hub.mu.Unlock()
+	return cs, nil
+}
+
+func matchesWatchEvent(exact, prefix string, ev ChangeEvent) bool {
+	if ev.OperationType == ChangeOpDropDatabase {
+		return prefix != "" && ev.Collection == prefix
+	}
+	if ev.OperationType == ChangeOpInvalidate {
+		if exact != "" && ev.Collection == exact {
+			return true
+		}
+		return prefix != "" && ev.Collection == prefix
+	}
+	return matchesWatchScope(exact, prefix, ev.Collection)
+}
+
+func matchesWatchScope(exact, prefix, coll string) bool {
+	if exact != "" {
+		return coll == exact
+	}
+	if prefix != "" {
+		return strings.HasPrefix(coll, prefix)
+	}
+	return true
+}
+
+func cloneChangeEventForOptions(ev ChangeEvent, fullDocMode string) ChangeEvent {
+	out := ev
+	if len(ev.DocumentID) > 0 {
+		out.DocumentID = bytes.Clone(ev.DocumentID)
+	}
+	if len(ev.PriorDocument) > 0 {
+		out.PriorDocument = bytes.Clone(ev.PriorDocument)
+	}
+	if ev.OperationType == ChangeOpUpdate {
+		if len(ev.FullDocument) > 0 {
+			out.UpdatedDocument = bytes.Clone(ev.FullDocument)
+		} else if len(ev.UpdatedDocument) > 0 {
+			out.UpdatedDocument = bytes.Clone(ev.UpdatedDocument)
+		}
+		if fullDocMode != "updateLookup" {
+			out.FullDocument = nil
+		} else if len(ev.FullDocument) > 0 {
+			out.FullDocument = bytes.Clone(ev.FullDocument)
+		}
+	} else if len(ev.FullDocument) > 0 {
+		out.FullDocument = bytes.Clone(ev.FullDocument)
+	}
+	return out
+}
+
+// Next blocks until the next ChangeEvent is available, ctx is canceled, or the
+// ChangeStream is closed.
+func (cs *ChangeStream) Next(ctx context.Context) (ChangeEvent, error) {
+	if cs == nil {
+		return ChangeEvent{}, ErrChangeStreamClosed
+	}
+	for {
+		if ev, ok, err := cs.TryNext(); ok || err != nil {
+			return ev, err
+		}
+		if ctx == nil {
+			select {
+			case <-cs.notify:
+			case <-cs.done:
+				if ev, ok, err := cs.TryNext(); ok {
+					return ev, err
+				}
+				return ChangeEvent{}, ErrChangeStreamClosed
+			}
+		} else {
+			select {
+			case <-cs.notify:
+			case <-cs.done:
+				if ev, ok, err := cs.TryNext(); ok {
+					return ev, err
+				}
+				return ChangeEvent{}, ErrChangeStreamClosed
+			case <-ctx.Done():
+				return ChangeEvent{}, ctx.Err()
+			}
+		}
+	}
+}
+
+// TryNext returns the next buffered ChangeEvent without blocking.
+func (cs *ChangeStream) TryNext() (ChangeEvent, bool, error) {
+	if cs == nil {
+		return ChangeEvent{}, false, ErrChangeStreamClosed
+	}
+	cs.mu.Lock()
+	if cs.head < len(cs.queue) {
+		ev := cs.queue[cs.head]
+		cs.queue[cs.head] = ChangeEvent{}
+		cs.head++
+		if cs.head == len(cs.queue) {
+			cs.queue = cs.queue[:0]
+			cs.head = 0
+		} else if cs.head >= 64 && cs.head*2 >= len(cs.queue) {
+			remaining := copy(cs.queue, cs.queue[cs.head:])
+			clear(cs.queue[remaining:])
+			cs.queue = cs.queue[:remaining]
+			cs.head = 0
+		}
+		cs.lastToken = ev.Token
+		cs.mu.Unlock()
+		return cs.maybePopulateUpdateLookup(ev), true, nil
+	}
+	if cs.overflowErr != nil {
+		err := cs.overflowErr
+		cs.mu.Unlock()
+		return ChangeEvent{}, false, err
+	}
+	if cs.closed {
+		cs.mu.Unlock()
+		return ChangeEvent{}, false, ErrChangeStreamClosed
+	}
+	cs.mu.Unlock()
+	return ChangeEvent{}, false, nil
+}
+
+func (cs *ChangeStream) maybePopulateUpdateLookup(ev ChangeEvent) ChangeEvent {
+	if ev.OperationType != ChangeOpUpdate {
+		return ev
+	}
+	if cs.fullDocument != "updateLookup" {
+		ev.FullDocument = nil
+		ev.FullDocumentNull = false
+		return ev
+	}
+	ev.FullDocument = nil
+	ev.FullDocumentNull = true
+	if cs.manager == nil || len(ev.DocumentID) == 0 {
+		return ev
+	}
+	if col, err := cs.manager.OpenCollection(ev.Collection); err == nil && col != nil {
+		if doc, err := col.Get(ev.DocumentID); err == nil && len(doc) > 0 {
+			ev.FullDocument = doc
+			ev.FullDocumentNull = false
+			if ev.SnapshotDocumentFormat == "" {
+				ev.SnapshotDocumentFormat = ev.DocumentFormat
+			}
+			ev.DocumentFormat = col.currentDocumentFormat()
+			return ev
+		}
+	}
+	return ev
+}
+
+// ResumeToken returns the latest resume token observed by this ChangeStream.
+func (cs *ChangeStream) ResumeToken() ChangeResumeToken {
+	if cs == nil {
+		return ChangeResumeToken{}
+	}
+	cs.mu.Lock()
+	tok := cs.lastToken
+	cs.mu.Unlock()
+	return tok
+}
+
+// LatestScannedToken returns the latest committed manager token when this
+// stream has no buffered matching events waiting to be consumed; otherwise it
+// returns the last delivered token of this stream.
+func (cs *ChangeStream) LatestScannedToken() ChangeResumeToken {
+	if cs == nil {
+		return ChangeResumeToken{}
+	}
+	if cs.manager == nil {
+		return cs.ResumeToken()
+	}
+	hub := cs.manager.getChangeStreamHub()
+	hub.mu.Lock()
+	cs.mu.Lock()
+	tok := cs.lastToken
+	if !cs.closed && cs.overflowErr == nil && cs.head == len(cs.queue) && hub.lastToken.Compare(tok) > 0 {
+		tok = hub.lastToken
+	}
+	cs.mu.Unlock()
+	hub.mu.Unlock()
+	return tok
+}
+
+// Close unregisters the ChangeStream and wakes any blocked Next call.
+func (cs *ChangeStream) Close() error {
+	if cs == nil {
+		return nil
+	}
+	cs.mu.Lock()
+	if cs.closed {
+		cs.mu.Unlock()
+		return nil
+	}
+	cs.closed = true
+	cs.queue = nil
+	cs.head = 0
+	close(cs.done)
+	cs.mu.Unlock()
+
+	if cs.manager != nil {
+		hub := cs.manager.getChangeStreamHub()
+		hub.mu.Lock()
+		delete(hub.watchers, cs)
+		if !hub.historyPersist && len(hub.watchers) == 0 {
+			hub.disableCaptureLocked(cs.manager)
+		}
+		hub.mu.Unlock()
+	}
+	return nil
+}
+
+func (h *changeStreamHub) disableCaptureLocked(m *CollectionManager) {
+	m.changeStreamActive.Store(false)
+	if !h.lastToken.IsZero() && h.lastToken.Compare(h.trimmedThrough) > 0 {
+		h.trimmedThrough = h.lastToken
+	}
+	var evicted []ChangeEvent
+	if len(h.history) > 0 {
+		if !h.persistedUpTo.IsZero() {
+			for i := range h.history {
+				if h.history[i].Token.Compare(h.persistedUpTo) <= 0 {
+					evicted = append(evicted, h.history[i])
+				}
+			}
+		}
+		clear(h.history)
+		h.history = h.history[:0]
+	}
+	if len(evicted) > 0 || !h.persistedUpTo.IsZero() || !h.trimmedThrough.IsZero() {
+		if err := h.persistDeltaLocked(m, nil, evicted); err == nil {
+			h.persistedUpTo = ChangeResumeToken{}
+			h.persistDirty = false
+		}
+	}
+}
+
+func (cs *ChangeStream) enqueue(ev ChangeEvent) {
+	cs.mu.Lock()
+	if cs.closed || cs.overflowErr != nil {
+		cs.mu.Unlock()
+		return
+	}
+	pending := len(cs.queue) - cs.head
+	if cs.maxBuffer > 0 && pending >= cs.maxBuffer {
+		if cs.overflowErr == nil {
+			cs.overflowErr = ErrChangeStreamHistoryLost
+		}
+		cs.mu.Unlock()
+		select {
+		case cs.notify <- struct{}{}:
+		default:
+		}
+		return
+	}
+	cs.queue = append(cs.queue, cloneChangeEventForOptions(ev, cs.fullDocument))
+	cs.mu.Unlock()
+	select {
+	case cs.notify <- struct{}{}:
+	default:
+	}
+}
+
+func (m *CollectionManager) emitChangeEvent(op ChangeOperationType, collection string, docID, fullDoc []byte, format DocumentFormat) {
+	m.emitChangeEventWithPrior(op, collection, docID, nil, fullDoc, format)
+}
+
+func (m *CollectionManager) emitChangeEventWithPrior(op ChangeOperationType, collection string, docID, priorDoc, fullDoc []byte, format DocumentFormat) {
+	if !m.changeStreamEnabled() {
+		return
+	}
+	var single [1]changeEventDraft
+	single[0] = changeEventDraft{
+		op:             op,
+		collection:     collection,
+		docID:          docID,
+		fullDocument:   fullDoc,
+		priorDocument:  priorDoc,
+		documentFormat: format,
+	}
+	m.emitChangeEvents(single[:])
+}
+
+func (m *CollectionManager) emitDropCollectionChangeEvent(collection string) {
+	if !m.changeStreamEnabled() {
+		return
+	}
+	var drafts [2]changeEventDraft
+	drafts[0] = changeEventDraft{
+		op:         ChangeOpDrop,
+		collection: collection,
+	}
+	drafts[1] = changeEventDraft{
+		op:         ChangeOpInvalidate,
+		collection: collection,
+	}
+	m.emitChangeEvents(drafts[:])
+}
+
+func (r *NativeJSONRead) templateInsertDocumentJSON(document []byte) ([]byte, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.capture == nil || r.closing || r.failure != nil {
+		return nil, backenddb.ErrClosed
+	}
+	lease, err := r.capture.NativeAllocator().AdmitNativeBytes(0)
+	if err != nil {
+		return nil, err
+	}
+	defer lease.Close()
+	var charge uint64
+	admit := func(n uint64) error {
+		if n > ^uint64(0)-charge {
+			return errors.New("collections: native template materialization charge overflow")
+		}
+		if err := lease.Resize(charge + n); err != nil {
+			return err
+		}
+		charge += n
+		return nil
+	}
+	wrapped := &nativeCachedTemplateResolver{read: r, admit: admit}
+	prepared, _, _, nextResolver, err := prepareTemplateV1InsertDocuments([][]byte{document}, wrapped, false, false)
+	if err != nil {
+		return nil, err
+	}
+	return templateV1StoredDocumentJSON(prepared[0], nextResolver)
+}
+
+func (m *CollectionManager) materializeTemplateV1ChangeEventDrafts(drafts []changeEventDraft) {
+	var (
+		batchResolvers map[string]templateV1Resolver
+		nativeReads    map[string]*NativeJSONRead
+		snap           *backenddb.Snapshot
+		snapResolvers  map[string]templateV1Resolver
+	)
+	defer func() {
+		for _, r := range nativeReads {
+			if r != nil {
+				_ = r.Close()
+			}
+		}
+		if snap != nil {
+			_ = snap.Close()
+		}
+	}()
+
+	getNativeRead := func(coll string) *NativeJSONRead {
+		if m == nil || m.nativeJSON == nil || coll == "" {
+			return nil
+		}
+		read, ok := nativeReads[coll]
+		if !ok {
+			if nativeReads == nil {
+				nativeReads = make(map[string]*NativeJSONRead, 1)
+			}
+			if captured, err := m.nativeJSON.Capture(coll); err == nil {
+				nativeReads[coll] = captured
+				read = captured
+			} else {
+				nativeReads[coll] = nil
+			}
+		}
+		return read
+	}
+
+	getSnapResolver := func(coll string) templateV1Resolver {
+		if m == nil || m.db == nil || coll == "" {
+			return nil
+		}
+		if snap == nil {
+			snap = m.db.AcquireSnapshot()
+			if snap == nil {
+				return nil
+			}
+			snap.DetachForegroundRead()
+		}
+		resolver, ok := snapResolvers[coll]
+		if !ok {
+			if snapResolvers == nil {
+				snapResolvers = make(map[string]templateV1Resolver, 1)
+			}
+			if catalog, err := loadCollectionCatalog(snap, coll); err == nil && catalog != nil {
+				opts := collectionOptionsWithTemplateV1Resolver(collectionOptions{documentFormat: DocumentFormatTemplateV1}, snap, catalog)
+				resolver = opts.templateResolver
+			}
+			snapResolvers[coll] = resolver
+		}
+		return resolver
+	}
+
+	materializeDoc := func(coll string, doc []byte) ([]byte, bool) {
+		if len(doc) == 0 {
+			return doc, true
+		}
+		if hasTemplateV1Magic(doc, templateV1InputMagic) || hasTemplateV1Magic(doc, templateV1InsertDocumentMagic) {
+			var fallback templateV1Resolver
+			if batchResolvers != nil {
+				fallback = batchResolvers[coll]
+			}
+			if prepared, _, _, nextResolver, err := prepareTemplateV1InsertDocuments([][]byte{doc}, fallback, false, false); err == nil {
+				if nextResolver != nil && coll != "" {
+					if batchResolvers == nil {
+						batchResolvers = make(map[string]templateV1Resolver, 1)
+					}
+					batchResolvers[coll] = nextResolver
+				}
+				if materialized, err := templateV1StoredDocumentJSON(prepared[0], nextResolver); err == nil {
+					return materialized, true
+				}
+			}
+			// Cross-batch TD1H referencing templates already committed in the collection.
+			if read := getNativeRead(coll); read != nil {
+				if materialized, err := read.templateInsertDocumentJSON(doc); err == nil {
+					return materialized, true
+				}
+				return doc, false
+			}
+			if resolver := getSnapResolver(coll); resolver != nil {
+				if prepared, _, _, nextResolver, err := prepareTemplateV1InsertDocuments([][]byte{doc}, resolver, false, false); err == nil {
+					if materialized, err := templateV1StoredDocumentJSON(prepared[0], nextResolver); err == nil {
+						return materialized, true
+					}
+				}
+			}
+			return doc, false
+		}
+		if !hasTemplateV1Magic(doc, templateV1StoredMagic) {
+			// Already JSON (e.g. caller JSON input or reconstructed typed payload).
+			return doc, true
+		}
+		// Stored template-v1 payload (TD1D / slotted): resolve via a lock-free
+		// snapshot capture while the collection and its templates are still live,
+		// respecting txnCommitMu -> schemaMu -> mutationMu -> vectorDDLMutationMu
+		// -> domain.mu -> changeStreamCommitMu -> hub.mu.
+		if read := getNativeRead(coll); read != nil {
+			if materialized, err := read.templateJSON(doc); err == nil {
+				return materialized, true
+			}
+			return doc, false
+		}
+		if resolver := getSnapResolver(coll); resolver != nil {
+			if materialized, err := templateV1StoredDocumentJSON(doc, resolver); err == nil {
+				return materialized, true
+			}
+		}
+		return doc, false
+	}
+
+	for i := range drafts {
+		d := &drafts[i]
+		if d.documentFormat != DocumentFormatTemplateV1 || (len(d.fullDocument) == 0 && len(d.priorDocument) == 0) {
+			continue
+		}
+		fullDoc, fullOK := materializeDoc(d.collection, d.fullDocument)
+		priorDoc, priorOK := materializeDoc(d.collection, d.priorDocument)
+		d.fullDocument = fullDoc
+		d.priorDocument = priorDoc
+		if fullOK && priorOK {
+			d.documentFormat = DocumentFormatJSON
+		}
+	}
+}
+
+func (m *CollectionManager) emitChangeEvents(drafts []changeEventDraft) {
+	if !m.changeStreamEnabled() || len(drafts) == 0 {
+		return
+	}
+	m.materializeTemplateV1ChangeEventDrafts(drafts)
+	hub := m.getChangeStreamHub()
+	hub.mu.Lock()
+	defer hub.mu.Unlock()
+	if hub.closed {
+		return
+	}
+	if !hub.historyPersist && len(hub.watchers) == 0 {
+		hub.disableCaptureLocked(m)
+		return
+	}
+
+	lsn := hub.lastLSN + 1
+	if db := m.backendDBForChangeStream(); db != nil {
+		if next := db.CommandWALNextLSN(); next > 1 {
+			if walLSN := next - 1; walLSN > lsn {
+				lsn = walLSN
+			}
+		}
+	}
+	hub.lastLSN = lsn
+	now := time.Now().UTC()
+
+	emitted := make([]ChangeEvent, len(drafts))
+	for i := range drafts {
+		d := &drafts[i]
+		tok := ChangeResumeToken{LSN: lsn, OpIndex: uint32(i)}
+		var idCopy []byte
+		if len(d.docID) > 0 {
+			idCopy = bytes.Clone(d.docID)
+		}
+		var docCopy []byte
+		if len(d.fullDocument) > 0 {
+			docCopy = bytes.Clone(d.fullDocument)
+		}
+		var priorCopy []byte
+		if len(d.priorDocument) > 0 {
+			priorCopy = bytes.Clone(d.priorDocument)
+		}
+		ev := ChangeEvent{
+			Token:          tok,
+			OperationType:  d.op,
+			Collection:     d.collection,
+			DocumentID:     idCopy,
+			FullDocument:   docCopy,
+			PriorDocument:  priorCopy,
+			DocumentFormat: d.documentFormat,
+			ClusterTime:    now,
+			CommittedLSN:   lsn,
+		}
+		emitted[i] = ev
+		hub.lastToken = tok
+	}
+
+	var (
+		evictedPersisted []ChangeEvent
+		retainedEmitted  []ChangeEvent
+	)
+	if hub.maxHistory > 0 {
+		prevLen := len(hub.history)
+		hub.history = append(hub.history, emitted...)
+		retainedEmitted = emitted
+		if len(hub.history) > hub.maxHistory {
+			trimCount := len(hub.history) - hub.maxHistory
+			hub.trimmedThrough = hub.history[trimCount-1].Token
+			if trimCount <= prevLen {
+				evictedPersisted = append([]ChangeEvent(nil), hub.history[:trimCount]...)
+			} else {
+				if prevLen > 0 {
+					evictedPersisted = append([]ChangeEvent(nil), hub.history[:prevLen]...)
+				}
+				droppedFromEmitted := trimCount - prevLen
+				if droppedFromEmitted >= len(emitted) {
+					retainedEmitted = nil
+				} else {
+					retainedEmitted = emitted[droppedFromEmitted:]
+				}
+			}
+			remaining := copy(hub.history, hub.history[trimCount:])
+			clear(hub.history[remaining:])
+			hub.history = hub.history[:remaining]
+		}
+	}
+
+	var evictedFromKV []ChangeEvent
+	if len(evictedPersisted) > 0 && !hub.persistedUpTo.IsZero() {
+		for i := range evictedPersisted {
+			if evictedPersisted[i].Token.Compare(hub.persistedUpTo) <= 0 {
+				evictedFromKV = append(evictedFromKV, evictedPersisted[i])
+			}
+		}
+	}
+	if hub.historyPersist {
+		if err := hub.persistDeltaLocked(m, retainedEmitted, evictedFromKV); err != nil {
+			if hub.lastToken.Compare(hub.trimmedThrough) > 0 {
+				hub.trimmedThrough = hub.lastToken
+			}
+			clear(hub.history)
+			hub.history = hub.history[:0]
+			hub.persistDirty = true
+		} else {
+			hub.persistDirty = false
+		}
+	} else if len(evictedFromKV) > 0 {
+		if err := hub.persistDeltaLocked(m, nil, evictedFromKV); err != nil {
+			hub.persistDirty = true
+		}
+	}
+
+	for w := range hub.watchers {
+		for i := range emitted {
+			if matchesWatchEvent(w.collection, w.collectionPrefix, emitted[i]) {
+				w.enqueue(emitted[i])
+			}
+		}
+	}
+}
+
+func (h *changeStreamHub) persistDeltaLocked(m *CollectionManager, added, evicted []ChangeEvent) error {
+	db := m.backendDBForChangeStream()
+	if db == nil || db.IsClosing() {
+		return nil
+	}
+	ops := make([]backenddb.SystemKVOp, 0, len(added)+len(evicted)+1)
+	for i := range evicted {
+		ops = append(ops, backenddb.SystemKVOp{
+			Key:    changeStreamEventKey(evicted[i].Token),
+			Delete: true,
+		})
+	}
+	for i := range added {
+		raw, err := json.Marshal(added[i])
+		if err != nil {
+			return fmt.Errorf("collections: marshal change stream event %s: %w", added[i].Token.EncodeHex(), err)
+		}
+		ops = append(ops, backenddb.SystemKVOp{
+			Key:   changeStreamEventKey(added[i].Token),
+			Value: raw,
+		})
+	}
+	lastCommandWALLSN := h.lastCommandWALLSN
+	if walLSN := currentCommandWALLSN(db); walLSN > lastCommandWALLSN {
+		lastCommandWALLSN = walLSN
+	}
+	meta := changeStreamPersistedMeta{
+		HistoryPersist:    h.historyPersist,
+		LastLSN:           h.lastLSN,
+		LastCommandWALLSN: lastCommandWALLSN,
+		LastToken:         h.lastToken,
+		TrimmedThrough:    h.trimmedThrough,
+		MaxEvents:         h.maxHistory,
+	}
+	rawMeta, err := json.Marshal(meta)
+	if err != nil {
+		return fmt.Errorf("collections: marshal change stream metadata: %w", err)
+	}
+	ops = append(ops, backenddb.SystemKVOp{
+		Key:   []byte(systemChangeStreamMetaKey),
+		Value: rawMeta,
+	})
+	if len(ops) == 0 {
+		return nil
+	}
+	if err := db.ApplySystemOps(ops, db.CommandWALEnabled()); err != nil {
+		return err
+	}
+	h.lastCommandWALLSN = lastCommandWALLSN
+	if len(added) > 0 && added[len(added)-1].Token.Compare(h.persistedUpTo) > 0 {
+		h.persistedUpTo = added[len(added)-1].Token
+	}
+	return nil
+}
+
+func (m *CollectionManager) closeChangeStreams() {
+	if m == nil {
+		return
+	}
+	m.changeStreamInitMu.Lock()
+	hub := m.changeStreams
+	m.changeStreamInitMu.Unlock()
+	if hub == nil {
+		return
+	}
+
+	m.changeStreamCommitMu.Lock()
+	defer m.changeStreamCommitMu.Unlock()
+	hub.mu.Lock()
+	hub.closed = true
+	m.changeStreamActive.Store(false)
+	if !hub.historyPersist {
+		// Record a durable loss boundary so reopening without durable history
+		// fails closed instead of silently skipping mutations committed before
+		// the next Watch.
+		hub.disableCaptureLocked(m)
+	} else if (len(hub.history) > 0 && hub.lastToken.Compare(hub.persistedUpTo) > 0) || hub.persistDirty || currentCommandWALLSN(m.backendDBForChangeStream()) > hub.lastCommandWALLSN {
+		var pending []ChangeEvent
+		for i := range hub.history {
+			if hub.history[i].Token.Compare(hub.persistedUpTo) > 0 {
+				pending = append(pending, hub.history[i])
+			}
+		}
+		if err := hub.persistDeltaLocked(m, pending, nil); err == nil {
+			hub.persistDirty = false
+		}
+	}
+	watchers := make([]*ChangeStream, 0, len(hub.watchers))
+	for w := range hub.watchers {
+		watchers = append(watchers, w)
+		delete(hub.watchers, w)
+	}
+	hub.mu.Unlock()
+
+	for _, w := range watchers {
+		w.mu.Lock()
+		if !w.closed {
+			w.closed = true
+			w.queue = nil
+			w.head = 0
+			close(w.done)
+		}
+		w.mu.Unlock()
+	}
+}
+
+func (c *Collection) currentDocumentFormat() DocumentFormat {
+	if c == nil {
+		return DocumentFormatJSON
+	}
+	if meta := c.meta.Load(); meta != nil && meta.Options.DocumentFormat != "" {
+		return meta.Options.DocumentFormat
+	}
+	return DocumentFormatJSON
+}
+
+func (c *Collection) emitInsertBatchChangeEvents(resultIDs, inputIDs, documents [][]byte) {
+	if c == nil || !c.manager.changeStreamEnabled() || len(documents) == 0 {
+		return
+	}
+	ids := resultIDs
+	if len(ids) != len(documents) {
+		ids = inputIDs
+	}
+	format := c.currentDocumentFormat()
+	drafts := make([]changeEventDraft, len(documents))
+	for i := range documents {
+		var id []byte
+		if i < len(ids) {
+			id = ids[i]
+		}
+		drafts[i] = changeEventDraft{
+			op:             ChangeOpInsert,
+			collection:     c.name,
+			docID:          id,
+			fullDocument:   documents[i],
+			documentFormat: format,
+		}
+	}
+	c.manager.emitChangeEvents(drafts)
+}
+
+func (c *Collection) emitDeleteBatchChangeEvents(ids [][]byte) {
+	if c == nil || !c.manager.changeStreamEnabled() || len(ids) == 0 {
+		return
+	}
+	format := c.currentDocumentFormat()
+	drafts := make([]changeEventDraft, len(ids))
+	for i, id := range ids {
+		drafts[i] = changeEventDraft{
+			op:             ChangeOpDelete,
+			collection:     c.name,
+			docID:          id,
+			documentFormat: format,
+		}
+	}
+	c.manager.emitChangeEvents(drafts)
+}
+
+func (g *nativeJSONTxnBinding) changeStreamUpdateDocs(id []byte) (priorDoc, updatedDoc []byte) {
+	if g == nil || len(id) == 0 {
+		return nil, nil
+	}
+	if row := g.rows.find(id); row != nil {
+		return row.opening, row.current
+	}
+	if img, ok := g.typedUpdateImages[string(id)]; ok {
+		return img.prior, img.updated
+	}
+	return nil, nil
+}
+
+func (c *Collection) buildUpdateBatchChangeEvents(g *nativeJSONTxnBinding, items []UpdateBatchItem, results []UpdateBatchResult) []changeEventDraft {
+	if c == nil || len(items) == 0 || len(results) != len(items) {
+		return nil
+	}
+	format := c.currentDocumentFormat()
+	var drafts []changeEventDraft
+	for i, res := range results {
+		if res.Modified {
+			priorDoc, updatedDoc := g.changeStreamUpdateDocs(items[i].DocumentID)
+			drafts = append(drafts, changeEventDraft{
+				op:             ChangeOpUpdate,
+				collection:     c.name,
+				docID:          items[i].DocumentID,
+				fullDocument:   bytes.Clone(updatedDoc),
+				priorDocument:  bytes.Clone(priorDoc),
+				documentFormat: format,
+			})
+		}
+	}
+	return drafts
+}
+
+func (c *Collection) buildBSONSetBatchChangeEvents(g *nativeJSONTxnBinding, items []BSONSetUpdateBatchItem, results []UpdateBatchResult) []changeEventDraft {
+	if c == nil || len(items) == 0 || len(results) != len(items) {
+		return nil
+	}
+	format := c.currentDocumentFormat()
+	var drafts []changeEventDraft
+	for i, res := range results {
+		if res.Modified {
+			priorDoc, updatedDoc := g.changeStreamUpdateDocs(items[i].DocumentID)
+			drafts = append(drafts, changeEventDraft{
+				op:             ChangeOpUpdate,
+				collection:     c.name,
+				docID:          items[i].DocumentID,
+				fullDocument:   bytes.Clone(updatedDoc),
+				priorDocument:  bytes.Clone(priorDoc),
+				documentFormat: format,
+			})
+		}
+	}
+	return drafts
+}
+
+func (c *Collection) buildTemplateV1PatchBatchChangeEvents(g *nativeJSONTxnBinding, items []TemplateV1PatchBatchItem, results []UpdateBatchResult) []changeEventDraft {
+	if c == nil || len(items) == 0 || len(results) != len(items) {
+		return nil
+	}
+	format := c.currentDocumentFormat()
+	var drafts []changeEventDraft
+	for i, res := range results {
+		if res.Modified {
+			priorDoc, updatedDoc := g.changeStreamUpdateDocs(items[i].DocumentID)
+			drafts = append(drafts, changeEventDraft{
+				op:             ChangeOpUpdate,
+				collection:     c.name,
+				docID:          items[i].DocumentID,
+				fullDocument:   bytes.Clone(updatedDoc),
+				priorDocument:  bytes.Clone(priorDoc),
+				documentFormat: format,
+			})
+		}
+	}
+	return drafts
+}
+
+func (c *Collection) emitUpdateBatchOwnedChangeEvents(items []updateBatchItem, results []UpdateBatchResult, priorDocs, updatedDocs [][]byte) {
+	if c == nil || !c.manager.changeStreamEnabled() || len(items) == 0 || len(results) != len(items) {
+		return
+	}
+	format := c.currentDocumentFormat()
+	drafts := make([]changeEventDraft, 0, len(items))
+	for i := range items {
+		if !results[i].Modified {
+			continue
+		}
+		op := items[i].changeOp
+		if op == "" {
+			op = ChangeOpUpdate
+		}
+		fullDoc := items[i].replaceDoc
+		if len(fullDoc) == 0 && i < len(updatedDocs) {
+			fullDoc = updatedDocs[i]
+		}
+		var priorDoc []byte
+		if op == ChangeOpUpdate && i < len(priorDocs) {
+			priorDoc = priorDocs[i]
+		}
+		drafts = append(drafts, changeEventDraft{
+			op:             op,
+			collection:     c.name,
+			docID:          items[i].DocumentID,
+			fullDocument:   fullDoc,
+			priorDocument:  priorDoc,
+			documentFormat: format,
+		})
+	}
+	if len(drafts) > 0 {
+		c.manager.emitChangeEvents(drafts)
+	}
+}
+
+func (c *Collection) buildSourceReplacementChangeEvents(plan *sourceReplacementPlan, nextCatalog *collectionCatalog) []changeEventDraft {
+	if c == nil || plan == nil || (len(plan.deleteColumnDocs) == 0 && len(plan.insertColumnDocs) == 0) {
+		return nil
+	}
+	format := c.currentDocumentFormat()
+	drafts := make([]changeEventDraft, 0, len(plan.deleteColumnDocs)+len(plan.insertColumnDocs))
+
+	var deletedIDs map[string]struct{}
+	if len(plan.deleteColumnDocs) > 0 {
+		deletedIDs = make(map[string]struct{}, len(plan.deleteColumnDocs))
+		for _, doc := range plan.deleteColumnDocs {
+			deletedIDs[string(doc.ID)] = struct{}{}
+		}
+	}
+	var insertedIDs map[string]struct{}
+	if len(plan.deleteColumnDocs) > 0 && len(plan.insertColumnDocs) > 0 {
+		insertedIDs = make(map[string]struct{}, len(plan.insertColumnDocs))
+		for _, doc := range plan.insertColumnDocs {
+			insertedIDs[string(doc.ID)] = struct{}{}
+		}
+	}
+	for _, doc := range plan.deleteColumnDocs {
+		if _, replaced := insertedIDs[string(doc.ID)]; replaced {
+			continue
+		}
+		drafts = append(drafts, changeEventDraft{
+			op:             ChangeOpDelete,
+			collection:     c.name,
+			docID:          doc.ID,
+			documentFormat: format,
+		})
+	}
+	var postSnap *backenddb.Snapshot
+	defer func() {
+		if postSnap != nil {
+			_ = postSnap.Close()
+		}
+	}()
+	for _, doc := range plan.insertColumnDocs {
+		op := ChangeOpInsert
+		if _, replaced := deletedIDs[string(doc.ID)]; replaced {
+			op = ChangeOpReplace
+		}
+		fullDoc := doc.Document
+		docFormat := format
+		if doc.declaredValuesReady && nextCatalog != nil && c.db != nil {
+			if postSnap == nil {
+				postSnap = c.db.AcquireSnapshot()
+				if postSnap != nil {
+					postSnap.DetachForegroundRead()
+				}
+			}
+			if postSnap != nil {
+				if reconstructed, err := c.reconstructColumnDocumentAtSnapshot(postSnap, nextCatalog, doc.ID, doc.Document); err == nil {
+					fullDoc = reconstructed
+					docFormat = DocumentFormatJSON
+				}
+			}
+		}
+		drafts = append(drafts, changeEventDraft{
+			op:             op,
+			collection:     c.name,
+			docID:          doc.ID,
+			fullDocument:   fullDoc,
+			documentFormat: docFormat,
+		})
+	}
+	return drafts
+}
+
+func (r *NativeJSONRead) reconstructTypedBatchChangeDocuments(ids, retained [][]byte, columns []TypedColumnBatch) [][]byte {
+	if r == nil || len(ids) == 0 || len(ids) != len(retained) {
+		return retained
+	}
+	p, err := newTrustedTypedProjection(r.meta, ids, retained, columns)
+	if err != nil {
+		return retained
+	}
+	docs := make([][]byte, len(retained))
+	for i, id := range ids {
+		row := columnDeclaredRow{Values: p.typedRows[string(id)]}
+		if full, err := r.reconstructPendingTyped(&row, retained[i]); err == nil {
+			docs[i] = full
+			continue
+		}
+		docs[i] = retained[i]
+	}
+	return docs
+}
+
+func (c *Collection) emitReplaceTypedBatchChangeEvents(ids, retained [][]byte, results []UpdateBatchResult) {
+	if c == nil || !c.manager.changeStreamEnabled() || len(ids) == 0 || len(results) != len(ids) {
+		return
+	}
+	format := c.currentDocumentFormat()
+	var drafts []changeEventDraft
+	for i, res := range results {
+		if !res.Modified {
+			continue
+		}
+		var doc []byte
+		if i < len(retained) {
+			doc = retained[i]
+		}
+		drafts = append(drafts, changeEventDraft{
+			op:             ChangeOpReplace,
+			collection:     c.name,
+			docID:          ids[i],
+			fullDocument:   doc,
+			documentFormat: format,
+		})
+	}
+	if len(drafts) > 0 {
+		c.manager.emitChangeEvents(drafts)
+	}
+}
+
+func (c *Collection) buildReplaceTypedSourceChangeEvents(g *nativeJSONTxnBinding, deleted, ids, retained [][]byte, results []UpdateBatchResult, upsert bool) []changeEventDraft {
+	if c == nil || (len(deleted) == 0 && len(ids) == 0) {
+		return nil
+	}
+	format := c.currentDocumentFormat()
+	drafts := make([]changeEventDraft, 0, len(deleted)+len(ids))
+	if !upsert {
+		var replacedIDs map[string]struct{}
+		if len(deleted) > 0 && len(ids) > 0 {
+			replacedIDs = make(map[string]struct{}, len(ids))
+			for _, id := range ids {
+				replacedIDs[string(id)] = struct{}{}
+			}
+		}
+		for _, id := range deleted {
+			if _, ok := replacedIDs[string(id)]; ok {
+				continue
+			}
+			if g != nil {
+				found, _, err := g.probe.typedRowEqual(id, nil, nil)
+				if err != nil || !found {
+					continue
+				}
+			}
+			drafts = append(drafts, changeEventDraft{
+				op:             ChangeOpDelete,
+				collection:     c.name,
+				docID:          id,
+				documentFormat: format,
+			})
+		}
+		for i, id := range ids {
+			op := ChangeOpInsert
+			if i < len(results) && results[i].Matched {
+				op = ChangeOpReplace
+			}
+			var doc []byte
+			if i < len(retained) {
+				doc = retained[i]
+			}
+			drafts = append(drafts, changeEventDraft{
+				op:             op,
+				collection:     c.name,
+				docID:          id,
+				fullDocument:   doc,
+				documentFormat: format,
+			})
+		}
+		return drafts
+	}
+	for i, id := range ids {
+		matched := i < len(results) && results[i].Matched
+		if matched && !results[i].Modified {
+			continue
+		}
+		op := ChangeOpInsert
+		if matched {
+			op = ChangeOpReplace
+		}
+		var doc []byte
+		if i < len(retained) {
+			doc = retained[i]
+		}
+		drafts = append(drafts, changeEventDraft{
+			op:             op,
+			collection:     c.name,
+			docID:          id,
+			fullDocument:   doc,
+			documentFormat: format,
+		})
+	}
+	return drafts
+}
+
+// EmitDropDatabaseChangeEvent atomically emits a dropDatabase event followed by
+// a database-scoped invalidate event so database-wide change streams terminate
+// with a resumable invalidation boundary.
+func (m *CollectionManager) EmitDropDatabaseChangeEvent(dbName string) {
+	if m == nil || dbName == "" {
+		return
+	}
+	prefix := dbName
+	if !strings.HasSuffix(prefix, ".") {
+		prefix += "."
+	}
+	csCaptured, csExclusive := m.enterChangeStreamCommit()
+	if csCaptured {
+		drafts := []changeEventDraft{
+			{
+				op:         ChangeOpDropDatabase,
+				collection: prefix,
+			},
+			{
+				op:         ChangeOpInvalidate,
+				collection: prefix,
+			},
+		}
+		m.emitChangeEvents(drafts)
+	}
+	m.exitChangeStreamCommit(csExclusive)
+}

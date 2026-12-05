@@ -52,6 +52,7 @@ func (t *NativeJSONTxn) stageNativeTypedUpdate(g *nativeJSONTxnBinding, items []
 			return nil, err
 		}
 		results[i].Matched = true
+		priorDoc := bytes.Clone(current)
 		document, modified, err := callCollectionUpdateCallback(item.Update, current)
 		current = nil
 		if err != nil {
@@ -70,6 +71,19 @@ func (t *NativeJSONTxn) stageNativeTypedUpdate(g *nativeJSONTxnBinding, items []
 		ownedDocument := bytes.Clone(document)
 		if err = t.validateNativeTypedUpdateReplacement(g, item.DocumentID, ownedDocument); err != nil {
 			return nil, updateBatchItemError(i, err)
+		}
+		if g.typedUpdateImages == nil {
+			g.typedUpdateImages = make(map[string]nativeTypedUpdateImage, len(items))
+		}
+		idKey := string(item.DocumentID)
+		if prev, ok := g.typedUpdateImages[idKey]; ok {
+			prev.updated = ownedDocument
+			g.typedUpdateImages[idKey] = prev
+		} else {
+			g.typedUpdateImages[idKey] = nativeTypedUpdateImage{
+				prior:   priorDoc,
+				updated: ownedDocument,
+			}
 		}
 		ids = append(ids, item.DocumentID)
 		documents = append(documents, ownedDocument)

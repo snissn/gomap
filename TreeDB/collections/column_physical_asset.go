@@ -61,6 +61,7 @@ type trustedFloat32Projection struct {
 	preparedRetainedDocuments []commitlog.CollectionDocument
 	preparedRetainedJSON      [][]byte
 	vectorRowsByID            map[string]int
+	reconstructDoc            func(retained []byte, values []columnDeclaredValue) ([]byte, error)
 }
 
 func newTrustedFloat32Projection(ids, documents [][]byte, column string, metric VectorMetric, vectors [][]float32, retainedJSON [][]byte) (*trustedFloat32Projection, error) {

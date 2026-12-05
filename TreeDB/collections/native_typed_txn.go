@@ -384,7 +384,18 @@ func (c *Collection) nativeInsertTypedBatch(ids, retained [][]byte, columns []Ty
 		return nil, stats, err
 	}
 	if len(tx.members) != 0 {
-		if err = tx.Commit(); err != nil {
+		csCaptured, csExclusive := c.manager.enterChangeStreamCommit()
+		var docs [][]byte
+		if csCaptured && len(ids) > 0 {
+			docs = tx.bindings[0].probe.reconstructTypedBatchChangeDocuments(ids, retained, columns)
+		}
+		err = tx.Commit()
+		accepted := err == nil || backenddb.CommitPublicationAccepted(err) || errors.Is(err, ErrCommitAmbiguous)
+		if accepted && csCaptured && len(ids) > 0 {
+			c.emitInsertBatchChangeEvents(nil, ids, docs)
+		}
+		c.manager.exitChangeStreamCommit(csExclusive)
+		if err != nil {
 			return nil, stats, err
 		}
 	}
@@ -405,7 +416,17 @@ func (c *Collection) nativeReplaceTypedBatch(ids, retained [][]byte, columns []T
 		return nil, err
 	}
 	if len(tx.members) != 0 {
+		csCaptured, csExclusive := c.manager.enterChangeStreamCommit()
+		var docs [][]byte
+		if csCaptured {
+			docs = tx.bindings[0].probe.reconstructTypedBatchChangeDocuments(ids, retained, columns)
+		}
 		err = tx.Commit()
+		accepted := err == nil || backenddb.CommitPublicationAccepted(err) || errors.Is(err, ErrCommitAmbiguous)
+		if accepted && csCaptured {
+			c.emitReplaceTypedBatchChangeEvents(ids, docs, results)
+		}
+		c.manager.exitChangeStreamCommit(csExclusive)
 	}
 	return results, err
 }
@@ -418,7 +439,7 @@ func (c *Collection) nativeReplaceTypedSource(deleted, ids, retained [][]byte, c
 		return 0, err
 	}
 	defer func() { resultErr = errors.Join(resultErr, tx.Close()) }()
-	_, matched, err = tx.stageNativeTypedBatch(&tx.bindings[0], ids, retained, columns, deleted, commitlog.CommandKindCollectionReplaceSourceByID, upsert)
+	results, matched, err := tx.stageNativeTypedBatch(&tx.bindings[0], ids, retained, columns, deleted, commitlog.CommandKindCollectionReplaceSourceByID, upsert)
 	if err != nil {
 		return 0, err
 	}
@@ -426,7 +447,18 @@ func (c *Collection) nativeReplaceTypedSource(deleted, ids, retained [][]byte, c
 		stats.Documents = len(ids)
 	}
 	if len(tx.members) != 0 {
+		csCaptured, csExclusive := c.manager.enterChangeStreamCommit()
+		var drafts []changeEventDraft
+		if csCaptured {
+			docs := tx.bindings[0].probe.reconstructTypedBatchChangeDocuments(ids, retained, columns)
+			drafts = c.buildReplaceTypedSourceChangeEvents(&tx.bindings[0], deleted, ids, docs, results, upsert)
+		}
 		err = tx.Commit()
+		accepted := err == nil || backenddb.CommitPublicationAccepted(err) || errors.Is(err, ErrCommitAmbiguous)
+		if accepted && len(drafts) > 0 {
+			c.manager.emitChangeEvents(drafts)
+		}
+		c.manager.exitChangeStreamCommit(csExclusive)
 	}
 	return matched, err
 }

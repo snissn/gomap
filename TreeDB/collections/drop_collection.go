@@ -70,7 +70,13 @@ func (m *CollectionManager) dropCollectionWithCommandWALIntent(name string, repl
 		return false, fmt.Errorf("collections: collection name must be non-empty")
 	}
 	if m.nativeJSON != nil && replay == nil {
-		return m.nativeJSON.DropCollection(name)
+		csCaptured, csExclusive := m.enterChangeStreamCommit()
+		dropped, err := m.nativeJSON.DropCollection(name)
+		if err == nil && dropped && csCaptured {
+			m.emitDropCollectionChangeEvent(name)
+		}
+		m.exitChangeStreamCommit(csExclusive)
+		return dropped, err
 	}
 	if m.db == nil {
 		return false, fmt.Errorf("collections: nil manager")
@@ -256,8 +262,9 @@ func (m *CollectionManager) dropCollectionWithCommandWALIntent(name string, repl
 		return bytes.Compare(entries[i].key, entries[j].key) < 0
 	})
 
+	var intent *backenddb.CommandWALIntent
 	if m.db.CommandWALEnabled() || replay != nil {
-		intent := replay
+		intent = replay
 		if intent == nil {
 			intent, err = m.db.NewCommandWALIntent(
 				commitlog.CommandKindCatalogDropCollection,
@@ -269,30 +276,37 @@ func (m *CollectionManager) dropCollectionWithCommandWALIntent(name string, repl
 				return false, err
 			}
 		}
-		if err := m.withCommandWALPublishCoordinatorForIntent(intent, func() error {
-			_, _, publishErr := m.db.PublishStagedOrderedRootDeltaGroupWithPreflightCommandWALContextAndSystemDeltaBuilder(nil, nil, intent, func(_ backenddb.CommandWALPublishContext, _ []uint64) (iterator.UnsafeIterator, error) {
+	}
+	var csCaptured, csExclusive bool
+	if replay == nil {
+		csCaptured, csExclusive = m.enterChangeStreamCommit()
+	}
+	var publishErr error
+	if intent != nil {
+		publishErr = m.withCommandWALPublishCoordinatorForIntent(intent, func() error {
+			_, _, err := m.db.PublishStagedOrderedRootDeltaGroupWithPreflightCommandWALContextAndSystemDeltaBuilder(nil, nil, intent, func(_ backenddb.CommandWALPublishContext, _ []uint64) (iterator.UnsafeIterator, error) {
 				return &systemTargetIterator{entries: entries}, nil
 			})
-			return publishErr
-		}); err != nil {
-			if backenddb.CommitPublicationAccepted(err) || errors.Is(err, ErrCommitAmbiguous) {
-				if countCoord := collectionSchemaCoordinatorForDBCollection(m.db, name); countCoord != nil {
-					countCoord.liveDocCount.invalidate()
-				}
-			}
-			return false, err
-		}
+			return err
+		})
 	} else {
-		if _, _, err := m.db.PublishOrderedRootDeltaGroupWithSystemDeltaBuilder(nil, func([]uint64) (iterator.UnsafeIterator, error) {
+		_, _, publishErr = m.db.PublishOrderedRootDeltaGroupWithSystemDeltaBuilder(nil, func([]uint64) (iterator.UnsafeIterator, error) {
 			return &systemTargetIterator{entries: entries}, nil
-		}); err != nil {
-			if backenddb.CommitPublicationAccepted(err) || errors.Is(err, ErrCommitAmbiguous) {
-				if countCoord := collectionSchemaCoordinatorForDBCollection(m.db, name); countCoord != nil {
-					countCoord.liveDocCount.invalidate()
-				}
-			}
-			return false, err
+		})
+	}
+	if replay == nil {
+		if (publishErr == nil || backenddb.CommitPublicationAccepted(publishErr) || errors.Is(publishErr, ErrCommitAmbiguous)) && csCaptured {
+			m.emitDropCollectionChangeEvent(name)
 		}
+		m.exitChangeStreamCommit(csExclusive)
+	}
+	if publishErr != nil {
+		if backenddb.CommitPublicationAccepted(publishErr) || errors.Is(publishErr, ErrCommitAmbiguous) {
+			if countCoord := collectionSchemaCoordinatorForDBCollection(m.db, name); countCoord != nil {
+				countCoord.liveDocCount.invalidate()
+			}
+		}
+		return false, publishErr
 	}
 	if countCoord := collectionSchemaCoordinatorForDBCollection(m.db, name); countCoord != nil {
 		countCoord.liveDocCount.invalidate()
