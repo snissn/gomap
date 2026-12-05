@@ -1,6 +1,7 @@
 package commitlog
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"os"
@@ -521,6 +522,273 @@ func TestCommandJournalPoolRecoveryVerifiesActiveDescriptorIdentity(t *testing.T
 	}
 	if err := reopened.Close(); err != nil {
 		t.Fatalf("close reopened: %v", err)
+	}
+}
+
+func TestCommandJournalPoolFixedWALCoveredAndUncoveredTerminalTail(t *testing.T) {
+	if !FixedWALCreationSupported() {
+		t.Skip("fixed-container publication is unsupported on this platform")
+	}
+	dir := t.TempDir()
+	poolOpts := CommandJournalPoolOptions{
+		CommandJournalOptions: CommandJournalOptions{
+			SegmentTargetBytes: 256 << 10,
+		},
+		Lanes: 2,
+	}
+	pool, err := openCommandJournalPool(dir, poolOpts, false)
+	if err != nil {
+		t.Fatalf("openCommandJournalPool: %v", err)
+	}
+	fixed, err := pool.HasFixedWriter()
+	if err != nil || !fixed {
+		_ = pool.Close()
+		t.Fatalf("HasFixedWriter=%v err=%v want true", fixed, err)
+	}
+	p0 := testRawKVPayload(t, "fixed-k0", "fixed-v0")
+	lsn0, _, err := pool.AppendCommandOnLane(0, testPoolEnvelope(p0, true), CommandAppendOptions{
+		ImmutableHooks: true,
+		TrustedPayload: true,
+	}, true, nil, nil)
+	if err != nil {
+		_ = pool.Close()
+		t.Fatalf("append lane 0: %v", err)
+	}
+	// Write a complete frame on lane 1, then a relaxed frame on lane 1 that we
+	// will turn into a recognizable incomplete terminal extent.
+	p1 := testRawKVPayload(t, "fixed-k1", "fixed-v1")
+	lsn1, _, err := pool.AppendCommandOnLane(1, testPoolEnvelope(p1, true), CommandAppendOptions{
+		ImmutableHooks: true,
+		TrustedPayload: true,
+	}, true, nil, nil)
+	if err != nil {
+		_ = pool.Close()
+		t.Fatalf("append lane 1 complete: %v", err)
+	}
+	if err := pool.FlushObserved(true); err != nil {
+		_ = pool.Close()
+		t.Fatalf("FlushObserved: %v", err)
+	}
+	largeVal := strings.Repeat("x", 8<<10)
+	pTail := testRawKVPayload(t, "fixed-tail", largeVal)
+	tailLSN, _, err := pool.AppendCommandOnLane(1, testPoolEnvelope(pTail, false), CommandAppendOptions{
+		ImmutableHooks: true,
+		TrustedPayload: true,
+	}, false, nil, nil)
+	if err != nil {
+		_ = pool.Close()
+		t.Fatalf("append lane 1 tail: %v", err)
+	}
+	lane1Path := pool.LanePath(1)
+	if err := pool.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	// Corrupt the final extent on lane 1 into a recognizable incomplete relaxed
+	// extent (intact V2 identity, corrupted body byte, zeroed footer).
+	f, err := os.Open(lane1Path)
+	if err != nil {
+		t.Fatalf("open lane 1: %v", err)
+	}
+	state, _, err := loadFixedWAL(f)
+	_ = f.Close()
+	if err != nil || len(state.extents) < 2 {
+		t.Fatalf("loadFixedWAL lane 1: state=%v err=%v", state, err)
+	}
+	lastExtent := state.extents[len(state.extents)-1]
+	wantCompleteEnd := lastExtent.logical
+	image, err := os.ReadFile(lane1Path)
+	if err != nil {
+		t.Fatalf("read lane 1: %v", err)
+	}
+	image[lastExtent.physical+fixedWALWitnessSize+lastExtent.length-1] ^= 0xff
+	clear(image[lastExtent.end-fixedWALWitnessSize : lastExtent.end])
+	if err := os.WriteFile(lane1Path, image, 0o600); err != nil {
+		t.Fatalf("write torn lane 1: %v", err)
+	}
+
+	// 1. Uncovered tail (InitialLSN == tailLSN - 1) must fail closed without
+	// mutating the on-disk container.
+	uncoveredOpts := poolOpts
+	uncoveredOpts.InitialLSN = tailLSN - 1
+	uncoveredOpts.AllowCoveredActiveTerminalTails = true
+	if p, err := openCommandJournalPool(dir, uncoveredOpts, false); err == nil {
+		_ = p.Close()
+		t.Fatalf("reopen with uncovered fixed-WAL tail (InitialLSN=%d tailLSN=%d) unexpectedly succeeded", uncoveredOpts.InitialLSN, tailLSN)
+	}
+	afterUncovered, err := os.ReadFile(lane1Path)
+	if err != nil || !bytes.Equal(afterUncovered, image) {
+		t.Fatalf("uncovered fixed-WAL reopen mutated lane 1 image (err=%v)", err)
+	}
+
+	// 2. Covered tail with AllowCoveredActiveTerminalTails=false must also fail
+	// closed without mutating disk.
+	disallowedOpts := poolOpts
+	disallowedOpts.InitialLSN = tailLSN
+	disallowedOpts.AllowCoveredActiveTerminalTails = false
+	if p, err := openCommandJournalPool(dir, disallowedOpts, false); err == nil {
+		_ = p.Close()
+		t.Fatalf("reopen with AllowCoveredActiveTerminalTails=false unexpectedly succeeded")
+	}
+	afterDisallowed, err := os.ReadFile(lane1Path)
+	if err != nil || !bytes.Equal(afterDisallowed, image) {
+		t.Fatalf("disallowed fixed-WAL reopen mutated lane 1 image (err=%v)", err)
+	}
+
+	// 3. Covered tail (InitialLSN == tailLSN) with AllowCoveredActiveTerminalTails=true
+	// must atomically repair the fixed-WAL container and allow subsequent writes.
+	coveredOpts := poolOpts
+	coveredOpts.InitialLSN = tailLSN
+	coveredOpts.AllowCoveredActiveTerminalTails = true
+	reopened, err := openCommandJournalPool(dir, coveredOpts, false)
+	if err != nil {
+		t.Fatalf("reopen with covered fixed-WAL tail failed: %v", err)
+	}
+	if got := reopened.NextLSN(); got != tailLSN+1 {
+		_ = reopened.Close()
+		t.Fatalf("reopened NextLSN=%d want %d (lsn0=%d lsn1=%d)", got, tailLSN+1, lsn0, lsn1)
+	}
+	if ok, err := reopened.HasFixedWriter(); err != nil || !ok {
+		_ = reopened.Close()
+		t.Fatalf("reopened HasFixedWriter=%v err=%v want true", ok, err)
+	}
+
+	// Verify the repaired fixed-WAL container has zero incomplete extents and
+	// exact retained logical size == wantCompleteEnd before appending new frames.
+	rf, err := os.Open(lane1Path)
+	if err != nil {
+		_ = reopened.Close()
+		t.Fatalf("open repaired lane 1: %v", err)
+	}
+	repairedState, _, err := loadFixedWAL(rf)
+	_ = rf.Close()
+	if err != nil {
+		_ = reopened.Close()
+		t.Fatalf("loadFixedWAL repaired lane 1: %v", err)
+	}
+	if len(repairedState.incomplete) != 0 || repairedState.logical != wantCompleteEnd {
+		_ = reopened.Close()
+		t.Fatalf("repaired fixed WAL incomplete=%d logical=%d want 0 and %d", len(repairedState.incomplete), repairedState.logical, wantCompleteEnd)
+	}
+
+	// Append on both lanes and reopen cleanly.
+	pNext := testRawKVPayload(t, "after-fixed-repair", "ok")
+	nextLSN, _, err := reopened.AppendCommandOnLane(1, testPoolEnvelope(pNext, true), CommandAppendOptions{
+		ImmutableHooks: true,
+		TrustedPayload: true,
+	}, true, nil, nil)
+	if err != nil {
+		_ = reopened.Close()
+		t.Fatalf("append after fixed repair: %v", err)
+	}
+	if nextLSN <= tailLSN {
+		_ = reopened.Close()
+		t.Fatalf("nextLSN=%d want > %d", nextLSN, tailLSN)
+	}
+	if err := reopened.Close(); err != nil {
+		t.Fatalf("close reopened: %v", err)
+	}
+
+	finalPool, err := openCommandJournalPool(dir, CommandJournalPoolOptions{
+		CommandJournalOptions: CommandJournalOptions{
+			SegmentTargetBytes: 256 << 10,
+			InitialLSN:         tailLSN,
+		},
+		Lanes: 2,
+	}, false)
+	if err != nil {
+		t.Fatalf("final reopen after fixed repair: %v", err)
+	}
+	if err := finalPool.Close(); err != nil {
+		t.Fatalf("close final pool: %v", err)
+	}
+}
+
+func TestCommandJournalPoolStreamCoveredAndUncoveredTerminalTail(t *testing.T) {
+	dir := t.TempDir()
+	segPath := filepath.Join(dir, CommandSegmentName(0, 1))
+	w, err := NewWriter(segPath)
+	if err != nil {
+		t.Fatalf("NewWriter: %v", err)
+	}
+	p1 := testRawKVPayload(t, "stream-k1", "stream-v1")
+	env1 := testPoolEnvelope(p1, true)
+	env1.LSN = 1
+	if err := w.AppendCommand(env1); err != nil {
+		_ = w.Close()
+		t.Fatalf("AppendCommand 1: %v", err)
+	}
+	if err := w.Flush(); err != nil {
+		_ = w.Close()
+		t.Fatalf("Flush 1: %v", err)
+	}
+	info1, err := os.Stat(segPath)
+	if err != nil {
+		_ = w.Close()
+		t.Fatalf("Stat 1: %v", err)
+	}
+	completeEnd := info1.Size()
+
+	// Append a second frame (LSN 2), then truncate its final 4 bytes to create
+	// a recognizable torn stream tail with tailLSN == 2.
+	p2 := testRawKVPayload(t, "stream-k2", strings.Repeat("z", 128))
+	env2 := testPoolEnvelope(p2, false)
+	env2.LSN = 2
+	if err := w.AppendCommand(env2); err != nil {
+		_ = w.Close()
+		t.Fatalf("AppendCommand 2: %v", err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatalf("Close writer: %v", err)
+	}
+	info2, err := os.Stat(segPath)
+	if err != nil {
+		t.Fatalf("Stat 2: %v", err)
+	}
+	if err := os.Truncate(segPath, info2.Size()-4); err != nil {
+		t.Fatalf("Truncate torn tail: %v", err)
+	}
+	tornImage, err := os.ReadFile(segPath)
+	if err != nil {
+		t.Fatalf("ReadFile torn: %v", err)
+	}
+
+	// Uncovered tail (InitialLSN=1, tailLSN=2 == InitialLSN+1) must fail closed
+	// without mutating the segment.
+	if p, err := OpenCommandJournalPool(dir, CommandJournalPoolOptions{
+		CommandJournalOptions:           CommandJournalOptions{InitialLSN: 1},
+		Lanes:                           4,
+		AllowCoveredActiveTerminalTails: true,
+	}); err == nil {
+		_ = p.Close()
+		t.Fatalf("reopen with uncovered stream tail unexpectedly succeeded")
+	}
+	afterUncovered, err := os.ReadFile(segPath)
+	if err != nil || !bytes.Equal(afterUncovered, tornImage) {
+		t.Fatalf("uncovered stream reopen mutated segment (err=%v)", err)
+	}
+
+	// Covered tail (InitialLSN=2, tailLSN=2 <= InitialLSN) must trim in place
+	// and reopen cleanly with 4 lanes.
+	reopened, err := OpenCommandJournalPool(dir, CommandJournalPoolOptions{
+		CommandJournalOptions:           CommandJournalOptions{InitialLSN: 2},
+		Lanes:                           4,
+		AllowCoveredActiveTerminalTails: true,
+	})
+	if err != nil {
+		t.Fatalf("reopen with covered stream tail failed: %v", err)
+	}
+	trimmedInfo, err := os.Stat(segPath)
+	if err != nil {
+		_ = reopened.Close()
+		t.Fatalf("Stat trimmed: %v", err)
+	}
+	if trimmedInfo.Size() != completeEnd {
+		_ = reopened.Close()
+		t.Fatalf("trimmed size=%d want %d", trimmedInfo.Size(), completeEnd)
+	}
+	if err := reopened.Close(); err != nil {
+		t.Fatalf("Close reopened: %v", err)
 	}
 }
 

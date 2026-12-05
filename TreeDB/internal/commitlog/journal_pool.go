@@ -55,7 +55,10 @@ type CommandJournalPoolOptions struct {
 
 	// AllowCoveredActiveTerminalTails permits target active lane segments whose
 	// highest complete frame is already covered by InitialLSN to carry a
-	// recognizable terminal tail that openCommandJournalWithOwner will truncate.
+	// recognizable covered terminal tail. Stream segments are truncated and
+	// synced in place on the scanned descriptor; fixed-WAL containers are
+	// atomically repaired via TruncateLogicalFile (failing closed on platforms
+	// without atomic namespace persistence such as Windows).
 	AllowCoveredActiveTerminalTails bool
 }
 
@@ -410,6 +413,9 @@ func scanCommandSegmentV2FromFile(f *os.File, opts Options, onLSN func(uint64) e
 		if err != nil {
 			var partial *CommandWALIncompleteFrame
 			if errors.As(err, &partial) {
+				if isFixed && partial.EndOffset != logicalSize {
+					return 0, typed, completeEnd, logicalSize, 0, isFixed, fmt.Errorf("%w: non-terminal incomplete fixed WAL extent", ErrCorrupt)
+				}
 				validEnd := start
 				if logicalSize > 0 && validEnd >= logicalSize {
 					validEnd = logicalSize - 1
@@ -605,25 +611,44 @@ func commandJournalPoolInitialScan(
 			return res, fmt.Errorf("commitlog: scan command journal segment %s: %w", seg.name, err)
 		}
 		if completeEnd < logicalSize {
-			coveredActiveTail := allowCoveredActiveTerminalTails && isTargetActive && !isFixed &&
+			coveredActiveTail := allowCoveredActiveTerminalTails && isTargetActive &&
 				(!typed || maxLSN <= opts.InitialLSN) && tailLSN != 0 && tailLSN <= opts.InitialLSN
 			if !coveredActiveTail {
 				_ = segFile.Close()
 				cleanupHandles()
 				return res, fmt.Errorf("commitlog: incomplete command journal segment %s: valid=%d size=%d", seg.name, completeEnd, logicalSize)
 			}
-			// Truncate and sync the covered stream terminal tail directly on the
-			// scanned descriptor so the reopened stream writer never appends
-			// after torn tail bytes.
-			if truncErr := segFile.Truncate(completeEnd); truncErr != nil {
-				_ = segFile.Close()
-				cleanupHandles()
-				return res, fmt.Errorf("commitlog: truncate covered command journal tail %s: %w", seg.name, truncErr)
-			}
-			if syncErr := segFile.Sync(); syncErr != nil {
-				_ = segFile.Close()
-				cleanupHandles()
-				return res, fmt.Errorf("commitlog: sync truncated command journal tail %s: %w", seg.name, syncErr)
+			if isFixed {
+				// Fixed-WAL containers cannot be truncated in place; atomically
+				// publish a fully synced replacement retaining complete extents
+				// and a zeroed reserve. Fails closed on platforms where atomic
+				// fixed-WAL publication is unsupported (e.g. Windows).
+				if truncErr := TruncateLogicalFile(&segFile, completeEnd); truncErr != nil {
+					_ = segFile.Close()
+					cleanupHandles()
+					return res, fmt.Errorf("commitlog: repair covered fixed command journal tail %s: %w", seg.name, truncErr)
+				}
+				repairedID, idErr := rootpublication.StableIdentityFromFile(segFile)
+				if idErr != nil {
+					_ = segFile.Close()
+					cleanupHandles()
+					return res, fmt.Errorf("commitlog: stat repaired active command segment %s: %w", seg.name, idErr)
+				}
+				res.activeIdentityByLane[targetLane] = repairedID
+			} else {
+				// Truncate and sync the covered stream terminal tail directly on the
+				// scanned descriptor so the reopened stream writer never appends
+				// after torn tail bytes.
+				if truncErr := segFile.Truncate(completeEnd); truncErr != nil {
+					_ = segFile.Close()
+					cleanupHandles()
+					return res, fmt.Errorf("commitlog: truncate covered command journal tail %s: %w", seg.name, truncErr)
+				}
+				if syncErr := segFile.Sync(); syncErr != nil {
+					_ = segFile.Close()
+					cleanupHandles()
+					return res, fmt.Errorf("commitlog: sync truncated command journal tail %s: %w", seg.name, syncErr)
+				}
 			}
 			logicalSize = completeEnd
 		}
