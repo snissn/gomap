@@ -33,6 +33,12 @@ const (
 const (
 	columnTypedColumnDenseInt64SpanLocalMapInitialCapacity = 16
 	columnTypedColumnDenseInt64SpanLocalMapMaxCapacity     = 64 << 10
+	// Above this part count (e.g. uncompacted multi-part collections such as
+	// 553-part 100M Bluesky), high-cardinality group-by queries (q4 TimeOrderTopK
+	// and q5 DenseInt64Span) stream and drop per-part decoded dictionaries/columns
+	// instead of materializing all parts simultaneously in runner.parts.
+	columnTypedColumnStreamingPartThreshold   = 16
+	columnTypedColumnDenseInt64SpanShardCount = 64
 )
 
 type columnTypedColumnPhysicalQueryPlan struct {
@@ -382,11 +388,19 @@ func (d *columnTypedColumnPhysicalQueryPrepareDiagnostics) add(src columnTypedCo
 type columnTypedColumnPhysicalAggregateSummary struct {
 	groups []ColumnPhysicalQueryGroup
 	// Logical rows consumed while building the summary; summary run reuses groups.
-	rowsScanned         int
-	matchedRows         int
-	reduceRows          int
-	denseGroupCount     bool
-	denseGroupHourCount bool
+	rowsScanned           int
+	matchedRows           int
+	reduceRows            int
+	denseGroupCount       bool
+	denseGroupHourCount   bool
+	denseInt64Span        bool
+	denseInt64SpanReducer string
+	timeOrderTopK         bool
+	topKLimit             int
+	topKOrder             string
+	topKCandidates        int
+	shapeNanos            int64
+	alreadyFinalized      bool
 }
 
 func (r *columnTypedColumnPhysicalQueryRunner) close() {
@@ -416,7 +430,7 @@ func (r *columnTypedColumnPhysicalQueryRunner) close() {
 	r.resultGroups = nil
 }
 
-func (r *columnTypedColumnPhysicalQueryRunner) addDecodedPart(part columnTypedColumnPhysicalQueryPart) {
+func (r *columnTypedColumnPhysicalQueryRunner) addDecodedPartDiagnostics(part columnTypedColumnPhysicalQueryPart) {
 	if r == nil {
 		return
 	}
@@ -433,6 +447,13 @@ func (r *columnTypedColumnPhysicalQueryRunner) addDecodedPart(part columnTypedCo
 	r.sortKeyMarkMatches += part.SortKeyMarkMatches
 	r.sortKeyMarkSkips += part.SortKeyMarkSkips
 	r.sortKeyMarkFallbackReason = mergeColumnPhysicalSortKeyFallbackReason(r.sortKeyMarkFallbackReason, part.SortKeyMarkFallbackReason)
+}
+
+func (r *columnTypedColumnPhysicalQueryRunner) addDecodedPart(part columnTypedColumnPhysicalQueryPart) {
+	if r == nil {
+		return
+	}
+	r.addDecodedPartDiagnostics(part)
 	r.parts = append(r.parts, part)
 }
 
@@ -703,7 +724,7 @@ func prepareColumnTypedColumnPhysicalQueryRunnerWithOptions(view columnPhysicalS
 	if err != nil {
 		return nil, true, err
 	}
-	if opts.prepareAggregateSummaries {
+	if opts.prepareAggregateSummaries && runner.aggregateSummary == nil {
 		phaseStart = time.Now()
 		if err := prepareColumnTypedColumnPhysicalAggregateSummary(runner, req); err != nil {
 			prepareDiagnostics.SummaryNanos = time.Since(phaseStart).Nanoseconds()
@@ -750,6 +771,30 @@ func decodeColumnTypedColumnPhysicalQueryRunnerParts(view columnPhysicalScanSnap
 		})
 	}
 	phaseStart := time.Now()
+	if !includePhysicalRows && allowDenseGroupCountDistinct && len(inputs) > columnTypedColumnStreamingPartThreshold {
+		if columnTypedColumnPhysicalQueryUseDenseInt64Span(plan, req) {
+			streamingRunner, err := decodeAndReduceColumnTypedColumnDenseInt64SpanStreaming(view, req, plan, inputs, readCache, prepareDiagnostics)
+			if prepareDiagnostics != nil {
+				prepareDiagnostics.PartDecodeNanos += time.Since(phaseStart).Nanoseconds()
+			}
+			return streamingRunner, err
+		}
+		if columnTypedColumnPhysicalQueryUseTimeOrderTopK(plan, req) && typedColumnStringUseTargetedRanges(req.ColumnAssetReadIntegrity) {
+			streamingRunner, ok, err := decodeAndRunColumnTypedColumnTimeOrderTopKStreaming(view, req, plan, inputs, readCache, prepareDiagnostics)
+			if err != nil {
+				if prepareDiagnostics != nil {
+					prepareDiagnostics.PartDecodeNanos += time.Since(phaseStart).Nanoseconds()
+				}
+				return nil, err
+			}
+			if ok {
+				if prepareDiagnostics != nil {
+					prepareDiagnostics.PartDecodeNanos += time.Since(phaseStart).Nanoseconds()
+				}
+				return streamingRunner, nil
+			}
+		}
+	}
 	if columnTypedColumnPhysicalQueryUseParallelPartDecode(plan, req, readCache, len(inputs), includePhysicalRows, allowDenseGroupCountDistinct, prepareDenseInt64SpanGlobalCodes, prepareDenseGroupCountDistinctGlobalCodes, prepareDenseGroupCountDistinctGlobalRanks) {
 		workers := columnTypedColumnPhysicalQueryPartDecodeWorkers(len(inputs))
 		if prepareDiagnostics != nil && workers > prepareDiagnostics.WorkerCount {
@@ -3181,8 +3226,23 @@ func (s *columnTypedColumnPhysicalAggregateSummary) run(r *columnTypedColumnPhys
 	diag := r.diagnostics(view, req, s.rowsScanned, s.matchedRows, s.reduceRows, time.Since(start).Nanoseconds())
 	diag.DenseGroupCountUsed = s.denseGroupCount
 	diag.DenseGroupHourCountUsed = s.denseGroupHourCount
+	if s.denseInt64Span {
+		diag.DenseInt64SpanUsed = true
+		diag.DenseInt64SpanReducer = s.denseInt64SpanReducer
+	}
+	if s.timeOrderTopK {
+		diag.TimeOrderTopKUsed = true
+	}
 	result := ColumnPhysicalQueryResult{Groups: r.resultGroups, Diagnostics: diag}
-	finalizeColumnPhysicalQueryResultGroups(req, &result)
+	if s.alreadyFinalized {
+		result.Diagnostics.ResultShapeNanos += s.shapeNanos
+		result.Diagnostics.TopKLimit = s.topKLimit
+		result.Diagnostics.TopKOrder = s.topKOrder
+		result.Diagnostics.TopKCandidates = s.topKCandidates
+		result.Diagnostics.ResultGroups = len(result.Groups)
+	} else {
+		finalizeColumnPhysicalQueryResultGroups(req, &result)
+	}
 	r.resultGroups = result.Groups
 	return result, nil
 }
