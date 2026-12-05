@@ -168,10 +168,9 @@ func ExportPITRBackup(db *DB, archiveDir string) (PITRManifest, error) {
 	if err != nil {
 		return PITRManifest{}, err
 	}
-	var minWALLSN, maxWALLSN uint64
+	var minWALLSN uint64
 	if len(walFrames) > 0 {
 		minWALLSN = walFrames[0].Envelope.LSN
-		maxWALLSN = walFrames[len(walFrames)-1].Envelope.LSN
 	}
 	// If WAL frames include historical frames at/below baseLSN that reference
 	// value-log RIDs, verify those RIDs exist in the exported value-log segments
@@ -192,10 +191,7 @@ func ExportPITRBackup(db *DB, archiveDir string) (PITRManifest, error) {
 			}
 		}
 	}
-	maxLSN := baseLSN
-	if maxWALLSN > maxLSN {
-		maxLSN = maxWALLSN
-	}
+	maxLSN := pitrMaxLSN(baseLSN, walFrames)
 	if maxLSN > baseLSN {
 		if err := validatePITRWALCoverage(walFrames, baseLSN, maxLSN); err != nil {
 			return PITRManifest{}, fmt.Errorf("treedb: pitr export WAL coverage gap after base LSN %d: %w", baseLSN, err)
@@ -253,6 +249,15 @@ func RestorePITRBackup(archiveDir, targetDir string, opts PITRRestoreOptions) (P
 		return PITRRestoreResult{}, err
 	}
 
+	// Strictly validate all archived WAL segments before mutating anything.
+	walFrames, err := scanAndValidatePITRWALEntries(archiveDir, manifest.Files)
+	if err != nil {
+		return PITRRestoreResult{}, err
+	}
+	if want := pitrMaxLSN(manifest.BaseLSN, walFrames); manifest.MaxLSN != want {
+		return PITRRestoreResult{}, fmt.Errorf("%w: manifest max_lsn=%d, checkpoint and WAL imply %d", ErrPITRInvalidArchive, manifest.MaxLSN, want)
+	}
+
 	targetLSN := opts.TargetLSN
 	if targetLSN == 0 {
 		targetLSN = manifest.MaxLSN
@@ -264,11 +269,6 @@ func RestorePITRBackup(archiveDir, targetDir string, opts PITRRestoreOptions) (P
 		return PITRRestoreResult{}, fmt.Errorf("%w: requested=%d below base=%d without complete WAL from LSN 1 (min_wal_lsn=%d)", ErrPITRTargetLSNOutOfRange, targetLSN, manifest.BaseLSN, manifest.MinWALLSN)
 	}
 
-	// Strictly validate all archived WAL segments before mutating anything.
-	walFrames, err := scanAndValidatePITRWALEntries(archiveDir, manifest.Files)
-	if err != nil {
-		return PITRRestoreResult{}, err
-	}
 	if targetLSN != manifest.BaseLSN {
 		if err := validatePITRWALCoverage(walFrames, manifest.BaseLSN, targetLSN); err != nil {
 			return PITRRestoreResult{}, err
@@ -791,6 +791,14 @@ func scanAndValidatePITRWALEntries(archiveDir string, entries []PITRFileEntry) (
 		}
 	}
 	return frames, nil
+}
+
+// pitrMaxLSN consumes the LSN-ordered frames from scanAndValidatePITRWALEntries.
+func pitrMaxLSN(baseLSN uint64, frames []commandWALV2PhysicalFrame) uint64 {
+	if len(frames) == 0 {
+		return baseLSN
+	}
+	return max(baseLSN, frames[len(frames)-1].Envelope.LSN)
 }
 
 func validatePITRWALCoverage(frames []commandWALV2PhysicalFrame, baseLSN, targetLSN uint64) error {
