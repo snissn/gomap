@@ -604,18 +604,16 @@ func (c *mongoChangeStreamCursor) drainImmediateIntoLocked(batch []wire.Document
 		}
 		docBytes := findBatchDocumentBytes(filtered, len(batch))
 		if findBatchOverheadBytes+docBytes > maxBatchBytes {
-			c.pendingDoc = filtered
-			c.pendingToken = ev.Token
-			c.hasPending = true
+			c.pendingEvent = ev
+			c.hasPendingEvent = true
 			if len(batch) > 0 {
 				break
 			}
 			return nil, c.lastToken, errChangeStreamEventTooLarge
 		}
 		if len(batch) > 0 && findBatchOverheadBytes+batchBytes+docBytes > maxBatchBytes {
-			c.pendingDoc = filtered
-			c.pendingToken = ev.Token
-			c.hasPending = true
+			c.pendingEvent = ev
+			c.hasPendingEvent = true
 			break
 		}
 		c.lastToken = ev.Token
@@ -748,9 +746,8 @@ func (s *Server) changeStreamGetMoreResponse(ctx context.Context, cursorID int64
 			}
 			docBytes := findBatchDocumentBytes(filtered, 0)
 			if findBatchOverheadBytes+docBytes > maxBatchBytes {
-				csCursor.pendingDoc = filtered
-				csCursor.pendingToken = ev.Token
-				csCursor.hasPending = true
+				csCursor.pendingEvent = ev
+				csCursor.hasPendingEvent = true
 				return changeStreamCommandError(cursorID, errChangeStreamEventTooLarge)
 			}
 			csCursor.lastToken = ev.Token

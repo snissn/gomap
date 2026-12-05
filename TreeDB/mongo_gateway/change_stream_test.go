@@ -1236,3 +1236,81 @@ func TestMongoChangeStream_DatabaseGetMoreRequiresDatabaseReadPrivilege(t *testi
 		t.Fatal("database-wide read grant on app must authorize database-level change stream getMore")
 	}
 }
+
+func TestMongoChangeStream_DeferredDropStillInvalidatesAndCloses(t *testing.T) {
+	server := newMongoCompatibilityMatrixServer(t)
+
+	// Open collection-scoped watch on app.ephem_deferred.
+	collAgg := serveCommand(t, server, 540, bson.D{
+		{Key: "aggregate", Value: "ephem_deferred"},
+		{Key: "pipeline", Value: bson.A{
+			bson.D{{Key: "$changeStream", Value: bson.D{}}},
+		}},
+		{Key: "cursor", Value: bson.D{}},
+		{Key: "$db", Value: "app"},
+	})
+	curID, _, _, _ := extractCursorFromResp(t, collAgg, "firstBatch")
+
+	// Insert a large doc that fills the first batch budget, then drop the collection,
+	// then recreate and insert a post-drop doc that must never be observed.
+	payload := strings.Repeat("x", 2800)
+	assertOK(t, serveCommand(t, server, 541, bson.D{
+		{Key: "insert", Value: "ephem_deferred"},
+		{Key: "documents", Value: bson.A{
+			bson.D{{Key: "_id", Value: "d1"}, {Key: "pad", Value: payload}},
+		}},
+		{Key: "$db", Value: "app"},
+	}))
+	assertOK(t, serveCommand(t, server, 541, bson.D{
+		{Key: "drop", Value: "ephem_deferred"},
+		{Key: "$db", Value: "app"},
+	}))
+	assertOK(t, serveCommand(t, server, 541, bson.D{
+		{Key: "insert", Value: "ephem_deferred"},
+		{Key: "documents", Value: bson.A{
+			bson.D{{Key: "_id", Value: "d2"}},
+		}},
+		{Key: "$db", Value: "app"},
+	}))
+
+	// 7 KiB MaxMessageLength leaves 3072 bytes after findBatchResponseReserveBytes:
+	// the ~2.8 KiB insert fits alone, forcing the following drop event to be deferred.
+	server.MaxMessageLength = 7 * 1024
+
+	// Batch 1: returns only the insert event; cursor stays open.
+	gm1 := serveCommand(t, server, 540, bson.D{
+		{Key: "getMore", Value: curID},
+		{Key: "collection", Value: "ephem_deferred"},
+		{Key: "$db", Value: "app"},
+	})
+	id1, _, batch1, _ := extractCursorFromResp(t, gm1, "nextBatch")
+	if id1 == 0 {
+		t.Fatal("expected cursor to remain open after batch 1 (drop deferred)")
+	}
+	if len(batch1) != 1 {
+		t.Fatalf("batch1 len=%d, want 1 (insert only)", len(batch1))
+	}
+	if op0, _ := batch1[0].Lookup("operationType").StringValueOK(); op0 != "insert" {
+		t.Fatalf("batch1[0] operationType=%q, want insert", op0)
+	}
+
+	// Batch 2: returns the deferred drop + invalidate and closes the cursor (cursor.id == 0),
+	// never observing d2 from the recreated collection.
+	gm2 := serveCommand(t, server, 540, bson.D{
+		{Key: "getMore", Value: id1},
+		{Key: "collection", Value: "ephem_deferred"},
+		{Key: "$db", Value: "app"},
+	})
+	id2, _, batch2, _ := extractCursorFromResp(t, gm2, "nextBatch")
+	if id2 != 0 {
+		t.Fatalf("expected cursor to close (id=0) after deferred drop + invalidate, got %d", id2)
+	}
+	if len(batch2) != 2 {
+		t.Fatalf("batch2 len=%d, want 2 (drop, invalidate)", len(batch2))
+	}
+	op0, _ := batch2[0].Lookup("operationType").StringValueOK()
+	op1, _ := batch2[1].Lookup("operationType").StringValueOK()
+	if op0 != "drop" || op1 != "invalidate" {
+		t.Fatalf("batch2 ops=[%q %q], want [drop invalidate]", op0, op1)
+	}
+}
