@@ -27,6 +27,10 @@ func TestBackgroundStorageCompactionDefaultOnAndOptOut(t *testing.T) {
 		_ = db.Close()
 		t.Fatalf("expected treedb.bg_storage_compact.enabled=true, got %q", stats["treedb.bg_storage_compact.enabled"])
 	}
+	if backendStats := db.backend.Stats(); backendStats["treedb.bg_storage_compact.enabled"] != "true" {
+		_ = db.Close()
+		t.Fatalf("expected backend treedb.bg_storage_compact.enabled=true, got %q", backendStats["treedb.bg_storage_compact.enabled"])
+	}
 	if err := db.Close(); err != nil {
 		t.Fatalf("Close default: %v", err)
 	}
@@ -44,6 +48,9 @@ func TestBackgroundStorageCompactionDefaultOnAndOptOut(t *testing.T) {
 	if dbOff.bgStorageMaintain.Enabled() {
 		t.Fatal("expected background storage compaction disabled when interval < 0")
 	}
+	if backendStats := dbOff.backend.Stats(); backendStats["treedb.bg_storage_compact.enabled"] != "false" {
+		t.Fatalf("expected opt-out backend treedb.bg_storage_compact.enabled=false, got %q", backendStats["treedb.bg_storage_compact.enabled"])
+	}
 
 	// ReadOnly automatically disables background storage compaction.
 	dbRO, err := Open(Options{
@@ -56,6 +63,9 @@ func TestBackgroundStorageCompactionDefaultOnAndOptOut(t *testing.T) {
 	defer func() { _ = dbRO.Close() }()
 	if dbRO.bgStorageMaintain.Enabled() {
 		t.Fatal("expected background storage compaction disabled for ReadOnly DB")
+	}
+	if backendStats := dbRO.backend.Stats(); backendStats["treedb.bg_storage_compact.enabled"] != "false" {
+		t.Fatalf("expected ReadOnly backend treedb.bg_storage_compact.enabled=false, got %q", backendStats["treedb.bg_storage_compact.enabled"])
 	}
 
 	// ProfileBenchUnsafe disables background storage compaction by default.
@@ -77,7 +87,11 @@ func TestBackgroundStorageCompactionHookAndIdempotentCleanNoOp(t *testing.T) {
 	}
 	defer func() { _ = db.Close() }()
 
-	// Clean DB: synchronous pass should be an idempotent no-op.
+	// Settle any initial platform-dependent slack (e.g. Windows chunk_slack)
+	// before asserting that an immediately following pass is an idempotent no-op.
+	if _, err := db.RunBackgroundStorageCompactionOnce(context.Background()); err != nil {
+		t.Fatalf("RunBackgroundStorageCompactionOnce settle: %v", err)
+	}
 	compacted, err := db.RunBackgroundStorageCompactionOnce(context.Background())
 	if err != nil {
 		t.Fatalf("RunBackgroundStorageCompactionOnce clean: %v", err)

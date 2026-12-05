@@ -27,6 +27,10 @@ const (
 	// lowercased sub-tokens while preserving digits attached to words (e.g.
 	// "sha256", "v2", "http2").
 	TextAnalyzerCode TextAnalyzer = "code"
+	// TextAnalyzerTrigram lowercases text and emits overlapping 3-rune windows
+	// (including whitespace and punctuation) to accelerate literal substring
+	// search.
+	TextAnalyzerTrigram TextAnalyzer = "trigram"
 
 	// DefaultSimpleTextMaxTokenBytes is the default maximum UTF-8 byte length of
 	// a normalized token emitted by TextAnalyzerSimple when
@@ -109,6 +113,8 @@ func normalizeTextAnalyzer(analyzer TextAnalyzer) (TextAnalyzer, error) {
 		return TextAnalyzerSimple, nil
 	case TextAnalyzerCode:
 		return TextAnalyzerCode, nil
+	case TextAnalyzerTrigram:
+		return TextAnalyzerTrigram, nil
 	default:
 		return "", fmt.Errorf("unsupported analyzer %q", analyzer)
 	}
@@ -135,8 +141,29 @@ func normalizeTextAnalyzerOptions(analyzer TextAnalyzer, options *TextAnalyzerOp
 	if options == nil {
 		return nil, nil
 	}
-	if _, err := normalizeTextAnalyzer(analyzer); err != nil {
+	normalizedAnalyzer, err := normalizeTextAnalyzer(analyzer)
+	if err != nil {
 		return nil, err
+	}
+	if normalizedAnalyzer == TextAnalyzerTrigram {
+		if len(options.StopWords) != 0 {
+			return nil, fmt.Errorf("collections: text analyzer %q does not support stop_words", TextAnalyzerTrigram)
+		}
+		if strings.TrimSpace(options.Stemmer) != "" {
+			return nil, fmt.Errorf("collections: text analyzer %q does not support stemmer", TextAnalyzerTrigram)
+		}
+		if len(options.Synonyms) != 0 {
+			return nil, fmt.Errorf("collections: text analyzer %q does not support synonyms", TextAnalyzerTrigram)
+		}
+		if err := validateSimpleTextMaxTokenBytes(options.MaxTokenBytes); err != nil {
+			return nil, err
+		}
+		if options.MaxTokenBytes == 0 {
+			return nil, nil
+		}
+		return &TextAnalyzerOptions{
+			MaxTokenBytes: options.MaxTokenBytes,
+		}, nil
 	}
 	stemmer, err := normalizeTextStemmer(options.Stemmer)
 	if err != nil {

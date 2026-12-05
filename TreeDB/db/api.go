@@ -971,6 +971,7 @@ func (db *DB) StatsWithCapacity(capacity int) map[string]string {
 		if snap != nil {
 			_ = snap.Close()
 		}
+		db.appendRegisteredStats(stats)
 		return stats
 	}
 	defer func() { _ = snap.Close() }()
@@ -1279,6 +1280,7 @@ func (db *DB) StatsWithCapacity(capacity int) map[string]string {
 	stats["treedb.native_fastpath.per_item_prefix_probe_fallback_count"] = fmt.Sprintf("%d", rootProbeStats.prefixFallbackItems)
 
 	pruneStatsInto(stats, &db.pruner)
+	db.appendRegisteredStats(stats)
 
 	return stats
 }

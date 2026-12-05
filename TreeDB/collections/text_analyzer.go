@@ -196,6 +196,12 @@ func AnalyzeTextToSinkWithOptions(analyzer TextAnalyzer, options *TextAnalyzerOp
 	if err != nil {
 		return err
 	}
+	if normalized == TextAnalyzerTrigram {
+		if _, err := normalizeTextAnalyzerOptions(normalized, options); err != nil {
+			return err
+		}
+		return analyzeTrigramTextToSink(text, sink)
+	}
 	if admit != nil {
 		words, err := nativeTextStopWords(normalized, options, admit)
 		if err != nil {
@@ -278,6 +284,56 @@ func (s textEnglishStemmerSink) AddTextToken(token TextToken) error {
 	}
 	token.Term = stemmed
 	return s.sink.AddTextToken(token)
+}
+
+func lowercaseTrigramText(text string) string {
+	for i := 0; i < len(text); i++ {
+		b := text[i]
+		if b >= utf8.RuneSelf || (b >= 'A' && b <= 'Z') {
+			return strings.ToLower(text)
+		}
+	}
+	return text
+}
+
+func analyzeTrigramTextToSink(text string, sink TextTokenSink) error {
+	if text == "" {
+		return nil
+	}
+	lower := lowercaseTrigramText(text)
+	var starts [3]int
+	count := 0
+	pos := 0
+	for i := 0; i < len(lower); {
+		var width int
+		if lower[i] < utf8.RuneSelf {
+			width = 1
+		} else {
+			_, width = utf8.DecodeRuneInString(lower[i:])
+		}
+		if count < 3 {
+			starts[count] = i
+			count++
+		} else {
+			starts[0] = starts[1]
+			starts[1] = starts[2]
+			starts[2] = i
+		}
+		end := i + width
+		if count == 3 {
+			if err := sink.AddTextToken(TextToken{
+				Term:        lower[starts[0]:end],
+				Position:    pos,
+				StartOffset: starts[0],
+				EndOffset:   end,
+			}); err != nil {
+				return err
+			}
+			pos++
+		}
+		i = end
+	}
+	return nil
 }
 
 func analyzeCodeTextToSinkAdmitted(text string, maxTokenBytes int, sink TextTokenSink, admit func(uint64) error) error {
