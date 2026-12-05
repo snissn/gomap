@@ -549,7 +549,7 @@ func TestWave92SeenIDSetPooledAndOverflow(t *testing.T) {
 		t.Fatal("expected duplicate add(empty) to return false")
 	}
 	// Force generation wrap-around on next acquire from pool.
-	s.table.gen = math.MaxUint16
+	s.table.gen = math.MaxUint8
 	tblPtr := s.table
 	s.release()
 
@@ -836,7 +836,7 @@ func TestWave10SeenIDSetPool400kReuse(t *testing.T) {
 
 	wantDups := (totalUnique + 7) / 8
 
-	// Warm pass allocates and grows the table to 1M slots (~16 MiB) and >4 MiB slab.
+	// Warm pass allocates and grows the table to 512k slots (~4 MiB) and >4 MiB slab.
 	// When not running under -race, pin GOMAXPROCS(1) and disable automatic GC so
 	// sync.Pool's per-P private slot is deterministic across the reuse check.
 	if !collectionsRaceEnabled {
@@ -855,8 +855,8 @@ func TestWave10SeenIDSetPool400kReuse(t *testing.T) {
 	if tbl1 == nil {
 		t.Fatal("expected non-nil seenIDTable")
 	}
-	if len(tbl1.slots) != 1<<20 {
-		t.Fatalf("expected 1M slots (1<<20), got %d", len(tbl1.slots))
+	if len(tbl1.slots) != 1<<19 {
+		t.Fatalf("expected 512k slots (1<<19), got %d", len(tbl1.slots))
 	}
 	if cap(tbl1.slab) <= 4<<20 || cap(tbl1.slab) > seenIDTableMaxPoolSlab {
 		t.Fatalf("unexpected slab cap=%d (want > 4 MiB and <= %d)", cap(tbl1.slab), seenIDTableMaxPoolSlab)
@@ -919,6 +919,176 @@ func BenchmarkWave10SeenIDSet400k(b *testing.B) {
 		s.release()
 		if uniq != totalUnique {
 			b.Fatalf("unique=%d want %d", uniq, totalUnique)
+		}
+	}
+}
+
+func BenchmarkWave11TextV2ORBlockMaxMultiBlock(b *testing.B) {
+	const (
+		totalDocs = 16384
+		batchSize = 512
+	)
+
+	d := openTextV2TestDB(b, b.TempDir(), false)
+	defer func() { _ = d.Close() }()
+
+	mgr := NewCollectionManager(d)
+	if _, err := mgr.CreateCollection(&CollectionMeta{Name: "w11_or_bench"}); err != nil {
+		b.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection("w11_or_bench")
+	if err != nil {
+		b.Fatalf("OpenCollection: %v", err)
+	}
+	if _, _, err := col.CreateTextIndex(TextIndexDefinition{
+		Name:     "idx",
+		Version:  TextIndexVersionV2,
+		Analyzer: TextAnalyzerSimple,
+		Fields:   []TextIndexField{{Field: "title", Weight: 5}, {Field: "body"}},
+	}); err != nil {
+		b.Fatalf("CreateTextIndex: %v", err)
+	}
+
+	for start := 0; start < totalDocs; start += batchSize {
+		end := min(start+batchSize, totalDocs)
+		ids := make([][]byte, 0, end-start)
+		docs := make([][]byte, 0, end-start)
+		for i := start; i < end; i++ {
+			ids = append(ids, []byte(fmt.Sprintf("doc-%06d", i)))
+			if i < 32 {
+				docs = append(docs, []byte(fmt.Sprintf(`{"title":"termalpha termbeta termalpha termbeta","body":"termalpha termbeta highrank %06d"}`, i)))
+			} else {
+				docs = append(docs, []byte(fmt.Sprintf(`{"title":"common header %06d","body":"termalpha termbeta filler one two three four five six seven eight nine ten %06d"}`, i, i)))
+			}
+		}
+		if _, err := col.InsertBatch(ids, docs); err != nil {
+			b.Fatalf("InsertBatch[%d:%d]: %v", start, end, err)
+		}
+	}
+	if _, err := col.RewriteTextIndex("idx", TextIndexRewriteOptions{}); err != nil {
+		b.Fatalf("RewriteTextIndex: %v", err)
+	}
+
+	opts := TextSearchOptions{
+		IndexName:          "idx",
+		Query:              "termalpha termbeta",
+		Operator:           TextSearchOperatorOR,
+		TopK:               10,
+		CandidateLimit:     totalDocs * 2,
+		MaxPostingsScanned: totalDocs * 4,
+	}
+	// Warm once and verify Block-Max skipped blocks without fallback.
+	warm, err := col.SearchText(opts)
+	if err != nil {
+		b.Fatalf("SearchText warm: %v", err)
+	}
+	if len(warm.Results) != 10 || warm.Stats.TextBlockMaxFallbacks != 0 || warm.Stats.TextPostingBlocksSkipped == 0 {
+		b.Fatalf("unexpected warm stats: results=%d fallbacks=%d skipped=%d", len(warm.Results), warm.Stats.TextBlockMaxFallbacks, warm.Stats.TextPostingBlocksSkipped)
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		resp, err := col.SearchText(opts)
+		if err != nil {
+			b.Fatalf("SearchText: %v", err)
+		}
+		if len(resp.Results) != 10 {
+			b.Fatalf("results=%d want 10", len(resp.Results))
+		}
+	}
+}
+
+func TestWave11TextV2ORBlockMaxLazyScannerAndPrecomputedIDFParity(t *testing.T) {
+	const (
+		totalDocs = 4096
+		batchSize = 256
+	)
+
+	d := openTextV2TestDB(t, t.TempDir(), false)
+	defer func() { _ = d.Close() }()
+
+	mgr := NewCollectionManager(d)
+	if _, err := mgr.CreateCollection(&CollectionMeta{Name: "w11_or_parity"}); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection("w11_or_parity")
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+	if _, _, err := col.CreateTextIndex(TextIndexDefinition{
+		Name:     "idx",
+		Version:  TextIndexVersionV2,
+		Analyzer: TextAnalyzerSimple,
+		Fields:   []TextIndexField{{Field: "title", Weight: 5}, {Field: "body"}},
+	}); err != nil {
+		t.Fatalf("CreateTextIndex: %v", err)
+	}
+
+	for start := 0; start < totalDocs; start += batchSize {
+		end := min(start+batchSize, totalDocs)
+		ids := make([][]byte, 0, end-start)
+		docs := make([][]byte, 0, end-start)
+		for i := start; i < end; i++ {
+			ids = append(ids, []byte(fmt.Sprintf("doc-%06d", i)))
+			switch {
+			case i < 24:
+				docs = append(docs, []byte(fmt.Sprintf(`{"title":"termalpha termbeta termalpha","body":"termalpha termbeta high %06d"}`, i)))
+			case i == 2500 || i == 3900:
+				// Late high-scoring hits must still be found accurately.
+				docs = append(docs, []byte(fmt.Sprintf(`{"title":"termalpha termbeta termalpha termbeta termalpha","body":"termalpha termbeta peak %06d"}`, i)))
+			case i%3 == 0:
+				docs = append(docs, []byte(fmt.Sprintf(`{"title":"header %06d","body":"termalpha filler one two three four five six seven %06d"}`, i, i)))
+			case i%3 == 1:
+				docs = append(docs, []byte(fmt.Sprintf(`{"title":"header %06d","body":"termbeta filler one two three four five six seven %06d"}`, i, i)))
+			default:
+				docs = append(docs, []byte(fmt.Sprintf(`{"title":"header %06d","body":"termalpha termbeta filler one two three four five six %06d"}`, i, i)))
+			}
+		}
+		if _, err := col.InsertBatch(ids, docs); err != nil {
+			t.Fatalf("InsertBatch[%d:%d]: %v", start, end, err)
+		}
+	}
+	if _, err := col.RewriteTextIndex("idx", TextIndexRewriteOptions{}); err != nil {
+		t.Fatalf("RewriteTextIndex: %v", err)
+	}
+
+	for _, op := range []TextSearchOperator{TextSearchOperatorOR, TextSearchOperatorAND} {
+		bmOpts := TextSearchOptions{
+			IndexName:          "idx",
+			Query:              "termalpha termbeta",
+			Operator:           op,
+			TopK:               15,
+			CandidateLimit:     totalDocs * 2,
+			MaxPostingsScanned: totalDocs * 4,
+		}
+		refOpts := bmOpts
+		refOpts.textV2DisableBlockMax = true
+
+		bmResp, err := col.SearchText(bmOpts)
+		if err != nil {
+			t.Fatalf("SearchText(%v block-max): %v", op, err)
+		}
+		refResp, err := col.SearchText(refOpts)
+		if err != nil {
+			t.Fatalf("SearchText(%v reference): %v", op, err)
+		}
+		if bmResp.Stats.TextBlockMaxFallbacks != 0 {
+			t.Fatalf("op=%v expected 0 fallbacks, got %d", op, bmResp.Stats.TextBlockMaxFallbacks)
+		}
+		if bmResp.Stats.TextPostingBlocksSkipped == 0 {
+			t.Fatalf("op=%v expected block skips > 0", op)
+		}
+		if len(bmResp.Results) != len(refResp.Results) || len(bmResp.Results) != 15 {
+			t.Fatalf("op=%v len bm=%d ref=%d want 15", op, len(bmResp.Results), len(refResp.Results))
+		}
+		for i := range refResp.Results {
+			if !bytes.Equal(bmResp.Results[i].DocumentID, refResp.Results[i].DocumentID) {
+				t.Fatalf("op=%v rank=%d id=%q want %q", op, i, bmResp.Results[i].DocumentID, refResp.Results[i].DocumentID)
+			}
+			if math.Abs(bmResp.Results[i].Score-refResp.Results[i].Score) > 1e-12 {
+				t.Fatalf("op=%v rank=%d score=%.15g want %.15g", op, i, bmResp.Results[i].Score, refResp.Results[i].Score)
+			}
 		}
 	}
 }
