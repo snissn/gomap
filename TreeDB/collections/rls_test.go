@@ -1923,3 +1923,89 @@ func TestRLS_IndexRangeWireAndRowSchemaFailClosed(t *testing.T) {
 		t.Fatalf("PatchRow err=%v, want ErrRLSMissingPrincipal", err)
 	}
 }
+
+func TestRLS_QueryRowsWithIndexes_AndMultikeyCovering(t *testing.T) {
+	_, mgr := openRLSTestManager(t)
+	meta := &CollectionMeta{
+		Name: "rls_idx_rows_and_multikey",
+		Options: CollectionOptions{
+			AllowArrayValuesInIndex: true,
+		},
+		Indexes: []IndexDefinition{
+			{Name: "cat_idx", Field: "category", ValueType: IndexValueBSONOrderedV2},
+			{
+				Name:      "tenant_secret_mk",
+				ValueType: IndexValueBSONOrderedV2,
+				MultiKey:  true,
+				Components: []IndexComponent{
+					{Field: "tenant_id", Direction: 1},
+					{Field: "secret", Direction: 1},
+				},
+			},
+		},
+	}
+	if _, err := mgr.CreateCollection(meta); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection("rls_idx_rows_and_multikey")
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+	if _, err := col.InsertBatch(
+		[][]byte{[]byte("b1"), []byte("a1"), []byte("mk1")},
+		[][]byte{
+			[]byte(`{"tenant_id":"tenant-b","category":"ops","secret":"b-only-secret"}`),
+			[]byte(`{"tenant_id":"tenant-a","category":"ops","secret":"a-only-secret"}`),
+			[]byte(`{"tenant_id":["tenant-a","tenant-b"],"category":"ops","secret":"array-tenant-secret"}`),
+		},
+	); err != nil {
+		t.Fatalf("InsertBatch: %v", err)
+	}
+	col.SetRLSPolicy(RLSPolicy{Enabled: true, TenantField: "tenant_id"})
+
+	req := IndexedRowQueryRequest{
+		Predicates: []IndexedScalarPredicate{
+			{IndexName: "cat_idx", Op: IndexedPredicateEq, Value: "ops"},
+		},
+		ProjectFields: []string{"secret"},
+		Limit:         1,
+	}
+	// Unauthenticated Collection.QueryRowsWithIndexes must fail closed.
+	if _, err := col.QueryRowsWithIndexes(context.Background(), req); !errors.Is(err, ErrRLSMissingPrincipal) {
+		t.Fatalf("Collection.QueryRowsWithIndexes(no principal) err=%v, want ErrRLSMissingPrincipal", err)
+	}
+
+	// Authenticated Collection.QueryRowsWithIndexes must return only tenant-a's row even with Limit=1.
+	ctxA := WithPrincipal(context.Background(), Principal{TenantID: "tenant-a"})
+	res, err := col.QueryRowsWithIndexes(ctxA, req)
+	if err != nil {
+		t.Fatalf("Collection.QueryRowsWithIndexes(A): %v", err)
+	}
+	if len(res.Rows) != 1 || string(res.Rows[0].ID) != "a1" {
+		t.Fatalf("Collection.QueryRowsWithIndexes(A) got=%+v, want only a1", res.Rows)
+	}
+
+	// CollectionReadView.QueryRowsWithIndexes must enforce view RLS as well.
+	viewA, err := col.OpenCollectionReadViewContext(ctxA)
+	if err != nil {
+		t.Fatalf("OpenCollectionReadViewContext(A): %v", err)
+	}
+	defer func() { _ = viewA.Close() }()
+	vRes, err := viewA.QueryRowsWithIndexes(context.Background(), req)
+	if err != nil {
+		t.Fatalf("CollectionReadView.QueryRowsWithIndexes(A): %v", err)
+	}
+	if len(vRes.Rows) != 1 || string(vRes.Rows[0].ID) != "a1" {
+		t.Fatalf("CollectionReadView.QueryRowsWithIndexes(A) got=%+v, want only a1", vRes.Rows)
+	}
+
+	// Covering index distinct on a multikey (tenant_id, secret) index must be rejected fail-closed.
+	if _, err := col.RunCoveringIndexQuery(ctxA, CoveringIndexQueryRequest{
+		IndexName:       "tenant_secret_mk",
+		Kind:            CoveringIndexQueryDistinct,
+		Prefix:          []any{"tenant-a"},
+		TargetComponent: 1,
+	}); !errors.Is(err, ErrRLSDenied) {
+		t.Fatalf("RunCoveringIndexQuery(multikey distinct) err=%v, want ErrRLSDenied", err)
+	}
+}

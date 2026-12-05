@@ -288,6 +288,16 @@ func (c *Collection) QueryRowsWithIndexes(ctx context.Context, req IndexedRowQue
 	if err := ctx.Err(); err != nil {
 		return IndexedRowQueryResult{}, err
 	}
+	p, policy, bypassRLS, err := c.ResolveRLSPrincipal(ctx)
+	if err != nil {
+		return IndexedRowQueryResult{}, err
+	}
+	var rlsCheck func([]byte) (bool, error)
+	if policy.Enabled && !bypassRLS {
+		rlsCheck = func(rawDoc []byte) (bool, error) {
+			return c.CheckRLSRead(ctx, p, policy, rawDoc)
+		}
+	}
 	if len(req.Predicates) == 0 {
 		return IndexedRowQueryResult{}, errors.New("collections: QueryRowsWithIndexes requires at least one predicate")
 	}
@@ -301,7 +311,7 @@ func (c *Collection) QueryRowsWithIndexes(ctx context.Context, req IndexedRowQue
 		if req.ResidualFilter == nil {
 			return c.queryRowsWithIndexesLateMaterialized(ctx, req)
 		}
-		return c.queryRowsWithIndexesResidualOrdered(ctx, req)
+		return c.queryRowsWithIndexesResidualOrdered(ctx, req, rlsCheck)
 	}
 	combinator := req.Combinator
 	if combinator == "" {
@@ -338,7 +348,7 @@ func (c *Collection) QueryRowsWithIndexes(ctx context.Context, req IndexedRowQue
 		}
 	}
 
-	res, _, err := c.queryRowsWithIndexesWithOrder(ctx, req, combinator, compiledResidual, allFields, fieldToSlot, nil)
+	res, _, err := c.queryRowsWithIndexesWithOrder(ctx, req, combinator, compiledResidual, allFields, fieldToSlot, nil, rlsCheck)
 	return res, err
 }
 
@@ -354,6 +364,22 @@ func (v *CollectionReadView) QueryRowsWithIndexes(ctx context.Context, req Index
 	}
 	if err := ctx.Err(); err != nil {
 		return IndexedRowQueryResult{}, err
+	}
+	var rlsCheck func([]byte) (bool, error)
+	if v.rlsEnforce {
+		rlsCheck = func(rawDoc []byte) (bool, error) {
+			return v.collection.CheckRLSRead(v.rlsCtx, v.rlsPrincipal, v.rlsPolicy, rawDoc)
+		}
+	} else if v.collection.RLSEnabled() {
+		p, policy, bypassRLS, err := v.collection.ResolveRLSPrincipal(ctx)
+		if err != nil {
+			return IndexedRowQueryResult{}, err
+		}
+		if policy.Enabled && !bypassRLS {
+			rlsCheck = func(rawDoc []byte) (bool, error) {
+				return v.collection.CheckRLSRead(ctx, p, policy, rawDoc)
+			}
+		}
 	}
 	if len(req.Predicates) == 0 {
 		return IndexedRowQueryResult{}, errors.New("collections: QueryRowsWithIndexes requires at least one predicate")
@@ -402,7 +428,7 @@ func (v *CollectionReadView) QueryRowsWithIndexes(ctx context.Context, req Index
 		if v.closed {
 			return IndexedRowQueryResult{}, backenddb.ErrClosed
 		}
-		res, _, err := v.collection.queryNativeReadRowsWithIndexes(ctx, v.nativeRead, req, combinator, compiledResidual, allFields, fieldToSlot, nil)
+		res, _, err := v.collection.queryNativeReadRowsWithIndexes(ctx, v.nativeRead, req, combinator, compiledResidual, allFields, fieldToSlot, nil, rlsCheck)
 		return res, err
 	}
 	if err := v.validateOpen(); err != nil {
@@ -410,7 +436,7 @@ func (v *CollectionReadView) QueryRowsWithIndexes(ctx context.Context, req Index
 	}
 	endForegroundRead := v.beginForegroundRead()
 	defer endForegroundRead()
-	res, _, err := v.collection.queryLegacySnapshotRowsWithIndexes(ctx, v.snapshot, v.catalog, nil, nil, req, combinator, compiledResidual, allFields, fieldToSlot, nil)
+	res, _, err := v.collection.queryLegacySnapshotRowsWithIndexes(ctx, v.snapshot, v.catalog, nil, nil, req, combinator, compiledResidual, allFields, fieldToSlot, nil, rlsCheck)
 	return res, err
 }
 
@@ -422,11 +448,12 @@ func (c *Collection) queryRowsWithIndexesWithOrder(
 	allFields []string,
 	fieldToSlot map[string]int,
 	orderFields []string,
+	rlsCheck func([]byte) (bool, error),
 ) (IndexedRowQueryResult, [][]ProjectedScalar, error) {
 	if c.nativeJSON != nil {
-		return c.queryNativeRowsWithIndexes(ctx, req, combinator, compiledResidual, allFields, fieldToSlot, orderFields)
+		return c.queryNativeRowsWithIndexes(ctx, req, combinator, compiledResidual, allFields, fieldToSlot, orderFields, rlsCheck)
 	}
-	return c.queryLegacyRowsWithIndexes(ctx, req, combinator, compiledResidual, allFields, fieldToSlot, orderFields)
+	return c.queryLegacyRowsWithIndexes(ctx, req, combinator, compiledResidual, allFields, fieldToSlot, orderFields, rlsCheck)
 }
 
 func predicateScanRanges(idx IndexDefinition, pred IndexedScalarPredicate) ([]rawKeyRange, error) {
@@ -499,13 +526,14 @@ func (c *Collection) queryNativeRowsWithIndexes(
 	allFields []string,
 	fieldToSlot map[string]int,
 	orderFields []string,
+	rlsCheck func([]byte) (bool, error),
 ) (res IndexedRowQueryResult, orderKeys [][]ProjectedScalar, resultErr error) {
 	r, err := c.nativeJSON.Capture(c.name)
 	if err != nil {
 		return res, nil, err
 	}
 	defer func() { resultErr = errors.Join(resultErr, r.Close()) }()
-	return c.queryNativeReadRowsWithIndexes(ctx, r, req, combinator, compiledResidual, allFields, fieldToSlot, orderFields)
+	return c.queryNativeReadRowsWithIndexes(ctx, r, req, combinator, compiledResidual, allFields, fieldToSlot, orderFields, rlsCheck)
 }
 
 func (c *Collection) queryNativeReadRowsWithIndexes(
@@ -517,6 +545,7 @@ func (c *Collection) queryNativeReadRowsWithIndexes(
 	allFields []string,
 	fieldToSlot map[string]int,
 	orderFields []string,
+	rlsCheck func([]byte) (bool, error),
 ) (res IndexedRowQueryResult, orderKeys [][]ProjectedScalar, resultErr error) {
 	r.mu.Lock()
 	if r.capture == nil || r.failure != nil || r.closing || r.visits == ^uint32(0) {
@@ -715,7 +744,7 @@ func (c *Collection) queryNativeReadRowsWithIndexes(
 	}
 
 	// 4. Project fields via RowFieldProjector, apply optional ResidualFilter & Limit.
-	return projectResolvedPrimaryDocs(docs, req, compiledResidual, projector, allFields, fieldToSlot, orderProjector, len(orderFields), res.Diagnostics)
+	return projectResolvedPrimaryDocs(docs, req, compiledResidual, projector, allFields, fieldToSlot, orderProjector, len(orderFields), res.Diagnostics, rlsCheck)
 }
 
 func (c *Collection) queryLegacyRowsWithIndexes(
@@ -726,10 +755,11 @@ func (c *Collection) queryLegacyRowsWithIndexes(
 	allFields []string,
 	fieldToSlot map[string]int,
 	orderFields []string,
+	rlsCheck func([]byte) (bool, error),
 ) (IndexedRowQueryResult, [][]ProjectedScalar, error) {
 	const maxConcurrentRetries = 32
 	for attempt := 0; attempt < maxConcurrentRetries; attempt++ {
-		res, keys, err := c.queryLegacyRowsWithIndexesOnce(ctx, req, combinator, compiledResidual, allFields, fieldToSlot, orderFields)
+		res, keys, err := c.queryLegacyRowsWithIndexesOnce(ctx, req, combinator, compiledResidual, allFields, fieldToSlot, orderFields, rlsCheck)
 		if err == nil || (!errors.Is(err, ErrConcurrentMutation) && !isConcurrentRootModification(err)) {
 			return res, keys, err
 		}
@@ -738,7 +768,7 @@ func (c *Collection) queryLegacyRowsWithIndexes(
 		}
 		runtime.Gosched()
 	}
-	return c.queryLegacyRowsWithIndexesOnce(ctx, req, combinator, compiledResidual, allFields, fieldToSlot, orderFields)
+	return c.queryLegacyRowsWithIndexesOnce(ctx, req, combinator, compiledResidual, allFields, fieldToSlot, orderFields, rlsCheck)
 }
 
 func (c *Collection) queryLegacyRowsWithIndexesOnce(
@@ -749,6 +779,7 @@ func (c *Collection) queryLegacyRowsWithIndexesOnce(
 	allFields []string,
 	fieldToSlot map[string]int,
 	orderFields []string,
+	rlsCheck func([]byte) (bool, error),
 ) (IndexedRowQueryResult, [][]ProjectedScalar, error) {
 	var res IndexedRowQueryResult
 	if err := c.flushBufferedWrites(); err != nil {
@@ -782,7 +813,7 @@ func (c *Collection) queryLegacyRowsWithIndexesOnce(
 	if catalog == nil {
 		return res, nil, errCollectionNotFound
 	}
-	return c.queryLegacySnapshotRowsWithIndexes(ctx, snap, catalog, domain, unlockDomain, req, combinator, compiledResidual, allFields, fieldToSlot, orderFields)
+	return c.queryLegacySnapshotRowsWithIndexes(ctx, snap, catalog, domain, unlockDomain, req, combinator, compiledResidual, allFields, fieldToSlot, orderFields, rlsCheck)
 }
 
 func (c *Collection) queryLegacySnapshotRowsWithIndexes(
@@ -797,6 +828,7 @@ func (c *Collection) queryLegacySnapshotRowsWithIndexes(
 	allFields []string,
 	fieldToSlot map[string]int,
 	orderFields []string,
+	rlsCheck func([]byte) (bool, error),
 ) (res IndexedRowQueryResult, orderKeys [][]ProjectedScalar, resultErr error) {
 	// 1. Evaluate all secondary index predicates at this single snapshot.
 	sets := make([]SortedDocIDSet, len(req.Predicates))
@@ -929,7 +961,7 @@ func (c *Collection) queryLegacySnapshotRowsWithIndexes(
 		}
 		defer func() { _ = orderProjector.Close() }()
 	}
-	return projectResolvedPrimaryDocs(docs, req, compiledResidual, projector, allFields, fieldToSlot, orderProjector, len(orderFields), res.Diagnostics)
+	return projectResolvedPrimaryDocs(docs, req, compiledResidual, projector, allFields, fieldToSlot, orderProjector, len(orderFields), res.Diagnostics, rlsCheck)
 }
 
 func projectResolvedPrimaryDocs(
@@ -942,6 +974,7 @@ func projectResolvedPrimaryDocs(
 	orderProjector *RowFieldProjector,
 	numOrderFields int,
 	diag IndexedRowQueryDiagnostics,
+	rlsCheck func([]byte) (bool, error),
 ) (IndexedRowQueryResult, [][]ProjectedScalar, error) {
 	res := IndexedRowQueryResult{Diagnostics: diag}
 	slots := make([]ProjectedScalar, len(allFields))
@@ -959,6 +992,15 @@ func projectResolvedPrimaryDocs(
 	for _, doc := range docs {
 		if req.Limit > 0 && len(res.Rows) >= req.Limit {
 			break
+		}
+		if rlsCheck != nil {
+			allowed, err := rlsCheck(doc.rawDoc)
+			if err != nil {
+				return res, nil, err
+			}
+			if !allowed {
+				continue
+			}
 		}
 		res.Diagnostics.RowsFetched++
 		if projector != nil {
@@ -1126,7 +1168,7 @@ func (c *Collection) queryRowsWithIndexesLateMaterialized(ctx context.Context, r
 	return out, nil
 }
 
-func (c *Collection) queryRowsWithIndexesResidualOrdered(ctx context.Context, req IndexedRowQueryRequest) (IndexedRowQueryResult, error) {
+func (c *Collection) queryRowsWithIndexesResidualOrdered(ctx context.Context, req IndexedRowQueryRequest, rlsCheck func([]byte) (bool, error)) (IndexedRowQueryResult, error) {
 	if c == nil {
 		return IndexedRowQueryResult{}, errCollectionNil
 	}
@@ -1183,7 +1225,7 @@ func (c *Collection) queryRowsWithIndexesResidualOrdered(ctx context.Context, re
 	inner.OrderBy = nil
 	inner.Offset = 0
 	inner.Limit = 0
-	res, keys, err := c.queryRowsWithIndexesWithOrder(ctx, inner, combinator, compiledResidual, allFields, fieldToSlot, orderFields)
+	res, keys, err := c.queryRowsWithIndexesWithOrder(ctx, inner, combinator, compiledResidual, allFields, fieldToSlot, orderFields, rlsCheck)
 	if err != nil {
 		return IndexedRowQueryResult{}, err
 	}

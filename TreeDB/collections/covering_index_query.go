@@ -149,6 +149,9 @@ func (c *Collection) RunCoveringIndexQuery(ctx context.Context, req CoveringInde
 			if !foundIdx {
 				return CoveringIndexQueryResult{}, ErrIndexNotFound
 			}
+			if shouldDedupeIndexDocumentIDs(idxDef, meta.Options) {
+				return CoveringIndexQueryResult{}, ErrRLSDenied
+			}
 			tenantField := policy.EffectiveTenantField()
 			compFields := make([]string, 0, max(1, len(idxDef.Components)))
 			if len(idxDef.Components) > 0 {
