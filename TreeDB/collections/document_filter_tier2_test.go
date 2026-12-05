@@ -1228,8 +1228,8 @@ func TestDocumentFilterTier2JSONSinglePassEdgeCases(t *testing.T) {
 		if err != nil {
 			t.Fatalf("compileDocumentFilter(match): %v", err)
 		}
-		if !cfMatch.jsonSinglePass {
-			t.Fatalf("expected jsonSinglePass=true")
+		if cfMatch.jsonSinglePass {
+			t.Fatalf("expected jsonSinglePass=false for multi-segment path")
 		}
 		ok, err := cfMatch.matchJSON(raw)
 		if err != nil || !ok {
@@ -1248,6 +1248,40 @@ func TestDocumentFilterTier2JSONSinglePassEdgeCases(t *testing.T) {
 		ok, err = cfExistsFalse.matchJSON(raw)
 		if err != nil || ok {
 			t.Fatalf("matchJSON(items.[0].k exists=false) = (%v, %v), want (false, nil)", ok, err)
+		}
+	})
+
+	t.Run("duplicate_parent_keys_nested_path", func(t *testing.T) {
+		raw := []byte(`{"a":{},"a":{"x":1},"b":2}`)
+		cfMatch, err := compileDocumentFilter(DocumentFilter{
+			Predicates: []FieldPredicate{
+				{Field: "a.x", Op: FilterOpEq, Value: FieldInt64(1)},
+				{Field: "b", Op: FilterOpEq, Value: FieldInt64(2)},
+			},
+		})
+		if err != nil {
+			t.Fatalf("compileDocumentFilter(match): %v", err)
+		}
+		if cfMatch.jsonSinglePass {
+			t.Fatalf("expected jsonSinglePass=false for multi-segment path")
+		}
+		ok, err := cfMatch.matchJSON(raw)
+		if err != nil || !ok {
+			t.Fatalf("matchJSON(a.x==1 && b==2) = (%v, %v), want (true, nil)", ok, err)
+		}
+
+		cfExistsFalse, err := compileDocumentFilter(DocumentFilter{
+			Predicates: []FieldPredicate{
+				{Field: "a.x", Op: FilterOpExists, Value: FieldBool(false)},
+				{Field: "b", Op: FilterOpEq, Value: FieldInt64(2)},
+			},
+		})
+		if err != nil {
+			t.Fatalf("compileDocumentFilter(exists=false): %v", err)
+		}
+		ok, err = cfExistsFalse.matchJSON(raw)
+		if err != nil || ok {
+			t.Fatalf("matchJSON(a.x exists=false && b==2) = (%v, %v), want (false, nil)", ok, err)
 		}
 	})
 }

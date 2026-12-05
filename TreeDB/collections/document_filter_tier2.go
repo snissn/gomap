@@ -576,14 +576,14 @@ func compileDocumentFilterDepth(f DocumentFilter, depth int, allowEmptyField boo
 	}
 
 	if len(cf.predicates) >= 2 && len(cf.predicates) <= 64 {
-		allHaveField := true
+		allTopLevel := true
 		for i := range cf.predicates {
-			if cf.predicates[i].field == "" {
-				allHaveField = false
+			if !cf.predicates[i].isSingleSegment() {
+				allTopLevel = false
 				break
 			}
 		}
-		if allHaveField {
+		if allTopLevel {
 			cf.jsonSinglePass = true
 			if len(cf.predicates) == 64 {
 				cf.jsonAllPredMask = ^uint64(0)
@@ -1338,34 +1338,9 @@ func (cf *compiledDocumentFilter) matchJSONPredicatesSinglePass(raw []byte) (mat
 				for m := matchBits; m != 0; {
 					i := bits.TrailingZeros64(m)
 					m &= m - 1
-					p := &cf.predicates[i]
-					if p.isSingleSegment() {
-						ok, mErr := p.matchJSONValue(val, dt)
-						if mErr != nil || !ok {
-							return false, true, mErr
-						}
-					} else {
-						if dt != jsonparser.Object && dt != jsonparser.Array {
-							if !p.matchesMissingField() {
-								return false, true, nil
-							}
-						} else {
-							subVal, subDT, _, gErr := jsonparser.Get(val, p.pathSegments()[1:]...)
-							if gErr != nil {
-								if errors.Is(gErr, jsonparser.KeyPathNotFoundError) {
-									if !p.matchesMissingField() {
-										return false, true, nil
-									}
-								} else {
-									return false, true, gErr
-								}
-							} else {
-								ok, mErr := p.matchJSONValue(subVal, subDT)
-								if mErr != nil || !ok {
-									return false, true, mErr
-								}
-							}
-						}
+					ok, mErr := cf.predicates[i].matchJSONValue(val, dt)
+					if mErr != nil || !ok {
+						return false, true, mErr
 					}
 				}
 				if seen == allMask {
