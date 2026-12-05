@@ -24189,9 +24189,6 @@ func (c *Collection) bufferIndexedDeleteTablesWithCommandWALLocked(
 	if !c.shouldBufferDeletes(meta, nil) {
 		return false, nil
 	}
-	if err := c.requireColumnStoreCommandWAL(meta, nil); err != nil {
-		return false, err
-	}
 	if len(rootNames) != len(deltaTables) || len(rootNames) != len(policies) {
 		return false, fmt.Errorf("collections: Delete collection %q invalid plan lengths roots=%d deltas=%d policies=%d", meta.Name, len(rootNames), len(deltaTables), len(policies))
 	}
@@ -24376,7 +24373,7 @@ func (c *Collection) bufferIndexedDeleteTablesWithCommandWALLocked(
 // scanBorrowedDocumentsSkipFlushOnBufferedDeletes scans live primary documents
 // without flushing c.writeDomain when only buffered delete tombstones are
 // pending. It falls back to ScanBorrowedDocumentsFunc on any non-delete
-// buffered writes, column-store reconstruction, or concurrent root drift.
+// buffered writes, typed-column reconstruction, or concurrent root drift.
 func (c *Collection) scanBorrowedDocumentsSkipFlushOnBufferedDeletes(maxDocuments int, fn func(BorrowedDocumentRecord) (bool, error)) (bool, error) {
 	if c == nil || c.db == nil || c.nativeJSON != nil || c.writeDomain == nil || maxDocuments <= 0 || fn == nil {
 		return c.ScanBorrowedDocumentsFunc(maxDocuments, fn)
