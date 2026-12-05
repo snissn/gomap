@@ -399,3 +399,71 @@ func TestDocumentFilterJSONUint64Float64RoundingIndexParity(t *testing.T) {
 		t.Fatalf("CountDocuments parity mismatch: unindexed=%d indexed=%d want=1", uCnt.Count, iCnt.Count)
 	}
 }
+
+func TestDistinct_JSONUint64RoundingCoveringDedupAndLimit(t *testing.T) {
+	ctx := context.Background()
+	_, mgr := openRowSchemaTestDB(t)
+
+	if _, err := mgr.CreateCollection(&CollectionMeta{
+		Name:    "json_u64_distinct_dedup_f5",
+		Options: CollectionOptions{DocumentFormat: DocumentFormatJSON},
+		Indexes: []IndexDefinition{
+			{Name: "idx_n", Field: "n", ValueType: IndexValueBSONOrderedV2},
+		},
+	}); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection("json_u64_distinct_dedup_f5")
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+	for id, raw := range map[string]string{
+		"d1": `{"n":9223372036854775809}`,
+		"d2": `{"n":9223372036854775810}`,
+		"d3": `{"n":"extra"}`,
+	} {
+		if _, err := col.Insert([]byte(id), []byte(raw)); err != nil {
+			t.Fatalf("Insert %s: %v", id, err)
+		}
+	}
+	res, err := col.Distinct(ctx, "n", DocumentFilter{}, DistinctOptions{Limit: 2})
+	if err != nil {
+		t.Fatalf("Distinct: %v", err)
+	}
+	if len(res.Values) != 2 {
+		t.Fatalf("got %d distinct values (%+v), want 2", len(res.Values), res.Values)
+	}
+	if fieldValuesEqual(res.Values[0], res.Values[1]) {
+		t.Fatalf("Distinct returned duplicate values: %+v", res.Values)
+	}
+}
+
+func TestDistinct_TemplateV1IndexedArrayBytes(t *testing.T) {
+	ctx := context.Background()
+	_, mgr := openRowSchemaTestDB(t)
+
+	if _, err := mgr.CreateCollection(&CollectionMeta{
+		Name:    "td1d_arr_bytes_f5",
+		Options: CollectionOptions{DocumentFormat: DocumentFormatTemplateV1},
+	}); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection("td1d_arr_bytes_f5")
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+	doc, err := EncodeTemplateV1Document([]string{"items"}, []any{[]any{[]byte("abc")}})
+	if err != nil {
+		t.Fatalf("EncodeTemplateV1Document: %v", err)
+	}
+	if _, err := col.Insert([]byte("d1"), doc); err != nil {
+		t.Fatalf("Insert: %v", err)
+	}
+	res, err := col.Distinct(ctx, "items.[0]", DocumentFilter{}, DistinctOptions{})
+	if err != nil {
+		t.Fatalf("Distinct(items.[0]): %v", err)
+	}
+	if len(res.Values) != 1 || res.Values[0].Kind != FieldValueBytes || !bytes.Equal(res.Values[0].Bytes, []byte("abc")) {
+		t.Fatalf("Distinct(items.[0]) = %+v, want [FieldBinary(abc)]", res.Values)
+	}
+}

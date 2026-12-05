@@ -417,6 +417,7 @@ func (c *Collection) Distinct(ctx context.Context, field string, filter Document
 		}
 		vals := make([]FieldValue, 0, len(covRes.DistinctValues))
 		coveringOK := true
+		dupCollapsed := false
 		for _, cv := range covRes.DistinctValues {
 			if cv.Kind == ProjectedScalarMissing {
 				continue
@@ -426,10 +427,26 @@ func (c *Collection) Distinct(ctx context.Context, field string, filter Document
 				coveringOK = false
 				break
 			}
+			dup := false
+			for _, existing := range vals {
+				if fieldValuesEqual(existing, fv) {
+					dup = true
+					dupCollapsed = true
+					break
+				}
+			}
+			if dup {
+				continue
+			}
 			vals = append(vals, fv)
 			if opts.Limit > 0 && len(vals) >= opts.Limit {
 				break
 			}
+		}
+		if coveringOK && opts.Limit > 0 && dupCollapsed && len(vals) < opts.Limit {
+			// Rounded unsigned keys collapsed distinct index entries and may have
+			// consumed req.Limit prematurely; fall back to guarantee full Limit.
+			coveringOK = false
 		}
 		if coveringOK {
 			return DistinctResult{
@@ -976,15 +993,23 @@ func extractTemplateV1DistinctValues(raw []byte, field string, resolver template
 		return nil, false
 	}
 	for _, seg := range segs[1:] {
-		obj, ok := cur.(map[string]any)
-		if !ok {
-			return nil, false
+		if obj, ok := cur.(map[string]any); ok {
+			next, exists := obj[seg]
+			if !exists {
+				return nil, false
+			}
+			cur = next
+			continue
 		}
-		next, exists := obj[seg]
-		if !exists {
-			return nil, false
+		if arr, ok := cur.([]any); ok && len(seg) >= 3 && seg[0] == '[' && seg[len(seg)-1] == ']' {
+			idx, err := strconv.Atoi(seg[1 : len(seg)-1])
+			if err != nil || idx < 0 || idx >= len(arr) {
+				return nil, false
+			}
+			cur = arr[idx]
+			continue
 		}
-		cur = next
+		return nil, false
 	}
 	if b, ok := cur.([]byte); ok {
 		return []FieldValue{FieldBinary(bytes.Clone(b))}, true

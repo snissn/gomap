@@ -825,6 +825,9 @@ func (ce *CompiledExpr) evalUnary(tuple []Value, meta RowMeta, arena *ByteArena,
 		}
 		switch v.Kind {
 		case KindInt64:
+			if v.I64 == math.MinInt64 {
+				return Uint64Value(uint64(1) << 63), nil
+			}
 			return Int64Value(-v.I64), nil
 		case KindUint64:
 			if v.U64 <= math.MaxInt64 {
@@ -1596,6 +1599,9 @@ func (ce *CompiledExpr) evalFunc(tuple []Value, meta RowMeta, arena *ByteArena, 
 		}
 		switch v.Kind {
 		case KindInt64:
+			if v.I64 == math.MinInt64 {
+				return Uint64Value(uint64(1) << 63), nil
+			}
 			if v.I64 < 0 {
 				return Int64Value(-v.I64), nil
 			}

@@ -329,3 +329,32 @@ func TestCoveringDistinctSchemalessTemplateV1Uint64Fallback(t *testing.T) {
 		t.Fatalf("got distinct uint64s %v, want {%d, %d}", got, u1, u2)
 	}
 }
+
+func TestExprUint64MinInt64NegAndAbs(t *testing.T) {
+	const half uint64 = uint64(1) << 63
+	negTwice := query.Neg(query.Neg(query.Lit(query.Uint64Value(half))))
+	ceNeg, err := query.CompileExpr(negTwice, nil, nil)
+	if err != nil {
+		t.Fatalf("CompileExpr(-(-2^63)): %v", err)
+	}
+	gotNeg, err := ceNeg.Eval(nil, query.RowMeta{}, nil, query.NullSemanticsSQL)
+	if err != nil {
+		t.Fatalf("Eval(-(-2^63)): %v", err)
+	}
+	if gotNeg.Kind != query.KindUint64 || gotNeg.U64 != half {
+		t.Fatalf("-(-2^63) = %+v, want Uint64Value(%d)", gotNeg, half)
+	}
+
+	absNeg := query.Call("ABS", query.Neg(query.Lit(query.Uint64Value(half))))
+	ceAbs, err := query.CompileExpr(absNeg, nil, nil)
+	if err != nil {
+		t.Fatalf("CompileExpr(ABS(-2^63)): %v", err)
+	}
+	gotAbs, err := ceAbs.Eval(nil, query.RowMeta{}, nil, query.NullSemanticsSQL)
+	if err != nil {
+		t.Fatalf("Eval(ABS(-2^63)): %v", err)
+	}
+	if gotAbs.Kind != query.KindUint64 || gotAbs.U64 != half {
+		t.Fatalf("ABS(-2^63) = %+v, want Uint64Value(%d)", gotAbs, half)
+	}
+}
