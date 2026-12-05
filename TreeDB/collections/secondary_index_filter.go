@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"strconv"
 	"time"
 
 	"go.mongodb.org/mongo-driver/v2/bson"
@@ -442,6 +443,15 @@ func bsonRawValueToPartialScalar(v bson.RawValue) (partialScalarValue, bool) {
 			return partialScalarValue{}, false
 		}
 		return partialScalarValue{kind: partialScalarFloat64, f64: f}, true
+	case bson.TypeDecimal128:
+		d, ok := v.Decimal128OK()
+		if !ok {
+			return partialScalarValue{}, false
+		}
+		if u, err := strconv.ParseUint(d.String(), 10, 64); err == nil && u > math.MaxInt64 {
+			return partialScalarValue{kind: partialScalarFloat64, f64: float64(u)}, true
+		}
+		return partialScalarValue{}, false
 	case bson.TypeString:
 		s, ok := v.StringValueOK()
 		if !ok {

@@ -217,4 +217,15 @@ func TestSQLBSONDocumentUint64InsertAndUpdate(t *testing.T) {
 	if got != 9223372036854775809 {
 		t.Fatalf("got n=%d, want 9223372036854775809", got)
 	}
+	if _, err := db.ExecContext(ctx, `UPDATE bson_u64_f5 SET n = n + 4096 WHERE _id = 'a'`); err != nil {
+		t.Fatalf("UPDATE BSON Decimal128 increment: %v", err)
+	}
+	const wantInc uint64 = 9223372036854775809 + 4096
+	var gotJoin uint64
+	if err := db.QueryRowContext(ctx, `SELECT a.n FROM bson_u64_f5 a JOIN bson_u64_f5 z ON a._id = z._id`).Scan(&gotJoin); err != nil {
+		t.Fatalf("SELECT BSON self-join: %v", err)
+	}
+	if gotJoin != wantInc {
+		t.Fatalf("got join n=%d, want %d", gotJoin, wantInc)
+	}
 }

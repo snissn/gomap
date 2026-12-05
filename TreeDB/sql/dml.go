@@ -1053,6 +1053,55 @@ func applyOpsToMap(m map[string]any, ops []compiledUpdateOp) error {
 				} else {
 					setNestedMap(m, op.Path, cv+float64(op.DeltaI64))
 				}
+			case uint64:
+				if op.IsFloat {
+					setNestedMap(m, op.Path, float64(cv)+op.DeltaF64)
+				} else if op.DeltaI64 >= 0 {
+					d := uint64(op.DeltaI64)
+					if cv <= math.MaxUint64-d {
+						setNestedMap(m, op.Path, cv+d)
+					} else {
+						setNestedMap(m, op.Path, float64(cv)+float64(op.DeltaI64))
+					}
+				} else {
+					mag := uint64(-(op.DeltaI64 + 1)) + 1
+					if cv >= mag {
+						setNestedMap(m, op.Path, cv-mag)
+					} else {
+						setNestedMap(m, op.Path, int64(cv)+op.DeltaI64)
+					}
+				}
+			case bson.Decimal128:
+				decStr := cv.String()
+				if !op.IsFloat {
+					if u, err := strconv.ParseUint(decStr, 10, 64); err == nil {
+						if op.DeltaI64 >= 0 {
+							d := uint64(op.DeltaI64)
+							if u <= math.MaxUint64-d {
+								setNestedMap(m, op.Path, u+d)
+							} else {
+								setNestedMap(m, op.Path, float64(u)+float64(op.DeltaI64))
+							}
+						} else {
+							mag := uint64(-(op.DeltaI64 + 1)) + 1
+							if u >= mag {
+								setNestedMap(m, op.Path, u-mag)
+							} else {
+								setNestedMap(m, op.Path, int64(u)+op.DeltaI64)
+							}
+						}
+						continue
+					}
+				}
+				f, err := strconv.ParseFloat(decStr, 64)
+				if err != nil {
+					return fmt.Errorf("non-numeric field %q (%T) for increment", op.Path, cur)
+				}
+				if op.IsFloat {
+					setNestedMap(m, op.Path, f+op.DeltaF64)
+				} else {
+					setNestedMap(m, op.Path, f+float64(op.DeltaI64))
+				}
 			case json.Number:
 				if !op.IsFloat {
 					if i, err := cv.Int64(); err == nil {
