@@ -1754,6 +1754,73 @@ func TestCompactStorageKeepsCurrentWritableZeroByteValueLogFiles(t *testing.T) {
 	}
 }
 
+func TestCompactStorageSweepsUnreferencedZeroByteValueLogWithOuterLeaves(t *testing.T) {
+	dir := t.TempDir()
+	d, err := Open(compactStorageCommandWALLeafPageLogOptions(dir))
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	defer func() { _ = d.Close() }()
+
+	if err := d.SetSync([]byte("k1"), []byte("v1")); err != nil {
+		t.Fatalf("SetSync: %v", err)
+	}
+
+	valueLogDir := ValueLogDirPath(dir)
+	if err := os.MkdirAll(valueLogDir, 0755); err != nil {
+		t.Fatalf("mkdir value_vlog: %v", err)
+	}
+	// Create 6 unreferenced zero-byte segments below the active lane-0 segment
+	// (matching the multi-lane rotation case where value-log-gc runs while
+	// IndexOuterLeavesInValueLog is enabled).
+	var stalePaths []string
+	for seq := uint32(1); seq <= 6; seq++ {
+		name := fmt.Sprintf("value-l0-%06d.log", seq)
+		path := filepath.Join(valueLogDir, name)
+		if err := os.WriteFile(path, nil, 0644); err != nil {
+			t.Fatalf("write zero-byte %s: %v", name, err)
+		}
+		fileID, err := valuelog.EncodeFileID(0, seq)
+		if err != nil {
+			t.Fatalf("encode file ID %d: %v", seq, err)
+		}
+		if err := d.valueLogManager.RegisterSegment(path, fileID); err != nil {
+			t.Fatalf("register %s: %v", name, err)
+		}
+		stalePaths = append(stalePaths, path)
+	}
+	activePath := filepath.Join(valueLogDir, "value-l0-000007.log")
+	if err := os.WriteFile(activePath, nil, 0644); err != nil {
+		t.Fatalf("write active zero-byte: %v", err)
+	}
+	activeID, err := valuelog.EncodeFileID(0, 7)
+	if err != nil {
+		t.Fatalf("encode active ID: %v", err)
+	}
+	if err := d.valueLogManager.RegisterSegment(activePath, activeID); err != nil {
+		t.Fatalf("register active: %v", err)
+	}
+	if err := d.valueLogManager.PromoteCurrentWritable(activeID); err != nil {
+		t.Fatalf("promote active: %v", err)
+	}
+
+	stats, err := d.CompactStorage(context.Background(), CompactStorageOptions{SyncEachPhase: true})
+	if err != nil {
+		t.Fatalf("CompactStorage: %v", err)
+	}
+	if !stats.FullyCompacted || !stats.RemainingDebt.Empty() {
+		t.Fatalf("CompactStorage left remaining debt: %+v (ValueLogGC=%+v)", stats.RemainingDebt, stats.ValueLogGC)
+	}
+	for _, path := range stalePaths {
+		if _, err := os.Stat(path); !os.IsNotExist(err) {
+			t.Fatalf("expected stale zero-byte segment %s to be deleted, stat err=%v", filepath.Base(path), err)
+		}
+	}
+	if _, err := os.Stat(activePath); err != nil {
+		t.Fatalf("expected current writable segment %s to remain: %v", filepath.Base(activePath), err)
+	}
+}
+
 func TestCompactStoragePlanReadOnlyDoesNotDeleteZeroByteValueLogFiles(t *testing.T) {
 	dir := t.TempDir()
 	d, err := Open(Options{Dir: dir})

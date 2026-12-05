@@ -5908,7 +5908,7 @@ func (db *DB) BeginValueLogMaintenanceFence(ctx context.Context) (func(), error)
 		}
 		l := &db.lanes[i]
 		l.vlogMu.Lock()
-		if l.vlogPath != "" {
+		if l.vlogPath != "" && (l.vlog == nil || l.vlog.Size() > 0 || l.vlogLiveBytes.Load() > 0) {
 			db.markValueLogRetain(l.vlogPath)
 			err := db.rotateValueLogMuHeld(l)
 			l.vlogMu.Unlock()
@@ -5926,7 +5926,7 @@ func (db *DB) BeginValueLogMaintenanceFence(ctx context.Context) (func(), error)
 			return nil, err
 		}
 		l.vlogMu.Lock()
-		if l.vlogPath != "" {
+		if l.vlogPath != "" && (l.vlog == nil || l.vlog.Size() > 0 || l.vlogLiveBytes.Load() > 0) {
 			db.markValueLogRetain(l.vlogPath)
 			err := db.rotateValueLogMuHeld(l)
 			l.vlogMu.Unlock()
@@ -5944,7 +5944,7 @@ func (db *DB) BeginValueLogMaintenanceFence(ctx context.Context) (func(), error)
 				continue
 			}
 			l.vlogMu.Lock()
-			if l.vlogPath != "" {
+			if l.vlogPath != "" && (l.vlog == nil || l.vlog.Size() > 0 || l.vlogLiveBytes.Load() > 0) {
 				db.markValueLogRetain(l.vlogPath)
 				err := db.rotateValueLogMuHeld(l)
 				l.vlogMu.Unlock()
@@ -8468,16 +8468,38 @@ func (db *DB) reconcileSplitValueLogWritersAfterBackendMaintenanceAdmitted(admit
 		}
 	}
 	if db.nativeRootValueLogAppendShared && len(db.nativeRootValueLogAppendLanes) > 0 {
-		db.advanceNativeRootValueLogAppendSeqAtLeast(maxSeqByLane[db.nativeRootValueLogAppendLanes[0].id])
-	}
-	for i := range db.lanes {
-		if err := db.advanceValueLogWriterPastObservedSeq(&db.lanes[i], maxSeqByLane[db.lanes[i].id]); err != nil {
-			return err
+		sharedLaneID := db.nativeRootValueLogAppendLanes[0].id
+		observedMaxSeq := maxSeqByLane[sharedLaneID]
+		// Independent cached native-root writers share this reservation floor.
+		// A peer's higher sequence is not backend output and must not rotate
+		// every older writer to a fresh zero-byte segment after maintenance.
+		reservedSeq := db.nativeRootValueLogAppendSeq.Load()
+		if uint64(observedMaxSeq) > uint64(reservedSeq) {
+			db.advanceNativeRootValueLogAppendSeqAtLeast(observedMaxSeq)
+			for _, l := range db.nativeRootValueLogAppendLanesSnapshot() {
+				if err := db.advanceValueLogWriterPastObservedSeq(l, observedMaxSeq); err != nil {
+					return err
+				}
+			}
 		}
-	}
-	for _, l := range db.nativeRootValueLogAppendAuxLanesSnapshot() {
-		if err := db.advanceValueLogWriterPastObservedSeq(l, maxSeqByLane[l.id]); err != nil {
-			return err
+		for i := range db.lanes {
+			if db.lanes[i].id == sharedLaneID {
+				continue
+			}
+			if err := db.advanceValueLogWriterPastObservedSeq(&db.lanes[i], maxSeqByLane[db.lanes[i].id]); err != nil {
+				return err
+			}
+		}
+	} else {
+		for i := range db.lanes {
+			if err := db.advanceValueLogWriterPastObservedSeq(&db.lanes[i], maxSeqByLane[db.lanes[i].id]); err != nil {
+				return err
+			}
+		}
+		for _, l := range db.nativeRootValueLogAppendAuxLanesSnapshot() {
+			if err := db.advanceValueLogWriterPastObservedSeq(l, maxSeqByLane[l.id]); err != nil {
+				return err
+			}
 		}
 	}
 	if db.indexOuterLeavesInValueLog {
