@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"math/bits"
 	"regexp"
 	"regexp/syntax"
 	"strconv"
@@ -915,6 +916,8 @@ func valueTruthyWith(v Value, semantics NullSemantics) bool {
 		return v.Bool
 	case KindInt64:
 		return v.I64 != 0
+	case KindUint64:
+		return v.U64 != 0
 	case KindFloat64:
 		if semantics == NullSemanticsMongo {
 			return v.F64 != 0
@@ -970,7 +973,18 @@ func (ce *CompiledExpr) evalUnary(tuple []Value, meta RowMeta, arena *ByteArena,
 		}
 		switch v.Kind {
 		case KindInt64:
+			if v.I64 == math.MinInt64 {
+				return Uint64Value(uint64(1) << 63), nil
+			}
 			return Int64Value(-v.I64), nil
+		case KindUint64:
+			if v.U64 <= math.MaxInt64 {
+				return Int64Value(-int64(v.U64)), nil
+			}
+			if v.U64 == uint64(1)<<63 {
+				return Int64Value(math.MinInt64), nil
+			}
+			return Float64Value(-float64(v.U64)), nil
 		case KindFloat64:
 			return Float64Value(-v.F64), nil
 		default:
@@ -1158,6 +1172,11 @@ func (ce *CompiledExpr) evalBinary(tuple []Value, meta RowMeta, arena *ByteArena
 				switch v.Kind {
 				case KindInt64:
 					return v.I64, nil
+				case KindUint64:
+					if v.U64 > math.MaxInt64 {
+						return 0, errors.New("date arithmetic offset out of int64 range")
+					}
+					return int64(v.U64), nil
 				case KindFloat64:
 					if math.IsNaN(v.F64) || math.IsInf(v.F64, 0) {
 						return 0, errors.New("date arithmetic offset must be finite")
@@ -1269,6 +1288,9 @@ func (ce *CompiledExpr) evalBinary(tuple []Value, meta RowMeta, arena *ByteArena
 				}
 				return Int64Value(lv.I64 % rv.I64), nil
 			}
+		}
+		if (lv.Kind == KindInt64 || lv.Kind == KindUint64) && (rv.Kind == KindInt64 || rv.Kind == KindUint64) {
+			return evalUnsignedOrMixedIntBinary(ce.binOp, lv, rv, semantics)
 		}
 		lf, lok := lv.AsFloat64()
 		rf, rok := rv.AsFloat64()
@@ -1541,6 +1563,8 @@ func (ce *CompiledExpr) evalFunc(tuple []Value, meta RowMeta, arena *ByteArena, 
 			case KindString:
 			case KindInt64:
 				v = StringValue(strconv.FormatInt(v.I64, 10))
+			case KindUint64:
+				v = StringValue(strconv.FormatUint(v.U64, 10))
 			case KindFloat64:
 				switch {
 				case math.IsNaN(v.F64):
@@ -1734,9 +1758,14 @@ func (ce *CompiledExpr) evalFunc(tuple []Value, meta RowMeta, arena *ByteArena, 
 		}
 		switch v.Kind {
 		case KindInt64:
+			if v.I64 == math.MinInt64 {
+				return Uint64Value(uint64(1) << 63), nil
+			}
 			if v.I64 < 0 {
 				return Int64Value(-v.I64), nil
 			}
+			return v, nil
+		case KindUint64:
 			return v, nil
 		case KindFloat64:
 			return Float64Value(math.Abs(v.F64)), nil
@@ -1764,6 +1793,8 @@ func (ce *CompiledExpr) evalFunc(tuple []Value, meta RowMeta, arena *ByteArena, 
 			}
 			if dv.Kind == KindInt64 {
 				digits = dv.I64
+			} else if dv.Kind == KindUint64 && dv.U64 <= math.MaxInt64 {
+				digits = int64(dv.U64)
 			}
 		}
 		if digits == 0 {
@@ -1875,7 +1906,7 @@ func (ce *CompiledExpr) evalFunc(tuple []Value, meta RowMeta, arena *ByteArena, 
 			}
 			return res, nil
 		}
-		if len(path) == 0 && (src.Kind == KindInt64 || src.Kind == KindFloat64 || src.Kind == KindBool) {
+		if len(path) == 0 && (src.Kind == KindInt64 || src.Kind == KindUint64 || src.Kind == KindFloat64 || src.Kind == KindBool) {
 			return src, nil
 		}
 		if src.Kind != KindString && src.Kind != KindBytes {
@@ -1910,6 +1941,17 @@ func (ce *CompiledExpr) evalFunc(tuple []Value, meta RowMeta, arena *ByteArena, 
 		case KindInt64:
 			var tmp [24]byte
 			b := strconv.AppendInt(tmp[:0], v.I64, 10)
+			if arena == nil {
+				return StringBytesValue(bytes.Clone(b)), nil
+			}
+			cp, err := arena.CopyBytes(b)
+			if err != nil {
+				return Value{}, err
+			}
+			return StringBytesValue(cp), nil
+		case KindUint64:
+			var tmp [24]byte
+			b := strconv.AppendUint(tmp[:0], v.U64, 10)
 			if arena == nil {
 				return StringBytesValue(bytes.Clone(b)), nil
 			}
@@ -2075,6 +2117,11 @@ func evalCastValue(v Value, target string, arena *ByteArena) (Value, error) {
 		switch v.Kind {
 		case KindInt64:
 			return v, nil
+		case KindUint64:
+			if v.U64 > math.MaxInt64 {
+				return NullValue(), nil
+			}
+			return Int64Value(int64(v.U64)), nil
 		case KindFloat64:
 			return Int64Value(int64(v.F64)), nil
 		case KindBool:
@@ -2097,6 +2144,8 @@ func evalCastValue(v Value, target string, arena *ByteArena) (Value, error) {
 			return v, nil
 		case KindInt64:
 			return Float64Value(float64(v.I64)), nil
+		case KindUint64:
+			return Float64Value(float64(v.U64)), nil
 		case KindBool:
 			if v.Bool {
 				return Float64Value(1), nil
@@ -2123,6 +2172,8 @@ func evalCastValue(v Value, target string, arena *ByteArena) (Value, error) {
 			return v, nil
 		case KindInt64:
 			return BoolValue(v.I64 != 0), nil
+		case KindUint64:
+			return BoolValue(v.U64 != 0), nil
 		case KindFloat64:
 			return BoolValue(v.F64 != 0 && !math.IsNaN(v.F64)), nil
 		case KindString:
@@ -2157,6 +2208,9 @@ func parseJSONParserValueOpts(raw []byte, dt jsonparser.ValueType, arena *ByteAr
 	case jsonparser.Number:
 		if i64, err := jsonparser.ParseInt(raw); err == nil {
 			return Int64Value(i64), nil
+		}
+		if u64, err := strconv.ParseUint(string(raw), 10, 64); err == nil {
+			return Uint64Value(u64), nil
 		}
 		if f64, err := jsonparser.ParseFloat(raw); err == nil {
 			return Float64Value(f64), nil
@@ -2894,6 +2948,11 @@ func parseTimestampValue(v Value) (time.Time, bool) {
 	switch v.Kind {
 	case KindInt64, KindDateTime:
 		return time.Unix(v.I64, 0).UTC(), true
+	case KindUint64:
+		if v.U64 > math.MaxInt64 {
+			return time.Time{}, false
+		}
+		return time.Unix(int64(v.U64), 0).UTC(), true
 	case KindFloat64:
 		if math.IsNaN(v.F64) || math.IsInf(v.F64, 0) {
 			return time.Time{}, false
@@ -3340,4 +3399,138 @@ func replaceAllRegexpBounded(re *regexp.Regexp, mode regexpMatchMode, src, repl 
 		}
 		return finalize(src[lastEnd:])
 	}
+}
+
+func intOrUintSignMag(v Value) (neg bool, mag uint64) {
+	if v.Kind == KindUint64 {
+		return false, v.U64
+	}
+	if v.I64 < 0 {
+		return true, uint64(-(v.I64 + 1)) + 1
+	}
+	return false, uint64(v.I64)
+}
+
+func nonNegMagnitudeValue(mag uint64) Value {
+	if mag <= math.MaxInt64 {
+		return Int64Value(int64(mag))
+	}
+	return Uint64Value(mag)
+}
+
+func signedNegMagnitudeValue(mag uint64, fallback float64) Value {
+	if mag == 0 {
+		return Int64Value(0)
+	}
+	const minInt64Mag = uint64(1) << 63
+	if mag == minInt64Mag {
+		return Int64Value(math.MinInt64)
+	}
+	if mag < minInt64Mag {
+		return Int64Value(-int64(mag))
+	}
+	return Float64Value(fallback)
+}
+
+// evalUnsignedOrMixedIntBinary evaluates exact integer arithmetic when at least
+// one operand is KindUint64 and both operands are integer kinds (KindInt64 or
+// KindUint64). Results that fit exactly in int64 or uint64 preserve full 64-bit
+// precision; overflow outside [math.MinInt64, math.MaxUint64] falls back to
+// float64.
+func evalUnsignedOrMixedIntBinary(op BinaryOp, lv, rv Value, semantics NullSemantics) (Value, error) {
+	negA, magA := intOrUintSignMag(lv)
+	negB, magB := intOrUintSignMag(rv)
+	lf, _ := lv.AsFloat64()
+	rf, _ := rv.AsFloat64()
+
+	switch op {
+	case OpAdd:
+		if negA == negB {
+			sum, carry := bits.Add64(magA, magB, 0)
+			if carry == 0 {
+				if negA {
+					return signedNegMagnitudeValue(sum, lf+rf), nil
+				}
+				return nonNegMagnitudeValue(sum), nil
+			}
+			return Float64Value(lf + rf), nil
+		}
+		if magA >= magB {
+			diff := magA - magB
+			if negA {
+				return signedNegMagnitudeValue(diff, lf+rf), nil
+			}
+			return nonNegMagnitudeValue(diff), nil
+		}
+		diff := magB - magA
+		if negB {
+			return signedNegMagnitudeValue(diff, lf+rf), nil
+		}
+		return nonNegMagnitudeValue(diff), nil
+
+	case OpSub:
+		// a - b == a + (-b)
+		negB = !negB
+		if negA == negB {
+			sum, carry := bits.Add64(magA, magB, 0)
+			if carry == 0 {
+				if negA {
+					return signedNegMagnitudeValue(sum, lf-rf), nil
+				}
+				return nonNegMagnitudeValue(sum), nil
+			}
+			return Float64Value(lf - rf), nil
+		}
+		if magA >= magB {
+			diff := magA - magB
+			if negA {
+				return signedNegMagnitudeValue(diff, lf-rf), nil
+			}
+			return nonNegMagnitudeValue(diff), nil
+		}
+		diff := magB - magA
+		if negB {
+			return signedNegMagnitudeValue(diff, lf-rf), nil
+		}
+		return nonNegMagnitudeValue(diff), nil
+
+	case OpMul:
+		if magA == 0 || magB == 0 {
+			return nonNegMagnitudeValue(0), nil
+		}
+		hi, lo := bits.Mul64(magA, magB)
+		if hi != 0 {
+			return Float64Value(lf * rf), nil
+		}
+		if negA != negB {
+			return signedNegMagnitudeValue(lo, lf*rf), nil
+		}
+		return nonNegMagnitudeValue(lo), nil
+
+	case OpDiv:
+		if magB == 0 {
+			if semantics == NullSemanticsMongo {
+				return Value{}, errors.New("can't $divide by zero")
+			}
+			return NullValue(), nil
+		}
+		return Float64Value(lf / rf), nil
+
+	case OpMod:
+		if magB == 0 {
+			if semantics == NullSemanticsMongo {
+				return Value{}, errors.New("can't $mod by zero")
+			}
+			return NullValue(), nil
+		}
+		rem := magA % magB
+		if rem == 0 {
+			return nonNegMagnitudeValue(0), nil
+		}
+		if negA {
+			return signedNegMagnitudeValue(rem, math.Mod(lf, rf)), nil
+		}
+		return nonNegMagnitudeValue(rem), nil
+	}
+	return NullValue(), nil
 }

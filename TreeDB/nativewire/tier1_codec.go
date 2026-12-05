@@ -1202,7 +1202,14 @@ func decodeCoveringIndexQueryReq(raw []byte) (collections.CoveringIndexQueryRequ
 }
 
 func appendCoveringIndexValue(dst []byte, v collections.CoveringIndexValue) []byte {
-	dst = append(dst, byte(v.Kind))
+	kind := v.Kind
+	i64 := v.Int64
+	if kind == collections.ProjectedScalarUint64 && v.Uint64 <= math.MaxInt64 {
+		// Preserve strict protocol v7 wire compatibility for values <= math.MaxInt64.
+		kind = collections.ProjectedScalarInt64
+		i64 = int64(v.Uint64)
+	}
+	dst = append(dst, byte(kind))
 	var flags byte
 	if v.Bool {
 		flags |= 1 << 0
@@ -1220,7 +1227,11 @@ func appendCoveringIndexValue(dst []byte, v collections.CoveringIndexValue) []by
 		flags |= 1 << 4
 	}
 	dst = append(dst, flags)
-	dst = appendVarintI64(dst, v.Int64)
+	if kind == collections.ProjectedScalarUint64 {
+		dst = appendVarintU64(dst, v.Uint64)
+	} else {
+		dst = appendVarintI64(dst, i64)
+	}
 	var fbuf [8]byte
 	binary.LittleEndian.PutUint64(fbuf[:], math.Float64bits(v.Float64))
 	dst = append(dst, fbuf[:]...)
@@ -1241,7 +1252,15 @@ func (r *tier1Reader) readCoveringIndexValue() (collections.CoveringIndexValue, 
 	if err != nil {
 		return collections.CoveringIndexValue{}, err
 	}
-	i64, err := r.readVarint()
+	var (
+		i64 int64
+		u64 uint64
+	)
+	if collections.ProjectedScalarKind(kind) == collections.ProjectedScalarUint64 {
+		u64, err = r.readUvarint()
+	} else {
+		i64, err = r.readVarint()
+	}
 	if err != nil {
 		return collections.CoveringIndexValue{}, err
 	}
@@ -1277,6 +1296,7 @@ func (r *tier1Reader) readCoveringIndexValue() (collections.CoveringIndexValue, 
 		IsObjectID:      flags&(1<<3) != 0,
 		IsDecimal:       flags&(1<<4) != 0,
 		Int64:           i64,
+		Uint64:          u64,
 		Float64:         math.Float64frombits(fbits),
 		String:          s,
 		Timestamp:       ts,

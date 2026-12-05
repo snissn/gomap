@@ -437,17 +437,22 @@ func TestEngineRowUint64ProjectedFloatPredicateParity(t *testing.T) {
 		{
 			name:    "eq_rounded_float64",
 			filter:  query.Eq(query.Field("u"), query.Lit(query.Float64Value(rounded))),
+			wantIDs: nil,
+		},
+		{
+			name:    "eq_exact_uint64",
+			filter:  query.Eq(query.Field("u"), query.Lit(query.Uint64Value(9223372036854775809))),
 			wantIDs: []string{"r1"},
 		},
 		{
 			name:    "in_rounded_float64",
 			filter:  query.In(query.Field("u"), query.Float64Value(rounded)),
-			wantIDs: []string{"r1"},
+			wantIDs: nil,
 		},
 		{
 			name:    "lte_rounded_float64",
 			filter:  query.Lte(query.Field("u"), query.Lit(query.Float64Value(rounded))),
-			wantIDs: []string{"r1", "r2"},
+			wantIDs: []string{"r2"},
 		},
 		{
 			name: "compound_status_and_rounded_float64",
@@ -455,7 +460,7 @@ func TestEngineRowUint64ProjectedFloatPredicateParity(t *testing.T) {
 				query.Eq(query.Field("status"), query.Lit(query.StringValue("ok"))),
 				query.Eq(query.Field("u"), query.Lit(query.Float64Value(rounded))),
 			),
-			wantIDs: []string{"r1"},
+			wantIDs: nil,
 		},
 		{
 			name:    "exact_int64_fast_path",
@@ -490,8 +495,8 @@ func TestEngineRowUint64ProjectedFloatPredicateParity(t *testing.T) {
 			if err != nil {
 				t.Fatalf("Execute indexed: %v", err)
 			}
-			if tc.name == "exact_int64_fast_path" && cpI.Explain().Route != query.RouteIndexedRowScan {
-				t.Fatalf("expected RouteIndexedRowScan for int64=42, got %+v", cpI.Explain())
+			if (tc.name == "exact_int64_fast_path" || tc.name == "eq_exact_uint64") && cpI.Explain().Route != query.RouteIndexedRowScan {
+				t.Fatalf("expected RouteIndexedRowScan for %s, got %+v", tc.name, cpI.Explain())
 			}
 			if tc.name == "compound_status_and_rounded_float64" && cpI.Explain().Route != query.RouteIndexedRowScan {
 				t.Fatalf("expected RouteIndexedRowScan for leading status predicate, got %+v", cpI.Explain())
@@ -507,7 +512,7 @@ func TestEngineRowUint64ProjectedFloatPredicateParity(t *testing.T) {
 		})
 	}
 
-	// Filtered COUNT(*) with rounded float64 must also match unindexed scan (=1).
+	// Filtered COUNT(*) with rounded float64 must NOT match uint64(2^63+1) (=0).
 	cpCnt, err := query.Compile(iCol, mgr, query.QueryPlan{
 		CollectionName: "row_u64_indexed",
 		Filter:         query.Eq(query.Field("u"), query.Lit(query.Float64Value(rounded))),
@@ -520,11 +525,11 @@ func TestEngineRowUint64ProjectedFloatPredicateParity(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Execute count: %v", err)
 	}
-	if len(resCnt.Rows) != 1 || resCnt.Rows[0].Values[0].I64 != 1 {
-		t.Fatalf("filtered COUNT(*) = %+v, want 1", resCnt.Rows)
+	if len(resCnt.Rows) != 1 || resCnt.Rows[0].Values[0].I64 != 0 {
+		t.Fatalf("filtered COUNT(*) = %+v, want 0", resCnt.Rows)
 	}
 
-	// Lookup join with rounded float64 local key must match foreign uint64=9223372036854775809.
+	// Lookup join with rounded float64 local key (2^63) must NOT match foreign uint64(2^63+1).
 	if _, err := mgr.CreateCollection(&collections.CollectionMeta{Name: "local_f64_keys"}); err != nil {
 		t.Fatalf("CreateCollection local_f64_keys: %v", err)
 	}
@@ -552,8 +557,8 @@ func TestEngineRowUint64ProjectedFloatPredicateParity(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Execute join: %v", err)
 	}
-	if len(resJoin.Rows) != 1 || len(resJoin.Rows[0].Values[0].Elems) != 1 {
-		t.Fatalf("lookup join rounded float64 vs uint64 = %+v, want 1 match", resJoin.Rows)
+	if len(resJoin.Rows) != 1 || len(resJoin.Rows[0].Values[0].Elems) != 0 {
+		t.Fatalf("lookup join rounded float64 vs uint64 = %+v, want 0 matches", resJoin.Rows)
 	}
 }
 

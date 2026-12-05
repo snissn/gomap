@@ -83,6 +83,11 @@ func (v FieldValue) Any() any {
 		return v.Float64
 	case FieldValueString:
 		return v.Str
+	case FieldValueBytes:
+		if v.Bytes == nil {
+			return []byte{}
+		}
+		return v.Bytes
 	case FieldValueDateTime:
 		return time.UnixMilli(v.Int64).UTC()
 	case FieldValueObjectID:
@@ -856,6 +861,12 @@ func indexValueTypeMatchesFieldValue(vt IndexValueType, v FieldValue) bool {
 	case IndexValueBool:
 		return v.Kind == FieldValueBool
 	case IndexValueBSONOrderedV2:
+		// BSONOrderedV2 retains exact unsigned integers in [2^63, 2^64] while
+		// FieldValue evaluates JSON/TemplateV1 numbers in that range as float64.
+		// Decline pushdown for float64 bounds overlapping that rounding range.
+		if v.Kind == FieldValueFloat64 && v.Float64 >= 9223372036854775808.0 && v.Float64 <= 18446744073709551616.0 {
+			return false
+		}
 		_, rankOK := fieldValueBSONRankOf(v)
 		return rankOK && v.Kind != FieldValueNull
 	default:
@@ -1078,9 +1089,6 @@ func planFilterIndexScan(meta CollectionMeta, filter DocumentFilter, maxScan int
 	// Group predicates by field and intersect lower/upper bounds on the same field.
 	for _, idx := range meta.Indexes {
 		if !isAscendingSingleFieldIndex(idx, "") {
-			continue
-		}
-		if isRowSchemaBytesColumn(meta, singleFieldIndexTarget(idx)) {
 			continue
 		}
 		preds := filter.Predicates

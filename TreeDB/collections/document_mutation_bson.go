@@ -503,14 +503,16 @@ func bsonScalarTypeRank(t bsoncore.Type) (int, bool) {
 		return 2, true
 	case bsoncore.TypeString:
 		return 3, true
-	case bsoncore.TypeObjectID:
+	case bsoncore.TypeBinary:
 		return 4, true
-	case bsoncore.TypeBoolean:
+	case bsoncore.TypeObjectID:
 		return 5, true
-	case bsoncore.TypeDateTime:
+	case bsoncore.TypeBoolean:
 		return 6, true
-	case bsoncore.TypeTimestamp:
+	case bsoncore.TypeDateTime:
 		return 7, true
+	case bsoncore.TypeTimestamp:
+		return 8, true
 	default:
 		return 0, false
 	}
@@ -524,14 +526,16 @@ func fieldValueBSONRank(k FieldValueKind) (int, bool) {
 		return 2, true
 	case FieldValueString:
 		return 3, true
-	case FieldValueObjectID:
+	case FieldValueBytes:
 		return 4, true
-	case FieldValueBool:
+	case FieldValueObjectID:
 		return 5, true
-	case FieldValueDateTime:
+	case FieldValueBool:
 		return 6, true
-	case FieldValueTimestamp:
+	case FieldValueDateTime:
 		return 7, true
+	case FieldValueTimestamp:
+		return 8, true
 	default:
 		return 0, false
 	}
@@ -750,9 +754,32 @@ func compareBSONValueWithFieldValueMode(cur bsoncore.Value, target FieldValue, t
 		}
 		return 0, nil
 	case 4:
+		subtype, cbin, _ := cur.BinaryOK()
+		targetSubtype := byte(0)
+		targetBytes := target.Bytes
+		if target.Kind == FieldValueRawBSON {
+			if ts, tb, ok := (bsoncore.Value{Type: bsoncore.Type(target.BSONType), Data: target.Bytes}).BinaryOK(); ok {
+				targetSubtype = ts
+				targetBytes = tb
+			}
+		}
+		if len(cbin) != len(targetBytes) {
+			if len(cbin) < len(targetBytes) {
+				return -1, nil
+			}
+			return 1, nil
+		}
+		if subtype != targetSubtype {
+			if subtype < targetSubtype {
+				return -1, nil
+			}
+			return 1, nil
+		}
+		return bytes.Compare(cbin, targetBytes), nil
+	case 5:
 		coid, _ := cur.ObjectIDOK()
 		return bytes.Compare(coid[:], target.ObjectID[:]), nil
-	case 5:
+	case 6:
 		cb, _ := cur.BooleanOK()
 		if cb == target.Bool {
 			return 0, nil
@@ -761,7 +788,7 @@ func compareBSONValueWithFieldValueMode(cur bsoncore.Value, target FieldValue, t
 			return -1, nil
 		}
 		return 1, nil
-	case 6:
+	case 7:
 		cd, _ := cur.DateTimeOK()
 		if cd < target.Int64 {
 			return -1, nil
@@ -770,7 +797,7 @@ func compareBSONValueWithFieldValueMode(cur bsoncore.Value, target FieldValue, t
 			return 1, nil
 		}
 		return 0, nil
-	case 7:
+	case 8:
 		ct, ci, _ := cur.TimestampOK()
 		if ct < target.TimestampT {
 			return -1, nil
@@ -1602,8 +1629,10 @@ func compareFieldValues(a, b FieldValue) int {
 		}
 		return 0
 	case 4:
-		return bytes.Compare(a.ObjectID[:], b.ObjectID[:])
+		return bytes.Compare(a.Bytes, b.Bytes)
 	case 5:
+		return bytes.Compare(a.ObjectID[:], b.ObjectID[:])
+	case 6:
 		if a.Bool == b.Bool {
 			return 0
 		}
@@ -1611,7 +1640,7 @@ func compareFieldValues(a, b FieldValue) int {
 			return -1
 		}
 		return 1
-	case 6:
+	case 7:
 		if a.Int64 < b.Int64 {
 			return -1
 		}
@@ -1619,7 +1648,7 @@ func compareFieldValues(a, b FieldValue) int {
 			return 1
 		}
 		return 0
-	case 7:
+	case 8:
 		if a.TimestampT != b.TimestampT {
 			if a.TimestampT < b.TimestampT {
 				return -1

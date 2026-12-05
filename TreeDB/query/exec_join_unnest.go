@@ -5,7 +5,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"math/big"
+	"strconv"
 	"strings"
 
 	"github.com/buger/jsonparser"
@@ -198,6 +200,14 @@ func bsonCoreValueToQueryValueOpts(rv bsoncore.Value, arena *ByteArena, mongoMod
 	case bsoncore.TypeDouble:
 		f, _ := rv.DoubleOK()
 		return Float64Value(f), nil
+	case bsoncore.TypeDecimal128:
+		if h, l, ok := rv.Decimal128OK(); ok {
+			d := bson.NewDecimal128(h, l)
+			if u, err := strconv.ParseUint(d.String(), 10, 64); err == nil && u > math.MaxInt64 {
+				return Uint64Value(u), nil
+			}
+		}
+		return Value{}, fmt.Errorf("%w: unsupported BSON type %s", ErrUnsupportedPlan, rv.Type)
 	case bsoncore.TypeDateTime:
 		dt, _ := rv.DateTimeOK()
 		if !mongoMode {

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
@@ -416,6 +417,7 @@ func (c *Collection) Distinct(ctx context.Context, field string, filter Document
 		}
 		vals := make([]FieldValue, 0, len(covRes.DistinctValues))
 		coveringOK := true
+		dupCollapsed := false
 		for _, cv := range covRes.DistinctValues {
 			if cv.Kind == ProjectedScalarMissing {
 				continue
@@ -425,10 +427,19 @@ func (c *Collection) Distinct(ctx context.Context, field string, filter Document
 				coveringOK = false
 				break
 			}
+			if len(vals) > 0 && fieldValuesEqual(vals[len(vals)-1], fv) {
+				dupCollapsed = true
+				continue
+			}
 			vals = append(vals, fv)
 			if opts.Limit > 0 && len(vals) >= opts.Limit {
 				break
 			}
+		}
+		if coveringOK && opts.Limit > 0 && dupCollapsed && len(vals) < opts.Limit {
+			// Rounded unsigned keys collapsed distinct index entries and may have
+			// consumed req.Limit prematurely; fall back to guarantee full Limit.
+			coveringOK = false
 		}
 		if coveringOK {
 			return DistinctResult{
@@ -708,27 +719,12 @@ func isAscendingSingleFieldIndex(idx IndexDefinition, field string) bool {
 	return field == "" || idx.Field == field
 }
 
-func isRowSchemaBytesColumn(meta CollectionMeta, field string) bool {
-	if meta.Options.RowSchema == nil {
-		return false
-	}
-	for _, col := range meta.Options.RowSchema.Columns {
-		if col.Name == field && col.Type == RowColBytes {
-			return true
-		}
-	}
-	return false
-}
-
 func planCoveringCountQuery(meta CollectionMeta, filter DocumentFilter, limit int64, maxScan int) (CoveringIndexQueryRequest, bool, bool) {
 	if len(filter.Predicates) == 0 || filter.hasLogicalCombinators() {
 		return CoveringIndexQueryRequest{}, false, false
 	}
 	// All predicates must target the same field with supported range/eq operators.
 	targetField := filter.Predicates[0].Field
-	if isRowSchemaBytesColumn(meta, targetField) {
-		return CoveringIndexQueryRequest{}, false, false
-	}
 	for _, p := range filter.Predicates {
 		if p.Field != targetField {
 			return CoveringIndexQueryRequest{}, false, false
@@ -761,9 +757,6 @@ func planCoveringCountQuery(meta CollectionMeta, filter DocumentFilter, limit in
 }
 
 func planCoveringDistinctQuery(meta CollectionMeta, field string, filter DocumentFilter, limit int, maxScan int) (CoveringIndexQueryRequest, bool, bool) {
-	if isRowSchemaBytesColumn(meta, field) {
-		return CoveringIndexQueryRequest{}, false, false
-	}
 	// Case 1: Empty filter and a single-field non-sparse/non-multikey BSONOrderedV2
 	// index on field (legacy typed indexes omit explicit null / mismatched-type values).
 	if filter.IsEmpty() {
@@ -808,7 +801,7 @@ func planCoveringDistinctQuery(meta CollectionMeta, field string, filter Documen
 	// the next component is field.
 	eqByField := make(map[string]FieldValue, len(filter.Predicates))
 	for _, p := range filter.Predicates {
-		if p.Op != FilterOpEq || isRowSchemaBytesColumn(meta, p.Field) {
+		if p.Op != FilterOpEq {
 			return CoveringIndexQueryRequest{}, false, false
 		}
 		normVal, normOK := normalizeScalarFieldValue(p.Value)
@@ -885,6 +878,11 @@ func coveringIndexValueToFieldValueForFormat(format DocumentFormat, cv CoveringI
 			return FieldBool(cv.Bool), true
 		case ProjectedScalarInt64:
 			return FieldInt64(cv.Int64), true
+		case ProjectedScalarUint64:
+			if cv.Uint64 <= math.MaxInt64 {
+				return FieldInt64(int64(cv.Uint64)), true
+			}
+			return FieldFloat64(float64(cv.Uint64)), true
 		case ProjectedScalarFloat64:
 			if math.IsNaN(cv.Float64) || math.IsInf(cv.Float64, 0) {
 				return FieldValue{}, false
@@ -892,6 +890,8 @@ func coveringIndexValueToFieldValueForFormat(format DocumentFormat, cv CoveringI
 			return FieldFloat64(cv.Float64), true
 		case ProjectedScalarString:
 			return FieldString(cv.String), true
+		case ProjectedScalarBytes:
+			return FieldBinary([]byte(cv.String)), true
 		default:
 			return FieldValue{}, false
 		}
@@ -929,10 +929,17 @@ func coveringIndexValueToFieldValueForFormat(format DocumentFormat, cv CoveringI
 		return FieldBool(cv.Bool), true
 	case ProjectedScalarInt64:
 		return FieldInt64(cv.Int64), true
+	case ProjectedScalarUint64:
+		if cv.Uint64 <= math.MaxInt64 {
+			return FieldInt64(int64(cv.Uint64)), true
+		}
+		return FieldFloat64(float64(cv.Uint64)), true
 	case ProjectedScalarFloat64:
 		return FieldFloat64(cv.Float64), true
 	case ProjectedScalarString:
 		return FieldString(cv.String), true
+	case ProjectedScalarBytes:
+		return FieldBinary([]byte(cv.String)), true
 	default:
 		return FieldNull(), true
 	}
@@ -946,6 +953,9 @@ func extractStoredDistinctValues(format DocumentFormat, current []byte, field st
 		if mat == nil {
 			return nil
 		}
+		if vals, ok := extractTemplateV1DistinctValues(current, field, mat.activeTemplateV1Resolver()); ok {
+			return vals
+		}
 		raw, err := mat.MaterializeJSONInto((*jsonScratch)[:0], current)
 		if err != nil {
 			return nil
@@ -955,6 +965,81 @@ func extractStoredDistinctValues(format DocumentFormat, current []byte, field st
 	default:
 		return extractJSONDistinctValues(current, field)
 	}
+}
+
+func extractTemplateV1DistinctValues(raw []byte, field string, resolver templateV1Resolver) ([]FieldValue, bool) {
+	root, err := parseTemplateV1StoredDocument(raw)
+	if err != nil {
+		return nil, false
+	}
+	segs := strings.Split(field, ".")
+	if len(segs) == 0 {
+		return nil, false
+	}
+	rawVal, found, err := templateV1ObjectFieldValue(root, segs[0], resolver)
+	if err != nil || !found || len(rawVal) == 0 {
+		return nil, false
+	}
+	pos := 0
+	cur, err := decodeTemplateV1Value(rawVal, &pos, resolver)
+	if err != nil {
+		return nil, false
+	}
+	for _, seg := range segs[1:] {
+		if obj, ok := cur.(map[string]any); ok {
+			next, exists := obj[seg]
+			if !exists {
+				return nil, false
+			}
+			cur = next
+			continue
+		}
+		if arr, ok := cur.([]any); ok && len(seg) >= 3 && seg[0] == '[' && seg[len(seg)-1] == ']' {
+			idx, err := strconv.Atoi(seg[1 : len(seg)-1])
+			if err != nil || idx < 0 || idx >= len(arr) {
+				return nil, false
+			}
+			cur = arr[idx]
+			continue
+		}
+		return nil, false
+	}
+	if b, ok := cur.([]byte); ok {
+		return []FieldValue{FieldBinary(bytes.Clone(b))}, true
+	}
+	arr, ok := cur.([]any)
+	if !ok {
+		return nil, false
+	}
+	hasBytes := false
+	for _, el := range arr {
+		if _, isBytes := el.([]byte); isBytes {
+			hasBytes = true
+			break
+		}
+	}
+	if !hasBytes {
+		return nil, false
+	}
+	out := make([]FieldValue, 0, len(arr))
+	for _, el := range arr {
+		if b, isBytes := el.([]byte); isBytes {
+			out = append(out, FieldBinary(bytes.Clone(b)))
+			continue
+		}
+		encoded, err := json.Marshal(el)
+		if err != nil {
+			return nil, false
+		}
+		val, dt, _, err := jsonparser.Get(encoded)
+		if err != nil {
+			return nil, false
+		}
+		if fv, ok := jsonRawToFieldValue(val, dt); ok {
+			out = append(out, fv)
+		}
+	}
+	return out, true
 }
 
 func extractBSONDistinctValues(raw []byte, field string) []FieldValue {

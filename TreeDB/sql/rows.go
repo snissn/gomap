@@ -4,6 +4,7 @@ import (
 	"database/sql/driver"
 	"encoding/json"
 	"io"
+	"math"
 	"strconv"
 	"strings"
 
@@ -342,6 +343,11 @@ func queryValueToDriverValue(v query.Value) (driver.Value, error) {
 		return v.Bool, nil
 	case query.KindInt64:
 		return v.I64, nil
+	case query.KindUint64:
+		if v.U64 <= math.MaxInt64 {
+			return int64(v.U64), nil
+		}
+		return strconv.FormatUint(v.U64, 10), nil
 	case query.KindFloat64:
 		return v.F64, nil
 	case query.KindString:
@@ -367,6 +373,8 @@ func queryValueToJSONAny(v query.Value) any {
 		return v.Bool
 	case query.KindInt64:
 		return v.I64
+	case query.KindUint64:
+		return v.U64
 	case query.KindFloat64:
 		return v.F64
 	case query.KindString:
@@ -401,6 +409,8 @@ func queryValueToTextDriverValue(v query.Value) (driver.Value, error) {
 		return "false", nil
 	case query.KindInt64:
 		return strconv.FormatInt(v.I64, 10), nil
+	case query.KindUint64:
+		return strconv.FormatUint(v.U64, 10), nil
 	case query.KindFloat64:
 		return strconv.FormatFloat(v.F64, 'g', -1, 64), nil
 	case query.KindString:

@@ -2483,26 +2483,43 @@ func TestRowSchemaBytesCountAndCompoundDistinctParity(t *testing.T) {
 		t.Fatalf("InsertRowBatch indexed: %v", err)
 	}
 
-	filter := DocumentFilter{
-		Predicates: []FieldPredicate{{Field: "bin", Op: FilterOpEq, Value: FieldString("YWJj")}},
+	// Raw binary filter matches RowColBytes via covering index and unindexed scan.
+	binFilter := DocumentFilter{
+		Predicates: []FieldPredicate{{Field: "bin", Op: FilterOpEq, Value: FieldBinary([]byte("abc"))}},
 	}
-	cntU, err := uCol.CountDocuments(context.Background(), filter, CountOptions{})
+	cntU, err := uCol.CountDocuments(context.Background(), binFilter, CountOptions{})
 	if err != nil {
-		t.Fatalf("CountDocuments unindexed: %v", err)
+		t.Fatalf("CountDocuments(bin) unindexed: %v", err)
 	}
-	cntI, err := iCol.CountDocuments(context.Background(), filter, CountOptions{})
+	cntI, err := iCol.CountDocuments(context.Background(), binFilter, CountOptions{})
 	if err != nil {
-		t.Fatalf("CountDocuments indexed: %v", err)
+		t.Fatalf("CountDocuments(bin) indexed: %v", err)
 	}
-	if cntU.Count != 1 || cntI.Count != cntU.Count {
-		t.Fatalf("CountDocuments mismatch: unindexed=%d indexed=%d want=1", cntU.Count, cntI.Count)
+	if cntU.Count != 1 || cntI.Count != cntU.Count || !cntI.Covering {
+		t.Fatalf("CountDocuments(bin) mismatch: unindexed=%+v indexed=%+v want count=1 covering=true", cntU, cntI)
 	}
 
-	distU, err := uCol.Distinct(context.Background(), "cat", filter, DistinctOptions{})
+	// Base64 string filter must NOT match native TD1D bytes on either path.
+	strFilter := DocumentFilter{
+		Predicates: []FieldPredicate{{Field: "bin", Op: FilterOpEq, Value: FieldString("YWJj")}},
+	}
+	strU, err := uCol.CountDocuments(context.Background(), strFilter, CountOptions{})
+	if err != nil {
+		t.Fatalf("CountDocuments(str) unindexed: %v", err)
+	}
+	strI, err := iCol.CountDocuments(context.Background(), strFilter, CountOptions{})
+	if err != nil {
+		t.Fatalf("CountDocuments(str) indexed: %v", err)
+	}
+	if strU.Count != 0 || strI.Count != 0 {
+		t.Fatalf("CountDocuments(str) mismatch: unindexed=%d indexed=%d want=0", strU.Count, strI.Count)
+	}
+
+	distU, err := uCol.Distinct(context.Background(), "cat", binFilter, DistinctOptions{})
 	if err != nil {
 		t.Fatalf("Distinct unindexed: %v", err)
 	}
-	distI, err := iCol.Distinct(context.Background(), "cat", filter, DistinctOptions{})
+	distI, err := iCol.Distinct(context.Background(), "cat", binFilter, DistinctOptions{})
 	if err != nil {
 		t.Fatalf("Distinct indexed: %v", err)
 	}

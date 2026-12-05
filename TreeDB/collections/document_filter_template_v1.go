@@ -1,7 +1,7 @@
 package collections
 
 import (
-	"encoding/base64"
+	"bytes"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -704,20 +704,11 @@ func compareTemplateV1ScalarWithFieldValue(raw []byte, target FieldValue, cache 
 		if err != nil {
 			return 0, false, err
 		}
-		encLen := base64.StdEncoding.EncodedLen(len(payload))
-		var stackBuf [128]byte
-		var b64 []byte
-		if encLen <= len(stackBuf) {
-			b64 = stackBuf[:encLen]
-		} else {
-			if err := cache.admitBytes(encLen); err != nil {
-				return 0, false, err
-			}
-			b64 = make([]byte, encLen)
+		norm, ok := normalizeScalarFieldValue(target)
+		if !ok || norm.Kind != FieldValueBytes {
+			return 0, false, nil
 		}
-		base64.StdEncoding.Encode(b64, payload)
-		cmp, ok := compareTemplateV1StringBytesWithFieldValue(b64, target)
-		return cmp, ok, nil
+		return bytes.Compare(payload, norm.Bytes), true, nil
 	case templateV1KindInt64:
 		if len(raw) != 9 {
 			return 0, false, errors.New("collections: malformed template-v1 int64")
@@ -734,8 +725,22 @@ func compareTemplateV1ScalarWithFieldValue(raw []byte, target FieldValue, cache 
 			cmp, ok := compareTemplateV1FieldValue(FieldInt64(int64(uv)), target)
 			return cmp, ok, nil
 		}
-		cmp, ok := compareTemplateV1FieldValue(FieldFloat64(float64(uv)), target)
-		return cmp, ok, nil
+		norm, ok := normalizeScalarFieldValue(target)
+		if !ok {
+			return 0, false, nil
+		}
+		switch norm.Kind {
+		case FieldValueInt32, FieldValueInt64:
+			return lmCompareInt64Uint64(norm.Int64, uv) * -1, true, nil
+		case FieldValueFloat64:
+			if math.IsNaN(norm.Float64) {
+				return 1, true, nil
+			}
+			return lmCompareUint64Float64(uv, norm.Float64), true, nil
+		default:
+			cmp, ok := compareTemplateV1FieldValue(FieldFloat64(float64(uv)), target)
+			return cmp, ok, nil
+		}
 	case templateV1KindFloat64:
 		if len(raw) != 9 {
 			return 0, false, errors.New("collections: malformed template-v1 number")
@@ -817,8 +822,10 @@ func templateV1ValueToFilterTypeMask(raw []byte) (filterTypeMask, error) {
 		return filterTypeNull, nil
 	case templateV1KindFalse, templateV1KindTrue:
 		return filterTypeBool, nil
-	case templateV1KindString, templateV1KindBytes:
+	case templateV1KindString:
 		return filterTypeString, nil
+	case templateV1KindBytes:
+		return filterTypeBinData, nil
 	case templateV1KindObject, templateV1KindSlottedObject:
 		return filterTypeObject, nil
 	case templateV1KindArray:
@@ -979,24 +986,7 @@ func (p *compiledFieldPredicate) matchTemplateV1Scalar(raw []byte, cache *templa
 				return false, err
 			}
 			return p.re.Match(strBytes), nil
-		case templateV1KindBytes:
-			payload, err := readTemplateV1LengthPrefixedPayload(raw)
-			if err != nil {
-				return false, err
-			}
-			encLen := base64.StdEncoding.EncodedLen(len(payload))
-			var stackBuf [128]byte
-			var b64 []byte
-			if encLen <= len(stackBuf) {
-				b64 = stackBuf[:encLen]
-			} else {
-				if err := cache.admitBytes(encLen); err != nil {
-					return false, err
-				}
-				b64 = make([]byte, encLen)
-			}
-			base64.StdEncoding.Encode(b64, payload)
-			return p.re.Match(b64), nil
+
 		default:
 			return false, nil
 		}

@@ -31,6 +31,7 @@ const (
 	ProjectedScalarString
 	ProjectedScalarOther
 	ProjectedScalarBytes
+	ProjectedScalarUint64
 )
 
 // ProjectedScalar holds one field value projected from a stored document.
@@ -41,6 +42,7 @@ type ProjectedScalar struct {
 	Kind    ProjectedScalarKind
 	Bool    bool
 	Int64   int64
+	Uint64  uint64
 	Float64 float64
 	Bytes   []byte
 }
@@ -529,12 +531,34 @@ func parseProjectedNumberBytes(b []byte) (ProjectedScalar, error) {
 	if v, ok := parseASCIIInt64(b); ok {
 		return ProjectedScalar{Kind: ProjectedScalarInt64, Int64: v}, nil
 	}
+	if u, ok := parseASCIIUint64(b); ok {
+		return ProjectedScalar{Kind: ProjectedScalarUint64, Uint64: u}, nil
+	}
 	s := unsafe.String(unsafe.SliceData(b), len(b))
 	f, err := strconv.ParseFloat(s, 64)
 	if err != nil {
 		return ProjectedScalar{}, fmt.Errorf("collections: malformed number: %w", err)
 	}
 	return ProjectedScalar{Kind: ProjectedScalarFloat64, Float64: f}, nil
+}
+
+func parseASCIIUint64(b []byte) (uint64, bool) {
+	if len(b) == 0 {
+		return 0, false
+	}
+	var acc uint64
+	for i := 0; i < len(b); i++ {
+		c := b[i]
+		if c < '0' || c > '9' {
+			return 0, false
+		}
+		d := uint64(c - '0')
+		if acc > (math.MaxUint64-d)/10 {
+			return 0, false
+		}
+		acc = acc*10 + d
+	}
+	return acc, true
 }
 
 func parseASCIIInt64(b []byte) (int64, bool) {
@@ -1335,15 +1359,14 @@ func (p *RowFieldProjector) extractTemplateV1Value(raw []byte, pos *int, child *
 		}
 		u := binary.LittleEndian.Uint64(raw[*pos:])
 		*pos += 8
-		// ProjectedScalarKind is shared with query.Kind and nativewire Tier-1
-		// codecs (which carry int64 and float64 scalars, not a separate uint64
-		// tag). Project exact int64 up to math.MaxInt64 and fall back to
-		// float64 above math.MaxInt64; exact full-width uint64 reads use GetRow.
+		// Project exact int64 up to math.MaxInt64 and lossless ProjectedScalarUint64
+		// above math.MaxInt64 so comparisons, grouping, and BSONOrderedV2 index
+		// pushdown preserve full 64-bit unsigned precision without float64 rounding.
 		var sc ProjectedScalar
 		if u <= math.MaxInt64 {
 			sc = ProjectedScalar{Kind: ProjectedScalarInt64, Int64: int64(u)}
 		} else {
-			sc = ProjectedScalar{Kind: ProjectedScalarFloat64, Float64: float64(u)}
+			sc = ProjectedScalar{Kind: ProjectedScalarUint64, Uint64: u}
 		}
 		for _, slot := range child.slotIndices {
 			out[slot] = sc
@@ -1662,6 +1685,22 @@ func (p *RowFieldProjector) scanBSONObject(doc []byte, node *projectorPathNode, 
 			}
 		case bson.TypeDouble:
 			sc := ProjectedScalar{Kind: ProjectedScalarFloat64, Float64: math.Float64frombits(binary.LittleEndian.Uint64(val))}
+			for _, slot := range child.slotIndices {
+				if out[slot].Kind == ProjectedScalarMissing {
+					remaining--
+				}
+				out[slot] = sc
+			}
+		case bson.TypeDecimal128:
+			sc := ProjectedScalar{Kind: ProjectedScalarOther}
+			if len(val) == 16 {
+				l := binary.LittleEndian.Uint64(val[:8])
+				h := binary.LittleEndian.Uint64(val[8:16])
+				d := bson.NewDecimal128(h, l)
+				if u, err := strconv.ParseUint(d.String(), 10, 64); err == nil && u > math.MaxInt64 {
+					sc = ProjectedScalar{Kind: ProjectedScalarUint64, Uint64: u}
+				}
+			}
 			for _, slot := range child.slotIndices {
 				if out[slot].Kind == ProjectedScalarMissing {
 					remaining--

@@ -998,7 +998,31 @@ func appendIncSlotValue(dst []byte, existing []byte, delta TemplateV1PatchValue,
 				dst = appendTemplateV1Uvarint(dst, uint64(len(nb)))
 				return append(dst, nb...), true, nil
 			}
-			// Existing JSON number is not an exact int64 (e.g. fractional); validate then check zero delta.
+			if curU, ok := parseASCIIUint64(numBytes); ok {
+				d := delta.Int64
+				if d == 0 {
+					return dst, false, nil
+				}
+				var nextU uint64
+				if d > 0 {
+					ud := uint64(d)
+					if curU > math.MaxUint64-ud {
+						return dst, false, errors.New("collections: template-v1  uint64 overflow")
+					}
+					nextU = curU + ud
+				} else {
+					mag := uint64(-(d + 1)) + 1
+					if curU < mag {
+						return dst, false, errors.New("collections: template-v1  uint64 underflow")
+					}
+					nextU = curU - mag
+				}
+				nb := strconv.AppendUint(numBuf[:0], nextU, 10)
+				dst = append(dst, templateV1KindJSONNumber)
+				dst = appendTemplateV1Uvarint(dst, uint64(len(nb)))
+				return append(dst, nb...), true, nil
+			}
+			// Existing JSON number is not an exact int64/uint64 (e.g. fractional); validate then check zero delta.
 			curF, err := parseFloat64Bytes(numBytes)
 			if err != nil {
 				return dst, false, err

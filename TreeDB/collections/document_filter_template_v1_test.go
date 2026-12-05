@@ -362,7 +362,7 @@ func TestDocumentFilterTemplateV1NumericAndBytesKindsParity(t *testing.T) {
 		t.Fatalf("parseTemplateV1StoredDocument: %v", err)
 	}
 
-	typeNames := []string{"int", "long", "double", "number", "string"}
+	typeNames := []string{"int", "long", "double", "number", "string", "binData"}
 	for _, f := range fields {
 		for _, tn := range typeNames {
 			compiled, err := compileDocumentFilter(DocumentFilter{
@@ -371,8 +371,15 @@ func TestDocumentFilterTemplateV1NumericAndBytesKindsParity(t *testing.T) {
 			if err != nil {
 				t.Fatalf("compile($type %s=%s): %v", f, tn, err)
 			}
-			want, wantErr := compiled.matchJSON(jsonBytes)
 			got, gotErr := compiled.matchTemplateV1(root, mem)
+			if f == "b" {
+				wantBin := tn == "binData"
+				if gotErr != nil || got != wantBin {
+					t.Fatalf("native TD1D bytes $type=%s: got=(%v,%v), want=(%v,nil)", tn, got, gotErr, wantBin)
+				}
+				continue
+			}
+			want, wantErr := compiled.matchJSON(jsonBytes)
 			if (gotErr != nil) != (wantErr != nil) || got != want {
 				t.Fatalf("$type parity mismatch field=%s type=%s: direct=(%v,%v) json=(%v,%v) jsonDoc=%s",
 					f, tn, got, gotErr, want, wantErr, string(jsonBytes))
@@ -394,10 +401,26 @@ func TestDocumentFilterTemplateV1NumericAndBytesKindsParity(t *testing.T) {
 		}
 	}
 
-	// Bytes base64 string equality & regex parity.
+	// Native TD1D bytes matches raw FieldBinary, not base64 FieldString or $regex.
+	for _, tc := range []struct {
+		name string
+		flt  DocumentFilter
+		want bool
+	}{
+		{"bytes_eq_raw", DocumentFilter{Predicates: []FieldPredicate{{Field: "b", Op: FilterOpEq, Value: FieldBinary([]byte("hello-bytes"))}}}, true},
+		{"bytes_eq_b64_str", DocumentFilter{Predicates: []FieldPredicate{{Field: "b", Op: FilterOpEq, Value: FieldString("aGVsbG8tYnl0ZXM=")}}}, false},
+		{"bytes_regex", DocumentFilter{Predicates: []FieldPredicate{{Field: "b", Op: FilterOpRegex, Value: FieldString("^aGVsbG8")}}}, false},
+	} {
+		compiled, err := compileDocumentFilter(tc.flt)
+		if err != nil {
+			t.Fatalf("compile(%s): %v", tc.name, err)
+		}
+		got, gotErr := compiled.matchTemplateV1(root, mem)
+		if gotErr != nil || got != tc.want {
+			t.Fatalf("%s: got=(%v,%v), want=(%v,nil)", tc.name, got, gotErr, tc.want)
+		}
+	}
 	for _, flt := range []DocumentFilter{
-		{Predicates: []FieldPredicate{{Field: "b", Op: FilterOpEq, Value: FieldString("aGVsbG8tYnl0ZXM=")}}},
-		{Predicates: []FieldPredicate{{Field: "b", Op: FilterOpRegex, Value: FieldString("^aGVsbG8")}}},
 		{Predicates: []FieldPredicate{{Field: "f_int32", Op: FilterOpEq, Value: FieldInt64(42)}}},
 		{Predicates: []FieldPredicate{{Field: "f_neg_zero", Op: FilterOpEq, Value: FieldInt64(0)}}},
 		{Predicates: []FieldPredicate{{Field: "u_over64", Op: FilterOpGt, Value: FieldInt64(math.MaxInt64)}}},
@@ -830,20 +853,34 @@ func TestDocumentFilterTemplateV1NativeBytesConversionBufferAdmission(t *testing
 		t.Fatalf("compileDocumentFilter(eq): %v", err)
 	}
 
-	// Warm the template cache on mat.nativeRead first.
-	var scratch []byte
-	if ok, err := matchCompiledStoredDocumentFilter(DocumentFormatTemplateV1, stored, compiledRegex, mat, &scratch); err != nil || !ok {
-		t.Fatalf("warm regex filter = (%v, %v), want (true, nil)", ok, err)
+	compiledBinEq, err := compileDocumentFilter(DocumentFilter{
+		Predicates: []FieldPredicate{
+			{Field: "blob", Op: FilterOpEq, Value: FieldBinary(bytes.Repeat([]byte("A"), 64*1024))},
+		},
+	})
+	if err != nil {
+		t.Fatalf("compileDocumentFilter(bin eq): %v", err)
 	}
 
-	// Leave only 8 KiB headroom — enough for cached template lookup, NOT enough for
-	// the ~87 KiB base64 conversion buffer.
+	// Warm the template cache on mat.nativeRead first; native TD1D bytes compare
+	// directly without base64 conversion, so $regex and FieldString do not match.
+	var scratch []byte
+	if ok, err := matchCompiledStoredDocumentFilter(DocumentFormatTemplateV1, stored, compiledBinEq, mat, &scratch); err != nil || !ok {
+		t.Fatalf("warm bin eq filter = (%v, %v), want (true, nil)", ok, err)
+	}
+	if ok, err := matchCompiledStoredDocumentFilter(DocumentFormatTemplateV1, stored, compiledRegex, mat, &scratch); err != nil || ok {
+		t.Fatalf("warm regex filter = (%v, %v), want (false, nil)", ok, err)
+	}
+
+	// Leave only 16 KiB headroom — enough for cached template lookup, far below
+	// the ~87 KiB legacy base64 conversion buffer. Direct raw-byte comparison
+	// allocates zero conversion buffer, so all filters succeed under tight budget.
 	budget := mat.nativeRead.capture.NativeAllocator().(*memtable.COWBudget)
 	blocker, err := budget.AcquireExternal(0)
 	if err != nil {
 		t.Fatalf("AcquireExternal(0): %v", err)
 	}
-	const headroom = 8 * 1024
+	const headroom = 16 * 1024
 	avail := budget.Limits().MaxInFlightBytes - budget.Stats().ReservedBytes
 	if avail > headroom {
 		if err := blocker.Resize(avail - headroom); err != nil {
@@ -852,15 +889,19 @@ func TestDocumentFilterTemplateV1NativeBytesConversionBufferAdmission(t *testing
 		}
 	}
 
-	_, regexErr := matchCompiledStoredDocumentFilter(DocumentFormatTemplateV1, stored, compiledRegex, mat, &scratch)
-	_, eqErr := matchCompiledStoredDocumentFilter(DocumentFormatTemplateV1, stored, compiledEq, mat, &scratch)
+	binOK, binErr := matchCompiledStoredDocumentFilter(DocumentFormatTemplateV1, stored, compiledBinEq, mat, &scratch)
+	regexOK, regexErr := matchCompiledStoredDocumentFilter(DocumentFormatTemplateV1, stored, compiledRegex, mat, &scratch)
+	eqOK, eqErr := matchCompiledStoredDocumentFilter(DocumentFormatTemplateV1, stored, compiledEq, mat, &scratch)
 	blocker.Close()
 
-	if !errors.Is(regexErr, memtable.ErrCOWCapacity) {
-		t.Fatalf("expected ErrCOWCapacity for bytes $regex under tight budget, got %v", regexErr)
+	if binErr != nil || !binOK {
+		t.Fatalf("tight-budget bin eq = (%v, %v), want (true, nil)", binOK, binErr)
 	}
-	if !errors.Is(eqErr, memtable.ErrCOWCapacity) {
-		t.Fatalf("expected ErrCOWCapacity for bytes $eq under tight budget, got %v", eqErr)
+	if regexErr != nil || regexOK {
+		t.Fatalf("tight-budget regex = (%v, %v), want (false, nil)", regexOK, regexErr)
+	}
+	if eqErr != nil || eqOK {
+		t.Fatalf("tight-budget string eq = (%v, %v), want (false, nil)", eqOK, eqErr)
 	}
 }
 

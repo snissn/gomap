@@ -1030,6 +1030,9 @@ func (p *parser) parseUnary() (Expr, error) {
 			if lit.Val.Kind == query.KindInt64 {
 				return &LiteralExpr{Val: query.Int64Value(-lit.Val.I64)}, nil
 			}
+			if lit.Val.Kind == query.KindUint64 {
+				return &LiteralExpr{Val: query.Float64Value(-float64(lit.Val.U64))}, nil
+			}
 			if lit.Val.Kind == query.KindFloat64 {
 				return &LiteralExpr{Val: query.Float64Value(-lit.Val.F64)}, nil
 			}
@@ -1082,6 +1085,10 @@ func (p *parser) parsePrimary() (Expr, error) {
 	case TokInt:
 		n, err := strconv.ParseInt(p.cur.Raw, 10, 64)
 		if err != nil {
+			if u, uerr := strconv.ParseUint(p.cur.Raw, 10, 64); uerr == nil {
+				p.advance()
+				return &LiteralExpr{Val: query.Uint64Value(u)}, nil
+			}
 			// Fallback to float64 for huge integers.
 			f, ferr := strconv.ParseFloat(p.cur.Raw, 64)
 			if ferr != nil {

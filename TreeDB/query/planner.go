@@ -133,12 +133,23 @@ type compiledOrderBy struct {
 	nullsLast bool
 }
 
+type coveringNumericSchemaKind uint8
+
+const (
+	coveringNumericUnknown coveringNumericSchemaKind = iota
+	coveringNumericUint64
+	coveringNumericFloat64
+)
+
 type coveringLoweringInfo struct {
-	kind          collections.CoveringIndexQueryKind
-	keyCount      int
-	aggOps        []AggOp
-	distinctCol   string
-	targetSlotIdx int
+	kind              collections.CoveringIndexQueryKind
+	keyCount          int
+	aggOps            []AggOp
+	distinctCol       string
+	targetSlotIdx     int
+	targetNumericKind coveringNumericSchemaKind
+	groupNumericKinds []coveringNumericSchemaKind
+	aggNumericKind    coveringNumericSchemaKind
 }
 
 type pkRangeSpec struct {
@@ -982,7 +993,7 @@ func valueCompatibleForIndexEquality(vt collections.IndexValueType, docFmt colle
 	// On DocumentFormatBSON, DateTime decodes to KindInt64 in query evaluation
 	// but is indexed under the BSON DateTime tag rather than Number, so numeric
 	// index equality/IN would miss matching DateTime documents.
-	if isBSONDocFormat(docFmt) && (v.Kind == KindInt64 || v.Kind == KindFloat64) {
+	if isBSONDocFormat(docFmt) && (v.Kind == KindInt64 || v.Kind == KindUint64 || v.Kind == KindFloat64) {
 		return false
 	}
 	if vt == collections.IndexValueBSONOrderedV2 && v.Kind == KindFloat64 && float64OverlapsProjectedUint64(v.F64) {
@@ -1005,7 +1016,7 @@ func valueCompatibleWithIndexType(vt collections.IndexValueType, v Value) bool {
 	switch vt {
 	case collections.IndexValueBSONOrderedV2:
 		switch v.Kind {
-		case KindInt64, KindString, KindBytes, KindBool:
+		case KindInt64, KindUint64, KindString, KindBytes, KindBool:
 			return true
 		case KindFloat64:
 			return !math.IsNaN(v.F64)
@@ -1918,13 +1929,44 @@ func (cp *CompiledPlan) tryPlanCoveringIndex(meta collections.CollectionMeta) bo
 			targetSlotIdx = cp.slotIndex[wantTargetField]
 		}
 
+		numericKindForField := func(field string) coveringNumericSchemaKind {
+			if field == "" || cp.col == nil {
+				return coveringNumericUnknown
+			}
+			meta := cp.col.Meta()
+			if rs := meta.Options.RowSchema; rs != nil {
+				for _, c := range rs.Columns {
+					if c.Name == field {
+						switch c.Type {
+						case collections.RowColUint64:
+							return coveringNumericUint64
+						case collections.RowColFloat64:
+							return coveringNumericFloat64
+						}
+					}
+				}
+				return coveringNumericUnknown
+			}
+			return coveringNumericUnknown
+		}
+		var groupNumericKinds []coveringNumericSchemaKind
+		if len(wantGroupFields) > 0 {
+			groupNumericKinds = make([]coveringNumericSchemaKind, len(wantGroupFields))
+			for i, gf := range wantGroupFields {
+				groupNumericKinds[i] = numericKindForField(gf)
+			}
+		}
+
 		cp.coveringReq = &req
 		cp.coveringPlan = &coveringLoweringInfo{
-			kind:          wantKind,
-			keyCount:      len(wantGroupFields),
-			aggOps:        wantAggOps,
-			distinctCol:   wantDistinctCol,
-			targetSlotIdx: targetSlotIdx,
+			kind:              wantKind,
+			keyCount:          len(wantGroupFields),
+			aggOps:            wantAggOps,
+			distinctCol:       wantDistinctCol,
+			targetSlotIdx:     targetSlotIdx,
+			targetNumericKind: numericKindForField(wantTargetField),
+			groupNumericKinds: groupNumericKinds,
+			aggNumericKind:    numericKindForField(wantTargetField),
 		}
 		cp.explain.Route = RouteCoveringIndex
 		cp.explain.SelectedIndexes = []string{idx.Name}
