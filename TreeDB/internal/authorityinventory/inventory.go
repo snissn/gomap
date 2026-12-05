@@ -126,9 +126,6 @@ func buildRows() []Row {
 		ExclusionReason: "public and cached runtime template compression is forced off; offline rewrite cannot activate until rewritten-root publication consumes its complete dependency union",
 	})
 
-	for _, name := range []string{"collectionTextIndexRootName", "collectionTextStateRootName", "collectionTextStatsRootName"} {
-		add(adjacent("collections.TextV1Root."+name, "named text-v1 root", "index/value-log transitive closure", "#3679", "text roots are page-index closure with transitive value pointers, not independent external resource files"))
-	}
 	for _, name := range []string{"collectionTextV2DocIDRootName", "collectionTextV2DocMapRootName", "collectionTextV2TermsRootName", "collectionTextV2PostingBlocksRootName", "collectionTextV2NormBlocksRootName", "collectionTextV2PositionsRootName", "collectionTextV2GenerationsRootName"} {
 		add(adjacent("collections.TextV2Root."+name, "named text-v2 root", "index/value-log transitive closure", "#3679", "text roots are page-index closure with transitive value pointers, not independent external resource files"))
 	}

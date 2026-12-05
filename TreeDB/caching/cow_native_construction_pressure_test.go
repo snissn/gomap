@@ -105,9 +105,25 @@ func TestCOWNativeConstructionPressureThresholds(t *testing.T) {
 					t.Fatal("used+DeferredBytes wrap-around did not trip total pressure")
 				}
 			case "raw-sources":
-				s.stats.Sources = limits.MaxSources
+				watermark := limits.MaxSources - limits.MaxSources/8
+				s.stats.Sources = watermark - 1
+				if s.underPressure(limits) {
+					t.Fatalf("below sources watermark=%d requested maintenance", watermark)
+				}
+				s.stats.Sources = watermark
+				if !s.nonReservationPressure(limits) {
+					t.Fatalf("sources watermark=%d did not trip nonReservationPressure", watermark)
+				}
 			case "raw-generations":
-				s.stats.Generations = limits.MaxGenerations
+				watermark := limits.MaxGenerations - limits.MaxGenerations/8
+				s.stats.Generations = watermark - 1
+				if s.underPressure(limits) {
+					t.Fatalf("below generations watermark=%d requested maintenance", watermark)
+				}
+				s.stats.Generations = watermark
+				if !s.nonReservationPressure(limits) {
+					t.Fatalf("generations watermark=%d did not trip nonReservationPressure", watermark)
+				}
 			}
 			if !s.underPressure(limits) {
 				t.Fatal("independent pressure limit ignored")

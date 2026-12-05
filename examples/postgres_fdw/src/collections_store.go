@@ -58,6 +58,7 @@ const (
 	collFlagOneShot         byte = 0x04
 	collFlagDeleteReturning byte = 0x08
 	collFlagNoCreate        byte = 0x10
+	collFlagAutocommitRO    byte = 0x20
 
 	collQueryFlagExplicitTxn byte = 0x01
 	collQueryFlagOneShot     byte = 0x02
@@ -394,17 +395,21 @@ type fdwColumnSpec struct {
 }
 
 type fdwTableSpec struct {
-	Store        string          `json:"store"`
-	Engine       byte            `json:"engine"`
-	PKIdx        uint16          `json:"pk_idx"`
-	DocFormat    string          `json:"doc_format,omitempty"`
-	IndexesOpt   string          `json:"indexes_opt,omitempty"`
-	ColumnsOpt   string          `json:"columns_opt,omitempty"`
-	SortKeyOpt   string          `json:"sort_key_opt,omitempty"`
-	VectorCol    string          `json:"vector_col,omitempty"`
-	VectorDim    uint32          `json:"vector_dim,omitempty"`
-	VectorMetric string          `json:"vector_metric,omitempty"`
-	Columns      []fdwColumnSpec `json:"columns"`
+	Store                  string          `json:"store"`
+	Engine                 byte            `json:"engine"`
+	PKIdx                  uint16          `json:"pk_idx"`
+	DocFormat              string          `json:"doc_format,omitempty"`
+	IndexesOpt             string          `json:"indexes_opt,omitempty"`
+	ColumnsOpt             string          `json:"columns_opt,omitempty"`
+	SortKeyOpt             string          `json:"sort_key_opt,omitempty"`
+	VectorCol              string          `json:"vector_col,omitempty"`
+	VectorDim              uint32          `json:"vector_dim,omitempty"`
+	VectorMetric           string          `json:"vector_metric,omitempty"`
+	VectorQuant            string          `json:"vector_quant,omitempty"`
+	VectorRerankCandidates uint32          `json:"vector_rerank_candidates,omitempty"`
+	VectorM                uint32          `json:"vector_m,omitempty"`
+	VectorEfConstruction   uint32          `json:"vector_ef_construction,omitempty"`
+	Columns                []fdwColumnSpec `json:"columns"`
 }
 
 func openFDWOwner(dir string) (*fdwOwner, error) {
@@ -560,6 +565,110 @@ func parseVectorMetricOpt(raw string) (collections.VectorMetric, string, error) 
 	}
 }
 
+func parseVectorQuantOpt(raw string) ([]collections.QuantizedVectorIndexDefinition, string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || strings.EqualFold(trimmed, "none") {
+		return nil, "", nil
+	}
+	var defs []collections.QuantizedVectorIndexDefinition
+	var names []string
+	seen := make(map[string]struct{}, 2)
+	for _, part := range strings.Split(trimmed, ",") {
+		tok := strings.ToLower(strings.TrimSpace(part))
+		if tok == "" || tok == "none" {
+			continue
+		}
+		var name, codec string
+		switch tok {
+		case "scalar_u8", "sq8":
+			name = "scalar_u8"
+			codec = collections.QuantizedVectorCodecScalarU8
+		case "rabitq_1bit", "rabitq":
+			name = "rabitq_1bit"
+			codec = "rabitq_1bit"
+		default:
+			return nil, "", fmt.Errorf("ERR_UNSUPPORTED: unsupported vector_quant codec %q (expected none, scalar_u8, rabitq_1bit)", part)
+		}
+		if _, dup := seen[name]; dup {
+			continue
+		}
+		seen[name] = struct{}{}
+		names = append(names, name)
+		defs = append(defs, collections.QuantizedVectorIndexDefinition{
+			Name:    name,
+			Codec:   codec,
+			Version: 1,
+		})
+	}
+	return defs, strings.Join(names, ","), nil
+}
+
+func resolveVectorQueryModeOptions(
+	spec fdwTableSpec,
+	runtimeMode string,
+	runtimeQuantIdx string,
+	runtimeRerank uint32,
+	topK int,
+) (collections.VectorIndexQueryMode, string, int, error) {
+	declaredDefs, _, err := parseVectorQuantOpt(spec.VectorQuant)
+	if err != nil {
+		return "", "", 0, err
+	}
+	modeStr := strings.ToLower(strings.TrimSpace(runtimeMode))
+	qIdx := strings.ToLower(strings.TrimSpace(runtimeQuantIdx))
+	if qIdx == "sq8" {
+		qIdx = "scalar_u8"
+	} else if qIdx == "rabitq" {
+		qIdx = "rabitq_1bit"
+	}
+	switch modeStr {
+	case "", "auto":
+		if len(declaredDefs) == 0 {
+			return collections.VectorIndexQueryModeExact, "", 0, nil
+		}
+		modeStr = "quantized_rerank"
+	case "exact":
+		return collections.VectorIndexQueryModeExact, "", 0, nil
+	case "quantized_rerank", "quantized_only":
+	default:
+		return "", "", 0, fmt.Errorf("ERR_UNSUPPORTED: unsupported vector_query_mode %q", runtimeMode)
+	}
+	if len(declaredDefs) == 0 {
+		return "", "", 0, fmt.Errorf("ERR_UNSUPPORTED: vector_query_mode %q requires table option vector_quant", modeStr)
+	}
+	if qIdx == "" {
+		qIdx = declaredDefs[0].Name
+	} else {
+		found := false
+		for _, d := range declaredDefs {
+			if d.Name == qIdx {
+				found = true
+				break
+			}
+		}
+		if !found {
+			return "", "", 0, fmt.Errorf("ERR_UNSUPPORTED: vector_quant_index %q not declared on table (vector_quant=%q)", qIdx, spec.VectorQuant)
+		}
+	}
+	if modeStr == "quantized_only" {
+		return collections.VectorIndexQueryModeQuantizedOnly, qIdx, 0, nil
+	}
+	rerank := int(runtimeRerank)
+	if rerank <= 0 {
+		rerank = int(spec.VectorRerankCandidates)
+	}
+	if rerank <= 0 {
+		rerank = topK * 4
+		if rerank < 64 {
+			rerank = 64
+		}
+	}
+	if rerank < topK {
+		rerank = topK
+	}
+	return collections.VectorIndexQueryModeQuantizedRerank, qIdx, rerank, nil
+}
+
 func parseDocFormatOpt(raw string) (collections.DocumentFormat, string, error) {
 	switch strings.ToLower(strings.TrimSpace(raw)) {
 	case "":
@@ -621,6 +730,14 @@ func normalizeTableSpec(spec fdwTableSpec) (fdwTableSpec, error) {
 		if !foundVec {
 			return spec, fmt.Errorf("ERR_UNSUPPORTED: vector_col %q not found in foreign table", spec.VectorCol)
 		}
+		qDefs, normQuant, qerr := parseVectorQuantOpt(spec.VectorQuant)
+		if qerr != nil {
+			return spec, qerr
+		}
+		if len(qDefs) > 0 && spec.VectorMetric != "cosine" {
+			return spec, fmt.Errorf("ERR_UNSUPPORTED: vector_quant requires cosine metric, got %q", spec.VectorMetric)
+		}
+		spec.VectorQuant = normQuant
 	} else if spec.Engine == wireEngineVector {
 		return spec, errors.New("ERR_UNSUPPORTED: vector engine requires vector_col and vector_dim")
 	}
@@ -632,7 +749,10 @@ func specsEqual(a, b fdwTableSpec) bool {
 		a.DocFormat != b.DocFormat || a.IndexesOpt != b.IndexesOpt ||
 		a.ColumnsOpt != b.ColumnsOpt || a.SortKeyOpt != b.SortKeyOpt ||
 		a.VectorCol != b.VectorCol || a.VectorDim != b.VectorDim ||
-		a.VectorMetric != b.VectorMetric || len(a.Columns) != len(b.Columns) {
+		a.VectorMetric != b.VectorMetric || a.VectorQuant != b.VectorQuant ||
+		a.VectorRerankCandidates != b.VectorRerankCandidates ||
+		a.VectorM != b.VectorM || a.VectorEfConstruction != b.VectorEfConstruction ||
+		len(a.Columns) != len(b.Columns) {
 		return false
 	}
 	for i := range a.Columns {
@@ -721,7 +841,14 @@ func parseColumnsAndSortKey(spec fdwTableSpec) ([]collections.ColumnStoreColumn,
 		}
 		vectorDims := 0
 		var owner collections.TypedStorageFieldOwner
-		if vt == collections.ColumnStoreValueFloat32Vector {
+		switch vt {
+		case collections.ColumnStoreValueBool,
+			collections.ColumnStoreValueInt64,
+			collections.ColumnStoreValueFloat32,
+			collections.ColumnStoreValueDouble,
+			collections.ColumnStoreValueString:
+			owner = collections.TypedStorageOwnerColumnPart
+		case collections.ColumnStoreValueFloat32Vector:
 			if spec.VectorCol == "" || path != spec.VectorCol || spec.VectorDim == 0 {
 				return nil, nil, false, fmt.Errorf("ERR_UNSUPPORTED: float4[] column %q cannot be projected into typed column store without matching vector_col and vector_dim", name)
 			}
@@ -779,6 +906,28 @@ func parseColumnsAndSortKey(spec fdwTableSpec) ([]collections.ColumnStoreColumn,
 				Column:    colName,
 				Direction: dir,
 			})
+		}
+	}
+	if len(sortKeys) > 0 {
+		const maxTypedPartSortCols = 8
+		sortDirByCol := make(map[string]collections.ColumnSortDirection, len(sortKeys))
+		for _, sk := range sortKeys {
+			sortDirByCol[sk.Column] = sk.Direction
+		}
+		for i := range cols {
+			if cols[i].Owner != collections.TypedStorageOwnerColumnPart {
+				continue
+			}
+			dir, isSK := sortDirByCol[cols[i].Name]
+			if !isSK {
+				continue
+			}
+			typeSupported := cols[i].ValueType == collections.ColumnStoreValueBool ||
+				cols[i].ValueType == collections.ColumnStoreValueInt64 ||
+				cols[i].ValueType == collections.ColumnStoreValueString
+			if len(sortKeys) > maxTypedPartSortCols || cols[i].Nullable || dir == collections.ColumnSortDescending || !typeSupported {
+				cols[i].Owner = ""
+			}
 		}
 	}
 	return cols, sortKeys, hasNestedPath, nil
@@ -1051,12 +1200,19 @@ func (o *fdwOwner) openOrCreateCollection(spec fdwTableSpec, noCreate bool) (*co
 		if merr != nil {
 			return nil, false, merr
 		}
+		qDefs, _, qerr := parseVectorQuantOpt(spec.VectorQuant)
+		if qerr != nil {
+			return nil, false, qerr
+		}
 		vecIndexes = []collections.VectorIndexDefinition{
 			{
-				Name:       "vec_" + spec.VectorCol,
-				Field:      spec.VectorCol,
-				Metric:     metric,
-				Dimensions: int(spec.VectorDim),
+				Name:             "vec_" + spec.VectorCol,
+				Field:            spec.VectorCol,
+				Metric:           metric,
+				Dimensions:       int(spec.VectorDim),
+				M:                int(spec.VectorM),
+				EfConstruction:   int(spec.VectorEfConstruction),
+				QuantizedIndexes: qDefs,
 			},
 		}
 	}
@@ -1223,6 +1379,8 @@ type collSession struct {
 	nextCursor uint64
 
 	rowValScratch []collections.RowValue
+	cellScratch   []collCell
+	typeScratch   []byte
 }
 
 func newCollSession(owner *fdwOwner) *collSession {
@@ -2251,22 +2409,43 @@ func (cs *collSession) handleOpen(p []byte, out []byte) ([]byte, error) {
 		}
 		p = rest[2:]
 	}
+	var vecQuant string
+	var vecRerank, vecM, vecEfC uint32
+	if len(p) > 0 {
+		vq, rest, qerr := readU16Str(p)
+		if qerr != nil || (len(rest) != 4 && len(rest) != 12) {
+			return nil, errBadRequest
+		}
+		vecQuant = vq
+		vecRerank = le.Uint32(rest[:4])
+		rest = rest[4:]
+		if len(rest) == 8 {
+			vecM = le.Uint32(rest[:4])
+			vecEfC = le.Uint32(rest[4:8])
+			rest = rest[8:]
+		}
+		p = rest
+	}
 	if len(p) != 0 {
 		return nil, errBadRequest
 	}
 
 	spec := fdwTableSpec{
-		Store:        store,
-		Engine:       engine,
-		PKIdx:        pkIdx,
-		DocFormat:    docFmt,
-		IndexesOpt:   indexesOpt,
-		ColumnsOpt:   columnsOpt,
-		SortKeyOpt:   sortKeyOpt,
-		VectorCol:    vecCol,
-		VectorDim:    vecDim,
-		VectorMetric: vecMetric,
-		Columns:      cols,
+		Store:                  store,
+		Engine:                 engine,
+		PKIdx:                  pkIdx,
+		DocFormat:              docFmt,
+		IndexesOpt:             indexesOpt,
+		ColumnsOpt:             columnsOpt,
+		SortKeyOpt:             sortKeyOpt,
+		VectorCol:              vecCol,
+		VectorDim:              vecDim,
+		VectorMetric:           vecMetric,
+		VectorQuant:            vecQuant,
+		VectorRerankCandidates: vecRerank,
+		VectorM:                vecM,
+		VectorEfConstruction:   vecEfC,
+		Columns:                cols,
 	}
 	noCreate := (flags & collFlagNoCreate) != 0
 	if noCreate && (flags&collFlagWrite) != 0 {
@@ -2385,8 +2564,11 @@ func (cs *collSession) handleGet(p []byte, out []byte) ([]byte, error) {
 			}
 		}
 	} else {
-		if err := cs.recordReadVersionLocked(entry.spec.Store, entry.version.Load()); err != nil {
-			return nil, err
+		autocommitRO := (flags&collFlagAutocommitRO) != 0 && len(cs.staged) == 0 && len(cs.readVersions) == 0
+		if !autocommitRO {
+			if err := cs.recordReadVersionLocked(entry.spec.Store, entry.version.Load()); err != nil {
+				return nil, err
+			}
 		}
 		if entry.useRowAPI {
 			vals, ok, gerr := entry.col.GetRow(pkBytes, cs.rowValScratch[:0])
@@ -2396,7 +2578,11 @@ func (cs *collSession) handleGet(p []byte, out []byte) ([]byte, error) {
 			cs.rowValScratch = vals[:0]
 			found = ok
 			if found {
-				cells = make([]collCell, len(entry.spec.Columns))
+				ncols := len(entry.spec.Columns)
+				if cap(cs.cellScratch) < ncols {
+					cs.cellScratch = make([]collCell, ncols)
+				}
+				cells = cs.cellScratch[:ncols]
 				for i, c := range entry.spec.Columns {
 					cells[i] = rowValueToCell(c, vals[i])
 				}
@@ -2422,7 +2608,11 @@ func (cs *collSession) handleGet(p []byte, out []byte) ([]byte, error) {
 	out = append(out, 1)
 
 	if projMask == 0 {
-		types := make([]byte, len(entry.spec.Columns))
+		ncols := len(entry.spec.Columns)
+		if cap(cs.typeScratch) < ncols {
+			cs.typeScratch = make([]byte, ncols)
+		}
+		types := cs.typeScratch[:ncols]
 		for i, c := range entry.spec.Columns {
 			types[i] = c.Type
 		}
@@ -2846,6 +3036,103 @@ func (cs *collSession) applyOpsToCollection(entry *collEntry, ops []stagedMutOp,
 		}
 		entry.version.Add(1)
 		return nil
+	}
+
+	// Fast path for pure unique-PK TemplateV1 UPDATE batches:
+	// Pre-validate all cells/patches and capture raw stored bytes via one
+	// CollectionReadView.FetchDocumentsByID call (1 snapshot instead of N GetRow
+	// calls, zero cell decoding on the happy path; decode/restore only on error).
+	if entry.isTemplateV1 {
+		allUniqueUpdates := true
+		seenPK := make(map[string]struct{}, len(ops))
+		for _, op := range ops {
+			if op.op != collMutUpdate || !bytes.Equal(op.oldPK, op.newPK) {
+				allUniqueUpdates = false
+				break
+			}
+			k := string(op.oldPK)
+			if _, dup := seenPK[k]; dup {
+				allUniqueUpdates = false
+				break
+			}
+			seenPK[k] = struct{}{}
+		}
+		if allUniqueUpdates {
+			pks := make([][]byte, len(ops))
+			items := make([]collections.TemplateV1PatchBatchItem, 0, len(ops))
+			for k, op := range ops {
+				if err := validateOpCells(entry, op.cells); err != nil {
+					return err
+				}
+				patches, err := buildTemplateV1Patches(entry, op.cells, op.changedMask)
+				if err != nil {
+					return err
+				}
+				pks[k] = op.oldPK
+				if len(patches) > 0 {
+					items = append(items, collections.TemplateV1PatchBatchItem{
+						DocumentID: op.oldPK,
+						Patches:    patches,
+					})
+				}
+			}
+			view, verr := entry.col.OpenCollectionReadView()
+			if verr != nil {
+				return verr
+			}
+			resp, ferr := view.FetchDocumentsByID(pks, collections.DocumentFetchOptions{})
+			_ = view.Close()
+			if ferr != nil {
+				return ferr
+			}
+			if len(resp.Results) != len(pks) {
+				return errMissingRow
+			}
+			for _, r := range resp.Results {
+				if !r.Found {
+					return errMissingRow
+				}
+			}
+			if len(items) > 0 {
+				restoreCaptured := func(cause error) error {
+					var restoreErrs []error
+					for k, pk := range pks {
+						cells, derr := cs.decodeStoredDocumentForEntry(entry, resp.Results[k].Document)
+						if derr != nil {
+							restoreErrs = append(restoreErrs, fmt.Errorf("pk %x decode: %w", pk, derr))
+							continue
+						}
+						if rerr := restoreSingleRowLocked(entry, pk, &collRowSnap{cells: cells}); rerr != nil {
+							restoreErrs = append(restoreErrs, fmt.Errorf("pk %x: %w", pk, rerr))
+						}
+					}
+					if len(restoreErrs) > 0 {
+						entry.version.Add(1)
+						return fmt.Errorf("%w (rollback restore failed: %w)", cause, errors.Join(restoreErrs...))
+					}
+					return cause
+				}
+				results, _, uerr := entry.col.UpdateTemplateV1PatchBatch(items)
+				if uerr != nil {
+					return restoreCaptured(uerr)
+				}
+				if len(results) != len(items) {
+					return restoreCaptured(errMissingRow)
+				}
+				for _, r := range results {
+					if !r.Matched {
+						return restoreCaptured(errMissingRow)
+					}
+				}
+				if syncDurability != nil {
+					if serr := syncDurability(); serr != nil {
+						return restoreCaptured(serr)
+					}
+				}
+				entry.version.Add(1)
+			}
+			return nil
+		}
 	}
 
 	// General atomic path: pre-validate ALL ops against current live state
@@ -3425,6 +3712,9 @@ func (cs *collSession) handleQueryOpen(p []byte, out []byte) ([]byte, error) {
 
 	var vecSpec *query.VectorSearchSpec
 	var vecMetric collections.VectorMetric
+	var vecQueryMode collections.VectorIndexQueryMode
+	var vecQuantIdx string
+	var vecRerankCand int
 	if isVector {
 		if len(p) < 2 {
 			return nil, errBadRequest
@@ -3442,7 +3732,7 @@ func (cs *collSession) handleQueryOpen(p []byte, out []byte) ([]byte, error) {
 		topKU32 := le.Uint32(p[:4])
 		dimU32 := le.Uint32(p[4:8])
 		p = p[8:]
-		if dimU32 == 0 || dimU32 != entry.spec.VectorDim || uint64(dimU32)*4 != uint64(len(p)) || topKU32 > math.MaxInt32 {
+		if dimU32 == 0 || dimU32 != entry.spec.VectorDim || uint64(dimU32)*4 > uint64(len(p)) || topKU32 > math.MaxInt32 {
 			return nil, errBadRequest
 		}
 		topK := int(topKU32)
@@ -3478,10 +3768,33 @@ func (cs *collSession) handleQueryOpen(p []byte, out []byte) ([]byte, error) {
 		if topK <= 0 {
 			topK = 10
 		}
+		var rtMode, rtQIdx string
+		var rtRerank uint32
+		if len(p) > 0 {
+			var rerr error
+			rtMode, p, rerr = readU16Str(p)
+			if rerr != nil {
+				return nil, rerr
+			}
+			rtQIdx, p, rerr = readU16Str(p)
+			if rerr != nil || len(p) != 4 {
+				return nil, errBadRequest
+			}
+			rtRerank = le.Uint32(p[:4])
+			p = p[4:]
+		}
+		var qmErr error
+		vecQueryMode, vecQuantIdx, vecRerankCand, qmErr = resolveVectorQueryModeOptions(entry.spec, rtMode, rtQIdx, rtRerank, topK)
+		if qmErr != nil {
+			return nil, qmErr
+		}
 		vecSpec = &query.VectorSearchSpec{
-			IndexName: entry.vectorIndexName,
-			Query:     qvec,
-			TopK:      topK,
+			IndexName:                 entry.vectorIndexName,
+			Query:                     qvec,
+			TopK:                      topK,
+			QueryMode:                 vecQueryMode,
+			QuantizedIndexName:        vecQuantIdx,
+			QuantizedRerankCandidates: vecRerankCand,
 		}
 	} else if len(p) != 0 {
 		return nil, errBadRequest
@@ -3944,12 +4257,20 @@ func (cs *collSession) handleQueryOpen(p []byte, out []byte) ([]byte, error) {
 								vecFastDone = true
 								return
 							}
+							sfEfSearch := 0
+							if vecQueryMode == collections.VectorIndexQueryModeQuantizedRerank && vecRerankCand > 0 {
+								sfEfSearch = vecRerankCand
+							}
 							vResp, verr := searcher.SearchFiltered(ctx, collections.VectorIndexSearcherSearchOptions{
-								Query:              vecSpec.Query,
-								TopK:               vecSpec.TopK,
-								ExactFilterMaxDocs: 8192,
-								IncludeDocuments:   false,
-								StatsMode:          collections.VectorIndexSearchStatsModeMinimal,
+								Query:                     vecSpec.Query,
+								TopK:                      vecSpec.TopK,
+								EfSearch:                  sfEfSearch,
+								ExactFilterMaxDocs:        8192,
+								IncludeDocuments:          false,
+								StatsMode:                 collections.VectorIndexSearchStatsModeMinimal,
+								QueryMode:                 vecQueryMode,
+								QuantizedIndexName:        vecQuantIdx,
+								QuantizedRerankCandidates: vecRerankCand,
 							}, ordFilter)
 							if verr == nil {
 								slices.SortFunc(vResp.Results, func(a, b collections.VectorIndexSearchResult) int {
@@ -4036,13 +4357,25 @@ func (cs *collSession) handleQueryOpen(p []byte, out []byte) ([]byte, error) {
 					} else if incDocs && !projNeedsVec {
 						docFetchOpts = collections.DocumentFetchOptions{ExcludePaths: []string{entry.spec.VectorCol}}
 					}
+					rerankForSearch := vecRerankCand
+					if vecQueryMode == collections.VectorIndexQueryModeQuantizedRerank && rerankForSearch > 0 {
+						if rerankForSearch < searchTopK {
+							rerankForSearch = searchTopK
+						}
+						if efSearch < rerankForSearch {
+							efSearch = rerankForSearch
+						}
+					}
 					vResp, verr := searcher.Search(collections.VectorIndexSearcherSearchOptions{
-						Query:                vecSpec.Query,
-						TopK:                 searchTopK,
-						EfSearch:             efSearch,
-						IncludeDocuments:     incDocs,
-						DocumentFetchOptions: docFetchOpts,
-						StatsMode:            collections.VectorIndexSearchStatsModeMinimal,
+						Query:                     vecSpec.Query,
+						TopK:                      searchTopK,
+						EfSearch:                  efSearch,
+						IncludeDocuments:          incDocs,
+						DocumentFetchOptions:      docFetchOpts,
+						StatsMode:                 collections.VectorIndexSearchStatsModeMinimal,
+						QueryMode:                 vecQueryMode,
+						QuantizedIndexName:        vecQuantIdx,
+						QuantizedRerankCandidates: rerankForSearch,
 					})
 					if verr == nil {
 						slices.SortFunc(vResp.Results, func(a, b collections.VectorIndexSearchResult) int {

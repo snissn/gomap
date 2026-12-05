@@ -786,26 +786,6 @@ func TestTextV2StatusNonPrimaryRolloutAndV1Unaffected5828(t *testing.T) {
 	if _, err := col.Insert([]byte("d1"), []byte(`{"body":"alpha beta"}`)); err != nil {
 		t.Fatalf("Insert: %v", err)
 	}
-	if _, _, err := col.CreateTextIndex(TextIndexDefinition{
-		Name:    "lexical_v1",
-		Version: TextIndexVersionV1,
-		Fields:  []TextIndexField{{Field: "body"}},
-	}); err != nil {
-		t.Fatalf("CreateTextIndex v1: %v", err)
-	}
-
-	v1Status, err := col.TextIndexStatus("lexical_v1")
-	if err != nil {
-		t.Fatalf("TextIndexStatus v1: %v", err)
-	}
-	if !v1Status.Ready || v1Status.Version != TextIndexVersionV1 || v1Status.FailClosed {
-		t.Fatalf("v1 status=%+v want ready v1", v1Status)
-	}
-	if v1Status.LiveDocuments != 0 || v1Status.DeletedDocuments != 0 || v1Status.PostingBlocks != 0 ||
-		v1Status.SealedPostingBlocks != 0 || v1Status.MicroPostingBlocks != 0 || v1Status.DeltaPostingBlocks != 0 ||
-		v1Status.StalePostings != 0 || v1Status.RootGeneration != 0 {
-		t.Fatalf("v1 status=%+v want all v2 counter fields zero", v1Status)
-	}
 
 	for _, mode := range []TextIndexRolloutMode{TextIndexRolloutShadow, TextIndexRolloutDualWrite, TextIndexRolloutDisabled} {
 		st := textIndexStatusForDefinition("docs", TextIndexDefinition{
@@ -883,7 +863,6 @@ func TestTextV2StatusCountersNativeCOWAndReopen5828(t *testing.T) {
 		Name: "docs",
 		TextIndexes: []TextIndexDefinition{
 			{Name: "lexical", Version: TextIndexVersionV2, Fields: []TextIndexField{{Field: "title"}, {Field: "body"}}},
-			{Name: "lexical_v1", Version: TextIndexVersionV1, Fields: []TextIndexField{{Field: "body"}}},
 		},
 	}); err != nil {
 		t.Fatalf("CreateCollection: %v", err)
@@ -897,15 +876,6 @@ func TestTextV2StatusCountersNativeCOWAndReopen5828(t *testing.T) {
 	emptyStatus := assertTextV2StatusMatchesStorageStats5828(t, col, "lexical", "native empty", 0)
 	if emptyStatus.LiveDocuments != 0 || emptyStatus.PostingBlocks != 0 || emptyStatus.RootGeneration != 1 {
 		t.Fatalf("native empty status=%+v", emptyStatus)
-	}
-
-	// V1 on native COW remains unaffected with zero V2 counters.
-	v1Status, err := col.TextIndexStatus("lexical_v1")
-	if err != nil {
-		t.Fatalf("native v1 TextIndexStatus: %v", err)
-	}
-	if !v1Status.Ready || v1Status.Version != TextIndexVersionV1 || v1Status.PostingBlocks != 0 || v1Status.RootGeneration != 0 {
-		t.Fatalf("native v1 status=%+v", v1Status)
 	}
 
 	// Insert multiple docs to create multiple posting blocks.

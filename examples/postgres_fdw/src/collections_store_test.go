@@ -5,10 +5,13 @@ import (
 	"encoding/binary"
 	"math"
 	"net"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+
+	"github.com/snissn/gomap/TreeDB/collections"
 )
 
 func openTestOwner(t *testing.T, dir string) (*fdwOwner, func()) {
@@ -1856,5 +1859,312 @@ func TestCollectionPR6204_AutocommitDeleteReturningAndReadOnlyKVCoexistence(t *t
 	tc.mustCall([]byte{collOpPrefix, collSubTxnEnd, 1})
 	if ok, s3 := getRow(3, 0); !ok || s3 != "three" {
 		t.Fatalf("expected row 3=three preserved across read-only KV 'A', got ok=%v %q", ok, s3)
+	}
+}
+
+func TestCollectionSortKeyFallbackPreservesDescAndFloat8(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		columnsOpt string
+		sortKeyOpt string
+		cols       []fdwColumnSpec
+	}{
+		{
+			name:       "desc_int64",
+			columnsOpt: "bucket, kind",
+			sortKeyOpt: "bucket:desc",
+			cols: []fdwColumnSpec{
+				{Name: "id", Type: colTypeInt8, NotNull: true},
+				{Name: "bucket", Type: colTypeInt8, NotNull: true},
+				{Name: "kind", Type: colTypeText, NotNull: true},
+			},
+		},
+		{
+			name:       "float8_asc",
+			columnsOpt: "score, kind",
+			sortKeyOpt: "score",
+			cols: []fdwColumnSpec{
+				{Name: "id", Type: colTypeInt8, NotNull: true},
+				{Name: "score", Type: colTypeFloat8, NotNull: true},
+				{Name: "kind", Type: colTypeText, NotNull: true},
+			},
+		},
+		{
+			name:       "nullable_asc",
+			columnsOpt: "kind, bucket",
+			sortKeyOpt: "kind",
+			cols: []fdwColumnSpec{
+				{Name: "id", Type: colTypeInt8, NotNull: true},
+				{Name: "kind", Type: colTypeText, NotNull: false},
+				{Name: "bucket", Type: colTypeInt8, NotNull: true},
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			spec := fdwTableSpec{
+				Store:      "sk_" + tc.name,
+				Engine:     wireEngineColumn,
+				PKIdx:      0,
+				ColumnsOpt: tc.columnsOpt,
+				SortKeyOpt: tc.sortKeyOpt,
+				Columns:    tc.cols,
+			}
+			colDefs, sortKeys, _, err := parseColumnsAndSortKey(spec)
+			if err != nil {
+				t.Fatalf("parseColumnsAndSortKey: %v", err)
+			}
+			if _, err := collections.NewColumnCollectionOptions(collections.EnginePresetConfig{
+				Columns: colDefs,
+				SortKey: sortKeys,
+			}); err != nil {
+				t.Fatalf("NewColumnCollectionOptions failed for %s: %v", tc.name, err)
+			}
+		})
+	}
+}
+
+func TestCollectionVectorQuantOptionsAndQueryModeResolution(t *testing.T) {
+	defs, norm, err := parseVectorQuantOpt("scalar_u8, rabitq_1bit, sq8")
+	if err != nil {
+		t.Fatalf("parseVectorQuantOpt: %v", err)
+	}
+	if norm != "scalar_u8,rabitq_1bit" || len(defs) != 2 {
+		t.Fatalf("norm=%q len=%d want scalar_u8,rabitq_1bit len=2", norm, len(defs))
+	}
+	if _, _, err := parseVectorQuantOpt("bogus"); err == nil {
+		t.Fatal("expected error for unknown vector_quant codec")
+	}
+
+	spec := fdwTableSpec{
+		Store:        "vq_test",
+		Engine:       wireEngineVector,
+		PKIdx:        0,
+		VectorCol:    "emb",
+		VectorDim:    16,
+		VectorMetric: "cosine",
+		VectorQuant:  "scalar_u8,rabitq_1bit",
+		Columns: []fdwColumnSpec{
+			{Name: "id", Type: colTypeInt8, NotNull: true},
+			{Name: "emb", Type: colTypeFloat4Array, NotNull: true},
+		},
+	}
+	if _, err := normalizeTableSpec(spec); err != nil {
+		t.Fatalf("normalizeTableSpec valid cosine quant: %v", err)
+	}
+	badL2 := spec
+	badL2.VectorMetric = "l2"
+	if _, err := normalizeTableSpec(badL2); err == nil {
+		t.Fatal("expected error for vector_quant with l2 metric")
+	}
+
+	mode, qIdx, rerank, err := resolveVectorQueryModeOptions(spec, "auto", "", 0, 10)
+	if err != nil || mode != collections.VectorIndexQueryModeQuantizedRerank || qIdx != "scalar_u8" || rerank != 64 {
+		t.Fatalf("auto got (%q,%q,%d,%v)", mode, qIdx, rerank, err)
+	}
+	mode, qIdx, rerank, err = resolveVectorQueryModeOptions(spec, "quantized_rerank", "rabitq", 96, 10)
+	if err != nil || mode != collections.VectorIndexQueryModeQuantizedRerank || qIdx != "rabitq_1bit" || rerank != 96 {
+		t.Fatalf("rabitq got (%q,%q,%d,%v)", mode, qIdx, rerank, err)
+	}
+	mode, qIdx, rerank, err = resolveVectorQueryModeOptions(spec, "exact", "", 0, 10)
+	if err != nil || mode != collections.VectorIndexQueryModeExact || qIdx != "" || rerank != 0 {
+		t.Fatalf("exact got (%q,%q,%d,%v)", mode, qIdx, rerank, err)
+	}
+	if _, _, _, err := resolveVectorQueryModeOptions(spec, "quantized_rerank", "missing", 0, 10); err == nil {
+		t.Fatal("expected error for undeclared vector_quant_index")
+	}
+}
+
+func TestCollectionAutocommitROAndPartialColumnUpdate(t *testing.T) {
+	owner, cleanup := openTestOwner(t, t.TempDir())
+	defer cleanup()
+
+	s1, close1 := startOwnerClient(t, owner)
+	defer close1()
+	s2, close2 := startOwnerClient(t, owner)
+	defer close2()
+
+	cols := []testColSpec{
+		{name: "id", typ: colTypeInt8, notNull: true},
+		{name: "bucket", typ: colTypeInt8, notNull: true},
+		{name: "payload", typ: colTypeText, notNull: true},
+	}
+	openReq := buildOpenReq(testOpenReq{
+		flags:      collFlagWrite,
+		store:      "w3_row_test",
+		engine:     wireEngineRow,
+		pkIdx:      0,
+		indexesOpt: "bucket",
+		cols:       cols,
+	})
+	h1 := le.Uint32(s1.mustCall(openReq)[:4])
+	h2 := le.Uint32(s2.mustCall(openReq)[:4])
+
+	// Seed 20 rows via s1.
+	ins := []byte{collOpPrefix, collSubMutBatch}
+	ins = le.AppendUint32(ins, h1)
+	ins = append(ins, 0)
+	ins = le.AppendUint32(ins, 20)
+	for i := int64(1); i <= 20; i++ {
+		ins = append(ins, collMutInsert)
+		ins = encodeTestRow(ins, cols, []testCell{{i64: i}, {i64: i % 5}, {str: "init-" + strconv.FormatInt(i, 10)}})
+	}
+	s1.mustCall(ins)
+	s1.mustCall([]byte{collOpPrefix, collSubTxnEnd, 1})
+
+	getRow := func(c *testClient, h uint32, id int64, flags byte) (bool, int64, string) {
+		req := []byte{collOpPrefix, collSubGet}
+		req = le.AppendUint32(req, h)
+		req = append(req, flags)
+		req = le.AppendUint64(req, uint64(id))
+		req = le.AppendUint64(req, 0)
+		resp := c.mustCall(req)
+		if resp[0] == 0 {
+			return false, 0, ""
+		}
+		got, _ := decodeTestRow(t, resp[1:], []byte{colTypeInt8, colTypeInt8, colTypeText})
+		return true, got[1].i64, got[2].str
+	}
+
+	// 1. Autocommit RO point read must return the row AND NOT record a read version.
+	ok, bkt, pay := getRow(s1, h1, 1, collFlagAutocommitRO)
+	if !ok || bkt != 1 || pay != "init-1" {
+		t.Fatalf("autocommitRO get(1) = (%v,%d,%q), want (true,1,init-1)", ok, bkt, pay)
+	}
+	// Concurrent partial-column update on row 2 via s2 (changedMask = 1<<2, payload only).
+	upd2 := []byte{collOpPrefix, collSubMutBatch}
+	upd2 = le.AppendUint32(upd2, h2)
+	upd2 = append(upd2, 0)
+	upd2 = le.AppendUint32(upd2, 1)
+	upd2 = append(upd2, collMutUpdate)
+	upd2 = le.AppendUint64(upd2, 2)
+	upd2 = le.AppendUint64(upd2, uint64(1)<<2) // payload only; bucket untouched
+	upd2 = encodeTestRow(upd2, cols, []testCell{{i64: 2}, {i64: 2}, {str: "updated-by-s2"}})
+	s2.mustCall(upd2)
+	s2.mustCall([]byte{collOpPrefix, collSubTxnEnd, 1})
+
+	// Because s1 used collFlagAutocommitRO, s1 has no stale readVersion and can commit a batch update cleanly.
+	updBatch := []byte{collOpPrefix, collSubMutBatch}
+	updBatch = le.AppendUint32(updBatch, h1)
+	updBatch = append(updBatch, 0)
+	updBatch = le.AppendUint32(updBatch, 5)
+	for i := int64(3); i <= 7; i++ {
+		updBatch = append(updBatch, collMutUpdate)
+		updBatch = le.AppendUint64(updBatch, uint64(i))
+		updBatch = le.AppendUint64(updBatch, uint64(1)<<2) // payload only
+		updBatch = encodeTestRow(updBatch, cols, []testCell{{i64: i}, {i64: i % 5}, {str: "batch-" + strconv.FormatInt(i, 10)}})
+	}
+	s1.mustCall(updBatch)
+	s1.mustCall([]byte{collOpPrefix, collSubTxnEnd, 1})
+
+	for i := int64(3); i <= 7; i++ {
+		ok, b, p := getRow(s1, h1, i, collFlagAutocommitRO)
+		if !ok || b != i%5 || p != "batch-"+strconv.FormatInt(i, 10) {
+			t.Fatalf("after batch update row %d = (%v,%d,%q)", i, ok, b, p)
+		}
+	}
+
+	// 2. Non-RO read (flags=0) MUST still record readVersion and trigger ERR_CONFLICT on concurrent write.
+	ok, _, _ = getRow(s1, h1, 1, 0)
+	if !ok {
+		t.Fatalf("expected row 1")
+	}
+	upd1 := []byte{collOpPrefix, collSubMutBatch}
+	upd1 = le.AppendUint32(upd1, h2)
+	upd1 = append(upd1, 0)
+	upd1 = le.AppendUint32(upd1, 1)
+	upd1 = append(upd1, collMutUpdate)
+	upd1 = le.AppendUint64(upd1, 1)
+	upd1 = le.AppendUint64(upd1, uint64(1)<<2)
+	upd1 = encodeTestRow(upd1, cols, []testCell{{i64: 1}, {i64: 1}, {str: "conflict-s2"}})
+	s2.mustCall(upd1)
+	s2.mustCall([]byte{collOpPrefix, collSubTxnEnd, 1})
+
+	upd1s1 := []byte{collOpPrefix, collSubMutBatch}
+	upd1s1 = le.AppendUint32(upd1s1, h1)
+	upd1s1 = append(upd1s1, 0)
+	upd1s1 = le.AppendUint32(upd1s1, 1)
+	upd1s1 = append(upd1s1, collMutUpdate)
+	upd1s1 = le.AppendUint64(upd1s1, 1)
+	upd1s1 = le.AppendUint64(upd1s1, uint64(1)<<2)
+	upd1s1 = encodeTestRow(upd1s1, cols, []testCell{{i64: 1}, {i64: 1}, {str: "conflict-s1"}})
+	s1.mustCall(upd1s1)
+	if _, err := s1.call([]byte{collOpPrefix, collSubTxnEnd, 1}); err == nil || !strings.Contains(err.Error(), "ERR_CONFLICT") {
+		t.Fatalf("expected ERR_CONFLICT for non-RO read + concurrent write, got %v", err)
+	}
+}
+
+func TestCollectionVectorBuildParams(t *testing.T) {
+	owner, cleanup := openTestOwner(t, t.TempDir())
+	defer cleanup()
+
+	tc, closeClient := startOwnerClient(t, owner)
+	defer closeClient()
+
+	cols := []testColSpec{
+		{name: "id", typ: colTypeInt8, notNull: true},
+		{name: "cat", typ: colTypeText, notNull: true},
+		{name: "emb", typ: colTypeFloat4Array, notNull: true},
+	}
+	openCustom := buildOpenReq(testOpenReq{
+		flags:        collFlagWrite,
+		store:        "w4_vec_custom",
+		engine:       wireEngineVector,
+		pkIdx:        0,
+		indexesOpt:   "cat",
+		vectorCol:    "emb",
+		vectorDim:    4,
+		vectorMetric: "cosine",
+		cols:         cols,
+	})
+	openCustom = appendU16Str(openCustom, "scalar_u8")
+	openCustom = le.AppendUint32(openCustom, 32)
+	openCustom = le.AppendUint32(openCustom, 12)
+	openCustom = le.AppendUint32(openCustom, 64)
+	_ = tc.mustCall(openCustom)
+
+	entry := owner.colHandles["w4_vec_custom"]
+	if entry == nil {
+		t.Fatalf("expected w4_vec_custom entry")
+	}
+	vdef := entry.col.Meta().VectorIndexes[0]
+	if vdef.M != 12 || vdef.EfConstruction != 64 {
+		t.Fatalf("custom M=%d EfConstruction=%d want 12, 64", vdef.M, vdef.EfConstruction)
+	}
+
+	// Default when omitted preserves TreeDB defaults (M=16, EfConstruction=128).
+	openDef := buildOpenReq(testOpenReq{
+		flags:        collFlagWrite,
+		store:        "w4_vec_default",
+		engine:       wireEngineVector,
+		pkIdx:        0,
+		vectorCol:    "emb",
+		vectorDim:    4,
+		vectorMetric: "cosine",
+		cols:         cols,
+	})
+	_ = tc.mustCall(openDef)
+	vdefDef := owner.colHandles["w4_vec_default"].col.Meta().VectorIndexes[0]
+	if vdefDef.M != 16 || vdefDef.EfConstruction != 128 {
+		t.Fatalf("default M=%d EfConstruction=%d want 16, 128", vdefDef.M, vdefDef.EfConstruction)
+	}
+
+	// Reopening with changed vector_ef_construction must fail closed with schema mismatch.
+	openDrift := buildOpenReq(testOpenReq{
+		flags:        collFlagWrite,
+		store:        "w4_vec_custom",
+		engine:       wireEngineVector,
+		pkIdx:        0,
+		indexesOpt:   "cat",
+		vectorCol:    "emb",
+		vectorDim:    4,
+		vectorMetric: "cosine",
+		cols:         cols,
+	})
+	openDrift = appendU16Str(openDrift, "scalar_u8")
+	openDrift = le.AppendUint32(openDrift, 32)
+	openDrift = le.AppendUint32(openDrift, 12)
+	openDrift = le.AppendUint32(openDrift, 96)
+	if _, err := tc.call(openDrift); err == nil {
+		t.Fatalf("expected schema mismatch error when reopening w4_vec_custom with changed vector_ef_construction")
 	}
 }

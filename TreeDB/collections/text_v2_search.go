@@ -883,6 +883,10 @@ func executeTextV2BlockMaxSearchAtSnapshot(
 	cache := textV2SearchBlockCache{allowed: allowSet}
 	top := textV2SearchTopK{limit: opts.TopK, candidates: make([]textV2SearchTopCandidate, 0, opts.TopK)}
 	fieldCount := len(ctx.fieldNames)
+	termIDF, err := textV2SearchTermIDF(term, ctx)
+	if err != nil {
+		return textSearchFailClosed(response, textSearchFailClosedStorageCorrupt, err)
+	}
 	var scratch []uint32
 	var scannerStorage textV2PostingBlockEntryScanner
 	var blocksSeen uint64
@@ -902,34 +906,37 @@ func executeTextV2BlockMaxSearchAtSnapshot(
 		if err != nil {
 			return textSearchFailClosed(response, textSearchFailClosedStorageCorrupt, err)
 		}
-		scanner, err := initTextV2PostingBlockEntryScanner(&scannerStorage, it.UnsafeValue(), scratch)
+		valBytes := it.UnsafeValue()
+		block, entryCur, checksumVerified, nextScratch, err := peekTextV2PostingBlockSummary(valBytes, scratch)
+		scratch = nextScratch
 		if err != nil {
 			return textSearchFailClosed(response, textSearchFailClosedStorageCorrupt, err)
 		}
-		if scanner.block.BlockStart != keyBlockStart || scanner.block.BlockID != keyBlockID {
+		if block.BlockStart != keyBlockStart || block.BlockID != keyBlockID {
 			return textSearchFailClosed(response, textSearchFailClosedStorageCorrupt, errMalformedTextStorage("text-v2 posting block key/value identity mismatch"))
 		}
-		if len(scanner.block.Summary.MaxFieldTermFrequencies) != fieldCount {
-			return textSearchFailClosed(response, textSearchFailClosedStorageCorrupt, errMalformedTextStorage("text-v2 posting block field count %d want %d", len(scanner.block.Summary.MaxFieldTermFrequencies), fieldCount))
+		if len(block.Summary.MaxFieldTermFrequencies) != fieldCount {
+			return textSearchFailClosed(response, textSearchFailClosedStorageCorrupt, errMalformedTextStorage("text-v2 posting block field count %d want %d", len(block.Summary.MaxFieldTermFrequencies), fieldCount))
 		}
-		if !scanner.ChecksumVerified() || !textV2PostingBlockKindSupportsBlockMax(scanner.block.Kind) || (hasLastBlock && scanner.block.Summary.FirstOrdinal <= lastBlockLast) {
+		if !checksumVerified || !textV2PostingBlockKindSupportsBlockMax(block.Kind) || (hasLastBlock && block.Summary.FirstOrdinal <= lastBlockLast) {
 			// These views borrow the abandoned iterator; end them before its
 			// workspace can be reinitialized by recursive exact fallback.
 			scannerStorage = textV2PostingBlockEntryScanner{}
-			scanner = nil
+			entryCur = textCursor{}
+			valBytes = nil
 			keyBytes = nil
 			return fallbackToExactScan()
 		}
 		hasLastBlock = true
-		lastBlockLast = scanner.block.Summary.LastOrdinal
+		lastBlockLast = block.Summary.LastOrdinal
 		blocksSeen++
-		if allowSet != nil && !allowSet.intersects(scanner.block.Summary.FirstOrdinal, scanner.block.Summary.LastOrdinal) {
+		if allowSet != nil && !allowSet.intersects(block.Summary.FirstOrdinal, block.Summary.LastOrdinal) {
 			response.Stats.TextPostingBlocksSkipped++
 			response.Stats.TextScalarPostingBlocksSkipped++
 			it.Next()
 			continue
 		}
-		blockUpperBound, err := textV2SearchBlockUpperBound(term, scanner.block.Summary, ctx)
+		blockUpperBound, err := textV2SearchBlockUpperBoundWithIDFAndFieldLengthMinimums(termIDF, block.Summary, ctx, nil)
 		if err != nil {
 			return textSearchFailClosed(response, textSearchFailClosedStorageCorrupt, err)
 		}
@@ -939,15 +946,15 @@ func executeTextV2BlockMaxSearchAtSnapshot(
 				it.Next()
 				continue
 			}
-			tightUpperBound, err := textV2SearchTightBlockUpperBound(snap, catalog, ctx, &cache, allowSet, term, scanner.block.Summary, &response.Stats)
+			tightUpperBound, err := textV2SearchTightBlockUpperBoundWithIDF(snap, catalog, ctx, &cache, allowSet, termIDF, block.Summary, &response.Stats)
 			if err != nil {
 				return textSearchFailClosed(response, textSearchFailClosedStorageCorrupt, err)
 			}
 			var supersetMinDocID []byte
-			if allowSet == nil && scanner.block.Summary.HasTightSummary && len(scanner.block.Summary.MinDocumentID) > 0 {
-				supersetMinDocID = scanner.block.Summary.MinDocumentID
+			if allowSet == nil && block.Summary.HasTightSummary && len(block.Summary.MinDocumentID) > 0 {
+				supersetMinDocID = block.Summary.MinDocumentID
 			}
-			canSkip, err := textV2SearchTightUpperBoundSkipsRangeWithMinDocID(snap, catalog, ctx, &cache, allowSet, tightUpperBound, scanner.block.Summary.FirstOrdinal, scanner.block.Summary.LastOrdinal, supersetMinDocID, &top)
+			canSkip, err := textV2SearchTightUpperBoundSkipsRangeWithMinDocID(snap, catalog, ctx, &cache, allowSet, tightUpperBound, block.Summary.FirstOrdinal, block.Summary.LastOrdinal, supersetMinDocID, &top)
 			if err != nil {
 				return textSearchFailClosed(response, textSearchFailClosedStorageCorrupt, err)
 			}
@@ -956,6 +963,10 @@ func executeTextV2BlockMaxSearchAtSnapshot(
 				it.Next()
 				continue
 			}
+		}
+		scanner, err := initTextV2PostingBlockEntryScannerFromSummary(&scannerStorage, block, entryCur, checksumVerified, scratch)
+		if err != nil {
+			return textSearchFailClosed(response, textSearchFailClosedStorageCorrupt, err)
 		}
 		response.Stats.TextPostingBlocksVisited++
 		var entry textV2PostingBlockEntry
@@ -1082,10 +1093,14 @@ func executeTextV2BlockMaxSearchAtSnapshot(
 type textV2ANDBlockMaxTermState struct {
 	term             string
 	termStats        textV2TermStatsValue
+	idf              float64
 	prefix           []byte
 	it               iterator.UnsafeIterator
 	scratch          []uint32
 	block            textV2PostingBlockValue
+	entryCur         textCursor
+	hasBlock         bool
+	checksumVerified bool
 	scanner          *textV2PostingBlockEntryScanner
 	scannerStorage   textV2PostingBlockEntryScanner
 	upperBound       float64
@@ -1317,6 +1332,10 @@ func executeTextV2ANDBlockMaxSearchAtSnapshot(
 
 func newTextV2ANDBlockMaxTermState(snap *backenddb.Snapshot, catalog *collectionCatalog, ctx *textV2SearchContext, term string, fieldCount int) (*textV2ANDBlockMaxTermState, error) {
 	termStats := ctx.termStats[term]
+	idf, err := textV2SearchTermIDF(term, ctx)
+	if err != nil {
+		return nil, err
+	}
 	prefix := encodeTextV2PostingBlockTermPrefix(term)
 	it, err := collectionIteratorAtCatalogRoot(snap, catalog, ctx.postingBlocksRootName, prefix, textSearchPrefixEnd(prefix), true)
 	if err != nil {
@@ -1325,7 +1344,7 @@ func newTextV2ANDBlockMaxTermState(snap *backenddb.Snapshot, catalog *collection
 	if it == nil {
 		return nil, errMalformedTextStorage("text-v2 term %q has posting block count %d but missing posting root", term, termStats.PostingBlockCount)
 	}
-	state := &textV2ANDBlockMaxTermState{term: term, termStats: termStats, prefix: prefix, it: it}
+	state := &textV2ANDBlockMaxTermState{term: term, termStats: termStats, idf: idf, prefix: prefix, it: it}
 	if err := state.loadNextBlock(ctx, fieldCount); err != nil {
 		_ = state.close()
 		return nil, err
@@ -1345,6 +1364,9 @@ func (s *textV2ANDBlockMaxTermState) loadNextBlock(ctx *textV2SearchContext, fie
 		return errMalformedTextStorage("text-v2 AND block-max term state is nil")
 	}
 	s.block = textV2PostingBlockValue{}
+	s.entryCur = textCursor{}
+	s.hasBlock = false
+	s.checksumVerified = false
 	s.scanner = nil
 	s.upperBound = 0
 	s.upperBoundTight = false
@@ -1364,28 +1386,31 @@ func (s *textV2ANDBlockMaxTermState) loadNextBlock(ctx *textV2SearchContext, fie
 		if err != nil {
 			return err
 		}
-		scanner, err := initTextV2PostingBlockEntryScanner(&s.scannerStorage, s.it.UnsafeValue(), s.scratch)
+		block, entryCur, checksumVerified, nextScratch, err := peekTextV2PostingBlockSummary(s.it.UnsafeValue(), s.scratch)
+		s.scratch = nextScratch
 		if err != nil {
 			return err
 		}
-		if scanner.block.BlockStart != keyBlockStart || scanner.block.BlockID != keyBlockID {
+		if block.BlockStart != keyBlockStart || block.BlockID != keyBlockID {
 			return errMalformedTextStorage("text-v2 posting block key/value identity mismatch")
 		}
-		if len(scanner.block.Summary.MaxFieldTermFrequencies) != fieldCount {
-			return errMalformedTextStorage("text-v2 posting block field count %d want %d", len(scanner.block.Summary.MaxFieldTermFrequencies), fieldCount)
+		if len(block.Summary.MaxFieldTermFrequencies) != fieldCount {
+			return errMalformedTextStorage("text-v2 posting block field count %d want %d", len(block.Summary.MaxFieldTermFrequencies), fieldCount)
 		}
-		upperBound, err := textV2SearchBlockUpperBound(s.term, scanner.block.Summary, ctx)
+		upperBound, err := textV2SearchBlockUpperBoundWithIDFAndFieldLengthMinimums(s.idf, block.Summary, ctx, nil)
 		if err != nil {
 			return err
 		}
-		if !textV2PostingBlockKindSupportsBlockMax(scanner.block.Kind) || !scanner.ChecksumVerified() || (s.hasLastBlock && scanner.block.Summary.FirstOrdinal <= s.lastBlockLast) {
+		if !textV2PostingBlockKindSupportsBlockMax(block.Kind) || !checksumVerified || (s.hasLastBlock && block.Summary.FirstOrdinal <= s.lastBlockLast) {
 			s.requiresFallback = true
 		}
-		s.block = scanner.block
-		s.scanner = scanner
+		s.block = block
+		s.entryCur = entryCur
+		s.hasBlock = true
+		s.checksumVerified = checksumVerified
 		s.upperBound = upperBound
 		s.blocksSeen++
-		s.lastBlockLast = scanner.block.Summary.LastOrdinal
+		s.lastBlockLast = block.Summary.LastOrdinal
 		s.hasLastBlock = true
 		return nil
 	}
@@ -1422,7 +1447,7 @@ func (s *textV2ANDBlockMaxTermState) currentLast() uint64 {
 }
 
 func (s *textV2ANDBlockMaxTermState) ensureDecoded(ctx *textV2SearchContext, fieldCount, maxPostingsScanned int, allowSet *textV2SearchOrdinalAllowSet, stats *TextSearchStats) (bool, error) {
-	if s == nil || s.exhausted || s.scanner == nil {
+	if s == nil || s.exhausted || (s.scanner == nil && !s.hasBlock) {
 		return false, errMalformedTextStorage("text-v2 AND block-max missing current block")
 	}
 	if s.decoded {
@@ -1436,10 +1461,16 @@ func (s *textV2ANDBlockMaxTermState) ensureDecoded(ctx *textV2SearchContext, fie
 				stats.TextPostingBlocksSkipped++
 				stats.TextScalarPostingBlocksSkipped++
 			}
-			s.scratch = s.scanner.fieldScratch
 			s.decoded = true
 			return false, nil
 		}
+	}
+	if s.scanner == nil {
+		scanner, err := initTextV2PostingBlockEntryScannerFromSummary(&s.scannerStorage, s.block, s.entryCur, s.checksumVerified, s.scratch)
+		if err != nil {
+			return false, err
+		}
+		s.scanner = scanner
 	}
 	if stats != nil {
 		stats.TextPostingBlocksVisited++
@@ -1507,7 +1538,7 @@ func textV2ANDBlockMaxAnyExhausted(states []*textV2ANDBlockMaxTermState) bool {
 
 func textV2ANDBlockMaxNeedsFallback(states []*textV2ANDBlockMaxTermState) bool {
 	for _, state := range states {
-		if state == nil || state.requiresFallback || (!state.exhausted && (state.scanner == nil || !state.scanner.ChecksumVerified() || !textV2PostingBlockKindSupportsBlockMax(state.scanner.block.Kind))) {
+		if state == nil || state.requiresFallback || (!state.exhausted && (!state.checksumVerified || !textV2PostingBlockKindSupportsBlockMax(state.block.Kind))) {
 			return true
 		}
 	}
@@ -1985,7 +2016,7 @@ func tightenTextV2BlockMaxStateUpperBound(snap *backenddb.Snapshot, catalog *col
 	if state == nil || state.exhausted || state.upperBoundTight {
 		return nil
 	}
-	upperBound, err := textV2SearchTightBlockUpperBound(snap, catalog, ctx, cache, allowSet, state.term, state.block.Summary, stats)
+	upperBound, err := textV2SearchTightBlockUpperBoundWithIDF(snap, catalog, ctx, cache, allowSet, state.idf, state.block.Summary, stats)
 	if err != nil {
 		return err
 	}
@@ -2318,16 +2349,10 @@ func scoreTextV2ANDBlockMaxCandidate(states []*textV2ANDBlockMaxTermState, ctx *
 	if len(norm.FieldLengths) != len(ctx.fieldNames) {
 		return 0, errMalformedTextStorage("text-v2 norm field count %d want %d", len(norm.FieldLengths), len(ctx.fieldNames))
 	}
-	corpusDocuments := float64(ctx.corpus.DocumentCount)
 	var score float64
 	for _, state := range states {
 		posting := state.entries[state.entryIdx].value
-		stats := ctx.termStats[state.term]
-		if stats.DocumentFrequency == 0 || stats.DocumentFrequency > ctx.corpus.DocumentCount {
-			return 0, errMalformedTextStorage("text-v2 term %q document frequency %d outside corpus %d", state.term, stats.DocumentFrequency, ctx.corpus.DocumentCount)
-		}
-		df := float64(stats.DocumentFrequency)
-		idf := math.Log(1+(corpusDocuments-df+0.5)/(df+0.5)) * ctx.termWeight(state.term)
+		idf := state.idf
 		var combinedTF float64
 		for fieldIdx := range ctx.fieldNames {
 			fieldTF := float64(posting.fieldFrequency(fieldIdx))
@@ -2654,13 +2679,31 @@ func textV2SearchPostingValueFromEntry(entry textV2PostingBlockEntry, fieldCount
 	return value, nil
 }
 
+func textV2SearchTermIDF(term string, ctx *textV2SearchContext) (float64, error) {
+	stats := ctx.termStats[term]
+	if stats.DocumentFrequency == 0 || stats.DocumentFrequency > ctx.corpus.DocumentCount {
+		return 0, errMalformedTextStorage("text-v2 term %q document frequency %d outside corpus %d", term, stats.DocumentFrequency, ctx.corpus.DocumentCount)
+	}
+	corpusDocuments := float64(ctx.corpus.DocumentCount)
+	df := float64(stats.DocumentFrequency)
+	return math.Log(1+(corpusDocuments-df+0.5)/(df+0.5)) * ctx.termWeight(term), nil
+}
+
 func textV2SearchBlockUpperBound(term string, summary textV2PostingBlockSummary, ctx *textV2SearchContext) (float64, error) {
 	return textV2SearchBlockUpperBoundWithFieldLengthMinimums(term, summary, ctx, nil)
 }
 
 func textV2SearchTightBlockUpperBound(snap *backenddb.Snapshot, catalog *collectionCatalog, ctx *textV2SearchContext, cache *textV2SearchBlockCache, allowSet *textV2SearchOrdinalAllowSet, term string, summary textV2PostingBlockSummary, stats *TextSearchStats) (float64, error) {
+	idf, err := textV2SearchTermIDF(term, ctx)
+	if err != nil {
+		return 0, err
+	}
+	return textV2SearchTightBlockUpperBoundWithIDF(snap, catalog, ctx, cache, allowSet, idf, summary, stats)
+}
+
+func textV2SearchTightBlockUpperBoundWithIDF(snap *backenddb.Snapshot, catalog *collectionCatalog, ctx *textV2SearchContext, cache *textV2SearchBlockCache, allowSet *textV2SearchOrdinalAllowSet, idf float64, summary textV2PostingBlockSummary, stats *TextSearchStats) (float64, error) {
 	if allowSet == nil && summary.HasTightSummary && len(summary.MinFieldLengths) == len(ctx.fieldNames) {
-		return textV2SearchBlockUpperBoundWithFieldLengthMinimums(term, summary, ctx, summary.MinFieldLengths)
+		return textV2SearchBlockUpperBoundWithIDFAndFieldLengthMinimums(idf, summary, ctx, summary.MinFieldLengths)
 	}
 	if cache == nil {
 		return 0, errMalformedTextStorage("text-v2 search cache is nil")
@@ -2678,15 +2721,23 @@ func textV2SearchTightBlockUpperBound(snap *backenddb.Snapshot, catalog *collect
 		return 0, err
 	}
 	if !complete {
-		return textV2SearchBlockUpperBound(term, summary, ctx)
+		return textV2SearchBlockUpperBoundWithIDFAndFieldLengthMinimums(idf, summary, ctx, nil)
 	}
 	if !hasLive {
 		return 0, nil
 	}
-	return textV2SearchBlockUpperBoundWithFieldLengthMinimums(term, summary, ctx, mins)
+	return textV2SearchBlockUpperBoundWithIDFAndFieldLengthMinimums(idf, summary, ctx, mins)
 }
 
 func textV2SearchBlockUpperBoundWithFieldLengthMinimums(term string, summary textV2PostingBlockSummary, ctx *textV2SearchContext, minFieldLengths []uint32) (float64, error) {
+	idf, err := textV2SearchTermIDF(term, ctx)
+	if err != nil {
+		return 0, err
+	}
+	return textV2SearchBlockUpperBoundWithIDFAndFieldLengthMinimums(idf, summary, ctx, minFieldLengths)
+}
+
+func textV2SearchBlockUpperBoundWithIDFAndFieldLengthMinimums(idf float64, summary textV2PostingBlockSummary, ctx *textV2SearchContext, minFieldLengths []uint32) (float64, error) {
 	if summary.UpperBoundKind != textV2PostingUpperBoundKindBM25FLaneMax {
 		return 0, errMalformedTextStorage("text-v2 posting block unsupported upper-bound kind %d", summary.UpperBoundKind)
 	}
@@ -2695,10 +2746,6 @@ func textV2SearchBlockUpperBoundWithFieldLengthMinimums(term string, summary tex
 	}
 	if minFieldLengths != nil && len(minFieldLengths) != len(ctx.fieldNames) {
 		return 0, errMalformedTextStorage("text-v2 posting block upper-bound min field count %d want %d", len(minFieldLengths), len(ctx.fieldNames))
-	}
-	stats := ctx.termStats[term]
-	if stats.DocumentFrequency == 0 || stats.DocumentFrequency > ctx.corpus.DocumentCount {
-		return 0, errMalformedTextStorage("text-v2 term %q document frequency %d outside corpus %d", term, stats.DocumentFrequency, ctx.corpus.DocumentCount)
 	}
 	var combinedTFUpper float64
 	for fieldIdx, maxTF := range summary.MaxFieldTermFrequencies {
@@ -2709,12 +2756,12 @@ func textV2SearchBlockUpperBoundWithFieldLengthMinimums(term string, summary tex
 		if statsValue.DocumentCount == 0 || statsValue.TotalTokenCount == 0 {
 			return 0, errMalformedTextStorage("missing text-v2 field accounting for %q", ctx.fieldNames[fieldIdx])
 		}
-		avgLength := float64(statsValue.TotalTokenCount) / float64(statsValue.DocumentCount)
-		if avgLength <= 0 {
-			return 0, errMalformedTextStorage("invalid average text-v2 field length for %q", ctx.fieldNames[fieldIdx])
-		}
 		denominator := 1 - textSearchBM25B
 		if minFieldLengths != nil {
+			avgLength := float64(statsValue.TotalTokenCount) / float64(statsValue.DocumentCount)
+			if avgLength <= 0 {
+				return 0, errMalformedTextStorage("invalid average text-v2 field length for %q", ctx.fieldNames[fieldIdx])
+			}
 			denominator += textSearchBM25B * (float64(minFieldLengths[fieldIdx]) / avgLength)
 		}
 		if denominator <= 0 {
@@ -2725,9 +2772,6 @@ func textV2SearchBlockUpperBoundWithFieldLengthMinimums(term string, summary tex
 	if combinedTFUpper <= 0 {
 		return 0, nil
 	}
-	corpusDocuments := float64(ctx.corpus.DocumentCount)
-	df := float64(stats.DocumentFrequency)
-	idf := math.Log(1+(corpusDocuments-df+0.5)/(df+0.5)) * ctx.termWeight(term)
 	return idf * ((combinedTFUpper * (textSearchBM25K1 + 1)) / (combinedTFUpper + textSearchBM25K1)), nil
 }
 

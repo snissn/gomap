@@ -62,6 +62,7 @@ typedef enum TreeEngineKind {
 #define COLL_FLAG_EXPLICIT_TXN 0x02
 #define COLL_FLAG_ONESHOT 0x04
 #define COLL_FLAG_DELETE_RETURNING 0x08
+#define COLL_FLAG_AUTOCOMMIT_RO 0x20
 #define COLL_FLAG_NO_CREATE 0x10
 
 #define COLL_QFLAG_EXPLICIT_TXN 0x01
@@ -105,6 +106,9 @@ typedef enum TreeEngineKind {
 
 /* Configurable GUC: socket wait timeout in ms (extension.c / client.c) */
 extern int treedb_ipc_rpc_timeout_ms;
+extern char *treedb_ipc_vector_query_mode;
+extern char *treedb_ipc_vector_quant_index;
+extern int treedb_ipc_vector_rerank_candidates;
 
 /* Client transport & protocol (client.c) */
 char *ipc_open(const char *store, bool write, bool oneshot, bool defer_begin);

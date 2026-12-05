@@ -2008,4 +2008,24 @@ func TestRLS_QueryRowsWithIndexes_AndMultikeyCovering(t *testing.T) {
 	}); !errors.Is(err, ErrRLSDenied) {
 		t.Fatalf("RunCoveringIndexQuery(multikey distinct) err=%v, want ErrRLSDenied", err)
 	}
+
+	// Ordered / paginated QueryRowsWithIndexes without ResidualFilter must also enforce RLS.
+	ordReq := req
+	ordReq.OrderBy = []SortSpec{{Field: "secret"}}
+	ordRes, err := col.QueryRowsWithIndexes(ctxA, ordReq)
+	if err != nil {
+		t.Fatalf("Collection.QueryRowsWithIndexes(A, OrderBy): %v", err)
+	}
+	if len(ordRes.Rows) != 1 || string(ordRes.Rows[0].ID) != "a1" {
+		t.Fatalf("Collection.QueryRowsWithIndexes(A, OrderBy) got=%+v, want only a1", ordRes.Rows)
+	}
+
+	// Direct QueryLateMaterialized must fail closed for non-bypass callers when RLS is enabled.
+	if _, err := col.QueryLateMaterialized(ctxA, LateMaterializedQueryRequest{
+		IndexPredicates: req.Predicates,
+		ProjectFields:   []string{"secret"},
+		Limit:           5,
+	}); !errors.Is(err, ErrRLSDenied) {
+		t.Fatalf("QueryLateMaterialized(A) err=%v, want ErrRLSDenied", err)
+	}
 }

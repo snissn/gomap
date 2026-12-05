@@ -295,7 +295,7 @@ func openIndexInsertSearchEmptyFixture2564(tb testing.TB, dir string, docs, dims
 	tb.Helper()
 	textDef := TextIndexDefinition{
 		Name:    hybridCloseoutTextIndexName2506,
-		Version: TextIndexVersionV1,
+		Version: TextIndexVersionV2,
 		Fields: []TextIndexField{
 			{Field: "title", Weight: 3},
 			{Field: "body"},

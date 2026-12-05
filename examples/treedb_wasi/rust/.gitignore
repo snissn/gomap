@@ -1,0 +1,5 @@
+/treedb-rust-wasi
+/wasmtime_shim.o
+/smoke-fixture/wat
+/smoke-fixture/mock.wasm
+/smoke-fixture/fixture.*/

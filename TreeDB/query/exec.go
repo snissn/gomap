@@ -348,13 +348,20 @@ func (cp *CompiledPlan) execVectorFilteredANN(ctx context.Context, stats *Execut
 	}
 
 	needDocs := len(cp.projectedFields) > 0 || cp.needsFullDoc || cp.scanNeedsRawDoc || cp.plan.Filter != nil || cp.plan.Unnest != nil
+	efSearch := spec.EfSearch
+	if spec.QueryMode == collections.VectorIndexQueryModeQuantizedRerank && spec.QuantizedRerankCandidates > 0 && efSearch < spec.QuantizedRerankCandidates {
+		efSearch = spec.QuantizedRerankCandidates
+	}
 	vecOpts := collections.VectorIndexSearchOptions{
-		Context:          ctx,
-		IndexName:        cp.vectorIndex,
-		Query:            spec.Query,
-		TopK:             topK,
-		EfSearch:         spec.EfSearch,
-		IncludeDocuments: needDocs,
+		Context:                   ctx,
+		IndexName:                 cp.vectorIndex,
+		Query:                     spec.Query,
+		TopK:                      topK,
+		EfSearch:                  efSearch,
+		IncludeDocuments:          needDocs,
+		QueryMode:                 spec.QueryMode,
+		QuantizedIndexName:        spec.QuantizedIndexName,
+		QuantizedRerankCandidates: spec.QuantizedRerankCandidates,
 	}
 
 	var resp collections.VectorIndexSearchResponse
@@ -501,10 +508,17 @@ func (cp *CompiledPlan) execHybridRRF(ctx context.Context, stats *ExecutionStats
 		}
 	}
 	if vecSpec != nil {
+		efSearch := vecSpec.EfSearch
+		if vecSpec.QueryMode == collections.VectorIndexQueryModeQuantizedRerank && vecSpec.QuantizedRerankCandidates > 0 && efSearch < vecSpec.QuantizedRerankCandidates {
+			efSearch = vecSpec.QuantizedRerankCandidates
+		}
 		opts.Vector = &collections.HybridVectorQuery{
-			IndexName: cp.vectorIndex,
-			Query:     vecSpec.Query,
-			EfSearch:  vecSpec.EfSearch,
+			IndexName:                 cp.vectorIndex,
+			Query:                     vecSpec.Query,
+			EfSearch:                  efSearch,
+			QueryMode:                 vecSpec.QueryMode,
+			QuantizedIndexName:        vecSpec.QuantizedIndexName,
+			QuantizedRerankCandidates: vecSpec.QuantizedRerankCandidates,
 		}
 	}
 	resp, err := cp.col.SearchHybrid(opts)

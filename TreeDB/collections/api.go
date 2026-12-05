@@ -4362,16 +4362,6 @@ func (m *CollectionManager) buildCreateCollectionInitialTextV2Plan(meta Collecti
 	if len(meta.TextIndexes) == 0 {
 		return plan, nil
 	}
-	hasV2 := false
-	for _, idx := range meta.TextIndexes {
-		if idx.Version == TextIndexVersionV2 {
-			hasV2 = true
-			break
-		}
-	}
-	if !hasV2 {
-		return plan, nil
-	}
 	snap := m.db.AcquireSnapshot()
 	if snap == nil {
 		return nil, backenddb.ErrClosed
@@ -4383,9 +4373,6 @@ func (m *CollectionManager) buildCreateCollectionInitialTextV2Plan(meta Collecti
 	}
 	catalog := &collectionCatalog{meta: meta, roots: map[string]uint64{}}
 	for _, idx := range meta.TextIndexes {
-		if idx.Version != TextIndexVersionV2 {
-			continue
-		}
 		idxPlan, err := buildCreateTextV2IndexBackfillPlan(snap, catalog, idx, opts)
 		if err != nil {
 			resetCollectionTables(plan.tables)
@@ -15082,7 +15069,7 @@ func (c *Collection) insertBatchNoIndex(
 		overlappedDeclaredRows []columnDeclaredRow
 		overlappedTypedPrepErr error
 	)
-	overlappedTypedPrepActive := execOpts.prepared == nil &&
+	overlappedTypedPrepEligible := execOpts.prepared == nil &&
 		execOpts.trustedFloat32Projection == nil &&
 		len(entries) > 0 &&
 		runtime.GOMAXPROCS(0) > 1 &&
@@ -15090,49 +15077,83 @@ func (c *Collection) insertBatchNoIndex(
 		initMeta.Options.ColumnStore != nil &&
 		columnStoreHasTypedColumnPartOwners(*initMeta.Options.ColumnStore) &&
 		normalizedDocumentFormat(initMeta.Options.DocumentFormat) == DocumentFormatJSON
-	if overlappedTypedPrepActive {
+	if overlappedTypedPrepEligible {
 		if _, normalized := cosineNormalizedF32V1Definition(initMeta); normalized {
-			overlappedTypedPrepActive = false
+			overlappedTypedPrepEligible = false
 		}
 	}
-	if overlappedTypedPrepActive {
+	// When semantic-stream-v1 retained-payload encoding is active, retained
+	// payload preparation already extracts declared rows in parallel in a
+	// single JSON pass. Avoid launching a redundant parallel JSON parse via
+	// prepHybridExtractDeclaredRowsParallel, and instead overlap only typed
+	// column batch/image preparation with post-prepare WAL/run/vlog work once
+	// retainedDeclaredRows are ready.
+	var startOverlappedTypedImagePrep func(rows []columnDeclaredRow)
+	overlappedTypedPrepActive := false
+	if overlappedTypedPrepEligible {
 		prepCfg := initMeta.Options.ColumnStore.copy()
-		overlappedTypedPrepWG.Add(1)
-		go func() {
-			defer overlappedTypedPrepWG.Done()
-			var rows []columnDeclaredRow
-			var prepErr error
-			if columnStoreSupportsFastJSONDeclaredExtraction(prepCfg) {
-				docIDs := make([][]byte, len(entries))
-				docBytes := make([][]byte, len(entries))
-				for i := range entries {
-					docIDs[i] = entries[i].id
-					docBytes[i] = entries[i].document
+		semanticStreamRetainedSinglePass := columnStoreNeedsRetainedPayloadTransform(initMeta) &&
+			prepCfg.RetainedPayload == ColumnRetainedPayloadNonColumn &&
+			columnRetainedPayloadEffectiveEncoding(&prepCfg) == ColumnRetainedPayloadEncodingSemanticStreamV1
+		if semanticStreamRetainedSinglePass {
+			startOverlappedTypedImagePrep = func(rows []columnDeclaredRow) {
+				overlappedTypedPrepActive = true
+				overlappedTypedPrepWG.Add(1)
+				go func() {
+					defer overlappedTypedPrepWG.Done()
+					typedBatch, prepErr := prepareTypedColumnPartBatchFromSource(prepCfg, 0, newTypedColumnDeclaredRowSource(prepCfg.Columns, rows))
+					if prepErr != nil {
+						overlappedTypedPrepErr = prepErr
+						return
+					}
+					typedImage, prepErr := prepareTypedColumnPartImageFromPreparedBatch(typedBatch)
+					if prepErr != nil {
+						overlappedTypedPrepErr = prepErr
+						return
+					}
+					overlappedTypedBatch = typedBatch
+					overlappedTypedImage = typedImage
+				}()
+			}
+		} else {
+			overlappedTypedPrepActive = true
+			overlappedTypedPrepWG.Add(1)
+			go func() {
+				defer overlappedTypedPrepWG.Done()
+				var rows []columnDeclaredRow
+				var prepErr error
+				if columnStoreSupportsFastJSONDeclaredExtraction(prepCfg) {
+					docIDs := make([][]byte, len(entries))
+					docBytes := make([][]byte, len(entries))
+					for i := range entries {
+						docIDs[i] = entries[i].id
+						docBytes[i] = entries[i].document
+					}
+					rows, _, prepErr = prepHybridExtractDeclaredRowsParallel(prepCfg, docIDs, docBytes, math.MaxInt64)
+				} else {
+					docs := columnWriteDocumentsFromNoIndexEntries(entries)
+					rows, prepErr = extractColumnDeclaredRowsFromJSONDocuments(prepCfg, docs)
 				}
-				rows, _, prepErr = prepHybridExtractDeclaredRowsParallel(prepCfg, docIDs, docBytes, math.MaxInt64)
-			} else {
-				docs := columnWriteDocumentsFromNoIndexEntries(entries)
-				rows, prepErr = extractColumnDeclaredRowsFromJSONDocuments(prepCfg, docs)
-			}
-			if prepErr != nil {
-				overlappedTypedPrepErr = prepErr
-				return
-			}
-			typedBatch, prepErr := prepareTypedColumnPartBatchFromSource(prepCfg, 0, newTypedColumnDeclaredRowSource(prepCfg.Columns, rows))
-			if prepErr != nil {
-				overlappedTypedPrepErr = prepErr
-				return
-			}
-			typedImage, prepErr := prepareTypedColumnPartImageFromPreparedBatch(typedBatch)
-			if prepErr != nil {
-				overlappedTypedPrepErr = prepErr
-				return
-			}
-			overlappedDeclaredRows = rows
-			overlappedTypedBatch = typedBatch
-			overlappedTypedImage = typedImage
-		}()
-		defer overlappedTypedPrepWG.Wait()
+				if prepErr != nil {
+					overlappedTypedPrepErr = prepErr
+					return
+				}
+				typedBatch, prepErr := prepareTypedColumnPartBatchFromSource(prepCfg, 0, newTypedColumnDeclaredRowSource(prepCfg.Columns, rows))
+				if prepErr != nil {
+					overlappedTypedPrepErr = prepErr
+					return
+				}
+				typedImage, prepErr := prepareTypedColumnPartImageFromPreparedBatch(typedBatch)
+				if prepErr != nil {
+					overlappedTypedPrepErr = prepErr
+					return
+				}
+				overlappedDeclaredRows = rows
+				overlappedTypedBatch = typedBatch
+				overlappedTypedImage = typedImage
+			}()
+			defer overlappedTypedPrepWG.Wait()
+		}
 	}
 
 	var retainedDocuments [][]byte
@@ -15200,6 +15221,10 @@ func (c *Collection) insertBatchNoIndex(
 		stats.RetainedPayloadSemanticStreamBlockStoredEncode = prepared.semanticStreamPrepareMetrics.BlockStoredEncode
 		stats.RetainedPayloadSemanticStreamBlockFinalize = prepared.semanticStreamPrepareMetrics.BlockFinalize
 		stats.RetainedPayloadSemanticStreamTableBuild = prepared.semanticStreamPrepareMetrics.TableBuild
+	}
+	if startOverlappedTypedImagePrep != nil && retainedDeclaredRowsReady && len(retainedDeclaredRows) == len(entries) {
+		startOverlappedTypedImagePrep(retainedDeclaredRows)
+		defer overlappedTypedPrepWG.Wait()
 	}
 
 	if commandWALIntent == nil && c.commandWALActive(nil) {
@@ -27330,25 +27355,33 @@ func (c *Collection) scanIndexRange(indexName string, opts IndexRangeOptions, fn
 }
 
 const (
-	seenIDTableInitialSlots = 1024
-	seenIDTableMaxInitSlots = 65536
-	seenIDTableMaxPoolSlots = 262144  // 262144 * 16B = 4 MiB
-	seenIDTableMaxPoolSlab  = 4 << 20 // 4 MiB
-	seenIDTableInitialSlab  = 8 << 10 // 8 KiB
+	seenIDTableInitialSlots   = 1024
+	seenIDTableMaxInitSlots   = 65536
+	seenIDTableMaxPoolSlots   = 1 << 20  // 1,048,576 * 8B = 8 MiB
+	seenIDTableMaxPoolSlab    = 16 << 20 // 16 MiB
+	seenIDTableInitialSlab    = 8 << 10  // 8 KiB
+	seenIDTableMaxInlineIDLen = math.MaxUint8
+	seenIDTableMaxSlabBytes   = 1 << 24 // 16 MiB (24-bit slab offset)
+	seenIDSlotGenShift        = 56
+	seenIDSlotHashShift       = 32
+	seenIDSlotOffShift        = 8
+	seenIDSlot24Mask          = 0x00ffffff
+	seenIDSlotMatchMask       = uint64(0xffffffff000000ff)
 )
 
-type seenIDSlot struct {
-	hash   uint64
-	off    uint32
-	length uint16
-	gen    uint16
-}
+// seenIDSlot packs a table entry into 8 bytes (64 bits) so 8 slots fit per
+// 64-byte cache line and 512k slots occupy only 4 MiB:
+//   - bits [63:56] (8 bits):  generation (1..255; 0 = cleared)
+//   - bits [55:32] (24 bits): hash tag
+//   - bits [31:8]  (24 bits): byte offset in slab (up to 16 MiB)
+//   - bits [7:0]   (8 bits):  ID length (0..255 bytes; longer IDs use overflow)
+type seenIDSlot uint64
 
 type seenIDTable struct {
 	slots    []seenIDSlot
 	slab     []byte
 	count    int
-	gen      uint16
+	gen      uint8
 	overflow map[string]struct{}
 }
 
@@ -27417,16 +27450,17 @@ func (t *seenIDTable) grow() {
 	}
 	newSlots := make([]seenIDSlot, newCap)
 	mask := uint64(newCap - 1)
-	gen := t.gen
-	for _, slot := range t.slots {
-		if slot.gen != gen {
+	gen := uint64(t.gen)
+	for _, rawSlot := range t.slots {
+		slot := uint64(rawSlot)
+		if slot>>seenIDSlotGenShift != gen {
 			continue
 		}
-		idx := slot.hash & mask
-		for newSlots[idx].gen == gen {
+		idx := ((slot >> seenIDSlotHashShift) & seenIDSlot24Mask) & mask
+		for uint64(newSlots[idx])>>seenIDSlotGenShift == gen {
 			idx = (idx + 1) & mask
 		}
-		newSlots[idx] = slot
+		newSlots[idx] = rawSlot
 	}
 	t.slots = newSlots
 }
@@ -27448,48 +27482,45 @@ func (s *seenIDSet) add(raw []byte, limitHint int) bool {
 		t = s.acquire(limitHint)
 	}
 	n := len(raw)
-	if n > math.MaxUint16 {
+	if n > seenIDTableMaxInlineIDLen {
 		return t.addOverflow(raw)
 	}
-	h := maphash.Bytes(seenIDHashSeed, raw)
+	h64 := maphash.Bytes(seenIDHashSeed, raw)
+	h24 := (h64 ^ (h64 >> 32)) & seenIDSlot24Mask
 	slots := t.slots
 	slab := t.slab
-	gen := t.gen
+	gen := uint64(t.gen)
+	genHashLen := (gen << seenIDSlotGenShift) | (h24 << seenIDSlotHashShift) | uint64(n)
 	mask := uint64(len(slots) - 1)
-	idx := h & mask
+	idx := h24 & mask
 	for {
-		slot := slots[idx]
-		if slot.gen != gen {
+		slot := uint64(slots[idx])
+		if slot>>seenIDSlotGenShift != gen {
 			break
 		}
-		if slot.hash == h && int(slot.length) == n {
-			off := slot.off
-			if bytes.Equal(slab[off:off+uint32(n)], raw) {
+		if (slot & seenIDSlotMatchMask) == genHashLen {
+			off := (slot >> seenIDSlotOffShift) & seenIDSlot24Mask
+			if bytes.Equal(slab[off:off+uint64(n)], raw) {
 				return false
 			}
 		}
 		idx = (idx + 1) & mask
 	}
-	if uint64(len(slab))+uint64(n) > math.MaxUint32 {
+	if len(slab) >= seenIDTableMaxSlabBytes || len(slab)+n > seenIDTableMaxSlabBytes {
 		return t.addOverflow(raw)
 	}
-	if (t.count+1)*10 > len(slots)*6 {
+	if (t.count+1)*5 > len(slots)*4 {
 		t.grow()
 		slots = t.slots
 		mask = uint64(len(slots) - 1)
-		idx = h & mask
-		for slots[idx].gen == gen {
+		idx = h24 & mask
+		for uint64(slots[idx])>>seenIDSlotGenShift == gen {
 			idx = (idx + 1) & mask
 		}
 	}
-	off := uint32(len(t.slab))
+	off := uint64(len(t.slab))
 	t.slab = append(t.slab, raw...)
-	slots[idx] = seenIDSlot{
-		hash:   h,
-		off:    off,
-		length: uint16(n),
-		gen:    gen,
-	}
+	slots[idx] = seenIDSlot(genHashLen | (off << seenIDSlotOffShift))
 	t.count++
 	return true
 }
@@ -29154,19 +29185,10 @@ func collectionRootStoragePolicyForDB(db *backenddb.DB, meta CollectionMeta, roo
 		}
 	}
 	for _, idx := range meta.TextIndexes {
-		if idx.Version == TextIndexVersionV2 {
-			switch rootName {
-			case collectionTextV2DocMapRootName(meta.Name, idx.Name), collectionTextV2PostingBlocksRootName(meta.Name, idx.Name), collectionTextV2NormBlocksRootName(meta.Name, idx.Name), collectionTextV2PositionsRootName(meta.Name, idx.Name):
-				return backendRootStoragePolicy(idx.StoragePolicy)
-			case collectionTextV2DocIDRootName(meta.Name, idx.Name), collectionTextV2TermsRootName(meta.Name, idx.Name), collectionTextV2GenerationsRootName(meta.Name, idx.Name):
-				return backendRootStoragePolicy(meta.Options.IndexStateStoragePolicy)
-			}
-			continue
-		}
 		switch rootName {
-		case collectionTextIndexRootName(meta.Name, idx.Name):
+		case collectionTextV2DocMapRootName(meta.Name, idx.Name), collectionTextV2PostingBlocksRootName(meta.Name, idx.Name), collectionTextV2NormBlocksRootName(meta.Name, idx.Name), collectionTextV2PositionsRootName(meta.Name, idx.Name):
 			return backendRootStoragePolicy(idx.StoragePolicy)
-		case collectionTextStateRootName(meta.Name, idx.Name), collectionTextStatsRootName(meta.Name, idx.Name):
+		case collectionTextV2DocIDRootName(meta.Name, idx.Name), collectionTextV2TermsRootName(meta.Name, idx.Name), collectionTextV2GenerationsRootName(meta.Name, idx.Name):
 			return backendRootStoragePolicy(meta.Options.IndexStateStoragePolicy)
 		}
 	}
@@ -29776,12 +29798,9 @@ func decodeCollectionMeta(raw []byte) (CollectionMeta, error) {
 		VectorIndexes: disk.VectorIndexes,
 		TextIndexes:   disk.TextIndexes,
 	}
-	// Metadata written before the text-index version field may omit `version`
-	// while still owning v1 roots. Preserve those existing on-disk indexes as v1;
-	// only new API declarations use the current default (v2).
-	for i := range meta.TextIndexes {
-		if meta.TextIndexes[i].Version == TextIndexVersionDefault {
-			meta.TextIndexes[i].Version = TextIndexVersionV1
+	for _, def := range meta.TextIndexes {
+		if def.Version != TextIndexVersionV2 {
+			return CollectionMeta{}, fmt.Errorf("%w: stored text index %q has retired or ambiguous version %q; use a fresh database directory", backenddb.ErrNativeSemanticUnsupported, def.Name, def.Version)
 		}
 	}
 	for _, def := range meta.VectorIndexes {

@@ -1681,18 +1681,28 @@ bytes[9]  Magic = "crss1blk\0"
 ...       Raw block body above
 ```
 
-or, when compression is smaller and the raw block is within the implementation
-compression limit:
+or, when compression is enabled, smaller than the raw block, and the raw block
+is within the implementation compression limit:
 
 ```text
-bytes[9]  Magic = "crss1zst\0"
+bytes[9]  Magic = "crss1zst\0" | "crss1lz4\0" | "crss1snp\0"
 uvarint   DecodedRawBlockByteLength
-bytes     zstd frame for the complete raw "crss1blk\0" block
+bytes     Compressed payload for the complete raw "crss1blk\0" block:
+            - "crss1zst\0": standard ZSTD frame
+            - "crss1lz4\0": raw LZ4 block (`lz4.CompressBlock` / `lz4.UncompressBlock`)
+            - "crss1snp\0": Snappy block (`snappy.Encode` / `snappy.Decode`)
 ```
 
-Decoders must accept both raw `crss1blk\0` blocks and compressed `crss1zst\0`
-wrappers. A `crss1zst\0` wrapper decodes to one complete raw block, and the
-decoded byte length must exactly match `DecodedRawBlockByteLength`.
+Stored-block codec selection follows `ColumnStoreConfig.TypedColumnSectionCompression`
+(defaulting to ZSTD `crss1zst\0`; explicit `lz4` selects `crss1lz4\0`, `snappy`
+selects `crss1snp\0`, and `none` stores raw `crss1blk\0`). If the compressed
+wrapper is not strictly smaller than the raw block (or the raw block exceeds the
+compression limit), encoders fall back to storing the raw `crss1blk\0` block.
+
+Decoders must accept raw `crss1blk\0` blocks and all three compressed wrappers
+(`crss1zst\0`, `crss1lz4\0`, and `crss1snp\0`). Every compressed wrapper decodes
+to one complete raw `crss1blk\0` block, and the decoded byte length must exactly
+match `DecodedRawBlockByteLength`.
 
 ## 3.3 Collection Text Index Root Payloads
 
@@ -5523,3 +5533,12 @@ Each committed change event is identified by a monotonic `ChangeResumeToken` `(L
 - **Capture-gap invalidation (fail-closed):** If durable history persistence is disabled and the last active watcher closes, capture disables, `trimmedThrough` advances to `lastToken`, and any retained history is cleared/evicted so subsequent `Watch` calls with `ResumeAfter`/`StartAfter` at or before `trimmedThrough` (or beyond `lastToken`) fail closed with `ErrChangeStreamHistoryLost` (Mongo gateway code `286`).
 - **Persistence and reopen:** On open, `CollectionManager` checks `collections/changestream/meta` via a single point lookup; if `historyPersist` is `true`, it immediately loads `collections/changestream/meta` and scans `collections/changestream/ev/` from `SystemRootPageID` in key order, restoring `historyPersist`, `lastLsn`, `lastCommandWalLsn`, `lastToken`, `trimmedThrough`, `maxEvents`, and the ordered replay window and activating change-stream capture before admitting any post-reopen mutations. When `collections/changestream/meta` is absent or `historyPersist` is `false`, capture remains inactive on open to preserve the zero-overhead inactive write path.
 - **Command-WAL crash-recovery invalidation (fail-closed):** When Command WAL is enabled (`ProfileCommandWALDurable`) and `collections/changestream/meta` is loaded after reopen, `CollectionManager` compares the recovered Command WAL high-water LSN (`CommandWALNextLSN() - 1`) against `lastCommandWalLsn`. If the recovered Command WAL LSN is strictly greater than `lastCommandWalLsn` (indicating an abrupt crash where Command WAL replayed mutations after the last durably persisted change-stream metadata), `CollectionManager` advances `lastLsn`, `lastToken`, `trimmedThrough`, and `lastCommandWalLsn` to cover the recovered LSN, clears the in-memory replay buffer, deletes stale `collections/changestream/ev/` records, and persists the invalidated `collections/changestream/meta` record so resuming from pre-crash tokens fails closed with `ErrChangeStreamHistoryLost`. Clean `Close()` flushes `lastCommandWalLsn` to the current Command WAL LSN so normal checkpoint/close/reopen cycles (including non-event catalog WAL frames) resume without false-positive invalidation.
+
+## Experimental browser backing storage
+
+The [browser Worker example](../../../examples/treedb_browser/README.md) runs the
+existing TreeDB index, value log, and WAL formats on a browser-local filesystem.
+Its OPFS inode names and namespace journal are an adapter format, not a POSIX
+database directory. Its buffering is not shared-backed mmap; dirty index bytes
+are transferred at the existing pager fences. See the example for its limited
+write, recovery, and compatibility claims.

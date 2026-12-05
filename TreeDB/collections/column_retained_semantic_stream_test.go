@@ -12,6 +12,7 @@ import (
 	"reflect"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 
 	treedb "github.com/snissn/gomap/TreeDB"
@@ -690,4 +691,194 @@ func BenchmarkColumnRetainedSemanticStreamV2ClusteredStorageBytes(b *testing.B) 
 		b.ReportMetric(float64(lastValue)/float64(totalDocs), "value_vlog_B/row")
 		b.ReportMetric(float64(lastLeaf+lastValue)/float64(totalDocs), "total_vlog_B/row")
 	})
+}
+
+func TestColumnRetainedSemanticStreamV1StoredBlockCodecsRoundTripAndReopen(t *testing.T) {
+	ctx := context.Background()
+	cases := []struct {
+		name        string
+		compression ColumnStoreTypedColumnCompression
+		wantMagic   []byte
+	}{
+		{name: "zstd", compression: ColumnStoreTypedColumnCompressionDefault, wantMagic: columnRetainedSemanticStreamV1BlockZSTDMagic},
+		{name: "lz4", compression: ColumnStoreTypedColumnCompressionLZ4, wantMagic: columnRetainedSemanticStreamV1BlockLZ4Magic},
+		{name: "snappy", compression: ColumnStoreTypedColumnCompressionSnappy, wantMagic: columnRetainedSemanticStreamV1BlockSnappyMagic},
+		{name: "none", compression: ColumnStoreTypedColumnCompressionNone, wantMagic: columnRetainedSemanticStreamV1BlockMagic},
+	}
+
+	ids, docs := makeHeterogeneousSemanticStreamDocs(512, 0)
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			openDB := func() (*backenddb.DB, func() error, *Collection) {
+				opts := treedb.OptionsFor(treedb.ProfileDurable, dir)
+				opts.DisableBackgroundPrune = true
+				opts.IndexOuterLeavesInValueLog = true
+				opts.ValueLog.PointerThreshold = 1
+				d, cleanup, err := treedb.OpenBackendWithCachedLeafLog(opts)
+				if err != nil {
+					t.Fatalf("OpenBackendWithCachedLeafLog: %v", err)
+				}
+				mgr := NewCollectionManager(d)
+				col, err := mgr.OpenCollection("events")
+				if err != nil {
+					csCfg := semanticStreamV2TestConfig()
+					csCfg.ProfileSupport = ColumnStoreProfileBenchmarkRelaxed
+					csCfg.TypedColumnCompression = tc.compression
+					if _, err := mgr.CreateCollection(&CollectionMeta{
+						Name: "events",
+						Options: CollectionOptions{
+							DocumentFormat:          DocumentFormatJSON,
+							ColumnStore:             csCfg,
+							DataRootStoragePolicy:   RootStorageCompressed,
+							IndexStateStoragePolicy: RootStorageCompressed,
+						},
+					}); err != nil {
+						_ = cleanup()
+						t.Fatalf("CreateCollection: %v", err)
+					}
+					col, err = mgr.OpenCollection("events")
+					if err != nil {
+						_ = cleanup()
+						t.Fatalf("OpenCollection: %v", err)
+					}
+				}
+				return d, cleanup, col
+			}
+
+			d, cleanup, col := openDB()
+			if _, err := col.InsertBatch(ids, docs); err != nil {
+				_ = cleanup()
+				t.Fatalf("InsertBatch: %v", err)
+			}
+
+			// Verify the stored side-root block uses the requested codec magic.
+			snap := d.AcquireSnapshot()
+			catalog, err := col.catalogForSnapshot(snap)
+			if err != nil {
+				_ = snap.Close()
+				_ = cleanup()
+				t.Fatalf("catalogForSnapshot: %v", err)
+			}
+			it, err := collectionIteratorAtCatalogRoot(snap, catalog, collectionRetainedSemanticStreamRootName(catalog.meta.Name), nil, nil, false)
+			if err != nil {
+				_ = snap.Close()
+				_ = cleanup()
+				t.Fatalf("iterator: %v", err)
+			}
+			seenBlocks := 0
+			for ; it.Valid(); it.Next() {
+				val := it.ValueCopy(nil)
+				if !bytes.HasPrefix(val, tc.wantMagic) {
+					_ = it.Close()
+					_ = snap.Close()
+					_ = cleanup()
+					t.Fatalf("codec %s stored block prefix=%q want %q", tc.name, val[:min(len(val), len(tc.wantMagic))], tc.wantMagic)
+				}
+				seenBlocks++
+			}
+			_ = it.Close()
+			_ = snap.Close()
+			if seenBlocks == 0 {
+				_ = cleanup()
+				t.Fatalf("expected at least 1 stored semantic-stream block")
+			}
+
+			if _, err := col.CompactStorage(ctx, CompactStorageOptions{SyncEachPhase: true}); err != nil {
+				_ = cleanup()
+				t.Fatalf("CompactStorage: %v", err)
+			}
+			if err := cleanup(); err != nil {
+				t.Fatalf("Close: %v", err)
+			}
+
+			// Reopen and verify lossless document reconstruction.
+			_, cleanup, col = openDB()
+			defer func() { _ = cleanup() }()
+			for _, idx := range []int{0, 1, 63, 255, 511} {
+				got, err := col.Get(ids[idx])
+				if err != nil {
+					t.Fatalf("Get(%d): %v", idx, err)
+				}
+				assertJSONEqualSemanticStream(t, ids[idx], got, docs[idx])
+			}
+		})
+	}
+}
+
+func makeSemanticStreamV1ZSTDBenchBlock(tb testing.TB, rowCount int) (raw, stored []byte) {
+	tb.Helper()
+	_, docs := makeHeterogeneousSemanticStreamDocs(rowCount, 0)
+	var err error
+	raw, err = encodeColumnRetainedSemanticStreamV1RawBlock(docs)
+	if err != nil {
+		tb.Fatalf("encodeColumnRetainedSemanticStreamV1RawBlock: %v", err)
+	}
+	stored, err = encodeColumnRetainedSemanticStreamV1StoredBlock(raw)
+	if err != nil {
+		tb.Fatalf("encodeColumnRetainedSemanticStreamV1StoredBlock: %v", err)
+	}
+	if !bytes.HasPrefix(stored, columnRetainedSemanticStreamV1BlockZSTDMagic) {
+		tb.Fatalf("expected ZSTD stored block magic, got %q", stored[:min(len(stored), len(columnRetainedSemanticStreamV1BlockZSTDMagic))])
+	}
+	return raw, stored
+}
+
+func TestDecodeColumnRetainedSemanticStreamV1StoredBlockZSTDPoolConcurrent(t *testing.T) {
+	raw, stored := makeSemanticStreamV1ZSTDBenchBlock(t, 256)
+	corrupt := append([]byte(nil), stored...)
+	corrupt[len(corrupt)-1] ^= 0xFF
+	corrupt[len(corrupt)-2] ^= 0xAA
+
+	const workers = 12
+	const iters = 24
+	errCh := make(chan error, workers)
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for w := 0; w < workers; w++ {
+		go func(workerID int) {
+			defer wg.Done()
+			for i := 0; i < iters; i++ {
+				if (workerID+i)%7 == 0 {
+					if _, err := decodeColumnRetainedSemanticStreamV1StoredBlock(corrupt); err == nil {
+						errCh <- fmt.Errorf("worker %d iter %d: expected error on corrupt block", workerID, i)
+						return
+					}
+				}
+				got, err := decodeColumnRetainedSemanticStreamV1StoredBlock(stored)
+				if err != nil {
+					errCh <- fmt.Errorf("worker %d iter %d: decode valid block: %w", workerID, i, err)
+					return
+				}
+				if !bytes.Equal(got, raw) {
+					errCh <- fmt.Errorf("worker %d iter %d: decoded mismatch len=%d want=%d", workerID, i, len(got), len(raw))
+					return
+				}
+			}
+		}(w)
+	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatal(err)
+	}
+}
+
+func BenchmarkDecodeColumnRetainedSemanticStreamV1StoredBlockZSTD(b *testing.B) {
+	for _, rows := range []int{64, 512, 2048} {
+		raw, stored := makeSemanticStreamV1ZSTDBenchBlock(b, rows)
+		b.Run(fmt.Sprintf("rows=%d_raw=%dB", rows, len(raw)), func(b *testing.B) {
+			b.ReportAllocs()
+			b.SetBytes(int64(len(raw)))
+			for i := 0; i < b.N; i++ {
+				got, err := decodeColumnRetainedSemanticStreamV1StoredBlock(stored)
+				if err != nil {
+					b.Fatalf("decode: %v", err)
+				}
+				if len(got) != len(raw) {
+					b.Fatalf("len=%d want=%d", len(got), len(raw))
+				}
+			}
+		})
+	}
 }

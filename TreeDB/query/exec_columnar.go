@@ -446,7 +446,7 @@ func (cp *CompiledPlan) execColumnarGroupBy(
 		if hasFastFilter && maxScan <= 0 {
 			var selRows []int
 			var lutScratch []uint8
-			if matched, ok := evalColumnarFastFilterMask(batch, fastFilter, selRows, &lutScratch); ok {
+			if matched, ok := evalColumnarFastFilterMask(batch, fastFilter, selRows, &lutScratch, cp.opts.NullSemantics); ok {
 				visCount := int64(batch.Rows)
 				if batch.Visible != nil {
 					visCount = 0
@@ -800,7 +800,7 @@ func (cp *CompiledPlan) execColumnarRows(
 		if hasFastFilter && maxScan <= 0 {
 			var selRows []int
 			var lutScratch []uint8
-			if matched, ok := evalColumnarFastFilterMask(batch, fastFilter, selRows, &lutScratch); ok {
+			if matched, ok := evalColumnarFastFilterMask(batch, fastFilter, selRows, &lutScratch, cp.opts.NullSemantics); ok {
 				visCount := int64(batch.Rows)
 				if batch.Visible != nil {
 					visCount = 0
@@ -1044,7 +1044,7 @@ func (cp *CompiledPlan) execLateMaterializedTopNColumnar(
 
 		// Fast path: compressed-domain + grep-style contiguous dictionary filter.
 		if len(fastPreds) > 0 {
-			if matched, ok := evalColumnarFastFilterMask(batch, fastPreds, workerMatch[workerID], &workerLUT[workerID]); ok {
+			if matched, ok := evalColumnarFastFilterMask(batch, fastPreds, workerMatch[workerID], &workerLUT[workerID], cp.opts.NullSemantics); ok {
 				workerMatch[workerID] = matched
 				for _, r := range matched {
 					if r < 0 || r >= len(batch.DocIDs) || len(batch.DocIDs[r]) == 0 {

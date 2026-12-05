@@ -14,7 +14,7 @@ import (
 // Exercise the real transaction finalizer, including its admitted output. The
 // history representation should depend on changed domains, not text key count.
 func TestNativeTextDomainEffects(t *testing.T) {
-	for _, version := range []TextIndexVersion{TextIndexVersionV1, TextIndexVersionV2} {
+	for _, version := range []TextIndexVersion{TextIndexVersionV2} {
 		t.Run(string(version), func(t *testing.T) {
 			_, manager, c := openNativeTextPublic(t, t.TempDir(), treedb.ProfileNoWALFast, true, version)
 			meta := nativeTextPublicMeta(version)

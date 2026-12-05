@@ -774,7 +774,7 @@ func (m *CollectionManager) maintainStorageIfNeeded(ctx context.Context) (bool, 
 		}
 		return false, err
 	}
-	if !plan.HasDebt() && !m.hasPendingRootOverlays(ctx) {
+	if !hasActionableCollectionMaintenanceDebt(plan) && !m.hasPendingRootOverlays(ctx) {
 		return false, nil
 	}
 	if _, err := m.CompactStorage(ctx, CompactStorageOptions{Mode: backenddb.CompactStorageDefault}); err != nil {
@@ -784,6 +784,42 @@ func (m *CollectionManager) maintainStorageIfNeeded(ctx context.Context) (bool, 
 		return false, err
 	}
 	return true, nil
+}
+
+func hasActionableCollectionMaintenanceDebt(plan CompactStorageStats) bool {
+	for _, ts := range plan.TypedStorage {
+		if ts.HasDebt() {
+			return true
+		}
+	}
+	debt := plan.Storage.RemainingDebt
+	if debt.Empty() {
+		return false
+	}
+	if debt.ValueLogRewriteSegments > 0 ||
+		debt.ValueLogRewriteBytes > 0 ||
+		debt.ValueLogGCSegments > 0 ||
+		debt.ValueLogGCBytes > 0 ||
+		debt.LeafPackGenerations > 0 ||
+		debt.LeafPackBytes > 0 ||
+		debt.LeafGCGenerations > 0 ||
+		debt.LeafGCBytes > 0 ||
+		debt.ZeroByteValueLogFiles > 0 {
+		return true
+	}
+	if debt.IndexVacuumRequired && !compactStoragePhaseUnsupported(plan.Storage.Phases, "index-vacuum") {
+		return true
+	}
+	return false
+}
+
+func compactStoragePhaseUnsupported(phases []backenddb.CompactStoragePhaseStats, name string) bool {
+	for _, p := range phases {
+		if p.Name == name && p.Status == backenddb.CompactStoragePhaseStatusUnsupported {
+			return true
+		}
+	}
+	return false
 }
 
 func (m *CollectionManager) hasPendingRootOverlays(ctx context.Context) bool {

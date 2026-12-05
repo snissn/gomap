@@ -14,7 +14,7 @@ import (
 // This is codec/admission composition coverage. A text+column declaration does
 // not establish nativeTextMeta runtime eligibility or live mixed execution.
 func TestTextMetadataV7MixedSchemaResponseAuthority(t *testing.T) {
-	meta := textMetadataV7Fixture(collections.DocumentFormatJSON, collections.TextIndexVersionV1)
+	meta := textMetadataV7Fixture(collections.DocumentFormatJSON, collections.TextIndexVersionV2)
 	meta.Indexes = []collections.IndexDefinition{{Name: "tag", Field: "tag", ValueType: collections.IndexValueString, StoragePolicy: collections.RootStorageCompressed}}
 	meta.VectorIndexes = []collections.VectorIndexDefinition{{Name: "embedding", Field: "embedding", Metric: collections.VectorMetricCosine, Dimensions: 2, Strategy: collections.VectorIndexStrategyColumnGraph, Encoding: collections.VectorIndexEncodingFloat32}}
 	meta.Options.ColumnStore = &collections.ColumnStoreConfig{Enabled: true, Columns: []collections.ColumnStoreColumn{{Name: "embedding", Path: "embedding", Owner: collections.TypedStorageOwnerColumnPart, ValueType: collections.ColumnStoreValueFloat32Vector, VectorDims: 2}}}

@@ -20,6 +20,7 @@ import (
 	"github.com/snissn/gomap/TreeDB/internal/durabilitycut"
 	"github.com/snissn/gomap/TreeDB/internal/retainedalloc"
 	"github.com/snissn/gomap/TreeDB/internal/rootpublication"
+	"github.com/snissn/gomap/TreeDB/internal/stableio"
 	"github.com/snissn/gomap/TreeDB/page"
 )
 
@@ -2453,7 +2454,7 @@ func (w *Writer) RotateToWithStableResources(path string, fileID uint32, syncCur
 			var removeErr, syncErr error
 			if validateErr == nil {
 				removeErr = rootpublication.RemoveStableChildFile(w.stableParent, filepath.Base(path))
-				syncErr = w.stableParent.Sync()
+				syncErr = stableio.SyncDirectory(w.stableParent)
 			}
 			pending.failure.add(validateErr)
 			pending.failure.add(closeErr)

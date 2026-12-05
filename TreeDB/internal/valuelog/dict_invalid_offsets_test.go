@@ -72,27 +72,31 @@ func TestZstdBuildDict_InvalidRepeatOffsetsFromSmallHistory(t *testing.T) {
 	samples := syntheticDictSamples(128, 43635)
 	var dbg strings.Builder
 
-	defer func() {
-		r := recover()
-		if r == nil {
-			t.Fatal("expected BuildDict debug self-check to panic")
-		}
-		msg := fmt.Sprint(r)
-		if !strings.Contains(msg, "invalid offset in dictionary") {
-			t.Fatalf("panic=%q, want invalid offset in dictionary", msg)
-		}
-		if !debugShowsZeroRepeatOffset(dbg.String()) {
-			t.Fatalf("debug output missing zero repeat-offset evidence:\n%s", dbg.String())
-		}
-	}()
-
-	_, _ = zstd.BuildDict(zstd.BuildDictOptions{
+	dict, err := zstd.BuildDict(zstd.BuildDictOptions{
 		ID:       1,
 		Contents: samples,
 		History:  buildSyntheticDictHistory(samples, 32<<10),
 		Level:    zstd.SpeedFastest,
 		DebugOut: &dbg,
 	})
+	if err != nil {
+		t.Fatalf("BuildDict: %v", err)
+	}
+	if debugShowsZeroRepeatOffset(dbg.String()) {
+		t.Fatalf("debug output reported zero repeat offset:\n%s", dbg.String())
+	}
+	info, err := zstd.InspectDictionary(dict)
+	if err != nil {
+		t.Fatalf("InspectDictionary: %v", err)
+	}
+	for i, off := range info.Offsets() {
+		if off <= 0 {
+			t.Fatalf("offset[%d]=%d, want > 0", i, off)
+		}
+		if off > info.ContentSize() {
+			t.Fatalf("offset[%d]=%d exceeds content size %d", i, off, info.ContentSize())
+		}
+	}
 }
 
 func TestZstdBuildDict_LargerHistoryProducesValidRepeatOffsets(t *testing.T) {

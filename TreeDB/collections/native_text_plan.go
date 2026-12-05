@@ -156,7 +156,6 @@ func nativeTextFieldCharge(def TextIndexDefinition, source, tokens, terms, docum
 	if !prepared {
 		grow(terms, uint64(unsafe.Sizeof(textAnalyzedTerm{})))
 	}
-	grow(terms, uint64(unsafe.Sizeof(textPostingFieldValue{})))
 	grow(terms, uint64(unsafe.Sizeof(textV2DocumentPostingTerm{})))
 	grow(terms, uint64(unsafe.Sizeof(textV2PostingBlockEntry{})))
 	grow(terms, uint64(unsafe.Sizeof(textV2PositionFieldValue{})))
@@ -168,7 +167,6 @@ func nativeTextFieldCharge(def TextIndexDefinition, source, tokens, terms, docum
 	}
 	charge.add(terms, memtable.COWAllocationCharge(uint64(unsafe.Sizeof(textV2PostingBlockEntry{}))))
 	charge.add(terms, memtable.COWAllocationCharge(uint64(unsafe.Sizeof(textV2PositionFieldValue{}))))
-	charge.add(terms, memtable.COWAllocationCharge(uint64(unsafe.Sizeof(textPostingFieldValue{}))))
 	charge.add(terms, memtable.COWAllocationCharge(uint64(unsafe.Sizeof(textStatsTermValue{}))))
 	charge.add(terms, 10*memtable.COWAllocationCharge(uint64(unsafe.Sizeof(string("")))))
 	// Accumulator lookup (2*U hint), analysis map, V1 posting map, V2
@@ -181,7 +179,6 @@ func nativeTextFieldCharge(def TextIndexDefinition, source, tokens, terms, docum
 		charge.mapEntries(terms, str+uint64(unsafe.Sizeof((*textAnalyzedTerm)(nil))))
 	}
 	if !prepared {
-		charge.mapEntries(terms, str+uint64(unsafe.Sizeof(textPostingValue{})))
 		charge.mapEntries(2*terms, str+integer)
 		charge.mapEntries(terms, str+uint64(unsafe.Sizeof([]textV2PostingBlockEntry{})))
 		charge.mapEntries(terms, str+uint64(unsafe.Sizeof([]textV2PositionFieldValue{})))
@@ -256,28 +253,15 @@ func nativeTextFieldCharge(def TextIndexDefinition, source, tokens, terms, docum
 	// This also admits discarded backing and conversions, without assuming
 	// string-to-byte conversion is compiler-borrowed.
 	var wire nativeTextAdmissionSum
-	if def.Version == TextIndexVersionV1 {
-		// Posting key; posting and state value per-field/term headers. The
-		// state's per-document zero-term headers remain in row controls.
-		wire.add(1, 2*(1+binary.MaxVarintLen64)+16)
-		wire.add(documentIDBytes, 2)
-		wire.add(2, 2*(1+6*binary.MaxVarintLen64)+16)
-		wire.add(fieldBytes, 4)
-		// Two stats keys (read/write), each <=3 appends, and a two-varint
-		// stats value (initial byte plus <=2 appends).
-		wire.add(6, 4*(2+binary.MaxVarintLen64)+48)
-		wire.add(3, 4*(1+2*binary.MaxVarintLen64)+48)
-	} else {
-		// Position key; position value envelope includes five top-level
-		// varints/fingerprint plus four field/count varints per field.
-		wire.add(1, 2*(2+8+binary.MaxVarintLen64)+16)
-		wire.add(1, 2*(1+9*binary.MaxVarintLen64+textV2PositionTermFingerprintSize)+16)
-		// Both stats keys; four-varint stats value; block prefix/suffix
-		// backing (two allocations, each with <=28 fixed bytes).
-		wire.add(6, 4*(2+binary.MaxVarintLen64)+48)
-		wire.add(5, 4*(1+4*binary.MaxVarintLen64)+48)
-		wire.add(2, 4*(2+binary.MaxVarintLen64+16)+48)
-	}
+	// Position key; position value envelope includes five top-level
+	// varints/fingerprint plus four field/count varints per field.
+	wire.add(1, 2*(2+8+binary.MaxVarintLen64)+16)
+	wire.add(1, 2*(1+9*binary.MaxVarintLen64+textV2PositionTermFingerprintSize)+16)
+	// Both stats keys; four-varint stats value; block prefix/suffix
+	// backing (two allocations, each with <=28 fixed bytes).
+	wire.add(6, 4*(2+binary.MaxVarintLen64)+48)
+	wire.add(5, 4*(1+4*binary.MaxVarintLen64)+48)
+	wire.add(2, 4*(2+binary.MaxVarintLen64+16)+48)
 	if wire.bad {
 		return 0, memtable.ErrCOWCapacity
 	}
@@ -364,9 +348,8 @@ func nativeTextPrepareCurrent(def TextIndexDefinition, values []jsonParserIndexV
 }
 
 type nativeTextPreparation struct {
-	openingStates []textDocumentStateValue
-	states        []textDocumentStateValue
-	mutations     []textDocumentMutation
+	states    []textDocumentStateValue
+	mutations []textDocumentMutation
 }
 
 func nativeTextSourceCharge(meta CollectionMeta, rows []nativeJSONRow, opts collectionOptions, admit func(uint64) error) (uint64, error) {
@@ -463,10 +446,6 @@ func nativeTextSourceChargePrepared(meta CollectionMeta, rows []nativeJSONRow, o
 					}
 					if err != nil {
 						return 0, err
-					}
-					if imageIndex == 0 && preparation.openingStates != nil {
-						preparation.openingStates[rowIndex] = state
-						preparation.mutations[rowIndex].preparedOld = &preparation.openingStates[rowIndex]
 					}
 					if imageIndex == 1 {
 						preparation.states[rowIndex] = state
@@ -617,10 +596,7 @@ func nativeTextSourceChargePrepared(meta CollectionMeta, rows []nativeJSONRow, o
 				operations += 3 * tokens
 			}
 		}
-		roots := uint64(7)
-		if def.Version == TextIndexVersionV1 {
-			roots = 3
-		}
+		const roots = uint64(7)
 		tables, err := nativeTextTableCharge(operations, roots)
 		if err != nil {
 			return 0, err
@@ -731,13 +707,7 @@ func nativeTextInitialDomains(meta CollectionMeta, admit func(uint64) error) ([]
 	catalog := &collectionCatalog{meta: meta}
 	var out []nativeJSONDomainChange
 	for _, def := range meta.TextIndexes {
-		var plan *createTextIndexBackfillPlan
-		var err error
-		if def.Version == TextIndexVersionV2 {
-			plan, err = buildCreateTextV2IndexBackfillPlan(nil, catalog, def, opts)
-		} else {
-			plan, err = buildCreateTextV1IndexBackfillPlan(nil, catalog, def, opts)
-		}
+		plan, err := buildCreateTextV2IndexBackfillPlan(nil, catalog, def, opts)
 		if err != nil {
 			return nil, err
 		}
@@ -745,32 +715,6 @@ func nativeTextInitialDomains(meta CollectionMeta, admit func(uint64) error) ([]
 		resetCollectionTables(plan.tables)
 		if err != nil {
 			return nil, err
-		}
-		// V1's maintained builder omits empty posting/state tables. Native
-		// captures still require all three declared domains, including empty ones.
-		if def.Version == TextIndexVersionV1 {
-			if err := admit(memtable.COWAllocationCharge(3 * uint64(unsafe.Sizeof(nativeJSONDomainChange{})))); err != nil {
-				return nil, err
-			}
-			complete := make([]nativeJSONDomainChange, 0, 3)
-			for _, name := range collectionTextRootNamesForDefinition(meta.Name, def) {
-				found := false
-				for _, domain := range part {
-					if domain.name == name {
-						complete = append(complete, domain)
-						found = true
-						break
-					}
-				}
-				if !found {
-					policy, e := collectionRootStoragePolicy(meta, name)
-					if e != nil {
-						return nil, e
-					}
-					complete = append(complete, nativeJSONDomainChange{name: name, policy: policy})
-				}
-			}
-			part = complete
 		}
 		for i := range part {
 			part[i].name = strings.TrimPrefix(part[i].name, meta.Name+"/")
@@ -801,9 +745,6 @@ func nativeTextMutationDomains(snap *backenddb.Snapshot, catalog *collectionCata
 		descriptors.array(1, uint64(unsafe.Sizeof(CollectionMeta{}))+uint64(unsafe.Sizeof(TextIndexDefinition{})))
 		descriptors.array(uint64(len(rows)), uint64(unsafe.Sizeof(textDocumentMutation{})))
 		descriptors.array(uint64(len(rows)), uint64(unsafe.Sizeof(textDocumentStateValue{})))
-		if def.Version == TextIndexVersionV1 {
-			descriptors.array(uint64(len(rows)), uint64(unsafe.Sizeof(textDocumentStateValue{})))
-		}
 		descriptors.array(1, uint64(unsafe.Sizeof(nativeTextPreparation{})))
 		if descriptors.bad {
 			return nil, memtable.ErrCOWCapacity
@@ -816,11 +757,6 @@ func nativeTextMutationDomains(snap *backenddb.Snapshot, catalog *collectionCata
 			mutations[i] = textDocumentMutation{documentID: row.id, oldDocument: row.opening, deleteOld: row.opening != nil, newDocument: row.current, setNew: row.current != nil}
 		}
 		preparation := &nativeTextPreparation{states: make([]textDocumentStateValue, len(rows)), mutations: mutations}
-		// Only V1 reads persisted state. Its already-analyzed opening backing
-		// remains within this private phase; admit the descriptor lane above.
-		if def.Version == TextIndexVersionV1 {
-			preparation.openingStates = make([]textDocumentStateValue, len(rows))
-		}
 		oneMeta := catalog.meta
 		oneDefinition := [1]TextIndexDefinition{def}
 		oneMeta.TextIndexes = oneDefinition[:]
@@ -861,11 +797,6 @@ func (t *NativeJSONTxn) prepareNativeText(g *nativeJSONTxnBinding) ([]nativeJSON
 	for _, def := range g.probe.meta.TextIndexes {
 		name := collectionTextV2GenerationsRootName(g.name, def.Name)
 		kind, key := txnhistory.PointEffect, encodeTextV2StatusKey()
-		if def.Version == TextIndexVersionV1 {
-			// V1 has no ordinal/status record. Corpus, term and field counts
-			// share one RMW basis even for otherwise independent document IDs.
-			name, kind, key = collectionTextStatsRootName(g.name, def.Name), txnhistory.RangeEffect, nil
-		}
 		name = strings.TrimPrefix(name, g.name+"/")
 		ns := txnhistory.Namespace{Kind: txnhistory.CollectionNamespace, Collection: g.incarnation, Domain: nativeTextDomainNumber(g.probe.meta, name), Interpretation: 1}
 		if err := t.trackDependency(ns, kind, key, nil); err != nil {
@@ -896,7 +827,7 @@ func nativeTextDocumentFormat(format DocumentFormat) bool {
 
 func nativeTextMeta(meta CollectionMeta) bool {
 	for _, def := range meta.TextIndexes {
-		if (def.Version != TextIndexVersionV1 && def.Version != TextIndexVersionV2) || (meta.Options.ColumnStore != nil && !nativeOrdinaryColumnGraphMeta(meta)) || !nativeTextDocumentFormat(meta.Options.DocumentFormat) {
+		if def.Version != TextIndexVersionV2 || (meta.Options.ColumnStore != nil && !nativeOrdinaryColumnGraphMeta(meta)) || !nativeTextDocumentFormat(meta.Options.DocumentFormat) {
 			return false
 		}
 	}
@@ -904,13 +835,5 @@ func nativeTextMeta(meta CollectionMeta) bool {
 }
 
 func nativeTextDomainCount(meta CollectionMeta) int {
-	count := 0
-	for _, def := range meta.TextIndexes {
-		if def.Version == TextIndexVersionV2 {
-			count += 7
-		} else {
-			count += 3
-		}
-	}
-	return count
+	return len(meta.TextIndexes) * 7
 }

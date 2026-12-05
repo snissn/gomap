@@ -8,9 +8,9 @@ import (
 	"sync"
 	"time"
 
-	"github.com/golang/snappy"
-	"github.com/pierrec/lz4/v4"
+	"github.com/snissn/compress/s2"
 	"github.com/snissn/compress/zstd"
+	"github.com/snissn/lz4/v4"
 )
 
 const (
@@ -935,14 +935,14 @@ func admitCompressionInto(dst []byte, raw []byte, encoding Encoding, compression
 		report.StoredBytes = len(raw)
 		return CompressionSelection{Payload: raw, Actual: CompressionNone, Scratch: dst[:0], Report: report}, nil
 	case CompressionSnappy:
-		need := snappy.MaxEncodedLen(len(raw))
+		need := s2.MaxEncodedLen(len(raw))
 		if cap(dst) < need {
 			dst = make([]byte, 0, need)
 		} else {
 			dst = dst[:0]
 		}
 		start := time.Now()
-		out := snappy.Encode(dst, raw)
+		out := s2.EncodeSnappy(dst, raw)
 		report.CompressionNanos = time.Since(start).Nanoseconds()
 		report.CompressionAttempted = true
 		if len(out) >= len(raw) {
@@ -1032,7 +1032,7 @@ func (r *GranuleReader) decompressPayload(g EncodedGranule) ([]byte, error) {
 		}
 		return g.Payload, nil
 	case CompressionSnappy:
-		decodedLen, err := snappy.DecodedLen(g.Payload)
+		decodedLen, err := s2.DecodedLen(g.Payload)
 		if err != nil {
 			return nil, fmt.Errorf("typedcolumn: snappy decoded length: %w", err)
 		}
@@ -1044,7 +1044,7 @@ func (r *GranuleReader) decompressPayload(g EncodedGranule) ([]byte, error) {
 		} else {
 			r.raw = r.raw[:decodedLen]
 		}
-		out, err := snappy.Decode(r.raw, g.Payload)
+		out, err := s2.Decode(r.raw, g.Payload)
 		if err != nil {
 			return nil, fmt.Errorf("typedcolumn: snappy decode: %w", err)
 		}
@@ -1193,7 +1193,7 @@ func maxGranuleStoredPayloadBytes(compression Compression, maxRaw int) (int, err
 	case CompressionNone:
 		return maxRaw, nil
 	case CompressionSnappy:
-		return snappy.MaxEncodedLen(maxRaw), nil
+		return s2.MaxEncodedLen(maxRaw), nil
 	case CompressionLZ4:
 		return lz4.CompressBlockBound(maxRaw), nil
 	case CompressionZSTD:

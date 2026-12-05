@@ -5310,9 +5310,21 @@ func TestCollectionCompactStorageFoldsRootsAndCleansStorage(t *testing.T) {
 	if rootStats, ok := stats.RootOverlays["users"]; !ok || rootStats.OverlayRoots == 0 {
 		t.Fatalf("root overlay compaction stats=%+v", stats.RootOverlays)
 	}
-	if !stats.Storage.FullyCompacted {
-		t.Fatalf("storage FullyCompacted=false debt=%+v", stats.Storage.RemainingDebt)
+	assertStorageCompacted := func(label string, storage backenddb.CompactStorageStats) {
+		t.Helper()
+		if storage.FullyCompacted {
+			return
+		}
+		if runtime.GOOS == "windows" && compactStoragePhaseUnsupported(storage.Phases, "index-vacuum") {
+			otherDebt := storage.RemainingDebt
+			otherDebt.IndexVacuumRequired = false
+			if otherDebt.Empty() {
+				return
+			}
+		}
+		t.Fatalf("%s FullyCompacted=false debt=%+v phases=%+v", label, storage.RemainingDebt, storage.Phases)
 	}
+	assertStorageCompacted("storage", stats.Storage)
 	if _, err := os.Stat(emptyPath); !os.IsNotExist(err) {
 		t.Fatalf("empty value-log file remains or stat failed: %v", err)
 	}
@@ -5340,9 +5352,7 @@ func TestCollectionCompactStorageFoldsRootsAndCleansStorage(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CompactStoragePlan after: %v", err)
 	}
-	if !again.Storage.FullyCompacted {
-		t.Fatalf("post-compact plan FullyCompacted=false debt=%+v", again.Storage.RemainingDebt)
-	}
+	assertStorageCompacted("post-compact plan", again.Storage)
 }
 
 func TestCollectionIndexedWriteMemtablesReadFlushedDocumentWithBufferedRuns(t *testing.T) {

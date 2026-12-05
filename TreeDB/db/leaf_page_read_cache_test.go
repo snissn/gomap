@@ -8,10 +8,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/pierrec/lz4/v4"
 	"github.com/snissn/gomap/TreeDB/internal/durabilitycut"
 	"github.com/snissn/gomap/TreeDB/internal/rootpublication"
 	"github.com/snissn/gomap/TreeDB/page"
+	"github.com/snissn/lz4/v4"
 )
 
 type leafPageCacheTestFallback struct {

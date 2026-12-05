@@ -986,6 +986,10 @@ func sessionWithOwner(c net.Conn, owner *fdwOwner, secret string) {
 			}
 		}
 
+		if hello && len(buf) >= 2 && buf[0] == collOpPrefix && buf[1] == collSubRebuildVector {
+			_ = c.SetDeadline(time.Now().Add(10 * time.Minute))
+			lastDeadline = time.Time{}
+		}
 		if !hello {
 			if h.Type != nw.FrameHello || subtle.ConstantTimeCompare(buf, expectedHello) != 1 {
 				return

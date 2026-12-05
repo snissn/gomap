@@ -8248,6 +8248,9 @@ func isBudgetedBenchmarkPhase(name string) bool {
 	if strings.HasPrefix(name, "concurrent_") && !strings.HasPrefix(name, "concurrent_ping_") {
 		return true
 	}
+	if strings.HasPrefix(name, "tier1_") || strings.HasPrefix(name, "tier2_") {
+		return true
+	}
 	return false
 }
 

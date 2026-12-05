@@ -207,12 +207,12 @@ func TestCollectionTextIndexMetadataValidateAndReopen(t *testing.T) {
 		Name: "docs",
 		TextIndexes: []TextIndexDefinition{{
 			Name:    "lexical",
-			Version: TextIndexVersionV1,
+			Version: TextIndexVersionV2,
 			Fields: []TextIndexField{
 				{Field: "body"},
 				{Field: "title", Weight: 2.5},
 			},
-			StoragePolicy: RootStorageCompressed,
+			StoragePolicy: RootStorageFast,
 		}},
 	})
 	if err != nil {
@@ -246,7 +246,7 @@ func assertTextIndexMetadataNormalized(t *testing.T, meta CollectionMeta) {
 		t.Fatalf("text indexes=%d want 1: %+v", len(meta.TextIndexes), meta.TextIndexes)
 	}
 	idx := meta.TextIndexes[0]
-	if idx.Name != "lexical" || idx.Analyzer != TextAnalyzerSimple || idx.Version != TextIndexVersionV1 || idx.Rollout != TextIndexRolloutPrimary || idx.StoragePolicy != RootStorageCompressed {
+	if idx.Name != "lexical" || idx.Analyzer != TextAnalyzerSimple || idx.Version != TextIndexVersionV2 || idx.Rollout != TextIndexRolloutPrimary || idx.StoragePolicy != RootStorageFast {
 		t.Fatalf("text index metadata=%+v", idx)
 	}
 	if len(idx.Fields) != 2 {
@@ -350,7 +350,7 @@ func TestCollectionTextRootNames(t *testing.T) {
 		Name: "docs",
 		TextIndexes: []TextIndexDefinition{{
 			Name:    "lexical",
-			Version: TextIndexVersionV1,
+			Version: TextIndexVersionV2,
 			Fields:  []TextIndexField{{Field: "body"}},
 		}},
 	})
@@ -358,12 +358,7 @@ func TestCollectionTextRootNames(t *testing.T) {
 		t.Fatalf("normalize metadata: %v", err)
 	}
 	roots := collectionRootNames(meta)
-	for _, want := range []string{
-		collectionPrimaryRootName("docs"),
-		collectionTextIndexRootName("docs", "lexical"),
-		collectionTextStateRootName("docs", "lexical"),
-		collectionTextStatsRootName("docs", "lexical"),
-	} {
+	for _, want := range append([]string{collectionPrimaryRootName("docs")}, collectionTextV2RootNames("docs", "lexical")...) {
 		if !slices.Contains(roots, want) {
 			t.Fatalf("roots=%q missing %q", roots, want)
 		}
@@ -378,7 +373,7 @@ func TestCollectionTextV2RootNamesAndStatusContract2623(t *testing.T) {
 		Name: "docs",
 		TextIndexes: []TextIndexDefinition{{
 			Name:    "lexical",
-			Version: TextIndexVersionV1,
+			Version: TextIndexVersionV2,
 			Fields:  []TextIndexField{{Field: "body"}},
 		}},
 	})
@@ -386,10 +381,10 @@ func TestCollectionTextV2RootNamesAndStatusContract2623(t *testing.T) {
 		t.Fatalf("normalize metadata: %v", err)
 	}
 	status := textIndexStatusForDefinition(meta.Name, meta.TextIndexes[0])
-	if status.Version != TextIndexVersionV1 || status.Rollout != TextIndexRolloutPrimary || !status.Ready || !status.Readable || !status.Writable || status.FailClosed {
-		t.Fatalf("status=%+v want active v1 primary", status)
+	if status.Version != TextIndexVersionV2 || status.Rollout != TextIndexRolloutPrimary || !status.Ready || !status.Readable || !status.Writable || status.FailClosed {
+		t.Fatalf("status=%+v want active v2 primary", status)
 	}
-	wantActive := collectionTextRootNames("docs", "lexical")
+	wantActive := collectionTextV2RootNames("docs", "lexical")
 	if !slices.Equal(status.ActiveRootNames, wantActive) {
 		t.Fatalf("active roots=%q want %q", status.ActiveRootNames, wantActive)
 	}
@@ -428,7 +423,7 @@ func TestCollectionTextIndexStatusAPI2623(t *testing.T) {
 	mgr := NewCollectionManager(d)
 	if _, err := mgr.CreateCollection(&CollectionMeta{
 		Name:        "docs",
-		TextIndexes: []TextIndexDefinition{{Name: "lexical", Version: TextIndexVersionV1, Fields: []TextIndexField{{Field: "body"}}}},
+		TextIndexes: []TextIndexDefinition{{Name: "lexical", Version: TextIndexVersionV2, Fields: []TextIndexField{{Field: "body"}}}},
 	}); err != nil {
 		t.Fatalf("CreateCollection: %v", err)
 	}
@@ -440,8 +435,8 @@ func TestCollectionTextIndexStatusAPI2623(t *testing.T) {
 	if err != nil {
 		t.Fatalf("TextIndexStatus: %v", err)
 	}
-	if !status.Ready || status.Version != TextIndexVersionV1 || status.PhysicalReclamationPath != TextIndexPhysicalReclamationTreeDB {
-		t.Fatalf("status=%+v want active v1 TreeDB reclamation", status)
+	if !status.Ready || status.Version != TextIndexVersionV2 || status.PhysicalReclamationPath != TextIndexPhysicalReclamationTreeDB {
+		t.Fatalf("status=%+v want active v2 TreeDB reclamation", status)
 	}
 	if _, err := col.TextIndexStatus("missing"); !errors.Is(err, ErrIndexNotFound) {
 		t.Fatalf("missing TextIndexStatus err=%v want ErrIndexNotFound", err)
@@ -488,21 +483,6 @@ func TestCollectionTextIndexStatusUsesCurrentCatalog2623(t *testing.T) {
 }
 
 func TestCollectionTextRootStoragePolicies(t *testing.T) {
-	metaV1, err := normalizeCollectionMeta(CollectionMeta{
-		Name: "docs",
-		Options: CollectionOptions{
-			IndexStateStoragePolicy: RootStorageFast,
-		},
-		TextIndexes: []TextIndexDefinition{{
-			Name:          "lexical",
-			Version:       TextIndexVersionV1,
-			Fields:        []TextIndexField{{Field: "body"}},
-			StoragePolicy: RootStorageCompressed,
-		}},
-	})
-	if err != nil {
-		t.Fatalf("normalize v1 metadata: %v", err)
-	}
 	metaV2, err := normalizeCollectionMeta(CollectionMeta{
 		Name: "docs",
 		Options: CollectionOptions{
@@ -524,24 +504,6 @@ func TestCollectionTextRootStoragePolicies(t *testing.T) {
 		root string
 		want backenddb.OrderedRootStoragePolicy
 	}{
-		{
-			name: "postings honor text index storage policy",
-			meta: metaV1,
-			root: collectionTextIndexRootName("docs", "lexical"),
-			want: backenddb.OrderedRootStorageValueLogLeaves,
-		},
-		{
-			name: "state uses index state storage policy",
-			meta: metaV1,
-			root: collectionTextStateRootName("docs", "lexical"),
-			want: backenddb.OrderedRootStoragePagerLeaves,
-		},
-		{
-			name: "stats uses index state storage policy",
-			meta: metaV1,
-			root: collectionTextStatsRootName("docs", "lexical"),
-			want: backenddb.OrderedRootStoragePagerLeaves,
-		},
 		{
 			name: "v2 docmap honors text index storage policy",
 			meta: metaV2,
@@ -572,11 +534,8 @@ func TestCollectionTextRootStoragePolicies(t *testing.T) {
 			}
 		})
 	}
-	if _, err := collectionRootStoragePolicyForDB(nil, metaV1, collectionTextIndexRootName("docs", "missing")); err == nil || !strings.Contains(err.Error(), "unknown collection root") {
+	if _, err := collectionRootStoragePolicyForDB(nil, metaV2, collectionTextV2DocMapRootName("docs", "missing")); err == nil || !strings.Contains(err.Error(), "unknown collection root") {
 		t.Fatalf("missing text root err=%v want unknown collection root", err)
-	}
-	if _, err := collectionRootStoragePolicyForDB(nil, metaV1, collectionTextV2DocMapRootName("docs", "lexical")); err == nil || !strings.Contains(err.Error(), "unknown collection root") {
-		t.Fatalf("v1 v2-root policy err=%v want unknown collection root", err)
 	}
 }
 
@@ -591,7 +550,7 @@ func TestCollectionTextIndexedWritesMaintainStorageAndSearchRanks(t *testing.T) 
 		Name: "docs",
 		TextIndexes: []TextIndexDefinition{{
 			Name:    "lexical",
-			Version: TextIndexVersionV1,
+			Version: TextIndexVersionV2,
 			Fields:  []TextIndexField{{Field: "body"}},
 		}},
 	}); err != nil {
@@ -608,8 +567,8 @@ func TestCollectionTextIndexedWritesMaintainStorageAndSearchRanks(t *testing.T) 
 	if err != nil {
 		t.Fatalf("TextIndexStorageStats: %v", err)
 	}
-	if storage.Documents != 1 || storage.StateEntries != 1 || storage.PostingEntries != 2 {
-		t.Fatalf("storage stats after maintained insert=%+v want docs=1 state=1 postings=2", storage)
+	if storage.Documents != 1 || storage.V2DocIDEntries != 1 || storage.V2PostingBlocks != 2 {
+		t.Fatalf("storage stats after maintained insert=%+v want docs=1 v2_doc_ids=1 v2_posting_blocks=2", storage)
 	}
 
 	response, err := col.SearchText(TextSearchOptions{IndexName: "lexical", Query: "refund AND policy", TopK: 10})
@@ -619,7 +578,7 @@ func TestCollectionTextIndexedWritesMaintainStorageAndSearchRanks(t *testing.T) 
 	if len(response.Results) != 1 || string(response.Results[0].DocumentID) != "d1" || response.Results[0].Rank != 1 || response.Results[0].Score <= 0 {
 		t.Fatalf("SearchText results=%+v want ranked d1", response.Results)
 	}
-	if response.Stats.QueryTerms != 2 || response.Stats.TextPostingsScanned != 2 || response.Stats.TextCandidatesScored != 1 || response.Stats.TextStateLookups != 1 || response.Stats.TextNormLookups != 1 || response.Stats.TextMatchDetailsBuilt != 1 || response.Stats.DocumentsFetched != 0 || response.Stats.FailClosed != 0 {
+	if response.Stats.QueryTerms != 2 || response.Stats.TextPostingsScanned != 2 || response.Stats.TextCandidatesScored != 1 || response.Stats.TextStateLookups != 0 || response.Stats.TextNormLookups != 1 || response.Stats.TextMatchDetailsBuilt != 1 || response.Stats.DocumentsFetched != 0 || response.Stats.FailClosed != 0 {
 		t.Fatalf("SearchText stats=%+v want indexed search counters", response.Stats)
 	}
 	if _, err := col.SearchText(TextSearchOptions{IndexName: "missing", Query: "refund", TopK: 10}); !errors.Is(err, ErrIndexNotFound) {

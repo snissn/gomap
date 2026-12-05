@@ -13,6 +13,7 @@ import (
 	"sync"
 
 	"github.com/buger/jsonparser"
+	"github.com/snissn/gomap/TreeDB/internal/jsonsimd"
 	"go.mongodb.org/mongo-driver/v2/x/bsonx/bsoncore"
 )
 
@@ -1095,18 +1096,24 @@ func filterSkipJSONWhitespace(raw []byte, pos int) int {
 // It returns the index right after the closing '"', or -1 if malformed.
 func filterScanJSONStringEnd(raw []byte, pos int) (int, bool) {
 	hasEscape := false
-	for i := pos; i < len(raw); i++ {
+	for i := pos; i < len(raw); {
+		i = jsonsimd.ScanStringEnd(raw, i)
+		if i >= len(raw) {
+			break
+		}
 		c := raw[i]
 		if c == '"' {
 			return i + 1, hasEscape
 		}
 		if c == '\\' {
 			hasEscape = true
-			i++
-			if i >= len(raw) {
+			i += 2
+			if i > len(raw) {
 				return -1, true
 			}
+			continue
 		}
+		i++
 	}
 	return -1, hasEscape
 }

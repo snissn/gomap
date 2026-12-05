@@ -11,9 +11,9 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/pierrec/lz4/v4"
 	"github.com/snissn/compress/zstd"
 	backenddb "github.com/snissn/gomap/TreeDB/db"
+	"github.com/snissn/lz4/v4"
 )
 
 func TestAuditColumnRetainedPayloadPathsAbsentJSONBenchPaths2354(t *testing.T) {

@@ -2,8 +2,11 @@ package collections
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"math"
+	"runtime"
+	"runtime/debug"
 	"slices"
 	"sync"
 	"testing"
@@ -547,7 +550,7 @@ func TestWave92SeenIDSetPooledAndOverflow(t *testing.T) {
 		t.Fatal("expected duplicate add(empty) to return false")
 	}
 	// Force generation wrap-around on next acquire from pool.
-	s.table.gen = math.MaxUint16
+	s.table.gen = math.MaxUint8
 	tblPtr := s.table
 	s.release()
 
@@ -784,4 +787,367 @@ func TestWave92PostingBlockTightSummaryZeroLookupSkip(t *testing.T) {
 		t.Fatalf("OpenCollection(reopened): %v", err)
 	}
 	verifyORBlockMax("reopened", reopenedCol)
+}
+
+func makeWave10BenchIDs(n int) [][]byte {
+	const idLen = 11 // "doc-0000000" -> 400k * 11B = 4.4 MB (> old 4 MiB slab cap)
+	buf := make([]byte, n*idLen)
+	ids := make([][]byte, n)
+	for i := 0; i < n; i++ {
+		off := i * idLen
+		b := buf[off : off+idLen]
+		b[0], b[1], b[2], b[3] = 'd', 'o', 'c', '-'
+		v := i
+		for j := idLen - 1; j >= 4; j-- {
+			b[j] = byte('0' + v%10)
+			v /= 10
+		}
+		ids[i] = b
+	}
+	return ids
+}
+
+func TestWave10SeenIDSetPool400kReuse(t *testing.T) {
+	const totalUnique = 400_000
+	ids := makeWave10BenchIDs(totalUnique)
+
+	runPass := func() (*seenIDTable, int, int) {
+		var s seenIDSet
+		uniqueCount := 0
+		dupCount := 0
+		for i, id := range ids {
+			if s.add(id, 0) {
+				uniqueCount++
+			} else {
+				dupCount++
+			}
+			// Inject deterministic duplicates on every 8th ID.
+			if i&7 == 0 {
+				if s.add(id, 0) {
+					uniqueCount++
+				} else {
+					dupCount++
+				}
+			}
+		}
+		tbl := s.table
+		s.release()
+		return tbl, uniqueCount, dupCount
+	}
+
+	wantDups := (totalUnique + 7) / 8
+
+	// Warm pass allocates and grows the table to 512k slots (~4 MiB) and >4 MiB slab.
+	// When not running under -race, pin GOMAXPROCS(1) and disable automatic GC so
+	// sync.Pool's per-P private slot is deterministic across the reuse check.
+	if !collectionsRaceEnabled {
+		prevProcs := runtime.GOMAXPROCS(1)
+		prevGC := debug.SetGCPercent(-1)
+		defer func() {
+			debug.SetGCPercent(prevGC)
+			runtime.GOMAXPROCS(prevProcs)
+		}()
+	}
+
+	tbl1, uniq1, dup1 := runPass()
+	if uniq1 != totalUnique || dup1 != wantDups {
+		t.Fatalf("pass 1 counts: unique=%d (want %d) dup=%d (want %d)", uniq1, totalUnique, dup1, wantDups)
+	}
+	if tbl1 == nil {
+		t.Fatal("expected non-nil seenIDTable")
+	}
+	if len(tbl1.slots) != 1<<19 {
+		t.Fatalf("expected 512k slots (1<<19), got %d", len(tbl1.slots))
+	}
+	if cap(tbl1.slab) <= 4<<20 || cap(tbl1.slab) > seenIDTableMaxPoolSlab {
+		t.Fatalf("unexpected slab cap=%d (want > 4 MiB and <= %d)", cap(tbl1.slab), seenIDTableMaxPoolSlab)
+	}
+
+	// Second pass verifies exact dedup counts after generation bump and pool reuse.
+	tbl2, uniq2, dup2 := runPass()
+	if uniq2 != totalUnique || dup2 != wantDups {
+		t.Fatalf("pass 2 counts: unique=%d (want %d) dup=%d (want %d)", uniq2, totalUnique, dup2, wantDups)
+	}
+	if !collectionsRaceEnabled {
+		// Under -race, sync.Pool.Put intentionally drops ~25% of entries and
+		// AllocsPerRun is not stable; assert strict reuse and 0 allocs/op when
+		// running without the race detector (with GOMAXPROCS(1) and GC paused).
+		if tbl2 != tbl1 {
+			t.Fatalf("expected pooled seenIDTable reuse (%p != %p)", tbl2, tbl1)
+		}
+
+		// Warm calls must allocate 0 allocs/op.
+		allocs := testing.AllocsPerRun(2, func() {
+			var s seenIDSet
+			uniq := 0
+			for _, id := range ids {
+				if s.add(id, 0) {
+					uniq++
+				}
+			}
+			s.release()
+			if uniq != totalUnique {
+				t.Fatalf("warm pass unique=%d want %d", uniq, totalUnique)
+			}
+		})
+		if allocs != 0 {
+			t.Fatalf("expected 0 allocs/op on warm 400k seenIDSet reuse, got %.1f", allocs)
+		}
+	}
+}
+
+func BenchmarkWave10SeenIDSet400k(b *testing.B) {
+	const totalUnique = 400_000
+	ids := makeWave10BenchIDs(totalUnique)
+
+	// Warm the pool once before timing so steady-state reuse is measured.
+	var warm seenIDSet
+	for _, id := range ids {
+		warm.add(id, 0)
+	}
+	warm.release()
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		var s seenIDSet
+		uniq := 0
+		for _, id := range ids {
+			if s.add(id, 0) {
+				uniq++
+			}
+		}
+		s.release()
+		if uniq != totalUnique {
+			b.Fatalf("unique=%d want %d", uniq, totalUnique)
+		}
+	}
+}
+
+func BenchmarkWave11TextV2ORBlockMaxMultiBlock(b *testing.B) {
+	const (
+		totalDocs = 16384
+		batchSize = 512
+	)
+
+	d := openTextV2TestDB(b, b.TempDir(), false)
+	defer func() { _ = d.Close() }()
+
+	mgr := NewCollectionManager(d)
+	if _, err := mgr.CreateCollection(&CollectionMeta{Name: "w11_or_bench"}); err != nil {
+		b.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection("w11_or_bench")
+	if err != nil {
+		b.Fatalf("OpenCollection: %v", err)
+	}
+	if _, _, err := col.CreateTextIndex(TextIndexDefinition{
+		Name:     "idx",
+		Version:  TextIndexVersionV2,
+		Analyzer: TextAnalyzerSimple,
+		Fields:   []TextIndexField{{Field: "title", Weight: 5}, {Field: "body"}},
+	}); err != nil {
+		b.Fatalf("CreateTextIndex: %v", err)
+	}
+
+	for start := 0; start < totalDocs; start += batchSize {
+		end := min(start+batchSize, totalDocs)
+		ids := make([][]byte, 0, end-start)
+		docs := make([][]byte, 0, end-start)
+		for i := start; i < end; i++ {
+			ids = append(ids, []byte(fmt.Sprintf("doc-%06d", i)))
+			if i < 32 {
+				docs = append(docs, []byte(fmt.Sprintf(`{"title":"termalpha termbeta termalpha termbeta","body":"termalpha termbeta highrank %06d"}`, i)))
+			} else {
+				docs = append(docs, []byte(fmt.Sprintf(`{"title":"common header %06d","body":"termalpha termbeta filler one two three four five six seven eight nine ten %06d"}`, i, i)))
+			}
+		}
+		if _, err := col.InsertBatch(ids, docs); err != nil {
+			b.Fatalf("InsertBatch[%d:%d]: %v", start, end, err)
+		}
+	}
+	if _, err := col.RewriteTextIndex("idx", TextIndexRewriteOptions{}); err != nil {
+		b.Fatalf("RewriteTextIndex: %v", err)
+	}
+
+	opts := TextSearchOptions{
+		IndexName:          "idx",
+		Query:              "termalpha termbeta",
+		Operator:           TextSearchOperatorOR,
+		TopK:               10,
+		CandidateLimit:     totalDocs * 2,
+		MaxPostingsScanned: totalDocs * 4,
+	}
+	// Warm once and verify Block-Max skipped blocks without fallback.
+	warm, err := col.SearchText(opts)
+	if err != nil {
+		b.Fatalf("SearchText warm: %v", err)
+	}
+	if len(warm.Results) != 10 || warm.Stats.TextBlockMaxFallbacks != 0 || warm.Stats.TextPostingBlocksSkipped == 0 {
+		b.Fatalf("unexpected warm stats: results=%d fallbacks=%d skipped=%d", len(warm.Results), warm.Stats.TextBlockMaxFallbacks, warm.Stats.TextPostingBlocksSkipped)
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		resp, err := col.SearchText(opts)
+		if err != nil {
+			b.Fatalf("SearchText: %v", err)
+		}
+		if len(resp.Results) != 10 {
+			b.Fatalf("results=%d want 10", len(resp.Results))
+		}
+	}
+}
+
+func TestWave11TextV2ORBlockMaxLazyScannerAndPrecomputedIDFParity(t *testing.T) {
+	const (
+		totalDocs = 4096
+		batchSize = 256
+	)
+
+	d := openTextV2TestDB(t, t.TempDir(), false)
+	defer func() { _ = d.Close() }()
+
+	mgr := NewCollectionManager(d)
+	if _, err := mgr.CreateCollection(&CollectionMeta{Name: "w11_or_parity"}); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection("w11_or_parity")
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+	if _, _, err := col.CreateTextIndex(TextIndexDefinition{
+		Name:     "idx",
+		Version:  TextIndexVersionV2,
+		Analyzer: TextAnalyzerSimple,
+		Fields:   []TextIndexField{{Field: "title", Weight: 5}, {Field: "body"}},
+	}); err != nil {
+		t.Fatalf("CreateTextIndex: %v", err)
+	}
+
+	for start := 0; start < totalDocs; start += batchSize {
+		end := min(start+batchSize, totalDocs)
+		ids := make([][]byte, 0, end-start)
+		docs := make([][]byte, 0, end-start)
+		for i := start; i < end; i++ {
+			ids = append(ids, []byte(fmt.Sprintf("doc-%06d", i)))
+			switch {
+			case i < 24:
+				docs = append(docs, []byte(fmt.Sprintf(`{"title":"termalpha termbeta termalpha","body":"termalpha termbeta high %06d"}`, i)))
+			case i == 2500 || i == 3900:
+				// Late high-scoring hits must still be found accurately.
+				docs = append(docs, []byte(fmt.Sprintf(`{"title":"termalpha termbeta termalpha termbeta termalpha","body":"termalpha termbeta peak %06d"}`, i)))
+			case i%3 == 0:
+				docs = append(docs, []byte(fmt.Sprintf(`{"title":"header %06d","body":"termalpha filler one two three four five six seven %06d"}`, i, i)))
+			case i%3 == 1:
+				docs = append(docs, []byte(fmt.Sprintf(`{"title":"header %06d","body":"termbeta filler one two three four five six seven %06d"}`, i, i)))
+			default:
+				docs = append(docs, []byte(fmt.Sprintf(`{"title":"header %06d","body":"termalpha termbeta filler one two three four five six %06d"}`, i, i)))
+			}
+		}
+		if _, err := col.InsertBatch(ids, docs); err != nil {
+			t.Fatalf("InsertBatch[%d:%d]: %v", start, end, err)
+		}
+	}
+	if _, err := col.RewriteTextIndex("idx", TextIndexRewriteOptions{}); err != nil {
+		t.Fatalf("RewriteTextIndex: %v", err)
+	}
+
+	for _, op := range []TextSearchOperator{TextSearchOperatorOR, TextSearchOperatorAND} {
+		bmOpts := TextSearchOptions{
+			IndexName:          "idx",
+			Query:              "termalpha termbeta",
+			Operator:           op,
+			TopK:               15,
+			CandidateLimit:     totalDocs * 2,
+			MaxPostingsScanned: totalDocs * 4,
+		}
+		refOpts := bmOpts
+		refOpts.textV2DisableBlockMax = true
+
+		bmResp, err := col.SearchText(bmOpts)
+		if err != nil {
+			t.Fatalf("SearchText(%v block-max): %v", op, err)
+		}
+		refResp, err := col.SearchText(refOpts)
+		if err != nil {
+			t.Fatalf("SearchText(%v reference): %v", op, err)
+		}
+		if bmResp.Stats.TextBlockMaxFallbacks != 0 {
+			t.Fatalf("op=%v expected 0 fallbacks, got %d", op, bmResp.Stats.TextBlockMaxFallbacks)
+		}
+		if bmResp.Stats.TextPostingBlocksSkipped == 0 {
+			t.Fatalf("op=%v expected block skips > 0", op)
+		}
+		if len(bmResp.Results) != len(refResp.Results) || len(bmResp.Results) != 15 {
+			t.Fatalf("op=%v len bm=%d ref=%d want 15", op, len(bmResp.Results), len(refResp.Results))
+		}
+		for i := range refResp.Results {
+			if !bytes.Equal(bmResp.Results[i].DocumentID, refResp.Results[i].DocumentID) {
+				t.Fatalf("op=%v rank=%d id=%q want %q", op, i, bmResp.Results[i].DocumentID, refResp.Results[i].DocumentID)
+			}
+			if math.Abs(bmResp.Results[i].Score-refResp.Results[i].Score) > 1e-12 {
+				t.Fatalf("op=%v rank=%d score=%.15g want %.15g", op, i, bmResp.Results[i].Score, refResp.Results[i].Score)
+			}
+		}
+	}
+
+	// Corrupt the last (skipped) posting block's CRC trailer and verify all
+	// Block-Max paths (single-term, AND, OR) still fail closed before pruning.
+	rootName := collectionTextV2PostingBlocksRootName("w11_or_parity", "idx")
+	prefix := encodeTextV2PostingBlockTermPrefix("termalpha")
+	snap := d.AcquireSnapshot()
+	if snap == nil {
+		t.Fatal("AcquireSnapshot returned nil")
+	}
+	catalog, err := col.catalogForSnapshot(snap)
+	if err != nil {
+		_ = snap.Close()
+		t.Fatalf("catalogForSnapshot: %v", err)
+	}
+	it, err := collectionIteratorAtCatalogRoot(snap, catalog, rootName, prefix, textSearchPrefixEnd(prefix), true)
+	if err != nil {
+		_ = snap.Close()
+		t.Fatalf("iterator: %v", err)
+	}
+	var lastKey, lastRaw []byte
+	for it.Valid() {
+		if !it.IsDeleted() && bytes.HasPrefix(it.UnsafeKey(), prefix) {
+			lastKey = append(lastKey[:0], it.UnsafeKey()...)
+			lastRaw = append(lastRaw[:0], it.UnsafeValue()...)
+		}
+		it.Next()
+	}
+	_ = it.Close()
+	_ = snap.Close()
+	if len(lastKey) == 0 || len(lastRaw) <= textV2PostingBlockChecksumBytes {
+		t.Fatalf("missing last posting block for termalpha: keyLen=%d rawLen=%d", len(lastKey), len(lastRaw))
+	}
+	lastRaw[len(lastRaw)-1] ^= 0x5a
+	corruptTextRootValue(t, d, "w11_or_parity", rootName, lastKey, lastRaw)
+
+	for _, tc := range []struct {
+		query string
+		op    TextSearchOperator
+	}{
+		{query: "termalpha", op: TextSearchOperatorOR},
+		{query: "termalpha termbeta", op: TextSearchOperatorOR},
+		{query: "termalpha termbeta", op: TextSearchOperatorAND},
+	} {
+		got, err := col.SearchText(TextSearchOptions{
+			IndexName:          "idx",
+			Query:              tc.query,
+			Operator:           tc.op,
+			TopK:               15,
+			CandidateLimit:     totalDocs * 2,
+			MaxPostingsScanned: totalDocs * 4,
+		})
+		if !errors.Is(err, ErrTextIndexUnavailable) || !errors.Is(err, ErrTextIndexStorageCorrupt) {
+			t.Fatalf("query=%q op=%v err=%v want unavailable/storage corrupt on corrupt skipped block", tc.query, tc.op, err)
+		}
+		if got.Stats.FailClosed != 1 || got.Stats.FailClosedReason != textSearchFailClosedStorageCorrupt {
+			t.Fatalf("query=%q op=%v stats=%+v want fail-closed storage corrupt", tc.query, tc.op, got.Stats)
+		}
+	}
 }

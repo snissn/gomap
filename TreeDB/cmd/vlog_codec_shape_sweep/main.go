@@ -15,10 +15,10 @@ import (
 	"strings"
 	"time"
 
-	"github.com/golang/snappy"
-	"github.com/pierrec/lz4/v4"
+	"github.com/snissn/compress/s2"
 	"github.com/snissn/compress/zstd"
 	"github.com/snissn/gomap/TreeDB/internal/valuelog"
+	"github.com/snissn/lz4/v4"
 )
 
 const defaultDictVariants = "64k:24k:noent,64k:32k:noent,64k:40k:noent,64k:64k:noent,64k:96k:noent,64k:128k:noent,96k:40k:noent,96k:64k:noent,96k:96k:noent,96k:128k:noent,128k:24k:noent,128k:32k:noent,128k:40k:noent,128k:40k:ent,128k:64k:noent,128k:96k:noent,128k:128k:noent,192k:40k:noent,192k:64k:noent,192k:96k:noent,192k:128k:noent,256k:40k:noent,256k:64k:noent,256k:96k:noent,256k:128k:noent,256k:192k:noent,256k:256k:noent,512k:96k:noent,512k:128k:noent,512k:192k:noent,512k:256k:noent"
@@ -608,7 +608,7 @@ func encodeForMode(mode modeDef, dictEnc *zstd.Encoder, payload []byte) ([]byte,
 	case modeRaw:
 		return payload, false, nil
 	case modeSnappy:
-		encoded := snappy.Encode(nil, payload)
+		encoded := s2.EncodeSnappy(nil, payload)
 		if len(encoded) >= len(payload) {
 			return payload, false, nil
 		}
@@ -641,7 +641,7 @@ func decodeForMode(mode modeDef, dictDec *zstd.Decoder, raw []byte, stored []byt
 	}
 	switch mode.Kind {
 	case modeSnappy:
-		out, err := snappy.Decode(nil, stored)
+		out, err := s2.Decode(nil, stored)
 		if err != nil {
 			return nil, err
 		}

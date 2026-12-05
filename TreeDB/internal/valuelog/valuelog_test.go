@@ -14,12 +14,12 @@ import (
 	"testing"
 	"time"
 
-	"github.com/golang/snappy"
-	"github.com/pierrec/lz4/v4"
+	"github.com/snissn/compress/s2"
 	"github.com/snissn/compress/zstd"
 	"github.com/snissn/gomap/TreeDB/internal/crc"
 	"github.com/snissn/gomap/TreeDB/page"
 	templ "github.com/snissn/gomap/TreeDB/template"
+	"github.com/snissn/lz4/v4"
 )
 
 func TestWriterFlushFlushesBufferedFileBackedWriter(t *testing.T) {
@@ -2623,7 +2623,7 @@ func TestValueLogBlockCodecRoundTrip(t *testing.T) {
 
 func TestValueLogBlockCodecSnappy_ReusesProvidedBuffer(t *testing.T) {
 	raw := bytes.Repeat([]byte("compressible-payload-"), 256)
-	need := snappy.MaxEncodedLen(len(raw))
+	need := s2.MaxEncodedLen(len(raw))
 	dst := make([]byte, need)
 
 	out, err := encodeBlockPayload(BlockCodecSnappy, raw, dst[:0])

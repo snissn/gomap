@@ -403,12 +403,34 @@ func (c *Collection) ScanProjectedColumnsParallel(
 					}
 				}
 
+				var keepBlock []bool
+				if len(opts.ZonePredicates) > 0 && visState == nil && !opts.IncludeDocIDs {
+					mask, keptBlocks, _, active := typedColumnAdapterComputeBlockMask(part, opts.ZonePredicates)
+					if active {
+						if keptBlocks == 0 {
+							partsPruned.Add(1)
+							granulesPruned.Add(int64(granuleCount))
+							continue
+						}
+						keepBlock = mask
+					}
+				}
+
 				// Decode typed columns before reading the physical TCS1 image for
 				// document IDs so ReadAt/Windows/remote-asset paths that reuse
 				// rc's internal scratch buffer cannot overwrite part's backing bytes.
-				if err := typedColumnAdapterDecodeProjectedBatch(part, resolvedNames, resolvedFields, scanDst, &scanColNames, &batch); err != nil {
+				decodedGranules, prunedUsed, err := typedColumnAdapterDecodeProjectedBatchWithMask(part, resolvedNames, resolvedFields, scanDst, &scanColNames, keepBlock, &batch)
+				if err != nil {
 					setErr(err)
 					return
+				}
+				if prunedUsed {
+					if decodedGranules < granuleCount {
+						granulesPruned.Add(int64(granuleCount - decodedGranules))
+					}
+					batch.Granules = decodedGranules
+					rowCount = batch.Rows
+					visCount = int64(batch.Rows)
 				}
 
 				if (visState == nil || visState.resolver == nil) && opts.IncludeDocIDs {

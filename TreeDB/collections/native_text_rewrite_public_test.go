@@ -145,12 +145,6 @@ func TestNativeTextRewritePublicLifecycle(t *testing.T) {
 						t.Fatalf("native full compaction=%v", e)
 					}
 				}
-				if _, _, e := c.CreateTextIndex(TextIndexDefinition{Name: "v1", Version: TextIndexVersionV1, Fields: []TextIndexField{{Field: "body"}}}); e != nil {
-					t.Fatal(e)
-				}
-				if _, e := c.RewriteTextIndex("v1", TextIndexRewriteOptions{}); !errors.Is(e, ErrTextIndexUnavailable) {
-					t.Fatalf("V1 rewrite=%v", e)
-				}
 				if e := func() error {
 					r, e := c.nativeJSON.Capture("docs")
 					if e != nil {

@@ -134,8 +134,10 @@ func (s cowNativePressureState) hardBytesPressure(limits memtable.COWLimits) boo
 
 func (s cowNativePressureState) nonReservationPressure(limits memtable.COWLimits) bool {
 	p := s.semantic
+	sourcesWatermark := limits.MaxSources - limits.MaxSources/8
+	generationsWatermark := limits.MaxGenerations - limits.MaxGenerations/8
 	return p.GenerationUnderPressure ||
-		s.stats.Sources >= limits.MaxSources || s.stats.Generations >= limits.MaxGenerations ||
+		s.stats.Sources >= sourcesWatermark || s.stats.Generations >= generationsWatermark ||
 		(p.ConstructionBytes != 0 &&
 			(nativeConstructionUnderPressure(p.ConstructionBytes, p.FixedConstructionBytes, p.MaxInFlightBytes) ||
 				nativeConstructionUnderPressure(p.ConstructionBytes, p.FixedConstructionBytes, p.MaxTotalBytes) ||

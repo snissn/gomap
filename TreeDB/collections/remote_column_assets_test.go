@@ -3,6 +3,7 @@ package collections
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io"
 	"io/fs"
 	"os"
@@ -13,6 +14,7 @@ import (
 
 	backenddb "github.com/snissn/gomap/TreeDB/db"
 	"github.com/snissn/gomap/TreeDB/internal/remotecolumn"
+	"github.com/snissn/gomap/TreeDB/internal/rootpublication"
 )
 
 type countingRemoteColumnReader struct {
@@ -156,6 +158,9 @@ func TestReadOnlyRemoteColumnAssetsVectorSearch(t *testing.T) {
 		remotePathSet[p] = struct{}{}
 	}
 	if err := backenddb.RebindDurableRootSnapshotLayoutWithRemotePathsV1(context.Background(), dstDir, "", remotePathSet); err != nil {
+		if !rootpublication.StableRelativeNamespaceSupported() && errors.Is(err, rootpublication.ErrNamespacePersistenceUnsupported) {
+			t.Skipf("durable-root snapshot rebind requires durable rename and removal namespaces: %v", err)
+		}
 		t.Fatalf("RebindDurableRootSnapshotLayoutWithRemotePathsV1: %v", err)
 	}
 

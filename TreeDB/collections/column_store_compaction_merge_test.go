@@ -3,6 +3,7 @@ package collections
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"reflect"
@@ -972,6 +973,32 @@ func BenchmarkColumnStoreCompactInsertOnlyMergeBatchedVsSingleWindow(b *testing.
 	}
 }
 
+func openTypedSemanticStreamEventsCollection(tb testing.TB) (*backenddb.DB, *Collection) {
+	tb.Helper()
+	dir := tb.TempDir()
+	if err := backenddb.SaveFormatConfig(dir, backenddb.FormatConfig{RequiredFeatures: []string{backenddb.RequiredFeatureCommandWALV1}}); err != nil {
+		tb.Fatalf("SaveFormatConfig: %v", err)
+	}
+	d, err := backenddb.Open(backenddb.Options{Dir: dir, DisableBackgroundPrune: true})
+	if err != nil {
+		tb.Fatalf("Open: %v", err)
+	}
+	mgr := NewCollectionManager(d)
+	cfg := typedColumnSortKeyConfig1948(typedColumnQ2ClickHouseSortKey1950())
+	cfg.RetainedPayload = ColumnRetainedPayloadNonColumn
+	cfg.RetainedPayloadEncoding = ColumnRetainedPayloadEncodingSemanticStreamV1
+	if _, err := mgr.CreateCollection(&CollectionMeta{Name: "events", Options: CollectionOptions{ColumnStore: cfg}}); err != nil {
+		_ = d.Close()
+		tb.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection("events")
+	if err != nil {
+		_ = d.Close()
+		tb.Fatalf("OpenCollection: %v", err)
+	}
+	return d, col
+}
+
 func BenchmarkInsertBatchColumnStoreSemanticStreamOverlapped(b *testing.B) {
 	const batchRows = 8192
 	ids := make([][]byte, batchRows)
@@ -999,29 +1026,9 @@ func BenchmarkInsertBatchColumnStoreSemanticStreamOverlapped(b *testing.B) {
 			b.ReportAllocs()
 			for i := 0; i < b.N; i++ {
 				b.StopTimer()
-				dir := b.TempDir()
-				if err := backenddb.SaveFormatConfig(dir, backenddb.FormatConfig{RequiredFeatures: []string{backenddb.RequiredFeatureCommandWALV1}}); err != nil {
-					b.Fatalf("SaveFormatConfig: %v", err)
-				}
-				d, err := backenddb.Open(backenddb.Options{Dir: dir, DisableBackgroundPrune: true})
-				if err != nil {
-					b.Fatalf("Open: %v", err)
-				}
-				mgr := NewCollectionManager(d)
-				cfg := typedColumnSortKeyConfig1948(typedColumnQ2ClickHouseSortKey1950())
-				cfg.RetainedPayload = ColumnRetainedPayloadNonColumn
-				cfg.RetainedPayloadEncoding = ColumnRetainedPayloadEncodingSemanticStreamV1
-				if _, err := mgr.CreateCollection(&CollectionMeta{Name: "events", Options: CollectionOptions{ColumnStore: cfg}}); err != nil {
-					_ = d.Close()
-					b.Fatalf("CreateCollection: %v", err)
-				}
-				col, err := mgr.OpenCollection("events")
-				if err != nil {
-					_ = d.Close()
-					b.Fatalf("OpenCollection: %v", err)
-				}
+				d, col := openTypedSemanticStreamEventsCollection(b)
 				b.StartTimer()
-				_, err = col.InsertBatch(ids, docs)
+				_, err := col.InsertBatch(ids, docs)
 				b.StopTimer()
 				_ = d.Close()
 				if err != nil {
@@ -1030,5 +1037,65 @@ func BenchmarkInsertBatchColumnStoreSemanticStreamOverlapped(b *testing.B) {
 			}
 			b.ReportMetric(float64(batchRows*b.N)/b.Elapsed().Seconds(), "docs/s")
 		})
+	}
+}
+
+func TestInsertBatchTypedStorageSemanticStreamSinglePassDeclaredRows(t *testing.T) {
+	prev := runtime.GOMAXPROCS(2)
+	defer runtime.GOMAXPROCS(prev)
+
+	d, col := openTypedSemanticStreamEventsCollection(t)
+	defer func() { _ = d.Close() }()
+
+	const batchRows = 256
+	ids := make([][]byte, batchRows)
+	docs := make([][]byte, batchRows)
+	for i := 0; i < batchRows; i++ {
+		ev := columnPhysicalJSONBenchParityEventP0{
+			ID:         fmt.Sprintf("sp-evt-%06d", i+1),
+			Kind:       "commit",
+			Operation:  "create",
+			Collection: fmt.Sprintf("app.bsky.feed.col%d", i%4),
+			Did:        fmt.Sprintf("did:plc:spuser%04d", i%32),
+			TimeUS:     int64(1732200000000000 + i*1000),
+		}
+		ids[i] = []byte(ev.ID)
+		docs[i] = typedColumnEventDocument1953(ev)
+	}
+
+	if _, err := col.InsertBatch(ids, docs); err != nil {
+		t.Fatalf("InsertBatch: %v", err)
+	}
+	stats := col.LastInsertStats()
+	if stats.RetainedPayloadDeclaredRows != batchRows {
+		t.Fatalf("RetainedPayloadDeclaredRows=%d want %d", stats.RetainedPayloadDeclaredRows, batchRows)
+	}
+	if stats.ColumnPublishRows != batchRows {
+		t.Fatalf("ColumnPublishRows=%d want %d", stats.ColumnPublishRows, batchRows)
+	}
+
+	for i := 0; i < batchRows; i++ {
+		got, err := col.Get(ids[i])
+		if err != nil {
+			t.Fatalf("Get(%q): %v", ids[i], err)
+		}
+		var wantObj, gotObj any
+		if err := json.Unmarshal(docs[i], &wantObj); err != nil {
+			t.Fatalf("Unmarshal want[%d]: %v", i, err)
+		}
+		if err := json.Unmarshal(got, &gotObj); err != nil {
+			t.Fatalf("Unmarshal got[%d]: %v", i, err)
+		}
+		if !reflect.DeepEqual(wantObj, gotObj) {
+			t.Fatalf("row %d round-trip mismatch:\n got=%s\nwant=%s", i, got, docs[i])
+		}
+	}
+
+	// Verify invalid JSON in a subsequent batch fails cleanly without mutating collection state.
+	if _, err := col.InsertBatch([][]byte{[]byte("sp-evt-bad")}, [][]byte{[]byte("{invalid")}); err == nil {
+		t.Fatalf("expected invalid JSON InsertBatch to fail")
+	}
+	if got, err := col.Get([]byte("sp-evt-bad")); err != nil || got != nil {
+		t.Fatalf("Get(sp-evt-bad) got=%q err=%v want nil, nil", got, err)
 	}
 }

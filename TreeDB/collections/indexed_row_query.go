@@ -308,7 +308,7 @@ func (c *Collection) QueryRowsWithIndexes(ctx context.Context, req IndexedRowQue
 		return IndexedRowQueryResult{}, errors.New("collections: QueryRowsWithIndexes limit cannot be negative")
 	}
 	if len(req.OrderBy) > 0 || req.Offset > 0 {
-		if req.ResidualFilter == nil {
+		if req.ResidualFilter == nil && rlsCheck == nil {
 			return c.queryRowsWithIndexesLateMaterialized(ctx, req)
 		}
 		return c.queryRowsWithIndexesResidualOrdered(ctx, req, rlsCheck)

@@ -25,11 +25,10 @@ matrix are defined in `TreeDB/docs/spec/collection-text-v2-contract.md`.
   UTF-8 byte length exceeds the limit are skipped in O(1) memory while still
   incrementing token position (matching stopword gap semantics) so oversized
   literals cannot exceed internal 4 KiB B-tree key capacity.
-- `CreateTextIndex` backfills persistent v2 doc ordinal/docmap/term-stat/norm/status roots by default, or v1 postings/text-state/text-stats roots when callers explicitly set `TextIndexVersionV1`; roots plus metadata are published atomically.
-- `CreateCollection` with text indexes now bootstraps empty default-v2 root descriptors, format records, and status records in the same catalog publish. Explicit v1 collection text indexes remain metadata-compatible and create/maintain v1 roots on writes.
-- `DropTextIndex` removes metadata and clears all v1 and v2 text root
-  descriptors for that index, including v1 postings/text-state/text-stats roots
-  and v2 doc ordinal/docmap/term-stat/norm/status roots.
+- `CreateTextIndex` backfills persistent v2 doc ordinal/docmap/term-stat/norm/status roots; roots plus metadata are published atomically.
+- `CreateCollection` with text indexes bootstraps empty v2 root descriptors, format records, and status records in the same catalog publish. Legacy v1 text indexes have been retired and fail closed on creation and persisted catalog decode.
+- `DropTextIndex` removes metadata and clears all v2 text root descriptors for
+  that index (doc ordinal/docmap/term-stat/posting-blocks/norm-blocks/positions/generations roots).
   Cleared descriptors persist as encoded zero roots. Cold native catalog import
   treats well-formed zero-root descriptors as inactive, including the other
   version's descriptors after recreation. Every nonzero root still requires
@@ -180,7 +179,7 @@ Validation rules:
   metadata even when `StopWords` is empty. Any stopword whose normalized token
   exceeds the effective `MaxTokenBytes` fails validation rather than being
   silently dropped.
-- Version `""` normalizes to `"v2"` for new declarations. `"v2"` is the default B-tree-native root format and is readable/writable for BM25F serving, scalar-pruned hybrid candidates, lazy match details, rewrite/merge, and normal TreeDB physical maintenance. `"v1"` remains an explicit compatibility/opt-out path for callers that need the legacy per-`(term, documentID)` roots or existing v1 on-disk indexes.
+- Version `""` normalizes to `"v2"`. `"v2"` is the sole supported B-tree-native root format and is readable/writable for BM25F serving, scalar-pruned hybrid candidates, lazy match details, rewrite/merge, and normal TreeDB physical maintenance. Legacy `"v1"` is retired (pre-alpha) and rejected fail-closed on both new declarations and persisted catalog decode; existing pre-alpha v1 directories must be rebuilt.
 - Rollout `""` normalizes to `"primary"`; `"shadow"`, `"dual_write"`, and
   `"disabled"` are reserved and currently fail closed until the matching v2
   rollout implementation lands.

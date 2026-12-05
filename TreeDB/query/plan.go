@@ -95,10 +95,13 @@ type TextSearchSpec struct {
 
 // VectorSearchSpec describes a vector ANN search stage.
 type VectorSearchSpec struct {
-	IndexName string
-	Query     []float32
-	TopK      int
-	EfSearch  int
+	IndexName                 string
+	Query                     []float32
+	TopK                      int
+	EfSearch                  int
+	QueryMode                 collections.VectorIndexQueryMode
+	QuantizedIndexName        string
+	QuantizedRerankCandidates int
 }
 
 // HybridSearchSpec describes a fused text + vector RRF search stage.

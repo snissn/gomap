@@ -4,9 +4,9 @@ import (
 	"fmt"
 	"sync"
 
-	"github.com/golang/snappy"
-	"github.com/pierrec/lz4/v4"
+	"github.com/snissn/compress/s2"
 	"github.com/snissn/compress/zstd"
+	"github.com/snissn/lz4/v4"
 )
 
 // BlockCodec identifies non-dictionary value-log frame compression codecs.
@@ -89,7 +89,7 @@ func encodeBlockPayloadWithScratch(codec BlockCodec, raw []byte, dst []byte, scr
 	}
 	switch normalizeBlockCodec(codec) {
 	case BlockCodecSnappy:
-		need := snappy.MaxEncodedLen(len(raw))
+		need := s2.MaxEncodedLen(len(raw))
 		if len(dst) < need {
 			if cap(dst) < need {
 				dst = make([]byte, need)
@@ -99,7 +99,7 @@ func encodeBlockPayloadWithScratch(codec BlockCodec, raw []byte, dst []byte, scr
 		} else {
 			dst = dst[:need]
 		}
-		return snappy.Encode(dst, raw), nil
+		return s2.EncodeSnappy(dst, raw), nil
 	case BlockCodecLZ4:
 		bound := lz4.CompressBlockBound(len(raw))
 		if cap(dst) < bound {
@@ -144,7 +144,7 @@ func decodeBlockPayload(codecID uint8, payload []byte, rawLen uint32, dst []byte
 	switch BlockCodec(codecID) {
 	case BlockCodecSnappy:
 		need := int(rawLen)
-		decodedLen, err := snappy.DecodedLen(payload)
+		decodedLen, err := s2.DecodedLen(payload)
 		if err != nil {
 			return nil, err
 		}
@@ -156,7 +156,7 @@ func decodeBlockPayload(codecID uint8, payload []byte, rawLen uint32, dst []byte
 		} else {
 			dst = dst[:need]
 		}
-		out, err := snappy.Decode(dst, payload)
+		out, err := s2.Decode(dst, payload)
 		if err != nil {
 			return nil, err
 		}

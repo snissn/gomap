@@ -198,7 +198,7 @@ func TestNativeTextBorrowedFieldSelection(t *testing.T) {
 // Exercise the actual native bootstrap/mutation adapter and its maintained
 // reducer error cleanup under a real owner lease, rather than only the factory.
 func TestNativeTextBuilderTemporaryOwnership(t *testing.T) {
-	for _, version := range []TextIndexVersion{TextIndexVersionV1, TextIndexVersionV2} {
+	for _, version := range []TextIndexVersion{TextIndexVersionV2} {
 		t.Run(string(version), func(t *testing.T) { testNativeTextBuilderTemporaryOwnership(t, version) })
 	}
 }
@@ -229,9 +229,6 @@ func testNativeTextBuilderTemporaryOwnership(t *testing.T, version TextIndexVers
 	beforeE, beforeV := memtable.AppendOnlyEntryPoolStatsSnapshot(), memtable.AppendOnlyValueArenaPoolStatsSnapshot()
 	image, err := nativeTextInitialDomains(read.meta, admit)
 	wantRoots, wantCreated := 7, 7
-	if version == TextIndexVersionV1 {
-		wantRoots, wantCreated = 3, 2
-	}
 	if err != nil || len(image) != wantRoots {
 		t.Fatalf("native bootstrap domains=%d err=%v", len(image), err)
 	}
@@ -489,7 +486,7 @@ func TestNativeTextSimpleRootTokenBound(t *testing.T) {
 }
 
 func TestNativeTextRootTermCensusAdmission(t *testing.T) {
-	for _, version := range []TextIndexVersion{TextIndexVersionV1, TextIndexVersionV2} {
+	for _, version := range []TextIndexVersion{TextIndexVersionV2} {
 		for _, text := range []string{"", "refund policy " + strings.Repeat("payload ", 32), "A a É é 東京 १२३ _", "a b c d e f g h i j k l m n o p q r s t u v w x y z", strings.Repeat("LongWord", 4096)} {
 			def := TextIndexDefinition{Version: version, Analyzer: TextAnalyzerSimple, AnalyzerOptions: &TextAnalyzerOptions{StopWords: []string{"policy"}}, StorePositions: true, StoreOffsets: true}
 			value := jsonParserIndexValue{raw: []byte(text), valueType: jsonparser.String}
@@ -698,7 +695,7 @@ func TestNativeTextSimpleFieldAllocationBound(t *testing.T) {
 			})
 		}
 	}
-	def := TextIndexDefinition{Version: TextIndexVersionV1, Fields: []TextIndexField{{Field: "content"}}, StorePositions: true, StoreOffsets: true}
+	def := TextIndexDefinition{Version: TextIndexVersionV2, Fields: []TextIndexField{{Field: "content"}}, StorePositions: true, StoreOffsets: true}
 	short, err := nativeTextSimpleFieldCharge(def, 4096, 2, 1, 7, 7)
 	if err != nil {
 		t.Fatal(err)
@@ -709,7 +706,7 @@ func TestNativeTextSimpleFieldAllocationBound(t *testing.T) {
 	}
 	for _, test := range []struct{ source, tokens, terms, id, field uint64 }{
 		{1, 2, 1, 1, 1}, {2, 1, 2, 1, 1},
-		{^uint64(0), 1, 1, 1, 1}, {1, 1, 1, ^uint64(0), 1},
+		{^uint64(0), 1, 1, 1, 1},
 	} {
 		if _, err := nativeTextSimpleFieldCharge(def, test.source, test.tokens, test.terms, test.id, test.field); !errors.Is(err, memtable.ErrCOWCapacity) {
 			t.Fatalf("unchecked count/overflow %+v: %v", test, err)
