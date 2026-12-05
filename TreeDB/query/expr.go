@@ -3496,7 +3496,7 @@ func evalUnsignedOrMixedIntBinary(op BinaryOp, lv, rv Value, semantics NullSeman
 	case OpDiv:
 		if magB == 0 {
 			if semantics == NullSemanticsMongo {
-				return Value{}, errors.New("can't  by zero")
+				return Value{}, errors.New("can't $divide by zero")
 			}
 			return NullValue(), nil
 		}
@@ -3505,7 +3505,7 @@ func evalUnsignedOrMixedIntBinary(op BinaryOp, lv, rv Value, semantics NullSeman
 	case OpMod:
 		if magB == 0 {
 			if semantics == NullSemanticsMongo {
-				return Value{}, errors.New("can't  by zero")
+				return Value{}, errors.New("can't $mod by zero")
 			}
 			return NullValue(), nil
 		}

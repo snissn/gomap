@@ -763,8 +763,11 @@ func compareBSONValueWithFieldValueMode(cur bsoncore.Value, target FieldValue, t
 				targetBytes = tb
 			}
 		}
-		if cmp := bytes.Compare(cbin, targetBytes); cmp != 0 {
-			return cmp, nil
+		if len(cbin) != len(targetBytes) {
+			if len(cbin) < len(targetBytes) {
+				return -1, nil
+			}
+			return 1, nil
 		}
 		if subtype != targetSubtype {
 			if subtype < targetSubtype {
@@ -772,7 +775,7 @@ func compareBSONValueWithFieldValueMode(cur bsoncore.Value, target FieldValue, t
 			}
 			return 1, nil
 		}
-		return 0, nil
+		return bytes.Compare(cbin, targetBytes), nil
 	case 5:
 		coid, _ := cur.ObjectIDOK()
 		return bytes.Compare(coid[:], target.ObjectID[:]), nil

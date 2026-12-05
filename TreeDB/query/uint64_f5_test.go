@@ -516,6 +516,14 @@ func TestEvalBinaryUint64ExactArithmetic(t *testing.T) {
 		}
 		if _, err := zCE.Eval(nil, query.RowMeta{}, nil, query.NullSemanticsMongo); err == nil {
 			t.Fatalf("Mongo %v by 0: expected error, got nil", op)
+		} else {
+			wantMsg := "can't $divide by zero"
+			if op == query.OpMod {
+				wantMsg = "can't $mod by zero"
+			}
+			if err.Error() != wantMsg {
+				t.Fatalf("Mongo %v by 0: got error %q, want %q", op, err.Error(), wantMsg)
+			}
 		}
 	}
 }
