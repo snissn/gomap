@@ -134,6 +134,22 @@ func (c *Collection) CountDocuments(ctx context.Context, filter DocumentFilter, 
 	if err := ctx.Err(); err != nil {
 		return CountResult{}, err
 	}
+	var (
+		rlsPrincipal Principal
+		rlsPolicy    RLSPolicy
+		rlsEnforce   bool
+	)
+	if c.RLSEnabled() {
+		var (
+			bypass bool
+			rlsErr error
+		)
+		rlsPrincipal, rlsPolicy, bypass, rlsErr = c.ResolveRLSPrincipal(ctx)
+		if rlsErr != nil {
+			return CountResult{}, rlsErr
+		}
+		rlsEnforce = !bypass
+	}
 	compiledFilter, err := compileDocumentFilter(filter)
 	if err != nil {
 		return CountResult{}, err
@@ -144,8 +160,9 @@ func (c *Collection) CountDocuments(ctx context.Context, filter DocumentFilter, 
 	}
 
 	// Empty filter: O(1) live document count when unbounded; otherwise key-only
-	// primary ID scan (0 value-log reads).
-	if filter.IsEmpty() {
+	// primary ID scan (0 value-log reads). Bypassed when RLS is enforced so
+	// cross-tenant documents are never counted.
+	if filter.IsEmpty() && !rlsEnforce {
 		if opts.Limit <= 0 && maxScan <= 0 {
 			count, err := c.estimatedDocumentCount(ctx)
 			if err != nil {
@@ -177,22 +194,25 @@ func (c *Collection) CountDocuments(ctx context.Context, filter DocumentFilter, 
 		return CountResult{Count: count, Covering: true}, nil
 	}
 
-	// Covering index fast path.
+	// Covering index fast path (disabled when RLS is enforced because covering
+	// index entries do not evaluate document-level RLS policies).
 	meta := c.currentMeta()
-	if req, empty, ok := planCoveringCountQuery(meta, filter, opts.Limit, maxScan); ok {
-		if empty {
-			return CountResult{Count: 0, Covering: true}, nil
+	if !rlsEnforce {
+		if req, empty, ok := planCoveringCountQuery(meta, filter, opts.Limit, maxScan); ok {
+			if empty {
+				return CountResult{Count: 0, Covering: true}, nil
+			}
+			covRes, err := c.RunCoveringIndexQuery(ctx, req)
+			if err != nil {
+				return CountResult{}, err
+			}
+			return CountResult{
+				Count:               covRes.Count,
+				Covering:            true,
+				PrimaryDocsRead:     covRes.Diagnostics.PrimaryDocsRead,
+				IndexEntriesScanned: covRes.Diagnostics.IndexEntriesScanned,
+			}, nil
 		}
-		covRes, err := c.RunCoveringIndexQuery(ctx, req)
-		if err != nil {
-			return CountResult{}, err
-		}
-		return CountResult{
-			Count:               covRes.Count,
-			Covering:            true,
-			PrimaryDocsRead:     covRes.Diagnostics.PrimaryDocsRead,
-			IndexEntriesScanned: covRes.Diagnostics.IndexEntriesScanned,
-		}, nil
 	}
 
 	// Fallback: index-narrowed or primary scan with predicate evaluation.
@@ -215,7 +235,7 @@ func (c *Collection) CountDocuments(ctx context.Context, filter DocumentFilter, 
 			scanCap = math.MaxInt
 		}
 		if branches, allEmpty, ok := planFilterIndexUnion(meta, filter, scanCap); ok {
-			return c.countDocumentsByIndexUnion(ctx, meta, format, compiledFilter, mat, &jsonScratch, branches, allEmpty, opts.Limit, maxScan)
+			return c.countDocumentsByIndexUnion(ctx, meta, format, compiledFilter, mat, &jsonScratch, branches, allEmpty, opts.Limit, maxScan, rlsEnforce, rlsPrincipal, rlsPolicy)
 		}
 	}
 
@@ -242,6 +262,15 @@ func (c *Collection) CountDocuments(ctx context.Context, filter DocumentFilter, 
 			}
 			docScratch = doc
 			res.PrimaryDocsRead++
+			if rlsEnforce {
+				allowed, err := c.checkRLSReadWithMaterializer(ctx, rlsPrincipal, rlsPolicy, format, doc, mat, &jsonScratch)
+				if err != nil {
+					return CountResult{}, err
+				}
+				if !allowed {
+					continue
+				}
+			}
 			ok, err := matchCompiledStoredDocumentFilter(format, doc, compiledFilter, mat, &jsonScratch)
 			if err != nil {
 				return CountResult{}, err
@@ -270,6 +299,15 @@ func (c *Collection) CountDocuments(ctx context.Context, filter DocumentFilter, 
 		res.PrimaryDocsRead++
 		if maxScan > 0 && res.PrimaryDocsRead > int64(maxScan) {
 			return false, fmt.Errorf("collections: count exceeded max scan limit %d", maxScan)
+		}
+		if rlsEnforce {
+			allowed, err := c.checkRLSReadWithMaterializer(ctx, rlsPrincipal, rlsPolicy, format, rec.Document, mat, &jsonScratch)
+			if err != nil {
+				return false, err
+			}
+			if !allowed {
+				return true, nil
+			}
 		}
 		ok, err := matchCompiledStoredDocumentFilter(format, rec.Document, compiledFilter, mat, &jsonScratch)
 		if err != nil {
@@ -395,6 +433,22 @@ func (c *Collection) Distinct(ctx context.Context, field string, filter Document
 	if err := validateMutationPath(field); err != nil {
 		return DistinctResult{}, fmt.Errorf("collections: invalid distinct field %q: %w", field, err)
 	}
+	var (
+		rlsPrincipal Principal
+		rlsPolicy    RLSPolicy
+		rlsEnforce   bool
+	)
+	if c.RLSEnabled() {
+		var (
+			bypass bool
+			rlsErr error
+		)
+		rlsPrincipal, rlsPolicy, bypass, rlsErr = c.ResolveRLSPrincipal(ctx)
+		if rlsErr != nil {
+			return DistinctResult{}, rlsErr
+		}
+		rlsEnforce = !bypass
+	}
 	compiledFilter, err := compileDocumentFilter(filter)
 	if err != nil {
 		return DistinctResult{}, err
@@ -406,48 +460,50 @@ func (c *Collection) Distinct(ctx context.Context, field string, filter Document
 
 	meta := c.currentMeta()
 	format := normalizedDocumentFormat(meta.Options.DocumentFormat)
-	if req, empty, ok := planCoveringDistinctQuery(meta, field, filter, opts.Limit, maxScan); ok {
-		if empty {
-			return DistinctResult{Covering: true}, nil
-		}
-		req.DistinctExcludeMissing = true
-		covRes, err := c.RunCoveringIndexQuery(ctx, req)
-		if err != nil {
-			return DistinctResult{}, err
-		}
-		vals := make([]FieldValue, 0, len(covRes.DistinctValues))
-		coveringOK := true
-		dupCollapsed := false
-		for _, cv := range covRes.DistinctValues {
-			if cv.Kind == ProjectedScalarMissing {
-				continue
+	if !rlsEnforce {
+		if req, empty, ok := planCoveringDistinctQuery(meta, field, filter, opts.Limit, maxScan); ok {
+			if empty {
+				return DistinctResult{Covering: true}, nil
 			}
-			fv, ok := coveringIndexValueToFieldValueForFormat(format, cv)
-			if !ok {
+			req.DistinctExcludeMissing = true
+			covRes, err := c.RunCoveringIndexQuery(ctx, req)
+			if err != nil {
+				return DistinctResult{}, err
+			}
+			vals := make([]FieldValue, 0, len(covRes.DistinctValues))
+			coveringOK := true
+			dupCollapsed := false
+			for _, cv := range covRes.DistinctValues {
+				if cv.Kind == ProjectedScalarMissing {
+					continue
+				}
+				fv, ok := coveringIndexValueToFieldValueForFormat(format, cv)
+				if !ok {
+					coveringOK = false
+					break
+				}
+				if len(vals) > 0 && fieldValuesEqual(vals[len(vals)-1], fv) {
+					dupCollapsed = true
+					continue
+				}
+				vals = append(vals, fv)
+				if opts.Limit > 0 && len(vals) >= opts.Limit {
+					break
+				}
+			}
+			if coveringOK && opts.Limit > 0 && dupCollapsed && len(vals) < opts.Limit {
+				// Rounded unsigned keys collapsed distinct index entries and may have
+				// consumed req.Limit prematurely; fall back to guarantee full Limit.
 				coveringOK = false
-				break
 			}
-			if len(vals) > 0 && fieldValuesEqual(vals[len(vals)-1], fv) {
-				dupCollapsed = true
-				continue
+			if coveringOK {
+				return DistinctResult{
+					Values:              vals,
+					Covering:            true,
+					PrimaryDocsRead:     covRes.Diagnostics.PrimaryDocsRead,
+					IndexEntriesScanned: covRes.Diagnostics.IndexEntriesScanned,
+				}, nil
 			}
-			vals = append(vals, fv)
-			if opts.Limit > 0 && len(vals) >= opts.Limit {
-				break
-			}
-		}
-		if coveringOK && opts.Limit > 0 && dupCollapsed && len(vals) < opts.Limit {
-			// Rounded unsigned keys collapsed distinct index entries and may have
-			// consumed req.Limit prematurely; fall back to guarantee full Limit.
-			coveringOK = false
-		}
-		if coveringOK {
-			return DistinctResult{
-				Values:              vals,
-				Covering:            true,
-				PrimaryDocsRead:     covRes.Diagnostics.PrimaryDocsRead,
-				IndexEntriesScanned: covRes.Diagnostics.IndexEntriesScanned,
-			}, nil
 		}
 	}
 
@@ -495,6 +551,15 @@ func (c *Collection) Distinct(ctx context.Context, field string, filter Document
 			}
 			docScratch = doc
 			res.PrimaryDocsRead++
+			if rlsEnforce {
+				allowed, err := c.checkRLSReadWithMaterializer(ctx, rlsPrincipal, rlsPolicy, format, doc, mat, &jsonScratch)
+				if err != nil {
+					return DistinctResult{}, err
+				}
+				if !allowed {
+					continue
+				}
+			}
 			ok, err := matchCompiledStoredDocumentFilter(format, doc, compiledFilter, mat, &jsonScratch)
 			if err != nil {
 				return DistinctResult{}, err
@@ -525,6 +590,15 @@ func (c *Collection) Distinct(ctx context.Context, field string, filter Document
 		res.PrimaryDocsRead++
 		if maxScan > 0 && res.PrimaryDocsRead > int64(maxScan) {
 			return false, fmt.Errorf("collections: distinct exceeded max scan limit %d", maxScan)
+		}
+		if rlsEnforce {
+			allowed, err := c.checkRLSReadWithMaterializer(ctx, rlsPrincipal, rlsPolicy, format, rec.Document, mat, &jsonScratch)
+			if err != nil {
+				return false, err
+			}
+			if !allowed {
+				return true, nil
+			}
 		}
 		ok, err := matchCompiledStoredDocumentFilter(format, rec.Document, compiledFilter, mat, &jsonScratch)
 		if err != nil {

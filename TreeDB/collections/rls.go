@@ -263,12 +263,39 @@ func (c *Collection) rlsDocFormat() DocumentFormat {
 
 // CheckRLSRead evaluates the RLS read policy against doc for principal p.
 func (c *Collection) CheckRLSRead(ctx context.Context, p Principal, policy RLSPolicy, doc []byte) (bool, error) {
-	return checkRLSDocRead(ctx, p, policy, c.rlsDocFormat(), doc)
+	return c.checkRLSReadWithMaterializer(ctx, p, policy, c.rlsDocFormat(), doc, nil, nil)
+}
+
+func (c *Collection) checkRLSReadWithMaterializer(
+	ctx context.Context,
+	p Principal,
+	policy RLSPolicy,
+	format DocumentFormat,
+	doc []byte,
+	mat *StoredDocumentJSONMaterializer,
+	jsonScratch *[]byte,
+) (bool, error) {
+	if !policy.Enabled || p.AllowBypass {
+		return true, nil
+	}
+	evalDoc, evalFormat, err := c.materializeRLSDoc(doc, format, mat, jsonScratch)
+	if err != nil {
+		return false, err
+	}
+	return checkRLSDocRead(ctx, p, policy, evalFormat, evalDoc)
 }
 
 func checkRLSDocRead(ctx context.Context, p Principal, policy RLSPolicy, format DocumentFormat, doc []byte) (bool, error) {
 	if !policy.Enabled || p.AllowBypass {
 		return true, nil
+	}
+	if hasTemplateV1Magic(doc, templateV1InputMagic) {
+		jsonDoc, err := materializeTemplateV1InputEnvelopeJSON(doc)
+		if err != nil {
+			return false, err
+		}
+		doc = jsonDoc
+		format = DocumentFormatJSON
 	}
 	if policy.ReadPredicate != nil {
 		return policy.ReadPredicate(ctx, p, doc)
@@ -279,17 +306,113 @@ func checkRLSDocRead(ctx context.Context, p Principal, policy RLSPolicy, format 
 
 // CheckRLSWrite evaluates the RLS write policy against doc for principal p.
 func (c *Collection) CheckRLSWrite(ctx context.Context, p Principal, policy RLSPolicy, doc []byte) error {
+	return c.checkRLSWriteWithMaterializer(ctx, p, policy, c.rlsDocFormat(), doc, nil, nil)
+}
+
+func (c *Collection) checkRLSWriteWithMaterializer(
+	ctx context.Context,
+	p Principal,
+	policy RLSPolicy,
+	format DocumentFormat,
+	doc []byte,
+	mat *StoredDocumentJSONMaterializer,
+	jsonScratch *[]byte,
+) error {
 	if !policy.Enabled || p.AllowBypass {
 		return nil
 	}
-	if policy.WriteCheck != nil {
-		return policy.WriteCheck(ctx, p, doc)
+	evalDoc, evalFormat, err := c.materializeRLSDoc(doc, format, mat, jsonScratch)
+	if err != nil {
+		return err
 	}
-	tenantVal, ok := extractRLSTenantValue(doc, c.rlsDocFormat(), policy.EffectiveTenantField())
+	if policy.WriteCheck != nil {
+		return policy.WriteCheck(ctx, p, evalDoc)
+	}
+	tenantVal, ok := extractRLSTenantValue(evalDoc, evalFormat, policy.EffectiveTenantField())
 	if !ok || tenantVal != p.TenantID {
 		return ErrRLSDenied
 	}
 	return nil
+}
+
+func (c *Collection) materializeRLSDoc(
+	doc []byte,
+	format DocumentFormat,
+	mat *StoredDocumentJSONMaterializer,
+	jsonScratch *[]byte,
+) ([]byte, DocumentFormat, error) {
+	if len(doc) == 0 {
+		return doc, format, nil
+	}
+	if hasTemplateV1Magic(doc, templateV1InputMagic) {
+		jsonDoc, err := materializeTemplateV1InputEnvelopeJSON(doc)
+		if err != nil {
+			return nil, "", err
+		}
+		return jsonDoc, DocumentFormatJSON, nil
+	}
+	if format == DocumentFormatTemplateV1 || hasTemplateV1Magic(doc, templateV1StoredMagic) {
+		if !hasTemplateV1Magic(doc, templateV1StoredMagic) {
+			return doc, DocumentFormatJSON, nil
+		}
+		if mat != nil {
+			var dst []byte
+			if jsonScratch != nil {
+				dst = (*jsonScratch)[:0]
+			}
+			raw, err := mat.MaterializeJSONInto(dst, doc)
+			if err != nil {
+				return nil, "", err
+			}
+			if jsonScratch != nil {
+				*jsonScratch = raw
+			}
+			return raw, DocumentFormatJSON, nil
+		}
+		if c == nil {
+			return nil, "", errCollectionNil
+		}
+		oneShot, err := c.NewStoredDocumentJSONMaterializer()
+		if err != nil {
+			return nil, "", err
+		}
+		defer func() { _ = oneShot.Close() }()
+		raw, err := oneShot.MaterializeJSONInto(nil, doc)
+		if err != nil {
+			return nil, "", err
+		}
+		return raw, DocumentFormatJSON, nil
+	}
+	return doc, format, nil
+}
+
+func materializeTemplateV1InputEnvelopeJSON(doc []byte) ([]byte, error) {
+	parsed, err := parseTemplateV1InsertEnvelope(doc)
+	if err != nil {
+		return nil, err
+	}
+	mem := &templateV1MemoryResolver{
+		templatesByID:   make(map[uint64]*templateV1Template, len(parsed.records)),
+		templatesByHash: make(map[[32]byte]*templateV1Template, len(parsed.records)),
+	}
+	for i, rec := range parsed.records {
+		if rec.tpl == nil {
+			return nil, errors.New("collections: malformed template-v1 template record")
+		}
+		tpl := &templateV1Template{
+			id:     uint64(i + 1),
+			hash:   rec.hash,
+			fields: rec.tpl.fields,
+		}
+		if err := mem.addTemplate(tpl); err != nil {
+			return nil, err
+		}
+	}
+	stored, err := convertTemplateV1InsertDocumentToStored(doc[parsed.hashDocumentOffset:], mem)
+	if err != nil {
+		return nil, err
+	}
+	return appendTemplateV1StoredDocumentJSON(nil, stored, mem)
 }
 
 func looksLikeBSONDoc(doc []byte) bool {
@@ -418,7 +541,7 @@ func (c *Collection) GetIntoWithFormatContext(ctx context.Context, documentID []
 		return val, fmtID, found, err
 	}
 	if !bypass {
-		allowed, checkErr := checkRLSDocRead(ctx, p, policy, normalizedDocumentFormat(fmtID), val)
+		allowed, checkErr := c.checkRLSReadWithMaterializer(ctx, p, policy, normalizedDocumentFormat(fmtID), val, nil, nil)
 		if checkErr != nil {
 			return dst[:0], "", false, checkErr
 		}
@@ -531,8 +654,18 @@ func (c *Collection) ReplaceContext(ctx context.Context, documentID, document []
 	if err := c.CheckRLSWrite(ctx, p, policy, document); err != nil {
 		return false, err
 	}
+	format := c.rlsDocFormat()
+	var mat *StoredDocumentJSONMaterializer
+	if format == DocumentFormatTemplateV1 {
+		mat, err = c.NewStoredDocumentJSONMaterializer()
+		if err != nil {
+			return false, err
+		}
+		defer func() { _ = mat.Close() }()
+	}
+	var jsonScratch []byte
 	matched, _, err := c.updateWithChangeOpUnchecked(documentID, func(current []byte) ([]byte, bool, error) {
-		allowed, err := c.CheckRLSRead(ctx, p, policy, current)
+		allowed, err := c.checkRLSReadWithMaterializer(ctx, p, policy, format, current, mat, &jsonScratch)
 		if err != nil {
 			return nil, false, err
 		}
@@ -564,8 +697,18 @@ func (c *Collection) UpdateContext(ctx context.Context, documentID []byte, updat
 	if update == nil {
 		return false, false, errors.New("collections: update callback is nil")
 	}
+	format := c.rlsDocFormat()
+	var mat *StoredDocumentJSONMaterializer
+	if format == DocumentFormatTemplateV1 {
+		mat, err = c.NewStoredDocumentJSONMaterializer()
+		if err != nil {
+			return false, false, err
+		}
+		defer func() { _ = mat.Close() }()
+	}
+	var jsonScratch []byte
 	return c.updateWithChangeOpUnchecked(documentID, func(current []byte) ([]byte, bool, error) {
-		allowed, err := c.CheckRLSRead(ctx, p, policy, current)
+		allowed, err := c.checkRLSReadWithMaterializer(ctx, p, policy, format, current, mat, &jsonScratch)
 		if err != nil {
 			return nil, false, err
 		}
@@ -576,7 +719,7 @@ func (c *Collection) UpdateContext(ctx context.Context, documentID []byte, updat
 		if err != nil || !changed {
 			return replacement, changed, err
 		}
-		if err := c.CheckRLSWrite(ctx, p, policy, replacement); err != nil {
+		if err := c.checkRLSWriteWithMaterializer(ctx, p, policy, format, replacement, mat, &jsonScratch); err != nil {
 			return nil, false, err
 		}
 		return replacement, true, nil
@@ -606,8 +749,18 @@ func (c *Collection) DeleteDocumentContext(ctx context.Context, documentID []byt
 	if bypass {
 		return c.deleteDocumentIfUnchecked(documentID, nil)
 	}
+	format := c.rlsDocFormat()
+	var mat *StoredDocumentJSONMaterializer
+	if format == DocumentFormatTemplateV1 {
+		mat, err = c.NewStoredDocumentJSONMaterializer()
+		if err != nil {
+			return false, err
+		}
+		defer func() { _ = mat.Close() }()
+	}
+	var jsonScratch []byte
 	return c.deleteDocumentIfUnchecked(documentID, func(current []byte) (bool, error) {
-		allowed, err := c.CheckRLSRead(ctx, p, policy, current)
+		allowed, err := c.checkRLSReadWithMaterializer(ctx, p, policy, format, current, mat, &jsonScratch)
 		if err != nil {
 			return false, err
 		}
@@ -631,6 +784,16 @@ func (c *Collection) DeleteBatchContext(ctx context.Context, documentIDs [][]byt
 	if bypass {
 		return c.deleteBatchUnchecked(documentIDs)
 	}
+	format := c.rlsDocFormat()
+	var mat *StoredDocumentJSONMaterializer
+	if format == DocumentFormatTemplateV1 {
+		mat, err = c.NewStoredDocumentJSONMaterializer()
+		if err != nil {
+			return 0, err
+		}
+		defer func() { _ = mat.Close() }()
+	}
+	var jsonScratch []byte
 	// Pre-validate every target document before mutating storage so a batch
 	// containing any cross-tenant ID fails closed without partial deletes.
 	var scratch []byte
@@ -643,7 +806,7 @@ func (c *Collection) DeleteBatchContext(ctx context.Context, documentIDs [][]byt
 		if !found {
 			continue
 		}
-		allowed, err := c.CheckRLSRead(ctx, p, policy, doc)
+		allowed, err := c.checkRLSReadWithMaterializer(ctx, p, policy, format, doc, mat, &jsonScratch)
 		if err != nil {
 			return 0, err
 		}
@@ -654,7 +817,7 @@ func (c *Collection) DeleteBatchContext(ctx context.Context, documentIDs [][]byt
 	deleted := 0
 	for _, id := range documentIDs {
 		ok, err := c.deleteDocumentIfUnchecked(id, func(current []byte) (bool, error) {
-			allowed, err := c.CheckRLSRead(ctx, p, policy, current)
+			allowed, err := c.checkRLSReadWithMaterializer(ctx, p, policy, format, current, mat, &jsonScratch)
 			if err != nil {
 				return false, err
 			}

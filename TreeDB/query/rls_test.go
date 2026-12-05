@@ -2,6 +2,7 @@ package query
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -373,20 +374,22 @@ func TestQueryRLS_ColumnarAndMetadataAggregates(t *testing.T) {
 		_ = mgr.Close()
 		_ = cleanupDB()
 	})
-	meta := &collections.CollectionMeta{
-		Name: "q_rls_col",
-		Options: collections.CollectionOptions{
-			ColumnStore: &collections.ColumnStoreConfig{
-				Enabled: true,
-				Columns: []collections.ColumnStoreColumn{
-					{Name: "tenant_id", Path: "tenant_id", ValueType: collections.ColumnStoreValueString, Owner: collections.TypedStorageOwnerColumnPart},
-					{Name: "category", Path: "category", ValueType: collections.ColumnStoreValueString, Owner: collections.TypedStorageOwnerColumnPart},
-					{Name: "amount", Path: "amount", ValueType: collections.ColumnStoreValueInt64, Owner: collections.TypedStorageOwnerColumnPart},
-				},
-			},
-		},
+	var meta collections.CollectionMeta
+	if err := json.Unmarshal([]byte(`{
+		"name": "q_rls_col",
+		"options": {
+			"column_sidecars": {
+				"columns": [
+					{"name": "tenant_id", "path": "tenant_id", "value_type": "string", "owner": "typed_column_part"},
+					{"name": "category", "path": "category", "value_type": "string", "owner": "typed_column_part"},
+					{"name": "amount", "path": "amount", "value_type": "int64", "owner": "typed_column_part"}
+				]
+			}
+		}
+	}`), &meta); err != nil {
+		t.Fatalf("unmarshal collection meta: %v", err)
 	}
-	if _, err := mgr.CreateCollection(meta); err != nil {
+	if _, err := mgr.CreateCollection(&meta); err != nil {
 		t.Fatalf("CreateCollection: %v", err)
 	}
 	col, err := mgr.OpenCollection("q_rls_col")

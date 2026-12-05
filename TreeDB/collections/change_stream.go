@@ -660,8 +660,10 @@ func (m *CollectionManager) Watch(ctx context.Context, opts WatchOptions) (*Chan
 		}
 		initialToken = tok
 		for i := range hub.history {
-			if hub.history[i].Token.Compare(tok) > 0 && matchesWatchEvent(opts.Collection, opts.CollectionPrefix, hub.history[i]) && cs.allowsRLSEvent(hub.history[i]) {
-				replay = append(replay, cloneChangeEventForOptions(hub.history[i], opts.FullDocument))
+			if hub.history[i].Token.Compare(tok) > 0 && matchesWatchEvent(opts.Collection, opts.CollectionPrefix, hub.history[i]) {
+				if filteredEv, ok := cs.filterRLSEvent(hub.history[i]); ok {
+					replay = append(replay, cloneChangeEventForOptions(filteredEv, opts.FullDocument))
+				}
 			}
 		}
 	}
@@ -678,24 +680,25 @@ func (m *CollectionManager) Watch(ctx context.Context, opts WatchOptions) (*Chan
 	return cs, nil
 }
 
-func (cs *ChangeStream) allowsRLSEvent(ev ChangeEvent) bool {
+func (cs *ChangeStream) filterRLSEvent(ev ChangeEvent) (ChangeEvent, bool) {
 	if cs == nil || cs.manager == nil || !cs.manager.rlsAnyEnabled.Load() {
-		return true
+		return ev, true
 	}
 	policy := cs.manager.CollectionRLSPolicy(ev.Collection)
 	if !policy.Enabled {
-		return true
+		return ev, true
 	}
 	if !cs.rlsHasPrinc {
-		return false
+		return ChangeEvent{}, false
 	}
 	if cs.rlsPrincipal.AllowBypass {
-		return true
+		return ev, true
 	}
 	if cs.rlsPrincipal.TenantID == "" {
-		return false
+		return ChangeEvent{}, false
 	}
 	var doc []byte
+	docIsPrior := false
 	switch ev.OperationType {
 	case ChangeOpInsert, ChangeOpReplace:
 		doc = ev.FullDocument
@@ -706,17 +709,44 @@ func (cs *ChangeStream) allowsRLSEvent(ev ChangeEvent) bool {
 			doc = ev.UpdatedDocument
 		} else {
 			doc = ev.PriorDocument
+			docIsPrior = true
 		}
 	case ChangeOpDelete:
 		doc = ev.PriorDocument
+		docIsPrior = true
 	default:
-		return false
+		return ChangeEvent{}, false
 	}
 	if len(doc) == 0 {
-		return false
+		return ChangeEvent{}, false
 	}
-	ok, err := checkRLSDocRead(cs.rlsCtx, cs.rlsPrincipal, policy, ev.DocumentFormat, doc)
-	return err == nil && ok
+	ok, err := cs.checkRLSEventDocRead(ev.Collection, policy, ev.DocumentFormat, doc)
+	if err != nil || !ok {
+		return ChangeEvent{}, false
+	}
+	// Independently authorize PriorDocument before exposing it on update/replace
+	// events so a cross-tenant reassignment by a bypass admin never leaks the
+	// previous tenant's document to the new tenant's watcher.
+	if !docIsPrior && len(ev.PriorDocument) > 0 {
+		priorOK, priorErr := cs.checkRLSEventDocRead(ev.Collection, policy, ev.DocumentFormat, ev.PriorDocument)
+		if priorErr != nil || !priorOK {
+			ev.PriorDocument = nil
+		}
+	}
+	return ev, true
+}
+
+func (cs *ChangeStream) checkRLSEventDocRead(collection string, policy RLSPolicy, format DocumentFormat, doc []byte) (bool, error) {
+	if (format == DocumentFormatTemplateV1 || hasTemplateV1Magic(doc, templateV1StoredMagic)) && hasTemplateV1Magic(doc, templateV1StoredMagic) {
+		if cs != nil && cs.manager != nil {
+			col, err := cs.manager.OpenCollection(collection)
+			if err != nil {
+				return false, err
+			}
+			return col.checkRLSReadWithMaterializer(cs.rlsCtx, cs.rlsPrincipal, policy, format, doc, nil, nil)
+		}
+	}
+	return checkRLSDocRead(cs.rlsCtx, cs.rlsPrincipal, policy, format, doc)
 }
 
 func matchesWatchEvent(exact, prefix string, ev ChangeEvent) bool {
@@ -1334,8 +1364,10 @@ func (m *CollectionManager) emitChangeEvents(drafts []changeEventDraft) {
 
 	for w := range hub.watchers {
 		for i := range emitted {
-			if matchesWatchEvent(w.collection, w.collectionPrefix, emitted[i]) && w.allowsRLSEvent(emitted[i]) {
-				w.enqueue(emitted[i])
+			if matchesWatchEvent(w.collection, w.collectionPrefix, emitted[i]) {
+				if filteredEv, ok := w.filterRLSEvent(emitted[i]); ok {
+					w.enqueue(filteredEv)
+				}
 			}
 		}
 	}
