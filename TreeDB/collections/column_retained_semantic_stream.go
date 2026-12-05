@@ -66,6 +66,7 @@ var (
 
 var columnRetainedSemanticStreamV1RawBlockScratchPool = make(chan []byte, columnRetainedSemanticStreamV1RawBlockScratchPoolSlots)
 var columnRetainedSemanticStreamV1ZSTDEncoderPool = make(chan *zstd.Encoder, max(columnRetainedSemanticStreamV1RawBlockScratchPoolSlots, min(runtime.GOMAXPROCS(0), 32)))
+var columnRetainedSemanticStreamV1ZSTDDecoderPool = make(chan *zstd.Decoder, max(columnRetainedSemanticStreamV1RawBlockScratchPoolSlots, min(runtime.GOMAXPROCS(0), 32)))
 var columnRetainedSemanticStreamV1LZ4CompressorPool = make(chan *lz4.Compressor, max(columnRetainedSemanticStreamV1RawBlockScratchPoolSlots, min(runtime.GOMAXPROCS(0), 32)))
 var columnDeclaredValueSlabPool sync.Pool
 
@@ -2969,23 +2970,16 @@ func decodeColumnRetainedSemanticStreamV1StoredBlock(block []byte) ([]byte, erro
 			return nil, fmt.Errorf("collections: decode semantic-stream-v1 retained block snappy payload: %w", err)
 		}
 	default:
-		maxDecodedBytes := int(rawBytes)
-		if maxDecodedBytes < 1<<20 {
-			maxDecodedBytes = 1 << 20
-		}
-		dec, err := zstd.NewReader(nil,
-			zstd.WithDecoderConcurrency(1),
-			zstd.WithDecoderMaxMemory(uint64(maxDecodedBytes)),
-			zstd.WithDecodeAllCapLimit(true),
-		)
+		dec, err := getColumnRetainedSemanticStreamV1ZSTDDecoder()
 		if err != nil {
 			return nil, fmt.Errorf("collections: create semantic-stream-v1 retained block zstd decoder: %w", err)
 		}
 		raw, err = dec.DecodeAll(block[off:], make([]byte, 0, int(rawBytes)))
-		dec.Close()
 		if err != nil {
+			dec.Close()
 			return nil, fmt.Errorf("collections: decode semantic-stream-v1 retained block zstd payload: %w", err)
 		}
+		putColumnRetainedSemanticStreamV1ZSTDDecoder(dec)
 		if len(raw) != int(rawBytes) {
 			return nil, fmt.Errorf("collections: semantic-stream-v1 retained block zstd decoded length=%d want=%d", len(raw), rawBytes)
 		}
@@ -2994,6 +2988,30 @@ func decodeColumnRetainedSemanticStreamV1StoredBlock(block []byte) ([]byte, erro
 		return nil, errors.New("collections: semantic-stream-v1 retained block zstd payload decoded to invalid block")
 	}
 	return raw, nil
+}
+
+func getColumnRetainedSemanticStreamV1ZSTDDecoder() (*zstd.Decoder, error) {
+	select {
+	case dec := <-columnRetainedSemanticStreamV1ZSTDDecoderPool:
+		return dec, nil
+	default:
+	}
+	return zstd.NewReader(nil,
+		zstd.WithDecoderConcurrency(1),
+		zstd.WithDecoderMaxMemory(maxColumnRetainedSemanticStreamV1CompressedRawBlockBytes),
+		zstd.WithDecodeAllCapLimit(true),
+	)
+}
+
+func putColumnRetainedSemanticStreamV1ZSTDDecoder(dec *zstd.Decoder) {
+	if dec == nil {
+		return
+	}
+	select {
+	case columnRetainedSemanticStreamV1ZSTDDecoderPool <- dec:
+	default:
+		dec.Close()
+	}
 }
 
 func collectColumnRetainedSemanticStreamPaths(raw json.RawMessage, path []string, row uint64, streams *columnRetainedSemanticStreamStreams) error {
