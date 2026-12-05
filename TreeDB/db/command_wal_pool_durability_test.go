@@ -2,6 +2,7 @@ package db
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -32,10 +33,93 @@ func runDBTestWithTimeout(t *testing.T, timeout time.Duration, fn func()) {
 	}
 }
 
+// snapshotCrashDirForPoolTest copies a live DB directory to dstDir while
+// skipping exclusive lockfiles before opening them so Windows LockFileEx does
+// not fail the crash-snapshot copy.
 func snapshotCrashDirForPoolTest(t *testing.T, srcDir, dstDir string) {
 	t.Helper()
-	copyDirExceptLockForTest(t, srcDir, dstDir)
-	_ = os.Remove(filepath.Join(WALDirPath(dstDir), "command-wal-journal-owner.lock"))
+	if err := os.MkdirAll(dstDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll(%s): %v", dstDir, err)
+	}
+	entries, err := os.ReadDir(srcDir)
+	if err != nil {
+		t.Fatalf("ReadDir(%s): %v", srcDir, err)
+	}
+	for _, ent := range entries {
+		name := ent.Name()
+		switch name {
+		case "LOCK", "INIT.LOCK", "command-wal-journal-owner.lock":
+			continue
+		}
+		srcPath := filepath.Join(srcDir, name)
+		dstPath := filepath.Join(dstDir, name)
+		if ent.IsDir() {
+			snapshotCrashDirForPoolTest(t, srcPath, dstPath)
+			continue
+		}
+		in, err := os.Open(srcPath)
+		if err != nil {
+			t.Fatalf("Open(%s): %v", srcPath, err)
+		}
+		out, err := os.OpenFile(dstPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+		if err != nil {
+			_ = in.Close()
+			t.Fatalf("Create(%s): %v", dstPath, err)
+		}
+		if _, err := io.Copy(out, in); err != nil {
+			_ = in.Close()
+			_ = out.Close()
+			t.Fatalf("Copy(%s -> %s): %v", srcPath, dstPath, err)
+		}
+		_ = in.Close()
+		if err := out.Close(); err != nil {
+			t.Fatalf("Close(%s): %v", dstPath, err)
+		}
+	}
+}
+
+// mapRawKVKeysToLSN scans all command WAL segments in walDir and returns the
+// highest LSN at which each RawKVOpSet key appears.
+func mapRawKVKeysToLSN(t *testing.T, walDir string) map[string]uint64 {
+	t.Helper()
+	entries, err := os.ReadDir(walDir)
+	if err != nil {
+		t.Fatalf("ReadDir(%s): %v", walDir, err)
+	}
+	out := make(map[string]uint64)
+	for _, entry := range entries {
+		if entry.IsDir() || !strings.HasPrefix(entry.Name(), "commit-") {
+			continue
+		}
+		r, err := commitlog.NewReaderWithOptions(filepath.Join(walDir, entry.Name()), commitlog.Options{})
+		if err != nil {
+			t.Fatalf("NewReader(%s): %v", entry.Name(), err)
+		}
+		for {
+			env, err := r.ReadCommandFrameV2()
+			if err == io.EOF {
+				break
+			}
+			if err != nil {
+				_ = r.Close()
+				t.Fatalf("ReadCommandFrameV2(%s): %v", entry.Name(), err)
+			}
+			if env.Kind != commitlog.CommandKindRawKVBatch {
+				continue
+			}
+			if err := commitlog.ScanRawKVBatchPayload(env.Payload, func(op commitlog.RawKVOp, key, _ []byte) error {
+				if op == commitlog.RawKVOpSet && env.LSN > out[string(key)] {
+					out[string(key)] = env.LSN
+				}
+				return nil
+			}); err != nil {
+				_ = r.Close()
+				t.Fatalf("ScanRawKVBatchPayload(%s): %v", entry.Name(), err)
+			}
+		}
+		_ = r.Close()
+	}
+	return out
 }
 
 // corruptLastRelaxedFrameOnSegment turns the final frame of segPath into a
@@ -97,8 +181,6 @@ func corruptLastRelaxedFrameOnSegment(t *testing.T, segPath string) uint64 {
 	if pos < 96 || pos+96 > len(image) {
 		t.Fatalf("fixed WAL %s missing end witness", filepath.Base(segPath))
 	}
-	// Flip a byte inside the payload just before the end witness (skipping any
-	// zero alignment padding) and zero the 96-byte footer.
 	flipPos := pos - 1
 	for flipPos > 0 && image[flipPos] == 0 {
 		flipPos--
@@ -170,6 +252,9 @@ func TestDBMultiLaneDurabilityCut_Downgrade4To1WithUnsyncedRelaxedSuffixOnRetire
 			t.Fatalf("Close(4 lanes): %v", err)
 		}
 
+		// Record exact LSN for every written key BEFORE corrupting retired lane 1.
+		keyLSNs := mapRawKVKeysToLSN(t, WALDirPath(crashDir))
+
 		// Corrupt the terminal relaxed frame on retired lane 1 in the crash image
 		// so V2 recovery discards from that torn LSN onward across retired lanes 1..3.
 		crashLane1Path := filepath.Join(WALDirPath(crashDir), filepath.Base(lanePaths[1]))
@@ -216,23 +301,39 @@ func TestDBMultiLaneDurabilityCut_Downgrade4To1WithUnsyncedRelaxedSuffixOnRetire
 			}
 		}
 
-		// At least the torn relaxed suffix key (and any suffix keys >= tornLSN)
-		// must have been cleanly dropped.
+		// Verify exact recovery cut around tornLSN: every suffix key with
+		// LSN < tornLSN must survive with exact value, and every suffix key
+		// with LSN >= tornLSN must be absent.
 		droppedCount := 0
 		for i := 0; i < suffixKeys; i++ {
-			k := []byte(fmt.Sprintf("suffix-%04d", i))
-			got, err := reopened.Get(k)
+			kStr := fmt.Sprintf("suffix-%04d", i)
+			lsn, ok := keyLSNs[kStr]
+			if !ok || lsn == 0 {
+				_ = reopened.Close()
+				t.Fatalf("missing recorded LSN for %s", kStr)
+			}
+			want := []byte(fmt.Sprintf("suffix-val-%04d-%s", i, strings.Repeat("r", 256)))
+			got, err := reopened.Get([]byte(kStr))
 			if err != nil {
 				_ = reopened.Close()
-				t.Fatalf("Get(%s): %v", k, err)
+				t.Fatalf("Get(%s): %v", kStr, err)
 			}
-			if got == nil {
+			if lsn < tornLSN {
+				if !bytes.Equal(got, want) {
+					_ = reopened.Close()
+					t.Fatalf("suffix key %s (lsn=%d < tornLSN=%d) got=%q want=%q", kStr, lsn, tornLSN, got, want)
+				}
+			} else {
+				if got != nil {
+					_ = reopened.Close()
+					t.Fatalf("suffix key %s (lsn=%d >= tornLSN=%d) survived with %q, want absent", kStr, lsn, tornLSN, got)
+				}
 				droppedCount++
 			}
 		}
 		if droppedCount == 0 {
 			_ = reopened.Close()
-			t.Fatalf("expected torn unsynced relaxed suffix keys to be dropped on 4->1 recovery")
+			t.Fatalf("expected at least one suffix key with LSN >= tornLSN=%d to be dropped", tornLSN)
 		}
 
 		// Subsequent writes, checkpoint, and covered segment cleanup must succeed.
@@ -299,6 +400,7 @@ func TestDBMultiLaneDurabilityCut_Downgrade4To1WithUnsyncedRelaxedSuffixOnRetire
 				t.Fatalf("SetSync prefix %d: %v", i, err)
 			}
 		}
+		durablePrefixHorizon := database.commandWALDurableLSN.Load()
 		for i := 0; i < 8; i++ {
 			if err := database.Set([]byte(fmt.Sprintf("s-%02d", i)), []byte(fmt.Sprintf("sv-%02d", i))); err != nil {
 				_ = database.Close()
@@ -317,7 +419,7 @@ func TestDBMultiLaneDurabilityCut_Downgrade4To1WithUnsyncedRelaxedSuffixOnRetire
 
 		// Reopen crash image with 1 lane: retired lanes 1..3 hold complete unsynced
 		// relaxed suffix frames that the pool must track via retained handles and
-		// sync before sealing a new durable write.
+		// sync BEFORE sealing a new durable write.
 		opts1 := opts4
 		opts1.Dir = crashDir
 		opts1.JournalLanes = 1
@@ -329,6 +431,14 @@ func TestDBMultiLaneDurabilityCut_Downgrade4To1WithUnsyncedRelaxedSuffixOnRetire
 			_ = reopened.Close()
 			t.Fatalf("expected commandJournalPool to be active on 4->1 reopen")
 		}
+		// Before SetSync, DurableFrontier must stay at durablePrefixHorizon
+		// (< AppendedLSN) because retired lanes 1..3 have unsynced suffix frames.
+		preFrontier := reopened.commandJournalPool.DurableFrontier()
+		preAppended := reopened.commandJournalPool.AppendedLSN()
+		if preFrontier != durablePrefixHorizon || preAppended <= preFrontier {
+			_ = reopened.Close()
+			t.Fatalf("pre-SetSync frontier=%d appended=%d want frontier==%d < appended", preFrontier, preAppended, durablePrefixHorizon)
+		}
 		if err := reopened.SetSync([]byte("after-4-to-1"), []byte("durable")); err != nil {
 			_ = reopened.Close()
 			t.Fatalf("SetSync after 4->1: %v", err)
@@ -336,6 +446,11 @@ func TestDBMultiLaneDurabilityCut_Downgrade4To1WithUnsyncedRelaxedSuffixOnRetire
 		if got, app := reopened.commandJournalPool.DurableFrontier(), reopened.commandJournalPool.AppendedLSN(); got < app {
 			_ = reopened.Close()
 			t.Fatalf("DurableFrontier=%d < AppendedLSN=%d after SetSync", got, app)
+		}
+		// Retired-lane handles must already have been synced & closed by SetSync.
+		if err := reopened.commandJournalPool.SyncRecoveredClosedSegments(); err != nil {
+			_ = reopened.Close()
+			t.Fatalf("SyncRecoveredClosedSegments after SetSync: %v", err)
 		}
 		if err := reopened.Checkpoint(); err != nil {
 			_ = reopened.Close()
@@ -457,6 +572,9 @@ func writeStreamSegmentWithTornTail(t *testing.T, segPath string, completeCount 
 }
 
 func TestDBMultiLaneDurabilityCut_Upgrade1To8CoveredAndUncoveredTornStreamTail(t *testing.T) {
+	// Hold durability class constant (CommandDurabilityDurable) across both the
+	// covered (tailLSN == appliedLSN) and uncovered (tailLSN == appliedLSN+1)
+	// boundary cases so the ONLY variable is whether tailLSN is covered.
 	t.Run("covered_torn_stream_tail_recovers_and_advances", func(t *testing.T) {
 		dir := t.TempDir()
 		opts1 := Options{
@@ -495,10 +613,8 @@ func TestDBMultiLaneDurabilityCut_Upgrade1To8CoveredAndUncoveredTornStreamTail(t
 			t.Fatalf("Close(1 lane): %v", err)
 		}
 
-		// Replace lane 0 active segment with a stream segment whose complete
-		// prefix is <= appliedLSN and whose torn terminal tail has tailLSN == appliedLSN
-		// (covered by the checkpointed root).
-		completeEnd := writeStreamSegmentWithTornTail(t, lane0Path, appliedLSN-1, appliedLSN, commitlog.CommandDurabilityRelaxed)
+		// Covered torn durable stream tail: tailLSN == appliedLSN.
+		completeEnd := writeStreamSegmentWithTornTail(t, lane0Path, appliedLSN-1, appliedLSN, commitlog.CommandDurabilityDurable)
 
 		// Upgrade 1 -> 8: covered torn stream tail must be trimmed cleanly.
 		opts8 := opts1
@@ -591,8 +707,9 @@ func TestDBMultiLaneDurabilityCut_Upgrade1To8CoveredAndUncoveredTornStreamTail(t
 			t.Fatalf("Close(1 lane): %v", err)
 		}
 
-		// Write an uncovered torn durable tail at InitialLSN+1.
-		writeStreamSegmentWithTornTail(t, lane0Path, appliedLSN, appliedLSN+1, commitlog.CommandDurabilityDurable)
+		// Uncovered torn durable stream tail at InitialLSN+1 (same durability class).
+		uncoveredLSN := appliedLSN + 1
+		writeStreamSegmentWithTornTail(t, lane0Path, appliedLSN, uncoveredLSN, commitlog.CommandDurabilityDurable)
 		tornImage, err := os.ReadFile(lane0Path)
 		if err != nil {
 			t.Fatalf("ReadFile torn: %v", err)
@@ -600,9 +717,13 @@ func TestDBMultiLaneDurabilityCut_Upgrade1To8CoveredAndUncoveredTornStreamTail(t
 
 		opts8 := opts1
 		opts8.JournalLanes = 8
-		if reopened, err := Open(opts8); err == nil {
+		reopened, err := Open(opts8)
+		if err == nil {
 			_ = reopened.Close()
-			t.Fatalf("Open(1->8 uncovered torn durable tail at InitialLSN+1) unexpectedly succeeded")
+			t.Fatalf("Open(1->8 uncovered torn durable tail at InitialLSN+1=%d) unexpectedly succeeded", uncoveredLSN)
+		}
+		if !errors.Is(err, commitlog.ErrCorrupt) || !strings.Contains(err.Error(), fmt.Sprintf("lsn=%d", uncoveredLSN)) {
+			t.Fatalf("Open(1->8 uncovered tail) err=%v want ErrCorrupt referencing lsn=%d", err, uncoveredLSN)
 		}
 		afterImage, err := os.ReadFile(lane0Path)
 		if err != nil || !bytes.Equal(afterImage, tornImage) {
@@ -611,9 +732,291 @@ func TestDBMultiLaneDurabilityCut_Upgrade1To8CoveredAndUncoveredTornStreamTail(t
 	})
 }
 
+func isAllowedFlushOrCloseRaceErr(err error) bool {
+	if err == nil || errors.Is(err, ErrClosed) || errors.Is(err, ErrRecoveryRequired) || errors.Is(err, commitlog.ErrCommandJournalPoolPoisoned) {
+		return true
+	}
+	msg := err.Error()
+	return strings.Contains(msg, "closed") || strings.Contains(msg, "poisoned")
+}
+
 func TestDBMultiLaneCommandWAL_ConcurrentFlushAndCloseRace(t *testing.T) {
-	runDBTestWithTimeout(t, 45*time.Second, func() {
-		for iter := 0; iter < 10; iter++ {
+	t.Run("deterministic_admitted_flush_held_across_close", func(t *testing.T) {
+		runDBTestWithTimeout(t, 30*time.Second, func() {
+			dir := t.TempDir()
+			database, err := Open(Options{
+				Dir:                          dir,
+				Durability:                   DurabilityWALOnRelaxed,
+				CommandWAL:                   true,
+				JournalLanes:                 4,
+				CommandWALSegmentTargetBytes: 1 << 20,
+			})
+			if err != nil {
+				t.Fatalf("Open: %v", err)
+			}
+			for i := 0; i < 8; i++ {
+				if err := database.Set([]byte(fmt.Sprintf("held-k-%02d", i)), []byte("val")); err != nil {
+					_ = database.Close()
+					t.Fatalf("Set(%d): %v", i, err)
+				}
+			}
+
+			// Park an admitted FlushCommandWAL(true) inside its file sync cutpoint
+			// so Close() deterministically races with an in-flight pool sync.
+			entered := make(chan struct{})
+			release := make(chan struct{})
+			var armed atomic.Bool
+			armed.Store(true)
+			restore := durabilitycut.Install(func(event durabilitycut.Event) error {
+				if event.Resource == durabilitycut.ResourceCommandWAL &&
+					event.Point == durabilitycut.BeforeDependencyFileSync &&
+					armed.CompareAndSwap(true, false) {
+					close(entered)
+					<-release
+				}
+				return nil
+			})
+			defer restore()
+
+			flushErrCh := make(chan error, 1)
+			go func() {
+				flushErrCh <- database.FlushCommandWAL(true)
+			}()
+			<-entered
+
+			closeErrCh := make(chan error, 2)
+			for i := 0; i < 2; i++ {
+				go func() {
+					closeErrCh <- database.Close()
+				}()
+			}
+			// Wait until Close() has entered teardown before releasing the parked flush.
+			deadline := time.Now().Add(5 * time.Second)
+			for !database.closing.Load() && time.Now().Before(deadline) {
+				time.Sleep(2 * time.Millisecond)
+			}
+			close(release)
+
+			flushErr := <-flushErrCh
+			if !isAllowedFlushOrCloseRaceErr(flushErr) {
+				t.Fatalf("unexpected FlushCommandWAL(true) error during Close race: %v", flushErr)
+			}
+			for i := 0; i < 2; i++ {
+				if cErr := <-closeErrCh; !isAllowedFlushOrCloseRaceErr(cErr) {
+					t.Fatalf("unexpected Close() error during FlushCommandWAL race: %v", cErr)
+				}
+			}
+		})
+	})
+
+	t.Run("stress_concurrent_flush_and_close", func(t *testing.T) {
+		runDBTestWithTimeout(t, 45*time.Second, func() {
+			for iter := 0; iter < 8; iter++ {
+				dir := t.TempDir()
+				opts := Options{
+					Dir:                          dir,
+					Durability:                   DurabilityWALOnRelaxed,
+					CommandWAL:                   true,
+					JournalLanes:                 4,
+					CommandWALSegmentTargetBytes: 1 << 20,
+				}
+				database, err := Open(opts)
+				if err != nil {
+					t.Fatalf("iter %d Open: %v", iter, err)
+				}
+				for i := 0; i < 16; i++ {
+					k := []byte(fmt.Sprintf("race-k-%02d-%04d", iter, i))
+					v := []byte(fmt.Sprintf("race-v-%02d-%04d", iter, i))
+					if err := database.Set(k, v); err != nil {
+						_ = database.Close()
+						t.Fatalf("iter %d Set(%d): %v", iter, i, err)
+					}
+				}
+
+				// On half the iterations, crash-snapshot and reopen with 1 lane so
+				// retained closedHandles on retired lanes 1..3 are also exercised
+				// under the FlushCommandWAL(true) vs Close() race.
+				if iter%2 == 1 {
+					if err := database.FlushCommandWAL(false); err != nil {
+						_ = database.Close()
+						t.Fatalf("iter %d pre-downgrade FlushCommandWAL(false): %v", iter, err)
+					}
+					crashDir := t.TempDir()
+					snapshotCrashDirForPoolTest(t, dir, crashDir)
+					if err := database.Close(); err != nil {
+						t.Fatalf("iter %d pre-downgrade Close: %v", iter, err)
+					}
+					opts1 := opts
+					opts1.Dir = crashDir
+					opts1.JournalLanes = 1
+					database, err = Open(opts1)
+					if err != nil {
+						t.Fatalf("iter %d downgrade Open(1): %v", iter, err)
+					}
+				}
+
+				start := make(chan struct{})
+				var wg sync.WaitGroup
+				errCh := make(chan error, 64)
+				for g := 0; g < 4; g++ {
+					wg.Add(1)
+					go func() {
+						defer wg.Done()
+						<-start
+						for j := 0; j < 8; j++ {
+							if err := database.FlushCommandWAL(true); !isAllowedFlushOrCloseRaceErr(err) {
+								errCh <- fmt.Errorf("FlushCommandWAL(true): %w", err)
+								return
+							}
+						}
+					}()
+				}
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					<-start
+					for j := 0; j < 8; j++ {
+						if err := database.FlushCommandWAL(false); !isAllowedFlushOrCloseRaceErr(err) {
+							errCh <- fmt.Errorf("FlushCommandWAL(false): %w", err)
+							return
+						}
+					}
+				}()
+				for g := 0; g < 2; g++ {
+					wg.Add(1)
+					go func() {
+						defer wg.Done()
+						<-start
+						if err := database.Close(); !isAllowedFlushOrCloseRaceErr(err) {
+							errCh <- fmt.Errorf("Close: %w", err)
+						}
+					}()
+				}
+				close(start)
+				wg.Wait()
+				close(errCh)
+				for err := range errCh {
+					t.Fatalf("iter %d: %v", iter, err)
+				}
+			}
+		})
+	})
+}
+
+func countWALBarrierFrames(t *testing.T, walDir string) (barriers uint64, total uint64) {
+	t.Helper()
+	entries, err := os.ReadDir(walDir)
+	if err != nil {
+		t.Fatalf("ReadDir(%s): %v", walDir, err)
+	}
+	var segNames []string
+	for _, entry := range entries {
+		if !entry.IsDir() && strings.HasPrefix(entry.Name(), "commit-") {
+			segNames = append(segNames, entry.Name())
+		}
+	}
+	sort.Strings(segNames)
+	for _, name := range segNames {
+		r, err := commitlog.NewReaderWithOptions(filepath.Join(walDir, name), commitlog.Options{})
+		if err != nil {
+			t.Fatalf("NewReader(%s): %v", name, err)
+		}
+		for {
+			env, err := r.ReadCommandFrameV2()
+			if err == io.EOF {
+				break
+			}
+			if err != nil {
+				_ = r.Close()
+				t.Fatalf("ReadCommandFrameV2(%s): %v", name, err)
+			}
+			if env.Kind == commitlog.CommandKindDurablePrefixBarrier {
+				barriers++
+			}
+			total++
+		}
+		_ = r.Close()
+	}
+	return barriers, total
+}
+
+func TestDBMultiLaneCommandWAL_RequireNoImplicitBarrierUnderAcceptedPrefix(t *testing.T) {
+	// Control proof: without active acceptedPrefix, concurrent multi-lane
+	// durable writes under contention DO emit implicit durable-prefix barriers.
+	t.Run("control_without_accepted_prefix_emits_implicit_barriers", func(t *testing.T) {
+		runDBTestWithTimeout(t, 30*time.Second, func() {
+			dir := t.TempDir()
+			database, err := Open(Options{
+				Dir:                          dir,
+				Durability:                   DurabilityWALOnRelaxed,
+				CommandWAL:                   true,
+				JournalLanes:                 4,
+				CommandWALSegmentTargetBytes: 1 << 20,
+				DisableBackgroundPrune:       true,
+			})
+			if err != nil {
+				t.Fatalf("Open(4 lanes): %v", err)
+			}
+			if database.acceptedPrefix.Load() != nil {
+				_ = database.Close()
+				t.Fatalf("expected acceptedPrefix==nil in control subtest")
+			}
+
+			// Exercise CommandJournalPool directly under contention with
+			// RequireNoImplicitBarrier=false (matching DB's default path when
+			// acceptedPrefix==nil) to prove the pool emits implicit barriers.
+			const workers = 4
+			const opsPerWorker = 12
+			var wg sync.WaitGroup
+			errCh := make(chan error, workers)
+			for w := 0; w < workers; w++ {
+				wg.Add(1)
+				go func(workerID int) {
+					defer wg.Done()
+					for i := 0; i < opsPerWorker; i++ {
+						k := []byte(fmt.Sprintf("ctrl-%02d-%02d", workerID, i))
+						v := []byte("val")
+						syncWrite := i%2 == 0
+						_, _, err := database.commandJournalPool.AppendRawKVPointCommandV2ObservedAndFlush(
+							workerID%4,
+							commitlog.CommandDurabilityDurable,
+							0,
+							commitlog.RawKVOpSet,
+							k, v, 0,
+							true, syncWrite,
+							false, // RequireNoImplicitBarrier = false (control)
+							nil, nil,
+						)
+						if err != nil {
+							errCh <- err
+							return
+						}
+					}
+				}(w)
+			}
+			wg.Wait()
+			close(errCh)
+			for err := range errCh {
+				_ = database.Close()
+				t.Fatal(err)
+			}
+			database.commandWALPoolBarrierMu.Lock()
+			recordedBarriers := len(database.commandWALPoolBarrierLSNs)
+			database.commandWALPoolBarrierMu.Unlock()
+			if err := database.Close(); err != nil {
+				t.Fatalf("Close: %v", err)
+			}
+			onDiskBarriers, _ := countWALBarrierFrames(t, WALDirPath(dir))
+			if recordedBarriers == 0 || onDiskBarriers == 0 {
+				t.Fatalf("control expected >0 implicit barriers (recorded=%d onDisk=%d)", recordedBarriers, onDiskBarriers)
+			}
+		})
+	})
+
+	// Under active acceptedPrefix, DB-level multi-lane writes MUST enforce
+	// RequireNoImplicitBarrier=true and emit zero implicit barrier frames.
+	t.Run("active_accepted_prefix_forbids_implicit_barriers", func(t *testing.T) {
+		runDBTestWithTimeout(t, 30*time.Second, func() {
 			dir := t.TempDir()
 			opts := Options{
 				Dir:                          dir,
@@ -621,268 +1024,149 @@ func TestDBMultiLaneCommandWAL_ConcurrentFlushAndCloseRace(t *testing.T) {
 				CommandWAL:                   true,
 				JournalLanes:                 4,
 				CommandWALSegmentTargetBytes: 1 << 20,
+				DisableBackgroundPrune:       true,
 			}
 			database, err := Open(opts)
 			if err != nil {
-				t.Fatalf("iter %d Open: %v", iter, err)
-			}
-			for i := 0; i < 16; i++ {
-				k := []byte(fmt.Sprintf("race-k-%02d-%04d", iter, i))
-				v := []byte(fmt.Sprintf("race-v-%02d-%04d", iter, i))
-				if err := database.Set(k, v); err != nil {
-					_ = database.Close()
-					t.Fatalf("iter %d Set(%d): %v", iter, i, err)
-				}
+				t.Fatalf("Open(4 lanes): %v", err)
 			}
 
-			// On half the iterations, crash-snapshot and reopen with 1 lane so
-			// retained closedHandles on retired lanes 1..3 are also exercised
-			// under the FlushCommandWAL(true) vs Close() race.
-			if iter%2 == 1 {
-				if err := database.FlushCommandWAL(false); err != nil {
-					_ = database.Close()
-					t.Fatalf("iter %d pre-downgrade FlushCommandWAL(false): %v", iter, err)
-				}
-				crashDir := t.TempDir()
-				snapshotCrashDirForPoolTest(t, dir, crashDir)
-				if err := database.Close(); err != nil {
-					t.Fatalf("iter %d pre-downgrade Close: %v", iter, err)
-				}
-				opts1 := opts
-				opts1.Dir = crashDir
-				opts1.JournalLanes = 1
-				database, err = Open(opts1)
-				if err != nil {
-					t.Fatalf("iter %d downgrade Open(1): %v", iter, err)
-				}
+			owner := transactionowner.New()
+			if err := database.BindPrivateCOWOwner(owner); err != nil {
+				_ = database.Close()
+				t.Fatalf("BindPrivateCOWOwner: %v", err)
+			}
+			if database.acceptedPrefix.Load() == nil {
+				_ = database.Close()
+				t.Fatalf("expected acceptedPrefix to be active after BindPrivateCOWOwner")
 			}
 
-			start := make(chan struct{})
-			var wg sync.WaitGroup
-			// 4 concurrent FlushCommandWAL(true) callers
-			for g := 0; g < 4; g++ {
-				wg.Add(1)
-				go func() {
-					defer wg.Done()
-					<-start
-					for j := 0; j < 8; j++ {
-						_ = database.FlushCommandWAL(true)
-					}
-				}()
-			}
-			// 1 concurrent FlushCommandWAL(false) caller
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
-				<-start
-				for j := 0; j < 8; j++ {
-					_ = database.FlushCommandWAL(false)
-				}
-			}()
-			// 2 concurrent Close() callers to verify no panic/double-close
-			for g := 0; g < 2; g++ {
-				wg.Add(1)
-				go func() {
-					defer wg.Done()
-					<-start
-					_ = database.Close()
-				}()
-			}
-			close(start)
-			wg.Wait()
-		}
-	})
-}
+			startNextLSN := database.CommandWALNextLSN()
+			var totalWrites atomic.Uint64
 
-func TestDBMultiLaneCommandWAL_RequireNoImplicitBarrierUnderAcceptedPrefix(t *testing.T) {
-	runDBTestWithTimeout(t, 30*time.Second, func() {
-		dir := t.TempDir()
-		opts := Options{
-			Dir:                          dir,
-			Durability:                   DurabilityWALOnRelaxed,
-			CommandWAL:                   true,
-			JournalLanes:                 4,
-			CommandWALSegmentTargetBytes: 1 << 20,
-			DisableBackgroundPrune:       true,
-		}
-		database, err := Open(opts)
-		if err != nil {
-			t.Fatalf("Open(4 lanes): %v", err)
-		}
-
-		// Activate acceptedPrefix via BindPrivateCOWOwner so DB-level multi-lane
-		// writes enforce RequireNoImplicitBarrier=true.
-		owner := transactionowner.New()
-		if err := database.BindPrivateCOWOwner(owner); err != nil {
-			_ = database.Close()
-			t.Fatalf("BindPrivateCOWOwner: %v", err)
-		}
-		if database.acceptedPrefix.Load() == nil {
-			_ = database.Close()
-			t.Fatalf("expected acceptedPrefix to be active after BindPrivateCOWOwner")
-		}
-
-		startNextLSN := database.CommandWALNextLSN()
-		var totalWrites atomic.Uint64
-
-		// Phase 1: Deterministic relaxed-then-durable sequence across all 4 lanes
-		// (both point SetSync and Batch.WriteSync).
-		for round := 0; round < 4; round++ {
-			for j := 0; j < 3; j++ {
-				k := []byte(fmt.Sprintf("seq-rel-%02d-%02d", round, j))
-				v := []byte(fmt.Sprintf("val-rel-%02d-%02d", round, j))
-				if err := database.Set(k, v); err != nil {
-					_ = database.Close()
-					t.Fatalf("Set(%s): %v", k, err)
-				}
-				totalWrites.Add(1)
-			}
-			if round%2 == 0 {
-				k := []byte(fmt.Sprintf("seq-dur-pt-%02d", round))
-				v := []byte(fmt.Sprintf("val-dur-pt-%02d", round))
-				if err := database.SetSync(k, v); err != nil {
-					_ = database.Close()
-					t.Fatalf("SetSync(%s): %v", k, err)
-				}
-				totalWrites.Add(1)
-			} else {
-				b := database.NewBatch()
-				k := []byte(fmt.Sprintf("seq-dur-batch-%02d", round))
-				v := []byte(fmt.Sprintf("val-dur-batch-%02d", round))
-				if err := b.Set(k, v); err != nil {
-					_ = b.Close()
-					_ = database.Close()
-					t.Fatalf("Batch.Set(%s): %v", k, err)
-				}
-				wErr := b.WriteSync()
-				_ = b.Close()
-				if wErr != nil {
-					_ = database.Close()
-					t.Fatalf("Batch.WriteSync(%s): %v", k, wErr)
-				}
-				totalWrites.Add(1)
-			}
-		}
-		// Sequential phase has no batch coalescing: allocated LSNs must match
-		// totalWrites 1:1 (zero implicit barrier LSNs).
-		if gotSeq := database.CommandWALNextLSN() - startNextLSN; gotSeq != totalWrites.Load() {
-			_ = database.Close()
-			t.Fatalf("sequential phase allocated LSNs=%d want exact %d (no implicit barrier LSNs)", gotSeq, totalWrites.Load())
-		}
-
-		// Phase 2: Concurrent relaxed and durable writers under active acceptedPrefix.
-		const workers = 4
-		const opsPerWorker = 10
-		var wg sync.WaitGroup
-		errCh := make(chan error, workers)
-		for w := 0; w < workers; w++ {
-			wg.Add(1)
-			go func(workerID int) {
-				defer wg.Done()
-				for i := 0; i < opsPerWorker; i++ {
-					k := []byte(fmt.Sprintf("conc-%02d-%02d", workerID, i))
-					v := []byte(fmt.Sprintf("conc-val-%02d-%02d", workerID, i))
-					if i%2 == 0 {
-						if err := database.SetSync(k, v); err != nil {
-							errCh <- fmt.Errorf("SetSync(%s): %w", k, err)
-							return
-						}
-					} else {
-						if err := database.Set(k, v); err != nil {
-							errCh <- fmt.Errorf("Set(%s): %w", k, err)
-							return
-						}
+			// Phase 1: Deterministic relaxed-then-durable sequence across all 4 lanes
+			// (both point SetSync and Batch.WriteSync).
+			for round := 0; round < 4; round++ {
+				for j := 0; j < 3; j++ {
+					k := []byte(fmt.Sprintf("seq-rel-%02d-%02d", round, j))
+					v := []byte(fmt.Sprintf("val-rel-%02d-%02d", round, j))
+					if err := database.Set(k, v); err != nil {
+						_ = database.Close()
+						t.Fatalf("Set(%s): %v", k, err)
 					}
 					totalWrites.Add(1)
 				}
-			}(w)
-		}
-		wg.Wait()
-		close(errCh)
-		for err := range errCh {
-			_ = database.Close()
-			t.Fatal(err)
-		}
-
-		// Verify zero implicit barriers were recorded and LSN allocation never
-		// exceeds totalWrites (concurrent writes may coalesce into shared
-		// frames, but zero extra barrier LSNs may be allocated).
-		database.commandWALPoolBarrierMu.Lock()
-		implicitBarrierCount := len(database.commandWALPoolBarrierLSNs)
-		database.commandWALPoolBarrierMu.Unlock()
-		if implicitBarrierCount != 0 {
-			_ = database.Close()
-			t.Fatalf("recorded %d implicit pool barriers under active acceptedPrefix, want 0", implicitBarrierCount)
-		}
-		gotAllocated := database.CommandWALNextLSN() - startNextLSN
-		if gotAllocated == 0 || gotAllocated > totalWrites.Load() {
-			_ = database.Close()
-			t.Fatalf("allocated LSNs=%d want in (0, %d] (no implicit barrier LSNs)", gotAllocated, totalWrites.Load())
-		}
-		if err := database.FlushCommandWAL(true); err != nil {
-			_ = database.Close()
-			t.Fatalf("FlushCommandWAL(true): %v", err)
-		}
-		if err := database.Close(); err != nil {
-			t.Fatalf("Close: %v", err)
-		}
-
-		// Scan every WAL segment on disk and verify zero CommandKindDurablePrefixBarrier
-		// frames were emitted.
-		walDir := WALDirPath(dir)
-		entries, err := os.ReadDir(walDir)
-		if err != nil {
-			t.Fatalf("ReadDir(%s): %v", walDir, err)
-		}
-		var segNames []string
-		for _, entry := range entries {
-			if !entry.IsDir() && strings.HasPrefix(entry.Name(), "commit-") {
-				segNames = append(segNames, entry.Name())
+				if round%2 == 0 {
+					k := []byte(fmt.Sprintf("seq-dur-pt-%02d", round))
+					v := []byte(fmt.Sprintf("val-dur-pt-%02d", round))
+					if err := database.SetSync(k, v); err != nil {
+						_ = database.Close()
+						t.Fatalf("SetSync(%s): %v", k, err)
+					}
+					totalWrites.Add(1)
+				} else {
+					b := database.NewBatch()
+					k := []byte(fmt.Sprintf("seq-dur-batch-%02d", round))
+					v := []byte(fmt.Sprintf("val-dur-batch-%02d", round))
+					if err := b.Set(k, v); err != nil {
+						_ = b.Close()
+						_ = database.Close()
+						t.Fatalf("Batch.Set(%s): %v", k, err)
+					}
+					wErr := b.WriteSync()
+					_ = b.Close()
+					if wErr != nil {
+						_ = database.Close()
+						t.Fatalf("Batch.WriteSync(%s): %v", k, wErr)
+					}
+					totalWrites.Add(1)
+				}
 			}
-		}
-		sort.Strings(segNames)
-		var scannedFrames uint64
-		for _, name := range segNames {
-			r, err := commitlog.NewReaderWithOptions(filepath.Join(walDir, name), commitlog.Options{})
+			// Sequential phase has no batch coalescing: allocated LSNs must match
+			// totalWrites 1:1 (zero implicit barrier LSNs).
+			if gotSeq := database.CommandWALNextLSN() - startNextLSN; gotSeq != totalWrites.Load() {
+				_ = database.Close()
+				t.Fatalf("sequential phase allocated LSNs=%d want exact %d (no implicit barrier LSNs)", gotSeq, totalWrites.Load())
+			}
+
+			// Phase 2: Concurrent relaxed and durable writers under active acceptedPrefix.
+			const workers = 4
+			const opsPerWorker = 10
+			var wg sync.WaitGroup
+			errCh := make(chan error, workers)
+			for w := 0; w < workers; w++ {
+				wg.Add(1)
+				go func(workerID int) {
+					defer wg.Done()
+					for i := 0; i < opsPerWorker; i++ {
+						k := []byte(fmt.Sprintf("conc-%02d-%02d", workerID, i))
+						v := []byte(fmt.Sprintf("conc-val-%02d-%02d", workerID, i))
+						if i%2 == 0 {
+							if err := database.SetSync(k, v); err != nil {
+								errCh <- fmt.Errorf("SetSync(%s): %w", k, err)
+								return
+							}
+						} else {
+							if err := database.Set(k, v); err != nil {
+								errCh <- fmt.Errorf("Set(%s): %w", k, err)
+								return
+							}
+						}
+						totalWrites.Add(1)
+					}
+				}(w)
+			}
+			wg.Wait()
+			close(errCh)
+			for err := range errCh {
+				_ = database.Close()
+				t.Fatal(err)
+			}
+
+			database.commandWALPoolBarrierMu.Lock()
+			implicitBarrierCount := len(database.commandWALPoolBarrierLSNs)
+			database.commandWALPoolBarrierMu.Unlock()
+			if implicitBarrierCount != 0 {
+				_ = database.Close()
+				t.Fatalf("recorded %d implicit pool barriers under active acceptedPrefix, want 0", implicitBarrierCount)
+			}
+			gotAllocated := database.CommandWALNextLSN() - startNextLSN
+			if gotAllocated == 0 || gotAllocated > totalWrites.Load() {
+				_ = database.Close()
+				t.Fatalf("allocated LSNs=%d want in (0, %d] (no implicit barrier LSNs)", gotAllocated, totalWrites.Load())
+			}
+			if err := database.FlushCommandWAL(true); err != nil {
+				_ = database.Close()
+				t.Fatalf("FlushCommandWAL(true): %v", err)
+			}
+			if err := database.Close(); err != nil {
+				t.Fatalf("Close: %v", err)
+			}
+
+			onDiskBarriers, scannedFrames := countWALBarrierFrames(t, WALDirPath(dir))
+			if onDiskBarriers != 0 {
+				t.Fatalf("found %d CommandKindDurablePrefixBarrier frames on disk under active acceptedPrefix, want 0", onDiskBarriers)
+			}
+			if scannedFrames != gotAllocated {
+				t.Fatalf("scannedFrames=%d want %d", scannedFrames, gotAllocated)
+			}
+
+			// Reopen and verify all keys survived cleanly.
+			reopened, err := Open(opts)
 			if err != nil {
-				t.Fatalf("NewReader(%s): %v", name, err)
+				t.Fatalf("Reopen: %v", err)
 			}
-			for {
-				env, err := r.ReadCommandFrameV2()
-				if err == io.EOF {
-					break
-				}
-				if err != nil {
-					_ = r.Close()
-					t.Fatalf("ReadCommandFrameV2(%s): %v", name, err)
-				}
-				if env.Kind == commitlog.CommandKindDurablePrefixBarrier {
-					_ = r.Close()
-					t.Fatalf("unexpected CommandKindDurablePrefixBarrier frame (lsn=%d) in %s under active acceptedPrefix", env.LSN, name)
-				}
-				scannedFrames++
-			}
-			_ = r.Close()
-		}
-		if scannedFrames != gotAllocated {
-			t.Fatalf("scannedFrames=%d want %d", scannedFrames, gotAllocated)
-		}
-
-		// Reopen and verify all keys survived cleanly.
-		reopened, err := Open(opts)
-		if err != nil {
-			t.Fatalf("Reopen: %v", err)
-		}
-		defer func() { _ = reopened.Close() }()
-		for w := 0; w < workers; w++ {
-			for i := 0; i < opsPerWorker; i++ {
-				k := []byte(fmt.Sprintf("conc-%02d-%02d", w, i))
-				want := []byte(fmt.Sprintf("conc-val-%02d-%02d", w, i))
-				got, err := reopened.Get(k)
-				if err != nil || !bytes.Equal(got, want) {
-					t.Fatalf("reopened Get(%s)=%q err=%v want %q", k, got, err, want)
+			defer func() { _ = reopened.Close() }()
+			for w := 0; w < workers; w++ {
+				for i := 0; i < opsPerWorker; i++ {
+					k := []byte(fmt.Sprintf("conc-%02d-%02d", w, i))
+					want := []byte(fmt.Sprintf("conc-val-%02d-%02d", w, i))
+					got, err := reopened.Get(k)
+					if err != nil || !bytes.Equal(got, want) {
+						t.Fatalf("reopened Get(%s)=%q err=%v want %q", k, got, err, want)
+					}
 				}
 			}
-		}
+		})
 	})
 }

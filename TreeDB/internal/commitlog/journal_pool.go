@@ -348,10 +348,11 @@ func openCommandJournalPool(walDir string, opts CommandJournalPoolOptions, produ
 			if snapErr != nil {
 				return failOpen(fmt.Errorf("commitlog: verify opened active lane %d identity: %w", lane, snapErr), pool.lanes[:lane+1])
 			}
-			// On Linux, opening a zero-byte empty segment promotes it in place
-			// to a fresh fixed-WAL container via atomic rename; in all other
-			// cases the opened writer must hold the exact scanned inode.
-			promotedEmptyFixed := scan.activeLogicalSizeByLane[lane] == 0 && snap.FixedContainer && snap.ActiveBytes == 0
+			// On Unix, opening a zero-byte stream segment promotes it in place
+			// to a fresh fixed-WAL container via atomic rename; an already-fixed
+			// container (including one repaired to logical size 0) must still
+			// match the exact scanned/repaired physical inode.
+			promotedEmptyFixed := scan.activeZeroByteStreamByLane[lane] && snap.FixedContainer && snap.ActiveBytes == 0
 			if !promotedEmptyFixed && !rootpublication.SamePhysicalIdentity(scannedID, snap.ActiveIdentity) {
 				return failOpen(fmt.Errorf("commitlog: active lane %d segment identity changed between recovery scan and writer open", lane), pool.lanes[:lane+1])
 			}
@@ -366,13 +367,13 @@ type poolSuffixLSNRef struct {
 }
 
 type poolInitialScanResult struct {
-	observedMaxLSN          uint64
-	activeMaxByLane         map[int]uint64
-	activeIdentityByLane    map[int]rootpublication.StableIdentity
-	activeLogicalSizeByLane map[int]int64
-	unsyncedSuffix          map[uint64]poolSuffixLSNRef
-	skippedCovered          map[uint64]struct{}
-	closedHandles           map[string]*retainedClosedSegment
+	observedMaxLSN             uint64
+	activeMaxByLane            map[int]uint64
+	activeIdentityByLane       map[int]rootpublication.StableIdentity
+	activeZeroByteStreamByLane map[int]bool
+	unsyncedSuffix             map[uint64]poolSuffixLSNRef
+	skippedCovered             map[uint64]struct{}
+	closedHandles              map[string]*retainedClosedSegment
 }
 
 // scanCommandSegmentV2FromFile scans a command segment strictly from the
@@ -530,15 +531,30 @@ func commandJournalPoolInitialScan(
 	opts CommandJournalOptions,
 ) (poolInitialScanResult, error) {
 	res := poolInitialScanResult{
-		observedMaxLSN:          opts.InitialLSN,
-		activeMaxByLane:         make(map[int]uint64, len(activePaths)),
-		activeIdentityByLane:    make(map[int]rootpublication.StableIdentity, len(activePaths)),
-		activeLogicalSizeByLane: make(map[int]int64, len(activePaths)),
-		unsyncedSuffix:          make(map[uint64]poolSuffixLSNRef),
-		skippedCovered:          make(map[uint64]struct{}),
-		closedHandles:           make(map[string]*retainedClosedSegment),
+		observedMaxLSN:             opts.InitialLSN,
+		activeMaxByLane:            make(map[int]uint64, len(activePaths)),
+		activeIdentityByLane:       make(map[int]rootpublication.StableIdentity, len(activePaths)),
+		activeZeroByteStreamByLane: make(map[int]bool, len(activePaths)),
+		unsyncedSuffix:             make(map[uint64]poolSuffixLSNRef),
+		skippedCovered:             make(map[uint64]struct{}),
+		closedHandles:              make(map[string]*retainedClosedSegment),
 	}
+	type pendingTailRepair struct {
+		segName     string
+		targetLane  int
+		segFile     *os.File
+		completeEnd int64
+		isFixed     bool
+	}
+	var pendingRepairs []pendingTailRepair
 	cleanupHandles := func() {
+		for i := range pendingRepairs {
+			if pendingRepairs[i].segFile != nil {
+				_ = pendingRepairs[i].segFile.Close()
+				pendingRepairs[i].segFile = nil
+			}
+		}
+		pendingRepairs = nil
 		for _, h := range res.closedHandles {
 			_ = h.closeOnly()
 		}
@@ -549,6 +565,7 @@ func commandJournalPoolInitialScan(
 		return res, err
 	}
 	seenLSNs := make(map[uint64]poolSuffixLSNRef)
+	seenTailLSNs := make(map[uint64]struct{})
 	for _, seg := range segments {
 		targetLane, isTargetActive := activePaths[seg.path]
 		configuredLane := seg.lane < laneCount
@@ -588,6 +605,9 @@ func commandJournalPoolInitialScan(
 			if _, exists := seenLSNs[lsn]; exists {
 				return ErrCommandWALDuplicateLSN
 			}
+			if _, exists := seenTailLSNs[lsn]; exists {
+				return fmt.Errorf("%w: %w: duplicate lsn=%d", ErrCorrupt, ErrCommandWALDuplicateLSN, lsn)
+			}
 			lane := seg.lane
 			if !configuredLane {
 				lane = -1
@@ -610,6 +630,7 @@ func commandJournalPoolInitialScan(
 			cleanupHandles()
 			return res, fmt.Errorf("commitlog: scan command journal segment %s: %w", seg.name, err)
 		}
+		deferredRepair := false
 		if completeEnd < logicalSize {
 			coveredActiveTail := allowCoveredActiveTerminalTails && isTargetActive &&
 				(!typed || maxLSN <= opts.InitialLSN) && tailLSN != 0 && tailLSN <= opts.InitialLSN
@@ -618,50 +639,40 @@ func commandJournalPoolInitialScan(
 				cleanupHandles()
 				return res, fmt.Errorf("commitlog: incomplete command journal segment %s: valid=%d size=%d", seg.name, completeEnd, logicalSize)
 			}
-			if isFixed {
-				// Fixed-WAL containers cannot be truncated in place; atomically
-				// publish a fully synced replacement retaining complete extents
-				// and a zeroed reserve. Fails closed on platforms where atomic
-				// fixed-WAL publication is unsupported (e.g. Windows).
-				if truncErr := TruncateLogicalFile(&segFile, completeEnd); truncErr != nil {
-					_ = segFile.Close()
-					cleanupHandles()
-					return res, fmt.Errorf("commitlog: repair covered fixed command journal tail %s: %w", seg.name, truncErr)
-				}
-				repairedID, idErr := rootpublication.StableIdentityFromFile(segFile)
-				if idErr != nil {
-					_ = segFile.Close()
-					cleanupHandles()
-					return res, fmt.Errorf("commitlog: stat repaired active command segment %s: %w", seg.name, idErr)
-				}
-				res.activeIdentityByLane[targetLane] = repairedID
-			} else {
-				// Truncate and sync the covered stream terminal tail directly on the
-				// scanned descriptor so the reopened stream writer never appends
-				// after torn tail bytes.
-				if truncErr := segFile.Truncate(completeEnd); truncErr != nil {
-					_ = segFile.Close()
-					cleanupHandles()
-					return res, fmt.Errorf("commitlog: truncate covered command journal tail %s: %w", seg.name, truncErr)
-				}
-				if syncErr := segFile.Sync(); syncErr != nil {
-					_ = segFile.Close()
-					cleanupHandles()
-					return res, fmt.Errorf("commitlog: sync truncated command journal tail %s: %w", seg.name, syncErr)
-				}
+			// Reject any cross-lane duplicate LSN (whether against an already
+			// scanned complete frame or another lane's torn tail) BEFORE
+			// scheduling or publishing any tail repair.
+			if _, exists := seenLSNs[tailLSN]; exists {
+				_ = segFile.Close()
+				cleanupHandles()
+				return res, fmt.Errorf("%w: %w: duplicate lsn=%d in terminal tail %s", ErrCorrupt, ErrCommandWALDuplicateLSN, tailLSN, seg.name)
 			}
+			if _, exists := seenTailLSNs[tailLSN]; exists {
+				_ = segFile.Close()
+				cleanupHandles()
+				return res, fmt.Errorf("%w: %w: duplicate lsn=%d in terminal tail %s", ErrCorrupt, ErrCommandWALDuplicateLSN, tailLSN, seg.name)
+			}
+			seenTailLSNs[tailLSN] = struct{}{}
+			pendingRepairs = append(pendingRepairs, pendingTailRepair{
+				segName:     seg.name,
+				targetLane:  targetLane,
+				segFile:     segFile,
+				completeEnd: completeEnd,
+				isFixed:     isFixed,
+			})
+			deferredRepair = true
 			logicalSize = completeEnd
 		}
 		if closedPath != "" && hasSuffixLSN {
 			res.closedHandles[closedPath] = &retainedClosedSegment{path: closedPath, file: segFile}
-		} else {
+		} else if !deferredRepair {
 			_ = segFile.Close()
 		}
 		if typed && maxLSN > res.observedMaxLSN {
 			res.observedMaxLSN = maxLSN
 		}
 		if isTargetActive {
-			res.activeLogicalSizeByLane[targetLane] = logicalSize
+			res.activeZeroByteStreamByLane[targetLane] = !isFixed && logicalSize == 0
 			if typed && maxLSN > res.activeMaxByLane[targetLane] {
 				res.activeMaxByLane[targetLane] = maxLSN
 			}
@@ -690,6 +701,41 @@ func commandJournalPoolInitialScan(
 		if lsn == ^uint64(0) {
 			break
 		}
+	}
+	// Publish deferred covered active terminal tail repairs ONLY after all lanes
+	// have been scanned and global LSN uniqueness + contiguity are verified.
+	for i := range pendingRepairs {
+		rep := &pendingRepairs[i]
+		if rep.isFixed {
+			// Fixed-WAL containers cannot be truncated in place; atomically
+			// publish a fully synced replacement retaining complete extents
+			// and a zeroed reserve. Fails closed on platforms where atomic
+			// fixed-WAL publication is unsupported (e.g. Windows).
+			if truncErr := TruncateLogicalFile(&rep.segFile, rep.completeEnd); truncErr != nil {
+				cleanupHandles()
+				return res, fmt.Errorf("commitlog: repair covered fixed command journal tail %s: %w", rep.segName, truncErr)
+			}
+			repairedID, idErr := rootpublication.StableIdentityFromFile(rep.segFile)
+			if idErr != nil {
+				cleanupHandles()
+				return res, fmt.Errorf("commitlog: stat repaired active command segment %s: %w", rep.segName, idErr)
+			}
+			res.activeIdentityByLane[rep.targetLane] = repairedID
+		} else {
+			// Truncate and sync the covered stream terminal tail directly on the
+			// scanned descriptor so the reopened stream writer never appends
+			// after torn tail bytes.
+			if truncErr := rep.segFile.Truncate(rep.completeEnd); truncErr != nil {
+				cleanupHandles()
+				return res, fmt.Errorf("commitlog: truncate covered command journal tail %s: %w", rep.segName, truncErr)
+			}
+			if syncErr := rep.segFile.Sync(); syncErr != nil {
+				cleanupHandles()
+				return res, fmt.Errorf("commitlog: sync truncated command journal tail %s: %w", rep.segName, syncErr)
+			}
+		}
+		_ = rep.segFile.Close()
+		rep.segFile = nil
 	}
 	return res, nil
 }

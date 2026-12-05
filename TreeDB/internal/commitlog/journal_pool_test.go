@@ -2,6 +2,7 @@ package commitlog
 
 import (
 	"bytes"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"os"
@@ -12,6 +13,9 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/snissn/gomap/TreeDB/internal/crc"
+	"github.com/snissn/gomap/TreeDB/internal/rootpublication"
 )
 
 func testPoolEnvelope(payload []byte, durable bool) CommandEnvelope {
@@ -789,6 +793,366 @@ func TestCommandJournalPoolStreamCoveredAndUncoveredTerminalTail(t *testing.T) {
 	}
 	if err := reopened.Close(); err != nil {
 		t.Fatalf("Close reopened: %v", err)
+	}
+}
+
+func TestCommandJournalPoolRejectsCrossLaneDuplicateLSNInCoveredTornTail(t *testing.T) {
+	writeCompleteFrame := func(path string, lsn uint64) {
+		t.Helper()
+		w, err := NewWriter(path)
+		if err != nil {
+			t.Fatalf("NewWriter(%s): %v", filepath.Base(path), err)
+		}
+		payload := testRawKVPayload(t, fmt.Sprintf("dup-k-%d", lsn), "complete")
+		env := testPoolEnvelope(payload, true)
+		env.LSN = lsn
+		if err := w.AppendCommand(env); err != nil {
+			_ = w.Close()
+			t.Fatalf("AppendCommand(%d): %v", lsn, err)
+		}
+		if err := w.Close(); err != nil {
+			t.Fatalf("Close(%s): %v", filepath.Base(path), err)
+		}
+	}
+	writeTornFrame := func(path string, lsn uint64) {
+		t.Helper()
+		w, err := NewWriter(path)
+		if err != nil {
+			t.Fatalf("NewWriter(%s): %v", filepath.Base(path), err)
+		}
+		payload := testRawKVPayload(t, fmt.Sprintf("dup-torn-%d", lsn), strings.Repeat("x", 128))
+		env := testPoolEnvelope(payload, false)
+		env.LSN = lsn
+		if err := w.AppendCommand(env); err != nil {
+			_ = w.Close()
+			t.Fatalf("AppendCommand(torn %d): %v", lsn, err)
+		}
+		if err := w.Close(); err != nil {
+			t.Fatalf("Close(%s): %v", filepath.Base(path), err)
+		}
+		info, err := os.Stat(path)
+		if err != nil {
+			t.Fatalf("Stat(%s): %v", filepath.Base(path), err)
+		}
+		if err := os.Truncate(path, info.Size()-4); err != nil {
+			t.Fatalf("Truncate(%s): %v", filepath.Base(path), err)
+		}
+	}
+
+	for _, tc := range []struct {
+		name         string
+		completeLane int
+		tornLane     int
+	}{
+		{name: "complete_lane0_torn_lane1", completeLane: 0, tornLane: 1},
+		{name: "torn_lane0_complete_lane1", completeLane: 0, tornLane: 1},
+	} {
+		if tc.name == "torn_lane0_complete_lane1" {
+			tc.completeLane = 1
+			tc.tornLane = 0
+		}
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			completePath := filepath.Join(dir, CommandSegmentName(tc.completeLane, 1))
+			tornPath := filepath.Join(dir, CommandSegmentName(tc.tornLane, 1))
+			writeCompleteFrame(completePath, 2)
+			writeTornFrame(tornPath, 2)
+
+			origComplete, err := os.ReadFile(completePath)
+			if err != nil {
+				t.Fatalf("ReadFile complete: %v", err)
+			}
+			origTorn, err := os.ReadFile(tornPath)
+			if err != nil {
+				t.Fatalf("ReadFile torn: %v", err)
+			}
+
+			p, err := OpenCommandJournalPool(dir, CommandJournalPoolOptions{
+				CommandJournalOptions:           CommandJournalOptions{InitialLSN: 2},
+				Lanes:                           2,
+				AllowCoveredActiveTerminalTails: true,
+			})
+			if err == nil {
+				_ = p.Close()
+				t.Fatalf("expected cross-lane duplicate LSN error, got nil")
+			}
+			if !errors.Is(err, ErrCorrupt) || !errors.Is(err, ErrCommandWALDuplicateLSN) {
+				t.Fatalf("err=%v want both ErrCorrupt and ErrCommandWALDuplicateLSN", err)
+			}
+			afterComplete, err := os.ReadFile(completePath)
+			if err != nil || !bytes.Equal(afterComplete, origComplete) {
+				t.Fatalf("complete lane mutated on failed duplicate open (err=%v)", err)
+			}
+			afterTorn, err := os.ReadFile(tornPath)
+			if err != nil || !bytes.Equal(afterTorn, origTorn) {
+				t.Fatalf("torn lane mutated on failed duplicate open (err=%v)", err)
+			}
+		})
+	}
+}
+
+func TestCommandJournalPoolFixedWALRepairedToZeroStillEnforcesIdentity(t *testing.T) {
+	if !FixedWALCreationSupported() {
+		t.Skip("fixed-container publication is unsupported on this platform")
+	}
+	dir := t.TempDir()
+	poolOpts := CommandJournalPoolOptions{
+		CommandJournalOptions: CommandJournalOptions{SegmentTargetBytes: 256 << 10},
+		Lanes:                 2,
+	}
+	pool, err := openCommandJournalPool(dir, poolOpts, false)
+	if err != nil {
+		t.Fatalf("openCommandJournalPool: %v", err)
+	}
+	p0 := testRawKVPayload(t, "k0", "v0")
+	if _, _, err := pool.AppendCommandOnLane(0, testPoolEnvelope(p0, true), CommandAppendOptions{
+		ImmutableHooks: true,
+		TrustedPayload: true,
+	}, true, nil, nil); err != nil {
+		_ = pool.Close()
+		t.Fatalf("append lane 0: %v", err)
+	}
+	// Write ONLY one relaxed frame on lane 1 so repairing it yields logical size 0.
+	p1 := testRawKVPayload(t, "k1-only", strings.Repeat("a", 8<<10))
+	tailLSN, _, err := pool.AppendCommandOnLane(1, testPoolEnvelope(p1, false), CommandAppendOptions{
+		ImmutableHooks: true,
+		TrustedPayload: true,
+	}, false, nil, nil)
+	if err != nil {
+		_ = pool.Close()
+		t.Fatalf("append lane 1: %v", err)
+	}
+	lane1Path := pool.LanePath(1)
+	if err := pool.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	f, err := os.Open(lane1Path)
+	if err != nil {
+		t.Fatalf("open lane 1: %v", err)
+	}
+	state, _, err := loadFixedWAL(f)
+	_ = f.Close()
+	if err != nil || len(state.extents) != 1 {
+		t.Fatalf("loadFixedWAL lane 1: state=%v err=%v", state, err)
+	}
+	ext := state.extents[0]
+	image, err := os.ReadFile(lane1Path)
+	if err != nil {
+		t.Fatalf("ReadFile lane 1: %v", err)
+	}
+	image[ext.physical+fixedWALWitnessSize+ext.length-1] ^= 0xff
+	clear(image[ext.end-fixedWALWitnessSize : ext.end])
+	if err := os.WriteFile(lane1Path, image, 0o600); err != nil {
+		t.Fatalf("WriteFile torn lane 1: %v", err)
+	}
+
+	// Swap lane 1's inode between scan/repair (which repairs it to logical 0)
+	// and writer open: must still fail with segment identity mismatch.
+	prevHook := testPoolBeforeOpenActiveLane
+	t.Cleanup(func() { testPoolBeforeOpenActiveLane = prevHook })
+	testPoolBeforeOpenActiveLane = func(lane int, path string) {
+		if lane != 1 {
+			return
+		}
+		data, readErr := os.ReadFile(path)
+		if readErr != nil {
+			t.Errorf("read %s: %v", path, readErr)
+			return
+		}
+		backup := filepath.Join(filepath.Dir(path), fmt.Sprintf("backup-repaired-zero-%d", time.Now().UnixNano()))
+		if err := os.Rename(path, backup); err != nil {
+			t.Errorf("rename %s: %v", path, err)
+			return
+		}
+		if err := os.WriteFile(path, data, 0o600); err != nil {
+			t.Errorf("write replacement %s: %v", path, err)
+		}
+	}
+
+	reopenOpts := poolOpts
+	reopenOpts.InitialLSN = tailLSN
+	reopenOpts.AllowCoveredActiveTerminalTails = true
+	reopened, err := openCommandJournalPool(dir, reopenOpts, false)
+	if err == nil {
+		_ = reopened.Close()
+		t.Fatalf("expected identity mismatch after swapping fixed-WAL container repaired to logical size 0")
+	}
+	if !strings.Contains(err.Error(), "segment identity changed") {
+		t.Fatalf("err=%v want segment identity changed", err)
+	}
+}
+
+func TestCommandJournalPoolFixedWALInteriorIncompleteExtentFailsClosed(t *testing.T) {
+	if !FixedWALCreationSupported() {
+		t.Skip("fixed-container publication is unsupported on this platform")
+	}
+	dir := t.TempDir()
+	poolOpts := CommandJournalPoolOptions{
+		CommandJournalOptions: CommandJournalOptions{SegmentTargetBytes: 256 << 10},
+		Lanes:                 1,
+	}
+	pool, err := openCommandJournalPool(dir, poolOpts, false)
+	if err != nil {
+		t.Fatalf("openCommandJournalPool: %v", err)
+	}
+	p1 := testRawKVPayload(t, "interior-1", strings.Repeat("b", 4<<10))
+	if _, _, err := pool.AppendCommandOnLane(0, testPoolEnvelope(p1, false), CommandAppendOptions{
+		ImmutableHooks: true,
+		TrustedPayload: true,
+	}, false, nil, nil); err != nil {
+		_ = pool.Close()
+		t.Fatalf("append 1: %v", err)
+	}
+	p2 := testRawKVPayload(t, "after-2", "intact-tail")
+	lsn2, _, err := pool.AppendCommandOnLane(0, testPoolEnvelope(p2, true), CommandAppendOptions{
+		ImmutableHooks: true,
+		TrustedPayload: true,
+	}, true, nil, nil)
+	if err != nil {
+		_ = pool.Close()
+		t.Fatalf("append 2: %v", err)
+	}
+	segPath := pool.LanePath(0)
+	if err := pool.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	// Corrupt extent 0 (interior!) into a recognizable incomplete relaxed extent
+	// while leaving extent 1 intact.
+	f, err := os.Open(segPath)
+	if err != nil {
+		t.Fatalf("open seg: %v", err)
+	}
+	state, _, err := loadFixedWAL(f)
+	_ = f.Close()
+	if err != nil || len(state.extents) != 2 {
+		t.Fatalf("loadFixedWAL: state=%v err=%v", state, err)
+	}
+	firstExt := state.extents[0]
+	image, err := os.ReadFile(segPath)
+	if err != nil {
+		t.Fatalf("ReadFile: %v", err)
+	}
+	image[firstExt.physical+fixedWALWitnessSize+firstExt.length-1] ^= 0xff
+	clear(image[firstExt.end-fixedWALWitnessSize : firstExt.end])
+	if err := os.WriteFile(segPath, image, 0o600); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+
+	reopenOpts := poolOpts
+	reopenOpts.InitialLSN = lsn2
+	reopenOpts.AllowCoveredActiveTerminalTails = true
+	if reopened, err := openCommandJournalPool(dir, reopenOpts, false); err == nil {
+		_ = reopened.Close()
+		t.Fatalf("expected ErrCorrupt for interior incomplete fixed-WAL extent, got nil")
+	} else if !errors.Is(err, ErrCorrupt) {
+		t.Fatalf("err=%v want ErrCorrupt", err)
+	}
+	after, err := os.ReadFile(segPath)
+	if err != nil || !bytes.Equal(after, image) {
+		t.Fatalf("interior incomplete fixed-WAL reopen mutated file (err=%v)", err)
+	}
+}
+
+// buildSyntheticFixedWALWithIncompleteTail constructs a valid fixed-WAL
+// container byte image in pure Go (no Unix syscalls required) containing a
+// single recognizable incomplete relaxed extent for lsn.
+func buildSyntheticFixedWALWithIncompleteTail(t *testing.T, lsn uint64) []byte {
+	t.Helper()
+	payload := testRawKVPayload(t, "synth-fixed-k", strings.Repeat("f", 256))
+	env := testPoolEnvelope(payload, false)
+	env.LSN = lsn
+	encoded, err := EncodeCommandFrameV2(env)
+	if err != nil {
+		t.Fatalf("EncodeCommandFrameV2: %v", err)
+	}
+	frame := make([]byte, segmentHeaderSize+len(encoded))
+	binary.LittleEndian.PutUint32(frame[0:4], uint32(len(encoded)))
+	binary.LittleEndian.PutUint32(frame[4:8], crc.Checksum(encoded))
+	copy(frame[segmentHeaderSize:], encoded)
+	wantExtentCRC := crc.Checksum(frame)
+
+	const capacity = int64(256 << 10)
+	image := make([]byte, capacity)
+	var identity [16]byte
+	for i := range identity {
+		identity[i] = byte(i + 1)
+	}
+	copy(image[0:8], fixedWALMagic[:])
+	copy(image[8:24], identity[:])
+	binary.LittleEndian.PutUint64(image[24:32], uint64(capacity))
+	binary.LittleEndian.PutUint32(image[32:36], crc.Checksum(image[:32]))
+
+	pos := int64(fixedWALHeaderSize)
+	end := fixedWALAlign(pos+fixedWALWitnessSize+int64(len(frame))) + fixedWALWitnessSize
+	hdr := image[pos : pos+fixedWALWitnessSize]
+	copy(hdr[0:8], fixedWALExtentMagic[:])
+	copy(hdr[8:24], identity[:])
+	binary.LittleEndian.PutUint64(hdr[24:32], uint64(pos))
+	binary.LittleEndian.PutUint64(hdr[32:40], 0)
+	binary.LittleEndian.PutUint64(hdr[40:48], uint64(len(frame)))
+	binary.LittleEndian.PutUint64(hdr[48:56], uint64(end))
+	binary.LittleEndian.PutUint64(hdr[56:64], lsn)
+	binary.LittleEndian.PutUint64(hdr[64:72], lsn)
+	binary.LittleEndian.PutUint32(hdr[72:76], wantExtentCRC)
+	binary.LittleEndian.PutUint32(hdr[92:96], crc.Checksum(hdr[:92]))
+
+	copy(image[pos+fixedWALWitnessSize:], frame)
+	// Corrupt final payload byte and leave footer all-zero so loadFixedWAL
+	// classifies this extent as CommandWALIncompleteFrame.
+	image[pos+fixedWALWitnessSize+int64(len(frame))-1] ^= 0xff
+	return image
+}
+
+func TestCommandJournalPoolFixedWALCoveredTailCrossPlatform(t *testing.T) {
+	dir := t.TempDir()
+	segPath := filepath.Join(dir, CommandSegmentName(0, 1))
+	image := buildSyntheticFixedWALWithIncompleteTail(t, 1)
+	if err := os.WriteFile(segPath, image, 0o600); err != nil {
+		t.Fatalf("WriteFile synthetic fixed WAL: %v", err)
+	}
+
+	opts := CommandJournalPoolOptions{
+		CommandJournalOptions: CommandJournalOptions{
+			SegmentTargetBytes: 256 << 10,
+			InitialLSN:         1,
+		},
+		Lanes:                           1,
+		AllowCoveredActiveTerminalTails: true,
+	}
+	pool, err := openCommandJournalPool(dir, opts, false)
+	if !FixedWALCreationSupported() {
+		if err == nil {
+			_ = pool.Close()
+			t.Fatalf("expected fail-closed error on unsupported platform, got nil")
+		}
+		if !errors.Is(err, rootpublication.ErrNamespacePersistenceUnsupported) {
+			t.Fatalf("err=%v want ErrNamespacePersistenceUnsupported", err)
+		}
+		after, readErr := os.ReadFile(segPath)
+		if readErr != nil || !bytes.Equal(after, image) {
+			t.Fatalf("unsupported platform mutated synthetic fixed WAL (err=%v)", readErr)
+		}
+		return
+	}
+	if err != nil {
+		t.Fatalf("openCommandJournalPool on supported platform failed: %v", err)
+	}
+	if err := pool.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	f, err := os.Open(segPath)
+	if err != nil {
+		t.Fatalf("open repaired: %v", err)
+	}
+	state, _, err := loadFixedWAL(f)
+	_ = f.Close()
+	if err != nil {
+		t.Fatalf("loadFixedWAL repaired: %v", err)
+	}
+	if len(state.incomplete) != 0 || state.logical != 0 {
+		t.Fatalf("repaired state incomplete=%d logical=%d want 0, 0", len(state.incomplete), state.logical)
 	}
 }
 
