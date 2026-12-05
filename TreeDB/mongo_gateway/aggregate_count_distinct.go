@@ -7,6 +7,7 @@ import (
 	"math"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/snissn/gomap/TreeDB/collections"
 	"github.com/snissn/gomap/TreeDB/mongo_gateway/wire"
@@ -21,15 +22,55 @@ const (
 
 var errMongoAggregateStageLimit = errors.New("Mongo gateway aggregate pipeline stage limit exceeded")
 
+func applyCommandMaxTimeMS(ctx context.Context, command wire.Document) (context.Context, context.CancelFunc, error) {
+	elements, err := bson.Raw(command).Elements()
+	if err != nil {
+		return ctx, func() {}, err
+	}
+	seen := 0
+	for _, elem := range elements {
+		if elem.Key() == "maxTimeMS" {
+			seen++
+			if seen > 1 {
+				return ctx, func() {}, errors.New(`Mongo command contains duplicate "maxTimeMS"`)
+			}
+		}
+	}
+	maxTimeMS, present, err := optionalPositiveIntFieldWithPresence(command, "maxTimeMS")
+	if err != nil {
+		return ctx, func() {}, err
+	}
+	if !present {
+		return ctx, func() {}, nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	timeoutCtx, cancel := context.WithTimeout(ctx, time.Duration(maxTimeMS)*time.Millisecond)
+	return timeoutCtx, cancel, nil
+}
+
+func readCommandError(ctx context.Context, err error) (wire.Document, error) {
+	if errors.Is(err, context.DeadlineExceeded) || (ctx != nil && errors.Is(ctx.Err(), context.DeadlineExceeded)) {
+		return commandError(commandCodeMaxTimeMSExpired, "MaxTimeMSExpired", "operation exceeded time limit")
+	}
+	return commandError(commandCodeBadValue, "BadValue", err.Error())
+}
+
 func (s *Server) countResponse(ctx context.Context, command wire.Document) (wire.Document, error) {
 	if doc, rejected, err := rejectUnsupportedReadConcern(command); rejected {
 		return doc, err
 	}
 	if err := validateMongoReadCommandFields(command, "count", map[string]struct{}{
-		"count": {}, "query": {}, "skip": {}, "limit": {}, "readConcern": {},
+		"count": {}, "query": {}, "skip": {}, "limit": {}, "readConcern": {}, "maxTimeMS": {},
 	}); err != nil {
 		return commandError(commandCodeBadValue, "BadValue", err.Error())
 	}
+	ctx, cancel, err := applyCommandMaxTimeMS(ctx, command)
+	if err != nil {
+		return commandError(commandCodeBadValue, "BadValue", err.Error())
+	}
+	defer cancel()
 	_, _, name, doc, err := s.mongoCollectionReadCommand(command, "count")
 	if err != nil || doc != nil {
 		return doc, err
@@ -46,21 +87,27 @@ func (s *Server) countResponse(ctx context.Context, command wire.Document) (wire
 	if err != nil {
 		return commandError(commandCodeBadValue, "BadValue", err.Error())
 	}
+	if ctx != nil && ctx.Err() != nil {
+		return readCommandError(ctx, ctx.Err())
+	}
 	col, err := s.openCollectionCached(name)
 	if errors.Is(err, collections.ErrCollectionNotFound) {
 		return marshalDocument(bson.D{{Key: "n", Value: int64(0)}, {Key: "ok", Value: 1.0}})
 	}
 	if err != nil {
-		return commandError(commandCodeBadValue, "BadValue", err.Error())
+		return readCommandError(ctx, err)
 	}
 	if n, handled, err := tryCoveringCount(ctx, col, predicates, orBranches, norBranches, int(skip), int(limit), s.maxFindScanDocuments()); err != nil {
-		return commandError(commandCodeBadValue, "BadValue", err.Error())
+		return readCommandError(ctx, err)
 	} else if handled {
 		return marshalDocument(bson.D{{Key: "n", Value: n}, {Key: "ok", Value: 1.0}})
 	}
 	result, err := s.executeFind(col, finalizeFindPlan(findPlan{predicates: predicates, orBranches: orBranches, norBranches: norBranches, skip: skip, limit: limit}))
 	if err != nil {
-		return commandError(commandCodeBadValue, "BadValue", err.Error())
+		return readCommandError(ctx, err)
+	}
+	if ctx != nil && ctx.Err() != nil {
+		return readCommandError(ctx, ctx.Err())
 	}
 	return marshalDocument(bson.D{{Key: "n", Value: int64(len(result.docs))}, {Key: "ok", Value: 1.0}})
 }
@@ -70,10 +117,15 @@ func (s *Server) distinctResponse(ctx context.Context, command wire.Document) (w
 		return doc, err
 	}
 	if err := validateMongoReadCommandFields(command, "distinct", map[string]struct{}{
-		"distinct": {}, "key": {}, "query": {}, "readConcern": {},
+		"distinct": {}, "key": {}, "query": {}, "readConcern": {}, "maxTimeMS": {},
 	}); err != nil {
 		return commandError(commandCodeBadValue, "BadValue", err.Error())
 	}
+	ctx, cancel, err := applyCommandMaxTimeMS(ctx, command)
+	if err != nil {
+		return commandError(commandCodeBadValue, "BadValue", err.Error())
+	}
+	defer cancel()
 	_, _, name, doc, err := s.mongoCollectionReadCommand(command, "distinct")
 	if err != nil || doc != nil {
 		return doc, err
@@ -93,25 +145,34 @@ func (s *Server) distinctResponse(ctx context.Context, command wire.Document) (w
 	if err != nil {
 		return commandError(commandCodeBadValue, "BadValue", err.Error())
 	}
+	if ctx != nil && ctx.Err() != nil {
+		return readCommandError(ctx, ctx.Err())
+	}
 	col, err := s.openCollectionCached(name)
 	if errors.Is(err, collections.ErrCollectionNotFound) {
 		return marshalDocument(bson.D{{Key: "values", Value: bson.A{}}, {Key: "ok", Value: 1.0}})
 	}
 	if err != nil {
-		return commandError(commandCodeBadValue, "BadValue", err.Error())
+		return readCommandError(ctx, err)
 	}
 	if values, handled, err := tryCoveringDistinct(ctx, col, field, predicates, orBranches, norBranches, s.maxFindScanDocuments(), s.maxFindBatchBytes()); err != nil {
-		return commandError(commandCodeBadValue, "BadValue", err.Error())
+		return readCommandError(ctx, err)
 	} else if handled {
 		return marshalDocument(bson.D{{Key: "values", Value: values}, {Key: "ok", Value: 1.0}})
 	}
 	result, err := s.executeFind(col, finalizeFindPlan(findPlan{predicates: predicates, orBranches: orBranches, norBranches: norBranches}))
 	if err != nil {
-		return commandError(commandCodeBadValue, "BadValue", err.Error())
+		return readCommandError(ctx, err)
+	}
+	if ctx != nil && ctx.Err() != nil {
+		return readCommandError(ctx, ctx.Err())
 	}
 	values, err := s.distinctValues(result.docs, field)
 	if err != nil {
-		return commandError(commandCodeBadValue, "BadValue", err.Error())
+		return readCommandError(ctx, err)
+	}
+	if ctx != nil && ctx.Err() != nil {
+		return readCommandError(ctx, ctx.Err())
 	}
 	return marshalDocument(bson.D{{Key: "values", Value: values}, {Key: "ok", Value: 1.0}})
 }
@@ -232,10 +293,15 @@ func (s *Server) aggregateResponse(ctx context.Context, command wire.Document, c
 		return doc, err
 	}
 	if err := validateMongoReadCommandFields(command, "aggregate", map[string]struct{}{
-		"aggregate": {}, "pipeline": {}, "cursor": {}, "readConcern": {},
+		"aggregate": {}, "pipeline": {}, "cursor": {}, "readConcern": {}, "maxTimeMS": {},
 	}); err != nil {
 		return commandError(commandCodeBadValue, "BadValue", err.Error())
 	}
+	ctx, cancel, err := applyCommandMaxTimeMS(ctx, command)
+	if err != nil {
+		return commandError(commandCodeBadValue, "BadValue", err.Error())
+	}
+	defer cancel()
 	pipeline, err := commandBoundedDocumentArray(command, "pipeline", mongoAggregateMaxStages)
 	if err != nil {
 		if errors.Is(err, errMongoAggregateStageLimit) {
@@ -264,6 +330,9 @@ func (s *Server) aggregateResponse(ctx context.Context, command wire.Document, c
 	if _, err := normalizeBatchSize(int(batchSize), batchSizeSet, defaultCursorBatchSize); err != nil {
 		return commandError(commandCodeBadValue, "BadValue", err.Error())
 	}
+	if ctx != nil && ctx.Err() != nil {
+		return readCommandError(ctx, ctx.Err())
+	}
 	if aggregatePipelineNeedsQueryIR(pipeline) {
 		compiled, err := s.compileMongoAggregatePipeline(db, collection, name, pipeline, cursorOwner)
 		if err != nil {
@@ -277,11 +346,14 @@ func (s *Server) aggregateResponse(ctx context.Context, command wire.Document, c
 			return marshalCursorResponse(db, collection, bson.A{})
 		}
 		if err != nil {
-			return commandError(commandCodeBadValue, "BadValue", err.Error())
+			return readCommandError(ctx, err)
 		}
 		docs, _, _, err := s.executeCompiledMongoAggregate(ctx, col, db, compiled)
 		if err != nil {
-			return commandError(commandCodeBadValue, "BadValue", err.Error())
+			return readCommandError(ctx, err)
+		}
+		if ctx != nil && ctx.Err() != nil {
+			return readCommandError(ctx, ctx.Err())
 		}
 		ns := db + "." + collection
 		cursorID, firstBatch, err := s.openCursor(ns, docs, compiledProjection{}, int(batchSize), batchSizeSet, defaultCursorBatchSize, cursorOwner)
@@ -299,7 +371,7 @@ func (s *Server) aggregateResponse(ctx context.Context, command wire.Document, c
 		return marshalCursorResponse(db, collection, bson.A{})
 	}
 	if err != nil {
-		return commandError(commandCodeBadValue, "BadValue", err.Error())
+		return readCommandError(ctx, err)
 	}
 	plan := findPlan{}
 	consumed := 0
@@ -323,7 +395,7 @@ func (s *Server) aggregateResponse(ctx context.Context, command wire.Document, c
 	stages = stages[consumed:]
 	if len(stages) == 1 && (stages[0].name == "$count" || stages[0].name == "$group") && plan.sort.field == "" && len(plan.sort.terms) == 0 {
 		if n, handled, err := tryCoveringCount(ctx, col, plan.predicates, plan.orBranches, plan.norBranches, int(plan.skip), int(plan.limit), s.maxFindScanDocuments()); err != nil {
-			return commandError(commandCodeBadValue, "BadValue", err.Error())
+			return readCommandError(ctx, err)
 		} else if handled {
 			var countDocs []wire.Document
 			if n > 0 {
@@ -349,11 +421,17 @@ func (s *Server) aggregateResponse(ctx context.Context, command wire.Document, c
 	}
 	result, err := s.executeFind(col, plan)
 	if err != nil {
-		return commandError(commandCodeBadValue, "BadValue", err.Error())
+		return readCommandError(ctx, err)
+	}
+	if ctx != nil && ctx.Err() != nil {
+		return readCommandError(ctx, ctx.Err())
 	}
 	docs, err := executeAggregateStages(result.docs, stages)
 	if err != nil {
-		return commandError(commandCodeBadValue, "BadValue", err.Error())
+		return readCommandError(ctx, err)
+	}
+	if ctx != nil && ctx.Err() != nil {
+		return readCommandError(ctx, ctx.Err())
 	}
 	ns := db + "." + collection
 	cursorID, firstBatch, err := s.openCursor(ns, docs, compiledProjection{}, int(batchSize), batchSizeSet, defaultCursorBatchSize, cursorOwner)

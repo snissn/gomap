@@ -314,16 +314,16 @@ func TestMongoAggregateCountDistinctRejectUnsupportedSurface(t *testing.T) {
 			{Key: "$db", Value: "app"},
 		}},
 		{name: "count option", command: bson.D{{Key: "count", Value: "users"}, {Key: "hint", Value: "_id_"}, {Key: "$db", Value: "app"}}},
-		{name: "count max time", command: bson.D{{Key: "count", Value: "users"}, {Key: "maxTimeMS", Value: int64(1)}, {Key: "$db", Value: "app"}}},
+		{name: "count max time negative", command: bson.D{{Key: "count", Value: "users"}, {Key: "maxTimeMS", Value: int64(-1)}, {Key: "$db", Value: "app"}}},
 		{name: "distinct empty", command: bson.D{{Key: "distinct", Value: "users"}, {Key: "key", Value: ""}, {Key: "$db", Value: "app"}}, want: "FailedToParse"},
 		{name: "distinct dotted", command: bson.D{{Key: "distinct", Value: "users"}, {Key: "key", Value: "profile.city"}, {Key: "$db", Value: "app"}}},
 		{name: "distinct option", command: bson.D{{Key: "distinct", Value: "users"}, {Key: "key", Value: "city"}, {Key: "collation", Value: bson.D{}}, {Key: "$db", Value: "app"}}},
-		{name: "distinct max time", command: bson.D{{Key: "distinct", Value: "users"}, {Key: "key", Value: "city"}, {Key: "maxTimeMS", Value: int64(1)}, {Key: "$db", Value: "app"}}},
-		{name: "aggregate max time", command: bson.D{
+		{name: "distinct max time zero", command: bson.D{{Key: "distinct", Value: "users"}, {Key: "key", Value: "city"}, {Key: "maxTimeMS", Value: int64(0)}, {Key: "$db", Value: "app"}}},
+		{name: "aggregate max time non-numeric", command: bson.D{
 			{Key: "aggregate", Value: "users"},
 			{Key: "pipeline", Value: bson.A{}},
 			{Key: "cursor", Value: bson.D{}},
-			{Key: "maxTimeMS", Value: int64(1)},
+			{Key: "maxTimeMS", Value: "fast"},
 			{Key: "$db", Value: "app"},
 		}},
 	}
@@ -626,4 +626,115 @@ func TestMongoAggregateCountDistinctCommandWALValueLogPointersReopen(t *testing.
 	if n, ok := batch[0].Lookup("n").Int64OK(); !ok || n != 2 {
 		t.Fatalf("reopened aggregate n=%d ok=%v", n, ok)
 	}
+}
+
+func TestMongoAggregateCountDistinctMaxTimeMS(t *testing.T) {
+	server := newMongoCompatibilityMatrixServer(t)
+
+	// 1. Valid positive maxTimeMS succeeds on count, distinct, and aggregate.
+	assertOK(t, serveCommand(t, server, 501, bson.D{
+		{Key: "count", Value: "users"},
+		{Key: "query", Value: bson.D{{Key: "active", Value: true}}},
+		{Key: "maxTimeMS", Value: int32(5000)},
+		{Key: "$db", Value: "app"},
+	}))
+	assertOK(t, serveCommand(t, server, 502, bson.D{
+		{Key: "distinct", Value: "users"},
+		{Key: "key", Value: "city"},
+		{Key: "maxTimeMS", Value: int64(5000)},
+		{Key: "$db", Value: "app"},
+	}))
+	assertOK(t, serveCommand(t, server, 503, bson.D{
+		{Key: "aggregate", Value: "users"},
+		{Key: "pipeline", Value: bson.A{bson.D{{Key: "$match", Value: bson.D{{Key: "active", Value: true}}}}}},
+		{Key: "cursor", Value: bson.D{}},
+		{Key: "maxTimeMS", Value: float64(5000)},
+		{Key: "$db", Value: "app"},
+	}))
+
+	// 2. Invalid maxTimeMS values (negative, zero, non-numeric, non-integral float, overflow, duplicate) return BadValue.
+	invalidValues := []any{int32(-5), int64(0), "100", 1.5, true, int64(1 << 40)}
+	for i, val := range invalidValues {
+		assertCommandError(t, serveCommand(t, server, int32(510+i*3), bson.D{
+			{Key: "count", Value: "users"},
+			{Key: "maxTimeMS", Value: val},
+			{Key: "$db", Value: "app"},
+		}), "BadValue")
+		assertCommandError(t, serveCommand(t, server, int32(511+i*3), bson.D{
+			{Key: "distinct", Value: "users"},
+			{Key: "key", Value: "city"},
+			{Key: "maxTimeMS", Value: val},
+			{Key: "$db", Value: "app"},
+		}), "BadValue")
+		assertCommandError(t, serveCommand(t, server, int32(512+i*3), bson.D{
+			{Key: "aggregate", Value: "users"},
+			{Key: "pipeline", Value: bson.A{}},
+			{Key: "cursor", Value: bson.D{}},
+			{Key: "maxTimeMS", Value: val},
+			{Key: "$db", Value: "app"},
+		}), "BadValue")
+	}
+	assertCommandError(t, serveCommand(t, server, 540, bson.D{
+		{Key: "count", Value: "users"},
+		{Key: "maxTimeMS", Value: int32(100)},
+		{Key: "maxTimeMS", Value: int32(200)},
+		{Key: "$db", Value: "app"},
+	}), "BadValue")
+
+	// 3. applyCommandMaxTimeMS shortens (and never lengthens) an existing context deadline.
+	shortParent, cancelShort := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancelShort()
+	shortCtx, cancelShortCmd, err := applyCommandMaxTimeMS(shortParent, mustDocument(t, bson.D{{Key: "count", Value: "users"}, {Key: "maxTimeMS", Value: int32(10_000)}}))
+	if err != nil {
+		t.Fatalf("applyCommandMaxTimeMS(long over short parent): %v", err)
+	}
+	defer cancelShortCmd()
+	if dl, ok := shortCtx.Deadline(); !ok || time.Until(dl) > 200*time.Millisecond {
+		t.Fatalf("expected parent 50ms deadline to be preserved, got remaining=%v ok=%v", time.Until(dl), ok)
+	}
+	cmdShortCtx, cancelCmdShort, err := applyCommandMaxTimeMS(context.Background(), mustDocument(t, bson.D{{Key: "count", Value: "users"}, {Key: "maxTimeMS", Value: int32(25)}}))
+	if err != nil {
+		t.Fatalf("applyCommandMaxTimeMS(25ms): %v", err)
+	}
+	defer cancelCmdShort()
+	if dl, ok := cmdShortCtx.Deadline(); !ok || time.Until(dl) > 200*time.Millisecond {
+		t.Fatalf("expected ~25ms deadline, got remaining=%v ok=%v", time.Until(dl), ok)
+	}
+
+	// 4. Expired deadline maps cleanly to MaxTimeMSExpired (code 50) on count, distinct, and aggregate.
+	expiredCtx, cancelExpired := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+	defer cancelExpired()
+
+	countExpired, err := server.countResponse(expiredCtx, mustDocument(t, bson.D{
+		{Key: "count", Value: "users"},
+		{Key: "maxTimeMS", Value: int32(5000)},
+		{Key: "$db", Value: "app"},
+	}))
+	if err != nil {
+		t.Fatalf("countResponse(expired): %v", err)
+	}
+	assertCommandErrorCode(t, bson.Raw(countExpired), commandCodeMaxTimeMSExpired, "MaxTimeMSExpired")
+
+	distinctExpired, err := server.distinctResponse(expiredCtx, mustDocument(t, bson.D{
+		{Key: "distinct", Value: "users"},
+		{Key: "key", Value: "city"},
+		{Key: "maxTimeMS", Value: int32(5000)},
+		{Key: "$db", Value: "app"},
+	}))
+	if err != nil {
+		t.Fatalf("distinctResponse(expired): %v", err)
+	}
+	assertCommandErrorCode(t, bson.Raw(distinctExpired), commandCodeMaxTimeMSExpired, "MaxTimeMSExpired")
+
+	aggExpired, err := server.aggregateResponse(expiredCtx, mustDocument(t, bson.D{
+		{Key: "aggregate", Value: "users"},
+		{Key: "pipeline", Value: bson.A{bson.D{{Key: "$match", Value: bson.D{{Key: "active", Value: true}}}}}},
+		{Key: "cursor", Value: bson.D{}},
+		{Key: "maxTimeMS", Value: int32(5000)},
+		{Key: "$db", Value: "app"},
+	}), 0)
+	if err != nil {
+		t.Fatalf("aggregateResponse(expired): %v", err)
+	}
+	assertCommandErrorCode(t, bson.Raw(aggExpired), commandCodeMaxTimeMSExpired, "MaxTimeMSExpired")
 }

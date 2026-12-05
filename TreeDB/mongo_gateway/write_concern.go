@@ -236,7 +236,7 @@ func (s *Server) StandaloneWriteConcernStats() StandaloneWriteConcernStats {
 
 func standaloneWriteCommand(name string) bool {
 	switch name {
-	case "commitTransaction", "create", "createIndexes", "createUser", "delete", "drop", "dropDatabase", "dropIndexes", "dropUser", "findAndModify", "insert", "update", "updateUser":
+	case "commitTransaction", "create", "createIndexes", "createUser", "delete", "drop", "dropDatabase", "dropIndexes", "dropUser", "findAndModify", "insert", "renameCollection", "update", "updateUser":
 		return true
 	default:
 		return false

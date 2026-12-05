@@ -701,7 +701,7 @@ func commandAuthorizationTarget(name string, command wire.Document) (authorizati
 	case "hostInfo":
 		target.privilege = authorizationServerAdmin
 		return target, nil
-	case "serverStatus", "top":
+	case "serverStatus", "top", "renameCollection":
 		target.privilege = authorizationServerAdmin
 		return target, nil
 	case "listDatabases":

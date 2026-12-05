@@ -338,6 +338,7 @@ func TestAuthorizationEverySupportedCommandHasExplicitPrivilege(t *testing.T) {
 		"collStats":         authorizationMetadataRead,
 		"drop":              authorizationDBAdmin,
 		"dropDatabase":      authorizationDBAdmin,
+		"renameCollection":  authorizationServerAdmin,
 		"listCommands":      authorizationPublic,
 		"startSession":      authorizationPublic,
 		"refreshSessions":   authorizationPublic,

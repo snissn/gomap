@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"errors"
+	"fmt"
 	"sort"
 	"strings"
 
@@ -91,6 +92,111 @@ func (s *Server) dropDatabaseResponse(_ context.Context, command wire.Document) 
 		{Key: "dropped", Value: db},
 		{Key: "ok", Value: 1.0},
 	})
+}
+
+func validateRenameCollectionCommand(command wire.Document) error {
+	elements, err := bson.Raw(command).Elements()
+	if err != nil {
+		return err
+	}
+	for _, elem := range elements {
+		key, err := elem.KeyErr()
+		if err != nil {
+			return err
+		}
+		switch key {
+		case "renameCollection", "to", "dropTarget",
+			"$db", "$clusterTime", "$readPreference", "lsid", "comment", "writeConcern",
+			"apiVersion", "apiStrict", "apiDeprecationErrors":
+			continue
+		default:
+			return fmt.Errorf("Mongo gateway renameCollection does not support option %q", key)
+		}
+	}
+	return nil
+}
+
+func parseRenameNamespace(ns string) (string, error) {
+	idx := strings.IndexByte(ns, '.')
+	if idx <= 0 || idx >= len(ns)-1 {
+		return "", fmt.Errorf("invalid namespace %q: expected <db>.<collection>", ns)
+	}
+	db := ns[:idx]
+	collection := ns[idx+1:]
+	if strings.HasPrefix(collection, "system.") || strings.ContainsAny(collection, "\x00$") {
+		return "", fmt.Errorf("invalid namespace %q: system or reserved collection name is not allowed", ns)
+	}
+	name, err := gatewayCollectionName(db, collection)
+	if err != nil {
+		return "", err
+	}
+	return name, nil
+}
+
+func (s *Server) renameCollectionResponse(_ context.Context, command wire.Document) (wire.Document, error) {
+	if s.clusterSubmitterConfigured() {
+		return commandError(commandCodeBadValue, "BadValue", "Mongo gateway renameCollection is not supported in cluster mode")
+	}
+	if s.Collections == nil {
+		return commandError(commandCodeBadValue, "BadValue", "Mongo gateway collection manager is not configured")
+	}
+	if doc, rejected, err := rejectTransactionalCommand(command, "renameCollection"); rejected {
+		return doc, err
+	}
+	if err := validateRenameCollectionCommand(command); err != nil {
+		return commandError(commandCodeBadValue, "BadValue", err.Error())
+	}
+	db, err := commandString(command, "$db")
+	if err != nil {
+		return commandError(commandCodeFailedToParse, "FailedToParse", err.Error())
+	}
+	if db != "admin" {
+		return commandError(commandCodeBadValue, "BadValue", "renameCollection may only be run against the admin database")
+	}
+	fromNS, err := commandString(command, "renameCollection")
+	if err != nil {
+		return commandError(commandCodeFailedToParse, "FailedToParse", err.Error())
+	}
+	toNS, err := commandString(command, "to")
+	if err != nil {
+		return commandError(commandCodeFailedToParse, "FailedToParse", err.Error())
+	}
+	dropTarget, err := optionalBoolField(command, "dropTarget")
+	if err != nil {
+		return commandError(commandCodeFailedToParse, "FailedToParse", err.Error())
+	}
+	fromName, err := parseRenameNamespace(fromNS)
+	if err != nil {
+		return commandError(commandCodeInvalidNamespace, "InvalidNamespace", err.Error())
+	}
+	toName, err := parseRenameNamespace(toNS)
+	if err != nil {
+		return commandError(commandCodeInvalidNamespace, "InvalidNamespace", err.Error())
+	}
+	if fromName == toName {
+		return commandError(commandCodeIllegalOperation, "IllegalOperation", "cannot rename collection to itself")
+	}
+
+	s.evictCollectionRuntimeState(fromName)
+	s.evictCollectionRuntimeState(toName)
+	err = s.Collections.RenameCollection(fromName, toName, dropTarget)
+	// Evict again after rename commits so any concurrent open that populated
+	// the cache before the catalog swap cannot leave a stale handle behind.
+	s.evictCollectionRuntimeState(fromName)
+	s.evictCollectionRuntimeState(toName)
+	if err != nil {
+		switch {
+		case errors.Is(err, collections.ErrCollectionNotFound):
+			return commandError(commandCodeNamespaceNotFound, "NamespaceNotFound", "source namespace does not exist: "+fromName)
+		case errors.Is(err, collections.ErrCollectionExists):
+			return commandError(commandCodeNamespaceExists, "NamespaceExists", "target namespace already exists: "+toName)
+		case errors.Is(err, collections.ErrRenameCollectionUnsupported):
+			return commandError(commandCodeCommandNotSupported, "CommandNotSupported", err.Error())
+		default:
+			return commandError(commandCodeBadValue, "BadValue", err.Error())
+		}
+	}
+	return marshalDocument(bson.D{{Key: "ok", Value: 1.0}})
 }
 
 func (s *Server) evictCollectionRuntimeState(name string) {

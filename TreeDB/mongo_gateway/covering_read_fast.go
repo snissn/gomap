@@ -230,6 +230,9 @@ func tryCoveringCount(ctx context.Context, col *collections.Collection, predicat
 		return 0, false, fmt.Errorf("Mongo gateway count requires a bounded scan and exceeded %d documents", maxScan)
 	}
 	if err != nil {
+		if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+			return 0, false, err
+		}
 		return 0, false, nil
 	}
 	n := res.Count
@@ -370,6 +373,11 @@ func tryCoveringDistinct(ctx context.Context, col *collections.Collection, field
 	if maxScan > 0 && maxScan < math.MaxInt {
 		distinctLimit = maxScan + 1
 	}
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, false, err
+		}
+	}
 	res, err := col.RunCoveringIndexQuery(ctx, collections.CoveringIndexQueryRequest{
 		IndexName:      chosen,
 		Kind:           collections.CoveringIndexQueryDistinct,
@@ -382,6 +390,9 @@ func tryCoveringDistinct(ctx context.Context, col *collections.Collection, field
 		return nil, false, fmt.Errorf("Mongo gateway distinct requires a bounded scan and exceeded %d documents", maxScan)
 	}
 	if err != nil {
+		if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+			return nil, false, err
+		}
 		return nil, false, nil
 	}
 	if maxScan > 0 && len(res.DistinctValues) > maxScan {
