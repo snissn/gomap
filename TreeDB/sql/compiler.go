@@ -3,7 +3,9 @@ package sql
 import (
 	"encoding/json"
 	"fmt"
+	"math"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/snissn/gomap/TreeDB/collections"
@@ -977,7 +979,7 @@ func (c *selectCompiler) lowerExprWithGroup(e Expr, inPostGroup bool, groupKeyNa
 		if err != nil {
 			return nil, err
 		}
-		return query.Bin(n.Op, l, r), nil
+		return lowerSQLBinaryExpr(n.Op, n.Left, n.Right, l, r), nil
 
 	case *UnaryExpr:
 		ch, err := c.lowerExprWithGroup(n.Child, inPostGroup, groupKeyNames)
@@ -999,7 +1001,7 @@ func (c *selectCompiler) lowerExprWithGroup(e Expr, inPostGroup bool, groupKeyNa
 		if err != nil {
 			return nil, err
 		}
-		expr := query.And(query.Gte(ch, lo), query.Lte(ch, hi))
+		expr := query.And(lowerSQLBinaryExpr(query.OpGte, n.Child, n.Low, ch, lo), lowerSQLBinaryExpr(query.OpLte, n.Child, n.High, ch, hi))
 		if n.Negated {
 			return query.Not(expr), nil
 		}
@@ -1046,7 +1048,7 @@ func (c *selectCompiler) lowerExprWithGroup(e Expr, inPostGroup bool, groupKeyNa
 		if err != nil {
 			return nil, err
 		}
-		return query.Call("CAST", inner, query.Lit(query.StringValue(n.TargetType))), nil
+		return lowerSQLCastExpr(n.Expr, inner, n.TargetType)
 
 	case *CaseExpr:
 		var args []*query.Expr
@@ -1288,9 +1290,282 @@ func (c *selectCompiler) evalStaticValue(e Expr) (query.Value, error) {
 			return query.Value{}, fmt.Errorf("%w: parameter index %d out of range", ErrSyntax, n.Index+1)
 		}
 		return c.params[n.Index].Val, nil
+	case *CastExpr:
+		v, err := c.evalStaticValue(n.Expr)
+		if err != nil {
+			return query.Value{}, err
+		}
+		return evalSQLCastExprValue(n.Expr, v, n.TargetType)
+	case *UnaryExpr:
+		v, err := c.evalStaticValue(n.Child)
+		if err != nil {
+			return query.Value{}, err
+		}
+		return evalStaticUnaryValue(n.Op, v)
 	default:
 		return query.Value{}, fmt.Errorf("%w: expected literal or parameter", ErrSyntax)
 	}
+}
+
+func evalStaticUnaryValue(op query.UnaryOp, v query.Value) (query.Value, error) {
+	switch op {
+	case query.OpNeg:
+		if v.IsNullOrMissing() {
+			return query.NullValue(), nil
+		}
+		switch v.Kind {
+		case query.KindInt64:
+			if v.I64 == math.MinInt64 {
+				return query.Uint64Value(uint64(1) << 63), nil
+			}
+			return query.Int64Value(-v.I64), nil
+		case query.KindUint64:
+			if v.U64 <= math.MaxInt64 {
+				return query.Int64Value(-int64(v.U64)), nil
+			}
+			if v.U64 == uint64(1)<<63 {
+				return query.Int64Value(math.MinInt64), nil
+			}
+			return query.Float64Value(-float64(v.U64)), nil
+		case query.KindFloat64:
+			return query.Float64Value(-v.F64), nil
+		default:
+			return query.Value{}, fmt.Errorf("%w: cannot negate value of kind %s", ErrSyntax, v.Kind)
+		}
+	case query.OpNot:
+		if v.IsNullOrMissing() {
+			return query.NullValue(), nil
+		}
+		if v.Kind == query.KindBool {
+			return query.BoolValue(!v.Bool), nil
+		}
+		return query.Value{}, fmt.Errorf("%w: NOT requires boolean operand, got %s", ErrSyntax, v.Kind)
+	default:
+		return query.Value{}, fmt.Errorf("%w: unsupported static unary operator", ErrSyntax)
+	}
+}
+
+const maxSQLCharTypmod = 10485760
+
+// normalizeCastTargetType maps PostgreSQL and SQL cast target type names onto
+// canonical TreeDB/query CAST target types while preserving and validating
+// type modifiers (VARCHAR(N), CHAR(N), NUMERIC(P,S)).
+func normalizeCastTargetType(raw string) (string, error) {
+	upper := strings.ToUpper(strings.TrimSpace(raw))
+	base := upper
+	var mods []int
+	if lp := strings.IndexByte(upper, '('); lp >= 0 {
+		rp := strings.IndexByte(upper[lp+1:], ')')
+		if rp < 0 {
+			return "", fmt.Errorf("%w: malformed cast target type %q", ErrSyntax, raw)
+		}
+		rp += lp + 1
+		base = strings.TrimSpace(upper[:lp] + upper[rp+1:])
+		modStr := strings.TrimSpace(upper[lp+1 : rp])
+		for _, part := range strings.Split(modStr, ",") {
+			n, err := strconv.Atoi(strings.TrimSpace(part))
+			if err != nil {
+				return "", fmt.Errorf("%w: invalid type modifier %q in %q", ErrSyntax, part, raw)
+			}
+			mods = append(mods, n)
+		}
+	}
+
+	switch base {
+	case "INT2", "SMALLINT", "SMALLSERIAL":
+		if len(mods) > 0 {
+			return "", fmt.Errorf("%w: type %s does not accept type modifiers", ErrSyntax, base)
+		}
+		return "INT2", nil
+	case "INT", "INT4", "INTEGER", "SERIAL":
+		if len(mods) > 0 {
+			return "", fmt.Errorf("%w: type %s does not accept type modifiers", ErrSyntax, base)
+		}
+		return "INT4", nil
+	case "INT8", "INT64", "BIGINT", "BIGSERIAL":
+		if len(mods) > 0 {
+			return "", fmt.Errorf("%w: type %s does not accept type modifiers", ErrSyntax, base)
+		}
+		return "INT64", nil
+	case "NUMERIC", "DECIMAL":
+		if len(mods) == 0 {
+			return "FLOAT64", nil
+		}
+		if len(mods) > 2 {
+			return "", fmt.Errorf("%w: type %s accepts at most 2 modifiers (precision, scale)", ErrSyntax, base)
+		}
+		prec := mods[0]
+		scale := 0
+		if len(mods) == 2 {
+			scale = mods[1]
+		}
+		if prec < 1 || prec > 1000 {
+			return "", fmt.Errorf("%w: NUMERIC precision %d must be between 1 and 1000", ErrSyntax, prec)
+		}
+		if scale < 0 || scale > prec {
+			return "", fmt.Errorf("%w: NUMERIC scale %d must be between 0 and precision %d", ErrSyntax, scale, prec)
+		}
+		return fmt.Sprintf("NUMERIC(%d,%d)", prec, scale), nil
+	case "FLOAT":
+		if len(mods) > 1 {
+			return "", fmt.Errorf("%w: type FLOAT accepts at most 1 precision modifier", ErrSyntax)
+		}
+		if len(mods) == 1 {
+			if mods[0] < 1 || mods[0] > 53 {
+				return "", fmt.Errorf("%w: FLOAT precision %d must be between 1 and 53", ErrSyntax, mods[0])
+			}
+			if mods[0] <= 24 {
+				return "FLOAT4", nil
+			}
+		}
+		return "FLOAT64", nil
+	case "FLOAT4", "REAL":
+		if len(mods) > 0 {
+			return "", fmt.Errorf("%w: type %s does not accept type modifiers", ErrSyntax, base)
+		}
+		return "FLOAT4", nil
+	case "FLOAT8", "FLOAT64", "DOUBLE", "DOUBLE PRECISION":
+		if len(mods) > 0 {
+			return "", fmt.Errorf("%w: type %s does not accept type modifiers", ErrSyntax, base)
+		}
+		return "FLOAT64", nil
+	case "VARCHAR", "CHARACTER VARYING":
+		if len(mods) == 0 {
+			return "TEXT", nil
+		}
+		if len(mods) != 1 || mods[0] < 1 || mods[0] > maxSQLCharTypmod {
+			return "", fmt.Errorf("%w: length for type %s must be between 1 and %d", ErrSyntax, base, maxSQLCharTypmod)
+		}
+		return fmt.Sprintf("VARCHAR(%d)", mods[0]), nil
+	case "CHAR", "CHARACTER":
+		if len(mods) == 0 {
+			return "CHAR(1)", nil
+		}
+		if len(mods) != 1 || mods[0] < 1 || mods[0] > maxSQLCharTypmod {
+			return "", fmt.Errorf("%w: length for type %s must be between 1 and %d", ErrSyntax, base, maxSQLCharTypmod)
+		}
+		return fmt.Sprintf("CHAR(%d)", mods[0]), nil
+	case "BPCHAR":
+		if len(mods) == 0 {
+			return "TEXT", nil
+		}
+		if len(mods) != 1 || mods[0] < 1 || mods[0] > maxSQLCharTypmod {
+			return "", fmt.Errorf("%w: length for type %s must be between 1 and %d", ErrSyntax, base, maxSQLCharTypmod)
+		}
+		return fmt.Sprintf("CHAR(%d)", mods[0]), nil
+	case "TIME", "TIME WITH TIME ZONE", "TIME WITHOUT TIME ZONE",
+		"TIMESTAMP", "TIMESTAMPTZ", "TIMESTAMP WITH TIME ZONE", "TIMESTAMP WITHOUT TIME ZONE":
+		if len(mods) > 1 || (len(mods) == 1 && (mods[0] < 0 || mods[0] > 6)) {
+			return "", fmt.Errorf("%w: precision for type %s must be between 0 and 6", ErrSyntax, base)
+		}
+		return "TEXT", nil
+	case "TEXT", "STRING", "NAME", "DATE", "INTERVAL", "JSON", "JSONB", "UUID":
+		if len(mods) > 0 {
+			return "", fmt.Errorf("%w: type %s does not accept type modifiers", ErrSyntax, base)
+		}
+		return "TEXT", nil
+	case "BOOL", "BOOLEAN":
+		if len(mods) > 0 {
+			return "", fmt.Errorf("%w: type %s does not accept type modifiers", ErrSyntax, base)
+		}
+		return "BOOL", nil
+	default:
+		return "", fmt.Errorf("%w: unsupported cast target type %q", ErrUnsupportedSQL, raw)
+	}
+}
+
+// evalSQLCastValue evaluates a cast of a scalar query.Value to a normalized
+// canonical target type using the shared TreeDB/query cast evaluator.
+func evalSQLCastValue(v query.Value, normTarget string) (query.Value, error) {
+	return query.EvalCastValue(v, normTarget, nil)
+}
+
+func isFixedCharNormTarget(normTarget string) bool {
+	return normTarget == "CHAR" || normTarget == "BPCHAR" ||
+		strings.HasPrefix(normTarget, "CHAR(") ||
+		strings.HasPrefix(normTarget, "BPCHAR(")
+}
+
+func isTextOrVarcharNormTarget(normTarget string) bool {
+	return normTarget == "TEXT" || normTarget == "VARCHAR" || strings.HasPrefix(normTarget, "VARCHAR(")
+}
+
+func isFixedCharCastExpr(e Expr) bool {
+	c, ok := e.(*CastExpr)
+	if !ok {
+		return false
+	}
+	norm, err := normalizeCastTargetType(c.TargetType)
+	if err != nil {
+		return false
+	}
+	return isFixedCharNormTarget(norm)
+}
+
+func trimTrailingSpacesValue(v query.Value) query.Value {
+	if v.Kind == query.KindString {
+		return query.StringValue(strings.TrimRight(v.AsString(), " "))
+	}
+	return v
+}
+
+func trimTrailingSpacesExpr(e *query.Expr) *query.Expr {
+	if e != nil && e.Kind == query.ExprLiteral {
+		return query.Lit(trimTrailingSpacesValue(e.Lit))
+	}
+	return query.Call("RTRIM_SPACES", e)
+}
+
+func isComparisonBinaryOp(op query.BinaryOp) bool {
+	switch op {
+	case query.OpEq, query.OpNeq, query.OpLt, query.OpLte, query.OpGt, query.OpGte:
+		return true
+	default:
+		return false
+	}
+}
+
+func lowerSQLBinaryExpr(op query.BinaryOp, leftAST, rightAST Expr, l, r *query.Expr) *query.Expr {
+	if isComparisonBinaryOp(op) && isFixedCharCastExpr(leftAST) && isFixedCharCastExpr(rightAST) {
+		l = trimTrailingSpacesExpr(l)
+		r = trimTrailingSpacesExpr(r)
+	}
+	return query.Bin(op, l, r)
+}
+
+func evalSQLCastExprValue(innerAST Expr, v query.Value, targetType string) (query.Value, error) {
+	normTarget, err := normalizeCastTargetType(targetType)
+	if err != nil {
+		return query.Value{}, err
+	}
+	if isFixedCharCastExpr(innerAST) && isTextOrVarcharNormTarget(normTarget) {
+		v = trimTrailingSpacesValue(v)
+	}
+	return evalSQLCastValue(v, normTarget)
+}
+
+// lowerSQLCastExpr lowers a SQL CastExpr to a TreeDB/query expression. Static
+// literal operands are folded eagerly using PostgreSQL cast semantics so both
+// FROM-less and FROM-backed queries evaluate identically and reject invalid
+// literal casts such as `bool 'test'`. When casting a fixed-length CHAR
+// expression to TEXT or VARCHAR, trailing pad spaces are stripped first to
+// match PostgreSQL bpchar->text/varchar conversion semantics.
+func lowerSQLCastExpr(innerAST Expr, inner *query.Expr, targetType string) (*query.Expr, error) {
+	normTarget, err := normalizeCastTargetType(targetType)
+	if err != nil {
+		return nil, err
+	}
+	if isFixedCharCastExpr(innerAST) && isTextOrVarcharNormTarget(normTarget) {
+		inner = trimTrailingSpacesExpr(inner)
+	}
+	if inner != nil && inner.Kind == query.ExprLiteral {
+		v, err := evalSQLCastValue(inner.Lit, normTarget)
+		if err != nil {
+			return nil, err
+		}
+		return query.Lit(v), nil
+	}
+	return query.Call("CAST", inner, query.Lit(query.StringValue(normTarget))), nil
 }
 
 func (c *selectCompiler) evalIntParam(e Expr, clause string) (int, error) {

@@ -4167,7 +4167,7 @@ func lowerExprForMem(e Expr, tbl *memTable, params []ParamValue) (*query.Expr, e
 		if err != nil {
 			return nil, err
 		}
-		return query.Bin(n.Op, l, r), nil
+		return lowerSQLBinaryExpr(n.Op, n.Left, n.Right, l, r), nil
 	case *UnaryExpr:
 		ch, err := lowerExprForMem(n.Child, tbl, params)
 		if err != nil {
@@ -4187,7 +4187,7 @@ func lowerExprForMem(e Expr, tbl *memTable, params []ParamValue) (*query.Expr, e
 		if err != nil {
 			return nil, err
 		}
-		expr := query.And(query.Gte(ch, lo), query.Lte(ch, hi))
+		expr := query.And(lowerSQLBinaryExpr(query.OpGte, n.Child, n.Low, ch, lo), lowerSQLBinaryExpr(query.OpLte, n.Child, n.High, ch, hi))
 		if n.Negated {
 			return query.Not(expr), nil
 		}
@@ -4278,7 +4278,7 @@ func lowerExprForMem(e Expr, tbl *memTable, params []ParamValue) (*query.Expr, e
 		if err != nil {
 			return nil, err
 		}
-		return query.Call("CAST", ch, query.Lit(query.StringValue(n.TargetType))), nil
+		return lowerSQLCastExpr(n.Expr, ch, n.TargetType)
 	case *CaseExpr:
 		var args []*query.Expr
 		var opExpr *query.Expr
@@ -4393,6 +4393,22 @@ func evalStaticParamExpr(e Expr, params []ParamValue) (query.Value, error) {
 			return query.Value{}, fmt.Errorf("%w: parameter index %d out of range", ErrSyntax, n.Index+1)
 		}
 		return params[n.Index].Val, nil
+	case *CastExpr:
+		v, err := evalStaticParamExpr(n.Expr, params)
+		if err != nil {
+			return query.Value{}, err
+		}
+		normTarget, err := normalizeCastTargetType(n.TargetType)
+		if err != nil {
+			return query.Value{}, err
+		}
+		return evalSQLCastValue(v, normTarget)
+	case *UnaryExpr:
+		v, err := evalStaticParamExpr(n.Child, params)
+		if err != nil {
+			return query.Value{}, err
+		}
+		return evalStaticUnaryValue(n.Op, v)
 	default:
 		return query.Value{}, fmt.Errorf("%w: expected literal or parameter", ErrSyntax)
 	}
