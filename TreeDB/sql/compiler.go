@@ -1600,7 +1600,7 @@ func exprCanonicalKeyWith(e Expr, normIdent func(string) string) string {
 		}
 		return fmt.Sprintf("id:%d:%s", len(p), p)
 	case *LiteralExpr:
-		return fmt.Sprintf("lit:%d:%v:%d:%g:%x", n.Val.Kind, n.Val.Bool, n.Val.I64, n.Val.F64, n.Val.Bytes)
+		return "lit:" + canonicalQueryValueKey(n.Val)
 	case *ParamExpr:
 		return fmt.Sprintf("param:%d", n.Index)
 	case *JSONPathExpr:
@@ -1663,7 +1663,7 @@ func exprCanonicalKeyWith(e Expr, normIdent func(string) string) string {
 	case *resolvedInSubqueryExpr:
 		valKeys := make([]string, len(n.Values))
 		for i, v := range n.Values {
-			valKeys[i] = fmt.Sprintf("%d:%v:%d:%g:%x", v.Kind, v.Bool, v.I64, v.F64, v.Bytes)
+			valKeys[i] = canonicalQueryValueKey(v)
 		}
 		sort.Strings(valKeys)
 		var b strings.Builder
@@ -1685,7 +1685,7 @@ func exprCanonicalKeyWith(e Expr, normIdent func(string) string) string {
 					if i > 0 {
 						tb.WriteByte('|')
 					}
-					fmt.Fprintf(&tb, "%d:%v:%d:%g:%x", v.Kind, v.Bool, v.I64, v.F64, v.Bytes)
+					tb.WriteString(canonicalQueryValueKey(v))
 				}
 				tupleKeys = append(tupleKeys, tb.String())
 			}
@@ -1710,6 +1710,51 @@ func exprCanonicalKeyWith(e Expr, normIdent func(string) string) string {
 		return b.String()
 	default:
 		return fmt.Sprintf("%T:%p", e, e)
+	}
+}
+
+func canonicalQueryValueKey(v query.Value) string {
+	switch v.Kind {
+	case query.KindNull, query.KindMissing:
+		return fmt.Sprintf("%d", v.Kind)
+	case query.KindBool:
+		return fmt.Sprintf("%d:%v", v.Kind, v.Bool)
+	case query.KindInt64:
+		return fmt.Sprintf("%d:%d", v.Kind, v.I64)
+	case query.KindUint64:
+		return fmt.Sprintf("%d:%d", v.Kind, v.U64)
+	case query.KindFloat64:
+		return fmt.Sprintf("%d:%g", v.Kind, v.F64)
+	case query.KindArray:
+		var b strings.Builder
+		fmt.Fprintf(&b, "%d:[", v.Kind)
+		for i, elem := range v.Elems {
+			if i > 0 {
+				b.WriteByte(',')
+			}
+			b.WriteString(canonicalQueryValueKey(elem))
+		}
+		b.WriteByte(']')
+		return b.String()
+	case query.KindObject:
+		pairs := make([]string, 0, len(v.Elems)/2)
+		for i := 0; i+1 < len(v.Elems); i += 2 {
+			k := v.Elems[i].AsString()
+			pairs = append(pairs, fmt.Sprintf("%d:%s=%s", len(k), k, canonicalQueryValueKey(v.Elems[i+1])))
+		}
+		sort.Strings(pairs)
+		var b strings.Builder
+		fmt.Fprintf(&b, "%d:{", v.Kind)
+		for i, p := range pairs {
+			if i > 0 {
+				b.WriteByte(',')
+			}
+			b.WriteString(p)
+		}
+		b.WriteByte('}')
+		return b.String()
+	default:
+		return fmt.Sprintf("%d:%d:%d:%x", v.Kind, v.I64, v.U64, v.Bytes)
 	}
 }
 

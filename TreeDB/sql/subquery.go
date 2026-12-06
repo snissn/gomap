@@ -1518,10 +1518,30 @@ func collectSelectOutputColumnsSeen(sel *SelectStmt, mgr *collections.Collection
 	if sel == nil {
 		return nil, false
 	}
+	scopeCTEs := ctes
+	if len(sel.With) > 0 {
+		scopeCTEs = make(map[string]*memTable, len(ctes)+len(sel.With))
+		for k, v := range ctes {
+			scopeCTEs[k] = v
+		}
+		for _, cte := range sel.With {
+			if len(cte.Columns) > 0 {
+				scopeCTEs[cte.Name] = &memTable{columns: cte.Columns}
+			} else if cteCols, ok := collectSelectOutputColumnsSeen(cte.Query, mgr, scopeCTEs, seenViews); ok {
+				colList := make([]string, 0, len(cteCols))
+				for cn := range cteCols {
+					colList = append(colList, cn)
+				}
+				scopeCTEs[cte.Name] = &memTable{columns: colList}
+			} else {
+				delete(scopeCTEs, cte.Name)
+			}
+		}
+	}
 	cols := make(map[string]bool, len(sel.Select))
 	for i, item := range sel.Select {
 		if item.Star {
-			fromCols, ok := collectTableRefColumnsSeen(sel.From, mgr, ctes, seenViews)
+			fromCols, ok := collectTableRefColumnsSeen(sel.From, mgr, scopeCTEs, seenViews)
 			if !ok {
 				return nil, false
 			}
@@ -1530,7 +1550,7 @@ func collectSelectOutputColumnsSeen(sel *SelectStmt, mgr *collections.Collection
 			}
 			if sel.Join != nil {
 				joinRef := TableRef{Name: sel.Join.Table, Alias: sel.Join.Alias}
-				joinCols, ok := collectTableRefColumnsSeen(joinRef, mgr, ctes, seenViews)
+				joinCols, ok := collectTableRefColumnsSeen(joinRef, mgr, scopeCTEs, seenViews)
 				if !ok {
 					return nil, false
 				}

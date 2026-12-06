@@ -2878,4 +2878,22 @@ func TestSQLDialect_Round7Regressions(t *testing.T) {
 	if len(usIDs) != 2 || usIDs[0] != 1 || usIDs[1] != 2 {
 		t.Fatalf("SELECT * over UNNEST got %v, want [1 2]", usIDs)
 	}
+
+	// Round 21: unsigned 64-bit values distinguished in resolved predicate canonical keys (Codex 4816808221).
+	var uSum1, uSum2 int64
+	if err := db.QueryRow(`SELECT SUM(CASE WHEN 9223372036854775808 IN (SELECT 9223372036854775808) THEN 1 ELSE 0 END), SUM(CASE WHEN 9223372036854775808 IN (SELECT 9223372036854775809) THEN 1 ELSE 0 END) FROM t_corr_derived`).Scan(&uSum1, &uSum2); err != nil {
+		t.Fatalf("unsigned IN subquery aggregate dedup: %v", err)
+	}
+	if uSum1 != 2 || uSum2 != 0 {
+		t.Fatalf("unsigned IN subquery aggregate dedup got (%d, %d), want (2, 0)", uSum1, uSum2)
+	}
+
+	// Round 21: local CTE inside derived table SELECT * feeds correlation scope (Codex 4816808224).
+	var localCTEID int64
+	if err := db.QueryRow(`SELECT id FROM t_corr_derived WHERE EXISTS (SELECT 1 FROM (WITH c AS (SELECT 1 AS y) SELECT * FROM c) d WHERE y = id)`).Scan(&localCTEID); err != nil {
+		t.Fatalf("local CTE derived SELECT * correlation: %v", err)
+	}
+	if localCTEID != 1 {
+		t.Fatalf("local CTE derived SELECT * correlation got %d, want 1", localCTEID)
+	}
 }
