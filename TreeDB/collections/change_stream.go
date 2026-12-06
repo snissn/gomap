@@ -372,7 +372,7 @@ func (m *CollectionManager) changeStreamEnabled() bool {
 		return false
 	}
 	if shared := m.changeStreamShared.Load(); shared != nil {
-		return shared.active.Load() && !m.closing.Load()
+		return shared.active.Load()
 	}
 	return m.changeStreamActive.Load()
 }
