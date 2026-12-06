@@ -403,12 +403,19 @@ func (s *Server) handleTxnCommit(ctx context.Context, state *connState, sections
 	if err != nil {
 		return nil, err
 	}
+	ack, err := s.admitMutationAckPolicy(sections)
+	if err != nil {
+		return nil, err
+	}
 	tx, err := state.ensureTxnWatchState().popTxn(req.TxnID)
 	if err != nil {
 		return nil, err
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return nil, mapTxnWatchError(err)
+	}
+	if _, err := s.satisfyMutationAckPolicyValue(ack, nil); err != nil {
+		return nil, err
 	}
 	return iwire.AppendSection(state.responseScratch(), iwire.Section{
 		ID: iwire.SectionTxnPayload,

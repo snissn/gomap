@@ -948,3 +948,134 @@ func BenchmarkNativeWire_WatchDelivery(b *testing.B) {
 		}
 	}
 }
+
+func TestNativeWire_TxnCommitAckPolicyEnforcement(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("raft_committed_default_rejected_before_publication", func(t *testing.T) {
+		dir := t.TempDir()
+		db, err := backenddb.Open(backenddb.Options{Dir: dir})
+		if err != nil {
+			t.Fatalf("backenddb.Open: %v", err)
+		}
+		t.Cleanup(func() { _ = db.Close() })
+
+		mgr := collections.NewCollectionManager(db)
+		t.Cleanup(func() { _ = mgr.Close() })
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+			Name: "items",
+			Options: collections.CollectionOptions{
+				DocumentFormat: collections.DocumentFormatJSON,
+			},
+		}); err != nil {
+			t.Fatalf("CreateCollection: %v", err)
+		}
+
+		srv := NewServer(ServerOptions{
+			Backend:          db,
+			Collections:      mgr,
+			DefaultAckPolicy: iwire.AckRaftCommitted,
+		})
+		t.Cleanup(func() { _ = srv.Close() })
+
+		client, cleanup, err := NewInProcessClient(ctx, srv)
+		if err != nil {
+			t.Fatalf("NewInProcessClient: %v", err)
+		}
+		t.Cleanup(func() { _ = cleanup() })
+
+		txnID, err := client.BeginTxn(ctx)
+		if err != nil {
+			t.Fatalf("BeginTxn: %v", err)
+		}
+		if err := client.TxnInsert(ctx, txnID, "items", []byte("k1"), []byte(`{"_id":"k1","v":1}`)); err != nil {
+			t.Fatalf("TxnInsert: %v", err)
+		}
+		err = client.CommitTxn(ctx, txnID)
+		var wireErr *WireError
+		if !errors.As(err, &wireErr) || wireErr.Code != iwire.ErrDurabilityUnavailable {
+			t.Fatalf("expected ErrDurabilityUnavailable, got %v", err)
+		}
+		// Transaction must remain open (not popped/committed) after pre-publication admission failure.
+		if err := client.AbortTxn(ctx, txnID); err != nil {
+			t.Fatalf("AbortTxn after rejected commit: %v", err)
+		}
+		col, err := mgr.OpenCollection("items")
+		if err != nil {
+			t.Fatalf("OpenCollection: %v", err)
+		}
+		if doc, err := col.Get([]byte("k1")); err != nil {
+			t.Fatalf("Get: %v", err)
+		} else if doc != nil {
+			t.Fatalf("expected k1 absent after rejected ack policy, got doc=%q", string(doc))
+		}
+	})
+
+	t.Run("synced_default_checkpoints_commit", func(t *testing.T) {
+		dir := t.TempDir()
+		db, err := backenddb.Open(backenddb.Options{Dir: dir})
+		if err != nil {
+			t.Fatalf("backenddb.Open: %v", err)
+		}
+		mgr := collections.NewCollectionManager(db)
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+			Name: "items",
+			Options: collections.CollectionOptions{
+				DocumentFormat: collections.DocumentFormatJSON,
+			},
+		}); err != nil {
+			_ = mgr.Close()
+			_ = db.Close()
+			t.Fatalf("CreateCollection: %v", err)
+		}
+		srv := NewServer(ServerOptions{
+			Backend:          db,
+			Collections:      mgr,
+			DefaultAckPolicy: iwire.AckSynced,
+		})
+		client, cleanup, err := NewInProcessClient(ctx, srv)
+		if err != nil {
+			_ = srv.Close()
+			_ = mgr.Close()
+			_ = db.Close()
+			t.Fatalf("NewInProcessClient: %v", err)
+		}
+
+		txnID, err := client.BeginTxn(ctx)
+		if err != nil {
+			t.Fatalf("BeginTxn: %v", err)
+		}
+		if err := client.TxnInsert(ctx, txnID, "items", []byte("k2"), []byte(`{"_id":"k2","v":2}`)); err != nil {
+			t.Fatalf("TxnInsert: %v", err)
+		}
+		if err := client.CommitTxn(ctx, txnID); err != nil {
+			t.Fatalf("CommitTxn with AckSynced default: %v", err)
+		}
+		_ = cleanup()
+		_ = srv.Close()
+		_ = mgr.Close()
+		if err := db.Close(); err != nil {
+			t.Fatalf("db.Close: %v", err)
+		}
+
+		// Reopen and verify durable persistence.
+		db2, err := backenddb.Open(backenddb.Options{Dir: dir})
+		if err != nil {
+			t.Fatalf("backenddb.Open reopen: %v", err)
+		}
+		defer func() { _ = db2.Close() }()
+		mgr2 := collections.NewCollectionManager(db2)
+		defer func() { _ = mgr2.Close() }()
+		col2, err := mgr2.OpenCollection("items")
+		if err != nil {
+			t.Fatalf("OpenCollection reopen: %v", err)
+		}
+		doc, err := col2.Get([]byte("k2"))
+		if err != nil {
+			t.Fatalf("Get reopen: %v", err)
+		}
+		if string(doc) != `{"_id":"k2","v":2}` {
+			t.Fatalf("unexpected reopened doc: %q", string(doc))
+		}
+	})
+}
