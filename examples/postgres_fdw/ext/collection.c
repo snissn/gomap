@@ -1840,9 +1840,6 @@ void col_add_upper_paths(PlannerInfo *root, UpperRelationKind stage,
         case F_SUM_FLOAT8:
           aop = COLL_AGG_SUM;
           break;
-        case F_AVG_FLOAT8:
-          aop = COLL_AGG_AVG;
-          break;
         case F_MIN_INT8:
         case F_MIN_INT4:
           aop = COLL_AGG_MIN;
