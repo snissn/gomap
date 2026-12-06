@@ -4532,9 +4532,14 @@ func (cs *collSession) handleQueryOpen(p []byte, out []byte) ([]byte, error) {
 			}
 		}
 
-		// 4b. RouteIndexedRowScan (single equality predicate on indexed column, no ORDER BY)
-		if explain.Route == query.RouteIndexedRowScan && len(orders) == 0 && len(wirePreds) == 1 &&
-			wirePreds[0].jpath == "" && wirePreds[0].op == collPredEq && len(explain.PushedPredicates) == 1 {
+		// 4b. RouteIndexedRowScan (single equality predicate on indexed column, no ORDER BY or ORDER BY int PK ASC)
+		idxOrderOK := len(orders) == 0 ||
+			(len(orders) == 1 && (orders[0].Field == "_id" || orders[0].Field == pkCol.Name) && !orders[0].Desc &&
+				(pkCol.Type == colTypeInt8 || pkCol.Type == colTypeInt4))
+		routeOK := explain.Route == query.RouteIndexedRowScan || explain.Route == query.RouteLateMaterializedTopN
+		if routeOK && idxOrderOK && len(wirePreds) == 1 &&
+			wirePreds[0].jpath == "" && wirePreds[0].op == collPredEq &&
+			(explain.Route == query.RouteLateMaterializedTopN || len(explain.PushedPredicates) == 1) {
 			wp := wirePreds[0]
 			colName := entry.spec.Columns[wp.colIdx].Name
 			var idxName string
@@ -4573,61 +4578,93 @@ func (cs *collSession) handleQueryOpen(p []byte, out []byte) ([]byte, error) {
 						out = le.AppendUint32(out, 1<<31)
 						return out, nil
 					}
-					idSet, ierr := entry.col.EvaluateIndexPredicate(ctx, collections.IndexedScalarPredicate{
-						IndexName: idxName,
-						Op:        collections.IndexedPredicateEq,
-						Value:     fv,
-					})
-					if ierr == nil {
-						if len(idSet.IDs) == 0 {
-							entry.mu.RUnlock()
-							rlocked = false
-							out = le.AppendUint64(out, 0)
-							out = le.AppendUint32(out, 1<<31)
-							return out, nil
+					var rv *collections.CollectionReadView
+					var ownedRV *collections.CollectionReadView
+					var verr error
+					if explicit {
+						var pr *pinnedReadEntry
+						pr, verr = cs.ensurePinnedReadLocked(entry)
+						if verr == nil {
+							rv = pr.view
 						}
-						projFields := make([]string, len(projCols))
-						for i, ci := range projCols {
-							projFields[i] = escapeTemplatePatchPath(entry.spec.Columns[ci].Name)
+					} else {
+						ownedRV, verr = entry.col.OpenCollectionReadView()
+						rv = ownedRV
+					}
+					if verr == nil && rv != nil {
+						limitCap := 0
+						if limitVal > 0 && limitVal <= math.MaxInt {
+							limitCap = int(limitVal)
 						}
-						proj, perr := entry.col.NewRowFieldProjector(projFields, collections.RowFieldProjectorOptions{})
-						if perr == nil {
-							rv, _ := entry.col.OpenCollectionReadView()
-							cs.nextCursor++
-							cid := cs.nextCursor
-							cur := &collCursor{
-								id:             cid,
-								outTypes:       outTypes,
-								active:         true,
-								stream:         true,
-								streamMode:     collStreamDocIDs,
-								entry:          entry,
-								projCols:       projCols,
-								docIDs:         idSet.IDs,
-								docBuf:         make([]byte, 0, 4608),
-								readView:       rv,
-								proj:           proj,
-								projVals:       make([]collections.ProjectedScalar, len(projCols)),
-								limitRemaining: limitVal,
-								pinnedVersion:  observedVer,
+						var docIDs [][]byte
+						if limitCap > 0 && limitCap <= 4096 {
+							docIDs = make([][]byte, 0, limitCap)
+						}
+						_, ierr := rv.VisitIndexRangeIDs(idxName, collections.IndexRangeOptions{
+							Lower: collections.IndexRangeBound{Value: fv, Inclusive: true},
+							Upper: collections.IndexRangeBound{Value: fv, Inclusive: true},
+							Limit: limitCap,
+						}, func(id []byte) (bool, error) {
+							docIDs = append(docIDs, bytes.Clone(id))
+							return true, nil
+						})
+						if ierr == nil {
+							if len(docIDs) == 0 {
+								if ownedRV != nil {
+									_ = ownedRV.Close()
+								}
+								entry.mu.RUnlock()
+								rlocked = false
+								out = le.AppendUint64(out, 0)
+								out = le.AppendUint32(out, 1<<31)
+								return out, nil
 							}
-							cs.cursors[cid] = cur
-							cidPos := len(out)
-							out = le.AppendUint64(out, cid)
-							out, terminal, serr := cs.encodeStreamDocIDsPageLocked(out, cur)
-							entry.mu.RUnlock()
-							rlocked = false
-							if serr != nil {
-								cur.close()
-								delete(cs.cursors, cid)
-								return nil, serr
+							projFields := make([]string, len(projCols))
+							for i, ci := range projCols {
+								projFields[i] = escapeTemplatePatchPath(entry.spec.Columns[ci].Name)
 							}
-							if terminal {
-								le.PutUint64(out[cidPos:cidPos+8], 0)
-								cur.close()
-								delete(cs.cursors, cid)
+							proj, perr := entry.col.NewRowFieldProjector(projFields, collections.RowFieldProjectorOptions{})
+							if perr == nil {
+								cs.nextCursor++
+								cid := cs.nextCursor
+								cur := &collCursor{
+									id:             cid,
+									outTypes:       outTypes,
+									active:         true,
+									stream:         true,
+									streamMode:     collStreamDocIDs,
+									entry:          entry,
+									projCols:       projCols,
+									docIDs:         docIDs,
+									docBuf:         make([]byte, 0, 4608),
+									readView:       ownedRV,
+									proj:           proj,
+									projVals:       make([]collections.ProjectedScalar, len(projCols)),
+									limitRemaining: limitVal,
+									pinnedVersion:  observedVer,
+									explicit:       explicit,
+								}
+								cs.cursors[cid] = cur
+								cidPos := len(out)
+								out = le.AppendUint64(out, cid)
+								out, terminal, serr := cs.encodeStreamDocIDsPageLocked(out, cur)
+								entry.mu.RUnlock()
+								rlocked = false
+								if serr != nil {
+									cur.close()
+									delete(cs.cursors, cid)
+									return nil, serr
+								}
+								if terminal {
+									le.PutUint64(out[cidPos:cidPos+8], 0)
+									cur.close()
+									delete(cs.cursors, cid)
+								}
+								return out, nil
 							}
-							return out, nil
+						}
+						if ownedRV != nil {
+							_ = ownedRV.Close()
 						}
 					}
 				}
@@ -5582,24 +5619,79 @@ func (cs *collSession) encodeStreamDocIDsPageLocked(out []byte, cur *collCursor)
 		le.PutUint32(out[at:at+4], 1<<31)
 		return out, true, nil
 	}
-	if cur.readView == nil && cur.entry.version.Load() != cur.pinnedVersion {
+	view := cur.readView
+	if cur.explicit {
+		pr, perr := cs.ensurePinnedReadLocked(cur.entry)
+		if perr != nil {
+			return nil, false, perr
+		}
+		view = pr.view
+	}
+	if view == nil && cur.entry.version.Load() != cur.pinnedVersion {
 		return nil, false, errors.New("ERR_CONFLICT: concurrent write invalidated pinned collection scan snapshot")
 	}
 
+	const fetchChunk = 256
 	startLen := len(out)
 	n := 0
-	for cur.docIDPos < len(cur.docIDs) && n < maxPageRows && len(out)-startLen < maxPageBytes {
+	pageFull := false
+	for cur.docIDPos < len(cur.docIDs) && n < maxPageRows && len(out)-startLen < maxPageBytes && !pageFull {
 		if cur.limitRemaining > 0 && int64(n) >= cur.limitRemaining {
 			break
+		}
+		if view != nil {
+			chunkSize := maxPageRows - n
+			if chunkSize > fetchChunk {
+				chunkSize = fetchChunk
+			}
+			if cur.limitRemaining > 0 && int64(chunkSize) > cur.limitRemaining-int64(n) {
+				chunkSize = int(cur.limitRemaining - int64(n))
+			}
+			endPos := cur.docIDPos + chunkSize
+			if endPos > len(cur.docIDs) {
+				endPos = len(cur.docIDs)
+			}
+			resp, ferr := view.FetchDocumentsByID(cur.docIDs[cur.docIDPos:endPos], collections.DocumentFetchOptions{})
+			if ferr != nil {
+				return nil, false, ferr
+			}
+			for _, res := range resp.Results {
+				if !res.Found {
+					cur.docIDPos++
+					continue
+				}
+				if len(cur.projCols) > 0 {
+					if _, err := cur.proj.Extract(res.Document, cur.projVals); err != nil {
+						return nil, false, err
+					}
+				}
+				prevLen := len(out)
+				var ok bool
+				out, ok = appendProjectedWireRow(out, cur.outTypes, cur.projVals)
+				if !ok {
+					return nil, false, errors.New("ERR_UNSUPPORTED: projected value type mismatch on EngineRow index stream")
+				}
+				if len(out) > maxBodyBytes {
+					if n > 0 {
+						out = out[:prevLen]
+						pageFull = true
+						break
+					}
+					return nil, false, fmt.Errorf("ERR_FRAME_LIMIT: single result row exceeds maximum IPC frame size (%d bytes)", maxBodyBytes)
+				}
+				cur.docIDPos++
+				n++
+				if n >= maxPageRows || len(out)-startLen >= maxPageBytes || (cur.limitRemaining > 0 && int64(n) >= cur.limitRemaining) {
+					pageFull = true
+					break
+				}
+			}
+			continue
 		}
 		id := cur.docIDs[cur.docIDPos]
 		var found bool
 		var gerr error
-		if cur.readView != nil {
-			cur.docBuf, _, found, gerr = cur.readView.GetIntoWithFormat(id, cur.docBuf[:0])
-		} else {
-			cur.docBuf, found, gerr = cur.entry.col.GetInto(id, cur.docBuf[:0])
-		}
+		cur.docBuf, found, gerr = cur.entry.col.GetInto(id, cur.docBuf[:0])
 		if gerr != nil {
 			return nil, false, gerr
 		}
