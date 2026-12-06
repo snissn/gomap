@@ -545,7 +545,7 @@ func lookupBSONPathValue(root any, path string) (query.Value, error) {
 
 func bsonAnyToQueryValue(v any) (query.Value, error) {
 	switch x := v.(type) {
-	case nil:
+	case nil, bson.Undefined:
 		return query.NullValue(), nil
 	case bool:
 		return query.BoolValue(x), nil
@@ -562,7 +562,7 @@ func bsonAnyToQueryValue(v any) (query.Value, error) {
 	case bson.DateTime:
 		return query.Int64Value(int64(x)), nil
 	case bson.Binary:
-		return query.BytesValue(append([]byte(nil), x.Data...)), nil
+		return query.BytesWithSubtypeValue(append([]byte(nil), x.Data...), x.Subtype), nil
 	case bson.ObjectID:
 		return query.ObjectIDValue([12]byte(x)), nil
 	case bson.Decimal128:
@@ -612,7 +612,7 @@ func bsonAnyToQueryValue(v any) (query.Value, error) {
 		}
 		return query.ObjectValue(pairs), nil
 	default:
-		return anyToQueryValue(x), nil
+		return query.Value{}, fmt.Errorf("%w: unsupported BSON type %T", query.ErrUnsupportedPlan, x)
 	}
 }
 

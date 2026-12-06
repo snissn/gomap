@@ -1074,6 +1074,34 @@ func TestSQLTxn_BSONDecimal128PreservesExactInt64(t *testing.T) {
 	if distinctOID != 2 {
 		t.Fatalf("tx4 COUNT(DISTINCT ObjectID vs hex string): got %d, want 2", distinctOID)
 	}
+
+	rawUndef, err := bson.Marshal(bson.D{{Key: "u", Value: bson.Undefined{}}})
+	if err != nil {
+		t.Fatalf("bson.Marshal(undefined): %v", err)
+	}
+	rawRegex, err := bson.Marshal(bson.D{{Key: "re", Value: bson.Regex{Pattern: "abc"}}})
+	if err != nil {
+		t.Fatalf("bson.Marshal(regex): %v", err)
+	}
+	if _, err := col.InsertBatch([][]byte{[]byte("r6"), []byte("r7")}, [][]byte{rawUndef, rawRegex}); err != nil {
+		t.Fatalf("InsertBatch(r6,r7): %v", err)
+	}
+	tx5, err := db.Begin()
+	if err != nil {
+		t.Fatalf("Begin tx5: %v", err)
+	}
+	defer func() { _ = tx5.Rollback() }()
+	var gotUndef any
+	if err := tx5.QueryRow(`SELECT u FROM bson_dec WHERE _id = 'r6'`).Scan(&gotUndef); err != nil {
+		t.Fatalf("tx5 SELECT undefined: %v", err)
+	}
+	if gotUndef != nil {
+		t.Fatalf("tx5 SELECT undefined: got %T (%v), want nil", gotUndef, gotUndef)
+	}
+	var gotRe any
+	if err := tx5.QueryRow(`SELECT re FROM bson_dec WHERE _id = 'r7'`).Scan(&gotRe); !errors.Is(err, query.ErrUnsupportedPlan) {
+		t.Fatalf("tx5 SELECT regex: expected ErrUnsupportedPlan, got %v", err)
+	}
 }
 
 func TestSQLTxn_PreservesJSONObjectFieldOrder(t *testing.T) {
