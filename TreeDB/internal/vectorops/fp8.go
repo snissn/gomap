@@ -6,6 +6,18 @@ import "math"
 // E4M3FN (sign=0, exp=15, mant=6 => 2^(15-7) * (1 + 6/8) = 448.0).
 const FP8E4M3MaxFinite float32 = 448.0
 
+// fp8SafeScaleFloat32 reports whether s is zero or has magnitude in
+// [2^-30, 2^31), guaranteeing that scale*a[i] - b[i] and its square never
+// overflow or underflow in IEEE-754 float32 when |b[i]| is in {0} U [2^-40, 2^41).
+func fp8SafeScaleFloat32(s float64) bool {
+	bits := math.Float64bits(s) & 0x7fffffffffffffff
+	if bits == 0 {
+		return true
+	}
+	exp := (bits >> 52) & 0x7ff
+	return exp >= 1023-30 && exp <= 1023+30
+}
+
 // fp8E4M3ToFloat64LUT maps every 8-bit OCP E4M3FN code (0..255) to its exact
 // IEEE-754 float64 value. The 2 KiB table stays L1-cache resident during hot
 // Dot/L2 inner loops.
