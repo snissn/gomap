@@ -134,15 +134,18 @@ type fdwOwner struct {
 }
 
 type collEntry struct {
-	mu              sync.RWMutex
-	spec            fdwTableSpec
-	col             *collections.Collection
-	engine          collections.CollectionEngine
-	useRowAPI       bool
-	isTemplateV1    bool
-	vectorIndexName string
-	vectorMetric    collections.VectorMetric
-	version         *atomic.Uint64
+	mu                      sync.RWMutex
+	spec                    fdwTableSpec
+	col                     *collections.Collection
+	engine                  collections.CollectionEngine
+	useRowAPI               bool
+	isTemplateV1            bool
+	vectorIndexName         string
+	vectorMetric            collections.VectorMetric
+	useValidatedFloat32Proj bool
+	vecColIdx               int
+	vecColDims              int
+	version                 *atomic.Uint64
 
 	vecSearcherMu         sync.Mutex
 	vecSearcherPool       []*collections.VectorIndexSearcher
@@ -1258,15 +1261,54 @@ func (o *fdwOwner) buildCollEntryLocked(spec fdwTableSpec, col *collections.Coll
 		vecName = meta.VectorIndexes[0].Name
 		vecMetric = meta.VectorIndexes[0].Metric
 	}
+	vecColIdx := -1
+	vecColDims := 0
+	useValidatedFloat32Proj := false
+	if eng == collections.EngineVector && spec.VectorCol != "" &&
+		meta.Options.DocumentFormat != collections.DocumentFormatTemplateV1 &&
+		meta.Options.ColumnStore.Enabled &&
+		len(meta.Options.ColumnStore.Columns) == 1 &&
+		len(meta.VectorIndexes) == 1 {
+		cfg := meta.Options.ColumnStore
+		csCol := cfg.Columns[0]
+		vIdx := meta.VectorIndexes[0]
+		retainedOK := (cfg.RetainedPayload == "" ||
+			cfg.RetainedPayload == collections.ColumnRetainedPayloadFull ||
+			cfg.RetainedPayload == collections.ColumnRetainedPayloadNonColumn) &&
+			(cfg.RetainedPayloadEncoding == "" ||
+				cfg.RetainedPayloadEncoding == collections.ColumnRetainedPayloadEncodingJSON)
+		if retainedOK &&
+			csCol.Name == spec.VectorCol &&
+			csCol.Path == spec.VectorCol &&
+			csCol.ValueType == collections.ColumnStoreValueFloat32Vector &&
+			!csCol.Nullable &&
+			csCol.VectorDims > 0 &&
+			(vIdx.Strategy == "" || vIdx.Strategy == collections.VectorIndexStrategyColumnGraph) &&
+			vIdx.Field == spec.VectorCol &&
+			vIdx.Dimensions == csCol.VectorDims &&
+			vIdx.Metric == vecMetric {
+			for i, c := range spec.Columns {
+				if c.Name == spec.VectorCol && c.Type == colTypeFloat4Array {
+					vecColIdx = i
+					vecColDims = csCol.VectorDims
+					useValidatedFloat32Proj = true
+					break
+				}
+			}
+		}
+	}
 	return &collEntry{
-		spec:            spec,
-		col:             col,
-		engine:          eng,
-		useRowAPI:       meta.Options.RowSchema != nil,
-		isTemplateV1:    meta.Options.DocumentFormat == collections.DocumentFormatTemplateV1,
-		vectorIndexName: vecName,
-		vectorMetric:    vecMetric,
-		version:         ver,
+		spec:                    spec,
+		col:                     col,
+		engine:                  eng,
+		useRowAPI:               meta.Options.RowSchema != nil,
+		isTemplateV1:            meta.Options.DocumentFormat == collections.DocumentFormatTemplateV1,
+		vectorIndexName:         vecName,
+		vectorMetric:            vecMetric,
+		useValidatedFloat32Proj: useValidatedFloat32Proj,
+		vecColIdx:               vecColIdx,
+		vecColDims:              vecColDims,
+		version:                 ver,
 	}
 }
 
@@ -3307,15 +3349,7 @@ func (cs *collSession) applyOpsToCollection(entry *collEntry, ops []stagedMutOp,
 				return mapCollectionWriteErr(err)
 			}
 		} else {
-			docs := make([][]byte, len(ops))
-			for k, op := range ops {
-				doc, err := encodeCellsToJSON(entry.spec.Columns, op.cells)
-				if err != nil {
-					return err
-				}
-				docs[k] = doc
-			}
-			if err := insertJSONDocs(entry, ids, docs); err != nil {
+			if err := insertCellsBatch(entry, ids, ops); err != nil {
 				return mapCollectionWriteErr(err)
 			}
 		}
@@ -3536,16 +3570,7 @@ func (cs *collSession) applyOpsToCollection(entry *collEntry, ops []stagedMutOp,
 				}
 				_, err = entry.col.InsertRowBatch(ids, rows)
 			} else {
-				docs := make([][]byte, j-i)
-				for k := 0; k < j-i; k++ {
-					docs[k], err = encodeCellsToJSON(entry.spec.Columns, ops[i+k].cells)
-					if err != nil {
-						break
-					}
-				}
-				if err == nil {
-					err = insertJSONDocs(entry, ids, docs)
-				}
+				err = insertCellsBatch(entry, ids, ops[i:j])
 			}
 			if err != nil {
 				return rollback(mapCollectionWriteErr(err))
@@ -5708,6 +5733,79 @@ func (cs *collSession) handleQueryClose(p []byte, out []byte) ([]byte, error) {
 		delete(cs.cursors, cid)
 	}
 	return out, nil
+}
+
+func insertCellsBatch(entry *collEntry, ids [][]byte, ops []stagedMutOp) error {
+	if entry.useValidatedFloat32Proj && entry.vecColIdx >= 0 && len(ops) > 0 {
+		vecIdx := entry.vecColIdx
+		wantDim := entry.vecColDims
+		canFast := true
+		vecs := make([][]float32, len(ops))
+		for k, op := range ops {
+			if vecIdx >= len(op.cells) {
+				canFast = false
+				break
+			}
+			cell := op.cells[vecIdx]
+			if cell.isNull || len(cell.vec) != wantDim {
+				canFast = false
+				break
+			}
+			var normSq float64
+			for _, f := range cell.vec {
+				fv := float64(f)
+				if math.IsNaN(fv) || math.IsInf(fv, 0) {
+					canFast = false
+					break
+				}
+				normSq += fv * fv
+			}
+			if !canFast || (entry.vectorMetric == collections.VectorMetricCosine && normSq == 0) {
+				canFast = false
+				break
+			}
+			vecs[k] = cell.vec
+		}
+		if canFast {
+			nonVecCols := make([]fdwColumnSpec, 0, len(entry.spec.Columns)-1)
+			for i, c := range entry.spec.Columns {
+				if i == vecIdx {
+					continue
+				}
+				nonVecCols = append(nonVecCols, c)
+			}
+			subCells := make([]collCell, len(nonVecCols))
+			docs := make([][]byte, len(ops))
+			for k, op := range ops {
+				dst := 0
+				for i := range entry.spec.Columns {
+					if i == vecIdx {
+						continue
+					}
+					subCells[dst] = op.cells[i]
+					dst++
+				}
+				doc, err := encodeCellsToJSON(nonVecCols, subCells)
+				if err != nil {
+					return err
+				}
+				docs[k] = doc
+			}
+			_, _, err := entry.col.InsertBatchWithStatsValidatedFloat32Projection(
+				ids, docs, entry.spec.VectorCol, entry.vectorMetric, vecs,
+			)
+			return err
+		}
+	}
+	docs := make([][]byte, len(ops))
+	for k, op := range ops {
+		doc, err := encodeCellsToJSON(entry.spec.Columns, op.cells)
+		if err != nil {
+			return err
+		}
+		docs[k] = doc
+	}
+	return insertJSONDocs(entry, ids, docs)
 }
 
 func insertJSONDocs(entry *collEntry, ids, jsonDocs [][]byte) error {
