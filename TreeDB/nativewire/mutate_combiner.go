@@ -141,8 +141,15 @@ func (c *nativewireMutateCombiner) run(s *Server, req mutateCombineRequest) (mut
 	if nonDurableVisible {
 		if isLeader {
 			go c.drainNonDurableLaneLoop(s, key, lane)
+			return <-item.done, true
 		}
-		return <-item.done, true
+		select {
+		case res := <-item.done:
+			return res, true
+		case <-item.promote:
+			go c.drainNonDurableLaneLoop(s, key, lane)
+			return <-item.done, true
+		}
 	}
 
 	promoted := false

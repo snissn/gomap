@@ -6,9 +6,11 @@ import (
 	"net"
 	"sync"
 	"testing"
+	"time"
 
 	treedb "github.com/snissn/gomap/TreeDB"
 	"github.com/snissn/gomap/TreeDB/collections"
+	iwire "github.com/snissn/gomap/TreeDB/internal/nativewire"
 	"go.mongodb.org/mongo-driver/v2/bson"
 )
 
@@ -161,5 +163,118 @@ func TestMutateCombinerParallelSameIDContention(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func TestMutateCombinerMixedAckSyncedAndVisibleNoDeadlock(t *testing.T) {
+	t.Parallel()
+
+	opts := treedb.OptionsFor(treedb.ProfileCommandWALRelaxed, t.TempDir())
+	opts.MemtableMode = "cow_btree"
+	opts.FlushThreshold = 1 << 30
+	opts.BackgroundCheckpointInterval = -1
+	opts.BackgroundCheckpointIdleDuration = -1
+	owner, err := treedb.Open(opts)
+	if err != nil {
+		t.Fatalf("treedb.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = owner.Close() })
+	backend, err := owner.NativeSemanticBackend()
+	if err != nil {
+		t.Fatalf("NativeSemanticBackend: %v", err)
+	}
+	mgr := collections.NewCollectionManager(backend)
+	if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+		Name:    "app.mixed_ack",
+		Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatJSON},
+	}); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection("app.mixed_ack")
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+	const docCount = 16
+	for i := 0; i < docCount; i++ {
+		id := fmt.Sprintf("d%d", i)
+		doc := fmt.Sprintf(`{"_id":%q,"count":0}`, id)
+		if _, err := col.Insert([]byte(id), []byte(doc)); err != nil {
+			t.Fatalf("Insert(%s): %v", id, err)
+		}
+	}
+
+	srv := NewServer(ServerOptions{
+		Backend:     backend,
+		Collections: mgr,
+	})
+	t.Cleanup(func() { _ = srv.Close() })
+
+	var combiner nativewireMutateCombiner
+	// Simulate high server concurrency so non-durable visible items join the
+	// combiner lane alongside AckSynced/AckFlushed leaders without bypassing.
+	srv.inFlight.Store(16)
+	defer srv.inFlight.Store(0)
+
+	const workers = 12
+	const opsPerWorker = 15
+	done := make(chan error, 1)
+	go func() {
+		var wg sync.WaitGroup
+		errCh := make(chan error, workers*opsPerWorker)
+		for w := 0; w < workers; w++ {
+			w := w
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for i := 0; i < opsPerWorker; i++ {
+					ack := iwire.AckVisible
+					if (w+i)%3 == 0 {
+						ack = iwire.AckSynced
+					} else if (w+i)%5 == 0 {
+						ack = iwire.AckFlushed
+					}
+					id := []byte(fmt.Sprintf("d%d", (w*opsPerWorker+i)%docCount))
+					res, combined := combiner.run(srv, mutateCombineRequest{
+						collectionName: "app.mixed_ack",
+						collection:     col,
+						docID:          id,
+						mutation: collections.DocumentMutation{
+							Ops: []collections.FieldMutation{
+								{Op: collections.FieldOpInc, Path: "count", Value: collections.FieldInt64(1)},
+							},
+						},
+						ack: ack,
+					})
+					if !combined {
+						errCh <- fmt.Errorf("expected request (w=%d,i=%d,ack=%d) to enter combiner", w, i, ack)
+						return
+					}
+					if res.err != nil {
+						errCh <- fmt.Errorf("combiner run err (w=%d,i=%d,ack=%d): %w", w, i, ack, res.err)
+						return
+					}
+					if res.res.MatchedCount != 1 || res.res.ModifiedCount != 1 {
+						errCh <- fmt.Errorf("unexpected res %+v", res.res)
+						return
+					}
+				}
+			}()
+		}
+		wg.Wait()
+		close(errCh)
+		for err := range errCh {
+			done <- err
+			return
+		}
+		done <- nil
+	}()
+
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(15 * time.Second):
+		t.Fatal("deadlock: mixed AckSynced/AckFlushed/AckVisible combiner hung")
 	}
 }

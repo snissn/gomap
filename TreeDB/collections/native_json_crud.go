@@ -644,6 +644,14 @@ func (c *Collection) UpdateJSONMutationBatchIfNoSecondaryUniqueIndexChanges(item
 	if len(items) == 0 {
 		return nil, true, nil
 	}
+	for i := range items {
+		if len(items[i].DocumentID) == 0 {
+			return nil, false, updateBatchItemError(i, errors.New("collections: document id cannot be empty"))
+		}
+		if err := items[i].Mutation.Validate(); err != nil {
+			return nil, false, updateBatchItemError(i, err)
+		}
+	}
 	if c.nativeJSON == nil {
 		fallback := make([]UpdateBatchItem, len(items))
 		for i := range items {

@@ -401,6 +401,72 @@ func TestPrimaryOnlyEligibilityPredicate(t *testing.T) {
 	}
 }
 
+func TestUpdateJSONMutationBatchValidatesMutations(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	owner, _, mgr := openPrimaryOnlyTestDB(t, dir, treedb.ProfileCommandWALRelaxed)
+	defer func() { _ = owner.Close() }()
+
+	if _, err := mgr.CreateCollection(&CollectionMeta{
+		Name:    "validate_json_batch",
+		Options: CollectionOptions{DocumentFormat: DocumentFormatJSON},
+	}); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection("validate_json_batch")
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+	if _, err := col.Insert([]byte("d1"), []byte(`{"_id":"d1","score":1}`)); err != nil {
+		t.Fatalf("Insert: %v", err)
+	}
+
+	// Attempting to $set immutable _id must be rejected with an indexed UpdateBatchItemError.
+	_, _, err = col.UpdateJSONMutationBatchIfNoSecondaryUniqueIndexChanges([]JSONMutationBatchItem{
+		{
+			DocumentID: []byte("d1"),
+			Mutation: DocumentMutation{Ops: []FieldMutation{
+				{Op: FieldOpSet, Path: "_id", Value: FieldString("hacked")},
+			}},
+		},
+	})
+	if err == nil {
+		t.Fatal("expected error when $set mutates _id, got nil")
+	}
+	var itemErr *UpdateBatchItemError
+	if !errors.As(err, &itemErr) || itemErr.Index != 0 {
+		t.Fatalf("expected UpdateBatchItemError at index 0, got %T: %v", err, err)
+	}
+
+	// Empty mutation must also be rejected with an indexed error.
+	_, _, err = col.UpdateJSONMutationBatchIfNoSecondaryUniqueIndexChanges([]JSONMutationBatchItem{
+		{
+			DocumentID: []byte("d1"),
+			Mutation:   DocumentMutation{Ops: []FieldMutation{{Op: FieldOpSet, Path: "score", Value: FieldInt64(2)}}},
+		},
+		{
+			DocumentID: []byte("d1"),
+			Mutation:   DocumentMutation{},
+		},
+	})
+	if err == nil {
+		t.Fatal("expected error for empty mutation at index 1, got nil")
+	}
+	itemErr = nil
+	if !errors.As(err, &itemErr) || itemErr.Index != 1 {
+		t.Fatalf("expected UpdateBatchItemError at index 1, got %T: %v", err, err)
+	}
+
+	// Original document must remain completely untouched.
+	raw, err := col.Get([]byte("d1"))
+	if err != nil {
+		t.Fatalf("Get(d1): %v", err)
+	}
+	if string(raw) != `{"_id":"d1","score":1}` {
+		t.Fatalf("expected untouched doc, got %s", string(raw))
+	}
+}
+
 func BenchmarkPrimaryOnlyMutateDocument(b *testing.B) {
 	for _, format := range []DocumentFormat{DocumentFormatJSON, DocumentFormatTemplateV1} {
 		b.Run(string(format), func(b *testing.B) {
