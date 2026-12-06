@@ -11,6 +11,7 @@ import (
 
 	treedb "github.com/snissn/gomap/TreeDB"
 	"github.com/snissn/gomap/TreeDB/collections"
+	backenddb "github.com/snissn/gomap/TreeDB/db"
 	"github.com/snissn/gomap/TreeDB/pgwire"
 )
 
@@ -30,12 +31,13 @@ func run(args []string) error {
 	format := fs.String("format", "template-v1", "default document format: template-v1, json, or bson")
 	defaultEngine := fs.String("default-engine", "document", "default CREATE TABLE engine: document, row, column, hybrid, or vector")
 	maxFrameBytes := fs.Int("max-frame-bytes", pgwire.DefaultMaxFrameBytes, "maximum incoming PG wire frame size in bytes")
+	benchTuning := fs.Bool("bench-tuning", false, "apply postgres_fdw REPORT.md storage tuning (PointerThreshold=1536, ValueLogCompressionOff, cow_btree, 1 shard)")
 
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 
-	opts, err := durabilityOptions(*durability, *dir)
+	opts, err := durabilityOptions(*durability, *dir, *benchTuning)
 	if err != nil {
 		return err
 	}
@@ -48,12 +50,12 @@ func run(args []string) error {
 		return err
 	}
 
-	backend, cleanup, err := treedb.OpenBackendWithCachedLeafLog(opts)
+	backend, err := backenddb.Open(opts)
 	if err != nil {
 		return fmt.Errorf("open treedb backend: %w", err)
 	}
 	defer func() {
-		_ = cleanup()
+		_ = backend.Close()
 	}()
 
 	mgr := collections.NewCollectionManager(backend)
@@ -94,17 +96,38 @@ func run(args []string) error {
 	}
 }
 
-func durabilityOptions(mode, dir string) (treedb.Options, error) {
+func durabilityOptions(mode, dir string, benchTuning bool) (treedb.Options, error) {
+	var opts treedb.Options
 	switch strings.ToLower(strings.TrimSpace(mode)) {
 	case "durable":
-		return treedb.OptionsFor(treedb.ProfileCommandWALDurable, dir), nil
+		// Synchronous fsync-on-commit durability without command_wal_v2 so
+		// collection catalog DDL (CREATE INDEX / DROP INDEX) works cleanly.
+		opts = treedb.Options{
+			Dir:        dir,
+			Durability: treedb.DurabilityDurable,
+		}
+		opts.ValueLog.ReadIntegrity = treedb.IntegrityVerify
+		opts.ValueLog.CurrentWritableMmap = false
 	case "relaxed":
-		return treedb.OptionsFor(treedb.ProfileCommandWALRelaxed, dir), nil
+		opts = treedb.Options{
+			Dir:        dir,
+			Durability: treedb.DurabilityWALOnRelaxed,
+		}
 	case "fast":
-		return treedb.OptionsFor(treedb.ProfileFast, dir), nil
+		opts = treedb.OptionsFor(treedb.ProfileFast, dir)
 	default:
 		return treedb.Options{}, fmt.Errorf("unsupported -durability %q (expected durable, relaxed, or fast)", mode)
 	}
+	if benchTuning {
+		opts.ValueLog.PointerThreshold = 1536
+		opts.ValueLog.Compression = treedb.ValueLogCompressionOff
+		opts.MemtableMode = "cow_btree"
+		opts.COWMemtableLimits = treedb.StandaloneCOWMemtableLimits()
+		opts.IndexOuterLeavesInValueLog = false
+		opts.LeafPageReadCacheEntries = -1
+		opts.MemtableShards = 1
+	}
+	return opts, nil
 }
 
 func parseFormat(raw string) (collections.DocumentFormat, error) {
