@@ -16835,7 +16835,6 @@ func (db *DB) flushWALRequests(l *lane, requests []walWriteRequest) error {
 	}
 	l.walCoalesceSeq = 0
 	beforeSize := w.Size()
-	rotatedAfterOversized := false
 	for i := range requests {
 		req := &requests[i]
 		oversizedReq := db.walMaxSegmentBytes > 0 && estimateWALRecordsBytes(req.records) > db.walMaxSegmentBytes
@@ -16878,7 +16877,6 @@ func (db *DB) flushWALRequests(l *lane, requests []walWriteRequest) error {
 			}
 			w = l.wal
 			beforeSize = w.Size()
-			rotatedAfterOversized = true
 		}
 	}
 	if needSync {
@@ -16887,9 +16885,7 @@ func (db *DB) flushWALRequests(l *lane, requests []walWriteRequest) error {
 			return err
 		}
 	}
-	if !rotatedAfterOversized {
-		totalBytes = w.Size() - beforeSize
-	}
+	totalBytes = w.Size() - beforeSize
 	l.walMu.Unlock()
 
 	if totalBytes > 0 {

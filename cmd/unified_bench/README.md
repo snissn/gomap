@@ -589,6 +589,28 @@ Useful overrides: `COUNT=1 BENCHTIME=1000x RUN_COMPRESSION_OFF=false` for a
 smoke run; `INDEXES_REGEX='0|1|2|3'` for all current insert index counts; and
 `RUN_TIMED_CPU=true` to additionally capture the timed CPU-only profile.
 
+### Standalone CompactStorage profiling
+
+`TestCompactStorageProfileWorkload` in `TreeDB/compact_storage_bench_test.go`
+profiles `DB.CompactStorage` on two deterministic multi-pass workloads
+(`LeafHeavy_150k` and `Mixed_80k`, skipped under `-short`):
+
+```sh
+COMPACT_CPU_PROFILE=/tmp/compact_profile \
+  GOWORK=off go test ./TreeDB -run '^TestCompactStorageProfileWorkload$' -count=1 -v
+go tool pprof -top /tmp/compact_profile_LeafHeavy_150k.pprof
+go tool pprof -top /tmp/compact_profile_Mixed_80k.pprof
+```
+
+Setting `COMPACT_CPU_PROFILE=<prefix>` writes per-workload CPU profiles to
+`<prefix>_LeafHeavy_150k.pprof` and `<prefix>_Mixed_80k.pprof` (scoped around
+`CompactStorage`, excluding fixture setup and final close) while `-v` logs
+per-phase wall times (`PHASE`) and before/after byte summaries (`SUMMARY`).
+These Go test CPU profiles and logs are standalone package profiling artifacts
+inspected directly with `go tool pprof`; they are not `unified-bench -profile-dir`
+outputs or `benchprof` inputs, and no unified-bench artifact schema or benchprof
+parser changes apply.
+
 ## Collection Storage Suite
 
 Use `collection_storage` to compare logical TreeDB collection workloads across
