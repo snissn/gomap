@@ -278,6 +278,7 @@ type sqlConn struct {
 	activeTx                  *collections.Transaction
 	inReadOnlyTx              bool
 	txManagedByDriver         bool
+	stagedTemplateJSON        map[string]map[string][]byte
 }
 
 var (

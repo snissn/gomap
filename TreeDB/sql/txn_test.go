@@ -774,6 +774,34 @@ func TestSQLTxn_UnorderedLimitStopsEarly(t *testing.T) {
 	}
 }
 
+func TestSQLTxn_PointLookupMemoryBudgetEnforced(t *testing.T) {
+	mgr, cleanup := openTestManager(t)
+	defer cleanup()
+	db := tdbsql.OpenDB(mgr, tdbsql.WithMaxMemoryBytes(1024))
+	defer func() { _ = db.Close() }()
+
+	if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+		Name:    "bigpt",
+		Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatJSON},
+	}); err != nil {
+		t.Fatalf("create table: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO bigpt (_id, x) VALUES ('a', ?)`, strings.Repeat("z", 8192)); err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+
+	tx, err := db.Begin()
+	if err != nil {
+		t.Fatalf("Begin: %v", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var x string
+	if err := tx.QueryRow(`SELECT x FROM bigpt WHERE _id = 'a'`).Scan(&x); err == nil {
+		t.Fatalf("point lookup expected ErrMemoryLimitExceeded, got len=%d", len(x))
+	}
+}
+
 func TestSQLTxn_MaxResultBytesEnforcedOnPointAndGroupedPaths(t *testing.T) {
 	mgr, cleanup := openTestManager(t)
 	defer cleanup()

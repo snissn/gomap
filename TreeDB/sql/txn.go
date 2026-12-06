@@ -180,6 +180,7 @@ func (c *sqlConn) clearActiveTx(tx *collections.Transaction) {
 		c.activeTx = nil
 		c.inReadOnlyTx = false
 		c.txManagedByDriver = false
+		c.stagedTemplateJSON = nil
 	}
 }
 
@@ -187,13 +188,109 @@ func (c *sqlConn) abortActiveTx() error {
 	if c.activeTx == nil {
 		c.inReadOnlyTx = false
 		c.txManagedByDriver = false
+		c.stagedTemplateJSON = nil
 		return nil
 	}
 	tx := c.activeTx
 	c.activeTx = nil
 	c.inReadOnlyTx = false
 	c.txManagedByDriver = false
+	c.stagedTemplateJSON = nil
 	return tx.Abort()
+}
+
+func setStagedTemplateJSON(m *map[string]map[string][]byte, table string, id, rawJSON []byte) {
+	if *m == nil {
+		*m = make(map[string]map[string][]byte)
+	}
+	tbl := (*m)[table]
+	if tbl == nil {
+		tbl = make(map[string][]byte)
+		(*m)[table] = tbl
+	}
+	tbl[string(id)] = append([]byte(nil), rawJSON...)
+}
+
+func deleteStagedTemplateJSON(m map[string]map[string][]byte, table string, id []byte) {
+	if m == nil {
+		return
+	}
+	if tbl := m[table]; tbl != nil {
+		delete(tbl, string(id))
+	}
+}
+
+func lookupStagedTemplateJSON(m map[string]map[string][]byte, table string, id []byte) ([]byte, bool) {
+	if m == nil {
+		return nil, false
+	}
+	if tbl := m[table]; tbl != nil {
+		raw, ok := tbl[string(id)]
+		return raw, ok
+	}
+	return nil, false
+}
+
+func extractJSONFieldsForTx(rawJSON []byte, paths []string, out []query.Value) error {
+	for i := range out {
+		out[i] = query.MissingValue()
+	}
+	if len(paths) == 0 {
+		return nil
+	}
+	var root any
+	dec := json.NewDecoder(strings.NewReader(string(rawJSON)))
+	dec.UseNumber()
+	if err := dec.Decode(&root); err != nil {
+		return err
+	}
+	for i, path := range paths {
+		out[i] = lookupJSONPathValue(root, path)
+	}
+	return nil
+}
+
+func lookupJSONPathValue(root any, path string) query.Value {
+	cur := root
+	parts := strings.Split(path, ".")
+	for _, p := range parts {
+		m, ok := cur.(map[string]any)
+		if !ok {
+			return query.MissingValue()
+		}
+		next, exists := m[p]
+		if !exists {
+			return query.MissingValue()
+		}
+		cur = next
+	}
+	return anyToQueryValue(cur)
+}
+
+func anyToQueryValue(v any) query.Value {
+	switch x := v.(type) {
+	case nil:
+		return query.NullValue()
+	case bool:
+		return query.BoolValue(x)
+	case json.Number:
+		if i64, err := x.Int64(); err == nil {
+			return query.Int64Value(i64)
+		}
+		if f64, err := x.Float64(); err == nil {
+			return query.Float64Value(f64)
+		}
+		return query.StringValue(x.String())
+	case float64:
+		return query.Float64Value(x)
+	case string:
+		return query.StringValue(x)
+	default:
+		if raw, err := json.Marshal(x); err == nil {
+			return query.BytesValue(raw)
+		}
+		return query.NullValue()
+	}
 }
 
 func (c *sqlConn) beginMVCC(ctx context.Context, opts driver.TxOptions) (driver.Tx, error) {
@@ -308,21 +405,21 @@ func (c *sqlConn) execDMLASTInTx(ctx context.Context, stmt Stmt, args []driver.N
 
 	switch s := stmt.(type) {
 	case *InsertStmt:
-		n, err := execInsertInTx(ctx, c.connector.mgr, c.activeTx, s, params)
+		n, err := execInsertInTx(ctx, c.connector.mgr, c.activeTx, &c.stagedTemplateJSON, s, params)
 		if err != nil {
 			return nil, err
 		}
 		return driver.RowsAffected(n), nil
 
 	case *UpdateStmt:
-		n, err := execUpdateInTx(ctx, c.connector.mgr, c.activeTx, s, params, c.connector.cfg.queryOpts)
+		n, err := execUpdateInTx(ctx, c.connector.mgr, c.activeTx, &c.stagedTemplateJSON, s, params, c.connector.cfg.queryOpts)
 		if err != nil {
 			return nil, err
 		}
 		return driver.RowsAffected(n), nil
 
 	case *DeleteStmt:
-		n, err := execDeleteInTx(ctx, c.connector.mgr, c.activeTx, s, params, c.connector.cfg.queryOpts)
+		n, err := execDeleteInTx(ctx, c.connector.mgr, c.activeTx, c.stagedTemplateJSON, s, params, c.connector.cfg.queryOpts)
 		if err != nil {
 			return nil, err
 		}
@@ -337,6 +434,7 @@ func execInsertInTx(
 	ctx context.Context,
 	mgr *collections.CollectionManager,
 	tx *collections.Transaction,
+	stagedTemplateJSON *map[string]map[string][]byte,
 	stmt *InsertStmt,
 	params []ParamValue,
 ) (int64, error) {
@@ -366,7 +464,7 @@ func execInsertInTx(
 		if err != nil {
 			return 0, err
 		}
-		docs, err := encodeRowSchemaValuesForTx(meta.Options.RowSchema, rowValues, format)
+		docs, rawJSONs, err := encodeRowSchemaValuesForTx(meta.Options.RowSchema, rowValues, format)
 		if err != nil {
 			return 0, err
 		}
@@ -378,12 +476,15 @@ func execInsertInTx(
 		var inserted int64
 		for i := range ids {
 			if err := ctx.Err(); err != nil {
-				rollbackStagedTxInserts(tx, stmt.Table, ids[:i])
+				rollbackStagedTxInserts(tx, *stagedTemplateJSON, stmt.Table, ids[:i])
 				return 0, err
 			}
 			if _, err := tx.Insert(stmt.Table, ids[i], docs[i]); err != nil {
-				rollbackStagedTxInserts(tx, stmt.Table, ids[:i])
+				rollbackStagedTxInserts(tx, *stagedTemplateJSON, stmt.Table, ids[:i])
 				return 0, err
+			}
+			if format == collections.DocumentFormatTemplateV1 && len(rawJSONs) > i {
+				setStagedTemplateJSON(stagedTemplateJSON, stmt.Table, ids[i], rawJSONs[i])
 			}
 			inserted++
 		}
@@ -395,9 +496,12 @@ func execInsertInTx(
 		return 0, err
 	}
 
+	var rawJSONs [][]byte
 	if format == collections.DocumentFormatTemplateV1 {
+		rawJSONs = make([][]byte, len(docs))
 		var enc collections.TemplateV1Encoder
 		for i, rawJSON := range docs {
+			rawJSONs[i] = rawJSON
 			b, err := enc.EncodeDocumentJSON(rawJSON)
 			if err != nil {
 				return 0, err
@@ -418,12 +522,15 @@ func execInsertInTx(
 	var inserted int64
 	for i := range ids {
 		if err := ctx.Err(); err != nil {
-			rollbackStagedTxInserts(tx, stmt.Table, ids[:i])
+			rollbackStagedTxInserts(tx, *stagedTemplateJSON, stmt.Table, ids[:i])
 			return 0, err
 		}
 		if _, err := tx.Insert(stmt.Table, ids[i], docs[i]); err != nil {
-			rollbackStagedTxInserts(tx, stmt.Table, ids[:i])
+			rollbackStagedTxInserts(tx, *stagedTemplateJSON, stmt.Table, ids[:i])
 			return 0, err
+		}
+		if format == collections.DocumentFormatTemplateV1 && len(rawJSONs) > i {
+			setStagedTemplateJSON(stagedTemplateJSON, stmt.Table, ids[i], rawJSONs[i])
 		}
 		inserted++
 	}
@@ -452,14 +559,19 @@ func precheckTxInsertIDs(ctx context.Context, tx *collections.Transaction, table
 	return nil
 }
 
-func rollbackStagedTxInserts(tx *collections.Transaction, table string, ids [][]byte) {
+func rollbackStagedTxInserts(tx *collections.Transaction, stagedTemplateJSON map[string]map[string][]byte, table string, ids [][]byte) {
 	for i := len(ids) - 1; i >= 0; i-- {
 		_, _ = tx.Delete(table, ids[i])
+		deleteStagedTemplateJSON(stagedTemplateJSON, table, ids[i])
 	}
 }
 
-func encodeRowSchemaValuesForTx(schema *collections.RowSchema, rows [][]collections.RowValue, format collections.DocumentFormat) ([][]byte, error) {
+func encodeRowSchemaValuesForTx(schema *collections.RowSchema, rows [][]collections.RowValue, format collections.DocumentFormat) ([][]byte, [][]byte, error) {
 	docs := make([][]byte, len(rows))
+	var rawJSONs [][]byte
+	if format == collections.DocumentFormatTemplateV1 {
+		rawJSONs = make([][]byte, len(rows))
+	}
 	var enc collections.TemplateV1Encoder
 	for ri, cells := range rows {
 		m := make(map[string]any, len(schema.Columns))
@@ -487,28 +599,30 @@ func encodeRowSchemaValuesForTx(schema *collections.RowSchema, rows [][]collecti
 			case collections.RowColFloat32Vector:
 				m[col.Name] = rv.Float32Vector
 			default:
-				return nil, fmt.Errorf("treedb/sql: unsupported row_schema type %q for column %q", col.Type, col.Name)
+				return nil, nil, fmt.Errorf("treedb/sql: unsupported row_schema type %q for column %q", col.Type, col.Name)
 			}
 		}
 		raw, err := encodeMapForFormat(m, format)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		if format == collections.DocumentFormatTemplateV1 {
+			rawJSONs[ri] = raw
 			raw, err = enc.EncodeDocumentJSON(raw)
 			if err != nil {
-				return nil, err
+				return nil, nil, err
 			}
 		}
 		docs[ri] = raw
 	}
-	return docs, nil
+	return docs, rawJSONs, nil
 }
 
 func execUpdateInTx(
 	ctx context.Context,
 	mgr *collections.CollectionManager,
 	tx *collections.Transaction,
+	stagedTemplateJSON *map[string]map[string][]byte,
 	stmt *UpdateStmt,
 	params []ParamValue,
 	qOpts query.QueryOptions,
@@ -535,11 +649,20 @@ func execUpdateInTx(
 	if pointID, ok, err := extractPointIDPredicate(stmt.Where, params); err != nil {
 		return 0, err
 	} else if ok {
-		matched, _, err := tx.Update(stmt.Table, pointID, func(current []byte) ([]byte, bool, error) {
-			return patchDocBytesForTx(col, format, current, ops)
+		var newRawJSON []byte
+		stagedRaw, hasStagedRaw := lookupStagedTemplateJSON(*stagedTemplateJSON, stmt.Table, pointID)
+		matched, changed, err := tx.Update(stmt.Table, pointID, func(current []byte) ([]byte, bool, error) {
+			repl, patchedJSON, chg, pErr := patchDocBytesForTx(col, format, current, stagedRaw, hasStagedRaw, ops)
+			if pErr == nil && chg {
+				newRawJSON = patchedJSON
+			}
+			return repl, chg, pErr
 		})
 		if err != nil {
 			return 0, err
+		}
+		if matched && changed && format == collections.DocumentFormatTemplateV1 && len(newRawJSON) > 0 {
+			setStagedTemplateJSON(stagedTemplateJSON, stmt.Table, pointID, newRawJSON)
 		}
 		if matched {
 			return 1, nil
@@ -548,7 +671,7 @@ func execUpdateInTx(
 	}
 
 	// General WHERE: resolve matching _ids from the transaction's RYOW view.
-	ids, err := resolveMatchingIDsInTx(ctx, col, mgr, tx, stmt.Table, stmt.Where, params, qOpts)
+	ids, err := resolveMatchingIDsInTx(ctx, col, mgr, tx, *stagedTemplateJSON, stmt.Table, stmt.Where, params, qOpts)
 	if err != nil {
 		return 0, err
 	}
@@ -558,6 +681,9 @@ func execUpdateInTx(
 		id          []byte
 		original    []byte
 		replacement []byte
+		prevRawJSON []byte
+		hadPrevRaw  bool
+		newRawJSON  []byte
 		changed     bool
 	}
 	pending := make([]pendingTxUpdate, 0, len(ids))
@@ -572,7 +698,8 @@ func execUpdateInTx(
 		if !found {
 			continue
 		}
-		repl, changed, err := patchDocBytesForTx(col, format, cur, ops)
+		stagedRaw, hasStagedRaw := lookupStagedTemplateJSON(*stagedTemplateJSON, stmt.Table, id)
+		repl, patchedJSON, changed, err := patchDocBytesForTx(col, format, cur, stagedRaw, hasStagedRaw, ops)
 		if err != nil {
 			return 0, err
 		}
@@ -580,27 +707,39 @@ func execUpdateInTx(
 			id:          id,
 			original:    cur,
 			replacement: repl,
+			prevRawJSON: stagedRaw,
+			hadPrevRaw:  hasStagedRaw,
+			newRawJSON:  patchedJSON,
 			changed:     changed,
 		})
+	}
+	rollbackUpdates := func(limit int) {
+		for j := limit - 1; j >= 0; j-- {
+			if pending[j].changed {
+				_, _ = tx.Replace(stmt.Table, pending[j].id, pending[j].original)
+				if format == collections.DocumentFormatTemplateV1 {
+					if pending[j].hadPrevRaw {
+						setStagedTemplateJSON(stagedTemplateJSON, stmt.Table, pending[j].id, pending[j].prevRawJSON)
+					} else {
+						deleteStagedTemplateJSON(*stagedTemplateJSON, stmt.Table, pending[j].id)
+					}
+				}
+			}
+		}
 	}
 	var affected int64
 	for i, pu := range pending {
 		if err := ctx.Err(); err != nil {
-			for j := i - 1; j >= 0; j-- {
-				if pending[j].changed {
-					_, _ = tx.Replace(stmt.Table, pending[j].id, pending[j].original)
-				}
-			}
+			rollbackUpdates(i)
 			return 0, err
 		}
 		if pu.changed {
 			if _, err := tx.Replace(stmt.Table, pu.id, pu.replacement); err != nil {
-				for j := i - 1; j >= 0; j-- {
-					if pending[j].changed {
-						_, _ = tx.Replace(stmt.Table, pending[j].id, pending[j].original)
-					}
-				}
+				rollbackUpdates(i)
 				return 0, err
+			}
+			if format == collections.DocumentFormatTemplateV1 && len(pu.newRawJSON) > 0 {
+				setStagedTemplateJSON(stagedTemplateJSON, stmt.Table, pu.id, pu.newRawJSON)
 			}
 		}
 		affected++
@@ -612,33 +751,42 @@ func patchDocBytesForTx(
 	col *collections.Collection,
 	format collections.DocumentFormat,
 	current []byte,
+	stagedRawJSON []byte,
+	hasStagedRawJSON bool,
 	ops []compiledUpdateOp,
-) ([]byte, bool, error) {
+) ([]byte, []byte, bool, error) {
 	switch format {
 	case collections.DocumentFormatBSON:
-		return patchBSONDocument(current, ops)
+		b, chg, err := patchBSONDocument(current, ops)
+		return b, nil, chg, err
 	case collections.DocumentFormatTemplateV1:
-		mat, err := col.NewStoredDocumentJSONMaterializer()
-		if err != nil {
-			return nil, false, err
-		}
-		defer func() { _ = mat.Close() }()
-		rawJSON, err := mat.MaterializeJSONInto(nil, current)
-		if err != nil {
-			return nil, false, err
+		var rawJSON []byte
+		if hasStagedRawJSON {
+			rawJSON = stagedRawJSON
+		} else {
+			mat, err := col.NewStoredDocumentJSONMaterializer()
+			if err != nil {
+				return nil, nil, false, err
+			}
+			defer func() { _ = mat.Close() }()
+			rawJSON, err = mat.MaterializeJSONInto(nil, current)
+			if err != nil {
+				return nil, nil, false, err
+			}
 		}
 		patchedJSON, changed, err := patchJSONDocument(rawJSON, ops)
 		if err != nil || !changed {
-			return nil, false, err
+			return nil, nil, false, err
 		}
 		var enc collections.TemplateV1Encoder
 		reencoded, err := enc.EncodeDocumentJSON(patchedJSON)
 		if err != nil {
-			return nil, false, err
+			return nil, nil, false, err
 		}
-		return reencoded, true, nil
+		return reencoded, patchedJSON, true, nil
 	default:
-		return patchJSONDocument(current, ops)
+		b, chg, err := patchJSONDocument(current, ops)
+		return b, nil, chg, err
 	}
 }
 
@@ -646,6 +794,7 @@ func execDeleteInTx(
 	ctx context.Context,
 	mgr *collections.CollectionManager,
 	tx *collections.Transaction,
+	stagedTemplateJSON map[string]map[string][]byte,
 	stmt *DeleteStmt,
 	params []ParamValue,
 	qOpts query.QueryOptions,
@@ -670,12 +819,13 @@ func execDeleteInTx(
 			return 0, err
 		}
 		if deleted {
+			deleteStagedTemplateJSON(stagedTemplateJSON, stmt.Table, pointID)
 			return 1, nil
 		}
 		return 0, nil
 	}
 
-	ids, err := resolveMatchingIDsInTx(ctx, col, mgr, tx, stmt.Table, stmt.Where, params, qOpts)
+	ids, err := resolveMatchingIDsInTx(ctx, col, mgr, tx, stagedTemplateJSON, stmt.Table, stmt.Where, params, qOpts)
 	if err != nil {
 		return 0, err
 	}
@@ -689,6 +839,7 @@ func execDeleteInTx(
 			return deletedCount, err
 		}
 		if deleted {
+			deleteStagedTemplateJSON(stagedTemplateJSON, stmt.Table, id)
 			deletedCount++
 		}
 	}
@@ -700,6 +851,7 @@ func resolveMatchingIDsInTx(
 	col *collections.Collection,
 	mgr *collections.CollectionManager,
 	tx *collections.Transaction,
+	stagedTemplateJSON map[string]map[string][]byte,
 	table string,
 	where Expr,
 	params []ParamValue,
@@ -710,7 +862,7 @@ func resolveMatchingIDsInTx(
 		From:   TableRef{Name: table},
 		Where:  where,
 	}
-	_, res, err := executeSelectInTx(ctx, col, mgr, tx, sel, params, qOpts)
+	_, res, err := executeSelectInTx(ctx, col, mgr, tx, stagedTemplateJSON, sel, params, qOpts)
 	if err != nil {
 		return nil, err
 	}
@@ -767,7 +919,7 @@ func (c *sqlConn) execQueryASTInTx(ctx context.Context, stmt Stmt, args []driver
 		}
 		return &explainRows{plan: cs.Plan.Explain()}, nil
 	}
-	cs, res, err := executeSelectInTx(ctx, col, c.connector.mgr, c.activeTx, sel, params, c.connector.cfg.queryOpts)
+	cs, res, err := executeSelectInTx(ctx, col, c.connector.mgr, c.activeTx, c.stagedTemplateJSON, sel, params, c.connector.cfg.queryOpts)
 	if err != nil {
 		return nil, err
 	}
@@ -779,6 +931,7 @@ func executeSelectInTx(
 	col *collections.Collection,
 	mgr *collections.CollectionManager,
 	tx *collections.Transaction,
+	stagedTemplateJSON map[string]map[string][]byte,
 	sel *SelectStmt,
 	params []ParamValue,
 	opts query.QueryOptions,
@@ -883,7 +1036,7 @@ func executeSelectInTx(
 
 	// Grouped / Aggregate query path.
 	if plan.GroupBy != nil {
-		res, err := executeGroupedSelectInTx(ctx, col, tx, sel.From.Name, plan, qParams, resolveDocSlot, &paths, &needsDoc, compiledFilter, docFmt, opts, maxMem)
+		res, err := executeGroupedSelectInTx(ctx, col, tx, stagedTemplateJSON, sel.From.Name, plan, qParams, resolveDocSlot, &paths, &needsDoc, compiledFilter, docFmt, opts, maxMem)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -940,7 +1093,28 @@ func executeSelectInTx(
 	tuple := make([]query.Value, len(paths))
 
 	evalDoc := func(id, doc []byte) (query.Row, []query.Value, bool, error) {
-		if proj != nil {
+		rowDoc := doc
+		rowFmt := docFmt
+		rowMat := mat
+		if docFmt == collections.DocumentFormatTemplateV1 {
+			if stagedRaw, ok := lookupStagedTemplateJSON(stagedTemplateJSON, sel.From.Name, id); ok {
+				rowDoc = stagedRaw
+				rowFmt = collections.DocumentFormatJSON
+				rowMat = nil
+				if len(paths) > 0 {
+					if err := extractJSONFieldsForTx(stagedRaw, paths, tuple); err != nil {
+						return query.Row{}, nil, false, err
+					}
+				}
+			} else if proj != nil {
+				if _, err := proj.Extract(doc, scalars); err != nil {
+					return query.Row{}, nil, false, err
+				}
+				for i, s := range scalars {
+					tuple[i] = query.ValueFromProjectedScalar(s)
+				}
+			}
+		} else if proj != nil {
 			if _, err := proj.Extract(doc, scalars); err != nil {
 				return query.Row{}, nil, false, err
 			}
@@ -950,9 +1124,9 @@ func executeSelectInTx(
 		}
 		meta := query.RowMeta{
 			ID:        id,
-			Document:  doc,
-			DocFormat: docFmt,
-			Mat:       mat,
+			Document:  rowDoc,
+			DocFormat: rowFmt,
+			Mat:       rowMat,
 		}
 		if compiledFilter != nil {
 			ok, err := compiledFilter.EvalBool(tuple, meta, arena, query.NullSemanticsSQL)
@@ -1010,6 +1184,13 @@ func executeSelectInTx(
 		}
 		if !matched {
 			return cs, &query.QueryResult{Columns: cs.Columns}, nil
+		}
+		rowBytes := int64(len(row.ID)) + 64
+		for _, v := range row.Values {
+			rowBytes += query.ValueApproxBytes(v)
+		}
+		if maxMem > 0 && rowBytes > maxMem {
+			return nil, nil, query.ErrMemoryLimitExceeded
 		}
 		outRows := []query.Row{row}
 		if err := checkTxResultSize(outRows, opts.MaxResultBytes); err != nil {
@@ -1204,7 +1385,7 @@ func (a *txAggAccum) add(v query.Value, memUsed *int64, maxMem int64) error {
 			return nil
 		}
 		switch v.Kind {
-		case query.KindInt64:
+		case query.KindInt64, query.KindDateTime:
 			a.count++
 			a.hasVal = true
 			if a.hasFloat {
@@ -1240,6 +1421,9 @@ func (a *txAggAccum) add(v query.Value, memUsed *int64, maxMem int64) error {
 				a.sumBig.Add(a.sumBig, new(big.Int).SetUint64(v.U64))
 			}
 		case query.KindFloat64:
+			if math.IsNaN(v.F64) {
+				return nil
+			}
 			a.count++
 			a.hasVal = true
 			if !a.hasFloat {
@@ -1255,7 +1439,7 @@ func (a *txAggAccum) add(v query.Value, memUsed *int64, maxMem int64) error {
 			a.sumFloat += v.F64
 		}
 	case query.AggMin:
-		if v.IsNullOrMissing() {
+		if v.IsNullOrMissing() || (v.Kind == query.KindFloat64 && math.IsNaN(v.F64)) {
 			return nil
 		}
 		if !a.hasVal {
@@ -1281,7 +1465,7 @@ func (a *txAggAccum) add(v query.Value, memUsed *int64, maxMem int64) error {
 			a.best = owned
 		}
 	case query.AggMax:
-		if v.IsNullOrMissing() {
+		if v.IsNullOrMissing() || (v.Kind == query.KindFloat64 && math.IsNaN(v.F64)) {
 			return nil
 		}
 		if !a.hasVal {
@@ -1358,6 +1542,7 @@ func executeGroupedSelectInTx(
 	ctx context.Context,
 	col *collections.Collection,
 	tx *collections.Transaction,
+	stagedTemplateJSON map[string]map[string][]byte,
 	tableName string,
 	plan query.QueryPlan,
 	qParams []query.Value,
@@ -1499,7 +1684,28 @@ func executeGroupedSelectInTx(
 			}
 		}
 		arena.Reset()
-		if proj != nil {
+		rowDoc := rec.Document
+		rowFmt := docFmt
+		rowMat := mat
+		if docFmt == collections.DocumentFormatTemplateV1 {
+			if stagedRaw, ok := lookupStagedTemplateJSON(stagedTemplateJSON, tableName, rec.ID); ok {
+				rowDoc = stagedRaw
+				rowFmt = collections.DocumentFormatJSON
+				rowMat = nil
+				if len(paths) > 0 {
+					if err := extractJSONFieldsForTx(stagedRaw, paths, tuple); err != nil {
+						return false, err
+					}
+				}
+			} else if proj != nil {
+				if _, err := proj.Extract(rec.Document, scalars); err != nil {
+					return false, err
+				}
+				for i, s := range scalars {
+					tuple[i] = query.ValueFromProjectedScalar(s)
+				}
+			}
+		} else if proj != nil {
 			if _, err := proj.Extract(rec.Document, scalars); err != nil {
 				return false, err
 			}
@@ -1509,9 +1715,9 @@ func executeGroupedSelectInTx(
 		}
 		meta := query.RowMeta{
 			ID:        rec.ID,
-			Document:  rec.Document,
-			DocFormat: docFmt,
-			Mat:       mat,
+			Document:  rowDoc,
+			DocFormat: rowFmt,
+			Mat:       rowMat,
 		}
 		if compiledFilter != nil {
 			ok, err := compiledFilter.EvalBool(tuple, meta, arena, query.NullSemanticsSQL)
