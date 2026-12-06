@@ -1,0 +1,811 @@
+package pgwire
+
+import (
+	"bufio"
+	"context"
+	"encoding/binary"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+	"math"
+	"strconv"
+	"strings"
+
+	"github.com/snissn/gomap/TreeDB/collections"
+	tdbsql "github.com/snissn/gomap/TreeDB/sql"
+)
+
+const (
+	// DefaultMaxFrameBytes is the default maximum incoming PG wire frame length (64 MiB).
+	DefaultMaxFrameBytes = 64 << 20
+
+	// ProtocolVersion30 is PostgreSQL Wire Protocol v3.0 (3 << 16).
+	ProtocolVersion30 uint32 = 196608
+	// SSLRequestCode is the PostgreSQL SSLRequest startup code.
+	SSLRequestCode uint32 = 80877103
+	// CancelRequestCode is the PostgreSQL CancelRequest startup code.
+	CancelRequestCode uint32 = 80877102
+	// GSSENCRequestCode is the PostgreSQL GSSAPI encryption request code.
+	GSSENCRequestCode uint32 = 80877104
+)
+
+// PostgreSQL type OID constants.
+const (
+	OIDBool    uint32 = 16
+	OIDBytea   uint32 = 17
+	OIDInt8    uint32 = 20
+	OIDInt2    uint32 = 21
+	OIDInt4    uint32 = 23
+	OIDText    uint32 = 25
+	OIDJSON    uint32 = 114
+	OIDFloat4  uint32 = 700
+	OIDFloat8  uint32 = 701
+	OIDVarchar uint32 = 1043
+	OIDJSONB   uint32 = 3802
+)
+
+// PostgreSQL wire format codes.
+const (
+	FormatText   int16 = 0
+	FormatBinary int16 = 1
+)
+
+// PostgreSQL SQLSTATE error codes.
+const (
+	SQLStateSyntaxError          = "42601"
+	SQLStateFeatureNotSupported  = "0A000"
+	SQLStateSerializationFailure = "40001"
+	SQLStateUniqueViolation      = "23505"
+	SQLStateInFailedTxn          = "25P02"
+	SQLStateUndefinedTable       = "42P01"
+	SQLStateUndefinedObject      = "42704"
+	SQLStateNotNullViolation     = "23502"
+	SQLStateInvalidParameter     = "22023"
+	SQLStateInvalidTextRepr      = "22P02"
+	SQLStateQueryCanceled        = "57014"
+	SQLStateProtocolViolation    = "08P01"
+	SQLStateInternalError        = "XX000"
+)
+
+// Frontend message type bytes.
+const (
+	msgQuery     byte = 'Q'
+	msgParse     byte = 'P'
+	msgBind      byte = 'B'
+	msgDescribe  byte = 'D'
+	msgExecute   byte = 'E'
+	msgClose     byte = 'C'
+	msgSync      byte = 'S'
+	msgFlush     byte = 'H'
+	msgTerminate byte = 'X'
+	msgCopyData  byte = 'd'
+	msgCopyDone  byte = 'c'
+	msgCopyFail  byte = 'f'
+)
+
+// Backend message type bytes.
+const (
+	respAuth             byte = 'R'
+	respParamStatus      byte = 'S'
+	respBackendKeyData   byte = 'K'
+	respReadyForQuery    byte = 'Z'
+	respRowDescription   byte = 'T'
+	respDataRow          byte = 'D'
+	respCommandComplete  byte = 'C'
+	respEmptyQuery       byte = 'I'
+	respError            byte = 'E'
+	respParseComplete    byte = '1'
+	respBindComplete     byte = '2'
+	respCloseComplete    byte = '3'
+	respNoData           byte = 'n'
+	respParamDescription byte = 't'
+	respPortalSuspended  byte = 's'
+	respCopyInResponse   byte = 'G'
+)
+
+// PGError represents a PostgreSQL wire protocol error with a 5-char SQLSTATE code.
+type PGError struct {
+	Code    string
+	Message string
+}
+
+func (e *PGError) Error() string {
+	if e == nil {
+		return ""
+	}
+	return fmt.Sprintf("ERROR: %s (SQLSTATE %s)", e.Message, e.Code)
+}
+
+// ErrFrameTooLarge is returned when an incoming PG wire frame exceeds MaxFrameBytes.
+var ErrFrameTooLarge = &PGError{
+	Code:    SQLStateProtocolViolation,
+	Message: "wire frame length exceeds maximum allowed size",
+}
+
+// ErrInFailedTxn is returned for commands issued while a transaction is in the failed ('E') state.
+var ErrInFailedTxn = &PGError{
+	Code:    SQLStateInFailedTxn,
+	Message: "current transaction is aborted, commands ignored until end of transaction block",
+}
+
+// MapError maps a Go/TreeDB error into a PostgreSQL PGError with the appropriate SQLSTATE.
+func MapError(err error) *PGError {
+	if err == nil {
+		return nil
+	}
+	var pgErr *PGError
+	if errors.As(err, &pgErr) {
+		return pgErr
+	}
+	if errors.Is(err, context.Canceled) {
+		return &PGError{Code: SQLStateQueryCanceled, Message: "canceling statement due to user request"}
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return &PGError{Code: SQLStateQueryCanceled, Message: "canceling statement due to statement timeout"}
+	}
+	if errors.Is(err, tdbsql.ErrSyntax) {
+		return &PGError{Code: SQLStateSyntaxError, Message: err.Error()}
+	}
+	if errors.Is(err, tdbsql.ErrUnsupportedSQL) || errors.Is(err, tdbsql.ErrTransactionsUnsupported) {
+		return &PGError{Code: SQLStateFeatureNotSupported, Message: err.Error()}
+	}
+	if errors.Is(err, collections.ErrCollectionNotFound) {
+		return &PGError{Code: SQLStateUndefinedTable, Message: err.Error()}
+	}
+	if errors.Is(err, collections.ErrDocumentExists) ||
+		errors.Is(err, collections.ErrDuplicateDocumentID) ||
+		errors.Is(err, collections.ErrUniqueIndexConflict) {
+		return &PGError{Code: SQLStateUniqueViolation, Message: err.Error()}
+	}
+
+	msg := err.Error()
+	lower := strings.ToLower(msg)
+	if strings.Contains(lower, "txn conflict") ||
+		strings.Contains(lower, "transaction conflict") ||
+		strings.Contains(lower, "serialization") ||
+		strings.Contains(lower, "write conflict") {
+		return &PGError{Code: SQLStateSerializationFailure, Message: msg}
+	}
+	if strings.Contains(lower, "not null") || strings.Contains(lower, "cannot be null") {
+		return &PGError{Code: SQLStateNotNullViolation, Message: msg}
+	}
+	if strings.Contains(lower, "duplicate") || strings.Contains(lower, "already exists") || strings.Contains(lower, "unique") {
+		return &PGError{Code: SQLStateUniqueViolation, Message: msg}
+	}
+	if strings.Contains(lower, "not found") && (strings.Contains(lower, "collection") || strings.Contains(lower, "table")) {
+		return &PGError{Code: SQLStateUndefinedTable, Message: msg}
+	}
+	return &PGError{Code: SQLStateInternalError, Message: msg}
+}
+
+type colDesc struct {
+	Name   string
+	OID    uint32
+	Format int16
+}
+
+func oidTypeSize(oid uint32) int16 {
+	switch oid {
+	case OIDBool:
+		return 1
+	case OIDInt2:
+		return 2
+	case OIDInt4, OIDFloat4:
+		return 4
+	case OIDInt8, OIDFloat8:
+		return 8
+	default:
+		return -1
+	}
+}
+
+func rowColTypeToOID(t collections.RowColumnType) uint32 {
+	switch t {
+	case collections.RowColInt64, collections.RowColUint64:
+		return OIDInt8
+	case collections.RowColFloat64:
+		return OIDFloat8
+	case collections.RowColBool:
+		return OIDBool
+	case collections.RowColString:
+		return OIDText
+	case collections.RowColBytes:
+		return OIDBytea
+	case collections.RowColJSON:
+		return OIDJSON
+	default:
+		return OIDText
+	}
+}
+
+func valueToOID(v any) uint32 {
+	switch v.(type) {
+	case int64, int, int32, uint32:
+		return OIDInt8
+	case float64, float32:
+		return OIDFloat8
+	case bool:
+		return OIDBool
+	case []byte:
+		return OIDBytea
+	case string:
+		return OIDText
+	default:
+		return OIDText
+	}
+}
+
+const (
+	wireBufSize       = 32 * 1024
+	maxRetainedBufCap = 1 << 20 // 1 MiB
+)
+
+type wireConn struct {
+	r             *bufio.Reader
+	w             *bufio.Writer
+	maxFrameBytes int
+
+	readBuf  []byte
+	writeBuf []byte
+	hdr      [5]byte
+}
+
+func newWireConn(rw io.ReadWriter, maxFrameBytes int) *wireConn {
+	if maxFrameBytes <= 0 {
+		maxFrameBytes = DefaultMaxFrameBytes
+	}
+	return &wireConn{
+		r:             bufio.NewReaderSize(rw, wireBufSize),
+		w:             bufio.NewWriterSize(rw, wireBufSize),
+		maxFrameBytes: maxFrameBytes,
+		readBuf:       make([]byte, 0, 4096),
+		writeBuf:      make([]byte, 0, 4096),
+	}
+}
+
+func (wc *wireConn) ensureReadBuf(n int) []byte {
+	if cap(wc.readBuf) < n {
+		wc.readBuf = make([]byte, n)
+	}
+	return wc.readBuf[:n]
+}
+
+func (wc *wireConn) shrinkReadBufIfHuge() {
+	if cap(wc.readBuf) > maxRetainedBufCap {
+		wc.readBuf = make([]byte, 0, 4096)
+	}
+}
+
+type startupPacket struct {
+	code   uint32
+	params map[string]string
+	pid    int32
+	secret int32
+}
+
+func (wc *wireConn) readStartupPacket() (startupPacket, error) {
+	if _, err := io.ReadFull(wc.r, wc.hdr[:4]); err != nil {
+		return startupPacket{}, err
+	}
+	length := int(int32(binary.BigEndian.Uint32(wc.hdr[:4])))
+	if length < 8 {
+		return startupPacket{}, &PGError{Code: SQLStateProtocolViolation, Message: fmt.Sprintf("invalid startup packet length %d", length)}
+	}
+	if length > wc.maxFrameBytes {
+		return startupPacket{}, ErrFrameTooLarge
+	}
+	payloadLen := length - 4
+	buf := wc.ensureReadBuf(payloadLen)
+	if _, err := io.ReadFull(wc.r, buf); err != nil {
+		return startupPacket{}, err
+	}
+	code := binary.BigEndian.Uint32(buf[:4])
+	pkt := startupPacket{code: code}
+	switch code {
+	case SSLRequestCode, GSSENCRequestCode:
+		return pkt, nil
+	case CancelRequestCode:
+		if length != 16 {
+			return startupPacket{}, &PGError{Code: SQLStateProtocolViolation, Message: "invalid cancel request length"}
+		}
+		pkt.pid = int32(binary.BigEndian.Uint32(buf[4:8]))
+		pkt.secret = int32(binary.BigEndian.Uint32(buf[8:12]))
+		return pkt, nil
+	case ProtocolVersion30:
+		params := make(map[string]string, 4)
+		rest := buf[4:]
+		for len(rest) > 0 {
+			if rest[0] == 0 {
+				break
+			}
+			kEnd := indexByte(rest, 0)
+			if kEnd < 0 {
+				return startupPacket{}, &PGError{Code: SQLStateProtocolViolation, Message: "unterminated startup parameter key"}
+			}
+			k := string(rest[:kEnd])
+			rest = rest[kEnd+1:]
+			vEnd := indexByte(rest, 0)
+			if vEnd < 0 {
+				return startupPacket{}, &PGError{Code: SQLStateProtocolViolation, Message: "unterminated startup parameter value"}
+			}
+			v := string(rest[:vEnd])
+			rest = rest[vEnd+1:]
+			params[k] = v
+		}
+		pkt.params = params
+		return pkt, nil
+	default:
+		return startupPacket{}, &PGError{Code: SQLStateProtocolViolation, Message: fmt.Sprintf("unsupported protocol version %d", code)}
+	}
+}
+
+// readMessage reads one PG v3 frontend message into wc.readBuf.
+// The returned payload slice is valid only until the next readMessage call.
+func (wc *wireConn) readMessage() (byte, []byte, error) {
+	wc.shrinkReadBufIfHuge()
+	if _, err := io.ReadFull(wc.r, wc.hdr[:5]); err != nil {
+		return 0, nil, err
+	}
+	msgType := wc.hdr[0]
+	length := int(int32(binary.BigEndian.Uint32(wc.hdr[1:5])))
+	if length < 4 {
+		return 0, nil, &PGError{Code: SQLStateProtocolViolation, Message: fmt.Sprintf("invalid message length %d for type %q", length, msgType)}
+	}
+	if length > wc.maxFrameBytes {
+		return 0, nil, ErrFrameTooLarge
+	}
+	payloadLen := length - 4
+	if payloadLen == 0 {
+		return msgType, nil, nil
+	}
+	buf := wc.ensureReadBuf(payloadLen)
+	if _, err := io.ReadFull(wc.r, buf); err != nil {
+		return 0, nil, err
+	}
+	return msgType, buf, nil
+}
+
+func (wc *wireConn) flush() error {
+	return wc.w.Flush()
+}
+
+func (wc *wireConn) writeRawByte(b byte) error {
+	return wc.w.WriteByte(b)
+}
+
+func (wc *wireConn) writeHeader(msgType byte, bodyLen int) error {
+	wc.hdr[0] = msgType
+	binary.BigEndian.PutUint32(wc.hdr[1:5], uint32(bodyLen+4))
+	_, err := wc.w.Write(wc.hdr[:5])
+	return err
+}
+
+func (wc *wireConn) writeMsg(msgType byte, body []byte) error {
+	if err := wc.writeHeader(msgType, len(body)); err != nil {
+		return err
+	}
+	if len(body) > 0 {
+		_, err := wc.w.Write(body)
+		return err
+	}
+	return nil
+}
+
+func (wc *wireConn) writeAuthOK() error {
+	var body [4]byte
+	return wc.writeMsg(respAuth, body[:])
+}
+
+func (wc *wireConn) writeParamStatus(key, val string) error {
+	b := wc.writeBuf[:0]
+	b = append(b, key...)
+	b = append(b, 0)
+	b = append(b, val...)
+	b = append(b, 0)
+	wc.writeBuf = b
+	return wc.writeMsg(respParamStatus, b)
+}
+
+func (wc *wireConn) writeBackendKeyData(pid, secret int32) error {
+	var body [8]byte
+	binary.BigEndian.PutUint32(body[0:4], uint32(pid))
+	binary.BigEndian.PutUint32(body[4:8], uint32(secret))
+	return wc.writeMsg(respBackendKeyData, body[:])
+}
+
+func (wc *wireConn) writeReadyForQuery(state byte) error {
+	var body [1]byte
+	body[0] = state
+	return wc.writeMsg(respReadyForQuery, body[:])
+}
+
+func (wc *wireConn) writeErrorResponse(code, msg string) error {
+	if len(code) != 5 {
+		code = SQLStateInternalError
+	}
+	b := wc.writeBuf[:0]
+	b = append(b, 'S')
+	b = append(b, "ERROR"...)
+	b = append(b, 0)
+	b = append(b, 'V')
+	b = append(b, "ERROR"...)
+	b = append(b, 0)
+	b = append(b, 'C')
+	b = append(b, code...)
+	b = append(b, 0)
+	b = append(b, 'M')
+	b = append(b, msg...)
+	b = append(b, 0)
+	b = append(b, 0)
+	wc.writeBuf = b
+	return wc.writeMsg(respError, b)
+}
+
+func (wc *wireConn) writeCommandComplete(tag string) error {
+	b := wc.writeBuf[:0]
+	b = append(b, tag...)
+	b = append(b, 0)
+	wc.writeBuf = b
+	return wc.writeMsg(respCommandComplete, b)
+}
+
+func (wc *wireConn) writeCommandCompleteCount(prefix string, count int64) error {
+	b := wc.writeBuf[:0]
+	b = append(b, prefix...)
+	b = strconv.AppendInt(b, count, 10)
+	b = append(b, 0)
+	wc.writeBuf = b
+	return wc.writeMsg(respCommandComplete, b)
+}
+
+func (wc *wireConn) writeEmptyQueryResponse() error {
+	return wc.writeHeader(respEmptyQuery, 0)
+}
+
+func (wc *wireConn) writeParseComplete() error {
+	return wc.writeHeader(respParseComplete, 0)
+}
+
+func (wc *wireConn) writeBindComplete() error {
+	return wc.writeHeader(respBindComplete, 0)
+}
+
+func (wc *wireConn) writeCloseComplete() error {
+	return wc.writeHeader(respCloseComplete, 0)
+}
+
+func (wc *wireConn) writeNoData() error {
+	return wc.writeHeader(respNoData, 0)
+}
+
+func (wc *wireConn) writePortalSuspended() error {
+	return wc.writeHeader(respPortalSuspended, 0)
+}
+
+func (wc *wireConn) writeParameterDescription(oids []uint32) error {
+	b := wc.writeBuf[:0]
+	b = binary.BigEndian.AppendUint16(b, uint16(len(oids)))
+	for _, oid := range oids {
+		b = binary.BigEndian.AppendUint32(b, oid)
+	}
+	wc.writeBuf = b
+	return wc.writeMsg(respParamDescription, b)
+}
+
+func (wc *wireConn) writeRowDescription(cols []colDesc) error {
+	b := wc.writeBuf[:0]
+	b = binary.BigEndian.AppendUint16(b, uint16(len(cols)))
+	for _, col := range cols {
+		b = append(b, col.Name...)
+		b = append(b, 0)
+		b = binary.BigEndian.AppendUint32(b, 0)                            // table OID
+		b = binary.BigEndian.AppendUint16(b, 0)                            // column attr number
+		b = binary.BigEndian.AppendUint32(b, col.OID)                      // type OID
+		b = binary.BigEndian.AppendUint16(b, uint16(oidTypeSize(col.OID))) // type size
+		b = binary.BigEndian.AppendUint32(b, 0xffffffff)                   // type modifier (-1)
+		b = binary.BigEndian.AppendUint16(b, uint16(col.Format))           // format code
+	}
+	wc.writeBuf = b
+	return wc.writeMsg(respRowDescription, b)
+}
+
+func (wc *wireConn) writeDataRow(vals []any, cols []colDesc) error {
+	b := wc.writeBuf[:0]
+	b = binary.BigEndian.AppendUint16(b, uint16(len(vals)))
+	for i, v := range vals {
+		if v == nil {
+			b = binary.BigEndian.AppendUint32(b, 0xffffffff) // -1 = NULL
+			continue
+		}
+		var oid uint32 = OIDText
+		var format int16 = FormatText
+		if i < len(cols) {
+			oid = cols[i].OID
+			format = cols[i].Format
+		}
+		lenPos := len(b)
+		b = append(b, 0, 0, 0, 0)
+		startPos := len(b)
+		var err error
+		b, err = appendEncodedValue(b, v, oid, format)
+		if err != nil {
+			wc.writeBuf = b[:0]
+			return err
+		}
+		binary.BigEndian.PutUint32(b[lenPos:lenPos+4], uint32(len(b)-startPos))
+	}
+	wc.writeBuf = b
+	return wc.writeMsg(respDataRow, b)
+}
+
+func (wc *wireConn) writeCopyInResponse(overallFormat int8, colFormats []int16) error {
+	b := wc.writeBuf[:0]
+	b = append(b, byte(overallFormat))
+	b = binary.BigEndian.AppendUint16(b, uint16(len(colFormats)))
+	for _, f := range colFormats {
+		b = binary.BigEndian.AppendUint16(b, uint16(f))
+	}
+	wc.writeBuf = b
+	return wc.writeMsg(respCopyInResponse, b)
+}
+
+// appendEncodedValue appends the PG wire text or binary representation of a non-nil Go value.
+func appendEncodedValue(dst []byte, v any, oid uint32, format int16) ([]byte, error) {
+	if format == FormatBinary {
+		return appendEncodedBinary(dst, v, oid)
+	}
+	return appendEncodedText(dst, v, oid)
+}
+
+func appendEncodedBinary(dst []byte, v any, oid uint32) ([]byte, error) {
+	switch x := v.(type) {
+	case int64:
+		switch oid {
+		case OIDInt4:
+			return binary.BigEndian.AppendUint32(dst, uint32(int32(x))), nil
+		case OIDInt2:
+			return binary.BigEndian.AppendUint16(dst, uint16(int16(x))), nil
+		default:
+			return binary.BigEndian.AppendUint64(dst, uint64(x)), nil
+		}
+	case int:
+		return appendEncodedBinary(dst, int64(x), oid)
+	case int32:
+		return appendEncodedBinary(dst, int64(x), oid)
+	case float64:
+		if oid == OIDFloat4 {
+			return binary.BigEndian.AppendUint32(dst, math.Float32bits(float32(x))), nil
+		}
+		return binary.BigEndian.AppendUint64(dst, math.Float64bits(x)), nil
+	case float32:
+		if oid == OIDFloat4 {
+			return binary.BigEndian.AppendUint32(dst, math.Float32bits(x)), nil
+		}
+		return binary.BigEndian.AppendUint64(dst, math.Float64bits(float64(x))), nil
+	case bool:
+		if x {
+			return append(dst, 1), nil
+		}
+		return append(dst, 0), nil
+	case []byte:
+		return append(dst, x...), nil
+	case string:
+		if oid == OIDJSONB {
+			dst = append(dst, 1) // jsonb binary format version 1
+		}
+		return append(dst, x...), nil
+	default:
+		return append(dst, fmt.Sprint(x)...), nil
+	}
+}
+
+func appendEncodedText(dst []byte, v any, oid uint32) ([]byte, error) {
+	switch x := v.(type) {
+	case int64:
+		return strconv.AppendInt(dst, x, 10), nil
+	case int:
+		return strconv.AppendInt(dst, int64(x), 10), nil
+	case int32:
+		return strconv.AppendInt(dst, int64(x), 10), nil
+	case float64:
+		return strconv.AppendFloat(dst, x, 'g', -1, 64), nil
+	case float32:
+		return strconv.AppendFloat(dst, float64(x), 'g', -1, 32), nil
+	case bool:
+		if x {
+			return append(dst, 't'), nil
+		}
+		return append(dst, 'f'), nil
+	case []byte:
+		if oid == OIDBytea || oid == 0 {
+			dst = append(dst, '\\', 'x')
+			encLen := hex.EncodedLen(len(x))
+			start := len(dst)
+			if cap(dst)-start < encLen {
+				grown := make([]byte, start+encLen)
+				copy(grown, dst)
+				dst = grown
+			} else {
+				dst = dst[:start+encLen]
+			}
+			hex.Encode(dst[start:], x)
+			return dst, nil
+		}
+		return append(dst, x...), nil
+	case string:
+		return append(dst, x...), nil
+	default:
+		return append(dst, fmt.Sprint(x)...), nil
+	}
+}
+
+// decodeParam decodes a PG Bind parameter value according to its OID and format code.
+// Returned []byte slices are always copied away from the reusable read buffer.
+func decodeParam(data []byte, isNull bool, oid uint32, format int16) (any, error) {
+	if isNull {
+		return nil, nil
+	}
+	if format == FormatBinary {
+		return decodeParamBinary(data, oid)
+	}
+	return decodeParamText(data, oid)
+}
+
+func decodeParamBinary(data []byte, oid uint32) (any, error) {
+	switch oid {
+	case OIDInt8:
+		if len(data) != 8 {
+			return nil, &PGError{Code: SQLStateInvalidParameter, Message: fmt.Sprintf("invalid binary int8 length %d", len(data))}
+		}
+		return int64(binary.BigEndian.Uint64(data)), nil
+	case OIDInt4:
+		if len(data) != 4 {
+			return nil, &PGError{Code: SQLStateInvalidParameter, Message: fmt.Sprintf("invalid binary int4 length %d", len(data))}
+		}
+		return int64(int32(binary.BigEndian.Uint32(data))), nil
+	case OIDInt2:
+		if len(data) != 2 {
+			return nil, &PGError{Code: SQLStateInvalidParameter, Message: fmt.Sprintf("invalid binary int2 length %d", len(data))}
+		}
+		return int64(int16(binary.BigEndian.Uint16(data))), nil
+	case OIDFloat8:
+		if len(data) != 8 {
+			return nil, &PGError{Code: SQLStateInvalidParameter, Message: fmt.Sprintf("invalid binary float8 length %d", len(data))}
+		}
+		return math.Float64frombits(binary.BigEndian.Uint64(data)), nil
+	case OIDFloat4:
+		if len(data) != 4 {
+			return nil, &PGError{Code: SQLStateInvalidParameter, Message: fmt.Sprintf("invalid binary float4 length %d", len(data))}
+		}
+		return float64(math.Float32frombits(binary.BigEndian.Uint32(data))), nil
+	case OIDBool:
+		if len(data) != 1 {
+			return nil, &PGError{Code: SQLStateInvalidParameter, Message: fmt.Sprintf("invalid binary bool length %d", len(data))}
+		}
+		return data[0] != 0, nil
+	case OIDBytea:
+		cp := make([]byte, len(data))
+		copy(cp, data)
+		return cp, nil
+	case OIDJSONB:
+		if len(data) > 0 && data[0] == 1 {
+			return string(data[1:]), nil
+		}
+		return string(data), nil
+	case OIDText, OIDVarchar, OIDJSON:
+		return string(data), nil
+	default:
+		// Unspecified OID in binary format: preserve raw bytes copy.
+		cp := make([]byte, len(data))
+		copy(cp, data)
+		return cp, nil
+	}
+}
+
+func decodeParamText(data []byte, oid uint32) (any, error) {
+	s := string(data)
+	switch oid {
+	case OIDInt8, OIDInt4, OIDInt2:
+		v, err := strconv.ParseInt(strings.TrimSpace(s), 10, 64)
+		if err != nil {
+			return nil, &PGError{Code: SQLStateInvalidTextRepr, Message: fmt.Sprintf("invalid input syntax for type bigint: %q", s)}
+		}
+		return v, nil
+	case OIDFloat8, OIDFloat4:
+		v, err := strconv.ParseFloat(strings.TrimSpace(s), 64)
+		if err != nil {
+			return nil, &PGError{Code: SQLStateInvalidTextRepr, Message: fmt.Sprintf("invalid input syntax for type double precision: %q", s)}
+		}
+		return v, nil
+	case OIDBool:
+		b, ok := parsePGBool(s)
+		if !ok {
+			return nil, &PGError{Code: SQLStateInvalidTextRepr, Message: fmt.Sprintf("invalid input syntax for type boolean: %q", s)}
+		}
+		return b, nil
+	case OIDBytea:
+		b, err := decodePGByteaText(data)
+		if err != nil {
+			return nil, &PGError{Code: SQLStateInvalidTextRepr, Message: err.Error()}
+		}
+		return b, nil
+	default:
+		return s, nil
+	}
+}
+
+func parsePGBool(s string) (bool, bool) {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "t", "true", "y", "yes", "on", "1":
+		return true, true
+	case "f", "false", "n", "no", "off", "0":
+		return false, true
+	default:
+		return false, false
+	}
+}
+
+// decodePGByteaText decodes PostgreSQL bytea text input (hex `\x...` or escape/plain format).
+func decodePGByteaText(data []byte) ([]byte, error) {
+	if len(data) >= 2 && data[0] == '\\' && (data[1] == 'x' || data[1] == 'X') {
+		hexPart := data[2:]
+		if len(hexPart)%2 != 0 {
+			return nil, fmt.Errorf("invalid hexadecimal data: odd number of digits")
+		}
+		out := make([]byte, hex.DecodedLen(len(hexPart)))
+		if _, err := hex.Decode(out, hexPart); err != nil {
+			return nil, fmt.Errorf("invalid hexadecimal data: %w", err)
+		}
+		return out, nil
+	}
+	// Escape format or raw literal.
+	out := make([]byte, 0, len(data))
+	for i := 0; i < len(data); i++ {
+		if data[i] != '\\' {
+			out = append(out, data[i])
+			continue
+		}
+		if i+1 >= len(data) {
+			return nil, fmt.Errorf("invalid bytea escape sequence at end of input")
+		}
+		if data[i+1] == '\\' {
+			out = append(out, '\\')
+			i++
+			continue
+		}
+		if i+3 < len(data) && isOctal(data[i+1]) && isOctal(data[i+2]) && isOctal(data[i+3]) {
+			v := (data[i+1]-'0')*64 + (data[i+2]-'0')*8 + (data[i+3] - '0')
+			out = append(out, v)
+			i += 3
+			continue
+		}
+		out = append(out, data[i])
+	}
+	return out, nil
+}
+
+func isOctal(b byte) bool {
+	return b >= '0' && b <= '7'
+}
+
+func indexByte(b []byte, c byte) int {
+	for i, x := range b {
+		if x == c {
+			return i
+		}
+	}
+	return -1
+}
+
+// readCString extracts a NUL-terminated string from payload starting at off.
+func readCString(payload []byte, off int) (string, int, error) {
+	if off > len(payload) {
+		return "", off, &PGError{Code: SQLStateProtocolViolation, Message: "unexpected end of message"}
+	}
+	idx := indexByte(payload[off:], 0)
+	if idx < 0 {
+		return "", off, &PGError{Code: SQLStateProtocolViolation, Message: "unterminated string in message"}
+	}
+	return string(payload[off : off+idx]), off + idx + 1, nil
+}
