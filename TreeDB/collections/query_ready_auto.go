@@ -917,7 +917,7 @@ func (c *Collection) RunColumnAnalyticalQuery(ctx context.Context, req ColumnPhy
 		runner, runErr = c.prepareQueryReadyColumnPhysicalQueryForIdentity(pinnedIdentity, files, req)
 		if runErr == nil {
 			var execErr error
-			res, execErr = runner.Run()
+			res, execErr = runner.runUnchecked()
 			runErr = errors.Join(execErr, runner.Close())
 		}
 		if releasePin != nil {

@@ -679,6 +679,13 @@ func (r *ColumnPhysicalQueryRunner) PrepareDiagnostics() ColumnPhysicalQueryDiag
 // allocation-free; copy Groups before calling Run again or Close if the result
 // must be retained.
 func (r *ColumnPhysicalQueryRunner) Run() (ColumnPhysicalQueryResult, error) {
+	if r != nil && r.collection != nil && r.collection.RLSEnabled() {
+		return ColumnPhysicalQueryResult{}, ErrRLSMissingPrincipal
+	}
+	return r.runUnchecked()
+}
+
+func (r *ColumnPhysicalQueryRunner) runUnchecked() (ColumnPhysicalQueryResult, error) {
 	if r == nil || r.closed {
 		return ColumnPhysicalQueryResult{}, errors.New("collections: prepared physical column query runner is closed")
 	}

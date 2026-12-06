@@ -790,7 +790,7 @@ func (c *Collection) DeleteByFilter(ctx context.Context, filter DocumentFilter, 
 	var jsonScratch []byte
 	if !opts.Multi {
 		applied, err := c.applyFirstMatchingCandidate(ctx, filter, maxScan, "filter", func(id []byte) (bool, error) {
-			return c.DeleteDocumentIf(id, func(current []byte) (bool, error) {
+			return c.deleteDocumentIfUnchecked(id, func(current []byte) (bool, error) {
 				return matchCompiledStoredDocumentFilter(format, current, compiledFilter, mat, &jsonScratch)
 			})
 		})
@@ -825,7 +825,7 @@ func (c *Collection) DeleteByFilter(ctx context.Context, filter DocumentFilter, 
 				return deletedTotal, err
 			}
 			end := min(start+batchSize, len(candidateIDs))
-			n, err := c.DeleteBatch(candidateIDs[start:end])
+			n, err := c.DeleteBatchContext(ctx, candidateIDs[start:end])
 			if err != nil {
 				return deletedTotal, err
 			}
@@ -839,7 +839,7 @@ func (c *Collection) DeleteByFilter(ctx context.Context, filter DocumentFilter, 
 		if err := ctx.Err(); err != nil {
 			return deletedTotal, err
 		}
-		deleted, err := c.DeleteDocumentIf(id, func(current []byte) (bool, error) {
+		deleted, err := c.deleteDocumentIfUnchecked(id, func(current []byte) (bool, error) {
 			return matchCompiledStoredDocumentFilter(format, current, compiledFilter, mat, &jsonScratch)
 		})
 		if err != nil {
