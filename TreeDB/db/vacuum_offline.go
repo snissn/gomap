@@ -229,10 +229,13 @@ func vacuumIndexOffline(opts Options, fail vacuumFailpoint) (retErr error) {
 	effectiveInternalBaseDelta := opts.IndexInternalBaseDelta && !opts.IndexOuterLeavesInValueLog
 
 	buildOpts := bulk.BuildOptions{
-		LeafPrefixCompression: opts.LeafPrefixCompression,
-		LeafColumnar:          opts.IndexColumnarLeaves,
-		PackedValuePtr:        opts.IndexPackedValuePtr,
-		InternalBaseDelta:     effectiveInternalBaseDelta,
+		LeafPrefixCompression:     opts.LeafPrefixCompression,
+		LeafColumnar:              opts.IndexColumnarLeaves,
+		PackedValuePtr:            opts.IndexPackedValuePtr,
+		InternalBaseDelta:         effectiveInternalBaseDelta,
+		InternalPrefixCompression: opts.IndexInternalPrefixCompression,
+		InternalCompactChildRefs:  opts.IndexInternalCompactChildRefs,
+		ShortestSeparators:        opts.IndexShortestSeparators,
 	}
 
 	collectionRootReplacements, err := vacuumRewriteCollectionRootsWithOptions(d.Pager(), reader, state.SystemRootPageID, alloc, newPager, buildOpts)

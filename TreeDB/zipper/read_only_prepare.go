@@ -1411,7 +1411,7 @@ func (z *Zipper) prepareReadOnlyRecursive(ref page.ChildRef, ops []batch.Entry, 
 			}
 			result.TouchedOldInternalChildren += uint64(count)
 		}
-		baseDeltaInternalKeys := oldNode.InternalBaseDeltaEnabled()
+		baseDeltaInternalKeys := oldNode.InternalKeysScratchBacked()
 		opIdx := 0
 		for i := uint16(0); i < count; i++ {
 			key, childRef, err := oldNode.GetInternalEntryRefView(i)

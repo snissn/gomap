@@ -25,7 +25,7 @@ func (n *Node) Split(newNode *Node) ([]byte, error) {
 	if n.Type() == page.PageTypeLeaf && n.leafColumnar() && n.leafPrefixCompressed() && n.leafPrefixV2() {
 		return n.splitLeafColumnarPrefixV2Rebuild(newNode)
 	}
-	if n.Type() == page.PageTypeInternal && n.internalBaseDelta() {
+	if n.Type() == page.PageTypeInternal && (n.internalBaseDelta() || n.internalPrefixCompressed()) {
 		return n.splitInternalBaseDeltaRebuild(newNode)
 	}
 
@@ -298,13 +298,14 @@ func (n *Node) splitInternalBaseDeltaRebuild(newNode *Node) ([]byte, error) {
 	copy(srcData, n.data)
 	src := NewNode(srcData)
 
-	leftBuilder := NewBuilderWithOptions(n.data, page.PageTypeInternal, BuilderOptions{
-		InternalBaseDelta: true,
-	})
+	opts := BuilderOptions{
+		InternalBaseDelta:         src.internalBaseDelta(),
+		InternalPrefixCompression: src.internalPrefixCompressed(),
+		InternalCompactChildRefs:  src.internalCompactChildRefs(),
+	}
+	leftBuilder := NewBuilderWithOptions(n.data, page.PageTypeInternal, opts)
 	leftBuilder.SetPageID(n.PageID())
-	rightBuilder := NewBuilderWithOptions(newNode.data, page.PageTypeInternal, BuilderOptions{
-		InternalBaseDelta: true,
-	})
+	rightBuilder := NewBuilderWithOptions(newNode.data, page.PageTypeInternal, opts)
 	rightBuilder.SetPageID(newNode.PageID())
 
 	var lowFence, highFence []byte
@@ -315,29 +316,31 @@ func (n *Node) splitInternalBaseDeltaRebuild(newNode *Node) ([]byte, error) {
 		highFence = append([]byte(nil), high...)
 	}
 
-	pivotView, _, err := src.GetInternalEntryView(splitIndex)
+	pivotView, _, err := src.GetInternalEntryRefView(splitIndex)
 	if err != nil {
 		return nil, err
 	}
 	pivotKey := append([]byte(nil), pivotView...)
-	leftBuilder.SetInternalFenceBounds(lowFence, pivotKey)
-	rightBuilder.SetInternalFenceBounds(pivotKey, highFence)
+	if src.internalBaseDelta() {
+		leftBuilder.SetInternalFenceBounds(lowFence, pivotKey)
+		rightBuilder.SetInternalFenceBounds(pivotKey, highFence)
+	}
 
 	for i := uint16(0); i < splitIndex; i++ {
-		key, child, err := src.GetInternalEntryView(i)
+		key, childRef, err := src.GetInternalEntryRefView(i)
 		if err != nil {
 			return nil, err
 		}
-		if err := leftBuilder.AddInternalChild(key, child); err != nil {
+		if err := leftBuilder.AddInternalChildRef(key, childRef); err != nil {
 			return nil, err
 		}
 	}
 	for i := splitIndex; i < count; i++ {
-		key, child, err := src.GetInternalEntryView(i)
+		key, childRef, err := src.GetInternalEntryRefView(i)
 		if err != nil {
 			return nil, err
 		}
-		if err := rightBuilder.AddInternalChild(key, child); err != nil {
+		if err := rightBuilder.AddInternalChildRef(key, childRef); err != nil {
 			return nil, err
 		}
 	}

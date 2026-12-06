@@ -115,20 +115,23 @@ type orderedRootPublishStats struct {
 }
 
 type orderedRootPublishOptions struct {
-	maxWarmDeltaOps       int
-	leafPrefixCompression bool
-	leafColumnar          bool
-	packedValuePtr        bool
-	internalBaseDelta     bool
-	outerLeavesInValueLog bool
-	leafPageLog           bulk.LeafPageAppender
-	spanNativeRoute       OrderedRootSpanNativeRoute
-	spanNativeContext     string
-	spanNativeFallback    string
-	appendOnlyAllocation  bool
-	serialApply           bool
-	maxOutputPages        uint64
-	rejectDictionaryReads bool
+	maxWarmDeltaOps           int
+	leafPrefixCompression     bool
+	leafColumnar              bool
+	packedValuePtr            bool
+	internalBaseDelta         bool
+	internalPrefixCompression bool
+	internalCompactChildRefs  bool
+	shortestSeparators        bool
+	outerLeavesInValueLog     bool
+	leafPageLog               bulk.LeafPageAppender
+	spanNativeRoute           OrderedRootSpanNativeRoute
+	spanNativeContext         string
+	spanNativeFallback        string
+	appendOnlyAllocation      bool
+	serialApply               bool
+	maxOutputPages            uint64
+	rejectDictionaryReads     bool
 	// A prepared command-WAL system root can materialize twice on the warm
 	// path. Each batch gets a disjoint, source-admitted allowance.
 	materializeMaxEntries int
@@ -570,6 +573,8 @@ func (db *DB) orderedRootZipperForOptionsWithAllocator(idx *indexGen, opts order
 	}
 	z.SetOuterLeavesInValueLog(opts.outerLeavesInValueLog)
 	z.SetIndexInternalBaseDelta(opts.internalBaseDelta && !opts.outerLeavesInValueLog)
+	z.SetIndexInternalPrefixCompression(opts.internalPrefixCompression, opts.internalCompactChildRefs)
+	z.SetIndexShortestSeparators(opts.shortestSeparators)
 	if opts.outerLeavesInValueLog {
 		if opts.leafPageLog == nil {
 			return nil, errors.New("ordered root value-log leaf storage requires a leaf page log")
@@ -619,7 +624,10 @@ func (db *DB) orderedRootOptionsUseDefaultZipper(opts orderedRootPublishOptions)
 		opts.leafColumnar != db.indexColumnarLeaves ||
 		opts.packedValuePtr != db.indexPackedValuePtr ||
 		opts.outerLeavesInValueLog != db.indexOuterLeavesInValueLog ||
-		(opts.internalBaseDelta && !opts.outerLeavesInValueLog) != db.indexInternalBaseDelta {
+		(opts.internalBaseDelta && !opts.outerLeavesInValueLog) != db.indexInternalBaseDelta ||
+		opts.internalPrefixCompression != db.indexInternalPrefixCompression ||
+		opts.internalCompactChildRefs != db.indexInternalCompactChildRefs ||
+		opts.shortestSeparators != db.indexShortestSeparators {
 		return false
 	}
 	if opts.outerLeavesInValueLog && opts.leafPageLog != db.leafPageLog {
@@ -1937,12 +1945,15 @@ func (db *DB) publishOrderedRootDeltaBatchWithAllocatorResult(idx *indexGen, bas
 			leafPageLog = opts.leafPageLog
 		}
 		newRoot, err = bulk.BuildWithOptions(iter, coldBuildAlloc, idx.pager, bulk.BuildOptions{
-			LeafPrefixCompression: opts.leafPrefixCompression,
-			LeafColumnar:          opts.leafColumnar,
-			PackedValuePtr:        opts.packedValuePtr,
-			InternalBaseDelta:     opts.internalBaseDelta && !opts.outerLeavesInValueLog,
-			LeafPageLog:           leafPageLog,
-			MaxOutputPages:        opts.maxOutputPages,
+			LeafPrefixCompression:     opts.leafPrefixCompression,
+			LeafColumnar:              opts.leafColumnar,
+			PackedValuePtr:            opts.packedValuePtr,
+			InternalBaseDelta:         opts.internalBaseDelta && !opts.outerLeavesInValueLog,
+			InternalPrefixCompression: opts.internalPrefixCompression,
+			InternalCompactChildRefs:  opts.internalCompactChildRefs,
+			ShortestSeparators:        opts.shortestSeparators,
+			LeafPageLog:               leafPageLog,
+			MaxOutputPages:            opts.maxOutputPages,
 		})
 		return
 	}
@@ -2269,12 +2280,15 @@ func (db *DB) publishOrderedRootIterator(baseRoot uint64, iter iterator.UnsafeIt
 			leafPageLog = opts.leafPageLog
 		}
 		newRoot, err = bulk.BuildWithOptions(buildIter, alloc, idx.pager, bulk.BuildOptions{
-			LeafPrefixCompression: opts.leafPrefixCompression,
-			LeafColumnar:          opts.leafColumnar,
-			PackedValuePtr:        opts.packedValuePtr,
-			InternalBaseDelta:     opts.internalBaseDelta && !opts.outerLeavesInValueLog,
-			LeafPageLog:           leafPageLog,
-			MaxOutputPages:        opts.maxOutputPages,
+			LeafPrefixCompression:     opts.leafPrefixCompression,
+			LeafColumnar:              opts.leafColumnar,
+			PackedValuePtr:            opts.packedValuePtr,
+			InternalBaseDelta:         opts.internalBaseDelta && !opts.outerLeavesInValueLog,
+			InternalPrefixCompression: opts.internalPrefixCompression,
+			InternalCompactChildRefs:  opts.internalCompactChildRefs,
+			ShortestSeparators:        opts.shortestSeparators,
+			LeafPageLog:               leafPageLog,
+			MaxOutputPages:            opts.maxOutputPages,
 		})
 	}
 	return

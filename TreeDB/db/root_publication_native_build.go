@@ -473,12 +473,15 @@ func (group *RootPublicationBuildGroup) BuildNativeOrderedRootColdScan(input Ord
 		}
 		return flushPending()
 	}, group.tracker, group.idx.pager, bulk.BuildOptions{
-		LeafPrefixCompression: opts.leafPrefixCompression,
-		LeafColumnar:          opts.leafColumnar,
-		PackedValuePtr:        opts.packedValuePtr,
-		InternalBaseDelta:     opts.internalBaseDelta && !opts.outerLeavesInValueLog,
-		LeafPageLog:           leafPageLog,
-		MaxOutputPages:        opts.maxOutputPages,
+		LeafPrefixCompression:     opts.leafPrefixCompression,
+		LeafColumnar:              opts.leafColumnar,
+		PackedValuePtr:            opts.packedValuePtr,
+		InternalBaseDelta:         opts.internalBaseDelta && !opts.outerLeavesInValueLog,
+		InternalPrefixCompression: opts.internalPrefixCompression,
+		InternalCompactChildRefs:  opts.internalCompactChildRefs,
+		ShortestSeparators:        opts.shortestSeparators,
+		LeafPageLog:               leafPageLog,
+		MaxOutputPages:            opts.maxOutputPages,
 	})
 	if err != nil {
 		releaseValueLogRefDelta(refDelta)

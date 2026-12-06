@@ -223,6 +223,7 @@ type leafRefRewriteCtx struct {
 	leafRemapInlineLen int
 
 	internalMap            map[uint64]uint64 // old internal page id -> new page id
+	internalSplitRemap     map[uint64][]internalRewriteEntry
 	internalRemapInline    [leafRefRewriteInlineRemapCap]leafRefRewriteRemap
 	internalRemapInlineLen int
 
@@ -1034,42 +1035,196 @@ func (c *leafRefRewriteCtx) noteSourceLeafMoved(ptr page.LeafLogPtr) error {
 	return nil
 }
 
+type internalRewriteEntry struct {
+	key []byte
+	ref page.ChildRef
+}
+
+// buildSplitInternalPages packs entries into one or more internal pages using opts.
+// If reusableID != 0 and reusableBuf != nil, that page/buffer is used for the first
+// emitted page so a failed single-page fast path does not leak an allocated page ID.
+func buildSplitInternalPages(
+	entries []internalRewriteEntry,
+	opts node.BuilderOptions,
+	allocHint uint64,
+	allocPage func(hint uint64) (uint64, []byte, error),
+	writePage func(id uint64, data []byte) error,
+	reusableID uint64,
+	reusableBuf []byte,
+) ([]internalRewriteEntry, error) {
+	if len(entries) == 0 {
+		return nil, errors.New("internal rewrite: empty entries")
+	}
+	var out []internalRewriteEntry
+	var (
+		curID  uint64
+		curBuf []byte
+		b      *node.Builder
+		firstK []byte
+	)
+	startPage := func() error {
+		var err error
+		if len(out) == 0 && reusableID != 0 && reusableBuf != nil {
+			curID = reusableID
+			curBuf = reusableBuf
+			clear(curBuf)
+			reusableID = 0
+			reusableBuf = nil
+		} else {
+			curID, curBuf, err = allocPage(allocHint)
+			if err != nil {
+				return err
+			}
+		}
+		b = node.NewBuilderWithOptions(curBuf, page.PageTypeInternal, opts)
+		b.SetPageID(curID)
+		firstK = nil
+		return nil
+	}
+	finishPage := func() error {
+		b.FinishNoNode()
+		if writePage != nil {
+			if err := writePage(curID, curBuf); err != nil {
+				return err
+			}
+		}
+		out = append(out, internalRewriteEntry{
+			key: firstK,
+			ref: page.PageChildRef(curID),
+		})
+		return nil
+	}
+
+	if err := startPage(); err != nil {
+		return nil, err
+	}
+	for _, e := range entries {
+		if b.Count() == 0 {
+			firstK = e.key
+		}
+		err := b.AddInternalChildRef(e.key, e.ref)
+		if errors.Is(err, node.ErrNodeFull) {
+			if b.Count() == 0 {
+				return nil, err
+			}
+			if err := finishPage(); err != nil {
+				return nil, err
+			}
+			if err := startPage(); err != nil {
+				return nil, err
+			}
+			firstK = e.key
+			if err := b.AddInternalChildRef(e.key, e.ref); err != nil {
+				return nil, err
+			}
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+	}
+	if err := finishPage(); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// wrapSplitInternalRoot reduces multiple split root pages into a single root page
+// by building parent internal levels until only one page remains.
+func wrapSplitInternalRoot(
+	pages []internalRewriteEntry,
+	opts node.BuilderOptions,
+	allocHint uint64,
+	allocPage func(hint uint64) (uint64, []byte, error),
+	writePage func(id uint64, data []byte) error,
+) (uint64, error) {
+	if len(pages) == 0 {
+		return 0, errors.New("internal rewrite: empty split root")
+	}
+	current := pages
+	for len(current) > 1 {
+		levelEntries := make([]internalRewriteEntry, len(current))
+		copy(levelEntries, current)
+		levelEntries[0].key = nil
+		var err error
+		current, err = buildSplitInternalPages(levelEntries, opts, allocHint, allocPage, writePage, 0, nil)
+		if err != nil {
+			return 0, err
+		}
+	}
+	return current[0].ref.Page, nil
+}
+
 func (c *leafRefRewriteCtx) rewriteNode(id uint64) (uint64, bool, error) {
+	pages, rootOpts, changed, err := c.rewriteNodeSplit(id)
+	if err != nil || !changed {
+		return id, false, err
+	}
+	if len(pages) == 1 {
+		return pages[0].ref.Page, true, nil
+	}
+	if c.alloc == nil {
+		return id, false, errors.New("vlog-rewrite: missing allocator")
+	}
+	allocPage := func(hint uint64) (uint64, []byte, error) {
+		pid, err := c.alloc.Alloc(hint)
+		if err != nil {
+			return 0, nil, err
+		}
+		buf, err := c.pager.GetForWrite(pid)
+		if err != nil {
+			return 0, nil, err
+		}
+		return pid, buf, nil
+	}
+	newRoot, err := wrapSplitInternalRoot(pages, rootOpts, id, allocPage, nil)
+	if err != nil {
+		return id, false, err
+	}
+	return newRoot, true, nil
+}
+
+func (c *leafRefRewriteCtx) rewriteNodeSplit(id uint64) ([]internalRewriteEntry, node.BuilderOptions, bool, error) {
 
 	if c == nil {
-		return id, false, errors.New("vlog-rewrite: nil leaf-ref rewrite ctx")
+		return nil, node.BuilderOptions{}, false, errors.New("vlog-rewrite: nil leaf-ref rewrite ctx")
 	}
 	if c.ctx != nil {
 		if err := c.ctx.Err(); err != nil {
-			return id, false, err
+			return nil, node.BuilderOptions{}, false, err
 		}
 	}
 	if c.maxCopiedBytes > 0 && c.copiedBytes >= c.maxCopiedBytes && c.copied > 0 {
-		return id, false, nil
+		return []internalRewriteEntry{{ref: page.PageChildRef(id)}}, node.BuilderOptions{}, false, nil
 	}
 	if id == 0 {
-		return 0, false, nil
+		return []internalRewriteEntry{{ref: page.PageChildRef(0)}}, node.BuilderOptions{}, false, nil
 	}
 
+	if c.internalSplitRemap != nil {
+		if splitPages, ok := c.internalSplitRemap[id]; ok {
+			return splitPages, node.BuilderOptions{}, true, nil
+		}
+	}
 	if mapped, ok := c.lookupInternalRemap(id); ok {
-		return mapped, mapped != id, nil
+		return []internalRewriteEntry{{ref: page.PageChildRef(mapped)}}, node.BuilderOptions{}, mapped != id, nil
 	}
 
 	if c.pager == nil {
-		return id, false, errors.New("vlog-rewrite: missing pager")
+		return nil, node.BuilderOptions{}, false, errors.New("vlog-rewrite: missing pager")
 	}
 	if !c.subtreeMayContainRewriteSource(id) {
 		c.subtreesPruned++
-		return id, false, nil
+		return []internalRewriteEntry{{ref: page.PageChildRef(id)}}, node.BuilderOptions{}, false, nil
 	}
 	data, err := c.pager.Get(id)
 	if err != nil {
-		return id, false, err
+		return nil, node.BuilderOptions{}, false, err
 	}
 	n := node.NewNodeView(data)
 	if c.pager.VerifyOnRead() || !c.pager.IsVerified(id) {
 		if !n.VerifyChecksum() {
-			return id, false, fmt.Errorf("checksum mismatch on page %d", id)
+			return nil, node.BuilderOptions{}, false, fmt.Errorf("checksum mismatch on page %d", id)
 		}
 		if !c.pager.VerifyOnRead() {
 			c.pager.MarkVerified(id)
@@ -1079,15 +1234,15 @@ func (c *leafRefRewriteCtx) rewriteNode(id uint64) (uint64, bool, error) {
 	case page.PageTypePrimaryDirectory:
 		directory, err := node.DecodePrimaryDirectory(data)
 		if err != nil {
-			return id, false, err
+			return nil, node.BuilderOptions{}, false, err
 		}
 		base, seq := directory.Base()
 		baseImage, err := c.pager.Get(base.Ref.Page)
 		if err != nil {
-			return id, false, err
+			return nil, node.BuilderOptions{}, false, err
 		}
 		if !node.VerifyPrimaryOperand(base, baseImage) {
-			return id, false, node.ErrPrimaryDirectory
+			return nil, node.BuilderOptions{}, false, node.ErrPrimaryDirectory
 		}
 		entries := make([]node.PrimaryDirectoryEntry, directory.Count())
 		for i := range entries {
@@ -1096,46 +1251,46 @@ func (c *leafRefRewriteCtx) rewriteNode(id uint64) (uint64, bool, error) {
 				continue
 			}
 			if entries[i].Operand.Ref.Kind != page.ChildRefPage {
-				return id, false, node.ErrPrimaryDirectory
+				return nil, node.BuilderOptions{}, false, node.ErrPrimaryDirectory
 			}
 			image, err := c.pager.Get(entries[i].Operand.Ref.Page)
 			if err != nil {
-				return id, false, err
+				return nil, node.BuilderOptions{}, false, err
 			}
 			if err = node.ValidatePrimaryComponent(entries[i], image); err != nil {
-				return id, false, err
+				return nil, node.BuilderOptions{}, false, err
 			}
 		}
 		newBase, changed, err := c.rewriteNode(base.Ref.Page)
 		if err != nil || !changed {
-			return id, false, err
+			return []internalRewriteEntry{{ref: page.PageChildRef(id)}}, node.BuilderOptions{}, false, err
 		}
 		baseImage, err = c.pager.Get(newBase)
 		if err != nil {
-			return id, false, err
+			return nil, node.BuilderOptions{}, false, err
 		}
 		base = node.PrimaryOperand{Ref: page.PageChildRef(newBase), Digest: sha256.Sum256(baseImage)}
 		newID, err := c.alloc.Alloc(id)
 		if err != nil {
-			return id, false, err
+			return nil, node.BuilderOptions{}, false, err
 		}
 		image, err := c.pager.GetForWrite(newID)
 		if err != nil {
-			return id, false, err
+			return nil, node.BuilderOptions{}, false, err
 		}
 		if err = node.EncodePrimaryDirectory(image, newID, seq+1, base, entries); err != nil {
-			return id, false, err
+			return nil, node.BuilderOptions{}, false, err
 		}
 		if !primaryarena.IsPage(id) {
 			c.retired = append(c.retired, id)
 		}
 		c.storeInternalRemap(id, newID)
-		return newID, true, nil
+		return []internalRewriteEntry{{ref: page.PageChildRef(newID)}}, node.BuilderOptions{}, true, nil
 	case page.PageTypeInternal:
 		c.internalVisited++
 		count := n.Count()
 		if count == 0 {
-			return id, false, nil
+			return []internalRewriteEntry{{ref: page.PageChildRef(id)}}, node.BuilderOptions{}, false, nil
 		}
 		var childRefs []page.ChildRef
 		var childRefsInline [leafRefRewriteInlineChildCap]page.ChildRef
@@ -1144,6 +1299,7 @@ func (c *leafRefRewriteCtx) rewriteNode(id uint64) (uint64, bool, error) {
 		} else {
 			childRefs = make([]page.ChildRef, int(count))
 		}
+		var expandedChildren map[int][]internalRewriteEntry
 		changed := false
 		type pendingLeafRewrite struct {
 			index int
@@ -1174,13 +1330,13 @@ func (c *leafRefRewriteCtx) rewriteNode(id uint64) (uint64, bool, error) {
 		for i := uint16(0); i < count; i++ {
 			_, childRef, err := n.GetInternalEntryRefView(i)
 			if err != nil {
-				return id, false, err
+				return nil, node.BuilderOptions{}, false, err
 			}
 			childRefs[int(i)] = childRef
 			if childRef.Kind == page.ChildRefLeafLog {
 				if mapped, ok := c.lookupLeafPtrRemap(childRef.Log); ok {
 					if err := flushPending(); err != nil {
-						return id, false, err
+						return nil, node.BuilderOptions{}, false, err
 					}
 					childRefs[int(i)] = mapped
 					changed = true
@@ -1188,11 +1344,11 @@ func (c *leafRefRewriteCtx) rewriteNode(id uint64) (uint64, bool, error) {
 				}
 				shouldRewrite, err := c.shouldRewriteLeafRef(childRef.Log)
 				if err != nil {
-					return id, false, err
+					return nil, node.BuilderOptions{}, false, err
 				}
 				if !shouldRewrite {
 					if err := flushPending(); err != nil {
-						return id, false, err
+						return nil, node.BuilderOptions{}, false, err
 					}
 					continue
 				}
@@ -1210,72 +1366,146 @@ func (c *leafRefRewriteCtx) rewriteNode(id uint64) (uint64, bool, error) {
 				}
 				if len(pending) >= batchCap {
 					if err := flushPending(); err != nil {
-						return id, false, err
+						return nil, node.BuilderOptions{}, false, err
 					}
 				}
 			} else {
 				if err := flushPending(); err != nil {
-					return id, false, err
+					return nil, node.BuilderOptions{}, false, err
 				}
-				nextID, childChanged, err := c.rewriteNode(childRef.Page)
+				subPages, _, childChanged, err := c.rewriteNodeSplit(childRef.Page)
 				if err != nil {
-					return id, false, err
+					return nil, node.BuilderOptions{}, false, err
 				}
 				if childChanged {
-					childRefs[int(i)] = page.PageChildRef(nextID)
+					if len(subPages) == 1 {
+						childRefs[int(i)] = subPages[0].ref
+					} else {
+						if expandedChildren == nil {
+							expandedChildren = make(map[int][]internalRewriteEntry)
+						}
+						expandedChildren[int(i)] = subPages
+					}
 					changed = true
 				}
 			}
 		}
 		if err := flushPending(); err != nil {
-			return id, false, err
+			return nil, node.BuilderOptions{}, false, err
 		}
 		if !changed {
-			return id, false, nil
+			return []internalRewriteEntry{{ref: page.PageChildRef(id)}}, node.BuilderOptions{}, false, nil
 		}
 		if c.alloc == nil {
-			return id, false, errors.New("vlog-rewrite: missing allocator")
+			return nil, node.BuilderOptions{}, false, errors.New("vlog-rewrite: missing allocator")
 		}
-		newID, err := c.alloc.Alloc(id)
-		if err != nil {
-			return id, false, err
+		builderOpts := node.BuilderOptions{
+			InternalPrefixCompression: n.InternalPrefixCompressedEnabled(),
+			InternalCompactChildRefs:  n.InternalCompactChildRefsEnabled(),
 		}
-		buf, err := c.pager.GetForWrite(newID)
-		if err != nil {
-			return id, false, err
+		var reusableID uint64
+		var reusableBuf []byte
+		if len(expandedChildren) == 0 {
+			newID, err := c.alloc.Alloc(id)
+			if err != nil {
+				return nil, node.BuilderOptions{}, false, err
+			}
+			buf, err := c.pager.GetForWrite(newID)
+			if err != nil {
+				return nil, node.BuilderOptions{}, false, err
+			}
+			// Staging mixes virtual private IDs and ordinary source IDs. Prefix-compressed
+			// internal pages use 64-bit zigzag uvarint deltas (no uint32 span limit).
+			b := node.NewBuilderWithOptions(buf, page.PageTypeInternal, builderOpts)
+			b.SetPageID(newID)
+			if low, high, ok, err := n.InternalFenceBounds(); err != nil {
+				return nil, node.BuilderOptions{}, false, err
+			} else if ok {
+				b.SetInternalFenceBounds(low, high)
+			}
+			overflowed := false
+			for i := uint16(0); i < count; i++ {
+				keyView, _, err := n.GetInternalEntryRefView(i)
+				if err != nil {
+					return nil, node.BuilderOptions{}, false, err
+				}
+				if err := b.AddInternalChildRef(keyView, childRefs[int(i)]); err != nil {
+					if errors.Is(err, node.ErrNodeFull) {
+						overflowed = true
+						reusableID = newID
+						reusableBuf = buf
+						break
+					}
+					return nil, node.BuilderOptions{}, false, err
+				}
+			}
+			if !overflowed {
+				b.FinishNoNode()
+				if id != 0 {
+					c.retired = append(c.retired, id)
+				}
+				c.storeInternalRemap(id, newID)
+				return []internalRewriteEntry{{ref: page.PageChildRef(newID)}}, builderOpts, true, nil
+			}
 		}
-		// Staging mixes virtual private IDs and ordinary source IDs. Full-width
-		// child refs avoid the uint32 span limit of base-delta encoding.
-		b := node.NewBuilder(buf, page.PageTypeInternal)
-		b.SetPageID(newID)
-		if low, high, ok, err := n.InternalFenceBounds(); err != nil {
-			return id, false, err
-		} else if ok {
-			b.SetInternalFenceBounds(low, high)
-		}
+
+		// Remapped child references grew beyond one page or a child split:
+		// materialize all entries (copying keys since GetInternalEntryRefView reuses scratch)
+		// and split into valid internal pages.
+		flatEntries := make([]internalRewriteEntry, 0, int(count)+len(expandedChildren))
 		for i := uint16(0); i < count; i++ {
 			keyView, _, err := n.GetInternalEntryRefView(i)
 			if err != nil {
-				return id, false, err
+				return nil, node.BuilderOptions{}, false, err
 			}
-			if err := b.AddInternalChildRef(keyView, childRefs[int(i)]); err != nil {
-				return id, false, err
+			keyCopy := append([]byte(nil), keyView...)
+			if subPages, ok := expandedChildren[int(i)]; ok {
+				for j, sp := range subPages {
+					entryKey := keyCopy
+					if j > 0 {
+						entryKey = sp.key
+					}
+					flatEntries = append(flatEntries, internalRewriteEntry{key: entryKey, ref: sp.ref})
+				}
+			} else {
+				flatEntries = append(flatEntries, internalRewriteEntry{key: keyCopy, ref: childRefs[int(i)]})
 			}
 		}
-		b.FinishNoNode()
+		allocPage := func(hint uint64) (uint64, []byte, error) {
+			pid, err := c.alloc.Alloc(hint)
+			if err != nil {
+				return 0, nil, err
+			}
+			buf, err := c.pager.GetForWrite(pid)
+			if err != nil {
+				return 0, nil, err
+			}
+			return pid, buf, nil
+		}
+		outPages, err := buildSplitInternalPages(flatEntries, builderOpts, id, allocPage, nil, reusableID, reusableBuf)
+		if err != nil {
+			return nil, node.BuilderOptions{}, false, err
+		}
 		if id != 0 {
 			c.retired = append(c.retired, id)
 		}
-		c.storeInternalRemap(id, newID)
-		return newID, true, nil
+		if len(outPages) == 1 {
+			c.storeInternalRemap(id, outPages[0].ref.Page)
+		} else {
+			if c.internalSplitRemap == nil {
+				c.internalSplitRemap = make(map[uint64][]internalRewriteEntry)
+			}
+			c.internalSplitRemap[id] = outPages
+		}
+		return outPages, builderOpts, true, nil
 
 	case page.PageTypeLeaf:
 		// Pager-backed leaf pages are not expected in outer-leaves-in-vlog mode.
 		// Keep them intact.
-		return id, false, nil
+		return []internalRewriteEntry{{ref: page.PageChildRef(id)}}, node.BuilderOptions{}, false, nil
 
 	default:
-		return id, false, fmt.Errorf("vlog-rewrite: unexpected page type %d at page %d", n.Type(), id)
+		return nil, node.BuilderOptions{}, false, fmt.Errorf("vlog-rewrite: unexpected page type %d at page %d", n.Type(), id)
 	}
 }
 
@@ -1287,6 +1517,8 @@ func (c *leafRefRewriteCtx) initSystemZipper(base *zipper.Zipper, reader zipper.
 	z.SetPrimaryDirectory(false)
 	z.SetOuterLeavesInValueLog(outer)
 	z.SetIndexInternalBaseDelta(c.db.indexInternalBaseDelta && !outer)
+	z.SetIndexInternalPrefixCompression(c.db.indexInternalPrefixCompression, c.db.indexInternalCompactChildRefs)
+	z.SetIndexShortestSeparators(c.db.indexShortestSeparators)
 	if !outer {
 		log = nil
 	} else {
@@ -1439,92 +1671,176 @@ func (db *DB) leafGenerationPackCopyBasisMatches(basis leafGenerationPackCopyBas
 }
 
 func cloneLeafGenerationPackStagedNode(staged *pager.Pager, id uint64, alloc *leafGenerationPackPublishAllocator, remap map[uint64]uint64) (uint64, error) {
-	if id == 0 || id < leafGenerationPackPrivatePageIDBase {
-		return id, nil
-	}
-	if mapped, ok := remap[id]; ok {
-		return mapped, nil
-	}
-	if staged == nil || alloc == nil {
-		return 0, errors.New("leaf generation pack: missing staged publish state")
-	}
-	data, err := staged.Get(id)
+	splitRemap := make(map[uint64][]internalRewriteEntry)
+	pages, rootOpts, err := cloneLeafGenerationPackStagedNodeSplit(staged, id, alloc, remap, splitRemap)
 	if err != nil {
 		return 0, err
 	}
+	if len(pages) == 1 {
+		return pages[0].ref.Page, nil
+	}
+	allocPage := func(hint uint64) (uint64, []byte, error) {
+		pid, err := alloc.Alloc(hint)
+		if err != nil {
+			return 0, nil, err
+		}
+		buf, err := alloc.pager.GetForWrite(pid)
+		if err != nil {
+			return 0, nil, err
+		}
+		return pid, buf, nil
+	}
+	newRoot, err := wrapSplitInternalRoot(pages, rootOpts, id, allocPage, nil)
+	if err != nil {
+		return 0, err
+	}
+	remap[id] = newRoot
+	return newRoot, nil
+}
+
+func cloneLeafGenerationPackStagedNodeSplit(staged *pager.Pager, id uint64, alloc *leafGenerationPackPublishAllocator, remap map[uint64]uint64, splitRemap map[uint64][]internalRewriteEntry) ([]internalRewriteEntry, node.BuilderOptions, error) {
+	if id == 0 || id < leafGenerationPackPrivatePageIDBase {
+		return []internalRewriteEntry{{ref: page.PageChildRef(id)}}, node.BuilderOptions{}, nil
+	}
+	if splitPages, ok := splitRemap[id]; ok {
+		return splitPages, node.BuilderOptions{}, nil
+	}
+	if mapped, ok := remap[id]; ok {
+		return []internalRewriteEntry{{ref: page.PageChildRef(mapped)}}, node.BuilderOptions{}, nil
+	}
+	if staged == nil || alloc == nil {
+		return nil, node.BuilderOptions{}, errors.New("leaf generation pack: missing staged publish state")
+	}
+	data, err := staged.Get(id)
+	if err != nil {
+		return nil, node.BuilderOptions{}, err
+	}
 	n := node.NewNodeView(data)
 	if !n.VerifyChecksum() {
-		return 0, fmt.Errorf("leaf generation pack: staged page %d checksum mismatch", id)
+		return nil, node.BuilderOptions{}, fmt.Errorf("leaf generation pack: staged page %d checksum mismatch", id)
 	}
 	if n.Type() == page.PageTypePrimaryDirectory {
 		if alloc.primary == nil || alloc.zipper == nil {
-			return 0, errors.New("leaf generation pack: primary directory lacks bank owner")
+			return nil, node.BuilderOptions{}, errors.New("leaf generation pack: primary directory lacks bank owner")
 		}
 		directory, err := node.DecodePrimaryDirectory(data)
 		if err != nil {
-			return 0, err
+			return nil, node.BuilderOptions{}, err
 		}
 		base, sequence := directory.Base()
 		baseID, err := cloneLeafGenerationPackStagedNode(staged, base.Ref.Page, alloc, remap)
 		if err != nil {
-			return 0, err
+			return nil, node.BuilderOptions{}, err
 		}
 		entries := make([]node.PrimaryDirectoryEntry, directory.Count())
 		for i := range entries {
 			entries[i], err = directory.Entry(i)
 			if err != nil {
-				return 0, err
+				return nil, node.BuilderOptions{}, err
 			}
 			if !entries[i].InlineAbsence() && !primaryarena.IsPage(entries[i].Operand.Ref.Page) {
-				return 0, errors.Join(err, node.ErrPrimaryDirectory)
+				return nil, node.BuilderOptions{}, errors.Join(err, node.ErrPrimaryDirectory)
 			}
 		}
 		root, err := alloc.zipper.RebasePrimaryRoot(baseID, sequence, entries)
 		if err != nil {
-			return 0, err
+			return nil, node.BuilderOptions{}, err
 		}
 		alloc.primaryRoots = append(alloc.primaryRoots, root)
 		remap[id] = root
-		return root, nil
+		return []internalRewriteEntry{{ref: page.PageChildRef(root)}}, node.BuilderOptions{}, nil
 	}
 	if n.Type() != page.PageTypeInternal {
-		return 0, fmt.Errorf("leaf generation pack: staged page %d has unexpected type %d", id, n.Type())
+		return nil, node.BuilderOptions{}, fmt.Errorf("leaf generation pack: staged page %d has unexpected type %d", id, n.Type())
 	}
-	newID, err := alloc.Alloc(id)
-	if err != nil {
-		return 0, err
-	}
-	remap[id] = newID
-	buf, err := alloc.pager.GetForWrite(newID)
-	if err != nil {
-		return 0, err
-	}
-	// Virtual and source IDs may differ by more than uint32, so staged nodes use
-	// full-width refs. Publish keeps that representation for the rewritten path.
-	b := node.NewBuilder(buf, page.PageTypeInternal)
-	b.SetPageID(newID)
-	if low, high, ok, err := n.InternalFenceBounds(); err != nil {
-		return 0, err
-	} else if ok {
-		b.SetInternalFenceBounds(low, high)
-	}
-	for i := uint16(0); i < n.Count(); i++ {
-		key, ref, err := n.GetInternalEntryRefView(i)
+
+	count := n.Count()
+	entries := make([]internalRewriteEntry, 0, int(count))
+	for i := uint16(0); i < count; i++ {
+		keyView, ref, err := n.GetInternalEntryRefView(i)
 		if err != nil {
-			return 0, err
+			return nil, node.BuilderOptions{}, err
 		}
+		keyCopy := append([]byte(nil), keyView...)
 		if ref.Kind == page.ChildRefPage {
-			ref.Page, err = cloneLeafGenerationPackStagedNode(staged, ref.Page, alloc, remap)
+			subPages, _, err := cloneLeafGenerationPackStagedNodeSplit(staged, ref.Page, alloc, remap, splitRemap)
 			if err != nil {
-				return 0, err
+				return nil, node.BuilderOptions{}, err
+			}
+			for j, sp := range subPages {
+				entryKey := keyCopy
+				if j > 0 {
+					entryKey = sp.key
+				}
+				entries = append(entries, internalRewriteEntry{key: entryKey, ref: sp.ref})
+			}
+		} else {
+			entries = append(entries, internalRewriteEntry{key: keyCopy, ref: ref})
+		}
+	}
+
+	builderOpts := node.BuilderOptions{
+		InternalPrefixCompression: n.InternalPrefixCompressedEnabled(),
+		InternalCompactChildRefs:  n.InternalCompactChildRefsEnabled(),
+	}
+	var reusableID uint64
+	var reusableBuf []byte
+	if len(entries) == int(count) {
+		newID, err := alloc.Alloc(id)
+		if err != nil {
+			return nil, node.BuilderOptions{}, err
+		}
+		buf, err := alloc.pager.GetForWrite(newID)
+		if err != nil {
+			return nil, node.BuilderOptions{}, err
+		}
+		b := node.NewBuilderWithOptions(buf, page.PageTypeInternal, builderOpts)
+		b.SetPageID(newID)
+		if low, high, ok, err := n.InternalFenceBounds(); err != nil {
+			return nil, node.BuilderOptions{}, err
+		} else if ok {
+			b.SetInternalFenceBounds(low, high)
+		}
+		overflowed := false
+		for _, e := range entries {
+			if err := b.AddInternalChildRef(e.key, e.ref); err != nil {
+				if errors.Is(err, node.ErrNodeFull) {
+					overflowed = true
+					reusableID = newID
+					reusableBuf = buf
+					break
+				}
+				return nil, node.BuilderOptions{}, err
 			}
 		}
-		if err := b.AddInternalChildRef(key, ref); err != nil {
-			return 0, err
+		if !overflowed {
+			b.FinishNoNode()
+			remap[id] = newID
+			return []internalRewriteEntry{{ref: page.PageChildRef(newID)}}, builderOpts, nil
 		}
 	}
-	b.FinishNoNode()
-	return newID, nil
+
+	allocPage := func(hint uint64) (uint64, []byte, error) {
+		pid, err := alloc.Alloc(hint)
+		if err != nil {
+			return 0, nil, err
+		}
+		buf, err := alloc.pager.GetForWrite(pid)
+		if err != nil {
+			return 0, nil, err
+		}
+		return pid, buf, nil
+	}
+	outPages, err := buildSplitInternalPages(entries, builderOpts, id, allocPage, nil, reusableID, reusableBuf)
+	if err != nil {
+		return nil, node.BuilderOptions{}, err
+	}
+	if len(outPages) == 1 {
+		remap[id] = outPages[0].ref.Page
+	} else {
+		splitRemap[id] = outPages
+	}
+	return outPages, builderOpts, nil
 }
 
 func rebaseLeafGenerationPackCollectionReplacements(staged *pager.Pager, replacements []vacuumCollectionRootReplacement, alloc *leafGenerationPackPublishAllocator, remap map[uint64]uint64) ([]vacuumCollectionRootReplacement, error) {

@@ -20,31 +20,33 @@ func (b *Builder) internalChildTypeError(operation, reason string, incoming page
 // Builder facilitates O(N) sequential construction of a node.
 // It avoids the O(log N) search and O(N) shift of standard insertion.
 type Builder struct {
-	data                  []byte
-	pageID                uint64
-	pType                 page.PageType
-	count                 uint16
-	dirEnd                int // Offset where the next directory entry (offset) will be written
-	heapStart             int // Offset where the next heap entry will be written (grows down)
-	leafPrefixCompression bool
-	leafPrefixV2          bool
-	leafColumnar          bool
-	leafColumnarV2        bool
-	leafPackedValuePtr    bool
-	leafEntryRevisions    bool
-	internalBaseDelta     bool
-	internalLeafLogRefs   bool
-	internalBaseChildID   uint64
-	internalBaseDeltaW    int
-	internalBaseHasChild  bool
-	internalBaseMinChild  uint64
-	internalBaseMaxChild  uint64
-	internalFenceBounds   bool
-	internalFenceLow      []byte
-	internalFenceHigh     []byte
-	leafPrevKeyBuf        [64]byte
-	leafPrevKey           []byte
-	leafIndex             int
+	data                      []byte
+	pageID                    uint64
+	pType                     page.PageType
+	count                     uint16
+	dirEnd                    int // Offset where the next directory entry (offset) will be written
+	heapStart                 int // Offset where the next heap entry will be written (grows down)
+	leafPrefixCompression     bool
+	leafPrefixV2              bool
+	leafColumnar              bool
+	leafColumnarV2            bool
+	leafPackedValuePtr        bool
+	leafEntryRevisions        bool
+	internalBaseDelta         bool
+	internalPrefixCompression bool
+	internalCompactChildRefs  bool
+	internalLeafLogRefs       bool
+	internalBaseChildID       uint64
+	internalBaseDeltaW        int
+	internalBaseHasChild      bool
+	internalBaseMinChild      uint64
+	internalBaseMaxChild      uint64
+	internalFenceBounds       bool
+	internalFenceLow          []byte
+	internalFenceHigh         []byte
+	leafPrevKeyBuf            [64]byte
+	leafPrevKey               []byte
+	leafIndex                 int
 
 	leafColumnarV2Entries  []leafColumnarV2Entry
 	leafColumnarV2EntriesH *leafColumnarV2EntriesHandle
@@ -68,6 +70,12 @@ type Builder struct {
 	internalBaseArenaH        *byteArenaHandle
 	internalBaseTotalKeyBytes int
 	internalBaseSharedPrefix  int
+
+	internalPrefixEntries     []internalPrefixEntry
+	internalPrefixFiles       []uint32
+	internalPrefixStreamBytes int
+	internalPrefixState       internalPrefixChildDecodeState
+	internalPrefixFinalized   bool
 }
 
 const (
@@ -150,11 +158,13 @@ var builderNativeLittleEndian = func() bool {
 }()
 
 type BuilderOptions struct {
-	LeafPrefixCompression bool
-	LeafColumnar          bool
-	InternalBaseDelta     bool
-	PackedValuePtr        bool
-	EntryRevisions        bool
+	LeafPrefixCompression     bool
+	LeafColumnar              bool
+	InternalBaseDelta         bool
+	InternalPrefixCompression bool
+	InternalCompactChildRefs  bool
+	PackedValuePtr            bool
+	EntryRevisions            bool
 }
 
 // LeafHeuristicEntry describes one logical leaf entry for adaptive encoding
@@ -300,17 +310,19 @@ func (b *Builder) ResetWithOptions(data []byte, pType page.PageType, opts Builde
 	leafColumnarV2 := pType == page.PageTypeLeaf && opts.LeafColumnar && !leafPrefix
 	heapStart := len(data)
 	*b = Builder{
-		data:                  data,
-		pType:                 pType,
-		dirEnd:                NodeHeaderSize,
-		heapStart:             heapStart,
-		leafPrefixCompression: leafPrefix,
-		leafPrefixV2:          leafPrefix,
-		leafColumnar:          opts.LeafColumnar,
-		leafColumnarV2:        leafColumnarV2,
-		leafPackedValuePtr:    opts.PackedValuePtr,
-		leafEntryRevisions:    pType == page.PageTypeLeaf && opts.EntryRevisions,
-		internalBaseDelta:     opts.InternalBaseDelta,
+		data:                      data,
+		pType:                     pType,
+		dirEnd:                    NodeHeaderSize,
+		heapStart:                 heapStart,
+		leafPrefixCompression:     leafPrefix,
+		leafPrefixV2:              leafPrefix,
+		leafColumnar:              opts.LeafColumnar,
+		leafColumnarV2:            leafColumnarV2,
+		leafPackedValuePtr:        opts.PackedValuePtr,
+		leafEntryRevisions:        pType == page.PageTypeLeaf && opts.EntryRevisions,
+		internalBaseDelta:         opts.InternalBaseDelta && !opts.InternalPrefixCompression,
+		internalPrefixCompression: pType == page.PageTypeInternal && opts.InternalPrefixCompression,
+		internalCompactChildRefs:  pType == page.PageTypeInternal && opts.InternalPrefixCompression && opts.InternalCompactChildRefs,
 	}
 	if pType == page.PageTypeLeaf && opts.LeafColumnar {
 		if leafPrefix {
@@ -333,7 +345,7 @@ func (b *Builder) ResetWithOptions(data []byte, pType page.PageType, opts Builde
 			}
 		}
 	}
-	if pType == page.PageTypeInternal && opts.InternalBaseDelta {
+	if pType == page.PageTypeInternal && (opts.InternalBaseDelta || opts.InternalPrefixCompression) {
 		if pooled, ok := internalBaseEntriesPool.Get().(*internalBaseEntriesHandle); ok {
 			if cap(pooled.entries) == 0 {
 				pooled.entries = make([]internalBaseDeltaEntry, 0, internalBaseEntriesPoolInitCap)
@@ -359,7 +371,7 @@ func (b *Builder) ReleaseScratch() {
 	}
 	b.releaseLeafColumnarV2Scratch()
 	b.releaseLeafColumnarPrefixV2Scratch()
-	b.releaseInternalBaseDeltaScratch()
+	b.releaseInternalPrefixScratch()
 	b.data = nil
 	b.leafPrevKey = nil
 	b.internalFenceLow = nil
@@ -1040,6 +1052,9 @@ func (b *Builder) AddInternalChildRef(key []byte, ref page.ChildRef) error {
 	if b.pType != page.PageTypeInternal {
 		return b.internalChildTypeError("add internal child ref", "builder is not internal", ref.Kind)
 	}
+	if b.internalPrefixCompression {
+		return b.addInternalPrefixChild(key, ref)
+	}
 	if ref.Kind == page.ChildRefLeafLog {
 		return b.addInternalLeafLogChild(key, ref.Log)
 	}
@@ -1130,6 +1145,16 @@ func (b *Builder) AddInternalLeafLogChildFromNode(src *Node, index uint16) error
 	if b.internalBaseDelta {
 		return b.internalChildTypeError("copy internal leaf-log child", "leaf-log child conflicts with base-delta encoding", page.ChildRefLeafLog)
 	}
+	if src.InternalPrefixCompressedEnabled() || b.internalPrefixCompression {
+		keyView, childRef, err := src.GetInternalEntryRefView(index)
+		if err != nil {
+			return err
+		}
+		if b.internalPrefixCompression {
+			return b.addInternalPrefixChild(keyView, childRef)
+		}
+		return b.AddInternalChildRef(keyView, childRef)
+	}
 	if b.count > 0 && !b.internalLeafLogRefs {
 		return b.internalChildTypeError("copy internal leaf-log child", "leaf-log child conflicts with existing page children", page.ChildRefLeafLog)
 	}
@@ -1165,7 +1190,10 @@ func (b *Builder) AddInternalLeafLogChildFromNode(src *Node, index uint16) error
 
 func (b *Builder) finalize() {
 	internalBaseDeltaApplied := false
-	if b.pType == page.PageTypeInternal && b.internalBaseDelta {
+	internalPrefixApplied := false
+	if b.pType == page.PageTypeInternal && b.internalPrefixCompression {
+		internalPrefixApplied = b.finishInternalPrefix()
+	} else if b.pType == page.PageTypeInternal && b.internalBaseDelta {
 		internalBaseDeltaApplied = b.finishInternalBaseDelta()
 	}
 	if b.pType == page.PageTypeLeaf && b.leafColumnar && b.leafPrefixCompression {
@@ -1198,7 +1226,15 @@ func (b *Builder) finalize() {
 			flags |= leafEntryRevisionFlag
 		}
 	} else if b.pType == page.PageTypeInternal {
-		if b.internalLeafLogRefs {
+		if internalPrefixApplied {
+			flags |= internalPrefixCompressedFlag
+			if b.internalCompactChildRefs {
+				flags |= internalCompactChildRefsFlag
+			}
+			if b.internalLeafLogRefs {
+				flags |= internalLeafLogRefsFlag
+			}
+		} else if b.internalLeafLogRefs {
 			flags |= internalLeafLogRefsFlag
 		} else if internalBaseDeltaApplied {
 			flags |= internalBaseDeltaFlag

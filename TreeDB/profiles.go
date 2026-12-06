@@ -445,6 +445,9 @@ func applyIndexOptimizationsProfile(opts *Options) {
 	opts.LeafPrefixCompression = true
 	opts.IndexColumnarLeaves = true
 	opts.IndexPackedValuePtr = true
+	opts.IndexInternalPrefixCompression = true
+	opts.IndexInternalCompactChildRefs = true
+	opts.IndexShortestSeparators = true
 	opts.IndexInternalBaseDelta = true
 	if opts.IndexOuterLeavesInValueLog {
 		// Leaf refs encode value-log pointers in internal child IDs, which are

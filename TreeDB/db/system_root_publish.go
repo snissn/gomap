@@ -206,13 +206,16 @@ func (db *DB) systemRootUsesOuterLeaves() bool {
 
 func defaultOrderedRootPublishOptions(db *DB) orderedRootPublishOptions {
 	return orderedRootPublishOptions{
-		maxWarmDeltaOps:       db.systemRootWarmMaxDeltaOps(),
-		leafPrefixCompression: db.leafPrefixCompression,
-		leafColumnar:          db.indexColumnarLeaves,
-		packedValuePtr:        db.indexPackedValuePtr,
-		internalBaseDelta:     db.indexInternalBaseDelta,
-		outerLeavesInValueLog: db.indexOuterLeavesInValueLog,
-		leafPageLog:           db.leafPageLog,
+		maxWarmDeltaOps:           db.systemRootWarmMaxDeltaOps(),
+		leafPrefixCompression:     db.leafPrefixCompression,
+		leafColumnar:              db.indexColumnarLeaves,
+		packedValuePtr:            db.indexPackedValuePtr,
+		internalBaseDelta:         db.indexInternalBaseDelta,
+		internalPrefixCompression: db.indexInternalPrefixCompression,
+		internalCompactChildRefs:  db.indexInternalCompactChildRefs,
+		shortestSeparators:        db.indexShortestSeparators,
+		outerLeavesInValueLog:     db.indexOuterLeavesInValueLog,
+		leafPageLog:               db.leafPageLog,
 	}
 }
 

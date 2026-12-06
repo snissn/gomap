@@ -231,6 +231,8 @@ func (db *DB) newOfflinePrimaryPairV6(idx *indexGen, chunkSize int64) (_ *indexG
 	idx.zipper.SetIndexColumnarLeaves(db.indexColumnarLeaves)
 	idx.zipper.SetIndexPackedValuePtr(db.indexPackedValuePtr)
 	idx.zipper.SetIndexInternalBaseDelta(db.indexInternalBaseDelta)
+	idx.zipper.SetIndexInternalPrefixCompression(db.indexInternalPrefixCompression, db.indexInternalCompactChildRefs)
+	idx.zipper.SetIndexShortestSeparators(db.indexShortestSeparators)
 	idx.zipper.SetAdaptiveLeafEncoding(db.indexAdaptiveLeafEncoding)
 	idx.zipper.SetLeafPageReader(db.leafPageReader(db.valueLogManager))
 	idx.zipper.SetLeafPageLog(db.leafPageLog)

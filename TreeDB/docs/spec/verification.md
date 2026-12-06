@@ -23,6 +23,27 @@ holds and clears the original checkpoint fence and checks idle sticky
 refresh, the post-frontier lane, terminal publication readiness, and Close;
 no waiter retains the write lease while the checkpoint drains.
 
+## Internal-page prefix compression and compact child references
+
+- `TreeDB/node/internal_prefix_test.go` verifies restart-point prefix
+  compression (`0x8000`) and compact child-reference encoding (`0x1000`) for
+  both page children and leaf-log children (including page-local file-ID tables),
+  `Node.FreeSpace()` live-byte accounting, repeated `Builder.Finish()`
+  idempotence, cross-encoding `AddInternalLeafLogChildFromNode`, 32-byte
+  headroom reservation from the 4th entry onward, fixed key scratch bounds, and
+  fail-closed rejection of overflowed varint lengths.
+- `TreeDB/internal_index_compression_bench_test.go` covers
+  `TestInternalIndexCompressionDefaultEnabled`,
+  `TestInternalIndexCompressionProfileOverrides`, and
+  `TestInternalIndexCompressionReopenCompactChildRefs` (writes multi-level
+  leaf-log and upper internal pages with compact child refs, closes and reopens
+  the database, and verifies every key resolves).
+- `TreeDB/db/leaf_generation_pack_internal_split_test.go` exercises child-ref
+  delta expansion during `leafRefRewriteCtx.rewriteNode`, staged publication
+  (`cloneLeafGenerationPackStagedNode`), and online vacuum cloning
+  (`vacuumCloneCtx.cloneNode`) when remapped child IDs exceed single-page
+  capacity and require splitting and root propagation.
+
 ## Leaf-generation planning after reopen
 
 `TestLeafGenerationPlan_ReopensWithUnusableAdvisoryIndex` writes and seals real

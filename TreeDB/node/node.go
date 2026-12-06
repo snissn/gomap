@@ -27,16 +27,18 @@ const (
 
 	smallSearchThreshold = 16
 
-	leafPrefixCompressedFlag uint16 = 0x8000
-	leafColumnarFlag         uint16 = 0x4000
-	leafPrefixV2Flag         uint16 = 0x2000
-	leafPackedValuePtrFlag   uint16 = 0x1000
-	internalBaseDeltaFlag    uint16 = 0x0800
-	leafColumnarV2Flag       uint16 = 0x0400
-	internalBaseDeltaU16Flag uint16 = 0x0200
-	internalFenceBoundsFlag  uint16 = 0x0100
-	internalLeafLogRefsFlag  uint16 = 0x0080
-	leafEntryRevisionFlag    uint16 = 0x0040
+	leafPrefixCompressedFlag     uint16 = 0x8000
+	leafColumnarFlag             uint16 = 0x4000
+	leafPrefixV2Flag             uint16 = 0x2000
+	leafPackedValuePtrFlag       uint16 = 0x1000
+	internalBaseDeltaFlag        uint16 = 0x0800
+	leafColumnarV2Flag           uint16 = 0x0400
+	internalBaseDeltaU16Flag     uint16 = 0x0200
+	internalFenceBoundsFlag      uint16 = 0x0100
+	internalLeafLogRefsFlag      uint16 = 0x0080
+	leafEntryRevisionFlag        uint16 = 0x0040
+	internalPrefixCompressedFlag uint16 = 0x8000 // shares bit with leafPrefixCompressedFlag (disjoint by PageType)
+	internalCompactChildRefsFlag uint16 = 0x1000 // shares bit with leafPackedValuePtrFlag (disjoint by PageType)
 
 	// NOTE: TreeDB is currently pre-alpha; on-disk formats are not yet stable and
 	// backward compatibility is not guaranteed. Leaf/internal flags may change.
@@ -316,6 +318,37 @@ func (n *Node) InternalBaseDeltaEnabled() bool {
 	return n.internalBaseDelta()
 }
 
+func (n *Node) internalPrefixCompressed() bool {
+	if n.ptype != page.PageTypeInternal {
+		return false
+	}
+	return n.rawFlags()&internalPrefixCompressedFlag != 0
+}
+
+func (n *Node) internalCompactChildRefs() bool {
+	if n.ptype != page.PageTypeInternal {
+		return false
+	}
+	return n.rawFlags()&internalCompactChildRefsFlag != 0
+}
+
+// InternalPrefixCompressedEnabled reports whether this internal node uses
+// restart-point prefix compression.
+func (n *Node) InternalPrefixCompressedEnabled() bool {
+	return n.internalPrefixCompressed()
+}
+
+func (n *Node) InternalCompactChildRefsEnabled() bool {
+	return n.internalCompactChildRefs()
+}
+
+// InternalKeysScratchBacked reports whether GetInternalEntryView /
+// GetInternalEntryRefView returns a scratch-backed key slice that must be
+// copied if retained across subsequent decode calls on the same Node.
+func (n *Node) InternalKeysScratchBacked() bool {
+	return n.internalBaseDelta() || n.internalPrefixCompressed()
+}
+
 func (n *Node) internalBaseDeltaU16() bool {
 	if n.ptype != page.PageTypeInternal {
 		return false
@@ -475,6 +508,13 @@ func (n *Node) FreeSpace() int {
 }
 
 func (n *Node) liveByteBounds() (dirEnd, heapStart int, ok bool) {
+	if n.Type() == page.PageTypeInternal && n.internalPrefixCompressed() {
+		m, err := n.parseInternalPrefixMeta()
+		if err != nil {
+			return 0, 0, false
+		}
+		return m.streamEnd, m.metaStart, true
+	}
 	count := n.Count()
 	dirEnd = NodeHeaderSize + int(count)*DirectoryEntrySize
 	if dirEnd < NodeHeaderSize || dirEnd > len(n.data) {
