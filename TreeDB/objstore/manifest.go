@@ -1,0 +1,923 @@
+package objstore
+
+import (
+	"archive/tar"
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"os"
+	"path"
+	"path/filepath"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/klauspost/compress/zstd"
+	treedb "github.com/snissn/gomap/TreeDB"
+	"github.com/snissn/gomap/TreeDB/db"
+)
+
+const (
+	// SnapshotManifestSchemaVersion is the current SnapshotManifest schema version.
+	SnapshotManifestSchemaVersion = 1
+
+	// DefaultManifestFileName is the pointer manifest filename published at <prefix>/manifest.json.
+	DefaultManifestFileName = "manifest.json"
+
+	// validityMarkerFileName is written inside localIndexDir ONLY after
+	// treedb.Open succeeds so a stale or corrupt archive can never wedge future opens.
+	validityMarkerFileName = ".objstore_valid.json"
+
+	defaultMaxUnpackedMetaBytes int64 = 8 << 30 // 8 GiB safety cap
+)
+
+// RemoteObjectRef describes one immutable content-addressed remote segment or
+// column asset referenced by a SnapshotManifest.
+type RemoteObjectRef struct {
+	Path      string `json:"path"`
+	ObjectKey string `json:"object_key"`
+	Bytes     int64  `json:"bytes"`
+	SHA256    string `json:"sha256"`
+	ETag      string `json:"etag,omitempty"`
+}
+
+// SnapshotManifest is the atomic manifest published for a quiesced TreeDB
+// snapshot. Its JSON fields are additive and compatible with TreeDB/readonly
+// release/manifest.json conventions.
+type SnapshotManifest struct {
+	SchemaVersion      int               `json:"schema_version"`
+	SnapshotID         string            `json:"snapshot_id"`
+	CreatedAtUTC       string            `json:"created_at_utc"`
+	MetaFile           string            `json:"meta_file"`
+	MetaSHA256         string            `json:"meta_sha256"`
+	MetaBytes          int64             `json:"meta_bytes"`
+	BlockSize          int64             `json:"block_size"`
+	RemoteSegments     []RemoteObjectRef `json:"remote_segments,omitempty"`
+	RemoteColumnAssets []RemoteObjectRef `json:"remote_column_assets,omitempty"`
+}
+
+// PublishOptions configures PublishSnapshot.
+type PublishOptions struct {
+	// SnapshotID overrides the generated snapshot identifier. When empty, a
+	// deterministic UTC timestamp + metadata-hash suffix is generated.
+	SnapshotID string
+	// BlockSize records the recommended Range block size in the manifest.
+	// Defaults to DefaultBlockSize (128 KiB).
+	BlockSize int64
+}
+
+// OpenOptions configures OpenRemoteSnapshot and OpenRemoteBackend.
+type OpenOptions struct {
+	// ManifestKey overrides the manifest key relative to prefix (default "manifest.json").
+	ManifestKey string
+	// RAMCache is an optional shared in-memory LRU cache. When nil, a new
+	// SharedRangeBlockCache sized by RAMCacheBytes (or DefaultRAMCacheBytes) is created.
+	RAMCache *SharedRangeBlockCache
+	// RAMCacheBytes sets the RAM cache size when RAMCache is nil.
+	RAMCacheBytes int64
+	// DiskCache is an optional persistent CRC32C disk block cache.
+	DiskCache *DiskRangeBlockCache
+	// BlockSize overrides manifest.BlockSize when > 0.
+	BlockSize int64
+	// PrefetchBlocks configures sequential coalesced prefetching on misses.
+	PrefetchBlocks int
+	// DBOptions provides optional base treedb.Options. Dir, ReadOnly,
+	// ValueLog.RemoteSegments, and RemoteColumnAssets are always set by objstore.
+	DBOptions *treedb.Options
+}
+
+// RemoteHandle owns an open read-only *treedb.DB backed by remote object
+// storage with zero local .log or .tca files.
+type RemoteHandle struct {
+	DB        *treedb.DB
+	Manifest  *SnapshotManifest
+	RAMCache  *SharedRangeBlockCache
+	DiskCache *DiskRangeBlockCache
+	Readers   []*CachedRangeReaderAt
+	LocalDir  string
+}
+
+// Close closes the underlying TreeDB instance and all remote readers.
+func (h *RemoteHandle) Close() error {
+	if h == nil {
+		return nil
+	}
+	var err error
+	if h.DB != nil {
+		err = h.DB.Close()
+		h.DB = nil
+	}
+	for _, r := range h.Readers {
+		if r != nil {
+			err = errors.Join(err, r.Close())
+		}
+	}
+	return err
+}
+
+// Stats returns aggregated RangeReaderStats across all attached remote readers.
+func (h *RemoteHandle) Stats() RangeReaderStats {
+	if h == nil {
+		return RangeReaderStats{}
+	}
+	return aggregateReaderStats(h.Readers)
+}
+
+// RemoteBackendHandle owns an open read-only *db.DB backend (for direct
+// TreeDB/collections consumers) backed by remote object storage.
+type RemoteBackendHandle struct {
+	Backend   *db.DB
+	Manifest  *SnapshotManifest
+	RAMCache  *SharedRangeBlockCache
+	DiskCache *DiskRangeBlockCache
+	Readers   []*CachedRangeReaderAt
+	LocalDir  string
+	closeFn   func() error
+}
+
+// Close closes the underlying backend DB and all remote readers.
+func (h *RemoteBackendHandle) Close() error {
+	if h == nil {
+		return nil
+	}
+	var err error
+	if h.closeFn != nil {
+		err = h.closeFn()
+		h.closeFn = nil
+		h.Backend = nil
+	} else if h.Backend != nil {
+		err = h.Backend.Close()
+		h.Backend = nil
+	}
+	for _, r := range h.Readers {
+		if r != nil {
+			err = errors.Join(err, r.Close())
+		}
+	}
+	return err
+}
+
+// Stats returns aggregated RangeReaderStats across all attached remote readers.
+func (h *RemoteBackendHandle) Stats() RangeReaderStats {
+	if h == nil {
+		return RangeReaderStats{}
+	}
+	return aggregateReaderStats(h.Readers)
+}
+
+func aggregateReaderStats(readers []*CachedRangeReaderAt) RangeReaderStats {
+	var total RangeReaderStats
+	for _, r := range readers {
+		if r == nil {
+			continue
+		}
+		st := r.Stats()
+		total.RangeCalls += st.RangeCalls
+		total.RAMHits += st.RAMHits
+		total.DiskHits += st.DiskHits
+		total.BytesRead += st.BytesRead
+	}
+	return total
+}
+
+type localValidityMarker struct {
+	SnapshotID     string `json:"snapshot_id"`
+	MetaSHA256     string `json:"meta_sha256"`
+	ManifestSHA256 string `json:"manifest_sha256"`
+}
+
+func joinPrefixKey(prefix string, parts ...string) string {
+	cleanParts := make([]string, 0, len(parts)+1)
+	p := strings.Trim(strings.ReplaceAll(strings.TrimSpace(prefix), "\\", "/"), "/")
+	if p != "" {
+		cleanParts = append(cleanParts, p)
+	}
+	for _, part := range parts {
+		cp := strings.Trim(strings.ReplaceAll(strings.TrimSpace(part), "\\", "/"), "/")
+		if cp != "" {
+			cleanParts = append(cleanParts, cp)
+		}
+	}
+	return path.Join(cleanParts...)
+}
+
+func sha256HexBytes(data []byte) string {
+	sum := sha256.Sum256(data)
+	return hex.EncodeToString(sum[:])
+}
+
+func isRemoteSegmentRelPath(relSlash string) bool {
+	if !strings.HasSuffix(relSlash, ".log") {
+		return false
+	}
+	if !strings.HasPrefix(relSlash, "value_vlog/") && !strings.HasPrefix(relSlash, "leaf_vlog/") {
+		return false
+	}
+	_, ok := treedb.ParseValueLogSegmentFileID(relSlash)
+	return ok
+}
+
+func isRemoteColumnAssetRelPath(relSlash string) bool {
+	return strings.HasPrefix(relSlash, "column_assets/") && strings.HasSuffix(relSlash, ".tca")
+}
+
+func validateSafeRelPath(rel string) (string, error) {
+	trimmed := strings.TrimSpace(strings.ReplaceAll(rel, "\\", "/"))
+	if trimmed == "" || strings.HasPrefix(trimmed, "/") {
+		return "", fmt.Errorf("objstore: unsafe relative path %q", rel)
+	}
+	cleaned := path.Clean(trimmed)
+	if cleaned == "." || cleaned == ".." || strings.HasPrefix(cleaned, "../") || strings.Contains(cleaned, "/../") || strings.HasPrefix(cleaned, "/") {
+		return "", fmt.Errorf("objstore: unsafe relative path %q", rel)
+	}
+	return cleaned, nil
+}
+
+// PublishSnapshot checkpoints d (when non-nil), packages the full non-.log /
+// non-.tca metadata tree of localDir into a deterministic .tar.zst archive,
+// uploads immutable value_vlog/*.log, leaf_vlog/*.log, and column_assets/**/*.tca
+// files under content-addressed object keys with Stat+size deduplication, and
+// atomically publishes snapshots/<snapID>/manifest.json followed by manifest.json.
+func PublishSnapshot(ctx context.Context, d *treedb.DB, localDir string, backend Backend, prefix string, opts PublishOptions) (*SnapshotManifest, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if strings.TrimSpace(localDir) == "" {
+		return nil, errors.New("objstore: localDir is empty")
+	}
+	if backend == nil {
+		return nil, errors.New("objstore: backend is nil")
+	}
+	if d != nil {
+		if err := d.Checkpoint(); err != nil {
+			return nil, fmt.Errorf("objstore: checkpoint before publish: %w", err)
+		}
+	}
+
+	blockSize := opts.BlockSize
+	if blockSize <= 0 {
+		blockSize = DefaultBlockSize
+	}
+
+	type walkedFile struct {
+		relSlash string
+		absPath  string
+	}
+	var (
+		metaFiles     []walkedFile
+		segmentFiles  []walkedFile
+		colAssetFiles []walkedFile
+	)
+
+	err := filepath.WalkDir(localDir, func(absPath string, entry fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if absPath == localDir {
+			return nil
+		}
+		rel, err := filepath.Rel(localDir, absPath)
+		if err != nil {
+			return err
+		}
+		relSlash := filepath.ToSlash(rel)
+		base := path.Base(relSlash)
+
+		if entry.IsDir() {
+			if relSlash == "wal" || strings.HasPrefix(relSlash, "wal/") {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if base == "LOCK" || base == "INIT.LOCK" || base == validityMarkerFileName || strings.HasSuffix(base, ".tmp") {
+			return nil
+		}
+		if !entry.Type().IsRegular() {
+			return nil
+		}
+
+		wf := walkedFile{relSlash: relSlash, absPath: absPath}
+		switch {
+		case isRemoteSegmentRelPath(relSlash):
+			segmentFiles = append(segmentFiles, wf)
+		case isRemoteColumnAssetRelPath(relSlash):
+			colAssetFiles = append(colAssetFiles, wf)
+		default:
+			metaFiles = append(metaFiles, wf)
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, fmt.Errorf("objstore: walk localDir %q: %w", localDir, err)
+	}
+
+	sort.Slice(metaFiles, func(i, j int) bool { return metaFiles[i].relSlash < metaFiles[j].relSlash })
+	sort.Slice(segmentFiles, func(i, j int) bool { return segmentFiles[i].relSlash < segmentFiles[j].relSlash })
+	sort.Slice(colAssetFiles, func(i, j int) bool { return colAssetFiles[i].relSlash < colAssetFiles[j].relSlash })
+
+	// Build deterministic .tar.zst of all metadata files.
+	var metaBuf bytes.Buffer
+	zw, err := zstd.NewWriter(&metaBuf, zstd.WithEncoderLevel(zstd.SpeedDefault), zstd.WithEncoderConcurrency(1))
+	if err != nil {
+		return nil, fmt.Errorf("objstore: create zstd writer: %w", err)
+	}
+	tw := tar.NewWriter(zw)
+	for _, mf := range metaFiles {
+		if err := ctx.Err(); err != nil {
+			_ = tw.Close()
+			_ = zw.Close()
+			return nil, err
+		}
+		raw, err := os.ReadFile(mf.absPath)
+		if err != nil {
+			_ = tw.Close()
+			_ = zw.Close()
+			return nil, fmt.Errorf("objstore: read metadata file %q: %w", mf.relSlash, err)
+		}
+		hdr := &tar.Header{
+			Typeflag: tar.TypeReg,
+			Name:     mf.relSlash,
+			Size:     int64(len(raw)),
+			Mode:     0o644,
+			ModTime:  time.Time{},
+			Format:   tar.FormatPAX,
+		}
+		if err := tw.WriteHeader(hdr); err != nil {
+			_ = tw.Close()
+			_ = zw.Close()
+			return nil, fmt.Errorf("objstore: tar header %q: %w", mf.relSlash, err)
+		}
+		if _, err := tw.Write(raw); err != nil {
+			_ = tw.Close()
+			_ = zw.Close()
+			return nil, fmt.Errorf("objstore: tar write %q: %w", mf.relSlash, err)
+		}
+	}
+	if err := tw.Close(); err != nil {
+		_ = zw.Close()
+		return nil, fmt.Errorf("objstore: close tar writer: %w", err)
+	}
+	if err := zw.Close(); err != nil {
+		return nil, fmt.Errorf("objstore: close zstd writer: %w", err)
+	}
+
+	metaBytes := metaBuf.Bytes()
+	metaSHA := sha256HexBytes(metaBytes)
+
+	nowUTC := time.Now().UTC()
+	snapID := strings.TrimSpace(opts.SnapshotID)
+	if snapID == "" {
+		snapID = fmt.Sprintf("%s-%s", nowUTC.Format("20060102T150405Z"), metaSHA[:12])
+	}
+	if _, err := validateSafeRelPath(snapID); err != nil || strings.Contains(snapID, "/") {
+		return nil, fmt.Errorf("objstore: invalid snapshot_id %q", snapID)
+	}
+
+	uploadImmutable := func(files []walkedFile) ([]RemoteObjectRef, error) {
+		refs := make([]RemoteObjectRef, 0, len(files))
+		for _, wf := range files {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			raw, err := os.ReadFile(wf.absPath)
+			if err != nil {
+				return nil, fmt.Errorf("objstore: read remote object %q: %w", wf.relSlash, err)
+			}
+			sha := sha256HexBytes(raw)
+			base := path.Base(wf.relSlash)
+			objRelKey := fmt.Sprintf("objects/%s/%s/%s", sha[:2], sha, base)
+			fullKey := joinPrefixKey(prefix, objRelKey)
+
+			// Content-addressed + size deduplication: skip upload when already present.
+			var etag string
+			meta, statErr := backend.Stat(ctx, fullKey)
+			if statErr == nil && meta.Size == int64(len(raw)) {
+				etag = meta.ETag
+			} else if statErr != nil && !errors.Is(statErr, ErrNotFound) {
+				return nil, fmt.Errorf("objstore: stat %q: %w", fullKey, statErr)
+			} else {
+				if err := backend.Put(ctx, fullKey, raw, "application/octet-stream"); err != nil {
+					return nil, fmt.Errorf("objstore: upload %q: %w", fullKey, err)
+				}
+				if postMeta, err := backend.Stat(ctx, fullKey); err == nil {
+					etag = postMeta.ETag
+				}
+			}
+
+			refs = append(refs, RemoteObjectRef{
+				Path:      wf.relSlash,
+				ObjectKey: objRelKey,
+				Bytes:     int64(len(raw)),
+				SHA256:    sha,
+				ETag:      etag,
+			})
+		}
+		return refs, nil
+	}
+
+	remoteSegments, err := uploadImmutable(segmentFiles)
+	if err != nil {
+		return nil, err
+	}
+	remoteColAssets, err := uploadImmutable(colAssetFiles)
+	if err != nil {
+		return nil, err
+	}
+
+	metaRelKey := path.Join("snapshots", snapID, "meta.tar.zst")
+	metaFullKey := joinPrefixKey(prefix, metaRelKey)
+	if err := backend.Put(ctx, metaFullKey, metaBytes, "application/zstd"); err != nil {
+		return nil, fmt.Errorf("objstore: upload metadata archive %q: %w", metaFullKey, err)
+	}
+
+	manifest := &SnapshotManifest{
+		SchemaVersion:      SnapshotManifestSchemaVersion,
+		SnapshotID:         snapID,
+		CreatedAtUTC:       nowUTC.Format(time.RFC3339),
+		MetaFile:           metaRelKey,
+		MetaSHA256:         metaSHA,
+		MetaBytes:          int64(len(metaBytes)),
+		BlockSize:          blockSize,
+		RemoteSegments:     remoteSegments,
+		RemoteColumnAssets: remoteColAssets,
+	}
+
+	manifestJSON, err := json.MarshalIndent(manifest, "", "  ")
+	if err != nil {
+		return nil, fmt.Errorf("objstore: marshal manifest: %w", err)
+	}
+	manifestJSON = append(manifestJSON, '\n')
+
+	// Publish versioned snapshot manifest BEFORE updating the mutable pointer manifest.json.
+	versionedKey := joinPrefixKey(prefix, "snapshots", snapID, DefaultManifestFileName)
+	if err := backend.Put(ctx, versionedKey, manifestJSON, "application/json"); err != nil {
+		return nil, fmt.Errorf("objstore: upload versioned manifest %q: %w", versionedKey, err)
+	}
+	pointerKey := joinPrefixKey(prefix, DefaultManifestFileName)
+	if err := backend.Put(ctx, pointerKey, manifestJSON, "application/json"); err != nil {
+		return nil, fmt.Errorf("objstore: upload pointer manifest %q: %w", pointerKey, err)
+	}
+	return manifest, nil
+}
+
+func validateManifest(m *SnapshotManifest) error {
+	if m == nil {
+		return errors.New("objstore: manifest is nil")
+	}
+	if m.SchemaVersion != SnapshotManifestSchemaVersion {
+		return fmt.Errorf("objstore: unsupported manifest schema_version %d (want %d)", m.SchemaVersion, SnapshotManifestSchemaVersion)
+	}
+	if strings.TrimSpace(m.SnapshotID) == "" {
+		return errors.New("objstore: manifest snapshot_id is empty")
+	}
+	if _, err := validateSafeRelPath(m.MetaFile); err != nil {
+		return fmt.Errorf("objstore: invalid manifest meta_file: %w", err)
+	}
+	if !isValidSHA256Hex(m.MetaSHA256) {
+		return fmt.Errorf("objstore: invalid manifest meta_sha256 %q", m.MetaSHA256)
+	}
+	if m.MetaBytes <= 0 {
+		return fmt.Errorf("objstore: invalid manifest meta_bytes %d", m.MetaBytes)
+	}
+
+	seenSeg := make(map[string]struct{}, len(m.RemoteSegments))
+	for _, seg := range m.RemoteSegments {
+		cleanRel, err := validateSafeRelPath(seg.Path)
+		if err != nil || !isRemoteSegmentRelPath(cleanRel) {
+			return fmt.Errorf("objstore: invalid remote segment path %q", seg.Path)
+		}
+		if _, dup := seenSeg[cleanRel]; dup {
+			return fmt.Errorf("objstore: duplicate remote segment path %q", cleanRel)
+		}
+		seenSeg[cleanRel] = struct{}{}
+		if _, err := cleanObjectKey(seg.ObjectKey); err != nil {
+			return fmt.Errorf("objstore: invalid remote segment object_key %q: %w", seg.ObjectKey, err)
+		}
+		if seg.Bytes < 0 {
+			return fmt.Errorf("objstore: negative remote segment size %d for %q", seg.Bytes, seg.Path)
+		}
+		if !isValidSHA256Hex(seg.SHA256) {
+			return fmt.Errorf("objstore: invalid remote segment sha256 %q for %q", seg.SHA256, seg.Path)
+		}
+	}
+
+	seenAsset := make(map[string]struct{}, len(m.RemoteColumnAssets))
+	for _, asset := range m.RemoteColumnAssets {
+		cleanRel, err := validateSafeRelPath(asset.Path)
+		if err != nil || !strings.HasPrefix(cleanRel, "column_assets/") {
+			return fmt.Errorf("objstore: invalid remote column asset path %q", asset.Path)
+		}
+		if _, dup := seenAsset[cleanRel]; dup {
+			return fmt.Errorf("objstore: duplicate remote column asset path %q", cleanRel)
+		}
+		seenAsset[cleanRel] = struct{}{}
+		if _, err := cleanObjectKey(asset.ObjectKey); err != nil {
+			return fmt.Errorf("objstore: invalid remote column asset object_key %q: %w", asset.ObjectKey, err)
+		}
+		if asset.Bytes < 0 {
+			return fmt.Errorf("objstore: negative remote column asset size %d for %q", asset.Bytes, asset.Path)
+		}
+		if !isValidSHA256Hex(asset.SHA256) {
+			return fmt.Errorf("objstore: invalid remote column asset sha256 %q for %q", asset.SHA256, asset.Path)
+		}
+	}
+	return nil
+}
+
+func readValidityMarker(dir string) (localValidityMarker, bool) {
+	raw, err := os.ReadFile(filepath.Join(dir, validityMarkerFileName))
+	if err != nil {
+		return localValidityMarker{}, false
+	}
+	var marker localValidityMarker
+	if err := json.Unmarshal(raw, &marker); err != nil {
+		return localValidityMarker{}, false
+	}
+	return marker, true
+}
+
+func writeValidityMarker(dir string, marker localValidityMarker) error {
+	raw, err := json.MarshalIndent(marker, "", "  ")
+	if err != nil {
+		return err
+	}
+	raw = append(raw, '\n')
+	tmp, err := os.CreateTemp(dir, ".objstore-valid-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+	if _, err := tmp.Write(raw); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpPath, filepath.Join(dir, validityMarkerFileName)); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
+}
+
+func unpackMetaTarZst(metaArchive []byte, dstDir string) error {
+	zr, err := zstd.NewReader(bytes.NewReader(metaArchive))
+	if err != nil {
+		return fmt.Errorf("objstore: open zstd metadata archive: %w", err)
+	}
+	defer zr.Close()
+
+	tr := tar.NewReader(zr)
+	var totalUnpacked int64
+	for {
+		hdr, err := tr.Next()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			return fmt.Errorf("objstore: read metadata tar: %w", err)
+		}
+		cleanRel, err := validateSafeRelPath(hdr.Name)
+		if err != nil {
+			return fmt.Errorf("objstore: unsafe archive member %q: %w", hdr.Name, err)
+		}
+		target := filepath.Join(dstDir, filepath.FromSlash(cleanRel))
+		switch hdr.Typeflag {
+		case tar.TypeDir:
+			if err := os.MkdirAll(target, 0o755); err != nil {
+				return err
+			}
+		case tar.TypeReg, tar.TypeRegA:
+			if hdr.Size < 0 || totalUnpacked+hdr.Size > defaultMaxUnpackedMetaBytes {
+				return fmt.Errorf("objstore: archive member %q exceeds unpack limit", cleanRel)
+			}
+			if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+				return err
+			}
+			f, err := os.OpenFile(target, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
+			if err != nil {
+				return err
+			}
+			n, copyErr := io.Copy(f, io.LimitReader(tr, hdr.Size+1))
+			closeErr := f.Close()
+			if copyErr != nil || closeErr != nil {
+				return fmt.Errorf("objstore: extract %q: %w", cleanRel, errors.Join(copyErr, closeErr))
+			}
+			if n != hdr.Size {
+				return fmt.Errorf("objstore: extracted size mismatch for %q: got %d want %d", cleanRel, n, hdr.Size)
+			}
+			totalUnpacked += n
+		default:
+			return fmt.Errorf("objstore: unsupported archive member type %d for %q", hdr.Typeflag, cleanRel)
+		}
+	}
+	return nil
+}
+
+type preparedRemoteOpen struct {
+	cleanDir    string
+	manifest    *SnapshotManifest
+	marker      localValidityMarker
+	needsMarker bool
+	ramCache    *SharedRangeBlockCache
+	diskCache   *DiskRangeBlockCache
+	readers     []*CachedRangeReaderAt
+	roOpts      treedb.Options
+}
+
+func (p *preparedRemoteOpen) closeReaders() {
+	for _, r := range p.readers {
+		if r != nil {
+			_ = r.Close()
+		}
+	}
+}
+
+func prepareRemoteSnapshot(ctx context.Context, localIndexDir string, backend Backend, prefix string, opts OpenOptions) (*preparedRemoteOpen, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if strings.TrimSpace(localIndexDir) == "" {
+		return nil, errors.New("objstore: localIndexDir is empty")
+	}
+	if backend == nil {
+		return nil, errors.New("objstore: backend is nil")
+	}
+
+	cleanLocalDir := filepath.Clean(localIndexDir)
+	manifestRelKey := strings.TrimSpace(opts.ManifestKey)
+	if manifestRelKey == "" {
+		manifestRelKey = DefaultManifestFileName
+	}
+	manifestFullKey := joinPrefixKey(prefix, manifestRelKey)
+	manifestRaw, err := backend.Get(ctx, manifestFullKey)
+	if err != nil {
+		return nil, fmt.Errorf("objstore: fetch manifest %q: %w", manifestFullKey, err)
+	}
+	manifestSHA := sha256HexBytes(manifestRaw)
+
+	var manifest SnapshotManifest
+	if err := json.Unmarshal(manifestRaw, &manifest); err != nil {
+		return nil, fmt.Errorf("objstore: parse manifest %q: %w", manifestFullKey, err)
+	}
+	if err := validateManifest(&manifest); err != nil {
+		return nil, err
+	}
+	wantMetaSHA := strings.ToLower(strings.TrimSpace(manifest.MetaSHA256))
+	wantMarker := localValidityMarker{
+		SnapshotID:     manifest.SnapshotID,
+		MetaSHA256:     wantMetaSHA,
+		ManifestSHA256: manifestSHA,
+	}
+
+	reusable := false
+	if existing, ok := readValidityMarker(cleanLocalDir); ok {
+		if existing.SnapshotID == wantMarker.SnapshotID &&
+			strings.EqualFold(existing.MetaSHA256, wantMarker.MetaSHA256) &&
+			strings.EqualFold(existing.ManifestSHA256, wantMarker.ManifestSHA256) {
+			reusable = true
+		}
+	}
+
+	if !reusable {
+		// Remove any stale validity marker before staging new metadata.
+		_ = os.Remove(filepath.Join(cleanLocalDir, validityMarkerFileName))
+
+		metaFullKey := joinPrefixKey(prefix, manifest.MetaFile)
+		metaRaw, err := backend.Get(ctx, metaFullKey)
+		if err != nil {
+			return nil, fmt.Errorf("objstore: fetch metadata archive %q: %w", metaFullKey, err)
+		}
+		if int64(len(metaRaw)) != manifest.MetaBytes {
+			return nil, fmt.Errorf("objstore: metadata archive size mismatch: got %d want %d", len(metaRaw), manifest.MetaBytes)
+		}
+		gotMetaSHA := sha256HexBytes(metaRaw)
+		if gotMetaSHA != wantMetaSHA {
+			return nil, fmt.Errorf("objstore: metadata archive sha256 mismatch: got %s want %s", gotMetaSHA, wantMetaSHA)
+		}
+
+		parentDir := filepath.Dir(cleanLocalDir)
+		if err := os.MkdirAll(parentDir, 0o755); err != nil {
+			return nil, fmt.Errorf("objstore: ensure parent dir %q: %w", parentDir, err)
+		}
+		stageDir, err := os.MkdirTemp(parentDir, ".objstore-stage-*")
+		if err != nil {
+			return nil, fmt.Errorf("objstore: create staging dir: %w", err)
+		}
+		cleanupStage := true
+		defer func() {
+			if cleanupStage {
+				_ = os.RemoveAll(stageDir)
+			}
+		}()
+
+		if err := unpackMetaTarZst(metaRaw, stageDir); err != nil {
+			return nil, err
+		}
+
+		remotePathSet := make(map[string]struct{}, len(manifest.RemoteSegments)+len(manifest.RemoteColumnAssets))
+		for _, seg := range manifest.RemoteSegments {
+			remotePathSet[seg.Path] = struct{}{}
+		}
+		for _, asset := range manifest.RemoteColumnAssets {
+			remotePathSet[asset.Path] = struct{}{}
+		}
+		if err := db.RebindDurableRootSnapshotLayoutWithRemotePathsV1(ctx, stageDir, "", remotePathSet); err != nil {
+			return nil, fmt.Errorf("objstore: rebind durable-root snapshot layout: %w", err)
+		}
+
+		// Replace cleanLocalDir with staged directory (validity marker is NOT written yet).
+		if err := os.RemoveAll(cleanLocalDir); err != nil {
+			return nil, fmt.Errorf("objstore: remove stale localIndexDir %q: %w", cleanLocalDir, err)
+		}
+		if err := os.Rename(stageDir, cleanLocalDir); err != nil {
+			return nil, fmt.Errorf("objstore: install staged index dir %q: %w", cleanLocalDir, err)
+		}
+		cleanupStage = false
+	}
+
+	ramCache := opts.RAMCache
+	if ramCache == nil {
+		ramCache = NewSharedRangeBlockCache(opts.RAMCacheBytes)
+	}
+	blockSize := opts.BlockSize
+	if blockSize <= 0 {
+		blockSize = manifest.BlockSize
+	}
+	if blockSize <= 0 {
+		blockSize = DefaultBlockSize
+	}
+
+	readers := make([]*CachedRangeReaderAt, 0, len(manifest.RemoteSegments)+len(manifest.RemoteColumnAssets))
+	remoteSegs := make([]treedb.RemoteValueLogSegment, 0, len(manifest.RemoteSegments))
+	remoteColAssets := make([]treedb.RemoteColumnAsset, 0, len(manifest.RemoteColumnAssets))
+
+	closeAll := func() {
+		for _, r := range readers {
+			if r != nil {
+				_ = r.Close()
+			}
+		}
+	}
+
+	for _, seg := range manifest.RemoteSegments {
+		rd, err := NewCachedRangeReaderAt(backend, joinPrefixKey(prefix, seg.ObjectKey), seg.SHA256, seg.Bytes, RangeReaderOptions{
+			BlockSize:      blockSize,
+			PrefetchBlocks: opts.PrefetchBlocks,
+			RAMCache:       ramCache,
+			DiskCache:      opts.DiskCache,
+			ETag:           seg.ETag,
+		})
+		if err != nil {
+			closeAll()
+			return nil, fmt.Errorf("objstore: create reader for segment %q: %w", seg.Path, err)
+		}
+		readers = append(readers, rd)
+		remoteSegs = append(remoteSegs, treedb.RemoteValueLogSegment{
+			Path:   seg.Path,
+			Size:   seg.Bytes,
+			Reader: rd,
+			Closer: rd,
+		})
+	}
+
+	for _, asset := range manifest.RemoteColumnAssets {
+		rd, err := NewCachedRangeReaderAt(backend, joinPrefixKey(prefix, asset.ObjectKey), asset.SHA256, asset.Bytes, RangeReaderOptions{
+			BlockSize:      blockSize,
+			PrefetchBlocks: opts.PrefetchBlocks,
+			RAMCache:       ramCache,
+			DiskCache:      opts.DiskCache,
+			ETag:           asset.ETag,
+		})
+		if err != nil {
+			closeAll()
+			return nil, fmt.Errorf("objstore: create reader for column asset %q: %w", asset.Path, err)
+		}
+		readers = append(readers, rd)
+		remoteColAssets = append(remoteColAssets, treedb.RemoteColumnAsset{
+			Path:   asset.Path,
+			Size:   asset.Bytes,
+			Reader: rd,
+			Closer: rd,
+		})
+	}
+
+	var roOpts treedb.Options
+	if opts.DBOptions != nil {
+		roOpts = *opts.DBOptions
+	}
+	roOpts.Dir = cleanLocalDir
+	roOpts.ReadOnly = true
+	roOpts.ValueLog.RemoteSegments = remoteSegs
+	roOpts.RemoteColumnAssets = remoteColAssets
+
+	return &preparedRemoteOpen{
+		cleanDir:    cleanLocalDir,
+		manifest:    &manifest,
+		marker:      wantMarker,
+		needsMarker: !reusable,
+		ramCache:    ramCache,
+		diskCache:   opts.DiskCache,
+		readers:     readers,
+		roOpts:      roOpts,
+	}, nil
+}
+
+// OpenRemoteSnapshot downloads and verifies the snapshot metadata archive,
+// rebinds durable-root identities with remote paths, wires both
+// Options.ValueLog.RemoteSegments and Options.RemoteColumnAssets into
+// treedb.Open(roOpts), and writes the local validity marker ONLY after
+// treedb.Open succeeds.
+func OpenRemoteSnapshot(ctx context.Context, localIndexDir string, backend Backend, prefix string, opts OpenOptions) (*RemoteHandle, error) {
+	prep, err := prepareRemoteSnapshot(ctx, localIndexDir, backend, prefix, opts)
+	if err != nil {
+		return nil, err
+	}
+
+	openedDB, err := treedb.Open(prep.roOpts)
+	if err != nil {
+		prep.closeReaders()
+		_ = os.Remove(filepath.Join(prep.cleanDir, validityMarkerFileName))
+		return nil, fmt.Errorf("objstore: open remote snapshot: %w", err)
+	}
+
+	if prep.needsMarker {
+		if err := writeValidityMarker(prep.cleanDir, prep.marker); err != nil {
+			_ = openedDB.Close()
+			prep.closeReaders()
+			return nil, fmt.Errorf("objstore: write local validity marker: %w", err)
+		}
+	}
+
+	return &RemoteHandle{
+		DB:        openedDB,
+		Manifest:  prep.manifest,
+		RAMCache:  prep.ramCache,
+		DiskCache: prep.diskCache,
+		Readers:   prep.readers,
+		LocalDir:  prep.cleanDir,
+	}, nil
+}
+
+// OpenRemoteBackend opens a read-only *db.DB backend (for direct
+// TreeDB/collections consumers such as collections.NewCollectionManager) using
+// the exact same manifest verification, durable-root rebind, RemoteSegments +
+// RemoteColumnAssets wiring, and post-Open validity marker logic as
+// OpenRemoteSnapshot.
+func OpenRemoteBackend(ctx context.Context, localIndexDir string, backend Backend, prefix string, opts OpenOptions) (*RemoteBackendHandle, error) {
+	prep, err := prepareRemoteSnapshot(ctx, localIndexDir, backend, prefix, opts)
+	if err != nil {
+		return nil, err
+	}
+
+	openedBackend, closeFn, err := treedb.OpenBackend(prep.roOpts)
+	if err != nil {
+		prep.closeReaders()
+		_ = os.Remove(filepath.Join(prep.cleanDir, validityMarkerFileName))
+		return nil, fmt.Errorf("objstore: open remote backend snapshot: %w", err)
+	}
+
+	if prep.needsMarker {
+		if err := writeValidityMarker(prep.cleanDir, prep.marker); err != nil {
+			_ = closeFn()
+			prep.closeReaders()
+			return nil, fmt.Errorf("objstore: write local validity marker: %w", err)
+		}
+	}
+
+	return &RemoteBackendHandle{
+		Backend:   openedBackend,
+		Manifest:  prep.manifest,
+		RAMCache:  prep.ramCache,
+		DiskCache: prep.diskCache,
+		Readers:   prep.readers,
+		LocalDir:  prep.cleanDir,
+		closeFn:   closeFn,
+	}, nil
+}
