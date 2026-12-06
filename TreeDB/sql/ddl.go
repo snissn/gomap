@@ -22,8 +22,15 @@ const reservedViewsCollection = "_treedb_sql_views"
 var alterTempSeq atomic.Uint64
 
 type tableLockKey struct {
-	mgr   *collections.CollectionManager
+	dbID  any
 	table string
+}
+
+func makeTableLockKey(mgr *collections.CollectionManager, table string) tableLockKey {
+	return tableLockKey{
+		dbID:  mgr.BackendIdentity(),
+		table: table,
+	}
 }
 
 type ctxRWMutex struct {
@@ -157,6 +164,10 @@ type tableLockEntry struct {
 var (
 	sqlTableLockMu sync.Mutex
 	sqlTableLocks  = make(map[tableLockKey]*tableLockEntry)
+
+	tempTableOwnerMu sync.Mutex
+	tempTableOwners  = make(map[tableLockKey]uint64)
+	nextTempOwnerSeq atomic.Uint64
 )
 
 func acquireTableLock(ctx context.Context, mgr *collections.CollectionManager, table string, exclusive bool) (func(), error) {
@@ -168,7 +179,7 @@ func acquireTableLock(ctx context.Context, mgr *collections.CollectionManager, t
 	if mgr == nil || table == "" {
 		return func() {}, nil
 	}
-	key := tableLockKey{mgr: mgr, table: table}
+	key := makeTableLockKey(mgr, table)
 	sqlTableLockMu.Lock()
 	entry := sqlTableLocks[key]
 	if entry == nil {
@@ -503,6 +514,13 @@ func tableExists(mgr *collections.CollectionManager, name string) (bool, error) 
 
 // ExecCreateTable executes a parsed CREATE TABLE statement against mgr.
 func ExecCreateTable(ctx context.Context, mgr *collections.CollectionManager, stmt *CreateTableStmt) error {
+	if stmt != nil && stmt.Temporary {
+		return fmt.Errorf("%w: CREATE TEMP TABLE requires a session-backed database/sql connection rather than ExecCreateTable", ErrUnsupportedSQL)
+	}
+	return execCreateTable(ctx, mgr, stmt, nil)
+}
+
+func execCreateTable(ctx context.Context, mgr *collections.CollectionManager, stmt *CreateTableStmt, tempOwnerOut *uint64) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -1042,6 +1060,16 @@ func ExecCreateTable(ctx context.Context, mgr *collections.CollectionManager, st
 		}
 	}
 
+	key := makeTableLockKey(mgr, stmt.Name)
+	tempTableOwnerMu.Lock()
+	if stmt.Temporary && tempOwnerOut != nil {
+		token := nextTempOwnerSeq.Add(1)
+		tempTableOwners[key] = token
+		*tempOwnerOut = token
+	} else {
+		delete(tempTableOwners, key)
+	}
+	tempTableOwnerMu.Unlock()
 	return nil
 }
 
@@ -1068,9 +1096,52 @@ func ExecDropTable(ctx context.Context, mgr *collections.CollectionManager, stmt
 	if err != nil {
 		return err
 	}
+	if dropped {
+		tempTableOwnerMu.Lock()
+		delete(tempTableOwners, makeTableLockKey(mgr, stmt.Name))
+		tempTableOwnerMu.Unlock()
+	}
 	if !dropped && !stmt.IfExists {
 		return fmt.Errorf("%w: table %q does not exist", collections.ErrCollectionNotFound, stmt.Name)
 	}
+	return nil
+}
+
+// execDropOwnedTempTable drops a temporary table only if the table lock confirms
+// it is still owned by the exact creation token recorded when this connection
+// created it. If another connection dropped and recreated the table (as either a
+// permanent table or another connection's temporary table), it is left untouched.
+func execDropOwnedTempTable(ctx context.Context, mgr *collections.CollectionManager, name string, ownerToken uint64) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if mgr == nil || name == "" || ownerToken == 0 {
+		return nil
+	}
+	unlock, err := acquireTableWriteLock(ctx, mgr, name)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+
+	key := makeTableLockKey(mgr, name)
+	tempTableOwnerMu.Lock()
+	curToken, ok := tempTableOwners[key]
+	if !ok || curToken != ownerToken {
+		tempTableOwnerMu.Unlock()
+		return nil
+	}
+	tempTableOwnerMu.Unlock()
+
+	_, err = mgr.DropCollection(name)
+	if err != nil {
+		return err
+	}
+	tempTableOwnerMu.Lock()
+	if tempTableOwners[key] == ownerToken {
+		delete(tempTableOwners, key)
+	}
+	tempTableOwnerMu.Unlock()
 	return nil
 }
 

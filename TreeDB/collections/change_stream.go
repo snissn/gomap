@@ -447,6 +447,19 @@ func (m *CollectionManager) backendDBForChangeStream() *backenddb.DB {
 	return m.db
 }
 
+// BackendIdentity returns a comparable key identifying the underlying backend
+// database shared by sibling CollectionManager instances opened on the same DB.
+// When no backend DB is attached, it falls back to the manager pointer itself.
+func (m *CollectionManager) BackendIdentity() any {
+	if m == nil {
+		return nil
+	}
+	if db := m.backendDBForChangeStream(); db != nil {
+		return db
+	}
+	return m
+}
+
 func (m *CollectionManager) changeStreamOwnerID() uint64 {
 	if id := m.changeStreamOwner.Load(); id != 0 {
 		return id
