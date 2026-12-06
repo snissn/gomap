@@ -343,7 +343,7 @@ func RestorePITRBackup(archiveDir, targetDir string, opts PITRRestoreOptions) (P
 			return PITRRestoreResult{}, fmt.Errorf("treedb: pitr decode staged format.json: %w", jErr)
 		}
 		if cfg.DurabilityProfile != "" {
-			openOpts.ResolvedProfile = cfg.DurabilityProfile
+			applyResolvedDurabilityProfile(&openOpts, cfg.DurabilityProfile)
 		}
 	} else if !errors.Is(fmtErr, os.ErrNotExist) {
 		return PITRRestoreResult{}, fmt.Errorf("treedb: pitr read staged format.json: %w", fmtErr)
@@ -753,7 +753,7 @@ func scanAndValidatePITRWALEntries(archiveDir string, entries []PITRFileEntry, f
 			SegmentID: uint32(seg.seq),
 		})
 		if err != nil {
-			return nil, fmt.Errorf("%w: open wal segment %q: %v", ErrPITRCorruptWAL, filepath.Base(seg.path), err)
+			return nil, fmt.Errorf("%w: open wal segment %q: %w", ErrPITRCorruptWAL, filepath.Base(seg.path), err)
 		}
 		var prevLSN uint64
 		havePrev := false
@@ -761,7 +761,7 @@ func scanAndValidatePITRWALEntries(archiveDir string, entries []PITRFileEntry, f
 			start, offErr := reader.Offset()
 			if offErr != nil {
 				_ = reader.Close()
-				return nil, fmt.Errorf("%w: offset %q: %v", ErrPITRCorruptWAL, filepath.Base(seg.path), offErr)
+				return nil, fmt.Errorf("%w: offset %q: %w", ErrPITRCorruptWAL, filepath.Base(seg.path), offErr)
 			}
 			env, readErr := reader.ReadCommandFrameV2()
 			if errors.Is(readErr, io.EOF) {
@@ -769,7 +769,7 @@ func scanAndValidatePITRWALEntries(archiveDir string, entries []PITRFileEntry, f
 			}
 			if readErr != nil {
 				_ = reader.Close()
-				return nil, fmt.Errorf("%w: read frame in %q at offset %d: %v", ErrPITRCorruptWAL, filepath.Base(seg.path), start, readErr)
+				return nil, fmt.Errorf("%w: read frame in %q at offset %d: %w", ErrPITRCorruptWAL, filepath.Base(seg.path), start, readErr)
 			}
 			if havePrev && env.LSN <= prevLSN {
 				_ = reader.Close()
