@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -629,5 +630,193 @@ func TestServiceTypedInputServingLifecycle(t *testing.T) {
 	old, err := svc.SearchKeyword(ctx, create.Name, KeywordSearchRequest{Query: "alpha", TopK: 4})
 	if err != nil || len(old.Documents) != 0 {
 		t.Fatalf("stale text posting=%+v %v", old, err)
+	}
+}
+
+func TestServiceTypedDenseQuantizedRerankPerGranuleAlphaSQ4AndLegacy(t *testing.T) {
+	requireTypedServiceServingTest(t)
+	tests := []struct {
+		name           string
+		qinfo          QuantizedIndexInfo
+		representation collections.VectorIndexRepresentation
+		wantCodec      string
+		wantCalMode    collections.ScalarU8CalibrationMode
+		wantConfigHash bool
+	}{
+		{
+			name:           "scalar_u8_default_per_granule_alpha",
+			qinfo:          QuantizedIndexInfo{Name: "embedding.scalar_u8.default", Codec: collections.QuantizedVectorCodecScalarU8},
+			wantCodec:      collections.QuantizedVectorCodecScalarU8,
+			wantCalMode:    collections.ScalarU8CalibrationModePerGranuleAlpha,
+			wantConfigHash: true,
+		},
+		{
+			name:           "scalar_u8_default_per_granule_alpha_normalized_v1",
+			qinfo:          QuantizedIndexInfo{Name: "embedding.scalar_u8.norm", Codec: collections.QuantizedVectorCodecScalarU8},
+			representation: collections.VectorIndexRepresentationCosineNormalizedF32V1,
+			wantCodec:      collections.QuantizedVectorCodecScalarU8,
+			wantCalMode:    collections.ScalarU8CalibrationModePerGranuleAlpha,
+			wantConfigHash: true,
+		},
+		{
+			name: "scalar_u8_explicit_legacy",
+			qinfo: QuantizedIndexInfo{
+				Name:                "embedding.scalar_u8.legacy",
+				Codec:               collections.QuantizedVectorCodecScalarU8,
+				ScalarU8Calibration: &collections.ScalarU8CalibrationConfig{Mode: collections.ScalarU8CalibrationModeLegacy},
+			},
+			wantCodec:      collections.QuantizedVectorCodecScalarU8,
+			wantCalMode:    collections.ScalarU8CalibrationModeLegacy,
+			wantConfigHash: false,
+		},
+		{
+			name:           "sq4_v1",
+			qinfo:          QuantizedIndexInfo{Name: "embedding.sq4.v1", Codec: collections.QuantizedVectorCodecSQ4},
+			wantCodec:      collections.QuantizedVectorCodecSQ4,
+			wantConfigHash: false,
+		},
+		{
+			name:           "sq4_v1_normalized_v1",
+			qinfo:          QuantizedIndexInfo{Name: "embedding.sq4.norm", Codec: collections.QuantizedVectorCodecSQ4},
+			representation: collections.VectorIndexRepresentationCosineNormalizedF32V1,
+			wantCodec:      collections.QuantizedVectorCodecSQ4,
+			wantConfigHash: false,
+		},
+	}
+
+	const dims = 8
+	const numDocs = 20
+	docs := make([]Document, numDocs)
+	for i := 0; i < numDocs; i++ {
+		angle := float64(i) * (math.Pi / float64(numDocs))
+		vec := make([]float32, dims)
+		vec[0] = float32(math.Cos(angle))
+		vec[1] = float32(math.Sin(angle))
+		docs[i] = Document{
+			ID:        fmt.Sprintf("doc-%02d", i),
+			Content:   fmt.Sprintf("content-%02d", i),
+			Embedding: vec,
+		}
+	}
+	query := []float32{1, 0, 0, 0, 0, 0, 0, 0}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			openSvc := func() (*Service, *backenddb.DB) {
+				db, err := backenddb.Open(testBackendOptions(dir))
+				if err != nil {
+					t.Fatal(err)
+				}
+				return New(collections.NewCollectionManager(db)), db
+			}
+			svc, db := openSvc()
+			ctx := context.Background()
+			idxName := "typed-" + tc.name
+			info, err := svc.CreateIndex(ctx, CreateIndexRequest{
+				Name:       idxName,
+				Dimension:  dims,
+				TypedInput: true,
+				VectorIndexOptions: &BenchmarkVectorIndexOptions{
+					Strategy:         collections.VectorIndexStrategyColumnGraph,
+					Representation:   tc.representation,
+					QuantizedIndexes: []QuantizedIndexInfo{tc.qinfo},
+				},
+			})
+			if err != nil {
+				_ = svc.Close()
+				_ = db.Close()
+				t.Fatal(err)
+			}
+			if !info.Capabilities.TypedDenseQuantizedRerank {
+				_ = svc.Close()
+				_ = db.Close()
+				t.Fatalf("expected TypedDenseQuantizedRerank=true, got %+v", info.Capabilities)
+			}
+			if len(info.QuantizedIndexes) != 1 || info.QuantizedIndexes[0].Codec != tc.wantCodec {
+				_ = svc.Close()
+				_ = db.Close()
+				t.Fatalf("quantized indexes=%+v want codec=%q", info.QuantizedIndexes, tc.wantCodec)
+			}
+			if tc.wantCalMode != "" {
+				cal := info.QuantizedIndexes[0].ScalarU8Calibration
+				if cal == nil || cal.Mode != tc.wantCalMode {
+					_ = svc.Close()
+					_ = db.Close()
+					t.Fatalf("scalar_u8_calibration=%+v want mode=%q", cal, tc.wantCalMode)
+				}
+			}
+			if _, err := svc.UpsertDocuments(ctx, idxName, UpsertDocumentsRequest{Documents: docs, DeferVectorIndexRebuild: true}); err != nil {
+				_ = svc.Close()
+				_ = db.Close()
+				t.Fatal(err)
+			}
+			options := typedServiceTestOptions()
+			if _, err := svc.OptimizeIndex(ctx, idxName, OptimizeIndexRequest{ColumnGraphServing: &options}); err != nil {
+				_ = svc.Close()
+				_ = db.Close()
+				t.Fatal(err)
+			}
+
+			verify := func(target *Service, phase string) {
+				out, err := target.SearchDenseVector(ctx, idxName, DenseVectorSearchRequest{
+					QueryEmbedding:            query,
+					TopK:                      3,
+					EfSearch:                  16,
+					Route:                     RouteAnn,
+					QueryMode:                 collections.VectorIndexQueryModeQuantizedRerank,
+					QuantizedIndexName:        tc.qinfo.Name,
+					QuantizedRerankCandidates: 12,
+				})
+				if err != nil {
+					t.Fatalf("%s: SearchDenseVector failed: %v", phase, err)
+				}
+				if len(out.Documents) != 3 || out.Documents[0].ID != "doc-00" || out.Documents[1].ID != "doc-01" || out.Documents[2].ID != "doc-02" {
+					t.Fatalf("%s: documents=%+v want [doc-00 doc-01 doc-02]", phase, out.Documents)
+				}
+				if tc.representation == collections.VectorIndexRepresentationCosineNormalizedF32V1 {
+					if out.RouteIdentity == nil || out.RouteIdentity.QuantizedIndexName != tc.qinfo.Name || out.RouteIdentity.QuantizedCodec != tc.wantCodec || out.RouteIdentity.QuantizedVersion != 1 || out.RouteIdentity.QuantizedScoreCalls == 0 {
+						t.Fatalf("%s: route_identity=%+v", phase, out.RouteIdentity)
+					}
+					return
+				}
+				if out.ScorePlane == nil || !out.ScorePlane.Completed || out.ScorePlane.QuantizedIndexName != tc.qinfo.Name || out.ScorePlane.QuantizedCodec != tc.wantCodec || out.ScorePlane.QuantizedVersion != 1 {
+					t.Fatalf("%s: score_plane=%+v", phase, out.ScorePlane)
+				}
+				if tc.wantConfigHash && out.ScorePlane.QuantizedConfigHash == 0 {
+					t.Fatalf("%s: expected non-zero QuantizedConfigHash for per_granule_alpha", phase)
+				}
+				if !tc.wantConfigHash && out.ScorePlane.QuantizedConfigHash != 0 {
+					t.Fatalf("%s: expected zero QuantizedConfigHash, got %d", phase, out.ScorePlane.QuantizedConfigHash)
+				}
+			}
+
+			verify(svc, "initial")
+			if err := svc.Close(); err != nil {
+				_ = db.Close()
+				t.Fatal(err)
+			}
+			if err := db.Close(); err != nil {
+				t.Fatal(err)
+			}
+
+			reopenedSvc, reopenedDB := openSvc()
+			defer reopenedDB.Close()
+			defer reopenedSvc.Close()
+			if _, err := reopenedSvc.CreateIndex(ctx, CreateIndexRequest{
+				Name:               idxName,
+				Dimension:          dims,
+				TypedInput:         true,
+				ColumnGraphServing: &options,
+				VectorIndexOptions: &BenchmarkVectorIndexOptions{
+					Strategy:         collections.VectorIndexStrategyColumnGraph,
+					Representation:   tc.representation,
+					QuantizedIndexes: []QuantizedIndexInfo{tc.qinfo},
+				},
+			}); err != nil {
+				t.Fatalf("reopen CreateIndex failed: %v", err)
+			}
+			verify(reopenedSvc, "reopened")
+		})
 	}
 }

@@ -81,6 +81,18 @@ func normalizeTypedGraphQuantizedRerankPlan(opts VectorIndexSearchOptions, defau
 	return plan, nil
 }
 
+func typedGraphQuantizedRerankSupportedDefinition(q QuantizedVectorIndexDefinition) bool {
+	if q.Version != 1 {
+		return false
+	}
+	switch q.Codec {
+	case QuantizedVectorCodecScalarU8, QuantizedVectorCodecSQ4:
+		return true
+	default:
+		return false
+	}
+}
+
 func typedGraphQuantizedRerankLegacyScalarU8Definition(reader *columnVectorGraphPhysicalRowReader, name string) (QuantizedVectorIndexDefinition, error) {
 	if reader == nil {
 		return QuantizedVectorIndexDefinition{}, ErrVectorIndexSnapshotMismatch
@@ -89,14 +101,14 @@ func typedGraphQuantizedRerankLegacyScalarU8Definition(reader *columnVectorGraph
 	if !ok {
 		return QuantizedVectorIndexDefinition{}, fmt.Errorf("%w: column_graph %q quantized index %q is not declared", ErrVectorIndexSearchUnavailable, reader.def.Name, name)
 	}
-	if q.Codec != QuantizedVectorCodecScalarU8 || q.Version != 1 || !scalarU8CalibrationIsLegacy(q) {
-		return QuantizedVectorIndexDefinition{}, fmt.Errorf("%w: typed graph quantized rerank requires named legacy scalar_u8 v1 index %q", ErrHybridSearchUnsupported, name)
+	if !typedGraphQuantizedRerankSupportedDefinition(q) {
+		return QuantizedVectorIndexDefinition{}, fmt.Errorf("%w: typed graph quantized rerank requires named scalar_u8 v1 or sq4 v1 index %q", ErrHybridSearchUnsupported, name)
 	}
 	if reader.def.Metric != VectorMetricCosine {
-		// Q1's scalar scorer is cosine-only, and Q2's authoritative stable
-		// rerank is intentionally the same cosine score plane. Check this here
-		// as well so a valid empty base cannot bypass Q1's nonempty validation.
-		return QuantizedVectorIndexDefinition{}, fmt.Errorf("%w: typed graph quantized rerank requires cosine metric for scalar_u8 index %q", ErrVectorIndexSearchUnavailable, name)
+		// Q1's quantized scorer is cosine-only on the typed graph route, and Q2's
+		// authoritative stable rerank is intentionally the same cosine score plane.
+		// Check this here as well so a valid empty base cannot bypass Q1's nonempty validation.
+		return QuantizedVectorIndexDefinition{}, fmt.Errorf("%w: typed graph quantized rerank requires cosine metric for quantized index %q", ErrVectorIndexSearchUnavailable, name)
 	}
 	return q, nil
 }

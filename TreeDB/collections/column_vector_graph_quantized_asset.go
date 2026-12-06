@@ -2337,8 +2337,8 @@ func loadColumnVectorGraphQuantizedAssetResourceStatusWithSourceAccess(ctx conte
 		status.Health = columnVectorGraphQuantizedAssetHealthFromError(err)
 		return status, err
 	}
-	if access != nil && (q.Codec != QuantizedVectorCodecScalarU8 || q.Version != 1 || !scalarU8CalibrationIsLegacy(q) || assets.HasAlpha) {
-		status.Err = fmt.Errorf("%w: quantized asset %q is not an eligible holder-owned legacy scalar_u8 code plane", errColumnVectorGraphQuantizedAssetInvalid, q.Name)
+	if access != nil && !typedGraphQuantizedRerankSupportedDefinition(q) {
+		status.Err = fmt.Errorf("%w: quantized asset %q is not an eligible holder-owned quantized code plane", errColumnVectorGraphQuantizedAssetInvalid, q.Name)
 		status.Health = columnVectorGraphQuantizedAssetHealthInvalid
 		return status, status.Err
 	}
@@ -2372,11 +2372,28 @@ func loadColumnVectorGraphQuantizedAssetResourceStatusWithSourceAccess(ctx conte
 	}
 	var alphaImage typedcolumn.ColumnPartImage
 	if assets.HasAlpha {
-		alphaRaw, err := readColumnPhysicalAssetFromManager(rootDir, assets.Alpha.Ref)
-		if err != nil {
-			status.Err = fmt.Errorf("%w: quantized asset %q alpha read: %v", errColumnVectorGraphQuantizedAssetInvalid, q.Name, err)
-			status.Health = columnVectorGraphQuantizedAssetHealthInvalid
-			return status, status.Err
+		var alphaRaw []byte
+		if access != nil {
+			rawAlpha, alphaResource, _, alphaErr := readColumnVectorGraphQuantizedAssetResourceBytesWithSourceAccess(ctx, rootDir, assets.Alpha.Ref, access)
+			if alphaErr != nil {
+				status.Err = fmt.Errorf("%w: quantized asset %q alpha read: %v", errColumnVectorGraphQuantizedAssetInvalid, q.Name, alphaErr)
+				status.Health = columnVectorGraphQuantizedAssetHealthInvalid
+				return status, status.Err
+			}
+			alphaRaw = append([]byte(nil), rawAlpha...)
+			if closeErr := alphaResource.close(); closeErr != nil {
+				status.Err = fmt.Errorf("%w: quantized asset %q alpha close: %v", errColumnVectorGraphQuantizedAssetInvalid, q.Name, closeErr)
+				status.Health = columnVectorGraphQuantizedAssetHealthInvalid
+				return status, status.Err
+			}
+		} else {
+			var alphaErr error
+			alphaRaw, alphaErr = readColumnPhysicalAssetFromManager(rootDir, assets.Alpha.Ref)
+			if alphaErr != nil {
+				status.Err = fmt.Errorf("%w: quantized asset %q alpha read: %v", errColumnVectorGraphQuantizedAssetInvalid, q.Name, alphaErr)
+				status.Health = columnVectorGraphQuantizedAssetHealthInvalid
+				return status, status.Err
+			}
 		}
 		alphaImage, err = typedcolumn.ParseColumnPartImage(alphaRaw)
 		if err != nil {
