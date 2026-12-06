@@ -85,6 +85,11 @@ const (
 	// EncodingPCO is the v1 TreeDB-internal PCO (pcodec-inspired) numeric codec
 	// supporting int32, uint32, int64, uint64, float32, and float64.
 	EncodingPCO
+	// Opt-in lossless byte-split (byte-plane transpose) vector encodings for
+	// cold float32_vector, float16_vector, and bfloat16_vector granules (#6531).
+	EncodingByteSplitFloat32Vector
+	EncodingByteSplitFloat16Vector
+	EncodingByteSplitBFloat16Vector
 )
 
 func (e Encoding) String() string {
@@ -169,6 +174,12 @@ func (e Encoding) String() string {
 		return "delta_bitpack"
 	case EncodingPCO:
 		return "pco"
+	case EncodingByteSplitFloat32Vector:
+		return "byte_split_float32_vector"
+	case EncodingByteSplitFloat16Vector:
+		return "byte_split_float16_vector"
+	case EncodingByteSplitBFloat16Vector:
+		return "byte_split_bfloat16_vector"
 	default:
 		return fmt.Sprintf("encoding_%d", e)
 	}
@@ -1375,6 +1386,10 @@ func maxGranuleRawPayloadBytes(encoding Encoding, rows int) int {
 		return rows * 4
 	case EncodingRawUint64:
 		return rows * 8
+	case EncodingByteSplitFloat32Vector,
+		EncodingByteSplitFloat16Vector,
+		EncodingByteSplitBFloat16Vector:
+		return maxByteSplitVectorGranuleRawBytes
 	case EncodingRawFloat32Vector,
 		EncodingRawUint8Vector,
 		EncodingRawInt8Vector,

@@ -113,9 +113,9 @@ func DenseFixedWidthEncodingElementWidth(encoding Encoding) (int, bool) {
 	switch encoding {
 	case EncodingRawUint8Vector, EncodingRawInt8Vector:
 		return 1, true
-	case EncodingRawUint16Vector, EncodingRawInt16Vector, EncodingRawFloat16Vector, EncodingRawBFloat16Vector:
+	case EncodingRawUint16Vector, EncodingRawInt16Vector, EncodingRawFloat16Vector, EncodingRawBFloat16Vector, EncodingByteSplitFloat16Vector, EncodingByteSplitBFloat16Vector:
 		return 2, true
-	case EncodingRawUint32Vector, EncodingRawInt32Vector, EncodingRawFloat32Vector:
+	case EncodingRawUint32Vector, EncodingRawInt32Vector, EncodingRawFloat32Vector, EncodingByteSplitFloat32Vector:
 		return 4, true
 	case EncodingRawUint64Vector, EncodingRawInt64Vector, EncodingRawFloat64Vector:
 		return 8, true
@@ -173,13 +173,18 @@ func (b *ColumnPartBuilder) gatherDenseFixedWidth(source RawDenseFixedWidth, def
 
 func (b *GranuleBuilder) BuildDenseFixedWidth(values []byte, rows int, elementsPerRow int, elementBytes int) (EncodedGranule, error) {
 	wantWidth, ok := DenseFixedWidthEncodingElementWidth(b.cfg.Encoding)
-	if !ok || b.cfg.Encoding == EncodingRawFloat32Vector {
+	if !ok || b.cfg.Encoding == EncodingRawFloat32Vector || b.cfg.Encoding == EncodingByteSplitFloat32Vector {
 		return EncodedGranule{}, fmt.Errorf("typedcolumn: dense fixed-width encoding=%s is unsupported", b.cfg.Encoding)
 	}
 	if elementBytes != wantWidth {
 		return EncodedGranule{}, fmt.Errorf("typedcolumn: dense fixed-width encoding=%s element_bytes=%d want %d", b.cfg.Encoding, elementBytes, wantWidth)
 	}
-	if b.cfg.Compression != CompressionNone {
+	isByteSplit := IsByteSplitVectorEncoding(b.cfg.Encoding)
+	if isByteSplit {
+		if err := validateByteSplitVectorCompression(b.cfg.Compression); err != nil {
+			return EncodedGranule{}, fmt.Errorf("typedcolumn: dense fixed-width %w", err)
+		}
+	} else if b.cfg.Compression != CompressionNone {
 		return EncodedGranule{}, fmt.Errorf("typedcolumn: dense fixed-width sections require compression=none, got %s", b.cfg.Compression)
 	}
 	if rows <= 0 {
@@ -188,9 +193,16 @@ func (b *GranuleBuilder) BuildDenseFixedWidth(values []byte, rows int, elementsP
 	if err := validateDensePayloadBytes(len(values), rows, elementsPerRow, elementBytes, b.cfg.Encoding.String()); err != nil {
 		return EncodedGranule{}, err
 	}
-	b.raw = ensureByteLen(b.raw[:0], len(values))
-	copy(b.raw, values)
-	selection, err := admitCompressionInto(b.compressed[:0], b.raw, b.cfg.Encoding, b.cfg.Compression)
+	if isByteSplit {
+		if len(values) > maxByteSplitVectorGranuleRawBytes {
+			return EncodedGranule{}, fmt.Errorf("typedcolumn: %s raw bytes=%d exceed max=%d", b.cfg.Encoding, len(values), maxByteSplitVectorGranuleRawBytes)
+		}
+		b.raw = byteSplit2(b.raw[:0], values)
+	} else {
+		b.raw = ensureByteLen(b.raw[:0], len(values))
+		copy(b.raw, values)
+	}
+	selection, err := admitCompressionIntoWithCodec(b.compressed[:0], b.raw, b.cfg.Encoding, b.cfg.Compression, b.cfg.BuildCodec)
 	if err != nil {
 		return EncodedGranule{}, err
 	}
@@ -216,11 +228,18 @@ func DenseFixedWidthViewFromBytes(raw []byte, rows int, elementsPerRow int, elem
 
 func (r *GranuleReader) DecodeDenseFixedWidthInto(dst []byte, g EncodedGranule, elementsPerRow int, elementBytes int) ([]byte, error) {
 	wantWidth, ok := DenseFixedWidthEncodingElementWidth(g.Encoding)
-	if !ok || g.Encoding == EncodingRawFloat32Vector {
+	if !ok || g.Encoding == EncodingRawFloat32Vector || g.Encoding == EncodingByteSplitFloat32Vector {
 		return nil, fmt.Errorf("typedcolumn: dense fixed-width encoding=%s is unsupported", g.Encoding)
 	}
 	if elementBytes != wantWidth {
 		return nil, fmt.Errorf("typedcolumn: dense fixed-width encoding=%s element_bytes=%d want %d", g.Encoding, elementBytes, wantWidth)
+	}
+	if IsByteSplitVectorEncoding(g.Encoding) {
+		raw, err := r.decompressByteSplitDensePayload(g, elementsPerRow, elementBytes, g.Encoding.String())
+		if err != nil {
+			return nil, err
+		}
+		return DecodeByteSplitDenseFixedWidth2Payload(dst, raw, g.Rows, elementsPerRow)
 	}
 	raw, err := r.decompressDensePayload(g, elementsPerRow, elementBytes, "dense fixed-width")
 	if err != nil {

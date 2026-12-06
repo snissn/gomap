@@ -3182,7 +3182,22 @@ raw-`int64` float bit-pattern carrier remains a compatibility/fallback layout
 when native fixed-width encoding is not selected and must not be treated as a
 native scalar float direct-view payload. Issue `#1756` adds fixed-dimension
 `float32_vector` fields as uncompressed row-major little-endian dense `float32`
-sections whose element count per row is `vector_dims`. Issue `#1783` adds
+sections whose element count per row is `vector_dims`. Issue `#6531` adds
+opt-in cold lossless byte-split vector encodings `byte_split_float32_vector`
+(`EncodingByteSplitFloat32Vector`, width `W = 4`), `byte_split_float16_vector`
+(`EncodingByteSplitFloat16Vector`, width `W = 2`), and
+`byte_split_bfloat16_vector` (`EncodingByteSplitBFloat16Vector`, width `W = 2`)
+for `float32_vector`, `float16_vector`, and `bfloat16_vector` granules while
+keeping default `raw_*_vector` encodings uncompressed (`CompressionNone`) for
+hot `mmap_direct` serving. Before optional block compression (`CompressionNone`,
+`CompressionLZ4`, or `CompressionZSTD`, with `not_smaller` fallback to
+`CompressionNone`), a byte-split granule transposes `N = rows * elements_per_row`
+little-endian elements into `W` contiguous byte planes of length `N` bytes each:
+`[e0_b0..e(N-1)_b0 | e0_b1..e(N-1)_b1 | ... | e0_b(W-1)..e(N-1)_b(W-1)]` (exact
+uncompressed length `N * W` bytes, capped at `256 MiB` per granule), preserving
+every bit pattern (`-0.0`, subnormals, `±Inf`, and NaN payloads) losslessly and
+failing closed on length mismatch, corruption, truncation, or unsupported
+compression. Issue `#1783` adds
 fixed-degree `adjacency_list` fields as uncompressed row-major little-endian
 dense `uint32` sections whose element count per row is `adjacency_degree`;
 that dense layout remains fallback/compatibility. Issue #1914 selected the #1901

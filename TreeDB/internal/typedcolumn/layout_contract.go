@@ -618,6 +618,8 @@ func physicalColumnLayoutForContract(logicalType string, def ColumnDefinition) c
 		statsPruning := (logicalType == "int64" && def.Type == ColumnTypeInt64) ||
 			(logicalType == string(def.Type) && def.FixedWidthElements == 0 && (def.Type == ColumnTypeInt32 || def.Type == ColumnTypeUint32))
 		return columnPartContractLayout{endian: ColumnPartLayoutEndianCodecDefined, streaming: streaming, stats: statsPruning, pruning: statsPruning}
+	case EncodingByteSplitFloat32Vector, EncodingByteSplitFloat16Vector, EncodingByteSplitBFloat16Vector:
+		return columnPartContractLayout{endian: ColumnPartLayoutEndianCodecDefined}
 	case EncodingBoolBitpackRLE:
 		streaming := logicalType == "bool"
 		return columnPartContractLayout{endian: ColumnPartLayoutEndianCodecDefined, streaming: streaming, stats: streaming && def.Compression == CompressionNone}
