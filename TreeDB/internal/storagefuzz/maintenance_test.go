@@ -909,11 +909,13 @@ func runBackgroundStorageCompactionAdmission(t *testing.T, profile treedb.Profil
 	// Explicitly size index chunks to 4 MiB so the small fixture seeds
 	// deterministic index chunk_slack debt for background compaction admission.
 	opts.ChunkSize = 4 << 20
+	opts.FlushThreshold = 16 << 10
 	opts.WALMaxSegmentBytes = 64 << 10
 	opts.KeepRecent = 1
 	opts.IndexOuterLeavesInValueLog = true
 	opts.IndexInternalBaseDelta = false
-	opts.ValueLog.PointerThreshold = 64
+	opts.ValueLog.PointerThreshold = 1
+	opts.ValueLog.ForcePointers = true
 	opts.ValueLog.AllowOuterLeafZSTD = true
 	opts.BackgroundIndexVacuumInterval = -1
 	opts.BackgroundStorageCompactionInterval = time.Hour
@@ -952,7 +954,10 @@ func runBackgroundStorageCompactionAdmission(t *testing.T, profile treedb.Profil
 			t.Fatalf("round %d Checkpoint: %v", round, err)
 		}
 	}
-	for i := 0; i < 56; i++ {
+	// Delete all churn keys so the pre-reopen value-log segment(s) become 100%
+	// unreferenced (producing actionable ValueLogGC debt on every OS, including
+	// Windows where online index vacuum is unsupported).
+	for i := 0; i < 64; i++ {
 		k := []byte(fmt.Sprintf("bgc/%04d", i))
 		if err := db.Delete(k); err != nil {
 			t.Fatalf("Delete(%d): %v", i, err)
@@ -968,8 +973,8 @@ func runBackgroundStorageCompactionAdmission(t *testing.T, profile treedb.Profil
 		t.Fatalf("second Checkpoint after deletes: %v", err)
 	}
 	// Close and reopen once so value-log segments written during the churn
-	// rounds are sealed (inactive) and eligible for value-log GC/rewrite on
-	// every platform, including Windows where online index vacuum is unsupported.
+	// rounds are sealed (inactive) and eligible for value-log GC on every
+	// platform, including Windows.
 	if err := db.Close(); err != nil {
 		t.Fatalf("pre-compaction Close: %v", err)
 	}
@@ -979,16 +984,36 @@ func runBackgroundStorageCompactionAdmission(t *testing.T, profile treedb.Profil
 		t.Fatalf("pre-compaction reopen(%s): %v", profile, err)
 	}
 	closed = false
-	if err := db.Set([]byte("bgc/post-reopen"), []byte("seal-prev-segment")); err != nil {
-		t.Fatalf("post-reopen Set: %v", err)
+	for i := 0; i < 8; i++ {
+		k := []byte(fmt.Sprintf("bgc/post-reopen/%02d", i))
+		v := bytes.Repeat([]byte(fmt.Sprintf("seal-prev-segment-%02d-", i)), 16)
+		if err := db.Set(k, v); err != nil {
+			t.Fatalf("post-reopen Set(%d): %v", i, err)
+		}
+		model.Set(k, v)
 	}
-	model.Set([]byte("bgc/post-reopen"), []byte("seal-prev-segment"))
 	if err := db.Checkpoint(); err != nil {
-		t.Fatalf("post-reopen Checkpoint: %v", err)
+		t.Fatalf("post-reopen Checkpoint #1: %v", err)
+	}
+	if err := db.Checkpoint(); err != nil {
+		t.Fatalf("post-reopen Checkpoint #2: %v", err)
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
+
+	// Explicitly assert non-vacuum actionable debt before running background
+	// compaction so Linux/macOS never mask a missing Windows debt seed (on
+	// Windows, IndexVacuumRequired alone is not actionable).
+	plan, err := db.CompactStoragePlan(ctx, treedb.CompactStorageOptions{Mode: treedb.CompactStorageDefault})
+	if err != nil {
+		t.Fatalf("CompactStoragePlan: %v", err)
+	}
+	debt := plan.RemainingDebt
+	t.Logf("bg_storage_compaction_admission pre-run plan.RemainingDebt=%+v", debt)
+	if debt.ValueLogGCSegments == 0 && debt.ValueLogRewriteSegments == 0 && debt.LeafGCGenerations == 0 && debt.LeafPackGenerations == 0 {
+		t.Fatalf("expected non-vacuum actionable storage debt before RunBackgroundStorageCompactionOnce, got %+v", debt)
+	}
 
 	// Run synchronous debt-gated compaction pass and verify it actually performed work.
 	didWork1, err := db.RunBackgroundStorageCompactionOnce(ctx)
@@ -1000,13 +1025,18 @@ func runBackgroundStorageCompactionAdmission(t *testing.T, profile treedb.Profil
 	if err != nil {
 		t.Fatalf("RunBackgroundStorageCompactionOnce (settle pass): %v", err)
 	}
-	if !didWork1 && !didWork2 {
-		t.Fatalf("expected RunBackgroundStorageCompactionOnce to do compaction work on seeded debt, got didWork1=%v didWork2=%v compactions=%q",
-			didWork1, didWork2, db.Stats()["treedb.bg_storage_compact.compactions"])
-	}
-	compactions, _ := strconv.Atoi(db.Stats()["treedb.bg_storage_compact.compactions"])
-	if compactions < 1 {
-		t.Fatalf("expected treedb.bg_storage_compact.compactions >= 1, got %q", db.Stats()["treedb.bg_storage_compact.compactions"])
+	// On Windows, online index vacuum is unsupported and open/mmapped leaf
+	// generation files cannot be unlinked in-place, so CompactStorage may settle
+	// without reporting deleted files (matching TreeDB/bg_storage_maintain_test.go).
+	if runtime.GOOS != "windows" {
+		if !didWork1 && !didWork2 {
+			t.Fatalf("expected RunBackgroundStorageCompactionOnce to do compaction work on seeded debt, got didWork1=%v didWork2=%v compactions=%q",
+				didWork1, didWork2, db.Stats()["treedb.bg_storage_compact.compactions"])
+		}
+		compactions, _ := strconv.Atoi(db.Stats()["treedb.bg_storage_compact.compactions"])
+		if compactions < 1 {
+			t.Fatalf("expected treedb.bg_storage_compact.compactions >= 1, got %q", db.Stats()["treedb.bg_storage_compact.compactions"])
+		}
 	}
 
 	if err := model.EqualMap(dumpDBMap(t, db)); err != nil {
