@@ -3,9 +3,11 @@ package sql_test
 import (
 	"context"
 	stdsql "database/sql"
+	"errors"
 	"path/filepath"
 	"testing"
 
+	"github.com/snissn/gomap/TreeDB/query"
 	tdbsql "github.com/snissn/gomap/TreeDB/sql"
 )
 
@@ -449,5 +451,101 @@ func TestCommaSeparatedFromCrossJoins(t *testing.T) {
 	}
 	if len(tags) != 2 || tags[0] != "go" || tags[1] != "sql" {
 		t.Fatalf("UNNEST tags = %v, want [go sql]", tags)
+	}
+}
+
+func TestCrossJoinMemoryBudgetBounded(t *testing.T) {
+	mgr, cleanup := openTestManager(t)
+	t.Cleanup(cleanup)
+	db := tdbsql.OpenDB(mgr, tdbsql.WithMaxMemoryBytes(4096))
+	t.Cleanup(func() { _ = db.Close() })
+
+	if _, err := db.Exec(`CREATE TABLE cj_l (id INT PRIMARY KEY)`); err != nil {
+		t.Fatalf("CREATE cj_l: %v", err)
+	}
+	if _, err := db.Exec(`CREATE TABLE cj_r (id INT PRIMARY KEY)`); err != nil {
+		t.Fatalf("CREATE cj_r: %v", err)
+	}
+	for i := 0; i < 40; i++ {
+		if _, err := db.Exec(`INSERT INTO cj_l VALUES ($1)`, i); err != nil {
+			t.Fatalf("INSERT cj_l: %v", err)
+		}
+		if _, err := db.Exec(`INSERT INTO cj_r VALUES ($1)`, i); err != nil {
+			t.Fatalf("INSERT cj_r: %v", err)
+		}
+	}
+	_, err := db.Query(`SELECT cj_l.id, cj_r.id FROM cj_l, cj_r`)
+	if err == nil {
+		t.Fatalf("expected memory limit error on large cross join, got nil")
+	}
+	if !errors.Is(err, query.ErrMemoryLimitExceeded) {
+		t.Fatalf("got err %v, want query.ErrMemoryLimitExceeded", err)
+	}
+}
+
+func TestInsertIntoSelectPreservesNativeVectorAndUint64(t *testing.T) {
+	db := openSchemaInsSelTestDB(t)
+
+	if _, err := db.Exec(`CREATE TABLE src_native (id INT PRIMARY KEY, big UINT64, emb VECTOR)`); err != nil {
+		t.Fatalf("CREATE src_native: %v", err)
+	}
+	if _, err := db.Exec(`CREATE TABLE dst_native (id INT PRIMARY KEY, big UINT64, emb VECTOR)`); err != nil {
+		t.Fatalf("CREATE dst_native: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO src_native (id, big, emb) VALUES (1, 18446744073709551615, $1)`, []float32{1.5, 2.5, 3.5}); err != nil {
+		t.Fatalf("INSERT src_native: %v", err)
+	}
+
+	res, err := db.Exec(`INSERT INTO dst_native (id, big, emb) SELECT id, big, emb FROM src_native`)
+	if err != nil {
+		t.Fatalf("INSERT INTO dst_native SELECT: %v", err)
+	}
+	if aff, err := res.RowsAffected(); err != nil || aff != 1 {
+		t.Fatalf("RowsAffected = %d, %v; want 1", aff, err)
+	}
+
+	var bigStr string
+	var embStr string
+	if err := db.QueryRow(`SELECT big, emb FROM dst_native WHERE id = 1`).Scan(&bigStr, &embStr); err != nil {
+		t.Fatalf("SELECT dst_native: %v", err)
+	}
+	if bigStr != "18446744073709551615" {
+		t.Fatalf("big = %q, want 18446744073709551615", bigStr)
+	}
+	if embStr != "[1.5,2.5,3.5]" {
+		t.Fatalf("emb = %q, want [1.5,2.5,3.5]", embStr)
+	}
+}
+
+func TestInsertIntoSelectInTxRejectsTableReadingSubquery(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "db")
+	db, err := stdsql.Open("treedb", dir+"?format=json")
+	if err != nil {
+		t.Fatalf("sql.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+
+	if _, err := db.Exec(`CREATE TABLE tx_sub_src WITH (document_format = 'json')`); err != nil {
+		t.Fatalf("CREATE tx_sub_src: %v", err)
+	}
+	if _, err := db.Exec(`CREATE TABLE tx_sub_dst WITH (document_format = 'json')`); err != nil {
+		t.Fatalf("CREATE tx_sub_dst: %v", err)
+	}
+
+	tx, err := db.BeginTx(context.Background(), nil)
+	if err != nil {
+		t.Fatalf("BeginTx: %v", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if _, err := tx.Exec(`INSERT INTO tx_sub_src (id, name) VALUES (1, 'staged')`); err != nil {
+		t.Fatalf("tx INSERT tx_sub_src: %v", err)
+	}
+	_, err = tx.Exec(`INSERT INTO tx_sub_dst (id, name) SELECT (SELECT COUNT(*) FROM tx_sub_src), 'bypass'`)
+	if err == nil {
+		t.Fatalf("expected error for table-reading scalar subquery inside transaction INSERT SELECT, got nil")
+	}
+	if !errors.Is(err, tdbsql.ErrTransactionsUnsupported) {
+		t.Fatalf("got err %v, want ErrTransactionsUnsupported", err)
 	}
 }

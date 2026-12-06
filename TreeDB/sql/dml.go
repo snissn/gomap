@@ -2342,6 +2342,9 @@ func drainDriverRowsToQueryValues(rows driver.Rows) (int, [][]query.Value, error
 		}
 		return nCols, out, nil
 	}
+	if qr, ok := rows.(*queryRows); ok {
+		return drainQueryRowsNative(qr)
+	}
 	nCols := len(rows.Columns())
 	dest := make([]driver.Value, nCols)
 	var out [][]query.Value
@@ -2398,4 +2401,98 @@ func valuesToLiteralExprRows(rows [][]query.Value) [][]Expr {
 		out[i] = exprRow
 	}
 	return out
+}
+
+func drainQueryRowsNative(r *queryRows) (int, [][]query.Value, error) {
+	nCols := len(r.cols)
+	var out [][]query.Value
+	for {
+		if r.postDistinct && r.postLimit > 0 && r.postEmitted >= r.postLimit {
+			return nCols, out, nil
+		}
+		if r.pos >= len(r.rows) {
+			return nCols, out, nil
+		}
+		row := r.rows[r.pos]
+		r.pos++
+
+		vals := make([]query.Value, nCols)
+		for i := range vals {
+			vals[i] = query.NullValue()
+		}
+		if len(r.joinExtracts) > 0 {
+			for _, je := range r.joinExtracts {
+				if je.OutColIdx < 0 || je.OutColIdx >= nCols {
+					continue
+				}
+				var v query.Value
+				if je.SourceColIdx >= 0 && je.SourceColIdx < len(row.Values) {
+					v = row.Values[je.SourceColIdx]
+				}
+				if je.Field != "" {
+					v = lookupObjectPath(v, je.Field)
+				}
+				nv, err := materializeNativeQueryColValue(r, je.OutColIdx, v)
+				if err != nil {
+					return 0, nil, err
+				}
+				vals[je.OutColIdx] = nv
+			}
+		} else {
+			for i := 0; i < nCols; i++ {
+				if i >= len(row.Values) {
+					vals[i] = query.NullValue()
+					continue
+				}
+				nv, err := materializeNativeQueryColValue(r, i, row.Values[i])
+				if err != nil {
+					return 0, nil, err
+				}
+				vals[i] = nv
+			}
+		}
+
+		if r.postDistinct {
+			dest := make([]driver.Value, nCols)
+			for i, v := range vals {
+				dv, err := queryValueToDriverValue(v)
+				if err != nil {
+					return 0, nil, err
+				}
+				dest[i] = dv
+			}
+			key := formatDistinctRowKey(dest)
+			if _, dup := r.seenDistinct[key]; dup {
+				continue
+			}
+			r.seenDistinct[key] = struct{}{}
+			if r.postSkipped < r.postOffset {
+				r.postSkipped++
+				continue
+			}
+			r.postEmitted++
+		}
+		out = append(out, vals)
+	}
+}
+
+func materializeNativeQueryColValue(r *queryRows, colIdx int, v query.Value) (query.Value, error) {
+	if colIdx == r.docColIdx {
+		dv, err := r.formatDocValue(v)
+		if err != nil {
+			return query.Value{}, err
+		}
+		return driverValueToQueryValue(dv), nil
+	}
+	if colIdx < len(r.asTextCols) && r.asTextCols[colIdx] {
+		dv, err := queryValueToTextDriverValue(v)
+		if err != nil {
+			return query.Value{}, err
+		}
+		return driverValueToQueryValue(dv), nil
+	}
+	if v.Kind == query.KindMissing {
+		return query.NullValue(), nil
+	}
+	return v, nil
 }

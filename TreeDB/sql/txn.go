@@ -790,7 +790,7 @@ func (c *sqlConn) execDMLASTInTx(ctx context.Context, stmt Stmt, args []driver.N
 			}
 			var rows driver.Rows
 			var qErr error
-			if s.Select.From.Name == "" && len(s.Select.With) == 0 && s.Select.From.Subquery == nil && s.Select.Join == nil && len(s.Select.ExtraJoins) == 0 {
+			if selectIsTableIndependent(s.Select) {
 				rows, qErr = execExtendedSelect(ctx, c.connector.mgr, s.Select, params, c.connector.cfg.queryOpts)
 			} else {
 				rows, qErr = c.execQueryASTInTx(ctx, s.Select, args)
@@ -2405,4 +2405,105 @@ func valueTuplesEqual(a, b []query.Value) bool {
 		}
 	}
 	return true
+}
+
+func selectIsTableIndependent(sel *SelectStmt) bool {
+	if sel == nil {
+		return false
+	}
+	if sel.From.Name != "" || sel.From.Subquery != nil ||
+		len(sel.With) > 0 || sel.Join != nil || len(sel.ExtraJoins) > 0 || sel.Unnest != nil {
+		return false
+	}
+	if exprHasSubquery(sel.Where) || exprHasSubquery(sel.Having) ||
+		exprHasSubquery(sel.Limit) || exprHasSubquery(sel.Offset) {
+		return false
+	}
+	for _, item := range sel.Select {
+		if item.Star || exprHasSubquery(item.Expr) {
+			return false
+		}
+	}
+	for _, g := range sel.GroupBy {
+		if exprHasSubquery(g) {
+			return false
+		}
+	}
+	for _, o := range sel.OrderBy {
+		if exprHasSubquery(o.Expr) {
+			return false
+		}
+	}
+	return true
+}
+
+func exprHasSubquery(e Expr) bool {
+	if e == nil {
+		return false
+	}
+	switch n := e.(type) {
+	case *LiteralExpr, *ParamExpr, *IdentExpr:
+		return false
+	case *SubqueryExpr, *InSubqueryExpr, *ExistsExpr:
+		return true
+	case *BinaryExpr:
+		return exprHasSubquery(n.Left) || exprHasSubquery(n.Right)
+	case *UnaryExpr:
+		return exprHasSubquery(n.Child)
+	case *InExpr:
+		if exprHasSubquery(n.Child) {
+			return true
+		}
+		for _, item := range n.List {
+			if exprHasSubquery(item) {
+				return true
+			}
+		}
+		return false
+	case *BetweenExpr:
+		return exprHasSubquery(n.Child) || exprHasSubquery(n.Low) || exprHasSubquery(n.High)
+	case *LikeExpr:
+		return exprHasSubquery(n.Child) || exprHasSubquery(n.Pattern)
+	case *JSONPathExpr:
+		return exprHasSubquery(n.Target)
+	case *FuncExpr:
+		for _, arg := range n.Args {
+			if exprHasSubquery(arg) {
+				return true
+			}
+		}
+		return false
+	case *CastExpr:
+		return exprHasSubquery(n.Expr)
+	case *CaseExpr:
+		if exprHasSubquery(n.Operand) || exprHasSubquery(n.Else) {
+			return true
+		}
+		for _, w := range n.Whens {
+			if exprHasSubquery(w.Cond) || exprHasSubquery(w.Result) {
+				return true
+			}
+		}
+		return false
+	case *WindowExpr:
+		if n.Func != nil && exprHasSubquery(n.Func) {
+			return true
+		}
+		if n.Over != nil {
+			for _, pe := range n.Over.PartitionBy {
+				if exprHasSubquery(pe) {
+					return true
+				}
+			}
+			for _, oe := range n.Over.OrderBy {
+				if exprHasSubquery(oe.Expr) {
+					return true
+				}
+			}
+		}
+		return false
+	default:
+		// Fail closed for any unrecognized expression type.
+		return true
+	}
 }

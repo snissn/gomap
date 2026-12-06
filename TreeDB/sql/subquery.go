@@ -1478,7 +1478,6 @@ func (ec *extendedExecCtx) execMemJoin(
 	if j.IsCross {
 		var outRows [][]query.Value
 		if len(left.rows) > 0 && len(right.rows) > 0 {
-			outRows = make([][]query.Value, 0, len(left.rows)*len(right.rows))
 			for _, lRow := range left.rows {
 				if err := ec.ctx.Err(); err != nil {
 					return nil, err
