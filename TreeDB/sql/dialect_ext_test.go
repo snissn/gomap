@@ -3272,3 +3272,139 @@ func TestSQLDialect_CodeRabbitPR6429_Round2(t *testing.T) {
 		t.Fatalf("128 window ORDER BY terms over 1000 rows err=%v, want ErrMemoryLimitExceeded", err)
 	}
 }
+
+func TestSQLDialect_CodexFinalRegressions(t *testing.T) {
+	mgr, cleanup := openTestManager(t)
+	defer cleanup()
+	db := tdbsql.OpenDB(mgr)
+	defer func() { _ = db.Close() }()
+
+	// 1. Codex 4816983916: Unqualified _doc in a correlated subquery against a
+	// physical collection is classified as inner (local), not outer.
+	t.Run("virtual_doc_column_local_in_subquery", func(t *testing.T) {
+		if _, err := db.Exec(`CREATE TABLE cfr_outer (id INT PRIMARY KEY, v INT)`); err != nil {
+			t.Fatalf("create cfr_outer: %v", err)
+		}
+		if _, err := db.Exec(`CREATE TABLE cfr_inner (id INT PRIMARY KEY, k INT)`); err != nil {
+			t.Fatalf("create cfr_inner: %v", err)
+		}
+		if _, err := db.Exec(`INSERT INTO cfr_outer (id, v) VALUES (1, 10), (2, 20)`); err != nil {
+			t.Fatalf("insert cfr_outer: %v", err)
+		}
+		if _, err := db.Exec(`INSERT INTO cfr_inner (id, k) VALUES (100, 10)`); err != nil {
+			t.Fatalf("insert cfr_inner: %v", err)
+		}
+
+		// Selecting unqualified _doc inside EXISTS against a physical table must
+		// NOT be misclassified as referencing the outer table's _doc.
+		rows, err := db.Query(`SELECT o.id FROM cfr_outer o WHERE EXISTS (SELECT _doc FROM cfr_inner i WHERE i.k = o.v)`)
+		if err != nil {
+			t.Fatalf("EXISTS selecting unqualified _doc: %v", err)
+		}
+		defer func() { _ = rows.Close() }()
+		var ids []int64
+		for rows.Next() {
+			var id int64
+			if err := rows.Scan(&id); err != nil {
+				t.Fatalf("scan: %v", err)
+			}
+			ids = append(ids, id)
+		}
+		if err := rows.Err(); err != nil {
+			t.Fatalf("rows err: %v", err)
+		}
+		if len(ids) != 1 || ids[0] != 1 {
+			t.Fatalf("EXISTS selecting _doc got ids=%v, want [1]", ids)
+		}
+	})
+
+	// 2. Codex 4817062848: ALTER TABLE ADD COLUMN _id must enforce TEXT type and
+	// reject combining _id with a separate PRIMARY KEY column.
+	t.Run("alter_table_add_column_id_validation", func(t *testing.T) {
+		if _, err := db.Exec(`CREATE TABLE cfr_alt (x INT)`); err != nil {
+			t.Fatalf("create cfr_alt: %v", err)
+		}
+		if _, err := db.Exec(`INSERT INTO cfr_alt (_id, x) VALUES ('a', 10)`); err != nil {
+			t.Fatalf("insert cfr_alt: %v", err)
+		}
+		if _, err := db.Exec(`ALTER TABLE cfr_alt ADD COLUMN _id INT`); err == nil {
+			t.Fatalf("expected error for ALTER TABLE ADD COLUMN _id INT")
+		}
+		// Adding _id TEXT succeeds and preserves string _id for existing and new rows.
+		if _, err := db.Exec(`ALTER TABLE cfr_alt ADD COLUMN _id TEXT`); err != nil {
+			t.Fatalf("ALTER TABLE ADD COLUMN _id TEXT: %v", err)
+		}
+		if _, err := db.Exec(`INSERT INTO cfr_alt (_id, x) VALUES ('b', 20)`); err != nil {
+			t.Fatalf("insert after ADD COLUMN _id TEXT: %v", err)
+		}
+		rows, err := db.Query(`SELECT _id, x FROM cfr_alt ORDER BY _id`)
+		if err != nil {
+			t.Fatalf("select cfr_alt: %v", err)
+		}
+		defer func() { _ = rows.Close() }()
+		type rec struct {
+			id string
+			x  int64
+		}
+		var got []rec
+		for rows.Next() {
+			var r rec
+			if err := rows.Scan(&r.id, &r.x); err != nil {
+				t.Fatalf("scan cfr_alt: %v", err)
+			}
+			got = append(got, r)
+		}
+		if err := rows.Err(); err != nil {
+			t.Fatalf("rows err: %v", err)
+		}
+		if len(got) != 2 || got[0] != (rec{"a", 10}) || got[1] != (rec{"b", 20}) {
+			t.Fatalf("cfr_alt rows got %+v, want [{a 10} {b 20}]", got)
+		}
+
+		// Adding _id TEXT to a table that already has a separate PRIMARY KEY column must fail.
+		if _, err := db.Exec(`CREATE TABLE cfr_alt_pk (id INT PRIMARY KEY, x INT)`); err != nil {
+			t.Fatalf("create cfr_alt_pk: %v", err)
+		}
+		if _, err := db.Exec(`ALTER TABLE cfr_alt_pk ADD COLUMN _id TEXT`); err == nil {
+			t.Fatalf("expected error for ALTER TABLE ADD COLUMN _id TEXT on table with separate PRIMARY KEY")
+		}
+	})
+
+	// 3. Codex 4817062854: Unqualified outer JSON path in correlated EXISTS equality.
+	t.Run("exists_unqualified_outer_json_path", func(t *testing.T) {
+		if _, err := db.Exec(`CREATE TABLE cfr_json (id INT PRIMARY KEY, obj JSON)`); err != nil {
+			t.Fatalf("create cfr_json: %v", err)
+		}
+		if _, err := db.Exec(`INSERT INTO cfr_json (id, obj) VALUES (1, '{"x":1}'), (2, '{"x":2}')`); err != nil {
+			t.Fatalf("insert cfr_json: %v", err)
+		}
+
+		for _, q := range []string{
+			`SELECT id FROM cfr_json WHERE EXISTS (SELECT 1 FROM (SELECT 1 AS y) u WHERE u.y = obj.x)`,
+			`SELECT id FROM cfr_json WHERE EXISTS (SELECT 1 FROM (SELECT 1 AS y) u WHERE obj.x = u.y)`,
+			`SELECT id FROM cfr_json t WHERE EXISTS (SELECT 1 FROM (SELECT 1 AS y) u WHERE u.y = t.obj.x)`,
+		} {
+			rows, err := db.Query(q)
+			if err != nil {
+				t.Fatalf("query %q: %v", q, err)
+			}
+			var ids []int64
+			for rows.Next() {
+				var id int64
+				if err := rows.Scan(&id); err != nil {
+					_ = rows.Close()
+					t.Fatalf("scan %q: %v", q, err)
+				}
+				ids = append(ids, id)
+			}
+			if err := rows.Err(); err != nil {
+				_ = rows.Close()
+				t.Fatalf("rows err %q: %v", q, err)
+			}
+			_ = rows.Close()
+			if len(ids) != 1 || ids[0] != 1 {
+				t.Fatalf("query %q got ids=%v, want [1]", q, ids)
+			}
+		}
+	})
+}

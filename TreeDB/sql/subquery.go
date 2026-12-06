@@ -1537,6 +1537,23 @@ func collectInnerScopeWithUnnest(sub *SelectStmt, mgr *collections.CollectionMan
 			cols[sub.Unnest.Alias] = true
 		}
 	}
+	// Physical collections expose the virtual _doc column locally even though
+	// SELECT * omits it; include _doc in inner correlation scope so unqualified
+	// _doc references against physical tables are classified as local.
+	if cols != nil && mgr != nil {
+		fromIsCol := sub.From.Subquery == nil && sub.From.Name != "" && scopeCTEs[sub.From.Name] == nil
+		if fromIsCol {
+			if _, err := mgr.OpenCollection(sub.From.Name); err == nil {
+				cols["_doc"] = true
+			}
+		}
+		joinIsCol := sub.Join != nil && sub.Join.Table != "" && scopeCTEs[sub.Join.Table] == nil
+		if joinIsCol && !cols["_doc"] {
+			if _, err := mgr.OpenCollection(sub.Join.Table); err == nil {
+				cols["_doc"] = true
+			}
+		}
+	}
 	return aliases, cols
 }
 
@@ -1888,13 +1905,23 @@ func exprRefsInner(e Expr, innerAliases, innerCols map[string]bool, outer *outer
 	switch n := e.(type) {
 	case *IdentExpr:
 		if len(n.Parts) >= 2 {
-			return innerAliases[n.Parts[0]] || !outer.aliases[n.Parts[0]]
+			root := n.Parts[0]
+			if innerAliases[root] {
+				return true
+			}
+			if outer != nil && outer.aliases[root] {
+				return false
+			}
+			if innerCols != nil {
+				return innerCols[root]
+			}
+			return outer == nil || !outer.columns[root]
 		}
 		if len(n.Parts) == 1 {
 			if innerCols != nil {
 				return innerCols[n.Parts[0]]
 			}
-			return !outer.columns[n.Parts[0]]
+			return outer == nil || !outer.columns[n.Parts[0]]
 		}
 		return false
 	case *BinaryExpr:

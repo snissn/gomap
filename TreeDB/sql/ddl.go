@@ -1499,6 +1499,9 @@ func ExecAlterTableAddColumn(ctx context.Context, mgr *collections.CollectionMan
 	if err != nil {
 		return err
 	}
+	if colDef.Name == "_id" && (mc.rowType != collections.RowColString || mc.isJSON || mc.isVector) {
+		return fmt.Errorf("treedb/sql: declared column %q must have type TEXT (got %s)", colDef.Name, colDef.TypeName)
+	}
 
 	unlock, err := acquireTableWriteLock(ctx, mgr, stmt.Table)
 	if err != nil {
@@ -1531,6 +1534,9 @@ func ExecAlterTableAddColumn(ctx context.Context, mgr *collections.CollectionMan
 	for _, existing := range meta.Options.RowSchema.Columns {
 		if existing.Name == colDef.Name {
 			return fmt.Errorf("treedb/sql: duplicate column %q in table %q", colDef.Name, stmt.Table)
+		}
+		if colDef.Name == "_id" && existing.PrimaryKey && existing.Name != "_id" {
+			return fmt.Errorf("treedb/sql: declared column \"_id\" cannot be combined with separate PRIMARY KEY column %q", existing.Name)
 		}
 	}
 
@@ -1594,7 +1600,11 @@ func ExecAlterTableAddColumn(ctx context.Context, mgr *collections.CollectionMan
 				}
 				rowVals[cIdx] = rv
 			}
-			rowVals[len(oldCols)] = collections.RowNull()
+			if colDef.Name == "_id" {
+				rowVals[len(oldCols)] = collections.RowString(idStr)
+			} else {
+				rowVals[len(oldCols)] = collections.RowNull()
+			}
 			savedRows[rIdx] = rowVals
 		}
 	}
