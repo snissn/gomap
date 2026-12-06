@@ -289,10 +289,11 @@ func prepareTemplateV1InsertDocumentsWithOptions(documents [][]byte, fallback te
 		}
 	}
 	var pendingRecords []templateV1Record
+	var seenRaw templateV1SeenRawRecords
 	allStored := len(documents) > 0
 	allHash := len(documents) > 0
 	for i, document := range documents {
-		next, err := parseTemplateV1InsertDocument(document, allowStored)
+		next, err := parseTemplateV1InsertDocumentDedup(document, allowStored, &seenRaw)
 		if err != nil {
 			return nil, nil, nil, nil, err
 		}
@@ -515,7 +516,65 @@ func prepareTemplateV1InsertDocumentsWithOptions(documents [][]byte, fallback te
 	return prepared, publishRecords, learnedTemplates, resolver, nil
 }
 
+// templateV1SeenRawRecords deduplicates bit-for-bit identical inline TD1T
+// records across a batch without allocating in the common case (<=4 templates).
+type templateV1SeenRawRecords struct {
+	inline      [4]templateV1SeenRawEntry
+	inlineCount int
+	more        map[[32]byte][]byte
+}
+
+type templateV1SeenRawEntry struct {
+	hash [32]byte
+	raw  []byte
+}
+
+func (s *templateV1SeenRawRecords) matches(hash [32]byte, raw []byte) bool {
+	if s == nil {
+		return false
+	}
+	for i := 0; i < s.inlineCount; i++ {
+		if s.inline[i].hash == hash {
+			return bytes.Equal(s.inline[i].raw, raw)
+		}
+	}
+	if s.more != nil {
+		if prev, ok := s.more[hash]; ok {
+			return bytes.Equal(prev, raw)
+		}
+	}
+	return false
+}
+
+func (s *templateV1SeenRawRecords) add(hash [32]byte, raw []byte) (usedMap bool) {
+	if s == nil {
+		return false
+	}
+	for i := 0; i < s.inlineCount; i++ {
+		if s.inline[i].hash == hash {
+			return false
+		}
+	}
+	if s.inlineCount < len(s.inline) {
+		s.inline[s.inlineCount] = templateV1SeenRawEntry{hash: hash, raw: raw}
+		s.inlineCount++
+		return false
+	}
+	if s.more == nil {
+		s.more = make(map[[32]byte][]byte, 8)
+	}
+	if _, exists := s.more[hash]; !exists {
+		s.more[hash] = raw
+		return true
+	}
+	return false
+}
+
 func parseTemplateV1InsertDocument(raw []byte, allowStored bool) (templateV1ParsedInsertDocument, error) {
+	return parseTemplateV1InsertDocumentDedup(raw, allowStored, nil)
+}
+
+func parseTemplateV1InsertDocumentDedup(raw []byte, allowStored bool, seen *templateV1SeenRawRecords) (templateV1ParsedInsertDocument, error) {
 	if len(raw) >= 4 && raw[0] == 'T' && raw[1] == 'D' && raw[2] == '1' {
 		switch raw[3] {
 		case 'H':
@@ -530,7 +589,7 @@ func parseTemplateV1InsertDocument(raw []byte, allowStored bool) (templateV1Pars
 			return templateV1ParsedInsertDocument{hashDocumentOffset: templateV1StoredDocumentOffset}, nil
 		}
 	}
-	return parseTemplateV1InsertEnvelope(raw)
+	return parseTemplateV1InsertEnvelopeWithRootMagicDedup(raw, templateV1InsertDocumentMagic, seen)
 }
 
 func parseTemplateV1InsertEnvelope(raw []byte) (templateV1ParsedInsertDocument, error) {
@@ -538,6 +597,10 @@ func parseTemplateV1InsertEnvelope(raw []byte) (templateV1ParsedInsertDocument, 
 }
 
 func parseTemplateV1InsertEnvelopeWithRootMagic(raw []byte, rootMagic string) (templateV1ParsedInsertDocument, error) {
+	return parseTemplateV1InsertEnvelopeWithRootMagicDedup(raw, rootMagic, nil)
+}
+
+func parseTemplateV1InsertEnvelopeWithRootMagicDedup(raw []byte, rootMagic string, seen *templateV1SeenRawRecords) (templateV1ParsedInsertDocument, error) {
 	pos := 0
 	if !consumeMagic(raw, &pos, templateV1InputMagic) {
 		return templateV1ParsedInsertDocument{}, errors.New("collections: template-v1 insert requires template input envelope")
@@ -551,7 +614,7 @@ func parseTemplateV1InsertEnvelopeWithRootMagic(raw []byte, rootMagic string) (t
 	if templateCount > uint64((len(raw)-pos)/38) {
 		return templateV1ParsedInsertDocument{}, errors.New("collections: malformed template-v1 template count")
 	}
-	records := make([]templateV1Record, 0, int(templateCount))
+	var records []templateV1Record
 	for i := uint64(0); i < templateCount; i++ {
 		var hash [32]byte
 		if len(raw)-pos < len(hash) {
@@ -568,12 +631,21 @@ func parseTemplateV1InsertEnvelopeWithRootMagic(raw []byte, rootMagic string) (t
 		}
 		recordRaw := raw[pos : pos+int(recordLen)]
 		pos += int(recordLen)
+		if seen != nil && seen.matches(hash, recordRaw) {
+			continue
+		}
 		record, err := parseTemplateV1Record(recordRaw)
 		if err != nil {
 			return templateV1ParsedInsertDocument{}, err
 		}
 		if record.hash != hash {
 			return templateV1ParsedInsertDocument{}, errors.New("collections: template-v1 template hash does not match record")
+		}
+		if seen != nil {
+			seen.add(hash, recordRaw)
+		}
+		if records == nil {
+			records = make([]templateV1Record, 0, int(templateCount-i))
 		}
 		records = append(records, record)
 	}

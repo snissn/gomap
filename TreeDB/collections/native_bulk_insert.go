@@ -183,7 +183,7 @@ func (r *nativeBulkTemplateResolver) lookupTemplateV1(id uint64) (*templateV1Tem
 	if err != nil {
 		return nil, err
 	}
-	amount, err := nativeTemplateParseCharge(len(raw))
+	amount, err := nativeTemplateRecordParseCharge(len(raw))
 	if err != nil {
 		return nil, err
 	}
@@ -455,18 +455,22 @@ func prepareNativeBulkInsertPreimage(m *NativeJSONManager, name string, ids, doc
 	var tplResolver *nativeBulkTemplateResolver
 	var tplParseCharge uint64
 	if isTemplateV1 {
-		for _, doc := range documents {
-			amount, chargeErr := nativeTemplateInsertDocumentParseCharge(doc)
-			if chargeErr != nil {
-				return nil, chargeErr
-			}
-			if amount > ^uint64(0)-tplParseCharge {
-				return nil, memtable.ErrCOWCapacity
-			}
-			tplParseCharge += amount
+		var convCharge uint64
+		var chargeErr error
+		tplParseCharge, convCharge, chargeErr = nativeTemplateBatchParseAndConversionCharge(documents)
+		if chargeErr != nil {
+			return nil, chargeErr
 		}
 		if tplParseCharge > 0 {
 			if err = admitTemp(tplParseCharge); err != nil {
+				return nil, err
+			}
+		}
+		baseDocCharge := memtable.COWAllocationCharge(totalDocBytes)
+		if convCharge > baseDocCharge {
+			// Retain conversion-arena capacity on p.lease until pre.Close()
+			// because normalized/primary slices borrow those backing arrays.
+			if err = p.admit(convCharge - baseDocCharge); err != nil {
 				return nil, err
 			}
 		}
