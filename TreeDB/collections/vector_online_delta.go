@@ -1826,7 +1826,7 @@ func (c *Collection) populateOnlineVectorResultDocuments(results []VectorIndexSe
 	for i := range results {
 		ids[i] = results[i].ID
 	}
-	documents, err := view.FetchDocumentsByID(ids, fetchOpts)
+	documents, err := view.fetchDocumentsByIDUnchecked(ids, fetchOpts)
 	if err != nil {
 		return err
 	}

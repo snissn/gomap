@@ -1069,7 +1069,7 @@ func (c *Collection) populateFilteredVectorResultDocuments(ctx context.Context, 
 		for i := range results {
 			ids[i] = results[i].ID
 		}
-		fetched, err := view.FetchDocumentsByID(ids, fetchOpts)
+		fetched, err := view.fetchDocumentsByIDUnchecked(ids, fetchOpts)
 		if err != nil {
 			return err
 		}

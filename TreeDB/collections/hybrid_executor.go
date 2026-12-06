@@ -1473,7 +1473,7 @@ func (c *Collection) hybridFetchResultDocumentsAtReadView(response *HybridSearch
 	if err := hybridSearchCheckCurrentSnapshot(hybridSearchReadViewStateToken(view), baseState); err != nil {
 		return err
 	}
-	fetch, err := view.FetchDocumentsByID(ids, opts)
+	fetch, err := view.fetchDocumentsByIDUnchecked(ids, opts)
 	hybridMergeDocumentFetchStats(&response.Stats, fetch.Stats)
 	if err != nil {
 		return fmt.Errorf("%w: hybrid final document fetch failed: %w", ErrHybridSearchIndexUnavailable, err)

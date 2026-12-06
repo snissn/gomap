@@ -2198,7 +2198,7 @@ func (s *VectorIndexSearcher) searchUnchecked(opts VectorIndexSearcherSearchOpti
 			}
 		} else {
 			response.Stats.DocumentRowRefUnsupported++
-			documents, err = s.documentView.FetchDocumentsByID(ids, documentFetchOptions)
+			documents, err = s.documentView.fetchDocumentsByIDUnchecked(ids, documentFetchOptions)
 			if err != nil {
 				return response, err
 			}

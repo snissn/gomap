@@ -836,35 +836,41 @@ func (cs *ChangeStream) TryNext() (ChangeEvent, bool, error) {
 	if cs == nil {
 		return ChangeEvent{}, false, ErrChangeStreamClosed
 	}
-	cs.mu.Lock()
-	if cs.head < len(cs.queue) {
-		ev := cs.queue[cs.head]
-		cs.queue[cs.head] = ChangeEvent{}
-		cs.head++
-		if cs.head == len(cs.queue) {
-			cs.queue = cs.queue[:0]
-			cs.head = 0
-		} else if cs.head >= 64 && cs.head*2 >= len(cs.queue) {
-			remaining := copy(cs.queue, cs.queue[cs.head:])
-			clear(cs.queue[remaining:])
-			cs.queue = cs.queue[:remaining]
-			cs.head = 0
+	for {
+		cs.mu.Lock()
+		if cs.head < len(cs.queue) {
+			ev := cs.queue[cs.head]
+			cs.queue[cs.head] = ChangeEvent{}
+			cs.head++
+			if cs.head == len(cs.queue) {
+				cs.queue = cs.queue[:0]
+				cs.head = 0
+			} else if cs.head >= 64 && cs.head*2 >= len(cs.queue) {
+				remaining := copy(cs.queue, cs.queue[cs.head:])
+				clear(cs.queue[remaining:])
+				cs.queue = cs.queue[:remaining]
+				cs.head = 0
+			}
+			cs.lastToken = ev.Token
+			cs.mu.Unlock()
+			filtered, ok := cs.filterRLSEvent(ev)
+			if !ok {
+				continue
+			}
+			return cs.maybePopulateUpdateLookup(filtered), true, nil
 		}
-		cs.lastToken = ev.Token
+		if cs.overflowErr != nil {
+			err := cs.overflowErr
+			cs.mu.Unlock()
+			return ChangeEvent{}, false, err
+		}
+		if cs.closed {
+			cs.mu.Unlock()
+			return ChangeEvent{}, false, ErrChangeStreamClosed
+		}
 		cs.mu.Unlock()
-		return cs.maybePopulateUpdateLookup(ev), true, nil
+		return ChangeEvent{}, false, nil
 	}
-	if cs.overflowErr != nil {
-		err := cs.overflowErr
-		cs.mu.Unlock()
-		return ChangeEvent{}, false, err
-	}
-	if cs.closed {
-		cs.mu.Unlock()
-		return ChangeEvent{}, false, ErrChangeStreamClosed
-	}
-	cs.mu.Unlock()
-	return ChangeEvent{}, false, nil
 }
 
 func (cs *ChangeStream) maybePopulateUpdateLookup(ev ChangeEvent) ChangeEvent {

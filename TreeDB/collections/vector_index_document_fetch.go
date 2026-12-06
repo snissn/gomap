@@ -40,5 +40,5 @@ func (v *CollectionReadView) FetchDocumentsForVectorIndexSearchResults(results [
 	for i := range results {
 		ids[i] = results[i].ID
 	}
-	return v.FetchDocumentsByID(ids, opts)
+	return v.fetchDocumentsByIDUnchecked(ids, opts)
 }

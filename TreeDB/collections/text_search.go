@@ -418,7 +418,7 @@ func fetchTextSearchResultDocuments(c *Collection, snap *backenddb.Snapshot, cat
 		view = newCollectionReadViewAtSnapshot(c, snap, catalog, false, "")
 	}
 	fetchStart := time.Now()
-	fetch, err := view.FetchDocumentsByID(ids, opts.DocumentFetchOptions)
+	fetch, err := view.fetchDocumentsByIDUnchecked(ids, opts.DocumentFetchOptions)
 	response.Stats.DocumentFetchNanos += uint64(time.Since(fetchStart).Nanoseconds())
 	var closeErr error
 	if catalog.nativeText == nil {

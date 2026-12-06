@@ -171,6 +171,7 @@ type TypedColumnInt64PredicateAggregateResult struct {
 // A session is not safe for concurrent Run and Close calls; callers that share a
 // session between goroutines must provide external synchronization.
 type TypedColumnInt64PredicateAggregateSession struct {
+	collection          *Collection
 	view                columnPhysicalScanSnapshotView
 	closeView           func()
 	req                 TypedColumnInt64PredicateAggregateRequest
@@ -391,6 +392,7 @@ func (c *Collection) PrepareTypedColumnInt64PredicateAggregate(req TypedColumnIn
 		session.view.snapshot = nil
 	}
 	release = false
+	session.collection = c
 	return session, nil
 }
 
@@ -909,6 +911,9 @@ func (s *TypedColumnInt64PredicateAggregateSession) Diagnostics() TypedColumnInt
 // Run executes one hot aggregate scan against the prepared snapshot. Setup and
 // warmup work done before Run is not included in the returned ScanNanos.
 func (s *TypedColumnInt64PredicateAggregateSession) Run() (TypedColumnInt64PredicateAggregateResult, error) {
+	if s != nil && s.collection != nil && s.collection.RLSEnabled() {
+		return TypedColumnInt64PredicateAggregateResult{}, ErrRLSMissingPrincipal
+	}
 	if s == nil || s.closed {
 		return s.run(time.Now(), TypedColumnInt64PredicateScanDiagnostics{})
 	}
