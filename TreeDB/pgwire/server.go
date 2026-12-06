@@ -1085,7 +1085,10 @@ func (c *connHandler) handleExecute(payload []byte) error {
 		if err != nil {
 			return c.failExtended(err)
 		}
-		return c.wc.writeCommandCompleteCount("COPY ", n)
+		if err := c.wc.writeCommandCompleteCount("COPY ", n); err != nil {
+			return err
+		}
+		return c.wc.flush()
 
 	case stmtKindSession:
 		if c.txState == 'E' {

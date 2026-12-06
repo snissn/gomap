@@ -1711,6 +1711,143 @@ func TestPGWire_RejectMultiStatementTxnControl(t *testing.T) {
 	expectReady(t, c, 'I')
 }
 
+func TestPGWire_CopyExtendedIgnoresSync(t *testing.T) {
+	env := startTestServer(t, Config{DefaultEngine: "row"})
+	c := dialPG(t, "tcp", env.addr, false)
+	defer c.close()
+
+	if res := c.simpleQuery(`CREATE TABLE cp_ext_sync (id bigint NOT NULL PRIMARY KEY, val text NOT NULL)`); res.err != nil {
+		t.Fatalf("CREATE TABLE: %v", res.err)
+	}
+
+	// 1. Extended query client queues Parse + Bind + Execute + Sync before waiting for CopyInResponse.
+	c.writeParse("copy_sync", "COPY cp_ext_sync FROM STDIN (FORMAT text)", nil)
+	c.writeBind("", "copy_sync", nil, nil, nil)
+	c.writeExecute("", 0)
+	c.writeSync()
+
+	expectMsg(t, c, respParseComplete)
+	expectMsg(t, c, respBindComplete)
+	expectMsg(t, c, respCopyInResponse)
+
+	_ = c.writeMsg(msgCopyData, []byte("1\thello\n\\.\n"))
+	_ = c.writeMsg(msgCopyDone, nil)
+	_ = c.w.Flush()
+
+	expectCommandComplete(t, c, "COPY 1")
+
+	c.writeSync()
+	expectReady(t, c, 'I')
+
+	res := c.simpleQuery(`SELECT id, val FROM cp_ext_sync ORDER BY id`)
+	if res.err != nil || len(res.rows) != 1 {
+		t.Fatalf("SELECT after extended COPY: %+v", res)
+	}
+	if string(res.rows[0][0]) != "1" || string(res.rows[0][1]) != "hello" {
+		t.Fatalf("row mismatch: got (%q, %q), want (1, hello)", res.rows[0][0], res.rows[0][1])
+	}
+
+	// 2. Drain path must also ignore queued Sync after a COPY parse error.
+	c.writeParse("copy_sync_err", "COPY cp_ext_sync FROM STDIN (FORMAT text)", nil)
+	c.writeBind("", "copy_sync_err", nil, nil, nil)
+	c.writeExecute("", 0)
+	c.writeSync()
+
+	expectMsg(t, c, respParseComplete)
+	expectMsg(t, c, respBindComplete)
+	expectMsg(t, c, respCopyInResponse)
+
+	_ = c.writeMsg(msgCopyData, []byte("not_an_int\tbad\n"))
+	_ = c.writeMsg(msgSync, nil)
+	_ = c.writeMsg(msgCopyData, []byte("2\tignored\n"))
+	_ = c.writeMsg(msgCopyDone, nil)
+	_ = c.writeMsg(msgSync, nil)
+	_ = c.w.Flush()
+
+	typ, payload, err := c.readMsg()
+	if err != nil || typ != respError {
+		t.Fatalf("expected ErrorResponse on malformed COPY data, got %q %v", typ, err)
+	}
+	if pgErr := parseErrorPayload(payload); pgErr.Code != SQLStateInvalidTextRepr {
+		t.Fatalf("expected SQLSTATE %s on malformed COPY data, got %v", SQLStateInvalidTextRepr, pgErr)
+	}
+	expectReady(t, c, 'I')
+
+	if res := c.simpleQuery(`SELECT COUNT(*) FROM cp_ext_sync`); res.err != nil || len(res.rows) != 1 || string(res.rows[0][0]) != "1" {
+		t.Fatalf("expected connection healthy with 1 row after failed COPY, got %+v", res)
+	}
+}
+
+func TestPGWire_CopyBSONDocument(t *testing.T) {
+	env := startTestServer(t, Config{DefaultEngine: "row"})
+	c := dialPG(t, "tcp", env.addr, false)
+	defer c.close()
+
+	if res := c.simpleQuery(`CREATE TABLE cp_bson ENGINE = document WITH (document_format = 'bson')`); res.err != nil {
+		t.Fatalf("CREATE TABLE cp_bson: %v", res.err)
+	}
+
+	_ = c.writeMsg(msgQuery, append([]byte("COPY cp_bson (_id, name, note) FROM STDIN (FORMAT text)"), 0))
+	_ = c.w.Flush()
+	expectMsg(t, c, respCopyInResponse)
+
+	_ = c.writeMsg(msgCopyData, []byte("k1\talice\thello\nk2\tbob\t\\N\n\\.\n"))
+	_ = c.writeMsg(msgCopyDone, nil)
+	_ = c.w.Flush()
+
+	expectCommandComplete(t, c, "COPY 2")
+	expectReady(t, c, 'I')
+
+	res := c.simpleQuery(`SELECT _id, name, note FROM cp_bson ORDER BY _id`)
+	if res.err != nil || len(res.rows) != 2 {
+		t.Fatalf("SELECT after BSON COPY: %+v", res)
+	}
+	if string(res.rows[0][0]) != "k1" || string(res.rows[0][1]) != "alice" || string(res.rows[0][2]) != "hello" {
+		t.Fatalf("row 0 mismatch: %q %q %q", res.rows[0][0], res.rows[0][1], res.rows[0][2])
+	}
+	if string(res.rows[1][0]) != "k2" || string(res.rows[1][1]) != "bob" || res.rows[1][2] != nil {
+		t.Fatalf("row 1 mismatch: %q %q %v", res.rows[1][0], res.rows[1][1], res.rows[1][2])
+	}
+}
+
+func TestPGWire_CopyTextOctalAndHexEscapes(t *testing.T) {
+	env := startTestServer(t, Config{DefaultEngine: "row"})
+	c := dialPG(t, "tcp", env.addr, false)
+	defer c.close()
+
+	if res := c.simpleQuery(`CREATE TABLE cp_esc (id bigint NOT NULL PRIMARY KEY, val text NOT NULL)`); res.err != nil {
+		t.Fatalf("CREATE TABLE cp_esc: %v", res.err)
+	}
+
+	_ = c.writeMsg(msgQuery, append([]byte("COPY cp_esc FROM STDIN (FORMAT text)"), 0))
+	_ = c.w.Flush()
+	expectMsg(t, c, respCopyInResponse)
+
+	textData := "" +
+		"1\t\\141\n" +
+		"2\t\\x61\n" +
+		"3\t\\x48\\145\\x6c\\154\\x6f\n" +
+		"4\t\\1412_\\x612_\\xz_\\78_\\xAg\n" +
+		"\\.\n"
+	_ = c.writeMsg(msgCopyData, []byte(textData))
+	_ = c.writeMsg(msgCopyDone, nil)
+	_ = c.w.Flush()
+
+	expectCommandComplete(t, c, "COPY 4")
+	expectReady(t, c, 'I')
+
+	res := c.simpleQuery(`SELECT id, val FROM cp_esc ORDER BY id`)
+	if res.err != nil || len(res.rows) != 4 {
+		t.Fatalf("SELECT after escaped COPY TEXT: %+v", res)
+	}
+	wants := []string{"a", "a", "Hello", "a2_a2_xz_\x078_\ng"}
+	for i, want := range wants {
+		if got := string(res.rows[i][1]); got != want {
+			t.Fatalf("row %d mismatch: got %q, want %q", i, got, want)
+		}
+	}
+}
+
 // --- 7. Benchmarks ---
 
 func setupBenchTable(b *testing.B, rows int64) (*testEnv, *pgClient) {

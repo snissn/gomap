@@ -13,6 +13,7 @@ import (
 
 	"github.com/snissn/gomap/TreeDB/collections"
 	tdbsql "github.com/snissn/gomap/TreeDB/sql"
+	"go.mongodb.org/mongo-driver/v2/bson"
 )
 
 const (
@@ -500,7 +501,16 @@ func (c *connHandler) handleCopyDocument(ctx context.Context, col *collections.C
 				docMap[spec.columns[i]] = string(f.data)
 			}
 		}
-		raw, err := json.Marshal(docMap)
+		var raw []byte
+		var err error
+		if format == collections.DocumentFormatBSON {
+			if len(id) > 0 {
+				docMap["_id"] = string(id)
+			}
+			raw, err = bson.Marshal(docMap)
+		} else {
+			raw, err = json.Marshal(docMap)
+		}
 		if err != nil {
 			return MapError(err)
 		}
@@ -596,8 +606,8 @@ func (r *copyDataReader) nextFrame() error {
 			r.failed = true
 			r.failErr = &PGError{Code: SQLStateQueryCanceled, Message: msg}
 			return r.failErr
-		case msgFlush:
-			// Ignore Flush during COPY IN.
+		case msgFlush, msgSync:
+			// Per PostgreSQL COPY protocol, ignore Flush and Sync during COPY IN.
 			continue
 		default:
 			r.failed = true
@@ -639,7 +649,7 @@ func (r *copyDataReader) drainToEnd() error {
 			return err
 		}
 		switch msgType {
-		case msgCopyData, msgFlush:
+		case msgCopyData, msgFlush, msgSync:
 			continue
 		case msgCopyDone, msgCopyFail:
 			r.done = true
@@ -943,11 +953,51 @@ func unescapeCopyText(raw []byte) []byte {
 			out = append(out, '\v')
 		case '\\':
 			out = append(out, '\\')
+		case '0', '1', '2', '3', '4', '5', '6', '7':
+			val := int(raw[i] - '0')
+			for digits := 1; digits < 3 && i+1 < len(raw); digits++ {
+				next := raw[i+1]
+				if next < '0' || next > '7' {
+					break
+				}
+				i++
+				val = (val << 3) | int(next-'0')
+			}
+			out = append(out, byte(val))
+		case 'x':
+			if i+1 < len(raw) {
+				if hi, ok := hexDigitValue(raw[i+1]); ok {
+					i++
+					val := hi
+					if i+1 < len(raw) {
+						if lo, ok := hexDigitValue(raw[i+1]); ok {
+							i++
+							val = (val << 4) | lo
+						}
+					}
+					out = append(out, val)
+					continue
+				}
+			}
+			out = append(out, 'x')
 		default:
 			out = append(out, raw[i])
 		}
 	}
 	return out
+}
+
+func hexDigitValue(b byte) (byte, bool) {
+	switch {
+	case b >= '0' && b <= '9':
+		return b - '0', true
+	case b >= 'a' && b <= 'f':
+		return b - 'a' + 10, true
+	case b >= 'A' && b <= 'F':
+		return b - 'A' + 10, true
+	default:
+		return 0, false
+	}
 }
 
 func decodeCopyTextCell(raw []byte, sc collections.RowColumnDef) (collections.RowValue, error) {
