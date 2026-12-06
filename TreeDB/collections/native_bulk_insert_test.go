@@ -15,6 +15,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"unsafe"
 
 	treedb "github.com/snissn/gomap/TreeDB"
 	backenddb "github.com/snissn/gomap/TreeDB/db"
@@ -1811,10 +1812,10 @@ func TestNativeBulkInsertPreimageTemplateV1LargeValuePayloadNotMischarged(t *tes
 	opts := treedb.OptionsFor(treedb.ProfileNoWALFast, dir)
 	opts.MemtableMode = "cow_btree"
 	limits := treedb.DefaultCOWMemtableLimits()
-	limits.MaxTotalBytes = 8 << 20
-	limits.MaxInFlightBytes = 4 << 20
-	limits.MaxRetiredBytes = 8 << 20
-	limits.MaxGenerationBytes = 2 << 20
+	limits.MaxTotalBytes = 16 << 20
+	limits.MaxInFlightBytes = 8 << 20
+	limits.MaxRetiredBytes = 16 << 20
+	limits.MaxGenerationBytes = 4 << 20
 	opts.COWMemtableLimits = limits
 	opts.BackgroundCheckpointInterval = -1
 	opts.BackgroundCheckpointIdleDuration = -1
@@ -1853,7 +1854,8 @@ func TestNativeBulkInsertPreimageTemplateV1LargeValuePayloadNotMischarged(t *tes
 
 	// Both TD1E envelopes with an 8 KiB value body (tiny 2-field TD1T header)
 	// and TD1H hash-ref docs (zero inline templates) must fit comfortably inside
-	// the 4 MiB MaxInFlightBytes budget.
+	// the 8 MiB MaxInFlightBytes budget (still ~4x smaller than the old ~31 MiB
+	// charge, while covering the maintenance reservation + 6x slotted conversion).
 	parsedSeed, err := parseTemplateV1InsertDocument(seedDoc, false)
 	if err != nil {
 		t.Fatalf("parse seed: %v", err)
@@ -1978,5 +1980,34 @@ func TestNativeBulkInsertTemplateV1ConcurrentExtra32Standalone(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestNativeTemplateConversionChargeCoversSlottedExpansion(t *testing.T) {
+	var sb strings.Builder
+	sb.WriteString(`{"_id":"bools"`)
+	for f := 0; f < 128; f++ {
+		fmt.Fprintf(&sb, `,"b%03d":true`, f)
+	}
+	sb.WriteByte('}')
+	env, err := EncodeTemplateV1DocumentJSON([]byte(sb.String()))
+	if err != nil {
+		t.Fatalf("encode: %v", err)
+	}
+	parsed, err := parseTemplateV1InsertDocument(env, false)
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	hashDoc := env[parsed.hashDocumentOffset:]
+	charge, err := nativeTemplateConversionCharge([][]byte{hashDoc})
+	if err != nil {
+		t.Fatalf("nativeTemplateConversionCharge: %v", err)
+	}
+	// A 128-bool TD1H doc (~164 B) expands to ~392 B slotted plus ~1 KiB
+	// temporary offsets; conversion charge must strictly cover expansion +
+	// arena doubling (6x) + temporary offsets.
+	minExpected := uint64(len(hashDoc))*6 + uint64(len(hashDoc))*uint64(unsafe.Sizeof(int(0)))
+	if charge < minExpected {
+		t.Fatalf("conversion charge=%d < minExpected=%d (hashDoc=%d B)", charge, minExpected, len(hashDoc))
 	}
 }

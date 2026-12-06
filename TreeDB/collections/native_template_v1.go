@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"errors"
+	"runtime"
 	"sync"
 	"unsafe"
 
@@ -97,6 +98,70 @@ func nativeTemplateInsertDocumentParseCharge(raw []byte) (int, uint64, error) {
 		return 0, 0, nil
 	}
 	return nativeTemplateEnvelopeParseCharge(raw)
+}
+
+// nativeTemplateConversionCharge returns a conservative upper bound on the
+// arena, slotted-offset-table expansion, slice-growth doubling, and transient
+// per-worker offset/value scratch allocated while converting non-stored
+// template-v1 documents (TD1H / TD1E) into stored TD1D/TD1S form.
+func nativeTemplateConversionCharge(documents [][]byte) (uint64, error) {
+	var totalBytes uint64
+	var maxDoc uint64
+	var nonStoredCount uint64
+	for _, doc := range documents {
+		if len(doc) >= 4 && doc[0] == 'T' && doc[1] == 'D' && doc[2] == '1' && doc[3] == 'D' {
+			continue
+		}
+		n := uint64(len(doc))
+		if n > ^uint64(0)-totalBytes {
+			return 0, memtable.ErrCOWCapacity
+		}
+		totalBytes += n
+		if n > maxDoc {
+			maxDoc = n
+		}
+		nonStoredCount++
+	}
+	if nonStoredCount == 0 {
+		return 0, nil
+	}
+	// Each 1-byte scalar field can expand by a 2-byte slotted offset entry
+	// (~3x output size); starting from the ~1x arena estimate, doubling growth
+	// can transiently hold old+new buffers (2x + 4x = 6x input). Add 32
+	// bytes/doc for root/slotted headers.
+	if totalBytes > ^uint64(0)/6 {
+		return 0, memtable.ErrCOWCapacity
+	}
+	arenaUpper := totalBytes * 6
+	if nonStoredCount > ^uint64(0)/32 {
+		return 0, memtable.ErrCOWCapacity
+	}
+	headerUpper := nonStoredCount * 32
+	if headerUpper > ^uint64(0)-arenaUpper {
+		return 0, memtable.ErrCOWCapacity
+	}
+	arenaUpper += headerUpper
+	// Transient per-worker offsets ([]int, up to 1 per input byte) + valBuf (up to len(doc)).
+	perDocUnit := uint64(unsafe.Sizeof(int(0))) + 1
+	workers := uint64(1)
+	if len(documents) >= parallelTemplateV1PrepareMin {
+		if w := runtime.GOMAXPROCS(0); w > 1 {
+			if maxW := len(documents) / 1024; w > maxW {
+				w = maxW
+			}
+			if w > 1 {
+				workers = uint64(w)
+			}
+		}
+	}
+	if maxDoc > ^uint64(0)/perDocUnit || maxDoc*perDocUnit > ^uint64(0)/workers {
+		return 0, memtable.ErrCOWCapacity
+	}
+	scratchUpper := maxDoc * perDocUnit * workers
+	if scratchUpper > ^uint64(0)-arenaUpper {
+		return 0, memtable.ErrCOWCapacity
+	}
+	return memtable.COWAllocationCharge(arenaUpper + scratchUpper), nil
 }
 func (r *nativeTemplateResolver) lookupTemplateV1(id uint64) (*templateV1Template, error) {
 	if err := r.admit(memtable.COWAllocationCharge(12)); err != nil {
@@ -244,7 +309,6 @@ func (t *NativeJSONTxn) prepareTemplateDocuments(g *nativeJSONTxnBinding, docume
 	if err = admitNativeInsertArray(len(documents), uint64(unsafe.Sizeof(int(0)))+uint64(unsafe.Sizeof([]byte{})), admit); err != nil {
 		return nil, opts, err
 	}
-	var conversionBytes uint64
 	for _, doc := range documents {
 		_, amount, chargeErr := nativeTemplateInsertDocumentParseCharge(doc)
 		if chargeErr != nil {
@@ -255,15 +319,13 @@ func (t *NativeJSONTxn) prepareTemplateDocuments(g *nativeJSONTxnBinding, docume
 				return nil, opts, err
 			}
 		}
-		if !(len(doc) >= 4 && doc[0] == 'T' && doc[1] == 'D' && doc[2] == '1' && doc[3] == 'D') {
-			if uint64(len(doc)) > ^uint64(0)-conversionBytes {
-				return nil, opts, memtable.ErrCOWCapacity
-			}
-			conversionBytes += uint64(len(doc))
-		}
 	}
-	if conversionBytes > 0 {
-		if err = admit(memtable.COWAllocationCharge(conversionBytes)); err != nil {
+	conversionCharge, err := nativeTemplateConversionCharge(documents)
+	if err != nil {
+		return nil, opts, err
+	}
+	if conversionCharge > 0 {
+		if err = admit(conversionCharge); err != nil {
 			return nil, opts, err
 		}
 	}

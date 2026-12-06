@@ -453,20 +453,32 @@ func prepareNativeBulkInsertPreimage(m *NativeJSONManager, name string, ids, doc
 		plannerOpts.trustedBSONDocuments = true
 	}
 	var tplResolver *nativeBulkTemplateResolver
-	var tplParseCharge uint64
+	var tplPrepareTempCharge uint64
 	if isTemplateV1 {
 		for _, doc := range documents {
 			_, amount, chargeErr := nativeTemplateInsertDocumentParseCharge(doc)
 			if chargeErr != nil {
 				return nil, chargeErr
 			}
-			if amount > ^uint64(0)-tplParseCharge {
+			if amount > ^uint64(0)-tplPrepareTempCharge {
 				return nil, memtable.ErrCOWCapacity
 			}
-			tplParseCharge += amount
+			tplPrepareTempCharge += amount
 		}
-		if tplParseCharge > 0 {
-			if err = admitTemp(tplParseCharge); err != nil {
+		convCharge, convErr := nativeTemplateConversionCharge(documents)
+		if convErr != nil {
+			return nil, convErr
+		}
+		baseDocCharge := memtable.COWAllocationCharge(totalDocBytes)
+		if convCharge > baseDocCharge {
+			extraConv := convCharge - baseDocCharge
+			if extraConv > ^uint64(0)-tplPrepareTempCharge {
+				return nil, memtable.ErrCOWCapacity
+			}
+			tplPrepareTempCharge += extraConv
+		}
+		if tplPrepareTempCharge > 0 {
+			if err = admitTemp(tplPrepareTempCharge); err != nil {
 				return nil, err
 			}
 		}
@@ -493,15 +505,15 @@ func prepareNativeBulkInsertPreimage(m *NativeJSONManager, name string, ids, doc
 		if len(tplRecords) > 0 {
 			return nil, nil
 		}
-		// Release dead temporary inline-template parse admission immediately
-		// before index extraction and WAL payload encoding.
-		if tplParseCharge > 0 && tplParseCharge <= tempCharge && tplParseCharge <= p.charge {
-			tempCharge -= tplParseCharge
-			nextCharge := p.charge - tplParseCharge
+		// Release dead temporary inline-template parse & conversion-growth
+		// admission immediately before index extraction and WAL payload encoding.
+		if tplPrepareTempCharge > 0 && tplPrepareTempCharge <= tempCharge && tplPrepareTempCharge <= p.charge {
+			tempCharge -= tplPrepareTempCharge
+			nextCharge := p.charge - tplPrepareTempCharge
 			if resizeErr := p.lease.Resize(nextCharge); resizeErr == nil {
 				p.charge = nextCharge
 			}
-			tplParseCharge = 0
+			tplPrepareTempCharge = 0
 		}
 		if preparedResolver != nil {
 			plannerOpts.templateResolver = preparedResolver
