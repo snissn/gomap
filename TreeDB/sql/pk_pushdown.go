@@ -1,7 +1,6 @@
 package sql
 
 import (
-	"fmt"
 	"math"
 	"strings"
 
@@ -46,51 +45,12 @@ func encodeFloat64PKID(f float64) []byte {
 
 // EncodeRowPrimaryKeyID encodes a non-null RowSchema primary key (or declared
 // _id) value into canonical, UTF-8-safe, byte-order-preserving _id bytes.
-//
-// Numeric types (INT/BIGINT, UINT64, FLOAT64) use fixed-width 16-byte
-// lowercase ASCII hex with order-preserving bit transforms so primary B+Tree
-// range scans (WHERE pk >= $1 AND pk < $2 ORDER BY pk [ASC|DESC]) preserve
-// exact SQL numeric ordering without a redundant secondary index.
 func EncodeRowPrimaryKeyID(col collections.RowColumnDef, v collections.RowValue) ([]byte, error) {
-	label := "ID column"
-	if col.PrimaryKey {
-		label = "PRIMARY KEY column"
-	}
-	if v.IsNull {
-		return nil, fmt.Errorf("treedb/sql: %s %q cannot be NULL", label, col.Name)
-	}
-	switch col.Type {
-	case collections.RowColInt64:
-		return encodeInt64PKID(v.Int64), nil
-	case collections.RowColUint64:
-		return encodeUint64PKID(v.Uint64), nil
-	case collections.RowColString:
-		if len(v.String) == 0 {
-			return nil, fmt.Errorf("treedb/sql: %s %q cannot be empty", label, col.Name)
-		}
-		return []byte(v.String), nil
-	case collections.RowColBytes:
-		if len(v.Bytes) == 0 {
-			return nil, fmt.Errorf("treedb/sql: %s %q cannot be empty", label, col.Name)
-		}
-		return append([]byte(nil), v.Bytes...), nil
-	case collections.RowColFloat64:
-		if math.IsNaN(v.Float64) || math.IsInf(v.Float64, 0) {
-			return nil, fmt.Errorf("treedb/sql: %s %q cannot be NaN or Inf", label, col.Name)
-		}
-		return encodeFloat64PKID(v.Float64), nil
-	case collections.RowColBool:
-		if v.Bool {
-			return []byte("true"), nil
-		}
-		return []byte("false"), nil
-	default:
-		return nil, fmt.Errorf("treedb/sql: %s %q of type %s cannot be converted to row ID", label, col.Name, col.Type)
-	}
+	return collections.EncodeRowPrimaryKeyID(col, v)
 }
 
 func rowSchemaPrimaryKeyColumn(schema *collections.RowSchema) (collections.RowColumnDef, bool) {
-	if schema == nil {
+	if schema == nil || !schema.OrderedPrimaryKeyIDs {
 		return collections.RowColumnDef{}, false
 	}
 	for _, col := range schema.Columns {

@@ -711,7 +711,10 @@ func ExecCreateTable(ctx context.Context, mgr *collections.CollectionManager, st
 				PrimaryKey: col.PrimaryKey,
 			}
 		}
-		return &collections.RowSchema{Columns: cols}
+		return &collections.RowSchema{
+			Columns:              cols,
+			OrderedPrimaryKeyIDs: hasPrimaryKey && pkColName != "_id",
+		}
 	}
 
 	usedVectorDim := false

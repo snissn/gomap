@@ -360,3 +360,190 @@ func TestSQLPrimaryKeyPushdown_PointUpdateDeleteAndTxn(t *testing.T) {
 		t.Fatalf("post-commit SELECT _id=k6 cnt=%d err=%v want 0", cnt, err)
 	}
 }
+
+func TestSQLPrimaryKeyPushdown_ReopenPersistenceAndNativeContract(t *testing.T) {
+	// 1. Close + reopen persistence for encoded numeric PKs and pushdown routes.
+	t.Run("reopen_persistence", func(t *testing.T) {
+		dir := t.TempDir()
+		mgr1, cleanup1 := openNonWALBackendTestManager(t, dir)
+		db1 := tdbsql.OpenDB(mgr1)
+		if _, err := db1.Exec(`CREATE TABLE persist_pk (id BIGINT NOT NULL PRIMARY KEY, val TEXT NOT NULL) ENGINE = row`); err != nil {
+			t.Fatalf("CREATE TABLE persist_pk: %v", err)
+		}
+		for _, id := range []int64{math.MinInt64, -100, -2, -1, 0, 1, 2, 10, 100, math.MaxInt64} {
+			if _, err := db1.Exec(`INSERT INTO persist_pk (id, val) VALUES ($1, $2)`, id, fmt.Sprintf("v_%d", id)); err != nil {
+				t.Fatalf("INSERT %d: %v", id, err)
+			}
+		}
+		if err := mgr1.FlushAll(); err != nil {
+			t.Fatalf("FlushAll: %v", err)
+		}
+		if err := db1.Close(); err != nil {
+			t.Fatalf("db1.Close: %v", err)
+		}
+		cleanup1()
+
+		mgr2, cleanup2 := openNonWALBackendTestManager(t, dir)
+		defer cleanup2()
+		db2 := tdbsql.OpenDB(mgr2)
+		defer func() { _ = db2.Close() }()
+
+		col, err := mgr2.OpenCollection("persist_pk")
+		if err != nil {
+			t.Fatalf("OpenCollection after reopen: %v", err)
+		}
+		if col.Meta().Options.RowSchema == nil || !col.Meta().Options.RowSchema.OrderedPrimaryKeyIDs {
+			t.Fatalf("expected OrderedPrimaryKeyIDs=true to persist across reopen")
+		}
+
+		// Point lookup after reopen hits RoutePrimaryKeyRange with PrimaryDocsRead == 1.
+		stmt, err := tdbsql.Parse(`SELECT id, val FROM persist_pk WHERE id = $1`)
+		if err != nil {
+			t.Fatalf("Parse: %v", err)
+		}
+		cs, err := tdbsql.CompileSelect(col, mgr2, stmt.(*tdbsql.SelectStmt), []tdbsql.ParamValue{{Val: query.Int64Value(-2)}}, query.QueryOptions{})
+		if err != nil {
+			t.Fatalf("CompileSelect: %v", err)
+		}
+		res, err := cs.Plan.Execute(context.Background())
+		if err != nil {
+			t.Fatalf("Execute: %v", err)
+		}
+		if cs.Plan.Explain().Route != query.RoutePrimaryKeyRange || res.Stats.PrimaryDocsRead != 1 {
+			t.Fatalf("reopen point seek route=%s read=%d want primary_key_range/1", cs.Plan.Explain().Route, res.Stats.PrimaryDocsRead)
+		}
+		if len(res.Rows) != 1 || res.Rows[0].Values[0].I64 != -2 || res.Rows[0].Values[1].AsString() != "v_-2" {
+			t.Fatalf("reopen point seek rows=%+v", res.Rows)
+		}
+
+		// Range scan spanning negative -> positive after reopen preserves numeric order.
+		rows, err := db2.Query(`SELECT id FROM persist_pk WHERE id >= -2 AND id <= 10 ORDER BY id`)
+		if err != nil {
+			t.Fatalf("reopen range query: %v", err)
+		}
+		var gotIDs []int64
+		for rows.Next() {
+			var id int64
+			if err := rows.Scan(&id); err != nil {
+				t.Fatalf("Scan: %v", err)
+			}
+			gotIDs = append(gotIDs, id)
+		}
+		_ = rows.Close()
+		wantIDs := []int64{-2, -1, 0, 1, 2, 10}
+		if len(gotIDs) != len(wantIDs) {
+			t.Fatalf("reopen range ids=%v want %v", gotIDs, wantIDs)
+		}
+		for i := range wantIDs {
+			if gotIDs[i] != wantIDs[i] {
+				t.Fatalf("reopen range ids[%d]=%d want %d", i, gotIDs[i], wantIDs[i])
+			}
+		}
+
+		// Point UPDATE and DELETE after reopen work cleanly.
+		if _, err := db2.Exec(`UPDATE persist_pk SET val = 'after_reopen' WHERE id = $1`, int64(10)); err != nil {
+			t.Fatalf("reopen UPDATE: %v", err)
+		}
+		var gotVal string
+		if err := db2.QueryRow(`SELECT val FROM persist_pk WHERE id = 10`).Scan(&gotVal); err != nil || gotVal != "after_reopen" {
+			t.Fatalf("reopen SELECT updated val=%q err=%v", gotVal, err)
+		}
+		if _, err := db2.Exec(`DELETE FROM persist_pk WHERE id = $1`, int64(math.MinInt64)); err != nil {
+			t.Fatalf("reopen DELETE: %v", err)
+		}
+		var cnt int64
+		if err := db2.QueryRow(`SELECT COUNT(*) FROM persist_pk WHERE id = $1`, int64(math.MinInt64)).Scan(&cnt); err != nil || cnt != 0 {
+			t.Fatalf("reopen post-delete cnt=%d err=%v want 0", cnt, err)
+		}
+	})
+
+	// 2. Native RowSchema collection WITHOUT OrderedPrimaryKeyIDs: arbitrary _id
+	// must NOT be missed by SQL WHERE id = 42 or point UPDATE/DELETE.
+	t.Run("native_unverified_pk_id_does_not_pushdown", func(t *testing.T) {
+		mgr, cleanup := openNonWALBackendTestManager(t, t.TempDir())
+		defer cleanup()
+		db := tdbsql.OpenDB(mgr)
+		defer func() { _ = db.Close() }()
+
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+			Name: "native_custom_id",
+			Options: collections.CollectionOptions{
+				Engine:         collections.EngineRow,
+				DocumentFormat: collections.DocumentFormatTemplateV1,
+				RowSchema: &collections.RowSchema{
+					Columns: []collections.RowColumnDef{
+						{Name: "id", Type: collections.RowColInt64, PrimaryKey: true},
+						{Name: "val", Type: collections.RowColString},
+					},
+					OrderedPrimaryKeyIDs: false,
+				},
+			},
+		}); err != nil {
+			t.Fatalf("CreateCollection: %v", err)
+		}
+		col, err := mgr.OpenCollection("native_custom_id")
+		if err != nil {
+			t.Fatalf("OpenCollection: %v", err)
+		}
+		if _, err := col.InsertRowBatch(
+			[][]byte{[]byte("native-id")},
+			[][]collections.RowValue{{collections.RowInt64(42), collections.RowString("hello")}},
+		); err != nil {
+			t.Fatalf("InsertRowBatch: %v", err)
+		}
+
+		var got string
+		if err := db.QueryRow(`SELECT val FROM native_custom_id WHERE id = 42`).Scan(&got); err != nil || got != "hello" {
+			t.Fatalf("SELECT WHERE id = 42 on unverified native ID got=%q err=%v want hello", got, err)
+		}
+		if res, err := db.Exec(`UPDATE native_custom_id SET val = 'updated' WHERE id = 42`); err != nil {
+			t.Fatalf("UPDATE WHERE id = 42: %v", err)
+		} else if aff, _ := res.RowsAffected(); aff != 1 {
+			t.Fatalf("UPDATE WHERE id = 42 affected=%d want 1", aff)
+		}
+		if res, err := db.Exec(`DELETE FROM native_custom_id WHERE id = 42`); err != nil {
+			t.Fatalf("DELETE WHERE id = 42: %v", err)
+		} else if aff, _ := res.RowsAffected(); aff != 1 {
+			t.Fatalf("DELETE WHERE id = 42 affected=%d want 1", aff)
+		}
+	})
+
+	// 3. Collection WITH OrderedPrimaryKeyIDs=true enforces the contract on native
+	// InsertRowBatch and PatchRow fail-closed.
+	t.Run("ordered_pk_contract_enforced_on_native_writes", func(t *testing.T) {
+		mgr, cleanup := openNonWALBackendTestManager(t, t.TempDir())
+		defer cleanup()
+		db := tdbsql.OpenDB(mgr)
+		defer func() { _ = db.Close() }()
+
+		if _, err := db.Exec(`CREATE TABLE strict_pk (id BIGINT NOT NULL PRIMARY KEY, val TEXT NOT NULL) ENGINE = row`); err != nil {
+			t.Fatalf("CREATE TABLE strict_pk: %v", err)
+		}
+		col, err := mgr.OpenCollection("strict_pk")
+		if err != nil {
+			t.Fatalf("OpenCollection: %v", err)
+		}
+		if _, err := col.InsertRowBatch(
+			[][]byte{[]byte("native-id")},
+			[][]collections.RowValue{{collections.RowInt64(42), collections.RowString("bad")}},
+		); err == nil {
+			t.Fatalf("expected InsertRowBatch to reject mismatched ID when OrderedPrimaryKeyIDs=true")
+		}
+		goodID, err := collections.EncodeRowPrimaryKeyID(
+			collections.RowColumnDef{Name: "id", Type: collections.RowColInt64, PrimaryKey: true},
+			collections.RowInt64(42),
+		)
+		if err != nil {
+			t.Fatalf("EncodeRowPrimaryKeyID: %v", err)
+		}
+		if _, err := col.InsertRowBatch(
+			[][]byte{goodID},
+			[][]collections.RowValue{{collections.RowInt64(42), collections.RowString("good")}},
+		); err != nil {
+			t.Fatalf("InsertRowBatch with canonical encoded ID failed: %v", err)
+		}
+		if _, _, err := col.PatchRow(goodID, []collections.RowFieldPatch{{Column: "id", Value: collections.RowInt64(99)}}); err == nil {
+			t.Fatalf("expected PatchRow to reject primary_key mutation when OrderedPrimaryKeyIDs=true")
+		}
+	})
+}
