@@ -249,7 +249,11 @@ func executeMultiShard2PC(ctx context.Context, provider ClusterMultiShardTxnProv
 		maxConc = n
 	}
 	sem := make(chan struct{}, maxConc)
-	var wg sync.WaitGroup
+	var (
+		wg           sync.WaitGroup
+		firstErrOnce sync.Once
+		firstPrepErr error
+	)
 	for i, gid := range groupIDs {
 		sb := byGroup[gid]
 		wg.Add(1)
@@ -260,6 +264,7 @@ func executeMultiShard2PC(ctx context.Context, provider ClusterMultiShardTxnProv
 			r, err := provider.PrepareShardTransaction(prepCtx, txnID, batch.groupID, batch.term, batch.writes)
 			if err != nil {
 				prepErrs[idx] = err
+				firstErrOnce.Do(func() { firstPrepErr = err })
 				cancelPrep()
 				return
 			}
@@ -268,11 +273,12 @@ func executeMultiShard2PC(ctx context.Context, provider ClusterMultiShardTxnProv
 	}
 	wg.Wait()
 
-	var firstPrepErr error
-	for _, err := range prepErrs {
-		if err != nil {
-			firstPrepErr = err
-			break
+	if firstPrepErr == nil {
+		for _, err := range prepErrs {
+			if err != nil {
+				firstPrepErr = err
+				break
+			}
 		}
 	}
 

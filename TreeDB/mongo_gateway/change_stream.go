@@ -879,6 +879,9 @@ func (c *mongoChangeStreamCursor) drainMultiGroupImmediateIntoLocked(ctx context
 		} else {
 			ev, ctok, ok, err = c.multiGroup.TryNext(ctx)
 			if err != nil {
+				if len(batch) > 0 {
+					break
+				}
 				return nil, c.lastCompositeToken.Clone(), err
 			}
 			if !ok {
