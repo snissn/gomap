@@ -5793,3 +5793,70 @@ Its OPFS inode names and namespace journal are an adapter format, not a POSIX
 database directory. Its buffering is not shared-backed mmap; dirty index bytes
 are transferred at the existing pager fences. See the example for its limited
 write, recovery, and compatibility claims.
+
+## Object-Storage Snapshot Manifest & Disk Block Cache (`TreeDB/objstore`)
+
+`TreeDB/objstore` defines a zero-external-SDK persisted snapshot format and
+local range-block cache for serving read-only TreeDB snapshots over HTTP/S3/R2
+or local filesystem backends with zero local `.log` or `.tca` files.
+
+### `SnapshotManifest` JSON layout and versioning
+
+Published manifests are UTF-8 JSON documents with additive fields compatible
+with `TreeDB/readonly` WASM/OPFS `release/manifest.json` conventions:
+
+- `schema_version` (`int`, required): currently `1`. Readers fail closed on unknown versions.
+- `snapshot_id` (`string`, required): safe path-component snapshot identifier (defaults to `<YYYYMMDDTHHMMSSZ>-<meta_sha256[:12]>`).
+- `created_at_utc` (`string`): RFC3339 UTC publication timestamp.
+- `meta_file` (`string`, required): prefix-relative key of the metadata archive (`snapshots/<snapshot_id>/meta.tar.zst`).
+- `meta_sha256` (`string`, required): 64-character lowercase hex SHA-256 of `meta_file`.
+- `meta_bytes` (`int64`, required, `> 0`): exact byte length of `meta_file`.
+- `block_size` (`int64`): recommended byte-range block alignment (defaults to `131072` / `128 KiB`).
+- `remote_segments` (`[]RemoteObjectRef`, optional): immutable `value_vlog/*.log` and `leaf_vlog/*.log` segments.
+- `remote_column_assets` (`[]RemoteObjectRef`, optional): immutable `column_assets/**/*.tca` typed-column / vector-graph asset files.
+
+Each `RemoteObjectRef` records:
+- `path`: DB-relative slash path (e.g. `value_vlog/value-l0-000001.log`, `leaf_vlog/value-l255-000001.log`, or `column_assets/<ns>/assets/segments/segment-000001.tca`).
+- `object_key`: content-addressed immutable object key under the backend prefix: `objects/<sha256[:2]>/<sha256>/<base>`.
+- `bytes`: exact immutable byte length.
+- `sha256`: 64-character lowercase hex SHA-256 of the object bytes.
+- `etag` (`string`, optional): backend ETag captured at publish time when available.
+
+### Metadata archive (`.tar.zst`) and excluded runtime files
+
+- `meta.tar.zst` packages the full non-`.log` / non-`.tca` TreeDB metadata tree (such as `index.db`, `format.json`, manifests, and `lenidx`) as a deterministic PAX tar archive (entries sorted lexicographically by slash-relative path, zeroed timestamps, mode `0644`) compressed with single-threaded zstd (`zstd.WithEncoderConcurrency(1)`).
+- Local runtime/ephemeral paths excluded from publication: `wal/`, `LOCK`, `INIT.LOCK`, `.objstore_valid.json`, and `*.tmp`.
+- Extraction rejects absolute paths, `..` traversal, non-regular/non-directory tar members (such as symlinks or devices), and enforces an `8 GiB` total unpacked byte ceiling.
+
+### Publication, open ordering, and integrity checks
+
+1. **Publish (`PublishSnapshot`):**
+   - Runs `d.Checkpoint()` (when `d != nil`) to establish a quiesced durable boundary.
+   - Builds deterministic `meta.tar.zst` and computes `meta_sha256` / `meta_bytes`.
+   - Uploads each immutable `.log` and `.tca` object to `objects/<sha256[:2]>/<sha256>/<base>` with `Stat` + byte-size deduplication.
+   - Uploads `snapshots/<snapshot_id>/meta.tar.zst`.
+   - Publishes the immutable versioned manifest `snapshots/<snapshot_id>/manifest.json` **before** atomically updating the mutable pointer `manifest.json`.
+2. **Open (`OpenRemoteSnapshot` / `OpenRemoteBackend`):**
+   - Fetches and validates `manifest.json`.
+   - Checks the local validity marker `.objstore_valid.json` (`{"snapshot_id", "meta_sha256", "manifest_sha256"}`). Existing local index metadata is reused only when all three fields match.
+   - On miss or mismatch: deletes any stale `.objstore_valid.json`, downloads `meta_file`, verifies exact `meta_bytes` and `meta_sha256` before unpacking into a sibling staging directory, runs `db.RebindDurableRootSnapshotLayoutWithRemotePathsV1(ctx, stageDir, "", remotePathSet)`, and swaps the staged directory into `localIndexDir`.
+   - Wires `Options.ValueLog.RemoteSegments` and `Options.RemoteColumnAssets` into read-only `treedb.Open` / `treedb.OpenBackend`.
+   - Writes `.objstore_valid.json` via atomic temporary-file rename **only after open succeeds**; on open failure, readers are closed and no validity marker is left behind.
+3. **HTTP 206 Range verification (`HTTPBackend.GetRangeVerified`):**
+   - Forces `Accept-Encoding: identity` on all Range GETs (overriding any caller-supplied `Accept-Encoding`).
+   - Requires HTTP `206 Partial Content`, empty or `identity` `Content-Encoding`, and a valid `Content-Range: bytes <start>-<end>/<total>` with `start == offset` and `total == expectedSize`.
+   - Enforces `ETag` consistency across reads (pinning the first observed ETag when not supplied by the manifest).
+   - Returns `ErrRemoteSnapshotStale` on HTTP `404`, HTTP `416`, non-`206`, `Content-Range` mismatch, `ETag` drift, or short/mismatched body length **before** populating RAM or disk caches.
+
+### Persistent `DiskRangeBlockCache` binary layout
+
+Cached blocks are addressed strictly by `(segmentSHA256, blockSize, blockIdx)`
+(never by relative path) so cross-rebuild filename reuse and differing block
+alignments cannot alias or poison cached bytes:
+
+- **On-disk path:** `<cacheDir>/<sha256[:2]>/<sha256>/b<blockSize>/blk-<blockIdx>.bin`
+- **Binary record layout:**
+  - Bytes `0..3`: 4-byte ASCII magic/version header `"TDB1"`.
+  - Bytes `4..7`: little-endian `uint32` CRC-32C (Castagnoli) checksum over bytes `8..end`, computed via `TreeDB/internal/crc.ChecksumCastagnoli`.
+  - Bytes `8..end`: raw immutable block payload bytes.
+- **Durability and corruption handling:** Writes use an atomic temporary-file rename in the block's parent directory. On read, any file that is missing, shorter than 8 bytes, has a mismatched magic header, or fails CRC-32C verification is removed best-effort and treated as a cache miss so the caller falls back cleanly to a verified remote Range fetch.
