@@ -12,9 +12,11 @@ import (
 	"path/filepath"
 	"runtime/debug"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	treedb "github.com/snissn/gomap/TreeDB"
 	treedbdb "github.com/snissn/gomap/TreeDB/db"
@@ -1005,6 +1007,27 @@ func buildTruncFixture(t testing.TB, sc truncScenario, stress bool) truncFixture
 	if err := db.Checkpoint(); err != nil {
 		t.Fatalf("%s: p1 Checkpoint: %v", sc.name, err)
 	}
+	// Dictionary training and publication run asynchronously; wait for an
+	// active dictionary before writing Phase 2 coverage records so Dict
+	// scenarios deterministically emit compressed value_vlog frames.
+	if sc.codec.compression == treedb.ValueLogCompressionDict {
+		deadline := time.Now().Add(10 * time.Second)
+		publishedDictID := uint64(0)
+		for time.Now().Before(deadline) {
+			if stats := db.Stats(); stats != nil {
+				if rawID := stats["treedb.cache.vlog_dict.last_applied_dict_id"]; rawID != "" && rawID != "0" {
+					if parsed, parseErr := strconv.ParseUint(rawID, 10, 64); parseErr == nil && parsed > 0 {
+						publishedDictID = parsed
+						break
+					}
+				}
+			}
+			time.Sleep(25 * time.Millisecond)
+		}
+		if publishedDictID == 0 {
+			t.Fatalf("%s: dictionary did not publish within 10s (stats=%v)", sc.name, db.Stats())
+		}
+	}
 	// Checkpoint #1 is the floor for metaSlotOracle (allows fallback to slot 0).
 	metaSlotOracle.RecordBarrier("p1/Checkpoint")
 	ckpt1Model := metaSlotOracle.Current().Clone()
@@ -1256,7 +1279,30 @@ func runTruncScenarioMatrix(t *testing.T, sc truncScenario, stress bool) {
 		t.Fatalf("%s: expected >=1 non-empty value_vlog segment in closedDir", sc.name)
 	}
 	wantCompressed := sc.codec.compression != treedb.ValueLogCompressionOff
+	targetHasExpectedFlags := func(tgt truncTarget) bool {
+		raw, rErr := os.ReadFile(filepath.Join(fx.closedDir, tgt.relPath))
+		if rErr != nil {
+			return false
+		}
+		recs := parseVLogRecords(raw)
+		if len(recs) == 0 {
+			return false
+		}
+		rec := selectPreferredVLogRecord(recs, wantCompressed, sc.encrypted)
+		if sc.encrypted && rec.frameFlags&valuelog.FrameFlagEncrypted == 0 {
+			return false
+		}
+		if wantCompressed && rec.frameFlags&valuelog.FrameFlagCompressed == 0 {
+			return false
+		}
+		return true
+	}
 	sort.Slice(vlogTargets, func(i, j int) bool {
+		iMatch := targetHasExpectedFlags(vlogTargets[i])
+		jMatch := targetHasExpectedFlags(vlogTargets[j])
+		if iMatch != jMatch {
+			return iMatch
+		}
 		iMain := strings.Contains(filepath.ToSlash(vlogTargets[i].relPath), "value_vlog/")
 		jMain := strings.Contains(filepath.ToSlash(vlogTargets[j].relPath), "value_vlog/")
 		if iMain != jMain {
