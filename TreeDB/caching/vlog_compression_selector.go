@@ -34,15 +34,21 @@ const (
 	vlogWriteOff vlogCompressionWriteMode = iota
 	vlogWriteBlock
 	vlogWriteDict
+	vlogWriteDictLZ4
 )
 
-const vlogCompressionWriteModeCount = int(vlogWriteDict) + 1
+const vlogCompressionWriteModeCount = int(vlogWriteDictLZ4) + 1
+
+func isVlogWriteDictMode(mode vlogCompressionWriteMode) bool {
+	return mode == vlogWriteDict || mode == vlogWriteDictLZ4
+}
 
 type vlogAutoCandidate uint8
 
 const (
 	vlogAutoCandidateOff vlogAutoCandidate = iota
 	vlogAutoCandidateDict
+	vlogAutoCandidateDictLZ4
 	vlogAutoCandidateBlockSnappy
 	vlogAutoCandidateBlockLZ4
 	vlogAutoCandidateBlockZSTD
@@ -75,7 +81,7 @@ const (
 
 var (
 	vlogAutoCandidatesNoDict   = [...]vlogAutoCandidate{vlogAutoCandidateOff, vlogAutoCandidateBlockSnappy, vlogAutoCandidateBlockLZ4, vlogAutoCandidateBlockZSTD}
-	vlogAutoCandidatesWithDict = [...]vlogAutoCandidate{vlogAutoCandidateOff, vlogAutoCandidateBlockSnappy, vlogAutoCandidateBlockLZ4, vlogAutoCandidateBlockZSTD, vlogAutoCandidateDict}
+	vlogAutoCandidatesWithDict = [...]vlogAutoCandidate{vlogAutoCandidateOff, vlogAutoCandidateBlockSnappy, vlogAutoCandidateBlockLZ4, vlogAutoCandidateBlockZSTD, vlogAutoCandidateDictLZ4, vlogAutoCandidateDict}
 	vlogSelectorBlockCodecs    = [...]valuelog.BlockCodec{valuelog.BlockCodecSnappy, valuelog.BlockCodecLZ4, valuelog.BlockCodecZSTD}
 )
 
@@ -308,6 +314,25 @@ func (s *vlogCompressionSelector) seedDictCandidate(ratio float64) {
 	}
 	s.metrics[vlogAutoCandidateDict] = m
 	s.seededCandidates[vlogAutoCandidateDict] = true
+
+	// Also seed LZ4-dict with a slightly conservative ratio hint so exploration
+	// probes both ZSTD-dict and LZ4-dict when a dictionary is published.
+	lz4Ratio := normalizeMetricRatio(ratio * 1.12)
+	if lz4Ratio > 0.97 {
+		lz4Ratio = 0.97
+	}
+	ml := s.metrics[vlogAutoCandidateDictLZ4]
+	if ml.samples == 0 || lz4Ratio < normalizeMetricRatio(ml.ratio) {
+		ml.ratio = lz4Ratio
+	}
+	if ml.throughput <= 0 {
+		ml.throughput = 1.0
+	}
+	if ml.samples == 0 {
+		ml.samples = 1
+	}
+	s.metrics[vlogAutoCandidateDictLZ4] = ml
+	s.seededCandidates[vlogAutoCandidateDictLZ4] = true
 }
 
 func (s *vlogCompressionSelector) normalizeLargePayloadCandidate(c vlogAutoCandidate, unitPayloadBytes int) vlogAutoCandidate {
@@ -340,13 +365,31 @@ func (s *vlogCompressionSelector) normalizeLargePayloadCandidate(c vlogAutoCandi
 	return c
 }
 
-func (s *vlogCompressionSelector) shouldPreferLargePayloadDict(dictAvailable bool, unitPayloadBytes int) bool {
+func isDictCandidate(c vlogAutoCandidate) bool {
+	return c == vlogAutoCandidateDict || c == vlogAutoCandidateDictLZ4
+}
+
+func (s *vlogCompressionSelector) shouldPreferLargePayloadDict(dictAvailable bool, unitPayloadBytes int) (vlogAutoCandidate, bool) {
 	if s == nil || !dictAvailable || unitPayloadBytes < largePayloadDictPreferMinPayloadBytes {
-		return false
+		return vlogAutoCandidateOff, false
 	}
-	dict := s.metric(vlogAutoCandidateDict)
-	if dict.samples < largePayloadDictPreferMinSamples {
-		return false
+	bestDictCand := vlogAutoCandidateOff
+	bestDictScore := -1.0
+	var dict vlogCandidateMetrics
+	for _, cand := range []vlogAutoCandidate{vlogAutoCandidateDict, vlogAutoCandidateDictLZ4} {
+		m := s.metric(cand)
+		if m.samples < largePayloadDictPreferMinSamples {
+			continue
+		}
+		sc := s.candidateScore(cand)
+		if bestDictCand == vlogAutoCandidateOff || sc > bestDictScore {
+			bestDictCand = cand
+			bestDictScore = sc
+			dict = m
+		}
+	}
+	if bestDictCand == vlogAutoCandidateOff {
+		return vlogAutoCandidateOff, false
 	}
 	bestBlock := s.metric(vlogAutoCandidateBlockSnappy)
 	for _, candidate := range []vlogAutoCandidate{vlogAutoCandidateBlockLZ4, vlogAutoCandidateBlockZSTD} {
@@ -361,22 +404,31 @@ func (s *vlogCompressionSelector) shouldPreferLargePayloadDict(dictAvailable boo
 	strongRelative := bestBlock.samples >= largePayloadDictPreferMinSamples &&
 		dict.ratio <= bestBlock.ratio*largePayloadDictPreferRelRatioMax
 	if !strongAbsolute && !strongRelative {
-		return false
+		return vlogAutoCandidateOff, false
 	}
 	if bestBlock.samples < largePayloadDictPreferMinSamples {
-		return strongAbsolute && throughputRatioAboveGate(dict.throughput, s.offThroughput(), vlogAutoThroughputParityRatioGate)
+		if strongAbsolute && throughputRatioAboveGate(dict.throughput, s.offThroughput(), vlogAutoThroughputParityRatioGate) {
+			return bestDictCand, true
+		}
+		return vlogAutoCandidateOff, false
 	}
 	if !throughputRatioAboveGate(dict.throughput, bestBlock.throughput, vlogAutoThroughputParityRatioGate) {
-		return false
+		return vlogAutoCandidateOff, false
 	}
 
 	switch s.policy {
 	case vlogAutoThroughput:
-		return dict.ratio <= bestBlock.ratio*largePayloadDictPreferHugeRelRatioMax || dict.throughput >= bestBlock.throughput*1.03
+		if dict.ratio <= bestBlock.ratio*largePayloadDictPreferHugeRelRatioMax || dict.throughput >= bestBlock.throughput*1.03 {
+			return bestDictCand, true
+		}
+		return vlogAutoCandidateOff, false
 	case vlogAutoBalanced:
-		return dict.ratio <= bestBlock.ratio*largePayloadDictPreferHugeRelRatioMax || dict.throughput >= bestBlock.throughput*1.03
+		if dict.ratio <= bestBlock.ratio*largePayloadDictPreferHugeRelRatioMax || dict.throughput >= bestBlock.throughput*1.03 {
+			return bestDictCand, true
+		}
+		return vlogAutoCandidateOff, false
 	default:
-		return true
+		return bestDictCand, true
 	}
 }
 
@@ -386,6 +438,8 @@ func (c vlogAutoCandidate) suffix() string {
 		return "off"
 	case vlogAutoCandidateDict:
 		return "dict"
+	case vlogAutoCandidateDictLZ4:
+		return "dict_lz4"
 	case vlogAutoCandidateBlockSnappy:
 		return "block_snappy"
 	case vlogAutoCandidateBlockLZ4:
@@ -412,6 +466,8 @@ func candidateFromWriteMode(mode vlogCompressionWriteMode, codec valuelog.BlockC
 	switch mode {
 	case vlogWriteDict:
 		return vlogAutoCandidateDict
+	case vlogWriteDictLZ4:
+		return vlogAutoCandidateDictLZ4
 	case vlogWriteBlock:
 		return blockCandidateFromCodec(codec)
 	default:
@@ -423,6 +479,8 @@ func candidateWriteMode(c vlogAutoCandidate, seed valuelog.BlockCodec) (vlogComp
 	switch c {
 	case vlogAutoCandidateDict:
 		return vlogWriteDict, normalizeSelectorBlockCodec(seed)
+	case vlogAutoCandidateDictLZ4:
+		return vlogWriteDictLZ4, valuelog.BlockCodecLZ4
 	case vlogAutoCandidateBlockLZ4:
 		return vlogWriteBlock, valuelog.BlockCodecLZ4
 	case vlogAutoCandidateBlockZSTD:
@@ -440,6 +498,8 @@ func vlogWriteModeSuffix(mode vlogCompressionWriteMode) string {
 		return "block"
 	case vlogWriteDict:
 		return "dict"
+	case vlogWriteDictLZ4:
+		return "dict_lz4"
 	default:
 		return "off"
 	}
@@ -766,6 +826,9 @@ func (s *vlogCompressionSelector) metric(c vlogAutoCandidate) vlogCandidateMetri
 		case vlogAutoCandidateDict:
 			m.ratio = 0.92
 			m.throughput = 0.9
+		case vlogAutoCandidateDictLZ4:
+			m.ratio = 0.91
+			m.throughput = 0.94
 		case vlogAutoCandidateBlockLZ4:
 			m.ratio = 0.92
 			m.throughput = 0.95
@@ -939,7 +1002,7 @@ func (s *vlogCompressionSelector) preferredExplorationCandidate(dictAvailable bo
 		}
 		m := s.metric(c)
 		samples := m.samples
-		if c == vlogAutoCandidateDict && s.seededCandidates[vlogAutoCandidateDict] {
+		if isDictCandidate(c) && s.seededCandidates[c] {
 			samples = 0
 		}
 		score := s.candidateScore(c)
@@ -994,12 +1057,12 @@ func (s *vlogCompressionSelector) skipExplorationCandidate(current vlogAutoCandi
 
 func (s *vlogCompressionSelector) maybeSwitch(target vlogAutoCandidate, rawBytes uint64, dictAvailable bool) vlogAutoCandidate {
 	current := s.currentCandidate
-	if current == vlogAutoCandidateDict && !dictAvailable {
+	if isDictCandidate(current) && !dictAvailable {
 		current = blockCandidateFromCodec(s.seedCodec)
 		s.currentCandidate = current
 		s.modeBytes = 0
 	}
-	if target == vlogAutoCandidateDict && !dictAvailable {
+	if isDictCandidate(target) && !dictAvailable {
 		target = blockCandidateFromCodec(s.seedCodec)
 	}
 	if current == target {
@@ -1068,6 +1131,7 @@ func newVlogCompressionSelectorWithSeed(policy vlogAutoPolicy, holdBytes, probeB
 		metrics: [vlogAutoCandidateCount]vlogCandidateMetrics{
 			vlogAutoCandidateOff:         {ratio: 1.0, throughput: 1.0, samples: 1},
 			vlogAutoCandidateDict:        {ratio: 0.92, throughput: 0.90},
+			vlogAutoCandidateDictLZ4:     {ratio: 0.91, throughput: 0.94},
 			vlogAutoCandidateBlockSnappy: {ratio: 0.93, throughput: 0.97},
 			vlogAutoCandidateBlockLZ4:    {ratio: 0.92, throughput: 0.95},
 			vlogAutoCandidateBlockZSTD:   {ratio: 0.89, throughput: 0.88},
@@ -1120,8 +1184,8 @@ func (s *vlogCompressionSelector) choose(dictAvailable bool, rawPayloadBytes, un
 				}
 				s.probeRemaining = nextProbe
 				candidate := s.preferredProbeCandidate(dictAvailable)
-				if s.shouldPreferLargePayloadDict(dictAvailable, unitPayloadBytes) {
-					candidate = vlogAutoCandidateDict
+				if dictCand, ok := s.shouldPreferLargePayloadDict(dictAvailable, unitPayloadBytes); ok {
+					candidate = dictCand
 				}
 				candidate = s.normalizeLargePayloadCandidate(candidate, unitPayloadBytes)
 				s.probeAttempts++
@@ -1150,8 +1214,8 @@ func (s *vlogCompressionSelector) choose(dictAvailable bool, rawPayloadBytes, un
 			s.exploreRemaining = nextInterval
 			if nextInterval == s.exploreBytes && !s.shouldSkipExploration(dictAvailable) {
 				candidate := s.preferredExplorationCandidate(dictAvailable)
-				if s.shouldPreferLargePayloadDict(dictAvailable, unitPayloadBytes) {
-					candidate = vlogAutoCandidateDict
+				if dictCand, ok := s.shouldPreferLargePayloadDict(dictAvailable, unitPayloadBytes); ok {
+					candidate = dictCand
 				}
 				candidate = s.normalizeLargePayloadCandidate(candidate, unitPayloadBytes)
 				if candidate != s.currentCandidate {
@@ -1165,15 +1229,15 @@ func (s *vlogCompressionSelector) choose(dictAvailable bool, rawPayloadBytes, un
 		}
 	}
 
-	if s.shouldPreferLargePayloadDict(dictAvailable, unitPayloadBytes) {
-		if s.currentCandidate != vlogAutoCandidateDict {
-			s.switches[s.currentCandidate][vlogAutoCandidateDict]++
-			s.currentCandidate = vlogAutoCandidateDict
+	if dictCand, ok := s.shouldPreferLargePayloadDict(dictAvailable, unitPayloadBytes); ok {
+		if s.currentCandidate != dictCand {
+			s.switches[s.currentCandidate][dictCand]++
+			s.currentCandidate = dictCand
 			s.modeBytes = rawBytes
 		} else {
 			s.modeBytes += rawBytes
 		}
-		mode, codec := candidateWriteMode(vlogAutoCandidateDict, s.seedCodec)
+		mode, codec := candidateWriteMode(dictCand, s.seedCodec)
 		return mode, codec, false
 	}
 
@@ -1201,10 +1265,14 @@ func (s *vlogCompressionSelector) shouldSkipExploration(dictAvailable bool) bool
 			}
 		}
 	}
-	// If dict is available but still unsampled, allow occasional exploration so
-	// auto can still discover dict wins.
-	if dictAvailable && (s.metric(vlogAutoCandidateDict).samples == 0 || s.seededCandidates[vlogAutoCandidateDict]) {
-		return false
+	// If dict is available but either ZSTD-dict or LZ4-dict is still unsampled,
+	// allow occasional exploration so auto can discover dict wins.
+	if dictAvailable {
+		for _, dc := range []vlogAutoCandidate{vlogAutoCandidateDictLZ4, vlogAutoCandidateDict} {
+			if s.metric(dc).samples == 0 || s.seededCandidates[dc] {
+				return false
+			}
+		}
 	}
 	cands := s.availableCandidates(dictAvailable)
 	for _, c := range cands {
@@ -1267,7 +1335,14 @@ func (s *vlogCompressionSelector) observe(mode vlogCompressionWriteMode, blockCo
 				currentMetric := s.metric(s.currentCandidate)
 				// Let successful probes steer steady-state mode quickly when the
 				// probed candidate shows a clear size or throughput advantage.
-				if updated.ratio <= currentMetric.ratio*0.90 || updated.throughput >= currentMetric.throughput*1.05 {
+				// For dict-vs-dict transitions, require the policy score to
+				// improve so AutoSize stays on the smaller dict codec and
+				// AutoThroughput stays on the faster dict codec.
+				allowSwitch := updated.ratio <= currentMetric.ratio*0.90 || updated.throughput >= currentMetric.throughput*1.05
+				if isDictCandidate(candidate) && isDictCandidate(s.currentCandidate) {
+					allowSwitch = allowSwitch && s.candidateScore(candidate) > s.candidateScore(s.currentCandidate)
+				}
+				if allowSwitch {
 					s.switches[s.currentCandidate][candidate]++
 					s.currentCandidate = candidate
 					s.modeBytes = 0
@@ -1365,7 +1440,7 @@ func (s *vlogCompressionSelector) allowDictSampling(writeMode vlogCompressionWri
 	if s == nil {
 		return writeMode != vlogWriteOff
 	}
-	if writeMode == vlogWriteDict {
+	if isVlogWriteDictMode(writeMode) {
 		return true
 	}
 	s.mu.Lock()

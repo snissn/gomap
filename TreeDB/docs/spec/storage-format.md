@@ -2320,7 +2320,7 @@ When grouped flag is set, payload starts with frame header:
 u8  FrameVersion    // currently 1
 u8  FrameFlags      // bit0 = compressed
 u8  K               // 1..255
-u8  Reserved        // block codec id for compressed block frames with dictID=0
+u8  Reserved        // codec id: for dictID=0 block codec; for dictID!=0: 0=ZSTD, 2=LZ4
 u64 DictID
 u64 RID[K]
 u32 Offsets[K+1]
@@ -2335,7 +2335,12 @@ bytes FramePayload
   - `1`: Snappy
   - `2`: LZ4
   - `3`: Zstandard
-  Readers must fail closed on unknown non-zero block codec ids.
+- For compressed dictionary frames (`DictID!=0`), `Reserved` selects the
+  dictionary codec:
+  - `0`: Zstandard dictionary compression (default / backwards-compatible)
+  - `2`: LZ4 dictionary compression (`CompressBlockWithDict` / `UncompressBlockWithDict`
+    using the `DictID` dictionary bytes as prefix history; raw length comes from `Offsets[K]`)
+  Readers must fail closed on unknown non-zero codec ids.
 
 Raw grouping policy changes do not change this frame encoding. Ordinary raw
 batches protected by the cached journal or public command WAL cap K by the
