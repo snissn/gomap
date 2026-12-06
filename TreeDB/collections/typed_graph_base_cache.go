@@ -396,10 +396,10 @@ func typedGraphCapturedBaseBackingBoundWithLegacyScalarU8Assets(rows, records, l
 					if descriptor.assets.Alpha.AssetBytes > alphaBytes {
 						alphaBytes = descriptor.assets.Alpha.AssetBytes
 					}
-					if alphaBytes > uint64(limit-total) {
+					if alphaBytes < 0 || alphaBytes > limit-total {
 						return 0, errTypedGraphOwnerBudget
 					}
-					total += int64(alphaBytes)
+					total += alphaBytes
 					granuleCount := descriptor.assets.Alpha.RowCount
 					if granuleCount == 0 && rows > 0 {
 						granuleCount = rows
