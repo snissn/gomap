@@ -453,17 +453,22 @@ func prepareNativeBulkInsertPreimage(m *NativeJSONManager, name string, ids, doc
 		plannerOpts.trustedBSONDocuments = true
 	}
 	var tplResolver *nativeBulkTemplateResolver
-	var tplPrepareTempCharge uint64
+	var tplParseCharge uint64
 	if isTemplateV1 {
 		for _, doc := range documents {
 			_, amount, chargeErr := nativeTemplateInsertDocumentParseCharge(doc)
 			if chargeErr != nil {
 				return nil, chargeErr
 			}
-			if amount > ^uint64(0)-tplPrepareTempCharge {
+			if amount > ^uint64(0)-tplParseCharge {
 				return nil, memtable.ErrCOWCapacity
 			}
-			tplPrepareTempCharge += amount
+			tplParseCharge += amount
+		}
+		if tplParseCharge > 0 {
+			if err = admitTemp(tplParseCharge); err != nil {
+				return nil, err
+			}
 		}
 		convCharge, convErr := nativeTemplateConversionCharge(documents)
 		if convErr != nil {
@@ -471,14 +476,9 @@ func prepareNativeBulkInsertPreimage(m *NativeJSONManager, name string, ids, doc
 		}
 		baseDocCharge := memtable.COWAllocationCharge(totalDocBytes)
 		if convCharge > baseDocCharge {
-			extraConv := convCharge - baseDocCharge
-			if extraConv > ^uint64(0)-tplPrepareTempCharge {
-				return nil, memtable.ErrCOWCapacity
-			}
-			tplPrepareTempCharge += extraConv
-		}
-		if tplPrepareTempCharge > 0 {
-			if err = admitTemp(tplPrepareTempCharge); err != nil {
+			// Retain conversion-arena capacity on p.lease until pre.Close()
+			// because normalized/primary slices borrow those backing arrays.
+			if err = p.admit(convCharge - baseDocCharge); err != nil {
 				return nil, err
 			}
 		}
@@ -505,15 +505,16 @@ func prepareNativeBulkInsertPreimage(m *NativeJSONManager, name string, ids, doc
 		if len(tplRecords) > 0 {
 			return nil, nil
 		}
-		// Release dead temporary inline-template parse & conversion-growth
-		// admission immediately before index extraction and WAL payload encoding.
-		if tplPrepareTempCharge > 0 && tplPrepareTempCharge <= tempCharge && tplPrepareTempCharge <= p.charge {
-			tempCharge -= tplPrepareTempCharge
-			nextCharge := p.charge - tplPrepareTempCharge
+		// Release only dead temporary inline-template parse admission here;
+		// conversion-arena backing arrays stay admitted on p.lease while
+		// normalized/primary slices borrow them.
+		if tplParseCharge > 0 && tplParseCharge <= tempCharge && tplParseCharge <= p.charge {
+			tempCharge -= tplParseCharge
+			nextCharge := p.charge - tplParseCharge
 			if resizeErr := p.lease.Resize(nextCharge); resizeErr == nil {
 				p.charge = nextCharge
 			}
-			tplPrepareTempCharge = 0
+			tplParseCharge = 0
 		}
 		if preparedResolver != nil {
 			plannerOpts.templateResolver = preparedResolver
