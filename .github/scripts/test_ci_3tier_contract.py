@@ -212,7 +212,7 @@ class TestWorkflowYAMLContracts(unittest.TestCase):
             any(
                 line.startswith("go test ")
                 and "./internal/storagefuzz" in line
-                and "-run '^TestStorage(CutMatrix|ProcessKill|MaintenanceStress|FaultInjectStress|EncryptionStress|EncryptionProcessKillStress)$|^Test(COWPressureEvictionFuzz|COWProcessKillStress|PITRBackupRestoreFuzz)$'" in line
+                and "-run '^TestStorage(CutMatrix|ProcessKill|MaintenanceStress|FaultInjectStress|EncryptionStress|EncryptionProcessKillStress|EncryptionPITRStress|EncryptionKeyRotationStress|EncryptionFaultInjectStress|TruncationStress)$|^Test(COWPressureEvictionFuzz|COWProcessKillStress|PITRBackupRestoreFuzz)$'" in line
                 for line in fuzz_lines
             ),
             f"missing storagefuzz stress command in treedb-ubuntu: {fuzz_lines}",
@@ -221,10 +221,19 @@ class TestWorkflowYAMLContracts(unittest.TestCase):
             any(
                 line.startswith("go test ")
                 and "./collections" in line
-                and "-run '^TestStorageCollections(Stress|EncryptionStress)$'" in line
+                and "-run '^TestStorageCollections(Stress|EncryptionStress)$|^TestStorage(IndexParityStress|TCATruncationStress)$'" in line
                 for line in fuzz_lines
             ),
             f"missing collections stress command in treedb-ubuntu: {fuzz_lines}",
+        )
+        self.assertTrue(
+            any(
+                line.startswith("go test ")
+                and "./mvcc" in line
+                and "-run '^TestStorageMVCCStress$'" in line
+                for line in fuzz_lines
+            ),
+            f"missing mvcc stress command in treedb-ubuntu: {fuzz_lines}",
         )
         self.assertTrue(
             any(
@@ -256,19 +265,20 @@ class TestWorkflowYAMLContracts(unittest.TestCase):
         self.assertEqual(str(race_stress_step.get("if", "")), "${{ matrix.shard == 1 }}")
         self.assertEqual(str((race_stress_step.get("env") or {}).get("TREEDB_STORAGEFUZZ_STRESS", "")), "1")
         race_lines = [line.strip() for line in str(race_stress_step.get("run", "")).splitlines() if line.strip()]
-        for expected_run in (
-            "-run '^TestStorageRaceStress$|^TestCOWConcurrentRaceChaos$'",
-            "-run '^TestStorageEncryptionStress$/^concurrent_race_chaos_stress$'",
+        for expected_pkg, expected_run in (
+            ("./internal/storagefuzz", "-run '^TestStorageRaceStress$|^TestCOWConcurrentRaceChaos$'"),
+            ("./internal/storagefuzz", "-run '^TestStorageEncryptionStress$/^concurrent_race_chaos_stress$'"),
+            ("./mvcc", "-run '^TestStorageMVCCRaceStress$'"),
         ):
             self.assertTrue(
                 any(
                     line.startswith("go test ")
                     and " -race " in line.split(" | ", 1)[0]
-                    and "./internal/storagefuzz" in line.split(" | ", 1)[0]
+                    and expected_pkg in line.split(" | ", 1)[0]
                     and expected_run in line.split(" | ", 1)[0]
                     for line in race_lines
                 ),
-                f"missing storagefuzz -race stress command ({expected_run}) in treedb-race: {race_lines}",
+                f"missing storagefuzz -race stress command ({expected_pkg} {expected_run}) in treedb-race: {race_lines}",
             )
         # No non-matrix job in ci-full-sweep.yml may reference matrix.*
         for job_name, job in doc["jobs"].items():

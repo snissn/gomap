@@ -210,8 +210,9 @@ jobs:
           TREEDB_STORAGEFUZZ_STRESS: "1"
         run: |
           set -euo pipefail
-          go test -trimpath -count=1 -timeout 12m -run '^TestStorage(CutMatrix|ProcessKill|MaintenanceStress|FaultInjectStress|EncryptionStress|EncryptionProcessKillStress)$|^Test(COWPressureEvictionFuzz|COWProcessKillStress|PITRBackupRestoreFuzz)$' ./internal/storagefuzz
-          go test -trimpath -count=1 -timeout 10m -run '^TestStorageCollections(Stress|EncryptionStress)$' ./collections
+          go test -trimpath -count=1 -timeout 15m -run '^TestStorage(CutMatrix|ProcessKill|MaintenanceStress|FaultInjectStress|EncryptionStress|EncryptionProcessKillStress|EncryptionPITRStress|EncryptionKeyRotationStress|EncryptionFaultInjectStress|TruncationStress)$|^Test(COWPressureEvictionFuzz|COWProcessKillStress|PITRBackupRestoreFuzz)$' ./internal/storagefuzz
+          go test -trimpath -count=1 -timeout 10m -run '^TestStorageCollections(Stress|EncryptionStress)$|^TestStorage(IndexParityStress|TCATruncationStress)$' ./collections
+          go test -trimpath -count=1 -timeout 10m -run '^TestStorageMVCCStress$' ./mvcc
           go test -trimpath -run '^$' -fuzz '^FuzzStorageKV$' -parallel=1 -fuzztime=60s -fuzzminimizetime=5s ./internal/storagefuzz
           go test -trimpath -run '^$' -fuzz '^FuzzStorageCollections$' -parallel=1 -fuzztime=30s -fuzzminimizetime=5s ./collections
 
@@ -433,6 +434,7 @@ jobs:
         run: |
           go test -trimpath -json -race -p 1 -count=1 -timeout 12m ./internal/storagefuzz -run '^TestStorageRaceStress$|^TestCOWConcurrentRaceChaos$' | tee -a treedb-race.jsonl
           go test -trimpath -json -race -p 1 -count=1 -timeout 12m ./internal/storagefuzz -run '^TestStorageEncryptionStress$/^concurrent_race_chaos_stress$' | tee -a treedb-race.jsonl
+          go test -trimpath -json -race -p 1 -count=1 -timeout 12m ./mvcc -run '^TestStorageMVCCRaceStress$' | tee -a treedb-race.jsonl
 
       - name: Summarize race timing
         if: always()

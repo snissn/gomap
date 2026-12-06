@@ -35,11 +35,26 @@
 - **F4 — Longer CI Fuzzing & Bare-Metal Qualification (`.github/workflows/ci-full-sweep.yml`):**
   - Runs `FuzzStorageKV` (`-fuzztime=60s`), `FuzzStorageCollections` (`-fuzztime=30s`), and `TREEDB_STORAGEFUZZ_STRESS=1` across all Wave 1 + Wave 2 stress suites on `CI: Full Matrix Sweep`.
 
+### Wave 3
+- **W3-1 — Encrypted PITR, Live Key Rotation & Encrypted `ENOSPC`/`EIO` Fault Injection (`encryption_pitr_test.go`, `encryption_fault_test.go`):**
+  - `TestStorageEncryptionPITRSmoke` / `TestStorageEncryptionPITRStress`: encrypted `ExportPITRBackup` / `RestorePITRBackup` across canonical profiles (`ProfileCommandWALDurable`, `ProfileCommandWALRelaxed`) and codecs (`off`, `snappy`, `lz4`, `zstd`, `auto`), intermediate & latest LSN rewinds, non-plaintext archive witnesses, and 8 strict typed fail-closed controls (including wrapped `%w` crypto sentinels).
+  - `TestStorageEncryptionKeyRotationSmoke` / `TestStorageEncryptionKeyRotationStress`: live multi-version `KeyRing` rotation (`v1 -> {v1,v2}` active `v2`), `ValueLogRewriteOnline` + `ValueLogGC(Strict)` + `CompactIndex`, `{v2}`-only retirement reopen with 100% parity, and `{v1}`-only/`nil`-keyring fail-closed proof.
+  - `TestStorageEncryptionFaultInjectSmoke` / `TestStorageEncryptionFaultInjectStress`: `syscall.ENOSPC`/`syscall.EIO` injection via `durabilitycut.Install` under `Options.Encryption` (`BeforeMetaSync`, `AfterMetaSync`, post-append WAL sync `ErrRecoveryRequired` poison checks, `HistoryOracle` recovery, post-recovery encrypted writes, and `goleak`).
+- **W3-2 — MVCC Snapshot-Isolation/GC & Collections Secondary-Index Parity (`TreeDB/mvcc/storagefuzz_mvcc_test.go`, `TreeDB/collections/storagefuzz_index_parity_test.go`):**
+  - `TestStorageMVCCSmoke` / `TestStorageMVCCStress` / `TestStorageMVCCRaceStress`: stateful model-checked MVCC fuzzing across profiles × `{inline, pointers}`, pinned snapshot isolation across MVCC GC/prune, `CommitAtPrimaryOnly` data-generation retention across reopen, concurrent `-race` chaos, and `goleak`.
+  - `TestStorageIndexParitySmoke` / `TestStorageIndexParityStress`: secondary-index parity fuzzing across `hybrid_text_v2_vector_scalar` (`text-v2` + `column_graph` vector + scalar + typed columns) and `column_shredded_scalar_assets` across CRUD/batches/`CompactStorage`/`ColumnAssetGC`/reopen/faults against an exact brute-force oracle.
+- **W3-3 — Cross-Restart Torn / Partial-Write Tail Truncation (`truncation_test.go`, `TreeDB/collections/storagefuzz_tca_truncation_test.go`):**
+  - `TestStorageTruncationSmoke` / `TestStorageTruncationStress` & `TestStorageTCATruncationSmoke` / `TestStorageTCATruncationStress`: systematic torn/partial-write mutations across WAL (`fixedWAL` + stream WAL), `value_vlog` grouped frames (uncompressed, compressed, and encrypted + CRC-repaired AEAD tamper), `index.db` dual meta slots, `format.json`, `leaf_vlog/manifest*.json`, and `.tca` column assets, asserting zero panics, strict checkpoint floors, positive WAL prefix-recovery witnesses, and typed fail-closed corruption errors.
+
 ## Real Production Bugs Caught
 
-- **`#6356`** (Wave 1): Durability/recovery edge cases uncovered by `storagefuzz` crash and KV parity harnesses.
-- **`#6450`** (Wave 2, fixed in `#6453`): Collections/storage defect surfaced during Wave 2 `FuzzStorageCollections` development and qualification.
-- **`#6492`** (Wave 2): Two real `TreeDB/caching` bugs surfaced by `CI: Full Matrix Sweep` stress runs.
+- **`#6356`** (Wave 1, PR `#6363`): `skiplist` empty-shard rotation desynchronizing `db.queueRangeSpans` and dropping queued `DeleteRange` spans (key resurrection).
+- **`#6450`** (Wave 2, PR `#6453`): `InsertBatch` and `ReplaceTypedSourceByID` returning `ErrMalformedTextIndexStorage` instead of `ErrDocumentExists` on duplicate IDs in `text-v2` collections.
+- **`#6492`** (Wave 2, PR `#6504`): Two `TreeDB/caching` `DeleteRange` bugs (`ptr value entry index out of range` and `nowal_fast` extra surviving keys) surfaced by `CI: Full Matrix Sweep` stress runs.
+- **`#6542`** (Wave 2 F1-enc, PR `#6544`): Reading empty values (`rawLen == 0`) stored in encrypted `value_vlog` grouped frames returned `valuelog: corrupt record` (`ErrCorrupt`).
+- **`#6587`** (Wave 3 W3-1, PR `#6588`): `RestorePITRBackup` failed unconditionally on `ProfileCommandWALRelaxed` archives (`validateResolvedDurabilityProfile` conflict) and lost `%w` crypto error causes in `scanAndValidatePITRWALEntries`.
+- **`#6591`** (Wave 3 W3-2, PR `#6593`): Single-threaded no-op `Update` after buffered `InsertBatch` on a CommandWAL typed-column collection failed with false `concurrent schema modification detected [diff=manifest_progress]`.
+- **`#6597`** (Wave 3 W3-2, PR `#6598`): Immediate `Update` on a buffered document in a `text-v2` indexed collection failed with false `ErrMalformedTextIndexStorage` (`missing live text-v2 ordinal for delete`).
 
 ## Running & Replaying Locally
 
@@ -69,9 +84,12 @@ GOWORK=off go test -trimpath -run '^$' -fuzz '^FuzzStorageCollections$' -paralle
 Deeper matrices are gated behind `TREEDB_STORAGEFUZZ_STRESS=1` (`TestStorageCutMatrix`, `TestStorageProcessKill`, `TestStorageRaceStress`, `TestStorageMaintenanceStress`, `TestStorageFaultInjectStress`, `TestStorageEncryptionStress`, `TestStorageEncryptionProcessKillStress`, `TestStorageCollectionsStress`, `TestStorageCollectionsEncryptionStress`, `TestCOWPressureEvictionFuzz`, `TestCOWConcurrentRaceChaos`, `TestCOWProcessKillStress`, `TestPITRBackupRestoreFuzz`):
 
 ```sh
-TREEDB_STORAGEFUZZ_STRESS=1 GOWORK=off go test -trimpath -count=1 -run '^TestStorage(CutMatrix|ProcessKill|MaintenanceStress|FaultInjectStress|EncryptionStress|EncryptionProcessKillStress)$|^Test(COWPressureEvictionFuzz|COWProcessKillStress|PITRBackupRestoreFuzz)$' ./TreeDB/internal/storagefuzz
-TREEDB_STORAGEFUZZ_STRESS=1 GOWORK=off go test -trimpath -count=1 -run '^TestStorageCollections(Stress|EncryptionStress)$' ./TreeDB/collections
-TREEDB_STORAGEFUZZ_STRESS=1 GOWORK=off go test -trimpath -race -count=1 -run '^TestStorageRaceStress$|^TestCOWConcurrentRaceChaos$|^TestStorageEncryptionStress/concurrent_race_chaos_stress$' ./TreeDB/internal/storagefuzz
+TREEDB_STORAGEFUZZ_STRESS=1 GOWORK=off go test -trimpath -count=1 -run '^TestStorage(CutMatrix|ProcessKill|MaintenanceStress|FaultInjectStress|EncryptionStress|EncryptionProcessKillStress|EncryptionPITRStress|EncryptionKeyRotationStress|EncryptionFaultInjectStress|TruncationStress)$|^Test(COWPressureEvictionFuzz|COWProcessKillStress|PITRBackupRestoreFuzz)$' ./TreeDB/internal/storagefuzz
+TREEDB_STORAGEFUZZ_STRESS=1 GOWORK=off go test -trimpath -count=1 -run '^TestStorageCollections(Stress|EncryptionStress)$|^TestStorage(IndexParityStress|TCATruncationStress)$' ./TreeDB/collections
+TREEDB_STORAGEFUZZ_STRESS=1 GOWORK=off go test -trimpath -count=1 -run '^TestStorageMVCCStress$' ./TreeDB/mvcc
+TREEDB_STORAGEFUZZ_STRESS=1 GOWORK=off go test -trimpath -race -count=1 -run '^TestStorageRaceStress$|^TestCOWConcurrentRaceChaos$' ./TreeDB/internal/storagefuzz
+TREEDB_STORAGEFUZZ_STRESS=1 GOWORK=off go test -trimpath -race -count=1 -run '^TestStorageEncryptionStress$/^concurrent_race_chaos_stress$' ./TreeDB/internal/storagefuzz
+TREEDB_STORAGEFUZZ_STRESS=1 GOWORK=off go test -trimpath -race -count=1 -run '^TestStorageMVCCRaceStress$' ./TreeDB/mvcc
 ```
 
 ### Checked-In Fuzz Corpora
