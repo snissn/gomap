@@ -11,6 +11,7 @@ import (
 
 	"github.com/snissn/gomap/TreeDB/collections"
 	backenddb "github.com/snissn/gomap/TreeDB/db"
+	iwire "github.com/snissn/gomap/TreeDB/internal/nativewire"
 	"github.com/snissn/gomap/TreeDB/mongo_gateway/wire"
 	"go.mongodb.org/mongo-driver/v2/bson"
 )
@@ -86,6 +87,8 @@ type mongoActiveTxn struct {
 	lastActivity   int64 // unix nanos
 	closed         bool
 	clusterGroupID string
+	clusterTerm    uint64
+	clusterWrites  []ClusterTxnWrite
 
 	// Guarded by mongoTxnManager.mu until commitDone is closed:
 	committing  bool
@@ -99,6 +102,29 @@ type mongoActiveTxn struct {
 	abortDone  chan struct{}
 	abortReply wire.Document
 	abortErr   error
+}
+
+func (e *mongoActiveTxn) recordClusterPut(collection string, id, doc []byte) {
+	if e == nil {
+		return
+	}
+	e.clusterWrites = append(e.clusterWrites, ClusterTxnWrite{
+		Collection: collection,
+		DocumentID: append([]byte(nil), id...),
+		Document:   append([]byte(nil), doc...),
+		Op:         ClusterTxnWritePut,
+	})
+}
+
+func (e *mongoActiveTxn) recordClusterDelete(collection string, id []byte) {
+	if e == nil {
+		return
+	}
+	e.clusterWrites = append(e.clusterWrites, ClusterTxnWrite{
+		Collection: collection,
+		DocumentID: append([]byte(nil), id...),
+		Op:         ClusterTxnWriteDelete,
+	})
 }
 
 type mongoAbortedTxn struct {
@@ -918,8 +944,10 @@ func (s *Server) commitTransactionResponse(ctx context.Context, command wire.Doc
 	if beforeCommit != nil {
 		beforeCommit(hdr.key)
 	}
+	var commitErr error
 	if s.clusterSubmitterConfigured() {
-		if _, errDoc, err, ok := s.authorizeClusterTransaction(ctx, "commitTransaction", true); !ok {
+		ownerStatus, errDoc, err, ok := s.authorizeClusterTransaction(ctx, "commitTransaction", true)
+		if !ok {
 			if !entry.closed && entry.tx != nil {
 				_ = entry.tx.Abort()
 				entry.closed = true
@@ -928,9 +956,55 @@ func (s *Server) commitTransactionResponse(ctx context.Context, command wire.Doc
 			reply, replyErr = errDoc, err
 			return reply, replyErr
 		}
-	}
-	var commitErr error
-	if onCommit != nil {
+		groupID := entry.clusterGroupID
+		if groupID == "" {
+			groupID = ownerStatus.GroupID
+		}
+		if groupID == "" || groupID != ownerStatus.GroupID {
+			if !entry.closed && entry.tx != nil {
+				_ = entry.tx.Abort()
+				entry.closed = true
+			}
+			entry.mu.Unlock()
+			reply, replyErr = mongoTransientTxnError(
+				mongoTxnCodeTransactionCoordinatorSteppedDown,
+				"TransactionCoordinatorSteppedDown",
+				fmt.Sprintf("Mongo gateway cluster commitTransaction: transaction group %q does not match local owner %q", groupID, ownerStatus.GroupID),
+			)
+			return reply, replyErr
+		}
+		expectedTerm := ownerStatus.Term
+		if entry.clusterTerm != 0 {
+			if ownerStatus.Term != 0 && ownerStatus.Term != entry.clusterTerm {
+				if !entry.closed && entry.tx != nil {
+					_ = entry.tx.Abort()
+					entry.closed = true
+				}
+				entry.mu.Unlock()
+				reply, replyErr = mongoTransientTxnError(
+					mongoTxnCodeTransactionCoordinatorSteppedDown,
+					"TransactionCoordinatorSteppedDown",
+					fmt.Sprintf("Mongo gateway cluster commitTransaction: leader term changed from %d to %d", entry.clusterTerm, ownerStatus.Term),
+				)
+				return reply, replyErr
+			}
+			expectedTerm = entry.clusterTerm
+		}
+		provider, ok := s.ClusterSubmitter.(ClusterSingleOwnerProvider)
+		if !ok {
+			if !entry.closed && entry.tx != nil {
+				_ = entry.tx.Abort()
+				entry.closed = true
+			}
+			entry.mu.Unlock()
+			reply, replyErr = commandError(commandCodeBadValue, "BadValue", "Mongo gateway cluster commitTransaction is not supported")
+			return reply, replyErr
+		}
+		commitErr = provider.SubmitReplicatedTransaction(ctx, groupID, expectedTerm, entry.tx, entry.clusterWrites)
+		if commitErr != nil {
+			_ = entry.tx.Abort()
+		}
+	} else if onCommit != nil {
 		commitErr = onCommit(ctx, hdr.key, entry.tx)
 	} else {
 		commitErr = entry.tx.Commit(ctx)
@@ -951,6 +1025,14 @@ func (s *Server) commitTransactionResponse(ctx context.Context, command wire.Doc
 			outcomeKind = mongoTxnOutcomeAmbiguous
 			reply, replyErr = mongoUnknownCommitResultError(mongoTxnCodeInternalError, "InternalError", commitErr.Error())
 			storedReply = reply
+			return reply, replyErr
+		}
+		if errors.Is(commitErr, ErrClusterTxnSteppedDown) {
+			reply, replyErr = mongoTransientTxnError(mongoTxnCodeTransactionCoordinatorSteppedDown, "TransactionCoordinatorSteppedDown", commitErr.Error())
+			return reply, replyErr
+		}
+		if nativeCode, ok := mongoClusterNativeErrorCodeOf(commitErr); ok && nativeCode == iwire.ErrReadOnly {
+			reply, replyErr = mongoTransientTxnError(mongoTxnCodeTransactionCoordinatorSteppedDown, "TransactionCoordinatorSteppedDown", commitErr.Error())
 			return reply, replyErr
 		}
 		if errors.Is(commitErr, collections.ErrTxnConflict) {
@@ -1139,10 +1221,21 @@ func (s *Server) dispatchTransactionalCommand(ctx context.Context, name string, 
 	if entry.closed || entry.tx == nil {
 		return mongoTransientTxnError(mongoTxnCodeNoSuchTransaction, "NoSuchTransaction", "transaction is no longer active")
 	}
+	var recordEntry *mongoActiveTxn
 	if s.clusterSubmitterConfigured() {
+		if entry.clusterTerm == 0 {
+			entry.clusterTerm = ownerStatus.Term
+		} else if ownerStatus.Term != 0 && entry.clusterTerm != ownerStatus.Term {
+			return mongoTransientTxnError(
+				commandCodeNotWritablePrimary,
+				"NotWritablePrimary",
+				fmt.Sprintf("Mongo gateway cluster %s: leader term changed from %d to %d", name, entry.clusterTerm, ownerStatus.Term),
+			)
+		}
 		if routeDoc, routeErr, routeOK := s.verifyClusterTransactionRoute(ctx, entry, ownerStatus, name, command); !routeOK {
 			return routeDoc, routeErr
 		}
+		recordEntry = entry
 	}
 
 	abortActiveTxn := func() {
@@ -1166,25 +1259,25 @@ func (s *Server) dispatchTransactionalCommand(ctx context.Context, name string, 
 	case "getMore":
 		return s.getMoreResponseForTxn(command, cursorOwner, true, hdr.key)
 	case "insert":
-		resp, aborted, err := s.txnInsertResponse(entry.tx, command, sequences)
+		resp, aborted, err := s.txnInsertResponse(entry.tx, recordEntry, command, sequences)
 		if aborted || err != nil || !mongoCommandResponseOK(resp) || mongoCommandHasWriteErrors(resp) {
 			abortActiveTxn()
 		}
 		return resp, err
 	case "update":
-		resp, err := s.txnUpdateResponse(entry.tx, command, sequences)
+		resp, err := s.txnUpdateResponse(entry.tx, recordEntry, command, sequences)
 		if err != nil || !mongoCommandResponseOK(resp) || mongoCommandHasWriteErrors(resp) {
 			abortActiveTxn()
 		}
 		return resp, err
 	case "delete":
-		resp, err := s.txnDeleteResponse(entry.tx, command, sequences)
+		resp, err := s.txnDeleteResponse(entry.tx, recordEntry, command, sequences)
 		if err != nil || !mongoCommandResponseOK(resp) || mongoCommandHasWriteErrors(resp) {
 			abortActiveTxn()
 		}
 		return resp, err
 	case "findAndModify":
-		resp, err := s.txnFindAndModifyResponse(entry.tx, command)
+		resp, err := s.txnFindAndModifyResponse(entry.tx, recordEntry, command)
 		if err != nil || !mongoCommandResponseOK(resp) || mongoCommandHasWriteErrors(resp) {
 			abortActiveTxn()
 		}
@@ -1480,7 +1573,7 @@ func (s *Server) txnOpenOrCreateCollection(colName string) (*collections.Collect
 	return col, err
 }
 
-func (s *Server) txnInsertResponse(tx *collections.Transaction, command wire.Document, sequences []wire.DocumentSequence) (wire.Document, bool, error) {
+func (s *Server) txnInsertResponse(tx *collections.Transaction, recordEntry *mongoActiveTxn, command wire.Document, sequences []wire.DocumentSequence) (wire.Document, bool, error) {
 	collection, err := commandString(command, "insert")
 	if err != nil {
 		doc, err := commandError(commandCodeFailedToParse, "FailedToParse", err.Error())
@@ -1541,6 +1634,7 @@ func (s *Server) txnInsertResponse(tx *collections.Transaction, command wire.Doc
 			doc, err := commandError(mongoTxnCodeInternalError, "InternalError", err.Error())
 			return doc, false, err
 		}
+		recordEntry.recordClusterPut(colName, id, payload)
 		inserted++
 	}
 
@@ -1555,7 +1649,7 @@ func (s *Server) txnInsertResponse(tx *collections.Transaction, command wire.Doc
 	return doc, len(writeErrors) > 0, err
 }
 
-func (s *Server) txnUpdateResponse(tx *collections.Transaction, command wire.Document, sequences []wire.DocumentSequence) (wire.Document, error) {
+func (s *Server) txnUpdateResponse(tx *collections.Transaction, recordEntry *mongoActiveTxn, command wire.Document, sequences []wire.DocumentSequence) (wire.Document, error) {
 	collection, err := commandString(command, "update")
 	if err != nil {
 		return commandError(commandCodeFailedToParse, "FailedToParse", err.Error())
@@ -1615,7 +1709,7 @@ func (s *Server) txnUpdateResponse(tx *collections.Transaction, command wire.Doc
 					return commandError(commandCodeBadValue, "BadValue", err.Error())
 				}
 				if changed {
-					if err := stageTxnMongoMutation(tx, colName, item.key, replacement, len(item.mutation.replace) > 0); err != nil {
+					if err := stageTxnMongoMutation(tx, recordEntry, colName, item.key, replacement, len(item.mutation.replace) > 0); err != nil {
 						return txnWriteCommandError(err)
 					}
 					modifiedTotal++
@@ -1634,6 +1728,7 @@ func (s *Server) txnUpdateResponse(tx *collections.Transaction, command wire.Doc
 				if _, err := tx.Insert(colName, id, payload); err != nil {
 					return txnWriteCommandError(err)
 				}
+				recordEntry.recordClusterPut(colName, id, payload)
 				matchedTotal++
 				upserted = append(upserted, mongoUpdateUpserted{
 					index: i,
@@ -1684,7 +1779,7 @@ func (s *Server) txnUpdateResponse(tx *collections.Transaction, command wire.Doc
 				return commandError(commandCodeBadValue, "BadValue", err.Error())
 			}
 			if changed {
-				if err := stageTxnMongoMutation(tx, colName, row.id, replacement, len(itemCopy.mutation.replace) > 0); err != nil {
+				if err := stageTxnMongoMutation(tx, recordEntry, colName, row.id, replacement, len(itemCopy.mutation.replace) > 0); err != nil {
 					return txnWriteCommandError(err)
 				}
 				modifiedTotal++
@@ -1705,6 +1800,7 @@ func (s *Server) txnUpdateResponse(tx *collections.Transaction, command wire.Doc
 			if _, err := tx.Insert(colName, id, payload); err != nil {
 				return txnWriteCommandError(err)
 			}
+			recordEntry.recordClusterPut(colName, id, payload)
 			matchedTotal++
 			upserted = append(upserted, mongoUpdateUpserted{
 				index: i,
@@ -1719,7 +1815,7 @@ func (s *Server) txnUpdateResponse(tx *collections.Transaction, command wire.Doc
 	return marshalUpdateResponse(matchedTotal, modifiedTotal)
 }
 
-func (s *Server) txnDeleteResponse(tx *collections.Transaction, command wire.Document, sequences []wire.DocumentSequence) (wire.Document, error) {
+func (s *Server) txnDeleteResponse(tx *collections.Transaction, recordEntry *mongoActiveTxn, command wire.Document, sequences []wire.DocumentSequence) (wire.Document, error) {
 	collection, err := commandString(command, "delete")
 	if err != nil {
 		return commandError(commandCodeFailedToParse, "FailedToParse", err.Error())
@@ -1749,6 +1845,7 @@ func (s *Server) txnDeleteResponse(tx *collections.Transaction, command wire.Doc
 				return commandError(mongoTxnCodeInternalError, "InternalError", err.Error())
 			}
 			if deleted {
+				recordEntry.recordClusterDelete(colName, item.key)
 				deletedTotal++
 			}
 			continue
@@ -1770,6 +1867,7 @@ func (s *Server) txnDeleteResponse(tx *collections.Transaction, command wire.Doc
 				return commandError(mongoTxnCodeInternalError, "InternalError", err.Error())
 			}
 			if deleted {
+				recordEntry.recordClusterDelete(colName, row.id)
 				deletedTotal++
 				if item.limit == 1 {
 					break
@@ -1784,7 +1882,7 @@ func (s *Server) txnDeleteResponse(tx *collections.Transaction, command wire.Doc
 	})
 }
 
-func (s *Server) txnFindAndModifyResponse(tx *collections.Transaction, command wire.Document) (wire.Document, error) {
+func (s *Server) txnFindAndModifyResponse(tx *collections.Transaction, recordEntry *mongoActiveTxn, command wire.Document) (wire.Document, error) {
 	if err := validateFindAndModifyCommand(command); err != nil {
 		return mongoClusterRouteCommandError(err)
 	}
@@ -1926,6 +2024,7 @@ func (s *Server) txnFindAndModifyResponse(tx *collections.Transaction, command w
 		if _, err := tx.Delete(colName, target.id); err != nil {
 			return commandError(mongoTxnCodeInternalError, "InternalError", err.Error())
 		}
+		recordEntry.recordClusterDelete(colName, target.id)
 		return reply, nil
 	}
 
@@ -1997,6 +2096,7 @@ func (s *Server) txnFindAndModifyResponse(tx *collections.Transaction, command w
 		if _, err := tx.Insert(colName, id, payload); err != nil {
 			return txnWriteCommandError(err)
 		}
+		recordEntry.recordClusterPut(colName, id, payload)
 		return reply, nil
 	}
 
@@ -2046,7 +2146,7 @@ func (s *Server) txnFindAndModifyResponse(tx *collections.Transaction, command w
 		return commandError(commandCodeBadValue, "BadValue", "Mongo gateway command response exceeds maxMessageSizeBytes")
 	}
 	if changed {
-		if err := stageTxnMongoMutation(tx, colName, target.id, replacement, len(item.mutation.replace) > 0); err != nil {
+		if err := stageTxnMongoMutation(tx, recordEntry, colName, target.id, replacement, len(item.mutation.replace) > 0); err != nil {
 			return txnWriteCommandError(err)
 		}
 	}
@@ -2113,13 +2213,17 @@ func (s *Server) txnAggregateResponse(tx *collections.Transaction, txnKey mongoT
 	return marshalCursorResponseWithID(ns, cursorID, "firstBatch", firstBatch)
 }
 
-func stageTxnMongoMutation(tx *collections.Transaction, colName string, id, replacement []byte, isReplace bool) error {
+func stageTxnMongoMutation(tx *collections.Transaction, recordEntry *mongoActiveTxn, colName string, id, replacement []byte, isReplace bool) error {
+	var err error
 	if isReplace {
-		_, err := tx.Replace(colName, id, replacement)
-		return err
+		_, err = tx.Replace(colName, id, replacement)
+	} else {
+		_, _, err = tx.Update(colName, id, func([]byte) ([]byte, bool, error) {
+			return replacement, true, nil
+		})
 	}
-	_, _, err := tx.Update(colName, id, func([]byte) ([]byte, bool, error) {
-		return replacement, true, nil
-	})
+	if err == nil {
+		recordEntry.recordClusterPut(colName, id, replacement)
+	}
 	return err
 }

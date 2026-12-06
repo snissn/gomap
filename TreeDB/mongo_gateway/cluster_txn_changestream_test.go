@@ -20,14 +20,46 @@ func (bareClusterSubmitterOnly) SubmitCommandEntryV1(_ context.Context, _ []byte
 	return treenativewire.ClusterSubmitResult{}, nil
 }
 
+// admissionOnlyClusterSubmitter implements ClusterAdmissionProvider and
+// ClusterRouteProvider WITHOUT implementing ClusterSingleOwnerProvider.
+// Single-owner transactions and $changeStream must fail closed on it so a
+// leader of group A can never authorize statements routed to group B.
+type admissionOnlyClusterSubmitter struct {
+	leader  bool
+	groupID string
+}
+
+func (a *admissionOnlyClusterSubmitter) SubmitCommandEntryV1(_ context.Context, _ []byte, _ treenativewire.ClusterRequestMetadata) (treenativewire.ClusterSubmitResult, error) {
+	return treenativewire.ClusterSubmitResult{}, nil
+}
+
+func (a *admissionOnlyClusterSubmitter) ClusterAdmissionStatus(_ context.Context) (treenativewire.ClusterAdmissionStatus, error) {
+	return treenativewire.ClusterAdmissionStatus{
+		Leader: a.leader,
+	}, nil
+}
+
+func (a *admissionOnlyClusterSubmitter) ClusterRoute(_ context.Context, _ treenativewire.ClusterRouteRequest) (treenativewire.ClusterRouteTarget, error) {
+	return treenativewire.ClusterRouteTarget{GroupID: a.groupID}, nil
+}
+
+type recordedClusterTxnCommit struct {
+	groupID      string
+	expectedTerm uint64
+	writes       []ClusterTxnWrite
+}
+
 type testSingleOwnerClusterSubmitter struct {
-	mu          sync.RWMutex
-	singleOwner bool
-	leader      bool
-	groupID     string
-	leaderHint  string
-	reason      string
-	routes      map[string]string // "db.collection" -> groupID
+	mu                sync.RWMutex
+	singleOwner       bool
+	leader            bool
+	groupID           string
+	term              uint64
+	leaderHint        string
+	reason            string
+	routes            map[string]string // "db.collection" -> groupID
+	replicas          []*collections.CollectionManager
+	replicatedCommits []recordedClusterTxnCommit
 }
 
 func newTestSingleOwnerClusterSubmitter(groupID string, leader bool) *testSingleOwnerClusterSubmitter {
@@ -35,6 +67,7 @@ func newTestSingleOwnerClusterSubmitter(groupID string, leader bool) *testSingle
 		singleOwner: true,
 		leader:      leader,
 		groupID:     groupID,
+		term:        1,
 		routes:      make(map[string]string),
 	}
 }
@@ -47,9 +80,21 @@ func (s *testSingleOwnerClusterSubmitter) setLeader(leader bool, hint, reason st
 	s.mu.Unlock()
 }
 
+func (s *testSingleOwnerClusterSubmitter) setTerm(term uint64) {
+	s.mu.Lock()
+	s.term = term
+	s.mu.Unlock()
+}
+
 func (s *testSingleOwnerClusterSubmitter) setSingleOwner(enabled bool) {
 	s.mu.Lock()
 	s.singleOwner = enabled
+	s.mu.Unlock()
+}
+
+func (s *testSingleOwnerClusterSubmitter) setGroupID(groupID string) {
+	s.mu.Lock()
+	s.groupID = groupID
 	s.mu.Unlock()
 }
 
@@ -57,6 +102,20 @@ func (s *testSingleOwnerClusterSubmitter) setRoute(db, coll, groupID string) {
 	s.mu.Lock()
 	s.routes[db+"."+coll] = groupID
 	s.mu.Unlock()
+}
+
+func (s *testSingleOwnerClusterSubmitter) addReplica(mgr *collections.CollectionManager) {
+	s.mu.Lock()
+	s.replicas = append(s.replicas, mgr)
+	s.mu.Unlock()
+}
+
+func (s *testSingleOwnerClusterSubmitter) snapshotReplicatedCommits() []recordedClusterTxnCommit {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	out := make([]recordedClusterTxnCommit, len(s.replicatedCommits))
+	copy(out, s.replicatedCommits)
+	return out
 }
 
 func (s *testSingleOwnerClusterSubmitter) SubmitCommandEntryV1(_ context.Context, _ []byte, _ treenativewire.ClusterRequestMetadata) (treenativewire.ClusterSubmitResult, error) {
@@ -70,9 +129,82 @@ func (s *testSingleOwnerClusterSubmitter) ClusterSingleOwnerStatus(_ context.Con
 		SingleOwner: s.singleOwner,
 		Leader:      s.leader,
 		GroupID:     s.groupID,
+		Term:        s.term,
 		LeaderHint:  s.leaderHint,
 		Reason:      s.reason,
 	}, nil
+}
+
+func (s *testSingleOwnerClusterSubmitter) SubmitReplicatedTransaction(ctx context.Context, groupID string, expectedTerm uint64, tx *collections.Transaction, writes []ClusterTxnWrite) error {
+	s.mu.Lock()
+	if !s.singleOwner || !s.leader || s.groupID == "" || groupID != s.groupID || (expectedTerm != 0 && expectedTerm != s.term) {
+		s.mu.Unlock()
+		return ErrClusterTxnSteppedDown
+	}
+	replicas := append([]*collections.CollectionManager(nil), s.replicas...)
+	s.mu.Unlock()
+
+	if err := tx.Commit(ctx); err != nil {
+		return err
+	}
+	for _, replica := range replicas {
+		if err := applyClusterTxnWritesToManager(ctx, replica, writes); err != nil {
+			return fmt.Errorf("replicate txn writes to follower: %w", err)
+		}
+	}
+
+	copiedWrites := make([]ClusterTxnWrite, len(writes))
+	for i, w := range writes {
+		copiedWrites[i] = ClusterTxnWrite{
+			Collection: w.Collection,
+			DocumentID: append([]byte(nil), w.DocumentID...),
+			Document:   append([]byte(nil), w.Document...),
+			Op:         w.Op,
+		}
+	}
+	s.mu.Lock()
+	s.replicatedCommits = append(s.replicatedCommits, recordedClusterTxnCommit{
+		groupID:      groupID,
+		expectedTerm: expectedTerm,
+		writes:       copiedWrites,
+	})
+	s.mu.Unlock()
+	return nil
+}
+
+func applyClusterTxnWritesToManager(ctx context.Context, mgr *collections.CollectionManager, writes []ClusterTxnWrite) error {
+	if len(writes) == 0 {
+		return nil
+	}
+	rtx, err := mgr.BeginTransaction(collections.TransactionOptions{})
+	if err != nil {
+		return err
+	}
+	for _, w := range writes {
+		switch w.Op {
+		case ClusterTxnWritePut:
+			replaced, err := rtx.Replace(w.Collection, w.DocumentID, w.Document)
+			if err != nil {
+				_ = rtx.Abort()
+				return err
+			}
+			if !replaced {
+				if _, err := rtx.Insert(w.Collection, w.DocumentID, w.Document); err != nil {
+					_ = rtx.Abort()
+					return err
+				}
+			}
+		case ClusterTxnWriteDelete:
+			if _, err := rtx.Delete(w.Collection, w.DocumentID); err != nil {
+				_ = rtx.Abort()
+				return err
+			}
+		default:
+			_ = rtx.Abort()
+			return fmt.Errorf("unknown cluster txn write op %d", w.Op)
+		}
+	}
+	return rtx.Commit(ctx)
 }
 
 func (s *testSingleOwnerClusterSubmitter) ClusterRoute(_ context.Context, req treenativewire.ClusterRouteRequest) (treenativewire.ClusterRouteTarget, error) {
@@ -130,24 +262,36 @@ func openClusterTestGatewayServer(tb testing.TB, historyEvents int, submitter tr
 }
 
 func TestClusterSingleOwnerMultiDocTransactionCommitAndStepdown(t *testing.T) {
-	ctx := context.Background()
 	sub := newTestSingleOwnerClusterSubmitter("group-a", true)
+	sub.setTerm(7)
 	sub.setRoute("app", "accounts", "group-a")
 	sub.setRoute("app", "ledger", "group-a")
 	sub.setRoute("app", "remote", "group-b")
 
-	server, mgr := openClusterTestGatewayServer(t, 0, sub)
+	replicaSub := newTestSingleOwnerClusterSubmitter("group-a", false)
+	replicaSub.setTerm(7)
+	replicaSub.setRoute("app", "accounts", "group-a")
+	replicaSub.setRoute("app", "ledger", "group-a")
+	replicaSub.setRoute("app", "remote", "group-b")
 
-	// Pre-create collections so transaction writes execute against existing collections.
-	for _, collName := range []string{"app.accounts", "app.ledger", "app.remote"} {
-		if _, err := mgr.CreateCollection(server.defaultCollectionMeta(collName)); err != nil {
-			t.Fatalf("CreateCollection(%s): %v", collName, err)
+	server, mgr := openClusterTestGatewayServer(t, 0, sub)
+	replicaServer, replicaMgr := openClusterTestGatewayServer(t, 0, replicaSub)
+	sub.addReplica(replicaMgr)
+
+	// Pre-create collections on leader and replica so transaction writes execute against existing collections.
+	for _, targetMgr := range []*collections.CollectionManager{mgr, replicaMgr} {
+		for _, collName := range []string{"app.accounts", "app.ledger", "app.remote"} {
+			if _, err := targetMgr.CreateCollection(server.defaultCollectionMeta(collName)); err != nil {
+				t.Fatalf("CreateCollection(%s): %v", collName, err)
+			}
 		}
 	}
 
-	// 1. Multi-doc single-owner transaction commits cleanly across two collections in group-a.
+	// 1. Multi-doc single-owner transaction commits cleanly via real Mongo wire path
+	//    (serveCommand -> handleOpMsgInto -> commandResponse) across two collections in group-a,
+	//    including an in-transaction find + update, and replicates to the follower manager.
 	lsid1 := testSessionDoc(0x10)
-	ins1 := mustMarshalTestDoc(t, bson.D{
+	resp := serveCommand(t, server, 1, bson.D{
 		{Key: "insert", Value: "accounts"},
 		{Key: "documents", Value: bson.A{bson.D{{Key: "_id", Value: "acct-1"}, {Key: "balance", Value: int32(100)}}}},
 		{Key: "$db", Value: "app"},
@@ -156,13 +300,9 @@ func TestClusterSingleOwnerMultiDocTransactionCommitAndStepdown(t *testing.T) {
 		{Key: "startTransaction", Value: true},
 		{Key: "autocommit", Value: false},
 	})
-	resp, err := server.DispatchClusterTransactionalCommand(ctx, "insert", ins1, nil, 1)
-	if err != nil {
-		t.Fatalf("txn1 insert accounts: %v", err)
-	}
 	assertOK(t, resp)
 
-	ins2 := mustMarshalTestDoc(t, bson.D{
+	resp = serveCommand(t, server, 2, bson.D{
 		{Key: "insert", Value: "ledger"},
 		{Key: "documents", Value: bson.A{bson.D{{Key: "_id", Value: "entry-1"}, {Key: "delta", Value: int32(100)}}}},
 		{Key: "$db", Value: "app"},
@@ -170,44 +310,96 @@ func TestClusterSingleOwnerMultiDocTransactionCommitAndStepdown(t *testing.T) {
 		{Key: "txnNumber", Value: int64(1)},
 		{Key: "autocommit", Value: false},
 	})
-	resp, err = server.DispatchClusterTransactionalCommand(ctx, "insert", ins2, nil, 1)
-	if err != nil {
-		t.Fatalf("txn1 insert ledger: %v", err)
-	}
 	assertOK(t, resp)
 
-	commit1 := mustMarshalTestDoc(t, bson.D{
+	// Transactional find must go through commandResponse -> dispatchTransactionalCommand and see uncommitted writes.
+	txnFindResp := serveCommand(t, server, 3, bson.D{
+		{Key: "find", Value: "accounts"},
+		{Key: "filter", Value: bson.D{{Key: "_id", Value: "acct-1"}}},
+		{Key: "$db", Value: "app"},
+		{Key: "lsid", Value: lsid1},
+		{Key: "txnNumber", Value: int64(1)},
+		{Key: "autocommit", Value: false},
+	})
+	assertOK(t, txnFindResp)
+	txnFindVals, err := bson.Raw(txnFindResp).Lookup("cursor", "firstBatch").Array().Values()
+	if err != nil || len(txnFindVals) != 1 {
+		t.Fatalf("expected in-txn find to see uncommitted acct-1, got len=%d err=%v", len(txnFindVals), err)
+	}
+
+	// Update inside the same transaction to verify update mutations are also replicated.
+	resp = serveCommand(t, server, 4, bson.D{
+		{Key: "update", Value: "accounts"},
+		{Key: "updates", Value: bson.A{bson.D{
+			{Key: "q", Value: bson.D{{Key: "_id", Value: "acct-1"}}},
+			{Key: "u", Value: bson.D{{Key: "$set", Value: bson.D{{Key: "balance", Value: int32(150)}}}}},
+		}}},
+		{Key: "$db", Value: "app"},
+		{Key: "lsid", Value: lsid1},
+		{Key: "txnNumber", Value: int64(1)},
+		{Key: "autocommit", Value: false},
+	})
+	assertOK(t, resp)
+
+	resp = serveCommand(t, server, 5, bson.D{
 		{Key: "commitTransaction", Value: int32(1)},
 		{Key: "$db", Value: "admin"},
 		{Key: "lsid", Value: lsid1},
 		{Key: "txnNumber", Value: int64(1)},
 		{Key: "autocommit", Value: false},
 	})
-	resp, err = server.DispatchClusterTransactionalCommand(ctx, "commitTransaction", commit1, nil, 1)
-	if err != nil {
-		t.Fatalf("txn1 commitTransaction: %v", err)
-	}
 	assertOK(t, resp)
 
+	// Verify SubmitReplicatedTransaction was invoked with exact groupID, expectedTerm, and staged writes.
+	commits := sub.snapshotReplicatedCommits()
+	if len(commits) != 1 {
+		t.Fatalf("expected 1 replicated txn commit, got %d", len(commits))
+	}
+	if commits[0].groupID != "group-a" || commits[0].expectedTerm != 7 {
+		t.Fatalf("replicated commit group=%q term=%d want group-a term=7", commits[0].groupID, commits[0].expectedTerm)
+	}
+	if len(commits[0].writes) != 3 {
+		t.Fatalf("replicated commit writes=%d want 3 (insert accounts, insert ledger, update accounts)", len(commits[0].writes))
+	}
+
+	// Verify both committed docs exist on BOTH the original leader and the promoted replica after failover.
 	readServer := NewServer()
 	readServer.Collections = mgr
-	// Verify both committed docs exist.
-	for _, check := range []struct{ coll, id string }{{"accounts", "acct-1"}, {"ledger", "entry-1"}} {
-		findResp := serveCommand(t, readServer, 50, bson.D{
-			{Key: "find", Value: check.coll},
-			{Key: "filter", Value: bson.D{{Key: "_id", Value: check.id}}},
+	replicaReadServer := NewServer()
+	replicaReadServer.Collections = replicaMgr
+	for _, pair := range []struct {
+		name string
+		srv  *Server
+	}{{"leader", readServer}, {"replica", replicaReadServer}} {
+		acctResp := serveCommand(t, pair.srv, 50, bson.D{
+			{Key: "find", Value: "accounts"},
+			{Key: "filter", Value: bson.D{{Key: "_id", Value: "acct-1"}}},
 			{Key: "$db", Value: "app"},
 		})
-		assertOK(t, findResp)
-		vals, err := bson.Raw(findResp).Lookup("cursor", "firstBatch").Array().Values()
+		assertOK(t, acctResp)
+		vals, err := bson.Raw(acctResp).Lookup("cursor", "firstBatch").Array().Values()
 		if err != nil || len(vals) != 1 {
-			t.Fatalf("expected app.%s/%s committed, got len=%d err=%v", check.coll, check.id, len(vals), err)
+			t.Fatalf("%s: expected app.accounts/acct-1 committed, got len=%d err=%v", pair.name, len(vals), err)
+		}
+		if bal := vals[0].Document().Lookup("balance").Int32(); bal != 150 {
+			t.Fatalf("%s: acct-1 balance=%d want 150", pair.name, bal)
+		}
+
+		ledgerResp := serveCommand(t, pair.srv, 51, bson.D{
+			{Key: "find", Value: "ledger"},
+			{Key: "filter", Value: bson.D{{Key: "_id", Value: "entry-1"}}},
+			{Key: "$db", Value: "app"},
+		})
+		assertOK(t, ledgerResp)
+		lvals, err := bson.Raw(ledgerResp).Lookup("cursor", "firstBatch").Array().Values()
+		if err != nil || len(lvals) != 1 {
+			t.Fatalf("%s: expected app.ledger/entry-1 committed, got len=%d err=%v", pair.name, len(lvals), err)
 		}
 	}
 
 	// 2. Cross-shard write in same transaction fails closed (NotWritablePrimary for remote group).
 	lsidCross := testSessionDoc(0x20)
-	cross1 := mustMarshalTestDoc(t, bson.D{
+	resp = serveCommand(t, server, 10, bson.D{
 		{Key: "insert", Value: "accounts"},
 		{Key: "documents", Value: bson.A{bson.D{{Key: "_id", Value: "acct-cross"}}}},
 		{Key: "$db", Value: "app"},
@@ -216,13 +408,9 @@ func TestClusterSingleOwnerMultiDocTransactionCommitAndStepdown(t *testing.T) {
 		{Key: "startTransaction", Value: true},
 		{Key: "autocommit", Value: false},
 	})
-	resp, err = server.DispatchClusterTransactionalCommand(ctx, "insert", cross1, nil, 2)
-	if err != nil {
-		t.Fatalf("cross1: %v", err)
-	}
 	assertOK(t, resp)
 
-	cross2 := mustMarshalTestDoc(t, bson.D{
+	resp = serveCommand(t, server, 11, bson.D{
 		{Key: "insert", Value: "remote"},
 		{Key: "documents", Value: bson.A{bson.D{{Key: "_id", Value: "rem-1"}}}},
 		{Key: "$db", Value: "app"},
@@ -230,29 +418,21 @@ func TestClusterSingleOwnerMultiDocTransactionCommitAndStepdown(t *testing.T) {
 		{Key: "txnNumber", Value: int64(1)},
 		{Key: "autocommit", Value: false},
 	})
-	resp, err = server.DispatchClusterTransactionalCommand(ctx, "insert", cross2, nil, 2)
-	if err != nil {
-		t.Fatalf("cross2: %v", err)
-	}
 	assertCommandError(t, resp, "NotWritablePrimary")
 
-	abortCross := mustMarshalTestDoc(t, bson.D{
+	resp = serveCommand(t, server, 12, bson.D{
 		{Key: "abortTransaction", Value: int32(1)},
 		{Key: "$db", Value: "admin"},
 		{Key: "lsid", Value: lsidCross},
 		{Key: "txnNumber", Value: int64(1)},
 		{Key: "autocommit", Value: false},
 	})
-	resp, err = server.DispatchClusterTransactionalCommand(ctx, "abortTransaction", abortCross, nil, 2)
-	if err != nil {
-		t.Fatalf("abortCross: %v", err)
-	}
 	assertOK(t, resp)
 
-	// 3. Leader stepdown before commitTransaction fails closed with TransactionCoordinatorSteppedDown (code 265)
-	//    and aborts uncommitted local writes.
+	// 3. Leader stepdown before commitTransaction fails closed with TransactionCoordinatorSteppedDown (code 265),
+	//    aborts uncommitted local writes, and failover to promoted replica preserves only the committed txn.
 	lsid2 := testSessionDoc(0x30)
-	stepIns := mustMarshalTestDoc(t, bson.D{
+	resp = serveCommand(t, server, 20, bson.D{
 		{Key: "insert", Value: "accounts"},
 		{Key: "documents", Value: bson.A{bson.D{{Key: "_id", Value: "acct-stepdown"}, {Key: "balance", Value: int32(999)}}}},
 		{Key: "$db", Value: "app"},
@@ -261,49 +441,70 @@ func TestClusterSingleOwnerMultiDocTransactionCommitAndStepdown(t *testing.T) {
 		{Key: "startTransaction", Value: true},
 		{Key: "autocommit", Value: false},
 	})
-	resp, err = server.DispatchClusterTransactionalCommand(ctx, "insert", stepIns, nil, 3)
-	if err != nil {
-		t.Fatalf("stepIns: %v", err)
-	}
 	assertOK(t, resp)
 
-	// Step down primary before commit.
+	// Failover: old primary steps down, replica is promoted to leader at term 8.
 	sub.setLeader(false, "node-b", "leadership lost")
+	replicaSub.setTerm(8)
+	replicaSub.setLeader(true, "", "")
 
-	stepCommit := mustMarshalTestDoc(t, bson.D{
+	stepCommitDoc := bson.D{
 		{Key: "commitTransaction", Value: int32(1)},
 		{Key: "$db", Value: "admin"},
 		{Key: "lsid", Value: lsid2},
 		{Key: "txnNumber", Value: int64(1)},
 		{Key: "autocommit", Value: false},
-	})
-	resp, err = server.DispatchClusterTransactionalCommand(ctx, "commitTransaction", stepCommit, nil, 3)
-	if err != nil {
-		t.Fatalf("stepCommit: %v", err)
 	}
+	resp = serveCommand(t, server, 21, stepCommitDoc)
 	assertCommandError(t, resp, "TransactionCoordinatorSteppedDown")
 	if code := bson.Raw(resp).Lookup("code").Int32(); code != mongoTxnCodeTransactionCoordinatorSteppedDown {
 		t.Fatalf("stepdown commit code=%d want %d", code, mongoTxnCodeTransactionCoordinatorSteppedDown)
 	}
 
-	// Verify uncommitted doc was aborted and is NOT visible.
-	findStepdown := serveCommand(t, readServer, 51, bson.D{
+	// Verify uncommitted doc was aborted on old primary and never replicated to promoted replica.
+	for _, srv := range []*Server{readServer, replicaReadServer} {
+		findStepdown := serveCommand(t, srv, 52, bson.D{
+			{Key: "find", Value: "accounts"},
+			{Key: "filter", Value: bson.D{{Key: "_id", Value: "acct-stepdown"}}},
+			{Key: "$db", Value: "app"},
+		})
+		assertOK(t, findStepdown)
+		stepVals, err := bson.Raw(findStepdown).Lookup("cursor", "firstBatch").Array().Values()
+		if err != nil {
+			t.Fatalf("findStepdown firstBatch: %v", err)
+		}
+		if len(stepVals) != 0 {
+			t.Fatalf("expected acct-stepdown to be aborted after leader stepdown, but found %d docs", len(stepVals))
+		}
+	}
+
+	// Promoted replica can also read the committed txn1 via a new transaction on term 8.
+	lsidReplica := testSessionDoc(0x35)
+	replicaTxnFind := serveCommand(t, replicaServer, 53, bson.D{
 		{Key: "find", Value: "accounts"},
-		{Key: "filter", Value: bson.D{{Key: "_id", Value: "acct-stepdown"}}},
+		{Key: "filter", Value: bson.D{{Key: "_id", Value: "acct-1"}}},
 		{Key: "$db", Value: "app"},
+		{Key: "lsid", Value: lsidReplica},
+		{Key: "txnNumber", Value: int64(1)},
+		{Key: "startTransaction", Value: true},
+		{Key: "autocommit", Value: false},
 	})
-	assertOK(t, findStepdown)
-	stepVals, err := bson.Raw(findStepdown).Lookup("cursor", "firstBatch").Array().Values()
-	if err != nil {
-		t.Fatalf("findStepdown firstBatch: %v", err)
+	assertOK(t, replicaTxnFind)
+	rVals, err := bson.Raw(replicaTxnFind).Lookup("cursor", "firstBatch").Array().Values()
+	if err != nil || len(rVals) != 1 || rVals[0].Document().Lookup("balance").Int32() != 150 {
+		t.Fatalf("promoted replica txn find after failover: len=%d err=%v", len(rVals), err)
 	}
-	if len(stepVals) != 0 {
-		t.Fatalf("expected acct-stepdown to be aborted after leader stepdown, but found %d docs", len(stepVals))
-	}
+	assertOK(t, serveCommand(t, replicaServer, 54, bson.D{
+		{Key: "commitTransaction", Value: int32(1)},
+		{Key: "$db", Value: "admin"},
+		{Key: "lsid", Value: lsidReplica},
+		{Key: "txnNumber", Value: int64(1)},
+		{Key: "autocommit", Value: false},
+	}))
 
 	// 4. Starting a new transaction on a non-leader fails closed with NotWritablePrimary (code 10107).
 	lsid3 := testSessionDoc(0x40)
-	followerStart := mustMarshalTestDoc(t, bson.D{
+	resp = serveCommand(t, server, 30, bson.D{
 		{Key: "insert", Value: "accounts"},
 		{Key: "documents", Value: bson.A{bson.D{{Key: "_id", Value: "acct-follower"}}}},
 		{Key: "$db", Value: "app"},
@@ -312,10 +513,6 @@ func TestClusterSingleOwnerMultiDocTransactionCommitAndStepdown(t *testing.T) {
 		{Key: "startTransaction", Value: true},
 		{Key: "autocommit", Value: false},
 	})
-	resp, err = server.DispatchClusterTransactionalCommand(ctx, "insert", followerStart, nil, 4)
-	if err != nil {
-		t.Fatalf("followerStart: %v", err)
-	}
 	assertCommandError(t, resp, "NotWritablePrimary")
 	if code := bson.Raw(resp).Lookup("code").Int32(); code != commandCodeNotWritablePrimary {
 		t.Fatalf("follower start code=%d want %d", code, commandCodeNotWritablePrimary)
@@ -323,11 +520,38 @@ func TestClusterSingleOwnerMultiDocTransactionCommitAndStepdown(t *testing.T) {
 
 	// 5. Submitter explicitly declining SingleOwner preserves blanket BadValue rejection.
 	sub.setSingleOwner(false)
-	resp, err = server.DispatchClusterTransactionalCommand(ctx, "commitTransaction", stepCommit, nil, 3)
-	if err != nil {
-		t.Fatalf("declined commitTransaction: %v", err)
-	}
+	resp = serveCommand(t, server, 31, stepCommitDoc)
 	assertCommandError(t, resp, "BadValue")
+
+	// 6. Submitter returning SingleOwner=true with an empty GroupID fails closed with BadValue.
+	sub.setSingleOwner(true)
+	sub.setLeader(true, "", "")
+	sub.setGroupID("")
+	resp = serveCommand(t, server, 32, bson.D{
+		{Key: "insert", Value: "accounts"},
+		{Key: "documents", Value: bson.A{bson.D{{Key: "_id", Value: "acct-empty-gid"}}}},
+		{Key: "$db", Value: "app"},
+		{Key: "lsid", Value: testSessionDoc(0x41)},
+		{Key: "txnNumber", Value: int64(1)},
+		{Key: "startTransaction", Value: true},
+		{Key: "autocommit", Value: false},
+	})
+	assertCommandError(t, resp, "BadValue")
+
+	// 7. Admission-only submitter (without ClusterSingleOwnerProvider) fails closed with BadValue
+	//    even when ClusterAdmissionStatus reports Leader=true.
+	admSub := &admissionOnlyClusterSubmitter{leader: true, groupID: "group-b"}
+	admServer, _ := openClusterTestGatewayServer(t, 0, admSub)
+	admResp := serveCommand(t, admServer, 33, bson.D{
+		{Key: "insert", Value: "accounts"},
+		{Key: "documents", Value: bson.A{bson.D{{Key: "_id", Value: "acct-adm-only"}}}},
+		{Key: "$db", Value: "app"},
+		{Key: "lsid", Value: testSessionDoc(0x42)},
+		{Key: "txnNumber", Value: int64(1)},
+		{Key: "startTransaction", Value: true},
+		{Key: "autocommit", Value: false},
+	})
+	assertCommandError(t, admResp, "BadValue")
 }
 
 func TestClusterChangeStreamFailoverContinuityAndHistoryLost(t *testing.T) {
@@ -482,8 +706,8 @@ func TestClusterChangeStreamFailoverContinuityAndHistoryLost(t *testing.T) {
 		t.Fatalf("truncated history code=%d want %d", code, commandCodeChangeStreamHistoryLost)
 	}
 
-	// 6. Blanket fail-closed when submitter does not implement single-owner/admission
-	//    or when s.Collections is nil.
+	// 6. Blanket fail-closed when submitter does not implement ClusterSingleOwnerProvider
+	//    (bare submitter or admission-only submitter), returns empty GroupID, or s.Collections is nil.
 	bareSub := &bareClusterSubmitterOnly{}
 	mockServer, _ := openClusterTestGatewayServer(t, 16, bareSub)
 	mockResp := serveCommand(t, mockServer, 106, bson.D{
@@ -494,9 +718,29 @@ func TestClusterChangeStreamFailoverContinuityAndHistoryLost(t *testing.T) {
 	})
 	assertCommandError(t, mockResp, "BadValue")
 
+	admSub := &admissionOnlyClusterSubmitter{leader: true, groupID: "group-b"}
+	admServer, _ := openClusterTestGatewayServer(t, 16, admSub)
+	admResp := serveCommand(t, admServer, 107, bson.D{
+		{Key: "aggregate", Value: "events"},
+		{Key: "pipeline", Value: bson.A{bson.D{{Key: "$changeStream", Value: bson.D{}}}}},
+		{Key: "cursor", Value: bson.D{}},
+		{Key: "$db", Value: "app"},
+	})
+	assertCommandError(t, admResp, "BadValue")
+
+	emptyGidSub := newTestSingleOwnerClusterSubmitter("", true)
+	emptyGidServer, _ := openClusterTestGatewayServer(t, 16, emptyGidSub)
+	emptyGidResp := serveCommand(t, emptyGidServer, 108, bson.D{
+		{Key: "aggregate", Value: "events"},
+		{Key: "pipeline", Value: bson.A{bson.D{{Key: "$changeStream", Value: bson.D{}}}}},
+		{Key: "cursor", Value: bson.D{}},
+		{Key: "$db", Value: "app"},
+	})
+	assertCommandError(t, emptyGidResp, "BadValue")
+
 	nilCollServer := NewServer()
 	nilCollServer.ClusterSubmitter = subA
-	nilCollResp := serveCommand(t, nilCollServer, 107, bson.D{
+	nilCollResp := serveCommand(t, nilCollServer, 109, bson.D{
 		{Key: "aggregate", Value: "events"},
 		{Key: "pipeline", Value: bson.A{bson.D{{Key: "$changeStream", Value: bson.D{}}}}},
 		{Key: "cursor", Value: bson.D{}},
@@ -506,7 +750,6 @@ func TestClusterChangeStreamFailoverContinuityAndHistoryLost(t *testing.T) {
 }
 
 func BenchmarkClusterSingleOwnerTxnCommit(b *testing.B) {
-	ctx := context.Background()
 	sub := newTestSingleOwnerClusterSubmitter("group-a", true)
 	sub.setRoute("app", "bench_txns", "group-a")
 	server, mgr := openClusterTestGatewayServer(b, 0, sub)
@@ -522,7 +765,7 @@ func BenchmarkClusterSingleOwnerTxnCommit(b *testing.B) {
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
 		n := seq.Add(1)
-		ins := mustMarshalTestDoc(b, bson.D{
+		resp := serveCommand(b, server, int32(n*2), bson.D{
 			{Key: "insert", Value: "bench_txns"},
 			{Key: "documents", Value: bson.A{bson.D{{Key: "_id", Value: fmt.Sprintf("k-%d", n)}, {Key: "v", Value: n}}}},
 			{Key: "$db", Value: "app"},
@@ -531,20 +774,18 @@ func BenchmarkClusterSingleOwnerTxnCommit(b *testing.B) {
 			{Key: "startTransaction", Value: true},
 			{Key: "autocommit", Value: false},
 		})
-		resp, err := server.DispatchClusterTransactionalCommand(ctx, "insert", ins, nil, 1)
-		if err != nil || !commandResponseOK(resp) {
-			b.Fatalf("insert failed: err=%v resp=%v", err, bson.Raw(resp))
+		if !commandResponseOK(resp) {
+			b.Fatalf("insert failed: resp=%v", bson.Raw(resp))
 		}
-		commit := mustMarshalTestDoc(b, bson.D{
+		resp = serveCommand(b, server, int32(n*2+1), bson.D{
 			{Key: "commitTransaction", Value: int32(1)},
 			{Key: "$db", Value: "admin"},
 			{Key: "lsid", Value: lsid},
 			{Key: "txnNumber", Value: n},
 			{Key: "autocommit", Value: false},
 		})
-		resp, err = server.DispatchClusterTransactionalCommand(ctx, "commitTransaction", commit, nil, 1)
-		if err != nil || !commandResponseOK(resp) {
-			b.Fatalf("commitTransaction failed: err=%v resp=%v", err, bson.Raw(resp))
+		if !commandResponseOK(resp) {
+			b.Fatalf("commitTransaction failed: resp=%v", bson.Raw(resp))
 		}
 	}
 }

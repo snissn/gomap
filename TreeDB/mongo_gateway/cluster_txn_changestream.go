@@ -2,9 +2,11 @@ package mongogateway
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 
+	"github.com/snissn/gomap/TreeDB/collections"
 	"github.com/snissn/gomap/TreeDB/mongo_gateway/wire"
 	treenativewire "github.com/snissn/gomap/TreeDB/nativewire"
 )
@@ -13,6 +15,31 @@ const (
 	// mongoTxnCodeTransactionCoordinatorSteppedDown matches MongoDB error code 265.
 	mongoTxnCodeTransactionCoordinatorSteppedDown int32 = 265
 )
+
+// ErrClusterTxnSteppedDown may be returned by
+// ClusterSingleOwnerProvider.SubmitReplicatedTransaction when leadership is
+// lost or the term changes before the replicated commit completes.
+var ErrClusterTxnSteppedDown = errors.New("cluster transaction coordinator stepped down")
+
+// ClusterTxnWriteOp identifies the mutation kind for a staged write in a
+// single-owner cluster transaction.
+type ClusterTxnWriteOp uint8
+
+const (
+	// ClusterTxnWritePut inserts or replaces a document in the target collection.
+	ClusterTxnWritePut ClusterTxnWriteOp = iota + 1
+	// ClusterTxnWriteDelete removes a document from the target collection.
+	ClusterTxnWriteDelete
+)
+
+// ClusterTxnWrite describes a single document mutation staged inside a
+// single-owner cluster transaction for replicated commit.
+type ClusterTxnWrite struct {
+	Collection string
+	DocumentID []byte
+	Document   []byte
+	Op         ClusterTxnWriteOp
+}
 
 // ClusterSingleOwnerStatus describes whether the local node is the single
 // authoritative Raft/shard owner for local multi-document transaction and
@@ -27,11 +54,15 @@ type ClusterSingleOwnerStatus struct {
 	// NotWritablePrimary (or TransactionCoordinatorSteppedDown for active
 	// transaction commits).
 	Leader bool
-	// GroupID optionally identifies the local Raft group/shard owned by this
-	// node. When non-empty and ClusterSubmitter also implements
-	// ClusterRouteProvider, statements verify that touched collections route
-	// exclusively to this local group.
+	// GroupID identifies the local Raft group/shard owned by this node. Must be
+	// non-empty when SingleOwner is true; otherwise single-owner admission fails
+	// closed so a leader of one group can never accept statements routed to
+	// another group.
 	GroupID string
+	// Term identifies the current leadership term for GroupID. Passed as
+	// expectedTerm to SubmitReplicatedTransaction so leadership loss or term
+	// changes between statement authorization and replicated commit fail closed.
+	Term uint64
 	// LeaderHint optionally identifies the known primary when Leader is false.
 	LeaderHint string
 	// Reason provides an optional diagnostic explanation when not admitted.
@@ -44,6 +75,23 @@ type ClusterSingleOwnerStatus struct {
 // local replicated CollectionManager.
 type ClusterSingleOwnerProvider interface {
 	ClusterSingleOwnerStatus(ctx context.Context) (ClusterSingleOwnerStatus, error)
+	// SubmitReplicatedTransaction atomically replicates and commits tx through
+	// the cluster consensus layer for groupID at expectedTerm. In cluster mode,
+	// commitTransaction ALWAYS delegates commit execution to this method and
+	// never calls tx.Commit directly.
+	//
+	// writes contains the ordered logical document mutations staged in tx so the
+	// consensus submitter can replicate the transaction batch atomically with
+	// committing tx on the local CollectionManager.
+	SubmitReplicatedTransaction(ctx context.Context, groupID string, expectedTerm uint64, tx *collections.Transaction, writes []ClusterTxnWrite) error
+}
+
+func (s *Server) clusterSingleOwnerSupported() bool {
+	if s == nil || !s.clusterSubmitterConfigured() || s.Collections == nil {
+		return false
+	}
+	_, ok := s.ClusterSubmitter.(ClusterSingleOwnerProvider)
+	return ok
 }
 
 func (s *Server) clusterSingleOwnerStatus(ctx context.Context) (status ClusterSingleOwnerStatus, supported bool, err error) {
@@ -56,29 +104,18 @@ func (s *Server) clusterSingleOwnerStatus(ctx context.Context) (status ClusterSi
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	if provider, ok := s.ClusterSubmitter.(ClusterSingleOwnerProvider); ok {
-		st, stErr := provider.ClusterSingleOwnerStatus(ctx)
-		if stErr != nil {
-			return ClusterSingleOwnerStatus{}, true, stErr
-		}
-		if !st.SingleOwner {
-			return st, false, nil
-		}
-		return st, true, nil
+	provider, ok := s.ClusterSubmitter.(ClusterSingleOwnerProvider)
+	if !ok {
+		return ClusterSingleOwnerStatus{}, false, nil
 	}
-	if admission, ok := s.ClusterSubmitter.(treenativewire.ClusterAdmissionProvider); ok {
-		st, stErr := admission.ClusterAdmissionStatus(ctx)
-		if stErr != nil {
-			return ClusterSingleOwnerStatus{}, true, stErr
-		}
-		return ClusterSingleOwnerStatus{
-			SingleOwner: true,
-			Leader:      st.Leader && !st.Unavailable,
-			LeaderHint:  st.LeaderHint,
-			Reason:      st.Reason,
-		}, true, nil
+	st, stErr := provider.ClusterSingleOwnerStatus(ctx)
+	if stErr != nil {
+		return ClusterSingleOwnerStatus{}, true, stErr
 	}
-	return ClusterSingleOwnerStatus{}, false, nil
+	if !st.SingleOwner || strings.TrimSpace(st.GroupID) == "" {
+		return st, false, nil
+	}
+	return st, true, nil
 }
 
 func clusterNotPrimaryMessage(op string, st ClusterSingleOwnerStatus) string {
@@ -169,7 +206,7 @@ func (s *Server) verifyClusterTransactionRoute(ctx context.Context, entry *mongo
 		doc, err2 := mongoClusterMutationCommandError(routeErr)
 		return doc, err2, false
 	}
-	if owner.GroupID != "" && target.GroupID != "" && target.GroupID != owner.GroupID {
+	if target.GroupID == "" || target.GroupID != owner.GroupID {
 		doc, err2 := mongoTransientTxnError(
 			commandCodeNotWritablePrimary,
 			"NotWritablePrimary",
@@ -177,7 +214,7 @@ func (s *Server) verifyClusterTransactionRoute(ctx context.Context, entry *mongo
 		)
 		return doc, err2, false
 	}
-	if entry != nil && target.GroupID != "" {
+	if entry != nil {
 		if entry.clusterGroupID == "" {
 			entry.clusterGroupID = target.GroupID
 		} else if entry.clusterGroupID != target.GroupID {
@@ -229,7 +266,7 @@ func (s *Server) authorizeClusterChangeStream(ctx context.Context, db, collectio
 				doc, err2 := mongoClusterMutationCommandError(routeErr)
 				return st, doc, err2, false
 			}
-			if st.GroupID != "" && target.GroupID != "" && target.GroupID != st.GroupID {
+			if target.GroupID == "" || target.GroupID != st.GroupID {
 				doc, err2 := commandError(
 					commandCodeNotWritablePrimary,
 					"NotWritablePrimary",
@@ -240,24 +277,4 @@ func (s *Server) authorizeClusterChangeStream(ctx context.Context, db, collectio
 		}
 	}
 	return st, nil, nil, true
-}
-
-// DispatchClusterTransactionalCommand executes a single-owner multi-document
-// transaction command (statement, commitTransaction, or abortTransaction) on a
-// routed-cluster Server backed by a local replicated CollectionManager.
-func (s *Server) DispatchClusterTransactionalCommand(ctx context.Context, name string, command wire.Document, sequences []wire.DocumentSequence, cursorOwner int64) (wire.Document, error) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	switch name {
-	case "commitTransaction":
-		return s.commitTransactionResponse(ctx, command, cursorOwner)
-	case "abortTransaction":
-		return s.abortTransactionResponse(ctx, command, cursorOwner)
-	default:
-		if !isSupportedStandaloneTxnCommand(name) {
-			return commandError(commandCodeBadValue, "BadValue", fmt.Sprintf("Mongo gateway command %q is not supported in cluster transactions", name))
-		}
-		return s.dispatchTransactionalCommand(ctx, name, command, sequences, cursorOwner)
-	}
 }
