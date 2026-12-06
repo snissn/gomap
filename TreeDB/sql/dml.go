@@ -1800,10 +1800,10 @@ func declaredSchemaColumns(meta collections.CollectionMeta) []string {
 		}
 		return cols
 	}
-	if meta.Options.ColumnStore != nil && len(meta.Options.ColumnStore.Columns) > 0 {
-		cols := make([]string, len(meta.Options.ColumnStore.Columns))
-		for i, c := range meta.Options.ColumnStore.Columns {
-			cols[i] = c.Name
+	if layout, err := collections.ResolveTypedStorageLayout(meta); err == nil && len(layout.Fields) > 0 {
+		cols := make([]string, len(layout.Fields))
+		for i, f := range layout.Fields {
+			cols[i] = f.Name
 		}
 		return cols
 	}
