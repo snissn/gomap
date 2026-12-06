@@ -644,9 +644,6 @@ func parseTemplateV1InsertEnvelopeWithRootMagicDedup(raw []byte, rootMagic strin
 		if seen != nil {
 			seen.add(hash, recordRaw)
 		}
-		if records == nil {
-			records = make([]templateV1Record, 0, int(templateCount-i))
-		}
 		records = append(records, record)
 	}
 	hashDocument := raw[pos:]

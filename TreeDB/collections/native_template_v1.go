@@ -85,7 +85,7 @@ func nativeTemplateEnvelopeScanDedup(raw []byte, seen *templateV1SeenRawRecords)
 		return 0, fallback, 0, cErr
 	}
 	limit := int(^uint(0) >> 1)
-	recSliceElem := uint64(unsafe.Sizeof(templateV1Record{}))
+	recSliceElem := 3 * uint64(unsafe.Sizeof(templateV1Record{}))
 	for i := uint64(0); i < templateCount; i++ {
 		if len(raw)-pos < 32 {
 			fallback, cErr := nativeTemplateParseCharge(len(raw))
