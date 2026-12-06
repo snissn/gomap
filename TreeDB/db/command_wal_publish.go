@@ -803,7 +803,7 @@ func scanCommandWALSegmentWithOptions(path string, maxSegmentBytes int64, allowT
 	// summaries once the cleanup manifest/catalog is introduced so restart
 	// does not rescan old covered typed bytes.
 	readOpts := commitlog.Options{
-		MaxSegmentSize: maxSegmentBytes,
+		MaxSegmentSize: commitlog.EffectiveMaxFrameSize(maxSegmentBytes),
 		Cipher:         opts.cipher,
 	}
 	if opts.cipher != nil {
@@ -822,7 +822,7 @@ func scanCommandWALSegmentWithOptions(path string, maxSegmentBytes int64, allowT
 
 func scanCommandWALSegmentFileWithOptions(file *os.File, maxSegmentBytes int64, allowTerminalTail bool, opts commandWALSegmentScanOptions) (commandWALSegmentScanResult, error) {
 	readOpts := commitlog.Options{
-		MaxSegmentSize: maxSegmentBytes,
+		MaxSegmentSize: commitlog.EffectiveMaxFrameSize(maxSegmentBytes),
 		Cipher:         opts.cipher,
 		LaneID:         opts.laneID,
 		SegmentID:      opts.segmentID,
@@ -1034,7 +1034,7 @@ func (s *commandWALCleanupScan) scanFile(seg logSegment, file *os.File, active b
 		readBuffer = nil
 	}
 	r, err := readBuffer.Open(file, commitlog.Options{
-		MaxSegmentSize: s.maxSegmentBytes,
+		MaxSegmentSize: commitlog.EffectiveMaxFrameSize(s.maxSegmentBytes),
 		Cipher:         s.cipher,
 		LaneID:         uint32(seg.lane),
 		SegmentID:      uint32(seg.seq),

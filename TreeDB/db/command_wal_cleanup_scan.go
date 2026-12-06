@@ -236,7 +236,7 @@ func (db *DB) StartCommandWALClosedSegmentPreScan() *CommandWALClosedSegmentPreS
 				readBuffer = new(commitlog.CleanupReadBuffer)
 			}
 			r, err := readBuffer.Open(entry.file, commitlog.Options{
-				MaxSegmentSize: maxSegmentBytes,
+				MaxSegmentSize: commitlog.EffectiveMaxFrameSize(maxSegmentBytes),
 				Cipher:         db.frameCipher,
 				LaneID:         uint32(entry.segment.lane),
 				SegmentID:      uint32(entry.segment.seq),

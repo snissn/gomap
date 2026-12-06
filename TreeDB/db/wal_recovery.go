@@ -291,7 +291,7 @@ func segmentHasReplayableLegacyBatch(seg logSegment, maxSegmentBytes int64) (boo
 
 func segmentHasReplayableLegacyBatchWithCipher(seg logSegment, maxSegmentBytes int64, fc *crypto.FrameCipher) (bool, error) {
 	r, err := commitlog.NewReaderWithOptions(seg.path, commitlog.Options{
-		MaxSegmentSize: maxSegmentBytes,
+		MaxSegmentSize: commitlog.EffectiveMaxFrameSize(maxSegmentBytes),
 		Cipher:         fc,
 		LaneID:         uint32(seg.lane),
 		SegmentID:      uint32(seg.seq),
@@ -608,7 +608,7 @@ func readCommandWALReplayFrames(segments []logSegment, appliedLSN uint64, maxSeg
 			return nil, commitlog.ErrCommandWALLegacyPayload
 		}
 		active := seg.seq == activeByLane[seg.lane]
-		reader, err := commitlog.NewReaderWithOptions(seg.path, commitlog.Options{MaxSegmentSize: maxSegmentBytes})
+		reader, err := commitlog.NewReaderWithOptions(seg.path, commitlog.Options{MaxSegmentSize: commitlog.EffectiveMaxFrameSize(maxSegmentBytes)})
 		if err != nil {
 			return nil, err
 		}
@@ -665,7 +665,7 @@ func commandWALLaneActiveHasTerminalTailWithCipher(segments []logSegment, lane i
 			continue
 		}
 		reader, err := commitlog.NewReaderWithOptions(seg.path, commitlog.Options{
-			MaxSegmentSize: maxSegmentBytes,
+			MaxSegmentSize: commitlog.EffectiveMaxFrameSize(maxSegmentBytes),
 			Cipher:         fc,
 			LaneID:         uint32(seg.lane),
 			SegmentID:      uint32(seg.seq),
@@ -966,7 +966,7 @@ func replayCommitLogSegments(db *DB, segments []logSegment, ridMap map[uint64]pa
 			continue
 		}
 		reader, err := commitlog.NewReaderWithOptions(segment.path, commitlog.Options{
-			MaxSegmentSize: maxSegmentBytes,
+			MaxSegmentSize: commitlog.EffectiveMaxFrameSize(maxSegmentBytes),
 			Cipher:         db.frameCipher,
 			LaneID:         uint32(segment.lane),
 			SegmentID:      uint32(segment.seq),

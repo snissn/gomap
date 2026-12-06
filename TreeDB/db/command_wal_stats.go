@@ -517,7 +517,7 @@ func summarizeCommandWALSegment(path string, maxSegmentBytes int64, allowTermina
 
 func summarizeCommandWALSegmentWithCipher(path string, maxSegmentBytes int64, allowTerminalTail bool, cipher *crypto.FrameCipher, laneID, segmentID uint32) (typed bool, frames uint64, maxLSN uint64, err error) {
 	reader, err := commitlog.NewReaderWithOptions(path, commitlog.Options{
-		MaxSegmentSize: maxSegmentBytes,
+		MaxSegmentSize: commitlog.EffectiveMaxFrameSize(maxSegmentBytes),
 		Cipher:         cipher,
 		LaneID:         laneID,
 		SegmentID:      segmentID,

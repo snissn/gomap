@@ -5,6 +5,21 @@ including its command and artifact names, see the [collection insert profiling
 recipe](../unified_bench/README.md#focused-collection-insert-compression-profile).
 Its Go test profiles are not benchprof inputs.
 
+For standalone `DB.CompactStorage` CPU profiling, `TestCompactStorageProfileWorkload`
+in `./TreeDB` runs the `LeafHeavy_150k` and `Mixed_80k` workloads (skipped in
+`-short` mode) and writes `<prefix>_LeafHeavy_150k.pprof` and
+`<prefix>_Mixed_80k.pprof` when `COMPACT_CPU_PROFILE=<prefix>` is set:
+
+```sh
+COMPACT_CPU_PROFILE=/tmp/compact_profile \
+  GOWORK=off go test ./TreeDB -run '^TestCompactStorageProfileWorkload$' -count=1 -v
+```
+
+See the [standalone CompactStorage profiling recipe](../unified_bench/README.md#standalone-compactstorage-profiling)
+for details; inspect the resulting `.pprof` files directly with `go tool pprof`.
+These standalone Go test profiles are not `unified-bench -profile-dir` outputs
+or `benchprof` inputs.
+
 The [canonical collection COW companion](../../docs/benchmarks/collections_canonical_benchmark.md#native-cow-companion)
 optionally captures standalone Go test profiles for
 `BenchmarkCollectionShapeInsertBatchNativeCOW` and its legacy peer. Use the

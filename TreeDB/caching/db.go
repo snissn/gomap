@@ -16837,6 +16837,15 @@ func (db *DB) flushWALRequests(l *lane, requests []walWriteRequest) error {
 	beforeSize := w.Size()
 	for i := range requests {
 		req := &requests[i]
+		oversizedReq := db.walMaxSegmentBytes > 0 && estimateWALRecordsBytes(req.records) > db.walMaxSegmentBytes
+		if oversizedReq && w.Size() > 0 {
+			if err := db.rotateWALMuHeld(l, false); err != nil {
+				l.walMu.Unlock()
+				return err
+			}
+			w = l.wal
+			beforeSize = w.Size()
+		}
 		if len(req.records) == 1 {
 			rec := req.records[0]
 			err := w.Append(rec)
@@ -16853,6 +16862,21 @@ func (db *DB) flushWALRequests(l *lane, requests []walWriteRequest) error {
 		}
 		if req.sync {
 			needSync = true
+		}
+		if oversizedReq && w.Size() > db.walMaxSegmentBytes {
+			if needSync {
+				if err := w.Sync(); err != nil {
+					l.walMu.Unlock()
+					return err
+				}
+				needSync = false
+			}
+			if err := db.rotateWALMuHeld(l, false); err != nil {
+				l.walMu.Unlock()
+				return err
+			}
+			w = l.wal
+			beforeSize = w.Size()
 		}
 	}
 	if needSync {
@@ -19962,18 +19986,32 @@ func (db *DB) appendWALInline(l *lane, records []logRecord, flush bool) error {
 		return errWALUnavailable
 	}
 	l.walCoalesceSeq = 0
+	oversizedBatch := db.walMaxSegmentBytes > 0 && estimateWALRecordsBytes(records) > db.walMaxSegmentBytes
+	if oversizedBatch && w.Size() > 0 {
+		if err = db.rotateWALMuHeld(l, false); err == nil {
+			w = l.wal
+		}
+	}
 	beforeSize := w.Size()
-	if len(records) == 1 {
-		rec := records[0]
-		err = w.Append(rec)
-	} else {
-		err = w.AppendBatch(records)
+	if err == nil {
+		if len(records) == 1 {
+			rec := records[0]
+			err = w.Append(rec)
+		} else {
+			err = w.AppendBatch(records)
+		}
 	}
 	if err == nil && flush {
 		err = w.Flush()
 	}
 	if err == nil {
 		totalBytes = w.Size() - beforeSize
+		if oversizedBatch && w.Size() > db.walMaxSegmentBytes {
+			err = db.rotateWALMuHeld(l, false)
+			if err == nil {
+				totalBytes = 0
+			}
+		}
 	}
 	l.walMu.Unlock()
 
@@ -29977,6 +30015,10 @@ func (db *DB) rotateWALLockedWithOptions(l *lane, rotateValueLog bool) error {
 	}
 	l.walMu.Lock()
 	defer l.walMu.Unlock()
+	return db.rotateWALMuHeld(l, rotateValueLog)
+}
+
+func (db *DB) rotateWALMuHeld(l *lane, rotateValueLog bool) error {
 	nextSeq := l.walSeq + 1
 	name := commitLogName(l.id, nextSeq)
 	path := filepath.Join(db.dir, name)
@@ -30010,7 +30052,7 @@ func (db *DB) rotateWALLockedWithOptions(l *lane, rotateValueLog bool) error {
 		}
 	} else {
 		w, err := commitlog.NewWriterWithOptions(path, commitlog.Options{
-			MaxSegmentSize: db.walMaxSegmentBytes,
+			MaxSegmentSize: commitlog.EffectiveMaxFrameSize(db.walMaxSegmentBytes),
 			Compress:       db.journalCompression,
 			Cipher:         db.frameCipher,
 			LaneID:         uint32(l.id),
@@ -41358,3 +41400,12 @@ func (it *emptyIterator) ValueCopy(_ []byte) []byte { panic("iterator invalid") 
 func (it *emptyIterator) Close() error              { return nil }
 func (it *emptyIterator) Error() error              { return nil }
 func (it *emptyIterator) Domain() ([]byte, []byte)  { return it.start, it.end }
+
+func estimateWALRecordsBytes(records []logRecord) int64 {
+	// Segment header (8) + batch header (5) + per-record header (~31) + key + value.
+	total := int64(13)
+	for i := range records {
+		total += 31 + int64(len(records[i].Key)) + int64(len(records[i].Value))
+	}
+	return total
+}

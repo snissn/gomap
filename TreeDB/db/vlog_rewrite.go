@@ -4730,6 +4730,51 @@ func (w *rewriteWriter) appendPreparedLeafPageBatch(prepared rewritePreparedLeaf
 	return ptrs, nil
 }
 
+func (w *rewriteWriter) newLeafFramePreparer() *valuelog.FramePreparer {
+	fp := valuelog.NewFramePreparer()
+	leafCodec := w.leafBlockCodec
+	if leafCodec == 0 {
+		leafCodec = w.blockCodec
+	}
+	fp.SetBlockCompression(leafCodec, w.blockCompression)
+	fp.SetDictFrameEncoderOptions(zstd.SpeedDefault, true)
+	fp.SetKeepPolicy(w.keepIoNsPerByte, w.keepEncodeNsRaw, w.keepSafetyMargin)
+	return fp
+}
+
+func (w *rewriteWriter) appendEncodedLeafFrame(body []byte, count int) ([]page.LeafLogPtr, error) {
+	if w == nil || w.leafDir == "" {
+		return nil, errors.New("vlog-rewrite: missing split leaf writer")
+	}
+	if err := w.ensureLeafWriterCapture(nil); err != nil {
+		return nil, err
+	}
+	if err := w.maybeRotateLeafForEstimateCapture(int64(valuelog.HeaderSize+len(body)), nil); err != nil {
+		return nil, err
+	}
+	if cap(w.leafBatchValuePtrs) < count {
+		w.leafBatchValuePtrs = make([]page.ValuePtr, count)
+	}
+	valuePtrs, err := w.leafW.AppendEncodedFrameInto(body, count, w.leafBatchValuePtrs[:count])
+	if err != nil {
+		return nil, err
+	}
+	if len(valuePtrs) != count {
+		return nil, fmt.Errorf("vlog-rewrite: leaf batch pointer count mismatch got=%d want=%d", len(valuePtrs), count)
+	}
+	ptrs := make([]page.LeafLogPtr, len(valuePtrs))
+	for i, ptr := range valuePtrs {
+		w.lastLeafRecordLen = page.ValuePtrRecordLength(ptr)
+		leafPtr, err := page.LeafLogPtrFromValuePtr(ptr)
+		if err != nil {
+			return nil, err
+		}
+		ptrs[i] = leafPtr
+	}
+	w.records += count
+	return ptrs, nil
+}
+
 func (w *rewriteWriter) leafPagesUseCompactPayload() bool {
 	if w == nil {
 		return false

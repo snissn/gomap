@@ -64,7 +64,7 @@ func readCommandWALV2PhysicalFramesWithCipher(segments []logSegment, appliedLSN 
 			return nil, commitlog.ErrCommandWALLegacyPayload
 		}
 		reader, err := commitlog.NewReaderWithOptions(segment.path, commitlog.Options{
-			MaxSegmentSize: maxSegmentBytes,
+			MaxSegmentSize: commitlog.EffectiveMaxFrameSize(maxSegmentBytes),
 			Cipher:         fc,
 			LaneID:         uint32(segment.lane),
 			SegmentID:      uint32(segment.seq),
