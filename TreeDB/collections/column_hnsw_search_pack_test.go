@@ -1691,7 +1691,7 @@ func TestColumnHNSWPreparedTraversalScorePlaneSeam2585(t *testing.T) {
 		{id: "doc-d", vector: []float32{0, 0, 1}},
 		{id: "doc-e", vector: []float32{0.4, 0.6, 0}},
 	}
-	_, d, col, def := openColumnGraphQuantizedGuardrailTestCollection1926(t, rows)
+	_, d, col, def := openColumnGraphLegacyQuantizedGuardrailTestCollection1926(t, rows)
 	defer func() { _ = d.Close() }()
 	if _, err := col.RebuildVectorIndex(def.Name); err != nil {
 		t.Fatalf("RebuildVectorIndex: %v", err)
@@ -1864,7 +1864,7 @@ func TestColumnHNSWPreparedTraversalUsesRowIDScorePlane2653(t *testing.T) {
 		{id: "doc-d", vector: []float32{0, 0, 1}},
 		{id: "doc-e", vector: []float32{0.4, 0.6, 0}},
 	}
-	_, d, col, def := openColumnGraphQuantizedGuardrailTestCollection1926(t, rows)
+	_, d, col, def := openColumnGraphLegacyQuantizedGuardrailTestCollection1926(t, rows)
 	defer func() { _ = d.Close() }()
 	if _, err := col.RebuildVectorIndex(def.Name); err != nil {
 		t.Fatalf("RebuildVectorIndex: %v", err)
@@ -1907,7 +1907,7 @@ func TestColumnHNSWPreparedScalarU8RouteUsesTypedRowIDScorePlane2653(t *testing.
 		{id: "doc-d", vector: []float32{0, 0, 1}},
 		{id: "doc-e", vector: []float32{0.4, 0.6, 0}},
 	}
-	_, d, col, def := openColumnGraphQuantizedGuardrailTestCollection1926(t, rows)
+	_, d, col, def := openColumnGraphLegacyQuantizedGuardrailTestCollection1926(t, rows)
 	defer func() { _ = d.Close() }()
 	if _, err := col.RebuildVectorIndex(def.Name); err != nil {
 		t.Fatalf("RebuildVectorIndex: %v", err)
@@ -1984,7 +1984,7 @@ func TestColumnHNSWPreparedScalarU8RerankUsesPackNativeRowIDExactScorer2657(t *t
 		{id: "doc-exact", vector: append([]float32{0.40633525, -0.06700023, -0.027197814}, make([]float32, 61)...)},
 		{id: "doc-quantized", vector: append([]float32{-0.22174846, 0.8332732, 0.28568664}, make([]float32, 61)...)},
 	}
-	_, d, col, def := openColumnGraphQuantizedGuardrailTestCollection1926(t, rows)
+	_, d, col, def := openColumnGraphLegacyQuantizedGuardrailTestCollection1926(t, rows)
 	defer func() { _ = d.Close() }()
 	if _, err := col.RebuildVectorIndex(def.Name); err != nil {
 		t.Fatalf("RebuildVectorIndex: %v", err)
@@ -2042,7 +2042,7 @@ func TestColumnHNSWPreparedTraversalOmitReturnsRetainedShortlist2585(t *testing.
 		{id: "doc-d", vector: []float32{0.4, 0.6, 0}},
 		{id: "doc-e", vector: []float32{0, 1, 0}},
 	}
-	_, d, col, def := openColumnGraphQuantizedGuardrailTestCollection1926(t, rows)
+	_, d, col, def := openColumnGraphLegacyQuantizedGuardrailTestCollection1926(t, rows)
 	defer func() { _ = d.Close() }()
 	if _, err := col.RebuildVectorIndex(def.Name); err != nil {
 		t.Fatalf("RebuildVectorIndex: %v", err)
@@ -2106,7 +2106,7 @@ func TestColumnHNSWSearchPackExactRouteAndQuantizedFailClosed2585(t *testing.T) 
 		{id: "doc-c", vector: []float32{0, 1, 0}},
 		{id: "doc-d", vector: []float32{0, 0, 1}},
 	}
-	_, d, col, def := openColumnGraphQuantizedGuardrailTestCollection1926(t, rows)
+	_, d, col, def := openColumnGraphLegacyQuantizedGuardrailTestCollection1926(t, rows)
 	defer func() { _ = d.Close() }()
 	if _, err := col.RebuildVectorIndex(def.Name); err != nil {
 		t.Fatalf("RebuildVectorIndex: %v", err)

@@ -233,6 +233,41 @@ func TestScalarU8CalibrationDefinitionNormalization2842(t *testing.T) {
 	}
 }
 
+func TestDecodeCollectionMetaPreservesLegacyScalarU8WhenOmitted(t *testing.T) {
+	// Simulate persisted collection metadata written before per_granule_alpha
+	// became the default for newly declared scalar_u8 indexes (omitted calibration).
+	raw, err := json.Marshal(collectionMetaDisk{
+		Version: collectionMetaVersion,
+		Name:    "docs",
+		VectorIndexes: []VectorIndexDefinition{{
+			Name:       "embedding_graph",
+			Field:      "embedding",
+			Metric:     VectorMetricCosine,
+			Dimensions: 3,
+			Strategy:   VectorIndexStrategyColumnGraph,
+			QuantizedIndexes: []QuantizedVectorIndexDefinition{{
+				Name:    "embedding.scalar_u8.legacy",
+				Codec:   QuantizedVectorCodecScalarU8,
+				Version: 1,
+			}},
+		}},
+	})
+	if err != nil {
+		t.Fatalf("marshal persisted meta: %v", err)
+	}
+	decoded, err := decodeCollectionMeta(raw)
+	if err != nil {
+		t.Fatalf("decodeCollectionMeta: %v", err)
+	}
+	q := decoded.VectorIndexes[0].QuantizedIndexes[0]
+	if !scalarU8CalibrationIsLegacy(q) {
+		t.Fatalf("reopened omitted scalar_u8 calibration=%+v want legacy mode preserved", q.ScalarU8Calibration)
+	}
+	if _, hash, err := scalarU8CalibrationCodecConfig(q); err != nil || hash != 0 {
+		t.Fatalf("reopened legacy identity hash=%d err=%v want zero legacy hash", hash, err)
+	}
+}
+
 func TestNormalizeScalarU8CalibrationConfigDefaultsEmptyCodec2842(t *testing.T) {
 	defaultedNil, err := NormalizeScalarU8CalibrationConfig("embedding_graph", 0, QuantizedVectorIndexDefinition{
 		Name: "embedding.scalar_u8.default_nil",

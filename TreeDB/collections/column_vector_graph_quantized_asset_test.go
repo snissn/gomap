@@ -22,7 +22,7 @@ func TestColumnGraphScalarU8QuantizedAssetRebuildPrepareReopen1926(t *testing.T)
 		{id: "doc-b", vector: []float32{0.5, -0.5, 0.25}},
 		{id: "doc-c", vector: []float32{-0.25, 0.75, 0}},
 	}
-	dir, d, col, def := openColumnGraphQuantizedGuardrailTestCollection1926(t, rows)
+	dir, d, col, def := openColumnGraphLegacyQuantizedGuardrailTestCollection1926(t, rows)
 	status, err := col.RebuildVectorIndex(def.Name)
 	if err != nil {
 		t.Fatalf("RebuildVectorIndex: %v", err)
@@ -900,7 +900,7 @@ func TestColumnGraphScalarU8QuantizedOnlyUsesPreparedCodes1926(t *testing.T) {
 		{id: "doc-quantized", vector: []float32{-0.22174846, 0.8332732, 0.28568664}},
 	}
 	query := []float32{-0.23968919, -0.60389674, 0.9352316}
-	_, d, col, def := openColumnGraphQuantizedGuardrailTestCollection1926(t, rows)
+	_, d, col, def := openColumnGraphLegacyQuantizedGuardrailTestCollection1926(t, rows)
 	defer func() { _ = d.Close() }()
 	if _, err := col.RebuildVectorIndex(def.Name); err != nil {
 		t.Fatalf("RebuildVectorIndex: %v", err)
@@ -1192,7 +1192,7 @@ func TestColumnGraphScalarU8QuantizedRerankExactRanksCandidateSet1926(t *testing
 		{id: "doc-quantized", vector: []float32{-0.22174846, 0.8332732, 0.28568664}},
 	}
 	query := []float32{-0.23968919, -0.60389674, 0.9352316}
-	_, d, col, def := openColumnGraphQuantizedGuardrailTestCollection1926(t, rows)
+	_, d, col, def := openColumnGraphLegacyQuantizedGuardrailTestCollection1926(t, rows)
 	defer func() { _ = d.Close() }()
 	if _, err := col.RebuildVectorIndex(def.Name); err != nil {
 		t.Fatalf("RebuildVectorIndex: %v", err)
@@ -1919,7 +1919,10 @@ func attachScalarU8QuantizedAssetForReader1926(tb testing.TB, reader *columnVect
 		tb.Fatal("reader missing catalog typed-storage metadata")
 	}
 	def := reader.def
-	def.QuantizedIndexes = []QuantizedVectorIndexDefinition{{Name: "embedding.scalar_u8.fast"}}
+	def.QuantizedIndexes = []QuantizedVectorIndexDefinition{{
+		Name:                "embedding.scalar_u8.fast",
+		ScalarU8Calibration: &ScalarU8CalibrationConfig{Mode: ScalarU8CalibrationModeLegacy},
+	}}
 	def, err := normalizeVectorIndexDefinition(def)
 	if err != nil {
 		tb.Fatalf("normalizeVectorIndexDefinition with quantized index: %v", err)

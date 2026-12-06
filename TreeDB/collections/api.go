@@ -30437,6 +30437,16 @@ func decodeCollectionMeta(raw []byte) (CollectionMeta, error) {
 		VectorIndexes: disk.VectorIndexes,
 		TextIndexes:   disk.TextIndexes,
 	}
+	// Preserve legacy scalar_u8 v1 identity for persisted metadata written before
+	// per_granule_alpha became the default for newly declared scalar_u8 indexes.
+	for i := range meta.VectorIndexes {
+		for j := range meta.VectorIndexes[i].QuantizedIndexes {
+			q := &meta.VectorIndexes[i].QuantizedIndexes[j]
+			if (q.Codec == "" || q.Codec == QuantizedVectorCodecScalarU8) && q.ScalarU8Calibration == nil {
+				q.ScalarU8Calibration = &ScalarU8CalibrationConfig{Mode: ScalarU8CalibrationModeLegacy}
+			}
+		}
+	}
 	for _, def := range meta.TextIndexes {
 		if def.Version != TextIndexVersionV2 {
 			return CollectionMeta{}, fmt.Errorf("%w: stored text index %q has retired or ambiguous version %q; use a fresh database directory", backenddb.ErrNativeSemanticUnsupported, def.Name, def.Version)
