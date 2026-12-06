@@ -102,7 +102,7 @@ func (c *Collection) searchHybridVectorCandidatesWithAllowSetBudget(query Hybrid
 
 	var buffer VectorIndexSearchBuffer
 	defer buffer.Reset()
-	vectorResponse, err := c.SearchVectorIndexWithBuffer(opts, &buffer)
+	vectorResponse, err := c.searchVectorIndexWithBuffer(opts, &buffer, false)
 	if err != nil {
 		response := HybridCandidateResponse{Stats: hybridVectorCandidateStatsFromSearch(requested, vectorResponse.Stats, 0)}
 		response.Stats.FailClosed = 1
@@ -136,7 +136,7 @@ func (c *Collection) searchHybridVectorCandidatesDeclaredScalar(query HybridVect
 	if selected {
 		vectorResponse, view, err = c.SearchVectorIndexWithBufferReadView(opts, &buffer)
 	} else {
-		vectorResponse, err = c.SearchVectorIndexWithBuffer(opts, &buffer)
+		vectorResponse, err = c.searchVectorIndexWithBuffer(opts, &buffer, false)
 	}
 	if err != nil {
 		stats := hybridVectorCandidateStatsFromSearch(requested, vectorResponse.Stats, 0)

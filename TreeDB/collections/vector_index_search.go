@@ -1453,6 +1453,9 @@ func (c *Collection) searchVectorIndexOneShot(opts VectorIndexSearchOptions) (Ve
 // manifest identity; steady-state searches reuse that prepared state and
 // caller-owned result buffer instead of opening a VectorIndexSearcher per call.
 func (c *Collection) SearchVectorIndexWithBuffer(opts VectorIndexSearchOptions, buffer *VectorIndexSearchBuffer) (VectorIndexSearchResponse, error) {
+	if c != nil && c.RLSEnabled() {
+		return VectorIndexSearchResponse{}, ErrRLSMissingPrincipal
+	}
 	return c.searchVectorIndexWithBuffer(opts, buffer, false)
 }
 
@@ -1934,6 +1937,9 @@ func vectorIndexSearchStatsAreBufferedNoDocumentQuantizedRoute(stats VectorIndex
 // document fetch. For the current exact no-document high-QPS contract, pair a
 // reusable searcher with SearchWithBuffer and a warmed caller-owned buffer.
 func (c *Collection) OpenVectorIndexSearcher(opts VectorIndexSearcherOptions) (*VectorIndexSearcher, error) {
+	if c != nil && c.RLSEnabled() {
+		return nil, ErrRLSMissingPrincipal
+	}
 	searcher, _, err := c.openVectorIndexSearcher(opts)
 	return searcher, err
 }
@@ -2080,6 +2086,9 @@ func (s *VectorIndexSearcher) Search(opts VectorIndexSearcherSearchOptions) (Vec
 	var response VectorIndexSearchResponse
 	if s == nil || s.reader == nil || s.collection == nil {
 		return response, errors.New("collections: nil vector index searcher")
+	}
+	if s.collection.RLSEnabled() {
+		return response, ErrRLSMissingPrincipal
 	}
 	response.IndexName = s.indexName
 	response.Strategy = s.strategy
@@ -2241,6 +2250,10 @@ func (s *VectorIndexSearcher) SearchWithBuffer(opts VectorIndexSearcherSearchOpt
 	if s == nil || s.reader == nil || s.collection == nil {
 		clear(previousResults)
 		return response, errors.New("collections: nil vector index searcher")
+	}
+	if s.collection.RLSEnabled() {
+		clear(previousResults)
+		return response, ErrRLSMissingPrincipal
 	}
 	response.IndexName = s.indexName
 	response.Strategy = s.strategy

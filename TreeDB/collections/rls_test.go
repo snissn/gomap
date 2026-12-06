@@ -2061,4 +2061,26 @@ func TestRLS_QueryRowsWithIndexes_AndMultikeyCovering(t *testing.T) {
 	if _, err := col.SearchHybridVectorCandidates(HybridVectorQuery{}); !errors.Is(err, ErrRLSMissingPrincipal) {
 		t.Fatalf("SearchHybridVectorCandidates err=%v, want ErrRLSMissingPrincipal", err)
 	}
+	if _, err := col.SearchVectorIndexWithBuffer(VectorIndexSearchOptions{}, &VectorIndexSearchBuffer{}); !errors.Is(err, ErrRLSMissingPrincipal) {
+		t.Fatalf("SearchVectorIndexWithBuffer err=%v, want ErrRLSMissingPrincipal", err)
+	}
+	if _, err := col.OpenVectorIndexSearcher(VectorIndexSearcherOptions{}); !errors.Is(err, ErrRLSMissingPrincipal) {
+		t.Fatalf("OpenVectorIndexSearcher err=%v, want ErrRLSMissingPrincipal", err)
+	}
+
+	// Caller-owned dst buffer must never receive unauthorized tenant bytes on denial.
+	sentinel := bytes.Repeat([]byte("X"), 256)
+	dst := sentinel[:0]
+	if _, _, found, err := col.GetIntoWithFormatContext(ctxA, []byte("b1"), dst); err != nil || found {
+		t.Fatalf("GetIntoWithFormatContext(A, b1) found=%v err=%v, want false/nil", found, err)
+	}
+	if bytes.Contains(sentinel, []byte("b-only-secret")) {
+		t.Fatalf("GetIntoWithFormatContext leaked unauthorized bytes into caller dst backing array")
+	}
+	if _, _, found, err := viewA.GetIntoWithFormat([]byte("b1"), dst); err != nil || found {
+		t.Fatalf("viewA.GetIntoWithFormat(b1) found=%v err=%v, want false/nil", found, err)
+	}
+	if bytes.Contains(sentinel, []byte("b-only-secret")) {
+		t.Fatalf("CollectionReadView.GetIntoWithFormat leaked unauthorized bytes into caller dst backing array")
+	}
 }

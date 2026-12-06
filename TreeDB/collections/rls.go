@@ -531,15 +531,24 @@ func (c *Collection) GetIntoWithFormatContext(ctx context.Context, documentID []
 		fmtID DocumentFormat
 		found bool
 	)
+	// Read into a private buffer for non-bypass callers so unauthorized document
+	// bytes are never written into caller-owned dst backing arrays.
+	readDst := dst
+	if !bypass {
+		readDst = nil
+	}
 	if c != nil && c.nativeJSON != nil {
-		val, fmtID, found, err = c.nativeGetIntoWithFormat(documentID, dst)
+		val, fmtID, found, err = c.nativeGetIntoWithFormat(documentID, readDst)
 	} else {
-		val, found, err = c.getIntoUnchecked(documentID, dst)
+		val, found, err = c.getIntoUnchecked(documentID, readDst)
 		if err == nil {
 			fmtID = c.currentMeta().Options.DocumentFormat
 		}
 	}
 	if err != nil || !found {
+		if !bypass {
+			return dst[:0], fmtID, found, err
+		}
 		return val, fmtID, found, err
 	}
 	if !bypass {
@@ -550,6 +559,7 @@ func (c *Collection) GetIntoWithFormatContext(ctx context.Context, documentID []
 		if !allowed {
 			return dst[:0], "", false, nil
 		}
+		val = append(dst[:0], val...)
 	}
 	return val, fmtID, true, nil
 }

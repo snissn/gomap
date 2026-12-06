@@ -226,9 +226,12 @@ func (v *CollectionReadView) Meta() (CollectionMeta, error) {
 // pinned snapshot and returns the collection's DocumentFormat from the same
 // captured catalog.
 func (v *CollectionReadView) GetIntoWithFormat(documentID []byte, dst []byte) ([]byte, DocumentFormat, bool, error) {
-	out, format, found, err := v.getIntoWithFormatUnchecked(documentID, dst)
-	if err != nil || !found || v == nil || !v.rlsEnforce || v.collection == nil {
-		return out, format, found, err
+	if v == nil || !v.rlsEnforce || v.collection == nil {
+		return v.getIntoWithFormatUnchecked(documentID, dst)
+	}
+	out, format, found, err := v.getIntoWithFormatUnchecked(documentID, nil)
+	if err != nil || !found {
+		return dst[:0], format, found, err
 	}
 	allowed, rlsErr := v.collection.CheckRLSRead(v.rlsCtx, v.rlsPrincipal, v.rlsPolicy, out)
 	if rlsErr != nil {
@@ -237,7 +240,7 @@ func (v *CollectionReadView) GetIntoWithFormat(documentID []byte, dst []byte) ([
 	if !allowed {
 		return dst[:0], format, false, nil
 	}
-	return out, format, true, nil
+	return append(dst[:0], out...), format, true, nil
 }
 
 func (v *CollectionReadView) getIntoWithFormatUnchecked(documentID []byte, dst []byte) ([]byte, DocumentFormat, bool, error) {
