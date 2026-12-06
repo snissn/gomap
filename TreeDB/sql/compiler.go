@@ -1371,7 +1371,17 @@ func normalizeCastTargetType(raw string) (string, error) {
 	}
 
 	switch base {
-	case "INT", "INT2", "INT4", "INT8", "INT64", "INTEGER", "SMALLINT", "BIGINT", "SERIAL", "BIGSERIAL", "SMALLSERIAL":
+	case "INT2", "SMALLINT", "SMALLSERIAL":
+		if len(mods) > 0 {
+			return "", fmt.Errorf("%w: type %s does not accept type modifiers", ErrSyntax, base)
+		}
+		return "INT2", nil
+	case "INT", "INT4", "INTEGER", "SERIAL":
+		if len(mods) > 0 {
+			return "", fmt.Errorf("%w: type %s does not accept type modifiers", ErrSyntax, base)
+		}
+		return "INT4", nil
+	case "INT8", "INT64", "BIGINT", "BIGSERIAL":
 		if len(mods) > 0 {
 			return "", fmt.Errorf("%w: type %s does not accept type modifiers", ErrSyntax, base)
 		}

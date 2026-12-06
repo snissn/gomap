@@ -1161,3 +1161,85 @@ func TestPGCast_CharSemantics(t *testing.T) {
 		t.Fatalf("DML CHAR->TEXT = %q, want %q", dmlS, "a")
 	}
 }
+
+func TestPGCast_IntegerWidthBounds(t *testing.T) {
+	mgr, cleanup := openTestManager(t)
+	defer cleanup()
+	db := tdbsql.OpenDB(mgr)
+	defer func() { _ = db.Close() }()
+
+	okCases := []struct {
+		query string
+		want  int64
+	}{
+		{`SELECT '32767'::int2`, 32767},
+		{`SELECT '-32768'::smallint`, -32768},
+		{`SELECT int2 '32767'`, 32767},
+		{`SELECT '2147483647'::int4`, 2147483647},
+		{`SELECT '-2147483648'::integer`, -2147483648},
+		{`SELECT int4 '2147483647'`, 2147483647},
+		{`SELECT '2147483648'::int8`, 2147483648},
+		{`SELECT '-2147483649'::bigint`, -2147483649},
+	}
+	for _, tc := range okCases {
+		var got int64
+		if err := db.QueryRow(tc.query).Scan(&got); err != nil {
+			t.Fatalf("%s: unexpected error: %v", tc.query, err)
+		}
+		if got != tc.want {
+			t.Fatalf("%s: got %d, want %d", tc.query, got, tc.want)
+		}
+	}
+
+	overflowCases := []string{
+		`SELECT '32768'::int2`,
+		`SELECT '-32769'::int2`,
+		`SELECT 32768::smallint`,
+		`SELECT int2 '32768'`,
+		`SELECT '2147483648'::int4`,
+		`SELECT '-2147483649'::int4`,
+		`SELECT 2147483648::integer`,
+		`SELECT int4 '2147483648'`,
+	}
+	for _, q := range overflowCases {
+		var dummy int64
+		if err := db.QueryRow(q).Scan(&dummy); err == nil {
+			t.Fatalf("%s: expected overflow error, got nil (val=%d)", q, dummy)
+		}
+	}
+
+	// Dynamic FROM-backed range enforcement + DML INSERT range enforcement.
+	if _, err := db.Exec(`CREATE TABLE pg_cast_intw (_id TEXT PRIMARY KEY, n INT)`); err != nil {
+		t.Fatalf("CREATE TABLE pg_cast_intw: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO pg_cast_intw (_id, n) VALUES ('1', '32767'::int2)`); err != nil {
+		t.Fatalf("INSERT valid int2: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO pg_cast_intw (_id, n) VALUES ('2', '2147483647'::int4)`); err != nil {
+		t.Fatalf("INSERT valid int4: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO pg_cast_intw (_id, n) VALUES ('3', '2147483648'::int8)`); err != nil {
+		t.Fatalf("INSERT valid int8: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO pg_cast_intw (_id, n) VALUES ('bad2', '32768'::int2)`); err == nil {
+		t.Fatalf("INSERT 32768::int2: expected overflow error, got nil")
+	}
+	if _, err := db.Exec(`INSERT INTO pg_cast_intw (_id, n) VALUES ('bad4', '2147483648'::int4)`); err == nil {
+		t.Fatalf("INSERT 2147483648::int4: expected overflow error, got nil")
+	}
+
+	var gotI2, gotI4 int64
+	if err := db.QueryRow(`SELECT n::int2 FROM pg_cast_intw WHERE _id = '1'`).Scan(&gotI2); err != nil || gotI2 != 32767 {
+		t.Fatalf("dynamic n::int2 = (%d, %v), want (32767, nil)", gotI2, err)
+	}
+	if err := db.QueryRow(`SELECT n::int4 FROM pg_cast_intw WHERE _id = '2'`).Scan(&gotI4); err != nil || gotI4 != 2147483647 {
+		t.Fatalf("dynamic n::int4 = (%d, %v), want (2147483647, nil)", gotI4, err)
+	}
+	var dummy int64
+	if err := db.QueryRow(`SELECT n::int2 FROM pg_cast_intw WHERE _id = '2'`).Scan(&dummy); err == nil {
+		t.Fatalf("dynamic 2147483647::int2: expected overflow error, got nil")
+	}
+	if err := db.QueryRow(`SELECT n::int4 FROM pg_cast_intw WHERE _id = '3'`).Scan(&dummy); err == nil {
+		t.Fatalf("dynamic 2147483648::int4: expected overflow error, got nil")
+	}
+}

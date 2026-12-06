@@ -2144,34 +2144,47 @@ func EvalCastValue(v Value, target string, arena *ByteArena) (Value, error) {
 	}
 	switch base {
 	case "INT", "INT2", "INT4", "INT8", "INT64", "INTEGER", "SMALLINT", "BIGINT":
+		var n int64
 		switch v.Kind {
 		case KindInt64:
-			return v, nil
+			n = v.I64
 		case KindUint64:
 			if v.U64 > math.MaxInt64 {
 				return Value{}, fmt.Errorf("value %d out of range for type integer", v.U64)
 			}
-			return Int64Value(int64(v.U64)), nil
+			n = int64(v.U64)
 		case KindFloat64:
-			if math.IsNaN(v.F64) || math.IsInf(v.F64, 0) {
+			if math.IsNaN(v.F64) || math.IsInf(v.F64, 0) || v.F64 < float64(math.MinInt64) || v.F64 >= 9223372036854775808.0 {
 				return Value{}, fmt.Errorf("value %v out of range for type integer", v.F64)
 			}
-			return Int64Value(int64(v.F64)), nil
+			n = int64(v.F64)
 		case KindBool:
 			if v.Bool {
-				return Int64Value(1), nil
+				n = 1
+			} else {
+				n = 0
 			}
-			return Int64Value(0), nil
 		case KindString:
 			s := strings.TrimSpace(v.AsStringUnsafe())
-			n, err := strconv.ParseInt(s, 10, 64)
+			parsed, err := strconv.ParseInt(s, 10, 64)
 			if err != nil {
 				return Value{}, fmt.Errorf("invalid input syntax for type integer: %q", v.AsString())
 			}
-			return Int64Value(n), nil
+			n = parsed
 		default:
 			return NullValue(), nil
 		}
+		switch base {
+		case "INT2", "SMALLINT":
+			if n < math.MinInt16 || n > math.MaxInt16 {
+				return Value{}, fmt.Errorf("smallint out of range: %d", n)
+			}
+		case "INT", "INT4", "INTEGER":
+			if n < math.MinInt32 || n > math.MaxInt32 {
+				return Value{}, fmt.Errorf("integer out of range: %d", n)
+			}
+		}
+		return Int64Value(n), nil
 	case "NUMERIC", "DECIMAL":
 		if len(mods) > 0 {
 			prec := mods[0]
