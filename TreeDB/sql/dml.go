@@ -70,7 +70,23 @@ func ExecInsert(
 	meta := col.Meta()
 	format := normalizeDocFormat(col.StorageLayoutSummary().DocumentFormat)
 
-	idColIdx, docColIdx, err := resolveInsertColumnLayout(meta, stmt)
+	effectiveStmt := stmt
+	if len(stmt.Columns) == 0 {
+		schemaCols := declaredSchemaColumns(meta)
+		if len(schemaCols) == 0 {
+			return 0, fmt.Errorf("treedb/sql: positional INSERT INTO %q requires declared schema columns; specify an explicit column list", stmt.Table)
+		}
+		for _, row := range stmt.Rows {
+			if len(row) > len(schemaCols) {
+				return 0, fmt.Errorf("treedb/sql: INSERT into %q has more expressions (%d) than target columns (%d)", stmt.Table, len(row), len(schemaCols))
+			}
+		}
+		copied := *stmt
+		copied.Columns = schemaCols
+		effectiveStmt = &copied
+	}
+
+	idColIdx, docColIdx, err := resolveInsertColumnLayout(meta, effectiveStmt)
 	if err != nil {
 		return 0, err
 	}
@@ -80,12 +96,12 @@ func ExecInsert(
 	// bypassed via raw doc/_doc JSON payloads.
 	if meta.Options.RowSchema != nil {
 		if docColIdx >= 0 {
-			return 0, fmt.Errorf("%w: raw %q document insert is not supported on strict row-schema table %q; insert declared columns instead", ErrUnsupportedSQL, stmt.Columns[docColIdx], stmt.Table)
+			return 0, fmt.Errorf("%w: raw %q document insert is not supported on strict row-schema table %q; insert declared columns instead", ErrUnsupportedSQL, effectiveStmt.Columns[docColIdx], effectiveStmt.Table)
 		}
-		return execInsertRowSchema(col, meta.Options.RowSchema, stmt, params, idColIdx)
+		return execInsertRowSchema(col, meta.Options.RowSchema, effectiveStmt, params, idColIdx)
 	}
 
-	ids, docs, err := prepareInsertDocs(stmt, params, format, idColIdx, docColIdx)
+	ids, docs, err := prepareInsertDocs(effectiveStmt, params, format, idColIdx, docColIdx)
 	if err != nil {
 		return 0, err
 	}
@@ -1769,6 +1785,35 @@ func resolveInsertColumnLayout(meta collections.CollectionMeta, stmt *InsertStmt
 	return idColIdx, docColIdx, nil
 }
 
+func nextAutoRowID() []byte {
+	return []byte(bson.NewObjectID().Hex())
+}
+
+func declaredSchemaColumns(meta collections.CollectionMeta) []string {
+	if meta.Options.RowSchema != nil && len(meta.Options.RowSchema.Columns) > 0 {
+		cols := make([]string, len(meta.Options.RowSchema.Columns))
+		for i, c := range meta.Options.RowSchema.Columns {
+			cols[i] = c.Name
+		}
+		return cols
+	}
+	if meta.Options.ColumnStore != nil && len(meta.Options.ColumnStore.Columns) > 0 {
+		cols := make([]string, len(meta.Options.ColumnStore.Columns))
+		for i, c := range meta.Options.ColumnStore.Columns {
+			cols[i] = c.Name
+		}
+		return cols
+	}
+	if meta.Options.ColumnSidecars != nil && len(meta.Options.ColumnSidecars.Columns) > 0 {
+		cols := make([]string, len(meta.Options.ColumnSidecars.Columns))
+		for i, c := range meta.Options.ColumnSidecars.Columns {
+			cols[i] = c.Name
+		}
+		return cols
+	}
+	return nil
+}
+
 func prepareInsertDocs(
 	stmt *InsertStmt,
 	params []ParamValue,
@@ -1780,7 +1825,10 @@ func prepareInsertDocs(
 	docs := make([][]byte, len(stmt.Rows))
 
 	for ri, row := range stmt.Rows {
-		if idColIdx >= 0 {
+		if len(row) > len(stmt.Columns) {
+			return nil, nil, fmt.Errorf("treedb/sql: INSERT into %q has more expressions (%d) than target columns (%d)", stmt.Table, len(row), len(stmt.Columns))
+		}
+		if idColIdx >= 0 && idColIdx < len(row) {
 			iv, err := evalDMLExpr(row[idColIdx], params)
 			if err != nil {
 				return nil, nil, err
@@ -1790,9 +1838,11 @@ func prepareInsertDocs(
 				return nil, nil, err
 			}
 			ids[ri] = idBytes
+		} else {
+			ids[ri] = nextAutoRowID()
 		}
 
-		if docColIdx >= 0 {
+		if docColIdx >= 0 && docColIdx < len(row) {
 			dv, err := evalDMLExpr(row[docColIdx], params)
 			if err != nil {
 				return nil, nil, err
@@ -1813,6 +1863,10 @@ func prepareInsertDocs(
 			docMap := make(map[string]any, len(stmt.Columns))
 			for ci, colName := range stmt.Columns {
 				if ci == idColIdx {
+					continue
+				}
+				if ci >= len(row) {
+					setNestedMap(docMap, colName, nil)
 					continue
 				}
 				v, err := evalDMLExpr(row[ci], params)
@@ -1872,10 +1926,22 @@ func prepareInsertRowSchema(
 	}
 	hasDeclaredIDCol := idSchemaIdx >= 0
 
+	cols := stmt.Columns
+	if len(cols) == 0 {
+		if numSchemaCols == 0 {
+			return nil, nil, fmt.Errorf("treedb/sql: positional INSERT INTO %q requires declared schema columns; specify an explicit column list", stmt.Table)
+		}
+		cols = make([]string, numSchemaCols)
+		for i, sc := range schema.Columns {
+			cols[i] = sc.Name
+		}
+		idColIdx = idSchemaIdx
+	}
+
 	// Map each INSERT column to its schema index; reject unknown columns fail-closed.
-	insertToSchema := make([]int, len(stmt.Columns))
+	insertToSchema := make([]int, len(cols))
 	provided := make([]bool, numSchemaCols)
-	for ci, colName := range stmt.Columns {
+	for ci, colName := range cols {
 		if ci == idColIdx {
 			if hasDeclaredIDCol {
 				insertToSchema[ci] = idSchemaIdx
@@ -1902,12 +1968,21 @@ func prepareInsertRowSchema(
 	rowValues := make([][]collections.RowValue, len(stmt.Rows))
 
 	for ri, row := range stmt.Rows {
+		if len(row) > len(cols) {
+			return nil, nil, fmt.Errorf("treedb/sql: INSERT into %q has more expressions (%d) than target columns (%d)", stmt.Table, len(row), len(cols))
+		}
+		for ci := len(row); ci < len(cols); ci++ {
+			si := insertToSchema[ci]
+			if si >= 0 && !schema.Columns[si].Nullable {
+				return nil, nil, fmt.Errorf("treedb/sql: missing required NOT NULL column %q in INSERT into %q", schema.Columns[si].Name, stmt.Table)
+			}
+		}
 		cells := make([]collections.RowValue, numSchemaCols)
 		for si := range cells {
 			cells[si] = collections.RowNull()
 		}
 		var explicitID []byte
-		if idColIdx >= 0 && !hasDeclaredIDCol {
+		if idColIdx >= 0 && idColIdx < len(row) && !hasDeclaredIDCol {
 			iv, err := evalDMLExpr(row[idColIdx], params)
 			if err != nil {
 				return nil, nil, err
@@ -1930,7 +2005,7 @@ func prepareInsertRowSchema(
 			}
 			cells[si] = rv
 		}
-		if idColIdx >= 0 && hasDeclaredIDCol {
+		if idColIdx >= 0 && idColIdx < len(row) && hasDeclaredIDCol {
 			idBytes, err := rowValueToIDBytes(schema.Columns[idSchemaIdx], cells[idSchemaIdx])
 			if err != nil {
 				return nil, nil, err
@@ -1943,7 +2018,7 @@ func prepareInsertRowSchema(
 			if err != nil {
 				return nil, nil, err
 			}
-			if idColIdx >= 0 && !bytes.Equal(explicitID, pkID) {
+			if idColIdx >= 0 && idColIdx < len(row) && !bytes.Equal(explicitID, pkID) {
 				return nil, nil, fmt.Errorf("treedb/sql: explicit _id %q conflicts with PRIMARY KEY column %q value %q", string(explicitID), schema.Columns[pkSchemaIdx].Name, string(pkID))
 			}
 			ids[ri] = pkID
@@ -1956,7 +2031,11 @@ func prepareInsertRowSchema(
 			}
 			ids[ri] = idBytes
 		} else {
-			return nil, nil, fmt.Errorf("treedb/sql: INSERT into row_schema table %q requires _id or a PRIMARY KEY column", stmt.Table)
+			genID := nextAutoRowID()
+			ids[ri] = genID
+			if hasDeclaredIDCol && cells[idSchemaIdx].IsNull {
+				cells[idSchemaIdx] = collections.RowString(string(genID))
+			}
 		}
 		rowValues[ri] = cells
 	}
