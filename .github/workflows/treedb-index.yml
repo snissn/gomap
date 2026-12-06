@@ -31,7 +31,7 @@ jobs:
           go-version: "1.26.3"
 
       - name: Build, verify, and publish physical TreeDB pack
-        uses: snissn/treedb-repo-mcp@52e817ad7382f8b2c7fcf1daf1946de5e1d78be5 # main
+        uses: snissn/treedb-repo-mcp@27704c9645a96ed5352bffa4127b8e3880ab0335 # main
         with:
           embed-preset: lexical
           pack-format: physical
