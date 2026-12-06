@@ -63,6 +63,7 @@ const (
 	SQLStateNotNullViolation     = "23502"
 	SQLStateInvalidParameter     = "22023"
 	SQLStateInvalidTextRepr      = "22P02"
+	SQLStateProgramLimitExceeded = "54000"
 	SQLStateQueryCanceled        = "57014"
 	SQLStateProtocolViolation    = "08P01"
 	SQLStateInternalError        = "XX000"
@@ -494,6 +495,12 @@ func (wc *wireConn) writePortalSuspended() error {
 }
 
 func (wc *wireConn) writeParameterDescription(oids []uint32) error {
+	if len(oids) > math.MaxUint16 {
+		return &PGError{
+			Code:    SQLStateProgramLimitExceeded,
+			Message: fmt.Sprintf("number of parameters (%d) exceeds wire protocol maximum (%d)", len(oids), math.MaxUint16),
+		}
+	}
 	b := wc.writeBuf[:0]
 	b = binary.BigEndian.AppendUint16(b, uint16(len(oids)))
 	for _, oid := range oids {

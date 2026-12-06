@@ -858,13 +858,29 @@ func (c *connHandler) handleParse(payload []byte) error {
 		ps.tagHasCount = hasCount
 
 		// Infer parameter count & OIDs from AST + RowSchema, merged with client-supplied OIDs.
-		inferredOIDs := c.inferParamOIDs(parsed)
+		nParams := astNumParams(parsed)
+		if nParams < 0 || nParams > math.MaxUint16 {
+			return c.failExtended(&PGError{
+				Code:    SQLStateProgramLimitExceeded,
+				Message: fmt.Sprintf("number of parameters (%d) exceeds wire protocol maximum (%d)", nParams, math.MaxUint16),
+			})
+		}
+		inferredOIDs, err := c.inferParamOIDs(parsed)
+		if err != nil {
+			return c.failExtended(err)
+		}
 		maxParams := len(clientOIDs)
 		if len(inferredOIDs) > maxParams {
 			maxParams = len(inferredOIDs)
 		}
-		if n := astNumParams(parsed); n > maxParams {
-			maxParams = n
+		if nParams > maxParams {
+			maxParams = nParams
+		}
+		if maxParams > math.MaxUint16 {
+			return c.failExtended(&PGError{
+				Code:    SQLStateProgramLimitExceeded,
+				Message: fmt.Sprintf("number of parameters (%d) exceeds wire protocol maximum (%d)", maxParams, math.MaxUint16),
+			})
 		}
 		if maxParams > 0 {
 			ps.paramOIDs = make([]uint32, maxParams)
@@ -2312,7 +2328,20 @@ func inferExprOID(e tdbsql.Expr, scope *selectSchemaScope) uint32 {
 			return OIDInt8
 		case "AVG", "BM25_SCORE", "VECTOR_DISTANCE", "ROUND":
 			return OIDFloat8
-		case "SUM", "MIN", "MAX", "ABS":
+		case "SUM":
+			if len(x.Args) > 0 {
+				if inner := inferExprOID(x.Args[0], scope); inner != 0 {
+					// Integer SUM can exceed signed int64 and promote to uint64/float64
+					// (returned as ASCII decimal string by TreeDB/sql). Advertise OIDText
+					// so both text and binary wire encodings always match the advertised type.
+					if isIntOID(inner) {
+						return OIDText
+					}
+					return inner
+				}
+			}
+			return 0
+		case "MIN", "MAX", "ABS":
 			if len(x.Args) > 0 {
 				if inner := inferExprOID(x.Args[0], scope); inner != 0 {
 					return inner
@@ -2357,13 +2386,19 @@ func isFloatOID(oid uint32) bool {
 	return oid == OIDFloat8 || oid == OIDFloat4
 }
 
-func (c *connHandler) inferParamOIDs(ast tdbsql.Stmt) []uint32 {
+func (c *connHandler) inferParamOIDs(ast tdbsql.Stmt) ([]uint32, error) {
 	if ast == nil || c.srv.mgr == nil {
-		return nil
+		return nil, nil
 	}
 	nParams := astNumParams(ast)
-	if nParams <= 0 {
-		return nil
+	if nParams == 0 {
+		return nil, nil
+	}
+	if nParams < 0 || nParams > math.MaxUint16 {
+		return nil, &PGError{
+			Code:    SQLStateProgramLimitExceeded,
+			Message: fmt.Sprintf("number of parameters (%d) exceeds wire protocol maximum (%d)", nParams, math.MaxUint16),
+		}
 	}
 	oids := make([]uint32, nParams)
 
@@ -2381,14 +2416,14 @@ func (c *connHandler) inferParamOIDs(ast tdbsql.Stmt) []uint32 {
 	case *tdbsql.DeleteStmt:
 		schemaOIDs := schemaOIDMap(c.lookupRowSchema(s.Table))
 		if schemaOIDs == nil {
-			return nil
+			return nil, nil
 		}
 		scope := &selectSchemaScope{primaryTable: s.Table, primaryOIDs: schemaOIDs}
 		collectExprParamOIDs(s.Where, scope, oids)
 	case *tdbsql.UpdateStmt:
 		schemaOIDs := schemaOIDMap(c.lookupRowSchema(s.Table))
 		if schemaOIDs == nil {
-			return nil
+			return nil, nil
 		}
 		scope := &selectSchemaScope{primaryTable: s.Table, primaryOIDs: schemaOIDs}
 		for _, a := range s.Assignments {
@@ -2404,7 +2439,7 @@ func (c *connHandler) inferParamOIDs(ast tdbsql.Stmt) []uint32 {
 	case *tdbsql.InsertStmt:
 		schemaOIDs := schemaOIDMap(c.lookupRowSchema(s.Table))
 		if schemaOIDs == nil {
-			return nil
+			return nil, nil
 		}
 		for _, row := range s.Rows {
 			for ci, expr := range row {
@@ -2419,7 +2454,7 @@ func (c *connHandler) inferParamOIDs(ast tdbsql.Stmt) []uint32 {
 			}
 		}
 	}
-	return oids
+	return oids, nil
 }
 
 func collectExprParamOIDs(e tdbsql.Expr, scope *selectSchemaScope, out []uint32) {

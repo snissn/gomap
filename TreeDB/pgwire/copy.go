@@ -8,8 +8,10 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"net"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/snissn/gomap/TreeDB/collections"
 	tdbsql "github.com/snissn/gomap/TreeDB/sql"
@@ -206,6 +208,9 @@ func isWordStart(b byte) bool {
 }
 
 func (c *connHandler) handleCopy(ctx context.Context, sqlStr string) (int64, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
 	if c.tx != nil || c.txState == 'T' {
 		return 0, fmt.Errorf("COPY inside an explicit transaction: %w", tdbsql.ErrTransactionsUnsupported)
 	}
@@ -315,7 +320,8 @@ func (c *connHandler) handleCopyRowSchema(ctx context.Context, col *collections.
 		return 0, err
 	}
 
-	stream := &copyDataReader{wc: c.wc}
+	stream, stopCancel := newCopyDataReader(ctx, c.wc, c.nc)
+	defer stopCancel()
 	ids := make([][]byte, 0, copyBatchSize)
 	rows := make([][]collections.RowValue, 0, copyBatchSize)
 	var committedIDs [][]byte
@@ -380,14 +386,20 @@ func (c *connHandler) handleCopyRowSchema(ctx context.Context, col *collections.
 	}
 
 	if parseErr != nil {
-		// Drain any remaining CopyData frames until CopyDone/CopyFail so the protocol stays in sync.
-		if drainErr := stream.drainToEnd(); drainErr != nil {
-			return 0, drainErr
+		// Drain any remaining CopyData frames until CopyDone/CopyFail so the protocol stays in sync,
+		// unless COPY was canceled (the producer may be stalled and never send CopyDone).
+		if !stream.canceled && ctx.Err() == nil {
+			if drainErr := stream.drainToEnd(); drainErr != nil {
+				return 0, drainErr
+			}
 		}
 		return 0, parseErr
 	}
 	// Ensure we consumed CopyDone cleanly.
 	if err := stream.waitDone(); err != nil {
+		return 0, err
+	}
+	if err := ctx.Err(); err != nil {
 		return 0, err
 	}
 	if err := flushChunk(len(rows)); err != nil {
@@ -422,7 +434,8 @@ func (c *connHandler) handleCopyDocument(ctx context.Context, col *collections.C
 		}
 	}
 
-	stream := &copyDataReader{wc: c.wc}
+	stream, stopCancel := newCopyDataReader(ctx, c.wc, c.nc)
+	defer stopCancel()
 	ids := make([][]byte, 0, copyBatchSize)
 	docs := make([][]byte, 0, copyBatchSize)
 	var committedIDs [][]byte
@@ -523,12 +536,17 @@ func (c *connHandler) handleCopyDocument(ctx context.Context, col *collections.C
 	})
 
 	if parseErr != nil {
-		if drainErr := stream.drainToEnd(); drainErr != nil {
-			return 0, drainErr
+		if !stream.canceled && ctx.Err() == nil {
+			if drainErr := stream.drainToEnd(); drainErr != nil {
+				return 0, drainErr
+			}
 		}
 		return 0, parseErr
 	}
 	if err := stream.waitDone(); err != nil {
+		return 0, err
+	}
+	if err := ctx.Err(); err != nil {
 		return 0, err
 	}
 	if err := flushChunk(len(docs)); err != nil {
@@ -549,13 +567,55 @@ func rollbackCopyIDs(col *collections.Collection, committedIDs [][]byte) {
 }
 
 // copyDataReader presents a contiguous io.Reader over a sequence of PG CopyData ('d')
-// frames, terminating cleanly at CopyDone ('c') or failing on CopyFail ('f').
+// frames, terminating cleanly at CopyDone ('c') or failing on CopyFail ('f') or ctx cancellation.
 type copyDataReader struct {
-	wc      *wireConn
-	cur     []byte
-	done    bool
-	failed  bool
-	failErr error
+	ctx      context.Context
+	wc       *wireConn
+	nc       net.Conn
+	cur      []byte
+	done     bool
+	failed   bool
+	canceled bool
+	failErr  error
+}
+
+func newCopyDataReader(ctx context.Context, wc *wireConn, nc net.Conn) (*copyDataReader, func()) {
+	r := &copyDataReader{
+		ctx: ctx,
+		wc:  wc,
+		nc:  nc,
+	}
+	if ctx == nil || nc == nil {
+		return r, func() {}
+	}
+	stopCh := make(chan struct{})
+	stoppedCh := make(chan struct{})
+	go func() {
+		defer close(stoppedCh)
+		select {
+		case <-ctx.Done():
+			_ = nc.SetReadDeadline(time.Now())
+		case <-stopCh:
+		}
+	}()
+	stop := func() {
+		close(stopCh)
+		<-stoppedCh
+		_ = nc.SetReadDeadline(time.Time{})
+	}
+	return r, stop
+}
+
+func (r *copyDataReader) checkCanceled() error {
+	if r.ctx != nil {
+		if err := r.ctx.Err(); err != nil {
+			r.failed = true
+			r.canceled = true
+			r.failErr = MapError(err)
+			return r.failErr
+		}
+	}
+	return nil
 }
 
 func (r *copyDataReader) Read(p []byte) (int, error) {
@@ -577,8 +637,17 @@ func (r *copyDataReader) Read(p []byte) (int, error) {
 
 func (r *copyDataReader) nextFrame() error {
 	for {
+		if err := r.checkCanceled(); err != nil {
+			return err
+		}
 		msgType, payload, err := r.wc.readMessage()
 		if err != nil {
+			if r.ctx != nil && r.ctx.Err() != nil {
+				if r.nc != nil {
+					_ = r.nc.SetReadDeadline(time.Time{})
+				}
+				return r.checkCanceled()
+			}
 			r.failed = true
 			r.failErr = err
 			return err
@@ -591,6 +660,9 @@ func (r *copyDataReader) nextFrame() error {
 			r.cur = payload
 			return nil
 		case msgCopyDone:
+			if err := r.checkCanceled(); err != nil {
+				return err
+			}
 			r.done = true
 			return io.EOF
 		case msgCopyFail:
@@ -621,13 +693,16 @@ func (r *copyDataReader) waitDone() error {
 	if r.failed {
 		return r.failErr
 	}
+	if err := r.checkCanceled(); err != nil {
+		return err
+	}
 	if r.done {
 		return nil
 	}
 	for !r.done {
 		err := r.nextFrame()
 		if err == io.EOF {
-			return nil
+			return r.checkCanceled()
 		}
 		if err != nil {
 			return err
@@ -635,17 +710,26 @@ func (r *copyDataReader) waitDone() error {
 		// Consume any trailing CopyData bytes (e.g. empty after trailer).
 		r.cur = nil
 	}
-	return nil
+	return r.checkCanceled()
 }
 
 func (r *copyDataReader) drainToEnd() error {
-	if r.done {
+	if r.done || r.canceled {
 		return nil
 	}
 	r.cur = nil
 	for !r.done {
+		if err := r.checkCanceled(); err != nil {
+			return err
+		}
 		msgType, _, err := r.wc.readMessage()
 		if err != nil {
+			if r.ctx != nil && r.ctx.Err() != nil {
+				if r.nc != nil {
+					_ = r.nc.SetReadDeadline(time.Time{})
+				}
+				return r.checkCanceled()
+			}
 			return err
 		}
 		switch msgType {

@@ -2268,7 +2268,8 @@ func TestPGWire_SchemalessAggregateBinaryOIDs(t *testing.T) {
 	expectCommandComplete(t, c, "SELECT 1")
 	expectReady(t, c, 'I')
 
-	// Typed RowSchema table aggregates must still preserve concrete OIDInt8 (20).
+	// Typed RowSchema table: MIN(n) preserves concrete OIDInt8 (20), while integer
+	// SUM(n) advertises OIDText (25) because integer sums can exceed signed int64.
 	if res := c.simpleQuery(`CREATE TABLE agg_row (id bigint NOT NULL PRIMARY KEY, n bigint NOT NULL)`); res.err != nil {
 		t.Fatalf("CREATE TABLE agg_row: %v", res.err)
 	}
@@ -2288,17 +2289,17 @@ func TestPGWire_SchemalessAggregateBinaryOIDs(t *testing.T) {
 		t.Fatalf("agg_row: expected RowDescription, got %q %v", typ, err)
 	}
 	cols = parseRowDescription(payload)
-	if len(cols) != 2 || cols[0].OID != OIDInt8 || cols[1].OID != OIDInt8 {
-		t.Fatalf("agg_row: RowDescription = %+v, want both OIDInt8 (%d)", cols, OIDInt8)
+	if len(cols) != 2 || cols[0].OID != OIDText || cols[1].OID != OIDInt8 {
+		t.Fatalf("agg_row: RowDescription = %+v, want (OIDText=%d, OIDInt8=%d)", cols, OIDText, OIDInt8)
 	}
 	typ, payload, err = c.readMsg()
 	if err != nil || typ != respDataRow {
 		t.Fatalf("agg_row: expected DataRow, got %q %v", typ, err)
 	}
 	row = parseDataRow(payload)
-	if len(row) != 2 || len(row[0]) != 8 || int64(binary.BigEndian.Uint64(row[0])) != 30 ||
+	if len(row) != 2 || string(row[0]) != "30" ||
 		len(row[1]) != 8 || int64(binary.BigEndian.Uint64(row[1])) != 10 {
-		t.Fatalf("agg_row: binary values = (%x, %x), want (30, 10)", row[0], row[1])
+		t.Fatalf("agg_row: binary values = (%q/%x, %x), want (\"30\", 10)", string(row[0]), row[0], row[1])
 	}
 	expectCommandComplete(t, c, "SELECT 1")
 	expectReady(t, c, 'I')
@@ -2592,6 +2593,148 @@ func TestPGWire_ChainedTxnTerminationRejectedFailClosed(t *testing.T) {
 		if r.err == nil || r.err.Code != SQLStateFeatureNotSupported || r.state != 'I' {
 			t.Fatalf("%s outside txn: err=%v state=%q, want 0A000 and 'I'", stmt, r.err, r.state)
 		}
+	}
+}
+
+func TestPGWire_ParseParamIndexLimit(t *testing.T) {
+	env := startTestServer(t, Config{DefaultEngine: "row"})
+	c := dialPG(t, "tcp", env.addr, false)
+	defer c.close()
+
+	if res := c.simpleQuery(`CREATE TABLE probe (id bigint NOT NULL PRIMARY KEY)`); res.err != nil {
+		t.Fatalf("CREATE TABLE probe: %v", res.err)
+	}
+
+	for _, tc := range []struct {
+		name  string
+		query string
+	}{
+		{name: "huge_param_index", query: `SELECT $1000000000000000000 FROM probe`},
+		{name: "uint16_overflow_param_index", query: `SELECT $65536 FROM probe`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c.writeParse(tc.name, tc.query, nil)
+			c.writeDescribe('S', tc.name)
+			c.writeSync()
+
+			typ, payload, err := c.readMsg()
+			if err != nil {
+				t.Fatalf("readMsg: %v", err)
+			}
+			if typ != respError {
+				t.Fatalf("expected ErrorResponse for %q, got %q", tc.query, typ)
+			}
+			pgErr := parseErrorPayload(payload)
+			if pgErr.Code != SQLStateProgramLimitExceeded {
+				t.Fatalf("ErrorResponse code = %q (%s), want %q", pgErr.Code, pgErr.Message, SQLStateProgramLimitExceeded)
+			}
+			expectReady(t, c, 'I')
+		})
+	}
+
+	// Verify connection remains healthy after rejecting oversized parameter indexes.
+	if res := c.simpleQuery(`SELECT 1`); res.err != nil {
+		t.Fatalf("follow-up query failed: %v", res.err)
+	}
+}
+
+func TestPGWire_SumIntOverflowBinary(t *testing.T) {
+	env := startTestServer(t, Config{DefaultEngine: "row"})
+	c := dialPG(t, "tcp", env.addr, false)
+	defer c.close()
+
+	if res := c.simpleQuery(`CREATE TABLE big_ints (id bigint NOT NULL PRIMARY KEY, n bigint NOT NULL)`); res.err != nil {
+		t.Fatalf("CREATE TABLE big_ints: %v", res.err)
+	}
+	if res := c.simpleQuery(`INSERT INTO big_ints (id, n) VALUES (1, 9223372036854775807), (2, 9223372036854775807)`); res.err != nil {
+		t.Fatalf("INSERT big_ints: %v", res.err)
+	}
+
+	c.writeParse("sum_big", `SELECT SUM(n) FROM big_ints`, nil)
+	c.writeBind("", "sum_big", nil, nil, []int16{FormatBinary})
+	c.writeDescribe('P', "")
+	c.writeExecute("", 0)
+	c.writeSync()
+
+	expectMsg(t, c, respParseComplete)
+	expectMsg(t, c, respBindComplete)
+
+	typ, payload, err := c.readMsg()
+	if err != nil || typ != respRowDescription {
+		t.Fatalf("expected RowDescription, got %q %v", typ, err)
+	}
+	cols := parseRowDescription(payload)
+	if len(cols) != 1 || cols[0].OID != OIDText || cols[0].Format != FormatBinary {
+		t.Fatalf("RowDescription = %+v, want 1 col (OIDText=%d, FormatBinary=%d)", cols, OIDText, FormatBinary)
+	}
+
+	typ, payload, err = c.readMsg()
+	if err != nil || typ != respDataRow {
+		t.Fatalf("expected DataRow, got %q %v", typ, err)
+	}
+	row := parseDataRow(payload)
+	if len(row) != 1 || string(row[0]) != "18446744073709551614" {
+		t.Fatalf("SUM(n) = %q (%x), want %q", string(row[0]), row[0], "18446744073709551614")
+	}
+	expectCommandComplete(t, c, "SELECT 1")
+	expectReady(t, c, 'I')
+}
+
+func TestPGWire_CopyCancelStalledProducer(t *testing.T) {
+	env := startTestServer(t, Config{DefaultEngine: "row"})
+	c := dialPG(t, "tcp", env.addr, false)
+	defer c.close()
+
+	if res := c.simpleQuery(`CREATE TABLE copy_cancel (id bigint NOT NULL PRIMARY KEY, v text)`); res.err != nil {
+		t.Fatalf("CREATE TABLE copy_cancel: %v", res.err)
+	}
+
+	// Start COPY FROM STDIN and pause after CopyInResponse without sending CopyData/CopyDone.
+	if err := c.writeMsg(msgQuery, append([]byte("COPY copy_cancel FROM STDIN"), 0)); err != nil {
+		t.Fatalf("write COPY query: %v", err)
+	}
+	if err := c.w.Flush(); err != nil {
+		t.Fatalf("flush COPY query: %v", err)
+	}
+	expectMsg(t, c, respCopyInResponse)
+
+	// Send CancelRequest on a second connection.
+	cancelConn, err := net.Dial("tcp", env.addr)
+	if err != nil {
+		t.Fatalf("dial cancel: %v", err)
+	}
+	var cancelPkt [16]byte
+	binary.BigEndian.PutUint32(cancelPkt[0:4], 16)
+	binary.BigEndian.PutUint32(cancelPkt[4:8], CancelRequestCode)
+	binary.BigEndian.PutUint32(cancelPkt[8:12], uint32(c.pid))
+	binary.BigEndian.PutUint32(cancelPkt[12:16], uint32(c.secret))
+	if _, err := cancelConn.Write(cancelPkt[:]); err != nil {
+		_ = cancelConn.Close()
+		t.Fatalf("write cancel: %v", err)
+	}
+	_ = cancelConn.Close()
+
+	// The stalled COPY must promptly return ErrorResponse(57014) + ReadyForQuery('I') without hanging.
+	_ = c.nc.SetReadDeadline(time.Now().Add(3 * time.Second))
+	defer func() { _ = c.nc.SetReadDeadline(time.Time{}) }()
+
+	typ, payload, err := c.readMsg()
+	if err != nil {
+		t.Fatalf("readMsg after cancel: %v", err)
+	}
+	if typ != respError {
+		t.Fatalf("expected ErrorResponse after cancel, got %q", typ)
+	}
+	pgErr := parseErrorPayload(payload)
+	if pgErr.Code != SQLStateQueryCanceled {
+		t.Fatalf("ErrorResponse code = %q (%s), want %q", pgErr.Code, pgErr.Message, SQLStateQueryCanceled)
+	}
+	expectReady(t, c, 'I')
+
+	// Verify the connection's read deadline was cleared and subsequent queries succeed.
+	check := c.simpleQuery(`SELECT count(*) FROM copy_cancel`)
+	if check.err != nil || len(check.rows) != 1 || string(check.rows[0][0]) != "0" {
+		t.Fatalf("post-cancel query: rows=%q err=%v, want count 0", check.rows, check.err)
 	}
 }
 
