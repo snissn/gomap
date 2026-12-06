@@ -361,21 +361,22 @@ def run_case(dsn, tdb_dir: Path, n_rows: int, dims: int, n_queries: int, m: int,
             for q in queries
         ]
 
-        q_primary = vector_quant.split(",")[0].strip() or "scalar_u8"
-        modes = {
-            f"{q_primary}+rerank": (
+        q_codecs = [tok.strip() for tok in vector_quant.split(",") if tok.strip() and tok.strip().lower() != "none"]
+        q_primary = q_codecs[0] if q_codecs else ""
+        modes = {}
+        if q_primary:
+            modes[f"{q_primary}+rerank"] = (
                 "SET treedb_ipc.vector_query_mode = 'quantized_rerank'",
                 f"SET treedb_ipc.vector_quant_index = '{q_primary}'",
                 f"SET treedb_ipc.vector_rerank_candidates = {rerank}",
-            ),
-            f"{q_primary}_only": (
+            )
+            modes[f"{q_primary}_only"] = (
                 "SET treedb_ipc.vector_query_mode = 'quantized_only'",
                 f"SET treedb_ipc.vector_quant_index = '{q_primary}'",
-            ),
-            "exact": (
-                "SET treedb_ipc.vector_query_mode = 'exact'",
-            ),
-        }
+            )
+        modes["exact"] = (
+            "SET treedb_ipc.vector_query_mode = 'exact'",
+        )
         tdb_results = {}
         for mname, setup in modes.items():
             u = run_queries_1c(c, tdb_sql_unf, truth_unf, setup)
@@ -412,7 +413,7 @@ def run_case(dsn, tdb_dir: Path, n_rows: int, dims: int, n_queries: int, m: int,
             all_vecs = vecs + lw_vecs
             all_cats = cats + lw_cats
             lw_truth = [exact_topk(all_vecs, all_cats, q, k=10, filter_cat=None, metric=metric) for q in queries]
-            lw_setup = modes[f"{q_primary}+rerank"]
+            lw_setup = modes[f"{q_primary}+rerank"] if q_primary else modes["exact"]
             lw_q = run_queries_1c(c, tdb_sql_unf, lw_truth, lw_setup)
             lw_q["live_writes"] = live_writes
             lw_q["insert_ms"] = round(lw_insert_ms, 3)
