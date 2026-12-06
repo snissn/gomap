@@ -934,6 +934,7 @@ var typedStorageLegacyNameAllowlist = []typedStorageLegacyNameAllowlistEntry{
 	{path: "TreeDB/collections/vector_document_fetch_preset_1903_test.go", classification: typedStorageLegacyCompatibility, matchingLines: 4, occurrences: 5},
 	{path: "TreeDB/collections/vector_index_retained_payload_policy_1876_test.go", classification: typedStorageLegacyCompatibility, matchingLines: 5, occurrences: 5},
 	{path: "TreeDB/collections/vector_online_delta_quantized_test.go", classification: typedStorageLegacyCompatibility, matchingLines: 2, occurrences: 2},
+	{path: "TreeDB/collections/vector_quantized_durability_matrix_test.go", classification: typedStorageLegacyDerived, matchingLines: 4, occurrences: 5},
 	{path: "TreeDB/collections/hybrid_index_state_filter.go", classification: typedStorageLegacyCompatibility, matchingLines: 2, occurrences: 4},
 	{path: "TreeDB/collections/template_v1.go", classification: typedStorageLegacyCompatibility, matchingLines: 1, occurrences: 1},
 	{path: "TreeDB/collections/template_v1_hybrid_typed_batch_test.go", classification: typedStorageLegacyCompatibility, matchingLines: 15, occurrences: 18},
