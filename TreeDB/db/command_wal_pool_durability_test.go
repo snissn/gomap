@@ -2,6 +2,7 @@ package db
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -196,6 +197,26 @@ func corruptLastRelaxedFrameOnSegment(t *testing.T, segPath string) uint64 {
 	return lastEnv.LSN
 }
 
+// pinCommandWALPoolCrashRoot keeps the already-durable prefix as the selected
+// physical root while the caller appends and copies the relaxed WAL suffix.
+// An extra builder lease prevents background root publication from selecting
+// a newer root, without blocking the small relaxed writes or their WAL flush.
+// The caller must release the lease before closing the database.
+func pinCommandWALPoolCrashRoot(t *testing.T, database *DB) func() {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	coordinator := database.rootPublication.coordinator
+	if err := coordinator.Drain(ctx); err != nil {
+		t.Fatalf("drain durable prefix before relaxed crash cut: %v", err)
+	}
+	lease, err := coordinator.AcquireBuilder(ctx)
+	if err != nil {
+		t.Fatalf("pin durable root for relaxed crash cut: %v", err)
+	}
+	return lease.Release
+}
+
 func TestDBMultiLaneDurabilityCut_Downgrade4To1WithUnsyncedRelaxedSuffixOnRetiredLanes(t *testing.T) {
 	t.Run("torn_relaxed_suffix_dropped_and_retired", func(t *testing.T) {
 		dir := t.TempDir()
@@ -210,6 +231,12 @@ func TestDBMultiLaneDurabilityCut_Downgrade4To1WithUnsyncedRelaxedSuffixOnRetire
 		if err != nil {
 			t.Fatalf("Open(4 lanes): %v", err)
 		}
+		closed := false
+		defer func() {
+			if !closed {
+				_ = database.Close()
+			}
+		}()
 
 		// Commit a durable prefix across all 4 lanes.
 		const prefixKeys = 12
@@ -217,11 +244,12 @@ func TestDBMultiLaneDurabilityCut_Downgrade4To1WithUnsyncedRelaxedSuffixOnRetire
 			k := []byte(fmt.Sprintf("prefix-%04d", i))
 			v := []byte(fmt.Sprintf("prefix-val-%04d", i))
 			if err := database.SetSync(k, v); err != nil {
-				_ = database.Close()
 				t.Fatalf("SetSync(%s): %v", k, err)
 			}
 		}
 		durableHorizon := database.commandWALDurableLSN.Load()
+		unpinRoot := pinCommandWALPoolCrashRoot(t, database)
+		defer unpinRoot()
 
 		// Append an unsynced relaxed suffix across all 4 lanes (leaving unsynced
 		// relaxed frames on retired lanes 1..3).
@@ -230,17 +258,14 @@ func TestDBMultiLaneDurabilityCut_Downgrade4To1WithUnsyncedRelaxedSuffixOnRetire
 			k := []byte(fmt.Sprintf("suffix-%04d", i))
 			v := []byte(fmt.Sprintf("suffix-val-%04d-%s", i, strings.Repeat("r", 256)))
 			if err := database.Set(k, v); err != nil {
-				_ = database.Close()
 				t.Fatalf("Set(%s): %v", k, err)
 			}
 		}
 		if err := database.FlushCommandWAL(false); err != nil {
-			_ = database.Close()
 			t.Fatalf("FlushCommandWAL(false): %v", err)
 		}
 		lanePaths := database.commandJournalPool.ActivePaths()
 		if len(lanePaths) != 4 {
-			_ = database.Close()
 			t.Fatalf("len(lanePaths)=%d want 4", len(lanePaths))
 		}
 
@@ -248,9 +273,11 @@ func TestDBMultiLaneDurabilityCut_Downgrade4To1WithUnsyncedRelaxedSuffixOnRetire
 		// any clean-close checkpoint or relaxed-suffix fsync.
 		crashDir := t.TempDir()
 		snapshotCrashDirForPoolTest(t, dir, crashDir)
+		unpinRoot()
 		if err := database.Close(); err != nil {
 			t.Fatalf("Close(4 lanes): %v", err)
 		}
+		closed = true
 
 		// Record exact LSN for every written key BEFORE corrupting retired lane 1.
 		keyLSNs := mapRawKVKeysToLSN(t, WALDirPath(crashDir))
@@ -394,28 +421,35 @@ func TestDBMultiLaneDurabilityCut_Downgrade4To1WithUnsyncedRelaxedSuffixOnRetire
 		if err != nil {
 			t.Fatalf("Open(4 lanes): %v", err)
 		}
+		closed := false
+		defer func() {
+			if !closed {
+				_ = database.Close()
+			}
+		}()
 		for i := 0; i < 8; i++ {
 			if err := database.SetSync([]byte(fmt.Sprintf("p-%02d", i)), []byte(fmt.Sprintf("pv-%02d", i))); err != nil {
-				_ = database.Close()
 				t.Fatalf("SetSync prefix %d: %v", i, err)
 			}
 		}
 		durablePrefixHorizon := database.commandWALDurableLSN.Load()
+		unpinRoot := pinCommandWALPoolCrashRoot(t, database)
+		defer unpinRoot()
 		for i := 0; i < 8; i++ {
 			if err := database.Set([]byte(fmt.Sprintf("s-%02d", i)), []byte(fmt.Sprintf("sv-%02d", i))); err != nil {
-				_ = database.Close()
 				t.Fatalf("Set suffix %d: %v", i, err)
 			}
 		}
 		if err := database.FlushCommandWAL(false); err != nil {
-			_ = database.Close()
 			t.Fatalf("FlushCommandWAL(false): %v", err)
 		}
 		crashDir := t.TempDir()
 		snapshotCrashDirForPoolTest(t, dir, crashDir)
+		unpinRoot()
 		if err := database.Close(); err != nil {
 			t.Fatalf("Close(4 lanes): %v", err)
 		}
+		closed = true
 
 		// Reopen crash image with 1 lane: retired lanes 1..3 hold complete unsynced
 		// relaxed suffix frames that the pool must track via retained handles and
