@@ -1,0 +1,994 @@
+package objstore_test
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"go/parser"
+	"go/token"
+	"io/fs"
+	"math"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	treedb "github.com/snissn/gomap/TreeDB"
+	"github.com/snissn/gomap/TreeDB/collections"
+	"github.com/snissn/gomap/TreeDB/objstore"
+)
+
+func testSHA256(b []byte) string {
+	sum := sha256.Sum256(b)
+	return hex.EncodeToString(sum[:])
+}
+
+func assertNoLocalLogOrTCAFiles(t *testing.T, dir string) {
+	t.Helper()
+	err := filepath.WalkDir(dir, func(path string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if d.IsDir() {
+			return nil
+		}
+		name := d.Name()
+		if strings.HasSuffix(name, ".log") || strings.HasSuffix(name, ".tca") {
+			t.Fatalf("unexpected local remote-segment/asset file on disk: %s", path)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("walk %s: %v", dir, err)
+	}
+}
+
+type countingPutBackend struct {
+	objstore.Backend
+	puts atomic.Int64
+}
+
+func (c *countingPutBackend) Put(ctx context.Context, key string, data []byte, contentType string) error {
+	c.puts.Add(1)
+	return c.Backend.Put(ctx, key, data, contentType)
+}
+
+func (c *countingPutBackend) GetRangeVerified(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
+	if vr, ok := c.Backend.(objstore.VerifiedRangeBackend); ok {
+		return vr.GetRangeVerified(ctx, key, offset, length, expectedSize, expectedETag)
+	}
+	data, err := c.Backend.GetRange(ctx, key, offset, length)
+	return objstore.RangeResponse{Data: data}, err
+}
+
+func TestFSBackend_PublishAndOpenRemoteSnapshot_KV(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("durable-root snapshot rebind requires POSIX durable rename and removal namespaces")
+	}
+
+	ctx := context.Background()
+	srcDir := t.TempDir()
+	opts := treedb.OptionsFor(treedb.ProfileDurable, srcDir)
+	opts.IndexOuterLeavesInValueLog = true
+	opts.ValueLog.PointerThreshold = 64
+
+	d, err := treedb.Open(opts)
+	if err != nil {
+		t.Fatalf("treedb.Open RW: %v", err)
+	}
+	const numKeys = 128
+	want := make(map[string][]byte, numKeys)
+	b := d.NewBatch()
+	for i := 0; i < numKeys; i++ {
+		k := fmt.Sprintf("kv-key-%04d", i)
+		v := []byte(fmt.Sprintf("kv-val-%04d-%s", i, strings.Repeat("objstore-remote-payload-", 12)))
+		want[k] = v
+		if err := b.Set([]byte(k), v); err != nil {
+			t.Fatalf("batch Set %s: %v", k, err)
+		}
+	}
+	if err := b.WriteSync(); err != nil {
+		t.Fatalf("WriteSync: %v", err)
+	}
+	if err := b.Close(); err != nil {
+		t.Fatalf("batch Close: %v", err)
+	}
+
+	bucketDir := t.TempDir()
+	fsBackend, err := objstore.NewFSBackend(bucketDir)
+	if err != nil {
+		t.Fatalf("NewFSBackend: %v", err)
+	}
+	counting := &countingPutBackend{Backend: fsBackend}
+
+	manifest, err := objstore.PublishSnapshot(ctx, d, srcDir, counting, "tenant-a/prod", objstore.PublishOptions{
+		SnapshotID: "snap-kv-1",
+		BlockSize:  16 << 10,
+	})
+	if err != nil {
+		_ = d.Close()
+		t.Fatalf("PublishSnapshot: %v", err)
+	}
+	if len(manifest.RemoteSegments) < 2 {
+		_ = d.Close()
+		t.Fatalf("expected both leaf_vlog and value_vlog remote segments, got %d", len(manifest.RemoteSegments))
+	}
+	firstPuts := counting.puts.Load()
+
+	// Publishing a second snapshot of the same quiesced state must deduplicate
+	// all immutable content-addressed segment uploads (only meta.tar.zst +
+	// versioned manifest + pointer manifest = 3 PUTs).
+	if _, err := objstore.PublishSnapshot(ctx, d, srcDir, counting, "tenant-a/prod", objstore.PublishOptions{
+		SnapshotID: "snap-kv-2",
+		BlockSize:  16 << 10,
+	}); err != nil {
+		_ = d.Close()
+		t.Fatalf("second PublishSnapshot: %v", err)
+	}
+	secondDeltaPuts := counting.puts.Load() - firstPuts
+	if secondDeltaPuts != 3 {
+		_ = d.Close()
+		t.Fatalf("expected exactly 3 PUTs on dedup republish (meta + versioned manifest + pointer manifest), got %d", secondDeltaPuts)
+	}
+	if err := d.Close(); err != nil {
+		t.Fatalf("Close RW: %v", err)
+	}
+
+	// Open remote snapshot with zero local .log files.
+	localIdxDir := t.TempDir()
+	diskCache, err := objstore.NewDiskRangeBlockCache(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewDiskRangeBlockCache: %v", err)
+	}
+	handle, err := objstore.OpenRemoteSnapshot(ctx, localIdxDir, fsBackend, "tenant-a/prod", objstore.OpenOptions{
+		DiskCache:      diskCache,
+		PrefetchBlocks: 1,
+	})
+	if err != nil {
+		t.Fatalf("OpenRemoteSnapshot: %v", err)
+	}
+	assertNoLocalLogOrTCAFiles(t, localIdxDir)
+
+	for k, wantVal := range want {
+		got, err := handle.DB.Get([]byte(k))
+		if err != nil {
+			_ = handle.Close()
+			t.Fatalf("Get(%s): %v", k, err)
+		}
+		if !bytes.Equal(got, wantVal) {
+			_ = handle.Close()
+			t.Fatalf("Get(%s) mismatch: got %d bytes, want %d bytes", k, len(got), len(wantVal))
+		}
+	}
+
+	it, err := handle.DB.Iterator(nil, nil)
+	if err != nil {
+		_ = handle.Close()
+		t.Fatalf("Iterator: %v", err)
+	}
+	seen := 0
+	for ; it.Valid(); it.Next() {
+		k := string(it.Key())
+		if !bytes.Equal(it.Value(), want[k]) {
+			_ = it.Close()
+			_ = handle.Close()
+			t.Fatalf("Iterator mismatch for %q", k)
+		}
+		seen++
+	}
+	if err := it.Error(); err != nil {
+		_ = it.Close()
+		_ = handle.Close()
+		t.Fatalf("Iterator error: %v", err)
+	}
+	_ = it.Close()
+	if seen != numKeys {
+		_ = handle.Close()
+		t.Fatalf("Iterator saw %d keys, want %d", seen, numKeys)
+	}
+
+	st := handle.Stats()
+	if st.RangeCalls == 0 || st.BytesRead == 0 {
+		_ = handle.Close()
+		t.Fatalf("expected non-zero remote range stats, got %+v", st)
+	}
+	if err := handle.Close(); err != nil {
+		t.Fatalf("handle.Close: %v", err)
+	}
+
+	// Reopen with fresh RAM cache and same DiskCache: must serve hits from DiskCache.
+	handle2, err := objstore.OpenRemoteSnapshot(ctx, localIdxDir, fsBackend, "tenant-a/prod", objstore.OpenOptions{
+		DiskCache: diskCache,
+	})
+	if err != nil {
+		t.Fatalf("second OpenRemoteSnapshot: %v", err)
+	}
+	defer func() { _ = handle2.Close() }()
+	got, err := handle2.DB.Get([]byte("kv-key-0000"))
+	if err != nil {
+		t.Fatalf("reopen Get: %v", err)
+	}
+	if !bytes.Equal(got, want["kv-key-0000"]) {
+		t.Fatalf("reopen Get value mismatch")
+	}
+	st2 := handle2.Stats()
+	if st2.DiskHits == 0 || st2.RangeCalls != 0 {
+		t.Fatalf("expected warm disk-cache hits with 0 range calls, got %+v", st2)
+	}
+}
+
+func TestFSBackend_PublishAndOpenRemoteSnapshot_CollectionsTCA(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("durable-root snapshot rebind requires POSIX durable rename and removal namespaces")
+	}
+
+	ctx := context.Background()
+	srcDir := t.TempDir()
+	const (
+		numDocs = 48
+		dims    = 16
+	)
+	rwOpts := treedb.OptionsFor(treedb.ProfileDurable, srcDir)
+	rwDB, closeRW, err := treedb.OpenBackend(rwOpts)
+	if err != nil {
+		t.Fatalf("treedb.OpenBackend RW: %v", err)
+	}
+
+	mgr := collections.NewCollectionManager(rwDB)
+	vecDef := collections.VectorIndexDefinition{
+		Name:           "embedding_graph",
+		Field:          "embedding",
+		Metric:         collections.VectorMetricCosine,
+		Dimensions:     dims,
+		M:              8,
+		EfConstruction: 32,
+		EfSearch:       32,
+		Strategy:       collections.VectorIndexStrategyColumnGraph,
+	}
+	colMeta := &collections.CollectionMeta{
+		Name: "docs",
+		Options: collections.CollectionOptions{
+			DocumentFormat: collections.DocumentFormatJSON,
+			ColumnStore: &collections.ColumnStoreConfig{
+				Enabled: true,
+				Columns: []collections.ColumnStoreColumn{
+					{Name: "time_us", Path: "time_us", ValueType: collections.ColumnStoreValueInt64},
+					{Name: "kind", Path: "kind", ValueType: collections.ColumnStoreValueString, Dictionary: true},
+					{
+						Name:       "embedding",
+						Path:       "embedding",
+						Owner:      collections.TypedStorageOwnerColumnPart,
+						ValueType:  collections.ColumnStoreValueFloat32Vector,
+						VectorDims: dims,
+					},
+				},
+				SortKey: []collections.ColumnSortKey{{Column: "time_us"}},
+			},
+		},
+		VectorIndexes: []collections.VectorIndexDefinition{vecDef},
+	}
+	if _, err := mgr.CreateCollection(colMeta); err != nil {
+		_ = rwDB.Close()
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection("docs")
+	if err != nil {
+		_ = rwDB.Close()
+		t.Fatalf("OpenCollection: %v", err)
+	}
+
+	makeVec := func(seed int) []float32 {
+		v := make([]float32, dims)
+		var norm float64
+		for i := 0; i < dims; i++ {
+			val := math.Sin(float64(seed*17+i*3+1)) + 0.25*math.Cos(float64(seed+i*5))
+			v[i] = float32(val)
+			norm += val * val
+		}
+		inv := float32(1.0 / math.Sqrt(norm))
+		for i := range v {
+			v[i] *= inv
+		}
+		return v
+	}
+
+	for i := 0; i < numDocs; i++ {
+		id := fmt.Sprintf("doc-%06d", i)
+		docObj := map[string]any{
+			"id":        id,
+			"time_us":   int64(1000 + i),
+			"kind":      "article",
+			"embedding": makeVec(i),
+		}
+		raw, err := json.Marshal(docObj)
+		if err != nil {
+			_ = rwDB.Close()
+			t.Fatalf("marshal doc %d: %v", i, err)
+		}
+		if _, err := col.Insert([]byte(id), raw); err != nil {
+			_ = rwDB.Close()
+			t.Fatalf("Insert %s: %v", id, err)
+		}
+	}
+	if _, err := col.RebuildVectorIndex(vecDef.Name); err != nil {
+		_ = rwDB.Close()
+		t.Fatalf("RebuildVectorIndex: %v", err)
+	}
+	queryVec := makeVec(10)
+	baseline, err := col.SearchVectorIndex(collections.VectorIndexSearchOptions{
+		IndexName: vecDef.Name,
+		Query:     queryVec,
+		TopK:      5,
+	})
+	if err != nil {
+		_ = rwDB.Close()
+		t.Fatalf("baseline SearchVectorIndex: %v", err)
+	}
+	if len(baseline.Results) == 0 {
+		_ = rwDB.Close()
+		t.Fatalf("expected non-empty baseline vector search results")
+	}
+	if err := mgr.Close(); err != nil {
+		_ = rwDB.Close()
+		t.Fatalf("mgr.Close: %v", err)
+	}
+	if err := closeRW(); err != nil {
+		t.Fatalf("closeRW: %v", err)
+	}
+
+	fsBackend, err := objstore.NewFSBackend(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewFSBackend: %v", err)
+	}
+	manifest, err := objstore.PublishSnapshot(ctx, nil, srcDir, fsBackend, "col-test", objstore.PublishOptions{
+		SnapshotID: "snap-col-1",
+		BlockSize:  16 << 10,
+	})
+	if err != nil {
+		t.Fatalf("PublishSnapshot: %v", err)
+	}
+	if len(manifest.RemoteColumnAssets) == 0 {
+		t.Fatalf("expected at least one RemoteColumnAssets (.tca) entry in manifest")
+	}
+
+	localIdxDir := t.TempDir()
+	h, err := objstore.OpenRemoteBackend(ctx, localIdxDir, fsBackend, "col-test", objstore.OpenOptions{})
+	if err != nil {
+		t.Fatalf("OpenRemoteBackend: %v", err)
+	}
+	defer func() { _ = h.Close() }()
+	assertNoLocalLogOrTCAFiles(t, localIdxDir)
+
+	roMgr := collections.NewCollectionManager(h.Backend)
+	roCol, err := roMgr.OpenCollection("docs")
+	if err != nil {
+		t.Fatalf("ro OpenCollection: %v", err)
+	}
+	got, err := roCol.SearchVectorIndex(collections.VectorIndexSearchOptions{
+		IndexName: vecDef.Name,
+		Query:     queryVec,
+		TopK:      5,
+	})
+	if err != nil {
+		t.Fatalf("remote SearchVectorIndex: %v", err)
+	}
+	if len(got.Results) != len(baseline.Results) {
+		t.Fatalf("remote SearchVectorIndex len=%d, want %d", len(got.Results), len(baseline.Results))
+	}
+	for i := range baseline.Results {
+		if !bytes.Equal(got.Results[i].ID, baseline.Results[i].ID) {
+			t.Fatalf("result[%d] ID=%q, want %q", i, got.Results[i].ID, baseline.Results[i].ID)
+		}
+	}
+	docBytes, err := roCol.Get([]byte("doc-000010"))
+	if err != nil {
+		t.Fatalf("roCol.Get: %v", err)
+	}
+	if !bytes.Contains(docBytes, []byte(`"doc-000010"`)) {
+		t.Fatalf("unexpected doc payload: %s", docBytes)
+	}
+	if st := h.Stats(); st.RangeCalls == 0 || st.BytesRead == 0 {
+		t.Fatalf("expected non-zero remote range stats for .tca/.log, got %+v", st)
+	}
+}
+
+func TestHTTPBackend_RangeVerificationAndStaleDetection(t *testing.T) {
+	payload := bytes.Repeat([]byte("0123456789abcdef"), 2048) // 32 KiB
+	payloadSHA := testSHA256(payload)
+
+	var (
+		mu              sync.Mutex
+		mode            = "ok"
+		currentETag     = `"etag-v1"`
+		sawIdentity     atomic.Int64
+		sawAuthHeader   atomic.Int64
+		badAcceptHeader atomic.Int64
+	)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") == "Bearer test-token" {
+			sawAuthHeader.Add(1)
+		}
+		if r.Header.Get("Accept-Encoding") == "identity" {
+			sawIdentity.Add(1)
+		} else {
+			badAcceptHeader.Add(1)
+		}
+
+		mu.Lock()
+		curMode := mode
+		etag := currentETag
+		mu.Unlock()
+
+		switch curMode {
+		case "404":
+			http.Error(w, "not found", http.StatusNotFound)
+			return
+		case "416":
+			w.Header().Set("Content-Range", fmt.Sprintf("bytes */%d", len(payload)))
+			http.Error(w, "range not satisfiable", http.StatusRequestedRangeNotSatisfiable)
+			return
+		case "200":
+			w.Header().Set("ETag", etag)
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(payload)
+			return
+		}
+
+		rangeHdr := r.Header.Get("Range")
+		if !strings.HasPrefix(rangeHdr, "bytes=") {
+			http.Error(w, "missing range", http.StatusBadRequest)
+			return
+		}
+		parts := strings.SplitN(strings.TrimPrefix(rangeHdr, "bytes="), "-", 2)
+		start, _ := strconv.ParseInt(parts[0], 10, 64)
+		end, _ := strconv.ParseInt(parts[1], 10, 64)
+		if end >= int64(len(payload)) {
+			end = int64(len(payload)) - 1
+		}
+		chunk := payload[start : end+1]
+
+		total := int64(len(payload))
+		if curMode == "bad-total" {
+			total = int64(len(payload)) + 4096
+		}
+		w.Header().Set("ETag", etag)
+		w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, total))
+		w.Header().Set("Content-Length", strconv.Itoa(len(chunk)))
+		w.WriteHeader(http.StatusPartialContent)
+		_, _ = w.Write(chunk)
+	}))
+	defer srv.Close()
+
+	// Intentionally pass Accept-Encoding: gzip in Headers to verify HTTPBackend
+	// ALWAYS overrides it with Accept-Encoding: identity on Range GETs.
+	httpBackend := objstore.NewHTTPBackend(srv.URL, srv.Client(), map[string]string{
+		"Authorization":   "Bearer test-token",
+		"Accept-Encoding": "gzip",
+	})
+
+	diskCache, err := objstore.NewDiskRangeBlockCache(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewDiskRangeBlockCache: %v", err)
+	}
+	ramCache := objstore.NewSharedRangeBlockCache(1 << 20)
+
+	rd, err := objstore.NewCachedRangeReaderAt(httpBackend, "objects/aa/seg.log", payloadSHA, int64(len(payload)), objstore.RangeReaderOptions{
+		BlockSize: 4096,
+		RAMCache:  ramCache,
+		DiskCache: diskCache,
+	})
+	if err != nil {
+		t.Fatalf("NewCachedRangeReaderAt: %v", err)
+	}
+	defer func() { _ = rd.Close() }()
+
+	// 1. Block 0 succeeds and pins ETag "etag-v1".
+	buf := make([]byte, 256)
+	if n, err := rd.ReadAt(buf, 0); err != nil || n != len(buf) || !bytes.Equal(buf, payload[:256]) {
+		t.Fatalf("block 0 ReadAt failed: n=%d err=%v", n, err)
+	}
+	if badAcceptHeader.Load() != 0 || sawIdentity.Load() == 0 || sawAuthHeader.Load() == 0 {
+		t.Fatalf("expected Accept-Encoding: identity and Authorization header on all Range calls (identity=%d bad=%d auth=%d)",
+			sawIdentity.Load(), badAcceptHeader.Load(), sawAuthHeader.Load())
+	}
+
+	// 2. Content-Range total mismatch on block 1 -> ErrRemoteSnapshotStale & DiskCache NOT poisoned.
+	mu.Lock()
+	mode = "bad-total"
+	mu.Unlock()
+	if _, err := rd.ReadAt(buf, 4096); !errors.Is(err, objstore.ErrRemoteSnapshotStale) {
+		t.Fatalf("expected ErrRemoteSnapshotStale on Content-Range total mismatch, got %v", err)
+	}
+	if _, ok := diskCache.Get(objstore.BlockKey{SegmentSHA256: payloadSHA, BlockIdx: 1}); ok {
+		t.Fatalf("DiskRangeBlockCache was poisoned by Content-Range mismatch")
+	}
+
+	// 3. ETag drift on block 2 -> ErrRemoteSnapshotStale & DiskCache NOT poisoned.
+	mu.Lock()
+	mode = "ok"
+	currentETag = `"etag-v2-mutated"`
+	mu.Unlock()
+	if _, err := rd.ReadAt(buf, 8192); !errors.Is(err, objstore.ErrRemoteSnapshotStale) {
+		t.Fatalf("expected ErrRemoteSnapshotStale on ETag drift, got %v", err)
+	}
+	if _, ok := diskCache.Get(objstore.BlockKey{SegmentSHA256: payloadSHA, BlockIdx: 2}); ok {
+		t.Fatalf("DiskRangeBlockCache was poisoned by ETag drift")
+	}
+
+	// 4. HTTP 416 -> ErrRemoteSnapshotStale.
+	mu.Lock()
+	mode = "416"
+	mu.Unlock()
+	if _, err := rd.ReadAt(buf, 12288); !errors.Is(err, objstore.ErrRemoteSnapshotStale) {
+		t.Fatalf("expected ErrRemoteSnapshotStale on HTTP 416, got %v", err)
+	}
+
+	// 5. HTTP 404 -> ErrRemoteSnapshotStale.
+	mu.Lock()
+	mode = "404"
+	mu.Unlock()
+	if _, err := rd.ReadAt(buf, 16384); !errors.Is(err, objstore.ErrRemoteSnapshotStale) {
+		t.Fatalf("expected ErrRemoteSnapshotStale on HTTP 404, got %v", err)
+	}
+
+	// 6. HTTP 200 (server ignored Range) -> ErrRemoteSnapshotStale.
+	mu.Lock()
+	mode = "200"
+	currentETag = `"etag-v1"`
+	mu.Unlock()
+	if _, err := rd.ReadAt(buf, 20480); !errors.Is(err, objstore.ErrRemoteSnapshotStale) {
+		t.Fatalf("expected ErrRemoteSnapshotStale on HTTP 200 for Range request, got %v", err)
+	}
+}
+
+func TestCachedRangeReaderAt_ConcurrentSingleflightDedup(t *testing.T) {
+	payload := bytes.Repeat([]byte("singleflight-dedup-block-data-!!"), 512) // 16 KiB
+	payloadSHA := testSHA256(payload)
+	var rangeReqs atomic.Int64
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		rangeReqs.Add(1)
+		time.Sleep(25 * time.Millisecond)
+		parts := strings.SplitN(strings.TrimPrefix(r.Header.Get("Range"), "bytes="), "-", 2)
+		start, _ := strconv.ParseInt(parts[0], 10, 64)
+		end, _ := strconv.ParseInt(parts[1], 10, 64)
+		if end >= int64(len(payload)) {
+			end = int64(len(payload)) - 1
+		}
+		chunk := payload[start : end+1]
+		w.Header().Set("ETag", `"sf-etag"`)
+		w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, len(payload)))
+		w.WriteHeader(http.StatusPartialContent)
+		_, _ = w.Write(chunk)
+	}))
+	defer srv.Close()
+
+	backend := objstore.NewHTTPBackend(srv.URL, srv.Client(), nil)
+	ramCache := objstore.NewSharedRangeBlockCache(1 << 20)
+	rd, err := objstore.NewCachedRangeReaderAt(backend, "objects/sf/seg.log", payloadSHA, int64(len(payload)), objstore.RangeReaderOptions{
+		BlockSize: 4096,
+		RAMCache:  ramCache,
+	})
+	if err != nil {
+		t.Fatalf("NewCachedRangeReaderAt: %v", err)
+	}
+	defer func() { _ = rd.Close() }()
+
+	const workers = 32
+	startCh := make(chan struct{})
+	var wg sync.WaitGroup
+	errs := make(chan error, workers)
+
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-startCh
+			buf := make([]byte, 128)
+			n, err := rd.ReadAt(buf, 64)
+			if err != nil {
+				errs <- err
+				return
+			}
+			if n != 128 || !bytes.Equal(buf, payload[64:192]) {
+				errs <- fmt.Errorf("data mismatch: n=%d", n)
+			}
+		}()
+	}
+	close(startCh)
+	wg.Wait()
+	close(errs)
+
+	for err := range errs {
+		t.Fatalf("concurrent ReadAt error: %v", err)
+	}
+	if got := rangeReqs.Load(); got != 1 {
+		t.Fatalf("expected singleflight to deduplicate %d concurrent misses into 1 HTTP Range call, got %d", workers, got)
+	}
+	if st := rd.Stats(); st.RangeCalls != 1 {
+		t.Fatalf("expected Stats.RangeCalls == 1, got %+v", st)
+	}
+}
+
+func TestBlockCache_ContentAddressedIsolationAcrossRebuilds(t *testing.T) {
+	ctx := context.Background()
+	fsBackend, err := objstore.NewFSBackend(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewFSBackend: %v", err)
+	}
+
+	// Simulate two rebuilds that produce the exact same relative path
+	// "value_vlog/value-l0-000001.log" with completely different contents/hashes.
+	dataA := bytes.Repeat([]byte("AAAA"), 2048)
+	dataB := bytes.Repeat([]byte("BBBB"), 2048)
+	shaA := testSHA256(dataA)
+	shaB := testSHA256(dataB)
+
+	keyA := fmt.Sprintf("objects/%s/%s/value-l0-000001.log", shaA[:2], shaA)
+	keyB := fmt.Sprintf("objects/%s/%s/value-l0-000001.log", shaB[:2], shaB)
+	if err := fsBackend.Put(ctx, keyA, dataA, "application/octet-stream"); err != nil {
+		t.Fatalf("Put A: %v", err)
+	}
+	if err := fsBackend.Put(ctx, keyB, dataB, "application/octet-stream"); err != nil {
+		t.Fatalf("Put B: %v", err)
+	}
+
+	sharedRAM := objstore.NewSharedRangeBlockCache(1 << 20)
+	sharedDisk, err := objstore.NewDiskRangeBlockCache(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewDiskRangeBlockCache: %v", err)
+	}
+
+	rdA, err := objstore.NewCachedRangeReaderAt(fsBackend, keyA, shaA, int64(len(dataA)), objstore.RangeReaderOptions{
+		BlockSize: 4096,
+		RAMCache:  sharedRAM,
+		DiskCache: sharedDisk,
+	})
+	if err != nil {
+		t.Fatalf("reader A: %v", err)
+	}
+	defer func() { _ = rdA.Close() }()
+
+	rdB, err := objstore.NewCachedRangeReaderAt(fsBackend, keyB, shaB, int64(len(dataB)), objstore.RangeReaderOptions{
+		BlockSize: 4096,
+		RAMCache:  sharedRAM,
+		DiskCache: sharedDisk,
+	})
+	if err != nil {
+		t.Fatalf("reader B: %v", err)
+	}
+	defer func() { _ = rdB.Close() }()
+
+	bufA := make([]byte, 64)
+	if _, err := rdA.ReadAt(bufA, 0); err != nil {
+		t.Fatalf("ReadAt A: %v", err)
+	}
+	if !bytes.Equal(bufA, dataA[:64]) {
+		t.Fatalf("ReadAt A returned wrong bytes")
+	}
+
+	bufB := make([]byte, 64)
+	if _, err := rdB.ReadAt(bufB, 0); err != nil {
+		t.Fatalf("ReadAt B: %v", err)
+	}
+	if !bytes.Equal(bufB, dataB[:64]) {
+		t.Fatalf("cross-rebuild cache poisoning detected: ReadAt B returned %q instead of %q", bufB[:8], dataB[:8])
+	}
+}
+
+func TestDiskRangeBlockCache_CorruptEntryFallsBackToRemote(t *testing.T) {
+	ctx := context.Background()
+	fsBackend, err := objstore.NewFSBackend(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewFSBackend: %v", err)
+	}
+	data := bytes.Repeat([]byte("crc32c-disk-block-verify-payload"), 256) // 8 KiB
+	sha := testSHA256(data)
+	key := fmt.Sprintf("objects/%s/%s/seg.log", sha[:2], sha)
+	if err := fsBackend.Put(ctx, key, data, "application/octet-stream"); err != nil {
+		t.Fatalf("Put: %v", err)
+	}
+
+	ramCache := objstore.NewSharedRangeBlockCache(1 << 20)
+	diskCache, err := objstore.NewDiskRangeBlockCache(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewDiskRangeBlockCache: %v", err)
+	}
+
+	rd, err := objstore.NewCachedRangeReaderAt(fsBackend, key, sha, int64(len(data)), objstore.RangeReaderOptions{
+		BlockSize: 4096,
+		RAMCache:  ramCache,
+		DiskCache: diskCache,
+	})
+	if err != nil {
+		t.Fatalf("NewCachedRangeReaderAt: %v", err)
+	}
+	defer func() { _ = rd.Close() }()
+
+	buf := make([]byte, 128)
+	if _, err := rd.ReadAt(buf, 0); err != nil {
+		t.Fatalf("initial ReadAt: %v", err)
+	}
+
+	// Clear RAM and corrupt 1 payload byte on disk.
+	ramCache.Clear()
+	blkPath, err := diskCache.BlockPath(objstore.BlockKey{SegmentSHA256: sha, BlockIdx: 0})
+	if err != nil {
+		t.Fatalf("BlockPath: %v", err)
+	}
+	rawDisk, err := os.ReadFile(blkPath)
+	if err != nil {
+		t.Fatalf("ReadFile disk block: %v", err)
+	}
+	rawDisk[len(rawDisk)-1] ^= 0xff
+	if err := os.WriteFile(blkPath, rawDisk, 0o644); err != nil {
+		t.Fatalf("corrupt disk block: %v", err)
+	}
+
+	// ReadAt must detect CRC32C mismatch, ignore the corrupt file, and fall back to remote fetch.
+	buf2 := make([]byte, 128)
+	if _, err := rd.ReadAt(buf2, 0); err != nil {
+		t.Fatalf("fallback ReadAt: %v", err)
+	}
+	if !bytes.Equal(buf2, data[:128]) {
+		t.Fatalf("fallback ReadAt returned corrupted bytes")
+	}
+	if st := rd.Stats(); st.RangeCalls != 2 || st.DiskHits != 0 {
+		t.Fatalf("expected fallback remote fetch (RangeCalls=2, DiskHits=0), got %+v", st)
+	}
+}
+
+func TestOpenRemoteSnapshot_MetaSHA256AndPostOpenValidityMarker(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("durable-root snapshot rebind requires POSIX durable rename and removal namespaces")
+	}
+
+	ctx := context.Background()
+	srcDir := t.TempDir()
+	opts := treedb.OptionsFor(treedb.ProfileDurable, srcDir)
+	opts.IndexOuterLeavesInValueLog = true
+	opts.ValueLog.PointerThreshold = 64
+
+	d, err := treedb.Open(opts)
+	if err != nil {
+		t.Fatalf("Open RW: %v", err)
+	}
+	if err := d.SetSync([]byte("k1"), bytes.Repeat([]byte("v1-"), 40)); err != nil {
+		_ = d.Close()
+		t.Fatalf("SetSync k1: %v", err)
+	}
+
+	fsBackend, err := objstore.NewFSBackend(t.TempDir())
+	if err != nil {
+		_ = d.Close()
+		t.Fatalf("NewFSBackend: %v", err)
+	}
+	m1, err := objstore.PublishSnapshot(ctx, d, srcDir, fsBackend, "marker-test", objstore.PublishOptions{
+		SnapshotID: "snap-1",
+	})
+	if err != nil {
+		_ = d.Close()
+		t.Fatalf("PublishSnapshot 1: %v", err)
+	}
+
+	// 1. Tamper with meta.tar.zst -> OpenRemoteSnapshot must fail before unpacking
+	//    and leave NO validity marker.
+	origMeta, err := fsBackend.Get(ctx, "marker-test/"+m1.MetaFile)
+	if err != nil {
+		_ = d.Close()
+		t.Fatalf("Get origMeta: %v", err)
+	}
+	tampered := bytes.Clone(origMeta)
+	tampered[0] ^= 0xff
+	if err := fsBackend.Put(ctx, "marker-test/"+m1.MetaFile, tampered, "application/zstd"); err != nil {
+		_ = d.Close()
+		t.Fatalf("Put tampered meta: %v", err)
+	}
+	localIdxDir := t.TempDir()
+	if h, err := objstore.OpenRemoteSnapshot(ctx, localIdxDir, fsBackend, "marker-test", objstore.OpenOptions{}); err == nil {
+		_ = h.Close()
+		_ = d.Close()
+		t.Fatalf("expected OpenRemoteSnapshot to fail on tampered meta_sha256")
+	}
+	if _, err := os.Stat(filepath.Join(localIdxDir, ".objstore_valid.json")); !os.IsNotExist(err) {
+		_ = d.Close()
+		t.Fatalf("validity marker must not exist after failed meta_sha256 open")
+	}
+
+	// Restore valid meta.tar.zst, but publish a broken manifest with truncated segment size
+	// so treedb.Open fails AFTER unpack+rebind. Verify validity marker is NOT written.
+	if err := fsBackend.Put(ctx, "marker-test/"+m1.MetaFile, origMeta, "application/zstd"); err != nil {
+		_ = d.Close()
+		t.Fatalf("restore origMeta: %v", err)
+	}
+	brokenManifest := *m1
+	brokenManifest.RemoteSegments = append([]objstore.RemoteObjectRef(nil), m1.RemoteSegments...)
+	brokenManifest.RemoteSegments[0].Bytes = 1 // forces treedb.Open to fail closed
+	brokenRaw, _ := json.Marshal(brokenManifest)
+	if err := fsBackend.Put(ctx, "marker-test/broken-manifest.json", brokenRaw, "application/json"); err != nil {
+		_ = d.Close()
+		t.Fatalf("put broken manifest: %v", err)
+	}
+	if h, err := objstore.OpenRemoteSnapshot(ctx, localIdxDir, fsBackend, "marker-test", objstore.OpenOptions{
+		ManifestKey: "broken-manifest.json",
+	}); err == nil {
+		_ = h.Close()
+		_ = d.Close()
+		t.Fatalf("expected OpenRemoteSnapshot to fail when treedb.Open rejects truncated segment")
+	}
+	if _, err := os.Stat(filepath.Join(localIdxDir, ".objstore_valid.json")); !os.IsNotExist(err) {
+		_ = d.Close()
+		t.Fatalf("validity marker must NOT be written when treedb.Open fails")
+	}
+
+	// 2. Now open with the valid manifest -> succeeds and writes validity marker.
+	h1, err := objstore.OpenRemoteSnapshot(ctx, localIdxDir, fsBackend, "marker-test", objstore.OpenOptions{})
+	if err != nil {
+		_ = d.Close()
+		t.Fatalf("valid OpenRemoteSnapshot: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(localIdxDir, ".objstore_valid.json")); err != nil {
+		_ = h1.Close()
+		_ = d.Close()
+		t.Fatalf("expected validity marker after successful OpenRemoteSnapshot: %v", err)
+	}
+	if err := h1.Close(); err != nil {
+		_ = d.Close()
+		t.Fatalf("h1.Close: %v", err)
+	}
+
+	// 3. Publish a newer snapshot with a new key -> opening on the same localIdxDir
+	//    must invalidate the stale marker, unpack the new meta, and see "k2".
+	if err := d.SetSync([]byte("k2"), bytes.Repeat([]byte("v2-"), 40)); err != nil {
+		_ = d.Close()
+		t.Fatalf("SetSync k2: %v", err)
+	}
+	if _, err := objstore.PublishSnapshot(ctx, d, srcDir, fsBackend, "marker-test", objstore.PublishOptions{
+		SnapshotID: "snap-2",
+	}); err != nil {
+		_ = d.Close()
+		t.Fatalf("PublishSnapshot 2: %v", err)
+	}
+	if err := d.Close(); err != nil {
+		t.Fatalf("Close RW: %v", err)
+	}
+
+	h2, err := objstore.OpenRemoteSnapshot(ctx, localIdxDir, fsBackend, "marker-test", objstore.OpenOptions{})
+	if err != nil {
+		t.Fatalf("OpenRemoteSnapshot snap-2: %v", err)
+	}
+	defer func() { _ = h2.Close() }()
+	got2, err := h2.DB.Get([]byte("k2"))
+	if err != nil {
+		t.Fatalf("Get k2 from snap-2: %v", err)
+	}
+	if !bytes.Equal(got2, bytes.Repeat([]byte("v2-"), 40)) {
+		t.Fatalf("Get k2 mismatch")
+	}
+}
+
+func TestReadonlyPackageDoesNotImportObjstore(t *testing.T) {
+	readonlyDir, err := filepath.Abs(filepath.Join("..", "readonly"))
+	if err != nil {
+		t.Fatalf("resolve readonly dir: %v", err)
+	}
+	entries, err := os.ReadDir(readonlyDir)
+	if err != nil {
+		t.Fatalf("ReadDir %s: %v", readonlyDir, err)
+	}
+	fset := token.NewFileSet()
+	checked := 0
+	for _, entry := range entries {
+		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".go") {
+			continue
+		}
+		f, err := parser.ParseFile(fset, filepath.Join(readonlyDir, entry.Name()), nil, parser.ImportsOnly)
+		if err != nil {
+			t.Fatalf("parse %s: %v", entry.Name(), err)
+		}
+		checked++
+		for _, imp := range f.Imports {
+			p, err := strconv.Unquote(imp.Path.Value)
+			if err != nil {
+				continue
+			}
+			if strings.Contains(p, "TreeDB/objstore") {
+				t.Fatalf("TreeDB/readonly file %s must NOT import %q", entry.Name(), p)
+			}
+		}
+	}
+	if checked == 0 {
+		t.Fatalf("expected to check Go files in %s", readonlyDir)
+	}
+}
+
+func BenchmarkCachedRangeReaderAt_RAMHit(b *testing.B) {
+	ctx := context.Background()
+	fsBackend, err := objstore.NewFSBackend(b.TempDir())
+	if err != nil {
+		b.Fatalf("NewFSBackend: %v", err)
+	}
+	payload := bytes.Repeat([]byte("benchmark-ram-hit-block-payload-"), 8192) // 256 KiB
+	sha := testSHA256(payload)
+	key := fmt.Sprintf("objects/%s/%s/bench.log", sha[:2], sha)
+	if err := fsBackend.Put(ctx, key, payload, "application/octet-stream"); err != nil {
+		b.Fatalf("Put: %v", err)
+	}
+
+	ramCache := objstore.NewSharedRangeBlockCache(8 << 20)
+	rd, err := objstore.NewCachedRangeReaderAt(fsBackend, key, sha, int64(len(payload)), objstore.RangeReaderOptions{
+		BlockSize: objstore.DefaultBlockSize,
+		RAMCache:  ramCache,
+	})
+	if err != nil {
+		b.Fatalf("NewCachedRangeReaderAt: %v", err)
+	}
+	defer func() { _ = rd.Close() }()
+
+	buf := make([]byte, 4096)
+	if _, err := rd.ReadAt(buf, 0); err != nil {
+		b.Fatalf("warmup ReadAt: %v", err)
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		off := int64((i * 4096) % int(objstore.DefaultBlockSize-4096))
+		if _, err := rd.ReadAt(buf, off); err != nil {
+			b.Fatalf("ReadAt: %v", err)
+		}
+	}
+}
+
+func BenchmarkCachedRangeReaderAt_DiskHit(b *testing.B) {
+	ctx := context.Background()
+	fsBackend, err := objstore.NewFSBackend(b.TempDir())
+	if err != nil {
+		b.Fatalf("NewFSBackend: %v", err)
+	}
+	payload := bytes.Repeat([]byte("benchmark-disk-hit-block-payload"), 8192) // 256 KiB
+	sha := testSHA256(payload)
+	key := fmt.Sprintf("objects/%s/%s/bench.log", sha[:2], sha)
+	if err := fsBackend.Put(ctx, key, payload, "application/octet-stream"); err != nil {
+		b.Fatalf("Put: %v", err)
+	}
+
+	diskCache, err := objstore.NewDiskRangeBlockCache(b.TempDir())
+	if err != nil {
+		b.Fatalf("NewDiskRangeBlockCache: %v", err)
+	}
+	// RAMCache is nil so every ReadAt exercises the CRC32C DiskRangeBlockCache hit path.
+	rd, err := objstore.NewCachedRangeReaderAt(fsBackend, key, sha, int64(len(payload)), objstore.RangeReaderOptions{
+		BlockSize: objstore.DefaultBlockSize,
+		DiskCache: diskCache,
+	})
+	if err != nil {
+		b.Fatalf("NewCachedRangeReaderAt: %v", err)
+	}
+	defer func() { _ = rd.Close() }()
+
+	buf := make([]byte, 4096)
+	if _, err := rd.ReadAt(buf, 0); err != nil {
+		b.Fatalf("warmup ReadAt: %v", err)
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, err := rd.ReadAt(buf, 0); err != nil {
+			b.Fatalf("ReadAt: %v", err)
+		}
+	}
+}
