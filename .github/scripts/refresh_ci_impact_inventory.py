@@ -10,26 +10,107 @@ import argparse
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 
 import yaml
 import ci_impact
 
+GHA_EXPR_RE = re.compile(r'\$\{\{.*?\}\}', re.DOTALL)
+LOCAL_REUSABLE_WF_RE = re.compile(r'^\./\.github/workflows/[^/]+\.ya?ml$')
+REMOTE_REUSABLE_WF_RE = re.compile(r'^[^/@\s]+/[^/@\s]+/\.github/workflows/[^/@\s]+\.ya?ml@[^@\s]+$')
+RACE_SCOPE_RE = re.compile(r'ci_scope\.py\b[\s\S]*--kind(?:=|\s+)race\b')
+
 
 def mapping(node):
     return {key.value: value for key, value in node.value}
 
 
-def is_dynamic_matrix(matrix):
-    if isinstance(matrix, str):
-        return '${{' in matrix
-    if isinstance(matrix, dict):
-        return any(
-            (isinstance(v, str) and '${{' in v) or
-            (isinstance(v, list) and any(isinstance(item, str) and '${{' in item for item in v))
-            for v in matrix.values()
-        )
+def has_balanced_gha_expression(value):
+    if not isinstance(value, str) or '${{' not in value:
+        return False
+    stripped = GHA_EXPR_RE.sub('', value)
+    return '${{' not in stripped and '}}' not in stripped
+
+
+def is_valid_static_matrix_scalar(value):
+    return type(value) in (str, int, float, bool) and not (isinstance(value, str) and '${{' in value)
+
+
+def validate_and_classify_matrix(raw_matrix):
+    """Validate matrix shape/axes fail-closed and separate dynamic matrices.
+
+    Returns (static_matrix, dynamic_matrix). Dynamic matrices stay source-bound
+    at the job contract level (dynamic_matrix) while matrix is None so
+    ci_impact.expected_members keeps stable /single member identity.
+    """
+    if raw_matrix is None:
+        return None, None
+    if isinstance(raw_matrix, str):
+        if has_balanced_gha_expression(raw_matrix):
+            return None, raw_matrix
+        raise ci_impact.ContractError('malformed-source-matrix')
+    if not isinstance(raw_matrix, dict) or not raw_matrix or 'exclude' in raw_matrix:
+        raise ci_impact.ContractError('malformed-source-matrix')
+    dynamic = False
+    for key, value in raw_matrix.items():
+        if not isinstance(key, str) or not key:
+            raise ci_impact.ContractError('malformed-source-matrix')
+        if key == 'include':
+            if has_balanced_gha_expression(value):
+                dynamic = True
+                continue
+            if not isinstance(value, list) or not value:
+                raise ci_impact.ContractError('malformed-source-matrix')
+            for item in value:
+                if has_balanced_gha_expression(item):
+                    dynamic = True
+                    continue
+                if not isinstance(item, dict) or not item:
+                    raise ci_impact.ContractError('malformed-source-matrix')
+                for ik, iv in item.items():
+                    if not isinstance(ik, str) or not ik:
+                        raise ci_impact.ContractError('malformed-source-matrix')
+                    if has_balanced_gha_expression(iv):
+                        dynamic = True
+                    elif not is_valid_static_matrix_scalar(iv):
+                        raise ci_impact.ContractError('malformed-source-matrix')
+        else:
+            if has_balanced_gha_expression(value):
+                dynamic = True
+                continue
+            if not isinstance(value, list) or not value:
+                raise ci_impact.ContractError('malformed-source-matrix')
+            for item in value:
+                if has_balanced_gha_expression(item):
+                    dynamic = True
+                elif not is_valid_static_matrix_scalar(item):
+                    raise ci_impact.ContractError('malformed-source-matrix')
+    if dynamic:
+        return None, raw_matrix
+    return raw_matrix, None
+
+
+def validate_reusable_workflow_uses(uses, inputs):
+    if not isinstance(uses, str) or not uses:
+        raise ci_impact.ContractError('malformed-source-runner')
+    if LOCAL_REUSABLE_WF_RE.fullmatch(uses):
+        if uses[2:] not in inputs:
+            raise ci_impact.ContractError('malformed-source-runner')
+        return uses
+    if REMOTE_REUSABLE_WF_RE.fullmatch(uses):
+        return uses
+    raise ci_impact.ContractError('malformed-source-runner')
+
+
+def is_race_job(name, steps):
+    if name == 'race':
+        return True
+    for step in steps:
+        run = step.get('run', '')
+        if ' -race ' in run or RACE_SCOPE_RE.search(run):
+            return True
     return False
 
 
@@ -52,12 +133,13 @@ def source_workflows(root, inputs):
             if not isinstance(strategy, dict) or 'matrix' in strategy and strategy['matrix'] is None:
                 raise ci_impact.ContractError('malformed-source-matrix')
             raw_matrix = strategy.get('matrix')
-            dynamic_matrix = raw_matrix if is_dynamic_matrix(raw_matrix) else None
-            matrix = None if dynamic_matrix is not None else raw_matrix
+            matrix, dynamic_matrix = validate_and_classify_matrix(raw_matrix)
+            reusable_uses = None
             if 'runs-on' in job:
                 runs_on = job['runs-on']
-            elif isinstance(job.get('uses'), str) and job['uses']:
-                runs_on = 'reusable-workflow:' + job['uses']
+            elif 'uses' in job:
+                reusable_uses = validate_reusable_workflow_uses(job.get('uses'), inputs)
+                runs_on = 'reusable-workflow:' + reusable_uses
             else:
                 raise ci_impact.ContractError('malformed-source-runner')
             node_steps = mapping(nodes[name]).get('steps')
@@ -72,12 +154,12 @@ def source_workflows(root, inputs):
                 commands.append(record)
             job_contract = {'commands': commands, 'runs_on': runs_on,
                             'matrix': matrix,
-                            'race': name == 'race' or any(' -race ' in s.get('run', '') for s in job.get('steps', [])),
+                            'race': is_race_job(name, job.get('steps', [])),
                             'checkout': [s.get('with', {}) for s in job.get('steps', []) if s.get('uses', '').startswith('actions/checkout@')],
                             'environment': job.get('env', {}),
                             'module': 'root go.mod (GOWORK per entry command; no nested module qualification)'}
-            if isinstance(job.get('uses'), str) and job['uses']:
-                job_contract['uses'] = job['uses']
+            if reusable_uses is not None:
+                job_contract['uses'] = reusable_uses
             if dynamic_matrix is not None:
                 job_contract['dynamic_matrix'] = dynamic_matrix
             workflows[path.name]['jobs'][name] = job_contract

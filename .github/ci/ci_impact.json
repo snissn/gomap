@@ -12,7 +12,7 @@
     "M0 observation is manual diagnostic-only on a separately fixed product; no forecast starts it or replaces failed M0 acceptance.",
     "Bounded maintenance comparison is a manually granted diagnostic on fixed baseline/candidate products; no forecast starts it or establishes cost, M0 or native acceptance."
   ],
-  "discovery_source_sha256": "c0abaa8d63abba06288bd04a4a7b5bcc0671867fa04f28fac0089a6382164e19",
+  "discovery_source_sha256": "3507659a10dcc17423effba78423fec9ac1adcfa0eb35141fcfd3dc6aa8d1b28",
   "dynamic_consumers": [
     {
       "behavior": "AST/WalkDir discovery and go test subprocess producer witnesses; all TreeDB test/race members retained",
@@ -837,7 +837,7 @@
       "variant": {
         "cgo": "setup-go platform default; explicit command overrides retained",
         "matrix": {},
-        "race": false,
+        "race": true,
         "runs_on": "ubuntu-latest",
         "tags": "entry command defaults/flags retained"
       },
@@ -1271,6 +1271,7 @@
         "ci.yml/preflight",
         "ci.yml/docs-checks",
         "ci.yml/ci-gate",
+        "ci-full-sweep.yml/root-ubuntu",
         "ci-full-sweep.yml/treedb-ubuntu",
         "ci-full-sweep.yml/treedb-race",
         "treedb-mvcc-maintenance-diagnostic.yml",
@@ -2389,7 +2390,7 @@
           "environment": {},
           "matrix": null,
           "module": "root go.mod (GOWORK per entry command; no nested module qualification)",
-          "race": false,
+          "race": true,
           "runs_on": "ubuntu-latest"
         },
         "test-linux": {
