@@ -11,6 +11,10 @@ func rabitqFastScanBlock32Dispatch(block []byte, lut []uint8, numNibbles int, ou
 //go:noescape
 func rabitqFastScanBlock32ARM64NEON(block *byte, lut *uint8, numNibbles int, out *uint16)
 
+func rabitqFastScanPack32IndexedDispatch(dst []byte, flatCodes []byte, offsets *[RaBitQFastScanBlockWidth]int, codeBytes int) {
+	rabitqFastScanPack32IndexedGeneric(dst, flatCodes, offsets, codeBytes)
+}
+
 func rabitqFastScanAvailableVariantsForTest() []rabitqFastScanVariantForTest {
 	return []rabitqFastScanVariantForTest{
 		{

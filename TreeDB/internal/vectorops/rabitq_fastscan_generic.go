@@ -8,6 +8,10 @@ func rabitqFastScanBlock32Dispatch(block []byte, lut []uint8, numNibbles int, ou
 	rabitqFastScanBlock32Generic(block, lut, numNibbles, out)
 }
 
+func rabitqFastScanPack32IndexedDispatch(dst []byte, flatCodes []byte, offsets *[RaBitQFastScanBlockWidth]int, codeBytes int) {
+	rabitqFastScanPack32IndexedGeneric(dst, flatCodes, offsets, codeBytes)
+}
+
 func rabitqFastScanAvailableVariantsForTest() []rabitqFastScanVariantForTest {
 	return []rabitqFastScanVariantForTest{
 		{
