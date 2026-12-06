@@ -1,0 +1,891 @@
+package mongogateway
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/snissn/gomap/TreeDB/collections"
+	iwire "github.com/snissn/gomap/TreeDB/internal/nativewire"
+	"github.com/snissn/gomap/TreeDB/internal/raftcluster"
+	"github.com/snissn/gomap/TreeDB/internal/raftentry"
+	treenativewire "github.com/snissn/gomap/TreeDB/nativewire"
+)
+
+// Compile-time interface checks for RaftMultiShardClusterSubmitter.
+var (
+	_ treenativewire.ClusterSubmitter         = (*RaftMultiShardClusterSubmitter)(nil)
+	_ treenativewire.ClusterAdmissionProvider = (*RaftMultiShardClusterSubmitter)(nil)
+	_ ClusterMultiShardTxnProvider            = (*RaftMultiShardClusterSubmitter)(nil)
+	_ ClusterMultiGroupChangeStreamProvider   = (*RaftMultiShardClusterSubmitter)(nil)
+	_ raftcluster.TwoPCParticipantDriver      = (*RaftMultiShardClusterSubmitter)(nil)
+)
+
+// RaftShardReplica represents one replica node belonging to a Raft shard group.
+type RaftShardReplica struct {
+	NodeID         raftcluster.NodeID
+	Manager        *collections.CollectionManager
+	Provider       *raftcluster.HashicorpRaftProvider
+	Submitter      *raftcluster.SingleGroupSubmitter
+	CatalogVersion func(ctx context.Context) (uint64, bool, error)
+}
+
+// RaftShardGroup represents a single Raft shard group (one or more replicas)
+// participating in multi-shard 2PC transactions and multi-group change streams.
+type RaftShardGroup struct {
+	GroupID     string
+	Replicas    []*RaftShardReplica
+	Participant *raftcluster.Shard2PCParticipant
+	// LeaderResolver optionally overrides live leader discovery for GroupID.
+	// When nil, RaftShardGroup inspects each replica's HashicorpRaftProvider
+	// admission status and term.
+	LeaderResolver func(ctx context.Context) (*RaftShardReplica, uint64, error)
+}
+
+// ResolveLeader returns the current writable leader replica and its Raft term.
+func (g *RaftShardGroup) ResolveLeader(ctx context.Context) (*RaftShardReplica, uint64, error) {
+	if g == nil {
+		return nil, 0, ErrClusterTxnSteppedDown
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, 0, err
+	}
+	if g.LeaderResolver != nil {
+		return g.LeaderResolver(ctx)
+	}
+	for _, r := range g.Replicas {
+		if r == nil || r.Provider == nil {
+			continue
+		}
+		status, err := r.Provider.ClusterAdmissionStatus(ctx)
+		if err != nil {
+			continue
+		}
+		if status.Leader {
+			term := r.Provider.CurrentTerm()
+			if term == 0 {
+				term = 1
+			}
+			return r, term, nil
+		}
+	}
+	return nil, 0, fmt.Errorf("%w: no active leader for group %q", ErrClusterTxnSteppedDown, g.GroupID)
+}
+
+// RaftMultiShardClusterSubmitterOptions configures a
+// RaftMultiShardClusterSubmitter backed by real Raft groups, a durable
+// TwoPCCoordinatorStore, and an optional background TwoPCRecoveryReaper.
+type RaftMultiShardClusterSubmitterOptions struct {
+	Groups []*RaftShardGroup
+	// Routes maps "db.collection" -> groupID.
+	Routes map[string]string
+	// DatabaseGroups optionally maps dbName -> []groupID for ListDatabaseGroups.
+	// When a database is not present in DatabaseGroups, all configured groups
+	// are returned in sorted order.
+	DatabaseGroups map[string][]string
+	// CoordinatorStore persists 2PC commit/abort decisions across restarts.
+	CoordinatorStore *raftcluster.TwoPCCoordinatorStore
+	// ReaperInterval controls the background recovery reaper sweep interval.
+	// When StartReaper is true and ReaperInterval <= 0, the default interval is used.
+	ReaperInterval time.Duration
+	// StartReaper starts the background TwoPCRecoveryReaper automatically if
+	// CoordinatorStore is non-nil.
+	StartReaper bool
+	// OnReaperError optionally observes transient errors during background recovery.
+	OnReaperError func(txnID, groupID string, err error)
+}
+
+// RaftMultiShardClusterSubmitter is a concrete multi-group Raft implementation
+// of ClusterSubmitter, ClusterAdmissionProvider, ClusterMultiShardTxnProvider,
+// and ClusterMultiGroupChangeStreamProvider.
+type RaftMultiShardClusterSubmitter struct {
+	mu             sync.RWMutex
+	groups         map[string]*RaftShardGroup
+	groupOrder     []string
+	routes         map[string]string
+	databaseGroups map[string][]string
+
+	store  *raftcluster.TwoPCCoordinatorStore
+	reaper *raftcluster.TwoPCRecoveryReaper
+
+	// Track per-txn confirmed participant convergence so normal Phase-2
+	// completion marks the durable coordinator record resolved immediately.
+	convMu    sync.Mutex
+	confirmed map[string]map[string]bool
+}
+
+// NewRaftMultiShardClusterSubmitter constructs a concrete multi-group Raft 2PC
+// and multi-group change stream submitter.
+func NewRaftMultiShardClusterSubmitter(opts RaftMultiShardClusterSubmitterOptions) (*RaftMultiShardClusterSubmitter, error) {
+	if len(opts.Groups) == 0 {
+		return nil, errors.New("mongogateway: RaftMultiShardClusterSubmitter requires at least one RaftShardGroup")
+	}
+	s := &RaftMultiShardClusterSubmitter{
+		groups:         make(map[string]*RaftShardGroup, len(opts.Groups)),
+		groupOrder:     make([]string, 0, len(opts.Groups)),
+		routes:         make(map[string]string, len(opts.Routes)),
+		databaseGroups: make(map[string][]string, len(opts.DatabaseGroups)),
+		store:          opts.CoordinatorStore,
+		confirmed:      make(map[string]map[string]bool),
+	}
+
+	for _, g := range opts.Groups {
+		if g == nil || strings.TrimSpace(g.GroupID) == "" {
+			return nil, errors.New("mongogateway: RaftShardGroup requires a non-empty GroupID")
+		}
+		if _, dup := s.groups[g.GroupID]; dup {
+			return nil, fmt.Errorf("mongogateway: duplicate RaftShardGroup %q", g.GroupID)
+		}
+		if g.Participant == nil {
+			groupRef := g
+			g.Participant = raftcluster.NewShard2PCParticipant(raftcluster.Shard2PCParticipantOptions{
+				GroupID: groupRef.GroupID,
+				ManagerFn: func() *collections.CollectionManager {
+					leader, _, err := groupRef.ResolveLeader(context.Background())
+					if err != nil || leader == nil {
+						return nil
+					}
+					return leader.Manager
+				},
+				TermFn: func() uint64 {
+					_, term, err := groupRef.ResolveLeader(context.Background())
+					if err != nil {
+						return 0
+					}
+					return term
+				},
+				IsLeaderFn: func() bool {
+					leader, _, err := groupRef.ResolveLeader(context.Background())
+					return err == nil && leader != nil
+				},
+				CommitFn: func(ctx context.Context, writes []raftcluster.Shard2PCWrite) error {
+					return s.replicateShard2PCWrites(ctx, groupRef, writes)
+				},
+			})
+		}
+		s.groups[g.GroupID] = g
+		s.groupOrder = append(s.groupOrder, g.GroupID)
+	}
+	sort.Strings(s.groupOrder)
+
+	for k, v := range opts.Routes {
+		s.routes[k] = v
+	}
+	for db, gs := range opts.DatabaseGroups {
+		cp := make([]string, len(gs))
+		copy(cp, gs)
+		sort.Strings(cp)
+		s.databaseGroups[db] = cp
+	}
+
+	if s.store != nil {
+		reaper, err := raftcluster.NewTwoPCRecoveryReaper(raftcluster.TwoPCRecoveryReaperOptions{
+			Store:    s.store,
+			Driver:   s,
+			Interval: opts.ReaperInterval,
+			OnError:  opts.OnReaperError,
+		})
+		if err != nil {
+			return nil, err
+		}
+		s.reaper = reaper
+		if opts.StartReaper {
+			s.reaper.Start(context.Background())
+		}
+	}
+
+	return s, nil
+}
+
+// StartReaper starts the background TwoPCRecoveryReaper if configured.
+func (s *RaftMultiShardClusterSubmitter) StartReaper(ctx context.Context) {
+	if s == nil || s.reaper == nil {
+		return
+	}
+	s.reaper.Start(ctx)
+}
+
+// Reaper returns the underlying TwoPCRecoveryReaper, if configured.
+func (s *RaftMultiShardClusterSubmitter) Reaper() *raftcluster.TwoPCRecoveryReaper {
+	if s == nil {
+		return nil
+	}
+	return s.reaper
+}
+
+// CoordinatorStore returns the durable TwoPCCoordinatorStore, if configured.
+func (s *RaftMultiShardClusterSubmitter) CoordinatorStore() *raftcluster.TwoPCCoordinatorStore {
+	if s == nil {
+		return nil
+	}
+	return s.store
+}
+
+// Close stops the background recovery reaper (does not close the caller-owned
+// CoordinatorStore or Raft groups so callers control lifecycle cleanly).
+func (s *RaftMultiShardClusterSubmitter) Close() error {
+	if s == nil || s.reaper == nil {
+		return nil
+	}
+	return s.reaper.Close()
+}
+
+// SetRoute updates or adds a "db.collection" -> groupID routing entry.
+func (s *RaftMultiShardClusterSubmitter) SetRoute(dbName, collection, groupID string) {
+	s.mu.Lock()
+	s.routes[dbName+"."+collection] = groupID
+	s.mu.Unlock()
+}
+
+func (s *RaftMultiShardClusterSubmitter) group(groupID string) (*RaftShardGroup, error) {
+	s.mu.RLock()
+	g, ok := s.groups[groupID]
+	s.mu.RUnlock()
+	if !ok || g == nil {
+		return nil, fmt.Errorf("mongogateway: unknown Raft shard group %q", groupID)
+	}
+	return g, nil
+}
+
+// --- treenativewire.ClusterSubmitter & ClusterAdmissionProvider ---
+
+// ClusterAdmissionStatus reports writable leader status when at least one
+// configured shard group currently has an active Raft leader.
+func (s *RaftMultiShardClusterSubmitter) ClusterAdmissionStatus(ctx context.Context) (treenativewire.ClusterAdmissionStatus, error) {
+	if s == nil {
+		return treenativewire.ClusterUnavailableAdmission("submitter is nil"), nil
+	}
+	s.mu.RLock()
+	order := append([]string(nil), s.groupOrder...)
+	s.mu.RUnlock()
+
+	for _, gid := range order {
+		g, err := s.group(gid)
+		if err != nil {
+			continue
+		}
+		if leader, _, err := g.ResolveLeader(ctx); err == nil && leader != nil {
+			return treenativewire.ClusterLeaderAdmission(), nil
+		}
+	}
+	return treenativewire.ClusterUnavailableAdmission("no active Raft shard leaders"), nil
+}
+
+// SubmitCommandEntryV1 submits a deterministic command entry to the first
+// available shard group leader (or the group referenced in the entry).
+func (s *RaftMultiShardClusterSubmitter) SubmitCommandEntryV1(ctx context.Context, entry []byte, metadata treenativewire.ClusterRequestMetadata) (treenativewire.ClusterSubmitResult, error) {
+	if s == nil {
+		return treenativewire.ClusterSubmitResult{}, errors.New("mongogateway: RaftMultiShardClusterSubmitter is nil")
+	}
+	s.mu.RLock()
+	order := append([]string(nil), s.groupOrder...)
+	s.mu.RUnlock()
+
+	for _, gid := range order {
+		g, err := s.group(gid)
+		if err != nil {
+			continue
+		}
+		leader, _, err := g.ResolveLeader(ctx)
+		if err != nil || leader == nil || leader.Submitter == nil {
+			continue
+		}
+		res, err := leader.Submitter.SubmitCommandEntryV1(ctx, entry, metadata)
+		if err != nil {
+			return treenativewire.ClusterSubmitResult{}, err
+		}
+		return treenativewire.ClusterSubmitResult{
+			ActualAck:            res.ActualAck,
+			CommittedRecoverable: res.CommittedRecoverable,
+			CommittedApplied:     res.CommittedApplied,
+			CatalogVersion:       res.CatalogVersion,
+			HasCatalogVersion:    res.HasCatalogVersion,
+		}, nil
+	}
+	return treenativewire.ClusterSubmitResult{}, ErrClusterTxnSteppedDown
+}
+
+// --- ClusterMultiShardTxnProvider ---
+
+// ResolveRouteGroup resolves (dbName, collection) to its owning Raft groupID
+// and live leadership term.
+func (s *RaftMultiShardClusterSubmitter) ResolveRouteGroup(ctx context.Context, dbName, collection string) (string, uint64, error) {
+	s.mu.RLock()
+	gid, ok := s.routes[dbName+"."+collection]
+	s.mu.RUnlock()
+	if !ok {
+		return "", 0, fmt.Errorf("mongogateway: no route for %s.%s", dbName, collection)
+	}
+	g, err := s.group(gid)
+	if err != nil {
+		return "", 0, err
+	}
+	_, term, err := g.ResolveLeader(ctx)
+	if err != nil {
+		return "", 0, err
+	}
+	return gid, term, nil
+}
+
+// GetShardDocument reads the current committed document from the owning Raft
+// group's current leader CollectionManager.
+func (s *RaftMultiShardClusterSubmitter) GetShardDocument(ctx context.Context, groupID, collection string, docID []byte) ([]byte, bool, error) {
+	g, err := s.group(groupID)
+	if err != nil {
+		return nil, false, err
+	}
+	leader, _, err := g.ResolveLeader(ctx)
+	if err != nil {
+		return nil, false, err
+	}
+	if leader.Manager == nil {
+		return nil, false, fmt.Errorf("mongogateway: group %q leader has nil CollectionManager", groupID)
+	}
+	col, err := leader.Manager.OpenCollection(collection)
+	if err != nil {
+		if errors.Is(err, collections.ErrCollectionNotFound) {
+			return nil, false, nil
+		}
+		return nil, false, err
+	}
+	doc, found, err := col.GetInto(docID, nil)
+	if err != nil {
+		return nil, false, err
+	}
+	if !found {
+		return nil, false, nil
+	}
+	return doc, true, nil
+}
+
+// PrepareShardTransaction executes Phase-1 prepare on groupID's
+// Shard2PCParticipant after verifying live leadership and term.
+func (s *RaftMultiShardClusterSubmitter) PrepareShardTransaction(ctx context.Context, txnID, groupID string, expectedTerm uint64, writes []ClusterTxnWrite) (ShardPrepareReceipt, error) {
+	g, err := s.group(groupID)
+	if err != nil {
+		return ShardPrepareReceipt{}, err
+	}
+	if _, _, err := g.ResolveLeader(ctx); err != nil {
+		return ShardPrepareReceipt{}, ErrClusterTxnSteppedDown
+	}
+
+	converted := make([]raftcluster.Shard2PCWrite, len(writes))
+	for i, w := range writes {
+		converted[i] = raftcluster.Shard2PCWrite{
+			Collection:           w.Collection,
+			DocumentID:           w.DocumentID,
+			Document:             w.Document,
+			Op:                   toRaftShard2PCWriteOp(w.Op),
+			HasExpectedPrev:      w.HasExpectedPrev,
+			ExpectedPrevFound:    w.ExpectedPrevFound,
+			ExpectedPrevDocument: w.ExpectedPrevDocument,
+		}
+	}
+
+	rcpt, err := g.Participant.Prepare(ctx, txnID, expectedTerm, converted)
+	if err != nil {
+		if errors.Is(err, raftcluster.ErrNotLeader) || errors.Is(err, raftcluster.ErrTwoPCStaleTerm) {
+			return ShardPrepareReceipt{}, fmt.Errorf("%w: %v", ErrClusterTxnSteppedDown, err)
+		}
+		return ShardPrepareReceipt{}, err
+	}
+	return ShardPrepareReceipt{
+		GroupID:     rcpt.GroupID,
+		Term:        rcpt.Term,
+		PrepareLSN:  rcpt.PrepareLSN,
+		CommitToken: rcpt.CommitToken,
+	}, nil
+}
+
+func toRaftShard2PCWriteOp(op ClusterTxnWriteOp) raftcluster.Shard2PCWriteOp {
+	switch op {
+	case ClusterTxnWritePut:
+		return raftcluster.Shard2PCWritePut
+	case ClusterTxnWriteDelete:
+		return raftcluster.Shard2PCWriteDelete
+	case ClusterTxnWriteUpdate:
+		return raftcluster.Shard2PCWriteUpdate
+	case ClusterTxnWriteInsert:
+		return raftcluster.Shard2PCWriteInsert
+	default:
+		return raftcluster.Shard2PCWritePut
+	}
+}
+
+// RecordCoordinatorDecision durably records the 2PC decision in
+// TwoPCCoordinatorStore before Phase-2 commit/abort executes.
+func (s *RaftMultiShardClusterSubmitter) RecordCoordinatorDecision(ctx context.Context, txnID string, decision CoordinatorTxnDecision, participants []ShardParticipant) error {
+	if s.store == nil {
+		return nil
+	}
+	var raftDec raftcluster.TwoPCDecision
+	switch decision {
+	case DecisionAbort:
+		raftDec = raftcluster.DecisionAbort
+	case DecisionCommit:
+		raftDec = raftcluster.DecisionCommit
+	default:
+		return raftcluster.ErrTwoPCInvalidDecision
+	}
+	parts := make([]raftcluster.TwoPCParticipant, len(participants))
+	for i, p := range participants {
+		parts[i] = raftcluster.TwoPCParticipant{
+			GroupID:     p.GroupID,
+			Term:        p.Term,
+			PrepareLSN:  p.PrepareLSN,
+			CommitToken: p.CommitToken,
+		}
+	}
+	return s.store.RecordDecision(ctx, txnID, raftDec, parts)
+}
+
+// CommitShardTransaction executes Phase-2 commit on groupID's participant,
+// replicating writes through the shard's Raft SingleGroupSubmitter.
+func (s *RaftMultiShardClusterSubmitter) CommitShardTransaction(ctx context.Context, txnID, groupID string, commitToken uint64) error {
+	g, err := s.group(groupID)
+	if err != nil {
+		return err
+	}
+	if err := g.Participant.Commit(ctx, txnID, commitToken); err != nil {
+		if errors.Is(err, raftcluster.ErrNotLeader) || errors.Is(err, raftcluster.ErrAdmissionUnavailable) {
+			return fmt.Errorf("%w: %v", ErrClusterTxnSteppedDown, err)
+		}
+		return err
+	}
+	s.noteParticipantConverged(ctx, txnID, groupID)
+	return nil
+}
+
+// AbortShardTransaction executes Phase-2 abort on groupID's participant.
+func (s *RaftMultiShardClusterSubmitter) AbortShardTransaction(ctx context.Context, txnID, groupID string) error {
+	g, err := s.group(groupID)
+	if err != nil {
+		return err
+	}
+	if err := g.Participant.Abort(ctx, txnID); err != nil {
+		return err
+	}
+	s.noteParticipantConverged(ctx, txnID, groupID)
+	return nil
+}
+
+// CommitShard implements raftcluster.TwoPCParticipantDriver.
+func (s *RaftMultiShardClusterSubmitter) CommitShard(ctx context.Context, txnID, groupID string, commitToken uint64) error {
+	return s.CommitShardTransaction(ctx, txnID, groupID, commitToken)
+}
+
+// AbortShard implements raftcluster.TwoPCParticipantDriver.
+func (s *RaftMultiShardClusterSubmitter) AbortShard(ctx context.Context, txnID, groupID string) error {
+	return s.AbortShardTransaction(ctx, txnID, groupID)
+}
+
+func (s *RaftMultiShardClusterSubmitter) noteParticipantConverged(ctx context.Context, txnID, groupID string) {
+	if s.store == nil {
+		return
+	}
+	rec, ok := s.store.Get(txnID)
+	if !ok || rec.Resolved {
+		return
+	}
+	s.convMu.Lock()
+	doneMap, exists := s.confirmed[txnID]
+	if !exists {
+		doneMap = make(map[string]bool, len(rec.Participants))
+		s.confirmed[txnID] = doneMap
+	}
+	doneMap[groupID] = true
+	allDone := true
+	for _, p := range rec.Participants {
+		if !doneMap[p.GroupID] {
+			allDone = false
+			break
+		}
+	}
+	if allDone {
+		delete(s.confirmed, txnID)
+	}
+	s.convMu.Unlock()
+
+	if allDone {
+		_ = s.store.MarkResolved(context.WithoutCancel(ctx), txnID)
+	}
+}
+
+// replicateShard2PCWrites encodes and submits each prepared write through the
+// shard's active Raft leader SingleGroupSubmitter so every mutation is
+// replicated via Raft consensus and applied deterministically on all replicas.
+func (s *RaftMultiShardClusterSubmitter) replicateShard2PCWrites(ctx context.Context, g *RaftShardGroup, writes []raftcluster.Shard2PCWrite) error {
+	if len(writes) == 0 {
+		return nil
+	}
+	leader, _, err := g.ResolveLeader(ctx)
+	if err != nil {
+		return err
+	}
+	if leader.Submitter == nil {
+		return fmt.Errorf("mongogateway: group %q leader has nil SingleGroupSubmitter", g.GroupID)
+	}
+
+	txnID := raftcluster.TwoPCTxnIDFromContext(ctx)
+	txnDigest := sha256.Sum256([]byte(txnID))
+
+	// Ensure every target collection exists on the Raft group.
+	ensuredCols := make(map[string]struct{}, len(writes))
+	for _, w := range writes {
+		if _, ok := ensuredCols[w.Collection]; ok {
+			continue
+		}
+		ensuredCols[w.Collection] = struct{}{}
+		if leader.Manager != nil {
+			if _, openErr := leader.Manager.OpenCollection(w.Collection); openErr == nil {
+				continue
+			} else if !errors.Is(openErr, collections.ErrCollectionNotFound) {
+				return openErr
+			}
+		}
+		idemKey := []byte(fmt.Sprintf("twopc/create/%s/%x/%s", g.GroupID, txnDigest[:8], w.Collection))
+		if len(idemKey) > raftentry.MaxIdempotencyKeyBytesV1 {
+			colDigest := sha256.Sum256([]byte(w.Collection))
+			idemKey = []byte(fmt.Sprintf("twopc/create/%s/%x/%x", g.GroupID, txnDigest[:8], colDigest[:8]))
+		}
+		if err := submitRaftCreateCollection(ctx, leader, w.Collection, idemKey); err != nil {
+			if !errors.Is(err, collections.ErrCollectionExists) && !strings.Contains(err.Error(), "already exists") {
+				return err
+			}
+		}
+	}
+
+	for idx, w := range writes {
+		idemKey := []byte(fmt.Sprintf("twopc/op/%s/%x/%d", g.GroupID, txnDigest[:12], idx))
+		if err := submitRaftShard2PCWrite(ctx, leader, w, idemKey); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func leaderCatalogVersion(ctx context.Context, leader *RaftShardReplica) (uint64, error) {
+	if leader.CatalogVersion != nil {
+		v, ok, err := leader.CatalogVersion(ctx)
+		if err != nil {
+			return 0, err
+		}
+		if ok {
+			return v, nil
+		}
+	}
+	return 0, nil
+}
+
+func submitRaftCreateCollection(ctx context.Context, leader *RaftShardReplica, colName string, idemKey []byte) error {
+	meta := collections.CollectionMeta{
+		Name: colName,
+		Options: collections.CollectionOptions{
+			DocumentFormat: collections.DocumentFormatBSON,
+		},
+	}
+	for attempt := 0; attempt < 4; attempt++ {
+		catVer, err := leaderCatalogVersion(ctx, leader)
+		if err != nil {
+			return err
+		}
+		sections := []iwire.Section{
+			{ID: iwire.SectionCommandHeader, Bytes: iwire.AppendCommandHeader(nil, iwire.CommandHeader{ID: iwire.CommandCreateCollection, Version: 1})},
+			{ID: iwire.SectionIdempotencyKey, Bytes: idemKey},
+			{ID: iwire.SectionExpectedCatalogVersion, Bytes: binary.AppendUvarint(nil, catVer)},
+			clusterCollectionMetaSection(meta),
+		}
+		validated, err := iwire.MustV1Registry().ValidateRequestSections(sections)
+		if err != nil {
+			return err
+		}
+		entry, err := iwire.AppendDeterministicEntry(nil, validated)
+		if err != nil {
+			return err
+		}
+		_, err = leader.Submitter.SubmitCommandEntryV1(ctx, entry, raftentry.RequestMetadataV1{
+			AckPolicy: iwire.AckRaftCommitted,
+		})
+		if err == nil {
+			return nil
+		}
+		if errors.Is(err, raftcluster.ErrCatalogVersionMismatch) {
+			continue
+		}
+		return err
+	}
+	return raftcluster.ErrCatalogVersionMismatch
+}
+
+func submitRaftShard2PCWrite(ctx context.Context, leader *RaftShardReplica, w raftcluster.Shard2PCWrite, idemKey []byte) error {
+	for attempt := 0; attempt < 4; attempt++ {
+		catVer, err := leaderCatalogVersion(ctx, leader)
+		if err != nil {
+			return err
+		}
+
+		var cmdID iwire.CommandID
+		var payload []iwire.Section
+		switch w.Op {
+		case raftcluster.Shard2PCWriteInsert:
+			cmdID = iwire.CommandInsertBatch
+			payload = []iwire.Section{
+				clusterDocumentFormatSection(collections.DocumentFormatBSON),
+				{ID: iwire.SectionDocumentIDs, Bytes: iwire.AppendByteVector(nil, w.DocumentID)},
+				{ID: iwire.SectionDocuments, Bytes: iwire.AppendByteVector(nil, w.Document)},
+			}
+		case raftcluster.Shard2PCWriteDelete:
+			cmdID = iwire.CommandDeleteBatch
+			payload = []iwire.Section{
+				{ID: iwire.SectionDocumentIDs, Bytes: iwire.AppendByteVector(nil, w.DocumentID)},
+			}
+		case raftcluster.Shard2PCWritePut, raftcluster.Shard2PCWriteUpdate:
+			exists := false
+			if leader.Manager != nil {
+				if col, openErr := leader.Manager.OpenCollection(w.Collection); openErr == nil && col != nil {
+					if _, found, getErr := col.GetInto(w.DocumentID, nil); getErr == nil && found {
+						exists = true
+					}
+				}
+			}
+			if exists {
+				cmdID = iwire.CommandReplaceBatch
+				payload = []iwire.Section{
+					clusterDocumentFormatSection(collections.DocumentFormatBSON),
+					{ID: iwire.SectionDocumentIDs, Bytes: iwire.AppendByteVector(nil, w.DocumentID)},
+					{ID: iwire.SectionDocuments, Bytes: iwire.AppendByteVector(nil, w.Document)},
+					{ID: iwire.SectionReplacementMode, Bytes: binary.AppendUvarint(nil, 1)},
+				}
+			} else {
+				cmdID = iwire.CommandInsertBatch
+				payload = []iwire.Section{
+					clusterDocumentFormatSection(collections.DocumentFormatBSON),
+					{ID: iwire.SectionDocumentIDs, Bytes: iwire.AppendByteVector(nil, w.DocumentID)},
+					{ID: iwire.SectionDocuments, Bytes: iwire.AppendByteVector(nil, w.Document)},
+				}
+			}
+		default:
+			return fmt.Errorf("mongogateway: unsupported 2pc write op %d", w.Op)
+		}
+
+		sections := make([]iwire.Section, 0, 4+len(payload))
+		sections = append(sections,
+			iwire.Section{ID: iwire.SectionCommandHeader, Bytes: iwire.AppendCommandHeader(nil, iwire.CommandHeader{ID: cmdID, Version: 1})},
+			iwire.Section{ID: iwire.SectionIdempotencyKey, Bytes: idemKey},
+			iwire.Section{ID: iwire.SectionExpectedCatalogVersion, Bytes: binary.AppendUvarint(nil, catVer)},
+			clusterCollectionNameRefSection(w.Collection),
+		)
+		sections = append(sections, payload...)
+
+		validated, err := iwire.MustV1Registry().ValidateRequestSections(sections)
+		if err != nil {
+			return err
+		}
+		entry, err := iwire.AppendDeterministicEntry(nil, validated)
+		if err != nil {
+			return err
+		}
+		_, err = leader.Submitter.SubmitCommandEntryV1(ctx, entry, raftentry.RequestMetadataV1{
+			AckPolicy: iwire.AckRaftCommitted,
+		})
+		if err == nil {
+			return nil
+		}
+		if errors.Is(err, raftcluster.ErrCatalogVersionMismatch) {
+			continue
+		}
+		return err
+	}
+	return raftcluster.ErrCatalogVersionMismatch
+}
+
+// --- ClusterMultiGroupChangeStreamProvider ---
+
+// ListDatabaseGroups returns the sorted list of Raft shard group IDs owning
+// collections in dbName.
+func (s *RaftMultiShardClusterSubmitter) ListDatabaseGroups(_ context.Context, dbName string) ([]string, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if gs, ok := s.databaseGroups[dbName]; ok && len(gs) > 0 {
+		out := make([]string, len(gs))
+		copy(out, gs)
+		return out, nil
+	}
+	out := make([]string, len(s.groupOrder))
+	copy(out, s.groupOrder)
+	return out, nil
+}
+
+// OpenGroupChangeStream opens a real *collections.ChangeStream on groupID's
+// current Raft leader CollectionManager and wraps it so any leader step-down
+// fails closed with ErrClusterTxnSteppedDown (triggering seamless reconnect
+// onto the new leader using the v2 composite resume token).
+func (s *RaftMultiShardClusterSubmitter) OpenGroupChangeStream(ctx context.Context, groupID, dbName, collection string, resumeAfter []byte, fullDocument string) (GroupChangeStreamSource, error) {
+	g, err := s.group(groupID)
+	if err != nil {
+		return nil, err
+	}
+	leader, term, err := g.ResolveLeader(ctx)
+	if err != nil {
+		return nil, ErrClusterTxnSteppedDown
+	}
+	if leader.Manager == nil {
+		return nil, fmt.Errorf("mongogateway: group %q leader has nil CollectionManager", groupID)
+	}
+
+	watchOpts := collections.WatchOptions{
+		FullDocument: fullDocument,
+	}
+	if collection != "" {
+		colName, err := gatewayCollectionName(dbName, collection)
+		if err != nil {
+			return nil, err
+		}
+		watchOpts.Collection = colName
+	} else if dbName != "" {
+		watchOpts.CollectionPrefix = dbName + "."
+	}
+	if len(resumeAfter) > 0 {
+		tok, err := collections.ParseChangeResumeTokenBytes(resumeAfter)
+		if err != nil {
+			return nil, err
+		}
+		watchOpts.ResumeAfter = &tok
+	}
+
+	cs, err := leader.Manager.Watch(ctx, watchOpts)
+	if err != nil {
+		return nil, err
+	}
+	return &raftLeaderChangeStreamSource{
+		groupID:     groupID,
+		leader:      leader,
+		initialTerm: term,
+		stream:      cs,
+	}, nil
+}
+
+type raftLeaderChangeStreamSource struct {
+	groupID     string
+	leader      *RaftShardReplica
+	initialTerm uint64
+	stream      *collections.ChangeStream
+
+	mu     sync.Mutex
+	closed bool
+}
+
+func (r *raftLeaderChangeStreamSource) checkLeader(ctx context.Context) error {
+	r.mu.Lock()
+	closed := r.closed
+	r.mu.Unlock()
+	if closed {
+		return collections.ErrChangeStreamClosed
+	}
+	if r.leader == nil || r.leader.Provider == nil {
+		return nil
+	}
+	status, err := r.leader.Provider.ClusterAdmissionStatus(ctx)
+	if err != nil || !status.Leader {
+		_ = r.Close()
+		return ErrClusterTxnSteppedDown
+	}
+	if curTerm := r.leader.Provider.CurrentTerm(); r.initialTerm != 0 && curTerm != 0 && curTerm != r.initialTerm {
+		_ = r.Close()
+		return ErrClusterTxnSteppedDown
+	}
+	return nil
+}
+
+func (r *raftLeaderChangeStreamSource) TryNext() (collections.ChangeEvent, bool, error) {
+	if err := r.checkLeader(context.Background()); err != nil {
+		return collections.ChangeEvent{}, false, err
+	}
+	ev, ok, err := r.stream.TryNext()
+	if err != nil {
+		return collections.ChangeEvent{}, false, err
+	}
+	if !ok {
+		return collections.ChangeEvent{}, false, nil
+	}
+	return r.materializeEvent(ev)
+}
+
+func (r *raftLeaderChangeStreamSource) Next(ctx context.Context) (collections.ChangeEvent, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	for {
+		if err := r.checkLeader(ctx); err != nil {
+			return collections.ChangeEvent{}, err
+		}
+		ev, ok, err := r.stream.TryNext()
+		if err != nil {
+			return collections.ChangeEvent{}, err
+		}
+		if ok {
+			ev, _, matErr := r.materializeEvent(ev)
+			return ev, matErr
+		}
+		stepCtx, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
+		ev, err = r.stream.Next(stepCtx)
+		cancel()
+		if err == nil {
+			ev, _, matErr := r.materializeEvent(ev)
+			return ev, matErr
+		}
+		if errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil {
+			continue
+		}
+		if ctx.Err() != nil {
+			return collections.ChangeEvent{}, ctx.Err()
+		}
+		return collections.ChangeEvent{}, err
+	}
+}
+
+func (r *raftLeaderChangeStreamSource) materializeEvent(ev collections.ChangeEvent) (collections.ChangeEvent, bool, error) {
+	if len(ev.FullDocument) > 0 && ev.DocumentFormat == collections.DocumentFormatTemplateV1 && r.leader != nil && r.leader.Manager != nil {
+		col, err := r.leader.Manager.OpenCollection(ev.Collection)
+		if err != nil {
+			return collections.ChangeEvent{}, false, err
+		}
+		// Materialize template document into standard BSON/JSON via collection lookup.
+		if doc, err := col.Get(ev.DocumentID); err == nil && len(doc) > 0 {
+			ev.FullDocument = doc
+			ev.DocumentFormat = col.MetaView().Options.DocumentFormat
+		}
+	}
+	return ev, true, nil
+}
+
+func (r *raftLeaderChangeStreamSource) ResumeToken() collections.ChangeResumeToken {
+	return r.stream.ResumeToken()
+}
+
+func (r *raftLeaderChangeStreamSource) LatestScannedToken() collections.ChangeResumeToken {
+	return r.stream.LatestScannedToken()
+}
+
+func (r *raftLeaderChangeStreamSource) Close() error {
+	r.mu.Lock()
+	if r.closed {
+		r.mu.Unlock()
+		return nil
+	}
+	r.closed = true
+	r.mu.Unlock()
+	if r.stream != nil {
+		return r.stream.Close()
+	}
+	return nil
+}

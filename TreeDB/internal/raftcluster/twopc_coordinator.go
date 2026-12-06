@@ -1,0 +1,1138 @@
+package raftcluster
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"hash/crc32"
+	"io"
+	"os"
+	"path/filepath"
+	"sort"
+	"sync"
+	"time"
+
+	"github.com/snissn/gomap/TreeDB/collections"
+)
+
+var (
+	// ErrTwoPCStoreClosed is returned when operating on a closed TwoPCCoordinatorStore.
+	ErrTwoPCStoreClosed = errors.New("raftcluster: 2pc coordinator store closed")
+	// ErrTwoPCConflictingDecision is returned when attempting to record a
+	// decision that conflicts with an already durable decision for the same txnID.
+	ErrTwoPCConflictingDecision = errors.New("raftcluster: 2pc conflicting decision for transaction")
+	// ErrTwoPCInvalidTxnID is returned when a 2PC operation receives an empty txnID.
+	ErrTwoPCInvalidTxnID = errors.New("raftcluster: 2pc transaction id is required")
+	// ErrTwoPCInvalidDecision is returned when a 2PC decision value is unknown.
+	ErrTwoPCInvalidDecision = errors.New("raftcluster: 2pc invalid decision")
+	// ErrTwoPCCommitTokenMismatch is returned when Commit is invoked with a
+	// commit token that does not match the prepared receipt.
+	ErrTwoPCCommitTokenMismatch = errors.New("raftcluster: 2pc commit token mismatch")
+	// ErrTwoPCNotPrepared is returned when Commit is invoked for an unknown or
+	// unprepared transaction.
+	ErrTwoPCNotPrepared = errors.New("raftcluster: 2pc transaction not prepared")
+	// ErrTwoPCAlreadyAborted is returned when Prepare or Commit is invoked for a
+	// transaction that has already been aborted.
+	ErrTwoPCAlreadyAborted = errors.New("raftcluster: 2pc transaction already aborted")
+	// ErrTwoPCAlreadyCommitted is returned when Abort is invoked for a
+	// transaction that has already been committed.
+	ErrTwoPCAlreadyCommitted = errors.New("raftcluster: 2pc transaction already committed")
+	// ErrTwoPCStaleTerm is returned when Prepare observes a leadership term that
+	// does not match the caller's expected term.
+	ErrTwoPCStaleTerm = errors.New("raftcluster: 2pc stale leadership term")
+	// ErrTwoPCCorruptLog is returned when a non-tail entry in the coordinator
+	// decision log fails CRC32 or JSON validation.
+	ErrTwoPCCorruptLog = errors.New("raftcluster: 2pc coordinator log corrupted")
+)
+
+// CurrentTerm returns the live HashiCorp Raft term for p, or 0 when unavailable.
+func (p *HashicorpRaftProvider) CurrentTerm() uint64 {
+	if p == nil || p.raft == nil {
+		return 0
+	}
+	return p.raft.CurrentTerm()
+}
+
+// TwoPCDecision identifies the durable coordinator decision for a cross-shard
+// 2PC transaction.
+type TwoPCDecision uint8
+
+const (
+	// DecisionAbort indicates the coordinator decided to abort the transaction.
+	DecisionAbort TwoPCDecision = 1
+	// DecisionCommit indicates the coordinator durably decided to commit the
+	// transaction; Phase-2 commits must be driven to convergence.
+	DecisionCommit TwoPCDecision = 2
+)
+
+// String returns a human-readable representation of d.
+func (d TwoPCDecision) String() string {
+	switch d {
+	case DecisionAbort:
+		return "abort"
+	case DecisionCommit:
+		return "commit"
+	default:
+		return fmt.Sprintf("unknown(%d)", uint8(d))
+	}
+}
+
+func validTwoPCDecision(d TwoPCDecision) bool {
+	return d == DecisionAbort || d == DecisionCommit
+}
+
+// TwoPCParticipant identifies one participating Raft group in a coordinator
+// decision record.
+type TwoPCParticipant struct {
+	GroupID     string `json:"group_id"`
+	Term        uint64 `json:"term"`
+	PrepareLSN  uint64 `json:"prepare_lsn"`
+	CommitToken uint64 `json:"commit_token"`
+}
+
+// TwoPCRecord is the durable state of one cross-shard 2PC transaction in
+// TwoPCCoordinatorStore.
+type TwoPCRecord struct {
+	TxnID        string             `json:"txn_id"`
+	Decision     TwoPCDecision      `json:"decision"`
+	Participants []TwoPCParticipant `json:"participants"`
+	Resolved     bool               `json:"resolved"`
+	CreatedAt    time.Time          `json:"created_at"`
+	UpdatedAt    time.Time          `json:"updated_at"`
+}
+
+// Clone returns an independent copy of r.
+func (r TwoPCRecord) Clone() TwoPCRecord {
+	if len(r.Participants) > 0 {
+		cp := make([]TwoPCParticipant, len(r.Participants))
+		copy(cp, r.Participants)
+		r.Participants = cp
+	}
+	return r
+}
+
+type twoPCLogEnvelope struct {
+	Op      string          `json:"op"`
+	Payload json.RawMessage `json:"payload"`
+	CRC32   uint32          `json:"crc32"`
+}
+
+type twoPCResolvePayload struct {
+	TxnID     string    `json:"txn_id"`
+	UpdatedAt time.Time `json:"updated_at"`
+}
+
+const (
+	twoPCLogOpDecision = "decision"
+	twoPCLogOpResolve  = "resolve"
+)
+
+// TwoPCCoordinatorStore is a durable, append-only checksummed JSONL decision
+// log for cross-shard 2PC transactions. Each RecordDecision and MarkResolved
+// fsyncs to disk so unresolved decisions survive coordinator restarts.
+type TwoPCCoordinatorStore struct {
+	mu      sync.Mutex
+	path    string
+	file    *os.File
+	closed  bool
+	records map[string]TwoPCRecord
+	now     func() time.Time
+}
+
+// OpenTwoPCCoordinatorStore opens or creates a durable 2PC decision log at path
+// and replays all valid checksummed records into memory. A truncated/torn final
+// line at EOF is safely truncated back to the last valid offset.
+func OpenTwoPCCoordinatorStore(path string) (*TwoPCCoordinatorStore, error) {
+	if path == "" {
+		return nil, errors.New("raftcluster: 2pc coordinator store path is required")
+	}
+	dir := filepath.Dir(path)
+	if dir != "" && dir != "." {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			return nil, fmt.Errorf("raftcluster: mkdir 2pc store dir: %w", err)
+		}
+	}
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return nil, fmt.Errorf("raftcluster: open 2pc store %q: %w", path, err)
+	}
+
+	s := &TwoPCCoordinatorStore{
+		path:    path,
+		file:    f,
+		records: make(map[string]TwoPCRecord),
+		now:     time.Now,
+	}
+	if err := s.replayLocked(); err != nil {
+		_ = f.Close()
+		return nil, err
+	}
+	return s, nil
+}
+
+func (s *TwoPCCoordinatorStore) replayLocked() error {
+	if _, err := s.file.Seek(0, io.SeekStart); err != nil {
+		return fmt.Errorf("raftcluster: seek 2pc store: %w", err)
+	}
+	reader := bufio.NewReader(s.file)
+	var validOffset int64
+	for {
+		line, err := reader.ReadBytes('\n')
+		if err != nil && !errors.Is(err, io.EOF) {
+			return fmt.Errorf("raftcluster: read 2pc store: %w", err)
+		}
+		if len(line) == 0 && errors.Is(err, io.EOF) {
+			break
+		}
+		atEOF := errors.Is(err, io.EOF)
+		trimmed := bytes.TrimSpace(line)
+		if len(trimmed) == 0 {
+			validOffset += int64(len(line))
+			if atEOF {
+				break
+			}
+			continue
+		}
+
+		// A line without a trailing newline at EOF may be a torn write.
+		if atEOF && line[len(line)-1] != '\n' {
+			if truncErr := s.file.Truncate(validOffset); truncErr != nil {
+				return fmt.Errorf("raftcluster: truncate torn 2pc tail: %w", truncErr)
+			}
+			break
+		}
+
+		var env twoPCLogEnvelope
+		if unmarshalErr := json.Unmarshal(trimmed, &env); unmarshalErr != nil {
+			if atEOF {
+				if truncErr := s.file.Truncate(validOffset); truncErr != nil {
+					return fmt.Errorf("raftcluster: truncate corrupt 2pc tail: %w", truncErr)
+				}
+				break
+			}
+			return fmt.Errorf("%w: invalid envelope at offset %d: %v", ErrTwoPCCorruptLog, validOffset, unmarshalErr)
+		}
+		if crc32.ChecksumIEEE(env.Payload) != env.CRC32 {
+			if atEOF {
+				if truncErr := s.file.Truncate(validOffset); truncErr != nil {
+					return fmt.Errorf("raftcluster: truncate bad-crc 2pc tail: %w", truncErr)
+				}
+				break
+			}
+			return fmt.Errorf("%w: crc32 mismatch at offset %d", ErrTwoPCCorruptLog, validOffset)
+		}
+
+		switch env.Op {
+		case twoPCLogOpDecision:
+			var rec TwoPCRecord
+			if uErr := json.Unmarshal(env.Payload, &rec); uErr != nil {
+				return fmt.Errorf("%w: decode decision at offset %d: %v", ErrTwoPCCorruptLog, validOffset, uErr)
+			}
+			if rec.TxnID == "" || !validTwoPCDecision(rec.Decision) {
+				return fmt.Errorf("%w: invalid decision record at offset %d", ErrTwoPCCorruptLog, validOffset)
+			}
+			if existing, exists := s.records[rec.TxnID]; exists {
+				// Preserve the first durable decision if a duplicate was logged.
+				if existing.Decision == rec.Decision {
+					if rec.Resolved {
+						existing.Resolved = true
+						existing.UpdatedAt = rec.UpdatedAt
+						s.records[rec.TxnID] = existing
+					}
+				}
+			} else {
+				s.records[rec.TxnID] = rec.Clone()
+			}
+		case twoPCLogOpResolve:
+			var res twoPCResolvePayload
+			if uErr := json.Unmarshal(env.Payload, &res); uErr != nil {
+				return fmt.Errorf("%w: decode resolve at offset %d: %v", ErrTwoPCCorruptLog, validOffset, uErr)
+			}
+			if rec, exists := s.records[res.TxnID]; exists {
+				rec.Resolved = true
+				if !res.UpdatedAt.IsZero() {
+					rec.UpdatedAt = res.UpdatedAt
+				}
+				s.records[res.TxnID] = rec
+			}
+		default:
+			return fmt.Errorf("%w: unknown log op %q at offset %d", ErrTwoPCCorruptLog, env.Op, validOffset)
+		}
+
+		validOffset += int64(len(line))
+		if atEOF {
+			break
+		}
+	}
+	if _, err := s.file.Seek(validOffset, io.SeekStart); err != nil {
+		return fmt.Errorf("raftcluster: seek 2pc store end: %w", err)
+	}
+	return nil
+}
+
+func (s *TwoPCCoordinatorStore) appendEntryLocked(op string, payload any) error {
+	payloadBytes, err := json.Marshal(payload)
+	if err != nil {
+		return fmt.Errorf("raftcluster: marshal 2pc payload: %w", err)
+	}
+	env := twoPCLogEnvelope{
+		Op:      op,
+		Payload: payloadBytes,
+		CRC32:   crc32.ChecksumIEEE(payloadBytes),
+	}
+	line, err := json.Marshal(env)
+	if err != nil {
+		return fmt.Errorf("raftcluster: marshal 2pc envelope: %w", err)
+	}
+	line = append(line, '\n')
+	if _, err := s.file.Write(line); err != nil {
+		return fmt.Errorf("raftcluster: write 2pc log: %w", err)
+	}
+	if err := s.file.Sync(); err != nil {
+		return fmt.Errorf("raftcluster: fsync 2pc log: %w", err)
+	}
+	return nil
+}
+
+// RecordDecision durably persists the coordinator decision for txnID.
+// Recording the same decision again is idempotent. Recording a conflicting
+// decision for an existing txnID fails with ErrTwoPCConflictingDecision.
+func (s *TwoPCCoordinatorStore) RecordDecision(ctx context.Context, txnID string, decision TwoPCDecision, participants []TwoPCParticipant) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if txnID == "" {
+		return ErrTwoPCInvalidTxnID
+	}
+	if !validTwoPCDecision(decision) {
+		return ErrTwoPCInvalidDecision
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed || s.file == nil {
+		return ErrTwoPCStoreClosed
+	}
+	if existing, ok := s.records[txnID]; ok {
+		if existing.Decision != decision {
+			return fmt.Errorf("%w: txn %q already recorded %s, cannot record %s",
+				ErrTwoPCConflictingDecision, txnID, existing.Decision, decision)
+		}
+		return nil
+	}
+
+	now := s.now().UTC()
+	parts := make([]TwoPCParticipant, len(participants))
+	copy(parts, participants)
+	rec := TwoPCRecord{
+		TxnID:        txnID,
+		Decision:     decision,
+		Participants: parts,
+		Resolved:     false,
+		CreatedAt:    now,
+		UpdatedAt:    now,
+	}
+	if err := s.appendEntryLocked(twoPCLogOpDecision, rec); err != nil {
+		return err
+	}
+	s.records[txnID] = rec
+	return nil
+}
+
+// MarkResolved durably marks txnID as converged across all participants so it
+// will no longer be returned by PendingRecoveries. Idempotent.
+func (s *TwoPCCoordinatorStore) MarkResolved(ctx context.Context, txnID string) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if txnID == "" {
+		return ErrTwoPCInvalidTxnID
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed || s.file == nil {
+		return ErrTwoPCStoreClosed
+	}
+	rec, ok := s.records[txnID]
+	if !ok || rec.Resolved {
+		return nil
+	}
+	now := s.now().UTC()
+	if err := s.appendEntryLocked(twoPCLogOpResolve, twoPCResolvePayload{
+		TxnID:     txnID,
+		UpdatedAt: now,
+	}); err != nil {
+		return err
+	}
+	rec.Resolved = true
+	rec.UpdatedAt = now
+	s.records[txnID] = rec
+	return nil
+}
+
+// Get returns the current durable record for txnID, if present.
+func (s *TwoPCCoordinatorStore) Get(txnID string) (TwoPCRecord, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	rec, ok := s.records[txnID]
+	if !ok {
+		return TwoPCRecord{}, false
+	}
+	return rec.Clone(), true
+}
+
+// PendingRecoveries returns all unresolved 2PC decision records sorted
+// deterministically by (CreatedAt, TxnID).
+func (s *TwoPCCoordinatorStore) PendingRecoveries() []TwoPCRecord {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make([]TwoPCRecord, 0, len(s.records))
+	for _, rec := range s.records {
+		if !rec.Resolved {
+			out = append(out, rec.Clone())
+		}
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if !out[i].CreatedAt.Equal(out[j].CreatedAt) {
+			return out[i].CreatedAt.Before(out[j].CreatedAt)
+		}
+		return out[i].TxnID < out[j].TxnID
+	})
+	return out
+}
+
+// Close flushes and closes the underlying log file. Idempotent.
+func (s *TwoPCCoordinatorStore) Close() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return nil
+	}
+	s.closed = true
+	if s.file == nil {
+		return nil
+	}
+	err := s.file.Close()
+	s.file = nil
+	return err
+}
+
+// --- Per-shard 2PC Participant ---
+
+// Shard2PCWriteOp identifies the mutation kind for a prepared write on a shard.
+type Shard2PCWriteOp uint8
+
+const (
+	// Shard2PCWritePut inserts or replaces a document.
+	Shard2PCWritePut Shard2PCWriteOp = iota + 1
+	// Shard2PCWriteDelete removes a document.
+	Shard2PCWriteDelete
+	// Shard2PCWriteUpdate replaces an existing document with update semantics.
+	Shard2PCWriteUpdate
+	// Shard2PCWriteInsert inserts a new document with strict duplicate-key checks.
+	Shard2PCWriteInsert
+)
+
+// Shard2PCWrite describes one document mutation in a shard's 2PC prepare batch.
+type Shard2PCWrite struct {
+	Collection           string
+	DocumentID           []byte
+	Document             []byte
+	Op                   Shard2PCWriteOp
+	HasExpectedPrev      bool
+	ExpectedPrevFound    bool
+	ExpectedPrevDocument []byte
+}
+
+func cloneShard2PCWrite(w Shard2PCWrite) Shard2PCWrite {
+	w.DocumentID = bytes.Clone(w.DocumentID)
+	w.Document = bytes.Clone(w.Document)
+	w.ExpectedPrevDocument = bytes.Clone(w.ExpectedPrevDocument)
+	return w
+}
+
+// Shard2PCPrepareReceipt is returned by Shard2PCParticipant.Prepare upon
+// acquiring per-key prepare locks and validating OCC preconditions.
+type Shard2PCPrepareReceipt struct {
+	GroupID     string
+	Term        uint64
+	PrepareLSN  uint64
+	CommitToken uint64
+}
+
+type twoPCTxnIDCtxKey struct{}
+
+// WithTwoPCTxnID attaches txnID to ctx so CommitFn implementations can derive
+// deterministic Raft idempotency keys.
+func WithTwoPCTxnID(ctx context.Context, txnID string) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, twoPCTxnIDCtxKey{}, txnID)
+}
+
+// TwoPCTxnIDFromContext extracts the 2PC txnID attached by Shard2PCParticipant.
+func TwoPCTxnIDFromContext(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	v, _ := ctx.Value(twoPCTxnIDCtxKey{}).(string)
+	return v
+}
+
+// Shard2PCParticipantOptions configures a per-shard Shard2PCParticipant.
+type Shard2PCParticipantOptions struct {
+	GroupID string
+	// Manager is the shard's live CollectionManager used for OCC precondition
+	// verification during Prepare and as the default atomic commit target when
+	// CommitFn is nil.
+	Manager *collections.CollectionManager
+	// ManagerFn optionally resolves the current leader's CollectionManager
+	// dynamically across Raft failovers. When non-nil, it takes precedence over
+	// Manager.
+	ManagerFn func() *collections.CollectionManager
+	// CommitFn optionally replicates and applies prepared writes through Raft.
+	// When nil, Commit applies writes atomically via Manager.BeginTransaction.
+	CommitFn func(ctx context.Context, writes []Shard2PCWrite) error
+	// TermFn optionally returns the shard's live Raft leadership term.
+	TermFn func() uint64
+	// IsLeaderFn optionally checks whether this shard currently has an active
+	// writable leader.
+	IsLeaderFn func() bool
+	// Now optionally overrides wall-clock time for deterministic TTL tests.
+	Now func() time.Time
+}
+
+type shardPreparedTxn struct {
+	receipt      Shard2PCPrepareReceipt
+	writes       []Shard2PCWrite
+	lockKeys     []string
+	preparedAt   time.Time
+	committingCh chan struct{}
+}
+
+// Shard2PCParticipant implements the per-shard 2PC state machine with per-key
+// prepare locking, OCC read-precondition validation, idempotent
+// Prepare/Commit/Abort, and stale prepared-lock expiration.
+type Shard2PCParticipant struct {
+	mu         sync.Mutex
+	groupID    string
+	manager    *collections.CollectionManager
+	managerFn  func() *collections.CollectionManager
+	commitFn   func(ctx context.Context, writes []Shard2PCWrite) error
+	termFn     func() uint64
+	isLeaderFn func() bool
+	now        func() time.Time
+
+	nextLSN   uint64
+	nextToken uint64
+	locks     map[string]string
+	prepared  map[string]*shardPreparedTxn
+	committed map[string]uint64
+	aborted   map[string]struct{}
+}
+
+// NewShard2PCParticipant constructs a new per-shard 2PC participant.
+func NewShard2PCParticipant(opts Shard2PCParticipantOptions) *Shard2PCParticipant {
+	nowFn := opts.Now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	return &Shard2PCParticipant{
+		groupID:    opts.GroupID,
+		manager:    opts.Manager,
+		managerFn:  opts.ManagerFn,
+		commitFn:   opts.CommitFn,
+		termFn:     opts.TermFn,
+		isLeaderFn: opts.IsLeaderFn,
+		now:        nowFn,
+		locks:      make(map[string]string),
+		prepared:   make(map[string]*shardPreparedTxn),
+		committed:  make(map[string]uint64),
+		aborted:    make(map[string]struct{}),
+	}
+}
+
+func shard2PCLockKey(collection string, docID []byte) string {
+	return collection + "\x00" + string(docID)
+}
+
+func (p *Shard2PCParticipant) liveManager() *collections.CollectionManager {
+	if p.managerFn != nil {
+		if mgr := p.managerFn(); mgr != nil {
+			return mgr
+		}
+	}
+	return p.manager
+}
+
+// Prepare validates leadership, term, per-key prepare locks, OCC read
+// preconditions, and Insert duplicate-key checks, then locks all touched keys
+// for txnID. Repeated Prepare calls for the same txnID are idempotent.
+func (p *Shard2PCParticipant) Prepare(ctx context.Context, txnID string, expectedTerm uint64, writes []Shard2PCWrite) (Shard2PCPrepareReceipt, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return Shard2PCPrepareReceipt{}, err
+	}
+	if txnID == "" {
+		return Shard2PCPrepareReceipt{}, ErrTwoPCInvalidTxnID
+	}
+
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	if p.isLeaderFn != nil && !p.isLeaderFn() {
+		return Shard2PCPrepareReceipt{}, ErrNotLeader
+	}
+	var curTerm uint64
+	if p.termFn != nil {
+		curTerm = p.termFn()
+		if expectedTerm != 0 && curTerm != 0 && curTerm != expectedTerm {
+			return Shard2PCPrepareReceipt{}, fmt.Errorf("%w: expected term %d, current term %d", ErrTwoPCStaleTerm, expectedTerm, curTerm)
+		}
+	}
+	if curTerm == 0 {
+		curTerm = expectedTerm
+	}
+
+	// Idempotent replay checks.
+	if existing, ok := p.prepared[txnID]; ok {
+		return existing.receipt, nil
+	}
+	if _, ok := p.aborted[txnID]; ok {
+		return Shard2PCPrepareReceipt{}, ErrTwoPCAlreadyAborted
+	}
+	if tok, ok := p.committed[txnID]; ok {
+		return Shard2PCPrepareReceipt{
+			GroupID:     p.groupID,
+			Term:        curTerm,
+			CommitToken: tok,
+		}, nil
+	}
+
+	// Collect unique lock keys and check for prepare-lock conflicts.
+	seenKeys := make(map[string]struct{}, len(writes))
+	lockKeys := make([]string, 0, len(writes))
+	for _, w := range writes {
+		key := shard2PCLockKey(w.Collection, w.DocumentID)
+		if owner, locked := p.locks[key]; locked && owner != txnID {
+			return Shard2PCPrepareReceipt{}, fmt.Errorf("%w: key %s/%x locked by txn %s", collections.ErrTxnConflict, w.Collection, w.DocumentID, owner)
+		}
+		if _, dup := seenKeys[key]; !dup {
+			seenKeys[key] = struct{}{}
+			lockKeys = append(lockKeys, key)
+		}
+	}
+
+	// Validate OCC preconditions and Insert duplicate-key checks against live CollectionManager.
+	mgr := p.liveManager()
+	if mgr != nil {
+		type keyBaseline struct {
+			committedFound bool
+			committedDoc   []byte
+			logicalExists  bool
+		}
+		baselines := make(map[string]*keyBaseline, len(lockKeys))
+		for _, w := range writes {
+			key := shard2PCLockKey(w.Collection, w.DocumentID)
+			b, loaded := baselines[key]
+			if !loaded {
+				liveDoc, liveFound, err := readLiveCollectionDoc(mgr, w.Collection, w.DocumentID)
+				if err != nil {
+					return Shard2PCPrepareReceipt{}, err
+				}
+				b = &keyBaseline{
+					committedFound: liveFound,
+					committedDoc:   liveDoc,
+					logicalExists:  liveFound,
+				}
+				baselines[key] = b
+			}
+			if w.HasExpectedPrev {
+				if b.committedFound != w.ExpectedPrevFound {
+					return Shard2PCPrepareReceipt{}, collections.ErrTxnConflict
+				}
+				if b.committedFound && !bytes.Equal(b.committedDoc, w.ExpectedPrevDocument) {
+					return Shard2PCPrepareReceipt{}, collections.ErrTxnConflict
+				}
+			}
+			switch w.Op {
+			case Shard2PCWriteInsert:
+				if b.logicalExists {
+					return Shard2PCPrepareReceipt{}, collections.ErrDocumentExists
+				}
+				b.logicalExists = true
+			case Shard2PCWritePut, Shard2PCWriteUpdate:
+				b.logicalExists = true
+			case Shard2PCWriteDelete:
+				b.logicalExists = false
+			}
+		}
+	}
+
+	// Acquire locks and record prepared state.
+	for _, key := range lockKeys {
+		p.locks[key] = txnID
+	}
+	p.nextLSN++
+	p.nextToken++
+	receipt := Shard2PCPrepareReceipt{
+		GroupID:     p.groupID,
+		Term:        curTerm,
+		PrepareLSN:  p.nextLSN,
+		CommitToken: p.nextToken,
+	}
+	clonedWrites := make([]Shard2PCWrite, len(writes))
+	for i, w := range writes {
+		clonedWrites[i] = cloneShard2PCWrite(w)
+	}
+	p.prepared[txnID] = &shardPreparedTxn{
+		receipt:    receipt,
+		writes:     clonedWrites,
+		lockKeys:   lockKeys,
+		preparedAt: p.now(),
+	}
+	return receipt, nil
+}
+
+func readLiveCollectionDoc(mgr *collections.CollectionManager, colName string, docID []byte) ([]byte, bool, error) {
+	col, err := mgr.OpenCollection(colName)
+	if err != nil {
+		if errors.Is(err, collections.ErrCollectionNotFound) {
+			return nil, false, nil
+		}
+		return nil, false, err
+	}
+	doc, found, err := col.GetInto(docID, nil)
+	if err != nil {
+		return nil, false, err
+	}
+	if !found {
+		return nil, false, nil
+	}
+	return doc, true, nil
+}
+
+// Commit validates commitToken, applies the prepared writes via CommitFn (or
+// CollectionManager atomic Transaction when CommitFn is nil), releases prepare
+// locks, and records txnID as committed. Safe for concurrent idempotent retries.
+func (p *Shard2PCParticipant) Commit(ctx context.Context, txnID string, commitToken uint64) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if txnID == "" {
+		return ErrTwoPCInvalidTxnID
+	}
+
+	for {
+		p.mu.Lock()
+		if tok, ok := p.committed[txnID]; ok {
+			p.mu.Unlock()
+			if commitToken != 0 && tok != 0 && commitToken != tok {
+				return fmt.Errorf("%w: txn %q token %d != %d", ErrTwoPCCommitTokenMismatch, txnID, commitToken, tok)
+			}
+			return nil
+		}
+		if _, ok := p.aborted[txnID]; ok {
+			p.mu.Unlock()
+			return ErrTwoPCAlreadyAborted
+		}
+		prep, ok := p.prepared[txnID]
+		if !ok {
+			p.mu.Unlock()
+			return fmt.Errorf("%w: txn %q on group %q", ErrTwoPCNotPrepared, txnID, p.groupID)
+		}
+		if commitToken != 0 && prep.receipt.CommitToken != 0 && commitToken != prep.receipt.CommitToken {
+			p.mu.Unlock()
+			return fmt.Errorf("%w: txn %q token %d != %d", ErrTwoPCCommitTokenMismatch, txnID, commitToken, prep.receipt.CommitToken)
+		}
+		if prep.committingCh != nil {
+			waitCh := prep.committingCh
+			p.mu.Unlock()
+			select {
+			case <-waitCh:
+				continue
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
+		if p.isLeaderFn != nil && !p.isLeaderFn() {
+			p.mu.Unlock()
+			return ErrNotLeader
+		}
+
+		ch := make(chan struct{})
+		prep.committingCh = ch
+		writes := make([]Shard2PCWrite, len(prep.writes))
+		for i, w := range prep.writes {
+			writes[i] = cloneShard2PCWrite(w)
+		}
+		commitFn := p.commitFn
+		mgr := p.liveManager()
+		p.mu.Unlock()
+
+		var applyErr error
+		if commitFn != nil {
+			applyErr = commitFn(WithTwoPCTxnID(ctx, txnID), writes)
+		} else if mgr != nil {
+			applyErr = applyShard2PCWritesToManager(ctx, mgr, writes)
+		}
+
+		p.mu.Lock()
+		prep.committingCh = nil
+		close(ch)
+		if applyErr != nil {
+			// Retain prepared state and locks so Commit can be retried to convergence.
+			p.mu.Unlock()
+			return applyErr
+		}
+		for _, key := range prep.lockKeys {
+			if p.locks[key] == txnID {
+				delete(p.locks, key)
+			}
+		}
+		delete(p.prepared, txnID)
+		p.committed[txnID] = prep.receipt.CommitToken
+		p.mu.Unlock()
+		return nil
+	}
+}
+
+func applyShard2PCWritesToManager(ctx context.Context, mgr *collections.CollectionManager, writes []Shard2PCWrite) error {
+	if len(writes) == 0 {
+		return nil
+	}
+	// Ensure collections exist before starting the transaction.
+	ensured := make(map[string]struct{}, len(writes))
+	for _, w := range writes {
+		if _, ok := ensured[w.Collection]; ok {
+			continue
+		}
+		ensured[w.Collection] = struct{}{}
+		if _, err := mgr.OpenCollection(w.Collection); errors.Is(err, collections.ErrCollectionNotFound) {
+			if _, createErr := mgr.CreateCollection(&collections.CollectionMeta{
+				Name: w.Collection,
+				Options: collections.CollectionOptions{
+					DocumentFormat: collections.DocumentFormatBSON,
+				},
+			}); createErr != nil && !errors.Is(createErr, collections.ErrCollectionExists) {
+				return createErr
+			}
+		}
+	}
+
+	tx, err := mgr.BeginTransaction()
+	if err != nil {
+		return err
+	}
+	for _, w := range writes {
+		switch w.Op {
+		case Shard2PCWriteInsert:
+			if _, err := tx.Insert(w.Collection, w.DocumentID, w.Document); err != nil {
+				_ = tx.Abort()
+				return err
+			}
+		case Shard2PCWritePut, Shard2PCWriteUpdate:
+			replaced, err := tx.Replace(w.Collection, w.DocumentID, w.Document)
+			if err != nil {
+				_ = tx.Abort()
+				return err
+			}
+			if !replaced {
+				if _, err := tx.Insert(w.Collection, w.DocumentID, w.Document); err != nil {
+					_ = tx.Abort()
+					return err
+				}
+			}
+		case Shard2PCWriteDelete:
+			if _, err := tx.Delete(w.Collection, w.DocumentID); err != nil {
+				_ = tx.Abort()
+				return err
+			}
+		default:
+			_ = tx.Abort()
+			return fmt.Errorf("raftcluster: unsupported 2pc write op %d", w.Op)
+		}
+	}
+	return tx.Commit(ctx)
+}
+
+// Abort releases all prepare locks held by txnID and discards its prepared
+// writes. Idempotent; returns ErrTwoPCAlreadyCommitted if txnID already committed.
+func (p *Shard2PCParticipant) Abort(ctx context.Context, txnID string) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if txnID == "" {
+		return ErrTwoPCInvalidTxnID
+	}
+
+	for {
+		p.mu.Lock()
+		if _, ok := p.aborted[txnID]; ok {
+			p.mu.Unlock()
+			return nil
+		}
+		if _, ok := p.committed[txnID]; ok {
+			p.mu.Unlock()
+			return ErrTwoPCAlreadyCommitted
+		}
+		if prep, ok := p.prepared[txnID]; ok {
+			if prep.committingCh != nil {
+				waitCh := prep.committingCh
+				p.mu.Unlock()
+				select {
+				case <-waitCh:
+					continue
+				case <-ctx.Done():
+					return ctx.Err()
+				}
+			}
+			for _, key := range prep.lockKeys {
+				if p.locks[key] == txnID {
+					delete(p.locks, key)
+				}
+			}
+			delete(p.prepared, txnID)
+		}
+		p.aborted[txnID] = struct{}{}
+		p.mu.Unlock()
+		return nil
+	}
+}
+
+// AbortStalePrepared aborts all prepared transactions whose age is >= maxAge
+// and that are not currently mid-commit, releasing their prepare locks.
+func (p *Shard2PCParticipant) AbortStalePrepared(maxAge time.Duration) []string {
+	if maxAge < 0 {
+		maxAge = 0
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	now := p.now()
+	var aborted []string
+	for txnID, prep := range p.prepared {
+		if prep.committingCh != nil {
+			continue
+		}
+		if now.Sub(prep.preparedAt) >= maxAge {
+			for _, key := range prep.lockKeys {
+				if p.locks[key] == txnID {
+					delete(p.locks, key)
+				}
+			}
+			delete(p.prepared, txnID)
+			p.aborted[txnID] = struct{}{}
+			aborted = append(aborted, txnID)
+		}
+	}
+	sort.Strings(aborted)
+	return aborted
+}
+
+// PreparedCount returns the number of currently prepared (in-doubt) transactions.
+func (p *Shard2PCParticipant) PreparedCount() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return len(p.prepared)
+}
+
+// LockedKeyCount returns the number of keys currently holding prepare locks.
+func (p *Shard2PCParticipant) LockedKeyCount() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return len(p.locks)
+}
+
+// --- Background Recovery Reaper ---
+
+// TwoPCParticipantDriver abstracts Phase-2 Commit/Abort delivery to shard
+// participants for TwoPCRecoveryReaper.
+type TwoPCParticipantDriver interface {
+	CommitShard(ctx context.Context, txnID, groupID string, commitToken uint64) error
+	AbortShard(ctx context.Context, txnID, groupID string) error
+}
+
+// TwoPCRecoveryReaperOptions configures a TwoPCRecoveryReaper.
+type TwoPCRecoveryReaperOptions struct {
+	Store       *TwoPCCoordinatorStore
+	Driver      TwoPCParticipantDriver
+	Interval    time.Duration
+	StepTimeout time.Duration
+	OnError     func(txnID, groupID string, err error)
+}
+
+const (
+	defaultTwoPCReaperInterval    = 100 * time.Millisecond
+	defaultTwoPCReaperStepTimeout = 5 * time.Second
+)
+
+// TwoPCRecoveryReaper periodically scans TwoPCCoordinatorStore.PendingRecoveries
+// and asynchronously drives unresolved DecisionCommit / DecisionAbort records to
+// convergence across all participants, calling MarkResolved once converged.
+type TwoPCRecoveryReaper struct {
+	store       *TwoPCCoordinatorStore
+	driver      TwoPCParticipantDriver
+	interval    time.Duration
+	stepTimeout time.Duration
+	onError     func(txnID, groupID string, err error)
+
+	mu      sync.Mutex
+	started bool
+	closed  bool
+	cancel  context.CancelFunc
+	wg      sync.WaitGroup
+}
+
+// NewTwoPCRecoveryReaper creates a new background recovery reaper.
+func NewTwoPCRecoveryReaper(opts TwoPCRecoveryReaperOptions) (*TwoPCRecoveryReaper, error) {
+	if opts.Store == nil {
+		return nil, errors.New("raftcluster: 2pc recovery reaper requires a non-nil Store")
+	}
+	if opts.Driver == nil {
+		return nil, errors.New("raftcluster: 2pc recovery reaper requires a non-nil Driver")
+	}
+	interval := opts.Interval
+	if interval <= 0 {
+		interval = defaultTwoPCReaperInterval
+	}
+	stepTimeout := opts.StepTimeout
+	if stepTimeout <= 0 {
+		stepTimeout = defaultTwoPCReaperStepTimeout
+	}
+	return &TwoPCRecoveryReaper{
+		store:       opts.Store,
+		driver:      opts.Driver,
+		interval:    interval,
+		stepTimeout: stepTimeout,
+		onError:     opts.OnError,
+	}, nil
+}
+
+// Start launches the background recovery loop. Calling Start more than once or
+// after Close is a no-op.
+func (r *TwoPCRecoveryReaper) Start(ctx context.Context) {
+	if r == nil {
+		return
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	r.mu.Lock()
+	if r.started || r.closed {
+		r.mu.Unlock()
+		return
+	}
+	runCtx, cancel := context.WithCancel(ctx)
+	r.cancel = cancel
+	r.started = true
+	r.wg.Add(1)
+	r.mu.Unlock()
+
+	go r.loop(runCtx)
+}
+
+func (r *TwoPCRecoveryReaper) loop(ctx context.Context) {
+	defer r.wg.Done()
+	// Run an immediate sweep on startup so reloaded pending decisions converge promptly.
+	r.RunOnce(ctx)
+
+	ticker := time.NewTicker(r.interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			r.RunOnce(ctx)
+		}
+	}
+}
+
+// RunOnce executes a single recovery sweep across all pending decisions in the
+// store and returns the number of transactions resolved during this sweep.
+func (r *TwoPCRecoveryReaper) RunOnce(ctx context.Context) int {
+	if r == nil || r.store == nil || r.driver == nil {
+		return 0
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	pending := r.store.PendingRecoveries()
+	resolved := 0
+	for _, rec := range pending {
+		if ctx.Err() != nil {
+			break
+		}
+		stepCtx, cancel := context.WithTimeout(ctx, r.stepTimeout)
+		allOK := true
+		for _, p := range rec.Participants {
+			var err error
+			switch rec.Decision {
+			case DecisionCommit:
+				err = r.driver.CommitShard(stepCtx, rec.TxnID, p.GroupID, p.CommitToken)
+			case DecisionAbort:
+				err = r.driver.AbortShard(stepCtx, rec.TxnID, p.GroupID)
+				if errors.Is(err, ErrTwoPCNotPrepared) {
+					err = nil
+				}
+			default:
+				err = ErrTwoPCInvalidDecision
+			}
+			if err != nil {
+				allOK = false
+				if r.onError != nil {
+					r.onError(rec.TxnID, p.GroupID, err)
+				}
+			}
+		}
+		if allOK {
+			if err := r.store.MarkResolved(stepCtx, rec.TxnID); err == nil {
+				resolved++
+			} else if r.onError != nil {
+				r.onError(rec.TxnID, "", err)
+			}
+		}
+		cancel()
+	}
+	return resolved
+}
+
+// Close stops the background recovery loop and waits for it to exit cleanly.
+func (r *TwoPCRecoveryReaper) Close() error {
+	if r == nil {
+		return nil
+	}
+	r.mu.Lock()
+	if r.closed {
+		r.mu.Unlock()
+		return nil
+	}
+	r.closed = true
+	cancel := r.cancel
+	r.mu.Unlock()
+
+	if cancel != nil {
+		cancel()
+	}
+	r.wg.Wait()
+	return nil
+}
