@@ -559,6 +559,331 @@ func TestNativeWire_WatchDisconnectAutoClose(t *testing.T) {
 	}
 }
 
+func TestNativeWire_WatchNextCanceledOnServerClose(t *testing.T) {
+	dir := t.TempDir()
+	db, err := backenddb.Open(backenddb.Options{Dir: dir})
+	if err != nil {
+		t.Fatalf("backenddb.Open: %v", err)
+	}
+	defer db.Close()
+	mgr := collections.NewCollectionManager(db)
+	defer mgr.Close()
+	if err := mgr.EnableChangeStreamHistory(64); err != nil {
+		t.Fatalf("EnableChangeStreamHistory: %v", err)
+	}
+	if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+		Name: "events",
+		Options: collections.CollectionOptions{
+			DocumentFormat: collections.DocumentFormatJSON,
+		},
+	}); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+
+	server := NewServer(ServerOptions{Collections: mgr, Backend: db})
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("net.Listen: %v", err)
+	}
+	serveCh := make(chan error, 1)
+	go func() {
+		serveCh <- server.Serve(context.Background(), ln)
+	}()
+
+	conn, err := net.Dial("tcp", ln.Addr().String())
+	if err != nil {
+		_ = server.Close()
+		t.Fatalf("net.Dial: %v", err)
+	}
+	client := NewClient(conn)
+	defer client.Close()
+	if err := client.Hello(context.Background()); err != nil {
+		_ = server.Close()
+		t.Fatalf("Hello: %v", err)
+	}
+	openRes, err := client.WatchOpen(context.Background(), WatchOpenOptions{Collection: "events"})
+	if err != nil {
+		_ = server.Close()
+		t.Fatalf("WatchOpen: %v", err)
+	}
+
+	watchErrCh := make(chan error, 1)
+	go func() {
+		_, err := client.WatchNext(context.Background(), openRes.WatchID, 16, 60000)
+		watchErrCh <- err
+	}()
+
+	// Allow WatchNext to enter stream.Next(waitCtx) on the server.
+	time.Sleep(50 * time.Millisecond)
+
+	start := time.Now()
+	if err := server.Close(); err != nil {
+		t.Fatalf("server.Close: %v", err)
+	}
+	elapsed := time.Since(start)
+	if elapsed >= time.Second {
+		t.Fatalf("server.Close took %v while WatchNext(MaxTimeMS=60000) was pending; want < 1s", elapsed)
+	}
+
+	select {
+	case err := <-watchErrCh:
+		if err == nil {
+			t.Fatalf("expected WatchNext error on server close, got nil")
+		}
+	case <-time.After(time.Second):
+		t.Fatalf("WatchNext did not return promptly after server.Close")
+	}
+
+	select {
+	case <-serveCh:
+	case <-time.After(time.Second):
+		t.Fatalf("server.Serve did not exit after server.Close")
+	}
+}
+
+func TestNativeWire_WatchNextBatchBoundedBySectionLimit(t *testing.T) {
+	dir := t.TempDir()
+	db, err := backenddb.Open(backenddb.Options{Dir: dir})
+	if err != nil {
+		t.Fatalf("backenddb.Open: %v", err)
+	}
+	defer db.Close()
+	mgr := collections.NewCollectionManager(db)
+	defer mgr.Close()
+	if err := mgr.EnableChangeStreamHistory(256); err != nil {
+		t.Fatalf("EnableChangeStreamHistory: %v", err)
+	}
+	if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+		Name: "big_events",
+		Options: collections.CollectionOptions{
+			DocumentFormat: collections.DocumentFormatJSON,
+		},
+	}); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+
+	limits := iwire.DefaultLimits()
+	limits.MaxSectionLen = 8192
+	server := NewServer(ServerOptions{
+		Collections: mgr,
+		Backend:     db,
+		Limits:      limits,
+	})
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("net.Listen: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	serveCh := make(chan error, 1)
+	go func() {
+		serveCh <- server.Serve(ctx, ln)
+	}()
+	t.Cleanup(func() {
+		cancel()
+		_ = server.Close()
+		_ = ln.Close()
+		<-serveCh
+	})
+
+	dialLimited := func() *Client {
+		conn, err := net.Dial("tcp", ln.Addr().String())
+		if err != nil {
+			t.Fatalf("net.Dial: %v", err)
+		}
+		c := NewClient(conn)
+		c.limits.MaxSectionLen = limits.MaxSectionLen
+		if err := c.Hello(ctx); err != nil {
+			_ = c.Close()
+			t.Fatalf("Hello: %v", err)
+		}
+		t.Cleanup(func() { _ = c.Close() })
+		return c
+	}
+
+	watcher := dialLimited()
+
+	openRes, err := watcher.WatchOpen(ctx, WatchOpenOptions{
+		Collection: "big_events",
+		BufferSize: 64,
+	})
+	if err != nil {
+		t.Fatalf("WatchOpen: %v", err)
+	}
+
+	col, err := mgr.OpenCollection("big_events")
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+
+	// Write 10 documents (~1600 bytes each) so all 10 buffered together exceed
+	// MaxSectionLen (8192) and must be split across multiple WatchNext calls.
+	const totalDocs = 10
+	pad := strings.Repeat("x", 1500)
+	for i := 0; i < totalDocs; i++ {
+		id := []byte(fmt.Sprintf("d%02d", i))
+		doc := []byte(fmt.Sprintf(`{"_id":"d%02d","pad":"%s"}`, i, pad))
+		if _, err := col.Insert(id, doc); err != nil {
+			t.Fatalf("col.Insert(%d): %v", i, err)
+		}
+	}
+
+	var gotIDs []string
+	var firstSplitPostToken []byte
+	var firstSplitCount int
+	batches := 0
+	for len(gotIDs) < totalDocs {
+		res, err := watcher.WatchNext(ctx, openRes.WatchID, 100, 1000)
+		if err != nil {
+			t.Fatalf("WatchNext batch %d: %v", batches, err)
+		}
+		if len(res.Events) == 0 {
+			t.Fatalf("WatchNext batch %d returned 0 events after receiving %d/%d", batches, len(gotIDs), totalDocs)
+		}
+		batches++
+		if batches == 1 {
+			firstSplitPostToken = append([]byte(nil), res.PostBatchResumeToken...)
+			firstSplitCount = len(res.Events)
+			lastEvTok := res.Events[len(res.Events)-1].Token
+			if !bytes.Equal(firstSplitPostToken, lastEvTok) {
+				t.Fatalf("first split PostBatchResumeToken did not match last delivered event token")
+			}
+		}
+		for _, ev := range res.Events {
+			gotIDs = append(gotIDs, string(ev.DocumentID))
+		}
+	}
+	if batches < 2 {
+		t.Fatalf("expected events to split across multiple WatchNext calls, got %d batch(es)", batches)
+	}
+	for i := 0; i < totalDocs; i++ {
+		want := fmt.Sprintf("d%02d", i)
+		if gotIDs[i] != want {
+			t.Fatalf("event %d docID=%q want %q", i, gotIDs[i], want)
+		}
+	}
+
+	// Verify resuming from the first split batch PostBatchResumeToken delivers
+	// the exact remaining events without skipping the deferred event.
+	resumedOpen, err := watcher.WatchOpen(ctx, WatchOpenOptions{
+		Collection:  "big_events",
+		ResumeAfter: firstSplitPostToken,
+		BufferSize:  64,
+	})
+	if err != nil {
+		t.Fatalf("resumed WatchOpen: %v", err)
+	}
+	var resumedIDs []string
+	for len(resumedIDs) < totalDocs-firstSplitCount {
+		res, err := watcher.WatchNext(ctx, resumedOpen.WatchID, 100, 1000)
+		if err != nil {
+			t.Fatalf("resumed WatchNext: %v", err)
+		}
+		if len(res.Events) == 0 {
+			t.Fatalf("resumed WatchNext returned 0 events after %d/%d", len(resumedIDs), totalDocs-firstSplitCount)
+		}
+		for _, ev := range res.Events {
+			resumedIDs = append(resumedIDs, string(ev.DocumentID))
+		}
+	}
+	for i, got := range resumedIDs {
+		want := fmt.Sprintf("d%02d", firstSplitCount+i)
+		if got != want {
+			t.Fatalf("resumed event %d docID=%q want %q", i, got, want)
+		}
+	}
+
+	// Verify a single event exceeding the section budget returns ErrResourceExhausted
+	// without silently dropping the event.
+	oversizeDoc := []byte(fmt.Sprintf(`{"_id":"huge","pad":"%s"}`, strings.Repeat("z", 6000)))
+	if _, err := col.Insert([]byte("huge"), oversizeDoc); err != nil {
+		t.Fatalf("Insert oversize: %v", err)
+	}
+	_, err = watcher.WatchNext(ctx, openRes.WatchID, 10, 1000)
+	if !isRemoteError(err, iwire.ErrResourceExhausted) {
+		t.Fatalf("oversize WatchNext err=%v, want ErrResourceExhausted", err)
+	}
+	// Repeating WatchNext still sees the retained oversize event (not dropped).
+	_, err = watcher.WatchNext(ctx, openRes.WatchID, 10, 1000)
+	if !isRemoteError(err, iwire.ErrResourceExhausted) {
+		t.Fatalf("second oversize WatchNext err=%v, want ErrResourceExhausted (event must not be dropped)", err)
+	}
+}
+
+func TestNativeWire_InProcessClientCloseCleansTxnAndWatch(t *testing.T) {
+	h := newTxnWatchTestHarness(t)
+	h.createJSONCollection(t, "items")
+
+	ctx := context.Background()
+	inProc, cleanup, err := NewInProcessClient(ctx, h.server)
+	if err != nil {
+		t.Fatalf("NewInProcessClient: %v", err)
+	}
+
+	txnID, err := inProc.BeginTxn(ctx)
+	if err != nil {
+		t.Fatalf("BeginTxn: %v", err)
+	}
+	if err := inProc.TxnInsert(ctx, txnID, "items", []byte("i1"), []byte(`{"_id":"i1","v":1}`)); err != nil {
+		t.Fatalf("TxnInsert: %v", err)
+	}
+	openRes, err := inProc.WatchOpen(ctx, WatchOpenOptions{Collection: "items"})
+	if err != nil {
+		t.Fatalf("WatchOpen: %v", err)
+	}
+
+	// Capture references to the internal txnWatch state and ChangeStream before closing.
+	tw := inProc.local.state.ensureTxnWatchState()
+	tw.mu.Lock()
+	if len(tw.txns) != 1 || len(tw.watches) != 1 {
+		tw.mu.Unlock()
+		t.Fatalf("expected 1 open txn and 1 open watch, got txns=%d watches=%d", len(tw.txns), len(tw.watches))
+	}
+	w := tw.watches[openRes.WatchID]
+	tw.mu.Unlock()
+	if w == nil || w.stream == nil {
+		t.Fatalf("expected non-nil serverWatch stream for watch %d", openRes.WatchID)
+	}
+
+	// Close the in-process client without committing the transaction or closing the watch.
+	if err := cleanup(); err != nil {
+		t.Fatalf("in-process cleanup: %v", err)
+	}
+
+	tw.mu.Lock()
+	closed := tw.closed
+	remTxns := len(tw.txns)
+	remWatches := len(tw.watches)
+	tw.mu.Unlock()
+	if !closed || remTxns != 0 || remWatches != 0 {
+		t.Fatalf("in-process close did not clean txn/watch state: closed=%v txns=%d watches=%d", closed, remTxns, remWatches)
+	}
+
+	// Underlying ChangeStream must be closed.
+	nextCtx, nextCancel := context.WithTimeout(ctx, 200*time.Millisecond)
+	defer nextCancel()
+	if _, err := w.stream.Next(nextCtx); err == nil {
+		t.Fatalf("expected closed ChangeStream error after in-process client close, got nil")
+	}
+
+	// Uncommitted transaction must have been aborted: a second client can insert the same doc ID.
+	other := h.dialClient(t)
+	if _, err := other.InsertBatch(ctx, "items", collections.DocumentFormatJSON,
+		[][]byte{[]byte("i1")}, [][]byte{[]byte(`{"_id":"i1","v":2}`)}, AckVisible); err != nil {
+		t.Fatalf("InsertBatch after in-process txn auto-abort: %v", err)
+	}
+	col, err := h.mgr.OpenCollection("items")
+	if err != nil {
+		t.Fatalf("OpenCollection(items): %v", err)
+	}
+	got, err := col.Get([]byte("i1"))
+	if err != nil {
+		t.Fatalf("col.Get(i1): %v", err)
+	}
+	if !strings.Contains(string(got), `"v":2`) {
+		t.Fatalf("unexpected doc after auto-abort: %s", string(got))
+	}
+}
+
 func BenchmarkNativeWire_TxnCommit(b *testing.B) {
 	h := newTxnWatchTestHarness(b)
 	h.createJSONCollection(b, "accounts")

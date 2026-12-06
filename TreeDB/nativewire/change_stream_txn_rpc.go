@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"math"
 	"sync"
 	"time"
 
@@ -16,6 +17,7 @@ const (
 	maxOpenWatchesPerConn = 256
 	defaultWatchMaxBatch  = 64
 	maxWatchBatchCap      = 4096
+	maxWatchMaxTimeMS     = 60_000
 )
 
 // WatchOpenOptions configures Client.WatchOpen.
@@ -54,13 +56,39 @@ type WatchNextResult struct {
 	PostBatchResumeToken []byte
 }
 
+type serverWatch struct {
+	mu              sync.Mutex
+	stream          *collections.ChangeStream
+	hasPendingEvent bool
+	pendingEvent    iwire.WatchEventPayload
+}
+
+func (w *serverWatch) takePending() (iwire.WatchEventPayload, bool) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if !w.hasPendingEvent {
+		return iwire.WatchEventPayload{}, false
+	}
+	ev := w.pendingEvent
+	w.pendingEvent = iwire.WatchEventPayload{}
+	w.hasPendingEvent = false
+	return ev, true
+}
+
+func (w *serverWatch) setPending(ev iwire.WatchEventPayload) {
+	w.mu.Lock()
+	w.pendingEvent = ev
+	w.hasPendingEvent = true
+	w.mu.Unlock()
+}
+
 type connTxnWatchState struct {
 	mu          sync.Mutex
 	closed      bool
 	nextTxnID   uint64
 	txns        map[uint64]*collections.Transaction
 	nextWatchID uint64
-	watches     map[uint64]*collections.ChangeStream
+	watches     map[uint64]*serverWatch
 }
 
 func (state *connState) ensureTxnWatchState() *connTxnWatchState {
@@ -96,9 +124,9 @@ func (state *connState) closeTxnAndWatchState() {
 			_ = tx.Abort()
 		}
 	}
-	for _, cs := range watches {
-		if cs != nil {
-			_ = cs.Close()
+	for _, w := range watches {
+		if w != nil && w.stream != nil {
+			_ = w.stream.Close()
 		}
 	}
 }
@@ -475,9 +503,9 @@ func (s *Server) handleWatchOpen(ctx context.Context, state *connState, sections
 	tw.nextWatchID++
 	watchID := tw.nextWatchID
 	if tw.watches == nil {
-		tw.watches = make(map[uint64]*collections.ChangeStream)
+		tw.watches = make(map[uint64]*serverWatch)
 	}
-	tw.watches[watchID] = cs
+	tw.watches[watchID] = &serverWatch{stream: cs}
 	tw.mu.Unlock()
 
 	respBytes := iwire.AppendWatchOpenResponse(nil, iwire.WatchOpenResponse{
@@ -490,14 +518,66 @@ func (s *Server) handleWatchOpen(ctx context.Context, state *connState, sections
 	})
 }
 
-func (tw *connTxnWatchState) lookupWatch(id uint64) (*collections.ChangeStream, error) {
+func (tw *connTxnWatchState) lookupWatch(id uint64) (*serverWatch, error) {
 	tw.mu.Lock()
-	cs := tw.watches[id]
+	w := tw.watches[id]
 	tw.mu.Unlock()
-	if cs == nil {
+	if w == nil || w.stream == nil {
 		return nil, protocolError(iwire.ErrCursorNotFound, "watch %d not found", id)
 	}
-	return cs, nil
+	return w, nil
+}
+
+func watchWaitBaseContext(ctx context.Context, state *connState) (context.Context, func()) {
+	if state == nil || state.ctx == nil || ctx == state.ctx {
+		return ctx, func() {}
+	}
+	merged, cancel := context.WithCancel(ctx)
+	stop := context.AfterFunc(state.ctx, cancel)
+	return merged, func() {
+		stop()
+		cancel()
+	}
+}
+
+func lenPrefixedEncodedLen(n int) int {
+	return uvarintEncodedLen(uint64(n)) + n
+}
+
+func encodedWatchEventSize(ev iwire.WatchEventPayload) int {
+	return lenPrefixedEncodedLen(len(ev.Token)) +
+		lenPrefixedEncodedLen(len(ev.OperationType)) +
+		lenPrefixedEncodedLen(len(ev.Collection)) +
+		lenPrefixedEncodedLen(len(ev.ToCollection)) +
+		lenPrefixedEncodedLen(len(ev.DocumentID)) +
+		lenPrefixedEncodedLen(len(ev.FullDocument)) +
+		lenPrefixedEncodedLen(len(ev.PriorDocument)) +
+		uvarintEncodedLen(uint64(ev.ClusterTimeUnixNano)) +
+		uvarintEncodedLen(ev.CommittedLSN) +
+		1
+}
+
+func (s *Server) watchNextPayloadBudget() int {
+	limit := s.limits.MaxSectionLen
+	if limit == 0 {
+		limit = iwire.DefaultLimits().MaxSectionLen
+	}
+	if s.limits.MaxFrameSize > uint64(iwire.FrameHeaderLenV1)+64 {
+		frameBudget := s.limits.MaxFrameSize - uint64(iwire.FrameHeaderLenV1) - 64
+		if frameBudget < limit {
+			limit = frameBudget
+		}
+	}
+	const overheadReserve = 4096
+	if limit > overheadReserve {
+		limit -= overheadReserve
+	} else if limit > 256 {
+		limit -= 256
+	}
+	if limit > uint64(math.MaxInt) {
+		return math.MaxInt
+	}
+	return int(limit)
 }
 
 func changeEventToWirePayload(ev collections.ChangeEvent) iwire.WatchEventPayload {
@@ -531,7 +611,7 @@ func (s *Server) handleWatchNext(ctx context.Context, state *connState, sections
 	if err != nil {
 		return nil, err
 	}
-	cs, err := state.ensureTxnWatchState().lookupWatch(req.WatchID)
+	w, err := state.ensureTxnWatchState().lookupWatch(req.WatchID)
 	if err != nil {
 		return nil, err
 	}
@@ -544,9 +624,40 @@ func (s *Server) handleWatchNext(ctx context.Context, state *connState, sections
 		maxBatch = maxWatchBatchCap
 	}
 
+	budget := s.watchNextPayloadBudget()
 	var events []iwire.WatchEventPayload
-	for len(events) < maxBatch {
-		ev, ok, err := cs.TryNext()
+	usedBytes := 0
+	deferred := false
+
+	tryAddEvent := func(ev iwire.WatchEventPayload) (bool, error) {
+		evSize := encodedWatchEventSize(ev)
+		if len(events) == 0 {
+			if evSize > budget {
+				w.setPending(ev)
+				return false, protocolError(iwire.ErrResourceExhausted, "watch_next event encoded size %d exceeds response budget %d", evSize, budget)
+			}
+			events = append(events, ev)
+			usedBytes = evSize
+			return true, nil
+		}
+		if usedBytes+evSize > budget {
+			w.setPending(ev)
+			deferred = true
+			return false, nil
+		}
+		events = append(events, ev)
+		usedBytes += evSize
+		return true, nil
+	}
+
+	if pendingEv, ok := w.takePending(); ok {
+		if _, addErr := tryAddEvent(pendingEv); addErr != nil {
+			return nil, addErr
+		}
+	}
+
+	for len(events) < maxBatch && !deferred {
+		ev, ok, err := w.stream.TryNext()
 		if err != nil {
 			if len(events) > 0 {
 				break
@@ -556,28 +667,56 @@ func (s *Server) handleWatchNext(ctx context.Context, state *connState, sections
 		if !ok {
 			break
 		}
-		events = append(events, changeEventToWirePayload(ev))
+		added, addErr := tryAddEvent(changeEventToWirePayload(ev))
+		if addErr != nil {
+			return nil, addErr
+		}
+		if !added {
+			break
+		}
 	}
 
 	if len(events) == 0 && req.MaxTimeMS > 0 {
-		waitCtx, cancel := context.WithTimeout(ctx, time.Duration(req.MaxTimeMS)*time.Millisecond)
-		ev, err := cs.Next(waitCtx)
+		baseCtx, baseCancel := watchWaitBaseContext(ctx, state)
+		defer baseCancel()
+		waitMS := req.MaxTimeMS
+		if waitMS > maxWatchMaxTimeMS {
+			waitMS = maxWatchMaxTimeMS
+		}
+		waitCtx, cancel := context.WithTimeout(baseCtx, time.Duration(waitMS)*time.Millisecond)
+		ev, err := w.stream.Next(waitCtx)
 		cancel()
 		if err == nil {
-			events = append(events, changeEventToWirePayload(ev))
-			for len(events) < maxBatch {
-				nextEv, ok, nextErr := cs.TryNext()
-				if !ok || nextErr != nil {
-					break
-				}
-				events = append(events, changeEventToWirePayload(nextEv))
+			added, addErr := tryAddEvent(changeEventToWirePayload(ev))
+			if addErr != nil {
+				return nil, addErr
 			}
-		} else if !errors.Is(err, context.DeadlineExceeded) || ctx.Err() != nil {
+			if added {
+				for len(events) < maxBatch && !deferred {
+					nextEv, ok, nextErr := w.stream.TryNext()
+					if !ok || nextErr != nil {
+						break
+					}
+					addedNext, addNextErr := tryAddEvent(changeEventToWirePayload(nextEv))
+					if addNextErr != nil {
+						return nil, addNextErr
+					}
+					if !addedNext {
+						break
+					}
+				}
+			}
+		} else if !errors.Is(err, context.DeadlineExceeded) || baseCtx.Err() != nil {
 			return nil, mapTxnWatchError(err)
 		}
 	}
 
-	postToken := cs.LatestScannedToken().EncodeBytes()
+	var postToken []byte
+	if deferred && len(events) > 0 {
+		postToken = events[len(events)-1].Token
+	} else {
+		postToken = w.stream.LatestScannedToken().EncodeBytes()
+	}
 	respBytes := iwire.AppendWatchNextResponse(nil, iwire.WatchNextResponse{
 		PostBatchResumeToken: postToken,
 		Events:               events,
@@ -602,15 +741,17 @@ func (s *Server) handleWatchClose(state *connState, sections []iwire.Section) ([
 	}
 	tw := state.ensureTxnWatchState()
 	tw.mu.Lock()
-	cs := tw.watches[req.WatchID]
-	if cs != nil {
+	w := tw.watches[req.WatchID]
+	if w != nil {
 		delete(tw.watches, req.WatchID)
 	}
 	tw.mu.Unlock()
 
 	closed := false
-	if cs != nil {
-		_ = cs.Close()
+	if w != nil {
+		if w.stream != nil {
+			_ = w.stream.Close()
+		}
 		closed = true
 	}
 	respBytes := iwire.AppendWatchCloseResponse(nil, iwire.WatchCloseResponse{Closed: closed})
