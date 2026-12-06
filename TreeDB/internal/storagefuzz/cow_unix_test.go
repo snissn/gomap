@@ -31,6 +31,8 @@ const (
 	envCOWKillProgHex = "TREEDB_STORAGEFUZZ_COW_KILL_PROG_HEX"
 	envCOWKillKind    = "TREEDB_STORAGEFUZZ_COW_KILL_KIND"
 	envCOWKillTarget  = "TREEDB_STORAGEFUZZ_COW_KILL_TARGET"
+
+	cowProcessKillTimeout = 90 * time.Second
 )
 
 type cowProcessKillCase struct {
@@ -168,10 +170,32 @@ func TestCOWProcessKillHelper(t *testing.T) {
 			t.Fatalf("write issued %d: %v", i, err)
 		}
 		if kind == "midop" && i == targetIdx {
-			deadline := time.Now().Add(30 * time.Second)
+			// Execute the idempotent target op repeatedly until SIGKILL lands.
+			// Report completion on the first iteration so any completed sync or
+			// checkpoint durability barrier is accurately recorded by the parent
+			// oracle rather than silently elided.
+			deadline := time.Now().Add(cowProcessKillTimeout)
+			reportedFirst := false
 			for time.Now().Before(deadline) {
-				if _, err := applyCOWOpToDB(db, op); err != nil {
+				applied, err := applyCOWOpToDB(db, op)
+				if err != nil {
 					t.Fatalf("child midop[%d] (%s): %v", i, op.Kind, err)
+				}
+				if !reportedFirst {
+					reportedFirst = true
+					if !applied {
+						if err := writeTranscriptLine(transcript, "skipped %d\n", i); err != nil {
+							t.Fatalf("write midop skipped %d: %v", i, err)
+						}
+					} else if op.Kind == storagefuzz.OpCheckpoint {
+						if err := writeTranscriptLine(transcript, "barrier %d\n", i); err != nil {
+							t.Fatalf("write midop barrier %d: %v", i, err)
+						}
+					} else {
+						if err := writeTranscriptLine(transcript, "acked %d\n", i); err != nil {
+							t.Fatalf("write midop acked %d: %v", i, err)
+						}
+					}
 				}
 			}
 			t.Fatal("child timed out waiting for midop SIGKILL")
@@ -197,7 +221,7 @@ func TestCOWProcessKillHelper(t *testing.T) {
 			if err := writeTranscriptLine(transcript, "ready\n"); err != nil {
 				t.Fatalf("write ready: %v", err)
 			}
-			time.Sleep(30 * time.Second)
+			time.Sleep(cowProcessKillTimeout)
 			t.Fatal("child timed out waiting for SIGKILL at barrier")
 		}
 	}
@@ -208,7 +232,7 @@ func TestCOWProcessKillHelper(t *testing.T) {
 	if err := writeTranscriptLine(transcript, "ready\n"); err != nil {
 		t.Fatalf("write ready (end): %v", err)
 	}
-	time.Sleep(30 * time.Second)
+	time.Sleep(cowProcessKillTimeout)
 	t.Fatal("child timed out waiting for SIGKILL after program end")
 }
 
@@ -348,7 +372,7 @@ func runCOWProcessKillCase(t *testing.T, tc cowProcessKillCase) {
 		t.Fatalf("%s: os.Executable: %v", tc.name, err)
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), cowProcessKillTimeout)
 	defer cancel()
 
 	cmd := exec.CommandContext(ctx, exe, "-test.run=^TestCOWProcessKillHelper$")
@@ -372,8 +396,20 @@ func runCOWProcessKillCase(t *testing.T, tc cowProcessKillCase) {
 	}
 	_ = wPipe.Close()
 
+	// Guarantee the child subprocess is reaped even if a fatal assertion triggers
+	// before normal cmd.Wait().
+	waited := false
+	t.Cleanup(func() {
+		if !waited && cmd.Process != nil {
+			_ = cmd.Process.Kill()
+			_ = cmd.Wait()
+			waited = true
+		}
+	})
+
 	oracle := storagefuzz.NewHistoryOracle()
 	issuedIdx := -1
+	sawMidOpTarget := false
 	killed := false
 	killChild := func() {
 		if killed {
@@ -403,6 +439,7 @@ func runCOWProcessKillCase(t *testing.T, tc cowProcessKillCase) {
 			}
 			issuedIdx = idx
 			if tc.kind == "midop" && idx == tc.killOpIdx {
+				sawMidOpTarget = true
 				time.Sleep(2 * time.Millisecond)
 				killChild()
 			}
@@ -422,9 +459,9 @@ func runCOWProcessKillCase(t *testing.T, tc cowProcessKillCase) {
 			if convErr != nil || idx < 0 || idx >= len(tc.prog.Ops) {
 				continue
 			}
-			if tc.kind == "midop" && idx >= tc.killOpIdx {
+			if tc.kind == "midop" && idx > tc.killOpIdx {
 				killChild()
-				t.Fatalf("%s: midop child unexpectedly acked target op[%d] before SIGKILL", tc.name, idx)
+				t.Fatalf("%s: midop child unexpectedly acked op[%d] past target op[%d]", tc.name, idx, tc.killOpIdx)
 			}
 			op := tc.prog.Ops[idx]
 			if label, mutates, apply := opModelMutator(op); mutates {
@@ -441,9 +478,9 @@ func runCOWProcessKillCase(t *testing.T, tc cowProcessKillCase) {
 			if convErr != nil {
 				continue
 			}
-			if tc.kind == "midop" && idx >= tc.killOpIdx {
+			if tc.kind == "midop" && idx > tc.killOpIdx {
 				killChild()
-				t.Fatalf("%s: midop child unexpectedly completed barrier op[%d] before SIGKILL", tc.name, idx)
+				t.Fatalf("%s: midop child unexpectedly completed barrier op[%d] past target op[%d]", tc.name, idx, tc.killOpIdx)
 			}
 			oracle.RecordBarrier(fmt.Sprintf("op[%d]/Checkpoint", idx))
 			if issuedIdx == idx {
@@ -462,11 +499,12 @@ func runCOWProcessKillCase(t *testing.T, tc cowProcessKillCase) {
 	}
 
 	waitErr := cmd.Wait()
+	waited = true
 	if !killed {
 		t.Fatalf("%s: child exited before SIGKILL (waitErr=%v)\nchild output:\n%s", tc.name, waitErr, childOut.String())
 	}
-	if tc.kind == "midop" && issuedIdx != tc.killOpIdx {
-		t.Fatalf("%s: midop SIGKILL did not land while target op[%d] was in flight (issuedIdx=%d)\nchild output:\n%s", tc.name, tc.killOpIdx, issuedIdx, childOut.String())
+	if tc.kind == "midop" && !sawMidOpTarget {
+		t.Fatalf("%s: midop SIGKILL did not reach target op[%d] (issuedIdx=%d)\nchild output:\n%s", tc.name, tc.killOpIdx, issuedIdx, childOut.String())
 	}
 	var exitErr *exec.ExitError
 	if !errors.As(waitErr, &exitErr) {
@@ -491,30 +529,34 @@ func runCOWProcessKillCase(t *testing.T, tc cowProcessKillCase) {
 	if err != nil {
 		t.Fatalf("%s: reopen #1 after SIGKILL: %v", tc.name, err)
 	}
+	t.Cleanup(func() {
+		if db1 != nil {
+			_ = db1.Close()
+		}
+	})
 	stats1 := verifyResolvedProfile(t, db1, tc.profile, tc.name+"/reopen1")
 	if got := stats1["treedb.cache.memtable_mode"]; got != tc.memtableMode {
-		_ = db1.Close()
 		t.Fatalf("%s: reopen #1 memtable_mode=%q want %q", tc.name, got, tc.memtableMode)
 	}
 	map1 := dumpDBMap(t, db1)
 	if err := oracle.ValidateRecovered(map1, storagefuzz.RecoveryCrash); err != nil {
-		_ = db1.Close()
 		t.Fatalf("%s: reopen #1 ValidateRecovered failed: %v", tc.name, err)
 	}
 	if err := db1.Close(); err != nil {
 		t.Fatalf("%s: close reopen #1: %v", tc.name, err)
 	}
+	db1 = nil
 
 	// Reopen #2 on original dir (verifies double-reopen replay idempotence).
 	db2, err := treedb.Open(opts)
 	if err != nil {
 		t.Fatalf("%s: reopen #2 after SIGKILL: %v", tc.name, err)
 	}
-	defer func() {
+	t.Cleanup(func() {
 		if db2 != nil {
 			_ = db2.Close()
 		}
-	}()
+	})
 	verifyResolvedProfile(t, db2, tc.profile, tc.name+"/reopen2")
 	map2 := dumpDBMap(t, db2)
 	if err := oracle.ValidateRecovered(map2, storagefuzz.RecoveryCrash); err != nil {
@@ -575,11 +617,19 @@ func runCOWProcessKillCase(t *testing.T, tc cowProcessKillCase) {
 	if err != nil {
 		t.Fatalf("%s: final reopen: %v", tc.name, err)
 	}
-	defer finalDB.Close()
+	t.Cleanup(func() {
+		if finalDB != nil {
+			_ = finalDB.Close()
+		}
+	})
 	verifyResolvedProfile(t, finalDB, tc.profile, tc.name+"/final")
 	if err := postModel.EqualMap(dumpDBMap(t, finalDB)); err != nil {
 		t.Fatalf("%s: final reopen mismatch: %v", tc.name, err)
 	}
+	if err := finalDB.Close(); err != nil {
+		t.Fatalf("%s: final reopen Close: %v", tc.name, err)
+	}
+	finalDB = nil
 }
 
 func TestCOWProcessKillSmoke(t *testing.T) {

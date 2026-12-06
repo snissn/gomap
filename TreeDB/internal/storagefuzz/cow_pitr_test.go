@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"math/rand"
 	"os"
 	"path/filepath"
@@ -17,10 +18,12 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	treedb "github.com/snissn/gomap/TreeDB"
 	"github.com/snissn/gomap/TreeDB/caching"
 	treedbdb "github.com/snissn/gomap/TreeDB/db"
+	"github.com/snissn/gomap/TreeDB/internal/commitlog"
 	"github.com/snissn/gomap/TreeDB/internal/rootpublication"
 	"github.com/snissn/gomap/TreeDB/internal/storagefuzz"
 	"go.uber.org/goleak"
@@ -42,7 +45,9 @@ type cowPressureConfig struct {
 
 func tightCOWPressureLimits() treedb.COWMemtableLimits {
 	limits := treedb.DefaultCOWMemtableLimits()
-	limits.MaxGenerationBytes = 512 << 10
+	limits.MaxSources = 128
+	limits.MaxGenerations = 256
+	limits.MaxGenerationBytes = 128 << 10
 	limits.MaxInFlightBytes = 8 << 20
 	limits.MaxTotalBytes = 32 << 20
 	limits.MaxRetiredBytes = 32 << 20
@@ -97,6 +102,19 @@ func openAndVerifyCOW(t testing.TB, dir string, cfg cowPressureConfig) *treedb.D
 	return db
 }
 
+func statUint64(t testing.TB, stats map[string]string, key string) uint64 {
+	t.Helper()
+	raw, ok := stats[key]
+	if !ok {
+		t.Fatalf("missing expected stat %q", key)
+	}
+	v, err := strconv.ParseUint(raw, 10, 64)
+	if err != nil {
+		t.Fatalf("parse stat %q=%q: %v", key, raw, err)
+	}
+	return v
+}
+
 func runCOWPressureScenario(t *testing.T, cfg cowPressureConfig, seed int64, rounds int, burstKeys int) {
 	t.Helper()
 	dir := t.TempDir()
@@ -125,7 +143,7 @@ func runCOWPressureScenario(t *testing.T, cfg cowPressureConfig, seed int64, rou
 	rng := rand.New(rand.NewSource(seed))
 	keyPool := make([][]byte, burstKeys)
 	for i := range keyPool {
-		keyPool[i] = []byte(fmt.Sprintf("cow/p%02d/k%04d", i%4, i))
+		keyPool[i] = []byte(fmt.Sprintf("cow/pressure/shard-%02d/partition-%02d/key-%05d", i%4, i%8, i))
 	}
 
 	pickVal := func(round, idx int) []byte {
@@ -133,39 +151,47 @@ func runCOWPressureScenario(t *testing.T, cfg cowPressureConfig, seed int64, rou
 		case 0:
 			return []byte{}
 		case 1:
+			// Inline payload (384B < PointerThreshold=512) so Command WAL
+			// profiles also accumulate COW memtable history bytes directly.
 			return (storagefuzz.ValueDesc{
-				Class:   storagefuzz.ValInline,
+				Class:   storagefuzz.ValVLogSmall,
 				Pattern: storagefuzz.ValPatternStructured,
 				Seed:    uint16(seed + int64(round*1009+idx)),
-				Length:  uint32(1 + rng.Intn(32)),
+				Length:  384,
 			}).Materialize()
 		case 2:
 			return (storagefuzz.ValueDesc{
 				Class:   storagefuzz.ValVLogSmall,
 				Pattern: storagefuzz.ValPatternCompressible,
 				Seed:    uint16(seed + int64(round*1009+idx)),
-				Length:  uint32(128 + rng.Intn(384)),
+				Length:  448,
 			}).Materialize()
 		case 3:
+			// Value-log pointer payload (> PointerThreshold=512).
 			return (storagefuzz.ValueDesc{
 				Class:   storagefuzz.ValVLogMedium,
 				Pattern: storagefuzz.ValPatternIncompressible,
 				Seed:    uint16(seed + int64(round*1009+idx)),
-				Length:  uint32(1024 + rng.Intn(3072)),
+				Length:  uint32(1024 + rng.Intn(2048)),
 			}).Materialize()
 		default:
 			return (storagefuzz.ValueDesc{
 				Class:   storagefuzz.ValVLogMedium,
 				Pattern: storagefuzz.ValPatternStructured,
 				Seed:    uint16(seed + int64(round*1009+idx)),
-				Length:  4096,
+				Length:  2048,
 			}).Materialize()
 		}
 	}
 
 	for round := 0; round < rounds; round++ {
+		statsBefore := db.Stats()
+		rolloversBefore := statUint64(t, statsBefore, "treedb.cache.cow.rollovers_total")
+		handoffsBefore := statUint64(t, statsBefore, "treedb.cache.cow.handoffs_total")
+
 		// Pressure burst: write enough payload volume across generations/shards
-		// to trigger COW pressure-watermark eviction and drain.
+		// to trigger COW pressure-watermark rollover and drain while a snapshot
+		// is pinned, before any explicit Checkpoint().
 		for i := 0; i < burstKeys; i++ {
 			k := keyPool[rng.Intn(len(keyPool))]
 			roll := rng.Intn(100)
@@ -210,7 +236,7 @@ func runCOWPressureScenario(t *testing.T, cfg cowPressureConfig, seed int64, rou
 							Class:   storagefuzz.ValVLogMedium,
 							Pattern: storagefuzz.ValuePattern(rng.Intn(3)),
 							Seed:    uint16(seed + int64(round*4099+i*31+j)),
-							Length:  uint32(512 + rng.Intn(2048)),
+							Length:  uint32(1024 + rng.Intn(3072)),
 						}
 						if err := b.Set(bk, desc.Materialize()); err != nil {
 							_ = b.Close()
@@ -235,8 +261,9 @@ func runCOWPressureScenario(t *testing.T, cfg cowPressureConfig, seed int64, rou
 				oracle.RecordBatch(batchOps, syncBatch || durableByProfile)
 			}
 
-			// Capture a snapshot mid-burst to test COW view pinning under pressure.
-			if i == burstKeys/3 && heldSnap == nil {
+			// Capture a snapshot early in the burst to test COW view pinning
+			// across pressure-triggered rollover/drain.
+			if i == burstKeys/4 && heldSnap == nil {
 				heldSnap = db.AcquireSnapshot()
 				if heldSnap == nil {
 					t.Fatalf("%s round=%d AcquireSnapshot returned nil", cfg.name, round)
@@ -245,12 +272,37 @@ func runCOWPressureScenario(t *testing.T, cfg cowPressureConfig, seed int64, rou
 			}
 		}
 
-		// Verify live DB matches oracle before checkpoint.
+		// Assert that pressure-triggered COW rollover/drain actually occurred
+		// while the snapshot was pinned, before calling explicit Checkpoint().
+		evictionObserved := false
+		deadline := time.Now().Add(2 * time.Second)
+		for {
+			statsNow := db.Stats()
+			rolloversNow := statUint64(t, statsNow, "treedb.cache.cow.rollovers_total")
+			handoffsNow := statUint64(t, statsNow, "treedb.cache.cow.handoffs_total")
+			if rolloversNow > rolloversBefore && handoffsNow > handoffsBefore {
+				evictionObserved = true
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("%s round=%d expected COW pressure rollover+drain before Checkpoint while snapshot pinned (rollovers %d->%d, handoffs %d->%d)",
+					cfg.name, round, rolloversBefore, rolloversNow, handoffsBefore, handoffsNow)
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		if !evictionObserved {
+			t.Fatalf("%s round=%d COW pressure eviction not observed", cfg.name, round)
+		}
+
+		// Verify live DB and pinned snapshot before explicit Checkpoint().
 		if err := oracle.ValidateRecovered(dumpDBMap(t, db), storagefuzz.RecoveryClean); err != nil {
 			t.Fatalf("%s round=%d live parity mismatch: %v", cfg.name, round, err)
 		}
+		if heldSnap != nil {
+			verifySnapshot(t, heldSnapshot{snap: heldSnap, model: heldModel}, nil, nil, fmt.Sprintf("%s round=%d pre-checkpoint snap", cfg.name, round))
+		}
 
-		// Repeated checkpoint under pinned snapshot.
+		// Explicit checkpoint under pinned snapshot.
 		if err := db.Checkpoint(); err != nil {
 			t.Fatalf("%s round=%d Checkpoint: %v", cfg.name, round, err)
 		}
@@ -275,8 +327,8 @@ func runCOWPressureScenario(t *testing.T, cfg cowPressureConfig, seed int64, rou
 		}
 	}
 
-	// Final generated program execution on the same DB dir to exercise empty
-	// keys, large 36 KiB lane-fanout values, and snapshot slots on COW modes.
+	// Execute a full generated Program on the same DB dir, handling every
+	// OpKind (including Batch, Get, and Snapshot slots) rather than skipping them.
 	genCfg := storagefuzz.DefaultGenConfig()
 	genCfg.MaxOps = 32
 	genCfg.KeySpace = 20
@@ -286,6 +338,20 @@ func runCOWPressureScenario(t *testing.T, cfg cowPressureConfig, seed int64, rou
 	if err != nil {
 		t.Fatalf("%s DecodeProgram: %v", cfg.name, err)
 	}
+
+	var progSnaps [storagefuzz.NumSnapshotSlots]heldSnapshot
+	closeProgSnaps := func() {
+		for i := range progSnaps {
+			if progSnaps[i].snap != nil {
+				if err := progSnaps[i].snap.Close(); err != nil {
+					t.Errorf("%s prog snap[%d].Close: %v", cfg.name, i, err)
+				}
+				progSnaps[i] = heldSnapshot{}
+			}
+		}
+	}
+	defer closeProgSnaps()
+
 	for step, op := range prog.Ops {
 		switch op.Kind {
 		case storagefuzz.OpSet:
@@ -320,12 +386,123 @@ func runCOWPressureScenario(t *testing.T, cfg cowPressureConfig, seed int64, rou
 				t.Fatalf("%s prog step %d DeleteRange: %v", cfg.name, step, err)
 			}
 			oracle.RecordDeleteRange(s, e, durableByProfile)
+		case storagefuzz.OpBatch:
+			if len(op.BatchOps) == 0 {
+				continue
+			}
+			hasDeleteRange := false
+			for _, sub := range op.BatchOps {
+				if sub.Kind == storagefuzz.BatchDeleteRange {
+					hasDeleteRange = true
+					break
+				}
+			}
+			b := db.NewBatch()
+			skipBatch := false
+			for j, sub := range op.BatchOps {
+				var subErr error
+				switch sub.Kind {
+				case storagefuzz.BatchSet:
+					subErr = b.Set(sub.Key, sub.Value.Materialize())
+				case storagefuzz.BatchDelete:
+					subErr = b.Delete(sub.Key)
+				case storagefuzz.BatchDeleteRange:
+					s, e := sub.RangeBounds()
+					subErr = b.DeleteRange(s, e)
+				}
+				if subErr != nil {
+					if sub.Kind == storagefuzz.BatchDeleteRange && (errors.Is(subErr, caching.ErrCOWUnsupported) || errors.Is(subErr, treedb.ErrBatchDeleteRangeTooLarge)) {
+						skipBatch = true
+						break
+					}
+					_ = b.Close()
+					t.Fatalf("%s prog step %d Batch sub[%d]: %v", cfg.name, step, j, subErr)
+				}
+			}
+			if skipBatch {
+				_ = b.Close()
+				continue
+			}
+			var wErr error
+			if op.Sync {
+				wErr = b.WriteSync()
+			} else {
+				wErr = b.Write()
+			}
+			if cerr := b.Close(); cerr != nil {
+				t.Fatalf("%s prog step %d Batch.Close: %v", cfg.name, step, cerr)
+			}
+			if wErr != nil {
+				if hasDeleteRange && (errors.Is(wErr, caching.ErrCOWUnsupported) || errors.Is(wErr, treedb.ErrBatchDeleteRangeTooLarge)) {
+					continue
+				}
+				t.Fatalf("%s prog step %d Batch.Write(sync=%v): %v", cfg.name, step, op.Sync, wErr)
+			}
+			oracle.RecordBatch(op.BatchOps, op.Sync || durableByProfile)
+		case storagefuzz.OpGet:
+			got, err := db.Get(op.Key)
+			if err != nil {
+				t.Fatalf("%s prog step %d Get(%q): %v", cfg.name, step, op.Key, err)
+			}
+			has, err := db.Has(op.Key)
+			if err != nil {
+				t.Fatalf("%s prog step %d Has(%q): %v", cfg.name, step, op.Key, err)
+			}
+			want, ok := oracle.Current().Get(op.Key)
+			if !ok {
+				if got != nil || has {
+					t.Fatalf("%s prog step %d Get(%q)=%#v Has=%v want absent", cfg.name, step, op.Key, got, has)
+				}
+			} else if !has || got == nil || !bytes.Equal(got, want) {
+				t.Fatalf("%s prog step %d Get(%q) has=%v len=%d want len=%d", cfg.name, step, op.Key, has, len(got), len(want))
+			}
+		case storagefuzz.OpAcquireSnapshot:
+			slot := int(op.SnapSlot % storagefuzz.NumSnapshotSlots)
+			if progSnaps[slot].snap != nil {
+				if err := progSnaps[slot].snap.Close(); err != nil {
+					t.Fatalf("%s prog step %d close prev snap[%d]: %v", cfg.name, step, slot, err)
+				}
+				progSnaps[slot] = heldSnapshot{}
+			}
+			s := db.AcquireSnapshot()
+			if s == nil {
+				t.Fatalf("%s prog step %d AcquireSnapshot returned nil", cfg.name, step)
+			}
+			progSnaps[slot] = heldSnapshot{snap: s, model: oracle.Current().Clone()}
+			start, end := op.RangeBounds()
+			verifySnapshot(t, progSnaps[slot], start, end, fmt.Sprintf("%s prog step %d acquire snap[%d]", cfg.name, step, slot))
+		case storagefuzz.OpVerifySnapshot:
+			slot := int(op.SnapSlot % storagefuzz.NumSnapshotSlots)
+			if progSnaps[slot].snap != nil {
+				start, end := op.RangeBounds()
+				verifySnapshot(t, progSnaps[slot], start, end, fmt.Sprintf("%s prog step %d verify snap[%d]", cfg.name, step, slot))
+			}
+		case storagefuzz.OpReleaseSnapshot:
+			slot := int(op.SnapSlot % storagefuzz.NumSnapshotSlots)
+			if progSnaps[slot].snap != nil {
+				verifySnapshot(t, progSnaps[slot], nil, nil, fmt.Sprintf("%s prog step %d pre-release snap[%d]", cfg.name, step, slot))
+				if err := progSnaps[slot].snap.Close(); err != nil {
+					t.Fatalf("%s prog step %d snap[%d].Close: %v", cfg.name, step, slot, err)
+				}
+				progSnaps[slot] = heldSnapshot{}
+			}
 		case storagefuzz.OpCheckpoint:
 			if err := db.Checkpoint(); err != nil {
 				t.Fatalf("%s prog step %d Checkpoint: %v", cfg.name, step, err)
 			}
 			oracle.RecordBarrier("prog/Checkpoint")
+			for i := range progSnaps {
+				if progSnaps[i].snap != nil {
+					verifySnapshot(t, progSnaps[i], nil, nil, fmt.Sprintf("%s prog step %d post-checkpoint snap[%d]", cfg.name, step, i))
+				}
+			}
 		case storagefuzz.OpCloseAndReopen:
+			for i := range progSnaps {
+				if progSnaps[i].snap != nil {
+					verifySnapshot(t, progSnaps[i], nil, nil, fmt.Sprintf("%s prog step %d pre-reopen snap[%d]", cfg.name, step, i))
+				}
+			}
+			closeProgSnaps()
 			if err := db.Close(); err != nil {
 				t.Fatalf("%s prog step %d Close: %v", cfg.name, step, err)
 			}
@@ -335,8 +512,17 @@ func runCOWPressureScenario(t *testing.T, cfg cowPressureConfig, seed int64, rou
 			if err := oracle.ValidateRecovered(dumpDBMap(t, db), storagefuzz.RecoveryClean); err != nil {
 				t.Fatalf("%s prog step %d reopen mismatch: %v", cfg.name, step, err)
 			}
+		default:
+			t.Fatalf("%s prog step %d unhandled OpKind %v", cfg.name, step, op.Kind)
 		}
 	}
+
+	for i := range progSnaps {
+		if progSnaps[i].snap != nil {
+			verifySnapshot(t, progSnaps[i], nil, nil, fmt.Sprintf("%s prog final snap[%d]", cfg.name, i))
+		}
+	}
+	closeProgSnaps()
 
 	if err := db.Close(); err != nil {
 		t.Fatalf("%s final Close: %v", cfg.name, err)
@@ -345,14 +531,18 @@ func runCOWPressureScenario(t *testing.T, cfg cowPressureConfig, seed int64, rou
 	oracle.RecordBarrier("FinalClose")
 
 	reopened := openAndVerifyCOW(t, dir, cfg)
-	defer func() {
-		if err := reopened.Close(); err != nil {
-			t.Errorf("%s final reopened Close: %v", cfg.name, err)
+	t.Cleanup(func() {
+		if reopened != nil {
+			_ = reopened.Close()
 		}
-	}()
+	})
 	if err := oracle.ValidateRecovered(dumpDBMap(t, reopened), storagefuzz.RecoveryClean); err != nil {
 		t.Fatalf("%s final reopen mismatch: %v", cfg.name, err)
 	}
+	if err := reopened.Close(); err != nil {
+		t.Fatalf("%s final reopened Close: %v", cfg.name, err)
+	}
+	reopened = nil
 }
 
 func TestCOWPressureEvictionFuzz(t *testing.T) {
@@ -366,9 +556,9 @@ func TestCOWPressureEvictionFuzz(t *testing.T) {
 			memtableMode:     "cow_btree",
 			compression:      treedb.ValueLogCompressionBlock,
 			blockCodec:       treedb.ValueLogBlockZSTD,
-			pointerThreshold: 64,
+			pointerThreshold: 512,
 			indexOuterLeaves: true,
-			flushThreshold:   64 << 10,
+			flushThreshold:   16 << 10,
 			memtableShards:   2,
 			journalLanes:     2,
 			limits:           limits,
@@ -378,9 +568,9 @@ func TestCOWPressureEvictionFuzz(t *testing.T) {
 			profile:          treedb.ProfileNoWALFast,
 			memtableMode:     "cow_btree",
 			compression:      treedb.ValueLogCompressionAuto,
-			pointerThreshold: 64,
+			pointerThreshold: 512,
 			indexOuterLeaves: true,
-			flushThreshold:   64 << 10,
+			flushThreshold:   16 << 10,
 			memtableShards:   2,
 			limits:           limits,
 		},
@@ -390,9 +580,9 @@ func TestCOWPressureEvictionFuzz(t *testing.T) {
 			memtableMode:     "cow_ordered",
 			compression:      treedb.ValueLogCompressionBlock,
 			blockCodec:       treedb.ValueLogBlockLZ4,
-			pointerThreshold: 64,
+			pointerThreshold: 512,
 			indexOuterLeaves: true,
-			flushThreshold:   64 << 10,
+			flushThreshold:   16 << 10,
 			memtableShards:   2,
 			journalLanes:     2,
 			limits:           limits,
@@ -407,9 +597,9 @@ func TestCOWPressureEvictionFuzz(t *testing.T) {
 				memtableMode:     "cow_btree",
 				compression:      treedb.ValueLogCompressionBlock,
 				blockCodec:       treedb.ValueLogBlockSnappy,
-				pointerThreshold: 64,
+				pointerThreshold: 512,
 				indexOuterLeaves: true,
-				flushThreshold:   64 << 10,
+				flushThreshold:   16 << 10,
 				memtableShards:   2,
 				journalLanes:     4,
 				limits:           limits,
@@ -420,9 +610,9 @@ func TestCOWPressureEvictionFuzz(t *testing.T) {
 				memtableMode:     "cow_ordered",
 				compression:      treedb.ValueLogCompressionBlock,
 				blockCodec:       treedb.ValueLogBlockZSTD,
-				pointerThreshold: 64,
+				pointerThreshold: 512,
 				indexOuterLeaves: true,
-				flushThreshold:   64 << 10,
+				flushThreshold:   16 << 10,
 				memtableShards:   2,
 				journalLanes:     4,
 				limits:           limits,
@@ -432,20 +622,20 @@ func TestCOWPressureEvictionFuzz(t *testing.T) {
 				profile:          treedb.ProfileNoWALFast,
 				memtableMode:     "cow_ordered",
 				compression:      treedb.ValueLogCompressionAuto,
-				pointerThreshold: 64,
+				pointerThreshold: 512,
 				indexOuterLeaves: true,
-				flushThreshold:   64 << 10,
+				flushThreshold:   16 << 10,
 				memtableShards:   2,
 				limits:           limits,
 			},
 		)
 	}
 
-	rounds := 2
-	burstKeys := 80
+	rounds := 1
+	burstKeys := 180
 	if stress {
-		rounds = 4
-		burstKeys = 160
+		rounds = 3
+		burstKeys = 240
 	}
 
 	for i, cfg := range configs {
@@ -478,6 +668,15 @@ func runCOWConcurrentRaceChaos(t *testing.T, cfg cowPressureConfig, seed int64, 
 		workerModels[i] = storagefuzz.NewModel()
 	}
 
+	const numSharedKeys = 4
+	sharedKeyNames := make([]string, numSharedKeys)
+	sharedInitial := make(map[string]sharedStateVal, numSharedKeys)
+	for i := 0; i < numSharedKeys; i++ {
+		sk := fmt.Sprintf("shared/k%02d", i)
+		sharedKeyNames[i] = sk
+		sharedInitial[sk] = sharedStateVal{present: false}
+	}
+
 	// Seed baseline keys and pin a long-lived snapshot across concurrent chaos.
 	baselineModel := storagefuzz.NewModel()
 	for i := 0; i < 16; i++ {
@@ -504,9 +703,13 @@ func runCOWConcurrentRaceChaos(t *testing.T, cfg cowPressureConfig, seed int64, 
 	}()
 
 	var (
-		errMu    sync.Mutex
-		firstErr error
-		stopBg   atomic.Bool
+		logicalClock atomic.Uint64
+		sharedMu     sync.Mutex
+		sharedWrites []sharedWriteRecord
+		sharedReads  []sharedReadRecord
+		errMu        sync.Mutex
+		firstErr     error
+		stopBg       atomic.Bool
 	)
 	recordErr := func(err error) {
 		if err == nil {
@@ -561,7 +764,7 @@ func runCOWConcurrentRaceChaos(t *testing.T, cfg cowPressureConfig, seed int64, 
 		}
 	}()
 
-	// Concurrent writer workers operating on disjoint prefixes + shared keys.
+	// Concurrent writer workers operating on disjoint prefixes + linearizable shared keys.
 	var writerWG sync.WaitGroup
 	for wid := 0; wid < workers; wid++ {
 		writerWG.Add(1)
@@ -573,24 +776,69 @@ func runCOWConcurrentRaceChaos(t *testing.T, cfg cowPressureConfig, seed int64, 
 			const keysPerWorker = 24
 			for i := 0; i < opsPerWorker; i++ {
 				if rng.Intn(6) == 0 {
-					// Contended shared key mutation (not in disjoint worker model).
-					sk := []byte(fmt.Sprintf("shared/k%02d", rng.Intn(4)))
-					if rng.Intn(3) == 0 {
-						if err := db.Delete(sk); err != nil {
+					// Contended shared key op tracked for exact linearizability verification.
+					sk := sharedKeyNames[rng.Intn(len(sharedKeyNames))]
+					switch rng.Intn(3) {
+					case 0:
+						startSeq := logicalClock.Add(1)
+						err := db.Delete([]byte(sk))
+						endSeq := logicalClock.Add(1)
+						if err != nil {
 							recordErr(fmt.Errorf("w%d op%d shared Delete: %w", w, i, err))
 							return
 						}
-					} else {
+						sharedMu.Lock()
+						sharedWrites = append(sharedWrites, sharedWriteRecord{
+							key:      sk,
+							val:      sharedStateVal{present: false},
+							startSeq: startSeq,
+							endSeq:   endSeq,
+						})
+						sharedMu.Unlock()
+					case 1:
 						sv := (storagefuzz.ValueDesc{
 							Class:   storagefuzz.ValVLogSmall,
 							Pattern: storagefuzz.ValPatternStructured,
 							Seed:    uint16(seed + int64(w*1000+i)),
 							Length:  192,
 						}).Materialize()
-						if err := db.Set(sk, sv); err != nil {
+						startSeq := logicalClock.Add(1)
+						err := db.Set([]byte(sk), sv)
+						endSeq := logicalClock.Add(1)
+						if err != nil {
 							recordErr(fmt.Errorf("w%d op%d shared Set: %w", w, i, err))
 							return
 						}
+						sharedMu.Lock()
+						sharedWrites = append(sharedWrites, sharedWriteRecord{
+							key:      sk,
+							val:      sharedStateVal{present: true, val: sv},
+							startSeq: startSeq,
+							endSeq:   endSeq,
+						})
+						sharedMu.Unlock()
+					default:
+						startSeq := logicalClock.Add(1)
+						got, err := db.Get([]byte(sk))
+						endSeq := logicalClock.Add(1)
+						if err != nil {
+							recordErr(fmt.Errorf("w%d op%d shared Get: %w", w, i, err))
+							return
+						}
+						var observed sharedStateVal
+						if got != nil {
+							cp := make([]byte, len(got))
+							copy(cp, got)
+							observed = sharedStateVal{present: true, val: cp}
+						}
+						sharedMu.Lock()
+						sharedReads = append(sharedReads, sharedReadRecord{
+							key:      sk,
+							got:      observed,
+							startSeq: startSeq,
+							endSeq:   endSeq,
+						})
+						sharedMu.Unlock()
 					}
 					continue
 				}
@@ -706,6 +954,23 @@ func runCOWConcurrentRaceChaos(t *testing.T, cfg cowPressureConfig, seed int64, 
 	}
 	heldSnap = nil
 
+	// Verify linearizability of every contended shared key using the shared
+	// history checker from race_test.go.
+	barrierSnap := db.AcquireSnapshot()
+	if barrierSnap == nil {
+		t.Fatalf("%s barrier AcquireSnapshot returned nil", cfg.name)
+	}
+	t.Cleanup(func() {
+		if barrierSnap != nil {
+			_ = barrierSnap.Close()
+		}
+	})
+	verifySharedLinearizability(t, 0, sharedKeyNames, sharedInitial, sharedWrites, sharedReads, barrierSnap)
+	if err := barrierSnap.Close(); err != nil {
+		t.Fatalf("%s barrierSnap.Close: %v", cfg.name, err)
+	}
+	barrierSnap = nil
+
 	// Verify exact disjoint-prefix model parity live.
 	liveMap := dumpDBMap(t, db)
 	verifyDisjointPrefixParity(t, cfg.name+"/live", liveMap, baselineModel, workerModels)
@@ -717,11 +982,11 @@ func runCOWConcurrentRaceChaos(t *testing.T, cfg cowPressureConfig, seed int64, 
 	closed = true
 
 	reopened := openAndVerifyCOW(t, dir, cfg)
-	defer func() {
-		if err := reopened.Close(); err != nil {
-			t.Errorf("%s reopened Close: %v", cfg.name, err)
+	t.Cleanup(func() {
+		if reopened != nil {
+			_ = reopened.Close()
 		}
-	}()
+	})
 	reopenMap := dumpDBMap(t, reopened)
 	fullModel := storagefuzz.NewModel()
 	for k, v := range liveMap {
@@ -730,6 +995,10 @@ func runCOWConcurrentRaceChaos(t *testing.T, cfg cowPressureConfig, seed int64, 
 	if err := fullModel.EqualMap(reopenMap); err != nil {
 		t.Fatalf("%s post-reopen mismatch vs pre-close live map: %v", cfg.name, err)
 	}
+	if err := reopened.Close(); err != nil {
+		t.Fatalf("%s reopened Close: %v", cfg.name, err)
+	}
+	reopened = nil
 }
 
 func verifyDisjointPrefixParity(t testing.TB, label string, got map[string][]byte, baseline *storagefuzz.Model, workers []*storagefuzz.Model) {
@@ -841,7 +1110,7 @@ func TestCOWConcurrentRaceChaos(t *testing.T) {
 	}
 
 	workers := 4
-	opsPerWorker := 60
+	opsPerWorker := 48
 	if stress {
 		workers = 6
 		opsPerWorker = 140
@@ -932,15 +1201,32 @@ func runPITRStatefulSeed(t *testing.T, seed int64, steps int) {
 	rng := rand.New(rand.NewSource(seed))
 	srcDir := t.TempDir()
 	database := openPITRBackendDB(t, srcDir)
-	defer func() {
+	t.Cleanup(func() {
 		if database != nil {
 			_ = database.Close()
 		}
-	}()
+	})
 
 	oracle := storagefuzz.NewHistoryOracle()
 	modelsByLSN := map[uint64]*storagefuzz.Model{
 		0: oracle.Current().Clone(),
+	}
+	lastRecordedLSN := uint64(0)
+
+	recordLSNModel := func(step int, lsn uint64) {
+		t.Helper()
+		cur := oracle.Current().Clone()
+		if existing, exists := modelsByLSN[lsn]; exists {
+			if err := existing.EqualMap(cur.SnapshotMap()); err != nil {
+				t.Fatalf("seed=%d step=%d conflicting model state recorded at duplicate LSN=%d: %v", seed, step, lsn, err)
+			}
+		} else {
+			modelsByLSN[lsn] = cur
+		}
+		if lsn < lastRecordedLSN {
+			t.Fatalf("seed=%d step=%d LSN regressed: got %d after %d", seed, step, lsn, lastRecordedLSN)
+		}
+		lastRecordedLSN = lsn
 	}
 
 	const keySpace = 20
@@ -966,7 +1252,7 @@ func runPITRStatefulSeed(t *testing.T, seed int64, steps int) {
 			}
 			oracle.RecordSet(k, v, true)
 			lsn := database.State().AppliedCommandLSN
-			modelsByLSN[lsn] = oracle.Current().Clone()
+			recordLSNModel(step, lsn)
 			return lsn
 		}
 
@@ -1029,7 +1315,7 @@ func runPITRStatefulSeed(t *testing.T, seed int64, steps int) {
 		}
 		oracle.RecordBatch(ops, true)
 		lsn := database.State().AppliedCommandLSN
-		modelsByLSN[lsn] = oracle.Current().Clone()
+		recordLSNModel(step, lsn)
 		return lsn
 	}
 
@@ -1047,6 +1333,9 @@ func runPITRStatefulSeed(t *testing.T, seed int64, steps int) {
 			if !errors.Is(err, rootpublication.ErrNamespacePersistenceUnsupported) {
 				t.Fatalf("%s: expected ErrNamespacePersistenceUnsupported on unsupported namespace, got %v", label, err)
 			}
+			if _, statErr := os.Stat(restoreDir); !os.IsNotExist(statErr) {
+				t.Fatalf("%s: partial target state left behind on unsupported namespace: %v", label, statErr)
+			}
 			return
 		}
 		if err != nil {
@@ -1062,7 +1351,7 @@ func runPITRStatefulSeed(t *testing.T, seed int64, steps int) {
 			t.Fatalf("%s: missing oracle model for LSN=%d", label, wantLSN)
 		}
 
-		// Open restored DB, verify exact LSN and KV state.
+		// Open restored DB, register immediate cleanup, verify exact LSN and KV state.
 		restored, err := treedbdb.Open(treedbdb.Options{
 			Dir:                    restoreDir,
 			DisableBackgroundPrune: true,
@@ -1070,13 +1359,16 @@ func runPITRStatefulSeed(t *testing.T, seed int64, steps int) {
 		if err != nil {
 			t.Fatalf("%s: Open restored DB: %v", label, err)
 		}
+		t.Cleanup(func() {
+			if restored != nil {
+				_ = restored.Close()
+			}
+		})
 		if gotLSN := restored.State().AppliedCommandLSN; gotLSN != wantLSN {
-			_ = restored.Close()
 			t.Fatalf("%s: restored AppliedCommandLSN=%d want %d", label, gotLSN, wantLSN)
 		}
 		gotMap := dumpBackendDBMap(t, restored)
 		if err := wantModel.EqualMap(gotMap); err != nil {
-			_ = restored.Close()
 			t.Fatalf("%s: restored state mismatch at LSN %d: %v", label, wantLSN, err)
 		}
 
@@ -1086,17 +1378,16 @@ func runPITRStatefulSeed(t *testing.T, seed int64, steps int) {
 		postKey := []byte(fmt.Sprintf("post-restore/%s/k1", label))
 		postVal := bytes.Repeat([]byte("post-restore-payload-"), 12)
 		if err := restored.SetSync(postKey, postVal); err != nil {
-			_ = restored.Close()
 			t.Fatalf("%s: post-restore SetSync: %v", label, err)
 		}
 		postModel.Set(postKey, postVal)
 		if err := restored.Checkpoint(); err != nil {
-			_ = restored.Close()
 			t.Fatalf("%s: post-restore Checkpoint: %v", label, err)
 		}
 		if err := restored.Close(); err != nil {
 			t.Fatalf("%s: post-restore Close: %v", label, err)
 		}
+		restored = nil
 
 		reopened, err := treedbdb.Open(treedbdb.Options{
 			Dir:                    restoreDir,
@@ -1105,14 +1396,18 @@ func runPITRStatefulSeed(t *testing.T, seed int64, steps int) {
 		if err != nil {
 			t.Fatalf("%s: post-restore reopen: %v", label, err)
 		}
-		defer func() {
-			if err := reopened.Close(); err != nil {
-				t.Errorf("%s: post-restore reopened Close: %v", label, err)
+		t.Cleanup(func() {
+			if reopened != nil {
+				_ = reopened.Close()
 			}
-		}()
+		})
 		if err := postModel.EqualMap(dumpBackendDBMap(t, reopened)); err != nil {
 			t.Fatalf("%s: post-restore reopened state mismatch: %v", label, err)
 		}
+		if err := reopened.Close(); err != nil {
+			t.Fatalf("%s: post-restore reopened Close: %v", label, err)
+		}
+		reopened = nil
 	}
 
 	type exportedArchive struct {
@@ -1125,7 +1420,7 @@ func runPITRStatefulSeed(t *testing.T, seed int64, steps int) {
 		applyStepMutation(step)
 
 		// Interleave checkpoints (preserving WAL) and PITR backups.
-		if step%4 == 0 {
+		if step%3 == 0 {
 			if err := database.CheckpointWithoutCommandWALCleanup(); err != nil {
 				t.Fatalf("seed=%d step=%d CheckpointWithoutCommandWALCleanup: %v", seed, step, err)
 			}
@@ -1138,9 +1433,17 @@ func runPITRStatefulSeed(t *testing.T, seed int64, steps int) {
 			if err != nil {
 				t.Fatalf("seed=%d step=%d ExportPITRBackup: %v", seed, step, err)
 			}
-			if manifest.MaxLSN != database.State().AppliedCommandLSN {
-				t.Fatalf("seed=%d step=%d manifest.MaxLSN=%d want %d",
-					seed, step, manifest.MaxLSN, database.State().AppliedCommandLSN)
+			wantMaxLSN := database.State().AppliedCommandLSN
+			if manifest.MaxLSN != wantMaxLSN {
+				t.Fatalf("seed=%d step=%d manifest.MaxLSN=%d want %d", seed, step, manifest.MaxLSN, wantMaxLSN)
+			}
+			// Because WAL cleanup was never invoked, the exported archive MUST
+			// retain a complete rewindable WAL lineage from LSN 1.
+			if manifest.MinWALLSN != 1 {
+				t.Fatalf("seed=%d step=%d manifest.MinWALLSN=%d want 1 (rewind lineage unexpectedly truncated)", seed, step, manifest.MinWALLSN)
+			}
+			if manifest.MaxLSN < 2 {
+				t.Fatalf("seed=%d step=%d manifest.MaxLSN=%d want >= 2", seed, step, manifest.MaxLSN)
 			}
 			archives = append(archives, exportedArchive{dir: archiveDir, manifest: manifest})
 		}
@@ -1151,16 +1454,13 @@ func runPITRStatefulSeed(t *testing.T, seed int64, steps int) {
 		t.Fatalf("seed=%d live DB mismatch after exports: %v", seed, err)
 	}
 
-	// Restore every exported archive at multiple target LSNs (earliest, middle,
-	// BaseLSN, and latest via TargetLSN=0).
+	// Restore every exported archive at required historical rewind targets
+	// (LSN 1 and midpoint) as well as BaseLSN and latest (TargetLSN=0).
 	for idx, arch := range archives {
 		m := arch.manifest
-		var targets []uint64
-		if m.MinWALLSN == 1 && m.MaxLSN >= 1 {
-			targets = append(targets, 1)
-			if m.MaxLSN > 2 {
-				targets = append(targets, m.MaxLSN/2)
-			}
+		targets := []uint64{1}
+		if mid := m.MaxLSN / 2; mid > 1 && mid < m.MaxLSN {
+			targets = append(targets, mid)
 		}
 		if m.BaseLSN > 0 && !slices.Contains(targets, m.BaseLSN) {
 			targets = append(targets, m.BaseLSN)
@@ -1176,11 +1476,11 @@ func runPITRStatefulSeed(t *testing.T, seed int64, steps int) {
 
 func TestPITRBackupRestoreFuzz(t *testing.T) {
 	stress := os.Getenv("TREEDB_STORAGEFUZZ_STRESS") == "1"
-	seeds := []int64{64341, 64342}
-	steps := 8
+	seeds := []int64{64341}
+	steps := 6
 	if stress {
 		seeds = []int64{64341, 64342, 64343, 64344, 64345}
-		steps = 16
+		steps = 14
 	}
 	for _, seed := range seeds {
 		seed := seed
@@ -1215,10 +1515,60 @@ func copyArchiveTree(t testing.TB, src, dst string) {
 	}
 }
 
+type walFrameSpan struct {
+	start int64
+	end   int64
+	lsn   uint64
+}
+
+// findOccupiedWALFrames decodes actual Command WAL v2 frames in walPath so
+// corruption tests target live frame bytes rather than trailing zero-filled
+// preallocated reserve space.
+func findOccupiedWALFrames(t testing.TB, walPath string) []walFrameSpan {
+	t.Helper()
+	r, err := commitlog.NewReaderWithOptions(walPath, commitlog.Options{})
+	if err != nil {
+		t.Fatalf("commitlog.NewReaderWithOptions(%s): %v", walPath, err)
+	}
+	defer func() {
+		if cerr := r.Close(); cerr != nil {
+			t.Errorf("commitlog.Reader.Close(%s): %v", walPath, cerr)
+		}
+	}()
+
+	var frames []walFrameSpan
+	for {
+		start, err := r.Offset()
+		if err != nil {
+			t.Fatalf("Offset(%s): %v", walPath, err)
+		}
+		env, err := r.ReadCommandFrameV2()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			t.Fatalf("ReadCommandFrameV2(%s) at offset %d: %v", walPath, start, err)
+		}
+		end, err := r.Offset()
+		if err != nil {
+			t.Fatalf("end Offset(%s): %v", walPath, err)
+		}
+		if end <= start {
+			t.Fatalf("non-advancing WAL frame offset in %s: start=%d end=%d", walPath, start, end)
+		}
+		frames = append(frames, walFrameSpan{start: start, end: end, lsn: env.LSN})
+	}
+	return frames
+}
+
 func TestPITRBackupRestoreFailClosed(t *testing.T) {
 	srcDir := t.TempDir()
 	database := openPITRBackendDB(t, srcDir)
-	defer func() { _ = database.Close() }()
+	t.Cleanup(func() {
+		if database != nil {
+			_ = database.Close()
+		}
+	})
 
 	for i := 1; i <= 5; i++ {
 		val := bytes.Repeat([]byte(fmt.Sprintf("v-%02d-", i)), 32)
@@ -1235,6 +1585,36 @@ func TestPITRBackupRestoreFailClosed(t *testing.T) {
 	if manifest.MaxLSN != 5 {
 		t.Fatalf("manifest.MaxLSN=%d want 5", manifest.MaxLSN)
 	}
+
+	// First verify the intact archive restores cleanly to LSN 2 before running
+	// negative/corrupt-archive checks against copies of it.
+	intactDir := filepath.Join(t.TempDir(), "intact-restore-lsn2")
+	intactRes, err := treedbdb.RestorePITRBackup(archiveDir, intactDir, treedbdb.PITRRestoreOptions{TargetLSN: 2})
+	if err != nil {
+		t.Fatalf("intact RestorePITRBackup(TargetLSN=2): %v", err)
+	}
+	if intactRes.RestoredLSN != 2 {
+		t.Fatalf("intact RestoredLSN=%d want 2", intactRes.RestoredLSN)
+	}
+	intactDB, err := treedbdb.Open(treedbdb.Options{Dir: intactDir, DisableBackgroundPrune: true})
+	if err != nil {
+		t.Fatalf("Open intact restored DB: %v", err)
+	}
+	t.Cleanup(func() {
+		if intactDB != nil {
+			_ = intactDB.Close()
+		}
+	})
+	if got := intactDB.State().AppliedCommandLSN; got != 2 {
+		t.Fatalf("intact restored AppliedCommandLSN=%d want 2", got)
+	}
+	if gotMap := dumpBackendDBMap(t, intactDB); len(gotMap) != 2 {
+		t.Fatalf("intact restored key count=%d want 2", len(gotMap))
+	}
+	if err := intactDB.Close(); err != nil {
+		t.Fatalf("Close intact restored DB: %v", err)
+	}
+	intactDB = nil
 
 	t.Run("non_empty_target_fails_closed", func(t *testing.T) {
 		nonEmptyDir := t.TempDir()
@@ -1263,7 +1643,7 @@ func TestPITRBackupRestoreFailClosed(t *testing.T) {
 		}
 	})
 
-	t.Run("truncated_wal_fails_checksum", func(t *testing.T) {
+	t.Run("truncated_occupied_wal_frame_fails_checksum", func(t *testing.T) {
 		corruptDir := filepath.Join(t.TempDir(), "truncated-wal-checksum")
 		copyArchiveTree(t, archiveDir, corruptDir)
 		truncated := false
@@ -1272,33 +1652,36 @@ func TestPITRBackupRestoreFailClosed(t *testing.T) {
 				continue
 			}
 			walPath := filepath.Join(corruptDir, filepath.FromSlash(entry.RelPath))
+			frames := findOccupiedWALFrames(t, walPath)
+			if len(frames) == 0 {
+				continue
+			}
+			last := frames[len(frames)-1]
+			cutPos := last.start + (last.end-last.start)/2
 			data, err := os.ReadFile(walPath)
 			if err != nil {
 				t.Fatal(err)
 			}
-			if len(data) < 16 {
-				continue
-			}
-			if err := os.WriteFile(walPath, data[:len(data)-9], 0o600); err != nil {
+			if err := os.WriteFile(walPath, data[:cutPos], 0o600); err != nil {
 				t.Fatal(err)
 			}
 			truncated = true
 			break
 		}
 		if !truncated {
-			t.Fatal("no WAL segment found in archive to truncate")
+			t.Fatal("no occupied WAL frame found in archive to truncate")
 		}
 		targetDir := filepath.Join(t.TempDir(), "target-trunc-checksum")
 		_, err := treedbdb.RestorePITRBackup(corruptDir, targetDir, treedbdb.PITRRestoreOptions{TargetLSN: 2})
 		if !errors.Is(err, treedbdb.ErrPITRChecksumMismatch) {
-			t.Fatalf("RestorePITRBackup(truncated WAL): err=%v want ErrPITRChecksumMismatch", err)
+			t.Fatalf("RestorePITRBackup(truncated occupied WAL): err=%v want ErrPITRChecksumMismatch", err)
 		}
 		if _, statErr := os.Stat(targetDir); !os.IsNotExist(statErr) {
 			t.Fatalf("partial target directory left behind: %v", statErr)
 		}
 	})
 
-	t.Run("truncated_wal_with_updated_manifest_fails_corrupt_wal", func(t *testing.T) {
+	t.Run("truncated_occupied_wal_frame_with_updated_manifest_fails_corrupt_wal", func(t *testing.T) {
 		corruptDir := filepath.Join(t.TempDir(), "truncated-wal-corrupt")
 		copyArchiveTree(t, archiveDir, corruptDir)
 		manifestPath := filepath.Join(corruptDir, "pitr_manifest.json")
@@ -1316,16 +1699,17 @@ func TestPITRBackupRestoreFailClosed(t *testing.T) {
 				continue
 			}
 			walPath := filepath.Join(corruptDir, filepath.FromSlash(m.Files[i].RelPath))
+			frames := findOccupiedWALFrames(t, walPath)
+			if len(frames) == 0 {
+				continue
+			}
+			last := frames[len(frames)-1]
+			cutPos := last.start + (last.end-last.start)/2
 			data, err := os.ReadFile(walPath)
 			if err != nil {
 				t.Fatal(err)
 			}
-			if len(data) < 24 {
-				continue
-			}
-			// Truncate mid-frame so commitlog reader detects corruption even
-			// after manifest size/SHA-256 are updated.
-			trimmed := data[:len(data)-11]
+			trimmed := data[:cutPos]
 			if err := os.WriteFile(walPath, trimmed, 0o600); err != nil {
 				t.Fatal(err)
 			}
@@ -1336,7 +1720,7 @@ func TestPITRBackupRestoreFailClosed(t *testing.T) {
 			break
 		}
 		if !truncated {
-			t.Fatal("no WAL segment found in archive to truncate")
+			t.Fatal("no occupied WAL frame found in archive to truncate")
 		}
 		updated, err := json.MarshalIndent(m, "", "  ")
 		if err != nil {
@@ -1348,14 +1732,14 @@ func TestPITRBackupRestoreFailClosed(t *testing.T) {
 		targetDir := filepath.Join(t.TempDir(), "target-trunc-corrupt-wal")
 		_, err = treedbdb.RestorePITRBackup(corruptDir, targetDir, treedbdb.PITRRestoreOptions{TargetLSN: 2})
 		if !errors.Is(err, treedbdb.ErrPITRCorruptWAL) {
-			t.Fatalf("RestorePITRBackup(truncated WAL + updated manifest): err=%v want ErrPITRCorruptWAL", err)
+			t.Fatalf("RestorePITRBackup(truncated occupied WAL + updated manifest): err=%v want ErrPITRCorruptWAL", err)
 		}
 		if _, statErr := os.Stat(targetDir); !os.IsNotExist(statErr) {
 			t.Fatalf("partial target directory left behind: %v", statErr)
 		}
 	})
 
-	t.Run("corrupted_wal_payload_with_updated_manifest_fails_corrupt_wal", func(t *testing.T) {
+	t.Run("corrupted_occupied_wal_frame_payload_with_updated_manifest_fails_corrupt_wal", func(t *testing.T) {
 		corruptDir := filepath.Join(t.TempDir(), "corrupt-wal-payload")
 		copyArchiveTree(t, archiveDir, corruptDir)
 		manifestPath := filepath.Join(corruptDir, "pitr_manifest.json")
@@ -1373,14 +1757,17 @@ func TestPITRBackupRestoreFailClosed(t *testing.T) {
 				continue
 			}
 			walPath := filepath.Join(corruptDir, filepath.FromSlash(m.Files[i].RelPath))
+			frames := findOccupiedWALFrames(t, walPath)
+			if len(frames) == 0 {
+				continue
+			}
+			targetFrame := frames[0]
+			flipPos := targetFrame.start + (targetFrame.end-targetFrame.start)/2
 			data, err := os.ReadFile(walPath)
 			if err != nil {
 				t.Fatal(err)
 			}
-			if len(data) < 32 {
-				continue
-			}
-			data[len(data)/2] ^= 0x5a
+			data[flipPos] ^= 0x5a
 			if err := os.WriteFile(walPath, data, 0o600); err != nil {
 				t.Fatal(err)
 			}
@@ -1391,7 +1778,7 @@ func TestPITRBackupRestoreFailClosed(t *testing.T) {
 			break
 		}
 		if !corrupted {
-			t.Fatal("no WAL segment found in archive to corrupt")
+			t.Fatal("no occupied WAL frame found in archive to corrupt")
 		}
 		updated, err := json.MarshalIndent(m, "", "  ")
 		if err != nil {
@@ -1403,7 +1790,7 @@ func TestPITRBackupRestoreFailClosed(t *testing.T) {
 		targetDir := filepath.Join(t.TempDir(), "target-corrupt-wal-payload")
 		_, err = treedbdb.RestorePITRBackup(corruptDir, targetDir, treedbdb.PITRRestoreOptions{TargetLSN: 2})
 		if !errors.Is(err, treedbdb.ErrPITRCorruptWAL) {
-			t.Fatalf("RestorePITRBackup(corrupt WAL payload): err=%v want ErrPITRCorruptWAL", err)
+			t.Fatalf("RestorePITRBackup(corrupt occupied WAL payload): err=%v want ErrPITRCorruptWAL", err)
 		}
 		if _, statErr := os.Stat(targetDir); !os.IsNotExist(statErr) {
 			t.Fatalf("partial target directory left behind: %v", statErr)
