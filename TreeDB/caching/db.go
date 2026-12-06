@@ -29044,6 +29044,7 @@ func (db *DB) deleteRange(start, end []byte, appendCommand func() error) (err er
 			return nil
 		}
 
+		backendRangeKnown := db.backendRangeKnown
 		backendRange := db.backendRange
 
 		// If we need to enumerate keys from the current mutable memtable, rotate it
@@ -29163,7 +29164,7 @@ func (db *DB) deleteRange(start, end []byte, appendCommand func() error) (err er
 			tombstoneKeys uint64
 		)
 
-		if overlapsQuery(start, end, backendRange) {
+		if !backendRangeKnown || overlapsQuery(start, end, backendRange) {
 			it, err := db.backend.Iterator(start, end)
 			if err != nil {
 				return err
@@ -39327,6 +39328,7 @@ func (b *Batch) writeRangeBatch(sync bool) error {
 	materialized = append(materialized, points...)
 
 	origEntries := b.entries
+	origPtrValueIdxs := b.ptrValueIdxs
 	origHasRanges := b.hasDeleteRanges
 	origStreamEligible := b.streamEligible
 	origHasViewOps := b.hasViewOps
@@ -39334,18 +39336,21 @@ func (b *Batch) writeRangeBatch(sync bool) error {
 	origCommandWALCompactRanges := b.commandWALCompactRanges
 	origCommandWALCompactPointStart := b.commandWALCompactPointStart
 	b.entries = materialized
+	b.ptrValueIdxs = nil
 	b.hasDeleteRanges = false
 	b.streamEligible = false
 	b.commandWALCompactReplay = len(ranges) > 0
 	b.commandWALCompactRanges = ranges
 	b.commandWALCompactPointStart = len(materialized) - len(points)
 	// Materialization reallocates and reorders entries, so any ptrValueIdxs still
-	// refer to the original entry indexes. Force the safe copy path for this write
-	// instead of retaining batch arenas by stale indexes.
+	// refer to the original entry indexes. Clear ptrValueIdxs and force the safe
+	// copy path for this write instead of indexing materialized entries by stale
+	// indexes (including during command-WAL materialized-RID cleanup).
 	b.hasViewOps = true
 	err := b.writeRegularLocked(sync, unlockWriteMu, false)
 	if err != nil {
 		b.entries = origEntries
+		b.ptrValueIdxs = origPtrValueIdxs
 		b.hasDeleteRanges = origHasRanges
 		b.streamEligible = origStreamEligible
 		b.hasViewOps = origHasViewOps
@@ -40310,9 +40315,17 @@ func (b *Batch) writeRegularLocked(syncWrite bool, unlockWriteMu func(), release
 			// pointer-in-memtable representation needs only ValuePtr, so clear the
 			// serialization copy before any sorted/steal publication path can take
 			// ownership of it.
-			for _, idx := range b.ptrValueIdxs {
-				if b.entries[idx].IsPtr {
-					b.entries[idx].Value = nil
+			if len(b.ptrValueIdxs) > 0 {
+				for _, idx := range b.ptrValueIdxs {
+					if b.entries[idx].IsPtr {
+						b.entries[idx].Value = nil
+					}
+				}
+			} else if b.hasViewOps {
+				for i := range b.entries {
+					if b.entries[i].IsPtr {
+						b.entries[i].Value = nil
+					}
 				}
 			}
 		}
