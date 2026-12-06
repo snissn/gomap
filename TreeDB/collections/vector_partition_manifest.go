@@ -13,7 +13,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"hash/crc32"
 	"io"
 	"math"
 	"os"
@@ -26,6 +25,7 @@ import (
 
 	backenddb "github.com/snissn/gomap/TreeDB/db"
 	"github.com/snissn/gomap/TreeDB/internal/commitlog"
+	"github.com/snissn/gomap/TreeDB/internal/crc"
 	"github.com/snissn/gomap/TreeDB/internal/rootpublication"
 )
 
@@ -3927,8 +3927,8 @@ func verifyVectorPartitionAssetsWithContextV1(ctx context.Context, root, namespa
 			r:   io.NewSectionReader(file, a.Ref.Offset, a.Ref.Length),
 		}
 		sha := sha256.New()
-		crc := crc32.NewIEEE()
-		written, err := io.CopyBuffer(io.MultiWriter(sha, crc), section, make([]byte, 64<<10))
+		crcHash := crc.NewIEEE()
+		written, err := io.CopyBuffer(io.MultiWriter(sha, crcHash), section, make([]byte, 64<<10))
 		closeErr := file.Close()
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return ctxErr
@@ -3936,7 +3936,7 @@ func verifyVectorPartitionAssetsWithContextV1(ctx context.Context, root, namespa
 		if err != nil || closeErr != nil || uint64(written) != a.Bytes {
 			return fmt.Errorf("collections: vector partition asset %q streaming read", a.ID)
 		}
-		if crc.Sum32() != a.Ref.Checksum {
+		if crcHash.Sum32() != a.Ref.Checksum {
 			return fmt.Errorf("collections: vector partition asset %q CRC mismatch", a.ID)
 		}
 		if hex.EncodeToString(sha.Sum(nil)) != a.Checksum {

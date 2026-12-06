@@ -5,13 +5,14 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
-	"hash/crc32"
 	"io"
 	"math"
 	"runtime"
 	"sort"
 	"sync"
 	"sync/atomic"
+
+	"github.com/snissn/gomap/TreeDB/internal/crc"
 )
 
 const (
@@ -1353,7 +1354,7 @@ func streamQueryReadyGlobalDictSection(rw queryReadyStreamReadWriterAt, gdBaseOf
 		if err := readFullAt(rw, crcBuf[:n], gdBaseOffset+int64(off)); err != nil {
 			return 0, 0, 0, err
 		}
-		gdCRC = crc32.Update(gdCRC, queryReadyBaseCRCTable, crcBuf[:n])
+		gdCRC = crc.UpdateCastagnoli(gdCRC, crcBuf[:n])
 		off += n
 	}
 	return cursor, gdCRC, peakBufBytes, nil

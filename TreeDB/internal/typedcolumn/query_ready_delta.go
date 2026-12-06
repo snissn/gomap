@@ -4,13 +4,14 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
-	"hash/crc32"
 	"math"
 	"os"
 	"slices"
 	"sort"
 	"sync"
 	"time"
+
+	"github.com/snissn/gomap/TreeDB/internal/crc"
 )
 
 // Query-ready delta generation envelopes are rebuildable, non-authoritative
@@ -190,7 +191,7 @@ func buildQueryReadyDeltaEnvelope(kind QueryReadyGenerationKind, identity QueryR
 		binary.LittleEndian.PutUint64(entry[0:8], uint64(tombstone.PrimaryID))
 		binary.LittleEndian.PutUint64(entry[8:16], tombstone.GenerationID)
 	}
-	binary.LittleEndian.PutUint32(out[56:60], crc32.Checksum(table, queryReadyBaseCRCTable))
+	binary.LittleEndian.PutUint32(out[56:60], crc.ChecksumCastagnoli(table))
 	baseEncodeStarted := time.Now()
 	inner := encodeQueryReadyBaseGeneration(identity, basePlan, out[payloadOffset:])
 	baseEncodeTime := time.Since(baseEncodeStarted)
@@ -331,7 +332,7 @@ func openQueryReadyDeltaEnvelope(data []byte, expected QueryReadyBaseIdentity, e
 		return nil, fmt.Errorf("typedcolumn: query-ready delta tombstone table bytes=%d exceed image=%d", tableEnd, len(data))
 	}
 	table := data[queryReadyDeltaHeaderBytes:tableEnd]
-	if got, want := crc32.Checksum(table, queryReadyBaseCRCTable), binary.LittleEndian.Uint32(data[56:60]); got != want {
+	if got, want := crc.ChecksumCastagnoli(table), binary.LittleEndian.Uint32(data[56:60]); got != want {
 		return nil, fmt.Errorf("typedcolumn: query-ready delta tombstone checksum=%08x want %08x", got, want)
 	}
 	payloadOffset64 := binary.LittleEndian.Uint64(data[64:72])
@@ -418,7 +419,7 @@ func normalizeQueryReadyTombstones(input []Tombstone, generation uint64) ([]Tomb
 func queryReadyDeltaHeaderChecksum(header []byte) uint32 {
 	copyHeader := slices.Clone(header)
 	clear(copyHeader[52:56])
-	return crc32.Checksum(copyHeader, queryReadyBaseCRCTable)
+	return crc.ChecksumCastagnoli(copyHeader)
 }
 
 type QueryReadyDeltaBoundPolicy struct {

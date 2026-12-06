@@ -16,6 +16,8 @@ import (
 	"github.com/snissn/gomap/TreeDB/internal/crc"
 )
 
+var queryReadyBaseCRCTable = crc32.MakeTable(crc32.Castagnoli)
+
 func TestQueryReadyBaseGenerationReopenParity(t *testing.T) {
 	identity := queryReadyBaseTestIdentity(41)
 	image := mustTransplantImage(t, mustTransplantPart(t, 701, transplantTestOptions([]SortKeyColumn{{Column: "id"}}), transplantTestBatch()))

@@ -7,7 +7,6 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
-	"hash/crc32"
 	"io"
 	"os"
 	"path/filepath"
@@ -44,7 +43,7 @@ var crc32IEEECombineMats [32][32]uint32
 
 func init() {
 	var odd, even [32]uint32
-	odd[0] = crc32.IEEE
+	odd[0] = crc.IEEE
 	row := uint32(1)
 	for n := 1; n < 32; n++ {
 		odd[n] = row
