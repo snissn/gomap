@@ -237,3 +237,27 @@ func TestBackgroundStorageCompactionReclaimsCoreStorageDebt(t *testing.T) {
 		}
 	}
 }
+
+func TestCompactStorageDidWork(t *testing.T) {
+	if compactStorageDidWork(CompactStorageStats{}) {
+		t.Fatal("empty CompactStorageStats must not report work")
+	}
+	if compactStorageDidWork(CompactStorageStats{
+		Phases: []CompactStoragePhaseStats{
+			{Name: "value-log-rewrite", Status: CompactStoragePhaseStatusNotRequired},
+			{Name: "index-vacuum", Status: CompactStoragePhaseStatusUnsupported},
+		},
+	}) {
+		t.Fatal("unsupported/not-required phases must not report compaction work")
+	}
+	if !compactStorageDidWork(CompactStorageStats{
+		Phases: []CompactStoragePhaseStats{
+			{Name: "value-log-gc", Status: CompactStoragePhaseStatusSucceeded},
+		},
+	}) {
+		t.Fatal("succeeded phase must report compaction work")
+	}
+	if !compactStorageDidWork(CompactStorageStats{ZeroByteValueLogFilesDeleted: 1}) {
+		t.Fatal("deleted zero-byte value-log files must report compaction work")
+	}
+}
