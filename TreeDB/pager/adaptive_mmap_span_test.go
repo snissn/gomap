@@ -94,13 +94,13 @@ func TestAdaptiveMmapSpanCoalescing_GrowAndReopen(t *testing.T) {
 
 	// Async pregrow during Alloc may extend the 12 MiB file by one 4 MiB span
 	// before Close; compute the exact expected 4 MiB span count from file size.
-	info, err := os.Stat(path)
+	statInfo, err := os.Stat(path)
 	if err != nil {
 		t.Fatalf("Stat(%s): %v", path, err)
 	}
-	wantMappings := int((info.Size() + (4 << 20) - 1) / (4 << 20))
+	wantMappings := int((statInfo.Size() + (4 << 20) - 1) / (4 << 20))
 	if wantMappings < 3 || wantMappings > 4 {
-		t.Fatalf("unexpected file size=%d bytes (wantMappings=%d, want 3..4)", info.Size(), wantMappings)
+		t.Fatalf("unexpected file size=%d bytes (wantMappings=%d, want 3..4)", statInfo.Size(), wantMappings)
 	}
 
 	// Reopen RW with 256 KiB chunkSize: file should map in wantMappings x 4 MiB spans.
