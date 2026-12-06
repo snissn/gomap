@@ -317,6 +317,13 @@ func (c *connHandler) handleCopyRowSchema(ctx context.Context, col *collections.
 	stream := &copyDataReader{wc: c.wc}
 	ids := make([][]byte, 0, copyBatchSize)
 	rows := make([][]collections.RowValue, 0, copyBatchSize)
+	var committedIDs [][]byte
+	committed := false
+	defer func() {
+		if !committed && len(committedIDs) > 0 {
+			rollbackCopyIDs(col, committedIDs)
+		}
+	}()
 	var totalRows int64
 
 	flushChunk := func(n int) error {
@@ -337,6 +344,7 @@ func (c *connHandler) handleCopyRowSchema(ctx context.Context, col *collections.
 			if _, err := col.InsertRowBatch(ids[start:end], rows[start:end]); err != nil {
 				return MapError(err)
 			}
+			committedIDs = append(committedIDs, ids[start:end]...)
 			totalRows += int64(end - start)
 		}
 		rem := len(rows) - n
@@ -384,6 +392,7 @@ func (c *connHandler) handleCopyRowSchema(ctx context.Context, col *collections.
 	if err := flushChunk(len(rows)); err != nil {
 		return 0, err
 	}
+	committed = true
 	return totalRows, nil
 }
 
@@ -415,6 +424,13 @@ func (c *connHandler) handleCopyDocument(ctx context.Context, col *collections.C
 	stream := &copyDataReader{wc: c.wc}
 	ids := make([][]byte, 0, copyBatchSize)
 	docs := make([][]byte, 0, copyBatchSize)
+	var committedIDs [][]byte
+	committed := false
+	defer func() {
+		if !committed && len(committedIDs) > 0 {
+			rollbackCopyIDs(col, committedIDs)
+		}
+	}()
 	var totalRows int64
 
 	flushChunk := func(n int) error {
@@ -432,24 +448,26 @@ func (c *connHandler) handleCopyDocument(ctx context.Context, col *collections.C
 			if end > n {
 				end = n
 			}
+			var insertedIDs [][]byte
+			var err error
 			if format == collections.DocumentFormatTemplateV1 {
 				var enc collections.TemplateV1Encoder
 				encoded := make([][]byte, end-start)
 				for i, rawJSON := range docs[start:end] {
-					b, err := enc.EncodeDocumentJSON(rawJSON)
-					if err != nil {
-						return MapError(err)
+					b, encErr := enc.EncodeDocumentJSON(rawJSON)
+					if encErr != nil {
+						return MapError(encErr)
 					}
 					encoded[i] = b
 				}
-				if _, err := col.InsertBatchWithTemplateV1Encoder(ids[start:end], encoded, &enc); err != nil {
-					return MapError(err)
-				}
+				insertedIDs, err = col.InsertBatchWithTemplateV1Encoder(ids[start:end], encoded, &enc)
 			} else {
-				if _, err := col.InsertBatch(ids[start:end], docs[start:end]); err != nil {
-					return MapError(err)
-				}
+				insertedIDs, err = col.InsertBatch(ids[start:end], docs[start:end])
 			}
+			if err != nil {
+				return MapError(err)
+			}
+			committedIDs = append(committedIDs, insertedIDs...)
 			totalRows += int64(end - start)
 		}
 		rem := len(docs) - n
@@ -506,7 +524,18 @@ func (c *connHandler) handleCopyDocument(ctx context.Context, col *collections.C
 	if err := flushChunk(len(docs)); err != nil {
 		return 0, err
 	}
+	committed = true
 	return totalRows, nil
+}
+
+func rollbackCopyIDs(col *collections.Collection, committedIDs [][]byte) {
+	for start := 0; start < len(committedIDs); start += copyBatchSize {
+		end := start + copyBatchSize
+		if end > len(committedIDs) {
+			end = len(committedIDs)
+		}
+		_, _ = col.DeleteBatch(committedIDs[start:end])
+	}
 }
 
 // copyDataReader presents a contiguous io.Reader over a sequence of PG CopyData ('d')

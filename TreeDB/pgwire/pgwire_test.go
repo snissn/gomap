@@ -1490,6 +1490,227 @@ func TestPGWire_ConcurrentClients(t *testing.T) {
 	}
 }
 
+func TestPGWire_CopyMultiChunkAtomicRollback(t *testing.T) {
+	env := startTestServer(t, Config{DefaultEngine: "row"})
+	c := dialPG(t, "tcp", env.addr, false)
+	defer c.close()
+
+	if res := c.simpleQuery(`CREATE TABLE copy_atomic_row (id bigint NOT NULL PRIMARY KEY, val text NOT NULL)`); res.err != nil {
+		t.Fatalf("create row table: %v", res.err)
+	}
+	// Seed one pre-existing row that must survive failed COPY rollbacks.
+	if res := c.simpleQuery(`INSERT INTO copy_atomic_row (id, val) VALUES (999999, 'keep')`); res.err != nil {
+		t.Fatalf("seed row: %v", res.err)
+	}
+
+	const totalRows = 4500 // exceeds copyAtomicBufferLimit (4000) so chunk 1 flushes mid-stream
+
+	// 1) Row-schema COPY TEXT: 4,500 valid rows followed by CopyFail must leave only the pre-existing row.
+	var textBuf bytes.Buffer
+	for i := 0; i < totalRows; i++ {
+		fmt.Fprintf(&textBuf, "%d\trow_%d\n", i, i)
+	}
+	_ = c.writeMsg(msgQuery, append([]byte("COPY copy_atomic_row (id, val) FROM STDIN"), 0))
+	_ = c.w.Flush()
+	expectMsg(t, c, respCopyInResponse)
+	_ = c.writeMsg(msgCopyData, textBuf.Bytes())
+	_ = c.writeMsg(msgCopyFail, append([]byte("client abort after flush"), 0))
+	_ = c.w.Flush()
+	typ, payload, err := c.readMsg()
+	if err != nil || typ != respError {
+		t.Fatalf("expected ErrorResponse on CopyFail, got %q %v", typ, err)
+	}
+	if pgErr := parseErrorPayload(payload); pgErr.Code != SQLStateQueryCanceled {
+		t.Fatalf("expected SQLSTATE 57014 on CopyFail, got %v", pgErr)
+	}
+	expectReady(t, c, 'I')
+
+	if res := c.simpleQuery(`SELECT COUNT(*) FROM copy_atomic_row`); res.err != nil || len(res.rows) != 1 || string(res.rows[0][0]) != "1" {
+		t.Fatalf("after CopyFail expected 1 pre-existing row, got %+v", res)
+	}
+
+	// 2) Row-schema COPY TEXT: 4,500 valid rows + bad row at the end must roll back earlier flushed chunks.
+	var badBuf bytes.Buffer
+	badBuf.Write(textBuf.Bytes())
+	badBuf.WriteString("not_an_int\tbad\n")
+	_ = c.writeMsg(msgQuery, append([]byte("COPY copy_atomic_row (id, val) FROM STDIN"), 0))
+	_ = c.w.Flush()
+	expectMsg(t, c, respCopyInResponse)
+	_ = c.writeMsg(msgCopyData, badBuf.Bytes())
+	_ = c.writeMsg(msgCopyDone, nil)
+	_ = c.w.Flush()
+	typ, payload, err = c.readMsg()
+	if err != nil || typ != respError {
+		t.Fatalf("expected ErrorResponse on bad COPY row, got %q %v", typ, err)
+	}
+	if pgErr := parseErrorPayload(payload); pgErr.Code != SQLStateInvalidTextRepr {
+		t.Fatalf("expected SQLSTATE 22P02 on bad COPY row, got %v", pgErr)
+	}
+	expectReady(t, c, 'I')
+
+	if res := c.simpleQuery(`SELECT COUNT(*) FROM copy_atomic_row`); res.err != nil || len(res.rows) != 1 || string(res.rows[0][0]) != "1" {
+		t.Fatalf("after parse error expected 1 pre-existing row, got %+v", res)
+	}
+
+	// 3) Retrying the same 4,500 rows with CopyDone must succeed cleanly with zero duplicates.
+	_ = c.writeMsg(msgQuery, append([]byte("COPY copy_atomic_row (id, val) FROM STDIN"), 0))
+	_ = c.w.Flush()
+	expectMsg(t, c, respCopyInResponse)
+	_ = c.writeMsg(msgCopyData, textBuf.Bytes())
+	_ = c.writeMsg(msgCopyDone, nil)
+	_ = c.w.Flush()
+	expectCommandComplete(t, c, fmt.Sprintf("COPY %d", totalRows))
+	expectReady(t, c, 'I')
+
+	if res := c.simpleQuery(`SELECT COUNT(*) FROM copy_atomic_row`); res.err != nil || len(res.rows) != 1 || string(res.rows[0][0]) != fmt.Sprintf("%d", totalRows+1) {
+		t.Fatalf("after retry COPY expected %d rows, got %+v", totalRows+1, res)
+	}
+
+	// 4) Document COPY TEXT: 4,500 valid rows followed by CopyFail must leave 0 rows.
+	if res := c.simpleQuery(`CREATE TABLE copy_atomic_doc ENGINE = document`); res.err != nil {
+		t.Fatalf("create doc table: %v", res.err)
+	}
+	_ = c.writeMsg(msgQuery, append([]byte("COPY copy_atomic_doc (_id, val) FROM STDIN"), 0))
+	_ = c.w.Flush()
+	expectMsg(t, c, respCopyInResponse)
+	_ = c.writeMsg(msgCopyData, textBuf.Bytes())
+	_ = c.writeMsg(msgCopyFail, append([]byte("abort doc copy"), 0))
+	_ = c.w.Flush()
+	typ, payload, err = c.readMsg()
+	if err != nil || typ != respError {
+		t.Fatalf("expected ErrorResponse on doc CopyFail, got %q %v", typ, err)
+	}
+	if pgErr := parseErrorPayload(payload); pgErr.Code != SQLStateQueryCanceled {
+		t.Fatalf("expected SQLSTATE 57014 on doc CopyFail, got %v", pgErr)
+	}
+	expectReady(t, c, 'I')
+
+	if res := c.simpleQuery(`SELECT COUNT(*) FROM copy_atomic_doc`); res.err != nil || len(res.rows) != 1 || string(res.rows[0][0]) != "0" {
+		t.Fatalf("after doc CopyFail expected 0 rows, got %+v", res)
+	}
+}
+
+func TestPGWire_ExtendedBinaryExpressionOIDConsistency(t *testing.T) {
+	env := startTestServer(t, Config{DefaultEngine: "row"})
+	c := dialPG(t, "tcp", env.addr, false)
+	defer c.close()
+
+	if res := c.simpleQuery(`CREATE TABLE probe (id bigint NOT NULL PRIMARY KEY, n bigint NOT NULL, f double precision NOT NULL, s text NOT NULL)`); res.err != nil {
+		t.Fatalf("create probe: %v", res.err)
+	}
+	if res := c.simpleQuery(`INSERT INTO probe (id, n, f, s) VALUES (1, 10, 2.5, 'hi')`); res.err != nil {
+		t.Fatalf("insert probe: %v", res.err)
+	}
+
+	// 1) Typed expressions: OIDs inferred accurately and binary encoding matches each OID.
+	q := `SELECT id + 1, id > 0, id / 2, n + f, -n, CASE WHEN id = 1 THEN id ELSE s END FROM probe`
+	c.writeParse("expr_bin", q, nil)
+	c.writeBind("", "expr_bin", nil, nil, []int16{FormatBinary})
+	c.writeDescribe('P', "")
+	c.writeExecute("", 0)
+	c.writeSync()
+
+	expectMsg(t, c, respParseComplete)
+	expectMsg(t, c, respBindComplete)
+
+	typ, payload, err := c.readMsg()
+	if err != nil || typ != respRowDescription {
+		t.Fatalf("expected RowDescription, got %q %v", typ, err)
+	}
+	cols := parseRowDescription(payload)
+	wantOIDs := []uint32{OIDInt8, OIDBool, OIDFloat8, OIDFloat8, OIDInt8, OIDText}
+	if len(cols) != len(wantOIDs) {
+		t.Fatalf("RowDescription cols=%d, want %d", len(cols), len(wantOIDs))
+	}
+	for i, want := range wantOIDs {
+		if cols[i].OID != want || cols[i].Format != FormatBinary {
+			t.Fatalf("col[%d] = (OID=%d, fmt=%d), want (OID=%d, fmt=%d)", i, cols[i].OID, cols[i].Format, want, FormatBinary)
+		}
+	}
+
+	typ, payload, err = c.readMsg()
+	if err != nil || typ != respDataRow {
+		t.Fatalf("expected DataRow, got %q %v", typ, err)
+	}
+	row := parseDataRow(payload)
+	if len(row) != len(wantOIDs) {
+		t.Fatalf("DataRow cols=%d, want %d", len(row), len(wantOIDs))
+	}
+	if len(row[0]) != 8 || int64(binary.BigEndian.Uint64(row[0])) != 2 {
+		t.Fatalf("col 0 (id+1) binary = %x, want int64(2)", row[0])
+	}
+	if len(row[1]) != 1 || row[1][0] != 1 {
+		t.Fatalf("col 1 (id>0) binary = %x, want bool(true)", row[1])
+	}
+	if len(row[2]) != 8 || math.Float64frombits(binary.BigEndian.Uint64(row[2])) != 0.5 {
+		t.Fatalf("col 2 (id/2) binary = %x, want float64(0.5)", row[2])
+	}
+	if len(row[3]) != 8 || math.Float64frombits(binary.BigEndian.Uint64(row[3])) != 12.5 {
+		t.Fatalf("col 3 (n+f) binary = %x, want float64(12.5)", row[3])
+	}
+	if len(row[4]) != 8 || int64(binary.BigEndian.Uint64(row[4])) != -10 {
+		t.Fatalf("col 4 (-n) binary = %x, want int64(-10)", row[4])
+	}
+	// Fallback OIDText column returning int64(1) must encode as UTF-8 text "1", not 8 binary bytes.
+	if string(row[5]) != "1" {
+		t.Fatalf("col 5 (mixed CASE -> OIDText) binary = %x (%q), want UTF-8 %q", row[5], string(row[5]), "1")
+	}
+
+	expectCommandComplete(t, c, "SELECT 1")
+	expectReady(t, c, 'I')
+}
+
+func TestPGWire_RejectMultiStatementTxnControl(t *testing.T) {
+	env := startTestServer(t, Config{DefaultEngine: "row"})
+	c := dialPG(t, "tcp", env.addr, false)
+	defer c.close()
+
+	if res := c.simpleQuery(`CREATE TABLE txn_multi (id bigint NOT NULL PRIMARY KEY, n bigint NOT NULL)`); res.err != nil {
+		t.Fatalf("create table: %v", res.err)
+	}
+
+	// 1) Simple query multi-statement starting with BEGIN must fail without entering a transaction.
+	res := c.simpleQuery(`BEGIN TRANSACTION; INSERT INTO txn_multi (id, n) VALUES (2, 20); COMMIT`)
+	if res.err == nil || res.err.Code != SQLStateFeatureNotSupported || res.state != 'I' {
+		t.Fatalf("expected 0A000 + state 'I' for multi-stmt BEGIN, got %+v", res)
+	}
+	res = c.simpleQuery(`BEGIN; SELECT 1`)
+	if res.err == nil || res.err.Code != SQLStateFeatureNotSupported || res.state != 'I' {
+		t.Fatalf("expected 0A000 + state 'I' for BEGIN; SELECT 1, got %+v", res)
+	}
+	if res := c.simpleQuery(`SELECT COUNT(*) FROM txn_multi`); res.err != nil || len(res.rows) != 1 || string(res.rows[0][0]) != "0" {
+		t.Fatalf("expected 0 rows after rejected multi-stmt BEGIN, got %+v", res)
+	}
+
+	// 2) Inside a real transaction, COMMIT; SELECT 1 and ROLLBACK; SELECT 1 must be rejected.
+	if res := c.simpleQuery(`BEGIN`); res.err != nil || res.state != 'T' {
+		t.Fatalf("BEGIN failed: %+v", res)
+	}
+	res = c.simpleQuery(`COMMIT; SELECT 1`)
+	if res.err == nil || res.err.Code != SQLStateFeatureNotSupported || res.state != 'E' {
+		t.Fatalf("expected 0A000 + state 'E' for COMMIT; SELECT 1, got %+v", res)
+	}
+	res = c.simpleQuery(`ROLLBACK; SELECT 1`)
+	if res.err == nil || res.err.Code != SQLStateFeatureNotSupported || res.state != 'E' {
+		t.Fatalf("expected 0A000 + state 'E' for ROLLBACK; SELECT 1, got %+v", res)
+	}
+	if res := c.simpleQuery(`ROLLBACK`); res.err != nil || res.state != 'I' {
+		t.Fatalf("clean ROLLBACK failed: %+v", res)
+	}
+
+	// 3) Extended protocol Parse must also reject multi-statement transaction commands.
+	c.writeParse("bad_multi", "BEGIN; SELECT 1", nil)
+	c.writeSync()
+	typ, payload, err := c.readMsg()
+	if err != nil || typ != respError {
+		t.Fatalf("expected ErrorResponse on extended multi-stmt BEGIN, got %q %v", typ, err)
+	}
+	if pgErr := parseErrorPayload(payload); pgErr.Code != SQLStateFeatureNotSupported {
+		t.Fatalf("expected SQLSTATE 0A000 on extended multi-stmt BEGIN, got %v", pgErr)
+	}
+	expectReady(t, c, 'I')
+}
+
 // --- 7. Benchmarks ---
 
 func setupBenchTable(b *testing.B, rows int64) (*testEnv, *pgClient) {

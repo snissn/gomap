@@ -16,6 +16,7 @@ import (
 	"sync/atomic"
 
 	"github.com/snissn/gomap/TreeDB/collections"
+	"github.com/snissn/gomap/TreeDB/query"
 	tdbsql "github.com/snissn/gomap/TreeDB/sql"
 )
 
@@ -670,6 +671,9 @@ func (c *connHandler) handleSimpleQuery(payload []byte) error {
 		}
 		return c.wc.flush()
 	}
+	if hasMultipleStatements(trimmed) {
+		return c.failSimple(errMultiStatement)
+	}
 
 	ctx, done := c.beginActiveCtx()
 	defer done()
@@ -798,6 +802,9 @@ func (c *connHandler) handleParse(payload []byte) error {
 	}
 
 	trimmed := trimSQL(queryStr)
+	if hasMultipleStatements(trimmed) {
+		return c.failExtended(errMultiStatement)
+	}
 	if c.txState == 'E' && !isTxnEndStatement(trimmed) {
 		return c.failExtended(ErrInFailedTxn)
 	}
@@ -1351,6 +1358,9 @@ func isTxnEndStatement(s string) bool {
 }
 
 func (c *connHandler) tryHandleTxnControl(ctx context.Context, s string) (bool, error) {
+	if hasMultipleStatements(s) {
+		return true, errMultiStatement
+	}
 	upper := strings.ToUpper(s)
 	fields := strings.Fields(upper)
 	if len(fields) == 0 {
@@ -1847,6 +1857,87 @@ func inferExprOID(e tdbsql.Expr, schemaOIDs map[string]uint32) uint32 {
 			}
 		}
 		return 0
+	case *tdbsql.LiteralExpr:
+		switch x.Val.Kind {
+		case query.KindInt64, query.KindUint64:
+			return OIDInt8
+		case query.KindFloat64:
+			return OIDFloat8
+		case query.KindBool:
+			return OIDBool
+		case query.KindString:
+			return OIDText
+		case query.KindBytes:
+			return OIDBytea
+		default:
+			return 0
+		}
+	case *tdbsql.BinaryExpr:
+		switch x.Op {
+		case query.OpEq, query.OpNeq, query.OpLt, query.OpLte, query.OpGt, query.OpGte, query.OpAnd, query.OpOr:
+			return OIDBool
+		case query.OpDiv:
+			return OIDFloat8
+		case query.OpAdd, query.OpSub, query.OpMul, query.OpMod:
+			l := inferExprOID(x.Left, schemaOIDs)
+			r := inferExprOID(x.Right, schemaOIDs)
+			if isIntOID(l) && isIntOID(r) {
+				return OIDInt8
+			}
+			if (isFloatOID(l) && (isIntOID(r) || isFloatOID(r))) ||
+				(isFloatOID(r) && (isIntOID(l) || isFloatOID(l))) {
+				return OIDFloat8
+			}
+			return 0
+		default:
+			return 0
+		}
+	case *tdbsql.UnaryExpr:
+		switch x.Op {
+		case query.OpNot, query.OpIsNull, query.OpIsNotNull:
+			return OIDBool
+		case query.OpNeg:
+			return inferExprOID(x.Child, schemaOIDs)
+		default:
+			return 0
+		}
+	case *tdbsql.InExpr, *tdbsql.BetweenExpr, *tdbsql.LikeExpr:
+		return OIDBool
+	case *tdbsql.JSONPathExpr:
+		if x.AsText {
+			return OIDText
+		}
+		return 0
+	case *tdbsql.CaseExpr:
+		var out uint32
+		merge := func(oid uint32) bool {
+			if oid == 0 {
+				return true
+			}
+			if out == 0 {
+				out = oid
+				return true
+			}
+			if out == oid {
+				return true
+			}
+			if (isIntOID(out) && isFloatOID(oid)) || (isFloatOID(out) && isIntOID(oid)) {
+				out = OIDFloat8
+				return true
+			}
+			return false
+		}
+		for _, w := range x.Whens {
+			if !merge(inferExprOID(w.Result, schemaOIDs)) {
+				return 0
+			}
+		}
+		if x.Else != nil {
+			if !merge(inferExprOID(x.Else, schemaOIDs)) {
+				return 0
+			}
+		}
+		return out
 	case *tdbsql.FuncExpr:
 		switch strings.ToUpper(x.Name) {
 		case "COUNT", "LENGTH":
@@ -1883,6 +1974,14 @@ func inferExprOID(e tdbsql.Expr, schemaOIDs map[string]uint32) uint32 {
 	default:
 		return 0
 	}
+}
+
+func isIntOID(oid uint32) bool {
+	return oid == OIDInt8 || oid == OIDInt4 || oid == OIDInt2
+}
+
+func isFloatOID(oid uint32) bool {
+	return oid == OIDFloat8 || oid == OIDFloat4
 }
 
 func (c *connHandler) inferParamOIDs(ast tdbsql.Stmt) []uint32 {
@@ -2007,6 +2106,35 @@ func collectExprParamOIDs(e tdbsql.Expr, schemaOIDs map[string]uint32, out []uin
 				}
 			}
 		}
+	}
+}
+
+var errMultiStatement = &PGError{
+	Code:    SQLStateFeatureNotSupported,
+	Message: "multi-statement SQL batches are not supported",
+}
+
+// hasMultipleStatements reports whether s contains a non-empty SQL statement
+// following a top-level semicolon.
+func hasMultipleStatements(s string) bool {
+	lex := tdbsql.NewLexer(s)
+	seenToken := false
+	seenSemiAfterToken := false
+	for {
+		tok := lex.Next()
+		if tok.Kind == tdbsql.TokEOF {
+			return false
+		}
+		if tok.Kind == tdbsql.TokSemicolon {
+			if seenToken {
+				seenSemiAfterToken = true
+			}
+			continue
+		}
+		if seenSemiAfterToken {
+			return true
+		}
+		seenToken = true
 	}
 }
 

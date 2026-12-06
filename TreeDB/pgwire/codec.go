@@ -562,6 +562,16 @@ func appendEncodedValue(dst []byte, v any, oid uint32, format int16) ([]byte, er
 }
 
 func appendEncodedBinary(dst []byte, v any, oid uint32) ([]byte, error) {
+	// When the advertised column OID is a text or JSON type, PostgreSQL binary
+	// format transmits UTF-8 text bytes (prefixed with version 1 for JSONB),
+	// matching the advertised OID even if the Go runtime value is numeric/bool.
+	switch oid {
+	case OIDText, OIDVarchar, OIDJSON:
+		return appendEncodedText(dst, v, oid)
+	case OIDJSONB:
+		dst = append(dst, 1) // jsonb binary format version 1
+		return appendEncodedText(dst, v, oid)
+	}
 	switch x := v.(type) {
 	case int64:
 		switch oid {
@@ -569,6 +579,10 @@ func appendEncodedBinary(dst []byte, v any, oid uint32) ([]byte, error) {
 			return binary.BigEndian.AppendUint32(dst, uint32(int32(x))), nil
 		case OIDInt2:
 			return binary.BigEndian.AppendUint16(dst, uint16(int16(x))), nil
+		case OIDFloat8:
+			return binary.BigEndian.AppendUint64(dst, math.Float64bits(float64(x))), nil
+		case OIDFloat4:
+			return binary.BigEndian.AppendUint32(dst, math.Float32bits(float32(x))), nil
 		default:
 			return binary.BigEndian.AppendUint64(dst, uint64(x)), nil
 		}
@@ -594,9 +608,6 @@ func appendEncodedBinary(dst []byte, v any, oid uint32) ([]byte, error) {
 	case []byte:
 		return append(dst, x...), nil
 	case string:
-		if oid == OIDJSONB {
-			dst = append(dst, 1) // jsonb binary format version 1
-		}
 		return append(dst, x...), nil
 	default:
 		return append(dst, fmt.Sprint(x)...), nil
