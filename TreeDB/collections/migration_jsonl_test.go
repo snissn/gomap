@@ -1083,10 +1083,18 @@ func TestImportJSONLPreservesLegacyScalarU8WhenOmitted(t *testing.T) {
 	if _, err := ExportManagerJSONL(srcMgr, &legacyBuf, ExportJSONLOptions{}); err != nil {
 		t.Fatalf("ExportManagerJSONL legacy: %v", err)
 	}
-	historicalJSONL := strings.Replace(legacyBuf.String(), `,"scalar_u8_calibration":{"mode":"legacy","alpha_policy":{}}`, "", 1)
-	if historicalJSONL == legacyBuf.String() {
-		t.Fatalf("expected legacy calibration field in exported JSONL: %s", legacyBuf.String())
+	lines := strings.Split(strings.TrimSuffix(legacyBuf.String(), "\n"), "\n")
+	if len(lines) != 3 {
+		t.Fatalf("expected 3 JSONL lines (header, collection, trailer), got %d", len(lines))
 	}
+	colLine := strings.Replace(lines[1], `,"scalar_u8_calibration":{"mode":"legacy","alpha_policy":{}}`, "", 1)
+	if colLine == lines[1] {
+		t.Fatalf("expected legacy calibration field in exported JSONL: %s", lines[1])
+	}
+	h := sha256.New()
+	h.Write([]byte(colLine + "\n"))
+	trailer := fmt.Sprintf(`{"type":"trailer","collections":1,"documents":0,"sha256":"%s"}`, hex.EncodeToString(h.Sum(nil)))
+	historicalJSONL := strings.Join([]string{lines[0], colLine, trailer}, "\n") + "\n"
 
 	// Importing a pre-default JSONL export into a fresh DB must preserve legacy v1.
 	dstDB := openMigrationCommandWALTestDBAt(t, t.TempDir())
