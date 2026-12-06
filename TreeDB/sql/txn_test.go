@@ -14,6 +14,7 @@ import (
 	"github.com/snissn/gomap/TreeDB/collections"
 	"github.com/snissn/gomap/TreeDB/query"
 	tdbsql "github.com/snissn/gomap/TreeDB/sql"
+	"go.mongodb.org/mongo-driver/v2/bson"
 )
 
 func createTestAccountsTable(t *testing.T, db *stdsql.DB) {
@@ -954,5 +955,57 @@ func TestSQLTxn_TemplateV1UpdatePreservesNativeBinaryFields(t *testing.T) {
 	}
 	if gotTag != "y" {
 		t.Fatalf("after Commit tag: got %q, want %q", gotTag, "y")
+	}
+}
+
+func TestSQLTxn_BSONDecimal128PreservesExactInt64(t *testing.T) {
+	mgr, cleanup := openTestManager(t)
+	defer cleanup()
+	db := tdbsql.OpenDB(mgr)
+	defer func() { _ = db.Close() }()
+
+	if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+		Name: "bson_dec",
+		Options: collections.CollectionOptions{
+			DocumentFormat: collections.DocumentFormatBSON,
+		},
+	}); err != nil {
+		t.Fatalf("create bson collection: %v", err)
+	}
+	col, err := mgr.OpenCollection("bson_dec")
+	if err != nil {
+		t.Fatalf("open bson collection: %v", err)
+	}
+	dec, err := bson.ParseDecimal128("123")
+	if err != nil {
+		t.Fatalf("ParseDecimal128: %v", err)
+	}
+	raw, err := bson.Marshal(bson.D{{Key: "x", Value: dec}})
+	if err != nil {
+		t.Fatalf("bson.Marshal: %v", err)
+	}
+	if _, err := col.InsertBatch([][]byte{[]byte("r1")}, [][]byte{raw}); err != nil {
+		t.Fatalf("InsertBatch: %v", err)
+	}
+
+	tx, err := db.Begin()
+	if err != nil {
+		t.Fatalf("Begin: %v", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var gotX int64
+	if err := tx.QueryRow(`SELECT x FROM bson_dec WHERE _id = 'r1'`).Scan(&gotX); err != nil {
+		t.Fatalf("tx SELECT x: %v", err)
+	}
+	if gotX != 123 {
+		t.Fatalf("tx SELECT x: got %d, want 123", gotX)
+	}
+	var gotSum int64
+	if err := tx.QueryRow(`SELECT SUM(x) FROM bson_dec`).Scan(&gotSum); err != nil {
+		t.Fatalf("tx SELECT SUM(x): %v", err)
+	}
+	if gotSum != 123 {
+		t.Fatalf("tx SELECT SUM(x): got %d, want 123", gotSum)
 	}
 }

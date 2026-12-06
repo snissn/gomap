@@ -474,6 +474,17 @@ func bsonAnyToQueryValue(v any) query.Value {
 		return query.BytesValue(append([]byte(nil), x.Data...))
 	case bson.ObjectID:
 		return query.StringValue(x.Hex())
+	case bson.Decimal128:
+		ds := x.String()
+		if r, rok := new(big.Rat).SetString(ds); rok && r.IsInt() {
+			if num := r.Num(); num.IsInt64() {
+				return query.Int64Value(num.Int64())
+			}
+			if num := r.Num(); num.IsUint64() {
+				return query.Uint64Value(num.Uint64())
+			}
+		}
+		return query.StringValue(ds)
 	case bson.A:
 		elems := make([]query.Value, len(x))
 		for i, item := range x {
