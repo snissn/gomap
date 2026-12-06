@@ -3120,14 +3120,14 @@ func TestSQLDialect_CodeRabbitPR6429_Round2(t *testing.T) {
 	}
 
 	// #8: MaxResultBytes is enforced per materialized result, separate from MaxMemoryBytes.
-	resDB := tdbsql.OpenDB(mgr, tdbsql.WithMaxResultBytes(100))
+	resDB := tdbsql.OpenDB(mgr, tdbsql.WithMaxResultBytes(140))
 	defer func() { _ = resDB.Close() }()
 	var cteX int64
 	if err := resDB.QueryRow(`WITH c AS (SELECT 1 AS x) SELECT x FROM c`).Scan(&cteX); err != nil {
-		t.Fatalf("CTE with MaxResultBytes=100 failed: %v", err)
+		t.Fatalf("CTE with MaxResultBytes=140 failed: %v", err)
 	}
 	if cteX != 1 {
-		t.Fatalf("CTE with MaxResultBytes=100 got %d, want 1", cteX)
+		t.Fatalf("CTE with MaxResultBytes=140 got %d, want 1", cteX)
 	}
 	if _, err := resDB.Query(`WITH c AS (SELECT '01234567890123456789012345678901234567890123456789012345678901234567890123456789' AS s) SELECT s FROM c`); !errors.Is(err, query.ErrMemoryLimitExceeded) {
 		t.Fatalf("oversized CTE result err=%v, want ErrMemoryLimitExceeded", err)
@@ -3513,14 +3513,14 @@ func TestSQLDialect_CodexFinalRegressions(t *testing.T) {
 			}
 		}
 
-		// 4817241111: Grouped ORDER BY ordinal stays positional even when GROUP BY 2 aliases constant 1.
+		// 4817241111 + 4817507965: Grouped ORDER BY ordinal stays positional on the extended executor.
 		if _, err := db.Exec(`CREATE TABLE cr3_ord (x INT, y INT)`); err != nil {
 			t.Fatalf("create cr3_ord: %v", err)
 		}
 		if _, err := db.Exec(`INSERT INTO cr3_ord (_id, x, y) VALUES ('r1', 30, 1), ('r2', 10, 1), ('r3', 20, 1)`); err != nil {
 			t.Fatalf("insert cr3_ord: %v", err)
 		}
-		rows, err := db.Query(`SELECT x, 1 AS c, COUNT(*) FROM cr3_ord GROUP BY x, 2 ORDER BY 1`)
+		rows, err := db.Query(`WITH c AS (SELECT x, y FROM cr3_ord) SELECT x, 1 AS c, COUNT(*) FROM c GROUP BY x, 2 ORDER BY 1`)
 		if err != nil {
 			t.Fatalf("grouped ORDER BY 1: %v", err)
 		}
@@ -3655,24 +3655,61 @@ func TestSQLDialect_CodexFinalRegressions(t *testing.T) {
 			t.Fatalf("nested SELECT * GROUP BY got %d, want 1", nestedID)
 		}
 
-		// Codex 4817371398: Grouped JOIN SELECT * preserves right-hand slots for overlapping column names.
-		var lID, lX, rID, rX, jCnt int64
-		if err := db.QueryRow(`WITH l AS (SELECT 1 AS id, 10 AS x), r AS (SELECT 1 AS id, 20 AS x) SELECT *, COUNT(*) FROM l JOIN r ON l.id = r.id GROUP BY l.id, l.x, r.id, r.x`).Scan(&lID, &lX, &rID, &rX, &jCnt); err != nil {
+		// Codex 4817371398 + CodeRabbit 4817507993: Grouped JOIN SELECT * preserves right-hand slots and original column labels.
+		jRows, err := db.Query(`WITH l AS (SELECT 1 AS id, 10 AS x), r AS (SELECT 1 AS id, 20 AS x) SELECT *, COUNT(*) FROM l JOIN r ON l.id = r.id GROUP BY l.id, l.x, r.id, r.x`)
+		if err != nil {
 			t.Fatalf("grouped JOIN SELECT *: %v", err)
 		}
+		jCols, err := jRows.Columns()
+		if err != nil {
+			_ = jRows.Close()
+			t.Fatalf("grouped JOIN SELECT * columns: %v", err)
+		}
+		if len(jCols) != 5 || jCols[0] != "id" || jCols[1] != "x" || jCols[2] != "id" || jCols[3] != "x" || jCols[4] != "count(*)" {
+			_ = jRows.Close()
+			t.Fatalf("grouped JOIN SELECT * columns got %v, want [id x id x count(*)]", jCols)
+		}
+		if !jRows.Next() {
+			_ = jRows.Close()
+			t.Fatalf("expected 1 row for grouped JOIN SELECT *")
+		}
+		var lID, lX, rID, rX, jCnt int64
+		if err := jRows.Scan(&lID, &lX, &rID, &rX, &jCnt); err != nil {
+			_ = jRows.Close()
+			t.Fatalf("scan grouped JOIN SELECT *: %v", err)
+		}
+		_ = jRows.Close()
 		if lID != 1 || lX != 10 || rID != 1 || rX != 20 || jCnt != 1 {
 			t.Fatalf("grouped JOIN SELECT * got (%d,%d,%d,%d,%d), want (1,10,1,20,1)", lID, lX, rID, rX, jCnt)
 		}
 
-		// Codex 4817422610: Window cloned row backing storage reserves full query.Value width (80B).
-		memDB4M := tdbsql.OpenDB(mgr, tdbsql.WithMaxMemoryBytes(4<<20))
-		defer func() { _ = memDB4M.Close() }()
+		// Codex 4817422610 + CodeRabbit 4817507969: Window cloned row backing storage reserves full query.Value width (80B).
+		memDB2M := tdbsql.OpenDB(mgr, tdbsql.WithMaxMemoryBytes(2<<20))
+		defer func() { _ = memDB2M.Close() }()
 		winExprs30 := make([]string, 30)
 		for i := range winExprs30 {
 			winExprs30[i] = fmt.Sprintf("ROW_NUMBER() OVER () AS w%d", i)
 		}
-		if _, err := memDB4M.Query(`SELECT ` + strings.Join(winExprs30, ", ") + ` FROM cr3_win_mem`); !errors.Is(err, query.ErrMemoryLimitExceeded) {
-			t.Fatalf("30 windows over 1000 rows under 4MiB err=%v, want ErrMemoryLimitExceeded", err)
+		if _, err := memDB2M.Query(`SELECT ` + strings.Join(winExprs30, ", ") + ` FROM cr3_win_mem`); !errors.Is(err, query.ErrMemoryLimitExceeded) {
+			t.Fatalf("30 windows over 1000 rows under 2MiB err=%v, want ErrMemoryLimitExceeded", err)
+		}
+
+		// Codex 4817543894: Wide CTE projections reserve full query.Value width (80B).
+		proj30 := make([]string, 30)
+		for i := range proj30 {
+			proj30[i] = fmt.Sprintf("id AS c%d", i)
+		}
+		if _, err := memDB.Query(`WITH c AS (SELECT id FROM cr3_win_mem) SELECT ` + strings.Join(proj30, ", ") + ` FROM c`); !errors.Is(err, query.ErrMemoryLimitExceeded) {
+			t.Fatalf("30-column CTE projection over 1000 rows under 1MiB err=%v, want ErrMemoryLimitExceeded", err)
+		}
+
+		// CodeRabbit 4817507996: Outer alias does not hide local JSON column t.
+		var nullJSON stdsql.NullString
+		if err := db.QueryRow(`SELECT (SELECT t->'x' FROM (SELECT NULL AS t) i) FROM (SELECT 7 AS id) t`).Scan(&nullJSON); err != nil {
+			t.Fatalf("local JSON column t shadowed by outer alias: %v", err)
+		}
+		if nullJSON.Valid {
+			t.Fatalf("expected NULL for local NULL->'x', got %q", nullJSON.String)
 		}
 
 		// Codex 4817422608: Concurrent transactional INSERT + COMMIT is serialized with ALTER TABLE ADD COLUMN.
@@ -3708,11 +3745,14 @@ func TestSQLDialect_CodexFinalRegressions(t *testing.T) {
 			_ = tx.Rollback()
 			t.Fatalf("tx insert: %v", err)
 		}
+		alterStarted := make(chan struct{})
 		alterDone := make(chan error, 1)
 		go func() {
+			close(alterStarted)
 			_, err := txDB.Exec(`ALTER TABLE cfr_tx_alter ADD COLUMN extra TEXT`)
 			alterDone <- err
 		}()
+		<-alterStarted
 		// Give ALTER a moment to block on the table write lock held by tx.
 		select {
 		case err := <-alterDone:

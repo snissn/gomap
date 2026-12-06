@@ -160,40 +160,32 @@ type sqlTx struct {
 	done     bool
 }
 
-func (c *sqlConn) acquireTxTableReadLock(ctx context.Context, table string) error {
-	if table == "" || c.connector == nil || c.connector.mgr == nil {
+const txDDLBarrierLockKey = "__treedb_sql_tx_ddl_barrier__"
+
+func (c *sqlConn) acquireTxDDLReadLock(ctx context.Context) error {
+	if c.txDDLUnlock != nil || c.connector == nil || c.connector.mgr == nil {
 		return nil
 	}
-	if c.txTableLocks != nil {
-		if _, held := c.txTableLocks[table]; held {
-			return nil
-		}
-	}
-	unlock, err := acquireTableReadLock(ctx, c.connector.mgr, table)
+	unlock, err := acquireTableReadLock(ctx, c.connector.mgr, txDDLBarrierLockKey)
 	if err != nil {
 		return err
 	}
-	if c.txTableLocks == nil {
-		c.txTableLocks = make(map[string]func())
-	}
-	c.txTableLocks[table] = unlock
+	c.txDDLUnlock = unlock
 	return nil
 }
 
-func (c *sqlConn) detachTxTableLocks() map[string]func() {
-	if c == nil || len(c.txTableLocks) == 0 {
+func (c *sqlConn) detachTxDDLUnlock() func() {
+	if c == nil || c.txDDLUnlock == nil {
 		return nil
 	}
-	locks := c.txTableLocks
-	c.txTableLocks = nil
-	return locks
+	u := c.txDDLUnlock
+	c.txDDLUnlock = nil
+	return u
 }
 
-func releaseTxTableLocks(locks map[string]func()) {
-	for _, unlock := range locks {
-		if unlock != nil {
-			unlock()
-		}
+func releaseTxDDLUnlock(u func()) {
+	if u != nil {
+		u()
 	}
 }
 
@@ -204,12 +196,12 @@ func (t *sqlTx) Commit() error {
 	t.done = true
 	tx := t.tx
 	t.tx = nil
-	var unlocks map[string]func()
+	var unlock func()
 	if t.conn != nil {
-		unlocks = t.conn.detachTxTableLocks()
+		unlock = t.conn.detachTxDDLUnlock()
 		t.conn.clearActiveTx(tx)
 	}
-	defer releaseTxTableLocks(unlocks)
+	defer releaseTxDDLUnlock(unlock)
 	if err := tx.Commit(context.Background()); err != nil {
 		_ = tx.Abort()
 		return err
@@ -224,12 +216,12 @@ func (t *sqlTx) Rollback() error {
 	t.done = true
 	tx := t.tx
 	t.tx = nil
-	var unlocks map[string]func()
+	var unlock func()
 	if t.conn != nil {
-		unlocks = t.conn.detachTxTableLocks()
+		unlock = t.conn.detachTxDDLUnlock()
 		t.conn.clearActiveTx(tx)
 	}
-	defer releaseTxTableLocks(unlocks)
+	defer releaseTxDDLUnlock(unlock)
 	return tx.Abort()
 }
 
@@ -243,8 +235,8 @@ func (c *sqlConn) clearActiveTx(tx *collections.Transaction) {
 }
 
 func (c *sqlConn) abortActiveTx() error {
-	unlocks := c.detachTxTableLocks()
-	defer releaseTxTableLocks(unlocks)
+	unlock := c.detachTxDDLUnlock()
+	defer releaseTxDDLUnlock(unlock)
 	if c.activeTx == nil {
 		c.inReadOnlyTx = false
 		c.txManagedByDriver = false
@@ -724,8 +716,8 @@ func (c *sqlConn) execSQLTxnControl(ctx context.Context, kind sqlTxnControlKind,
 			return nil, fmt.Errorf("%w: COMMIT with no active transaction", ErrTransactionsUnsupported)
 		}
 		tx := c.activeTx
-		unlocks := c.detachTxTableLocks()
-		defer releaseTxTableLocks(unlocks)
+		unlock := c.detachTxDDLUnlock()
+		defer releaseTxDDLUnlock(unlock)
 		c.clearActiveTx(tx)
 		if err := ctx.Err(); err != nil {
 			_ = tx.Abort()
@@ -742,8 +734,8 @@ func (c *sqlConn) execSQLTxnControl(ctx context.Context, kind sqlTxnControlKind,
 			return nil, fmt.Errorf("%w: ROLLBACK with no active transaction", ErrTransactionsUnsupported)
 		}
 		tx := c.activeTx
-		unlocks := c.detachTxTableLocks()
-		defer releaseTxTableLocks(unlocks)
+		unlock := c.detachTxDDLUnlock()
+		defer releaseTxDDLUnlock(unlock)
 		c.clearActiveTx(tx)
 		if err := tx.Abort(); err != nil {
 			return nil, err
@@ -786,7 +778,7 @@ func (c *sqlConn) execDMLASTInTx(ctx context.Context, stmt Stmt, args []driver.N
 		if s.Table == reservedViewsCollection {
 			return nil, fmt.Errorf("treedb/sql: cannot INSERT into reserved collection %q", s.Table)
 		}
-		if err := c.acquireTxTableReadLock(ctx, s.Table); err != nil {
+		if err := c.acquireTxDDLReadLock(ctx); err != nil {
 			return nil, err
 		}
 		n, err := execInsertInTx(ctx, c.connector.mgr, c.activeTx, &c.stagedTemplateJSON, s, params)
@@ -799,7 +791,7 @@ func (c *sqlConn) execDMLASTInTx(ctx context.Context, stmt Stmt, args []driver.N
 		if s.Table == reservedViewsCollection {
 			return nil, fmt.Errorf("treedb/sql: cannot UPDATE reserved collection %q", s.Table)
 		}
-		if err := c.acquireTxTableReadLock(ctx, s.Table); err != nil {
+		if err := c.acquireTxDDLReadLock(ctx); err != nil {
 			return nil, err
 		}
 		n, err := execUpdateInTx(ctx, c.connector.mgr, c.activeTx, &c.stagedTemplateJSON, s, params, c.connector.cfg.queryOpts)
@@ -812,7 +804,7 @@ func (c *sqlConn) execDMLASTInTx(ctx context.Context, stmt Stmt, args []driver.N
 		if s.Table == reservedViewsCollection {
 			return nil, fmt.Errorf("treedb/sql: cannot DELETE from reserved collection %q", s.Table)
 		}
-		if err := c.acquireTxTableReadLock(ctx, s.Table); err != nil {
+		if err := c.acquireTxDDLReadLock(ctx); err != nil {
 			return nil, err
 		}
 		n, err := execDeleteInTx(ctx, c.connector.mgr, c.activeTx, &c.stagedTemplateJSON, s, params, c.connector.cfg.queryOpts)

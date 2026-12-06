@@ -39,7 +39,7 @@ func newMemBudget(opts query.QueryOptions) *memBudget {
 }
 
 func estimateValueBytes(v query.Value) int64 {
-	const base = 32
+	base := int64(unsafe.Sizeof(query.Value{}))
 	switch v.Kind {
 	case query.KindString, query.KindBytes:
 		return base + int64(len(v.Bytes))
@@ -359,6 +359,22 @@ func execExtendedSelect(
 	return &memTableRows{cols: tbl.columns, rows: tbl.rows}, nil
 }
 
+func postJoinUnnestResolvesToJoin(mgr *collections.CollectionManager, sel *SelectStmt, ctes map[string]*memTable) bool {
+	if sel == nil || sel.Join == nil || sel.Unnest == nil || !sel.Unnest.AfterJoin || sel.Unnest.Path == "" {
+		return false
+	}
+	root := sel.Unnest.Path
+	if dot := strings.IndexByte(root, '.'); dot >= 0 {
+		root = root[:dot]
+	}
+	if root == sel.From.Alias || root == sel.From.Name {
+		return false
+	}
+	fromCols, fromKnown := collectTableRefColumns(sel.From, mgr, ctes)
+	joinCols, joinKnown := collectTableRefColumns(TableRef{Name: sel.Join.Table, Alias: sel.Join.Alias}, mgr, ctes)
+	return (fromKnown && !fromCols[root]) && (!joinKnown || joinCols[root])
+}
+
 func (ec *extendedExecCtx) evalSelect(stmt *SelectStmt, outer *outerScope) (*memTable, error) {
 	if err := ec.ctx.Err(); err != nil {
 		return nil, err
@@ -420,7 +436,7 @@ func (ec *extendedExecCtx) evalSelect(stmt *SelectStmt, outer *outerScope) (*mem
 					}
 				}
 			}
-			if !joinIsCTEOrView {
+			if !joinIsCTEOrView && !postJoinUnnestResolvesToJoin(ec.mgr, stmt, ec.ctes) {
 				col, err := ec.mgr.OpenCollection(stmt.From.Name)
 				if err == nil {
 					meta := col.Meta()
@@ -612,6 +628,7 @@ func (ec *extendedExecCtx) evalSelect(stmt *SelectStmt, outer *outerScope) (*mem
 		}
 	}
 
+	var expandedStarLabels map[int]string
 	if hasAgg {
 		hasStar := false
 		for _, item := range selItems {
@@ -621,15 +638,8 @@ func (ec *extendedExecCtx) evalSelect(stmt *SelectStmt, outer *outerScope) (*mem
 			}
 		}
 		if hasStar {
-			slotToQual := make(map[int]string, len(src.columns))
-			for k, sIdx := range src.colIndex {
-				if strings.ContainsRune(k, '.') {
-					if _, exists := slotToQual[sIdx]; !exists {
-						slotToQual[sIdx] = k
-					}
-				}
-			}
 			expanded := make([]SelectItem, 0, len(selItems)+len(src.columns))
+			expandedStarLabels = make(map[int]string, len(src.columns))
 			for _, item := range selItems {
 				if !item.Star {
 					expanded = append(expanded, item)
@@ -639,15 +649,16 @@ func (ec *extendedExecCtx) evalSelect(stmt *SelectStmt, outer *outerScope) (*mem
 					if src.isHidden(colIdx) {
 						continue
 					}
-					parts := []string{colName}
-					if idx, ok := src.colIndex[colName]; !ok || idx != colIdx {
-						if qk, ok := slotToQual[colIdx]; ok {
-							parts = strings.Split(qk, ".")
-						}
+					var expr Expr
+					if idx, ok := src.colIndex[colName]; ok && idx == colIdx {
+						expr = &IdentExpr{Parts: []string{colName}}
+					} else {
+						slotKey := fmt.Sprintf("__src_slot_%d", colIdx)
+						src.colIndex[slotKey] = colIdx
+						expr = &IdentExpr{Parts: []string{slotKey}}
 					}
-					expanded = append(expanded, SelectItem{
-						Expr: &IdentExpr{Parts: parts},
-					})
+					expandedStarLabels[len(expanded)] = colName
+					expanded = append(expanded, SelectItem{Expr: expr})
 				}
 			}
 			selItems = expanded
@@ -661,7 +672,9 @@ func (ec *extendedExecCtx) evalSelect(stmt *SelectStmt, outer *outerScope) (*mem
 		if item.Star {
 			continue
 		}
-		if item.Alias != "" {
+		if lbl, ok := expandedStarLabels[i]; ok {
+			origColNames[i] = lbl
+		} else if item.Alias != "" {
 			origColNames[i] = item.Alias
 		} else {
 			origColNames[i] = defaultExprName(item.Expr, fmt.Sprintf("col%d", i))
@@ -783,7 +796,8 @@ func (ec *extendedExecCtx) evalSelect(stmt *SelectStmt, outer *outerScope) (*mem
 			evals[i] = orderKeyEval{srcExpr: ce}
 		}
 
-		perRowKeyBase := int64(24) + int64(len(evals))*int64(unsafe.Sizeof(query.Value{}))
+		valSlotBytes := int64(unsafe.Sizeof(query.Value{}))
+		perRowKeyBase := int64(24) + int64(len(evals))*valSlotBytes
 		if err := ec.budget.addBytes(int64(len(projRows)) * (24 + perRowKeyBase)); err != nil {
 			return nil, err
 		}
@@ -800,7 +814,7 @@ func (ec *extendedExecCtx) evalSelect(stmt *SelectStmt, outer *outerScope) (*mem
 						return nil, err
 					}
 					keys[k] = v
-					if b := estimateValueBytes(v) - 32; b > 0 {
+					if b := estimateValueBytes(v) - valSlotBytes; b > 0 {
 						extraBytes += b
 					}
 				}
@@ -1278,7 +1292,7 @@ func (ec *extendedExecCtx) loadCollectionToMemTable(col *collections.Collection,
 		tbl.hidden[docColIdx] = true
 	}
 	tbl.rows = make([][]query.Value, len(docFields))
-	rowOverhead := int64(24) + int64(len(cols))*32
+	rowOverhead := int64(24) + int64(len(cols))*int64(unsafe.Sizeof(query.Value{}))
 	for i, fields := range docFields {
 		if err := ec.budget.addBytes(rowOverhead); err != nil {
 			return nil, err
@@ -1811,7 +1825,7 @@ func exprRefsOuterWithAliases(e Expr, outer *outerScope, innerAliases, innerCols
 	case *JSONPathExpr:
 		if id, ok := n.Target.(*IdentExpr); ok && len(id.Parts) == 1 {
 			root := id.Parts[0]
-			if innerAliases[root] || localAliases[root] {
+			if innerAliases[root] || localAliases[root] || (innerCols != nil && innerCols[root]) {
 				return false
 			}
 			if outer.aliases[root] {
@@ -2082,7 +2096,7 @@ func exprRefsInner(e Expr, innerAliases, innerCols map[string]bool, outer *outer
 	case *JSONPathExpr:
 		if id, ok := n.Target.(*IdentExpr); ok && len(id.Parts) == 1 {
 			root := id.Parts[0]
-			if innerAliases[root] {
+			if innerAliases[root] || (innerCols != nil && innerCols[root]) {
 				return true
 			}
 			if outer != nil && outer.aliases[root] {
@@ -2151,39 +2165,12 @@ func combineAndConjuncts(conjs []Expr) Expr {
 }
 
 func collectMemTableCols(tbl *memTable) map[string]bool {
-	cols := make(map[string]bool, len(tbl.columns)+4)
-	docIdx := -1
+	cols := make(map[string]bool, len(tbl.columns))
 	for i, c := range tbl.columns {
-		if c == "_doc" {
-			docIdx = i
-		}
 		if i < len(tbl.hidden) && tbl.hidden[i] {
 			continue
 		}
 		cols[c] = true
-	}
-	if docIdx >= 0 {
-		for _, row := range tbl.rows {
-			if docIdx >= len(row) {
-				continue
-			}
-			v := row[docIdx]
-			if v.Kind == query.KindObject {
-				for i := 0; i+1 < len(v.Elems); i += 2 {
-					cols[v.Elems[i].AsString()] = true
-				}
-			} else if v.Kind == query.KindBytes || v.Kind == query.KindString {
-				raw := v.Bytes
-				if len(raw) > 0 && raw[0] == '{' {
-					var obj map[string]any
-					if json.Unmarshal(raw, &obj) == nil {
-						for k := range obj {
-							cols[k] = true
-						}
-					}
-				}
-			}
-		}
 	}
 	return cols
 }
@@ -2224,43 +2211,52 @@ func (ec *extendedExecCtx) resolveInnerScopeWithUnnest(sub *SelectStmt, outer *o
 			localCTENames[cte.Name] = true
 			advanceLocalCTESchema(effCTEs, cte, ec.mgr)
 		}
-		// Materialize any unknown-schema non-recursive local CTEs that do not reference
-		// outer so their columns can be resolved accurately.
-		prevCTEs := ec.ctes
-		matCTEs := make(map[string]*memTable, len(ec.ctes)+len(sub.With))
-		for k, v := range ec.ctes {
-			matCTEs[k] = v
-		}
-		ec.ctes = matCTEs
+		// Materialize local CTEs in declaration order whenever any local CTE has
+		// an unknown schema so dependent CTEs (e.g. b referencing earlier CTE a)
+		// resolve their dependencies in the exact same local CTE environment.
+		needMatCTE := false
 		for _, cte := range sub.With {
-			if cte.Query == nil {
-				continue
+			if cte.Query != nil {
+				if _, hasSchema := effCTEs[cte.Name]; !hasSchema {
+					needMatCTE = true
+					break
+				}
 			}
-			if _, hasSchema := effCTEs[cte.Name]; hasSchema {
-				continue
-			}
-			cAliases, cCols, cErr := ec.resolveInnerScope(cte.Query, outer, matCTEs)
-			if cErr != nil {
-				ec.ctes = prevCTEs
-				return nil, nil, cErr
-			}
-			if selectRefsOuter(cte.Query, outer, cAliases, cCols, ec.mgr, matCTEs) {
-				continue
-			}
-			tbl, evalErr := ec.evalSelect(cte.Query, nil)
-			if evalErr != nil {
-				ec.ctes = prevCTEs
-				return nil, nil, evalErr
-			}
-			matCTEs[cte.Name] = tbl
-			colMap := collectMemTableCols(tbl)
-			colList := make([]string, 0, len(colMap))
-			for cn := range colMap {
-				colList = append(colList, cn)
-			}
-			effCTEs[cte.Name] = &memTable{columns: colList}
 		}
-		ec.ctes = prevCTEs
+		if needMatCTE {
+			prevCTEs := ec.ctes
+			matCTEs := make(map[string]*memTable, len(ec.ctes)+len(sub.With))
+			for k, v := range ec.ctes {
+				matCTEs[k] = v
+			}
+			ec.ctes = matCTEs
+			for _, cte := range sub.With {
+				if cte.Query == nil {
+					continue
+				}
+				cAliases, cCols, cErr := ec.resolveInnerScope(cte.Query, outer, matCTEs)
+				if cErr != nil {
+					ec.ctes = prevCTEs
+					return nil, nil, cErr
+				}
+				if selectRefsOuter(cte.Query, outer, cAliases, cCols, ec.mgr, matCTEs) {
+					continue
+				}
+				tbl, evalErr := ec.evalSelect(cte.Query, nil)
+				if evalErr != nil {
+					ec.ctes = prevCTEs
+					return nil, nil, evalErr
+				}
+				matCTEs[cte.Name] = tbl
+				colMap := collectMemTableCols(tbl)
+				colList := make([]string, 0, len(colMap))
+				for cn := range colMap {
+					colList = append(colList, cn)
+				}
+				effCTEs[cte.Name] = &memTable{columns: colList}
+			}
+			ec.ctes = prevCTEs
+		}
 	}
 
 	// Resolve materialized column names for schemaless inner collections/views

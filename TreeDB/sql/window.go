@@ -471,7 +471,7 @@ func evalSingleWindow(tbl *memTable, we *WindowExpr, params []ParamValue, budget
 					return nil, err
 				}
 				keys[i] = v
-				if b := estimateValueBytes(v) - 32; b > 0 {
+				if b := estimateValueBytes(v) - valSlotBytes; b > 0 {
 					extraBytes += b
 				}
 			}
