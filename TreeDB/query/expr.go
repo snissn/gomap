@@ -2113,16 +2113,19 @@ func (ce *CompiledExpr) evalFunc(tuple []Value, meta RowMeta, arena *ByteArena, 
 
 func evalCastValue(v Value, target string, arena *ByteArena) (Value, error) {
 	switch target {
-	case "INT", "INT64", "INTEGER", "BIGINT":
+	case "INT", "INT2", "INT4", "INT8", "INT64", "INTEGER", "SMALLINT", "BIGINT":
 		switch v.Kind {
 		case KindInt64:
 			return v, nil
 		case KindUint64:
 			if v.U64 > math.MaxInt64 {
-				return NullValue(), nil
+				return Value{}, fmt.Errorf("value %d out of range for type integer", v.U64)
 			}
 			return Int64Value(int64(v.U64)), nil
 		case KindFloat64:
+			if math.IsNaN(v.F64) || math.IsInf(v.F64, 0) {
+				return Value{}, fmt.Errorf("value %v out of range for type integer", v.F64)
+			}
 			return Int64Value(int64(v.F64)), nil
 		case KindBool:
 			if v.Bool {
@@ -2130,15 +2133,16 @@ func evalCastValue(v Value, target string, arena *ByteArena) (Value, error) {
 			}
 			return Int64Value(0), nil
 		case KindString:
-			n, err := strconv.ParseInt(strings.TrimSpace(v.AsStringUnsafe()), 10, 64)
+			s := strings.TrimSpace(v.AsStringUnsafe())
+			n, err := strconv.ParseInt(s, 10, 64)
 			if err != nil {
-				return NullValue(), nil
+				return Value{}, fmt.Errorf("invalid input syntax for type integer: %q", v.AsString())
 			}
 			return Int64Value(n), nil
 		default:
 			return NullValue(), nil
 		}
-	case "FLOAT", "FLOAT64", "DOUBLE", "REAL":
+	case "FLOAT", "FLOAT4", "FLOAT8", "FLOAT64", "DOUBLE", "DOUBLE PRECISION", "REAL", "NUMERIC", "DECIMAL":
 		switch v.Kind {
 		case KindFloat64:
 			return v, nil
@@ -2152,15 +2156,16 @@ func evalCastValue(v Value, target string, arena *ByteArena) (Value, error) {
 			}
 			return Float64Value(0), nil
 		case KindString:
-			f, err := strconv.ParseFloat(strings.TrimSpace(v.AsStringUnsafe()), 64)
+			s := strings.TrimSpace(v.AsStringUnsafe())
+			f, err := strconv.ParseFloat(s, 64)
 			if err != nil {
-				return NullValue(), nil
+				return Value{}, fmt.Errorf("invalid input syntax for type double precision: %q", v.AsString())
 			}
 			return Float64Value(f), nil
 		default:
 			return NullValue(), nil
 		}
-	case "STRING", "TEXT", "VARCHAR":
+	case "STRING", "TEXT", "VARCHAR", "CHAR", "CHARACTER", "CHARACTER VARYING", "BPCHAR", "NAME":
 		b, err := FormatValueString(v, arena)
 		if err != nil {
 			return Value{}, err
@@ -2177,8 +2182,14 @@ func evalCastValue(v Value, target string, arena *ByteArena) (Value, error) {
 		case KindFloat64:
 			return BoolValue(v.F64 != 0 && !math.IsNaN(v.F64)), nil
 		case KindString:
-			s := strings.ToLower(strings.TrimSpace(v.AsStringUnsafe()))
-			return BoolValue(s == "true" || s == "1" || s == "t" || s == "yes"), nil
+			switch strings.ToLower(strings.TrimSpace(v.AsStringUnsafe())) {
+			case "t", "true", "y", "yes", "on", "1":
+				return BoolValue(true), nil
+			case "f", "false", "n", "no", "off", "0":
+				return BoolValue(false), nil
+			default:
+				return Value{}, fmt.Errorf("invalid input syntax for type boolean: %q", v.AsString())
+			}
 		default:
 			return BoolValue(false), nil
 		}
