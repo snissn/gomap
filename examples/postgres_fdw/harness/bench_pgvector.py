@@ -213,6 +213,8 @@ def run_queries_4c(dsn, sql_list, setup_sqls=(), workers=4, rounds=2):
             c = Connection(dsn)
             for s in setup_sqls:
                 c.query(s)
+            if sql_list:
+                c.query(sql_list[wid % len(sql_list)])
             start_barrier.wait()
             started = True
             lats = []
