@@ -108,20 +108,19 @@ func closeColumnVectorGraphQuantizedAssetLoadStatuses(statuses map[string]column
 }
 
 type columnVectorGraphQuantizedAssetLoadStatus struct {
-	Definition           QuantizedVectorIndexDefinition
-	Asset                columnVectorIndexStateAssetSnapshot
-	Prepared             *quantizedasset.Prepared
-	ScalarU8Alpha        *columnVectorGraphScalarU8AlphaLookup
-	ScalarU8CodeSums     []uint32
-	RabitQPlan           *rabitq.Plan
-	RabitQFastScanBlocks []byte
-	BRQPlan              *brq.Plan
-	Err                  error
-	Health               columnVectorGraphQuantizedAssetHealth
-	OpenNanos            uint64
-	MappedBytes          uint64
-	HeapCopyBytes        uint64
-	ActiveHandles        int64
+	Definition       QuantizedVectorIndexDefinition
+	Asset            columnVectorIndexStateAssetSnapshot
+	Prepared         *quantizedasset.Prepared
+	ScalarU8Alpha    *columnVectorGraphScalarU8AlphaLookup
+	ScalarU8CodeSums []uint32
+	RabitQPlan       *rabitq.Plan
+	BRQPlan          *brq.Plan
+	Err              error
+	Health           columnVectorGraphQuantizedAssetHealth
+	OpenNanos        uint64
+	MappedBytes      uint64
+	HeapCopyBytes    uint64
+	ActiveHandles    int64
 
 	resource     *columnVectorGraphQuantizedAssetResource
 	ownsResource bool
@@ -2056,18 +2055,6 @@ func loadColumnVectorGraphQuantizedAssetsForReader(rootDir, collection string, c
 						continue
 					}
 					status.RabitQPlan = plan
-					if q.Codec == QuantizedVectorCodecRaBitQ1BitFastScan {
-						blocks, blkErr := prepareColumnVectorGraphRabitQFastScanBlocks(prepared, plan)
-						if blkErr != nil {
-							status.Prepared = nil
-							status.RabitQPlan = nil
-							status.Err = fmt.Errorf("%w: quantized asset %q rabitq_1bit_fastscan blocks: %v", errColumnVectorGraphQuantizedAssetInvalid, q.Name, blkErr)
-							status.Health = columnVectorGraphQuantizedAssetHealthInvalid
-							out[q.Name] = status
-							continue
-						}
-						status.RabitQFastScanBlocks = blocks
-					}
 				case brq.CodecName:
 					plan, planErr := brq.NewPlan(def.Dimensions, brq.DefaultConfig())
 					if planErr != nil {
@@ -3110,40 +3097,4 @@ func columnVectorGraphQuantizedAssetSchemaFromAssets(def VectorIndexDefinition, 
 		return quantizedasset.SchemaDescriptor{}, fmt.Errorf("codec %q is unsupported", q.Codec)
 	}
 	return schema, nil
-}
-
-func prepareColumnVectorGraphRabitQFastScanBlocks(prepared *quantizedasset.Prepared, plan *rabitq.Plan) ([]byte, error) {
-	if prepared == nil || plan == nil {
-		return nil, errors.New("rabitq_1bit_fastscan prepared asset or plan is nil")
-	}
-	rows := prepared.Rows()
-	if rows == 0 {
-		return nil, nil
-	}
-	codeRows, ok := prepared.CodeRowView(quantizedasset.RolePackedCodes)
-	if !ok {
-		return nil, errors.New("rabitq_1bit_fastscan packed code row view unavailable")
-	}
-	bytesPerCode := plan.BytesPerCode()
-	codePayload, ok := codeRows.PayloadBytes()
-	if !ok || len(codePayload) != rows*bytesPerCode {
-		return nil, fmt.Errorf("rabitq_1bit_fastscan packed code payload bytes=%d ok=%v want %d", len(codePayload), ok, rows*bytesPerCode)
-	}
-	numBlocks := (rows + vectorops.RaBitQFastScanBlockWidth - 1) / vectorops.RaBitQFastScanBlockWidth
-	blockBytes := vectorops.RaBitQFastScanBlockBytes(bytesPerCode)
-	blocks := make([]byte, numBlocks*blockBytes)
-	for b := 0; b < numBlocks; b++ {
-		startRow := b * vectorops.RaBitQFastScanBlockWidth
-		cnt := rows - startRow
-		if cnt > vectorops.RaBitQFastScanBlockWidth {
-			cnt = vectorops.RaBitQFastScanBlockWidth
-		}
-		vectorops.PackRaBitQFastScanBlock32Flat(
-			blocks[b*blockBytes:(b+1)*blockBytes],
-			codePayload[startRow*bytesPerCode:(startRow+cnt)*bytesPerCode],
-			bytesPerCode,
-			cnt,
-		)
-	}
-	return blocks, nil
 }

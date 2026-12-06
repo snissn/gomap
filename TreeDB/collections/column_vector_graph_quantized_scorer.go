@@ -1192,7 +1192,6 @@ type columnVectorGraphRabitQFastScanQuantizedScorer struct {
 	codePayload                   []byte
 	codeCountPayload              []byte
 	quantizedDotProductInvPayload []byte
-	fastScanBlocks                []byte
 	queryLUT                      []uint8
 	lutScale                      float64
 	lutOffset                     float64
@@ -1286,11 +1285,6 @@ func (r *columnVectorGraphPhysicalRowReader) prepareRabitQFastScanQuantizedScore
 	if !ok || len(qdpInvPayload) != r.RowCount()*4 {
 		return columnVectorGraphRabitQFastScanQuantizedScorer{}, fmt.Errorf("%w: %w: column_graph %q query_mode=%s quantized index %q quantized_dot_product_inv payload bytes=%d ok=%v want %d", ErrVectorIndexSearchUnavailable, errColumnVectorGraphQuantizedAssetInvalid, r.def.Name, mode.String(), indexName, len(qdpInvPayload), ok, r.RowCount()*4)
 	}
-	numBlocks := (r.RowCount() + vectorops.RaBitQFastScanBlockWidth - 1) / vectorops.RaBitQFastScanBlockWidth
-	wantBlockBytes := numBlocks * vectorops.RaBitQFastScanBlockBytes(plan.BytesPerCode())
-	if len(status.RabitQFastScanBlocks) != wantBlockBytes {
-		return columnVectorGraphRabitQFastScanQuantizedScorer{}, fmt.Errorf("%w: %w: column_graph %q query_mode=%s quantized index %q rabitq_1bit_fastscan blocks bytes=%d want %d", ErrVectorIndexSearchUnavailable, errColumnVectorGraphQuantizedAssetInvalid, r.def.Name, mode.String(), indexName, len(status.RabitQFastScanBlocks), wantBlockBytes)
-	}
 	encodedQuery, err := plan.EncodeQuery(encodeQuery, &scratch.quantizedRabitQWorkspace)
 	if err != nil {
 		return columnVectorGraphRabitQFastScanQuantizedScorer{}, fmt.Errorf("%w: %w: column_graph %q query_mode=%s quantized index %q rabitq_1bit_fastscan query encode: %v", ErrVectorIndexSearchUnavailable, errColumnVectorGraphQuantizedAssetInvalid, r.def.Name, mode.String(), indexName, err)
@@ -1332,7 +1326,6 @@ func (r *columnVectorGraphPhysicalRowReader) prepareRabitQFastScanQuantizedScore
 		codePayload:                   codePayload,
 		codeCountPayload:              codeCountPayload,
 		quantizedDotProductInvPayload: qdpInvPayload,
-		fastScanBlocks:                status.RabitQFastScanBlocks,
 		queryLUT:                      scratch.quantizedRabitQFastScanLUT,
 		lutScale:                      lutScale,
 		lutOffset:                     lutOffset,
@@ -1451,38 +1444,8 @@ func (s *columnVectorGraphRabitQFastScanQuantizedScorer) scoreOrdinals(ordinals 
 			continue
 		}
 
-		// Pre-transposed 32-vector block fast path (hits on sorted / exact_bitmap scans):
-		// when >=2 consecutive ordinals fall in the same 32-vector block, score the
-		// cached transposed block directly with zero packing!
-		if i+1 < len(ordinals) && len(s.fastScanBlocks) >= ((o0>>5)+1)*blockBytes {
-			o1 := ordinals[i+1]
-			blk := o0 >> 5
-			if o1 >= 0 && o1 < rows && (o1>>5) == blk {
-				end := i + 2
-				for end < len(ordinals) {
-					okOrd := ordinals[end]
-					if okOrd < 0 || okOrd >= rows || (okOrd>>5) != blk {
-						break
-					}
-					end++
-				}
-				vectorops.RaBitQFastScanBlock32(s.fastScanBlocks[blk*blockBytes:(blk+1)*blockBytes], s.queryLUT, s.numNibbles, &blockOut)
-				for k := i; k < end; k++ {
-					ord := ordinals[k]
-					score, err := s.scoreFromAcc(ord, blockOut[ord&31])
-					if err != nil {
-						columnVectorGraphNativeSearchFinishDistanceKernel(stats, scoreStart)
-						return dst[:k], err
-					}
-					dst[k] = score
-				}
-				i = end
-				continue
-			}
-		}
-
-		// General batch path (HNSW neighbor batches of arbitrary ordinals):
-		// transpose up to 32 valid ordinals into scratch and score via RaBitQFastScanBlock32.
+		// Transpose up to 32 valid ordinals on demand into the bounded per-query
+		// scratch buffer and score via RaBitQFastScanBlock32.
 		rem := len(ordinals) - i
 		if rem >= 4 {
 			cnt := rem
