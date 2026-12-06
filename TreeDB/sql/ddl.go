@@ -26,8 +26,131 @@ type tableLockKey struct {
 	table string
 }
 
+type ctxRWMutex struct {
+	mu             sync.Mutex
+	readers        int
+	writer         bool
+	waitingWriters int
+	notify         chan struct{}
+}
+
+func (m *ctxRWMutex) ensureNotifyLocked() chan struct{} {
+	if m.notify == nil {
+		m.notify = make(chan struct{})
+	}
+	return m.notify
+}
+
+func (m *ctxRWMutex) broadcastLocked() {
+	if m.notify != nil {
+		close(m.notify)
+		m.notify = nil
+	}
+}
+
+func (m *ctxRWMutex) lock(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	m.mu.Lock()
+	if !m.writer && m.readers == 0 {
+		if err := ctx.Err(); err != nil {
+			m.mu.Unlock()
+			return err
+		}
+		m.writer = true
+		m.mu.Unlock()
+		return nil
+	}
+	m.waitingWriters++
+	for {
+		if !m.writer && m.readers == 0 {
+			if err := ctx.Err(); err != nil {
+				m.waitingWriters--
+				m.broadcastLocked()
+				m.mu.Unlock()
+				return err
+			}
+			m.waitingWriters--
+			m.writer = true
+			m.mu.Unlock()
+			return nil
+		}
+		ch := m.ensureNotifyLocked()
+		m.mu.Unlock()
+		select {
+		case <-ctx.Done():
+			m.mu.Lock()
+			m.waitingWriters--
+			m.broadcastLocked()
+			m.mu.Unlock()
+			return ctx.Err()
+		case <-ch:
+			m.mu.Lock()
+			if err := ctx.Err(); err != nil {
+				m.waitingWriters--
+				m.broadcastLocked()
+				m.mu.Unlock()
+				return err
+			}
+		}
+	}
+}
+
+func (m *ctxRWMutex) rlock(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	m.mu.Lock()
+	for {
+		if !m.writer && m.waitingWriters == 0 {
+			if err := ctx.Err(); err != nil {
+				m.mu.Unlock()
+				return err
+			}
+			m.readers++
+			m.mu.Unlock()
+			return nil
+		}
+		ch := m.ensureNotifyLocked()
+		m.mu.Unlock()
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-ch:
+			m.mu.Lock()
+			if err := ctx.Err(); err != nil {
+				m.mu.Unlock()
+				return err
+			}
+		}
+	}
+}
+
+func (m *ctxRWMutex) unlock() {
+	m.mu.Lock()
+	m.writer = false
+	m.broadcastLocked()
+	m.mu.Unlock()
+}
+
+func (m *ctxRWMutex) runlock() {
+	m.mu.Lock()
+	m.readers--
+	if m.readers == 0 {
+		m.broadcastLocked()
+	}
+	m.mu.Unlock()
+}
+
 type tableLockEntry struct {
-	mu   sync.RWMutex
+	mu   ctxRWMutex
 	refs int
 }
 
@@ -36,9 +159,14 @@ var (
 	sqlTableLocks  = make(map[tableLockKey]*tableLockEntry)
 )
 
-func acquireTableLock(mgr *collections.CollectionManager, table string, exclusive bool) func() {
+func acquireTableLock(ctx context.Context, mgr *collections.CollectionManager, table string, exclusive bool) (func(), error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+	}
 	if mgr == nil || table == "" {
-		return func() {}
+		return func() {}, nil
 	}
 	key := tableLockKey{mgr: mgr, table: table}
 	sqlTableLockMu.Lock()
@@ -50,16 +178,26 @@ func acquireTableLock(mgr *collections.CollectionManager, table string, exclusiv
 	entry.refs++
 	sqlTableLockMu.Unlock()
 
+	var lockErr error
 	if exclusive {
-		entry.mu.Lock()
+		lockErr = entry.mu.lock(ctx)
 	} else {
-		entry.mu.RLock()
+		lockErr = entry.mu.rlock(ctx)
+	}
+	if lockErr != nil {
+		sqlTableLockMu.Lock()
+		entry.refs--
+		if entry.refs == 0 {
+			delete(sqlTableLocks, key)
+		}
+		sqlTableLockMu.Unlock()
+		return nil, lockErr
 	}
 	return func() {
 		if exclusive {
-			entry.mu.Unlock()
+			entry.mu.unlock()
 		} else {
-			entry.mu.RUnlock()
+			entry.mu.runlock()
 		}
 		sqlTableLockMu.Lock()
 		entry.refs--
@@ -67,15 +205,15 @@ func acquireTableLock(mgr *collections.CollectionManager, table string, exclusiv
 			delete(sqlTableLocks, key)
 		}
 		sqlTableLockMu.Unlock()
-	}
+	}, nil
 }
 
-func acquireTableReadLock(mgr *collections.CollectionManager, table string) func() {
-	return acquireTableLock(mgr, table, false)
+func acquireTableReadLock(ctx context.Context, mgr *collections.CollectionManager, table string) (func(), error) {
+	return acquireTableLock(ctx, mgr, table, false)
 }
 
-func acquireTableWriteLock(mgr *collections.CollectionManager, table string) func() {
-	return acquireTableLock(mgr, table, true)
+func acquireTableWriteLock(ctx context.Context, mgr *collections.CollectionManager, table string) (func(), error) {
+	return acquireTableLock(ctx, mgr, table, true)
 }
 
 // TableInfo describes one table returned by SHOW TABLES.
@@ -333,7 +471,11 @@ func ExecCreateTable(ctx context.Context, mgr *collections.CollectionManager, st
 	if stmt.Name == reservedViewsCollection {
 		return fmt.Errorf("treedb/sql: table name %q is reserved for internal SQL views", stmt.Name)
 	}
-	defer acquireTableWriteLock(mgr, stmt.Name)()
+	unlock, err := acquireTableWriteLock(ctx, mgr, stmt.Name)
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	if _, isView, err := lookupView(ctx, mgr, stmt.Name); err != nil {
 		return err
 	} else if isView {
@@ -842,7 +984,11 @@ func ExecDropTable(ctx context.Context, mgr *collections.CollectionManager, stmt
 	if stmt == nil {
 		return fmt.Errorf("%w: nil DROP TABLE statement", ErrSyntax)
 	}
-	defer acquireTableWriteLock(mgr, stmt.Name)()
+	unlock, err := acquireTableWriteLock(ctx, mgr, stmt.Name)
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	dropped, err := mgr.DropCollection(stmt.Name)
 	if err != nil {
 		return err
@@ -864,7 +1010,11 @@ func ExecCreateIndex(ctx context.Context, mgr *collections.CollectionManager, st
 	if stmt == nil {
 		return fmt.Errorf("%w: nil CREATE INDEX statement", ErrSyntax)
 	}
-	defer acquireTableWriteLock(mgr, stmt.Table)()
+	unlock, err := acquireTableWriteLock(ctx, mgr, stmt.Table)
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	col, err := mgr.OpenCollection(stmt.Table)
 	if err != nil {
 		return err
@@ -1234,7 +1384,11 @@ func ExecDropIndex(ctx context.Context, mgr *collections.CollectionManager, stmt
 	if stmt == nil {
 		return fmt.Errorf("%w: nil DROP INDEX statement", ErrSyntax)
 	}
-	defer acquireTableWriteLock(mgr, stmt.Table)()
+	unlock, err := acquireTableWriteLock(ctx, mgr, stmt.Table)
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	col, err := mgr.OpenCollection(stmt.Table)
 	if err != nil {
 		if stmt.IfExists && errors.Is(err, collections.ErrCollectionNotFound) {
@@ -1282,7 +1436,11 @@ func ExecTruncateTable(ctx context.Context, mgr *collections.CollectionManager, 
 	if stmt.Table == reservedViewsCollection {
 		return fmt.Errorf("treedb/sql: cannot truncate reserved collection %q", stmt.Table)
 	}
-	defer acquireTableReadLock(mgr, stmt.Table)()
+	unlock, err := acquireTableReadLock(ctx, mgr, stmt.Table)
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	col, err := mgr.OpenCollection(stmt.Table)
 	if err != nil {
 		return err
@@ -1342,7 +1500,11 @@ func ExecAlterTableAddColumn(ctx context.Context, mgr *collections.CollectionMan
 		return err
 	}
 
-	defer acquireTableWriteLock(mgr, stmt.Table)()
+	unlock, err := acquireTableWriteLock(ctx, mgr, stmt.Table)
+	if err != nil {
+		return err
+	}
+	defer unlock()
 
 	col, err := mgr.OpenCollection(stmt.Table)
 	if err != nil {
@@ -1442,7 +1604,7 @@ func ExecAlterTableAddColumn(ctx context.Context, mgr *collections.CollectionMan
 	// the replacement is durably populated.
 	var tempName string
 	for attempt := 0; attempt < 32; attempt++ {
-		cand := fmt.Sprintf("__treedb_sql_alter_%s_%d_%d", stmt.Table, time.Now().UnixNano(), alterTempSeq.Add(1))
+		cand := fmt.Sprintf("__treedb_sql_alter_%d_%d", time.Now().UnixNano(), alterTempSeq.Add(1))
 		tempMeta := meta
 		tempMeta.Name = cand
 		tempMeta.Options.RowSchema = newSchema

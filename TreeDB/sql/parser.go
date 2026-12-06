@@ -499,6 +499,9 @@ func (p *parser) parseSelect() (*SelectStmt, error) {
 					return nil, fmt.Errorf("%w: multiple UNNEST clauses are not supported", ErrUnsupportedSQL)
 				}
 				u.AfterJoin = stmt.Join != nil
+				if postJoinUnnestNeedsExtended(stmt, u) {
+					stmt.HasExtended = true
+				}
 				stmt.Unnest = u
 
 			case TokCross:
@@ -517,6 +520,9 @@ func (p *parser) parseSelect() (*SelectStmt, error) {
 					return nil, fmt.Errorf("%w: multiple UNNEST clauses are not supported", ErrUnsupportedSQL)
 				}
 				u.AfterJoin = stmt.Join != nil
+				if postJoinUnnestNeedsExtended(stmt, u) {
+					stmt.HasExtended = true
+				}
 				stmt.Unnest = u
 
 			case TokUnnest:
@@ -528,6 +534,9 @@ func (p *parser) parseSelect() (*SelectStmt, error) {
 					return nil, fmt.Errorf("%w: multiple UNNEST clauses are not supported", ErrUnsupportedSQL)
 				}
 				u.AfterJoin = stmt.Join != nil
+				if postJoinUnnestNeedsExtended(stmt, u) {
+					stmt.HasExtended = true
+				}
 				stmt.Unnest = u
 
 			case TokInner, TokLeft, TokRight, TokFull, TokJoin:
@@ -2480,4 +2489,20 @@ func splitSQLStatements(src string) ([]string, error) {
 		return nil, nil
 	}
 	return stmts, nil
+}
+
+func postJoinUnnestNeedsExtended(stmt *SelectStmt, u *UnnestClause) bool {
+	if u == nil || !u.AfterJoin || stmt.Join == nil {
+		return false
+	}
+	if dot := strings.IndexByte(u.Path, '.'); dot >= 0 {
+		prefix := u.Path[:dot]
+		if prefix == stmt.Join.Alias || prefix == stmt.Join.Table {
+			return true
+		}
+		if prefix == stmt.From.Alias || prefix == stmt.From.Name {
+			return false
+		}
+	}
+	return true
 }

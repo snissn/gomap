@@ -1742,7 +1742,6 @@ func canonicalQueryValueKey(v query.Value) string {
 			k := v.Elems[i].AsString()
 			pairs = append(pairs, fmt.Sprintf("%d:%s=%s", len(k), k, canonicalQueryValueKey(v.Elems[i+1])))
 		}
-		sort.Strings(pairs)
 		var b strings.Builder
 		fmt.Fprintf(&b, "%d:{", v.Kind)
 		for i, p := range pairs {

@@ -5,6 +5,7 @@ import (
 	"math"
 	"math/big"
 	"sort"
+	"strings"
 
 	"github.com/snissn/gomap/TreeDB/query"
 )
@@ -24,6 +25,81 @@ func newWindowEvalPlan(existingCols map[string]int) *windowEvalPlan {
 		used[name] = struct{}{}
 	}
 	return &windowEvalPlan{usedNames: used}
+}
+
+func (p *windowEvalPlan) reserveIdent(name string) {
+	if name == "" {
+		return
+	}
+	if p.usedNames == nil {
+		p.usedNames = make(map[string]struct{})
+	}
+	p.usedNames[name] = struct{}{}
+}
+
+// reserveExprIdents records all user-referenced identifiers in e so that
+// allocName never generates a synthetic window column name that collides with
+// an unresolved user reference (e.g. SELECT __win_0, ROW_NUMBER() OVER ()).
+func (p *windowEvalPlan) reserveExprIdents(e Expr) {
+	if e == nil {
+		return
+	}
+	switch n := e.(type) {
+	case *IdentExpr:
+		if len(n.Parts) > 0 {
+			p.reserveIdent(strings.Join(n.Parts, "."))
+			p.reserveIdent(n.Parts[0])
+			p.reserveIdent(n.Parts[len(n.Parts)-1])
+		}
+	case *WindowExpr:
+		p.reserveExprIdents(n.Func)
+		if n.Over != nil {
+			for _, pe := range n.Over.PartitionBy {
+				p.reserveExprIdents(pe)
+			}
+			for _, ob := range n.Over.OrderBy {
+				p.reserveExprIdents(ob.Expr)
+			}
+		}
+	case *BinaryExpr:
+		p.reserveExprIdents(n.Left)
+		p.reserveExprIdents(n.Right)
+	case *UnaryExpr:
+		p.reserveExprIdents(n.Child)
+	case *BetweenExpr:
+		p.reserveExprIdents(n.Child)
+		p.reserveExprIdents(n.Low)
+		p.reserveExprIdents(n.High)
+	case *InExpr:
+		p.reserveExprIdents(n.Child)
+		for _, item := range n.List {
+			p.reserveExprIdents(item)
+		}
+	case *LikeExpr:
+		p.reserveExprIdents(n.Child)
+		p.reserveExprIdents(n.Pattern)
+	case *JSONPathExpr:
+		p.reserveExprIdents(n.Target)
+	case *FuncExpr:
+		for _, a := range n.Args {
+			p.reserveExprIdents(a)
+		}
+	case *CastExpr:
+		p.reserveExprIdents(n.Expr)
+	case *CaseExpr:
+		p.reserveExprIdents(n.Operand)
+		p.reserveExprIdents(n.Else)
+		for _, w := range n.Whens {
+			p.reserveExprIdents(w.Cond)
+			p.reserveExprIdents(w.Result)
+		}
+	case *resolvedInSubqueryExpr:
+		p.reserveExprIdents(n.Child)
+	case *resolvedExistsExpr:
+		for _, oe := range n.OuterExprs {
+			p.reserveExprIdents(oe)
+		}
+	}
 }
 
 func (p *windowEvalPlan) allocName() string {
@@ -170,6 +246,17 @@ func (p *windowEvalPlan) rewriteExpr(e Expr) Expr {
 	}
 }
 
+func reserveMatrixBytes(budget *memBudget, rows int, perRowBytes int64) error {
+	if budget == nil || budget.limit <= 0 || rows <= 0 || perRowBytes <= 0 {
+		return nil
+	}
+	r64 := int64(rows)
+	if r64 > math.MaxInt64/perRowBytes {
+		return budget.addBytes(budget.limit + 1)
+	}
+	return budget.addBytes(r64 * perRowBytes)
+}
+
 // evalWindows evaluates every WindowExpr in plan over tbl and appends the
 // resulting synthetic columns to tbl.
 func evalWindows(tbl *memTable, plan *windowEvalPlan, params []ParamValue, budget *memBudget) error {
@@ -177,6 +264,18 @@ func evalWindows(tbl *memTable, plan *windowEvalPlan, params []ParamValue, budge
 		return nil
 	}
 	numRows := len(tbl.rows)
+
+	// Reserve the cloned row backing storage (including capacity for all window
+	// output slots) before allocating newRows so oversized window counts fail
+	// closed against the memory budget.
+	if numRows > 0 {
+		totalSlots := int64(len(tbl.columns)) + int64(len(plan.exprs))
+		perRowBytes := int64(24) + totalSlots*32
+		if err := reserveMatrixBytes(budget, numRows, perRowBytes); err != nil {
+			return err
+		}
+	}
+
 	// Detach tbl.rows, tbl.columns, and tbl.colIndex from any shared CTE backing
 	// arrays before appending synthetic window slots.
 	newCols := make([]string, len(tbl.columns), len(tbl.columns)+len(plan.exprs))
@@ -200,13 +299,22 @@ func evalWindows(tbl *memTable, plan *windowEvalPlan, params []ParamValue, budge
 
 	for wIdx, we := range plan.exprs {
 		colName := plan.names[wIdx]
-		outVals, err := evalSingleWindow(tbl, we, params)
+		outVals, err := evalSingleWindow(tbl, we, params, budget)
 		if err != nil {
 			return err
 		}
 		if numRows > 0 {
-			if err := budget.addValues(outVals); err != nil {
-				return err
+			// Base 32-byte slot per row was reserved upfront; charge any variable-size payloads.
+			var extra int64
+			for _, v := range outVals {
+				if b := estimateValueBytes(v) - 32; b > 0 {
+					extra += b
+				}
+			}
+			if extra > 0 {
+				if err := budget.addBytes(extra); err != nil {
+					return err
+				}
 			}
 		}
 		colIdx := len(tbl.columns)
@@ -219,17 +327,11 @@ func evalWindows(tbl *memTable, plan *windowEvalPlan, params []ParamValue, budge
 	return nil
 }
 
-func evalSingleWindow(tbl *memTable, we *WindowExpr, params []ParamValue) ([]query.Value, error) {
-	numRows := len(tbl.rows)
-	results := make([]query.Value, numRows)
-	if numRows == 0 {
-		return results, nil
-	}
-
+func evalSingleWindow(tbl *memTable, we *WindowExpr, params []ParamValue, budget *memBudget) ([]query.Value, error) {
 	fn := we.Func
 	over := we.Over
 
-	// Validate function name and arity up front.
+	// Validate function name and arity up front (even when input is empty).
 	switch fn.Name {
 	case "ROW_NUMBER", "RANK", "DENSE_RANK":
 		if fn.Star || len(fn.Args) != 0 {
@@ -261,7 +363,7 @@ func evalSingleWindow(tbl *memTable, we *WindowExpr, params []ParamValue) ([]que
 		return nil, fmt.Errorf("%w: unsupported window function %s()", ErrUnsupportedSQL, fn.Name)
 	}
 
-	// Precompile PARTITION BY and ORDER BY expressions.
+	// Precompile PARTITION BY, ORDER BY, and argument expressions even on empty input.
 	partExprs := make([]*compiledMemExpr, len(over.PartitionBy))
 	for i, pe := range over.PartitionBy {
 		ce, err := compileMemExpr(pe, tbl, params)
@@ -278,8 +380,6 @@ func evalSingleWindow(tbl *memTable, we *WindowExpr, params []ParamValue) ([]que
 		}
 		orderExprs[i] = ce
 	}
-
-	// Precompile function argument expressions.
 	argExprs := make([]*compiledMemExpr, len(fn.Args))
 	for i, ae := range fn.Args {
 		ce, err := compileMemExpr(ae, tbl, params)
@@ -288,6 +388,15 @@ func evalSingleWindow(tbl *memTable, we *WindowExpr, params []ParamValue) ([]que
 		}
 		argExprs[i] = ce
 	}
+
+	numRows := len(tbl.rows)
+	if numRows == 0 {
+		return nil, nil
+	}
+	if err := reserveMatrixBytes(budget, numRows, 32); err != nil {
+		return nil, err
+	}
+	results := make([]query.Value, numRows)
 
 	// Group row indices into partitions.
 	var partitions [][]int
@@ -326,6 +435,9 @@ func evalSingleWindow(tbl *memTable, we *WindowExpr, params []ParamValue) ([]que
 			} else {
 				keyCopy := make([]query.Value, len(keyBuf))
 				copy(keyCopy, keyBuf)
+				if err := budget.addValues(keyCopy); err != nil {
+					return nil, err
+				}
 				newIdx := len(partList)
 				partList = append(partList, partBucket{key: keyCopy, rows: []int{r}})
 				buckets[h] = append(buckets[h], newIdx)
@@ -340,15 +452,28 @@ func evalSingleWindow(tbl *memTable, we *WindowExpr, params []ParamValue) ([]que
 	hasOrder := len(orderExprs) > 0
 	var orderKeys [][]query.Value
 	if hasOrder {
+		perRowKeyBytes := int64(24) + int64(len(orderExprs))*32
+		if err := reserveMatrixBytes(budget, numRows, 24+perRowKeyBytes); err != nil {
+			return nil, err
+		}
 		orderKeys = make([][]query.Value, numRows)
 		for r := 0; r < numRows; r++ {
 			keys := make([]query.Value, len(orderExprs))
+			var extraBytes int64
 			for i, ce := range orderExprs {
 				v, err := ce.eval(tbl.rows[r])
 				if err != nil {
 					return nil, err
 				}
 				keys[i] = v
+				if b := estimateValueBytes(v) - 32; b > 0 {
+					extraBytes += b
+				}
+			}
+			if extraBytes > 0 {
+				if err := budget.addBytes(extraBytes); err != nil {
+					return nil, err
+				}
 			}
 			orderKeys[r] = keys
 		}
@@ -357,11 +482,19 @@ func evalSingleWindow(tbl *memTable, we *WindowExpr, params []ParamValue) ([]que
 	// Evaluate primary argument values across rows once if needed.
 	var arg0Vals []query.Value
 	if len(argExprs) >= 1 {
+		if err := reserveMatrixBytes(budget, numRows, 32); err != nil {
+			return nil, err
+		}
 		arg0Vals = make([]query.Value, numRows)
 		for r := 0; r < numRows; r++ {
 			v, err := argExprs[0].eval(tbl.rows[r])
 			if err != nil {
 				return nil, err
+			}
+			if b := estimateValueBytes(v) - 32; b > 0 {
+				if err := budget.addBytes(b); err != nil {
+					return nil, err
+				}
 			}
 			arg0Vals[r] = v
 		}

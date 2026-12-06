@@ -1118,6 +1118,21 @@ func TestSQLDialect_CodexPR6429_AlterTableAtomicSwapAndPersistence(t *testing.T)
 		closeMgr2()
 	}()
 
+	reopenedCol, err := mgr2.OpenCollection("orders")
+	if err != nil {
+		t.Fatalf("open orders after reopen: %v", err)
+	}
+	foundCustomerIdx := false
+	for _, idx := range reopenedCol.Meta().Indexes {
+		if idx.Name == "idx_orders_customer" && idx.Field == "customer" {
+			foundCustomerIdx = true
+			break
+		}
+	}
+	if !foundCustomerIdx {
+		t.Fatalf("reopened orders collection missing secondary index idx_orders_customer on customer: %+v", reopenedCol.Meta().Indexes)
+	}
+
 	rows, err := db2.Query(`SELECT id, customer, total FROM orders ORDER BY id ASC`)
 	if err != nil {
 		t.Fatalf("query orders after reopen: %v", err)
@@ -2969,5 +2984,291 @@ func TestSQLDialect_Round7Regressions(t *testing.T) {
 	}
 	if colY != 1 {
 		t.Fatalf("correlated EXISTS over ENGINE=column table got %d, want 1", colY)
+	}
+}
+
+func TestSQLDialect_CodeRabbitPR6429_Round2(t *testing.T) {
+	mgr, cleanup := openTestManager(t)
+	defer cleanup()
+	db := tdbsql.OpenDB(mgr)
+	defer func() { _ = db.Close() }()
+
+	// #1: canonicalQueryValueKey preserves object key order so aggregates with
+	// different object-order IN sets do not collide.
+	if _, err := mgr.CreateCollection(&collections.CollectionMeta{Name: "cr2_objs"}); err != nil {
+		t.Fatalf("create cr2_objs: %v", err)
+	}
+	objCol, err := mgr.OpenCollection("cr2_objs")
+	if err != nil {
+		t.Fatalf("open cr2_objs: %v", err)
+	}
+	if _, err := objCol.Insert([]byte("o1"), []byte(`{"id":1,"obj":{"a":1,"b":2}}`)); err != nil {
+		t.Fatalf("insert o1: %v", err)
+	}
+	if _, err := objCol.Insert([]byte("o2"), []byte(`{"id":2,"obj":{"b":2,"a":1}}`)); err != nil {
+		t.Fatalf("insert o2: %v", err)
+	}
+	var sumAB, sumBA int64
+	if err := db.QueryRow(`
+		SELECT
+			SUM(CASE WHEN obj IN (SELECT obj FROM cr2_objs WHERE id = 1) THEN 1 ELSE 0 END),
+			SUM(CASE WHEN obj IN (SELECT obj FROM cr2_objs WHERE id = 2) THEN 1 ELSE 0 END)
+		FROM cr2_objs WHERE id = 1
+	`).Scan(&sumAB, &sumBA); err != nil {
+		t.Fatalf("object-order aggregate IN: %v", err)
+	}
+	if sumAB != 1 || sumBA != 0 {
+		t.Fatalf("object-order aggregate IN got (%d, %d), want (1, 0)", sumAB, sumBA)
+	}
+
+	// #2: Canceled context does not execute DROP TABLE / point UPDATE / point DELETE.
+	if _, err := db.Exec(`CREATE TABLE cr2_ctx (id INT PRIMARY KEY, v INT)`); err != nil {
+		t.Fatalf("create cr2_ctx: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO cr2_ctx (id, v) VALUES (1, 10)`); err != nil {
+		t.Fatalf("insert cr2_ctx: %v", err)
+	}
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := db.ExecContext(canceledCtx, `DROP TABLE cr2_ctx`); !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled DROP TABLE err=%v, want context.Canceled", err)
+	}
+	if _, err := db.ExecContext(canceledCtx, `UPDATE cr2_ctx SET v = 99 WHERE _id = '1'`); !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled point UPDATE err=%v, want context.Canceled", err)
+	}
+	if _, err := db.ExecContext(canceledCtx, `DELETE FROM cr2_ctx WHERE _id = '1'`); !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled point DELETE err=%v, want context.Canceled", err)
+	}
+	var ctxV int64
+	if err := db.QueryRow(`SELECT v FROM cr2_ctx WHERE id = 1`).Scan(&ctxV); err != nil || ctxV != 10 {
+		t.Fatalf("cr2_ctx mutated despite canceled context: v=%d err=%v", ctxV, err)
+	}
+
+	// #3: ALTER TABLE ADD COLUMN works on a 128-byte table name.
+	longTable := "t_" + strings.Repeat("a", 126)
+	if len(longTable) != 128 {
+		t.Fatalf("expected 128-byte table name, got %d", len(longTable))
+	}
+	if _, err := db.Exec(fmt.Sprintf(`CREATE TABLE %s (id INT PRIMARY KEY)`, longTable)); err != nil {
+		t.Fatalf("create 128-byte table: %v", err)
+	}
+	if _, err := db.Exec(fmt.Sprintf(`ALTER TABLE %s ADD COLUMN note TEXT NULL`, longTable)); err != nil {
+		t.Fatalf("ALTER TABLE on 128-byte table: %v", err)
+	}
+
+	// #5: Failed multi-statement ExecContext batch rolls back a transaction opened by the batch.
+	if _, err := db.Exec(`CREATE TABLE cr2_batch_tx (id INT PRIMARY KEY)`); err != nil {
+		t.Fatalf("create cr2_batch_tx: %v", err)
+	}
+	conn, err := db.Conn(context.Background())
+	if err != nil {
+		t.Fatalf("db.Conn: %v", err)
+	}
+	defer func() { _ = conn.Close() }()
+	if _, err := conn.ExecContext(context.Background(), `BEGIN; INSERT INTO cr2_batch_tx (id) VALUES (1); SELECT FROM; COMMIT`); err == nil {
+		t.Fatalf("expected parse error from failed multi-statement batch")
+	}
+	var cntAfterFail int64
+	if err := conn.QueryRowContext(context.Background(), `SELECT COUNT(*) FROM cr2_batch_tx`).Scan(&cntAfterFail); err != nil {
+		t.Fatalf("query after failed batch: %v", err)
+	}
+	if cntAfterFail != 0 {
+		t.Fatalf("failed batch left staged row visible: count=%d, want 0", cntAfterFail)
+	}
+	if _, err := conn.ExecContext(context.Background(), `COMMIT`); err == nil {
+		t.Fatalf("expected COMMIT after rolled-back batch to fail with no active tx")
+	}
+
+	// #6: Excessive numbered placeholder in multi-statement batch returns error instead of panicking.
+	if _, err := db.Exec(`INSERT INTO cr2_batch_tx (id) VALUES (?); INSERT INTO cr2_batch_tx (id) VALUES ($9223372036854775807); SELECT FROM`, 10); err == nil {
+		t.Fatalf("expected error for excessive numbered placeholder in batch")
+	}
+
+	// #7: Post-JOIN UNNEST without window function routes to extended executor and succeeds.
+	if _, err := db.Exec(`CREATE TABLE cr2_t (id INT PRIMARY KEY)`); err != nil {
+		t.Fatalf("create cr2_t: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO cr2_t (id) VALUES (1)`); err != nil {
+		t.Fatalf("insert cr2_t: %v", err)
+	}
+	if _, err := mgr.CreateCollection(&collections.CollectionMeta{Name: "cr2_u"}); err != nil {
+		t.Fatalf("create cr2_u: %v", err)
+	}
+	uCol, err := mgr.OpenCollection("cr2_u")
+	if err != nil {
+		t.Fatalf("open cr2_u: %v", err)
+	}
+	if _, err := uCol.Insert([]byte("u1"), []byte(`{"id":1,"tags":["go","sql"]}`)); err != nil {
+		t.Fatalf("insert cr2_u: %v", err)
+	}
+	pjRows, err := db.Query(`SELECT tag FROM cr2_t t JOIN cr2_u u ON t.id = u.id CROSS JOIN UNNEST(u.tags) AS tag ORDER BY tag`)
+	if err != nil {
+		t.Fatalf("post-JOIN UNNEST without window: %v", err)
+	}
+	defer func() { _ = pjRows.Close() }()
+	var pjTags []string
+	for pjRows.Next() {
+		var tag string
+		if err := pjRows.Scan(&tag); err != nil {
+			t.Fatalf("scan post-JOIN UNNEST: %v", err)
+		}
+		pjTags = append(pjTags, tag)
+	}
+	if strings.Join(pjTags, ",") != "go,sql" {
+		t.Fatalf("post-JOIN UNNEST tags got %v, want [go sql]", pjTags)
+	}
+
+	// #8: MaxResultBytes is enforced per materialized result, separate from MaxMemoryBytes.
+	resDB := tdbsql.OpenDB(mgr, tdbsql.WithMaxResultBytes(100))
+	defer func() { _ = resDB.Close() }()
+	var cteX int64
+	if err := resDB.QueryRow(`WITH c AS (SELECT 1 AS x) SELECT x FROM c`).Scan(&cteX); err != nil {
+		t.Fatalf("CTE with MaxResultBytes=100 failed: %v", err)
+	}
+	if cteX != 1 {
+		t.Fatalf("CTE with MaxResultBytes=100 got %d, want 1", cteX)
+	}
+	if _, err := resDB.Query(`WITH c AS (SELECT '01234567890123456789012345678901234567890123456789012345678901234567890123456789' AS s) SELECT s FROM c`); !errors.Is(err, query.ErrMemoryLimitExceeded) {
+		t.Fatalf("oversized CTE result err=%v, want ErrMemoryLimitExceeded", err)
+	}
+
+	// #9: Qualified lookup stays on named join source (does not leak left-side column).
+	var rx stdsql.NullInt64
+	if err := db.QueryRow(`WITH l AS (SELECT 1 AS id, 7 AS x), r AS (SELECT 1 AS id) SELECT r.x FROM l FULL JOIN r ON l.id = r.id`).Scan(&rx); err != nil {
+		t.Fatalf("FULL JOIN missing qualified column: %v", err)
+	}
+	if rx.Valid {
+		t.Fatalf("r.x should be NULL when r lacks x, got %d", rx.Int64)
+	}
+	var robjX int64
+	if err := db.QueryRow(`WITH l AS (SELECT 1 AS id, 7 AS x) SELECT r.obj.a FROM l FULL JOIN cr2_objs r ON l.id = r.id WHERE l.id = 1`).Scan(&robjX); err != nil {
+		t.Fatalf("FULL JOIN nested r.obj.a: %v", err)
+	}
+	if robjX != 1 {
+		t.Fatalf("r.obj.a got %d, want 1", robjX)
+	}
+
+	// #10: Derived SELECT * over a RowSchema table preserves schema columns.
+	var derivedID int64
+	if err := db.QueryRow(`SELECT id FROM (SELECT * FROM cr2_t) d`).Scan(&derivedID); err != nil {
+		t.Fatalf("derived SELECT * over RowSchema table: %v", err)
+	}
+	if derivedID != 1 {
+		t.Fatalf("derived SELECT * id got %d, want 1", derivedID)
+	}
+
+	// #11: UNNEST output alias is excluded when checking UNNEST input for outer correlation.
+	if _, err := db.Query(`SELECT (SELECT COUNT(*) FROM (SELECT 1 AS x) i CROSS JOIN UNNEST(o.tags) AS o) FROM cr2_u o`); !errors.Is(err, tdbsql.ErrUnsupportedSQL) {
+		t.Fatalf("UNNEST referencing outer alias shadowed by UNNEST output err=%v, want ErrUnsupportedSQL", err)
+	}
+
+	// #12: Local CTEs shadow inherited CTEs sequentially during correlation analysis.
+	var shadowedCTEVal int64
+	if err := db.QueryRow(`WITH a AS (SELECT 9 AS y), o AS (SELECT 7 AS x) SELECT (WITH a AS (SELECT 1 AS x), b AS (SELECT x FROM a) SELECT x FROM b) FROM o`).Scan(&shadowedCTEVal); err != nil {
+		t.Fatalf("shadowed local CTE in scalar subquery: %v", err)
+	}
+	if shadowedCTEVal != 1 {
+		t.Fatalf("shadowed local CTE got %d, want 1", shadowedCTEVal)
+	}
+	if _, err := db.Query(`WITH a AS (SELECT 9 AS y), o AS (SELECT 7 AS x) SELECT (WITH a AS (SELECT 1 AS x), b AS (SELECT o.x FROM a) SELECT x FROM b) FROM o`); !errors.Is(err, tdbsql.ErrUnsupportedSQL) {
+		t.Fatalf("outer ref o.x inside local CTE err=%v, want ErrUnsupportedSQL", err)
+	}
+
+	// #13: Scalar subquery inside JSON operator target resolves cleanly.
+	var jsonNull stdsql.NullString
+	if err := db.QueryRow(`SELECT (SELECT NULL)->>'x'`).Scan(&jsonNull); err != nil {
+		t.Fatalf("scalar subquery in JSON target: %v", err)
+	}
+	if jsonNull.Valid {
+		t.Fatalf("expected NULL for (SELECT NULL)->>'x', got %q", jsonNull.String)
+	}
+
+	// #14: Correlated inequality in aggregate EXISTS is rejected; supported equality succeeds.
+	if _, err := db.Query(`SELECT EXISTS (SELECT COUNT(*) FROM (SELECT 1 AS x) i WHERE i.x < o.id) FROM (SELECT 7 AS id) o`); !errors.Is(err, tdbsql.ErrUnsupportedSQL) {
+		t.Fatalf("correlated inequality in aggregate EXISTS err=%v, want ErrUnsupportedSQL", err)
+	}
+	var aggEqExists bool
+	if err := db.QueryRow(`SELECT EXISTS (SELECT COUNT(*) FROM (SELECT 1 AS x) i WHERE i.x = o.id) FROM (SELECT 7 AS id) o`).Scan(&aggEqExists); err != nil {
+		t.Fatalf("correlated equality in aggregate EXISTS: %v", err)
+	}
+	if !aggEqExists {
+		t.Fatalf("correlated equality in aggregate EXISTS got false, want true")
+	}
+
+	// #15: Resolved scalar subquery in GROUP BY is a grouping key, not a SELECT-list position.
+	var gbScalarCnt int64
+	if err := db.QueryRow(`SELECT COUNT(*) FROM (SELECT 1) d GROUP BY (SELECT 99)`).Scan(&gbScalarCnt); err != nil {
+		t.Fatalf("GROUP BY (SELECT 99): %v", err)
+	}
+	if gbScalarCnt != 1 {
+		t.Fatalf("GROUP BY (SELECT 99) got %d, want 1", gbScalarCnt)
+	}
+	var gbPosVal, gbPosCnt int64
+	if err := db.QueryRow(`SELECT id, COUNT(*) FROM cr2_t GROUP BY 1`).Scan(&gbPosVal, &gbPosCnt); err != nil {
+		t.Fatalf("GROUP BY 1: %v", err)
+	}
+	if gbPosVal != 1 || gbPosCnt != 1 {
+		t.Fatalf("GROUP BY 1 got (%d, %d), want (1, 1)", gbPosVal, gbPosCnt)
+	}
+
+	// #16: Synthetic window names do not bind unresolved user references.
+	var winMissing stdsql.NullInt64
+	var winRN int64
+	if err := db.QueryRow(`SELECT __win_0, ROW_NUMBER() OVER () FROM (SELECT 7 AS x) d`).Scan(&winMissing, &winRN); err != nil {
+		t.Fatalf("unresolved __win_0 with window: %v", err)
+	}
+	if winMissing.Valid || winRN != 1 {
+		t.Fatalf("SELECT __win_0, ROW_NUMBER() OVER () got (%+v, %d), want (NULL, 1)", winMissing, winRN)
+	}
+
+	// #18: Invalid window arity is rejected even on empty input; valid window on empty input returns 0 rows.
+	if _, err := db.Query(`SELECT ROW_NUMBER(1) OVER () FROM (SELECT 1 AS x WHERE FALSE) d`); !errors.Is(err, tdbsql.ErrSyntax) {
+		t.Fatalf("ROW_NUMBER(1) on empty input err=%v, want ErrSyntax", err)
+	}
+	emptyWinRows, err := db.Query(`SELECT ROW_NUMBER() OVER () FROM (SELECT 1 AS x WHERE FALSE) d`)
+	if err != nil {
+		t.Fatalf("valid ROW_NUMBER() on empty input: %v", err)
+	}
+	defer func() { _ = emptyWinRows.Close() }()
+	if emptyWinRows.Next() {
+		t.Fatalf("expected 0 rows for valid window on empty input")
+	}
+
+	// #17 & #19: Window row cloning and ORDER BY key matrix are bounded by MaxMemoryBytes.
+	if _, err := db.Exec(`CREATE TABLE cr2_win_mem (id INT PRIMARY KEY)`); err != nil {
+		t.Fatalf("create cr2_win_mem: %v", err)
+	}
+	var valParts []string
+	for i := 1; i <= 1000; i++ {
+		valParts = append(valParts, fmt.Sprintf("(%d)", i))
+	}
+	if _, err := db.Exec(`INSERT INTO cr2_win_mem (id) VALUES ` + strings.Join(valParts, ",")); err != nil {
+		t.Fatalf("insert 1000 rows: %v", err)
+	}
+	memDB := tdbsql.OpenDB(mgr, tdbsql.WithMaxMemoryBytes(1<<20))
+	defer func() { _ = memDB.Close() }()
+	// Single-term window over 1000 rows fits within 1 MiB.
+	var okCnt int64
+	if err := memDB.QueryRow(`SELECT COUNT(*) FROM (SELECT ROW_NUMBER() OVER (ORDER BY id) AS rn FROM cr2_win_mem) q`).Scan(&okCnt); err != nil {
+		t.Fatalf("single-term window within 1 MiB failed: %v", err)
+	}
+	if okCnt != 1000 {
+		t.Fatalf("single-term window count got %d, want 1000", okCnt)
+	}
+	// 128 window expressions over 1000 rows exceeds 1 MiB during upfront row-clone reservation.
+	winExprs := make([]string, 128)
+	for i := range winExprs {
+		winExprs[i] = fmt.Sprintf("ROW_NUMBER() OVER () AS w%d", i)
+	}
+	if _, err := memDB.Query(`SELECT ` + strings.Join(winExprs, ", ") + ` FROM cr2_win_mem`); !errors.Is(err, query.ErrMemoryLimitExceeded) {
+		t.Fatalf("128 windows over 1000 rows err=%v, want ErrMemoryLimitExceeded", err)
+	}
+	// 128 ORDER BY terms in a single window over 1000 rows exceeds 1 MiB during key-matrix reservation.
+	ordTerms := make([]string, 128)
+	for i := range ordTerms {
+		ordTerms[i] = "id"
+	}
+	if _, err := memDB.Query(`SELECT ROW_NUMBER() OVER (ORDER BY ` + strings.Join(ordTerms, ", ") + `) FROM cr2_win_mem`); !errors.Is(err, query.ErrMemoryLimitExceeded) {
+		t.Fatalf("128 window ORDER BY terms over 1000 rows err=%v, want ErrMemoryLimitExceeded", err)
 	}
 }

@@ -2172,12 +2172,17 @@ func TestSQLReviewFixesRound11(t *testing.T) {
 				t.Fatalf("create %s: %v", name, err)
 			}
 		}
-		db := tdbsql.OpenDB(mgr)
-		defer func() { _ = db.Close() }()
-
-		_, err := db.Query(`SELECT a.name, tag FROM docs d JOIN authors a ON d.uid = a._id CROSS JOIN UNNEST(a.tags) AS tag`)
-		if !errors.Is(err, tdbsql.ErrUnsupportedSQL) {
-			t.Fatalf("expected ErrUnsupportedSQL for joined-table UNNEST, got %v", err)
+		docsCol, err := mgr.OpenCollection("docs")
+		if err != nil {
+			t.Fatalf("open docs: %v", err)
+		}
+		stmt, err := tdbsql.Parse(`SELECT a.name, tag FROM docs d JOIN authors a ON d.uid = a._id CROSS JOIN UNNEST(a.tags) AS tag`)
+		if err != nil {
+			t.Fatalf("parse: %v", err)
+		}
+		// Native compiler still rejects joined-table UNNEST; extended executor handles it.
+		if _, err := tdbsql.CompileSelect(docsCol, mgr, stmt.(*tdbsql.SelectStmt), nil, query.QueryOptions{}); !errors.Is(err, tdbsql.ErrUnsupportedSQL) {
+			t.Fatalf("expected ErrUnsupportedSQL from native compiler for joined-table UNNEST, got %v", err)
 		}
 	})
 }

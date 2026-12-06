@@ -421,7 +421,8 @@ func (c *sqlConn) ExecContext(ctx context.Context, queryStr string, args []drive
 			nParams  int
 		}
 		parsed := make([]parsedBatchPart, len(parts))
-		totalParams := 0
+		remainingParams := len(args)
+		tooManyParams := false
 		hasParseErr := false
 		for i, part := range parts {
 			if kind, ok := matchSQLTxnControl(part); ok {
@@ -436,45 +437,67 @@ func (c *sqlConn) ExecContext(ctx context.Context, queryStr string, args []drive
 			}
 			nParams := stmtNumParams(stmt)
 			if nParams > 0 {
-				totalParams += nParams
+				if nParams > remainingParams {
+					tooManyParams = true
+				} else {
+					remainingParams -= nParams
+				}
 			}
 			parsed[i] = parsedBatchPart{stmt: stmt, nParams: nParams}
 		}
-		if !hasParseErr && totalParams != len(args) {
-			return nil, fmt.Errorf("%w: expected %d statement arguments, got %d", ErrSyntax, totalParams, len(args))
+		if !hasParseErr && (tooManyParams || remainingParams != 0) {
+			if tooManyParams {
+				return nil, fmt.Errorf("%w: statement batch requires more than %d arguments", ErrSyntax, len(args))
+			}
+			expected := len(args) - remainingParams
+			return nil, fmt.Errorf("%w: expected %d statement arguments, got %d", ErrSyntax, expected, len(args))
+		}
+		// Any transaction opened during this batch must be rolled back if a
+		// subsequent statement in the batch fails, so a failed batch never
+		// leaves an orphaned open transaction on the connection.
+		rollbackBatchTx := func() {
+			if c.activeTx != nil || c.inReadOnlyTx {
+				_ = c.abortActiveTx()
+			}
 		}
 		var lastRes driver.Result = driver.RowsAffected(0)
 		argOff := 0
 		for _, p := range parsed {
 			if err := ctx.Err(); err != nil {
+				rollbackBatchTx()
 				return nil, err
 			}
 			if p.isTxn {
 				res, err := c.execSQLTxnControl(ctx, p.txnKind, nil)
 				if err != nil {
+					rollbackBatchTx()
 					return nil, err
 				}
 				lastRes = res
 				continue
 			}
 			if p.parseErr != nil {
+				rollbackBatchTx()
 				return nil, p.parseErr
 			}
 			var stmtArgs []driver.NamedValue
 			if p.nParams > 0 {
-				if argOff+p.nParams > len(args) {
-					return nil, fmt.Errorf("%w: expected at least %d statement arguments, got %d", ErrSyntax, argOff+p.nParams, len(args))
+				if p.nParams > len(args)-argOff {
+					rollbackBatchTx()
+					return nil, fmt.Errorf("%w: statement requires %d arguments, only %d remaining", ErrSyntax, p.nParams, len(args)-argOff)
 				}
 				stmtArgs = args[argOff : argOff+p.nParams]
 				argOff += p.nParams
 			}
 			res, err := c.execDMLAST(ctx, p.stmt, stmtArgs)
 			if err != nil {
+				rollbackBatchTx()
 				return nil, err
 			}
 			lastRes = res
 		}
 		if argOff != len(args) {
+			rollbackBatchTx()
 			return nil, fmt.Errorf("%w: expected %d statement arguments, got %d", ErrSyntax, argOff, len(args))
 		}
 		return lastRes, nil
