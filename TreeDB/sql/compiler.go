@@ -1103,7 +1103,7 @@ func (c *selectCompiler) lowerFunc(fn *FuncExpr, inPostGroup bool, groupKeyNames
 		if len(fn.Args) != 0 {
 			return nil, fmt.Errorf("%w: VERSION() takes no arguments", ErrSyntax)
 		}
-		return query.Lit(query.StringValue("TreeDB/sql")), nil
+		return query.Lit(query.StringValue("PostgreSQL 17.0 (TreeDB)")), nil
 
 	case "VECTOR_DISTANCE":
 		return c.registerVectorSearch(fn)

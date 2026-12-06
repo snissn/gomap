@@ -4316,7 +4316,7 @@ func lowerExprForMem(e Expr, tbl *memTable, params []ParamValue) (*query.Expr, e
 			if len(n.Args) != 0 {
 				return nil, fmt.Errorf("%w: VERSION() takes no arguments", ErrSyntax)
 			}
-			return query.Lit(query.StringValue("TreeDB/sql")), nil
+			return query.Lit(query.StringValue("PostgreSQL 17.0 (TreeDB)")), nil
 		}
 		if n.Name == "JSON_EXTRACT" {
 			if len(n.Args) != 2 {

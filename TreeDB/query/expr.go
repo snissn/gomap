@@ -2,6 +2,7 @@ package query
 
 import (
 	"bytes"
+	"crypto/md5"
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
@@ -200,6 +201,50 @@ const (
 	fnMongoMod
 	fnMongoAll
 	fnMongoElemMatch
+	fnCeil
+	fnFloor
+	fnTrunc
+	fnMod
+	fnPower
+	fnSqrt
+	fnSign
+	fnLn
+	fnLog
+	fnExp
+	fnPi
+	fnDegrees
+	fnRadians
+	fnSin
+	fnCos
+	fnTan
+	fnDiv
+	fnConcatWS
+	fnLeft
+	fnRight
+	fnLPad
+	fnRPad
+	fnRepeat
+	fnReverse
+	fnReplace
+	fnStrpos
+	fnSplitPart
+	fnInitcap
+	fnBTrim
+	fnLTrim
+	fnRTrim
+	fnAscii
+	fnChr
+	fnMD5
+	fnOctetLength
+	fnBitLength
+	fnGreatest
+	fnLeast
+	fnVersion
+	fnCurrentDatabase
+	fnCurrentSchema
+	fnCurrentUser
+	fnSessionUser
+	fnPgTypeof
 )
 
 type dateTruncUnit uint8
@@ -281,7 +326,7 @@ func lookupFuncID(name string) (funcID, bool) {
 		return fnUpper, true
 	case "CONCAT":
 		return fnConcat, true
-	case "LENGTH", "CHAR_LENGTH", "STRLEN":
+	case "LENGTH", "CHAR_LENGTH", "CHARACTER_LENGTH", "STRLEN":
 		return fnLength, true
 	case "COALESCE":
 		return fnCoalesce, true
@@ -335,6 +380,94 @@ func lookupFuncID(name string) (funcID, bool) {
 		return fnMongoAll, true
 	case "MONGO_ELEM_MATCH":
 		return fnMongoElemMatch, true
+	case "CEIL", "CEILING":
+		return fnCeil, true
+	case "FLOOR":
+		return fnFloor, true
+	case "TRUNC":
+		return fnTrunc, true
+	case "MOD":
+		return fnMod, true
+	case "POWER", "POW":
+		return fnPower, true
+	case "SQRT":
+		return fnSqrt, true
+	case "SIGN":
+		return fnSign, true
+	case "LN":
+		return fnLn, true
+	case "LOG":
+		return fnLog, true
+	case "EXP":
+		return fnExp, true
+	case "PI":
+		return fnPi, true
+	case "DEGREES":
+		return fnDegrees, true
+	case "RADIANS":
+		return fnRadians, true
+	case "SIN":
+		return fnSin, true
+	case "COS":
+		return fnCos, true
+	case "TAN":
+		return fnTan, true
+	case "DIV":
+		return fnDiv, true
+	case "CONCAT_WS":
+		return fnConcatWS, true
+	case "LEFT":
+		return fnLeft, true
+	case "RIGHT":
+		return fnRight, true
+	case "LPAD":
+		return fnLPad, true
+	case "RPAD":
+		return fnRPad, true
+	case "REPEAT":
+		return fnRepeat, true
+	case "REVERSE":
+		return fnReverse, true
+	case "REPLACE":
+		return fnReplace, true
+	case "STRPOS":
+		return fnStrpos, true
+	case "SPLIT_PART":
+		return fnSplitPart, true
+	case "INITCAP":
+		return fnInitcap, true
+	case "BTRIM":
+		return fnBTrim, true
+	case "LTRIM":
+		return fnLTrim, true
+	case "RTRIM":
+		return fnRTrim, true
+	case "ASCII":
+		return fnAscii, true
+	case "CHR":
+		return fnChr, true
+	case "MD5":
+		return fnMD5, true
+	case "OCTET_LENGTH":
+		return fnOctetLength, true
+	case "BIT_LENGTH":
+		return fnBitLength, true
+	case "GREATEST":
+		return fnGreatest, true
+	case "LEAST":
+		return fnLeast, true
+	case "VERSION":
+		return fnVersion, true
+	case "CURRENT_DATABASE":
+		return fnCurrentDatabase, true
+	case "CURRENT_SCHEMA":
+		return fnCurrentSchema, true
+	case "CURRENT_USER":
+		return fnCurrentUser, true
+	case "SESSION_USER":
+		return fnSessionUser, true
+	case "PG_TYPEOF":
+		return fnPgTypeof, true
 	default:
 		return 0, false
 	}
@@ -1660,14 +1793,14 @@ func (ce *CompiledExpr) evalFunc(tuple []Value, meta RowMeta, arena *ByteArena, 
 				return Value{}, err
 			}
 			if v.IsNullOrMissing() {
-				if semantics == NullSemanticsSQL {
-					return NullValue(), nil
-				}
 				continue
 			}
 			b, err := FormatValueString(v, arena)
 			if err != nil {
 				return Value{}, err
+			}
+			if len(b) > maxScalarStringBytes-total {
+				return Value{}, fmt.Errorf("concat result exceeds maximum length of %d bytes", maxScalarStringBytes)
 			}
 			total += len(b)
 			if useStack {
@@ -1743,9 +1876,15 @@ func (ce *CompiledExpr) evalFunc(tuple []Value, meta RowMeta, arena *ByteArena, 
 		if err != nil {
 			return Value{}, err
 		}
+		if a.IsNullOrMissing() {
+			return NullValue(), nil
+		}
 		b, err := ce.args[1].Eval(tuple, meta, arena, semantics)
 		if err != nil {
 			return Value{}, err
+		}
+		if b.IsNullOrMissing() {
+			return a, nil
 		}
 		if cmp, ok := CompareValues(a, b, semantics); ok && cmp == 0 {
 			return NullValue(), nil
@@ -1785,6 +1924,9 @@ func (ce *CompiledExpr) evalFunc(tuple []Value, meta RowMeta, arena *ByteArena, 
 		if err != nil {
 			return Value{}, err
 		}
+		if v.IsNullOrMissing() {
+			return NullValue(), nil
+		}
 		f, ok := v.AsFloat64()
 		if !ok {
 			return NullValue(), nil
@@ -1795,17 +1937,16 @@ func (ce *CompiledExpr) evalFunc(tuple []Value, meta RowMeta, arena *ByteArena, 
 			if err != nil {
 				return Value{}, err
 			}
-			if dv.Kind == KindInt64 {
-				digits = dv.I64
-			} else if dv.Kind == KindUint64 && dv.U64 <= math.MaxInt64 {
-				digits = int64(dv.U64)
+			if dv.IsNullOrMissing() {
+				return NullValue(), nil
 			}
+			d, ok := scalarValueAsInt64(dv)
+			if !ok {
+				return NullValue(), nil
+			}
+			digits = d
 		}
-		if digits == 0 {
-			return Float64Value(math.Round(f)), nil
-		}
-		pow := math.Pow(10, float64(digits))
-		return Float64Value(math.Round(f*pow) / pow), nil
+		return Float64Value(scalarRoundOrTrunc(f, digits, math.Round)), nil
 
 	case fnCast:
 		if len(ce.args) != 2 {
@@ -2127,6 +2268,1119 @@ func (ce *CompiledExpr) evalFunc(tuple []Value, meta RowMeta, arena *ByteArena, 
 
 	case fnMongoElemMatch:
 		return ce.evalMongoElemMatch(tuple, meta, arena, semantics)
+
+	case fnCeil, fnFloor, fnTrunc, fnMod, fnPower, fnSqrt, fnSign, fnLn, fnLog,
+		fnExp, fnPi, fnDegrees, fnRadians, fnSin, fnCos, fnTan, fnDiv:
+		return ce.evalPGMathFunc(tuple, meta, arena, semantics)
+
+	case fnConcatWS, fnLeft, fnRight, fnLPad, fnRPad, fnRepeat, fnReverse,
+		fnReplace, fnStrpos, fnSplitPart, fnInitcap, fnBTrim, fnLTrim, fnRTrim,
+		fnAscii, fnChr, fnMD5, fnOctetLength, fnBitLength:
+		return ce.evalPGStringFunc(tuple, meta, arena, semantics)
+
+	case fnGreatest, fnLeast:
+		return ce.evalPGGreatestLeast(tuple, meta, arena, semantics)
+
+	case fnVersion, fnCurrentDatabase, fnCurrentSchema, fnCurrentUser, fnSessionUser, fnPgTypeof:
+		return ce.evalPGSessionFunc(tuple, meta, arena, semantics)
+	}
+	return NullValue(), nil
+}
+
+const maxScalarStringBytes = 10 << 20 // 10 MiB
+
+func scalarValueAsInt64(v Value) (int64, bool) {
+	switch v.Kind {
+	case KindInt64:
+		return v.I64, true
+	case KindUint64:
+		if v.U64 <= math.MaxInt64 {
+			return int64(v.U64), true
+		}
+		return 0, false
+	case KindFloat64:
+		if math.IsNaN(v.F64) || math.IsInf(v.F64, 0) || v.F64 < math.MinInt64 || v.F64 >= 9223372036854775808.0 {
+			return 0, false
+		}
+		return int64(v.F64), true
+	default:
+		return 0, false
+	}
+}
+
+func scalarValueAsString(v Value, arena *ByteArena) (string, bool, error) {
+	if v.IsNullOrMissing() {
+		return "", false, nil
+	}
+	if v.Kind == KindString || v.Kind == KindBytes {
+		return string(v.Bytes), true, nil
+	}
+	b, err := FormatValueString(v, arena)
+	if err != nil {
+		return "", false, err
+	}
+	return string(b), true, nil
+}
+
+func scalarStringResult(s string, arena *ByteArena) (Value, error) {
+	if len(s) == 0 {
+		return StringBytesValue(nil), nil
+	}
+	if len(s) > maxScalarStringBytes {
+		return Value{}, fmt.Errorf("string result length %d exceeds maximum %d bytes", len(s), maxScalarStringBytes)
+	}
+	if arena != nil {
+		cp, err := arena.CopyString(s)
+		if err != nil {
+			return Value{}, err
+		}
+		return StringBytesValue(cp), nil
+	}
+	return StringValue(s), nil
+}
+
+func scalarRoundOrTrunc(f float64, digits int64, fn func(float64) float64) float64 {
+	if math.IsNaN(f) || math.IsInf(f, 0) || digits == 0 {
+		return fn(f)
+	}
+	if digits > 308 {
+		return f
+	}
+	if digits < -308 {
+		return 0
+	}
+	if digits > 0 {
+		pow := math.Pow(10, float64(digits))
+		scaled := f * pow
+		if math.IsInf(scaled, 0) {
+			return f
+		}
+		return fn(scaled) / pow
+	}
+	pow := math.Pow(10, float64(-digits))
+	return fn(f/pow) * pow
+}
+
+func (ce *CompiledExpr) evalPGMathFunc(tuple []Value, meta RowMeta, arena *ByteArena, semantics NullSemantics) (Value, error) {
+	switch ce.fn {
+	case fnPi:
+		if len(ce.args) != 0 {
+			return Value{}, fmt.Errorf("pi() takes no arguments")
+		}
+		return Float64Value(math.Pi), nil
+
+	case fnCeil, fnFloor:
+		if len(ce.args) != 1 {
+			return Value{}, fmt.Errorf("ceil/floor requires 1 argument")
+		}
+		v, err := ce.args[0].Eval(tuple, meta, arena, semantics)
+		if err != nil {
+			return Value{}, err
+		}
+		if v.IsNullOrMissing() {
+			return NullValue(), nil
+		}
+		if v.Kind == KindInt64 || v.Kind == KindUint64 {
+			return v, nil
+		}
+		f, ok := v.AsFloat64()
+		if !ok {
+			return NullValue(), nil
+		}
+		if ce.fn == fnCeil {
+			return Float64Value(math.Ceil(f)), nil
+		}
+		return Float64Value(math.Floor(f)), nil
+
+	case fnTrunc:
+		if len(ce.args) < 1 || len(ce.args) > 2 {
+			return Value{}, fmt.Errorf("trunc requires 1 or 2 arguments")
+		}
+		v, err := ce.args[0].Eval(tuple, meta, arena, semantics)
+		if err != nil {
+			return Value{}, err
+		}
+		if v.IsNullOrMissing() {
+			return NullValue(), nil
+		}
+		f, ok := v.AsFloat64()
+		if !ok {
+			return NullValue(), nil
+		}
+		digits := int64(0)
+		if len(ce.args) == 2 {
+			dv, err := ce.args[1].Eval(tuple, meta, arena, semantics)
+			if err != nil {
+				return Value{}, err
+			}
+			if dv.IsNullOrMissing() {
+				return NullValue(), nil
+			}
+			d, ok := scalarValueAsInt64(dv)
+			if !ok {
+				return NullValue(), nil
+			}
+			digits = d
+		}
+		return Float64Value(scalarRoundOrTrunc(f, digits, math.Trunc)), nil
+
+	case fnMod:
+		if len(ce.args) != 2 {
+			return Value{}, fmt.Errorf("mod requires 2 arguments")
+		}
+		a, err := ce.args[0].Eval(tuple, meta, arena, semantics)
+		if err != nil {
+			return Value{}, err
+		}
+		if a.IsNullOrMissing() {
+			return NullValue(), nil
+		}
+		b, err := ce.args[1].Eval(tuple, meta, arena, semantics)
+		if err != nil {
+			return Value{}, err
+		}
+		if b.IsNullOrMissing() {
+			return NullValue(), nil
+		}
+		if a.Kind == KindInt64 && b.Kind == KindInt64 {
+			if b.I64 == 0 {
+				return Value{}, errors.New("division by zero")
+			}
+			if a.I64 == math.MinInt64 && b.I64 == -1 {
+				return Int64Value(0), nil
+			}
+			return Int64Value(a.I64 % b.I64), nil
+		}
+		fa, okA := a.AsFloat64()
+		fb, okB := b.AsFloat64()
+		if !okA || !okB {
+			return NullValue(), nil
+		}
+		if fb == 0 {
+			return Value{}, errors.New("division by zero")
+		}
+		return Float64Value(math.Mod(fa, fb)), nil
+
+	case fnDiv:
+		if len(ce.args) != 2 {
+			return Value{}, fmt.Errorf("div requires 2 arguments")
+		}
+		a, err := ce.args[0].Eval(tuple, meta, arena, semantics)
+		if err != nil {
+			return Value{}, err
+		}
+		if a.IsNullOrMissing() {
+			return NullValue(), nil
+		}
+		b, err := ce.args[1].Eval(tuple, meta, arena, semantics)
+		if err != nil {
+			return Value{}, err
+		}
+		if b.IsNullOrMissing() {
+			return NullValue(), nil
+		}
+		if a.Kind == KindInt64 && b.Kind == KindInt64 {
+			if b.I64 == 0 {
+				return Value{}, errors.New("division by zero")
+			}
+			if a.I64 == math.MinInt64 && b.I64 == -1 {
+				return Value{}, errors.New("bigint out of range")
+			}
+			return Int64Value(a.I64 / b.I64), nil
+		}
+		fa, okA := a.AsFloat64()
+		fb, okB := b.AsFloat64()
+		if !okA || !okB {
+			return NullValue(), nil
+		}
+		if fb == 0 {
+			return Value{}, errors.New("division by zero")
+		}
+		q := math.Trunc(fa / fb)
+		if !math.IsNaN(q) && !math.IsInf(q, 0) && q >= math.MinInt64 && q < 9223372036854775808.0 {
+			return Int64Value(int64(q)), nil
+		}
+		return Float64Value(q), nil
+
+	case fnPower:
+		if len(ce.args) != 2 {
+			return Value{}, fmt.Errorf("power requires 2 arguments")
+		}
+		a, err := ce.args[0].Eval(tuple, meta, arena, semantics)
+		if err != nil {
+			return Value{}, err
+		}
+		if a.IsNullOrMissing() {
+			return NullValue(), nil
+		}
+		b, err := ce.args[1].Eval(tuple, meta, arena, semantics)
+		if err != nil {
+			return Value{}, err
+		}
+		if b.IsNullOrMissing() {
+			return NullValue(), nil
+		}
+		fa, okA := a.AsFloat64()
+		fb, okB := b.AsFloat64()
+		if !okA || !okB {
+			return NullValue(), nil
+		}
+		if fa == 0 && fb < 0 {
+			return Value{}, errors.New("zero raised to a negative power is undefined")
+		}
+		if fa < 0 && !math.IsNaN(fb) && !math.IsInf(fb, 0) && math.Trunc(fb) != fb {
+			return Value{}, errors.New("a negative number raised to a non-integer power yields a complex result")
+		}
+		return Float64Value(math.Pow(fa, fb)), nil
+
+	case fnSqrt:
+		if len(ce.args) != 1 {
+			return Value{}, fmt.Errorf("sqrt requires 1 argument")
+		}
+		v, err := ce.args[0].Eval(tuple, meta, arena, semantics)
+		if err != nil {
+			return Value{}, err
+		}
+		if v.IsNullOrMissing() {
+			return NullValue(), nil
+		}
+		f, ok := v.AsFloat64()
+		if !ok {
+			return NullValue(), nil
+		}
+		if f < 0 {
+			return Value{}, errors.New("cannot take square root of a negative number")
+		}
+		return Float64Value(math.Sqrt(f)), nil
+
+	case fnSign:
+		if len(ce.args) != 1 {
+			return Value{}, fmt.Errorf("sign requires 1 argument")
+		}
+		v, err := ce.args[0].Eval(tuple, meta, arena, semantics)
+		if err != nil {
+			return Value{}, err
+		}
+		if v.IsNullOrMissing() {
+			return NullValue(), nil
+		}
+		switch v.Kind {
+		case KindInt64:
+			if v.I64 < 0 {
+				return Int64Value(-1), nil
+			}
+			if v.I64 > 0 {
+				return Int64Value(1), nil
+			}
+			return Int64Value(0), nil
+		case KindUint64:
+			if v.U64 > 0 {
+				return Int64Value(1), nil
+			}
+			return Int64Value(0), nil
+		case KindFloat64:
+			if math.IsNaN(v.F64) {
+				return Float64Value(v.F64), nil
+			}
+			if v.F64 < 0 {
+				return Float64Value(-1), nil
+			}
+			if v.F64 > 0 {
+				return Float64Value(1), nil
+			}
+			return Float64Value(0), nil
+		default:
+			return NullValue(), nil
+		}
+
+	case fnLn:
+		if len(ce.args) != 1 {
+			return Value{}, fmt.Errorf("ln requires 1 argument")
+		}
+		v, err := ce.args[0].Eval(tuple, meta, arena, semantics)
+		if err != nil {
+			return Value{}, err
+		}
+		if v.IsNullOrMissing() {
+			return NullValue(), nil
+		}
+		f, ok := v.AsFloat64()
+		if !ok {
+			return NullValue(), nil
+		}
+		if f == 0 {
+			return Value{}, errors.New("cannot take logarithm of zero")
+		}
+		if f < 0 {
+			return Value{}, errors.New("cannot take logarithm of a negative number")
+		}
+		return Float64Value(math.Log(f)), nil
+
+	case fnLog:
+		if len(ce.args) < 1 || len(ce.args) > 2 {
+			return Value{}, fmt.Errorf("log requires 1 or 2 arguments")
+		}
+		if len(ce.args) == 1 {
+			v, err := ce.args[0].Eval(tuple, meta, arena, semantics)
+			if err != nil {
+				return Value{}, err
+			}
+			if v.IsNullOrMissing() {
+				return NullValue(), nil
+			}
+			f, ok := v.AsFloat64()
+			if !ok {
+				return NullValue(), nil
+			}
+			if f == 0 {
+				return Value{}, errors.New("cannot take logarithm of zero")
+			}
+			if f < 0 {
+				return Value{}, errors.New("cannot take logarithm of a negative number")
+			}
+			return Float64Value(math.Log10(f)), nil
+		}
+		bv, err := ce.args[0].Eval(tuple, meta, arena, semantics)
+		if err != nil {
+			return Value{}, err
+		}
+		if bv.IsNullOrMissing() {
+			return NullValue(), nil
+		}
+		xv, err := ce.args[1].Eval(tuple, meta, arena, semantics)
+		if err != nil {
+			return Value{}, err
+		}
+		if xv.IsNullOrMissing() {
+			return NullValue(), nil
+		}
+		fb, okB := bv.AsFloat64()
+		fx, okX := xv.AsFloat64()
+		if !okB || !okX {
+			return NullValue(), nil
+		}
+		if fb == 0 || fx == 0 {
+			return Value{}, errors.New("cannot take logarithm of zero")
+		}
+		if fb < 0 || fx < 0 {
+			return Value{}, errors.New("cannot take logarithm of a negative number")
+		}
+		if fb == 1 {
+			return Value{}, errors.New("division by zero")
+		}
+		return Float64Value(math.Log(fx) / math.Log(fb)), nil
+
+	case fnExp, fnDegrees, fnRadians, fnSin, fnCos, fnTan:
+		if len(ce.args) != 1 {
+			return Value{}, fmt.Errorf("math function requires 1 argument")
+		}
+		v, err := ce.args[0].Eval(tuple, meta, arena, semantics)
+		if err != nil {
+			return Value{}, err
+		}
+		if v.IsNullOrMissing() {
+			return NullValue(), nil
+		}
+		f, ok := v.AsFloat64()
+		if !ok {
+			return NullValue(), nil
+		}
+		switch ce.fn {
+		case fnExp:
+			return Float64Value(math.Exp(f)), nil
+		case fnDegrees:
+			return Float64Value(f * 180.0 / math.Pi), nil
+		case fnRadians:
+			return Float64Value(f * math.Pi / 180.0), nil
+		case fnSin:
+			return Float64Value(math.Sin(f)), nil
+		case fnCos:
+			return Float64Value(math.Cos(f)), nil
+		case fnTan:
+			return Float64Value(math.Tan(f)), nil
+		}
+	}
+	return NullValue(), nil
+}
+
+func (ce *CompiledExpr) evalPGStringFunc(tuple []Value, meta RowMeta, arena *ByteArena, semantics NullSemantics) (Value, error) {
+	switch ce.fn {
+	case fnConcatWS:
+		if len(ce.args) < 1 {
+			return Value{}, fmt.Errorf("concat_ws requires at least 1 argument")
+		}
+		sepVal, err := ce.args[0].Eval(tuple, meta, arena, semantics)
+		if err != nil {
+			return Value{}, err
+		}
+		if sepVal.IsNullOrMissing() {
+			return NullValue(), nil
+		}
+		sep, err := FormatValueString(sepVal, arena)
+		if err != nil {
+			return Value{}, err
+		}
+		var parts [][]byte
+		total := 0
+		for _, a := range ce.args[1:] {
+			v, err := a.Eval(tuple, meta, arena, semantics)
+			if err != nil {
+				return Value{}, err
+			}
+			if v.IsNullOrMissing() {
+				continue
+			}
+			b, err := FormatValueString(v, arena)
+			if err != nil {
+				return Value{}, err
+			}
+			add := len(b)
+			if len(parts) > 0 {
+				add += len(sep)
+			}
+			if add > maxScalarStringBytes-total {
+				return Value{}, fmt.Errorf("concat_ws result exceeds maximum length of %d bytes", maxScalarStringBytes)
+			}
+			total += add
+			parts = append(parts, b)
+		}
+		if total == 0 {
+			return StringBytesValue(nil), nil
+		}
+		var dst []byte
+		if arena != nil {
+			dst, err = arena.Alloc(total)
+			if err != nil {
+				return Value{}, err
+			}
+		} else {
+			dst = make([]byte, total)
+		}
+		off := 0
+		for i, p := range parts {
+			if i > 0 && len(sep) > 0 {
+				off += copy(dst[off:], sep)
+			}
+			off += copy(dst[off:], p)
+		}
+		return StringBytesValue(dst), nil
+
+	case fnLeft, fnRight:
+		if len(ce.args) != 2 {
+			return Value{}, fmt.Errorf("left/right requires 2 arguments")
+		}
+		sv, err := ce.args[0].Eval(tuple, meta, arena, semantics)
+		if err != nil {
+			return Value{}, err
+		}
+		s, ok, err := scalarValueAsString(sv, arena)
+		if err != nil {
+			return Value{}, err
+		}
+		if !ok {
+			return NullValue(), nil
+		}
+		nv, err := ce.args[1].Eval(tuple, meta, arena, semantics)
+		if err != nil {
+			return Value{}, err
+		}
+		if nv.IsNullOrMissing() {
+			return NullValue(), nil
+		}
+		n, ok := scalarValueAsInt64(nv)
+		if !ok {
+			return NullValue(), nil
+		}
+		runes := []rune(s)
+		rlen := int64(len(runes))
+		var out []rune
+		if ce.fn == fnLeft {
+			if n >= 0 {
+				if n >= rlen {
+					out = runes
+				} else {
+					out = runes[:n]
+				}
+			} else {
+				if n <= -rlen {
+					out = nil
+				} else {
+					out = runes[:rlen+n]
+				}
+			}
+		} else {
+			if n >= 0 {
+				if n >= rlen {
+					out = runes
+				} else {
+					out = runes[rlen-n:]
+				}
+			} else {
+				if n == math.MinInt64 || -n >= rlen {
+					out = nil
+				} else {
+					out = runes[-n:]
+				}
+			}
+		}
+		return scalarStringResult(string(out), arena)
+
+	case fnLPad, fnRPad:
+		if len(ce.args) < 2 || len(ce.args) > 3 {
+			return Value{}, fmt.Errorf("lpad/rpad requires 2 or 3 arguments")
+		}
+		sv, err := ce.args[0].Eval(tuple, meta, arena, semantics)
+		if err != nil {
+			return Value{}, err
+		}
+		s, ok, err := scalarValueAsString(sv, arena)
+		if err != nil {
+			return Value{}, err
+		}
+		if !ok {
+			return NullValue(), nil
+		}
+		lv, err := ce.args[1].Eval(tuple, meta, arena, semantics)
+		if err != nil {
+			return Value{}, err
+		}
+		if lv.IsNullOrMissing() {
+			return NullValue(), nil
+		}
+		targetLen, ok := scalarValueAsInt64(lv)
+		if !ok {
+			return NullValue(), nil
+		}
+		fill := " "
+		if len(ce.args) == 3 {
+			fv, err := ce.args[2].Eval(tuple, meta, arena, semantics)
+			if err != nil {
+				return Value{}, err
+			}
+			fstr, ok, err := scalarValueAsString(fv, arena)
+			if err != nil {
+				return Value{}, err
+			}
+			if !ok {
+				return NullValue(), nil
+			}
+			fill = fstr
+		}
+		if targetLen <= 0 {
+			return StringBytesValue(nil), nil
+		}
+		if targetLen > int64(maxScalarStringBytes) {
+			return Value{}, fmt.Errorf("requested pad length %d exceeds maximum %d bytes", targetLen, maxScalarStringBytes)
+		}
+		srcRunes := []rune(s)
+		if int64(len(srcRunes)) >= targetLen {
+			return scalarStringResult(string(srcRunes[:targetLen]), arena)
+		}
+		fillRunes := []rune(fill)
+		if len(fillRunes) == 0 {
+			return scalarStringResult(s, arena)
+		}
+		padCount := int(targetLen) - len(srcRunes)
+		// Compute exact output byte size before allocating to enforce 10 MiB cap.
+		fullRepeats := padCount / len(fillRunes)
+		remRunes := padCount % len(fillRunes)
+		remBytes := 0
+		for i := 0; i < remRunes; i++ {
+			remBytes += utf8.RuneLen(fillRunes[i])
+		}
+		if len(fill) > 0 && fullRepeats > (maxScalarStringBytes-len(s)-remBytes)/len(fill) {
+			return Value{}, fmt.Errorf("pad result exceeds maximum length of %d bytes", maxScalarStringBytes)
+		}
+		totalBytes := len(s) + fullRepeats*len(fill) + remBytes
+		if totalBytes > maxScalarStringBytes {
+			return Value{}, fmt.Errorf("pad result length %d exceeds maximum %d bytes", totalBytes, maxScalarStringBytes)
+		}
+		var b strings.Builder
+		b.Grow(totalBytes)
+		if ce.fn == fnRPad {
+			b.WriteString(s)
+		}
+		for i := 0; i < fullRepeats; i++ {
+			b.WriteString(fill)
+		}
+		for i := 0; i < remRunes; i++ {
+			b.WriteRune(fillRunes[i])
+		}
+		if ce.fn == fnLPad {
+			b.WriteString(s)
+		}
+		return scalarStringResult(b.String(), arena)
+
+	case fnRepeat:
+		if len(ce.args) != 2 {
+			return Value{}, fmt.Errorf("repeat requires 2 arguments")
+		}
+		sv, err := ce.args[0].Eval(tuple, meta, arena, semantics)
+		if err != nil {
+			return Value{}, err
+		}
+		s, ok, err := scalarValueAsString(sv, arena)
+		if err != nil {
+			return Value{}, err
+		}
+		if !ok {
+			return NullValue(), nil
+		}
+		nv, err := ce.args[1].Eval(tuple, meta, arena, semantics)
+		if err != nil {
+			return Value{}, err
+		}
+		if nv.IsNullOrMissing() {
+			return NullValue(), nil
+		}
+		count, ok := scalarValueAsInt64(nv)
+		if !ok {
+			return NullValue(), nil
+		}
+		if count <= 0 || len(s) == 0 {
+			return StringBytesValue(nil), nil
+		}
+		if count > int64(maxScalarStringBytes)/int64(len(s)) {
+			return Value{}, fmt.Errorf("repeat result exceeds maximum length of %d bytes", maxScalarStringBytes)
+		}
+		total := int(count) * len(s)
+		var dst []byte
+		if arena != nil {
+			dst, err = arena.Alloc(total)
+			if err != nil {
+				return Value{}, err
+			}
+		} else {
+			dst = make([]byte, total)
+		}
+		off := copy(dst, s)
+		for off < total {
+			off += copy(dst[off:], dst[:off])
+		}
+		return StringBytesValue(dst), nil
+
+	case fnReverse:
+		if len(ce.args) != 1 {
+			return Value{}, fmt.Errorf("reverse requires 1 argument")
+		}
+		sv, err := ce.args[0].Eval(tuple, meta, arena, semantics)
+		if err != nil {
+			return Value{}, err
+		}
+		s, ok, err := scalarValueAsString(sv, arena)
+		if err != nil {
+			return Value{}, err
+		}
+		if !ok {
+			return NullValue(), nil
+		}
+		runes := []rune(s)
+		for i, j := 0, len(runes)-1; i < j; i, j = i+1, j-1 {
+			runes[i], runes[j] = runes[j], runes[i]
+		}
+		return scalarStringResult(string(runes), arena)
+
+	case fnReplace:
+		if len(ce.args) != 3 {
+			return Value{}, fmt.Errorf("replace requires 3 arguments")
+		}
+		sv, err := ce.args[0].Eval(tuple, meta, arena, semantics)
+		if err != nil {
+			return Value{}, err
+		}
+		s, ok, err := scalarValueAsString(sv, arena)
+		if err != nil {
+			return Value{}, err
+		}
+		if !ok {
+			return NullValue(), nil
+		}
+		fv, err := ce.args[1].Eval(tuple, meta, arena, semantics)
+		if err != nil {
+			return Value{}, err
+		}
+		from, ok, err := scalarValueAsString(fv, arena)
+		if err != nil {
+			return Value{}, err
+		}
+		if !ok {
+			return NullValue(), nil
+		}
+		tv, err := ce.args[2].Eval(tuple, meta, arena, semantics)
+		if err != nil {
+			return Value{}, err
+		}
+		to, ok, err := scalarValueAsString(tv, arena)
+		if err != nil {
+			return Value{}, err
+		}
+		if !ok {
+			return NullValue(), nil
+		}
+		// PostgreSQL: empty search string leaves input unchanged.
+		if len(from) == 0 {
+			return scalarStringResult(s, arena)
+		}
+		if len(to) > len(from) {
+			count := strings.Count(s, from)
+			delta := len(to) - len(from)
+			if count > 0 && count > (maxScalarStringBytes-len(s))/delta {
+				return Value{}, fmt.Errorf("replace result exceeds maximum length of %d bytes", maxScalarStringBytes)
+			}
+		}
+		return scalarStringResult(strings.ReplaceAll(s, from, to), arena)
+
+	case fnStrpos:
+		if len(ce.args) != 2 {
+			return Value{}, fmt.Errorf("strpos requires 2 arguments")
+		}
+		sv, err := ce.args[0].Eval(tuple, meta, arena, semantics)
+		if err != nil {
+			return Value{}, err
+		}
+		s, ok, err := scalarValueAsString(sv, arena)
+		if err != nil {
+			return Value{}, err
+		}
+		if !ok {
+			return NullValue(), nil
+		}
+		subv, err := ce.args[1].Eval(tuple, meta, arena, semantics)
+		if err != nil {
+			return Value{}, err
+		}
+		sub, ok, err := scalarValueAsString(subv, arena)
+		if err != nil {
+			return Value{}, err
+		}
+		if !ok {
+			return NullValue(), nil
+		}
+		idx := strings.Index(s, sub)
+		if idx < 0 {
+			return Int64Value(0), nil
+		}
+		return Int64Value(int64(utf8.RuneCountInString(s[:idx]) + 1)), nil
+
+	case fnSplitPart:
+		if len(ce.args) != 3 {
+			return Value{}, fmt.Errorf("split_part requires 3 arguments")
+		}
+		sv, err := ce.args[0].Eval(tuple, meta, arena, semantics)
+		if err != nil {
+			return Value{}, err
+		}
+		s, ok, err := scalarValueAsString(sv, arena)
+		if err != nil {
+			return Value{}, err
+		}
+		if !ok {
+			return NullValue(), nil
+		}
+		dv, err := ce.args[1].Eval(tuple, meta, arena, semantics)
+		if err != nil {
+			return Value{}, err
+		}
+		delim, ok, err := scalarValueAsString(dv, arena)
+		if err != nil {
+			return Value{}, err
+		}
+		if !ok {
+			return NullValue(), nil
+		}
+		fv, err := ce.args[2].Eval(tuple, meta, arena, semantics)
+		if err != nil {
+			return Value{}, err
+		}
+		if fv.IsNullOrMissing() {
+			return NullValue(), nil
+		}
+		field, ok := scalarValueAsInt64(fv)
+		if !ok {
+			return NullValue(), nil
+		}
+		if field == 0 {
+			return Value{}, errors.New("field position must not be zero")
+		}
+		if len(s) == 0 {
+			return StringBytesValue(nil), nil
+		}
+		if len(delim) == 0 {
+			if field == 1 || field == -1 {
+				return scalarStringResult(s, arena)
+			}
+			return StringBytesValue(nil), nil
+		}
+		parts := strings.Split(s, delim)
+		var idx int64
+		if field > 0 {
+			idx = field - 1
+		} else {
+			idx = int64(len(parts)) + field
+		}
+		if idx < 0 || idx >= int64(len(parts)) {
+			return StringBytesValue(nil), nil
+		}
+		return scalarStringResult(parts[idx], arena)
+
+	case fnInitcap:
+		if len(ce.args) != 1 {
+			return Value{}, fmt.Errorf("initcap requires 1 argument")
+		}
+		sv, err := ce.args[0].Eval(tuple, meta, arena, semantics)
+		if err != nil {
+			return Value{}, err
+		}
+		s, ok, err := scalarValueAsString(sv, arena)
+		if err != nil {
+			return Value{}, err
+		}
+		if !ok {
+			return NullValue(), nil
+		}
+		var b strings.Builder
+		b.Grow(len(s))
+		inWord := false
+		for _, r := range s {
+			if unicode.IsLetter(r) || unicode.IsDigit(r) {
+				if !inWord {
+					b.WriteRune(unicode.ToUpper(r))
+					inWord = true
+				} else {
+					b.WriteRune(unicode.ToLower(r))
+				}
+			} else {
+				b.WriteRune(r)
+				inWord = false
+			}
+		}
+		return scalarStringResult(b.String(), arena)
+
+	case fnBTrim, fnLTrim, fnRTrim:
+		if len(ce.args) < 1 || len(ce.args) > 2 {
+			return Value{}, fmt.Errorf("trim requires 1 or 2 arguments")
+		}
+		sv, err := ce.args[0].Eval(tuple, meta, arena, semantics)
+		if err != nil {
+			return Value{}, err
+		}
+		s, ok, err := scalarValueAsString(sv, arena)
+		if err != nil {
+			return Value{}, err
+		}
+		if !ok {
+			return NullValue(), nil
+		}
+		cutset := " "
+		if len(ce.args) == 2 {
+			cv, err := ce.args[1].Eval(tuple, meta, arena, semantics)
+			if err != nil {
+				return Value{}, err
+			}
+			cs, ok, err := scalarValueAsString(cv, arena)
+			if err != nil {
+				return Value{}, err
+			}
+			if !ok {
+				return NullValue(), nil
+			}
+			cutset = cs
+		}
+		var out string
+		switch ce.fn {
+		case fnBTrim:
+			out = strings.Trim(s, cutset)
+		case fnLTrim:
+			out = strings.TrimLeft(s, cutset)
+		case fnRTrim:
+			out = strings.TrimRight(s, cutset)
+		}
+		return scalarStringResult(out, arena)
+
+	case fnAscii:
+		if len(ce.args) != 1 {
+			return Value{}, fmt.Errorf("ascii requires 1 argument")
+		}
+		sv, err := ce.args[0].Eval(tuple, meta, arena, semantics)
+		if err != nil {
+			return Value{}, err
+		}
+		s, ok, err := scalarValueAsString(sv, arena)
+		if err != nil {
+			return Value{}, err
+		}
+		if !ok {
+			return NullValue(), nil
+		}
+		if len(s) == 0 {
+			return Int64Value(0), nil
+		}
+		r, _ := utf8.DecodeRuneInString(s)
+		return Int64Value(int64(r)), nil
+
+	case fnChr:
+		if len(ce.args) != 1 {
+			return Value{}, fmt.Errorf("chr requires 1 argument")
+		}
+		nv, err := ce.args[0].Eval(tuple, meta, arena, semantics)
+		if err != nil {
+			return Value{}, err
+		}
+		if nv.IsNullOrMissing() {
+			return NullValue(), nil
+		}
+		code, ok := scalarValueAsInt64(nv)
+		if !ok {
+			return NullValue(), nil
+		}
+		if code == 0 {
+			return Value{}, errors.New("null character not permitted")
+		}
+		if code < 0 || code > unicode.MaxRune || (code >= 0xD800 && code <= 0xDFFF) {
+			return Value{}, fmt.Errorf("requested character too large for encoding: %d", code)
+		}
+		return scalarStringResult(string(rune(code)), arena)
+
+	case fnMD5:
+		if len(ce.args) != 1 {
+			return Value{}, fmt.Errorf("md5 requires 1 argument")
+		}
+		sv, err := ce.args[0].Eval(tuple, meta, arena, semantics)
+		if err != nil {
+			return Value{}, err
+		}
+		if sv.IsNullOrMissing() {
+			return NullValue(), nil
+		}
+		var raw []byte
+		if sv.Kind == KindString || sv.Kind == KindBytes {
+			raw = sv.Bytes
+		} else {
+			raw, err = FormatValueString(sv, arena)
+			if err != nil {
+				return Value{}, err
+			}
+		}
+		sum := md5.Sum(raw)
+		return scalarStringResult(hex.EncodeToString(sum[:]), arena)
+
+	case fnOctetLength, fnBitLength:
+		if len(ce.args) != 1 {
+			return Value{}, fmt.Errorf("octet_length/bit_length requires 1 argument")
+		}
+		sv, err := ce.args[0].Eval(tuple, meta, arena, semantics)
+		if err != nil {
+			return Value{}, err
+		}
+		if sv.IsNullOrMissing() {
+			return NullValue(), nil
+		}
+		var n int64
+		if sv.Kind == KindString || sv.Kind == KindBytes {
+			n = int64(len(sv.Bytes))
+		} else {
+			raw, err := FormatValueString(sv, arena)
+			if err != nil {
+				return Value{}, err
+			}
+			n = int64(len(raw))
+		}
+		if ce.fn == fnBitLength {
+			return Int64Value(n * 8), nil
+		}
+		return Int64Value(n), nil
+	}
+	return NullValue(), nil
+}
+
+func (ce *CompiledExpr) evalPGGreatestLeast(tuple []Value, meta RowMeta, arena *ByteArena, semantics NullSemantics) (Value, error) {
+	if len(ce.args) == 0 {
+		return Value{}, fmt.Errorf("greatest/least requires at least 1 argument")
+	}
+	var best Value
+	hasBest := false
+	for _, a := range ce.args {
+		v, err := a.Eval(tuple, meta, arena, semantics)
+		if err != nil {
+			return Value{}, err
+		}
+		if v.IsNullOrMissing() {
+			continue
+		}
+		if !hasBest {
+			best = v
+			hasBest = true
+			continue
+		}
+		cmp, ok := CompareValues(v, best, semantics)
+		if !ok {
+			continue
+		}
+		if (ce.fn == fnGreatest && cmp > 0) || (ce.fn == fnLeast && cmp < 0) {
+			best = v
+		}
+	}
+	if !hasBest {
+		return NullValue(), nil
+	}
+	return best, nil
+}
+
+func (ce *CompiledExpr) evalPGSessionFunc(tuple []Value, meta RowMeta, arena *ByteArena, semantics NullSemantics) (Value, error) {
+	switch ce.fn {
+	case fnVersion:
+		if len(ce.args) != 0 {
+			return Value{}, fmt.Errorf("version() takes no arguments")
+		}
+		return StringValue("PostgreSQL 17.0 (TreeDB)"), nil
+	case fnCurrentDatabase:
+		if len(ce.args) != 0 {
+			return Value{}, fmt.Errorf("current_database() takes no arguments")
+		}
+		return StringValue("postgres"), nil
+	case fnCurrentSchema:
+		if len(ce.args) != 0 {
+			return Value{}, fmt.Errorf("current_schema() takes no arguments")
+		}
+		return StringValue("public"), nil
+	case fnCurrentUser:
+		if len(ce.args) != 0 {
+			return Value{}, fmt.Errorf("current_user() takes no arguments")
+		}
+		return StringValue("postgres"), nil
+	case fnSessionUser:
+		if len(ce.args) != 0 {
+			return Value{}, fmt.Errorf("session_user() takes no arguments")
+		}
+		return StringValue("postgres"), nil
+	case fnPgTypeof:
+		if len(ce.args) != 1 {
+			return Value{}, fmt.Errorf("pg_typeof requires 1 argument")
+		}
+		v, err := ce.args[0].Eval(tuple, meta, arena, semantics)
+		if err != nil {
+			return Value{}, err
+		}
+		switch v.Kind {
+		case KindMissing, KindNull:
+			return StringValue("unknown"), nil
+		case KindBool:
+			return StringValue("boolean"), nil
+		case KindInt64, KindUint64:
+			return StringValue("bigint"), nil
+		case KindFloat64:
+			return StringValue("double precision"), nil
+		case KindString:
+			return StringValue("text"), nil
+		case KindBytes:
+			return StringValue("bytea"), nil
+		case KindDateTime:
+			return StringValue("timestamp with time zone"), nil
+		case KindArray, KindObject:
+			return StringValue("jsonb"), nil
+		default:
+			return StringValue("unknown"), nil
+		}
 	}
 	return NullValue(), nil
 }

@@ -1,0 +1,476 @@
+package sql_test
+
+import (
+	stdsql "database/sql"
+	"math"
+	"testing"
+
+	"github.com/snissn/gomap/TreeDB/query"
+	tdbsql "github.com/snissn/gomap/TreeDB/sql"
+)
+
+func TestPGScalarFuncs_StaticMath(t *testing.T) {
+	mgr, cleanup := openTestManager(t)
+	defer cleanup()
+	db := tdbsql.OpenDB(mgr)
+	defer func() { _ = db.Close() }()
+
+	floatCases := []struct {
+		sql  string
+		want float64
+		tol  float64
+	}{
+		{`SELECT abs(-42.5)`, 42.5, 1e-9},
+		{`SELECT ceil(1.2)`, 2, 1e-9},
+		{`SELECT ceiling(-1.2)`, -1, 1e-9},
+		{`SELECT floor(1.8)`, 1, 1e-9},
+		{`SELECT floor(-1.2)`, -2, 1e-9},
+		{`SELECT round(2.5)`, 3, 1e-9},
+		{`SELECT round(3.14159, 2)`, 3.14, 1e-9},
+		{`SELECT round(1234.5, -2)`, 1200, 1e-9},
+		{`SELECT trunc(3.9)`, 3, 1e-9},
+		{`SELECT trunc(-3.9)`, -3, 1e-9},
+		{`SELECT trunc(3.14159, 2)`, 3.14, 1e-9},
+		{`SELECT trunc(1234.5, -2)`, 1200, 1e-9},
+		{`SELECT mod(10.5, 3)`, 1.5, 1e-9},
+		{`SELECT power(2, 10)`, 1024, 1e-9},
+		{`SELECT pow(9, 0.5)`, 3, 1e-9},
+		{`SELECT sqrt(16)`, 4, 1e-9},
+		{`SELECT sign(-8.4)`, -1, 1e-9},
+		{`SELECT sign(0.0)`, 0, 1e-9},
+		{`SELECT sign(8.4)`, 1, 1e-9},
+		{`SELECT ln(exp(1))`, 1, 1e-9},
+		{`SELECT log(1000)`, 3, 1e-9},
+		{`SELECT log(2, 8)`, 3, 1e-9},
+		{`SELECT exp(0)`, 1, 1e-9},
+		{`SELECT pi()`, math.Pi, 1e-12},
+		{`SELECT degrees(pi())`, 180, 1e-9},
+		{`SELECT radians(180)`, math.Pi, 1e-9},
+		{`SELECT sin(0)`, 0, 1e-9},
+		{`SELECT cos(0)`, 1, 1e-9},
+		{`SELECT tan(0)`, 0, 1e-9},
+	}
+	for _, tc := range floatCases {
+		var got float64
+		if err := db.QueryRow(tc.sql).Scan(&got); err != nil {
+			t.Fatalf("%s: unexpected err: %v", tc.sql, err)
+		}
+		if math.Abs(got-tc.want) > tc.tol {
+			t.Fatalf("%s: got %v, want %v (tol %v)", tc.sql, got, tc.want, tc.tol)
+		}
+	}
+
+	intCases := []struct {
+		sql  string
+		want int64
+	}{
+		{`SELECT abs(-42)`, 42},
+		{`SELECT ceil(7)`, 7},
+		{`SELECT floor(7)`, 7},
+		{`SELECT mod(10, 3)`, 1},
+		{`SELECT mod(-10, 3)`, -1},
+		{`SELECT div(10, 3)`, 3},
+		{`SELECT div(-10, 3)`, -3},
+		{`SELECT div(9.9, 2)`, 4},
+		{`SELECT sign(-5)`, -1},
+		{`SELECT sign(0)`, 0},
+		{`SELECT sign(5)`, 1},
+	}
+	for _, tc := range intCases {
+		var got int64
+		if err := db.QueryRow(tc.sql).Scan(&got); err != nil {
+			t.Fatalf("%s: unexpected err: %v", tc.sql, err)
+		}
+		if got != tc.want {
+			t.Fatalf("%s: got %d, want %d", tc.sql, got, tc.want)
+		}
+	}
+
+	// NULL propagation for math functions.
+	nullCases := []string{
+		`SELECT abs(NULL)`,
+		`SELECT ceil(NULL)`,
+		`SELECT ceiling(NULL)`,
+		`SELECT floor(NULL)`,
+		`SELECT round(NULL)`,
+		`SELECT round(1.23, NULL)`,
+		`SELECT trunc(NULL)`,
+		`SELECT trunc(1.23, NULL)`,
+		`SELECT mod(10, NULL)`,
+		`SELECT mod(NULL, 3)`,
+		`SELECT div(10, NULL)`,
+		`SELECT power(2, NULL)`,
+		`SELECT sqrt(NULL)`,
+		`SELECT sign(NULL)`,
+		`SELECT ln(NULL)`,
+		`SELECT log(NULL)`,
+		`SELECT log(2, NULL)`,
+		`SELECT log(NULL, 8)`,
+		`SELECT exp(NULL)`,
+		`SELECT degrees(NULL)`,
+		`SELECT radians(NULL)`,
+		`SELECT sin(NULL)`,
+		`SELECT cos(NULL)`,
+		`SELECT tan(NULL)`,
+	}
+	for _, q := range nullCases {
+		var got stdsql.NullFloat64
+		if err := db.QueryRow(q).Scan(&got); err != nil {
+			t.Fatalf("%s: unexpected err: %v", q, err)
+		}
+		if got.Valid {
+			t.Fatalf("%s: got %v, want NULL", q, got.Float64)
+		}
+	}
+}
+
+func TestPGScalarFuncs_StaticString(t *testing.T) {
+	mgr, cleanup := openTestManager(t)
+	defer cleanup()
+	db := tdbsql.OpenDB(mgr)
+	defer func() { _ = db.Close() }()
+
+	strCases := []struct {
+		sql  string
+		want string
+	}{
+		{`SELECT concat('a', NULL, 'b', 3)`, "ab3"},
+		{`SELECT concat(NULL, NULL)`, ""},
+		{`SELECT concat_ws(',', 'a', NULL, 'b', 'c')`, "a,b,c"},
+		{`SELECT concat_ws('-', 'only')`, "only"},
+		{`SELECT lpad('hi', 5, 'xy')`, "xyxhi"},
+		{`SELECT lpad('hi', 5)`, "   hi"},
+		{`SELECT lpad('hello', 3, 'x')`, "hel"},
+		{`SELECT lpad('hi', 5, '')`, "hi"},
+		{`SELECT lpad('hi', 0, 'x')`, ""},
+		{`SELECT rpad('hi', 5, 'xy')`, "hixyx"},
+		{`SELECT rpad('hi', 5)`, "hi   "},
+		{`SELECT rpad('hello', 3, 'x')`, "hel"},
+		{`SELECT repeat('ab', 3)`, "ababab"},
+		{`SELECT repeat('ab', 0)`, ""},
+		{`SELECT repeat('ab', -2)`, ""},
+		{`SELECT reverse('hello')`, "olleh"},
+		{`SELECT reverse('héllo')`, "olléh"},
+		{`SELECT split_part('a,b,c', ',', 2)`, "b"},
+		{`SELECT split_part('a,b,c', ',', -1)`, "c"},
+		{`SELECT split_part('a,b,c', ',', 5)`, ""},
+		{`SELECT split_part('abc', '', 1)`, "abc"},
+		{`SELECT initcap('hi THOMAS, 123abc')`, "Hi Thomas, 123abc"},
+		{`SELECT btrim('  hello  ')`, "hello"},
+		{`SELECT btrim('xyxtrimyyx', 'xyz')`, "trim"},
+		{`SELECT ltrim('  hello  ')`, "hello  "},
+		{`SELECT ltrim('zzzytest', 'xyz')`, "test"},
+		{`SELECT rtrim('  hello  ')`, "  hello"},
+		{`SELECT rtrim('testxxzx', 'xyz')`, "test"},
+		{`SELECT chr(65)`, "A"},
+		{`SELECT chr(937)`, "Ω"},
+		{`SELECT md5('abc')`, "900150983cd24fb0d6963f7d28e17f72"},
+		{`SELECT md5('')`, "d41d8cd98f00b204e9800998ecf8427e"},
+	}
+	for _, tc := range strCases {
+		var got string
+		if err := db.QueryRow(tc.sql).Scan(&got); err != nil {
+			t.Fatalf("%s: unexpected err: %v", tc.sql, err)
+		}
+		if got != tc.want {
+			t.Fatalf("%s: got %q, want %q", tc.sql, got, tc.want)
+		}
+	}
+
+	intCases := []struct {
+		sql  string
+		want int64
+	}{
+		{`SELECT strpos('high', 'ig')`, 2},
+		{`SELECT strpos('high', 'z')`, 0},
+		{`SELECT strpos('héllo', 'l')`, 3},
+		{`SELECT strpos('abc', '')`, 1},
+		{`SELECT ascii('A')`, 65},
+		{`SELECT ascii('Ω')`, 937},
+		{`SELECT ascii('')`, 0},
+		{`SELECT octet_length('héllo')`, 6},
+		{`SELECT char_length('héllo')`, 5},
+		{`SELECT character_length('héllo')`, 5},
+		{`SELECT bit_length('abc')`, 24},
+		{`SELECT bit_length('héllo')`, 48},
+	}
+	for _, tc := range intCases {
+		var got int64
+		if err := db.QueryRow(tc.sql).Scan(&got); err != nil {
+			t.Fatalf("%s: unexpected err: %v", tc.sql, err)
+		}
+		if got != tc.want {
+			t.Fatalf("%s: got %d, want %d", tc.sql, got, tc.want)
+		}
+	}
+
+	// NULL propagation for string functions.
+	nullCases := []string{
+		`SELECT concat_ws(NULL, 'a', 'b')`,
+		`SELECT lpad(NULL, 5, 'x')`,
+		`SELECT lpad('hi', NULL, 'x')`,
+		`SELECT lpad('hi', 5, NULL)`,
+		`SELECT rpad('hi', 5, NULL)`,
+		`SELECT repeat(NULL, 3)`,
+		`SELECT repeat('a', NULL)`,
+		`SELECT reverse(NULL)`,
+		`SELECT strpos(NULL, 'a')`,
+		`SELECT strpos('a', NULL)`,
+		`SELECT split_part(NULL, ',', 1)`,
+		`SELECT split_part('a,b', ',', NULL)`,
+		`SELECT initcap(NULL)`,
+		`SELECT btrim(NULL)`,
+		`SELECT ltrim('abc', NULL)`,
+		`SELECT rtrim(NULL, 'a')`,
+		`SELECT ascii(NULL)`,
+		`SELECT chr(NULL)`,
+		`SELECT md5(NULL)`,
+		`SELECT octet_length(NULL)`,
+		`SELECT char_length(NULL)`,
+		`SELECT character_length(NULL)`,
+		`SELECT bit_length(NULL)`,
+	}
+	for _, q := range nullCases {
+		var got stdsql.NullString
+		if err := db.QueryRow(q).Scan(&got); err != nil {
+			t.Fatalf("%s: unexpected err: %v", q, err)
+		}
+		if got.Valid {
+			t.Fatalf("%s: got %q, want NULL", q, got.String)
+		}
+	}
+}
+
+func TestPGScalarFuncs_QueryExprLeftRightReplace(t *testing.T) {
+	arena := query.NewByteArena(1 << 20)
+	resolve := func(string) int { return -1 }
+
+	cases := []struct {
+		name string
+		expr *query.Expr
+		want query.Value
+	}{
+		{"left_pos", query.Call("left", query.Lit(query.StringValue("abcde")), query.Lit(query.Int64Value(2))), query.StringValue("ab")},
+		{"left_neg", query.Call("LEFT", query.Lit(query.StringValue("abcde")), query.Lit(query.Int64Value(-2))), query.StringValue("abc")},
+		{"left_neg_over", query.Call("left", query.Lit(query.StringValue("abc")), query.Lit(query.Int64Value(-10))), query.StringValue("")},
+		{"left_utf8", query.Call("left", query.Lit(query.StringValue("héllo")), query.Lit(query.Int64Value(2))), query.StringValue("hé")},
+		{"left_null", query.Call("left", query.Lit(query.NullValue()), query.Lit(query.Int64Value(2))), query.NullValue()},
+		{"right_pos", query.Call("right", query.Lit(query.StringValue("abcde")), query.Lit(query.Int64Value(2))), query.StringValue("de")},
+		{"right_neg", query.Call("RIGHT", query.Lit(query.StringValue("abcde")), query.Lit(query.Int64Value(-2))), query.StringValue("cde")},
+		{"right_neg_over", query.Call("right", query.Lit(query.StringValue("abc")), query.Lit(query.Int64Value(-10))), query.StringValue("")},
+		{"right_utf8", query.Call("right", query.Lit(query.StringValue("héllo")), query.Lit(query.Int64Value(4))), query.StringValue("éllo")},
+		{"right_null", query.Call("right", query.Lit(query.StringValue("abc")), query.Lit(query.NullValue())), query.NullValue()},
+		{"replace_basic", query.Call("replace", query.Lit(query.StringValue("abcdefabcdef")), query.Lit(query.StringValue("cd")), query.Lit(query.StringValue("XX"))), query.StringValue("abXXefabXXef")},
+		{"replace_empty_from", query.Call("REPLACE", query.Lit(query.StringValue("abc")), query.Lit(query.StringValue("")), query.Lit(query.StringValue("X"))), query.StringValue("abc")},
+		{"replace_null", query.Call("replace", query.Lit(query.StringValue("abc")), query.Lit(query.NullValue()), query.Lit(query.StringValue("X"))), query.NullValue()},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ce, err := query.CompileExpr(tc.expr, resolve, nil)
+			if err != nil {
+				t.Fatalf("compile %s: %v", tc.name, err)
+			}
+			got, err := ce.Eval(nil, query.RowMeta{}, arena, query.NullSemanticsSQL)
+			if err != nil {
+				t.Fatalf("eval %s: %v", tc.name, err)
+			}
+			if !query.ValuesEqualForGroup(got, tc.want, query.NullSemanticsSQL) {
+				t.Fatalf("%s: got %+v, want %+v", tc.name, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestPGScalarFuncs_NullComparisonAndSessionInfo(t *testing.T) {
+	mgr, cleanup := openTestManager(t)
+	defer cleanup()
+	db := tdbsql.OpenDB(mgr)
+	defer func() { _ = db.Close() }()
+
+	// NULLIF, GREATEST, LEAST
+	var n1 stdsql.NullInt64
+	if err := db.QueryRow(`SELECT nullif(5, 5)`).Scan(&n1); err != nil || n1.Valid {
+		t.Fatalf("nullif(5, 5): got (%+v, %v), want NULL", n1, err)
+	}
+	if err := db.QueryRow(`SELECT nullif(5, 6)`).Scan(&n1); err != nil || !n1.Valid || n1.Int64 != 5 {
+		t.Fatalf("nullif(5, 6): got (%+v, %v), want 5", n1, err)
+	}
+	if err := db.QueryRow(`SELECT nullif(5, NULL)`).Scan(&n1); err != nil || !n1.Valid || n1.Int64 != 5 {
+		t.Fatalf("nullif(5, NULL): got (%+v, %v), want 5", n1, err)
+	}
+	if err := db.QueryRow(`SELECT nullif(NULL, 5)`).Scan(&n1); err != nil || n1.Valid {
+		t.Fatalf("nullif(NULL, 5): got (%+v, %v), want NULL", n1, err)
+	}
+
+	if err := db.QueryRow(`SELECT greatest(1, NULL, 9, 3)`).Scan(&n1); err != nil || !n1.Valid || n1.Int64 != 9 {
+		t.Fatalf("greatest(1, NULL, 9, 3): got (%+v, %v), want 9", n1, err)
+	}
+	if err := db.QueryRow(`SELECT least(1, NULL, 9, -3)`).Scan(&n1); err != nil || !n1.Valid || n1.Int64 != -3 {
+		t.Fatalf("least(1, NULL, 9, -3): got (%+v, %v), want -3", n1, err)
+	}
+	if err := db.QueryRow(`SELECT greatest(NULL, NULL)`).Scan(&n1); err != nil || n1.Valid {
+		t.Fatalf("greatest(NULL, NULL): got (%+v, %v), want NULL", n1, err)
+	}
+	if err := db.QueryRow(`SELECT least(NULL, NULL)`).Scan(&n1); err != nil || n1.Valid {
+		t.Fatalf("least(NULL, NULL): got (%+v, %v), want NULL", n1, err)
+	}
+
+	// Session & type info
+	sessionCases := []struct {
+		sql  string
+		want string
+	}{
+		{`SELECT version()`, "PostgreSQL 17.0 (TreeDB)"},
+		{`SELECT current_database()`, "postgres"},
+		{`SELECT current_schema()`, "public"},
+		{`SELECT current_user()`, "postgres"},
+		{`SELECT session_user()`, "postgres"},
+		{`SELECT pg_typeof(42)`, "bigint"},
+		{`SELECT pg_typeof(3.14)`, "double precision"},
+		{`SELECT pg_typeof(true)`, "boolean"},
+		{`SELECT pg_typeof('hello')`, "text"},
+		{`SELECT pg_typeof(NULL)`, "unknown"},
+	}
+	for _, tc := range sessionCases {
+		var got string
+		if err := db.QueryRow(tc.sql).Scan(&got); err != nil {
+			t.Fatalf("%s: unexpected err: %v", tc.sql, err)
+		}
+		if got != tc.want {
+			t.Fatalf("%s: got %q, want %q", tc.sql, got, tc.want)
+		}
+	}
+}
+
+func TestPGScalarFuncs_FromTableDynamic(t *testing.T) {
+	mgr, cleanup := openTestManager(t)
+	defer cleanup()
+	db := tdbsql.OpenDB(mgr)
+	defer func() { _ = db.Close() }()
+
+	if _, err := db.Exec(`CREATE TABLE scalar_t (id INT PRIMARY KEY, x DOUBLE, label TEXT)`); err != nil {
+		t.Fatalf("create table: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO scalar_t (id, x, label) VALUES (1, -2.7, '  hello world  '), (2, 16.0, 'foo,bar,baz'), (3, NULL, NULL)`); err != nil {
+		t.Fatalf("insert: %v", err)
+	}
+
+	rows, err := db.Query(`
+		SELECT
+			id,
+			abs(x),
+			ceil(x),
+			floor(x),
+			trunc(x),
+			initcap(btrim(label)),
+			concat_ws(':', id, label),
+			greatest(x, 0),
+			pg_typeof(label),
+			current_schema()
+		FROM scalar_t
+		ORDER BY id ASC
+	`)
+	if err != nil {
+		t.Fatalf("query: %v", err)
+	}
+	defer func() { _ = rows.Close() }()
+
+	type row struct {
+		id     int64
+		absX   stdsql.NullFloat64
+		ceilX  stdsql.NullFloat64
+		floorX stdsql.NullFloat64
+		truncX stdsql.NullFloat64
+		clean  stdsql.NullString
+		joined string
+		gr     stdsql.NullFloat64
+		typ    string
+		schema string
+	}
+	var got []row
+	for rows.Next() {
+		var r row
+		if err := rows.Scan(&r.id, &r.absX, &r.ceilX, &r.floorX, &r.truncX, &r.clean, &r.joined, &r.gr, &r.typ, &r.schema); err != nil {
+			t.Fatalf("scan: %v", err)
+		}
+		got = append(got, r)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("rows.Err: %v", err)
+	}
+	if len(got) != 3 {
+		t.Fatalf("got %d rows, want 3", len(got))
+	}
+
+	// Row 1: x=-2.7, label='  hello world  '
+	if !got[0].absX.Valid || math.Abs(got[0].absX.Float64-2.7) > 1e-9 ||
+		got[0].ceilX.Float64 != -2 || got[0].floorX.Float64 != -3 || got[0].truncX.Float64 != -2 ||
+		!got[0].clean.Valid || got[0].clean.String != "Hello World" ||
+		got[0].joined != "1:  hello world  " ||
+		got[0].gr.Float64 != 0 || got[0].typ != "text" || got[0].schema != "public" {
+		t.Fatalf("row 1 mismatch: %+v", got[0])
+	}
+
+	// Row 2: x=16.0, label='foo,bar,baz'
+	if !got[1].absX.Valid || got[1].absX.Float64 != 16 ||
+		got[1].clean.String != "Foo,Bar,Baz" ||
+		got[1].gr.Float64 != 16 || got[1].typ != "text" {
+		t.Fatalf("row 2 mismatch: %+v", got[1])
+	}
+
+	// Row 3: x=NULL, label=NULL
+	if got[2].absX.Valid || got[2].ceilX.Valid || got[2].clean.Valid ||
+		got[2].joined != "3" || !got[2].gr.Valid || got[2].gr.Float64 != 0 ||
+		got[2].typ != "unknown" {
+		t.Fatalf("row 3 mismatch: %+v", got[2])
+	}
+
+	// WHERE predicate using scalar functions
+	var matchedID int64
+	if err := db.QueryRow(`SELECT id FROM scalar_t WHERE split_part(label, ',', 2) = 'bar' AND sqrt(x) = 4`).Scan(&matchedID); err != nil {
+		t.Fatalf("WHERE query: %v", err)
+	}
+	if matchedID != 2 {
+		t.Fatalf("WHERE matched id=%d, want 2", matchedID)
+	}
+}
+
+func TestPGScalarFuncs_EdgeAndErrorCases(t *testing.T) {
+	mgr, cleanup := openTestManager(t)
+	defer cleanup()
+	db := tdbsql.OpenDB(mgr)
+	defer func() { _ = db.Close() }()
+
+	errCases := []string{
+		`SELECT mod(10, 0)`,
+		`SELECT mod(10.5, 0)`,
+		`SELECT div(10, 0)`,
+		`SELECT div(10.5, 0)`,
+		`SELECT sqrt(-1)`,
+		`SELECT ln(0)`,
+		`SELECT ln(-5)`,
+		`SELECT log(0)`,
+		`SELECT log(-10)`,
+		`SELECT log(1, 10)`,
+		`SELECT log(0, 10)`,
+		`SELECT log(-2, 8)`,
+		`SELECT power(0, -1)`,
+		`SELECT power(-2, 0.5)`,
+		`SELECT split_part('a,b', ',', 0)`,
+		`SELECT chr(0)`,
+		`SELECT chr(-1)`,
+		`SELECT chr(99999999)`,
+		`SELECT repeat('a', 20000000)`,
+		`SELECT lpad('a', 20000000, 'x')`,
+		`SELECT rpad('a', 20000000, 'x')`,
+		`SELECT lpad('a', 5000000, '😀')`,
+		`SELECT rpad('a', 5000000, '😀')`,
+	}
+	for _, q := range errCases {
+		var sink any
+		err := db.QueryRow(q).Scan(&sink)
+		if err == nil {
+			t.Fatalf("%s: expected error, got nil (val=%v)", q, sink)
+		}
+	}
+}
