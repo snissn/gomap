@@ -642,6 +642,9 @@ func (c *Collection) UpdateJSONMutationBatchIfNoSecondaryUniqueIndexChanges(item
 	if c == nil {
 		return nil, false, errCollectionNil
 	}
+	if c.RLSEnabled() {
+		return nil, false, ErrRLSMissingPrincipal
+	}
 	if len(items) == 0 {
 		return nil, true, nil
 	}

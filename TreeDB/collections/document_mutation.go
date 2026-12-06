@@ -363,6 +363,9 @@ func (c *Collection) MutateDocument(id []byte, mut DocumentMutation, opts Mutate
 	if c == nil {
 		return MutateResult{}, errCollectionNil
 	}
+	if c.RLSEnabled() {
+		return MutateResult{}, ErrRLSMissingPrincipal
+	}
 	if len(id) == 0 {
 		return MutateResult{}, errors.New("collections: document id cannot be empty")
 	}
@@ -536,6 +539,13 @@ func (c *Collection) MutateByFilter(ctx context.Context, filter DocumentFilter, 
 	}
 	if err := ctx.Err(); err != nil {
 		return MutateResult{}, err
+	}
+	_, policy, bypassRLS, rlsErr := c.ResolveRLSPrincipal(ctx)
+	if rlsErr != nil {
+		return MutateResult{}, rlsErr
+	}
+	if policy.Enabled && !bypassRLS {
+		return MutateResult{}, ErrRLSDenied
 	}
 	if err := mut.Validate(); err != nil {
 		return MutateResult{}, err
