@@ -1263,6 +1263,9 @@ func (ec *extendedExecCtx) loadCollectionToMemTable(col *collections.Collection,
 	if truncated {
 		return nil, fmt.Errorf("%w: scan exceeded limit of %d documents", query.ErrScanLimitExceeded, scanLimit)
 	}
+	if len(cols) > 1 {
+		sort.Strings(cols[1:])
+	}
 
 	docColIdx := -1
 	if _, hasDoc := colSet["_doc"]; !hasDoc {
@@ -4031,6 +4034,11 @@ func lowerExprForMem(e Expr, tbl *memTable, params []ParamValue) (*query.Expr, e
 			Negated:         n.Negated,
 		}, nil
 	case *JSONPathExpr:
+		for _, seg := range n.Path {
+			if seg == "" || strings.Contains(seg, ".") {
+				return nil, fmt.Errorf("%w: JSON path key %q containing '.' or empty segment is not supported", ErrUnsupportedSQL, seg)
+			}
+		}
 		var out *query.Expr
 		if tbl != nil && len(n.Path) > 0 {
 			if id, ok := n.Target.(*IdentExpr); ok && len(id.Parts) == 1 {

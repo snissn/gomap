@@ -3733,5 +3733,34 @@ func TestSQLDialect_CodexFinalRegressions(t *testing.T) {
 		if cnt != 2 {
 			t.Fatalf("cfr_tx_alter count after concurrent tx commit + ALTER got %d, want 2", cnt)
 		}
+
+		// Codex 4817474642: Deterministic column ordering for schemaless extended queries.
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{Name: "cfr_det_raw"}); err != nil {
+			t.Fatalf("create cfr_det_raw: %v", err)
+		}
+		detCol, err := mgr.OpenCollection("cfr_det_raw")
+		if err != nil {
+			t.Fatalf("open cfr_det_raw: %v", err)
+		}
+		if _, err := detCol.Insert([]byte("d1"), []byte(`{"x":1,"y":10}`)); err != nil {
+			t.Fatalf("insert cfr_det_raw: %v", err)
+		}
+		for iter := 0; iter < 20; iter++ {
+			var gx, gy int64
+			if err := db.QueryRow(`WITH c(id, x, y, n) AS (SELECT *, ROW_NUMBER() OVER () FROM cfr_det_raw) SELECT x, y FROM c`).Scan(&gx, &gy); err != nil {
+				t.Fatalf("iter %d deterministic schemaless CTE: %v", iter, err)
+			}
+			if gx != 1 || gy != 10 {
+				t.Fatalf("iter %d deterministic schemaless CTE got (%d, %d), want (1, 10)", iter, gx, gy)
+			}
+		}
+
+		// Codex 4817474646: Dotted/empty JSON-arrow keys rejected consistently in extended executor.
+		if _, err := db.Query(`SELECT obj->'a.b', ROW_NUMBER() OVER () FROM cfr_json`); !errors.Is(err, tdbsql.ErrUnsupportedSQL) {
+			t.Fatalf("dotted JSON-arrow key in extended query err=%v, want ErrUnsupportedSQL", err)
+		}
+		if _, err := db.Query(`SELECT obj->'', ROW_NUMBER() OVER () FROM cfr_json`); !errors.Is(err, tdbsql.ErrUnsupportedSQL) {
+			t.Fatalf("empty JSON-arrow key in extended query err=%v, want ErrUnsupportedSQL", err)
+		}
 	})
 }
