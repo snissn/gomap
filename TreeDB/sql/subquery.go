@@ -3196,8 +3196,26 @@ func compileCustomMemExpr(e Expr, tbl *memTable, params []ParamValue) (func(row 
 // through the standard query expression engine.
 func liftAndCompileCustomMemExpr(e Expr, tbl *memTable, params []ParamValue) (func(row []query.Value) (query.Value, error), error) {
 	baseCols := 0
+	usedNames := make(map[string]bool)
 	if tbl != nil {
 		baseCols = len(tbl.columns)
+		for _, c := range tbl.columns {
+			usedNames[c] = true
+		}
+		for k := range tbl.colIndex {
+			usedNames[k] = true
+		}
+	}
+	nextCustomID := 0
+	allocCustomName := func() string {
+		for {
+			name := fmt.Sprintf("__custom_sub_%d", nextCustomID)
+			nextCustomID++
+			if !usedNames[name] {
+				usedNames[name] = true
+				return name
+			}
+		}
 	}
 	var lifted []func(row []query.Value) (query.Value, error)
 	var liftedNames []string
@@ -3212,7 +3230,7 @@ func liftAndCompileCustomMemExpr(e Expr, tbl *memTable, params []ParamValue) (fu
 			if err != nil {
 				return nil, err
 			}
-			name := fmt.Sprintf("__custom_sub_%d", len(lifted))
+			name := allocCustomName()
 			lifted = append(lifted, fn)
 			liftedNames = append(liftedNames, name)
 			return &IdentExpr{Parts: []string{name}}, nil

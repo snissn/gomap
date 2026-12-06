@@ -2817,4 +2817,22 @@ func TestSQLDialect_Round7Regressions(t *testing.T) {
 	if castGot != "true" {
 		t.Fatalf("CAST(1 IN (SELECT 1) AS TEXT) got %q, want \"true\"", castGot)
 	}
+
+	// Round 19: distinct IN subqueries in aggregate args must not collide in aggCanon (Codex 4816743449).
+	var s1, s2 int64
+	if err := db.QueryRow(`SELECT SUM(CASE WHEN id IN (SELECT 1) THEN 1 ELSE 0 END), SUM(CASE WHEN id IN (SELECT 99) THEN 1 ELSE 0 END) FROM t_corr_derived`).Scan(&s1, &s2); err != nil {
+		t.Fatalf("distinct IN subqueries in SUM(CASE): %v", err)
+	}
+	if s1 != 1 || s2 != 0 {
+		t.Fatalf("distinct IN subqueries in SUM(CASE) got (%d, %d), want (1, 0)", s1, s2)
+	}
+
+	// Round 19: lifted custom predicate name must not collide with input column __custom_sub_0 (Codex 4816743451).
+	var customColGot int64
+	if err := db.QueryRow(`SELECT COALESCE(NULL, __custom_sub_0, 1 IN (SELECT 1)) FROM (SELECT 42 AS __custom_sub_0) d`).Scan(&customColGot); err != nil {
+		t.Fatalf("collision-free lifted custom predicate name: %v", err)
+	}
+	if customColGot != 42 {
+		t.Fatalf("collision-free lifted custom predicate got %d, want 42", customColGot)
+	}
 }

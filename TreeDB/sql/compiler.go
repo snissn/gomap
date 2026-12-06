@@ -1659,8 +1659,21 @@ func exprCanonicalKeyWith(e Expr, normIdent func(string) string) string {
 		b.WriteString(exprCanonicalKeyWith(n.Else, normIdent))
 		b.WriteByte(')')
 		return b.String()
+	case *resolvedInSubqueryExpr:
+		return fmt.Sprintf("res_in:%p:%v:%v(%s)", n, n.Negated, n.HasNull, exprCanonicalKeyWith(n.Child, normIdent))
+	case *resolvedExistsExpr:
+		var b strings.Builder
+		fmt.Fprintf(&b, "res_ex:%p:%v(", n, n.Negated)
+		for i, oe := range n.OuterExprs {
+			if i > 0 {
+				b.WriteByte(',')
+			}
+			b.WriteString(exprCanonicalKeyWith(oe, normIdent))
+		}
+		b.WriteByte(')')
+		return b.String()
 	default:
-		return fmt.Sprintf("%T", e)
+		return fmt.Sprintf("%T:%p", e, e)
 	}
 }
 
