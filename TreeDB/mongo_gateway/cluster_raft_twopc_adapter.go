@@ -27,6 +27,7 @@ var (
 	_ ClusterMultiShardTxnProvider            = (*RaftMultiShardClusterSubmitter)(nil)
 	_ ClusterMultiGroupChangeStreamProvider   = (*RaftMultiShardClusterSubmitter)(nil)
 	_ raftcluster.TwoPCParticipantDriver      = (*RaftMultiShardClusterSubmitter)(nil)
+	_ raftcluster.TwoPCPreparedLister         = (*RaftMultiShardClusterSubmitter)(nil)
 )
 
 // RaftShardReplica represents one replica node belonging to a Raft shard group.
@@ -103,6 +104,9 @@ type RaftMultiShardClusterSubmitterOptions struct {
 	// ReaperInterval controls the background recovery reaper sweep interval.
 	// When StartReaper is true and ReaperInterval <= 0, the default interval is used.
 	ReaperInterval time.Duration
+	// OrphanAbortAge controls how long an undecided prepared transaction waits
+	// before the reaper fences it with a durable DecisionAbort and aborts it.
+	OrphanAbortAge time.Duration
 	// StartReaper starts the background TwoPCRecoveryReaper automatically if
 	// CoordinatorStore is non-nil.
 	StartReaper bool
@@ -219,10 +223,12 @@ func NewRaftMultiShardClusterSubmitter(opts RaftMultiShardClusterSubmitterOption
 
 	if s.store != nil {
 		reaper, err := raftcluster.NewTwoPCRecoveryReaper(raftcluster.TwoPCRecoveryReaperOptions{
-			Store:    s.store,
-			Driver:   s,
-			Interval: opts.ReaperInterval,
-			OnError:  opts.OnReaperError,
+			Store:          s.store,
+			Driver:         s,
+			PreparedLister: s,
+			Interval:       opts.ReaperInterval,
+			OrphanAbortAge: opts.OrphanAbortAge,
+			OnError:        opts.OnReaperError,
 		})
 		if err != nil {
 			cleanupOwned()
@@ -337,7 +343,7 @@ func (s *RaftMultiShardClusterSubmitter) SubmitCommandEntryV1(ctx context.Contex
 		return treenativewire.ClusterSubmitResult{}, errors.New("mongogateway: RaftMultiShardClusterSubmitter is nil")
 	}
 
-	groupID, err := s.resolveCommandTargetGroup(entry, metadata)
+	groupID, colName, docIDs, err := s.resolveCommandTargetGroupAndKeys(entry, metadata)
 	if err != nil {
 		return treenativewire.ClusterSubmitResult{}, err
 	}
@@ -348,6 +354,14 @@ func (s *RaftMultiShardClusterSubmitter) SubmitCommandEntryV1(ctx context.Contex
 	leader, _, err := g.ResolveLeader(ctx)
 	if err != nil || leader == nil || leader.Submitter == nil {
 		return treenativewire.ClusterSubmitResult{}, ErrClusterTxnSteppedDown
+	}
+
+	if g.Participant != nil && colName != "" {
+		release, guardErr := g.Participant.AcquireOrdinaryMutationGuard(colName, docIDs)
+		if guardErr != nil {
+			return treenativewire.ClusterSubmitResult{}, guardErr
+		}
+		defer release()
 	}
 
 	res, err := leader.Submitter.SubmitCommandEntryV1(ctx, entry, metadata)
@@ -369,57 +383,63 @@ func (s *RaftMultiShardClusterSubmitter) SubmitCommandEntryV1(ctx context.Contex
 	}, nil
 }
 
-func (s *RaftMultiShardClusterSubmitter) resolveCommandTargetGroup(entry []byte, metadata treenativewire.ClusterRequestMetadata) (string, error) {
-	if gid := strings.TrimSpace(metadata.ClusterRouteGroupID); gid != "" {
-		return gid, nil
+func (s *RaftMultiShardClusterSubmitter) resolveCommandTargetGroupAndKeys(entry []byte, metadata treenativewire.ClusterRequestMetadata) (string, string, [][]byte, error) {
+	colName, docIDs, err := extractCollectionAndDocIDsFromCommandEntryV1(entry)
+	if err != nil {
+		return "", "", nil, err
 	}
-	var colName string
-	if metadata.ClusterRouteDatabase != "" && metadata.ClusterRouteCollection != "" {
+	if colName == "" && metadata.ClusterRouteDatabase != "" && metadata.ClusterRouteCollection != "" {
 		colName = metadata.ClusterRouteDatabase + "." + metadata.ClusterRouteCollection
-	} else {
-		extracted, err := extractCollectionNameFromCommandEntryV1(entry)
-		if err != nil {
-			return "", err
-		}
-		colName = extracted
+	}
+	if gid := strings.TrimSpace(metadata.ClusterRouteGroupID); gid != "" {
+		return gid, colName, docIDs, nil
 	}
 	if colName == "" {
-		return "", errors.New("mongogateway: cannot route command entry without target collection or group")
+		return "", "", nil, errors.New("mongogateway: cannot route command entry without target collection or group")
 	}
 	s.mu.RLock()
 	gid, ok := s.routes[colName]
 	s.mu.RUnlock()
 	if !ok || strings.TrimSpace(gid) == "" {
-		return "", fmt.Errorf("mongogateway: no route for collection %q", colName)
+		return "", "", nil, fmt.Errorf("mongogateway: no route for collection %q", colName)
 	}
-	return gid, nil
+	return gid, colName, docIDs, nil
 }
 
-func extractCollectionNameFromCommandEntryV1(entry []byte) (string, error) {
-	decoded, err := iwire.DecodeDeterministicEntry(entry, iwire.DefaultLimits())
+func extractCollectionAndDocIDsFromCommandEntryV1(entry []byte) (string, [][]byte, error) {
+	limits := iwire.DefaultLimits()
+	decoded, err := iwire.DecodeDeterministicEntry(entry, limits)
 	if err != nil {
-		return "", fmt.Errorf("mongogateway: decode command entry for routing: %w", err)
+		return "", nil, fmt.Errorf("mongogateway: decode command entry for routing: %w", err)
 	}
+	var colName string
+	var docIDs [][]byte
 	for _, sec := range decoded.Sections {
 		switch sec.ID {
 		case iwire.SectionCollectionRef:
 			if len(sec.Bytes) >= 2 && sec.Bytes[0] == clusterCollectionRefNameTag {
-				return string(sec.Bytes[1:]), nil
+				colName = string(sec.Bytes[1:])
 			}
 		case iwire.SectionCollectionMeta:
 			// CollectionMeta wire format: uvarint(version) + uvarint(nameLen) + nameBytes + ...
 			_, off, err := clusterReadUvarint(sec.Bytes)
 			if err != nil {
-				return "", fmt.Errorf("mongogateway: decode collection_meta version for routing: %w", err)
+				return "", nil, fmt.Errorf("mongogateway: decode collection_meta version for routing: %w", err)
 			}
 			name, err := clusterReadString(sec.Bytes, &off)
 			if err != nil {
-				return "", fmt.Errorf("mongogateway: decode collection_meta name for routing: %w", err)
+				return "", nil, fmt.Errorf("mongogateway: decode collection_meta name for routing: %w", err)
 			}
-			return name, nil
+			colName = name
+		case iwire.SectionDocumentIDs:
+			items, err := iwire.DecodeByteVectorItems(sec.Bytes, limits)
+			if err != nil {
+				return "", nil, fmt.Errorf("mongogateway: decode document_ids for prepare-lock check: %w", err)
+			}
+			docIDs = items
 		}
 	}
-	return "", nil
+	return colName, docIDs, nil
 }
 
 func buildRaftSubmitResponseSections(entry raftentry.CommandEntryV1, metadata treenativewire.ClusterRequestMetadata, result raftcluster.SubmitResultV1) ([]iwire.Section, error) {
@@ -668,6 +688,28 @@ func (s *RaftMultiShardClusterSubmitter) CommitShard(ctx context.Context, txnID,
 // AbortShard implements raftcluster.TwoPCParticipantDriver.
 func (s *RaftMultiShardClusterSubmitter) AbortShard(ctx context.Context, txnID, groupID string) error {
 	return s.AbortShardTransaction(ctx, txnID, groupID)
+}
+
+// ListPreparedShards implements raftcluster.TwoPCPreparedLister for
+// decision-aware orphan-prepare recovery.
+func (s *RaftMultiShardClusterSubmitter) ListPreparedShards() []raftcluster.TwoPCPreparedMeta {
+	s.mu.RLock()
+	order := append([]string(nil), s.groupOrder...)
+	groups := make([]*RaftShardGroup, 0, len(order))
+	for _, gid := range order {
+		if g := s.groups[gid]; g != nil {
+			groups = append(groups, g)
+		}
+	}
+	s.mu.RUnlock()
+
+	var out []raftcluster.TwoPCPreparedMeta
+	for _, g := range groups {
+		if g.Participant != nil {
+			out = append(out, g.Participant.ListPrepared()...)
+		}
+	}
+	return out
 }
 
 func (s *RaftMultiShardClusterSubmitter) noteParticipantConverged(ctx context.Context, txnID, groupID string) {

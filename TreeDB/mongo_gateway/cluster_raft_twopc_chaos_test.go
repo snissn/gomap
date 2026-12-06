@@ -1274,3 +1274,112 @@ func TestRaftMultiShard_OrdinaryCommandsRouteToOwningShardAndReturnCounts(t *tes
 		t.Fatalf("expected unrouted collection insert to fail closed, got ok=1")
 	}
 }
+
+// (h) Ordinary non-transactional insert/update targeting a key held by a
+// prepared 2PC transaction MUST be rejected while prepared, and succeed once
+// the 2PC transaction aborts.
+func TestRaftMultiShard_OrdinaryMutationBlockedByPrepareLockUntilAbort(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), raftMultiShardChaosTimeout())
+	defer cancel()
+
+	groupA := openChaosRaftGroupCluster(t, "shard-a")
+	groupA.waitForLeader(t, ctx, "")
+
+	sub, err := NewRaftMultiShardClusterSubmitter(RaftMultiShardClusterSubmitterOptions{
+		Groups: []*RaftShardGroup{groupA.shardGroup},
+		Routes: map[string]string{
+			"app.orders": "shard-a",
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewRaftMultiShardClusterSubmitter: %v", err)
+	}
+	defer func() { _ = sub.Close() }()
+
+	server := &Server{
+		ClusterSubmitter:        sub,
+		ClusterIdempotencyNonce: "raft-ordinary-lock-guard",
+		ClusterCatalogVersion: func(c context.Context) (uint64, error) {
+			leaderA, _, err := groupA.shardGroup.ResolveLeader(c)
+			if err != nil {
+				return 0, err
+			}
+			v, _, err := leaderA.CatalogVersion(c)
+			return v, err
+		},
+		DefaultCollectionOptions: collections.CollectionOptions{
+			DocumentFormat: collections.DocumentFormatBSON,
+		},
+	}
+
+	// Seed collection with an unrelated document so collection exists on shard-a.
+	seedResp := serveCommand(t, server, 1, bson.D{
+		{Key: "insert", Value: "orders"},
+		{Key: "documents", Value: bson.A{bson.D{{Key: "_id", Value: "ord-seed"}, {Key: "v", Value: int32(1)}}}},
+		{Key: "$db", Value: "app"},
+	})
+	assertOK(t, seedResp)
+
+	// Prepare a 2PC transaction locking app.orders / "ord-lock-1".
+	rawLocked, _ := bson.Marshal(bson.D{{Key: "_id", Value: "ord-lock-1"}, {Key: "v", Value: int32(10)}})
+	lockedID, lockedDoc, err := prepareInsertDocument(rawLocked, collections.DocumentFormatBSON)
+	if err != nil {
+		t.Fatalf("prepareInsertDocument: %v", err)
+	}
+	_, termA, err := sub.ResolveRouteGroup(ctx, "app", "orders")
+	if err != nil {
+		t.Fatalf("ResolveRouteGroup: %v", err)
+	}
+	if _, err := sub.PrepareShardTransaction(ctx, "txn-hold-lock", "shard-a", termA, []ClusterTxnWrite{{
+		Collection: "app.orders",
+		DocumentID: lockedID,
+		Document:   lockedDoc,
+		Op:         ClusterTxnWriteInsert,
+	}}); err != nil {
+		t.Fatalf("PrepareShardTransaction: %v", err)
+	}
+
+	// Ordinary non-transactional insert on the prepared key MUST fail!
+	blockedIns := serveCommand(t, server, 2, bson.D{
+		{Key: "insert", Value: "orders"},
+		{Key: "documents", Value: bson.A{bson.D{{Key: "_id", Value: "ord-lock-1"}, {Key: "v", Value: int32(99)}}}},
+		{Key: "$db", Value: "app"},
+	})
+	if okVal, _ := bson.Raw(blockedIns).Lookup("ok").DoubleOK(); okVal == 1.0 {
+		t.Fatalf("expected ordinary insert on prepared key to be rejected, got ok=1")
+	}
+
+	// Ordinary non-transactional update on the prepared key MUST also fail!
+	blockedUpd := serveCommand(t, server, 3, bson.D{
+		{Key: "update", Value: "orders"},
+		{Key: "updates", Value: bson.A{bson.D{
+			{Key: "q", Value: bson.D{{Key: "_id", Value: "ord-lock-1"}}},
+			{Key: "u", Value: bson.D{{Key: "$set", Value: bson.D{{Key: "v", Value: int32(88)}}}}},
+		}}},
+		{Key: "$db", Value: "app"},
+	})
+	if okVal, _ := bson.Raw(blockedUpd).Lookup("ok").DoubleOK(); okVal == 1.0 {
+		t.Fatalf("expected ordinary update on prepared key to be rejected, got ok=1")
+	}
+
+	// Abort the prepared 2PC transaction -> ordinary insert & update now succeed!
+	if err := sub.AbortShardTransaction(ctx, "txn-hold-lock", "shard-a"); err != nil {
+		t.Fatalf("AbortShardTransaction: %v", err)
+	}
+	okIns := serveCommand(t, server, 4, bson.D{
+		{Key: "insert", Value: "orders"},
+		{Key: "documents", Value: bson.A{bson.D{{Key: "_id", Value: "ord-lock-1"}, {Key: "v", Value: int32(50)}}}},
+		{Key: "$db", Value: "app"},
+	})
+	assertOK(t, okIns)
+
+	okUpd := serveCommand(t, server, 5, bson.D{
+		{Key: "update", Value: "orders"},
+		{Key: "updates", Value: bson.A{bson.D{
+			{Key: "q", Value: bson.D{{Key: "_id", Value: "ord-lock-1"}}},
+			{Key: "u", Value: bson.D{{Key: "$set", Value: bson.D{{Key: "v", Value: int32(51)}}}}},
+		}}},
+		{Key: "$db", Value: "app"},
+	})
+	assertOK(t, okUpd)
+}

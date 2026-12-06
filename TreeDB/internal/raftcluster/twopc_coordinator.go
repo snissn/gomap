@@ -9,13 +9,17 @@ import (
 	"fmt"
 	"hash/crc32"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
 
 	"github.com/snissn/gomap/TreeDB/collections"
+	"go.mongodb.org/mongo-driver/v2/bson"
 )
 
 var (
@@ -411,6 +415,12 @@ func (s *TwoPCCoordinatorStore) Get(txnID string) (TwoPCRecord, bool) {
 	return rec.Clone(), true
 }
 
+// LookupDecision returns the durable coordinator decision record for txnID, if
+// recorded. Alias for Get with decision-lookup semantics for recovery reapers.
+func (s *TwoPCCoordinatorStore) LookupDecision(txnID string) (TwoPCRecord, bool) {
+	return s.Get(txnID)
+}
+
 // PendingRecoveries returns all unresolved 2PC decision records sorted
 // deterministically by (CreatedAt, TxnID).
 func (s *TwoPCCoordinatorStore) PendingRecoveries() []TwoPCRecord {
@@ -488,8 +498,9 @@ func cloneShard2PCWrite(w Shard2PCWrite) Shard2PCWrite {
 }
 
 // Shard2PCPrepareReceipt is returned by Shard2PCParticipant.Prepare upon
-// acquiring per-key prepare locks, validating OCC preconditions, and durably
-// persisting the prepare record (when PrepareLogPath is configured).
+// acquiring per-key prepare locks, validating OCC preconditions and unique
+// secondary indexes, and durably persisting the prepare record (when
+// PrepareLogPath is configured).
 type Shard2PCPrepareReceipt struct {
 	GroupID     string `json:"group_id"`
 	Term        uint64 `json:"term"`
@@ -497,12 +508,20 @@ type Shard2PCPrepareReceipt struct {
 	CommitToken uint64 `json:"commit_token"`
 }
 
+// TwoPCPreparedMeta describes one currently prepared (in-doubt) transaction on
+// a participant shard for decision-aware orphan-prepare recovery.
+type TwoPCPreparedMeta struct {
+	TxnID      string
+	GroupID    string
+	PreparedAt time.Time
+}
+
 type shard2PCPrepareLogRecord struct {
-	TxnID      string                 `json:"txn_id"`
-	Receipt    Shard2PCPrepareReceipt `json:"receipt"`
-	Writes     []Shard2PCWrite        `json:"writes"`
-	LockKeys   []string               `json:"lock_keys"`
-	PreparedAt time.Time              `json:"prepared_at"`
+	TxnID          string                 `json:"txn_id"`
+	Receipt        Shard2PCPrepareReceipt `json:"receipt"`
+	Writes         []Shard2PCWrite        `json:"writes"`
+	UniqueLockKeys [][]byte               `json:"unique_lock_keys,omitempty"`
+	PreparedAt     time.Time              `json:"prepared_at"`
 }
 
 type shard2PCCommitLogRecord struct {
@@ -545,8 +564,8 @@ type Shard2PCParticipantOptions struct {
 	// acknowledging Phase 1 and restarts reload prepared state from disk.
 	PrepareLogPath string
 	// Manager is the shard's live CollectionManager used for OCC precondition
-	// verification during Prepare and as the default atomic commit target when
-	// CommitFn is nil.
+	// and unique-index verification during Prepare and as the default atomic
+	// commit target when CommitFn is nil.
 	Manager *collections.CollectionManager
 	// ManagerFn optionally resolves the current leader's CollectionManager
 	// dynamically across Raft failovers. When non-nil, it takes precedence over
@@ -565,17 +584,20 @@ type Shard2PCParticipantOptions struct {
 }
 
 type shardPreparedTxn struct {
-	receipt      Shard2PCPrepareReceipt
-	writes       []Shard2PCWrite
-	lockKeys     []string
-	preparedAt   time.Time
-	committingCh chan struct{}
+	receipt        Shard2PCPrepareReceipt
+	writes         []Shard2PCWrite
+	lockKeys       []string
+	lockCols       []string // parallel to lockKeys for O(1) preparedColCount updates
+	uniqueLockKeys []string
+	preparedAt     time.Time
+	committingCh   chan struct{}
 }
 
 // Shard2PCParticipant implements the per-shard 2PC state machine with per-key
-// prepare locking, OCC read-precondition validation, optional durable prepare
-// WAL persistence, idempotent Prepare/Commit/Abort, and stale prepared-lock
-// expiration.
+// prepare locking, unique-index constraint validation & locking, ordinary
+// mutation coordination, OCC read-precondition validation, optional durable
+// prepare WAL persistence, idempotent Prepare/Commit/Abort, and stale
+// prepared-lock expiration.
 type Shard2PCParticipant struct {
 	mu         sync.Mutex
 	groupID    string
@@ -590,12 +612,16 @@ type Shard2PCParticipant struct {
 	logFile *os.File
 	closed  bool
 
-	nextLSN   uint64
-	nextToken uint64
-	locks     map[string]string
-	prepared  map[string]*shardPreparedTxn
-	committed map[string]uint64
-	aborted   map[string]struct{}
+	nextLSN          uint64
+	nextToken        uint64
+	locks            map[string]string
+	preparedColCount map[string]int
+	uniqueLocks      map[string]string
+	ordinaryKeyLocks map[string]int
+	ordinaryColLocks map[string]int
+	prepared         map[string]*shardPreparedTxn
+	committed        map[string]uint64
+	aborted          map[string]struct{}
 }
 
 // NewShard2PCParticipant constructs a new in-memory per-shard 2PC participant.
@@ -607,25 +633,66 @@ func NewShard2PCParticipant(opts Shard2PCParticipantOptions) *Shard2PCParticipan
 		nowFn = time.Now
 	}
 	return &Shard2PCParticipant{
-		groupID:    opts.GroupID,
-		manager:    opts.Manager,
-		managerFn:  opts.ManagerFn,
-		commitFn:   opts.CommitFn,
-		termFn:     opts.TermFn,
-		isLeaderFn: opts.IsLeaderFn,
-		now:        nowFn,
-		logPath:    opts.PrepareLogPath,
-		locks:      make(map[string]string),
-		prepared:   make(map[string]*shardPreparedTxn),
-		committed:  make(map[string]uint64),
-		aborted:    make(map[string]struct{}),
+		groupID:          opts.GroupID,
+		manager:          opts.Manager,
+		managerFn:        opts.ManagerFn,
+		commitFn:         opts.CommitFn,
+		termFn:           opts.TermFn,
+		isLeaderFn:       opts.IsLeaderFn,
+		now:              nowFn,
+		logPath:          opts.PrepareLogPath,
+		locks:            make(map[string]string),
+		preparedColCount: make(map[string]int),
+		uniqueLocks:      make(map[string]string),
+		ordinaryKeyLocks: make(map[string]int),
+		ordinaryColLocks: make(map[string]int),
+		prepared:         make(map[string]*shardPreparedTxn),
+		committed:        make(map[string]uint64),
+		aborted:          make(map[string]struct{}),
+	}
+}
+
+func buildLockKeysFromWrites(writes []Shard2PCWrite) (keys []string, cols []string) {
+	seen := make(map[string]struct{}, len(writes))
+	keys = make([]string, 0, len(writes))
+	cols = make([]string, 0, len(writes))
+	for _, w := range writes {
+		k := shard2PCLockKey(w.Collection, w.DocumentID)
+		if _, dup := seen[k]; !dup {
+			seen[k] = struct{}{}
+			keys = append(keys, k)
+			cols = append(cols, w.Collection)
+		}
+	}
+	return keys, cols
+}
+
+func (p *Shard2PCParticipant) releasePreparedLocksLocked(txnID string, prep *shardPreparedTxn) {
+	for i, key := range prep.lockKeys {
+		if p.locks[key] == txnID {
+			delete(p.locks, key)
+			if i < len(prep.lockCols) {
+				col := prep.lockCols[i]
+				if p.preparedColCount[col] <= 1 {
+					delete(p.preparedColCount, col)
+				} else {
+					p.preparedColCount[col]--
+				}
+			}
+		}
+	}
+	for _, ukey := range prep.uniqueLockKeys {
+		if p.uniqueLocks[ukey] == txnID {
+			delete(p.uniqueLocks, ukey)
+		}
 	}
 }
 
 // OpenShard2PCParticipant constructs a per-shard 2PC participant and, when
 // opts.PrepareLogPath is non-empty, opens and replays its durable checksummed
-// JSONL prepare WAL so in-doubt prepared transactions, per-key locks, commit
-// tokens, and resolved commit/abort outcomes survive process restarts.
+// JSONL prepare WAL so in-doubt prepared transactions, exact binary per-key
+// locks, unique-index locks, commit tokens, and resolved commit/abort outcomes
+// survive process restarts.
 func OpenShard2PCParticipant(opts Shard2PCParticipantOptions) (*Shard2PCParticipant, error) {
 	p := NewShard2PCParticipant(opts)
 	if opts.PrepareLogPath == "" {
@@ -657,25 +724,27 @@ func OpenShard2PCParticipant(opts Shard2PCParticipantOptions) (*Shard2PCParticip
 			for i, w := range rec.Writes {
 				writes[i] = cloneShard2PCWrite(w)
 			}
-			lockKeys := append([]string(nil), rec.LockKeys...)
-			if len(lockKeys) == 0 && len(writes) > 0 {
-				seen := make(map[string]struct{}, len(writes))
-				for _, w := range writes {
-					k := shard2PCLockKey(w.Collection, w.DocumentID)
-					if _, dup := seen[k]; !dup {
-						seen[k] = struct{}{}
-						lockKeys = append(lockKeys, k)
-					}
-				}
-			}
-			for _, k := range lockKeys {
+			// Always reconstruct lockKeys directly from rec.Writes (where DocumentID
+			// is []byte base64-encoded in JSON) so arbitrary non-UTF-8 binary keys
+			// such as BSON ObjectIDs are preserved losslessly without U+FFFD corruption.
+			lockKeys, lockCols := buildLockKeysFromWrites(writes)
+			for i, k := range lockKeys {
 				p.locks[k] = rec.TxnID
+				p.preparedColCount[lockCols[i]]++
+			}
+			uniqueLockKeys := make([]string, 0, len(rec.UniqueLockKeys))
+			for _, ukBytes := range rec.UniqueLockKeys {
+				uk := string(ukBytes)
+				uniqueLockKeys = append(uniqueLockKeys, uk)
+				p.uniqueLocks[uk] = rec.TxnID
 			}
 			p.prepared[rec.TxnID] = &shardPreparedTxn{
-				receipt:    rec.Receipt,
-				writes:     writes,
-				lockKeys:   lockKeys,
-				preparedAt: rec.PreparedAt,
+				receipt:        rec.Receipt,
+				writes:         writes,
+				lockKeys:       lockKeys,
+				lockCols:       lockCols,
+				uniqueLockKeys: uniqueLockKeys,
+				preparedAt:     rec.PreparedAt,
 			}
 		case twoPCPrepareLogOpCommit:
 			var rec shard2PCCommitLogRecord
@@ -686,11 +755,7 @@ func OpenShard2PCParticipant(opts Shard2PCParticipantOptions) (*Shard2PCParticip
 				p.nextToken = rec.CommitToken
 			}
 			if prep, ok := p.prepared[rec.TxnID]; ok {
-				for _, k := range prep.lockKeys {
-					if p.locks[k] == rec.TxnID {
-						delete(p.locks, k)
-					}
-				}
+				p.releasePreparedLocksLocked(rec.TxnID, prep)
 				delete(p.prepared, rec.TxnID)
 			}
 			p.committed[rec.TxnID] = rec.CommitToken
@@ -700,11 +765,7 @@ func OpenShard2PCParticipant(opts Shard2PCParticipantOptions) (*Shard2PCParticip
 				return fmt.Errorf("%w: decode abort at offset %d: %v", ErrTwoPCCorruptLog, offset, uErr)
 			}
 			if prep, ok := p.prepared[rec.TxnID]; ok {
-				for _, k := range prep.lockKeys {
-					if p.locks[k] == rec.TxnID {
-						delete(p.locks, k)
-					}
-				}
+				p.releasePreparedLocksLocked(rec.TxnID, prep)
 				delete(p.prepared, rec.TxnID)
 			}
 			p.aborted[rec.TxnID] = struct{}{}
@@ -752,11 +813,106 @@ func (p *Shard2PCParticipant) liveManager() *collections.CollectionManager {
 	return p.manager
 }
 
-// Prepare validates leadership, term, per-key prepare locks, OCC read
-// preconditions, and Insert duplicate-key checks, resolves deterministic
-// Phase-2 command kinds, durably fsyncs the prepare record (when configured),
-// and locks all touched keys for txnID. Repeated Prepare calls for the same
-// txnID are idempotent.
+// AcquireOrdinaryMutationGuard coordinates non-transactional mutations against
+// active 2PC prepare locks. It fails with collections.ErrTxnConflict if any
+// target key (or the entire collection when docIDs is empty) is currently
+// locked by a prepared transaction, and holds an in-flight ordinary-mutation
+// guard until the returned release func is called so concurrent Prepare calls
+// cannot race between OCC validation and lock acquisition.
+func (p *Shard2PCParticipant) AcquireOrdinaryMutationGuard(collection string, docIDs [][]byte) (func(), error) {
+	if p == nil || collection == "" {
+		return func() {}, nil
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.closed {
+		return nil, ErrTwoPCStoreClosed
+	}
+
+	if len(docIDs) == 0 {
+		if p.preparedColCount[collection] > 0 {
+			return nil, fmt.Errorf("%w: collection %q has active prepared 2PC locks", collections.ErrTxnConflict, collection)
+		}
+		p.ordinaryColLocks[collection]++
+		var once sync.Once
+		return func() {
+			once.Do(func() {
+				p.mu.Lock()
+				if p.ordinaryColLocks[collection] <= 1 {
+					delete(p.ordinaryColLocks, collection)
+				} else {
+					p.ordinaryColLocks[collection]--
+				}
+				p.mu.Unlock()
+			})
+		}, nil
+	}
+
+	uniqueKeys := make([]string, 0, len(docIDs))
+	seen := make(map[string]struct{}, len(docIDs))
+	for _, id := range docIDs {
+		k := shard2PCLockKey(collection, id)
+		if owner, locked := p.locks[k]; locked {
+			return nil, fmt.Errorf("%w: key %s/%x locked by prepared txn %s", collections.ErrTxnConflict, collection, id, owner)
+		}
+		if _, dup := seen[k]; !dup {
+			seen[k] = struct{}{}
+			uniqueKeys = append(uniqueKeys, k)
+		}
+	}
+	for _, k := range uniqueKeys {
+		p.ordinaryKeyLocks[k]++
+	}
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			p.mu.Lock()
+			for _, k := range uniqueKeys {
+				if p.ordinaryKeyLocks[k] <= 1 {
+					delete(p.ordinaryKeyLocks, k)
+				} else {
+					p.ordinaryKeyLocks[k]--
+				}
+			}
+			p.mu.Unlock()
+		})
+	}, nil
+}
+
+// ListPrepared returns metadata for all currently prepared (non-committing)
+// transactions on this participant, sorted deterministically by (PreparedAt, TxnID).
+func (p *Shard2PCParticipant) ListPrepared() []TwoPCPreparedMeta {
+	if p == nil {
+		return nil
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	out := make([]TwoPCPreparedMeta, 0, len(p.prepared))
+	for txnID, prep := range p.prepared {
+		if prep.committingCh != nil {
+			continue
+		}
+		out = append(out, TwoPCPreparedMeta{
+			TxnID:      txnID,
+			GroupID:    p.groupID,
+			PreparedAt: prep.preparedAt,
+		})
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if !out[i].PreparedAt.Equal(out[j].PreparedAt) {
+			return out[i].PreparedAt.Before(out[j].PreparedAt)
+		}
+		return out[i].TxnID < out[j].TxnID
+	})
+	return out
+}
+
+// Prepare validates leadership, term, per-key prepare locks, ordinary-mutation
+// guards, OCC read preconditions, Insert duplicate-key checks, and unique
+// secondary index constraints, resolves deterministic Phase-2 command kinds,
+// durably fsyncs the prepare record (when configured), and locks all touched
+// primary and unique keys for txnID. Repeated Prepare calls for the same txnID
+// are idempotent.
 func (p *Shard2PCParticipant) Prepare(ctx context.Context, txnID string, expectedTerm uint64, writes []Shard2PCWrite) (Shard2PCPrepareReceipt, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -804,17 +960,15 @@ func (p *Shard2PCParticipant) Prepare(ctx context.Context, txnID string, expecte
 		}, nil
 	}
 
-	// Collect unique lock keys and check for prepare-lock conflicts.
-	seenKeys := make(map[string]struct{}, len(writes))
-	lockKeys := make([]string, 0, len(writes))
-	for _, w := range writes {
-		key := shard2PCLockKey(w.Collection, w.DocumentID)
+	// Collect unique lock keys and check for prepare-lock or in-flight ordinary-mutation conflicts.
+	lockKeys, lockCols := buildLockKeysFromWrites(writes)
+	for i, key := range lockKeys {
+		col := lockCols[i]
 		if owner, locked := p.locks[key]; locked && owner != txnID {
-			return Shard2PCPrepareReceipt{}, fmt.Errorf("%w: key %s/%x locked by txn %s", collections.ErrTxnConflict, w.Collection, w.DocumentID, owner)
+			return Shard2PCPrepareReceipt{}, fmt.Errorf("%w: key %s locked by txn %s", collections.ErrTxnConflict, col, owner)
 		}
-		if _, dup := seenKeys[key]; !dup {
-			seenKeys[key] = struct{}{}
-			lockKeys = append(lockKeys, key)
+		if p.ordinaryKeyLocks[key] > 0 || p.ordinaryColLocks[col] > 0 {
+			return Shard2PCPrepareReceipt{}, fmt.Errorf("%w: key in collection %q has in-flight ordinary mutation", collections.ErrTxnConflict, col)
 		}
 	}
 
@@ -881,6 +1035,13 @@ func (p *Shard2PCParticipant) Prepare(ctx context.Context, txnID string, expecte
 		}
 	}
 
+	// Validate all declared unique secondary indexes against live committed
+	// documents, within-batch writes, and concurrent prepared transactions.
+	uniqueLockKeys, err := p.validateAndCollectUniqueLocksLocked(txnID, mgr, clonedWrites)
+	if err != nil {
+		return Shard2PCPrepareReceipt{}, err
+	}
+
 	nextLSN := p.nextLSN + 1
 	nextToken := p.nextToken + 1
 	receipt := Shard2PCPrepareReceipt{
@@ -893,12 +1054,16 @@ func (p *Shard2PCParticipant) Prepare(ctx context.Context, txnID string, expecte
 
 	// Persist prepare record durably BEFORE acknowledging Phase 1.
 	if p.logFile != nil {
+		ukBytes := make([][]byte, len(uniqueLockKeys))
+		for i, uk := range uniqueLockKeys {
+			ukBytes[i] = []byte(uk)
+		}
 		if err := appendChecksummedJSONL(p.logFile, twoPCPrepareLogOpPrepare, shard2PCPrepareLogRecord{
-			TxnID:      txnID,
-			Receipt:    receipt,
-			Writes:     clonedWrites,
-			LockKeys:   lockKeys,
-			PreparedAt: preparedAt,
+			TxnID:          txnID,
+			Receipt:        receipt,
+			Writes:         clonedWrites,
+			UniqueLockKeys: ukBytes,
+			PreparedAt:     preparedAt,
 		}); err != nil {
 			return Shard2PCPrepareReceipt{}, err
 		}
@@ -906,16 +1071,299 @@ func (p *Shard2PCParticipant) Prepare(ctx context.Context, txnID string, expecte
 
 	p.nextLSN = nextLSN
 	p.nextToken = nextToken
-	for _, key := range lockKeys {
+	for i, key := range lockKeys {
 		p.locks[key] = txnID
+		p.preparedColCount[lockCols[i]]++
+	}
+	for _, ukey := range uniqueLockKeys {
+		p.uniqueLocks[ukey] = txnID
 	}
 	p.prepared[txnID] = &shardPreparedTxn{
-		receipt:    receipt,
-		writes:     clonedWrites,
-		lockKeys:   lockKeys,
-		preparedAt: preparedAt,
+		receipt:        receipt,
+		writes:         clonedWrites,
+		lockKeys:       lockKeys,
+		lockCols:       lockCols,
+		uniqueLockKeys: uniqueLockKeys,
+		preparedAt:     preparedAt,
 	}
 	return receipt, nil
+}
+
+func (p *Shard2PCParticipant) validateAndCollectUniqueLocksLocked(txnID string, mgr *collections.CollectionManager, writes []Shard2PCWrite) ([]string, error) {
+	if mgr == nil || len(writes) == 0 {
+		return nil, nil
+	}
+
+	// Group final logical state per (collection, docID) in this batch so
+	// multiple writes to the same document in one transaction validate against
+	// the document's final state and deletions free their prior unique values.
+	type finalDocState struct {
+		colName string
+		docID   []byte
+		deleted bool
+		doc     []byte
+	}
+	order := make([]string, 0, len(writes))
+	byKey := make(map[string]*finalDocState, len(writes))
+	touchedCols := make(map[string]struct{}, 4)
+	for _, w := range writes {
+		touchedCols[w.Collection] = struct{}{}
+		k := shard2PCLockKey(w.Collection, w.DocumentID)
+		st, ok := byKey[k]
+		if !ok {
+			st = &finalDocState{colName: w.Collection, docID: w.DocumentID}
+			byKey[k] = st
+			order = append(order, k)
+		}
+		if w.Op == Shard2PCWriteDelete {
+			st.deleted = true
+			st.doc = nil
+		} else {
+			st.deleted = false
+			st.doc = w.Document
+		}
+	}
+
+	// Load unique index definitions for touched collections.
+	type colUniqueMeta struct {
+		col    *collections.Collection
+		format collections.DocumentFormat
+		unique []collections.IndexDefinition
+	}
+	colMetas := make(map[string]*colUniqueMeta, len(touchedCols))
+	for colName := range touchedCols {
+		col, err := mgr.OpenCollection(colName)
+		if err != nil {
+			if errors.Is(err, collections.ErrCollectionNotFound) {
+				continue
+			}
+			return nil, err
+		}
+		meta := col.MetaView()
+		var uniqueIdxs []collections.IndexDefinition
+		for _, idx := range meta.Indexes {
+			if idx.Unique {
+				uniqueIdxs = append(uniqueIdxs, idx)
+			}
+		}
+		if len(uniqueIdxs) > 0 {
+			colMetas[colName] = &colUniqueMeta{
+				col:    col,
+				format: meta.Options.DocumentFormat,
+				unique: uniqueIdxs,
+			}
+		}
+	}
+	if len(colMetas) == 0 {
+		return nil, nil
+	}
+
+	// Track which unique keys are claimed by which docID within this batch.
+	batchClaims := make(map[string][]byte)
+	uniqueLockKeys := make([]string, 0, len(order))
+
+	for _, k := range order {
+		st := byKey[k]
+		if st.deleted {
+			continue
+		}
+		cm := colMetas[st.colName]
+		if cm == nil {
+			continue
+		}
+		for _, idx := range cm.unique {
+			fields := uniqueIndexFieldNames(idx)
+			if len(fields) == 0 {
+				continue
+			}
+			vals, present, err := extractDocumentIndexFields(cm.format, st.doc, fields)
+			if err != nil {
+				return nil, err
+			}
+			if !present && idx.Sparse {
+				continue
+			}
+			ukey := formatUniqueIndexLockKey(st.colName, idx.Name, vals)
+
+			// 1. Within-batch duplicate across distinct docIDs.
+			if prevID, dup := batchClaims[ukey]; dup && !bytes.Equal(prevID, st.docID) {
+				return nil, fmt.Errorf("%w: duplicate unique index %q in batch", collections.ErrUniqueIndexConflict, idx.Name)
+			}
+
+			// 2. Concurrent prepared transaction unique-key reservation.
+			if owner, locked := p.uniqueLocks[ukey]; locked && owner != txnID {
+				return nil, fmt.Errorf("%w: unique index %q locked by prepared txn %s", collections.ErrUniqueIndexConflict, idx.Name, owner)
+			}
+
+			// 3. Live committed secondary index lookup (single-field unique index).
+			if len(fields) == 1 && present && vals[0] != nil {
+				existingIDs, _, lookupErr := cm.col.FindByIndexValueLimit(idx.Name, vals[0], 2)
+				if lookupErr != nil {
+					return nil, lookupErr
+				}
+				for _, eid := range existingIDs {
+					if bytes.Equal(eid, st.docID) {
+						continue
+					}
+					// If eid is deleted or updated to a different value in this same batch, no conflict.
+					if other, inBatch := byKey[shard2PCLockKey(st.colName, eid)]; inBatch {
+						if other.deleted {
+							continue
+						}
+						otherVals, otherPresent, _ := extractDocumentIndexFields(cm.format, other.doc, fields)
+						if !otherPresent && idx.Sparse {
+							continue
+						}
+						if formatUniqueIndexLockKey(st.colName, idx.Name, otherVals) != ukey {
+							continue
+						}
+					}
+					return nil, fmt.Errorf("%w: unique index %q conflicts with existing document", collections.ErrUniqueIndexConflict, idx.Name)
+				}
+			}
+
+			if _, seen := batchClaims[ukey]; !seen {
+				batchClaims[ukey] = st.docID
+				uniqueLockKeys = append(uniqueLockKeys, ukey)
+			}
+		}
+	}
+	return uniqueLockKeys, nil
+}
+
+func uniqueIndexFieldNames(idx collections.IndexDefinition) []string {
+	if len(idx.Components) > 0 {
+		out := make([]string, 0, len(idx.Components))
+		for _, c := range idx.Components {
+			if c.Field != "" {
+				out = append(out, c.Field)
+			}
+		}
+		if len(out) > 0 {
+			return out
+		}
+	}
+	if idx.Field != "" {
+		return []string{idx.Field}
+	}
+	return nil
+}
+
+func extractDocumentIndexFields(format collections.DocumentFormat, doc []byte, fields []string) ([]any, bool, error) {
+	vals := make([]any, len(fields))
+	allPresent := true
+	switch format {
+	case collections.DocumentFormatBSON:
+		raw := bson.Raw(doc)
+		for i, field := range fields {
+			rv := raw.Lookup(strings.Split(field, ".")...)
+			if rv.IsZero() || rv.Type == bson.TypeNull || rv.Type == bson.TypeUndefined {
+				allPresent = false
+				vals[i] = nil
+				continue
+			}
+			v, ok := decodeBSONScalarIndexValue(rv)
+			if !ok {
+				allPresent = false
+				vals[i] = nil
+				continue
+			}
+			vals[i] = v
+		}
+		return vals, allPresent, nil
+	default:
+		var m map[string]any
+		if err := json.Unmarshal(doc, &m); err != nil {
+			return nil, false, err
+		}
+		for i, field := range fields {
+			v, ok := lookupJSONFieldPath(m, strings.Split(field, "."))
+			if !ok || v == nil {
+				allPresent = false
+				vals[i] = nil
+				continue
+			}
+			vals[i] = normalizeJSONScalarIndexValue(v)
+		}
+		return vals, allPresent, nil
+	}
+}
+
+func decodeBSONScalarIndexValue(rv bson.RawValue) (any, bool) {
+	switch rv.Type {
+	case bson.TypeString:
+		return rv.StringValue(), true
+	case bson.TypeInt32:
+		return int64(rv.Int32()), true
+	case bson.TypeInt64:
+		return rv.Int64(), true
+	case bson.TypeDouble:
+		return rv.Double(), true
+	case bson.TypeBoolean:
+		return rv.Boolean(), true
+	case bson.TypeObjectID:
+		return rv.ObjectID().Hex(), true
+	default:
+		return rv.String(), true
+	}
+}
+
+func lookupJSONFieldPath(m map[string]any, parts []string) (any, bool) {
+	var cur any = m
+	for _, p := range parts {
+		obj, ok := cur.(map[string]any)
+		if !ok {
+			return nil, false
+		}
+		next, exists := obj[p]
+		if !exists {
+			return nil, false
+		}
+		cur = next
+	}
+	return cur, true
+}
+
+func normalizeJSONScalarIndexValue(v any) any {
+	switch n := v.(type) {
+	case float64:
+		if math.Trunc(n) == n && n >= math.MinInt64 && n <= math.MaxInt64 {
+			return int64(n)
+		}
+		return n
+	default:
+		return v
+	}
+}
+
+func formatUniqueIndexLockKey(colName, indexName string, vals []any) string {
+	var b strings.Builder
+	b.WriteString(colName)
+	b.WriteByte(0)
+	b.WriteString(indexName)
+	for _, v := range vals {
+		b.WriteByte(0)
+		switch x := v.(type) {
+		case nil:
+			b.WriteString("N:")
+		case string:
+			b.WriteString("S:")
+			b.WriteString(x)
+		case int64:
+			b.WriteString("I:")
+			b.WriteString(strconv.FormatInt(x, 10))
+		case float64:
+			b.WriteString("F:")
+			b.WriteString(strconv.FormatFloat(x, 'g', -1, 64))
+		case bool:
+			b.WriteString("B:")
+			b.WriteString(strconv.FormatBool(x))
+		default:
+			b.WriteString("V:")
+			b.WriteString(fmt.Sprint(x))
+		}
+	}
+	return b.String()
 }
 
 func readLiveCollectionDoc(mgr *collections.CollectionManager, colName string, docID []byte) ([]byte, bool, error) {
@@ -938,8 +1386,8 @@ func readLiveCollectionDoc(mgr *collections.CollectionManager, colName string, d
 
 // Commit validates commitToken, applies the prepared writes via CommitFn (or
 // CollectionManager atomic Transaction when CommitFn is nil), releases prepare
-// locks, and records txnID as committed (durably when PrepareLogPath is set).
-// Safe for concurrent idempotent retries.
+// and unique locks, and records txnID as committed (durably when PrepareLogPath
+// is set). Safe for concurrent idempotent retries.
 func (p *Shard2PCParticipant) Commit(ctx context.Context, txnID string, commitToken uint64) error {
 	if ctx == nil {
 		ctx = context.Background()
@@ -1027,11 +1475,7 @@ func (p *Shard2PCParticipant) Commit(ctx context.Context, txnID string, commitTo
 				return logErr
 			}
 		}
-		for _, key := range prep.lockKeys {
-			if p.locks[key] == txnID {
-				delete(p.locks, key)
-			}
-		}
+		p.releasePreparedLocksLocked(txnID, prep)
 		delete(p.prepared, txnID)
 		p.committed[txnID] = prep.receipt.CommitToken
 		p.mu.Unlock()
@@ -1098,8 +1542,9 @@ func applyShard2PCWritesToManager(ctx context.Context, mgr *collections.Collecti
 	return tx.Commit(ctx)
 }
 
-// Abort releases all prepare locks held by txnID and discards its prepared
-// writes. Idempotent; returns ErrTwoPCAlreadyCommitted if txnID already committed.
+// Abort releases all prepare and unique locks held by txnID and discards its
+// prepared writes. Idempotent; returns ErrTwoPCAlreadyCommitted if txnID
+// already committed.
 func (p *Shard2PCParticipant) Abort(ctx context.Context, txnID string) error {
 	if ctx == nil {
 		ctx = context.Background()
@@ -1145,11 +1590,7 @@ func (p *Shard2PCParticipant) Abort(ctx context.Context, txnID string) error {
 					return logErr
 				}
 			}
-			for _, key := range prep.lockKeys {
-				if p.locks[key] == txnID {
-					delete(p.locks, key)
-				}
-			}
+			p.releasePreparedLocksLocked(txnID, prep)
 			delete(p.prepared, txnID)
 		} else if p.logFile != nil {
 			if logErr := appendChecksummedJSONL(p.logFile, twoPCPrepareLogOpAbort, shard2PCAbortLogRecord{
@@ -1167,7 +1608,7 @@ func (p *Shard2PCParticipant) Abort(ctx context.Context, txnID string) error {
 }
 
 // AbortStalePrepared aborts all prepared transactions whose age is >= maxAge
-// and that are not currently mid-commit, releasing their prepare locks.
+// and that are not currently mid-commit, releasing their prepare and unique locks.
 func (p *Shard2PCParticipant) AbortStalePrepared(maxAge time.Duration) []string {
 	if maxAge < 0 {
 		maxAge = 0
@@ -1192,11 +1633,7 @@ func (p *Shard2PCParticipant) AbortStalePrepared(maxAge time.Duration) []string 
 					continue
 				}
 			}
-			for _, key := range prep.lockKeys {
-				if p.locks[key] == txnID {
-					delete(p.locks, key)
-				}
-			}
+			p.releasePreparedLocksLocked(txnID, prep)
 			delete(p.prepared, txnID)
 			p.aborted[txnID] = struct{}{}
 			aborted = append(aborted, txnID)
@@ -1229,29 +1666,54 @@ type TwoPCParticipantDriver interface {
 	AbortShard(ctx context.Context, txnID, groupID string) error
 }
 
+// TwoPCPreparedLister optionally enumerates in-doubt prepared transactions
+// across all registered shard participants so TwoPCRecoveryReaper can perform
+// decision-aware orphan-prepare recovery when a coordinator crashes between
+// Phase-1 prepare and RecordDecision.
+type TwoPCPreparedLister interface {
+	ListPreparedShards() []TwoPCPreparedMeta
+}
+
 // TwoPCRecoveryReaperOptions configures a TwoPCRecoveryReaper.
 type TwoPCRecoveryReaperOptions struct {
-	Store       *TwoPCCoordinatorStore
-	Driver      TwoPCParticipantDriver
-	Interval    time.Duration
-	StepTimeout time.Duration
-	OnError     func(txnID, groupID string, err error)
+	Store  *TwoPCCoordinatorStore
+	Driver TwoPCParticipantDriver
+	// PreparedLister optionally lists currently prepared transactions across
+	// participants for orphan-prepare recovery. When nil, the reaper uses
+	// Driver if it implements TwoPCPreparedLister.
+	PreparedLister TwoPCPreparedLister
+	Interval       time.Duration
+	StepTimeout    time.Duration
+	// OrphanAbortAge is the minimum age before an undecided prepared transaction
+	// (no record in Store) is fenced with a durable DecisionAbort and aborted.
+	// Defaults to 30s when <= 0.
+	OrphanAbortAge time.Duration
+	// Now optionally overrides wall-clock time for deterministic orphan tests.
+	Now     func() time.Time
+	OnError func(txnID, groupID string, err error)
 }
 
 const (
-	defaultTwoPCReaperInterval    = 100 * time.Millisecond
-	defaultTwoPCReaperStepTimeout = 5 * time.Second
+	defaultTwoPCReaperInterval       = 100 * time.Millisecond
+	defaultTwoPCReaperStepTimeout    = 5 * time.Second
+	defaultTwoPCReaperOrphanAbortAge = 30 * time.Second
 )
 
 // TwoPCRecoveryReaper periodically scans TwoPCCoordinatorStore.PendingRecoveries
 // and asynchronously drives unresolved DecisionCommit / DecisionAbort records to
 // convergence across all participants, calling MarkResolved once converged.
+// When a TwoPCPreparedLister is available, it also performs decision-aware
+// orphan-prepare recovery for prepared transactions older than OrphanAbortAge
+// that lack any coordinator decision (fencing with durable DecisionAbort first).
 type TwoPCRecoveryReaper struct {
-	store       *TwoPCCoordinatorStore
-	driver      TwoPCParticipantDriver
-	interval    time.Duration
-	stepTimeout time.Duration
-	onError     func(txnID, groupID string, err error)
+	store          *TwoPCCoordinatorStore
+	driver         TwoPCParticipantDriver
+	preparedLister TwoPCPreparedLister
+	interval       time.Duration
+	stepTimeout    time.Duration
+	orphanAbortAge time.Duration
+	now            func() time.Time
+	onError        func(txnID, groupID string, err error)
 
 	mu      sync.Mutex
 	started bool
@@ -1276,12 +1738,29 @@ func NewTwoPCRecoveryReaper(opts TwoPCRecoveryReaperOptions) (*TwoPCRecoveryReap
 	if stepTimeout <= 0 {
 		stepTimeout = defaultTwoPCReaperStepTimeout
 	}
+	orphanAge := opts.OrphanAbortAge
+	if orphanAge <= 0 {
+		orphanAge = defaultTwoPCReaperOrphanAbortAge
+	}
+	nowFn := opts.Now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	lister := opts.PreparedLister
+	if lister == nil {
+		if dl, ok := opts.Driver.(TwoPCPreparedLister); ok {
+			lister = dl
+		}
+	}
 	return &TwoPCRecoveryReaper{
-		store:       opts.Store,
-		driver:      opts.Driver,
-		interval:    interval,
-		stepTimeout: stepTimeout,
-		onError:     opts.OnError,
+		store:          opts.Store,
+		driver:         opts.Driver,
+		preparedLister: lister,
+		interval:       interval,
+		stepTimeout:    stepTimeout,
+		orphanAbortAge: orphanAge,
+		now:            nowFn,
+		onError:        opts.OnError,
 	}, nil
 }
 
@@ -1326,7 +1805,8 @@ func (r *TwoPCRecoveryReaper) loop(ctx context.Context) {
 }
 
 // RunOnce executes a single recovery sweep across all pending decisions in the
-// store and returns the number of transactions resolved during this sweep.
+// store plus decision-aware orphan-prepare recovery for undecided stale
+// prepared transactions, returning the number of transactions resolved.
 func (r *TwoPCRecoveryReaper) RunOnce(ctx context.Context) int {
 	if r == nil || r.store == nil || r.driver == nil {
 		return 0
@@ -1334,8 +1814,10 @@ func (r *TwoPCRecoveryReaper) RunOnce(ctx context.Context) int {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	pending := r.store.PendingRecoveries()
 	resolved := 0
+
+	// 1. Drive all durably recorded pending decisions to convergence.
+	pending := r.store.PendingRecoveries()
 	for _, rec := range pending {
 		if ctx.Err() != nil {
 			break
@@ -1371,6 +1853,95 @@ func (r *TwoPCRecoveryReaper) RunOnce(ctx context.Context) int {
 		}
 		cancel()
 	}
+
+	// 2. Decision-aware orphan-prepare recovery: fence stale prepared
+	// transactions that have NO coordinator decision with a durable DecisionAbort
+	// before aborting participants. Never abort a txn with an existing decision.
+	if r.preparedLister != nil && ctx.Err() == nil {
+		type orphanGroup struct {
+			txnID      string
+			earliestAt time.Time
+			groups     map[string]struct{}
+		}
+		byTxn := make(map[string]*orphanGroup)
+		for _, meta := range r.preparedLister.ListPreparedShards() {
+			if meta.TxnID == "" || meta.GroupID == "" {
+				continue
+			}
+			og, ok := byTxn[meta.TxnID]
+			if !ok {
+				og = &orphanGroup{
+					txnID:      meta.TxnID,
+					earliestAt: meta.PreparedAt,
+					groups:     make(map[string]struct{}),
+				}
+				byTxn[meta.TxnID] = og
+			} else if meta.PreparedAt.Before(og.earliestAt) {
+				og.earliestAt = meta.PreparedAt
+			}
+			og.groups[meta.GroupID] = struct{}{}
+		}
+
+		now := r.now()
+		txnIDs := make([]string, 0, len(byTxn))
+		for id := range byTxn {
+			txnIDs = append(txnIDs, id)
+		}
+		sort.Strings(txnIDs)
+
+		for _, txnID := range txnIDs {
+			if ctx.Err() != nil {
+				break
+			}
+			og := byTxn[txnID]
+			if now.Sub(og.earliestAt) < r.orphanAbortAge {
+				continue
+			}
+			// Check coordinator store: if a durable decision already exists
+			// (especially DecisionCommit), NEVER abort as an orphan!
+			if _, exists := r.store.LookupDecision(txnID); exists {
+				continue
+			}
+
+			groupIDs := make([]string, 0, len(og.groups))
+			for gid := range og.groups {
+				groupIDs = append(groupIDs, gid)
+			}
+			sort.Strings(groupIDs)
+			parts := make([]TwoPCParticipant, len(groupIDs))
+			for i, gid := range groupIDs {
+				parts[i] = TwoPCParticipant{GroupID: gid}
+			}
+
+			stepCtx, cancel := context.WithTimeout(ctx, r.stepTimeout)
+			// Fence any late DecisionCommit by persisting DecisionAbort FIRST.
+			if err := r.store.RecordDecision(stepCtx, txnID, DecisionAbort, parts); err != nil {
+				if !errors.Is(err, ErrTwoPCConflictingDecision) && r.onError != nil {
+					r.onError(txnID, "", err)
+				}
+				cancel()
+				continue
+			}
+			allOK := true
+			for _, gid := range groupIDs {
+				if err := r.driver.AbortShard(stepCtx, txnID, gid); err != nil && !errors.Is(err, ErrTwoPCNotPrepared) {
+					allOK = false
+					if r.onError != nil {
+						r.onError(txnID, gid, err)
+					}
+				}
+			}
+			if allOK {
+				if err := r.store.MarkResolved(stepCtx, txnID); err == nil {
+					resolved++
+				} else if r.onError != nil {
+					r.onError(txnID, "", err)
+				}
+			}
+			cancel()
+		}
+	}
+
 	return resolved
 }
 

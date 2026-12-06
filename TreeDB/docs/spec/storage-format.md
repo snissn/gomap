@@ -6009,7 +6009,7 @@ Every line is a newline-terminated JSON object:
 
 ### Participant prepare log (`Shard2PCParticipant`)
 
-- `op: "prepare"` — payload `{"txn_id","receipt","writes","lock_keys","prepared_at"}`.
+- `op: "prepare"` — payload `{"txn_id","receipt","writes","unique_lock_keys","prepared_at"}` (primary per-key locks are reconstructed losslessly on replay from base64-encoded binary `writes[].document_id` bytes; `unique_lock_keys` are base64 byte arrays).
   `Prepare` resolves each write's deterministic Phase-2 Raft command kind
   (`resolved_op`: insert vs. replace vs. delete) once against live shard state,
   appends the prepare record, and calls `file.Sync()` **before** returning the

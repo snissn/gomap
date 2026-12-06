@@ -610,3 +610,353 @@ func TestTwoPCShardParticipant_DurablePrepareLogReloadAndResolvedOp(t *testing.T
 		t.Fatalf("post-restart Abort of committed txn: got %v, want ErrTwoPCAlreadyCommitted", err)
 	}
 }
+
+func TestTwoPCShardParticipant_BinaryLockKeysSurvivePrepareLogReopen(t *testing.T) {
+	ctx := context.Background()
+	mgr := openTestCollectionManagerForTwoPC(t)
+	if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+		Name:    "app.bin",
+		Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatJSON},
+	}); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+
+	prepLog := filepath.Join(t.TempDir(), "participant-bin.jsonl")
+	p1, err := OpenShard2PCParticipant(Shard2PCParticipantOptions{
+		GroupID:        "group-a",
+		PrepareLogPath: prepLog,
+		Manager:        mgr,
+	})
+	if err != nil {
+		t.Fatalf("OpenShard2PCParticipant p1: %v", err)
+	}
+
+	binKey1 := []byte{0xff, 0xfe, 0x00, 0x80}
+	binKey2 := []byte{0xff, 0xfe, 0x00, 0x81}
+
+	rcpt, err := p1.Prepare(ctx, "txn-bin-1", 1, []Shard2PCWrite{{
+		Collection: "app.bin",
+		DocumentID: binKey1,
+		Document:   []byte(`{"v":1}`),
+		Op:         Shard2PCWriteInsert,
+	}})
+	if err != nil {
+		t.Fatalf("Prepare binKey1: %v", err)
+	}
+	if err := p1.Close(); err != nil {
+		t.Fatalf("Close p1: %v", err)
+	}
+
+	// Reopen from disk: binary lock key must be reconstructed losslessly from rec.Writes.
+	p2, err := OpenShard2PCParticipant(Shard2PCParticipantOptions{
+		GroupID:        "group-a",
+		PrepareLogPath: prepLog,
+		Manager:        mgr,
+	})
+	if err != nil {
+		t.Fatalf("OpenShard2PCParticipant p2: %v", err)
+	}
+	defer func() { _ = p2.Close() }()
+
+	// Conflicting prepare on exact same non-UTF-8 binary key MUST fail with ErrTxnConflict.
+	if _, err := p2.Prepare(ctx, "txn-bin-conflict", 1, []Shard2PCWrite{{
+		Collection: "app.bin",
+		DocumentID: binKey1,
+		Document:   []byte(`{"v":2}`),
+		Op:         Shard2PCWriteInsert,
+	}}); !errors.Is(err, collections.ErrTxnConflict) {
+		t.Fatalf("expected ErrTxnConflict for binary key after reopen, got %v", err)
+	}
+
+	// Distinct non-UTF-8 binary key with different trailing byte MUST NOT collide (no U+FFFD aliasing).
+	if _, err := p2.Prepare(ctx, "txn-bin-other", 1, []Shard2PCWrite{{
+		Collection: "app.bin",
+		DocumentID: binKey2,
+		Document:   []byte(`{"v":3}`),
+		Op:         Shard2PCWriteInsert,
+	}}); err != nil {
+		t.Fatalf("expected distinct binary key binKey2 to prepare cleanly, got %v", err)
+	}
+
+	// Committing txn-bin-1 releases binKey1 cleanly.
+	if err := p2.Commit(ctx, "txn-bin-1", rcpt.CommitToken); err != nil {
+		t.Fatalf("Commit txn-bin-1: %v", err)
+	}
+	if _, err := p2.Prepare(ctx, "txn-bin-after-commit", 1, []Shard2PCWrite{{
+		Collection: "app.bin",
+		DocumentID: binKey1,
+		Document:   []byte(`{"v":4}`),
+		Op:         Shard2PCWritePut,
+	}}); err != nil {
+		t.Fatalf("expected binKey1 to be unlocked after commit, got %v", err)
+	}
+	if err := p2.Abort(ctx, "txn-bin-other"); err != nil {
+		t.Fatalf("cleanup abort other: %v", err)
+	}
+	if err := p2.Abort(ctx, "txn-bin-after-commit"); err != nil {
+		t.Fatalf("cleanup abort after-commit: %v", err)
+	}
+}
+
+type orphanTestDriver struct {
+	participants map[string]*Shard2PCParticipant
+}
+
+func (d *orphanTestDriver) CommitShard(ctx context.Context, txnID, groupID string, commitToken uint64) error {
+	return d.participants[groupID].Commit(ctx, txnID, commitToken)
+}
+
+func (d *orphanTestDriver) AbortShard(ctx context.Context, txnID, groupID string) error {
+	return d.participants[groupID].Abort(ctx, txnID)
+}
+
+func (d *orphanTestDriver) ListPreparedShards() []TwoPCPreparedMeta {
+	var out []TwoPCPreparedMeta
+	for _, p := range d.participants {
+		out = append(out, p.ListPrepared()...)
+	}
+	return out
+}
+
+func TestTwoPCRecoveryReaper_OrphanPreparedFencedWithDecisionAbortAndCommitNeverAborted(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	coordLog := filepath.Join(dir, "coord.jsonl")
+	prepLog := filepath.Join(dir, "part-a.jsonl")
+
+	mgr := openTestCollectionManagerForTwoPC(t)
+	if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+		Name:    "app.orphan",
+		Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatJSON},
+	}); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+
+	var clockMu sync.Mutex
+	now := time.Date(2026, 12, 6, 15, 0, 0, 0, time.UTC)
+	nowFn := func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return now
+	}
+	advanceClock := func(d time.Duration) {
+		clockMu.Lock()
+		now = now.Add(d)
+		clockMu.Unlock()
+	}
+
+	// 1. Participant prepares txn-orphan (coordinator crashes BEFORE RecordDecision)
+	//    and prepares txn-decided-commit (coordinator DOES record DecisionCommit).
+	p1, err := OpenShard2PCParticipant(Shard2PCParticipantOptions{
+		GroupID:        "group-a",
+		PrepareLogPath: prepLog,
+		Manager:        mgr,
+		Now:            nowFn,
+	})
+	if err != nil {
+		t.Fatalf("OpenShard2PCParticipant p1: %v", err)
+	}
+	if _, err := p1.Prepare(ctx, "txn-orphan", 1, []Shard2PCWrite{{
+		Collection: "app.orphan",
+		DocumentID: []byte("k-orphan"),
+		Document:   []byte(`{"_id":"k-orphan","v":1}`),
+		Op:         Shard2PCWriteInsert,
+	}}); err != nil {
+		t.Fatalf("Prepare txn-orphan: %v", err)
+	}
+	rcptCommit, err := p1.Prepare(ctx, "txn-decided-commit", 1, []Shard2PCWrite{{
+		Collection: "app.orphan",
+		DocumentID: []byte("k-commit"),
+		Document:   []byte(`{"_id":"k-commit","v":2}`),
+		Op:         Shard2PCWriteInsert,
+	}})
+	if err != nil {
+		t.Fatalf("Prepare txn-decided-commit: %v", err)
+	}
+	if err := p1.Close(); err != nil {
+		t.Fatalf("Close p1: %v", err)
+	}
+
+	store1, err := OpenTwoPCCoordinatorStore(coordLog)
+	if err != nil {
+		t.Fatalf("OpenTwoPCCoordinatorStore store1: %v", err)
+	}
+	// Only record DecisionCommit for txn-decided-commit; txn-orphan has NO decision!
+	if err := store1.RecordDecision(ctx, "txn-decided-commit", DecisionCommit, []TwoPCParticipant{{
+		GroupID:     "group-a",
+		Term:        rcptCommit.Term,
+		PrepareLSN:  rcptCommit.PrepareLSN,
+		CommitToken: rcptCommit.CommitToken,
+	}}); err != nil {
+		t.Fatalf("RecordDecision commit: %v", err)
+	}
+	if err := store1.Close(); err != nil {
+		t.Fatalf("Close store1: %v", err)
+	}
+
+	// Advance clock well past OrphanAbortAge (60s > 10s).
+	advanceClock(60 * time.Second)
+
+	// Reopen both coordinator store and participant from disk.
+	store2, err := OpenTwoPCCoordinatorStore(coordLog)
+	if err != nil {
+		t.Fatalf("reopen store2: %v", err)
+	}
+	defer func() { _ = store2.Close() }()
+
+	p2, err := OpenShard2PCParticipant(Shard2PCParticipantOptions{
+		GroupID:        "group-a",
+		PrepareLogPath: prepLog,
+		Manager:        mgr,
+		Now:            nowFn,
+	})
+	if err != nil {
+		t.Fatalf("reopen p2: %v", err)
+	}
+	defer func() { _ = p2.Close() }()
+
+	driver := &orphanTestDriver{participants: map[string]*Shard2PCParticipant{"group-a": p2}}
+	reaper, err := NewTwoPCRecoveryReaper(TwoPCRecoveryReaperOptions{
+		Store:          store2,
+		Driver:         driver,
+		OrphanAbortAge: 10 * time.Second,
+		Now:            nowFn,
+	})
+	if err != nil {
+		t.Fatalf("NewTwoPCRecoveryReaper: %v", err)
+	}
+
+	resolved := reaper.RunOnce(ctx)
+	if resolved != 2 {
+		t.Fatalf("RunOnce resolved=%d, want 2 (1 commit + 1 fenced orphan abort)", resolved)
+	}
+
+	// Verify txn-orphan was durably fenced with DecisionAbort so any late DecisionCommit fails closed!
+	recOrphan, ok := store2.LookupDecision("txn-orphan")
+	if !ok || recOrphan.Decision != DecisionAbort || !recOrphan.Resolved {
+		t.Fatalf("expected txn-orphan durably fenced as resolved DecisionAbort, got ok=%v rec=%+v", ok, recOrphan)
+	}
+	if err := store2.RecordDecision(ctx, "txn-orphan", DecisionCommit, []TwoPCParticipant{{GroupID: "group-a"}}); !errors.Is(err, ErrTwoPCConflictingDecision) {
+		t.Fatalf("late DecisionCommit after orphan fence: got %v, want ErrTwoPCConflictingDecision", err)
+	}
+
+	// Verify txn-decided-commit was NEVER aborted and actually committed!
+	col, err := mgr.OpenCollection("app.orphan")
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+	if doc, found, err := col.GetInto([]byte("k-commit"), nil); err != nil || !found || string(doc) != `{"_id":"k-commit","v":2}` {
+		t.Fatalf("k-commit should be committed: found=%v doc=%q err=%v", found, doc, err)
+	}
+	if _, found, err := col.GetInto([]byte("k-orphan"), nil); err != nil || found {
+		t.Fatalf("k-orphan should NOT exist after orphan abort: found=%v err=%v", found, err)
+	}
+	if p2.PreparedCount() != 0 || p2.LockedKeyCount() != 0 {
+		t.Fatalf("expected 0 prepared/locks after orphan recovery, got %d/%d", p2.PreparedCount(), p2.LockedKeyCount())
+	}
+}
+
+func TestTwoPCShardParticipant_UniqueIndexConflictAtPrepare(t *testing.T) {
+	ctx := context.Background()
+	mgr := openTestCollectionManagerForTwoPC(t)
+
+	if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+		Name:    "app.users",
+		Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatJSON},
+		Indexes: []collections.IndexDefinition{{
+			Name:      "idx_email_unique",
+			Field:     "email",
+			ValueType: collections.IndexValueString,
+			Unique:    true,
+		}},
+	}); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection("app.users")
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+	if _, err := col.Insert([]byte("u1"), []byte(`{"_id":"u1","email":"alice@example.com"}`)); err != nil {
+		t.Fatalf("seed u1: %v", err)
+	}
+
+	p := NewShard2PCParticipant(Shard2PCParticipantOptions{
+		GroupID: "group-a",
+		Manager: mgr,
+	})
+
+	// 1. Conflict against already-committed document fails at Phase-1 Prepare.
+	if _, err := p.Prepare(ctx, "txn-u-committed", 1, []Shard2PCWrite{{
+		Collection: "app.users",
+		DocumentID: []byte("u2"),
+		Document:   []byte(`{"_id":"u2","email":"alice@example.com"}`),
+		Op:         Shard2PCWriteInsert,
+	}}); !errors.Is(err, collections.ErrUniqueIndexConflict) {
+		t.Fatalf("committed unique conflict: got %v, want ErrUniqueIndexConflict", err)
+	}
+
+	// 2. Updating the SAME document with its own existing unique email is allowed.
+	if _, err := p.Prepare(ctx, "txn-u-self", 1, []Shard2PCWrite{{
+		Collection: "app.users",
+		DocumentID: []byte("u1"),
+		Document:   []byte(`{"_id":"u1","email":"alice@example.com","role":"admin"}`),
+		Op:         Shard2PCWriteUpdate,
+	}}); err != nil {
+		t.Fatalf("self-update keeping own unique email should succeed, got %v", err)
+	}
+	if err := p.Abort(ctx, "txn-u-self"); err != nil {
+		t.Fatalf("abort txn-u-self: %v", err)
+	}
+
+	// 3. Within-batch duplicate unique value across distinct docIDs fails at Phase-1 Prepare.
+	if _, err := p.Prepare(ctx, "txn-u-batch", 1, []Shard2PCWrite{
+		{
+			Collection: "app.users",
+			DocumentID: []byte("u3"),
+			Document:   []byte(`{"_id":"u3","email":"bob@example.com"}`),
+			Op:         Shard2PCWriteInsert,
+		},
+		{
+			Collection: "app.users",
+			DocumentID: []byte("u4"),
+			Document:   []byte(`{"_id":"u4","email":"bob@example.com"}`),
+			Op:         Shard2PCWriteInsert,
+		},
+	}); !errors.Is(err, collections.ErrUniqueIndexConflict) {
+		t.Fatalf("within-batch unique conflict: got %v, want ErrUniqueIndexConflict", err)
+	}
+
+	// 4. Concurrent prepared transaction unique-key conflict fails at Phase-1 Prepare,
+	//    and succeeds once the first transaction aborts.
+	if _, err := p.Prepare(ctx, "txn-u-conc-1", 1, []Shard2PCWrite{{
+		Collection: "app.users",
+		DocumentID: []byte("u5"),
+		Document:   []byte(`{"_id":"u5","email":"carol@example.com"}`),
+		Op:         Shard2PCWriteInsert,
+	}}); err != nil {
+		t.Fatalf("Prepare txn-u-conc-1: %v", err)
+	}
+	if _, err := p.Prepare(ctx, "txn-u-conc-2", 1, []Shard2PCWrite{{
+		Collection: "app.users",
+		DocumentID: []byte("u6"),
+		Document:   []byte(`{"_id":"u6","email":"carol@example.com"}`),
+		Op:         Shard2PCWriteInsert,
+	}}); !errors.Is(err, collections.ErrUniqueIndexConflict) {
+		t.Fatalf("concurrent prepared unique conflict: got %v, want ErrUniqueIndexConflict", err)
+	}
+	if err := p.Abort(ctx, "txn-u-conc-1"); err != nil {
+		t.Fatalf("Abort txn-u-conc-1: %v", err)
+	}
+	rcpt2, err := p.Prepare(ctx, "txn-u-conc-2", 1, []Shard2PCWrite{{
+		Collection: "app.users",
+		DocumentID: []byte("u6"),
+		Document:   []byte(`{"_id":"u6","email":"carol@example.com"}`),
+		Op:         Shard2PCWriteInsert,
+	}})
+	if err != nil {
+		t.Fatalf("Prepare txn-u-conc-2 after abort should succeed, got %v", err)
+	}
+	if err := p.Commit(ctx, "txn-u-conc-2", rcpt2.CommitToken); err != nil {
+		t.Fatalf("Commit txn-u-conc-2: %v", err)
+	}
+}
