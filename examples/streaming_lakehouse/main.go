@@ -361,7 +361,7 @@ func (l *Lakehouse) IngestTickBatch(ticks []Tick) ([]Candle, error) {
 			return nil, err
 		}
 		updatedCandles = append(updatedCandles, c)
-		candleIDs = append(candleIDs, []byte(fmt.Sprintf("%s-%020d-%06d", c.ProductID, c.MinuteStart, c.Ticks)))
+		candleIDs = append(candleIDs, []byte(fmt.Sprintf("%s-%020d", c.ProductID, c.MinuteStart)))
 		candleDocs = append(candleDocs, b)
 	}
 
@@ -384,14 +384,40 @@ func (l *Lakehouse) IngestTickBatch(ticks []Tick) ([]Candle, error) {
 		return nil, fmt.Errorf("write hot batch: %w", err)
 	}
 
-	if _, err := l.ticksCol.InsertBatch(tickIDs, tickDocs); err != nil {
-		return nil, fmt.Errorf("column store ticks InsertBatch: %w", err)
+	if err := upsertCollectionDocs(l.ticksCol, tickIDs, tickDocs); err != nil {
+		return nil, fmt.Errorf("ticks upsert: %w", err)
 	}
-	if _, err := l.candlesCol.InsertBatch(candleIDs, candleDocs); err != nil {
-		return nil, fmt.Errorf("column store candles_1m InsertBatch: %w", err)
+	if err := upsertCollectionDocs(l.candlesCol, candleIDs, candleDocs); err != nil {
+		return nil, fmt.Errorf("candles_1m upsert: %w", err)
 	}
 
 	return updatedCandles, nil
+}
+
+// upsertCollectionDocs updates existing documents in place via Replace and
+// bulk-inserts any unseen document IDs via InsertBatch so repeated runs and
+// incremental candle/pattern refreshes are idempotent.
+func upsertCollectionDocs(col *collections.Collection, ids, docs [][]byte) error {
+	if len(ids) == 0 {
+		return nil
+	}
+	var newIDs, newDocs [][]byte
+	for i := range ids {
+		matched, err := col.Replace(ids[i], docs[i])
+		if err != nil {
+			return err
+		}
+		if !matched {
+			newIDs = append(newIDs, ids[i])
+			newDocs = append(newDocs, docs[i])
+		}
+	}
+	if len(newIDs) > 0 {
+		if _, err := col.InsertBatch(newIDs, newDocs); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // SealForObjectStore runs an explicit Checkpoint on ingestDB so all buffered
@@ -526,21 +552,32 @@ func (l *Lakehouse) BuildPatternVectorsBatch(product string, window int) (int, e
 		return 0, err
 	}
 	if len(docs) > 0 {
-		if _, err := l.patternsCol.InsertBatch(ids, docs); err != nil {
-			return 0, fmt.Errorf("column store patterns InsertBatch: %w", err)
+		if err := upsertCollectionDocs(l.patternsCol, ids, docs); err != nil {
+			return 0, fmt.Errorf("patterns upsert: %w", err)
 		}
 	}
 	return count, nil
 }
 
 // FindSimilarPatterns queries the "patterns" collection using
-// TreeDB/collections SearchVectorsExact with cosine distance.
+// TreeDB/collections SearchVectorsExact with cosine distance and a pre-TopK
+// product filter.
 func (l *Lakehouse) FindSimilarPatterns(product string, query []float32, topK int) ([]PatternMatch, error) {
-	res, err := l.patternsCol.SearchVectorsExact(query, collections.VectorSearchOptions{
+	opts := collections.VectorSearchOptions{
 		Field:  "returns",
 		Metric: collections.VectorMetricCosine,
 		TopK:   topK,
-	})
+	}
+	if product != "" {
+		opts.Filter = func(rec collections.DocumentRecord) (bool, error) {
+			var doc PatternDoc
+			if err := json.Unmarshal(rec.Document, &doc); err != nil {
+				return false, err
+			}
+			return doc.ProductID == product, nil
+		}
+	}
+	res, err := l.patternsCol.SearchVectorsExact(query, opts)
 	if err != nil {
 		return nil, err
 	}
@@ -549,9 +586,6 @@ func (l *Lakehouse) FindSimilarPatterns(product string, query []float32, topK in
 		var doc PatternDoc
 		if err := json.Unmarshal(r.Document, &doc); err != nil {
 			return nil, err
-		}
-		if product != "" && doc.ProductID != product {
-			continue
 		}
 		out = append(out, PatternMatch{
 			ProductID:   doc.ProductID,

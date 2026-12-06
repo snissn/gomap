@@ -210,3 +210,114 @@ func TestLakehouse_PublishIncrementalAndRemoteReplay(t *testing.T) {
 		t.Fatalf("expected non-zero remote range stats during replay, got %+v", st)
 	}
 }
+
+func TestLakehouse_IdempotentRerunPreTopKFilterAndStableCandleUpsert(t *testing.T) {
+	baseDir := t.TempDir()
+	lh, err := OpenLakehouse(baseDir, true)
+	if err != nil {
+		t.Fatalf("OpenLakehouse #1: %v", err)
+	}
+
+	// (c) Split ticks within the exact same minute across two IngestTickBatch calls
+	// and verify candles_1m stores exactly 1 document matching ListCandles.
+	t0 := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	part1 := generateSimulatedTicks("BTC-USD", 20, t0, 84000.00, 11)
+	part2 := generateSimulatedTicks("BTC-USD", 20, t0.Add(20*time.Second), 84050.00, 12)
+	if _, err := lh.IngestTickBatch(part1); err != nil {
+		_ = lh.Close()
+		t.Fatalf("IngestTickBatch part1: %v", err)
+	}
+	if _, err := lh.IngestTickBatch(part2); err != nil {
+		_ = lh.Close()
+		t.Fatalf("IngestTickBatch part2: %v", err)
+	}
+
+	listCandles, err := lh.ListCandles("BTC-USD")
+	if err != nil {
+		_ = lh.Close()
+		t.Fatalf("ListCandles: %v", err)
+	}
+	if len(listCandles) != 1 || listCandles[0].Ticks != 40 {
+		_ = lh.Close()
+		t.Fatalf("expected 1 merged candle with 40 ticks, got %+v", listCandles)
+	}
+	candleDocs, _, err := lh.candlesCol.ScanDocuments(10)
+	if err != nil {
+		_ = lh.Close()
+		t.Fatalf("candlesCol.ScanDocuments: %v", err)
+	}
+	if len(candleDocs) != len(listCandles) {
+		_ = lh.Close()
+		t.Fatalf("candles_1m doc count=%d, want %d (no duplicate rows for split-minute ingest)", len(candleDocs), len(listCandles))
+	}
+
+	// Ingest 10 full minutes of BOTH BTC-USD and ETH-USD so we can test:
+	// (a) re-running ingest + BuildPatternVectorsBatch against the same --db dir
+	// (b) multi-product pre-TopK filtering in FindSimilarPatterns.
+	btcTicks := generateSimulatedTicks("BTC-USD", 600, t0.Add(time.Minute), 84100.00, 21)
+	ethTicks := generateSimulatedTicks("ETH-USD", 600, t0.Add(time.Minute), 3200.00, 22)
+	if _, err := lh.IngestTickBatch(btcTicks); err != nil {
+		_ = lh.Close()
+		t.Fatalf("IngestTickBatch BTC: %v", err)
+	}
+	if _, err := lh.IngestTickBatch(ethTicks); err != nil {
+		_ = lh.Close()
+		t.Fatalf("IngestTickBatch ETH: %v", err)
+	}
+	nBTC1, err := lh.BuildPatternVectorsBatch("BTC-USD", 4)
+	if err != nil || nBTC1 < 6 {
+		_ = lh.Close()
+		t.Fatalf("BuildPatternVectorsBatch BTC #1 = (%d, %v), want >=6", nBTC1, err)
+	}
+	nETH1, err := lh.BuildPatternVectorsBatch("ETH-USD", 4)
+	if err != nil || nETH1 < 6 {
+		_ = lh.Close()
+		t.Fatalf("BuildPatternVectorsBatch ETH #1 = (%d, %v), want >=6", nETH1, err)
+	}
+
+	// Close and reopen the same --db directory, then re-run ingest + pattern rebuild.
+	if err := lh.Close(); err != nil {
+		t.Fatalf("Close #1: %v", err)
+	}
+	lh2, err := OpenLakehouse(baseDir, true)
+	if err != nil {
+		t.Fatalf("OpenLakehouse #2: %v", err)
+	}
+	defer func() { _ = lh2.Close() }()
+
+	if _, err := lh2.IngestTickBatch(btcTicks); err != nil {
+		t.Fatalf("IngestTickBatch BTC re-run: %v", err)
+	}
+	nBTC2, err := lh2.BuildPatternVectorsBatch("BTC-USD", 4)
+	if err != nil || nBTC2 != nBTC1 {
+		t.Fatalf("BuildPatternVectorsBatch BTC re-run = (%d, %v), want (%d, nil)", nBTC2, err, nBTC1)
+	}
+
+	// (b) Query with a vector matching an ETH-USD pattern, but filter for BTC-USD:
+	// pre-TopK filtering must still return full topK=3 BTC-USD matches.
+	query := []float32{0.001, -0.001, 0.002, -0.0005}
+	btcMatches, err := lh2.FindSimilarPatterns("BTC-USD", query, 3)
+	if err != nil {
+		t.Fatalf("FindSimilarPatterns BTC-USD: %v", err)
+	}
+	if len(btcMatches) != 3 {
+		t.Fatalf("expected full topK=3 BTC-USD matches with pre-TopK filter, got %d (%+v)", len(btcMatches), btcMatches)
+	}
+	for _, m := range btcMatches {
+		if m.ProductID != "BTC-USD" {
+			t.Fatalf("expected only BTC-USD matches, got %+v", m)
+		}
+	}
+	ethMatches, err := lh2.FindSimilarPatterns("ETH-USD", query, 3)
+	if err != nil {
+		t.Fatalf("FindSimilarPatterns ETH-USD: %v", err)
+	}
+	if len(ethMatches) != 3 {
+		t.Fatalf("expected full topK=3 ETH-USD matches with pre-TopK filter, got %d (%+v)", len(ethMatches), ethMatches)
+	}
+	for _, m := range ethMatches {
+		if m.ProductID != "ETH-USD" {
+			t.Fatalf("expected only ETH-USD matches, got %+v", m)
+		}
+	}
+}
