@@ -3812,3 +3812,146 @@ func TestChangeStream_MultiManagerSharedHubCrossVisibility(t *testing.T) {
 		t.Fatalf("wD resumed got (%s, %q), want (insert, persist-2)", evP2.OperationType, string(evP2.DocumentID))
 	}
 }
+
+func TestChangeStream_HooklessManagerReleasedOnDBClose(t *testing.T) {
+	t.Run("OpenCollectionForRaftSourceV1_And_HooklessManager", func(t *testing.T) {
+		dir := t.TempDir()
+		database, err := backenddb.Open(backenddb.Options{
+			Dir:        dir,
+			Durability: backenddb.DurabilityWALOffRelaxed,
+		})
+		if err != nil {
+			t.Fatalf("open db: %v", err)
+		}
+
+		// Seed a collection via a normal manager and close that manager first.
+		seedMgr := NewCollectionManager(database)
+		_ = mustCreateAndOpenCollection(t, seedMgr, "raft.source")
+		if err := seedMgr.Close(); err != nil {
+			t.Fatalf("seedMgr.Close: %v", err)
+		}
+
+		// Open via OpenCollectionForRaftSourceV1 (creates hookless sourceManager
+		// that never calls Close) plus a direct hookless replay manager.
+		if _, err := OpenCollectionForRaftSourceV1(database, "raft.source"); err != nil {
+			t.Fatalf("OpenCollectionForRaftSourceV1: %v", err)
+		}
+		hookless := newCollectionManager(database, collectionManagerOptions{})
+		shared := hookless.ensureSharedChangeStreamState()
+		if shared == nil {
+			t.Fatal("expected non-nil sharedChangeStreamState while DB is open")
+		}
+
+		sharedChangeStreamRegistryMu.Lock()
+		_, presentBeforeClose := sharedChangeStreamRegistry[database]
+		sharedChangeStreamRegistryMu.Unlock()
+		if !presentBeforeClose {
+			t.Fatal("expected database in sharedChangeStreamRegistry before db.Close")
+		}
+
+		// Close DB directly without calling Close() on any hookless manager.
+		if err := database.Close(); err != nil {
+			t.Fatalf("database.Close: %v", err)
+		}
+
+		sharedChangeStreamRegistryMu.Lock()
+		_, presentAfterClose := sharedChangeStreamRegistry[database]
+		remainingManagers := len(shared.managers)
+		remainingRefs := shared.refs
+		sharedChangeStreamRegistryMu.Unlock()
+		if presentAfterClose {
+			t.Fatal("expected database to be evicted from sharedChangeStreamRegistry on db.Close")
+		}
+		if remainingManagers != 0 || remainingRefs != 0 {
+			t.Fatalf("expected shared managers/refs cleared on db.Close, got managers=%d refs=%d", remainingManagers, remainingRefs)
+		}
+		shared.hub.mu.Lock()
+		hubClosed := shared.hub.closed
+		historyNil := shared.hub.history == nil
+		shared.hub.mu.Unlock()
+		if !hubClosed {
+			t.Fatal("expected shared changeStreamHub to be closed on db.Close")
+		}
+		if !historyNil {
+			t.Fatal("expected shared changeStreamHub history slice released on db.Close")
+		}
+	})
+
+	t.Run("MixedNormalAndHooklessWithDurableHistory", func(t *testing.T) {
+		dir := t.TempDir()
+		database, err := backenddb.Open(backenddb.Options{
+			Dir:        dir,
+			Durability: backenddb.DurabilityWALOffRelaxed,
+		})
+		if err != nil {
+			t.Fatalf("open db: %v", err)
+		}
+
+		mgr := NewCollectionManager(database)
+		col := mustCreateAndOpenCollection(t, mgr, "raft.mixed")
+		if err := mgr.EnableChangeStreamHistory(32); err != nil {
+			t.Fatalf("EnableChangeStreamHistory: %v", err)
+		}
+		w, err := mgr.Watch(context.Background(), WatchOptions{Collection: "raft.mixed"})
+		if err != nil {
+			t.Fatalf("Watch: %v", err)
+		}
+		if _, err := OpenCollectionForRaftSourceV1(database, "raft.mixed"); err != nil {
+			t.Fatalf("OpenCollectionForRaftSourceV1: %v", err)
+		}
+
+		if _, err := col.Insert([]byte("k1"), []byte(`{"_id":"k1","v":1}`)); err != nil {
+			t.Fatalf("Insert k1: %v", err)
+		}
+		ev1 := nextChangeEventWithTimeout(t, w, 2*time.Second)
+
+		// Close normal manager (hookless sourceManager still attached), then close DB.
+		if err := mgr.Close(); err != nil {
+			t.Fatalf("mgr.Close: %v", err)
+		}
+		if err := database.Close(); err != nil {
+			t.Fatalf("database.Close: %v", err)
+		}
+
+		sharedChangeStreamRegistryMu.Lock()
+		_, presentAfterClose := sharedChangeStreamRegistry[database]
+		sharedChangeStreamRegistryMu.Unlock()
+		if presentAfterClose {
+			t.Fatal("expected database evicted from sharedChangeStreamRegistry after db.Close")
+		}
+		if _, err := w.Next(context.Background()); !errors.Is(err, ErrChangeStreamClosed) {
+			t.Fatalf("w.Next after close err=%v, want ErrChangeStreamClosed", err)
+		}
+
+		// Reopen DB and verify durable history persisted cleanly.
+		reopened, err := backenddb.Open(backenddb.Options{
+			Dir:        dir,
+			Durability: backenddb.DurabilityWALOffRelaxed,
+		})
+		if err != nil {
+			t.Fatalf("reopen db: %v", err)
+		}
+		defer func() { _ = reopened.Close() }()
+		mgr2 := NewCollectionManager(reopened)
+		defer func() { _ = mgr2.Close() }()
+		col2, err := mgr2.OpenCollection("raft.mixed")
+		if err != nil {
+			t.Fatalf("OpenCollection after reopen: %v", err)
+		}
+		if _, err := col2.Insert([]byte("k2"), []byte(`{"_id":"k2","v":2}`)); err != nil {
+			t.Fatalf("Insert k2: %v", err)
+		}
+		w2, err := mgr2.Watch(context.Background(), WatchOptions{
+			Collection:  "raft.mixed",
+			ResumeAfter: &ev1.Token,
+		})
+		if err != nil {
+			t.Fatalf("Watch ResumeAfter ev1: %v", err)
+		}
+		defer func() { _ = w2.Close() }()
+		ev2 := nextChangeEventWithTimeout(t, w2, 2*time.Second)
+		if string(ev2.DocumentID) != "k2" {
+			t.Fatalf("resumed docID=%q, want k2", string(ev2.DocumentID))
+		}
+	})
+}

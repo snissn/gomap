@@ -56,26 +56,26 @@ func BenchmarkChangeStream_ActiveDispatch(b *testing.B) {
 	}
 	defer func() { _ = cs.Close() }()
 
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		for {
-			if _, err := cs.Next(context.Background()); err != nil {
-				return
-			}
-		}
-	}()
-
 	id := []byte("doc-1")
 	doc := []byte(`{"_id":"doc-1","v":1}`)
 	b.ReportAllocs()
 	b.ResetTimer()
+	var consumed int
 	for i := 0; i < b.N; i++ {
 		mgr.emitChangeEvent(ChangeOpInsert, "bench.active", id, doc, DocumentFormatJSON)
+		ev, ok, err := cs.TryNext()
+		if err != nil {
+			b.Fatalf("TryNext iter %d: %v", i, err)
+		}
+		if !ok || ev.OperationType != ChangeOpInsert {
+			b.Fatalf("TryNext iter %d: got ok=%v op=%s, want ok=true op=%s", i, ok, ev.OperationType, ChangeOpInsert)
+		}
+		consumed++
 	}
 	b.StopTimer()
-	_ = cs.Close()
-	<-done
+	if consumed != b.N {
+		b.Fatalf("consumed=%d, want %d", consumed, b.N)
+	}
 }
 
 func BenchmarkChangeStream_FullWindowWrap(b *testing.B) {
@@ -129,6 +129,16 @@ func BenchmarkChangeStream_FullWindowWrap(b *testing.B) {
 			b.ResetTimer()
 			for i := 0; i < b.N; i++ {
 				mgr.emitChangeEvent(ChangeOpInsert, "bench.wrap", id, doc, DocumentFormatJSON)
+			}
+			b.StopTimer()
+			if _, ok, err := cs.TryNext(); err != nil || ok {
+				b.Fatalf("non-matching watcher TryNext: ok=%v err=%v, want ok=false err=nil", ok, err)
+			}
+			hub.mu.Lock()
+			gotLen := hub.historyLen()
+			hub.mu.Unlock()
+			if gotLen != maxEvents {
+				b.Fatalf("expected full ring %d after wrap, got %d", maxEvents, gotLen)
 			}
 		})
 	}

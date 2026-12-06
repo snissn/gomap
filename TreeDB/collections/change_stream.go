@@ -177,12 +177,13 @@ type changeStreamPersistedMeta struct {
 }
 
 type sharedChangeStreamState struct {
-	db       *backenddb.DB
-	commitMu sync.RWMutex
-	active   atomic.Bool
-	hub      *changeStreamHub
-	refs     int
-	managers map[*CollectionManager]struct{}
+	db              *backenddb.DB
+	commitMu        sync.RWMutex
+	active          atomic.Bool
+	hub             *changeStreamHub
+	refs            int
+	managers        map[*CollectionManager]struct{}
+	closeUnregister func()
 }
 
 var (
@@ -441,6 +442,15 @@ func (m *CollectionManager) backendDBForChangeStream() *backenddb.DB {
 	return m.db
 }
 
+func attachManagerToSharedLocked(shared *sharedChangeStreamState, m *CollectionManager) {
+	if _, exists := shared.managers[m]; !exists {
+		shared.managers[m] = struct{}{}
+		shared.refs++
+	}
+	m.changeStreams = shared.hub
+	m.changeStreamActive.Store(shared.active.Load())
+}
+
 func (m *CollectionManager) ensureSharedChangeStreamStateLocked() *sharedChangeStreamState {
 	if m.changeStreams != nil {
 		return m.changeStreams.shared
@@ -449,9 +459,32 @@ func (m *CollectionManager) ensureSharedChangeStreamStateLocked() *sharedChangeS
 	if db == nil {
 		return nil
 	}
+
 	sharedChangeStreamRegistryMu.Lock()
-	shared := sharedChangeStreamRegistry[db]
-	if shared == nil {
+	if shared := sharedChangeStreamRegistry[db]; shared != nil {
+		attachManagerToSharedLocked(shared, m)
+		sharedChangeStreamRegistryMu.Unlock()
+		return shared
+	}
+	sharedChangeStreamRegistryMu.Unlock()
+
+	// Register a DB close hook atomically with creating the shared state so
+	// hookless managers (e.g. OpenCollectionForRaftSourceV1 or replay managers
+	// that never call Close) cannot retain the DB, manager, or change-stream
+	// history after db.Close(), and so no entry is inserted after DB close hooks
+	// have already begun.
+	var (
+		shared  *sharedChangeStreamState
+		created bool
+	)
+	unregister, ok := db.RegisterCloseHookIfOpenAfter(func() bool {
+		sharedChangeStreamRegistryMu.Lock()
+		defer sharedChangeStreamRegistryMu.Unlock()
+		if existing := sharedChangeStreamRegistry[db]; existing != nil {
+			shared = existing
+			attachManagerToSharedLocked(existing, m)
+			return false
+		}
 		hub := &changeStreamHub{
 			maxHistory: defaultChangeStreamHistory,
 			watchers:   make(map[*ChangeStream]struct{}),
@@ -463,14 +496,29 @@ func (m *CollectionManager) ensureSharedChangeStreamStateLocked() *sharedChangeS
 		}
 		hub.shared = shared
 		sharedChangeStreamRegistry[db] = shared
+		attachManagerToSharedLocked(shared, m)
+		created = true
+		return true
+	}, func() error {
+		shared.closeForDB()
+		return nil
+	})
+	if !ok {
+		return nil
 	}
-	if _, exists := shared.managers[m]; !exists {
-		shared.managers[m] = struct{}{}
-		shared.refs++
+	if created {
+		var needUnregister bool
+		sharedChangeStreamRegistryMu.Lock()
+		if sharedChangeStreamRegistry[db] == shared {
+			shared.closeUnregister = unregister
+		} else {
+			needUnregister = true
+		}
+		sharedChangeStreamRegistryMu.Unlock()
+		if needUnregister {
+			unregister()
+		}
 	}
-	m.changeStreams = shared.hub
-	m.changeStreamActive.Store(shared.active.Load())
-	sharedChangeStreamRegistryMu.Unlock()
 	return shared
 }
 
@@ -495,6 +543,7 @@ func (m *CollectionManager) detachSharedChangeStreamState() {
 		return
 	}
 	shared := hub.shared
+	var unregister func()
 	sharedChangeStreamRegistryMu.Lock()
 	if _, ok := shared.managers[m]; ok {
 		delete(shared.managers, m)
@@ -502,9 +551,14 @@ func (m *CollectionManager) detachSharedChangeStreamState() {
 		m.changeStreamActive.Store(false)
 		if shared.refs == 0 && sharedChangeStreamRegistry[shared.db] == shared {
 			delete(sharedChangeStreamRegistry, shared.db)
+			unregister = shared.closeUnregister
+			shared.closeUnregister = nil
 		}
 	}
 	sharedChangeStreamRegistryMu.Unlock()
+	if unregister != nil {
+		unregister()
+	}
 }
 
 func (m *CollectionManager) ensureChangeStreamHubLocked() *changeStreamHub {
@@ -1548,6 +1602,9 @@ func (m *CollectionManager) emitChangeEvents(drafts []changeEventDraft) {
 
 func (h *changeStreamHub) persistDeltaLocked(m *CollectionManager, added, evicted []ChangeEvent) error {
 	db := m.backendDBForChangeStream()
+	if db == nil && h.shared != nil {
+		db = h.shared.db
+	}
 	if db == nil || db.IsClosing() {
 		return nil
 	}
@@ -1601,6 +1658,73 @@ func (h *changeStreamHub) persistDeltaLocked(m *CollectionManager, added, evicte
 	return nil
 }
 
+func closeChangeStreamWatchers(watchers []*ChangeStream) {
+	for _, w := range watchers {
+		w.mu.Lock()
+		if !w.closed {
+			w.closed = true
+			w.queue = nil
+			w.head = 0
+			close(w.done)
+		}
+		w.mu.Unlock()
+	}
+}
+
+func (s *sharedChangeStreamState) closeForDB() {
+	if s == nil {
+		return
+	}
+	hub := s.hub
+	s.commitMu.Lock()
+	hub.mu.Lock()
+	sharedChangeStreamRegistryMu.Lock()
+	if sharedChangeStreamRegistry[s.db] == s {
+		delete(sharedChangeStreamRegistry, s.db)
+	}
+	s.closeUnregister = nil
+	s.active.Store(false)
+	for mgr := range s.managers {
+		mgr.changeStreamActive.Store(false)
+		delete(s.managers, mgr)
+	}
+	s.refs = 0
+	sharedChangeStreamRegistryMu.Unlock()
+
+	var watchers []*ChangeStream
+	if !hub.closed {
+		hub.closed = true
+		if !hub.historyPersist {
+			// Record a durable loss boundary so reopening without durable history
+			// fails closed instead of silently skipping mutations committed before
+			// the next Watch.
+			hub.disableCaptureLocked(nil)
+		} else if (hub.historyLen() > 0 && hub.lastToken.Compare(hub.persistedUpTo) > 0) || hub.persistDirty || currentCommandWALLSN(s.db) > hub.lastCommandWALLSN {
+			var pending []ChangeEvent
+			for i := 0; i < hub.historyLen(); i++ {
+				ev := hub.historyAt(i)
+				if ev.Token.Compare(hub.persistedUpTo) > 0 {
+					pending = append(pending, ev)
+				}
+			}
+			if err := hub.persistDeltaLocked(nil, pending, nil); err == nil {
+				hub.persistDirty = false
+			}
+		}
+		hub.historyClear()
+		hub.history = nil
+		watchers = make([]*ChangeStream, 0, len(hub.watchers))
+		for w := range hub.watchers {
+			watchers = append(watchers, w)
+			delete(hub.watchers, w)
+		}
+	}
+	hub.mu.Unlock()
+	s.commitMu.Unlock()
+
+	closeChangeStreamWatchers(watchers)
+}
+
 func (m *CollectionManager) closeChangeStreams() {
 	if m == nil {
 		return
@@ -1611,6 +1735,13 @@ func (m *CollectionManager) closeChangeStreams() {
 	if hub == nil {
 		return
 	}
+
+	var unregister func()
+	defer func() {
+		if unregister != nil {
+			unregister()
+		}
+	}()
 
 	commitMu := &m.changeStreamCommitMu
 	if hub.shared != nil {
@@ -1634,6 +1765,8 @@ func (m *CollectionManager) closeChangeStreams() {
 		isLast = shared.refs == 0
 		if isLast && sharedChangeStreamRegistry[shared.db] == shared {
 			delete(sharedChangeStreamRegistry, shared.db)
+			unregister = shared.closeUnregister
+			shared.closeUnregister = nil
 		}
 		sharedChangeStreamRegistryMu.Unlock()
 	}
@@ -1670,6 +1803,8 @@ func (m *CollectionManager) closeChangeStreams() {
 				hub.persistDirty = false
 			}
 		}
+		hub.historyClear()
+		hub.history = nil
 		watchers = make([]*ChangeStream, 0, len(hub.watchers))
 		for w := range hub.watchers {
 			watchers = append(watchers, w)
@@ -1678,16 +1813,7 @@ func (m *CollectionManager) closeChangeStreams() {
 		hub.mu.Unlock()
 	}
 
-	for _, w := range watchers {
-		w.mu.Lock()
-		if !w.closed {
-			w.closed = true
-			w.queue = nil
-			w.head = 0
-			close(w.done)
-		}
-		w.mu.Unlock()
-	}
+	closeChangeStreamWatchers(watchers)
 }
 
 func (c *Collection) currentDocumentFormat() DocumentFormat {
