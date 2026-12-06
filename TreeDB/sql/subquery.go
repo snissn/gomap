@@ -15,6 +15,7 @@ import (
 
 	"github.com/snissn/gomap/TreeDB/collections"
 	"github.com/snissn/gomap/TreeDB/query"
+	"go.mongodb.org/mongo-driver/v2/bson"
 )
 
 const defaultExtendedMaxMemoryBytes int64 = 64 << 20
@@ -77,8 +78,13 @@ func (b *memBudget) addValues(vals []query.Value) error {
 // views, subqueries, RIGHT/FULL joins, and window function evaluation.
 type memTable struct {
 	columns  []string
+	hidden   []bool         // optional per-column flag; hidden columns are omitted from SELECT *
 	colIndex map[string]int // maps column names and alias.col names -> slot index
 	rows     [][]query.Value
+}
+
+func (t *memTable) isHidden(colIdx int) bool {
+	return colIdx >= 0 && colIdx < len(t.hidden) && t.hidden[colIdx]
 }
 
 func newMemTable(cols []string) *memTable {
@@ -111,6 +117,7 @@ func (t *memTable) cloneWithAlias(alias, tableName string) *memTable {
 	}
 	return &memTable{
 		columns:  t.columns,
+		hidden:   t.hidden,
 		colIndex: idx,
 		rows:     t.rows,
 	}
@@ -522,6 +529,9 @@ func (ec *extendedExecCtx) evalSelect(stmt *SelectStmt, outer *outerScope) (*mem
 	for i, item := range selItems {
 		if item.Star {
 			for colIdx := 0; colIdx < visibleCols; colIdx++ {
+				if src.isHidden(colIdx) {
+					continue
+				}
 				colName := src.columns[colIdx]
 				outCols = append(outCols, colName)
 				cIdx := colIdx
@@ -840,8 +850,14 @@ func (ec *extendedExecCtx) applyMemUnnest(src *memTable, u *UnnestClause) (*memT
 			outRows = append(outRows, newRow)
 		}
 	}
+	var outHidden []bool
+	if len(src.hidden) > 0 {
+		outHidden = make([]bool, len(outCols))
+		copy(outHidden, src.hidden)
+	}
 	return &memTable{
 		columns:  outCols,
+		hidden:   outHidden,
 		colIndex: outIdx,
 		rows:     outRows,
 	}, nil
@@ -873,14 +889,16 @@ func (ec *extendedExecCtx) loadCollectionToMemTable(col *collections.Collection,
 	if meta.Options.RowSchema != nil && len(meta.Options.RowSchema.Columns) > 0 {
 		schemaCols := meta.Options.RowSchema.Columns
 		hasID := false
+		hasDoc := false
 		for _, c := range schemaCols {
 			if c.Name == "_id" {
 				hasID = true
-				break
+			} else if c.Name == "_doc" {
+				hasDoc = true
 			}
 		}
-		cols := make([]string, 0, len(schemaCols)+1)
-		postProj := make([]query.NamedExpr, 0, len(schemaCols)+1)
+		cols := make([]string, 0, len(schemaCols)+2)
+		postProj := make([]query.NamedExpr, 0, len(schemaCols)+2)
 		if !hasID {
 			cols = append(cols, "_id")
 			postProj = append(postProj, query.NamedExpr{Name: "_id", Expr: query.Field("_id")})
@@ -888,6 +906,12 @@ func (ec *extendedExecCtx) loadCollectionToMemTable(col *collections.Collection,
 		for _, c := range schemaCols {
 			cols = append(cols, c.Name)
 			postProj = append(postProj, query.NamedExpr{Name: c.Name, Expr: query.Field(c.Name)})
+		}
+		docColIdx := -1
+		if !hasDoc {
+			docColIdx = len(cols)
+			cols = append(cols, "_doc")
+			postProj = append(postProj, query.NamedExpr{Name: "_doc", Expr: query.Field("_doc")})
 		}
 		opts := ec.opts
 		opts.NullSemantics = query.NullSemanticsSQL
@@ -903,6 +927,10 @@ func (ec *extendedExecCtx) loadCollectionToMemTable(col *collections.Collection,
 			return nil, err
 		}
 		tbl := newMemTable(cols)
+		if docColIdx >= 0 {
+			tbl.hidden = make([]bool, len(cols))
+			tbl.hidden[docColIdx] = true
+		}
 		tbl.rows = make([][]query.Value, 0, len(res.Rows))
 		for _, r := range res.Rows {
 			row := make([]query.Value, len(cols))
@@ -938,6 +966,7 @@ func (ec *extendedExecCtx) loadCollectionToMemTable(col *collections.Collection,
 	colSet["_id"] = 0
 	var docFields []map[string]query.Value
 	var docIDs []string
+	var docPayloads []query.Value
 
 	decodeJSONFields := func(raw []byte) map[string]query.Value {
 		if len(raw) == 0 {
@@ -966,6 +995,7 @@ func (ec *extendedExecCtx) loadCollectionToMemTable(col *collections.Collection,
 		}
 		raw := rec.Document
 		var fields map[string]query.Value
+		var docVal query.Value
 		switch docFmt {
 		case collections.DocumentFormatTemplateV1:
 			if len(raw) > 0 && raw[0] != '{' && mat != nil {
@@ -977,6 +1007,11 @@ func (ec *extendedExecCtx) loadCollectionToMemTable(col *collections.Collection,
 				raw = matBuf
 			}
 			fields = decodeJSONFields(raw)
+			if len(raw) > 0 {
+				docVal = query.BytesValue(append([]byte(nil), raw...))
+			} else {
+				docVal = query.NullValue()
+			}
 		case collections.DocumentFormatBSON:
 			if m, bErr := unmarshalBSONToMap(raw); bErr == nil && len(m) > 0 {
 				fields = make(map[string]query.Value, len(m))
@@ -984,10 +1019,24 @@ func (ec *extendedExecCtx) loadCollectionToMemTable(col *collections.Collection,
 					fields[k] = query.ValueFromAny(v)
 				}
 			}
+			if len(raw) > 0 {
+				if extJSON, bErr := bson.MarshalExtJSON(bson.Raw(raw), false, false); bErr == nil {
+					docVal = query.BytesValue(extJSON)
+				} else {
+					docVal = query.NullValue()
+				}
+			} else {
+				docVal = query.NullValue()
+			}
 		default:
 			fields = decodeJSONFields(raw)
+			if len(raw) > 0 {
+				docVal = query.BytesValue(append([]byte(nil), raw...))
+			} else {
+				docVal = query.NullValue()
+			}
 		}
-		docBytes := int64(56) + int64(len(rec.ID))
+		docBytes := int64(56) + int64(len(rec.ID)) + estimateValueBytes(docVal)
 		for k, v := range fields {
 			docBytes += 48 + int64(len(k)) + estimateValueBytes(v)
 			if _, exists := colSet[k]; !exists {
@@ -1000,6 +1049,7 @@ func (ec *extendedExecCtx) loadCollectionToMemTable(col *collections.Collection,
 		}
 		docIDs = append(docIDs, string(rec.ID))
 		docFields = append(docFields, fields)
+		docPayloads = append(docPayloads, docVal)
 		return true, nil
 	})
 	if err != nil {
@@ -1009,7 +1059,16 @@ func (ec *extendedExecCtx) loadCollectionToMemTable(col *collections.Collection,
 		return nil, fmt.Errorf("%w: scan exceeded limit of %d documents", query.ErrScanLimitExceeded, scanLimit)
 	}
 
+	docColIdx := -1
+	if _, hasDoc := colSet["_doc"]; !hasDoc {
+		docColIdx = len(cols)
+		cols = append(cols, "_doc")
+	}
 	tbl := newMemTable(cols)
+	if docColIdx >= 0 {
+		tbl.hidden = make([]bool, len(cols))
+		tbl.hidden[docColIdx] = true
+	}
 	tbl.rows = make([][]query.Value, len(docFields))
 	rowOverhead := int64(24) + int64(len(cols))*32
 	for i, fields := range docFields {
@@ -1019,7 +1078,9 @@ func (ec *extendedExecCtx) loadCollectionToMemTable(col *collections.Collection,
 		row := make([]query.Value, len(cols))
 		row[0] = query.StringValue(docIDs[i])
 		for cIdx := 1; cIdx < len(cols); cIdx++ {
-			if val, ok := fields[cols[cIdx]]; ok {
+			if cIdx == docColIdx {
+				row[cIdx] = docPayloads[i]
+			} else if val, ok := fields[cols[cIdx]]; ok {
 				row[cIdx] = val
 			} else {
 				row[cIdx] = query.NullValue()
@@ -1187,8 +1248,15 @@ func (ec *extendedExecCtx) execMemJoin(
 		}
 	}
 
+	var outHidden []bool
+	if len(left.hidden) > 0 || len(right.hidden) > 0 {
+		outHidden = make([]bool, nLeft+nRight)
+		copy(outHidden[:nLeft], left.hidden)
+		copy(outHidden[nLeft:], right.hidden)
+	}
 	return &memTable{
 		columns:  outCols,
+		hidden:   outHidden,
 		colIndex: colIdx,
 		rows:     outRows,
 	}, nil
@@ -1796,11 +1864,34 @@ func (ec *extendedExecCtx) execMemGroupBy(
 	having Expr,
 	orderBy []OrderByItem,
 ) (*memTable, []SelectItem, []OrderByItem, error) {
-	// Compile GROUP BY key expressions (resolving positional GROUP BY 1..N first).
+	// Collect SELECT aliases for GROUP BY alias resolution (with input-column precedence).
+	selectAliases := make(map[string]Expr, len(selItems))
+	selectAliasAgg := make(map[string]bool)
+	selectAliasWin := make(map[string]bool)
+	ambiguousAlias := make(map[string]bool)
+	for _, item := range selItems {
+		if item.Star || item.Alias == "" {
+			continue
+		}
+		if _, exists := selectAliases[item.Alias]; exists {
+			ambiguousAlias[item.Alias] = true
+			continue
+		}
+		selectAliases[item.Alias] = item.Expr
+		if containsNonWindowAggregate(item.Expr) {
+			selectAliasAgg[item.Alias] = true
+		}
+		if exprContainsWindow(item.Expr) {
+			selectAliasWin[item.Alias] = true
+		}
+	}
+
+	// Compile GROUP BY key expressions (resolving positional GROUP BY 1..N and SELECT aliases first).
 	grpExprs := make([]*compiledMemExpr, len(groupBy))
 	grpKeyNames := make([]string, len(groupBy))
 	grpCanon := make(map[string]string, len(groupBy))
 	for i, ge := range groupBy {
+		origExpr := ge
 		if lit, ok := ge.(*LiteralExpr); ok && lit.Val.Kind == query.KindInt64 {
 			if lit.Val.I64 < 1 || lit.Val.I64 > int64(len(selItems)) {
 				return nil, nil, nil, fmt.Errorf("%w: GROUP BY position %d is not in select list (1..%d)", ErrSyntax, lit.Val.I64, len(selItems))
@@ -1810,6 +1901,15 @@ func (ec *extendedExecCtx) execMemGroupBy(
 				return nil, nil, nil, fmt.Errorf("%w: GROUP BY position %d cannot reference *, an aggregate, or a window expression", ErrUnsupportedSQL, lit.Val.I64)
 			}
 			ge = selItem.Expr
+		} else if id, ok := ge.(*IdentExpr); ok && len(id.Parts) == 1 {
+			if src.resolveSlot(id.Parts[0]) < 0 {
+				if aliasExpr, found := selectAliases[id.Parts[0]]; found && !ambiguousAlias[id.Parts[0]] {
+					if selectAliasAgg[id.Parts[0]] || selectAliasWin[id.Parts[0]] {
+						return nil, nil, nil, fmt.Errorf("%w: GROUP BY alias %q cannot reference an aggregate or window expression", ErrUnsupportedSQL, id.Parts[0])
+					}
+					ge = aliasExpr
+				}
+			}
 		}
 		ce, err := compileMemExpr(ge, src, ec.params)
 		if err != nil {
@@ -1818,12 +1918,16 @@ func (ec *extendedExecCtx) execMemGroupBy(
 		grpExprs[i] = ce
 		kName := fmt.Sprintf("__grp_%d", i)
 		grpKeyNames[i] = kName
-		grpCanon[exprCanonKey(ge)] = kName
+		grpCanon[exprCanonicalKey(ge)] = kName
 		if id, ok := ge.(*IdentExpr); ok {
 			grpCanon[id.Path()] = kName
 			if len(id.Parts) > 1 {
 				grpCanon[id.Parts[len(id.Parts)-1]] = kName
 			}
+		}
+		if origIdent, isIdent := origExpr.(*IdentExpr); isIdent && origExpr != ge {
+			grpCanon[exprCanonicalKey(origExpr)] = kName
+			grpCanon[origIdent.Path()] = kName
 		}
 	}
 
@@ -1836,7 +1940,7 @@ func (ec *extendedExecCtx) execMemGroupBy(
 		if e == nil {
 			return nil, nil
 		}
-		if kName, ok := grpCanon[exprCanonKey(e)]; ok {
+		if kName, ok := grpCanon[exprCanonicalKey(e)]; ok {
 			return &IdentExpr{Parts: []string{kName}}, nil
 		}
 		if id, ok := e.(*IdentExpr); ok {
@@ -1878,7 +1982,7 @@ func (ec *extendedExecCtx) execMemGroupBy(
 		case *FuncExpr:
 			switch n.Name {
 			case "COUNT", "SUM", "AVG", "MIN", "MAX":
-				ck := exprCanonKey(n)
+				ck := exprCanonicalKey(n)
 				if existing, ok := aggCanon[ck]; ok {
 					return &IdentExpr{Parts: []string{existing}}, nil
 				}
@@ -2282,7 +2386,11 @@ func compileMemExpr(e Expr, tbl *memTable, params []ParamValue) (*compiledMemExp
 				return idx
 			}
 		}
-		return tbl.resolveSlot(path)
+		if slot := tbl.resolveSlot(path); slot >= 0 {
+			return slot
+		}
+		// Avoid returning -1/-2/-3 which collide with query's special _id/_score/_doc slots.
+		return math.MinInt
 	}, qParams)
 	if err != nil {
 		return nil, err
@@ -2533,9 +2641,13 @@ func lowerExprForMem(e Expr, tbl *memTable, params []ParamValue) (*query.Expr, e
 		return query.Param(n.Index), nil
 	case *IdentExpr:
 		if tbl != nil {
-			if slot, subPath, ok := tbl.resolvePath(n.Path()); ok && subPath != "" {
-				return query.Call("JSON_EXTRACT", query.Field(fmt.Sprintf("__slot_%d", slot)), query.Lit(query.StringValue("$."+subPath))), nil
+			if slot, subPath, ok := tbl.resolvePath(n.Path()); ok {
+				if subPath != "" {
+					return query.Call("JSON_EXTRACT", query.Field(fmt.Sprintf("__slot_%d", slot)), query.Lit(query.StringValue("$."+subPath))), nil
+				}
+				return query.Field(fmt.Sprintf("__slot_%d", slot)), nil
 			}
+			return query.Lit(query.NullValue()), nil
 		}
 		return query.Field(n.Path()), nil
 	case *BinaryExpr:
@@ -2685,54 +2797,6 @@ func evalStaticParamExpr(e Expr, params []ParamValue) (query.Value, error) {
 		return params[n.Index].Val, nil
 	default:
 		return query.Value{}, fmt.Errorf("%w: expected literal or parameter", ErrSyntax)
-	}
-}
-
-func exprCanonKey(e Expr) string {
-	switch n := e.(type) {
-	case *IdentExpr:
-		return "id:" + n.Path()
-	case *LiteralExpr:
-		switch n.Val.Kind {
-		case query.KindNull, query.KindMissing:
-			return fmt.Sprintf("lit:%v", n.Val.Kind)
-		case query.KindBool:
-			return fmt.Sprintf("lit:bool:%t", n.Val.Bool)
-		case query.KindInt64:
-			return fmt.Sprintf("lit:i64:%d", n.Val.I64)
-		case query.KindUint64:
-			return fmt.Sprintf("lit:u64:%d", n.Val.U64)
-		case query.KindFloat64:
-			return fmt.Sprintf("lit:f64:%x", math.Float64bits(n.Val.F64))
-		case query.KindString:
-			return fmt.Sprintf("lit:str:%q", string(n.Val.Bytes))
-		case query.KindBytes:
-			return fmt.Sprintf("lit:bytes:%x", n.Val.Bytes)
-		default:
-			return fmt.Sprintf("lit:%v:%t:%d:%d:%x:%s", n.Val.Kind, n.Val.Bool, n.Val.I64, n.Val.U64, math.Float64bits(n.Val.F64), n.Val.AsString())
-		}
-	case *FuncExpr:
-		var b strings.Builder
-		b.WriteString("fn:")
-		b.WriteString(n.Name)
-		if n.Distinct {
-			b.WriteString(":D")
-		}
-		if n.Star {
-			b.WriteString(":*")
-		}
-		for _, a := range n.Args {
-			b.WriteByte('(')
-			b.WriteString(exprCanonKey(a))
-			b.WriteByte(')')
-		}
-		return b.String()
-	case *BinaryExpr:
-		return fmt.Sprintf("bin:%d(%s,%s)", n.Op, exprCanonKey(n.Left), exprCanonKey(n.Right))
-	case *UnaryExpr:
-		return fmt.Sprintf("un:%d(%s)", n.Op, exprCanonKey(n.Child))
-	default:
-		return fmt.Sprintf("%T:%v", e, e)
 	}
 }
 

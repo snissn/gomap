@@ -1691,3 +1691,264 @@ func TestSQLDialect_Round2_CodexAndCodeRabbitFixes(t *testing.T) {
 		}
 	})
 }
+
+func TestRound3CodexFixes(t *testing.T) {
+	mgr, cleanup := openTestManager(t)
+	defer cleanup()
+
+	db := tdbsql.OpenDB(mgr)
+	defer func() { _ = db.Close() }()
+
+	if _, err := db.Exec(`CREATE TABLE r3_t (id BIGINT PRIMARY KEY, name TEXT, x BIGINT)`); err != nil {
+		t.Fatalf("create r3_t: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO r3_t (id, name, x) VALUES (1, 'alice', 10), (2, 'bob', 20)`); err != nil {
+		t.Fatalf("insert r3_t: %v", err)
+	}
+
+	// 1. Codex 4815876921: Unresolved fields evaluate to NULL (not empty string via _id slot -1).
+	t.Run("unresolved_field_returns_null", func(t *testing.T) {
+		rows, err := db.Query(`SELECT missing, ROW_NUMBER() OVER (ORDER BY id) FROM r3_t ORDER BY id`)
+		if err != nil {
+			t.Fatalf("query missing with window: %v", err)
+		}
+		defer func() { _ = rows.Close() }()
+		count := 0
+		for rows.Next() {
+			var missing any
+			var rn int64
+			if err := rows.Scan(&missing, &rn); err != nil {
+				t.Fatalf("scan: %v", err)
+			}
+			count++
+			if missing != nil {
+				t.Fatalf("row %d: missing = %#v (%T), want nil", count, missing, missing)
+			}
+		}
+		if err := rows.Err(); err != nil {
+			t.Fatalf("rows err: %v", err)
+		}
+		if count != 2 {
+			t.Fatalf("got %d rows, want 2", count)
+		}
+
+		var matched int64
+		if err := db.QueryRow(`SELECT COUNT(*) FROM (SELECT id, ROW_NUMBER() OVER (ORDER BY id) AS rn FROM r3_t WHERE missing IS NULL) sub`).Scan(&matched); err != nil {
+			t.Fatalf("where missing is null: %v", err)
+		}
+		if matched != 2 {
+			t.Fatalf("WHERE missing IS NULL with window matched %d rows, want 2", matched)
+		}
+
+		var subID any
+		var subRN int64
+		if err := db.QueryRow(`SELECT _id, ROW_NUMBER() OVER () FROM (SELECT id FROM r3_t WHERE id = 1) sub`).Scan(&subID, &subRN); err != nil {
+			t.Fatalf("missing _id in derived table: %v", err)
+		}
+		if subID != nil {
+			t.Fatalf("derived table without _id returned %#v, want nil", subID)
+		}
+	})
+
+	// 2. Codex 4815876924: Canonicalize grouped expressions structurally (CAST, CASE, JSON path).
+	t.Run("group_by_structural_canonical_key", func(t *testing.T) {
+		rows, err := db.Query(`WITH v AS (SELECT id FROM r3_t) SELECT CAST(id AS TEXT), COUNT(*) FROM v GROUP BY CAST(id AS TEXT) ORDER BY 1`)
+		if err != nil {
+			t.Fatalf("group by cast: %v", err)
+		}
+		defer func() { _ = rows.Close() }()
+		var got []string
+		for rows.Next() {
+			var s string
+			var c int64
+			if err := rows.Scan(&s, &c); err != nil {
+				t.Fatalf("scan cast: %v", err)
+			}
+			got = append(got, s)
+			if c != 1 {
+				t.Fatalf("group %q count = %d, want 1", s, c)
+			}
+		}
+		if len(got) != 2 || got[0] != "1" || got[1] != "2" {
+			t.Fatalf("GROUP BY CAST got %v, want [1 2]", got)
+		}
+
+		rows2, err := db.Query(`WITH v AS (SELECT id FROM r3_t) SELECT CASE WHEN id = 1 THEN 'one' ELSE 'other' END, COUNT(*) FROM v GROUP BY CASE WHEN id = 1 THEN 'one' ELSE 'other' END ORDER BY 1`)
+		if err != nil {
+			t.Fatalf("group by case: %v", err)
+		}
+		defer func() { _ = rows2.Close() }()
+		var got2 []string
+		for rows2.Next() {
+			var s string
+			var c int64
+			if err := rows2.Scan(&s, &c); err != nil {
+				t.Fatalf("scan case: %v", err)
+			}
+			got2 = append(got2, s)
+			if c != 1 {
+				t.Fatalf("case group %q count = %d, want 1", s, c)
+			}
+		}
+		if len(got2) != 2 || got2[0] != "one" || got2[1] != "other" {
+			t.Fatalf("GROUP BY CASE got %v, want [one other]", got2)
+		}
+	})
+
+	// 3. Codex 4815876928: Resolve GROUP BY aliases before compiling grouping keys.
+	t.Run("group_by_alias_resolution", func(t *testing.T) {
+		rows, err := db.Query(`WITH v AS (SELECT x FROM r3_t) SELECT x AS y, COUNT(*) FROM v GROUP BY y ORDER BY y`)
+		if err != nil {
+			t.Fatalf("group by alias: %v", err)
+		}
+		defer func() { _ = rows.Close() }()
+		var xs []int64
+		for rows.Next() {
+			var y, c int64
+			if err := rows.Scan(&y, &c); err != nil {
+				t.Fatalf("scan alias: %v", err)
+			}
+			xs = append(xs, y)
+			if c != 1 {
+				t.Fatalf("alias group %d count = %d, want 1", y, c)
+			}
+		}
+		if len(xs) != 2 || xs[0] != 10 || xs[1] != 20 {
+			t.Fatalf("GROUP BY alias got %v, want [10 20]", xs)
+		}
+
+		// Input column takes precedence over SELECT alias of the same name.
+		if _, err := db.Exec(`CREATE TABLE r3_prec (id BIGINT PRIMARY KEY, x BIGINT, y BIGINT)`); err != nil {
+			t.Fatalf("create r3_prec: %v", err)
+		}
+		if _, err := db.Exec(`INSERT INTO r3_prec (id, x, y) VALUES (1, 10, 100), (2, 20, 100)`); err != nil {
+			t.Fatalf("insert r3_prec: %v", err)
+		}
+		var cnt int64
+		if err := db.QueryRow(`WITH v AS (SELECT x, y FROM r3_prec) SELECT COUNT(*) FROM v GROUP BY y`).Scan(&cnt); err != nil {
+			t.Fatalf("group by input y: %v", err)
+		}
+		if cnt != 2 {
+			t.Fatalf("input y count = %d, want 2", cnt)
+		}
+		var groupRows int
+		pRows, err := db.Query(`WITH v AS (SELECT x, y FROM r3_prec) SELECT x AS y, COUNT(*) FROM v GROUP BY y`)
+		if err != nil {
+			t.Fatalf("group by shadowed y: %v", err)
+		}
+		defer func() { _ = pRows.Close() }()
+		for pRows.Next() {
+			groupRows++
+		}
+		if groupRows != 1 {
+			t.Fatalf("shadowed GROUP BY y produced %d groups, want 1 (input column precedence)", groupRows)
+		}
+
+		// Reject GROUP BY alias referencing aggregate.
+		if _, err := db.Query(`WITH v AS (SELECT x FROM r3_t) SELECT COUNT(*) AS c FROM v GROUP BY c`); !errors.Is(err, tdbsql.ErrUnsupportedSQL) {
+			t.Fatalf("expected ErrUnsupportedSQL for GROUP BY aggregate alias, got %v", err)
+		}
+	})
+
+	// 4. Codex 4815876931: Retain virtual _doc payload during materialization without exposing in SELECT *.
+	t.Run("retain_virtual_doc_payload", func(t *testing.T) {
+		// 4a. Schema-backed row table: _doc and JSON_EXTRACT(_doc, ...) work with window functions.
+		rows, err := db.Query(`SELECT _doc, JSON_EXTRACT(_doc, '$.name'), ROW_NUMBER() OVER (ORDER BY id) FROM r3_t ORDER BY id`)
+		if err != nil {
+			t.Fatalf("select _doc with window on row table: %v", err)
+		}
+		defer func() { _ = rows.Close() }()
+		var names []string
+		for rows.Next() {
+			var doc any
+			var name string
+			var rn int64
+			if err := rows.Scan(&doc, &name, &rn); err != nil {
+				t.Fatalf("scan row _doc: %v", err)
+			}
+			if doc == nil {
+				t.Fatalf("row %d: _doc is nil, want JSON document", rn)
+			}
+			docStr := fmt.Sprintf("%s", doc)
+			if !strings.Contains(docStr, name) {
+				t.Fatalf("row %d: _doc %q does not contain name %q", rn, docStr, name)
+			}
+			names = append(names, name)
+		}
+		if len(names) != 2 || names[0] != "alice" || names[1] != "bob" {
+			t.Fatalf("extracted names = %v, want [alice bob]", names)
+		}
+
+		// SELECT * must NOT expose hidden _doc column.
+		starRows, err := db.Query(`SELECT *, ROW_NUMBER() OVER (ORDER BY id) AS rn FROM r3_t ORDER BY id`)
+		if err != nil {
+			t.Fatalf("select * with window: %v", err)
+		}
+		defer func() { _ = starRows.Close() }()
+		starCols, err := starRows.Columns()
+		if err != nil {
+			t.Fatalf("star columns: %v", err)
+		}
+		for _, c := range starCols {
+			if c == "_doc" {
+				t.Fatalf("SELECT * exposed hidden _doc column: %v", starCols)
+			}
+		}
+
+		// 4b. Schemaless collection: _doc and JSON_EXTRACT(_doc, ...) work with window functions, * omits _doc.
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+			Name: "r3_sdoc",
+			Options: collections.CollectionOptions{
+				DocumentFormat: collections.DocumentFormatJSON,
+			},
+		}); err != nil {
+			t.Fatalf("create r3_sdoc: %v", err)
+		}
+		col, err := mgr.OpenCollection("r3_sdoc")
+		if err != nil {
+			t.Fatalf("open r3_sdoc: %v", err)
+		}
+		if _, err := col.InsertBatch(
+			[][]byte{[]byte("d1"), []byte("d2")},
+			[][]byte{[]byte(`{"tag":"alpha","v":1}`), []byte(`{"tag":"beta","v":2}`)},
+		); err != nil {
+			t.Fatalf("insert r3_sdoc: %v", err)
+		}
+		sRows, err := db.Query(`SELECT _doc, JSON_EXTRACT(_doc, '$.tag'), ROW_NUMBER() OVER (ORDER BY _id) FROM r3_sdoc ORDER BY _id`)
+		if err != nil {
+			t.Fatalf("select _doc schemaless: %v", err)
+		}
+		defer func() { _ = sRows.Close() }()
+		var tags []string
+		for sRows.Next() {
+			var doc any
+			var tag string
+			var rn int64
+			if err := sRows.Scan(&doc, &tag, &rn); err != nil {
+				t.Fatalf("scan schemaless _doc: %v", err)
+			}
+			if doc == nil {
+				t.Fatalf("schemaless row %d: _doc is nil", rn)
+			}
+			tags = append(tags, tag)
+		}
+		if len(tags) != 2 || tags[0] != "alpha" || tags[1] != "beta" {
+			t.Fatalf("schemaless tags = %v, want [alpha beta]", tags)
+		}
+
+		sStarRows, err := db.Query(`SELECT *, ROW_NUMBER() OVER (ORDER BY _id) AS rn FROM r3_sdoc ORDER BY _id`)
+		if err != nil {
+			t.Fatalf("select * schemaless: %v", err)
+		}
+		defer func() { _ = sStarRows.Close() }()
+		sStarCols, err := sStarRows.Columns()
+		if err != nil {
+			t.Fatalf("schemaless star columns: %v", err)
+		}
+		for _, c := range sStarCols {
+			if c == "_doc" {
+				t.Fatalf("schemaless SELECT * exposed hidden _doc column: %v", sStarCols)
+			}
+		}
+	})
+}
