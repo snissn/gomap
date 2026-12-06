@@ -27,6 +27,7 @@ const (
 	columnVectorGraphQuantizedDotProductInvColumnName        = "quantized_dot_product_inv"
 	columnVectorGraphQuantizedScalarU8AlphaColumnName        = "scalar_u8_alpha"
 	columnVectorGraphQuantizedGranuleRowCountColumnName      = "granule_row_count"
+	columnVectorGraphQuantizedFP8ScaleColumnName             = "fp8_scale"
 	columnVectorGraphQuantizedRabitQPathConfigHashFormat     = "%s_quantized_rabitq_1bit_%016x_%s"
 	columnVectorGraphQuantizedBRQPathConfigHashFormat        = "%s_quantized_brq_1bit_%016x_%s"
 	columnVectorGraphQuantizedScalarU8UnsupportedVersionText = "scalar_u8 version=%d is unsupported"
@@ -271,6 +272,8 @@ func columnVectorGraphQuantizedAssetIDChecked(q QuantizedVectorIndexDefinition) 
 		return "quantized/" + q.Name + "/float16/codes", nil
 	case QuantizedVectorCodecBFloat16:
 		return "quantized/" + q.Name + "/bfloat16/codes", nil
+	case QuantizedVectorCodecFP8E4M3:
+		return "quantized/" + q.Name + "/fp8_e4m3/codes", nil
 	default:
 		return "quantized/" + q.Name + "/codes", nil
 	}
@@ -401,9 +404,9 @@ func appendColumnVectorGraphQuantizedPreparedAssetWithStableAuthority(assetRootD
 		return columnVectorGraphPreparedQuantizedAsset{}, err
 	}
 	alignment := columnAssetSegmentPayloadAlignment(ColumnAssetKindTCS1TypedColumnPart, sourceCfg)
-	if (q.Codec == QuantizedVectorCodecScalarU8 || q.Codec == QuantizedVectorCodecFloat16 || q.Codec == QuantizedVectorCodecBFloat16) && role == columnVectorIndexStateAssetRoleQuantizedCodes {
-		// This aligns the payload base to 64 bytes (ensuring 2-byte uint16
-		// alignment for FP16/BF16 SIMD loads as well as cache-line alignment of row 0).
+	if (q.Codec == QuantizedVectorCodecScalarU8 || q.Codec == QuantizedVectorCodecFloat16 || q.Codec == QuantizedVectorCodecBFloat16 || q.Codec == QuantizedVectorCodecFP8E4M3) && role == columnVectorIndexStateAssetRoleQuantizedCodes {
+		// This aligns the payload base to 64 bytes (ensuring 2-byte uint16 /
+		// 4-byte float32 alignment for FP16/BF16/FP8 loads as well as cache-line alignment of row 0).
 		alignment = columnVectorGraphScalarU8CodesAlignment
 	}
 	ref, appendErr := appender.appendKindWithAlignment(payload, ColumnAssetKindTCS1TypedColumnPart, generation, partID, alignment)
@@ -440,6 +443,11 @@ func prepareColumnVectorGraphQuantizedCodesPayload(collection string, base Colum
 			return nil, ColumnStoreConfig{}, fmt.Errorf("collections: column_graph quantized index %q bfloat16 version=%d is unsupported", q.Name, q.Version)
 		}
 		return prepareColumnVectorGraphHalfPrecisionQuantizedCodesPayload(collection, base, def, q, partID, rows, true)
+	case QuantizedVectorCodecFP8E4M3:
+		if q.Version != 1 {
+			return nil, ColumnStoreConfig{}, fmt.Errorf("collections: column_graph quantized index %q fp8_e4m3 version=%d is unsupported", q.Name, q.Version)
+		}
+		return prepareColumnVectorGraphFP8E4M3QuantizedCodesPayload(collection, base, def, q, partID, rows)
 	case rabitq.CodecName:
 		if q.Version != rabitq.CodecVersion {
 			return nil, ColumnStoreConfig{}, fmt.Errorf("collections: column_graph quantized index %q rabitq_1bit version=%d is unsupported", q.Name, q.Version)
@@ -1001,6 +1009,126 @@ func prepareColumnVectorGraphHalfPrecisionQuantizedCodesPayload(collection strin
 	return image.Bytes, sourceCfg, nil
 }
 
+func prepareColumnVectorGraphFP8E4M3QuantizedCodesPayload(collection string, base ColumnStoreConfig, def VectorIndexDefinition, q QuantizedVectorIndexDefinition, partID uint64, rows []columnVectorGraphAssetRow) ([]byte, ColumnStoreConfig, error) {
+	if _, err := normalizeVectorMetric(def.Metric); err != nil {
+		return nil, ColumnStoreConfig{}, fmt.Errorf("collections: column_graph quantized index %q metric %q is unsupported for fp8_e4m3", q.Name, def.Metric)
+	}
+	if def.Dimensions <= 0 {
+		return nil, ColumnStoreConfig{}, errors.New("collections: column_graph quantized asset dimensions must be positive")
+	}
+	sourceCfg, err := columnVectorGraphQuantizedCodesColumnStoreConfig(collection, base, def, q)
+	if err != nil {
+		return nil, ColumnStoreConfig{}, err
+	}
+	rowCount := len(rows)
+	if _, err := checkedColumnVectorGraphQuantizedRowBytes(rowCount, 8, "fp8_e4m3 primary_id"); err != nil {
+		return nil, ColumnStoreConfig{}, err
+	}
+	totalCodeBytes, err := checkedColumnVectorGraphQuantizedRowBytes(rowCount, def.Dimensions, "fp8_e4m3 codes")
+	if err != nil {
+		return nil, ColumnStoreConfig{}, err
+	}
+	if _, err := checkedColumnVectorGraphQuantizedRowBytes(rowCount, 4, "fp8_e4m3 scale"); err != nil {
+		return nil, ColumnStoreConfig{}, err
+	}
+	primaryIDs := make([]int64, rowCount)
+	codes := make([]byte, totalCodeBytes)
+	scales := make([]float32, rowCount)
+	f32Row := make([]float32, def.Dimensions)
+	canonicalCosine := vectorIndexUsesCosineNormalizedF32V1(def)
+	for rowIdx, row := range rows {
+		primaryIDs[rowIdx] = int64(rowIdx)
+		if len(row.Vector) != def.Dimensions {
+			return nil, ColumnStoreConfig{}, fmt.Errorf("collections: column_graph quantized asset row %d vector dimensions=%d want %d", rowIdx, len(row.Vector), def.Dimensions)
+		}
+		var srcVec []float32
+		if def.Metric == VectorMetricCosine {
+			if canonicalCosine {
+				if err := validateCosineNormalizedF32V1Canonical(row.Vector, def.Dimensions); err != nil {
+					return nil, ColumnStoreConfig{}, fmt.Errorf("collections: column_graph quantized asset row %d: %w", rowIdx, err)
+				}
+				srcVec = row.Vector
+			} else {
+				invNorm := row.InvNorm
+				if invNorm <= 0 || math.IsNaN(float64(invNorm)) || math.IsInf(float64(invNorm), 0) {
+					return nil, ColumnStoreConfig{}, fmt.Errorf("collections: column_graph quantized asset row %d inverse norm is invalid", rowIdx)
+				}
+				for j, v := range row.Vector {
+					f32Row[j] = v * invNorm
+				}
+				srcVec = f32Row
+			}
+		} else {
+			if err := validateFloat32Vector(row.Vector); err != nil {
+				return nil, ColumnStoreConfig{}, fmt.Errorf("collections: column_graph quantized asset row %d: %w", rowIdx, err)
+			}
+			srcVec = row.Vector
+		}
+		dst := codes[rowIdx*def.Dimensions : (rowIdx+1)*def.Dimensions]
+		scales[rowIdx] = vectorops.Float32ToFP8E4M3Scaled(dst, srcVec)
+	}
+	fixedRows, err := typedcolumn.NewFixedBytesRows(rowCount, def.Dimensions, codes)
+	if err != nil {
+		return nil, ColumnStoreConfig{}, err
+	}
+	part, err := typedcolumn.BuildColumnPart(partID, typedcolumn.Options{
+		SchemaVersion: uint32(sourceCfg.SchemaHash),
+		SchemaMode:    typedcolumn.ColumnSchemaFixed,
+		Columns: []typedcolumn.ColumnDefinition{
+			columnVectorGraphQuantizedPrimaryIDColumnDefinition(),
+			{
+				Name:               columnVectorGraphQuantizedCodesColumnName,
+				Type:               typedcolumn.ColumnTypeFixedBytes,
+				Encoding:           typedcolumn.EncodingRawFixedBytes,
+				FixedWidthElements: def.Dimensions,
+				Compression:        typedcolumn.CompressionNone,
+				CompressionSet:     true,
+				StatsDisabled:      true,
+			},
+			{
+				Name:           columnVectorGraphQuantizedFP8ScaleColumnName,
+				Type:           typedcolumn.ColumnTypeFloat32,
+				Encoding:       typedcolumn.EncodingRawFloat32,
+				Compression:    typedcolumn.CompressionNone,
+				CompressionSet: true,
+				StatsDisabled:  true,
+			},
+		},
+		LogicalPrimaryKey: typedcolumn.LogicalPrimaryKey{Columns: []string{typedColumnAdapterPrimaryIDColumn}},
+		SortKey:           typedcolumn.SortKey{Columns: []typedcolumn.SortKeyColumn{{Column: typedColumnAdapterPrimaryIDColumn}}},
+		PartPolicy:        typedcolumn.ColumnPartPolicy{RowsPerGranule: typedcolumn.DefaultRowsPerGranule},
+		Compression:       typedcolumn.ColumnCompressionPolicy{Default: typedcolumn.CompressionNone},
+	}, typedcolumn.Batch{
+		Rows: rowCount,
+		Columns: map[string][]int64{
+			typedColumnAdapterPrimaryIDColumn: primaryIDs,
+		},
+		FixedBytesColumns: map[string]typedcolumn.FixedBytesRows{
+			columnVectorGraphQuantizedCodesColumnName: fixedRows,
+		},
+		Float32Columns: map[string][]float32{
+			columnVectorGraphQuantizedFP8ScaleColumnName: scales,
+		},
+	})
+	if err != nil {
+		return nil, ColumnStoreConfig{}, err
+	}
+	image, err := typedcolumn.BuildColumnPartImage(part, typedcolumn.ColumnPartImageOptions{
+		LayoutLogicalTypes: map[string]string{
+			columnVectorGraphQuantizedCodesColumnName:    string(columnsemantics.LogicalByteVector),
+			columnVectorGraphQuantizedFP8ScaleColumnName: string(columnsemantics.LogicalFloat32),
+		},
+		SectionAlignment: columnVectorGraphScalarU8CodesAlignment,
+	})
+	if err != nil {
+		return nil, ColumnStoreConfig{}, err
+	}
+	if image.Rows != rowCount || image.PartID != partID {
+		return nil, ColumnStoreConfig{}, fmt.Errorf("collections: column_graph fp8_e4m3 quantized asset image rows/part=(%d,%d) want (%d,%d)", image.Rows, image.PartID, rowCount, partID)
+	}
+	return image.Bytes, sourceCfg, nil
+}
+
 func columnVectorGraphQuantizedPrimaryIDColumnDefinition() typedcolumn.ColumnDefinition {
 	return typedcolumn.ColumnDefinition{
 		Name:           typedColumnAdapterPrimaryIDColumn,
@@ -1064,6 +1192,26 @@ func columnVectorGraphQuantizedCodesColumnStoreConfig(collection string, base Co
 			ElementsPerRow:     def.Dimensions,
 			FixedWidthEncoding: ColumnFixedWidthEncodingLittleEndian,
 		}}
+	case QuantizedVectorCodecFP8E4M3:
+		if q.Version != 1 {
+			return ColumnStoreConfig{}, fmt.Errorf("collections: column_graph quantized index %q fp8_e4m3 version=%d is unsupported", q.Name, q.Version)
+		}
+		columns = []ColumnStoreColumn{
+			{
+				Name:        columnVectorGraphQuantizedCodesColumnName,
+				Path:        def.Field + "_quantized_fp8_e4m3_codes",
+				Owner:       TypedStorageOwnerColumnPart,
+				ValueType:   ColumnStoreValueByteVector,
+				BytesPerRow: def.Dimensions,
+			},
+			{
+				Name:               columnVectorGraphQuantizedFP8ScaleColumnName,
+				Path:               def.Field + "_quantized_fp8_e4m3_scale",
+				Owner:              TypedStorageOwnerColumnPart,
+				ValueType:          ColumnStoreValueFloat32,
+				FixedWidthEncoding: ColumnFixedWidthEncodingLittleEndian,
+			},
+		}
 	case rabitq.CodecName:
 		if q.Version != rabitq.CodecVersion {
 			return ColumnStoreConfig{}, fmt.Errorf("collections: column_graph quantized index %q rabitq_1bit version=%d is unsupported", q.Name, q.Version)
@@ -1708,7 +1856,7 @@ func loadColumnVectorGraphQuantizedAssetsForReader(rootDir, collection string, c
 		}
 		status.Asset = assetSet.Codes
 		start := time.Now()
-		if (q.Codec == QuantizedVectorCodecScalarU8 || q.Codec == QuantizedVectorCodecFloat16 || q.Codec == QuantizedVectorCodecBFloat16) && useResourceScalarU8 {
+		if (q.Codec == QuantizedVectorCodecScalarU8 || q.Codec == QuantizedVectorCodecFloat16 || q.Codec == QuantizedVectorCodecBFloat16 || q.Codec == QuantizedVectorCodecFP8E4M3) && useResourceScalarU8 {
 			loaded, err := loadColumnVectorGraphQuantizedAssetResourceStatus(rootDir, collection, cfg, def, graph, q, assetSet)
 			status = loaded
 			status.OpenNanos = uint64(time.Since(start).Nanoseconds())
@@ -2255,9 +2403,35 @@ func validateColumnVectorGraphQuantizedPreparedAsset(def VectorIndexDefinition, 
 		return validateColumnVectorGraphScalarU8PreparedAsset(def, q, prepared)
 	case QuantizedVectorCodecFloat16, QuantizedVectorCodecBFloat16:
 		return validateColumnVectorGraphHalfPrecisionPreparedAsset(def, q, prepared)
+	case QuantizedVectorCodecFP8E4M3:
+		return validateColumnVectorGraphFP8E4M3PreparedAsset(def, q, prepared)
 	default:
 		return nil
 	}
+}
+
+func validateColumnVectorGraphFP8E4M3PreparedAsset(def VectorIndexDefinition, q QuantizedVectorIndexDefinition, prepared *quantizedasset.Prepared) error {
+	if prepared == nil {
+		return errors.New("prepared asset is nil")
+	}
+	codeRows, ok := prepared.CodeRowView(quantizedasset.RoleCodes)
+	if !ok {
+		return fmt.Errorf("%s code row view unavailable", q.Codec)
+	}
+	if codeRows.Rows() != prepared.Rows() || codeRows.BytesPerRow() != def.Dimensions || codeRows.ElementsPerRow() != def.Dimensions {
+		return fmt.Errorf("%s code shape rows/bytes/elements=(%d,%d,%d) want (%d,%d,%d)", q.Codec, codeRows.Rows(), codeRows.BytesPerRow(), codeRows.ElementsPerRow(), prepared.Rows(), def.Dimensions, def.Dimensions)
+	}
+	scalePayload, ok := prepared.Float32Payload(quantizedasset.RoleStep)
+	if !ok || len(scalePayload) != prepared.Rows()*4 {
+		return fmt.Errorf("%s scale payload unavailable bytes=%d want %d", q.Codec, len(scalePayload), prepared.Rows()*4)
+	}
+	for row := 0; row < prepared.Rows(); row++ {
+		scale := math.Float32frombits(binary.LittleEndian.Uint32(scalePayload[row*4 : row*4+4]))
+		if !(scale > 0) || math.IsNaN(float64(scale)) || math.IsInf(float64(scale), 0) {
+			return fmt.Errorf("%s row %d scale=%v is invalid", q.Codec, row, scale)
+		}
+	}
+	return nil
 }
 
 func validateColumnVectorGraphHalfPrecisionPreparedAsset(def VectorIndexDefinition, q QuantizedVectorIndexDefinition, prepared *quantizedasset.Prepared) error {
@@ -2558,6 +2732,41 @@ func columnVectorGraphQuantizedAssetSchemaFromAssets(def VectorIndexDefinition, 
 			AssetBytes:       asset.AssetBytes,
 			Ref:              ref,
 		}}
+	case QuantizedVectorCodecFP8E4M3:
+		if q.Version != 1 {
+			return quantizedasset.SchemaDescriptor{}, fmt.Errorf("fp8_e4m3 version=%d is unsupported", q.Version)
+		}
+		schema.CodeDimensions = def.Dimensions
+		schema.CodeWidthBits = 8
+		schema.Codec = quantizedasset.CodecDescriptor{Name: q.Codec, Version: q.Version}
+		schema.Columns = []quantizedasset.ColumnDescriptor{
+			{
+				Role:             quantizedasset.RoleCodes,
+				Column:           columnVectorGraphQuantizedCodesColumnName,
+				AssetID:          asset.AssetID,
+				Required:         true,
+				LogicalType:      string(columnsemantics.LogicalByteVector),
+				Type:             typedcolumn.ColumnTypeFixedBytes,
+				Encoding:         typedcolumn.EncodingRawFixedBytes,
+				ElementsPerRow:   def.Dimensions,
+				BytesPerRow:      def.Dimensions,
+				SourceSchemaHash: asset.SourceSchemaHash,
+				AssetBytes:       asset.AssetBytes,
+				Ref:              ref,
+			},
+			{
+				Role:             quantizedasset.RoleStep,
+				Column:           columnVectorGraphQuantizedFP8ScaleColumnName,
+				AssetID:          asset.AssetID,
+				Required:         true,
+				LogicalType:      string(columnsemantics.LogicalFloat32),
+				Type:             typedcolumn.ColumnTypeFloat32,
+				Encoding:         typedcolumn.EncodingRawFloat32,
+				SourceSchemaHash: asset.SourceSchemaHash,
+				AssetBytes:       asset.AssetBytes,
+				Ref:              ref,
+			},
+		}
 	case rabitq.CodecName:
 		if q.Version != rabitq.CodecVersion {
 			return quantizedasset.SchemaDescriptor{}, fmt.Errorf("rabitq_1bit version=%d is unsupported", q.Version)

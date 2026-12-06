@@ -24,6 +24,7 @@ const (
 	columnVectorGraphQuantizedScorerKindBRQ1Bit
 	columnVectorGraphQuantizedScorerKindFloat16
 	columnVectorGraphQuantizedScorerKindBFloat16
+	columnVectorGraphQuantizedScorerKindFP8E4M3
 )
 
 type columnVectorGraphQuantizedScorer struct {
@@ -32,6 +33,7 @@ type columnVectorGraphQuantizedScorer struct {
 	rabitq        columnVectorGraphRabitQQuantizedScorer
 	brq           columnVectorGraphBRQQuantizedScorer
 	halfPrecision columnVectorGraphHalfPrecisionQuantizedScorer
+	fp8E4M3       columnVectorGraphFP8E4M3QuantizedScorer
 }
 
 func (r *columnVectorGraphPhysicalRowReader) prepareQuantizedScorer(mode columnVectorGraphNativeSearchQueryMode, indexName string, query []float32, queryInvNorm float32, scratch *columnVectorGraphNativeSearchScratch) (columnVectorGraphQuantizedScorer, error) {
@@ -73,6 +75,12 @@ func (r *columnVectorGraphPhysicalRowReader) prepareQuantizedScorer(mode columnV
 			return columnVectorGraphQuantizedScorer{}, err
 		}
 		return columnVectorGraphQuantizedScorer{kind: columnVectorGraphQuantizedScorerKindBFloat16, halfPrecision: scorer}, nil
+	case QuantizedVectorCodecFP8E4M3:
+		scorer, err := r.prepareFP8E4M3QuantizedScorer(mode, indexName, query, queryInvNorm, scratch)
+		if err != nil {
+			return columnVectorGraphQuantizedScorer{}, err
+		}
+		return columnVectorGraphQuantizedScorer{kind: columnVectorGraphQuantizedScorerKindFP8E4M3, fp8E4M3: scorer}, nil
 	default:
 		return columnVectorGraphQuantizedScorer{}, fmt.Errorf("%w: %w: column_graph %q quantized index %q codec/version=(%q,%d) is unsupported", ErrVectorIndexSearchUnavailable, errColumnVectorGraphQuantizedAssetInvalid, r.def.Name, indexName, qdef.Codec, qdef.Version)
 	}
@@ -91,6 +99,8 @@ func (s *columnVectorGraphQuantizedScorer) scoreOrdinal(ordinal int, scratch *co
 		return s.brq.scoreOrdinal(ordinal, scratch, stats)
 	case columnVectorGraphQuantizedScorerKindFloat16, columnVectorGraphQuantizedScorerKindBFloat16:
 		return s.halfPrecision.scoreOrdinal(ordinal, scratch, stats)
+	case columnVectorGraphQuantizedScorerKindFP8E4M3:
+		return s.fp8E4M3.scoreOrdinal(ordinal, scratch, stats)
 	default:
 		return 0, fmt.Errorf("%w: column_graph quantized scorer is unavailable", ErrVectorIndexSearchUnavailable)
 	}
@@ -109,6 +119,8 @@ func (s *columnVectorGraphQuantizedScorer) scoreOrdinals(ordinals []int, dst []f
 		return s.brq.scoreOrdinals(ordinals, dst, scratch, stats)
 	case columnVectorGraphQuantizedScorerKindFloat16, columnVectorGraphQuantizedScorerKindBFloat16:
 		return s.halfPrecision.scoreOrdinals(ordinals, dst, scratch, stats)
+	case columnVectorGraphQuantizedScorerKindFP8E4M3:
+		return s.fp8E4M3.scoreOrdinals(ordinals, dst, scratch, stats)
 	default:
 		return dst[:0], fmt.Errorf("%w: column_graph quantized scorer is unavailable", ErrVectorIndexSearchUnavailable)
 	}
@@ -1906,6 +1918,319 @@ func (s *columnVectorGraphHalfPrecisionQuantizedScorer) scoreGreedyBestRowIDsPre
 }
 
 func (s *columnVectorGraphHalfPrecisionQuantizedScorer) scoreAndPushFrontierVisitedRowIDsPrevalidated(rowIDs []uint32, topK int, scratch *columnVectorGraphNativeSearchScratch, stats *columnVectorGraphNativeSearchStats) (int, error) {
+	if len(rowIDs) == 0 {
+		return 0, nil
+	}
+	var scoreScratch []float64
+	if scratch != nil {
+		scoreScratch = scratch.scoreTileScores
+	}
+	scores, err := s.scoreRowIDsPrevalidated(rowIDs, scoreScratch, scratch, stats)
+	if err != nil {
+		return 0, err
+	}
+	if scratch != nil {
+		scratch.scoreTileScores = scores
+	}
+	for i, rowID := range rowIDs {
+		candidate := columnVectorGraphSearchCandidate{ordinal: int(rowID), score: scores[i]}
+		if scratch.insertTop(topK, candidate) {
+			scratch.pushFrontierAccounting(candidate, stats)
+		}
+	}
+	return len(rowIDs), nil
+}
+
+type columnVectorGraphFP8E4M3QuantizedScorer struct {
+	indexName    string
+	metric       VectorMetric
+	dims         int
+	codeRows     quantizedasset.CodeRowView
+	codePayload  []byte
+	scalePayload []byte
+	scales       []float32
+	// query aliases caller-owned scratch (unit-normalized for Cosine; raw for InnerProduct/L2).
+	query []float32
+}
+
+func (r *columnVectorGraphPhysicalRowReader) prepareFP8E4M3QuantizedScorer(mode columnVectorGraphNativeSearchQueryMode, indexName string, query []float32, queryInvNorm float32, scratch *columnVectorGraphNativeSearchScratch) (columnVectorGraphFP8E4M3QuantizedScorer, error) {
+	if r == nil {
+		return columnVectorGraphFP8E4M3QuantizedScorer{}, errNilColumnVectorGraphPhysicalRowReader
+	}
+	status, ok := r.quantizedAssetStatus[indexName]
+	if !ok {
+		return columnVectorGraphFP8E4M3QuantizedScorer{}, fmt.Errorf("%w: %w: column_graph %q query_mode=%s quantized index %q has no prepared quantized score-plane asset", ErrVectorIndexSearchUnavailable, errColumnVectorGraphQuantizedAssetMissing, r.def.Name, mode.String(), indexName)
+	}
+	if status.Err != nil {
+		return columnVectorGraphFP8E4M3QuantizedScorer{}, fmt.Errorf("%w: column_graph %q query_mode=%s quantized index %q score-plane asset unavailable: %w", ErrVectorIndexSearchUnavailable, r.def.Name, mode.String(), indexName, status.Err)
+	}
+	if status.Prepared == nil {
+		return columnVectorGraphFP8E4M3QuantizedScorer{}, fmt.Errorf("%w: %w: column_graph %q query_mode=%s quantized index %q has no prepared quantized score-plane asset", ErrVectorIndexSearchUnavailable, errColumnVectorGraphQuantizedAssetMissing, r.def.Name, mode.String(), indexName)
+	}
+	qdef, ok := findQuantizedVectorIndex(r.def, indexName)
+	if !ok {
+		return columnVectorGraphFP8E4M3QuantizedScorer{}, fmt.Errorf("%w: column_graph %q quantized index %q is not declared", ErrVectorIndexSearchUnavailable, r.def.Name, indexName)
+	}
+	if !quantizedVectorIndexDefinitionValuesEqual(status.Definition, qdef) {
+		return columnVectorGraphFP8E4M3QuantizedScorer{}, fmt.Errorf("%w: %w: column_graph %q query_mode=%s quantized index %q prepared definition mismatch", ErrVectorIndexSearchUnavailable, errColumnVectorGraphQuantizedAssetStale, r.def.Name, mode.String(), indexName)
+	}
+	if qdef.Codec != QuantizedVectorCodecFP8E4M3 || qdef.Version != 1 {
+		return columnVectorGraphFP8E4M3QuantizedScorer{}, fmt.Errorf("%w: %w: column_graph %q quantized index %q codec/version=(%q,%d) is not fp8_e4m3 v1", ErrVectorIndexSearchUnavailable, errColumnVectorGraphQuantizedAssetInvalid, r.def.Name, indexName, qdef.Codec, qdef.Version)
+	}
+	if _, err := normalizeVectorMetric(r.def.Metric); err != nil {
+		return columnVectorGraphFP8E4M3QuantizedScorer{}, fmt.Errorf("%w: %w: column_graph %q quantized index %q metric %q is unsupported for fp8_e4m3 scorer", ErrVectorIndexSearchUnavailable, errColumnVectorGraphQuantizedAssetInvalid, r.def.Name, indexName, r.def.Metric)
+	}
+	if len(query) != r.def.Dimensions {
+		return columnVectorGraphFP8E4M3QuantizedScorer{}, fmt.Errorf("collections: column_graph %q query dims=%d want %d: %w", r.def.Name, len(query), r.def.Dimensions, errColumnVectorGraphNativeSearchQueryDimensionMismatch)
+	}
+	if scratch == nil {
+		return columnVectorGraphFP8E4M3QuantizedScorer{}, fmt.Errorf("collections: column_graph %q: %w", r.def.Name, errColumnVectorGraphNativeSearchScratchRequired)
+	}
+	prepared := status.Prepared
+	if prepared.Rows() != r.RowCount() {
+		return columnVectorGraphFP8E4M3QuantizedScorer{}, fmt.Errorf("%w: %w: column_graph %q query_mode=%s quantized index %q prepared rows=%d want graph rows=%d", ErrVectorIndexSearchUnavailable, errColumnVectorGraphQuantizedAssetStale, r.def.Name, mode.String(), indexName, prepared.Rows(), r.RowCount())
+	}
+	codeRows, ok := prepared.CodeRowView(quantizedasset.RoleCodes)
+	if !ok {
+		return columnVectorGraphFP8E4M3QuantizedScorer{}, fmt.Errorf("%w: %w: column_graph %q query_mode=%s quantized index %q code row view unavailable", ErrVectorIndexSearchUnavailable, errColumnVectorGraphQuantizedAssetInvalid, r.def.Name, mode.String(), indexName)
+	}
+	if codeRows.Rows() != r.RowCount() {
+		return columnVectorGraphFP8E4M3QuantizedScorer{}, fmt.Errorf("%w: %w: column_graph %q query_mode=%s quantized index %q code row view rows=%d want graph rows=%d", ErrVectorIndexSearchUnavailable, errColumnVectorGraphQuantizedAssetStale, r.def.Name, mode.String(), indexName, codeRows.Rows(), r.RowCount())
+	}
+	if codeRows.BytesPerRow() != r.def.Dimensions || codeRows.ElementsPerRow() != r.def.Dimensions {
+		return columnVectorGraphFP8E4M3QuantizedScorer{}, fmt.Errorf("%w: %w: column_graph %q query_mode=%s quantized index %q code shape bytes/elements=(%d,%d) want (%d,%d)", ErrVectorIndexSearchUnavailable, errColumnVectorGraphQuantizedAssetInvalid, r.def.Name, mode.String(), indexName, codeRows.BytesPerRow(), codeRows.ElementsPerRow(), r.def.Dimensions, r.def.Dimensions)
+	}
+	codePayload, ok := codeRows.PayloadBytes()
+	if !ok || len(codePayload) != r.RowCount()*r.def.Dimensions {
+		return columnVectorGraphFP8E4M3QuantizedScorer{}, fmt.Errorf("%w: %w: column_graph %q query_mode=%s quantized index %q code row payload bytes=%d ok=%v want %d", ErrVectorIndexSearchUnavailable, errColumnVectorGraphQuantizedAssetInvalid, r.def.Name, mode.String(), indexName, len(codePayload), ok, r.RowCount()*r.def.Dimensions)
+	}
+	scalePayload, ok := prepared.Float32Payload(quantizedasset.RoleStep)
+	if !ok || len(scalePayload) != r.RowCount()*4 {
+		return columnVectorGraphFP8E4M3QuantizedScorer{}, fmt.Errorf("%w: %w: column_graph %q query_mode=%s quantized index %q fp8_scale payload bytes=%d ok=%v want %d", ErrVectorIndexSearchUnavailable, errColumnVectorGraphQuantizedAssetInvalid, r.def.Name, mode.String(), indexName, len(scalePayload), ok, r.RowCount()*4)
+	}
+	scratch.quantizedQueryFloat32 = ensureColumnVectorGraphNativeFloat32Scratch(scratch.quantizedQueryFloat32, r.def.Dimensions)
+	preparedQuery := scratch.quantizedQueryFloat32[:r.def.Dimensions]
+	if r.def.Metric == VectorMetricCosine {
+		if queryInvNorm <= 0 || math.IsNaN(float64(queryInvNorm)) || math.IsInf(float64(queryInvNorm), 0) {
+			derived, err := columnVectorGraphInvNormForMetric(VectorMetricCosine, query)
+			if err != nil {
+				return columnVectorGraphFP8E4M3QuantizedScorer{}, fmt.Errorf("collections: column_graph %q query norm: %w: %w", r.def.Name, errColumnVectorGraphNativeSearchQueryNormInvalid, err)
+			}
+			queryInvNorm = derived
+		}
+		for i, v := range query {
+			preparedQuery[i] = v * queryInvNorm
+		}
+	} else {
+		if err := validateFloat32Vector(query); err != nil {
+			return columnVectorGraphFP8E4M3QuantizedScorer{}, fmt.Errorf("collections: column_graph %q query: %w: %w", r.def.Name, errColumnVectorGraphNativeSearchQueryNormInvalid, err)
+		}
+		copy(preparedQuery, query)
+	}
+	var scales []float32
+	if quantizedHalfPrecisionHostLittleEndian && len(scalePayload) > 0 && len(scalePayload)%4 == 0 && uintptr(unsafe.Pointer(unsafe.SliceData(scalePayload)))%4 == 0 {
+		scales = unsafe.Slice((*float32)(unsafe.Pointer(unsafe.SliceData(scalePayload))), len(scalePayload)/4)
+	}
+	return columnVectorGraphFP8E4M3QuantizedScorer{
+		indexName:    indexName,
+		metric:       r.def.Metric,
+		dims:         r.def.Dimensions,
+		codeRows:     codeRows,
+		codePayload:  codePayload,
+		scalePayload: scalePayload,
+		scales:       scales,
+		query:        preparedQuery,
+	}, nil
+}
+
+func (s *columnVectorGraphFP8E4M3QuantizedScorer) validatePrepared() error {
+	if s == nil || !s.codeRows.Valid() || s.dims <= 0 || len(s.codePayload) != s.codeRows.Rows()*s.dims || len(s.scalePayload) != s.codeRows.Rows()*4 || len(s.query) != s.dims {
+		return fmt.Errorf("%w: column_graph quantized fp8_e4m3 scorer is unavailable", ErrVectorIndexSearchUnavailable)
+	}
+	return nil
+}
+
+func (s *columnVectorGraphFP8E4M3QuantizedScorer) scaleAt(ordinal int) float64 {
+	if len(s.scales) == s.codeRows.Rows() {
+		return float64(s.scales[ordinal])
+	}
+	off := ordinal * 4
+	return float64(math.Float32frombits(binary.LittleEndian.Uint32(s.scalePayload[off : off+4])))
+}
+
+func (s *columnVectorGraphFP8E4M3QuantizedScorer) scoreSingleRow(row []byte, scale float64) (float64, bool) {
+	var score float64
+	if s.metric == VectorMetricL2 {
+		score = -vectorops.L2SquaredFP8E4M3Float32(row, scale, s.query)
+	} else {
+		score = scale * vectorops.DotFP8E4M3Float32(row, s.query)
+	}
+	if math.IsNaN(score) || math.IsInf(score, 0) {
+		return 0, false
+	}
+	return score, true
+}
+
+func (s *columnVectorGraphFP8E4M3QuantizedScorer) scoreBatch4Rows(r0, r1, r2, r3 []byte, s0, s1, s2, s3 float64) ([4]float64, bool) {
+	var out [4]float64
+	if s.metric == VectorMetricL2 {
+		d := vectorops.L2SquaredFP8E4M3Float32Batch4(r0, r1, r2, r3, s0, s1, s2, s3, s.query)
+		out = [4]float64{-d[0], -d[1], -d[2], -d[3]}
+	} else {
+		dots := vectorops.DotFP8E4M3Float32Batch4(r0, r1, r2, r3, s.query)
+		out = [4]float64{s0 * dots[0], s1 * dots[1], s2 * dots[2], s3 * dots[3]}
+	}
+	for i := range out {
+		if math.IsNaN(out[i]) || math.IsInf(out[i], 0) {
+			return [4]float64{}, false
+		}
+	}
+	return out, true
+}
+
+func (s *columnVectorGraphFP8E4M3QuantizedScorer) recordScoreStats(stats *columnVectorGraphNativeSearchStats, count int) {
+	if stats == nil || count <= 0 {
+		return
+	}
+	count64 := uint64(count)
+	stats.VisitedNodes += count64
+	stats.CandidateFetches += count64
+	stats.QuantizedScoreCalls += count64
+	stats.QuantizedCodeBytesRead += count64 * uint64(s.dims)
+}
+
+func (s *columnVectorGraphFP8E4M3QuantizedScorer) scoreOrdinal(ordinal int, scratch *columnVectorGraphNativeSearchScratch, stats *columnVectorGraphNativeSearchStats) (float64, error) {
+	_ = scratch
+	if err := s.validatePrepared(); err != nil {
+		return 0, err
+	}
+	if ordinal < 0 || ordinal >= s.codeRows.Rows() {
+		return 0, fmt.Errorf("%w: column_graph quantized index %q fp8_e4m3 ordinal=%d unavailable", ErrVectorIndexSearchUnavailable, s.indexName, ordinal)
+	}
+	base := ordinal * s.dims
+	score, ok := s.scoreSingleRow(s.codePayload[base:base+s.dims], s.scaleAt(ordinal))
+	if !ok {
+		return 0, fmt.Errorf("%w: column_graph quantized index %q fp8_e4m3 ordinal=%d produced non-finite score", ErrVectorIndexSearchUnavailable, s.indexName, ordinal)
+	}
+	s.recordScoreStats(stats, 1)
+	return score, nil
+}
+
+func (s *columnVectorGraphFP8E4M3QuantizedScorer) scoreOrdinals(ordinals []int, dst []float64, scratch *columnVectorGraphNativeSearchScratch, stats *columnVectorGraphNativeSearchStats) ([]float64, error) {
+	_ = scratch
+	if cap(dst) < len(ordinals) {
+		dst = make([]float64, len(ordinals))
+	} else {
+		dst = dst[:len(ordinals)]
+	}
+	if len(ordinals) == 0 {
+		return dst, nil
+	}
+	if err := s.validatePrepared(); err != nil {
+		return dst[:0], err
+	}
+	rows := s.codeRows.Rows()
+	dims := s.dims
+	for _, o := range ordinals {
+		if o < 0 || o >= rows {
+			return dst[:0], fmt.Errorf("%w: column_graph quantized index %q fp8_e4m3 ordinal=%d unavailable", ErrVectorIndexSearchUnavailable, s.indexName, o)
+		}
+	}
+	i := 0
+	for ; i+3 < len(ordinals); i += 4 {
+		o0, o1, o2, o3 := ordinals[i], ordinals[i+1], ordinals[i+2], ordinals[i+3]
+		b0, b1, b2, b3 := o0*dims, o1*dims, o2*dims, o3*dims
+		batch, ok := s.scoreBatch4Rows(
+			s.codePayload[b0:b0+dims], s.codePayload[b1:b1+dims], s.codePayload[b2:b2+dims], s.codePayload[b3:b3+dims],
+			s.scaleAt(o0), s.scaleAt(o1), s.scaleAt(o2), s.scaleAt(o3),
+		)
+		if !ok {
+			return dst[:i], fmt.Errorf("%w: column_graph quantized index %q fp8_e4m3 batch produced non-finite score", ErrVectorIndexSearchUnavailable, s.indexName)
+		}
+		dst[i], dst[i+1], dst[i+2], dst[i+3] = batch[0], batch[1], batch[2], batch[3]
+	}
+	for ; i < len(ordinals); i++ {
+		o := ordinals[i]
+		b := o * dims
+		score, ok := s.scoreSingleRow(s.codePayload[b:b+dims], s.scaleAt(o))
+		if !ok {
+			return dst[:i], fmt.Errorf("%w: column_graph quantized index %q fp8_e4m3 ordinal=%d produced non-finite score", ErrVectorIndexSearchUnavailable, s.indexName, o)
+		}
+		dst[i] = score
+	}
+	s.recordScoreStats(stats, len(ordinals))
+	return dst, nil
+}
+
+func (s *columnVectorGraphFP8E4M3QuantizedScorer) scoreRowIDsPrevalidated(rowIDs []uint32, dst []float64, scratch *columnVectorGraphNativeSearchScratch, stats *columnVectorGraphNativeSearchStats) ([]float64, error) {
+	_ = scratch
+	if cap(dst) < len(rowIDs) {
+		dst = make([]float64, len(rowIDs))
+	} else {
+		dst = dst[:len(rowIDs)]
+	}
+	if len(rowIDs) == 0 {
+		return dst, nil
+	}
+	if err := s.validatePrepared(); err != nil {
+		return dst[:0], err
+	}
+	dims := s.dims
+	i := 0
+	for ; i+3 < len(rowIDs); i += 4 {
+		o0, o1, o2, o3 := int(rowIDs[i]), int(rowIDs[i+1]), int(rowIDs[i+2]), int(rowIDs[i+3])
+		b0, b1, b2, b3 := o0*dims, o1*dims, o2*dims, o3*dims
+		batch, ok := s.scoreBatch4Rows(
+			s.codePayload[b0:b0+dims], s.codePayload[b1:b1+dims], s.codePayload[b2:b2+dims], s.codePayload[b3:b3+dims],
+			s.scaleAt(o0), s.scaleAt(o1), s.scaleAt(o2), s.scaleAt(o3),
+		)
+		if !ok {
+			return dst[:i], fmt.Errorf("%w: column_graph quantized index %q fp8_e4m3 batch produced non-finite score", ErrVectorIndexSearchUnavailable, s.indexName)
+		}
+		dst[i], dst[i+1], dst[i+2], dst[i+3] = batch[0], batch[1], batch[2], batch[3]
+	}
+	for ; i < len(rowIDs); i++ {
+		o := int(rowIDs[i])
+		b := o * dims
+		score, ok := s.scoreSingleRow(s.codePayload[b:b+dims], s.scaleAt(o))
+		if !ok {
+			return dst[:i], fmt.Errorf("%w: column_graph quantized index %q fp8_e4m3 row_id=%d produced non-finite score", ErrVectorIndexSearchUnavailable, s.indexName, rowIDs[i])
+		}
+		dst[i] = score
+	}
+	s.recordScoreStats(stats, len(rowIDs))
+	return dst, nil
+}
+
+func (s *columnVectorGraphFP8E4M3QuantizedScorer) scoreGreedyBestRowIDsPrevalidated(rowIDs []uint32, best int, bestScore float64, scratch *columnVectorGraphNativeSearchScratch, stats *columnVectorGraphNativeSearchStats) (int, float64, bool, error) {
+	if len(rowIDs) == 0 {
+		return best, bestScore, false, nil
+	}
+	var scoreScratch []float64
+	if scratch != nil {
+		scoreScratch = scratch.scoreTileScores
+	}
+	scores, err := s.scoreRowIDsPrevalidated(rowIDs, scoreScratch, scratch, stats)
+	if err != nil {
+		return best, bestScore, false, err
+	}
+	if scratch != nil {
+		scratch.scoreTileScores = scores
+	}
+	changed := false
+	for i, rowID := range rowIDs {
+		neighborOrdinal := int(rowID)
+		score := scores[i]
+		if score > bestScore || (score == bestScore && neighborOrdinal < best) {
+			best = neighborOrdinal
+			bestScore = score
+			changed = true
+		}
+	}
+	return best, bestScore, changed, nil
+}
+
+func (s *columnVectorGraphFP8E4M3QuantizedScorer) scoreAndPushFrontierVisitedRowIDsPrevalidated(rowIDs []uint32, topK int, scratch *columnVectorGraphNativeSearchScratch, stats *columnVectorGraphNativeSearchStats) (int, error) {
 	if len(rowIDs) == 0 {
 		return 0, nil
 	}

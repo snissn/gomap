@@ -1,0 +1,357 @@
+package vectorops
+
+import (
+	"fmt"
+	"math"
+	"math/rand"
+	"testing"
+)
+
+var (
+	fp8BenchSinkF64  float64
+	fp8BenchSinkArr4 [4]float64
+	fp8BenchSinkF32  float32
+)
+
+func TestFP8E4M3DecodeLUTExhaustive(t *testing.T) {
+	for code := 0; code < 256; code++ {
+		b := byte(code)
+		sign := 1.0
+		if (b & 0x80) != 0 {
+			sign = -1.0
+		}
+		exp := int((b >> 3) & 0x0f)
+		mant := int(b & 0x07)
+
+		got32 := fp8E4M3ToFloat32LUT[b]
+		got64 := fp8E4M3ToFloat64LUT[b]
+
+		if exp == 15 && mant == 7 {
+			if !math.IsNaN(float64(got32)) || !math.IsNaN(got64) {
+				t.Fatalf("code=0x%02x want NaN, got f32=%v f64=%v", b, got32, got64)
+			}
+			continue
+		}
+
+		var want float64
+		if exp == 0 {
+			want = sign * math.Ldexp(float64(mant), -9)
+		} else {
+			want = sign * math.Ldexp(1.0+float64(mant)/8.0, exp-7)
+		}
+
+		if got64 != want || float64(got32) != want {
+			t.Fatalf("code=0x%02x (exp=%d mant=%d) got f32=%g f64=%g want %g", b, exp, mant, got32, got64, want)
+		}
+		// Check ±0 sign preservation.
+		if exp == 0 && mant == 0 {
+			if math.Signbit(float64(got32)) != (sign < 0) {
+				t.Fatalf("code=0x%02x signbit=%v want %v", b, math.Signbit(float64(got32)), sign < 0)
+			}
+		}
+
+		// Round-trip every finite E4M3FN value back through Float32ToFP8E4M3.
+		var rt [1]byte
+		Float32ToFP8E4M3(rt[:], []float32{got32})
+		if rt[0] != b {
+			t.Fatalf("round-trip code=0x%02x (%g) -> got 0x%02x", b, got32, rt[0])
+		}
+	}
+
+	// Spot-check key OCP E4M3FN constants.
+	if fp8E4M3ToFloat64LUT[0x7e] != 448.0 || fp8E4M3ToFloat64LUT[0xfe] != -448.0 {
+		t.Fatalf("max finite mismatch: +0x7e=%v -0xfe=%v", fp8E4M3ToFloat64LUT[0x7e], fp8E4M3ToFloat64LUT[0xfe])
+	}
+	if fp8E4M3ToFloat64LUT[0x08] != 0.015625 {
+		t.Fatalf("min normal mismatch: 0x08=%v want 0.015625", fp8E4M3ToFloat64LUT[0x08])
+	}
+	if fp8E4M3ToFloat64LUT[0x01] != 0.001953125 {
+		t.Fatalf("min subnormal mismatch: 0x01=%v want 0.001953125", fp8E4M3ToFloat64LUT[0x01])
+	}
+}
+
+func TestFloat32ToFP8E4M3RoundingAndSpecials(t *testing.T) {
+	negZero := math.Float32frombits(0x80000000)
+	cases := []struct {
+		name string
+		in   float32
+		want byte
+	}{
+		{"pos_zero", 0.0, 0x00},
+		{"neg_zero", negZero, 0x80},
+		{"one", 1.0, 0x38},
+		{"neg_one", -1.0, 0xb8},
+		{"max_finite", 448.0, 0x7e},
+		{"neg_max_finite", -448.0, 0xfe},
+		{"clamp_above_max", 500.0, 0x7e},
+		{"clamp_huge", 1e20, 0x7e},
+		{"clamp_neg_huge", -1e20, 0xfe},
+		{"pos_inf_saturates", float32(math.Inf(1)), 0x7e},
+		{"neg_inf_saturates", float32(math.Inf(-1)), 0xfe},
+		// Ties-to-even in normal range: 1.0 (0x38, even), 1.125 (0x39, odd), 1.25 (0x3a, even).
+		{"tie_to_even_down", 1.0625, 0x38},       // halfway between 1.0 (even) and 1.125 (odd) -> 1.0
+		{"tie_to_even_up", 1.1875, 0x3a},         // halfway between 1.125 (odd) and 1.25 (even) -> 1.25
+		{"above_half_up", 1.0625 + 1e-6, 0x39},   // just above halfway -> 1.125
+		{"below_half_down", 1.1875 - 1e-6, 0x39}, // just below halfway -> 1.125
+		// Subnormal ties-to-even: 0 (0x00, even), 2^-9 (0x01, odd), 2*2^-9 (0x02, even).
+		{"subnormal_tie_zero_even", float32(math.Ldexp(1, -10)), 0x00},
+		{"subnormal_above_half_to_min", float32(math.Ldexp(1, -10) * 1.0001), 0x01},
+		{"subnormal_tie_to_2", float32(math.Ldexp(3, -10)), 0x02},
+		{"subnormal_to_normal_carry", float32(math.Ldexp(15, -10)), 0x08}, // halfway between 7*2^-9 (odd) and 8*2^-9=2^-6 (even) -> 0x08
+		{"tiny_underflow_pos", 1e-10, 0x00},
+		{"tiny_underflow_neg", -1e-10, 0x80},
+		// 416 (0x7d, odd) .. 448 (0x7e, even): halfway 432 -> 448 (0x7e).
+		{"high_tie_to_448", 432.0, 0x7e},
+	}
+
+	var dst [1]byte
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			Float32ToFP8E4M3(dst[:], []float32{tc.in})
+			if dst[0] != tc.want {
+				t.Fatalf("Float32ToFP8E4M3(%g) = 0x%02x want 0x%02x", tc.in, dst[0], tc.want)
+			}
+		})
+	}
+
+	// NaN check.
+	Float32ToFP8E4M3(dst[:], []float32{float32(math.NaN())})
+	if (dst[0] & 0x7f) != 0x7f {
+		t.Fatalf("Float32ToFP8E4M3(NaN) = 0x%02x want 0x7f/0xff", dst[0])
+	}
+}
+
+func TestFloat32ToFP8E4M3ScaledDynamicRange(t *testing.T) {
+	rng := rand.New(rand.NewSource(6528))
+	scales := []float32{1e-20, 1e-5, 1.0, 1e5, 1e20}
+	for _, mag := range scales {
+		t.Run(fmt.Sprintf("mag_%g", mag), func(t *testing.T) {
+			src := make([]float32, 128)
+			for i := range src {
+				src[i] = (rng.Float32()*2 - 1) * mag
+			}
+			codes := make([]byte, len(src))
+			scale := Float32ToFP8E4M3Scaled(codes, src)
+			if scale <= 0 || math.IsNaN(float64(scale)) || math.IsInf(float64(scale), 0) {
+				t.Fatalf("invalid scale %v for mag=%g", scale, mag)
+			}
+			decoded := make([]float32, len(src))
+			FP8E4M3ToFloat32(decoded, codes)
+			var errSq, normSq float64
+			for i := range src {
+				recon := float64(decoded[i]) * float64(scale)
+				diff := recon - float64(src[i])
+				errSq += diff * diff
+				normSq += float64(src[i]) * float64(src[i])
+			}
+			relRMSE := math.Sqrt(errSq / normSq)
+			if relRMSE > 0.05 {
+				t.Fatalf("mag=%g relative RMSE=%v want <= 0.05", mag, relRMSE)
+			}
+		})
+	}
+
+	// All-zero vector.
+	zeros := make([]float32, 16)
+	codes := make([]byte, 16)
+	if scale := Float32ToFP8E4M3Scaled(codes, zeros); scale != 1.0 {
+		t.Fatalf("all-zero scale=%v want 1.0", scale)
+	}
+	for i, c := range codes {
+		if c != 0 {
+			t.Fatalf("all-zero code[%d]=0x%02x want 0", i, c)
+		}
+	}
+}
+
+func TestFP8E4M3DotAndL2ParityAcrossLengths(t *testing.T) {
+	rng := rand.New(rand.NewSource(652801))
+	lengths := []int{0, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 31, 32, 63, 64, 128, 384, 768, 1536}
+	for _, n := range lengths {
+		a0 := make([]byte, n)
+		a1 := make([]byte, n)
+		a2 := make([]byte, n)
+		a3 := make([]byte, n)
+		b := make([]float32, n)
+		for i := 0; i < n; i++ {
+			a0[i] = randomFiniteFP8(rng)
+			a1[i] = randomFiniteFP8(rng)
+			a2[i] = randomFiniteFP8(rng)
+			a3[i] = randomFiniteFP8(rng)
+			b[i] = rng.Float32()*2 - 1
+		}
+		scales := [4]float64{0.0025, 0.125, 1.75, 42.5}
+
+		// Reference scalar dot and L2.
+		refDot := func(code []byte) float64 {
+			var sum float64
+			for i, c := range code {
+				sum += fp8E4M3ToFloat64LUT[c] * float64(b[i])
+			}
+			return sum
+		}
+		refL2 := func(code []byte, sc float64) float64 {
+			var sum float64
+			for i, c := range code {
+				d := sc*fp8E4M3ToFloat64LUT[c] - float64(b[i])
+				sum += d * d
+			}
+			return sum
+		}
+
+		gotDot := DotFP8E4M3Float32(a0, b)
+		wantDot := refDot(a0)
+		if !fp8ApproxEqual(gotDot, wantDot, 1e-10) {
+			t.Fatalf("len=%d DotFP8E4M3Float32 got=%g want=%g", n, gotDot, wantDot)
+		}
+
+		gotL2 := L2SquaredFP8E4M3Float32(a0, scales[0], b)
+		wantL2 := refL2(a0, scales[0])
+		if !fp8ApproxEqual(gotL2, wantL2, 1e-10) {
+			t.Fatalf("len=%d L2SquaredFP8E4M3Float32 got=%g want=%g", n, gotL2, wantL2)
+		}
+
+		gotDot4 := DotFP8E4M3Float32Batch4(a0, a1, a2, a3, b)
+		wantDot4 := [4]float64{refDot(a0), refDot(a1), refDot(a2), refDot(a3)}
+		for j := 0; j < 4; j++ {
+			if !fp8ApproxEqual(gotDot4[j], wantDot4[j], 1e-10) {
+				t.Fatalf("len=%d DotBatch4[%d] got=%g want=%g", n, j, gotDot4[j], wantDot4[j])
+			}
+		}
+
+		gotL24 := L2SquaredFP8E4M3Float32Batch4(a0, a1, a2, a3, scales[0], scales[1], scales[2], scales[3], b)
+		wantL24 := [4]float64{refL2(a0, scales[0]), refL2(a1, scales[1]), refL2(a2, scales[2]), refL2(a3, scales[3])}
+		for j := 0; j < 4; j++ {
+			if !fp8ApproxEqual(gotL24[j], wantL24[j], 1e-10) {
+				t.Fatalf("len=%d L2Batch4[%d] got=%g want=%g", n, j, gotL24[j], wantL24[j])
+			}
+		}
+	}
+}
+
+func TestFP8E4M3ZeroAllocs(t *testing.T) {
+	const dims = 768
+	rng := rand.New(rand.NewSource(652802))
+	src := make([]float32, dims)
+	dstF32 := make([]float32, dims)
+	a0 := make([]byte, dims)
+	a1 := make([]byte, dims)
+	a2 := make([]byte, dims)
+	a3 := make([]byte, dims)
+	for i := range src {
+		src[i] = rng.Float32()*2 - 1
+	}
+	Float32ToFP8E4M3Scaled(a0, src)
+	Float32ToFP8E4M3Scaled(a1, src)
+	Float32ToFP8E4M3Scaled(a2, src)
+	Float32ToFP8E4M3Scaled(a3, src)
+
+	check := func(name string, fn func()) {
+		t.Helper()
+		allocs := testing.AllocsPerRun(200, fn)
+		if allocs != 0 {
+			t.Fatalf("%s allocs/run=%v want 0", name, allocs)
+		}
+	}
+	check("Float32ToFP8E4M3", func() { Float32ToFP8E4M3(a0, src) })
+	check("Float32ToFP8E4M3Scaled", func() { fp8BenchSinkF32 = Float32ToFP8E4M3Scaled(a0, src) })
+	check("FP8E4M3ToFloat32", func() { FP8E4M3ToFloat32(dstF32, a0) })
+	check("DotFP8E4M3Float32", func() { fp8BenchSinkF64 = DotFP8E4M3Float32(a0, src) })
+	check("L2SquaredFP8E4M3Float32", func() { fp8BenchSinkF64 = L2SquaredFP8E4M3Float32(a0, 0.01, src) })
+	check("DotFP8E4M3Float32Batch4", func() { fp8BenchSinkArr4 = DotFP8E4M3Float32Batch4(a0, a1, a2, a3, src) })
+	check("L2SquaredFP8E4M3Float32Batch4", func() {
+		fp8BenchSinkArr4 = L2SquaredFP8E4M3Float32Batch4(a0, a1, a2, a3, 0.01, 0.02, 0.03, 0.04, src)
+	})
+}
+
+func randomFiniteFP8(rng *rand.Rand) byte {
+	for {
+		b := byte(rng.Intn(256))
+		if (b & 0x7f) != 0x7f {
+			return b
+		}
+	}
+}
+
+func fp8ApproxEqual(a, b, relTol float64) bool {
+	diff := math.Abs(a - b)
+	scale := math.Max(1.0, math.Max(math.Abs(a), math.Abs(b)))
+	return diff <= relTol*scale
+}
+
+func BenchmarkDotFP8E4M3Float32(b *testing.B) {
+	for _, dims := range []int{128, 768, 1536} {
+		b.Run(fmt.Sprintf("dim=%d", dims), func(b *testing.B) {
+			rng := rand.New(rand.NewSource(int64(dims)))
+			q := make([]float32, dims)
+			v := make([]float32, dims)
+			for i := range q {
+				q[i] = rng.Float32()*2 - 1
+				v[i] = rng.Float32()*2 - 1
+			}
+			code := make([]byte, dims)
+			Float32ToFP8E4M3Scaled(code, v)
+			b.ReportAllocs()
+			b.ResetTimer()
+			var sink float64
+			for i := 0; i < b.N; i++ {
+				sink += DotFP8E4M3Float32(code, q)
+			}
+			fp8BenchSinkF64 = sink
+		})
+	}
+}
+
+func BenchmarkDotFP8E4M3Float32Batch4(b *testing.B) {
+	for _, dims := range []int{128, 768, 1536} {
+		b.Run(fmt.Sprintf("dim=%d", dims), func(b *testing.B) {
+			rng := rand.New(rand.NewSource(int64(dims + 1)))
+			q := make([]float32, dims)
+			codes := [4][]byte{make([]byte, dims), make([]byte, dims), make([]byte, dims), make([]byte, dims)}
+			tmp := make([]float32, dims)
+			for i := range q {
+				q[i] = rng.Float32()*2 - 1
+			}
+			for j := 0; j < 4; j++ {
+				for i := range tmp {
+					tmp[i] = rng.Float32()*2 - 1
+				}
+				Float32ToFP8E4M3Scaled(codes[j], tmp)
+			}
+			b.ReportAllocs()
+			b.ResetTimer()
+			var sink [4]float64
+			for i := 0; i < b.N; i++ {
+				r := DotFP8E4M3Float32Batch4(codes[0], codes[1], codes[2], codes[3], q)
+				sink[0] += r[0]
+				sink[1] += r[1]
+				sink[2] += r[2]
+				sink[3] += r[3]
+			}
+			fp8BenchSinkArr4 = sink
+		})
+	}
+}
+
+func BenchmarkL2SquaredFP8E4M3Float32(b *testing.B) {
+	for _, dims := range []int{128, 768, 1536} {
+		b.Run(fmt.Sprintf("dim=%d", dims), func(b *testing.B) {
+			rng := rand.New(rand.NewSource(int64(dims + 2)))
+			q := make([]float32, dims)
+			v := make([]float32, dims)
+			for i := range q {
+				q[i] = rng.Float32()*2 - 1
+				v[i] = rng.Float32()*2 - 1
+			}
+			code := make([]byte, dims)
+			scale := float64(Float32ToFP8E4M3Scaled(code, v))
+			b.ReportAllocs()
+			b.ResetTimer()
+			var sink float64
+			for i := 0; i < b.N; i++ {
+				sink += L2SquaredFP8E4M3Float32(code, scale, q)
+			}
+			fp8BenchSinkF64 = sink
+		})
+	}
+}

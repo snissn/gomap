@@ -803,9 +803,255 @@ func (r *columnVectorGraphPhysicalRowReader) SearchCosineHalfPrecisionPreparedTr
 	return scratch.results, stats, nil
 }
 
+type columnHNSWPreparedFP8E4M3ScorePlane struct {
+	scorer columnVectorGraphFP8E4M3QuantizedScorer
+	ready  bool
+}
+
+func (p *columnHNSWPreparedFP8E4M3ScorePlane) kind() columnHNSWPreparedTraversalScorePlaneKind {
+	return columnHNSWPreparedTraversalScorePlaneKindQuantized
+}
+
+func (p *columnHNSWPreparedFP8E4M3ScorePlane) prepareForHNSWPreparedTraversal(pack *columnHNSWSearchPackPreparedView, query []float32, opts columnHNSWPreparedTraversalOptions, scratch *columnVectorGraphNativeSearchScratch) error {
+	_ = opts
+	_ = scratch
+	if p == nil || !p.ready || pack == nil {
+		return errColumnHNSWPreparedTraversalScorePlaneUnavailable
+	}
+	if len(query) != pack.Header.Dimensions || p.scorer.dims != pack.Header.Dimensions || p.scorer.codeRows.Rows() != pack.Header.Rows {
+		return errColumnHNSWPreparedTraversalScorePlaneUnavailable
+	}
+	return p.scorer.validatePrepared()
+}
+
+func (p *columnHNSWPreparedFP8E4M3ScorePlane) scoreOrdinal(ordinal int, scratch *columnVectorGraphNativeSearchScratch, stats *columnVectorGraphNativeSearchStats) (float64, error) {
+	if p == nil || !p.ready {
+		return 0, errColumnHNSWPreparedTraversalScorePlaneUnavailable
+	}
+	return p.scorer.scoreOrdinal(ordinal, scratch, stats)
+}
+
+func (p *columnHNSWPreparedFP8E4M3ScorePlane) scoreOrdinals(ordinals []int, dst []float64, scratch *columnVectorGraphNativeSearchScratch, stats *columnVectorGraphNativeSearchStats) ([]float64, error) {
+	if p == nil || !p.ready {
+		return dst[:0], errColumnHNSWPreparedTraversalScorePlaneUnavailable
+	}
+	return p.scorer.scoreOrdinals(ordinals, dst, scratch, stats)
+}
+
+func (p *columnHNSWPreparedFP8E4M3ScorePlane) scoreRowIDsPrevalidated(rowIDs []uint32, dst []float64, scratch *columnVectorGraphNativeSearchScratch, stats *columnVectorGraphNativeSearchStats) ([]float64, error) {
+	if p == nil || !p.ready {
+		return dst[:0], errColumnHNSWPreparedTraversalScorePlaneUnavailable
+	}
+	return p.scorer.scoreRowIDsPrevalidated(rowIDs, dst, scratch, stats)
+}
+
+func (p *columnHNSWPreparedFP8E4M3ScorePlane) scoreGreedyBestRowIDsPrevalidated(rowIDs []uint32, best int, bestScore float64, scratch *columnVectorGraphNativeSearchScratch, stats *columnVectorGraphNativeSearchStats) (int, float64, bool, error) {
+	if p == nil || !p.ready {
+		return best, bestScore, false, errColumnHNSWPreparedTraversalScorePlaneUnavailable
+	}
+	return p.scorer.scoreGreedyBestRowIDsPrevalidated(rowIDs, best, bestScore, scratch, stats)
+}
+
+func (p *columnHNSWPreparedFP8E4M3ScorePlane) scoreAndPushFrontierVisitedRowIDsPrevalidated(rowIDs []uint32, topK int, scratch *columnVectorGraphNativeSearchScratch, stats *columnVectorGraphNativeSearchStats) (int, error) {
+	if p == nil || !p.ready {
+		return 0, errColumnHNSWPreparedTraversalScorePlaneUnavailable
+	}
+	return p.scorer.scoreAndPushFrontierVisitedRowIDsPrevalidated(rowIDs, topK, scratch, stats)
+}
+
+func collectionFP8E4M3PreparedTraversalPackForReader(reader *columnVectorGraphPhysicalRowReader, queryMode columnVectorGraphNativeSearchQueryMode, statsMode columnVectorGraphNativeSearchStatsMode, quantizedIndexName string) (*columnHNSWSearchPackPreparedView, bool) {
+	if reader == nil || !queryMode.quantized() || !columnHNSWSearchPackStatsModeSupportedForSearch(statsMode) {
+		return nil, false
+	}
+	qdef, ok := findQuantizedVectorIndex(reader.def, quantizedIndexName)
+	if !ok || qdef.Codec != QuantizedVectorCodecFP8E4M3 || qdef.Version != 1 {
+		return nil, false
+	}
+	pack := reader.hnswSearchPack
+	switch status := pack.fastStatus(reader.hnswSearchPackStatus); status {
+	case columnHNSWSearchPackPreparedStatusDirect, columnHNSWSearchPackPreparedStatusHeap:
+		return pack, pack != nil
+	default:
+		return nil, false
+	}
+}
+
+func (r *columnVectorGraphPhysicalRowReader) SearchCosineFP8E4M3PreparedTraversal(pack *columnHNSWSearchPackPreparedView, query []float32, opts columnVectorGraphNativeSearchOptions, scratch *columnVectorGraphNativeSearchScratch) ([]columnVectorGraphNativeSearchResult, columnVectorGraphNativeSearchStats, error) {
+	var setupStats columnVectorGraphNativeSearchStats
+	if opts.Context != nil {
+		if err := opts.Context.Err(); err != nil {
+			return nil, setupStats, err
+		}
+	}
+	if r == nil {
+		return nil, setupStats, errNilColumnVectorGraphPhysicalRowReader
+	}
+	queryMode, err := opts.QueryMode.normalized()
+	if err != nil {
+		return nil, setupStats, fmt.Errorf("collections: column_graph %q hnsw prepared quantized traversal query mode: %w", r.def.Name, err)
+	}
+	switch queryMode {
+	case columnVectorGraphNativeSearchQueryModeQuantizedOnly:
+		setupStats.SearchRouteQuantizedOnly = 1
+	case columnVectorGraphNativeSearchQueryModeQuantizedRerank:
+		setupStats.SearchRouteQuantizedRerank = 1
+	default:
+		return nil, setupStats, fmt.Errorf("%w: column_graph %q query_mode=%s is not quantized", errColumnHNSWPreparedQuantizedTraversalUnavailable, r.def.Name, queryMode.String())
+	}
+	r.populateQuantizedAssetSearchStats(opts.QuantizedIndexName, &setupStats)
+	if err := r.validateQuantizedNativeSearchOptions(queryMode, opts); err != nil {
+		return nil, setupStats, err
+	}
+	if opts.HasCandidateRows {
+		return nil, setupStats, errColumnHNSWSearchPackSearchCandidateRows
+	}
+	traversalMode, wavefrontWidth, err := columnVectorGraphNativeSearchTraversalOptions(opts)
+	if err != nil {
+		return nil, setupStats, fmt.Errorf("collections: column_graph %q hnsw prepared quantized traversal: %w", r.def.Name, err)
+	}
+	if traversalMode != columnVectorGraphNativeSearchTraversalModeExact || wavefrontWidth != 0 {
+		return nil, setupStats, fmt.Errorf("%w: column_graph %q traversal_mode=%s wavefront_width=%d", errColumnHNSWPreparedQuantizedTraversalUnavailable, r.def.Name, traversalMode.String(), wavefrontWidth)
+	}
+	qdef, ok := findQuantizedVectorIndex(r.def, opts.QuantizedIndexName)
+	if !ok || qdef.Codec != QuantizedVectorCodecFP8E4M3 || qdef.Version != 1 {
+		return nil, setupStats, fmt.Errorf("%w: column_graph %q quantized index %q codec/version=(%q,%d) is not fp8_e4m3 v1", errColumnHNSWPreparedQuantizedTraversalUnavailable, r.def.Name, opts.QuantizedIndexName, qdef.Codec, qdef.Version)
+	}
+	if pack == nil {
+		return nil, setupStats, errColumnHNSWPreparedQuantizedTraversalUnavailable
+	}
+	switch status := pack.fastStatus(r.hnswSearchPackStatus); status {
+	case columnHNSWSearchPackPreparedStatusDirect, columnHNSWSearchPackPreparedStatusHeap:
+	default:
+		return nil, setupStats, columnHNSWSearchPackStatusError(status)
+	}
+	rowCount := r.RowCount()
+	if pack.Header.Rows != rowCount || pack.Header.Dimensions != r.def.Dimensions {
+		return nil, setupStats, fmt.Errorf("%w: column_graph %q hnsw_search_pack_v1 shape rows/dims=(%d,%d) want (%d,%d)", errColumnHNSWPreparedQuantizedTraversalUnavailable, r.def.Name, pack.Header.Rows, pack.Header.Dimensions, rowCount, r.def.Dimensions)
+	}
+	if len(query) != r.def.Dimensions {
+		return nil, setupStats, fmt.Errorf("collections: column_graph %q hnsw prepared quantized traversal query dims=%d want %d: %w", r.def.Name, len(query), r.def.Dimensions, errColumnVectorGraphNativeSearchQueryDimensionMismatch)
+	}
+	topK := opts.TopK
+	if topK < 0 {
+		return nil, columnVectorGraphNativeSearchStats{}, fmt.Errorf("collections: column_graph %q native search top_k cannot be negative: %w", r.def.Name, errColumnVectorGraphNativeSearchTopKNegative)
+	}
+	efSearch := opts.EfSearch
+	if efSearch < 0 {
+		return nil, columnVectorGraphNativeSearchStats{}, fmt.Errorf("collections: column_graph %q native search ef_search cannot be negative: %w", r.def.Name, errColumnVectorGraphNativeSearchEfSearchNegative)
+	}
+	if topK == 0 || rowCount == 0 {
+		return nil, columnVectorGraphNativeSearchStats{}, nil
+	}
+	setupStats.CandidateRows = uint64(rowCount)
+	if scratch == nil {
+		return nil, columnVectorGraphNativeSearchStats{}, fmt.Errorf("collections: column_graph %q: %w", r.def.Name, errColumnVectorGraphNativeSearchScratchRequired)
+	}
+	queryInvNorm, err := columnVectorGraphInvNormForMetric(r.def.Metric, query)
+	if err != nil {
+		return nil, columnVectorGraphNativeSearchStats{}, fmt.Errorf("collections: column_graph %q query norm: %w: %w", r.def.Name, errColumnVectorGraphNativeSearchQueryNormInvalid, err)
+	}
+	if topK > rowCount {
+		topK = rowCount
+	}
+	if efSearch == 0 {
+		efSearch = r.def.EfSearch
+	}
+	if efSearch < topK {
+		efSearch = topK
+	}
+	if efSearch > rowCount {
+		efSearch = rowCount
+	}
+	rerankCandidateLimit := 0
+	if queryMode == columnVectorGraphNativeSearchQueryModeQuantizedRerank {
+		rerankCandidateLimit = opts.QuantizedRerankCandidates
+		if rerankCandidateLimit == 0 {
+			rerankCandidateLimit = efSearch
+		}
+		if rerankCandidateLimit < topK {
+			return nil, columnVectorGraphNativeSearchStats{}, fmt.Errorf("collections: column_graph %q native search quantized rerank candidates=%d below normalized top_k=%d: %w", r.def.Name, rerankCandidateLimit, topK, errColumnVectorGraphNativeSearchQuantizedRerankLimit)
+		}
+		if rerankCandidateLimit > rowCount {
+			rerankCandidateLimit = rowCount
+		}
+	}
+	scratch.preparedFP8E4M3Plane.ready = false
+	scorer, err := r.prepareFP8E4M3QuantizedScorer(queryMode, opts.QuantizedIndexName, query, queryInvNorm, scratch)
+	if err != nil {
+		recordColumnVectorGraphQuantizedAssetErrorStats(&setupStats, err)
+		return nil, setupStats, err
+	}
+	scratch.preparedFP8E4M3Plane.scorer = scorer
+	scratch.preparedFP8E4M3Plane.ready = true
+	setupStats.QuantizedScorerActive = 1
+	if r.preparedSearch != nil && r.preparedSearch.ready() {
+		setupStats.PreparedGraphSearchViews = 1
+	}
+	if opts.HasAllowedOrdinals || len(opts.TombstonedOrdinals) > 0 || len(opts.TombstonedDocIDs) > 0 {
+		scratch.tombstonedOrdinals = opts.TombstonedOrdinals
+		scratch.tombstonedDocIDs = opts.TombstonedDocIDs
+		scratch.allowedOrdinals = opts.AllowedOrdinals
+		scratch.hasAllowedOrdinals = opts.HasAllowedOrdinals
+		if len(opts.TombstonedDocIDs) > 0 {
+			scratch.tombstoneDocIDFn = pack.documentIDForOrdinal
+		} else {
+			scratch.tombstoneDocIDFn = nil
+		}
+		defer func() {
+			scratch.tombstonedOrdinals = nil
+			scratch.tombstonedDocIDs = nil
+			scratch.tombstoneDocIDFn = nil
+			scratch.allowedOrdinals = nil
+			scratch.hasAllowedOrdinals = false
+		}()
+	}
+	packOpts := columnHNSWPreparedTraversalOptions{
+		Context:                              opts.Context,
+		TopK:                                 opts.TopK,
+		EfSearch:                             opts.EfSearch,
+		ScoreTileCapacity:                    min(rerankCandidateLimit, efSearch),
+		RetainedCandidateLimit:               0,
+		ScoreBatchMode:                       opts.ScoreBatchMode,
+		StatsMode:                            opts.StatsMode,
+		OmitResultMaterialization:            opts.OmitResultMaterialization || queryMode == columnVectorGraphNativeSearchQueryModeQuantizedRerank,
+		SuppressOmittedResultMaterialization: queryMode == columnVectorGraphNativeSearchQueryModeQuantizedRerank,
+	}
+	results, stats, err := pack.searchCosinePreparedScorePlane(query, packOpts, scratch, &scratch.preparedFP8E4M3Plane)
+	columnVectorGraphApplyQuantizedPreparedTraversalSetupStats(&stats, setupStats)
+	r.populateScalarU8PreparedTraversalSearchStats(&stats)
+	if err != nil {
+		return nil, stats, err
+	}
+	if queryMode == columnVectorGraphNativeSearchQueryModeQuantizedOnly {
+		return results, stats, nil
+	}
+	scratch.results = scratch.results[:0]
+	if opts.Context != nil {
+		if err := opts.Context.Err(); err != nil {
+			return nil, stats, err
+		}
+	}
+	if err := pack.exactRerankPreparedTraversalRowIDCandidates(query, topK, rerankCandidateLimit, opts.ScoreBatchMode, scratch, &stats); err != nil {
+		return nil, stats, err
+	}
+	if len(scratch.top) == 0 {
+		return scratch.results, stats, nil
+	}
+	if opts.OmitResultMaterialization {
+		for _, candidate := range scratch.top {
+			scratch.results = append(scratch.results, columnVectorGraphNativeSearchResult{Ordinal: candidate.ordinal, Score: candidate.score})
+		}
+		return scratch.results, stats, nil
+	}
+	if err := pack.fetchTopSearchResults(scratch, &stats); err != nil {
+		return nil, stats, err
+	}
+	return scratch.results, stats, nil
+}
+
 // scoreAllowedOrdinalsQuantized scores a pre-filtered slice of allowed ordinals
 // directly on the selected quantized score plane (scalar_u8, float16, bfloat16,
-// rabitq_1bit, or brq_1bit) across all 3 metrics (Cosine, InnerProduct, L2)
+// fp8_e4m3, rabitq_1bit, or brq_1bit) across all 3 metrics (Cosine, InnerProduct, L2)
 // without hidden FP32 fallback, then optionally reranks the top shortlist with
 // exact FP32 metric distances from the prepared search pack.
 func (r *columnVectorGraphPhysicalRowReader) scoreAllowedOrdinalsQuantized(
@@ -917,6 +1163,7 @@ func (r *columnVectorGraphPhysicalRowReader) scoreAllowedOrdinalsQuantized(
 	var scoreBuf [filteredVectorExactScoreTileSize]float64
 	rowCountU32 := uint32(rowCount)
 	isHalfPrecision := scorer.kind == columnVectorGraphQuantizedScorerKindFloat16 || scorer.kind == columnVectorGraphQuantizedScorerKindBFloat16
+	isFP8E4M3 := scorer.kind == columnVectorGraphQuantizedScorerKindFP8E4M3
 	for start := 0; start < len(ordinals); start += filteredVectorExactScoreTileSize {
 		if err := ctx.Err(); err != nil {
 			return nil, stats, err
@@ -925,7 +1172,7 @@ func (r *columnVectorGraphPhysicalRowReader) scoreAllowedOrdinalsQuantized(
 		if end > len(ordinals) {
 			end = len(ordinals)
 		}
-		if isHalfPrecision {
+		if isHalfPrecision || isFP8E4M3 {
 			tile := tileU32Buf[:0]
 			for _, ord := range ordinals[start:end] {
 				if ord < rowCountU32 {
@@ -935,7 +1182,13 @@ func (r *columnVectorGraphPhysicalRowReader) scoreAllowedOrdinalsQuantized(
 			if len(tile) == 0 {
 				continue
 			}
-			scores, err := scorer.halfPrecision.scoreRowIDsPrevalidated(tile, scoreBuf[:len(tile)], scratch, &stats)
+			var scores []float64
+			var err error
+			if isFP8E4M3 {
+				scores, err = scorer.fp8E4M3.scoreRowIDsPrevalidated(tile, scoreBuf[:len(tile)], scratch, &stats)
+			} else {
+				scores, err = scorer.halfPrecision.scoreRowIDsPrevalidated(tile, scoreBuf[:len(tile)], scratch, &stats)
+			}
 			if err != nil {
 				return nil, stats, err
 			}

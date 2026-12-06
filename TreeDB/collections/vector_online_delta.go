@@ -2402,6 +2402,8 @@ func (c *Collection) searchVectorIndexOnlineHybridWithScratch(opts VectorIndexSe
 					rawBase, searchStats, searchErr = view.reader.SearchCosineScalarU8PreparedTraversal(pack, opts.Query, searchOpts, scratch)
 				} else if pack, ok := collectionHalfPrecisionPreparedTraversalPackForReader(view.reader, queryMode, statsMode, opts.QuantizedIndexName); ok {
 					rawBase, searchStats, searchErr = view.reader.SearchCosineHalfPrecisionPreparedTraversal(pack, opts.Query, searchOpts, scratch)
+				} else if pack, ok := collectionFP8E4M3PreparedTraversalPackForReader(view.reader, queryMode, statsMode, opts.QuantizedIndexName); ok {
+					rawBase, searchStats, searchErr = view.reader.SearchCosineFP8E4M3PreparedTraversal(pack, opts.Query, searchOpts, scratch)
 				} else if view.reader.rabitqHNSWSearchPackPreparedRouteEligible(queryMode, opts.QuantizedIndexName, statsMode) {
 					rawBase, searchStats, searchErr = view.reader.searchRabitQCosinePreparedHNSWPack(opts.Query, searchOpts, scratch)
 				} else if view.reader.brqHNSWSearchPackPreparedRouteEligible(queryMode, opts.QuantizedIndexName, statsMode) {
