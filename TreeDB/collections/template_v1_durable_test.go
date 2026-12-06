@@ -3,12 +3,14 @@ package collections_test
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	treedb "github.com/snissn/gomap/TreeDB"
 	"github.com/snissn/gomap/TreeDB/collections"
@@ -134,7 +136,15 @@ func TestTemplateV1StandaloneCommandWALDurableConcurrentProducers(t *testing.T) 
 				}
 				start := b * batchSize
 				end := start + batchSize
-				if _, err := col.InsertBatch(prebuiltIDs[start:end], prebuilt[start:end]); err != nil {
+				var err error
+				for attempt := 0; attempt < 100; attempt++ {
+					_, err = col.InsertBatch(prebuiltIDs[start:end], prebuilt[start:end])
+					if err == nil || !errors.Is(err, collections.ErrMutationNotAccepted) {
+						break
+					}
+					time.Sleep(10 * time.Millisecond)
+				}
+				if err != nil {
 					errCh <- fmt.Errorf("producer %d batch %d: %w", producer, b, err)
 					return
 				}

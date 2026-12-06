@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -184,7 +185,8 @@ func (w *bgStorageMaintainWorker) runOnce(ctx context.Context, db *DB) (bool, er
 		return false, nil
 	}
 
-	if _, err := db.CompactStorage(ctx, CompactStorageOptions{Mode: CompactStorageDefault}); err != nil {
+	stats, err := db.CompactStorage(ctx, CompactStorageOptions{Mode: CompactStorageDefault})
+	if err != nil {
 		w.runs.Add(1)
 		w.lastRunUnix.Store(now.Unix())
 		if isBenignBackgroundStorageCompactionError(err) {
@@ -195,11 +197,14 @@ func (w *bgStorageMaintainWorker) runOnce(ctx context.Context, db *DB) (bool, er
 		return false, err
 	}
 
-	w.compactions.Add(1)
 	w.runs.Add(1)
 	w.lastRunUnix.Store(now.Unix())
-	w.lastCompactUnix.Store(now.Unix())
 	w.lastErr.Store("")
+	if !compactStorageDidWork(stats) {
+		return false, nil
+	}
+	w.compactions.Add(1)
+	w.lastCompactUnix.Store(now.Unix())
 	return true, nil
 }
 
@@ -250,13 +255,40 @@ func isBenignBackgroundStorageCompactionError(err error) bool {
 }
 
 func hasActionableBackgroundStorageDebt(d CompactStorageDebt) bool {
-	return d.ValueLogRewriteSegments > 0 ||
+	if d.ValueLogRewriteSegments > 0 ||
 		d.ValueLogRewriteBytes > 0 ||
 		d.ValueLogGCSegments > 0 ||
 		d.ValueLogGCBytes > 0 ||
 		d.LeafPackGenerations > 0 ||
 		d.LeafPackBytes > 0 ||
 		d.LeafGCGenerations > 0 ||
-		d.LeafGCBytes > 0 ||
-		d.IndexVacuumRequired
+		d.LeafGCBytes > 0 {
+		return true
+	}
+	// Online index vacuum is unsupported on Windows; avoid invoking
+	// CompactStorage in a no-op loop when only index vacuum debt is present.
+	return d.IndexVacuumRequired && runtime.GOOS != "windows"
+}
+
+func compactStorageDidWork(stats CompactStorageStats) bool {
+	if stats.ValueLogRewrite.RecordsCopied > 0 ||
+		stats.ValueLogRewrite.ValueRecordsCopied > 0 ||
+		stats.ValueLogGC.SegmentsDeleted > 0 ||
+		stats.LeafGenerationGC.GenerationsDeleted > 0 ||
+		stats.LeafGenerationGC.FilesDeleted > 0 ||
+		stats.SystemMetadataGC.OpsCommitted > 0 ||
+		stats.ZeroByteValueLogFilesDeleted > 0 {
+		return true
+	}
+	for _, pack := range stats.LeafGenerationPacks {
+		if pack.Ran {
+			return true
+		}
+	}
+	for _, phase := range stats.Phases {
+		if phase.Status == CompactStoragePhaseStatusSucceeded {
+			return true
+		}
+	}
+	return false
 }
