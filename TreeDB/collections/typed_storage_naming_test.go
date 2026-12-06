@@ -929,6 +929,7 @@ var typedStorageLegacyNameAllowlist = []typedStorageLegacyNameAllowlistEntry{
 	{path: "TreeDB/collections/column_vector_graph_half_precision_test.go", classification: typedStorageLegacyDerived, matchingLines: 4, occurrences: 5},
 	{path: "TreeDB/collections/column_vector_graph_quantized_metric_parity_test.go", classification: typedStorageLegacyDerived, matchingLines: 7, occurrences: 9},
 	{path: "TreeDB/collections/column_vector_graph_rabitq_quantized_asset_test.go", classification: typedStorageLegacyDerived, matchingLines: 15, occurrences: 17},
+	{path: "TreeDB/collections/column_vector_graph_rabitq_fastscan_test.go", classification: typedStorageLegacyDerived, matchingLines: 4, occurrences: 5},
 	{path: "TreeDB/collections/vector_index_metadata_test.go", classification: typedStorageLegacyDerived, matchingLines: 9, occurrences: 11},
 	{path: "TreeDB/collections/vector_usearch_bench_test.go", classification: typedStorageLegacyDerived, matchingLines: 1, occurrences: 2},
 	{path: "TreeDB/collections/vector_document_fetch_preset_1903_test.go", classification: typedStorageLegacyCompatibility, matchingLines: 4, occurrences: 5},

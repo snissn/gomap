@@ -1174,6 +1174,8 @@ type columnVectorGraphNativeSearchScratch struct {
 	quantizedHalfRowScratch      []uint16
 	quantizedScalarU8AlphaScales []float64
 	quantizedRabitQWorkspace     rabitq.Workspace
+	quantizedRabitQFastScanLUT   []uint8
+	quantizedRabitQFastScanBlock []byte
 	quantizedBRQWorkspace        brq.Workspace
 	preparedQuantizedPlane       columnHNSWPreparedQuantizedScorePlane
 	preparedScalarU8Plane        columnHNSWPreparedScalarU8ScorePlane

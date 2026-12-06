@@ -3275,7 +3275,11 @@ asset IDs `quantized/<name>/scalar_u8/<hash>/codes` plus
 `quantized/<name>/scalar_u8/<hash>/alpha` with logical type `scalar_u8_alpha`
 and physical encoding `raw_float32_uint32`. Declared `rabitq_1bit` v1 score planes
 use `packed_bit_vector` over `raw_packed_bit_vector` with asset IDs
-`quantized/<name>/packed_codes`; prototype `brq_1bit` v1 score planes use asset
+`quantized/<name>/packed_codes`; opt-in `rabitq_1bit_fastscan` v1 score planes
+use the same durable `packed_bit_vector` / `raw_packed_bit_vector` format with
+asset IDs `quantized/<name>/rabitq_1bit_fastscan/packed_codes` and build
+in-memory 32-vector transposed FastScan blocks at prepared-asset open time;
+prototype `brq_1bit` v1 score planes use asset
 IDs `quantized/<name>/brq_1bit/packed_codes`. Declared `float16` v1 score planes
 use `float16_vector` over `raw_float16_vector` with asset IDs
 `quantized/<name>/float16/codes`; declared `bfloat16` v1 score planes use
@@ -4141,7 +4145,9 @@ returned document IDs, and declared quantized code score planes as vector-index
 state assets, and records vector-index control identity in the `TVIS` state
 record. Quantized assets use role `quantized_codes`; scalar_u8 assets use asset
 ids `quantized/<name>/codes` with `byte_vector` / `raw_fixed_bytes`, while
-`rabitq_1bit` v1 assets use asset ids `quantized/<name>/packed_codes` and
+`rabitq_1bit` v1 assets use asset ids `quantized/<name>/packed_codes`,
+opt-in `rabitq_1bit_fastscan` v1 assets use asset ids
+`quantized/<name>/rabitq_1bit_fastscan/packed_codes`, and
 prototype `brq_1bit` v1 assets use asset ids
 `quantized/<name>/brq_1bit/packed_codes` with `packed_bit_vector` /
 `raw_packed_bit_vector`, `float16` v1 assets use asset ids

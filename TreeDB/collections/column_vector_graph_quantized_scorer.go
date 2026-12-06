@@ -21,6 +21,7 @@ const (
 	columnVectorGraphQuantizedScorerKindNone columnVectorGraphQuantizedScorerKind = iota
 	columnVectorGraphQuantizedScorerKindScalarU8
 	columnVectorGraphQuantizedScorerKindRabitQ1Bit
+	columnVectorGraphQuantizedScorerKindRabitQ1BitFastScan
 	columnVectorGraphQuantizedScorerKindBRQ1Bit
 	columnVectorGraphQuantizedScorerKindFloat16
 	columnVectorGraphQuantizedScorerKindBFloat16
@@ -29,13 +30,14 @@ const (
 )
 
 type columnVectorGraphQuantizedScorer struct {
-	kind          columnVectorGraphQuantizedScorerKind
-	scalarU8      columnVectorGraphScalarU8QuantizedScorer
-	rabitq        columnVectorGraphRabitQQuantizedScorer
-	brq           columnVectorGraphBRQQuantizedScorer
-	halfPrecision columnVectorGraphHalfPrecisionQuantizedScorer
-	fp8E4M3       columnVectorGraphFP8E4M3QuantizedScorer
-	sq4           columnVectorGraphSQ4QuantizedScorer
+	kind           columnVectorGraphQuantizedScorerKind
+	scalarU8       columnVectorGraphScalarU8QuantizedScorer
+	rabitq         columnVectorGraphRabitQQuantizedScorer
+	rabitqFastScan columnVectorGraphRabitQFastScanQuantizedScorer
+	brq            columnVectorGraphBRQQuantizedScorer
+	halfPrecision  columnVectorGraphHalfPrecisionQuantizedScorer
+	fp8E4M3        columnVectorGraphFP8E4M3QuantizedScorer
+	sq4            columnVectorGraphSQ4QuantizedScorer
 }
 
 func (r *columnVectorGraphPhysicalRowReader) prepareQuantizedScorer(mode columnVectorGraphNativeSearchQueryMode, indexName string, query []float32, queryInvNorm float32, scratch *columnVectorGraphNativeSearchScratch) (columnVectorGraphQuantizedScorer, error) {
@@ -59,6 +61,12 @@ func (r *columnVectorGraphPhysicalRowReader) prepareQuantizedScorer(mode columnV
 			return columnVectorGraphQuantizedScorer{}, err
 		}
 		return columnVectorGraphQuantizedScorer{kind: columnVectorGraphQuantizedScorerKindRabitQ1Bit, rabitq: scorer}, nil
+	case QuantizedVectorCodecRaBitQ1BitFastScan:
+		scorer, err := r.prepareRabitQFastScanQuantizedScorer(mode, indexName, query, scratch)
+		if err != nil {
+			return columnVectorGraphQuantizedScorer{}, err
+		}
+		return columnVectorGraphQuantizedScorer{kind: columnVectorGraphQuantizedScorerKindRabitQ1BitFastScan, rabitqFastScan: scorer}, nil
 	case brq.CodecName:
 		scorer, err := r.prepareBRQQuantizedScorer(mode, indexName, query, scratch)
 		if err != nil {
@@ -103,6 +111,8 @@ func (s *columnVectorGraphQuantizedScorer) scoreOrdinal(ordinal int, scratch *co
 		return s.scalarU8.scoreOrdinal(ordinal, scratch, stats)
 	case columnVectorGraphQuantizedScorerKindRabitQ1Bit:
 		return s.rabitq.scoreOrdinal(ordinal, scratch, stats)
+	case columnVectorGraphQuantizedScorerKindRabitQ1BitFastScan:
+		return s.rabitqFastScan.scoreOrdinal(ordinal, scratch, stats)
 	case columnVectorGraphQuantizedScorerKindBRQ1Bit:
 		return s.brq.scoreOrdinal(ordinal, scratch, stats)
 	case columnVectorGraphQuantizedScorerKindFloat16, columnVectorGraphQuantizedScorerKindBFloat16:
@@ -125,6 +135,8 @@ func (s *columnVectorGraphQuantizedScorer) scoreOrdinals(ordinals []int, dst []f
 		return s.scalarU8.scoreOrdinals(ordinals, dst, scratch, stats)
 	case columnVectorGraphQuantizedScorerKindRabitQ1Bit:
 		return s.rabitq.scoreOrdinals(ordinals, dst, scratch, stats)
+	case columnVectorGraphQuantizedScorerKindRabitQ1BitFastScan:
+		return s.rabitqFastScan.scoreOrdinals(ordinals, dst, scratch, stats)
 	case columnVectorGraphQuantizedScorerKindBRQ1Bit:
 		return s.brq.scoreOrdinals(ordinals, dst, scratch, stats)
 	case columnVectorGraphQuantizedScorerKindFloat16, columnVectorGraphQuantizedScorerKindBFloat16:
@@ -1159,6 +1171,349 @@ func (s *columnVectorGraphRabitQQuantizedScorer) scoreOrdinalUnchecked(ordinal i
 }
 
 func (s *columnVectorGraphRabitQQuantizedScorer) recordScoreStats(stats *columnVectorGraphNativeSearchStats, count int) {
+	if stats == nil || count <= 0 {
+		return
+	}
+	count64 := uint64(count)
+	stats.VisitedNodes += count64
+	stats.CandidateFetches += count64
+	stats.QuantizedScoreCalls += count64
+	stats.QuantizedCodeBytesRead += count64 * uint64(s.bytesPerCode)
+}
+
+type columnVectorGraphRabitQFastScanQuantizedScorer struct {
+	indexName                     string
+	metric                        VectorMetric
+	queryNorm                     float64
+	queryNormSq                   float64
+	invNormValues                 []float32
+	plan                          *rabitq.Plan
+	codeRows                      quantizedasset.CodeRowView
+	codePayload                   []byte
+	codeCountPayload              []byte
+	quantizedDotProductInvPayload []byte
+	queryLUT                      []uint8
+	lutScale                      float64
+	lutOffset                     float64
+	bytesPerCode                  int
+	codeDimensions                int
+	numNibbles                    int
+}
+
+func (r *columnVectorGraphPhysicalRowReader) prepareRabitQFastScanQuantizedScorer(mode columnVectorGraphNativeSearchQueryMode, indexName string, query []float32, scratch *columnVectorGraphNativeSearchScratch) (columnVectorGraphRabitQFastScanQuantizedScorer, error) {
+	if r == nil {
+		return columnVectorGraphRabitQFastScanQuantizedScorer{}, errNilColumnVectorGraphPhysicalRowReader
+	}
+	status, ok := r.quantizedAssetStatus[indexName]
+	if !ok {
+		return columnVectorGraphRabitQFastScanQuantizedScorer{}, fmt.Errorf("%w: %w: column_graph %q query_mode=%s quantized index %q has no prepared quantized score-plane asset", ErrVectorIndexSearchUnavailable, errColumnVectorGraphQuantizedAssetMissing, r.def.Name, mode.String(), indexName)
+	}
+	if status.Err != nil {
+		return columnVectorGraphRabitQFastScanQuantizedScorer{}, fmt.Errorf("%w: column_graph %q query_mode=%s quantized index %q score-plane asset unavailable: %w", ErrVectorIndexSearchUnavailable, r.def.Name, mode.String(), indexName, status.Err)
+	}
+	if status.Prepared == nil {
+		return columnVectorGraphRabitQFastScanQuantizedScorer{}, fmt.Errorf("%w: %w: column_graph %q query_mode=%s quantized index %q has no prepared quantized score-plane asset", ErrVectorIndexSearchUnavailable, errColumnVectorGraphQuantizedAssetMissing, r.def.Name, mode.String(), indexName)
+	}
+	qdef, ok := findQuantizedVectorIndex(r.def, indexName)
+	if !ok {
+		return columnVectorGraphRabitQFastScanQuantizedScorer{}, fmt.Errorf("%w: column_graph %q quantized index %q is not declared", ErrVectorIndexSearchUnavailable, r.def.Name, indexName)
+	}
+	if !quantizedVectorIndexDefinitionValuesEqual(status.Definition, qdef) {
+		return columnVectorGraphRabitQFastScanQuantizedScorer{}, fmt.Errorf("%w: %w: column_graph %q query_mode=%s quantized index %q prepared definition mismatch", ErrVectorIndexSearchUnavailable, errColumnVectorGraphQuantizedAssetStale, r.def.Name, mode.String(), indexName)
+	}
+	if qdef.Codec != QuantizedVectorCodecRaBitQ1BitFastScan || qdef.Version != rabitq.CodecVersion {
+		return columnVectorGraphRabitQFastScanQuantizedScorer{}, fmt.Errorf("%w: %w: column_graph %q quantized index %q codec/version=(%q,%d) is not rabitq_1bit_fastscan v%d", ErrVectorIndexSearchUnavailable, errColumnVectorGraphQuantizedAssetInvalid, r.def.Name, indexName, qdef.Codec, qdef.Version, rabitq.CodecVersion)
+	}
+	if _, err := normalizeVectorMetric(r.def.Metric); err != nil {
+		return columnVectorGraphRabitQFastScanQuantizedScorer{}, fmt.Errorf("%w: %w: column_graph %q quantized index %q metric %q is unsupported for rabitq_1bit_fastscan scorer", ErrVectorIndexSearchUnavailable, errColumnVectorGraphQuantizedAssetInvalid, r.def.Name, indexName, r.def.Metric)
+	}
+	if len(query) != r.def.Dimensions {
+		return columnVectorGraphRabitQFastScanQuantizedScorer{}, fmt.Errorf("collections: column_graph %q query dims=%d want %d: %w", r.def.Name, len(query), r.def.Dimensions, errColumnVectorGraphNativeSearchQueryDimensionMismatch)
+	}
+	if scratch == nil {
+		return columnVectorGraphRabitQFastScanQuantizedScorer{}, fmt.Errorf("collections: column_graph %q: %w", r.def.Name, errColumnVectorGraphNativeSearchScratchRequired)
+	}
+	var queryNorm, queryNormSq float64
+	var invNormValues []float32
+	encodeQuery := query
+	if r.def.Metric != VectorMetricCosine {
+		_, qNorm, qNormSq, normErr := columnVectorGraphQueryNormDecomposition(r.def.Metric, query)
+		if normErr != nil {
+			return columnVectorGraphRabitQFastScanQuantizedScorer{}, fmt.Errorf("collections: column_graph %q query norm: %w: %w", r.def.Name, errColumnVectorGraphNativeSearchQueryNormInvalid, normErr)
+		}
+		queryNorm = qNorm
+		queryNormSq = qNormSq
+		var invErr error
+		invNormValues, invErr = r.quantizedInvNormValues(mode, indexName)
+		if invErr != nil {
+			return columnVectorGraphRabitQFastScanQuantizedScorer{}, invErr
+		}
+		if queryNorm == 0 {
+			encodeQuery = columnVectorGraphQuantizedZeroUnitQuery(r.def.Dimensions)
+		}
+	}
+	prepared := status.Prepared
+	if prepared.Rows() != r.RowCount() {
+		return columnVectorGraphRabitQFastScanQuantizedScorer{}, fmt.Errorf("%w: %w: column_graph %q query_mode=%s quantized index %q prepared rows=%d want graph rows=%d", ErrVectorIndexSearchUnavailable, errColumnVectorGraphQuantizedAssetStale, r.def.Name, mode.String(), indexName, prepared.Rows(), r.RowCount())
+	}
+	plan := status.RabitQPlan
+	if plan == nil || plan.VectorDimensions() != r.def.Dimensions {
+		return columnVectorGraphRabitQFastScanQuantizedScorer{}, fmt.Errorf("%w: %w: column_graph %q query_mode=%s quantized index %q rabitq_1bit_fastscan plan unavailable", ErrVectorIndexSearchUnavailable, errColumnVectorGraphQuantizedAssetInvalid, r.def.Name, mode.String(), indexName)
+	}
+	codeRows, ok := prepared.CodeRowView(quantizedasset.RolePackedCodes)
+	if !ok {
+		return columnVectorGraphRabitQFastScanQuantizedScorer{}, fmt.Errorf("%w: %w: column_graph %q query_mode=%s quantized index %q packed code row view unavailable", ErrVectorIndexSearchUnavailable, errColumnVectorGraphQuantizedAssetInvalid, r.def.Name, mode.String(), indexName)
+	}
+	if codeRows.Rows() != r.RowCount() {
+		return columnVectorGraphRabitQFastScanQuantizedScorer{}, fmt.Errorf("%w: %w: column_graph %q query_mode=%s quantized index %q packed code row view rows=%d want graph rows=%d", ErrVectorIndexSearchUnavailable, errColumnVectorGraphQuantizedAssetStale, r.def.Name, mode.String(), indexName, codeRows.Rows(), r.RowCount())
+	}
+	if bytesPerRow := codeRows.BytesPerRow(); bytesPerRow != plan.BytesPerCode() {
+		return columnVectorGraphRabitQFastScanQuantizedScorer{}, fmt.Errorf("%w: %w: column_graph %q query_mode=%s quantized index %q packed code bytes_per_row=%d want %d", ErrVectorIndexSearchUnavailable, errColumnVectorGraphQuantizedAssetInvalid, r.def.Name, mode.String(), indexName, bytesPerRow, plan.BytesPerCode())
+	}
+	if elements := codeRows.ElementsPerRow(); elements != plan.CodeDimensions() {
+		return columnVectorGraphRabitQFastScanQuantizedScorer{}, fmt.Errorf("%w: %w: column_graph %q query_mode=%s quantized index %q packed code elements_per_row=%d want %d", ErrVectorIndexSearchUnavailable, errColumnVectorGraphQuantizedAssetInvalid, r.def.Name, mode.String(), indexName, elements, plan.CodeDimensions())
+	}
+	codePayload, ok := codeRows.PayloadBytes()
+	if !ok || len(codePayload) != r.RowCount()*plan.BytesPerCode() {
+		return columnVectorGraphRabitQFastScanQuantizedScorer{}, fmt.Errorf("%w: %w: column_graph %q query_mode=%s quantized index %q packed code payload bytes=%d ok=%v want %d", ErrVectorIndexSearchUnavailable, errColumnVectorGraphQuantizedAssetInvalid, r.def.Name, mode.String(), indexName, len(codePayload), ok, r.RowCount()*plan.BytesPerCode())
+	}
+	codeCountPayload, ok := prepared.Uint32Payload(quantizedasset.RoleCodeCount)
+	if !ok || len(codeCountPayload) != r.RowCount()*4 {
+		return columnVectorGraphRabitQFastScanQuantizedScorer{}, fmt.Errorf("%w: %w: column_graph %q query_mode=%s quantized index %q code_count payload bytes=%d ok=%v want %d", ErrVectorIndexSearchUnavailable, errColumnVectorGraphQuantizedAssetInvalid, r.def.Name, mode.String(), indexName, len(codeCountPayload), ok, r.RowCount()*4)
+	}
+	qdpInvPayload, ok := prepared.Float32Payload(quantizedasset.RoleQuantizedDotProductInv)
+	if !ok || len(qdpInvPayload) != r.RowCount()*4 {
+		return columnVectorGraphRabitQFastScanQuantizedScorer{}, fmt.Errorf("%w: %w: column_graph %q query_mode=%s quantized index %q quantized_dot_product_inv payload bytes=%d ok=%v want %d", ErrVectorIndexSearchUnavailable, errColumnVectorGraphQuantizedAssetInvalid, r.def.Name, mode.String(), indexName, len(qdpInvPayload), ok, r.RowCount()*4)
+	}
+	encodedQuery, err := plan.EncodeQuery(encodeQuery, &scratch.quantizedRabitQWorkspace)
+	if err != nil {
+		return columnVectorGraphRabitQFastScanQuantizedScorer{}, fmt.Errorf("%w: %w: column_graph %q query_mode=%s quantized index %q rabitq_1bit_fastscan query encode: %v", ErrVectorIndexSearchUnavailable, errColumnVectorGraphQuantizedAssetInvalid, r.def.Name, mode.String(), indexName, err)
+	}
+	codeDims := plan.CodeDimensions()
+	if cap(scratch.quantizedQueryFloat32) < codeDims {
+		scratch.quantizedQueryFloat32 = make([]float32, codeDims)
+	} else {
+		scratch.quantizedQueryFloat32 = scratch.quantizedQueryFloat32[:codeDims]
+	}
+	rotated := scratch.quantizedQueryFloat32
+	for i := 0; i < codeDims; i++ {
+		w := encodedQuery.AbsWeights[i]
+		if encodedQuery.SignBits[i>>3]&(1<<uint(i&7)) != 0 {
+			rotated[i] = w
+		} else {
+			rotated[i] = -w
+		}
+	}
+	numNibbles := vectorops.RaBitQFastScanNumNibbles(codeDims)
+	lutBytes := numNibbles * vectorops.RaBitQFastScanLUTEntryBytes
+	if cap(scratch.quantizedRabitQFastScanLUT) < lutBytes {
+		scratch.quantizedRabitQFastScanLUT = make([]uint8, lutBytes)
+	} else {
+		scratch.quantizedRabitQFastScanLUT = scratch.quantizedRabitQFastScanLUT[:lutBytes]
+	}
+	lutScale, lutOffset := vectorops.BuildRaBitQFastScanQueryLUT(scratch.quantizedRabitQFastScanLUT, rotated)
+	if lutScale <= 0 || math.IsNaN(lutScale) || math.IsInf(lutScale, 0) || math.IsNaN(lutOffset) || math.IsInf(lutOffset, 0) {
+		return columnVectorGraphRabitQFastScanQuantizedScorer{}, fmt.Errorf("%w: %w: column_graph %q query_mode=%s quantized index %q rabitq_1bit_fastscan query LUT unavailable", ErrVectorIndexSearchUnavailable, errColumnVectorGraphQuantizedAssetInvalid, r.def.Name, mode.String(), indexName)
+	}
+	return columnVectorGraphRabitQFastScanQuantizedScorer{
+		indexName:                     indexName,
+		metric:                        r.def.Metric,
+		queryNorm:                     queryNorm,
+		queryNormSq:                   queryNormSq,
+		invNormValues:                 invNormValues,
+		plan:                          plan,
+		codeRows:                      codeRows,
+		codePayload:                   codePayload,
+		codeCountPayload:              codeCountPayload,
+		quantizedDotProductInvPayload: qdpInvPayload,
+		queryLUT:                      scratch.quantizedRabitQFastScanLUT,
+		lutScale:                      lutScale,
+		lutOffset:                     lutOffset,
+		bytesPerCode:                  plan.BytesPerCode(),
+		codeDimensions:                codeDims,
+		numNibbles:                    numNibbles,
+	}, nil
+}
+
+func (s *columnVectorGraphRabitQFastScanQuantizedScorer) validate() error {
+	if s == nil || s.plan == nil || !s.codeRows.Valid() || s.bytesPerCode <= 0 || s.codeDimensions <= 0 || s.numNibbles <= 0 || len(s.codePayload) != s.codeRows.Rows()*s.bytesPerCode || len(s.codeCountPayload) != s.codeRows.Rows()*4 || len(s.quantizedDotProductInvPayload) != s.codeRows.Rows()*4 || len(s.queryLUT) != s.numNibbles*vectorops.RaBitQFastScanLUTEntryBytes || s.lutScale <= 0 || math.IsNaN(s.lutScale) || math.IsInf(s.lutScale, 0) || math.IsNaN(s.lutOffset) || math.IsInf(s.lutOffset, 0) {
+		return fmt.Errorf("%w: column_graph quantized rabitq_1bit_fastscan scorer is unavailable", ErrVectorIndexSearchUnavailable)
+	}
+	if s.metric != VectorMetricCosine && len(s.invNormValues) != s.codeRows.Rows() {
+		return fmt.Errorf("%w: column_graph quantized rabitq_1bit_fastscan scorer inv_norm state is unavailable", ErrVectorIndexSearchUnavailable)
+	}
+	return nil
+}
+
+func (s *columnVectorGraphRabitQFastScanQuantizedScorer) scoreFromAcc(ordinal int, acc uint16) (float64, error) {
+	sideStart := ordinal * 4
+	codeCount := binary.LittleEndian.Uint32(s.codeCountPayload[sideStart : sideStart+4])
+	if codeCount > uint32(s.codeDimensions) {
+		return 0, fmt.Errorf("%w: column_graph quantized index %q rabitq_1bit_fastscan code_count=%d exceeds code_dimensions=%d", ErrVectorIndexSearchUnavailable, s.indexName, codeCount, s.codeDimensions)
+	}
+	qdpInv := math.Float32frombits(binary.LittleEndian.Uint32(s.quantizedDotProductInvPayload[sideStart : sideStart+4]))
+	if !(qdpInv > 0) || math.IsInf(float64(qdpInv), 0) {
+		return 0, fmt.Errorf("%w: column_graph quantized index %q rabitq_1bit_fastscan quantized_dot_product_inv=%v invalid", ErrVectorIndexSearchUnavailable, s.indexName, qdpInv)
+	}
+	weightedSignDot := float64(acc)*s.lutScale + s.lutOffset
+	cosEst := weightedSignDot / (float64(qdpInv) * float64(s.codeDimensions))
+	if math.IsNaN(cosEst) || math.IsInf(cosEst, 0) {
+		return 0, fmt.Errorf("%w: column_graph quantized index %q rabitq_1bit_fastscan cosine score ordinal=%d invalid", ErrVectorIndexSearchUnavailable, s.indexName, ordinal)
+	}
+	if s.metric != VectorMetricCosine {
+		score, ok := quantizedMetricScoreFromCosine(s.metric, cosEst, s.queryNorm, s.queryNormSq, s.invNormValues[ordinal])
+		if !ok {
+			return 0, fmt.Errorf("%w: column_graph quantized index %q rabitq_1bit_fastscan metric score ordinal=%d unavailable", ErrVectorIndexSearchUnavailable, s.indexName, ordinal)
+		}
+		return score, nil
+	}
+	return cosEst, nil
+}
+
+func (s *columnVectorGraphRabitQFastScanQuantizedScorer) scoreOrdinalUnchecked(ordinal int) (float64, error) {
+	rows := s.codeRows.Rows()
+	if ordinal < 0 || ordinal >= rows {
+		return 0, fmt.Errorf("%w: column_graph quantized index %q rabitq_1bit_fastscan code row ordinal=%d unavailable want rows=%d", ErrVectorIndexSearchUnavailable, s.indexName, ordinal, rows)
+	}
+	code := s.codePayload[ordinal*s.bytesPerCode : (ordinal+1)*s.bytesPerCode]
+	lut := s.queryLUT
+	fullBytes := s.numNibbles / 2
+	var acc uint16
+	for b := 0; b < fullBytes; b++ {
+		c := code[b]
+		acc += uint16(lut[(2*b)*16+int(c&0x0f)]) + uint16(lut[(2*b+1)*16+int(c>>4)])
+	}
+	if s.numNibbles&1 != 0 {
+		acc += uint16(lut[(s.numNibbles-1)*16+int(code[fullBytes]&0x0f)])
+	}
+	return s.scoreFromAcc(ordinal, acc)
+}
+
+func (s *columnVectorGraphRabitQFastScanQuantizedScorer) scoreOrdinal(ordinal int, scratch *columnVectorGraphNativeSearchScratch, stats *columnVectorGraphNativeSearchStats) (float64, error) {
+	if err := s.validate(); err != nil {
+		return 0, err
+	}
+	if scratch == nil {
+		return 0, fmt.Errorf("collections: column_graph quantized rabitq_1bit_fastscan scorer: %w", errColumnVectorGraphNativeSearchScratchRequired)
+	}
+	scoreStart := columnVectorGraphNativeSearchStartDistanceKernel(stats)
+	score, err := s.scoreOrdinalUnchecked(ordinal)
+	columnVectorGraphNativeSearchFinishDistanceKernel(stats, scoreStart)
+	if err != nil {
+		return 0, err
+	}
+	if stats != nil {
+		recordColumnVectorGraphScoreBatchStats(stats, 1, false, true)
+		s.recordScoreStats(stats, 1)
+	}
+	return score, nil
+}
+
+func (s *columnVectorGraphRabitQFastScanQuantizedScorer) scoreOrdinals(ordinals []int, dst []float64, scratch *columnVectorGraphNativeSearchScratch, stats *columnVectorGraphNativeSearchStats) ([]float64, error) {
+	if cap(dst) < len(ordinals) {
+		dst = make([]float64, len(ordinals))
+	} else {
+		dst = dst[:len(ordinals)]
+	}
+	if len(ordinals) == 0 {
+		return dst, nil
+	}
+	if err := s.validate(); err != nil {
+		return dst[:0], err
+	}
+	if scratch == nil {
+		return dst[:0], fmt.Errorf("collections: column_graph quantized rabitq_1bit_fastscan scorer: %w", errColumnVectorGraphNativeSearchScratchRequired)
+	}
+	scoreStart := columnVectorGraphNativeSearchStartDistanceKernel(stats)
+	rows := s.codeRows.Rows()
+	bytesPerCode := s.bytesPerCode
+	blockBytes := vectorops.RaBitQFastScanBlockBytes(bytesPerCode)
+	var blockOut [vectorops.RaBitQFastScanBlockWidth]uint16
+
+	i := 0
+	for i < len(ordinals) {
+		o0 := ordinals[i]
+		if o0 < 0 || o0 >= rows {
+			score, err := s.scoreOrdinalUnchecked(o0)
+			if err != nil {
+				columnVectorGraphNativeSearchFinishDistanceKernel(stats, scoreStart)
+				return dst[:i], err
+			}
+			dst[i] = score
+			i++
+			continue
+		}
+
+		// Transpose up to 32 valid ordinals on demand into the bounded per-query
+		// scratch buffer and score via RaBitQFastScanBlock32.
+		rem := len(ordinals) - i
+		if rem >= 4 {
+			cnt := rem
+			if cnt > vectorops.RaBitQFastScanBlockWidth {
+				cnt = vectorops.RaBitQFastScanBlockWidth
+			}
+			validCnt := 0
+			for validCnt < cnt {
+				ord := ordinals[i+validCnt]
+				if ord < 0 || ord >= rows {
+					break
+				}
+				validCnt++
+			}
+			if validCnt >= 4 {
+				if cap(scratch.quantizedRabitQFastScanBlock) < blockBytes {
+					scratch.quantizedRabitQFastScanBlock = make([]byte, blockBytes)
+				} else {
+					scratch.quantizedRabitQFastScanBlock = scratch.quantizedRabitQFastScanBlock[:blockBytes]
+				}
+				block := scratch.quantizedRabitQFastScanBlock
+				for v := 0; v < validCnt; v++ {
+					start := ordinals[i+v] * bytesPerCode
+					code := s.codePayload[start : start+bytesPerCode]
+					b := 0
+					for ; b+4 <= bytesPerCode; b += 4 {
+						base := b * vectorops.RaBitQFastScanBlockWidth
+						block[base+v] = code[b]
+						block[base+vectorops.RaBitQFastScanBlockWidth+v] = code[b+1]
+						block[base+2*vectorops.RaBitQFastScanBlockWidth+v] = code[b+2]
+						block[base+3*vectorops.RaBitQFastScanBlockWidth+v] = code[b+3]
+					}
+					for ; b < bytesPerCode; b++ {
+						block[b*vectorops.RaBitQFastScanBlockWidth+v] = code[b]
+					}
+				}
+				vectorops.RaBitQFastScanBlock32(block, s.queryLUT, s.numNibbles, &blockOut)
+				for v := 0; v < validCnt; v++ {
+					score, err := s.scoreFromAcc(ordinals[i+v], blockOut[v])
+					if err != nil {
+						columnVectorGraphNativeSearchFinishDistanceKernel(stats, scoreStart)
+						return dst[:i+v], err
+					}
+					dst[i+v] = score
+				}
+				i += validCnt
+				continue
+			}
+		}
+
+		score, err := s.scoreOrdinalUnchecked(o0)
+		if err != nil {
+			columnVectorGraphNativeSearchFinishDistanceKernel(stats, scoreStart)
+			return dst[:i], err
+		}
+		dst[i] = score
+		i++
+	}
+
+	columnVectorGraphNativeSearchFinishDistanceKernel(stats, scoreStart)
+	if stats != nil {
+		recordColumnVectorGraphScoreBatchStats(stats, len(ordinals), false, true)
+		s.recordScoreStats(stats, len(ordinals))
+	}
+	return dst, nil
+}
+
+func (s *columnVectorGraphRabitQFastScanQuantizedScorer) recordScoreStats(stats *columnVectorGraphNativeSearchStats, count int) {
 	if stats == nil || count <= 0 {
 		return
 	}

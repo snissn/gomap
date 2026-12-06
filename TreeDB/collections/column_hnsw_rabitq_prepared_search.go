@@ -12,13 +12,22 @@ func columnVectorGraphQuantizedIndexIsRabitQ1Bit(def VectorIndexDefinition, name
 	return ok && qdef.Codec == rabitq.CodecName && qdef.Version == rabitq.CodecVersion
 }
 
+func columnVectorGraphQuantizedIndexIsRabitQ1BitFastScan(def VectorIndexDefinition, name string) bool {
+	qdef, ok := findQuantizedVectorIndex(def, name)
+	return ok && qdef.Codec == QuantizedVectorCodecRaBitQ1BitFastScan && qdef.Version == rabitq.CodecVersion
+}
+
+func columnVectorGraphQuantizedIndexIsRabitQ1BitAny(def VectorIndexDefinition, name string) bool {
+	return columnVectorGraphQuantizedIndexIsRabitQ1Bit(def, name) || columnVectorGraphQuantizedIndexIsRabitQ1BitFastScan(def, name)
+}
+
 func columnVectorGraphQuantizedIndexIsBRQ1Bit(def VectorIndexDefinition, name string) bool {
 	qdef, ok := findQuantizedVectorIndex(def, name)
 	return ok && qdef.Codec == brq.CodecName && qdef.Version == brq.CodecVersion
 }
 
 func (r *columnVectorGraphPhysicalRowReader) rabitqHNSWSearchPackPreparedRouteEligible(queryMode columnVectorGraphNativeSearchQueryMode, quantizedIndexName string, statsMode columnVectorGraphNativeSearchStatsMode) bool {
-	if r == nil || !queryMode.quantized() || !columnVectorGraphQuantizedIndexIsRabitQ1Bit(r.def, quantizedIndexName) {
+	if r == nil || !queryMode.quantized() || !columnVectorGraphQuantizedIndexIsRabitQ1BitAny(r.def, quantizedIndexName) {
 		return false
 	}
 	if !columnHNSWSearchPackStatsModeSupportedForSearch(statsMode) {
@@ -90,8 +99,8 @@ func (r *columnVectorGraphPhysicalRowReader) searchOneBitQuantizedCosinePrepared
 		if !columnVectorGraphQuantizedIndexIsBRQ1Bit(r.def, opts.QuantizedIndexName) {
 			return nil, stats, fmt.Errorf("%w: column_graph %q quantized index %q is not brq_1bit v%d", ErrVectorIndexSearchUnavailable, r.def.Name, opts.QuantizedIndexName, brq.CodecVersion)
 		}
-	} else if !columnVectorGraphQuantizedIndexIsRabitQ1Bit(r.def, opts.QuantizedIndexName) {
-		return nil, stats, fmt.Errorf("%w: column_graph %q quantized index %q is not rabitq_1bit v%d", ErrVectorIndexSearchUnavailable, r.def.Name, opts.QuantizedIndexName, rabitq.CodecVersion)
+	} else if !columnVectorGraphQuantizedIndexIsRabitQ1BitAny(r.def, opts.QuantizedIndexName) {
+		return nil, stats, fmt.Errorf("%w: column_graph %q quantized index %q is not rabitq_1bit or rabitq_1bit_fastscan v%d", ErrVectorIndexSearchUnavailable, r.def.Name, opts.QuantizedIndexName, rabitq.CodecVersion)
 	}
 	if scratch == nil {
 		return nil, stats, fmt.Errorf("collections: column_graph %q: %w", r.def.Name, errColumnVectorGraphNativeSearchScratchRequired)
@@ -115,6 +124,13 @@ func (r *columnVectorGraphPhysicalRowReader) searchOneBitQuantizedCosinePrepared
 			return nil, stats, prepErr
 		}
 		scratch.searchPlan.quantizedScorer = columnVectorGraphQuantizedScorer{kind: columnVectorGraphQuantizedScorerKindBRQ1Bit, brq: scorer}
+	} else if columnVectorGraphQuantizedIndexIsRabitQ1BitFastScan(r.def, opts.QuantizedIndexName) {
+		scorer, prepErr := r.prepareRabitQFastScanQuantizedScorer(queryMode, opts.QuantizedIndexName, query, scratch)
+		if prepErr != nil {
+			recordColumnVectorGraphQuantizedAssetErrorStats(&stats, prepErr)
+			return nil, stats, prepErr
+		}
+		scratch.searchPlan.quantizedScorer = columnVectorGraphQuantizedScorer{kind: columnVectorGraphQuantizedScorerKindRabitQ1BitFastScan, rabitqFastScan: scorer}
 	} else {
 		scorer, prepErr := r.prepareRabitQQuantizedScorer(queryMode, opts.QuantizedIndexName, query, scratch)
 		if prepErr != nil {
