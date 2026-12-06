@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/snissn/gomap/TreeDB/collections"
+	"github.com/snissn/gomap/TreeDB/query"
 	tdbsql "github.com/snissn/gomap/TreeDB/sql"
 )
 
@@ -294,6 +295,7 @@ func TestSQLTxn_WriteWriteConflictAndRecovery(t *testing.T) {
 	if err != nil {
 		t.Fatalf("conn2 new BeginTx after conflict: %v", err)
 	}
+	defer func() { _ = tx3.Rollback() }()
 	if _, err := tx3.ExecContext(ctx, `UPDATE accounts SET balance = 333 WHERE _id = 'a1'`); err != nil {
 		t.Fatalf("tx3 UPDATE: %v", err)
 	}
@@ -733,13 +735,13 @@ func TestSQLTxn_CountDistinctMemoryBudgetEnforced(t *testing.T) {
 	defer func() { _ = tx.Rollback() }()
 
 	var cnt int64
-	if err := tx.QueryRow(`SELECT COUNT(DISTINCT s) FROM bigvals`).Scan(&cnt); err == nil {
-		t.Fatalf("COUNT(DISTINCT s) expected ErrMemoryLimitExceeded, got count=%d", cnt)
+	if err := tx.QueryRow(`SELECT COUNT(DISTINCT s) FROM bigvals`).Scan(&cnt); !errors.Is(err, query.ErrMemoryLimitExceeded) {
+		t.Fatalf("COUNT(DISTINCT s) expected ErrMemoryLimitExceeded, got count=%d err=%v", cnt, err)
 	}
 	// Group-by on large string keys must also charge retained key bytes against maxMem.
 	var grp string
-	if err := tx.QueryRow(`SELECT s, COUNT(*) FROM bigvals GROUP BY s`).Scan(&grp, &cnt); err == nil {
-		t.Fatalf("GROUP BY large string expected ErrMemoryLimitExceeded, got (%q, %d)", grp, cnt)
+	if err := tx.QueryRow(`SELECT s, COUNT(*) FROM bigvals GROUP BY s`).Scan(&grp, &cnt); !errors.Is(err, query.ErrMemoryLimitExceeded) {
+		t.Fatalf("GROUP BY large string expected ErrMemoryLimitExceeded, got (%q, %d) err=%v", grp, cnt, err)
 	}
 }
 
@@ -797,8 +799,8 @@ func TestSQLTxn_PointLookupMemoryBudgetEnforced(t *testing.T) {
 	defer func() { _ = tx.Rollback() }()
 
 	var x string
-	if err := tx.QueryRow(`SELECT x FROM bigpt WHERE _id = 'a'`).Scan(&x); err == nil {
-		t.Fatalf("point lookup expected ErrMemoryLimitExceeded, got len=%d", len(x))
+	if err := tx.QueryRow(`SELECT x FROM bigpt WHERE _id = 'a'`).Scan(&x); !errors.Is(err, query.ErrMemoryLimitExceeded) {
+		t.Fatalf("point lookup expected ErrMemoryLimitExceeded, got len=%d err=%v", len(x), err)
 	}
 }
 
@@ -863,11 +865,11 @@ func TestSQLTxn_MaxResultBytesEnforcedOnPointAndGroupedPaths(t *testing.T) {
 	defer func() { _ = tx.Rollback() }()
 
 	var id string
-	if err := tx.QueryRow(`SELECT _id FROM items WHERE _id = 'old'`).Scan(&id); err == nil {
-		t.Fatalf("point lookup expected ErrResultSizeExceeded, got nil")
+	if err := tx.QueryRow(`SELECT _id FROM items WHERE _id = 'old'`).Scan(&id); !errors.Is(err, query.ErrResultSizeExceeded) {
+		t.Fatalf("point lookup expected ErrResultSizeExceeded, got %v", err)
 	}
 	var cnt int64
-	if err := tx.QueryRow(`SELECT COUNT(*) FROM items`).Scan(&cnt); err == nil {
-		t.Fatalf("grouped COUNT(*) expected ErrResultSizeExceeded, got nil")
+	if err := tx.QueryRow(`SELECT COUNT(*) FROM items`).Scan(&cnt); !errors.Is(err, query.ErrResultSizeExceeded) {
+		t.Fatalf("grouped COUNT(*) expected ErrResultSizeExceeded, got %v", err)
 	}
 }

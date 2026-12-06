@@ -33,7 +33,10 @@ const (
 // It performs zero heap allocations on both matching and non-matching inputs.
 func matchSQLTxnControl(queryStr string) (sqlTxnControlKind, bool) {
 	n := len(queryStr)
-	i := skipSQLSpaceAndComments(queryStr, 0)
+	i, ok := skipSQLSpaceAndComments(queryStr, 0)
+	if !ok {
+		return sqlTxnControlNone, false
+	}
 	if i >= n {
 		return sqlTxnControlNone, false
 	}
@@ -71,7 +74,10 @@ func matchSQLTxnControl(queryStr string) (sqlTxnControlKind, bool) {
 		return sqlTxnControlNone, false
 	}
 
-	i = skipSQLSpaceAndComments(queryStr, i)
+	i, ok = skipSQLSpaceAndComments(queryStr, i)
+	if !ok {
+		return sqlTxnControlNone, false
+	}
 	if i < n && isASCIILetter(queryStr[i]) {
 		w2Start := i
 		for i < n && isASCIILetter(queryStr[i]) {
@@ -84,13 +90,19 @@ func matchSQLTxnControl(queryStr string) (sqlTxnControlKind, bool) {
 		if !strings.EqualFold(w2, "TRANSACTION") && !strings.EqualFold(w2, "WORK") {
 			return sqlTxnControlNone, false
 		}
-		i = skipSQLSpaceAndComments(queryStr, i)
+		i, ok = skipSQLSpaceAndComments(queryStr, i)
+		if !ok {
+			return sqlTxnControlNone, false
+		}
 	}
 
 	// Optional single trailing semicolon.
 	if i < n && queryStr[i] == ';' {
 		i++
-		i = skipSQLSpaceAndComments(queryStr, i)
+		i, ok = skipSQLSpaceAndComments(queryStr, i)
+		if !ok {
+			return sqlTxnControlNone, false
+		}
 	}
 
 	if i != n {
@@ -103,7 +115,7 @@ func isASCIILetter(b byte) bool {
 	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
 }
 
-func skipSQLSpaceAndComments(s string, i int) int {
+func skipSQLSpaceAndComments(s string, i int) (int, bool) {
 	n := len(s)
 	for i < n {
 		c := s[i]
@@ -130,13 +142,13 @@ func skipSQLSpaceAndComments(s string, i int) int {
 				i++
 			}
 			if !closed {
-				return n
+				return n, false
 			}
 			continue
 		}
 		break
 	}
-	return i
+	return i, true
 }
 
 // sqlTx implements driver.Tx backed by a Wave D1 COW MVCC collections.Transaction.
@@ -523,9 +535,6 @@ func (c *sqlConn) beginMVCC(ctx context.Context, opts driver.TxOptions) (driver.
 }
 
 func (c *sqlConn) execSQLTxnControl(ctx context.Context, kind sqlTxnControlKind, args []driver.NamedValue) (driver.Result, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
 	if len(args) != 0 {
 		return nil, fmt.Errorf("%w: transaction control statement takes no arguments, got %d", ErrSyntax, len(args))
 	}
@@ -535,6 +544,9 @@ func (c *sqlConn) execSQLTxnControl(ctx context.Context, kind sqlTxnControlKind,
 
 	switch kind {
 	case sqlTxnControlBegin:
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		if c.activeTx != nil {
 			return nil, fmt.Errorf("%w: nested transactions are not supported", ErrTransactionsUnsupported)
 		}
@@ -553,6 +565,10 @@ func (c *sqlConn) execSQLTxnControl(ctx context.Context, kind sqlTxnControlKind,
 		}
 		tx := c.activeTx
 		c.clearActiveTx(tx)
+		if err := ctx.Err(); err != nil {
+			_ = tx.Abort()
+			return nil, err
+		}
 		if err := tx.Commit(ctx); err != nil {
 			_ = tx.Abort()
 			return nil, err
@@ -566,6 +582,9 @@ func (c *sqlConn) execSQLTxnControl(ctx context.Context, kind sqlTxnControlKind,
 		tx := c.activeTx
 		c.clearActiveTx(tx)
 		if err := tx.Abort(); err != nil {
+			return nil, err
+		}
+		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
 		return driver.RowsAffected(0), nil
@@ -788,7 +807,11 @@ func encodeRowSchemaValuesForTx(schema *collections.RowSchema, rows [][]collecti
 			case collections.RowColString:
 				m[col.Name] = rv.String
 			case collections.RowColBytes:
-				m[col.Name] = rv.Bytes
+				if rv.Bytes == nil {
+					m[col.Name] = []byte{}
+				} else {
+					m[col.Name] = rv.Bytes
+				}
 			case collections.RowColJSON:
 				m[col.Name] = json.RawMessage(rv.Bytes)
 			case collections.RowColFloat32Vector:
@@ -803,8 +826,24 @@ func encodeRowSchemaValuesForTx(schema *collections.RowSchema, rows [][]collecti
 		}
 		if format == collections.DocumentFormatTemplateV1 {
 			rawJSONs[ri] = raw
+			fields := make([]string, len(schema.Columns))
+			vals := make([]any, len(schema.Columns))
+			for ci, col := range schema.Columns {
+				fields[ci] = col.Name
+				vals[ci] = m[col.Name]
+				if col.Type == collections.RowColJSON {
+					if rawMsg, ok := vals[ci].(json.RawMessage); ok {
+						var parsed any
+						dec := json.NewDecoder(strings.NewReader(string(rawMsg)))
+						dec.UseNumber()
+						if decErr := dec.Decode(&parsed); decErr == nil {
+							vals[ci] = parsed
+						}
+					}
+				}
+			}
 			var enc collections.TemplateV1Encoder
-			raw, err = enc.EncodeDocumentJSON(raw)
+			raw, err = enc.EncodeDocument(fields, vals)
 			if err != nil {
 				return nil, nil, err
 			}
@@ -923,12 +962,11 @@ func execUpdateInTx(
 			}
 		}
 	}
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
 	var affected int64
 	for i, pu := range pending {
-		if err := ctx.Err(); err != nil {
-			rollbackUpdates(i)
-			return 0, err
-		}
 		if pu.changed {
 			if _, err := tx.Replace(stmt.Table, pu.id, pu.replacement); err != nil {
 				rollbackUpdates(i)
@@ -1064,12 +1102,11 @@ func execDeleteInTx(
 			}
 		}
 	}
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
 	var deletedCount int64
 	for i := range pending {
-		if err := ctx.Err(); err != nil {
-			rollbackDeletes(i)
-			return 0, err
-		}
 		deleted, err := tx.Delete(stmt.Table, pending[i].id)
 		if err != nil {
 			rollbackDeletes(i)
@@ -1986,7 +2023,7 @@ func executeGroupedSelectInTx(
 			}
 		}
 		if gs == nil {
-			groupBytes := int64(128) + int64(len(gb.Keys)+len(gb.Aggs))*32
+			groupBytes := int64(128) + int64(len(gb.Keys))*32 + int64(len(gb.Aggs))*96
 			for _, kv := range keyBuf {
 				groupBytes += query.ValueApproxBytes(kv)
 			}

@@ -140,10 +140,18 @@ API and standalone SQL transaction control statements:
   (RYOW) for point lookups (`WHERE _id = ?`) and scans, atomic all-or-nothing
   `Commit()`, and optimistic write-write conflict detection returning
   `collections.ErrTxnConflict`.
-- **Session cleanup**: returning a connection to the pool (`ResetSession`) or
-  closing a connection automatically aborts any uncommitted transaction.
+- **Session cleanup**: returning a connection to the pool (`ResetSession`, on
+  next pool reuse) or closing a connection automatically aborts any uncommitted
+  transaction.
 
 ```go
+if _, err := db.Exec(`CREATE TABLE accounts (_id TEXT PRIMARY KEY, balance INTEGER)`); err != nil {
+	log.Fatal(err)
+}
+if _, err := db.Exec(`INSERT INTO accounts (_id, balance) VALUES ('a1', 100), ('a2', 50)`); err != nil {
+	log.Fatal(err)
+}
+
 tx, err := db.Begin()
 if err != nil {
 	log.Fatal(err)
@@ -174,9 +182,11 @@ embedded analytical/document subset:
 - Unsupported SQL DDL (`ALTER`, `TRUNCATE`, `CREATE VIEW`, `DROP VIEW`, `DROP INDEX`)
 - Multi-statement `;` batches
 
+- `SAVEPOINT` / `ROLLBACK TO` (fail closed with `ErrUnsupportedSQL`)
+
 Unsupported transaction constructs fail closed with `ErrTransactionsUnsupported`:
 
-- Nested transactions and savepoints (`SAVEPOINT` / `ROLLBACK TO`)
+- Nested transactions (`BEGIN` inside an active transaction)
 - DDL (`CREATE TABLE`, `DROP TABLE`, `CREATE INDEX`) inside a transaction
 - Unsupported isolation levels (e.g. `sql.LevelReadUncommitted`)
 - Mixing SQL `BEGIN`/`COMMIT`/`ROLLBACK` inside a driver-managed `db.Begin()`/`BeginTx`
