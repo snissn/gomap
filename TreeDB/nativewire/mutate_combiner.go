@@ -217,7 +217,7 @@ func (c *nativewireMutateCombiner) drainNonDurableLaneLoop(s *Server, key mutate
 			continue
 		}
 		maxBatch := s.insertBatchCombineMaxBatch
-		if maxBatch < len(batchBuf) {
+		if maxBatch <= 0 {
 			maxBatch = len(batchBuf)
 		}
 		inFlight := int(s.inFlight.Load())

@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"unicode/utf8"
 	"unsafe"
 
 	backenddb "github.com/snissn/gomap/TreeDB/db"
@@ -296,7 +297,7 @@ func metaSupportsPrimaryOnlyNonIndexedUpdate(meta *CollectionMeta) bool {
 }
 
 func fieldPathMayTouchAnyIndex(meta *CollectionMeta, fieldPath string) bool {
-	if fieldPath == "" || strings.ContainsAny(fieldPath, "*\\") {
+	if fieldPath == "" || !utf8.ValidString(fieldPath) || strings.ContainsAny(fieldPath, "*\\") {
 		return true
 	}
 	for i := range meta.Indexes {
@@ -650,6 +651,26 @@ func (c *Collection) UpdateJSONMutationBatchIfNoSecondaryUniqueIndexChanges(item
 		}
 		if err := items[i].Mutation.Validate(); err != nil {
 			return nil, false, updateBatchItemError(i, err)
+		}
+	}
+	if len(items) > 1 {
+		if len(items) <= 8 {
+			for i := 0; i < len(items); i++ {
+				for j := i + 1; j < len(items); j++ {
+					if bytes.Equal(items[i].DocumentID, items[j].DocumentID) {
+						return nil, false, ErrDuplicateDocumentID
+					}
+				}
+			}
+		} else {
+			seen := make(map[string]struct{}, len(items))
+			for i := range items {
+				k := string(items[i].DocumentID)
+				if _, dup := seen[k]; dup {
+					return nil, false, ErrDuplicateDocumentID
+				}
+				seen[k] = struct{}{}
+			}
 		}
 	}
 	if c.nativeJSON == nil {

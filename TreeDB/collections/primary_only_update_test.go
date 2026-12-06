@@ -377,6 +377,7 @@ func TestPrimaryOnlyEligibilityPredicate(t *testing.T) {
 		{"rename_target_indexed", DocumentMutation{Ops: []FieldMutation{{Op: FieldOpRename, Path: "score", TargetPath: "email"}}}},
 		{"wildcard_path", DocumentMutation{Ops: []FieldMutation{{Op: FieldOpSet, Path: "a.*", Value: FieldInt64(1)}}}},
 		{"escaped_path", DocumentMutation{Ops: []FieldMutation{{Op: FieldOpSet, Path: `a\.b`, Value: FieldInt64(1)}}}},
+		{"invalid_utf8_path", DocumentMutation{Ops: []FieldMutation{{Op: FieldOpSet, Path: string([]byte{0xff, 0xfe}), Value: FieldInt64(1)}}}},
 	} {
 		if !documentMutationMayTouchAnyIndex(baseMeta, tc.mut) {
 			t.Errorf("%s: expected mutation to be ineligible for primaryOnly", tc.name)
@@ -457,6 +458,21 @@ func TestUpdateJSONMutationBatchValidatesMutations(t *testing.T) {
 		t.Fatalf("expected UpdateBatchItemError at index 1, got %T: %v", err, err)
 	}
 
+	// Duplicate document IDs in a batch must be rejected.
+	_, _, err = col.UpdateJSONMutationBatchIfNoSecondaryUniqueIndexChanges([]JSONMutationBatchItem{
+		{
+			DocumentID: []byte("d1"),
+			Mutation:   DocumentMutation{Ops: []FieldMutation{{Op: FieldOpSet, Path: "score", Value: FieldInt64(2)}}},
+		},
+		{
+			DocumentID: []byte("d1"),
+			Mutation:   DocumentMutation{Ops: []FieldMutation{{Op: FieldOpSet, Path: "score", Value: FieldInt64(3)}}},
+		},
+	})
+	if !errors.Is(err, ErrDuplicateDocumentID) {
+		t.Fatalf("expected ErrDuplicateDocumentID for duplicate IDs, got %v", err)
+	}
+
 	// Original document must remain completely untouched.
 	raw, err := col.Get([]byte("d1"))
 	if err != nil {
@@ -464,6 +480,81 @@ func TestUpdateJSONMutationBatchValidatesMutations(t *testing.T) {
 	}
 	if string(raw) != `{"_id":"d1","score":1}` {
 		t.Fatalf("expected untouched doc, got %s", string(raw))
+	}
+}
+
+func TestPrimaryOnlyTemplateV1BatchNewTemplateSameDocFallback(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	owner, _, mgr := openPrimaryOnlyTestDB(t, dir, treedb.ProfileCommandWALRelaxed)
+	closed := false
+	defer func() {
+		if !closed {
+			_ = owner.Close()
+		}
+	}()
+
+	if _, err := mgr.CreateCollection(&CollectionMeta{
+		Name:    "unindexed_tv1",
+		Options: CollectionOptions{DocumentFormat: DocumentFormatTemplateV1},
+	}); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection("unindexed_tv1")
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+	doc, err := EncodeTemplateV1DocumentJSON([]byte(`{"_id":"d1","status":"init"}`))
+	if err != nil {
+		t.Fatalf("EncodeTemplateV1DocumentJSON: %v", err)
+	}
+	if _, err := col.Insert([]byte("d1"), doc); err != nil {
+		t.Fatalf("Insert: %v", err)
+	}
+
+	// Same batch adds a new field ("extra", introducing a new template) and then
+	// patches "status" on the same document ID; fallback must preserve the updated
+	// templateResolver containing the newly created template.
+	results, _, err := col.UpdateTemplateV1PatchBatch([]TemplateV1PatchBatchItem{
+		{DocumentID: []byte("d1"), Patches: []TemplateV1FieldPatch{PatchSetString("extra", "v1")}},
+		{DocumentID: []byte("d1"), Patches: []TemplateV1FieldPatch{PatchSetString("status", "done")}},
+	})
+	if err != nil {
+		t.Fatalf("UpdateTemplateV1PatchBatch: %v", err)
+	}
+	if len(results) != 2 || !results[0].Modified || !results[1].Modified {
+		t.Fatalf("unexpected results: %+v", results)
+	}
+
+	if err := owner.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	closed = true
+	owner2, _, mgr2 := openPrimaryOnlyTestDB(t, dir, treedb.ProfileCommandWALRelaxed)
+	defer func() { _ = owner2.Close() }()
+	col2, err := mgr2.OpenCollection("unindexed_tv1")
+	if err != nil {
+		t.Fatalf("OpenCollection after reopen: %v", err)
+	}
+	raw, err := col2.Get([]byte("d1"))
+	if err != nil {
+		t.Fatalf("Get(d1): %v", err)
+	}
+	mat, err := col2.NewStoredDocumentJSONMaterializer()
+	if err != nil {
+		t.Fatalf("NewStoredDocumentJSONMaterializer: %v", err)
+	}
+	jsonBytes, err := mat.StoredDocumentJSON(raw)
+	_ = mat.Close()
+	if err != nil {
+		t.Fatalf("StoredDocumentJSON: %v", err)
+	}
+	var decoded map[string]any
+	if err := json.Unmarshal(jsonBytes, &decoded); err != nil {
+		t.Fatalf("Unmarshal(%s): %v", string(jsonBytes), err)
+	}
+	if decoded["extra"] != "v1" || decoded["status"] != "done" {
+		t.Fatalf("unexpected doc after reopen: %v", decoded)
 	}
 }
 

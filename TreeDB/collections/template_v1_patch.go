@@ -2974,11 +2974,12 @@ func (c *Collection) nativeUpdateTemplateV1PatchBatch(items []TemplateV1PatchBat
 	releaseTemplateV1PatchWorkBuf(workBuf)
 
 	var (
-		results   []UpdateBatchResult
-		stats     TemplateV1PatchStats
-		committed bool
-		err       error
-		lastErr   error
+		results             []UpdateBatchResult
+		stats               TemplateV1PatchStats
+		committed           bool
+		err                 error
+		lastErr             error
+		expectedIncarnation uint64
 	)
 	maxAttempts := 1
 	if len(items) == 1 {
@@ -2988,8 +2989,9 @@ func (c *Collection) nativeUpdateTemplateV1PatchBatch(items []TemplateV1PatchBat
 		if c.manager.isClosing() {
 			return nil, TemplateV1PatchStats{}, backenddb.ErrClosed
 		}
-		results, stats, committed, err = c.nativeUpdateTemplateV1PatchBatchCommit(items, trustedRowSchema)
-		if err != nil && maxAttempts > 1 && nativeSingleMutationRetryable(err) {
+		var incarnationChanged bool
+		results, stats, committed, incarnationChanged, err = c.nativeUpdateTemplateV1PatchBatchCommit(items, trustedRowSchema, &expectedIncarnation)
+		if err != nil && !incarnationChanged && maxAttempts > 1 && nativeSingleMutationRetryable(err) {
 			lastErr = err
 			waitBeforeCollectionMutationRetry(attempt)
 			continue
@@ -3014,24 +3016,35 @@ func (c *Collection) nativeUpdateTemplateV1PatchBatch(items []TemplateV1PatchBat
 	return results, stats, nil
 }
 
-func (c *Collection) nativeUpdateTemplateV1PatchBatchCommit(items []TemplateV1PatchBatchItem, trustedRowSchema bool) (results []UpdateBatchResult, stats TemplateV1PatchStats, committed bool, resultErr error) {
+func (c *Collection) nativeUpdateTemplateV1PatchBatchCommit(items []TemplateV1PatchBatchItem, trustedRowSchema bool, expectedIncarnation *uint64) (results []UpdateBatchResult, stats TemplateV1PatchStats, committed bool, incarnationChanged bool, resultErr error) {
 	lockVector, _, err := c.prepareNativeProducerMutationLock()
 	if err != nil {
-		return nil, TemplateV1PatchStats{}, false, err
+		return nil, TemplateV1PatchStats{}, false, false, err
 	}
 	defer lockVector.unlock()
 
 	tx, err := c.nativeJSON.beginPreparedPooled(c.name)
 	if err != nil {
-		return nil, TemplateV1PatchStats{}, false, err
+		return nil, TemplateV1PatchStats{}, false, false, err
 	}
 	defer func() {
 		resultErr = errors.Join(resultErr, tx.releasePooled())
 	}()
 
+	if expectedIncarnation != nil {
+		g := tx.binding(c.name)
+		if g != nil {
+			if *expectedIncarnation == 0 {
+				*expectedIncarnation = g.incarnation
+			} else if *expectedIncarnation != g.incarnation {
+				return nil, TemplateV1PatchStats{}, false, true, backenddb.ErrConcurrentModification
+			}
+		}
+	}
+
 	results, stats, err = tx.updateTemplateV1PatchBatchInto(c.name, items, trustedRowSchema)
 	if err != nil {
-		return nil, TemplateV1PatchStats{}, false, err
+		return nil, TemplateV1PatchStats{}, false, false, err
 	}
 	if len(tx.members) != 0 {
 		csCaptured, csExclusive := c.manager.enterChangeStreamCommit()
@@ -3046,11 +3059,11 @@ func (c *Collection) nativeUpdateTemplateV1PatchBatchCommit(items []TemplateV1Pa
 		}
 		c.manager.exitChangeStreamCommit(csExclusive)
 		if err != nil {
-			return nil, TemplateV1PatchStats{}, false, err
+			return nil, TemplateV1PatchStats{}, false, false, err
 		}
 		committed = true
 	}
-	return results, stats, committed, nil
+	return results, stats, committed, false, nil
 }
 
 type templateV1DomainCacheKey struct {
@@ -3576,7 +3589,9 @@ func (t *NativeJSONTxn) updateTemplateV1PatchBatchInto(name string, items []Temp
 
 	if primaryOnlyEligible {
 		// Fell back (e.g. a new template was introduced): initialize planner
-		// runtimes now so full validation and template planning run cleanly.
+		// runtimes now while preserving any updated templateResolver/options
+		// accumulated during the item loop.
+		updatedOpts := planner.options
 		planner, err = nativeJSONInsertPlannerForSchema(g.probe.collection.schema, g.probe.meta)
 		if err != nil {
 			return nil, TemplateV1PatchStats{}, err
@@ -3585,7 +3600,7 @@ func (t *NativeJSONTxn) updateTemplateV1PatchBatchInto(name string, items []Temp
 		if err != nil {
 			return nil, TemplateV1PatchStats{}, err
 		}
-		planner.options = baseOpts
+		planner.options = updatedOpts
 	}
 
 	// If any new templates were introduced during a multi-item batch, emit all
