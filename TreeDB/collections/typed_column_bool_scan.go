@@ -58,6 +58,9 @@ type TypedColumnBoolPredicateAggregateSessionDiagnostics = TypedColumnInt64Predi
 var errTypedColumnBoolPredicateAggregateSessionClosed = errors.New("collections: typed-column bool predicate aggregate session is closed")
 
 func (c *Collection) RunTypedColumnBoolPredicateAggregate(req TypedColumnBoolPredicateAggregateRequest) (TypedColumnBoolPredicateAggregateResult, error) {
+	if c != nil && c.RLSEnabled() {
+		return TypedColumnBoolPredicateAggregateResult{}, ErrRLSMissingPrincipal
+	}
 	if err := validateTypedColumnBoolPredicateAggregateRequest(req); err != nil {
 		return TypedColumnBoolPredicateAggregateResult{}, err
 	}

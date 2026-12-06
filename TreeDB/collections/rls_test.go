@@ -2028,4 +2028,16 @@ func TestRLS_QueryRowsWithIndexes_AndMultikeyCovering(t *testing.T) {
 	}); !errors.Is(err, ErrRLSDenied) {
 		t.Fatalf("QueryLateMaterialized(A) err=%v, want ErrRLSDenied", err)
 	}
+
+	// Unauthenticated typed-column string/bool predicate scans must fail closed when RLS is enabled.
+	if _, err := col.RunTypedColumnStringPredicateScan(TypedColumnStringPredicateScanRequest{
+		Column: "category",
+	}); !errors.Is(err, ErrRLSMissingPrincipal) {
+		t.Fatalf("RunTypedColumnStringPredicateScan err=%v, want ErrRLSMissingPrincipal", err)
+	}
+	if _, err := col.RunTypedColumnBoolPredicateAggregate(TypedColumnBoolPredicateAggregateRequest{
+		Column: "active",
+	}); !errors.Is(err, ErrRLSMissingPrincipal) {
+		t.Fatalf("RunTypedColumnBoolPredicateAggregate err=%v, want ErrRLSMissingPrincipal", err)
+	}
 }
