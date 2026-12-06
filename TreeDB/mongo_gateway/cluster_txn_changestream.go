@@ -30,6 +30,9 @@ const (
 	ClusterTxnWritePut ClusterTxnWriteOp = iota + 1
 	// ClusterTxnWriteDelete removes a document from the target collection.
 	ClusterTxnWriteDelete
+	// ClusterTxnWriteUpdate applies a modifier update to an existing document in
+	// the target collection, preserving update change-stream semantics.
+	ClusterTxnWriteUpdate
 )
 
 // ClusterTxnWrite describes a single document mutation staged inside a

@@ -116,6 +116,18 @@ func (e *mongoActiveTxn) recordClusterPut(collection string, id, doc []byte) {
 	})
 }
 
+func (e *mongoActiveTxn) recordClusterUpdate(collection string, id, doc []byte) {
+	if e == nil {
+		return
+	}
+	e.clusterWrites = append(e.clusterWrites, ClusterTxnWrite{
+		Collection: collection,
+		DocumentID: append([]byte(nil), id...),
+		Document:   append([]byte(nil), doc...),
+		Op:         ClusterTxnWriteUpdate,
+	})
+}
+
 func (e *mongoActiveTxn) recordClusterDelete(collection string, id []byte) {
 	if e == nil {
 		return
@@ -1559,6 +1571,15 @@ func (s *Server) validateTxnFindHint(tx *collections.Transaction, colName string
 	return commandCodeBadValue, "BadValue", "Mongo gateway find hint does not name an existing index", true
 }
 
+var errClusterTxnImplicitCollectionCreate = errors.New("implicit collection creation is not supported inside cluster transactions")
+
+func txnOpenCollectionCommandError(err error) (wire.Document, error) {
+	if errors.Is(err, errClusterTxnImplicitCollectionCreate) {
+		return commandError(commandCodeNamespaceNotFound, "NamespaceNotFound", err.Error())
+	}
+	return commandError(mongoTxnCodeInternalError, "InternalError", err.Error())
+}
+
 func (s *Server) txnOpenOrCreateCollection(colName string) (*collections.Collection, error) {
 	col, err := s.openCollectionCached(colName)
 	if err == nil && col != nil {
@@ -1566,6 +1587,9 @@ func (s *Server) txnOpenOrCreateCollection(colName string) (*collections.Collect
 	}
 	if err != nil && !errors.Is(err, collections.ErrCollectionNotFound) {
 		return nil, err
+	}
+	if s.clusterSubmitterConfigured() {
+		return nil, fmt.Errorf("%w: %s", errClusterTxnImplicitCollectionCreate, colName)
 	}
 	col, release, err := s.openOrCreateCollectionForFirstWrite(colName)
 	if release != nil {
@@ -1607,7 +1631,7 @@ func (s *Server) txnInsertResponse(tx *collections.Transaction, recordEntry *mon
 
 	col, err := s.txnOpenOrCreateCollection(colName)
 	if err != nil {
-		doc, err := commandError(mongoTxnCodeInternalError, "InternalError", err.Error())
+		doc, err := txnOpenCollectionCommandError(err)
 		return doc, false, err
 	}
 	format := txnCollectionDocFormat(col)
@@ -1687,7 +1711,7 @@ func (s *Server) txnUpdateResponse(tx *collections.Transaction, recordEntry *mon
 			}
 			col, err = s.txnOpenOrCreateCollection(colName)
 			if err != nil {
-				return commandError(mongoTxnCodeInternalError, "InternalError", err.Error())
+				return txnOpenCollectionCommandError(err)
 			}
 		}
 
@@ -2056,7 +2080,7 @@ func (s *Server) txnFindAndModifyResponse(tx *collections.Transaction, recordEnt
 		if col == nil {
 			col, err = s.txnOpenOrCreateCollection(colName)
 			if err != nil {
-				return commandError(mongoTxnCodeInternalError, "InternalError", err.Error())
+				return txnOpenCollectionCommandError(err)
 			}
 			format = txnCollectionDocFormat(col)
 		}
@@ -2224,7 +2248,11 @@ func stageTxnMongoMutation(tx *collections.Transaction, recordEntry *mongoActive
 		})
 	}
 	if err == nil {
-		recordEntry.recordClusterPut(colName, id, replacement)
+		if isReplace {
+			recordEntry.recordClusterPut(colName, id, replacement)
+		} else {
+			recordEntry.recordClusterUpdate(colName, id, replacement)
+		}
 	}
 	return err
 }

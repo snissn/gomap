@@ -2,6 +2,7 @@ package mongogateway
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
@@ -224,6 +225,14 @@ func applyClusterTxnWritesToManager(ctx context.Context, mgr *collections.Collec
 					return err
 				}
 			}
+		case ClusterTxnWriteUpdate:
+			doc := w.Document
+			if _, _, err := rtx.Update(w.Collection, w.DocumentID, func([]byte) ([]byte, bool, error) {
+				return doc, true, nil
+			}); err != nil {
+				_ = rtx.Abort()
+				return err
+			}
 		case ClusterTxnWriteDelete:
 			if _, err := rtx.Delete(w.Collection, w.DocumentID); err != nil {
 				_ = rtx.Abort()
@@ -390,6 +399,11 @@ func TestClusterSingleOwnerMultiDocTransactionCommitAndStepdown(t *testing.T) {
 	}
 	if len(commits[0].writes) != 3 {
 		t.Fatalf("replicated commit writes=%d want 3 (insert accounts, insert ledger, update accounts)", len(commits[0].writes))
+	}
+	if commits[0].writes[0].Op != ClusterTxnWritePut || commits[0].writes[1].Op != ClusterTxnWritePut || commits[0].writes[2].Op != ClusterTxnWriteUpdate {
+		t.Fatalf("replicated commit write ops=[%d,%d,%d] want [Put(%d),Put(%d),Update(%d)]",
+			commits[0].writes[0].Op, commits[0].writes[1].Op, commits[0].writes[2].Op,
+			ClusterTxnWritePut, ClusterTxnWritePut, ClusterTxnWriteUpdate)
 	}
 
 	// Verify both committed docs exist on BOTH the original leader and the promoted replica after failover.
@@ -894,7 +908,10 @@ func TestClusterSingleOwnerTxnAmbiguousCommitOutcome(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			sub := newTestSingleOwnerClusterSubmitter("group-a", true)
 			sub.setCommitErr(tc.commitErr)
-			server, _ := openClusterTestGatewayServer(t, 0, sub)
+			server, mgr := openClusterTestGatewayServer(t, 0, sub)
+			if _, err := mgr.CreateCollection(server.defaultCollectionMeta("app.items")); err != nil {
+				t.Fatalf("CreateCollection(app.items): %v", err)
+			}
 
 			lsid := testSessionDoc(byte(0x70 + i))
 			txnNum := int64(1)
@@ -1013,4 +1030,240 @@ func TestClusterChangeStreamDatabaseWideOwnership(t *testing.T) {
 		{Key: "$db", Value: "app"},
 	})
 	assertCommandError(t, revokedGM, "BadValue")
+}
+
+func TestClusterTxnRejectsImplicitCollectionCreation(t *testing.T) {
+	sub := newTestSingleOwnerClusterSubmitter("group-a", true)
+	sub.setTerm(5)
+	sub.setRoute("app", "missing_insert", "group-a")
+	sub.setRoute("app", "missing_upsert", "group-a")
+	sub.setRoute("app", "missing_fam", "group-a")
+
+	server, mgr := openClusterTestGatewayServer(t, 0, sub)
+
+	cases := []struct {
+		name    string
+		coll    string
+		lsidTag byte
+		cmd     bson.D
+	}{
+		{
+			name:    "insert",
+			coll:    "missing_insert",
+			lsidTag: 0x61,
+			cmd: bson.D{
+				{Key: "insert", Value: "missing_insert"},
+				{Key: "documents", Value: bson.A{bson.D{{Key: "_id", Value: "doc-1"}, {Key: "v", Value: int32(1)}}}},
+				{Key: "$db", Value: "app"},
+				{Key: "txnNumber", Value: int64(1)},
+				{Key: "startTransaction", Value: true},
+				{Key: "autocommit", Value: false},
+			},
+		},
+		{
+			name:    "update_upsert",
+			coll:    "missing_upsert",
+			lsidTag: 0x62,
+			cmd: bson.D{
+				{Key: "update", Value: "missing_upsert"},
+				{Key: "updates", Value: bson.A{bson.D{
+					{Key: "q", Value: bson.D{{Key: "_id", Value: "doc-1"}}},
+					{Key: "u", Value: bson.D{{Key: "$set", Value: bson.D{{Key: "v", Value: int32(1)}}}}},
+					{Key: "upsert", Value: true},
+				}}},
+				{Key: "$db", Value: "app"},
+				{Key: "txnNumber", Value: int64(1)},
+				{Key: "startTransaction", Value: true},
+				{Key: "autocommit", Value: false},
+			},
+		},
+		{
+			name:    "findAndModify_upsert",
+			coll:    "missing_fam",
+			lsidTag: 0x63,
+			cmd: bson.D{
+				{Key: "findAndModify", Value: "missing_fam"},
+				{Key: "query", Value: bson.D{{Key: "_id", Value: "doc-1"}}},
+				{Key: "update", Value: bson.D{{Key: "$set", Value: bson.D{{Key: "v", Value: int32(1)}}}}},
+				{Key: "upsert", Value: true},
+				{Key: "$db", Value: "app"},
+				{Key: "txnNumber", Value: int64(1)},
+				{Key: "startTransaction", Value: true},
+				{Key: "autocommit", Value: false},
+			},
+		},
+	}
+
+	for i, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cmd := append(bson.D{}, tc.cmd...)
+			cmd = append(cmd, bson.E{Key: "lsid", Value: testSessionDoc(tc.lsidTag)})
+			resp := serveCommand(t, server, int32(600+i), cmd)
+			assertCommandError(t, resp, "NamespaceNotFound")
+			if code := bson.Raw(resp).Lookup("code").Int32(); code != commandCodeNamespaceNotFound {
+				t.Fatalf("%s: code=%d want %d", tc.name, code, commandCodeNamespaceNotFound)
+			}
+			if _, err := mgr.OpenCollection("app." + tc.coll); !errors.Is(err, collections.ErrCollectionNotFound) {
+				t.Fatalf("%s: expected app.%s to remain uncreated locally, got err=%v", tc.name, tc.coll, err)
+			}
+		})
+	}
+	if commits := sub.snapshotReplicatedCommits(); len(commits) != 0 {
+		t.Fatalf("expected 0 replicated commits after rejected implicit collection creates, got %d", len(commits))
+	}
+}
+
+func TestClusterTxnModifierUpdateReplicatesUpdateSemantics(t *testing.T) {
+	sub := newTestSingleOwnerClusterSubmitter("group-a", true)
+	sub.setTerm(11)
+	sub.setRoute("app", "accounts", "group-a")
+
+	replicaSub := newTestSingleOwnerClusterSubmitter("group-a", false)
+	replicaSub.setTerm(11)
+	replicaSub.setRoute("app", "accounts", "group-a")
+
+	server, mgr := openClusterTestGatewayServer(t, 64, sub)
+	replicaServer, replicaMgr := openClusterTestGatewayServer(t, 64, replicaSub)
+	sub.addReplica(replicaMgr)
+
+	for _, targetMgr := range []*collections.CollectionManager{mgr, replicaMgr} {
+		if _, err := targetMgr.CreateCollection(server.defaultCollectionMeta("app.accounts")); err != nil {
+			t.Fatalf("CreateCollection(app.accounts): %v", err)
+		}
+	}
+
+	// Open a $changeStream on the leader before committing transactions so we can capture a resume token after Txn 1.
+	openResp := serveCommand(t, server, 700, bson.D{
+		{Key: "aggregate", Value: "accounts"},
+		{Key: "pipeline", Value: bson.A{bson.D{{Key: "$changeStream", Value: bson.D{}}}}},
+		{Key: "cursor", Value: bson.D{}},
+		{Key: "$db", Value: "app"},
+	})
+	assertOK(t, openResp)
+	leaderCursorID := bson.Raw(openResp).Lookup("cursor", "id").Int64()
+
+	// Txn 1: insert two documents.
+	lsid1 := testSessionDoc(0x71)
+	assertOK(t, serveCommand(t, server, 701, bson.D{
+		{Key: "insert", Value: "accounts"},
+		{Key: "documents", Value: bson.A{
+			bson.D{{Key: "_id", Value: "acct-1"}, {Key: "balance", Value: int32(100)}, {Key: "note", Value: "legacy"}},
+			bson.D{{Key: "_id", Value: "acct-2"}, {Key: "balance", Value: int32(50)}, {Key: "tag", Value: "v1"}},
+		}},
+		{Key: "$db", Value: "app"},
+		{Key: "lsid", Value: lsid1},
+		{Key: "txnNumber", Value: int64(1)},
+		{Key: "startTransaction", Value: true},
+		{Key: "autocommit", Value: false},
+	}))
+	assertOK(t, serveCommand(t, server, 702, bson.D{
+		{Key: "commitTransaction", Value: int32(1)},
+		{Key: "$db", Value: "admin"},
+		{Key: "lsid", Value: lsid1},
+		{Key: "txnNumber", Value: int64(1)},
+		{Key: "autocommit", Value: false},
+	}))
+
+	gm1 := serveCommand(t, server, 703, bson.D{
+		{Key: "getMore", Value: leaderCursorID},
+		{Key: "collection", Value: "accounts"},
+		{Key: "batchSize", Value: int32(2)},
+		{Key: "maxTimeMS", Value: int32(250)},
+		{Key: "$db", Value: "app"},
+	})
+	assertOK(t, gm1)
+	resumeTokHex := bson.Raw(gm1).Lookup("cursor", "postBatchResumeToken", "_data").StringValue()
+	if resumeTokHex == "" {
+		t.Fatal("expected non-empty postBatchResumeToken after initial inserts")
+	}
+
+	// Txn 2: modifier $set/$unset update on acct-1 and full replacement on acct-2.
+	lsid2 := testSessionDoc(0x72)
+	assertOK(t, serveCommand(t, server, 704, bson.D{
+		{Key: "update", Value: "accounts"},
+		{Key: "updates", Value: bson.A{
+			bson.D{
+				{Key: "q", Value: bson.D{{Key: "_id", Value: "acct-1"}}},
+				{Key: "u", Value: bson.D{
+					{Key: "$set", Value: bson.D{{Key: "balance", Value: int32(250)}}},
+					{Key: "$unset", Value: bson.D{{Key: "note", Value: ""}}},
+				}},
+			},
+			bson.D{
+				{Key: "q", Value: bson.D{{Key: "_id", Value: "acct-2"}}},
+				{Key: "u", Value: bson.D{{Key: "_id", Value: "acct-2"}, {Key: "balance", Value: int32(75)}, {Key: "replaced", Value: true}}},
+			},
+		}},
+		{Key: "$db", Value: "app"},
+		{Key: "lsid", Value: lsid2},
+		{Key: "txnNumber", Value: int64(1)},
+		{Key: "startTransaction", Value: true},
+		{Key: "autocommit", Value: false},
+	}))
+	assertOK(t, serveCommand(t, server, 705, bson.D{
+		{Key: "commitTransaction", Value: int32(1)},
+		{Key: "$db", Value: "admin"},
+		{Key: "lsid", Value: lsid2},
+		{Key: "txnNumber", Value: int64(1)},
+		{Key: "autocommit", Value: false},
+	}))
+
+	commits := sub.snapshotReplicatedCommits()
+	if len(commits) != 2 {
+		t.Fatalf("expected 2 replicated commits, got %d", len(commits))
+	}
+	if len(commits[1].writes) != 2 {
+		t.Fatalf("expected 2 writes in Txn 2, got %d", len(commits[1].writes))
+	}
+	if commits[1].writes[0].Op != ClusterTxnWriteUpdate {
+		t.Fatalf("Txn 2 write[0] Op=%d want ClusterTxnWriteUpdate(%d)", commits[1].writes[0].Op, ClusterTxnWriteUpdate)
+	}
+	if commits[1].writes[1].Op != ClusterTxnWritePut {
+		t.Fatalf("Txn 2 write[1] Op=%d want ClusterTxnWritePut(%d)", commits[1].writes[1].Op, ClusterTxnWritePut)
+	}
+
+	// Fail over to the replica and resume the $changeStream after Txn 1.
+	sub.setLeader(false, "replica", "stepped down")
+	replicaSub.setLeader(true, "", "")
+	replicaSub.setTerm(12)
+
+	resumedOpen := serveCommand(t, replicaServer, 706, bson.D{
+		{Key: "aggregate", Value: "accounts"},
+		{Key: "pipeline", Value: bson.A{bson.D{
+			{Key: "$changeStream", Value: bson.D{
+				{Key: "resumeAfter", Value: bson.D{{Key: "_data", Value: resumeTokHex}}},
+			}},
+		}}},
+		{Key: "cursor", Value: bson.D{}},
+		{Key: "$db", Value: "app"},
+	})
+	assertOK(t, resumedOpen)
+	vals, err := bson.Raw(resumedOpen).Lookup("cursor", "firstBatch").Array().Values()
+	if err != nil {
+		t.Fatalf("replica firstBatch.Values: %v", err)
+	}
+	if len(vals) != 2 {
+		t.Fatalf("expected 2 resumed events on follower (update + replace), got %d", len(vals))
+	}
+
+	updEvent := vals[0].Document()
+	if opType := updEvent.Lookup("operationType").StringValue(); opType != "update" {
+		t.Fatalf("follower event[0] operationType=%q want update", opType)
+	}
+	updDesc := updEvent.Lookup("updateDescription").Document()
+	if gotBal := updDesc.Lookup("updatedFields", "balance").Int32(); gotBal != 250 {
+		t.Fatalf("follower event[0] updateDescription.updatedFields.balance=%d want 250", gotBal)
+	}
+	removedVals, err := updDesc.Lookup("removedFields").Array().Values()
+	if err != nil || len(removedVals) != 1 || removedVals[0].StringValue() != "note" {
+		t.Fatalf("follower event[0] updateDescription.removedFields=%v err=%v want [note]", removedVals, err)
+	}
+
+	repEvent := vals[1].Document()
+	if opType := repEvent.Lookup("operationType").StringValue(); opType != "replace" {
+		t.Fatalf("follower event[1] operationType=%q want replace", opType)
+	}
+	if !repEvent.Lookup("fullDocument", "replaced").Boolean() {
+		t.Fatal("follower event[1] expected fullDocument.replaced == true")
+	}
 }
