@@ -2,7 +2,11 @@
 
 package vectorops
 
-import "github.com/klauspost/cpuid/v2"
+import (
+	"math"
+
+	"github.com/klauspost/cpuid/v2"
+)
 
 var fp16AMD64HasF16CAVX2FMA = cpuid.CPU.Supports(cpuid.F16C, cpuid.AVX2, cpuid.FMA3)
 
@@ -34,14 +38,20 @@ func float16ToFloat32(dst []float32, src []uint16) {
 
 func dotFloat16Float32(a []uint16, b []float32) float64 {
 	if fp16AMD64HasF16CAVX2FMA && len(a) >= 8 {
-		return dotFloat16Float32AVX2F16C(&a[0], &b[0], len(a))
+		sum := dotFloat16Float32AVX2F16C(&a[0], &b[0], len(a))
+		if !math.IsInf(sum, 0) && !math.IsNaN(sum) {
+			return sum
+		}
 	}
 	return dotFloat16Float32Scalar(a, b)
 }
 
 func l2SquaredFloat16Float32(a []uint16, b []float32) float64 {
 	if fp16AMD64HasF16CAVX2FMA && len(a) >= 8 {
-		return l2SquaredFloat16Float32AVX2F16C(&a[0], &b[0], len(a))
+		sum := l2SquaredFloat16Float32AVX2F16C(&a[0], &b[0], len(a))
+		if !math.IsInf(sum, 0) && !math.IsNaN(sum) {
+			return sum
+		}
 	}
 	return l2SquaredFloat16Float32Scalar(a, b)
 }
@@ -58,6 +68,18 @@ func dotFloat16Float32Batch4(a0, a1, a2, a3 []uint16, b []float32) [4]float64 {
 			out[1] += tail[1]
 			out[2] += tail[2]
 			out[3] += tail[3]
+		}
+		if math.IsInf(out[0], 0) || math.IsNaN(out[0]) {
+			out[0] = dotFloat16Float32Scalar(a0, b)
+		}
+		if math.IsInf(out[1], 0) || math.IsNaN(out[1]) {
+			out[1] = dotFloat16Float32Scalar(a1, b)
+		}
+		if math.IsInf(out[2], 0) || math.IsNaN(out[2]) {
+			out[2] = dotFloat16Float32Scalar(a2, b)
+		}
+		if math.IsInf(out[3], 0) || math.IsNaN(out[3]) {
+			out[3] = dotFloat16Float32Scalar(a3, b)
 		}
 		return out
 	}
@@ -76,6 +98,18 @@ func l2SquaredFloat16Float32Batch4(a0, a1, a2, a3 []uint16, b []float32) [4]floa
 			out[1] += tail[1]
 			out[2] += tail[2]
 			out[3] += tail[3]
+		}
+		if math.IsInf(out[0], 0) || math.IsNaN(out[0]) {
+			out[0] = l2SquaredFloat16Float32Scalar(a0, b)
+		}
+		if math.IsInf(out[1], 0) || math.IsNaN(out[1]) {
+			out[1] = l2SquaredFloat16Float32Scalar(a1, b)
+		}
+		if math.IsInf(out[2], 0) || math.IsNaN(out[2]) {
+			out[2] = l2SquaredFloat16Float32Scalar(a2, b)
+		}
+		if math.IsInf(out[3], 0) || math.IsNaN(out[3]) {
+			out[3] = l2SquaredFloat16Float32Scalar(a3, b)
 		}
 		return out
 	}

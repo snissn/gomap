@@ -2,6 +2,8 @@
 
 package vectorops
 
+import "math"
+
 func float32ToBFloat16(dst []uint16, src []float32) {
 	if len(src) >= 4 {
 		n := len(src)
@@ -36,7 +38,9 @@ func dotBFloat16Float32(a []uint16, b []float32) float64 {
 		if nVec < n {
 			sum += dotBFloat16Float32Scalar(a[nVec:], b[nVec:])
 		}
-		return sum
+		if !math.IsInf(sum, 0) && !math.IsNaN(sum) {
+			return sum
+		}
 	}
 	return dotBFloat16Float32Scalar(a, b)
 }
@@ -49,7 +53,9 @@ func l2SquaredBFloat16Float32(a []uint16, b []float32) float64 {
 		if nVec < n {
 			sum += l2SquaredBFloat16Float32Scalar(a[nVec:], b[nVec:])
 		}
-		return sum
+		if !math.IsInf(sum, 0) && !math.IsNaN(sum) {
+			return sum
+		}
 	}
 	return l2SquaredBFloat16Float32Scalar(a, b)
 }
@@ -66,6 +72,18 @@ func dotBFloat16Float32Batch4(a0, a1, a2, a3 []uint16, b []float32) [4]float64 {
 			out[1] += tail[1]
 			out[2] += tail[2]
 			out[3] += tail[3]
+		}
+		if math.IsInf(out[0], 0) || math.IsNaN(out[0]) {
+			out[0] = dotBFloat16Float32Scalar(a0, b)
+		}
+		if math.IsInf(out[1], 0) || math.IsNaN(out[1]) {
+			out[1] = dotBFloat16Float32Scalar(a1, b)
+		}
+		if math.IsInf(out[2], 0) || math.IsNaN(out[2]) {
+			out[2] = dotBFloat16Float32Scalar(a2, b)
+		}
+		if math.IsInf(out[3], 0) || math.IsNaN(out[3]) {
+			out[3] = dotBFloat16Float32Scalar(a3, b)
 		}
 		return out
 	}
@@ -84,6 +102,18 @@ func l2SquaredBFloat16Float32Batch4(a0, a1, a2, a3 []uint16, b []float32) [4]flo
 			out[1] += tail[1]
 			out[2] += tail[2]
 			out[3] += tail[3]
+		}
+		if math.IsInf(out[0], 0) || math.IsNaN(out[0]) {
+			out[0] = l2SquaredBFloat16Float32Scalar(a0, b)
+		}
+		if math.IsInf(out[1], 0) || math.IsNaN(out[1]) {
+			out[1] = l2SquaredBFloat16Float32Scalar(a1, b)
+		}
+		if math.IsInf(out[2], 0) || math.IsNaN(out[2]) {
+			out[2] = l2SquaredBFloat16Float32Scalar(a2, b)
+		}
+		if math.IsInf(out[3], 0) || math.IsNaN(out[3]) {
+			out[3] = l2SquaredBFloat16Float32Scalar(a3, b)
 		}
 		return out
 	}

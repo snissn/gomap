@@ -331,3 +331,65 @@ func BenchmarkBFloat16Distances(b *testing.B) {
 		})
 	}
 }
+
+func TestBFloat16FiniteOutsideFP32Range(t *testing.T) {
+	// BF16 shares float32's exponent range (up to ~3.39e38), so 1e20 * 1e20 = 1e40
+	// overflows FP32 to +Inf while remaining finite in float64.
+	for _, n := range []int{8, 11, 16, 23} {
+		aF32 := make([]float32, n)
+		b := make([]float32, n)
+		aCancel := make([]float32, n)
+		for i := 0; i < n; i++ {
+			aF32[i] = 1e20
+			b[i] = 1e20
+			if i%2 == 0 {
+				aCancel[i] = 1e20
+			} else {
+				aCancel[i] = -1e20
+			}
+		}
+		a := make([]uint16, n)
+		ac := make([]uint16, n)
+		Float32ToBFloat16(a, aF32)
+		Float32ToBFloat16(ac, aCancel)
+
+		gotDot := DotBFloat16Float32(a, b)
+		wantDot := dotBFloat16Float32Scalar(a, b)
+		if math.IsInf(gotDot, 0) || math.IsNaN(gotDot) || gotDot != wantDot {
+			t.Fatalf("n=%d DotBFloat16Float32=%v want=%v", n, gotDot, wantDot)
+		}
+
+		// Cancelling +Inf/-Inf in FP32 must still match exact FP64 result.
+		gotCancel := DotBFloat16Float32(ac, b)
+		wantCancel := dotBFloat16Float32Scalar(ac, b)
+		if math.IsInf(gotCancel, 0) || math.IsNaN(gotCancel) || gotCancel != wantCancel {
+			t.Fatalf("n=%d DotBFloat16Float32(cancel)=%v want=%v", n, gotCancel, wantCancel)
+		}
+
+		gotL2 := L2SquaredBFloat16Float32(ac, b)
+		wantL2 := l2SquaredBFloat16Float32Scalar(ac, b)
+		if math.IsInf(gotL2, 0) || math.IsNaN(gotL2) || gotL2 != wantL2 {
+			t.Fatalf("n=%d L2SquaredBFloat16Float32=%v want=%v", n, gotL2, wantL2)
+		}
+
+		gotDot4 := DotBFloat16Float32Batch4(a, ac, a, ac, b)
+		wantDot4 := dotBFloat16Float32Batch4Scalar(a, ac, a, ac, b)
+		for lane := 0; lane < 4; lane++ {
+			if math.IsInf(gotDot4[lane], 0) || math.IsNaN(gotDot4[lane]) || gotDot4[lane] != wantDot4[lane] {
+				t.Fatalf("n=%d DotBatch4[%d]=%v want=%v", n, lane, gotDot4[lane], wantDot4[lane])
+			}
+		}
+
+		gotL24 := L2SquaredBFloat16Float32Batch4(a, ac, a, ac, b)
+		wantL24 := l2SquaredBFloat16Float32Batch4Scalar(a, ac, a, ac, b)
+		for lane := 0; lane < 4; lane++ {
+			if math.IsInf(gotL24[lane], 0) || math.IsNaN(gotL24[lane]) {
+				t.Fatalf("n=%d L2Batch4[%d]=%v want finite %v", n, lane, gotL24[lane], wantL24[lane])
+			}
+			diff := math.Abs(gotL24[lane] - wantL24[lane])
+			if diff > 1e-5*math.Abs(wantL24[lane]) {
+				t.Fatalf("n=%d L2Batch4[%d]=%v want=%v", n, lane, gotL24[lane], wantL24[lane])
+			}
+		}
+	}
+}
