@@ -1,0 +1,1066 @@
+package nativewire
+
+import (
+	"bytes"
+	"context"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"net"
+	"sort"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/snissn/gomap/TreeDB/collections"
+	iwire "github.com/snissn/gomap/TreeDB/internal/nativewire"
+	"github.com/snissn/gomap/TreeDB/internal/raftcluster"
+)
+
+type simShardState struct {
+	mu       sync.Mutex
+	term     uint64
+	lsn      uint64
+	docs     map[string][]byte            // "col\x00docID" -> doc
+	prepared map[string][]ClusterTxnWrite // txnID -> writes
+	aborted  map[string]int
+	commitN  map[string]int
+}
+
+func newSimShardState(term uint64) *simShardState {
+	return &simShardState{
+		term:     term,
+		docs:     make(map[string][]byte),
+		prepared: make(map[string][]ClusterTxnWrite),
+		aborted:  make(map[string]int),
+		commitN:  make(map[string]int),
+	}
+}
+
+func simShardDocKey(col string, docID []byte) string {
+	return col + "\x00" + string(docID)
+}
+
+type simWatchEventSource struct {
+	mu            sync.Mutex
+	events        []collections.ChangeEvent
+	pos           int
+	lastToken     collections.ChangeResumeToken
+	closed        bool
+	notifyCh      chan struct{}
+	nextErrOnce   error
+	tryErrOnce    error
+	failOnIndex   int // -1 disabled
+	failWithErr   error
+	failRemaining int
+}
+
+func newSimWatchEventSource(events []collections.ChangeEvent, resumeAfter []byte) *simWatchEventSource {
+	var startTok collections.ChangeResumeToken
+	startPos := 0
+	if len(resumeAfter) == singleShardResumeTokenBytes {
+		if parsed, err := collections.ParseChangeResumeTokenBytes(resumeAfter); err == nil {
+			startTok = parsed
+			for startPos < len(events) && events[startPos].Token.Compare(startTok) <= 0 {
+				startPos++
+			}
+		}
+	}
+	return &simWatchEventSource{
+		events:      append([]collections.ChangeEvent(nil), events...),
+		pos:         startPos,
+		lastToken:   startTok,
+		notifyCh:    make(chan struct{}, 1),
+		failOnIndex: -1,
+	}
+}
+
+func (s *simWatchEventSource) pushEvent(ev collections.ChangeEvent) {
+	s.mu.Lock()
+	s.events = append(s.events, ev)
+	s.mu.Unlock()
+	select {
+	case s.notifyCh <- struct{}{}:
+	default:
+	}
+}
+
+func (s *simWatchEventSource) TryNext() (collections.ChangeEvent, bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return collections.ChangeEvent{}, false, collections.ErrChangeStreamClosed
+	}
+	if s.tryErrOnce != nil {
+		err := s.tryErrOnce
+		s.tryErrOnce = nil
+		return collections.ChangeEvent{}, false, err
+	}
+	if s.failOnIndex >= 0 && s.pos == s.failOnIndex && s.failRemaining > 0 {
+		s.failRemaining--
+		return collections.ChangeEvent{}, false, s.failWithErr
+	}
+	if s.pos >= len(s.events) {
+		return collections.ChangeEvent{}, false, nil
+	}
+	ev := s.events[s.pos]
+	s.pos++
+	s.lastToken = ev.Token
+	return ev, true, nil
+}
+
+func (s *simWatchEventSource) Next(ctx context.Context) (collections.ChangeEvent, error) {
+	for {
+		ev, ok, err := s.TryNext()
+		if err != nil {
+			return collections.ChangeEvent{}, err
+		}
+		if ok {
+			return ev, nil
+		}
+		s.mu.Lock()
+		if s.nextErrOnce != nil {
+			err := s.nextErrOnce
+			s.nextErrOnce = nil
+			s.mu.Unlock()
+			return collections.ChangeEvent{}, err
+		}
+		ch := s.notifyCh
+		s.mu.Unlock()
+
+		select {
+		case <-ctx.Done():
+			return collections.ChangeEvent{}, ctx.Err()
+		case <-ch:
+		}
+	}
+}
+
+func (s *simWatchEventSource) ResumeToken() collections.ChangeResumeToken {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.lastToken
+}
+
+func (s *simWatchEventSource) LatestScannedToken() collections.ChangeResumeToken {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.lastToken
+}
+
+func (s *simWatchEventSource) Close() error {
+	s.mu.Lock()
+	s.closed = true
+	s.mu.Unlock()
+	select {
+	case s.notifyCh <- struct{}{}:
+	default:
+	}
+	return nil
+}
+
+type simMultiShardClusterProvider struct {
+	mu        sync.Mutex
+	routes    map[string]string // collection -> groupID
+	shards    map[string]*simShardState
+	decisions map[string]CoordinatorTxnDecision
+
+	prepareHook func(ctx context.Context, txnID, groupID string, expectedTerm uint64, writes []ClusterTxnWrite) error
+	decisionErr func(ctx context.Context, txnID string, decision CoordinatorTxnDecision, participants []ShardParticipant) error
+	commitHook  func(ctx context.Context, txnID, groupID string, commitToken uint64) error
+	abortHook   func(ctx context.Context, txnID, groupID string) error
+
+	watchGroups    []string
+	watchEvents    map[string][]collections.ChangeEvent
+	openWatchHook  func(groupID string, opts collections.WatchOptions, resumeAfter []byte, openCount int) (GroupWatchSource, error)
+	openWatchCount map[string]int
+}
+
+func newSimMultiShardClusterProvider(routes map[string]string, groups []string) *simMultiShardClusterProvider {
+	shards := make(map[string]*simShardState, len(groups))
+	watchEvents := make(map[string][]collections.ChangeEvent, len(groups))
+	for _, g := range groups {
+		shards[g] = newSimShardState(1)
+		watchEvents[g] = nil
+	}
+	return &simMultiShardClusterProvider{
+		routes:         routes,
+		shards:         shards,
+		decisions:      make(map[string]CoordinatorTxnDecision),
+		watchGroups:    append([]string(nil), groups...),
+		watchEvents:    watchEvents,
+		openWatchCount: make(map[string]int),
+	}
+}
+
+func (p *simMultiShardClusterProvider) SubmitCommandEntryV1(_ context.Context, _ []byte, _ ClusterRequestMetadata) (ClusterSubmitResult, error) {
+	return ClusterSubmitResult{}, protocolError(iwire.ErrUnsupportedFeature, "single-command submit unused in multi-shard test")
+}
+
+func (p *simMultiShardClusterProvider) setDoc(groupID, col string, docID, doc []byte) {
+	sh := p.shards[groupID]
+	sh.mu.Lock()
+	sh.docs[simShardDocKey(col, docID)] = bytes.Clone(doc)
+	sh.mu.Unlock()
+}
+
+func (p *simMultiShardClusterProvider) getDoc(groupID, col string, docID []byte) ([]byte, bool) {
+	sh := p.shards[groupID]
+	sh.mu.Lock()
+	defer sh.mu.Unlock()
+	v, ok := sh.docs[simShardDocKey(col, docID)]
+	if !ok {
+		return nil, false
+	}
+	return bytes.Clone(v), true
+}
+
+func (p *simMultiShardClusterProvider) ResolveRouteGroup(_ context.Context, _, collection string) (string, uint64, error) {
+	p.mu.Lock()
+	gid, ok := p.routes[collection]
+	sh := p.shards[gid]
+	p.mu.Unlock()
+	if !ok || sh == nil {
+		return "", 0, protocolError(iwire.ErrCollectionNotFound, "unknown collection %q", collection)
+	}
+	sh.mu.Lock()
+	term := sh.term
+	sh.mu.Unlock()
+	return gid, term, nil
+}
+
+func (p *simMultiShardClusterProvider) GetShardDocument(_ context.Context, groupID, collection string, docID []byte) ([]byte, bool, error) {
+	p.mu.Lock()
+	sh := p.shards[groupID]
+	p.mu.Unlock()
+	if sh == nil {
+		return nil, false, fmt.Errorf("unknown shard %q", groupID)
+	}
+	sh.mu.Lock()
+	defer sh.mu.Unlock()
+	doc, ok := sh.docs[simShardDocKey(collection, docID)]
+	if !ok {
+		return nil, false, nil
+	}
+	return bytes.Clone(doc), true, nil
+}
+
+func (p *simMultiShardClusterProvider) PrepareShardTransaction(ctx context.Context, txnID, groupID string, expectedTerm uint64, writes []ClusterTxnWrite) (ShardPrepareReceipt, error) {
+	p.mu.Lock()
+	sh := p.shards[groupID]
+	hook := p.prepareHook
+	p.mu.Unlock()
+	if sh == nil {
+		return ShardPrepareReceipt{}, fmt.Errorf("unknown shard %q", groupID)
+	}
+	if hook != nil {
+		if err := hook(ctx, txnID, groupID, expectedTerm, writes); err != nil {
+			return ShardPrepareReceipt{}, err
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return ShardPrepareReceipt{}, err
+	}
+	sh.mu.Lock()
+	defer sh.mu.Unlock()
+	if expectedTerm != 0 && sh.term != expectedTerm {
+		return ShardPrepareReceipt{}, ErrClusterTxnSteppedDown
+	}
+	// Validate OCC read preconditions against current committed shard state.
+	for _, w := range writes {
+		if !w.HasExpectedPrev {
+			continue
+		}
+		cur, found := sh.docs[simShardDocKey(w.Collection, w.DocumentID)]
+		if found != w.ExpectedPrevFound {
+			return ShardPrepareReceipt{}, collections.ErrTxnConflict
+		}
+		if found && !bytes.Equal(cur, w.ExpectedPrevDocument) {
+			return ShardPrepareReceipt{}, collections.ErrTxnConflict
+		}
+	}
+	sh.lsn++
+	sh.prepared[txnID] = append([]ClusterTxnWrite(nil), writes...)
+	return ShardPrepareReceipt{
+		GroupID:     groupID,
+		Term:        sh.term,
+		PrepareLSN:  sh.lsn,
+		CommitToken: sh.lsn,
+	}, nil
+}
+
+func (p *simMultiShardClusterProvider) RecordCoordinatorDecision(ctx context.Context, txnID string, decision CoordinatorTxnDecision, participants []ShardParticipant) error {
+	p.mu.Lock()
+	hook := p.decisionErr
+	p.mu.Unlock()
+	if hook != nil {
+		if err := hook(ctx, txnID, decision, participants); err != nil {
+			return err
+		}
+	}
+	p.mu.Lock()
+	p.decisions[txnID] = decision
+	p.mu.Unlock()
+	return nil
+}
+
+func (p *simMultiShardClusterProvider) CommitShardTransaction(ctx context.Context, txnID, groupID string, commitToken uint64) error {
+	p.mu.Lock()
+	sh := p.shards[groupID]
+	hook := p.commitHook
+	p.mu.Unlock()
+	if sh == nil {
+		return fmt.Errorf("unknown shard %q", groupID)
+	}
+	if hook != nil {
+		if err := hook(ctx, txnID, groupID, commitToken); err != nil {
+			return err
+		}
+	}
+	sh.mu.Lock()
+	defer sh.mu.Unlock()
+	writes, ok := sh.prepared[txnID]
+	if !ok {
+		return nil // idempotent commit
+	}
+	for _, w := range writes {
+		k := simShardDocKey(w.Collection, w.DocumentID)
+		switch w.Op {
+		case ClusterTxnWriteDelete:
+			delete(sh.docs, k)
+		default:
+			sh.docs[k] = bytes.Clone(w.Document)
+		}
+	}
+	delete(sh.prepared, txnID)
+	sh.commitN[txnID]++
+	return nil
+}
+
+func (p *simMultiShardClusterProvider) AbortShardTransaction(ctx context.Context, txnID, groupID string) error {
+	p.mu.Lock()
+	sh := p.shards[groupID]
+	hook := p.abortHook
+	p.mu.Unlock()
+	if sh == nil {
+		return fmt.Errorf("unknown shard %q", groupID)
+	}
+	if hook != nil {
+		if err := hook(ctx, txnID, groupID); err != nil {
+			return err
+		}
+	}
+	sh.mu.Lock()
+	defer sh.mu.Unlock()
+	delete(sh.prepared, txnID)
+	sh.aborted[txnID]++
+	return nil
+}
+
+func (p *simMultiShardClusterProvider) ListWatchGroups(_ context.Context, _, _ string) ([]string, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return append([]string(nil), p.watchGroups...), nil
+}
+
+func (p *simMultiShardClusterProvider) OpenGroupWatch(_ context.Context, groupID string, opts collections.WatchOptions, resumeAfter []byte) (GroupWatchSource, error) {
+	p.mu.Lock()
+	p.openWatchCount[groupID]++
+	openN := p.openWatchCount[groupID]
+	hook := p.openWatchHook
+	events := append([]collections.ChangeEvent(nil), p.watchEvents[groupID]...)
+	p.mu.Unlock()
+	if hook != nil {
+		return hook(groupID, opts, resumeAfter, openN)
+	}
+	return newSimWatchEventSource(events, resumeAfter), nil
+}
+
+func startMultiShardTestServer(t testing.TB, provider ClusterSubmitter) (*Client, func()) {
+	t.Helper()
+	srv := NewServer(ServerOptions{
+		ClusterSubmitter: provider,
+	})
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("net.Listen: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		done <- srv.Serve(ctx, ln)
+	}()
+
+	conn, err := net.Dial("tcp", ln.Addr().String())
+	if err != nil {
+		cancel()
+		_ = ln.Close()
+		t.Fatalf("net.Dial: %v", err)
+	}
+	cli := NewClient(conn)
+	if err := cli.Hello(ctx); err != nil {
+		_ = cli.Close()
+		cancel()
+		_ = ln.Close()
+		t.Fatalf("Hello: %v", err)
+	}
+	cleanup := func() {
+		_ = cli.Close()
+		cancel()
+		_ = srv.Close()
+		_ = ln.Close()
+		<-done
+	}
+	return cli, cleanup
+}
+
+func TestNativeWireMultiShard2PCAtomicCommitAndRYW(t *testing.T) {
+	provider := newSimMultiShardClusterProvider(
+		map[string]string{
+			"accounts": "group-a",
+			"ledger":   "group-b",
+			"audit":    "group-c",
+		},
+		[]string{"group-a", "group-b", "group-c"},
+	)
+	provider.setDoc("group-a", "accounts", []byte("acct-1"), []byte(`{"balance":100}`))
+
+	cli, cleanup := startMultiShardTestServer(t, provider)
+	defer cleanup()
+
+	ctx := context.Background()
+	txnID, err := cli.BeginTxn(ctx)
+	if err != nil {
+		t.Fatalf("BeginTxn: %v", err)
+	}
+
+	// Initial read on group-a.
+	doc, found, err := cli.TxnGet(ctx, txnID, "accounts", []byte("acct-1"))
+	if err != nil || !found || string(doc) != `{"balance":100}` {
+		t.Fatalf("initial TxnGet = (%q, %v, %v), want balance 100", doc, found, err)
+	}
+
+	// Update group-a, insert on group-b and group-c.
+	found, modified, err := cli.TxnUpdate(ctx, txnID, "accounts", []byte("acct-1"), []byte(`{"balance":80}`))
+	if err != nil || !found || !modified {
+		t.Fatalf("TxnUpdate = (%v, %v, %v), want true, true, nil", found, modified, err)
+	}
+	if err := cli.TxnInsert(ctx, txnID, "ledger", []byte("entry-1"), []byte(`{"delta":-20}`)); err != nil {
+		t.Fatalf("TxnInsert ledger: %v", err)
+	}
+	// Duplicate insert within same txn must fail.
+	if err := cli.TxnInsert(ctx, txnID, "ledger", []byte("entry-1"), []byte(`{"delta":-20}`)); err == nil {
+		t.Fatalf("expected duplicate TxnInsert error")
+	}
+	if err := cli.TxnInsert(ctx, txnID, "audit", []byte("aud-1"), []byte(`{"op":"transfer"}`)); err != nil {
+		t.Fatalf("TxnInsert audit: %v", err)
+	}
+
+	// Verify RYW on all shards before commit.
+	doc, found, err = cli.TxnGet(ctx, txnID, "accounts", []byte("acct-1"))
+	if err != nil || !found || string(doc) != `{"balance":80}` {
+		t.Fatalf("RYW TxnGet accounts = (%q, %v, %v)", doc, found, err)
+	}
+	doc, found, err = cli.TxnGet(ctx, txnID, "ledger", []byte("entry-1"))
+	if err != nil || !found || string(doc) != `{"delta":-20}` {
+		t.Fatalf("RYW TxnGet ledger = (%q, %v, %v)", doc, found, err)
+	}
+
+	// Committed state must still be untouched before CommitTxn.
+	if cur, ok := provider.getDoc("group-a", "accounts", []byte("acct-1")); !ok || string(cur) != `{"balance":100}` {
+		t.Fatalf("pre-commit shard doc mutated: %q (%v)", cur, ok)
+	}
+	if _, ok := provider.getDoc("group-b", "ledger", []byte("entry-1")); ok {
+		t.Fatalf("pre-commit ledger doc should not exist yet")
+	}
+
+	// Commit 2PC across all 3 shards.
+	if err := cli.CommitTxn(ctx, txnID); err != nil {
+		t.Fatalf("CommitTxn: %v", err)
+	}
+
+	// All 3 shards must now reflect the committed state atomically.
+	if cur, ok := provider.getDoc("group-a", "accounts", []byte("acct-1")); !ok || string(cur) != `{"balance":80}` {
+		t.Fatalf("post-commit accounts = (%q, %v)", cur, ok)
+	}
+	if cur, ok := provider.getDoc("group-b", "ledger", []byte("entry-1")); !ok || string(cur) != `{"delta":-20}` {
+		t.Fatalf("post-commit ledger = (%q, %v)", cur, ok)
+	}
+	if cur, ok := provider.getDoc("group-c", "audit", []byte("aud-1")); !ok || string(cur) != `{"op":"transfer"}` {
+		t.Fatalf("post-commit audit = (%q, %v)", cur, ok)
+	}
+
+	// Verify read-only transaction rejects mutations.
+	roTxnID, err := cli.BeginTxn(ctx, collections.TransactionOptions{ReadOnly: true})
+	if err != nil {
+		t.Fatalf("BeginTxn read-only: %v", err)
+	}
+	if err := cli.TxnInsert(ctx, roTxnID, "audit", []byte("aud-2"), []byte(`{}`)); err == nil {
+		t.Fatalf("expected read-only transaction insert to fail")
+	}
+	if err := cli.AbortTxn(ctx, roTxnID); err != nil {
+		t.Fatalf("AbortTxn read-only: %v", err)
+	}
+}
+
+func TestNativeWireMultiShard2PCPhase1FailureAbortsAllAttempted(t *testing.T) {
+	provider := newSimMultiShardClusterProvider(
+		map[string]string{
+			"accounts": "group-a",
+			"ledger":   "group-b",
+		},
+		[]string{"group-a", "group-b"},
+	)
+	provider.prepareHook = func(_ context.Context, _, groupID string, _ uint64, _ []ClusterTxnWrite) error {
+		if groupID == "group-b" {
+			return ErrClusterTxnSteppedDown
+		}
+		return nil
+	}
+
+	cli, cleanup := startMultiShardTestServer(t, provider)
+	defer cleanup()
+
+	ctx := context.Background()
+	txnID, err := cli.BeginTxn(ctx)
+	if err != nil {
+		t.Fatalf("BeginTxn: %v", err)
+	}
+	if err := cli.TxnInsert(ctx, txnID, "accounts", []byte("a1"), []byte(`{"v":1}`)); err != nil {
+		t.Fatalf("TxnInsert accounts: %v", err)
+	}
+	if err := cli.TxnInsert(ctx, txnID, "ledger", []byte("l1"), []byte(`{"v":2}`)); err != nil {
+		t.Fatalf("TxnInsert ledger: %v", err)
+	}
+
+	err = cli.CommitTxn(ctx, txnID)
+	if err == nil {
+		t.Fatalf("expected CommitTxn to fail on Phase-1 prepare failure")
+	}
+	var wireErr *WireError
+	if !errors.As(err, &wireErr) || wireErr.Code != iwire.ErrReadOnly {
+		t.Fatalf("expected ErrReadOnly on stepdown, got %v", err)
+	}
+
+	// Both group-a and group-b must have received AbortShardTransaction.
+	for _, g := range []string{"group-a", "group-b"} {
+		sh := provider.shards[g]
+		sh.mu.Lock()
+		totalAborts := 0
+		for _, n := range sh.aborted {
+			totalAborts += n
+		}
+		preparedLen := len(sh.prepared)
+		docsLen := len(sh.docs)
+		sh.mu.Unlock()
+		if totalAborts == 0 {
+			t.Fatalf("expected AbortShardTransaction on %s", g)
+		}
+		if preparedLen != 0 || docsLen != 0 {
+			t.Fatalf("shard %s left dirty: prepared=%d docs=%d", g, preparedLen, docsLen)
+		}
+	}
+}
+
+func TestNativeWireMultiShard2PCOCCConflict(t *testing.T) {
+	provider := newSimMultiShardClusterProvider(
+		map[string]string{
+			"accounts": "group-a",
+			"ledger":   "group-b",
+		},
+		[]string{"group-a", "group-b"},
+	)
+	provider.setDoc("group-a", "accounts", []byte("acct-1"), []byte(`{"balance":100}`))
+
+	cli, cleanup := startMultiShardTestServer(t, provider)
+	defer cleanup()
+
+	ctx := context.Background()
+	txnID, err := cli.BeginTxn(ctx)
+	if err != nil {
+		t.Fatalf("BeginTxn: %v", err)
+	}
+
+	// First read records OCC baseline {"balance":100}.
+	if _, found, err := cli.TxnGet(ctx, txnID, "accounts", []byte("acct-1")); err != nil || !found {
+		t.Fatalf("TxnGet: found=%v err=%v", found, err)
+	}
+
+	// Concurrent external writer mutates acct-1 before commit!
+	provider.setDoc("group-a", "accounts", []byte("acct-1"), []byte(`{"balance":50}`))
+
+	if _, _, err := cli.TxnUpdate(ctx, txnID, "accounts", []byte("acct-1"), []byte(`{"balance":80}`)); err != nil {
+		t.Fatalf("TxnUpdate: %v", err)
+	}
+	if err := cli.TxnInsert(ctx, txnID, "ledger", []byte("l1"), []byte(`{"delta":-20}`)); err != nil {
+		t.Fatalf("TxnInsert: %v", err)
+	}
+
+	err = cli.CommitTxn(ctx, txnID)
+	if err == nil {
+		t.Fatalf("expected OCC conflict error on CommitTxn")
+	}
+	var wireErr *WireError
+	if !errors.As(err, &wireErr) || wireErr.Code != iwire.ErrCatalogChanged {
+		t.Fatalf("expected ErrCatalogChanged for OCC conflict, got %v", err)
+	}
+
+	// External write must remain intact and ledger must not be committed.
+	if cur, ok := provider.getDoc("group-a", "accounts", []byte("acct-1")); !ok || string(cur) != `{"balance":50}` {
+		t.Fatalf("accounts doc corrupted: %q (%v)", cur, ok)
+	}
+	if _, ok := provider.getDoc("group-b", "ledger", []byte("l1")); ok {
+		t.Fatalf("ledger doc should have been aborted on OCC conflict")
+	}
+}
+
+func TestNativeWireMultiShard2PCAmbiguousPhase2RetryConvergence(t *testing.T) {
+	provider := newSimMultiShardClusterProvider(
+		map[string]string{
+			"accounts": "group-a",
+			"ledger":   "group-b",
+		},
+		[]string{"group-a", "group-b"},
+	)
+
+	var failGroupBCommit atomic.Bool
+	failGroupBCommit.Store(true)
+	provider.commitHook = func(_ context.Context, _, groupID string, _ uint64) error {
+		if groupID == "group-b" && failGroupBCommit.Load() {
+			return raftcluster.ErrCommitAmbiguous
+		}
+		return nil
+	}
+
+	cli, cleanup := startMultiShardTestServer(t, provider)
+	defer cleanup()
+
+	ctx := context.Background()
+	txnID, err := cli.BeginTxn(ctx)
+	if err != nil {
+		t.Fatalf("BeginTxn: %v", err)
+	}
+	if err := cli.TxnInsert(ctx, txnID, "accounts", []byte("a1"), []byte(`{"v":1}`)); err != nil {
+		t.Fatalf("TxnInsert accounts: %v", err)
+	}
+	if err := cli.TxnInsert(ctx, txnID, "ledger", []byte("l1"), []byte(`{"v":2}`)); err != nil {
+		t.Fatalf("TxnInsert ledger: %v", err)
+	}
+
+	// First CommitTxn fails ambiguously in Phase 2 on group-b.
+	err = cli.CommitTxn(ctx, txnID)
+	var wireErr *WireError
+	if !errors.As(err, &wireErr) || wireErr.Code != iwire.ErrCommitAmbiguous {
+		t.Fatalf("expected ErrCommitAmbiguous, got %v", err)
+	}
+
+	// AbortTxn on a commit-decided transaction must fail closed.
+	if abortErr := cli.AbortTxn(ctx, txnID); abortErr == nil {
+		t.Fatalf("expected AbortTxn to fail closed on commit-decided txn")
+	}
+
+	// Heal group-b and retry CommitTxn idempotently.
+	failGroupBCommit.Store(false)
+	if err := cli.CommitTxn(ctx, txnID); err != nil {
+		t.Fatalf("idempotent CommitTxn retry failed: %v", err)
+	}
+
+	if cur, ok := provider.getDoc("group-a", "accounts", []byte("a1")); !ok || string(cur) != `{"v":1}` {
+		t.Fatalf("group-a not converged: %q (%v)", cur, ok)
+	}
+	if cur, ok := provider.getDoc("group-b", "ledger", []byte("l1")); !ok || string(cur) != `{"v":2}` {
+		t.Fatalf("group-b not converged: %q (%v)", cur, ok)
+	}
+}
+
+func TestNativeWireMultiShard2PCAbortCleanupRecoveryConvergence(t *testing.T) {
+	provider := newSimMultiShardClusterProvider(
+		map[string]string{
+			"accounts": "group-a",
+			"ledger":   "group-b",
+		},
+		[]string{"group-a", "group-b"},
+	)
+
+	var failAbort atomic.Bool
+	failAbort.Store(true)
+	provider.prepareHook = func(_ context.Context, _, groupID string, _ uint64, _ []ClusterTxnWrite) error {
+		if groupID == "group-b" {
+			return collections.ErrTxnConflict
+		}
+		return nil
+	}
+	provider.decisionErr = func(_ context.Context, _ string, decision CoordinatorTxnDecision, _ []ShardParticipant) error {
+		if decision == DecisionAbort && failAbort.Load() {
+			return errors.New("coordinator store unavailable")
+		}
+		return nil
+	}
+	provider.abortHook = func(_ context.Context, _, groupID string) error {
+		if groupID == "group-a" && failAbort.Load() {
+			return errors.New("group-a unreachable")
+		}
+		return nil
+	}
+
+	cli, cleanup := startMultiShardTestServer(t, provider)
+	defer cleanup()
+
+	ctx := context.Background()
+	txnID, err := cli.BeginTxn(ctx)
+	if err != nil {
+		t.Fatalf("BeginTxn: %v", err)
+	}
+	if err := cli.TxnInsert(ctx, txnID, "accounts", []byte("a1"), []byte(`{"v":1}`)); err != nil {
+		t.Fatalf("TxnInsert accounts: %v", err)
+	}
+	if err := cli.TxnInsert(ctx, txnID, "ledger", []byte("l1"), []byte(`{"v":2}`)); err != nil {
+		t.Fatalf("TxnInsert ledger: %v", err)
+	}
+
+	// CommitTxn fails in Phase 1, and abort cleanup fails -> retained in recovery map.
+	if err := cli.CommitTxn(ctx, txnID); err == nil {
+		t.Fatalf("expected CommitTxn to fail")
+	}
+
+	// Retrying CommitTxn on an abort-pending txn must fail closed.
+	if err := cli.CommitTxn(ctx, txnID); err == nil {
+		t.Fatalf("expected CommitTxn retry on abort-pending txn to fail")
+	}
+
+	// Heal abort path and re-drive AbortTxn to convergence.
+	failAbort.Store(false)
+	if err := cli.AbortTxn(ctx, txnID); err != nil {
+		t.Fatalf("AbortTxn recovery retry failed: %v", err)
+	}
+
+	// Group-a prepared state must now be cleaned up.
+	shA := provider.shards["group-a"]
+	shA.mu.Lock()
+	prepCount := len(shA.prepared)
+	shA.mu.Unlock()
+	if prepCount != 0 {
+		t.Fatalf("expected group-a prepared entries to be cleaned up, got %d", prepCount)
+	}
+}
+
+func makeTestChangeEvent(lsn uint64, opIdx uint32, col, docID string) collections.ChangeEvent {
+	return collections.ChangeEvent{
+		Token: collections.ChangeResumeToken{
+			LSN:     lsn,
+			OpIndex: opIdx,
+		},
+		OperationType: collections.ChangeOpInsert,
+		Collection:    col,
+		DocumentID:    []byte(docID),
+		FullDocument:  []byte(fmt.Sprintf(`{"id":%q,"lsn":%d}`, docID, lsn)),
+		CommittedLSN:  lsn,
+		ClusterTime:   time.Unix(0, int64(lsn)*1000),
+	}
+}
+
+func TestNativeWireMultiGroupWatchLSNMergeAndV2ResumeToken(t *testing.T) {
+	provider := newSimMultiShardClusterProvider(
+		nil,
+		[]string{"group-c", "group-a", "group-b"}, // intentionally unsorted
+	)
+	provider.watchEvents["group-a"] = []collections.ChangeEvent{
+		makeTestChangeEvent(10, 0, "orders", "a-10"),
+		makeTestChangeEvent(20, 0, "orders", "a-20"),
+	}
+	provider.watchEvents["group-b"] = []collections.ChangeEvent{
+		makeTestChangeEvent(5, 0, "users", "b-5"),
+		makeTestChangeEvent(10, 0, "users", "b-10"), // tie on LSN 10 -> group-a < group-b
+		makeTestChangeEvent(15, 0, "users", "b-15"),
+	}
+	// group-c intentionally empty to verify explicit 13-byte zero token encoding.
+
+	cli, cleanup := startMultiShardTestServer(t, provider)
+	defer cleanup()
+
+	ctx := context.Background()
+	openRes, err := cli.WatchOpen(ctx, WatchOpenOptions{CollectionPrefix: ""})
+	if err != nil {
+		t.Fatalf("WatchOpen: %v", err)
+	}
+
+	// Verify v2 composite resume token header, sorted groups, and explicit zero token for group-c.
+	if len(openRes.ResumeToken) < 3 || openRes.ResumeToken[0] != compositeResumeTokenVersion {
+		t.Fatalf("expected v2 composite resume token header 0x02, got %x", openRes.ResumeToken)
+	}
+	if count := binary.BigEndian.Uint16(openRes.ResumeToken[1:3]); count != 3 {
+		t.Fatalf("expected 3 groups in v2 token, got %d", count)
+	}
+	parsedOpen, err := ParseCompositeResumeTokenBytes(openRes.ResumeToken)
+	if err != nil {
+		t.Fatalf("ParseCompositeResumeTokenBytes: %v", err)
+	}
+	if _, ok := parsedOpen.Groups["group-c"]; !ok {
+		t.Fatalf("expected explicit zero entry for empty group-c in v2 token")
+	}
+
+	// Read first 3 events in canonical (LSN, groupID) order: b-5, a-10, b-10.
+	batch1, err := cli.WatchNext(ctx, openRes.WatchID, 3, 100)
+	if err != nil {
+		t.Fatalf("WatchNext batch1: %v", err)
+	}
+	want1 := []string{"b-5", "a-10", "b-10"}
+	if len(batch1.Events) != len(want1) {
+		t.Fatalf("batch1 got %d events, want %d", len(batch1.Events), len(want1))
+	}
+	for i, wantID := range want1 {
+		if string(batch1.Events[i].DocumentID) != wantID {
+			t.Fatalf("batch1[%d] = %q, want %q", i, batch1.Events[i].DocumentID, wantID)
+		}
+		if _, err := ParseCompositeResumeTokenBytes(batch1.Events[i].Token); err != nil {
+			t.Fatalf("batch1[%d] invalid v2 token: %v", i, err)
+		}
+	}
+
+	resumeTok := batch1.PostBatchResumeToken
+	if closed, err := cli.WatchClose(ctx, openRes.WatchID); err != nil || !closed {
+		t.Fatalf("WatchClose = (%v, %v)", closed, err)
+	}
+
+	// Re-open with ResumeAfter set to batch1's composite token; must receive remaining b-15, a-20.
+	resumed, err := cli.WatchOpen(ctx, WatchOpenOptions{ResumeAfter: resumeTok})
+	if err != nil {
+		t.Fatalf("WatchOpen resume: %v", err)
+	}
+	batch2, err := cli.WatchNext(ctx, resumed.WatchID, 10, 100)
+	if err != nil {
+		t.Fatalf("WatchNext batch2: %v", err)
+	}
+	want2 := []string{"b-15", "a-20"}
+	if len(batch2.Events) != len(want2) {
+		t.Fatalf("batch2 got %d events, want %d", len(batch2.Events), len(want2))
+	}
+	for i, wantID := range want2 {
+		if string(batch2.Events[i].DocumentID) != wantID {
+			t.Fatalf("batch2[%d] = %q, want %q", i, batch2.Events[i].DocumentID, wantID)
+		}
+	}
+	if _, err := cli.WatchClose(ctx, resumed.WatchID); err != nil {
+		t.Fatalf("WatchClose resumed: %v", err)
+	}
+}
+
+func TestNativeWireMultiGroupWatchFailoverReconnectAndTryNextPreservation(t *testing.T) {
+	provider := newSimMultiShardClusterProvider(nil, []string{"group-a", "group-b"})
+	eventsA := []collections.ChangeEvent{
+		makeTestChangeEvent(10, 0, "orders", "a-10"),
+		makeTestChangeEvent(30, 0, "orders", "a-30"),
+	}
+	eventsB := []collections.ChangeEvent{
+		makeTestChangeEvent(20, 0, "users", "b-20"),
+	}
+
+	var hardErrInjected atomic.Bool
+	provider.openWatchHook = func(groupID string, _ collections.WatchOptions, resumeAfter []byte, openCount int) (GroupWatchSource, error) {
+		if groupID == "group-a" {
+			src := newSimWatchEventSource(eventsA, resumeAfter)
+			if openCount == 1 {
+				// Fail over after delivering a-10 (at index 1).
+				src.failOnIndex = 1
+				src.failWithErr = ErrClusterTxnSteppedDown
+				src.failRemaining = 1
+			}
+			return src, nil
+		}
+		src := newSimWatchEventSource(eventsB, resumeAfter)
+		if openCount == 1 {
+			// After b-20 is consumed (index 1), return a non-failover error twice:
+			// first during batch1 (where a-10 & b-20 must be preserved), then on
+			// the subsequent WatchNext call so the caller observes ErrCatalogChanged.
+			src.failOnIndex = 1
+			src.failWithErr = collections.ErrChangeStreamHistoryLost
+			src.failRemaining = 2
+			hardErrInjected.Store(true)
+		}
+		return src, nil
+	}
+
+	cli, cleanup := startMultiShardTestServer(t, provider)
+	defer cleanup()
+
+	ctx := context.Background()
+	openRes, err := cli.WatchOpen(ctx, WatchOpenOptions{})
+	if err != nil {
+		t.Fatalf("WatchOpen: %v", err)
+	}
+
+	// Batch should deliver a-10 and b-20, then hit group-b's non-failover error on the
+	// third TryNext and PRESERVE the 2 accumulated events instead of discarding them!
+	batch, err := cli.WatchNext(ctx, openRes.WatchID, 10, 100)
+	if err != nil {
+		t.Fatalf("WatchNext expected preserved batch, got err: %v", err)
+	}
+	if len(batch.Events) != 2 || string(batch.Events[0].DocumentID) != "a-10" || string(batch.Events[1].DocumentID) != "b-20" {
+		t.Fatalf("unexpected preserved events: %+v", batch.Events)
+	}
+
+	// Next WatchNext surfaces the deferred non-failover error from group-b.
+	_, err = cli.WatchNext(ctx, openRes.WatchID, 10, 50)
+	var wireErr *WireError
+	if !errors.As(err, &wireErr) || wireErr.Code != iwire.ErrCatalogChanged {
+		t.Fatalf("expected ErrCatalogChanged on subsequent WatchNext, got %v", err)
+	}
+
+	// Following WatchNext succeeds, reconnects group-a transparently on stepdown, and yields a-30!
+	batch2, err := cli.WatchNext(ctx, openRes.WatchID, 10, 100)
+	if err != nil {
+		t.Fatalf("WatchNext after failover reconnect: %v", err)
+	}
+	if len(batch2.Events) != 1 || string(batch2.Events[0].DocumentID) != "a-30" {
+		t.Fatalf("expected [a-30] after failover reconnect, got %+v", batch2.Events)
+	}
+	provider.mu.Lock()
+	reopensA := provider.openWatchCount["group-a"]
+	provider.mu.Unlock()
+	if reopensA < 2 {
+		t.Fatalf("expected group-a to reconnect on failover, openCount=%d", reopensA)
+	}
+}
+
+func TestNativeWireMultiGroupWatchConcurrentNextAndCloseRace(t *testing.T) {
+	provider := newSimMultiShardClusterProvider(nil, []string{"group-a", "group-b"})
+	srcA := newSimWatchEventSource(nil, nil)
+	srcB := newSimWatchEventSource(nil, nil)
+	provider.openWatchHook = func(groupID string, _ collections.WatchOptions, _ []byte, _ int) (GroupWatchSource, error) {
+		if groupID == "group-a" {
+			return srcA, nil
+		}
+		return srcB, nil
+	}
+
+	mg, err := openMultiGroupWatchStream(context.Background(), provider, collections.WatchOptions{}, nil)
+	if err != nil {
+		t.Fatalf("openMultiGroupWatchStream: %v", err)
+	}
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_, _, _ = mg.Next(ctx)
+	}()
+	go func() {
+		defer wg.Done()
+		time.Sleep(15 * time.Millisecond)
+		_ = mg.Close()
+	}()
+	wg.Wait()
+
+	// Closing again must be idempotent and subsequent TryNext must return ErrChangeStreamClosed.
+	if err := mg.Close(); err != nil {
+		t.Fatalf("second Close: %v", err)
+	}
+	if _, _, _, err := mg.TryNext(context.Background()); !errors.Is(err, collections.ErrChangeStreamClosed) {
+		t.Fatalf("expected ErrChangeStreamClosed after Close, got %v", err)
+	}
+}
+
+func BenchmarkNativeWireMultiShard2PCCommit(b *testing.B) {
+	provider := newSimMultiShardClusterProvider(
+		map[string]string{
+			"col_a": "group-a",
+			"col_b": "group-b",
+			"col_c": "group-c",
+		},
+		[]string{"group-a", "group-b", "group-c"},
+	)
+	ctx := context.Background()
+	docPayload := []byte(`{"balance":100,"status":"active"}`)
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		id := []byte(fmt.Sprintf("doc-%d", i))
+		staged := []stagedMultiShardWrite{
+			{
+				groupID: "group-a",
+				term:    1,
+				write: ClusterTxnWrite{
+					Collection: "col_a",
+					DocumentID: id,
+					Document:   docPayload,
+					Op:         ClusterTxnWriteInsert,
+				},
+			},
+			{
+				groupID: "group-b",
+				term:    1,
+				write: ClusterTxnWrite{
+					Collection: "col_b",
+					DocumentID: id,
+					Document:   docPayload,
+					Op:         ClusterTxnWriteInsert,
+				},
+			},
+			{
+				groupID: "group-c",
+				term:    1,
+				write: ClusterTxnWrite{
+					Collection: "col_c",
+					DocumentID: id,
+					Document:   docPayload,
+					Op:         ClusterTxnWriteInsert,
+				},
+			},
+		}
+		res := executeMultiShard2PC(ctx, provider, fmt.Sprintf("bench-txn-%d", i), staged)
+		if res.err != nil {
+			b.Fatalf("executeMultiShard2PC: %v", res.err)
+		}
+	}
+}
+
+func BenchmarkNativeWireMultiGroupWatchMerge(b *testing.B) {
+	const numGroups = 4
+	const eventsPerGroup = 256
+	groups := make([]string, numGroups)
+	eventsByGroup := make(map[string][]collections.ChangeEvent, numGroups)
+	for g := 0; g < numGroups; g++ {
+		gid := fmt.Sprintf("group-%02d", g)
+		groups[g] = gid
+		evs := make([]collections.ChangeEvent, eventsPerGroup)
+		for j := 0; j < eventsPerGroup; j++ {
+			lsn := uint64(j*numGroups + g + 1)
+			evs[j] = makeTestChangeEvent(lsn, 0, "orders", fmt.Sprintf("d-%d-%d", g, j))
+		}
+		eventsByGroup[gid] = evs
+	}
+	sort.Strings(groups)
+
+	provider := newSimMultiShardClusterProvider(nil, groups)
+	provider.watchEvents = eventsByGroup
+	ctx := context.Background()
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		mg, err := openMultiGroupWatchStream(ctx, provider, collections.WatchOptions{}, nil)
+		if err != nil {
+			b.Fatalf("openMultiGroupWatchStream: %v", err)
+		}
+		count := 0
+		for {
+			_, tok, ok, err := mg.TryNext(ctx)
+			if err != nil {
+				b.Fatalf("TryNext: %v", err)
+			}
+			if !ok {
+				break
+			}
+			_ = tok.EncodeBytes()
+			count++
+		}
+		if count != numGroups*eventsPerGroup {
+			b.Fatalf("merged %d events, want %d", count, numGroups*eventsPerGroup)
+		}
+		_ = mg.Close()
+	}
+}
