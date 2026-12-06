@@ -543,6 +543,7 @@ type Collection struct {
 	typedColumnOneShotClock         uint64
 	typedColumnOneShotHits          uint64
 	typedColumnOneShotMisses        uint64
+	typedColumnPointDicts           *typedColumnPointDictCache
 	typedColumnOneShotBuilds        uint64
 	typedColumnOneShotInvalidations uint64
 
@@ -26375,6 +26376,7 @@ func (c *Collection) getIntoUnchecked(documentID []byte, dst []byte) ([]byte, bo
 	if catalog.rootID(collectionColumnRowLocatorRootName(catalog.meta.Name)) != 0 && catalog.meta.Options.ColumnStore.ActiveManifest.Format != columnSourceDirectoryFormatV2 {
 		view := newCollectionReadViewAtSnapshot(c, snap, catalog, false, "")
 		view.orderedPointRowRefs = true
+		view.singleRowPointRead = true
 		reconstructed, err = view.materializeRetainedTypedDocument(documentID, value)
 		err = errors.Join(err, view.Close())
 	} else {

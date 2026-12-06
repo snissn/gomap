@@ -2928,73 +2928,95 @@ func columnRetainedSemanticStreamV1CompressedBlockMagic(block []byte) ([]byte, b
 }
 
 func decodeColumnRetainedSemanticStreamV1StoredBlock(block []byte) ([]byte, error) {
+	raw, _, err := decodeColumnRetainedSemanticStreamV1StoredBlockInto(block, nil)
+	return raw, err
+}
+
+func decodeColumnRetainedSemanticStreamV1StoredBlockInto(block []byte, scratch []byte) ([]byte, bool, error) {
 	if bytes.HasPrefix(block, columnRetainedSemanticStreamV1BlockMagic) {
-		return block, nil
+		return block, false, nil
 	}
 	magic, ok := columnRetainedSemanticStreamV1CompressedBlockMagic(block)
 	if !ok {
-		return nil, errors.New("collections: retained block is not semantic-stream-v1 encoded")
+		return nil, false, errors.New("collections: retained block is not semantic-stream-v1 encoded")
 	}
 	off := len(magic)
 	rawBytes, n, err := readColumnRetainedSemanticStreamV1Uvarint(block, off, "zstd raw block length")
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	off += n
 	if rawBytes == 0 {
-		return nil, errors.New("collections: malformed semantic-stream-v1 retained block zero zstd raw length")
+		return nil, false, errors.New("collections: malformed semantic-stream-v1 retained block zero zstd raw length")
 	}
 	if rawBytes > maxColumnRetainedSemanticStreamV1CompressedRawBlockBytes {
-		return nil, fmt.Errorf("collections: semantic-stream-v1 retained block zstd raw length %d exceeds max %d", rawBytes, maxColumnRetainedSemanticStreamV1CompressedRawBlockBytes)
+		return nil, false, fmt.Errorf("collections: semantic-stream-v1 retained block zstd raw length %d exceeds max %d", rawBytes, maxColumnRetainedSemanticStreamV1CompressedRawBlockBytes)
 	}
 	if off >= len(block) {
-		return nil, errors.New("collections: truncated semantic-stream-v1 retained block zstd payload")
+		return nil, false, errors.New("collections: truncated semantic-stream-v1 retained block zstd payload")
 	}
 	var raw []byte
 	switch {
 	case bytes.Equal(magic, columnRetainedSemanticStreamV1BlockLZ4Magic):
-		dst := make([]byte, int(rawBytes))
+		var dst []byte
+		if cap(scratch) >= int(rawBytes) {
+			dst = scratch[:int(rawBytes)]
+		} else {
+			dst = make([]byte, int(rawBytes))
+		}
 		decodedLen, err := lz4.UncompressBlock(block[off:], dst)
 		if err != nil {
-			return nil, fmt.Errorf("collections: decode semantic-stream-v1 retained block lz4 payload: %w", err)
+			return nil, false, fmt.Errorf("collections: decode semantic-stream-v1 retained block lz4 payload: %w", err)
 		}
 		if decodedLen != int(rawBytes) {
-			return nil, fmt.Errorf("collections: semantic-stream-v1 retained block lz4 decoded length=%d want=%d", decodedLen, rawBytes)
+			return nil, false, fmt.Errorf("collections: semantic-stream-v1 retained block lz4 decoded length=%d want=%d", decodedLen, rawBytes)
 		}
 		raw = dst
 	case bytes.Equal(magic, columnRetainedSemanticStreamV1BlockSnappyMagic):
 		decodedLen, err := s2.DecodedLen(block[off:])
 		if err != nil {
-			return nil, fmt.Errorf("collections: decode semantic-stream-v1 retained block snappy length: %w", err)
+			return nil, false, fmt.Errorf("collections: decode semantic-stream-v1 retained block snappy length: %w", err)
 		}
 		if decodedLen != int(rawBytes) {
-			return nil, fmt.Errorf("collections: semantic-stream-v1 retained block snappy decoded length=%d want=%d", decodedLen, rawBytes)
+			return nil, false, fmt.Errorf("collections: semantic-stream-v1 retained block snappy decoded length=%d want=%d", decodedLen, rawBytes)
 		}
-		dst := make([]byte, int(rawBytes))
+		var dst []byte
+		if cap(scratch) >= int(rawBytes) {
+			dst = scratch[:int(rawBytes)]
+		} else {
+			dst = make([]byte, int(rawBytes))
+		}
 		raw, err = s2.Decode(dst, block[off:])
 		if err != nil {
-			return nil, fmt.Errorf("collections: decode semantic-stream-v1 retained block snappy payload: %w", err)
+			return nil, false, fmt.Errorf("collections: decode semantic-stream-v1 retained block snappy payload: %w", err)
 		}
 	default:
 		dec, err := getColumnRetainedSemanticStreamV1ZSTDDecoder()
 		if err != nil {
-			return nil, fmt.Errorf("collections: create semantic-stream-v1 retained block zstd decoder: %w", err)
+			return nil, false, fmt.Errorf("collections: create semantic-stream-v1 retained block zstd decoder: %w", err)
 		}
 		// +zstdDecodeFastSlack (+32 B) exits zstd's bounds-exact _safe_ asm fallback.
-		raw, err = dec.DecodeAll(block[off:], make([]byte, 0, int(rawBytes)+zstdDecodeFastSlack))
+		needCap := int(rawBytes) + zstdDecodeFastSlack
+		var dst []byte
+		if cap(scratch) >= needCap {
+			dst = scratch[:0]
+		} else {
+			dst = make([]byte, 0, needCap)
+		}
+		raw, err = dec.DecodeAll(block[off:], dst)
 		if err != nil {
 			dec.Close()
-			return nil, fmt.Errorf("collections: decode semantic-stream-v1 retained block zstd payload: %w", err)
+			return nil, false, fmt.Errorf("collections: decode semantic-stream-v1 retained block zstd payload: %w", err)
 		}
 		putColumnRetainedSemanticStreamV1ZSTDDecoder(dec)
 		if len(raw) != int(rawBytes) {
-			return nil, fmt.Errorf("collections: semantic-stream-v1 retained block zstd decoded length=%d want=%d", len(raw), rawBytes)
+			return nil, false, fmt.Errorf("collections: semantic-stream-v1 retained block zstd decoded length=%d want=%d", len(raw), rawBytes)
 		}
 	}
 	if !bytes.HasPrefix(raw, columnRetainedSemanticStreamV1BlockMagic) {
-		return nil, errors.New("collections: semantic-stream-v1 retained block zstd payload decoded to invalid block")
+		return nil, false, errors.New("collections: semantic-stream-v1 retained block zstd payload decoded to invalid block")
 	}
-	return raw, nil
+	return raw, true, nil
 }
 
 func getColumnRetainedSemanticStreamV1ZSTDDecoder() (*zstd.Decoder, error) {
@@ -3531,73 +3553,164 @@ func decodeColumnRetainedSemanticStreamV1BlockRowsJSON(block []byte) ([][]byte, 
 }
 
 func decodeColumnRetainedSemanticStreamV1BlockRowObject(block []byte, row uint64) (map[string]any, error) {
-	raw, err := decodeColumnRetainedSemanticStreamV1StoredBlock(block)
+	scratch := getColumnRetainedSemanticStreamV1RawBlockScratch()
+	raw, ownsRaw, err := decodeColumnRetainedSemanticStreamV1StoredBlockInto(block, scratch)
 	if err != nil {
+		putColumnRetainedSemanticStreamV1RawBlockScratch(scratch)
 		return nil, err
 	}
-	reader := bytes.NewReader(raw[len(columnRetainedSemanticStreamV1BlockMagic):])
-	rows, err := binary.ReadUvarint(reader)
-	if err != nil {
+	if ownsRaw {
+		defer putColumnRetainedSemanticStreamV1RawBlockScratch(raw)
+	} else {
+		putColumnRetainedSemanticStreamV1RawBlockScratch(scratch)
+	}
+	data := raw[len(columnRetainedSemanticStreamV1BlockMagic):]
+	off := 0
+	rows, n := binary.Uvarint(data[off:])
+	if n <= 0 {
 		return nil, errors.New("collections: malformed semantic-stream-v1 retained block row count")
 	}
+	off += n
 	if err := validateColumnRetainedSemanticStreamV1BlockRows(rows); err != nil {
 		return nil, err
 	}
 	if row >= rows {
 		return nil, fmt.Errorf("collections: semantic-stream-v1 row %d outside block rows %d", row, rows)
 	}
-	pathCount, err := binary.ReadUvarint(reader)
-	if err != nil {
+	pathCount, n := binary.Uvarint(data[off:])
+	if n <= 0 {
 		return nil, errors.New("collections: malformed semantic-stream-v1 retained block path count")
 	}
+	off += n
 	obj := make(map[string]any)
 	for pathOrdinal := uint64(0); pathOrdinal < pathCount; pathOrdinal++ {
-		path, err := readColumnRetainedSemanticStreamV1Path(reader)
+		pathStart := off
+		nextOff, err := skipColumnRetainedSemanticStreamV1PathSlice(data, off)
 		if err != nil {
 			return nil, err
 		}
-		entryCount, err := binary.ReadUvarint(reader)
-		if err != nil {
+		off = nextOff
+		entryCount, n := binary.Uvarint(data[off:])
+		if n <= 0 {
 			return nil, errors.New("collections: malformed semantic-stream-v1 retained block entry count")
 		}
+		off += n
 		var last uint64
+		var decodedPath []string
 		for entryOrdinal := uint64(0); entryOrdinal < entryCount; entryOrdinal++ {
-			delta, err := binary.ReadUvarint(reader)
-			if err != nil {
-				return nil, errors.New("collections: malformed semantic-stream-v1 retained block row delta")
+			var delta uint64
+			if off < len(data) && data[off] < 0x80 {
+				delta = uint64(data[off])
+				off++
+			} else {
+				var n int
+				delta, n = binary.Uvarint(data[off:])
+				if n <= 0 {
+					return nil, errors.New("collections: malformed semantic-stream-v1 retained block row delta")
+				}
+				off += n
 			}
-			entryRow, err := columnRetainedSemanticStreamV1EntryRow(last, delta, entryOrdinal, rows)
-			if err != nil {
-				return nil, err
+			var entryRow uint64
+			if entryOrdinal == 0 {
+				entryRow = delta
+			} else {
+				if delta > ^uint64(0)-last {
+					return nil, errors.New("collections: malformed semantic-stream-v1 retained block row delta overflow")
+				}
+				entryRow = last + delta
+			}
+			if entryRow >= rows {
+				return nil, fmt.Errorf("collections: semantic-stream-v1 entry row %d outside block rows %d", entryRow, rows)
 			}
 			last = entryRow
-			valueLen, err := binary.ReadUvarint(reader)
-			if err != nil {
-				return nil, errors.New("collections: malformed semantic-stream-v1 retained block value length")
+			var valueLen uint64
+			if off < len(data) && data[off] < 0x80 {
+				valueLen = uint64(data[off])
+				off++
+			} else {
+				var n int
+				valueLen, n = binary.Uvarint(data[off:])
+				if n <= 0 {
+					return nil, errors.New("collections: malformed semantic-stream-v1 retained block value length")
+				}
+				off += n
 			}
-			if valueLen > uint64(reader.Len()) {
+			if valueLen > uint64(len(data)-off) {
 				return nil, errors.New("collections: truncated semantic-stream-v1 retained block value")
 			}
-			value := make([]byte, int(valueLen))
-			if _, err := reader.Read(value); err != nil {
-				return nil, err
-			}
+			valStart := off
+			off += int(valueLen)
 			if entryRow != row {
 				continue
 			}
-			decoded := json.RawMessage(append([]byte(nil), value...))
-			if !json.Valid(decoded) {
+			value := data[valStart:off]
+			if !json.Valid(value) {
 				return nil, errors.New("collections: decode semantic-stream-v1 retained value: invalid JSON")
 			}
-			if err := setColumnRetainedSemanticStreamPathValue(obj, path, decoded); err != nil {
+			if decodedPath == nil {
+				decodedPath, err = readColumnRetainedSemanticStreamV1PathSlice(data, pathStart)
+				if err != nil {
+					return nil, err
+				}
+			}
+			decoded := json.RawMessage(append([]byte(nil), value...))
+			if err := setColumnRetainedSemanticStreamPathValue(obj, decodedPath, decoded); err != nil {
 				return nil, err
 			}
 		}
 	}
-	if reader.Len() != 0 {
+	if off != len(data) {
 		return nil, errors.New("collections: trailing semantic-stream-v1 retained block bytes")
 	}
 	return obj, nil
+}
+
+func skipColumnRetainedSemanticStreamV1PathSlice(data []byte, off int) (int, error) {
+	segmentCount, n := binary.Uvarint(data[off:])
+	if n <= 0 {
+		return 0, errors.New("collections: malformed semantic-stream-v1 retained block path segment count")
+	}
+	off += n
+	if segmentCount > uint64(int(^uint(0)>>1)) {
+		return 0, errors.New("collections: semantic-stream-v1 retained block path too large")
+	}
+	for i := uint64(0); i < segmentCount; i++ {
+		segmentLen, n := binary.Uvarint(data[off:])
+		if n <= 0 {
+			return 0, errors.New("collections: malformed semantic-stream-v1 retained block path segment length")
+		}
+		off += n
+		if segmentLen > uint64(len(data)-off) {
+			return 0, errors.New("collections: truncated semantic-stream-v1 retained block path segment")
+		}
+		off += int(segmentLen)
+	}
+	return off, nil
+}
+
+func readColumnRetainedSemanticStreamV1PathSlice(data []byte, off int) ([]string, error) {
+	segmentCount, n := binary.Uvarint(data[off:])
+	if n <= 0 {
+		return nil, errors.New("collections: malformed semantic-stream-v1 retained block path segment count")
+	}
+	off += n
+	if segmentCount > uint64(int(^uint(0)>>1)) {
+		return nil, errors.New("collections: semantic-stream-v1 retained block path too large")
+	}
+	path := make([]string, int(segmentCount))
+	for i := range path {
+		segmentLen, n := binary.Uvarint(data[off:])
+		if n <= 0 {
+			return nil, errors.New("collections: malformed semantic-stream-v1 retained block path segment length")
+		}
+		off += n
+		if segmentLen > uint64(len(data)-off) {
+			return nil, errors.New("collections: truncated semantic-stream-v1 retained block path segment")
+		}
+		path[i] = string(data[off : off+int(segmentLen)])
+		off += int(segmentLen)
+	}
+	return path, nil
 }
 
 func readColumnRetainedSemanticStreamV1Path(reader *bytes.Reader) ([]string, error) {

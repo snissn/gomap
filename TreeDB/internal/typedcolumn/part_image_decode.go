@@ -2284,6 +2284,203 @@ func (i ColumnPartImage) DictionariesForModes(modes map[string]DictionaryDecodeM
 	}
 }
 
+// DictionaryValuesAtCodes resolves one dictionary code per requested column
+// without materializing full dictionary slices or string arenas.
+func (i ColumnPartImage) DictionaryValuesAtCodes(codes map[string]int64) (map[string]string, error) {
+	if len(codes) == 0 {
+		return nil, nil
+	}
+	if err := i.validateForRead(); err != nil {
+		return nil, err
+	}
+	sections := i.sectionsByKind(ColumnPartImageSectionDictionaries)
+	if len(sections) == 0 {
+		return nil, fmt.Errorf("typedcolumn: missing dictionary section")
+	}
+	if len(sections) != 1 {
+		return nil, fmt.Errorf("typedcolumn: image has %d dictionary sections, want 1", len(sections))
+	}
+	dictionaryBytes, err := i.dictionarySectionBytes(sections[0])
+	if err != nil {
+		return nil, err
+	}
+	switch sections[0].Encoding {
+	case 0:
+		return lookupRawDictionarySectionValuesAtCodes(dictionaryBytes, codes)
+	case EncodingDictionaryDense:
+		return lookupDenseDictionarySectionValuesAtCodes(dictionaryBytes, codes)
+	default:
+		return nil, fmt.Errorf("typedcolumn: dictionaries encoding=%s is unsupported", sections[0].Encoding)
+	}
+}
+
+func lookupRawDictionarySectionValuesAtCodes(dictionaryBytes []byte, codes map[string]int64) (map[string]string, error) {
+	dec := columnPartImageDecoder{data: dictionaryBytes}
+	count, err := dec.u32()
+	if err != nil {
+		return nil, err
+	}
+	total, err := dec.boundedCount(count, 8, "dictionaries")
+	if err != nil {
+		return nil, err
+	}
+	data := dictionaryBytes
+	off := dec.offset
+	out := make(map[string]string, len(codes))
+	for idx := 0; idx < total && len(out) < len(codes); idx++ {
+		if len(data)-off < 4 {
+			return nil, fmt.Errorf("typedcolumn: truncated dictionary name length")
+		}
+		nameLen := int(binary.LittleEndian.Uint32(data[off:]))
+		off += 4
+		if nameLen < 0 || nameLen > len(data)-off {
+			return nil, fmt.Errorf("typedcolumn: truncated dictionary name")
+		}
+		name := string(data[off : off+nameLen])
+		off += nameLen
+		if len(data)-off < 4 {
+			return nil, fmt.Errorf("typedcolumn: truncated dictionary entry count")
+		}
+		entryCount := binary.LittleEndian.Uint32(data[off:])
+		off += 4
+		entries := int(entryCount)
+		if uint64(entryCount) > uint64(len(data)-off)/12 {
+			return nil, fmt.Errorf("typedcolumn: dictionary entries count=%d exceeds remaining bytes=%d", entryCount, len(data)-off)
+		}
+		targetCode, needed := codes[name]
+		if !needed {
+			for j := 0; j < entries; j++ {
+				if len(data)-off < 12 {
+					return nil, fmt.Errorf("typedcolumn: truncated dictionary entry")
+				}
+				strLen := int(binary.LittleEndian.Uint32(data[off+8:]))
+				off += 12
+				if strLen < 0 || strLen > len(data)-off {
+					return nil, fmt.Errorf("typedcolumn: truncated dictionary value")
+				}
+				off += strLen
+			}
+			continue
+		}
+		found := false
+		for j := 0; j < entries; j++ {
+			if len(data)-off < 12 {
+				return nil, fmt.Errorf("typedcolumn: truncated dictionary entry")
+			}
+			code := int64(binary.LittleEndian.Uint64(data[off:]))
+			strLen := int(binary.LittleEndian.Uint32(data[off+8:]))
+			off += 12
+			if strLen < 0 || strLen > len(data)-off {
+				return nil, fmt.Errorf("typedcolumn: truncated dictionary value")
+			}
+			if !found && code == targetCode {
+				out[name] = string(data[off : off+strLen])
+				found = true
+				if len(out) == len(codes) {
+					return out, nil
+				}
+			}
+			off += strLen
+		}
+		if !found {
+			return nil, fmt.Errorf("typedcolumn: missing dictionary value for column %s code %d", name, targetCode)
+		}
+	}
+	if len(out) != len(codes) {
+		for name := range codes {
+			if _, ok := out[name]; !ok {
+				return nil, fmt.Errorf("typedcolumn: missing dictionary for column %s", name)
+			}
+		}
+	}
+	return out, nil
+}
+
+func lookupDenseDictionarySectionValuesAtCodes(dictionaryBytes []byte, codes map[string]int64) (map[string]string, error) {
+	dec := columnPartImageDecoder{data: dictionaryBytes}
+	magic, err := dec.u32()
+	if err != nil {
+		return nil, err
+	}
+	if magic != dictionaryDenseMagic {
+		return nil, fmt.Errorf("typedcolumn: invalid dense dictionary magic 0x%x", magic)
+	}
+	version, err := dec.u16()
+	if err != nil {
+		return nil, err
+	}
+	if version != dictionaryDenseVersion {
+		return nil, fmt.Errorf("typedcolumn: unsupported dense dictionary version %d", version)
+	}
+	if reserved, err := dec.u16(); err != nil {
+		return nil, err
+	} else if reserved != 0 {
+		return nil, fmt.Errorf("typedcolumn: dense dictionary reserved=%d want 0", reserved)
+	}
+	count, err := dec.u32()
+	if err != nil {
+		return nil, err
+	}
+	total, err := dec.boundedCount(count, 8, "dictionaries")
+	if err != nil {
+		return nil, err
+	}
+	out := make(map[string]string, len(codes))
+	for idx := 0; idx < total && len(out) < len(codes); idx++ {
+		name, err := dec.str()
+		if err != nil {
+			return nil, err
+		}
+		entryCount, err := dec.u32()
+		if err != nil {
+			return nil, err
+		}
+		entries, err := dec.boundedCount(entryCount, 4, "dictionary entries")
+		if err != nil {
+			return nil, err
+		}
+		targetCode, needed := codes[name]
+		if !needed {
+			for j := 0; j < entries; j++ {
+				if _, err := dec.strBytes(); err != nil {
+					return nil, err
+				}
+			}
+			continue
+		}
+		if targetCode < 0 || uint64(targetCode) >= uint64(entries) {
+			return nil, fmt.Errorf("typedcolumn: dictionary %s code %d outside cardinality %d", name, targetCode, entries)
+		}
+		targetIdx := int(targetCode)
+		for j := 0; j < targetIdx; j++ {
+			if _, err := dec.strBytes(); err != nil {
+				return nil, err
+			}
+		}
+		rawStr, err := dec.strBytes()
+		if err != nil {
+			return nil, err
+		}
+		out[name] = string(rawStr)
+		if len(out) == len(codes) {
+			return out, nil
+		}
+		for j := targetIdx + 1; j < entries; j++ {
+			if _, err := dec.strBytes(); err != nil {
+				return nil, err
+			}
+		}
+	}
+	if len(out) != len(codes) {
+		for name := range codes {
+			if _, ok := out[name]; !ok {
+				return nil, fmt.Errorf("typedcolumn: missing dictionary for column %s", name)
+			}
+		}
+	}
+	return out, nil
+}
+
 func dictionaryDecodeModeFor(modes map[string]DictionaryDecodeMode, name string) DictionaryDecodeMode {
 	if modes == nil {
 		return DictionaryDecodeMode{Forward: true}
