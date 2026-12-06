@@ -43,7 +43,7 @@ func TestDocs_QuantizedVectorIndex1926Closeout(t *testing.T) {
 		"quantized_asset_B/vector",
 		"quantized_score_codec_scalar_u8_alpha/search",
 		"scalar-u8-alpha-default-gate-2845.md",
-		"per-granule-alpha remains explicit opt-in",
+		"defaults to `per_granule_alpha` (`max_abs`)",
 		"rabitq-closeout-2454.md",
 		"vector-search-closeout-2483.md",
 		"RaBitQ go-highway acceleration did not land",

@@ -485,8 +485,12 @@ The #2845 per-granule-alpha scalar_u8 gate recorded a latest-main count=10 10k x
 matrix in `scalar-u8-alpha-default-gate-2845.md`. Alpha improved the production
 gate collection recall from 81.25% to 100% on that fixture and kept hot rows at
 `0 B/op`, `0 allocs/op`, but collection buffered runtime regressed on several
-rows. Therefore omitted `scalar_u8_calibration` remains legacy, and
-per-granule-alpha remains explicit opt-in.
+rows at the time. That historical no-promote conclusion has since been superseded
+by the default promotion: omitted `scalar_u8_calibration` on newly declared
+`scalar_u8` indexes now defaults to `per_granule_alpha` (`max_abs`), while
+`{"mode":"legacy"}` is the explicit legacy path (and persisted metadata or
+historical JSONL imports that omit `scalar_u8_calibration` retain legacy v1
+identity).
 
 ## Acceleration and future work boundaries
 

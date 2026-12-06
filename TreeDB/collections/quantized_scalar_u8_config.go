@@ -193,6 +193,40 @@ func preserveLegacyScalarU8CalibrationOnMeta(meta *CollectionMeta) {
 	}
 }
 
+func stripLegacyScalarU8CalibrationForCanonicalCheck(meta CollectionMeta) (CollectionMeta, bool) {
+	hasLegacy := false
+	for i := range meta.VectorIndexes {
+		for j := range meta.VectorIndexes[i].QuantizedIndexes {
+			q := meta.VectorIndexes[i].QuantizedIndexes[j]
+			if (q.Codec == "" || q.Codec == QuantizedVectorCodecScalarU8) &&
+				q.ScalarU8Calibration != nil &&
+				q.ScalarU8Calibration.Mode == ScalarU8CalibrationModeLegacy &&
+				q.ScalarU8Calibration.Grouping == "" &&
+				scalarU8AlphaPolicyZero(q.ScalarU8Calibration.AlphaPolicy) {
+				hasLegacy = true
+			}
+		}
+	}
+	if !hasLegacy {
+		return meta, false
+	}
+	out := meta
+	out.VectorIndexes = copyVectorIndexDefinitions(meta.VectorIndexes)
+	for i := range out.VectorIndexes {
+		for j := range out.VectorIndexes[i].QuantizedIndexes {
+			q := &out.VectorIndexes[i].QuantizedIndexes[j]
+			if (q.Codec == "" || q.Codec == QuantizedVectorCodecScalarU8) &&
+				q.ScalarU8Calibration != nil &&
+				q.ScalarU8Calibration.Mode == ScalarU8CalibrationModeLegacy &&
+				q.ScalarU8Calibration.Grouping == "" &&
+				scalarU8AlphaPolicyZero(q.ScalarU8Calibration.AlphaPolicy) {
+				q.ScalarU8Calibration = nil
+			}
+		}
+	}
+	return out, true
+}
+
 func scalarU8CalibrationConfigEqual(a, b *ScalarU8CalibrationConfig) bool {
 	if scalarU8CalibrationConfigDefaultEquivalent(a) && scalarU8CalibrationConfigDefaultEquivalent(b) {
 		return true

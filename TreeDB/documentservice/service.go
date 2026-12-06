@@ -1996,7 +1996,11 @@ func benchmarkVectorIndexOptionsForCreateWithTypedInput(metric Metric, opts *Ben
 			return normalizedBenchmarkVectorIndexOptions{}, serviceErrorf(CodeInvalidRequest, "quantized index %q version=%d is unsupported", q.Name, q.Version)
 		}
 		collectionQ := collections.QuantizedVectorIndexDefinition{Name: q.Name, Codec: q.Codec, Version: q.Version, ScalarU8Calibration: q.ScalarU8Calibration}
-		if typedInput && collectionQ.Codec == collections.QuantizedVectorCodecScalarU8 && collectionQ.ScalarU8Calibration == nil {
+		if typedInput && collectionQ.Codec == collections.QuantizedVectorCodecScalarU8 &&
+			(collectionQ.ScalarU8Calibration == nil ||
+				(collectionQ.ScalarU8Calibration.Mode == "" &&
+					collectionQ.ScalarU8Calibration.Grouping == "" &&
+					collectionQ.ScalarU8Calibration.AlphaPolicy == (collections.ScalarU8AlphaPolicy{}))) {
 			collectionQ.ScalarU8Calibration = &collections.ScalarU8CalibrationConfig{Mode: collections.ScalarU8CalibrationModeLegacy}
 		}
 		scalarU8Calibration, err := collections.NormalizeScalarU8CalibrationConfig(defaultVectorIndexName, i, collectionQ)

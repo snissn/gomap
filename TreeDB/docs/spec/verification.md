@@ -3214,8 +3214,10 @@ Invariant:
   scores from the selected named score plane. `Cosine` performs zero exact
   vector or norm reads; `InnerProduct` and `L2` read `inv_norm_by_ordinal` for
   norm decomposition without reading exact FP32 vectors. Omitted
-  `scalar_u8_calibration` remains legacy after the #2845 no-promote gate;
-  calibrated alpha is explicit opt-in.
+  `scalar_u8_calibration` on newly declared `scalar_u8` indexes defaults to
+  `per_granule_alpha` (`max_abs`); `{"mode":"legacy"}` is the explicit legacy
+  path, and persisted metadata or historical JSONL imports that omit the field
+  retain legacy v1 behavior.
 - `quantized_rerank` uses the selected quantized traversal over the normalized
   `ef_search` candidate pool, trims to `QuantizedRerankCandidates`, exact-reranks
   only that shortlist by graph ordinal, and returns exact metric scores
