@@ -1932,7 +1932,7 @@ func (ec *extendedExecCtx) resolveSubqueriesInExpr(e Expr, outer *outerScope, ou
 		if err != nil {
 			return nil, err
 		}
-		over := n.Over
+		overCopy := *n.Over
 		if len(n.Over.PartitionBy) > 0 {
 			partBy := make([]Expr, len(n.Over.PartitionBy))
 			for i, p := range n.Over.PartitionBy {
@@ -1942,7 +1942,7 @@ func (ec *extendedExecCtx) resolveSubqueriesInExpr(e Expr, outer *outerScope, ou
 				}
 				partBy[i] = rp
 			}
-			over.PartitionBy = partBy
+			overCopy.PartitionBy = partBy
 		}
 		if len(n.Over.OrderBy) > 0 {
 			orderBy := make([]OrderByItem, len(n.Over.OrderBy))
@@ -1951,11 +1951,13 @@ func (ec *extendedExecCtx) resolveSubqueriesInExpr(e Expr, outer *outerScope, ou
 				if err != nil {
 					return nil, err
 				}
-				orderBy[i] = OrderByItem{Expr: ro, Desc: ob.Desc}
+				item := ob
+				item.Expr = ro
+				orderBy[i] = item
 			}
-			over.OrderBy = orderBy
+			overCopy.OrderBy = orderBy
 		}
-		return &WindowExpr{Func: fnExpr.(*FuncExpr), Over: over}, nil
+		return &WindowExpr{Func: fnExpr.(*FuncExpr), Over: &overCopy}, nil
 
 	default:
 		return e, nil
@@ -1967,6 +1969,20 @@ func (ec *extendedExecCtx) resolveExistsSubquery(ex *ExistsExpr, outer *outerSco
 	innerAliases, innerCols := collectInnerScope(sub, ec.mgr, ec.ctes)
 
 	// Non-WHERE clauses referencing outer are unsupported.
+	for _, cte := range sub.With {
+		if cte.Query != nil {
+			cAliases, cCols := collectInnerScope(cte.Query, ec.mgr, ec.ctes)
+			if selectRefsOuter(cte.Query, outer, cAliases, cCols, ec.mgr, ec.ctes) {
+				return nil, fmt.Errorf("%w: correlated EXISTS does not support outer references in CTEs", ErrUnsupportedSQL)
+			}
+		}
+	}
+	if sub.From.Subquery != nil {
+		dAliases, dCols := collectInnerScope(sub.From.Subquery, ec.mgr, ec.ctes)
+		if selectRefsOuter(sub.From.Subquery, outer, dAliases, dCols, ec.mgr, ec.ctes) {
+			return nil, fmt.Errorf("%w: correlated EXISTS does not support outer references in derived FROM", ErrUnsupportedSQL)
+		}
+	}
 	for _, item := range sub.Select {
 		if !item.Star && exprRefsOuter(item.Expr, outer, innerAliases, innerCols) {
 			return nil, fmt.Errorf("%w: correlated EXISTS only supports equality predicates in WHERE", ErrUnsupportedSQL)
