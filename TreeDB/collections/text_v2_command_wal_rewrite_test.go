@@ -1533,6 +1533,9 @@ func TestTextV2RewriteConcurrentVacuumIndexOnlineDoesNotPoisonCommandWAL(t *test
 
 	stats, err := col.MaintainTextIndexes(context.Background(), TextIndexMaintenanceOptions{Force: true})
 	if err != nil {
+		if errors.Is(err, backenddb.ErrVacuumUnsupported) {
+			t.Skip("online vacuum unsupported on this platform")
+		}
 		t.Fatalf("MaintainTextIndexes failed after concurrent VacuumIndexOnline: %v (CheckCommandWALPublishReady=%v CheckStorageMaintenanceReady=%v)",
 			err, d.CheckCommandWALPublishReady(), d.CheckStorageMaintenanceReady())
 	}
