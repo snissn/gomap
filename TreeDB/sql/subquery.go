@@ -3502,12 +3502,43 @@ func (c *compiledMemExpr) eval(row []query.Value) (query.Value, error) {
 	return c.qExpr.Eval(row, query.RowMeta{}, nil, query.NullSemanticsSQL)
 }
 
+// sqlValueTriBool converts a query.Value to SQL three-valued truthiness
+// (-1 = UNKNOWN/NULL, 0 = FALSE, 1 = TRUE), mirroring query.CompiledExpr.EvalBool.
+func sqlValueTriBool(v query.Value) int8 {
+	switch v.Kind {
+	case query.KindMissing, query.KindNull:
+		return -1
+	case query.KindBool:
+		if v.Bool {
+			return 1
+		}
+		return 0
+	case query.KindInt64:
+		if v.I64 != 0 {
+			return 1
+		}
+		return 0
+	case query.KindUint64:
+		if v.U64 != 0 {
+			return 1
+		}
+		return 0
+	case query.KindFloat64:
+		if v.F64 != 0 && !math.IsNaN(v.F64) {
+			return 1
+		}
+		return 0
+	default:
+		return 0
+	}
+}
+
 func (c *compiledMemExpr) evalBool(row []query.Value) (bool, error) {
 	v, err := c.eval(row)
 	if err != nil {
 		return false, err
 	}
-	return v.Kind == query.KindBool && v.Bool, nil
+	return sqlValueTriBool(v) == 1, nil
 }
 
 func exprHasCustomNode(e Expr) bool {
@@ -3714,17 +3745,19 @@ func compileCustomMemExpr(e Expr, tbl *memTable, params []ParamValue) (func(row 
 				if err != nil {
 					return query.Value{}, err
 				}
-				if lv.Kind == query.KindBool && !lv.Bool {
+				lt := sqlValueTriBool(lv)
+				if lt == 0 {
 					return query.BoolValue(false), nil
 				}
 				rv, err := rCE.eval(row)
 				if err != nil {
 					return query.Value{}, err
 				}
-				if rv.Kind == query.KindBool && !rv.Bool {
+				rt := sqlValueTriBool(rv)
+				if rt == 0 {
 					return query.BoolValue(false), nil
 				}
-				if lv.Kind == query.KindBool && lv.Bool && rv.Kind == query.KindBool && rv.Bool {
+				if lt == 1 && rt == 1 {
 					return query.BoolValue(true), nil
 				}
 				return query.NullValue(), nil
@@ -3736,17 +3769,19 @@ func compileCustomMemExpr(e Expr, tbl *memTable, params []ParamValue) (func(row 
 				if err != nil {
 					return query.Value{}, err
 				}
-				if lv.Kind == query.KindBool && lv.Bool {
+				lt := sqlValueTriBool(lv)
+				if lt == 1 {
 					return query.BoolValue(true), nil
 				}
 				rv, err := rCE.eval(row)
 				if err != nil {
 					return query.Value{}, err
 				}
-				if rv.Kind == query.KindBool && rv.Bool {
+				rt := sqlValueTriBool(rv)
+				if rt == 1 {
 					return query.BoolValue(true), nil
 				}
-				if lv.Kind == query.KindBool && !lv.Bool && rv.Kind == query.KindBool && !rv.Bool {
+				if lt == 0 && rt == 0 {
 					return query.BoolValue(false), nil
 				}
 				return query.NullValue(), nil
@@ -3765,13 +3800,11 @@ func compileCustomMemExpr(e Expr, tbl *memTable, params []ParamValue) (func(row 
 				if err != nil {
 					return query.Value{}, err
 				}
-				if v.IsNullOrMissing() {
+				tb := sqlValueTriBool(v)
+				if tb < 0 {
 					return query.NullValue(), nil
 				}
-				if v.Kind == query.KindBool {
-					return query.BoolValue(!v.Bool), nil
-				}
-				return query.NullValue(), nil
+				return query.BoolValue(tb == 0), nil
 			}, nil
 		}
 		return liftAndCompileCustomMemExpr(e, tbl, params)
@@ -3826,7 +3859,7 @@ func compileCustomMemExpr(e Expr, tbl *memTable, params []ParamValue) (func(row 
 						matched = true
 					}
 				} else {
-					matched = cv.Kind == query.KindBool && cv.Bool
+					matched = sqlValueTriBool(cv) == 1
 				}
 				if matched {
 					return resCEs[i].eval(row)

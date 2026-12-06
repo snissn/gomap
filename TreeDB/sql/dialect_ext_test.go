@@ -3989,5 +3989,24 @@ func TestSQLDialect_CodexFinalRegressions(t *testing.T) {
 		if len(colStarIDs) != 2 || colStarIDs[0] != 1 || colStarIDs[1] != 2 {
 			t.Fatalf("ENGINE=column derived SELECT * correlated EXISTS got %v, want [1 2]", colStarIDs)
 		}
+
+		// Codex 4818097746: Numeric truthiness in WHERE/HAVING matches native EvalBool.
+		truthRows, err := db.Query(`SELECT id, ROW_NUMBER() OVER (ORDER BY id) FROM cfr_sl_outer WHERE id ORDER BY id`)
+		if err != nil {
+			t.Fatalf("numeric truthiness WHERE id with window: %v", err)
+		}
+		var truthIDs []int64
+		for truthRows.Next() {
+			var tid, rn int64
+			if err := truthRows.Scan(&tid, &rn); err != nil {
+				_ = truthRows.Close()
+				t.Fatalf("scan numeric truthiness: %v", err)
+			}
+			truthIDs = append(truthIDs, tid)
+		}
+		_ = truthRows.Close()
+		if len(truthIDs) != 2 || truthIDs[0] != 1 || truthIDs[1] != 2 {
+			t.Fatalf("numeric truthiness WHERE id with window got %v, want [1 2]", truthIDs)
+		}
 	})
 }
