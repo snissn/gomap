@@ -286,7 +286,7 @@ func metaSupportsPrimaryOnlyNonIndexedUpdate(meta *CollectionMeta) bool {
 	if meta == nil {
 		return false
 	}
-	if meta.Options.ColumnStore != nil || meta.Options.ColumnSidecars != nil || meta.Options.RowSchema != nil {
+	if nativeTypedMeta(*meta) || nativeOrdinaryColumnGraphMeta(*meta) || meta.Options.ColumnSidecars != nil || meta.Options.RowSchema != nil {
 		return false
 	}
 	if len(meta.TextIndexes) != 0 || len(meta.VectorIndexes) != 0 {

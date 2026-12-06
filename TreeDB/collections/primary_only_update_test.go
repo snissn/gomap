@@ -383,7 +383,7 @@ func TestPrimaryOnlyEligibilityPredicate(t *testing.T) {
 		}
 	}
 
-	// Text/vector/RowSchema/ColumnStore must all fail closed.
+	// Text/vector/RowSchema/ColumnSidecars must all fail closed.
 	withText := *baseMeta
 	withText.TextIndexes = []TextIndexDefinition{{Name: "t1"}}
 	if metaSupportsPrimaryOnlyNonIndexedUpdate(&withText) {
