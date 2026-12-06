@@ -790,6 +790,15 @@ func (c *groupedFrameCache) storeEntry(start int64, verifyCRC bool, expectedReco
 		return false
 	}
 
+	var releaseZeroPooled []byte
+	if len(raw) == 0 {
+		if pooled && cap(raw) > 0 {
+			releaseZeroPooled = raw
+		}
+		raw = nil
+		pooled = false
+	}
+
 	s.clock++
 	slot := &s.slots[idx]
 	slot.mu.Lock()
@@ -823,6 +832,9 @@ func (c *groupedFrameCache) storeEntry(start int64, verifyCRC bool, expectedReco
 	s.liveCount.Add(1)
 	slot.fp.Store(groupedFrameCacheHash(start, verifyCRC) | 1)
 	slot.mu.Unlock()
+	if releaseZeroPooled != nil {
+		c.releaseRaw(releaseZeroPooled, true)
+	}
 	c.stores.Add(1)
 	return true
 }

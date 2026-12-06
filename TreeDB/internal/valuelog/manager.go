@@ -1118,19 +1118,20 @@ func (f *File) readGroupedCompressedFromFileToVerify(ptr page.ValuePtr, verifyCR
 	}
 
 	raw := framePayload
+	var decodeScratch []byte
 	pooledRaw := false
 	var err error
 	if encoded {
-		raw = f.takeDecodeScratch(decodeScratchCapForRawLen(rawLen))
+		decodeScratch = f.takeDecodeScratch(decodeScratchCapForRawLen(rawLen))
 		pooledRaw = true
-		raw, err = decodeFramePayloadWithCipherTo(frame, framePayload, f.dictLookup, f.cipher, f.ID, uint64(start), rawLen, raw)
+		raw, err = decodeFramePayloadWithCipherTo(frame, framePayload, f.dictLookup, f.cipher, f.ID, uint64(start), rawLen, decodeScratch)
 	}
 	if payloadScratch != nil {
 		putDecodeScratch(payloadScratch)
 	}
 	if err != nil {
 		if pooledRaw {
-			f.releaseDecodeScratch(raw)
+			f.releaseDecodeScratch(decodeScratch)
 		}
 		return nil, false, err, true
 	}
@@ -2010,6 +2011,13 @@ func (m *Manager) SetCipher(c *crypto.FrameCipher) {
 	m.cipher = c
 	for _, f := range m.files {
 		f.cipher = c
+		if cache := f.groupedFrameCache.Load(); cache != nil {
+			cache.clear()
+		}
+		f.cacheMu.Lock()
+		f.cacheStart.Store(-1)
+		f.setCacheRawLocked(nil, false)
+		f.cacheMu.Unlock()
 	}
 }
 

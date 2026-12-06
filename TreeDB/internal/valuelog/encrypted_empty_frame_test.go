@@ -3,6 +3,7 @@ package valuelog
 import (
 	"bytes"
 	"errors"
+	"io"
 	"os"
 	"testing"
 
@@ -130,9 +131,11 @@ func TestEncryptedEmptyGroupedFrameReadAndCache(t *testing.T) {
 				}
 				r.SetCipher(fc)
 				var seqCount int
+				var readErr error
 				for {
-					_, val, _, err := r.ReadNext()
-					if err != nil {
+					var val []byte
+					_, val, _, readErr = r.ReadNext()
+					if readErr != nil {
 						break
 					}
 					if seqCount < k && len(val) != 0 {
@@ -142,9 +145,42 @@ func TestEncryptedEmptyGroupedFrameReadAndCache(t *testing.T) {
 					seqCount++
 				}
 				_ = r.Close()
+				if !errors.Is(readErr, io.EOF) {
+					t.Fatalf("ReadNext terminal err=%v want io.EOF", readErr)
+				}
 				if seqCount != k+2 {
 					t.Fatalf("ReadNext count=%d want %d", seqCount, k+2)
 				}
+
+				// Same-manager SetCipher invalidation: warm groupedFrameCache with
+				// valid key, confirm cache hit, then switch to wrong key and nil key
+				// and verify subsequent reads fail closed instead of serving cached plaintext.
+				mgrInvalid, err := NewManager(dir)
+				if err != nil {
+					t.Fatalf("NewManager(invalidation): %v", err)
+				}
+				t.Cleanup(func() { _ = mgrInvalid.Close() })
+				mgrInvalid.SetCipher(fc)
+				mgrInvalid.SetDisableReadChecksum(true)
+				mgrInvalid.SetGroupedFrameCacheEntries(64)
+				if _, err := mgrInvalid.ReadAppend(nonEmptyPtrs[0], make([]byte, 0, 16)); err != nil {
+					t.Fatalf("SetCipher invalidation warm ReadAppend: %v", err)
+				}
+				if _, err := mgrInvalid.Read(nonEmptyPtrs[1]); err != nil {
+					t.Fatalf("SetCipher invalidation cached Read: %v", err)
+				}
+				if st := mgrInvalid.GroupedFrameCacheDetailedStats(); st.Hits == 0 {
+					t.Fatalf("SetCipher invalidation expected warm cache hit before key change, got %+v", st)
+				}
+				mgrInvalid.SetCipher(newTestFrameCipher(t, 1, 0x99))
+				if _, err := mgrInvalid.Read(nonEmptyPtrs[1]); !errors.Is(err, crypto.ErrAuthFailed) {
+					t.Fatalf("Read after SetCipher(wrongKey) err=%v want ErrAuthFailed", err)
+				}
+				mgrInvalid.SetCipher(nil)
+				if _, err := mgrInvalid.Read(nonEmptyPtrs[1]); !errors.Is(err, crypto.ErrMissingKeyRing) {
+					t.Fatalf("Read after SetCipher(nil) err=%v want ErrMissingKeyRing", err)
+				}
+				_ = mgrInvalid.Close()
 
 				// Negative control: wrong key must fail closed with crypto.ErrAuthFailed.
 				mgrWrong, err := NewManager(dir)
@@ -210,9 +246,20 @@ func TestEncryptedEmptyGroupedFrameReadAndCache(t *testing.T) {
 func TestGroupedFrameCacheEmptyRawLenValidation(t *testing.T) {
 	c := newGroupedFrameCache(nil, 8, 64<<10, 0, nil)
 	var offsets [MaxFrameK + 1]uint32
-	// k=2 all-empty frame: offsets=[0, 0, 0], rawLen=0.
-	if !c.store(64, false, 2, offsets, []byte{}, false) {
+	// k=2 all-empty frame with a pooled scratch slice: must immediately release
+	// the pooled scratch and pin 0 bytes in the cache slot.
+	pooledScratch := make([]byte, 0, 256)
+	if !c.store(64, false, 2, offsets, pooledScratch, true) {
 		t.Fatalf("expected groupedFrameCache.store to accept valid k=2 rawLen=0 frame")
+	}
+	if st := c.stats(); st.Releases != 1 || st.RetainedBytes != 0 {
+		t.Fatalf("expected 0-byte pooled store to release scratch immediately and retain 0 bytes, got %+v", st)
+	}
+	s := c.shardFor(64, false)
+	for i := range s.slots {
+		if s.slots[i].valid && (s.slots[i].raw != nil || s.slots[i].rawPooled) {
+			t.Fatalf("0-byte cache slot pinned raw buffer: raw=%v rawPooled=%v", s.slots[i].raw != nil, s.slots[i].rawPooled)
+		}
 	}
 	for sub := 0; sub < 2; sub++ {
 		got, _, err, hit := c.readTo(64, false, 2, &offsets, 0, sub, nil, nil)
