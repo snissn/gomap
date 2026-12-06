@@ -43,14 +43,15 @@ type QueryReadyColumnGenerationFiles struct {
 // QueryReadyColumnPhysicalQueryRunner owns a collection generation lease and
 // bounded operator scratch. It is not safe for concurrent use.
 type QueryReadyColumnPhysicalQueryRunner struct {
-	lease     *collectionQueryReadyGenerationLease
-	operator  *typedcolumn.QueryReadyOperator
-	request   ColumnPhysicalQueryRequest
-	groups    []ColumnPhysicalQueryGroup
-	closeOnce sync.Once
-	closeErr  error
-	closed    bool
-	lifetime  *queryReadyColumnPreparedLifetime
+	collection *Collection
+	lease      *collectionQueryReadyGenerationLease
+	operator   *typedcolumn.QueryReadyOperator
+	request    ColumnPhysicalQueryRequest
+	groups     []ColumnPhysicalQueryGroup
+	closeOnce  sync.Once
+	closeErr   error
+	closed     bool
+	lifetime   *queryReadyColumnPreparedLifetime
 }
 
 // PrepareQueryReadyColumnPhysicalQuery prepares q1-q5/qexpr-compatible shared
@@ -109,7 +110,7 @@ func (c *Collection) prepareQueryReadyColumnPhysicalQueryForIdentity(identity Co
 		return nil, errors.Join(err, lease.Close())
 	}
 	releaseLifetime = false
-	return &QueryReadyColumnPhysicalQueryRunner{lease: lease, operator: operator, request: request, lifetime: files.lifetime}, nil
+	return &QueryReadyColumnPhysicalQueryRunner{collection: c, lease: lease, operator: operator, request: request, lifetime: files.lifetime}, nil
 }
 
 // RunQueryReadyColumnPhysicalQuery is the one-shot production adapter. Hot
@@ -126,6 +127,13 @@ func (c *Collection) RunQueryReadyColumnPhysicalQuery(files QueryReadyColumnGene
 // Run returns runner-owned groups. Callers must consume them before the next
 // Run or Close.
 func (r *QueryReadyColumnPhysicalQueryRunner) Run() (ColumnPhysicalQueryResult, error) {
+	if r != nil && r.collection != nil && r.collection.RLSEnabled() {
+		return ColumnPhysicalQueryResult{}, ErrRLSMissingPrincipal
+	}
+	return r.runUnchecked()
+}
+
+func (r *QueryReadyColumnPhysicalQueryRunner) runUnchecked() (ColumnPhysicalQueryResult, error) {
 	if r == nil || r.closed || r.operator == nil {
 		return ColumnPhysicalQueryResult{}, errors.New("collections: query-ready physical query runner is closed")
 	}
