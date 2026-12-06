@@ -71,7 +71,11 @@ func (p *Pager) closePhysical() (bool, error) {
 				continue
 			}
 			var err error
-			if s.position < len(p.mappings) && p.mappings[s.position].issued {
+			if s.position < len(p.mappings) && p.mappings[s.position].subchunk {
+				p.chunks[s.position] = nil
+				p.mappings[s.position] = mappingOwner{}
+				s.position++
+			} else if s.position < len(p.mappings) && p.mappings[s.position].issued {
 				m := &p.mappings[s.position]
 				if m.offset == 0 && !m.matches(data) {
 					err = ErrMappingAuthority

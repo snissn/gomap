@@ -14,6 +14,24 @@ type mappingOwner struct {
 	data           []byte
 	extent, offset uintptr
 	issued         bool
+	subchunk       bool
+}
+
+// adaptiveMmapSpanTargetBytes caps the coalesced OS mmap span size when
+// chunkSize is smaller than 4 MiB (for example 256 KiB default/embedded chunks).
+// Coalescing up to 4 MiB per mmap prevents Linux vm.max_map_count (65530)
+// exhaustion on multi-gigabyte index.db files while preserving 256 KiB initial
+// disk footprint for small databases.
+const adaptiveMmapSpanTargetBytes int64 = 4 << 20
+
+func maxMmapSpanChunks(chunkSize int64) int {
+	if !nativePartialMappingSupported() || chunkSize <= 0 || chunkSize >= adaptiveMmapSpanTargetBytes {
+		return 1
+	}
+	if adaptiveMmapSpanTargetBytes%chunkSize != 0 {
+		return 1
+	}
+	return int(adaptiveMmapSpanTargetBytes / chunkSize)
 }
 
 func mappingExtent(length int) (uintptr, error) {
@@ -31,5 +49,5 @@ func (m *mappingOwner) remaining() uintptr {
 	return m.extent - m.offset
 }
 func (m *mappingOwner) matches(data []byte) bool {
-	return m.issued && m.offset == 0 && len(data) == len(m.data) && len(data) > 0 && unsafe.SliceData(data) == unsafe.SliceData(m.data)
+	return m.issued && m.offset == 0 && len(data) > 0 && len(data) <= len(m.data) && unsafe.SliceData(data) == unsafe.SliceData(m.data)
 }

@@ -1452,6 +1452,17 @@ func (db *DB) compactStorageIndexChunkSlackReclaimable(opts CompactStorageOption
 	if currentChunks <= targetChunks+1 {
 		return false
 	}
+	if db.chunkSize <= replacementChunk {
+		// When the current pager chunk size is already <= replacementChunk,
+		// chunk_slack only applies when index.db carries oversized unallocated
+		// trailing chunk padding (for example, a file originally created with
+		// larger chunks such as 4 MiB and reopened at 256 KiB). Normal
+		// allocated-page bloat is governed by whole_file_slack.
+		allocatedChunks := (report.TotalPages + replacementChunkPages - 1) / replacementChunkPages
+		if currentChunks <= allocatedChunks+1 {
+			return false
+		}
+	}
 	if opts.Mode == CompactStorageExhaustive {
 		return true
 	}

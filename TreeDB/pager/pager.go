@@ -281,15 +281,25 @@ func initializeFilePager(p *Pager, opts OpenOptions) error {
 		p.ensurePrefetchCapacityLocked(int(numChunks))
 		p.dirtyChunks.grow(int(numChunks))
 
-		for i := int64(0); i < numChunks; i++ {
-			mapping, err := mapConstructor(f.Fd(), i*chunkSize, int(chunkSize), opts.MmapPopulate, false)
-			data := mapping.data
+		maxSpan := int64(maxMmapSpanChunks(chunkSize))
+		for i := int64(0); i < numChunks; {
+			span := numChunks - i
+			if span > maxSpan {
+				span = maxSpan
+			}
+			mapping, err := mapConstructor(f.Fd(), i*chunkSize, int(span*chunkSize), opts.MmapPopulate, false)
 			if err != nil {
 				return err
 			}
-			madviseChunk(data)
-			p.chunks[i] = data
+			madviseChunk(mapping.data)
 			p.mappings[i] = mapping
+			for k := int64(0); k < span; k++ {
+				p.chunks[i+k] = mapping.data[k*chunkSize : (k+1)*chunkSize]
+				if k > 0 {
+					p.mappings[i+k] = mappingOwner{subchunk: true}
+				}
+			}
+			i += span
 		}
 
 		p.atomicChunks.Store(&chunkList{data: p.chunks})
@@ -442,8 +452,30 @@ func openReadOnlyOwnedFile(f *os.File, path string, chunkSize int64, opts OpenOp
 		p.mappings = make([]mappingOwner, numChunks)
 		p.ensurePrefetchCapacityLocked(int(numChunks))
 
-		for i := int64(0); i < numChunks; i++ {
+		maxSpan := int64(maxMmapSpanChunks(chunkSize))
+		fullChunks := size / chunkSize
+		for i := int64(0); i < numChunks; {
 			offset := i * chunkSize
+			if i < fullChunks && maxSpan > 1 {
+				span := fullChunks - i
+				if span > maxSpan {
+					span = maxSpan
+				}
+				mapping, err := mapConstructor(f.Fd(), offset, int(span*chunkSize), opts.MmapPopulate, true)
+				if err != nil {
+					return fail(err)
+				}
+				madviseChunk(mapping.data)
+				p.mappings[i] = mapping
+				for k := int64(0); k < span; k++ {
+					p.chunks[i+k] = mapping.data[k*chunkSize : (k+1)*chunkSize]
+					if k > 0 {
+						p.mappings[i+k] = mappingOwner{subchunk: true}
+					}
+				}
+				i += span
+				continue
+			}
 			length := int(chunkSize)
 			remaining := size - offset
 			if remaining < int64(length) {
@@ -457,6 +489,7 @@ func openReadOnlyOwnedFile(f *os.File, path string, chunkSize int64, opts OpenOp
 			madviseChunk(data)
 			p.chunks[i] = data
 			p.mappings[i] = mapping
+			i++
 		}
 
 		p.atomicChunks.Store(&chunkList{data: p.chunks})
