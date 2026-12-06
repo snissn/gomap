@@ -3,6 +3,7 @@ package typedcolumn
 import (
 	"crypto/sha256"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"math"
 	"math/rand"
@@ -2640,5 +2641,188 @@ func BenchmarkQueryReadyDirectGroupCountParallelNullable(b *testing.B) {
 			b.Fatalf("ok=%v err=%v", ok, res.err)
 		}
 		queryReadyBenchmarkResult = res.result
+	}
+}
+
+func TestQueryReadyDirectGroupInt64AndPred1ParallelParity(t *testing.T) {
+	// Build 4 parts with codeWidth=1 and codeWidth=2, testing Sum/Min/Max (unfiltered + 1-pred filtered)
+	// and Count (1-pred filtered), including MinInt64/MaxInt64 edge values and overflow.
+	buildOp := func(kind QueryReadyOperatorKind, codeWidth int, withPred bool, valsByPart [][]int64, gCodesByPart [][]int, pCodesByPart [][]byte) *QueryReadyOperator {
+		dictVals := []string{"g0", "g1", "g2", "g3"}
+		parts := make([]queryReadyExecutionPart, len(valsByPart))
+		byPart := make([][]int, len(valsByPart))
+		for pi := range valsByPart {
+			rows := len(valsByPart[pi])
+			var gBytes []byte
+			if codeWidth == 1 {
+				gBytes = make([]byte, rows)
+				for r, c := range gCodesByPart[pi] {
+					gBytes[r] = byte(c)
+				}
+			} else {
+				gBytes = make([]byte, rows*2)
+				for r, c := range gCodesByPart[pi] {
+					binary.LittleEndian.PutUint16(gBytes[r*2:], uint16(c))
+				}
+			}
+			vBytes := make([]byte, rows*8)
+			for r, v := range valsByPart[pi] {
+				binary.LittleEndian.PutUint64(vBytes[r*8:], uint64(v))
+			}
+			part := queryReadyExecutionPart{
+				part: &ColumnPart{Descriptor: ColumnPartDescriptor{RowCount: rows}},
+				role: PartRoleBase,
+				direct: []QueryReadyExecutionColumnView{
+					{kind: QueryReadyExecutionColumnCode, codeWidth: codeWidth, values: gBytes},
+					{kind: QueryReadyExecutionColumnInt64, values: vBytes},
+				},
+			}
+			if withPred {
+				var allow [256]bool
+				allow[1] = true // match code 1 only
+				part.predicates = []queryReadyDirectPredicatePart{{
+					allowed8: &allow,
+					column:   QueryReadyExecutionColumnView{kind: QueryReadyExecutionColumnCode, codeWidth: 1, values: pCodesByPart[pi]},
+				}}
+			}
+			parts[pi] = part
+			byPart[pi] = []int{0, 1, 2, 3}
+		}
+		op := &QueryReadyOperator{
+			request:        QueryReadyOperatorRequest{Kind: kind},
+			parts:          parts,
+			groupProjected: 0,
+			valueProjected: 1,
+			counts:         make([]int, len(dictVals)),
+			int64Values:    make([]int64, len(dictVals)),
+			seenBits:       make([]uint64, 1),
+			groupDomain: queryReadyExecutionDomain{
+				values:      dictVals,
+				byPart:      byPart,
+				emptyGlobal: -1,
+			},
+		}
+		if withPred {
+			op.predicates = []queryReadyExecutionPredicate{{}}
+		}
+		return op
+	}
+
+	valsByPart := [][]int64{
+		{10, -5, math.MinInt64, 100, 7, 3},
+		{20, 15, math.MinInt64, -50, 8, 4},
+		{30, -25, 0, 200, 9, 5},
+		{40, 35, 1, -100, 10, 6},
+	}
+	gCodesByPart := [][]int{
+		{0, 1, 2, 3, 0, 1},
+		{0, 1, 2, 3, 0, 1},
+		{0, 1, 2, 3, 0, 1},
+		{0, 1, 2, 3, 0, 1},
+	}
+	pCodesByPart := [][]byte{
+		{1, 0, 1, 1, 0, 1},
+		{0, 1, 1, 0, 1, 1},
+		{1, 1, 0, 1, 1, 0},
+		{1, 0, 1, 1, 0, 1},
+	}
+
+	for _, codeWidth := range []int{1, 2} {
+		for _, withPred := range []bool{false, true} {
+			for _, kind := range []QueryReadyOperatorKind{
+				QueryReadyOperatorGroupSumInt64,
+				QueryReadyOperatorGroupMinInt64,
+				QueryReadyOperatorGroupMaxInt64,
+			} {
+				if kind == QueryReadyOperatorGroupSumInt64 {
+					// Avoid MinInt64 + MinInt64 overflow in normal parity case
+					valsCopy := make([][]int64, len(valsByPart))
+					for i := range valsByPart {
+						valsCopy[i] = append([]int64(nil), valsByPart[i]...)
+						if valsCopy[i][2] == math.MinInt64 {
+							valsCopy[i][2] = -1000
+						}
+					}
+					opPar := buildOp(kind, codeWidth, withPred, valsCopy, gCodesByPart, pCodesByPart)
+					resPar, ok := opPar.runDirectGroupInt64Parallel(QueryReadyExecutionStats{}, 4)
+					if !ok || resPar.err != nil {
+						t.Fatalf("kind=%v cw=%d pred=%v: ok=%v err=%v", kind, codeWidth, withPred, ok, resPar.err)
+					}
+					// Reference expected values
+					want := make(map[string]int64)
+					for pi := range valsCopy {
+						for r, v := range valsCopy[pi] {
+							if withPred && pCodesByPart[pi][r] != 1 {
+								continue
+							}
+							k := fmt.Sprintf("g%d", gCodesByPart[pi][r])
+							want[k] += v
+						}
+					}
+					if len(resPar.result.Groups) != len(want) {
+						t.Fatalf("sum groups=%d want %d", len(resPar.result.Groups), len(want))
+					}
+					for _, g := range resPar.result.Groups {
+						if g.Int64 != want[g.Key] {
+							t.Fatalf("sum cw=%d pred=%v key=%s got %d want %d", codeWidth, withPred, g.Key, g.Int64, want[g.Key])
+						}
+					}
+					continue
+				}
+				opPar := buildOp(kind, codeWidth, withPred, valsByPart, gCodesByPart, pCodesByPart)
+				resPar, ok := opPar.runDirectGroupInt64Parallel(QueryReadyExecutionStats{}, 4)
+				if !ok || resPar.err != nil {
+					t.Fatalf("kind=%v cw=%d pred=%v: ok=%v err=%v", kind, codeWidth, withPred, ok, resPar.err)
+				}
+				want := make(map[string]int64)
+				for pi := range valsByPart {
+					for r, v := range valsByPart[pi] {
+						if withPred && pCodesByPart[pi][r] != 1 {
+							continue
+						}
+						k := fmt.Sprintf("g%d", gCodesByPart[pi][r])
+						cur, exists := want[k]
+						if !exists || (kind == QueryReadyOperatorGroupMinInt64 && v < cur) || (kind == QueryReadyOperatorGroupMaxInt64 && v > cur) {
+							want[k] = v
+						}
+					}
+				}
+				for _, g := range resPar.result.Groups {
+					if g.Int64 != want[g.Key] {
+						t.Fatalf("kind=%v cw=%d pred=%v key=%s got %d want %d", kind, codeWidth, withPred, g.Key, g.Int64, want[g.Key])
+					}
+				}
+			}
+		}
+
+		// Filtered GroupCount (1 predicate)
+		opCnt := buildOp(QueryReadyOperatorGroupCount, codeWidth, true, valsByPart, gCodesByPart, pCodesByPart)
+		resCnt, ok := opCnt.runDirectGroupCountPred1Parallel(QueryReadyExecutionStats{}, 4)
+		if !ok || resCnt.err != nil {
+			t.Fatalf("count pred1 cw=%d: ok=%v err=%v", codeWidth, ok, resCnt.err)
+		}
+		wantCnt := make(map[string]int)
+		for pi := range valsByPart {
+			for r := range valsByPart[pi] {
+				if pCodesByPart[pi][r] == 1 {
+					wantCnt[fmt.Sprintf("g%d", gCodesByPart[pi][r])]++
+				}
+			}
+		}
+		for _, g := range resCnt.result.Groups {
+			if g.Count != wantCnt[g.Key] {
+				t.Fatalf("count pred1 cw=%d key=%s got %d want %d", codeWidth, g.Key, g.Count, wantCnt[g.Key])
+			}
+		}
+	}
+
+	// Overflow check
+	opOvf := buildOp(QueryReadyOperatorGroupSumInt64, 1, false,
+		[][]int64{{math.MaxInt64, 1}, {0, 0}},
+		[][]int{{0, 0}, {0, 0}},
+		nil)
+	resOvf, ok := opOvf.runDirectGroupInt64Parallel(QueryReadyExecutionStats{}, 2)
+	if !ok || !errors.Is(resOvf.err, ErrQueryReadyInt64SumOverflow) {
+		t.Fatalf("overflow got ok=%v err=%v want ErrQueryReadyInt64SumOverflow", ok, resOvf.err)
 	}
 }

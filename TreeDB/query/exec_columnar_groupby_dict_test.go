@@ -1,0 +1,175 @@
+package query
+
+import (
+	"math"
+	"math/big"
+	"testing"
+
+	"github.com/snissn/gomap/TreeDB/collections"
+)
+
+func newTestArenaGroupTable(t *testing.T, op AggOp) *arenaGroupTable {
+	t.Helper()
+	specs := []compiledAggSpec{{op: op}}
+	tbl, err := newArenaGroupTable(1, specs, NullSemanticsSQL, NewByteArena(0), NewValueArena(0), 0, nil)
+	if err != nil {
+		t.Fatalf("newArenaGroupTable: %v", err)
+	}
+	return tbl
+}
+
+func TestAccumulateDictKeyPart_SingleAggInt64AndOverflow(t *testing.T) {
+	dict := [][]byte{[]byte("alpha"), []byte("beta"), []byte("gamma")}
+	codes := []int64{0, 1, 0, 2, 1, 0}
+	vals := []int64{math.MaxInt64 - 1, -10, 5, 42, 30, 100}
+
+	makeBatch := func() *collections.ProjectedColumnBatch {
+		return &collections.ProjectedColumnBatch{
+			Rows: len(codes),
+			Columns: []collections.ProjectedColumnSlice{
+				{
+					Kind:      collections.ProjectedColumnString,
+					DictBytes: dict,
+					DictCodes: codes,
+				},
+				{
+					Kind:   collections.ProjectedColumnInt64,
+					Int64s: vals,
+				},
+			},
+		}
+	}
+
+	run := func(op AggOp, colSlot int, filtered bool, matched []int) map[string]Value {
+		t.Helper()
+		tbl := newTestArenaGroupTable(t, op)
+		scratch := &ExecutorScratch{GroupKeys: make([]Value, 1)}
+		aggs := []fastIntAggSpec{{op: op, colSlot: colSlot}}
+		handled, err := accumulateDictKeyPart(makeBatch(), 0, aggs, filtered, matched, tbl, scratch)
+		if err != nil {
+			t.Fatalf("accumulateDictKeyPart(op=%v, filtered=%v): %v", op, filtered, err)
+		}
+		if !handled {
+			t.Fatalf("expected handled=true for op=%v", op)
+		}
+		out := make(map[string]Value, len(tbl.entries))
+		for i := range tbl.entries {
+			k := string(tbl.entries[i].keys[0].Bytes)
+			out[k] = tbl.finalizeAgg(&tbl.aggs[i])
+		}
+		return out
+	}
+
+	got := run(AggCountStar, -1, false, nil)
+	if got["alpha"].I64 != 3 || got["beta"].I64 != 2 || got["gamma"].I64 != 1 {
+		t.Fatalf("COUNT(*) unfiltered got %+v", got)
+	}
+
+	got = run(AggCountStar, -1, true, []int{0, 3, 5})
+	if got["alpha"].I64 != 2 || got["gamma"].I64 != 1 || len(got) != 2 {
+		t.Fatalf("COUNT(*) filtered got %+v", got)
+	}
+
+	got = run(AggSum, 1, false, nil)
+	wantAlpha := new(big.Int).Add(big.NewInt(math.MaxInt64-1), big.NewInt(105))
+	if got["alpha"].Kind != KindUint64 || got["alpha"].U64 != wantAlpha.Uint64() {
+		t.Fatalf("alpha sum overflow got %+v want uint64(%d)", got["alpha"], wantAlpha.Uint64())
+	}
+	if got["beta"].I64 != 20 || got["gamma"].I64 != 42 {
+		t.Fatalf("SUM unfiltered beta/gamma got %+v", got)
+	}
+
+	got = run(AggMin, 1, false, nil)
+	if got["alpha"].I64 != 5 || got["beta"].I64 != -10 || got["gamma"].I64 != 42 {
+		t.Fatalf("MIN unfiltered got %+v", got)
+	}
+	got = run(AggMax, 1, true, []int{1, 2, 4})
+	if got["alpha"].I64 != 5 || got["beta"].I64 != 30 || len(got) != 2 {
+		t.Fatalf("MAX filtered got %+v", got)
+	}
+}
+
+func TestAccumulateDictKeyPart_Float64Parity(t *testing.T) {
+	dict := [][]byte{[]byte("a"), []byte("b")}
+	codes := []int64{0, 1, 0, 1, 0}
+	vals := []float64{1.5, math.NaN(), -2.5, 4.0, 10.0}
+
+	makeBatch := func() *collections.ProjectedColumnBatch {
+		return &collections.ProjectedColumnBatch{
+			Rows: len(codes),
+			Columns: []collections.ProjectedColumnSlice{
+				{
+					Kind:      collections.ProjectedColumnString,
+					DictBytes: dict,
+					DictCodes: codes,
+				},
+				{
+					Kind:     collections.ProjectedColumnFloat64,
+					Float64s: vals,
+				},
+			},
+		}
+	}
+
+	for _, op := range []AggOp{AggCount, AggSum, AggAvg, AggMin, AggMax} {
+		for _, filtered := range []bool{false, true} {
+			var matched []int
+			if filtered {
+				matched = []int{0, 1, 3, 4}
+			}
+			tblFast := newTestArenaGroupTable(t, op)
+			scratch := &ExecutorScratch{GroupKeys: make([]Value, 1)}
+			aggs := []fastIntAggSpec{{op: op, colSlot: 1}}
+			handled, err := accumulateDictKeyPart(makeBatch(), 0, aggs, filtered, matched, tblFast, scratch)
+			if err != nil {
+				t.Fatalf("float fast path op=%v filtered=%v: %v", op, filtered, err)
+			}
+			if !handled {
+				t.Fatalf("expected handled=true for float64 op=%v", op)
+			}
+
+			tblRef := newTestArenaGroupTable(t, op)
+			rows := []int{0, 1, 2, 3, 4}
+			if filtered {
+				rows = matched
+			}
+			for _, r := range rows {
+				scratch.GroupKeys[0] = StringBytesValue(dict[codes[r]])
+				idx, err := tblRef.findOrCreateGroup(scratch.GroupKeys)
+				if err != nil {
+					t.Fatalf("ref findOrCreateGroup: %v", err)
+				}
+				if err := tblRef.updateAggState(&tblRef.aggs[idx], Float64Value(vals[r])); err != nil {
+					t.Fatalf("ref updateAggState: %v", err)
+				}
+			}
+
+			if len(tblFast.entries) != len(tblRef.entries) {
+				t.Fatalf("op=%v filtered=%v group count mismatch fast=%d ref=%d", op, filtered, len(tblFast.entries), len(tblRef.entries))
+			}
+			refMap := make(map[string]Value)
+			for i := range tblRef.entries {
+				k := string(tblRef.entries[i].keys[0].Bytes)
+				refMap[k] = tblRef.finalizeAgg(&tblRef.aggs[i])
+			}
+			for i := range tblFast.entries {
+				k := string(tblFast.entries[i].keys[0].Bytes)
+				fv := tblFast.finalizeAgg(&tblFast.aggs[i])
+				rv := refMap[k]
+				if fv.Kind != rv.Kind {
+					t.Fatalf("op=%v filtered=%v key=%q kind mismatch fast=%v ref=%v", op, filtered, k, fv, rv)
+				}
+				switch fv.Kind {
+				case KindInt64:
+					if fv.I64 != rv.I64 {
+						t.Fatalf("op=%v filtered=%v key=%q fast=%d ref=%d", op, filtered, k, fv.I64, rv.I64)
+					}
+				case KindFloat64:
+					if (math.IsNaN(fv.F64) != math.IsNaN(rv.F64)) || (!math.IsNaN(fv.F64) && math.Abs(fv.F64-rv.F64) > 1e-12) {
+						t.Fatalf("op=%v filtered=%v key=%q fast=%v ref=%v", op, filtered, k, fv.F64, rv.F64)
+					}
+				}
+			}
+		}
+	}
+}
