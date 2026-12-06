@@ -2896,4 +2896,34 @@ func TestSQLDialect_Round7Regressions(t *testing.T) {
 	if localCTEID != 1 {
 		t.Fatalf("local CTE derived SELECT * correlation got %d, want 1", localCTEID)
 	}
+
+	// Round 22: persisted view schema inference isolated from shadowing caller CTE (Codex 4816848364).
+	if _, err := db.Exec(`CREATE VIEW v_r22_iso AS SELECT *, ROW_NUMBER() OVER () AS n FROM t_corr_derived`); err != nil {
+		t.Fatalf("CREATE VIEW v_r22_iso: %v", err)
+	}
+	var isoY int64
+	if err := db.QueryRow(`WITH t_corr_derived AS (SELECT 1 AS y) SELECT y FROM t_corr_derived WHERE EXISTS (SELECT 1 FROM v_r22_iso WHERE id = y)`).Scan(&isoY); err != nil {
+		t.Fatalf("persisted view isolated from caller CTE: %v", err)
+	}
+	if isoY != 1 {
+		t.Fatalf("persisted view isolated from caller CTE got %d, want 1", isoY)
+	}
+
+	// Round 22: correlated scalar aggregate EXISTS with local CTE (Codex 4816848368).
+	aggRows, err := db.Query(`SELECT id FROM t_corr_derived WHERE EXISTS (WITH c AS (SELECT 1 AS y) SELECT COUNT(*) FROM c WHERE y = t_corr_derived.id) ORDER BY id`)
+	if err != nil {
+		t.Fatalf("correlated aggregate EXISTS with local CTE: %v", err)
+	}
+	defer func() { _ = aggRows.Close() }()
+	var aggIDs []int64
+	for aggRows.Next() {
+		var id int64
+		if err := aggRows.Scan(&id); err != nil {
+			t.Fatalf("scan correlated aggregate EXISTS: %v", err)
+		}
+		aggIDs = append(aggIDs, id)
+	}
+	if len(aggIDs) != 2 || aggIDs[0] != 1 || aggIDs[1] != 2 {
+		t.Fatalf("correlated aggregate EXISTS with local CTE got %v, want [1 2]", aggIDs)
+	}
 }

@@ -1501,7 +1501,7 @@ func collectTableRefColumnsSeen(ref TableRef, mgr *collections.CollectionManager
 							nextSeen[k] = true
 						}
 						nextSeen[ref.Name] = true
-						return collectSelectOutputColumnsSeen(viewSel, mgr, ctes, nextSeen)
+						return collectSelectOutputColumnsSeen(viewSel, mgr, nil, nextSeen)
 					}
 				}
 			}
@@ -2159,6 +2159,30 @@ func (ec *extendedExecCtx) resolveExistsSubquery(ex *ExistsExpr, outer *outerSco
 		}
 	}
 	if hasScalarAgg {
+		if len(sub.With) > 0 {
+			prevCTEs := make(map[string]*memTable, len(ec.ctes))
+			for k, v := range ec.ctes {
+				prevCTEs[k] = v
+			}
+			defer func() { ec.ctes = prevCTEs }()
+			for _, cte := range sub.With {
+				mat, err := ec.evalSelect(cte.Query, nil)
+				if err != nil {
+					return nil, err
+				}
+				if len(cte.Columns) > 0 {
+					if len(cte.Columns) != len(mat.columns) {
+						return nil, fmt.Errorf("%w: CTE %q declares %d columns, query produces %d", ErrSyntax, cte.Name, len(cte.Columns), len(mat.columns))
+					}
+					renamed := newMemTable(cte.Columns)
+					renamed.rows = mat.rows
+					mat = renamed
+				} else {
+					mat = normalizeDerivedMemTable(mat, cte.Query)
+				}
+				ec.ctes[cte.Name] = mat
+			}
+		}
 		if sub.From.Subquery != nil {
 			if _, err := ec.evalSelect(sub.From.Subquery, nil); err != nil {
 				return nil, err
