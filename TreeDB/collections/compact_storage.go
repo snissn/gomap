@@ -29,6 +29,8 @@ type TypedStorageCompactionStats struct {
 	RewriteReclaimableBytes     int64 `json:"rewrite_reclaimable_bytes,omitempty"`
 	GCReclaimableSegmentsBefore int   `json:"gc_reclaimable_segments_before,omitempty"`
 	GCReclaimableBytesBefore    int64 `json:"gc_reclaimable_bytes_before,omitempty"`
+	ColumnAssetsTotalBytes      int64 `json:"column_assets_total_bytes,omitempty"`
+	HasHiddenPinnedDebt         bool  `json:"has_hidden_pinned_debt,omitempty"`
 
 	PartsCompacted           bool  `json:"parts_compacted,omitempty"`
 	VectorIndexesRebuilt     int   `json:"vector_indexes_rebuilt,omitempty"`
@@ -387,6 +389,12 @@ func (c *Collection) planTypedStorageCompaction(ctx context.Context) (TypedStora
 	}
 	stats.GCReclaimableSegmentsBefore = gcDry.SegmentsEligible
 	stats.GCReclaimableBytesBefore = gcDry.BytesEligible
+	stats.ColumnAssetsTotalBytes = gcDry.Plan.Segments.BytesTotal
+	stats.HasHiddenPinnedDebt = gcDry.Plan.Sources.PinnedRefs > 0 ||
+		gcDry.Plan.Sources.MappedResourcePins > 0 ||
+		gcDry.Plan.Sources.PreparedRefs > 0 ||
+		gcDry.Plan.Sources.PreparedQueryRefs > 0 ||
+		gcDry.Plan.MappedResources.ActiveHandles > 0
 	stats.RemainingGCSegments = gcDry.SegmentsEligible
 	stats.RemainingGCBytes = gcDry.BytesEligible
 
@@ -752,12 +760,95 @@ func appendCollectionCompactStorageProtectedRootIDs(dst []uint64, src []uint64) 
 	return dst
 }
 
-// maintainStorageIfNeeded is registered on backenddb.DB as a debt-gated
-// storage maintenance hook so TreeDB's background storage auto-maintainer
-// automatically folds collection root overlays, compacts fragmented typed-
-// storage parts, reclaims superseded .tca segments, and runs CompactStorage
-// when debt exists.
-func (m *CollectionManager) maintainStorageIfNeeded(ctx context.Context) (bool, error) {
+// hasDirtyStorageMaintenanceState performs a fast 0-I/O check for buffered
+// collection writes or dirty native vector indexes so the outer storage
+// maintenance controller knows whether to probe even if core CommitSeq has not
+// advanced.
+func (m *CollectionManager) hasDirtyStorageMaintenanceState() bool {
+	if m == nil || m.isClosing() || m.db == nil {
+		return false
+	}
+	return m.hasPendingCheckpointWrites()
+}
+
+// planCollectionStorageMaintenance inspects collection-layer storage debt
+// (pending root overlays and typed-storage .tca part/rewrite/GC debt) without
+// mutating storage or invoking core backend CompactStoragePlan.
+func (m *CollectionManager) planCollectionStorageMaintenance(ctx context.Context) (backenddb.CollectionMaintenancePlan, error) {
+	var plan backenddb.CollectionMaintenancePlan
+	if m == nil || m.isClosing() || m.db == nil {
+		return plan, nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return plan, err
+	}
+	metas, err := m.ListCollections()
+	if err != nil {
+		if isBenignCollectionAutoMaintainError(err) {
+			return plan, nil
+		}
+		return plan, err
+	}
+	if len(metas) == 0 {
+		return plan, nil
+	}
+	if m.hasPendingRootOverlays(ctx) {
+		plan.HasPendingOverlays = true
+		plan.StructuralDebt = true
+	}
+	for _, meta := range metas {
+		if err := ctx.Err(); err != nil {
+			return plan, err
+		}
+		if meta.Options.ColumnStore == nil || !meta.Options.ColumnStore.Enabled {
+			continue
+		}
+		collection, err := m.OpenCollection(meta.Name)
+		if err != nil {
+			if isBenignCollectionAutoMaintainError(err) {
+				return plan, nil
+			}
+			return plan, err
+		}
+		tsStats, err := collection.planTypedStorageCompaction(ctx)
+		if err != nil {
+			if isBenignCollectionAutoMaintainError(err) {
+				return plan, nil
+			}
+			return plan, err
+		}
+		if !tsStats.Enabled {
+			continue
+		}
+		if tsStats.RemainingPartCompactionDebt {
+			plan.StructuralDebt = true
+		}
+		if tsStats.HasHiddenPinnedDebt {
+			plan.HasHiddenPinnedDebt = true
+		}
+		if tsStats.RemainingRewriteBytes > 0 {
+			plan.ReclaimableBytes += tsStats.RemainingRewriteBytes
+		}
+		if tsStats.RemainingGCBytes > 0 {
+			plan.ReclaimableBytes += tsStats.RemainingGCBytes
+		}
+		if tsStats.ColumnAssetsTotalBytes > 0 {
+			plan.ColumnAssetsTotalBytes += tsStats.ColumnAssetsTotalBytes
+		}
+	}
+	return plan, nil
+}
+
+// runCollectionStorageMaintenance executes collection-layer maintenance only:
+// folding root overlays, compacting/rewriting/GCing typed-storage .tca assets,
+// and checkpointing changed root descriptors. Core (*treedb.DB).CompactStorage
+// is executed exclusively by the outer background storage maintenance worker so
+// cached value-log protection and fencing always remain active.
+// Returns didWork=true ONLY when real collection-layer maintenance work occurred.
+func (m *CollectionManager) runCollectionStorageMaintenance(ctx context.Context) (bool, error) {
 	if m == nil || m.isClosing() || m.db == nil {
 		return false, nil
 	}
@@ -767,23 +858,73 @@ func (m *CollectionManager) maintainStorageIfNeeded(ctx context.Context) (bool, 
 	if err := ctx.Err(); err != nil {
 		return false, err
 	}
-	plan, err := m.CompactStoragePlan(ctx, CompactStorageOptions{Mode: backenddb.CompactStorageDefault})
+	metas, err := m.ListCollections()
 	if err != nil {
 		if isBenignCollectionAutoMaintainError(err) {
 			return false, nil
 		}
 		return false, err
 	}
-	if !hasActionableCollectionMaintenanceDebt(plan) && !m.hasPendingRootOverlays(ctx) {
+	if len(metas) == 0 {
 		return false, nil
 	}
-	if _, err := m.CompactStorage(ctx, CompactStorageOptions{Mode: backenddb.CompactStorageDefault}); err != nil {
-		if isBenignCollectionAutoMaintainError(err) {
-			return false, nil
+
+	didWork := false
+	rootResults := make([]collectionRootOverlayCompactionResult, 0, len(metas))
+	typedStorageMutatedWithoutCheckpoint := false
+	for _, meta := range metas {
+		if err := ctx.Err(); err != nil {
+			return false, err
 		}
+		collection, err := m.OpenCollection(meta.Name)
+		if err != nil {
+			if isBenignCollectionAutoMaintainError(err) && !didWork && !typedStorageMutatedWithoutCheckpoint {
+				return false, nil
+			}
+			return false, err
+		}
+		rootResult, err := collection.compactRootOverlays(ctx)
+		if err != nil {
+			if isBenignCollectionAutoMaintainError(err) && !didWork && !typedStorageMutatedWithoutCheckpoint {
+				return false, nil
+			}
+			return false, err
+		}
+		if rootResult.systemRootID != 0 || rootResult.stats.OverlayRoots > 0 {
+			didWork = true
+		}
+		rootResults = append(rootResults, rootResult)
+		if meta.Options.ColumnStore != nil && meta.Options.ColumnStore.Enabled {
+			tsStats, err := collection.compactTypedStorage(ctx, CompactStorageOptions{Mode: backenddb.CompactStorageDefault})
+			tsMutated := tsStats.PartsCompacted ||
+				tsStats.VectorIndexesRebuilt > 0 ||
+				tsStats.RewriteSegmentsRewritten > 0 ||
+				tsStats.GCSegmentsDeleted > 0
+			if err != nil {
+				if isBenignCollectionAutoMaintainError(err) && !didWork && !typedStorageMutatedWithoutCheckpoint && !tsMutated {
+					return false, nil
+				}
+				return false, err
+			}
+			if tsStats.Enabled {
+				if tsMutated {
+					didWork = true
+				}
+				if !tsStats.DurableFallbackAdvanced && (tsStats.PartsCompacted || tsStats.VectorIndexesRebuilt > 0 || tsStats.RewriteSegmentsRewritten > 0) {
+					typedStorageMutatedWithoutCheckpoint = true
+				}
+			}
+		}
+	}
+	if err := checkpointCollectionCompactStorageFoldedRoots(m.db, rootResults...); err != nil {
 		return false, err
 	}
-	return true, nil
+	if typedStorageMutatedWithoutCheckpoint {
+		if err := m.db.Checkpoint(); err != nil {
+			return false, err
+		}
+	}
+	return didWork, nil
 }
 
 func hasActionableCollectionMaintenanceDebt(plan CompactStorageStats) bool {

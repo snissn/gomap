@@ -820,7 +820,7 @@ func (db *DB) compactStorageWithOwner(ctx context.Context, opts CompactStorageOp
 	compactStorageApplyLeafGenerationIndexDebt(&initialDebt, stats.LeafGenerationGC)
 	stats.RemainingDebt = initialDebt
 	if opts.DryRun {
-		stats.Phases = append(stats.Phases, compactStorageIndexVacuumPlanPhase(initialDebt))
+		stats.Phases = append(stats.Phases, db.compactStorageIndexVacuumPlanPhase(initialDebt, owner))
 		stats.After = before
 		stats.FullyCompacted, stats.PolicyFullyCompacted, stats.ByteMinimized = compactStorageCompactionFlags(opts, initialDebt)
 		return stats, nil
@@ -1345,7 +1345,7 @@ func (db *DB) compactStorageWithOwner(ctx context.Context, opts CompactStorageOp
 	return stats, nil
 }
 
-func compactStorageIndexVacuumPlanPhase(debt CompactStorageDebt) CompactStoragePhaseStats {
+func (db *DB) compactStorageIndexVacuumPlanPhase(debt CompactStorageDebt, owner *transactionowner.Owner) CompactStoragePhaseStats {
 	phase := CompactStoragePhaseStats{Name: "index-vacuum", Reason: debt.IndexVacuumReason}
 	if !debt.IndexVacuumRequired {
 		phase.Status = CompactStoragePhaseStatusNotRequired
@@ -1354,7 +1354,7 @@ func compactStorageIndexVacuumPlanPhase(debt CompactStorageDebt) CompactStorageP
 		return phase
 	}
 	phase.Required = true
-	if runtime.GOOS == "windows" {
+	if runtime.GOOS == "windows" || owner != nil || (db != nil && (db.privateCOWOwner != nil || db.nativeSemanticActive.Load())) {
 		phase.Status = CompactStoragePhaseStatusUnsupported
 		phase.Reason = ErrVacuumUnsupported.Error()
 		phase.Skipped = true

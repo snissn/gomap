@@ -301,3 +301,667 @@ func TestCompactStorageDidWork(t *testing.T) {
 		t.Fatal("executed leaf-generation pack must report compaction work")
 	}
 }
+
+func makeMockStoragePlan(totalBytes, reclaimableBytes int64) CompactStorageStats {
+	return CompactStorageStats{
+		Before: []CompactStorageUsage{
+			{Name: "index", Bytes: totalBytes / 3},
+			{Name: "leaf_vlog", Bytes: totalBytes / 3},
+			{Name: "value_vlog", Bytes: totalBytes - 2*(totalBytes/3)},
+		},
+		RemainingDebt: CompactStorageDebt{
+			LeafGCGenerations: 1,
+			LeafGCBytes:       reclaimableBytes,
+		},
+	}
+}
+
+func TestBackgroundStorageCompaction_ZeroWorkFixedPointAcross53IdleTicks(t *testing.T) {
+	// Also verify edge cases of assessBgStorageDebt (empty DB and D >= P).
+	emptyAssess := assessBgStorageDebt(CompactStorageStats{}, treedbdb.CollectionMaintenancePlan{})
+	if emptyAssess.band != bgStorageBandConverged || emptyAssess.bloatRatio != 1.0 {
+		t.Fatalf("empty DB assessment: got band=%d ratio=%v, want band=0 ratio=1.0", emptyAssess.band, emptyAssess.bloatRatio)
+	}
+	overAssess := assessBgStorageDebt(makeMockStoragePlan(10<<20, 12<<20), treedbdb.CollectionMaintenancePlan{})
+	if overAssess.band != bgStorageBandBloated || overAssess.bloatRatio < defaultBgCompactBand2Ratio {
+		t.Fatalf("D >= P assessment: got band=%d ratio=%v, want band=2", overAssess.band, overAssess.bloatRatio)
+	}
+
+	dir := t.TempDir()
+	db, err := Open(Options{
+		Dir:                                 dir,
+		BackgroundIndexVacuumInterval:       -1,
+		BackgroundStorageCompactionInterval: time.Hour,
+	})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+
+	now := time.Unix(1_700_000_000, 0)
+	var planCalls atomic.Int32
+	var compactCalls atomic.Int32
+
+	w := &db.bgStorageMaintain
+	w.nowFn = func() time.Time { return now }
+	w.planCoreFn = func(ctx context.Context, _ *DB, opts CompactStorageOptions) (CompactStorageStats, error) {
+		planCalls.Add(1)
+		// 100 MiB total, 1 MiB reclaimable (~1.01x, < 16 MiB) => Band 0 Converged.
+		return makeMockStoragePlan(100<<20, 1<<20), nil
+	}
+	w.compactCoreFn = func(ctx context.Context, _ *DB, opts CompactStorageOptions) (CompactStorageStats, error) {
+		compactCalls.Add(1)
+		return CompactStorageStats{}, nil
+	}
+
+	for tick := 0; tick < 53; tick++ {
+		now = now.Add(10 * time.Minute)
+		compacted, err := w.runOnceMode(context.Background(), db, true)
+		if err != nil {
+			t.Fatalf("tick %d: %v", tick, err)
+		}
+		if compacted {
+			t.Fatalf("tick %d: converged DB must not report compaction", tick)
+		}
+	}
+
+	if got := planCalls.Load(); got != 1 {
+		t.Fatalf("expected exactly 1 plan call across 53 idle ticks (0-I/O dirty gate), got %d", got)
+	}
+	if got := compactCalls.Load(); got != 0 {
+		t.Fatalf("expected 0 compact calls across 53 idle ticks, got %d", got)
+	}
+	stats := db.Stats()
+	if stats["treedb.bg_storage_compact.compactions"] != "0" {
+		t.Fatalf("expected compactions=0, got %q", stats["treedb.bg_storage_compact.compactions"])
+	}
+	if stats["treedb.bg_storage_compact.band"] != "0" {
+		t.Fatalf("expected band=0, got %q", stats["treedb.bg_storage_compact.band"])
+	}
+}
+
+func TestBackgroundStorageCompaction_Band1QuickVsBand2Full(t *testing.T) {
+	dir := t.TempDir()
+	db, err := Open(Options{
+		Dir:                                 dir,
+		BackgroundIndexVacuumInterval:       -1,
+		BackgroundStorageCompactionInterval: time.Hour,
+	})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+
+	now := time.Unix(1_700_000_000, 0)
+	var currentPlan CompactStorageStats
+	var lastMode CompactStorageMode
+
+	w := &db.bgStorageMaintain
+	w.nowFn = func() time.Time { return now }
+	w.planCoreFn = func(ctx context.Context, _ *DB, opts CompactStorageOptions) (CompactStorageStats, error) {
+		return currentPlan, nil
+	}
+	w.compactCoreFn = func(ctx context.Context, _ *DB, opts CompactStorageOptions) (CompactStorageStats, error) {
+		lastMode = opts.Mode
+		return CompactStorageStats{
+			LeafGenerationGC: treedbdb.LeafGenerationGCStats{
+				GenerationsDeleted: 1,
+				BytesDeleted:       currentPlan.RemainingDebt.LeafGCBytes,
+			},
+		}, nil
+	}
+
+	// Band 1 (Moderate): 100 MiB total, 12 MiB reclaimable (1.136x) -> Quick.
+	currentPlan = makeMockStoragePlan(100<<20, 12<<20)
+	compacted, err := w.runOnceMode(context.Background(), db, true)
+	if err != nil || !compacted {
+		t.Fatalf("Band 1 pass: compacted=%v err=%v", compacted, err)
+	}
+	if lastMode != CompactStorageQuick {
+		t.Fatalf("Band 1 mode: got %q, want %q", lastMode, CompactStorageQuick)
+	}
+	if got := db.Stats()["treedb.bg_storage_compact.band"]; got != "1" {
+		t.Fatalf("expected band=1, got %q", got)
+	}
+
+	// Band 2 (Bloated by ratio): 817 MiB total, 223 MiB reclaimable (1.375x) -> Full.
+	now = now.Add(10 * time.Minute)
+	currentPlan = makeMockStoragePlan(817<<20, 223<<20)
+	compacted, err = w.runOnceMode(context.Background(), db, true)
+	if err != nil || !compacted {
+		t.Fatalf("Band 2 ratio pass: compacted=%v err=%v", compacted, err)
+	}
+	if lastMode != CompactStorageFull {
+		t.Fatalf("Band 2 ratio mode: got %q, want %q", lastMode, CompactStorageFull)
+	}
+	if got := db.Stats()["treedb.bg_storage_compact.band"]; got != "2" {
+		t.Fatalf("expected band=2, got %q", got)
+	}
+
+	// Band 2 (Bloated by absolute bytes): 2000 MiB total, 130 MiB reclaimable (1.069x, >= 128 MiB) -> Full.
+	now = now.Add(10 * time.Minute)
+	currentPlan = makeMockStoragePlan(2000<<20, 130<<20)
+	compacted, err = w.runOnceMode(context.Background(), db, true)
+	if err != nil || !compacted {
+		t.Fatalf("Band 2 bytes pass: compacted=%v err=%v", compacted, err)
+	}
+	if lastMode != CompactStorageFull {
+		t.Fatalf("Band 2 bytes mode: got %q, want %q", lastMode, CompactStorageFull)
+	}
+}
+
+func TestBackgroundStorageCompaction_ContinuousWriteBacklogMaxDeferralBypass(t *testing.T) {
+	dir := t.TempDir()
+	db, err := Open(Options{
+		Dir:                                 dir,
+		BackgroundIndexVacuumInterval:       -1,
+		BackgroundStorageCompactionInterval: time.Hour,
+	})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+
+	now := time.Unix(1_700_000_000, 0)
+	var currentPlan CompactStorageStats
+	var compactCalls atomic.Int32
+	var lastMode CompactStorageMode
+
+	w := &db.bgStorageMaintain
+	w.nowFn = func() time.Time { return now }
+	w.maxBacklogDeferrals = 3
+	w.maxBacklogDeferAge = 2 * time.Minute
+	w.queueBacklogFn = func(_ *DB) int64 { return 64 << 10 } // continuous backlog > 0
+	w.planCoreFn = func(ctx context.Context, _ *DB, opts CompactStorageOptions) (CompactStorageStats, error) {
+		return currentPlan, nil
+	}
+	w.compactCoreFn = func(ctx context.Context, _ *DB, opts CompactStorageOptions) (CompactStorageStats, error) {
+		compactCalls.Add(1)
+		lastMode = opts.Mode
+		return CompactStorageStats{
+			LeafGenerationGC: treedbdb.LeafGenerationGCStats{
+				GenerationsDeleted: 1,
+				BytesDeleted:       currentPlan.RemainingDebt.LeafGCBytes,
+			},
+		}, nil
+	}
+
+	// Band 1 (Moderate): must defer politely even past deferral ceiling.
+	currentPlan = makeMockStoragePlan(100<<20, 12<<20)
+	for i := 0; i < 5; i++ {
+		now = now.Add(time.Minute)
+		compacted, err := w.runOnceMode(context.Background(), db, true)
+		if err != nil || compacted {
+			t.Fatalf("Band 1 under backlog tick %d: compacted=%v err=%v", i, compacted, err)
+		}
+	}
+	if got := compactCalls.Load(); got != 0 {
+		t.Fatalf("expected Band 1 to stay polite under continuous backlog, got %d compactions", got)
+	}
+
+	// Reset deferral state and switch to Band 2 (Bloated): first 3 ticks defer,
+	// 4th tick bypasses backlog deferral and runs CompactStorageFull.
+	w.stateMu.Lock()
+	w.backlogDeferCount = 0
+	w.backlogDeferSince = time.Time{}
+	w.stateMu.Unlock()
+
+	currentPlan = makeMockStoragePlan(817<<20, 223<<20)
+	for i := 0; i < 3; i++ {
+		now = now.Add(10 * time.Second)
+		compacted, err := w.runOnceMode(context.Background(), db, true)
+		if err != nil || compacted {
+			t.Fatalf("Band 2 initial deferral %d: compacted=%v err=%v", i, compacted, err)
+		}
+	}
+	if got := compactCalls.Load(); got != 0 {
+		t.Fatalf("expected Band 2 to defer before ceiling, got %d compactions", got)
+	}
+
+	now = now.Add(10 * time.Second)
+	compacted, err := w.runOnceMode(context.Background(), db, true)
+	if err != nil || !compacted {
+		t.Fatalf("Band 2 forced admission: compacted=%v err=%v", compacted, err)
+	}
+	if got := compactCalls.Load(); got != 1 || lastMode != CompactStorageFull {
+		t.Fatalf("expected 1 CompactStorageFull forced pass, got calls=%d mode=%q", got, lastMode)
+	}
+}
+
+func TestBackgroundStorageCompaction_DebouncedWriteVolumeKick(t *testing.T) {
+	dir := t.TempDir()
+	db, err := Open(Options{
+		Dir:                                 dir,
+		BackgroundIndexVacuumInterval:       -1,
+		BackgroundStorageCompactionInterval: time.Hour,
+	})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+
+	kicked := make(chan struct{}, 1)
+	w := &db.bgStorageMaintain
+	w.stateMu.Lock()
+	w.writeKickThresholdBytes = 1024
+	w.writeQuietWindow = 40 * time.Millisecond
+	w.planCoreFn = func(ctx context.Context, _ *DB, opts CompactStorageOptions) (CompactStorageStats, error) {
+		select {
+		case kicked <- struct{}{}:
+		default:
+		}
+		return makeMockStoragePlan(100<<20, 0), nil
+	}
+	w.stateMu.Unlock()
+
+	// Write a burst exceeding 1024 bytes and checkpoint so published write bytes advance.
+	val := bytes.Repeat([]byte("w"), 4096)
+	for i := 0; i < 8; i++ {
+		if err := db.Set([]byte(fmt.Sprintf("kick-%02d", i)), val); err != nil {
+			t.Fatalf("Set: %v", err)
+		}
+	}
+	if err := db.Checkpoint(); err != nil {
+		t.Fatalf("Checkpoint: %v", err)
+	}
+
+	select {
+	case <-kicked:
+	case <-time.After(3 * time.Second):
+		t.Fatal("expected debounced write-volume kick to trigger after quiet window")
+	}
+}
+
+func TestBackgroundStorageCompaction_IrreducibleDebtExponentialBackoff(t *testing.T) {
+	dir := t.TempDir()
+	db, err := Open(Options{
+		Dir:                                 dir,
+		BackgroundIndexVacuumInterval:       -1,
+		BackgroundStorageCompactionInterval: time.Hour,
+	})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+
+	now := time.Unix(1_700_000_000, 0)
+	var planCalls atomic.Int32
+	var compactCalls atomic.Int32
+	reclaimSucceeds := false
+
+	w := &db.bgStorageMaintain
+	w.nowFn = func() time.Time { return now }
+	w.planCoreFn = func(ctx context.Context, _ *DB, opts CompactStorageOptions) (CompactStorageStats, error) {
+		planCalls.Add(1)
+		return makeMockStoragePlan(800<<20, 200<<20), nil
+	}
+	w.compactCoreFn = func(ctx context.Context, _ *DB, opts CompactStorageOptions) (CompactStorageStats, error) {
+		compactCalls.Add(1)
+		if !reclaimSucceeds {
+			// Simulate pinned snapshot/iterator: 0 work done, full debt remains.
+			return CompactStorageStats{
+				RemainingDebt: CompactStorageDebt{
+					LeafGCGenerations: 1,
+					LeafGCBytes:       200 << 20,
+				},
+			}, nil
+		}
+		return CompactStorageStats{
+			LeafGenerationGC: treedbdb.LeafGenerationGCStats{
+				GenerationsDeleted: 1,
+				BytesDeleted:       200 << 20,
+			},
+		}, nil
+	}
+
+	// Pass 1 at t=0 -> no progress -> streak=1, backoff=10m (until t+10m).
+	compacted, err := w.runOnceMode(context.Background(), db, true)
+	if err != nil || compacted {
+		t.Fatalf("pass 1: compacted=%v err=%v", compacted, err)
+	}
+	if compactCalls.Load() != 1 || w.compactions.Load() != 0 {
+		t.Fatalf("pass 1: expected compactCalls=1 compactions=0, got calls=%d compactions=%d", compactCalls.Load(), w.compactions.Load())
+	}
+	if w.noProgressStreakAtomic.Load() != 1 || w.backoffUntilUnix.Load() != now.Add(10*time.Minute).Unix() {
+		t.Fatalf("pass 1 backoff mismatch: streak=%d until=%d", w.noProgressStreakAtomic.Load(), w.backoffUntilUnix.Load())
+	}
+
+	// Tick at t+5m -> suppressed by 10m backoff (0 plans, 0 compactions).
+	now = now.Add(5 * time.Minute)
+	_, _ = w.runOnceMode(context.Background(), db, true)
+	if planCalls.Load() != 1 || compactCalls.Load() != 1 {
+		t.Fatalf("t+5m should be suppressed by backoff: plans=%d compacts=%d", planCalls.Load(), compactCalls.Load())
+	}
+
+	// Tick at t+10m -> backoff expired -> pass 2 fails -> streak=2, backoff=20m (until t+30m).
+	now = now.Add(5 * time.Minute)
+	_, _ = w.runOnceMode(context.Background(), db, true)
+	if compactCalls.Load() != 2 || w.noProgressStreakAtomic.Load() != 2 || w.backoffUntilUnix.Load() != now.Add(20*time.Minute).Unix() {
+		t.Fatalf("pass 2 backoff mismatch: calls=%d streak=%d until=%d", compactCalls.Load(), w.noProgressStreakAtomic.Load(), w.backoffUntilUnix.Load())
+	}
+
+	// Tick at t+25m -> suppressed by 20m backoff.
+	now = now.Add(15 * time.Minute)
+	_, _ = w.runOnceMode(context.Background(), db, true)
+	if compactCalls.Load() != 2 {
+		t.Fatalf("t+25m should be suppressed by 20m backoff: calls=%d", compactCalls.Load())
+	}
+
+	// Tick at t+30m -> pass 3 fails -> streak=3, backoff=40m.
+	now = now.Add(5 * time.Minute)
+	_, _ = w.runOnceMode(context.Background(), db, true)
+	if compactCalls.Load() != 3 || w.noProgressStreakAtomic.Load() != 3 || w.backoffUntilUnix.Load() != now.Add(40*time.Minute).Unix() {
+		t.Fatalf("pass 3 backoff mismatch: calls=%d streak=%d until=%d", compactCalls.Load(), w.noProgressStreakAtomic.Load(), w.backoffUntilUnix.Load())
+	}
+
+	// Tick at t+70m -> pin released, reclaim succeeds -> compactions=1, streak=0, backoff cleared.
+	now = now.Add(40 * time.Minute)
+	reclaimSucceeds = true
+	compacted, err = w.runOnceMode(context.Background(), db, true)
+	if err != nil || !compacted {
+		t.Fatalf("pass 4 recovery: compacted=%v err=%v", compacted, err)
+	}
+	if w.compactions.Load() != 1 || w.noProgressStreakAtomic.Load() != 0 || w.backoffUntilUnix.Load() != 0 {
+		t.Fatalf("recovery state mismatch: compactions=%d streak=%d until=%d", w.compactions.Load(), w.noProgressStreakAtomic.Load(), w.backoffUntilUnix.Load())
+	}
+}
+
+func TestBackgroundStorageCompaction_CoordinatorHookSingleExecutor(t *testing.T) {
+	dir := t.TempDir()
+	db, err := Open(Options{
+		Dir:                                 dir,
+		BackgroundIndexVacuumInterval:       -1,
+		BackgroundStorageCompactionInterval: time.Hour,
+	})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+
+	var hookPlanCalls atomic.Int32
+	var hookRunCalls atomic.Int32
+	var coreCompactCalls atomic.Int32
+	hookHasOverlay := true
+	hookDidWork := true
+
+	unreg := db.backend.RegisterStorageMaintenanceCoordinatorHook("test-coord", treedbdb.StorageMaintenanceCoordinatorHook{
+		HasDirtyState: func() bool { return hookHasOverlay },
+		PlanCollectionMaintenance: func(ctx context.Context) (treedbdb.CollectionMaintenancePlan, error) {
+			hookPlanCalls.Add(1)
+			return treedbdb.CollectionMaintenancePlan{
+				HasPendingOverlays: hookHasOverlay,
+				StructuralDebt:     hookHasOverlay,
+			}, nil
+		},
+		RunCollectionMaintenance: func(ctx context.Context) (bool, error) {
+			hookRunCalls.Add(1)
+			return hookDidWork, nil
+		},
+	})
+	defer unreg()
+
+	w := &db.bgStorageMaintain
+	w.planCoreFn = func(ctx context.Context, _ *DB, opts CompactStorageOptions) (CompactStorageStats, error) {
+		return makeMockStoragePlan(100<<20, 0), nil
+	}
+	w.compactCoreFn = func(ctx context.Context, _ *DB, opts CompactStorageOptions) (CompactStorageStats, error) {
+		coreCompactCalls.Add(1)
+		return CompactStorageStats{}, nil
+	}
+
+	// Pass 1: collection has overlay work and returns didWork=true -> outer
+	// controller runs collection hook AND single core CompactStorage pass.
+	compacted, err := w.runOnceMode(context.Background(), db, true)
+	if err != nil || !compacted {
+		t.Fatalf("coord pass 1: compacted=%v err=%v", compacted, err)
+	}
+	if hookPlanCalls.Load() != 1 || hookRunCalls.Load() != 1 || coreCompactCalls.Load() != 1 {
+		t.Fatalf("expected 1 plan, 1 hook run, 1 core compact; got plan=%d hook=%d core=%d",
+			hookPlanCalls.Load(), hookRunCalls.Load(), coreCompactCalls.Load())
+	}
+	if w.compactions.Load() != 1 {
+		t.Fatalf("expected compactions=1, got %d", w.compactions.Load())
+	}
+
+	// Pass 2: collection returns didWork=false and core returns 0 work ->
+	// compactions MUST NOT increment!
+	hookDidWork = false
+	compacted, err = w.runOnceMode(context.Background(), db, true)
+	if err != nil || compacted {
+		t.Fatalf("coord pass 2 (0 work): compacted=%v err=%v", compacted, err)
+	}
+	if w.compactions.Load() != 1 {
+		t.Fatalf("expected compactions to remain 1 on 0-work pass, got %d", w.compactions.Load())
+	}
+}
+
+func TestBackgroundStorageCompaction_DebounceCoalescingAndMaxWaitCap(t *testing.T) {
+	dir := t.TempDir()
+	db, err := Open(Options{
+		Dir:                                 dir,
+		BackgroundIndexVacuumInterval:       -1,
+		BackgroundStorageCompactionInterval: time.Hour,
+	})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+
+	kicked := make(chan time.Time, 8)
+	w := &db.bgStorageMaintain
+	w.stateMu.Lock()
+	w.writeKickThresholdBytes = 1024
+	w.writeQuietWindow = 120 * time.Millisecond
+	w.writeKickMaxWait = 250 * time.Millisecond
+	w.planCoreFn = func(ctx context.Context, _ *DB, opts CompactStorageOptions) (CompactStorageStats, error) {
+		select {
+		case kicked <- time.Now():
+		default:
+		}
+		return makeMockStoragePlan(100<<20, 0), nil
+	}
+	w.stateMu.Unlock()
+
+	// Continuously write every 40ms (< 120ms quiet window) for up to 1s.
+	// Without the max-wait cap, each write would postpone the debounce forever;
+	// with writeKickMaxWait=250ms, the kick must still fire promptly.
+	start := time.Now()
+	val := bytes.Repeat([]byte("c"), 4096)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for i := 0; i < 15; i++ {
+			select {
+			case <-kicked:
+				// Re-send so outer select observes it.
+				kicked <- time.Now()
+				return
+			default:
+			}
+			_ = db.Set([]byte(fmt.Sprintf("periodic-%02d", i)), val)
+			_ = db.Checkpoint()
+			time.Sleep(40 * time.Millisecond)
+		}
+	}()
+
+	select {
+	case firedAt := <-kicked:
+		if elapsed := firedAt.Sub(start); elapsed > 2*time.Second {
+			t.Fatalf("debounce max-wait cap fired too late: %v", elapsed)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("periodic writes (< quietWindow) starved debounced write-volume kick")
+	}
+	<-done
+}
+
+func TestBackgroundStorageCompaction_CleanLatchInvalidatedByLateCoordinatorRegistration(t *testing.T) {
+	dir := t.TempDir()
+	db, err := Open(Options{
+		Dir:                                 dir,
+		BackgroundIndexVacuumInterval:       -1,
+		BackgroundStorageCompactionInterval: time.Hour,
+	})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+
+	var planCalls atomic.Int32
+	w := &db.bgStorageMaintain
+	w.stateMu.Lock()
+	w.planCoreFn = func(ctx context.Context, _ *DB, opts CompactStorageOptions) (CompactStorageStats, error) {
+		planCalls.Add(1)
+		return makeMockStoragePlan(100<<20, 0), nil
+	}
+	w.stateMu.Unlock()
+
+	// Tick 1 latches clean; tick 2 hits 0-I/O dirty gate (still 1 plan call).
+	if _, err := w.runOnceMode(context.Background(), db, true); err != nil {
+		t.Fatalf("tick 1: %v", err)
+	}
+	if _, err := w.runOnceMode(context.Background(), db, true); err != nil {
+		t.Fatalf("tick 2: %v", err)
+	}
+	if got := planCalls.Load(); got != 1 {
+		t.Fatalf("expected 1 plan call before late registration, got %d", got)
+	}
+
+	// Late registration of a coordinator hook must bump coordinatorEpoch and
+	// invalidate the clean latch even with zero commits/flushes.
+	var coordPlanCalls atomic.Int32
+	unreg := db.backend.RegisterStorageMaintenanceCoordinatorHook("late-mgr", treedbdb.StorageMaintenanceCoordinatorHook{
+		PlanCollectionMaintenance: func(ctx context.Context) (treedbdb.CollectionMaintenancePlan, error) {
+			coordPlanCalls.Add(1)
+			return treedbdb.CollectionMaintenancePlan{}, nil
+		},
+	})
+	defer unreg()
+
+	if _, err := w.runOnceMode(context.Background(), db, true); err != nil {
+		t.Fatalf("tick 3 after late registration: %v", err)
+	}
+	if got := coordPlanCalls.Load(); got != 1 {
+		t.Fatalf("expected late coordinator hook to be planned after registration, got %d calls", got)
+	}
+	if got := planCalls.Load(); got != 2 {
+		t.Fatalf("expected clean latch invalidation to run core plan again, got %d calls", got)
+	}
+}
+
+func TestBackgroundStorageCompaction_StructuralNoProgressAndIndependentCoreBackoff(t *testing.T) {
+	dir := t.TempDir()
+	db, err := Open(Options{
+		Dir:                                 dir,
+		BackgroundIndexVacuumInterval:       -1,
+		BackgroundStorageCompactionInterval: time.Hour,
+	})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+
+	now := time.Unix(1_700_000_000, 0)
+	hookDidWork := false
+	coreDebt := int64(0)
+
+	unreg := db.backend.RegisterStorageMaintenanceCoordinatorHook("struct-test", treedbdb.StorageMaintenanceCoordinatorHook{
+		PlanCollectionMaintenance: func(ctx context.Context) (treedbdb.CollectionMaintenancePlan, error) {
+			return treedbdb.CollectionMaintenancePlan{
+				HasPendingOverlays: true,
+				StructuralDebt:     true,
+			}, nil
+		},
+		RunCollectionMaintenance: func(ctx context.Context) (bool, error) {
+			return hookDidWork, nil
+		},
+	})
+	defer unreg()
+
+	w := &db.bgStorageMaintain
+	w.stateMu.Lock()
+	w.nowFn = func() time.Time { return now }
+	w.planCoreFn = func(ctx context.Context, _ *DB, opts CompactStorageOptions) (CompactStorageStats, error) {
+		return makeMockStoragePlan(800<<20, coreDebt), nil
+	}
+	w.compactCoreFn = func(ctx context.Context, _ *DB, opts CompactStorageOptions) (CompactStorageStats, error) {
+		// Core makes zero progress (pinned debt remains).
+		return CompactStorageStats{
+			RemainingDebt: CompactStorageDebt{
+				LeafGCGenerations: 1,
+				LeafGCBytes:       coreDebt,
+			},
+		}, nil
+	}
+	w.stateMu.Unlock()
+
+	// Case 1: Structural-only debt with hookDidWork=false must arm backoff (no spin).
+	if _, err := w.runOnceMode(context.Background(), db, true); err != nil {
+		t.Fatalf("structural no-progress: %v", err)
+	}
+	if w.noProgressStreakAtomic.Load() != 1 || w.backoffUntilUnix.Load() == 0 {
+		t.Fatalf("expected structural no-progress to arm backoff, got streak=%d until=%d",
+			w.noProgressStreakAtomic.Load(), w.backoffUntilUnix.Load())
+	}
+
+	// Case 2: Folding an overlay (hookDidWork=true) must NOT clear backoff when
+	// unrelated core debt (200 MiB) made zero progress!
+	now = now.Add(15 * time.Minute)
+	hookDidWork = true
+	coreDebt = 200 << 20
+	if _, err := w.runOnceMode(context.Background(), db, true); err != nil {
+		t.Fatalf("overlay work with pinned core debt: %v", err)
+	}
+	if w.noProgressStreakAtomic.Load() != 2 || w.backoffUntilUnix.Load() != now.Add(20*time.Minute).Unix() {
+		t.Fatalf("expected pinned core debt to advance backoff despite overlay work, got streak=%d until=%d",
+			w.noProgressStreakAtomic.Load(), w.backoffUntilUnix.Load())
+	}
+}
+
+func TestBackgroundStorageCompaction_E2E_COWIndexVacuumUnsupportedNoSpin(t *testing.T) {
+	dir := t.TempDir()
+	db, err := Open(Options{
+		Dir:                                 dir,
+		MemtableMode:                        "cow_btree",
+		BackgroundIndexVacuumInterval:       -1,
+		BackgroundStorageCompactionInterval: time.Hour,
+	})
+	if err != nil {
+		t.Fatalf("Open cow_btree: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+
+	// Write and checkpoint real data, then verify CompactStoragePlan marks
+	// index-vacuum as Unsupported (or NotRequired), never Planned, and autonomous
+	// ticks converge to 0 compactions across idle ticks.
+	val := bytes.Repeat([]byte("v"), 4096)
+	for i := 0; i < 32; i++ {
+		if err := db.Set([]byte(fmt.Sprintf("cow-%03d", i)), val); err != nil {
+			t.Fatalf("Set: %v", err)
+		}
+	}
+	if err := db.Checkpoint(); err != nil {
+		t.Fatalf("Checkpoint: %v", err)
+	}
+
+	plan, err := db.CompactStoragePlan(context.Background(), CompactStorageOptions{Mode: CompactStorageDefault})
+	if err != nil {
+		t.Fatalf("CompactStoragePlan: %v", err)
+	}
+	for _, ph := range plan.Phases {
+		if ph.Name == "index-vacuum" && ph.Status == CompactStoragePhaseStatusPlanned {
+			t.Fatalf("cow_btree CompactStoragePlan must not mark index-vacuum as Planned: %+v", ph)
+		}
+	}
+
+	// Run 5 autonomous idle ticks: must converge cleanly with 0 spin.
+	for i := 0; i < 5; i++ {
+		compacted, err := db.bgStorageMaintain.runOnceMode(context.Background(), db, true)
+		if err != nil {
+			t.Fatalf("tick %d: %v", i, err)
+		}
+		if i > 0 && compacted {
+			t.Fatalf("tick %d: cow_btree idle DB must not spin", i)
+		}
+	}
+}

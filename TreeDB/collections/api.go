@@ -2116,7 +2116,11 @@ func newCollectionManager(database *backenddb.DB, opts collectionManagerOptions)
 		}
 		if opts.registerBackendHooks {
 			manager.commandWALRawUnregister = database.RegisterCommandWALRawPublishBarrier(manager.flushPendingCommandWALBeforeRawPublish)
-			manager.storageMaintainUnregister = database.RegisterStorageMaintenanceHook("collections", manager.maintainStorageIfNeeded)
+			manager.storageMaintainUnregister = database.RegisterStorageMaintenanceCoordinatorHook("collections", backenddb.StorageMaintenanceCoordinatorHook{
+				HasDirtyState:             manager.hasDirtyStorageMaintenanceState,
+				PlanCollectionMaintenance: manager.planCollectionStorageMaintenance,
+				RunCollectionMaintenance:  manager.runCollectionStorageMaintenance,
+			})
 			manager.closeUnregister = database.RegisterCloseHookBefore(manager.closeForBackend)
 		}
 	}
