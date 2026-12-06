@@ -1129,9 +1129,17 @@ func newReplayInlineAppenderWithNextRID(db *DB, segments []logSegment, nextRID u
 		maxSegmentBytes = int64(^uint32(0)) - 4
 	}
 	layout := resolveStorageLayout(db.dir)
+	leafStartSeq := maxRewriteLaneSeq(segments, rewriteLeafLogLaneID)
+	if remoteMax := db.RemoteValueLogMaxSeqByLane(); len(remoteMax) > 0 {
+		if seq, ok := remoteMax[0]; ok && seq > maxLane0Seq {
+			maxLane0Seq = seq
+		}
+		if seq, ok := remoteMax[rewriteLeafLogLaneID]; ok && seq > leafStartSeq {
+			leafStartSeq = seq
+		}
+	}
 	writer := newRewriteWriter(layout.valueVLogDir, 0, maxLane0Seq, maxSegmentBytes, db.valueLogIdentityPins)
 	writer.cipher = db.frameCipher
-	leafStartSeq := maxRewriteLaneSeq(segments, rewriteLeafLogLaneID)
 	writer.ConfigureLeafLog(layout.leafVLogDir, rewriteLeafLogLaneID, leafStartSeq)
 	writer.setLeafPageLogSeqAllocator(newLeafLogSeqAllocator(leafStartSeq))
 	writer.blockCompression = db.valueLogCompression != ValueLogCompressionOff

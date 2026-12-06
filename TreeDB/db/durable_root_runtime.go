@@ -1435,9 +1435,15 @@ func (db *DB) captureRegisteredDurableValueLogResourcesWithMetadataV1(references
 	defer func() { retErr = errors.Join(retErr, db.retainResourceCleanupError(db.valueLogManager.Release(set))) }()
 	var fileIDScratch [8]uint32
 	fileIDs := sortedDurableResourceFileIDs(references, fileIDScratch[:])
+	localFileIDs := fileIDs[:0]
 	required := make([]rootpublication.ReachabilityField, 0, 2)
 	var requiresValueLog, requiresOuterLeafRaw bool
 	for _, fileID := range fileIDs {
+		file := set.Files[fileID]
+		if db.allowHybridRemoteReadWrite && file != nil && file.IsRemote() && !file.IsZombie.Load() {
+			continue
+		}
+		localFileIDs = append(localFileIDs, fileID)
 		lane, _ := valuelog.DecodeFileID(fileID)
 		if lane == valuelog.ReservedLeafLogLaneID {
 			requiresOuterLeafRaw = true
@@ -1445,6 +1451,10 @@ func (db *DB) captureRegisteredDurableValueLogResourcesWithMetadataV1(references
 			requiresValueLog = true
 		}
 	}
+	if len(localFileIDs) == 0 {
+		return nil, nil
+	}
+	fileIDs = localFileIDs
 	if requiresValueLog {
 		required = append(required, rootpublication.ReachabilityValueLogPointer)
 	}
@@ -3234,7 +3244,7 @@ func (db *DB) registerDurableManifestValueLogSegmentsV1(entries []rootpublicatio
 		if err != nil || diagnosticPath != entry.DiagnosticPath {
 			return fmt.Errorf("%w: %s file %d path %q differs from canonical namespace %q", rootpublication.ErrResourceConflict, entry.Kind, fileID, entry.DiagnosticPath, diagnosticPath)
 		}
-		if db.readOnly && db.valueLogManager.HasRemoteSegment(fileID) {
+		if db.remoteValueLogSegmentsAdmitted() && db.valueLogManager.HasRemoteSegment(fileID) {
 			continue
 		}
 		if err := db.valueLogManager.RegisterSegment(path, fileID); err != nil {
@@ -3313,7 +3323,7 @@ func (db *DB) validateDurableDependencyEntriesWithMetadataV1(entries []rootpubli
 			reachability = rootpublication.ReachabilityOuterLeafRawPointer
 			logicalLane = "db/outer-leaf-raw"
 		case rootpublication.ResourceOuterLeafPack:
-			if db.readOnly {
+			if db.remoteValueLogSegmentsAdmitted() {
 				fileID64, err := strconv.ParseUint(entry.ResourceID, 10, 32)
 				if err != nil || fileID64 == 0 || entry.Generation != fileID64 {
 					return nil, fmt.Errorf("%w: invalid %s resource identity %q/%d", rootpublication.ErrUnresolvedResource, entry.Kind, entry.ResourceID, entry.Generation)
@@ -3358,7 +3368,7 @@ func (db *DB) validateDurableDependencyEntriesWithMetadataV1(entries []rootpubli
 			return nil, fmt.Errorf("%w: file %d namespace does not match durable kind %q", rootpublication.ErrResourceConflict, fileID, entry.Kind)
 		}
 		file := set.Files[fileID]
-		if db.readOnly && file != nil && file.IsRemote() && !file.IsZombie.Load() {
+		if db.remoteValueLogSegmentsAdmitted() && file != nil && file.IsRemote() && !file.IsZombie.Load() {
 			diagnosticPath, err := durableDiagnosticPathV1(db.dir, file.Path)
 			if err != nil || diagnosticPath != entry.DiagnosticPath {
 				return nil, fmt.Errorf("%w: %s file %d path differs from manifest", rootpublication.ErrResourceConflict, entry.Kind, fileID)

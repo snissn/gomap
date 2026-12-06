@@ -267,7 +267,7 @@ func openReadOnly(opts Options) (result *DB, retErr error) {
 	if opts.IndexOuterLeavesInValueLog {
 		manifest, selectedExact, err := db.loadSelectedDurableLeafGenerationManifest()
 		if err == nil && !selectedExact {
-			manifest, err = loadOrCreateLeafGenerationManifestWithStore(layout.leafVLogDir, db.meta.CommitSeq, true, db.leafGenerationManifestStore)
+			manifest, err = loadOrCreateLeafGenerationManifestWithStoreAndRemote(layout.leafVLogDir, db.meta.CommitSeq, true, db.leafGenerationManifestStore, db.valueLogManager)
 		}
 		if err != nil {
 			return nil, err
@@ -372,6 +372,21 @@ func registerRemoteValueLogSegments(vm *valuelog.Manager, dbDir string, segs []R
 		}
 		if err := vm.RegisterRemoteReadOnlySegment(fileID, canonicalPath, seg.Size, seg.Reader, seg.Closer); err != nil {
 			return err
+		}
+	}
+	return nil
+}
+
+func validateHybridRemoteSegmentSeqHeadroom(vm *valuelog.Manager) error {
+	if vm == nil {
+		return nil
+	}
+	for lane, maxSeq := range vm.RemoteMaxSeqByLane() {
+		if maxSeq == ^uint32(0) {
+			return fmt.Errorf("treedb: hybrid remote segment lane %d seq %d has no local headroom: %w", lane, maxSeq, valuelog.ErrSegmentIDRange)
+		}
+		if _, err := valuelog.EncodeFileID(lane, maxSeq+1); err != nil {
+			return fmt.Errorf("treedb: hybrid remote segment lane %d seq %d has no local headroom: %w", lane, maxSeq, err)
 		}
 	}
 	return nil
@@ -609,7 +624,7 @@ func openReadOnlyNoLockWithRegistryV6(opts Options, valueLogIdentityPins *rootpu
 	if opts.IndexOuterLeavesInValueLog {
 		manifest, selectedExact, err := db.loadSelectedDurableLeafGenerationManifest()
 		if err == nil && !selectedExact {
-			manifest, err = loadOrCreateLeafGenerationManifestWithStore(layout.leafVLogDir, db.meta.CommitSeq, true, db.leafGenerationManifestStore)
+			manifest, err = loadOrCreateLeafGenerationManifestWithStoreAndRemote(layout.leafVLogDir, db.meta.CommitSeq, true, db.leafGenerationManifestStore, db.valueLogManager)
 		}
 		if err != nil {
 			return nil, err

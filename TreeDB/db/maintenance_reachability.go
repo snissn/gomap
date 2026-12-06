@@ -187,7 +187,7 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 				return fmt.Errorf("%w: counted value-log file %d absent from captured set", valuelog.ErrFileNotFound, fileID)
 			}
 			file := snap.state.ValueLogSet.Files[fileID]
-			if file == nil || file.File == nil || file.IsZombie.Load() {
+			if file == nil || (file.File == nil && !file.IsRemote()) || file.IsZombie.Load() {
 				return fmt.Errorf("%w: counted value-log file %d is unavailable in captured set", valuelog.ErrFileNotFound, fileID)
 			}
 			cur := result.countRecords.get(fileID)

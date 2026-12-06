@@ -1254,11 +1254,69 @@ func reconcileLeafGenerationManifestWithFiles(manifest *leafGenerationManifest, 
 	return reconciled, true, nil
 }
 
+func appendRemoteLeafGenerationBootstrapFiles(files []leafGenerationBootstrapFile, vm *valuelog.Manager) []leafGenerationBootstrapFile {
+	if vm == nil {
+		return files
+	}
+	set := vm.CurrentSetNoRefresh()
+	if set == nil {
+		return files
+	}
+	defer func() { _ = vm.Release(set) }()
+
+	seen := make(map[uint32]struct{}, len(files))
+	for _, f := range files {
+		if f.rawFileID != 0 {
+			seen[f.rawFileID] = struct{}{}
+		}
+	}
+	added := false
+	for fileID, f := range set.Files {
+		if f == nil || !f.IsRemote() || f.IsZombie.Load() {
+			continue
+		}
+		lane, seq := valuelog.DecodeFileID(fileID)
+		if lane != rewriteLeafLogLaneID {
+			continue
+		}
+		rawFileID, err := valuelog.EncodeSegmentID(lane, seq)
+		if err != nil || rawFileID == 0 {
+			continue
+		}
+		if _, ok := seen[rawFileID]; ok {
+			continue
+		}
+		seen[rawFileID] = struct{}{}
+		files = append(files, leafGenerationBootstrapFile{
+			rawFileID: rawFileID,
+			lane:      lane,
+			seq:       seq,
+		})
+		added = true
+	}
+	if added {
+		sort.Slice(files, func(i, j int) bool {
+			if files[i].lane != files[j].lane {
+				return files[i].lane < files[j].lane
+			}
+			if files[i].seq != files[j].seq {
+				return files[i].seq < files[j].seq
+			}
+			return files[i].rawFileID < files[j].rawFileID
+		})
+	}
+	return files
+}
+
 func loadOrCreateLeafGenerationManifest(leafDir string, commitSeq uint64, readOnly bool) (*leafGenerationManifest, error) {
-	return loadOrCreateLeafGenerationManifestWithStore(leafDir, commitSeq, readOnly, nil)
+	return loadOrCreateLeafGenerationManifestWithStoreAndRemote(leafDir, commitSeq, readOnly, nil, nil)
 }
 
 func loadOrCreateLeafGenerationManifestWithStore(leafDir string, commitSeq uint64, readOnly bool, store *leafGenerationManifestStore) (*leafGenerationManifest, error) {
+	return loadOrCreateLeafGenerationManifestWithStoreAndRemote(leafDir, commitSeq, readOnly, store, nil)
+}
+
+func loadOrCreateLeafGenerationManifestWithStoreAndRemote(leafDir string, commitSeq uint64, readOnly bool, store *leafGenerationManifestStore, vm *valuelog.Manager) (*leafGenerationManifest, error) {
 	var manifest *leafGenerationManifest
 	var ok bool
 	var err error
@@ -1270,18 +1328,25 @@ func loadOrCreateLeafGenerationManifestWithStore(leafDir string, commitSeq uint6
 	if err != nil {
 		return nil, err
 	}
-	if ok {
-		var reconciled *leafGenerationManifest
-		var changed bool
+	listFiles := func() ([]leafGenerationBootstrapFile, error) {
+		var files []leafGenerationBootstrapFile
+		var listErr error
 		if store == nil {
-			reconciled, changed, err = reconcileLeafGenerationManifestWithDir(leafDir, manifest, commitSeq)
+			files, listErr = listLeafGenerationBootstrapFiles(leafDir)
 		} else {
-			var files []leafGenerationBootstrapFile
-			files, err = store.listBootstrapFiles()
-			if err == nil {
-				reconciled, changed, err = reconcileLeafGenerationManifestWithFiles(manifest, files, commitSeq)
-			}
+			files, listErr = store.listBootstrapFiles()
 		}
+		if listErr != nil {
+			return nil, listErr
+		}
+		return appendRemoteLeafGenerationBootstrapFiles(files, vm), nil
+	}
+	if ok {
+		files, err := listFiles()
+		if err != nil {
+			return nil, err
+		}
+		reconciled, changed, err := reconcileLeafGenerationManifestWithFiles(manifest, files, commitSeq)
 		if err != nil {
 			return nil, err
 		}
@@ -1295,15 +1360,11 @@ func loadOrCreateLeafGenerationManifestWithStore(leafDir string, commitSeq uint6
 		}
 		return manifest, nil
 	}
-	if store == nil {
-		manifest, err = bootstrapLeafGenerationManifestFromDir(leafDir, commitSeq)
-	} else {
-		var files []leafGenerationBootstrapFile
-		files, err = store.listBootstrapFiles()
-		if err == nil {
-			manifest, err = bootstrapLeafGenerationManifestFromFiles(files, commitSeq)
-		}
+	files, err := listFiles()
+	if err != nil {
+		return nil, err
 	}
+	manifest, err = bootstrapLeafGenerationManifestFromFiles(files, commitSeq)
 	if err != nil {
 		return nil, err
 	}
@@ -1344,18 +1405,18 @@ func (db *DB) reconcileLeafGenerationManifestWithDirLocked(commitSeq uint64) (bo
 		return false, nil
 	}
 	leafDir := LeafLogDirPath(db.dir)
-	var reconciled *leafGenerationManifest
-	var changed bool
+	var files []leafGenerationBootstrapFile
 	var err error
 	if db.leafGenerationManifestStore == nil {
-		reconciled, changed, err = reconcileLeafGenerationManifestWithDir(leafDir, db.leafGenerationManifest, commitSeq)
+		files, err = listLeafGenerationBootstrapFiles(leafDir)
 	} else {
-		var files []leafGenerationBootstrapFile
 		files, err = db.leafGenerationManifestStore.listBootstrapFiles()
-		if err == nil {
-			reconciled, changed, err = reconcileLeafGenerationManifestWithFiles(db.leafGenerationManifest, files, commitSeq)
-		}
 	}
+	if err != nil {
+		return false, err
+	}
+	files = appendRemoteLeafGenerationBootstrapFiles(files, db.valueLogManager)
+	reconciled, changed, err := reconcileLeafGenerationManifestWithFiles(db.leafGenerationManifest, files, commitSeq)
 	if err != nil || !changed {
 		return false, err
 	}

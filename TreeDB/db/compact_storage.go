@@ -281,15 +281,17 @@ type CompactStorageUsage struct {
 
 // CompactStorageDebt summarizes remaining work after planning or compaction.
 type CompactStorageDebt struct {
-	ValueLogRewriteSegments int   `json:"value_log_rewrite_segments"`
-	ValueLogRewriteBytes    int64 `json:"value_log_rewrite_bytes"`
-	ValueLogGCSegments      int   `json:"value_log_gc_segments"`
-	ValueLogGCBytes         int64 `json:"value_log_gc_bytes"`
-	LeafPackGenerations     int   `json:"leaf_pack_generations"`
-	LeafPackBytes           int64 `json:"leaf_pack_bytes"`
-	LeafGCGenerations       int   `json:"leaf_gc_generations"`
-	LeafGCBytes             int64 `json:"leaf_gc_bytes"`
-	ZeroByteValueLogFiles   int   `json:"zero_byte_value_log_files"`
+	ValueLogRewriteSegments        int   `json:"value_log_rewrite_segments"`
+	ValueLogRewriteBytes           int64 `json:"value_log_rewrite_bytes"`
+	ValueLogGCSegments             int   `json:"value_log_gc_segments"`
+	ValueLogGCBytes                int64 `json:"value_log_gc_bytes"`
+	LeafPackGenerations            int   `json:"leaf_pack_generations"`
+	LeafPackBytes                  int64 `json:"leaf_pack_bytes"`
+	LeafGCGenerations              int   `json:"leaf_gc_generations"`
+	LeafGCBytes                    int64 `json:"leaf_gc_bytes"`
+	ZeroByteValueLogFiles          int   `json:"zero_byte_value_log_files"`
+	RemoteImmutableSkippedSegments int   `json:"remote_immutable_skipped_segments,omitempty"`
+	RemoteImmutableSkippedBytes    int64 `json:"remote_immutable_skipped_bytes,omitempty"`
 
 	IndexVacuumRequired                    bool   `json:"index_vacuum_required"`
 	IndexVacuumReason                      string `json:"index_vacuum_reason"`
@@ -2255,6 +2257,8 @@ func (db *DB) populateCompactStorageAudit(ctx context.Context, opts CompactStora
 	stats.LeafGenerationGC = leafGC
 	debt.LeafGCGenerations = leafGC.GenerationsEligible
 	debt.LeafGCBytes = leafGC.BytesEligible
+	debt.RemoteImmutableSkippedSegments = valueGC.RemoteImmutableSkippedSegments + leafGC.RemoteImmutableSkippedGenerations
+	debt.RemoteImmutableSkippedBytes = valueGC.RemoteImmutableSkippedBytes + leafGC.RemoteImmutableSkippedBytes
 
 	usage, err := compactStorageUsage(db.dir)
 	if err != nil {
@@ -2454,7 +2458,7 @@ func (db *DB) compactStorageFencedUnreferencedValueLogIDs(ctx context.Context, o
 		if _, ok := referenced[id]; ok {
 			continue
 		}
-		if f == nil {
+		if f == nil || f.IsRemote() {
 			continue
 		}
 		if _, ok := protected[filepath.Clean(f.Path)]; ok {
@@ -2927,19 +2931,22 @@ func (db *DB) currentValueLogProtectedRefs() ([]string, []uint32, error) {
 	if db == nil {
 		return nil, nil, nil
 	}
+	var paths []string
 	var fileIDs []uint32
 	if db.valueLogManager != nil {
 		fileIDs = append(fileIDs, db.valueLogManager.CurrentWritableFileIDs()...)
+		remotePaths, remoteIDs := db.valueLogManager.RemoteSegmentPathsAndFileIDs()
+		paths = append(paths, remotePaths...)
+		fileIDs = append(fileIDs, remoteIDs...)
 	}
 	appender := db.currentValueLogAppender()
 	if appender == nil {
-		return nil, fileIDs, nil
+		return paths, fileIDs, nil
 	}
 	segments, err := valueLogAppenderCurrentSegments(appender)
 	if err != nil {
 		return nil, nil, fmt.Errorf("list current value-log appender segments: %w", err)
 	}
-	paths := make([]string, 0, len(segments))
 	for _, segment := range segments {
 		if segment.Path != "" {
 			paths = append(paths, segment.Path)

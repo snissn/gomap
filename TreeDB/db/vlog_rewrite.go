@@ -87,7 +87,9 @@ type ValueLogRewriteStats struct {
 	SourceChunksRequested int
 	// SourceSegmentsStillReferenced is the subset of selected source segments
 	// that remained referenced after rewrite pointer swaps and cleanup.
-	SourceSegmentsStillReferenced int
+	SourceSegmentsStillReferenced  int
+	RemoteImmutableSkippedSegments int
+	RemoteImmutableSkippedBytes    int64
 	// SourceSegmentsUnreferenced is the subset of selected source segments that
 	// became unreferenced after rewrite pointer swaps and cleanup.
 	SourceSegmentsUnreferenced int
@@ -182,11 +184,13 @@ type ValueLogRewritePlan struct {
 	// evaluating sparse rewrite candidates. These counters are age-filter
 	// diagnostics, not a guarantee that every counted segment would otherwise
 	// satisfy stale/live rewrite thresholds.
-	AgeBlockedSegments        int
-	AgeBlockedBytesTotal      int64
-	AgeBlockedBytesLive       int64
-	AgeBlockedBytesStale      int64
-	AgeBlockedMinRemainingAge time.Duration
+	AgeBlockedSegments             int
+	AgeBlockedBytesTotal           int64
+	AgeBlockedBytesLive            int64
+	AgeBlockedBytesStale           int64
+	AgeBlockedMinRemainingAge      time.Duration
+	RemoteImmutableSkippedSegments int
+	RemoteImmutableSkippedBytes    int64
 }
 
 // ValueLogRewriteOnlineOptions controls online rewrite behavior.
@@ -1007,6 +1011,10 @@ func (db *DB) ValueLogRewritePlan(ctx context.Context, opts ValueLogRewriteOnlin
 		defer func() { _ = db.valueLogManager.Release(set) }()
 	}
 	files := db.valueOnlyValueLogFiles(set.Files)
+	localFiles, remoteSegs, remoteBytes := splitLocalAndRemoteValueLogFiles(files)
+	plan.RemoteImmutableSkippedSegments = remoteSegs
+	plan.RemoteImmutableSkippedBytes = remoteBytes
+	files = localFiles
 	if len(files) == 0 {
 		return plan, nil
 	}
@@ -1672,6 +1680,10 @@ func (db *DB) valueLogRewriteOnlineWithOwner(ctx context.Context, opts ValueLogR
 		return stats, nil
 	}
 	files := db.valueOnlyValueLogFiles(set.Files)
+	localFiles, remoteSegs, remoteBytes := splitLocalAndRemoteValueLogFiles(files)
+	stats.RemoteImmutableSkippedSegments = remoteSegs
+	stats.RemoteImmutableSkippedBytes = remoteBytes
+	files = localFiles
 	if len(files) == 0 {
 		releaseSet()
 		return stats, nil
@@ -1816,6 +1828,18 @@ func (db *DB) valueLogRewriteOnlineWithOwner(ctx context.Context, opts ValueLogR
 			leafStartSeq = maxRewriteLaneSeq(segments, rewriteLeafLogLaneID)
 		} else {
 			lane, startSeq = chooseRewriteLane(segments)
+		}
+	}
+	if db.valueLogManager != nil {
+		if remoteMax := db.valueLogManager.RemoteMaxSeqByLane(); len(remoteMax) > 0 {
+			if rSeq := remoteMax[lane]; rSeq > startSeq {
+				startSeq = rSeq
+			}
+			if db.indexOuterLeavesInValueLog {
+				if rLeafSeq := remoteMax[rewriteLeafLogLaneID]; rLeafSeq > leafStartSeq {
+					leafStartSeq = rLeafSeq
+				}
+			}
 		}
 	}
 	if opts.ReserveRIDs == nil && nextRID == 0 {
@@ -3996,6 +4020,15 @@ func (w *rewriteWriter) ConfigureLeafLog(leafDir string, lane, startSeq uint32) 
 	w.leafDir = leafDir
 	w.leafLane = lane
 	w.leafSeq = startSeq
+}
+
+func (w *rewriteWriter) ensureLeafMinSeq(minSeq uint32) {
+	if w == nil || minSeq == 0 {
+		return
+	}
+	if minSeq > w.leafSeq {
+		w.leafSeq = minSeq
+	}
 }
 
 func (w *rewriteWriter) bindStableResourcePinRegistry(registry *rootpublication.IdentityPinRegistry) error {

@@ -74,6 +74,13 @@ func (f *File) readerAt() io.ReaderAt {
 	return nil
 }
 
+// ReadAt reads len(p) bytes from the segment starting at byte offset off,
+// routing transparently to the remote io.ReaderAt when f is remote or the
+// underlying os.File when local.
+func (f *File) ReadAt(p []byte, off int64) (int, error) {
+	return f.readAt(p, off)
+}
+
 func (f *File) readAt(p []byte, off int64) (int, error) {
 	if f == nil {
 		return 0, errors.New("valuelog: nil file")
@@ -114,6 +121,10 @@ func ParseSegmentFileID(pathOrName string) (uint32, bool) {
 	return id, true
 }
 
+// ErrRemoteSegmentImmutable is returned when a destructive maintenance path
+// attempts to retire or delete an immutable remote-mounted segment.
+var ErrRemoteSegmentImmutable = errors.New("valuelog: remote segment is immutable")
+
 // HasRemoteSegment reports whether id is registered as a live read-only remote
 // segment on m.
 func (m *Manager) HasRemoteSegment(id uint32) bool {
@@ -125,6 +136,60 @@ func (m *Manager) HasRemoteSegment(id uint32) bool {
 	ok := !m.closing && f != nil && !f.IsZombie.Load() && !f.closed.Load() && f.IsRemote()
 	m.mu.RUnlock()
 	return ok
+}
+
+// RemoteMaxSeqByLane returns the highest registered remote segment sequence per
+// lane across all live remote segments on m.
+func (m *Manager) RemoteMaxSeqByLane() map[uint32]uint32 {
+	if m == nil {
+		return nil
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if m.closing {
+		return nil
+	}
+	var maxByLane map[uint32]uint32
+	for id, f := range m.files {
+		if f == nil || f.IsZombie.Load() || f.closed.Load() || !f.IsRemote() {
+			continue
+		}
+		lane, seq := DecodeFileID(id)
+		if maxByLane == nil {
+			maxByLane = make(map[uint32]uint32)
+		}
+		if seq > maxByLane[lane] {
+			maxByLane[lane] = seq
+		}
+	}
+	return maxByLane
+}
+
+// RemoteSegmentPathsAndFileIDs returns the diagnostic paths and FileIDs of all
+// live remote segments registered on m.
+func (m *Manager) RemoteSegmentPathsAndFileIDs() ([]string, []uint32) {
+	if m == nil {
+		return nil, nil
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if m.closing {
+		return nil, nil
+	}
+	var paths []string
+	var fileIDs []uint32
+	for id, f := range m.files {
+		if f == nil || f.IsZombie.Load() || f.closed.Load() || !f.IsRemote() {
+			continue
+		}
+		if f.Path != "" {
+			paths = append(paths, f.Path)
+		}
+		if id != 0 {
+			fileIDs = append(fileIDs, id)
+		}
+	}
+	return paths, fileIDs
 }
 
 // RegisterRemoteReadOnlySegment registers an immutable remote segment backed by

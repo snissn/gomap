@@ -624,6 +624,10 @@ func (db *DB) compactStorageRewritePlanFromAudit(opts ValueLogRewriteOnlineOptio
 		return plan
 	}
 	files := db.valueOnlyValueLogFiles(set.Files)
+	localFiles, remoteSegs, remoteBytes := splitLocalAndRemoteValueLogFiles(files)
+	plan.RemoteImmutableSkippedSegments = remoteSegs
+	plan.RemoteImmutableSkippedBytes = remoteBytes
+	files = localFiles
 	if len(files) == 0 {
 		return plan
 	}
@@ -723,6 +727,10 @@ func (db *DB) compactStorageValueLogGCFromAudit(ctx context.Context, set *valuel
 		return stats, nil
 	}
 	files := db.valueOnlyValueLogFiles(set.Files)
+	localFiles, remoteSegs, remoteBytes := splitLocalAndRemoteValueLogFiles(files)
+	stats.RemoteImmutableSkippedSegments = remoteSegs
+	stats.RemoteImmutableSkippedBytes = remoteBytes
+	files = localFiles
 	valueSet := &valuelog.Set{Files: files}
 	keptIDs := currentValueLogIDs(valueSet)
 	if recent := recentValueLogIDsForProtectedPaths(valueSet, valueLogKeepRecentSegmentsPerLane, protected); len(recent) > 0 {
@@ -802,7 +810,7 @@ func (db *DB) compactStorageFencedUnreferencedFromAudit(opts CompactStorageOptio
 	ids := make([]uint32, 0, len(files))
 	var bytes int64
 	for id, f := range files {
-		if _, ok := referenced[id]; ok || f == nil {
+		if _, ok := referenced[id]; ok || f == nil || f.IsRemote() {
 			continue
 		}
 		if _, ok := protected[filepath.Clean(f.Path)]; ok {
@@ -869,8 +877,16 @@ func (db *DB) compactStorageLeafGenerationPlanFromAudit(opts LeafGenerationPlanO
 		}
 		entry.DeadRatioPPM = ratioPPM(entry.BytesDead, entry.BytesTotal)
 		entry.LiveRatioPPM = ratioPPM(entry.BytesLive, entry.BytesTotal)
-		entry.WholeGenerationGCEligible = leafGenerationWholeGenerationGCEligible(entry)
-		entry.Eligible, entry.SkipReason = leafGenerationPlanEligibility(entry, opts)
+		if db.leafGenerationHasRemoteSegment(set, gen) {
+			entry.WholeGenerationGCEligible = false
+			entry.Eligible = false
+			entry.SkipReason = leafGenerationPlanSkipRemoteImmutable
+			plan.RemoteImmutableSkippedGenerations++
+			plan.RemoteImmutableSkippedBytes += entry.BytesTotal
+		} else {
+			entry.WholeGenerationGCEligible = leafGenerationWholeGenerationGCEligible(entry)
+			entry.Eligible, entry.SkipReason = leafGenerationPlanEligibility(entry, opts)
+		}
 		plan.Generations = append(plan.Generations, entry)
 		if entry.Eligible {
 			plan.Candidates = append(plan.Candidates, entry)
@@ -924,6 +940,11 @@ func (db *DB) compactStorageLeafGenerationGCFromAudit(ctx context.Context, in *c
 	for _, gen := range in.manifest.Generations {
 		if err := ctx.Err(); err != nil {
 			return stats, err
+		}
+		if db.leafGenerationHasRemoteSegment(set, gen) {
+			stats.RemoteImmutableSkippedGenerations++
+			stats.RemoteImmutableSkippedBytes += db.leafGenerationRemoteBytes(set, gen)
+			continue
 		}
 		stats.GenerationsTotal++
 		switch {

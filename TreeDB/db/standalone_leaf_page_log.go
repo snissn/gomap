@@ -28,6 +28,9 @@ type StandaloneLeafPageLogOptions struct {
 	BlockCodec         ValueLogBlockCodec
 	AllowOuterLeafZSTD bool
 	EncryptionKeyRing  crypto.KeyRing
+	// MinLeafSeq optionally seeds the minimum leaf-log segment sequence floor
+	// (for example from DB.RemoteValueLogMaxSeqByLane()[255] in hybrid mode).
+	MinLeafSeq uint32
 }
 
 // NewStandaloneLeafPageLog creates a persistent leaf-page log for direct DB
@@ -69,7 +72,11 @@ func NewStandaloneLeafPageLog(dir string, opts StandaloneLeafPageLogOptions) (Le
 		}
 		writer.cipher = fc
 	}
-	writer.ConfigureLeafLog(LeafLogDirPath(dir), rewriteLeafLogLaneID, maxRewriteLaneSeq(segments, rewriteLeafLogLaneID))
+	leafStartSeq := maxRewriteLaneSeq(segments, rewriteLeafLogLaneID)
+	if opts.MinLeafSeq > leafStartSeq {
+		leafStartSeq = opts.MinLeafSeq
+	}
+	writer.ConfigureLeafLog(LeafLogDirPath(dir), rewriteLeafLogLaneID, leafStartSeq)
 	writer.nextRID = nextRID
 	writer.blockCompression = compression != ValueLogCompressionOff
 	writer.blockCodec = valuelogBlockCodecFromDB(opts.BlockCodec)

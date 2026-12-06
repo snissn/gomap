@@ -5873,3 +5873,27 @@ alignments cannot alias or poison cached bytes:
   - Bytes `4..7`: little-endian `uint32` CRC-32C (Castagnoli) checksum over bytes `8..end`, computed via `TreeDB/internal/crc.ChecksumCastagnoli`.
   - Bytes `8..end`: raw immutable block payload bytes.
 - **Durability and corruption handling:** Writes use an atomic temporary-file rename in the block's parent directory. On read, any file that is missing, shorter than 8 bytes, has a mismatched magic header, or fails CRC-32C verification is removed best-effort and treated as a cache miss so the caller falls back cleanly to a verified remote Range fetch.
+
+## Hybrid Cold-Remote / Hot-Local Read-Write Mode (`AllowHybridRemoteReadWrite`)
+
+When `Options.ReadOnly` is `false`, mounting `Options.ValueLog.RemoteSegments`
+is rejected fail-closed unless `Options.ValueLog.AllowHybridRemoteReadWrite` is
+explicitly set to `true` (`Options.RemoteColumnAssets` remains rejected on
+read-write opens).
+
+- **Pre-WAL-replay remote wiring:** Mounted `RemoteSegments` (`value_vlog/*.log`
+  and `leaf_vlog/*.log`) are registered on `valuelog.Manager` before command-WAL
+  or primary-capsule recovery replay runs, so WAL replay and durable-root
+  selection resolve cold remote pointers deterministically across reopens.
+- **Persistent per-lane `FileID` allocation floor:** For every lane with mounted
+  remote segments, local segment allocation advances strictly past the maximum
+  remote sequence in that lane (`valuelog.EncodeFileID(lane, seq)`). Mounting a
+  remote segment whose sequence equals `maxSegmentSeq` (`(1<<23)-1`) fails
+  closed with `valuelog.ErrSegmentIDRange` so new local segments can never
+  collide with remote `FileID`s.
+- **Remote dependency & leaf-generation admission:** Durable-root dependency
+  validation admits mounted remote `value_vlog` and `leaf_vlog` segments without
+  requiring local files on disk, and leaf-generation manifest reconciliation
+  preserves mounted remote `leaf_vlog` FileIDs alongside local files.
+- **Immutable remote maintenance boundary:** See
+  [value-log lifecycle](value-log-lifecycle.md#hybrid-cold-remote-immutable-maintenance-exclusions).

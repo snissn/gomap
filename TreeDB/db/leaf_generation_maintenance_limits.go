@@ -156,17 +156,23 @@ func (l LeafGenerationMaintenanceLimits) admitSnapshot(ctx context.Context, snap
 			if err := ctx.Err(); err != nil {
 				return err
 			}
-			if file == nil || file.File == nil {
+			if file == nil || (file.File == nil && !file.IsRemote()) {
 				return fmt.Errorf("%w: unavailable captured file", ErrLeafGenerationMaintenanceLimit)
 			}
-			info, err := file.File.Stat()
-			if err != nil {
-				return err
+			var size int64
+			if file.IsRemote() {
+				size = file.RemoteSize()
+			} else {
+				info, err := file.File.Stat()
+				if err != nil {
+					return err
+				}
+				size = info.Size()
 			}
-			if info.Size() < 0 || info.Size() > l.NativeBytes-bytes {
+			if size < 0 || size > l.NativeBytes-bytes {
 				return fmt.Errorf("%w: captured native bytes", ErrLeafGenerationMaintenanceLimit)
 			}
-			bytes += info.Size()
+			bytes += size
 		}
 	}
 	return nil

@@ -39,18 +39,20 @@ type ValueLogGCOptions struct {
 
 // ValueLogGCStats summarizes value-log GC work.
 type ValueLogGCStats struct {
-	SegmentsTotal      int
-	SegmentsReferenced int
-	SegmentsActive     int
-	SegmentsProtected  int
-	SegmentsEligible   int
-	SegmentsDeleted    int
-	BytesTotal         int64
-	BytesReferenced    int64
-	BytesActive        int64
-	BytesProtected     int64
-	BytesEligible      int64
-	BytesDeleted       int64
+	SegmentsTotal                  int
+	SegmentsReferenced             int
+	SegmentsActive                 int
+	SegmentsProtected              int
+	SegmentsEligible               int
+	SegmentsDeleted                int
+	BytesTotal                     int64
+	BytesReferenced                int64
+	BytesActive                    int64
+	BytesProtected                 int64
+	BytesEligible                  int64
+	BytesDeleted                   int64
+	RemoteImmutableSkippedSegments int
+	RemoteImmutableSkippedBytes    int64
 	// FailClosedToDryRun reports that online mode intentionally converted the
 	// operation to a dry-run for safety.
 	FailClosedToDryRun bool
@@ -127,6 +129,8 @@ func (db *DB) ValueLogGC(ctx context.Context, opts ValueLogGCOptions) (ValueLogG
 	out.BytesProtected = stats.BytesProtected
 	out.BytesEligible = stats.BytesEligible
 	out.BytesDeleted = stats.BytesDeleted
+	out.RemoteImmutableSkippedSegments = stats.RemoteImmutableSkippedSegments
+	out.RemoteImmutableSkippedBytes = stats.RemoteImmutableSkippedBytes
 	success = true
 	return out, nil
 }
