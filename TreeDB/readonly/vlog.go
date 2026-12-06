@@ -175,7 +175,7 @@ func (s *vlogStore) scanLocalDir(dir string) error {
 			size:             info.Size(),
 			reader:           f,
 			closer:           f,
-			allowCompactLeaf: lane == reservedLeafLogLaneID,
+			allowCompactLeaf: allowsCompactLeafPayload(lane, fullPath),
 		}
 		if err := s.registerSegment(seg); err != nil {
 			_ = f.Close()
@@ -207,8 +207,29 @@ func (s *vlogStore) registerRemote(seg RemoteSegment) error {
 		size:             seg.Size,
 		reader:           remoteReaderAt{r: seg.Reader},
 		closer:           seg.Closer,
-		allowCompactLeaf: lane == reservedLeafLogLaneID,
+		allowCompactLeaf: allowsCompactLeafPayload(lane, seg.Path),
 	})
+}
+
+func allowsCompactLeafPayload(lane uint32, segPath string) bool {
+	if lane != reservedLeafLogLaneID {
+		return false
+	}
+	parent := filepath.Base(filepath.Dir(filepath.FromSlash(segPath)))
+	return parent == "leaf_vlog"
+}
+
+func (s *vlogStore) hasSegmentWithMinSize(fileID uint32, minBytes uint64) bool {
+	s.mu.RLock()
+	seg, ok := s.segments[fileID]
+	s.mu.RUnlock()
+	if !ok || seg == nil {
+		return false
+	}
+	if seg.size < 0 {
+		return false
+	}
+	return uint64(seg.size) >= minBytes
 }
 
 func (s *vlogStore) registerSegment(seg *vlogSegment) error {
@@ -527,7 +548,7 @@ func (s *vlogStore) getZstdDecoder() (*zstd.Decoder, error) {
 			return dec, nil
 		}
 	}
-	return zstd.NewReader(nil, zstd.WithDecoderConcurrency(1))
+	return zstd.NewReader(nil, zstd.WithDecoderConcurrency(1), zstd.WithDecodeAllCapLimit(true))
 }
 
 func (s *vlogStore) getDictDecoderPool(dictID uint64) (*sync.Pool, error) {
@@ -549,13 +570,13 @@ func (s *vlogStore) getDictDecoderPool(dictID uint64) (*sync.Pool, error) {
 	}
 	dictCopy := append([]byte(nil), dictBytes...)
 	// Validate the dictionary once eagerly so decode errors surface cleanly.
-	probe, err := zstd.NewReader(nil, zstd.WithDecoderDicts(dictCopy), zstd.WithDecoderConcurrency(1))
+	probe, err := zstd.NewReader(nil, zstd.WithDecoderDicts(dictCopy), zstd.WithDecoderConcurrency(1), zstd.WithDecodeAllCapLimit(true))
 	if err != nil {
 		return nil, err
 	}
 	newPool := &sync.Pool{
 		New: func() any {
-			d, err := zstd.NewReader(nil, zstd.WithDecoderDicts(dictCopy), zstd.WithDecoderConcurrency(1))
+			d, err := zstd.NewReader(nil, zstd.WithDecoderDicts(dictCopy), zstd.WithDecoderConcurrency(1), zstd.WithDecodeAllCapLimit(true))
 			if err != nil {
 				return nil
 			}

@@ -24,8 +24,11 @@ import (
 )
 
 const (
-	defaultChunkSize          = 64 * 1024 * 1024
-	durableRootRecordHeaderV1 = 384
+	defaultChunkSize               = 64 * 1024 * 1024
+	durableRootRecordHeaderV1      = 384
+	dependencyManifestPageHeaderV1 = 96
+	dependencyManifestPayloadV1    = page.PageSize - dependencyManifestPageHeaderV1
+	maxDependencyManifestBytesV1   = 64 << 20
 
 	systemDictEncodingInline  byte = 0x00
 	systemDictEncodingChunked byte = 0x01
@@ -34,7 +37,9 @@ const (
 )
 
 var (
-	durableRootRecordMagicV1 = [8]byte{'D', 'R', 'O', 'O', 'T', 'V', '1', 0}
+	durableRootRecordMagicV1      = [8]byte{'D', 'R', 'O', 'O', 'T', 'V', '1', 0}
+	dependencyManifestPageMagicV1 = [8]byte{'D', 'P', 'M', 'P', 'G', 'V', '1', 0}
+	dependencyManifestBodyMagicV1 = [8]byte{'D', 'P', 'M', 'A', 'N', 'V', '1', 0}
 
 	// ErrClosed is returned when operating on a closed read-only DB.
 	ErrClosed = errors.New("readonly: db is closed")
@@ -84,6 +89,17 @@ type selectedRoot struct {
 	userRootPageID   uint64
 	systemRootPageID uint64
 	totalPages       uint64
+
+	// Durable root dependency closure metadata (zero for legacy meta pages).
+	manifestFirstPage uint64
+	manifestByteLen   uint64
+	manifestEntries   uint32
+	manifestPages     uint32
+	manifestDigest    [32]byte
+
+	dirRootPageID    uint64
+	dirPhysicalCount uint64
+	dirLogicalCount  uint64
 }
 
 // Open opens an existing TreeDB directory in read-only mode.
@@ -122,14 +138,6 @@ func Open(opts Options) (*DB, error) {
 	}
 	p.SetVerifyOnRead(opts.VerifyChecksums)
 
-	root, err := selectRoot(p)
-	if err != nil {
-		return nil, errors.Join(err, p.Close(), closeLock())
-	}
-	if root.totalPages > 0 && root.totalPages <= p.PageCount() {
-		p.SetPageCount(root.totalPages)
-	}
-
 	vs := newVLogStore(opts.VerifyChecksums)
 	cleanup := func(cause error) (*DB, error) {
 		return nil, errors.Join(cause, vs.close(), p.Close(), closeLock())
@@ -145,6 +153,14 @@ func Open(opts Options) (*DB, error) {
 		if err := vs.registerRemote(seg); err != nil {
 			return cleanup(err)
 		}
+	}
+
+	root, err := selectRoot(p, vs)
+	if err != nil {
+		return cleanup(err)
+	}
+	if root.totalPages > 0 && root.totalPages <= p.PageCount() {
+		p.SetPageCount(root.totalPages)
 	}
 
 	var userTree *tree.Tree
@@ -308,17 +324,16 @@ func resolveIndexPath(dir string) (idxPath, baseDir string, err error) {
 	return "", "", fmt.Errorf("readonly: %q is a directory, not index.db", rootIdx)
 }
 
-func selectRoot(p *pager.Pager) (selectedRoot, error) {
+func selectRoot(p *pager.Pager, vs *vlogStore) (selectedRoot, error) {
 	pageCount := p.PageCount()
 	if pageCount < 2 {
 		return selectedRoot{}, fmt.Errorf("%w: index has %d pages", ErrNoValidMeta, pageCount)
 	}
 
 	var (
-		bestDurable selectedRoot
-		hasDurable  bool
-		bestLegacy  selectedRoot
-		hasLegacy   bool
+		durableCands []selectedRoot
+		legacyCands  []selectedRoot
+		lastErr      error
 	)
 
 	for slot := uint64(0); slot < 2; slot++ {
@@ -338,12 +353,10 @@ func selectRoot(p *pager.Pager) (selectedRoot, error) {
 		if err == nil {
 			rec, recErr := loadDurableRootRecordV1(p, meta, pageCount)
 			if recErr != nil {
+				lastErr = recErr
 				continue
 			}
-			if !hasDurable || rec.commitSeq > bestDurable.commitSeq {
-				bestDurable = rec
-				hasDurable = true
-			}
+			durableCands = append(durableCands, rec)
 			continue
 		}
 		if errors.Is(err, page.ErrDurableMetaLegacyFormat) {
@@ -351,26 +364,289 @@ func selectRoot(p *pager.Pager) (selectedRoot, error) {
 			if legacy.UserRootPageID == 0 || (legacy.TotalPages != 0 && legacy.TotalPages > pageCount) {
 				continue
 			}
-			cand := selectedRoot{
+			legacyCands = append(legacyCands, selectedRoot{
 				commitSeq:        legacy.CommitSeq,
 				userRootPageID:   legacy.UserRootPageID,
 				systemRootPageID: legacy.SystemRootPageID,
 				totalPages:       legacy.TotalPages,
-			}
-			if !hasLegacy || cand.commitSeq > bestLegacy.commitSeq {
-				bestLegacy = cand
-				hasLegacy = true
-			}
+			})
 		}
 	}
 
-	if hasDurable {
-		return bestDurable, nil
+	sortCandidatesDesc := func(cands []selectedRoot) {
+		if len(cands) == 2 && cands[1].commitSeq > cands[0].commitSeq {
+			cands[0], cands[1] = cands[1], cands[0]
+		}
 	}
-	if hasLegacy {
-		return bestLegacy, nil
+	sortCandidatesDesc(durableCands)
+	sortCandidatesDesc(legacyCands)
+
+	for _, cand := range durableCands {
+		if err := validateRootClosure(p, vs, cand, pageCount); err == nil {
+			return cand, nil
+		} else {
+			lastErr = err
+		}
+	}
+	if len(durableCands) == 0 {
+		for _, cand := range legacyCands {
+			if err := validateRootClosure(p, vs, cand, pageCount); err == nil {
+				return cand, nil
+			} else {
+				lastErr = err
+			}
+		}
+	}
+	if lastErr != nil {
+		return selectedRoot{}, fmt.Errorf("%w: %v", ErrNoValidMeta, lastErr)
 	}
 	return selectedRoot{}, ErrNoValidMeta
+}
+
+func validateRootClosure(p *pager.Pager, vs *vlogStore, cand selectedRoot, physicalPageCount uint64) error {
+	limit := cand.totalPages
+	if limit == 0 {
+		limit = physicalPageCount
+	}
+	if limit > physicalPageCount || limit < 2 {
+		return errors.New("readonly: candidate page limit out of bounds")
+	}
+	if err := validateBTreeRootPage(p, cand.userRootPageID, limit); err != nil {
+		return fmt.Errorf("readonly: user root page %d invalid: %w", cand.userRootPageID, err)
+	}
+	if cand.systemRootPageID != 0 {
+		if err := validateBTreeRootPage(p, cand.systemRootPageID, limit); err != nil {
+			return fmt.Errorf("readonly: system root page %d invalid: %w", cand.systemRootPageID, err)
+		}
+	}
+	if cand.manifestFirstPage != 0 {
+		if err := validateDependencyManifestV1(p, vs, cand, limit); err != nil {
+			return err
+		}
+	}
+	if cand.dirRootPageID != 0 {
+		if err := validateDependencyDirectoryV2(p, vs, cand, limit); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func validateBTreeRootPage(p *pager.Pager, pageID, pageLimit uint64) error {
+	if pageID < 2 || pageID >= pageLimit {
+		return errors.New("page id out of bounds")
+	}
+	img, err := p.Get(pageID)
+	if err != nil {
+		return err
+	}
+	if len(img) != page.PageSize {
+		return errors.New("invalid page size")
+	}
+	if !page.VerifyChecksumNonMutating(img) {
+		return errors.New("checksum mismatch")
+	}
+	header := page.DecodeHeader(img)
+	if header.PageID != pageID {
+		return errors.New("page id header mismatch")
+	}
+	n := node.NewNodeView(img)
+	pt := n.Type()
+	if pt != page.PageTypeLeaf && pt != page.PageTypeInternal {
+		return fmt.Errorf("unexpected root page type %d", pt)
+	}
+	return nil
+}
+
+func validateDependencyManifestV1(p *pager.Pager, vs *vlogStore, cand selectedRoot, pageLimit uint64) error {
+	if cand.manifestFirstPage < 2 || cand.manifestByteLen < 16 || cand.manifestByteLen > maxDependencyManifestBytesV1 ||
+		cand.manifestPages == 0 || cand.manifestDigest == ([32]byte{}) {
+		return errors.New("readonly: dependency manifest ref invalid")
+	}
+	wantPages := (cand.manifestByteLen + dependencyManifestPayloadV1 - 1) / dependencyManifestPayloadV1
+	if uint64(cand.manifestPages) != wantPages || cand.manifestFirstPage > pageLimit || uint64(cand.manifestPages) > pageLimit-cand.manifestFirstPage {
+		return errors.New("readonly: dependency manifest pages out of bounds")
+	}
+	payload := make([]byte, 0, int(cand.manifestByteLen))
+	for idx := uint32(0); idx < cand.manifestPages; idx++ {
+		pid := cand.manifestFirstPage + uint64(idx)
+		img, err := p.Get(pid)
+		if err != nil {
+			return fmt.Errorf("readonly: read dependency manifest page %d: %w", pid, err)
+		}
+		if len(img) != page.PageSize || !page.VerifyChecksumNonMutating(img) {
+			return fmt.Errorf("readonly: dependency manifest page %d checksum invalid", pid)
+		}
+		header := page.DecodeHeader(img)
+		if header.PageID != pid || page.PageType(header.Flags) != page.PageTypeDependencyManifest || header.Count != 0 ||
+			!bytes.Equal(img[16:24], dependencyManifestPageMagicV1[:]) ||
+			binary.LittleEndian.Uint16(img[24:26]) != 1 ||
+			binary.LittleEndian.Uint16(img[26:28]) != dependencyManifestPageHeaderV1 ||
+			binary.LittleEndian.Uint32(img[28:32]) != idx ||
+			binary.LittleEndian.Uint32(img[32:36]) != cand.manifestPages ||
+			binary.LittleEndian.Uint32(img[36:40]) != cand.manifestEntries ||
+			binary.LittleEndian.Uint64(img[40:48]) != cand.manifestByteLen ||
+			!bytes.Equal(img[56:88], cand.manifestDigest[:]) ||
+			!allZeroBytes(img[92:96]) {
+			return fmt.Errorf("readonly: dependency manifest page %d header invalid", pid)
+		}
+		wantNext := uint64(0)
+		if idx+1 < cand.manifestPages {
+			wantNext = pid + 1
+		}
+		chunkLen := binary.LittleEndian.Uint32(img[88:92])
+		remaining := cand.manifestByteLen - uint64(len(payload))
+		wantChunk := uint64(dependencyManifestPayloadV1)
+		if remaining < wantChunk {
+			wantChunk = remaining
+		}
+		if binary.LittleEndian.Uint64(img[48:56]) != wantNext || uint64(chunkLen) != wantChunk ||
+			!allZeroBytes(img[dependencyManifestPageHeaderV1+int(chunkLen):]) {
+			return fmt.Errorf("readonly: dependency manifest page %d chain invalid", pid)
+		}
+		payload = append(payload, img[dependencyManifestPageHeaderV1:dependencyManifestPageHeaderV1+int(chunkLen)]...)
+	}
+	if uint64(len(payload)) != cand.manifestByteLen || sha256.Sum256(payload) != cand.manifestDigest {
+		return errors.New("readonly: dependency manifest digest mismatch")
+	}
+	if len(payload) < 16 || !bytes.Equal(payload[0:8], dependencyManifestBodyMagicV1[:]) ||
+		binary.LittleEndian.Uint16(payload[8:10]) != 1 ||
+		binary.LittleEndian.Uint16(payload[10:12]) != 16 ||
+		binary.LittleEndian.Uint32(payload[12:16]) != cand.manifestEntries {
+		return errors.New("readonly: dependency manifest body header invalid")
+	}
+	off := 16
+	for i := uint32(0); i < cand.manifestEntries; i++ {
+		if off+4 > len(payload) {
+			return errors.New("readonly: dependency manifest entry truncated")
+		}
+		entryLen := int(binary.LittleEndian.Uint32(payload[off : off+4]))
+		off += 4
+		if entryLen <= 0 || off+entryLen > len(payload) {
+			return errors.New("readonly: dependency manifest entry length invalid")
+		}
+		if err := validateDependencyEntryBytes(vs, payload[off:off+entryLen]); err != nil {
+			return err
+		}
+		off += entryLen
+	}
+	if off != len(payload) {
+		return errors.New("readonly: dependency manifest trailing bytes")
+	}
+	return nil
+}
+
+func validateDependencyDirectoryV2(p *pager.Pager, vs *vlogStore, cand selectedRoot, pageLimit uint64) error {
+	if err := validateBTreeRootPage(p, cand.dirRootPageID, pageLimit); err != nil {
+		return fmt.Errorf("readonly: dependency directory root %d invalid: %w", cand.dirRootPageID, err)
+	}
+	dirTree := tree.NewWithPageLimit(p, vs, cand.dirRootPageID, pageLimit)
+	it := dirTree.Iterator(nil, nil)
+	defer func() { _ = it.Close() }()
+
+	var physCount, logCount uint64
+	for ; it.Valid(); it.Next() {
+		k := it.Key()
+		if len(k) == 0 {
+			return errors.New("readonly: dependency directory empty key")
+		}
+		switch k[0] {
+		case 1: // physical dependency record
+			physCount++
+			if err := validateDependencyEntryBytes(vs, it.Value()); err != nil {
+				return err
+			}
+		case 2: // logical obligation record
+			logCount++
+		default:
+			return fmt.Errorf("readonly: dependency directory unknown key tag %d", k[0])
+		}
+	}
+	if err := it.Error(); err != nil {
+		return fmt.Errorf("readonly: dependency directory walk failed: %w", err)
+	}
+	if physCount != cand.dirPhysicalCount || logCount != cand.dirLogicalCount {
+		return fmt.Errorf("readonly: dependency directory count mismatch (got phys=%d log=%d, want phys=%d log=%d)",
+			physCount, logCount, cand.dirPhysicalCount, cand.dirLogicalCount)
+	}
+	return nil
+}
+
+func validateDependencyEntryBytes(vs *vlogStore, data []byte) error {
+	off := 0
+	readU32 := func() (uint32, bool) {
+		if off+4 > len(data) {
+			return 0, false
+		}
+		v := binary.LittleEndian.Uint32(data[off : off+4])
+		off += 4
+		return v, true
+	}
+	readU64 := func() (uint64, bool) {
+		if off+8 > len(data) {
+			return 0, false
+		}
+		v := binary.LittleEndian.Uint64(data[off : off+8])
+		off += 8
+		return v, true
+	}
+	readStr := func() (string, bool) {
+		n, ok := readU32()
+		if !ok || uint64(n) > uint64(len(data)-off) {
+			return "", false
+		}
+		s := string(data[off : off+int(n)])
+		off += int(n)
+		return s, true
+	}
+	skip := func(n int) bool {
+		if n < 0 || n > len(data)-off {
+			return false
+		}
+		off += n
+		return true
+	}
+
+	kind, ok := readStr()
+	if !ok {
+		return errors.New("readonly: dependency entry missing kind")
+	}
+	if _, ok := readStr(); !ok { // lane
+		return errors.New("readonly: dependency entry missing lane")
+	}
+	resourceID, ok := readStr()
+	if !ok {
+		return errors.New("readonly: dependency entry missing resourceID")
+	}
+	diagPath, ok := readStr()
+	if !ok {
+		return errors.New("readonly: dependency entry missing path")
+	}
+	if _, ok := readStr(); !ok { // platform
+		return errors.New("readonly: dependency entry missing platform")
+	}
+	if !skip(8 + 16 + 8 + 8 + 32) { // volume, object, identityGen, gen, digest
+		return errors.New("readonly: dependency entry identity truncated")
+	}
+	frontierBytes, ok := readU64()
+	if !ok {
+		return errors.New("readonly: dependency entry missing frontier bytes")
+	}
+
+	if kind != "value-log" && kind != "outer-leaf-log" {
+		return nil
+	}
+	fileID, ok := ParseSegmentFileID(diagPath)
+	if !ok {
+		fileID, ok = ParseSegmentFileID(resourceID)
+	}
+	if !ok {
+		return fmt.Errorf("readonly: dependency %s (%q / %q) has unparseable segment file id", kind, diagPath, resourceID)
+	}
+	if !vs.hasSegmentWithMinSize(fileID, frontierBytes) {
+		return fmt.Errorf("readonly: dependency %s segment %d (%q) missing or truncated below %d bytes", kind, fileID, diagPath, frontierBytes)
+	}
+	return nil
 }
 
 func loadDurableRootRecordV1(p *pager.Pager, meta page.DurableMetaV1, physicalPageCount uint64) (selectedRoot, error) {
@@ -420,12 +696,30 @@ func loadDurableRootRecordV1(p *pager.Pager, meta page.DurableMetaV1, physicalPa
 		return selectedRoot{}, errors.New("readonly: durable root record bounds invalid")
 	}
 
-	return selectedRoot{
+	rec := selectedRoot{
 		commitSeq:        commitSeq,
 		userRootPageID:   userRoot,
 		systemRootPageID: sysRoot,
 		totalPages:       totalPages,
-	}, nil
+	}
+	if version == 2 {
+		if !allZeroBytes(img[200:232]) {
+			return selectedRoot{}, errors.New("readonly: durable root record v2 digest non-zero")
+		}
+		rec.dirRootPageID = binary.LittleEndian.Uint64(img[176:184])
+		rec.dirPhysicalCount = binary.LittleEndian.Uint64(img[184:192])
+		rec.dirLogicalCount = binary.LittleEndian.Uint64(img[192:200])
+		if rec.dirRootPageID == 0 {
+			return selectedRoot{}, errors.New("readonly: durable root record v2 missing directory root")
+		}
+	} else {
+		rec.manifestFirstPage = binary.LittleEndian.Uint64(img[176:184])
+		rec.manifestByteLen = binary.LittleEndian.Uint64(img[184:192])
+		rec.manifestEntries = binary.LittleEndian.Uint32(img[192:196])
+		rec.manifestPages = binary.LittleEndian.Uint32(img[196:200])
+		copy(rec.manifestDigest[:], img[200:232])
+	}
+	return rec, nil
 }
 
 func allZeroBytes(b []byte) bool {

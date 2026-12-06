@@ -580,3 +580,62 @@ func TestGet_RejectsUnsupportedTemplatePayload(t *testing.T) {
 		t.Fatalf("Get(tmpl-key) error = %v, want ErrUnsupportedTemplatePayload", err)
 	}
 }
+
+func TestOpen_RejectsMissingValueLogDependency(t *testing.T) {
+	dir := t.TempDir()
+	opts := treedb.OptionsFor(treedb.ProfileNoWALFast, dir)
+	opts.ValueLog.PointerThreshold = 1
+
+	wdb, err := treedb.Open(opts)
+	if err != nil {
+		t.Fatalf("treedb.Open: %v", err)
+	}
+	// Checkpoint 1 (fills meta slot 1 with a value-log dependency).
+	if err := wdb.Set([]byte("k1"), bytes.Repeat([]byte("v"), 512)); err != nil {
+		_ = wdb.Close()
+		t.Fatalf("Set(k1): %v", err)
+	}
+	if err := wdb.Checkpoint(); err != nil {
+		_ = wdb.Close()
+		t.Fatalf("Checkpoint(1): %v", err)
+	}
+	// Checkpoint 2 (fills meta slot 0 with the same value-log dependency, so both slots depend on it).
+	if err := wdb.Set([]byte("k2"), bytes.Repeat([]byte("w"), 512)); err != nil {
+		_ = wdb.Close()
+		t.Fatalf("Set(k2): %v", err)
+	}
+	if err := wdb.Checkpoint(); err != nil {
+		_ = wdb.Close()
+		t.Fatalf("Checkpoint(2): %v", err)
+	}
+	if err := wdb.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	// Remove all value_vlog segments so both durable root slots have broken closures.
+	baseDir := dir
+	if _, err := os.Stat(filepath.Join(dir, "maindb", "index.db")); err == nil {
+		baseDir = filepath.Join(dir, "maindb")
+	}
+	vlogDir := filepath.Join(baseDir, "value_vlog")
+	entries, err := os.ReadDir(vlogDir)
+	if err != nil || len(entries) == 0 {
+		t.Fatalf("expected value_vlog segments in %s, err=%v", vlogDir, err)
+	}
+	for _, e := range entries {
+		if strings.HasSuffix(e.Name(), ".log") {
+			if err := os.Remove(filepath.Join(vlogDir, e.Name())); err != nil {
+				t.Fatalf("Remove(%s): %v", e.Name(), err)
+			}
+		}
+	}
+
+	ro, err := readonly.Open(readonly.Options{Dir: dir})
+	if err == nil {
+		_ = ro.Close()
+		t.Fatalf("readonly.Open succeeded despite missing value-log dependency on both slots")
+	}
+	if !errors.Is(err, readonly.ErrNoValidMeta) {
+		t.Fatalf("readonly.Open error = %v, want ErrNoValidMeta", err)
+	}
+}
