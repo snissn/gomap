@@ -4123,7 +4123,7 @@ func lowerExprForMem(e Expr, tbl *memTable, params []ParamValue) (*query.Expr, e
 		if err != nil {
 			return nil, err
 		}
-		return query.Call("CAST", ch, query.Lit(query.StringValue(n.TargetType))), nil
+		return lowerCastExpr(ch, n.TargetType)
 	case *CaseExpr:
 		var args []*query.Expr
 		var opExpr *query.Expr
@@ -4186,6 +4186,16 @@ func evalStaticParamExpr(e Expr, params []ParamValue) (query.Value, error) {
 			return query.Value{}, fmt.Errorf("%w: parameter index %d out of range", ErrSyntax, n.Index+1)
 		}
 		return params[n.Index].Val, nil
+	case *CastExpr:
+		v, err := evalStaticParamExpr(n.Expr, params)
+		if err != nil {
+			return query.Value{}, err
+		}
+		normTarget, err := normalizeCastTargetType(n.TargetType)
+		if err != nil {
+			return query.Value{}, err
+		}
+		return evalSQLCastValue(v, normTarget)
 	default:
 		return query.Value{}, fmt.Errorf("%w: expected literal or parameter", ErrSyntax)
 	}

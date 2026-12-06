@@ -1229,17 +1229,28 @@ func (p *parser) parsePostfixJSON() (Expr, error) {
 	if err != nil {
 		return nil, err
 	}
-	for p.cur.Kind == TokArrow || p.cur.Kind == TokDoubleArrow {
-		asText := p.cur.Kind == TokDoubleArrow
-		p.advance()
-		if p.cur.Kind != TokString {
-			return nil, fmt.Errorf("%w: JSON path operator requires string key at offset %d", ErrSyntax, p.cur.Pos)
+	for {
+		switch p.cur.Kind {
+		case TokArrow, TokDoubleArrow:
+			asText := p.cur.Kind == TokDoubleArrow
+			p.advance()
+			if p.cur.Kind != TokString {
+				return nil, fmt.Errorf("%w: JSON path operator requires string key at offset %d", ErrSyntax, p.cur.Pos)
+			}
+			seg := unescapeSQLQuote(p.cur.Raw, '\'')
+			p.advance()
+			expr = &JSONPathExpr{Target: expr, Path: []string{seg}, AsText: asText}
+		case TokDoubleColon:
+			p.advance()
+			typeName, err := p.parseCastTypeName()
+			if err != nil {
+				return nil, err
+			}
+			expr = &CastExpr{Expr: expr, TargetType: typeName}
+		default:
+			return expr, nil
 		}
-		seg := unescapeSQLQuote(p.cur.Raw, '\'')
-		p.advance()
-		expr = &JSONPathExpr{Target: expr, Path: []string{seg}, AsText: asText}
 	}
-	return expr, nil
 }
 
 func (p *parser) parsePrimary() (Expr, error) {
@@ -1353,6 +1364,12 @@ func (p *parser) parsePrimary() (Expr, error) {
 		return p.parseCase()
 
 	case TokIdent, TokQuotedIdent:
+		// Check for PostgreSQL typed string literals: <type_name> 'literal'
+		if p.cur.Kind == TokIdent {
+			if typedLit, ok := p.tryParseTypedStringLiteral(); ok {
+				return typedLit, nil
+			}
+		}
 		// Check if this is a function call: ident(...)
 		if p.cur.Kind == TokIdent && p.peekToken().Kind == TokLParen {
 			return p.parseFuncCall()
@@ -1560,7 +1577,7 @@ func (p *parser) parseCast() (Expr, error) {
 	if _, err := p.expect(TokAs); err != nil {
 		return nil, err
 	}
-	typeName, err := p.expectIdent()
+	typeName, err := p.parseCastTypeName()
 	if err != nil {
 		return nil, err
 	}
@@ -1569,8 +1586,174 @@ func (p *parser) parseCast() (Expr, error) {
 	}
 	return &CastExpr{
 		Expr:       expr,
-		TargetType: strings.ToUpper(typeName),
+		TargetType: typeName,
 	}, nil
+}
+
+// isTypedLiteralTypeStart reports whether upper is a PostgreSQL SQL type
+// keyword that may introduce a typed string literal (e.g. bool 't', int4 '42',
+// double precision '1.5', character varying 'abc').
+func isTypedLiteralTypeStart(upper string) bool {
+	switch upper {
+	case "BOOL", "BOOLEAN",
+		"INT", "INT2", "INT4", "INT8", "INT64", "INTEGER", "BIGINT", "SMALLINT",
+		"FLOAT", "FLOAT4", "FLOAT8", "FLOAT64", "REAL", "DOUBLE", "NUMERIC", "DECIMAL",
+		"TEXT", "STRING", "VARCHAR", "CHAR", "CHARACTER", "BPCHAR", "NAME",
+		"DATE", "TIME", "TIMESTAMP", "TIMESTAMPTZ", "INTERVAL",
+		"JSON", "JSONB", "UUID":
+		return true
+	default:
+		return false
+	}
+}
+
+// tryParseTypedStringLiteral attempts to parse a PostgreSQL typed string
+// literal of the form `<type_name> 'literal'`. If the tokens do not form a
+// type name immediately followed by a string literal, the parser state is
+// restored untouched and (nil, false) is returned.
+func (p *parser) tryParseTypedStringLiteral() (Expr, bool) {
+	if p.cur.Kind != TokIdent || !isTypedLiteralTypeStart(strings.ToUpper(p.cur.Raw)) {
+		return nil, false
+	}
+	savedLex, savedCur, savedPeek, savedHasPeek := p.lex, p.cur, p.peek, p.hasPeek
+	typeName, err := p.parseCastTypeName()
+	if err != nil || p.cur.Kind != TokString {
+		p.lex, p.cur, p.peek, p.hasPeek = savedLex, savedCur, savedPeek, savedHasPeek
+		return nil, false
+	}
+	s := unescapeSQLQuote(p.cur.Raw, '\'')
+	p.advance()
+	return &CastExpr{
+		Expr:       &LiteralExpr{Val: query.StringValue(s)},
+		TargetType: typeName,
+	}, true
+}
+
+// parseCastTypeName parses a PostgreSQL cast target type name including
+// optional schema qualifier (e.g. pg_catalog.int4), multi-word SQL types
+// (DOUBLE PRECISION, CHARACTER VARYING, TIMESTAMP WITH TIME ZONE), optional
+// parenthesized modifiers (varchar(10), numeric(10, 2)), and optional array
+// suffixes ([]). It returns the normalized uppercase type name.
+func (p *parser) parseCastTypeName() (string, error) {
+	name, err := p.expectIdent()
+	if err != nil {
+		return "", err
+	}
+	// Allow optional schema prefix such as pg_catalog.int4.
+	if p.cur.Kind == TokDot {
+		p.advance()
+		name, err = p.expectIdent()
+		if err != nil {
+			return "", err
+		}
+	}
+	upper := strings.ToUpper(name)
+
+	// Multi-word SQL type names.
+	switch upper {
+	case "DOUBLE":
+		if p.isIdentWord("PRECISION") {
+			p.advance()
+			upper = "DOUBLE PRECISION"
+		}
+	case "CHARACTER":
+		if p.isIdentWord("VARYING") {
+			p.advance()
+			upper = "CHARACTER VARYING"
+		}
+	case "BIT":
+		if p.isIdentWord("VARYING") {
+			p.advance()
+			upper = "BIT VARYING"
+		}
+	}
+
+	// Optional parenthesized type modifiers before WITH/WITHOUT TIME ZONE
+	// (e.g. varchar(10), numeric(10, 2), timestamp(6) with time zone).
+	if p.cur.Kind == TokLParen {
+		mods, err := p.parseCastTypeModifiers()
+		if err != nil {
+			return "", err
+		}
+		upper += mods
+	}
+
+	// TIME / TIMESTAMP [WITH | WITHOUT] TIME ZONE
+	if upper == "TIME" || upper == "TIMESTAMP" || strings.HasPrefix(upper, "TIME(") || strings.HasPrefix(upper, "TIMESTAMP(") {
+		if p.cur.Kind == TokWith {
+			p.advance()
+			if !p.isIdentWord("TIME") {
+				return "", fmt.Errorf("%w: expected TIME after %s WITH at offset %d", ErrSyntax, upper, p.cur.Pos)
+			}
+			p.advance()
+			if !p.isIdentWord("ZONE") {
+				return "", fmt.Errorf("%w: expected ZONE after %s WITH TIME at offset %d", ErrSyntax, upper, p.cur.Pos)
+			}
+			p.advance()
+			upper += " WITH TIME ZONE"
+		} else if p.isIdentWord("WITHOUT") {
+			p.advance()
+			if !p.isIdentWord("TIME") {
+				return "", fmt.Errorf("%w: expected TIME after %s WITHOUT at offset %d", ErrSyntax, upper, p.cur.Pos)
+			}
+			p.advance()
+			if !p.isIdentWord("ZONE") {
+				return "", fmt.Errorf("%w: expected ZONE after %s WITHOUT TIME at offset %d", ErrSyntax, upper, p.cur.Pos)
+			}
+			p.advance()
+			upper += " WITHOUT TIME ZONE"
+		}
+	}
+
+	// Optional array suffixes: [] or [N]
+	for p.cur.Kind == TokLBracket {
+		p.advance()
+		if p.cur.Kind != TokRBracket {
+			if p.cur.Kind != TokInt {
+				return "", fmt.Errorf("%w: expected integer array dimension in cast type at offset %d", ErrSyntax, p.cur.Pos)
+			}
+			p.advance()
+		}
+		if _, err := p.expect(TokRBracket); err != nil {
+			return "", err
+		}
+		upper += "[]"
+	}
+
+	return upper, nil
+}
+
+func (p *parser) parseCastTypeModifiers() (string, error) {
+	if _, err := p.expect(TokLParen); err != nil {
+		return "", err
+	}
+	var b strings.Builder
+	b.WriteByte('(')
+	first := true
+	for {
+		if !first {
+			b.WriteByte(',')
+		}
+		first = false
+		if p.cur.Kind == TokMinus {
+			b.WriteByte('-')
+			p.advance()
+		}
+		if p.cur.Kind != TokInt {
+			return "", fmt.Errorf("%w: expected integer type modifier, got %q at offset %d", ErrSyntax, p.cur.Raw, p.cur.Pos)
+		}
+		b.WriteString(p.cur.Raw)
+		p.advance()
+		if p.cur.Kind != TokComma {
+			break
+		}
+		p.advance()
+	}
+	if _, err := p.expect(TokRParen); err != nil {
+		return "", err
+	}
+	b.WriteByte(')')
+	return b.String(), nil
 }
 
 func (p *parser) parseCase() (Expr, error) {
