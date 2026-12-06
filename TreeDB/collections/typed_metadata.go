@@ -34,6 +34,9 @@ var ErrTypedMetadataInvalid = errors.New("collections: invalid typed metadata up
 // and map keys must instead be supplied as explicit UTF-8 strings. Serializers
 // must not mutate the request. All potentially serialized Go fields are checked.
 func (c *Collection) UpdateTypedMetadataByID(ids [][]byte, set map[string]any, unset []string, expectedGeneration uint64) (TypedMetadataUpdateResult, error) {
+	if c != nil && c.RLSEnabled() {
+		return TypedMetadataUpdateResult{}, ErrRLSMissingPrincipal
+	}
 	if len(ids) == 0 {
 		return TypedMetadataUpdateResult{}, fmt.Errorf("%w: at least one ID is required", ErrTypedMetadataInvalid)
 	}

@@ -62,6 +62,13 @@ func (c *Collection) FindAndModify(ctx context.Context, req FindAndModifyRequest
 	if err := ctx.Err(); err != nil {
 		return FindAndModifyResult{}, err
 	}
+	_, policy, bypassRLS, rlsErr := c.ResolveRLSPrincipal(ctx)
+	if rlsErr != nil {
+		return FindAndModifyResult{}, rlsErr
+	}
+	if policy.Enabled && !bypassRLS {
+		return FindAndModifyResult{}, ErrRLSDenied
+	}
 	actionCount := 0
 	if req.Remove {
 		actionCount++

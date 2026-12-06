@@ -2040,4 +2040,25 @@ func TestRLS_QueryRowsWithIndexes_AndMultikeyCovering(t *testing.T) {
 	}); !errors.Is(err, ErrRLSMissingPrincipal) {
 		t.Fatalf("RunTypedColumnBoolPredicateAggregate err=%v, want ErrRLSMissingPrincipal", err)
 	}
+	if _, err := col.ReplaceTypedSourceByID([][]byte{[]byte("a1")}, nil, nil, nil); !errors.Is(err, ErrRLSMissingPrincipal) {
+		t.Fatalf("ReplaceTypedSourceByID err=%v, want ErrRLSMissingPrincipal", err)
+	}
+	if _, err := col.UpsertTypedBatch([][]byte{[]byte("a1")}, nil, nil); !errors.Is(err, ErrRLSMissingPrincipal) {
+		t.Fatalf("UpsertTypedBatch err=%v, want ErrRLSMissingPrincipal", err)
+	}
+	if _, _, err := col.UpsertTypedBatchWithStats([][]byte{[]byte("a1")}, nil, nil); !errors.Is(err, ErrRLSMissingPrincipal) {
+		t.Fatalf("UpsertTypedBatchWithStats err=%v, want ErrRLSMissingPrincipal", err)
+	}
+	if _, err := col.UpdateTypedMetadataByID([][]byte{[]byte("a1")}, map[string]any{"x": 1}, nil, 1); !errors.Is(err, ErrRLSMissingPrincipal) {
+		t.Fatalf("UpdateTypedMetadataByID err=%v, want ErrRLSMissingPrincipal", err)
+	}
+	if _, err := col.DeleteChunkedDocument([]byte("a1")); !errors.Is(err, ErrRLSMissingPrincipal) {
+		t.Fatalf("DeleteChunkedDocument err=%v, want ErrRLSMissingPrincipal", err)
+	}
+	if _, err := col.SearchHybridTextCandidates(HybridTextQuery{}); !errors.Is(err, ErrRLSMissingPrincipal) {
+		t.Fatalf("SearchHybridTextCandidates err=%v, want ErrRLSMissingPrincipal", err)
+	}
+	if _, err := col.SearchHybridVectorCandidates(HybridVectorQuery{}); !errors.Is(err, ErrRLSMissingPrincipal) {
+		t.Fatalf("SearchHybridVectorCandidates err=%v, want ErrRLSMissingPrincipal", err)
+	}
 }

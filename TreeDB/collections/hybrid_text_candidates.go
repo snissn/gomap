@@ -21,6 +21,9 @@ const hybridTextCandidateDefaultScanCandidateLimit = 8 * 1024
 // fallback. Match attribution is opt-in through HybridTextQuery.IncludeTextMatches;
 // the default candidate path is score-only.
 func (c *Collection) SearchHybridTextCandidates(query HybridTextQuery) (HybridCandidateResponse, error) {
+	if c != nil && c.RLSEnabled() {
+		return HybridCandidateResponse{}, ErrRLSMissingPrincipal
+	}
 	return c.searchHybridTextCandidates(query, hybridScalarIDs{})
 }
 

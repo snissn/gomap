@@ -24,6 +24,9 @@ var errHybridVectorAllowSetScanBudgetExceeded = errors.New("collections: hybrid 
 // ranks, and fails closed if the backing vector path reports any document
 // materialization or unavailable vector-index state.
 func (c *Collection) SearchHybridVectorCandidates(query HybridVectorQuery) (HybridCandidateResponse, error) {
+	if c != nil && c.RLSEnabled() {
+		return HybridCandidateResponse{}, ErrRLSMissingPrincipal
+	}
 	if c != nil && c.nativeJSON != nil && c.typedGraphServingPolicy() == nil {
 		view, err := c.openCollectionReadViewUnchecked()
 		if err != nil {

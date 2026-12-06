@@ -763,6 +763,13 @@ func (c *Collection) DeleteByFilter(ctx context.Context, filter DocumentFilter, 
 	if err := ctx.Err(); err != nil {
 		return 0, err
 	}
+	_, policy, bypassRLS, err := c.ResolveRLSPrincipal(ctx)
+	if err != nil {
+		return 0, err
+	}
+	if policy.Enabled && !bypassRLS {
+		return 0, ErrRLSDenied
+	}
 	compiledFilter, err := compileDocumentFilter(filter)
 	if err != nil {
 		return 0, err
