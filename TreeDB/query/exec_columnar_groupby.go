@@ -1151,6 +1151,7 @@ type fastFloatAggAccum struct {
 	sum    float64
 	ext    float64
 	hasNaN bool
+	seen   bool
 }
 
 func fastFloatAggColumnsReady(batch *collections.ProjectedColumnBatch, aggs []fastIntAggSpec) bool {
@@ -1286,9 +1287,15 @@ func accumulateDictKeyFloatPart(
 		return false, nil
 	}
 	keyCol := &batch.Columns[keySlot]
+	if filtered && len(matched) == 0 {
+		return true, nil
+	}
 	dictLen := len(keyCol.DictBytes)
 	numAggs := len(aggs)
 	if dictLen == 0 || numAggs == 0 {
+		return false, nil
+	}
+	if tbl.maxMemBytes > 0 && int64(dictLen)*(int64(numAggs)*32+1) > tbl.maxMemBytes/2 {
 		return false, nil
 	}
 	codes := keyCol.DictCodes
@@ -1308,12 +1315,14 @@ func accumulateDictKeyFloatPart(
 					for _, r := range matched {
 						if c := uint32(codes[r]); c < uDict {
 							partAggs[c].count++
+							partAggs[c].seen = true
 						}
 					}
 				} else {
 					for _, c := range codes {
 						if uc := uint32(c); uc < uDict {
 							partAggs[uc].count++
+							partAggs[uc].seen = true
 						}
 					}
 				}
@@ -1324,9 +1333,10 @@ func accumulateDictKeyFloatPart(
 						if c >= uDict {
 							continue
 						}
+						acc := &partAggs[c]
+						acc.seen = true
 						v := vals[r]
 						if v == v || sem == NullSemanticsMongo {
-							acc := &partAggs[c]
 							acc.sum += v
 							acc.count++
 						}
@@ -1337,9 +1347,10 @@ func accumulateDictKeyFloatPart(
 						if uc >= uDict {
 							continue
 						}
+						acc := &partAggs[uc]
+						acc.seen = true
 						v := vals[r]
 						if v == v || sem == NullSemanticsMongo {
-							acc := &partAggs[uc]
 							acc.sum += v
 							acc.count++
 						}
@@ -1435,7 +1446,7 @@ func accumulateDictKeyFloatPart(
 				}
 			}
 			for ci := range partAggs {
-				if partAggs[ci].count == 0 {
+				if !partAggs[ci].seen && partAggs[ci].count == 0 {
 					continue
 				}
 				scratch.GroupKeys[0] = StringBytesValue(keyCol.DictBytes[ci])

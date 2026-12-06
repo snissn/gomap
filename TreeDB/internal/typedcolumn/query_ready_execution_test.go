@@ -2816,13 +2816,31 @@ func TestQueryReadyDirectGroupInt64AndPred1ParallelParity(t *testing.T) {
 		}
 	}
 
-	// Overflow check
+	// Overflow falls back to serial reduction (ok=false) so part-order cancellation is preserved
 	opOvf := buildOp(QueryReadyOperatorGroupSumInt64, 1, false,
 		[][]int64{{math.MaxInt64, 1}, {0, 0}},
 		[][]int{{0, 0}, {0, 0}},
 		nil)
-	resOvf, ok := opOvf.runDirectGroupInt64Parallel(QueryReadyExecutionStats{}, 2)
-	if !ok || !errors.Is(resOvf.err, ErrQueryReadyInt64SumOverflow) {
-		t.Fatalf("overflow got ok=%v err=%v want ErrQueryReadyInt64SumOverflow", ok, resOvf.err)
+	if _, ok := opOvf.runDirectGroupInt64Parallel(QueryReadyExecutionStats{}, 2); ok {
+		t.Fatalf("expected ok=false fallback to serial on part-local overflow")
+	}
+	if _, err := opOvf.runDirect(QueryReadyExecutionStats{}); !errors.Is(err, ErrQueryReadyInt64SumOverflow) {
+		t.Fatalf("serial fallback true overflow got err=%v want ErrQueryReadyInt64SumOverflow", err)
+	}
+
+	// Cross-part cancelling sum: [-MaxInt64] in part 0, [MaxInt64, 1] in part 1 -> succeeds with 1 via serial fallback
+	opCancel := buildOp(QueryReadyOperatorGroupSumInt64, 1, false,
+		[][]int64{{-math.MaxInt64}, {math.MaxInt64, 1}},
+		[][]int{{0}, {0, 0}},
+		nil)
+	if _, ok := opCancel.runDirectGroupInt64Parallel(QueryReadyExecutionStats{}, 2); ok {
+		t.Fatalf("expected ok=false fallback on cancelling partial overflow")
+	}
+	gotCancel, err := opCancel.runDirect(QueryReadyExecutionStats{})
+	if err != nil {
+		t.Fatalf("cancelling sum via serial fallback err=%v", err)
+	}
+	if len(gotCancel.Groups) != 1 || gotCancel.Groups[0].Int64 != 1 {
+		t.Fatalf("cancelling sum got %+v want [{g0 1}]", gotCancel.Groups)
 	}
 }

@@ -5146,6 +5146,11 @@ func (r *QueryReadyOperator) runDirectGroupInt64Parallel(stats QueryReadyExecuti
 	wg.Wait()
 	elapsed := time.Since(started).Nanoseconds()
 	for w := range workerErrs {
+		if errors.Is(workerErrs[w], ErrQueryReadyInt64SumOverflow) {
+			clear(r.int64Values)
+			clear(r.seenBits)
+			return queryReadyFusedParallelResult{}, false
+		}
 		if workerErrs[w] != nil {
 			return queryReadyFusedParallelResult{result: QueryReadyOperatorResult{Stats: stats}, err: workerErrs[w]}, true
 		}
@@ -5166,7 +5171,9 @@ func (r *QueryReadyOperator) runDirectGroupInt64Parallel(stats QueryReadyExecuti
 					case QueryReadyOperatorGroupSumInt64:
 						next, ok := addCheckedInt64(r.int64Values[g], v)
 						if !ok {
-							return queryReadyFusedParallelResult{result: QueryReadyOperatorResult{Stats: stats}, err: ErrQueryReadyInt64SumOverflow}, true
+							clear(r.int64Values)
+							clear(r.seenBits)
+							return queryReadyFusedParallelResult{}, false
 						}
 						r.int64Values[g] = next
 					case QueryReadyOperatorGroupMaxInt64:

@@ -173,3 +173,50 @@ func TestAccumulateDictKeyPart_Float64Parity(t *testing.T) {
 		}
 	}
 }
+
+func TestAccumulateDictKeyPart_Float64AllNaNGroupAndMemGuard(t *testing.T) {
+	dict := [][]byte{[]byte("only_nan"), []byte("normal")}
+	codes := []int64{0, 1, 0}
+	vals := []float64{math.NaN(), 5.5, math.NaN()}
+	batch := &collections.ProjectedColumnBatch{
+		Rows: len(codes),
+		Columns: []collections.ProjectedColumnSlice{
+			{Kind: collections.ProjectedColumnString, DictBytes: dict, DictCodes: codes},
+			{Kind: collections.ProjectedColumnFloat64, Float64s: vals},
+		},
+	}
+	for _, op := range []AggOp{AggSum, AggAvg} {
+		tbl := newTestArenaGroupTable(t, op)
+		scratch := &ExecutorScratch{GroupKeys: make([]Value, 1)}
+		handled, err := accumulateDictKeyPart(batch, 0, []fastIntAggSpec{{op: op, colSlot: 1}}, false, nil, tbl, scratch)
+		if err != nil || !handled {
+			t.Fatalf("op=%v handled=%v err=%v", op, handled, err)
+		}
+		if len(tbl.entries) != 2 {
+			t.Fatalf("op=%v expected 2 groups (preserving all-NaN group), got %d", op, len(tbl.entries))
+		}
+		got := make(map[string]Value, 2)
+		for i := range tbl.entries {
+			k := string(tbl.entries[i].keys[0].Bytes)
+			got[k] = tbl.finalizeAgg(&tbl.aggs[i])
+		}
+		if got["only_nan"].Kind != KindNull {
+			t.Fatalf("op=%v only_nan group got %+v want KindNull", op, got["only_nan"])
+		}
+		if got["normal"].F64 != 5.5 {
+			t.Fatalf("op=%v normal group got %+v want 5.5", op, got["normal"])
+		}
+	}
+
+	// Workspace memory guard: tiny maxMemBytes must decline float64 dict-key array
+	tblTiny := newTestArenaGroupTable(t, AggSum)
+	tblTiny.maxMemBytes = 64
+	scratch := &ExecutorScratch{GroupKeys: make([]Value, 1)}
+	handled, err := accumulateDictKeyPart(batch, 0, []fastIntAggSpec{{op: AggSum, colSlot: 1}}, false, nil, tblTiny, scratch)
+	if err != nil {
+		t.Fatalf("tiny budget err: %v", err)
+	}
+	if handled {
+		t.Fatalf("expected handled=false when float64 workspace exceeds maxMemBytes/2")
+	}
+}
