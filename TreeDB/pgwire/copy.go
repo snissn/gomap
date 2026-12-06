@@ -205,6 +205,9 @@ func isWordStart(b byte) bool {
 }
 
 func (c *connHandler) handleCopy(ctx context.Context, sqlStr string) (int64, error) {
+	if c.tx != nil || c.txState == 'T' {
+		return 0, fmt.Errorf("COPY inside an explicit transaction: %w", tdbsql.ErrTransactionsUnsupported)
+	}
 	if c.srv.mgr == nil {
 		return 0, &PGError{Code: SQLStateFeatureNotSupported, Message: "COPY requires a CollectionManager"}
 	}
@@ -317,6 +320,9 @@ func (c *connHandler) handleCopyRowSchema(ctx context.Context, col *collections.
 	var totalRows int64
 
 	flushChunk := func(n int) error {
+		if n > len(rows) {
+			n = len(rows)
+		}
 		if n == 0 {
 			return nil
 		}
@@ -333,8 +339,13 @@ func (c *connHandler) handleCopyRowSchema(ctx context.Context, col *collections.
 			}
 			totalRows += int64(end - start)
 		}
-		ids = ids[:0]
-		rows = rows[:0]
+		rem := len(rows) - n
+		copy(ids[:rem], ids[n:])
+		clear(ids[rem:])
+		ids = ids[:rem]
+		copy(rows[:rem], rows[n:])
+		clear(rows[rem:])
+		rows = rows[:rem]
 		return nil
 	}
 
@@ -407,6 +418,9 @@ func (c *connHandler) handleCopyDocument(ctx context.Context, col *collections.C
 	var totalRows int64
 
 	flushChunk := func(n int) error {
+		if n > len(docs) {
+			n = len(docs)
+		}
 		if n == 0 {
 			return nil
 		}
@@ -438,8 +452,13 @@ func (c *connHandler) handleCopyDocument(ctx context.Context, col *collections.C
 			}
 			totalRows += int64(end - start)
 		}
-		ids = ids[:0]
-		docs = docs[:0]
+		rem := len(docs) - n
+		copy(ids[:rem], ids[n:])
+		clear(ids[rem:])
+		ids = ids[:rem]
+		copy(docs[:rem], docs[n:])
+		clear(docs[rem:])
+		docs = docs[:rem]
 		return nil
 	}
 

@@ -1248,6 +1248,176 @@ func TestPGWire_CopyText(t *testing.T) {
 	}
 }
 
+func TestPGWire_CopyLarge4500Rows(t *testing.T) {
+	env := startTestServer(t, Config{DefaultEngine: "row"})
+	c := dialPG(t, "tcp", env.addr, false)
+	defer c.close()
+
+	const wantRows = 4500
+
+	// 1. Binary COPY of 4,500 rows (> copyAtomicBufferLimit of 4,000).
+	if res := c.simpleQuery(`CREATE TABLE cp_bin_large (id bigint NOT NULL PRIMARY KEY, bucket bigint NOT NULL, payload bytea NOT NULL)`); res.err != nil {
+		t.Fatalf("CREATE TABLE cp_bin_large: %v", res.err)
+	}
+	seedCopyBinary(t, c, "cp_bin_large", 0, wantRows, 128, 16)
+
+	res := c.simpleQuery("SELECT COUNT(*) FROM cp_bin_large")
+	if res.err != nil || len(res.rows) != 1 || string(res.rows[0][0]) != "4500" {
+		t.Fatalf("COUNT after 4500-row COPY BINARY: %+v", res)
+	}
+	for _, checkID := range []int64{0, 1999, 2000, 3999, 4499} {
+		r := c.simpleQuery(fmt.Sprintf("SELECT id FROM cp_bin_large WHERE id = %d", checkID))
+		if r.err != nil || len(r.rows) != 1 || string(r.rows[0][0]) != fmt.Sprintf("%d", checkID) {
+			t.Fatalf("binary boundary row %d missing: %+v", checkID, r)
+		}
+	}
+
+	// 2. Text COPY of 4,500 rows into row-schema table.
+	if res := c.simpleQuery(`CREATE TABLE cp_txt_large (id bigint NOT NULL PRIMARY KEY, name text NOT NULL)`); res.err != nil {
+		t.Fatalf("CREATE TABLE cp_txt_large: %v", res.err)
+	}
+	_ = c.writeMsg(msgQuery, append([]byte("COPY cp_txt_large FROM STDIN (FORMAT text)"), 0))
+	_ = c.w.Flush()
+	expectMsg(t, c, respCopyInResponse)
+
+	var textBuf bytes.Buffer
+	for i := 0; i < wantRows; i++ {
+		fmt.Fprintf(&textBuf, "%d\trow_%d\n", i, i)
+	}
+	textBuf.WriteString("\\.\n")
+	_ = c.writeMsg(msgCopyData, textBuf.Bytes())
+	_ = c.writeMsg(msgCopyDone, nil)
+	_ = c.w.Flush()
+
+	expectCommandComplete(t, c, "COPY 4500")
+	expectReady(t, c, 'I')
+
+	res = c.simpleQuery("SELECT COUNT(*) FROM cp_txt_large")
+	if res.err != nil || len(res.rows) != 1 || string(res.rows[0][0]) != "4500" {
+		t.Fatalf("COUNT after 4500-row COPY TEXT: %+v", res)
+	}
+	for _, checkID := range []int64{0, 1999, 2000, 3999, 4499} {
+		r := c.simpleQuery(fmt.Sprintf("SELECT name FROM cp_txt_large WHERE id = %d", checkID))
+		if r.err != nil || len(r.rows) != 1 || string(r.rows[0][0]) != fmt.Sprintf("row_%d", checkID) {
+			t.Fatalf("text boundary row %d missing: %+v", checkID, r)
+		}
+	}
+
+	// 3. Document COPY of 4,500 rows into document table.
+	if _, err := env.mgr.CreateCollection(&collections.CollectionMeta{Name: "cp_doc_large"}); err != nil {
+		t.Fatalf("CreateCollection cp_doc_large: %v", err)
+	}
+	_ = c.writeMsg(msgQuery, append([]byte("COPY cp_doc_large (_id, name) FROM STDIN (FORMAT text)"), 0))
+	_ = c.w.Flush()
+	expectMsg(t, c, respCopyInResponse)
+
+	var docBuf bytes.Buffer
+	for i := 0; i < wantRows; i++ {
+		fmt.Fprintf(&docBuf, "k%04d\tdoc_%d\n", i, i)
+	}
+	docBuf.WriteString("\\.\n")
+	_ = c.writeMsg(msgCopyData, docBuf.Bytes())
+	_ = c.writeMsg(msgCopyDone, nil)
+	_ = c.w.Flush()
+
+	expectCommandComplete(t, c, "COPY 4500")
+	expectReady(t, c, 'I')
+
+	res = c.simpleQuery("SELECT COUNT(*) FROM cp_doc_large")
+	if res.err != nil || len(res.rows) != 1 || string(res.rows[0][0]) != "4500" {
+		t.Fatalf("COUNT after 4500-row COPY DOCUMENT: %+v", res)
+	}
+}
+
+func TestPGWire_CopyRejectedInTransaction(t *testing.T) {
+	env := startTestServer(t, Config{DefaultEngine: "row"})
+	c := dialPG(t, "tcp", env.addr, false)
+	defer c.close()
+
+	if res := c.simpleQuery(`CREATE TABLE cp_tx (id bigint NOT NULL PRIMARY KEY, name text NULL)`); res.err != nil {
+		t.Fatalf("CREATE TABLE cp_tx: %v", res.err)
+	}
+
+	// 1. Read-write transaction: BEGIN -> COPY fails closed with 0A000 and transitions to 'E'.
+	if res := c.simpleQuery("BEGIN"); res.err != nil || res.state != 'T' {
+		t.Fatalf("BEGIN: %+v", res)
+	}
+	res := c.simpleQuery("COPY cp_tx FROM STDIN (FORMAT text)")
+	if res.err == nil || res.err.Code != SQLStateFeatureNotSupported || res.state != 'E' {
+		t.Fatalf("expected 0A000 + 'E' on COPY in BEGIN, got %+v", res)
+	}
+	// Subsequent statement in failed tx must get 25P02.
+	res = c.simpleQuery("SELECT COUNT(*) FROM cp_tx")
+	if res.err == nil || res.err.Code != SQLStateInFailedTxn || res.state != 'E' {
+		t.Fatalf("expected 25P02 + 'E' after failed COPY in tx, got %+v", res)
+	}
+	// ROLLBACK recovers cleanly to 'I'.
+	if res := c.simpleQuery("ROLLBACK"); res.err != nil || res.tag != "ROLLBACK" || res.state != 'I' {
+		t.Fatalf("ROLLBACK after failed COPY: %+v", res)
+	}
+	if res := c.simpleQuery("SELECT COUNT(*) FROM cp_tx"); res.err != nil || len(res.rows) != 1 || string(res.rows[0][0]) != "0" {
+		t.Fatalf("expected 0 rows after ROLLBACK, got %+v", res)
+	}
+
+	// 2. Read-only transaction: BEGIN READ ONLY -> COPY fails closed with 0A000 and transitions to 'E'.
+	if res := c.simpleQuery("BEGIN READ ONLY"); res.err != nil || res.state != 'T' {
+		t.Fatalf("BEGIN READ ONLY: %+v", res)
+	}
+	res = c.simpleQuery("COPY cp_tx FROM STDIN (FORMAT binary)")
+	if res.err == nil || res.err.Code != SQLStateFeatureNotSupported || res.state != 'E' {
+		t.Fatalf("expected 0A000 + 'E' on COPY in BEGIN READ ONLY, got %+v", res)
+	}
+	if res := c.simpleQuery("ROLLBACK"); res.err != nil || res.tag != "ROLLBACK" || res.state != 'I' {
+		t.Fatalf("ROLLBACK after failed READ ONLY COPY: %+v", res)
+	}
+	if res := c.simpleQuery("SELECT COUNT(*) FROM cp_tx"); res.err != nil || len(res.rows) != 1 || string(res.rows[0][0]) != "0" {
+		t.Fatalf("expected 0 rows after READ ONLY ROLLBACK, got %+v", res)
+	}
+}
+
+func TestPGWire_ExtendedErrorFlushBeforeSync(t *testing.T) {
+	env := startTestServer(t, Config{DefaultEngine: "row"})
+	c := dialPG(t, "tcp", env.addr, false)
+	defer c.close()
+
+	// Send invalid Parse followed by Flush ('H') WITHOUT Sync ('S').
+	c.writeParse("bad_stmt", "SELECT FROM ???", nil)
+	_ = c.writeMsg(msgFlush, nil)
+	if err := c.w.Flush(); err != nil {
+		t.Fatalf("flush Parse+Flush: %v", err)
+	}
+
+	// Client must receive ErrorResponse without hanging before sending Sync.
+	_ = c.nc.SetReadDeadline(time.Now().Add(2 * time.Second))
+	typ, payload, err := c.readMsg()
+	_ = c.nc.SetReadDeadline(time.Time{})
+	if err != nil {
+		t.Fatalf("read ErrorResponse after Parse+Flush (hung?): %v", err)
+	}
+	if typ != respError {
+		t.Fatalf("expected ErrorResponse, got %q", typ)
+	}
+	pgErr := parseErrorPayload(payload)
+	if pgErr.Code != SQLStateSyntaxError {
+		t.Fatalf("expected 42601 syntax error, got %v", pgErr)
+	}
+
+	// Send an ignored Describe + Flush while in skipUntilSync, then Sync.
+	c.writeDescribe('S', "bad_stmt")
+	_ = c.writeMsg(msgFlush, nil)
+	c.writeSync()
+
+	_ = c.nc.SetReadDeadline(time.Now().Add(2 * time.Second))
+	expectReady(t, c, 'I')
+	_ = c.nc.SetReadDeadline(time.Time{})
+
+	// Verify connection remains healthy after Sync.
+	res := c.simpleQuery("SELECT 1")
+	if res.err != nil || len(res.rows) != 1 || string(res.rows[0][0]) != "1" {
+		t.Fatalf("follow-up SELECT 1 failed: %+v", res)
+	}
+}
+
 // --- 6. Concurrency (-race) ---
 
 func TestPGWire_ConcurrentClients(t *testing.T) {

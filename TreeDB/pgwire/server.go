@@ -555,6 +555,10 @@ func (c *connHandler) runLoop() {
 
 		if c.skipUntilSync {
 			switch msgType {
+			case msgFlush:
+				if err := c.wc.flush(); err != nil {
+					return
+				}
 			case msgSync:
 				c.skipUntilSync = false
 				if err := c.wc.writeReadyForQuery(c.txState); err != nil {
@@ -631,7 +635,10 @@ func (c *connHandler) failExtended(err error) error {
 	}
 	c.skipUntilSync = true
 	pgErr := MapError(err)
-	return c.wc.writeErrorResponse(pgErr.Code, pgErr.Message)
+	if werr := c.wc.writeErrorResponse(pgErr.Code, pgErr.Message); werr != nil {
+		return werr
+	}
+	return c.wc.flush()
 }
 
 func (c *connHandler) failSimple(err error) error {
