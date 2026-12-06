@@ -12,7 +12,7 @@
     "M0 observation is manual diagnostic-only on a separately fixed product; no forecast starts it or replaces failed M0 acceptance.",
     "Bounded maintenance comparison is a manually granted diagnostic on fixed baseline/candidate products; no forecast starts it or establishes cost, M0 or native acceptance."
   ],
-  "discovery_source_sha256": "d8db0b89e79423e83eecef464cf7a61818cc0fb53e21dbec298d4f1420ac8487",
+  "discovery_source_sha256": "673567b4bd7462951a984d6839076128a17827635b19c72ef298cddaea3a3bd5",
   "dynamic_consumers": [
     {
       "behavior": "AST/WalkDir discovery and go test subprocess producer witnesses; all TreeDB test/race members retained",
@@ -1534,14 +1534,14 @@
           }
         }
       },
-      "git_blob": "5c80093168c00dc0c305bad4018112ec0659347e",
+      "git_blob": "9fbfc7537f937c497dd5eca8873da4e61f5be45e",
       "jobs": {
         "full-sweep-gate": {
           "checkout": [],
           "commands": [
             {
               "command_sha256": "a454f642b89bffb0d3c75561c14009111c964718072483196aa80bf2a079ba2a",
-              "entrypoint": ".github/workflows/ci-full-sweep.yml:927",
+              "entrypoint": ".github/workflows/ci-full-sweep.yml:928",
               "env": {
                 "GUARD_RESULT": "${{ needs.guard.result }}",
                 "PERF_RESULT": "${{ needs.perf-smoke.result }}",
@@ -1609,7 +1609,7 @@
           "commands": [
             {
               "command_sha256": "e4555e237d48e5423850ceb677994ca50fa2ec16e178b290035db7aba17aaa2b",
-              "entrypoint": ".github/workflows/ci-full-sweep.yml:608",
+              "entrypoint": ".github/workflows/ci-full-sweep.yml:609",
               "env": {
                 "PYTHONDONTWRITEBYTECODE": "1"
               },
@@ -1618,19 +1618,19 @@
             },
             {
               "command_sha256": "becb36b66d25c1d6a69199c55356d292da0709b99d2bb2bdd5f8a7edb58d7870",
-              "entrypoint": ".github/workflows/ci-full-sweep.yml:612",
+              "entrypoint": ".github/workflows/ci-full-sweep.yml:613",
               "invocation": "shell block at source entrypoint; source workflow owns exact commands",
               "name": "ValueLog dict compressibility bench"
             },
             {
               "command_sha256": "ca620d38d59e58812d08051c3295aa0dd2d16f1fc440f56b73e759c768dc753f",
-              "entrypoint": ".github/workflows/ci-full-sweep.yml:624",
+              "entrypoint": ".github/workflows/ci-full-sweep.yml:625",
               "invocation": "shell block at source entrypoint; source workflow owns exact commands",
               "name": "Perf baseline checker (gate)"
             },
             {
               "command_sha256": "bab88f0cdf35c36ded0b40e6a12ee7cf209001f039cbe9d4b954c8d4cdb395ca",
-              "entrypoint": ".github/workflows/ci-full-sweep.yml:636",
+              "entrypoint": ".github/workflows/ci-full-sweep.yml:637",
               "invocation": "shell block at source entrypoint; source workflow owns exact commands",
               "name": "Incompressible auto-vs-off gate"
             }
@@ -1650,7 +1650,7 @@
           "commands": [
             {
               "command_sha256": "8fe68f9851606ff80cb842347d70a192662c71b640c164945f333b8b92e8bf7d",
-              "entrypoint": ".github/workflows/ci-full-sweep.yml:878",
+              "entrypoint": ".github/workflows/ci-full-sweep.yml:879",
               "env": {
                 "BENCH_CONCURRENCY": 30,
                 "BENCH_KEYS": 20000,
@@ -1678,13 +1678,13 @@
           "commands": [
             {
               "command_sha256": "9d26549c7595c28bb8b4975ec6982aa4b9bab54456c9875d1163c1a979b3d8be",
-              "entrypoint": ".github/workflows/ci-full-sweep.yml:473",
+              "entrypoint": ".github/workflows/ci-full-sweep.yml:474",
               "invocation": "go clean -testcache",
               "name": "Expire cached test results"
             },
             {
               "command_sha256": "f5fd0fc512967be7394119bdeaffb6a60196977ee69315178d51e15ea15101c9",
-              "entrypoint": ".github/workflows/ci-full-sweep.yml:483",
+              "entrypoint": ".github/workflows/ci-full-sweep.yml:484",
               "env": {
                 "GOMAXPROCS": 2,
                 "GOMEMLIMIT": "4GiB",
@@ -1716,13 +1716,13 @@
           "commands": [
             {
               "command_sha256": "9d26549c7595c28bb8b4975ec6982aa4b9bab54456c9875d1163c1a979b3d8be",
-              "entrypoint": ".github/workflows/ci-full-sweep.yml:473",
+              "entrypoint": ".github/workflows/ci-full-sweep.yml:474",
               "invocation": "go clean -testcache",
               "name": "Expire cached test results"
             },
             {
               "command_sha256": "f5fd0fc512967be7394119bdeaffb6a60196977ee69315178d51e15ea15101c9",
-              "entrypoint": ".github/workflows/ci-full-sweep.yml:483",
+              "entrypoint": ".github/workflows/ci-full-sweep.yml:484",
               "env": {
                 "GOMAXPROCS": 2,
                 "GOMEMLIMIT": "4GiB",
@@ -1754,20 +1754,20 @@
           "commands": [
             {
               "command_sha256": "43e9519728116f4016931c39eeb91c4f7e1c75cee5facacc7cf8ede46c1d8fc7",
-              "entrypoint": ".github/workflows/ci-full-sweep.yml:807",
+              "entrypoint": ".github/workflows/ci-full-sweep.yml:808",
               "invocation": "GOWORK=off go test -trimpath ./.github/scripts/snapshot_iterator_bench",
               "name": "Test snapshot iterator benchmark parser"
             },
             {
               "command_sha256": "33142cde9e06164a8e52fcc16a50e89fb6a55f712fbd3686fc94802ccc060293",
-              "entrypoint": ".github/workflows/ci-full-sweep.yml:811",
+              "entrypoint": ".github/workflows/ci-full-sweep.yml:812",
               "if": "github.event_name != 'pull_request'",
               "invocation": "shell block at source entrypoint; source workflow owns exact commands",
               "name": "Collect CPU-pinned snapshot iterator pairs"
             },
             {
               "command_sha256": "ffe09e6d31a658b0ba7834b26c064880392556cb23b8e2f3dc62b84cf298b330",
-              "entrypoint": ".github/workflows/ci-full-sweep.yml:835",
+              "entrypoint": ".github/workflows/ci-full-sweep.yml:836",
               "if": "always()",
               "invocation": "shell block at source entrypoint; source workflow owns exact commands",
               "name": "Publish snapshot iterator summary"
@@ -1879,7 +1879,7 @@
               "working-directory": "TreeDB"
             },
             {
-              "command_sha256": "8ea79ea70ab1ecefec1c73d307c6c4112aadfbef3896e2e99156c8177de11b51",
+              "command_sha256": "f9de7846b922a29998db41e8d80d0ef04f8b9fa940930ee26e91200b5bcc5c6f",
               "entrypoint": ".github/workflows/ci-full-sweep.yml:433",
               "env": {
                 "GOMAXPROCS": 2,
@@ -1894,7 +1894,7 @@
             },
             {
               "command_sha256": "061848783a364183136e1ec27d43bce593140368c0cd3a9207fb0f285a146781",
-              "entrypoint": ".github/workflows/ci-full-sweep.yml:440",
+              "entrypoint": ".github/workflows/ci-full-sweep.yml:441",
               "if": "always()",
               "invocation": "shell block at source entrypoint; source workflow owns exact commands",
               "name": "Summarize race timing",
@@ -2068,7 +2068,7 @@
           "commands": [
             {
               "command_sha256": "50ac3df0343afd1870032f136bd6824b61cfb80cf02e00a25c943b192eee9a06",
-              "entrypoint": ".github/workflows/ci-full-sweep.yml:539",
+              "entrypoint": ".github/workflows/ci-full-sweep.yml:540",
               "env": {
                 "GOWORK": "off"
               },
@@ -2078,14 +2078,14 @@
             },
             {
               "command_sha256": "d39066d1fdcd198197abbedc9dfba2d822cc9d9a80fe6673a8755f2e801254aa",
-              "entrypoint": ".github/workflows/ci-full-sweep.yml:547",
+              "entrypoint": ".github/workflows/ci-full-sweep.yml:548",
               "if": "${{ needs.guard.outputs.run_perf_and_suites == 'true' }}",
               "invocation": "./scripts/check_read_snapshot_guardrail.sh",
               "name": "Read-snapshot append-only guardrail"
             },
             {
               "command_sha256": "68a4757c2ff3753d4711bbc09feb5b374951ebaf7573a7ed9351a9c43d88ca90",
-              "entrypoint": ".github/workflows/ci-full-sweep.yml:551",
+              "entrypoint": ".github/workflows/ci-full-sweep.yml:552",
               "if": "${{ needs.guard.outputs.run_perf_and_suites == 'true' }}",
               "invocation": "shell block at source entrypoint; source workflow owns exact commands",
               "name": "Unified bench suites & profile smokes"
@@ -2106,7 +2106,7 @@
           "commands": [
             {
               "command_sha256": "50ac3df0343afd1870032f136bd6824b61cfb80cf02e00a25c943b192eee9a06",
-              "entrypoint": ".github/workflows/ci-full-sweep.yml:582",
+              "entrypoint": ".github/workflows/ci-full-sweep.yml:583",
               "env": {
                 "GOWORK": "off"
               },
@@ -2122,7 +2122,7 @@
           "runs_on": "macos-latest"
         }
       },
-      "sha256": "995173b1f7da5da0a5c8b8f764b7875a1a6ea9d11826a2f566d100a4d83106bd"
+      "sha256": "4e77bd5d5d9f96ea1e1f46bf57b682dbe8638c503cac6596fb0d39815723ce6f"
     },
     "ci.yml": {
       "coverage": "source workflow owns actual event eligibility; forecast never changes execution",

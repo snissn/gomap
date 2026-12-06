@@ -431,7 +431,8 @@ jobs:
           GOMAXPROCS: 2
           TREEDB_STORAGEFUZZ_STRESS: "1"
         run: |
-          go test -trimpath -json -race -p 1 -count=1 -timeout 12m ./internal/storagefuzz -run '^TestStorageRaceStress$|^TestCOWConcurrentRaceChaos$|^TestStorageEncryptionStress/concurrent_race_chaos_stress$' | tee -a treedb-race.jsonl
+          go test -trimpath -json -race -p 1 -count=1 -timeout 12m ./internal/storagefuzz -run '^TestStorageRaceStress$|^TestCOWConcurrentRaceChaos$' | tee -a treedb-race.jsonl
+          go test -trimpath -json -race -p 1 -count=1 -timeout 12m ./internal/storagefuzz -run '^TestStorageEncryptionStress$/^concurrent_race_chaos_stress$' | tee -a treedb-race.jsonl
 
       - name: Summarize race timing
         if: always()

@@ -256,16 +256,20 @@ class TestWorkflowYAMLContracts(unittest.TestCase):
         self.assertEqual(str(race_stress_step.get("if", "")), "${{ matrix.shard == 1 }}")
         self.assertEqual(str((race_stress_step.get("env") or {}).get("TREEDB_STORAGEFUZZ_STRESS", "")), "1")
         race_lines = [line.strip() for line in str(race_stress_step.get("run", "")).splitlines() if line.strip()]
-        self.assertTrue(
-            any(
-                line.startswith("go test ")
-                and " -race " in line.split(" | ", 1)[0]
-                and "./internal/storagefuzz" in line.split(" | ", 1)[0]
-                and "-run '^TestStorageRaceStress$|^TestCOWConcurrentRaceChaos$|^TestStorageEncryptionStress/concurrent_race_chaos_stress$'" in line.split(" | ", 1)[0]
-                for line in race_lines
-            ),
-            f"missing storagefuzz -race stress command in treedb-race: {race_lines}",
-        )
+        for expected_run in (
+            "-run '^TestStorageRaceStress$|^TestCOWConcurrentRaceChaos$'",
+            "-run '^TestStorageEncryptionStress$/^concurrent_race_chaos_stress$'",
+        ):
+            self.assertTrue(
+                any(
+                    line.startswith("go test ")
+                    and " -race " in line.split(" | ", 1)[0]
+                    and "./internal/storagefuzz" in line.split(" | ", 1)[0]
+                    and expected_run in line.split(" | ", 1)[0]
+                    for line in race_lines
+                ),
+                f"missing storagefuzz -race stress command ({expected_run}) in treedb-race: {race_lines}",
+            )
         # No non-matrix job in ci-full-sweep.yml may reference matrix.*
         for job_name, job in doc["jobs"].items():
             if isinstance(job, dict) and "strategy" not in job:
