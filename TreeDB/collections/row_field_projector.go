@@ -1210,6 +1210,25 @@ func (p *RowFieldProjector) extractTemplateV1(doc []byte, out []ProjectedScalar)
 	if p.numPaths == 0 {
 		return true, nil
 	}
+	if hasTemplateV1Magic(doc, templateV1InputMagic) || hasTemplateV1Magic(doc, templateV1InsertDocumentMagic) {
+		prepared, _, _, nextResolver, err := prepareTemplateV1InsertDocuments([][]byte{doc}, nil, false, false)
+		if err != nil {
+			return false, err
+		}
+		tmp := &RowFieldProjector{
+			format:                       p.format,
+			numPaths:                     p.numPaths,
+			root:                         p.root,
+			normalizeExtendedJSONNumbers: p.normalizeExtendedJSONNumbers,
+			shared: &sharedProjectorTemplateState{
+				templates:        make(map[uint64]*templateV1Template, 4),
+				templateResolver: nextResolver,
+			},
+			templateByID:  make(map[uint64]*templateV1Template, 4),
+			templatePlans: make(map[templateV1PlanKey]*templateV1NodePlan, 4),
+		}
+		return tmp.extractTemplateV1(prepared[0], out)
+	}
 	rootRef, err := parseTemplateV1StoredDocument(doc)
 	if err != nil {
 		return false, err

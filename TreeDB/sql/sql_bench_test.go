@@ -396,3 +396,80 @@ func BenchmarkTreeDBSQL(b *testing.B) {
 		}
 	})
 }
+
+func BenchmarkSQLTxn_InsertCommit(b *testing.B) {
+	mgr, cleanup := openBenchManager(b)
+	defer cleanup()
+	if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+		Name:    "txn_items",
+		Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatJSON},
+	}); err != nil {
+		b.Fatalf("CreateCollection: %v", err)
+	}
+	db := tdbsql.OpenDB(mgr)
+	defer func() { _ = db.Close() }()
+
+	ids := make([]string, b.N)
+	for i := range ids {
+		ids[i] = fmt.Sprintf("k%09d", i)
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		tx, err := db.Begin()
+		if err != nil {
+			b.Fatalf("Begin: %v", err)
+		}
+		if _, err := tx.Exec(`INSERT INTO txn_items (_id, val) VALUES (?, ?)`, ids[i], int64(i)); err != nil {
+			_ = tx.Rollback()
+			b.Fatalf("INSERT: %v", err)
+		}
+		if err := tx.Commit(); err != nil {
+			b.Fatalf("Commit: %v", err)
+		}
+	}
+}
+
+func BenchmarkSQLTxn_PointRead(b *testing.B) {
+	mgr, cleanup := openBenchManager(b)
+	defer cleanup()
+	if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+		Name:    "txn_reads",
+		Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatJSON},
+	}); err != nil {
+		b.Fatalf("CreateCollection: %v", err)
+	}
+	db := tdbsql.OpenDB(mgr)
+	defer func() { _ = db.Close() }()
+
+	const nDocs = 1024
+	ids := make([]string, nDocs)
+	for i := 0; i < nDocs; i++ {
+		ids[i] = fmt.Sprintf("r%06d", i)
+		if _, err := db.Exec(`INSERT INTO txn_reads (_id, val) VALUES (?, ?)`, ids[i], int64(i)); err != nil {
+			b.Fatalf("seed INSERT: %v", err)
+		}
+	}
+
+	tx, err := db.BeginTx(context.Background(), &stdsql.TxOptions{ReadOnly: true})
+	if err != nil {
+		b.Fatalf("BeginTx: %v", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	stmt, err := tx.Prepare(`SELECT val FROM txn_reads WHERE _id = ?`)
+	if err != nil {
+		b.Fatalf("Prepare: %v", err)
+	}
+	defer func() { _ = stmt.Close() }()
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		var val int64
+		if err := stmt.QueryRow(ids[i&(nDocs-1)]).Scan(&val); err != nil {
+			b.Fatalf("QueryRow: %v", err)
+		}
+	}
+}

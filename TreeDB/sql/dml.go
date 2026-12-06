@@ -57,36 +57,9 @@ func ExecInsert(
 	meta := col.Meta()
 	format := normalizeDocFormat(col.StorageLayoutSummary().DocumentFormat)
 
-	seenCols := make(map[string]struct{}, len(stmt.Columns))
-	for _, c := range stmt.Columns {
-		if _, dup := seenCols[c]; dup {
-			return 0, fmt.Errorf("%w: duplicate column %q in INSERT", ErrSyntax, c)
-		}
-		seenCols[c] = struct{}{}
-	}
-
-	idColIdx := -1
-	docColIdx := -1
-	for i, c := range stmt.Columns {
-		if c == "_id" {
-			idColIdx = i
-		} else if (c == "doc" || c == "_doc") && (len(stmt.Columns) == 1 || (len(stmt.Columns) == 2 && idColIdx >= 0)) {
-			docColIdx = i
-		}
-	}
-	// Handle (_id, doc) or (doc, _id) regardless of column order.
-	if docColIdx < 0 && len(stmt.Columns) == 2 && idColIdx >= 0 {
-		other := 1 - idColIdx
-		if stmt.Columns[other] == "doc" || stmt.Columns[other] == "_doc" {
-			docColIdx = other
-		}
-	}
-
-	// If doc/_doc is itself a declared typed column (on a strict RowSchema or a
-	// typed-column/hybrid/vector engine), treat it as a regular column value
-	// rather than a raw JSON document payload.
-	if docColIdx >= 0 && collectionDeclaresTypedColumn(meta, stmt.Columns[docColIdx]) {
-		docColIdx = -1
+	idColIdx, docColIdx, err := resolveInsertColumnLayout(meta, stmt)
+	if err != nil {
+		return 0, err
 	}
 
 	// Strict RowSchema tables always insert through execInsertRowSchema so
@@ -99,60 +72,9 @@ func ExecInsert(
 		return execInsertRowSchema(col, meta.Options.RowSchema, stmt, params, idColIdx)
 	}
 
-	ids := make([][]byte, len(stmt.Rows))
-	docs := make([][]byte, len(stmt.Rows))
-
-	for ri, row := range stmt.Rows {
-		if idColIdx >= 0 {
-			iv, err := evalDMLExpr(row[idColIdx], params)
-			if err != nil {
-				return 0, err
-			}
-			idBytes, err := queryValueToIDBytes(iv)
-			if err != nil {
-				return 0, err
-			}
-			ids[ri] = idBytes
-		}
-
-		if docColIdx >= 0 {
-			dv, err := evalDMLExpr(row[docColIdx], params)
-			if err != nil {
-				return 0, err
-			}
-			var raw []byte
-			switch dv.Kind {
-			case query.KindString, query.KindBytes:
-				raw = dv.Bytes
-			default:
-				return 0, fmt.Errorf("%w: INSERT doc column must be JSON string or bytes", ErrSyntax)
-			}
-			encoded, err := encodeRawDocForFormat(raw, format, ids[ri])
-			if err != nil {
-				return 0, err
-			}
-			docs[ri] = encoded
-		} else {
-			docMap := make(map[string]any, len(stmt.Columns))
-			for ci, colName := range stmt.Columns {
-				if ci == idColIdx {
-					continue
-				}
-				v, err := evalDMLExpr(row[ci], params)
-				if err != nil {
-					return 0, err
-				}
-				setNestedMap(docMap, colName, queryValueToGo(v))
-			}
-			if format == collections.DocumentFormatBSON && len(ids[ri]) > 0 {
-				docMap["_id"] = string(ids[ri])
-			}
-			encoded, err := encodeMapForFormat(docMap, format)
-			if err != nil {
-				return 0, err
-			}
-			docs[ri] = encoded
-		}
+	ids, docs, err := prepareInsertDocs(stmt, params, format, idColIdx, docColIdx)
+	if err != nil {
+		return 0, err
 	}
 
 	if format == collections.DocumentFormatTemplateV1 {
@@ -1155,13 +1077,69 @@ func applyOpsToMap(m map[string]any, ops []compiledUpdateOp) error {
 	for _, op := range ops {
 		switch op.Kind {
 		case updateOpSet:
-			setNestedMap(m, op.Path, queryValueToGo(op.Val))
+			val := queryValueToGo(op.Val)
+			if op.IsVec {
+				val = op.Vec
+			}
+			if op.RowCol != nil && !op.Val.IsNullOrMissing() {
+				switch op.RowCol.Type {
+				case collections.RowColJSON:
+					if op.Val.Kind == query.KindString || op.Val.Kind == query.KindBytes {
+						var parsed any
+						dec := json.NewDecoder(bytes.NewReader(op.Val.Bytes))
+						dec.UseNumber()
+						if err := dec.Decode(&parsed); err != nil {
+							return fmt.Errorf("treedb/sql: invalid JSON for column %q: %w", op.RowCol.Name, err)
+						}
+						val = parsed
+					}
+				case collections.RowColFloat32Vector:
+					if !op.IsVec && (op.Val.Kind == query.KindString || op.Val.Kind == query.KindBytes) {
+						var vec []float32
+						if err := json.Unmarshal(op.Val.Bytes, &vec); err != nil {
+							return fmt.Errorf("treedb/sql: invalid VECTOR for column %q: %w", op.RowCol.Name, err)
+						}
+						val = vec
+					}
+				case collections.RowColFloat64:
+					switch op.Val.Kind {
+					case query.KindInt64:
+						val = float64(op.Val.I64)
+					case query.KindUint64:
+						val = float64(op.Val.U64)
+					}
+				}
+			}
+			setNestedMap(m, op.Path, val)
 		case updateOpUnset:
 			deleteNestedMap(m, op.Path)
 		case updateOpInc:
 			cur, exists := getNestedMap(m, op.Path)
 			if !exists || cur == nil {
 				// SQL arithmetic: NULL + delta remains NULL (missing stays unchanged).
+				continue
+			}
+			if op.RowCol != nil && op.RowCol.Type == collections.RowColFloat64 {
+				var base float64
+				switch cv := cur.(type) {
+				case float64:
+					base = cv
+				case int64:
+					base = float64(cv)
+				case int32:
+					base = float64(cv)
+				case uint64:
+					base = float64(cv)
+				case json.Number:
+					f, err := cv.Float64()
+					if err != nil {
+						return fmt.Errorf("treedb/sql: cannot increment non-numeric float field %q: %w", op.Path, err)
+					}
+					base = f
+				default:
+					return fmt.Errorf("treedb/sql: cannot increment non-numeric float field %q (%T)", op.Path, cur)
+				}
+				setNestedMap(m, op.Path, base+opFloatDelta(op))
 				continue
 			}
 			switch cv := cur.(type) {
@@ -1596,6 +1574,15 @@ func filterTemplateV1IncOpsForDoc(
 	if err != nil || !found {
 		return nil, found, err
 	}
+	filtered, err := filterTemplateV1IncOpsForRawDoc(col, rawDoc, ops)
+	return filtered, true, err
+}
+
+func filterTemplateV1IncOpsForRawDoc(
+	col *collections.Collection,
+	rawDoc []byte,
+	ops []compiledUpdateOp,
+) ([]compiledUpdateOp, error) {
 	incPaths := make([]string, 0, len(ops))
 	incOpIdx := make([]int, 0, len(ops))
 	for i, op := range ops {
@@ -1606,12 +1593,12 @@ func filterTemplateV1IncOpsForDoc(
 	}
 	proj, err := col.NewRowFieldProjector(incPaths, collections.RowFieldProjectorOptions{})
 	if err != nil {
-		return nil, true, err
+		return nil, err
 	}
 	defer proj.Close()
 	vals := make([]collections.ProjectedScalar, len(incPaths))
 	if _, err := proj.Extract(rawDoc, vals); err != nil {
-		return nil, true, err
+		return nil, err
 	}
 	skip := make([]bool, len(ops))
 	skipCount := 0
@@ -1639,20 +1626,20 @@ func filterTemplateV1IncOpsForDoc(
 				}
 				nextVal, err := applyExactSignedMagInc(curNeg, curMag, op)
 				if err != nil {
-					return nil, true, err
+					return nil, err
 				}
 				ensureRewritten()
 				rewritten[oi] = compiledUpdateOp{Path: op.Path, Kind: updateOpSet, Val: nextVal, RowCol: op.RowCol}
 			} else if !op.IsFloat {
 				if _, err := checkedAddInt64(v.Int64, op.DeltaI64, op.Path); err != nil {
-					return nil, true, err
+					return nil, err
 				}
 			}
 		case collections.ProjectedScalarUint64:
 			if op.IsUint {
 				nextVal, err := applyExactSignedMagInc(false, v.Uint64, op)
 				if err != nil {
-					return nil, true, err
+					return nil, err
 				}
 				ensureRewritten()
 				rewritten[oi] = compiledUpdateOp{Path: op.Path, Kind: updateOpSet, Val: nextVal, RowCol: op.RowCol}
@@ -1669,7 +1656,7 @@ func filterTemplateV1IncOpsForDoc(
 		srcOps = rewritten
 	}
 	if skipCount == 0 {
-		return srcOps, true, nil
+		return srcOps, nil
 	}
 	out := make([]compiledUpdateOp, 0, len(srcOps)-skipCount)
 	for i, op := range srcOps {
@@ -1677,7 +1664,7 @@ func filterTemplateV1IncOpsForDoc(
 			out = append(out, op)
 		}
 	}
-	return out, true, nil
+	return out, nil
 }
 
 func rowSchemaColumnByName(schema *collections.RowSchema, name string) (collections.RowColumnDef, bool) {
@@ -1718,6 +1705,106 @@ func collectionDeclaresTypedColumn(meta collections.CollectionMeta, name string)
 	return false
 }
 
+func resolveInsertColumnLayout(meta collections.CollectionMeta, stmt *InsertStmt) (idColIdx int, docColIdx int, err error) {
+	seenCols := make(map[string]struct{}, len(stmt.Columns))
+	for _, c := range stmt.Columns {
+		if _, dup := seenCols[c]; dup {
+			return -1, -1, fmt.Errorf("%w: duplicate column %q in INSERT", ErrSyntax, c)
+		}
+		seenCols[c] = struct{}{}
+	}
+
+	idColIdx = -1
+	docColIdx = -1
+	for i, c := range stmt.Columns {
+		if c == "_id" {
+			idColIdx = i
+		} else if (c == "doc" || c == "_doc") && (len(stmt.Columns) == 1 || (len(stmt.Columns) == 2 && idColIdx >= 0)) {
+			docColIdx = i
+		}
+	}
+	// Handle (_id, doc) or (doc, _id) regardless of column order.
+	if docColIdx < 0 && len(stmt.Columns) == 2 && idColIdx >= 0 {
+		other := 1 - idColIdx
+		if stmt.Columns[other] == "doc" || stmt.Columns[other] == "_doc" {
+			docColIdx = other
+		}
+	}
+
+	// If doc/_doc is itself a declared typed column (on a strict RowSchema or a
+	// typed-column/hybrid/vector engine), treat it as a regular column value
+	// rather than a raw JSON document payload.
+	if docColIdx >= 0 && collectionDeclaresTypedColumn(meta, stmt.Columns[docColIdx]) {
+		docColIdx = -1
+	}
+	return idColIdx, docColIdx, nil
+}
+
+func prepareInsertDocs(
+	stmt *InsertStmt,
+	params []ParamValue,
+	format collections.DocumentFormat,
+	idColIdx int,
+	docColIdx int,
+) ([][]byte, [][]byte, error) {
+	ids := make([][]byte, len(stmt.Rows))
+	docs := make([][]byte, len(stmt.Rows))
+
+	for ri, row := range stmt.Rows {
+		if idColIdx >= 0 {
+			iv, err := evalDMLExpr(row[idColIdx], params)
+			if err != nil {
+				return nil, nil, err
+			}
+			idBytes, err := queryValueToIDBytes(iv)
+			if err != nil {
+				return nil, nil, err
+			}
+			ids[ri] = idBytes
+		}
+
+		if docColIdx >= 0 {
+			dv, err := evalDMLExpr(row[docColIdx], params)
+			if err != nil {
+				return nil, nil, err
+			}
+			var raw []byte
+			switch dv.Kind {
+			case query.KindString, query.KindBytes:
+				raw = dv.Bytes
+			default:
+				return nil, nil, fmt.Errorf("%w: INSERT doc column must be JSON string or bytes", ErrSyntax)
+			}
+			encoded, err := encodeRawDocForFormat(raw, format, ids[ri])
+			if err != nil {
+				return nil, nil, err
+			}
+			docs[ri] = encoded
+		} else {
+			docMap := make(map[string]any, len(stmt.Columns))
+			for ci, colName := range stmt.Columns {
+				if ci == idColIdx {
+					continue
+				}
+				v, err := evalDMLExpr(row[ci], params)
+				if err != nil {
+					return nil, nil, err
+				}
+				setNestedMap(docMap, colName, queryValueToGo(v))
+			}
+			if format == collections.DocumentFormatBSON && len(ids[ri]) > 0 {
+				docMap["_id"] = string(ids[ri])
+			}
+			encoded, err := encodeMapForFormat(docMap, format)
+			if err != nil {
+				return nil, nil, err
+			}
+			docs[ri] = encoded
+		}
+	}
+	return ids, docs, nil
+}
+
 func execInsertRowSchema(
 	col *collections.Collection,
 	schema *collections.RowSchema,
@@ -1725,6 +1812,22 @@ func execInsertRowSchema(
 	params []ParamValue,
 	idColIdx int,
 ) (int64, error) {
+	ids, rowValues, err := prepareInsertRowSchema(schema, stmt, params, idColIdx)
+	if err != nil {
+		return 0, err
+	}
+	if _, err := col.InsertRowBatch(ids, rowValues); err != nil {
+		return 0, err
+	}
+	return int64(len(stmt.Rows)), nil
+}
+
+func prepareInsertRowSchema(
+	schema *collections.RowSchema,
+	stmt *InsertStmt,
+	params []ParamValue,
+	idColIdx int,
+) ([][]byte, [][]collections.RowValue, error) {
 	numSchemaCols := len(schema.Columns)
 	schemaColByName := make(map[string]int, numSchemaCols)
 	pkSchemaIdx := -1
@@ -1755,14 +1858,14 @@ func execInsertRowSchema(
 		}
 		si, ok := schemaColByName[colName]
 		if !ok {
-			return 0, fmt.Errorf("treedb/sql: unknown column %q for row_schema table %q", colName, stmt.Table)
+			return nil, nil, fmt.Errorf("treedb/sql: unknown column %q for row_schema table %q", colName, stmt.Table)
 		}
 		insertToSchema[ci] = si
 		provided[si] = true
 	}
 	for si, sc := range schema.Columns {
 		if !provided[si] && !sc.Nullable {
-			return 0, fmt.Errorf("treedb/sql: missing required NOT NULL column %q in INSERT into %q", sc.Name, stmt.Table)
+			return nil, nil, fmt.Errorf("treedb/sql: missing required NOT NULL column %q in INSERT into %q", sc.Name, stmt.Table)
 		}
 	}
 
@@ -1778,11 +1881,11 @@ func execInsertRowSchema(
 		if idColIdx >= 0 && !hasDeclaredIDCol {
 			iv, err := evalDMLExpr(row[idColIdx], params)
 			if err != nil {
-				return 0, err
+				return nil, nil, err
 			}
 			idBytes, err := queryValueToIDBytes(iv)
 			if err != nil {
-				return 0, err
+				return nil, nil, err
 			}
 			explicitID = idBytes
 		}
@@ -1794,14 +1897,14 @@ func execInsertRowSchema(
 			sc := schema.Columns[si]
 			rv, err := evalExprToRowValue(expr, params, sc)
 			if err != nil {
-				return 0, err
+				return nil, nil, err
 			}
 			cells[si] = rv
 		}
 		if idColIdx >= 0 && hasDeclaredIDCol {
 			idBytes, err := rowValueToIDBytes(schema.Columns[idSchemaIdx], cells[idSchemaIdx])
 			if err != nil {
-				return 0, err
+				return nil, nil, err
 			}
 			explicitID = idBytes
 		}
@@ -1809,10 +1912,10 @@ func execInsertRowSchema(
 		if pkSchemaIdx >= 0 && pkSchemaIdx != idSchemaIdx {
 			pkID, err := rowValueToIDBytes(schema.Columns[pkSchemaIdx], cells[pkSchemaIdx])
 			if err != nil {
-				return 0, err
+				return nil, nil, err
 			}
 			if idColIdx >= 0 && !bytes.Equal(explicitID, pkID) {
-				return 0, fmt.Errorf("treedb/sql: explicit _id %q conflicts with PRIMARY KEY column %q value %q", string(explicitID), schema.Columns[pkSchemaIdx].Name, string(pkID))
+				return nil, nil, fmt.Errorf("treedb/sql: explicit _id %q conflicts with PRIMARY KEY column %q value %q", string(explicitID), schema.Columns[pkSchemaIdx].Name, string(pkID))
 			}
 			ids[ri] = pkID
 		} else if len(explicitID) > 0 {
@@ -1820,19 +1923,16 @@ func execInsertRowSchema(
 		} else if pkSchemaIdx >= 0 {
 			idBytes, err := rowValueToIDBytes(schema.Columns[pkSchemaIdx], cells[pkSchemaIdx])
 			if err != nil {
-				return 0, err
+				return nil, nil, err
 			}
 			ids[ri] = idBytes
 		} else {
-			return 0, fmt.Errorf("treedb/sql: INSERT into row_schema table %q requires _id or a PRIMARY KEY column", stmt.Table)
+			return nil, nil, fmt.Errorf("treedb/sql: INSERT into row_schema table %q requires _id or a PRIMARY KEY column", stmt.Table)
 		}
 		rowValues[ri] = cells
 	}
 
-	if _, err := col.InsertRowBatch(ids, rowValues); err != nil {
-		return 0, err
-	}
-	return int64(len(stmt.Rows)), nil
+	return ids, rowValues, nil
 }
 
 func evalExprToRowValue(expr Expr, params []ParamValue, col collections.RowColumnDef) (collections.RowValue, error) {
