@@ -219,15 +219,12 @@ func parseDSN(dsn string) (dir string, format collections.DocumentFormat, durabi
 	if strings.HasPrefix(dsn, "file://") {
 		rest := strings.TrimPrefix(dsn, "file://")
 		var rawQuery string
-		if qIdx := strings.IndexByte(rest, '?'); qIdx >= 0 {
-			rawQuery = rest[qIdx+1:]
-			rest = rest[:qIdx]
-		}
-		if isWindowsDrivePath(rest) {
-			// Accept Windows paths passed directly as file://C:\path or file:///C:/path
+		if isRawWindowsDrivePath(rest) {
+			// Accept raw Windows paths passed directly as file://C:\path?query
 			// without failing url.Parse on the drive colon.
-			if len(rest) >= 3 && rest[0] == '/' && rest[2] == ':' {
-				rest = rest[1:]
+			if qIdx := strings.IndexByte(rest, '?'); qIdx >= 0 {
+				rawQuery = rest[qIdx+1:]
+				rest = rest[:qIdx]
 			}
 			dir = rest
 		} else {
@@ -236,6 +233,11 @@ func parseDSN(dsn string) (dir string, format collections.DocumentFormat, durabi
 				return "", "", "", fmt.Errorf("treedb/sql: invalid DSN %q: %w", dsn, uerr)
 			}
 			dir = u.Host + u.Path
+			if u.Host == "" && len(dir) >= 3 && dir[0] == '/' && isASCIIAlpha(dir[1]) && dir[2] == ':' {
+				// Standard triple-slash Windows file URI (file:///C:/Users/Jane%20Doe/db):
+				// preserve url.Parse percent-decoding and strip the leading slash.
+				dir = dir[1:]
+			}
 			rawQuery = u.RawQuery
 		}
 		q, qerr := url.ParseQuery(rawQuery)
@@ -286,11 +288,8 @@ func parseDSN(dsn string) (dir string, format collections.DocumentFormat, durabi
 	return dir, format, durability, nil
 }
 
-func isWindowsDrivePath(p string) bool {
-	if len(p) >= 2 && isASCIIAlpha(p[0]) && p[1] == ':' {
-		return true
-	}
-	return len(p) >= 3 && p[0] == '/' && isASCIIAlpha(p[1]) && p[2] == ':'
+func isRawWindowsDrivePath(p string) bool {
+	return len(p) >= 2 && isASCIIAlpha(p[0]) && p[1] == ':'
 }
 
 func isASCIIAlpha(b byte) bool {

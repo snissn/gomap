@@ -260,4 +260,28 @@ func TestCompactStorageDidWork(t *testing.T) {
 	if !compactStorageDidWork(CompactStorageStats{ZeroByteValueLogFilesDeleted: 1}) {
 		t.Fatal("deleted zero-byte value-log files must report compaction work")
 	}
+	if !compactStorageDidWork(CompactStorageStats{
+		ValueLogGC: ValueLogGCStats{SegmentsDeleted: 1},
+		Phases: []CompactStoragePhaseStats{
+			{Name: "value-log-gc"},
+			{Name: "index-vacuum", Status: CompactStoragePhaseStatusUnsupported},
+		},
+	}) {
+		t.Fatal("value-log GC deleting segments must report compaction work even when index vacuum is unsupported")
+	}
+	if !compactStorageDidWork(CompactStorageStats{
+		ValueLogRewrite: ValueLogRewriteStats{RecordsCopied: 4},
+	}) {
+		t.Fatal("value-log rewrite copying records must report compaction work")
+	}
+	if !compactStorageDidWork(CompactStorageStats{
+		LeafGenerationGC: LeafGenerationGCStats{FilesDeleted: 1},
+	}) {
+		t.Fatal("leaf-generation GC deleting files must report compaction work")
+	}
+	if !compactStorageDidWork(CompactStorageStats{
+		SystemMetadataGC: SystemMetadataGCStats{OpsCommitted: 1},
+	}) {
+		t.Fatal("system-metadata GC committing ops must report compaction work")
+	}
 }

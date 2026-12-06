@@ -21,9 +21,9 @@ func TestParseDSNWindowsFilePaths(t *testing.T) {
 			wantFormat: collections.DocumentFormatTemplateV1,
 		},
 		{
-			name:           "windows_triple_slash_drive",
-			dsn:            `file:///C:/Users/runneradmin/Temp/test002?format=bson&durability=wal_off_relaxed`,
-			wantDir:        `C:/Users/runneradmin/Temp/test002`,
+			name:           "windows_triple_slash_drive_percent_decoded",
+			dsn:            `file:///C:/Users/Jane%20Doe/Temp/test002?format=bson&durability=wal_off_relaxed`,
+			wantDir:        `C:/Users/Jane Doe/Temp/test002`,
 			wantFormat:     collections.DocumentFormatBSON,
 			wantDurability: "wal_off_relaxed",
 		},
