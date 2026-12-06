@@ -1339,4 +1339,11 @@ func TestPGCast_QueryEvalCastValueUnmodifiedNumeric(t *testing.T) {
 	if v2.Kind != query.KindFloat64 || v2.F64 != 1e100 {
 		t.Fatalf("EvalCastValue(1e100, DECIMAL) = (%v, %v), want (KindFloat64, 1e100)", v2.Kind, v2.F64)
 	}
+
+	if _, err := query.EvalCastValue(query.StringValue("1"), "NUMERIC(1000000,0)", nil); err == nil {
+		t.Fatalf("EvalCastValue(1, NUMERIC(1000000,0)): expected precision bound error, got nil")
+	}
+	if _, err := query.EvalCastValue(query.StringValue("1"), "NUMERIC(1001,0)", nil); err == nil {
+		t.Fatalf("EvalCastValue(1, NUMERIC(1001,0)): expected precision bound error, got nil")
+	}
 }

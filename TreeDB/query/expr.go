@@ -2461,8 +2461,10 @@ func isValidDecimalNumericString(s string) bool {
 	return i == n
 }
 
+const maxNumericPrecision = 1000
+
 func evalNumericCastValue(v Value, precision, scale int) (Value, error) {
-	if precision < 1 || scale < 0 || scale > precision {
+	if precision < 1 || precision > maxNumericPrecision || scale < 0 || scale > precision {
 		return Value{}, fmt.Errorf("invalid numeric(%d,%d) precision/scale", precision, scale)
 	}
 	var r *big.Rat
