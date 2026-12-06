@@ -254,7 +254,7 @@ func (s *Store) acquireDictionaryReadDefinition(id uint64, limits valuelog.COWRe
 					})
 					return admitErr
 				})
-			case valuelog.BlockCodecZSTD:
+			case valuelog.BlockCodecZSTD, valuelog.BlockCodecZSTDByteSplit4:
 				window := max(shape.RawBytes, uint64(2048))
 				decoder, err = valuelog.NewCOWDecoder(0, nil, shape.RawBytes, shape.RecordBytes, window, func(sizes valuelog.COWDecoderAllocationSizes) error {
 					var admitErr error

@@ -1013,16 +1013,23 @@ func (b *cowBackendBasis) readPhysicalPointCached(c *cowCache, w *cowReadWorkspa
 	return entry, err
 }
 
+func isSupportedNativeBlockCodec(codec valuelog.BlockCodec) bool {
+	return codec == valuelog.BlockCodecSnappy ||
+		codec == valuelog.BlockCodecLZ4 ||
+		codec == valuelog.BlockCodecZSTD ||
+		codec == valuelog.BlockCodecZSTDByteSplit4
+}
+
 func readInspectedPhysicalLeaf(c *cowCache, w *cowReadWorkspace, ptr page.LeafLogPtr, dst []byte, native, localBlock bool, independent *cowCacheDictionaryRead, record *backenddb.PinnedCOWLeafRead) ([]byte, tree.LeafLogPageReadState, error) {
 	var noProof tree.LeafLogPageReadState
 	shape := record.Shape()
 	// Packing/rewrite may legitimately publish dictionary leaves even though
 	// the ordinary caching appender supplies dictionary zero. Native callers
 	// must bring their original independently retainable definition capability.
-	// Dictionary-free block codecs (Snappy, LZ4, ZSTD) are supported on the
-	// bounded native physical leaf read path.
+	// Dictionary-free block codecs (Snappy, LZ4, ZSTD, ZSTDByteSplit4) are
+	// supported on the bounded native physical leaf read path.
 	unsupportedDictionary := shape.DictID != 0 && (independent == nil || independent.provider == nil || independent.cache != c)
-	unsupportedBlock := shape.DictID == 0 && shape.Codec != valuelog.BlockCodecSnappy && shape.Codec != valuelog.BlockCodecLZ4 && shape.Codec != valuelog.BlockCodecZSTD
+	unsupportedBlock := shape.DictID == 0 && !isSupportedNativeBlockCodec(shape.Codec)
 	if native && shape.Compressed && (unsupportedDictionary || unsupportedBlock) {
 		return nil, noProof, fmt.Errorf("COW physical leaf native-codec ptr=%+v file=%q compressed=%t dictionary=%d codec=%d record=%d raw=%d value=%d: %w", ptr.ValuePtr(), record.FileName(), shape.Compressed, shape.DictID, shape.Codec, shape.RecordBytes, shape.RawBytes, shape.ValueBytes, valuelog.ErrCOWReadUnsupported)
 	}

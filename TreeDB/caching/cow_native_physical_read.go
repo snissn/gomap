@@ -93,7 +93,7 @@ func (b *cowBackendBasis) readNativeEntryWithWorkspaceAdmitted(cache *cowCache, 
 			if shape.DictID != 0 && (independent == nil || independent.provider == nil || independent.cache != cache) {
 				return false
 			}
-			if shape.Compressed && shape.DictID == 0 && shape.Codec != valuelog.BlockCodecSnappy && shape.Codec != valuelog.BlockCodecLZ4 && shape.Codec != valuelog.BlockCodecZSTD {
+			if shape.Compressed && shape.DictID == 0 && !isSupportedNativeBlockCodec(shape.Codec) {
 				return false
 			}
 			return true
@@ -283,7 +283,7 @@ func (b *cowBackendBasis) seekLiveKeyWithWorkspace(cache *cowCache, w *cowReadWo
 		if shape.DictID != 0 && (independent == nil || independent.provider == nil || independent.cache != cache) {
 			return false
 		}
-		if shape.Compressed && shape.DictID == 0 && shape.Codec != valuelog.BlockCodecSnappy && shape.Codec != valuelog.BlockCodecLZ4 && shape.Codec != valuelog.BlockCodecZSTD {
+		if shape.Compressed && shape.DictID == 0 && !isSupportedNativeBlockCodec(shape.Codec) {
 			return false
 		}
 		return true
@@ -379,7 +379,7 @@ func (s *cowNativeScanLiveKeysState) checkShape(shape valuelog.COWRecordShape) b
 	if shape.DictID != 0 && (!s.hasDict || s.independent.provider == nil || s.independent.cache != s.cache) {
 		return false
 	}
-	if shape.Compressed && shape.DictID == 0 && shape.Codec != valuelog.BlockCodecSnappy && shape.Codec != valuelog.BlockCodecLZ4 && shape.Codec != valuelog.BlockCodecZSTD {
+	if shape.Compressed && shape.DictID == 0 && !isSupportedNativeBlockCodec(shape.Codec) {
 		return false
 	}
 	return true

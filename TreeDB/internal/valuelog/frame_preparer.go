@@ -343,7 +343,7 @@ func (p *FramePreparer) PrepareFrameInto(dst []byte, dictID uint64, dict []byte,
 			p.noBenefit = 0
 			p.skipRemain = 0
 		}
-		if rawPayloadBytes == 0 {
+		if rawPayloadBytes < minCompressPayloadBytes {
 			return p.buildRawFrameBody(dst, dictID, records, &offsets, rawPayloadBytes, false, 0)
 		}
 		forceDictProbe := shouldForceDictProbe(rawPayloadBytes)
@@ -434,7 +434,7 @@ func (p *FramePreparer) prepareBlockFrameBody(dst []byte, records []Record, offs
 		p.noBenefit = 0
 		p.skipRemain = 0
 	}
-	if rawPayloadBytes == 0 || p.shouldSkipCompression(rawPayloadBytes) {
+	if rawPayloadBytes < minCompressPayloadBytes || p.shouldSkipCompression(rawPayloadBytes) {
 		return p.buildRawFrameBody(dst, 0, records, offsets, rawPayloadBytes, false, 0)
 	}
 	if p.skipRemain > 0 {
@@ -452,8 +452,26 @@ func (p *FramePreparer) prepareBlockFrameBody(dst []byte, records []Record, offs
 			off += copy(payload[off:], records[i].Value)
 		}
 	}
+	frameCodec := p.blockCodec
+	var splitMode byteSplit4Mode
+	if p.blockCodec == BlockCodecZSTD && rawPayloadBytes >= byteSplit4MinBytes && rawPayloadBytes&3 == 0 {
+		splitMode = detectByteSplit4Mode(payload)
+	}
 	encodeStart := p.sampleEncodeStart()
-	encoded, encodeErr := encodeBlockPayloadWithScratch(p.blockCodec, payload, p.blockScratch[:0], &p.blockCodecScratch)
+	var (
+		encoded   []byte
+		encodeErr error
+	)
+	if splitMode != byteSplit4None {
+		encoded, encodeErr = encodeByteSplit4PayloadWithScratch(payload, p.blockScratch[:0], splitMode == byteSplit4Rot1, &p.blockCodecScratch)
+		if encodeErr == nil {
+			frameCodec = BlockCodecZSTDByteSplit4
+		} else {
+			encoded, encodeErr = encodeBlockPayloadWithScratch(p.blockCodec, payload, p.blockScratch[:0], &p.blockCodecScratch)
+		}
+	} else {
+		encoded, encodeErr = encodeBlockPayloadWithScratch(p.blockCodec, payload, p.blockScratch[:0], &p.blockCodecScratch)
+	}
 	encodeNs := p.sampleEncodeEnd(encodeStart, rawPayloadBytes, len(records))
 	if encoded != nil {
 		p.blockScratch = encoded[:0]
@@ -478,7 +496,7 @@ func (p *FramePreparer) prepareBlockFrameBody(dst []byte, records []Record, offs
 	}
 	p.noBenefit = 0
 	p.skipRemain = 0
-	body, err := p.buildBlockCompressedFrameBody(dst, records, offsets, encoded)
+	body, err := p.buildBlockCompressedFrameBody(dst, records, offsets, frameCodec, encoded)
 	if err != nil {
 		return nil, FrameStats{}, err
 	}
@@ -695,7 +713,7 @@ func (p *FramePreparer) buildCompressedFrameBody(dst []byte, dictID uint64, rese
 	return body, nil
 }
 
-func (p *FramePreparer) buildBlockCompressedFrameBody(dst []byte, records []Record, offsets *[MaxFrameK + 1]uint32, encoded []byte) ([]byte, error) {
+func (p *FramePreparer) buildBlockCompressedFrameBody(dst []byte, records []Record, offsets *[MaxFrameK + 1]uint32, codec BlockCodec, encoded []byte) ([]byte, error) {
 	k := len(records)
 	if k <= 0 || k > MaxFrameK {
 		return nil, ErrRecordTooLarge
@@ -715,7 +733,7 @@ func (p *FramePreparer) buildBlockCompressedFrameBody(dst []byte, records []Reco
 	body[0] = FrameVersion
 	body[1] = FrameFlagCompressed
 	body[2] = byte(k)
-	body[3] = byte(p.blockCodec)
+	body[3] = byte(codec)
 	binary.LittleEndian.PutUint64(body[4:12], 0)
 	off := FrameHeaderSize
 	for i := 0; i < k; i++ {

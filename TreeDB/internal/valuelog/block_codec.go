@@ -18,6 +18,7 @@ const (
 	BlockCodecSnappy
 	BlockCodecLZ4
 	BlockCodecZSTD
+	BlockCodecZSTDByteSplit4
 )
 
 // UnsupportedBlockCodecError reports an unknown per-frame block codec ID.
@@ -31,7 +32,7 @@ func (e UnsupportedBlockCodecError) Error() string {
 
 func normalizeBlockCodec(codec BlockCodec) BlockCodec {
 	switch codec {
-	case BlockCodecSnappy, BlockCodecLZ4, BlockCodecZSTD:
+	case BlockCodecSnappy, BlockCodecLZ4, BlockCodecZSTD, BlockCodecZSTDByteSplit4:
 		return codec
 	default:
 		return BlockCodecSnappy
@@ -72,6 +73,8 @@ func putBlockZstdEncoder(enc *zstd.Encoder) {
 // caller-owned and not safe for concurrent use.
 type blockCodecScratch struct {
 	lz4Compressor *lz4.Compressor
+	splitScratch  []byte
+	planeScratch  []byte
 }
 
 func (s *blockCodecScratch) lz4() *lz4.Compressor {
@@ -137,6 +140,10 @@ func encodeBlockPayloadWithScratch(codec BlockCodec, raw []byte, dst []byte, scr
 		}
 		defer putBlockZstdEncoder(enc)
 		return enc.EncodeAll(raw, dst[:0]), nil
+	case BlockCodecZSTDByteSplit4:
+		mode := detectByteSplit4Mode(raw)
+		rot1 := mode == byteSplit4Rot1
+		return encodeByteSplit4PayloadWithScratch(raw, dst, rot1, scratch)
 	default:
 		return nil, UnsupportedBlockCodecError{CodecID: uint8(codec)}
 	}
@@ -208,6 +215,8 @@ func decodeBlockPayload(codecID uint8, payload []byte, rawLen uint32, dst []byte
 			return nil, ErrCorrupt
 		}
 		return out, nil
+	case BlockCodecZSTDByteSplit4:
+		return decodeByteSplit4Payload(payload, rawLen, dst)
 	default:
 		return nil, UnsupportedBlockCodecError{CodecID: codecID}
 	}

@@ -2,9 +2,11 @@ package readonly_test
 
 import (
 	"bytes"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -637,5 +639,74 @@ func TestOpen_RejectsMissingValueLogDependency(t *testing.T) {
 	}
 	if !errors.Is(err, readonly.ErrNoValidMeta) {
 		t.Fatalf("readonly.Open error = %v, want ErrNoValidMeta", err)
+	}
+}
+
+func TestOpen_ZSTDByteSplit4Values(t *testing.T) {
+	dir := t.TempDir()
+	opts := treedb.OptionsFor(treedb.ProfileNoWALFast, dir)
+	opts.ValueLog.PointerThreshold = 64
+	opts.ValueLog.Compression = treedb.ValueLogCompressionBlock
+	opts.ValueLog.BlockCodec = treedb.ValueLogBlockZSTD
+
+	wdb, err := treedb.Open(opts)
+	if err != nil {
+		t.Fatalf("treedb.Open: %v", err)
+	}
+
+	expected := make(map[string][]byte, 16)
+	for i := 0; i < 8; i++ {
+		// Float32 embedding vector (1024 bytes -> triggers BlockCodecZSTDByteSplit4 rot1).
+		v := make([]byte, 256*4)
+		for j := 0; j < 256; j++ {
+			f := float32(i+1)*0.01 + float32(j)*0.001
+			binary.LittleEndian.PutUint32(v[j*4:], math.Float32bits(f))
+		}
+		k := fmt.Sprintf("emb/%04d", i)
+		if err := wdb.Set([]byte(k), v); err != nil {
+			_ = wdb.Close()
+			t.Fatalf("Set(%q): %v", k, err)
+		}
+		expected[k] = v
+	}
+	for i := 0; i < 8; i++ {
+		// Structured uint32 array (1024 bytes -> triggers BlockCodecZSTDByteSplit4 MSB).
+		v := make([]byte, 256*4)
+		for j := 0; j < 256; j++ {
+			binary.LittleEndian.PutUint32(v[j*4:], uint32(i*1000+j))
+		}
+		k := fmt.Sprintf("u32/%04d", i)
+		if err := wdb.Set([]byte(k), v); err != nil {
+			_ = wdb.Close()
+			t.Fatalf("Set(%q): %v", k, err)
+		}
+		expected[k] = v
+	}
+
+	if err := wdb.Checkpoint(); err != nil {
+		_ = wdb.Close()
+		t.Fatalf("Checkpoint: %v", err)
+	}
+	if err := wdb.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	rdb, err := readonly.Open(readonly.Options{
+		Dir:             dir,
+		VerifyChecksums: true,
+	})
+	if err != nil {
+		t.Fatalf("readonly.Open: %v", err)
+	}
+	defer func() { _ = rdb.Close() }()
+
+	for k, want := range expected {
+		got, err := rdb.Get([]byte(k))
+		if err != nil {
+			t.Fatalf("readonly.Get(%q): %v", k, err)
+		}
+		if !bytes.Equal(got, want) {
+			t.Fatalf("readonly.Get(%q) mismatch: got %d bytes, want %d bytes", k, len(got), len(want))
+		}
 	}
 }

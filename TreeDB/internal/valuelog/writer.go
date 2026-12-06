@@ -2117,6 +2117,12 @@ func (w *Writer) AppendFrameWithStatsInto(dictID uint64, dict []byte, records []
 			return ptrs, stats, nil
 		}
 
+		// Tiny payloads smaller than a zstd frame header rarely beat raw and
+		// must not poison backoff state for subsequent large frames.
+		if rawPayloadBytes < minCompressPayloadBytes {
+			return writeRaw(false, 0)
+		}
+
 		// If recent probes show compression yields no benefit, temporarily skip
 		// zstd. We periodically probe again so we can adapt if data changes.
 		forceDictProbe := shouldForceDictProbe(rawPayloadBytes)
@@ -2626,7 +2632,7 @@ func (w *Writer) appendBlockFrameWithStats(records []Record, rawPayloadBytes int
 		return ptrs, stats, nil
 	}
 
-	if rawPayloadBytes == 0 {
+	if rawPayloadBytes < minCompressPayloadBytes {
 		return writeRaw(false, 0)
 	}
 	if w.skipRemain > 0 {
@@ -2637,9 +2643,21 @@ func (w *Writer) appendBlockFrameWithStats(records []Record, rawPayloadBytes int
 		return writeRaw(false, 0)
 	}
 
+	// Fast O(1) check for 4-byte numeric/embedding payloads (e.g. float32 vectors)
+	// when default ZSTD block compression is active.
+	frameCodec := w.blockCodec
+	var splitMode byteSplit4Mode
+	if w.blockCodec == BlockCodecZSTD && rawPayloadBytes >= byteSplit4MinBytes && rawPayloadBytes&3 == 0 {
+		if k == 1 {
+			splitMode = detectByteSplit4Mode(records[0].Value)
+		} else if len(records[0].Value) >= byteSplit4MinBytes && len(records[0].Value)&3 == 0 {
+			splitMode = detectByteSplit4Mode(records[0].Value)
+		}
+	}
+
 	// EncodeAllParts starts a Zstd block for each record; stream eligible parts
 	// instead so grouped payloads retain normal cross-record block formation.
-	useNoCopyParts := w.blockCodec == BlockCodecZSTD && shouldUseEncodeAllParts(records, rawPayloadBytes)
+	useNoCopyParts := splitMode == byteSplit4None && w.blockCodec == BlockCodecZSTD && shouldUseEncodeAllParts(records, rawPayloadBytes)
 	payload := records[0].Value
 	if k > 1 && !useNoCopyParts {
 		if cap(w.rawScratch) < rawPayloadBytes {
@@ -2658,7 +2676,14 @@ func (w *Writer) appendBlockFrameWithStats(records []Record, rawPayloadBytes int
 		encodedFrame []byte
 		encodeErr    error
 	)
-	if useNoCopyParts {
+	if splitMode != byteSplit4None {
+		encoded, encodeErr = encodeByteSplit4PayloadWithScratch(payload, w.blockScratch[:0], splitMode == byteSplit4Rot1, &w.blockCodecScratch)
+		if encodeErr == nil {
+			frameCodec = BlockCodecZSTDByteSplit4
+		} else {
+			encoded, encodeErr = encodeBlockPayloadWithScratch(w.blockCodec, payload, w.blockScratch[:0], &w.blockCodecScratch)
+		}
+	} else if useNoCopyParts {
 		enc, err := getBlockZstdEncoder()
 		if err != nil {
 			encodeErr = err
@@ -2764,7 +2789,7 @@ func (w *Writer) appendBlockFrameWithStats(records []Record, rawPayloadBytes int
 	buf[frameOff] = FrameVersion
 	buf[frameOff+1] = flags
 	buf[frameOff+2] = byte(k)
-	buf[frameOff+3] = byte(w.blockCodec)
+	buf[frameOff+3] = byte(frameCodec)
 	binary.LittleEndian.PutUint64(buf[frameOff+4:frameOff+12], 0)
 	frameOff += FrameHeaderSize
 	for i := 0; i < k; i++ {

@@ -63,7 +63,7 @@ func (s *cowNativeBatchReadState) checkShape(shape valuelog.COWRecordShape) bool
 	if shape.DictID != 0 && (!s.hasDict || s.independent.provider == nil || s.independent.cache != s.cache) {
 		return false
 	}
-	if shape.Compressed && shape.DictID == 0 && shape.Codec != valuelog.BlockCodecSnappy && shape.Codec != valuelog.BlockCodecLZ4 && shape.Codec != valuelog.BlockCodecZSTD {
+	if shape.Compressed && shape.DictID == 0 && !isSupportedNativeBlockCodec(shape.Codec) {
 		return false
 	}
 	return true

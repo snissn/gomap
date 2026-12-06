@@ -2,6 +2,11 @@ package valuelog
 
 const DefaultKeepSafetyMargin = 0.10
 
+// minCompressPayloadBytes avoids attempting zstd compression on tiny frames
+// smaller than frame-header overhead, which would otherwise fail and poison
+// backoff state for subsequent compressible frames.
+const minCompressPayloadBytes = 64
+
 const (
 	// For large grouped payloads we periodically probe dict compression even when
 	// backoff is active so streams can recover quickly after a short no-benefit
