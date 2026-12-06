@@ -1246,3 +1246,74 @@ func TestCollectionMetaV7RowSchemaRoundTrip(t *testing.T) {
 		t.Fatalf("decoded RowSchema = %+v, want %+v", gotNorm.Options.RowSchema, schema)
 	}
 }
+
+func TestMetadataCommandsPreserveAllMetricsAndHalfPrecisionQuantizedCodecs(t *testing.T) {
+	client, _, _ := serveCollectionPipe(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	if err := client.Hello(ctx); err != nil {
+		t.Fatalf("Hello: %v", err)
+	}
+
+	metrics := []struct {
+		name   string
+		metric collections.VectorMetric
+	}{
+		{"cosine", collections.VectorMetricCosine},
+		{"l2", collections.VectorMetricL2},
+		{"inner_product", collections.VectorMetricInnerProduct},
+	}
+	for _, m := range metrics {
+		colName := "vec_meta_" + m.name
+		meta, err := client.CreateCollection(ctx, collections.CollectionMeta{
+			Name: colName,
+			VectorIndexes: []collections.VectorIndexDefinition{{
+				Name:       "emb",
+				Field:      "emb",
+				Metric:     m.metric,
+				Dimensions: 16,
+				Strategy:   collections.VectorIndexStrategyColumnGraph,
+				QuantizedIndexes: []collections.QuantizedVectorIndexDefinition{
+					{Name: "q_u8", Codec: collections.QuantizedVectorCodecScalarU8},
+					{Name: "q_fp16", Codec: "fp16"},
+					{Name: "q_bf16", Codec: "bf16"},
+					{Name: "q_rabitq", Codec: "rabitq_1bit"},
+				},
+			}},
+		})
+		if err != nil {
+			t.Fatalf("CreateCollection(%s): %v", colName, err)
+		}
+		if len(meta.VectorIndexes) != 1 {
+			t.Fatalf("%s vector indexes=%+v", colName, meta.VectorIndexes)
+		}
+		got := meta.VectorIndexes[0]
+		if got.Metric != m.metric || len(got.QuantizedIndexes) != 4 ||
+			got.QuantizedIndexes[0].Codec != collections.QuantizedVectorCodecScalarU8 ||
+			got.QuantizedIndexes[1].Codec != collections.QuantizedVectorCodecFloat16 ||
+			got.QuantizedIndexes[2].Codec != collections.QuantizedVectorCodecBFloat16 ||
+			got.QuantizedIndexes[3].Codec != "rabitq_1bit" {
+			t.Fatalf("%s round-trip mismatch: %+v", colName, got)
+		}
+
+		updated, err := client.CreateVectorIndex(ctx, colName, collections.VectorIndexDefinition{
+			Name:       "emb2",
+			Field:      "emb2",
+			Metric:     m.metric,
+			Dimensions: 8,
+			Strategy:   collections.VectorIndexStrategyColumnGraph,
+			QuantizedIndexes: []collections.QuantizedVectorIndexDefinition{
+				{Name: "q_fp16_online", Codec: collections.QuantizedVectorCodecFloat16},
+				{Name: "q_bf16_online", Codec: collections.QuantizedVectorCodecBFloat16},
+			},
+		})
+		if err != nil {
+			t.Fatalf("CreateVectorIndex(%s): %v", colName, err)
+		}
+		if len(updated.VectorIndexes) != 2 || len(updated.VectorIndexes[1].QuantizedIndexes) != 2 ||
+			updated.VectorIndexes[1].QuantizedIndexes[0].Codec != collections.QuantizedVectorCodecFloat16 ||
+			updated.VectorIndexes[1].QuantizedIndexes[1].Codec != collections.QuantizedVectorCodecBFloat16 {
+			t.Fatalf("CreateVectorIndex(%s) round-trip mismatch: %+v", colName, updated.VectorIndexes)
+		}
+	}
+}

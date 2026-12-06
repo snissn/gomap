@@ -1966,10 +1966,17 @@ func benchmarkVectorIndexOptionsForCreate(metric Metric, opts *BenchmarkVectorIn
 			return normalizedBenchmarkVectorIndexOptions{}, serviceErrorf(CodeInvalidRequest, "duplicate quantized index %q", q.Name)
 		}
 		seen[q.Name] = struct{}{}
-		switch q.Codec {
-		case "":
+		switch strings.ToLower(strings.TrimSpace(q.Codec)) {
+		case "", "sq8":
 			q.Codec = collections.QuantizedVectorCodecScalarU8
-		case collections.QuantizedVectorCodecScalarU8, "rabitq_1bit":
+		case "fp16":
+			q.Codec = collections.QuantizedVectorCodecFloat16
+		case "bf16":
+			q.Codec = collections.QuantizedVectorCodecBFloat16
+		case "rabitq":
+			q.Codec = "rabitq_1bit"
+		case collections.QuantizedVectorCodecScalarU8, collections.QuantizedVectorCodecFloat16, collections.QuantizedVectorCodecBFloat16, "rabitq_1bit":
+			q.Codec = strings.ToLower(strings.TrimSpace(q.Codec))
 		case "brq_1bit":
 			return normalizedBenchmarkVectorIndexOptions{}, serviceErrorf(CodeInvalidRequest, "vector index quantized_indexes[%d].codec %q is not supported by the document service benchmark contract", i, q.Codec)
 		default:
@@ -1992,8 +1999,8 @@ func benchmarkVectorIndexOptionsForCreate(metric Metric, opts *BenchmarkVectorIn
 	if out.strategy == "native_runtime" {
 		return normalizedBenchmarkVectorIndexOptions{}, serviceError(CodeUnsupported, "native_runtime has been removed; create a column_graph index")
 	}
-	if out.strategy == collections.VectorIndexStrategyColumnGraph && metric != MetricCosine {
-		return normalizedBenchmarkVectorIndexOptions{}, serviceErrorf(CodeUnsupported, "vector index strategy %q requires metric %q", out.strategy, MetricCosine)
+	if out.representation == collections.VectorIndexRepresentationCosineNormalizedF32V1 && metric != MetricCosine {
+		return normalizedBenchmarkVectorIndexOptions{}, serviceErrorf(CodeUnsupported, "vector index representation %q requires metric %q", out.representation, MetricCosine)
 	}
 	if out.representation == collections.VectorIndexRepresentationCosineNormalizedF32V1 && out.strategy != collections.VectorIndexStrategyColumnGraph {
 		return normalizedBenchmarkVectorIndexOptions{}, serviceErrorf(CodeInvalidRequest, "vector index representation %q requires strategy %q", out.representation, collections.VectorIndexStrategyColumnGraph)

@@ -1924,12 +1924,15 @@ func TestCollectionSortKeyFallbackPreservesDescAndFloat8(t *testing.T) {
 }
 
 func TestCollectionVectorQuantOptionsAndQueryModeResolution(t *testing.T) {
-	defs, norm, err := parseVectorQuantOpt("scalar_u8, rabitq_1bit, sq8")
+	defs, norm, err := parseVectorQuantOpt("scalar_u8, fp16, bfloat16, rabitq_1bit, sq8, float16, bf16")
 	if err != nil {
 		t.Fatalf("parseVectorQuantOpt: %v", err)
 	}
-	if norm != "scalar_u8,rabitq_1bit" || len(defs) != 2 {
-		t.Fatalf("norm=%q len=%d want scalar_u8,rabitq_1bit len=2", norm, len(defs))
+	if norm != "scalar_u8,float16,bfloat16,rabitq_1bit" || len(defs) != 4 {
+		t.Fatalf("norm=%q len=%d want scalar_u8,float16,bfloat16,rabitq_1bit len=4", norm, len(defs))
+	}
+	if defs[1].Codec != collections.QuantizedVectorCodecFloat16 || defs[2].Codec != collections.QuantizedVectorCodecBFloat16 {
+		t.Fatalf("half-precision codecs mismatch: %+v", defs)
 	}
 	if _, _, err := parseVectorQuantOpt("bogus"); err == nil {
 		t.Fatal("expected error for unknown vector_quant codec")
@@ -1942,7 +1945,7 @@ func TestCollectionVectorQuantOptionsAndQueryModeResolution(t *testing.T) {
 		VectorCol:    "emb",
 		VectorDim:    16,
 		VectorMetric: "cosine",
-		VectorQuant:  "scalar_u8,rabitq_1bit",
+		VectorQuant:  "scalar_u8,float16,bfloat16,rabitq_1bit",
 		Columns: []fdwColumnSpec{
 			{Name: "id", Type: colTypeInt8, NotNull: true},
 			{Name: "emb", Type: colTypeFloat4Array, NotNull: true},
@@ -1951,15 +1954,29 @@ func TestCollectionVectorQuantOptionsAndQueryModeResolution(t *testing.T) {
 	if _, err := normalizeTableSpec(spec); err != nil {
 		t.Fatalf("normalizeTableSpec valid cosine quant: %v", err)
 	}
-	badL2 := spec
-	badL2.VectorMetric = "l2"
-	if _, err := normalizeTableSpec(badL2); err == nil {
-		t.Fatal("expected error for vector_quant with l2 metric")
+	for _, metric := range []string{"l2", "dot", "inner_product"} {
+		mSpec := spec
+		mSpec.VectorMetric = metric
+		normSpec, err := normalizeTableSpec(mSpec)
+		if err != nil {
+			t.Fatalf("normalizeTableSpec valid %s quant: %v", metric, err)
+		}
+		if normSpec.VectorQuant != "scalar_u8,float16,bfloat16,rabitq_1bit" {
+			t.Fatalf("metric=%s normalized vector_quant=%q", metric, normSpec.VectorQuant)
+		}
 	}
 
 	mode, qIdx, rerank, err := resolveVectorQueryModeOptions(spec, "auto", "", 0, 10)
 	if err != nil || mode != collections.VectorIndexQueryModeQuantizedRerank || qIdx != "scalar_u8" || rerank != 64 {
 		t.Fatalf("auto got (%q,%q,%d,%v)", mode, qIdx, rerank, err)
+	}
+	mode, qIdx, rerank, err = resolveVectorQueryModeOptions(spec, "quantized_rerank", "fp16", 80, 10)
+	if err != nil || mode != collections.VectorIndexQueryModeQuantizedRerank || qIdx != "float16" || rerank != 80 {
+		t.Fatalf("fp16 got (%q,%q,%d,%v)", mode, qIdx, rerank, err)
+	}
+	mode, qIdx, rerank, err = resolveVectorQueryModeOptions(spec, "quantized_only", "bf16", 0, 10)
+	if err != nil || mode != collections.VectorIndexQueryModeQuantizedOnly || qIdx != "bfloat16" || rerank != 0 {
+		t.Fatalf("bf16 got (%q,%q,%d,%v)", mode, qIdx, rerank, err)
 	}
 	mode, qIdx, rerank, err = resolveVectorQueryModeOptions(spec, "quantized_rerank", "rabitq", 96, 10)
 	if err != nil || mode != collections.VectorIndexQueryModeQuantizedRerank || qIdx != "rabitq_1bit" || rerank != 96 {

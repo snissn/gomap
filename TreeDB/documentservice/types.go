@@ -597,7 +597,7 @@ func normalizeMetric(metric Metric) (Metric, error) {
 		return MetricCosine, nil
 	case string(MetricL2):
 		return MetricL2, nil
-	case "inner_product", "inner-product", "innerproduct":
+	case "inner_product", "inner-product", "innerproduct", "dot":
 		return MetricInnerProduct, nil
 	default:
 		return "", serviceErrorf(CodeInvalidRequest, "unsupported metric %q", metric)
@@ -635,7 +635,8 @@ func metricFromCollection(metric collections.VectorMetric) (Metric, error) {
 }
 
 func indexCapabilities(vectorDef collections.VectorIndexDefinition, hybridSearch bool) IndexCapabilities {
-	columnGraph := vectorDef.Strategy == collections.VectorIndexStrategyColumnGraph && vectorDef.Metric == collections.VectorMetricCosine && vectorDef.Encoding == collections.VectorIndexEncodingFloat32
+	metricSupported := vectorDef.Metric == collections.VectorMetricCosine || vectorDef.Metric == collections.VectorMetricL2 || vectorDef.Metric == collections.VectorMetricInnerProduct
+	columnGraph := vectorDef.Strategy == collections.VectorIndexStrategyColumnGraph && metricSupported && vectorDef.Encoding == collections.VectorIndexEncodingFloat32
 	quantized := columnGraph && len(vectorDef.QuantizedIndexes) > 0
 	quantizedRerank := columnGraph && quantizedIndexRerankCapabilityDeclared(vectorDef)
 	return IndexCapabilities{
@@ -702,12 +703,17 @@ func scalarU8QuantizedRerankCapabilityDeclared(def collections.VectorIndexDefini
 	return false
 }
 
-// typedDenseQuantizedRerankCapabilityDeclared is intentionally narrower than
-// the benchmark scalar-u8 capability. Q3 exposes only the legacy scalar-u8/v1
-// asset on the typed cosine float32 column_graph route; calibrated and other
-// codec declarations remain internal/unsupported for public negotiation.
+// typedDenseQuantizedRerankCapabilityDeclared reports whether a typed
+// float32 column_graph index declares a supported quantized rerank asset
+// (legacy scalar_u8/v1, float16/v1, or bfloat16/v1) across cosine, l2, or
+// inner_product metrics.
 func typedDenseQuantizedRerankCapabilityDeclared(def collections.VectorIndexDefinition) bool {
-	if def.Strategy != collections.VectorIndexStrategyColumnGraph || def.Metric != collections.VectorMetricCosine || def.Encoding != collections.VectorIndexEncodingFloat32 {
+	if def.Strategy != collections.VectorIndexStrategyColumnGraph || def.Encoding != collections.VectorIndexEncodingFloat32 {
+		return false
+	}
+	switch def.Metric {
+	case collections.VectorMetricCosine, collections.VectorMetricL2, collections.VectorMetricInnerProduct:
+	default:
 		return false
 	}
 	for _, q := range def.QuantizedIndexes {
@@ -715,7 +721,15 @@ func typedDenseQuantizedRerankCapabilityDeclared(def collections.VectorIndexDefi
 		if codec == "" {
 			codec = collections.QuantizedVectorCodecScalarU8
 		}
-		if codec == collections.QuantizedVectorCodecScalarU8 && q.Version == 1 && scalarU8CalibrationDefinitionIsLegacy(q) {
+		if q.Version != 1 {
+			continue
+		}
+		switch codec {
+		case collections.QuantizedVectorCodecScalarU8:
+			if scalarU8CalibrationDefinitionIsLegacy(q) {
+				return true
+			}
+		case collections.QuantizedVectorCodecFloat16, collections.QuantizedVectorCodecBFloat16:
 			return true
 		}
 	}

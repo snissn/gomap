@@ -45,7 +45,8 @@ func TestRetiredRuntimeCreateOptions(t *testing.T) {
 		{name: "modern", metric: MetricCosine, strategy: collections.VectorIndexStrategyColumnGraph},
 		{name: "retired", metric: MetricCosine, strategy: "native_runtime", code: CodeUnsupported},
 		{name: "unknown", metric: MetricCosine, strategy: "unknown", code: CodeInvalidRequest},
-		{name: "l2 ANN unsupported", metric: MetricL2, code: CodeUnsupported},
+		{name: "l2 column_graph supported", metric: MetricL2},
+		{name: "inner_product column_graph supported", metric: MetricInnerProduct},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			out, err := benchmarkVectorIndexOptionsForCreate(tc.metric, &BenchmarkVectorIndexOptions{Strategy: tc.strategy}, collections.VectorIndexStrategyColumnGraph)

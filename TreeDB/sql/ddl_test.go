@@ -1387,3 +1387,111 @@ func TestSQLDDLRejectsUnprojectedDocColumnWithoutRowSchema(t *testing.T) {
 		t.Fatalf("SELECT doc from hdoc_proj = (%q, %v), want (\"hello\", nil)", got, err)
 	}
 }
+
+func TestSQLDDLVectorMetricQuantizationAndExplainIntrospection(t *testing.T) {
+	mgr, cleanup := openCommandWALTestManager(t, t.TempDir())
+	defer cleanup()
+	db := tdbsql.OpenDB(mgr)
+	defer func() { _ = db.Close() }()
+
+	if _, err := db.Exec(`CREATE TABLE vec_quant (emb VECTOR(4)) ENGINE = vector WITH (metric = 'dot', quantization = 'fp16')`); err != nil {
+		t.Fatalf("CREATE TABLE vec_quant: %v", err)
+	}
+	col, err := mgr.OpenCollection("vec_quant")
+	if err != nil {
+		t.Fatalf("OpenCollection(vec_quant): %v", err)
+	}
+	meta := col.Meta()
+	if len(meta.VectorIndexes) != 1 || meta.VectorIndexes[0].Metric != collections.VectorMetricInnerProduct ||
+		len(meta.VectorIndexes[0].QuantizedIndexes) != 1 || meta.VectorIndexes[0].QuantizedIndexes[0].Codec != collections.QuantizedVectorCodecFloat16 {
+		t.Fatalf("unexpected vec_quant metadata: %+v", meta.VectorIndexes)
+	}
+
+	var eng, route, idxs, preds, notes string
+	if err := db.QueryRow(`EXPLAIN SELECT _id, VECTOR_DISTANCE(emb, ?, 'dot') AS dist FROM vec_quant ORDER BY dist ASC LIMIT 1`, []float32{1, 0, 0, 0}).Scan(&eng, &route, &idxs, &preds, &notes); err != nil {
+		t.Fatalf("EXPLAIN vec_quant: %v", err)
+	}
+	if route != "vector_filtered_ann" || !strings.Contains(notes, "metric=inner_product") || !strings.Contains(notes, "quantized=float16") {
+		t.Fatalf("EXPLAIN vec_quant got route=%q notes=%q", route, notes)
+	}
+
+	mgr2, cleanup2 := openNonWALBackendTestManager(t, t.TempDir())
+	defer cleanup2()
+	db2 := tdbsql.OpenDB(mgr2)
+	defer func() { _ = db2.Close() }()
+
+	if _, err := db2.Exec(`CREATE TABLE vec_idx_tbl ENGINE = document WITH (document_format = 'json')`); err != nil {
+		t.Fatalf("CREATE TABLE vec_idx_tbl: %v", err)
+	}
+	ddlCases := []struct {
+		name       string
+		sql        string
+		wantMetric collections.VectorMetric
+		wantCodecs []string
+	}{
+		{
+			name:       "idx_cos_list",
+			sql:        `CREATE VECTOR INDEX idx_cos_list ON vec_idx_tbl (e_cos) WITH (dimensions = 4, metric = 'cosine', quantization = ('sq8', 'fp16', 'bf16', 'rabitq'))`,
+			wantMetric: collections.VectorMetricCosine,
+			wantCodecs: []string{collections.QuantizedVectorCodecScalarU8, collections.QuantizedVectorCodecFloat16, collections.QuantizedVectorCodecBFloat16, "rabitq_1bit"},
+		},
+		{
+			name:       "idx_l2_csv",
+			sql:        `CREATE VECTOR INDEX idx_l2_csv ON vec_idx_tbl (e_l2) WITH (dimensions = 4, metric = 'l2', quantized = 'float16, bfloat16, brq_1bit')`,
+			wantMetric: collections.VectorMetricL2,
+			wantCodecs: []string{collections.QuantizedVectorCodecFloat16, collections.QuantizedVectorCodecBFloat16, "brq_1bit"},
+		},
+		{
+			name:       "idx_ip_single",
+			sql:        `CREATE VECTOR INDEX idx_ip_single ON vec_idx_tbl (e_ip) WITH (dimensions = 4, metric = 'inner_product', quantization = 'bf16')`,
+			wantMetric: collections.VectorMetricInnerProduct,
+			wantCodecs: []string{collections.QuantizedVectorCodecBFloat16},
+		},
+		{
+			name:       "idx_none",
+			sql:        `CREATE VECTOR INDEX idx_none ON vec_idx_tbl (e_none) WITH (dimensions = 4, metric = 'l2', quantization = 'none')`,
+			wantMetric: collections.VectorMetricL2,
+			wantCodecs: nil,
+		},
+	}
+	for _, tc := range ddlCases {
+		if _, err := db2.Exec(tc.sql); err != nil {
+			t.Fatalf("%s: %v", tc.name, err)
+		}
+	}
+	if _, err := db2.Exec(`CREATE VECTOR INDEX idx_bad_quant ON vec_idx_tbl (e_cos) WITH (dimensions = 4, metric = 'cosine', quantization = 'bogus')`); err == nil {
+		t.Fatal("expected error for unknown quantization codec")
+	}
+
+	col2, err := mgr2.OpenCollection("vec_idx_tbl")
+	if err != nil {
+		t.Fatalf("OpenCollection(vec_idx_tbl): %v", err)
+	}
+	byName := make(map[string]collections.VectorIndexDefinition, len(col2.Meta().VectorIndexes))
+	for _, vi := range col2.Meta().VectorIndexes {
+		byName[vi.Name] = vi
+	}
+	for _, tc := range ddlCases {
+		vi, ok := byName[tc.name]
+		if !ok {
+			t.Fatalf("missing vector index %q", tc.name)
+		}
+		if vi.Metric != tc.wantMetric {
+			t.Fatalf("%s metric=%v want %v", tc.name, vi.Metric, tc.wantMetric)
+		}
+		if len(vi.QuantizedIndexes) != len(tc.wantCodecs) {
+			t.Fatalf("%s quantized len=%d want %d (%+v)", tc.name, len(vi.QuantizedIndexes), len(tc.wantCodecs), vi.QuantizedIndexes)
+		}
+		for i, wantCodec := range tc.wantCodecs {
+			if vi.QuantizedIndexes[i].Codec != wantCodec {
+				t.Fatalf("%s quantized[%d]=%q want %q", tc.name, i, vi.QuantizedIndexes[i].Codec, wantCodec)
+			}
+		}
+	}
+	if err := db2.QueryRow(`EXPLAIN SELECT _id, VECTOR_DISTANCE(idx_l2_csv, ?, 'l2') AS dist FROM vec_idx_tbl ORDER BY dist ASC LIMIT 1`, []float32{1, 0, 0, 0}).Scan(&eng, &route, &idxs, &preds, &notes); err != nil {
+		t.Fatalf("EXPLAIN idx_l2_csv: %v", err)
+	}
+	if !strings.Contains(notes, "vector_index=idx_l2_csv metric=l2 quantized=float16,bfloat16,brq_1bit") {
+		t.Fatalf("EXPLAIN idx_l2_csv notes=%q", notes)
+	}
+}

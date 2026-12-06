@@ -122,8 +122,55 @@ func parseDDLVectorMetric(raw string) (collections.VectorMetric, error) {
 	case "ip", "inner_product", "dot":
 		return collections.VectorMetricInnerProduct, nil
 	default:
-		return 0, fmt.Errorf("treedb/sql: unsupported vector metric %q (expected cosine, l2, or ip)", raw)
+		return 0, fmt.Errorf("treedb/sql: unsupported vector metric %q (expected cosine, l2, dot, or inner_product)", raw)
 	}
+}
+
+func parseDDLVectorQuantizationOption(opt DDLOption) ([]collections.QuantizedVectorIndexDefinition, error) {
+	var rawTokens []string
+	if opt.IsList {
+		rawTokens = opt.List
+	} else {
+		rawTokens = strings.Split(opt.Value, ",")
+	}
+	var defs []collections.QuantizedVectorIndexDefinition
+	seen := make(map[string]struct{}, len(rawTokens))
+	for _, part := range rawTokens {
+		tok := strings.ToLower(strings.TrimSpace(part))
+		if tok == "" || tok == "none" {
+			continue
+		}
+		var name, codec string
+		switch tok {
+		case "scalar_u8", "sq8":
+			name = "scalar_u8"
+			codec = collections.QuantizedVectorCodecScalarU8
+		case "float16", "fp16":
+			name = "float16"
+			codec = collections.QuantizedVectorCodecFloat16
+		case "bfloat16", "bf16":
+			name = "bfloat16"
+			codec = collections.QuantizedVectorCodecBFloat16
+		case "rabitq_1bit", "rabitq":
+			name = "rabitq_1bit"
+			codec = "rabitq_1bit"
+		case "brq_1bit":
+			name = "brq_1bit"
+			codec = "brq_1bit"
+		default:
+			return nil, fmt.Errorf("treedb/sql: unsupported vector quantization codec %q (expected none, scalar_u8, float16, bfloat16, rabitq_1bit, or brq_1bit)", part)
+		}
+		if _, dup := seen[name]; dup {
+			continue
+		}
+		seen[name] = struct{}{}
+		defs = append(defs, collections.QuantizedVectorIndexDefinition{
+			Name:    name,
+			Codec:   codec,
+			Version: 1,
+		})
+	}
+	return defs, nil
 }
 
 func parseDDLBool(key, raw string) (bool, error) {
@@ -289,6 +336,8 @@ func ExecCreateTable(ctx context.Context, mgr *collections.CollectionManager, st
 		hasVectorDim    bool
 		vectorMetric    collections.VectorMetric
 		hasVectorMetric bool
+		vectorQuantized []collections.QuantizedVectorIndexDefinition
+		hasVectorQuant  bool
 	)
 	for _, opt := range stmt.Options {
 		switch opt.Key {
@@ -371,6 +420,16 @@ func ExecCreateTable(ctx context.Context, mgr *collections.CollectionManager, st
 			}
 			vectorMetric = m
 			hasVectorMetric = true
+		case "quantization", "quantized", "vector_quant":
+			if engine != collections.EngineVector {
+				return fmt.Errorf("treedb/sql: CREATE TABLE option %q is only valid for ENGINE = vector", opt.Key)
+			}
+			qDefs, err := parseDDLVectorQuantizationOption(opt)
+			if err != nil {
+				return err
+			}
+			vectorQuantized = qDefs
+			hasVectorQuant = true
 		default:
 			return fmt.Errorf("treedb/sql: unsupported CREATE TABLE option %q", opt.Key)
 		}
@@ -625,7 +684,7 @@ func ExecCreateTable(ctx context.Context, mgr *collections.CollectionManager, st
 		} else if hasColumnFilter {
 			return fmt.Errorf("treedb/sql: WITH columns requires table column definitions")
 		}
-		if hasVectorMetric || hasVectorField {
+		if hasVectorMetric || hasVectorField || hasVectorQuant {
 			if hasVectorDim {
 				usedVectorDim = true
 			}
@@ -669,14 +728,17 @@ func ExecCreateTable(ctx context.Context, mgr *collections.CollectionManager, st
 			if hasVectorMetric {
 				metric = vectorMetric
 			}
-			initialVectorIndexes = []collections.VectorIndexDefinition{
-				{
-					Name:       "vec_" + fieldName,
-					Field:      fieldName,
-					Dimensions: dim,
-					Metric:     metric,
-				},
+			vecDef := collections.VectorIndexDefinition{
+				Name:             "vec_" + fieldName,
+				Field:            fieldName,
+				Dimensions:       dim,
+				Metric:           metric,
+				QuantizedIndexes: vectorQuantized,
 			}
+			if len(vecDef.QuantizedIndexes) > 0 {
+				vecDef.Strategy = collections.VectorIndexStrategyColumnGraph
+			}
+			initialVectorIndexes = []collections.VectorIndexDefinition{vecDef}
 		}
 		if hasVectorDim && !usedVectorDim {
 			return fmt.Errorf("treedb/sql: CREATE TABLE option \"vector_dim\" on ENGINE = vector requires a VECTOR column or WITH (vector_field = ...)")
@@ -981,6 +1043,14 @@ func ExecCreateIndex(ctx context.Context, mgr *collections.CollectionManager, st
 		}
 		hasDim := false
 		for _, opt := range stmt.Options {
+			if opt.Key == "quantization" || opt.Key == "quantized" {
+				qDefs, err := parseDDLVectorQuantizationOption(opt)
+				if err != nil {
+					return err
+				}
+				def.QuantizedIndexes = qDefs
+				continue
+			}
 			if opt.IsList {
 				return fmt.Errorf("treedb/sql: CREATE VECTOR INDEX option %q does not accept a list", opt.Key)
 			}
@@ -1031,6 +1101,9 @@ func ExecCreateIndex(ctx context.Context, mgr *collections.CollectionManager, st
 				return fmt.Errorf("treedb/sql: unsupported CREATE VECTOR INDEX option %q", opt.Key)
 			}
 		}
+		if len(def.QuantizedIndexes) > 0 && def.Strategy == "" {
+			def.Strategy = collections.VectorIndexStrategyColumnGraph
+		}
 		if def.Dimensions <= 0 {
 			if layout, layoutErr := collections.ResolveTypedStorageLayout(meta); layoutErr == nil {
 				for _, f := range layout.Fields {
@@ -1048,6 +1121,9 @@ func ExecCreateIndex(ctx context.Context, mgr *collections.CollectionManager, st
 					}
 				}
 			}
+		}
+		if len(def.QuantizedIndexes) > 0 && def.Strategy == "" {
+			def.Strategy = collections.VectorIndexStrategyColumnGraph
 		}
 		if def.Dimensions <= 0 {
 			return fmt.Errorf("treedb/sql: CREATE VECTOR INDEX %q requires WITH (dimensions = N)", stmt.Name)

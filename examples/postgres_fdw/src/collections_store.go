@@ -633,11 +633,17 @@ func parseVectorQuantOpt(raw string) ([]collections.QuantizedVectorIndexDefiniti
 		case "scalar_u8", "sq8":
 			name = "scalar_u8"
 			codec = collections.QuantizedVectorCodecScalarU8
+		case "float16", "fp16":
+			name = "float16"
+			codec = collections.QuantizedVectorCodecFloat16
+		case "bfloat16", "bf16":
+			name = "bfloat16"
+			codec = collections.QuantizedVectorCodecBFloat16
 		case "rabitq_1bit", "rabitq":
 			name = "rabitq_1bit"
 			codec = "rabitq_1bit"
 		default:
-			return nil, "", fmt.Errorf("ERR_UNSUPPORTED: unsupported vector_quant codec %q (expected none, scalar_u8, rabitq_1bit)", part)
+			return nil, "", fmt.Errorf("ERR_UNSUPPORTED: unsupported vector_quant codec %q (expected none, scalar_u8, float16, bfloat16, rabitq_1bit)", part)
 		}
 		if _, dup := seen[name]; dup {
 			continue
@@ -666,9 +672,14 @@ func resolveVectorQueryModeOptions(
 	}
 	modeStr := strings.ToLower(strings.TrimSpace(runtimeMode))
 	qIdx := strings.ToLower(strings.TrimSpace(runtimeQuantIdx))
-	if qIdx == "sq8" {
+	switch qIdx {
+	case "sq8":
 		qIdx = "scalar_u8"
-	} else if qIdx == "rabitq" {
+	case "fp16":
+		qIdx = "float16"
+	case "bf16":
+		qIdx = "bfloat16"
+	case "rabitq":
 		qIdx = "rabitq_1bit"
 	}
 	switch modeStr {
@@ -780,12 +791,9 @@ func normalizeTableSpec(spec fdwTableSpec) (fdwTableSpec, error) {
 		if !foundVec {
 			return spec, fmt.Errorf("ERR_UNSUPPORTED: vector_col %q not found in foreign table", spec.VectorCol)
 		}
-		qDefs, normQuant, qerr := parseVectorQuantOpt(spec.VectorQuant)
+		_, normQuant, qerr := parseVectorQuantOpt(spec.VectorQuant)
 		if qerr != nil {
 			return spec, qerr
-		}
-		if len(qDefs) > 0 && spec.VectorMetric != "cosine" {
-			return spec, fmt.Errorf("ERR_UNSUPPORTED: vector_quant requires cosine metric, got %q", spec.VectorMetric)
 		}
 		spec.VectorQuant = normQuant
 	} else if spec.Engine == wireEngineVector {

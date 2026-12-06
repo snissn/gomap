@@ -9606,7 +9606,7 @@ func parseCreateVectorIndexDefinition(doc wire.Document, field, name string, nam
 	for _, element := range optionElements {
 		key := element.Key()
 		switch key {
-		case "dimensions", "metric", "m", "efConstruction", "efSearch", "encoding":
+		case "dimensions", "metric", "m", "efConstruction", "efSearch", "encoding", "quantization", "quantized":
 		default:
 			return createIndexDefinition{}, fmt.Errorf("Mongo gateway createIndexes vector option %q is unsupported", key)
 		}
@@ -9614,6 +9614,11 @@ func parseCreateVectorIndexDefinition(doc wire.Document, field, name string, nam
 			return createIndexDefinition{}, fmt.Errorf("Mongo gateway createIndexes vector option %q is duplicated", key)
 		}
 		seenOptions[key] = struct{}{}
+	}
+	if _, hasQ := seenOptions["quantization"]; hasQ {
+		if _, hasQ2 := seenOptions["quantized"]; hasQ2 {
+			return createIndexDefinition{}, errors.New("Mongo gateway createIndexes vector options \"quantization\" and \"quantized\" cannot both be specified")
+		}
 	}
 	dimensions, err := requiredPositiveIntField(options, "dimensions")
 	if err != nil {
@@ -9639,6 +9644,14 @@ func parseCreateVectorIndexDefinition(doc wire.Document, field, name string, nam
 	if err != nil {
 		return createIndexDefinition{}, err
 	}
+	quantKey := "quantization"
+	if _, hasQ2 := seenOptions["quantized"]; hasQ2 {
+		quantKey = "quantized"
+	}
+	quantizedIndexes, err := optionalVectorQuantizationField(options, quantKey)
+	if err != nil {
+		return createIndexDefinition{}, err
+	}
 	// Recognized metrics and encodings remain declarations here. Collection
 	// admission decides capability eligibility after the entire request's
 	// syntax and index namespace have been validated.
@@ -9660,15 +9673,16 @@ func parseCreateVectorIndexDefinition(doc wire.Document, field, name string, nam
 	return createIndexDefinition{
 		vector: true,
 		vectorDef: collections.VectorIndexDefinition{
-			Name:           name,
-			Field:          field,
-			Strategy:       collections.VectorIndexStrategyColumnGraph,
-			Metric:         metric,
-			Dimensions:     dimensions,
-			M:              m,
-			EfConstruction: efConstruction,
-			EfSearch:       efSearch,
-			Encoding:       encoding,
+			Name:             name,
+			Field:            field,
+			Strategy:         collections.VectorIndexStrategyColumnGraph,
+			Metric:           metric,
+			Dimensions:       dimensions,
+			M:                m,
+			EfConstruction:   efConstruction,
+			EfSearch:         efSearch,
+			Encoding:         encoding,
+			QuantizedIndexes: quantizedIndexes,
 		},
 	}, nil
 }
@@ -9794,14 +9808,79 @@ func optionalVectorMetricField(doc wire.Document, key string) (collections.Vecto
 	if value == "" {
 		return 0, fmt.Errorf("Mongo command field %q cannot be empty", key)
 	}
-	switch value {
-	case collections.VectorMetricL2.String():
+	switch strings.ToLower(strings.TrimSpace(value)) {
+	case collections.VectorMetricCosine.String():
+		return collections.VectorMetricCosine, nil
+	case collections.VectorMetricL2.String(), "euclidean":
 		return collections.VectorMetricL2, nil
-	case collections.VectorMetricInnerProduct.String():
+	case collections.VectorMetricInnerProduct.String(), "dot", "ip":
 		return collections.VectorMetricInnerProduct, nil
 	default:
-		return 0, fmt.Errorf("Mongo command field %q has unsupported vector metric %q; supported values are cosine, l2, inner_product", key, value)
+		return 0, fmt.Errorf("Mongo command field %q has unsupported vector metric %q; supported values are cosine, l2, dot, inner_product", key, value)
 	}
+}
+
+func optionalVectorQuantizationField(doc wire.Document, key string) ([]collections.QuantizedVectorIndexDefinition, error) {
+	rawVal := bson.Raw(doc).Lookup(key)
+	if rawVal.IsZero() {
+		return nil, nil
+	}
+	var rawTokens []string
+	if str, ok := rawVal.StringValueOK(); ok {
+		rawTokens = strings.Split(str, ",")
+	} else if arr, ok := rawVal.ArrayOK(); ok {
+		vals, err := arr.Values()
+		if err != nil {
+			return nil, fmt.Errorf("Mongo command field %q must be a string or array of strings: %w", key, err)
+		}
+		for _, v := range vals {
+			s, ok := v.StringValueOK()
+			if !ok {
+				return nil, fmt.Errorf("Mongo command field %q array elements must be strings", key)
+			}
+			rawTokens = append(rawTokens, s)
+		}
+	} else {
+		return nil, fmt.Errorf("Mongo command field %q must be a string or array of strings", key)
+	}
+	var defs []collections.QuantizedVectorIndexDefinition
+	seen := make(map[string]struct{}, len(rawTokens))
+	for _, part := range rawTokens {
+		tok := strings.ToLower(strings.TrimSpace(part))
+		if tok == "" || tok == "none" {
+			continue
+		}
+		var name, codec string
+		switch tok {
+		case "scalar_u8", "sq8":
+			name = "scalar_u8"
+			codec = collections.QuantizedVectorCodecScalarU8
+		case "float16", "fp16":
+			name = "float16"
+			codec = collections.QuantizedVectorCodecFloat16
+		case "bfloat16", "bf16":
+			name = "bfloat16"
+			codec = collections.QuantizedVectorCodecBFloat16
+		case "rabitq_1bit", "rabitq":
+			name = "rabitq_1bit"
+			codec = "rabitq_1bit"
+		case "brq_1bit":
+			name = "brq_1bit"
+			codec = "brq_1bit"
+		default:
+			return nil, fmt.Errorf("Mongo command field %q has unsupported vector quantization codec %q; supported values are none, scalar_u8, float16, bfloat16, rabitq_1bit, brq_1bit", key, part)
+		}
+		if _, dup := seen[name]; dup {
+			continue
+		}
+		seen[name] = struct{}{}
+		defs = append(defs, collections.QuantizedVectorIndexDefinition{
+			Name:    name,
+			Codec:   codec,
+			Version: 1,
+		})
+	}
+	return defs, nil
 }
 
 func optionalVectorEncodingField(doc wire.Document, key string) (collections.VectorIndexEncoding, error) {
@@ -9882,19 +9961,31 @@ func mongoIndexDocuments(meta collections.CollectionMeta) bson.A {
 		out = append(out, doc)
 	}
 	for _, idx := range meta.VectorIndexes {
+		vecOpts := bson.D{
+			{Key: "dimensions", Value: int32(idx.Dimensions)},
+			{Key: "metric", Value: idx.Metric.String()},
+			{Key: "m", Value: int32(idx.M)},
+			{Key: "efConstruction", Value: int32(idx.EfConstruction)},
+			{Key: "efSearch", Value: int32(idx.EfSearch)},
+			{Key: "encoding", Value: idx.Encoding.String()},
+		}
+		if len(idx.QuantizedIndexes) > 0 {
+			codecs := make(bson.A, 0, len(idx.QuantizedIndexes))
+			for _, q := range idx.QuantizedIndexes {
+				codec := q.Codec
+				if codec == "" {
+					codec = collections.QuantizedVectorCodecScalarU8
+				}
+				codecs = append(codecs, codec)
+			}
+			vecOpts = append(vecOpts, bson.E{Key: "quantization", Value: codecs})
+		}
 		doc := bson.D{
 			{Key: "v", Value: int32(2)},
 			{Key: "key", Value: bson.D{{Key: idx.Field, Value: treeDBIndexTypeVector}}},
 			{Key: "name", Value: idx.Name},
 			{Key: treeDBIndexTypeField, Value: treeDBIndexTypeVector},
-			{Key: treeDBVectorOptionsField, Value: bson.D{
-				{Key: "dimensions", Value: int32(idx.Dimensions)},
-				{Key: "metric", Value: idx.Metric.String()},
-				{Key: "m", Value: int32(idx.M)},
-				{Key: "efConstruction", Value: int32(idx.EfConstruction)},
-				{Key: "efSearch", Value: int32(idx.EfSearch)},
-				{Key: "encoding", Value: idx.Encoding.String()},
-			}},
+			{Key: treeDBVectorOptionsField, Value: vecOpts},
 		}
 		out = append(out, doc)
 	}

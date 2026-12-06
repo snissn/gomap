@@ -448,7 +448,7 @@ func (c *sqlConn) execQueryAST(ctx context.Context, stmt Stmt, args []driver.Nam
 		return nil, err
 	}
 	if cs.Explain {
-		return &explainRows{plan: cs.Plan.Explain()}, nil
+		return newExplainRows(cs.Collection, cs.Plan.Explain()), nil
 	}
 	if cs.LimitZero {
 		return newQueryRows(cs, nil), nil

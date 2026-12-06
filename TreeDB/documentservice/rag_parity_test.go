@@ -636,12 +636,16 @@ func TestHTTPDenseAnnRouteValidationFailsClosed(t *testing.T) {
 		})
 	}
 
-	// L2 vector index declarations are not supported by ColumnGraph.
-	body := `{"name":"l2docs","dimension":4,"metric":"l2"}`
-	status, payload := ragParityPost(t, handler, "/v1/indexes", body)
+	// L2 vector index declarations are supported by ColumnGraph, while
+	// cosine_normalized_f32_v1 on L2 still fails closed as unsupported.
+	status, payload := ragParityPost(t, handler, "/v1/indexes", `{"name":"l2docs","dimension":4,"metric":"l2"}`)
+	if status != http.StatusOK {
+		t.Fatalf("create l2 status=%d body=%s want 200", status, mustJSON(payload))
+	}
+	status, payload = ragParityPost(t, handler, "/v1/indexes", `{"name":"l2norm","dimension":4,"metric":"l2","typed_input":true,"vector_index_options":{"representation":"cosine_normalized_f32_v1"}}`)
 	code, _ := ragParityError(t, payload)
 	if status != http.StatusNotImplemented || code != string(CodeUnsupported) {
-		t.Fatalf("create l2 status=%d code=%s want unsupported", status, code)
+		t.Fatalf("create l2 cosine_normalized_f32_v1 status=%d code=%s want unsupported", status, code)
 	}
 }
 

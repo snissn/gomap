@@ -102,6 +102,33 @@ func TestVectorCreateValidDefaultsAndUnsupportedControls(t *testing.T) {
 	if err != nil || out.m != 8 || out.efConstruction != 24 || out.efSearch != 12 || len(out.quantizedIndexes) != 1 || out.quantizedIndexes[0].Codec != collections.QuantizedVectorCodecScalarU8 || out.quantizedIndexes[0].Version != 1 {
 		t.Fatalf("valid options/default codec changed: %+v %v", out, err)
 	}
+	for _, metric := range []Metric{MetricCosine, MetricL2, MetricInnerProduct} {
+		out, err := benchmarkVectorIndexOptionsForCreate(metric, &BenchmarkVectorIndexOptions{
+			QuantizedIndexes: []QuantizedIndexInfo{
+				{Name: "q_sq8", Codec: "sq8"},
+				{Name: "q_fp16", Codec: "fp16"},
+				{Name: "q_bf16", Codec: "bf16"},
+				{Name: "q_rabitq", Codec: "rabitq"},
+			},
+		}, collections.VectorIndexStrategyColumnGraph)
+		if err != nil {
+			t.Fatalf("metric=%s quantized codecs failed: %v", metric, err)
+		}
+		wantCodecs := []string{
+			collections.QuantizedVectorCodecScalarU8,
+			collections.QuantizedVectorCodecFloat16,
+			collections.QuantizedVectorCodecBFloat16,
+			"rabitq_1bit",
+		}
+		if len(out.quantizedIndexes) != len(wantCodecs) {
+			t.Fatalf("metric=%s len=%d want %d", metric, len(out.quantizedIndexes), len(wantCodecs))
+		}
+		for i, wantCodec := range wantCodecs {
+			if out.quantizedIndexes[i].Codec != wantCodec || out.quantizedIndexes[i].Version != 1 {
+				t.Fatalf("metric=%s idx=%d got=%+v want codec=%q v1", metric, i, out.quantizedIndexes[i], wantCodec)
+			}
+		}
+	}
 	for _, tc := range []struct {
 		metric Metric
 		opts   BenchmarkVectorIndexOptions
@@ -109,8 +136,8 @@ func TestVectorCreateValidDefaultsAndUnsupportedControls(t *testing.T) {
 		{metric: MetricCosine, opts: BenchmarkVectorIndexOptions{Strategy: "native_runtime"}},
 		{metric: MetricCosine, opts: BenchmarkVectorIndexOptions{Strategy: "native_runtime", Representation: collections.VectorIndexRepresentationCosineNormalizedF32V1}},
 		{metric: MetricCosine, opts: BenchmarkVectorIndexOptions{Strategy: "native_runtime", QuantizedIndexes: []QuantizedIndexInfo{{Name: "q"}}}},
-		{metric: MetricL2},
-		{metric: MetricL2, opts: BenchmarkVectorIndexOptions{QuantizedIndexes: []QuantizedIndexInfo{{Name: "q"}}}},
+		{metric: MetricL2, opts: BenchmarkVectorIndexOptions{Representation: collections.VectorIndexRepresentationCosineNormalizedF32V1}},
+		{metric: MetricInnerProduct, opts: BenchmarkVectorIndexOptions{Representation: collections.VectorIndexRepresentationCosineNormalizedF32V1}},
 	} {
 		svc, db := newTestService(t)
 		func() {

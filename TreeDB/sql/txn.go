@@ -1307,7 +1307,7 @@ func (c *sqlConn) execQueryASTInTx(ctx context.Context, stmt Stmt, args []driver
 		if err != nil {
 			return nil, err
 		}
-		return &explainRows{plan: cs.Plan.Explain()}, nil
+		return newExplainRows(cs.Collection, cs.Plan.Explain()), nil
 	}
 	cs, res, err := executeSelectInTx(ctx, col, c.connector.mgr, c.activeTx, c.stagedTemplateJSON, sel, params, c.connector.cfg.queryOpts)
 	if err != nil {
