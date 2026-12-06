@@ -95,9 +95,14 @@ func (rr remoteReaderAt) ReadAt(p []byte, off int64) (int, error) {
 	return n, err
 }
 
+const defaultFrameCacheMaxBytes = 4 << 20 // 4 MiB store-wide decoded grouped-frame budget
+
+type frameCacheKey struct {
+	fileID uint32
+	start  int64
+}
+
 type cachedGroupedFrame struct {
-	valid    bool
-	start    int64
 	verified bool
 	k        int
 	offsets  [maxFrameK + 1]uint32
@@ -111,9 +116,6 @@ type vlogSegment struct {
 	reader           io.ReaderAt
 	closer           io.Closer
 	allowCompactLeaf bool
-
-	mu    sync.RWMutex
-	cache cachedGroupedFrame
 }
 
 type vlogStore struct {
@@ -123,6 +125,12 @@ type vlogStore struct {
 	mu       sync.RWMutex
 	closed   bool
 	segments map[uint32]*vlogSegment
+
+	cacheMu       sync.Mutex
+	cacheMaxBytes int
+	cacheBytes    int
+	cacheEntries  map[frameCacheKey]*cachedGroupedFrame
+	cacheOrder    []frameCacheKey
 
 	zstdDecPool sync.Pool
 
@@ -134,6 +142,8 @@ func newVLogStore(verifyChecksums bool) *vlogStore {
 	return &vlogStore{
 		verifyChecksums: verifyChecksums,
 		segments:        make(map[uint32]*vlogSegment),
+		cacheMaxBytes:   defaultFrameCacheMaxBytes,
+		cacheEntries:    make(map[frameCacheKey]*cachedGroupedFrame),
 		dictDecoders:    make(map[uint64]*sync.Pool),
 	}
 }
@@ -259,6 +269,12 @@ func (s *vlogStore) close() error {
 	s.segments = nil
 	s.mu.Unlock()
 
+	s.cacheMu.Lock()
+	s.cacheEntries = nil
+	s.cacheOrder = nil
+	s.cacheBytes = 0
+	s.cacheMu.Unlock()
+
 	var errs []error
 	for _, seg := range segs {
 		if seg.closer != nil {
@@ -375,35 +391,82 @@ func (s *vlogStore) readTo(ptr page.ValuePtr, dst []byte, forceCopy bool) ([]byt
 		return nil, false, ErrCorrupt
 	}
 
-	seg.mu.Lock()
-	seg.cache = cachedGroupedFrame{
-		valid:    true,
-		start:    start,
-		verified: s.verifyChecksums,
-		k:        k,
-		offsets:  offsets,
-		raw:      raw,
-	}
-	seg.mu.Unlock()
+	s.putCachedFrame(seg.fileID, start, s.verifyChecksums, k, offsets, raw)
 
 	val := raw[offsets[subIndex]:offsets[subIndex+1]]
 	return finalizeValue(seg.allowCompactLeaf, val, dst, true)
 }
 
+func (s *vlogStore) putCachedFrame(fileID uint32, start int64, verified bool, k int, offsets [maxFrameK + 1]uint32, raw []byte) {
+	size := len(raw)
+	s.cacheMu.Lock()
+	defer s.cacheMu.Unlock()
+	if s.cacheEntries == nil || s.cacheMaxBytes <= 0 || size > s.cacheMaxBytes {
+		return
+	}
+	key := frameCacheKey{fileID: fileID, start: start}
+	if prev, ok := s.cacheEntries[key]; ok {
+		s.cacheBytes -= len(prev.raw)
+		prev.verified = verified
+		prev.k = k
+		prev.offsets = offsets
+		prev.raw = raw
+		s.cacheBytes += size
+		for s.cacheBytes > s.cacheMaxBytes && len(s.cacheOrder) > 0 {
+			evictKey := s.cacheOrder[0]
+			s.cacheOrder = s.cacheOrder[1:]
+			if evictKey == key {
+				continue
+			}
+			if evicted, exists := s.cacheEntries[evictKey]; exists {
+				s.cacheBytes -= len(evicted.raw)
+				delete(s.cacheEntries, evictKey)
+			}
+		}
+		return
+	}
+	for s.cacheBytes+size > s.cacheMaxBytes && len(s.cacheOrder) > 0 {
+		evictKey := s.cacheOrder[0]
+		s.cacheOrder = s.cacheOrder[1:]
+		if evicted, exists := s.cacheEntries[evictKey]; exists {
+			s.cacheBytes -= len(evicted.raw)
+			delete(s.cacheEntries, evictKey)
+		}
+	}
+	if s.cacheBytes+size > s.cacheMaxBytes {
+		return
+	}
+	s.cacheEntries[key] = &cachedGroupedFrame{
+		verified: verified,
+		k:        k,
+		offsets:  offsets,
+		raw:      raw,
+	}
+	s.cacheOrder = append(s.cacheOrder, key)
+	s.cacheBytes += size
+}
+
 func (s *vlogStore) readFromCache(seg *vlogSegment, start int64, subIndex int, dst []byte, forceCopy bool) ([]byte, bool, bool) {
-	seg.mu.RLock()
-	defer seg.mu.RUnlock()
-	c := &seg.cache
-	if !c.valid || c.start != start {
+	s.cacheMu.Lock()
+	if s.cacheEntries == nil {
+		s.cacheMu.Unlock()
+		return nil, false, false
+	}
+	c, ok := s.cacheEntries[frameCacheKey{fileID: seg.fileID, start: start}]
+	if !ok {
+		s.cacheMu.Unlock()
 		return nil, false, false
 	}
 	if s.verifyChecksums && !c.verified {
+		s.cacheMu.Unlock()
 		return nil, false, false
 	}
 	if subIndex < 0 || subIndex >= c.k {
+		s.cacheMu.Unlock()
 		return nil, false, false
 	}
 	val := c.raw[c.offsets[subIndex]:c.offsets[subIndex+1]]
+	s.cacheMu.Unlock()
 	out, usedDst, err := finalizeValue(seg.allowCompactLeaf, val, dst, true)
 	if err != nil {
 		return nil, false, false
