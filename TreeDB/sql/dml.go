@@ -167,8 +167,8 @@ func ExecUpdate(
 		return 0, stats, err
 	}
 
-	// Fast path: WHERE _id = ? (point update, no scan).
-	if pointID, ok, err := extractPointIDPredicate(stmt.Where, params); err != nil {
+	// Fast path: WHERE _id = ? or WHERE <pk_col> = ? (point update, no scan).
+	if pointID, ok, err := extractPointIDPredicateForSchema(stmt.Where, params, schema, stmt.Table, ""); err != nil {
 		return 0, stats, err
 	} else if ok {
 		affected, st, err := applyUpdateSingle(col, format, pointID, ops)
@@ -235,8 +235,8 @@ func ExecDelete(
 		return 0, err
 	}
 
-	// Fast path: WHERE _id = ?
-	if pointID, ok, err := extractPointIDPredicate(stmt.Where, params); err != nil {
+	// Fast path: WHERE _id = ? or WHERE <pk_col> = ?
+	if pointID, ok, err := extractPointIDPredicateForSchema(stmt.Where, params, col.Meta().Options.RowSchema, stmt.Table, ""); err != nil {
 		return 0, err
 	} else if ok {
 		deleted, err := col.DeleteDocument(pointID)
@@ -1258,15 +1258,43 @@ func applyOpsToMap(m map[string]any, ops []compiledUpdateOp) error {
 }
 
 func extractPointIDPredicate(where Expr, params []ParamValue) ([]byte, bool, error) {
+	return extractPointIDPredicateForSchema(where, params, nil, "", "")
+}
+
+func extractPointIDPredicateForSchema(
+	where Expr,
+	params []ParamValue,
+	schema *collections.RowSchema,
+	tableName string,
+	tableAlias string,
+) ([]byte, bool, error) {
 	bin, ok := where.(*BinaryExpr)
 	if !ok || bin.Op != query.OpEq {
 		return nil, false, nil
 	}
-	var valExpr Expr
-	if id, ok := bin.Left.(*IdentExpr); ok && id.Path() == "_id" {
-		valExpr = bin.Right
-	} else if id, ok := bin.Right.(*IdentExpr); ok && id.Path() == "_id" {
-		valExpr = bin.Left
+	pkCol, hasPK := rowSchemaPrimaryKeyColumn(schema)
+	var (
+		valExpr Expr
+		isPK    bool
+	)
+	if id, ok := bin.Left.(*IdentExpr); ok {
+		if identMatchesColumn(id, "_id", tableName, tableAlias) {
+			valExpr = bin.Right
+		} else if hasPK && identMatchesColumn(id, pkCol.Name, tableName, tableAlias) {
+			valExpr = bin.Right
+			isPK = true
+		} else {
+			return nil, false, nil
+		}
+	} else if id, ok := bin.Right.(*IdentExpr); ok {
+		if identMatchesColumn(id, "_id", tableName, tableAlias) {
+			valExpr = bin.Left
+		} else if hasPK && identMatchesColumn(id, pkCol.Name, tableName, tableAlias) {
+			valExpr = bin.Left
+			isPK = true
+		} else {
+			return nil, false, nil
+		}
 	} else {
 		return nil, false, nil
 	}
@@ -1282,6 +1310,13 @@ func extractPointIDPredicate(where Expr, params []ParamValue) ([]byte, bool, err
 	v, err := evalDMLExpr(valExpr, params)
 	if err != nil {
 		return nil, false, err
+	}
+	if isPK {
+		encoded, ok := encodePKQueryValueForSeek(pkCol, v)
+		if !ok {
+			return nil, false, nil
+		}
+		return encoded, true, nil
 	}
 	if v.Kind != query.KindString {
 		// Only string values match string-typed _id metadata in query evaluation.
@@ -2168,43 +2203,5 @@ func evalExprToRowValue(expr Expr, params []ParamValue, col collections.RowColum
 }
 
 func rowValueToIDBytes(col collections.RowColumnDef, v collections.RowValue) ([]byte, error) {
-	label := "ID column"
-	if col.PrimaryKey {
-		label = "PRIMARY KEY column"
-	}
-	if v.IsNull {
-		return nil, fmt.Errorf("treedb/sql: %s %q cannot be NULL", label, col.Name)
-	}
-	switch col.Type {
-	case collections.RowColInt64:
-		return []byte(strconv.FormatInt(v.Int64, 10)), nil
-	case collections.RowColUint64:
-		return []byte(strconv.FormatUint(v.Uint64, 10)), nil
-	case collections.RowColString:
-		if len(v.String) == 0 {
-			return nil, fmt.Errorf("treedb/sql: %s %q cannot be empty", label, col.Name)
-		}
-		return []byte(v.String), nil
-	case collections.RowColBytes:
-		if len(v.Bytes) == 0 {
-			return nil, fmt.Errorf("treedb/sql: %s %q cannot be empty", label, col.Name)
-		}
-		return append([]byte(nil), v.Bytes...), nil
-	case collections.RowColFloat64:
-		if math.IsNaN(v.Float64) || math.IsInf(v.Float64, 0) {
-			return nil, fmt.Errorf("treedb/sql: %s %q cannot be NaN or Inf", label, col.Name)
-		}
-		f := v.Float64
-		if f == 0 {
-			f = 0 // canonicalize -0.0 to +0.0 so SQL-equal zeroes map to one ID
-		}
-		return []byte(strconv.FormatFloat(f, 'g', -1, 64)), nil
-	case collections.RowColBool:
-		if v.Bool {
-			return []byte("true"), nil
-		}
-		return []byte("false"), nil
-	default:
-		return nil, fmt.Errorf("treedb/sql: %s %q of type %s cannot be converted to row ID", label, col.Name, col.Type)
-	}
+	return EncodeRowPrimaryKeyID(col, v)
 }

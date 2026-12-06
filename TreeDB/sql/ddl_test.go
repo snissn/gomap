@@ -178,14 +178,14 @@ func TestSQLDDLAllFiveEnginesLifecycleAndExplain(t *testing.T) {
 		t.Fatalf("SELECT users mismatch: id=%d name=%q payload=%x", gotID, gotName, gotPayload)
 	}
 	// UPDATE and DELETE on ENGINE = row.
-	if _, err := db.Exec(`UPDATE users SET score = 99.5 WHERE _id = '101'`); err != nil {
+	if _, err := db.Exec(`UPDATE users SET score = 99.5 WHERE id = 101`); err != nil {
 		t.Fatalf("UPDATE users: %v", err)
 	}
 	var gotScore float64
 	if err := db.QueryRow(`SELECT score FROM users WHERE id = 101`).Scan(&gotScore); err != nil || gotScore != 99.5 {
 		t.Fatalf("SELECT updated score got %v err=%v, want 99.5", gotScore, err)
 	}
-	if _, err := db.Exec(`DELETE FROM users WHERE _id = '102'`); err != nil {
+	if _, err := db.Exec(`DELETE FROM users WHERE id = 102`); err != nil {
 		t.Fatalf("DELETE users: %v", err)
 	}
 
@@ -806,10 +806,17 @@ func TestSQLDDLRowSchemaDeclaredIDAndPrimaryKeyUniqueness(t *testing.T) {
 	if _, err := db.Exec(`INSERT INTO b (_id, id, n) VALUES ('a', 1, 1), ('b', 1, 2)`); err == nil {
 		t.Fatalf("expected fail-closed error when explicit _id conflicts with PRIMARY KEY")
 	}
-	if _, err := db.Exec(`INSERT INTO b (_id, id, n) VALUES ('1', 1, 10)`); err != nil {
+	pkOneID, err := tdbsql.EncodeRowPrimaryKeyID(
+		collections.RowColumnDef{Name: "id", Type: collections.RowColInt64, PrimaryKey: true},
+		collections.RowInt64(1),
+	)
+	if err != nil {
+		t.Fatalf("EncodeRowPrimaryKeyID(1): %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO b (_id, id, n) VALUES ($1, 1, 10)`, string(pkOneID)); err != nil {
 		t.Fatalf("INSERT into b with matching explicit _id: %v", err)
 	}
-	if _, err := db.Exec(`INSERT INTO b (_id, id, n) VALUES ('1', 1, 20)`); err == nil {
+	if _, err := db.Exec(`INSERT INTO b (_id, id, n) VALUES ($1, 1, 20)`, string(pkOneID)); err == nil {
 		t.Fatalf("expected duplicate PK error on matching explicit _id")
 	}
 	if _, err := db.Exec(`INSERT INTO b (id, n) VALUES (1, 30)`); err == nil {
@@ -859,7 +866,14 @@ func TestSQLDDLRowSchemaTypedUpdateAndNilVectorParam(t *testing.T) {
 	if err != nil {
 		t.Fatalf("OpenCollection(u): %v", err)
 	}
-	row, found, err := col.GetRow([]byte("1"), nil)
+	uID1, err := tdbsql.EncodeRowPrimaryKeyID(
+		collections.RowColumnDef{Name: "id", Type: collections.RowColInt64, PrimaryKey: true},
+		collections.RowInt64(1),
+	)
+	if err != nil {
+		t.Fatalf("EncodeRowPrimaryKeyID(1): %v", err)
+	}
+	row, found, err := col.GetRow(uID1, nil)
 	if err != nil || !found {
 		t.Fatalf("GetRow(1): found=%t err=%v", found, err)
 	}
@@ -869,10 +883,10 @@ func TestSQLDDLRowSchemaTypedUpdateAndNilVectorParam(t *testing.T) {
 
 	// UPDATE BYTEA via raw []byte param.
 	newBytes := []byte{0x01, 0x02, 0x03, 0xff}
-	if _, err := db.Exec(`UPDATE u SET payload = ? WHERE _id = '1'`, newBytes); err != nil {
+	if _, err := db.Exec(`UPDATE u SET payload = ? WHERE id = 1`, newBytes); err != nil {
 		t.Fatalf("UPDATE BYTEA raw bytes: %v", err)
 	}
-	row, _, err = col.GetRow([]byte("1"), nil)
+	row, _, err = col.GetRow(uID1, nil)
 	if err != nil {
 		t.Fatalf("GetRow after BYTEA raw update: %v", err)
 	}
@@ -881,10 +895,10 @@ func TestSQLDDLRowSchemaTypedUpdateAndNilVectorParam(t *testing.T) {
 	}
 
 	// UPDATE BYTEA via valid base64 string.
-	if _, err := db.Exec(`UPDATE u SET payload = 'AQID' WHERE _id = '1'`); err != nil {
+	if _, err := db.Exec(`UPDATE u SET payload = 'AQID' WHERE id = 1`); err != nil {
 		t.Fatalf("UPDATE BYTEA base64 string: %v", err)
 	}
-	row, _, err = col.GetRow([]byte("1"), nil)
+	row, _, err = col.GetRow(uID1, nil)
 	if err != nil {
 		t.Fatalf("GetRow after BYTEA base64 update: %v", err)
 	}
@@ -893,12 +907,12 @@ func TestSQLDDLRowSchemaTypedUpdateAndNilVectorParam(t *testing.T) {
 	}
 
 	// UPDATE BYTEA via invalid base64 string must fail closed.
-	if _, err := db.Exec(`UPDATE u SET payload = '!!!not-base64!!!' WHERE _id = '1'`); err == nil {
+	if _, err := db.Exec(`UPDATE u SET payload = '!!!not-base64!!!' WHERE id = 1`); err == nil {
 		t.Fatalf("expected error on UPDATE BYTEA with invalid base64 string")
 	}
 
 	// UPDATE JSON with valid JSON object must store structured TD1D value (not escaped string).
-	if _, err := db.Exec(`UPDATE u SET meta = '{"tier":"platinum","n":42}' WHERE _id = '1'`); err != nil {
+	if _, err := db.Exec(`UPDATE u SET meta = '{"tier":"platinum","n":42}' WHERE id = 1`); err != nil {
 		t.Fatalf("UPDATE JSON valid object: %v", err)
 	}
 	var gotTier string
@@ -907,53 +921,53 @@ func TestSQLDDLRowSchemaTypedUpdateAndNilVectorParam(t *testing.T) {
 	}
 
 	// UPDATE JSON with invalid JSON must fail closed.
-	if _, err := db.Exec(`UPDATE u SET meta = '{bad json' WHERE _id = '1'`); err == nil {
+	if _, err := db.Exec(`UPDATE u SET meta = '{bad json' WHERE id = 1`); err == nil {
 		t.Fatalf("expected error on UPDATE JSON with invalid JSON")
 	}
 
 	// UPDATE VECTOR with []float32 param, then with []float32(nil) on nullable vs NOT NULL.
 	updVec := []float32{0.25, 0.5, 0.75, 1.0}
-	if _, err := db.Exec(`UPDATE u SET emb = ? WHERE _id = '1'`, updVec); err != nil {
+	if _, err := db.Exec(`UPDATE u SET emb = ? WHERE id = 1`, updVec); err != nil {
 		t.Fatalf("UPDATE VECTOR with []float32: %v", err)
 	}
-	row, _, err = col.GetRow([]byte("1"), nil)
+	row, _, err = col.GetRow(uID1, nil)
 	if err != nil {
 		t.Fatalf("GetRow after VECTOR update: %v", err)
 	}
 	if row[5].IsNull || len(row[5].Float32Vector) != 4 || row[5].Float32Vector[0] != 0.25 || row[5].Float32Vector[3] != 1.0 {
 		t.Fatalf("VECTOR update got %+v, want %v", row[5], updVec)
 	}
-	if _, err := db.Exec(`UPDATE u SET emb = ? WHERE _id = '1'`, nilVec); err != nil {
+	if _, err := db.Exec(`UPDATE u SET emb = ? WHERE id = 1`, nilVec); err != nil {
 		t.Fatalf("UPDATE nullable VECTOR with []float32(nil): %v", err)
 	}
-	row, _, err = col.GetRow([]byte("1"), nil)
+	row, _, err = col.GetRow(uID1, nil)
 	if err != nil {
 		t.Fatalf("GetRow after VECTOR nil update: %v", err)
 	}
 	if !row[5].IsNull {
 		t.Fatalf("expected emb to be NULL after []float32(nil) UPDATE, got %+v", row[5])
 	}
-	if _, err := db.Exec(`UPDATE u SET emb_req = ? WHERE _id = '1'`, nilVec); err == nil {
+	if _, err := db.Exec(`UPDATE u SET emb_req = ? WHERE id = 1`, nilVec); err == nil {
 		t.Fatalf("expected NOT NULL error on UPDATE NOT NULL VECTOR with []float32(nil)")
 	}
 
-	// UPDATE UINT64 via query-wide WHERE id = 1 (chunked path) succeeds, negative fails closed.
+	// UPDATE UINT64 via WHERE id = 1 succeeds, negative fails closed.
 	if _, err := db.Exec(`UPDATE u SET uid = 999 WHERE id = 1`); err != nil {
 		t.Fatalf("UPDATE UINT64 positive: %v", err)
 	}
-	row, _, err = col.GetRow([]byte("1"), nil)
+	row, _, err = col.GetRow(uID1, nil)
 	if err != nil {
 		t.Fatalf("GetRow after UINT64 update: %v", err)
 	}
 	if row[1].IsNull || row[1].Uint64 != 999 {
 		t.Fatalf("UINT64 update got %+v, want 999", row[1])
 	}
-	if _, err := db.Exec(`UPDATE u SET uid = -1 WHERE _id = '1'`); err == nil {
+	if _, err := db.Exec(`UPDATE u SET uid = -1 WHERE id = 1`); err == nil {
 		t.Fatalf("expected error on UPDATE UINT64 with negative value")
 	}
 
 	// UPDATE NOT NULL violation, unknown column, and PRIMARY KEY mutation fail closed.
-	if _, err := db.Exec(`UPDATE u SET name = NULL WHERE _id = '1'`); err == nil {
+	if _, err := db.Exec(`UPDATE u SET name = NULL WHERE id = 1`); err == nil {
 		t.Fatalf("expected NOT NULL error on UPDATE name = NULL")
 	}
 	if _, err := db.Exec(`UPDATE u SET unknown_col = 1 WHERE _id = '1'`); err == nil {
@@ -1172,11 +1186,20 @@ func TestSQLDDLRowByteaStringConsistencyAndFixedVectorDimRejection(t *testing.T)
 	if err != nil {
 		t.Fatalf("OpenCollection bin_tbl: %v", err)
 	}
-	r1, found, err := col.GetRow([]byte("1"), nil)
+	pkDef := collections.RowColumnDef{Name: "id", Type: collections.RowColInt64, PrimaryKey: true}
+	binID1, err := tdbsql.EncodeRowPrimaryKeyID(pkDef, collections.RowInt64(1))
+	if err != nil {
+		t.Fatalf("EncodeRowPrimaryKeyID(1): %v", err)
+	}
+	binID2, err := tdbsql.EncodeRowPrimaryKeyID(pkDef, collections.RowInt64(2))
+	if err != nil {
+		t.Fatalf("EncodeRowPrimaryKeyID(2): %v", err)
+	}
+	r1, found, err := col.GetRow(binID1, nil)
 	if err != nil || !found || !bytes.Equal(r1[1].Bytes, []byte{0x01, 0x02, 0x03}) {
 		t.Fatalf("INSERT 'AQID' got (%x, found=%v, err=%v), want 010203", r1[1].Bytes, found, err)
 	}
-	r2, found, err := col.GetRow([]byte("2"), nil)
+	r2, found, err := col.GetRow(binID2, nil)
 	if err != nil || !found || !bytes.Equal(r2[1].Bytes, []byte{0x01, 0x02, 0x03}) {
 		t.Fatalf("INSERT raw []byte got (%x, found=%v, err=%v), want 010203", r2[1].Bytes, found, err)
 	}
@@ -1184,7 +1207,7 @@ func TestSQLDDLRowByteaStringConsistencyAndFixedVectorDimRejection(t *testing.T)
 	if _, err := db.Exec(`UPDATE bin_tbl SET payload = 'AQID' WHERE id = 1`); err != nil {
 		t.Fatalf("UPDATE BYTEA base64 string: %v", err)
 	}
-	r1After, found, err := col.GetRow([]byte("1"), nil)
+	r1After, found, err := col.GetRow(binID1, nil)
 	if err != nil || !found || !bytes.Equal(r1After[1].Bytes, r1[1].Bytes) {
 		t.Fatalf("UPDATE 'AQID' changed bytes: before=%x after=%x (err=%v)", r1[1].Bytes, r1After[1].Bytes, err)
 	}

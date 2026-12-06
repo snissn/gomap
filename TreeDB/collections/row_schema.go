@@ -42,6 +42,77 @@ type RowColumnDef struct {
 // EngineHybrid collections backed by native binary TD1D storage.
 type RowSchema struct {
 	Columns []RowColumnDef `json:"columns"`
+	// OrderedPrimaryKeyIDs records that every row's primary _id bytes are
+	// canonically encoded from the declared PrimaryKey column via
+	// EncodeRowPrimaryKeyID. When true, InsertRowBatch and PatchRow enforce
+	// this invariant fail-closed so SQL/query planners may safely push
+	// PRIMARY KEY equality, range, and ORDER BY predicates directly to _id.
+	OrderedPrimaryKeyIDs bool `json:"ordered_primary_key_ids,omitempty"`
+}
+
+const rowPKLowerHexDigits = "0123456789abcdef"
+
+func encodeOrderedUint64Hex(u uint64) []byte {
+	var buf [16]byte
+	for i := 15; i >= 0; i-- {
+		buf[i] = rowPKLowerHexDigits[u&0xf]
+		u >>= 4
+	}
+	return buf[:]
+}
+
+// EncodeRowPrimaryKeyID encodes a non-null RowSchema primary key (or declared
+// _id) value into canonical, UTF-8-safe, byte-order-preserving _id bytes.
+//
+// Numeric types (int64, uint64, float64) use fixed-width 16-byte lowercase
+// ASCII hex with order-preserving bit transforms so primary B+Tree byte order
+// matches exact SQL numeric order without a redundant secondary index.
+func EncodeRowPrimaryKeyID(col RowColumnDef, v RowValue) ([]byte, error) {
+	label := "ID column"
+	if col.PrimaryKey {
+		label = "PRIMARY KEY column"
+	}
+	if v.IsNull {
+		return nil, fmt.Errorf("collections: %s %q cannot be NULL", label, col.Name)
+	}
+	switch col.Type {
+	case RowColInt64:
+		return encodeOrderedUint64Hex(uint64(v.Int64) ^ (uint64(1) << 63)), nil
+	case RowColUint64:
+		return encodeOrderedUint64Hex(v.Uint64), nil
+	case RowColString:
+		if len(v.String) == 0 {
+			return nil, fmt.Errorf("collections: %s %q cannot be empty", label, col.Name)
+		}
+		return []byte(v.String), nil
+	case RowColBytes:
+		if len(v.Bytes) == 0 {
+			return nil, fmt.Errorf("collections: %s %q cannot be empty", label, col.Name)
+		}
+		return append([]byte(nil), v.Bytes...), nil
+	case RowColFloat64:
+		if math.IsNaN(v.Float64) || math.IsInf(v.Float64, 0) {
+			return nil, fmt.Errorf("collections: %s %q cannot be NaN or Inf", label, col.Name)
+		}
+		f := v.Float64
+		if f == 0 {
+			f = 0 // canonicalize -0.0 to +0.0 so SQL-equal zeroes map to one ID
+		}
+		bits := math.Float64bits(f)
+		if bits&(uint64(1)<<63) != 0 {
+			bits = ^bits
+		} else {
+			bits ^= uint64(1) << 63
+		}
+		return encodeOrderedUint64Hex(bits), nil
+	case RowColBool:
+		if v.Bool {
+			return []byte("true"), nil
+		}
+		return []byte("false"), nil
+	default:
+		return nil, fmt.Errorf("collections: %s %q of type %s cannot be converted to row ID", label, col.Name, col.Type)
+	}
 }
 
 // RowValue is a value-typed, zero-boxing typed cell value for RowSchema APIs.
@@ -111,6 +182,7 @@ func ValidateRowSchema(schema *RowSchema) error {
 	}
 	seen := make(map[string]struct{}, len(schema.Columns))
 	pkCount := 0
+	pkIdx := -1
 	for i, col := range schema.Columns {
 		if col.Name == "" {
 			return fmt.Errorf("collections: row_schema column[%d] name cannot be empty", i)
@@ -135,12 +207,27 @@ func ValidateRowSchema(schema *RowSchema) error {
 		}
 		if col.PrimaryKey {
 			pkCount++
+			pkIdx = i
 			if pkCount > 1 {
 				return fmt.Errorf("collections: row_schema allows at most one primary_key column (second: %q)", col.Name)
 			}
 			if col.Nullable {
 				return fmt.Errorf("collections: row_schema primary_key column %q cannot be nullable", col.Name)
 			}
+		}
+	}
+	if schema.OrderedPrimaryKeyIDs {
+		if pkIdx < 0 {
+			return errors.New("collections: row_schema ordered_primary_key_ids requires a primary_key column")
+		}
+		pkCol := schema.Columns[pkIdx]
+		if pkCol.Name == "_id" {
+			return errors.New("collections: row_schema ordered_primary_key_ids cannot be set when primary_key column is \"_id\"")
+		}
+		switch pkCol.Type {
+		case RowColInt64, RowColUint64, RowColFloat64, RowColBool, RowColString, RowColBytes:
+		default:
+			return fmt.Errorf("collections: row_schema ordered_primary_key_ids unsupported on primary_key column %q of type %s", pkCol.Name, pkCol.Type)
 		}
 	}
 	return nil
@@ -151,13 +238,17 @@ func copyRowSchema(s *RowSchema) *RowSchema {
 		return nil
 	}
 	return &RowSchema{
-		Columns: slices.Clone(s.Columns),
+		Columns:              slices.Clone(s.Columns),
+		OrderedPrimaryKeyIDs: s.OrderedPrimaryKeyIDs,
 	}
 }
 
 func rowSchemaEqual(a, b *RowSchema) bool {
 	if a == nil || b == nil {
 		return a == b
+	}
+	if a.OrderedPrimaryKeyIDs != b.OrderedPrimaryKeyIDs {
+		return false
 	}
 	if len(a.Columns) != len(b.Columns) {
 		return false
@@ -176,6 +267,7 @@ type compiledRowSchema struct {
 	sortedToCol    []int
 	colToSorted    []int
 	colByName      map[string]int
+	pkColIdx       int
 	hasJSONColumn  bool
 	templateRecord templateV1Record
 	templateHash   [32]byte
@@ -193,11 +285,15 @@ func compileRowSchema(schema *RowSchema) (*compiledRowSchema, error) {
 	colByName := make(map[string]int, n)
 	sortedIdx := make([]int, n)
 	hasJSON := false
+	pkColIdx := -1
 	for i, col := range cols {
 		colByName[col.Name] = i
 		sortedIdx[i] = i
 		if col.Type == RowColJSON {
 			hasJSON = true
+		}
+		if col.PrimaryKey {
+			pkColIdx = i
 		}
 	}
 	sort.Slice(sortedIdx, func(i, j int) bool {
@@ -214,11 +310,12 @@ func compileRowSchema(schema *RowSchema) (*compiledRowSchema, error) {
 		return nil, err
 	}
 	return &compiledRowSchema{
-		schema:         RowSchema{Columns: cols},
+		schema:         RowSchema{Columns: cols, OrderedPrimaryKeyIDs: schema.OrderedPrimaryKeyIDs},
 		sortedFields:   sortedFields,
 		sortedToCol:    sortedIdx,
 		colToSorted:    colToSorted,
 		colByName:      colByName,
+		pkColIdx:       pkColIdx,
 		hasJSONColumn:  hasJSON,
 		templateRecord: rec,
 		templateHash:   rec.hash,
@@ -478,6 +575,16 @@ func (c *Collection) insertRowBatchUnchecked(ids [][]byte, rows [][]RowValue) (I
 		for colIdx, col := range compiled.schema.Columns {
 			if err := validateRowColumnValue(col, row[colIdx]); err != nil {
 				return InsertBatchStats{}, fmt.Errorf("row[%d]: %w", rowIdx, err)
+			}
+		}
+		if compiled.schema.OrderedPrimaryKeyIDs && compiled.pkColIdx >= 0 {
+			pkCol := compiled.schema.Columns[compiled.pkColIdx]
+			expectedID, err := EncodeRowPrimaryKeyID(pkCol, row[compiled.pkColIdx])
+			if err != nil {
+				return InsertBatchStats{}, fmt.Errorf("row[%d]: %w", rowIdx, err)
+			}
+			if !bytes.Equal(ids[rowIdx], expectedID) {
+				return InsertBatchStats{}, fmt.Errorf("collections: InsertRowBatch row[%d] id %q conflicts with ordered_primary_key_ids encoding %q for column %q", rowIdx, string(ids[rowIdx]), string(expectedID), pkCol.Name)
 			}
 		}
 		totalEst += estimateRowEncodedSize(compiled, row)
@@ -995,6 +1102,9 @@ func (c *Collection) PatchRow(id []byte, patches []RowFieldPatch) (modified bool
 			seenMap[colIdx] = struct{}{}
 		}
 		col := compiled.schema.Columns[colIdx]
+		if compiled.schema.OrderedPrimaryKeyIDs && col.PrimaryKey {
+			return false, TemplateV1PatchStats{}, fmt.Errorf("collections: cannot PatchRow primary_key column %q when ordered_primary_key_ids is enabled", col.Name)
+		}
 		if err := validateRowColumnValue(col, patch.Value); err != nil {
 			return false, TemplateV1PatchStats{}, err
 		}

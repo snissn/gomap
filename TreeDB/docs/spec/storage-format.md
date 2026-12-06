@@ -5785,6 +5785,19 @@ Each committed change event is identified by a monotonic `ChangeResumeToken` `(L
 - **Persistence and reopen:** On open, `CollectionManager` checks `collections/changestream/meta` via a single point lookup; if `historyPersist` is `true`, it immediately loads `collections/changestream/meta` and scans `collections/changestream/ev/` from `SystemRootPageID` in key order, restoring `historyPersist`, `lastLsn`, `lastCommandWalLsn`, `lastToken`, `trimmedThrough`, `maxEvents`, and the ordered replay window and activating change-stream capture before admitting any post-reopen mutations. When `collections/changestream/meta` is absent or `historyPersist` is `false`, capture remains inactive on open to preserve the zero-overhead inactive write path.
 - **Command-WAL crash-recovery invalidation (fail-closed):** When Command WAL is enabled (`ProfileCommandWALDurable`) and `collections/changestream/meta` is loaded after reopen, `CollectionManager` compares the recovered Command WAL high-water LSN (`CommandWALNextLSN() - 1`) against `lastCommandWalLsn`. If the recovered Command WAL LSN is strictly greater than `lastCommandWalLsn` (indicating an abrupt crash where Command WAL replayed mutations after the last durably persisted change-stream metadata), `CollectionManager` advances `lastLsn`, `lastToken`, `trimmedThrough`, and `lastCommandWalLsn` to cover the recovered LSN, clears the in-memory replay buffer, deletes stale `collections/changestream/ev/` records, and persists the invalidated `collections/changestream/meta` record so resuming from pre-crash tokens fails closed with `ErrChangeStreamHistoryLost`. Clean `Close()` flushes `lastCommandWalLsn` to the current Command WAL LSN so normal checkpoint/close/reopen cycles (including non-event catalog WAL frames) resume without false-positive invalidation.
 
+## RowSchema Ordered Primary-Key `_id` Encoding (#6576)
+
+Collection metadata persists an optional boolean `ordered_primary_key_ids` on `options.row_schema` (`collections.RowSchema.OrderedPrimaryKeyIDs`). When `true` (automatically set by SQL `CREATE TABLE ... PRIMARY KEY` for non-`_id` primary-key columns), every document's primary B+Tree `_id` key is canonically encoded from the declared `primary_key` column via `collections.EncodeRowPrimaryKeyID`:
+
+- `int64`: 16-byte fixed-width lowercase ASCII hex of `uint64(v) ^ (1 << 63)` (`MinInt64` -> `"0000000000000000"`, `0` -> `"8000000000000000"`, `MaxInt64` -> `"ffffffffffffffff"`).
+- `uint64`: 16-byte fixed-width lowercase ASCII hex of `v` (`0` -> `"0000000000000000"`, `MaxUint64` -> `"ffffffffffffffff"`).
+- `float64`: 16-byte fixed-width lowercase ASCII hex of IEEE-754 order-preserving bits (canonicalizing `-0.0` to `+0.0`, rejecting `NaN`/`Inf`; negative values invert all bits, non-negative values flip the sign bit).
+- `string`: non-empty raw UTF-8 bytes.
+- `bytes`: non-empty raw bytes.
+- `bool`: `"false"` or `"true"`.
+
+All encodings are valid UTF-8 (for string/numeric/bool types), injective, and strictly order-preserving under `bytes.Compare`. When `ordered_primary_key_ids` is `true`, all write paths (`TreeDB/sql` `INSERT`, `TreeDB/pgwire` `COPY FROM STDIN`, and native `Collection.InsertRowBatch` / `Collection.PatchRow`) enforce the invariant fail-closed so the SQL planner and DML fast paths can safely rewrite `WHERE <pk_col> = / BETWEEN / >= / <` and `ORDER BY <pk_col>` directly onto `_id` seeks (`RoutePrimaryKeyRange`). Pre-existing pre-alpha numeric-PK tables created with legacy ASCII decimal `_id` strings do not have `ordered_primary_key_ids: true` and must be rebuilt to use the ordered primary-key encoding.
+
 ## Experimental browser backing storage
 
 The [browser Worker example](../../../examples/treedb_browser/README.md) runs the
