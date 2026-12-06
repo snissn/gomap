@@ -1076,31 +1076,9 @@ func TestImportJSONLPreservesLegacyScalarU8WhenOmitted(t *testing.T) {
 	// Export a legacy scalar_u8 collection and strip scalar_u8_calibration from
 	// the serialized JSONL to simulate an export produced before per_granule_alpha
 	// became the default for newly declared scalar_u8 indexes.
-	srcDB := openMigrationCommandWALTestDBAt(t, t.TempDir())
+	_, srcDB, _, _ := openColumnGraphLegacyQuantizedGuardrailTestCollection1926(t, nil)
+	defer func() { _ = srcDB.Close() }()
 	srcMgr := NewCollectionManager(srcDB)
-	legacyMeta := CollectionMeta{
-		Name: "docs",
-		Options: CollectionOptions{
-			DocumentFormat: DocumentFormatJSON,
-			ColumnStore:    columnGraphRebuildColumnStoreConfigV2A(3),
-		},
-		VectorIndexes: []VectorIndexDefinition{{
-			Name:       "embedding_graph",
-			Field:      "embedding",
-			Metric:     VectorMetricCosine,
-			Dimensions: 3,
-			M:          3,
-			Strategy:   VectorIndexStrategyColumnGraph,
-			QuantizedIndexes: []QuantizedVectorIndexDefinition{{
-				Name:                "embedding.scalar_u8.fast",
-				Codec:               QuantizedVectorCodecScalarU8,
-				ScalarU8Calibration: &ScalarU8CalibrationConfig{Mode: ScalarU8CalibrationModeLegacy},
-			}},
-		}},
-	}
-	if _, err := srcMgr.CreateCollection(&legacyMeta); err != nil {
-		t.Fatalf("CreateCollection legacy: %v", err)
-	}
 	var legacyBuf bytes.Buffer
 	if _, err := ExportManagerJSONL(srcMgr, &legacyBuf, ExportJSONLOptions{}); err != nil {
 		t.Fatalf("ExportManagerJSONL legacy: %v", err)
@@ -1133,14 +1111,9 @@ func TestImportJSONLPreservesLegacyScalarU8WhenOmitted(t *testing.T) {
 
 	// Exporting and importing a newly declared default scalar_u8 collection must
 	// retain per_granule_alpha.
-	newSrcDB := openMigrationCommandWALTestDBAt(t, t.TempDir())
+	_, newSrcDB, _, _ := openColumnGraphQuantizedGuardrailTestCollection1926(t, nil)
+	defer func() { _ = newSrcDB.Close() }()
 	newSrcMgr := NewCollectionManager(newSrcDB)
-	defaultMeta := legacyMeta
-	defaultMeta.VectorIndexes = copyVectorIndexDefinitions(legacyMeta.VectorIndexes)
-	defaultMeta.VectorIndexes[0].QuantizedIndexes[0].ScalarU8Calibration = nil
-	if _, err := newSrcMgr.CreateCollection(&defaultMeta); err != nil {
-		t.Fatalf("CreateCollection default: %v", err)
-	}
 	var defaultBuf bytes.Buffer
 	if _, err := ExportManagerJSONL(newSrcMgr, &defaultBuf, ExportJSONLOptions{}); err != nil {
 		t.Fatalf("ExportManagerJSONL default: %v", err)
