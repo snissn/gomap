@@ -3,6 +3,7 @@ package sql
 import (
 	"encoding/json"
 	"fmt"
+	"sort"
 	"strings"
 
 	"github.com/snissn/gomap/TreeDB/collections"
@@ -1660,17 +1661,52 @@ func exprCanonicalKeyWith(e Expr, normIdent func(string) string) string {
 		b.WriteByte(')')
 		return b.String()
 	case *resolvedInSubqueryExpr:
-		return fmt.Sprintf("res_in:%p:%v:%v(%s)", n, n.Negated, n.HasNull, exprCanonicalKeyWith(n.Child, normIdent))
-	case *resolvedExistsExpr:
+		valKeys := make([]string, len(n.Values))
+		for i, v := range n.Values {
+			valKeys[i] = fmt.Sprintf("%d:%v:%d:%g:%x", v.Kind, v.Bool, v.I64, v.F64, v.Bytes)
+		}
+		sort.Strings(valKeys)
 		var b strings.Builder
-		fmt.Fprintf(&b, "res_ex:%p:%v(", n, n.Negated)
+		fmt.Fprintf(&b, "res_in:%v:%v(%s:[", n.Negated, n.HasNull, exprCanonicalKeyWith(n.Child, normIdent))
+		for i, vk := range valKeys {
+			if i > 0 {
+				b.WriteByte(',')
+			}
+			b.WriteString(vk)
+		}
+		b.WriteString("])")
+		return b.String()
+	case *resolvedExistsExpr:
+		var tupleKeys []string
+		for _, bucket := range n.KeySet {
+			for _, tup := range bucket {
+				var tb strings.Builder
+				for i, v := range tup {
+					if i > 0 {
+						tb.WriteByte('|')
+					}
+					fmt.Fprintf(&tb, "%d:%v:%d:%g:%x", v.Kind, v.Bool, v.I64, v.F64, v.Bytes)
+				}
+				tupleKeys = append(tupleKeys, tb.String())
+			}
+		}
+		sort.Strings(tupleKeys)
+		var b strings.Builder
+		fmt.Fprintf(&b, "res_ex:%v(", n.Negated)
 		for i, oe := range n.OuterExprs {
 			if i > 0 {
 				b.WriteByte(',')
 			}
 			b.WriteString(exprCanonicalKeyWith(oe, normIdent))
 		}
-		b.WriteByte(')')
+		b.WriteString(":[")
+		for i, tk := range tupleKeys {
+			if i > 0 {
+				b.WriteByte(',')
+			}
+			b.WriteString(tk)
+		}
+		b.WriteString("])")
 		return b.String()
 	default:
 		return fmt.Sprintf("%T:%p", e, e)

@@ -2835,4 +2835,47 @@ func TestSQLDialect_Round7Regressions(t *testing.T) {
 	if customColGot != 42 {
 		t.Fatalf("collision-free lifted custom predicate got %d, want 42", customColGot)
 	}
+
+	// Round 20: equivalent IN subqueries in SELECT and GROUP BY match structurally (Codex 4816773650).
+	gInRows, err := db.Query(`SELECT id IN (SELECT 1), COUNT(*) FROM t_corr_derived GROUP BY id IN (SELECT 1) ORDER BY id IN (SELECT 1) DESC`)
+	if err != nil {
+		t.Fatalf("GROUP BY id IN (SELECT 1): %v", err)
+	}
+	defer func() { _ = gInRows.Close() }()
+	var gInGot []string
+	for gInRows.Next() {
+		var b bool
+		var cnt int64
+		if err := gInRows.Scan(&b, &cnt); err != nil {
+			t.Fatalf("scan GROUP BY IN: %v", err)
+		}
+		gInGot = append(gInGot, fmt.Sprintf("%v:%d", b, cnt))
+	}
+	if strings.Join(gInGot, ",") != "true:1,false:1" {
+		t.Fatalf("GROUP BY id IN (SELECT 1) got %v, want [true:1 false:1]", gInGot)
+	}
+
+	// Round 20: derived table SELECT * over UNNEST exposes UNNEST alias to correlation scope (Codex 4816773654).
+	if _, err := db.Exec(`CREATE TABLE r20_unnest_star (id BIGINT PRIMARY KEY, obj JSON)`); err != nil {
+		t.Fatalf("CREATE TABLE r20_unnest_star: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO r20_unnest_star (id, obj) VALUES (1, '[]'), (2, '[1,2]')`); err != nil {
+		t.Fatalf("INSERT r20_unnest_star: %v", err)
+	}
+	usRows, err := db.Query(`SELECT id FROM r20_unnest_star WHERE EXISTS (SELECT 1 FROM (SELECT * FROM (SELECT obj AS tags FROM r20_unnest_star WHERE id = 2) d CROSS JOIN UNNEST(d.tags) AS id) q WHERE id = 1) ORDER BY id`)
+	if err != nil {
+		t.Fatalf("SELECT * over UNNEST correlation scope: %v", err)
+	}
+	defer func() { _ = usRows.Close() }()
+	var usIDs []int64
+	for usRows.Next() {
+		var id int64
+		if err := usRows.Scan(&id); err != nil {
+			t.Fatalf("scan r20_unnest_star: %v", err)
+		}
+		usIDs = append(usIDs, id)
+	}
+	if len(usIDs) != 2 || usIDs[0] != 1 || usIDs[1] != 2 {
+		t.Fatalf("SELECT * over UNNEST got %v, want [1 2]", usIDs)
+	}
 }

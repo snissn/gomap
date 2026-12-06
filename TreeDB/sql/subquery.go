@@ -1538,6 +1538,9 @@ func collectSelectOutputColumnsSeen(sel *SelectStmt, mgr *collections.Collection
 					cols[k] = true
 				}
 			}
+			if sel.Unnest != nil && sel.Unnest.Alias != "" {
+				cols[sel.Unnest.Alias] = true
+			}
 			continue
 		}
 		if item.Alias != "" {
