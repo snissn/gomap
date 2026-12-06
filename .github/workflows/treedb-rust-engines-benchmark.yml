@@ -1,0 +1,100 @@
+name: "TreeDB: opt-in Rust engine benchmark"
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rust-engine-benchmark-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  comparison:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - name: Checkout exact dispatch revision
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Go SDK
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.26.0'
+          cache: false
+
+      - name: Build the three native lanes
+        env:
+          GOTOOLCHAIN: local
+        run: |
+          set -euo pipefail
+          record="$RUNNER_TEMP/treedb-engine-packet"
+          mkdir -p "$record"
+          build=$(mktemp -d "$RUNNER_TEMP/treedb-engine-build.XXXXXX")
+          printf '%s\n' "$build" > "$record/build-dir"
+          bench="$GITHUB_WORKSPACE/examples/treedb_rust_engines"
+          test "$(git hash-object examples/treedb_interop/ffi/main.go)" = faa1b5555eac1aca057bdf74074e88d6d6b3b8ef
+          test "$(git hash-object examples/treedb_interop/ops/ops.go)" = 98dd3582a3d30abc87cb28a08b8abc08120b833f
+          rustup toolchain install 1.100.1 --profile minimal
+          rustc +1.100.1 --version | tee "$record/rust-version.txt"
+          go version | tee "$record/go-version.txt"
+          "$bench/ffi/build.sh" "$GITHUB_WORKSPACE" "$build/libtreedb_engine_ffi.a"
+          (cd "$bench"
+            if [[ ! -f Cargo.lock ]]; then cargo +1.100.1 generate-lockfile; fi
+            cp Cargo.lock "$record/Cargo.lock"
+            cargo +1.100.1 build --release --locked --no-default-features --features native-peers
+            cp target/release/treedb-rust-engine-bench "$build/native-peers"
+            TREEDB_C_ARCHIVE_DIR="$build" cargo +1.100.1 build --release --locked
+            cp target/release/treedb-rust-engine-bench "$build/treedb-cabi")
+          nm "$build/native-peers" > "$build/peer-nm.txt"
+          if grep -Eq '[[:space:]](tdb_open|_rt0_amd64_lib)$' "$build/peer-nm.txt"; then
+            echo "pure-Rust executable unexpectedly links TreeDB/Go" >&2
+            exit 1
+          fi
+          git rev-parse HEAD HEAD:TreeDB > "$record/source.txt"
+          sha256sum "$build/libtreedb_engine_ffi.a" "$build/treedb-cabi" "$build/native-peers" > "$record/binary-sha.txt"
+
+      - name: Rotate real durable trials and verify recovery
+        run: |
+          set -euo pipefail
+          record="$RUNNER_TEMP/treedb-engine-packet"
+          data=$(mktemp -d "$RUNNER_TEMP/treedb-engine-stores.XXXXXX")
+          findmnt -T "$data" -o SOURCE,FSTYPE,TARGET,OPTIONS | tee "$record/mount.txt"
+          df -hT "$data" | tee "$record/space.txt"
+          trace=()
+          if command -v strace >/dev/null; then trace=(--trace); fi
+          bench="$GITHUB_WORKSPACE/examples/treedb_rust_engines"
+          build=$(cat "$record/build-dir")
+          python3 "$bench/compare.py" "$build/treedb-cabi" "$build/native-peers" \
+            "$data" "$record/receipts" --engine-source-commit "$(git rev-parse HEAD)" \
+            --crash "${trace[@]}" | tee "$record/run-summary.json"
+
+      - name: Export exact binaries for a second-filesystem control
+        run: |
+          set -euo pipefail
+          record="$RUNNER_TEMP/treedb-engine-packet"
+          build=$(cat "$record/build-dir")
+          drop="$RUNNER_TEMP/treedb-engine-binaries"
+          mkdir -p "$drop"
+          cp -p "$build/treedb-cabi" "$build/native-peers" "$drop/"
+          (cd "$drop" && sha256sum treedb-cabi native-peers > SHA256SUMS)
+          cp "$record/source.txt" "$drop/"
+
+      - name: Upload replay binaries
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: rust-engine-binaries-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/treedb-engine-binaries/
+          retention-days: 7
+
+      - name: Upload raw results and lockfile
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: rust-engine-comparison-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/treedb-engine-packet/
+          retention-days: 30
