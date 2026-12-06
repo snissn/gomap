@@ -395,6 +395,9 @@ func (m *CollectionManager) changeStreamEnabled() bool {
 // in-flight pre-activation commits to finish before returning.
 // Active path: upgrades to changeStreamCommitMu.Lock() and re-checks
 // changeStreamActive so commit and event emission are atomic.
+// Callers MUST pair enterChangeStreamCommit with defer exitChangeStreamCommit
+// (inside a scoped closure when in a loop or before post-unlock work) so
+// commitMu is never leaked on panic or runtime.Goexit.
 func (m *CollectionManager) changeStreamCommitLock() *sync.RWMutex {
 	if m == nil {
 		return nil
@@ -2244,6 +2247,7 @@ func (m *CollectionManager) EmitDropDatabaseChangeEvent(dbName string) {
 		prefix += "."
 	}
 	csCaptured, csExclusive := m.enterChangeStreamCommit()
+	defer m.exitChangeStreamCommit(csExclusive)
 	if csCaptured {
 		drafts := []changeEventDraft{
 			{
@@ -2257,5 +2261,4 @@ func (m *CollectionManager) EmitDropDatabaseChangeEvent(dbName string) {
 		}
 		m.emitChangeEvents(drafts)
 	}
-	m.exitChangeStreamCommit(csExclusive)
 }

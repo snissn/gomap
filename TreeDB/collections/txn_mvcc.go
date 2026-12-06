@@ -1308,11 +1308,11 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context) error {
 		tx.beforeNativeCommit()
 	}
 	csCaptured, csExclusive := tx.manager.enterChangeStreamCommit()
+	defer tx.manager.exitChangeStreamCommit(csExclusive)
 	err = ntx.Commit()
 	if (err == nil || backenddb.CommitPublicationAccepted(err) || errors.Is(err, ErrCommitAmbiguous)) && csCaptured {
 		tx.emitChangeStreamEventsLocked()
 	}
-	tx.manager.exitChangeStreamCommit(csExclusive)
 	if err != nil {
 		if errors.Is(err, backenddb.ErrTxnTooOld) || errors.Is(err, backenddb.ErrConcurrentModification) || errors.Is(err, ErrConcurrentMutation) || errors.Is(err, backenddb.ErrRootPublicationBasisMismatch) || errors.Is(err, ErrCollectionNotFound) {
 			return ErrTxnConflict
@@ -1782,38 +1782,39 @@ func (tx *Transaction) commitLegacyLocked(ctx context.Context, replayIntent *bac
 			}
 		}
 	}
-	var csCaptured, csExclusive bool
-	if replayIntent == nil {
-		csCaptured, csExclusive = m.enterChangeStreamCommit()
-	}
-	if intent != nil {
-		publishErr = retryOrderedRootPublishConflict(func() error {
-			return m.withCommandWALPublishCoordinatorForIntent(intent, func() error {
+	func() {
+		var csCaptured bool
+		if replayIntent == nil {
+			var csExclusive bool
+			csCaptured, csExclusive = m.enterChangeStreamCommit()
+			defer m.exitChangeStreamCommit(csExclusive)
+		}
+		if intent != nil {
+			publishErr = retryOrderedRootPublishConflict(func() error {
+				return m.withCommandWALPublishCoordinatorForIntent(intent, func() error {
+					var pubErr error
+					newSystemRoot, newRootIDs, pubErr = m.db.PublishStagedOrderedRootDeltaBatchGroupWithCommandWALAndSystemDeltaBuilder(
+						allOrdered,
+						intent,
+						buildSystemDelta,
+					)
+					return pubErr
+				})
+			})
+		} else {
+			publishErr = retryOrderedRootPublishConflict(func() error {
 				var pubErr error
-				newSystemRoot, newRootIDs, pubErr = m.db.PublishStagedOrderedRootDeltaBatchGroupWithCommandWALAndSystemDeltaBuilder(
+				newSystemRoot, newRootIDs, pubErr = m.db.PublishOrderedRootDeltaBatchGroupWithSystemDeltaBuilder(
 					allOrdered,
-					intent,
 					buildSystemDelta,
 				)
 				return pubErr
 			})
-		})
-	} else {
-		publishErr = retryOrderedRootPublishConflict(func() error {
-			var pubErr error
-			newSystemRoot, newRootIDs, pubErr = m.db.PublishOrderedRootDeltaBatchGroupWithSystemDeltaBuilder(
-				allOrdered,
-				buildSystemDelta,
-			)
-			return pubErr
-		})
-	}
-	if replayIntent == nil {
-		if (publishErr == nil || backenddb.CommitPublicationAccepted(publishErr) || errors.Is(publishErr, ErrCommitAmbiguous)) && csCaptured {
+		}
+		if replayIntent == nil && (publishErr == nil || backenddb.CommitPublicationAccepted(publishErr) || errors.Is(publishErr, ErrCommitAmbiguous)) && csCaptured {
 			tx.emitChangeStreamEventsLocked()
 		}
-		m.exitChangeStreamCommit(csExclusive)
-	}
+	}()
 	if publishErr != nil {
 		return publishErr
 	}

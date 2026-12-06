@@ -340,12 +340,12 @@ func (c *Collection) nativeInsertPreparedOnceWithJournalTrusted(ids, documents [
 			}
 		}
 		csCaptured, csExclusive := c.manager.enterChangeStreamCommit()
+		defer c.manager.exitChangeStreamCommit(csExclusive)
 		recordStats, retry, err := c.nativeJSON.commitBulkInsertAttempt(coord, c.name, ids, documents, pre, preElapsed, stats, ordinaryOnly, projection, projected, journal, trustedBSON, &releasePrepWaiter)
 		installed := err == nil || (journal != nil && journal.completion.Installed()) || backenddb.CommitPublicationAccepted(err) || errors.Is(err, ErrCommitAmbiguous)
 		if installed && csCaptured && len(documents) > 0 {
 			c.emitInsertBatchChangeEvents(nil, ids, documents)
 		}
-		c.manager.exitChangeStreamCommit(csExclusive)
 		capacityRetry := err != nil && !retry && (projected == nil || *projected == nil) && isRetryableBulkCapacityRefusal(err, journal)
 		return recordStats, retry, capacityRetry, err
 	}
@@ -355,12 +355,12 @@ func (c *Collection) nativeInsertPreparedOnceWithJournalTrusted(ids, documents [
 	}
 	defer unlockVector()
 	csCaptured, csExclusive := c.manager.enterChangeStreamCommit()
+	defer c.manager.exitChangeStreamCommit(csExclusive)
 	recordStats, retry, err := c.nativeJSON.insertPreparedTrusted(c.name, ids, documents, stats, ordinaryOnly, projection, projected, journal, trustedBSON)
 	installed := err == nil || (journal != nil && journal.completion.Installed()) || backenddb.CommitPublicationAccepted(err) || errors.Is(err, ErrCommitAmbiguous)
 	if installed && csCaptured && len(documents) > 0 {
 		c.emitInsertBatchChangeEvents(nil, ids, documents)
 	}
-	c.manager.exitChangeStreamCommit(csExclusive)
 	capacityRetry := err != nil && !retry && (projected == nil || *projected == nil) && isRetryableBulkCapacityRefusal(err, journal)
 	return recordStats, retry, capacityRetry, err
 }
@@ -572,13 +572,15 @@ func (c *Collection) nativeInsertTemplateBatch(ids, documents [][]byte, encoder 
 	// Commit detaches and refunds the stage. Keep only caller-owned scalar
 	// hash/ID pairs for teaching the encoder after publication succeeds.
 	learned := append([]templateV1LearnedTemplate(nil), g.templateLearned...)
-	csCaptured, csExclusive := c.manager.enterChangeStreamCommit()
-	err = tx.Commit()
-	accepted := err == nil || backenddb.CommitPublicationAccepted(err) || errors.Is(err, ErrCommitAmbiguous)
-	if accepted && csCaptured && len(documents) > 0 {
-		c.emitInsertBatchChangeEvents(result, ids, documents)
-	}
-	c.manager.exitChangeStreamCommit(csExclusive)
+	func() {
+		csCaptured, csExclusive := c.manager.enterChangeStreamCommit()
+		defer c.manager.exitChangeStreamCommit(csExclusive)
+		err = tx.Commit()
+		accepted := err == nil || backenddb.CommitPublicationAccepted(err) || errors.Is(err, ErrCommitAmbiguous)
+		if accepted && csCaptured && len(documents) > 0 {
+			c.emitInsertBatchChangeEvents(result, ids, documents)
+		}
+	}()
 	if err != nil {
 		return nil, err
 	}

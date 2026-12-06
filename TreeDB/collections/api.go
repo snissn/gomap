@@ -5750,21 +5750,24 @@ func (c *Collection) insertOneNoIndexBuffered(id, document []byte, admission *co
 	if coord != nil {
 		coord.liveDocCount.beginMutation()
 	}
-	csCaptured, csExclusive := c.manager.enterChangeStreamCommit()
-	domain.storagePolicy = plannerOptions.dataStoragePolicy
-	resultID := bytes.Clone(id)
-	domain.table.SetEntry(resultID, document, page.ValuePtr{}, node.FlagInline)
-	domain.hasNoIndexTableWrites.Store(true)
-	domain.setBufferedCountLocked(domain.count + 1)
-	domain.writeGeneration++
-	domain.notePrimaryWriteKeysLocked([][]byte{resultID}, domain.writeGeneration)
-	if coord != nil {
-		coord.liveDocCount.endMutation(1)
-	}
-	if csCaptured {
-		c.manager.emitChangeEvent(ChangeOpInsert, c.name, resultID, document, c.currentDocumentFormat())
-	}
-	c.manager.exitChangeStreamCommit(csExclusive)
+	var resultID []byte
+	func() {
+		csCaptured, csExclusive := c.manager.enterChangeStreamCommit()
+		defer c.manager.exitChangeStreamCommit(csExclusive)
+		domain.storagePolicy = plannerOptions.dataStoragePolicy
+		resultID = bytes.Clone(id)
+		domain.table.SetEntry(resultID, document, page.ValuePtr{}, node.FlagInline)
+		domain.hasNoIndexTableWrites.Store(true)
+		domain.setBufferedCountLocked(domain.count + 1)
+		domain.writeGeneration++
+		domain.notePrimaryWriteKeysLocked([][]byte{resultID}, domain.writeGeneration)
+		if coord != nil {
+			coord.liveDocCount.endMutation(1)
+		}
+		if csCaptured {
+			c.manager.emitChangeEvent(ChangeOpInsert, c.name, resultID, document, c.currentDocumentFormat())
+		}
+	}()
 	domain.mu.Unlock()
 	return resultID, false, nil
 }
@@ -6085,12 +6088,14 @@ func (c *Collection) bufferNoIndexInsertBatch(
 		domain.notePrimaryWriteKeysLocked(resultIDs, domain.writeGeneration)
 	}
 	if !execOpts.skipChangeStreamEmit && len(documents) > 0 {
-		csCaptured, csExclusive := c.manager.enterChangeStreamCommit()
-		if csCaptured {
-			emitDocs := c.reconstructTrustedTypedProjectionDocs(resultIDs, ids, documents, execOpts.trustedFloat32Projection)
-			c.emitInsertBatchChangeEvents(resultIDs, ids, emitDocs)
-		}
-		c.manager.exitChangeStreamCommit(csExclusive)
+		func() {
+			csCaptured, csExclusive := c.manager.enterChangeStreamCommit()
+			defer c.manager.exitChangeStreamCommit(csExclusive)
+			if csCaptured {
+				emitDocs := c.reconstructTrustedTypedProjectionDocs(resultIDs, ids, documents, execOpts.trustedFloat32Projection)
+				c.emitInsertBatchChangeEvents(resultIDs, ids, emitDocs)
+			}
+		}()
 	}
 	execOpts.templateEncoder.learnTemplateV1Templates(c, learnedTemplates)
 	c.recordInsertBatchStats(CollectionInsertStats{
@@ -6931,11 +6936,11 @@ func (c *Collection) bufferIndexedInsertPlanWithTemplateGenLocked(snap *backendd
 		elapsed, err = c.bufferDirectIndexedInsertPlanLocked(domain, catalog, plan, columnDocuments, fullDocumentOverlay, preparedTextInserts, columnCommandBytes, rawDocumentBytes, publicationBytes, commandWALLSN, releaseCommandWALRawStage)
 		if (err == nil || backenddb.CommitPublicationAccepted(err) || errors.Is(err, ErrCommitAmbiguous)) && !plan.skipChangeStreamEmit && len(plan.changeStreamDocs) > 0 {
 			csCaptured, csExclusive := c.manager.enterChangeStreamCommit()
+			defer c.manager.exitChangeStreamCommit(csExclusive)
 			if csCaptured {
 				emitDocs := c.reconstructTrustedTypedProjectionDocs(plan.resultIDs, plan.changeStreamIDs, plan.changeStreamDocs, plan.changeStreamProjection)
 				c.emitInsertBatchChangeEvents(plan.resultIDs, plan.changeStreamIDs, emitDocs)
 			}
-			c.manager.exitChangeStreamCommit(csExclusive)
 		}
 		return elapsed, err
 	}
@@ -7081,12 +7086,14 @@ func (c *Collection) bufferIndexedInsertPlanWithTemplateGenLocked(snap *backendd
 		}
 	}
 	if !plan.skipChangeStreamEmit && len(plan.changeStreamDocs) > 0 {
-		csCaptured, csExclusive := c.manager.enterChangeStreamCommit()
-		if csCaptured {
-			emitDocs := c.reconstructTrustedTypedProjectionDocs(plan.resultIDs, plan.changeStreamIDs, plan.changeStreamDocs, plan.changeStreamProjection)
-			c.emitInsertBatchChangeEvents(plan.resultIDs, plan.changeStreamIDs, emitDocs)
-		}
-		c.manager.exitChangeStreamCommit(csExclusive)
+		func() {
+			csCaptured, csExclusive := c.manager.enterChangeStreamCommit()
+			defer c.manager.exitChangeStreamCommit(csExclusive)
+			if csCaptured {
+				emitDocs := c.reconstructTrustedTypedProjectionDocs(plan.resultIDs, plan.changeStreamIDs, plan.changeStreamDocs, plan.changeStreamProjection)
+				c.emitInsertBatchChangeEvents(plan.resultIDs, plan.changeStreamIDs, emitDocs)
+			}
+		}()
 	}
 	resetCollectionTables(compactedObsolete)
 	return flushElapsed, nil
@@ -13004,18 +13011,22 @@ func (c *Collection) insertOneNoIndex(id, document []byte, csCaptured bool) ([]b
 	if coord != nil {
 		coord.liveDocCount.beginMutation()
 	}
-	csCaptured, csExclusive := c.manager.enterChangeStreamCommit()
-	newSystemRoot, rootIDs, err := c.db.PublishOrderedRootDeltaGroupWithSystemDeltaBuilder([]backenddb.OrderedRootDeltaPublishInput{{
-		BaseRoot:      baseRoot,
-		Iter:          iter,
-		StoragePolicy: plannerOptions.dataStoragePolicy,
-	}}, func(rootIDs []uint64) (iterator.UnsafeIterator, error) {
-		return c.buildRootDescriptorSystemDeltaIterator(baseCommitSeq, baseSystemRoot, []string{rootName}, map[string]uint64{rootName: baseRoot}, rootIDs)
-	})
-	if (err == nil || backenddb.CommitPublicationAccepted(err) || errors.Is(err, ErrCommitAmbiguous)) && csCaptured {
-		c.manager.emitChangeEvent(ChangeOpInsert, c.name, resultID, document, c.currentDocumentFormat())
-	}
-	c.manager.exitChangeStreamCommit(csExclusive)
+	var newSystemRoot uint64
+	var rootIDs []uint64
+	func() {
+		csCaptured, csExclusive := c.manager.enterChangeStreamCommit()
+		defer c.manager.exitChangeStreamCommit(csExclusive)
+		newSystemRoot, rootIDs, err = c.db.PublishOrderedRootDeltaGroupWithSystemDeltaBuilder([]backenddb.OrderedRootDeltaPublishInput{{
+			BaseRoot:      baseRoot,
+			Iter:          iter,
+			StoragePolicy: plannerOptions.dataStoragePolicy,
+		}}, func(rootIDs []uint64) (iterator.UnsafeIterator, error) {
+			return c.buildRootDescriptorSystemDeltaIterator(baseCommitSeq, baseSystemRoot, []string{rootName}, map[string]uint64{rootName: baseRoot}, rootIDs)
+		})
+		if (err == nil || backenddb.CommitPublicationAccepted(err) || errors.Is(err, ErrCommitAmbiguous)) && csCaptured {
+			c.manager.emitChangeEvent(ChangeOpInsert, c.name, resultID, document, c.currentDocumentFormat())
+		}
+	}()
 	if err != nil {
 		if coord != nil {
 			if backenddb.CommitPublicationAccepted(err) || errors.Is(err, ErrCommitAmbiguous) {
@@ -14833,27 +14844,50 @@ func (c *Collection) insertBatchOnceWithLockState(
 	var rootIDs []uint64
 	var publishMeta CollectionMeta
 	var publishRootNames []string
-	var csCaptured, csExclusive bool
-	if !execOpts.skipChangeStreamEmit && len(documents) > 0 {
-		csCaptured, csExclusive = c.manager.enterChangeStreamCommit()
-	}
-	if columnStoreWriteEnabled(meta) {
-		err = c.withCommandWALPublishCoordinatorAdmission(commandWALIntent, execOpts.admission, func() error {
-			return c.validateMutationRootDescriptors(pin.Pager(), snapshotUserRoot(pin), baseSystemRoot, baseCommitSeq)
-		}, func() error {
-			newSystemRoot, rootIDs, publishMeta, publishRootNames, err = c.publishRootDeltaGroupMaybeColumn(ordered, immediateColumnInput)
-			return err
-		})
-	} else if commandWALIntent != nil {
-		publishMeta = meta
-		publishRootNames = rootNames
-		preflight := func() error {
-			return c.validateMutationRootDescriptors(pin.Pager(), snapshotUserRoot(pin), baseSystemRoot, baseCommitSeq)
+	func() {
+		var csCaptured bool
+		if !execOpts.skipChangeStreamEmit && len(documents) > 0 {
+			var csExclusive bool
+			csCaptured, csExclusive = c.manager.enterChangeStreamCommit()
+			defer c.manager.exitChangeStreamCommit(csExclusive)
 		}
-		err = c.withCommandWALPublishCoordinatorAdmission(commandWALIntent, execOpts.admission, func() error {
-			return c.validateMutationRootDescriptors(pin.Pager(), snapshotUserRoot(pin), baseSystemRoot, baseCommitSeq)
-		}, func() error {
-			systemBuilder := func(_ backenddb.CommandWALPublishContext, rootIDs []uint64) (iterator.UnsafeIterator, error) {
+		if columnStoreWriteEnabled(meta) {
+			err = c.withCommandWALPublishCoordinatorAdmission(commandWALIntent, execOpts.admission, func() error {
+				return c.validateMutationRootDescriptors(pin.Pager(), snapshotUserRoot(pin), baseSystemRoot, baseCommitSeq)
+			}, func() error {
+				newSystemRoot, rootIDs, publishMeta, publishRootNames, err = c.publishRootDeltaGroupMaybeColumn(ordered, immediateColumnInput)
+				return err
+			})
+		} else if commandWALIntent != nil {
+			publishMeta = meta
+			publishRootNames = rootNames
+			preflight := func() error {
+				return c.validateMutationRootDescriptors(pin.Pager(), snapshotUserRoot(pin), baseSystemRoot, baseCommitSeq)
+			}
+			err = c.withCommandWALPublishCoordinatorAdmission(commandWALIntent, execOpts.admission, func() error {
+				return c.validateMutationRootDescriptors(pin.Pager(), snapshotUserRoot(pin), baseSystemRoot, baseCommitSeq)
+			}, func() error {
+				systemBuilder := func(_ backenddb.CommandWALPublishContext, rootIDs []uint64) (iterator.UnsafeIterator, error) {
+					it, err := c.buildRootDescriptorSystemDeltaIterator(baseCommitSeq, baseSystemRoot, rootNames, baseRootIDMap, rootIDs)
+					if err != nil {
+						return nil, err
+					}
+					return c.appendSplitInsertSystemDeltaV1(it, execOpts.splitInsert)
+				}
+				if useParallelBatchGroup {
+					newSystemRoot, rootIDs, err = c.db.PublishStagedOrderedRootDeltaBatchGroupWithPreflightCommandWALContextRootBuilderAndSystemDeltaBuilder(orderedBatches, preflight, commandWALIntent, nil, systemBuilder)
+					return err
+				}
+				newSystemRoot, rootIDs, err = c.db.PublishStagedOrderedRootDeltaGroupWithPreflightCommandWALContextAndSystemDeltaBuilder(ordered, preflight, commandWALIntent, systemBuilder)
+				return err
+			})
+		} else {
+			publishMeta = meta
+			publishRootNames = rootNames
+			preflight := func() error {
+				return c.validateMutationRootDescriptors(pin.Pager(), snapshotUserRoot(pin), baseSystemRoot, baseCommitSeq)
+			}
+			systemBuilder := func(rootIDs []uint64) (iterator.UnsafeIterator, error) {
 				it, err := c.buildRootDescriptorSystemDeltaIterator(baseCommitSeq, baseSystemRoot, rootNames, baseRootIDMap, rootIDs)
 				if err != nil {
 					return nil, err
@@ -14861,39 +14895,17 @@ func (c *Collection) insertBatchOnceWithLockState(
 				return c.appendSplitInsertSystemDeltaV1(it, execOpts.splitInsert)
 			}
 			if useParallelBatchGroup {
-				newSystemRoot, rootIDs, err = c.db.PublishStagedOrderedRootDeltaBatchGroupWithPreflightCommandWALContextRootBuilderAndSystemDeltaBuilder(orderedBatches, preflight, commandWALIntent, nil, systemBuilder)
-				return err
+				newSystemRoot, rootIDs, err = c.db.PublishOrderedRootDeltaBatchGroupWithPreflightAndSystemDeltaBuilder(orderedBatches, preflight, systemBuilder)
+			} else {
+				newSystemRoot, rootIDs, err = c.db.PublishOrderedRootDeltaGroupWithPreflightAndSystemDeltaBuilder(ordered, preflight, systemBuilder)
 			}
-			newSystemRoot, rootIDs, err = c.db.PublishStagedOrderedRootDeltaGroupWithPreflightCommandWALContextAndSystemDeltaBuilder(ordered, preflight, commandWALIntent, systemBuilder)
-			return err
-		})
-	} else {
-		publishMeta = meta
-		publishRootNames = rootNames
-		preflight := func() error {
-			return c.validateMutationRootDescriptors(pin.Pager(), snapshotUserRoot(pin), baseSystemRoot, baseCommitSeq)
 		}
-		systemBuilder := func(rootIDs []uint64) (iterator.UnsafeIterator, error) {
-			it, err := c.buildRootDescriptorSystemDeltaIterator(baseCommitSeq, baseSystemRoot, rootNames, baseRootIDMap, rootIDs)
-			if err != nil {
-				return nil, err
-			}
-			return c.appendSplitInsertSystemDeltaV1(it, execOpts.splitInsert)
-		}
-		if useParallelBatchGroup {
-			newSystemRoot, rootIDs, err = c.db.PublishOrderedRootDeltaBatchGroupWithPreflightAndSystemDeltaBuilder(orderedBatches, preflight, systemBuilder)
-		} else {
-			newSystemRoot, rootIDs, err = c.db.PublishOrderedRootDeltaGroupWithPreflightAndSystemDeltaBuilder(ordered, preflight, systemBuilder)
-		}
-	}
-	plan.stats.Publish = time.Since(publishStart)
-	if !execOpts.skipChangeStreamEmit && len(documents) > 0 {
-		if (err == nil || backenddb.CommitPublicationAccepted(err) || errors.Is(err, ErrCommitAmbiguous)) && csCaptured {
+		plan.stats.Publish = time.Since(publishStart)
+		if !execOpts.skipChangeStreamEmit && len(documents) > 0 && (err == nil || backenddb.CommitPublicationAccepted(err) || errors.Is(err, ErrCommitAmbiguous)) && csCaptured {
 			emitDocs := c.reconstructTrustedTypedProjectionDocs(plan.resultIDs, ids, documents, execOpts.trustedFloat32Projection)
 			c.emitInsertBatchChangeEvents(plan.resultIDs, ids, emitDocs)
 		}
-		c.manager.exitChangeStreamCommit(csExclusive)
-	}
+	}()
 	if err != nil {
 		return nil, err
 	}
@@ -15918,58 +15930,60 @@ func (c *Collection) insertBatchNoIndex(
 		}
 		var publishMeta CollectionMeta
 		var publishRootNames []string
-		var csCaptured, csExclusive bool
-		if !execOpts.skipChangeStreamEmit && len(documents) > 0 {
-			csCaptured, csExclusive = c.manager.enterChangeStreamCommit()
-		}
-		err = c.withCommandWALPublishCoordinatorAdmission(commandWALIntent, execOpts.admission, func() error {
-			return c.validateMutationRootDescriptors(snap.Pager(), snapshotUserRoot(snap), baseSystemRoot, baseCommitSeq)
-		}, func() error {
-			var current *backenddb.Snapshot
-			if commandWALIntent != nil {
-				var refreshErr error
-				current, refreshErr = refreshCommandWALSnapshot()
-				if refreshErr != nil {
-					return refreshErr
-				}
-				defer func() { _ = current.Close() }()
+		func() {
+			var csCaptured bool
+			if !execOpts.skipChangeStreamEmit && len(documents) > 0 {
+				var csExclusive bool
+				csCaptured, csExclusive = c.manager.enterChangeStreamCommit()
+				defer c.manager.exitChangeStreamCommit(csExclusive)
 			}
-			newSystemRoot, rootIDs, publishMeta, publishRootNames, err = c.publishRootDeltaGroupMaybeColumn(ordered, columnWritePublishInput{
-				preparedInsert: execOpts.prepared != nil,
-				preparedTypedBatch: func() *typedColumnAdapterPreparedBatch {
-					if execOpts.prepared != nil {
-						return execOpts.prepared.typedBatch
+			err = c.withCommandWALPublishCoordinatorAdmission(commandWALIntent, execOpts.admission, func() error {
+				return c.validateMutationRootDescriptors(snap.Pager(), snapshotUserRoot(snap), baseSystemRoot, baseCommitSeq)
+			}, func() error {
+				var current *backenddb.Snapshot
+				if commandWALIntent != nil {
+					var refreshErr error
+					current, refreshErr = refreshCommandWALSnapshot()
+					if refreshErr != nil {
+						return refreshErr
 					}
-					return overlappedTypedBatch
-				}(),
-				preparedTypedImage: func() *preparedTypedColumnPartImage {
-					if execOpts.prepared != nil {
-						return execOpts.prepared.preparedTypedImage
-					}
-					return overlappedTypedImage
-				}(),
-				meta:              c.currentMeta(),
-				catalog:           catalog,
-				baseCommitSeq:     baseCommitSeq,
-				baseSystemRoot:    baseSystemRoot,
-				rootNames:         cloneColumnPublishRootNames(rootNames),
-				baseRootIDs:       cloneColumnPublishBaseRootIDs(baseRootIDs),
-				commandWALIntent:  commandWALIntent,
-				rawPublishLocked:  true,
-				operation:         ColumnPublishOperationInsert,
-				documents:         columnDocuments,
-				rows:              len(entries),
-				declaredRows:      retainedDeclaredRows,
-				declaredRowsReady: retainedDeclaredRowsReady,
-				templateResolver:  plannerOptions.templateResolver,
-				rowRemainderBytes: rowRemainderBytes,
-				insertStats:       &stats,
+					defer func() { _ = current.Close() }()
+				}
+				newSystemRoot, rootIDs, publishMeta, publishRootNames, err = c.publishRootDeltaGroupMaybeColumn(ordered, columnWritePublishInput{
+					preparedInsert: execOpts.prepared != nil,
+					preparedTypedBatch: func() *typedColumnAdapterPreparedBatch {
+						if execOpts.prepared != nil {
+							return execOpts.prepared.typedBatch
+						}
+						return overlappedTypedBatch
+					}(),
+					preparedTypedImage: func() *preparedTypedColumnPartImage {
+						if execOpts.prepared != nil {
+							return execOpts.prepared.preparedTypedImage
+						}
+						return overlappedTypedImage
+					}(),
+					meta:              c.currentMeta(),
+					catalog:           catalog,
+					baseCommitSeq:     baseCommitSeq,
+					baseSystemRoot:    baseSystemRoot,
+					rootNames:         cloneColumnPublishRootNames(rootNames),
+					baseRootIDs:       cloneColumnPublishBaseRootIDs(baseRootIDs),
+					commandWALIntent:  commandWALIntent,
+					rawPublishLocked:  true,
+					operation:         ColumnPublishOperationInsert,
+					documents:         columnDocuments,
+					rows:              len(entries),
+					declaredRows:      retainedDeclaredRows,
+					declaredRowsReady: retainedDeclaredRowsReady,
+					templateResolver:  plannerOptions.templateResolver,
+					rowRemainderBytes: rowRemainderBytes,
+					insertStats:       &stats,
+				})
+				return err
 			})
-			return err
-		})
-		stats.Publish = time.Since(publishStart)
-		if !execOpts.skipChangeStreamEmit && len(documents) > 0 {
-			if (err == nil || backenddb.CommitPublicationAccepted(err) || errors.Is(err, ErrCommitAmbiguous)) && csCaptured {
+			stats.Publish = time.Since(publishStart)
+			if !execOpts.skipChangeStreamEmit && len(documents) > 0 && (err == nil || backenddb.CommitPublicationAccepted(err) || errors.Is(err, ErrCommitAmbiguous)) && csCaptured {
 				emitDocs := documents
 				if len(execOpts.rawCommandDocuments) == len(documents) {
 					emitDocs = execOpts.rawCommandDocuments
@@ -15977,8 +15991,7 @@ func (c *Collection) insertBatchNoIndex(
 				emitDocs = c.reconstructTrustedTypedProjectionDocs(resultIDs, ids, emitDocs, execOpts.trustedFloat32Projection)
 				c.emitInsertBatchChangeEvents(resultIDs, ids, emitDocs)
 			}
-			c.manager.exitChangeStreamCommit(csExclusive)
-		}
+		}()
 		if err != nil {
 			if execOpts.prepared != nil && errors.Is(err, backenddb.ErrOrderedRootDeltaMaterializationLimit) {
 				return nil, fmt.Errorf("%w: ordered root delta: %v", ErrPreparedInsertResourceLimit, err)
@@ -15998,38 +16011,40 @@ func (c *Collection) insertBatchNoIndex(
 		return maybeInsertBatchResultIDs(resultIDs, execOpts), nil
 	}
 
-	var csCaptured, csExclusive bool
-	if !execOpts.skipChangeStreamEmit && len(documents) > 0 {
-		csCaptured, csExclusive = c.manager.enterChangeStreamCommit()
-	}
-	if commandWALIntent != nil {
-		err = c.withCommandWALPublishCoordinatorAdmission(commandWALIntent, execOpts.admission, func() error {
-			return c.validateMutationRootDescriptors(snap.Pager(), snapshotUserRoot(snap), baseSystemRoot, baseCommitSeq)
-		}, func() error {
-			current, refreshErr := refreshCommandWALSnapshot()
-			if refreshErr != nil {
-				return refreshErr
-			}
-			defer func() { _ = current.Close() }()
+	func() {
+		var csCaptured bool
+		if !execOpts.skipChangeStreamEmit && len(documents) > 0 {
+			var csExclusive bool
+			csCaptured, csExclusive = c.manager.enterChangeStreamCommit()
+			defer c.manager.exitChangeStreamCommit(csExclusive)
+		}
+		if commandWALIntent != nil {
+			err = c.withCommandWALPublishCoordinatorAdmission(commandWALIntent, execOpts.admission, func() error {
+				return c.validateMutationRootDescriptors(snap.Pager(), snapshotUserRoot(snap), baseSystemRoot, baseCommitSeq)
+			}, func() error {
+				current, refreshErr := refreshCommandWALSnapshot()
+				if refreshErr != nil {
+					return refreshErr
+				}
+				defer func() { _ = current.Close() }()
+				preflight := func() error {
+					return c.validateMutationRootDescriptors(current.Pager(), snapshotUserRoot(current), baseSystemRoot, baseCommitSeq)
+				}
+				newSystemRoot, rootIDs, err = c.db.PublishStagedOrderedRootDeltaGroupWithPreflightCommandWALContextAndSystemDeltaBuilder(ordered, preflight, commandWALIntent, func(_ backenddb.CommandWALPublishContext, rootIDs []uint64) (iterator.UnsafeIterator, error) {
+					return c.buildRootDescriptorSystemDeltaIterator(baseCommitSeq, baseSystemRoot, rootNames, baseRootIDs, rootIDs)
+				})
+				return err
+			})
+		} else {
 			preflight := func() error {
-				return c.validateMutationRootDescriptors(current.Pager(), snapshotUserRoot(current), baseSystemRoot, baseCommitSeq)
+				return c.validateMutationRootDescriptors(snap.Pager(), snapshotUserRoot(snap), baseSystemRoot, baseCommitSeq)
 			}
-			newSystemRoot, rootIDs, err = c.db.PublishStagedOrderedRootDeltaGroupWithPreflightCommandWALContextAndSystemDeltaBuilder(ordered, preflight, commandWALIntent, func(_ backenddb.CommandWALPublishContext, rootIDs []uint64) (iterator.UnsafeIterator, error) {
+			newSystemRoot, rootIDs, err = c.db.PublishOrderedRootDeltaGroupWithPreflightAndSystemDeltaBuilder(ordered, preflight, func(rootIDs []uint64) (iterator.UnsafeIterator, error) {
 				return c.buildRootDescriptorSystemDeltaIterator(baseCommitSeq, baseSystemRoot, rootNames, baseRootIDs, rootIDs)
 			})
-			return err
-		})
-	} else {
-		preflight := func() error {
-			return c.validateMutationRootDescriptors(snap.Pager(), snapshotUserRoot(snap), baseSystemRoot, baseCommitSeq)
 		}
-		newSystemRoot, rootIDs, err = c.db.PublishOrderedRootDeltaGroupWithPreflightAndSystemDeltaBuilder(ordered, preflight, func(rootIDs []uint64) (iterator.UnsafeIterator, error) {
-			return c.buildRootDescriptorSystemDeltaIterator(baseCommitSeq, baseSystemRoot, rootNames, baseRootIDs, rootIDs)
-		})
-	}
-	stats.Publish = time.Since(publishStart)
-	if !execOpts.skipChangeStreamEmit && len(documents) > 0 {
-		if (err == nil || backenddb.CommitPublicationAccepted(err) || errors.Is(err, ErrCommitAmbiguous)) && csCaptured {
+		stats.Publish = time.Since(publishStart)
+		if !execOpts.skipChangeStreamEmit && len(documents) > 0 && (err == nil || backenddb.CommitPublicationAccepted(err) || errors.Is(err, ErrCommitAmbiguous)) && csCaptured {
 			emitDocs := documents
 			if len(execOpts.rawCommandDocuments) == len(documents) {
 				emitDocs = execOpts.rawCommandDocuments
@@ -16037,8 +16052,7 @@ func (c *Collection) insertBatchNoIndex(
 			emitDocs = c.reconstructTrustedTypedProjectionDocs(resultIDs, ids, emitDocs, execOpts.trustedFloat32Projection)
 			c.emitInsertBatchChangeEvents(resultIDs, ids, emitDocs)
 		}
-		c.manager.exitChangeStreamCommit(csExclusive)
-	}
+	}()
 	if err != nil {
 		return nil, err
 	}
@@ -16751,25 +16765,26 @@ func (c *Collection) deleteBatchOnceWithPredicate(documentIDs [][]byte, commandW
 	}
 	var newSystemRoot uint64
 	var rootIDs []uint64
-	var csCaptured, csExclusive bool
-	if !isReplay {
-		csCaptured, csExclusive = c.manager.enterChangeStreamCommit()
-	}
 	if columnStoreWriteEnabled(c.currentMeta()) {
 		var publishMeta CollectionMeta
 		var publishRootNames []string
-		err = c.withCommandWALPublishCoordinatorAdmission(commandWALIntent, admission, func() error {
-			return c.validateRootDescriptorSystemDeltaForMeta(c.currentMeta(), baseCommitSeq, baseSystemRoot, rootNames, baseRootIDs)
-		}, func() error {
-			newSystemRoot, rootIDs, publishMeta, publishRootNames, err = c.publishRootDeltaBatchGroupMaybeColumn(ordered, nil, immediateColumnInput)
-			return err
-		})
-		if !isReplay {
-			if (err == nil || backenddb.CommitPublicationAccepted(err) || errors.Is(err, ErrCommitAmbiguous)) && csCaptured {
+		func() {
+			var csCaptured bool
+			if !isReplay {
+				var csExclusive bool
+				csCaptured, csExclusive = c.manager.enterChangeStreamCommit()
+				defer c.manager.exitChangeStreamCommit(csExclusive)
+			}
+			err = c.withCommandWALPublishCoordinatorAdmission(commandWALIntent, admission, func() error {
+				return c.validateRootDescriptorSystemDeltaForMeta(c.currentMeta(), baseCommitSeq, baseSystemRoot, rootNames, baseRootIDs)
+			}, func() error {
+				newSystemRoot, rootIDs, publishMeta, publishRootNames, err = c.publishRootDeltaBatchGroupMaybeColumn(ordered, nil, immediateColumnInput)
+				return err
+			})
+			if !isReplay && (err == nil || backenddb.CommitPublicationAccepted(err) || errors.Is(err, ErrCommitAmbiguous)) && csCaptured {
 				c.emitDeleteBatchChangeEventsWithPriors(deleteIDs, deletePriors)
 			}
-			c.manager.exitChangeStreamCommit(csExclusive)
-		}
+		}()
 		cleanupDeltas()
 		if err != nil {
 			return 0, err
@@ -16787,27 +16802,33 @@ func (c *Collection) deleteBatchOnceWithPredicate(documentIDs [][]byte, commandW
 		}
 		populateDeletedIDs()
 		return len(existing), nil
-	} else if commandWALIntent != nil {
-		preflight := func() error {
-			return c.validateRootDescriptorSystemDeltaForMeta(c.currentMeta(), baseCommitSeq, baseSystemRoot, rootNames, baseRootIDs)
+	}
+	func() {
+		var csCaptured bool
+		if !isReplay {
+			var csExclusive bool
+			csCaptured, csExclusive = c.manager.enterChangeStreamCommit()
+			defer c.manager.exitChangeStreamCommit(csExclusive)
 		}
-		err = c.withCommandWALPublishCoordinatorAdmission(commandWALIntent, admission, preflight, func() error {
-			newSystemRoot, rootIDs, err = c.db.PublishStagedOrderedRootDeltaBatchGroupWithPreflightCommandWALAndSystemDeltaBuilder(ordered, preflight, commandWALIntent, func(rootIDs []uint64) (iterator.UnsafeIterator, error) {
+		if commandWALIntent != nil {
+			preflight := func() error {
+				return c.validateRootDescriptorSystemDeltaForMeta(c.currentMeta(), baseCommitSeq, baseSystemRoot, rootNames, baseRootIDs)
+			}
+			err = c.withCommandWALPublishCoordinatorAdmission(commandWALIntent, admission, preflight, func() error {
+				newSystemRoot, rootIDs, err = c.db.PublishStagedOrderedRootDeltaBatchGroupWithPreflightCommandWALAndSystemDeltaBuilder(ordered, preflight, commandWALIntent, func(rootIDs []uint64) (iterator.UnsafeIterator, error) {
+					return c.buildRootDescriptorSystemDeltaIterator(baseCommitSeq, baseSystemRoot, rootNames, baseRootIDs, rootIDs)
+				})
+				return err
+			})
+		} else {
+			newSystemRoot, rootIDs, err = c.db.PublishOrderedRootDeltaBatchGroupWithSystemDeltaBuilder(ordered, func(rootIDs []uint64) (iterator.UnsafeIterator, error) {
 				return c.buildRootDescriptorSystemDeltaIterator(baseCommitSeq, baseSystemRoot, rootNames, baseRootIDs, rootIDs)
 			})
-			return err
-		})
-	} else {
-		newSystemRoot, rootIDs, err = c.db.PublishOrderedRootDeltaBatchGroupWithSystemDeltaBuilder(ordered, func(rootIDs []uint64) (iterator.UnsafeIterator, error) {
-			return c.buildRootDescriptorSystemDeltaIterator(baseCommitSeq, baseSystemRoot, rootNames, baseRootIDs, rootIDs)
-		})
-	}
-	if !isReplay {
-		if (err == nil || backenddb.CommitPublicationAccepted(err) || errors.Is(err, ErrCommitAmbiguous)) && csCaptured {
+		}
+		if !isReplay && (err == nil || backenddb.CommitPublicationAccepted(err) || errors.Is(err, ErrCommitAmbiguous)) && csCaptured {
 			c.emitDeleteBatchChangeEventsWithPriors(deleteIDs, deletePriors)
 		}
-		c.manager.exitChangeStreamCommit(csExclusive)
-	}
+	}()
 	cleanupDeltas()
 	if err != nil {
 		return 0, err
@@ -17137,42 +17158,43 @@ func (c *Collection) deleteDocumentOnce(documentID []byte, predicate func(curren
 	var rootIDs []uint64
 	var publishMeta CollectionMeta
 	var publishRootNames []string
-	var csCaptured, csExclusive bool
-	if !isReplay {
-		csCaptured, csExclusive = c.manager.enterChangeStreamCommit()
-	}
-	if columnStoreWriteEnabled(c.currentMeta()) {
-		err = c.withCommandWALPublishCoordinatorAdmission(commandWALIntent, admission, func() error {
-			return c.validateRootDescriptorSystemDeltaForMeta(c.currentMeta(), baseCommitSeq, baseSystemRoot, rootNames, baseRootIDs)
-		}, func() error {
-			newSystemRoot, rootIDs, publishMeta, publishRootNames, err = c.publishRootDeltaBatchGroupMaybeColumn(ordered, nil, immediateColumnInput)
-			return err
-		})
-	} else if commandWALIntent != nil {
-		publishMeta = c.currentMeta()
-		publishRootNames = rootNames
-		preflight := func() error {
-			return c.validateRootDescriptorSystemDeltaForMeta(c.currentMeta(), baseCommitSeq, baseSystemRoot, rootNames, baseRootIDs)
+	func() {
+		var csCaptured bool
+		if !isReplay {
+			var csExclusive bool
+			csCaptured, csExclusive = c.manager.enterChangeStreamCommit()
+			defer c.manager.exitChangeStreamCommit(csExclusive)
 		}
-		err = c.withCommandWALPublishCoordinatorAdmission(commandWALIntent, admission, preflight, func() error {
-			newSystemRoot, rootIDs, err = c.db.PublishStagedOrderedRootDeltaBatchGroupWithPreflightCommandWALAndSystemDeltaBuilder(ordered, preflight, commandWALIntent, func(rootIDs []uint64) (iterator.UnsafeIterator, error) {
+		if columnStoreWriteEnabled(c.currentMeta()) {
+			err = c.withCommandWALPublishCoordinatorAdmission(commandWALIntent, admission, func() error {
+				return c.validateRootDescriptorSystemDeltaForMeta(c.currentMeta(), baseCommitSeq, baseSystemRoot, rootNames, baseRootIDs)
+			}, func() error {
+				newSystemRoot, rootIDs, publishMeta, publishRootNames, err = c.publishRootDeltaBatchGroupMaybeColumn(ordered, nil, immediateColumnInput)
+				return err
+			})
+		} else if commandWALIntent != nil {
+			publishMeta = c.currentMeta()
+			publishRootNames = rootNames
+			preflight := func() error {
+				return c.validateRootDescriptorSystemDeltaForMeta(c.currentMeta(), baseCommitSeq, baseSystemRoot, rootNames, baseRootIDs)
+			}
+			err = c.withCommandWALPublishCoordinatorAdmission(commandWALIntent, admission, preflight, func() error {
+				newSystemRoot, rootIDs, err = c.db.PublishStagedOrderedRootDeltaBatchGroupWithPreflightCommandWALAndSystemDeltaBuilder(ordered, preflight, commandWALIntent, func(rootIDs []uint64) (iterator.UnsafeIterator, error) {
+					return c.buildRootDescriptorSystemDeltaIterator(baseCommitSeq, baseSystemRoot, rootNames, baseRootIDs, rootIDs)
+				})
+				return err
+			})
+		} else {
+			publishMeta = c.currentMeta()
+			publishRootNames = rootNames
+			newSystemRoot, rootIDs, err = c.db.PublishOrderedRootDeltaBatchGroupWithSystemDeltaBuilder(ordered, func(rootIDs []uint64) (iterator.UnsafeIterator, error) {
 				return c.buildRootDescriptorSystemDeltaIterator(baseCommitSeq, baseSystemRoot, rootNames, baseRootIDs, rootIDs)
 			})
-			return err
-		})
-	} else {
-		publishMeta = c.currentMeta()
-		publishRootNames = rootNames
-		newSystemRoot, rootIDs, err = c.db.PublishOrderedRootDeltaBatchGroupWithSystemDeltaBuilder(ordered, func(rootIDs []uint64) (iterator.UnsafeIterator, error) {
-			return c.buildRootDescriptorSystemDeltaIterator(baseCommitSeq, baseSystemRoot, rootNames, baseRootIDs, rootIDs)
-		})
-	}
-	if !isReplay {
-		if (err == nil || backenddb.CommitPublicationAccepted(err) || errors.Is(err, ErrCommitAmbiguous)) && csCaptured {
+		}
+		if !isReplay && (err == nil || backenddb.CommitPublicationAccepted(err) || errors.Is(err, ErrCommitAmbiguous)) && csCaptured {
 			c.manager.emitChangeEventWithPrior(ChangeOpDelete, c.name, documentID, rlsPriorDoc, nil, c.currentDocumentFormat())
 		}
-		c.manager.exitChangeStreamCommit(csExclusive)
-	}
+	}()
 	cleanupDeltas()
 	if err != nil {
 		return false, err
@@ -20483,35 +20505,37 @@ func (c *Collection) updateDocumentOnceApplyChangeOp(documentID []byte, update f
 	var rootIDs []uint64
 	var publishMeta CollectionMeta
 	var publishRootNames []string
-	csCaptured, csExclusive := c.manager.enterChangeStreamCommit()
-	if columnStoreWriteEnabled(c.currentMeta()) {
-		err = c.withCommandWALPublishCoordinatorAdmission(commandWALIntent, admission, preflight, func() error {
-			newSystemRoot, rootIDs, publishMeta, publishRootNames, err = c.publishRootDeltaBatchGroupMaybeColumn(ordered, preflight, immediateColumnInput)
-			return err
-		})
-	} else {
-		publishMeta = c.currentMeta()
-		publishRootNames = coalescedRootNames
-		newSystemRoot, rootIDs, err = c.db.PublishOrderedRootDeltaBatchGroupWithPreflightAndSystemDeltaBuilder(ordered, preflight, func(rootIDs []uint64) (iterator.UnsafeIterator, error) {
-			return c.buildRootDescriptorSystemDeltaIterator(baseCommitSeq, baseSystemRoot, coalescedRootNames, baseRootIDs, rootIDs)
-		})
-	}
-	if (err == nil || backenddb.CommitPublicationAccepted(err) || errors.Is(err, ErrCommitAmbiguous)) && csCaptured {
-		op := changeOp
-		if op == "" {
-			op = ChangeOpUpdate
+	func() {
+		csCaptured, csExclusive := c.manager.enterChangeStreamCommit()
+		defer c.manager.exitChangeStreamCommit(csExclusive)
+		if columnStoreWriteEnabled(c.currentMeta()) {
+			err = c.withCommandWALPublishCoordinatorAdmission(commandWALIntent, admission, preflight, func() error {
+				newSystemRoot, rootIDs, publishMeta, publishRootNames, err = c.publishRootDeltaBatchGroupMaybeColumn(ordered, preflight, immediateColumnInput)
+				return err
+			})
+		} else {
+			publishMeta = c.currentMeta()
+			publishRootNames = coalescedRootNames
+			newSystemRoot, rootIDs, err = c.db.PublishOrderedRootDeltaBatchGroupWithPreflightAndSystemDeltaBuilder(ordered, preflight, func(rootIDs []uint64) (iterator.UnsafeIterator, error) {
+				return c.buildRootDescriptorSystemDeltaIterator(baseCommitSeq, baseSystemRoot, coalescedRootNames, baseRootIDs, rootIDs)
+			})
 		}
-		fullDoc := replaceDoc
-		if len(fullDoc) == 0 {
-			fullDoc = commandWALDocument
+		if (err == nil || backenddb.CommitPublicationAccepted(err) || errors.Is(err, ErrCommitAmbiguous)) && csCaptured {
+			op := changeOp
+			if op == "" {
+				op = ChangeOpUpdate
+			}
+			fullDoc := replaceDoc
+			if len(fullDoc) == 0 {
+				fullDoc = commandWALDocument
+			}
+			var priorDoc []byte
+			if op == ChangeOpUpdate {
+				priorDoc = priorValueSnapshot
+			}
+			c.manager.emitChangeEventWithPrior(op, c.name, documentID, priorDoc, fullDoc, c.currentDocumentFormat())
 		}
-		var priorDoc []byte
-		if op == ChangeOpUpdate {
-			priorDoc = priorValueSnapshot
-		}
-		c.manager.emitChangeEventWithPrior(op, c.name, documentID, priorDoc, fullDoc, c.currentDocumentFormat())
-	}
-	c.manager.exitChangeStreamCommit(csExclusive)
+	}()
 	stats.Publish += updateBatchStatsSince(detailedStats, phaseStart)
 	cleanupDeltas()
 	if err != nil {
@@ -23064,23 +23088,24 @@ func (c *Collection) publishUpdateBatchPlanLocked(plan *updateBatchPlan, command
 	publishStart := updateBatchStatsNow(detailedStats)
 	var newSystemRoot uint64
 	var rootIDs []uint64
-	var csCaptured, csExclusive bool
-	if !plan.skipChangeStreamEmit {
-		csCaptured, csExclusive = c.manager.enterChangeStreamCommit()
-	}
 	if columnStoreWriteEnabled(plan.meta) {
 		var publishMeta CollectionMeta
 		var publishRootNames []string
-		err = c.withCommandWALPublishCoordinatorAdmission(commandWALIntent, admission, preflight, func() error {
-			newSystemRoot, rootIDs, publishMeta, publishRootNames, err = c.publishRootDeltaBatchGroupMaybeColumn(ordered, preflight, immediateColumnInput)
-			return err
-		})
-		if !plan.skipChangeStreamEmit {
-			if (err == nil || backenddb.CommitPublicationAccepted(err) || errors.Is(err, ErrCommitAmbiguous)) && csCaptured {
+		func() {
+			var csCaptured bool
+			if !plan.skipChangeStreamEmit {
+				var csExclusive bool
+				csCaptured, csExclusive = c.manager.enterChangeStreamCommit()
+				defer c.manager.exitChangeStreamCommit(csExclusive)
+			}
+			err = c.withCommandWALPublishCoordinatorAdmission(commandWALIntent, admission, preflight, func() error {
+				newSystemRoot, rootIDs, publishMeta, publishRootNames, err = c.publishRootDeltaBatchGroupMaybeColumn(ordered, preflight, immediateColumnInput)
+				return err
+			})
+			if !plan.skipChangeStreamEmit && (err == nil || backenddb.CommitPublicationAccepted(err) || errors.Is(err, ErrCommitAmbiguous)) && csCaptured {
 				c.emitUpdateBatchOwnedChangeEvents(plan.items, plan.results, plan.changeStreamPriorDocs, plan.changeStreamUpdatedDocs)
 			}
-			c.manager.exitChangeStreamCommit(csExclusive)
-		}
+		}()
 		cleanupDeltas()
 		plan.stats.Publish += updateBatchStatsSince(detailedStats, publishStart)
 		if err != nil {
@@ -23100,24 +23125,30 @@ func (c *Collection) publishUpdateBatchPlanLocked(plan *updateBatchPlan, command
 			}
 		}
 		return plan.results, nil
-	} else if commandWALIntent != nil {
-		err = c.withCommandWALPublishCoordinatorAdmission(commandWALIntent, admission, preflight, func() error {
-			newSystemRoot, rootIDs, err = c.db.PublishStagedOrderedRootDeltaBatchGroupWithPreflightCommandWALAndSystemDeltaBuilder(ordered, preflight, commandWALIntent, func(rootIDs []uint64) (iterator.UnsafeIterator, error) {
+	}
+	func() {
+		var csCaptured bool
+		if !plan.skipChangeStreamEmit {
+			var csExclusive bool
+			csCaptured, csExclusive = c.manager.enterChangeStreamCommit()
+			defer c.manager.exitChangeStreamCommit(csExclusive)
+		}
+		if commandWALIntent != nil {
+			err = c.withCommandWALPublishCoordinatorAdmission(commandWALIntent, admission, preflight, func() error {
+				newSystemRoot, rootIDs, err = c.db.PublishStagedOrderedRootDeltaBatchGroupWithPreflightCommandWALAndSystemDeltaBuilder(ordered, preflight, commandWALIntent, func(rootIDs []uint64) (iterator.UnsafeIterator, error) {
+					return c.buildRootDescriptorSystemDeltaIteratorForMeta(plan.meta, plan.baseCommitSeq, plan.baseSystemRoot, coalescedRootNames, plan.baseRootIDs, rootIDs)
+				})
+				return err
+			})
+		} else {
+			newSystemRoot, rootIDs, err = c.db.PublishOrderedRootDeltaBatchGroupWithPreflightAndSystemDeltaBuilder(ordered, preflight, func(rootIDs []uint64) (iterator.UnsafeIterator, error) {
 				return c.buildRootDescriptorSystemDeltaIteratorForMeta(plan.meta, plan.baseCommitSeq, plan.baseSystemRoot, coalescedRootNames, plan.baseRootIDs, rootIDs)
 			})
-			return err
-		})
-	} else {
-		newSystemRoot, rootIDs, err = c.db.PublishOrderedRootDeltaBatchGroupWithPreflightAndSystemDeltaBuilder(ordered, preflight, func(rootIDs []uint64) (iterator.UnsafeIterator, error) {
-			return c.buildRootDescriptorSystemDeltaIteratorForMeta(plan.meta, plan.baseCommitSeq, plan.baseSystemRoot, coalescedRootNames, plan.baseRootIDs, rootIDs)
-		})
-	}
-	if !plan.skipChangeStreamEmit {
-		if (err == nil || backenddb.CommitPublicationAccepted(err) || errors.Is(err, ErrCommitAmbiguous)) && csCaptured {
+		}
+		if !plan.skipChangeStreamEmit && (err == nil || backenddb.CommitPublicationAccepted(err) || errors.Is(err, ErrCommitAmbiguous)) && csCaptured {
 			c.emitUpdateBatchOwnedChangeEvents(plan.items, plan.results, plan.changeStreamPriorDocs, plan.changeStreamUpdatedDocs)
 		}
-		c.manager.exitChangeStreamCommit(csExclusive)
-	}
+	}()
 	cleanupDeltas()
 	plan.stats.Publish += updateBatchStatsSince(detailedStats, publishStart)
 	if err != nil {
@@ -23514,10 +23545,10 @@ func (c *Collection) bufferDirectUpdateBatchPlanLocked(plan *updateBatchPlan) (b
 		plan.stats.BufferStageRootAppend += tableAppendDuration
 		if err == nil && buffered && !plan.skipChangeStreamEmit {
 			csCaptured, csExclusive := c.manager.enterChangeStreamCommit()
+			defer c.manager.exitChangeStreamCommit(csExclusive)
 			if csCaptured {
 				c.emitUpdateBatchOwnedChangeEvents(plan.items, plan.results, plan.changeStreamPriorDocs, plan.changeStreamUpdatedDocs)
 			}
-			c.manager.exitChangeStreamCommit(csExclusive)
 		}
 		return buffered, err
 	}
@@ -23533,10 +23564,10 @@ func (c *Collection) bufferDirectUpdateBatchPlanLocked(plan *updateBatchPlan) (b
 			}
 			if !plan.skipChangeStreamEmit {
 				csCaptured, csExclusive := c.manager.enterChangeStreamCommit()
+				defer c.manager.exitChangeStreamCommit(csExclusive)
 				if csCaptured {
 					c.emitUpdateBatchOwnedChangeEvents(plan.items, plan.results, plan.changeStreamPriorDocs, plan.changeStreamUpdatedDocs)
 				}
-				c.manager.exitChangeStreamCommit(csExclusive)
 			}
 		}
 		return buffered, err
@@ -23693,10 +23724,10 @@ func (c *Collection) bufferDirectUpdateBatchPlanLocked(plan *updateBatchPlan) (b
 	}
 	if !plan.skipChangeStreamEmit {
 		csCaptured, csExclusive := c.manager.enterChangeStreamCommit()
+		defer c.manager.exitChangeStreamCommit(csExclusive)
 		if csCaptured {
 			c.emitUpdateBatchOwnedChangeEvents(plan.items, plan.results, plan.changeStreamPriorDocs, plan.changeStreamUpdatedDocs)
 		}
-		c.manager.exitChangeStreamCommit(csExclusive)
 	}
 	return true, nil
 }
@@ -23983,11 +24014,13 @@ func (c *Collection) bufferUpdateBatchPlanLocked(plan *updateBatchPlan) (bool, e
 		}
 	}
 	if !plan.skipChangeStreamEmit {
-		csCaptured, csExclusive := c.manager.enterChangeStreamCommit()
-		if csCaptured {
-			c.emitUpdateBatchOwnedChangeEvents(plan.items, plan.results, plan.changeStreamPriorDocs, plan.changeStreamUpdatedDocs)
-		}
-		c.manager.exitChangeStreamCommit(csExclusive)
+		func() {
+			csCaptured, csExclusive := c.manager.enterChangeStreamCommit()
+			defer c.manager.exitChangeStreamCommit(csExclusive)
+			if csCaptured {
+				c.emitUpdateBatchOwnedChangeEvents(plan.items, plan.results, plan.changeStreamPriorDocs, plan.changeStreamUpdatedDocs)
+			}
+		}()
 	}
 	resetCollectionTables(compactedObsolete)
 	plan.stats.BufferedBatches = 1
@@ -25155,10 +25188,10 @@ func (c *Collection) bufferIndexedDeleteTablesWithCommandWALLocked(
 	releaseCommandWALRawStage()
 	if len(emitIDs) > 0 {
 		csCaptured, csExclusive := c.manager.enterChangeStreamCommit()
+		defer c.manager.exitChangeStreamCommit(csExclusive)
 		if csCaptured {
 			c.emitDeleteBatchChangeEvents(emitIDs)
 		}
-		c.manager.exitChangeStreamCommit(csExclusive)
 	}
 	return true, nil
 }
@@ -25402,11 +25435,13 @@ func (c *Collection) bufferIndexedDeleteTablesLocked(
 		}
 	}
 	if len(emitIDs) > 0 {
-		csCaptured, csExclusive := c.manager.enterChangeStreamCommit()
-		if csCaptured {
-			c.emitDeleteBatchChangeEvents(emitIDs)
-		}
-		c.manager.exitChangeStreamCommit(csExclusive)
+		func() {
+			csCaptured, csExclusive := c.manager.enterChangeStreamCommit()
+			defer c.manager.exitChangeStreamCommit(csExclusive)
+			if csCaptured {
+				c.emitDeleteBatchChangeEvents(emitIDs)
+			}
+		}()
 	}
 	resetCollectionTables(compactedObsolete)
 	return true, nil

@@ -71,11 +71,11 @@ func (m *CollectionManager) dropCollectionWithCommandWALIntent(name string, repl
 	}
 	if m.nativeJSON != nil && replay == nil {
 		csCaptured, csExclusive := m.enterChangeStreamCommit()
+		defer m.exitChangeStreamCommit(csExclusive)
 		dropped, err := m.nativeJSON.DropCollection(name)
 		if err == nil && dropped && csCaptured {
 			m.emitDropCollectionChangeEvent(name)
 		}
-		m.exitChangeStreamCommit(csExclusive)
 		return dropped, err
 	}
 	if m.db == nil {
@@ -277,29 +277,30 @@ func (m *CollectionManager) dropCollectionWithCommandWALIntent(name string, repl
 			}
 		}
 	}
-	var csCaptured, csExclusive bool
-	if replay == nil {
-		csCaptured, csExclusive = m.enterChangeStreamCommit()
-	}
 	var publishErr error
-	if intent != nil {
-		publishErr = m.withCommandWALPublishCoordinatorForIntent(intent, func() error {
-			_, _, err := m.db.PublishStagedOrderedRootDeltaGroupWithPreflightCommandWALContextAndSystemDeltaBuilder(nil, nil, intent, func(_ backenddb.CommandWALPublishContext, _ []uint64) (iterator.UnsafeIterator, error) {
+	func() {
+		var csCaptured bool
+		if replay == nil {
+			var csExclusive bool
+			csCaptured, csExclusive = m.enterChangeStreamCommit()
+			defer m.exitChangeStreamCommit(csExclusive)
+		}
+		if intent != nil {
+			publishErr = m.withCommandWALPublishCoordinatorForIntent(intent, func() error {
+				_, _, err := m.db.PublishStagedOrderedRootDeltaGroupWithPreflightCommandWALContextAndSystemDeltaBuilder(nil, nil, intent, func(_ backenddb.CommandWALPublishContext, _ []uint64) (iterator.UnsafeIterator, error) {
+					return &systemTargetIterator{entries: entries}, nil
+				})
+				return err
+			})
+		} else {
+			_, _, publishErr = m.db.PublishOrderedRootDeltaGroupWithSystemDeltaBuilder(nil, func([]uint64) (iterator.UnsafeIterator, error) {
 				return &systemTargetIterator{entries: entries}, nil
 			})
-			return err
-		})
-	} else {
-		_, _, publishErr = m.db.PublishOrderedRootDeltaGroupWithSystemDeltaBuilder(nil, func([]uint64) (iterator.UnsafeIterator, error) {
-			return &systemTargetIterator{entries: entries}, nil
-		})
-	}
-	if replay == nil {
-		if (publishErr == nil || backenddb.CommitPublicationAccepted(publishErr) || errors.Is(publishErr, ErrCommitAmbiguous)) && csCaptured {
+		}
+		if replay == nil && (publishErr == nil || backenddb.CommitPublicationAccepted(publishErr) || errors.Is(publishErr, ErrCommitAmbiguous)) && csCaptured {
 			m.emitDropCollectionChangeEvent(name)
 		}
-		m.exitChangeStreamCommit(csExclusive)
-	}
+	}()
 	if publishErr != nil {
 		if backenddb.CommitPublicationAccepted(publishErr) || errors.Is(publishErr, ErrCommitAmbiguous) {
 			if countCoord := collectionSchemaCoordinatorForDBCollection(m.db, name); countCoord != nil {

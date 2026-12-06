@@ -1529,3 +1529,126 @@ func TestStandaloneNativeJournalSharedBoundaryUnlocksAfterSyncPanic(t *testing.T
 		})
 	}
 }
+
+func TestStandaloneNativeJournalSharedBoundaryUnlocksAfterSyncPanic_ActiveWatch(t *testing.T) {
+	for _, outcome := range []string{"panic", "goexit"} {
+		t.Run(outcome, func(t *testing.T) {
+			s, err := OpenStandaloneServer(StandaloneOptions{
+				Dir:                         t.TempDir(),
+				Profile:                     treedb.ProfileCommandWALDurable,
+				InsertCoalescingMaxBatchSet: true,
+				InsertCoalescingMaxBatch:    0,
+				DefaultCollectionOptions:    collections.CollectionOptions{DocumentFormat: collections.DocumentFormatBSON},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			var closed atomic.Bool
+			closeServer := func() error {
+				if !closed.CompareAndSwap(false, true) {
+					return nil
+				}
+				return s.Close()
+			}
+			t.Cleanup(func() {
+				if err := closeServer(); err != nil && !errors.Is(err, backenddb.ErrRecoveryRequired) {
+					t.Errorf("original poisoned Close: %v", err)
+				}
+			})
+			if !s.Server.canShareStandaloneJournalBoundary("insert") {
+				t.Fatal("fixture did not select shared native entry")
+			}
+			seed := mustDocument(t, bson.D{{Key: "create", Value: "rows"}, {Key: "$db", Value: "app"}})
+			if response, err := s.Server.commandResponse(context.Background(), "create", seed, nil, 0); err != nil || !mongoCommandResponseOK(response) {
+				t.Fatalf("create before panic: %s/%v", response, err)
+			}
+
+			w1, err := s.Collections.Watch(context.Background(), collections.WatchOptions{Collection: "app.rows"})
+			if err != nil {
+				t.Fatalf("initial Watch: %v", err)
+			}
+			defer func() { _ = w1.Close() }()
+
+			failure := errors.New("real shared-entry active-watch sync panic")
+			var entered atomic.Bool
+			undo := durabilitycut.Install(func(e durabilitycut.Event) error {
+				if e.Resource == durabilitycut.ResourceCommandWAL && e.Point == durabilitycut.BeforeDependencyFileSync {
+					entered.Store(true)
+					if outcome == "goexit" {
+						runtime.Goexit()
+					}
+					panic(failure)
+				}
+				return nil
+			})
+			var restoreOnce sync.Once
+			restore := func() { restoreOnce.Do(undo) }
+			t.Cleanup(restore)
+
+			command := mustDocument(t, bson.D{{Key: "insert", Value: "rows"}, {Key: "documents", Value: bson.A{bson.D{{Key: "_id", Value: "panic"}}}}, {Key: "writeConcern", Value: bson.D{{Key: "j", Value: true}}}, {Key: "$db", Value: "app"}})
+			type unwindResult struct {
+				recovered any
+				returned  bool
+			}
+			done := make(chan unwindResult, 1)
+			go func() {
+				var result unwindResult
+				defer func() {
+					result.recovered = recover()
+					done <- result
+				}()
+				_, _ = s.Server.commandResponse(context.Background(), "insert", command, nil, 0)
+				result.returned = true
+			}()
+			select {
+			case result := <-done:
+				wantRecovery := any(failure)
+				if outcome == "goexit" {
+					wantRecovery = nil
+				}
+				if !entered.Load() || result.returned || result.recovered != wantRecovery {
+					t.Fatalf("sync %s did not unwind actual gateway call: %+v entered=%t", outcome, result, entered.Load())
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("sync unwind failed to return the gateway lease")
+			}
+			restore()
+
+			if !s.Server.standaloneWriteBoundaryMu.TryLock() {
+				t.Fatal("abnormal sync retained shared boundary")
+			}
+			s.Server.standaloneWriteBoundaryMu.Unlock()
+
+			watchDone := make(chan error, 1)
+			go func() {
+				w2, err := s.Collections.Watch(context.Background(), collections.WatchOptions{Collection: "app.rows"})
+				if err != nil {
+					watchDone <- err
+					return
+				}
+				watchDone <- w2.Close()
+			}()
+			select {
+			case err := <-watchDone:
+				if err != nil {
+					t.Fatalf("subsequent Watch after %s: %v", outcome, err)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatalf("subsequent Watch deadlocked after active-watch sync %s", outcome)
+			}
+
+			closeDone := make(chan error, 1)
+			go func() {
+				closeDone <- closeServer()
+			}()
+			select {
+			case err := <-closeDone:
+				if err != nil && !errors.Is(err, backenddb.ErrRecoveryRequired) {
+					t.Fatalf("Close after %s: %v", outcome, err)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatalf("Close deadlocked after active-watch sync %s", outcome)
+			}
+		})
+	}
+}

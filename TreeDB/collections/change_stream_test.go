@@ -10,13 +10,16 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	treedb "github.com/snissn/gomap/TreeDB"
 	backenddb "github.com/snissn/gomap/TreeDB/db"
+	"github.com/snissn/gomap/TreeDB/internal/durabilitycut"
 	"go.mongodb.org/mongo-driver/v2/bson"
 )
 
@@ -4211,4 +4214,100 @@ func TestChangeStream_SurvivingHooklessWriterAfterManagerClose(t *testing.T) {
 			t.Fatal("expected database evicted from sharedChangeStreamRegistry after db.Close")
 		}
 	})
+}
+
+func TestChangeStream_ActiveCommitSyncPanicAndGoexitUnlocksCommitMu(t *testing.T) {
+	for _, outcome := range []string{"panic", "goexit"} {
+		t.Run(outcome, func(t *testing.T) {
+			pubDB, err := treedb.Open(treedb.OptionsForSemantic(treedb.ProfileCommandWALDurable, t.TempDir()))
+			if err != nil {
+				t.Fatalf("open semantic db: %v", err)
+			}
+			closeDB := collectionMaintenanceCloseOnce(pubDB.Close)
+			t.Cleanup(func() {
+				if err := closeDB(); err != nil && !errors.Is(err, backenddb.ErrRecoveryRequired) {
+					t.Errorf("close db: %v", err)
+				}
+			})
+			d, err := pubDB.NativeSemanticBackend()
+			if err != nil {
+				t.Fatalf("native semantic backend: %v", err)
+			}
+
+			mgr := NewCollectionManager(d)
+			col := mustCreateAndOpenCollection(t, mgr, "active_panic_rows")
+			w, err := mgr.Watch(context.Background(), WatchOptions{Collection: "active_panic_rows"})
+			if err != nil {
+				t.Fatalf("mgr.Watch: %v", err)
+			}
+			defer func() { _ = w.Close() }()
+
+			failure := errors.New("injected active change-stream commit sync panic")
+			var entered atomic.Bool
+			undo := durabilitycut.Install(func(e durabilitycut.Event) error {
+				if e.Resource == durabilitycut.ResourceCommandWAL && e.Point == durabilitycut.BeforeDependencyFileSync {
+					entered.Store(true)
+					if outcome == "goexit" {
+						runtime.Goexit()
+					}
+					panic(failure)
+				}
+				return nil
+			})
+			var restoreOnce sync.Once
+			restore := func() { restoreOnce.Do(undo) }
+			t.Cleanup(restore)
+
+			type unwindResult struct {
+				recovered any
+				returned  bool
+			}
+			done := make(chan unwindResult, 1)
+			go func() {
+				var res unwindResult
+				defer func() {
+					res.recovered = recover()
+					done <- res
+				}()
+				_, _ = col.Insert([]byte("k1"), []byte(`{"_id":"k1","v":1}`))
+				res.returned = true
+			}()
+
+			select {
+			case res := <-done:
+				wantRecovery := any(failure)
+				if outcome == "goexit" {
+					wantRecovery = nil
+				}
+				if !entered.Load() || res.returned || res.recovered != wantRecovery {
+					t.Fatalf("sync %s did not unwind Insert: %+v entered=%t", outcome, res, entered.Load())
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatalf("Insert %s did not unwind within 5s", outcome)
+			}
+			restore()
+
+			commitMu := mgr.changeStreamCommitLock()
+			if commitMu == nil {
+				t.Fatal("expected non-nil changeStreamCommitLock")
+			}
+			if !commitMu.TryLock() {
+				t.Fatalf("active change-stream commit %s leaked commitMu", outcome)
+			}
+			commitMu.Unlock()
+
+			closeDone := make(chan error, 1)
+			go func() {
+				closeDone <- mgr.Close()
+			}()
+			select {
+			case err := <-closeDone:
+				if err != nil {
+					t.Fatalf("mgr.Close after %s: %v", outcome, err)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatalf("mgr.Close deadlocked after active commit %s", outcome)
+			}
+		})
+	}
 }
