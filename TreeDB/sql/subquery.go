@@ -223,6 +223,11 @@ func (t *memTable) resolvePath(path string) (slot int, subPath string, ok bool) 
 	if !strings.ContainsRune(path, '.') {
 		return -1, "", false
 	}
+	if len(path) > 7 && strings.EqualFold(path[:7], "public.") && !t.rootAliases[path[:6]] && !t.rootAliases["public"] {
+		if s, sp, found := t.resolvePath(path[7:]); found {
+			return s, sp, true
+		}
+	}
 	parts := strings.Split(path, ".")
 	if len(parts) > 2 {
 		if slot, exists := t.colIndex[parts[0]+"."+parts[1]]; exists {
@@ -1497,23 +1502,36 @@ func (ec *extendedExecCtx) execMemJoin(
 	}
 
 	// Resolve which ON operand belongs to left vs right.
-	isLeftPref := func(path string) bool {
-		if leftAlias != "" {
-			return strings.HasPrefix(path, leftAlias+".")
+	matchesTablePref := func(path, alias, table string) bool {
+		if alias != "" {
+			if strings.HasPrefix(path, alias+".") {
+				return true
+			}
+			if alias == table || (strings.Contains(table, ".") && alias == bareTableQualifier(table)) {
+				if table != "" && strings.HasPrefix(path, table+".") {
+					return true
+				}
+				if table != "" && !strings.Contains(table, ".") && len(path) > 7 && strings.EqualFold(path[:7], "public.") {
+					return strings.HasPrefix(path[7:], table+".")
+				}
+			}
+			return false
 		}
-		if leftTable != "" {
-			return strings.HasPrefix(path, leftTable+".")
+		if table != "" {
+			if strings.HasPrefix(path, table+".") {
+				return true
+			}
+			if !strings.Contains(table, ".") && len(path) > 7 && strings.EqualFold(path[:7], "public.") {
+				return strings.HasPrefix(path[7:], table+".")
+			}
 		}
 		return false
 	}
+	isLeftPref := func(path string) bool {
+		return matchesTablePref(path, leftAlias, leftTable)
+	}
 	isRightPref := func(path string) bool {
-		if rightAlias != "" {
-			return strings.HasPrefix(path, rightAlias+".")
-		}
-		if j.Table != "" {
-			return strings.HasPrefix(path, j.Table+".")
-		}
-		return false
+		return matchesTablePref(path, rightAlias, j.Table)
 	}
 
 	leftKeyPath := j.LeftField

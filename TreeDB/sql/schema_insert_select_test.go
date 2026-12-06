@@ -638,3 +638,155 @@ func TestCrossJoinSubqueryCorrelationScope(t *testing.T) {
 		t.Fatalf("got %d, want 77", got)
 	}
 }
+
+func TestPublicSchemaQualifiedColumnPaths(t *testing.T) {
+	db := openSchemaInsSelTestDB(t)
+
+	if _, err := db.Exec(`CREATE TABLE public.pub_items (id INT PRIMARY KEY, name TEXT)`); err != nil {
+		t.Fatalf("CREATE public.pub_items: %v", err)
+	}
+	if _, err := db.Exec(`CREATE TABLE public.pub_other (id INT PRIMARY KEY, label TEXT)`); err != nil {
+		t.Fatalf("CREATE public.pub_other: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO public.pub_items VALUES (1, 'one'), (2, 'two')`); err != nil {
+		t.Fatalf("INSERT pub_items: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO public.pub_other VALUES (1, 'L1')`); err != nil {
+		t.Fatalf("INSERT pub_other: %v", err)
+	}
+
+	// Compiled SELECT path with public.table.col in SELECT and WHERE.
+	var id int
+	var name string
+	if err := db.QueryRow(`SELECT public.pub_items.id, public.pub_items.name FROM public.pub_items WHERE public.pub_items.id = 1`).Scan(&id, &name); err != nil {
+		t.Fatalf("SELECT public.pub_items.id (compiled): %v", err)
+	}
+	if id != 1 || name != "one" {
+		t.Fatalf("got (%d, %q), want (1, one)", id, name)
+	}
+	if err := db.QueryRow(`SELECT PUBLIC.pub_items.id FROM public.pub_items WHERE PUBLIC.pub_items.id = 2`).Scan(&id); err != nil {
+		t.Fatalf("SELECT PUBLIC.pub_items.id: %v", err)
+	}
+	if id != 2 {
+		t.Fatalf("got %d, want 2", id)
+	}
+
+	// Extended cross-join path with public.table.col in SELECT and WHERE.
+	var label string
+	if err := db.QueryRow(`SELECT public.pub_items.id, public.pub_other.label FROM public.pub_items, public.pub_other WHERE public.pub_items.id = public.pub_other.id`).Scan(&id, &label); err != nil {
+		t.Fatalf("SELECT public.pub_items.id (cross-join): %v", err)
+	}
+	if id != 1 || label != "L1" {
+		t.Fatalf("cross-join got (%d, %q), want (1, L1)", id, label)
+	}
+
+	// DML with public.table.col predicate.
+	res, err := db.Exec(`UPDATE public.pub_items SET name = 'one_upd' WHERE public.pub_items.id = 1`)
+	if err != nil {
+		t.Fatalf("UPDATE public.pub_items WHERE public.pub_items.id: %v", err)
+	}
+	if aff, _ := res.RowsAffected(); aff != 1 {
+		t.Fatalf("UPDATE RowsAffected = %d, want 1", aff)
+	}
+	res, err = db.Exec(`DELETE FROM public.pub_items WHERE public.pub_items.id = 2`)
+	if err != nil {
+		t.Fatalf("DELETE public.pub_items WHERE public.pub_items.id: %v", err)
+	}
+	if aff, _ := res.RowsAffected(); aff != 1 {
+		t.Fatalf("DELETE RowsAffected = %d, want 1", aff)
+	}
+}
+
+func TestSchemaQualifiedDMLImplicitBareQualifier(t *testing.T) {
+	db := openSchemaInsSelTestDB(t)
+
+	if _, err := db.Exec(`CREATE TABLE s.dml_items (id INT PRIMARY KEY, name TEXT)`); err != nil {
+		t.Fatalf("CREATE s.dml_items: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO s.dml_items VALUES (1, 'first'), (2, 'before')`); err != nil {
+		t.Fatalf("INSERT s.dml_items: %v", err)
+	}
+
+	// Point-lookup UPDATE via bare qualifier dml_items.id.
+	res, err := db.Exec(`UPDATE s.dml_items SET name = 'after' WHERE dml_items.id = 2`)
+	if err != nil {
+		t.Fatalf("UPDATE s.dml_items WHERE dml_items.id: %v", err)
+	}
+	if aff, _ := res.RowsAffected(); aff != 1 {
+		t.Fatalf("point UPDATE RowsAffected = %d, want 1", aff)
+	}
+
+	// General-scan UPDATE via bare qualifier dml_items.name.
+	res, err = db.Exec(`UPDATE s.dml_items SET name = 'after2' WHERE dml_items.name = 'after'`)
+	if err != nil {
+		t.Fatalf("UPDATE s.dml_items WHERE dml_items.name: %v", err)
+	}
+	if aff, _ := res.RowsAffected(); aff != 1 {
+		t.Fatalf("scan UPDATE RowsAffected = %d, want 1", aff)
+	}
+
+	var name string
+	if err := db.QueryRow(`SELECT name FROM s.dml_items WHERE id = 2`).Scan(&name); err != nil {
+		t.Fatalf("SELECT s.dml_items: %v", err)
+	}
+	if name != "after2" {
+		t.Fatalf("got %q, want after2", name)
+	}
+
+	// Point-lookup DELETE via bare qualifier dml_items.id.
+	res, err = db.Exec(`DELETE FROM s.dml_items WHERE dml_items.id = 2`)
+	if err != nil {
+		t.Fatalf("DELETE s.dml_items WHERE dml_items.id: %v", err)
+	}
+	if aff, _ := res.RowsAffected(); aff != 1 {
+		t.Fatalf("point DELETE RowsAffected = %d, want 1", aff)
+	}
+
+	// General-scan DELETE via bare qualifier dml_items.name.
+	res, err = db.Exec(`DELETE FROM s.dml_items WHERE dml_items.name = 'first'`)
+	if err != nil {
+		t.Fatalf("DELETE s.dml_items WHERE dml_items.name: %v", err)
+	}
+	if aff, _ := res.RowsAffected(); aff != 1 {
+		t.Fatalf("scan DELETE RowsAffected = %d, want 1", aff)
+	}
+
+	// Same inside a transaction (RYOW JSON collection).
+	txDir := filepath.Join(t.TempDir(), "txdb")
+	txDB, err := stdsql.Open("treedb", txDir+"?format=json")
+	if err != nil {
+		t.Fatalf("sql.Open txdb: %v", err)
+	}
+	t.Cleanup(func() { _ = txDB.Close() })
+	if _, err := txDB.Exec(`CREATE TABLE s.tx_items WITH (document_format = 'json')`); err != nil {
+		t.Fatalf("CREATE s.tx_items: %v", err)
+	}
+	if _, err := txDB.Exec(`INSERT INTO s.tx_items (_id, name) VALUES ('1', 'init')`); err != nil {
+		t.Fatalf("INSERT s.tx_items: %v", err)
+	}
+	tx, err := txDB.BeginTx(context.Background(), nil)
+	if err != nil {
+		t.Fatalf("BeginTx: %v", err)
+	}
+	res, err = tx.Exec(`UPDATE s.tx_items SET name = 'tx_upd' WHERE tx_items._id = '1'`)
+	if err != nil {
+		_ = tx.Rollback()
+		t.Fatalf("tx UPDATE s.tx_items WHERE tx_items._id: %v", err)
+	}
+	if aff, _ := res.RowsAffected(); aff != 1 {
+		_ = tx.Rollback()
+		t.Fatalf("tx UPDATE RowsAffected = %d, want 1", aff)
+	}
+	res, err = tx.Exec(`DELETE FROM s.tx_items WHERE tx_items.name = 'tx_upd'`)
+	if err != nil {
+		_ = tx.Rollback()
+		t.Fatalf("tx DELETE s.tx_items WHERE tx_items.name: %v", err)
+	}
+	if aff, _ := res.RowsAffected(); aff != 1 {
+		_ = tx.Rollback()
+		t.Fatalf("tx DELETE RowsAffected = %d, want 1", aff)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatalf("Commit: %v", err)
+	}
+}

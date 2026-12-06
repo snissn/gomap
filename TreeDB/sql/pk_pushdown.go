@@ -367,5 +367,17 @@ func identMatchesColumn(id *IdentExpr, colName, tableName, tableAlias string) bo
 	if tableName != "" && strings.HasPrefix(p, tableName+".") && p[len(tableName)+1:] == colName {
 		return true
 	}
+	if tableName != "" && !strings.Contains(tableName, ".") && len(p) > 7 && strings.EqualFold(p[:7], "public.") {
+		rest := p[7:]
+		if strings.HasPrefix(rest, tableName+".") && rest[len(tableName)+1:] == colName {
+			return true
+		}
+	}
+	if tableAlias == "" && strings.Contains(tableName, ".") {
+		bare := bareTableQualifier(tableName)
+		if bare != "" && strings.HasPrefix(p, bare+".") && p[len(bare)+1:] == colName {
+			return true
+		}
+	}
 	return false
 }

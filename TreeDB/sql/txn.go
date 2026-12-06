@@ -1110,7 +1110,7 @@ func execUpdateInTx(
 	}
 
 	// Fast path: WHERE _id = ? or WHERE <pk_col> = ?
-	if pointID, ok, err := extractPointIDPredicateForSchema(stmt.Where, params, meta.Options.RowSchema, stmt.Table, ""); err != nil {
+	if pointID, ok, err := extractPointIDPredicateForSchema(stmt.Where, params, meta.Options.RowSchema, stmt.Table, dmlImplicitAlias(stmt.Table)); err != nil {
 		return 0, err
 	} else if ok {
 		var newRawJSON []byte
@@ -1275,7 +1275,7 @@ func execDeleteInTx(
 	}
 
 	// Fast path: WHERE _id = ? or WHERE <pk_col> = ?
-	if pointID, ok, err := extractPointIDPredicateForSchema(stmt.Where, params, col.Meta().Options.RowSchema, stmt.Table, ""); err != nil {
+	if pointID, ok, err := extractPointIDPredicateForSchema(stmt.Where, params, col.Meta().Options.RowSchema, stmt.Table, dmlImplicitAlias(stmt.Table)); err != nil {
 		return 0, err
 	} else if ok {
 		deleted, err := tx.Delete(stmt.Table, pointID)
@@ -1364,7 +1364,7 @@ func resolveMatchingIDsInTx(
 ) ([][]byte, error) {
 	sel := &SelectStmt{
 		Select: []SelectItem{{Expr: &IdentExpr{Parts: []string{"_id"}}}},
-		From:   TableRef{Name: table},
+		From:   TableRef{Name: table, Alias: dmlImplicitAlias(table)},
 		Where:  where,
 	}
 	_, res, err := executeSelectInTx(ctx, col, mgr, tx, stagedTemplateJSON, sel, params, qOpts)

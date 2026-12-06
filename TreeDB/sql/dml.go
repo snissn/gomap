@@ -202,7 +202,7 @@ func ExecUpdate(
 	}
 
 	// Fast path: WHERE _id = ? or WHERE <pk_col> = ? (point update, no scan).
-	if pointID, ok, err := extractPointIDPredicateForSchema(stmt.Where, params, schema, stmt.Table, ""); err != nil {
+	if pointID, ok, err := extractPointIDPredicateForSchema(stmt.Where, params, schema, stmt.Table, dmlImplicitAlias(stmt.Table)); err != nil {
 		return 0, stats, err
 	} else if ok {
 		affected, st, err := applyUpdateSingle(col, format, pointID, ops)
@@ -270,7 +270,7 @@ func ExecDelete(
 	}
 
 	// Fast path: WHERE _id = ? or WHERE <pk_col> = ?
-	if pointID, ok, err := extractPointIDPredicateForSchema(stmt.Where, params, col.Meta().Options.RowSchema, stmt.Table, ""); err != nil {
+	if pointID, ok, err := extractPointIDPredicateForSchema(stmt.Where, params, col.Meta().Options.RowSchema, stmt.Table, dmlImplicitAlias(stmt.Table)); err != nil {
 		return 0, err
 	} else if ok {
 		deleted, err := col.DeleteDocument(pointID)
@@ -1370,7 +1370,7 @@ func resolveMatchingIDs(
 ) ([][]byte, error) {
 	sel := &SelectStmt{
 		Select: []SelectItem{{Expr: &IdentExpr{Parts: []string{"_id"}}}},
-		From:   TableRef{Name: table},
+		From:   TableRef{Name: table, Alias: dmlImplicitAlias(table)},
 		Where:  where,
 	}
 	cs, err := CompileSelect(col, mgr, sel, params, qOpts)
@@ -2495,4 +2495,11 @@ func materializeNativeQueryColValue(r *queryRows, colIdx int, v query.Value) (qu
 		return query.NullValue(), nil
 	}
 	return v, nil
+}
+
+func dmlImplicitAlias(table string) string {
+	if strings.Contains(table, ".") {
+		return bareTableQualifier(table)
+	}
+	return ""
 }

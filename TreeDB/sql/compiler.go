@@ -620,13 +620,27 @@ func (c *selectCompiler) stripPrimaryPrefix(path string) string {
 		if strings.HasPrefix(path, c.primaryTable+".") {
 			return path[len(c.primaryTable)+1:]
 		}
-	}
-	if c.joinTable != "" && c.joinAlias != "" && c.joinTable != c.joinAlias && c.isForeignPrefix(c.joinTable) {
-		if path == c.joinTable {
-			return c.joinAlias
+		if !strings.Contains(c.primaryTable, ".") && len(path) > 7 && strings.EqualFold(path[:7], "public.") {
+			rest := path[7:]
+			if strings.HasPrefix(rest, c.primaryTable+".") {
+				return rest[len(c.primaryTable)+1:]
+			}
 		}
-		if strings.HasPrefix(path, c.joinTable+".") {
-			return c.joinAlias + path[len(c.joinTable):]
+	}
+	if c.joinTable != "" && c.joinAlias != "" {
+		if c.joinTable != c.joinAlias && c.isForeignPrefix(c.joinTable) {
+			if path == c.joinTable {
+				return c.joinAlias
+			}
+			if strings.HasPrefix(path, c.joinTable+".") {
+				return c.joinAlias + path[len(c.joinTable):]
+			}
+		}
+		if !strings.Contains(c.joinTable, ".") && len(path) > 7 && strings.EqualFold(path[:7], "public.") {
+			rest := path[7:]
+			if strings.HasPrefix(rest, c.joinTable+".") {
+				return c.joinAlias + rest[len(c.joinTable):]
+			}
 		}
 	}
 	return path
