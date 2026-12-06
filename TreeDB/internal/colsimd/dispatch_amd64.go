@@ -9,7 +9,10 @@ import (
 	"github.com/klauspost/cpuid/v2"
 )
 
-var hasAVX2 = cpuid.CPU.Supports(cpuid.AVX2, cpuid.POPCNT)
+var (
+	hasAVX2     = cpuid.CPU.Supports(cpuid.AVX2, cpuid.POPCNT)
+	hasAVX512VL = cpuid.CPU.Supports(cpuid.AVX512F, cpuid.AVX512VL, cpuid.POPCNT)
+)
 
 //go:noescape
 func filterEqUint8MaskAVX2(src *byte, words int, target uint64, dst *uint64) int
@@ -48,7 +51,19 @@ func bitmapAndCount64AVX2(dst, a, b *uint64, n int) int
 func bitmapExtractIndicesAMD64(dst *int, bitmap *uint64, words int) int
 
 //go:noescape
+func bitmapExtractIndicesAVX2(dst *int, bitmap *uint64, words int, need int) int
+
+//go:noescape
+func bitmapExtractIndicesAVX512(dst *int, bitmap *uint64, words int, need int) int
+
+//go:noescape
 func bitmapExtractIndicesU32AMD64(dst *uint32, bitmap *uint64, words int) int
+
+//go:noescape
+func bitmapExtractIndicesU32AVX2(dst *uint32, bitmap *uint64, words int, need int) int
+
+//go:noescape
+func bitmapExtractIndicesU32AVX512(dst *uint32, bitmap *uint64, words int, need int) int
 
 //go:noescape
 func sumInt64AVX2(src *int64, n int) int64
@@ -229,7 +244,14 @@ func bitmapExtractIndices(dst []int, bitmap []uint64, maxRow int) []int {
 	dst = dst[:oldLen+need]
 	written := 0
 	if fullWords > 0 {
-		written = bitmapExtractIndicesAMD64(&dst[oldLen], &bitmap[0], fullWords)
+		switch {
+		case hasAVX512VL && need >= fullWords*6:
+			written = bitmapExtractIndicesAVX512(&dst[oldLen], &bitmap[0], fullWords, need)
+		case hasAVX2 && need >= fullWords*10:
+			written = bitmapExtractIndicesAVX2(&dst[oldLen], &bitmap[0], fullWords, need)
+		default:
+			written = bitmapExtractIndicesAMD64(&dst[oldLen], &bitmap[0], fullWords)
+		}
 	}
 	if rem := maxRow - fullWords*64; rem > 0 && fullWords < len(bitmap) {
 		word := bitmap[fullWords] & ((uint64(1) << uint(rem)) - 1)
@@ -262,7 +284,14 @@ func bitmapExtractIndicesU32(dst []uint32, bitmap []uint64, maxRow int) []uint32
 	dst = dst[:oldLen+need]
 	written := 0
 	if fullWords > 0 {
-		written = bitmapExtractIndicesU32AMD64(&dst[oldLen], &bitmap[0], fullWords)
+		switch {
+		case hasAVX512VL && need >= fullWords*4:
+			written = bitmapExtractIndicesU32AVX512(&dst[oldLen], &bitmap[0], fullWords, need)
+		case hasAVX2 && need >= fullWords*8:
+			written = bitmapExtractIndicesU32AVX2(&dst[oldLen], &bitmap[0], fullWords, need)
+		default:
+			written = bitmapExtractIndicesU32AMD64(&dst[oldLen], &bitmap[0], fullWords)
+		}
 	}
 	if rem := maxRow - fullWords*64; rem > 0 && fullWords < len(bitmap) {
 		word := bitmap[fullWords] & ((uint64(1) << uint(rem)) - 1)
