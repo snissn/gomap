@@ -8,6 +8,7 @@ import (
 	"weak"
 
 	backenddb "github.com/snissn/gomap/TreeDB/db"
+	"github.com/snissn/gomap/TreeDB/internal/dictdb"
 	"github.com/snissn/gomap/TreeDB/internal/memtable"
 	"github.com/snissn/gomap/TreeDB/tree"
 )
@@ -32,8 +33,10 @@ func setNativeBulkCapacityDrainHookForTest(fn func()) func() {
 	}
 }
 
+const nativeInsertCapacityRetries = 3
+
 func isRetryableBulkCapacityRefusal(err error, journal *nativeOperationJournal) bool {
-	if !errors.Is(err, memtable.ErrCOWCapacity) {
+	if !errors.Is(err, memtable.ErrCOWCapacity) && !errors.Is(err, dictdb.ErrReadDefinitionCapacity) {
 		return false
 	}
 	if errors.Is(err, ErrCommitAmbiguous) || errors.Is(err, backenddb.ErrClosed) || backenddb.CommitPublicationAccepted(err) {
@@ -209,7 +212,7 @@ func (c *Collection) nativeInsertBatchWithJournalTrusted(ids, documents [][]byte
 	}
 	var refusedPrepare, refusedPublish time.Duration
 	historyExpiryRetries := 0
-	capacityRetried := false
+	capacityRetries := 0
 	allowBulkPreimage := true
 	for attempt := 0; ; {
 		stats = CollectionInsertStats{}
@@ -219,9 +222,9 @@ func (c *Collection) nativeInsertBatchWithJournalTrusted(ids, documents [][]byte
 		if journal != nil && (journal.completion.AssignedLSN() != 0 || journal.completion.Attempted()) {
 			retry, refusal, capacityRetry = false, nil, false
 		}
-		if capacityRetry && !capacityRetried {
+		if capacityRetry && capacityRetries < nativeInsertCapacityRetries {
 			// Both unlockVector and the bulk preimage slot have been released.
-			// Drain producer pressure outside unlockVector before retrying once
+			// Drain producer pressure outside unlockVector before retrying
 			// with pre == nil so two preimages cannot double-charge COW budget.
 			if c.manager.isClosing() {
 				return nil, backenddb.ErrClosed
@@ -235,7 +238,7 @@ func (c *Collection) nativeInsertBatchWithJournalTrusted(ids, documents [][]byte
 			if reliefErr := c.nativeJSON.db.PrepareNativeProducer(); reliefErr != nil {
 				return nil, errors.Join(err, reliefErr)
 			}
-			capacityRetried = true
+			capacityRetries++
 			allowBulkPreimage = false
 			refusedPrepare += stats.PrepareDocuments
 			refusedPublish += stats.Publish

@@ -13,6 +13,8 @@ import (
 	"github.com/snissn/gomap/TreeDB/collections"
 	backenddb "github.com/snissn/gomap/TreeDB/db"
 	"github.com/snissn/gomap/TreeDB/documentservice"
+	"github.com/snissn/gomap/TreeDB/internal/dictdb"
+	"github.com/snissn/gomap/TreeDB/internal/memtable"
 	iwire "github.com/snissn/gomap/TreeDB/internal/nativewire"
 	"github.com/snissn/gomap/TreeDB/internal/raftcluster"
 )
@@ -252,7 +254,9 @@ func errorCodeFor(err error) iwire.ErrorCode {
 	case documentservice.CodeRecoveryRequired:
 		return iwire.ErrDurabilityUnavailable
 	}
-	if errors.Is(err, collections.ErrCommitAmbiguous) {
+	if errors.Is(err, collections.ErrCommitAmbiguous) ||
+		errors.Is(err, raftcluster.ErrCommitAmbiguous) ||
+		backenddb.CommitPublicationAccepted(err) {
 		return iwire.ErrCommitAmbiguous
 	}
 	if errors.Is(err, collections.ErrRecoveryRequired) || errors.Is(err, backenddb.ErrRecoveryRequired) {
@@ -287,7 +291,9 @@ func errorCodeFor(err error) iwire.ErrorCode {
 		return iwire.ErrDocumentExists
 	case errors.Is(err, collections.ErrUniqueIndexConflict):
 		return iwire.ErrUniqueIndexConflict
-	case errors.Is(err, collections.ErrResponseTooLarge):
+	case errors.Is(err, collections.ErrResponseTooLarge),
+		errors.Is(err, memtable.ErrCOWCapacity),
+		errors.Is(err, dictdb.ErrReadDefinitionCapacity):
 		return iwire.ErrResourceExhausted
 	case errors.Is(err, collections.ErrDurabilityUnavailable):
 		return iwire.ErrDurabilityUnavailable

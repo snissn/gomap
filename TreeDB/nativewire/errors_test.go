@@ -9,6 +9,8 @@ import (
 	"github.com/snissn/gomap/TreeDB/collections"
 	backenddb "github.com/snissn/gomap/TreeDB/db"
 	"github.com/snissn/gomap/TreeDB/documentservice"
+	"github.com/snissn/gomap/TreeDB/internal/dictdb"
+	"github.com/snissn/gomap/TreeDB/internal/memtable"
 	iwire "github.com/snissn/gomap/TreeDB/internal/nativewire"
 	"github.com/snissn/gomap/TreeDB/internal/raftcluster"
 )
@@ -95,4 +97,100 @@ func expiredContext() context.Context {
 	ctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
 	cancel()
 	return ctx
+}
+
+type acceptedPublicationError struct {
+	err error
+}
+
+func (e acceptedPublicationError) Error() string                   { return e.err.Error() }
+func (e acceptedPublicationError) Unwrap() error                   { return e.err }
+func (e acceptedPublicationError) CommitPublicationAccepted() bool { return true }
+
+func TestErrorCodeForPrePublicationCapacityErrors(t *testing.T) {
+	// Pre-publication capacity sentinels must map to retryable ErrResourceExhausted.
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{
+		{name: "cow_capacity", err: memtable.ErrCOWCapacity},
+		{name: "cow_capacity_wrapped", err: metadataWrap(memtable.ErrCOWCapacity)},
+		{name: "dict_read_definition_capacity", err: dictdb.ErrReadDefinitionCapacity},
+		{name: "dict_read_definition_capacity_wrapped", err: metadataWrap(dictdb.ErrReadDefinitionCapacity)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			code := errorCodeFor(tc.err)
+			if code != iwire.ErrResourceExhausted {
+				t.Fatalf("errorCodeFor(%v)=%v want %v", tc.err, code, iwire.ErrResourceExhausted)
+			}
+			retryable := retryableError(tc.err, code)
+			if !retryable {
+				t.Fatalf("retryableError(%v, %v)=false want true", tc.err, code)
+			}
+			// Verify encoded WireError roundtrip preserves Code and Retryable.
+			payload := appendErrorPayload(nil, code, retryable, wireErrorMessage(code, tc.err))
+			decCode, decRetryable, decMsg, err := decodeErrorPayload(payload)
+			if err != nil {
+				t.Fatalf("decodeErrorPayload: %v", err)
+			}
+			wireErr := &WireError{Code: decCode, Retryable: decRetryable, Message: decMsg}
+			if wireErr.Code != iwire.ErrResourceExhausted || !wireErr.Retryable {
+				t.Fatalf("WireError=%+v want Code=%v Retryable=true", wireErr, iwire.ErrResourceExhausted)
+			}
+		})
+	}
+
+	// Post-publication ambiguity or recovery state MUST outrank capacity sentinels
+	// and remain strictly non-retryable.
+	for _, tc := range []struct {
+		name     string
+		err      error
+		wantCode iwire.ErrorCode
+	}{
+		{
+			name:     "cow_capacity_with_commit_ambiguous",
+			err:      errors.Join(memtable.ErrCOWCapacity, collections.ErrCommitAmbiguous),
+			wantCode: iwire.ErrCommitAmbiguous,
+		},
+		{
+			name:     "cow_capacity_with_raft_commit_ambiguous",
+			err:      errors.Join(memtable.ErrCOWCapacity, raftcluster.ErrCommitAmbiguous),
+			wantCode: iwire.ErrCommitAmbiguous,
+		},
+		{
+			name:     "cow_capacity_with_accepted_publication",
+			err:      acceptedPublicationError{err: memtable.ErrCOWCapacity},
+			wantCode: iwire.ErrCommitAmbiguous,
+		},
+		{
+			name:     "dict_capacity_with_commit_ambiguous",
+			err:      errors.Join(dictdb.ErrReadDefinitionCapacity, collections.ErrCommitAmbiguous),
+			wantCode: iwire.ErrCommitAmbiguous,
+		},
+		{
+			name:     "dict_capacity_with_accepted_publication",
+			err:      acceptedPublicationError{err: dictdb.ErrReadDefinitionCapacity},
+			wantCode: iwire.ErrCommitAmbiguous,
+		},
+		{
+			name:     "cow_capacity_with_recovery_required",
+			err:      errors.Join(memtable.ErrCOWCapacity, collections.ErrRecoveryRequired),
+			wantCode: iwire.ErrDurabilityUnavailable,
+		},
+		{
+			name:     "dict_capacity_with_backend_recovery_required",
+			err:      errors.Join(dictdb.ErrReadDefinitionCapacity, backenddb.ErrRecoveryRequired),
+			wantCode: iwire.ErrDurabilityUnavailable,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			code := errorCodeFor(tc.err)
+			if code != tc.wantCode {
+				t.Fatalf("errorCodeFor(%v)=%v want %v", tc.err, code, tc.wantCode)
+			}
+			if retryableError(tc.err, code) {
+				t.Fatalf("retryableError(%v, %v)=true want false", tc.err, code)
+			}
+		})
+	}
 }
