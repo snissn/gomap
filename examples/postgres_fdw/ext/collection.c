@@ -289,6 +289,7 @@ typedef struct ColTableMeta {
   uint32_t vector_rerank_candidates;
   uint32_t vector_m;
   uint32_t vector_ef_construction;
+  char vector_representation[64];
   char doc_format[32];
 
   int ncols;
@@ -400,6 +401,8 @@ static void col_load_meta(Relation rel, ColTableMeta *m) {
       m->vector_m = (uint32_t)strtoul(v, NULL, 10);
     else if (strcmp(k, "vector_ef_construction") == 0)
       m->vector_ef_construction = (uint32_t)strtoul(v, NULL, 10);
+    else if (strcmp(k, "vector_representation") == 0)
+      copy_opt_checked(m->vector_representation, sizeof(m->vector_representation), k, v);
     else if (strcmp(k, "document_format") == 0)
       copy_opt_checked(m->doc_format, sizeof(m->doc_format), k, v);
   }
@@ -542,6 +545,7 @@ static uint64_t col_meta_spec_hash(const ColTableMeta *m) {
   h = fnv1a_bytes(h, &m->vector_rerank_candidates, sizeof(m->vector_rerank_candidates));
   h = fnv1a_bytes(h, &m->vector_m, sizeof(m->vector_m));
   h = fnv1a_bytes(h, &m->vector_ef_construction, sizeof(m->vector_ef_construction));
+  h = fnv1a_str(h, m->vector_representation);
   h = fnv1a_bytes(h, &m->ncols, sizeof(m->ncols));
   for (int i = 0; i < m->ncols; i++) {
     h = fnv1a_str(h, m->col_names[i]);
@@ -652,12 +656,17 @@ static uint32_t col_ensure_open_ex(const ColTableMeta *m, bool write,
     wb_u8(&wb, m->col_notnull[i] ? 1 : 0);
   }
   if (m->vector_quant[0] || m->vector_rerank_candidates > 0 ||
-      m->vector_m > 0 || m->vector_ef_construction > 0) {
+      m->vector_m > 0 || m->vector_ef_construction > 0 ||
+      m->vector_representation[0]) {
     wb_u16str(&wb, m->vector_quant);
     wb_u32(&wb, m->vector_rerank_candidates);
-    if (m->vector_m > 0 || m->vector_ef_construction > 0) {
+    if (m->vector_m > 0 || m->vector_ef_construction > 0 ||
+        m->vector_representation[0]) {
       wb_u32(&wb, m->vector_m);
       wb_u32(&wb, m->vector_ef_construction);
+      if (m->vector_representation[0]) {
+        wb_u16str(&wb, m->vector_representation);
+      }
     }
   }
 
