@@ -154,9 +154,6 @@ func (t *sqlTx) Commit() error {
 	if t.conn != nil {
 		t.conn.clearActiveTx(tx)
 	}
-	if t.readOnly {
-		return tx.Abort()
-	}
 	if err := tx.Commit(context.Background()); err != nil {
 		_ = tx.Abort()
 		return err
@@ -372,13 +369,20 @@ func execInsertInTx(
 		if err != nil {
 			return 0, err
 		}
+		// Pre-validate all IDs before staging any row so a mid-statement
+		// duplicate or existing-key failure leaves zero partial writes staged.
+		if err := precheckTxInsertIDs(ctx, tx, stmt.Table, ids); err != nil {
+			return 0, err
+		}
 		var inserted int64
 		for i := range ids {
 			if err := ctx.Err(); err != nil {
-				return inserted, err
+				rollbackStagedTxInserts(tx, stmt.Table, ids[:i])
+				return 0, err
 			}
 			if _, err := tx.Insert(stmt.Table, ids[i], docs[i]); err != nil {
-				return inserted, err
+				rollbackStagedTxInserts(tx, stmt.Table, ids[:i])
+				return 0, err
 			}
 			inserted++
 		}
@@ -401,21 +405,56 @@ func execInsertInTx(
 		}
 	}
 
+	for i := range ids {
+		if len(ids[i]) == 0 {
+			ids[i] = []byte(bson.NewObjectID().Hex())
+		}
+	}
+	if err := precheckTxInsertIDs(ctx, tx, stmt.Table, ids); err != nil {
+		return 0, err
+	}
+
 	var inserted int64
 	for i := range ids {
 		if err := ctx.Err(); err != nil {
-			return inserted, err
+			rollbackStagedTxInserts(tx, stmt.Table, ids[:i])
+			return 0, err
 		}
-		id := ids[i]
-		if len(id) == 0 {
-			id = []byte(bson.NewObjectID().Hex())
-		}
-		if _, err := tx.Insert(stmt.Table, id, docs[i]); err != nil {
-			return inserted, err
+		if _, err := tx.Insert(stmt.Table, ids[i], docs[i]); err != nil {
+			rollbackStagedTxInserts(tx, stmt.Table, ids[:i])
+			return 0, err
 		}
 		inserted++
 	}
 	return inserted, nil
+}
+
+func precheckTxInsertIDs(ctx context.Context, tx *collections.Transaction, table string, ids [][]byte) error {
+	seen := make(map[string]struct{}, len(ids))
+	for _, id := range ids {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		key := string(id)
+		if _, dup := seen[key]; dup {
+			return collections.ErrDocumentExists
+		}
+		seen[key] = struct{}{}
+		_, found, err := tx.GetInto(table, id, nil)
+		if err != nil {
+			return err
+		}
+		if found {
+			return collections.ErrDocumentExists
+		}
+	}
+	return nil
+}
+
+func rollbackStagedTxInserts(tx *collections.Transaction, table string, ids [][]byte) {
+	for i := len(ids) - 1; i >= 0; i-- {
+		_, _ = tx.Delete(table, ids[i])
+	}
 }
 
 func encodeRowSchemaValuesForTx(schema *collections.RowSchema, rows [][]collections.RowValue, format collections.DocumentFormat) ([][]byte, error) {
@@ -512,20 +551,58 @@ func execUpdateInTx(
 	if err != nil {
 		return 0, err
 	}
-	var affected int64
+	// Precompute all patched documents before staging any mutation so a
+	// mid-statement error never leaves earlier rows partially updated.
+	type pendingTxUpdate struct {
+		id          []byte
+		original    []byte
+		replacement []byte
+		changed     bool
+	}
+	pending := make([]pendingTxUpdate, 0, len(ids))
 	for _, id := range ids {
 		if err := ctx.Err(); err != nil {
-			return affected, err
+			return 0, err
 		}
-		matched, _, err := tx.Update(stmt.Table, id, func(current []byte) ([]byte, bool, error) {
-			return patchDocBytesForTx(col, format, current, ops)
-		})
+		cur, found, err := tx.GetInto(stmt.Table, id, nil)
 		if err != nil {
-			return affected, err
+			return 0, err
 		}
-		if matched {
-			affected++
+		if !found {
+			continue
 		}
+		repl, changed, err := patchDocBytesForTx(col, format, cur, ops)
+		if err != nil {
+			return 0, err
+		}
+		pending = append(pending, pendingTxUpdate{
+			id:          id,
+			original:    cur,
+			replacement: repl,
+			changed:     changed,
+		})
+	}
+	var affected int64
+	for i, pu := range pending {
+		if err := ctx.Err(); err != nil {
+			for j := i - 1; j >= 0; j-- {
+				if pending[j].changed {
+					_, _ = tx.Replace(stmt.Table, pending[j].id, pending[j].original)
+				}
+			}
+			return 0, err
+		}
+		if pu.changed {
+			if _, err := tx.Replace(stmt.Table, pu.id, pu.replacement); err != nil {
+				for j := i - 1; j >= 0; j-- {
+					if pending[j].changed {
+						_, _ = tx.Replace(stmt.Table, pending[j].id, pending[j].original)
+					}
+				}
+				return 0, err
+			}
+		}
+		affected++
 	}
 	return affected, nil
 }
@@ -928,9 +1005,13 @@ func executeSelectInTx(
 		if !matched {
 			return cs, &query.QueryResult{Columns: cs.Columns}, nil
 		}
+		outRows := []query.Row{row}
+		if err := checkTxResultSize(outRows, opts.MaxResultBytes); err != nil {
+			return nil, nil, err
+		}
 		return cs, &query.QueryResult{
 			Columns: cs.Columns,
-			Rows:    []query.Row{row},
+			Rows:    outRows,
 		}, nil
 	}
 
@@ -1027,24 +1108,34 @@ func executeSelectInTx(
 	}
 
 	outRows := make([]query.Row, len(staged))
-	var resultBytes int64
 	for i, sr := range staged {
 		outRows[i] = sr.row
-		if opts.MaxResultBytes > 0 {
-			resultBytes += int64(len(sr.row.ID))
-			for _, v := range sr.row.Values {
-				resultBytes += query.ValueApproxBytes(v)
-			}
-			if resultBytes > opts.MaxResultBytes {
-				return nil, nil, query.ErrResultSizeExceeded
-			}
-		}
+	}
+	if err := checkTxResultSize(outRows, opts.MaxResultBytes); err != nil {
+		return nil, nil, err
 	}
 
 	return cs, &query.QueryResult{
 		Columns: cs.Columns,
 		Rows:    outRows,
 	}, nil
+}
+
+func checkTxResultSize(rows []query.Row, maxResultBytes int64) error {
+	if maxResultBytes <= 0 {
+		return nil
+	}
+	var resultBytes int64
+	for _, r := range rows {
+		resultBytes += int64(len(r.ID))
+		for _, v := range r.Values {
+			resultBytes += query.ValueApproxBytes(v)
+		}
+		if resultBytes > maxResultBytes {
+			return query.ErrResultSizeExceeded
+		}
+	}
+	return nil
 }
 
 type txAggAccum struct {
@@ -1481,6 +1572,9 @@ func executeGroupedSelectInTx(
 	outRows := make([]query.Row, len(staged))
 	for i, sr := range staged {
 		outRows[i] = sr.row
+	}
+	if err := checkTxResultSize(outRows, opts.MaxResultBytes); err != nil {
+		return nil, err
 	}
 	return &query.QueryResult{Rows: outRows}, nil
 }

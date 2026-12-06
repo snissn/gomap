@@ -648,3 +648,114 @@ func TestSQLTxn_Formats(t *testing.T) {
 		})
 	}
 }
+
+func TestSQLTxn_MultiRowInsertFailureAtomicRollback(t *testing.T) {
+	mgr, cleanup := openTestManager(t)
+	defer cleanup()
+	db := tdbsql.OpenDB(mgr)
+	defer func() { _ = db.Close() }()
+
+	if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+		Name:    "items",
+		Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatJSON},
+	}); err != nil {
+		t.Fatalf("create table: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO items (_id, x) VALUES ('old', 1)`); err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+
+	tx, err := db.Begin()
+	if err != nil {
+		t.Fatalf("Begin: %v", err)
+	}
+	if _, err := tx.Exec(`INSERT INTO items (_id, x) VALUES ('new', 2), ('old', 3)`); err == nil {
+		t.Fatalf("expected error on duplicate existing key 'old'")
+	}
+	// Duplicate within the same statement must also stage nothing.
+	if _, err := tx.Exec(`INSERT INTO items (_id, x) VALUES ('dup1', 4), ('dup1', 5)`); err == nil {
+		t.Fatalf("expected error on duplicate key within same INSERT")
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatalf("Commit: %v", err)
+	}
+
+	var cnt int64
+	if err := db.QueryRow(`SELECT COUNT(*) FROM items`).Scan(&cnt); err != nil {
+		t.Fatalf("COUNT: %v", err)
+	}
+	if cnt != 1 {
+		t.Fatalf("expected only original row ('old') to exist, got count=%d", cnt)
+	}
+}
+
+func TestSQLTxn_ReadOnlySerializableReadSetValidation(t *testing.T) {
+	mgr, cleanup := openTestManager(t)
+	defer cleanup()
+	db := tdbsql.OpenDB(mgr)
+	defer func() { _ = db.Close() }()
+
+	if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+		Name:    "kv",
+		Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatJSON},
+	}); err != nil {
+		t.Fatalf("create table: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO kv (_id, v) VALUES ('k1', 10)`); err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+
+	ctx := context.Background()
+	roTx, err := db.BeginTx(ctx, &stdsql.TxOptions{
+		ReadOnly:  true,
+		Isolation: stdsql.LevelSerializable,
+	})
+	if err != nil {
+		t.Fatalf("BeginTx(ReadOnly, Serializable): %v", err)
+	}
+	var v int64
+	if err := roTx.QueryRow(`SELECT v FROM kv WHERE _id = 'k1'`).Scan(&v); err != nil || v != 10 {
+		t.Fatalf("roTx SELECT: got (%d, %v), want (10, nil)", v, err)
+	}
+
+	// Concurrent committed update on the read key.
+	if _, err := db.Exec(`UPDATE kv SET v = 20 WHERE _id = 'k1'`); err != nil {
+		t.Fatalf("concurrent UPDATE: %v", err)
+	}
+
+	if err := roTx.Commit(); !errors.Is(err, collections.ErrTxnConflict) {
+		t.Fatalf("roTx.Commit() expected ErrTxnConflict, got %v", err)
+	}
+}
+
+func TestSQLTxn_MaxResultBytesEnforcedOnPointAndGroupedPaths(t *testing.T) {
+	mgr, cleanup := openTestManager(t)
+	defer cleanup()
+	db := tdbsql.OpenDB(mgr, tdbsql.WithMaxResultBytes(1))
+	defer func() { _ = db.Close() }()
+
+	if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+		Name:    "items",
+		Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatJSON},
+	}); err != nil {
+		t.Fatalf("create table: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO items (_id, x) VALUES ('old', 1)`); err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+
+	tx, err := db.Begin()
+	if err != nil {
+		t.Fatalf("Begin: %v", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var id string
+	if err := tx.QueryRow(`SELECT _id FROM items WHERE _id = 'old'`).Scan(&id); err == nil {
+		t.Fatalf("point lookup expected ErrResultSizeExceeded, got nil")
+	}
+	var cnt int64
+	if err := tx.QueryRow(`SELECT COUNT(*) FROM items`).Scan(&cnt); err == nil {
+		t.Fatalf("grouped COUNT(*) expected ErrResultSizeExceeded, got nil")
+	}
+}
