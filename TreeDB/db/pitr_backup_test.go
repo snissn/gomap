@@ -12,6 +12,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/snissn/gomap/TreeDB/internal/crypto"
 	"github.com/snissn/gomap/TreeDB/internal/rootpublication"
 )
 
@@ -383,6 +384,103 @@ func copyDirForPITRTest(t testing.TB, src, dst string) {
 	})
 	if err != nil {
 		t.Fatalf("copyDirForPITRTest: %v", err)
+	}
+}
+
+func TestPITRBackupRestoreCommandWALRelaxedProfile(t *testing.T) {
+	dir := t.TempDir()
+	openOpts := Options{Dir: dir}
+	applyResolvedDurabilityProfile(&openOpts, ProfileCommandWALRelaxed)
+	database, err := Open(openOpts)
+	if err != nil {
+		t.Fatalf("Open(command_wal_relaxed): %v", err)
+	}
+	t.Cleanup(func() { _ = database.Close() })
+
+	lsn1 := writePITRTestBatch(t, database, map[string][]byte{"k1": []byte("v1")})
+	lsn2 := writePITRTestBatch(t, database, map[string][]byte{"k2": []byte("v2")})
+	lsn3 := writePITRTestBatch(t, database, map[string][]byte{"k1": []byte("v1-updated")})
+	if !(lsn1 < lsn2 && lsn2 < lsn3) {
+		t.Fatalf("unexpected LSNs: %d, %d, %d", lsn1, lsn2, lsn3)
+	}
+
+	archiveDir := filepath.Join(t.TempDir(), "archive-relaxed")
+	if _, err := ExportPITRBackup(database, archiveDir); err != nil {
+		t.Fatalf("ExportPITRBackup: %v", err)
+	}
+
+	targetDir := filepath.Join(t.TempDir(), "restore-relaxed-lsn2")
+	res, err := RestorePITRBackup(archiveDir, targetDir, PITRRestoreOptions{TargetLSN: lsn2})
+	if err != nil {
+		t.Fatalf("RestorePITRBackup(command_wal_relaxed, target=%d): %v", lsn2, err)
+	}
+	if res.RestoredLSN != lsn2 {
+		t.Fatalf("RestoredLSN=%d want %d", res.RestoredLSN, lsn2)
+	}
+
+	reopenOpts := Options{Dir: targetDir}
+	applyResolvedDurabilityProfile(&reopenOpts, ProfileCommandWALRelaxed)
+	restored, err := Open(reopenOpts)
+	if err != nil {
+		t.Fatalf("Open restored relaxed DB: %v", err)
+	}
+	defer restored.Close()
+
+	got1, err := restored.Get([]byte("k1"))
+	if err != nil || !bytes.Equal(got1, []byte("v1")) {
+		t.Fatalf("k1=(%q, %v) want (v1, nil)", got1, err)
+	}
+	got2, err := restored.Get([]byte("k2"))
+	if err != nil || !bytes.Equal(got2, []byte("v2")) {
+		t.Fatalf("k2=(%q, %v) want (v2, nil)", got2, err)
+	}
+}
+
+func TestPITRBackupRestoreEncryptedWALErrorWrapping(t *testing.T) {
+	dir := t.TempDir()
+	key1 := bytes.Repeat([]byte{0x11}, 32)
+	key2 := bytes.Repeat([]byte{0x22}, 32)
+	ring1, err := crypto.NewStaticKeyRing(1, map[uint32][]byte{1: key1})
+	if err != nil {
+		t.Fatalf("NewStaticKeyRing(1): %v", err)
+	}
+	wrongRing, err := crypto.NewStaticKeyRing(2, map[uint32][]byte{2: key2})
+	if err != nil {
+		t.Fatalf("NewStaticKeyRing(2): %v", err)
+	}
+
+	openOpts := Options{
+		Dir:               dir,
+		EncryptionKeyRing: ring1,
+	}
+	applyResolvedDurabilityProfile(&openOpts, ProfileCommandWALDurable)
+	database, err := Open(openOpts)
+	if err != nil {
+		t.Fatalf("Open encrypted DB: %v", err)
+	}
+	t.Cleanup(func() { _ = database.Close() })
+
+	lsn1 := writePITRTestBatch(t, database, map[string][]byte{"enc-k1": []byte("secret-v1")})
+	lsn2 := writePITRTestBatch(t, database, map[string][]byte{"enc-k2": []byte("secret-v2")})
+
+	archiveDir := filepath.Join(t.TempDir(), "archive-enc")
+	if _, err := ExportPITRBackup(database, archiveDir); err != nil {
+		t.Fatalf("ExportPITRBackup: %v", err)
+	}
+
+	_, err = RestorePITRBackup(archiveDir, filepath.Join(t.TempDir(), "restore-nil-key"), PITRRestoreOptions{
+		TargetLSN: lsn1,
+	})
+	if !errors.Is(err, ErrPITRCorruptWAL) || !errors.Is(err, crypto.ErrMissingKeyRing) {
+		t.Fatalf("nil-keyring restore err=%v want both ErrPITRCorruptWAL and crypto.ErrMissingKeyRing", err)
+	}
+
+	_, err = RestorePITRBackup(archiveDir, filepath.Join(t.TempDir(), "restore-wrong-key"), PITRRestoreOptions{
+		TargetLSN:         lsn2,
+		EncryptionKeyRing: wrongRing,
+	})
+	if !errors.Is(err, ErrPITRCorruptWAL) || !errors.Is(err, crypto.ErrKeyNotFound) {
+		t.Fatalf("wrong-keyring restore err=%v want both ErrPITRCorruptWAL and crypto.ErrKeyNotFound", err)
 	}
 }
 

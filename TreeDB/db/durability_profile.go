@@ -45,6 +45,31 @@ func (profile DurabilityProfile) OrdinaryAckClass() string {
 	}
 }
 
+func applyResolvedDurabilityProfile(opts *Options, profile DurabilityProfile) {
+	if opts == nil || profile == "" {
+		return
+	}
+	opts.ResolvedProfile = profile
+	switch profile {
+	case ProfileCommandWALDurable:
+		opts.CommandWAL = true
+		opts.Durability = DurabilityDurable
+		opts.ValueLog.ReadIntegrity = IntegrityVerify
+	case ProfileCommandWALRelaxed:
+		opts.CommandWAL = true
+		opts.Durability = DurabilityWALOnRelaxed
+		opts.ValueLog.ReadIntegrity = IntegrityVerify
+	case ProfileNoWALFast:
+		opts.CommandWAL = false
+		opts.Durability = DurabilityWALOffRelaxed
+		opts.ValueLog.ReadIntegrity = IntegrityVerify
+	case ProfileBenchUnsafe:
+		opts.CommandWAL = false
+		opts.Durability = DurabilityWALOffRelaxed
+		opts.UnsafeBenchmarkProfile = true
+	}
+}
+
 func validateResolvedDurabilityProfile(opts Options) error {
 	profile := opts.ResolvedProfile
 	if profile == "" {
