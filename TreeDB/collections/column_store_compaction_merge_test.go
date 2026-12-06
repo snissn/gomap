@@ -3,6 +3,7 @@ package collections
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -1097,5 +1098,253 @@ func TestInsertBatchTypedStorageSemanticStreamSinglePassDeclaredRows(t *testing.
 	}
 	if got, err := col.Get([]byte("sp-evt-bad")); err != nil || got != nil {
 		t.Fatalf("Get(sp-evt-bad) got=%q err=%v want nil, nil", got, err)
+	}
+}
+
+func TestMaterializeInsertOnlyWindowRowsDenseIDRangeParity(t *testing.T) {
+	const numBatches = 4
+	const rowsPerBatch = 512
+	const totalRows = numBatches * rowsPerBatch
+
+	dir := t.TempDir()
+	if err := backenddb.SaveFormatConfig(dir, backenddb.FormatConfig{RequiredFeatures: []string{backenddb.RequiredFeatureCommandWALV1}}); err != nil {
+		t.Fatalf("SaveFormatConfig: %v", err)
+	}
+	d, err := backenddb.Open(backenddb.Options{Dir: dir, DisableBackgroundPrune: true})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = d.Close() }()
+
+	mgr := NewCollectionManager(d)
+	cfg := typedColumnSortKeyConfig1948(typedColumnQ2ClickHouseSortKey1950())
+	cfg.Columns = append(cfg.Columns, ColumnStoreColumn{
+		Name:      "is_reply",
+		Path:      "is_reply",
+		ValueType: ColumnStoreValueBool,
+		Nullable:  true,
+		Owner:     TypedStorageOwnerColumnPart,
+	})
+	if _, err := mgr.CreateCollection(&CollectionMeta{Name: "events_dense_parity", Options: CollectionOptions{ColumnStore: cfg}}); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection("events_dense_parity")
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+
+	for batchIdx := 0; batchIdx < numBatches; batchIdx++ {
+		ids := make([][]byte, rowsPerBatch)
+		docs := make([][]byte, rowsPerBatch)
+		base := uint64(batchIdx * rowsPerBatch)
+		for r := 0; r < rowsPerBatch; r++ {
+			id := make([]byte, 8)
+			binary.BigEndian.PutUint64(id, base+uint64(r))
+			ids[r] = id
+			idx := int(base) + r
+			switch idx % 3 {
+			case 0:
+				docs[r] = []byte(fmt.Sprintf(
+					`{"time_us":%d,"kind":"commit","operation":"create","collection":"app.bsky.feed.col%d","did":"did:plc:user%04d","is_reply":%t}`,
+					1732200000000000+idx*1000, idx%4, idx%37, idx%2 == 0,
+				))
+			case 1:
+				docs[r] = []byte(fmt.Sprintf(
+					`{"time_us":%d,"kind":"commit","operation":"create","collection":"app.bsky.feed.col%d","did":"did:plc:user%04d","is_reply":null}`,
+					1732200000000000+idx*1000, idx%4, idx%37,
+				))
+			case 2:
+				docs[r] = []byte(fmt.Sprintf(
+					`{"time_us":%d,"kind":"commit","operation":"create","collection":"app.bsky.feed.col%d","did":"did:plc:user%04d"}`,
+					1732200000000000+idx*1000, idx%4, idx%37,
+				))
+			}
+		}
+		if _, err := col.InsertBatch(ids, docs); err != nil {
+			t.Fatalf("InsertBatch(%d): %v", batchIdx, err)
+		}
+	}
+
+	ctx := context.Background()
+	state, closeState, err := col.loadColumnStoreCompactionState(ctx)
+	if err != nil {
+		t.Fatalf("loadColumnStoreCompactionState: %v", err)
+	}
+	defer closeState()
+
+	genSet := make(map[uint64]struct{}, numBatches)
+	for _, rec := range state.records {
+		if !bytes.HasPrefix(rec.key, columnManifestPartRecordPrefixBytes) {
+			continue
+		}
+		part, err := decodeColumnManifestPartRecord(rec.value)
+		if err != nil {
+			t.Fatalf("decodeColumnManifestPartRecord: %v", err)
+		}
+		if part.AssetRef.Kind == ColumnAssetKindTCS1PartImage && part.Rows > 0 {
+			genSet[part.AssetRef.Generation] = struct{}{}
+		}
+	}
+	if len(genSet) != numBatches {
+		t.Fatalf("genSet=%d want %d", len(genSet), numBatches)
+	}
+
+	prevProcs := runtime.GOMAXPROCS(1)
+	defer runtime.GOMAXPROCS(prevProcs)
+	serialRows, serialBytes, err := col.materializeInsertOnlyWindowRows(ctx, state, genSet, ColumnAssetReadIntegrityVerify)
+	if err != nil {
+		t.Fatalf("serial materializeInsertOnlyWindowRows: %v", err)
+	}
+
+	parallelProcs := prevProcs
+	if parallelProcs < 4 {
+		parallelProcs = 4
+	}
+	runtime.GOMAXPROCS(parallelProcs)
+	parallelRows, parallelBytes, err := col.materializeInsertOnlyWindowRows(ctx, state, genSet, ColumnAssetReadIntegrityVerify)
+	if err != nil {
+		t.Fatalf("parallel materializeInsertOnlyWindowRows: %v", err)
+	}
+
+	if parallelBytes != serialBytes {
+		t.Fatalf("parallelBytes=%d want serialBytes=%d", parallelBytes, serialBytes)
+	}
+	if len(serialRows) != totalRows || len(parallelRows) != totalRows {
+		t.Fatalf("serialRows=%d parallelRows=%d want %d", len(serialRows), len(parallelRows), totalRows)
+	}
+	for i := 0; i < totalRows; i++ {
+		wantID := make([]byte, 8)
+		binary.BigEndian.PutUint64(wantID, uint64(i))
+		if !bytes.Equal(serialRows[i].ID, wantID) || !bytes.Equal(parallelRows[i].ID, wantID) {
+			t.Fatalf("row %d ID mismatch: serial=%x parallel=%x want=%x", i, serialRows[i].ID, parallelRows[i].ID, wantID)
+		}
+		if !reflect.DeepEqual(parallelRows[i].Values, serialRows[i].Values) {
+			t.Fatalf("row %d Values mismatch:\nparallel=%+v\nserial=%+v", i, parallelRows[i].Values, serialRows[i].Values)
+		}
+		// Verify nullable bool column (last column) matches present/null/omitted semantics.
+		isReply := serialRows[i].Values[len(serialRows[i].Values)-1]
+		switch i % 3 {
+		case 0:
+			if !isReply.Present || isReply.Null || isReply.Bool != (i%2 == 0) {
+				t.Fatalf("row %d is_reply=%+v want present=%v", i, isReply, i%2 == 0)
+			}
+		case 1:
+			if !isReply.Present || !isReply.Null {
+				t.Fatalf("row %d is_reply=%+v want explicit null", i, isReply)
+			}
+		case 2:
+			if isReply.Present || !isReply.Null {
+				t.Fatalf("row %d is_reply=%+v want omitted default", i, isReply)
+			}
+		}
+	}
+
+	cancelCtx, cancel := context.WithCancel(ctx)
+	cancel()
+	if _, _, err := col.materializeInsertOnlyWindowRows(cancelCtx, state, genSet, ColumnAssetReadIntegrityVerify); !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancelled materializeInsertOnlyWindowRows err=%v want context.Canceled", err)
+	}
+}
+
+func BenchmarkInsertOnlyWindowMaterializeDenseIDRange(b *testing.B) {
+	const numBatches = 8
+	const rowsPerBatch = 16384
+	const totalRows = numBatches * rowsPerBatch
+
+	dir := b.TempDir()
+	if err := backenddb.SaveFormatConfig(dir, backenddb.FormatConfig{RequiredFeatures: []string{backenddb.RequiredFeatureCommandWALV1}}); err != nil {
+		b.Fatalf("SaveFormatConfig: %v", err)
+	}
+	d, err := backenddb.Open(backenddb.Options{Dir: dir, DisableBackgroundPrune: true})
+	if err != nil {
+		b.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = d.Close() }()
+
+	mgr := NewCollectionManager(d)
+	cfg := typedColumnSortKeyConfig1948(typedColumnQ2ClickHouseSortKey1950())
+	cfg.Columns = append(cfg.Columns, ColumnStoreColumn{
+		Name:      "is_reply",
+		Path:      "is_reply",
+		ValueType: ColumnStoreValueBool,
+		Nullable:  true,
+		Owner:     TypedStorageOwnerColumnPart,
+	})
+	if _, err := mgr.CreateCollection(&CollectionMeta{Name: "events_dense", Options: CollectionOptions{ColumnStore: cfg}}); err != nil {
+		b.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection("events_dense")
+	if err != nil {
+		b.Fatalf("OpenCollection: %v", err)
+	}
+
+	ids := make([][]byte, rowsPerBatch)
+	docs := make([][]byte, rowsPerBatch)
+	for batchIdx := 0; batchIdx < numBatches; batchIdx++ {
+		base := uint64(batchIdx * rowsPerBatch)
+		for r := 0; r < rowsPerBatch; r++ {
+			id := make([]byte, 8)
+			binary.BigEndian.PutUint64(id, base+uint64(r))
+			ids[r] = id
+			idx := int(base) + r
+			docs[r] = []byte(fmt.Sprintf(
+				`{"time_us":%d,"kind":"commit","operation":"create","collection":"app.bsky.feed.col%d","did":"did:plc:user%04d","is_reply":%t}`,
+				1732200000000000+idx*1000,
+				idx%4,
+				idx%512,
+				idx%2 == 0,
+			))
+		}
+		if _, err := col.InsertBatch(ids, docs); err != nil {
+			b.Fatalf("InsertBatch(%d): %v", batchIdx, err)
+		}
+	}
+
+	ctx := context.Background()
+	state, closeState, err := col.loadColumnStoreCompactionState(ctx)
+	if err != nil {
+		b.Fatalf("loadColumnStoreCompactionState: %v", err)
+	}
+	defer closeState()
+
+	genSet := make(map[uint64]struct{}, numBatches)
+	for _, rec := range state.records {
+		if !bytes.HasPrefix(rec.key, columnManifestPartRecordPrefixBytes) {
+			continue
+		}
+		part, err := decodeColumnManifestPartRecord(rec.value)
+		if err != nil {
+			b.Fatalf("decodeColumnManifestPartRecord: %v", err)
+		}
+		if part.AssetRef.Kind == ColumnAssetKindTCS1PartImage && part.Rows > 0 {
+			genSet[part.AssetRef.Generation] = struct{}{}
+		}
+	}
+	if len(genSet) != numBatches {
+		b.Fatalf("genSet=%d want %d", len(genSet), numBatches)
+	}
+
+	defaultProcs := runtime.GOMAXPROCS(0)
+	for _, procs := range []int{1, defaultProcs} {
+		if procs < 1 {
+			continue
+		}
+		b.Run(fmt.Sprintf("GOMAXPROCS_%d", procs), func(b *testing.B) {
+			prev := runtime.GOMAXPROCS(procs)
+			defer runtime.GOMAXPROCS(prev)
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				rows, slabs, _, err := col.materializeInsertOnlyWindowRowsWithSlabs(ctx, state, genSet, ColumnAssetReadIntegrityVerify)
+				if err != nil {
+					b.Fatalf("materializeInsertOnlyWindowRowsWithSlabs: %v", err)
+				}
+				if len(rows) != totalRows {
+					b.Fatalf("rows=%d want %d", len(rows), totalRows)
+				}
+				releaseColumnDeclaredValueSlabs(slabs)
+			}
+			b.ReportMetric(float64(totalRows*b.N)/b.Elapsed().Seconds(), "rows/s")
+		})
 	}
 }

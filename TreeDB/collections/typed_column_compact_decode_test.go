@@ -119,6 +119,129 @@ func TestTypedColumnCompactPartParityAndReuse(t *testing.T) {
 	}
 }
 
+func TestTypedColumnCompactPartWriteColumnRangeZeroedParity(t *testing.T) {
+	fields := []TypedStorageField{
+		{Name: "id_num", Path: "id_num", ValueType: "int64", Nullable: false, Owner: TypedStorageOwnerColumnPart},
+		{Name: "kind", Path: "kind", ValueType: "string", Nullable: true, Owner: TypedStorageOwnerColumnPart},
+		{Name: "did", Path: "did", ValueType: "string", Nullable: false, Owner: TypedStorageOwnerColumnPart},
+		{Name: "flag", Path: "flag", ValueType: "bool", Nullable: true, Owner: TypedStorageOwnerColumnPart},
+		{Name: "dense_flag", Path: "dense_flag", ValueType: "bool", Nullable: false, Owner: TypedStorageOwnerColumnPart},
+		{Name: "score", Path: "score", ValueType: "double", Nullable: true, Owner: TypedStorageOwnerColumnPart},
+		{Name: "opt_num", Path: "opt_num", ValueType: "int64", Nullable: true, Owner: TypedStorageOwnerColumnPart},
+	}
+
+	buildPart := func(t *testing.T, rowCount int, sortByDid bool, useValuesByCode bool) *typedColumnAdapterPart {
+		t.Helper()
+		rows := make([]typedColumnAdapterRow, rowCount)
+		for i := 0; i < rowCount; i++ {
+			vals := map[string]columnDeclaredValue{
+				"id_num":     {Type: "int64", Present: true, Int64: int64(5000 + i)},
+				"did":        {Type: "string", Present: true, String: fmt.Sprintf("did:plc:bulk-%03d", (rowCount-1-i)%23)},
+				"dense_flag": {Type: "bool", Present: true, Bool: i%2 == 1},
+			}
+			switch i % 3 {
+			case 0:
+				vals["kind"] = columnDeclaredValue{Type: "string", Present: true, String: fmt.Sprintf("commit-%d", i%7)}
+				vals["flag"] = columnDeclaredValue{Type: "bool", Present: true, Bool: i%2 == 0}
+				vals["score"] = columnDeclaredValue{Type: "double", Present: true, Double: float64(i) * 0.75}
+				vals["opt_num"] = columnDeclaredValue{Type: "int64", Present: true, Int64: int64(-i * 11)}
+			case 1:
+				vals["kind"] = columnDeclaredValue{Type: "string", Present: true, Null: true}
+				vals["flag"] = columnDeclaredValue{Type: "bool", Present: true, Null: true}
+				vals["score"] = columnDeclaredValue{Type: "double", Present: true, Null: true}
+				vals["opt_num"] = columnDeclaredValue{Type: "int64", Present: true, Null: true}
+			case 2:
+				vals["kind"] = columnDeclaredValue{Type: "string", Present: false, Null: true}
+				vals["flag"] = columnDeclaredValue{Type: "bool", Present: false, Null: true}
+				vals["score"] = columnDeclaredValue{Type: "double", Present: false, Null: true}
+				vals["opt_num"] = columnDeclaredValue{Type: "int64", Present: false, Null: true}
+			}
+			rows[i] = typedColumnAdapterRow{PrimaryID: int64(i), Values: vals}
+		}
+		opts := typedColumnAdapterOptions{Fields: fields, SchemaVersion: 1}
+		if sortByDid {
+			opts.SortKey = []ColumnSortKey{{Column: "did", Direction: ColumnSortAscending}}
+		}
+		built, err := buildTypedColumnAdapterPart(opts, rows)
+		if err != nil {
+			t.Fatalf("buildTypedColumnAdapterPart: %v", err)
+		}
+		img, err := built.buildImage()
+		if err != nil {
+			t.Fatalf("buildImage: %v", err)
+		}
+		readOpts := typedColumnAdapterOptions{Fields: fields, SchemaVersion: 1}
+		if useValuesByCode {
+			readOpts.DictionaryModes = typedColumnValuesByCodeDictionaryModes(fields)
+		}
+		part, err := typedColumnAdapterPartFromBytesForReconstruction(readOpts, img.Bytes)
+		if err != nil {
+			t.Fatalf("typedColumnAdapterPartFromBytesForReconstruction: %v", err)
+		}
+		return part
+	}
+
+	var compact typedColumnCompactPart
+	numCols := len(fields)
+	for _, tc := range []struct {
+		name            string
+		rows            int
+		sortByDid       bool
+		useValuesByCode bool
+	}{
+		{name: "identity_dictByCode", rows: 530, sortByDid: false, useValuesByCode: true},
+		{name: "sorted_dictByCode", rows: 530, sortByDid: true, useValuesByCode: true},
+		{name: "identity_revDict", rows: 137, sortByDid: false, useValuesByCode: false},
+		{name: "sorted_revDict", rows: 137, sortByDid: true, useValuesByCode: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			part := buildPart(t, tc.rows, tc.sortByDid, tc.useValuesByCode)
+			if err := compact.decodeFromPart(part, true); err != nil {
+				t.Fatalf("decodeFromPart: %v", err)
+			}
+			defer compact.resetRefs()
+
+			want := make([]columnDeclaredValue, tc.rows*numCols)
+			for r := 0; r < tc.rows; r++ {
+				partRow, err := compact.resolveRow(r)
+				if err != nil {
+					t.Fatalf("resolveRow(%d): %v", r, err)
+				}
+				for c := 0; c < numCols; c++ {
+					if err := compact.writeValueAt(c, partRow, &want[r*numCols+c]); err != nil {
+						t.Fatalf("writeValueAt(row=%d, col=%d): %v", r, c, err)
+					}
+				}
+			}
+
+			got := make([]columnDeclaredValue, tc.rows*numCols)
+			const tileRows = 64
+			for tileStart := 0; tileStart < tc.rows; tileStart += tileRows {
+				tileLen := tc.rows - tileStart
+				if tileLen > tileRows {
+					tileLen = tileRows
+				}
+				tileDst := got[tileStart*numCols : (tileStart+tileLen)*numCols]
+				for c := 0; c < numCols; c++ {
+					if err := compact.writeColumnRangeZeroed(c, tileStart, tileLen, tileDst, c, numCols); err != nil {
+						t.Fatalf("writeColumnRangeZeroed(col=%d, start=%d, len=%d): %v", c, tileStart, tileLen, err)
+					}
+				}
+			}
+
+			if !reflect.DeepEqual(got, want) {
+				for r := 0; r < tc.rows; r++ {
+					gotRow := got[r*numCols : (r+1)*numCols]
+					wantRow := want[r*numCols : (r+1)*numCols]
+					if !reflect.DeepEqual(gotRow, wantRow) {
+						t.Fatalf("row %d mismatch:\ngot:  %+v\nwant: %+v", r, gotRow, wantRow)
+					}
+				}
+			}
+		})
+	}
+}
+
 func TestColumnDeclaredValueSlabPoolReuseAndClear(t *testing.T) {
 	// Size > legacy 25000 cap (e.g., 40960 = 4096 rows * 10 cols) must be cleared on release.
 	const n = 40960
@@ -226,6 +349,33 @@ func BenchmarkTypedColumnCompactPartDecodeAndMaterialize(b *testing.B) {
 				for c := range fields {
 					if err := compact.writeValueAt(c, partRow, &dst[base+c]); err != nil {
 						b.Fatalf("writeValueAt: %v", err)
+					}
+				}
+			}
+			compact.resetRefs()
+		}
+	})
+
+	b.Run("CompactPartDecodeAndWriteColumnRangeZeroed", func(b *testing.B) {
+		var compact typedColumnCompactPart
+		numCols := len(fields)
+		const tileRows = 256
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			clear(dst)
+			if err := compact.decodeFromPart(part, true); err != nil {
+				b.Fatalf("decodeFromPart: %v", err)
+			}
+			for tileStart := 0; tileStart < rowCount; tileStart += tileRows {
+				tileLen := rowCount - tileStart
+				if tileLen > tileRows {
+					tileLen = tileRows
+				}
+				tileDst := dst[tileStart*numCols : (tileStart+tileLen)*numCols]
+				for c := 0; c < numCols; c++ {
+					if err := compact.writeColumnRangeZeroed(c, tileStart, tileLen, tileDst, c, numCols); err != nil {
+						b.Fatalf("writeColumnRangeZeroed: %v", err)
 					}
 				}
 			}
