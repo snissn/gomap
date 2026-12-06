@@ -421,8 +421,8 @@ func (ec *extendedExecCtx) evalSelect(stmt *SelectStmt, outer *outerScope) (*mem
 		}
 	}
 
-	// 2b. Apply UNNEST if present (before JOIN, WHERE, GROUP BY, windows, and projection).
-	if stmt.Unnest != nil {
+	// 2b. Apply pre-JOIN UNNEST if present.
+	if stmt.Unnest != nil && !stmt.Unnest.AfterJoin {
 		src, err = ec.applyMemUnnest(src, stmt.Unnest)
 		if err != nil {
 			return nil, err
@@ -440,6 +440,14 @@ func (ec *extendedExecCtx) evalSelect(stmt *SelectStmt, outer *outerScope) (*mem
 			return nil, err
 		}
 		src, err = ec.execMemJoin(src, primaryAlias, stmt.From.Name, rightTbl, rightAlias, stmt.Join)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	// 3b. Apply post-JOIN UNNEST if present (so UNNEST can reference joined table columns).
+	if stmt.Unnest != nil && stmt.Unnest.AfterJoin {
+		src, err = ec.applyMemUnnest(src, stmt.Unnest)
 		if err != nil {
 			return nil, err
 		}

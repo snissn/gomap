@@ -2926,4 +2926,33 @@ func TestSQLDialect_Round7Regressions(t *testing.T) {
 	if len(aggIDs) != 2 || aggIDs[0] != 1 || aggIDs[1] != 2 {
 		t.Fatalf("correlated aggregate EXISTS with local CTE got %v, want [1 2]", aggIDs)
 	}
+
+	// Round 23: post-JOIN UNNEST referencing right-hand table column (Codex 4816892671).
+	if _, err := mgr.CreateCollection(&collections.CollectionMeta{Name: "r23_u_tags"}); err != nil {
+		t.Fatalf("CreateCollection r23_u_tags: %v", err)
+	}
+	uTagCol, err := mgr.OpenCollection("r23_u_tags")
+	if err != nil {
+		t.Fatalf("OpenCollection r23_u_tags: %v", err)
+	}
+	if _, err := uTagCol.Insert([]byte("u1"), []byte(`{"id":1,"tags":["alpha","beta"]}`)); err != nil {
+		t.Fatalf("Insert u1: %v", err)
+	}
+	juRows, err := db.Query(`SELECT tag, ROW_NUMBER() OVER (ORDER BY tag) FROM t_corr_derived t JOIN r23_u_tags u ON t.id = u.id CROSS JOIN UNNEST(u.tags) AS tag ORDER BY tag`)
+	if err != nil {
+		t.Fatalf("post-JOIN UNNEST: %v", err)
+	}
+	defer func() { _ = juRows.Close() }()
+	var juGot []string
+	for juRows.Next() {
+		var tag string
+		var rn int64
+		if err := juRows.Scan(&tag, &rn); err != nil {
+			t.Fatalf("scan post-JOIN UNNEST: %v", err)
+		}
+		juGot = append(juGot, fmt.Sprintf("%s:%d", tag, rn))
+	}
+	if strings.Join(juGot, ",") != "alpha:1,beta:2" {
+		t.Fatalf("post-JOIN UNNEST got %v, want [alpha:1 beta:2]", juGot)
+	}
 }

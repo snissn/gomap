@@ -78,8 +78,9 @@ type TableRef struct {
 
 // UnnestClause represents [CROSS JOIN | ,] UNNEST(path) [AS alias].
 type UnnestClause struct {
-	Path  string
-	Alias string
+	Path      string
+	Alias     string
+	AfterJoin bool
 }
 
 // JoinClause represents [INNER | LEFT [OUTER] | RIGHT [OUTER] | FULL [OUTER]] JOIN table [AS alias] ON left = right.

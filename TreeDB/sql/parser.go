@@ -498,6 +498,7 @@ func (p *parser) parseSelect() (*SelectStmt, error) {
 				if stmt.Unnest != nil {
 					return nil, fmt.Errorf("%w: multiple UNNEST clauses are not supported", ErrUnsupportedSQL)
 				}
+				u.AfterJoin = stmt.Join != nil
 				stmt.Unnest = u
 
 			case TokCross:
@@ -515,6 +516,7 @@ func (p *parser) parseSelect() (*SelectStmt, error) {
 				if stmt.Unnest != nil {
 					return nil, fmt.Errorf("%w: multiple UNNEST clauses are not supported", ErrUnsupportedSQL)
 				}
+				u.AfterJoin = stmt.Join != nil
 				stmt.Unnest = u
 
 			case TokUnnest:
@@ -525,6 +527,7 @@ func (p *parser) parseSelect() (*SelectStmt, error) {
 				if stmt.Unnest != nil {
 					return nil, fmt.Errorf("%w: multiple UNNEST clauses are not supported", ErrUnsupportedSQL)
 				}
+				u.AfterJoin = stmt.Join != nil
 				stmt.Unnest = u
 
 			case TokInner, TokLeft, TokRight, TokFull, TokJoin:
