@@ -6112,3 +6112,178 @@ func TestCommandWALDurableOrderedRootPublishDefersLeafManifestAndLenidxSync(t *t
 		t.Fatalf("Checkpoint synced %d deferred advisory .lenidx files, want >= 1", got)
 	}
 }
+
+func TestCommandWALPublishDrainsPredecessorDurablePublishBeforeSamplingBaseSeq(t *testing.T) {
+	subtests := []struct {
+		name      string
+		fgPublish func(t *testing.T, database *DB) error
+		verify    func(t *testing.T, database *DB)
+	}{
+		{
+			name: "context_serialized",
+			fgPublish: func(t *testing.T, database *DB) error {
+				intent := mustRawKVCommandWALIntent(t, database, "cmd/fg-context", "v")
+				_, _, err := database.PublishOrderedRootDeltaBatchGroupWithCommandWALContextAndSystemDeltaBuilder(
+					nil,
+					intent,
+					func(_ CommandWALPublishContext, _ []uint64) (iterator.UnsafeIterator, error) {
+						return mustFrozenSystemMemtable(t, "sys/fg-context", "fg-ok").NewIterator(nil, nil), nil
+					},
+				)
+				return err
+			},
+			verify: func(t *testing.T, database *DB) {
+				snap := database.AcquireSnapshot()
+				if snap == nil {
+					t.Fatal("snapshot is nil")
+				}
+				defer func() { _ = snap.Close() }()
+				state, ok := snap.StateToken()
+				if !ok {
+					t.Fatal("snapshot state unavailable")
+				}
+				entry, err := snap.GetEntryAtRoot(state.SystemRootPageID, []byte("sys/fg-context"))
+				if err != nil || string(entry.Value) != "fg-ok" {
+					t.Fatalf("sys/fg-context=%q err=%v want fg-ok", string(entry.Value), err)
+				}
+			},
+		},
+		{
+			name: "group_serialized",
+			fgPublish: func(t *testing.T, database *DB) error {
+				intent := mustRawKVCommandWALIntent(t, database, "cmd/fg-group", "v")
+				_, _, err := database.PublishOrderedRootDeltaGroupWithCommandWALAndSystemDeltaBuilder(
+					nil,
+					intent,
+					func(_ []uint64) (iterator.UnsafeIterator, error) {
+						return mustFrozenSystemMemtable(t, "sys/fg-group", "fg-group-ok").NewIterator(nil, nil), nil
+					},
+				)
+				return err
+			},
+			verify: func(t *testing.T, database *DB) {
+				snap := database.AcquireSnapshot()
+				if snap == nil {
+					t.Fatal("snapshot is nil")
+				}
+				defer func() { _ = snap.Close() }()
+				state, ok := snap.StateToken()
+				if !ok {
+					t.Fatal("snapshot state unavailable")
+				}
+				entry, err := snap.GetEntryAtRoot(state.SystemRootPageID, []byte("sys/fg-group"))
+				if err != nil || string(entry.Value) != "fg-group-ok" {
+					t.Fatalf("sys/fg-group=%q err=%v want fg-group-ok", string(entry.Value), err)
+				}
+			},
+		},
+		{
+			name: "raw_batch_write_sync",
+			fgPublish: func(t *testing.T, database *DB) error {
+				b := database.NewBatch()
+				defer func() { _ = b.Close() }()
+				if err := b.Set([]byte("fg-raw-key"), []byte("fg-raw-val")); err != nil {
+					return err
+				}
+				return b.WriteSync()
+			},
+			verify: func(t *testing.T, database *DB) {
+				got, err := database.Get([]byte("fg-raw-key"))
+				if err != nil || string(got) != "fg-raw-val" {
+					t.Fatalf("fg-raw-key=%q err=%v want fg-raw-val", string(got), err)
+				}
+			},
+		},
+	}
+
+	for _, tc := range subtests {
+		t.Run(tc.name, func(t *testing.T) {
+			database, err := Open(Options{
+				Dir:             t.TempDir(),
+				CommandWAL:      true,
+				ResolvedProfile: ProfileCommandWALDurable,
+				Durability:      DurabilityDurable,
+			})
+			if err != nil {
+				t.Fatalf("open db: %v", err)
+			}
+			defer func() { _ = database.Close() }()
+
+			// Seed initial state so system and user roots exist.
+			if err := database.SetSync([]byte("seed"), []byte("0")); err != nil {
+				t.Fatalf("seed SetSync: %v", err)
+			}
+
+			// Simulate a background storage maintenance publication that releases
+			// writeMu via finalizeCommitReleasingRootSerialization while holding
+			// durablePublishMu to install CommitSeq = base+1.
+			predReleased := make(chan struct{})
+			releasePred := make(chan struct{})
+			var predOnce sync.Once
+			database.testAfterFinalizeRootSerializationReleaseHook = func() {
+				predOnce.Do(func() {
+					close(predReleased)
+					<-releasePred
+				})
+			}
+
+			predErr := make(chan error, 1)
+			go func() {
+				// Direct system-KV maintenance publication does not take
+				// commandWALRawPublishMu, mirroring background storage maintenance
+				// commits (ValueLogRewriteOnline, LeafGenerationPack, overlay/system GC).
+				_, _, _, _, _, err := database.applySystemOpsDirectWithCommitSeqGuard(
+					[]SystemKVOp{{Key: []byte("sys/bg-maint"), Value: []byte("bg-ok")}},
+					false, false, 0, 0, nil, nil, false,
+				)
+				predErr <- err
+			}()
+
+			select {
+			case <-predReleased:
+			case err := <-predErr:
+				t.Fatalf("predecessor publication exited before releasing root serialization: %v", err)
+			case <-time.After(5 * time.Second):
+				t.Fatal("predecessor publication did not release root serialization")
+			}
+
+			fgErr := make(chan error, 1)
+			go func() {
+				fgErr <- tc.fgPublish(t, database)
+			}()
+
+			// Give the foreground Command WAL writer time to acquire writeMu/commitMu
+			// and block on the durablePublishMu barrier before releasing the predecessor.
+			time.Sleep(30 * time.Millisecond)
+			close(releasePred)
+
+			if err := <-predErr; err != nil {
+				t.Fatalf("predecessor publication failed: %v", err)
+			}
+			if err := <-fgErr; err != nil {
+				t.Fatalf("foreground command-WAL publication failed (want nil, no stale-base/poison): %v", err)
+			}
+
+			// Prove the DB handle is not poisoned by performing another durable write.
+			if err := database.SetSync([]byte("post-check"), []byte("ok")); err != nil {
+				t.Fatalf("post-check SetSync failed (DB poisoned?): %v", err)
+			}
+
+			tc.verify(t, database)
+			snap := database.AcquireSnapshot()
+			if snap == nil {
+				t.Fatal("snapshot is nil")
+			}
+			state, ok := snap.StateToken()
+			if !ok {
+				_ = snap.Close()
+				t.Fatal("snapshot state unavailable")
+			}
+			entry, err := snap.GetEntryAtRoot(state.SystemRootPageID, []byte("sys/bg-maint"))
+			_ = snap.Close()
+			if err != nil || string(entry.Value) != "bg-ok" {
+				t.Fatalf("sys/bg-maint=%q err=%v want bg-ok", string(entry.Value), err)
+			}
+		})
+	}
+}

@@ -3039,6 +3039,11 @@ func (db *DB) applyRewriteSwapBatchSerializedWithOwner(swaps []rewriteSwap, sync
 			db.writeMu.Unlock()
 		}
 	}()
+	// Drain any predecessor still installing visible state under
+	// durablePublishMu after releasing writeMu so baseSeq stays current through
+	// finalization.
+	db.durablePublishMu.Lock()
+	db.durablePublishMu.Unlock()
 
 	idx := db.idx.Load()
 	if idx == nil {

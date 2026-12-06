@@ -3102,6 +3102,15 @@ func (db *DB) publishOrderedRootDeltaGroupWithSystemDeltaBuilderWithMaintenanceP
 	orderedConsumed := make([]bool, len(ordered))
 	defer closeUnconsumedOrderedRootDeltaPublishIterators(ordered, orderedConsumed)
 	defer finishPublish()
+	if commandWALIntent != nil || storageMaintenance {
+		// Drain any predecessor that already released writeMu/commitMu via
+		// finalizeCommitReleasingRootSerialization while still installing
+		// visible state under durablePublishMu. Because writeMu is held
+		// exclusively, no new publisher can enter durablePublishMu until this
+		// publication finalizes, preventing post-WAL-append stale-base failures.
+		db.durablePublishMu.Lock()
+		db.durablePublishMu.Unlock()
+	}
 	if err = db.checkWriteAdmissionLocked(); err != nil {
 		return 0, nil, preApplyErr(err)
 	}
@@ -4010,6 +4019,13 @@ func (db *DB) publishOrderedRootDeltaBatchGroupWithSystemDeltaBuilderSerialized(
 		db.observeOrderedRootDeltaGroupPublish(wait, hold, rootsObserved, phaseStats, err)
 	}
 	defer finishPublish()
+	if commandWALIntent != nil {
+		// Drain any predecessor still installing visible state under
+		// durablePublishMu after releasing writeMu/commitMu so baseSeq cannot
+		// advance between Command WAL append and finalization.
+		db.durablePublishMu.Lock()
+		db.durablePublishMu.Unlock()
+	}
 	if err = db.checkWriteAdmissionLocked(); err != nil {
 		return 0, nil, err
 	}
@@ -4270,6 +4286,13 @@ func (db *DB) publishOrderedRootDeltaBatchGroupWithCommandWALContextAndSystemDel
 		db.observeOrderedRootDeltaGroupPublish(wait, hold, rootsObserved, phaseStats, err)
 	}
 	defer finishPublish()
+	// Drain any predecessor that already released writeMu/commitMu via
+	// finalizeCommitReleasingRootSerialization while still installing visible
+	// state under durablePublishMu. Because writeMu is held exclusively, no new
+	// publisher can enter durablePublishMu until this publication finalizes,
+	// preventing post-WAL-append errDurableRootCandidateStale / ErrCommitAmbiguous.
+	db.durablePublishMu.Lock()
+	db.durablePublishMu.Unlock()
 	if err = db.checkWriteAdmissionLocked(); err != nil {
 		return 0, nil, err
 	}

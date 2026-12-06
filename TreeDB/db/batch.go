@@ -548,6 +548,13 @@ func (b *Batch) writeOptimistic(sync bool, intent *commandWALBatchIntent, maxEnt
 	b.db.commitMu.Lock()
 	b.db.observeFlushApplyCommitWait(time.Since(commitWaitStart))
 	guardedPublishStart := time.Now()
+	if intent != nil {
+		// Drain any predecessor still installing visible state under
+		// durablePublishMu after releasing commitMu/writeMu so a stale base
+		// triggers a clean pre-append retry instead of poisoning the Command WAL.
+		b.db.durablePublishMu.Lock()
+		b.db.durablePublishMu.Unlock()
+	}
 	b.db.mu.RLock()
 	currentRoot = b.db.meta.UserRootPageID
 	currentSeq = b.db.meta.CommitSeq
