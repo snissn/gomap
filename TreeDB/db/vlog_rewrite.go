@@ -3039,11 +3039,17 @@ func (db *DB) applyRewriteSwapBatchSerializedWithOwner(swaps []rewriteSwap, sync
 			db.writeMu.Unlock()
 		}
 	}()
+	if err := db.checkWriteAdmissionLocked(); err != nil {
+		return err
+	}
 	// Drain any predecessor still installing visible state under
-	// durablePublishMu after releasing writeMu so baseSeq stays current through
-	// finalization.
+	// durablePublishMu after releasing writeMu. Run after
+	// checkWriteAdmissionLocked so online vacuum cutover cannot deadlock.
 	db.durablePublishMu.Lock()
 	db.durablePublishMu.Unlock()
+	if err := db.publicationPoisonedError(); err != nil {
+		return err
+	}
 
 	idx := db.idx.Load()
 	if idx == nil {
