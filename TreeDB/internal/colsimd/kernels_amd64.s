@@ -601,6 +601,178 @@ feq3_avx2_done:
 	VZEROUPPER
 	RET
 
+// func filterEq2Uint8IndicesMaskedAVX2(v0, v1 *byte, c0, c1 uint64, abs0, abs1 *byte, start, rows int, dst *int, limit int) (int, int)
+TEXT ·filterEq2Uint8IndicesMaskedAVX2(SB), NOSPLIT, $0-96
+	MOVQ v0+0(FP), SI
+	MOVQ v1+8(FP), R12
+	MOVQ c0+16(FP), AX
+	MOVQ c1+24(FP), DX
+	MOVQ start+48(FP), R8        // row (8-row aligned)
+	MOVQ rows+56(FP), R9
+	MOVQ dst+64(FP), DI
+	MOVQ limit+72(FP), R10
+	XORQ R11, R11                // n
+
+	ADDQ R8, SI
+	ADDQ R8, R12
+	SUBQ $32, R9
+	SUBQ $32, R10
+
+	MOVQ AX, X0
+	VPBROADCASTB X0, Y0
+	MOVQ DX, X1
+	VPBROADCASTB X1, Y1
+
+feq2m_avx2_loop:
+	CMPQ R8, R9
+	JG feq2m_avx2_done
+	CMPQ R11, R10
+	JG feq2m_avx2_done
+
+	VMOVDQU (SI), Y2
+	VMOVDQU (R12), Y3
+	VPCMPEQB Y0, Y2, Y2
+	VPCMPEQB Y1, Y3, Y3
+	VPAND Y3, Y2, Y2
+	VPMOVMSKB Y2, AX
+	TESTL AX, AX
+	JZ feq2m_avx2_next
+
+	MOVQ R8, BX
+	SHRQ $3, BX
+	MOVQ abs0+32(FP), DX
+	TESTQ DX, DX
+	JZ feq2m_avx2_no_abs0
+	MOVL (DX)(BX*1), DX
+	NOTL DX
+	ANDL DX, AX
+feq2m_avx2_no_abs0:
+	MOVQ abs1+40(FP), DX
+	TESTQ DX, DX
+	JZ feq2m_avx2_no_abs1
+	MOVL (DX)(BX*1), DX
+	NOTL DX
+	ANDL DX, AX
+feq2m_avx2_no_abs1:
+	TESTL AX, AX
+	JZ feq2m_avx2_next
+
+feq2m_avx2_bits:
+	BSFL AX, CX
+	LEAQ (R8)(CX*1), DX
+	MOVQ DX, (DI)
+	ADDQ $8, DI
+	INCQ R11
+	LEAL -1(AX), BX
+	ANDL BX, AX
+	JNZ feq2m_avx2_bits
+
+feq2m_avx2_next:
+	ADDQ $32, SI
+	ADDQ $32, R12
+	ADDQ $32, R8
+	JMP feq2m_avx2_loop
+
+feq2m_avx2_done:
+	MOVQ R8, ret+80(FP)
+	MOVQ R11, ret1+88(FP)
+	VZEROUPPER
+	RET
+
+// func filterEq3Uint8IndicesMaskedAVX2(v0, v1, v2 *byte, c0, c1, c2 uint64, abs0, abs1, abs2 *byte, start, rows int, dst *int, limit int) (int, int)
+TEXT ·filterEq3Uint8IndicesMaskedAVX2(SB), NOSPLIT, $0-120
+	MOVQ v0+0(FP), SI
+	MOVQ v1+8(FP), R12
+	MOVQ v2+16(FP), R13
+	MOVQ c0+24(FP), AX
+	MOVQ c1+32(FP), DX
+	MOVQ c2+40(FP), CX
+	MOVQ start+72(FP), R8        // row (8-row aligned)
+	MOVQ rows+80(FP), R9
+	MOVQ dst+88(FP), DI
+	MOVQ limit+96(FP), R10
+	XORQ R11, R11                // n
+
+	ADDQ R8, SI
+	ADDQ R8, R12
+	ADDQ R8, R13
+	SUBQ $32, R9
+	SUBQ $32, R10
+
+	MOVQ AX, X0
+	VPBROADCASTB X0, Y0
+	MOVQ DX, X1
+	VPBROADCASTB X1, Y1
+	MOVQ CX, X2
+	VPBROADCASTB X2, Y2
+
+feq3m_avx2_loop:
+	CMPQ R8, R9
+	JG feq3m_avx2_done
+	CMPQ R11, R10
+	JG feq3m_avx2_done
+
+	VMOVDQU (SI), Y3
+	VMOVDQU (R12), Y4
+	VMOVDQU (R13), Y5
+	VPCMPEQB Y0, Y3, Y3
+	VPCMPEQB Y1, Y4, Y4
+	VPCMPEQB Y2, Y5, Y5
+	VPAND Y4, Y3, Y3
+	VPAND Y5, Y3, Y3
+	VPMOVMSKB Y3, AX
+	TESTL AX, AX
+	JZ feq3m_avx2_next
+
+	MOVQ R8, BX
+	SHRQ $3, BX
+	MOVQ abs0+48(FP), DX
+	TESTQ DX, DX
+	JZ feq3m_avx2_no_abs0
+	MOVL (DX)(BX*1), DX
+	NOTL DX
+	ANDL DX, AX
+feq3m_avx2_no_abs0:
+	MOVQ abs1+56(FP), DX
+	TESTQ DX, DX
+	JZ feq3m_avx2_no_abs1
+	MOVL (DX)(BX*1), DX
+	NOTL DX
+	ANDL DX, AX
+feq3m_avx2_no_abs1:
+	MOVQ abs2+64(FP), DX
+	TESTQ DX, DX
+	JZ feq3m_avx2_no_abs2
+	MOVL (DX)(BX*1), DX
+	NOTL DX
+	ANDL DX, AX
+feq3m_avx2_no_abs2:
+	TESTL AX, AX
+	JZ feq3m_avx2_next
+
+feq3m_avx2_bits:
+	BSFL AX, CX
+	LEAQ (R8)(CX*1), DX
+	MOVQ DX, (DI)
+	ADDQ $8, DI
+	INCQ R11
+	LEAL -1(AX), BX
+	ANDL BX, AX
+	JNZ feq3m_avx2_bits
+
+feq3m_avx2_next:
+	ADDQ $32, SI
+	ADDQ $32, R12
+	ADDQ $32, R13
+	ADDQ $32, R8
+	JMP feq3m_avx2_loop
+
+feq3m_avx2_done:
+	MOVQ R8, ret+104(FP)
+	MOVQ R11, ret1+112(FP)
+	VZEROUPPER
+	RET
+
 // func bitmapAnd64AVX2(dst, a, b *uint64, n int)
 TEXT ·bitmapAnd64AVX2(SB), NOSPLIT, $0-32
 	MOVQ dst+0(FP), DI
