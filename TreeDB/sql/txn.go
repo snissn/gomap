@@ -401,7 +401,11 @@ func fillTupleFromScalarsForTx(
 		}
 		for i, s := range scalars {
 			if s.Kind == collections.ProjectedScalarOther {
-				tuple[i] = lookupBSONPathValue(m, paths[i])
+				v, err := lookupBSONPathValue(m, paths[i])
+				if err != nil {
+					return err
+				}
+				tuple[i] = v
 			}
 		}
 		return nil
@@ -422,7 +426,7 @@ func fillTupleFromScalarsForTx(
 	return nil
 }
 
-func lookupBSONPathValue(root bson.M, path string) query.Value {
+func lookupBSONPathValue(root bson.M, path string) (query.Value, error) {
 	var cur any = root
 	parts := strings.Split(path, ".")
 	for _, p := range parts {
@@ -430,7 +434,7 @@ func lookupBSONPathValue(root bson.M, path string) query.Value {
 		case bson.M:
 			next, exists := m[p]
 			if !exists {
-				return query.MissingValue()
+				return query.MissingValue(), nil
 			}
 			cur = next
 		case bson.D:
@@ -443,60 +447,68 @@ func lookupBSONPathValue(root bson.M, path string) query.Value {
 				}
 			}
 			if !found {
-				return query.MissingValue()
+				return query.MissingValue(), nil
 			}
 		default:
-			return query.MissingValue()
+			return query.MissingValue(), nil
 		}
 	}
 	return bsonAnyToQueryValue(cur)
 }
 
-func bsonAnyToQueryValue(v any) query.Value {
+func bsonAnyToQueryValue(v any) (query.Value, error) {
 	switch x := v.(type) {
 	case nil:
-		return query.NullValue()
+		return query.NullValue(), nil
 	case bool:
-		return query.BoolValue(x)
+		return query.BoolValue(x), nil
 	case int32:
-		return query.Int64Value(int64(x))
+		return query.Int64Value(int64(x)), nil
 	case int64:
-		return query.Int64Value(x)
+		return query.Int64Value(x), nil
 	case uint64:
-		return query.Uint64Value(x)
+		return query.Uint64Value(x), nil
 	case float64:
-		return query.Float64Value(x)
+		return query.Float64Value(x), nil
 	case string:
-		return query.StringValue(x)
+		return query.StringValue(x), nil
 	case bson.DateTime:
-		return query.DateTimeValue(int64(x))
+		return query.DateTimeValue(int64(x)), nil
 	case bson.Binary:
-		return query.BytesValue(append([]byte(nil), x.Data...))
+		return query.BytesValue(append([]byte(nil), x.Data...)), nil
 	case bson.ObjectID:
-		return query.StringValue(x.Hex())
+		return query.StringValue(x.Hex()), nil
 	case bson.Decimal128:
 		ds := x.String()
 		if r, rok := new(big.Rat).SetString(ds); rok && r.IsInt() {
 			if num := r.Num(); num.IsInt64() {
-				return query.Int64Value(num.Int64())
+				return query.Int64Value(num.Int64()), nil
 			}
 			if num := r.Num(); num.IsUint64() {
-				return query.Uint64Value(num.Uint64())
+				return query.Uint64Value(num.Uint64()), nil
 			}
 		}
-		return query.StringValue(ds)
+		return query.Value{}, fmt.Errorf("%w: BSON Decimal128 %s is not an exact integer", query.ErrUnsupportedPlan, ds)
 	case bson.A:
 		elems := make([]query.Value, len(x))
 		for i, item := range x {
-			elems[i] = bsonAnyToQueryValue(item)
+			ev, err := bsonAnyToQueryValue(item)
+			if err != nil {
+				return query.Value{}, err
+			}
+			elems[i] = ev
 		}
-		return query.ArrayValue(elems)
+		return query.ArrayValue(elems), nil
 	case bson.D:
 		pairs := make([]query.Value, 0, len(x)*2)
 		for _, e := range x {
-			pairs = append(pairs, query.StringValue(e.Key), bsonAnyToQueryValue(e.Value))
+			ev, err := bsonAnyToQueryValue(e.Value)
+			if err != nil {
+				return query.Value{}, err
+			}
+			pairs = append(pairs, query.StringValue(e.Key), ev)
 		}
-		return query.ObjectValue(pairs)
+		return query.ObjectValue(pairs), nil
 	case bson.M:
 		keys := make([]string, 0, len(x))
 		for k := range x {
@@ -505,11 +517,15 @@ func bsonAnyToQueryValue(v any) query.Value {
 		sort.Strings(keys)
 		pairs := make([]query.Value, 0, len(keys)*2)
 		for _, k := range keys {
-			pairs = append(pairs, query.StringValue(k), bsonAnyToQueryValue(x[k]))
+			ev, err := bsonAnyToQueryValue(x[k])
+			if err != nil {
+				return query.Value{}, err
+			}
+			pairs = append(pairs, query.StringValue(k), ev)
 		}
-		return query.ObjectValue(pairs)
+		return query.ObjectValue(pairs), nil
 	default:
-		return anyToQueryValue(x)
+		return anyToQueryValue(x), nil
 	}
 }
 
