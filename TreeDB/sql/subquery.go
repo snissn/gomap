@@ -1259,7 +1259,9 @@ func (ec *extendedExecCtx) execMemJoin(
 			colIdx[rightAlias+"."+c] = nLeft + i
 		}
 		if j.Table != "" && j.Table != rightAlias {
-			colIdx[j.Table+"."+c] = nLeft + i
+			if _, exists := colIdx[j.Table+"."+c]; !exists {
+				colIdx[j.Table+"."+c] = nLeft + i
+			}
 		}
 	}
 	// Register unqualified names (left first, then right if not colliding).
