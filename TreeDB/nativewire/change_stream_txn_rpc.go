@@ -480,6 +480,16 @@ func (s *Server) handleTxnGet(ctx context.Context, state *connState, sections []
 		return nil, err
 	}
 	if s.clusterSubmitter != nil {
+		_, status, err := s.authorizeClusterSingleOwnerLeader(ctx, "txn_get")
+		if err != nil {
+			return nil, err
+		}
+		if status.GroupID != stx.clusterGroupID || status.Term != stx.clusterTerm {
+			return nil, clusterTxnNotLeaderError("txn_get", ClusterSingleOwnerStatus{
+				LeaderHint: status.LeaderHint,
+				Reason:     "transaction leadership term changed",
+			})
+		}
 		if err := s.verifyClusterCollectionRoute(ctx, stx.clusterGroupID, req.Collection, iwire.CommandTxnGet, "txn_get"); err != nil {
 			return nil, err
 		}

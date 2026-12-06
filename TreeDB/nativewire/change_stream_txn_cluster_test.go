@@ -1128,3 +1128,115 @@ func TestNativeWire_ClusterTxnCommitAckPolicyEnforcement(t *testing.T) {
 		}
 	})
 }
+
+func TestNativeWire_ClusterTxnGetFailClosedOnStepDownOrTermChange(t *testing.T) {
+	ctx := context.Background()
+
+	cases := []struct {
+		name       string
+		withRouter bool
+	}{
+		{name: "with_route_provider", withRouter: true},
+		{name: "without_route_provider", withRouter: false},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			sub := &simClusterTxnWatchSubmitter{
+				status: ClusterSingleOwnerStatus{
+					SingleOwner: true,
+					Leader:      true,
+					GroupID:     "group-1",
+					Term:        3,
+				},
+			}
+			var submitter ClusterSubmitter = sub
+			if tc.withRouter {
+				submitter = &simRoutedClusterTxnWatchSubmitter{simClusterTxnWatchSubmitter: sub}
+			}
+			node := newSimClusterNode(t, "node1", submitter, sub)
+			node.createJSONCollection(t, "items")
+			c := node.dialClient(t)
+
+			// Seed a document so TxnGet succeeds before failover.
+			seedTxn, err := c.BeginTxn(ctx)
+			if err != nil {
+				t.Fatalf("seed BeginTxn: %v", err)
+			}
+			wantDoc := []byte(`{"_id":"k1","v":1}`)
+			if err := c.TxnInsert(ctx, seedTxn, "items", []byte("k1"), wantDoc); err != nil {
+				t.Fatalf("seed TxnInsert: %v", err)
+			}
+			if err := c.CommitTxn(ctx, seedTxn); err != nil {
+				t.Fatalf("seed CommitTxn: %v", err)
+			}
+
+			roTxn, err := c.BeginTxn(ctx, collections.TransactionOptions{ReadOnly: true})
+			if err != nil {
+				t.Fatalf("BeginTxn(ReadOnly): %v", err)
+			}
+			defer func() { _ = c.AbortTxn(ctx, roTxn) }()
+
+			rwTxn, err := c.BeginTxn(ctx)
+			if err != nil {
+				t.Fatalf("BeginTxn(ReadWrite): %v", err)
+			}
+			defer func() { _ = c.AbortTxn(ctx, rwTxn) }()
+
+			for _, entry := range []struct {
+				label string
+				txnID uint64
+			}{
+				{label: "read_only", txnID: roTxn},
+				{label: "read_write", txnID: rwTxn},
+			} {
+				got, found, err := c.TxnGet(ctx, entry.txnID, "items", []byte("k1"))
+				if err != nil || !found || !bytes.Equal(got, wantDoc) {
+					t.Fatalf("%s initial TxnGet: got=%q found=%v err=%v", entry.label, got, found, err)
+				}
+			}
+
+			// Step down leader while keeping the collection routed to the same group.
+			sub.mu.Lock()
+			sub.status.Leader = false
+			sub.status.Term = 4
+			sub.status.LeaderHint = "node2"
+			sub.mu.Unlock()
+
+			for _, entry := range []struct {
+				label string
+				txnID uint64
+			}{
+				{label: "read_only", txnID: roTxn},
+				{label: "read_write", txnID: rwTxn},
+			} {
+				_, _, err := c.TxnGet(ctx, entry.txnID, "items", []byte("k1"))
+				var wireErr *WireError
+				if !errors.As(err, &wireErr) || wireErr.Code != iwire.ErrReadOnly || !strings.Contains(wireErr.Message, "leader_hint=node2") {
+					t.Fatalf("%s TxnGet after step-down: expected ErrReadOnly with leader_hint=node2, got %v", entry.label, err)
+				}
+			}
+
+			// Re-elect this node at a newer term; transactions opened in term 3 must still fail closed.
+			sub.mu.Lock()
+			sub.status.Leader = true
+			sub.status.Term = 5
+			sub.status.LeaderHint = "node1"
+			sub.mu.Unlock()
+
+			for _, entry := range []struct {
+				label string
+				txnID uint64
+			}{
+				{label: "read_only", txnID: roTxn},
+				{label: "read_write", txnID: rwTxn},
+			} {
+				_, _, err := c.TxnGet(ctx, entry.txnID, "items", []byte("k1"))
+				var wireErr *WireError
+				if !errors.As(err, &wireErr) || wireErr.Code != iwire.ErrReadOnly || !strings.Contains(wireErr.Message, "leader_hint=node1") {
+					t.Fatalf("%s TxnGet after term change: expected ErrReadOnly with leader_hint=node1, got %v", entry.label, err)
+				}
+			}
+		})
+	}
+}
