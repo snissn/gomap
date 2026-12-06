@@ -445,9 +445,17 @@ func (c *Collection) MutateDocument(id []byte, mut DocumentMutation, opts Mutate
 	}
 
 	// Fast path 3: JSON raw byte-splice / structural patcher.
-	matched, modified, err := c.Update(id, func(current []byte) ([]byte, bool, error) {
-		return applyDocumentMutationJSON(current, mut)
-	})
+	var (
+		matched, modified bool
+		err               error
+	)
+	if c.nativeJSON != nil {
+		matched, modified, err = c.nativeUpdateJSONMutation(id, mut)
+	} else {
+		matched, modified, err = c.Update(id, func(current []byte) ([]byte, bool, error) {
+			return applyDocumentMutationJSON(current, mut)
+		})
+	}
 	if err != nil {
 		return MutateResult{}, err
 	}

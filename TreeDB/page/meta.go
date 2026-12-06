@@ -12,8 +12,6 @@ type MetaPageBody struct {
 	SystemRootPageID  uint64
 	FreelistHeadID    uint64
 	TotalPages        uint64
-	ActiveSlabID      uint32
-	ActiveSlabTail    uint64
 	LastCommitHeight  uint64
 	AppliedCommandLSN uint64
 	MaxEntryRevision  uint64
@@ -37,8 +35,7 @@ func (m *MetaPageBody) Encode(buf []byte) {
 	binary.LittleEndian.PutUint64(buf[16:24], m.SystemRootPageID)
 	binary.LittleEndian.PutUint64(buf[24:32], m.FreelistHeadID)
 	binary.LittleEndian.PutUint64(buf[32:40], m.TotalPages)
-	binary.LittleEndian.PutUint32(buf[40:44], m.ActiveSlabID)
-	binary.LittleEndian.PutUint64(buf[44:52], m.ActiveSlabTail)
+	clear(buf[40:52]) // reserved (retired legacy slab fields)
 	binary.LittleEndian.PutUint64(buf[52:60], m.LastCommitHeight)
 	copy(buf[60:68], metaCommandWALV1Magic[:])
 	binary.LittleEndian.PutUint64(buf[68:76], m.AppliedCommandLSN)
@@ -57,8 +54,6 @@ func DecodeMetaBody(buf []byte) MetaPageBody {
 		SystemRootPageID: binary.LittleEndian.Uint64(buf[16:24]),
 		FreelistHeadID:   binary.LittleEndian.Uint64(buf[24:32]),
 		TotalPages:       binary.LittleEndian.Uint64(buf[32:40]),
-		ActiveSlabID:     binary.LittleEndian.Uint32(buf[40:44]),
-		ActiveSlabTail:   binary.LittleEndian.Uint64(buf[44:52]),
 		LastCommitHeight: binary.LittleEndian.Uint64(buf[52:60]),
 	}
 }

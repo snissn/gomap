@@ -4,6 +4,8 @@ import (
 	"errors"
 	"fmt"
 	"math/bits"
+
+	"github.com/snissn/gomap/TreeDB/internal/colsimd"
 )
 
 const maxAggregateCells = 1 << 20
@@ -144,8 +146,15 @@ func (a *AggregateArena) MinMaxInt64(granules []EncodedGranule, filter *Int64Ran
 		if err != nil {
 			return 0, 0, false, err
 		}
+		if filter == nil {
+			if gMin, gMax, ok := colsimd.MinMaxInt64(values); ok {
+				min, max, has = updateOptionalMinMax(min, max, has, gMin)
+				min, max, has = updateOptionalMinMax(min, max, has, gMax)
+			}
+			continue
+		}
 		for _, v := range values {
-			if filter != nil && (v < filter.Low || v > filter.High) {
+			if v < filter.Low || v > filter.High {
 				continue
 			}
 			min, max, has = updateOptionalMinMax(min, max, has, v)

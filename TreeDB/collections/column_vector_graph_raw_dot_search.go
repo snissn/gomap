@@ -127,6 +127,10 @@ func (s *columnVectorGraphNativeSearchScratch) insertRawDotTop(limit int, candid
 		return false
 	}
 	raw := s.rawDot
+	if s.isOrdinalTombstoned(candidate.ordinal) ||
+		(s.hasAllowedOrdinals && !onlineBitsetContains(s.allowedOrdinals, candidate.ordinal)) {
+		return len(raw.top) < limit || columnVectorGraphRawDotSearchCandidateBetter(candidate, raw.top[0])
+	}
 	if len(raw.top) < limit {
 		raw.top = append(raw.top, candidate)
 		if len(raw.top) == limit {

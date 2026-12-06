@@ -970,5 +970,95 @@ func v1CommandSchemas() []CommandSchema {
 				{ID: SectionRetryWriteKey, Name: "retry_write_key"},
 			},
 		},
+		{
+			ID:        CommandBeginTxn,
+			Version:   1,
+			Name:      "begin_txn",
+			Kind:      CommandKindControl,
+			LocalOnly: true,
+			Sections: []SectionRule{
+				{ID: SectionTxnPayload, Name: "txn_payload", Required: true},
+			},
+		},
+		{
+			ID:        CommandTxnGet,
+			Version:   1,
+			Name:      "txn_get",
+			Kind:      CommandKindRead,
+			LocalOnly: true,
+			Sections: []SectionRule{
+				{ID: SectionTxnPayload, Name: "txn_payload", Required: true},
+			},
+		},
+		{
+			ID:        CommandTxnPut,
+			Version:   1,
+			Name:      "txn_put",
+			Kind:      CommandKindControl,
+			LocalOnly: true,
+			Sections: []SectionRule{
+				{ID: SectionTxnPayload, Name: "txn_payload", Required: true},
+			},
+		},
+		{
+			ID:        CommandTxnDelete,
+			Version:   1,
+			Name:      "txn_delete",
+			Kind:      CommandKindControl,
+			LocalOnly: true,
+			Sections: []SectionRule{
+				{ID: SectionTxnPayload, Name: "txn_payload", Required: true},
+			},
+		},
+		{
+			ID:        CommandTxnCommit,
+			Version:   1,
+			Name:      "txn_commit",
+			Kind:      CommandKindControl,
+			LocalOnly: true,
+			Sections: []SectionRule{
+				{ID: SectionTxnPayload, Name: "txn_payload", Required: true},
+			},
+		},
+		{
+			ID:        CommandTxnAbort,
+			Version:   1,
+			Name:      "txn_abort",
+			Kind:      CommandKindControl,
+			LocalOnly: true,
+			Sections: []SectionRule{
+				{ID: SectionTxnPayload, Name: "txn_payload", Required: true},
+			},
+		},
+		{
+			ID:        CommandWatchOpen,
+			Version:   1,
+			Name:      "watch_open",
+			Kind:      CommandKindRead,
+			LocalOnly: true,
+			Sections: []SectionRule{
+				{ID: SectionWatchPayload, Name: "watch_payload", Required: true},
+			},
+		},
+		{
+			ID:        CommandWatchNext,
+			Version:   1,
+			Name:      "watch_next",
+			Kind:      CommandKindRead,
+			LocalOnly: true,
+			Sections: []SectionRule{
+				{ID: SectionWatchPayload, Name: "watch_payload", Required: true},
+			},
+		},
+		{
+			ID:        CommandWatchClose,
+			Version:   1,
+			Name:      "watch_close",
+			Kind:      CommandKindRead,
+			LocalOnly: true,
+			Sections: []SectionRule{
+				{ID: SectionWatchPayload, Name: "watch_payload", Required: true},
+			},
+		},
 	}
 }

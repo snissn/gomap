@@ -66,9 +66,6 @@ func (db *DB) ValueLogGC(ctx context.Context, opts ValueLogGCOptions) (ValueLogG
 	if err := db.ensureOpen(); err != nil {
 		return out, err
 	}
-	if db.backend == nil {
-		return out, ErrClosed
-	}
 	mode, err := normalizeValueLogGCMode(opts.Mode)
 	if err != nil {
 		return out, err

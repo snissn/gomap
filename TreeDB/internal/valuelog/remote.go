@@ -156,6 +156,7 @@ func (m *Manager) RegisterRemoteReadOnlySegment(fileID uint32, path string, size
 		ID:                           fileID,
 		Path:                         path,
 		manager:                      m,
+		cipher:                       m.cipher,
 		dictLookup:                   m.dictLookup,
 		templateLookup:               m.templateLookup,
 		templateDecodeOpts:           m.templateDecodeOpts,

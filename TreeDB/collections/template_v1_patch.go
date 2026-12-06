@@ -2946,23 +2946,68 @@ func wrapTemplateV1IngestEnvelope(records []templateV1Record, hashDoc []byte) []
 	return append(out, hashDoc...)
 }
 
+func templateV1PatchItemsMayTouchAnyIndex(meta *CollectionMeta, items []TemplateV1PatchBatchItem) bool {
+	if !metaSupportsPrimaryOnlyNonIndexedUpdate(meta) {
+		return true
+	}
+	for i := range items {
+		for j := range items[i].Patches {
+			if fieldPathMayTouchAnyIndex(meta, items[i].Patches[j].Path) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func (c *Collection) nativeUpdateTemplateV1PatchBatch(items []TemplateV1PatchBatchItem, trustedRowSchema bool) ([]UpdateBatchResult, TemplateV1PatchStats, error) {
 	if c.manager.isClosing() {
 		return nil, TemplateV1PatchStats{}, backenddb.ErrClosed
 	}
 	// Pre-validate all patch specs fail-closed before touching transaction state.
-	var preScratch TemplateV1PatchScratch
+	workBuf := acquireTemplateV1PatchWorkBuf()
 	for i := range items {
 		if len(items[i].DocumentID) == 0 {
+			releaseTemplateV1PatchWorkBuf(workBuf)
 			return nil, TemplateV1PatchStats{}, updateBatchItemError(i, errors.New("collections: document ID cannot be empty"))
 		}
-		preScratch.reset()
-		if err := validateAndParseTemplateV1Patches(items[i].Patches, &preScratch); err != nil {
+		workBuf.scratch.reset()
+		if err := validateAndParseTemplateV1Patches(items[i].Patches, &workBuf.scratch); err != nil {
+			releaseTemplateV1PatchWorkBuf(workBuf)
 			return nil, TemplateV1PatchStats{}, updateBatchItemError(i, err)
 		}
 	}
+	releaseTemplateV1PatchWorkBuf(workBuf)
 
-	results, stats, committed, err := c.nativeUpdateTemplateV1PatchBatchCommit(items, trustedRowSchema)
+	var (
+		results             []UpdateBatchResult
+		stats               TemplateV1PatchStats
+		committed           bool
+		err                 error
+		lastErr             error
+		expectedIncarnation uint64
+	)
+	maxAttempts := 1
+	if len(items) == 1 {
+		maxAttempts = maxCollectionMutationRetries
+	}
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		if c.manager.isClosing() {
+			return nil, TemplateV1PatchStats{}, backenddb.ErrClosed
+		}
+		var incarnationChanged bool
+		results, stats, committed, incarnationChanged, err = c.nativeUpdateTemplateV1PatchBatchCommit(items, trustedRowSchema, &expectedIncarnation)
+		if err != nil && !incarnationChanged && maxAttempts > 1 && nativeSingleMutationRetryable(err) {
+			lastErr = err
+			waitBeforeCollectionMutationRetry(attempt)
+			continue
+		}
+		lastErr = nil
+		break
+	}
+	if lastErr != nil {
+		err = collectionMutationRetryExhausted(lastErr)
+	}
 	if err != nil {
 		return nil, TemplateV1PatchStats{}, c.invalidateVectorIndexCoverageOnAcceptedMutation(err)
 	}
@@ -2977,24 +3022,35 @@ func (c *Collection) nativeUpdateTemplateV1PatchBatch(items []TemplateV1PatchBat
 	return results, stats, nil
 }
 
-func (c *Collection) nativeUpdateTemplateV1PatchBatchCommit(items []TemplateV1PatchBatchItem, trustedRowSchema bool) (results []UpdateBatchResult, stats TemplateV1PatchStats, committed bool, resultErr error) {
+func (c *Collection) nativeUpdateTemplateV1PatchBatchCommit(items []TemplateV1PatchBatchItem, trustedRowSchema bool, expectedIncarnation *uint64) (results []UpdateBatchResult, stats TemplateV1PatchStats, committed bool, incarnationChanged bool, resultErr error) {
 	lockVector, _, err := c.prepareNativeProducerMutationLock()
 	if err != nil {
-		return nil, TemplateV1PatchStats{}, false, err
+		return nil, TemplateV1PatchStats{}, false, false, err
 	}
 	defer lockVector.unlock()
 
 	tx, err := c.nativeJSON.beginPreparedPooled(c.name)
 	if err != nil {
-		return nil, TemplateV1PatchStats{}, false, err
+		return nil, TemplateV1PatchStats{}, false, false, err
 	}
 	defer func() {
 		resultErr = errors.Join(resultErr, tx.releasePooled())
 	}()
 
+	if expectedIncarnation != nil {
+		g := tx.binding(c.name)
+		if g != nil {
+			if *expectedIncarnation == 0 {
+				*expectedIncarnation = g.incarnation
+			} else if *expectedIncarnation != g.incarnation {
+				return nil, TemplateV1PatchStats{}, false, true, backenddb.ErrConcurrentModification
+			}
+		}
+	}
+
 	results, stats, err = tx.updateTemplateV1PatchBatchInto(c.name, items, trustedRowSchema)
 	if err != nil {
-		return nil, TemplateV1PatchStats{}, false, err
+		return nil, TemplateV1PatchStats{}, false, false, err
 	}
 	if len(tx.members) != 0 {
 		csCaptured, csExclusive := c.manager.enterChangeStreamCommit()
@@ -3009,11 +3065,11 @@ func (c *Collection) nativeUpdateTemplateV1PatchBatchCommit(items []TemplateV1Pa
 		}
 		c.manager.exitChangeStreamCommit(csExclusive)
 		if err != nil {
-			return nil, TemplateV1PatchStats{}, false, err
+			return nil, TemplateV1PatchStats{}, false, false, err
 		}
 		committed = true
 	}
-	return results, stats, committed, nil
+	return results, stats, committed, false, nil
 }
 
 type templateV1DomainCacheKey struct {
@@ -3315,39 +3371,66 @@ func (t *NativeJSONTxn) updateTemplateV1PatchBatchInto(name string, items []Temp
 		}
 	}
 
-	planner, err := nativeJSONInsertPlannerForSchema(g.probe.collection.schema, g.probe.meta)
-	if err != nil {
-		return nil, TemplateV1PatchStats{}, err
+	primaryOnlyEligible := len(t.members) == 0 &&
+		metaSupportsPrimaryOnlyNonIndexedUpdate(&g.probe.meta) &&
+		g.typed == nil &&
+		g.projection == nil &&
+		len(g.templateRecords) == 0 &&
+		!templateV1PatchItemsMayTouchAnyIndex(&g.probe.meta, items)
+
+	var (
+		planner  insertBatchPlanner
+		runtimes []indexRuntime
+		baseOpts collectionOptions
+		err      error
+	)
+	if primaryOnlyEligible {
+		baseOpts, err = collectionPlannerOptions(g.probe.meta)
+		if err != nil {
+			return nil, TemplateV1PatchStats{}, err
+		}
+		baseOpts, err = t.templateOptions(g, baseOpts)
+		if err != nil {
+			return nil, TemplateV1PatchStats{}, err
+		}
+		baseOpts.trustedRowSchema = trustedRowSchema
+	} else {
+		planner, err = nativeJSONInsertPlannerForSchema(g.probe.collection.schema, g.probe.meta)
+		if err != nil {
+			return nil, TemplateV1PatchStats{}, err
+		}
+		runtimes, err = planner.indexRuntimes()
+		if err != nil {
+			return nil, TemplateV1PatchStats{}, err
+		}
+		planner.options, err = t.templateOptions(g, planner.options)
+		if err != nil {
+			return nil, TemplateV1PatchStats{}, err
+		}
+		planner.options.trustedRowSchema = trustedRowSchema
+		baseOpts = planner.options
 	}
-	runtimes, err := planner.indexRuntimes()
-	if err != nil {
-		return nil, TemplateV1PatchStats{}, err
-	}
-	planner.options, err = t.templateOptions(g, planner.options)
-	if err != nil {
-		return nil, TemplateV1PatchStats{}, err
-	}
-	planner.options.trustedRowSchema = trustedRowSchema
 	domainKey, hasDomainKey := nativeTemplateDomainCacheKey(g)
 	memoResolver := &nativePatchMemoTemplateResolver{
 		txn:          t,
 		binding:      g,
-		base:         planner.options.templateResolver,
+		base:         baseOpts.templateResolver,
 		domainKey:    domainKey,
 		hasDomainKey: hasDomainKey,
 	}
 	g.templates = memoResolver
-	planner.options.templateResolver = memoResolver
+	baseOpts.templateResolver = memoResolver
+	planner.options = baseOpts
 
 	result = make([]UpdateBatchResult, len(items))
-	var singleDoc [1]commitlog.CollectionDocument
+	var singleDoc [64]commitlog.CollectionDocument
 	var docs []commitlog.CollectionDocument
 	if len(items) <= len(singleDoc) {
 		docs = singleDoc[:0]
 	} else {
 		docs = make([]commitlog.CollectionDocument, 0, len(items))
 	}
-	var singleChangedIdx [1]int
+	var singleChangedIdx [64]int
 	var changedIndices []int
 	if len(items) <= len(singleChangedIdx) {
 		changedIndices = singleChangedIdx[:0]
@@ -3367,10 +3450,11 @@ func (t *NativeJSONTxn) updateTemplateV1PatchBatchInto(name string, items []Temp
 	var docIdxByID map[string]int
 	var batchNewTemplates []templateV1Record
 	var batchNewTemplateHashes map[[32]byte]struct{}
+	allStoredTD1D := true
 
 	for i := range items {
 		item := items[i]
-		row, err := t.touchNativeRow(g, item.DocumentID)
+		row, err := t.touchNativeRowWithOptions(g, item.DocumentID, false, primaryOnlyEligible)
 		if err != nil {
 			return nil, TemplateV1PatchStats{}, err
 		}
@@ -3404,6 +3488,7 @@ func (t *NativeJSONTxn) updateTemplateV1PatchBatchInto(name string, items []Temp
 		result[i].Modified = true
 
 		if !hasTemplateV1Magic(ownedDoc, templateV1StoredMagic) {
+			allStoredTD1D = false
 			parsed, parseErr := parseTemplateV1InsertEnvelope(ownedDoc)
 			if parseErr != nil {
 				return nil, TemplateV1PatchStats{}, updateBatchItemError(i, parseErr)
@@ -3455,6 +3540,73 @@ func (t *NativeJSONTxn) updateTemplateV1PatchBatchInto(name string, items []Temp
 
 	if len(docs) == 0 {
 		return result, stats, nil
+	}
+
+	// Primary-only non-indexed fast path: when all patched documents remained in
+	// stored TD1D format with zero new templates and no patched path touches any
+	// secondary/unique/text/vector index, skip full document validation and
+	// secondary-index diffing and build the primary-only logical plan directly.
+	if primaryOnlyEligible && allStoredTD1D && len(batchNewTemplates) == 0 && len(g.templateRecords) == 0 {
+		for i := range docs {
+			var row *nativeJSONRow
+			if len(items) == 1 && len(g.rows.rows) == 1 {
+				row = &g.rows.rows[0]
+			} else {
+				row = g.rows.find(docs[i].ID)
+			}
+			if row == nil {
+				return nil, TemplateV1PatchStats{}, backenddb.ErrNativeSemanticUnsupported
+			}
+			row.current = docs[i].Document
+			row.currentExclusive = false
+			row.currentState = nil
+			result[changedIndices[i]].Modified = true
+		}
+		var payload []byte
+		if t.db == nil || t.db.CommandWALEnabled() || !t.pooled || t.rawStaged || len(t.members) != 0 {
+			if err = t.admitMemberPayload(g, docs, nil); err != nil {
+				return nil, TemplateV1PatchStats{}, err
+			}
+			if t.pooled && !t.rawStaged && len(t.members) == 0 {
+				payload, err = commitlog.EncodeCollectionUpdateBatchByIDPayloadTo(t.updatePayloadBuf[:0], g.name, docs)
+				if err != nil {
+					return nil, TemplateV1PatchStats{}, err
+				}
+				t.updatePayloadBuf = payload
+				if len(payload) >= 4096 {
+					t.precomputedPayloadCRC = commitlog.ChecksumCommandPayload(payload)
+					t.hasPrecomputedPayloadCRC = true
+				}
+			} else {
+				payload, err = commitlog.EncodeCollectionUpdateBatchByIDPayload(g.name, docs)
+				if err != nil {
+					return nil, TemplateV1PatchStats{}, err
+				}
+			}
+		}
+		if err = t.appendNativeMember(g, commitlog.CommandKindCollectionUpdateBatchByID, commitlog.PayloadFormatCollectionUpdateBatchByIDV1, payload); err != nil {
+			return nil, TemplateV1PatchStats{}, err
+		}
+		if _, err = t.setPrimaryOnlyNativePlan(g); err != nil {
+			return nil, TemplateV1PatchStats{}, err
+		}
+		return result, stats, nil
+	}
+
+	if primaryOnlyEligible {
+		// Fell back (e.g. a new template was introduced): initialize planner
+		// runtimes now while preserving any updated templateResolver/options
+		// accumulated during the item loop.
+		updatedOpts := planner.options
+		planner, err = nativeJSONInsertPlannerForSchema(g.probe.collection.schema, g.probe.meta)
+		if err != nil {
+			return nil, TemplateV1PatchStats{}, err
+		}
+		runtimes, err = planner.indexRuntimes()
+		if err != nil {
+			return nil, TemplateV1PatchStats{}, err
+		}
+		planner.options = updatedOpts
 	}
 
 	// If any new templates were introduced during a multi-item batch, emit all

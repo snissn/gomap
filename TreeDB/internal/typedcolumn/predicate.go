@@ -4,6 +4,8 @@ import (
 	"errors"
 	"fmt"
 	"math"
+
+	"github.com/snissn/gomap/TreeDB/internal/colsimd"
 )
 
 const maxSortKeyColumns = 8
@@ -212,11 +214,7 @@ func (r *GranuleReader) CountInt64RangeWithDiagnostics(granules []EncodedGranule
 				return total, diagnostics, err
 			}
 		} else {
-			for _, v := range values {
-				if v >= plan.Filter.Low && v <= plan.Filter.High {
-					count++
-				}
-			}
+			count = colsimd.CountInt64Range(values, plan.Filter.Low, plan.Filter.High)
 		}
 		diagnostics.Matched += count
 		total += count

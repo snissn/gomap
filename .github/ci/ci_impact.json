@@ -1,6 +1,6 @@
 {
   "always_members": [
-    "treedb-tests/required/single"
+    "ci/ci-gate/single"
   ],
   "coverage_gaps": [
     "Manual race/memtier members are inventoried but do not run on every PR.",
@@ -12,7 +12,7 @@
     "M0 observation is manual diagnostic-only on a separately fixed product; no forecast starts it or replaces failed M0 acceptance.",
     "Bounded maintenance comparison is a manually granted diagnostic on fixed baseline/candidate products; no forecast starts it or establishes cost, M0 or native acceptance."
   ],
-  "discovery_source_sha256": "b8f21dc88352c72bf1ed5cf8ac5e5ba3c2bfda77bf25af3e8cd304d86306ae50",
+  "discovery_source_sha256": "3507659a10dcc17423effba78423fec9ac1adcfa0eb35141fcfd3dc6aa8d1b28",
   "dynamic_consumers": [
     {
       "behavior": "AST/WalkDir discovery and go test subprocess producer witnesses; all TreeDB test/race members retained",
@@ -172,7 +172,7 @@
       "mode": "100644"
     },
     ".github/scripts/test_ci_impact.py": {
-      "git_blob": "71db9853bfe1731274ac7b70a9e2df359364be5c",
+      "git_blob": "663a11f85a848316209769514adeb61da4f1a1ae",
       "mode": "100644"
     },
     ".github/scripts/test_ci_macos_scope.py": {
@@ -196,11 +196,11 @@
       "mode": "100644"
     },
     "go.mod": {
-      "git_blob": "32937836f5cce4e9e440bd971e83095c00d25d7a",
+      "git_blob": "0b94d3833ae597e1d784b6b29c08e8a31182e336",
       "mode": "100644"
     },
     "go.sum": {
-      "git_blob": "cd1067910a7b6bd17a2507206cb23a8104696e85",
+      "git_blob": "2d2f47953ef8386350da4599071a62f5a7ed3558",
       "mode": "100644"
     },
     "scripts/cow_c3_read/collect.py": {
@@ -250,6 +250,652 @@
   },
   "members": [
     {
+      "id": "ci-full-sweep/guard/single",
+      "job": "guard",
+      "owner": "CI maintainer with affected package/harness owner",
+      "variant": {
+        "cgo": "setup-go platform default; explicit command overrides retained",
+        "matrix": {},
+        "race": false,
+        "runs_on": "ubuntu-latest",
+        "tags": "entry command defaults/flags retained"
+      },
+      "workflow": "ci-full-sweep.yml"
+    },
+    {
+      "id": "ci-full-sweep/treedb-ubuntu/1",
+      "job": "treedb-ubuntu",
+      "owner": "CI maintainer with affected package/harness owner",
+      "variant": {
+        "cgo": "setup-go platform default; explicit command overrides retained",
+        "matrix": {
+          "shard": 1
+        },
+        "race": false,
+        "runs_on": "ubuntu-latest",
+        "tags": "entry command defaults/flags retained"
+      },
+      "workflow": "ci-full-sweep.yml"
+    },
+    {
+      "id": "ci-full-sweep/treedb-ubuntu/2",
+      "job": "treedb-ubuntu",
+      "owner": "CI maintainer with affected package/harness owner",
+      "variant": {
+        "cgo": "setup-go platform default; explicit command overrides retained",
+        "matrix": {
+          "shard": 2
+        },
+        "race": false,
+        "runs_on": "ubuntu-latest",
+        "tags": "entry command defaults/flags retained"
+      },
+      "workflow": "ci-full-sweep.yml"
+    },
+    {
+      "id": "ci-full-sweep/treedb-ubuntu/3",
+      "job": "treedb-ubuntu",
+      "owner": "CI maintainer with affected package/harness owner",
+      "variant": {
+        "cgo": "setup-go platform default; explicit command overrides retained",
+        "matrix": {
+          "shard": 3
+        },
+        "race": false,
+        "runs_on": "ubuntu-latest",
+        "tags": "entry command defaults/flags retained"
+      },
+      "workflow": "ci-full-sweep.yml"
+    },
+    {
+      "id": "ci-full-sweep/treedb-macos/1",
+      "job": "treedb-macos",
+      "owner": "CI maintainer with affected package/harness owner",
+      "variant": {
+        "cgo": "setup-go platform default; explicit command overrides retained",
+        "matrix": {
+          "shard": 1
+        },
+        "race": false,
+        "runs_on": "macos-latest",
+        "tags": "entry command defaults/flags retained"
+      },
+      "workflow": "ci-full-sweep.yml"
+    },
+    {
+      "id": "ci-full-sweep/treedb-macos/2",
+      "job": "treedb-macos",
+      "owner": "CI maintainer with affected package/harness owner",
+      "variant": {
+        "cgo": "setup-go platform default; explicit command overrides retained",
+        "matrix": {
+          "shard": 2
+        },
+        "race": false,
+        "runs_on": "macos-latest",
+        "tags": "entry command defaults/flags retained"
+      },
+      "workflow": "ci-full-sweep.yml"
+    },
+    {
+      "id": "ci-full-sweep/treedb-macos/3",
+      "job": "treedb-macos",
+      "owner": "CI maintainer with affected package/harness owner",
+      "variant": {
+        "cgo": "setup-go platform default; explicit command overrides retained",
+        "matrix": {
+          "shard": 3
+        },
+        "race": false,
+        "runs_on": "macos-latest",
+        "tags": "entry command defaults/flags retained"
+      },
+      "workflow": "ci-full-sweep.yml"
+    },
+    {
+      "id": "ci-full-sweep/treedb-windows/1",
+      "job": "treedb-windows",
+      "owner": "CI maintainer with affected package/harness owner",
+      "variant": {
+        "cgo": "setup-go platform default; explicit command overrides retained",
+        "matrix": {
+          "shard": 1
+        },
+        "race": false,
+        "runs_on": "windows-latest",
+        "tags": "entry command defaults/flags retained"
+      },
+      "workflow": "ci-full-sweep.yml"
+    },
+    {
+      "id": "ci-full-sweep/treedb-windows/2",
+      "job": "treedb-windows",
+      "owner": "CI maintainer with affected package/harness owner",
+      "variant": {
+        "cgo": "setup-go platform default; explicit command overrides retained",
+        "matrix": {
+          "shard": 2
+        },
+        "race": false,
+        "runs_on": "windows-latest",
+        "tags": "entry command defaults/flags retained"
+      },
+      "workflow": "ci-full-sweep.yml"
+    },
+    {
+      "id": "ci-full-sweep/treedb-windows/3",
+      "job": "treedb-windows",
+      "owner": "CI maintainer with affected package/harness owner",
+      "variant": {
+        "cgo": "setup-go platform default; explicit command overrides retained",
+        "matrix": {
+          "shard": 3
+        },
+        "race": false,
+        "runs_on": "windows-latest",
+        "tags": "entry command defaults/flags retained"
+      },
+      "workflow": "ci-full-sweep.yml"
+    },
+    {
+      "id": "ci-full-sweep/treedb-windows/4",
+      "job": "treedb-windows",
+      "owner": "CI maintainer with affected package/harness owner",
+      "variant": {
+        "cgo": "setup-go platform default; explicit command overrides retained",
+        "matrix": {
+          "shard": 4
+        },
+        "race": false,
+        "runs_on": "windows-latest",
+        "tags": "entry command defaults/flags retained"
+      },
+      "workflow": "ci-full-sweep.yml"
+    },
+    {
+      "id": "ci-full-sweep/treedb-windows/5",
+      "job": "treedb-windows",
+      "owner": "CI maintainer with affected package/harness owner",
+      "variant": {
+        "cgo": "setup-go platform default; explicit command overrides retained",
+        "matrix": {
+          "shard": 5
+        },
+        "race": false,
+        "runs_on": "windows-latest",
+        "tags": "entry command defaults/flags retained"
+      },
+      "workflow": "ci-full-sweep.yml"
+    },
+    {
+      "id": "ci-full-sweep/treedb-windows/6",
+      "job": "treedb-windows",
+      "owner": "CI maintainer with affected package/harness owner",
+      "variant": {
+        "cgo": "setup-go platform default; explicit command overrides retained",
+        "matrix": {
+          "shard": 6
+        },
+        "race": false,
+        "runs_on": "windows-latest",
+        "tags": "entry command defaults/flags retained"
+      },
+      "workflow": "ci-full-sweep.yml"
+    },
+    {
+      "id": "ci-full-sweep/treedb-windows/7",
+      "job": "treedb-windows",
+      "owner": "CI maintainer with affected package/harness owner",
+      "variant": {
+        "cgo": "setup-go platform default; explicit command overrides retained",
+        "matrix": {
+          "shard": 7
+        },
+        "race": false,
+        "runs_on": "windows-latest",
+        "tags": "entry command defaults/flags retained"
+      },
+      "workflow": "ci-full-sweep.yml"
+    },
+    {
+      "id": "ci-full-sweep/treedb-race/1",
+      "job": "treedb-race",
+      "owner": "CI maintainer with affected package/harness owner",
+      "variant": {
+        "cgo": "setup-go platform default; explicit command overrides retained",
+        "matrix": {
+          "shard": 1,
+          "shard_count": 7,
+          "shard_index": 0,
+          "shard_kind": "core"
+        },
+        "race": true,
+        "runs_on": "ubuntu-latest",
+        "tags": "entry command defaults/flags retained"
+      },
+      "workflow": "ci-full-sweep.yml"
+    },
+    {
+      "id": "ci-full-sweep/treedb-race/2",
+      "job": "treedb-race",
+      "owner": "CI maintainer with affected package/harness owner",
+      "variant": {
+        "cgo": "setup-go platform default; explicit command overrides retained",
+        "matrix": {
+          "shard": 2,
+          "shard_count": 7,
+          "shard_index": 1,
+          "shard_kind": "core"
+        },
+        "race": true,
+        "runs_on": "ubuntu-latest",
+        "tags": "entry command defaults/flags retained"
+      },
+      "workflow": "ci-full-sweep.yml"
+    },
+    {
+      "id": "ci-full-sweep/treedb-race/3",
+      "job": "treedb-race",
+      "owner": "CI maintainer with affected package/harness owner",
+      "variant": {
+        "cgo": "setup-go platform default; explicit command overrides retained",
+        "matrix": {
+          "shard": 3,
+          "shard_count": 7,
+          "shard_index": 2,
+          "shard_kind": "core"
+        },
+        "race": true,
+        "runs_on": "ubuntu-latest",
+        "tags": "entry command defaults/flags retained"
+      },
+      "workflow": "ci-full-sweep.yml"
+    },
+    {
+      "id": "ci-full-sweep/treedb-race/4",
+      "job": "treedb-race",
+      "owner": "CI maintainer with affected package/harness owner",
+      "variant": {
+        "cgo": "setup-go platform default; explicit command overrides retained",
+        "matrix": {
+          "shard": 4,
+          "shard_count": 7,
+          "shard_index": 3,
+          "shard_kind": "core"
+        },
+        "race": true,
+        "runs_on": "ubuntu-latest",
+        "tags": "entry command defaults/flags retained"
+      },
+      "workflow": "ci-full-sweep.yml"
+    },
+    {
+      "id": "ci-full-sweep/treedb-race/5",
+      "job": "treedb-race",
+      "owner": "CI maintainer with affected package/harness owner",
+      "variant": {
+        "cgo": "setup-go platform default; explicit command overrides retained",
+        "matrix": {
+          "shard": 5,
+          "shard_count": 7,
+          "shard_index": 4,
+          "shard_kind": "core"
+        },
+        "race": true,
+        "runs_on": "ubuntu-latest",
+        "tags": "entry command defaults/flags retained"
+      },
+      "workflow": "ci-full-sweep.yml"
+    },
+    {
+      "id": "ci-full-sweep/treedb-race/6",
+      "job": "treedb-race",
+      "owner": "CI maintainer with affected package/harness owner",
+      "variant": {
+        "cgo": "setup-go platform default; explicit command overrides retained",
+        "matrix": {
+          "shard": 6,
+          "shard_count": 7,
+          "shard_index": 5,
+          "shard_kind": "core"
+        },
+        "race": true,
+        "runs_on": "ubuntu-latest",
+        "tags": "entry command defaults/flags retained"
+      },
+      "workflow": "ci-full-sweep.yml"
+    },
+    {
+      "id": "ci-full-sweep/treedb-race/7",
+      "job": "treedb-race",
+      "owner": "CI maintainer with affected package/harness owner",
+      "variant": {
+        "cgo": "setup-go platform default; explicit command overrides retained",
+        "matrix": {
+          "shard": 7,
+          "shard_count": 7,
+          "shard_index": 6,
+          "shard_kind": "core"
+        },
+        "race": true,
+        "runs_on": "ubuntu-latest",
+        "tags": "entry command defaults/flags retained"
+      },
+      "workflow": "ci-full-sweep.yml"
+    },
+    {
+      "id": "ci-full-sweep/treedb-race/8",
+      "job": "treedb-race",
+      "owner": "CI maintainer with affected package/harness owner",
+      "variant": {
+        "cgo": "setup-go platform default; explicit command overrides retained",
+        "matrix": {
+          "shard": 8,
+          "shard_count": 1,
+          "shard_index": 0,
+          "shard_kind": "collections"
+        },
+        "race": true,
+        "runs_on": "ubuntu-latest",
+        "tags": "entry command defaults/flags retained"
+      },
+      "workflow": "ci-full-sweep.yml"
+    },
+    {
+      "id": "ci-full-sweep/root-ubuntu/1",
+      "job": "root-ubuntu",
+      "owner": "CI maintainer with affected package/harness owner",
+      "variant": {
+        "cgo": "setup-go platform default; explicit command overrides retained",
+        "matrix": {
+          "shard": 1
+        },
+        "race": false,
+        "runs_on": "ubuntu-latest",
+        "tags": "entry command defaults/flags retained"
+      },
+      "workflow": "ci-full-sweep.yml"
+    },
+    {
+      "id": "ci-full-sweep/root-ubuntu/2",
+      "job": "root-ubuntu",
+      "owner": "CI maintainer with affected package/harness owner",
+      "variant": {
+        "cgo": "setup-go platform default; explicit command overrides retained",
+        "matrix": {
+          "shard": 2
+        },
+        "race": false,
+        "runs_on": "ubuntu-latest",
+        "tags": "entry command defaults/flags retained"
+      },
+      "workflow": "ci-full-sweep.yml"
+    },
+    {
+      "id": "ci-full-sweep/root-macos/1",
+      "job": "root-macos",
+      "owner": "CI maintainer with affected package/harness owner",
+      "variant": {
+        "cgo": "setup-go platform default; explicit command overrides retained",
+        "matrix": {
+          "shard": 1
+        },
+        "race": false,
+        "runs_on": "macos-latest",
+        "tags": "entry command defaults/flags retained"
+      },
+      "workflow": "ci-full-sweep.yml"
+    },
+    {
+      "id": "ci-full-sweep/root-macos/2",
+      "job": "root-macos",
+      "owner": "CI maintainer with affected package/harness owner",
+      "variant": {
+        "cgo": "setup-go platform default; explicit command overrides retained",
+        "matrix": {
+          "shard": 2
+        },
+        "race": false,
+        "runs_on": "macos-latest",
+        "tags": "entry command defaults/flags retained"
+      },
+      "workflow": "ci-full-sweep.yml"
+    },
+    {
+      "id": "ci-full-sweep/unified-bench-linux/single",
+      "job": "unified-bench-linux",
+      "owner": "CI maintainer with affected package/harness owner",
+      "variant": {
+        "cgo": "setup-go platform default; explicit command overrides retained",
+        "matrix": {},
+        "race": false,
+        "runs_on": "ubuntu-latest",
+        "tags": "entry command defaults/flags retained"
+      },
+      "workflow": "ci-full-sweep.yml"
+    },
+    {
+      "id": "ci-full-sweep/unified-bench-macos/single",
+      "job": "unified-bench-macos",
+      "owner": "CI maintainer with affected package/harness owner",
+      "variant": {
+        "cgo": "setup-go platform default; explicit command overrides retained",
+        "matrix": {},
+        "race": false,
+        "runs_on": "macos-latest",
+        "tags": "entry command defaults/flags retained"
+      },
+      "workflow": "ci-full-sweep.yml"
+    },
+    {
+      "id": "ci-full-sweep/perf-smoke/single",
+      "job": "perf-smoke",
+      "owner": "CI maintainer with affected package/harness owner",
+      "variant": {
+        "cgo": "setup-go platform default; explicit command overrides retained",
+        "matrix": {},
+        "race": false,
+        "runs_on": "ubuntu-latest",
+        "tags": "entry command defaults/flags retained"
+      },
+      "workflow": "ci-full-sweep.yml"
+    },
+    {
+      "id": "ci-full-sweep/snapshot-iterator-perf/single",
+      "job": "snapshot-iterator-perf",
+      "owner": "CI maintainer with affected package/harness owner",
+      "variant": {
+        "cgo": "setup-go platform default; explicit command overrides retained",
+        "matrix": {},
+        "race": false,
+        "runs_on": "ubuntu-latest",
+        "tags": "entry command defaults/flags retained"
+      },
+      "workflow": "ci-full-sweep.yml"
+    },
+    {
+      "id": "ci-full-sweep/redis-bench/single",
+      "job": "redis-bench",
+      "owner": "CI maintainer with affected package/harness owner",
+      "variant": {
+        "cgo": "setup-go platform default; explicit command overrides retained",
+        "matrix": {},
+        "race": false,
+        "runs_on": "ubuntu-latest",
+        "tags": "entry command defaults/flags retained"
+      },
+      "workflow": "ci-full-sweep.yml"
+    },
+    {
+      "id": "ci-full-sweep/full-sweep-gate/single",
+      "job": "full-sweep-gate",
+      "owner": "CI maintainer with affected package/harness owner",
+      "variant": {
+        "cgo": "setup-go platform default; explicit command overrides retained",
+        "matrix": {},
+        "race": false,
+        "runs_on": "ubuntu-latest",
+        "tags": "entry command defaults/flags retained"
+      },
+      "workflow": "ci-full-sweep.yml"
+    },
+    {
+      "id": "ci/preflight/single",
+      "job": "preflight",
+      "owner": "CI maintainer with affected package/harness owner",
+      "variant": {
+        "cgo": "setup-go platform default; explicit command overrides retained",
+        "matrix": {},
+        "race": false,
+        "runs_on": "ubuntu-latest",
+        "tags": "entry command defaults/flags retained"
+      },
+      "workflow": "ci.yml"
+    },
+    {
+      "id": "ci/docs-checks/single",
+      "job": "docs-checks",
+      "owner": "CI maintainer with affected package/harness owner",
+      "variant": {
+        "cgo": "setup-go platform default; explicit command overrides retained",
+        "matrix": {},
+        "race": false,
+        "runs_on": "ubuntu-latest",
+        "tags": "entry command defaults/flags retained"
+      },
+      "workflow": "ci.yml"
+    },
+    {
+      "id": "ci/draft-vet-compile/single",
+      "job": "draft-vet-compile",
+      "owner": "CI maintainer with affected package/harness owner",
+      "variant": {
+        "cgo": "setup-go platform default; explicit command overrides retained",
+        "matrix": {},
+        "race": false,
+        "runs_on": "ubuntu-latest",
+        "tags": "entry command defaults/flags retained"
+      },
+      "workflow": "ci.yml"
+    },
+    {
+      "id": "ci/vet/single",
+      "job": "vet",
+      "owner": "CI maintainer with affected package/harness owner",
+      "variant": {
+        "cgo": "setup-go platform default; explicit command overrides retained",
+        "matrix": {},
+        "race": false,
+        "runs_on": "ubuntu-latest",
+        "tags": "entry command defaults/flags retained"
+      },
+      "workflow": "ci.yml"
+    },
+    {
+      "id": "ci/cross-compile-darwin/single",
+      "job": "cross-compile-darwin",
+      "owner": "CI maintainer with affected package/harness owner",
+      "variant": {
+        "cgo": "setup-go platform default; explicit command overrides retained",
+        "matrix": {},
+        "race": false,
+        "runs_on": "ubuntu-latest",
+        "tags": "entry command defaults/flags retained"
+      },
+      "workflow": "ci.yml"
+    },
+    {
+      "id": "ci/cross-compile-windows/single",
+      "job": "cross-compile-windows",
+      "owner": "CI maintainer with affected package/harness owner",
+      "variant": {
+        "cgo": "setup-go platform default; explicit command overrides retained",
+        "matrix": {},
+        "race": false,
+        "runs_on": "ubuntu-latest",
+        "tags": "entry command defaults/flags retained"
+      },
+      "workflow": "ci.yml"
+    },
+    {
+      "id": "ci/test-linux/single",
+      "job": "test-linux",
+      "owner": "CI maintainer with affected package/harness owner",
+      "variant": {
+        "cgo": "setup-go platform default; explicit command overrides retained",
+        "matrix": {},
+        "race": false,
+        "runs_on": "ubuntu-latest",
+        "tags": "entry command defaults/flags retained"
+      },
+      "workflow": "ci.yml"
+    },
+    {
+      "id": "ci/race-linux/single",
+      "job": "race-linux",
+      "owner": "CI maintainer with affected package/harness owner",
+      "variant": {
+        "cgo": "setup-go platform default; explicit command overrides retained",
+        "matrix": {},
+        "race": true,
+        "runs_on": "ubuntu-latest",
+        "tags": "entry command defaults/flags retained"
+      },
+      "workflow": "ci.yml"
+    },
+    {
+      "id": "ci/test-os-macos/single",
+      "job": "test-os-macos",
+      "owner": "CI maintainer with affected package/harness owner",
+      "variant": {
+        "cgo": "setup-go platform default; explicit command overrides retained",
+        "matrix": {},
+        "race": false,
+        "runs_on": "macos-latest",
+        "tags": "entry command defaults/flags retained"
+      },
+      "workflow": "ci.yml"
+    },
+    {
+      "id": "ci/test-os-windows/single",
+      "job": "test-os-windows",
+      "owner": "CI maintainer with affected package/harness owner",
+      "variant": {
+        "cgo": "setup-go platform default; explicit command overrides retained",
+        "matrix": {},
+        "race": false,
+        "runs_on": "windows-latest",
+        "tags": "entry command defaults/flags retained"
+      },
+      "workflow": "ci.yml"
+    },
+    {
+      "id": "ci/full-sweep/single",
+      "job": "full-sweep",
+      "owner": "CI maintainer with affected package/harness owner",
+      "variant": {
+        "cgo": "setup-go platform default; explicit command overrides retained",
+        "matrix": {},
+        "race": false,
+        "runs_on": "reusable-workflow:./.github/workflows/ci-full-sweep.yml",
+        "tags": "entry command defaults/flags retained"
+      },
+      "workflow": "ci.yml"
+    },
+    {
+      "id": "ci/ci-gate/single",
+      "job": "ci-gate",
+      "owner": "CI maintainer with affected package/harness owner",
+      "variant": {
+        "cgo": "setup-go platform default; explicit command overrides retained",
+        "matrix": {},
+        "race": false,
+        "runs_on": "ubuntu-latest",
+        "tags": "entry command defaults/flags retained"
+      },
+      "workflow": "ci.yml"
+    },
+    {
       "id": "cow-c3-hosted-qualification/qualification/single",
       "job": "qualification",
       "owner": "C3 qualification coordinator with CI maintainer and affected harness owner",
@@ -261,32 +907,6 @@
         "tags": "entry command defaults/flags retained"
       },
       "workflow": "cow-c3-hosted-qualification.yml"
-    },
-    {
-      "id": "format/gofmt/single",
-      "job": "gofmt",
-      "owner": "CI maintainer with affected package/harness owner",
-      "variant": {
-        "cgo": "setup-go platform default; explicit command overrides retained",
-        "matrix": {},
-        "race": false,
-        "runs_on": "ubuntu-latest",
-        "tags": "entry command defaults/flags retained"
-      },
-      "workflow": "format.yml"
-    },
-    {
-      "id": "hashdb-tests/test/single",
-      "job": "test",
-      "owner": "CI maintainer with affected package/harness owner",
-      "variant": {
-        "cgo": "setup-go platform default; explicit command overrides retained",
-        "matrix": {},
-        "race": false,
-        "runs_on": "windows-latest",
-        "tags": "entry command defaults/flags retained"
-      },
-      "workflow": "hashdb-tests.yml"
     },
     {
       "id": "memtier-bench/bench/single",
@@ -380,99 +1000,6 @@
       "workflow": "redis-bench.yml"
     },
     {
-      "id": "root-tests/macos-scope/single",
-      "job": "macos-scope",
-      "owner": "CI maintainer with affected package/harness owner",
-      "variant": {
-        "cgo": "setup-go platform default; explicit command overrides retained",
-        "matrix": {},
-        "race": false,
-        "runs_on": "ubuntu-latest",
-        "tags": "entry command defaults/flags retained"
-      },
-      "workflow": "root-tests.yml"
-    },
-    {
-      "id": "root-tests/test/ubuntu-latest-1",
-      "job": "test",
-      "owner": "CI maintainer with affected package/harness owner",
-      "variant": {
-        "cgo": "setup-go platform default; explicit command overrides retained",
-        "matrix": {
-          "name": "ubuntu-latest-1",
-          "os": "ubuntu-latest",
-          "run_docs_check": true,
-          "run_vet": true,
-          "test_shard_count": 2,
-          "test_shard_index": 0
-        },
-        "race": false,
-        "runs_on": "${{ matrix.os }}",
-        "tags": "entry command defaults/flags retained"
-      },
-      "workflow": "root-tests.yml"
-    },
-    {
-      "id": "root-tests/test/ubuntu-latest-2",
-      "job": "test",
-      "owner": "CI maintainer with affected package/harness owner",
-      "variant": {
-        "cgo": "setup-go platform default; explicit command overrides retained",
-        "matrix": {
-          "name": "ubuntu-latest-2",
-          "os": "ubuntu-latest",
-          "run_docs_check": false,
-          "run_vet": false,
-          "test_shard_count": 2,
-          "test_shard_index": 1
-        },
-        "race": false,
-        "runs_on": "${{ matrix.os }}",
-        "tags": "entry command defaults/flags retained"
-      },
-      "workflow": "root-tests.yml"
-    },
-    {
-      "id": "root-tests/macos/macos-latest-1",
-      "job": "macos",
-      "owner": "CI maintainer with affected package/harness owner",
-      "variant": {
-        "cgo": "setup-go platform default; explicit command overrides retained",
-        "matrix": {
-          "name": "macos-latest-1",
-          "os": "macos-latest",
-          "run_docs_check": true,
-          "run_vet": true,
-          "test_shard_count": 2,
-          "test_shard_index": 0
-        },
-        "race": false,
-        "runs_on": "macos-latest",
-        "tags": "entry command defaults/flags retained"
-      },
-      "workflow": "root-tests.yml"
-    },
-    {
-      "id": "root-tests/macos/macos-latest-2",
-      "job": "macos",
-      "owner": "CI maintainer with affected package/harness owner",
-      "variant": {
-        "cgo": "setup-go platform default; explicit command overrides retained",
-        "matrix": {
-          "name": "macos-latest-2",
-          "os": "macos-latest",
-          "run_docs_check": false,
-          "run_vet": false,
-          "test_shard_count": 2,
-          "test_shard_index": 1
-        },
-        "race": false,
-        "runs_on": "macos-latest",
-        "tags": "entry command defaults/flags retained"
-      },
-      "workflow": "root-tests.yml"
-    },
-    {
       "id": "sparse-catalog-qualification/qualify/single",
       "job": "qualify",
       "owner": "CI maintainer with affected package/harness owner",
@@ -497,6 +1024,19 @@
         "tags": "entry command defaults/flags retained"
       },
       "workflow": "sparse-catalog-qualification.yml"
+    },
+    {
+      "id": "treedb-index/index/single",
+      "job": "index",
+      "owner": "CI maintainer with affected package/harness owner",
+      "variant": {
+        "cgo": "setup-go platform default; explicit command overrides retained",
+        "matrix": {},
+        "race": false,
+        "runs_on": "ubuntu-latest",
+        "tags": "entry command defaults/flags retained"
+      },
+      "workflow": "treedb-index.yml"
     },
     {
       "id": "treedb-mvcc-maintenance-diagnostic/diagnostic/single",
@@ -553,713 +1093,6 @@
         "tags": "entry command defaults/flags retained"
       },
       "workflow": "treedb-raw-cow-5677-short.yml"
-    },
-    {
-      "id": "treedb-tests/getversioned-bindings-qualification/single",
-      "job": "getversioned-bindings-qualification",
-      "owner": "CI maintainer with affected package/harness owner",
-      "variant": {
-        "cgo": "setup-go platform default; explicit command overrides retained",
-        "matrix": {},
-        "race": true,
-        "runs_on": "ubuntu-latest",
-        "tags": "entry command defaults/flags retained"
-      },
-      "workflow": "treedb-tests.yml"
-    },
-    {
-      "id": "treedb-tests/mvcc-raw-path-gate/single",
-      "job": "mvcc-raw-path-gate",
-      "owner": "CI maintainer with affected package/harness owner",
-      "variant": {
-        "cgo": "setup-go platform default; explicit command overrides retained",
-        "matrix": {},
-        "race": false,
-        "runs_on": "${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && vars.TREEDB_PERF_RUNNER_LABEL != '' && vars.TREEDB_PERF_RUNNER_PR != '' && vars.TREEDB_PERF_RUNNER_PR == format('{0}', github.event.pull_request.number) && vars.TREEDB_PERF_RUNNER_LABEL || 'ubuntu-24.04' }}",
-        "tags": "entry command defaults/flags retained"
-      },
-      "workflow": "treedb-tests.yml"
-    },
-    {
-      "id": "treedb-tests/vet/ubuntu",
-      "job": "vet",
-      "owner": "CI maintainer with affected package/harness owner",
-      "variant": {
-        "cgo": "setup-go platform default; explicit command overrides retained",
-        "matrix": {
-          "name": "ubuntu",
-          "os": "ubuntu-latest",
-          "timeout_minutes": 15
-        },
-        "race": false,
-        "runs_on": "${{ matrix.os }}",
-        "tags": "entry command defaults/flags retained"
-      },
-      "workflow": "treedb-tests.yml"
-    },
-    {
-      "id": "treedb-tests/vet/macos",
-      "job": "vet",
-      "owner": "CI maintainer with affected package/harness owner",
-      "variant": {
-        "cgo": "setup-go platform default; explicit command overrides retained",
-        "matrix": {
-          "name": "macos",
-          "os": "macos-latest",
-          "timeout_minutes": 30
-        },
-        "race": false,
-        "runs_on": "${{ matrix.os }}",
-        "tags": "entry command defaults/flags retained"
-      },
-      "workflow": "treedb-tests.yml"
-    },
-    {
-      "id": "treedb-tests/vet/windows",
-      "job": "vet",
-      "owner": "CI maintainer with affected package/harness owner",
-      "variant": {
-        "cgo": "setup-go platform default; explicit command overrides retained",
-        "matrix": {
-          "name": "windows",
-          "os": "windows-latest",
-          "timeout_minutes": 15
-        },
-        "race": false,
-        "runs_on": "${{ matrix.os }}",
-        "tags": "entry command defaults/flags retained"
-      },
-      "workflow": "treedb-tests.yml"
-    },
-    {
-      "id": "treedb-tests/test/ubuntu-latest-1",
-      "job": "test",
-      "owner": "CI maintainer with affected package/harness owner",
-      "variant": {
-        "cgo": "setup-go platform default; explicit command overrides retained",
-        "matrix": {
-          "name": "ubuntu-latest-1",
-          "os": "ubuntu-latest",
-          "package_shard_count": 3,
-          "package_shard_index": 0,
-          "shard_kind": "all",
-          "timeout": 25
-        },
-        "race": false,
-        "runs_on": "${{ matrix.os }}",
-        "tags": "entry command defaults/flags retained"
-      },
-      "workflow": "treedb-tests.yml"
-    },
-    {
-      "id": "treedb-tests/test/ubuntu-latest-2",
-      "job": "test",
-      "owner": "CI maintainer with affected package/harness owner",
-      "variant": {
-        "cgo": "setup-go platform default; explicit command overrides retained",
-        "matrix": {
-          "name": "ubuntu-latest-2",
-          "os": "ubuntu-latest",
-          "package_shard_count": 3,
-          "package_shard_index": 1,
-          "shard_kind": "all",
-          "timeout": 25
-        },
-        "race": false,
-        "runs_on": "${{ matrix.os }}",
-        "tags": "entry command defaults/flags retained"
-      },
-      "workflow": "treedb-tests.yml"
-    },
-    {
-      "id": "treedb-tests/test/ubuntu-latest-3",
-      "job": "test",
-      "owner": "CI maintainer with affected package/harness owner",
-      "variant": {
-        "cgo": "setup-go platform default; explicit command overrides retained",
-        "matrix": {
-          "name": "ubuntu-latest-3",
-          "os": "ubuntu-latest",
-          "package_shard_count": 3,
-          "package_shard_index": 2,
-          "shard_kind": "all",
-          "timeout": 25
-        },
-        "race": false,
-        "runs_on": "${{ matrix.os }}",
-        "tags": "entry command defaults/flags retained"
-      },
-      "workflow": "treedb-tests.yml"
-    },
-    {
-      "id": "treedb-tests/test/macos-latest-1",
-      "job": "test",
-      "owner": "CI maintainer with affected package/harness owner",
-      "variant": {
-        "cgo": "setup-go platform default; explicit command overrides retained",
-        "matrix": {
-          "name": "macos-latest-1",
-          "os": "macos-latest",
-          "package_shard_count": 3,
-          "package_shard_index": 0,
-          "shard_kind": "all",
-          "timeout": 30
-        },
-        "race": false,
-        "runs_on": "${{ matrix.os }}",
-        "tags": "entry command defaults/flags retained"
-      },
-      "workflow": "treedb-tests.yml"
-    },
-    {
-      "id": "treedb-tests/test/macos-latest-2",
-      "job": "test",
-      "owner": "CI maintainer with affected package/harness owner",
-      "variant": {
-        "cgo": "setup-go platform default; explicit command overrides retained",
-        "matrix": {
-          "name": "macos-latest-2",
-          "os": "macos-latest",
-          "package_shard_count": 3,
-          "package_shard_index": 1,
-          "shard_kind": "all",
-          "timeout": 30
-        },
-        "race": false,
-        "runs_on": "${{ matrix.os }}",
-        "tags": "entry command defaults/flags retained"
-      },
-      "workflow": "treedb-tests.yml"
-    },
-    {
-      "id": "treedb-tests/test/macos-latest-3",
-      "job": "test",
-      "owner": "CI maintainer with affected package/harness owner",
-      "variant": {
-        "cgo": "setup-go platform default; explicit command overrides retained",
-        "matrix": {
-          "name": "macos-latest-3",
-          "os": "macos-latest",
-          "package_shard_count": 3,
-          "package_shard_index": 2,
-          "shard_kind": "all",
-          "timeout": 30
-        },
-        "race": false,
-        "runs_on": "${{ matrix.os }}",
-        "tags": "entry command defaults/flags retained"
-      },
-      "workflow": "treedb-tests.yml"
-    },
-    {
-      "id": "treedb-tests/test/windows-mongo-gateway",
-      "job": "test",
-      "owner": "CI maintainer with affected package/harness owner",
-      "variant": {
-        "cgo": "setup-go platform default; explicit command overrides retained",
-        "matrix": {
-          "name": "windows-mongo-gateway",
-          "os": "windows-latest",
-          "shard_kind": "windows-mongo",
-          "timeout": 40
-        },
-        "race": false,
-        "runs_on": "${{ matrix.os }}",
-        "tags": "entry command defaults/flags retained"
-      },
-      "workflow": "treedb-tests.yml"
-    },
-    {
-      "id": "treedb-tests/test/windows-nativewire",
-      "job": "test",
-      "owner": "CI maintainer with affected package/harness owner",
-      "variant": {
-        "cgo": "setup-go platform default; explicit command overrides retained",
-        "matrix": {
-          "name": "windows-nativewire",
-          "os": "windows-latest",
-          "shard_kind": "windows-nativewire",
-          "timeout": 40
-        },
-        "race": false,
-        "runs_on": "${{ matrix.os }}",
-        "tags": "entry command defaults/flags retained"
-      },
-      "workflow": "treedb-tests.yml"
-    },
-    {
-      "id": "treedb-tests/test/windows-powerloss-oracle",
-      "job": "test",
-      "owner": "CI maintainer with affected package/harness owner",
-      "variant": {
-        "cgo": "setup-go platform default; explicit command overrides retained",
-        "matrix": {
-          "name": "windows-powerloss-oracle",
-          "os": "windows-latest",
-          "shard_kind": "windows-powerloss-oracle",
-          "timeout": 40
-        },
-        "race": false,
-        "runs_on": "${{ matrix.os }}",
-        "tags": "entry command defaults/flags retained"
-      },
-      "workflow": "treedb-tests.yml"
-    },
-    {
-      "id": "treedb-tests/test/windows-core-1",
-      "job": "test",
-      "owner": "CI maintainer with affected package/harness owner",
-      "variant": {
-        "cgo": "setup-go platform default; explicit command overrides retained",
-        "matrix": {
-          "name": "windows-core-1",
-          "os": "windows-latest",
-          "package_shard_count": 8,
-          "package_shard_index": 0,
-          "shard_kind": "windows-core",
-          "timeout": 40
-        },
-        "race": false,
-        "runs_on": "${{ matrix.os }}",
-        "tags": "entry command defaults/flags retained"
-      },
-      "workflow": "treedb-tests.yml"
-    },
-    {
-      "id": "treedb-tests/test/windows-core-2",
-      "job": "test",
-      "owner": "CI maintainer with affected package/harness owner",
-      "variant": {
-        "cgo": "setup-go platform default; explicit command overrides retained",
-        "matrix": {
-          "name": "windows-core-2",
-          "os": "windows-latest",
-          "package_shard_count": 8,
-          "package_shard_index": 1,
-          "shard_kind": "windows-core",
-          "timeout": 40
-        },
-        "race": false,
-        "runs_on": "${{ matrix.os }}",
-        "tags": "entry command defaults/flags retained"
-      },
-      "workflow": "treedb-tests.yml"
-    },
-    {
-      "id": "treedb-tests/test/windows-core-3",
-      "job": "test",
-      "owner": "CI maintainer with affected package/harness owner",
-      "variant": {
-        "cgo": "setup-go platform default; explicit command overrides retained",
-        "matrix": {
-          "name": "windows-core-3",
-          "os": "windows-latest",
-          "package_shard_count": 8,
-          "package_shard_index": 2,
-          "shard_kind": "windows-core",
-          "timeout": 40
-        },
-        "race": false,
-        "runs_on": "${{ matrix.os }}",
-        "tags": "entry command defaults/flags retained"
-      },
-      "workflow": "treedb-tests.yml"
-    },
-    {
-      "id": "treedb-tests/test/windows-core-4",
-      "job": "test",
-      "owner": "CI maintainer with affected package/harness owner",
-      "variant": {
-        "cgo": "setup-go platform default; explicit command overrides retained",
-        "matrix": {
-          "name": "windows-core-4",
-          "os": "windows-latest",
-          "package_shard_count": 8,
-          "package_shard_index": 3,
-          "shard_kind": "windows-core",
-          "timeout": 40
-        },
-        "race": false,
-        "runs_on": "${{ matrix.os }}",
-        "tags": "entry command defaults/flags retained"
-      },
-      "workflow": "treedb-tests.yml"
-    },
-    {
-      "id": "treedb-tests/test/windows-core-5",
-      "job": "test",
-      "owner": "CI maintainer with affected package/harness owner",
-      "variant": {
-        "cgo": "setup-go platform default; explicit command overrides retained",
-        "matrix": {
-          "name": "windows-core-5",
-          "os": "windows-latest",
-          "package_shard_count": 8,
-          "package_shard_index": 4,
-          "shard_kind": "windows-core",
-          "timeout": 40
-        },
-        "race": false,
-        "runs_on": "${{ matrix.os }}",
-        "tags": "entry command defaults/flags retained"
-      },
-      "workflow": "treedb-tests.yml"
-    },
-    {
-      "id": "treedb-tests/test/windows-core-6",
-      "job": "test",
-      "owner": "CI maintainer with affected package/harness owner",
-      "variant": {
-        "cgo": "setup-go platform default; explicit command overrides retained",
-        "matrix": {
-          "name": "windows-core-6",
-          "os": "windows-latest",
-          "package_shard_count": 8,
-          "package_shard_index": 5,
-          "shard_kind": "windows-core",
-          "timeout": 40
-        },
-        "race": false,
-        "runs_on": "${{ matrix.os }}",
-        "tags": "entry command defaults/flags retained"
-      },
-      "workflow": "treedb-tests.yml"
-    },
-    {
-      "id": "treedb-tests/test/windows-core-7",
-      "job": "test",
-      "owner": "CI maintainer with affected package/harness owner",
-      "variant": {
-        "cgo": "setup-go platform default; explicit command overrides retained",
-        "matrix": {
-          "name": "windows-core-7",
-          "os": "windows-latest",
-          "package_shard_count": 8,
-          "package_shard_index": 6,
-          "shard_kind": "windows-core",
-          "timeout": 40
-        },
-        "race": false,
-        "runs_on": "${{ matrix.os }}",
-        "tags": "entry command defaults/flags retained"
-      },
-      "workflow": "treedb-tests.yml"
-    },
-    {
-      "id": "treedb-tests/test/windows-core-8",
-      "job": "test",
-      "owner": "CI maintainer with affected package/harness owner",
-      "variant": {
-        "cgo": "setup-go platform default; explicit command overrides retained",
-        "matrix": {
-          "name": "windows-core-8",
-          "os": "windows-latest",
-          "package_shard_count": 8,
-          "package_shard_index": 7,
-          "shard_kind": "windows-core",
-          "timeout": 40
-        },
-        "race": false,
-        "runs_on": "${{ matrix.os }}",
-        "tags": "entry command defaults/flags retained"
-      },
-      "workflow": "treedb-tests.yml"
-    },
-    {
-      "id": "treedb-tests/test/windows-caching-heavy-1",
-      "job": "test",
-      "owner": "CI maintainer with affected package/harness owner",
-      "variant": {
-        "cgo": "setup-go platform default; explicit command overrides retained",
-        "matrix": {
-          "heavy_shard_count": 2,
-          "heavy_shard_index": 0,
-          "name": "windows-caching-heavy-1",
-          "os": "windows-latest",
-          "shard_kind": "windows-caching-heavy",
-          "timeout": 25
-        },
-        "race": false,
-        "runs_on": "${{ matrix.os }}",
-        "tags": "entry command defaults/flags retained"
-      },
-      "workflow": "treedb-tests.yml"
-    },
-    {
-      "id": "treedb-tests/test/windows-caching-heavy-2",
-      "job": "test",
-      "owner": "CI maintainer with affected package/harness owner",
-      "variant": {
-        "cgo": "setup-go platform default; explicit command overrides retained",
-        "matrix": {
-          "heavy_shard_count": 2,
-          "heavy_shard_index": 1,
-          "name": "windows-caching-heavy-2",
-          "os": "windows-latest",
-          "shard_kind": "windows-caching-heavy",
-          "timeout": 25
-        },
-        "race": false,
-        "runs_on": "${{ matrix.os }}",
-        "tags": "entry command defaults/flags retained"
-      },
-      "workflow": "treedb-tests.yml"
-    },
-    {
-      "id": "treedb-tests/test/windows-caching-rest-1",
-      "job": "test",
-      "owner": "CI maintainer with affected package/harness owner",
-      "variant": {
-        "cgo": "setup-go platform default; explicit command overrides retained",
-        "matrix": {
-          "name": "windows-caching-rest-1",
-          "os": "windows-latest",
-          "rest_shard_count": 3,
-          "rest_shard_index": 0,
-          "shard_kind": "windows-caching-rest",
-          "timeout": 25
-        },
-        "race": false,
-        "runs_on": "${{ matrix.os }}",
-        "tags": "entry command defaults/flags retained"
-      },
-      "workflow": "treedb-tests.yml"
-    },
-    {
-      "id": "treedb-tests/test/windows-caching-rest-2",
-      "job": "test",
-      "owner": "CI maintainer with affected package/harness owner",
-      "variant": {
-        "cgo": "setup-go platform default; explicit command overrides retained",
-        "matrix": {
-          "name": "windows-caching-rest-2",
-          "os": "windows-latest",
-          "rest_shard_count": 3,
-          "rest_shard_index": 1,
-          "shard_kind": "windows-caching-rest",
-          "timeout": 25
-        },
-        "race": false,
-        "runs_on": "${{ matrix.os }}",
-        "tags": "entry command defaults/flags retained"
-      },
-      "workflow": "treedb-tests.yml"
-    },
-    {
-      "id": "treedb-tests/test/windows-caching-rest-3",
-      "job": "test",
-      "owner": "CI maintainer with affected package/harness owner",
-      "variant": {
-        "cgo": "setup-go platform default; explicit command overrides retained",
-        "matrix": {
-          "name": "windows-caching-rest-3",
-          "os": "windows-latest",
-          "rest_shard_count": 3,
-          "rest_shard_index": 2,
-          "shard_kind": "windows-caching-rest",
-          "timeout": 25
-        },
-        "race": false,
-        "runs_on": "${{ matrix.os }}",
-        "tags": "entry command defaults/flags retained"
-      },
-      "workflow": "treedb-tests.yml"
-    },
-    {
-      "id": "treedb-tests/race/1",
-      "job": "race",
-      "owner": "CI maintainer with affected package/harness owner",
-      "variant": {
-        "cgo": "setup-go platform default; explicit command overrides retained",
-        "matrix": {
-          "shard": 1,
-          "shard_count": 7,
-          "shard_index": 0,
-          "shard_kind": "core"
-        },
-        "race": true,
-        "runs_on": "ubuntu-latest",
-        "tags": "entry command defaults/flags retained"
-      },
-      "workflow": "treedb-tests.yml"
-    },
-    {
-      "id": "treedb-tests/race/2",
-      "job": "race",
-      "owner": "CI maintainer with affected package/harness owner",
-      "variant": {
-        "cgo": "setup-go platform default; explicit command overrides retained",
-        "matrix": {
-          "shard": 2,
-          "shard_count": 7,
-          "shard_index": 1,
-          "shard_kind": "core"
-        },
-        "race": true,
-        "runs_on": "ubuntu-latest",
-        "tags": "entry command defaults/flags retained"
-      },
-      "workflow": "treedb-tests.yml"
-    },
-    {
-      "id": "treedb-tests/race/3",
-      "job": "race",
-      "owner": "CI maintainer with affected package/harness owner",
-      "variant": {
-        "cgo": "setup-go platform default; explicit command overrides retained",
-        "matrix": {
-          "shard": 3,
-          "shard_count": 7,
-          "shard_index": 2,
-          "shard_kind": "core"
-        },
-        "race": true,
-        "runs_on": "ubuntu-latest",
-        "tags": "entry command defaults/flags retained"
-      },
-      "workflow": "treedb-tests.yml"
-    },
-    {
-      "id": "treedb-tests/race/4",
-      "job": "race",
-      "owner": "CI maintainer with affected package/harness owner",
-      "variant": {
-        "cgo": "setup-go platform default; explicit command overrides retained",
-        "matrix": {
-          "shard": 4,
-          "shard_count": 7,
-          "shard_index": 3,
-          "shard_kind": "core"
-        },
-        "race": true,
-        "runs_on": "ubuntu-latest",
-        "tags": "entry command defaults/flags retained"
-      },
-      "workflow": "treedb-tests.yml"
-    },
-    {
-      "id": "treedb-tests/race/5",
-      "job": "race",
-      "owner": "CI maintainer with affected package/harness owner",
-      "variant": {
-        "cgo": "setup-go platform default; explicit command overrides retained",
-        "matrix": {
-          "shard": 5,
-          "shard_count": 7,
-          "shard_index": 4,
-          "shard_kind": "core"
-        },
-        "race": true,
-        "runs_on": "ubuntu-latest",
-        "tags": "entry command defaults/flags retained"
-      },
-      "workflow": "treedb-tests.yml"
-    },
-    {
-      "id": "treedb-tests/race/6",
-      "job": "race",
-      "owner": "CI maintainer with affected package/harness owner",
-      "variant": {
-        "cgo": "setup-go platform default; explicit command overrides retained",
-        "matrix": {
-          "shard": 6,
-          "shard_count": 7,
-          "shard_index": 5,
-          "shard_kind": "core"
-        },
-        "race": true,
-        "runs_on": "ubuntu-latest",
-        "tags": "entry command defaults/flags retained"
-      },
-      "workflow": "treedb-tests.yml"
-    },
-    {
-      "id": "treedb-tests/race/7",
-      "job": "race",
-      "owner": "CI maintainer with affected package/harness owner",
-      "variant": {
-        "cgo": "setup-go platform default; explicit command overrides retained",
-        "matrix": {
-          "shard": 7,
-          "shard_count": 7,
-          "shard_index": 6,
-          "shard_kind": "core"
-        },
-        "race": true,
-        "runs_on": "ubuntu-latest",
-        "tags": "entry command defaults/flags retained"
-      },
-      "workflow": "treedb-tests.yml"
-    },
-    {
-      "id": "treedb-tests/race/8",
-      "job": "race",
-      "owner": "CI maintainer with affected package/harness owner",
-      "variant": {
-        "cgo": "setup-go platform default; explicit command overrides retained",
-        "matrix": {
-          "shard": 8,
-          "shard_count": 1,
-          "shard_index": 0,
-          "shard_kind": "collections"
-        },
-        "race": true,
-        "runs_on": "ubuntu-latest",
-        "tags": "entry command defaults/flags retained"
-      },
-      "workflow": "treedb-tests.yml"
-    },
-    {
-      "id": "treedb-tests/perf/single",
-      "job": "perf",
-      "owner": "CI maintainer with affected package/harness owner",
-      "variant": {
-        "cgo": "setup-go platform default; explicit command overrides retained",
-        "matrix": {},
-        "race": false,
-        "runs_on": "ubuntu-latest",
-        "tags": "entry command defaults/flags retained"
-      },
-      "workflow": "treedb-tests.yml"
-    },
-    {
-      "id": "treedb-tests/snapshot-iterator-perf/single",
-      "job": "snapshot-iterator-perf",
-      "owner": "CI maintainer with affected package/harness owner",
-      "variant": {
-        "cgo": "setup-go platform default; explicit command overrides retained",
-        "matrix": {},
-        "race": false,
-        "runs_on": "ubuntu-latest",
-        "tags": "entry command defaults/flags retained"
-      },
-      "workflow": "treedb-tests.yml"
-    },
-    {
-      "id": "treedb-tests/getversioned-bytes-acceptance/single",
-      "job": "getversioned-bytes-acceptance",
-      "owner": "CI maintainer with affected package/harness owner",
-      "variant": {
-        "cgo": "setup-go platform default; explicit command overrides retained",
-        "matrix": {},
-        "race": false,
-        "runs_on": "ubuntu-24.04",
-        "tags": "entry command defaults/flags retained"
-      },
-      "workflow": "treedb-tests.yml"
-    },
-    {
-      "id": "treedb-tests/required/single",
-      "job": "required",
-      "owner": "CI maintainer with affected package/harness owner",
-      "variant": {
-        "cgo": "setup-go platform default; explicit command overrides retained",
-        "matrix": {},
-        "race": false,
-        "runs_on": "ubuntu-latest",
-        "tags": "entry command defaults/flags retained"
-      },
-      "workflow": "treedb-tests.yml"
     },
     {
       "id": "treedb-vacuum-m0-observation/observe/single",
@@ -1357,71 +1190,29 @@
         "tags": "entry command defaults/flags retained"
       },
       "workflow": "unified-bench-suites.yml"
-    },
-    {
-      "id": "unified-bench-tests/macos-scope/single",
-      "job": "macos-scope",
-      "owner": "CI maintainer with affected package/harness owner",
-      "variant": {
-        "cgo": "setup-go platform default; explicit command overrides retained",
-        "matrix": {},
-        "race": false,
-        "runs_on": "ubuntu-latest",
-        "tags": "entry command defaults/flags retained"
-      },
-      "workflow": "unified-bench-tests.yml"
-    },
-    {
-      "id": "unified-bench-tests/test/ubuntu-latest",
-      "job": "test",
-      "owner": "CI maintainer with affected package/harness owner",
-      "variant": {
-        "cgo": "setup-go platform default; explicit command overrides retained",
-        "matrix": {
-          "os": "ubuntu-latest"
-        },
-        "race": true,
-        "runs_on": "${{ matrix.os }}",
-        "tags": "entry command defaults/flags retained"
-      },
-      "workflow": "unified-bench-tests.yml"
-    },
-    {
-      "id": "unified-bench-tests/macos/single",
-      "job": "macos",
-      "owner": "CI maintainer with affected package/harness owner",
-      "variant": {
-        "cgo": "setup-go platform default; explicit command overrides retained",
-        "matrix": {},
-        "race": true,
-        "runs_on": "macos-latest",
-        "tags": "entry command defaults/flags retained"
-      },
-      "workflow": "unified-bench-tests.yml"
     }
   ],
   "mode": "advisory",
   "rules": [
     {
       "consumers": [
+        "ci-full-sweep.yml",
+        "ci.yml",
         "cow-c3-hosted-qualification.yml",
-        "format.yml",
-        "hashdb-tests.yml",
         "memtier-bench.yml",
         "owner-local-metadata-qualification.yml",
         "peer-security-qualification.yml",
         "race.yml",
         "read-snapshot-guardrails.yml",
         "redis-bench.yml",
-        "root-tests.yml",
         "sparse-catalog-qualification.yml",
+        "treedb-index.yml",
         "treedb-mvcc-maintenance-diagnostic.yml",
         "treedb-primary-order-diagnostic.yml",
-        "treedb-tests.yml",
+        "treedb-raw-cow-5677-short.yml",
         "treedb-vacuum-m0-observation.yml",
         "treedb-vacuum-m0.yml",
-        "unified-bench-suites.yml",
-        "unified-bench-tests.yml"
+        "unified-bench-suites.yml"
       ],
       "full": true,
       "glob": "*.go",
@@ -1429,24 +1220,23 @@
     },
     {
       "consumers": [
+        "ci-full-sweep.yml",
+        "ci.yml",
         "cow-c3-hosted-qualification.yml",
-        "format.yml",
-        "hashdb-tests.yml",
         "memtier-bench.yml",
         "owner-local-metadata-qualification.yml",
         "peer-security-qualification.yml",
         "race.yml",
         "read-snapshot-guardrails.yml",
         "redis-bench.yml",
-        "root-tests.yml",
         "sparse-catalog-qualification.yml",
+        "treedb-index.yml",
         "treedb-mvcc-maintenance-diagnostic.yml",
         "treedb-primary-order-diagnostic.yml",
-        "treedb-tests.yml",
+        "treedb-raw-cow-5677-short.yml",
         "treedb-vacuum-m0-observation.yml",
         "treedb-vacuum-m0.yml",
-        "unified-bench-suites.yml",
-        "unified-bench-tests.yml"
+        "unified-bench-suites.yml"
       ],
       "full": true,
       "glob": "*.py",
@@ -1454,24 +1244,23 @@
     },
     {
       "consumers": [
+        "ci-full-sweep.yml",
+        "ci.yml",
         "cow-c3-hosted-qualification.yml",
-        "format.yml",
-        "hashdb-tests.yml",
         "memtier-bench.yml",
         "owner-local-metadata-qualification.yml",
         "peer-security-qualification.yml",
         "race.yml",
         "read-snapshot-guardrails.yml",
         "redis-bench.yml",
-        "root-tests.yml",
         "sparse-catalog-qualification.yml",
+        "treedb-index.yml",
         "treedb-mvcc-maintenance-diagnostic.yml",
         "treedb-primary-order-diagnostic.yml",
-        "treedb-tests.yml",
+        "treedb-raw-cow-5677-short.yml",
         "treedb-vacuum-m0-observation.yml",
         "treedb-vacuum-m0.yml",
-        "unified-bench-suites.yml",
-        "unified-bench-tests.yml"
+        "unified-bench-suites.yml"
       ],
       "full": true,
       "glob": "*.sh",
@@ -1479,36 +1268,37 @@
     },
     {
       "consumers": [
-        "root-tests.yml",
+        "ci.yml/preflight",
+        "ci.yml/docs-checks",
+        "ci.yml/ci-gate",
+        "ci-full-sweep.yml/root-ubuntu",
+        "ci-full-sweep.yml/treedb-ubuntu",
+        "ci-full-sweep.yml/treedb-race",
         "treedb-mvcc-maintenance-diagnostic.yml",
-        "treedb-tests.yml/race",
-        "treedb-tests.yml/test",
-        "treedb-vacuum-m0-observation.yml",
-        "unified-bench-tests.yml/macos-scope"
+        "treedb-vacuum-m0-observation.yml"
       ],
       "glob": "docs/**",
       "reason": "docs-and-tracked-utf8-naming-consumers Native PR scope decisions can consume this change list; standalone root Mac owners remain conservatively retained."
     },
     {
       "consumers": [
+        "ci-full-sweep.yml",
+        "ci.yml",
         "cow-c3-hosted-qualification.yml",
-        "format.yml",
-        "hashdb-tests.yml",
         "memtier-bench.yml",
         "owner-local-metadata-qualification.yml",
         "peer-security-qualification.yml",
         "race.yml",
         "read-snapshot-guardrails.yml",
         "redis-bench.yml",
-        "root-tests.yml",
         "sparse-catalog-qualification.yml",
+        "treedb-index.yml",
         "treedb-mvcc-maintenance-diagnostic.yml",
         "treedb-primary-order-diagnostic.yml",
-        "treedb-tests.yml",
+        "treedb-raw-cow-5677-short.yml",
         "treedb-vacuum-m0-observation.yml",
         "treedb-vacuum-m0.yml",
-        "unified-bench-suites.yml",
-        "unified-bench-tests.yml"
+        "unified-bench-suites.yml"
       ],
       "full": true,
       "glob": "TreeDB/**",
@@ -1516,24 +1306,23 @@
     },
     {
       "consumers": [
+        "ci-full-sweep.yml",
+        "ci.yml",
         "cow-c3-hosted-qualification.yml",
-        "format.yml",
-        "hashdb-tests.yml",
         "memtier-bench.yml",
         "owner-local-metadata-qualification.yml",
         "peer-security-qualification.yml",
         "race.yml",
         "read-snapshot-guardrails.yml",
         "redis-bench.yml",
-        "root-tests.yml",
         "sparse-catalog-qualification.yml",
+        "treedb-index.yml",
         "treedb-mvcc-maintenance-diagnostic.yml",
         "treedb-primary-order-diagnostic.yml",
-        "treedb-tests.yml",
+        "treedb-raw-cow-5677-short.yml",
         "treedb-vacuum-m0-observation.yml",
         "treedb-vacuum-m0.yml",
-        "unified-bench-suites.yml",
-        "unified-bench-tests.yml"
+        "unified-bench-suites.yml"
       ],
       "full": true,
       "glob": "HashDB/**",
@@ -1541,24 +1330,23 @@
     },
     {
       "consumers": [
+        "ci-full-sweep.yml",
+        "ci.yml",
         "cow-c3-hosted-qualification.yml",
-        "format.yml",
-        "hashdb-tests.yml",
         "memtier-bench.yml",
         "owner-local-metadata-qualification.yml",
         "peer-security-qualification.yml",
         "race.yml",
         "read-snapshot-guardrails.yml",
         "redis-bench.yml",
-        "root-tests.yml",
         "sparse-catalog-qualification.yml",
+        "treedb-index.yml",
         "treedb-mvcc-maintenance-diagnostic.yml",
         "treedb-primary-order-diagnostic.yml",
-        "treedb-tests.yml",
+        "treedb-raw-cow-5677-short.yml",
         "treedb-vacuum-m0-observation.yml",
         "treedb-vacuum-m0.yml",
-        "unified-bench-suites.yml",
-        "unified-bench-tests.yml"
+        "unified-bench-suites.yml"
       ],
       "full": true,
       "glob": "scripts/**",
@@ -1566,24 +1354,23 @@
     },
     {
       "consumers": [
+        "ci-full-sweep.yml",
+        "ci.yml",
         "cow-c3-hosted-qualification.yml",
-        "format.yml",
-        "hashdb-tests.yml",
         "memtier-bench.yml",
         "owner-local-metadata-qualification.yml",
         "peer-security-qualification.yml",
         "race.yml",
         "read-snapshot-guardrails.yml",
         "redis-bench.yml",
-        "root-tests.yml",
         "sparse-catalog-qualification.yml",
+        "treedb-index.yml",
         "treedb-mvcc-maintenance-diagnostic.yml",
         "treedb-primary-order-diagnostic.yml",
-        "treedb-tests.yml",
+        "treedb-raw-cow-5677-short.yml",
         "treedb-vacuum-m0-observation.yml",
         "treedb-vacuum-m0.yml",
-        "unified-bench-suites.yml",
-        "unified-bench-tests.yml"
+        "unified-bench-suites.yml"
       ],
       "full": true,
       "glob": "clients/**",
@@ -1591,24 +1378,23 @@
     },
     {
       "consumers": [
+        "ci-full-sweep.yml",
+        "ci.yml",
         "cow-c3-hosted-qualification.yml",
-        "format.yml",
-        "hashdb-tests.yml",
         "memtier-bench.yml",
         "owner-local-metadata-qualification.yml",
         "peer-security-qualification.yml",
         "race.yml",
         "read-snapshot-guardrails.yml",
         "redis-bench.yml",
-        "root-tests.yml",
         "sparse-catalog-qualification.yml",
+        "treedb-index.yml",
         "treedb-mvcc-maintenance-diagnostic.yml",
         "treedb-primary-order-diagnostic.yml",
-        "treedb-tests.yml",
+        "treedb-raw-cow-5677-short.yml",
         "treedb-vacuum-m0-observation.yml",
         "treedb-vacuum-m0.yml",
-        "unified-bench-suites.yml",
-        "unified-bench-tests.yml"
+        "unified-bench-suites.yml"
       ],
       "full": true,
       "glob": "benchmarks/**",
@@ -1616,24 +1402,23 @@
     },
     {
       "consumers": [
+        "ci-full-sweep.yml",
+        "ci.yml",
         "cow-c3-hosted-qualification.yml",
-        "format.yml",
-        "hashdb-tests.yml",
         "memtier-bench.yml",
         "owner-local-metadata-qualification.yml",
         "peer-security-qualification.yml",
         "race.yml",
         "read-snapshot-guardrails.yml",
         "redis-bench.yml",
-        "root-tests.yml",
         "sparse-catalog-qualification.yml",
+        "treedb-index.yml",
         "treedb-mvcc-maintenance-diagnostic.yml",
         "treedb-primary-order-diagnostic.yml",
-        "treedb-tests.yml",
+        "treedb-raw-cow-5677-short.yml",
         "treedb-vacuum-m0-observation.yml",
         "treedb-vacuum-m0.yml",
-        "unified-bench-suites.yml",
-        "unified-bench-tests.yml"
+        "unified-bench-suites.yml"
       ],
       "full": true,
       "glob": "experiments/**",
@@ -1641,24 +1426,23 @@
     },
     {
       "consumers": [
+        "ci-full-sweep.yml",
+        "ci.yml",
         "cow-c3-hosted-qualification.yml",
-        "format.yml",
-        "hashdb-tests.yml",
         "memtier-bench.yml",
         "owner-local-metadata-qualification.yml",
         "peer-security-qualification.yml",
         "race.yml",
         "read-snapshot-guardrails.yml",
         "redis-bench.yml",
-        "root-tests.yml",
         "sparse-catalog-qualification.yml",
+        "treedb-index.yml",
         "treedb-mvcc-maintenance-diagnostic.yml",
         "treedb-primary-order-diagnostic.yml",
-        "treedb-tests.yml",
+        "treedb-raw-cow-5677-short.yml",
         "treedb-vacuum-m0-observation.yml",
         "treedb-vacuum-m0.yml",
-        "unified-bench-suites.yml",
-        "unified-bench-tests.yml"
+        "unified-bench-suites.yml"
       ],
       "full": true,
       "glob": "third_party/**",
@@ -1667,6 +1451,1095 @@
   ],
   "schema_version": 2,
   "workflows": {
+    "ci-full-sweep.yml": {
+      "coverage": "source workflow owns actual event eligibility; forecast never changes execution",
+      "events": {
+        "schedule": [
+          {
+            "cron": "0 */8 * * *"
+          }
+        ],
+        "workflow_call": {
+          "inputs": {
+            "force": {
+              "default": true,
+              "required": false,
+              "type": "boolean"
+            },
+            "run_macos": {
+              "default": true,
+              "required": false,
+              "type": "boolean"
+            },
+            "run_perf_and_suites": {
+              "default": true,
+              "required": false,
+              "type": "boolean"
+            },
+            "run_race": {
+              "default": true,
+              "required": false,
+              "type": "boolean"
+            },
+            "run_redis_bench": {
+              "default": false,
+              "required": false,
+              "type": "boolean"
+            },
+            "run_windows": {
+              "default": true,
+              "required": false,
+              "type": "boolean"
+            }
+          }
+        },
+        "workflow_dispatch": {
+          "inputs": {
+            "force": {
+              "default": true,
+              "description": "Force run even if main HEAD matches last passing scheduled sweep",
+              "required": false,
+              "type": "boolean"
+            },
+            "run_macos": {
+              "default": true,
+              "description": "Run macOS TreeDB, Root, and unified_bench suites",
+              "required": false,
+              "type": "boolean"
+            },
+            "run_perf_and_suites": {
+              "default": true,
+              "description": "Run perf-smoke, snapshot-iterator-perf, read-snapshot guardrail, and unified_bench suites",
+              "required": false,
+              "type": "boolean"
+            },
+            "run_race": {
+              "default": true,
+              "description": "Run full 8-shard Linux TreeDB -race suite",
+              "required": false,
+              "type": "boolean"
+            },
+            "run_redis_bench": {
+              "default": false,
+              "description": "Run Docker redisserver protocol bench",
+              "required": false,
+              "type": "boolean"
+            },
+            "run_windows": {
+              "default": true,
+              "description": "Run Windows TreeDB (7 balanced shards) suites",
+              "required": false,
+              "type": "boolean"
+            }
+          }
+        }
+      },
+      "git_blob": "b18d9d56540c6f231bb9716b4c67c400ea1539a6",
+      "jobs": {
+        "full-sweep-gate": {
+          "checkout": [],
+          "commands": [
+            {
+              "command_sha256": "a454f642b89bffb0d3c75561c14009111c964718072483196aa80bf2a079ba2a",
+              "entrypoint": ".github/workflows/ci-full-sweep.yml:925",
+              "env": {
+                "GUARD_RESULT": "${{ needs.guard.result }}",
+                "PERF_RESULT": "${{ needs.perf-smoke.result }}",
+                "RACE_RESULT": "${{ needs.treedb-race.result }}",
+                "REDIS_RESULT": "${{ needs.redis-bench.result }}",
+                "ROOT_MACOS_RESULT": "${{ needs.root-macos.result }}",
+                "ROOT_UBUNTU_RESULT": "${{ needs.root-ubuntu.result }}",
+                "RUN_MACOS": "${{ needs.guard.outputs.run_macos }}",
+                "RUN_PERF": "${{ needs.guard.outputs.run_perf_and_suites }}",
+                "RUN_RACE": "${{ needs.guard.outputs.run_race }}",
+                "RUN_REDIS": "${{ needs.guard.outputs.run_redis_bench }}",
+                "RUN_WINDOWS": "${{ needs.guard.outputs.run_windows }}",
+                "SHOULD_RUN": "${{ needs.guard.outputs.should_run }}",
+                "SNAPSHOT_ITER_RESULT": "${{ needs.snapshot-iterator-perf.result }}",
+                "TREEDB_MACOS_RESULT": "${{ needs.treedb-macos.result }}",
+                "TREEDB_UBUNTU_RESULT": "${{ needs.treedb-ubuntu.result }}",
+                "TREEDB_WIN_RESULT": "${{ needs.treedb-windows.result }}",
+                "UNIFIED_LINUX_RESULT": "${{ needs.unified-bench-linux.result }}",
+                "UNIFIED_MACOS_RESULT": "${{ needs.unified-bench-macos.result }}"
+              },
+              "invocation": "shell block at source entrypoint; source workflow owns exact commands",
+              "name": "Verify fail-closed full sweep outcomes"
+            }
+          ],
+          "environment": {},
+          "matrix": null,
+          "module": "root go.mod (GOWORK per entry command; no nested module qualification)",
+          "race": false,
+          "runs_on": "ubuntu-latest"
+        },
+        "guard": {
+          "checkout": [],
+          "commands": [
+            {
+              "command_sha256": "cb2c0087c2c8289f802ba5834506dc26cc8e5e0b6726a2076c7f3672b75375d8",
+              "entrypoint": ".github/workflows/ci-full-sweep.yml:102",
+              "env": {
+                "CURRENT_SHA": "${{ github.sha }}",
+                "EVENT_NAME": "${{ github.event_name }}",
+                "GH_TOKEN": "${{ github.token }}",
+                "IN_FORCE": "${{ inputs.force }}",
+                "IN_MACOS": "${{ inputs.run_macos }}",
+                "IN_PERF": "${{ inputs.run_perf_and_suites }}",
+                "IN_RACE": "${{ inputs.run_race }}",
+                "IN_REDIS": "${{ inputs.run_redis_bench }}",
+                "IN_WINDOWS": "${{ inputs.run_windows }}",
+                "REPO": "${{ github.repository }}"
+              },
+              "invocation": "shell block at source entrypoint; source workflow owns exact commands",
+              "name": "Evaluate SHA change and sweep toggles"
+            }
+          ],
+          "environment": {},
+          "matrix": null,
+          "module": "root go.mod (GOWORK per entry command; no nested module qualification)",
+          "race": false,
+          "runs_on": "ubuntu-latest"
+        },
+        "perf-smoke": {
+          "checkout": [
+            {
+              "persist-credentials": false
+            }
+          ],
+          "commands": [
+            {
+              "command_sha256": "e4555e237d48e5423850ceb677994ca50fa2ec16e178b290035db7aba17aaa2b",
+              "entrypoint": ".github/workflows/ci-full-sweep.yml:606",
+              "env": {
+                "PYTHONDONTWRITEBYTECODE": "1"
+              },
+              "invocation": "python3 .github/scripts/test_vlog_auto_incompressible.py",
+              "name": "Aggregate perf gate self-tests"
+            },
+            {
+              "command_sha256": "becb36b66d25c1d6a69199c55356d292da0709b99d2bb2bdd5f8a7edb58d7870",
+              "entrypoint": ".github/workflows/ci-full-sweep.yml:610",
+              "invocation": "shell block at source entrypoint; source workflow owns exact commands",
+              "name": "ValueLog dict compressibility bench"
+            },
+            {
+              "command_sha256": "ca620d38d59e58812d08051c3295aa0dd2d16f1fc440f56b73e759c768dc753f",
+              "entrypoint": ".github/workflows/ci-full-sweep.yml:622",
+              "invocation": "shell block at source entrypoint; source workflow owns exact commands",
+              "name": "Perf baseline checker (gate)"
+            },
+            {
+              "command_sha256": "bab88f0cdf35c36ded0b40e6a12ee7cf209001f039cbe9d4b954c8d4cdb395ca",
+              "entrypoint": ".github/workflows/ci-full-sweep.yml:634",
+              "invocation": "shell block at source entrypoint; source workflow owns exact commands",
+              "name": "Incompressible auto-vs-off gate"
+            }
+          ],
+          "environment": {},
+          "matrix": null,
+          "module": "root go.mod (GOWORK per entry command; no nested module qualification)",
+          "race": false,
+          "runs_on": "ubuntu-latest"
+        },
+        "redis-bench": {
+          "checkout": [
+            {
+              "persist-credentials": false
+            }
+          ],
+          "commands": [
+            {
+              "command_sha256": "8fe68f9851606ff80cb842347d70a192662c71b640c164945f333b8b92e8bf7d",
+              "entrypoint": ".github/workflows/ci-full-sweep.yml:876",
+              "env": {
+                "BENCH_CONCURRENCY": 30,
+                "BENCH_KEYS": 20000,
+                "BENCH_PIPELINE": 8,
+                "BENCH_SERVERS": "treedb,redis,valkey,dragonfly",
+                "BENCH_VALSIZE": 128,
+                "USE_DOCKER": "1"
+              },
+              "invocation": "shell block at source entrypoint; source workflow owns exact commands",
+              "name": "Install redis-benchmark & run protocol bench"
+            }
+          ],
+          "environment": {},
+          "matrix": null,
+          "module": "root go.mod (GOWORK per entry command; no nested module qualification)",
+          "race": false,
+          "runs_on": "ubuntu-latest"
+        },
+        "root-macos": {
+          "checkout": [
+            {
+              "persist-credentials": false
+            }
+          ],
+          "commands": [
+            {
+              "command_sha256": "9d26549c7595c28bb8b4975ec6982aa4b9bab54456c9875d1163c1a979b3d8be",
+              "entrypoint": ".github/workflows/ci-full-sweep.yml:471",
+              "invocation": "go clean -testcache",
+              "name": "Expire cached test results"
+            },
+            {
+              "command_sha256": "f5fd0fc512967be7394119bdeaffb6a60196977ee69315178d51e15ea15101c9",
+              "entrypoint": ".github/workflows/ci-full-sweep.yml:481",
+              "env": {
+                "GOMAXPROCS": 2,
+                "GOMEMLIMIT": "4GiB",
+                "GOWORK": "off",
+                "RUNNER_OS_NAME": "${{ runner.os }}",
+                "SHARD_NUM": "${{ matrix.shard }}"
+              },
+              "invocation": "shell block at source entrypoint; source workflow owns exact commands",
+              "name": "Root vet, docs-check, Python client, and tests"
+            }
+          ],
+          "environment": {},
+          "matrix": {
+            "shard": [
+              1,
+              2
+            ]
+          },
+          "module": "root go.mod (GOWORK per entry command; no nested module qualification)",
+          "race": false,
+          "runs_on": "macos-latest"
+        },
+        "root-ubuntu": {
+          "checkout": [
+            {
+              "persist-credentials": false
+            }
+          ],
+          "commands": [
+            {
+              "command_sha256": "9d26549c7595c28bb8b4975ec6982aa4b9bab54456c9875d1163c1a979b3d8be",
+              "entrypoint": ".github/workflows/ci-full-sweep.yml:471",
+              "invocation": "go clean -testcache",
+              "name": "Expire cached test results"
+            },
+            {
+              "command_sha256": "f5fd0fc512967be7394119bdeaffb6a60196977ee69315178d51e15ea15101c9",
+              "entrypoint": ".github/workflows/ci-full-sweep.yml:481",
+              "env": {
+                "GOMAXPROCS": 2,
+                "GOMEMLIMIT": "4GiB",
+                "GOWORK": "off",
+                "RUNNER_OS_NAME": "${{ runner.os }}",
+                "SHARD_NUM": "${{ matrix.shard }}"
+              },
+              "invocation": "shell block at source entrypoint; source workflow owns exact commands",
+              "name": "Root vet, docs-check, Python client, and tests"
+            }
+          ],
+          "environment": {},
+          "matrix": {
+            "shard": [
+              1,
+              2
+            ]
+          },
+          "module": "root go.mod (GOWORK per entry command; no nested module qualification)",
+          "race": false,
+          "runs_on": "ubuntu-latest"
+        },
+        "snapshot-iterator-perf": {
+          "checkout": [
+            {
+              "persist-credentials": false
+            }
+          ],
+          "commands": [
+            {
+              "command_sha256": "43e9519728116f4016931c39eeb91c4f7e1c75cee5facacc7cf8ede46c1d8fc7",
+              "entrypoint": ".github/workflows/ci-full-sweep.yml:805",
+              "invocation": "GOWORK=off go test -trimpath ./.github/scripts/snapshot_iterator_bench",
+              "name": "Test snapshot iterator benchmark parser"
+            },
+            {
+              "command_sha256": "33142cde9e06164a8e52fcc16a50e89fb6a55f712fbd3686fc94802ccc060293",
+              "entrypoint": ".github/workflows/ci-full-sweep.yml:809",
+              "if": "github.event_name != 'pull_request'",
+              "invocation": "shell block at source entrypoint; source workflow owns exact commands",
+              "name": "Collect CPU-pinned snapshot iterator pairs"
+            },
+            {
+              "command_sha256": "ffe09e6d31a658b0ba7834b26c064880392556cb23b8e2f3dc62b84cf298b330",
+              "entrypoint": ".github/workflows/ci-full-sweep.yml:833",
+              "if": "always()",
+              "invocation": "shell block at source entrypoint; source workflow owns exact commands",
+              "name": "Publish snapshot iterator summary"
+            }
+          ],
+          "environment": {},
+          "matrix": null,
+          "module": "root go.mod (GOWORK per entry command; no nested module qualification)",
+          "race": false,
+          "runs_on": "ubuntu-latest"
+        },
+        "treedb-macos": {
+          "checkout": [
+            {
+              "persist-credentials": false
+            }
+          ],
+          "commands": [
+            {
+              "command_sha256": "9d26549c7595c28bb8b4975ec6982aa4b9bab54456c9875d1163c1a979b3d8be",
+              "entrypoint": ".github/workflows/ci-full-sweep.yml:162",
+              "invocation": "go clean -testcache",
+              "name": "Expire cached test results"
+            },
+            {
+              "command_sha256": "fe8fbe2a3d9fc3d94b5cf534ba7d2e288ee5fa4febcc4314df4db0fd627a1cd2",
+              "entrypoint": ".github/workflows/ci-full-sweep.yml:172",
+              "env": {
+                "GOMAXPROCS": 2,
+                "GOMEMLIMIT": "4GiB",
+                "GOWORK": "off",
+                "SHARD_NUM": "${{ matrix.shard }}"
+              },
+              "invocation": "shell block at source entrypoint; source workflow owns exact commands",
+              "name": "Vet and test TreeDB shard",
+              "working-directory": "TreeDB"
+            },
+            {
+              "command_sha256": "75d77c1e557a126ffb8955f4396b20aeff59e7a527508d0cda01c47f4d4f97dd",
+              "entrypoint": ".github/workflows/ci-full-sweep.yml:211",
+              "env": {
+                "GOMAXPROCS": 2,
+                "GOMEMLIMIT": "4GiB",
+                "GOWORK": "off",
+                "TREEDB_STORAGEFUZZ_STRESS": "1"
+              },
+              "if": "${{ runner.os == 'Linux' && matrix.shard == 1 }}",
+              "invocation": "shell block at source entrypoint; source workflow owns exact commands",
+              "name": "Run bounded storagefuzz native fuzz and stress sweep (Linux)",
+              "working-directory": "TreeDB"
+            },
+            {
+              "command_sha256": "70f89ead1db9c6b2b19c5023efa8bb52a3148c505a3ca323d387eb2a8e68aea3",
+              "entrypoint": ".github/workflows/ci-full-sweep.yml:220",
+              "if": "always()",
+              "invocation": "shell block at source entrypoint; source workflow owns exact commands",
+              "name": "Summarize test timings",
+              "working-directory": "TreeDB"
+            }
+          ],
+          "environment": {},
+          "matrix": {
+            "shard": [
+              1,
+              2,
+              3
+            ]
+          },
+          "module": "root go.mod (GOWORK per entry command; no nested module qualification)",
+          "race": false,
+          "runs_on": "macos-latest"
+        },
+        "treedb-race": {
+          "checkout": [
+            {
+              "persist-credentials": false
+            }
+          ],
+          "commands": [
+            {
+              "command_sha256": "9d26549c7595c28bb8b4975ec6982aa4b9bab54456c9875d1163c1a979b3d8be",
+              "entrypoint": ".github/workflows/ci-full-sweep.yml:343",
+              "invocation": "go clean -testcache",
+              "name": "Expire cached test results"
+            },
+            {
+              "command_sha256": "cb5631fc9a368575e0c3e64e4438aa3ef9fe2d94aebedf2b377e8c53412090be",
+              "entrypoint": ".github/workflows/ci-full-sweep.yml:352",
+              "env": {
+                "GOMAXPROCS": 2,
+                "GOMEMLIMIT": "4GiB",
+                "GOWORK": "off"
+              },
+              "invocation": "shell block at source entrypoint; source workflow owns exact commands",
+              "name": "Test TreeDB Race",
+              "working-directory": "TreeDB"
+            },
+            {
+              "command_sha256": "76efd0dab05b64c3c1054ca833984dbe06786a2873d787d3036c80b8246667cb",
+              "entrypoint": ".github/workflows/ci-full-sweep.yml:418",
+              "env": {
+                "GOMAXPROCS": 2,
+                "GOMEMLIMIT": "4GiB",
+                "GOWORK": "off"
+              },
+              "if": "${{ matrix.shard == 3 }}",
+              "invocation": "shell block at source entrypoint; source workflow owns exact commands",
+              "name": "Test tagged PRIMARY lifecycle race",
+              "working-directory": "TreeDB"
+            },
+            {
+              "command_sha256": "4ee8e172f1bb0467e294f882f6b612f1e732ca426f724168fec11a1a2f730b71",
+              "entrypoint": ".github/workflows/ci-full-sweep.yml:431",
+              "env": {
+                "GOMAXPROCS": 2,
+                "GOMEMLIMIT": "4GiB",
+                "GOWORK": "off",
+                "TREEDB_STORAGEFUZZ_STRESS": "1"
+              },
+              "if": "${{ matrix.shard == 1 }}",
+              "invocation": "shell block at source entrypoint; source workflow owns exact commands",
+              "name": "Run storagefuzz -race stress (Linux)",
+              "working-directory": "TreeDB"
+            },
+            {
+              "command_sha256": "061848783a364183136e1ec27d43bce593140368c0cd3a9207fb0f285a146781",
+              "entrypoint": ".github/workflows/ci-full-sweep.yml:438",
+              "if": "always()",
+              "invocation": "shell block at source entrypoint; source workflow owns exact commands",
+              "name": "Summarize race timing",
+              "working-directory": "TreeDB"
+            }
+          ],
+          "environment": {},
+          "matrix": {
+            "include": [
+              {
+                "shard": 1,
+                "shard_count": 7,
+                "shard_index": 0,
+                "shard_kind": "core"
+              },
+              {
+                "shard": 2,
+                "shard_count": 7,
+                "shard_index": 1,
+                "shard_kind": "core"
+              },
+              {
+                "shard": 3,
+                "shard_count": 7,
+                "shard_index": 2,
+                "shard_kind": "core"
+              },
+              {
+                "shard": 4,
+                "shard_count": 7,
+                "shard_index": 3,
+                "shard_kind": "core"
+              },
+              {
+                "shard": 5,
+                "shard_count": 7,
+                "shard_index": 4,
+                "shard_kind": "core"
+              },
+              {
+                "shard": 6,
+                "shard_count": 7,
+                "shard_index": 5,
+                "shard_kind": "core"
+              },
+              {
+                "shard": 7,
+                "shard_count": 7,
+                "shard_index": 6,
+                "shard_kind": "core"
+              },
+              {
+                "shard": 8,
+                "shard_count": 1,
+                "shard_index": 0,
+                "shard_kind": "collections"
+              }
+            ]
+          },
+          "module": "root go.mod (GOWORK per entry command; no nested module qualification)",
+          "race": true,
+          "runs_on": "ubuntu-latest"
+        },
+        "treedb-ubuntu": {
+          "checkout": [
+            {
+              "persist-credentials": false
+            }
+          ],
+          "commands": [
+            {
+              "command_sha256": "9d26549c7595c28bb8b4975ec6982aa4b9bab54456c9875d1163c1a979b3d8be",
+              "entrypoint": ".github/workflows/ci-full-sweep.yml:162",
+              "invocation": "go clean -testcache",
+              "name": "Expire cached test results"
+            },
+            {
+              "command_sha256": "fe8fbe2a3d9fc3d94b5cf534ba7d2e288ee5fa4febcc4314df4db0fd627a1cd2",
+              "entrypoint": ".github/workflows/ci-full-sweep.yml:172",
+              "env": {
+                "GOMAXPROCS": 2,
+                "GOMEMLIMIT": "4GiB",
+                "GOWORK": "off",
+                "SHARD_NUM": "${{ matrix.shard }}"
+              },
+              "invocation": "shell block at source entrypoint; source workflow owns exact commands",
+              "name": "Vet and test TreeDB shard",
+              "working-directory": "TreeDB"
+            },
+            {
+              "command_sha256": "75d77c1e557a126ffb8955f4396b20aeff59e7a527508d0cda01c47f4d4f97dd",
+              "entrypoint": ".github/workflows/ci-full-sweep.yml:211",
+              "env": {
+                "GOMAXPROCS": 2,
+                "GOMEMLIMIT": "4GiB",
+                "GOWORK": "off",
+                "TREEDB_STORAGEFUZZ_STRESS": "1"
+              },
+              "if": "${{ runner.os == 'Linux' && matrix.shard == 1 }}",
+              "invocation": "shell block at source entrypoint; source workflow owns exact commands",
+              "name": "Run bounded storagefuzz native fuzz and stress sweep (Linux)",
+              "working-directory": "TreeDB"
+            },
+            {
+              "command_sha256": "70f89ead1db9c6b2b19c5023efa8bb52a3148c505a3ca323d387eb2a8e68aea3",
+              "entrypoint": ".github/workflows/ci-full-sweep.yml:220",
+              "if": "always()",
+              "invocation": "shell block at source entrypoint; source workflow owns exact commands",
+              "name": "Summarize test timings",
+              "working-directory": "TreeDB"
+            }
+          ],
+          "environment": {},
+          "matrix": {
+            "shard": [
+              1,
+              2,
+              3
+            ]
+          },
+          "module": "root go.mod (GOWORK per entry command; no nested module qualification)",
+          "race": false,
+          "runs_on": "ubuntu-latest"
+        },
+        "treedb-windows": {
+          "checkout": [
+            {
+              "persist-credentials": false
+            }
+          ],
+          "commands": [
+            {
+              "command_sha256": "a0621de53f52660905cd666fb7b4201f190637800263fa9ae3a0e411d4ac2c30",
+              "entrypoint": ".github/workflows/ci-full-sweep.yml:268",
+              "env": {
+                "PYTHONDONTWRITEBYTECODE": "1"
+              },
+              "invocation": "shell block at source entrypoint; source workflow owns exact commands",
+              "name": "Run balanced Windows TreeDB shard"
+            },
+            {
+              "command_sha256": "f6b29f3b7f06054f201bf714504690a7810798dadcfe2200666c2131d8815988",
+              "entrypoint": ".github/workflows/ci-full-sweep.yml:277",
+              "if": "always()",
+              "invocation": "shell block at source entrypoint; source workflow owns exact commands",
+              "name": "Summarize test timings"
+            }
+          ],
+          "environment": {},
+          "matrix": {
+            "shard": [
+              1,
+              2,
+              3,
+              4,
+              5,
+              6,
+              7
+            ]
+          },
+          "module": "root go.mod (GOWORK per entry command; no nested module qualification)",
+          "race": false,
+          "runs_on": "windows-latest"
+        },
+        "unified-bench-linux": {
+          "checkout": [
+            {
+              "persist-credentials": false
+            }
+          ],
+          "commands": [
+            {
+              "command_sha256": "50ac3df0343afd1870032f136bd6824b61cfb80cf02e00a25c943b192eee9a06",
+              "entrypoint": ".github/workflows/ci-full-sweep.yml:537",
+              "env": {
+                "GOWORK": "off"
+              },
+              "invocation": "shell block at source entrypoint; source workflow owns exact commands",
+              "name": "Vet and test cmd/unified_bench",
+              "working-directory": "cmd/unified_bench"
+            },
+            {
+              "command_sha256": "d39066d1fdcd198197abbedc9dfba2d822cc9d9a80fe6673a8755f2e801254aa",
+              "entrypoint": ".github/workflows/ci-full-sweep.yml:545",
+              "if": "${{ needs.guard.outputs.run_perf_and_suites == 'true' }}",
+              "invocation": "./scripts/check_read_snapshot_guardrail.sh",
+              "name": "Read-snapshot append-only guardrail"
+            },
+            {
+              "command_sha256": "68a4757c2ff3753d4711bbc09feb5b374951ebaf7573a7ed9351a9c43d88ca90",
+              "entrypoint": ".github/workflows/ci-full-sweep.yml:549",
+              "if": "${{ needs.guard.outputs.run_perf_and_suites == 'true' }}",
+              "invocation": "shell block at source entrypoint; source workflow owns exact commands",
+              "name": "Unified bench suites & profile smokes"
+            }
+          ],
+          "environment": {},
+          "matrix": null,
+          "module": "root go.mod (GOWORK per entry command; no nested module qualification)",
+          "race": false,
+          "runs_on": "ubuntu-latest"
+        },
+        "unified-bench-macos": {
+          "checkout": [
+            {
+              "persist-credentials": false
+            }
+          ],
+          "commands": [
+            {
+              "command_sha256": "50ac3df0343afd1870032f136bd6824b61cfb80cf02e00a25c943b192eee9a06",
+              "entrypoint": ".github/workflows/ci-full-sweep.yml:580",
+              "env": {
+                "GOWORK": "off"
+              },
+              "invocation": "shell block at source entrypoint; source workflow owns exact commands",
+              "name": "Vet and test cmd/unified_bench",
+              "working-directory": "cmd/unified_bench"
+            }
+          ],
+          "environment": {},
+          "matrix": null,
+          "module": "root go.mod (GOWORK per entry command; no nested module qualification)",
+          "race": false,
+          "runs_on": "macos-latest"
+        }
+      },
+      "sha256": "a9acccce9ae03447b8463d9b3a225fa4983474ed5e14bad340888a595bc3f117"
+    },
+    "ci.yml": {
+      "coverage": "source workflow owns actual event eligibility; forecast never changes execution",
+      "events": {
+        "merge_group": null,
+        "pull_request": {
+          "types": [
+            "opened",
+            "synchronize",
+            "reopened",
+            "ready_for_review",
+            "labeled"
+          ]
+        },
+        "push": {
+          "branches": [
+            "main"
+          ]
+        },
+        "workflow_dispatch": {
+          "inputs": {
+            "mode": {
+              "default": "main_fast",
+              "description": "Execution mode (main_fast runs full Linux verification)",
+              "options": [
+                "main_fast"
+              ],
+              "required": false,
+              "type": "choice"
+            }
+          }
+        }
+      },
+      "git_blob": "75237b9dfaf8180a9274a0d835605429c3395716",
+      "jobs": {
+        "ci-gate": {
+          "checkout": [],
+          "commands": [
+            {
+              "command_sha256": "d986bec85770465bab87251bffd8d85d49c7a7385abee476c50d4be9804107bd",
+              "entrypoint": ".github/workflows/ci.yml:587",
+              "env": {
+                "CI_FULL": "${{ needs.preflight.outputs.ci_full }}",
+                "CROSS_DARWIN_RESULT": "${{ needs.cross-compile-darwin.result }}",
+                "CROSS_WINDOWS_RESULT": "${{ needs.cross-compile-windows.result }}",
+                "DOCS_RESULT": "${{ needs.docs-checks.result }}",
+                "DRAFT_RESULT": "${{ needs.draft-vet-compile.result }}",
+                "ESCALATE_MACOS": "${{ needs.preflight.outputs.escalate_macos }}",
+                "ESCALATE_WINDOWS": "${{ needs.preflight.outputs.escalate_windows }}",
+                "FULL_SWEEP_RESULT": "${{ needs.full-sweep.result }}",
+                "OS_MACOS_RESULT": "${{ needs.test-os-macos.result }}",
+                "OS_WINDOWS_RESULT": "${{ needs.test-os-windows.result }}",
+                "PREFLIGHT_RESULT": "${{ needs.preflight.result }}",
+                "RACE_RESULT": "${{ needs.race-linux.result }}",
+                "RUN_CROSS_DARWIN": "${{ needs.preflight.outputs.run_cross_darwin }}",
+                "RUN_CROSS_WINDOWS": "${{ needs.preflight.outputs.run_cross_windows }}",
+                "RUN_DOCS": "${{ needs.preflight.outputs.run_docs_check }}",
+                "RUN_RACE": "${{ needs.preflight.outputs.run_race }}",
+                "RUN_TEST": "${{ needs.preflight.outputs.run_test }}",
+                "RUN_VET": "${{ needs.preflight.outputs.run_vet }}",
+                "TEST_RESULT": "${{ needs.test-linux.result }}",
+                "TIER": "${{ needs.preflight.outputs.tier }}",
+                "VET_RESULT": "${{ needs.vet.result }}"
+              },
+              "invocation": "shell block at source entrypoint; source workflow owns exact commands",
+              "name": "Verify fail-closed CI tier outcomes"
+            }
+          ],
+          "environment": {},
+          "matrix": null,
+          "module": "root go.mod (GOWORK per entry command; no nested module qualification)",
+          "race": false,
+          "runs_on": "ubuntu-latest"
+        },
+        "cross-compile-darwin": {
+          "checkout": [
+            {
+              "persist-credentials": false
+            }
+          ],
+          "commands": [
+            {
+              "command_sha256": "926ff64c50317eefcd6734fc65cfbff219e4fade4c00b49a06fc75aacf2def7f",
+              "entrypoint": ".github/workflows/ci.yml:278",
+              "env": {
+                "PYTHONDONTWRITEBYTECODE": "1"
+              },
+              "invocation": "shell block at source entrypoint; source workflow owns exact commands",
+              "name": "Cross-compile darwin/arm64 (CGO_ENABLED=0)"
+            }
+          ],
+          "dynamic_matrix": {
+            "shard": "${{ fromJSON(needs.preflight.outputs.cross_darwin_shards_json) }}"
+          },
+          "environment": {},
+          "matrix": null,
+          "module": "root go.mod (GOWORK per entry command; no nested module qualification)",
+          "race": false,
+          "runs_on": "ubuntu-latest"
+        },
+        "cross-compile-windows": {
+          "checkout": [
+            {
+              "persist-credentials": false
+            }
+          ],
+          "commands": [
+            {
+              "command_sha256": "fe82f9e5e6a03f8605ce62f9beade0e169bce68e276c4f14a7f0d64cb94581dc",
+              "entrypoint": ".github/workflows/ci.yml:316",
+              "env": {
+                "PYTHONDONTWRITEBYTECODE": "1"
+              },
+              "invocation": "shell block at source entrypoint; source workflow owns exact commands",
+              "name": "Cross-compile windows/amd64 (CGO_ENABLED=0)"
+            }
+          ],
+          "dynamic_matrix": {
+            "shard": "${{ fromJSON(needs.preflight.outputs.cross_windows_shards_json) }}"
+          },
+          "environment": {},
+          "matrix": null,
+          "module": "root go.mod (GOWORK per entry command; no nested module qualification)",
+          "race": false,
+          "runs_on": "ubuntu-latest"
+        },
+        "docs-checks": {
+          "checkout": [
+            {
+              "persist-credentials": false
+            }
+          ],
+          "commands": [
+            {
+              "command_sha256": "ae6da23dfdaf06c5b1615d9cc1190963f416b0eb74dbef126bc19320f7fda3e5",
+              "entrypoint": ".github/workflows/ci.yml:141",
+              "invocation": "make docs-check",
+              "name": "Docs lint (fast git-grep)"
+            },
+            {
+              "command_sha256": "a1b91dafc4261512277d9b7d290c7c52c6f98b2418bced20b5357dcb7e758dd7",
+              "entrypoint": ".github/workflows/ci.yml:148",
+              "env": {
+                "GOMAXPROCS": 2,
+                "GOMEMLIMIT": "4GiB",
+                "GOWORK": "off"
+              },
+              "invocation": "shell block at source entrypoint; source workflow owns exact commands",
+              "name": "TreeDB docs & typed storage naming contracts"
+            }
+          ],
+          "environment": {},
+          "matrix": null,
+          "module": "root go.mod (GOWORK per entry command; no nested module qualification)",
+          "race": false,
+          "runs_on": "ubuntu-latest"
+        },
+        "draft-vet-compile": {
+          "checkout": [
+            {
+              "persist-credentials": false
+            }
+          ],
+          "commands": [
+            {
+              "command_sha256": "cbb0eefb099193c6ab04f440330744f1f61081d74a0f9ddcfd43ad6f4acf854b",
+              "entrypoint": ".github/workflows/ci.yml:180",
+              "env": {
+                "PYTHONDONTWRITEBYTECODE": "1"
+              },
+              "if": "${{ needs.preflight.outputs.run_ci_script_tests == 'true' }}",
+              "invocation": "shell block at source entrypoint; source workflow owns exact commands",
+              "name": "CI workflow & script contract tests"
+            },
+            {
+              "command_sha256": "37325ee962a25309920ecf1492bf2921bac62dc971613a5b423c797a73140fad",
+              "entrypoint": ".github/workflows/ci.yml:188",
+              "env": {
+                "PYTHONDONTWRITEBYTECODE": "1"
+              },
+              "invocation": "shell block at source entrypoint; source workflow owns exact commands",
+              "name": "Vet and compile touched packages"
+            }
+          ],
+          "environment": {},
+          "matrix": null,
+          "module": "root go.mod (GOWORK per entry command; no nested module qualification)",
+          "race": false,
+          "runs_on": "ubuntu-latest"
+        },
+        "full-sweep": {
+          "checkout": [],
+          "commands": [],
+          "environment": {},
+          "matrix": null,
+          "module": "root go.mod (GOWORK per entry command; no nested module qualification)",
+          "race": false,
+          "runs_on": "reusable-workflow:./.github/workflows/ci-full-sweep.yml",
+          "uses": "./.github/workflows/ci-full-sweep.yml"
+        },
+        "preflight": {
+          "checkout": [
+            {
+              "fetch-depth": 2,
+              "persist-credentials": false
+            }
+          ],
+          "commands": [
+            {
+              "command_sha256": "49e11e6b13a6df56843d2dd03dc55aaa515bd7724868ed586dd545cea42756ad",
+              "entrypoint": ".github/workflows/ci.yml:78",
+              "invocation": "shell block at source entrypoint; source workflow owns exact commands",
+              "name": "Check gofmt"
+            },
+            {
+              "command_sha256": "af865a8694fa97fced2b5177b219623263ebc3341a14450f8f9c710a5f29c97e",
+              "entrypoint": ".github/workflows/ci.yml:99",
+              "env": {
+                "BASE_SHA": "${{ github.event.pull_request.base.sha || '' }}",
+                "DISPATCH_MODE": "${{ inputs.mode || '' }}",
+                "EVENT_NAME": "${{ github.event_name }}",
+                "HEAD_SHA": "${{ github.event.pull_request.head.sha || github.sha }}",
+                "IS_DRAFT": "${{ github.event.pull_request.draft == true }}",
+                "PR_LABELS_JSON": "${{ toJSON(github.event.pull_request.labels.*.name) }}",
+                "PR_TITLE": "${{ github.event.pull_request.title || '' }}",
+                "PYTHONDONTWRITEBYTECODE": "1"
+              },
+              "invocation": "shell block at source entrypoint; source workflow owns exact commands",
+              "name": "Resolve 3-tier CI scope"
+            }
+          ],
+          "environment": {},
+          "matrix": null,
+          "module": "root go.mod (GOWORK per entry command; no nested module qualification)",
+          "race": false,
+          "runs_on": "ubuntu-latest"
+        },
+        "race-linux": {
+          "checkout": [
+            {
+              "persist-credentials": false
+            }
+          ],
+          "commands": [
+            {
+              "command_sha256": "73f9373660b51613e77edb92155dd9c691805a1f69067a10322cccb8bc3eb713",
+              "entrypoint": ".github/workflows/ci.yml:414",
+              "env": {
+                "PYTHONDONTWRITEBYTECODE": "1"
+              },
+              "invocation": "shell block at source entrypoint; source workflow owns exact commands",
+              "name": "Run touched-package -race tests"
+            },
+            {
+              "command_sha256": "7aecc460926e0525ef20b86bec1ef255a993ebe8c8c1b2515a5f13b5bf2c3fdc",
+              "entrypoint": ".github/workflows/ci.yml:425",
+              "if": "always()",
+              "invocation": "shell block at source entrypoint; source workflow owns exact commands",
+              "name": "Summarize race timings"
+            }
+          ],
+          "dynamic_matrix": {
+            "shard": "${{ fromJSON(needs.preflight.outputs.race_shards_json) }}"
+          },
+          "environment": {},
+          "matrix": null,
+          "module": "root go.mod (GOWORK per entry command; no nested module qualification)",
+          "race": true,
+          "runs_on": "ubuntu-latest"
+        },
+        "test-linux": {
+          "checkout": [
+            {
+              "persist-credentials": false
+            }
+          ],
+          "commands": [
+            {
+              "command_sha256": "2728ee86cefe916d078676e9fc703f51c0ae231014ecc0e4cdc2c6cc371ea8c1",
+              "entrypoint": ".github/workflows/ci.yml:355",
+              "env": {
+                "GOMAP_M3_DIAGNOSTICS_DIR": "${{ runner.temp }}/gomap-m3-diagnostics",
+                "PYTHONDONTWRITEBYTECODE": "1"
+              },
+              "invocation": "shell block at source entrypoint; source workflow owns exact commands",
+              "name": "Run affected Linux tests"
+            },
+            {
+              "command_sha256": "54da7513bce1a0b3d05b8bfac66012cd8e53ccaf2a0c6018a6aeb98906af9662",
+              "entrypoint": ".github/workflows/ci.yml:366",
+              "if": "${{ matrix.shard == 0 && needs.preflight.outputs.run_python_client == 'true' }}",
+              "invocation": "shell block at source entrypoint; source workflow owns exact commands",
+              "name": "Python native client tests",
+              "working-directory": "clients/python/treedb_client"
+            },
+            {
+              "command_sha256": "db57b37e5c4ab0b2451cc01046b01fdd2f72e0991f3a99b757b0fefe3d9c97d3",
+              "entrypoint": ".github/workflows/ci.yml:374",
+              "if": "always()",
+              "invocation": "shell block at source entrypoint; source workflow owns exact commands",
+              "name": "Summarize test timings"
+            }
+          ],
+          "dynamic_matrix": {
+            "shard": "${{ fromJSON(needs.preflight.outputs.test_shards_json) }}"
+          },
+          "environment": {},
+          "matrix": null,
+          "module": "root go.mod (GOWORK per entry command; no nested module qualification)",
+          "race": false,
+          "runs_on": "ubuntu-latest"
+        },
+        "test-os-macos": {
+          "checkout": [
+            {
+              "persist-credentials": false
+            }
+          ],
+          "commands": [
+            {
+              "command_sha256": "1307caaadcc08aeb4da3710973dbe4600dac603778b02122f2e66d646a5ba850",
+              "entrypoint": ".github/workflows/ci.yml:466",
+              "env": {
+                "PYTHONDONTWRITEBYTECODE": "1"
+              },
+              "invocation": "shell block at source entrypoint; source workflow owns exact commands",
+              "name": "Run targeted macOS tests"
+            },
+            {
+              "command_sha256": "4e497ea6cfe36c4f7f64b1cc649e880b88d4c68e9ae5296f34576e6efe4bfac7",
+              "entrypoint": ".github/workflows/ci.yml:477",
+              "if": "always()",
+              "invocation": "shell block at source entrypoint; source workflow owns exact commands",
+              "name": "Summarize macOS test timings"
+            }
+          ],
+          "dynamic_matrix": {
+            "shard": "${{ fromJSON(needs.preflight.outputs.os_macos_shards_json) }}"
+          },
+          "environment": {},
+          "matrix": null,
+          "module": "root go.mod (GOWORK per entry command; no nested module qualification)",
+          "race": false,
+          "runs_on": "macos-latest"
+        },
+        "test-os-windows": {
+          "checkout": [
+            {
+              "persist-credentials": false
+            }
+          ],
+          "commands": [
+            {
+              "command_sha256": "d5585f008c61f792740112bdd133e7b4749daec670d77a23c2654a147da7f5ca",
+              "entrypoint": ".github/workflows/ci.yml:518",
+              "env": {
+                "PYTHONDONTWRITEBYTECODE": "1"
+              },
+              "invocation": "shell block at source entrypoint; source workflow owns exact commands",
+              "name": "Run targeted Windows tests"
+            },
+            {
+              "command_sha256": "1c4dd436ef56eb0a37edb8e124bf79dac485909115f851cbad08d9a71d1477c5",
+              "entrypoint": ".github/workflows/ci.yml:529",
+              "if": "always()",
+              "invocation": "shell block at source entrypoint; source workflow owns exact commands",
+              "name": "Summarize Windows test timings"
+            }
+          ],
+          "dynamic_matrix": {
+            "shard": "${{ fromJSON(needs.preflight.outputs.os_windows_shards_json) }}"
+          },
+          "environment": {},
+          "matrix": null,
+          "module": "root go.mod (GOWORK per entry command; no nested module qualification)",
+          "race": false,
+          "runs_on": "windows-latest"
+        },
+        "vet": {
+          "checkout": [
+            {
+              "persist-credentials": false
+            }
+          ],
+          "commands": [
+            {
+              "command_sha256": "6142fe3a496e760eaea06c94c20ebd7a770a5a8435942279a3a5b5d0801eb4d7",
+              "entrypoint": ".github/workflows/ci.yml:225",
+              "env": {
+                "PYTHONDONTWRITEBYTECODE": "1"
+              },
+              "if": "${{ matrix.shard == 0 && needs.preflight.outputs.run_ci_script_tests == 'true' }}",
+              "invocation": "shell block at source entrypoint; source workflow owns exact commands",
+              "name": "CI workflow & script contract tests"
+            },
+            {
+              "command_sha256": "d9a28eb60e76338a550158daed9f949d0311d5699dc03308a865107fe65396c5",
+              "entrypoint": ".github/workflows/ci.yml:240",
+              "env": {
+                "PYTHONDONTWRITEBYTECODE": "1"
+              },
+              "invocation": "shell block at source entrypoint; source workflow owns exact commands",
+              "name": "go vet (affected cone)"
+            }
+          ],
+          "dynamic_matrix": {
+            "shard": "${{ fromJSON(needs.preflight.outputs.vet_shards_json) }}"
+          },
+          "environment": {},
+          "matrix": null,
+          "module": "root go.mod (GOWORK per entry command; no nested module qualification)",
+          "race": false,
+          "runs_on": "ubuntu-latest"
+        }
+      },
+      "sha256": "22bf305039e5a10eb8de0015dffb032c92994488ff1420c83715be4c8e193338"
+    },
     "cow-c3-hosted-qualification.yml": {
       "coverage": "source workflow owns actual event eligibility; forecast never changes execution",
       "events": {
@@ -1779,72 +2652,6 @@
       },
       "sha256": "da6b04d75bee522e4dac3a8cc0fc38d1486d2f350b1aadfdef385306aa4cf161"
     },
-    "format.yml": {
-      "coverage": "source workflow owns actual event eligibility; forecast never changes execution",
-      "events": {
-        "push": null,
-        "workflow_dispatch": null
-      },
-      "git_blob": "7b9a70f2c0556d4e12b4bb039b06f6f94a10704b",
-      "jobs": {
-        "gofmt": {
-          "checkout": [
-            {}
-          ],
-          "commands": [
-            {
-              "command_sha256": "8c685419b4aaf6ba10081287ef876dd5d61e83c63e75607c074a216e17d407df",
-              "entrypoint": ".github/workflows/format.yml:48",
-              "invocation": "shell block at source entrypoint; source workflow owns exact commands",
-              "name": "Check formatting"
-            }
-          ],
-          "environment": {},
-          "matrix": null,
-          "module": "root go.mod (GOWORK per entry command; no nested module qualification)",
-          "race": false,
-          "runs_on": "ubuntu-latest"
-        }
-      },
-      "sha256": "a8c97e001283b462627c2b57fa090675daca6d1a24dbee18354e449cda4311bb"
-    },
-    "hashdb-tests.yml": {
-      "coverage": "source workflow owns actual event eligibility; forecast never changes execution",
-      "events": {
-        "push": null,
-        "workflow_dispatch": null
-      },
-      "git_blob": "441b0697f50388f09fe33b2787fa61bbce712e01",
-      "jobs": {
-        "test": {
-          "checkout": [
-            {}
-          ],
-          "commands": [
-            {
-              "command_sha256": "3d4b424f6fcd11f530525ddea9a46aeaffec7c883b6c04b6baf7df36bf47800b",
-              "entrypoint": ".github/workflows/hashdb-tests.yml:49",
-              "invocation": "go vet ./...",
-              "name": "Vet",
-              "working-directory": "HashDB"
-            },
-            {
-              "command_sha256": "1bb497e3e13a1105cf24e3359fa3ef75de08b66ff8a2839cd7f9ea97824d9eb3",
-              "entrypoint": ".github/workflows/hashdb-tests.yml:53",
-              "invocation": "go test ./...",
-              "name": "Test",
-              "working-directory": "HashDB"
-            }
-          ],
-          "environment": {},
-          "matrix": null,
-          "module": "root go.mod (GOWORK per entry command; no nested module qualification)",
-          "race": false,
-          "runs_on": "windows-latest"
-        }
-      },
-      "sha256": "f914b10676eae98af039749cc8f4d6d6a40e3a2d1412b0a632323208ee3981d4"
-    },
     "memtier-bench.yml": {
       "coverage": "source workflow owns actual event eligibility; forecast never changes execution",
       "events": {
@@ -1893,7 +2700,7 @@
           }
         }
       },
-      "git_blob": "2ab64b1167f6c336654ef8421d10f0f949b497d0",
+      "git_blob": "e8e4699c7fa4a97c89ba9492b8446f01da2e4327",
       "jobs": {
         "bench": {
           "checkout": [
@@ -1904,7 +2711,7 @@
               "command_sha256": "ecca2e198ca6763df35a279f6ead0f0d430dcf1edd158b3c99d545f501086deb",
               "entrypoint": ".github/workflows/memtier-bench.yml:72",
               "env": {
-                "BENCH_SERVERS": "hashdb,treedb,redis,valkey,dragonfly",
+                "BENCH_SERVERS": "treedb,redis,valkey,dragonfly",
                 "CLIENTS_LIST": "${{ inputs.clients_list }}",
                 "DATA_LIST": "${{ inputs.data_list }}",
                 "KEYPATTERN_LIST": "${{ inputs.keypattern_list }}",
@@ -1927,50 +2734,14 @@
           "runs_on": "ubuntu-latest"
         }
       },
-      "sha256": "23869425c6e777eeab72ddea9d3e34338e248855cf963f394e1c710f0b199fb4"
+      "sha256": "e8714ac2ad0755309b0ef83ba9cea28b01ab1f13b25f30693b1d747182c35d78"
     },
     "owner-local-metadata-qualification.yml": {
       "coverage": "source workflow owns actual event eligibility; forecast never changes execution",
       "events": {
-        "pull_request": {
-          "paths": [
-            "TreeDB/collections/vector_partition_owner*",
-            "TreeDB/collections/vector_partition_source_import_v2*",
-            "TreeDB/collections/vector_partition_source_reader_v2*",
-            "TreeDB/collections/column_source_directory*v2*",
-            "TreeDB/collections/column_asset_gc.go",
-            "TreeDB/collections/column_asset_reachability.go",
-            "TreeDB/collections/column_store.go",
-            "TreeDB/collections/column_publish_plan.go",
-            "TreeDB/collections/stable_resource.go",
-            "TreeDB/collections/column_physical_scan.go",
-            "TreeDB/collections/column_physical_visibility.go",
-            "TreeDB/collections/typed_column_publication.go",
-            "TreeDB/collections/source_atomic.go",
-            "TreeDB/collections/column_publish_write.go",
-            "TreeDB/collections/command_wal.go",
-            "TreeDB/internal/commitlog/command_source_import_v2*",
-            "TreeDB/internal/commitlog/command_frame.go",
-            "TreeDB/docs/command_wal_matrix_test.go",
-            "TreeDB/docs/spec/command-wal-support-matrix.json",
-            "TreeDB/collections/vector_partition_paged_root_v2*",
-            "TreeDB/collections/vector_partition_legacy_compat_v2_test.go",
-            "TreeDB/collections/vector_partition_manifest.go",
-            "TreeDB/collections/vector_partition_lifecycle*",
-            "TreeDB/collections/vector_partition_persistent_searcher_v1.go",
-            "TreeDB/collections/vector_partition_router_v1.go",
-            "TreeDB/internal/raftplacement/source_shard_v2*",
-            "TreeDB/internal/vectorpartition/source_snapshot*_v2*",
-            "TreeDB/internal/sourcepartition/*.go",
-            "TreeDB/nativewire/vector_partition_owner*",
-            "TreeDB/nativewire/vector_partition_generation_source_v1.go",
-            "TreeDB/nativewire/vector_partition_production_node_v1.go",
-            ".github/workflows/owner-local-metadata-qualification.yml"
-          ]
-        },
         "workflow_dispatch": null
       },
-      "git_blob": "97778d219bed46788661fcdfb0683518ceefed9a",
+      "git_blob": "386d2d17de8ab0a4fddf160ffab9653342c0dd36",
       "jobs": {
         "qualify": {
           "checkout": [
@@ -1983,56 +2754,56 @@
           "commands": [
             {
               "command_sha256": "29b158f5578180207a835cf1c9a964eb90bdab5c266b19147d6a8f70dffd8ac4",
-              "entrypoint": ".github/workflows/owner-local-metadata-qualification.yml:69",
+              "entrypoint": ".github/workflows/owner-local-metadata-qualification.yml:35",
               "invocation": "shell block at source entrypoint; source workflow owns exact commands",
               "name": "Exact source and formatting"
             },
             {
               "command_sha256": "00bcac107dc8f6c121553e24b7a4be4a6bc6249a72df1c8ca982d1552930859e",
-              "entrypoint": ".github/workflows/owner-local-metadata-qualification.yml:87",
+              "entrypoint": ".github/workflows/owner-local-metadata-qualification.yml:53",
               "invocation": "shell block at source entrypoint; source workflow owns exact commands",
               "name": "Owner plan and public generation-source conformance"
             },
             {
               "command_sha256": "8f0936c67533a06495e918ac8d595313980d46bb20fbb614d236c6b426e1d32f",
-              "entrypoint": ".github/workflows/owner-local-metadata-qualification.yml:92",
+              "entrypoint": ".github/workflows/owner-local-metadata-qualification.yml:58",
               "invocation": "shell block at source entrypoint; source workflow owns exact commands",
               "name": "Exact baseline schema-6 compatibility"
             },
             {
               "command_sha256": "eccd1cfcc7a3e676d545d18f84d9c4929da4bed3412983f37c74a9fa3e0a0eb9",
-              "entrypoint": ".github/workflows/owner-local-metadata-qualification.yml:105",
+              "entrypoint": ".github/workflows/owner-local-metadata-qualification.yml:71",
               "invocation": "shell block at source entrypoint; source workflow owns exact commands",
               "name": "Command-WAL support matrix"
             },
             {
               "command_sha256": "4968dfa2fff0a9a3f94b99aa2f494b5ca30cf049b0959e0a1aa6a0301ad4226e",
-              "entrypoint": ".github/workflows/owner-local-metadata-qualification.yml:110",
+              "entrypoint": ".github/workflows/owner-local-metadata-qualification.yml:76",
               "invocation": "shell block at source entrypoint; source workflow owns exact commands",
               "name": "Constructor allocation comparison"
             },
             {
               "command_sha256": "7e398ea9cd88cb5a1c8484dec0a80a30ec3b53137f5a3ddbd02d07551701e615",
-              "entrypoint": ".github/workflows/owner-local-metadata-qualification.yml:115",
+              "entrypoint": ".github/workflows/owner-local-metadata-qualification.yml:81",
               "invocation": "shell block at source entrypoint; source workflow owns exact commands",
               "name": "Public source import allocation and dependency growth"
             },
             {
               "command_sha256": "1bd08fbd623ff92154b9df99c111ac316d730ea35ed2e4630866f52876ca9ab0",
-              "entrypoint": ".github/workflows/owner-local-metadata-qualification.yml:120",
+              "entrypoint": ".github/workflows/owner-local-metadata-qualification.yml:86",
               "invocation": "shell block at source entrypoint; source workflow owns exact commands",
               "name": "Owner plan and source race conformance"
             },
             {
               "command_sha256": "2458868910044083bc2838f016d17dcf4b6f7d7c0a65b4b7f8264ec3cfbf252f",
-              "entrypoint": ".github/workflows/owner-local-metadata-qualification.yml:126",
+              "entrypoint": ".github/workflows/owner-local-metadata-qualification.yml:92",
               "if": "${{ always() && github.event_name == 'workflow_dispatch' }}",
               "invocation": "shell block at source entrypoint; source workflow owns exact commands",
               "name": "Retain verified development inputs"
             },
             {
               "command_sha256": "1a21be8bb1dc4721d30cc1850ead617faa55ae9aebf416da4369668bdeaf0824",
-              "entrypoint": ".github/workflows/owner-local-metadata-qualification.yml:165",
+              "entrypoint": ".github/workflows/owner-local-metadata-qualification.yml:131",
               "if": "${{ always() && steps.formatting.outcome == 'failure' }}",
               "invocation": "exit 1",
               "name": "Require formatting"
@@ -2049,29 +2820,14 @@
           "runs_on": "ubuntu-24.04"
         }
       },
-      "sha256": "23899afbdf4d26fc13c1beea95dd66c645f552b6ac3c237c28c87c4bb9649ce6"
+      "sha256": "93b1a5b5bfe02b0a8d8444902154fc861d2db88d32c5adb0167b5ffea569b02d"
     },
     "peer-security-qualification.yml": {
       "coverage": "source workflow owns actual event eligibility; forecast never changes execution",
       "events": {
-        "pull_request": {
-          "paths": [
-            "TreeDB/nativewire/fixed_peer*",
-            "TreeDB/nativewire/peer_*",
-            "TreeDB/nativewire/vector_partition_global_connection_budget_v1_test.go",
-            "TreeDB/nativewire/vector_partition_shard_search_tcp_v1.go",
-            "TreeDB/nativewire/server.go",
-            "TreeDB/nativewire/listener.go",
-            "TreeDB/nativewire/client.go",
-            "TreeDB/nativewire/codec.go",
-            "cmd/treedb-fixed-peer/**",
-            "scripts/treedb_peer_*.py",
-            ".github/workflows/peer-security-qualification.yml"
-          ]
-        },
         "workflow_dispatch": null
       },
-      "git_blob": "b6c273eb08b9faf51ec87dd9825152f629f0b424",
+      "git_blob": "432b8169f5d5f98eda285df2f84e94586b5c2f66",
       "jobs": {
         "public-path-cost": {
           "checkout": [
@@ -2082,7 +2838,7 @@
           "commands": [
             {
               "command_sha256": "16d6943322c19ec00b319dff3ca2d51327eae03c46e7084d71243af75d25613f",
-              "entrypoint": ".github/workflows/peer-security-qualification.yml:84",
+              "entrypoint": ".github/workflows/peer-security-qualification.yml:71",
               "invocation": "shell block at source entrypoint; source workflow owns exact commands",
               "name": "Equivalent plaintext and authenticated durable traffic"
             }
@@ -2103,51 +2859,51 @@
           "commands": [
             {
               "command_sha256": "efb4c4fa5468f10d68a77f004b2f7683031cd2d35c2e9ee877488de6a7adc041",
-              "entrypoint": ".github/workflows/peer-security-qualification.yml:36",
+              "entrypoint": ".github/workflows/peer-security-qualification.yml:23",
               "invocation": "shell block at source entrypoint; source workflow owns exact commands",
               "name": "Exact source and toolchain"
             },
             {
               "command_sha256": "f421bcdaaeda2ce6622e07f611ec0a43ccf0e8afb8a062fc36adc12d75a62a84",
-              "entrypoint": ".github/workflows/peer-security-qualification.yml:40",
+              "entrypoint": ".github/workflows/peer-security-qualification.yml:27",
               "invocation": "go test ./TreeDB/nativewire -run 'Test(ManyIdleEndpointsRespectGlobalConnectionBudgetV1|PeerShard|VectorPartitionShardSearchTCP|HotGroupCannotExhaustUnrelatedGroupAdmissionV1)' -count=3 -timeout=6m -v",
               "name": "Global connection and peer authorization regressions"
             },
             {
               "command_sha256": "df1dd1e7db4939f76cbeb41d29742ffe980be41ba7eef0e92260ad097cc8d5b6",
-              "entrypoint": ".github/workflows/peer-security-qualification.yml:42",
+              "entrypoint": ".github/workflows/peer-security-qualification.yml:29",
               "invocation": "go test -race ./TreeDB/nativewire -run 'Test(ManyIdleEndpointsRespectGlobalConnectionBudgetV1|PeerShard|VectorPartitionShardSearchTCP|HotGroupCannotExhaustUnrelatedGroupAdmissionV1|UnknownPeerCannotSubmitOrInstallSnapshotV1|PeerSecurity|PeerCredential|PeerRaft)' -count=1 -timeout=6m -v",
               "name": "Resource and TCP race checks"
             },
             {
               "command_sha256": "0792396dc2310337102c60483f8ec16655a8a4883023e6b3d7cecfb0c6a08210",
-              "entrypoint": ".github/workflows/peer-security-qualification.yml:44",
+              "entrypoint": ".github/workflows/peer-security-qualification.yml:31",
               "invocation": "go test ./cmd/treedb_vector_partition_bench -run '^TestM8ServingResourcesRetainedTopologyV1$' -count=1 -timeout=4m -v",
               "name": "Retained serving topology guardrail"
             },
             {
               "command_sha256": "c7ed85aed54a835d4c1c195fc245215cf1ee36ba0d83ae27524347ae3a1117da",
-              "entrypoint": ".github/workflows/peer-security-qualification.yml:46",
+              "entrypoint": ".github/workflows/peer-security-qualification.yml:33",
               "invocation": "go test -race ./TreeDB/nativewire -run '^$' -bench '^BenchmarkPeerSecurityRemoteOwnerCreateV1$/MutualTLS/Sparse$' -benchtime=10x -count=1 -timeout=4m -v",
               "name": "Replicated admission and pipeline shutdown under race"
             },
             {
               "command_sha256": "5a20021e46ff24beb141247fbe9e7c2578d32c0b19c17cd684616b3ce8a548b1",
-              "entrypoint": ".github/workflows/peer-security-qualification.yml:49",
+              "entrypoint": ".github/workflows/peer-security-qualification.yml:36",
               "if": "${{ !cancelled() }}",
               "invocation": "go test ./TreeDB/nativewire -run 'Test(UnknownPeerCannotSubmitOrInstallSnapshotV1|PeerSecurity|PeerCredential|PeerRaft)' -count=3 -timeout=4m -v",
               "name": "Credential-free peer regression"
             },
             {
               "command_sha256": "288e50d7e52edb70376419cab5ae1027c5ae6d8a2888c058b54d190ab1189717",
-              "entrypoint": ".github/workflows/peer-security-qualification.yml:52",
+              "entrypoint": ".github/workflows/peer-security-qualification.yml:39",
               "if": "${{ !cancelled() }}",
               "invocation": "shell block at source entrypoint; source workflow owns exact commands",
               "name": "Operational command and deployment contract"
             },
             {
               "command_sha256": "d9741bff8af50c61790f27d06afc5b4be666ec37e00912f8ef5735cfa8f0878f",
-              "entrypoint": ".github/workflows/peer-security-qualification.yml:57",
+              "entrypoint": ".github/workflows/peer-security-qualification.yml:44",
               "if": "${{ !cancelled() }}",
               "invocation": "shell block at source entrypoint; source workflow owns exact commands",
               "name": "Formatting"
@@ -2160,14 +2916,14 @@
           "runs_on": "ubuntu-latest"
         }
       },
-      "sha256": "ca03010c50c44ca1a933af54332b90b8b058e8f97a993b16ec4a4b17e64ef72c"
+      "sha256": "08419dae6558bd3e1de6d0a85eb484c7d82fd951af16ec9bba3d4535ac4d4d46"
     },
     "race.yml": {
       "coverage": "source workflow owns actual event eligibility; forecast never changes execution",
       "events": {
         "workflow_dispatch": null
       },
-      "git_blob": "8088a5d1d4326dda4975bb04c5ee54b897042ccb",
+      "git_blob": "6ebb1463919a3bcebc20ea1a136d18f5685926e6",
       "jobs": {
         "race": {
           "checkout": [
@@ -2175,14 +2931,8 @@
           ],
           "commands": [
             {
-              "command_sha256": "886938c3470c2c07321802323301f0e4be91874082462694a3223aa329baf2c1",
-              "entrypoint": ".github/workflows/race.yml:27",
-              "invocation": "GOMEMLIMIT=4GiB GOMAXPROCS=2 go test -race -p 1 ./HashDB/...",
-              "name": "HashDB (race)"
-            },
-            {
               "command_sha256": "5b7ad680606d54e6a33adf6b3d071f9ec0d5bd465a1b677072a9f80bd57e961d",
-              "entrypoint": ".github/workflows/race.yml:30",
+              "entrypoint": ".github/workflows/race.yml:27",
               "invocation": "GOMEMLIMIT=4GiB GOMAXPROCS=2 go test -race -p 1 ./TreeDB/db ./TreeDB/caching ./TreeDB/internal/merging",
               "name": "TreeDB (race, focused)"
             }
@@ -2194,14 +2944,14 @@
           "runs_on": "ubuntu-latest"
         }
       },
-      "sha256": "e850b8393a23ab9d9c6f36a693502ba9c34147418683439a25e38ba0b965c357"
+      "sha256": "6ef009b938dda2bd6687749e7a28f159f5970431c635acb7fb48a9f77744c820"
     },
     "read-snapshot-guardrails.yml": {
       "coverage": "source workflow owns actual event eligibility; forecast never changes execution",
       "events": {
-        "pull_request": null
+        "workflow_dispatch": null
       },
-      "git_blob": "7702ae8ed216839a3f3d665f52c9083fb49b07c0",
+      "git_blob": "b5125bcdbf42ac1962438316998d0c08890962ac",
       "jobs": {
         "append_only_snapshot_guardrail": {
           "checkout": [
@@ -2231,22 +2981,14 @@
           "runs_on": "ubuntu-latest"
         }
       },
-      "sha256": "4ecad01487db8d87d81a25c8e430fc116c2121b45def95cc9fd163c28f32a883"
+      "sha256": "5db28ee0ff53f515e1c04829dfdd38fd266078670c70dbc30b69672e870ad80d"
     },
     "redis-bench.yml": {
       "coverage": "source workflow owns actual event eligibility; forecast never changes execution",
       "events": {
-        "push": {
-          "branches": [
-            "main"
-          ],
-          "tags": [
-            "**"
-          ]
-        },
         "workflow_dispatch": null
       },
-      "git_blob": "2efd101adcecbc557f79ed5986e631e37c82e11a",
+      "git_blob": "9fd4be115f266a8b8c2e6e4a8caf6515cbe2c9cb",
       "jobs": {
         "bench": {
           "checkout": [
@@ -2255,18 +2997,18 @@
           "commands": [
             {
               "command_sha256": "d854620a2333d66554eeb53932d96f3d2804e38e9f7fb0d761dae7646a07970d",
-              "entrypoint": ".github/workflows/redis-bench.yml:30",
+              "entrypoint": ".github/workflows/redis-bench.yml:27",
               "invocation": "shell block at source entrypoint; source workflow owns exact commands",
               "name": "Install redis-benchmark"
             },
             {
               "command_sha256": "f5d7f7090dc8a91e87466cec2e448ba8317b752c7c2c7017bbabaadf8dcb1a76",
-              "entrypoint": ".github/workflows/redis-bench.yml:46",
+              "entrypoint": ".github/workflows/redis-bench.yml:43",
               "env": {
                 "BENCH_CONCURRENCY": 30,
                 "BENCH_KEYS": 20000,
                 "BENCH_PIPELINE": 8,
-                "BENCH_SERVERS": "hashdb,treedb,redis,valkey,dragonfly",
+                "BENCH_SERVERS": "treedb,redis,valkey,dragonfly",
                 "BENCH_VALSIZE": 128,
                 "USE_DOCKER": "1"
               },
@@ -2281,232 +3023,14 @@
           "runs_on": "ubuntu-latest"
         }
       },
-      "sha256": "d7764e4747b7b6241f37f09e4f216cc18413c6ae9bb0e8eed7b41ff43a981b82"
-    },
-    "root-tests.yml": {
-      "coverage": "source workflow owns actual event eligibility; forecast never changes execution",
-      "events": {
-        "pull_request": null,
-        "push": {
-          "branches": [
-            "main"
-          ],
-          "tags": [
-            "**"
-          ]
-        },
-        "workflow_dispatch": null
-      },
-      "git_blob": "9933732088edfd608362a878e712e346fa155902",
-      "jobs": {
-        "macos": {
-          "checkout": [
-            {}
-          ],
-          "commands": [
-            {
-              "command_sha256": "61096b190f441bcb1df0babab46ca6d0637b777cad2ec012ed7617aab75537ea",
-              "entrypoint": ".github/workflows/root-tests.yml:94",
-              "env": {
-                "PYTHONDONTWRITEBYTECODE": "1"
-              },
-              "if": "${{ matrix.name == 'ubuntu-latest-1' }}",
-              "invocation": "python3 .github/scripts/test_root_ci_headroom.py",
-              "name": "Root CI headroom contract"
-            },
-            {
-              "command_sha256": "c316cf3ba18de8bd32ca4287a02fa931ce76c32d84f5aee18d86874bac01f9de",
-              "entrypoint": ".github/workflows/root-tests.yml:100",
-              "env": {
-                "PYTHONDONTWRITEBYTECODE": "1"
-              },
-              "if": "${{ matrix.name == 'ubuntu-latest-1' }}",
-              "invocation": "shell block at source entrypoint; source workflow owns exact commands",
-              "name": "Trigger and macOS scope contracts"
-            },
-            {
-              "command_sha256": "bd93a94a7da3f1ceebf9b4435dd56fe7527bce0720101b356faee2fb663f6a6c",
-              "entrypoint": ".github/workflows/root-tests.yml:107",
-              "if": "${{ matrix.name == 'ubuntu-latest-2' }}",
-              "invocation": "shell block at source entrypoint; source workflow owns exact commands",
-              "name": "Python native client",
-              "working-directory": "clients/python/treedb_client"
-            },
-            {
-              "command_sha256": "ae6da23dfdaf06c5b1615d9cc1190963f416b0eb74dbef126bc19320f7fda3e5",
-              "entrypoint": ".github/workflows/root-tests.yml:113",
-              "if": "${{ matrix.run_docs_check }}",
-              "invocation": "make docs-check",
-              "name": "Docs check"
-            },
-            {
-              "command_sha256": "5f81ad60fbe2f61adb9e2dfa4690181b8d6754a0c00db84c82067f93703b889a",
-              "entrypoint": ".github/workflows/root-tests.yml:118",
-              "if": "${{ matrix.run_vet }}",
-              "invocation": "shell block at source entrypoint; source workflow owns exact commands",
-              "name": "Vet"
-            },
-            {
-              "command_sha256": "d081a3acced10dc6ae75746ccf59e0c902abd7974c7c1ba3ea8103c0fed87266",
-              "entrypoint": ".github/workflows/root-tests.yml:126",
-              "env": {
-                "GOMAP_M3_DIAGNOSTICS_DIR": "${{ runner.temp }}/gomap-m3-diagnostics"
-              },
-              "invocation": "shell block at source entrypoint; source workflow owns exact commands",
-              "name": "Test"
-            }
-          ],
-          "environment": {},
-          "matrix": {
-            "include": [
-              {
-                "name": "macos-latest-1",
-                "os": "macos-latest",
-                "run_docs_check": true,
-                "run_vet": true,
-                "test_shard_count": 2,
-                "test_shard_index": 0
-              },
-              {
-                "name": "macos-latest-2",
-                "os": "macos-latest",
-                "run_docs_check": false,
-                "run_vet": false,
-                "test_shard_count": 2,
-                "test_shard_index": 1
-              }
-            ]
-          },
-          "module": "root go.mod (GOWORK per entry command; no nested module qualification)",
-          "race": false,
-          "runs_on": "macos-latest"
-        },
-        "macos-scope": {
-          "checkout": [
-            {
-              "fetch-depth": 2,
-              "persist-credentials": false,
-              "sparse-checkout": "/.github/scripts/ci_macos_scope.py",
-              "sparse-checkout-cone-mode": false
-            }
-          ],
-          "commands": [
-            {
-              "command_sha256": "38c7532ad2fff76d7bce49fd8400df4f9177d3fdd03af485ed11c4578154845f",
-              "entrypoint": ".github/workflows/root-tests.yml:42",
-              "env": {
-                "BASE": "${{ github.event.pull_request.base.sha }}",
-                "HEAD_SHA": "${{ github.event.pull_request.head.sha }}",
-                "MERGE": "${{ github.sha }}"
-              },
-              "invocation": "shell block at source entrypoint; source workflow owns exact commands",
-              "name": "Resolve scope using the immutable base policy"
-            }
-          ],
-          "environment": {},
-          "matrix": null,
-          "module": "root go.mod (GOWORK per entry command; no nested module qualification)",
-          "race": false,
-          "runs_on": "ubuntu-latest"
-        },
-        "test": {
-          "checkout": [
-            {}
-          ],
-          "commands": [
-            {
-              "command_sha256": "61096b190f441bcb1df0babab46ca6d0637b777cad2ec012ed7617aab75537ea",
-              "entrypoint": ".github/workflows/root-tests.yml:94",
-              "env": {
-                "PYTHONDONTWRITEBYTECODE": "1"
-              },
-              "if": "${{ matrix.name == 'ubuntu-latest-1' }}",
-              "invocation": "python3 .github/scripts/test_root_ci_headroom.py",
-              "name": "Root CI headroom contract"
-            },
-            {
-              "command_sha256": "c316cf3ba18de8bd32ca4287a02fa931ce76c32d84f5aee18d86874bac01f9de",
-              "entrypoint": ".github/workflows/root-tests.yml:100",
-              "env": {
-                "PYTHONDONTWRITEBYTECODE": "1"
-              },
-              "if": "${{ matrix.name == 'ubuntu-latest-1' }}",
-              "invocation": "shell block at source entrypoint; source workflow owns exact commands",
-              "name": "Trigger and macOS scope contracts"
-            },
-            {
-              "command_sha256": "bd93a94a7da3f1ceebf9b4435dd56fe7527bce0720101b356faee2fb663f6a6c",
-              "entrypoint": ".github/workflows/root-tests.yml:107",
-              "if": "${{ matrix.name == 'ubuntu-latest-2' }}",
-              "invocation": "shell block at source entrypoint; source workflow owns exact commands",
-              "name": "Python native client",
-              "working-directory": "clients/python/treedb_client"
-            },
-            {
-              "command_sha256": "ae6da23dfdaf06c5b1615d9cc1190963f416b0eb74dbef126bc19320f7fda3e5",
-              "entrypoint": ".github/workflows/root-tests.yml:113",
-              "if": "${{ matrix.run_docs_check }}",
-              "invocation": "make docs-check",
-              "name": "Docs check"
-            },
-            {
-              "command_sha256": "5f81ad60fbe2f61adb9e2dfa4690181b8d6754a0c00db84c82067f93703b889a",
-              "entrypoint": ".github/workflows/root-tests.yml:118",
-              "if": "${{ matrix.run_vet }}",
-              "invocation": "shell block at source entrypoint; source workflow owns exact commands",
-              "name": "Vet"
-            },
-            {
-              "command_sha256": "d081a3acced10dc6ae75746ccf59e0c902abd7974c7c1ba3ea8103c0fed87266",
-              "entrypoint": ".github/workflows/root-tests.yml:126",
-              "env": {
-                "GOMAP_M3_DIAGNOSTICS_DIR": "${{ runner.temp }}/gomap-m3-diagnostics"
-              },
-              "invocation": "shell block at source entrypoint; source workflow owns exact commands",
-              "name": "Test"
-            }
-          ],
-          "environment": {},
-          "matrix": {
-            "include": [
-              {
-                "name": "ubuntu-latest-1",
-                "os": "ubuntu-latest",
-                "run_docs_check": true,
-                "run_vet": true,
-                "test_shard_count": 2,
-                "test_shard_index": 0
-              },
-              {
-                "name": "ubuntu-latest-2",
-                "os": "ubuntu-latest",
-                "run_docs_check": false,
-                "run_vet": false,
-                "test_shard_count": 2,
-                "test_shard_index": 1
-              }
-            ]
-          },
-          "module": "root go.mod (GOWORK per entry command; no nested module qualification)",
-          "race": false,
-          "runs_on": "${{ matrix.os }}"
-        }
-      },
-      "sha256": "2d0e366f88e38fe184d0b5d68e5addf8b94b8341c65c702b7918b78216821413"
+      "sha256": "7f634ab29396cc5d6bbc66eb805fca7aedac3dd8338394c91970bd8996dad99b"
     },
     "sparse-catalog-qualification.yml": {
       "coverage": "source workflow owns actual event eligibility; forecast never changes execution",
       "events": {
-        "pull_request": {
-          "paths": [
-            "TreeDB/nativewire/fixed_peer*",
-            "TreeDB/nativewire/sparse_catalog*",
-            ".github/workflows/sparse-catalog-qualification.yml"
-          ]
-        },
         "workflow_dispatch": null
       },
-      "git_blob": "f21e19f6bca60cb553168e9262375a8d5f3243a2",
+      "git_blob": "2b233777a4c0781f50fcfc1b1d3be3e94bfcc926",
       "jobs": {
         "paired-performance": {
           "checkout": [
@@ -2518,7 +3042,7 @@
           "commands": [
             {
               "command_sha256": "c0d1abafcdd8cd2c3680894fa301e0229fb197ed00e4aa87bbf23bc51452db94",
-              "entrypoint": ".github/workflows/sparse-catalog-qualification.yml:81",
+              "entrypoint": ".github/workflows/sparse-catalog-qualification.yml:76",
               "env": {
                 "BASE_SHA": "${{ github.event.pull_request.base.sha }}",
                 "GOWORK": "off",
@@ -2529,7 +3053,7 @@
             },
             {
               "command_sha256": "d067a7d2fb67182fc0064472bc6100f2896796541f1e3f3a253183269b3236cb",
-              "entrypoint": ".github/workflows/sparse-catalog-qualification.yml:100",
+              "entrypoint": ".github/workflows/sparse-catalog-qualification.yml:95",
               "env": {
                 "BASE_SHA": "${{ github.event.pull_request.base.sha }}",
                 "HEAD_SHA": "${{ github.event.pull_request.head.sha }}"
@@ -2554,13 +3078,13 @@
           "commands": [
             {
               "command_sha256": "9e93edc3805fe5f8125cf9e103d2d9230bbd49952fdbf8ca1870ffc996ca197e",
-              "entrypoint": ".github/workflows/sparse-catalog-qualification.yml:33",
+              "entrypoint": ".github/workflows/sparse-catalog-qualification.yml:28",
               "invocation": "shell block at source entrypoint; source workflow owns exact commands",
               "name": "Exact source and formatting"
             },
             {
               "command_sha256": "79767af9553c5ea59c1fb05dd33e46c73eedef839034980705f554c5093afed6",
-              "entrypoint": ".github/workflows/sparse-catalog-qualification.yml:56",
+              "entrypoint": ".github/workflows/sparse-catalog-qualification.yml:51",
               "env": {
                 "GOWORK": "off"
               },
@@ -2569,7 +3093,7 @@
             },
             {
               "command_sha256": "6eea8c71d476a236b108db97e156717ed38a6992673f4df4dcdb5c1bf13b24a9",
-              "entrypoint": ".github/workflows/sparse-catalog-qualification.yml:60",
+              "entrypoint": ".github/workflows/sparse-catalog-qualification.yml:55",
               "env": {
                 "GOWORK": "off"
               },
@@ -2584,7 +3108,39 @@
           "runs_on": "ubuntu-24.04"
         }
       },
-      "sha256": "8e4cff3764f31a85972ff9383a5e9cf7b1280d119bb7d0d0138bfcd4b7c9effe"
+      "sha256": "6e0c9c2ee39f176ab603be253af403aa4a99ce3840d69829206f54db36bc7502"
+    },
+    "treedb-index.yml": {
+      "coverage": "source workflow owns actual event eligibility; forecast never changes execution",
+      "events": {
+        "push": {
+          "branches": [
+            "main"
+          ]
+        },
+        "workflow_dispatch": null
+      },
+      "git_blob": "c3d9cd3b6be22c1ae875598660b3fa72134a458b",
+      "jobs": {
+        "index": {
+          "checkout": [
+            {
+              "fetch-depth": 0
+            }
+          ],
+          "commands": [],
+          "environment": {
+            "GONOSUMDB": "github.com/snissn/gomap",
+            "GOPROXY": "https://proxy.golang.org,direct",
+            "GOWORK": false
+          },
+          "matrix": null,
+          "module": "root go.mod (GOWORK per entry command; no nested module qualification)",
+          "race": false,
+          "runs_on": "ubuntu-latest"
+        }
+      },
+      "sha256": "25133d2ca19e7939de94739b029d0fb4564dd1acce6e252d6b6ffadfe7e8f62a"
     },
     "treedb-mvcc-maintenance-diagnostic.yml": {
       "coverage": "source workflow owns actual event eligibility; forecast never changes execution",
@@ -2635,16 +3191,9 @@
     "treedb-primary-order-diagnostic.yml": {
       "coverage": "source workflow owns actual event eligibility; forecast never changes execution",
       "events": {
-        "pull_request": {
-          "paths": [
-            ".github/workflows/treedb-primary-order-diagnostic.yml",
-            ".github/scripts/test_mvcc_primary_order_diagnostic.py",
-            "scripts/mvcc_primary_order_diagnostic.py"
-          ]
-        },
         "workflow_dispatch": null
       },
-      "git_blob": "b442917bc4817460a09a6966c4b0f3e1d6f56964",
+      "git_blob": "09a8844d57588a4f41eda797905cd8f216aa6f23",
       "jobs": {
         "controls": {
           "checkout": [
@@ -2656,13 +3205,13 @@
           "commands": [
             {
               "command_sha256": "8503154d64a63a19d1125245b7151bb08a204ce9061a0ae4067f351619d558eb",
-              "entrypoint": ".github/workflows/treedb-primary-order-diagnostic.yml:41",
+              "entrypoint": ".github/workflows/treedb-primary-order-diagnostic.yml:36",
               "invocation": "shell block at source entrypoint; source workflow owns exact commands",
               "name": "Validate diagnostic parser and counterfactuals"
             },
             {
               "command_sha256": "16c34e9a5e67cc1d0ec57d1e54931d63ba628f1f2bc239c720a258007ddab3cc",
-              "entrypoint": ".github/workflows/treedb-primary-order-diagnostic.yml:49",
+              "entrypoint": ".github/workflows/treedb-primary-order-diagnostic.yml:44",
               "env": {
                 "EXACT_HEAD": "${{ github.event.pull_request.head.sha || github.sha }}",
                 "RUNNER_SLOT": "${{ matrix.shard }}"
@@ -2686,7 +3235,7 @@
           "runs_on": "ubuntu-24.04"
         }
       },
-      "sha256": "b5cb2abaf216ec201a8496bc43c6920b5a4f0195df910f045119409492037fe9"
+      "sha256": "8035648a99b2a561e4253dcf558eb0ec0254169c4f1aa8dd7b096966fc5be744"
     },
     "treedb-raw-cow-5677-short.yml": {
       "coverage": "source workflow owns actual event eligibility; forecast never changes execution",
@@ -2739,763 +3288,6 @@
         }
       },
       "sha256": "f3d4e0627f7ab36b3a743a7f534d3d9f6f23622d9e64c5cf56556695f384e11c"
-    },
-    "treedb-tests.yml": {
-      "coverage": "source workflow owns actual event eligibility; forecast never changes execution",
-      "events": {
-        "merge_group": null,
-        "pull_request": null,
-        "push": {
-          "branches": [
-            "main"
-          ]
-        },
-        "workflow_dispatch": {
-          "inputs": {
-            "getversioned_compiler_witness": {
-              "default": false,
-              "description": "Collect the pinned Go 1.26.10 GetVersioned compiler witness (requires matching source)",
-              "required": false,
-              "type": "boolean"
-            }
-          }
-        }
-      },
-      "git_blob": "bd1b2469783ff90d7858b039c2ed53fc82a92eff",
-      "jobs": {
-        "getversioned-bindings-qualification": {
-          "checkout": [
-            {
-              "fetch-depth": 1,
-              "persist-credentials": false,
-              "ref": "${{ github.event.pull_request.head.sha || github.sha }}"
-            }
-          ],
-          "commands": [
-            {
-              "command_sha256": "ae97e36735bb1a1b8992392900619b09bebbfe49560c5b2cf415f31ccfec3c07",
-              "entrypoint": ".github/workflows/treedb-tests.yml:43",
-              "env": {
-                "MANUAL_WITNESS": "${{ inputs.getversioned_compiler_witness == true }}",
-                "PR_NUMBER": "${{ github.event.pull_request.number }}"
-              },
-              "invocation": "shell block at source entrypoint; source workflow owns exact commands",
-              "name": "Initialize fixed qualification output"
-            },
-            {
-              "command_sha256": "fc0d694c6c05961c64baaefdc43c985d8b4e1d8a28a8da00267ea72cb681e941",
-              "entrypoint": ".github/workflows/treedb-tests.yml:84",
-              "env": {
-                "EXPECTED_SOURCE_HEAD": "${{ github.event.pull_request.head.sha || github.sha }}"
-              },
-              "invocation": "shell block at source entrypoint; source workflow owns exact commands",
-              "name": "Record source and tool context; check fixed consumer"
-            },
-            {
-              "command_sha256": "98abc7fccbef040b0ad37711314ea0c76e058a612e29cc817b318dfb63499275",
-              "entrypoint": ".github/workflows/treedb-tests.yml:104",
-              "invocation": "shell block at source entrypoint; source workflow owns exact commands",
-              "name": "Exact focused normal inventory"
-            },
-            {
-              "command_sha256": "81f8f859d7e0dad0d3fdc989380332e8602bfffdce247ead38d0dc99de450c8e",
-              "entrypoint": ".github/workflows/treedb-tests.yml:119",
-              "invocation": "shell block at source entrypoint; source workflow owns exact commands",
-              "name": "Exact focused race inventory"
-            },
-            {
-              "command_sha256": "61506b528d862c7d34752320ba41a4556e7c8884f3a9e04b610c5e104c4a59cb",
-              "entrypoint": ".github/workflows/treedb-tests.yml:135",
-              "if": "steps.initialize.outputs.structural == 'true'",
-              "invocation": "shell block at source entrypoint; source workflow owns exact commands",
-              "name": "Compile optimized DB test ELF and escape diagnostics"
-            },
-            {
-              "command_sha256": "2778ec45e86efb411355c1b43bcaeeb318894c61d4f72d42cf37181b1981cd82",
-              "entrypoint": ".github/workflows/treedb-tests.yml:157",
-              "if": "steps.initialize.outputs.structural == 'true'",
-              "invocation": "shell block at source entrypoint; source workflow owns exact commands",
-              "name": "Compile optimized Tree test ELF and escape diagnostics"
-            },
-            {
-              "command_sha256": "af3a6f637f71d01ab194f86c09b02559e7af93e74b46bd6ca42ce82c209d7e08",
-              "entrypoint": ".github/workflows/treedb-tests.yml:179",
-              "if": "steps.initialize.outputs.structural == 'true'",
-              "invocation": "shell block at source entrypoint; source workflow owns exact commands",
-              "name": "Capture stock optimized symbols and exact structural text"
-            },
-            {
-              "command_sha256": "b11f2eb6974aac4773cbc4be8ccec4d5bce897f79585aded10b2ce4402aace89",
-              "entrypoint": ".github/workflows/treedb-tests.yml:206",
-              "if": "always() && steps.initialize.outcome == 'success' && steps.checkout.outcome == 'success'",
-              "invocation": "shell block at source entrypoint; source workflow owns exact commands",
-              "name": "Retain final raw output ledger on success or failure"
-            }
-          ],
-          "environment": {
-            "GOMAXPROCS": 2,
-            "GOMEMLIMIT": "4GiB",
-            "GOTOOLCHAIN": "local",
-            "GOWORK": "off",
-            "PYTHONDONTWRITEBYTECODE": "1"
-          },
-          "matrix": null,
-          "module": "root go.mod (GOWORK per entry command; no nested module qualification)",
-          "race": true,
-          "runs_on": "ubuntu-latest"
-        },
-        "getversioned-bytes-acceptance": {
-          "checkout": [
-            {
-              "fetch-depth": 0,
-              "ref": "${{ github.event.pull_request.head.sha || github.sha }}"
-            }
-          ],
-          "commands": [
-            {
-              "command_sha256": "7d6f86fec42dcf3ac1292dcda441b7dc36f6185c9cd3ca97642ba269e8ba9ad9",
-              "entrypoint": ".github/workflows/treedb-tests.yml:1594",
-              "env": {
-                "GETVERSIONED_BINDINGS_RESULT": "${{ needs.getversioned-bindings-qualification.result }}",
-                "GH_TOKEN": "${{ github.token }}",
-                "MVCC_RESULT": "${{ needs.mvcc-raw-path-gate.result }}",
-                "PERF_RESULT": "${{ needs.perf.result }}",
-                "PYTHONDONTWRITEBYTECODE": "1",
-                "RACE_RESULT": "${{ needs.race.result }}",
-                "SCOPED_ACCEPTANCE": "${{ needs.mvcc-raw-path-gate.outputs.scoped_acceptance }}",
-                "SNAPSHOT_ITERATOR_PERF_RESULT": "${{ needs.snapshot-iterator-perf.result }}",
-                "TEST_RESULT": "${{ needs.test.result }}",
-                "VET_RESULT": "${{ needs.vet.result }}"
-              },
-              "invocation": "shell block at source entrypoint; source workflow owns exact commands",
-              "name": "Require original other jobs and authenticated exact-run decision"
-            }
-          ],
-          "environment": {},
-          "matrix": null,
-          "module": "root go.mod (GOWORK per entry command; no nested module qualification)",
-          "race": false,
-          "runs_on": "ubuntu-24.04"
-        },
-        "mvcc-raw-path-gate": {
-          "checkout": [
-            {
-              "fetch-depth": 0,
-              "ref": "${{ steps.scope.outputs.head_sha }}"
-            }
-          ],
-          "commands": [
-            {
-              "command_sha256": "506d1615b51f5e4aa91bcfb69dff234ae175f1970eda17f8cd9db4af75464d09",
-              "entrypoint": ".github/workflows/treedb-tests.yml:248",
-              "env": {
-                "BASE_SHA": "${{ github.event.pull_request.base.sha || '' }}",
-                "EVENT_NAME": "${{ github.event_name }}",
-                "GH_TOKEN": "${{ github.token }}",
-                "HEAD_SHA": "${{ github.event.pull_request.head.sha || github.sha }}",
-                "PR_NUMBER": "${{ github.event.pull_request.number || '' }}",
-                "REPOSITORY": "${{ github.repository }}"
-              },
-              "invocation": "shell block at source entrypoint; source workflow owns exact commands",
-              "name": "Resolve pull request and relevant paths"
-            },
-            {
-              "command_sha256": "0453b4bbe72ce16035f3576c325fe22aaa5349aae420ea051dc49aa4f218ab4a",
-              "entrypoint": ".github/workflows/treedb-tests.yml:292",
-              "env": {
-                "BASE_SHA": "${{ steps.scope.outputs.base_sha }}",
-                "HEAD_SHA": "${{ steps.scope.outputs.head_sha }}",
-                "PR_HEAD_REF": "${{ github.event.pull_request.head.ref }}"
-              },
-              "if": "steps.scope.outputs.run == 'true'",
-              "invocation": "shell block at source entrypoint; source workflow owns exact commands",
-              "name": "Resolve relevant paths from the event pair"
-            },
-            {
-              "command_sha256": "3a74d3c86ed2789466e0681333d4962daa70be13ee25c45703ac1e59980b1b61",
-              "entrypoint": ".github/workflows/treedb-tests.yml:325",
-              "env": {
-                "GH_TOKEN": "${{ github.token }}",
-                "PYTHONDONTWRITEBYTECODE": "1"
-              },
-              "if": "steps.paths.outputs.run == 'true'",
-              "invocation": "shell block at source entrypoint; source workflow owns exact commands",
-              "name": "Select single-use reviewed bytes scope"
-            },
-            {
-              "command_sha256": "c6f72b4152f31ea38c48cc1cca2c487b98c505c170c8caa8f118f8cfb55c466e",
-              "entrypoint": ".github/workflows/treedb-tests.yml:341",
-              "env": {
-                "PYTHONDONTWRITEBYTECODE": "1"
-              },
-              "if": "steps.paths.outputs.run == 'true'",
-              "invocation": "shell block at source entrypoint; source workflow owns exact commands",
-              "name": "Gate self-checks"
-            },
-            {
-              "command_sha256": "5e3ba7e5d60101df144119400fbe8ea9a817f84af3c92145282fc699431457a8",
-              "entrypoint": ".github/workflows/treedb-tests.yml:415",
-              "env": {
-                "BASELINE_HASH": "${{ steps.scope.outputs.base_sha }}",
-                "BATCH_WRITE_BENCHTIME": "1000x",
-                "BENCHTIME": "2s",
-                "CANDIDATE_HASH": "${{ steps.scope.outputs.head_sha }}",
-                "CPUSET": "0",
-                "MAX_BYTES_REGRESSION_ABSOLUTE": "64",
-                "MAX_BYTES_REGRESSION_PERCENT": "1",
-                "MAX_REGRESSION_PERCENT": "5",
-                "OUT_DIR": "${{ runner.temp }}/mvcc-raw-path-gate",
-                "RAW_GROUPED_BUILD": "${{ steps.acceptance_scope.outputs.scoped == 'false' && '1' || '0' }}",
-                "RUNS": "8",
-                "SCRIPT_GOWORK": "off"
-              },
-              "if": "steps.paths.outputs.run == 'true'",
-              "invocation": "shell block at source entrypoint; source workflow owns exact commands",
-              "name": "Compare exact base and head"
-            },
-            {
-              "command_sha256": "6da2f85e2c22e067e995aa6a84886beed093f6f348553252dd9bdd89e0359758",
-              "entrypoint": ".github/workflows/treedb-tests.yml:430",
-              "env": {
-                "BASE_SHA": "${{ steps.scope.outputs.base_sha }}",
-                "HEAD_SHA": "${{ steps.scope.outputs.head_sha }}",
-                "PYTHONDONTWRITEBYTECODE": "1"
-              },
-              "if": "${{ !cancelled() && steps.paths.outputs.run == 'true' && steps.gate_self_checks.outcome == 'success' && steps.acceptance_scope.outputs.scoped != 'true' }}",
-              "invocation": "shell block at source entrypoint; source workflow owns exact commands",
-              "name": "Compare public PRIMARY replacement cost"
-            },
-            {
-              "command_sha256": "1b467848775a49fcfeeabc0d5c3e6ac57d8e2a8ea838bd33417bf9dec0e42cb8",
-              "entrypoint": ".github/workflows/treedb-tests.yml:442",
-              "env": {
-                "GH_TOKEN": "${{ github.token }}",
-                "PYTHONDONTWRITEBYTECODE": "1"
-              },
-              "if": "steps.acceptance_scope.outputs.scoped == 'true'",
-              "invocation": "shell block at source entrypoint; source workflow owns exact commands",
-              "name": "Authenticate original evidence and compile identity-only executables"
-            },
-            {
-              "command_sha256": "bbb2441dc14727d56872a2758157c926ea2db7c57f4ada6c172f53f94a761fa7",
-              "entrypoint": ".github/workflows/treedb-tests.yml:460",
-              "env": {
-                "HEAD_SHA": "${{ steps.scope.outputs.head_sha }}",
-                "PYTHONDONTWRITEBYTECODE": "1"
-              },
-              "if": "${{ !cancelled() && steps.paths.outputs.cow_successor == 'true' && steps.gate_self_checks.outcome == 'success' }}",
-              "invocation": "shell block at source entrypoint; source workflow owns exact commands",
-              "name": "Compare frozen COW successor diagnostic"
-            },
-            {
-              "command_sha256": "4e185ae2e36b3107114ab93933603f3255d764820d011b6826f5981b84e6b4fb",
-              "entrypoint": ".github/workflows/treedb-tests.yml:472",
-              "env": {
-                "BASE_SHA": "${{ steps.scope.outputs.base_sha }}",
-                "HEAD_SHA": "${{ steps.scope.outputs.head_sha }}",
-                "PYTHONDONTWRITEBYTECODE": "1"
-              },
-              "if": "${{ !cancelled() && steps.paths.outputs.pressure_stats == 'true' && steps.gate_self_checks.outcome == 'success' }}",
-              "invocation": "shell block at source entrypoint; source workflow owns exact commands",
-              "name": "Compare public Stats diagnostic"
-            },
-            {
-              "command_sha256": "2c2c62c3f2a413043a02ae78600dc8b56cbeaa81e7c7643aa53a7092b1b137c3",
-              "entrypoint": ".github/workflows/treedb-tests.yml:481",
-              "if": "always() && steps.paths.outputs.run == 'true'",
-              "invocation": "shell block at source entrypoint; source workflow owns exact commands",
-              "name": "Add benchmark summary"
-            }
-          ],
-          "environment": {
-            "COW_SUCCESSOR_PATH_RE": "^(TreeDB/caching/(cow_(read(_workspace)?|cut|successor_workspace_test)|point_successor)\\.go|TreeDB/mvcc/cow_successor_workspace_external_test\\.go|scripts/(cow_successor_workspace_diagnostic|mvcc_primary_cost_gate)\\.py|\\.github/scripts/test_cow_successor_workspace_diagnostic\\.py)$",
-            "MVCC_GATE_PATH_RE": "^((TreeDB/)|scripts/mvcc_(raw_path_gate|adapter_overhead_gate|closeout_matrix|candidate_checkout_guard)\\.sh$|scripts/(mvcc_(raw_sync_context|storage_context)|mvcc_primary_cost_gate|cow_successor_workspace_diagnostic|pool_pressure_stats_diagnostic)\\.py$|\\.github/scripts/(check_mvcc_(raw_path|adapter_overhead)_gate|summarize_mvcc_closeout|test_(mvcc_(raw_sync_context|storage_context|raw_path_equivalence|benchmark_pairing|candidate_checkout_guard|primary_cost_gate)|summarize_mvcc_closeout)|test_cow_successor_workspace_diagnostic|test_pool_pressure_stats_diagnostic|test_treedb_ci_contract|test_treedb_windows_core_headroom)\\.py$|\\.github/workflows/treedb-tests\\.yml$)",
-            "PRESSURE_STATS_PATH_RE": "^(TreeDB/caching/(db\\.go|pool_pressure[^/]*\\.go)|scripts/(pool_pressure_stats_diagnostic|mvcc_primary_cost_gate)\\.py|\\.github/scripts/test_pool_pressure_stats_diagnostic\\.py)$"
-          },
-          "matrix": null,
-          "module": "root go.mod (GOWORK per entry command; no nested module qualification)",
-          "race": false,
-          "runs_on": "${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && vars.TREEDB_PERF_RUNNER_LABEL != '' && vars.TREEDB_PERF_RUNNER_PR != '' && vars.TREEDB_PERF_RUNNER_PR == format('{0}', github.event.pull_request.number) && vars.TREEDB_PERF_RUNNER_LABEL || 'ubuntu-24.04' }}"
-        },
-        "perf": {
-          "checkout": [
-            {}
-          ],
-          "commands": [
-            {
-              "command_sha256": "e4555e237d48e5423850ceb677994ca50fa2ec16e178b290035db7aba17aaa2b",
-              "entrypoint": ".github/workflows/treedb-tests.yml:1222",
-              "env": {
-                "PYTHONDONTWRITEBYTECODE": "1"
-              },
-              "invocation": "python3 .github/scripts/test_vlog_auto_incompressible.py",
-              "name": "Aggregate perf gate self-tests"
-            },
-            {
-              "command_sha256": "eb7d2575c7e5d6e378c5e2f4e6d759b2281e5b92d8e3cd72b1f59dfe8045a844",
-              "entrypoint": ".github/workflows/treedb-tests.yml:1226",
-              "invocation": "shell block at source entrypoint; source workflow owns exact commands",
-              "name": "ValueLog dict compressibility bench"
-            },
-            {
-              "command_sha256": "fa9c1f1f9d1e7f6cd1c71a719bdfe22c526c81c788ad00c44ceff42602628e71",
-              "entrypoint": ".github/workflows/treedb-tests.yml:1238",
-              "invocation": "shell block at source entrypoint; source workflow owns exact commands",
-              "name": "Perf baseline checker (gate)"
-            },
-            {
-              "command_sha256": "30b7123ec2bae87459b6f6f4daa9aada66a131e0703aa32315fec12eb23f5089",
-              "entrypoint": ".github/workflows/treedb-tests.yml:1250",
-              "invocation": "shell block at source entrypoint; source workflow owns exact commands",
-              "name": "Incompressible auto-vs-off gate"
-            }
-          ],
-          "environment": {},
-          "matrix": null,
-          "module": "root go.mod (GOWORK per entry command; no nested module qualification)",
-          "race": false,
-          "runs_on": "ubuntu-latest"
-        },
-        "race": {
-          "checkout": [
-            {}
-          ],
-          "commands": [
-            {
-              "command_sha256": "38530c711f95465c6dd1e049031f70039f35b2618bdf97386427dc67449f3176",
-              "entrypoint": ".github/workflows/treedb-tests.yml:1042",
-              "invocation": "shell block at source entrypoint; source workflow owns exact commands",
-              "name": "Test Race",
-              "working-directory": "TreeDB"
-            },
-            {
-              "command_sha256": "5fd710e914ae6dd0559a396c73de5c497282fa81c3f875b312ea8182428ecb9a",
-              "entrypoint": ".github/workflows/treedb-tests.yml:1178",
-              "env": {
-                "GOMAXPROCS": 2,
-                "GOMEMLIMIT": "4GiB"
-              },
-              "if": "${{ matrix.shard == 3 }}",
-              "invocation": "shell block at source entrypoint; source workflow owns exact commands",
-              "name": "Test tagged PRIMARY lifecycle race",
-              "working-directory": "TreeDB"
-            },
-            {
-              "command_sha256": "308ebfc392637dfb982616681c455cac662de070c78e54b03ef8504f62a7eaa1",
-              "entrypoint": ".github/workflows/treedb-tests.yml:1186",
-              "if": "always()",
-              "invocation": "shell block at source entrypoint; source workflow owns exact commands",
-              "name": "Summarize race timing",
-              "working-directory": "TreeDB"
-            }
-          ],
-          "environment": {},
-          "matrix": {
-            "include": [
-              {
-                "shard": 1,
-                "shard_count": 7,
-                "shard_index": 0,
-                "shard_kind": "core"
-              },
-              {
-                "shard": 2,
-                "shard_count": 7,
-                "shard_index": 1,
-                "shard_kind": "core"
-              },
-              {
-                "shard": 3,
-                "shard_count": 7,
-                "shard_index": 2,
-                "shard_kind": "core"
-              },
-              {
-                "shard": 4,
-                "shard_count": 7,
-                "shard_index": 3,
-                "shard_kind": "core"
-              },
-              {
-                "shard": 5,
-                "shard_count": 7,
-                "shard_index": 4,
-                "shard_kind": "core"
-              },
-              {
-                "shard": 6,
-                "shard_count": 7,
-                "shard_index": 5,
-                "shard_kind": "core"
-              },
-              {
-                "shard": 7,
-                "shard_count": 7,
-                "shard_index": 6,
-                "shard_kind": "core"
-              },
-              {
-                "shard": 8,
-                "shard_count": 1,
-                "shard_index": 0,
-                "shard_kind": "collections"
-              }
-            ]
-          },
-          "module": "root go.mod (GOWORK per entry command; no nested module qualification)",
-          "race": true,
-          "runs_on": "ubuntu-latest"
-        },
-        "required": {
-          "checkout": [],
-          "commands": [
-            {
-              "command_sha256": "c87df6e8c2995e7b3f917656203ae5f024e36587c62512ab5701e2429ab245cc",
-              "entrypoint": ".github/workflows/treedb-tests.yml:1659",
-              "env": {
-                "GETVERSIONED_BINDINGS_RESULT": "${{ needs.getversioned-bindings-qualification.result }}",
-                "GETVERSIONED_BYTES_ACCEPTANCE_RESULT": "${{ needs.getversioned-bytes-acceptance.result }}",
-                "MVCC_RESULT": "${{ needs.mvcc-raw-path-gate.result }}",
-                "PERF_RESULT": "${{ needs.perf.result }}",
-                "RACE_RESULT": "${{ needs.race.result }}",
-                "SCOPED_ACCEPTANCE": "${{ needs.mvcc-raw-path-gate.outputs.scoped_acceptance }}",
-                "SINGLE_USE_PR": "${{ github.event_name == 'pull_request' && github.repository == 'snissn/gomap' && github.event.pull_request.number == 5397 }}",
-                "SNAPSHOT_ITERATOR_PERF_RESULT": "${{ needs.snapshot-iterator-perf.result }}",
-                "TEST_RESULT": "${{ needs.test.result }}",
-                "VET_RESULT": "${{ needs.vet.result }}"
-              },
-              "invocation": "shell block at source entrypoint; source workflow owns exact commands",
-              "name": "Verify required TreeDB jobs"
-            }
-          ],
-          "environment": {},
-          "matrix": null,
-          "module": "root go.mod (GOWORK per entry command; no nested module qualification)",
-          "race": false,
-          "runs_on": "ubuntu-latest"
-        },
-        "snapshot-iterator-perf": {
-          "checkout": [
-            {}
-          ],
-          "commands": [
-            {
-              "command_sha256": "d8e37e4db37f01eee33a78accc677a9dcbd5b04d9c14af7db221501d4bbf9f35",
-              "entrypoint": ".github/workflows/treedb-tests.yml:1440",
-              "invocation": "GOWORK=off go test ./.github/scripts/snapshot_iterator_bench",
-              "name": "Test snapshot iterator benchmark parser"
-            },
-            {
-              "command_sha256": "e729b689a28684cf4adc80555c9f84f8fd9b4e1d15f3fc5ad97d2aaad7aba0e2",
-              "entrypoint": ".github/workflows/treedb-tests.yml:1444",
-              "if": "github.event_name == 'push' || github.event_name == 'workflow_dispatch'",
-              "invocation": "shell block at source entrypoint; source workflow owns exact commands",
-              "name": "Capture exact-head runner metadata"
-            },
-            {
-              "command_sha256": "67ead8deae8d9c80846d59790461183529103209012ca6e27a84c2643b32c0b3",
-              "entrypoint": ".github/workflows/treedb-tests.yml:1457",
-              "if": "github.event_name == 'push' || github.event_name == 'workflow_dispatch'",
-              "invocation": "shell block at source entrypoint; source workflow owns exact commands",
-              "name": "Build one exact-head snapshot iterator benchmark binary"
-            },
-            {
-              "command_sha256": "f065dc4fb2daa8163f14cf2f340191d2a14c76bd7ffdb4e3b2394968471b27fc",
-              "entrypoint": ".github/workflows/treedb-tests.yml:1463",
-              "if": "github.event_name == 'push' || github.event_name == 'workflow_dispatch'",
-              "invocation": "shell block at source entrypoint; source workflow owns exact commands",
-              "name": "Collect CPU-pinned balanced same-binary snapshot iterator pairs"
-            },
-            {
-              "command_sha256": "8faad3a561efcb191870169c8792b3d459979ad0aee5df2e0272a6ad5160b407",
-              "entrypoint": ".github/workflows/treedb-tests.yml:1473",
-              "if": "github.event_name == 'push' || github.event_name == 'workflow_dispatch'",
-              "invocation": "shell block at source entrypoint; source workflow owns exact commands",
-              "name": "Check snapshot iterator performance gate"
-            },
-            {
-              "command_sha256": "14d2e72f7b4a0a5e7b706a54744db60441afaa69136b5ceee623486bae7ee091",
-              "entrypoint": ".github/workflows/treedb-tests.yml:1489",
-              "if": "always()",
-              "invocation": "shell block at source entrypoint; source workflow owns exact commands",
-              "name": "Publish snapshot iterator summary"
-            }
-          ],
-          "environment": {},
-          "matrix": null,
-          "module": "root go.mod (GOWORK per entry command; no nested module qualification)",
-          "race": false,
-          "runs_on": "ubuntu-latest"
-        },
-        "test": {
-          "checkout": [
-            {}
-          ],
-          "commands": [
-            {
-              "command_sha256": "9d26549c7595c28bb8b4975ec6982aa4b9bab54456c9875d1163c1a979b3d8be",
-              "entrypoint": ".github/workflows/treedb-tests.yml:732",
-              "if": "${{ matrix.os == 'macos-latest' }}",
-              "invocation": "go clean -testcache",
-              "name": "Expire cached Go test results (macOS)"
-            },
-            {
-              "command_sha256": "c1ea8e8bf3048280a388f44a4284cdca16730595c3932dfc023ddf4492270d7a",
-              "entrypoint": ".github/workflows/treedb-tests.yml:740",
-              "env": {
-                "GOMAXPROCS": 2,
-                "GOMEMLIMIT": "4GiB"
-              },
-              "invocation": "shell block at source entrypoint; source workflow owns exact commands",
-              "name": "Test",
-              "working-directory": "TreeDB"
-            },
-            {
-              "command_sha256": "99406da07371361a32a3fbe57ef401766c1703a468748b40d1acfde6cbba9f04",
-              "entrypoint": ".github/workflows/treedb-tests.yml:970",
-              "if": "always()",
-              "invocation": "shell block at source entrypoint; source workflow owns exact commands",
-              "name": "Summarize test timings",
-              "working-directory": "TreeDB"
-            }
-          ],
-          "environment": {},
-          "matrix": {
-            "include": [
-              {
-                "name": "ubuntu-latest-1",
-                "os": "ubuntu-latest",
-                "package_shard_count": 3,
-                "package_shard_index": 0,
-                "shard_kind": "all",
-                "timeout": 25
-              },
-              {
-                "name": "ubuntu-latest-2",
-                "os": "ubuntu-latest",
-                "package_shard_count": 3,
-                "package_shard_index": 1,
-                "shard_kind": "all",
-                "timeout": 25
-              },
-              {
-                "name": "ubuntu-latest-3",
-                "os": "ubuntu-latest",
-                "package_shard_count": 3,
-                "package_shard_index": 2,
-                "shard_kind": "all",
-                "timeout": 25
-              },
-              {
-                "name": "macos-latest-1",
-                "os": "macos-latest",
-                "package_shard_count": 3,
-                "package_shard_index": 0,
-                "shard_kind": "all",
-                "timeout": 30
-              },
-              {
-                "name": "macos-latest-2",
-                "os": "macos-latest",
-                "package_shard_count": 3,
-                "package_shard_index": 1,
-                "shard_kind": "all",
-                "timeout": 30
-              },
-              {
-                "name": "macos-latest-3",
-                "os": "macos-latest",
-                "package_shard_count": 3,
-                "package_shard_index": 2,
-                "shard_kind": "all",
-                "timeout": 30
-              },
-              {
-                "name": "windows-mongo-gateway",
-                "os": "windows-latest",
-                "shard_kind": "windows-mongo",
-                "timeout": 40
-              },
-              {
-                "name": "windows-nativewire",
-                "os": "windows-latest",
-                "shard_kind": "windows-nativewire",
-                "timeout": 40
-              },
-              {
-                "name": "windows-powerloss-oracle",
-                "os": "windows-latest",
-                "shard_kind": "windows-powerloss-oracle",
-                "timeout": 40
-              },
-              {
-                "name": "windows-core-1",
-                "os": "windows-latest",
-                "package_shard_count": 8,
-                "package_shard_index": 0,
-                "shard_kind": "windows-core",
-                "timeout": 40
-              },
-              {
-                "name": "windows-core-2",
-                "os": "windows-latest",
-                "package_shard_count": 8,
-                "package_shard_index": 1,
-                "shard_kind": "windows-core",
-                "timeout": 40
-              },
-              {
-                "name": "windows-core-3",
-                "os": "windows-latest",
-                "package_shard_count": 8,
-                "package_shard_index": 2,
-                "shard_kind": "windows-core",
-                "timeout": 40
-              },
-              {
-                "name": "windows-core-4",
-                "os": "windows-latest",
-                "package_shard_count": 8,
-                "package_shard_index": 3,
-                "shard_kind": "windows-core",
-                "timeout": 40
-              },
-              {
-                "name": "windows-core-5",
-                "os": "windows-latest",
-                "package_shard_count": 8,
-                "package_shard_index": 4,
-                "shard_kind": "windows-core",
-                "timeout": 40
-              },
-              {
-                "name": "windows-core-6",
-                "os": "windows-latest",
-                "package_shard_count": 8,
-                "package_shard_index": 5,
-                "shard_kind": "windows-core",
-                "timeout": 40
-              },
-              {
-                "name": "windows-core-7",
-                "os": "windows-latest",
-                "package_shard_count": 8,
-                "package_shard_index": 6,
-                "shard_kind": "windows-core",
-                "timeout": 40
-              },
-              {
-                "name": "windows-core-8",
-                "os": "windows-latest",
-                "package_shard_count": 8,
-                "package_shard_index": 7,
-                "shard_kind": "windows-core",
-                "timeout": 40
-              },
-              {
-                "heavy_shard_count": 2,
-                "heavy_shard_index": 0,
-                "name": "windows-caching-heavy-1",
-                "os": "windows-latest",
-                "shard_kind": "windows-caching-heavy",
-                "timeout": 25
-              },
-              {
-                "heavy_shard_count": 2,
-                "heavy_shard_index": 1,
-                "name": "windows-caching-heavy-2",
-                "os": "windows-latest",
-                "shard_kind": "windows-caching-heavy",
-                "timeout": 25
-              },
-              {
-                "name": "windows-caching-rest-1",
-                "os": "windows-latest",
-                "rest_shard_count": 3,
-                "rest_shard_index": 0,
-                "shard_kind": "windows-caching-rest",
-                "timeout": 25
-              },
-              {
-                "name": "windows-caching-rest-2",
-                "os": "windows-latest",
-                "rest_shard_count": 3,
-                "rest_shard_index": 1,
-                "shard_kind": "windows-caching-rest",
-                "timeout": 25
-              },
-              {
-                "name": "windows-caching-rest-3",
-                "os": "windows-latest",
-                "rest_shard_count": 3,
-                "rest_shard_index": 2,
-                "shard_kind": "windows-caching-rest",
-                "timeout": 25
-              }
-            ]
-          },
-          "module": "root go.mod (GOWORK per entry command; no nested module qualification)",
-          "race": false,
-          "runs_on": "${{ matrix.os }}"
-        },
-        "vet": {
-          "checkout": [
-            {}
-          ],
-          "commands": [
-            {
-              "command_sha256": "e71ac18c28d858ef3709f8f4f36d5f722043959f3c8e4b85d2ed49c2df9022b0",
-              "entrypoint": ".github/workflows/treedb-tests.yml:561",
-              "env": {
-                "PYTHONDONTWRITEBYTECODE": "1"
-              },
-              "if": "${{ matrix.name == 'ubuntu' }}",
-              "invocation": "shell block at source entrypoint; source workflow owns exact commands",
-              "name": "CI shard contracts"
-            },
-            {
-              "command_sha256": "3d4b424f6fcd11f530525ddea9a46aeaffec7c883b6c04b6baf7df36bf47800b",
-              "entrypoint": ".github/workflows/treedb-tests.yml:574",
-              "if": "${{ matrix.name != 'macos' }}",
-              "invocation": "go vet ./...",
-              "name": "Vet",
-              "working-directory": "TreeDB"
-            },
-            {
-              "command_sha256": "74eebb04f7f234f75ac7b54efeefb2ecedff26c609c3769f7bc473b030e97d3f",
-              "entrypoint": ".github/workflows/treedb-tests.yml:579",
-              "if": "${{ matrix.name == 'macos' }}",
-              "invocation": "shell block at source entrypoint; source workflow owns exact commands",
-              "name": "Vet (macOS elapsed and resource diagnostics)",
-              "working-directory": "TreeDB"
-            }
-          ],
-          "environment": {},
-          "matrix": {
-            "include": [
-              {
-                "name": "ubuntu",
-                "os": "ubuntu-latest",
-                "timeout_minutes": 15
-              },
-              {
-                "name": "macos",
-                "os": "macos-latest",
-                "timeout_minutes": 30
-              },
-              {
-                "name": "windows",
-                "os": "windows-latest",
-                "timeout_minutes": 15
-              }
-            ]
-          },
-          "module": "root go.mod (GOWORK per entry command; no nested module qualification)",
-          "race": false,
-          "runs_on": "${{ matrix.os }}"
-        }
-      },
-      "sha256": "1e9b239fe21a454aee038e9225c923fba5d33f1494a7fc717c6c672d22fc62dc"
     },
     "treedb-vacuum-m0-observation.yml": {
       "coverage": "source workflow owns actual event eligibility; forecast never changes execution",
@@ -3562,27 +3354,9 @@
     "treedb-vacuum-m0.yml": {
       "coverage": "source workflow owns actual event eligibility; forecast never changes execution",
       "events": {
-        "pull_request": {
-          "paths": [
-            "TreeDB/db/native_command_wal_completion.go",
-            "TreeDB/db/vacuum*.go",
-            "TreeDB/db/recoverable_root_set.go",
-            "TreeDB/db/durable_root*.go",
-            "TreeDB/db/root_publication*.go",
-            "TreeDB/internal/rootpublication/**",
-            "TreeDB/db/ordered_root_publish.go",
-            "TreeDB/db/stable_resource.go",
-            "TreeDB/db/db.go",
-            "TreeDB/public.go",
-            "scripts/treedb_vacuum_m0_capture.sh",
-            "scripts/treedb_vacuum_m0_summarize.py",
-            "scripts/treedb_vacuum_m0_summarize_test.py",
-            ".github/workflows/treedb-vacuum-m0.yml"
-          ]
-        },
         "workflow_dispatch": null
       },
-      "git_blob": "9e5efd3b2186c3b343a675a0198445a0519c93b7",
+      "git_blob": "72f37afbdb60451c761beaee0648964cb5763886",
       "jobs": {
         "capture": {
           "checkout": [
@@ -3595,7 +3369,7 @@
           "commands": [
             {
               "command_sha256": "c670090f86b7b236bdec4c8d60b6c5305cf860be5a6eb46a511f13f342ccebc2",
-              "entrypoint": ".github/workflows/treedb-vacuum-m0.yml:53",
+              "entrypoint": ".github/workflows/treedb-vacuum-m0.yml:37",
               "env": {
                 "TREEDB_M0_TOTAL_CV_MODE": "advisory"
               },
@@ -3610,22 +3384,14 @@
           "runs_on": "${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && vars.TREEDB_PERF_RUNNER_LABEL != '' && vars.TREEDB_PERF_RUNNER_PR != '' && vars.TREEDB_PERF_RUNNER_PR == format('{0}', github.event.pull_request.number) && format('{0}-m0', vars.TREEDB_PERF_RUNNER_LABEL) || 'ubuntu-24.04' }}"
         }
       },
-      "sha256": "f09d28ae7deaee692aed629d019ddf68c21244230b22a61ef39ce35a320d3dbb"
+      "sha256": "040826049b58dbdad83c4eacb00d0ecf6cddb1a650b7584ca61f57b73f789e1c"
     },
     "unified-bench-suites.yml": {
       "coverage": "source workflow owns actual event eligibility; forecast never changes execution",
       "events": {
-        "push": {
-          "branches": [
-            "main"
-          ],
-          "tags": [
-            "**"
-          ]
-        },
         "workflow_dispatch": null
       },
-      "git_blob": "e298182f19b75842ef6439d523f06c3059b1075e",
+      "git_blob": "3ac50dcd14f0092e60bef4163777a4662062e4e7",
       "jobs": {
         "bigkeys_guard": {
           "checkout": [
@@ -3636,7 +3402,7 @@
           "commands": [
             {
               "command_sha256": "8794f41c6b4590575f583d455e55bc3a4877f2bd21471c5896680a3c0faff0e6",
-              "entrypoint": ".github/workflows/unified-bench-suites.yml:66",
+              "entrypoint": ".github/workflows/unified-bench-suites.yml:63",
               "env": {
                 "PYTHONDONTWRITEBYTECODE": "1"
               },
@@ -3645,13 +3411,13 @@
             },
             {
               "command_sha256": "52cba5b7aae3ef24929b0a490394705fa23bf9c90f0ccc8171c0b79e9d2acb83",
-              "entrypoint": ".github/workflows/unified-bench-suites.yml:69",
+              "entrypoint": ".github/workflows/unified-bench-suites.yml:66",
               "invocation": "make unified-bench",
               "name": "Build unified-bench"
             },
             {
               "command_sha256": "612eb6ebbfc5edae1547935732255b9096af61054bc56ded68d6ba9fda290524",
-              "entrypoint": ".github/workflows/unified-bench-suites.yml:72",
+              "entrypoint": ".github/workflows/unified-bench-suites.yml:69",
               "invocation": "./bin/unified-bench -suite bigkeys_guard -keys 1000000 -seed 1 -progress=false -max-wall 45m -max-rss-mb 4096",
               "name": "Suite: bigkeys_guard"
             }
@@ -3669,13 +3435,13 @@
           "commands": [
             {
               "command_sha256": "52cba5b7aae3ef24929b0a490394705fa23bf9c90f0ccc8171c0b79e9d2acb83",
-              "entrypoint": ".github/workflows/unified-bench-suites.yml:94",
+              "entrypoint": ".github/workflows/unified-bench-suites.yml:91",
               "invocation": "make unified-bench",
               "name": "Build unified-bench"
             },
             {
               "command_sha256": "e1f90f0d2f1feae95edfd854eb1d1209aa4f0f7faefb2a95b3ee4c5a436fb8ca",
-              "entrypoint": ".github/workflows/unified-bench-suites.yml:97",
+              "entrypoint": ".github/workflows/unified-bench-suites.yml:94",
               "invocation": "./bin/unified-bench -dbs treedb -profile ${{ matrix.profile }} -test write_rand,read_rand -keys 20000 -seed 1 -progress=false -checkpoint-between-tests",
               "name": "Smoke: ${{ matrix.profile }}"
             }
@@ -3699,7 +3465,7 @@
           "commands": [
             {
               "command_sha256": "8794f41c6b4590575f583d455e55bc3a4877f2bd21471c5896680a3c0faff0e6",
-              "entrypoint": ".github/workflows/unified-bench-suites.yml:32",
+              "entrypoint": ".github/workflows/unified-bench-suites.yml:29",
               "env": {
                 "PYTHONDONTWRITEBYTECODE": "1"
               },
@@ -3708,19 +3474,19 @@
             },
             {
               "command_sha256": "52cba5b7aae3ef24929b0a490394705fa23bf9c90f0ccc8171c0b79e9d2acb83",
-              "entrypoint": ".github/workflows/unified-bench-suites.yml:35",
+              "entrypoint": ".github/workflows/unified-bench-suites.yml:32",
               "invocation": "make unified-bench",
               "name": "Build unified-bench"
             },
             {
               "command_sha256": "d24aa2c40a7ffe4c39aa4f5d82651099340b75def0920e61193f7748a131616c",
-              "entrypoint": ".github/workflows/unified-bench-suites.yml:38",
+              "entrypoint": ".github/workflows/unified-bench-suites.yml:35",
               "invocation": "./bin/unified-bench -suite flushthrash -keys 200000 -seed 1 -progress=false",
               "name": "Suite: flushthrash"
             },
             {
               "command_sha256": "93fc5dc7c2101541bd7e7ff07226740991cc27b30d5928c366894beb62043c67",
-              "entrypoint": ".github/workflows/unified-bench-suites.yml:41",
+              "entrypoint": ".github/workflows/unified-bench-suites.yml:38",
               "invocation": "./bin/unified-bench -suite longmix -keys 100001 -seed 1 -progress=false",
               "name": "Suite: longmix"
             }
@@ -3732,186 +3498,7 @@
           "runs_on": "ubuntu-latest"
         }
       },
-      "sha256": "19b314ebdab113cf2390f1dc40c1b7535c0d0da9f07d6c8853c04dbb2b63760c"
-    },
-    "unified-bench-tests.yml": {
-      "coverage": "source workflow owns actual event eligibility; forecast never changes execution",
-      "events": {
-        "pull_request": null,
-        "push": {
-          "branches": [
-            "main"
-          ],
-          "tags": [
-            "**"
-          ]
-        },
-        "workflow_dispatch": null
-      },
-      "git_blob": "ec63e33b6970ee39fa41ea94cdd3ccbfcb07af5c",
-      "jobs": {
-        "macos": {
-          "checkout": [
-            {}
-          ],
-          "commands": [
-            {
-              "command_sha256": "3d4b424f6fcd11f530525ddea9a46aeaffec7c883b6c04b6baf7df36bf47800b",
-              "entrypoint": ".github/workflows/unified-bench-tests.yml:81",
-              "invocation": "go vet ./...",
-              "name": "Vet",
-              "working-directory": "cmd/unified_bench"
-            },
-            {
-              "command_sha256": "1bb497e3e13a1105cf24e3359fa3ef75de08b66ff8a2839cd7f9ea97824d9eb3",
-              "entrypoint": ".github/workflows/unified-bench-tests.yml:85",
-              "invocation": "go test ./...",
-              "name": "Test",
-              "working-directory": "cmd/unified_bench"
-            },
-            {
-              "command_sha256": "8801a61537a5e852a7db19dddc264b7a5fa391abe8d4938a6ee570149add4468",
-              "entrypoint": ".github/workflows/unified-bench-tests.yml:93",
-              "env": {
-                "GOMAXPROCS": "2",
-                "GOMEMLIMIT": "4GiB",
-                "GOWORK": "off"
-              },
-              "if": "runner.os == 'Linux'",
-              "invocation": "shell block at source entrypoint; source workflow owns exact commands",
-              "name": "Record focused Linux qualification inputs"
-            },
-            {
-              "command_sha256": "1e737b4459bdb77d0ac53c93e5712b7c4edd4646cc99bc7ccaa457c5c98e6df2",
-              "entrypoint": ".github/workflows/unified-bench-tests.yml:107",
-              "env": {
-                "GOMAXPROCS": "2",
-                "GOMEMLIMIT": "4GiB",
-                "GOWORK": "off",
-                "PYTHONDONTWRITEBYTECODE": "1"
-              },
-              "if": "runner.os == 'Linux'",
-              "invocation": "shell block at source entrypoint; source workflow owns exact commands",
-              "name": "Focused steady-rusage controls normal (Linux)"
-            },
-            {
-              "command_sha256": "deebb4bc1a1571898f67fe8b5585de469873e88a00afe1c60ccc152fc9393118",
-              "entrypoint": ".github/workflows/unified-bench-tests.yml:125",
-              "env": {
-                "GOMAXPROCS": "2",
-                "GOMEMLIMIT": "4GiB",
-                "GOWORK": "off",
-                "PYTHONDONTWRITEBYTECODE": "1"
-              },
-              "if": "runner.os == 'Linux'",
-              "invocation": "shell block at source entrypoint; source workflow owns exact commands",
-              "name": "Focused steady-rusage controls race (Linux)"
-            }
-          ],
-          "environment": {},
-          "matrix": null,
-          "module": "root go.mod (GOWORK per entry command; no nested module qualification)",
-          "race": true,
-          "runs_on": "macos-latest"
-        },
-        "macos-scope": {
-          "checkout": [
-            {
-              "fetch-depth": 2,
-              "persist-credentials": false,
-              "sparse-checkout": "/.github/scripts/ci_macos_scope.py",
-              "sparse-checkout-cone-mode": false
-            }
-          ],
-          "commands": [
-            {
-              "command_sha256": "43c13b3e64a50488af5a39a7aeebe1144fd70d1c23a63e4975b8aa198776b91e",
-              "entrypoint": ".github/workflows/unified-bench-tests.yml:42",
-              "env": {
-                "BASE": "${{ github.event.pull_request.base.sha }}",
-                "HEAD_SHA": "${{ github.event.pull_request.head.sha }}",
-                "MERGE": "${{ github.sha }}"
-              },
-              "invocation": "shell block at source entrypoint; source workflow owns exact commands",
-              "name": "Resolve scope using the immutable base policy"
-            }
-          ],
-          "environment": {},
-          "matrix": null,
-          "module": "root go.mod (GOWORK per entry command; no nested module qualification)",
-          "race": false,
-          "runs_on": "ubuntu-latest"
-        },
-        "test": {
-          "checkout": [
-            {}
-          ],
-          "commands": [
-            {
-              "command_sha256": "3d4b424f6fcd11f530525ddea9a46aeaffec7c883b6c04b6baf7df36bf47800b",
-              "entrypoint": ".github/workflows/unified-bench-tests.yml:81",
-              "invocation": "go vet ./...",
-              "name": "Vet",
-              "working-directory": "cmd/unified_bench"
-            },
-            {
-              "command_sha256": "1bb497e3e13a1105cf24e3359fa3ef75de08b66ff8a2839cd7f9ea97824d9eb3",
-              "entrypoint": ".github/workflows/unified-bench-tests.yml:85",
-              "invocation": "go test ./...",
-              "name": "Test",
-              "working-directory": "cmd/unified_bench"
-            },
-            {
-              "command_sha256": "8801a61537a5e852a7db19dddc264b7a5fa391abe8d4938a6ee570149add4468",
-              "entrypoint": ".github/workflows/unified-bench-tests.yml:93",
-              "env": {
-                "GOMAXPROCS": "2",
-                "GOMEMLIMIT": "4GiB",
-                "GOWORK": "off"
-              },
-              "if": "runner.os == 'Linux'",
-              "invocation": "shell block at source entrypoint; source workflow owns exact commands",
-              "name": "Record focused Linux qualification inputs"
-            },
-            {
-              "command_sha256": "1e737b4459bdb77d0ac53c93e5712b7c4edd4646cc99bc7ccaa457c5c98e6df2",
-              "entrypoint": ".github/workflows/unified-bench-tests.yml:107",
-              "env": {
-                "GOMAXPROCS": "2",
-                "GOMEMLIMIT": "4GiB",
-                "GOWORK": "off",
-                "PYTHONDONTWRITEBYTECODE": "1"
-              },
-              "if": "runner.os == 'Linux'",
-              "invocation": "shell block at source entrypoint; source workflow owns exact commands",
-              "name": "Focused steady-rusage controls normal (Linux)"
-            },
-            {
-              "command_sha256": "deebb4bc1a1571898f67fe8b5585de469873e88a00afe1c60ccc152fc9393118",
-              "entrypoint": ".github/workflows/unified-bench-tests.yml:125",
-              "env": {
-                "GOMAXPROCS": "2",
-                "GOMEMLIMIT": "4GiB",
-                "GOWORK": "off",
-                "PYTHONDONTWRITEBYTECODE": "1"
-              },
-              "if": "runner.os == 'Linux'",
-              "invocation": "shell block at source entrypoint; source workflow owns exact commands",
-              "name": "Focused steady-rusage controls race (Linux)"
-            }
-          ],
-          "environment": {},
-          "matrix": {
-            "os": [
-              "ubuntu-latest"
-            ]
-          },
-          "module": "root go.mod (GOWORK per entry command; no nested module qualification)",
-          "race": true,
-          "runs_on": "${{ matrix.os }}"
-        }
-      },
-      "sha256": "544d7a3e7ebd434176e413f4c6d0528afc9b16ff9154c018584d89df52e72c86"
+      "sha256": "e5e65684f06c332966b85888fdd180ad34bb99f8289f485e00843713c93e78e6"
     }
   }
 }

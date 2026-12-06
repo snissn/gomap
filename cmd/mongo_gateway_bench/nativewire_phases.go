@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/buger/jsonparser"
@@ -87,8 +88,9 @@ func nativeWireFullCollectionName(cfg config) string {
 }
 
 func runNativeWireConcurrentOpsWithStop(ctx context.Context, cfg config, target *benchTarget, workers, totalOps int, shouldStop func() bool, fn func(worker int, client *nativewire.Client, op int) error) error {
+	workers = effectiveConcurrentWorkers(workers, totalOps)
 	if workers <= 0 {
-		workers = 1
+		return nil
 	}
 	pool, err := openNativeWireClientPool(ctx, cfg, target, workers, nativewire.CompressionNone)
 	if err != nil {
@@ -96,52 +98,50 @@ func runNativeWireConcurrentOpsWithStop(ctx context.Context, cfg config, target 
 	}
 	defer pool.Close()
 
-	workCh := make(chan int, workers*2)
-	errCh := make(chan error, workers)
+	runCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	var next atomic.Int64
 	var wg sync.WaitGroup
+	var errOnce sync.Once
+	var firstErr error
+	recordErr := func(err error) {
+		if err == nil {
+			return
+		}
+		errOnce.Do(func() {
+			firstErr = err
+			cancel()
+		})
+	}
+
 	for w := 0; w < workers; w++ {
 		wg.Add(1)
 		go func(workerID int, client *nativewire.Client) {
 			defer wg.Done()
-			for op := range workCh {
+			for {
+				if err := runCtx.Err(); err != nil {
+					return
+				}
+				op := int(next.Add(1) - 1)
+				if op >= totalOps {
+					return
+				}
+				if op > 0 && shouldStop != nil && shouldStop() {
+					return
+				}
 				if err := fn(workerID, client, op); err != nil {
-					select {
-					case errCh <- err:
-					default:
-					}
+					recordErr(err)
 					return
 				}
 			}
 		}(w, pool.clients[w])
 	}
-
-	var firstErr error
-	for op := 0; op < totalOps; op++ {
-		if op > 0 && shouldStop != nil && shouldStop() {
-			break
-		}
-		select {
-		case err := <-errCh:
-			firstErr = err
-		case <-ctx.Done():
-			firstErr = ctx.Err()
-		case workCh <- op:
-		}
-		if firstErr != nil {
-			break
-		}
-	}
-	close(workCh)
 	wg.Wait()
 	if firstErr != nil {
 		return firstErr
 	}
-	select {
-	case err := <-errCh:
-		return err
-	default:
-		return nil
-	}
+	return ctx.Err()
 }
 
 func runNativeWirePingSweep(ctx context.Context, cfg config, target *benchTarget, profiler *profileRecorder) ([]phaseResult, error) {
@@ -278,6 +278,9 @@ func runNativeWireCoreAndTier1Phases(ctx context.Context, cfg config, target *be
 			if res.MatchedCount != 1 {
 				return fmt.Errorf("nativewire id_update_set matched=%d want 1", res.MatchedCount)
 			}
+			if res.ModifiedCount != 1 {
+				return fmt.Errorf("nativewire id_update_set modified=%d want 1", res.ModifiedCount)
+			}
 		}
 		return nil
 	})
@@ -357,6 +360,9 @@ func runNativeWireCoreAndTier1Phases(ctx context.Context, cfg config, target *be
 				}
 				if res.MatchedCount != 1 {
 					return fmt.Errorf("nativewire concurrent update matched=%d want 1", res.MatchedCount)
+				}
+				if res.ModifiedCount != 1 {
+					return fmt.Errorf("nativewire concurrent update modified=%d want 1", res.ModifiedCount)
 				}
 				return nil
 			})
@@ -622,18 +628,30 @@ func runNativeWireConcurrentRangePhase(ctx context.Context, cfg config, target *
 }
 
 func nativeWireSetUpdateMutation(op, documentOrdinal, docCount int, concurrent bool, updateIndexedField bool, updatedCityValues []string) collections.DocumentMutation {
-	score := float64((op+documentOrdinal)%1000) / 10.0
+	updatedKey := "updated"
+	updateSeqKey := "update_seq"
 	if concurrent {
-		score += 0.5
+		updatedKey = "concurrent_updated"
+		updateSeqKey = "concurrent_update_seq"
 	}
-	ops := []collections.FieldMutation{
-		{Op: collections.FieldOpSet, Path: "score", Value: collections.FieldFloat64(score)},
-	}
-	if updateIndexedField && len(updatedCityValues) > 0 {
+	ops := make([]collections.FieldMutation, 0, 3)
+	ops = append(ops,
+		collections.FieldMutation{Op: collections.FieldOpSet, Path: updatedKey, Value: collections.FieldBool(true)},
+		collections.FieldMutation{Op: collections.FieldOpSet, Path: updateSeqKey, Value: collections.FieldInt64(int64(op))},
+	)
+	if updateIndexedField {
+		var city string
+		if updatedCityValues != nil {
+			if len(updatedCityValues) > 0 {
+				city = benchmarkUpdatedCityFromValues(updatedCityValues, op, documentOrdinal, docCount)
+			}
+		} else {
+			city = benchmarkUpdatedCity(op, documentOrdinal, docCount)
+		}
 		ops = append(ops, collections.FieldMutation{
 			Op:    collections.FieldOpSet,
 			Path:  "city",
-			Value: collections.FieldString(updatedCityValues[(op+documentOrdinal)%len(updatedCityValues)]),
+			Value: collections.FieldString(city),
 		})
 	}
 	return collections.DocumentMutation{Ops: ops}

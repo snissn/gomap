@@ -41,6 +41,10 @@ type blockCompressionSetter interface {
 	SetBlockCompression(codec valuelog.BlockCodec, enabled bool)
 }
 
+type dictCodecSetter interface {
+	SetDictCodec(codec valuelog.BlockCodec)
+}
+
 type vlogWriterCaps struct {
 	writer    valueWriter
 	keep      keepPolicySetter

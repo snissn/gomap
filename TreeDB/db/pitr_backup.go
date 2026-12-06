@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/snissn/gomap/TreeDB/internal/commitlog"
+	"github.com/snissn/gomap/TreeDB/internal/crypto"
 	"github.com/snissn/gomap/TreeDB/page"
 )
 
@@ -68,6 +69,9 @@ type PITRRestoreOptions struct {
 	// TargetLSN stops Command WAL replay at this exact LSN (inclusive).
 	// When 0, restore recovers to Manifest.MaxLSN (latest archived LSN).
 	TargetLSN uint64
+	// EncryptionKeyRing supplies the optional encryption key ring needed to
+	// validate encrypted archived Command WAL segments and open the restored DB.
+	EncryptionKeyRing crypto.KeyRing
 }
 
 // PITRRestoreResult summarizes a completed PITR restore.
@@ -164,7 +168,7 @@ func ExportPITRBackup(db *DB, archiveDir string) (PITRManifest, error) {
 	files = append(files, walEntries...)
 
 	// 5. Strictly validate the exported WAL segments and compute LSN bounds.
-	walFrames, err := scanAndValidatePITRWALEntries(stageDir, walEntries)
+	walFrames, err := scanAndValidatePITRWALEntries(stageDir, walEntries, db.frameCipher)
 	if err != nil {
 		return PITRManifest{}, err
 	}
@@ -264,8 +268,16 @@ func RestorePITRBackup(archiveDir, targetDir string, opts PITRRestoreOptions) (P
 		return PITRRestoreResult{}, fmt.Errorf("%w: requested=%d below base=%d without complete WAL from LSN 1 (min_wal_lsn=%d)", ErrPITRTargetLSNOutOfRange, targetLSN, manifest.BaseLSN, manifest.MinWALLSN)
 	}
 
+	var restoreCipher *crypto.FrameCipher
+	if opts.EncryptionKeyRing != nil {
+		var cipherErr error
+		restoreCipher, cipherErr = crypto.NewFrameCipher(opts.EncryptionKeyRing)
+		if cipherErr != nil {
+			return PITRRestoreResult{}, fmt.Errorf("treedb: pitr init encryption cipher: %w", cipherErr)
+		}
+	}
 	// Strictly validate all archived WAL segments before mutating anything.
-	walFrames, err := scanAndValidatePITRWALEntries(archiveDir, manifest.Files)
+	walFrames, err := scanAndValidatePITRWALEntries(archiveDir, manifest.Files, restoreCipher)
 	if err != nil {
 		return PITRRestoreResult{}, err
 	}
@@ -337,6 +349,7 @@ func RestorePITRBackup(archiveDir, targetDir string, opts PITRRestoreOptions) (P
 		return PITRRestoreResult{}, fmt.Errorf("treedb: pitr read staged format.json: %w", fmtErr)
 	}
 	// Open the staged DB and replay Command WAL frames up to targetLSN.
+	openOpts.EncryptionKeyRing = opts.EncryptionKeyRing
 	restoredDB, err := Open(openOpts)
 	if err != nil {
 		return PITRRestoreResult{}, fmt.Errorf("treedb: pitr open staged restore: %w", err)
@@ -702,7 +715,7 @@ func verifyPITRFileChecksum(fullPath string, entry PITRFileEntry) error {
 	return nil
 }
 
-func scanAndValidatePITRWALEntries(archiveDir string, entries []PITRFileEntry) ([]commandWALV2PhysicalFrame, error) {
+func scanAndValidatePITRWALEntries(archiveDir string, entries []PITRFileEntry, fc *crypto.FrameCipher) ([]commandWALV2PhysicalFrame, error) {
 	segments := make([]logSegment, 0, len(entries))
 	for _, entry := range entries {
 		if entry.Kind != "wal" {
@@ -734,7 +747,11 @@ func scanAndValidatePITRWALEntries(archiveDir string, entries []PITRFileEntry) (
 		if !isCommandWALLaneSegment(seg) {
 			return nil, fmt.Errorf("%w: unexpected non-command wal segment %q", ErrPITRCorruptWAL, filepath.Base(seg.path))
 		}
-		reader, err := commitlog.NewReaderWithOptions(seg.path, commitlog.Options{})
+		reader, err := commitlog.NewReaderWithOptions(seg.path, commitlog.Options{
+			Cipher:    fc,
+			LaneID:    uint32(seg.lane),
+			SegmentID: uint32(seg.seq),
+		})
 		if err != nil {
 			return nil, fmt.Errorf("%w: open wal segment %q: %v", ErrPITRCorruptWAL, filepath.Base(seg.path), err)
 		}
@@ -852,7 +869,7 @@ func replayPITRCommandWALFrames(database *DB, stageDir string, physicalFrames []
 	}
 	var ridMap map[uint64]page.ValuePtr
 	if needsRIDMap {
-		ridMap, err = scanValueLogSegments(vlogSegments, dictLookup)
+		ridMap, err = scanValueLogSegmentsWithCipher(vlogSegments, dictLookup, database.frameCipher)
 		if err != nil {
 			return 0, err
 		}
@@ -886,7 +903,7 @@ func replayPITRCommandWALFrames(database *DB, stageDir string, physicalFrames []
 			return ridMap, nil
 		}
 		var err error
-		ridMap, err = scanValueLogSegments(vlogSegments, dictLookup)
+		ridMap, err = scanValueLogSegmentsWithCipher(vlogSegments, dictLookup, database.frameCipher)
 		if err != nil {
 			return nil, err
 		}
@@ -1105,7 +1122,7 @@ func pitrRangeRIDsAvailable(stageDir string, sourceDB *DB, frames []commandWALV2
 	if dictLookup == nil {
 		dictLookup = sourceDB.LookupSystemDictBytes
 	}
-	ridMap, err := scanValueLogSegments(vlogSegments, dictLookup)
+	ridMap, err := scanValueLogSegmentsWithCipher(vlogSegments, dictLookup, sourceDB.frameCipher)
 	if err != nil {
 		return false, err
 	}

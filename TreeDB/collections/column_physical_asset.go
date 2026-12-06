@@ -1622,11 +1622,14 @@ func validateColumnPhysicalAssetForManifest(raw []byte, ref ColumnAssetRef, cfg 
 	if err := validateColumnAssetRefForPlan(ref); err != nil {
 		return err
 	}
-	if int64(len(raw)) != ref.Length {
+	encrypted, ok := columnAssetMatchesDecryptedRef(raw, ref)
+	if !ok {
 		return fmt.Errorf("collections: column physical asset length=%d does not match ref length=%d", len(raw), ref.Length)
 	}
-	if checksum := page.Checksum(raw); checksum != ref.Checksum {
-		return fmt.Errorf("collections: column physical asset checksum=%d does not match ref checksum=%d", checksum, ref.Checksum)
+	if !encrypted {
+		if checksum := page.Checksum(raw); checksum != ref.Checksum {
+			return fmt.Errorf("collections: column physical asset checksum=%d does not match ref checksum=%d", checksum, ref.Checksum)
+		}
 	}
 	asset, err := decodeColumnPhysicalAsset(raw)
 	if err != nil {
