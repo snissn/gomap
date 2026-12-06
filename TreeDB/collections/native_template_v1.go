@@ -69,20 +69,20 @@ func nativeTemplateInsertDocumentParseCharge(raw []byte) (uint64, error) {
 	}
 	templateCount, err := readTemplateV1Uvarint(raw, &pos)
 	if err != nil {
-		return 0, nil
+		return nativeTemplateParseCharge(len(raw))
 	}
 	if templateCount > uint64((len(raw)-pos)/38) {
-		return 0, nil
+		return nativeTemplateParseCharge(len(raw))
 	}
 	var templateBytes uint64
 	for i := uint64(0); i < templateCount; i++ {
 		if len(raw)-pos < 32 {
-			return 0, nil
+			return nativeTemplateParseCharge(len(raw))
 		}
 		pos += 32
 		recordLen, err := readTemplateV1Uvarint(raw, &pos)
 		if err != nil || recordLen > uint64(len(raw)-pos) {
-			return 0, nil
+			return nativeTemplateParseCharge(len(raw))
 		}
 		if recordLen > ^uint64(0)-templateBytes {
 			return 0, memtable.ErrCOWCapacity
