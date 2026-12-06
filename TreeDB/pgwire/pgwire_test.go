@@ -3112,3 +3112,66 @@ func expectReady(tb testing.TB, c *pgClient, wantState byte) {
 	}
 	c.state = payload[0]
 }
+
+func TestPGWire_ExtendedPositionalInsertInfersParamOIDs(t *testing.T) {
+	env := startTestServer(t, Config{})
+	c := dialPG(t, "tcp", env.addr, false)
+	defer c.close()
+
+	res := c.simpleQuery(`CREATE TABLE t (n INT, flag BOOL)`)
+	if res.err != nil {
+		t.Fatalf("CREATE TABLE: %v", res.err)
+	}
+
+	// Case 1: explicit zero param OIDs in Parse, followed by Describe + Bind + Execute with text params.
+	c.writeParse("ins_pos_zero", "INSERT INTO t VALUES ($1, $2)", []uint32{0, 0})
+	c.writeDescribe('S', "ins_pos_zero")
+	c.writeBind("", "ins_pos_zero", []int16{FormatText, FormatText}, [][]byte{[]byte("42"), []byte("true")}, nil)
+	c.writeExecute("", 0)
+	c.writeSync()
+
+	expectMsg(t, c, respParseComplete)
+	typ, payload, err := c.readMsg()
+	if err != nil || typ != respParamDescription {
+		t.Fatalf("expected ParameterDescription, got %q err=%v", typ, err)
+	}
+	if gotN := binary.BigEndian.Uint16(payload[:2]); gotN != 2 {
+		t.Fatalf("ParameterDescription count = %d, want 2", gotN)
+	}
+	if got0 := binary.BigEndian.Uint32(payload[2:6]); got0 != OIDInt8 {
+		t.Fatalf("param 1 OID = %d, want %d (OIDInt8)", got0, OIDInt8)
+	}
+	if got1 := binary.BigEndian.Uint32(payload[6:10]); got1 != OIDBool {
+		t.Fatalf("param 2 OID = %d, want %d (OIDBool)", got1, OIDBool)
+	}
+	expectMsg(t, c, respNoData)
+	expectMsg(t, c, respBindComplete)
+	expectCommandComplete(t, c, "INSERT 0 1")
+	expectReady(t, c, 'I')
+
+	// Case 2: omitted param OIDs (empty slice) in Parse with negative int and false bool.
+	c.writeParse("ins_pos_omit", "INSERT INTO t VALUES ($1, $2)", nil)
+	c.writeBind("", "ins_pos_omit", nil, [][]byte{[]byte("-7"), []byte("false")}, nil)
+	c.writeExecute("", 0)
+	c.writeSync()
+
+	expectMsg(t, c, respParseComplete)
+	expectMsg(t, c, respBindComplete)
+	expectCommandComplete(t, c, "INSERT 0 1")
+	expectReady(t, c, 'I')
+
+	// Verify both rows were decoded and persisted with their typed values.
+	sel := c.simpleQuery(`SELECT n, flag FROM t ORDER BY n`)
+	if sel.err != nil {
+		t.Fatalf("SELECT: %v", sel.err)
+	}
+	if len(sel.rows) != 2 {
+		t.Fatalf("row count = %d, want 2 (rows=%v)", len(sel.rows), sel.rows)
+	}
+	if string(sel.rows[0][0]) != "-7" || string(sel.rows[0][1]) != "f" {
+		t.Fatalf(`row[0] = [%q %q], want ["-7" "f"]`, sel.rows[0][0], sel.rows[0][1])
+	}
+	if string(sel.rows[1][0]) != "42" || string(sel.rows[1][1]) != "t" {
+		t.Fatalf(`row[1] = [%q %q], want ["42" "t"]`, sel.rows[1][0], sel.rows[1][1])
+	}
+}
