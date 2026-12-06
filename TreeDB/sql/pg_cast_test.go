@@ -2,6 +2,7 @@ package sql_test
 
 import (
 	stdsql "database/sql"
+	"math"
 	"strings"
 	"testing"
 
@@ -868,5 +869,118 @@ func TestPGCast_NumericUnderflowToZero(t *testing.T) {
 		if got != 0 {
 			t.Fatalf("%s: got %v, want 0", q, got)
 		}
+	}
+}
+
+func TestPGCast_PrecedenceOverJSONExtractAndMinInt64(t *testing.T) {
+	mgr, cleanup := openTestManager(t)
+	defer cleanup()
+	db := tdbsql.OpenDB(mgr)
+	defer func() { _ = db.Close() }()
+
+	// Postfix :: binds more tightly than JSON extraction (->>, ->), matching PostgreSQL.
+	jsonCases := []struct {
+		query string
+		want  string
+	}{
+		{`SELECT '{"ab":"123","a":"999"}'::json ->> 'ab'::varchar(1)`, "999"},
+		{`SELECT '{"ab":"123","a":"999"}'::json ->> 'ab'::varchar(1)::text`, "999"},
+		{`SELECT '{"ab":"123","a":"999"}'::json ->> varchar(1) 'ab'`, "999"},
+		{`SELECT '{"1":"ok"}'::json ->> 1::text`, "ok"},
+	}
+	for _, tc := range jsonCases {
+		var got string
+		if err := db.QueryRow(tc.query).Scan(&got); err != nil {
+			t.Fatalf("%s: unexpected error: %v", tc.query, err)
+		}
+		if got != tc.want {
+			t.Fatalf("%s: got %q, want %q", tc.query, got, tc.want)
+		}
+	}
+
+	// Parenthesizing the JSON extraction still allows casting the extracted value.
+	intCases := []struct {
+		query string
+		want  int64
+	}{
+		{`SELECT ('{"k":"42"}'::json ->> 'k')::int4`, 42},
+		{`SELECT ('{"ab":"123","a":"999"}'::json ->> 'ab'::varchar(1))::int4`, 999},
+	}
+	for _, tc := range intCases {
+		var got int64
+		if err := db.QueryRow(tc.query).Scan(&got); err != nil {
+			t.Fatalf("%s: unexpected error: %v", tc.query, err)
+		}
+		if got != tc.want {
+			t.Fatalf("%s: got %d, want %d", tc.query, got, tc.want)
+		}
+	}
+
+	// Non-string or invalid key casts after ->> must error rather than silently casting the extracted value.
+	badJSONQueries := []string{
+		`SELECT '{"1":"ok"}'::json ->> '1'::int4`,
+		`SELECT '{"ab":"123"}'::json ->> 'ab'::int4`,
+		`SELECT '{"a":"1"}'::json ->> NULL::text`,
+	}
+	for _, q := range badJSONQueries {
+		var dummy any
+		if err := db.QueryRow(q).Scan(&dummy); err == nil {
+			t.Fatalf("%s: expected error, got nil (val=%v)", q, dummy)
+		}
+	}
+
+	// FROM-backed JSON extraction with parenthesized cast and key cast.
+	if _, err := db.Exec(`CREATE TABLE pg_cast_json_t (_id TEXT PRIMARY KEY, payload TEXT)`); err != nil {
+		t.Fatalf("CREATE TABLE pg_cast_json_t: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO pg_cast_json_t (_id, payload) VALUES ('1', '{"k":"42","ab":"123","a":"999"}')`); err != nil {
+		t.Fatalf("INSERT pg_cast_json_t: %v", err)
+	}
+	var kVal int64
+	var aVal string
+	if err := db.QueryRow(`SELECT (payload->>'k')::int4, payload->>'ab'::varchar(1) FROM pg_cast_json_t WHERE _id = '1'`).Scan(&kVal, &aVal); err != nil {
+		t.Fatalf("FROM-backed JSON cast query: %v", err)
+	}
+	if kVal != 42 || aVal != "999" {
+		t.Fatalf("FROM-backed JSON cast = (%d, %q), want (42, %q)", kVal, aVal, "999")
+	}
+
+	// Postfix casts on the minimum signed int64 literal (-9223372036854775808).
+	var gotMinF64, wantMinF64 float64
+	if err := db.QueryRow(`SELECT -9223372036854775808::float8`).Scan(&gotMinF64); err != nil {
+		t.Fatalf("SELECT -9223372036854775808::float8: %v", err)
+	}
+	if err := db.QueryRow(`SELECT (-9223372036854775808)::float8`).Scan(&wantMinF64); err != nil {
+		t.Fatalf("SELECT (-9223372036854775808)::float8: %v", err)
+	}
+	if gotMinF64 != wantMinF64 || gotMinF64 != float64(math.MinInt64) {
+		t.Fatalf("-9223372036854775808::float8 = %v, want %v", gotMinF64, wantMinF64)
+	}
+
+	var gotMinI64 int64
+	if err := db.QueryRow(`SELECT -9223372036854775808::int8`).Scan(&gotMinI64); err != nil {
+		t.Fatalf("SELECT -9223372036854775808::int8: %v", err)
+	}
+	if gotMinI64 != math.MinInt64 {
+		t.Fatalf("-9223372036854775808::int8 = %d, want %d", gotMinI64, int64(math.MinInt64))
+	}
+
+	var gotMinText string
+	if err := db.QueryRow(`SELECT -9223372036854775808::text`).Scan(&gotMinText); err != nil {
+		t.Fatalf("SELECT -9223372036854775808::text: %v", err)
+	}
+	if gotMinText != "-9223372036854775808" {
+		t.Fatalf("-9223372036854775808::text = %q, want %q", gotMinText, "-9223372036854775808")
+	}
+
+	var gotChained, wantChained string
+	if err := db.QueryRow(`SELECT -9223372036854775808::float8::text`).Scan(&gotChained); err != nil {
+		t.Fatalf("SELECT -9223372036854775808::float8::text: %v", err)
+	}
+	if err := db.QueryRow(`SELECT (-9223372036854775808)::float8::text`).Scan(&wantChained); err != nil {
+		t.Fatalf("SELECT (-9223372036854775808)::float8::text: %v", err)
+	}
+	if gotChained != wantChained {
+		t.Fatalf("-9223372036854775808::float8::text = %q, want %q", gotChained, wantChained)
 	}
 }

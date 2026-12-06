@@ -1197,7 +1197,11 @@ func (p *parser) parseUnary() (Expr, error) {
 		p.advance()
 		if p.cur.Kind == TokInt && p.cur.Raw == "9223372036854775808" {
 			p.advance()
-			return &LiteralExpr{Val: query.Int64Value(math.MinInt64)}, nil
+			expr, err := p.parsePostfixCastTail(&LiteralExpr{Val: query.Int64Value(math.MinInt64)})
+			if err != nil {
+				return nil, err
+			}
+			return p.parsePostfixJSONTail(expr)
 		}
 		child, err := p.parseUnary()
 		if err != nil {
@@ -1225,31 +1229,78 @@ func (p *parser) parseUnary() (Expr, error) {
 }
 
 func (p *parser) parsePostfixJSON() (Expr, error) {
+	expr, err := p.parsePostfixCast()
+	if err != nil {
+		return nil, err
+	}
+	return p.parsePostfixJSONTail(expr)
+}
+
+func (p *parser) parsePostfixJSONTail(expr Expr) (Expr, error) {
+	for p.cur.Kind == TokArrow || p.cur.Kind == TokDoubleArrow {
+		asText := p.cur.Kind == TokDoubleArrow
+		p.advance()
+		keyPos := p.cur.Pos
+		keyExpr, err := p.parsePostfixCast()
+		if err != nil {
+			return nil, err
+		}
+		seg, err := evalStaticJSONPathKey(keyExpr, keyPos)
+		if err != nil {
+			return nil, err
+		}
+		expr = &JSONPathExpr{Target: expr, Path: []string{seg}, AsText: asText}
+	}
+	return expr, nil
+}
+
+func (p *parser) parsePostfixCast() (Expr, error) {
 	expr, err := p.parsePrimary()
 	if err != nil {
 		return nil, err
 	}
-	for {
-		switch p.cur.Kind {
-		case TokArrow, TokDoubleArrow:
-			asText := p.cur.Kind == TokDoubleArrow
-			p.advance()
-			if p.cur.Kind != TokString {
-				return nil, fmt.Errorf("%w: JSON path operator requires string key at offset %d", ErrSyntax, p.cur.Pos)
-			}
-			seg := unescapeSQLQuote(p.cur.Raw, '\'')
-			p.advance()
-			expr = &JSONPathExpr{Target: expr, Path: []string{seg}, AsText: asText}
-		case TokDoubleColon:
-			p.advance()
-			typeName, err := p.parseCastTypeName()
-			if err != nil {
-				return nil, err
-			}
-			expr = &CastExpr{Expr: expr, TargetType: typeName}
-		default:
-			return expr, nil
+	return p.parsePostfixCastTail(expr)
+}
+
+func (p *parser) parsePostfixCastTail(expr Expr) (Expr, error) {
+	for p.cur.Kind == TokDoubleColon {
+		p.advance()
+		typeName, err := p.parseCastTypeName()
+		if err != nil {
+			return nil, err
 		}
+		expr = &CastExpr{Expr: expr, TargetType: typeName}
+	}
+	return expr, nil
+}
+
+func evalStaticJSONPathKey(expr Expr, keyPos int) (string, error) {
+	val, err := evalStaticJSONKeyValue(expr, keyPos)
+	if err != nil {
+		return "", err
+	}
+	if val.Kind != query.KindString {
+		return "", fmt.Errorf("%w: JSON path operator requires string key at offset %d", ErrSyntax, keyPos)
+	}
+	return val.AsString(), nil
+}
+
+func evalStaticJSONKeyValue(expr Expr, keyPos int) (query.Value, error) {
+	switch n := expr.(type) {
+	case *LiteralExpr:
+		return n.Val, nil
+	case *CastExpr:
+		inner, err := evalStaticJSONKeyValue(n.Expr, keyPos)
+		if err != nil {
+			return query.Value{}, err
+		}
+		normTarget, err := normalizeCastTargetType(n.TargetType)
+		if err != nil {
+			return query.Value{}, err
+		}
+		return evalSQLCastValue(inner, normTarget)
+	default:
+		return query.Value{}, fmt.Errorf("%w: JSON path operator requires string key at offset %d", ErrSyntax, keyPos)
 	}
 }
 
