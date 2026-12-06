@@ -8470,6 +8470,13 @@ func (db *DB) reconcileSplitValueLogWritersAfterBackendMaintenanceAdmitted(admit
 			maxSeqByLane[seg.lane] = seg.seq
 		}
 	}
+	if remoteSeqProvider, ok := db.backend.(interface{ RemoteValueLogMaxSeqByLane() map[uint32]uint32 }); ok {
+		for laneID, remoteSeq := range remoteSeqProvider.RemoteValueLogMaxSeqByLane() {
+			if int(remoteSeq) > maxSeqByLane[int(laneID)] {
+				maxSeqByLane[int(laneID)] = int(remoteSeq)
+			}
+		}
+	}
 	if db.nativeRootValueLogAppendShared && len(db.nativeRootValueLogAppendLanes) > 0 {
 		sharedLaneID := db.nativeRootValueLogAppendLanes[0].id
 		observedMaxSeq := maxSeqByLane[sharedLaneID]
@@ -13206,6 +13213,19 @@ func Open(dir string, backend BackendDB, opts Options) (*DB, error) {
 		}
 		if seg.seq > maxWALSeq[seg.lane] {
 			maxWALSeq[seg.lane] = seg.seq
+		}
+	}
+	if remoteSeqProvider, ok := backend.(interface{ RemoteValueLogMaxSeqByLane() map[uint32]uint32 }); ok {
+		for laneID, remoteSeq := range remoteSeqProvider.RemoteValueLogMaxSeqByLane() {
+			if reserveLeafLogLane && int(laneID) == leafLogLaneID {
+				if int(remoteSeq) > maxLeafVlogSeq {
+					maxLeafVlogSeq = int(remoteSeq)
+				}
+				continue
+			}
+			if int(remoteSeq) > maxVlogSeq[int(laneID)] {
+				maxVlogSeq[int(laneID)] = int(remoteSeq)
+			}
 		}
 	}
 	valueLogGenerationPolicy := backenddb.ValueLogGenerationPolicy(opts.ValueLogGenerationPolicy)

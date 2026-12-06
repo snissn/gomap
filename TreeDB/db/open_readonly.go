@@ -377,6 +377,21 @@ func registerRemoteValueLogSegments(vm *valuelog.Manager, dbDir string, segs []R
 	return nil
 }
 
+func validateHybridRemoteSegmentSeqHeadroom(vm *valuelog.Manager) error {
+	if vm == nil {
+		return nil
+	}
+	for lane, maxSeq := range vm.RemoteMaxSeqByLane() {
+		if maxSeq == ^uint32(0) {
+			return fmt.Errorf("treedb: hybrid remote segment lane %d seq %d has no local headroom: %w", lane, maxSeq, valuelog.ErrSegmentIDRange)
+		}
+		if _, err := valuelog.EncodeFileID(lane, maxSeq+1); err != nil {
+			return fmt.Errorf("treedb: hybrid remote segment lane %d seq %d has no local headroom: %w", lane, maxSeq, err)
+		}
+	}
+	return nil
+}
+
 func openReadOnlyNoLock(opts Options) (*DB, error) {
 	return openReadOnlyNoLockWithRegistryV6(opts, nil, nil)
 }

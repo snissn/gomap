@@ -212,6 +212,7 @@ type DB struct {
 	freelistRegionRadius    int
 
 	readOnly                       bool
+	allowHybridRemoteReadWrite     bool
 	resolvedProfile                DurabilityProfile
 	deprecatedProfileAlias         DurabilityProfile
 	durability                     DurabilityMode
@@ -1185,6 +1186,21 @@ func (db *DB) HasRemoteColumnAsset(diagnosticPath string) bool {
 	return ok
 }
 
+func (db *DB) remoteValueLogSegmentsAdmitted() bool {
+	return db != nil && (db.readOnly || db.allowHybridRemoteReadWrite)
+}
+
+// RemoteValueLogMaxSeqByLane returns the highest registered remote value-log or
+// leaf-log segment sequence per lane. Local segment allocators use this floor
+// so newly created local segments always start strictly above mounted remote
+// segment IDs.
+func (db *DB) RemoteValueLogMaxSeqByLane() map[uint32]uint32 {
+	if db == nil || db.valueLogManager == nil {
+		return nil
+	}
+	return db.valueLogManager.RemoteMaxSeqByLane()
+}
+
 func (db *DB) lookupRemoteColumnAsset(diagnosticPath string) (io.ReaderAt, int64, bool) {
 	if db == nil || !db.readOnly || len(db.remoteColumnAssets) == 0 {
 		return nil, 0, false
@@ -1278,8 +1294,13 @@ type ValueLogOptions struct {
 	ReadIntegrity IntegrityMode
 	// RemoteSegments registers immutable read-only value-log and leaf-log
 	// segments backed by io.ReaderAt (e.g. HTTP Range / S3) instead of local
-	// files on disk. Supported only when Options.ReadOnly is true.
+	// files on disk. Supported when Options.ReadOnly is true, or in hybrid
+	// read-write mode when AllowHybridRemoteReadWrite is explicitly enabled.
 	RemoteSegments []RemoteValueLogSegment
+	// AllowHybridRemoteReadWrite opts a read-write DB into mounting immutable
+	// cold RemoteSegments read-only while directing all new local mutations to
+	// fresh local segments. Default is false (fail closed).
+	AllowHybridRemoteReadWrite bool
 	// CurrentWritableMmap enables mmap-backed reads for current writable
 	// value-log segments. This reduces random-read ReadAt syscall pressure at
 	// the cost of a larger mapped virtual-address window.
@@ -2881,8 +2902,8 @@ func validateOptions(opts Options) error {
 		// not apply.
 		return nil
 	}
-	if len(opts.ValueLog.RemoteSegments) > 0 {
-		return errors.New("treedb: ValueLog.RemoteSegments is only supported in ReadOnly mode")
+	if len(opts.ValueLog.RemoteSegments) > 0 && !opts.ValueLog.AllowHybridRemoteReadWrite {
+		return errors.New("treedb: ValueLog.RemoteSegments requires ReadOnly mode or ValueLog.AllowHybridRemoteReadWrite")
 	}
 	if len(opts.RemoteColumnAssets) > 0 {
 		return errors.New("treedb: RemoteColumnAssets is only supported in ReadOnly mode")
@@ -3109,6 +3130,14 @@ func openWithLock(opts Options, lock *lockfile.Lock, nativeSemanticOwner bool) (
 	if err := vm.AddScanDirForBoundedRecovery(layout.leafVLogDir); err != nil {
 		return nil, err
 	}
+	if len(opts.ValueLog.RemoteSegments) > 0 {
+		if err := registerRemoteValueLogSegments(vm, opts.Dir, opts.ValueLog.RemoteSegments); err != nil {
+			return nil, err
+		}
+		if err := validateHybridRemoteSegmentSeqHeadroom(vm); err != nil {
+			return nil, err
+		}
+	}
 	vm.SetDisableReadChecksum(opts.ValueLog.ReadIntegrity == IntegritySkipChecksums)
 	vm.SetCurrentWritableMmapEnabled(opts.ValueLog.CurrentWritableMmap)
 	applyValueLogGroupedFrameCacheOptions(vm, opts.ValueLog)
@@ -3186,6 +3215,7 @@ func openWithLock(opts Options, lock *lockfile.Lock, nativeSemanticOwner bool) (
 		flushApplySpanNative:           opts.FlushApplySpanNative,
 		flushApplyWorkerPool:           flushApplyWorkerPool,
 		dir:                            opts.Dir,
+		allowHybridRemoteReadWrite:     opts.ValueLog.AllowHybridRemoteReadWrite,
 		commandWALDir:                  layout.walDir,
 		columnAssetRootDir:             layout.columnAssetDir,
 		chunkSize:                      opts.ChunkSize,

@@ -132,6 +132,8 @@ type ValueLogGCStats struct {
 	ObservedSourceBytesEligible             int64
 	ObservedSourceBytesDeleted              int64
 	ObservedSourceBytesPending              int64
+	RemoteImmutableSkippedSegments          int
+	RemoteImmutableSkippedBytes             int64
 }
 
 // ValueLogGC deletes fully-unreferenced value-log segments from value_vlog.
@@ -380,7 +382,17 @@ func (db *DB) valueLogGC(ctx context.Context, opts ValueLogGCOptions, lockMainte
 			_ = vm.Release(set)
 		}
 	}()
-	valueSet := &valuelog.Set{Files: files}
+	localFiles, remoteSegs, remoteBytes := splitLocalAndRemoteValueLogFiles(files)
+	if !observedOnly {
+		stats.RemoteImmutableSkippedSegments = remoteSegs
+		stats.RemoteImmutableSkippedBytes = remoteBytes
+		if len(localFiles) == 0 {
+			_ = vm.Release(set)
+			set = nil
+			return stats, finishEmptyInventory()
+		}
+	}
+	valueSet := &valuelog.Set{Files: localFiles}
 	keptIDs := currentValueLogIDs(valueSet)
 	protectedAll := mergeUniqueNonEmptyPaths(opts.ProtectedPaths, opts.ProtectedInUsePaths, opts.ProtectedRetainedPaths)
 	if len(protectedAll) > 0 {
@@ -450,6 +462,11 @@ func (db *DB) valueLogGC(ctx context.Context, opts ValueLogGCOptions, lockMainte
 					// retained path that the manager no longer tracks.
 					return stats, fmt.Errorf("%w: file_id=%d", valuelog.ErrFileNotFound, id)
 				}
+				continue
+			}
+			if f != nil && f.IsRemote() {
+				stats.RemoteImmutableSkippedSegments++
+				stats.RemoteImmutableSkippedBytes += fileSize(f)
 				continue
 			}
 			size := fileSize(f)
@@ -537,7 +554,7 @@ func (db *DB) valueLogGC(ctx context.Context, opts ValueLogGCOptions, lockMainte
 			candidates[id] = candidate{path: f.Path, size: size, observed: true}
 		}
 	} else {
-		for id, f := range files {
+		for id, f := range localFiles {
 			if err := ctx.Err(); err != nil {
 				return stats, err
 			}
@@ -862,9 +879,38 @@ func recentValueLogIDsForProtectedPaths(set *valuelog.Set, keepPerLane int, prot
 	return kept
 }
 
+func splitLocalAndRemoteValueLogFiles(files map[uint32]*valuelog.File) (local map[uint32]*valuelog.File, remoteSegments int, remoteBytes int64) {
+	if len(files) == 0 {
+		return nil, 0, 0
+	}
+	hasRemote := false
+	for _, f := range files {
+		if f != nil && f.IsRemote() {
+			hasRemote = true
+			break
+		}
+	}
+	if !hasRemote {
+		return files, 0, 0
+	}
+	local = make(map[uint32]*valuelog.File, len(files))
+	for id, f := range files {
+		if f != nil && f.IsRemote() {
+			remoteSegments++
+			remoteBytes += fileSize(f)
+			continue
+		}
+		local[id] = f
+	}
+	return local, remoteSegments, remoteBytes
+}
+
 func fileSize(f *valuelog.File) int64 {
 	if f == nil {
 		return 0
+	}
+	if f.IsRemote() {
+		return f.RemoteSize()
 	}
 	if f.Path != "" {
 		if info, err := os.Stat(f.Path); err == nil {

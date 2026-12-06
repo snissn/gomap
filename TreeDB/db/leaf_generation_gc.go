@@ -54,13 +54,57 @@ type LeafGenerationGCStats struct {
 	BytesDeleted        int64
 
 	// Immutable manifest revisions are accounted separately from leaf segments.
-	ManifestRevisionGCUnsupported bool
-	ManifestRevisionsTotal        int
-	ManifestRevisionsProtected    int
-	ManifestRevisionsEligible     int
-	ManifestRevisionsDeleted      int
-	ManifestRevisionBytesEligible int64
-	ManifestRevisionBytesDeleted  int64
+	ManifestRevisionGCUnsupported     bool
+	ManifestRevisionsTotal            int
+	ManifestRevisionsProtected        int
+	ManifestRevisionsEligible         int
+	ManifestRevisionsDeleted          int
+	ManifestRevisionBytesEligible     int64
+	ManifestRevisionBytesDeleted      int64
+	RemoteImmutableSkippedGenerations int
+	RemoteImmutableSkippedBytes       int64
+}
+
+func (db *DB) leafGenerationHasRemoteSegment(set *valuelog.Set, gen leafGenerationRecord) bool {
+	if db == nil {
+		return false
+	}
+	for _, rawID := range gen.FileIDs {
+		if rawID == 0 {
+			continue
+		}
+		fileID := page.ValueLogFileID(rawID)
+		if set != nil {
+			if f := set.Files[fileID]; f != nil && f.IsRemote() {
+				return true
+			}
+		}
+		if db.valueLogManager != nil && db.valueLogManager.HasRemoteSegment(fileID) {
+			return true
+		}
+	}
+	return false
+}
+
+func (db *DB) leafGenerationRemoteBytes(set *valuelog.Set, gen leafGenerationRecord) int64 {
+	var releaseSet *valuelog.Set
+	if set == nil && db != nil && db.valueLogManager != nil {
+		releaseSet = db.valueLogManager.CurrentSetNoRefresh()
+		set = releaseSet
+		defer func() {
+			if releaseSet != nil {
+				_ = db.valueLogManager.Release(releaseSet)
+			}
+		}()
+	}
+	var total int64
+	for _, rawID := range gen.FileIDs {
+		if rawID == 0 {
+			continue
+		}
+		total += leafGenerationRawFilePhysicalSize(db.dir, set, rawID)
+	}
+	return total
 }
 
 type leafGenerationGCAttemptOutcome struct {
@@ -412,6 +456,11 @@ func (db *DB) prepareLeafGenerationGCScan(ctx context.Context, limits LeafGenera
 	// do not cache this negative result across producer changes. A rotation
 	// after this sample can only defer reclamation until the next pass.
 	for _, gen := range db.leafGenerationManifest.Generations {
+		if db.leafGenerationHasRemoteSegment(nil, gen) {
+			stats.RemoteImmutableSkippedGenerations++
+			stats.RemoteImmutableSkippedBytes += db.leafGenerationRemoteBytes(nil, gen)
+			continue
+		}
 		stats.GenerationsTotal++
 		switch {
 		case gen.State == leafGenerationStateWritable:
@@ -689,6 +738,11 @@ func (db *DB) buildLeafGenerationGCDecision(manifest *leafGenerationManifest, fi
 	activeFileRefs := leafGenerationActiveFileRefCounts(manifest)
 	for i := range manifest.Generations {
 		gen := &manifest.Generations[i]
+		if db.leafGenerationHasRemoteSegment(nil, *gen) {
+			decision.stats.RemoteImmutableSkippedGenerations++
+			decision.stats.RemoteImmutableSkippedBytes += db.leafGenerationRemoteBytes(nil, *gen)
+			continue
+		}
 		genBytes := int64(0)
 		genBytesKnown := false
 		loadGenBytes := func() int64 {

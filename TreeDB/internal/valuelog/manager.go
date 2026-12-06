@@ -3290,6 +3290,10 @@ func (m *Manager) MarkZombie(id uint32) error {
 		m.mu.Unlock()
 		return &fileNotFoundError{id: id}
 	}
+	if f.IsRemote() {
+		m.mu.Unlock()
+		return fmt.Errorf("%w: file_id=%d", ErrRemoteSegmentImmutable, id)
+	}
 	if _, parentToClose, err := m.prepareRetirementIdentityLocked(f); err != nil {
 		m.mu.Unlock()
 		return errors.Join(err, closeRetirementParent(parentToClose))
@@ -3331,6 +3335,10 @@ func (m *Manager) MarkZombieIfTracked(id uint32) (tracked bool, newlyMarked bool
 	if !ok {
 		m.mu.Unlock()
 		return false, false, nil
+	}
+	if f.IsRemote() {
+		m.mu.Unlock()
+		return true, false, fmt.Errorf("%w: file_id=%d", ErrRemoteSegmentImmutable, id)
 	}
 	wasZombie := f.IsZombie.Load()
 	if _, parentToClose, err := m.prepareRetirementIdentityLocked(f); err != nil {

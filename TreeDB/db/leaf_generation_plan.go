@@ -30,6 +30,7 @@ const (
 	leafGenerationPlanSkipWholeGenerationGC  = "whole_generation_gc_candidate"
 	leafGenerationPlanSkipFreshGeneration    = "fresh_generation"
 	leafGenerationPlanSkipNoDeadBytes        = "no_dead_bytes"
+	leafGenerationPlanSkipRemoteImmutable    = "remote_immutable"
 
 	leafGenerationGroupedFrameScanCacheEntries = 2048
 )
@@ -85,10 +86,12 @@ type LeafGenerationPlan struct {
 	CandidateBytesToCopy int64
 	CandidateLivePages   int
 
-	ExpectedReclaimBytes            int64
-	ExpectedReclaimRatioPPM         int
-	ExpectedReclaimPerByteCopiedPPM int
-	Admission                       string
+	ExpectedReclaimBytes              int64
+	ExpectedReclaimRatioPPM           int
+	ExpectedReclaimPerByteCopiedPPM   int
+	Admission                         string
+	RemoteImmutableSkippedGenerations int
+	RemoteImmutableSkippedBytes       int64
 
 	stateKey  treeReachabilityCacheKey
 	liveStats leafGenerationLiveScanStats
@@ -365,8 +368,16 @@ func (db *DB) leafGenerationPlanFromLiveStats(opts LeafGenerationPlanOptions, st
 		}
 		entry.DeadRatioPPM = ratioPPM(entry.BytesDead, entry.BytesTotal)
 		entry.LiveRatioPPM = ratioPPM(entry.BytesLive, entry.BytesTotal)
-		entry.WholeGenerationGCEligible = leafGenerationWholeGenerationGCEligible(entry)
-		entry.Eligible, entry.SkipReason = leafGenerationPlanEligibility(entry, opts)
+		if db.leafGenerationHasRemoteSegment(set, gen) {
+			entry.WholeGenerationGCEligible = false
+			entry.Eligible = false
+			entry.SkipReason = leafGenerationPlanSkipRemoteImmutable
+			plan.RemoteImmutableSkippedGenerations++
+			plan.RemoteImmutableSkippedBytes += entry.BytesTotal
+		} else {
+			entry.WholeGenerationGCEligible = leafGenerationWholeGenerationGCEligible(entry)
+			entry.Eligible, entry.SkipReason = leafGenerationPlanEligibility(entry, opts)
+		}
 		plan.Generations = append(plan.Generations, entry)
 		if entry.Eligible {
 			plan.Candidates = append(plan.Candidates, entry)
