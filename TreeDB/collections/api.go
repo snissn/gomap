@@ -1458,6 +1458,10 @@ type CollectionOptions struct {
 	// RowSchema declares an optional strict column schema for EngineRow and
 	// EngineHybrid collections backed by native binary TD1D storage.
 	RowSchema *RowSchema `json:"row_schema,omitempty"`
+	// DeclaredColumns optionally preserves the original SQL column declaration
+	// order independently of physical storage projection order (e.g. when
+	// WITH (columns = ...) reorders or projects columns).
+	DeclaredColumns *[]string `json:"declared_columns,omitempty"`
 	// PrimaryLayout declares whether the collection stores full primary rows
 	// ("row") or column-shredded parts ("column_shredded"). Empty defaults to
 	// row-primary unless a shredded ColumnStore is explicitly configured.

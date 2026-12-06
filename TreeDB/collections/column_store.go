@@ -1355,6 +1355,10 @@ func copyCollectionOptions(opts CollectionOptions) CollectionOptions {
 	if opts.RowSchema != nil {
 		opts.RowSchema = copyRowSchema(opts.RowSchema)
 	}
+	if opts.DeclaredColumns != nil {
+		cloned := append([]string(nil), (*opts.DeclaredColumns)...)
+		opts.DeclaredColumns = &cloned
+	}
 	if opts.ColumnSidecars != nil {
 		opts.ColumnSidecars = opts.ColumnSidecars.copy()
 	}
@@ -1383,7 +1387,28 @@ func collectionOptionsEqual(a, b CollectionOptions) bool {
 		a.BufferedIndexedAsyncFlushMaxQueuedUnits != b.BufferedIndexedAsyncFlushMaxQueuedUnits {
 		return false
 	}
+	if !declaredColumnsEqual(a.DeclaredColumns, b.DeclaredColumns) {
+		return false
+	}
 	return rowSchemaEqual(a.RowSchema, b.RowSchema) && projectedColumnSidecarsConfigEqual(a.ColumnSidecars, b.ColumnSidecars) && columnStoreConfigEqual(a.ColumnStore, b.ColumnStore)
+}
+func declaredColumnsEqual(a, b *[]string) bool {
+	var sa, sb []string
+	if a != nil {
+		sa = *a
+	}
+	if b != nil {
+		sb = *b
+	}
+	if len(sa) != len(sb) {
+		return false
+	}
+	for i := range sa {
+		if sa[i] != sb[i] {
+			return false
+		}
+	}
+	return true
 }
 
 func columnStoreConfigEqual(a, b *ColumnStoreConfig) bool {
