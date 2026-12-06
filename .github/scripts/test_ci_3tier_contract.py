@@ -259,9 +259,9 @@ class TestWorkflowYAMLContracts(unittest.TestCase):
         self.assertTrue(
             any(
                 line.startswith("go test ")
-                and "-race" in line
-                and "./internal/storagefuzz" in line
-                and "-run '^TestStorageRaceStress$|^TestCOWConcurrentRaceChaos$|^TestStorageEncryptionStress/concurrent_race_chaos_stress$'" in line
+                and " -race " in line.split(" | ", 1)[0]
+                and "./internal/storagefuzz" in line.split(" | ", 1)[0]
+                and "-run '^TestStorageRaceStress$|^TestCOWConcurrentRaceChaos$|^TestStorageEncryptionStress/concurrent_race_chaos_stress$'" in line.split(" | ", 1)[0]
                 for line in race_lines
             ),
             f"missing storagefuzz -race stress command in treedb-race: {race_lines}",

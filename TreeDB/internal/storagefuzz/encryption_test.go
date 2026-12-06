@@ -19,6 +19,7 @@ import (
 
 	treedb "github.com/snissn/gomap/TreeDB"
 	"github.com/snissn/gomap/TreeDB/caching"
+	"github.com/snissn/gomap/TreeDB/internal/crc"
 	"github.com/snissn/gomap/TreeDB/internal/crypto"
 	"github.com/snissn/gomap/TreeDB/internal/storagefuzz"
 	"github.com/snissn/gomap/TreeDB/internal/valuelog"
@@ -237,14 +238,22 @@ func TestStorageEncryptionStress(t *testing.T) {
 	})
 }
 
-func runEncryptedKVProgram(t *testing.T, tc encryptionKVCase, seed int64, maxOps int) {
+func registerEncryptionGoLeakCheck(t testing.TB) {
 	t.Helper()
+	// Capture baseline BEFORE opening any DB so goroutines leaked during the
+	// test are never masked by IgnoreCurrent().
+	baseline := goleak.IgnoreCurrent()
 	t.Cleanup(func() {
 		goleak.VerifyNone(t,
-			goleak.IgnoreCurrent(),
+			baseline,
 			goleak.IgnoreAnyFunction("github.com/snissn/gomap/TreeDB/internal/memtable.(*HashSortedIndexer).sharedLoop"),
 		)
 	})
+}
+
+func runEncryptedKVProgram(t *testing.T, tc encryptionKVCase, seed int64, maxOps int) {
+	t.Helper()
+	registerEncryptionGoLeakCheck(t)
 
 	dir := t.TempDir()
 	ring := newEncryptionTestKeyRing(t, 1, byte(0x21+(seed&0x3f)))
@@ -366,6 +375,25 @@ func runEncryptedKVProgram(t *testing.T, tc encryptionKVCase, seed int64, maxOps
 				t.Fatalf("%s op[%d] batch write: %v", tc.name, i, wErr)
 			}
 			oracle.RecordBatch(op.BatchOps, op.Sync || ordinaryDurable)
+		case storagefuzz.OpGet:
+			got, err := db.Get(op.Key)
+			if err != nil {
+				t.Fatalf("%s op[%d] Get(%q): %v", tc.name, i, op.Key, err)
+			}
+			has, err := db.Has(op.Key)
+			if err != nil {
+				t.Fatalf("%s op[%d] Has(%q): %v", tc.name, i, op.Key, err)
+			}
+			want, ok := oracle.Current().Get(op.Key)
+			if !ok {
+				if got != nil || has {
+					t.Fatalf("%s op[%d] Get(%q)=%#v Has=%v want absent", tc.name, i, op.Key, got, has)
+				}
+			} else {
+				if !has || got == nil || !bytes.Equal(got, want) {
+					t.Fatalf("%s op[%d] Get(%q) has=%v len=%d want len=%d", tc.name, i, op.Key, has, len(got), len(want))
+				}
+			}
 		case storagefuzz.OpAcquireSnapshot:
 			slot := int(op.SnapSlot) % storagefuzz.NumSnapshotSlots
 			if held[slot].snap != nil {
@@ -479,12 +507,7 @@ func runEncryptedKVProgram(t *testing.T, tc encryptionKVCase, seed int64, maxOps
 
 func runEncryptedNonPlaintextWitness(t *testing.T) {
 	t.Helper()
-	t.Cleanup(func() {
-		goleak.VerifyNone(t,
-			goleak.IgnoreCurrent(),
-			goleak.IgnoreAnyFunction("github.com/snissn/gomap/TreeDB/internal/memtable.(*HashSortedIndexer).sharedLoop"),
-		)
-	})
+	registerEncryptionGoLeakCheck(t)
 
 	dir := t.TempDir()
 	ring := newEncryptionTestKeyRing(t, 7, 0x5A)
@@ -528,13 +551,14 @@ func runEncryptedNonPlaintextWitness(t *testing.T) {
 		t.Fatalf("SetSync(wal): %v", err)
 	}
 
-	// Scan active WAL files while sentinel #2 is uncheckpointed in WAL.
-	walChecked := assertNoPlaintextInMatchingFiles(t, dir, "wal", [][]byte{
+	// Scan active WAL files while sentinel #2 is uncheckpointed in WAL, verifying
+	// both that an occupied encrypted WAL frame exists and zero plaintext leaks.
+	walChecked, walEncryptedFrames := assertNoPlaintextInMatchingFiles(t, dir, "wal", [][]byte{
 		[]byte(vlogNeedle),
 		[]byte(walNeedle),
 	})
-	if walChecked == 0 {
-		t.Fatalf("expected at least one non-empty wal file under %s", dir)
+	if walChecked == 0 || walEncryptedFrames == 0 {
+		t.Fatalf("expected at least one non-empty wal file with an occupied encrypted frame under %s (files=%d encFrames=%d)", dir, walChecked, walEncryptedFrames)
 	}
 
 	// Checkpoint and close so both sentinels reside in value_vlog on disk.
@@ -546,12 +570,12 @@ func runEncryptedNonPlaintextWitness(t *testing.T) {
 	}
 	db = nil
 
-	vlogChecked := assertNoPlaintextInMatchingFiles(t, dir, "value_vlog", [][]byte{
+	vlogChecked, vlogEncryptedFrames := assertNoPlaintextInMatchingFiles(t, dir, "value_vlog", [][]byte{
 		[]byte(vlogNeedle),
 		[]byte(walNeedle),
 	})
-	if vlogChecked == 0 {
-		t.Fatalf("expected at least one non-empty value_vlog file under %s", dir)
+	if vlogChecked == 0 || vlogEncryptedFrames == 0 {
+		t.Fatalf("expected at least one non-empty value_vlog file with an occupied encrypted frame under %s (files=%d encFrames=%d)", dir, vlogChecked, vlogEncryptedFrames)
 	}
 
 	// Reopen with matching key ring and verify both sentinels read back identically.
@@ -578,9 +602,44 @@ func runEncryptedNonPlaintextWitness(t *testing.T) {
 	reopened = nil
 }
 
-func assertNoPlaintextInMatchingFiles(t testing.TB, rootDir, dirSubstr string, needles [][]byte) int {
+const (
+	walStreamSegmentHeaderSize = 8
+	walSegmentFlagEncrypted    = uint32(1 << 30)
+	walSegmentLenMask          = uint32(0x3fffffff)
+)
+
+func hasOccupiedEncryptedFrame(dirSubstr string, raw []byte) bool {
+	switch dirSubstr {
+	case "wal":
+		if len(raw) < walStreamSegmentHeaderSize+crypto.FrameOverhead {
+			return false
+		}
+		lengthField := binary.LittleEndian.Uint32(raw[0:4])
+		if lengthField&walSegmentFlagEncrypted == 0 {
+			return false
+		}
+		segLen := int(lengthField & walSegmentLenMask)
+		return segLen > crypto.FrameOverhead && walStreamSegmentHeaderSize+segLen <= len(raw)
+	case "value_vlog":
+		if len(raw) < valuelog.HeaderSize+valuelog.FrameHeaderSize+crypto.FrameOverhead {
+			return false
+		}
+		if raw[4] != valuelog.Version || raw[5]&0x01 == 0 {
+			return false
+		}
+		valLen := int(binary.LittleEndian.Uint32(raw[16:20]))
+		if valLen < valuelog.FrameHeaderSize+crypto.FrameOverhead || valuelog.HeaderSize+valLen > len(raw) {
+			return false
+		}
+		return raw[valuelog.HeaderSize] == valuelog.FrameVersion &&
+			raw[valuelog.HeaderSize+1]&valuelog.FrameFlagEncrypted != 0
+	default:
+		return false
+	}
+}
+
+func assertNoPlaintextInMatchingFiles(t testing.TB, rootDir, dirSubstr string, needles [][]byte) (checked int, encryptedFiles int) {
 	t.Helper()
-	var checked int
 	err := filepath.WalkDir(rootDir, func(path string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return walkErr
@@ -604,6 +663,9 @@ func assertNoPlaintextInMatchingFiles(t testing.TB, rootDir, dirSubstr string, n
 			return nil
 		}
 		checked++
+		if hasOccupiedEncryptedFrame(dirSubstr, raw) {
+			encryptedFiles++
+		}
 		for _, needle := range needles {
 			if bytes.Contains(raw, needle) {
 				t.Fatalf("plaintext sentinel %q leaked verbatim in %s", needle, rel)
@@ -614,17 +676,12 @@ func assertNoPlaintextInMatchingFiles(t testing.TB, rootDir, dirSubstr string, n
 	if err != nil {
 		t.Fatalf("WalkDir(%s): %v", rootDir, err)
 	}
-	return checked
+	return checked, encryptedFiles
 }
 
 func runEncryptedMaintenanceWitness(t *testing.T, profile treedb.Profile, codec maintenanceCodecConfig, seed int64, stress bool) {
 	t.Helper()
-	t.Cleanup(func() {
-		goleak.VerifyNone(t,
-			goleak.IgnoreCurrent(),
-			goleak.IgnoreAnyFunction("github.com/snissn/gomap/TreeDB/internal/memtable.(*HashSortedIndexer).sharedLoop"),
-		)
-	})
+	registerEncryptionGoLeakCheck(t)
 
 	dir := t.TempDir()
 	ring := newEncryptionTestKeyRing(t, 3, byte(0x41+(seed&0x3f)))
@@ -827,12 +884,7 @@ func runEncryptedMaintenanceWitness(t *testing.T, profile treedb.Profile, codec 
 
 func runEncryptedCompactIndexControl(t *testing.T, seed int64, keyCount int) {
 	t.Helper()
-	t.Cleanup(func() {
-		goleak.VerifyNone(t,
-			goleak.IgnoreCurrent(),
-			goleak.IgnoreAnyFunction("github.com/snissn/gomap/TreeDB/internal/memtable.(*HashSortedIndexer).sharedLoop"),
-		)
-	})
+	registerEncryptionGoLeakCheck(t)
 
 	dir := t.TempDir()
 	ring := newEncryptionTestKeyRing(t, 4, 0x6B)
@@ -914,12 +966,7 @@ func runEncryptedCompactIndexControl(t *testing.T, seed int64, keyCount int) {
 
 func runEncryptedFailClosedControls(t *testing.T) {
 	t.Helper()
-	t.Cleanup(func() {
-		goleak.VerifyNone(t,
-			goleak.IgnoreCurrent(),
-			goleak.IgnoreAnyFunction("github.com/snissn/gomap/TreeDB/internal/memtable.(*HashSortedIndexer).sharedLoop"),
-		)
-	})
+	registerEncryptionGoLeakCheck(t)
 
 	ringValid := newEncryptionTestKeyRing(t, 1, 0x33)
 	ringWrongKey := newEncryptionTestKeyRing(t, 1, 0x99)
@@ -1014,11 +1061,14 @@ func runEncryptedFailClosedControls(t *testing.T) {
 		assertKeyFailure("wrong_key", ringWrongKey, treedb.ErrAuthFailed)
 		assertKeyFailure("unknown_key_id", ringWrongID, treedb.ErrEncryptionKeyNotFound)
 
-		// Occupied value_vlog frame payload tamper directly on dir -> fail closed on Open or Get.
+		// Occupied value_vlog frame AEAD tamper directly on dir (with outer CRC32
+		// recomputed so AEAD authentication itself must catch the tamper with ErrAuthFailed).
 		tamperedPath := flipByteInOccupiedValueLogFrame(t, dir)
 		tDB, openErr := treedb.Open(baseOpts)
 		if openErr != nil {
-			// Failing closed on Open is valid.
+			if !errors.Is(openErr, treedb.ErrAuthFailed) {
+				t.Fatalf("tampered value_vlog %s: Open err=%v want ErrAuthFailed", tamperedPath, openErr)
+			}
 			return
 		}
 		t.Cleanup(func() {
@@ -1035,8 +1085,8 @@ func runEncryptedFailClosedControls(t *testing.T) {
 		}
 		_ = tDB.Close()
 		tDB = nil
-		if sawErr == nil {
-			t.Fatalf("tampered value_vlog %s: expected fail-closed auth/corruption error on read, got nil for all keys", tamperedPath)
+		if !errors.Is(sawErr, treedb.ErrAuthFailed) {
+			t.Fatalf("tampered value_vlog %s: Get err=%v want ErrAuthFailed", tamperedPath, sawErr)
 		}
 	})
 
@@ -1124,7 +1174,8 @@ func runEncryptedFailClosedControls(t *testing.T) {
 			t.Fatalf("WAL wrong key: Open err=%v want ErrAuthFailed", err)
 		}
 
-		// Occupied WAL frame payload byte-flip -> fail closed on Open.
+		// Occupied WAL frame AEAD tamper (with outer CRC32 recomputed so AEAD
+		// authentication itself catches the tamper with ErrAuthFailed).
 		tamperWALDir := filepath.Join(t.TempDir(), "wal_tamper")
 		copyEncDir(t, snapDir, tamperWALDir)
 		tamperedWAL := flipByteInOccupiedWALFrame(t, tamperWALDir)
@@ -1132,7 +1183,9 @@ func runEncryptedFailClosedControls(t *testing.T) {
 		tamperOpts.Dir = tamperWALDir
 		if d, err := treedb.Open(tamperOpts); err == nil {
 			_ = d.Close()
-			t.Fatalf("tampered WAL %s: expected Open to fail closed on corrupted encrypted frame, succeeded", tamperedWAL)
+			t.Fatalf("tampered WAL %s: expected Open to fail closed with ErrAuthFailed, succeeded", tamperedWAL)
+		} else if !errors.Is(err, treedb.ErrAuthFailed) {
+			t.Fatalf("tampered WAL %s: Open err=%v want ErrAuthFailed", tamperedWAL, err)
 		}
 	})
 }
@@ -1141,6 +1194,7 @@ func flipByteInOccupiedValueLogFrame(t testing.TB, rootDir string) string {
 	t.Helper()
 	var target string
 	var raw []byte
+	var recEnd int
 	err := filepath.WalkDir(rootDir, func(path string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil || d.IsDir() || target != "" {
 			return walkErr
@@ -1157,10 +1211,11 @@ func flipByteInOccupiedValueLogFrame(t testing.TB, rootDir string) string {
 		if err != nil {
 			return err
 		}
-		// Ensure file has at least a full valuelog record header + frame header + sealed overhead + payload.
-		if len(data) > valuelog.HeaderSize+crypto.FrameOverhead+64 {
+		if hasOccupiedEncryptedFrame("value_vlog", data) {
+			valLen := int(binary.LittleEndian.Uint32(data[16:20]))
 			target = path
 			raw = data
+			recEnd = valuelog.HeaderSize + valLen
 		}
 		return nil
 	})
@@ -1168,15 +1223,12 @@ func flipByteInOccupiedValueLogFrame(t testing.TB, rootDir string) string {
 		t.Fatalf("WalkDir(%s): %v", rootDir, err)
 	}
 	if target == "" {
-		t.Fatalf("no non-empty value_vlog segment found under %s", rootDir)
+		t.Fatalf("no occupied encrypted value_vlog frame found under %s", rootDir)
 	}
-	// Flip a byte strictly inside the occupied encrypted payload/tag region
-	// (well past the 20-byte valuelog record header and frame header).
-	flipIdx := len(raw) - 24
-	if flipIdx <= valuelog.HeaderSize+crypto.FrameOverhead {
-		flipIdx = len(raw) - 1
-	}
-	raw[flipIdx] ^= 0x55
+	// Flip the final byte of the occupied encrypted frame's AEAD tag and
+	// recompute the outer record CRC32 so AEAD authentication catches the tamper.
+	raw[recEnd-1] ^= 0x55
+	binary.LittleEndian.PutUint32(raw[0:4], crc.Checksum(raw[4:recEnd]))
 	if err := os.WriteFile(target, raw, 0o644); err != nil {
 		t.Fatalf("WriteFile(%s): %v", target, err)
 	}
@@ -1187,6 +1239,7 @@ func flipByteInOccupiedWALFrame(t testing.TB, rootDir string) string {
 	t.Helper()
 	var target string
 	var raw []byte
+	var frameLen int
 	err := filepath.WalkDir(rootDir, func(path string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil || d.IsDir() || target != "" {
 			return walkErr
@@ -1203,14 +1256,11 @@ func flipByteInOccupiedWALFrame(t testing.TB, rootDir string) string {
 		if err != nil {
 			return err
 		}
-		// Stream WAL record: [4-byte lengthField][4-byte crc][sealed frame payload].
-		if len(data) >= 8+crypto.FrameOverhead+16 {
+		if hasOccupiedEncryptedFrame("wal", data) {
 			lengthField := binary.LittleEndian.Uint32(data[0:4])
-			frameLen := int(lengthField & 0x3fffffff)
-			if frameLen > crypto.FrameOverhead && 8+frameLen <= len(data) {
-				target = path
-				raw = data
-			}
+			target = path
+			raw = data
+			frameLen = int(lengthField & walSegmentLenMask)
 		}
 		return nil
 	})
@@ -1218,14 +1268,12 @@ func flipByteInOccupiedWALFrame(t testing.TB, rootDir string) string {
 		t.Fatalf("WalkDir(%s): %v", rootDir, err)
 	}
 	if target == "" {
-		t.Fatalf("no occupied encrypted WAL segment found under %s", rootDir)
+		t.Fatalf("no occupied encrypted WAL frame found under %s", rootDir)
 	}
-	lengthField := binary.LittleEndian.Uint32(raw[0:4])
-	frameLen := int(lengthField & 0x3fffffff)
-	// Flip a byte strictly inside the occupied encrypted frame ciphertext/tag
-	// (past the 8-byte WAL segment header and 16-byte keyID+nonce prefix).
-	flipIdx := 8 + 16 + (frameLen-16)/2
-	raw[flipIdx] ^= 0xA5
+	// Flip the final byte of the occupied encrypted frame's AEAD tag and
+	// recompute the outer WAL segment CRC32 so AEAD authentication catches the tamper.
+	raw[walStreamSegmentHeaderSize+frameLen-1] ^= 0xA5
+	binary.LittleEndian.PutUint32(raw[4:8], crc.Checksum(raw[walStreamSegmentHeaderSize:walStreamSegmentHeaderSize+frameLen]))
 	if err := os.WriteFile(target, raw, 0o644); err != nil {
 		t.Fatalf("WriteFile(%s): %v", target, err)
 	}
@@ -1263,12 +1311,7 @@ func copyEncDir(t testing.TB, src, dst string) {
 
 func runEncryptedConcurrentRaceChaos(t *testing.T, seed int64, workers, opsPerWorker int) {
 	t.Helper()
-	t.Cleanup(func() {
-		goleak.VerifyNone(t,
-			goleak.IgnoreCurrent(),
-			goleak.IgnoreAnyFunction("github.com/snissn/gomap/TreeDB/internal/memtable.(*HashSortedIndexer).sharedLoop"),
-		)
-	})
+	registerEncryptionGoLeakCheck(t)
 
 	dir := t.TempDir()
 	ring := newEncryptionTestKeyRing(t, 9, 0x7E)

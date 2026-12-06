@@ -251,8 +251,8 @@ func TestStorageEncryptionProcessKillHelper(t *testing.T) {
 		}
 	}
 
-	if kind == "midop" {
-		t.Fatalf("midop target index %d was not reached in %d-op program", targetIdx, len(prog.Ops))
+	if kind == "midop" || kind == "barrier" {
+		t.Fatalf("%s target index %d was not reached in %d-op program", kind, targetIdx, len(prog.Ops))
 	}
 	if err := writeTranscriptLine(transcript, "ready\n"); err != nil {
 		t.Fatalf("write ready (end): %v", err)
@@ -586,8 +586,12 @@ func runEncProcessKillCase(t *testing.T, tc encProcessKillCase) {
 	if err := db2.Checkpoint(); err != nil {
 		t.Fatalf("%s: post-recovery Checkpoint #2: %v", tc.name, err)
 	}
-	if _, err := db2.ValueLogGC(context.Background(), treedb.ValueLogGCOptions{}); err != nil {
+	gcStats, err := db2.ValueLogGC(context.Background(), treedb.ValueLogGCOptions{})
+	if err != nil {
 		t.Fatalf("%s: post-recovery ValueLogGC: %v", tc.name, err)
+	}
+	if gcStats.SegmentsTotal == 0 {
+		t.Fatalf("%s: post-recovery ValueLogGC scanned 0 segments (stats=%+v)", tc.name, gcStats)
 	}
 	if err := postModel.EqualMap(dumpDBMap(t, db2)); err != nil {
 		t.Fatalf("%s: post-recovery live map mismatch: %v", tc.name, err)

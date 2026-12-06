@@ -9,6 +9,7 @@ import (
 	"math/rand"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	backenddb "github.com/snissn/gomap/TreeDB/db"
@@ -341,6 +342,84 @@ func runStoragefuzzCollectionsEncryption(t *testing.T, seed int64, rounds int, b
 		verifyStoragefuzzEncCollectionParity(t, col, model, docs, keySpace, fmt.Sprintf("round%d_post_gc", r))
 	}
 
+	// Create an unreachable encrypted .tca asset (and rewrite if it shares a mixed
+	// segment with live refs) so PlanColumnAssetReachability + ColumnAssetGC
+	// always exercise positive reclamation work (real deletion on Unix, exact
+	// eligibility dry-run on Windows).
+	beforeRewriteRefs := columnManifestAssetRefsForCollectionM12A(t, db, col)
+	if len(beforeRewriteRefs) == 0 {
+		t.Fatalf("expected non-empty manifest .tca asset refs before GC witness")
+	}
+	effectiveCfg := *compatCfg
+	effectiveCfg.AssetManager = &ColumnAssetManagerConfig{
+		Kind:              ColumnAssetManagerValueLogShaped,
+		IsolatedNamespace: true,
+		Namespace:         beforeRewriteRefs[0].Namespace,
+	}
+	deadCandidate, err := writeColumnPhysicalAssetToManager(db.ColumnAssetRootDir(), effectiveCfg, []byte("enc-tca-dead-candidate-for-gc"), 99, 999)
+	if err != nil {
+		t.Fatalf("writeColumnPhysicalAssetToManager(deadCandidate): %v", err)
+	}
+	if deadCandidate.FileID == beforeRewriteRefs[0].FileID {
+		rewriteStats, err := col.ColumnAssetRewrite(ctx, ColumnAssetRewriteOptions{
+			CandidateRefs: []ColumnAssetRef{deadCandidate},
+		})
+		if err != nil {
+			t.Fatalf("ColumnAssetRewrite(encrypted): %v", err)
+		}
+		if rewriteStats.RefsRemapped == 0 {
+			t.Fatalf("expected ColumnAssetRewrite to remap >=1 encrypted ref on mixed segment, got %+v", rewriteStats)
+		}
+		allSuperseded = append(allSuperseded, beforeRewriteRefs...)
+	}
+	allSuperseded = append(allSuperseded, deadCandidate)
+
+	if err := db.Checkpoint(); err != nil {
+		t.Fatalf("post-rewrite Checkpoint: %v", err)
+	}
+	if err := col.AdvanceColumnAssetDurableFallback(ctx); err != nil {
+		t.Fatalf("post-rewrite AdvanceColumnAssetDurableFallback: %v", err)
+	}
+
+	gcPlan, err := col.PlanColumnAssetReachability(ctx, ColumnAssetReachabilityOptions{
+		Detailed:      true,
+		CandidateRefs: allSuperseded,
+	})
+	if err != nil {
+		t.Fatalf("post-rewrite PlanColumnAssetReachability: %v", err)
+	}
+	if !gcPlan.Complete || gcPlan.Segments.Unknown != 0 || gcPlan.Segments.Missing != 0 {
+		t.Fatalf("post-rewrite reachability plan not clean: %+v", gcPlan.Segments)
+	}
+	if gcPlan.Segments.Reclaimable == 0 {
+		t.Fatalf("expected >=1 reclaimable superseded encrypted .tca segment after rewrite, got %+v", gcPlan.Segments)
+	}
+
+	beforeFinalTCA := listStoragefuzzTCASegments(t, db.ColumnAssetRootDir())
+	finalGC, err := col.ColumnAssetGC(ctx, ColumnAssetGCOptions{
+		DryRun:                   !exactDeleteSupported,
+		TruncateUnpublishedTails: false,
+		Detailed:                 true,
+		CandidateRefs:            allSuperseded,
+	})
+	if err != nil {
+		t.Fatalf("post-rewrite ColumnAssetGC: %v", err)
+	}
+	if !finalGC.Plan.Complete || finalGC.Plan.Segments.Unknown != 0 || finalGC.Plan.Segments.Missing != 0 {
+		t.Fatalf("post-rewrite ColumnAssetGC plan not clean: %+v", finalGC.Plan.Segments)
+	}
+	if exactDeleteSupported {
+		if finalGC.SegmentsDeleted == 0 || finalGC.SegmentsDeleted != gcPlan.Segments.Reclaimable {
+			t.Fatalf("expected Unix ColumnAssetGC to delete %d reclaimable .tca segments, got %+v", gcPlan.Segments.Reclaimable, finalGC)
+		}
+	} else {
+		if finalGC.SegmentsEligible != gcPlan.Segments.Reclaimable || finalGC.SegmentsDeleted != 0 {
+			t.Fatalf("expected Windows dry-run ColumnAssetGC SegmentsEligible=%d SegmentsDeleted=0, got %+v", gcPlan.Segments.Reclaimable, finalGC)
+		}
+	}
+	verifyStoragefuzzColumnAssetGCFiles(t, db.ColumnAssetRootDir(), beforeFinalTCA, gcPlan, finalGC, exactDeleteSupported, "post_rewrite_gc")
+	verifyStoragefuzzEncCollectionParity(t, col, model, docs, keySpace, "post_rewrite_gc")
+
 	// Capture live refs before closing so we know an exact live .tca file for tamper testing.
 	liveRefs := columnManifestAssetRefsForCollectionM12A(t, db, col)
 	if len(liveRefs) == 0 {
@@ -429,6 +508,9 @@ func runStoragefuzzCollectionsEncryption(t *testing.T, seed int64, rounds int, b
 		})
 		cCol, colErr := cMgr.OpenCollection(colName)
 		if colErr != nil {
+			if !errors.Is(colErr, crypto.ErrMissingKeyRing) {
+				t.Fatalf("OpenCollection(no key) err=%v want ErrMissingKeyRing", colErr)
+			}
 			return
 		}
 		_, qErr := cCol.RunColumnPhysicalQuery(ColumnPhysicalQueryRequest{
@@ -470,6 +552,9 @@ func runStoragefuzzCollectionsEncryption(t *testing.T, seed int64, rounds int, b
 		})
 		cCol, colErr := cMgr.OpenCollection(colName)
 		if colErr != nil {
+			if !errors.Is(colErr, crypto.ErrAuthFailed) {
+				t.Fatalf("OpenCollection(wrong key) err=%v want ErrAuthFailed", colErr)
+			}
 			return
 		}
 		_, qErr := cCol.RunColumnPhysicalQuery(ColumnPhysicalQueryRequest{
@@ -490,6 +575,8 @@ func runStoragefuzzCollectionsEncryption(t *testing.T, seed int64, rounds int, b
 		tamperAssetRoot := filepath.Join(dir, assetRootRel)
 
 		var tamperedPath string
+		var tamperedRef ColumnAssetRef
+		var tamperedSlice []byte
 		for _, ref := range liveRefs {
 			segPath, pathErr := columnAssetSegmentPath(tamperAssetRoot, ref)
 			if pathErr != nil {
@@ -514,14 +601,28 @@ func runStoragefuzzCollectionsEncryption(t *testing.T, seed int64, rounds int, b
 				t.Fatalf("WriteFile(%s): %v", segPath, err)
 			}
 			tamperedPath = segPath
+			tamperedRef = ref
+			tamperedSlice = append([]byte(nil), raw[ref.Offset:ref.Offset+ref.Length]...)
 			break
 		}
 		if tamperedPath == "" {
 			t.Fatalf("could not locate live encrypted .tca block to tamper under %s", tamperAssetRoot)
 		}
 
+		// Direct AEAD check on the tampered .tca block must fail with ErrAuthFailed.
+		fc, fcErr := crypto.NewFrameCipher(ringValid)
+		if fcErr != nil {
+			t.Fatalf("NewFrameCipher: %v", fcErr)
+		}
+		if _, decErr := OpenColumnAssetBlock(fc, tamperedRef.FileID, tamperedRef.Offset, tamperedSlice); !errors.Is(decErr, crypto.ErrAuthFailed) {
+			t.Fatalf("OpenColumnAssetBlock(tampered .tca %s) err=%v want ErrAuthFailed", tamperedPath, decErr)
+		}
+
 		tDB, tMgr, openErr := openEncrypted(dir, ringValid)
 		if openErr != nil {
+			if !errors.Is(openErr, crypto.ErrAuthFailed) && !strings.Contains(openErr.Error(), "column logical obligation checksum mismatch") {
+				t.Fatalf("open(tampered .tca %s) err=%v want ErrAuthFailed or column logical obligation checksum mismatch", tamperedPath, openErr)
+			}
 			return
 		}
 		t.Cleanup(func() {
@@ -534,6 +635,9 @@ func runStoragefuzzCollectionsEncryption(t *testing.T, seed int64, rounds int, b
 		})
 		tCol, colErr := tMgr.OpenCollection(colName)
 		if colErr != nil {
+			if !errors.Is(colErr, crypto.ErrAuthFailed) {
+				t.Fatalf("OpenCollection(tampered .tca %s) err=%v want ErrAuthFailed", tamperedPath, colErr)
+			}
 			return
 		}
 		_, qErr1 := tCol.RunColumnPhysicalQuery(ColumnPhysicalQueryRequest{
@@ -548,8 +652,8 @@ func runStoragefuzzCollectionsEncryption(t *testing.T, seed int64, rounds int, b
 		tMgr = nil
 		_ = tDB.Close()
 		tDB = nil
-		if qErr1 == nil && qErr2 == nil {
-			t.Fatalf("tampered .tca segment %s: expected fail-closed auth/corruption error on column query, got nil", tamperedPath)
+		if !errors.Is(qErr1, crypto.ErrAuthFailed) && !errors.Is(qErr2, crypto.ErrAuthFailed) {
+			t.Fatalf("tampered .tca segment %s: expected ErrAuthFailed on column query, got qErr1=%v qErr2=%v", tamperedPath, qErr1, qErr2)
 		}
 	})
 }
