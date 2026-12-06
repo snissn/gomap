@@ -3541,10 +3541,13 @@ func ValueLogRewriteOffline(opts Options) (stats ValueLogRewriteStats, retErr er
 			}
 		}
 		buildOpts := bulk.BuildOptions{
-			LeafPrefixCompression: opts.LeafPrefixCompression,
-			LeafColumnar:          opts.IndexColumnarLeaves,
-			PackedValuePtr:        opts.IndexPackedValuePtr,
-			InternalBaseDelta:     opts.IndexInternalBaseDelta && !useLeafLog,
+			LeafPrefixCompression:     opts.LeafPrefixCompression,
+			LeafColumnar:              opts.IndexColumnarLeaves,
+			PackedValuePtr:            opts.IndexPackedValuePtr,
+			InternalBaseDelta:         opts.IndexInternalBaseDelta && !useLeafLog,
+			InternalPrefixCompression: opts.IndexInternalPrefixCompression,
+			InternalCompactChildRefs:  opts.IndexInternalCompactChildRefs,
+			ShortestSeparators:        opts.IndexShortestSeparators,
 		}
 		if useLeafLog {
 			buildOpts.LeafPageLog = writer
