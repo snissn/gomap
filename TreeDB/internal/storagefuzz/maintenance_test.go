@@ -967,6 +967,25 @@ func runBackgroundStorageCompactionAdmission(t *testing.T, profile treedb.Profil
 	if err := db.Checkpoint(); err != nil {
 		t.Fatalf("second Checkpoint after deletes: %v", err)
 	}
+	// Close and reopen once so value-log segments written during the churn
+	// rounds are sealed (inactive) and eligible for value-log GC/rewrite on
+	// every platform, including Windows where online index vacuum is unsupported.
+	if err := db.Close(); err != nil {
+		t.Fatalf("pre-compaction Close: %v", err)
+	}
+	closed = true
+	db, err = treedb.Open(opts)
+	if err != nil {
+		t.Fatalf("pre-compaction reopen(%s): %v", profile, err)
+	}
+	closed = false
+	if err := db.Set([]byte("bgc/post-reopen"), []byte("seal-prev-segment")); err != nil {
+		t.Fatalf("post-reopen Set: %v", err)
+	}
+	model.Set([]byte("bgc/post-reopen"), []byte("seal-prev-segment"))
+	if err := db.Checkpoint(); err != nil {
+		t.Fatalf("post-reopen Checkpoint: %v", err)
+	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()

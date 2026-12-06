@@ -210,8 +210,10 @@ jobs:
           TREEDB_STORAGEFUZZ_STRESS: "1"
         run: |
           set -euo pipefail
-          go test -trimpath -count=1 -timeout 10m -run '^TestStorage(CutMatrix|ProcessKill)$' ./internal/storagefuzz
-          go test -trimpath -run '^$' -fuzz '^FuzzStorageKV$' -parallel=1 -fuzztime=10s -fuzzminimizetime=5s ./internal/storagefuzz
+          go test -trimpath -count=1 -timeout 12m -run '^TestStorage(CutMatrix|ProcessKill|MaintenanceStress|FaultInjectStress)$|^Test(COWPressureEvictionFuzz|COWProcessKillStress|PITRBackupRestoreFuzz)$' ./internal/storagefuzz
+          go test -trimpath -count=1 -timeout 10m -run '^TestStorageCollectionsStress$' ./collections
+          go test -trimpath -run '^$' -fuzz '^FuzzStorageKV$' -parallel=1 -fuzztime=60s -fuzzminimizetime=5s ./internal/storagefuzz
+          go test -trimpath -run '^$' -fuzz '^FuzzStorageCollections$' -parallel=1 -fuzztime=30s -fuzzminimizetime=5s ./collections
 
       - name: Summarize test timings
         if: always()
@@ -420,7 +422,7 @@ jobs:
 
       - name: Run storagefuzz -race stress (Linux)
         if: ${{ matrix.shard == 1 }}
-        timeout-minutes: 10
+        timeout-minutes: 15
         working-directory: TreeDB
         shell: bash
         env:
@@ -429,7 +431,7 @@ jobs:
           GOMAXPROCS: 2
           TREEDB_STORAGEFUZZ_STRESS: "1"
         run: |
-          go test -trimpath -json -race -p 1 -count=1 -timeout 8m ./internal/storagefuzz -run '^TestStorageRaceStress$' | tee -a treedb-race.jsonl
+          go test -trimpath -json -race -p 1 -count=1 -timeout 12m ./internal/storagefuzz -run '^TestStorageRaceStress$|^TestCOWConcurrentRaceChaos$' | tee -a treedb-race.jsonl
 
       - name: Summarize race timing
         if: always()

@@ -396,10 +396,9 @@ func TestCompactStorageFullStandaloneCOWIndexVacuumRequiredDebtUnsupported(t *te
 		}
 	})
 
-	// Each populated collection contributes its document root and two index
-	// roots. Six collections clear the 16-page policy floor even if internal
-	// page compression fits each tree in one index page. Churn across
-	// checkpoints to make those live roots span reclaimable space.
+	// Create 6 indexed collections (18 internal B-tree roots) and churn across
+	// checkpoints so CollectionRootPages >= 16 (even when each tree fits in a
+	// single compressed internal root page) and CollectionRootSpanRatio >= 1.2x.
 	const numCollections = 6
 	const totalDocs = 2000
 	const keepDocs = 1200
@@ -475,8 +474,6 @@ func TestCompactStorageFullStandaloneCOWIndexVacuumRequiredDebtUnsupported(t *te
 	if !plan.RemainingDebt.IndexVacuumRequired {
 		t.Fatalf("expected IndexVacuumRequired==true debt before compaction, debt=%+v", plan.RemainingDebt)
 	}
-	t.Logf("seeded index-vacuum debt: reason=%s root_pages=%d root_span=%d",
-		plan.RemainingDebt.IndexVacuumReason, plan.RemainingDebt.IndexVacuumCollectionRootPages, plan.RemainingDebt.IndexVacuumCollectionRootSpan)
 
 	compactOpts := CompactStorageOptions{
 		Mode:          CompactStorageFull,

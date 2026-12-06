@@ -355,8 +355,9 @@ func runStorageRaceScenario(t *testing.T, cfg raceScenarioConfig) {
 						}
 						model.Delete(k)
 
-					case roll < 60:
-						// Disjoint DeleteRange strictly inside worker prefix.
+					case roll < 60 && !cfg.semantic:
+						// Disjoint DeleteRange strictly inside worker prefix
+						// (cow_btree semantic mode does not support DeleteRange).
 						a := rng.Intn(cfg.keysPerWorker)
 						b := rng.Intn(cfg.keysPerWorker)
 						if a > b {
@@ -387,7 +388,7 @@ func runStorageRaceScenario(t *testing.T, cfg raceScenarioConfig) {
 									return
 								}
 								model.Set(k, v)
-							case sr < 8:
+							case sr < 8 || cfg.semantic:
 								k := makeKey(rng.Intn(cfg.keysPerWorker))
 								if err := batch.Delete(k); err != nil {
 									_ = batch.Close()
@@ -1132,7 +1133,11 @@ func runCloseOverlapEpoch(t *testing.T, db *treedb.DB, dir string, opts treedb.O
 		defer cancel()
 		recordOutcome("Checkpoint", db.Checkpoint())
 		_, gcErr := db.ValueLogGC(ctx, treedb.ValueLogGCOptions{Mode: treedb.ValueLogGCModeStrict})
-		recordOutcome("ValueLogGC", gcErr)
+		if errors.Is(gcErr, treedbdb.ErrRecoverableRootSetStale) {
+			closedOps.Add(1)
+		} else {
+			recordOutcome("ValueLogGC", gcErr)
+		}
 	}()
 
 	// Closer goroutine waits for the active-workers barrier before calling Close().

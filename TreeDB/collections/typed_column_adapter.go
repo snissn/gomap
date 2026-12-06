@@ -10321,6 +10321,10 @@ func typedColumnAdapterDecodeProjectedBatchWithMask(
 		switch field.ValueType {
 		case ColumnStoreValueInt64, ColumnStoreValueBool:
 			batchNames = append(batchNames, col.Definition.Name)
+		case ColumnStoreValueDouble, ColumnStoreValueFloat32:
+			if col.Definition.Type == typedcolumn.ColumnTypeInt64 {
+				batchNames = append(batchNames, col.Definition.Name)
+			}
 		case ColumnStoreValueString:
 			if field.Dictionary && col.Definition.Encoding == typedcolumn.EncodingLowCardinalityUint32 {
 				batchNames = append(batchNames, col.Definition.Name)
@@ -10365,6 +10369,109 @@ func typedColumnAdapterDecodeProjectedBatchWithMask(
 				dst.Int64s = scanned.Columns[col.Definition.Name]
 				batch.Columns[i] = dst
 				continue
+
+			case ColumnStoreValueDouble:
+				if col.Definition.Type == typedcolumn.ColumnTypeInt64 {
+					raw := scanned.Columns[col.Definition.Name]
+					flts := prev.Float64s
+					if cap(flts) < len(raw) {
+						flts = make([]float64, len(raw))
+					} else {
+						flts = flts[:len(raw)]
+					}
+					for r, v := range raw {
+						flts[r] = math.Float64frombits(uint64(v))
+					}
+					dst.Float64s = flts
+					batch.Columns[i] = dst
+					continue
+				}
+				if col.Definition.Type == typedcolumn.ColumnTypeFloat64 && col.Definition.Encoding == typedcolumn.EncodingRawFloat64 {
+					partCol, ok := part.Part.Columns[col.Definition.Name]
+					if !ok {
+						return 0, false, fmt.Errorf("collections: typed-column adapter missing column %q", col.Definition.Name)
+					}
+					flts := prev.Float64s
+					if cap(flts) < rowCount {
+						flts = make([]float64, rowCount)
+					} else {
+						flts = flts[:rowCount]
+					}
+					var reader typedcolumn.GranuleReader
+					var blockScratch []float64
+					for blockIdx, block := range partCol.Blocks {
+						values, err := reader.DecodeFloat64Into(blockScratch[:0], block.Granule)
+						if err != nil {
+							return 0, false, fmt.Errorf("collections: typed-column adapter native float64 column %q block %d: %w", col.Definition.Name, blockIdx, err)
+						}
+						blockScratch = values
+						if len(values) != block.Descriptor.RowCount {
+							return 0, false, fmt.Errorf("collections: typed-column adapter native float64 column %q block %d decoded rows=%d want %d", col.Definition.Name, blockIdx, len(values), block.Descriptor.RowCount)
+						}
+						first := block.Descriptor.FirstRow
+						if first < 0 || first+len(values) > rowCount {
+							return 0, false, fmt.Errorf("collections: typed-column adapter native float64 column %q block %d rows [%d,%d) outside rows=%d", col.Definition.Name, blockIdx, first, first+len(values), rowCount)
+						}
+						copy(flts[first:], values)
+					}
+					dst.Float64s = flts
+					batch.Columns[i] = dst
+					continue
+				}
+
+			case ColumnStoreValueFloat32:
+				if col.Definition.Type == typedcolumn.ColumnTypeInt64 {
+					raw := scanned.Columns[col.Definition.Name]
+					flts := prev.Float64s
+					if cap(flts) < len(raw) {
+						flts = make([]float64, len(raw))
+					} else {
+						flts = flts[:len(raw)]
+					}
+					for r, v := range raw {
+						if v < 0 || v > int64(^uint32(0)) {
+							return 0, false, fmt.Errorf("float32 encoded bits %d outside uint32", v)
+						}
+						flts[r] = float64(math.Float32frombits(uint32(v)))
+					}
+					dst.Float64s = flts
+					batch.Columns[i] = dst
+					continue
+				}
+				if col.Definition.Type == typedcolumn.ColumnTypeFloat32 && col.Definition.Encoding == typedcolumn.EncodingRawFloat32 {
+					partCol, ok := part.Part.Columns[col.Definition.Name]
+					if !ok {
+						return 0, false, fmt.Errorf("collections: typed-column adapter missing column %q", col.Definition.Name)
+					}
+					flts := prev.Float64s
+					if cap(flts) < rowCount {
+						flts = make([]float64, rowCount)
+					} else {
+						flts = flts[:rowCount]
+					}
+					var reader typedcolumn.GranuleReader
+					var blockScratch []float32
+					for blockIdx, block := range partCol.Blocks {
+						values, err := reader.DecodeFloat32Into(blockScratch[:0], block.Granule)
+						if err != nil {
+							return 0, false, fmt.Errorf("collections: typed-column adapter native float32 column %q block %d: %w", col.Definition.Name, blockIdx, err)
+						}
+						blockScratch = values
+						if len(values) != block.Descriptor.RowCount {
+							return 0, false, fmt.Errorf("collections: typed-column adapter native float32 column %q block %d decoded rows=%d want %d", col.Definition.Name, blockIdx, len(values), block.Descriptor.RowCount)
+						}
+						first := block.Descriptor.FirstRow
+						if first < 0 || first+len(values) > rowCount {
+							return 0, false, fmt.Errorf("collections: typed-column adapter native float32 column %q block %d rows [%d,%d) outside rows=%d", col.Definition.Name, blockIdx, first, first+len(values), rowCount)
+						}
+						for j, v := range values {
+							flts[first+j] = float64(v)
+						}
+					}
+					dst.Float64s = flts
+					batch.Columns[i] = dst
+					continue
+				}
 
 			case ColumnStoreValueBool:
 				raw := scanned.Columns[col.Definition.Name]
