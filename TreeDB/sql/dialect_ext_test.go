@@ -2649,4 +2649,36 @@ func TestSQLDialect_Round7Regressions(t *testing.T) {
 	if viewCount != 2 {
 		t.Fatalf("SELECT COUNT(*) FROM v_insert_guard got %d, want 2", viewCount)
 	}
+
+	// Round 13: persisted view columns in correlation scope detection (Codex 4816513234).
+	if _, err := db.Exec(`CREATE VIEW v_corr_const AS SELECT 1 AS y`); err != nil {
+		t.Fatalf("CREATE VIEW v_corr_const: %v", err)
+	}
+	var viewCorrID int64
+	if err := db.QueryRow(`SELECT id FROM t_corr_derived WHERE EXISTS (SELECT 1 FROM v_corr_const WHERE y = id)`).Scan(&viewCorrID); err != nil {
+		t.Fatalf("correlated EXISTS over persisted view: %v", err)
+	}
+	if viewCorrID != 1 {
+		t.Fatalf("correlated EXISTS over persisted view got %d, want 1", viewCorrID)
+	}
+	if _, err := db.Query(`SELECT (SELECT y FROM v_corr_const WHERE y = id) FROM t_corr_derived`); !errors.Is(err, tdbsql.ErrUnsupportedSQL) {
+		t.Fatalf("correlated scalar subquery over persisted view: expected ErrUnsupportedSQL, got %v", err)
+	}
+
+	// Round 13: nested subquery correlation scope retains schema metadata (Codex 4816513237).
+	if _, err := db.Exec(`CREATE TABLE u_nested_y (y BIGINT PRIMARY KEY)`); err != nil {
+		t.Fatalf("CREATE TABLE u_nested_y: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO u_nested_y (y) VALUES (1)`); err != nil {
+		t.Fatalf("INSERT u_nested_y: %v", err)
+	}
+	if _, err := db.Exec(`CREATE TABLE v_nested_z (z BIGINT PRIMARY KEY)`); err != nil {
+		t.Fatalf("CREATE TABLE v_nested_z: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO v_nested_z (z) VALUES (1)`); err != nil {
+		t.Fatalf("INSERT v_nested_z: %v", err)
+	}
+	if _, err := db.Query(`SELECT id FROM t_corr_derived WHERE EXISTS (SELECT 1 FROM u_nested_y WHERE EXISTS (SELECT 1 FROM v_nested_z WHERE z = id))`); !errors.Is(err, tdbsql.ErrUnsupportedSQL) {
+		t.Fatalf("nested unqualified outer correlation: expected ErrUnsupportedSQL, got %v", err)
+	}
 }
