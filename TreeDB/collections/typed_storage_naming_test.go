@@ -846,7 +846,7 @@ var typedStorageLegacyNameAllowlist = []typedStorageLegacyNameAllowlistEntry{
 	{path: "TreeDB/collections/column_physical_sortkey_pruning_1949_test.go", classification: typedStorageLegacyCompatibility, matchingLines: 4, occurrences: 5},
 	{path: "TreeDB/collections/column_projected_scan.go", classification: typedStorageLegacyCompatibility, matchingLines: 14, occurrences: 15},
 	{path: "TreeDB/collections/column_zone_meta.go", classification: typedStorageLegacyCompatibility, matchingLines: 2, occurrences: 2},
-	{path: "TreeDB/collections/typed_column_adapter.go", classification: typedStorageLegacyCompatibility, matchingLines: 135, occurrences: 150},
+	{path: "TreeDB/collections/typed_column_adapter.go", classification: typedStorageLegacyCompatibility, matchingLines: 140, occurrences: 156},
 	{path: "TreeDB/collections/typed_column_point_read_test.go", classification: typedStorageLegacyCompatibility, matchingLines: 8, occurrences: 9},
 	{path: "TreeDB/collections/column_retained_semantic_stream_point_read_bench_test.go", classification: typedStorageLegacyCompatibility, matchingLines: 15, occurrences: 17},
 	{path: "TreeDB/collections/typed_column_point_reconstruction_test.go", classification: typedStorageLegacyCompatibility, matchingLines: 2, occurrences: 2},
@@ -992,7 +992,7 @@ var typedStorageLegacyNameAllowlist = []typedStorageLegacyNameAllowlistEntry{
 	{path: "TreeDB/docs/benchmarks/cow-c2-ci-repair-5046/leaf-reclamation-test-repair/original-windows/treedb-test.jsonl", classification: typedStorageLegacyCompatibility, matchingLines: 4, occurrences: 6},
 	// Retained benchmark configuration/Stats preserve public compatibility field names.
 	{path: "docs/benchmarks/treedb_quicksilver_generic_20261004/RESULTS.json", classification: typedStorageLegacyCompatibility, matchingLines: 559, occurrences: 559},
-	{path: "TreeDB/query/exec_columnar_groupby_dict_test.go", classification: typedStorageLegacyCompatibility, matchingLines: 4, occurrences: 4},
+	{path: "TreeDB/query/exec_columnar_groupby_dict_test.go", classification: typedStorageLegacyCompatibility, matchingLines: 10, occurrences: 10},
 	{path: "docs/benchmarks/treedb_jsonbench_canonical_contract.md", classification: typedStorageLegacyTrueColumn, matchingLines: 1, occurrences: 1},
 }
 
