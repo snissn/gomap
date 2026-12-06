@@ -109,7 +109,7 @@ Defined v1 roles and type contracts are:
 | Role | Logical type | Physical encoding | Owner |
 | --- | --- | --- | --- |
 | `adjacency` | `uint32_list` | `raw_uint32_offsets_list` | HNSW adjacency consumers (#1987/#1988). |
-| `inverse_norm` | `float32` | `raw_float32` | true reciprocal L2 norms (`1 / ||v||`, `0` zero-vector sentinel) in `inv_norm_by_ordinal` across `Cosine`, `InnerProduct`, and `L2` (#1992, #6499). |
+| `inverse_norm` | `float32` | `raw_float32` | true reciprocal L2 norms (`1 / norm(v)`) in `inv_norm_by_ordinal` across `Cosine`, `InnerProduct`, and `L2` (`0` zero-vector sentinel for `InnerProduct`/`L2` only; `Cosine` rejects zero) (#1992, #6499). |
 | `normalized_vectors` | `float32_vector` | `raw_float32_vector` | optional derived normalized vectors (#1977). |
 | `row_refs` | `int64` | `raw_int64` | ordinal-to-base-row `DocumentRowRef` coordinates (#1993). |
 | `document_ids` | `bytes` | `raw_bytes_offsets` | ordinal-to-exact returned document ID bytes (#2013). |
@@ -127,8 +127,10 @@ index, distinguished by asset id (`quantized/<name>/codes` for legacy scalar_u8,
 codec-specific ids for packed codecs, or config-hashed scalar_u8 ids for
 calibrated scalar_u8). Derived quantized score planes (`scalar_u8`,
 `rabitq_1bit`, `brq_1bit`) support `Cosine`, `InnerProduct`, and `L2`:
-`inv_norm_by_ordinal` persists true reciprocal L2 norms (`1 / ||v||`) with `0`
-as the zero-vector sentinel across all three metrics, and `hnsw_search_pack_v1`
+`inv_norm_by_ordinal` persists true reciprocal L2 norms (`1 / ||v||`) across
+`Cosine`, `InnerProduct`, and `L2`, using `0` as the zero-vector sentinel only
+for non-cosine metrics (`InnerProduct` and `L2`; `Cosine` rejects zero vectors
+at ingestion and its inverse-norm loader rejects `0`). `hnsw_search_pack_v1`
 persists unit-normalized FP32 vectors for `Cosine` and raw unnormalized FP32
 vectors for `InnerProduct` and `L2`. For `Cosine`, `quantized_only` performs
 zero norm reads; for `InnerProduct` and `L2`, quantized scoring reads

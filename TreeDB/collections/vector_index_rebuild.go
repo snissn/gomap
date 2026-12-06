@@ -1350,7 +1350,7 @@ func columnVectorGraphRowsFromTypedColumnSnapshotWithRoots(c *Collection, rootDi
 			}
 		} else {
 			var normErr error
-			invNorm, normErr = columnVectorGraphInvNormForMetric(def.Metric, vector)
+			invNorm, normErr = columnVectorGraphInvNormForIndex(def, vector)
 			if normErr != nil {
 				return nil, nil, false, fmt.Errorf("collections: column_graph rebuild document id %q: %w", string(id), normErr)
 			}
@@ -1651,7 +1651,7 @@ func (c *Collection) columnVectorGraphRowsFromCatalogSnapshot(snap *backenddb.Sn
 			}
 		} else {
 			var err error
-			invNorm, err = columnVectorGraphInvNormForMetric(def.Metric, vector)
+			invNorm, err = columnVectorGraphInvNormForIndex(def, vector)
 			if err != nil {
 				return false, fmt.Errorf("collections: column_graph rebuild document id %q: %w", string(record.ID), err)
 			}
@@ -1713,6 +1713,34 @@ func columnVectorGraphInvNorm(vector []float32) (float32, error) {
 		return 0, errColumnVectorGraphInvNormOutOfRange
 	}
 	return float32(invNorm), nil
+}
+
+// validateColumnVectorGraphFiniteVector validates that a vector is non-empty
+// and contains only finite float32 coordinates, without imposing reciprocal
+// norm representability limits.
+func validateColumnVectorGraphFiniteVector(vector []float32) error {
+	if len(vector) == 0 {
+		return errColumnVectorGraphInvNormEmpty
+	}
+	for i, v := range vector {
+		f := float64(v)
+		if math.IsNaN(f) || math.IsInf(f, 0) {
+			return fmt.Errorf("vector[%d] is not finite: %w", i, errColumnVectorGraphInvNormValueNotFinite)
+		}
+	}
+	return nil
+}
+
+// columnVectorGraphInvNormForIndex computes 1/||v|| for rebuild/inv_norm state.
+// Exact-only L2/InnerProduct indexes (without quantized score planes) preserve
+// finite subnormal vectors whose reciprocal norm exceeds math.MaxFloat32 by
+// storing invNorm=1, matching pre-quantized behavior.
+func columnVectorGraphInvNormForIndex(def VectorIndexDefinition, vector []float32) (float32, error) {
+	invNorm, err := columnVectorGraphInvNormForMetric(def.Metric, vector)
+	if err != nil && def.Metric != VectorMetricCosine && len(def.QuantizedIndexes) == 0 && errors.Is(err, errColumnVectorGraphInvNormOutOfRange) {
+		return 1, nil
+	}
+	return invNorm, err
 }
 
 // columnVectorGraphInvNormForMetric computes 1/||v|| for any supported vector

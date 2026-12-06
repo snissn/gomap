@@ -361,7 +361,9 @@ unnormalized FP32 vectors scored by inner product). The
 (`cosine`). Derived quantized score planes (`scalar_u8`, `rabitq_1bit`,
 `brq_1bit`) support `Cosine`, `InnerProduct`, and `L2`: quantized codes store
 unit-direction representations while `inv_norm_by_ordinal` persists true
-reciprocal L2 norms (`1 / ||v||`, with `0` as the zero-vector sentinel). For
+reciprocal L2 norms (`1 / ||v||`, with `0` as the zero-vector sentinel only for
+non-cosine metrics `InnerProduct` and `L2`; `Cosine` rejects zero vectors and
+its inverse-norm loader rejects `0`). For
 `Cosine`, `quantized_only` performs zero norm reads; for `InnerProduct` and
 `L2`, quantized scoring reads `inv_norm_by_ordinal` for norm decomposition
 (`||q||*||v||*c_hat` and `-max(0, ||q||^2 + ||v||^2 - 2*||q||*||v||*c_hat)`).
@@ -3245,7 +3247,9 @@ expected adjacency layer count, and typed-column asset refs by logical type plus
 physical encoding. Its asset roles include adjacency (`uint32_list` over
 `raw_uint32_offsets_list`), inverse norms (`float32` over `raw_float32`,
 persisting true reciprocal L2 norms `1 / ||v||` in `inv_norm_by_ordinal` across
-`Cosine`, `InnerProduct`, and `L2`, with `0` as the zero-vector sentinel),
+`Cosine`, `InnerProduct`, and `L2`, with `0` as the zero-vector sentinel only
+for `InnerProduct` and `L2` because `Cosine` rejects zero vectors and its
+inverse-norm loader rejects `0`),
 optional normalized vectors (`float32_vector` over `raw_float32_vector`), row
 references (`int64` over `raw_int64`), exact returned document IDs (`bytes`
 over `raw_bytes_offsets`), quantized code assets (`quantized_codes` role), and

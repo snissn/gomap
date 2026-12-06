@@ -73,7 +73,7 @@ Search uses an explicit mode:
 | Mode | Score plane | Returned scores | Exact vector/norm reads | Notes |
 | --- | --- | --- | --- | --- |
 | `exact` / zero value | Authoritative `float32_vector` / prepared exact pack | Exact metric score (`Cosine`, `InnerProduct`, or negative squared `L2`) | Yes, for scored candidates or prepared pack scoring | Existing/default behavior. Quantized-only options are rejected in exact mode. `hnsw_search_pack_v1` persists unit-normalized FP32 vectors for `Cosine` and raw unnormalized FP32 vectors for `InnerProduct` and `L2`. |
-| `quantized_only` | Selected prepared `scalar_u8`, `rabitq_1bit`, or `brq_1bit` codes | Selected-codec estimated metric score (`Cosine`, `InnerProduct`, or `L2`) | No for `Cosine`; `inv_norm_by_ordinal` only for `InnerProduct` and `L2` | Traversal and final ranking use the quantized scorer. `Cosine` performs zero norm reads; `InnerProduct` and `L2` read `inv_norm_by_ordinal` for norm decomposition (`||q||*||v||*c_hat` and `-max(0, ||q||^2 + ||v||^2 - 2*||q||*||v||*c_hat)`). No hidden exact fallback, FP32 vector reads, or document materialization. |
+| `quantized_only` | Selected prepared `scalar_u8`, `rabitq_1bit`, or `brq_1bit` codes | Selected-codec estimated metric score (`Cosine`, `InnerProduct`, or `L2`) | No for `Cosine`; `inv_norm_by_ordinal` only for `InnerProduct` and `L2` | Traversal and final ranking use the quantized scorer. `Cosine` performs zero norm reads; `InnerProduct` and `L2` read `inv_norm_by_ordinal` for norm decomposition (`norm(q)*norm(v)*c_hat` and `-max(0, norm(q)^2 + norm(v)^2 - 2*norm(q)*norm(v)*c_hat)`). No hidden exact fallback, FP32 vector reads, or document materialization. |
 | `quantized_rerank` | Selected prepared `scalar_u8`, `rabitq_1bit`, or `brq_1bit` codes for traversal, authoritative vectors for rerank | Exact metric score over the quantized shortlist | Yes, only for the trimmed quantized shortlist (plus `inv_norm_by_ordinal` during `InnerProduct`/`L2` quantized traversal) | Traversal still collects the normalized `ef_search` candidate pool, then trims to `QuantizedRerankCandidates` before exact rerank. |
 
 `QuantizedRerankCandidates=0` means the normalized `ef_search` candidate set.
@@ -215,10 +215,14 @@ dimensions, row count, base manifest identity, graph schema hash, codec
 name/version/config, and asset ref/checksum identity). Across `Cosine`,
 `InnerProduct`, and `L2`, persisted legacy `scalar_u8` codes (and `rabitq_1bit`
 / `brq_1bit` packed codes) are built from inverse-norm-normalized unit vector
-directions (with zero vectors encoded as zero codes), while `inv_norm_by_ordinal`
-persists true reciprocal L2 norms (`1 / ||v||`) with `0` as the zero-vector
-sentinel. For `hnsw_search_pack_v1`, `Cosine` persists unit-normalized FP32
-vectors whereas `InnerProduct` and `L2` persist raw unnormalized FP32 vectors.
+directions (`scalar_u8` encodes each zero component as neutral byte `128`, while
+`rabitq_1bit` and `brq_1bit` encode a unit-axis fallback vector for zero
+vectors), while `inv_norm_by_ordinal` persists true reciprocal L2 norms
+(`1 / ||v||`) with `0` as the zero-vector sentinel for non-cosine metrics
+(`InnerProduct` and `L2`; `Cosine` rejects zero vectors at ingestion and its
+inverse-norm loader rejects `0`). For `hnsw_search_pack_v1`, `Cosine` persists
+unit-normalized FP32 vectors whereas `InnerProduct` and `L2` persist raw
+unnormalized FP32 vectors.
 
 Existing legacy scalar_u8 declarations with omitted calibration config keep the
 legacy empty codec config identity: `quantizedasset.CodecDescriptor.Config` is
@@ -309,7 +313,9 @@ in `brq-1bit-v1.md`; its stats include
 For all codecs (`scalar_u8`, `rabitq_1bit`, `brq_1bit`), `Cosine`
 `quantized_only` performs zero norm reads and scores directly from the cosine
 estimate `c_hat`. For `InnerProduct` and `L2`, quantized scoring reads
-`inv_norm_by_ordinal` (`1 / ||v||`, with `0` as the zero-vector sentinel) and
+`inv_norm_by_ordinal` (`1 / ||v||`, with `0` as the zero-vector sentinel for
+`InnerProduct` and `L2`; `Cosine` rejects zero vectors and its inverse-norm
+loader rejects `0`) and
 applies norm decomposition from `c_hat`: `||q||*||v||*c_hat` for `InnerProduct`
 (returning `0` when either vector is zero) and
 `-max(0, ||q||^2 + ||v||^2 - 2*||q||*||v||*c_hat)` for `L2` (returning

@@ -284,19 +284,41 @@ func (r *columnVectorGraphPhysicalRowReader) prepareScalarU8QuantizedScorer(mode
 	if len(status.ScalarU8CodeSums) == r.RowCount() && vectorops.DotScalarU8CenteredIndexedPreparedByteEligible(r.def.Dimensions) {
 		halfScratch = resizeColumnVectorGraphNativeInt8Scratch(scratch.quantizedQueryHalf, r.def.Dimensions)[:r.def.Dimensions]
 	}
-	queryCodeScale := queryInvNorm
-	if alphaLookup != nil {
-		queryCodeScale *= 1 / queryAlpha
-	}
 	var centeredSum int64
-	for i, value := range query {
-		code := columnVectorGraphScalarU8Code(value * queryCodeScale)
-		centered := vectorops.ScalarU8CenteredValue(code)
-		centeredScratch[i] = centered
-		if halfScratch != nil {
-			halfScratch[i] = int8(int(code) - 128)
+	if r.def.Metric != VectorMetricCosine {
+		// Apply queryInvNorm before dividing by queryAlpha in float64 so small
+		// non-cosine queries with large reciprocal norms and alpha < 1 never
+		// overflow queryInvNorm*(1/queryAlpha) into +Inf and corrupt zero
+		// coordinates into NaN (code 0 instead of neutral 128).
+		invNorm64 := float64(queryInvNorm)
+		invAlpha64 := 1.0
+		if alphaLookup != nil {
+			invAlpha64 = 1.0 / float64(queryAlpha)
 		}
-		centeredSum += int64(centered)
+		for i, value := range query {
+			scaled := float32((float64(value) * invNorm64) * invAlpha64)
+			code := columnVectorGraphScalarU8Code(scaled)
+			centered := vectorops.ScalarU8CenteredValue(code)
+			centeredScratch[i] = centered
+			if halfScratch != nil {
+				halfScratch[i] = int8(int(code) - 128)
+			}
+			centeredSum += int64(centered)
+		}
+	} else {
+		queryCodeScale := queryInvNorm
+		if alphaLookup != nil {
+			queryCodeScale *= 1 / queryAlpha
+		}
+		for i, value := range query {
+			code := columnVectorGraphScalarU8Code(value * queryCodeScale)
+			centered := vectorops.ScalarU8CenteredValue(code)
+			centeredScratch[i] = centered
+			if halfScratch != nil {
+				halfScratch[i] = int8(int(code) - 128)
+			}
+			centeredSum += int64(centered)
+		}
 	}
 	var centeredQuery vectorops.ScalarU8CenteredQuery
 	if halfScratch != nil {

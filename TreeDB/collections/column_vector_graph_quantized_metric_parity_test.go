@@ -196,13 +196,37 @@ func recallAtK(got, want []VectorIndexSearchResult) float64 {
 	for _, r := range want {
 		wantSet[string(r.ID)] = struct{}{}
 	}
+	seen := make(map[string]struct{}, len(got))
 	hits := 0
 	for _, r := range got {
-		if _, ok := wantSet[string(r.ID)]; ok {
+		id := string(r.ID)
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		if _, ok := wantSet[id]; ok {
 			hits++
 		}
 	}
 	return float64(hits) / float64(len(want))
+}
+
+func assertUniqueFiniteSortedResults(t *testing.T, label string, results []VectorIndexSearchResult) {
+	t.Helper()
+	seen := make(map[string]struct{}, len(results))
+	for i, r := range results {
+		id := string(r.ID)
+		if _, dup := seen[id]; dup {
+			t.Fatalf("%s: duplicate result ID %q at rank %d", label, id, i)
+		}
+		seen[id] = struct{}{}
+		if math.IsNaN(r.Score) || math.IsInf(r.Score, 0) {
+			t.Fatalf("%s: non-finite score %v for id=%q at rank %d", label, r.Score, id, i)
+		}
+		if i > 0 && r.Score > results[i-1].Score+1e-9 {
+			t.Fatalf("%s: results not sorted descending: [%d]=%v > [%d]=%v", label, i, r.Score, i-1, results[i-1].Score)
+		}
+	}
 }
 
 func openMetricParityCollection(t *testing.T, dir string, metric VectorMetric, dims int, docs []metricParityDoc) (*backenddb.DB, *Collection, []QuantizedVectorIndexDefinition) {
@@ -356,14 +380,12 @@ func TestQuantizedMetricParityRecallAt10NonUnitNorm(t *testing.T) {
 							if resp.Stats.QuantizedScorerActive == 0 {
 								t.Fatalf("q=%d expected QuantizedScorerActive=1, stats=%+v", qi, resp.Stats)
 							}
+							assertUniqueFiniteSortedResults(t, fmt.Sprintf("metric=%v codec=%s mode=%s q=%d", mc.metric, qDef.Name, mode, qi), resp.Results)
 							if mode == VectorIndexQueryModeQuantizedRerank {
 								for ri, res := range resp.Results {
 									wantScore := exactMetricScoreForParityTest(mc.metric, q, docVecs[string(res.ID)])
 									if math.Abs(res.Score-wantScore) > 1e-3 {
 										t.Fatalf("q=%d rank=%d id=%s score=%v want exact %v", qi, ri, string(res.ID), res.Score, wantScore)
-									}
-									if ri > 0 && res.Score > resp.Results[ri-1].Score+1e-9 {
-										t.Fatalf("q=%d results not sorted descending: [%d]=%v > [%d]=%v", qi, ri, res.Score, ri-1, resp.Results[ri-1].Score)
 									}
 								}
 							}
@@ -422,6 +444,7 @@ func TestQuantizedMetricParityRecallAt10NonUnitNorm(t *testing.T) {
 							if len(zResp.Results) != topK {
 								t.Fatalf("zero query got %d results want %d", len(zResp.Results), topK)
 							}
+							assertUniqueFiniteSortedResults(t, fmt.Sprintf("zero-query metric=%v codec=%s mode=%s", mc.metric, qDef.Name, mode), zResp.Results)
 							if mc.metric == VectorMetricL2 {
 								// doc-0000 is the zero vector -> exact distance 0 from zero query!
 								if string(zResp.Results[0].ID) != "doc-0000" || math.Abs(zResp.Results[0].Score) > 1e-6 {
@@ -445,9 +468,9 @@ func TestQuantizedMetricParityRecallAt10NonUnitNorm(t *testing.T) {
 
 func TestQuantizedMetricParityFilteredOnlineDeltaAndReopen(t *testing.T) {
 	const (
-		dims = 32
-		rows = 80
-		topK = 5
+		dims = 64
+		rows = 160
+		topK = 10
 	)
 	for _, mc := range []struct {
 		name   string
@@ -489,12 +512,18 @@ func TestQuantizedMetricParityFilteredOnlineDeltaAndReopen(t *testing.T) {
 				_ = db.Close()
 				t.Fatalf("delete base doc: %v", err)
 			}
+			liveDocs := make([]metricParityDoc, 0, len(docs))
 			evenIDs := make([][]byte, 0, len(docs)/2+1)
 			for _, d := range docs {
-				if d.group == "even" && d.id != "doc-0002" {
+				if d.id == "doc-0002" {
+					continue
+				}
+				liveDocs = append(liveDocs, d)
+				if d.group == "even" {
 					evenIDs = append(evenIDs, []byte(d.id))
 				}
 			}
+			liveDocs = append(liveDocs, metricParityDoc{id: "doc-delta-top", group: "even", vector: deltaVec})
 			evenIDs = append(evenIDs, []byte("doc-delta-top"))
 			allowedEven := NewSortedDocIDSet(evenIDs)
 
@@ -502,56 +531,97 @@ func TestQuantizedMetricParityFilteredOnlineDeltaAndReopen(t *testing.T) {
 				for _, mode := range []VectorIndexQueryMode{VectorIndexQueryModeQuantizedOnly, VectorIndexQueryModeQuantizedRerank} {
 					rerankCandidates := 0
 					if mode == VectorIndexQueryModeQuantizedRerank {
-						rerankCandidates = 32
+						rerankCandidates = 64
 					}
-					// 1. Unfiltered online delta + quantized base search.
-					resp, err := col.SearchVectorIndex(VectorIndexSearchOptions{
-						IndexName:                 "emb",
-						Query:                     query,
-						TopK:                      topK,
-						EfSearch:                  64,
-						QueryMode:                 mode,
-						QuantizedIndexName:        qDef.Name,
-						QuantizedRerankCandidates: rerankCandidates,
-					})
-					if err != nil {
-						_ = db.Close()
-						t.Fatalf("online search codec=%s mode=%s: %v", qDef.Name, mode, err)
-					}
-					if len(resp.Results) != topK || string(resp.Results[0].ID) != "doc-delta-top" {
-						_ = db.Close()
-						t.Fatalf("online search codec=%s mode=%s top-1=%v want doc-delta-top", qDef.Name, mode, resp.Results)
-					}
-					for _, r := range resp.Results {
-						if string(r.ID) == "doc-0002" {
-							_ = db.Close()
-							t.Fatalf("deleted doc-0002 returned in online search")
-						}
+					minRecall := 0.85
+					if mode == VectorIndexQueryModeQuantizedOnly && (qDef.Codec == rabitq.CodecName || qDef.Codec == brq.CodecName) {
+						minRecall = 0.50
 					}
 
-					// 2. Filtered quantized search (AllowedDocIDs for group == "even").
-					fResp, err := col.SearchVectorIndex(VectorIndexSearchOptions{
-						IndexName:                 "emb",
-						Query:                     query,
-						TopK:                      topK,
-						EfSearch:                  64,
-						QueryMode:                 mode,
-						QuantizedIndexName:        qDef.Name,
-						QuantizedRerankCandidates: rerankCandidates,
-						AllowedDocIDs:             &allowedEven,
-					})
-					if err != nil {
-						_ = db.Close()
-						t.Fatalf("filtered search codec=%s mode=%s: %v", qDef.Name, mode, err)
+					// 1. Unfiltered online delta + quantized base Recall@10.
+					var onlineRecallSum float64
+					var filteredRecallSum float64
+					for qi, q := range qs {
+						unfilteredGT := groundTruthTopK(mc.metric, liveDocs, q, topK, "")
+						resp, err := col.SearchVectorIndex(VectorIndexSearchOptions{
+							IndexName:                 "emb",
+							Query:                     q,
+							TopK:                      topK,
+							EfSearch:                  96,
+							QueryMode:                 mode,
+							QuantizedIndexName:        qDef.Name,
+							QuantizedRerankCandidates: rerankCandidates,
+						})
+						if err != nil {
+							_ = db.Close()
+							t.Fatalf("online search codec=%s mode=%s q=%d: %v", qDef.Name, mode, qi, err)
+						}
+						if len(resp.Results) != topK {
+							_ = db.Close()
+							t.Fatalf("online search codec=%s mode=%s q=%d got %d results want %d", qDef.Name, mode, qi, len(resp.Results), topK)
+						}
+						assertUniqueFiniteSortedResults(t, fmt.Sprintf("online metric=%v codec=%s mode=%s q=%d", mc.metric, qDef.Name, mode, qi), resp.Results)
+						if qi == 0 && string(resp.Results[0].ID) != "doc-delta-top" {
+							_ = db.Close()
+							t.Fatalf("online search codec=%s mode=%s top-1=%v want doc-delta-top", qDef.Name, mode, resp.Results)
+						}
+						for _, r := range resp.Results {
+							if string(r.ID) == "doc-0002" {
+								_ = db.Close()
+								t.Fatalf("deleted doc-0002 returned in online search")
+							}
+						}
+						onlineRecallSum += recallAtK(resp.Results, unfilteredGT)
+
+						// 2. Filtered online-delta quantized search (AllowedDocIDs for group == "even") Recall@10.
+						filteredGT := groundTruthTopK(mc.metric, liveDocs, q, topK, "even")
+						fResp, err := col.SearchVectorIndex(VectorIndexSearchOptions{
+							IndexName:                 "emb",
+							Query:                     q,
+							TopK:                      topK,
+							EfSearch:                  64,
+							QueryMode:                 mode,
+							QuantizedIndexName:        qDef.Name,
+							QuantizedRerankCandidates: rerankCandidates,
+							AllowedDocIDs:             &allowedEven,
+						})
+						if err != nil {
+							_ = db.Close()
+							t.Fatalf("filtered search codec=%s mode=%s q=%d: %v", qDef.Name, mode, qi, err)
+						}
+						if len(fResp.Results) != topK {
+							_ = db.Close()
+							t.Fatalf("filtered search codec=%s mode=%s q=%d got %d results want %d", qDef.Name, mode, qi, len(fResp.Results), topK)
+						}
+						assertUniqueFiniteSortedResults(t, fmt.Sprintf("filtered metric=%v codec=%s mode=%s q=%d", mc.metric, qDef.Name, mode, qi), fResp.Results)
+						if mode == VectorIndexQueryModeQuantizedOnly && fResp.Stats.QuantizedScorerActive == 0 {
+							_ = db.Close()
+							t.Fatalf("filtered online quantized_only codec=%s route=%q must stay on quantized scorer, stats=%+v", qDef.Name, fResp.Stats.FilteredRoute, fResp.Stats)
+						}
+						if qi == 0 && string(fResp.Results[0].ID) != "doc-delta-top" {
+							_ = db.Close()
+							t.Fatalf("filtered search codec=%s mode=%s top-1=%v want doc-delta-top", qDef.Name, mode, fResp.Results)
+						}
+						for _, r := range fResp.Results {
+							if !sortedDocIDSetContains(allowedEven, r.ID) {
+								_ = db.Close()
+								t.Fatalf("filtered search returned disallowed doc %q", string(r.ID))
+							}
+						}
+						filteredRecallSum += recallAtK(fResp.Results, filteredGT)
 					}
-					if len(fResp.Results) == 0 || string(fResp.Results[0].ID) != "doc-delta-top" {
+					if avg := onlineRecallSum / float64(len(qs)); avg < minRecall {
 						_ = db.Close()
-						t.Fatalf("filtered search codec=%s mode=%s top-1=%v want doc-delta-top", qDef.Name, mode, fResp.Results)
+						t.Fatalf("online metric=%v codec=%s mode=%s avgRecall@10=%.3f < %.2f", mc.metric, qDef.Name, mode, avg, minRecall)
+					}
+					if avg := filteredRecallSum / float64(len(qs)); avg < minRecall {
+						_ = db.Close()
+						t.Fatalf("filtered metric=%v codec=%s mode=%s avgRecall@10=%.3f < %.2f", mc.metric, qDef.Name, mode, avg, minRecall)
 					}
 				}
 			}
 
-			// 3. Rebuild, close, reopen, and verify persisted quantized assets + inv_norm reload cleanly.
+			// 3. Rebuild, close, reopen, and verify persisted quantized assets + inv_norm reload cleanly with Recall@10.
 			if _, err := col.RebuildVectorIndex("emb"); err != nil {
 				_ = db.Close()
 				t.Fatalf("rebuild before reopen: %v", err)
@@ -573,36 +643,51 @@ func TestQuantizedMetricParityFilteredOnlineDeltaAndReopen(t *testing.T) {
 				for _, mode := range []VectorIndexQueryMode{VectorIndexQueryModeQuantizedOnly, VectorIndexQueryModeQuantizedRerank} {
 					rerankCandidates := 0
 					if mode == VectorIndexQueryModeQuantizedRerank {
-						rerankCandidates = 32
+						rerankCandidates = 64
 					}
-					resp, err := reopenedCol.SearchVectorIndexWithBuffer(VectorIndexSearchOptions{
-						IndexName:                 "emb",
-						Query:                     query,
-						TopK:                      topK,
-						EfSearch:                  64,
-						QueryMode:                 mode,
-						QuantizedIndexName:        qDef.Name,
-						QuantizedRerankCandidates: rerankCandidates,
-					}, &buf)
-					if err != nil {
-						t.Fatalf("reopened search codec=%s mode=%s: %v", qDef.Name, mode, err)
+					minRecall := 0.85
+					if mode == VectorIndexQueryModeQuantizedOnly && (qDef.Codec == rabitq.CodecName || qDef.Codec == brq.CodecName) {
+						minRecall = 0.50
 					}
-					if len(resp.Results) != topK {
-						t.Fatalf("reopened search codec=%s mode=%s got %d results want %d", qDef.Name, mode, len(resp.Results), topK)
-					}
-					foundDeltaTop := false
-					for _, r := range resp.Results {
-						if string(r.ID) == "doc-delta-top" {
-							foundDeltaTop = true
-							break
+					var reopenRecallSum float64
+					for qi, q := range qs {
+						gt := groundTruthTopK(mc.metric, liveDocs, q, topK, "")
+						resp, err := reopenedCol.SearchVectorIndexWithBuffer(VectorIndexSearchOptions{
+							IndexName:                 "emb",
+							Query:                     q,
+							TopK:                      topK,
+							EfSearch:                  96,
+							QueryMode:                 mode,
+							QuantizedIndexName:        qDef.Name,
+							QuantizedRerankCandidates: rerankCandidates,
+						}, &buf)
+						if err != nil {
+							t.Fatalf("reopened search codec=%s mode=%s q=%d: %v", qDef.Name, mode, qi, err)
 						}
-					}
-					if mode == VectorIndexQueryModeQuantizedRerank || qDef.Codec == QuantizedVectorCodecScalarU8 {
-						if string(resp.Results[0].ID) != "doc-delta-top" {
-							t.Fatalf("reopened search codec=%s mode=%s top-1=%v want doc-delta-top", qDef.Name, mode, resp.Results)
+						if len(resp.Results) != topK {
+							t.Fatalf("reopened search codec=%s mode=%s q=%d got %d results want %d", qDef.Name, mode, qi, len(resp.Results), topK)
 						}
-					} else if !foundDeltaTop {
-						t.Fatalf("reopened search codec=%s mode=%s top-%d=%v missing doc-delta-top", qDef.Name, mode, topK, resp.Results)
+						assertUniqueFiniteSortedResults(t, fmt.Sprintf("reopened metric=%v codec=%s mode=%s q=%d", mc.metric, qDef.Name, mode, qi), resp.Results)
+						if qi == 0 {
+							foundDeltaTop := false
+							for _, r := range resp.Results {
+								if string(r.ID) == "doc-delta-top" {
+									foundDeltaTop = true
+									break
+								}
+							}
+							if mode == VectorIndexQueryModeQuantizedRerank || qDef.Codec == QuantizedVectorCodecScalarU8 {
+								if string(resp.Results[0].ID) != "doc-delta-top" {
+									t.Fatalf("reopened search codec=%s mode=%s top-1=%v want doc-delta-top", qDef.Name, mode, resp.Results)
+								}
+							} else if !foundDeltaTop {
+								t.Fatalf("reopened search codec=%s mode=%s top-%d=%v missing doc-delta-top", qDef.Name, mode, topK, resp.Results)
+							}
+						}
+						reopenRecallSum += recallAtK(resp.Results, gt)
+					}
+					if avg := reopenRecallSum / float64(len(qs)); avg < minRecall {
+						t.Fatalf("reopened metric=%v codec=%s mode=%s avgRecall@10=%.3f < %.2f", mc.metric, qDef.Name, mode, avg, minRecall)
 					}
 				}
 			}
@@ -702,12 +787,10 @@ func TestQuantizedMetricParityFilteredExactBitmapScalarU8(t *testing.T) {
 							if len(resp.Results) != topK {
 								t.Fatalf("q=%d got %d results want %d", qi, len(resp.Results), topK)
 							}
+							assertUniqueFiniteSortedResults(t, fmt.Sprintf("exact_bitmap metric=%v index=%s mode=%s q=%d", mc.metric, qIndexName, mode, qi), resp.Results)
 							for ri, res := range resp.Results {
 								if !sortedDocIDSetContains(allowedEven, res.ID) {
 									t.Fatalf("q=%d returned disallowed doc %q", qi, string(res.ID))
-								}
-								if ri > 0 && res.Score > resp.Results[ri-1].Score+1e-9 {
-									t.Fatalf("q=%d results not sorted descending: [%d]=%v > [%d]=%v", qi, ri, res.Score, ri-1, resp.Results[ri-1].Score)
 								}
 								exactScore := exactMetricScoreForParityTest(mc.metric, q, docVecs[string(res.ID)])
 								if mode == VectorIndexQueryModeQuantizedRerank {
@@ -750,6 +833,7 @@ func TestQuantizedMetricParityFilteredExactBitmapScalarU8(t *testing.T) {
 							if len(zResp.Results) != topK {
 								t.Fatalf("zero query got %d results want %d", len(zResp.Results), topK)
 							}
+							assertUniqueFiniteSortedResults(t, fmt.Sprintf("zero-query exact_bitmap metric=%v index=%s mode=%s", mc.metric, qIndexName, mode), zResp.Results)
 							if mc.metric == VectorMetricL2 {
 								if string(zResp.Results[0].ID) != "doc-0000" || math.Abs(zResp.Results[0].Score) > 1e-6 {
 									t.Fatalf("zero query L2 exact_bitmap top-1=(%s,%v) want (doc-0000,0)", string(zResp.Results[0].ID), zResp.Results[0].Score)
@@ -766,6 +850,115 @@ func TestQuantizedMetricParityFilteredExactBitmapScalarU8(t *testing.T) {
 					})
 				}
 			}
+		})
+	}
+}
+
+func TestQuantizedScalarU8AlphaSmallQueryNoOverflow(t *testing.T) {
+	const dims = 32
+	aligned := make([]float32, dims)
+	for i := 0; i < 4; i++ {
+		aligned[i] = 1.0
+	}
+	negOrthogonal := make([]float32, dims)
+	for i := 4; i < dims; i++ {
+		negOrthogonal[i] = -1.0
+	}
+	docs := []metricParityDoc{
+		{id: "aligned", group: "g", vector: aligned},
+		{id: "neg-orth", group: "g", vector: negOrthogonal},
+	}
+	query := make([]float32, dims)
+	for i := 0; i < 4; i++ {
+		query[i] = 2e-39
+	}
+
+	for _, metric := range []VectorMetric{VectorMetricInnerProduct, VectorMetricL2} {
+		t.Run(metric.String(), func(t *testing.T) {
+			db, col, _ := openMetricParityCollection(t, t.TempDir(), metric, dims, docs)
+			defer db.Close()
+			var buf VectorIndexSearchBuffer
+			resp, err := col.SearchVectorIndexWithBuffer(VectorIndexSearchOptions{
+				IndexName:          "emb",
+				Query:              query,
+				TopK:               2,
+				EfSearch:           8,
+				QueryMode:          VectorIndexQueryModeQuantizedOnly,
+				QuantizedIndexName: "q_u8_alpha",
+			}, &buf)
+			if err != nil {
+				t.Fatalf("SearchVectorIndexWithBuffer: %v", err)
+			}
+			if len(resp.Results) != 2 {
+				t.Fatalf("got %d results want 2", len(resp.Results))
+			}
+			assertUniqueFiniteSortedResults(t, "small-query-"+metric.String(), resp.Results)
+			if string(resp.Results[0].ID) != "aligned" {
+				t.Fatalf("small calibrated query misranked: top-1=%q scores=%+v want aligned", string(resp.Results[0].ID), resp.Results)
+			}
+		})
+	}
+}
+
+func TestExactOnlyL2InnerProductSubnormalVectorRebuildAndSearch(t *testing.T) {
+	const dims = 2
+	for _, metric := range []VectorMetric{VectorMetricInnerProduct, VectorMetricL2} {
+		t.Run(metric.String(), func(t *testing.T) {
+			d, err := backenddb.Open(backenddb.Options{Dir: t.TempDir(), CommandWAL: true, DisableBackgroundPrune: true})
+			if err != nil {
+				t.Fatalf("open db: %v", err)
+			}
+			defer d.Close()
+			mgr := NewCollectionManager(d)
+			meta := &CollectionMeta{
+				Name: "docs",
+				Options: CollectionOptions{
+					ColumnStore: &ColumnStoreConfig{
+						Enabled: true,
+						Columns: []ColumnStoreColumn{
+							{Name: "embedding", Path: "embedding", Owner: TypedStorageOwnerColumnPart, ValueType: ColumnStoreValueFloat32Vector, VectorDims: dims},
+						},
+					},
+				},
+				VectorIndexes: []VectorIndexDefinition{{
+					Name:           "emb",
+					Field:          "embedding",
+					Metric:         metric,
+					Dimensions:     dims,
+					M:              8,
+					EfConstruction: 32,
+					EfSearch:       16,
+					Strategy:       VectorIndexStrategyColumnGraph,
+				}},
+			}
+			if _, err := mgr.CreateCollection(meta); err != nil {
+				t.Fatalf("create collection: %v", err)
+			}
+			col, err := mgr.OpenCollection("docs")
+			if err != nil {
+				t.Fatalf("open collection: %v", err)
+			}
+			raw1, _ := json.Marshal(map[string]any{"embedding": []float32{1e-40, 0}})
+			raw2, _ := json.Marshal(map[string]any{"embedding": []float32{1, 0}})
+			if _, err := col.InsertBatch([][]byte{[]byte("tiny"), []byte("unit")}, [][]byte{raw1, raw2}); err != nil {
+				t.Fatalf("insert batch: %v", err)
+			}
+			if _, err := col.RebuildVectorIndex("emb"); err != nil {
+				t.Fatalf("rebuild exact-only %v with subnormal vector failed: %v", metric, err)
+			}
+			resp, err := col.SearchVectorIndex(VectorIndexSearchOptions{
+				IndexName: "emb",
+				Query:     []float32{1e-40, 0},
+				TopK:      2,
+				EfSearch:  8,
+			})
+			if err != nil {
+				t.Fatalf("exact %v search with subnormal query failed: %v", metric, err)
+			}
+			if len(resp.Results) != 2 {
+				t.Fatalf("got %d results want 2", len(resp.Results))
+			}
+			assertUniqueFiniteSortedResults(t, "exact-subnormal-"+metric.String(), resp.Results)
 		})
 	}
 }
