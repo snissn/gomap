@@ -81,10 +81,11 @@ type mongoTxnSessionOrderItem struct {
 }
 
 type mongoActiveTxn struct {
-	mu           sync.Mutex
-	tx           *collections.Transaction
-	lastActivity int64 // unix nanos
-	closed       bool
+	mu             sync.Mutex
+	tx             *collections.Transaction
+	lastActivity   int64 // unix nanos
+	closed         bool
+	clusterGroupID string
 
 	// Guarded by mongoTxnManager.mu until commitDone is closed:
 	committing  bool
@@ -802,7 +803,9 @@ func (s *Server) acquireTxnForCommand(ctx context.Context, hdr mongoTxnHeader) (
 
 func (s *Server) commitTransactionResponse(ctx context.Context, command wire.Document, cursorOwner int64) (wire.Document, error) {
 	if s.clusterSubmitterConfigured() {
-		return commandError(commandCodeBadValue, "BadValue", "Mongo gateway cluster commitTransaction is not supported")
+		if _, supported, _ := s.clusterSingleOwnerStatus(ctx); !supported {
+			return commandError(commandCodeBadValue, "BadValue", "Mongo gateway cluster commitTransaction is not supported")
+		}
 	}
 	if s.Collections == nil {
 		return commandError(commandCodeBadValue, "BadValue", "Mongo gateway collection manager is not configured")
@@ -842,6 +845,11 @@ func (s *Server) commitTransactionResponse(ctx context.Context, command wire.Doc
 					return append(wire.Document(nil), out.reply...), nil
 				}
 				return mongoUnknownCommitResultError(mongoTxnCodeInternalError, "InternalError", "transaction commit outcome is ambiguous")
+			}
+		}
+		if s.clusterSubmitterConfigured() {
+			if _, errDoc, err, ok := s.authorizeClusterTransaction(ctx, "commitTransaction", true); !ok {
+				return errDoc, err
 			}
 		}
 		return mongoTransientTxnError(mongoTxnCodeNoSuchTransaction, "NoSuchTransaction", "no active transaction to commit")
@@ -910,6 +918,17 @@ func (s *Server) commitTransactionResponse(ctx context.Context, command wire.Doc
 	if beforeCommit != nil {
 		beforeCommit(hdr.key)
 	}
+	if s.clusterSubmitterConfigured() {
+		if _, errDoc, err, ok := s.authorizeClusterTransaction(ctx, "commitTransaction", true); !ok {
+			if !entry.closed && entry.tx != nil {
+				_ = entry.tx.Abort()
+				entry.closed = true
+			}
+			entry.mu.Unlock()
+			reply, replyErr = errDoc, err
+			return reply, replyErr
+		}
+	}
 	var commitErr error
 	if onCommit != nil {
 		commitErr = onCommit(ctx, hdr.key, entry.tx)
@@ -957,7 +976,9 @@ func (s *Server) commitTransactionResponse(ctx context.Context, command wire.Doc
 
 func (s *Server) abortTransactionResponse(ctx context.Context, command wire.Document, cursorOwner int64) (wire.Document, error) {
 	if s.clusterSubmitterConfigured() {
-		return commandError(commandCodeBadValue, "BadValue", "Mongo gateway cluster abortTransaction is not supported")
+		if _, supported, _ := s.clusterSingleOwnerStatus(ctx); !supported {
+			return commandError(commandCodeBadValue, "BadValue", "Mongo gateway cluster abortTransaction is not supported")
+		}
 	}
 	if s.Collections == nil {
 		return commandError(commandCodeBadValue, "BadValue", "Mongo gateway collection manager is not configured")
@@ -1082,6 +1103,10 @@ func (s *Server) abortTransactionResponse(ctx context.Context, command wire.Docu
 }
 
 func (s *Server) dispatchTransactionalCommand(ctx context.Context, name string, command wire.Document, sequences []wire.DocumentSequence, cursorOwner int64) (wire.Document, error) {
+	ownerStatus, errDoc, err, ok := s.authorizeClusterTransaction(ctx, name, false)
+	if !ok {
+		return errDoc, err
+	}
 	if doc, rejected, err := rejectUnsupportedReadConcern(command); rejected {
 		return doc, err
 	}
@@ -1113,6 +1138,11 @@ func (s *Server) dispatchTransactionalCommand(ctx context.Context, name string, 
 	defer entry.mu.Unlock()
 	if entry.closed || entry.tx == nil {
 		return mongoTransientTxnError(mongoTxnCodeNoSuchTransaction, "NoSuchTransaction", "transaction is no longer active")
+	}
+	if s.clusterSubmitterConfigured() {
+		if routeDoc, routeErr, routeOK := s.verifyClusterTransactionRoute(ctx, entry, ownerStatus, name, command); !routeOK {
+			return routeDoc, routeErr
+		}
 	}
 
 	abortActiveTxn := func() {
