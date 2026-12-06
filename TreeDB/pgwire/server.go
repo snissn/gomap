@@ -1203,13 +1203,19 @@ func (c *connHandler) handleExecute(payload []byte) error {
 			}
 			p.rows = rows
 			p.rowCancel = rowCancel
+			liveCols, err := c.resolveRowsCols(rows, ps.ast, nil)
+			if err != nil {
+				p.closeRows()
+				return c.failExtended(err)
+			}
 			if len(p.cols) == 0 {
-				cols, err := c.resolveRowsCols(rows, ps.ast, nil)
-				if err != nil {
-					p.closeRows()
-					return c.failExtended(err)
-				}
-				p.cols = cols
+				p.cols = liveCols
+			} else if !colsMatchSignature(p.cols, liveCols) {
+				p.closeRows()
+				return c.failExtended(&PGError{
+					Code:    SQLStateFeatureNotSupported,
+					Message: "cached plan must not change result type",
+				})
 			}
 		} else {
 			c.activeMu.Lock()
@@ -2016,7 +2022,9 @@ func (c *connHandler) rewriteCreateTableDefaultEngine(sqlStr string) string {
 			}
 		}
 	}
-	return sqlStr[:insertPos] + " ENGINE = " + eng + " " + sqlStr[insertPos:]
+	// Prepend a newline before ENGINE so any trailing "-- ..." line comment
+	// preceding insertPos is terminated instead of swallowing the injected clause.
+	return sqlStr[:insertPos] + "\n ENGINE = " + eng + " " + sqlStr[insertPos:]
 }
 
 // --- AST & Schema Metadata Resolution ---
@@ -2244,6 +2252,18 @@ func (c *connHandler) describeSelectAST(ast tdbsql.Stmt) []colDesc {
 	default:
 		return nil
 	}
+}
+
+func colsMatchSignature(cached, live []colDesc) bool {
+	if len(cached) != len(live) {
+		return false
+	}
+	for i := range cached {
+		if cached[i].OID != live[i].OID {
+			return false
+		}
+	}
+	return true
 }
 
 func (c *connHandler) resolveRowsCols(rows *stdsql.Rows, ast tdbsql.Stmt, formats []int16) ([]colDesc, error) {

@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/snissn/gomap/TreeDB/collections"
+	tdbsql "github.com/snissn/gomap/TreeDB/sql"
 )
 
 func TestPGWire_DecodeParamTextIntWidthBounds(t *testing.T) {
@@ -539,4 +540,65 @@ func TestPGWire_ExtendedImplicitTxRollbackOnUnsupportedMsgAndCopy(t *testing.T) 
 	if res := c.simpleQuery("SELECT COUNT(*) FROM ext_atomic"); res.err != nil || len(res.rows) != 1 || string(res.rows[0][0]) != "0" {
 		t.Fatalf("expected staged INSERT rolled back after pipelined COPY error, got %+v", res)
 	}
+}
+
+func TestPGWire_RewriteDefaultEngineTrailingLineComment(t *testing.T) {
+	ch := &connHandler{srv: &Server{cfg: Config{DefaultEngine: "column"}}}
+	got := ch.rewriteCreateTableDefaultEngine("CREATE TABLE t (id BIGINT PRIMARY KEY) -- trailing comment")
+	if !strings.Contains(got, "-- trailing comment\n ENGINE = column ") {
+		t.Fatalf("expected newline before injected ENGINE clause, got %q", got)
+	}
+	stmt, err := tdbsql.Parse(got)
+	if err != nil {
+		t.Fatalf("rewritten CREATE TABLE failed to parse: %v (sql=%q)", err, got)
+	}
+	ct, ok := stmt.(*tdbsql.CreateTableStmt)
+	if !ok || !strings.EqualFold(ct.Engine, "column") {
+		t.Fatalf("expected CreateTableStmt with Engine=column, got %T (%+v)", stmt, stmt)
+	}
+}
+
+func TestPGWire_PreparedStatementSchemaDriftRejected(t *testing.T) {
+	env := startTestServer(t, Config{DefaultEngine: "row"})
+	c := dialPG(t, "tcp", env.addr, false)
+	defer c.close()
+
+	if res := c.simpleQuery("CREATE TABLE r_drift (id BIGINT PRIMARY KEY, n BIGINT)"); res.err != nil {
+		t.Fatalf("CREATE TABLE: %v", res.err)
+	}
+	if res := c.simpleQuery("INSERT INTO r_drift (id, n) VALUES (1, 42)"); res.err != nil {
+		t.Fatalf("INSERT: %v", res.err)
+	}
+
+	// Prepare SELECT n FROM r_drift while n is BIGINT.
+	c.writeParse("s_drift", "SELECT n FROM r_drift", nil)
+	c.writeSync()
+	expectMsg(t, c, respParseComplete)
+	expectReady(t, c, 'I')
+
+	// Drop and recreate r_drift with n TEXT.
+	if res := c.simpleQuery("DROP TABLE r_drift"); res.err != nil {
+		t.Fatalf("DROP TABLE: %v", res.err)
+	}
+	if res := c.simpleQuery("CREATE TABLE r_drift (id BIGINT PRIMARY KEY, n TEXT)"); res.err != nil {
+		t.Fatalf("recreate TABLE: %v", res.err)
+	}
+	if res := c.simpleQuery("INSERT INTO r_drift (id, n) VALUES (1, 'hello')"); res.err != nil {
+		t.Fatalf("INSERT text: %v", res.err)
+	}
+
+	// Execute the cached statement in binary format: must fail with 0A000 instead of
+	// emitting raw text bytes under the stale BIGINT OID.
+	c.writeBind("", "s_drift", nil, nil, []int16{FormatBinary})
+	c.writeExecute("", 0)
+	c.writeSync()
+	expectMsg(t, c, respBindComplete)
+	typ, payload, err := c.readMsg()
+	if err != nil || typ != respError {
+		t.Fatalf("expected ErrorResponse on schema drift, got typ=%q err=%v", typ, err)
+	}
+	if pgErr := parseErrorPayload(payload); pgErr.Code != SQLStateFeatureNotSupported {
+		t.Fatalf("expected SQLSTATE 0A000, got %+v", pgErr)
+	}
+	expectReady(t, c, 'I')
 }
