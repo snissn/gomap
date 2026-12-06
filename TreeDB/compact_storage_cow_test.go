@@ -396,9 +396,10 @@ func TestCompactStorageFullStandaloneCOWIndexVacuumRequiredDebtUnsupported(t *te
 		}
 	})
 
-	// Create 4 indexed collections (12 internal B-tree roots) and churn across
-	// checkpoints so CollectionRootPages >= 16 and CollectionRootSpanRatio >= 1.2x.
-	const numCollections = 4
+	// Create 6 indexed collections (18 internal B-tree roots) and churn across
+	// checkpoints so CollectionRootPages >= 16 (even when each tree fits in a
+	// single compressed internal root page) and CollectionRootSpanRatio >= 1.2x.
+	const numCollections = 6
 	const totalDocs = 2000
 	const keepDocs = 1200
 	payload := strings.Repeat("p", 384)
