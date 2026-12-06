@@ -5173,11 +5173,20 @@ cache does not import those files as cache-owned redo segments or count them a
 second time toward checkpoint pressure.
 
 Logical rotation and physical reservation have separate budgets. The journal
-preserves the configured `CommandWALSegmentTargetBytes`; zero disables logical
-size rotation. A positive target bounds nonempty logical segments, while a legal
-atomic frame may exceed that target in an otherwise empty segment. Neither case
-disables physical-capacity checks, including conservative space for buffered
-frames. The per-frame `WALMaxSegmentBytes` limit remains independent.
+preserves `CommandWALSegmentTargetBytes` when no smaller positive
+`WALMaxSegmentBytes` is configured; zero disables logical size rotation unless
+clamped by a positive `WALMaxSegmentBytes`, in which case the effective logical
+rotation target is `min(CommandWALSegmentTargetBytes, WALMaxSegmentBytes)` (or
+`WALMaxSegmentBytes` when `CommandWALSegmentTargetBytes <= 0`). A positive
+target bounds nonempty logical segments, while a legal atomic frame may exceed
+that target in an otherwise empty segment (and rotates immediately after).
+Neither case disables physical-capacity checks, including conservative space
+for buffered frames. For `WALMaxSegmentBytes` values in `[64 KiB, 64 MiB)`,
+`commitlog.EffectiveMaxFrameSize` preserves the default 64 MiB per-frame safety
+cap during both writes and recovery so a single large batch can flush into a
+fresh segment and rotate immediately instead of failing with
+`ErrRecordTooLarge`; values `< 64 KiB` (strict test limits) or `>= 64 MiB`
+remain exact per-frame caps.
 
 Fresh journals and forced/checkpoint successors start with at most the existing
 4,199,424-byte reserve. Physical-capacity pressure doubles the next fresh

@@ -532,8 +532,16 @@ Required publish/checkpoint ordering:
 ```
 
 Runtime command-WAL segment growth is bounded by rotating the active segment
-before an append would exceed `CommandWALSegmentTargetBytes`. That target is
-separate from `WALMaxSegmentBytes`, which remains a per-frame safety cap. A
+before an append would exceed the effective logical rotation target
+(`CommandWALSegmentTargetBytes`, clamped to `WALMaxSegmentBytes` when a smaller
+positive `WALMaxSegmentBytes` is configured, or set to `WALMaxSegmentBytes`
+when `CommandWALSegmentTargetBytes <= 0` and `WALMaxSegmentBytes > 0`). That
+logical target is separate from the per-frame safety cap:
+`commitlog.EffectiveMaxFrameSize(WALMaxSegmentBytes)` retains the 64 MiB
+per-frame cap when `WALMaxSegmentBytes` is in `[64 KiB, 64 MiB)` so single
+batches larger than the rotation target flush into a fresh segment and rotate
+immediately instead of failing with `ErrRecordTooLarge`, while values `< 64 KiB`
+or `>= 64 MiB` remain exact per-frame caps. A
 checkpoint boundary should rotate a non-empty active command-WAL segment before
 publishing `AppliedLSN`, then clean only segments whose max LSN is covered by
 the durable checkpointed state. In cached command-WAL mode, `MaxWALBytes`
