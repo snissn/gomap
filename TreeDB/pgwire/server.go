@@ -59,12 +59,11 @@ type Server struct {
 	baseCtx  context.Context
 	cancelFn context.CancelFunc
 
-	mu             sync.Mutex
-	ln             net.Listener
-	unixSocketPath string
-	closed         bool
-	conns          map[net.Conn]struct{}
-	backends       map[backendKey]*connHandler
+	mu       sync.Mutex
+	ln       net.Listener
+	closed   bool
+	conns    map[net.Conn]struct{}
+	backends map[backendKey]*connHandler
 
 	wg        sync.WaitGroup
 	closeOnce sync.Once
@@ -108,7 +107,19 @@ func New(mgr *collections.CollectionManager, cfg Config) *Server {
 
 // Listen creates a TCP or Unix domain socket listener. For Unix sockets, any
 // stale socket file at addr is safely removed only if it is actually a socket.
+// A Server supports at most one active listener.
 func (s *Server) Listen(network, addr string) (net.Listener, error) {
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return nil, net.ErrClosed
+	}
+	if s.ln != nil {
+		s.mu.Unlock()
+		return nil, errors.New("pgwire: server is already listening")
+	}
+	s.mu.Unlock()
+
 	switch network {
 	case "tcp", "tcp4", "tcp6":
 	case "unix":
@@ -146,15 +157,14 @@ func (s *Server) Listen(network, addr string) (net.Listener, error) {
 	if s.closed {
 		s.mu.Unlock()
 		_ = ln.Close()
-		if network == "unix" {
-			_ = os.Remove(addr)
-		}
 		return nil, net.ErrClosed
 	}
-	s.ln = ln
-	if network == "unix" {
-		s.unixSocketPath = addr
+	if s.ln != nil {
+		s.mu.Unlock()
+		_ = ln.Close()
+		return nil, errors.New("pgwire: server is already listening")
 	}
+	s.ln = ln
 	s.mu.Unlock()
 	return ln, nil
 }
@@ -188,6 +198,9 @@ func (s *Server) Serve(ln net.Listener) error {
 	}
 	if s.ln == nil {
 		s.ln = ln
+	} else if s.ln != ln {
+		s.mu.Unlock()
+		return errors.New("pgwire: server is already serving a different listener")
 	}
 	s.mu.Unlock()
 
@@ -220,8 +233,7 @@ func (s *Server) Serve(ln net.Listener) error {
 }
 
 // Close stops accepting new connections, cancels active queries, closes all
-// active client connections, waits for handler goroutines to drain, and cleans up
-// any created Unix domain socket file.
+// active client connections, and waits for handler goroutines to drain.
 func (s *Server) Close() error {
 	var firstErr error
 	s.closeOnce.Do(func() {
@@ -230,8 +242,6 @@ func (s *Server) Close() error {
 		s.mu.Lock()
 		s.closed = true
 		ln := s.ln
-		sockPath := s.unixSocketPath
-		s.unixSocketPath = ""
 		conns := make([]net.Conn, 0, len(s.conns))
 		for c := range s.conns {
 			conns = append(conns, c)
@@ -258,11 +268,6 @@ func (s *Server) Close() error {
 		if s.ownsDB && s.db != nil {
 			if err := s.db.Close(); err != nil && firstErr == nil {
 				firstErr = err
-			}
-		}
-		if sockPath != "" {
-			if fi, err := os.Lstat(sockPath); err == nil && fi.Mode()&os.ModeSocket != 0 {
-				_ = os.Remove(sockPath)
 			}
 		}
 	})
@@ -437,6 +442,7 @@ type portal struct {
 	cols      []colDesc
 	rows      *stdsql.Rows
 	rowsSent  int64
+	completed bool
 	rowCancel context.CancelFunc
 }
 
@@ -461,8 +467,9 @@ type connHandler struct {
 	pid        int32
 	secret     int32
 
-	txState       byte // 'I' idle, 'T' in txn, 'E' failed txn
-	skipUntilSync bool
+	txState             byte // 'I' idle, 'T' in txn, 'E' failed txn
+	skipUntilSync       bool
+	discardTrailingCopy bool
 
 	params  map[string]string
 	session map[string]string
@@ -501,12 +508,20 @@ func (c *connHandler) cancelActiveQuery() {
 	}
 }
 
-func (c *connHandler) cleanup() {
-	c.cancelActiveQuery()
-	for _, p := range c.portals {
+func (c *connHandler) closeAllPortals() {
+	for name, p := range c.portals {
 		p.closeRows()
+		delete(c.portals, name)
 	}
 	c.unnamedPortal.closeRows()
+	c.unnamedPortal.ps = nil
+	c.unnamedPortal.rowsSent = 0
+	c.unnamedPortal.completed = false
+}
+
+func (c *connHandler) cleanup() {
+	c.cancelActiveQuery()
+	c.closeAllPortals()
 	for _, ps := range c.stmts {
 		if ps.stmt != nil {
 			_ = ps.stmt.Close()
@@ -576,22 +591,31 @@ func (c *connHandler) runLoop() {
 				}
 			case msgSync:
 				c.skipUntilSync = false
+				if c.tx == nil {
+					c.closeAllPortals()
+				}
 				if err := c.wc.writeReadyForQuery(c.txState); err != nil {
 					return
 				}
 				if err := c.wc.flush(); err != nil {
 					return
 				}
-			case msgQuery:
-				// Simple query resets extended-query skip state.
-				c.skipUntilSync = false
-				if err := c.handleSimpleQuery(payload); err != nil {
-					return
-				}
 			default:
-				// Ignore all extended messages until Sync.
+				// Ignore all messages (including Query and COPY frames) until Sync.
 			}
 			continue
+		}
+
+		if c.discardTrailingCopy {
+			switch msgType {
+			case msgCopyData:
+				continue
+			case msgCopyDone, msgCopyFail:
+				c.discardTrailingCopy = false
+				continue
+			default:
+				c.discardTrailingCopy = false
+			}
 		}
 
 		switch msgType {
@@ -624,6 +648,9 @@ func (c *connHandler) runLoop() {
 				return
 			}
 		case msgSync:
+			if c.tx == nil {
+				c.closeAllPortals()
+			}
 			if err := c.commitImplicitTx(); err != nil {
 				pgErr := MapError(err)
 				if werr := c.wc.writeErrorResponse(pgErr.Code, pgErr.Message); werr != nil {
@@ -637,13 +664,14 @@ func (c *connHandler) runLoop() {
 				return
 			}
 		default:
-			if err := c.wc.writeErrorResponse(SQLStateProtocolViolation, fmt.Sprintf("unsupported message type %q", msgType)); err != nil {
-				return
+			err := &PGError{Code: SQLStateProtocolViolation, Message: fmt.Sprintf("unsupported message type %q", msgType)}
+			if c.implicitTx != nil {
+				if werr := c.failExtended(err); werr != nil {
+					return
+				}
+				continue
 			}
-			if err := c.wc.writeReadyForQuery(c.txState); err != nil {
-				return
-			}
-			if err := c.wc.flush(); err != nil {
+			if werr := c.failSimple(err); werr != nil {
 				return
 			}
 		}
@@ -651,6 +679,9 @@ func (c *connHandler) runLoop() {
 }
 
 func (c *connHandler) failExtended(err error) error {
+	if c.tx == nil {
+		c.closeAllPortals()
+	}
 	c.rollbackImplicitTx()
 	if c.txState == 'T' {
 		c.txState = 'E'
@@ -696,6 +727,7 @@ func (c *connHandler) handleSimpleQuery(payload []byte) error {
 		return c.failSimple(errMultiStatement)
 	}
 	if c.implicitTx != nil {
+		c.closeAllPortals()
 		if err := c.commitImplicitTx(); err != nil {
 			return c.failSimple(err)
 		}
@@ -722,7 +754,7 @@ func (c *connHandler) handleSimpleQuery(payload []byte) error {
 
 	// COPY ... FROM STDIN
 	if isCopyStatement(trimmed) {
-		n, err := c.handleCopy(ctx, trimmed)
+		n, err := c.handleCopy(ctx, trimmed, false)
 		if err != nil {
 			return c.failSimple(err)
 		}
@@ -971,6 +1003,7 @@ func (c *connHandler) handleBind(payload []byte) error {
 		p.name = ""
 		p.ps = ps
 		p.rowsSent = 0
+		p.completed = false
 	} else {
 		if old, exists := c.portals[portalName]; exists {
 			old.closeRows()
@@ -1123,12 +1156,7 @@ func (c *connHandler) handleExecute(payload []byte) error {
 		if c.txState == 'E' {
 			return c.failExtended(ErrInFailedTxn)
 		}
-		if c.implicitTx != nil {
-			if err := c.commitImplicitTx(); err != nil {
-				return c.failExtended(err)
-			}
-		}
-		n, err := c.handleCopy(ctx, ps.rawSQL)
+		n, err := c.handleCopy(ctx, ps.rawSQL, true)
 		if err != nil {
 			return c.failExtended(err)
 		}
@@ -1154,6 +1182,12 @@ func (c *connHandler) handleExecute(payload []byte) error {
 	case stmtKindQuery:
 		if c.txState == 'E' {
 			return c.failExtended(ErrInFailedTxn)
+		}
+		if p.completed {
+			if ps.tagHasCount {
+				return c.wc.writeCommandCompleteCount(ps.tag, 0)
+			}
+			return c.wc.writeCommandComplete(ps.tag)
 		}
 		if p.rows == nil {
 			// Use a portal-scoped context (not the per-Execute ctx) so rows remain
@@ -1202,6 +1236,7 @@ func (c *connHandler) handleExecute(payload []byte) error {
 		}
 		rowErr := p.rows.Err()
 		p.closeRows()
+		p.completed = true
 		if rowErr != nil {
 			return c.failExtended(rowErr)
 		}
@@ -1215,21 +1250,13 @@ func (c *connHandler) handleExecute(payload []byte) error {
 			return c.failExtended(ErrInFailedTxn)
 		}
 		startedImplicit := false
-		if c.tx == nil {
-			if isDMLAST(ps.ast) {
-				if c.implicitTx == nil {
-					if err := c.ensureImplicitTx(); err != nil {
-						if !errors.Is(err, tdbsql.ErrTransactionsUnsupported) {
-							return c.failExtended(err)
-						}
-					} else {
-						startedImplicit = true
-					}
-				}
-			} else if c.implicitTx != nil {
-				if err := c.commitImplicitTx(); err != nil {
+		if c.tx == nil && isDMLAST(ps.ast) && c.implicitTx == nil {
+			if err := c.ensureImplicitTx(); err != nil {
+				if !errors.Is(err, tdbsql.ErrTransactionsUnsupported) {
 					return c.failExtended(err)
 				}
+			} else {
+				startedImplicit = true
 			}
 		}
 		res, err := c.execPrepared(ctx, ps, p.args)
@@ -1651,6 +1678,7 @@ func (c *connHandler) tryHandleTxnControl(ctx context.Context, s string) (bool, 
 		if err := parseEndTxOptions(toks[1:]); err != nil {
 			return true, err
 		}
+		c.closeAllPortals()
 		if c.txState == 'E' {
 			// Per PG spec, COMMIT in a failed transaction rolls back and returns ROLLBACK tag.
 			if c.tx != nil {
@@ -1679,6 +1707,7 @@ func (c *connHandler) tryHandleTxnControl(ctx context.Context, s string) (bool, 
 		if err := parseEndTxOptions(toks[1:]); err != nil {
 			return true, err
 		}
+		c.closeAllPortals()
 		if c.tx != nil {
 			_ = c.tx.Rollback()
 			c.tx = nil

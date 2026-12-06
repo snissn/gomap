@@ -35,9 +35,9 @@ passed) to `stdout` and shuts down cleanly on `SIGINT` or `SIGTERM`.
 | `-dir` | `./treedb-pgwire-data` | TreeDB data directory |
 | `-network` | `tcp` | Listen network: `tcp` or `unix` |
 | `-addr` | `127.0.0.1:5432` | Listen address (`host:port` for `tcp`, socket path for `unix`) |
-| `-durability` | `durable` | Durability profile: `durable` (`ProfileCommandWALDurable`), `relaxed` (`ProfileCommandWALRelaxed`), or `fast` (benchmark-only `ProfileNoWALFast` / compatibility alias `ProfileFast`) |
+| `-durability` | `durable` | Durability profile: `durable` (synchronous fsync-on-commit without Command WAL, supporting row/document tables and `CREATE INDEX`/`DROP INDEX`), `command-wal-durable` (`ProfileCommandWALDurable`, required for `column` engine tables), `relaxed` (`DurabilityWALOnRelaxed`), or `fast` (benchmark-only `ProfileNoWALFast` / compatibility alias `ProfileFast`) |
 | `-format` | `template-v1` | Default document format for auto-created document tables: `template-v1`, `json`, or `bson` |
-| `-default-engine` | `document` | Default `CREATE TABLE` storage engine when `ENGINE = ...` is omitted: `document`, `row`, `column`, `hybrid`, or `vector` |
+| `-default-engine` | `document` | Default `CREATE TABLE` storage engine when `ENGINE = ...` is omitted: `document`, `row`, `column` (requires `-durability command-wal-durable`), `hybrid`, or `vector` |
 | `-max-frame-bytes` | `67108864` (64 MiB) | Maximum incoming PG wire frame length guard |
 
 ## Connecting with `psql`
@@ -124,7 +124,14 @@ func main() {
 
 ## Fail-Closed Boundaries & Non-Goals
 
-- TLS and SCRAM-SHA-256 authentication are not implemented (`SSLRequest` replies `'N'`).
+- **No client authentication or transport encryption**: the server does not
+  authenticate clients — it replies `AuthenticationOk` to `StartupMessage`
+  without checking credentials, and declines `SSLRequest`/`GSSENCRequest` with
+  `'N'`. Anyone who can connect to the listener can issue SQL against the
+  configured database. Run `treedb-pgwire` only on a trusted loopback interface
+  (`127.0.0.1`), a permission-restricted Unix domain socket directory, or
+  behind an authenticated TLS-terminating proxy; **do not expose the listener
+  directly to an untrusted network**.
 - `COPY ... TO STDOUT` and `FORMAT csv` fail closed with SQLSTATE `0A000`.
 - Savepoints (`ROLLBACK TO SAVEPOINT`) fail closed with SQLSTATE `0A000`.
 - Full `pg_catalog` and `information_schema` emulation is out of scope.

@@ -153,6 +153,9 @@ func MapError(err error) *PGError {
 		errors.Is(err, collections.ErrTxnUnsupportedSchema) {
 		return &PGError{Code: SQLStateFeatureNotSupported, Message: err.Error()}
 	}
+	if errors.Is(err, collections.ErrCommitAmbiguous) {
+		return &PGError{Code: SQLStateInternalError, Message: fmt.Sprintf("commit outcome ambiguous: %v", err)}
+	}
 	if errors.Is(err, collections.ErrTxnConflict) {
 		return &PGError{Code: SQLStateSerializationFailure, Message: err.Error()}
 	}
@@ -744,7 +747,19 @@ func decodeParamBinary(data []byte, oid uint32) (any, error) {
 func decodeParamText(data []byte, oid uint32) (any, error) {
 	s := string(data)
 	switch oid {
-	case OIDInt8, OIDInt4, OIDInt2:
+	case OIDInt2:
+		v, err := strconv.ParseInt(strings.TrimSpace(s), 10, 16)
+		if err != nil {
+			return nil, &PGError{Code: SQLStateInvalidTextRepr, Message: fmt.Sprintf("invalid input syntax for type smallint: %q", s)}
+		}
+		return v, nil
+	case OIDInt4:
+		v, err := strconv.ParseInt(strings.TrimSpace(s), 10, 32)
+		if err != nil {
+			return nil, &PGError{Code: SQLStateInvalidTextRepr, Message: fmt.Sprintf("invalid input syntax for type integer: %q", s)}
+		}
+		return v, nil
+	case OIDInt8:
 		v, err := strconv.ParseInt(strings.TrimSpace(s), 10, 64)
 		if err != nil {
 			return nil, &PGError{Code: SQLStateInvalidTextRepr, Message: fmt.Sprintf("invalid input syntax for type bigint: %q", s)}

@@ -1747,7 +1747,9 @@ func TestPGWire_CopyExtendedIgnoresSync(t *testing.T) {
 		t.Fatalf("row mismatch: got (%q, %q), want (1, hello)", res.rows[0][0], res.rows[0][1])
 	}
 
-	// 2. Drain path must also ignore queued Sync after a COPY parse error.
+	// 2. After a COPY parse error, ErrorResponse is sent immediately before CopyDone;
+	// the first Sync ends skipUntilSync, trailing pipelined COPY frames are discarded,
+	// and the second Sync returns ReadyForQuery cleanly.
 	c.writeParse("copy_sync_err", "COPY cp_ext_sync FROM STDIN (FORMAT text)", nil)
 	c.writeBind("", "copy_sync_err", nil, nil, nil)
 	c.writeExecute("", 0)
@@ -1771,6 +1773,7 @@ func TestPGWire_CopyExtendedIgnoresSync(t *testing.T) {
 	if pgErr := parseErrorPayload(payload); pgErr.Code != SQLStateInvalidTextRepr {
 		t.Fatalf("expected SQLSTATE %s on malformed COPY data, got %v", SQLStateInvalidTextRepr, pgErr)
 	}
+	expectReady(t, c, 'I')
 	expectReady(t, c, 'I')
 
 	if res := c.simpleQuery(`SELECT COUNT(*) FROM cp_ext_sync`); res.err != nil || len(res.rows) != 1 || string(res.rows[0][0]) != "1" {

@@ -19,9 +19,14 @@ import (
 )
 
 const (
-	copyBatchSize         = 2000
-	copyAtomicBufferLimit = 4000
+	copyInitialCap = 2000
 )
+
+// copyMaxAtomicRows bounds the number of rows staged in memory for a single
+// atomic COPY ... FROM STDIN import before publication. Rows are never
+// published mid-stream; imports exceeding this limit fail closed before
+// writing any rows.
+var copyMaxAtomicRows = 100000
 
 var pgCopyBinarySignature = []byte("PGCOPY\n\xff\r\n\x00")
 
@@ -207,12 +212,12 @@ func isWordStart(b byte) bool {
 	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_'
 }
 
-func (c *connHandler) handleCopy(ctx context.Context, sqlStr string) (int64, error) {
+func (c *connHandler) handleCopy(ctx context.Context, sqlStr string, extended bool) (int64, error) {
 	if err := ctx.Err(); err != nil {
 		return 0, err
 	}
-	if c.tx != nil || c.txState == 'T' {
-		return 0, fmt.Errorf("COPY inside an explicit transaction: %w", tdbsql.ErrTransactionsUnsupported)
+	if c.tx != nil || c.implicitTx != nil || c.txState == 'T' {
+		return 0, fmt.Errorf("COPY inside a transaction: %w", tdbsql.ErrTransactionsUnsupported)
 	}
 	if c.srv.mgr == nil {
 		return 0, &PGError{Code: SQLStateFeatureNotSupported, Message: "COPY requires a CollectionManager"}
@@ -229,9 +234,9 @@ func (c *connHandler) handleCopy(ctx context.Context, sqlStr string) (int64, err
 	schema := meta.Options.RowSchema
 
 	if schema != nil {
-		return c.handleCopyRowSchema(ctx, col, schema, spec)
+		return c.handleCopyRowSchema(ctx, col, schema, spec, extended)
 	}
-	return c.handleCopyDocument(ctx, col, spec)
+	return c.handleCopyDocument(ctx, col, spec, extended)
 }
 
 type rowCopyMapping struct {
@@ -298,7 +303,7 @@ func buildRowCopyMapping(table string, schema *collections.RowSchema, explicitCo
 	return m, nil
 }
 
-func (c *connHandler) handleCopyRowSchema(ctx context.Context, col *collections.Collection, schema *collections.RowSchema, spec *copySpec) (int64, error) {
+func (c *connHandler) handleCopyRowSchema(ctx context.Context, col *collections.Collection, schema *collections.RowSchema, spec *copySpec, extended bool) (int64, error) {
 	mapping, err := buildRowCopyMapping(spec.table, schema, spec.columns)
 	if err != nil {
 		return 0, err
@@ -322,94 +327,54 @@ func (c *connHandler) handleCopyRowSchema(ctx context.Context, col *collections.
 
 	stream, stopCancel := newCopyDataReader(ctx, c.wc, c.nc)
 	defer stopCancel()
-	ids := make([][]byte, 0, copyBatchSize)
-	rows := make([][]collections.RowValue, 0, copyBatchSize)
-	var committedIDs [][]byte
-	committed := false
-	defer func() {
-		if !committed && len(committedIDs) > 0 {
-			rollbackCopyIDs(col, committedIDs)
-		}
-	}()
-	var totalRows int64
+	ids := make([][]byte, 0, copyInitialCap)
+	rows := make([][]collections.RowValue, 0, copyInitialCap)
+	maxRows := copyMaxAtomicRows
 
-	flushChunk := func(n int) error {
-		if n > len(rows) {
-			n = len(rows)
-		}
-		if n == 0 {
-			return nil
-		}
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		for start := 0; start < n; start += copyBatchSize {
-			end := start + copyBatchSize
-			if end > n {
-				end = n
+	stageRow := func(id []byte, vals []collections.RowValue) error {
+		if len(rows) >= maxRows {
+			return &PGError{
+				Code:    SQLStateProgramLimitExceeded,
+				Message: fmt.Sprintf("COPY exceeds maximum atomic import limit (%d rows)", maxRows),
 			}
-			if _, err := col.InsertRowBatch(ids[start:end], rows[start:end]); err != nil {
-				return MapError(err)
-			}
-			committedIDs = append(committedIDs, ids[start:end]...)
-			totalRows += int64(end - start)
 		}
-		rem := len(rows) - n
-		copy(ids[:rem], ids[n:])
-		clear(ids[rem:])
-		ids = ids[:rem]
-		copy(rows[:rem], rows[n:])
-		clear(rows[rem:])
-		rows = rows[:rem]
+		ids = append(ids, id)
+		rows = append(rows, vals)
 		return nil
 	}
 
 	var parseErr error
 	if spec.binary {
-		parseErr = readCopyBinaryRows(stream, mapping, func(id []byte, vals []collections.RowValue) error {
-			ids = append(ids, id)
-			rows = append(rows, vals)
-			if len(rows) >= copyAtomicBufferLimit {
-				return flushChunk(copyBatchSize)
-			}
-			return nil
-		})
+		parseErr = readCopyBinaryRows(stream, mapping, stageRow)
 	} else {
-		parseErr = readCopyTextRows(stream, mapping, func(id []byte, vals []collections.RowValue) error {
-			ids = append(ids, id)
-			rows = append(rows, vals)
-			if len(rows) >= copyAtomicBufferLimit {
-				return flushChunk(copyBatchSize)
-			}
-			return nil
-		})
+		parseErr = readCopyTextRows(stream, c.srv.cfg.MaxFrameBytes, mapping, stageRow)
 	}
 
 	if parseErr != nil {
-		// Drain any remaining CopyData frames until CopyDone/CopyFail so the protocol stays in sync,
-		// unless COPY was canceled (the producer may be stalled and never send CopyDone).
-		if !stream.canceled && ctx.Err() == nil {
-			if drainErr := stream.drainToEnd(); drainErr != nil {
-				return 0, drainErr
-			}
+		// Return immediately so the caller sends and flushes ErrorResponse before
+		// waiting on any further producer messages. Mark any already-pipelined
+		// trailing COPY frames for discard in runLoop.
+		if !stream.done {
+			c.discardTrailingCopy = true
 		}
 		return 0, parseErr
 	}
-	// Ensure we consumed CopyDone cleanly.
+	// Ensure we consumed CopyDone cleanly (transport EOF without CopyDone aborts).
 	if err := stream.waitDone(); err != nil {
 		return 0, err
 	}
 	if err := ctx.Err(); err != nil {
 		return 0, err
 	}
-	if err := flushChunk(len(rows)); err != nil {
-		return 0, err
+	if len(rows) > 0 {
+		if _, err := col.InsertRowBatch(ids, rows); err != nil {
+			return 0, MapError(err)
+		}
 	}
-	committed = true
-	return totalRows, nil
+	return int64(len(rows)), nil
 }
 
-func (c *connHandler) handleCopyDocument(ctx context.Context, col *collections.Collection, spec *copySpec) (int64, error) {
+func (c *connHandler) handleCopyDocument(ctx context.Context, col *collections.Collection, spec *copySpec, extended bool) (int64, error) {
 	if len(spec.columns) == 0 {
 		return 0, &PGError{Code: SQLStateSyntaxError, Message: "COPY into document table requires an explicit column list"}
 	}
@@ -436,67 +401,19 @@ func (c *connHandler) handleCopyDocument(ctx context.Context, col *collections.C
 
 	stream, stopCancel := newCopyDataReader(ctx, c.wc, c.nc)
 	defer stopCancel()
-	ids := make([][]byte, 0, copyBatchSize)
-	docs := make([][]byte, 0, copyBatchSize)
-	var committedIDs [][]byte
-	committed := false
-	defer func() {
-		if !committed && len(committedIDs) > 0 {
-			rollbackCopyIDs(col, committedIDs)
-		}
-	}()
-	var totalRows int64
+	ids := make([][]byte, 0, copyInitialCap)
+	docs := make([][]byte, 0, copyInitialCap)
+	maxRows := copyMaxAtomicRows
 
-	flushChunk := func(n int) error {
-		if n > len(docs) {
-			n = len(docs)
-		}
-		if n == 0 {
-			return nil
-		}
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		for start := 0; start < n; start += copyBatchSize {
-			end := start + copyBatchSize
-			if end > n {
-				end = n
-			}
-			var insertedIDs [][]byte
-			var err error
-			if format == collections.DocumentFormatTemplateV1 {
-				var enc collections.TemplateV1Encoder
-				encoded := make([][]byte, end-start)
-				for i, rawJSON := range docs[start:end] {
-					b, encErr := enc.EncodeDocumentJSON(rawJSON)
-					if encErr != nil {
-						return MapError(encErr)
-					}
-					encoded[i] = b
-				}
-				insertedIDs, err = col.InsertBatchWithTemplateV1Encoder(ids[start:end], encoded, &enc)
-			} else {
-				insertedIDs, err = col.InsertBatch(ids[start:end], docs[start:end])
-			}
-			if err != nil {
-				return MapError(err)
-			}
-			committedIDs = append(committedIDs, insertedIDs...)
-			totalRows += int64(end - start)
-		}
-		rem := len(docs) - n
-		copy(ids[:rem], ids[n:])
-		clear(ids[rem:])
-		ids = ids[:rem]
-		copy(docs[:rem], docs[n:])
-		clear(docs[rem:])
-		docs = docs[:rem]
-		return nil
-	}
-
-	parseErr := readCopyTextLines(stream, func(fields []copyTextField) error {
+	parseErr := readCopyTextLines(stream, c.srv.cfg.MaxFrameBytes, func(fields []copyTextField) error {
 		if len(fields) != numCols {
 			return &PGError{Code: SQLStateInvalidTextRepr, Message: fmt.Sprintf("COPY expected %d columns, got %d", numCols, len(fields))}
+		}
+		if len(docs) >= maxRows {
+			return &PGError{
+				Code:    SQLStateProgramLimitExceeded,
+				Message: fmt.Sprintf("COPY exceeds maximum atomic import limit (%d rows)", maxRows),
+			}
 		}
 		var id []byte
 		docMap := make(map[string]any, numCols)
@@ -529,17 +446,12 @@ func (c *connHandler) handleCopyDocument(ctx context.Context, col *collections.C
 		}
 		ids = append(ids, id)
 		docs = append(docs, raw)
-		if len(docs) >= copyAtomicBufferLimit {
-			return flushChunk(copyBatchSize)
-		}
 		return nil
 	})
 
 	if parseErr != nil {
-		if !stream.canceled && ctx.Err() == nil {
-			if drainErr := stream.drainToEnd(); drainErr != nil {
-				return 0, drainErr
-			}
+		if !stream.done {
+			c.discardTrailingCopy = true
 		}
 		return 0, parseErr
 	}
@@ -549,21 +461,27 @@ func (c *connHandler) handleCopyDocument(ctx context.Context, col *collections.C
 	if err := ctx.Err(); err != nil {
 		return 0, err
 	}
-	if err := flushChunk(len(docs)); err != nil {
-		return 0, err
-	}
-	committed = true
-	return totalRows, nil
-}
-
-func rollbackCopyIDs(col *collections.Collection, committedIDs [][]byte) {
-	for start := 0; start < len(committedIDs); start += copyBatchSize {
-		end := start + copyBatchSize
-		if end > len(committedIDs) {
-			end = len(committedIDs)
+	if len(docs) > 0 {
+		var err error
+		if format == collections.DocumentFormatTemplateV1 {
+			var enc collections.TemplateV1Encoder
+			encoded := make([][]byte, len(docs))
+			for i, rawJSON := range docs {
+				b, encErr := enc.EncodeDocumentJSON(rawJSON)
+				if encErr != nil {
+					return 0, MapError(encErr)
+				}
+				encoded[i] = b
+			}
+			_, err = col.InsertBatchWithTemplateV1Encoder(ids, encoded, &enc)
+		} else {
+			_, err = col.InsertBatch(ids, docs)
 		}
-		_, _ = col.DeleteBatch(committedIDs[start:end])
+		if err != nil {
+			return 0, MapError(err)
+		}
 	}
+	return int64(len(docs)), nil
 }
 
 // copyDataReader presents a contiguous io.Reader over a sequence of PG CopyData ('d')
@@ -702,6 +620,11 @@ func (r *copyDataReader) waitDone() error {
 	for !r.done {
 		err := r.nextFrame()
 		if err == io.EOF {
+			if !r.done {
+				r.failed = true
+				r.failErr = &PGError{Code: SQLStateProtocolViolation, Message: "unexpected EOF during COPY before CopyDone"}
+				return r.failErr
+			}
 			return r.checkCanceled()
 		}
 		if err != nil {
@@ -711,38 +634,6 @@ func (r *copyDataReader) waitDone() error {
 		r.cur = nil
 	}
 	return r.checkCanceled()
-}
-
-func (r *copyDataReader) drainToEnd() error {
-	if r.done || r.canceled {
-		return nil
-	}
-	r.cur = nil
-	for !r.done {
-		if err := r.checkCanceled(); err != nil {
-			return err
-		}
-		msgType, _, err := r.wc.readMessage()
-		if err != nil {
-			if r.ctx != nil && r.ctx.Err() != nil {
-				if r.nc != nil {
-					_ = r.nc.SetReadDeadline(time.Time{})
-				}
-				return r.checkCanceled()
-			}
-			return err
-		}
-		switch msgType {
-		case msgCopyData, msgFlush, msgSync:
-			continue
-		case msgCopyDone, msgCopyFail:
-			r.done = true
-			return nil
-		default:
-			return &PGError{Code: SQLStateProtocolViolation, Message: fmt.Sprintf("unexpected message %q while draining COPY IN", msgType)}
-		}
-	}
-	return nil
 }
 
 func readCopyBinaryRows(r io.Reader, m *rowCopyMapping, emit func(id []byte, vals []collections.RowValue) error) error {
@@ -775,10 +666,7 @@ func readCopyBinaryRows(r io.Reader, m *rowCopyMapping, emit func(id []byte, val
 
 	for {
 		if _, err := io.ReadFull(r, countBuf[:]); err != nil {
-			if err == io.EOF {
-				return nil
-			}
-			return wrapCopyReadErr(err, "unexpected EOF reading COPY tuple column count")
+			return wrapCopyReadErr(err, "unexpected EOF reading COPY binary trailer")
 		}
 		nFields := int(int16(binary.BigEndian.Uint16(countBuf[:])))
 		if nFields == -1 {
@@ -902,10 +790,10 @@ type copyTextField struct {
 	isNull bool
 }
 
-func readCopyTextRows(r io.Reader, m *rowCopyMapping, emit func(id []byte, vals []collections.RowValue) error) error {
+func readCopyTextRows(r io.Reader, maxRecordBytes int, m *rowCopyMapping, emit func(id []byte, vals []collections.RowValue) error) error {
 	numCopyCols := len(m.copyToSchemaIdx)
 	numSchemaCols := len(m.schema.Columns)
-	return readCopyTextLines(r, func(fields []copyTextField) error {
+	return readCopyTextLines(r, maxRecordBytes, func(fields []copyTextField) error {
 		if len(fields) != numCopyCols {
 			return &PGError{Code: SQLStateInvalidTextRepr, Message: fmt.Sprintf("COPY text row has %d fields, expected %d", len(fields), numCopyCols)}
 		}
@@ -944,10 +832,14 @@ func readCopyTextRows(r io.Reader, m *rowCopyMapping, emit func(id []byte, vals 
 	})
 }
 
-func readCopyTextLines(r io.Reader, emit func(fields []copyTextField) error) error {
+func readCopyTextLines(r io.Reader, maxRecordBytes int, emit func(fields []copyTextField) error) error {
+	if maxRecordBytes <= 0 {
+		maxRecordBytes = DefaultMaxFrameBytes
+	}
 	var buf bytes.Buffer
 	chunk := make([]byte, 16*1024)
 	var fields []copyTextField
+	scanPos := 0
 
 	processLine := func(line []byte) (stop bool, err error) {
 		if len(line) > 0 && line[len(line)-1] == '\r' {
@@ -966,13 +858,28 @@ func readCopyTextLines(r io.Reader, emit func(fields []copyTextField) error) err
 			buf.Write(chunk[:n])
 			for {
 				b := buf.Bytes()
-				nl := bytes.IndexByte(b, '\n')
-				if nl < 0 {
+				rel := bytes.IndexByte(b[scanPos:], '\n')
+				if rel < 0 {
+					scanPos = len(b)
+					if len(b) > maxRecordBytes {
+						return &PGError{
+							Code:    SQLStateProgramLimitExceeded,
+							Message: fmt.Sprintf("COPY text record exceeds maximum size (%d bytes)", maxRecordBytes),
+						}
+					}
 					break
+				}
+				nl := scanPos + rel
+				if nl > maxRecordBytes {
+					return &PGError{
+						Code:    SQLStateProgramLimitExceeded,
+						Message: fmt.Sprintf("COPY text record exceeds maximum size (%d bytes)", maxRecordBytes),
+					}
 				}
 				line := b[:nl]
 				stop, perr := processLine(line)
 				buf.Next(nl + 1)
+				scanPos = 0
 				if perr != nil {
 					return perr
 				}
@@ -983,6 +890,12 @@ func readCopyTextLines(r io.Reader, emit func(fields []copyTextField) error) err
 		}
 		if err == io.EOF {
 			if buf.Len() > 0 {
+				if buf.Len() > maxRecordBytes {
+					return &PGError{
+						Code:    SQLStateProgramLimitExceeded,
+						Message: fmt.Sprintf("COPY text record exceeds maximum size (%d bytes)", maxRecordBytes),
+					}
+				}
 				if _, perr := processLine(buf.Bytes()); perr != nil {
 					return perr
 				}
