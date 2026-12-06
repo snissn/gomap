@@ -5,7 +5,16 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"math/bits"
+	"unsafe"
+
+	"github.com/snissn/gomap/TreeDB/internal/vectorops"
 )
+
+// columnHNSWPreparedTraversalBitsetMaxRows caps the L1D-resident bitset visited
+// fast path at 262,144 rows (32 KiB). Larger graphs fall back to generation-
+// stamped uint16 visitMarks to avoid per-query clear() cost.
+const columnHNSWPreparedTraversalBitsetMaxRows = 262144
 
 var errColumnHNSWPreparedTraversalScorePlaneUnavailable = errors.New("collections: hnsw prepared traversal score plane unavailable")
 
@@ -397,19 +406,68 @@ func (v *columnHNSWSearchPackPreparedView) searchCosinePreparedScorePlane(query 
 			return nil, *stats, err
 		}
 	}
-	visitMarks := scratch.visitMarks
-	visitEpoch := scratch.visitEpoch
-	visitMarks[entryOrdinal] = visitEpoch
+	useVisitBits := rowCount <= columnHNSWPreparedTraversalBitsetMaxRows
+	var visitBits []uint64
+	var visitMarks []uint16
+	var visitEpoch uint16
+	if useVisitBits {
+		visitBits = scratch.prepareVisitBits(rowCount)
+		visitBits[entryOrdinal>>6] |= uint64(1) << (uint(entryOrdinal) & 63)
+	} else {
+		visitMarks = scratch.visitMarks
+		if len(visitMarks) >= rowCount {
+			visitMarks = visitMarks[:rowCount:rowCount]
+		}
+		visitEpoch = scratch.visitEpoch
+		visitMarks[entryOrdinal] = visitEpoch
+	}
 	if err := v.scoreAndPushFrontierVisitedPreparedScorePlane(ctx, scorePlane, entryOrdinal, retainedCandidateLimit, admission, admissionEnabled, scratch, stats, &visitedCandidates); err != nil {
 		return nil, *stats, err
+	}
+	var layer0Offsets []uint64
+	var layer0Neighbors []uint32
+	hasDirectLayer0 := false
+	if len(v.adjacencyOffsetChunks) > 0 && len(v.adjacencyNeighborChunks) > 0 {
+		if len(v.adjacencyOffsetChunks[0].values) == 1 && len(v.adjacencyNeighborChunks[0].values) == 1 {
+			layer0Offsets = v.adjacencyOffsetChunks[0].values[0]
+			layer0Neighbors = v.adjacencyNeighborChunks[0].values[0]
+			hasDirectLayer0 = len(layer0Offsets) >= rowCount+1
+		}
+	} else if len(v.AdjacencyLayers) > 0 {
+		layer0Offsets = v.AdjacencyLayers[0].Offsets
+		layer0Neighbors = v.AdjacencyLayers[0].Neighbors
+		hasDirectLayer0 = len(layer0Offsets) >= rowCount+1
+	}
+	var layer0Expansions uint64
+	var layer0AdjacencyElems uint64
+	flushLayer0AdjacencyStats := func() {
+		if layer0Expansions == 0 || stats == nil {
+			return
+		}
+		stats.ExpansionFetches += layer0Expansions
+		stats.AdjacencyExpansions += layer0Expansions
+		stats.AdjacencyBytesRead += layer0AdjacencyElems * 4
+		switch v.status {
+		case columnHNSWSearchPackPreparedStatusDirect:
+			stats.AdjacencyDirectViews += layer0Expansions
+			stats.AdjacencyMmapDirectViews += layer0Expansions
+			stats.AdjacencyPreparedCSRDirectViews += layer0Expansions
+			stats.AdjacencyPreparedCSRMmapDirectViews += layer0Expansions
+		case columnHNSWSearchPackPreparedStatusHeap:
+			stats.AdjacencyHeapCopyTypedViews += layer0Expansions
+		}
+		layer0Expansions = 0
+		layer0AdjacencyElems = 0
 	}
 	nextSeed := 0
 	selectedSeed := 0
 	rowCount64 := uint64(rowCount)
+	rowCountU32 := uint32(rowCount)
 	traversalSteps := 0
 	for {
 		if ctx != nil && traversalSteps&63 == 0 {
 			if err := ctx.Err(); err != nil {
+				flushLayer0AdjacencyStats()
 				return nil, *stats, err
 			}
 		}
@@ -425,6 +483,7 @@ func (v *columnHNSWSearchPackPreparedView) searchCosinePreparedScorePlane(query 
 				for selectedSeed < admission.selectedSeedCount() {
 					if ctx != nil && selectedSeed&63 == 0 {
 						if err := ctx.Err(); err != nil {
+							flushLayer0AdjacencyStats()
 							return nil, *stats, err
 						}
 					}
@@ -434,12 +493,28 @@ func (v *columnHNSWSearchPackPreparedView) searchCosinePreparedScorePlane(query 
 					seed, seedOK = admission.selectedSeedAt(selectedSeed)
 					selectedSeed++
 					if !seedOK {
+						flushLayer0AdjacencyStats()
 						return nil, *stats, errColumnHNSWSearchPackSearchCandidateRows
 					}
-					if visitMarks[seed] != visitEpoch {
+					if useVisitBits {
+						if visitBits[seed>>6]&(uint64(1)<<(uint(seed)&63)) == 0 {
+							break
+						}
+					} else if visitMarks[seed] != visitEpoch {
 						break
 					}
 					seedOK = false
+				}
+			} else if useVisitBits {
+				if ctx == nil {
+					seed, seedOK = columnHNSWSearchPackNextCandidateSeedBitset(nextSeed, rowCount, visitBits)
+				} else {
+					var seedErr error
+					seed, seedOK, seedErr = columnHNSWSearchPackNextCandidateSeedBitsetWithContext(ctx, nextSeed, rowCount, visitBits)
+					if seedErr != nil {
+						flushLayer0AdjacencyStats()
+						return nil, *stats, seedErr
+					}
 				}
 			} else {
 				if ctx == nil {
@@ -448,6 +523,7 @@ func (v *columnHNSWSearchPackPreparedView) searchCosinePreparedScorePlane(query 
 					var seedErr error
 					seed, seedOK, seedErr = columnHNSWSearchPackNextCandidateSeedWithContext(ctx, nextSeed, rowCount, visitMarks, visitEpoch)
 					if seedErr != nil {
+						flushLayer0AdjacencyStats()
 						return nil, *stats, seedErr
 					}
 				}
@@ -456,11 +532,17 @@ func (v *columnHNSWSearchPackPreparedView) searchCosinePreparedScorePlane(query 
 				break
 			}
 			if seed < 0 || seed >= rowCount {
+				flushLayer0AdjacencyStats()
 				return nil, *stats, errColumnHNSWSearchPackSearchCandidateRows
 			}
 			nextSeed = seed + 1
-			visitMarks[seed] = visitEpoch
+			if useVisitBits {
+				visitBits[seed>>6] |= uint64(1) << (uint(seed) & 63)
+			} else {
+				visitMarks[seed] = visitEpoch
+			}
 			if err := v.scoreAndPushFrontierVisitedPreparedScorePlane(ctx, scorePlane, seed, retainedCandidateLimit, admission, admissionEnabled, scratch, stats, &visitedCandidates); err != nil {
+				flushLayer0AdjacencyStats()
 				return nil, *stats, err
 			}
 			continue
@@ -468,9 +550,37 @@ func (v *columnHNSWSearchPackPreparedView) searchCosinePreparedScorePlane(query 
 		if columnVectorGraphLayer0SearchShouldStop(candidate, scratch.top, retainedCandidateLimit) {
 			break
 		}
-		adjacency, err := v.adjacencyLayerForOrdinal(candidate.ordinal, 0, stats)
-		if err != nil {
-			return nil, *stats, err
+		var adjacency []uint32
+		if hasDirectLayer0 {
+			ord := candidate.ordinal
+			if uint(ord) >= uint(rowCount) {
+				flushLayer0AdjacencyStats()
+				return nil, *stats, fmt.Errorf("collections: hnsw_search_pack_v1 adjacency ordinal=%d layer=0 unavailable", ord)
+			}
+			start64, end64 := layer0Offsets[ord], layer0Offsets[ord+1]
+			if end64 < start64 || end64 > uint64(len(layer0Neighbors)) || end64 > uint64(math.MaxInt) {
+				flushLayer0AdjacencyStats()
+				return nil, *stats, fmt.Errorf("collections: hnsw_search_pack_v1 adjacency ordinal=%d layer=0 bounds invalid", ord)
+			}
+			adjacency = layer0Neighbors[start64:end64]
+			layer0Expansions++
+			layer0AdjacencyElems += uint64(len(adjacency))
+			// Prefetch the first cache line of the next frontier candidate's
+			// adjacency slice (1 PREFETCHT0 instruction to avoid LFB saturation).
+			if len(scratch.frontier) > 0 {
+				nextOrd := scratch.frontier[0].ordinal
+				if uint(nextOrd) < uint(rowCount) {
+					nextStart := layer0Offsets[nextOrd]
+					if nextStart < uint64(len(layer0Neighbors)) {
+						vectorops.PrefetchT0(unsafe.Pointer(&layer0Neighbors[nextStart]))
+					}
+				}
+			}
+		} else {
+			adjacency, err = v.adjacencyLayerForOrdinal(candidate.ordinal, 0, stats)
+			if err != nil {
+				return nil, *stats, err
+			}
 		}
 		if len(adjacency) == 0 {
 			continue
@@ -480,34 +590,85 @@ func (v *columnHNSWSearchPackPreparedView) searchCosinePreparedScorePlane(query 
 		}
 		if rowIDScorePlane != nil {
 			scratch.scoreTileRowIDs = ensureColumnVectorGraphNativeUint32Scratch(scratch.scoreTileRowIDs, len(adjacency))
-			tile := scratch.scoreTileRowIDs[:0]
-			for i, neighbor := range adjacency {
-				if ctx != nil && i&255 == 0 {
-					if err := ctx.Err(); err != nil {
-						return nil, *stats, err
+			var tile []uint32
+			if ctx == nil && rowCount64 <= math.MaxUint32 {
+				tileBuf := scratch.scoreTileRowIDs[:len(adjacency)]
+				tileLen := 0
+				if useVisitBits {
+					for i, neighbor := range adjacency {
+						if neighbor >= rowCountU32 {
+							flushLayer0AdjacencyStats()
+							return nil, *stats, fmt.Errorf("collections: hnsw_search_pack_v1 prepared traversal ordinal=%d adjacency[%d]=%d outside row_count=%d: %w", candidate.ordinal, i, neighbor, rowCount, errColumnVectorGraphAdjacencyOrdinalOutOfBounds)
+						}
+						wordIdx := neighbor >> 6
+						bit := uint64(1) << (neighbor & 63)
+						w := visitBits[wordIdx]
+						if w&bit != 0 {
+							continue
+						}
+						visitBits[wordIdx] = w | bit
+						tileBuf[tileLen] = neighbor
+						tileLen++
+					}
+				} else {
+					for i, neighbor := range adjacency {
+						if neighbor >= rowCountU32 {
+							flushLayer0AdjacencyStats()
+							return nil, *stats, fmt.Errorf("collections: hnsw_search_pack_v1 prepared traversal ordinal=%d adjacency[%d]=%d outside row_count=%d: %w", candidate.ordinal, i, neighbor, rowCount, errColumnVectorGraphAdjacencyOrdinalOutOfBounds)
+						}
+						if visitMarks[neighbor] == visitEpoch {
+							continue
+						}
+						visitMarks[neighbor] = visitEpoch
+						tileBuf[tileLen] = neighbor
+						tileLen++
 					}
 				}
-				if countLoopEdges && ctx != nil {
-					loopEdgeVisits++
+				tile = tileBuf[:tileLen]
+			} else {
+				tile = scratch.scoreTileRowIDs[:0]
+				for i, neighbor := range adjacency {
+					if ctx != nil && i&255 == 0 {
+						if err := ctx.Err(); err != nil {
+							flushLayer0AdjacencyStats()
+							return nil, *stats, err
+						}
+					}
+					if countLoopEdges && ctx != nil {
+						loopEdgeVisits++
+					}
+					if uint64(neighbor) >= rowCount64 {
+						flushLayer0AdjacencyStats()
+						return nil, *stats, fmt.Errorf("collections: hnsw_search_pack_v1 prepared traversal ordinal=%d adjacency[%d]=%d outside row_count=%d: %w", candidate.ordinal, i, neighbor, rowCount, errColumnVectorGraphAdjacencyOrdinalOutOfBounds)
+					}
+					neighborOrdinal := int(neighbor)
+					if useVisitBits {
+						wordIdx := neighbor >> 6
+						bit := uint64(1) << (neighbor & 63)
+						w := visitBits[wordIdx]
+						if w&bit != 0 {
+							continue
+						}
+						visitBits[wordIdx] = w | bit
+					} else {
+						if visitMarks[neighborOrdinal] == visitEpoch {
+							continue
+						}
+						visitMarks[neighborOrdinal] = visitEpoch
+					}
+					tile = append(tile, neighbor)
 				}
-				if uint64(neighbor) >= rowCount64 {
-					return nil, *stats, fmt.Errorf("collections: hnsw_search_pack_v1 prepared traversal ordinal=%d adjacency[%d]=%d outside row_count=%d: %w", candidate.ordinal, i, neighbor, rowCount, errColumnVectorGraphAdjacencyOrdinalOutOfBounds)
-				}
-				neighborOrdinal := int(neighbor)
-				if visitMarks[neighborOrdinal] == visitEpoch {
-					continue
-				}
-				visitMarks[neighborOrdinal] = visitEpoch
-				tile = append(tile, neighbor)
 			}
 			if len(tile) != 0 {
 				if !admissionEnabled {
 					scored, err := rowIDScorePlane.scoreAndPushFrontierVisitedRowIDsPrevalidated(tile, retainedCandidateLimit, scratch, stats)
 					if err != nil {
+						flushLayer0AdjacencyStats()
 						return nil, *stats, err
 					}
 					visitedCandidates += uint64(scored)
 				} else if err := v.scoreAndPushFrontierVisitedRowIDTilePreparedScorePlane(ctx, rowIDScorePlane, tile, retainedCandidateLimit, admission, admissionEnabled, scratch, stats, &visitedCandidates); err != nil {
+					flushLayer0AdjacencyStats()
 					return nil, *stats, err
 				}
 			}
@@ -518,6 +679,7 @@ func (v *columnHNSWSearchPackPreparedView) searchCosinePreparedScorePlane(query 
 		for i, neighbor := range adjacency {
 			if ctx != nil && i&255 == 0 {
 				if err := ctx.Err(); err != nil {
+					flushLayer0AdjacencyStats()
 					return nil, *stats, err
 				}
 			}
@@ -525,21 +687,34 @@ func (v *columnHNSWSearchPackPreparedView) searchCosinePreparedScorePlane(query 
 				loopEdgeVisits++
 			}
 			if uint64(neighbor) >= rowCount64 {
+				flushLayer0AdjacencyStats()
 				return nil, *stats, fmt.Errorf("collections: hnsw_search_pack_v1 prepared traversal ordinal=%d adjacency[%d]=%d outside row_count=%d: %w", candidate.ordinal, i, neighbor, rowCount, errColumnVectorGraphAdjacencyOrdinalOutOfBounds)
 			}
 			neighborOrdinal := int(neighbor)
-			if visitMarks[neighborOrdinal] == visitEpoch {
-				continue
+			if useVisitBits {
+				wordIdx := neighbor >> 6
+				bit := uint64(1) << (neighbor & 63)
+				w := visitBits[wordIdx]
+				if w&bit != 0 {
+					continue
+				}
+				visitBits[wordIdx] = w | bit
+			} else {
+				if visitMarks[neighborOrdinal] == visitEpoch {
+					continue
+				}
+				visitMarks[neighborOrdinal] = visitEpoch
 			}
-			visitMarks[neighborOrdinal] = visitEpoch
 			tile = append(tile, neighborOrdinal)
 		}
 		if len(tile) != 0 {
 			if err := v.scoreAndPushFrontierVisitedTilePreparedScorePlane(ctx, scorePlane, tile, retainedCandidateLimit, admission, admissionEnabled, scratch, stats, &visitedCandidates); err != nil {
+				flushLayer0AdjacencyStats()
 				return nil, *stats, err
 			}
 		}
 	}
+	flushLayer0AdjacencyStats()
 	if ctx != nil {
 		if err := ctx.Err(); err != nil {
 			return nil, *stats, err
@@ -895,4 +1070,80 @@ func (v *columnHNSWSearchPackPreparedView) exactRerankPreparedTraversalCandidate
 	}
 	scratch.sortTopBestFirst()
 	return nil
+}
+
+func columnHNSWSearchPackNextCandidateSeedBitset(start int, rowCount int, visitBits []uint64) (int, bool) {
+	if start < 0 {
+		start = 0
+	}
+	if start >= rowCount {
+		return 0, false
+	}
+	wordIdx := start >> 6
+	bitOff := uint(start) & 63
+	if wordIdx < len(visitBits) {
+		unvisited := (^visitBits[wordIdx]) >> bitOff
+		if unvisited != 0 {
+			seed := start + bits.TrailingZeros64(unvisited)
+			if seed < rowCount {
+				return seed, true
+			}
+			return 0, false
+		}
+		wordIdx++
+	}
+	for ; wordIdx < len(visitBits); wordIdx++ {
+		unvisited := ^visitBits[wordIdx]
+		if unvisited != 0 {
+			seed := (wordIdx << 6) + bits.TrailingZeros64(unvisited)
+			if seed < rowCount {
+				return seed, true
+			}
+			return 0, false
+		}
+	}
+	return 0, false
+}
+
+func columnHNSWSearchPackNextCandidateSeedBitsetWithContext(ctx context.Context, start int, rowCount int, visitBits []uint64) (int, bool, error) {
+	if start < 0 {
+		start = 0
+	}
+	if start >= rowCount {
+		return 0, false, nil
+	}
+	wordIdx := start >> 6
+	bitOff := uint(start) & 63
+	if wordIdx < len(visitBits) {
+		if ctx != nil {
+			if err := ctx.Err(); err != nil {
+				return 0, false, err
+			}
+		}
+		unvisited := (^visitBits[wordIdx]) >> bitOff
+		if unvisited != 0 {
+			seed := start + bits.TrailingZeros64(unvisited)
+			if seed < rowCount {
+				return seed, true, nil
+			}
+			return 0, false, nil
+		}
+		wordIdx++
+	}
+	for ; wordIdx < len(visitBits); wordIdx++ {
+		if ctx != nil && wordIdx&15 == 0 {
+			if err := ctx.Err(); err != nil {
+				return 0, false, err
+			}
+		}
+		unvisited := ^visitBits[wordIdx]
+		if unvisited != 0 {
+			seed := (wordIdx << 6) + bits.TrailingZeros64(unvisited)
+			if seed < rowCount {
+				return seed, true, nil
+			}
+			return 0, false, nil
+		}
+	}
+	return 0, false, nil
 }

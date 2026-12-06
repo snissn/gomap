@@ -1151,6 +1151,7 @@ type columnVectorGraphNativeSearchScratch struct {
 	resultScratch                columnPhysicalRowReaderScratch
 	visitMarks                   []uint16
 	visitEpoch                   uint16
+	visitBits                    []uint64
 	frontier                     []columnVectorGraphSearchCandidate
 	top                          []columnVectorGraphSearchCandidate
 	rawDot                       *columnVectorGraphRawDotSearchScratch
@@ -1265,6 +1266,18 @@ func (s *columnVectorGraphNativeSearchScratch) prepareVisitEpoch(rowCount int) {
 		clear(s.visitMarks[:cap(s.visitMarks)])
 		s.visitEpoch = 1
 	}
+}
+
+func (s *columnVectorGraphNativeSearchScratch) prepareVisitBits(rowCount int) []uint64 {
+	words := (rowCount + 63) >> 6
+	if cap(s.visitBits) < words || columnVectorGraphNativeScratchCapOversized(cap(s.visitBits), words) {
+		s.visitBits = make([]uint64, words)
+		return s.visitBits
+	}
+	bits := s.visitBits[:words]
+	clear(bits)
+	s.visitBits = bits
+	return bits
 }
 
 func (s *columnVectorGraphNativeSearchScratch) prepareCandidateQueues(rowCount, degree, topK, efSearch int) {
@@ -2970,10 +2983,12 @@ func (s *columnVectorGraphNativeSearchScratch) popFrontierDebug(debugCounters *c
 
 func (s *columnVectorGraphNativeSearchScratch) frontierSiftUp(idx int, candidate columnVectorGraphSearchCandidate) {
 	frontier := s.frontier
+	score := candidate.score
+	ordinal := candidate.ordinal
 	for idx > 0 {
-		parent := (idx - 1) / columnVectorGraphNativeFrontierHeapFanout
+		parent := (idx - 1) >> 2
 		parentCandidate := frontier[parent]
-		if !columnVectorGraphSearchCandidateBetter(candidate, parentCandidate) {
+		if score < parentCandidate.score || (score == parentCandidate.score && ordinal >= parentCandidate.ordinal) {
 			break
 		}
 		frontier[idx] = parentCandidate
@@ -3004,26 +3019,54 @@ func (s *columnVectorGraphNativeSearchScratch) frontierSiftUpDebug(idx int, cand
 func (s *columnVectorGraphNativeSearchScratch) frontierSiftDown(idx int, candidate columnVectorGraphSearchCandidate) {
 	frontier := s.frontier
 	n := len(frontier)
+	score := candidate.score
+	ordinal := candidate.ordinal
 	for {
-		firstChild := idx*columnVectorGraphNativeFrontierHeapFanout + 1
+		firstChild := idx<<2 + 1
 		if firstChild >= n {
 			break
 		}
-		child := firstChild
-		childCandidate := frontier[firstChild]
-		if next := firstChild + 1; next < n && columnVectorGraphSearchCandidateBetter(frontier[next], childCandidate) {
-			child = next
-			childCandidate = frontier[next]
+		var child int
+		var childCandidate columnVectorGraphSearchCandidate
+		if firstChild+3 < n {
+			c := frontier[firstChild : firstChild+4 : firstChild+4]
+			b01 := c[0]
+			i01 := firstChild
+			if c[1].score > b01.score || (c[1].score == b01.score && c[1].ordinal < b01.ordinal) {
+				b01 = c[1]
+				i01 = firstChild + 1
+			}
+			b23 := c[2]
+			i23 := firstChild + 2
+			if c[3].score > b23.score || (c[3].score == b23.score && c[3].ordinal < b23.ordinal) {
+				b23 = c[3]
+				i23 = firstChild + 3
+			}
+			child = i01
+			childCandidate = b01
+			if b23.score > b01.score || (b23.score == b01.score && b23.ordinal < b01.ordinal) {
+				child = i23
+				childCandidate = b23
+			}
+		} else {
+			child = firstChild
+			childCandidate = frontier[firstChild]
+			if next := firstChild + 1; next < n {
+				c := frontier[next]
+				if c.score > childCandidate.score || (c.score == childCandidate.score && c.ordinal < childCandidate.ordinal) {
+					child = next
+					childCandidate = c
+				}
+			}
+			if next := firstChild + 2; next < n {
+				c := frontier[next]
+				if c.score > childCandidate.score || (c.score == childCandidate.score && c.ordinal < childCandidate.ordinal) {
+					child = next
+					childCandidate = c
+				}
+			}
 		}
-		if next := firstChild + 2; next < n && columnVectorGraphSearchCandidateBetter(frontier[next], childCandidate) {
-			child = next
-			childCandidate = frontier[next]
-		}
-		if next := firstChild + 3; next < n && columnVectorGraphSearchCandidateBetter(frontier[next], childCandidate) {
-			child = next
-			childCandidate = frontier[next]
-		}
-		if !columnVectorGraphSearchCandidateBetter(childCandidate, candidate) {
+		if childCandidate.score < score || (childCandidate.score == score && childCandidate.ordinal >= ordinal) {
 			break
 		}
 		frontier[idx] = childCandidate
@@ -3094,24 +3137,28 @@ func (s *columnVectorGraphNativeSearchScratch) insertTop(limit int, candidate co
 	if limit <= 0 {
 		return false
 	}
-	if s.isOrdinalTombstoned(candidate.ordinal) ||
-		(s.hasAllowedOrdinals && !onlineBitsetContains(s.allowedOrdinals, candidate.ordinal)) {
-		return len(s.top) < limit || columnVectorGraphSearchCandidateBetter(candidate, s.top[0])
+	if len(s.tombstonedOrdinals) != 0 || len(s.tombstonedDocIDs) != 0 || s.hasAllowedOrdinals {
+		if s.isOrdinalTombstoned(candidate.ordinal) ||
+			(s.hasAllowedOrdinals && !onlineBitsetContains(s.allowedOrdinals, candidate.ordinal)) {
+			return len(s.top) < limit || columnVectorGraphSearchCandidateBetter(candidate, s.top[0])
+		}
 	}
-	if len(s.top) < limit {
-		s.top = append(s.top, candidate)
-		if len(s.top) == limit {
-			for parent := (len(s.top) - 2) / columnVectorGraphNativeFrontierHeapFanout; parent >= 0; parent-- {
-				s.topSiftDownWorst(parent)
+	top := s.top
+	if len(top) < limit {
+		top = append(top, candidate)
+		s.top = top
+		if len(top) == limit {
+			for parent := (len(top) - 2) >> 2; parent >= 0; parent-- {
+				s.topSiftDownWorstCandidate(parent, top[parent])
 			}
 		}
 		return true
 	}
-	if !columnVectorGraphSearchCandidateBetter(candidate, s.top[0]) {
+	worst := top[0]
+	if candidate.score < worst.score || (candidate.score == worst.score && candidate.ordinal >= worst.ordinal) {
 		return false
 	}
-	s.top[0] = candidate
-	s.topSiftDownWorst(0)
+	s.topSiftDownWorstCandidate(0, candidate)
 	return true
 }
 
@@ -3147,24 +3194,69 @@ func (s *columnVectorGraphNativeSearchScratch) insertTopDebug(limit int, candida
 }
 
 func (s *columnVectorGraphNativeSearchScratch) topSiftDownWorst(parent int) {
+	if parent < 0 || parent >= len(s.top) {
+		return
+	}
+	s.topSiftDownWorstCandidate(parent, s.top[parent])
+}
+
+func (s *columnVectorGraphNativeSearchScratch) topSiftDownWorstCandidate(idx int, candidate columnVectorGraphSearchCandidate) {
+	top := s.top
+	n := len(top)
+	score := candidate.score
+	ordinal := candidate.ordinal
 	for {
-		firstChild := parent*columnVectorGraphNativeFrontierHeapFanout + 1
-		if firstChild >= len(s.top) {
-			return
+		firstChild := idx<<2 + 1
+		if firstChild >= n {
+			break
 		}
-		child := firstChild
-		childLimit := min(firstChild+columnVectorGraphNativeFrontierHeapFanout, len(s.top))
-		for next := firstChild + 1; next < childLimit; next++ {
-			if columnVectorGraphSearchCandidateBetter(s.top[child], s.top[next]) {
-				child = next
+		var child int
+		var childCandidate columnVectorGraphSearchCandidate
+		if firstChild+3 < n {
+			c := top[firstChild : firstChild+4 : firstChild+4]
+			w01 := c[0]
+			i01 := firstChild
+			if c[1].score < w01.score || (c[1].score == w01.score && c[1].ordinal > w01.ordinal) {
+				w01 = c[1]
+				i01 = firstChild + 1
+			}
+			w23 := c[2]
+			i23 := firstChild + 2
+			if c[3].score < w23.score || (c[3].score == w23.score && c[3].ordinal > w23.ordinal) {
+				w23 = c[3]
+				i23 = firstChild + 3
+			}
+			child = i01
+			childCandidate = w01
+			if w23.score < w01.score || (w23.score == w01.score && w23.ordinal > w01.ordinal) {
+				child = i23
+				childCandidate = w23
+			}
+		} else {
+			child = firstChild
+			childCandidate = top[firstChild]
+			if next := firstChild + 1; next < n {
+				c := top[next]
+				if c.score < childCandidate.score || (c.score == childCandidate.score && c.ordinal > childCandidate.ordinal) {
+					child = next
+					childCandidate = c
+				}
+			}
+			if next := firstChild + 2; next < n {
+				c := top[next]
+				if c.score < childCandidate.score || (c.score == childCandidate.score && c.ordinal > childCandidate.ordinal) {
+					child = next
+					childCandidate = c
+				}
 			}
 		}
-		if !columnVectorGraphSearchCandidateBetter(s.top[parent], s.top[child]) {
-			return
+		if score < childCandidate.score || (score == childCandidate.score && ordinal >= childCandidate.ordinal) {
+			break
 		}
-		s.top[parent], s.top[child] = s.top[child], s.top[parent]
-		parent = child
+		top[idx] = childCandidate
+		idx = child
 	}
+	top[idx] = candidate
 }
 
 func (s *columnVectorGraphNativeSearchScratch) topSiftDownWorstDebug(parent int, debugCounters *columnVectorGraphNativeSearchDebugCounters) {
@@ -3221,14 +3313,21 @@ func (s *columnVectorGraphNativeSearchScratch) retainTopBestFirst(limit int) {
 	retained := s.top
 	selected := s.frontier[:0]
 	for _, candidate := range retained {
-		pos := len(selected)
+		nSel := len(selected)
+		if nSel == limit {
+			worst := selected[limit-1]
+			if candidate.score < worst.score || (candidate.score == worst.score && candidate.ordinal >= worst.ordinal) {
+				continue
+			}
+		}
+		pos := nSel
 		for pos > 0 && columnVectorGraphSearchCandidateBetter(candidate, selected[pos-1]) {
 			pos--
 		}
 		if pos >= limit {
 			continue
 		}
-		if len(selected) < limit {
+		if nSel < limit {
 			selected = append(selected, columnVectorGraphSearchCandidate{})
 		}
 		copy(selected[pos+1:], selected[pos:len(selected)-1])
