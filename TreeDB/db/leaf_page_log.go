@@ -1106,6 +1106,13 @@ func (db *DB) setLeafPageLog(log LeafPageLog, wrap bool) {
 	if db == nil {
 		return
 	}
+	if writer, ok := log.(*rewriteWriter); ok {
+		if remoteMax := db.RemoteValueLogMaxSeqByLane(); len(remoteMax) > 0 {
+			if seq, ok := remoteMax[rewriteLeafLogLaneID]; ok && seq > 0 {
+				writer.ensureLeafMinSeq(seq)
+			}
+		}
+	}
 	if binder, ok := log.(leafPageLogStableRegistryBinder); ok {
 		// SetLeafPageLog predates stable capture and cannot return an error. The
 		// producer records a typed late-bind failure so ordinary compatibility

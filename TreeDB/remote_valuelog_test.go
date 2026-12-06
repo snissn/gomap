@@ -704,3 +704,238 @@ func TestHybridRemoteReadWrite_MaintenanceSkipsRemoteSegmentsAndZeroActionableDe
 	}
 	rw = nil
 }
+
+func TestHybridRemoteReadWrite_PendingWALReplayAndStandaloneLeafLogRespectRemoteFloor(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("durable-root snapshot rebind requires POSIX durable rename and removal namespaces")
+	}
+
+	// Scenario A: Pending command-WAL mutation with ZERO local leaf_vlog files on disk.
+	// Reopening must seed newReplayInlineAppender from mounted remote maxima before
+	// allocating any replay leaf_vlog / value_vlog segment.
+	t.Run("pending-command-wal-replay-zero-local-leaf-logs", func(t *testing.T) {
+		dstDir, captured, want := buildRemoteIndexOnlyFixture(t, 64)
+		maxRemoteSeqByLane := make(map[uint32]uint32)
+		for _, c := range captured {
+			fid, ok := ParseValueLogSegmentFileID(c.path)
+			if !ok {
+				t.Fatalf("ParseValueLogSegmentFileID(%q) failed", c.path)
+			}
+			lane, seq := valuelog.DecodeFileID(fid)
+			if seq > maxRemoteSeqByLane[lane] {
+				maxRemoteSeqByLane[lane] = seq
+			}
+		}
+
+		segs1, _ := makeCapturedRemoteSegs(captured)
+		opts1 := OptionsFor(ProfileCommandWALDurable, dstDir)
+		opts1.ReadOnly = false
+		opts1.IndexOuterLeavesInValueLog = true
+		opts1.ValueLog.PointerThreshold = 64
+		opts1.ValueLog.RemoteSegments = segs1
+		opts1.ValueLog.AllowHybridRemoteReadWrite = true
+		opts1.BackgroundCheckpointInterval = -1
+		opts1.BackgroundCheckpointIdleDuration = -1
+
+		rw, err := Open(opts1)
+		if err != nil {
+			t.Fatalf("Hybrid RW Open #1: %v", err)
+		}
+
+		pendingKey := "pending-wal-key-0001"
+		pendingVal := []byte("pending-wal-val-" + strings.Repeat("crash-replay-payload-", 12))
+		if err := rw.SetSync([]byte(pendingKey), pendingVal); err != nil {
+			_ = rw.Close()
+			t.Fatalf("SetSync pending WAL key: %v", err)
+		}
+
+		// Capture a crash-consistent copy of dstDir (including wal/, excluding locks)
+		// BEFORE Close() so command-WAL replay must run on reopen with zero local leaf_vlog files.
+		crashDir := t.TempDir()
+		err = filepath.WalkDir(dstDir, func(path string, entry os.DirEntry, walkErr error) error {
+			if walkErr != nil {
+				return walkErr
+			}
+			if path == dstDir {
+				return nil
+			}
+			rel, err := filepath.Rel(dstDir, path)
+			if err != nil {
+				return err
+			}
+			base := filepath.Base(rel)
+			if base == "LOCK" || base == "INIT.LOCK" || strings.HasSuffix(base, ".tmp") {
+				return nil
+			}
+			target := filepath.Join(crashDir, rel)
+			if entry.IsDir() {
+				return os.MkdirAll(target, 0o755)
+			}
+			raw, err := os.ReadFile(path)
+			if err != nil {
+				return err
+			}
+			return os.WriteFile(target, raw, 0o644)
+		})
+		if closeErr := rw.Close(); closeErr != nil {
+			t.Fatalf("Close RW #1: %v", closeErr)
+		}
+		if err != nil {
+			t.Fatalf("snapshot crashDir: %v", err)
+		}
+
+		// Rebind durable-root snapshot identities in crashDir while preserving remote paths.
+		remotePaths := make(map[string]struct{}, len(captured))
+		for _, c := range captured {
+			remotePaths[c.path] = struct{}{}
+		}
+		if err := db.RebindDurableRootSnapshotLayoutWithRemotePathsV1(context.Background(), crashDir, "", remotePaths); err != nil {
+			t.Fatalf("RebindDurableRootSnapshotLayoutWithRemotePathsV1(crashDir): %v", err)
+		}
+
+		// Confirm zero local leaf_vlog/*.log files exist in crashDir prior to replay reopen.
+		_ = filepath.WalkDir(filepath.Join(crashDir, "leaf_vlog"), func(path string, entry os.DirEntry, walkErr error) error {
+			if walkErr == nil && !entry.IsDir() && strings.HasSuffix(entry.Name(), ".log") {
+				t.Fatalf("expected 0 local leaf_vlog .log files before replay reopen, found %s", path)
+			}
+			return nil
+		})
+
+		segs2, _ := makeCapturedRemoteSegs(captured)
+		opts2 := OptionsFor(ProfileCommandWALDurable, crashDir)
+		opts2.ReadOnly = false
+		opts2.IndexOuterLeavesInValueLog = true
+		opts2.ValueLog.PointerThreshold = 64
+		opts2.ValueLog.RemoteSegments = segs2
+		opts2.ValueLog.AllowHybridRemoteReadWrite = true
+
+		rw2, err := Open(opts2)
+		if err != nil {
+			t.Fatalf("Hybrid RW replay reopen failed: %v", err)
+		}
+		gotPending, err := rw2.Get([]byte(pendingKey))
+		if err != nil {
+			_ = rw2.Close()
+			t.Fatalf("Get(%s) after replay: %v", pendingKey, err)
+		}
+		if !bytes.Equal(gotPending, pendingVal) {
+			_ = rw2.Close()
+			t.Fatalf("Get(%s) mismatch after replay", pendingKey)
+		}
+		for k, wantVal := range want {
+			got, err := rw2.Get([]byte(k))
+			if err != nil {
+				_ = rw2.Close()
+				t.Fatalf("Get(cold %s) after replay: %v", k, err)
+			}
+			if !bytes.Equal(got, wantVal) {
+				_ = rw2.Close()
+				t.Fatalf("Get(cold %s) mismatch after replay", k)
+			}
+		}
+		if err := rw2.Close(); err != nil {
+			t.Fatalf("Close RW #2: %v", err)
+		}
+
+		// Verify every newly created local .log file in crashDir has seq > maxRemoteSeqByLane[lane].
+		var localLeafCount int
+		_ = filepath.WalkDir(crashDir, func(path string, entry os.DirEntry, walkErr error) error {
+			if walkErr != nil || entry.IsDir() || !strings.HasSuffix(entry.Name(), ".log") {
+				return nil
+			}
+			rel, err := filepath.Rel(crashDir, path)
+			if err != nil {
+				return err
+			}
+			relSlash := filepath.ToSlash(rel)
+			fid, ok := ParseValueLogSegmentFileID(relSlash)
+			if !ok {
+				return nil
+			}
+			lane, seq := valuelog.DecodeFileID(fid)
+			if maxRemote, hasRemote := maxRemoteSeqByLane[lane]; hasRemote && seq <= maxRemote {
+				t.Fatalf("replay created local segment %s (lane=%d seq=%d) colliding with remote floor %d", relSlash, lane, seq, maxRemote)
+			}
+			if lane == valuelog.ReservedLeafLogLaneID {
+				localLeafCount++
+			}
+			return nil
+		})
+		if localLeafCount == 0 {
+			t.Fatal("expected replay reopen to allocate at least one local leaf_vlog segment strictly above remote floor")
+		}
+	})
+
+	// Scenario B: Direct backend writer installed via NewStandaloneLeafPageLog + SetLeafPageLog
+	// must automatically respect the mounted remote leaf_vlog sequence floor.
+	t.Run("standalone-leaf-page-log-respects-remote-floor", func(t *testing.T) {
+		dstDir, captured, _ := buildRemoteIndexOnlyFixture(t, 64)
+		var maxRemoteLeafSeq uint32
+		for _, c := range captured {
+			fid, ok := ParseValueLogSegmentFileID(c.path)
+			if !ok {
+				t.Fatalf("ParseValueLogSegmentFileID(%q) failed", c.path)
+			}
+			lane, seq := valuelog.DecodeFileID(fid)
+			if lane == valuelog.ReservedLeafLogLaneID && seq > maxRemoteLeafSeq {
+				maxRemoteLeafSeq = seq
+			}
+		}
+		if maxRemoteLeafSeq == 0 {
+			t.Fatal("expected at least one remote leaf_vlog segment in fixture")
+		}
+
+		segs, _ := makeCapturedRemoteSegs(captured)
+		bOpts := OptionsFor(ProfileDurable, dstDir)
+		bOpts.ReadOnly = false
+		bOpts.IndexOuterLeavesInValueLog = true
+		bOpts.ValueLog.PointerThreshold = 64
+		bOpts.ValueLog.RemoteSegments = segs
+		bOpts.ValueLog.AllowHybridRemoteReadWrite = true
+		backend, closeBackend, err := OpenBackend(bOpts)
+		if err != nil {
+			t.Fatalf("OpenBackend hybrid RW: %v", err)
+		}
+		leafLog, err := db.NewStandaloneLeafPageLog(dstDir, db.StandaloneLeafPageLogOptions{
+			Compression: db.ValueLogCompressionOff,
+		})
+		if err != nil {
+			_ = closeBackend()
+			t.Fatalf("NewStandaloneLeafPageLog: %v", err)
+		}
+		backend.SetLeafPageLog(leafLog)
+
+		if err := backend.SetSync([]byte("standalone-hot-key"), []byte("standalone-hot-val")); err != nil {
+			_ = closeBackend()
+			_ = leafLog.Close()
+			t.Fatalf("backend.SetSync: %v", err)
+		}
+		if err := closeBackend(); err != nil {
+			_ = leafLog.Close()
+			t.Fatalf("closeBackend: %v", err)
+		}
+		if err := leafLog.Close(); err != nil {
+			t.Fatalf("leafLog.Close: %v", err)
+		}
+
+		var localLeafCount int
+		_ = filepath.WalkDir(filepath.Join(dstDir, "leaf_vlog"), func(path string, entry os.DirEntry, walkErr error) error {
+			if walkErr != nil || entry.IsDir() || !strings.HasSuffix(entry.Name(), ".log") {
+				return nil
+			}
+			fid, ok := ParseValueLogSegmentFileID("leaf_vlog/" + entry.Name())
+			if !ok {
+				return nil
+			}
+			_, seq := valuelog.DecodeFileID(fid)
+			if seq <= maxRemoteLeafSeq {
+				t.Fatalf("NewStandaloneLeafPageLog allocated leaf segment %s (seq=%d) colliding with remote floor %d", entry.Name(), seq, maxRemoteLeafSeq)
+			}
+			localLeafCount++
+			return nil
+		})
+		if localLeafCount == 0 {
+			t.Fatal("expected NewStandaloneLeafPageLog to create a local leaf_vlog segment strictly above remote floor")
+		}
+	})
+}

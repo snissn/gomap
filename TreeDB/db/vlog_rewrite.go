@@ -4022,6 +4022,15 @@ func (w *rewriteWriter) ConfigureLeafLog(leafDir string, lane, startSeq uint32) 
 	w.leafSeq = startSeq
 }
 
+func (w *rewriteWriter) ensureLeafMinSeq(minSeq uint32) {
+	if w == nil || minSeq == 0 {
+		return
+	}
+	if minSeq > w.leafSeq {
+		w.leafSeq = minSeq
+	}
+}
+
 func (w *rewriteWriter) bindStableResourcePinRegistry(registry *rootpublication.IdentityPinRegistry) error {
 	if w == nil || registry == nil {
 		return fmt.Errorf("%w: standalone leaf writer requires the DB-scoped pin registry", rootpublication.ErrUnresolvedResource)
