@@ -11850,9 +11850,6 @@ func (c *Collection) tryRebaseBufferedIndexedInsertsLocked(domain *collectionWri
 	if err := rejectCatalogRootOverlaysForIndexedBufferWrite(catalog); err != nil {
 		return false, err
 	}
-	if err := c.requireColumnStoreCommandWAL(catalog.meta, nil); err != nil {
-		return false, err
-	}
 	if !sameCollectionMeta(catalog.meta, domain.meta) {
 		return false, concurrentSchemaModificationError("buffered_sync_flush_rebase", domain.meta, catalog.meta)
 	}
