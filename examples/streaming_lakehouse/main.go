@@ -326,7 +326,9 @@ func (l *Lakehouse) IngestTickBatch(ticks []Tick) ([]Candle, error) {
 		}
 		tickIDs = append(tickIDs, []byte(fmt.Sprintf("%s-%020d", t.ProductID, t.TimeNS)))
 		tickDocs = append(tickDocs, tickBytes)
-		latestByProduct[t.ProductID] = t
+		if prev, ok := latestByProduct[t.ProductID]; !ok || t.TimeNS >= prev.TimeNS {
+			latestByProduct[t.ProductID] = t
+		}
 
 		minuteStart := (t.TimeNS / int64(time.Minute)) * int64(time.Minute)
 		bk := candleBucketKey{product: t.ProductID, minuteStart: minuteStart}
@@ -390,7 +392,11 @@ func (l *Lakehouse) IngestTickBatch(ticks []Tick) ([]Candle, error) {
 
 	hotBatch := l.ledgerDB.NewBatchWithSize(len(latestByProduct))
 	defer func() { _ = hotBatch.Close() }()
+	hotUpdates := 0
 	for product, t := range latestByProduct {
+		if existing, err := l.GetLatestTick(product); err == nil && existing.TimeNS > t.TimeNS {
+			continue
+		}
 		b, err := json.Marshal(t)
 		if err != nil {
 			return nil, err
@@ -398,9 +404,12 @@ func (l *Lakehouse) IngestTickBatch(ticks []Tick) ([]Candle, error) {
 		if err := hotBatch.Set(hotKey(product), b); err != nil {
 			return nil, err
 		}
+		hotUpdates++
 	}
-	if err := hotBatch.Write(); err != nil {
-		return nil, fmt.Errorf("write hot batch: %w", err)
+	if hotUpdates > 0 {
+		if err := hotBatch.Write(); err != nil {
+			return nil, fmt.Errorf("write hot batch: %w", err)
+		}
 	}
 
 	if err := upsertCollectionDocs(l.ticksCol, tickIDs, tickDocs); err != nil {

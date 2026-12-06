@@ -311,6 +311,21 @@ func TestLakehouse_IdempotentRerunPreTopKFilterAndStableCandleUpsert(t *testing.
 	if hotVal, err := lh2.ledgerDB.Get(hotKey("BTC-USD")); err != nil || len(hotVal) == 0 {
 		t.Fatalf("expected hotKey(BTC-USD) reconciled on retry, got len=%d err=%v", len(hotVal), err)
 	}
+	latestBeforeOlderRetry, err := lh2.GetLatestTick("BTC-USD")
+	if err != nil {
+		t.Fatalf("GetLatestTick before older retry: %v", err)
+	}
+	// Re-ingesting an older batch (part1) after newer btcTicks must preserve the newer hot tick.
+	if _, err := lh2.IngestTickBatch(part1); err != nil {
+		t.Fatalf("IngestTickBatch older batch retry: %v", err)
+	}
+	latestAfterOlderRetry, err := lh2.GetLatestTick("BTC-USD")
+	if err != nil {
+		t.Fatalf("GetLatestTick after older retry: %v", err)
+	}
+	if latestAfterOlderRetry.TimeNS != latestBeforeOlderRetry.TimeNS {
+		t.Fatalf("older batch retry regressed GetLatestTick: got %d, want %d", latestAfterOlderRetry.TimeNS, latestBeforeOlderRetry.TimeNS)
+	}
 	if doc, err := lh2.candlesCol.Get(firstCandleID); err != nil || len(doc) == 0 {
 		t.Fatalf("expected candles_1m doc %q reconciled on retry, got len=%d err=%v", string(firstCandleID), len(doc), err)
 	}
