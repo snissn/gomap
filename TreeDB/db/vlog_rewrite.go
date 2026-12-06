@@ -2760,7 +2760,10 @@ func (db *DB) applyRewriteSwapBatchToCollectionRootWithOwner(target *collectionR
 	forceValueLogRefresh := rootOpts.outerLeavesInValueLog || systemOpts.outerLeavesInValueLog
 	post, err := db.finalizeCommitReleasingRootSerialization(
 		userRoot, newSystemRoot, retired, sync, metrics, touched,
-		forceValueLogRefresh, vlogRefDelta, nil, nil, finalizeCommitOptions{privateCOWRewrite: newPrivateCOWRewriteFinalization(owner, nil)},
+		forceValueLogRefresh, vlogRefDelta, nil, nil, finalizeCommitOptions{
+			privateCOWRewrite:    newPrivateCOWRewriteFinalization(owner, nil),
+			physicalRootRewrites: map[uint64]uint64{collectionRoot: newCollectionRoot},
+		},
 		baseSeq,
 		func() {
 			db.writeMu.Unlock()
@@ -2773,7 +2776,6 @@ func (db *DB) applyRewriteSwapBatchToCollectionRootWithOwner(target *collectionR
 	}
 	vlogRefDelta = nil
 	db.finalizeCommitPostWork(post)
-	db.recordPhysicalRootRewrite(idx.pager, collectionRoot, newCollectionRoot)
 	target.rootID = newCollectionRoot
 	target.systemRoot = newSystemRoot
 	db.clearLeafGenerationReachabilityCaches()

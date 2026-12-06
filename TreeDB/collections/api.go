@@ -6147,7 +6147,7 @@ func (c *Collection) revalidateBufferedWriteDomainAtSnapshotLocked(domain *colle
 				return errBufferedRootBaseMismatch(domain.meta.Name, rootName)
 			}
 			if rootID := catalog.rootID(rootName); rootID != baseRootID {
-				if len(domain.indexedPublishingUnits) == 0 && c.db.IsPhysicalRootRewrite(currentPager, baseRootID, rootID) {
+				if len(domain.indexedPublishingUnits) == 0 && c.db.IsPhysicalRootRewrite(currentPager, baseRootID, domain.baseCommitSeq, rootID) {
 					needsPhysicalRebase = true
 					return nil
 				}
@@ -6164,7 +6164,7 @@ func (c *Collection) revalidateBufferedWriteDomainAtSnapshotLocked(domain *colle
 			rebaseBufferedIndexedRootBaseIDsForCatalogLocked(domain, catalog)
 		}
 	} else {
-		if rootID := catalog.rootID(primaryRootName); rootID != domain.primaryRoot && !c.db.IsPhysicalRootRewrite(currentPager, domain.primaryRoot, rootID) {
+		if rootID := catalog.rootID(primaryRootName); rootID != domain.primaryRoot && !c.db.IsPhysicalRootRewrite(currentPager, domain.primaryRoot, domain.baseCommitSeq, rootID) {
 			return nil, errConcurrentRootModification(domain.meta.Name, primaryRootName)
 		}
 		if !uint64SlicesEqual(catalog.overlayRootIDs(primaryRootName), domain.catalog.overlayRootIDs(primaryRootName)) {
@@ -6172,7 +6172,7 @@ func (c *Collection) revalidateBufferedWriteDomainAtSnapshotLocked(domain *colle
 		}
 		if domain.templateTable != nil && domain.templateTable.Len() > 0 {
 			templateRootName := collectionTemplateRootName(domain.meta.Name)
-			if rootID := catalog.rootID(templateRootName); rootID != domain.templateRoot && !c.db.IsPhysicalRootRewrite(currentPager, domain.templateRoot, rootID) {
+			if rootID := catalog.rootID(templateRootName); rootID != domain.templateRoot && !c.db.IsPhysicalRootRewrite(currentPager, domain.templateRoot, domain.baseCommitSeq, rootID) {
 				return nil, errConcurrentRootModification(domain.meta.Name, templateRootName)
 			}
 			if !uint64SlicesEqual(catalog.overlayRootIDs(templateRootName), domain.catalog.overlayRootIDs(templateRootName)) {
@@ -13417,11 +13417,16 @@ func (c *Collection) insertBatchWithCommandWALIntentSchemaLocked(ids, documents 
 		resultIDs, err := execute()
 		if isBufferedRootBaseMismatch(err) {
 			var flushErr error
-			if execOpts.borrowMutation {
+			switch {
+			case execOpts.borrowMutation:
 				flushErr = c.flushBufferedWritesWithVectorAdmissionLocked()
-			} else if c.writeDomain != nil {
+			case execOpts.admission != nil:
+				unlockMutation := c.lockMutation()
+				flushErr = c.flushBufferedWritesWithVectorAdmissionLocked()
+				unlockMutation.Unlock()
+			case c.writeDomain != nil:
 				flushErr = flushCollectionWriteDomain(c.db, c.writeDomain)
-			} else {
+			default:
 				flushErr = c.flushBufferedWrites()
 			}
 			if flushErr != nil {

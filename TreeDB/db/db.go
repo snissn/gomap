@@ -837,9 +837,11 @@ type DB struct {
 	collectionRelocationMu     sync.Mutex
 	collectionRelocationID     uint64
 	collectionRelocation       CollectionRootRelocationPrepare
+	physicalRootRewritesActive atomic.Bool
 	physicalRootRewritesMu     sync.RWMutex
 	physicalRootRewritesPager  *pager.Pager
-	physicalRootRewrites       map[uint64]uint64
+	physicalRootRewrites       map[uint64]physicalRootRewriteEntry
+	physicalRootRewritesByLive map[uint64][]uint64
 }
 
 // These hooks let package tests attach producer-side fixtures to the exact DB
@@ -4973,6 +4975,7 @@ func (db *DB) finalizeCommitLockedWithOptions(newRootID uint64, sysRootID uint64
 	if db.leafPageLog != nil && len(post.clearLeafGenerationPendingFileIDs) == 0 {
 		post.drainLeafGenerationPending = true
 	}
+	db.applyPhysicalRootRewriteCommit(idx.pager, retired, opts.physicalRootRewrites, nextMeta.CommitSeq)
 	db.mu.Unlock()
 	opts.conditionalMutation.record(db, nextMeta.CommitSeq)
 	db.rootReuseMu.Unlock()

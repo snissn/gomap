@@ -1962,6 +1962,7 @@ func (db *DB) rewriteLeafRefsOnline(ctx context.Context, writer *rewriteWriter, 
 	finalizeStarted := time.Now()
 	post, finalizeErr := db.finalizeCommitLockedWithOptions(publishedRoot, publishedSysRoot, publishRetired, true, adaptive.Metrics{}, createdIDs, len(publishCollectionReplacements) > 0, nil, leafManifest, leafManifestRawFileIDs, finalizeCommitOptions{
 		privateCOWRewrite:         newPrivateCOWRewriteFinalization(equivalentOwner, &acceptedStateToken),
+		physicalRootRewrites:      rootRelocations,
 		skipPrePublishFlush:       true,
 		syncMetaPageOnly:          true,
 		durableIndex:              idx,
@@ -2006,7 +2007,6 @@ func (db *DB) rewriteLeafRefsOnline(ctx context.Context, writer *rewriteWriter, 
 				}
 			}
 		}
-		db.recordPhysicalRootRewrites(idx.pager, rootRelocations)
 		relocationFinish(true)
 		relocationCommitted = true
 	}

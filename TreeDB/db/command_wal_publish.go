@@ -96,10 +96,11 @@ func (rewrite *privateCOWRewriteFinalization) captureAcceptedState(state *DBStat
 }
 
 type finalizeCommitOptions struct {
-	privateCOWRewrite   *privateCOWRewriteFinalization
-	commandWALSeal      *commandWALSealReceipt
-	commandWALSealGroup []*CommandWALIntent
-	negativeCoverage    *negativeRootCoverage
+	privateCOWRewrite    *privateCOWRewriteFinalization
+	physicalRootRewrites map[uint64]uint64
+	commandWALSeal       *commandWALSealReceipt
+	commandWALSealGroup  []*CommandWALIntent
+	negativeCoverage     *negativeRootCoverage
 	// prepareSnapshotReceipt runs with candidate/teardown custody and rootReuseMu
 	abortSnapshotReceipt func() error
 	// before EnqueueBuilt. Failure is preaccept; original cleanup remains owned.
