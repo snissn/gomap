@@ -833,8 +833,60 @@ func (s *columnVectorGraphRabitQQuantizedScorer) scoreOrdinals(ordinals []int, d
 		return dst[:0], fmt.Errorf("collections: column_graph quantized rabitq_1bit scorer: %w", errColumnVectorGraphNativeSearchScratchRequired)
 	}
 	scoreStart := columnVectorGraphNativeSearchStartDistanceKernel(stats)
-	for i, ordinal := range ordinals {
-		score, err := s.scoreOrdinalUnchecked(ordinal)
+	rows := s.codeRows.Rows()
+	bytesPerCode := s.bytesPerCode
+	codeDims := float64(s.query.CodeDimensions)
+	maxCodeCount := uint32(s.codeDimensions)
+	i := 0
+	for ; i+4 <= len(ordinals); i += 4 {
+		o0, o1, o2, o3 := ordinals[i], ordinals[i+1], ordinals[i+2], ordinals[i+3]
+		if o0 < 0 || o0 >= rows || o1 < 0 || o1 >= rows || o2 < 0 || o2 >= rows || o3 < 0 || o3 >= rows {
+			break
+		}
+		side0, side1, side2, side3 := o0*4, o1*4, o2*4, o3*4
+		if binary.LittleEndian.Uint32(s.codeCountPayload[side0:side0+4]) > maxCodeCount ||
+			binary.LittleEndian.Uint32(s.codeCountPayload[side1:side1+4]) > maxCodeCount ||
+			binary.LittleEndian.Uint32(s.codeCountPayload[side2:side2+4]) > maxCodeCount ||
+			binary.LittleEndian.Uint32(s.codeCountPayload[side3:side3+4]) > maxCodeCount {
+			break
+		}
+		qdp0 := math.Float32frombits(binary.LittleEndian.Uint32(s.quantizedDotProductInvPayload[side0 : side0+4]))
+		qdp1 := math.Float32frombits(binary.LittleEndian.Uint32(s.quantizedDotProductInvPayload[side1 : side1+4]))
+		qdp2 := math.Float32frombits(binary.LittleEndian.Uint32(s.quantizedDotProductInvPayload[side2 : side2+4]))
+		qdp3 := math.Float32frombits(binary.LittleEndian.Uint32(s.quantizedDotProductInvPayload[side3 : side3+4]))
+		if !(qdp0 > 0 && qdp1 > 0 && qdp2 > 0 && qdp3 > 0) ||
+			math.IsInf(float64(qdp0), 0) || math.IsInf(float64(qdp1), 0) || math.IsInf(float64(qdp2), 0) || math.IsInf(float64(qdp3), 0) {
+			break
+		}
+		start0 := o0 * bytesPerCode
+		start1 := o1 * bytesPerCode
+		start2 := o2 * bytesPerCode
+		start3 := o3 * bytesPerCode
+		weights := rabitqByteTableMismatchWeightBatch4(
+			s.query.SignBits,
+			s.codePayload[start0:start0+bytesPerCode],
+			s.codePayload[start1:start1+bytesPerCode],
+			s.codePayload[start2:start2+bytesPerCode],
+			s.codePayload[start3:start3+bytesPerCode],
+			s.queryByteMismatchWeights,
+		)
+		s0 := (s.queryWeightSum - 2*weights[0]) / (float64(qdp0) * codeDims)
+		s1 := (s.queryWeightSum - 2*weights[1]) / (float64(qdp1) * codeDims)
+		s2 := (s.queryWeightSum - 2*weights[2]) / (float64(qdp2) * codeDims)
+		s3 := (s.queryWeightSum - 2*weights[3]) / (float64(qdp3) * codeDims)
+		if math.IsNaN(s0) || math.IsInf(s0, 0) ||
+			math.IsNaN(s1) || math.IsInf(s1, 0) ||
+			math.IsNaN(s2) || math.IsInf(s2, 0) ||
+			math.IsNaN(s3) || math.IsInf(s3, 0) {
+			break
+		}
+		dst[i] = s0
+		dst[i+1] = s1
+		dst[i+2] = s2
+		dst[i+3] = s3
+	}
+	for ; i < len(ordinals); i++ {
+		score, err := s.scoreOrdinalUnchecked(ordinals[i])
 		if err != nil {
 			columnVectorGraphNativeSearchFinishDistanceKernel(stats, scoreStart)
 			return dst[:i], err

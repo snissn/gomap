@@ -1,6 +1,7 @@
 package collections
 
 import (
+	"errors"
 	"math"
 	"strconv"
 	"testing"
@@ -360,4 +361,257 @@ func rabitqTestVector2477(dims int, seed uint64) []float32 {
 		v[i] = float32(x)
 	}
 	return v
+}
+
+func TestRaBitQByteTableMismatchWeightDifferentialLengths0To256(t *testing.T) {
+	const maxBytes = 256
+	const tableEntries = rabitq.ByteMismatchTableEntries
+	tables := make([]float64, maxBytes*tableEntries)
+	for b := 0; b < maxBytes; b++ {
+		base := b * tableEntries
+		for m := 0; m < tableEntries; m++ {
+			if m == 0 {
+				tables[base+m] = 0
+				continue
+			}
+			// Deterministic non-power-of-two float64 weights to catch any
+			// indexing, sign-extension, or accumulation-order mismatch.
+			v := math.Sin(float64(b*257+m)*0.137) + 1.5 + float64(m)*0.00390625
+			tables[base+m] = v
+		}
+	}
+
+	query := make([]byte, maxBytes)
+	c0 := make([]byte, maxBytes)
+	c1 := make([]byte, maxBytes)
+	c2 := make([]byte, maxBytes)
+	c3 := make([]byte, maxBytes)
+	for i := 0; i < maxBytes; i++ {
+		query[i] = byte((i*37 + 11) ^ 0xA5)
+		c0[i] = byte((i*53 + 3) ^ 0x5A)
+		c1[i] = byte((i*71 + 19) ^ 0xFF)
+		c2[i] = byte((i*97 + 29) ^ 0x0F)
+		c3[i] = byte((i*131 + 43) ^ 0xF0)
+	}
+
+	for n := 0; n <= maxBytes; n++ {
+		q := query[:n]
+		r0, r1, r2, r3 := c0[:n], c1[:n], c2[:n], c3[:n]
+		tbl := tables[:n*tableEntries]
+
+		want0 := rabitqByteTableMismatchWeightPortable(q, r0, tbl)
+		want1 := rabitqByteTableMismatchWeightPortable(q, r1, tbl)
+		want2 := rabitqByteTableMismatchWeightPortable(q, r2, tbl)
+		want3 := rabitqByteTableMismatchWeightPortable(q, r3, tbl)
+
+		got0 := rabitqByteTableMismatchWeight(q, r0, tbl)
+		got1 := rabitqByteTableMismatchWeight(q, r1, tbl)
+		got2 := rabitqByteTableMismatchWeight(q, r2, tbl)
+		got3 := rabitqByteTableMismatchWeight(q, r3, tbl)
+
+		if math.Float64bits(got0) != math.Float64bits(want0) ||
+			math.Float64bits(got1) != math.Float64bits(want1) ||
+			math.Float64bits(got2) != math.Float64bits(want2) ||
+			math.Float64bits(got3) != math.Float64bits(want3) {
+			t.Fatalf("n=%d single mismatch: got=(%0.17g,%0.17g,%0.17g,%0.17g) want=(%0.17g,%0.17g,%0.17g,%0.17g)",
+				n, got0, got1, got2, got3, want0, want1, want2, want3)
+		}
+
+		wantBatch := rabitqByteTableMismatchWeightBatch4Portable(q, r0, r1, r2, r3, tbl)
+		gotBatch := rabitqByteTableMismatchWeightBatch4(q, r0, r1, r2, r3, tbl)
+		wants := [4]float64{want0, want1, want2, want3}
+		for lane := 0; lane < 4; lane++ {
+			if math.Float64bits(wantBatch[lane]) != math.Float64bits(wants[lane]) {
+				t.Fatalf("n=%d batch4 portable lane=%d got=%0.17g want=%0.17g", n, lane, wantBatch[lane], wants[lane])
+			}
+			if math.Float64bits(gotBatch[lane]) != math.Float64bits(wants[lane]) {
+				t.Fatalf("n=%d batch4 kernel lane=%d got=%0.17g want=%0.17g", n, lane, gotBatch[lane], wants[lane])
+			}
+		}
+	}
+}
+
+func TestRaBitQScoreOrdinalsBatch4RemainderAndErrorPrefix(t *testing.T) {
+	const numRows = 11
+	rows := make([]columnGraphRebuildInputRowV2A, numRows)
+	for i := 0; i < numRows; i++ {
+		rows[i] = columnGraphRebuildInputRowV2A{
+			id:     "doc-" + strconv.Itoa(i),
+			vector: rabitqTestVector2477(3, uint64(i+10)),
+		}
+	}
+	query := rabitqTestVector2477(3, 99)
+	_, d, col, def := openColumnGraphRabitQQuantizedTestCollection2450(t, rows)
+	defer func() { _ = d.Close() }()
+	if _, err := col.RebuildVectorIndex(def.Name); err != nil {
+		t.Fatalf("RebuildVectorIndex: %v", err)
+	}
+	reader, err := col.openColumnVectorGraphPhysicalRowReader(def.Name, columnVectorGraphPhysicalRowReaderOptions{MaxDecodedBlocks: 1})
+	if err != nil {
+		t.Fatalf("open reader: %v", err)
+	}
+	defer func() { _ = reader.Close() }()
+
+	var scratch columnVectorGraphNativeSearchScratch
+	scorer, err := reader.prepareRabitQQuantizedScorer(columnVectorGraphNativeSearchQueryModeQuantizedOnly, def.QuantizedIndexes[0].Name, query, &scratch)
+	if err != nil {
+		t.Fatalf("prepareRabitQQuantizedScorer: %v", err)
+	}
+
+	singleScores := make([]float64, numRows)
+	for i := 0; i < numRows; i++ {
+		s, err := scorer.scoreOrdinal(i, &scratch, &columnVectorGraphNativeSearchStats{})
+		if err != nil {
+			t.Fatalf("scoreOrdinal(%d): %v", i, err)
+		}
+		singleScores[i] = s
+	}
+
+	// Verify exact FP64 parity across all batch lengths 0..numRows (multiples of 4 and remainders 1..3).
+	var dst []float64
+	for batchLen := 0; batchLen <= numRows; batchLen++ {
+		ords := make([]int, batchLen)
+		for i := 0; i < batchLen; i++ {
+			ords[i] = (i*3 + 1) % numRows
+		}
+		got, err := scorer.scoreOrdinals(ords, dst[:0], &scratch, &columnVectorGraphNativeSearchStats{})
+		if err != nil {
+			t.Fatalf("scoreOrdinals(len=%d): %v", batchLen, err)
+		}
+		if len(got) != batchLen {
+			t.Fatalf("scoreOrdinals(len=%d) returned len=%d", batchLen, len(got))
+		}
+		for i, ord := range ords {
+			if math.Float64bits(got[i]) != math.Float64bits(singleScores[ord]) {
+				t.Fatalf("len=%d idx=%d ord=%d got=%0.17g want=%0.17g", batchLen, i, ord, got[i], singleScores[ord])
+			}
+		}
+		dst = got
+	}
+
+	// Verify fail-closed error prefix preservation when an invalid ordinal lands at any position 0..7.
+	for failPos := 0; failPos < 8; failPos++ {
+		ords := []int{0, 1, 2, 3, 4, 5, 6, 7}
+		ords[failPos] = numRows
+		got, err := scorer.scoreOrdinals(ords, nil, &scratch, &columnVectorGraphNativeSearchStats{})
+		if !errors.Is(err, ErrVectorIndexSearchUnavailable) {
+			t.Fatalf("failPos=%d err=%v want ErrVectorIndexSearchUnavailable", failPos, err)
+		}
+		if len(got) != failPos {
+			t.Fatalf("failPos=%d prefix len=%d want %d", failPos, len(got), failPos)
+		}
+		for i := 0; i < failPos; i++ {
+			if math.Float64bits(got[i]) != math.Float64bits(singleScores[i]) {
+				t.Fatalf("failPos=%d prefix[%d]=%0.17g want=%0.17g", failPos, i, got[i], singleScores[i])
+			}
+		}
+	}
+}
+
+func BenchmarkRaBitQByteTableMismatchWeight(b *testing.B) {
+	const tableEntries = rabitq.ByteMismatchTableEntries
+	const rows = 2048
+	const rowMask = rows - 1
+
+	for _, nBytes := range []int{64, 128, 256} {
+		tables := make([]float64, nBytes*tableEntries)
+		for bi := 0; bi < nBytes; bi++ {
+			base := bi * tableEntries
+			for m := 1; m < tableEntries; m++ {
+				tables[base+m] = math.Sin(float64(bi*257+m)*0.137) + 1.5
+			}
+		}
+		query := make([]byte, nBytes)
+		for i := range query {
+			query[i] = byte(i*37 + 11)
+		}
+		codes := make([]byte, rows*nBytes)
+		for r := 0; r < rows; r++ {
+			start := r * nBytes
+			for i := 0; i < nBytes; i++ {
+				codes[start+i] = byte((r*131 + i*53 + 7) & 0xFF)
+			}
+		}
+
+		prefix := "bytes_" + strconv.Itoa(nBytes)
+		b.Run(prefix+"/single", func(b *testing.B) {
+			b.ReportAllocs()
+			b.SetBytes(int64(nBytes))
+			var sum float64
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				row := i & rowMask
+				start := row * nBytes
+				sum += rabitqByteTableMismatchWeight(query, codes[start:start+nBytes], tables)
+			}
+			b.StopTimer()
+			columnPhysicalScanBenchSum += int64(sum * 1e6)
+		})
+
+		b.Run(prefix+"/single_portable", func(b *testing.B) {
+			b.ReportAllocs()
+			b.SetBytes(int64(nBytes))
+			var sum float64
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				row := i & rowMask
+				start := row * nBytes
+				sum += rabitqByteTableMismatchWeightPortable(query, codes[start:start+nBytes], tables)
+			}
+			b.StopTimer()
+			columnPhysicalScanBenchSum += int64(sum * 1e6)
+		})
+
+		b.Run(prefix+"/batch4", func(b *testing.B) {
+			b.ReportAllocs()
+			b.SetBytes(int64(4 * nBytes))
+			var sum float64
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				base := (i * 4) & rowMask
+				s0 := base * nBytes
+				s1 := ((base + 1) & rowMask) * nBytes
+				s2 := ((base + 2) & rowMask) * nBytes
+				s3 := ((base + 3) & rowMask) * nBytes
+				w := rabitqByteTableMismatchWeightBatch4(
+					query,
+					codes[s0:s0+nBytes],
+					codes[s1:s1+nBytes],
+					codes[s2:s2+nBytes],
+					codes[s3:s3+nBytes],
+					tables,
+				)
+				sum += w[0] + w[1] + w[2] + w[3]
+			}
+			b.StopTimer()
+			b.ReportMetric(float64(b.Elapsed().Nanoseconds())/float64(b.N*4), "ns/row")
+			columnPhysicalScanBenchSum += int64(sum * 1e6)
+		})
+
+		b.Run(prefix+"/batch4_portable", func(b *testing.B) {
+			b.ReportAllocs()
+			b.SetBytes(int64(4 * nBytes))
+			var sum float64
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				base := (i * 4) & rowMask
+				s0 := base * nBytes
+				s1 := ((base + 1) & rowMask) * nBytes
+				s2 := ((base + 2) & rowMask) * nBytes
+				s3 := ((base + 3) & rowMask) * nBytes
+				w := rabitqByteTableMismatchWeightBatch4Portable(
+					query,
+					codes[s0:s0+nBytes],
+					codes[s1:s1+nBytes],
+					codes[s2:s2+nBytes],
+					codes[s3:s3+nBytes],
+					tables,
+				)
+				sum += w[0] + w[1] + w[2] + w[3]
+			}
+			b.StopTimer()
+			b.ReportMetric(float64(b.Elapsed().Nanoseconds())/float64(b.N*4), "ns/row")
+			columnPhysicalScanBenchSum += int64(sum * 1e6)
+		})
+	}
 }

@@ -2,11 +2,37 @@
 
 package collections
 
+import "github.com/snissn/gomap/TreeDB/internal/rabitq"
+
 func rabitqByteTableMismatchWeight(querySignBits []byte, code []byte, byteMismatchWeights []float64) float64 {
-	if len(code) == 0 {
+	n := len(code)
+	if n == 0 {
 		return 0
 	}
-	return rabitqByteTableMismatchWeightARM64(querySignBits, code, byteMismatchWeights, len(code))
+	_ = querySignBits[n-1]
+	_ = byteMismatchWeights[n*rabitq.ByteMismatchTableEntries-1]
+	return rabitqByteTableMismatchWeightARM64(querySignBits, code, byteMismatchWeights, n)
+}
+
+func rabitqByteTableMismatchWeightBatch4(querySignBits []byte, code0, code1, code2, code3 []byte, byteMismatchWeights []float64) [4]float64 {
+	n := len(querySignBits)
+	if n == 0 {
+		return [4]float64{}
+	}
+	_ = code0[n-1]
+	_ = code1[n-1]
+	_ = code2[n-1]
+	_ = code3[n-1]
+	_ = byteMismatchWeights[n*rabitq.ByteMismatchTableEntries-1]
+	var out [4]float64
+	rabitqByteTableMismatchWeightBatch4ARM64(
+		&querySignBits[0],
+		&code0[0], &code1[0], &code2[0], &code3[0],
+		&byteMismatchWeights[0],
+		n,
+		&out[0],
+	)
+	return out
 }
 
 // rabitqByteTableMismatchWeightARM64 sums byteMismatchWeights[i*256 + (code[i]^querySignBits[i])].
@@ -15,3 +41,9 @@ func rabitqByteTableMismatchWeight(querySignBits []byte, code []byte, byteMismat
 //
 //go:noescape
 func rabitqByteTableMismatchWeightARM64(querySignBits []byte, code []byte, byteMismatchWeights []float64, n int) float64
+
+// rabitqByteTableMismatchWeightBatch4ARM64 scores 4 candidate codes simultaneously against
+// the same querySignBits and byteMismatchWeights table, writing exact float64 sums to out[0..3].
+//
+//go:noescape
+func rabitqByteTableMismatchWeightBatch4ARM64(querySignBits *byte, code0, code1, code2, code3 *byte, byteMismatchWeights *float64, n int, out *float64)
