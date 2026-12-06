@@ -242,6 +242,64 @@ func TestCollectionBufferedIndexedRootAdvanceByConcurrentHandleRecoversOnFlushAn
 			t.Fatalf("left Flush with conflicting unique email err=%v want ErrUniqueIndexConflict", err)
 		}
 	})
+
+	t.Run("tombstoned_primary_id_allows_rebase_insert", func(t *testing.T) {
+		d, err := backenddb.Open(backenddb.Options{Dir: t.TempDir()})
+		if err != nil {
+			t.Fatalf("open db: %v", err)
+		}
+		defer func() { _ = d.Close() }()
+
+		_, left := openBufferedIndexedRecoveryTestCollection(t, d)
+		right, err := NewCollectionManager(d).OpenCollection("users")
+		if err != nil {
+			t.Fatalf("open right collection: %v", err)
+		}
+		// Insert and delete u1 via right so the persisted root holds a tombstone.
+		if _, err := right.InsertBatch(
+			[][]byte{[]byte("u1")},
+			[][]byte{[]byte(`{"email":"old@example.com","city":"hnl"}`)},
+		); err != nil {
+			t.Fatalf("right seed u1: %v", err)
+		}
+		if err := right.Flush(); err != nil {
+			t.Fatalf("right seed flush: %v", err)
+		}
+		if err := right.Delete([]byte("u1")); err != nil {
+			t.Fatalf("right delete u1: %v", err)
+		}
+		if err := right.Flush(); err != nil {
+			t.Fatalf("right delete flush: %v", err)
+		}
+
+		// Left buffers a re-insert of u1, then right advances the root with u2.
+		if _, err := left.InsertBatch(
+			[][]byte{[]byte("u1")},
+			[][]byte{[]byte(`{"email":"new@example.com","city":"sea"}`)},
+		); err != nil {
+			t.Fatalf("left reinsert u1: %v", err)
+		}
+		if _, err := right.InsertBatch(
+			[][]byte{[]byte("u2")},
+			[][]byte{[]byte(`{"email":"grace@example.com","city":"nyc"}`)},
+		); err != nil {
+			t.Fatalf("right insert u2: %v", err)
+		}
+		if err := right.Flush(); err != nil {
+			t.Fatalf("right u2 flush: %v", err)
+		}
+
+		if err := left.Flush(); err != nil {
+			t.Fatalf("left Flush after tombstoned re-insert + root advance: %v", err)
+		}
+		got, err := right.Get([]byte("u1"))
+		if err != nil {
+			t.Fatalf("right Get(u1): %v", err)
+		}
+		if want := []byte(`{"email":"new@example.com","city":"sea"}`); !bytes.Equal(got, want) {
+			t.Fatalf("u1=%q want %q", got, want)
+		}
+	})
 }
 
 func TestCollectionBufferedIndexedRootAdvanceByValueLogRewriteRecoversWithoutWedge(t *testing.T) {
@@ -354,8 +412,12 @@ func TestCollectionBufferedIndexedRootAdvanceByValueLogRewriteRecoversWithoutWed
 			if err != nil {
 				t.Fatalf("open verify collection: %v", err)
 			}
-			if _, err := verify.Get([]byte("buf-2")); err != nil {
+			gotBuf2, err := verify.Get([]byte("buf-2"))
+			if err != nil {
 				t.Fatalf("verify Get(buf-2): %v", err)
+			}
+			if want := []byte(`{"email":"buf2@example.com","city":"sfo"}`); !bytes.Equal(gotBuf2, want) {
+				t.Fatalf("verify Get(buf-2)=%q want %q", gotBuf2, want)
 			}
 			if mode == "buffered_insert" {
 				ids, err := verify.FindByIndexValue("email", "buf1@example.com")

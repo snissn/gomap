@@ -1571,6 +1571,7 @@ type indexedFlushUnit struct {
 	publicationBytes    int64
 	commandWALFirst     uint64
 	commandWALLast      uint64
+	hasUpdates          bool
 }
 
 type indexedFlushPublishWork struct {
@@ -8824,6 +8825,7 @@ func cloneIndexedFlushUnits(in []indexedFlushUnit) []indexedFlushUnit {
 			publicationBytes:    unit.publicationBytes,
 			commandWALFirst:     unit.commandWALFirst,
 			commandWALLast:      unit.commandWALLast,
+			hasUpdates:          unit.hasUpdates,
 		}
 	}
 	return out
@@ -11800,61 +11802,111 @@ func (c *Collection) appendBufferedTextIndexFlushDeltas(pin *backenddb.Snapshot,
 	return func() { resetCollectionRunTables(deferredTextPlan.runs) }, nil
 }
 
+func domainHasBufferedIndexedUpdatesLocked(domain *collectionWriteDomain) bool {
+	if domain == nil {
+		return false
+	}
+	if domain.indexedHasUpdates {
+		return true
+	}
+	for i := range domain.indexedPublishingUnits {
+		if domain.indexedPublishingUnits[i].hasUpdates {
+			return true
+		}
+	}
+	for i := range domain.indexedFlushUnits {
+		if domain.indexedFlushUnits[i].hasUpdates {
+			return true
+		}
+	}
+	return false
+}
+
 func (c *Collection) flushBufferedIndexedLockedWithRawPublishState(domain *collectionWriteDomain, rawPublishLocked bool) error {
 	if domain == nil {
 		return nil
 	}
+	var heldRebasePin *backenddb.Snapshot
+	releaseRebasePin := func() {
+		if heldRebasePin != nil {
+			_ = heldRebasePin.Close()
+			heldRebasePin = nil
+		}
+	}
+	defer releaseRebasePin()
 	for attempt := 0; attempt < maxCollectionMutationRetries; attempt++ {
 		err := c.flushBufferedIndexedOnceLockedWithRawPublishState(domain, rawPublishLocked)
+		releaseRebasePin()
 		if err == nil {
 			return nil
 		}
 		if !isBufferedRootBaseMismatch(err) {
 			return err
 		}
-		rebased, rebaseErr := c.tryRebaseBufferedIndexedInsertsLocked(domain)
+		// Retry physical revalidation first in case a certified physical rewrite
+		// landed between revalidation and acquiring the publish pin.
+		if _, revalErr := c.revalidateBufferedWriteDomainLocked(domain); revalErr == nil {
+			continue
+		}
+		rebased, rebasePin, rebaseErr := c.tryRebaseBufferedIndexedInsertsLocked(domain)
 		if rebaseErr != nil {
+			if rebasePin != nil {
+				_ = rebasePin.Close()
+			}
 			return rebaseErr
 		}
 		if !rebased {
+			if rebasePin != nil {
+				_ = rebasePin.Close()
+			}
 			return err
 		}
+		heldRebasePin = rebasePin
 	}
-	return c.flushBufferedIndexedOnceLockedWithRawPublishState(domain, rawPublishLocked)
+	err := c.flushBufferedIndexedOnceLockedWithRawPublishState(domain, rawPublishLocked)
+	releaseRebasePin()
+	return err
 }
 
 // tryRebaseBufferedIndexedInsertsLocked attempts to rebase a purely insert-only
 // buffered indexed write domain onto the latest persisted catalog after a
 // concurrent root advancement. It re-verifies primary ID and unique secondary
-// index non-collision against the fresh snapshot before updating rootBaseIDs.
-func (c *Collection) tryRebaseBufferedIndexedInsertsLocked(domain *collectionWriteDomain) (bool, error) {
+// index non-collision against the fresh snapshot before updating rootBaseIDs,
+// and returns the snapshot pinned so the caller can keep the verified root
+// pinned through retry publish snapshot acquisition.
+func (c *Collection) tryRebaseBufferedIndexedInsertsLocked(domain *collectionWriteDomain) (bool, *backenddb.Snapshot, error) {
 	if c == nil || c.db == nil || domain == nil || domain.catalog == nil {
-		return false, nil
+		return false, nil, nil
 	}
-	if len(domain.indexedPublishingUnits) != 0 || domain.indexedDeletesOnly || domain.indexedHasUpdates {
-		return false, nil
+	if len(domain.indexedPublishingUnits) != 0 || domain.indexedDeletesOnly || domainHasBufferedIndexedUpdatesLocked(domain) {
+		return false, nil, nil
 	}
 	snap := c.db.AcquireSnapshot()
 	if snap == nil {
-		return false, backenddb.ErrClosed
+		return false, nil, backenddb.ErrClosed
 	}
-	defer func() { _ = snap.Close() }()
+	keepPin := false
+	defer func() {
+		if !keepPin {
+			_ = snap.Close()
+		}
+	}()
 
 	catalog, err := loadCollectionCatalog(snap, domain.meta.Name)
 	if err != nil {
-		return false, err
+		return false, nil, err
 	}
 	if catalog == nil {
-		return false, errCollectionNotFound
+		return false, nil, errCollectionNotFound
 	}
 	if err := rejectCatalogRootOverlaysForIndexedBufferWrite(catalog); err != nil {
-		return false, err
+		return false, nil, err
 	}
 	if !sameCollectionMeta(catalog.meta, domain.meta) {
-		return false, concurrentSchemaModificationError("buffered_sync_flush_rebase", domain.meta, catalog.meta)
+		return false, nil, concurrentSchemaModificationError("buffered_sync_flush_rebase", domain.meta, catalog.meta)
 	}
 	if columnStoreWriteEnabled(catalog.meta) {
-		return false, nil
+		return false, nil, nil
 	}
 	overlayChanged := false
 	if err := forEachPendingIndexedRootBaseIDLocked(domain, func(rootName string, _ uint64) error {
@@ -11863,15 +11915,15 @@ func (c *Collection) tryRebaseBufferedIndexedInsertsLocked(domain *collectionWri
 		}
 		return nil
 	}); err != nil {
-		return false, err
+		return false, nil, err
 	}
 	if overlayChanged {
-		return false, nil
+		return false, nil, nil
 	}
 	templateRootName := collectionTemplateRootName(catalog.meta.Name)
 	if hasPendingRootRunsForRootLocked(domain, templateRootName) {
 		if pendingBase, ok := pendingIndexedRootBaseIDLocked(domain, templateRootName); ok && catalog.rootID(templateRootName) != pendingBase {
-			return false, nil
+			return false, nil, nil
 		}
 	}
 
@@ -11886,11 +11938,11 @@ func (c *Collection) tryRebaseBufferedIndexedInsertsLocked(domain *collectionWri
 			defer func() { _ = it.Close() }()
 			for it.Valid() {
 				if !it.IsDeleted() {
-					_, getErr := snap.GetEntryAtRoot(freshPrimaryRoot, it.UnsafeKey())
-					if getErr == nil {
+					entry, getErr := snap.GetEntryAtRoot(freshPrimaryRoot, it.UnsafeKey())
+					if getErr == nil && entry.Flags&node.FlagTombstone == 0 {
 						return ErrDocumentExists
 					}
-					if !errors.Is(getErr, tree.ErrKeyNotFound) {
+					if getErr != nil && !errors.Is(getErr, tree.ErrKeyNotFound) {
 						return getErr
 					}
 				}
@@ -11901,13 +11953,13 @@ func (c *Collection) tryRebaseBufferedIndexedInsertsLocked(domain *collectionWri
 		for i := range domain.indexedFlushUnits {
 			for _, table := range domain.indexedFlushUnits[i].rootRuns[primaryRootName] {
 				if err := checkPrimaryRun(table); err != nil {
-					return false, err
+					return false, nil, err
 				}
 			}
 		}
 		for _, table := range domain.rootRuns[primaryRootName] {
 			if err := checkPrimaryRun(table); err != nil {
-				return false, err
+				return false, nil, err
 			}
 		}
 	}
@@ -11966,20 +12018,20 @@ func (c *Collection) tryRebaseBufferedIndexedInsertsLocked(domain *collectionWri
 		for i := range domain.indexedFlushUnits {
 			for _, table := range domain.indexedFlushUnits[i].rootRuns[idxRootName] {
 				if err := checkUniqueRun(table); err != nil {
-					return false, err
+					return false, nil, err
 				}
 			}
 		}
 		for _, table := range domain.rootRuns[idxRootName] {
 			if err := checkUniqueRun(table); err != nil {
-				return false, err
+				return false, nil, err
 			}
 		}
 	}
 
 	options, err := collectionPlannerOptionsForDB(c.db, catalog.meta)
 	if err != nil {
-		return false, err
+		return false, nil, err
 	}
 	rebaseBufferedIndexedRootBaseIDsForCatalogLocked(domain, catalog)
 	currentSystemRoot := snapshotSystemRoot(snap)
@@ -11993,7 +12045,8 @@ func (c *Collection) tryRebaseBufferedIndexedInsertsLocked(domain *collectionWri
 	domain.storagePolicy = options.dataStoragePolicy
 	c.setMeta(catalog.meta)
 	c.rememberCatalogAtSystemRoot(currentSystemRoot, catalog)
-	return true, nil
+	keepPin = true
+	return true, snap, nil
 }
 
 func (c *Collection) flushBufferedIndexedOnceLockedWithRawPublishState(domain *collectionWriteDomain, rawPublishLocked bool) (err error) {
@@ -12368,6 +12421,7 @@ func rotateIndexedMutableToFlushUnitLocked(domain *collectionWriteDomain) bool {
 		publicationBytes:    domain.publicationBytes,
 		commandWALFirst:     domain.indexedMutableCommandWALFirst,
 		commandWALLast:      domain.indexedMutableCommandWALLast,
+		hasUpdates:          domain.indexedHasUpdates,
 	}
 	domain.indexedFlushUnits = append(domain.indexedFlushUnits, unit)
 	domain.rootRuns = nil
@@ -12380,6 +12434,7 @@ func rotateIndexedMutableToFlushUnitLocked(domain *collectionWriteDomain) bool {
 	domain.rootRunCount = 0
 	domain.mutableCount = 0
 	domain.mutableBytes = 0
+	domain.indexedHasUpdates = false
 	domain.columnDocuments = nil
 	domain.typedReceipts = nil
 	domain.columnDocumentIndex = nil
@@ -12424,6 +12479,7 @@ func rotateIndexedMutableToFlushUnitForAsyncLocked(domain *collectionWriteDomain
 		publicationBytes:    domain.publicationBytes,
 		commandWALFirst:     domain.indexedMutableCommandWALFirst,
 		commandWALLast:      domain.indexedMutableCommandWALLast,
+		hasUpdates:          domain.indexedHasUpdates,
 	}
 	domain.indexedFlushUnits = append(domain.indexedFlushUnits, unit)
 	domain.rootRuns = nil
@@ -12438,6 +12494,7 @@ func rotateIndexedMutableToFlushUnitForAsyncLocked(domain *collectionWriteDomain
 	domain.rootRunCount = 0
 	domain.mutableCount = 0
 	domain.mutableBytes = 0
+	domain.indexedHasUpdates = false
 	domain.columnDocuments = nil
 	domain.typedReceipts = nil
 	domain.columnDocumentIndex = nil
@@ -13418,6 +13475,12 @@ func (c *Collection) insertBatchWithCommandWALIntentSchemaLocked(ids, documents 
 	var lastErr error
 	for attempt := 0; attempt < maxCollectionMutationRetries; attempt++ {
 		resultIDs, err := execute()
+		if backenddb.CommitPublicationAccepted(err) ||
+			errors.Is(err, ErrCommitAmbiguous) ||
+			errors.Is(err, backenddb.ErrRecoveryRequired) ||
+			errors.Is(err, ErrRecoveryRequired) {
+			return resultIDs, err
+		}
 		if isBufferedRootBaseMismatch(err) {
 			var flushErr error
 			switch {

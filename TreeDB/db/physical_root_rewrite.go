@@ -195,11 +195,8 @@ func (db *DB) applyPhysicalRootRewriteCommit(p *pager.Pager, retired []uint64, r
 // baseCommitSeq in pager p (with zero intervening logical mutations or page
 // retirement/reuse).
 func (db *DB) IsPhysicalRootRewrite(p *pager.Pager, oldRootID, baseCommitSeq, newRootID uint64) bool {
-	if db == nil || p == nil || oldRootID == 0 || newRootID == 0 {
+	if db == nil || p == nil || oldRootID == 0 || newRootID == 0 || oldRootID == newRootID {
 		return false
-	}
-	if oldRootID == newRootID {
-		return true
 	}
 	if !db.physicalRootRewritesActive.Load() {
 		return false
