@@ -730,3 +730,220 @@ func BenchmarkSumSecondOfDaySquareLE(b *testing.B) {
 		benchSinkInt64 = acc
 	})
 }
+
+func TestFilterEqUint8IndicesMaskedDifferential(t *testing.T) {
+	rng := rand.New(rand.NewSource(99))
+	const canary = 0x5A5A5A5A
+
+	makeAbs := func(rows int, mode int) []byte {
+		if mode == 0 {
+			return nil
+		}
+		n := (rows + 7) >> 3
+		buf := make([]byte, n)
+		switch mode {
+		case 1: // all zero (non-empty slice, no absent bits)
+		case 2: // partial (~25% absent)
+			for i := 0; i < rows; i++ {
+				if rng.Intn(4) == 0 {
+					buf[i>>3] |= 1 << uint(i&7)
+				}
+			}
+		case 3: // all set (100% absent)
+			for i := range buf {
+				buf[i] = 0xFF
+			}
+		}
+		return buf
+	}
+
+	rowSizes := []int{0, 1, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 65, 127, 131, 513}
+	batchCaps := []int{1, 7, 15, 16, 17, 31, 32, 33, 64, 256}
+	starts := []int{0, 1, 2, 3, 5, 7, 8, 9, 15, 16, 17, 23, 24, 31}
+
+	for _, rows := range rowSizes {
+		v0 := make([]byte, rows)
+		v1 := make([]byte, rows)
+		v2 := make([]byte, rows)
+		for i := 0; i < rows; i++ {
+			v0[i] = byte(rng.Intn(3))
+			v1[i] = byte(rng.Intn(3))
+			v2[i] = byte(rng.Intn(2))
+		}
+
+		// Test 2-col across all absent mode combinations.
+		for m0 := 0; m0 <= 3; m0++ {
+			for m1 := 0; m1 <= 3; m1++ {
+				abs0 := makeAbs(rows, m0)
+				abs1 := makeAbs(rows, m1)
+				for _, batchCap := range batchCaps {
+					dstBuf := make([]int, batchCap+16)
+					for i := range dstBuf {
+						dstBuf[i] = canary
+					}
+					dst := dstBuf[:batchCap]
+					dstScalar := make([]int, batchCap)
+
+					for _, st := range starts {
+						if st > rows {
+							continue
+						}
+						var gotAll, wantAll []int
+						for cur := st; cur < rows; {
+							next, n := FilterEq2Uint8IndicesMasked(v0, v1, 1, 2, abs0, abs1, cur, rows, dst)
+							gotAll = append(gotAll, dst[:n]...)
+							for k := batchCap; k < len(dstBuf); k++ {
+								if dstBuf[k] != canary {
+									t.Fatalf("FilterEq2Uint8IndicesMasked overwrote canary at +%d (rows=%d cap=%d st=%d)", k-batchCap, rows, batchCap, st)
+								}
+							}
+							if next <= cur {
+								t.Fatalf("FilterEq2Uint8IndicesMasked stalled at cur=%d rows=%d", cur, rows)
+							}
+							cur = next
+						}
+						for cur := st; cur < rows; {
+							next, n := filterEq2Uint8IndicesMaskedScalar(v0, v1, 1, 2, abs0, abs1, cur, rows, dstScalar)
+							wantAll = append(wantAll, dstScalar[:n]...)
+							cur = next
+						}
+						if !slices.Equal(gotAll, wantAll) {
+							t.Fatalf("FilterEq2Uint8IndicesMasked rows=%d cap=%d st=%d m0=%d m1=%d: got %d want %d", rows, batchCap, st, m0, m1, len(gotAll), len(wantAll))
+						}
+					}
+				}
+			}
+		}
+
+		// Test 3-col across representative absent mode combinations (including single/pair/all non-empty).
+		absCombos3 := [][3]int{
+			{0, 0, 0},
+			{2, 0, 0},
+			{0, 2, 0},
+			{0, 0, 2},
+			{2, 2, 0},
+			{2, 0, 2},
+			{0, 2, 2},
+			{1, 1, 1},
+			{2, 2, 2},
+			{3, 0, 0},
+			{0, 3, 2},
+			{2, 2, 3},
+		}
+		for _, combo := range absCombos3 {
+			abs0 := makeAbs(rows, combo[0])
+			abs1 := makeAbs(rows, combo[1])
+			abs2 := makeAbs(rows, combo[2])
+			for _, batchCap := range batchCaps {
+				dstBuf := make([]int, batchCap+16)
+				for i := range dstBuf {
+					dstBuf[i] = canary
+				}
+				dst := dstBuf[:batchCap]
+				dstScalar := make([]int, batchCap)
+
+				for _, st := range starts {
+					if st > rows {
+						continue
+					}
+					var gotAll, wantAll []int
+					for cur := st; cur < rows; {
+						next, n := FilterEq3Uint8IndicesMasked(v0, v1, v2, 1, 2, 0, abs0, abs1, abs2, cur, rows, dst)
+						gotAll = append(gotAll, dst[:n]...)
+						for k := batchCap; k < len(dstBuf); k++ {
+							if dstBuf[k] != canary {
+								t.Fatalf("FilterEq3Uint8IndicesMasked overwrote canary at +%d (rows=%d cap=%d st=%d)", k-batchCap, rows, batchCap, st)
+							}
+						}
+						if next <= cur {
+							t.Fatalf("FilterEq3Uint8IndicesMasked stalled at cur=%d rows=%d", cur, rows)
+						}
+						cur = next
+					}
+					for cur := st; cur < rows; {
+						next, n := filterEq3Uint8IndicesMaskedScalar(v0, v1, v2, 1, 2, 0, abs0, abs1, abs2, cur, rows, dstScalar)
+						wantAll = append(wantAll, dstScalar[:n]...)
+						cur = next
+					}
+					if !slices.Equal(gotAll, wantAll) {
+						t.Fatalf("FilterEq3Uint8IndicesMasked rows=%d cap=%d st=%d combo=%v: got %d want %d", rows, batchCap, st, combo, len(gotAll), len(wantAll))
+					}
+				}
+			}
+		}
+	}
+}
+
+func BenchmarkFilterEqUint8IndicesMasked(b *testing.B) {
+	rng := rand.New(rand.NewSource(101))
+	v0 := make([]byte, benchN)
+	v1 := make([]byte, benchN)
+	v2 := make([]byte, benchN)
+	abs0 := make([]byte, (benchN+7)>>3)
+	abs1 := make([]byte, (benchN+7)>>3)
+	abs2 := make([]byte, (benchN+7)>>3)
+	for i := 0; i < benchN; i++ {
+		v0[i] = byte(rng.Intn(8))
+		v1[i] = byte(rng.Intn(8))
+		v2[i] = byte(rng.Intn(4))
+		if rng.Intn(20) == 0 {
+			abs0[i>>3] |= 1 << uint(i&7)
+		}
+		if rng.Intn(20) == 0 {
+			abs1[i>>3] |= 1 << uint(i&7)
+		}
+		if rng.Intn(20) == 0 {
+			abs2[i>>3] |= 1 << uint(i&7)
+		}
+	}
+	var dst [256]int
+
+	b.Run("2Col/SIMD", func(b *testing.B) {
+		b.SetBytes(benchN * 2)
+		var acc int
+		for i := 0; i < b.N; i++ {
+			for cur := 0; cur < benchN; {
+				next, n := FilterEq2Uint8IndicesMasked(v0, v1, 1, 2, abs0, abs1, cur, benchN, dst[:])
+				acc += n
+				cur = next
+			}
+		}
+		benchSinkInt = acc
+	})
+	b.Run("2Col/Scalar", func(b *testing.B) {
+		b.SetBytes(benchN * 2)
+		var acc int
+		for i := 0; i < b.N; i++ {
+			for cur := 0; cur < benchN; {
+				next, n := filterEq2Uint8IndicesMaskedScalar(v0, v1, 1, 2, abs0, abs1, cur, benchN, dst[:])
+				acc += n
+				cur = next
+			}
+		}
+		benchSinkInt = acc
+	})
+	b.Run("3Col/SIMD", func(b *testing.B) {
+		b.SetBytes(benchN * 3)
+		var acc int
+		for i := 0; i < b.N; i++ {
+			for cur := 0; cur < benchN; {
+				next, n := FilterEq3Uint8IndicesMasked(v0, v1, v2, 1, 2, 0, abs0, abs1, abs2, cur, benchN, dst[:])
+				acc += n
+				cur = next
+			}
+		}
+		benchSinkInt = acc
+	})
+	b.Run("3Col/Scalar", func(b *testing.B) {
+		b.SetBytes(benchN * 3)
+		var acc int
+		for i := 0; i < b.N; i++ {
+			for cur := 0; cur < benchN; {
+				next, n := filterEq3Uint8IndicesMaskedScalar(v0, v1, v2, 1, 2, 0, abs0, abs1, abs2, cur, benchN, dst[:])
+				acc += n
+				cur = next
+			}
+		}
+		benchSinkInt = acc
+	})
+}

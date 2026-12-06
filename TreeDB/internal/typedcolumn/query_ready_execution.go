@@ -390,7 +390,7 @@ func PrepareQueryReadyOperator(reader *QueryReadyBaseDeltaReader, request QueryR
 					}
 				}
 				directPredicate.allowed8 = table
-				if !directPredicate.emptyAllowed && len(column.absent) == 0 && allowedCount == 1 {
+				if !directPredicate.emptyAllowed && allowedCount == 1 {
 					directPredicate.singleCode = true
 					directPredicate.targetCode = targetCode
 				}
@@ -1500,10 +1500,13 @@ func nextMatchedDirectBatch2(start, rows int, p0, p1 *queryReadyDirectPredicateP
 		v0, v1 := p0.column.values[:rows], p1.column.values[:rows]
 		a0, a1 := p0.allowed8, p1.allowed8
 		abs0, abs1 := p0.column.absent, p1.column.absent
-		if len(abs0) == 0 && len(abs1) == 0 {
-			if p0.singleCode && p1.singleCode {
+		if p0.singleCode && p1.singleCode {
+			if len(abs0) == 0 && len(abs1) == 0 {
 				return colsimd.FilterEq2Uint8Indices(v0, v1, p0.targetCode, p1.targetCode, start, rows, dst)
 			}
+			return colsimd.FilterEq2Uint8IndicesMasked(v0, v1, p0.targetCode, p1.targetCode, abs0, abs1, start, rows, dst)
+		}
+		if len(abs0) == 0 && len(abs1) == 0 {
 			for row := start; row < rows; row++ {
 				if a1[v1[row]] && a0[v0[row]] {
 					dst[n] = row
@@ -1550,10 +1553,13 @@ func nextMatchedDirectBatch3(start, rows int, p0, p1, p2 *queryReadyDirectPredic
 		v0, v1, v2 := p0.column.values[:rows], p1.column.values[:rows], p2.column.values[:rows]
 		a0, a1, a2 := p0.allowed8, p1.allowed8, p2.allowed8
 		abs0, abs1, abs2 := p0.column.absent, p1.column.absent, p2.column.absent
-		if len(abs0) == 0 && len(abs1) == 0 && len(abs2) == 0 {
-			if p0.singleCode && p1.singleCode && p2.singleCode {
+		if p0.singleCode && p1.singleCode && p2.singleCode {
+			if len(abs0) == 0 && len(abs1) == 0 && len(abs2) == 0 {
 				return colsimd.FilterEq3Uint8Indices(v0, v1, v2, p0.targetCode, p1.targetCode, p2.targetCode, start, rows, dst)
 			}
+			return colsimd.FilterEq3Uint8IndicesMasked(v0, v1, v2, p0.targetCode, p1.targetCode, p2.targetCode, abs0, abs1, abs2, start, rows, dst)
+		}
+		if len(abs0) == 0 && len(abs1) == 0 && len(abs2) == 0 {
 			for row := start; row < rows; row++ {
 				if a2[v2[row]] && a1[v1[row]] && a0[v0[row]] {
 					dst[n] = row
@@ -1594,15 +1600,52 @@ func nextMatchedDirectBatch3(start, rows int, p0, p1, p2 *queryReadyDirectPredic
 	return rows, n
 }
 
+func translateDirectBatchErr(errPrefix string, l0, l1, l2, l3 uint, translation []int) error {
+	utLen := uint(len(translation))
+	for _, local := range [4]uint{l0, l1, l2, l3} {
+		if local >= utLen || translation[local] < 0 {
+			return fmt.Errorf("%s code=%d outside domain", errPrefix, local)
+		}
+	}
+	return fmt.Errorf("%s code outside domain", errPrefix)
+}
+
 func translateDirectBatch(batch []int, rows int, col QueryReadyExecutionColumnView, translation []int, emptyGlobal int, dst []int, errPrefix string) (int, error) {
-	tLen := len(translation)
+	n := len(batch)
+	if n == 0 {
+		return 0, nil
+	}
+	_ = batch[n-1]
+	_ = dst[n-1]
+	utLen := uint(len(translation))
 	if len(col.absent) == 0 {
 		switch col.codeWidth {
 		case 1:
 			vals := col.values[:rows]
-			for i, row := range batch {
-				local := int(vals[row])
-				if local >= tLen {
+			i := 0
+			for ; i+3 < n; i += 4 {
+				l0 := uint(vals[batch[i]])
+				l1 := uint(vals[batch[i+1]])
+				l2 := uint(vals[batch[i+2]])
+				l3 := uint(vals[batch[i+3]])
+				if l0 >= utLen || l1 >= utLen || l2 >= utLen || l3 >= utLen {
+					return 0, translateDirectBatchErr(errPrefix, l0, l1, l2, l3, translation)
+				}
+				g0 := translation[l0]
+				g1 := translation[l1]
+				g2 := translation[l2]
+				g3 := translation[l3]
+				if (g0 | g1 | g2 | g3) < 0 {
+					return 0, translateDirectBatchErr(errPrefix, l0, l1, l2, l3, translation)
+				}
+				dst[i] = g0
+				dst[i+1] = g1
+				dst[i+2] = g2
+				dst[i+3] = g3
+			}
+			for ; i < n; i++ {
+				local := uint(vals[batch[i]])
+				if local >= utLen {
 					return 0, fmt.Errorf("%s code=%d outside domain", errPrefix, local)
 				}
 				g := translation[local]
@@ -1613,39 +1656,203 @@ func translateDirectBatch(batch []int, rows int, col QueryReadyExecutionColumnVi
 			}
 		case 2:
 			vals := col.values[:rows*2]
-			for i, row := range batch {
-				local := int(binary.LittleEndian.Uint16(vals[row*2:]))
-				if local >= tLen {
-					return 0, fmt.Errorf("%s code=%d outside domain", errPrefix, local)
+			if hostLittleEndian && rows > 0 && uintptr(unsafe.Pointer(&vals[0]))&1 == 0 {
+				u16 := unsafe.Slice((*uint16)(unsafe.Pointer(&vals[0])), rows)
+				i := 0
+				for ; i+3 < n; i += 4 {
+					l0 := uint(u16[batch[i]])
+					l1 := uint(u16[batch[i+1]])
+					l2 := uint(u16[batch[i+2]])
+					l3 := uint(u16[batch[i+3]])
+					if l0 >= utLen || l1 >= utLen || l2 >= utLen || l3 >= utLen {
+						return 0, translateDirectBatchErr(errPrefix, l0, l1, l2, l3, translation)
+					}
+					g0 := translation[l0]
+					g1 := translation[l1]
+					g2 := translation[l2]
+					g3 := translation[l3]
+					if (g0 | g1 | g2 | g3) < 0 {
+						return 0, translateDirectBatchErr(errPrefix, l0, l1, l2, l3, translation)
+					}
+					dst[i] = g0
+					dst[i+1] = g1
+					dst[i+2] = g2
+					dst[i+3] = g3
 				}
-				g := translation[local]
-				if g < 0 {
-					return 0, fmt.Errorf("%s code=%d outside domain", errPrefix, local)
+				for ; i < n; i++ {
+					local := uint(u16[batch[i]])
+					if local >= utLen {
+						return 0, fmt.Errorf("%s code=%d outside domain", errPrefix, local)
+					}
+					g := translation[local]
+					if g < 0 {
+						return 0, fmt.Errorf("%s code=%d outside domain", errPrefix, local)
+					}
+					dst[i] = g
 				}
-				dst[i] = g
+			} else {
+				i := 0
+				for ; i+3 < n; i += 4 {
+					l0 := uint(binary.LittleEndian.Uint16(vals[batch[i]*2:]))
+					l1 := uint(binary.LittleEndian.Uint16(vals[batch[i+1]*2:]))
+					l2 := uint(binary.LittleEndian.Uint16(vals[batch[i+2]*2:]))
+					l3 := uint(binary.LittleEndian.Uint16(vals[batch[i+3]*2:]))
+					if l0 >= utLen || l1 >= utLen || l2 >= utLen || l3 >= utLen {
+						return 0, translateDirectBatchErr(errPrefix, l0, l1, l2, l3, translation)
+					}
+					g0 := translation[l0]
+					g1 := translation[l1]
+					g2 := translation[l2]
+					g3 := translation[l3]
+					if (g0 | g1 | g2 | g3) < 0 {
+						return 0, translateDirectBatchErr(errPrefix, l0, l1, l2, l3, translation)
+					}
+					dst[i] = g0
+					dst[i+1] = g1
+					dst[i+2] = g2
+					dst[i+3] = g3
+				}
+				for ; i < n; i++ {
+					local := uint(binary.LittleEndian.Uint16(vals[batch[i]*2:]))
+					if local >= utLen {
+						return 0, fmt.Errorf("%s code=%d outside domain", errPrefix, local)
+					}
+					g := translation[local]
+					if g < 0 {
+						return 0, fmt.Errorf("%s code=%d outside domain", errPrefix, local)
+					}
+					dst[i] = g
+				}
 			}
 		default:
 			vals := col.values[:rows*4]
-			for i, row := range batch {
-				local := binary.LittleEndian.Uint32(vals[row*4:])
-				if int(local) >= tLen {
-					return 0, fmt.Errorf("%s code=%d outside domain", errPrefix, local)
+			if hostLittleEndian && rows > 0 && uintptr(unsafe.Pointer(&vals[0]))&3 == 0 {
+				u32 := unsafe.Slice((*uint32)(unsafe.Pointer(&vals[0])), rows)
+				i := 0
+				for ; i+3 < n; i += 4 {
+					l0 := uint(u32[batch[i]])
+					l1 := uint(u32[batch[i+1]])
+					l2 := uint(u32[batch[i+2]])
+					l3 := uint(u32[batch[i+3]])
+					if l0 >= utLen || l1 >= utLen || l2 >= utLen || l3 >= utLen {
+						return 0, translateDirectBatchErr(errPrefix, l0, l1, l2, l3, translation)
+					}
+					g0 := translation[l0]
+					g1 := translation[l1]
+					g2 := translation[l2]
+					g3 := translation[l3]
+					if (g0 | g1 | g2 | g3) < 0 {
+						return 0, translateDirectBatchErr(errPrefix, l0, l1, l2, l3, translation)
+					}
+					dst[i] = g0
+					dst[i+1] = g1
+					dst[i+2] = g2
+					dst[i+3] = g3
 				}
-				g := translation[local]
-				if g < 0 {
-					return 0, fmt.Errorf("%s code=%d outside domain", errPrefix, local)
+				for ; i < n; i++ {
+					local := uint(u32[batch[i]])
+					if local >= utLen {
+						return 0, fmt.Errorf("%s code=%d outside domain", errPrefix, local)
+					}
+					g := translation[local]
+					if g < 0 {
+						return 0, fmt.Errorf("%s code=%d outside domain", errPrefix, local)
+					}
+					dst[i] = g
 				}
-				dst[i] = g
+			} else {
+				i := 0
+				for ; i+3 < n; i += 4 {
+					l0 := uint(binary.LittleEndian.Uint32(vals[batch[i]*4:]))
+					l1 := uint(binary.LittleEndian.Uint32(vals[batch[i+1]*4:]))
+					l2 := uint(binary.LittleEndian.Uint32(vals[batch[i+2]*4:]))
+					l3 := uint(binary.LittleEndian.Uint32(vals[batch[i+3]*4:]))
+					if l0 >= utLen || l1 >= utLen || l2 >= utLen || l3 >= utLen {
+						return 0, translateDirectBatchErr(errPrefix, l0, l1, l2, l3, translation)
+					}
+					g0 := translation[l0]
+					g1 := translation[l1]
+					g2 := translation[l2]
+					g3 := translation[l3]
+					if (g0 | g1 | g2 | g3) < 0 {
+						return 0, translateDirectBatchErr(errPrefix, l0, l1, l2, l3, translation)
+					}
+					dst[i] = g0
+					dst[i+1] = g1
+					dst[i+2] = g2
+					dst[i+3] = g3
+				}
+				for ; i < n; i++ {
+					local := uint(binary.LittleEndian.Uint32(vals[batch[i]*4:]))
+					if local >= utLen {
+						return 0, fmt.Errorf("%s code=%d outside domain", errPrefix, local)
+					}
+					g := translation[local]
+					if g < 0 {
+						return 0, fmt.Errorf("%s code=%d outside domain", errPrefix, local)
+					}
+					dst[i] = g
+				}
 			}
 		}
-		return len(batch), nil
+		return n, nil
 	}
 	abs := col.absent
 	translated := 0
 	switch col.codeWidth {
 	case 1:
 		vals := col.values[:rows]
-		for i, row := range batch {
+		i := 0
+		for ; i+3 < n; i += 4 {
+			r0, r1, r2, r3 := batch[i], batch[i+1], batch[i+2], batch[i+3]
+			if (abs[r0>>3]&(uint8(1)<<uint(r0&7)))|
+				(abs[r1>>3]&(uint8(1)<<uint(r1&7)))|
+				(abs[r2>>3]&(uint8(1)<<uint(r2&7)))|
+				(abs[r3>>3]&(uint8(1)<<uint(r3&7))) == 0 {
+				l0 := uint(vals[r0])
+				l1 := uint(vals[r1])
+				l2 := uint(vals[r2])
+				l3 := uint(vals[r3])
+				if l0 >= utLen || l1 >= utLen || l2 >= utLen || l3 >= utLen {
+					return 0, translateDirectBatchErr(errPrefix, l0, l1, l2, l3, translation)
+				}
+				g0 := translation[l0]
+				g1 := translation[l1]
+				g2 := translation[l2]
+				g3 := translation[l3]
+				if (g0 | g1 | g2 | g3) < 0 {
+					return 0, translateDirectBatchErr(errPrefix, l0, l1, l2, l3, translation)
+				}
+				dst[i] = g0
+				dst[i+1] = g1
+				dst[i+2] = g2
+				dst[i+3] = g3
+				translated += 4
+				continue
+			}
+			for k := i; k < i+4; k++ {
+				row := batch[k]
+				if abs[row>>3]&(uint8(1)<<uint(row&7)) != 0 {
+					if emptyGlobal < 0 {
+						return 0, errors.New(errPrefix + " has no empty domain")
+					}
+					dst[k] = emptyGlobal
+					continue
+				}
+				local := uint(vals[row])
+				if local >= utLen {
+					return 0, fmt.Errorf("%s code=%d outside domain", errPrefix, local)
+				}
+				g := translation[local]
+				if g < 0 {
+					return 0, fmt.Errorf("%s code=%d outside domain", errPrefix, local)
+				}
+				dst[k] = g
+				translated++
+			}
+		}
+		for ; i < n; i++ {
+			row := batch[i]
 			if abs[row>>3]&(uint8(1)<<uint(row&7)) != 0 {
 				if emptyGlobal < 0 {
 					return 0, errors.New(errPrefix + " has no empty domain")
@@ -1653,8 +1860,8 @@ func translateDirectBatch(batch []int, rows int, col QueryReadyExecutionColumnVi
 				dst[i] = emptyGlobal
 				continue
 			}
-			local := int(vals[row])
-			if local >= tLen {
+			local := uint(vals[row])
+			if local >= utLen {
 				return 0, fmt.Errorf("%s code=%d outside domain", errPrefix, local)
 			}
 			g := translation[local]
@@ -1666,45 +1873,291 @@ func translateDirectBatch(batch []int, rows int, col QueryReadyExecutionColumnVi
 		}
 	case 2:
 		vals := col.values[:rows*2]
-		for i, row := range batch {
-			if abs[row>>3]&(uint8(1)<<uint(row&7)) != 0 {
-				if emptyGlobal < 0 {
-					return 0, errors.New(errPrefix + " has no empty domain")
+		if hostLittleEndian && rows > 0 && uintptr(unsafe.Pointer(&vals[0]))&1 == 0 {
+			u16 := unsafe.Slice((*uint16)(unsafe.Pointer(&vals[0])), rows)
+			i := 0
+			for ; i+3 < n; i += 4 {
+				r0, r1, r2, r3 := batch[i], batch[i+1], batch[i+2], batch[i+3]
+				if (abs[r0>>3]&(uint8(1)<<uint(r0&7)))|
+					(abs[r1>>3]&(uint8(1)<<uint(r1&7)))|
+					(abs[r2>>3]&(uint8(1)<<uint(r2&7)))|
+					(abs[r3>>3]&(uint8(1)<<uint(r3&7))) == 0 {
+					l0 := uint(u16[r0])
+					l1 := uint(u16[r1])
+					l2 := uint(u16[r2])
+					l3 := uint(u16[r3])
+					if l0 >= utLen || l1 >= utLen || l2 >= utLen || l3 >= utLen {
+						return 0, translateDirectBatchErr(errPrefix, l0, l1, l2, l3, translation)
+					}
+					g0 := translation[l0]
+					g1 := translation[l1]
+					g2 := translation[l2]
+					g3 := translation[l3]
+					if (g0 | g1 | g2 | g3) < 0 {
+						return 0, translateDirectBatchErr(errPrefix, l0, l1, l2, l3, translation)
+					}
+					dst[i] = g0
+					dst[i+1] = g1
+					dst[i+2] = g2
+					dst[i+3] = g3
+					translated += 4
+					continue
 				}
-				dst[i] = emptyGlobal
-				continue
+				for k := i; k < i+4; k++ {
+					row := batch[k]
+					if abs[row>>3]&(uint8(1)<<uint(row&7)) != 0 {
+						if emptyGlobal < 0 {
+							return 0, errors.New(errPrefix + " has no empty domain")
+						}
+						dst[k] = emptyGlobal
+						continue
+					}
+					local := uint(u16[row])
+					if local >= utLen {
+						return 0, fmt.Errorf("%s code=%d outside domain", errPrefix, local)
+					}
+					g := translation[local]
+					if g < 0 {
+						return 0, fmt.Errorf("%s code=%d outside domain", errPrefix, local)
+					}
+					dst[k] = g
+					translated++
+				}
 			}
-			local := int(binary.LittleEndian.Uint16(vals[row*2:]))
-			if local >= tLen {
-				return 0, fmt.Errorf("%s code=%d outside domain", errPrefix, local)
+			for ; i < n; i++ {
+				row := batch[i]
+				if abs[row>>3]&(uint8(1)<<uint(row&7)) != 0 {
+					if emptyGlobal < 0 {
+						return 0, errors.New(errPrefix + " has no empty domain")
+					}
+					dst[i] = emptyGlobal
+					continue
+				}
+				local := uint(u16[row])
+				if local >= utLen {
+					return 0, fmt.Errorf("%s code=%d outside domain", errPrefix, local)
+				}
+				g := translation[local]
+				if g < 0 {
+					return 0, fmt.Errorf("%s code=%d outside domain", errPrefix, local)
+				}
+				dst[i] = g
+				translated++
 			}
-			g := translation[local]
-			if g < 0 {
-				return 0, fmt.Errorf("%s code=%d outside domain", errPrefix, local)
+		} else {
+			i := 0
+			for ; i+3 < n; i += 4 {
+				r0, r1, r2, r3 := batch[i], batch[i+1], batch[i+2], batch[i+3]
+				if (abs[r0>>3]&(uint8(1)<<uint(r0&7)))|
+					(abs[r1>>3]&(uint8(1)<<uint(r1&7)))|
+					(abs[r2>>3]&(uint8(1)<<uint(r2&7)))|
+					(abs[r3>>3]&(uint8(1)<<uint(r3&7))) == 0 {
+					l0 := uint(binary.LittleEndian.Uint16(vals[r0*2:]))
+					l1 := uint(binary.LittleEndian.Uint16(vals[r1*2:]))
+					l2 := uint(binary.LittleEndian.Uint16(vals[r2*2:]))
+					l3 := uint(binary.LittleEndian.Uint16(vals[r3*2:]))
+					if l0 >= utLen || l1 >= utLen || l2 >= utLen || l3 >= utLen {
+						return 0, translateDirectBatchErr(errPrefix, l0, l1, l2, l3, translation)
+					}
+					g0 := translation[l0]
+					g1 := translation[l1]
+					g2 := translation[l2]
+					g3 := translation[l3]
+					if (g0 | g1 | g2 | g3) < 0 {
+						return 0, translateDirectBatchErr(errPrefix, l0, l1, l2, l3, translation)
+					}
+					dst[i] = g0
+					dst[i+1] = g1
+					dst[i+2] = g2
+					dst[i+3] = g3
+					translated += 4
+					continue
+				}
+				for k := i; k < i+4; k++ {
+					row := batch[k]
+					if abs[row>>3]&(uint8(1)<<uint(row&7)) != 0 {
+						if emptyGlobal < 0 {
+							return 0, errors.New(errPrefix + " has no empty domain")
+						}
+						dst[k] = emptyGlobal
+						continue
+					}
+					local := uint(binary.LittleEndian.Uint16(vals[row*2:]))
+					if local >= utLen {
+						return 0, fmt.Errorf("%s code=%d outside domain", errPrefix, local)
+					}
+					g := translation[local]
+					if g < 0 {
+						return 0, fmt.Errorf("%s code=%d outside domain", errPrefix, local)
+					}
+					dst[k] = g
+					translated++
+				}
 			}
-			dst[i] = g
-			translated++
+			for ; i < n; i++ {
+				row := batch[i]
+				if abs[row>>3]&(uint8(1)<<uint(row&7)) != 0 {
+					if emptyGlobal < 0 {
+						return 0, errors.New(errPrefix + " has no empty domain")
+					}
+					dst[i] = emptyGlobal
+					continue
+				}
+				local := uint(binary.LittleEndian.Uint16(vals[row*2:]))
+				if local >= utLen {
+					return 0, fmt.Errorf("%s code=%d outside domain", errPrefix, local)
+				}
+				g := translation[local]
+				if g < 0 {
+					return 0, fmt.Errorf("%s code=%d outside domain", errPrefix, local)
+				}
+				dst[i] = g
+				translated++
+			}
 		}
 	default:
 		vals := col.values[:rows*4]
-		for i, row := range batch {
-			if abs[row>>3]&(uint8(1)<<uint(row&7)) != 0 {
-				if emptyGlobal < 0 {
-					return 0, errors.New(errPrefix + " has no empty domain")
+		if hostLittleEndian && rows > 0 && uintptr(unsafe.Pointer(&vals[0]))&3 == 0 {
+			u32 := unsafe.Slice((*uint32)(unsafe.Pointer(&vals[0])), rows)
+			i := 0
+			for ; i+3 < n; i += 4 {
+				r0, r1, r2, r3 := batch[i], batch[i+1], batch[i+2], batch[i+3]
+				if (abs[r0>>3]&(uint8(1)<<uint(r0&7)))|
+					(abs[r1>>3]&(uint8(1)<<uint(r1&7)))|
+					(abs[r2>>3]&(uint8(1)<<uint(r2&7)))|
+					(abs[r3>>3]&(uint8(1)<<uint(r3&7))) == 0 {
+					l0 := uint(u32[r0])
+					l1 := uint(u32[r1])
+					l2 := uint(u32[r2])
+					l3 := uint(u32[r3])
+					if l0 >= utLen || l1 >= utLen || l2 >= utLen || l3 >= utLen {
+						return 0, translateDirectBatchErr(errPrefix, l0, l1, l2, l3, translation)
+					}
+					g0 := translation[l0]
+					g1 := translation[l1]
+					g2 := translation[l2]
+					g3 := translation[l3]
+					if (g0 | g1 | g2 | g3) < 0 {
+						return 0, translateDirectBatchErr(errPrefix, l0, l1, l2, l3, translation)
+					}
+					dst[i] = g0
+					dst[i+1] = g1
+					dst[i+2] = g2
+					dst[i+3] = g3
+					translated += 4
+					continue
 				}
-				dst[i] = emptyGlobal
-				continue
+				for k := i; k < i+4; k++ {
+					row := batch[k]
+					if abs[row>>3]&(uint8(1)<<uint(row&7)) != 0 {
+						if emptyGlobal < 0 {
+							return 0, errors.New(errPrefix + " has no empty domain")
+						}
+						dst[k] = emptyGlobal
+						continue
+					}
+					local := uint(u32[row])
+					if local >= utLen {
+						return 0, fmt.Errorf("%s code=%d outside domain", errPrefix, local)
+					}
+					g := translation[local]
+					if g < 0 {
+						return 0, fmt.Errorf("%s code=%d outside domain", errPrefix, local)
+					}
+					dst[k] = g
+					translated++
+				}
 			}
-			local := binary.LittleEndian.Uint32(vals[row*4:])
-			if int(local) >= tLen {
-				return 0, fmt.Errorf("%s code=%d outside domain", errPrefix, local)
+			for ; i < n; i++ {
+				row := batch[i]
+				if abs[row>>3]&(uint8(1)<<uint(row&7)) != 0 {
+					if emptyGlobal < 0 {
+						return 0, errors.New(errPrefix + " has no empty domain")
+					}
+					dst[i] = emptyGlobal
+					continue
+				}
+				local := uint(u32[row])
+				if local >= utLen {
+					return 0, fmt.Errorf("%s code=%d outside domain", errPrefix, local)
+				}
+				g := translation[local]
+				if g < 0 {
+					return 0, fmt.Errorf("%s code=%d outside domain", errPrefix, local)
+				}
+				dst[i] = g
+				translated++
 			}
-			g := translation[local]
-			if g < 0 {
-				return 0, fmt.Errorf("%s code=%d outside domain", errPrefix, local)
+		} else {
+			i := 0
+			for ; i+3 < n; i += 4 {
+				r0, r1, r2, r3 := batch[i], batch[i+1], batch[i+2], batch[i+3]
+				if (abs[r0>>3]&(uint8(1)<<uint(r0&7)))|
+					(abs[r1>>3]&(uint8(1)<<uint(r1&7)))|
+					(abs[r2>>3]&(uint8(1)<<uint(r2&7)))|
+					(abs[r3>>3]&(uint8(1)<<uint(r3&7))) == 0 {
+					l0 := uint(binary.LittleEndian.Uint32(vals[r0*4:]))
+					l1 := uint(binary.LittleEndian.Uint32(vals[r1*4:]))
+					l2 := uint(binary.LittleEndian.Uint32(vals[r2*4:]))
+					l3 := uint(binary.LittleEndian.Uint32(vals[r3*4:]))
+					if l0 >= utLen || l1 >= utLen || l2 >= utLen || l3 >= utLen {
+						return 0, translateDirectBatchErr(errPrefix, l0, l1, l2, l3, translation)
+					}
+					g0 := translation[l0]
+					g1 := translation[l1]
+					g2 := translation[l2]
+					g3 := translation[l3]
+					if (g0 | g1 | g2 | g3) < 0 {
+						return 0, translateDirectBatchErr(errPrefix, l0, l1, l2, l3, translation)
+					}
+					dst[i] = g0
+					dst[i+1] = g1
+					dst[i+2] = g2
+					dst[i+3] = g3
+					translated += 4
+					continue
+				}
+				for k := i; k < i+4; k++ {
+					row := batch[k]
+					if abs[row>>3]&(uint8(1)<<uint(row&7)) != 0 {
+						if emptyGlobal < 0 {
+							return 0, errors.New(errPrefix + " has no empty domain")
+						}
+						dst[k] = emptyGlobal
+						continue
+					}
+					local := uint(binary.LittleEndian.Uint32(vals[row*4:]))
+					if local >= utLen {
+						return 0, fmt.Errorf("%s code=%d outside domain", errPrefix, local)
+					}
+					g := translation[local]
+					if g < 0 {
+						return 0, fmt.Errorf("%s code=%d outside domain", errPrefix, local)
+					}
+					dst[k] = g
+					translated++
+				}
 			}
-			dst[i] = g
-			translated++
+			for ; i < n; i++ {
+				row := batch[i]
+				if abs[row>>3]&(uint8(1)<<uint(row&7)) != 0 {
+					if emptyGlobal < 0 {
+						return 0, errors.New(errPrefix + " has no empty domain")
+					}
+					dst[i] = emptyGlobal
+					continue
+				}
+				local := uint(binary.LittleEndian.Uint32(vals[row*4:]))
+				if local >= utLen {
+					return 0, fmt.Errorf("%s code=%d outside domain", errPrefix, local)
+				}
+				g := translation[local]
+				if g < 0 {
+					return 0, fmt.Errorf("%s code=%d outside domain", errPrefix, local)
+				}
+				dst[i] = g
+				translated++
+			}
 		}
 	}
 	return translated, nil

@@ -38,6 +38,14 @@ func filterEq3Uint8Indices(v0, v1, v2 []byte, c0, c1, c2 uint8, start, rows int,
 	return filterEq3Uint8IndicesScalar(v0, v1, v2, c0, c1, c2, start, rows, dst)
 }
 
+func filterEq2Uint8IndicesMasked(v0, v1 []byte, c0, c1 uint8, abs0, abs1 []byte, start, rows int, dst []int) (int, int) {
+	return filterEq2Uint8IndicesMaskedScalar(v0, v1, c0, c1, abs0, abs1, start, rows, dst)
+}
+
+func filterEq3Uint8IndicesMasked(v0, v1, v2 []byte, c0, c1, c2 uint8, abs0, abs1, abs2 []byte, start, rows int, dst []int) (int, int) {
+	return filterEq3Uint8IndicesMaskedScalar(v0, v1, v2, c0, c1, c2, abs0, abs1, abs2, start, rows, dst)
+}
+
 func bitmapAnd64(dst, a, b []uint64) {
 	bitmapAnd64Scalar(dst, a, b)
 }
