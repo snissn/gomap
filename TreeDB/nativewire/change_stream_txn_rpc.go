@@ -628,6 +628,31 @@ func (s *Server) handleTxnDelete(ctx context.Context, state *connState, sections
 	})
 }
 
+func (s *Server) admitClusterTxnAckPolicy(sections []iwire.Section) (iwire.AckPolicy, error) {
+	fallback := iwire.AckRaftCommitted
+	switch s.defaultAckPolicy {
+	case 0, iwire.AckVisible, iwire.AckRaftCommitted:
+		fallback = iwire.AckRaftCommitted
+	default:
+		fallback = s.defaultAckPolicy
+	}
+	ack, err := ackPolicyFromSections(sections, fallback)
+	if err != nil {
+		return 0, err
+	}
+	switch ack {
+	case iwire.AckVisible, iwire.AckRaftCommitted, iwire.AckFlushed:
+		return ack, nil
+	case iwire.AckSynced:
+		if err := s.admitSyncedAck(); err != nil {
+			return 0, err
+		}
+		return ack, nil
+	default:
+		return 0, protocolError(iwire.ErrInvalidCommand, "unsupported ack policy %d", ack)
+	}
+}
+
 func (s *Server) handleTxnCommit(ctx context.Context, state *connState, sections []iwire.Section) ([]byte, error) {
 	payload, ok, err := singletonSection(sections, iwire.SectionTxnPayload)
 	if err != nil {
@@ -641,7 +666,8 @@ func (s *Server) handleTxnCommit(ctx context.Context, state *connState, sections
 		return nil, err
 	}
 	if s.clusterSubmitter != nil {
-		if _, err := ackPolicyFromSections(sections, iwire.AckRaftCommitted); err != nil {
+		ack, err := s.admitClusterTxnAckPolicy(sections)
+		if err != nil {
 			return nil, err
 		}
 		provider, status, err := s.authorizeClusterSingleOwnerLeader(ctx, "txn_commit")
@@ -663,6 +689,11 @@ func (s *Server) handleTxnCommit(ctx context.Context, state *connState, sections
 		if err := provider.SubmitReplicatedTransaction(ctx, stx.clusterGroupID, stx.clusterTerm, stx.tx, writes); err != nil {
 			_ = stx.tx.Abort()
 			return nil, s.mapClusterTxnCommitError(ctx, provider, err)
+		}
+		if ack == iwire.AckFlushed || ack == iwire.AckSynced {
+			if _, err := s.satisfyMutationAckPolicyValue(ack, nil); err != nil {
+				return nil, err
+			}
 		}
 		return iwire.AppendSection(state.responseScratch(), iwire.Section{
 			ID: iwire.SectionTxnPayload,

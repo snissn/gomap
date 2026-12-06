@@ -838,3 +838,293 @@ func TestNativeWire_ClusterLockOrderingNoDeadlockOnSlowProvider(t *testing.T) {
 		t.Fatalf("cleanup returned error: %v", err)
 	}
 }
+
+func TestNativeWire_ClusterTxnCommitAckPolicyEnforcement(t *testing.T) {
+	ctx := context.Background()
+
+	newLeaderSubmitter := func() *simClusterTxnWatchSubmitter {
+		return &simClusterTxnWatchSubmitter{
+			status: ClusterSingleOwnerStatus{
+				SingleOwner: true,
+				Leader:      true,
+				GroupID:     "group-ack",
+				Term:        1,
+			},
+		}
+	}
+
+	t.Run("explicit_ack_synced_without_backend_fails_closed", func(t *testing.T) {
+		dir := t.TempDir()
+		db, err := backenddb.Open(backenddb.Options{Dir: dir})
+		if err != nil {
+			t.Fatalf("backenddb.Open: %v", err)
+		}
+		defer func() { _ = db.Close() }()
+		mgr := collections.NewCollectionManager(db)
+		defer func() { _ = mgr.Close() }()
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+			Name: "items",
+			Options: collections.CollectionOptions{
+				DocumentFormat: collections.DocumentFormatJSON,
+			},
+		}); err != nil {
+			t.Fatalf("CreateCollection: %v", err)
+		}
+
+		sub := newLeaderSubmitter()
+		srv := NewServer(ServerOptions{
+			Collections:      mgr,
+			Backend:          nil,
+			ClusterSubmitter: sub,
+		})
+		defer func() { _ = srv.Close() }()
+
+		client, cleanup, err := NewInProcessClient(ctx, srv)
+		if err != nil {
+			t.Fatalf("NewInProcessClient: %v", err)
+		}
+		defer func() { _ = cleanup() }()
+
+		txID, err := client.BeginTxn(ctx)
+		if err != nil {
+			t.Fatalf("BeginTxn: %v", err)
+		}
+		if err := client.TxnInsert(ctx, txID, "items", []byte("doc-no-backend"), []byte(`{"_id":"doc-no-backend","v":1}`)); err != nil {
+			t.Fatalf("TxnInsert: %v", err)
+		}
+
+		err = commitTxnWithAck(ctx, client, txID, iwire.AckSynced)
+		var wireErr *WireError
+		if !errors.As(err, &wireErr) || wireErr.Code != iwire.ErrDurabilityUnavailable {
+			t.Fatalf("commitTxnWithAck(AckSynced) without backend expected ErrDurabilityUnavailable, got %v", err)
+		}
+		sub.mu.Lock()
+		calls := sub.submitCalls
+		sub.mu.Unlock()
+		if calls != 0 {
+			t.Fatalf("expected 0 submit calls on pre-publication rejection, got %d", calls)
+		}
+
+		col, err := mgr.OpenCollection("items")
+		if err != nil {
+			t.Fatalf("GetCollection: %v", err)
+		}
+		if doc, err := col.Get([]byte("doc-no-backend")); err != nil || doc != nil {
+			t.Fatalf("expected uncommitted doc to be absent, got %q err=%v", string(doc), err)
+		}
+		// Transaction handle should remain intact after pre-publication ack rejection.
+		if err := client.AbortTxn(ctx, txID); err != nil {
+			t.Fatalf("AbortTxn after rejected commit: %v", err)
+		}
+	})
+
+	t.Run("default_ack_synced_without_backend_fails_closed", func(t *testing.T) {
+		dir := t.TempDir()
+		db, err := backenddb.Open(backenddb.Options{Dir: dir})
+		if err != nil {
+			t.Fatalf("backenddb.Open: %v", err)
+		}
+		defer func() { _ = db.Close() }()
+		mgr := collections.NewCollectionManager(db)
+		defer func() { _ = mgr.Close() }()
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+			Name: "items",
+			Options: collections.CollectionOptions{
+				DocumentFormat: collections.DocumentFormatJSON,
+			},
+		}); err != nil {
+			t.Fatalf("CreateCollection: %v", err)
+		}
+
+		sub := newLeaderSubmitter()
+		srv := NewServer(ServerOptions{
+			Collections:      mgr,
+			Backend:          nil,
+			ClusterSubmitter: sub,
+			DefaultAckPolicy: iwire.AckSynced,
+		})
+		defer func() { _ = srv.Close() }()
+
+		client, cleanup, err := NewInProcessClient(ctx, srv)
+		if err != nil {
+			t.Fatalf("NewInProcessClient: %v", err)
+		}
+		defer func() { _ = cleanup() }()
+
+		txID, err := client.BeginTxn(ctx)
+		if err != nil {
+			t.Fatalf("BeginTxn: %v", err)
+		}
+		if err := client.TxnInsert(ctx, txID, "items", []byte("doc-default-synced"), []byte(`{"_id":"doc-default-synced","v":2}`)); err != nil {
+			t.Fatalf("TxnInsert: %v", err)
+		}
+
+		err = client.CommitTxn(ctx, txID)
+		var wireErr *WireError
+		if !errors.As(err, &wireErr) || wireErr.Code != iwire.ErrDurabilityUnavailable {
+			t.Fatalf("CommitTxn with DefaultAckPolicy=AckSynced without backend expected ErrDurabilityUnavailable, got %v", err)
+		}
+		sub.mu.Lock()
+		calls := sub.submitCalls
+		sub.mu.Unlock()
+		if calls != 0 {
+			t.Fatalf("expected 0 submit calls on pre-publication default AckSynced rejection, got %d", calls)
+		}
+		if err := client.AbortTxn(ctx, txID); err != nil {
+			t.Fatalf("AbortTxn after rejected default AckSynced commit: %v", err)
+		}
+	})
+
+	t.Run("explicit_ack_synced_with_backend_succeeds_and_checkpoints", func(t *testing.T) {
+		dir := t.TempDir()
+		db, err := backenddb.Open(backenddb.Options{Dir: dir})
+		if err != nil {
+			t.Fatalf("backenddb.Open: %v", err)
+		}
+		mgr := collections.NewCollectionManager(db)
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+			Name: "items",
+			Options: collections.CollectionOptions{
+				DocumentFormat: collections.DocumentFormatJSON,
+			},
+		}); err != nil {
+			_ = mgr.Close()
+			_ = db.Close()
+			t.Fatalf("CreateCollection: %v", err)
+		}
+
+		sub := newLeaderSubmitter()
+		srv := NewServer(ServerOptions{
+			Collections:      mgr,
+			Backend:          db,
+			ClusterSubmitter: sub,
+		})
+		client, cleanup, err := NewInProcessClient(ctx, srv)
+		if err != nil {
+			_ = srv.Close()
+			_ = mgr.Close()
+			_ = db.Close()
+			t.Fatalf("NewInProcessClient: %v", err)
+		}
+
+		txID, err := client.BeginTxn(ctx)
+		if err != nil {
+			t.Fatalf("BeginTxn: %v", err)
+		}
+		wantDoc := []byte(`{"_id":"doc-synced","v":3}`)
+		if err := client.TxnInsert(ctx, txID, "items", []byte("doc-synced"), wantDoc); err != nil {
+			t.Fatalf("TxnInsert: %v", err)
+		}
+		if err := commitTxnWithAck(ctx, client, txID, iwire.AckSynced); err != nil {
+			t.Fatalf("commitTxnWithAck(AckSynced) with backend: %v", err)
+		}
+
+		sub.mu.Lock()
+		calls := sub.submitCalls
+		sub.mu.Unlock()
+		if calls != 1 {
+			t.Fatalf("expected 1 submit call, got %d", calls)
+		}
+
+		if err := cleanup(); err != nil {
+			t.Fatalf("cleanup: %v", err)
+		}
+		if err := srv.Close(); err != nil {
+			t.Fatalf("srv.Close: %v", err)
+		}
+		if err := mgr.Close(); err != nil {
+			t.Fatalf("mgr.Close: %v", err)
+		}
+		if err := db.Close(); err != nil {
+			t.Fatalf("db.Close: %v", err)
+		}
+
+		db2, err := backenddb.Open(backenddb.Options{Dir: dir})
+		if err != nil {
+			t.Fatalf("reopen backenddb.Open: %v", err)
+		}
+		defer func() { _ = db2.Close() }()
+		mgr2 := collections.NewCollectionManager(db2)
+		defer func() { _ = mgr2.Close() }()
+		col2, err := mgr2.OpenCollection("items")
+		if err != nil {
+			t.Fatalf("reopen GetCollection: %v", err)
+		}
+		got, err := col2.Get([]byte("doc-synced"))
+		if err != nil {
+			t.Fatalf("reopen Get(doc-synced): %v", err)
+		}
+		if !bytes.Equal(got, wantDoc) {
+			t.Fatalf("reopen doc mismatch: got %q want %q", got, wantDoc)
+		}
+	})
+
+	t.Run("explicit_and_default_ack_flushed_succeeds", func(t *testing.T) {
+		sub := newLeaderSubmitter()
+		node := newSimClusterNode(t, "ack-flushed", sub, sub)
+		node.createJSONCollection(t, "items")
+
+		client, cleanup, err := NewInProcessClient(ctx, node.server)
+		if err != nil {
+			t.Fatalf("NewInProcessClient: %v", err)
+		}
+		defer func() { _ = cleanup() }()
+
+		tx1, err := client.BeginTxn(ctx)
+		if err != nil {
+			t.Fatalf("BeginTxn 1: %v", err)
+		}
+		want1 := []byte(`{"_id":"doc-flushed-1","v":4}`)
+		if err := client.TxnInsert(ctx, tx1, "items", []byte("doc-flushed-1"), want1); err != nil {
+			t.Fatalf("TxnInsert 1: %v", err)
+		}
+		if err := commitTxnWithAck(ctx, client, tx1, iwire.AckFlushed); err != nil {
+			t.Fatalf("commitTxnWithAck(AckFlushed): %v", err)
+		}
+
+		col, err := node.mgr.OpenCollection("items")
+		if err != nil {
+			t.Fatalf("GetCollection: %v", err)
+		}
+		got1, err := col.Get([]byte("doc-flushed-1"))
+		if err != nil {
+			t.Fatalf("Get(doc-flushed-1): %v", err)
+		}
+		if !bytes.Equal(got1, want1) {
+			t.Fatalf("doc-flushed-1 mismatch: got %q want %q", got1, want1)
+		}
+
+		// Also verify DefaultAckPolicy: AckFlushed with omitted SectionAckPolicy.
+		srvFlushed := NewServer(ServerOptions{
+			Collections:      node.mgr,
+			Backend:          node.db,
+			ClusterSubmitter: sub,
+			DefaultAckPolicy: iwire.AckFlushed,
+		})
+		defer func() { _ = srvFlushed.Close() }()
+		client2, cleanup2, err := NewInProcessClient(ctx, srvFlushed)
+		if err != nil {
+			t.Fatalf("NewInProcessClient 2: %v", err)
+		}
+		defer func() { _ = cleanup2() }()
+
+		tx2, err := client2.BeginTxn(ctx)
+		if err != nil {
+			t.Fatalf("BeginTxn 2: %v", err)
+		}
+		want2 := []byte(`{"_id":"doc-flushed-2","v":5}`)
+		if err := client2.TxnInsert(ctx, tx2, "items", []byte("doc-flushed-2"), want2); err != nil {
+			t.Fatalf("TxnInsert 2: %v", err)
+		}
+		if err := client2.CommitTxn(ctx, tx2); err != nil {
+			t.Fatalf("CommitTxn(default AckFlushed): %v", err)
+		}
+		got2, err := col.Get([]byte("doc-flushed-2"))
+		if err != nil {
+			t.Fatalf("Get(doc-flushed-2): %v", err)
+		}
+		if !bytes.Equal(got2, want2) {
+			t.Fatalf("doc-flushed-2 mismatch: got %q want %q", got2, want2)
+		}
+	})
+}
