@@ -892,11 +892,16 @@ static void encode_slot_row(WireBuf *wb, const ColTableMeta *m,
       }
       const float *vals = (const float *)ARR_DATA_PTR(arr);
       wb_u32(wb, (uint32_t)dim);
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+      if (dim > 0)
+        wb_bytes(wb, (const unsigned char *)vals, (size_t)dim * 4);
+#else
       for (int k = 0; k < dim; k++) {
         uint32_t fbits;
         memcpy(&fbits, &vals[k], 4);
         wb_u32(wb, fbits);
       }
+#endif
       if ((Pointer)arr != DatumGetPointer(d))
         pfree(arr);
       break;
