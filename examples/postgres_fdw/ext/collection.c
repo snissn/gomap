@@ -1322,16 +1322,22 @@ static bool rhs_type_supported(Oid t) {
 
 /* Extract pushable predicates from RestrictInfo list into serializable Lists.
  * Returns true if ALL clauses in scan_clauses were pushed (zero residual). */
-static bool extract_pushable_preds(List *clauses, Index relid,
-                                   const ColTableMeta *m, bool is_base_scan,
-                                   List **out_cols, List **out_jpaths,
-                                   List **out_ops, List **out_rhs_types,
-                                   List **out_exprs, Expr **out_pk_eq_expr) {
+static bool extract_pushable_preds_ex(List *clauses, Index relid,
+                                      const ColTableMeta *m, bool is_base_scan,
+                                      List **out_cols, List **out_jpaths,
+                                      List **out_ops, List **out_rhs_types,
+                                      List **out_exprs, Expr **out_pk_eq_expr,
+                                      Expr **out_pk_any_expr,
+                                      Oid *out_pk_any_elem_oid) {
   bool all_pushed = true;
   int pushed = list_length(*out_cols);
   ListCell *lc;
   if (out_pk_eq_expr)
     *out_pk_eq_expr = NULL;
+  if (out_pk_any_expr)
+    *out_pk_any_expr = NULL;
+  if (out_pk_any_elem_oid)
+    *out_pk_any_elem_oid = InvalidOid;
 
   foreach (lc, clauses) {
     RestrictInfo *ri = lfirst_node(RestrictInfo, lc);
@@ -1458,9 +1464,55 @@ static bool extract_pushable_preds(List *clauses, Index relid,
       }
     }
 
+    if (is_base_scan && out_pk_any_expr && *out_pk_any_expr == NULL &&
+        IsA(cl, ScalarArrayOpExpr)) {
+      ScalarArrayOpExpr *sao = (ScalarArrayOpExpr *)cl;
+      if (sao->useOr && list_length(sao->args) == 2 && m->pk_idx >= 0) {
+        Expr *a0 = (Expr *)linitial(sao->args);
+        Expr *a1 = (Expr *)lsecond(sao->args);
+        int ci = -1;
+        char jpath[128];
+        Oid col_oid = InvalidOid;
+        if (match_col_or_jsonb_field(a0, relid, m, false, &ci, jpath,
+                                     sizeof(jpath), &col_oid) &&
+            ci == m->pk_idx && jpath[0] == '\0' &&
+            is_eval_safe_rhs((Node *)a1)) {
+          Oid funcid = get_opcode(sao->opno);
+          Oid elem_oid = get_element_type(exprType((Node *)a1));
+          uint8_t pk_t = m->col_types[ci];
+          bool ok_op = false;
+          if ((pk_t == COL_TYPE_INT8 || pk_t == COL_TYPE_INT4) &&
+              (elem_oid == INT8OID || elem_oid == INT4OID) &&
+              (funcid == F_INT8EQ || funcid == F_INT4EQ ||
+               funcid == F_INT84EQ || funcid == F_INT48EQ)) {
+            ok_op = true;
+          } else if (pk_t == COL_TYPE_TEXT && elem_oid == TEXTOID &&
+                     funcid == F_TEXTEQ &&
+                     collation_is_deterministic(sao->inputcollid)) {
+            ok_op = true;
+          }
+          if (ok_op) {
+            *out_pk_any_expr = a1;
+            if (out_pk_any_elem_oid)
+              *out_pk_any_elem_oid = elem_oid;
+          }
+        }
+      }
+    }
+
     all_pushed = false;
   }
   return all_pushed;
+}
+
+static bool extract_pushable_preds(List *clauses, Index relid,
+                                   const ColTableMeta *m, bool is_base_scan,
+                                   List **out_cols, List **out_jpaths,
+                                   List **out_ops, List **out_rhs_types,
+                                   List **out_exprs, Expr **out_pk_eq_expr) {
+  return extract_pushable_preds_ex(clauses, relid, m, is_base_scan, out_cols,
+                                   out_jpaths, out_ops, out_rhs_types,
+                                   out_exprs, out_pk_eq_expr, NULL, NULL);
 }
 
 static bool is_treedb_vector_distance_fn(Oid funcid) {
@@ -1582,10 +1634,15 @@ void col_get_rel_size(PlannerInfo *root, RelOptInfo *baserel,
   col_load_meta_oid(foreigntableid, &m);
   List *p_cols = NIL, *p_jp = NIL, *p_ops = NIL, *p_rt = NIL, *p_ex = NIL;
   Expr *pk_eq = NULL;
-  extract_pushable_preds(baserel->baserestrictinfo, baserel->relid, &m, true,
-                         &p_cols, &p_jp, &p_ops, &p_rt, &p_ex, &pk_eq);
+  Expr *pk_any = NULL;
+  Oid pk_any_elem = InvalidOid;
+  extract_pushable_preds_ex(baserel->baserestrictinfo, baserel->relid, &m, true,
+                            &p_cols, &p_jp, &p_ops, &p_rt, &p_ex, &pk_eq,
+                            &pk_any, &pk_any_elem);
   if (pk_eq != NULL)
     baserel->rows = 1;
+  else if (pk_any != NULL)
+    baserel->rows = 16;
   else if (p_cols != NIL)
     baserel->rows = 100;
   else
@@ -1610,17 +1667,27 @@ ForeignScan *col_get_plan(PlannerInfo *root, RelOptInfo *baserel,
 
   List *p_cols = NIL, *p_jp = NIL, *p_ops = NIL, *p_rt = NIL, *p_ex = NIL;
   Expr *pk_eq = NULL;
-  bool all_pushed = extract_pushable_preds(
+  Expr *pk_any = NULL;
+  Oid pk_any_elem = InvalidOid;
+  bool all_pushed = extract_pushable_preds_ex(
       scan_clauses, baserel->relid, &m, true, &p_cols, &p_jp, &p_ops, &p_rt,
-      &p_ex, &pk_eq);
+      &p_ex, &pk_eq, &pk_any, &pk_any_elem);
 
-  bool is_point = (pk_eq != NULL && root->parse->commandType == CMD_SELECT &&
-                   !root->parse->hasModifyingCTE);
+  int point_mode = 0;
+  if (root->parse->commandType == CMD_SELECT && !root->parse->hasModifyingCTE) {
+    if (pk_eq != NULL)
+      point_mode = 1;
+    else if (pk_any != NULL)
+      point_mode = 2;
+  }
   List *fdw_exprs = NIL;
   Oid pk_rhs_oid = InvalidOid;
-  if (is_point) {
+  if (point_mode == 1) {
     fdw_exprs = list_make1(pk_eq);
     pk_rhs_oid = exprType((Node *)pk_eq);
+  } else if (point_mode == 2) {
+    fdw_exprs = list_make1(pk_any);
+    pk_rhs_oid = pk_any_elem;
   } else {
     fdw_exprs = p_ex;
   }
@@ -1632,7 +1699,7 @@ ForeignScan *col_get_plan(PlannerInfo *root, RelOptInfo *baserel,
   List *quals = extract_actual_clauses(scan_clauses, false);
   List *priv = list_make5(makeInteger(COLL_BASE_PLAN_TAG),
                           makeInteger((int)foreigntableid),
-                          makeInteger(is_point ? 1 : 0),
+                          makeInteger(point_mode),
                           makeInteger((int)pk_rhs_oid), p_cols);
   priv = lappend(priv, p_jp);
   priv = lappend(priv, p_ops);
@@ -1770,8 +1837,14 @@ void col_add_upper_paths(PlannerInfo *root, UpperRelationKind stage,
         case F_SUM_INT8:
           aop = COLL_AGG_SUM;
           break;
+        case F_SUM_FLOAT8:
+          aop = COLL_AGG_SUM;
+          break;
         case F_MIN_INT8:
         case F_MIN_INT4:
+          aop = COLL_AGG_MIN;
+          break;
+        case F_MIN_FLOAT8:
           aop = COLL_AGG_MIN;
           break;
         case F_MIN_TEXT:
@@ -1781,6 +1854,9 @@ void col_add_upper_paths(PlannerInfo *root, UpperRelationKind stage,
           break;
         case F_MAX_INT8:
         case F_MAX_INT4:
+          aop = COLL_AGG_MAX;
+          break;
+        case F_MAX_FLOAT8:
           aop = COLL_AGG_MAX;
           break;
         case F_MAX_TEXT:
@@ -2100,13 +2176,18 @@ typedef struct CollScanState {
   uint32_t handle;
   bool is_upper;
   int mode; /* 0=base scan, 1=AGG, 2=VECTOR_ANN, 3=ORDERED_SCAN */
-  bool is_point;
+  int point_mode; /* 0=scan, 1=single pk get, 2=multi pk get */
   Oid pk_rhs_oid;
   List *expr_states;
 
   bool started;
   bool empty;
   bool point_done;
+  int64_t *mg_i64;
+  char **mg_str;
+  size_t *mg_slen;
+  int mg_total;
+  int mg_pos;
   bool autocommit_ro;
   bool is_grouped;
   bool synth_empty_agg;
@@ -2418,7 +2499,7 @@ void col_begin_scan(ForeignScanState *node, int eflags) {
 
   if (!s->is_upper) {
     s->mode = 0;
-    s->is_point = intVal(list_nth(priv, 2)) != 0;
+    s->point_mode = intVal(list_nth(priv, 2));
     s->pk_rhs_oid = (Oid)intVal(list_nth(priv, 3));
     List *proj = (List *)list_nth(priv, 8);
     s->out_ncols = list_length(proj);
@@ -2432,8 +2513,10 @@ void col_begin_scan(ForeignScanState *node, int eflags) {
       s->out_types[i] = s->meta.col_types[ci];
       s->out_slot_map[i] = s->meta.attnos[ci] - 1;
     }
-    if (s->is_point)
+    if (s->point_mode == 1)
       strlcpy(s->route_name, "collection_point", sizeof(s->route_name));
+    else if (s->point_mode == 2)
+      strlcpy(s->route_name, "collection_multi_point", sizeof(s->route_name));
   } else {
     s->mode = intVal(list_nth(priv, 2));
     List *types = (List *)list_nth(priv, 9);
@@ -2463,7 +2546,7 @@ void col_begin_scan(ForeignScanState *node, int eflags) {
   t_check_estate(node->ss.ps.state);
   {
     EState *es = node->ss.ps.state;
-    s->autocommit_ro = s->is_point && !IsTransactionBlock() &&
+    s->autocommit_ro = (s->point_mode == 1 || s->point_mode == 2) && !IsTransactionBlock() &&
                        !coll_xact_active && !coll_xact_writes &&
                        GetCurrentTransactionNestLevel() == 1 &&
                        es != NULL && es->es_plannedstmt != NULL &&
@@ -2515,13 +2598,273 @@ static bool col_fetch_next_page(ForeignScanState *node, CollScanState *s) {
   return s->page_left > 0;
 }
 
+
+static int cmp_i64_asc(const void *a, const void *b) {
+  int64_t va = *(const int64_t *)a;
+  int64_t vb = *(const int64_t *)b;
+  return (va > vb) - (va < vb);
+}
+
+typedef struct {
+  char *s;
+  size_t len;
+} MgStrSlice;
+
+static int cmp_str_slice_asc(const void *a, const void *b) {
+  const MgStrSlice *sa = (const MgStrSlice *)a;
+  const MgStrSlice *sb = (const MgStrSlice *)b;
+  size_t m = sa->len < sb->len ? sa->len : sb->len;
+  int c = m > 0 ? memcmp(sa->s, sb->s, m) : 0;
+  if (c != 0)
+    return c;
+  return (sa->len > sb->len) - (sa->len < sb->len);
+}
+
+static void col_free_multiget(CollScanState *s) {
+  if (s->mg_i64) {
+    pfree(s->mg_i64);
+    s->mg_i64 = NULL;
+  }
+  if (s->mg_str) {
+    for (int i = 0; i < s->mg_total; i++) {
+      if (s->mg_str[i])
+        pfree(s->mg_str[i]);
+    }
+    pfree(s->mg_str);
+    s->mg_str = NULL;
+  }
+  if (s->mg_slen) {
+    pfree(s->mg_slen);
+    s->mg_slen = NULL;
+  }
+  s->mg_total = 0;
+  s->mg_pos = 0;
+}
+
+static void col_init_multiget_keys(ForeignScanState *node, CollScanState *s) {
+  ExprState *es = (ExprState *)linitial(s->expr_states);
+  bool isnull = false;
+  Datum d = ExecEvalExprSwitchContext(es, node->ss.ps.ps_ExprContext, &isnull);
+  if (isnull) {
+    s->empty = true;
+    return;
+  }
+  ArrayType *arr = DatumGetArrayTypeP(d);
+  Oid elem_oid = ARR_ELEMTYPE(arr);
+  int16 elmlen;
+  bool elmbyval;
+  char elmalign;
+  get_typlenbyvalalign(elem_oid, &elmlen, &elmbyval, &elmalign);
+  Datum *elems = NULL;
+  bool *nulls = NULL;
+  int nelems = 0;
+  deconstruct_array(arr, elem_oid, elmlen, elmbyval, elmalign, &elems, &nulls,
+                    &nelems);
+  if (nelems <= 0) {
+    if (elems)
+      pfree(elems);
+    if (nulls)
+      pfree(nulls);
+    if ((Pointer)arr != DatumGetPointer(d))
+      pfree(arr);
+    s->empty = true;
+    return;
+  }
+
+  MemoryContext old = MemoryContextSwitchTo(node->ss.ps.state->es_query_cxt);
+  uint8_t pk_t = s->meta.col_types[s->meta.pk_idx];
+  if (pk_t == COL_TYPE_INT8 || pk_t == COL_TYPE_INT4) {
+    int64_t *vals = (int64_t *)palloc(sizeof(int64_t) * (size_t)nelems);
+    int n = 0;
+    for (int i = 0; i < nelems; i++) {
+      if (nulls[i])
+        continue;
+      int64_t v = (elem_oid == INT4OID) ? (int64_t)DatumGetInt32(elems[i])
+                                        : (int64_t)DatumGetInt64(elems[i]);
+      if (pk_t == COL_TYPE_INT4 && (v < PG_INT32_MIN || v > PG_INT32_MAX))
+        continue;
+      vals[n++] = v;
+    }
+    if (n > 1)
+      qsort(vals, (size_t)n, sizeof(int64_t), cmp_i64_asc);
+    int u = 0;
+    for (int i = 0; i < n; i++) {
+      if (u == 0 || vals[i] != vals[u - 1])
+        vals[u++] = vals[i];
+    }
+    if (u == 0) {
+      pfree(vals);
+      s->empty = true;
+    } else {
+      s->mg_i64 = vals;
+      s->mg_total = u;
+      s->mg_pos = 0;
+    }
+  } else if (pk_t == COL_TYPE_TEXT) {
+    MgStrSlice *slices = (MgStrSlice *)palloc(sizeof(MgStrSlice) * (size_t)nelems);
+    int n = 0;
+    for (int i = 0; i < nelems; i++) {
+      if (nulls[i])
+        continue;
+      text *tx = DatumGetTextPP(elems[i]);
+      size_t slen = (size_t)VARSIZE_ANY_EXHDR(tx);
+      if (slen == 0)
+        continue;
+      char *cp = (char *)palloc(slen);
+      memcpy(cp, VARDATA_ANY(tx), slen);
+      slices[n].s = cp;
+      slices[n].len = slen;
+      n++;
+    }
+    if (n > 1)
+      qsort(slices, (size_t)n, sizeof(MgStrSlice), cmp_str_slice_asc);
+    if (n == 0) {
+      pfree(slices);
+      s->empty = true;
+    } else {
+      s->mg_str = (char **)palloc(sizeof(char *) * (size_t)n);
+      s->mg_slen = (size_t *)palloc(sizeof(size_t) * (size_t)n);
+      int u = 0;
+      for (int i = 0; i < n; i++) {
+        if (u > 0 && slices[i].len == s->mg_slen[u - 1] &&
+            memcmp(slices[i].s, s->mg_str[u - 1], slices[i].len) == 0) {
+          pfree(slices[i].s);
+          continue;
+        }
+        s->mg_str[u] = slices[i].s;
+        s->mg_slen[u] = slices[i].len;
+        u++;
+      }
+      pfree(slices);
+      s->mg_total = u;
+      s->mg_pos = 0;
+    }
+  } else {
+    s->empty = true;
+  }
+  MemoryContextSwitchTo(old);
+
+  pfree(elems);
+  pfree(nulls);
+  if ((Pointer)arr != DatumGetPointer(d))
+    pfree(arr);
+
+  /* If multi-get spans more than one IPC chunk (either >4096 keys or >2 MiB of
+   * encoded text keys), disable autocommit_ro and pin a statement-wide read
+   * version so all chunks observe a single consistent database snapshot. */
+  if (!s->empty && s->autocommit_ro) {
+    bool multi_chunk = (s->mg_total > 4096);
+    if (!multi_chunk && pk_t != COL_TYPE_INT8 && pk_t != COL_TYPE_INT4) {
+      size_t total_bytes = 32;
+      for (int i = 0; i < s->mg_total; i++) {
+        size_t kl = s->mg_slen[i];
+        if (kl > (size_t)(2 * 1024 * 1024) ||
+            total_bytes + 4 + kl > (size_t)(2 * 1024 * 1024)) {
+          multi_chunk = true;
+          break;
+        }
+        total_bytes += 4 + kl;
+      }
+    }
+    if (multi_chunk) {
+      s->autocommit_ro = false;
+      s->handle = col_ensure_open_ex(&s->meta, false, false, false);
+    }
+  }
+}
+
+static bool col_fetch_next_multiget_chunk(ForeignScanState *node,
+                                          CollScanState *s) {
+  const size_t max_chunk_bytes = 2 * 1024 * 1024;
+  const size_t max_single_key_bytes = 3 * 1024 * 1024;
+  uint8_t pk_t = s->meta.col_types[s->meta.pk_idx];
+
+  /* Skip any impossible text key exceeding the IPC frame budget (cannot exist
+   * in TreeDB because inserts are bounded by the same 4 MiB IPC frame limit). */
+  if (pk_t != COL_TYPE_INT8 && pk_t != COL_TYPE_INT4) {
+    while (s->mg_pos < s->mg_total && s->mg_slen[s->mg_pos] > max_single_key_bytes)
+      s->mg_pos++;
+  }
+  if (s->mg_pos >= s->mg_total)
+    return false;
+
+  int chunk = 0;
+  size_t est_bytes = 32;
+  if (pk_t == COL_TYPE_INT8 || pk_t == COL_TYPE_INT4) {
+    chunk = s->mg_total - s->mg_pos;
+    if (chunk > 4096)
+      chunk = 4096;
+    est_bytes += (size_t)chunk * 8;
+  } else {
+    while (s->mg_pos + chunk < s->mg_total && chunk < 4096) {
+      size_t kl = s->mg_slen[s->mg_pos + chunk];
+      if (kl > max_single_key_bytes)
+        break;
+      if (chunk > 0 && est_bytes + 4 + kl > max_chunk_bytes)
+        break;
+      est_bytes += 4 + kl;
+      chunk++;
+    }
+  }
+
+  WireBuf wb;
+  wb_init(&wb, est_bytes + 32);
+  wb_u8(&wb, COLL_OP_PREFIX);
+  wb_u8(&wb, COLL_SUB_MULTI_GET);
+  wb_u32(&wb, s->handle);
+  wb_u8(&wb, s->autocommit_ro
+                 ? COLL_FLAG_AUTOCOMMIT_RO
+                 : (IsTransactionBlock() ? COLL_FLAG_EXPLICIT_TXN : 0));
+  wb_u32(&wb, (uint32_t)chunk);
+  for (int i = 0; i < chunk; i++) {
+    int idx = s->mg_pos + i;
+    if (pk_t == COL_TYPE_INT8 || pk_t == COL_TYPE_INT4) {
+      wb_u64(&wb, (uint64_t)s->mg_i64[idx]);
+    } else {
+      wb_u32bytes(&wb, s->mg_str[idx], s->mg_slen[idx]);
+    }
+  }
+  wb_u64(&wb, 0);
+  s->mg_pos += chunk;
+
+  const unsigned char *resp = NULL;
+  size_t resp_len = 0;
+  char *err = ipc_raw_call(wb.data, wb.len, &resp, &resp_len);
+  wb_free(&wb);
+  t_check_coll_err(err);
+
+  const unsigned char *p = resp;
+  const unsigned char *end = resp + resp_len;
+  s->cursor_id = rd_u64(&p, end);
+  uint32_t rflags = rd_u32(&p, end);
+  s->terminal = (rflags & (1U << 31)) != 0;
+  s->page_left = rflags & 0x7fffffffU;
+  if (s->terminal)
+    s->cursor_id = 0;
+
+  size_t rem = (size_t)(end - p);
+  if (s->page_buf) {
+    pfree(s->page_buf);
+    s->page_buf = NULL;
+  }
+  if (rem > 0) {
+    MemoryContext old = MemoryContextSwitchTo(node->ss.ps.state->es_query_cxt);
+    s->page_buf = (unsigned char *)palloc(rem);
+    memcpy(s->page_buf, p, rem);
+    MemoryContextSwitchTo(old);
+  }
+  s->page_len = rem;
+  s->page_off = 0;
+  return true;
+}
+
 TupleTableSlot *col_iterate_scan(ForeignScanState *node) {
   CollScanState *s = (CollScanState *)node->fdw_state;
   TupleTableSlot *out = node->ss.ss_ScanTupleSlot;
   t_check_estate(node->ss.ps.state);
   ExecClearTuple(out);
 
-  if (s->is_point) {
+  if (s->point_mode == 1) {
     if (s->point_done)
       return out;
     s->point_done = true;
@@ -2561,6 +2904,34 @@ TupleTableSlot *col_iterate_scan(ForeignScanState *node) {
     decode_wire_row_into_slot(&p, resp + resp_len, s->out_ncols, s->out_types,
                               s->out_slot_map, out);
     MemoryContextSwitchTo(old);
+    ExecStoreVirtualTuple(out);
+    s->rows_fetched++;
+    return out;
+  }
+
+  if (s->point_mode == 2) {
+    if (!s->started) {
+      s->started = true;
+      col_init_multiget_keys(node, s);
+    }
+    if (s->empty)
+      return out;
+    while (s->page_left == 0) {
+      if (s->cursor_id != 0 && !s->terminal) {
+        if (col_fetch_next_page(node, s))
+          break;
+      }
+      if (!col_fetch_next_multiget_chunk(node, s))
+        return out;
+    }
+    MemoryContextReset(s->row_ctx);
+    MemoryContext old = MemoryContextSwitchTo(s->row_ctx);
+    const unsigned char *p = s->page_buf + s->page_off;
+    decode_wire_row_into_slot(&p, s->page_buf + s->page_len, s->out_ncols,
+                              s->out_types, s->out_slot_map, out);
+    MemoryContextSwitchTo(old);
+    s->page_off = (size_t)(p - s->page_buf);
+    s->page_left--;
     ExecStoreVirtualTuple(out);
     s->rows_fetched++;
     return out;
@@ -2643,6 +3014,7 @@ void col_rescan(ForeignScanState *node) {
   if (!s)
     return;
   col_close_cursor(s);
+  col_free_multiget(s);
   s->started = false;
   s->empty = false;
   s->point_done = false;
@@ -2655,6 +3027,7 @@ void col_end_scan(ForeignScanState *node) {
   if (!s)
     return;
   col_close_cursor(s);
+  col_free_multiget(s);
   if (s->row_ctx) {
     MemoryContextDelete(s->row_ctx);
     s->row_ctx = NULL;
@@ -2667,8 +3040,10 @@ void col_explain_scan(ForeignScanState *node, ExplainState *es) {
     return;
 
   if (!s->route_name[0]) {
-    if (s->is_point) {
+    if (s->point_mode == 1) {
       strlcpy(s->route_name, "collection_point", sizeof(s->route_name));
+    } else if (s->point_mode == 2) {
+      strlcpy(s->route_name, "collection_multi_point", sizeof(s->route_name));
     } else {
       s->handle = col_ensure_open(&s->meta, false, true);
       if (s->handle != 0) {
