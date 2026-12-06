@@ -1812,10 +1812,10 @@ func TestNativeBulkInsertPreimageTemplateV1LargeValuePayloadNotMischarged(t *tes
 	opts := treedb.OptionsFor(treedb.ProfileNoWALFast, dir)
 	opts.MemtableMode = "cow_btree"
 	limits := treedb.DefaultCOWMemtableLimits()
-	limits.MaxTotalBytes = 16 << 20
-	limits.MaxInFlightBytes = 8 << 20
-	limits.MaxRetiredBytes = 16 << 20
-	limits.MaxGenerationBytes = 4 << 20
+	limits.MaxTotalBytes = 32 << 20
+	limits.MaxInFlightBytes = 16 << 20
+	limits.MaxRetiredBytes = 32 << 20
+	limits.MaxGenerationBytes = 8 << 20
 	opts.COWMemtableLimits = limits
 	opts.BackgroundCheckpointInterval = -1
 	opts.BackgroundCheckpointIdleDuration = -1
@@ -1854,8 +1854,9 @@ func TestNativeBulkInsertPreimageTemplateV1LargeValuePayloadNotMischarged(t *tes
 
 	// Both TD1E envelopes with an 8 KiB value body (tiny 2-field TD1T header)
 	// and TD1H hash-ref docs (zero inline templates) must fit comfortably inside
-	// the 8 MiB MaxInFlightBytes budget (still ~4x smaller than the old ~31 MiB
-	// charge, while covering the maintenance reservation + 6x slotted conversion).
+	// the 16 MiB MaxInFlightBytes budget (still ~2x smaller than the old ~31 MiB
+	// charge, while covering the maintenance reservation + 16x retained-generation
+	// slotted conversion bound).
 	parsedSeed, err := parseTemplateV1InsertDocument(seedDoc, false)
 	if err != nil {
 		t.Fatalf("parse seed: %v", err)
@@ -2004,9 +2005,9 @@ func TestNativeTemplateConversionChargeCoversSlottedExpansion(t *testing.T) {
 		t.Fatalf("nativeTemplateConversionCharge: %v", err)
 	}
 	// A 128-bool TD1H doc (~164 B) expands to ~392 B slotted plus ~1 KiB
-	// temporary offsets; conversion charge must strictly cover expansion +
-	// arena doubling (6x) + temporary offsets.
-	minExpected := uint64(len(hashDoc))*6 + uint64(len(hashDoc))*uint64(unsafe.Sizeof(int(0)))
+	// temporary offsets; conversion charge must strictly cover all retained
+	// arena generations (16x) + temporary offsets.
+	minExpected := uint64(len(hashDoc))*16 + uint64(len(hashDoc))*uint64(unsafe.Sizeof(int(0)))
 	if charge < minExpected {
 		t.Fatalf("conversion charge=%d < minExpected=%d (hashDoc=%d B)", charge, minExpected, len(hashDoc))
 	}

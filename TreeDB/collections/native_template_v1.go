@@ -126,17 +126,18 @@ func nativeTemplateConversionCharge(documents [][]byte) (uint64, error) {
 		return 0, nil
 	}
 	// Each 1-byte scalar field can expand by a 2-byte slotted offset entry
-	// (~3x output size); starting from the ~1x arena estimate, doubling growth
-	// can transiently hold old+new buffers (2x + 4x = 6x input). Add 32
-	// bytes/doc for root/slotted headers.
-	if totalBytes > ^uint64(0)/6 {
+	// (~3x output size). Because prepared slices borrow earlier arena backing
+	// arrays across Go's >=1.25x large-slice growth steps from the ~1x initial
+	// estimate up to <=3.75x final capacity, the geometric sum of all retained
+	// generations is strictly bounded by 16x input bytes + 200 B/doc headers.
+	if totalBytes > ^uint64(0)/16 {
 		return 0, memtable.ErrCOWCapacity
 	}
-	arenaUpper := totalBytes * 6
-	if nonStoredCount > ^uint64(0)/32 {
+	arenaUpper := totalBytes * 16
+	if nonStoredCount > ^uint64(0)/200 {
 		return 0, memtable.ErrCOWCapacity
 	}
-	headerUpper := nonStoredCount * 32
+	headerUpper := nonStoredCount * 200
 	if headerUpper > ^uint64(0)-arenaUpper {
 		return 0, memtable.ErrCOWCapacity
 	}
