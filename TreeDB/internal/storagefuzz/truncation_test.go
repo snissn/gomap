@@ -1279,7 +1279,7 @@ func runTruncScenarioMatrix(t *testing.T, sc truncScenario, stress bool) {
 		t.Fatalf("%s: expected >=1 non-empty value_vlog segment in closedDir", sc.name)
 	}
 	wantCompressed := sc.codec.compression != treedb.ValueLogCompressionOff
-	targetHasExpectedFlags := func(tgt truncTarget) bool {
+	targetHasExpectedFlags := func(tgt truncTargetFile) bool {
 		raw, rErr := os.ReadFile(filepath.Join(fx.closedDir, tgt.relPath))
 		if rErr != nil {
 			return false
