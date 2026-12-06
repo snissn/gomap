@@ -14,6 +14,7 @@ import (
 
 	batchpkg "github.com/snissn/gomap/TreeDB/batch"
 	"github.com/snissn/gomap/TreeDB/internal/commitlog"
+	"github.com/snissn/gomap/TreeDB/internal/crypto"
 	"github.com/snissn/gomap/TreeDB/internal/durabilitycut"
 	"github.com/snissn/gomap/TreeDB/internal/rootpublication"
 	"github.com/snissn/gomap/TreeDB/internal/valuelog"
@@ -250,7 +251,7 @@ func replayWALIntoBackend(db *DB, segments []logSegment, maxSegmentBytes int64, 
 	if !hasCommitSegments {
 		return nil
 	}
-	ridMap, err := scanValueLogSegments(segments, dictLookup)
+	ridMap, err := scanValueLogSegmentsWithCipher(segments, dictLookup, db.frameCipher)
 	if err != nil {
 		return err
 	}
@@ -269,7 +270,11 @@ func legacyCachedRedoJournalReplaySegments(db *DB, segments []logSegment, maxSeg
 		if seg.valueLog || seg.size == 0 {
 			continue
 		}
-		hasLegacyBatch, err := segmentHasReplayableLegacyBatch(seg, maxSegmentBytes)
+		var fc *crypto.FrameCipher
+		if db != nil {
+			fc = db.frameCipher
+		}
+		hasLegacyBatch, err := segmentHasReplayableLegacyBatchWithCipher(seg, maxSegmentBytes, fc)
 		if err != nil {
 			return nil, false, err
 		}
@@ -281,7 +286,16 @@ func legacyCachedRedoJournalReplaySegments(db *DB, segments []logSegment, maxSeg
 }
 
 func segmentHasReplayableLegacyBatch(seg logSegment, maxSegmentBytes int64) (bool, error) {
-	r, err := commitlog.NewReaderWithOptions(seg.path, commitlog.Options{MaxSegmentSize: maxSegmentBytes})
+	return segmentHasReplayableLegacyBatchWithCipher(seg, maxSegmentBytes, nil)
+}
+
+func segmentHasReplayableLegacyBatchWithCipher(seg logSegment, maxSegmentBytes int64, fc *crypto.FrameCipher) (bool, error) {
+	r, err := commitlog.NewReaderWithOptions(seg.path, commitlog.Options{
+		MaxSegmentSize: maxSegmentBytes,
+		Cipher:         fc,
+		LaneID:         uint32(seg.lane),
+		SegmentID:      uint32(seg.seq),
+	})
 	if err != nil {
 		return false, err
 	}
@@ -296,12 +310,12 @@ func segmentHasReplayableLegacyBatch(seg logSegment, maxSegmentBytes int64) (boo
 	return false, fmt.Errorf("scan legacy cached redo journal segment %s: %w", filepath.Base(seg.path), err)
 }
 
-func legacyCachedRedoJournalReplayDisabledError(segments []logSegment, maxSegmentBytes int64) error {
+func legacyCachedRedoJournalReplayDisabledError(segments []logSegment, maxSegmentBytes int64, fc *crypto.FrameCipher) error {
 	for _, seg := range segments {
 		if seg.valueLog || seg.size == 0 {
 			continue
 		}
-		hasLegacyBatch, err := segmentHasReplayableLegacyBatch(seg, maxSegmentBytes)
+		hasLegacyBatch, err := segmentHasReplayableLegacyBatchWithCipher(seg, maxSegmentBytes, fc)
 		if err != nil || !hasLegacyBatch {
 			continue
 		}
@@ -323,7 +337,11 @@ func requireNoLegacyCachedRedoJournalReplay(dir string, db *DB, maxSegmentBytes 
 	if !hasLegacyRedoJournal {
 		return nil
 	}
-	return legacyCachedRedoJournalReplayDisabledError(segments, maxSegmentBytes)
+	var fc *crypto.FrameCipher
+	if db != nil {
+		fc = db.frameCipher
+	}
+	return legacyCachedRedoJournalReplayDisabledError(segments, maxSegmentBytes, fc)
 }
 
 type commandWALReplayFrame struct {
@@ -341,7 +359,7 @@ func replayCommandWALIntoBackend(db *DB, segments []logSegment, maxSegmentBytes 
 	db.mu.RLock()
 	applied := db.meta.AppliedCommandLSN
 	db.mu.RUnlock()
-	physicalFrames, err := readCommandWALV2PhysicalFrames(segments, applied, maxSegmentBytes)
+	physicalFrames, err := readCommandWALV2PhysicalFramesWithCipher(segments, applied, maxSegmentBytes, db.frameCipher)
 	if err != nil {
 		return err
 	}
@@ -354,7 +372,7 @@ func replayCommandWALIntoBackend(db *DB, segments []logSegment, maxSegmentBytes 
 		}
 	}
 	if needsRIDMap {
-		ridMap, err = scanValueLogSegments(segments, dictLookup)
+		ridMap, err = scanValueLogSegmentsWithCipher(segments, dictLookup, db.frameCipher)
 		if err != nil {
 			return err
 		}
@@ -633,6 +651,10 @@ func readCommandWALReplayFrames(segments []logSegment, appliedLSN uint64, maxSeg
 }
 
 func commandWALLaneActiveHasTerminalTail(segments []logSegment, lane int, maxSegmentBytes int64) (bool, error) {
+	return commandWALLaneActiveHasTerminalTailWithCipher(segments, lane, maxSegmentBytes, nil)
+}
+
+func commandWALLaneActiveHasTerminalTailWithCipher(segments []logSegment, lane int, maxSegmentBytes int64, fc *crypto.FrameCipher) (bool, error) {
 	activeByLane := commandWALActiveSeqByLane(segments)
 	activeSeq := activeByLane[lane]
 	if activeSeq == 0 {
@@ -642,7 +664,12 @@ func commandWALLaneActiveHasTerminalTail(segments []logSegment, lane int, maxSeg
 		if seg.valueLog || seg.lane != lane || seg.seq != activeSeq || !isCommandWALLaneSegment(seg) {
 			continue
 		}
-		reader, err := commitlog.NewReaderWithOptions(seg.path, commitlog.Options{MaxSegmentSize: maxSegmentBytes})
+		reader, err := commitlog.NewReaderWithOptions(seg.path, commitlog.Options{
+			MaxSegmentSize: maxSegmentBytes,
+			Cipher:         fc,
+			LaneID:         uint32(seg.lane),
+			SegmentID:      uint32(seg.seq),
+		})
 		if err != nil {
 			return false, err
 		}
@@ -853,6 +880,10 @@ func (db *DB) ensureCommandWALRecoverySnapshotView() {
 }
 
 func scanValueLogSegments(segments []logSegment, dictLookup valuelog.DictLookup) (map[uint64]page.ValuePtr, error) {
+	return scanValueLogSegmentsWithCipher(segments, dictLookup, nil)
+}
+
+func scanValueLogSegmentsWithCipher(segments []logSegment, dictLookup valuelog.DictLookup, fc *crypto.FrameCipher) (map[uint64]page.ValuePtr, error) {
 	ridMap := make(map[uint64]page.ValuePtr)
 	for _, segment := range segments {
 		if !segment.valueLog {
@@ -868,6 +899,7 @@ func scanValueLogSegments(segments []logSegment, dictLookup valuelog.DictLookup)
 		reader.DisableValueDecode()
 		reader.ValidateDicts()
 		reader.SetDictLookup(dictLookup)
+		reader.SetCipher(fc)
 		for {
 			rid, ptr, err := reader.ReadNextMeta()
 			if err == nil {
@@ -933,7 +965,12 @@ func replayCommitLogSegments(db *DB, segments []logSegment, ridMap map[uint64]pa
 		if segment.valueLog {
 			continue
 		}
-		reader, err := commitlog.NewReaderWithOptions(segment.path, commitlog.Options{MaxSegmentSize: maxSegmentBytes})
+		reader, err := commitlog.NewReaderWithOptions(segment.path, commitlog.Options{
+			MaxSegmentSize: maxSegmentBytes,
+			Cipher:         db.frameCipher,
+			LaneID:         uint32(segment.lane),
+			SegmentID:      uint32(segment.seq),
+		})
 		if err != nil {
 			return err
 		}
@@ -1093,6 +1130,7 @@ func newReplayInlineAppenderWithNextRID(db *DB, segments []logSegment, nextRID u
 	}
 	layout := resolveStorageLayout(db.dir)
 	writer := newRewriteWriter(layout.valueVLogDir, 0, maxLane0Seq, maxSegmentBytes, db.valueLogIdentityPins)
+	writer.cipher = db.frameCipher
 	leafStartSeq := maxRewriteLaneSeq(segments, rewriteLeafLogLaneID)
 	writer.ConfigureLeafLog(layout.leafVLogDir, rewriteLeafLogLaneID, leafStartSeq)
 	writer.setLeafPageLogSeqAllocator(newLeafLogSeqAllocator(leafStartSeq))

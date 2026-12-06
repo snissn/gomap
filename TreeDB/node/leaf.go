@@ -849,6 +849,11 @@ func (n *Node) SearchLeaf(key []byte) (uint16, bool, error) {
 		}
 		return count, false, nil
 	}
+	if fixedBE8 && len(data) > 0 {
+		if idx, found := searchLeafPlainBE8Asm(&data[0], len(data), int(count), targetBE8); idx >= 0 {
+			return uint16(idx), found != 0, nil
+		}
+	}
 	i, j := 0, int(count)
 
 	for i < j {
@@ -1553,6 +1558,13 @@ func (n *Node) searchLeafColumnarV2(key []byte) (uint16, bool, error) {
 			}
 		}
 		return uint16(count), false, nil
+	}
+
+	if len(key) == 8 && len(data) > 0 {
+		targetBE8 := getUint64BEAt(key, 0)
+		if idx, found := searchLeafColumnarV2BE8Asm(&data[0], len(data), keyDirStart, headerEnd, count, targetBE8); idx >= 0 {
+			return uint16(idx), found != 0, nil
+		}
 	}
 
 	i, j := 0, count

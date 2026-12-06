@@ -6,6 +6,7 @@ import (
 
 	"github.com/snissn/compress/s2"
 	"github.com/snissn/compress/zstd"
+	"github.com/snissn/gomap/TreeDB/internal/limits"
 	"github.com/snissn/lz4/v4"
 )
 
@@ -36,6 +37,13 @@ func normalizeBlockCodec(codec BlockCodec) BlockCodec {
 	default:
 		return BlockCodecSnappy
 	}
+}
+
+func normalizeDictCodec(codec BlockCodec) BlockCodec {
+	if codec == BlockCodecLZ4 {
+		return BlockCodecLZ4
+	}
+	return BlockCodecNone
 }
 
 var blockZstdEncoderPool sync.Pool
@@ -209,4 +217,65 @@ func decodeBlockPayload(codecID uint8, payload []byte, rawLen uint32, dst []byte
 	default:
 		return nil, UnsupportedBlockCodecError{CodecID: codecID}
 	}
+}
+
+func encodeDictLZ4PayloadWithScratch(raw, dict, dst []byte, scratch *blockCodecScratch) ([]byte, error) {
+	if len(raw) == 0 {
+		if dst == nil {
+			return nil, nil
+		}
+		return dst[:0], nil
+	}
+	if len(dict) == 0 {
+		return nil, ErrMissingDict
+	}
+	bound := lz4.CompressBlockBound(len(raw))
+	if cap(dst) < bound {
+		dst = make([]byte, bound)
+	}
+	dst = dst[:bound]
+	var (
+		n   int
+		err error
+	)
+	if scratch != nil {
+		n, err = scratch.lz4().CompressBlockWithDict(raw, dst, dict)
+	} else {
+		n, err = lz4.CompressBlockWithDict(raw, dst, dict)
+	}
+	if err != nil {
+		return nil, err
+	}
+	if n <= 0 {
+		return nil, errEncodedTooLarge
+	}
+	return dst[:n], nil
+}
+
+func decodeDictLZ4Payload(payload, dict []byte, rawLen uint32, dst []byte) ([]byte, error) {
+	if len(dict) == 0 {
+		return nil, ErrMissingDict
+	}
+	if rawLen == 0 {
+		if len(payload) != 0 {
+			return nil, ErrCorrupt
+		}
+		return dst[:0], nil
+	}
+	if limits.MaxRecordSize > 0 && int64(rawLen) > limits.MaxRecordSize {
+		return nil, ErrRecordTooLarge
+	}
+	if cap(dst) < int(rawLen) {
+		dst = make([]byte, int(rawLen))
+	} else {
+		dst = dst[:int(rawLen)]
+	}
+	n, err := lz4.UncompressBlockWithDict(payload, dst, dict)
+	if err != nil {
+		return nil, err
+	}
+	if n != int(rawLen) {
+		return nil, ErrCorrupt
+	}
+	return dst[:n], nil
 }

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -33,6 +34,9 @@ func (c *countingRemoteReader) Close() error {
 }
 
 func TestReadOnlyOpenWithRemoteValueLogAndLeafLogSegments(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("durable-root snapshot rebind requires POSIX durable rename and removal namespaces")
+	}
 	srcDir := t.TempDir()
 	opts := OptionsFor(ProfileDurable, srcDir)
 	opts.IndexOuterLeavesInValueLog = true

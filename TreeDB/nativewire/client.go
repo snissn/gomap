@@ -581,3 +581,268 @@ func isRemoteError(err error, code iwire.ErrorCode) bool {
 	var wireErr *WireError
 	return errors.As(err, &wireErr) && wireErr.Code == code
 }
+
+// BeginTxn starts a connection-scoped multi-document MVCC transaction on the
+// remote server and returns its transaction handle ID.
+func (c *Client) BeginTxn(ctx context.Context, opts ...collections.TransactionOptions) (uint64, error) {
+	var opt collections.TransactionOptions
+	if len(opts) > 0 {
+		opt = opts[0]
+	}
+	reqBytes := iwire.AppendBeginTxnRequest(nil, iwire.BeginTxnRequest{
+		ReadOnly:     opt.ReadOnly,
+		TrackReadSet: opt.TrackReadSet,
+	})
+	resp, err := c.commandSections(ctx, iwire.CommandBeginTxn, iwire.Section{
+		ID:    iwire.SectionTxnPayload,
+		Bytes: reqBytes,
+	})
+	if err != nil {
+		return 0, err
+	}
+	raw, ok, err := singletonSection(resp, iwire.SectionTxnPayload)
+	if err != nil {
+		return 0, err
+	}
+	if !ok {
+		return 0, protocolError(iwire.ErrMalformedFrame, "begin_txn response missing txn_payload")
+	}
+	decoded, err := iwire.DecodeBeginTxnResponse(raw)
+	if err != nil {
+		return 0, err
+	}
+	return decoded.TxnID, nil
+}
+
+// TxnGet reads a document inside the active transaction view.
+func (c *Client) TxnGet(ctx context.Context, txnID uint64, collection string, docID []byte) ([]byte, bool, error) {
+	reqBytes := iwire.AppendTxnGetRequest(nil, iwire.TxnGetRequest{
+		TxnID:      txnID,
+		Collection: collection,
+		DocID:      docID,
+	})
+	resp, err := c.commandSections(ctx, iwire.CommandTxnGet, iwire.Section{
+		ID:    iwire.SectionTxnPayload,
+		Bytes: reqBytes,
+	})
+	if err != nil {
+		return nil, false, err
+	}
+	raw, ok, err := singletonSection(resp, iwire.SectionTxnPayload)
+	if err != nil {
+		return nil, false, err
+	}
+	if !ok {
+		return nil, false, protocolError(iwire.ErrMalformedFrame, "txn_get response missing txn_payload")
+	}
+	decoded, err := iwire.DecodeTxnGetResponse(raw, c.limits)
+	if err != nil {
+		return nil, false, err
+	}
+	return decoded.Doc, decoded.Found, nil
+}
+
+func (c *Client) txnPut(ctx context.Context, txnID uint64, mode iwire.TxnPutMode, collection string, docID, doc []byte) (iwire.TxnPutResponse, error) {
+	reqBytes := iwire.AppendTxnPutRequest(nil, iwire.TxnPutRequest{
+		TxnID:      txnID,
+		Mode:       mode,
+		Collection: collection,
+		DocID:      docID,
+		Doc:        doc,
+	})
+	resp, err := c.commandSections(ctx, iwire.CommandTxnPut, iwire.Section{
+		ID:    iwire.SectionTxnPayload,
+		Bytes: reqBytes,
+	})
+	if err != nil {
+		return iwire.TxnPutResponse{}, err
+	}
+	raw, ok, err := singletonSection(resp, iwire.SectionTxnPayload)
+	if err != nil {
+		return iwire.TxnPutResponse{}, err
+	}
+	if !ok {
+		return iwire.TxnPutResponse{}, protocolError(iwire.ErrMalformedFrame, "txn_put response missing txn_payload")
+	}
+	return iwire.DecodeTxnPutResponse(raw)
+}
+
+// TxnInsert stages a new document insert inside an active transaction.
+func (c *Client) TxnInsert(ctx context.Context, txnID uint64, collection string, docID, doc []byte) error {
+	_, err := c.txnPut(ctx, txnID, iwire.TxnPutModeInsert, collection, docID, doc)
+	return err
+}
+
+// TxnReplace stages a replacement of an existing document inside an active transaction.
+func (c *Client) TxnReplace(ctx context.Context, txnID uint64, collection string, docID, doc []byte) (bool, error) {
+	res, err := c.txnPut(ctx, txnID, iwire.TxnPutModeReplace, collection, docID, doc)
+	if err != nil {
+		return false, err
+	}
+	return res.Found, nil
+}
+
+// TxnUpdate stages an update of an existing document inside an active transaction.
+func (c *Client) TxnUpdate(ctx context.Context, txnID uint64, collection string, docID, doc []byte) (found bool, modified bool, err error) {
+	res, err := c.txnPut(ctx, txnID, iwire.TxnPutModeUpdate, collection, docID, doc)
+	if err != nil {
+		return false, false, err
+	}
+	return res.Found, res.Modified, nil
+}
+
+// TxnDelete stages a document deletion inside an active transaction.
+func (c *Client) TxnDelete(ctx context.Context, txnID uint64, collection string, docID []byte) (bool, error) {
+	reqBytes := iwire.AppendTxnDeleteRequest(nil, iwire.TxnDeleteRequest{
+		TxnID:      txnID,
+		Collection: collection,
+		DocID:      docID,
+	})
+	resp, err := c.commandSections(ctx, iwire.CommandTxnDelete, iwire.Section{
+		ID:    iwire.SectionTxnPayload,
+		Bytes: reqBytes,
+	})
+	if err != nil {
+		return false, err
+	}
+	raw, ok, err := singletonSection(resp, iwire.SectionTxnPayload)
+	if err != nil {
+		return false, err
+	}
+	if !ok {
+		return false, protocolError(iwire.ErrMalformedFrame, "txn_delete response missing txn_payload")
+	}
+	decoded, err := iwire.DecodeTxnDeleteResponse(raw)
+	if err != nil {
+		return false, err
+	}
+	return decoded.Deleted, nil
+}
+
+// CommitTxn atomically commits all mutations staged in txnID and releases the handle.
+func (c *Client) CommitTxn(ctx context.Context, txnID uint64) error {
+	reqBytes := iwire.AppendTxnCommitRequest(nil, iwire.TxnCommitRequest{TxnID: txnID})
+	_, err := c.commandSections(ctx, iwire.CommandTxnCommit, iwire.Section{
+		ID:    iwire.SectionTxnPayload,
+		Bytes: reqBytes,
+	})
+	return err
+}
+
+// AbortTxn aborts txnID and releases the handle on the server.
+func (c *Client) AbortTxn(ctx context.Context, txnID uint64) error {
+	reqBytes := iwire.AppendTxnAbortRequest(nil, iwire.TxnAbortRequest{TxnID: txnID})
+	_, err := c.commandSections(ctx, iwire.CommandTxnAbort, iwire.Section{
+		ID:    iwire.SectionTxnPayload,
+		Bytes: reqBytes,
+	})
+	return err
+}
+
+// WatchOpen opens a connection-scoped resumable change stream on the server.
+func (c *Client) WatchOpen(ctx context.Context, opts WatchOpenOptions) (WatchOpenResult, error) {
+	reqBytes := iwire.AppendWatchOpenRequest(nil, iwire.WatchOpenRequest{
+		Collection:       opts.Collection,
+		CollectionPrefix: opts.CollectionPrefix,
+		ResumeAfter:      opts.ResumeAfter,
+		StartAfter:       opts.StartAfter,
+		FullDocument:     opts.FullDocument,
+		BufferSize:       opts.BufferSize,
+	})
+	resp, err := c.commandSections(ctx, iwire.CommandWatchOpen, iwire.Section{
+		ID:    iwire.SectionWatchPayload,
+		Bytes: reqBytes,
+	})
+	if err != nil {
+		return WatchOpenResult{}, err
+	}
+	raw, ok, err := singletonSection(resp, iwire.SectionWatchPayload)
+	if err != nil {
+		return WatchOpenResult{}, err
+	}
+	if !ok {
+		return WatchOpenResult{}, protocolError(iwire.ErrMalformedFrame, "watch_open response missing watch_payload")
+	}
+	decoded, err := iwire.DecodeWatchOpenResponse(raw, c.limits)
+	if err != nil {
+		return WatchOpenResult{}, err
+	}
+	return WatchOpenResult{
+		WatchID:     decoded.WatchID,
+		ResumeToken: decoded.ResumeToken,
+	}, nil
+}
+
+// WatchNext fetches up to maxBatch change events from watchID, waiting up to
+// maxTimeMS milliseconds if no events are immediately buffered.
+func (c *Client) WatchNext(ctx context.Context, watchID uint64, maxBatch, maxTimeMS uint32) (WatchNextResult, error) {
+	reqBytes := iwire.AppendWatchNextRequest(nil, iwire.WatchNextRequest{
+		WatchID:   watchID,
+		MaxBatch:  maxBatch,
+		MaxTimeMS: maxTimeMS,
+	})
+	resp, err := c.commandSections(ctx, iwire.CommandWatchNext, iwire.Section{
+		ID:    iwire.SectionWatchPayload,
+		Bytes: reqBytes,
+	})
+	if err != nil {
+		return WatchNextResult{}, err
+	}
+	raw, ok, err := singletonSection(resp, iwire.SectionWatchPayload)
+	if err != nil {
+		return WatchNextResult{}, err
+	}
+	if !ok {
+		return WatchNextResult{}, protocolError(iwire.ErrMalformedFrame, "watch_next response missing watch_payload")
+	}
+	decoded, err := iwire.DecodeWatchNextResponse(raw, c.limits)
+	if err != nil {
+		return WatchNextResult{}, err
+	}
+	out := WatchNextResult{
+		PostBatchResumeToken: decoded.PostBatchResumeToken,
+	}
+	if len(decoded.Events) > 0 {
+		out.Events = make([]WatchEvent, len(decoded.Events))
+		for i := range decoded.Events {
+			ev := &decoded.Events[i]
+			out.Events[i] = WatchEvent{
+				Token:               ev.Token,
+				OperationType:       collections.ChangeOperationType(ev.OperationType),
+				Collection:          ev.Collection,
+				ToCollection:        ev.ToCollection,
+				DocumentID:          ev.DocumentID,
+				FullDocument:        ev.FullDocument,
+				PriorDocument:       ev.PriorDocument,
+				ClusterTimeUnixNano: ev.ClusterTimeUnixNano,
+				CommittedLSN:        ev.CommittedLSN,
+				FullDocumentNull:    ev.FullDocumentNull,
+			}
+		}
+	}
+	return out, nil
+}
+
+// WatchClose closes watchID and frees its server-side handle.
+func (c *Client) WatchClose(ctx context.Context, watchID uint64) (bool, error) {
+	reqBytes := iwire.AppendWatchCloseRequest(nil, iwire.WatchCloseRequest{WatchID: watchID})
+	resp, err := c.commandSections(ctx, iwire.CommandWatchClose, iwire.Section{
+		ID:    iwire.SectionWatchPayload,
+		Bytes: reqBytes,
+	})
+	if err != nil {
+		return false, err
+	}
+	raw, ok, err := singletonSection(resp, iwire.SectionWatchPayload)
+	if err != nil {
+		return false, err
+	}
+	if !ok {
+		return false, protocolError(iwire.ErrMalformedFrame, "watch_close response missing watch_payload")
+	}
+	decoded, err := iwire.DecodeWatchCloseResponse(raw)
+	if err != nil {
+		return false, err
+	}
+	return decoded.Closed, nil
+}

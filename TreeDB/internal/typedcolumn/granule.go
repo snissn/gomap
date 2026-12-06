@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"runtime"
 	"sync"
 	"time"
 
@@ -78,6 +79,8 @@ const (
 	// Section-level dictionary encoding for dense 0..n-1 dictionary codes. This
 	// is not a column granule codec.
 	EncodingDictionaryDense
+	// EncodingDeltaBitpack is the v1 block-wise delta + bit-packed int64 codec.
+	EncodingDeltaBitpack
 )
 
 func (e Encoding) String() string {
@@ -158,6 +161,8 @@ func (e Encoding) String() string {
 		return "row_locator_contiguous"
 	case EncodingDictionaryDense:
 		return "dictionary_dense"
+	case EncodingDeltaBitpack:
+		return "delta_bitpack"
 	default:
 		return fmt.Sprintf("encoding_%d", e)
 	}
@@ -342,6 +347,13 @@ func (r *GranuleReader) int64Cursor(g EncodedGranule) (int64Cursor, error) {
 			return int64Cursor{}, fmt.Errorf("typedcolumn: raw int64 length=%d rows=%d", len(raw), g.Rows)
 		}
 	case EncodingDeltaVarint, EncodingDoubleDeltaVarint:
+	case EncodingDeltaBitpack:
+		if len(raw) < deltaBitpackHeaderBytes {
+			return int64Cursor{}, errDeltaBitpackTruncatedHeader()
+		}
+		if raw[0] != deltaBitpackVersion {
+			return int64Cursor{}, errDeltaBitpackInvalidVersion(raw[0])
+		}
 	default:
 		return int64Cursor{}, fmt.Errorf("typedcolumn: unsupported encoding %s", g.Encoding)
 	}
@@ -475,6 +487,8 @@ func (r *GranuleReader) CountSumInt64(g EncodedGranule) (int, int64, error) {
 		if len(raw) != 0 {
 			return 0, 0, errors.New("typedcolumn: trailing double-delta bytes")
 		}
+	case EncodingDeltaBitpack:
+		return countSumDeltaBitpack(raw, g.Rows)
 	default:
 		return 0, 0, fmt.Errorf("typedcolumn: unsupported encoding %s", g.Encoding)
 	}
@@ -563,6 +577,12 @@ func decodeInt64Payload(dst []int64, raw []byte, g EncodedGranule) ([]int64, err
 		if err != nil {
 			return nil, err
 		}
+	case EncodingDeltaBitpack:
+		var err error
+		out, err = decodeDeltaBitpack(out, raw, g.Rows)
+		if err != nil {
+			return nil, err
+		}
 	default:
 		return nil, fmt.Errorf("typedcolumn: unsupported encoding %s", g.Encoding)
 	}
@@ -615,53 +635,120 @@ func encodeInt64Payload(dst []byte, values []int64, encoding Encoding) ([]byte, 
 	case EncodingRawInt64:
 		return encodeLittleEndian8Payload(dst, values, "raw int64")
 	case EncodingDeltaVarint:
+		if len(values) == 0 {
+			return dst[:0], nil
+		}
 		if cap(dst) < len(values)*2 {
 			dst = make([]byte, 0, len(values)*2)
 		} else {
 			dst = dst[:0]
 		}
-		var buf [binary.MaxVarintLen64]byte
-		prev := int64(0)
-		for i, v := range values {
-			delta := v
-			if i > 0 {
-				delta = v - prev
-			}
-			n := binary.PutUvarint(buf[:], zigzag(delta))
-			dst = append(dst, buf[:n]...)
+		dst = appendZigzagVarint(dst, values[0])
+		prev := values[0]
+		for i := 1; i < len(values); i++ {
+			v := values[i]
+			dst = appendZigzagVarint(dst, v-prev)
 			prev = v
 		}
 		return dst, nil
 	case EncodingDoubleDeltaVarint:
+		if len(values) == 0 {
+			return dst[:0], nil
+		}
 		if cap(dst) < len(values)*2 {
 			dst = make([]byte, 0, len(values)*2)
 		} else {
 			dst = dst[:0]
 		}
-		var buf [binary.MaxVarintLen64]byte
-		prev := int64(0)
-		prevDelta := int64(0)
-		for i, v := range values {
-			var encoded int64
-			switch i {
-			case 0:
-				encoded = v
-			case 1:
-				encoded = v - prev
-				prevDelta = encoded
-			default:
-				delta := v - prev
-				encoded = delta - prevDelta
-				prevDelta = delta
-			}
-			n := binary.PutUvarint(buf[:], zigzag(encoded))
-			dst = append(dst, buf[:n]...)
+		dst = appendZigzagVarint(dst, values[0])
+		if len(values) == 1 {
+			return dst, nil
+		}
+		prev := values[1]
+		prevDelta := prev - values[0]
+		dst = appendZigzagVarint(dst, prevDelta)
+		for i := 2; i < len(values); i++ {
+			v := values[i]
+			delta := v - prev
+			dst = appendZigzagVarint(dst, delta-prevDelta)
+			prevDelta = delta
 			prev = v
 		}
 		return dst, nil
+	case EncodingDeltaBitpack:
+		if len(values) == 0 {
+			return dst[:0], nil
+		}
+		return encodeDeltaBitpack(dst, values), nil
 	default:
 		return nil, fmt.Errorf("typedcolumn: unsupported encoding %s", encoding)
 	}
+}
+
+func appendZigzagVarint(dst []byte, v int64) []byte {
+	u := zigzag(v)
+	if u < 0x80 {
+		return append(dst, byte(u))
+	}
+	if u < 0x4000 {
+		return append(dst, byte(u)|0x80, byte(u>>7))
+	}
+	return binary.AppendUvarint(dst, u)
+}
+
+func unpackDeltaVarints(out []int64, raw []byte, rows int, doubleDelta bool) error {
+	if rows == 0 {
+		if len(raw) != 0 {
+			if doubleDelta {
+				return errTrailingDoubleDeltaBytes()
+			}
+			return errTrailingDeltaBytes()
+		}
+		return nil
+	}
+	_ = out[rows-1]
+	pos := 0
+	nraw := len(raw)
+	for i := 0; i < rows; i++ {
+		if pos >= nraw {
+			if doubleDelta {
+				return errMalformedDoubleDeltaVarint()
+			}
+			return errMalformedDeltaVarint()
+		}
+		b0 := raw[pos]
+		if b0 < 0x80 {
+			u := uint64(b0)
+			out[i] = int64(u>>1) ^ -int64(u&1)
+			pos++
+			continue
+		}
+		if pos+1 < nraw {
+			b1 := raw[pos+1]
+			if b1 < 0x80 {
+				u := uint64(b0&0x7f) | uint64(b1)<<7
+				out[i] = int64(u>>1) ^ -int64(u&1)
+				pos += 2
+				continue
+			}
+		}
+		u, n := binary.Uvarint(raw[pos:])
+		if n <= 0 {
+			if doubleDelta {
+				return errMalformedDoubleDeltaVarint()
+			}
+			return errMalformedDeltaVarint()
+		}
+		out[i] = unzigzag(u)
+		pos += n
+	}
+	if pos != nraw {
+		if doubleDelta {
+			return errTrailingDoubleDeltaBytes()
+		}
+		return errTrailingDeltaBytes()
+	}
+	return nil
 }
 
 func decodeDeltaVarint(dst []int64, raw []byte, rows int) ([]int64, error) {
@@ -673,29 +760,14 @@ func decodeDeltaVarint(dst []int64, raw []byte, rows int) ([]int64, error) {
 	}
 	out := dst[:0]
 	if cap(out) < rows {
-		out = make([]int64, 0, rows)
+		out = make([]int64, rows)
+	} else {
+		out = out[:rows]
 	}
-	prev := int64(0)
-	for len(raw) > 0 && len(out) < rows {
-		u, n := binary.Uvarint(raw)
-		if n <= 0 {
-			return nil, errors.New("typedcolumn: malformed delta varint")
-		}
-		delta := unzigzag(u)
-		v := delta
-		if len(out) > 0 {
-			v = prev + delta
-		}
-		out = append(out, v)
-		prev = v
-		raw = raw[n:]
+	if err := unpackDeltaVarints(out, raw, rows, false); err != nil {
+		return nil, err
 	}
-	if len(out) != rows {
-		return nil, fmt.Errorf("typedcolumn: decoded rows=%d want=%d", len(out), rows)
-	}
-	if len(raw) != 0 {
-		return nil, errors.New("typedcolumn: trailing delta bytes")
-	}
+	prefixSumInt64Order1(out)
 	return out, nil
 }
 
@@ -708,49 +780,31 @@ func decodeDoubleDeltaVarint(dst []int64, raw []byte, rows int) ([]int64, error)
 	}
 	out := dst[:0]
 	if cap(out) < rows {
-		out = make([]int64, 0, rows)
+		out = make([]int64, rows)
+	} else {
+		out = out[:rows]
 	}
-	prev := int64(0)
-	prevDelta := int64(0)
-	for len(raw) > 0 && len(out) < rows {
-		u, n := binary.Uvarint(raw)
-		if n <= 0 {
-			return nil, errors.New("typedcolumn: malformed double-delta varint")
-		}
-		encoded := unzigzag(u)
-		var v int64
-		switch len(out) {
-		case 0:
-			v = encoded
-		case 1:
-			prevDelta = encoded
-			v = prev + encoded
-		default:
-			delta := prevDelta + encoded
-			v = prev + delta
-			prevDelta = delta
-		}
-		out = append(out, v)
-		prev = v
-		raw = raw[n:]
+	if err := unpackDeltaVarints(out, raw, rows, true); err != nil {
+		return nil, err
 	}
-	if len(out) != rows {
-		return nil, fmt.Errorf("typedcolumn: decoded rows=%d want=%d", len(out), rows)
-	}
-	if len(raw) != 0 {
-		return nil, errors.New("typedcolumn: trailing double-delta bytes")
-	}
+	prefixSumInt64Order2(out)
 	return out, nil
 }
 
 type int64Cursor struct {
-	encoding  Encoding
-	raw       []byte
-	rows      int
-	row       int
-	offset    int
-	prev      int64
-	prevDelta int64
+	encoding     Encoding
+	raw          []byte
+	rows         int
+	row          int
+	offset       int
+	prev         int64
+	prevDelta    int64
+	bpBlockStart int
+	bpBlockEnd   int
+	bpBlockRem   int
+	bpBlockIdx   int
+	bpMinDelta   int64
+	bpBitWidth   uint8
 }
 
 func (c *int64Cursor) Next() (int64, error) {
@@ -799,6 +853,72 @@ func (c *int64Cursor) Next() (int64, error) {
 		c.offset += n
 		c.prev = v
 		return v, nil
+	case EncodingDeltaBitpack:
+		if c.row == 0 {
+			if len(c.raw) < deltaBitpackHeaderBytes {
+				return 0, errDeltaBitpackTruncatedHeader()
+			}
+			if c.raw[0] != deltaBitpackVersion {
+				return 0, errDeltaBitpackInvalidVersion(c.raw[0])
+			}
+			v := int64(binary.LittleEndian.Uint64(c.raw[1:9]))
+			c.prev = v
+			c.offset = deltaBitpackHeaderBytes
+			c.row = 1
+			return v, nil
+		}
+		if c.bpBlockRem == 0 {
+			if c.offset+deltaBitpackBlockHeaderBytes > len(c.raw) {
+				return 0, errDeltaBitpackTruncatedBlockHeader()
+			}
+			bitWidth := c.raw[c.offset]
+			if bitWidth > 64 {
+				return 0, errDeltaBitpackInvalidBitWidth(bitWidth)
+			}
+			minDelta := int64(binary.LittleEndian.Uint64(c.raw[c.offset+1 : c.offset+9]))
+			n := c.rows - c.row
+			if n > deltaBitpackBlockSize {
+				n = deltaBitpackBlockSize
+			}
+			payloadBytes := 0
+			if bitWidth > 0 {
+				payloadBytes = (n*int(bitWidth) + 7) / 8
+			}
+			blockStart := c.offset + deltaBitpackBlockHeaderBytes
+			blockEnd := blockStart + payloadBytes
+			if blockEnd > len(c.raw) {
+				return 0, errDeltaBitpackTruncatedPayload()
+			}
+			if bitWidth > 0 {
+				if remBits := uint((n * int(bitWidth)) & 7); remBits != 0 {
+					if c.raw[blockEnd-1]&^byte((1<<remBits)-1) != 0 {
+						return 0, errDeltaBitpackNonZeroPadding()
+					}
+				}
+			}
+			c.bpBitWidth = bitWidth
+			c.bpMinDelta = minDelta
+			c.bpBlockStart = blockStart
+			c.bpBlockEnd = blockEnd
+			c.bpBlockRem = n
+			c.bpBlockIdx = 0
+		}
+		var delta int64
+		if c.bpBitWidth == 0 {
+			delta = c.bpMinDelta
+		} else {
+			u := readBitpackLSB(c.raw[c.bpBlockStart:c.bpBlockEnd], c.bpBlockIdx*int(c.bpBitWidth), c.bpBitWidth)
+			delta = c.bpMinDelta + int64(u)
+		}
+		v := c.prev + delta
+		c.prev = v
+		c.row++
+		c.bpBlockIdx++
+		c.bpBlockRem--
+		if c.bpBlockRem == 0 {
+			c.offset = c.bpBlockEnd
+		}
+		return v, nil
 	default:
 		return 0, fmt.Errorf("typedcolumn: unsupported encoding %s", c.encoding)
 	}
@@ -835,8 +955,19 @@ type CompressionSelection struct {
 	Report  CodecReport
 }
 
+func zstdRingCapacity() int {
+	n := runtime.GOMAXPROCS(0)
+	if n < 8 {
+		return 8
+	}
+	if n > 64 {
+		return 64
+	}
+	return n
+}
+
 var (
-	zstdEncoderRing = make(chan *zstd.Encoder, 4)
+	zstdEncoderRing = make(chan *zstd.Encoder, zstdRingCapacity())
 	zstdEncoderPool sync.Pool
 )
 
@@ -873,7 +1004,7 @@ func putZstdEncoder(enc *zstd.Encoder) {
 
 const zstdDecoderRingMaxMemory = 8 << 20
 
-var zstdDecoderRing = make(chan *zstd.Decoder, 12)
+var zstdDecoderRing = make(chan *zstd.Decoder, zstdRingCapacity())
 
 func getZstdDecoder(rawBytes int) (*zstd.Decoder, bool, error) {
 	if rawBytes <= zstdDecoderRingMaxMemory {
@@ -1162,6 +1293,8 @@ func maxGranuleRawPayloadBytes(encoding Encoding, rows int) int {
 		return rows * 8
 	case EncodingDeltaVarint, EncodingDoubleDeltaVarint:
 		return rows * binary.MaxVarintLen64
+	case EncodingDeltaBitpack:
+		return maxDeltaBitpackRawBytes(rows)
 	case EncodingNullableInt64:
 		return nullableInt64HeaderBytes + 2*bitmapBytes(rows) + rows*binary.MaxVarintLen64
 	case EncodingBoolBitpackRLE:

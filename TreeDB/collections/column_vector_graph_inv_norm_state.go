@@ -224,7 +224,7 @@ func columnVectorGraphInvNormStateColumnStoreConfig(collection string, base Colu
 }
 
 func validateColumnVectorGraphPreparedInvNormStateRef(payload columnVectorGraphPreparedInvNormStatePayload, ref ColumnAssetRef, generation uint64) error {
-	if ref.Namespace != payload.Config.AssetManager.Namespace || ref.Kind != ColumnAssetKindTCS1TypedColumnPart || ref.Generation != generation || ref.PartID != payload.PartID || ref.Length != payload.Bytes {
+	if ref.Namespace != payload.Config.AssetManager.Namespace || ref.Kind != ColumnAssetKindTCS1TypedColumnPart || ref.Generation != generation || ref.PartID != payload.PartID || !columnAssetMatchesDecryptedRefLen(payload.Bytes, ref) {
 		return fmt.Errorf("collections: invalid column_graph inv_norm state asset ref %+v", ref)
 	}
 	if ref.Offset%4 != 0 {
@@ -302,7 +302,7 @@ func newColumnVectorGraphInvNormStateSourceFromRootWithSourceAccess(rootDir, col
 	if asset.Role != columnVectorIndexStateAssetRoleInverseNorm || asset.AssetID != columnVectorGraphInvNormStateAssetID || asset.LogicalType != columnVectorIndexStateLogicalTypeFloat32 || asset.PhysicalEncoding != columnVectorIndexStateEncodingRawFloat32 {
 		return nil, typeddecode.ReasonValidationFailed, fmt.Errorf("collections: column_graph %q inv_norm state asset contract mismatch role=%q id=%q logical=%q physical=%q", def.Name, asset.Role, asset.AssetID, asset.LogicalType, asset.PhysicalEncoding)
 	}
-	if asset.RowCount != graph.RowCount || asset.Ref.Generation != graph.BaseManifestGeneration || asset.Ref.Namespace != cfg.AssetManager.Namespace || asset.Ref.Kind != ColumnAssetKindTCS1TypedColumnPart || asset.AssetBytes != asset.Ref.Length {
+	if asset.RowCount != graph.RowCount || asset.Ref.Generation != graph.BaseManifestGeneration || asset.Ref.Namespace != cfg.AssetManager.Namespace || asset.Ref.Kind != ColumnAssetKindTCS1TypedColumnPart || !columnAssetMatchesDecryptedRefLen(asset.AssetBytes, asset.Ref) {
 		return nil, typeddecode.ReasonValidationFailed, fmt.Errorf("collections: column_graph %q inv_norm state asset identity mismatch", def.Name)
 	}
 	sourceCfg, adapterColumn, err := columnVectorGraphInvNormStateColumnStoreConfig(collection, cfg, def)
@@ -334,7 +334,14 @@ func newColumnVectorGraphInvNormStateSourceFromRootWithSourceAccess(rootDir, col
 }
 
 func newColumnVectorGraphInvNormStateSourceFromRaw(rootDir, collection string, def VectorIndexDefinition, state columnVectorIndexStateSnapshot, asset columnVectorIndexStateAssetSnapshot, sourceCfg ColumnStoreConfig, adapterColumn typedColumnAdapterColumn, raw []byte, access *columnVectorGraphSourceAccess) (*columnVectorGraphInvNormStateSource, typeddecode.Reason, error) {
-	if int64(len(raw)) != asset.AssetBytes || int64(len(raw)) != asset.Ref.Length {
+	if hasColumnAssetEncryptedEnvelope(raw) {
+		plain, decErr := OpenColumnAssetBlock(columnAssetCipherForRoot(rootDir), asset.Ref.FileID, asset.Ref.Offset, raw)
+		if decErr != nil {
+			return nil, typeddecode.ReasonValidationFailed, decErr
+		}
+		raw = plain
+	}
+	if !columnAssetMatchesLogicalBytes(int64(len(raw)), asset.AssetBytes, asset.Ref) {
 		return nil, typeddecode.ReasonPayloadLengthMismatch, fmt.Errorf("collections: column_graph %q inv_norm state bytes=%d manifest=%d ref=%d", def.Name, len(raw), asset.AssetBytes, asset.Ref.Length)
 	}
 	image, err := typedcolumn.ParseColumnPartImage(raw)
@@ -535,17 +542,7 @@ func acquireColumnVectorGraphInvNormStateSectionWithSourceAccess(access *columnV
 		AllowHeapCopy:  true,
 		ResourceRoot:   rootDir,
 	}
-	var handle *mappedresource.Handle
-	if access != nil {
-		handle, err = access.acquireRange(nil, rootDir, ref, manager, key, scope, opts)
-	} else {
-		path, pathErr := columnAssetSegmentPath(rootDir, ref)
-		if pathErr != nil {
-			return nil, pathErr
-		}
-		opts.ResourcePath = path
-		handle, err = manager.AcquireFileRange(key, scope, path, opts)
-	}
+	handle, err := acquireColumnVectorGraphSectionHandle(rootDir, ref, key.Offset, key.Length, manager, key, scope, opts, access)
 	if err != nil {
 		return nil, err
 	}

@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"strings"
+	"sync"
 	"time"
 	"unsafe"
 	"weak"
@@ -14,6 +16,7 @@ import (
 	"github.com/snissn/gomap/TreeDB/internal/txnhistory"
 	"github.com/snissn/gomap/TreeDB/node"
 	"github.com/snissn/gomap/TreeDB/page"
+	"github.com/snissn/gomap/TreeDB/tree"
 	"go.mongodb.org/mongo-driver/v2/bson"
 )
 
@@ -33,6 +36,15 @@ type nativeBulkUniqueCheck struct {
 // bulk producers overlap CPU work (validation, sorting, index extraction,
 // canonical WAL encoding) across cores while opening against the latest cut
 // immediately before CommitNative.
+const nativeBulkWALPayloadPoolMaxCap = 4 << 20
+
+var nativeBulkWALPayloadPool = sync.Pool{
+	New: func() any {
+		buf := make([]byte, 0)
+		return &buf
+	},
+}
+
 type nativeBulkInsertPreimage struct {
 	name            string
 	incarnation     uint64
@@ -46,6 +58,7 @@ type nativeBulkInsertPreimage struct {
 	effects         []txnhistory.Effect
 	dependencies    []txnhistory.Dependency
 	payload         []byte
+	payloadPooled   *[]byte
 	payloadCRC      uint32
 	hasPayloadCRC   bool
 	direct          *directBufferedInsertPlan
@@ -57,9 +70,14 @@ func (p *nativeBulkInsertPreimage) Close() {
 		return
 	}
 	lease := p.lease
+	pooled := p.payloadPooled
 	*p = nativeBulkInsertPreimage{}
 	if lease != nil {
 		lease.Close()
+	}
+	if pooled != nil && cap(*pooled) <= nativeBulkWALPayloadPoolMaxCap {
+		*pooled = (*pooled)[:0]
+		nativeBulkWALPayloadPool.Put(pooled)
 	}
 }
 
@@ -78,19 +96,159 @@ func (p *nativeBulkInsertPreimage) admit(n uint64) error {
 	return nil
 }
 
+var errNativeBulkTemplateNeedsLearn = errors.New("collections: native bulk insert template requires learning")
+
+// nativeBulkTemplateResolver resolves already-committed immutable template-v1
+// definitions from a captured read view outside coord.nativeBulkInsertMu,
+// caching resolved templates locally and recording Domain=2 PointEffect keys.
+// Any unseen template requiring ID assignment returns errNativeBulkTemplateNeedsLearn
+// so prepareNativeBulkInsertPreimage falls back cleanly before publication.
+type nativeBulkTemplateResolver struct {
+	scope   *nativeCatalogScope
+	admit   func(uint64) error
+	byID    map[uint64]*templateV1Template
+	byHash  map[[32]byte]*templateV1Template
+	depKeys [][]byte
+}
+
+func (r *nativeBulkTemplateResolver) readTemplateValue(key []byte) ([]byte, error) {
+	if r.scope == nil || r.scope.collection == nil {
+		return nil, errTemplateV1TemplateNotFound
+	}
+	domain, ok := r.scope.collection.domains.Get("templates")
+	if !ok {
+		return nil, tree.ErrKeyNotFound
+	}
+	domRead, err := newNativeDomainRead(domain, r.scope.capture.Snapshot())
+	if err != nil {
+		return nil, err
+	}
+	entry, resolved, err := domRead.memoryEntry(key)
+	if !resolved {
+		if domain.baseRoot == 0 {
+			return nil, tree.ErrKeyNotFound
+		}
+		physical, ok := r.scope.capture.(interface {
+			NativeEntryAtRoot(uint64, []byte, bool) (node.LeafEntry, error)
+		})
+		if !ok {
+			return nil, errNativeBulkTemplateNeedsLearn
+		}
+		entry, err = physical.NativeEntryAtRoot(domain.baseRoot, key, true)
+	}
+	if err != nil {
+		return nil, err
+	}
+	if entry.Flags&node.FlagTombstone != 0 {
+		return nil, tree.ErrKeyNotFound
+	}
+	if entry.Flags&node.FlagPointer != 0 {
+		physicalVal, ok := r.scope.capture.(interface {
+			NativeValueAtPointer(page.ValuePtr, func(uint64) error) ([]byte, error)
+		})
+		if !ok {
+			return nil, errNativeBulkTemplateNeedsLearn
+		}
+		return physicalVal.NativeValueAtPointer(entry.ValuePtr, r.admit)
+	}
+	if err := r.admit(memtable.COWAllocationCharge(uint64(len(entry.Value)))); err != nil {
+		return nil, err
+	}
+	return bytes.Clone(entry.Value), nil
+}
+
+func (r *nativeBulkTemplateResolver) recordDepKey(key []byte) error {
+	if err := r.admit(memtable.COWAllocationCharge(uint64(len(key)) + uint64(unsafe.Sizeof([]byte{})))); err != nil {
+		return err
+	}
+	r.depKeys = append(r.depKeys, key)
+	return nil
+}
+
+func (r *nativeBulkTemplateResolver) lookupTemplateV1(id uint64) (*templateV1Template, error) {
+	if tpl, ok := r.byID[id]; ok {
+		return tpl, nil
+	}
+	if r.scope == nil {
+		return nil, errTemplateV1TemplateNotFound
+	}
+	key := templateV1RecordKey(id)
+	if err := r.recordDepKey(key); err != nil {
+		return nil, err
+	}
+	raw, err := r.readTemplateValue(key)
+	if errors.Is(err, tree.ErrKeyNotFound) {
+		return nil, errTemplateV1TemplateNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	amount, err := nativeTemplateParseCharge(len(raw))
+	if err != nil {
+		return nil, err
+	}
+	if err := r.admit(amount); err != nil {
+		return nil, err
+	}
+	record, err := parseTemplateV1RecordWithID(id, raw)
+	if err != nil {
+		return nil, err
+	}
+	if r.byID == nil {
+		r.byID = make(map[uint64]*templateV1Template, 4)
+		r.byHash = make(map[[32]byte]*templateV1Template, 4)
+	}
+	r.byID[id] = record.tpl
+	r.byHash[record.tpl.hash] = record.tpl
+	return record.tpl, nil
+}
+
+func (r *nativeBulkTemplateResolver) lookupTemplateV1ByHash(hash [32]byte) (*templateV1Template, error) {
+	if tpl, ok := r.byHash[hash]; ok {
+		return tpl, nil
+	}
+	if r.scope == nil {
+		return nil, errTemplateV1TemplateNotFound
+	}
+	hashKey := templateV1HashKey(hash)
+	if err := r.recordDepKey(hashKey); err != nil {
+		return nil, err
+	}
+	raw, err := r.readTemplateValue(hashKey)
+	if errors.Is(err, tree.ErrKeyNotFound) {
+		return nil, errTemplateV1TemplateNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	id, err := decodeTemplateV1ID(raw)
+	if err != nil {
+		return nil, err
+	}
+	tpl, err := r.lookupTemplateV1(id)
+	if err != nil {
+		return nil, err
+	}
+	if tpl.hash != hash {
+		return nil, errors.New("collections: template-v1 template hash mismatch")
+	}
+	return tpl, nil
+}
+
+func (r *nativeBulkTemplateResolver) nextTemplateV1ID() (uint64, error) {
+	return 0, errNativeBulkTemplateNeedsLearn
+}
+
 func nativeBulkInsertEligibleMeta(db *backenddb.DB, meta CollectionMeta) bool {
 	if nativeTypedMeta(meta) || len(meta.VectorIndexes) != 0 || len(meta.TextIndexes) != 0 {
 		return false
 	}
 	format := normalizedDocumentFormat(meta.Options.DocumentFormat)
-	if format == DocumentFormatTemplateV1 {
-		return false
-	}
-	// Indexed JSON documents may fall back to json.NewDecoder (for example on
-	// dotted paths), whose decoded object graph must be admitted via the
-	// standard validateDocument/prepareValidation staging path. Keep those on
-	// the standard path (still coordinated by coord.nativeBulkInsertMu).
-	if format != DocumentFormatBSON && len(meta.Indexes) != 0 {
+	// Indexed JSON documents are eligible when all secondary indexes are simple
+	// flat non-dotted scalar paths extractable via the strict/jsonparser fast
+	// path; complex/dotted/multikey JSON schemas stay on the standard
+	// validateDocument/prepareValidation staging path.
+	if format == DocumentFormatJSON && len(meta.Indexes) != 0 && !isSimpleScalarJSONMeta(meta) {
 		return false
 	}
 	if err := nativeTypedProfile(db, meta); err != nil {
@@ -108,6 +266,36 @@ func isSimpleScalarBSONMeta(meta CollectionMeta) bool {
 	}
 	for _, idx := range meta.Indexes {
 		if idx.MultiKey || len(idx.Components) > 0 {
+			return false
+		}
+	}
+	return true
+}
+
+func isSimpleScalarJSONMeta(meta CollectionMeta) bool {
+	if normalizedDocumentFormat(meta.Options.DocumentFormat) != DocumentFormatJSON || meta.Options.AllowArrayValuesInIndex {
+		return false
+	}
+	for _, idx := range meta.Indexes {
+		if idx.MultiKey || idx.Sparse || idx.PartialFilter != nil || len(idx.Components) > 0 || idx.ValueType == IndexValueBSONOrderedV2 {
+			return false
+		}
+		if idx.Field == "" || strings.ContainsRune(idx.Field, '.') {
+			return false
+		}
+	}
+	return true
+}
+
+func isSimpleScalarTemplateV1Meta(meta CollectionMeta) bool {
+	if normalizedDocumentFormat(meta.Options.DocumentFormat) != DocumentFormatTemplateV1 || meta.Options.AllowArrayValuesInIndex {
+		return false
+	}
+	for _, idx := range meta.Indexes {
+		if idx.MultiKey || idx.Sparse || idx.PartialFilter != nil || len(idx.Components) > 0 || idx.ValueType == IndexValueBSONOrderedV2 {
+			return false
+		}
+		if idx.Field == "" || strings.ContainsRune(idx.Field, '.') {
 			return false
 		}
 	}
@@ -141,8 +329,26 @@ func prepareNativeBulkInsertPreimage(m *NativeJSONManager, name string, ids, doc
 	defer func() {
 		schema.release().Complete()
 	}()
-	if closeErr := read.Close(); closeErr != nil {
-		return nil, closeErr
+	readOpen := true
+	closeRead := func() error {
+		if !readOpen {
+			return nil
+		}
+		readOpen = false
+		return read.Close()
+	}
+	defer func() {
+		if readOpen {
+			_ = closeRead()
+		}
+	}()
+	format := normalizedDocumentFormat(meta.Options.DocumentFormat)
+	isBSON := format == DocumentFormatBSON
+	isTemplateV1 := format == DocumentFormatTemplateV1
+	if !isTemplateV1 {
+		if closeErr := closeRead(); closeErr != nil {
+			return nil, closeErr
+		}
 	}
 	if allocator == nil || !nativeBulkInsertEligibleMeta(m.db, meta) {
 		return nil, nil
@@ -154,7 +360,6 @@ func prepareNativeBulkInsertPreimage(m *NativeJSONManager, name string, ids, doc
 
 	// Validate inputs before admitting buffers.
 	var totalIDBytes, totalDocBytes uint64
-	isBSON := normalizedDocumentFormat(meta.Options.DocumentFormat) == DocumentFormatBSON
 	for i := range ids {
 		if len(ids[i]) == 0 {
 			return nil, errors.New("collections: document id cannot be empty")
@@ -166,7 +371,7 @@ func prepareNativeBulkInsertPreimage(m *NativeJSONManager, name string, ids, doc
 			return nil, memtable.ErrCOWCapacity
 		}
 		totalIDBytes += uint64(len(ids[i]))
-		if !isBSON {
+		if isTemplateV1 {
 			if uint64(len(documents[i])) > ^uint64(0)-totalDocBytes {
 				return nil, memtable.ErrCOWCapacity
 			}
@@ -196,10 +401,15 @@ func prepareNativeBulkInsertPreimage(m *NativeJSONManager, name string, ids, doc
 	if err != nil {
 		return nil, err
 	}
+	primaryOnlyFast := len(meta.Indexes) == 0 && !wantStats
 	tempPerRow := uint64(unsafe.Sizeof(insertBatchItem{})) +
-		uint64(unsafe.Sizeof(int(0))) +
-		uint64(unsafe.Sizeof(preparedBatchUpdate{})) +
-		uint64(unsafe.Sizeof(commitlog.CollectionDocument{}))
+		uint64(unsafe.Sizeof(int(0)))
+	if !primaryOnlyFast {
+		tempPerRow += uint64(unsafe.Sizeof(preparedBatchUpdate{}))
+	}
+	if m.db.CommandWALEnabled() {
+		tempPerRow += uint64(unsafe.Sizeof(commitlog.CollectionDocument{}))
+	}
 	retainedPerRow := uint64(unsafe.Sizeof(memtable.COWMutation{})) +
 		uint64(unsafe.Sizeof(txnhistory.Effect{})) +
 		uint64(unsafe.Sizeof(txnhistory.Dependency{}))
@@ -242,9 +452,69 @@ func prepareNativeBulkInsertPreimage(m *NativeJSONManager, name string, ids, doc
 	if trustedBSON && isBSON {
 		plannerOpts.trustedBSONDocuments = true
 	}
-	normalized, _, _, _, err := prepareInsertDocuments(documents, plannerOpts)
+	var tplResolver *nativeBulkTemplateResolver
+	var tplParseCharge uint64
+	if isTemplateV1 {
+		for _, doc := range documents {
+			amount, chargeErr := nativeTemplateInsertDocumentParseCharge(doc)
+			if chargeErr != nil {
+				return nil, chargeErr
+			}
+			if amount > ^uint64(0)-tplParseCharge {
+				return nil, memtable.ErrCOWCapacity
+			}
+			tplParseCharge += amount
+		}
+		if tplParseCharge > 0 {
+			if err = admitTemp(tplParseCharge); err != nil {
+				return nil, err
+			}
+		}
+		if err = admitNativeInsertArray(n, uint64(unsafe.Sizeof(int(0)))+uint64(unsafe.Sizeof([]byte{})), admitTemp); err != nil {
+			return nil, err
+		}
+		tplResolver = &nativeBulkTemplateResolver{
+			scope: read,
+			admit: admitTemp,
+		}
+		plannerOpts.templateResolver = tplResolver
+	}
+	normalized, tplRecords, _, preparedResolver, err := prepareInsertDocuments(documents, plannerOpts)
 	if err != nil {
+		if isTemplateV1 && (errors.Is(err, errNativeBulkTemplateNeedsLearn) || errors.Is(err, errTemplateV1TemplateNotFound)) {
+			// Batch introduces an unseen template or references one not yet
+			// visible in our pre-gate snapshot; fall back cleanly to the
+			// standard transaction path inside coord.nativeBulkInsertMu.
+			return nil, nil
+		}
 		return nil, err
+	}
+	if isTemplateV1 {
+		if len(tplRecords) > 0 {
+			return nil, nil
+		}
+		if preparedResolver != nil {
+			plannerOpts.templateResolver = preparedResolver
+		}
+		var storedDocBytes uint64
+		for i := range normalized {
+			if uint64(len(normalized[i])) > ^uint64(0)-storedDocBytes {
+				return nil, memtable.ErrCOWCapacity
+			}
+			storedDocBytes += uint64(len(normalized[i]))
+		}
+		if storedDocBytes > totalDocBytes {
+			if err = p.admit(memtable.COWAllocationCharge(storedDocBytes - totalDocBytes)); err != nil {
+				return nil, err
+			}
+		}
+		if tplParseCharge > 0 && tplParseCharge <= tempCharge && tplParseCharge <= p.charge {
+			nextCharge := p.charge - tplParseCharge
+			if resizeErr := p.lease.Resize(nextCharge); resizeErr == nil {
+				p.charge = nextCharge
+				tempCharge -= tplParseCharge
+			}
+		}
 	}
 
 	// Copy all IDs into one contiguous batch arena (1 allocation instead of N).
@@ -271,326 +541,485 @@ func prepareNativeBulkInsertPreimage(m *NativeJSONManager, name string, ids, doc
 		return nil, err
 	}
 
-	changed := make([]preparedBatchUpdate, n)
-	docs := make([]commitlog.CollectionDocument, n)
-	for i := 0; i < n; i++ {
-		item := items[orderedItemIndex(order, i)]
-		changed[i] = preparedBatchUpdate{
-			itemIndex:  i,
-			documentID: item.id,
-			document:   item.document,
-		}
-		docs[i] = commitlog.CollectionDocument{ID: item.id, Document: item.document}
+	walEnabled := m.db.CommandWALEnabled()
+	var docs []commitlog.CollectionDocument
+	if walEnabled {
+		docs = make([]commitlog.CollectionDocument, n)
 	}
 
-	// Extract secondary index states with strict pre-admission and zero per-row
-	// COWBudget.mu churn.
-	if len(runtimes) > 0 {
-		simpleBSON := isSimpleScalarBSONMeta(meta)
-		stateCount := n * len(runtimes)
-		var scratchCap int
-		var initialBufCap int
-		var parserScratchCharge uint64
-		if simpleBSON {
-			maxDocLen := 0
-			for i := 0; i < n; i++ {
-				if l := len(changed[i].document); l > maxDocLen {
-					maxDocLen = l
-				}
-			}
-			perIdx := max(maxDocLen+16, bsonIndexKeyNumericV2MaxDigits)
-			scratchCap = max(64, len(runtimes)*perIdx)
-			initialBufCap = min(n*len(runtimes)*24, 256<<10)
-			if initialBufCap < 4096 {
-				initialBufCap = 4096
-			}
-			// Admit one-document parser/extraction work scratch (matching
-			// prepareValidation) so dotted-path or malformed/array BSON
-			// traversal cannot allocate beyond COW capacity.
-			maxDepth := uint64(1)
-			for _, rt := range runtimes {
-				if uint64(len(rt.path)) > maxDepth {
-					maxDepth = uint64(len(rt.path))
-				}
-			}
-			sourceUpper := uint64(max(maxDocLen, scratchCap))
-			if sourceUpper > ^uint64(0)/128 {
-				return nil, memtable.ErrCOWCapacity
-			}
-			decoderAllowance := memtable.COWAllocationCharge(sourceUpper * 128)
-			refUnit := 4 * uint64(unsafe.Sizeof(bson.RawValue{}))
-			if uint64(maxDocLen) > ^uint64(0)/maxDepth || uint64(maxDocLen)*maxDepth > ^uint64(0)/refUnit {
-				return nil, memtable.ErrCOWCapacity
-			}
-			refAllowance := memtable.COWAllocationCharge(uint64(maxDocLen) * maxDepth * refUnit)
-			if refAllowance > ^uint64(0)-decoderAllowance {
-				return nil, memtable.ErrCOWCapacity
-			}
-			parserScratchCharge = decoderAllowance + refAllowance
-		} else {
-			for i := 0; i < n; i++ {
-				doc := changed[i].document
-				capDoc, capErr := nativeJSONDocumentEncodedCapacity(doc, meta)
-				if capErr != nil || capDoc > int(^uint(0)>>1)-initialBufCap {
-					return nil, memtable.ErrCOWCapacity
-				}
-				initialBufCap += capDoc
-				source, scalar := nativeJSONIndexedDocumentSource(doc, meta)
-				if source > scratchCap {
-					scratchCap = source
-				}
-				docCharge, chargeErr := nativeJSONIndexedCharge(meta, [][]byte{nil}, [][]byte{doc}, false, true)
-				if chargeErr != nil {
-					return nil, chargeErr
-				}
-				if docCharge > parserScratchCharge {
-					parserScratchCharge = docCharge
-				}
-				for _, index := range meta.Indexes {
-					if !scalar && (index.MultiKey || meta.Options.AllowArrayValuesInIndex) {
-						if err = admitNativeInsertArray(len(doc), uint64(unsafe.Sizeof([]byte{})), p.admit); err != nil {
-							return nil, err
-						}
-					}
-				}
-			}
-		}
-		if err = p.admit(parserScratchCharge); err != nil {
-			if simpleBSON && errors.Is(err, memtable.ErrCOWCapacity) {
-				// Conservative O(1) upper bound exceeded available capacity; fall
-				// back to the standard per-document prepareValidation path so
-				// large scalar-field documents with small indexed values still
-				// succeed while oversized non-scalar arrays are rejected before
-				// allocation.
-				return nil, nil
-			}
-			return nil, err
-		}
-		tempCharge += parserScratchCharge
-		for _, alloc := range []struct {
-			count int
-			size  uint64
-		}{
-			{initialBufCap, 1},
-			{scratchCap, 1},
-			{stateCount, uint64(unsafe.Sizeof([][]byte{}))},
-			{stateCount, uint64(unsafe.Sizeof([]byte{}))},
-		} {
-			if err = admitNativeInsertArray(alloc.count, alloc.size, admitTemp); err != nil {
-				return nil, err
-			}
-		}
-		encoder := indexEncodeArena{
-			buf:       make([]byte, 0, initialBufCap),
-			scratch:   make([]byte, 0, scratchCap),
-			states:    make([][][]byte, 0, stateCount),
-			valueRefs: make([][]byte, 0, stateCount),
-		}
-		if simpleBSON {
-			encoder.admitBuf = func(minNeed int) error {
-				if minNeed <= cap(encoder.buf)-len(encoder.buf) {
-					return nil
-				}
-				chunkCap := max(minNeed*16, 256<<10)
-				if err := admitTemp(memtable.COWAllocationCharge(uint64(chunkCap))); err != nil {
-					return err
-				}
-				encoder.buf = make([]byte, 0, chunkCap)
-				return nil
-			}
-		}
-		var dummyStats CollectionUpdateStats
-		for i := 0; i < n; i++ {
-			doc := changed[i].document
-			state, err := orderedIndexStateForDocumentWithArena(doc, runtimes, planner.options, &encoder)
-			if err != nil {
-				return nil, err
-			}
-			changed[i].newState = state
-			markBatchUpdateIndexEffects(&changed[i], runtimes, &dummyStats)
-		}
-	}
-
-	planCharge, stateEntries, roots, err := nativeJSONFinalPlanChargeWithUniqueMapPolicy(name, planner.options, runtimes, changed, false)
-	if err != nil {
-		return nil, err
-	}
-	if err = p.admit(planCharge); err != nil {
-		return nil, err
-	}
-	direct, err := buildNativeCRUDFinalPlanWithRootNames(name, planner.primaryRoot, planner.indexStateRoot, planner.options, runtimes, changed, stateEntries, roots)
-	if err != nil {
-		return nil, err
-	}
-
-	// Validate intra-batch unique conflicts directly over the already-sorted
-	// secondary runs (zero map allocations) and compute the off-gate unique
-	// range dependency backing, caching per-row prefix/end lengths so the
-	// dependency-building loop avoids a second indexKeyValuePrefixAndDocumentID pass.
 	var (
-		uniqueDepCount int
-		uniqueEndBytes uint64
-		uniqueRuns     int
-		totalUniqueCap int
+		direct        *directBufferedInsertPlan
+		primary       []memtable.COWMutation
+		additional    []nativeJSONDomainChange
+		effects       []txnhistory.Effect
+		dependencies  []txnhistory.Dependency
+		uniqueChecks  []nativeBulkUniqueCheck
+		primaryPolicy backenddb.OrderedRootStoragePolicy
+		changed       []preparedBatchUpdate
 	)
-	for _, run := range direct.secondaryRootPlans {
-		rt := runtimes[run.runtimeIdx]
-		if rt.def.unique && len(run.entries) > 0 {
-			uniqueRuns++
-			if len(run.entries) > int(^uint(0)>>1)-totalUniqueCap {
-				return nil, memtable.ErrCOWCapacity
-			}
-			totalUniqueCap += len(run.entries)
-		}
-	}
-	var uniquePrefixLens, uniqueEndLens []uint16
-	if totalUniqueCap > 0 {
-		if err = admitNativeInsertArray(totalUniqueCap, 2*uint64(unsafe.Sizeof(uint16(0))), admitTemp); err != nil {
-			return nil, err
-		}
-		uniquePrefixLens = make([]uint16, 0, totalUniqueCap)
-		uniqueEndLens = make([]uint16, 0, totalUniqueCap)
-		for _, run := range direct.secondaryRootPlans {
-			rt := runtimes[run.runtimeIdx]
-			if !rt.def.unique || len(run.entries) == 0 {
-				continue
-			}
-			var prevPrefix, prevRowKey []byte
-			for i, row := range run.entries {
-				var pLen int
-				var keyErr error
-				if rt.def.valueType == IndexValueBSONOrderedV2 {
-					pLen, keyErr = bsonIndexKeyValuePrefixLengthV2(row.key)
-				} else {
-					pLen, keyErr = indexComponentLength(rt.def.valueType, row.key)
-				}
-				if keyErr != nil {
-					return nil, keyErr
-				}
-				if len(row.key) == pLen {
-					return nil, errors.New("collections: malformed secondary index key: missing document id")
-				}
-				if pLen > 65535 {
-					return nil, errors.New("collections: index key too large")
-				}
-				prefix := row.key[:pLen:pLen]
-				if i > 0 && bytes.Equal(prefix, prevPrefix) && !bytes.Equal(row.key[pLen:], prevRowKey[len(prevPrefix):]) {
-					prevDocID, err := indexKeyDocumentID(rt.def.valueType, prevRowKey)
-					if err != nil {
-						return nil, err
-					}
-					docID, err := indexKeyDocumentID(rt.def.valueType, row.key)
-					if err != nil {
-						return nil, err
-					}
-					if !bytes.Equal(docID, prevDocID) {
-						return nil, fmt.Errorf("%w %q: document ids %q and %q", ErrUniqueIndexConflict, rt.def.name, prevDocID, docID)
-					}
-				}
-				prevPrefix, prevRowKey = prefix, row.key
-				if uniqueDepCount == int(^uint(0)>>1) {
-					return nil, memtable.ErrCOWCapacity
-				}
-				uniqueDepCount++
-				endLen := uniquePrefixEndLen(prefix)
-				if uint64(endLen) > ^uint64(0)-uniqueEndBytes {
-					return nil, memtable.ErrCOWCapacity
-				}
-				uniqueEndBytes += uint64(endLen)
-				uniquePrefixLens = append(uniquePrefixLens, uint16(pLen))
-				uniqueEndLens = append(uniqueEndLens, uint16(endLen))
-			}
-		}
-	}
-
-	primary := make([]memtable.COWMutation, len(direct.primaryEntries))
-	additional, effects, err := extractNativeInsertEffects(name, incarnation, direct, primary, p.admit, meta)
-	if err != nil {
-		return nil, err
-	}
-
-	if uniqueDepCount > 0 {
-		if err = admitNativeInsertArray(uniqueDepCount, uint64(unsafe.Sizeof(txnhistory.Dependency{})), p.admit); err != nil {
-			return nil, err
-		}
-		if err = admitNativeInsertArray(uniqueRuns, uint64(unsafe.Sizeof(nativeBulkUniqueCheck{})), p.admit); err != nil {
-			return nil, err
-		}
-		if uniqueEndBytes > 0 {
-			if err = p.admit(memtable.COWAllocationCharge(uniqueEndBytes)); err != nil {
-				return nil, err
-			}
-		}
-	}
-
-	dependencies := make([]txnhistory.Dependency, 1+len(primary)+uniqueDepCount)
-	dependencies[0] = txnhistory.Dependency{
-		Namespace: txnhistory.Namespace{Kind: txnhistory.CatalogNamespace},
-		Kind:      txnhistory.PointEffect,
-		Key:       []byte(name),
-	}
 	primaryNS := txnhistory.Namespace{
 		Kind:           txnhistory.CollectionNamespace,
 		Collection:     incarnation,
 		Domain:         1,
 		Interpretation: 1,
 	}
-	for i := range primary {
-		dependencies[1+i] = txnhistory.Dependency{
-			Namespace: primaryNS,
-			Kind:      txnhistory.PointEffect,
-			Key:       primary[i].Key,
-		}
-	}
-	var uniqueChecks []nativeBulkUniqueCheck
-	if uniqueDepCount > 0 {
-		uniqueChecks = make([]nativeBulkUniqueCheck, 0, uniqueRuns)
-		uniqueEndArena := make([]byte, 0, uniqueEndBytes)
-		depOff := 1 + len(primary)
-		uIdx := 0
-		for _, run := range direct.secondaryRootPlans {
-			rt := runtimes[run.runtimeIdx]
-			if !rt.def.unique || len(run.entries) == 0 {
-				continue
+
+	if primaryOnlyFast {
+		if isTemplateV1 {
+			tplResolver.scope = nil
+			if closeErr := closeRead(); closeErr != nil {
+				return nil, closeErr
 			}
-			ns := txnhistory.Namespace{
+		}
+		tplDepCount := 0
+		if tplResolver != nil {
+			tplDepCount = len(tplResolver.depKeys)
+		}
+		if tplDepCount > 0 {
+			if err = admitNativeInsertArray(tplDepCount, uint64(unsafe.Sizeof(txnhistory.Dependency{})), p.admit); err != nil {
+				return nil, err
+			}
+		}
+		primary = make([]memtable.COWMutation, n)
+		effects = make([]txnhistory.Effect, n)
+		dependencies = make([]txnhistory.Dependency, 1+n+tplDepCount)
+		dependencies[0] = txnhistory.Dependency{
+			Namespace: txnhistory.Namespace{Kind: txnhistory.CatalogNamespace},
+			Kind:      txnhistory.PointEffect,
+			Key:       []byte(name),
+		}
+		for i := 0; i < n; i++ {
+			origIdx := orderedItemIndex(order, i)
+			item := items[origIdx]
+			primary[i] = memtable.COWMutation{
+				Key:   item.id,
+				Value: item.document,
+				Flags: node.FlagInline,
+			}
+			effects[i] = txnhistory.Effect{
+				Namespace: primaryNS,
+				Kind:      txnhistory.PointEffect,
+				Key:       item.id,
+			}
+			dependencies[1+i] = txnhistory.Dependency{
+				Namespace: primaryNS,
+				Kind:      txnhistory.PointEffect,
+				Key:       item.id,
+			}
+			if walEnabled {
+				canonicalDoc := item.document
+				if isTemplateV1 {
+					canonicalDoc = documents[origIdx]
+				}
+				docs[i] = commitlog.CollectionDocument{ID: item.id, Document: canonicalDoc}
+			}
+		}
+		if tplDepCount > 0 {
+			tplNS := txnhistory.Namespace{
 				Kind:           txnhistory.CollectionNamespace,
 				Collection:     incarnation,
-				Domain:         nativeJSONSecondaryDomainNumber(meta, run.runtimeIdx),
+				Domain:         2,
 				Interpretation: 1,
 			}
-			startDep := depOff
-			for _, row := range run.entries {
-				pLen := int(uniquePrefixLens[uIdx])
-				endLen := int(uniqueEndLens[uIdx])
-				uIdx++
-				prefix := row.key[:pLen:pLen]
-				var end []byte
-				if endLen > 0 {
-					eStart := len(uniqueEndArena)
-					uniqueEndArena = append(uniqueEndArena, prefix[:endLen]...)
-					uniqueEndArena[len(uniqueEndArena)-1]++
-					end = uniqueEndArena[eStart:len(uniqueEndArena):len(uniqueEndArena)]
+			for i, key := range tplResolver.depKeys {
+				dependencies[1+n+i] = txnhistory.Dependency{
+					Namespace: tplNS,
+					Kind:      txnhistory.PointEffect,
+					Key:       key,
 				}
+			}
+		}
+		primaryPolicy = planner.options.dataStoragePolicy
+	} else {
+		changed = make([]preparedBatchUpdate, n)
+		for i := 0; i < n; i++ {
+			origIdx := orderedItemIndex(order, i)
+			item := items[origIdx]
+			changed[i] = preparedBatchUpdate{
+				itemIndex:  i,
+				documentID: item.id,
+				document:   item.document,
+			}
+			if walEnabled {
+				canonicalDoc := item.document
+				if isTemplateV1 {
+					canonicalDoc = documents[origIdx]
+				}
+				docs[i] = commitlog.CollectionDocument{ID: item.id, Document: canonicalDoc}
+			}
+		}
+
+		// Extract secondary index states with strict pre-admission and zero per-row
+		// COWBudget.mu churn.
+		if len(runtimes) > 0 {
+			simpleBSON := isSimpleScalarBSONMeta(meta)
+			simpleJSON := isSimpleScalarJSONMeta(meta)
+			simpleTemplateV1 := isSimpleScalarTemplateV1Meta(meta)
+			stateCount := n * len(runtimes)
+			var scratchCap int
+			var initialBufCap int
+			var parserScratchCharge uint64
+			if simpleBSON {
+				maxDocLen := 0
+				for i := 0; i < n; i++ {
+					if l := len(changed[i].document); l > maxDocLen {
+						maxDocLen = l
+					}
+				}
+				perIdx := max(maxDocLen+16, bsonIndexKeyNumericV2MaxDigits)
+				scratchCap = max(64, len(runtimes)*perIdx)
+				initialBufCap = min(n*len(runtimes)*24, 256<<10)
+				if initialBufCap < 4096 {
+					initialBufCap = 4096
+				}
+				// Admit one-document parser/extraction work scratch (matching
+				// prepareValidation) so dotted-path or malformed/array BSON
+				// traversal cannot allocate beyond COW capacity.
+				maxDepth := uint64(1)
+				for _, rt := range runtimes {
+					if uint64(len(rt.path)) > maxDepth {
+						maxDepth = uint64(len(rt.path))
+					}
+				}
+				sourceUpper := uint64(max(maxDocLen, scratchCap))
+				if sourceUpper > ^uint64(0)/128 {
+					return nil, memtable.ErrCOWCapacity
+				}
+				decoderAllowance := memtable.COWAllocationCharge(sourceUpper * 128)
+				refUnit := 4 * uint64(unsafe.Sizeof(bson.RawValue{}))
+				if uint64(maxDocLen) > ^uint64(0)/maxDepth || uint64(maxDocLen)*maxDepth > ^uint64(0)/refUnit {
+					return nil, memtable.ErrCOWCapacity
+				}
+				refAllowance := memtable.COWAllocationCharge(uint64(maxDocLen) * maxDepth * refUnit)
+				if refAllowance > ^uint64(0)-decoderAllowance {
+					return nil, memtable.ErrCOWCapacity
+				}
+				parserScratchCharge = decoderAllowance + refAllowance
+			} else if simpleJSON || simpleTemplateV1 {
+				maxDocLen := 0
+				for i := 0; i < n; i++ {
+					doc := changed[i].document
+					if len(doc) > maxDocLen {
+						maxDocLen = len(doc)
+					}
+					capDoc, capErr := nativeJSONDocumentEncodedCapacity(doc, meta)
+					if capErr != nil || capDoc > int(^uint(0)>>1)-initialBufCap {
+						return nil, memtable.ErrCOWCapacity
+					}
+					initialBufCap += capDoc
+				}
+				scratchCap = max(64, maxDocLen)
+				if simpleJSON && len(runtimes) > 8 {
+					parserScratchCharge = memtable.COWAllocationCharge(uint64(len(runtimes)) * uint64(unsafe.Sizeof(jsonParserIndexValue{})))
+				} else if simpleTemplateV1 {
+					parserScratchCharge = memtable.COWAllocationCharge(uint64(unsafe.Sizeof(templateV1RootIndexPlan{})) + uint64(len(runtimes))*uint64(unsafe.Sizeof(templateV1RootRuntimeSig{})))
+				}
+			} else {
+				for i := 0; i < n; i++ {
+					doc := changed[i].document
+					capDoc, capErr := nativeJSONDocumentEncodedCapacity(doc, meta)
+					if capErr != nil || capDoc > int(^uint(0)>>1)-initialBufCap {
+						return nil, memtable.ErrCOWCapacity
+					}
+					initialBufCap += capDoc
+					source, scalar := nativeJSONIndexedDocumentSource(doc, meta)
+					if source > scratchCap {
+						scratchCap = source
+					}
+					docCharge, chargeErr := nativeJSONIndexedCharge(meta, [][]byte{nil}, [][]byte{doc}, false, true)
+					if chargeErr != nil {
+						return nil, chargeErr
+					}
+					if docCharge > parserScratchCharge {
+						parserScratchCharge = docCharge
+					}
+					for _, index := range meta.Indexes {
+						if !scalar && (index.MultiKey || meta.Options.AllowArrayValuesInIndex) {
+							if err = admitNativeInsertArray(len(doc), uint64(unsafe.Sizeof([]byte{})), p.admit); err != nil {
+								return nil, err
+							}
+						}
+					}
+				}
+			}
+			if err = p.admit(parserScratchCharge); err != nil {
+				if simpleBSON && errors.Is(err, memtable.ErrCOWCapacity) {
+					// Conservative O(1) upper bound exceeded available capacity; fall
+					// back to the standard per-document prepareValidation path so
+					// large scalar-field documents with small indexed values still
+					// succeed while oversized non-scalar arrays are rejected before
+					// allocation.
+					return nil, nil
+				}
+				return nil, err
+			}
+			tempCharge += parserScratchCharge
+			for _, alloc := range []struct {
+				count int
+				size  uint64
+			}{
+				{initialBufCap, 1},
+				{scratchCap, 1},
+				{stateCount, uint64(unsafe.Sizeof([][]byte{}))},
+				{stateCount, uint64(unsafe.Sizeof([]byte{}))},
+			} {
+				if err = admitNativeInsertArray(alloc.count, alloc.size, admitTemp); err != nil {
+					return nil, err
+				}
+			}
+			encoder := indexEncodeArena{
+				buf:       make([]byte, 0, initialBufCap),
+				scratch:   make([]byte, 0, scratchCap),
+				states:    make([][][]byte, 0, stateCount),
+				valueRefs: make([][]byte, 0, stateCount),
+			}
+			if simpleBSON {
+				encoder.admitBuf = func(minNeed int) error {
+					if minNeed <= cap(encoder.buf)-len(encoder.buf) {
+						return nil
+					}
+					chunkCap := max(minNeed*16, 256<<10)
+					if err := admitTemp(memtable.COWAllocationCharge(uint64(chunkCap))); err != nil {
+						return err
+					}
+					encoder.buf = make([]byte, 0, chunkCap)
+					return nil
+				}
+			}
+			var dummyStats CollectionUpdateStats
+			if simpleJSON {
+				for i := 0; i < n; i++ {
+					doc := changed[i].document
+					state, handled, err := orderedJSONRootIndexStateForDocumentFastPath(doc, runtimes, plannerOpts, &encoder)
+					if err != nil {
+						return nil, err
+					}
+					if !handled {
+						return nil, nil
+					}
+					changed[i].newState = state
+					markBatchUpdateIndexEffects(&changed[i], runtimes, &dummyStats)
+				}
+			} else {
+				for i := 0; i < n; i++ {
+					doc := changed[i].document
+					state, err := orderedIndexStateForDocumentWithArena(doc, runtimes, plannerOpts, &encoder)
+					if err != nil {
+						if isTemplateV1 && errors.Is(err, errTemplateV1TemplateNotFound) {
+							return nil, nil
+						}
+						return nil, err
+					}
+					changed[i].newState = state
+					markBatchUpdateIndexEffects(&changed[i], runtimes, &dummyStats)
+				}
+			}
+		}
+
+		if isTemplateV1 {
+			tplResolver.scope = nil
+			if closeErr := closeRead(); closeErr != nil {
+				return nil, closeErr
+			}
+		}
+
+		planCharge, stateEntries, roots, err := nativeJSONFinalPlanChargeWithUniqueMapPolicy(name, plannerOpts, runtimes, changed, false)
+		if err != nil {
+			return nil, err
+		}
+		if err = p.admit(planCharge); err != nil {
+			return nil, err
+		}
+		direct, err = buildNativeCRUDFinalPlanWithRootNames(name, planner.primaryRoot, planner.indexStateRoot, plannerOpts, runtimes, changed, stateEntries, roots)
+		if err != nil {
+			return nil, err
+		}
+
+		// Validate intra-batch unique conflicts directly over the already-sorted
+		// secondary runs (zero map allocations) and compute the off-gate unique
+		// range dependency backing, caching per-row prefix/end lengths so the
+		// dependency-building loop avoids a second indexKeyValuePrefixAndDocumentID pass.
+		var (
+			uniqueDepCount int
+			uniqueEndBytes uint64
+			uniqueRuns     int
+			totalUniqueCap int
+		)
+		for _, run := range direct.secondaryRootPlans {
+			rt := runtimes[run.runtimeIdx]
+			if rt.def.unique && len(run.entries) > 0 {
+				uniqueRuns++
+				if len(run.entries) > int(^uint(0)>>1)-totalUniqueCap {
+					return nil, memtable.ErrCOWCapacity
+				}
+				totalUniqueCap += len(run.entries)
+			}
+		}
+		var uniquePrefixLens, uniqueEndLens []uint16
+		if totalUniqueCap > 0 {
+			if err = admitNativeInsertArray(totalUniqueCap, 2*uint64(unsafe.Sizeof(uint16(0))), admitTemp); err != nil {
+				return nil, err
+			}
+			uniquePrefixLens = make([]uint16, 0, totalUniqueCap)
+			uniqueEndLens = make([]uint16, 0, totalUniqueCap)
+			for _, run := range direct.secondaryRootPlans {
+				rt := runtimes[run.runtimeIdx]
+				if !rt.def.unique || len(run.entries) == 0 {
+					continue
+				}
+				var prevPrefix, prevRowKey []byte
+				for i, row := range run.entries {
+					var pLen int
+					var keyErr error
+					if rt.def.valueType == IndexValueBSONOrderedV2 {
+						pLen, keyErr = bsonIndexKeyValuePrefixLengthV2(row.key)
+					} else {
+						pLen, keyErr = indexComponentLength(rt.def.valueType, row.key)
+					}
+					if keyErr != nil {
+						return nil, keyErr
+					}
+					if len(row.key) == pLen {
+						return nil, errors.New("collections: malformed secondary index key: missing document id")
+					}
+					if pLen > 65535 {
+						return nil, errors.New("collections: index key too large")
+					}
+					prefix := row.key[:pLen:pLen]
+					if i > 0 && bytes.Equal(prefix, prevPrefix) && !bytes.Equal(row.key[pLen:], prevRowKey[len(prevPrefix):]) {
+						prevDocID, err := indexKeyDocumentID(rt.def.valueType, prevRowKey)
+						if err != nil {
+							return nil, err
+						}
+						docID, err := indexKeyDocumentID(rt.def.valueType, row.key)
+						if err != nil {
+							return nil, err
+						}
+						if !bytes.Equal(docID, prevDocID) {
+							return nil, fmt.Errorf("%w %q: document ids %q and %q", ErrUniqueIndexConflict, rt.def.name, prevDocID, docID)
+						}
+					}
+					prevPrefix, prevRowKey = prefix, row.key
+					if uniqueDepCount == int(^uint(0)>>1) {
+						return nil, memtable.ErrCOWCapacity
+					}
+					uniqueDepCount++
+					endLen := uniquePrefixEndLen(prefix)
+					if uint64(endLen) > ^uint64(0)-uniqueEndBytes {
+						return nil, memtable.ErrCOWCapacity
+					}
+					uniqueEndBytes += uint64(endLen)
+					uniquePrefixLens = append(uniquePrefixLens, uint16(pLen))
+					uniqueEndLens = append(uniqueEndLens, uint16(endLen))
+				}
+			}
+		}
+
+		primary = make([]memtable.COWMutation, len(direct.primaryEntries))
+		additional, effects, err = extractNativeInsertEffects(name, incarnation, direct, primary, p.admit, meta)
+		if err != nil {
+			return nil, err
+		}
+
+		tplDepCount := 0
+		if tplResolver != nil {
+			tplDepCount = len(tplResolver.depKeys)
+		}
+		if uniqueDepCount+tplDepCount > 0 {
+			if err = admitNativeInsertArray(uniqueDepCount+tplDepCount, uint64(unsafe.Sizeof(txnhistory.Dependency{})), p.admit); err != nil {
+				return nil, err
+			}
+		}
+		if uniqueDepCount > 0 {
+			if err = admitNativeInsertArray(uniqueRuns, uint64(unsafe.Sizeof(nativeBulkUniqueCheck{})), p.admit); err != nil {
+				return nil, err
+			}
+			if uniqueEndBytes > 0 {
+				if err = p.admit(memtable.COWAllocationCharge(uniqueEndBytes)); err != nil {
+					return nil, err
+				}
+			}
+		}
+
+		dependencies = make([]txnhistory.Dependency, 1+len(primary)+uniqueDepCount+tplDepCount)
+		dependencies[0] = txnhistory.Dependency{
+			Namespace: txnhistory.Namespace{Kind: txnhistory.CatalogNamespace},
+			Kind:      txnhistory.PointEffect,
+			Key:       []byte(name),
+		}
+		for i := range primary {
+			dependencies[1+i] = txnhistory.Dependency{
+				Namespace: primaryNS,
+				Kind:      txnhistory.PointEffect,
+				Key:       primary[i].Key,
+			}
+		}
+		depOff := 1 + len(primary)
+		if uniqueDepCount > 0 {
+			uniqueChecks = make([]nativeBulkUniqueCheck, 0, uniqueRuns)
+			uniqueEndArena := make([]byte, 0, uniqueEndBytes)
+			uIdx := 0
+			for _, run := range direct.secondaryRootPlans {
+				rt := runtimes[run.runtimeIdx]
+				if !rt.def.unique || len(run.entries) == 0 {
+					continue
+				}
+				ns := txnhistory.Namespace{
+					Kind:           txnhistory.CollectionNamespace,
+					Collection:     incarnation,
+					Domain:         nativeJSONSecondaryDomainNumber(meta, run.runtimeIdx),
+					Interpretation: 1,
+				}
+				startDep := depOff
+				for _, row := range run.entries {
+					pLen := int(uniquePrefixLens[uIdx])
+					endLen := int(uniqueEndLens[uIdx])
+					uIdx++
+					prefix := row.key[:pLen:pLen]
+					var end []byte
+					if endLen > 0 {
+						eStart := len(uniqueEndArena)
+						uniqueEndArena = append(uniqueEndArena, prefix[:endLen]...)
+						uniqueEndArena[len(uniqueEndArena)-1]++
+						end = uniqueEndArena[eStart:len(uniqueEndArena):len(uniqueEndArena)]
+					}
+					dependencies[depOff] = txnhistory.Dependency{
+						Namespace: ns,
+						Kind:      txnhistory.RangeEffect,
+						Key:       prefix,
+						End:       end,
+					}
+					depOff++
+				}
+				uniqueChecks = append(uniqueChecks, nativeBulkUniqueCheck{
+					domainName: "index/" + rt.def.name,
+					indexName:  rt.def.name,
+					valueType:  rt.def.valueType,
+					startDep:   startDep,
+					depCount:   len(run.entries),
+					entries:    run.entries,
+				})
+			}
+			uniquePrefixLens = nil
+			uniqueEndLens = nil
+		}
+		if tplDepCount > 0 {
+			tplNS := txnhistory.Namespace{
+				Kind:           txnhistory.CollectionNamespace,
+				Collection:     incarnation,
+				Domain:         2,
+				Interpretation: 1,
+			}
+			for _, key := range tplResolver.depKeys {
 				dependencies[depOff] = txnhistory.Dependency{
-					Namespace: ns,
-					Kind:      txnhistory.RangeEffect,
-					Key:       prefix,
-					End:       end,
+					Namespace: tplNS,
+					Kind:      txnhistory.PointEffect,
+					Key:       key,
 				}
 				depOff++
 			}
-			uniqueChecks = append(uniqueChecks, nativeBulkUniqueCheck{
-				domainName: "index/" + rt.def.name,
-				indexName:  rt.def.name,
-				valueType:  rt.def.valueType,
-				startDep:   startDep,
-				depCount:   len(run.entries),
-				entries:    run.entries,
-			})
 		}
-		uniquePrefixLens = nil
-		uniqueEndLens = nil
+		primaryPolicy = nativeInsertRootPolicy(direct, direct.primaryRootName)
 	}
 
 	// Admit and encode the canonical Command WAL payload only when the Command
@@ -599,6 +1028,7 @@ func prepareNativeBulkInsertPreimage(m *NativeJSONManager, name string, ids, doc
 	// and COW admission headroom. When enabled, precompute the payload CRC
 	// off-lock here so serialized WAL append skips hashing under lock.
 	var payload []byte
+	var payloadPooled *[]byte
 	var payloadCRC uint32
 	var hasPayloadCRC bool
 	if m.db.CommandWALEnabled() {
@@ -636,7 +1066,26 @@ func prepareNativeBulkInsertPreimage(m *NativeJSONManager, name string, ids, doc
 			if err = p.admit(payloadCharge); err != nil {
 				return nil, err
 			}
-			payload, err = commitlog.EncodeCollectionInsertBatchByIDPayload(name, docs)
+			if payloadSize <= nativeBulkWALPayloadPoolMaxCap {
+				bufPtr := nativeBulkWALPayloadPool.Get().(*[]byte)
+				buf := *bufPtr
+				if cap(buf) < int(payloadSize) {
+					buf = make([]byte, 0, int(payloadSize))
+				} else {
+					buf = buf[:0]
+				}
+				payload, err = commitlog.EncodeCollectionInsertBatchByIDPayloadTo(buf, name, docs)
+				if err != nil {
+					*bufPtr = buf[:0]
+					nativeBulkWALPayloadPool.Put(bufPtr)
+					return nil, err
+				}
+				*bufPtr = payload
+				payloadPooled = bufPtr
+				p.payloadPooled = payloadPooled
+			} else {
+				payload, err = commitlog.EncodeCollectionInsertBatchByIDPayload(name, docs)
+			}
 		} else {
 			payload, err = commitlog.EncodeCollectionInsertBatchByIDPayloadCompressed(name, docs)
 		}
@@ -694,7 +1143,7 @@ func prepareNativeBulkInsertPreimage(m *NativeJSONManager, name string, ids, doc
 		}
 	}
 
-	p.primaryPolicy = nativeInsertRootPolicy(direct, direct.primaryRootName)
+	p.primaryPolicy = primaryPolicy
 	p.primary = primary
 	p.prebuiltPrimary = prebuiltPrimary
 	p.additional = additional

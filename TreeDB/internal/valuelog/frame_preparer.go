@@ -31,6 +31,7 @@ type FramePreparer struct {
 
 	dictFrameEncodeLevel   zstd.EncoderLevel
 	dictFrameEnableEntropy bool
+	dictCodec              BlockCodec
 	blockCodec             BlockCodec
 	blockCompression       bool
 
@@ -68,6 +69,7 @@ func (p *FramePreparer) ResetForReuse() {
 	p.skipRemain = 0
 	p.dictFrameEncodeLevel = zstd.SpeedFastest
 	p.dictFrameEnableEntropy = false
+	p.dictCodec = BlockCodecNone
 	p.blockCodec = BlockCodecSnappy
 	p.blockCompression = false
 	p.clock = RealClock{}
@@ -157,6 +159,22 @@ func (p *FramePreparer) SetBlockCompression(codec BlockCodec, enabled bool) {
 	}
 	p.blockCodec = normalizeBlockCodec(codec)
 	p.blockCompression = enabled
+}
+
+// SetDictCodec selects the codec used when preparing dictionary-compressed
+// frames (dictID != 0). BlockCodecLZ4 selects LZ4 dictionary compression;
+// all other values select the default ZSTD dictionary codec.
+func (p *FramePreparer) SetDictCodec(codec BlockCodec) {
+	if p == nil {
+		return
+	}
+	codec = normalizeDictCodec(codec)
+	if p.dictCodec != codec {
+		p.dictCodec = codec
+		p.skipDictID = 0
+		p.noBenefit = 0
+		p.skipRemain = 0
+	}
 }
 
 func (p *FramePreparer) SetClock(clock Clock) {
@@ -340,6 +358,10 @@ func (p *FramePreparer) PrepareFrameInto(dst []byte, dictID uint64, dict []byte,
 			return p.buildRawFrameBody(dst, dictID, records, &offsets, rawPayloadBytes, false, 0)
 		}
 
+		if p.dictCodec == BlockCodecLZ4 {
+			return p.prepareLZ4DictFrameBody(dst, dictID, dict, records, &offsets, rawPayloadBytes)
+		}
+
 		level := normalizeDictFrameEncodeLevel(p.dictFrameEncodeLevel)
 		noEntropy := !p.dictFrameEnableEntropy
 		key := dictCodecKey{dictID: dictID, level: level, noEntropy: noEntropy}
@@ -382,7 +404,7 @@ func (p *FramePreparer) PrepareFrameInto(dst []byte, dictID uint64, dict []byte,
 			return p.buildRawFrameBody(dst, dictID, records, &offsets, rawPayloadBytes, true, encodeNs)
 		}
 
-		body, err := p.buildCompressedFrameBody(dst, dictID, records, &offsets, encoded)
+		body, err := p.buildCompressedFrameBody(dst, dictID, 0, records, &offsets, encoded)
 		if err != nil {
 			return nil, FrameStats{}, err
 		}
@@ -604,7 +626,59 @@ func (p *FramePreparer) buildRawFrameBody(dst []byte, dictID uint64, records []R
 	}, nil
 }
 
-func (p *FramePreparer) buildCompressedFrameBody(dst []byte, dictID uint64, records []Record, offsets *[MaxFrameK + 1]uint32, encoded []byte) ([]byte, error) {
+func (p *FramePreparer) prepareLZ4DictFrameBody(dst []byte, dictID uint64, dict []byte, records []Record, offsets *[MaxFrameK + 1]uint32, rawPayloadBytes int) ([]byte, FrameStats, error) {
+	k := len(records)
+	payload := records[0].Value
+	if k > 1 {
+		if cap(p.rawScratch) < rawPayloadBytes {
+			p.rawScratch = make([]byte, rawPayloadBytes)
+		}
+		payload = p.rawScratch[:rawPayloadBytes]
+		off := 0
+		for i := range records {
+			off += copy(payload[off:], records[i].Value)
+		}
+	}
+	encodeStart := p.sampleEncodeStart()
+	encoded, encodeErr := encodeDictLZ4PayloadWithScratch(payload, dict, p.blockScratch[:0], &p.blockCodecScratch)
+	encodeNs := p.sampleEncodeEnd(encodeStart, rawPayloadBytes, k)
+	if encoded != nil {
+		p.blockScratch = encoded[:0]
+	}
+	keepCompressed := false
+	if encodeErr == nil {
+		keepCompressed = p.shouldKeepCompressed(rawPayloadBytes, len(encoded), encodeNs)
+		if !keepCompressed && shouldForceKeepLargeDictCompressed(rawPayloadBytes, len(encoded)) {
+			keepCompressed = true
+		}
+	}
+	if encodeErr != nil && !errors.Is(encodeErr, errEncodedTooLarge) {
+		return nil, FrameStats{}, encodeErr
+	}
+	if !keepCompressed {
+		if p.noBenefit < 0xff {
+			p.noBenefit++
+		}
+		p.skipRemain = dictSkipFramesAggressive(p.noBenefit, rawPayloadBytes, len(encoded), encodeNs, p.keepIoNsPerStoredByte, p.keepSafetyMargin)
+		return p.buildRawFrameBody(dst, dictID, records, offsets, rawPayloadBytes, true, encodeNs)
+	}
+	body, err := p.buildCompressedFrameBody(dst, dictID, uint8(BlockCodecLZ4), records, offsets, encoded)
+	if err != nil {
+		return nil, FrameStats{}, err
+	}
+	p.noBenefit = 0
+	p.skipRemain = 0
+	return body, FrameStats{
+		Records:            k,
+		RawPayloadBytes:    rawPayloadBytes,
+		StoredPayloadBytes: len(encoded),
+		Attempted:          true,
+		Kept:               true,
+		EncodeNs:           encodeNs,
+	}, nil
+}
+
+func (p *FramePreparer) buildCompressedFrameBody(dst []byte, dictID uint64, reserved uint8, records []Record, offsets *[MaxFrameK + 1]uint32, encoded []byte) ([]byte, error) {
 	k := len(records)
 	if k <= 0 || k > MaxFrameK {
 		return nil, ErrRecordTooLarge
@@ -624,7 +698,7 @@ func (p *FramePreparer) buildCompressedFrameBody(dst []byte, dictID uint64, reco
 	body[0] = FrameVersion
 	body[1] = FrameFlagCompressed
 	body[2] = byte(k)
-	body[3] = 0
+	body[3] = reserved
 	binary.LittleEndian.PutUint64(body[4:12], dictID)
 	off := FrameHeaderSize
 	for i := 0; i < k; i++ {

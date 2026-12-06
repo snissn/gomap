@@ -257,6 +257,42 @@ func (t *arenaGroupTable) keysEqual(a, b []Value) bool {
 
 // findOrCreateGroup looks up keys in the open-addressed table. When the group
 // already exists, this performs zero heap allocations.
+func (t *arenaGroupTable) findGroup(keys []Value) int {
+	if t.keyCount == 0 {
+		if len(t.entries) == 1 {
+			return 0
+		}
+		return -1
+	}
+	if len(t.entries) == 0 {
+		return -1
+	}
+	h := HashValueTuple(keys)
+	mask := uint64(len(t.buckets) - 1)
+	idx := h & mask
+	for {
+		b := t.buckets[idx]
+		if !b.occupied {
+			return -1
+		}
+		if b.hash == h && t.keysEqual(t.entries[b.entryIdx].keys, keys) {
+			return int(b.entryIdx)
+		}
+		idx = (idx + 1) & mask
+	}
+}
+
+func (t *arenaGroupTable) currentSumFloat(st *aggState) float64 {
+	if st.hasFloat() {
+		return st.sumFloat()
+	}
+	if st.extraIdx >= 0 && t.aggExtras[st.extraIdx].sumBig != nil {
+		sf, _ := new(big.Float).SetInt(t.aggExtras[st.extraIdx].sumBig).Float64()
+		return sf
+	}
+	return float64(st.sumInt())
+}
+
 func (t *arenaGroupTable) findOrCreateGroup(keys []Value) (int, error) {
 	if t.keyCount == 0 {
 		if len(t.entries) == 1 {

@@ -684,6 +684,67 @@ bext32_done:
 	MOVD R3, ret+24(FP)
 	RET
 
+// func bitmapExtractIndicesU32NEON(dst *uint32, bitmap *uint64, words int, need int) int
+// Branchless NEON 8-bit LUT dense extraction for uint32 indices (dispatched when
+// average density >= 8 bits/word). Extracts up to 8 uint32 indices per byte
+// using the 8 KiB L1-resident bitmapExtractU32LUT; final <64 slots use RBIT+CLZ.
+TEXT ·bitmapExtractIndicesU32NEON(SB), NOSPLIT, $0-40
+	MOVD dst+0(FP), R0
+	MOVD bitmap+8(FP), R1
+	MOVD words+16(FP), R2
+	MOVD need+24(FP), R12
+	SUB $64, R12                 // safe limit: written <= need - 64 guarantees 8x uint32 tail room
+	MOVD $0, R3                  // written
+	MOVD $0, R4                  // base = wordIndex * 64
+
+	MOVD $·bitmapExtractU32LUT(SB), R9
+	MOVD $·bitmapExtractPopcntLUT(SB), R10
+	MOVD $8, R7
+	VDUP R7, V1.S4               // {8, 8, 8, 8}
+
+bext32_neon_loop:
+	CBZ R2, bext32_neon_done
+	MOVD.P 8(R1), R5
+	CBZ R5, bext32_neon_next
+	CMP R12, R3
+	BGT bext32_neon_sparse
+
+	VDUP R4, V0.S4               // {base, base, base, base}
+
+bext32_neon_dense_byte:
+	AND $0xFF, R5, R7
+	ADD R7<<5, R9, R8            // &bitmapExtractU32LUT[m][0]
+	VLD1 (R8), [V3.S4, V4.S4]
+	VADD V0.S4, V3.S4, V3.S4
+	VADD V0.S4, V4.S4, V4.S4
+	VST1 [V3.S4, V4.S4], (R0)
+	MOVBU (R10)(R7), R8          // popcnt(m)
+	ADD R8<<2, R0, R0
+	ADD R8, R3, R3
+	VADD V1.S4, V0.S4, V0.S4
+	LSR $8, R5, R5
+	CBNZ R5, bext32_neon_dense_byte
+	B bext32_neon_next
+
+bext32_neon_sparse:
+	RBIT R5, R6
+	CLZ R6, R6
+	ADD R4, R6, R7
+	MOVW.P R7, 4(R0)
+	ADD $1, R3
+	SUB $1, R5, R6
+	AND R6, R5, R5
+	CBNZ R5, bext32_neon_sparse
+
+bext32_neon_next:
+	ADD $64, R4
+	SUB $1, R2
+	B bext32_neon_loop
+
+bext32_neon_done:
+	MOVD R3, ret+32(FP)
+	RET
+
 // func sumInt64NEON(src *int64, n int) int64
 TEXT ·sumInt64NEON(SB), NOSPLIT, $0-24
 	MOVD src+0(FP), R0

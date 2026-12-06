@@ -12,6 +12,8 @@ import (
 	"reflect"
 	"runtime"
 	"testing"
+
+	"github.com/snissn/gomap/TreeDB/internal/crypto"
 )
 
 func TestCommandFrameV2ClassFenceAndBarrier(t *testing.T) {
@@ -398,6 +400,108 @@ func TestInspectCommandFrameV2TerminalTailRejectsCriticalFeatureFlags(t *testing
 	path := writeTruncatedCommandFrameV2ForInspection(t, frame, 56)
 	if _, _, err := InspectCommandFrameV2TerminalTail(path, 0); !errors.Is(err, ErrCommandWALUnsupportedCriticalFlag) {
 		t.Fatalf("inspection error=%v, want ErrCommandWALUnsupportedCriticalFlag", err)
+	}
+}
+
+func TestInspectCommandFrameV2TerminalTailEncryptedRelaxed(t *testing.T) {
+	key := bytes.Repeat([]byte{0x42}, crypto.AES256KeySize)
+	ring, err := crypto.NewSingleKeyRing(1, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fc, err := crypto.NewFrameCipher(ring)
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(t.TempDir(), "commit-l0-000001.log")
+	w, err := NewWriterWithOptions(path, Options{Cipher: fc})
+	if err != nil {
+		t.Fatal(err)
+	}
+	durablePayload, err := EncodeRawKVBatchPayload([]RawKVOperation{{
+		Op:    RawKVOpSet,
+		Key:   []byte("k1"),
+		Value: []byte("durable-secret-payload"),
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	durableFrame, err := EncodeCommandFrameV2(CommandEnvelope{
+		DurabilityClass: CommandDurabilityDurable,
+		LSN:             1,
+		Kind:            CommandKindRawKVBatch,
+		Scope:           CommandScopeRawKV,
+		PayloadFormat:   PayloadFormatRawKVBatchV1,
+		Payload:         durablePayload,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := w.writeRawSegmentWithChecksum(durableFrame, 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Sync(); err != nil {
+		t.Fatal(err)
+	}
+	tailStart := w.Size()
+	relaxedPayload, err := EncodeRawKVBatchPayload([]RawKVOperation{{
+		Op:    RawKVOpSet,
+		Key:   []byte("k2"),
+		Value: []byte("torn-relaxed-secret-payload-that-must-be-encrypted"),
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	relaxedFrame, err := EncodeCommandFrameV2(CommandEnvelope{
+		DurabilityClass: CommandDurabilityRelaxed,
+		LSN:             2,
+		Kind:            CommandKindRawKVBatch,
+		Scope:           CommandScopeRawKV,
+		PayloadFormat:   PayloadFormatRawKVBatchV1,
+		Payload:         relaxedPayload,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := w.writeRawSegmentWithChecksum(relaxedFrame, 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	rawFile, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Contains(rawFile, []byte("durable-secret-payload")) || bytes.Contains(rawFile, []byte("torn-relaxed-secret-payload")) {
+		t.Fatalf("encrypted V2 command WAL leaked plaintext payload on disk")
+	}
+	// Tear the final relaxed frame after its 56-byte V2 header.
+	if err := os.Truncate(path, int64(len(rawFile)-8)); err != nil {
+		t.Fatal(err)
+	}
+	env, _, err := InspectCommandFrameV2TerminalTail(path, tailStart)
+	if err != nil {
+		t.Fatalf("InspectCommandFrameV2TerminalTail(encrypted torn relaxed): %v", err)
+	}
+	if env.LSN != 2 || env.DurabilityClass != CommandDurabilityRelaxed {
+		t.Fatalf("got LSN=%d class=%d, want LSN=2 relaxed", env.LSN, env.DurabilityClass)
+	}
+	// Verify intact durable prefix still decrypts cleanly.
+	r, err := NewReaderWithOptions(path, Options{Cipher: fc})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	got, err := r.ReadCommandFrameV2()
+	if err != nil {
+		t.Fatalf("ReadCommandFrameV2(LSN 1): %v", err)
+	}
+	if got.LSN != 1 || !bytes.Equal(got.Payload, durablePayload) {
+		t.Fatalf("LSN 1 got=%+v", got)
+	}
+	if _, err := r.ReadCommandFrameV2(); !errors.Is(err, ErrCommandWALTerminalTail) {
+		t.Fatalf("torn tail err=%v, want ErrCommandWALTerminalTail", err)
 	}
 }
 

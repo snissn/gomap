@@ -953,6 +953,8 @@ func maxDecodedBlockRawBytes(columnType ColumnType, cardinality uint32, fixedWid
 			return checkedMulInt(rows, 8, "raw int64 bytes")
 		case EncodingDeltaVarint, EncodingDoubleDeltaVarint:
 			return checkedMulInt(rows, binary.MaxVarintLen64, "varint bytes")
+		case EncodingDeltaBitpack:
+			return maxDeltaBitpackRawBytesChecked(rows)
 		case EncodingNullableInt64:
 			return maxNullableInt64RawBytes(rows, binary.MaxVarintLen64)
 		default:

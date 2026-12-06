@@ -623,7 +623,12 @@ func commandJournalPoolInitialScan(
 			res.activeIdentityByLane[targetLane] = scannedID
 		}
 		hasSuffixLSN := false
-		maxLSN, typed, completeEnd, logicalSize, tailLSN, isFixed, err := scanCommandSegmentV2FromFile(segFile, Options{MaxSegmentSize: opts.MaxSegmentSize}, func(lsn uint64) error {
+		maxLSN, typed, completeEnd, logicalSize, tailLSN, isFixed, err := scanCommandSegmentV2FromFile(segFile, Options{
+			MaxSegmentSize: opts.MaxSegmentSize,
+			Cipher:         opts.Cipher,
+			LaneID:         uint32(seg.lane),
+			SegmentID:      uint32(seg.seq),
+		}, func(lsn uint64) error {
 			if _, exists := seenLSNs[lsn]; exists {
 				return ErrCommandWALDuplicateLSN
 			}

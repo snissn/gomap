@@ -207,11 +207,31 @@ func (*AppendOnly) StableUnsafeIteratorSlices() bool { return true }
 // append-only tables can answer point probes without locks; for sparse random
 // batches this avoids scanning the gaps between sorted keys.
 func (m *AppendOnly) PreferSortedPointProbes(first, last []byte, refCount int) bool {
-	if m == nil || refCount <= 0 || !m.frozenFast.Load() {
+	if m == nil || refCount <= 0 {
 		return false
 	}
 	if refCount == 1 {
 		return true
+	}
+	frozen := m.frozenFast.Load()
+	var (
+		count   int
+		ordered bool
+	)
+	if frozen {
+		count = m.count
+		ordered = m.ordered
+	} else {
+		m.mu.RLock()
+		count = m.count
+		ordered = m.ordered
+		m.mu.RUnlock()
+	}
+	// Mutable unordered AppendOnly tables do not have a cached sorted view;
+	// NewIterator acquires an exclusive write lock and sorts the entire table.
+	// Prefer O(1) point probes instead of materializing a full sort.
+	if !frozen && !ordered {
+		return refCount <= 256 || refCount < count
 	}
 	if first64, ok := appendOnlyKeyU64(first); ok {
 		if last64, ok := appendOnlyKeyU64(last); ok && last64 >= first64 {
@@ -221,7 +241,7 @@ func (m *AppendOnly) PreferSortedPointProbes(first, last []byte, refCount int) b
 			}
 		}
 	}
-	return refCount*4 < m.count || refCount <= 256
+	return refCount*4 < count || refCount <= 256
 }
 
 func appendOnlyMaxReuseEntries(length int) int {

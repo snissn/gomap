@@ -45,7 +45,7 @@ func distinctMongoTreeDBConfigs(rows []mongoSummaryRow) []string {
 }
 
 func treeDBConfigSortRank(base string) string {
-	low := strings.ToLower(base)
+	low := strings.ReplaceAll(strings.ToLower(base), "-", "_")
 	switch {
 	case strings.Contains(low, "native_wire") && strings.Contains(low, "template_v1"):
 		return "01_" + low
@@ -64,7 +64,7 @@ func treeDBSeriesLabelAndColor(base string, singleSeries bool) (string, string) 
 	if singleSeries {
 		return "TreeDB", colorTreeDBPrimary
 	}
-	low := strings.ToLower(base)
+	low := strings.ReplaceAll(strings.ToLower(base), "-", "_")
 	switch {
 	case strings.Contains(low, "native_wire") && strings.Contains(low, "template_v1"):
 		if strings.Contains(low, "inproc") {

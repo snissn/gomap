@@ -16,6 +16,7 @@ import (
 	"github.com/snissn/compress/s2"
 	"github.com/snissn/compress/zstd"
 	"github.com/snissn/gomap/TreeDB/internal/crc"
+	"github.com/snissn/gomap/TreeDB/internal/crypto"
 	"github.com/snissn/gomap/TreeDB/page"
 	templ "github.com/snissn/gomap/TreeDB/template"
 	"github.com/snissn/lz4/v4"
@@ -121,6 +122,7 @@ type COWRecordShape struct {
 	RecordBytes, RawBytes, ValueBytes uint64
 	DictID                            uint64
 	Compressed                        bool
+	Encrypted                         bool
 	Codec                             BlockCodec
 	ptr                               page.ValuePtr
 	limits                            COWReadLimits
@@ -197,7 +199,7 @@ func cowShapeCore(header, prefix []byte, n uint32, ptr page.ValuePtr, limits COW
 		s.RawBytes, s.ValueBytes = uint64(n), uint64(n)
 	} else {
 		if binary.LittleEndian.Uint64(header[8:16]) != 0 || len(prefix) < FrameHeaderSize || prefix[0] != FrameVersion ||
-			prefix[1]&^FrameFlagCompressed != 0 || prefix[2] == 0 {
+			prefix[1]&^frameFlagEncoded != 0 || prefix[2] == 0 {
 			return COWRecordShape{}, ErrCorrupt
 		}
 		k := int(prefix[2])
@@ -206,7 +208,7 @@ func cowShapeCore(header, prefix []byte, n uint32, ptr page.ValuePtr, limits COW
 			return COWRecordShape{}, ErrCorrupt
 		}
 		s.frame = FrameHeader{Version: prefix[0], Flags: prefix[1], K: prefix[2], Reserved: prefix[3], DictID: binary.LittleEndian.Uint64(prefix[4:12])}
-		s.DictID, s.Compressed = s.frame.DictID, s.frame.Flags&FrameFlagCompressed != 0
+		s.DictID, s.Compressed, s.Encrypted = s.frame.DictID, s.frame.Flags&FrameFlagCompressed != 0, s.frame.Flags&FrameFlagEncrypted != 0
 		if s.frame.Reserved != 0 {
 			if !s.Compressed || s.DictID != 0 || BlockCodec(s.frame.Reserved) > BlockCodecZSTDByteSplit4 {
 				return COWRecordShape{}, ErrCOWReadUnsupported
@@ -235,7 +237,7 @@ func cowShapeCore(header, prefix []byte, n uint32, ptr page.ValuePtr, limits COW
 		}
 		s.RawBytes, s.ValueBytes = uint64(prev), uint64(end-start)
 		s.prefix, s.valueStart = uint32(p), start
-		if (!s.Compressed && uint64(p)+s.RawBytes != uint64(n)) || (s.Compressed && uint32(p) == n) {
+		if (!s.Compressed && !s.Encrypted && uint64(p)+s.RawBytes != uint64(n)) || ((s.Compressed || s.Encrypted) && uint32(p) == n) {
 			return COWRecordShape{}, ErrCorrupt
 		}
 	}
@@ -666,7 +668,7 @@ func inspectCOWRecord(f *os.File, ptr page.ValuePtr, limits COWReadLimits, leaf 
 }
 
 func inspectCOWValuePrefix(f *os.File, ptr page.ValuePtr, s COWRecordShape, leaf bool, metadata []byte) (COWRecordShape, error) {
-	if !s.Compressed {
+	if !s.Compressed && !s.Encrypted {
 		var valuePrefix [compactLeafPagePayloadHeaderSize]byte
 		v := min(uint64(len(valuePrefix)), s.ValueBytes)
 		start := uint64(HeaderSize) + uint64(s.prefix) + uint64(s.valueStart)
@@ -779,7 +781,7 @@ func (f *File) readCOWLeafPageFromInput(ptr page.ValuePtr, shape COWRecordShape,
 		f.recordPinnedMmapReadHit(ptr.Offset)
 	}
 	skipDigest := shape.metadata == (cowMetadataDigest{})
-	value, err := decodeCOWRecordInput(ptr, shape, true, true, skipDigest, recordInput, nil, payloadScratch, rawScratch, decode)
+	value, err := decodeCOWRecordInput(ptr, shape, true, true, skipDigest, recordInput, nil, payloadScratch, rawScratch, decode, f.cipher)
 	if err != nil {
 		return nil, err
 	}
@@ -882,13 +884,13 @@ func (f *File) readCOWRecordValueAndCache(ptr page.ValuePtr, shape COWRecordShap
 	var err error
 	if input := f.cowMappedRecordRange(ptr, shape.limits, shape.RecordBytes); input != nil {
 		f.recordPinnedMmapReadHit(ptr.Offset)
-		value, err = decodeCOWRecordInput(ptr, shape, true, false, false, input, nil, payloadScratch, rawScratch, decode)
+		value, err = decodeCOWRecordInput(ptr, shape, true, false, false, input, nil, payloadScratch, rawScratch, decode, f.cipher)
 		verifiedInput = input
 	} else {
 		f.mmapReadFallbackReadAt.Add(1)
 		inputBuf := payloadScratch[:int(shape.RecordBytes):int(shape.RecordBytes)]
 		readBytes, readErr := f.readAt(inputBuf, int64(ptr.Offset-4))
-		value, err = decodeCOWRecordInput(ptr, shape, true, false, false, inputBuf[:readBytes:readBytes], readErr, nil, rawScratch, decode)
+		value, err = decodeCOWRecordInput(ptr, shape, true, false, false, inputBuf[:readBytes:readBytes], readErr, nil, rawScratch, decode, f.cipher)
 		verifiedInput = inputBuf[:readBytes]
 	}
 	if err != nil {
@@ -927,13 +929,13 @@ func (f *File) readCOWRecordValue(ptr page.ValuePtr, shape COWRecordShape, paylo
 	}
 	if input := f.cowMappedRecordRange(ptr, shape.limits, shape.RecordBytes); input != nil {
 		f.recordMmapReadHit(ptr.Offset)
-		return decodeCOWRecordInput(ptr, shape, true, leaf, false, input, nil, payloadScratch, rawScratch, decode)
+		return decodeCOWRecordInput(ptr, shape, true, leaf, false, input, nil, payloadScratch, rawScratch, decode, f.cipher)
 	}
 	f.mmapReadFallbackReadAt.Add(1)
 	if f.File == nil && f.remote != nil {
-		return readCOWRecordAtRemote(f.remote, ptr, shape, true, leaf, payloadScratch, rawScratch, decode)
+		return readCOWRecordAtRemote(f.remote, ptr, shape, true, leaf, payloadScratch, rawScratch, decode, f.cipher)
 	}
-	return readCOWRecordAt(f.File, ptr, shape, true, leaf, payloadScratch, rawScratch, decode)
+	return readCOWRecordAtCipher(f.File, ptr, shape, true, leaf, payloadScratch, rawScratch, decode, f.cipher)
 }
 
 func inspectCOWRecordRemote(r *remoteSegmentSource, ptr page.ValuePtr, limits COWReadLimits, leaf bool) (COWRecordShape, error) {
@@ -990,7 +992,7 @@ func inspectCOWMetadataCoreRemote(r *remoteSegmentSource, ptr page.ValuePtr, lim
 	if err != nil {
 		return COWRecordShape{}, err
 	}
-	if !s.Compressed {
+	if !s.Compressed && !s.Encrypted {
 		var valuePrefix [compactLeafPagePayloadHeaderSize]byte
 		v := min(uint64(len(valuePrefix)), s.ValueBytes)
 		start := uint64(HeaderSize) + uint64(s.prefix) + uint64(s.valueStart)
@@ -1021,10 +1023,10 @@ func inspectCOWMetadataCoreRemote(r *remoteSegmentSource, ptr page.ValuePtr, lim
 	return s, nil
 }
 
-func readCOWRecordAtRemote(r *remoteSegmentSource, ptr page.ValuePtr, shape COWRecordShape, verifyCRC, leaf bool, payloadScratch, rawScratch []byte, decode COWDecodeFunc) ([]byte, error) {
+func readCOWRecordAtRemote(r *remoteSegmentSource, ptr page.ValuePtr, shape COWRecordShape, verifyCRC, leaf bool, payloadScratch, rawScratch []byte, decode COWDecodeFunc, fc *crypto.FrameCipher) ([]byte, error) {
 	input := payloadScratch[:int(shape.RecordBytes):int(shape.RecordBytes)]
 	readBytes, readErr := r.ReadAt(input, int64(ptr.Offset-4))
-	return decodeCOWRecordInput(ptr, shape, verifyCRC, leaf, false, input[:readBytes:readBytes], readErr, nil, rawScratch, decode)
+	return decodeCOWRecordInput(ptr, shape, verifyCRC, leaf, false, input[:readBytes:readBytes], readErr, nil, rawScratch, decode, fc)
 }
 
 func cowLeafPageFits(shape COWRecordShape, pageDst []byte) bool {
@@ -1096,12 +1098,16 @@ func cowRecordScratchFits(ptr page.ValuePtr, shape COWRecordShape, payloadScratc
 }
 
 func readCOWRecordAt(f *os.File, ptr page.ValuePtr, shape COWRecordShape, verifyCRC, leaf bool, payloadScratch, rawScratch []byte, decode COWDecodeFunc) ([]byte, error) {
-	input := payloadScratch[:int(shape.RecordBytes):int(shape.RecordBytes)]
-	readBytes, readErr := f.ReadAt(input, int64(ptr.Offset-4))
-	return decodeCOWRecordInput(ptr, shape, verifyCRC, leaf, false, input[:readBytes:readBytes], readErr, nil, rawScratch, decode)
+	return readCOWRecordAtCipher(f, ptr, shape, verifyCRC, leaf, payloadScratch, rawScratch, decode, nil)
 }
 
-func decodeCOWRecordInput(ptr page.ValuePtr, shape COWRecordShape, verifyCRC, leaf, skipMetadataDigest bool, input []byte, readErr error, decoderInput, rawScratch []byte, decode COWDecodeFunc) ([]byte, error) {
+func readCOWRecordAtCipher(f *os.File, ptr page.ValuePtr, shape COWRecordShape, verifyCRC, leaf bool, payloadScratch, rawScratch []byte, decode COWDecodeFunc, fc *crypto.FrameCipher) ([]byte, error) {
+	input := payloadScratch[:int(shape.RecordBytes):int(shape.RecordBytes)]
+	readBytes, readErr := f.ReadAt(input, int64(ptr.Offset-4))
+	return decodeCOWRecordInput(ptr, shape, verifyCRC, leaf, false, input[:readBytes:readBytes], readErr, nil, rawScratch, decode, fc)
+}
+
+func decodeCOWRecordInput(ptr page.ValuePtr, shape COWRecordShape, verifyCRC, leaf, skipMetadataDigest bool, input []byte, readErr error, decoderInput, rawScratch []byte, decode COWDecodeFunc, fc *crypto.FrameCipher) ([]byte, error) {
 	// Input already owns the entire admitted record. Preserve the old header
 	// validation precedence even if a single read encounters a truncated body:
 	// a short header returns its I/O error, while a complete invalid header
@@ -1148,17 +1154,56 @@ func decodeCOWRecordInput(ptr page.ValuePtr, shape COWRecordShape, verifyCRC, le
 		return nil, ErrCorrupt
 	}
 	raw := payload[p:]
+	var decScratch []byte
+	if shape.Encrypted {
+		if fc == nil {
+			return nil, crypto.ErrMissingKeyRing
+		}
+		var aadBuf [16]byte
+		aad := crypto.AppendValueLogAAD(aadBuf[:0], ptr.FileID, ptr.Offset-4)
+		if !shape.Compressed {
+			var openDst []byte
+			if uint64(cap(rawScratch)) >= shape.RawBytes {
+				openDst = rawScratch[:0:int(shape.RawBytes)]
+			}
+			plain, openErr := fc.OpenFrame(openDst, raw, aad)
+			if openErr != nil {
+				return nil, openErr
+			}
+			if uint64(len(plain)) != shape.RawBytes {
+				return nil, ErrCorrupt
+			}
+			raw = plain
+		} else {
+			decScratch = fc.GetScratch(len(raw))
+			plain, openErr := fc.OpenFrame(decScratch[:0], raw, aad)
+			if openErr != nil {
+				fc.PutScratch(decScratch)
+				return nil, openErr
+			}
+			decScratch = plain
+			raw = plain
+		}
+	}
 	if shape.Compressed {
 		if decode == nil {
+			if decScratch != nil {
+				fc.PutScratch(decScratch)
+			}
 			return nil, ErrMissingDict
 		}
-		if decoderInput != nil {
+		if decoderInput != nil && !shape.Encrypted {
 			staged := decoderInput[:len(raw):len(raw)]
 			copy(staged, raw)
 			raw = staged
 		}
 		dst := rawScratch[:int(shape.RawBytes):int(shape.RawBytes)]
-		raw, err = decode(shape.frame, raw, dst)
+		frame := shape.frame
+		frame.Flags &^= FrameFlagEncrypted
+		raw, err = decode(frame, raw, dst)
+		if decScratch != nil {
+			fc.PutScratch(decScratch)
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -1296,7 +1341,7 @@ func (d *COWDecoder) Decode(frame FrameHeader, payload, dst []byte) ([]byte, err
 	if uint64(len(payload)) > d.inputCap {
 		return nil, ErrCOWReadCapacity
 	}
-	if frame.Version != FrameVersion || frame.Flags != FrameFlagCompressed || frame.K == 0 || uint64(len(dst)) > d.rawCap {
+	if frame.Version != FrameVersion || frame.Flags&FrameFlagCompressed == 0 || frame.Flags&^frameFlagEncoded != 0 || frame.K == 0 || uint64(len(dst)) > d.rawCap {
 		return nil, ErrCorrupt
 	}
 	if frame.DictID != 0 && frame.Reserved != 0 {

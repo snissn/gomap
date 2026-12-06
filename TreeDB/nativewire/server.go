@@ -141,7 +141,7 @@ type Server struct {
 	closed              atomic.Bool
 	connMu              sync.Mutex
 	connWG              sync.WaitGroup
-	conns               map[net.Conn]struct{}
+	conns               map[net.Conn]context.CancelFunc
 	listeners           map[net.Listener]struct{}
 	locals              map[*localEndpoint]struct{}
 	metadataMu          sync.RWMutex
@@ -176,6 +176,8 @@ type serverCursor struct {
 
 type connState struct {
 	id              uint64
+	ctx             context.Context
+	cancel          context.CancelFunc
 	hello           bool
 	compression     CompressionCodec
 	syncedDropEpoch uint64
@@ -203,10 +205,17 @@ type connState struct {
 	updateFields      []collections.BSONSetField
 	vectorQuery       []float32
 	vectorPinned      *public.PinnedSearchSnapshotV1
+	txnWatch          *connTxnWatchState
 	denseFilter       documentservice.Filter
 	denseFilters      []documentservice.Filter
 	denseMeta         []byte
 	denseResults      []documentservice.RawDenseVectorResult
+}
+
+func (s *connState) cancelConn() {
+	if s != nil && s.cancel != nil {
+		s.cancel()
+	}
 }
 
 func (s *connState) closeVectorPinned() error {
@@ -502,8 +511,12 @@ func (s *Server) Close() error {
 	s.stopCursorReaper()
 	s.connMu.Lock()
 	conns := make([]net.Conn, 0, len(s.conns))
-	for conn := range s.conns {
+	cancels := make([]context.CancelFunc, 0, len(s.conns))
+	for conn, cancel := range s.conns {
 		conns = append(conns, conn)
+		if cancel != nil {
+			cancels = append(cancels, cancel)
+		}
 	}
 	listeners := make([]net.Listener, 0, len(s.listeners))
 	for ln := range s.listeners {
@@ -517,6 +530,9 @@ func (s *Server) Close() error {
 	s.listeners = nil
 	s.locals = nil
 	s.connMu.Unlock()
+	for _, cancel := range cancels {
+		cancel()
+	}
 	for _, ln := range listeners {
 		_ = ln.Close()
 	}
@@ -557,22 +573,32 @@ func (s *Server) serveRegisteredConn(ctx context.Context, conn net.Conn) error {
 	logDebug("serveRegisteredConn")
 	defer s.unregisterConn(conn)
 	defer conn.Close()
+	connCtx, connCancel := context.WithCancel(ctx)
+	defer connCancel()
+	if !s.setConnCancel(conn, connCancel) {
+		return ErrServerClosed
+	}
 	if s.peerTransport != nil {
 		var err error
-		conn, err = s.peerTransport.accept(ctx, conn, "")
+		conn, err = s.peerTransport.accept(connCtx, conn, "")
 		if err != nil {
 			return err
 		}
 	}
 
-	state := &connState{id: uint64(s.nextConn.Add(1))}
+	state := &connState{
+		id:     uint64(s.nextConn.Add(1)),
+		ctx:    connCtx,
+		cancel: connCancel,
+	}
 	defer s.killCursorsForOwner(state.id)
 	defer state.closeVectorPinned()
+	defer state.closeTxnAndWatchState()
 	done := make(chan struct{})
 	defer close(done)
 	go func() {
 		select {
-		case <-ctx.Done():
+		case <-connCtx.Done():
 			_ = conn.Close()
 		case <-done:
 		}
@@ -596,7 +622,7 @@ func (s *Server) serveRegisteredConn(ctx context.Context, conn net.Conn) error {
 					return raftcluster.ErrAdmissionUnavailable
 				}
 				var err error
-				work, err = s.peerTransport.admission.request(ctx, "native", int64(s.limits.MaxFrameSize)*4, peerRequestIngressV1)
+				work, err = s.peerTransport.admission.request(connCtx, "native", int64(s.limits.MaxFrameSize)*4, peerRequestIngressV1)
 				return err
 			}
 		}
@@ -621,7 +647,7 @@ func (s *Server) serveRegisteredConn(ctx context.Context, conn net.Conn) error {
 			}
 			return err
 		}
-		requestCtx := ctx
+		requestCtx := connCtx
 		if work.ctx != nil {
 			requestCtx = work.ctx
 		}
@@ -663,11 +689,36 @@ func (s *Server) registerConn(conn net.Conn) bool {
 		return false
 	}
 	if s.conns == nil {
-		s.conns = make(map[net.Conn]struct{})
+		s.conns = make(map[net.Conn]context.CancelFunc)
 	}
-	s.conns[conn] = struct{}{}
+	s.conns[conn] = nil
 	s.connWG.Add(1)
 	s.counters.inc("connections.opened_total")
+	return true
+}
+
+func (s *Server) setConnCancel(conn net.Conn, cancel context.CancelFunc) bool {
+	if s == nil || conn == nil || s.closed.Load() {
+		if cancel != nil {
+			cancel()
+		}
+		return false
+	}
+	s.connMu.Lock()
+	defer s.connMu.Unlock()
+	if s.closed.Load() || s.conns == nil {
+		if cancel != nil {
+			cancel()
+		}
+		return false
+	}
+	if _, ok := s.conns[conn]; !ok {
+		if cancel != nil {
+			cancel()
+		}
+		return false
+	}
+	s.conns[conn] = cancel
 	return true
 }
 
@@ -946,6 +997,7 @@ func (s *Server) handleRequest(ctx context.Context, w io.Writer, state *connStat
 		cmd.Header.ID == iwire.CommandCountDocuments ||
 		cmd.Header.ID == iwire.CommandDistinct ||
 		cmd.Header.ID == iwire.CommandEndRetrySessions ||
+		isTxnOrWatchCommand(cmd.Header.ID) ||
 		(cmd.Header.ID == iwire.CommandGetMany && cmd.Header.Version == 2)) {
 		err = protocolError(iwire.ErrUnsupportedFeature, "local-only command is unavailable through cluster submission")
 	} else if s.clusterSubmitter != nil && cmd.Schema.Kind == iwire.CommandKindMutation && cmd.Header.ID != iwire.CommandVectorInsert && cmd.Header.ID != iwire.CommandVectorReplace && cmd.Header.ID != iwire.CommandVectorDelete {
@@ -1031,6 +1083,17 @@ func (s *Server) handleRequest(ctx context.Context, w io.Writer, state *connStat
 			responseBodySet = true
 		case iwire.CommandEndRetrySessions:
 			responseBody, err = s.handleEndRetrySessions(state, cmd.Known)
+			responseBodySet = true
+		case iwire.CommandBeginTxn,
+			iwire.CommandTxnGet,
+			iwire.CommandTxnPut,
+			iwire.CommandTxnDelete,
+			iwire.CommandTxnCommit,
+			iwire.CommandTxnAbort,
+			iwire.CommandWatchOpen,
+			iwire.CommandWatchNext,
+			iwire.CommandWatchClose:
+			responseBody, err = s.handleTxnOrWatchCommand(ctx, state, cmd.Header.ID, cmd.Known)
 			responseBodySet = true
 		case iwire.CommandDenseVectorSearch:
 			responseBody, err = s.handleVersionedDenseVectorSearch(ctx, state, cmd.Header.Version, cmd.Known, state.responseScratch())

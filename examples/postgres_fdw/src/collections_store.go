@@ -18,6 +18,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	td "github.com/snissn/gomap/TreeDB"
 	"github.com/snissn/gomap/TreeDB/collections"
@@ -36,6 +37,7 @@ const (
 	collSubQueryClose    byte = 6
 	collSubTxnEnd        byte = 7
 	collSubRebuildVector byte = 8
+	collSubMultiGet      byte = 9
 
 	wireEngineRow      byte = 1
 	wireEngineDocument byte = 2
@@ -1308,6 +1310,7 @@ const (
 	collStreamFullScan
 	collStreamPKRange
 	collStreamDocIDs
+	collStreamMultiGet
 )
 
 type collCursor struct {
@@ -1336,6 +1339,8 @@ type collCursor struct {
 	projVals       []collections.ProjectedScalar
 	limitRemaining int64 // < 0 means unlimited
 	pinnedVersion  uint64
+	projMask       uint64
+	explicit       bool
 	streamDone     bool
 }
 
@@ -1378,19 +1383,33 @@ type collSession struct {
 	cursors    map[uint64]*collCursor
 	nextCursor uint64
 
-	rowValScratch []collections.RowValue
-	cellScratch   []collCell
-	typeScratch   []byte
+	allowDocMatCache bool
+	docMat           *cachedDocMaterializer
+
+	rowValScratch   []collections.RowValue
+	cellScratch     []collCell
+	projCellScratch []collCell
+	typeScratch     []byte
+}
+
+const docMatCacheTTL = 2 * time.Second
+
+type cachedDocMaterializer struct {
+	entry     *collEntry
+	ver       uint64
+	createdAt time.Time
+	mat       *collections.StoredDocumentJSONMaterializer
 }
 
 func newCollSession(owner *fdwOwner) *collSession {
 	return &collSession{
-		owner:         owner,
-		handles:       make(map[uint32]*collEntry),
-		handleByStore: make(map[string]uint32),
-		staged:        make(map[string]*stagedCollectionTxn),
-		pinnedReads:   make(map[string]*pinnedReadEntry),
-		cursors:       make(map[uint64]*collCursor),
+		owner:            owner,
+		handles:          make(map[uint32]*collEntry),
+		handleByStore:    make(map[string]uint32),
+		staged:           make(map[string]*stagedCollectionTxn),
+		pinnedReads:      make(map[string]*pinnedReadEntry),
+		cursors:          make(map[uint64]*collCursor),
+		allowDocMatCache: true,
 	}
 }
 
@@ -1407,6 +1426,20 @@ func (cs *collSession) closeAllPinnedReads() {
 			_ = pr.view.Close()
 		}
 		delete(cs.pinnedReads, k)
+	}
+	cs.closeAllDocMats()
+}
+
+func (cs *collSession) hasDocMat() bool {
+	return cs != nil && cs.docMat != nil && cs.docMat.mat != nil
+}
+
+func (cs *collSession) closeAllDocMats() {
+	if cs.docMat != nil {
+		if cs.docMat.mat != nil {
+			_ = cs.docMat.mat.Close()
+		}
+		cs.docMat = nil
 	}
 }
 
@@ -2335,6 +2368,8 @@ func (s *conn) dispatchCollection(p []byte, out []byte) ([]byte, error) {
 		return s.coll.handleTxnEnd(body, out)
 	case collSubRebuildVector:
 		return s.coll.handleRebuildVectorIndex(body, out)
+	case collSubMultiGet:
+		return s.coll.handleMultiGet(body, out)
 	default:
 		return nil, errBadRequest
 	}
@@ -2490,13 +2525,33 @@ func (cs *collSession) lookupHandle(h uint32) (*collEntry, error) {
 
 func (cs *collSession) decodeStoredDocumentForEntry(entry *collEntry, raw []byte) ([]collCell, error) {
 	if len(raw) >= 4 && string(raw[:4]) == "TD1D" {
-		mat, err := entry.col.NewStoredDocumentJSONMaterializer()
-		if err != nil {
-			return nil, err
+		if !cs.allowDocMatCache {
+			mat, err := entry.col.NewStoredDocumentJSONMaterializer()
+			if err != nil {
+				return nil, err
+			}
+			defer func() { _ = mat.Close() }()
+			jsonDoc, err := mat.StoredDocumentJSON(raw)
+			if err != nil {
+				return nil, err
+			}
+			return decodeJSONToCells(jsonDoc, entry.spec.Columns, entry.useRowAPI)
 		}
-		defer func() { _ = mat.Close() }()
-		jsonDoc, err := mat.StoredDocumentJSON(raw)
+		now := time.Now()
+		curVer := entry.version.Load()
+		cm := cs.docMat
+		if cm == nil || cm.entry != entry || cm.ver != curVer || cm.mat == nil || now.Sub(cm.createdAt) >= docMatCacheTTL {
+			cs.closeAllDocMats()
+			mat, err := entry.col.NewStoredDocumentJSONMaterializer()
+			if err != nil {
+				return nil, err
+			}
+			cm = &cachedDocMaterializer{entry: entry, ver: curVer, createdAt: now, mat: mat}
+			cs.docMat = cm
+		}
+		jsonDoc, err := cm.mat.StoredDocumentJSON(raw)
 		if err != nil {
+			cs.closeAllDocMats()
 			return nil, err
 		}
 		return decodeJSONToCells(jsonDoc, entry.spec.Columns, entry.useRowAPI)
@@ -2618,15 +2673,254 @@ func (cs *collSession) handleGet(p []byte, out []byte) ([]byte, error) {
 		}
 		return appendEncodedWireRow(out, types, cells), nil
 	}
-	var types []byte
-	var projCells []collCell
+	types := cs.typeScratch[:0]
+	projCells := cs.projCellScratch[:0]
 	for i, c := range entry.spec.Columns {
 		if i < 64 && (projMask&(1<<uint(i))) != 0 {
 			types = append(types, c.Type)
 			projCells = append(projCells, cells[i])
 		}
 	}
+	cs.typeScratch = types[:0]
+	cs.projCellScratch = projCells[:0]
 	return appendEncodedWireRow(out, types, projCells), nil
+}
+
+func (cs *collSession) handleMultiGet(p []byte, out []byte) ([]byte, error) {
+	if len(p) < 9 {
+		return nil, errBadRequest
+	}
+	handle := le.Uint32(p[:4])
+	flags := p[4]
+	nKeys := int(le.Uint32(p[5:9]))
+	p = p[9:]
+	const maxMultiGetKeys = 16384
+	if nKeys < 0 || nKeys > maxMultiGetKeys {
+		return nil, errBadRequest
+	}
+	entry, err := cs.lookupHandle(handle)
+	if err != nil {
+		return nil, err
+	}
+	pkType := entry.spec.Columns[entry.spec.PKIdx].Type
+	docIDs := make([][]byte, 0, nKeys)
+	seen := make(map[string]struct{}, nKeys)
+	for i := 0; i < nKeys; i++ {
+		pkBytes, rest, perr := readPKWire(p, pkType)
+		pkNotFound := errors.Is(perr, errPKOutOfRange) || errors.Is(perr, errEmptyTextPK)
+		if perr != nil && !pkNotFound {
+			return nil, perr
+		}
+		p = rest
+		if pkNotFound {
+			continue
+		}
+		ks := string(pkBytes)
+		if _, dup := seen[ks]; dup {
+			continue
+		}
+		seen[ks] = struct{}{}
+		docIDs = append(docIDs, pkBytes)
+	}
+	if len(p) != 8 {
+		return nil, errBadRequest
+	}
+	projMask := le.Uint64(p)
+
+	explicit := (flags&collFlagExplicitTxn) != 0 || cs.explicitTxn
+	if cs.hasStagedWrites(entry.spec.Store) {
+		return nil, errors.New("ERR_RYW: read-your-writes on uncommitted collection writes is not supported")
+	}
+
+	if len(docIDs) == 0 {
+		out = le.AppendUint64(out, 0)
+		out = le.AppendUint32(out, 1<<31)
+		return out, nil
+	}
+
+	var outTypes []byte
+	if projMask == 0 {
+		outTypes = make([]byte, len(entry.spec.Columns))
+		for i, c := range entry.spec.Columns {
+			outTypes[i] = c.Type
+		}
+	} else {
+		for i, c := range entry.spec.Columns {
+			if i < 64 && (projMask&(1<<uint(i))) != 0 {
+				outTypes = append(outTypes, c.Type)
+			}
+		}
+	}
+
+	entry.mu.RLock()
+	defer entry.mu.RUnlock()
+
+	var pinnedVer uint64
+	if explicit {
+		cs.explicitTxn = true
+		pr, perr := cs.ensurePinnedReadLocked(entry)
+		if perr != nil {
+			return nil, perr
+		}
+		if rerr := cs.recordReadVersionLocked(entry.spec.Store, pr.pinnedVersion); rerr != nil {
+			return nil, rerr
+		}
+		pinnedVer = pr.pinnedVersion
+	} else {
+		autocommitRO := (flags&collFlagAutocommitRO) != 0 && len(cs.staged) == 0 && len(cs.readVersions) == 0
+		if !autocommitRO {
+			if rerr := cs.recordReadVersionLocked(entry.spec.Store, entry.version.Load()); rerr != nil {
+				return nil, rerr
+			}
+		}
+		pinnedVer = entry.version.Load()
+	}
+
+	cur := &collCursor{
+		outTypes:      outTypes,
+		active:        true,
+		stream:        true,
+		streamMode:    collStreamMultiGet,
+		entry:         entry,
+		docIDs:        docIDs,
+		docIDPos:      0,
+		pinnedVersion: pinnedVer,
+		projMask:      projMask,
+		explicit:      explicit,
+	}
+	cidPos := len(out)
+	out = le.AppendUint64(out, 0)
+	out, terminal, serr := cs.encodeStreamMultiGetPageLocked(out, cur)
+	if serr != nil {
+		cur.close()
+		return nil, serr
+	}
+	if !terminal {
+		cs.nextCursor++
+		cur.id = cs.nextCursor
+		cs.cursors[cur.id] = cur
+		le.PutUint64(out[cidPos:cidPos+8], cur.id)
+	} else {
+		cur.close()
+	}
+	return out, nil
+}
+
+func (cs *collSession) encodeStreamMultiGetPageLocked(out []byte, cur *collCursor) ([]byte, bool, error) {
+	at := len(out)
+	out = le.AppendUint32(out, 0)
+	const maxPageBytes = 1 << 20
+	const maxBodyBytes = maxFrame - frameHeaderLen
+
+	if cur.streamDone || cur.docIDPos >= len(cur.docIDs) {
+		cur.streamDone = true
+		le.PutUint32(out[at:at+4], 1<<31)
+		return out, true, nil
+	}
+
+	entry := cur.entry
+	if !cur.explicit && cur.pinnedVersion != 0 && entry.version.Load() != cur.pinnedVersion {
+		return nil, false, errors.New("ERR_UNSUPPORTED: concurrent modification invalidated multi-point cursor")
+	}
+
+	var pr *pinnedReadEntry
+	if cur.explicit {
+		var perr error
+		pr, perr = cs.ensurePinnedReadLocked(entry)
+		if perr != nil {
+			return nil, false, perr
+		}
+	}
+
+	startLen := len(out)
+	n := 0
+	for cur.docIDPos < len(cur.docIDs) && len(out)-startLen < maxPageBytes {
+		pkBytes := cur.docIDs[cur.docIDPos]
+		var cells []collCell
+		var found bool
+		var err error
+		if cur.explicit {
+			resp, ferr := pr.view.FetchDocumentsByID([][]byte{pkBytes}, collections.DocumentFetchOptions{})
+			if ferr != nil {
+				return nil, false, ferr
+			}
+			if len(resp.Results) == 1 && resp.Results[0].Found {
+				found = true
+				cells, err = cs.decodeStoredDocumentForEntry(entry, resp.Results[0].Document)
+				if err != nil {
+					return nil, false, err
+				}
+			}
+		} else if entry.useRowAPI {
+			vals, ok, gerr := entry.col.GetRow(pkBytes, cs.rowValScratch[:0])
+			if gerr != nil {
+				return nil, false, gerr
+			}
+			cs.rowValScratch = vals[:0]
+			found = ok
+			if found {
+				ncols := len(entry.spec.Columns)
+				if cap(cs.cellScratch) < ncols {
+					cs.cellScratch = make([]collCell, ncols)
+				}
+				cells = cs.cellScratch[:ncols]
+				for i, c := range entry.spec.Columns {
+					cells[i] = rowValueToCell(c, vals[i])
+				}
+			}
+		} else {
+			raw, gerr := entry.col.Get(pkBytes)
+			if gerr != nil {
+				return nil, false, gerr
+			}
+			if raw != nil {
+				found = true
+				cells, err = cs.decodeStoredDocumentForEntry(entry, raw)
+				if err != nil {
+					return nil, false, err
+				}
+			}
+		}
+
+		if !found {
+			cur.docIDPos++
+			continue
+		}
+
+		prevLen := len(out)
+		if cur.projMask == 0 {
+			out = appendEncodedWireRow(out, cur.outTypes, cells)
+		} else {
+			projCells := cs.projCellScratch[:0]
+			for i := range entry.spec.Columns {
+				if i < 64 && (cur.projMask&(1<<uint(i))) != 0 {
+					projCells = append(projCells, cells[i])
+				}
+			}
+			cs.projCellScratch = projCells[:0]
+			out = appendEncodedWireRow(out, cur.outTypes, projCells)
+		}
+		if len(out) > maxBodyBytes {
+			if n > 0 {
+				out = out[:prevLen]
+				break
+			}
+			return nil, false, fmt.Errorf("ERR_FRAME_LIMIT: single result row exceeds maximum IPC frame size (%d bytes)", maxBodyBytes)
+		}
+		n++
+		cur.docIDPos++
+	}
+
+	terminal := cur.docIDPos >= len(cur.docIDs)
+	if terminal {
+		cur.streamDone = true
+	}
+	flags := uint32(n)
+	if terminal {
+		flags |= 1 << 31
+	}
+	le.PutUint32(out[at:at+4], flags)
+	return out, terminal, nil
 }
 
 func (cs *collSession) handleMutBatch(p []byte, out []byte, kvHasWrites bool) ([]byte, error) {
@@ -4261,11 +4555,16 @@ func (cs *collSession) handleQueryOpen(p []byte, out []byte) ([]byte, error) {
 							if vecQueryMode == collections.VectorIndexQueryModeQuantizedRerank && vecRerankCand > 0 {
 								sfEfSearch = vecRerankCand
 							}
+							exactMaxDocs := 8192
+							if (vecQueryMode == collections.VectorIndexQueryModeQuantizedRerank || vecQueryMode == collections.VectorIndexQueryModeQuantizedOnly) &&
+								(vecQuantIdx == "scalar_u8" || strings.Contains(vecQuantIdx, "scalar_u8")) {
+								exactMaxDocs = 32768
+							}
 							vResp, verr := searcher.SearchFiltered(ctx, collections.VectorIndexSearcherSearchOptions{
 								Query:                     vecSpec.Query,
 								TopK:                      vecSpec.TopK,
 								EfSearch:                  sfEfSearch,
-								ExactFilterMaxDocs:        8192,
+								ExactFilterMaxDocs:        exactMaxDocs,
 								IncludeDocuments:          false,
 								StatsMode:                 collections.VectorIndexSearchStatsModeMinimal,
 								QueryMode:                 vecQueryMode,
@@ -4658,6 +4957,9 @@ func (cs *collSession) handleQueryOpen(p []byte, out []byte) ([]byte, error) {
 						if cerr != nil {
 							return nil, cerr
 						}
+						if outTypes[i] == colTypeFloat8 && !cell.isNull && (math.IsInf(cell.f64, 0) || math.IsNaN(cell.f64)) {
+							return nil, fmt.Errorf("value out of range: overflow")
+						}
 						row[i] = cell
 					}
 				} else {
@@ -4965,6 +5267,8 @@ func (cs *collSession) encodeStreamCursorPage(out []byte, cur *collCursor) ([]by
 		return cs.encodeStreamPKRangePageLocked(out, cur)
 	case collStreamDocIDs:
 		return cs.encodeStreamDocIDsPageLocked(out, cur)
+	case collStreamMultiGet:
+		return cs.encodeStreamMultiGetPageLocked(out, cur)
 	default:
 		return cs.encodeStreamCursorPageLocked(out, cur)
 	}

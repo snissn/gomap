@@ -866,8 +866,16 @@ func (t *NativeJSONTxn) commitNativePlanWithJournal(sealed bool, apply *nativeCo
 			resultErr = errors.Join(resultErr, cleanupErr)
 		}
 	}(plan)
-	t.preparedPub = backenddb.NativePreparedPublication{RequireInlineCompositeRaw: t.rawStaged, Basis: t.core.State(), StartSequence: t.core.LogicalSequence(), Reprepare: plan, Custody: t.custody, Effects: effects, Dependencies: t.dependencies, ReturnCustodyOnInstall: returnCustodyOnInstall, BeforeDurableWait: t.beforeDurableWait}
+	beforeDurableWait := t.beforeDurableWait
 	t.beforeDurableWait = nil
+	if beforeDurableWait != nil {
+		origBeforeDurableWait := beforeDurableWait
+		beforeDurableWait = func() {
+			t.releaseStageBuffersBeforeDurableWait()
+			origBeforeDurableWait()
+		}
+	}
+	t.preparedPub = backenddb.NativePreparedPublication{RequireInlineCompositeRaw: t.rawStaged, Basis: t.core.State(), StartSequence: t.core.LogicalSequence(), Reprepare: plan, Custody: t.custody, Effects: effects, Dependencies: t.dependencies, ReturnCustodyOnInstall: returnCustodyOnInstall, BeforeDurableWait: beforeDurableWait}
 	native := &t.preparedPub
 	if retry != nil && len(t.dependencies) >= 2 {
 		// The singleton's original catalog dependency precedes the point read
@@ -1100,6 +1108,42 @@ func (t *NativeJSONTxn) releasePooled() error {
 		nativeJSONTxnPool.Put(t)
 	}
 	return err
+}
+
+func (t *NativeJSONTxn) releaseStageBuffersBeforeDurableWait() {
+	// BeforeDurableWait runs synchronously on the publisher goroutine after
+	// logical COW installation and durable WAL registration have succeeded and
+	// before awaiting fsync. Releasing per-binding staging buffers and their
+	// COW leases here prevents overlapping durable group-commit producers from
+	// stacking multiple full batch staging charges against MaxInFlightBytes
+	// while waiting on the same WAL sync wave.
+	for i := range t.bindings {
+		g := &t.bindings[i]
+		if g.typed != nil {
+			continue
+		}
+		docCountDelta := g.docCountDelta
+		docCountInvalidate := g.docCountInvalidate
+		validation := g.validationLease
+		probeLease := g.probe.detachScratch()
+		*g = nativeJSONTxnBinding{
+			docCountDelta:      docCountDelta,
+			docCountInvalidate: docCountInvalidate,
+		}
+		if validation != nil {
+			validation.Close()
+		}
+		if probeLease != nil {
+			probeLease.Close()
+		}
+		if i < len(t.stageLeases) && t.stageLeases[i] != nil {
+			lease := t.stageLeases[i]
+			t.stageLeases[i] = nil
+			lease.Close()
+		}
+	}
+	t.preparedPub.Effects = nil
+	t.preparedPub.Dependencies = nil
 }
 
 func (t *NativeJSONTxn) closeLocked() (error, []*memtable.COWExternalLease, *memtable.COWExternalLease) {

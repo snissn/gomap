@@ -2318,9 +2318,9 @@ When grouped flag is set, payload starts with frame header:
 
 ```text
 u8  FrameVersion    // currently 1
-u8  FrameFlags      // bit0 = compressed
+u8  FrameFlags      // bit0 = compressed, bit1 = encrypted
 u8  K               // 1..255
-u8  Reserved        // block codec id for compressed block frames with dictID=0
+u8  Reserved        // codec id: for dictID=0 block codec; for dictID!=0: 0=ZSTD, 2=LZ4
 u64 DictID
 u64 RID[K]
 u32 Offsets[K+1]
@@ -2328,14 +2328,29 @@ bytes FramePayload
 ```
 
 - `Offsets` are monotonic and define raw value slices.
-- If `FrameFlags` indicates compression, frame payload is decoded first.
+- `FrameFlags` bit 0 (`FrameFlagCompressed = 1 << 0`) indicates compressed
+  `FramePayload`; bit 1 (`FrameFlagEncrypted = 1 << 1`) indicates AEAD-encrypted
+  `FramePayload` (compress-then-encrypt: on write, optional compression runs
+  before encryption; on read, decryption runs before decompression).
+- Encrypted `FramePayload` layout is `[u32 LE key_id || nonce (12B) || ciphertext || tag (16B)]`
+  (32 bytes overhead for AES-256-GCM). Full AEAD AAD binds `key_id` plus the
+  canonical value-log identity:
+  `u32 LE key_id || "vlog" (4B) || u32 LE file_id || u64 LE frame_offset`,
+  where `frame_offset` is the record start byte offset (at `CRC32`).
+  Readers must fail closed on missing key ring, unknown `key_id`, or AEAD
+  authentication failure.
 - `DictID` selects dictionary for dict-compressed payloads.
 - For compressed non-dictionary block frames (`DictID=0`), `Reserved` stores
   the block codec id:
   - `1`: Snappy
   - `2`: LZ4
   - `3`: Zstandard
-  Readers must fail closed on unknown non-zero block codec ids.
+- For compressed dictionary frames (`DictID!=0`), `Reserved` selects the
+  dictionary codec:
+  - `0`: Zstandard dictionary compression (default / backwards-compatible)
+  - `2`: LZ4 dictionary compression (`CompressBlockWithDict` / `UncompressBlockWithDict`
+    using the `DictID` dictionary bytes as prefix history; raw length comes from `Offsets[K]`)
+  Readers must fail closed on unknown non-zero codec ids.
 
 Raw grouping policy changes do not change this frame encoding. Ordinary raw
 batches protected by the cached journal or public command WAL cap K by the
@@ -2612,7 +2627,28 @@ Dir/maindb/column_assets/events/column-assets/
 
 Segment file names use `segment-%06d.tca`. Durable manifest part records
 store typed `ColumnAssetRef` values containing kind, namespace, generation,
-part id, segment file id, offset, length, and checksum. Part record version 3
+part id, segment file id, offset, length, and checksum. When encryption at rest
+is enabled for the database directory, each `.tca` asset block is sealed after
+encoding into an envelope:
+
+```text
+bytes Magic[4]      // "TCAE"
+u8    Version       // 1
+u32   KeyID         // little-endian active key id
+bytes Nonce[12]     // random 96-bit AEAD nonce
+bytes Ciphertext[]  // encrypted asset payload
+bytes Tag[16]       // 128-bit AEAD authentication tag
+```
+
+Full AEAD AAD for `.tca` blocks is
+`u32 LE key_id || "tca\x00" (4B) || u64 LE asset_id || u64 LE block_offset`,
+where `asset_id` is the zero-extended segment `file_id` and `block_offset` is
+`ColumnAssetRef.Offset`. `ColumnAssetRef.Length` and `ColumnAssetRef.Checksum`
+cover the stored physical envelope span (37 bytes larger than the decrypted
+asset payload for AES-256-GCM); readers verify the physical checksum, open and
+authenticate the AEAD envelope, and fail closed if no key ring is configured.
+
+Part record version 3
 and newer carries a `part_role` lifecycle value: `base`, `delta`, or
 `tombstone`; version 1/2 part records omit `part_role`. Part record version 4
 appends a SortKey trailer after `part_role`: `u64 column_count`, then for each
@@ -2986,7 +3022,16 @@ no typed-column SortKey trailer; typed-column-owned unsupported, nullable,
 descending, or wider-than-8 SortKeys fail closed.
 The durable Issue `#1755` scalar path represents bool, int64, float32,
 double/float64, and string fields. Int64 typed-column fields use `delta_varint`
-by default; a non-null scalar `typed_column_part` field that explicitly sets
+by default, and also support `double_delta_varint` and `delta_bitpack`
+(`EncodingDeltaBitpack`, Issue `#6456`): a versioned frame-of-reference bitpacked
+delta stream consisting of a 9-byte header (`version = 1` uint8 + `firstValue`
+int64 LE) followed by `ceil(max(rows-1, 0) / 128)` blocks, each carrying a 9-byte
+header (`bitWidth` uint8 in `0..64` + `minDelta` int64 LE) and
+`ceil(blockRows * bitWidth / 8)` bytes of LSB-first packed unsigned offsets
+`uint64(delta_i - minDelta)` (0 payload bytes when `bitWidth == 0`, unused high
+bits in the final byte must be zero, fail-closed on invalid version, `bitWidth > 64`,
+non-zero padding bits, or truncated/trailing bytes). A non-null scalar
+`typed_column_part` field that explicitly sets
 `fixed_width_encoding: "little_endian"` uses an uncompressed native raw
 little-endian payload: `raw_int64` for `int64` (`rows * 8` bytes),
 `raw_float32` for `float32` (`rows * 4` IEEE-754 bits), or `raw_float64` for
@@ -3206,17 +3251,40 @@ Commit-log file is a sequence of segments.
 Segment envelope:
 
 ```text
-u32 LengthField      // high bit = compressed flag, remaining bits = payload length
+u32 LengthField      // bit31 = compressed, bit30 = encrypted, bits0..29 = payload length
 u32 CRC32(payload_stored)
 bytes PayloadStored[Length]
 ```
 
-If compressed flag is set:
+Length field bit assignments:
+
+- `segmentFlagCompressed = 1 << 31`
+- `segmentFlagEncrypted = 1 << 30`
+- `segmentLenMask = ^(segmentFlagCompressed | segmentFlagEncrypted)` (30-bit max stored length)
+
+If compressed flag is set (and unencrypted):
 
 ```text
 u32 RawLen
 bytes ZstdCompressedRawPayload
 ```
+
+If encrypted flag is set (compress-then-encrypt):
+
+```text
+u32   KeyID         // little-endian active key id
+bytes Nonce[12]     // random 96-bit AEAD nonce
+bytes Ciphertext[]  // encrypted payload (starts with u32 RawLen || ZstdCompressedRawPayload when bit31 is also set)
+bytes Tag[16]       // 128-bit AEAD authentication tag
+```
+
+`CRC32` covers `PayloadStored` (the stored ciphertext when encrypted). Full AEAD
+AAD binds `key_id` plus the canonical WAL identity:
+`u32 LE key_id || "wal\x00" (4B) || u32 LE lane_id || u32 LE segment_id || u64 LE offset`,
+where `offset` is the segment header's byte offset in the WAL stream. Encrypted
+command-WAL writers select stream WAL segments rather than fixed-capacity
+containers, and readers fail closed on missing key ring, unknown `key_id`, or
+AEAD authentication failure.
 
 Compression is only kept when it is a strict size win.
 

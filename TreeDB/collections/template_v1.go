@@ -66,9 +66,45 @@ type templateV1LearnedTemplate struct {
 }
 
 type templateV1Template struct {
-	hash   [32]byte
-	id     uint64
-	fields []string
+	hash               [32]byte
+	id                 uint64
+	fields             []string
+	jsonFieldPrefixBuf []byte
+	jsonFieldPrefixes  [][]byte
+	jsonNameBytes      uint64
+}
+
+func initTemplateV1JSONMeta(tpl *templateV1Template) {
+	if tpl == nil || len(tpl.fields) == 0 {
+		return
+	}
+	var nameBytes uint64
+	est := 0
+	for _, field := range tpl.fields {
+		nameBytes += uint64(len(field)) + 1
+		est += len(field) + 4
+	}
+	buf := make([]byte, 0, est)
+	ends := make([]int, len(tpl.fields))
+	for i, field := range tpl.fields {
+		if i == 0 {
+			buf = append(buf, '{')
+		} else {
+			buf = append(buf, ',')
+		}
+		buf = appendJSONQuotedString(buf, field)
+		buf = append(buf, ':')
+		ends[i] = len(buf)
+	}
+	prefixes := make([][]byte, len(tpl.fields))
+	start := 0
+	for i, end := range ends {
+		prefixes[i] = buf[start:end:end]
+		start = end
+	}
+	tpl.jsonFieldPrefixBuf = buf
+	tpl.jsonFieldPrefixes = prefixes
+	tpl.jsonNameBytes = nameBytes
 }
 
 type templateV1Resolver interface {
@@ -1509,8 +1545,34 @@ func appendJSONQuotedString(dst []byte, s string) []byte {
 
 func appendJSONQuotedBytes(dst []byte, s []byte) []byte {
 	dst = append(dst, '"')
+	n := len(s)
+	i := 0
+	for i+4 <= n {
+		b0, b1, b2, b3 := s[i], s[i+1], s[i+2], s[i+3]
+		if (b0|b1|b2|b3) < utf8.RuneSelf &&
+			templateV1JSONHTMLSafeSet[b0] &&
+			templateV1JSONHTMLSafeSet[b1] &&
+			templateV1JSONHTMLSafeSet[b2] &&
+			templateV1JSONHTMLSafeSet[b3] {
+			i += 4
+			continue
+		}
+		break
+	}
+	for i < n {
+		b := s[i]
+		if b < utf8.RuneSelf && templateV1JSONHTMLSafeSet[b] {
+			i++
+			continue
+		}
+		break
+	}
+	if i == n {
+		dst = append(dst, s...)
+		return append(dst, '"')
+	}
 	start := 0
-	for i := 0; i < len(s); {
+	for i < n {
 		if b := s[i]; b < utf8.RuneSelf {
 			if templateV1JSONHTMLSafeSet[b] {
 				i++
@@ -1561,7 +1623,7 @@ func appendJSONQuotedBytes(dst []byte, s []byte) []byte {
 		}
 		i += size
 	}
-	if start < len(s) {
+	if start < n {
 		dst = append(dst, s[start:]...)
 	}
 	return append(dst, '"')
@@ -1659,6 +1721,22 @@ func appendTemplateV1StoredDocumentJSON(dst []byte, raw []byte, resolver templat
 	return dst, nil
 }
 
+func appendTemplateV1RootWithTemplateJSON(dst []byte, root templateV1ObjectRef, tpl *templateV1Template, resolver templateV1Resolver) ([]byte, error) {
+	if root.slotted {
+		return appendTemplateV1SlottedObjectWithTemplateJSON(dst, tpl, root.values, root.wide, resolver)
+	}
+	pos := 0
+	var err error
+	dst, err = appendTemplateV1ObjectWithTemplateJSON(dst, tpl, root.values, &pos, resolver)
+	if err != nil {
+		return nil, err
+	}
+	if pos != len(root.values) {
+		return nil, errors.New("collections: trailing template-v1 object values")
+	}
+	return dst, nil
+}
+
 func appendTemplateV1ObjectFieldsJSON(dst []byte, id uint64, raw []byte, pos *int, resolver templateV1Resolver) ([]byte, error) {
 	if resolver == nil {
 		return nil, errTemplateV1MissingResolver
@@ -1666,6 +1744,24 @@ func appendTemplateV1ObjectFieldsJSON(dst []byte, id uint64, raw []byte, pos *in
 	tpl, err := resolver.lookupTemplateV1(id)
 	if err != nil {
 		return nil, err
+	}
+	return appendTemplateV1ObjectWithTemplateJSON(dst, tpl, raw, pos, resolver)
+}
+
+func appendTemplateV1ObjectWithTemplateJSON(dst []byte, tpl *templateV1Template, raw []byte, pos *int, resolver templateV1Resolver) ([]byte, error) {
+	if len(tpl.fields) == 0 {
+		return append(dst, '{', '}'), nil
+	}
+	var err error
+	if len(tpl.jsonFieldPrefixes) == len(tpl.fields) {
+		for i, prefix := range tpl.jsonFieldPrefixes {
+			dst = append(dst, prefix...)
+			dst, err = appendTemplateV1ValueJSON(dst, raw, pos, resolver)
+			if err != nil {
+				return nil, fmt.Errorf("collections: template-v1 field %q: %w", tpl.fields[i], err)
+			}
+		}
+		return append(dst, '}'), nil
 	}
 	dst = append(dst, '{')
 	for i, field := range tpl.fields {
@@ -1690,6 +1786,10 @@ func appendTemplateV1SlottedObjectFieldsJSON(dst []byte, id uint64, body []byte,
 	if err != nil {
 		return nil, err
 	}
+	return appendTemplateV1SlottedObjectWithTemplateJSON(dst, tpl, body, wide, resolver)
+}
+
+func appendTemplateV1SlottedObjectWithTemplateJSON(dst []byte, tpl *templateV1Template, body []byte, wide bool, resolver templateV1Resolver) ([]byte, error) {
 	table, fieldValues, err := td1sSplitSlottedBody(body, wide, len(tpl.fields))
 	if err != nil {
 		return nil, err
@@ -1697,20 +1797,39 @@ func appendTemplateV1SlottedObjectFieldsJSON(dst []byte, id uint64, body []byte,
 	if err := td1sValidateOffsets(table, fieldValues, wide, len(tpl.fields)); err != nil {
 		return nil, err
 	}
+	if len(tpl.fields) == 0 {
+		if len(fieldValues) != 0 {
+			return nil, errors.New("collections: trailing template-v1 object values")
+		}
+		return append(dst, '{', '}'), nil
+	}
 	pos := 0
-	dst = append(dst, '{')
-	for i, field := range tpl.fields {
-		if i > 0 {
-			if pos != td1sReadOffset(table, wide, i-1) {
+	if len(tpl.jsonFieldPrefixes) == len(tpl.fields) {
+		for i, prefix := range tpl.jsonFieldPrefixes {
+			if i > 0 && pos != td1sReadOffset(table, wide, i-1) {
 				return nil, errors.New("collections: malformed slotted template-v1 offset table")
 			}
-			dst = append(dst, ',')
+			dst = append(dst, prefix...)
+			dst, err = appendTemplateV1ValueJSON(dst, fieldValues, &pos, resolver)
+			if err != nil {
+				return nil, fmt.Errorf("collections: template-v1 field %q: %w", tpl.fields[i], err)
+			}
 		}
-		dst = appendJSONQuotedString(dst, field)
-		dst = append(dst, ':')
-		dst, err = appendTemplateV1ValueJSON(dst, fieldValues, &pos, resolver)
-		if err != nil {
-			return nil, fmt.Errorf("collections: template-v1 field %q: %w", field, err)
+	} else {
+		dst = append(dst, '{')
+		for i, field := range tpl.fields {
+			if i > 0 {
+				if pos != td1sReadOffset(table, wide, i-1) {
+					return nil, errors.New("collections: malformed slotted template-v1 offset table")
+				}
+				dst = append(dst, ',')
+			}
+			dst = appendJSONQuotedString(dst, field)
+			dst = append(dst, ':')
+			dst, err = appendTemplateV1ValueJSON(dst, fieldValues, &pos, resolver)
+			if err != nil {
+				return nil, fmt.Errorf("collections: template-v1 field %q: %w", field, err)
+			}
 		}
 	}
 	if pos != len(fieldValues) {
@@ -2589,6 +2708,7 @@ func parseTemplateV1RecordWithID(id uint64, raw []byte) (templateV1Record, error
 		id:     id,
 		fields: record.tpl.fields,
 	}
+	initTemplateV1JSONMeta(record.tpl)
 	return record, nil
 }
 

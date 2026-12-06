@@ -100,6 +100,15 @@ func AllCommandRowsV1() []CommandRowV1 {
 		nativewire.CommandCountDocuments,
 		nativewire.CommandDistinct,
 		nativewire.CommandEndRetrySessions,
+		nativewire.CommandBeginTxn,
+		nativewire.CommandTxnGet,
+		nativewire.CommandTxnPut,
+		nativewire.CommandTxnDelete,
+		nativewire.CommandTxnCommit,
+		nativewire.CommandTxnAbort,
+		nativewire.CommandWatchOpen,
+		nativewire.CommandWatchNext,
+		nativewire.CommandWatchClose,
 	}
 	rows := make([]CommandRowV1, 0, len(ids))
 	for _, id := range ids {
@@ -172,6 +181,15 @@ var commandRowsV1 = map[nativewire.CommandID]CommandRowV1{
 	nativewire.CommandCountDocuments:            rejectedRow(nativewire.CommandCountDocuments, "CommandCountDocuments", "count_documents", "read-only", "none", "read_rejected_v1", "count queries are read-only"),
 	nativewire.CommandDistinct:                  rejectedRow(nativewire.CommandDistinct, "CommandDistinct", "distinct", "read-only", "none", "read_rejected_v1", "distinct queries are read-only"),
 	nativewire.CommandEndRetrySessions:          rejectedRow(nativewire.CommandEndRetrySessions, "CommandEndRetrySessions", "end_retry_sessions", "read-only", "none", "read_rejected_v1", "in-memory retry cache eviction does not mutate durable storage"),
+	nativewire.CommandBeginTxn:                  rejectedRow(nativewire.CommandBeginTxn, "CommandBeginTxn", "begin_txn", "read-only", "none", "read_rejected_v1", "connection-local transaction handle open does not mutate durable storage"),
+	nativewire.CommandTxnGet:                    rejectedRow(nativewire.CommandTxnGet, "CommandTxnGet", "txn_get", "read-only", "none", "read_rejected_v1", "transactional point reads are not replicated mutations"),
+	nativewire.CommandTxnPut:                    rejectedRow(nativewire.CommandTxnPut, "CommandTxnPut", "txn_put", "WAL-supported", "CollectionTxnBatch", "local_only_mutation_v1", "connection-local transaction staging lowers to CollectionTxnBatchV1 on commit"),
+	nativewire.CommandTxnDelete:                 rejectedRow(nativewire.CommandTxnDelete, "CommandTxnDelete", "txn_delete", "WAL-supported", "CollectionTxnBatch", "local_only_mutation_v1", "connection-local transaction delete staging lowers to CollectionTxnBatchV1 on commit"),
+	nativewire.CommandTxnCommit:                 rejectedRow(nativewire.CommandTxnCommit, "CommandTxnCommit", "txn_commit", "WAL-supported", "CollectionTxnBatch", "local_only_mutation_v1", "local-only multi-document transaction commit lowers to CollectionTxnBatchV1"),
+	nativewire.CommandTxnAbort:                  rejectedRow(nativewire.CommandTxnAbort, "CommandTxnAbort", "txn_abort", "read-only", "none", "read_rejected_v1", "connection-local transaction abort does not mutate durable storage"),
+	nativewire.CommandWatchOpen:                 rejectedRow(nativewire.CommandWatchOpen, "CommandWatchOpen", "watch_open", "read-only", "none", "read_rejected_v1", "change-stream watch open is connection-local read state"),
+	nativewire.CommandWatchNext:                 rejectedRow(nativewire.CommandWatchNext, "CommandWatchNext", "watch_next", "read-only", "none", "read_rejected_v1", "change-stream watch polling is connection-local read state"),
+	nativewire.CommandWatchClose:                rejectedRow(nativewire.CommandWatchClose, "CommandWatchClose", "watch_close", "read-only", "none", "read_rejected_v1", "change-stream watch close is connection-local read state"),
 }
 
 func acceptedRow(id nativewire.CommandID, nativeWireCommand, commandName, walKind, bytes, reason string) CommandRowV1 {

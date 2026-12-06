@@ -18,6 +18,7 @@ import (
 	"unsafe"
 
 	"github.com/snissn/gomap/TreeDB/internal/crc"
+	"github.com/snissn/gomap/TreeDB/internal/crypto"
 	"github.com/snissn/gomap/TreeDB/internal/durabilitycut"
 	"github.com/snissn/gomap/TreeDB/internal/limits"
 	"github.com/snissn/gomap/TreeDB/internal/retainedalloc"
@@ -84,6 +85,7 @@ type File struct {
 	templateLookup           TemplateLookup
 	templateDecodeOpts       templ.DecodeOptions
 	templateDefCache         *templateDefCache
+	cipher                   *crypto.FrameCipher
 	// compactLeafPayloadAllowed is derived at open time from the file ID and
 	// path. Hot reads should not re-run filepath parsing for every leaf payload.
 	// Tests may still construct File literals directly; those fall back to
@@ -1029,9 +1031,12 @@ func (f *File) readGroupedCompressedFromFileToVerify(ptr page.ValuePtr, verifyCR
 	if k <= 0 || k > MaxFrameK {
 		return nil, false, ErrCorrupt, true
 	}
-	compressed := frameHeader[1]&FrameFlagCompressed != 0
-	if !compressed && !verifyCRC {
+	encoded := frameHeader[1]&frameFlagEncoded != 0
+	if !encoded && !verifyCRC {
 		return nil, false, nil, false
+	}
+	if frameHeader[1]&FrameFlagEncrypted != 0 && f.cipher == nil {
+		return nil, false, crypto.ErrMissingKeyRing, true
 	}
 
 	if subIndex < 0 || subIndex >= k {
@@ -1080,8 +1085,8 @@ func (f *File) readGroupedCompressedFromFileToVerify(ptr page.ValuePtr, verifyCR
 	if valEnd < valStart || valEnd > rawLen {
 		return nil, false, ErrCorrupt, true
 	}
-	cacheableRaw := compressed && f.groupedFrameCacheAllowsRaw(int(rawLen))
-	if compressed {
+	cacheableRaw := encoded && f.groupedFrameCacheAllowsRaw(int(rawLen))
+	if encoded {
 		if out, usedDst, err, hit := f.groupedFrameCacheReadTo(start, verifyCRC, k, &offsets, rawLen, subIndex, dst); hit {
 			return out, usedDst, err, true
 		}
@@ -1115,10 +1120,10 @@ func (f *File) readGroupedCompressedFromFileToVerify(ptr page.ValuePtr, verifyCR
 	raw := framePayload
 	pooledRaw := false
 	var err error
-	if compressed {
+	if encoded {
 		raw = f.takeDecodeScratch(int(rawLen))
 		pooledRaw = true
-		raw, err = decodeFramePayloadTo(frame, framePayload, f.dictLookup, rawLen, raw)
+		raw, err = decodeFramePayloadWithCipherTo(frame, framePayload, f.dictLookup, f.cipher, f.ID, uint64(start), rawLen, raw)
 	}
 	if payloadScratch != nil {
 		putDecodeScratch(payloadScratch)
@@ -1251,7 +1256,7 @@ func (f *File) ReadAppend(ptr page.ValuePtr, verifyCRC bool, dst []byte) ([]byte
 		// Cache hit?
 		if f.cacheStart.Load() == start {
 			f.cacheMu.RLock()
-			hit := f.cacheStart.Load() == start && f.cacheK > 0 && f.cacheLen > 0 && subIndex < f.cacheK && f.cacheFlags&FrameFlagCompressed == 0
+			hit := f.cacheStart.Load() == start && f.cacheK > 0 && f.cacheLen > 0 && subIndex < f.cacheK && f.cacheFlags&frameFlagEncoded == 0
 			if hit {
 				prefixLen := f.cacheLen
 				valStart := f.cacheOffs[subIndex]
@@ -1285,7 +1290,7 @@ func (f *File) ReadAppend(ptr page.ValuePtr, verifyCRC bool, dst []byte) ([]byte
 			return nil, ErrCorrupt
 		}
 		fFlags := frameHeader[1]
-		if fFlags&FrameFlagCompressed != 0 {
+		if fFlags&frameFlagEncoded != 0 {
 			if val, usedDst, err, ok := f.readGroupedCompressedFromFileToVerify(ptr, false, dst[len(dst):cap(dst)]); ok {
 				if err != nil {
 					return nil, err
@@ -1367,14 +1372,14 @@ func (f *File) readAtWithDict(ptr page.ValuePtr, verifyCRC bool) ([]byte, error)
 	if verifyCRC {
 		f.noteRecordCRCCheckAt(ptr.Offset)
 	}
-	return ReadAtWithDict(f.readerAt(), ptr, verifyCRC, f.dictLookup, f.templateLookup, f.templateDefCache, f.templateDecodeOpts)
+	return readAtWithDictCipher(f.readerAt(), ptr, verifyCRC, f.dictLookup, f.templateLookup, f.templateDefCache, f.templateDecodeOpts, f.cipher)
 }
 
 func (f *File) readAtWithDictTo(ptr page.ValuePtr, verifyCRC bool, dst []byte) ([]byte, bool, error) {
 	if verifyCRC {
 		f.noteRecordCRCCheckAt(ptr.Offset)
 	}
-	return readAtWithDictToScratch(f.readerAt(), ptr, verifyCRC, f.dictLookup, f.templateLookup, f.templateDefCache, f.templateDecodeOpts, dst, f.takeDecodeScratch, f.releaseDecodeScratch)
+	return readAtWithDictCipherToScratch(f.readerAt(), ptr, verifyCRC, f.dictLookup, f.templateLookup, f.templateDefCache, f.templateDecodeOpts, f.cipher, dst, f.takeDecodeScratch, f.releaseDecodeScratch)
 }
 
 func (f *File) appendDecodedRecordTo(ptr page.ValuePtr, verifyCRC bool, dst []byte) ([]byte, error) {
@@ -1625,6 +1630,7 @@ type Manager struct {
 
 	disableReadChecksum         bool
 	dictLookup                  DictLookup
+	cipher                      *crypto.FrameCipher
 	templateLookup              TemplateLookup
 	templateDecodeOpts          templ.DecodeOptions
 	templateDefCache            *templateDefCache
@@ -1991,6 +1997,30 @@ func (m *Manager) SetDictLookup(lookup DictLookup) {
 	for _, f := range m.files {
 		f.dictLookup = lookup
 	}
+}
+
+// SetCipher configures an optional FrameCipher for decrypting encrypted
+// value-log frames across all registered and future segment files.
+func (m *Manager) SetCipher(c *crypto.FrameCipher) {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.cipher = c
+	for _, f := range m.files {
+		f.cipher = c
+	}
+}
+
+// Cipher returns the configured FrameCipher, or nil when encryption is disabled.
+func (m *Manager) Cipher() *crypto.FrameCipher {
+	if m == nil {
+		return nil
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.cipher
 }
 
 func (m *Manager) SetTemplateLookup(lookup TemplateLookup, opts templ.DecodeOptions) {
@@ -2477,6 +2507,7 @@ func (m *Manager) registerSegmentLocked(path string, id uint32, discovery bool) 
 	}
 	m.fileAliases.Add(1)
 	f.manager = m
+	f.cipher = m.cipher
 	f.setGroupedFrameCacheBudget(m.groupedFrameCacheBudget)
 	f.setGroupedFrameCacheMaxBytes(m.groupedFrameCacheMaxBytes)
 	f.setGroupedFrameCacheEntries(m.groupedFrameCacheEntries)
