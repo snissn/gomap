@@ -381,11 +381,11 @@ type Iterator struct {
 	ptrOK             bool
 	ptrScratch        []byte
 	leafRefScratch    []byte
-	slabAppender      slabUnsafeAppender
-	slabBatcher       slabUnsafeBatchAppender
-	slabKeyReader     slabUnsafeKeyReader
-	slabKeyAppender   slabUnsafeKeyAppender
-	slabKeyBatcher    slabUnsafeKeyBatchAppender
+	vlogAppender      vlogUnsafeAppender
+	vlogBatcher       vlogUnsafeBatchAppender
+	vlogKeyReader     vlogUnsafeKeyReader
+	vlogKeyAppender   vlogUnsafeKeyAppender
+	vlogKeyBatcher    vlogUnsafeKeyBatchAppender
 
 	prefetchRef        page.ChildRef
 	prefetchStart      int
@@ -499,11 +499,11 @@ func (t *Tree) acquireIterator(start, end []byte, mode IteratorMode, includeTomb
 		reverse:           reverse,
 		emptyDomain:       start != nil && end != nil && compareTreeKey(start, end) >= 0,
 		verifyAlways:      t.pager != nil && t.pager.VerifyOnRead(),
-		slabAppender:      t.slabAppender,
-		slabBatcher:       t.slabBatcher,
-		slabKeyReader:     t.slabKeyReader,
-		slabKeyAppender:   t.slabKeyAppender,
-		slabKeyBatcher:    t.slabKeyBatcher,
+		vlogAppender:      t.vlogAppender,
+		vlogBatcher:       t.vlogBatcher,
+		vlogKeyReader:     t.vlogKeyReader,
+		vlogKeyAppender:   t.vlogKeyAppender,
+		vlogKeyBatcher:    t.vlogKeyBatcher,
 	}
 	it.installReusableBuffers(buf)
 	return it
@@ -948,8 +948,8 @@ func (it *Iterator) UnsafeValue() []byte {
 		if !it.ensurePointerLoaded() {
 			return nil
 		}
-		if it.slabKeyAppender != nil {
-			val, err := it.slabKeyAppender.ReadUnsafeAppendForKey(it.currPtr, it.currKey, it.ptrScratch[:0])
+		if it.vlogKeyAppender != nil {
+			val, err := it.vlogKeyAppender.ReadUnsafeAppendForKey(it.currPtr, it.currKey, it.ptrScratch[:0])
 			if err != nil {
 				it.err = err
 				it.valid = false
@@ -960,8 +960,8 @@ func (it *Iterator) UnsafeValue() []byte {
 			it.valOK = true
 			return it.currVal
 		}
-		if it.slabKeyReader != nil {
-			val, err := it.slabKeyReader.ReadUnsafeForKey(it.currPtr, it.currKey)
+		if it.vlogKeyReader != nil {
+			val, err := it.vlogKeyReader.ReadUnsafeForKey(it.currPtr, it.currKey)
 			if err != nil {
 				it.err = err
 				it.valid = false
@@ -971,8 +971,8 @@ func (it *Iterator) UnsafeValue() []byte {
 			it.valOK = true
 			return it.currVal
 		}
-		if it.slabAppender != nil {
-			val, err := it.slabAppender.ReadUnsafeAppend(it.currPtr, it.ptrScratch[:0])
+		if it.vlogAppender != nil {
+			val, err := it.vlogAppender.ReadUnsafeAppend(it.currPtr, it.ptrScratch[:0])
 			if err != nil {
 				it.err = err
 				it.valid = false
@@ -983,7 +983,7 @@ func (it *Iterator) UnsafeValue() []byte {
 			it.valOK = true
 			return it.currVal
 		}
-		val, err := it.tree.slabReader.ReadUnsafe(it.currPtr)
+		val, err := it.tree.vlogReader.ReadUnsafe(it.currPtr)
 		if err != nil {
 			it.err = err
 			it.valid = false
@@ -1245,12 +1245,12 @@ func (it *Iterator) loadNodeRef(ref page.ChildRef) (node.Node, error) {
 		}
 		return n, nil
 	}
-	if ref.Kind == page.ChildRefLeafLog && it.slabAppender != nil {
+	if ref.Kind == page.ChildRefLeafLog && it.vlogAppender != nil {
 		ptr := ref.Log
 		if cap(it.leafRefScratch) != page.PageSize {
 			it.leafRefScratch = make([]byte, 0, page.PageSize)
 		}
-		data, err := it.slabAppender.ReadUnsafeAppend(ptr.ValuePtr(), it.leafRefScratch[:0])
+		data, err := it.vlogAppender.ReadUnsafeAppend(ptr.ValuePtr(), it.leafRefScratch[:0])
 		if err != nil {
 			return node.Node{}, err
 		}
@@ -1387,7 +1387,7 @@ func (it *Iterator) prefetchPointerRun() bool {
 	it.prefetchStep = step
 	it.prefetchPtrs = it.prefetchPtrs[:0]
 	it.prefetchKeys = it.prefetchKeys[:0]
-	needsKeys := it.slabKeyBatcher != nil || it.slabKeyAppender != nil || it.slabKeyReader != nil
+	needsKeys := it.vlogKeyBatcher != nil || it.vlogKeyAppender != nil || it.vlogKeyReader != nil
 	needsBoundsKey := (!it.reverse && it.end != nil) || (it.reverse && it.start != nil)
 
 	// Reconstruct lookahead keys on an isolated Node view backed by
@@ -1472,28 +1472,28 @@ func (it *Iterator) prefetchPointerRun() bool {
 	}
 
 	var err error
-	if it.slabKeyBatcher != nil {
-		it.prefetchVals, err = it.slabKeyBatcher.ReadUnsafeAppendBatchForKeys(it.prefetchPtrs, it.prefetchKeys, it.prefetchVals)
-	} else if it.slabBatcher != nil {
-		it.prefetchVals, err = it.slabBatcher.ReadUnsafeAppendBatch(it.prefetchPtrs, it.prefetchVals)
-	} else if it.slabKeyAppender != nil {
+	if it.vlogKeyBatcher != nil {
+		it.prefetchVals, err = it.vlogKeyBatcher.ReadUnsafeAppendBatchForKeys(it.prefetchPtrs, it.prefetchKeys, it.prefetchVals)
+	} else if it.vlogBatcher != nil {
+		it.prefetchVals, err = it.vlogBatcher.ReadUnsafeAppendBatch(it.prefetchPtrs, it.prefetchVals)
+	} else if it.vlogKeyAppender != nil {
 		for i := range it.prefetchPtrs {
-			it.prefetchVals[i], err = it.slabKeyAppender.ReadUnsafeAppendForKey(it.prefetchPtrs[i], it.prefetchKeys[i], it.prefetchVals[i][:0])
+			it.prefetchVals[i], err = it.vlogKeyAppender.ReadUnsafeAppendForKey(it.prefetchPtrs[i], it.prefetchKeys[i], it.prefetchVals[i][:0])
 			if err != nil {
 				break
 			}
 		}
-	} else if it.slabAppender != nil {
+	} else if it.vlogAppender != nil {
 		for i := range it.prefetchPtrs {
-			it.prefetchVals[i], err = it.slabAppender.ReadUnsafeAppend(it.prefetchPtrs[i], it.prefetchVals[i][:0])
+			it.prefetchVals[i], err = it.vlogAppender.ReadUnsafeAppend(it.prefetchPtrs[i], it.prefetchVals[i][:0])
 			if err != nil {
 				break
 			}
 		}
-	} else if it.slabKeyReader != nil {
+	} else if it.vlogKeyReader != nil {
 		for i := range it.prefetchPtrs {
 			var val []byte
-			val, err = it.slabKeyReader.ReadUnsafeForKey(it.prefetchPtrs[i], it.prefetchKeys[i])
+			val, err = it.vlogKeyReader.ReadUnsafeForKey(it.prefetchPtrs[i], it.prefetchKeys[i])
 			if err != nil {
 				break
 			}
@@ -1502,7 +1502,7 @@ func (it *Iterator) prefetchPointerRun() bool {
 	} else {
 		for i := range it.prefetchPtrs {
 			var val []byte
-			val, err = it.tree.slabReader.ReadUnsafe(it.prefetchPtrs[i])
+			val, err = it.tree.vlogReader.ReadUnsafe(it.prefetchPtrs[i])
 			if err != nil {
 				break
 			}
