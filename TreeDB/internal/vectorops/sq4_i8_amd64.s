@@ -1,0 +1,221 @@
+//go:build amd64 && !purego
+
+#include "textflag.h"
+
+// AVX2 VPMADDUBSW kernels for unsigned 4-bit packed SQ4 codes × signed int8 query.
+//
+// Each packed byte holds low nibble (even dim 2*j) and high nibble (odd dim 2*j+1)
+// in [0..15]. With signed int8 query values in [-128..127], each pair sum in
+// VPMADDUBSW lies in [-3840..+3810], well within int16 [-32768..32767] without
+// saturation. VPMADDWD with all-ones int16 widens adjacent pair sums to int32.
+
+// func dotSQ4Int8QueryAVX2(packed *byte, q *int8, n int) int64
+// Precondition: n is a positive multiple of 32 and n <= 1<<20.
+TEXT ·dotSQ4Int8QueryAVX2(SB), NOSPLIT, $0-32
+	MOVQ packed+0(FP), SI
+	MOVQ q+8(FP), DI
+	MOVQ n+16(FP), CX
+
+	// X14 = 16 × 0x0f (nibble mask), Y15 = 16 × int16(1) (VPMADDWD ones).
+	MOVL $0x0f0f0f0f, AX
+	VMOVD AX, X14
+	VPBROADCASTD X14, X14
+
+	MOVL $0x00010001, AX
+	VMOVD AX, X15
+	VPBROADCASTD X15, Y15
+
+	VPXOR Y0, Y0, Y0
+	VPXOR Y1, Y1, Y1
+
+	CMPQ CX, $64
+	JL sq4_i8_avx2_tail32
+
+sq4_i8_avx2_loop64:
+	// First 32 dims (16 packed bytes).
+	VMOVDQU (SI), X2
+	VPAND X14, X2, X3
+	VPSRLW $4, X2, X4
+	VPAND X14, X4, X4
+	VPUNPCKLBW X4, X3, X5
+	VPUNPCKHBW X4, X3, X6
+	VINSERTI128 $1, X6, Y5, Y5
+	VPMADDUBSW (DI), Y5, Y5
+	VPMADDWD Y15, Y5, Y5
+	VPADDD Y5, Y0, Y0
+
+	// Next 32 dims (16 packed bytes).
+	VMOVDQU 16(SI), X7
+	VPAND X14, X7, X8
+	VPSRLW $4, X7, X9
+	VPAND X14, X9, X9
+	VPUNPCKLBW X9, X8, X10
+	VPUNPCKHBW X9, X8, X11
+	VINSERTI128 $1, X11, Y10, Y10
+	VPMADDUBSW 32(DI), Y10, Y10
+	VPMADDWD Y15, Y10, Y10
+	VPADDD Y10, Y1, Y1
+
+	ADDQ $32, SI
+	ADDQ $64, DI
+	SUBQ $64, CX
+	CMPQ CX, $64
+	JGE sq4_i8_avx2_loop64
+
+sq4_i8_avx2_tail32:
+	CMPQ CX, $32
+	JL sq4_i8_avx2_reduce
+
+	VMOVDQU (SI), X2
+	VPAND X14, X2, X3
+	VPSRLW $4, X2, X4
+	VPAND X14, X4, X4
+	VPUNPCKLBW X4, X3, X5
+	VPUNPCKHBW X4, X3, X6
+	VINSERTI128 $1, X6, Y5, Y5
+	VPMADDUBSW (DI), Y5, Y5
+	VPMADDWD Y15, Y5, Y5
+	VPADDD Y5, Y0, Y0
+
+sq4_i8_avx2_reduce:
+	VPADDD Y1, Y0, Y0
+	VEXTRACTI128 $1, Y0, X1
+	VPADDD X1, X0, X0
+	VPSRLDQ $8, X0, X1
+	VPADDD X1, X0, X0
+	VPSRLDQ $4, X0, X1
+	VPADDD X1, X0, X0
+	VMOVQ X0, AX
+	MOVLQSX AX, AX
+	MOVQ AX, ret+24(FP)
+	VZEROUPPER
+	RET
+
+// func dotSQ4Int8QueryBatch4AVX2(p0, p1, p2, p3 *byte, q *int8, n int, out *int64)
+// Precondition: n is a positive multiple of 32 and n <= 1<<20.
+TEXT ·dotSQ4Int8QueryBatch4AVX2(SB), NOSPLIT, $0-56
+	MOVQ p0+0(FP), R8
+	MOVQ p1+8(FP), R9
+	MOVQ p2+16(FP), R10
+	MOVQ p3+24(FP), R11
+	MOVQ q+32(FP), SI
+	MOVQ n+40(FP), CX
+	MOVQ out+48(FP), DI
+
+	// X14 = 16 × 0x0f (nibble mask), Y15 = 16 × int16(1) (VPMADDWD ones).
+	MOVL $0x0f0f0f0f, AX
+	VMOVD AX, X14
+	VPBROADCASTD X14, X14
+
+	MOVL $0x00010001, AX
+	VMOVD AX, X15
+	VPBROADCASTD X15, Y15
+
+	VPXOR Y0, Y0, Y0
+	VPXOR Y1, Y1, Y1
+	VPXOR Y2, Y2, Y2
+	VPXOR Y3, Y3, Y3
+
+sq4_i8_batch4_avx2_loop32:
+	// Load 32 signed int8 query values once for all 4 rows.
+	VMOVDQU (SI), Y13
+
+	// Row 0
+	VMOVDQU (R8), X4
+	VPAND X14, X4, X5
+	VPSRLW $4, X4, X6
+	VPAND X14, X6, X6
+	VPUNPCKLBW X6, X5, X7
+	VPUNPCKHBW X6, X5, X8
+	VINSERTI128 $1, X8, Y7, Y7
+	VPMADDUBSW Y13, Y7, Y7
+	VPMADDWD Y15, Y7, Y7
+	VPADDD Y7, Y0, Y0
+
+	// Row 1
+	VMOVDQU (R9), X9
+	VPAND X14, X9, X10
+	VPSRLW $4, X9, X11
+	VPAND X14, X11, X11
+	VPUNPCKLBW X11, X10, X12
+	VPUNPCKHBW X11, X10, X4
+	VINSERTI128 $1, X4, Y12, Y12
+	VPMADDUBSW Y13, Y12, Y12
+	VPMADDWD Y15, Y12, Y12
+	VPADDD Y12, Y1, Y1
+
+	// Row 2
+	VMOVDQU (R10), X4
+	VPAND X14, X4, X5
+	VPSRLW $4, X4, X6
+	VPAND X14, X6, X6
+	VPUNPCKLBW X6, X5, X7
+	VPUNPCKHBW X6, X5, X8
+	VINSERTI128 $1, X8, Y7, Y7
+	VPMADDUBSW Y13, Y7, Y7
+	VPMADDWD Y15, Y7, Y7
+	VPADDD Y7, Y2, Y2
+
+	// Row 3
+	VMOVDQU (R11), X9
+	VPAND X14, X9, X10
+	VPSRLW $4, X9, X11
+	VPAND X14, X11, X11
+	VPUNPCKLBW X11, X10, X12
+	VPUNPCKHBW X11, X10, X4
+	VINSERTI128 $1, X4, Y12, Y12
+	VPMADDUBSW Y13, Y12, Y12
+	VPMADDWD Y15, Y12, Y12
+	VPADDD Y12, Y3, Y3
+
+	ADDQ $16, R8
+	ADDQ $16, R9
+	ADDQ $16, R10
+	ADDQ $16, R11
+	ADDQ $32, SI
+	SUBQ $32, CX
+	JNZ sq4_i8_batch4_avx2_loop32
+
+	// Horizontal signed int32 reduction for Y0..Y3 -> out[0..3] (int64).
+	VEXTRACTI128 $1, Y0, X4
+	VPADDD X4, X0, X0
+	VPSRLDQ $8, X0, X4
+	VPADDD X4, X0, X0
+	VPSRLDQ $4, X0, X4
+	VPADDD X4, X0, X0
+	VMOVQ X0, AX
+	MOVLQSX AX, AX
+	MOVQ AX, 0(DI)
+
+	VEXTRACTI128 $1, Y1, X4
+	VPADDD X4, X1, X1
+	VPSRLDQ $8, X1, X4
+	VPADDD X4, X1, X1
+	VPSRLDQ $4, X1, X4
+	VPADDD X4, X1, X1
+	VMOVQ X1, AX
+	MOVLQSX AX, AX
+	MOVQ AX, 8(DI)
+
+	VEXTRACTI128 $1, Y2, X4
+	VPADDD X4, X2, X2
+	VPSRLDQ $8, X2, X4
+	VPADDD X4, X2, X2
+	VPSRLDQ $4, X2, X4
+	VPADDD X4, X2, X2
+	VMOVQ X2, AX
+	MOVLQSX AX, AX
+	MOVQ AX, 16(DI)
+
+	VEXTRACTI128 $1, Y3, X4
+	VPADDD X4, X3, X3
+	VPSRLDQ $8, X3, X4
+	VPADDD X4, X3, X3
+	VPSRLDQ $4, X3, X4
+	VPADDD X4, X3, X3
+	VMOVQ X3, AX
+	MOVLQSX AX, AX
+	MOVQ AX, 24(DI)
+
+	VZEROUPPER
+	RET
