@@ -2715,4 +2715,33 @@ func TestSQLDialect_Round7Regressions(t *testing.T) {
 	if strings.Join(gOut, ",") != "1:1,2:1" {
 		t.Fatalf("qualified compound GROUP BY got %v, want [1:1 2:1]", gOut)
 	}
+
+	// Round 15: unrecognized nested path root must not fall back to top-level column (Codex 4816588212).
+	if _, err := mgr.CreateCollection(&collections.CollectionMeta{Name: "r15_missing_root"}); err != nil {
+		t.Fatalf("CreateCollection r15_missing_root: %v", err)
+	}
+	mCol, err := mgr.OpenCollection("r15_missing_root")
+	if err != nil {
+		t.Fatalf("OpenCollection r15_missing_root: %v", err)
+	}
+	if _, err := mCol.Insert([]byte("m1"), []byte(`{"x":10}`)); err != nil {
+		t.Fatalf("Insert m1: %v", err)
+	}
+	var missingVal any
+	var missingRN int64
+	if err := db.QueryRow(`SELECT missing.x, ROW_NUMBER() OVER () FROM r15_missing_root`).Scan(&missingVal, &missingRN); err != nil {
+		t.Fatalf("SELECT missing.x with window: %v", err)
+	}
+	if missingVal != nil || missingRN != 1 {
+		t.Fatalf("SELECT missing.x with window got (%#v, %d), want (<nil>, 1)", missingVal, missingRN)
+	}
+
+	// Round 15: derived output naming matches execution defaultExprName (Codex 4816588217).
+	var col1Got int64
+	if err := db.QueryRow(`WITH o AS (SELECT id AS col1 FROM t_corr_derived) SELECT col1 FROM o WHERE EXISTS (SELECT 1 FROM (SELECT 1) d WHERE col1 = 1)`).Scan(&col1Got); err != nil {
+		t.Fatalf("derived output name col1 correlation: %v", err)
+	}
+	if col1Got != 1 {
+		t.Fatalf("derived output name col1 got %d, want 1", col1Got)
+	}
 }

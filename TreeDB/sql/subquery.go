@@ -211,7 +211,7 @@ func (t *memTable) resolvePath(path string) (slot int, subPath string, ok bool) 
 	if slot, exists := t.colIndex[parts[0]]; exists {
 		return slot, strings.Join(parts[1:], "."), true
 	}
-	if len(parts) >= 2 {
+	if len(parts) >= 2 && t.rootAliases[parts[0]] {
 		if slot, exists := t.colIndex[parts[1]]; exists {
 			if len(parts) == 2 {
 				return slot, "", true
@@ -1542,7 +1542,7 @@ func collectSelectOutputColumnsSeen(sel *SelectStmt, mgr *collections.Collection
 			cols[ident.Parts[len(ident.Parts)-1]] = true
 			continue
 		}
-		cols[fmt.Sprintf("col%d", i+1)] = true
+		cols[defaultExprName(item.Expr, fmt.Sprintf("col%d", i))] = true
 	}
 	return cols, true
 }
