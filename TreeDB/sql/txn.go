@@ -6,6 +6,7 @@ import (
 	"database/sql/driver"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"math/big"
@@ -159,6 +160,35 @@ type sqlTx struct {
 	done     bool
 }
 
+const txDDLBarrierLockKey = "__treedb_sql_tx_ddl_barrier__"
+
+func (c *sqlConn) acquireTxDDLReadLock(ctx context.Context) error {
+	if c.txDDLUnlock != nil || c.connector == nil || c.connector.mgr == nil {
+		return nil
+	}
+	unlock, err := acquireTableReadLock(ctx, c.connector.mgr, txDDLBarrierLockKey)
+	if err != nil {
+		return err
+	}
+	c.txDDLUnlock = unlock
+	return nil
+}
+
+func (c *sqlConn) detachTxDDLUnlock() func() {
+	if c == nil || c.txDDLUnlock == nil {
+		return nil
+	}
+	u := c.txDDLUnlock
+	c.txDDLUnlock = nil
+	return u
+}
+
+func releaseTxDDLUnlock(u func()) {
+	if u != nil {
+		u()
+	}
+}
+
 func (t *sqlTx) Commit() error {
 	if t == nil || t.done || t.tx == nil {
 		return fmt.Errorf("treedb/sql: transaction already closed")
@@ -166,9 +196,12 @@ func (t *sqlTx) Commit() error {
 	t.done = true
 	tx := t.tx
 	t.tx = nil
+	var unlock func()
 	if t.conn != nil {
+		unlock = t.conn.detachTxDDLUnlock()
 		t.conn.clearActiveTx(tx)
 	}
+	defer releaseTxDDLUnlock(unlock)
 	if err := tx.Commit(context.Background()); err != nil {
 		_ = tx.Abort()
 		return err
@@ -183,9 +216,12 @@ func (t *sqlTx) Rollback() error {
 	t.done = true
 	tx := t.tx
 	t.tx = nil
+	var unlock func()
 	if t.conn != nil {
+		unlock = t.conn.detachTxDDLUnlock()
 		t.conn.clearActiveTx(tx)
 	}
+	defer releaseTxDDLUnlock(unlock)
 	return tx.Abort()
 }
 
@@ -199,6 +235,8 @@ func (c *sqlConn) clearActiveTx(tx *collections.Transaction) {
 }
 
 func (c *sqlConn) abortActiveTx() error {
+	unlock := c.detachTxDDLUnlock()
+	defer releaseTxDDLUnlock(unlock)
 	if c.activeTx == nil {
 		c.inReadOnlyTx = false
 		c.txManagedByDriver = false
@@ -678,6 +716,8 @@ func (c *sqlConn) execSQLTxnControl(ctx context.Context, kind sqlTxnControlKind,
 			return nil, fmt.Errorf("%w: COMMIT with no active transaction", ErrTransactionsUnsupported)
 		}
 		tx := c.activeTx
+		unlock := c.detachTxDDLUnlock()
+		defer releaseTxDDLUnlock(unlock)
 		c.clearActiveTx(tx)
 		if err := ctx.Err(); err != nil {
 			_ = tx.Abort()
@@ -694,6 +734,8 @@ func (c *sqlConn) execSQLTxnControl(ctx context.Context, kind sqlTxnControlKind,
 			return nil, fmt.Errorf("%w: ROLLBACK with no active transaction", ErrTransactionsUnsupported)
 		}
 		tx := c.activeTx
+		unlock := c.detachTxDDLUnlock()
+		defer releaseTxDDLUnlock(unlock)
 		c.clearActiveTx(tx)
 		if err := tx.Abort(); err != nil {
 			return nil, err
@@ -718,7 +760,9 @@ func (c *sqlConn) execDMLASTInTx(ctx context.Context, stmt Stmt, args []driver.N
 		return nil, fmt.Errorf("%w: write statements are not permitted in read-only transactions", ErrTransactionsUnsupported)
 	}
 	switch stmt.(type) {
-	case *CreateTableStmt, *DropTableStmt, *CreateIndexStmt:
+	case *CreateTableStmt, *DropTableStmt, *CreateIndexStmt,
+		*DropIndexStmt, *TruncateTableStmt, *AlterTableAddColumnStmt,
+		*CreateViewStmt, *DropViewStmt:
 		return nil, fmt.Errorf("%w: DDL statements are not permitted inside a transaction", ErrTransactionsUnsupported)
 	}
 	if expected := stmtNumParams(stmt); expected >= 0 && len(args) != expected {
@@ -731,6 +775,12 @@ func (c *sqlConn) execDMLASTInTx(ctx context.Context, stmt Stmt, args []driver.N
 
 	switch s := stmt.(type) {
 	case *InsertStmt:
+		if s.Table == reservedViewsCollection {
+			return nil, fmt.Errorf("treedb/sql: cannot INSERT into reserved collection %q", s.Table)
+		}
+		if err := c.acquireTxDDLReadLock(ctx); err != nil {
+			return nil, err
+		}
 		n, err := execInsertInTx(ctx, c.connector.mgr, c.activeTx, &c.stagedTemplateJSON, s, params)
 		if err != nil {
 			return nil, err
@@ -738,6 +788,12 @@ func (c *sqlConn) execDMLASTInTx(ctx context.Context, stmt Stmt, args []driver.N
 		return driver.RowsAffected(n), nil
 
 	case *UpdateStmt:
+		if s.Table == reservedViewsCollection {
+			return nil, fmt.Errorf("treedb/sql: cannot UPDATE reserved collection %q", s.Table)
+		}
+		if err := c.acquireTxDDLReadLock(ctx); err != nil {
+			return nil, err
+		}
 		n, err := execUpdateInTx(ctx, c.connector.mgr, c.activeTx, &c.stagedTemplateJSON, s, params, c.connector.cfg.queryOpts)
 		if err != nil {
 			return nil, err
@@ -745,6 +801,12 @@ func (c *sqlConn) execDMLASTInTx(ctx context.Context, stmt Stmt, args []driver.N
 		return driver.RowsAffected(n), nil
 
 	case *DeleteStmt:
+		if s.Table == reservedViewsCollection {
+			return nil, fmt.Errorf("treedb/sql: cannot DELETE from reserved collection %q", s.Table)
+		}
+		if err := c.acquireTxDDLReadLock(ctx); err != nil {
+			return nil, err
+		}
 		n, err := execDeleteInTx(ctx, c.connector.mgr, c.activeTx, &c.stagedTemplateJSON, s, params, c.connector.cfg.queryOpts)
 		if err != nil {
 			return nil, err
@@ -1298,8 +1360,16 @@ func (c *sqlConn) execQueryASTInTx(ctx context.Context, stmt Stmt, args []driver
 	if err != nil {
 		return nil, err
 	}
+	if sel.HasExtended || sel.From.Name == "" {
+		return nil, fmt.Errorf("%w: extended SELECT (CTEs, subqueries, window functions, outer joins, literal SELECT) is not supported inside a transaction", ErrTransactionsUnsupported)
+	}
 	col, err := c.connector.mgr.OpenCollection(sel.From.Name)
 	if err != nil {
+		if errors.Is(err, collections.ErrCollectionNotFound) {
+			if _, isView, vErr := lookupView(ctx, c.connector.mgr, sel.From.Name); vErr == nil && isView {
+				return nil, fmt.Errorf("%w: views are not supported inside a transaction", ErrTransactionsUnsupported)
+			}
+		}
 		return nil, err
 	}
 	if sel.Explain {
