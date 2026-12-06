@@ -1684,6 +1684,53 @@ func describeSessionStatement(s string) ([]colDesc, bool) {
 	return nil, false
 }
 
+func isUnsupportedSetTxnMode(s string) (string, bool) {
+	var parts []string
+	if toks, err := tokenizeSQL(s); err == nil && len(toks) > 0 {
+		parts = make([]string, 0, len(toks))
+		for _, tok := range toks {
+			parts = append(parts, strings.ToLower(unquoteToken(tok.Raw)))
+		}
+	} else {
+		for _, f := range strings.Fields(s) {
+			if eq := strings.IndexByte(f, '='); eq > 0 {
+				parts = append(parts, strings.ToLower(unquoteToken(f[:eq])))
+				if eq+1 < len(f) {
+					parts = append(parts, strings.ToLower(unquoteToken(f[eq+1:])))
+				}
+			} else {
+				parts = append(parts, strings.ToLower(unquoteToken(f)))
+			}
+		}
+	}
+	if len(parts) < 2 || parts[0] != "set" {
+		return "", false
+	}
+	idx := 1
+	if parts[idx] == "transaction" {
+		return "SET TRANSACTION", true
+	}
+	if parts[idx] == "session" && len(parts) >= 3 && parts[2] == "characteristics" {
+		return "SET SESSION CHARACTERISTICS AS TRANSACTION", true
+	}
+	if parts[idx] == "session" || parts[idx] == "local" {
+		idx++
+	}
+	if idx >= len(parts) {
+		return "", false
+	}
+	switch parts[idx] {
+	case "default_transaction_isolation",
+		"default_transaction_read_only",
+		"default_transaction_deferrable",
+		"transaction_isolation",
+		"transaction_read_only",
+		"transaction_deferrable":
+		return "SET " + parts[idx], true
+	}
+	return "", false
+}
+
 func (c *connHandler) tryHandleSession(s string, sendRowDesc bool, format int16) (bool, error) {
 	fields := strings.Fields(s)
 	if len(fields) == 0 {
@@ -1691,6 +1738,9 @@ func (c *connHandler) tryHandleSession(s string, sendRowDesc bool, format int16)
 	}
 	switch strings.ToUpper(fields[0]) {
 	case "SET":
+		if mode, unsupported := isUnsupportedSetTxnMode(s); unsupported {
+			return true, fmt.Errorf("%w: %s is not supported", tdbsql.ErrTransactionsUnsupported, mode)
+		}
 		// Record simple SET key = val / SET key TO val.
 		if len(fields) >= 3 {
 			key := strings.ToLower(fields[1])
@@ -2191,9 +2241,13 @@ func inferExprOID(e tdbsql.Expr, scope *selectSchemaScope) uint32 {
 		return 0
 	case *tdbsql.CaseExpr:
 		var out uint32
-		merge := func(oid uint32) bool {
-			if oid == 0 {
+		merge := func(branch tdbsql.Expr) bool {
+			if isNullLiteralExpr(branch) {
 				return true
+			}
+			oid := inferExprOID(branch, scope)
+			if oid == 0 {
+				return false
 			}
 			if out == 0 {
 				out = oid
@@ -2209,12 +2263,12 @@ func inferExprOID(e tdbsql.Expr, scope *selectSchemaScope) uint32 {
 			return false
 		}
 		for _, w := range x.Whens {
-			if !merge(inferExprOID(w.Result, scope)) {
+			if !merge(w.Result) {
 				return 0
 			}
 		}
 		if x.Else != nil {
-			if !merge(inferExprOID(x.Else, scope)) {
+			if !merge(x.Else) {
 				return 0
 			}
 		}
@@ -2255,6 +2309,11 @@ func inferExprOID(e tdbsql.Expr, scope *selectSchemaScope) uint32 {
 	default:
 		return 0
 	}
+}
+
+func isNullLiteralExpr(e tdbsql.Expr) bool {
+	lit, ok := e.(*tdbsql.LiteralExpr)
+	return ok && lit.Val.Kind == query.KindNull
 }
 
 func isIntOID(oid uint32) bool {

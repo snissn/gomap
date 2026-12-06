@@ -2304,6 +2304,150 @@ func TestPGWire_SchemalessAggregateBinaryOIDs(t *testing.T) {
 	expectReady(t, c, 'I')
 }
 
+func TestPGWire_RejectUnsupportedSetTransactionModes(t *testing.T) {
+	env := startTestServer(t, Config{DefaultEngine: "row"})
+	c := dialPG(t, "tcp", env.addr, false)
+	defer c.close()
+
+	if res := c.simpleQuery(`CREATE TABLE set_txn_test ENGINE = document WITH (document_format = 'json')`); res.err != nil {
+		t.Fatalf("CREATE TABLE set_txn_test: %v", res.err)
+	}
+
+	// 1) Inside an active transaction, SET TRANSACTION READ ONLY must be rejected with 0A000
+	// and transition the transaction into failed ('E') state until ROLLBACK restores 'I'.
+	if res := c.simpleQuery("BEGIN"); res.err != nil || c.state != 'T' {
+		t.Fatalf("BEGIN failed: err=%v state=%q", res.err, c.state)
+	}
+	res := c.simpleQuery("SET TRANSACTION READ ONLY")
+	if res.err == nil || res.err.Code != SQLStateFeatureNotSupported {
+		t.Fatalf("SET TRANSACTION READ ONLY: expected SQLSTATE %s, got %v", SQLStateFeatureNotSupported, res.err)
+	}
+	if c.state != 'E' {
+		t.Fatalf("SET TRANSACTION READ ONLY: expected failed tx state 'E', got %q", c.state)
+	}
+	if ins := c.simpleQuery(`INSERT INTO set_txn_test (_id, val) VALUES ('1', 'blocked')`); ins.err == nil || ins.err.Code != SQLStateInFailedTxn {
+		t.Fatalf("INSERT after failed SET TRANSACTION: expected SQLSTATE %s, got %v", SQLStateInFailedTxn, ins.err)
+	}
+	if rb := c.simpleQuery("ROLLBACK"); rb.err != nil || c.state != 'I' {
+		t.Fatalf("ROLLBACK failed: err=%v state=%q", rb.err, c.state)
+	}
+
+	// 2) Transaction-mode SET statements outside an active transaction must fail closed with 0A000 and remain idle.
+	rejected := []string{
+		"SET TRANSACTION READ ONLY",
+		"SET TRANSACTION ISOLATION LEVEL SERIALIZABLE",
+		"SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY",
+		"SET default_transaction_isolation = 'serializable'",
+		"SET default_transaction_isolation='serializable'",
+		"SET default_transaction_read_only = on",
+		"SET default_transaction_deferrable = on",
+		"SET transaction_isolation = 'serializable'",
+		"SET transaction_read_only = on",
+		"SET transaction_deferrable = on",
+		"SET LOCAL transaction_read_only = on",
+		"SET SESSION default_transaction_isolation TO 'serializable'",
+	}
+	for _, stmt := range rejected {
+		r := c.simpleQuery(stmt)
+		if r.err == nil || r.err.Code != SQLStateFeatureNotSupported {
+			t.Fatalf("%q: expected SQLSTATE %s, got %v", stmt, SQLStateFeatureNotSupported, r.err)
+		}
+		if c.state != 'I' {
+			t.Fatalf("%q: expected idle state 'I', got %q", stmt, c.state)
+		}
+	}
+
+	// 3) Standard client handshake SET commands must continue to succeed.
+	allowed := []string{
+		"SET client_encoding = 'UTF8'",
+		"SET application_name = 'pgwire-test'",
+		"SET extra_float_digits = 3",
+		"SET DateStyle = 'ISO, MDY'",
+		"SET TimeZone = 'UTC'",
+		"SET search_path = public",
+		"SET statement_timeout = 0",
+	}
+	for _, stmt := range allowed {
+		if r := c.simpleQuery(stmt); r.err != nil || c.state != 'I' {
+			t.Fatalf("%q: expected success in 'I', got err=%v state=%q", stmt, r.err, c.state)
+		}
+	}
+}
+
+func TestPGWire_SchemalessCaseBinaryOIDFallback(t *testing.T) {
+	env := startTestServer(t, Config{DefaultEngine: "row"})
+	c := dialPG(t, "tcp", env.addr, false)
+	defer c.close()
+
+	if res := c.simpleQuery(`CREATE TABLE probe ENGINE = document`); res.err != nil {
+		t.Fatalf("CREATE TABLE probe: %v", res.err)
+	}
+	if res := c.simpleQuery(`INSERT INTO probe (_id, n, label) VALUES ('p1', 2, 'hello')`); res.err != nil {
+		t.Fatalf("INSERT probe: %v", res.err)
+	}
+
+	// CASE with a known int branch and an unknown schemaless column branch must fall back
+	// to OIDText (25) rather than advertising OIDInt8 (20) for raw string bytes.
+	c.writeParse("case_unknown", `SELECT CASE WHEN n = 1 THEN 0 ELSE label END FROM probe`, nil)
+	c.writeBind("", "case_unknown", nil, nil, []int16{FormatBinary})
+	c.writeDescribe('P', "")
+	c.writeExecute("", 0)
+	c.writeSync()
+
+	expectMsg(t, c, respParseComplete)
+	expectMsg(t, c, respBindComplete)
+
+	typ, payload, err := c.readMsg()
+	if err != nil || typ != respRowDescription {
+		t.Fatalf("case_unknown: expected RowDescription, got %q %v", typ, err)
+	}
+	cols := parseRowDescription(payload)
+	if len(cols) != 1 || cols[0].OID != OIDText || cols[0].Format != FormatBinary {
+		t.Fatalf("case_unknown: RowDescription = %+v, want single OIDText(%d) FormatBinary", cols, OIDText)
+	}
+
+	typ, payload, err = c.readMsg()
+	if err != nil || typ != respDataRow {
+		t.Fatalf("case_unknown: expected DataRow, got %q %v", typ, err)
+	}
+	row := parseDataRow(payload)
+	if len(row) != 1 || string(row[0]) != "hello" {
+		t.Fatalf("case_unknown: DataRow = %q (%x), want %q", row, row, "hello")
+	}
+	expectCommandComplete(t, c, "SELECT 1")
+	expectReady(t, c, 'I')
+
+	// Explicit NULL literal branch must still be ignored so known arms retain OIDInt8 (20).
+	c.writeParse("case_null", `SELECT CASE WHEN n = 2 THEN 42 ELSE NULL END FROM probe`, nil)
+	c.writeBind("", "case_null", nil, nil, []int16{FormatBinary})
+	c.writeDescribe('P', "")
+	c.writeExecute("", 0)
+	c.writeSync()
+
+	expectMsg(t, c, respParseComplete)
+	expectMsg(t, c, respBindComplete)
+
+	typ, payload, err = c.readMsg()
+	if err != nil || typ != respRowDescription {
+		t.Fatalf("case_null: expected RowDescription, got %q %v", typ, err)
+	}
+	cols = parseRowDescription(payload)
+	if len(cols) != 1 || cols[0].OID != OIDInt8 || cols[0].Format != FormatBinary {
+		t.Fatalf("case_null: RowDescription = %+v, want single OIDInt8(%d) FormatBinary", cols, OIDInt8)
+	}
+
+	typ, payload, err = c.readMsg()
+	if err != nil || typ != respDataRow {
+		t.Fatalf("case_null: expected DataRow, got %q %v", typ, err)
+	}
+	row = parseDataRow(payload)
+	if len(row) != 1 || len(row[0]) != 8 || int64(binary.BigEndian.Uint64(row[0])) != 42 {
+		t.Fatalf("case_null: DataRow = %x, want big-endian int64 42", row)
+	}
+	expectCommandComplete(t, c, "SELECT 1")
+	expectReady(t, c, 'I')
+}
+
 // --- 7. Benchmarks ---
 
 func setupBenchTable(b *testing.B, rows int64) (*testEnv, *pgClient) {
