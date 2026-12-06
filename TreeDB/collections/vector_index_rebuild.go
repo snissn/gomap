@@ -1348,14 +1348,10 @@ func columnVectorGraphRowsFromTypedColumnSnapshotWithRoots(c *Collection, rootDi
 			if normErr := validateCosineNormalizedF32V1Canonical(vector, def.Dimensions); normErr != nil {
 				return nil, nil, false, fmt.Errorf("collections: column_graph rebuild document id %q: %w", string(id), normErr)
 			}
-		} else if def.Metric == VectorMetricCosine {
-			var normErr error
-			invNorm, normErr = columnVectorGraphInvNorm(vector)
-			if normErr != nil {
-				return nil, nil, false, fmt.Errorf("collections: column_graph rebuild document id %q: %w", string(id), normErr)
-			}
 		} else {
-			if normErr := validateFloat32Vector(vector); normErr != nil {
+			var normErr error
+			invNorm, normErr = columnVectorGraphInvNormForMetric(def.Metric, vector)
+			if normErr != nil {
 				return nil, nil, false, fmt.Errorf("collections: column_graph rebuild document id %q: %w", string(id), normErr)
 			}
 		}
@@ -1653,14 +1649,10 @@ func (c *Collection) columnVectorGraphRowsFromCatalogSnapshot(snap *backenddb.Sn
 			if err := validateCosineNormalizedF32V1Canonical(vector, def.Dimensions); err != nil {
 				return false, fmt.Errorf("collections: column_graph rebuild document id %q: %w", string(record.ID), err)
 			}
-		} else if def.Metric == VectorMetricCosine {
-			var err error
-			invNorm, err = columnVectorGraphInvNorm(vector)
-			if err != nil {
-				return false, fmt.Errorf("collections: column_graph rebuild document id %q: %w", string(record.ID), err)
-			}
 		} else {
-			if err := validateFloat32Vector(vector); err != nil {
+			var err error
+			invNorm, err = columnVectorGraphInvNormForMetric(def.Metric, vector)
+			if err != nil {
 				return false, fmt.Errorf("collections: column_graph rebuild document id %q: %w", string(record.ID), err)
 			}
 		}
@@ -1721,6 +1713,69 @@ func columnVectorGraphInvNorm(vector []float32) (float32, error) {
 		return 0, errColumnVectorGraphInvNormOutOfRange
 	}
 	return float32(invNorm), nil
+}
+
+// columnVectorGraphInvNormForMetric computes 1/||v|| for any supported vector
+// metric. Cosine requires a strictly positive finite norm; L2 and InnerProduct
+// allow zero vectors and encode them with invNorm == 0.
+func columnVectorGraphInvNormForMetric(metric VectorMetric, vector []float32) (float32, error) {
+	if metric == VectorMetricCosine {
+		return columnVectorGraphInvNorm(vector)
+	}
+	if len(vector) == 0 {
+		return 0, errColumnVectorGraphInvNormEmpty
+	}
+	var sum float64
+	for i, v := range vector {
+		f := float64(v)
+		if math.IsNaN(f) || math.IsInf(f, 0) {
+			return 0, fmt.Errorf("vector[%d] is not finite: %w", i, errColumnVectorGraphInvNormValueNotFinite)
+		}
+		sum += f * f
+	}
+	if sum == 0 {
+		return 0, nil
+	}
+	if math.IsNaN(sum) || math.IsInf(sum, 0) {
+		return 0, errColumnVectorGraphInvNormNormInvalid
+	}
+	invNorm := 1 / math.Sqrt(sum)
+	if invNorm > math.MaxFloat32 || math.IsNaN(invNorm) || math.IsInf(invNorm, 0) {
+		return 0, errColumnVectorGraphInvNormOutOfRange
+	}
+	return float32(invNorm), nil
+}
+
+// columnVectorGraphQueryNormDecomposition computes (1/||q||, ||q||, ||q||^2) for
+// quantized norm-decomposition scoring. Cosine requires ||q|| > 0; L2 and
+// InnerProduct allow zero queries (returning 0, 0, 0, nil).
+func columnVectorGraphQueryNormDecomposition(metric VectorMetric, query []float32) (queryInvNorm float32, queryNorm float64, queryNormSq float64, err error) {
+	if len(query) == 0 {
+		return 0, 0, 0, errColumnVectorGraphInvNormEmpty
+	}
+	var sum float64
+	for i, v := range query {
+		f := float64(v)
+		if math.IsNaN(f) || math.IsInf(f, 0) {
+			return 0, 0, 0, fmt.Errorf("vector[%d] is not finite: %w", i, errColumnVectorGraphInvNormValueNotFinite)
+		}
+		sum += f * f
+	}
+	if sum == 0 {
+		if metric == VectorMetricCosine {
+			return 0, 0, 0, errColumnVectorGraphInvNormNormInvalid
+		}
+		return 0, 0, 0, nil
+	}
+	if math.IsNaN(sum) || math.IsInf(sum, 0) {
+		return 0, 0, 0, errColumnVectorGraphInvNormNormInvalid
+	}
+	norm := math.Sqrt(sum)
+	invNorm := 1 / norm
+	if invNorm > math.MaxFloat32 || math.IsNaN(invNorm) || math.IsInf(invNorm, 0) {
+		return 0, 0, 0, errColumnVectorGraphInvNormOutOfRange
+	}
+	return float32(invNorm), norm, sum, nil
 }
 
 func buildColumnVectorGraphAdjacency(rows []columnVectorGraphAssetRow, def VectorIndexDefinition) error {

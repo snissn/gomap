@@ -177,7 +177,7 @@ func (r *columnVectorGraphPhysicalRowReader) SearchCosineScalarU8PreparedTravers
 	if scratch == nil {
 		return nil, columnVectorGraphNativeSearchStats{}, fmt.Errorf("collections: column_graph %q: %w", r.def.Name, errColumnVectorGraphNativeSearchScratchRequired)
 	}
-	queryInvNorm, err := columnVectorGraphInvNorm(query)
+	queryInvNorm, err := columnVectorGraphInvNormForMetric(r.def.Metric, query)
 	if err != nil {
 		return nil, columnVectorGraphNativeSearchStats{}, fmt.Errorf("collections: column_graph %q query norm: %w: %w", r.def.Name, errColumnVectorGraphNativeSearchQueryNormInvalid, err)
 	}
@@ -249,7 +249,7 @@ func (r *columnVectorGraphPhysicalRowReader) SearchCosineScalarU8PreparedTravers
 	}
 	var results []columnVectorGraphNativeSearchResult
 	var stats columnVectorGraphNativeSearchStats
-	if columnHNSWPreparedScalarU8RawDotTraversalEnabled {
+	if columnHNSWPreparedScalarU8RawDotTraversalEnabled && r.def.Metric == VectorMetricCosine {
 		results, stats, err = pack.searchCosinePreparedRawDotTraversal(query, packOpts, scratch, &scratch.preparedScalarU8Plane)
 	} else {
 		results, stats, err = pack.searchCosinePreparedScorePlane(query, packOpts, scratch, &scratch.preparedScalarU8Plane)

@@ -593,7 +593,7 @@ func prepareColumnVectorGraphScalarU8AlphaPayload(collection string, base Column
 }
 
 func prepareColumnVectorGraphRabitQQuantizedCodesPayload(collection string, base ColumnStoreConfig, def VectorIndexDefinition, q QuantizedVectorIndexDefinition, partID uint64, rows []columnVectorGraphAssetRow) ([]byte, ColumnStoreConfig, error) {
-	if def.Metric != VectorMetricCosine {
+	if _, err := normalizeVectorMetric(def.Metric); err != nil {
 		return nil, ColumnStoreConfig{}, fmt.Errorf("collections: column_graph quantized index %q metric %q is unsupported for rabitq_1bit", q.Name, def.Metric)
 	}
 	sourceCfg, err := columnVectorGraphQuantizedCodesColumnStoreConfig(collection, base, def, q)
@@ -624,9 +624,21 @@ func prepareColumnVectorGraphRabitQQuantizedCodesPayload(collection string, base
 	qdpInv := make([]float32, rowCount)
 	var ws rabitq.Workspace
 	var codeScratch []byte
+	var zeroUnitFallback []float32
 	for rowIdx, row := range rows {
 		primaryIDs[rowIdx] = int64(rowIdx)
-		encoded, err := plan.Encode(codeScratch, row.Vector, &ws)
+		vec := row.Vector
+		if def.Metric != VectorMetricCosine && len(vec) == def.Dimensions && vectorNormSquared(vec) == 0 {
+			if err := validateFloat32Vector(vec); err != nil {
+				return nil, ColumnStoreConfig{}, fmt.Errorf("collections: column_graph quantized index %q rabitq_1bit row %d encode: %w", q.Name, rowIdx, err)
+			}
+			if zeroUnitFallback == nil {
+				zeroUnitFallback = make([]float32, def.Dimensions)
+				zeroUnitFallback[0] = 1
+			}
+			vec = zeroUnitFallback
+		}
+		encoded, err := plan.Encode(codeScratch, vec, &ws)
 		if err != nil {
 			return nil, ColumnStoreConfig{}, fmt.Errorf("collections: column_graph quantized index %q rabitq_1bit row %d encode: %w", q.Name, rowIdx, err)
 		}
@@ -710,7 +722,7 @@ func prepareColumnVectorGraphRabitQQuantizedCodesPayload(collection string, base
 }
 
 func prepareColumnVectorGraphBRQQuantizedCodesPayload(collection string, base ColumnStoreConfig, def VectorIndexDefinition, q QuantizedVectorIndexDefinition, partID uint64, rows []columnVectorGraphAssetRow) ([]byte, ColumnStoreConfig, error) {
-	if def.Metric != VectorMetricCosine {
+	if _, err := normalizeVectorMetric(def.Metric); err != nil {
 		return nil, ColumnStoreConfig{}, fmt.Errorf("collections: column_graph quantized index %q metric %q is unsupported for brq_1bit", q.Name, def.Metric)
 	}
 	sourceCfg, err := columnVectorGraphQuantizedCodesColumnStoreConfig(collection, base, def, q)
@@ -741,9 +753,21 @@ func prepareColumnVectorGraphBRQQuantizedCodesPayload(collection string, base Co
 	qdpInv := make([]float32, rowCount)
 	var ws brq.Workspace
 	var codeScratch []byte
+	var zeroUnitFallback []float32
 	for rowIdx, row := range rows {
 		primaryIDs[rowIdx] = int64(rowIdx)
-		encoded, err := plan.Encode(codeScratch, row.Vector, &ws)
+		vec := row.Vector
+		if def.Metric != VectorMetricCosine && len(vec) == def.Dimensions && vectorNormSquared(vec) == 0 {
+			if err := validateFloat32Vector(vec); err != nil {
+				return nil, ColumnStoreConfig{}, fmt.Errorf("collections: column_graph quantized index %q brq_1bit row %d encode: %w", q.Name, rowIdx, err)
+			}
+			if zeroUnitFallback == nil {
+				zeroUnitFallback = make([]float32, def.Dimensions)
+				zeroUnitFallback[0] = 1
+			}
+			vec = zeroUnitFallback
+		}
+		encoded, err := plan.Encode(codeScratch, vec, &ws)
 		if err != nil {
 			return nil, ColumnStoreConfig{}, fmt.Errorf("collections: column_graph quantized index %q brq_1bit row %d encode: %w", q.Name, rowIdx, err)
 		}
@@ -1086,17 +1110,31 @@ func buildColumnVectorGraphScalarU8CodesWithAlpha(def VectorIndexDefinition, row
 			return nil, fmt.Errorf("collections: column_graph quantized asset row %d vector dimensions=%d want %d", rowIdx, len(row.Vector), def.Dimensions)
 		}
 		canonicalCosine := vectorIndexUsesCosineNormalizedF32V1(def)
+		invNorm := row.InvNorm
 		if canonicalCosine {
 			if err := validateCosineNormalizedF32V1Canonical(row.Vector, def.Dimensions); err != nil {
 				return nil, fmt.Errorf("collections: column_graph quantized asset row %d: %w", rowIdx, err)
 			}
-		} else if def.Metric == VectorMetricCosine && (row.InvNorm <= 0 || math.IsNaN(float64(row.InvNorm)) || math.IsInf(float64(row.InvNorm), 0)) {
-			return nil, fmt.Errorf("collections: column_graph quantized asset row %d inverse norm is invalid", rowIdx)
+		} else if def.Metric == VectorMetricCosine {
+			if invNorm <= 0 || math.IsNaN(float64(invNorm)) || math.IsInf(float64(invNorm), 0) {
+				return nil, fmt.Errorf("collections: column_graph quantized asset row %d inverse norm is invalid", rowIdx)
+			}
+		} else {
+			if math.IsNaN(float64(invNorm)) || math.IsInf(float64(invNorm), 0) || invNorm < 0 {
+				return nil, fmt.Errorf("collections: column_graph quantized asset row %d inverse norm is invalid", rowIdx)
+			}
+			if invNorm == 0 && vectorNormSquared(row.Vector) > 0 {
+				computed, normErr := columnVectorGraphInvNormForMetric(def.Metric, row.Vector)
+				if normErr != nil {
+					return nil, fmt.Errorf("collections: column_graph quantized asset row %d inverse norm: %w", rowIdx, normErr)
+				}
+				invNorm = computed
+			}
 		}
 		for _, value := range row.Vector {
 			codeValue := value
-			if def.Metric == VectorMetricCosine && !canonicalCosine {
-				codeValue *= row.InvNorm
+			if !canonicalCosine {
+				codeValue *= invNorm
 			}
 			if len(metadata.Alphas) != 0 {
 				codeValue /= alpha
@@ -1114,7 +1152,7 @@ func buildColumnVectorGraphScalarU8AlphaMetadata(def VectorIndexDefinition, q Qu
 	if q.Codec != QuantizedVectorCodecScalarU8 || q.Version != 1 || scalarU8CalibrationIsLegacy(q) {
 		return columnVectorGraphScalarU8AlphaMetadata{}, fmt.Errorf("collections: column_graph quantized index %q has no scalar_u8 alpha metadata", q.Name)
 	}
-	if def.Metric != VectorMetricCosine {
+	if _, err := normalizeVectorMetric(def.Metric); err != nil {
 		return columnVectorGraphScalarU8AlphaMetadata{}, fmt.Errorf("collections: column_graph quantized index %q scalar_u8 alpha metric %q is unsupported", q.Name, def.Metric)
 	}
 	if def.Dimensions <= 0 {
@@ -1196,11 +1234,25 @@ func computeColumnVectorGraphScalarU8GranuleAlpha(def VectorIndexDefinition, q Q
 		if len(row.Vector) != def.Dimensions {
 			return 0, fmt.Errorf("row %d vector dimensions=%d want %d", rowIdx, len(row.Vector), def.Dimensions)
 		}
-		if row.InvNorm <= 0 || math.IsNaN(float64(row.InvNorm)) || math.IsInf(float64(row.InvNorm), 0) {
-			return 0, fmt.Errorf("row %d inverse norm is invalid", rowIdx)
+		invNorm := row.InvNorm
+		if def.Metric == VectorMetricCosine {
+			if invNorm <= 0 || math.IsNaN(float64(invNorm)) || math.IsInf(float64(invNorm), 0) {
+				return 0, fmt.Errorf("row %d inverse norm is invalid", rowIdx)
+			}
+		} else {
+			if math.IsNaN(float64(invNorm)) || math.IsInf(float64(invNorm), 0) || invNorm < 0 {
+				return 0, fmt.Errorf("row %d inverse norm is invalid", rowIdx)
+			}
+			if invNorm == 0 && vectorNormSquared(row.Vector) > 0 {
+				computed, normErr := columnVectorGraphInvNormForMetric(def.Metric, row.Vector)
+				if normErr != nil {
+					return 0, fmt.Errorf("row %d inverse norm: %w", rowIdx, normErr)
+				}
+				invNorm = computed
+			}
 		}
 		for _, value := range row.Vector {
-			normalized := float64(value) * float64(row.InvNorm)
+			normalized := float64(value) * float64(invNorm)
 			if math.IsNaN(normalized) || math.IsInf(normalized, 0) {
 				return 0, fmt.Errorf("row %d normalized coordinate is not finite", rowIdx)
 			}
@@ -1241,6 +1293,9 @@ func computeColumnVectorGraphScalarU8GranuleAlpha(def VectorIndexDefinition, q Q
 	}
 	alpha := float32(alpha64)
 	if !validColumnVectorGraphScalarU8Alpha(alpha) {
+		if def.Metric != VectorMetricCosine && maxAbs == 0 {
+			return 1, nil
+		}
 		return 0, fmt.Errorf("computed alpha=%v is not positive finite", alpha)
 	}
 	return alpha, nil

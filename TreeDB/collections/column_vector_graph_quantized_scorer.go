@@ -95,11 +95,15 @@ func (s *columnVectorGraphQuantizedScorer) scoreOrdinals(ordinals []int, dst []f
 }
 
 type columnVectorGraphScalarU8QuantizedScorer struct {
-	indexName   string
-	dims        int
-	codeRows    quantizedasset.CodeRowView
-	codePayload []byte
-	codeSums    []uint32
+	indexName     string
+	metric        VectorMetric
+	dims          int
+	queryNorm     float64
+	queryNormSq   float64
+	invNormValues []float32
+	codeRows      quantizedasset.CodeRowView
+	codePayload   []byte
+	codeSums      []uint32
 	// centeredQuery aliases caller-owned search scratch.
 	centeredQuery vectorops.ScalarU8CenteredQuery
 	// alphaLookup is non-nil only for scalar_u8 per_granule_alpha scoring.
@@ -109,6 +113,79 @@ type columnVectorGraphScalarU8QuantizedScorer struct {
 	// alpha granule. It aliases caller-owned scratch and is valid for the
 	// lifetime of the prepared search using that scratch.
 	alphaScoreScales []float64
+}
+
+func quantizedMetricScoreFromCosine(metric VectorMetric, cosEst, queryNorm, queryNormSq float64, invNorm float32) (float64, bool) {
+	if metric == VectorMetricCosine {
+		return cosEst, true
+	}
+	if math.IsNaN(cosEst) || math.IsInf(cosEst, 0) || math.IsNaN(float64(invNorm)) || math.IsInf(float64(invNorm), 0) || invNorm < 0 {
+		return 0, false
+	}
+	switch metric {
+	case VectorMetricInnerProduct:
+		if queryNorm == 0 || invNorm == 0 {
+			return 0, true
+		}
+		score := queryNorm * (1.0 / float64(invNorm)) * cosEst
+		if math.IsNaN(score) || math.IsInf(score, 0) {
+			return 0, false
+		}
+		return score, true
+	case VectorMetricL2:
+		if invNorm == 0 {
+			score := -queryNormSq
+			if math.IsNaN(score) || math.IsInf(score, 0) {
+				return 0, false
+			}
+			return score, true
+		}
+		vNorm := 1.0 / float64(invNorm)
+		vNormSq := vNorm * vNorm
+		if queryNorm == 0 {
+			score := -vNormSq
+			if math.IsNaN(score) || math.IsInf(score, 0) {
+				return 0, false
+			}
+			return score, true
+		}
+		l2Sq := queryNormSq + vNormSq - 2.0*queryNorm*vNorm*cosEst
+		if l2Sq < 0 {
+			l2Sq = 0
+		}
+		score := -l2Sq
+		if math.IsNaN(score) || math.IsInf(score, 0) {
+			return 0, false
+		}
+		return score, true
+	default:
+		return 0, false
+	}
+}
+
+func (r *columnVectorGraphPhysicalRowReader) quantizedInvNormValues(mode columnVectorGraphNativeSearchQueryMode, indexName string) ([]float32, error) {
+	if r == nil || r.def.Metric == VectorMetricCosine {
+		return nil, nil
+	}
+	source := r.invNormSource
+	if source == nil {
+		return nil, fmt.Errorf("%w: %w: column_graph %q query_mode=%s quantized index %q metric %q requires inv_norm state source", ErrVectorIndexSearchUnavailable, errColumnVectorGraphQuantizedAssetMissing, r.def.Name, mode.String(), indexName, r.def.Metric)
+	}
+	if source.closed || (source.handle != nil && source.handle.Released()) {
+		return nil, fmt.Errorf("%w: %w: column_graph %q query_mode=%s quantized index %q inv_norm state source is closed", ErrVectorIndexSearchUnavailable, errColumnVectorGraphQuantizedAssetClosed, r.def.Name, mode.String(), indexName)
+	}
+	if source.rows != r.RowCount() || len(source.values) != r.RowCount() {
+		return nil, fmt.Errorf("%w: %w: column_graph %q query_mode=%s quantized index %q inv_norm rows=%d want graph rows=%d", ErrVectorIndexSearchUnavailable, errColumnVectorGraphQuantizedAssetStale, r.def.Name, mode.String(), indexName, len(source.values), r.RowCount())
+	}
+	return source.values, nil
+}
+
+func columnVectorGraphQuantizedZeroUnitQuery(dims int) []float32 {
+	unit := make([]float32, dims)
+	if dims > 0 {
+		unit[0] = 1
+	}
+	return unit
 }
 
 func (r *columnVectorGraphPhysicalRowReader) prepareScalarU8QuantizedScorer(mode columnVectorGraphNativeSearchQueryMode, indexName string, query []float32, queryInvNorm float32, scratch *columnVectorGraphNativeSearchScratch) (columnVectorGraphScalarU8QuantizedScorer, error) {
@@ -135,7 +212,7 @@ func (r *columnVectorGraphPhysicalRowReader) prepareScalarU8QuantizedScorer(mode
 	if qdef.Codec != QuantizedVectorCodecScalarU8 || qdef.Version != 1 {
 		return columnVectorGraphScalarU8QuantizedScorer{}, fmt.Errorf("%w: %w: column_graph %q quantized index %q codec/version=(%q,%d) is not scalar_u8 v1", ErrVectorIndexSearchUnavailable, errColumnVectorGraphQuantizedAssetInvalid, r.def.Name, indexName, qdef.Codec, qdef.Version)
 	}
-	if r.def.Metric != VectorMetricCosine {
+	if _, err := normalizeVectorMetric(r.def.Metric); err != nil {
 		return columnVectorGraphScalarU8QuantizedScorer{}, fmt.Errorf("%w: %w: column_graph %q quantized index %q metric %q is unsupported for scalar_u8 scorer", ErrVectorIndexSearchUnavailable, errColumnVectorGraphQuantizedAssetInvalid, r.def.Name, indexName, r.def.Metric)
 	}
 	if len(query) != r.def.Dimensions {
@@ -143,6 +220,22 @@ func (r *columnVectorGraphPhysicalRowReader) prepareScalarU8QuantizedScorer(mode
 	}
 	if scratch == nil {
 		return columnVectorGraphScalarU8QuantizedScorer{}, fmt.Errorf("collections: column_graph %q: %w", r.def.Name, errColumnVectorGraphNativeSearchScratchRequired)
+	}
+	var queryNorm, queryNormSq float64
+	var invNormValues []float32
+	if r.def.Metric != VectorMetricCosine {
+		derivedInvNorm, qNorm, qNormSq, normErr := columnVectorGraphQueryNormDecomposition(r.def.Metric, query)
+		if normErr != nil {
+			return columnVectorGraphScalarU8QuantizedScorer{}, fmt.Errorf("collections: column_graph %q query norm: %w: %w", r.def.Name, errColumnVectorGraphNativeSearchQueryNormInvalid, normErr)
+		}
+		queryInvNorm = derivedInvNorm
+		queryNorm = qNorm
+		queryNormSq = qNormSq
+		var invErr error
+		invNormValues, invErr = r.quantizedInvNormValues(mode, indexName)
+		if invErr != nil {
+			return columnVectorGraphScalarU8QuantizedScorer{}, invErr
+		}
 	}
 	prepared := status.Prepared
 	if prepared.Rows() != r.RowCount() {
@@ -172,10 +265,14 @@ func (r *columnVectorGraphPhysicalRowReader) prepareScalarU8QuantizedScorer(mode
 		if err := alphaLookup.validateForScoring(r.RowCount()); err != nil {
 			return columnVectorGraphScalarU8QuantizedScorer{}, fmt.Errorf("%w: column_graph %q query_mode=%s quantized index %q scalar_u8 alpha metadata unavailable: %w", ErrVectorIndexSearchUnavailable, r.def.Name, mode.String(), indexName, err)
 		}
-		var alphaErr error
-		queryAlpha, alphaErr = columnVectorGraphScalarU8QueryAlpha(qdef, query, queryInvNorm, scratch)
-		if alphaErr != nil {
-			return columnVectorGraphScalarU8QuantizedScorer{}, fmt.Errorf("%w: %w: column_graph %q query_mode=%s quantized index %q scalar_u8 query alpha: %v", ErrVectorIndexSearchUnavailable, errColumnVectorGraphQuantizedAssetInvalid, r.def.Name, mode.String(), indexName, alphaErr)
+		if r.def.Metric != VectorMetricCosine && queryNorm == 0 {
+			queryAlpha = 1
+		} else {
+			var alphaErr error
+			queryAlpha, alphaErr = columnVectorGraphScalarU8QueryAlpha(qdef, query, queryInvNorm, scratch)
+			if alphaErr != nil {
+				return columnVectorGraphScalarU8QuantizedScorer{}, fmt.Errorf("%w: %w: column_graph %q query_mode=%s quantized index %q scalar_u8 query alpha: %v", ErrVectorIndexSearchUnavailable, errColumnVectorGraphQuantizedAssetInvalid, r.def.Name, mode.String(), indexName, alphaErr)
+			}
 		}
 		scratch.quantizedScalarU8AlphaScales = ensureColumnVectorGraphNativeFloat64Scratch(scratch.quantizedScalarU8AlphaScales, alphaLookup.granules)
 		if !prepareColumnVectorGraphScalarU8AlphaScoreScales(scratch.quantizedScalarU8AlphaScales[:alphaLookup.granules], alphaLookup, queryAlpha) {
@@ -216,7 +313,7 @@ func (r *columnVectorGraphPhysicalRowReader) prepareScalarU8QuantizedScorer(mode
 	if alphaLookup != nil {
 		alphaScoreScales = scratch.quantizedScalarU8AlphaScales[:alphaLookup.granules]
 	}
-	return columnVectorGraphScalarU8QuantizedScorer{indexName: indexName, dims: r.def.Dimensions, codeRows: codeRows, codePayload: codePayload, codeSums: status.ScalarU8CodeSums, centeredQuery: centeredQuery, alphaLookup: alphaLookup, queryAlpha: queryAlpha, alphaScoreScales: alphaScoreScales}, nil
+	return columnVectorGraphScalarU8QuantizedScorer{indexName: indexName, metric: r.def.Metric, dims: r.def.Dimensions, queryNorm: queryNorm, queryNormSq: queryNormSq, invNormValues: invNormValues, codeRows: codeRows, codePayload: codePayload, codeSums: status.ScalarU8CodeSums, centeredQuery: centeredQuery, alphaLookup: alphaLookup, queryAlpha: queryAlpha, alphaScoreScales: alphaScoreScales}, nil
 }
 
 func (s *columnVectorGraphScalarU8QuantizedScorer) scoreOrdinal(ordinal int, scratch *columnVectorGraphNativeSearchScratch, stats *columnVectorGraphNativeSearchStats) (float64, error) {
@@ -263,6 +360,9 @@ func (s *columnVectorGraphScalarU8QuantizedScorer) validatePrepared() error {
 	}
 	if len(s.codeSums) != 0 && len(s.codeSums) != s.codeRows.Rows() {
 		return fmt.Errorf("%w: column_graph quantized scalar_u8 scorer code sums are unavailable", ErrVectorIndexSearchUnavailable)
+	}
+	if s.metric != VectorMetricCosine && len(s.invNormValues) != s.codeRows.Rows() {
+		return fmt.Errorf("%w: column_graph quantized scalar_u8 scorer inv_norm state is unavailable", ErrVectorIndexSearchUnavailable)
 	}
 	if s.alphaLookup != nil {
 		if !validColumnVectorGraphScalarU8Alpha(s.queryAlpha) || !s.alphaLookup.validShapeForRows(s.codeRows.Rows()) {
@@ -318,16 +418,16 @@ func (s *columnVectorGraphScalarU8QuantizedScorer) scoreRowIDsPrepared(rowIDs []
 	if err != nil {
 		return dst[:0], err
 	}
-	if s.alphaLookup == nil {
+	if s.alphaLookup == nil && s.metric == VectorMetricCosine {
 		for i, dot := range dots {
 			dst[i] = scalarU8QuantizedCosineScoreFromDot(dot)
 		}
 		return dst, nil
 	}
 	for i, dot := range dots {
-		score, ok := s.scoreAlphaFromDotRowID(dot, rowIDs[i])
+		score, ok := s.scoreFromDotRowID(dot, rowIDs[i])
 		if !ok {
-			return dst[:0], fmt.Errorf("%w: column_graph quantized index %q scalar_u8 alpha row_id=%d unavailable", ErrVectorIndexSearchUnavailable, s.indexName, rowIDs[i])
+			return dst[:0], fmt.Errorf("%w: column_graph quantized index %q scalar_u8 row_id=%d unavailable", ErrVectorIndexSearchUnavailable, s.indexName, rowIDs[i])
 		}
 		dst[i] = score
 	}
@@ -335,10 +435,26 @@ func (s *columnVectorGraphScalarU8QuantizedScorer) scoreRowIDsPrepared(rowIDs []
 }
 
 func (s *columnVectorGraphScalarU8QuantizedScorer) scoreFromDotRowID(dot int64, rowID uint32) (float64, bool) {
-	if s == nil || s.alphaLookup == nil {
+	if s == nil {
 		return scalarU8QuantizedCosineScoreFromDot(dot), true
 	}
-	return s.scoreAlphaFromDotRowID(dot, rowID)
+	var cosEst float64
+	if s.alphaLookup == nil {
+		cosEst = scalarU8QuantizedCosineScoreFromDot(dot)
+	} else {
+		var ok bool
+		cosEst, ok = s.scoreAlphaFromDotRowID(dot, rowID)
+		if !ok {
+			return 0, false
+		}
+	}
+	if s.metric == VectorMetricCosine {
+		return cosEst, true
+	}
+	if int(rowID) < 0 || int(rowID) >= len(s.invNormValues) {
+		return 0, false
+	}
+	return quantizedMetricScoreFromCosine(s.metric, cosEst, s.queryNorm, s.queryNormSq, s.invNormValues[rowID])
 }
 
 func (s *columnVectorGraphScalarU8QuantizedScorer) scoreAlphaFromDotRowID(dot int64, rowID uint32) (float64, bool) {
@@ -607,7 +723,7 @@ func (s *columnVectorGraphScalarU8QuantizedScorer) scoreGreedyBestRowIDsPrevalid
 		return best, bestScore, false, err
 	}
 	changed := false
-	if s.alphaLookup == nil {
+	if s.alphaLookup == nil && s.metric == VectorMetricCosine {
 		for i, rowID := range rowIDs {
 			neighborOrdinal := int(rowID)
 			score := scalarU8QuantizedCosineScoreFromDot(dots[i])
@@ -624,9 +740,9 @@ func (s *columnVectorGraphScalarU8QuantizedScorer) scoreGreedyBestRowIDsPrevalid
 	}
 	for i, rowID := range rowIDs {
 		neighborOrdinal := int(rowID)
-		score, ok := s.scoreAlphaFromDotRowID(dots[i], rowID)
+		score, ok := s.scoreFromDotRowID(dots[i], rowID)
 		if !ok {
-			return best, bestScore, false, fmt.Errorf("%w: column_graph quantized index %q scalar_u8 alpha row_id=%d unavailable", ErrVectorIndexSearchUnavailable, s.indexName, rowID)
+			return best, bestScore, false, fmt.Errorf("%w: column_graph quantized index %q scalar_u8 row_id=%d unavailable", ErrVectorIndexSearchUnavailable, s.indexName, rowID)
 		}
 		if score > bestScore || (score == bestScore && neighborOrdinal < best) {
 			best = neighborOrdinal
@@ -649,7 +765,7 @@ func (s *columnVectorGraphScalarU8QuantizedScorer) scoreAndPushFrontierVisitedRo
 	if err != nil {
 		return 0, err
 	}
-	if s.alphaLookup == nil {
+	if s.alphaLookup == nil && s.metric == VectorMetricCosine {
 		for i, rowID := range rowIDs {
 			candidate := columnVectorGraphSearchCandidate{ordinal: int(rowID), score: scalarU8QuantizedCosineScoreFromDot(dots[i])}
 			if scratch.insertTop(topK, candidate) {
@@ -659,9 +775,9 @@ func (s *columnVectorGraphScalarU8QuantizedScorer) scoreAndPushFrontierVisitedRo
 		return len(rowIDs), nil
 	}
 	for i, rowID := range rowIDs {
-		score, ok := s.scoreAlphaFromDotRowID(dots[i], rowID)
+		score, ok := s.scoreFromDotRowID(dots[i], rowID)
 		if !ok {
-			return 0, fmt.Errorf("%w: column_graph quantized index %q scalar_u8 alpha row_id=%d unavailable", ErrVectorIndexSearchUnavailable, s.indexName, rowID)
+			return 0, fmt.Errorf("%w: column_graph quantized index %q scalar_u8 row_id=%d unavailable", ErrVectorIndexSearchUnavailable, s.indexName, rowID)
 		}
 		candidate := columnVectorGraphSearchCandidate{ordinal: int(rowID), score: score}
 		if scratch.insertTop(topK, candidate) {
@@ -708,6 +824,10 @@ func (s *columnVectorGraphScalarU8QuantizedScorer) recordScoreStats(stats *colum
 
 type columnVectorGraphRabitQQuantizedScorer struct {
 	indexName                     string
+	metric                        VectorMetric
+	queryNorm                     float64
+	queryNormSq                   float64
+	invNormValues                 []float32
 	plan                          *rabitq.Plan
 	query                         rabitq.Query
 	queryWeightSum                float64
@@ -744,7 +864,7 @@ func (r *columnVectorGraphPhysicalRowReader) prepareRabitQQuantizedScorer(mode c
 	if qdef.Codec != rabitq.CodecName || qdef.Version != rabitq.CodecVersion {
 		return columnVectorGraphRabitQQuantizedScorer{}, fmt.Errorf("%w: %w: column_graph %q quantized index %q codec/version=(%q,%d) is not rabitq_1bit v%d", ErrVectorIndexSearchUnavailable, errColumnVectorGraphQuantizedAssetInvalid, r.def.Name, indexName, qdef.Codec, qdef.Version, rabitq.CodecVersion)
 	}
-	if r.def.Metric != VectorMetricCosine {
+	if _, err := normalizeVectorMetric(r.def.Metric); err != nil {
 		return columnVectorGraphRabitQQuantizedScorer{}, fmt.Errorf("%w: %w: column_graph %q quantized index %q metric %q is unsupported for rabitq_1bit scorer", ErrVectorIndexSearchUnavailable, errColumnVectorGraphQuantizedAssetInvalid, r.def.Name, indexName, r.def.Metric)
 	}
 	if len(query) != r.def.Dimensions {
@@ -752,6 +872,25 @@ func (r *columnVectorGraphPhysicalRowReader) prepareRabitQQuantizedScorer(mode c
 	}
 	if scratch == nil {
 		return columnVectorGraphRabitQQuantizedScorer{}, fmt.Errorf("collections: column_graph %q: %w", r.def.Name, errColumnVectorGraphNativeSearchScratchRequired)
+	}
+	var queryNorm, queryNormSq float64
+	var invNormValues []float32
+	encodeQuery := query
+	if r.def.Metric != VectorMetricCosine {
+		_, qNorm, qNormSq, normErr := columnVectorGraphQueryNormDecomposition(r.def.Metric, query)
+		if normErr != nil {
+			return columnVectorGraphRabitQQuantizedScorer{}, fmt.Errorf("collections: column_graph %q query norm: %w: %w", r.def.Name, errColumnVectorGraphNativeSearchQueryNormInvalid, normErr)
+		}
+		queryNorm = qNorm
+		queryNormSq = qNormSq
+		var invErr error
+		invNormValues, invErr = r.quantizedInvNormValues(mode, indexName)
+		if invErr != nil {
+			return columnVectorGraphRabitQQuantizedScorer{}, invErr
+		}
+		if queryNorm == 0 {
+			encodeQuery = columnVectorGraphQuantizedZeroUnitQuery(r.def.Dimensions)
+		}
 	}
 	prepared := status.Prepared
 	if prepared.Rows() != r.RowCount() {
@@ -786,7 +925,7 @@ func (r *columnVectorGraphPhysicalRowReader) prepareRabitQQuantizedScorer(mode c
 	if !ok || len(qdpInvPayload) != r.RowCount()*4 {
 		return columnVectorGraphRabitQQuantizedScorer{}, fmt.Errorf("%w: %w: column_graph %q query_mode=%s quantized index %q quantized_dot_product_inv payload bytes=%d ok=%v want %d", ErrVectorIndexSearchUnavailable, errColumnVectorGraphQuantizedAssetInvalid, r.def.Name, mode.String(), indexName, len(qdpInvPayload), ok, r.RowCount()*4)
 	}
-	encodedQuery, err := plan.EncodeQuery(query, &scratch.quantizedRabitQWorkspace)
+	encodedQuery, err := plan.EncodeQuery(encodeQuery, &scratch.quantizedRabitQWorkspace)
 	if err != nil {
 		return columnVectorGraphRabitQQuantizedScorer{}, fmt.Errorf("%w: %w: column_graph %q query_mode=%s quantized index %q rabitq_1bit query encode: %v", ErrVectorIndexSearchUnavailable, errColumnVectorGraphQuantizedAssetInvalid, r.def.Name, mode.String(), indexName, err)
 	}
@@ -794,7 +933,7 @@ func (r *columnVectorGraphPhysicalRowReader) prepareRabitQQuantizedScorer(mode c
 	if !ok {
 		return columnVectorGraphRabitQQuantizedScorer{}, fmt.Errorf("%w: %w: column_graph %q query_mode=%s quantized index %q rabitq_1bit query byte tables unavailable", ErrVectorIndexSearchUnavailable, errColumnVectorGraphQuantizedAssetInvalid, r.def.Name, mode.String(), indexName)
 	}
-	return columnVectorGraphRabitQQuantizedScorer{indexName: indexName, plan: plan, query: encodedQuery, queryWeightSum: queryWeightSum, queryByteMismatchWeights: queryByteMismatchWeights, codeRows: codeRows, codePayload: codePayload, codeCountPayload: codeCountPayload, quantizedDotProductInvPayload: qdpInvPayload, bytesPerCode: plan.BytesPerCode(), codeDimensions: plan.CodeDimensions()}, nil
+	return columnVectorGraphRabitQQuantizedScorer{indexName: indexName, metric: r.def.Metric, queryNorm: queryNorm, queryNormSq: queryNormSq, invNormValues: invNormValues, plan: plan, query: encodedQuery, queryWeightSum: queryWeightSum, queryByteMismatchWeights: queryByteMismatchWeights, codeRows: codeRows, codePayload: codePayload, codeCountPayload: codeCountPayload, quantizedDotProductInvPayload: qdpInvPayload, bytesPerCode: plan.BytesPerCode(), codeDimensions: plan.CodeDimensions()}, nil
 }
 
 func (s *columnVectorGraphRabitQQuantizedScorer) scoreOrdinal(ordinal int, scratch *columnVectorGraphNativeSearchScratch, stats *columnVectorGraphNativeSearchStats) (float64, error) {
@@ -874,7 +1013,16 @@ func (s *columnVectorGraphRabitQQuantizedScorer) scoreOrdinals(ordinals []int, d
 		s1 := (s.queryWeightSum - 2*weights[1]) / (float64(qdp1) * codeDims)
 		s2 := (s.queryWeightSum - 2*weights[2]) / (float64(qdp2) * codeDims)
 		s3 := (s.queryWeightSum - 2*weights[3]) / (float64(qdp3) * codeDims)
-		if math.IsNaN(s0) || math.IsInf(s0, 0) ||
+		if s.metric != VectorMetricCosine {
+			var ok0, ok1, ok2, ok3 bool
+			s0, ok0 = quantizedMetricScoreFromCosine(s.metric, s0, s.queryNorm, s.queryNormSq, s.invNormValues[o0])
+			s1, ok1 = quantizedMetricScoreFromCosine(s.metric, s1, s.queryNorm, s.queryNormSq, s.invNormValues[o1])
+			s2, ok2 = quantizedMetricScoreFromCosine(s.metric, s2, s.queryNorm, s.queryNormSq, s.invNormValues[o2])
+			s3, ok3 = quantizedMetricScoreFromCosine(s.metric, s3, s.queryNorm, s.queryNormSq, s.invNormValues[o3])
+			if !ok0 || !ok1 || !ok2 || !ok3 {
+				break
+			}
+		} else if math.IsNaN(s0) || math.IsInf(s0, 0) ||
 			math.IsNaN(s1) || math.IsInf(s1, 0) ||
 			math.IsNaN(s2) || math.IsInf(s2, 0) ||
 			math.IsNaN(s3) || math.IsInf(s3, 0) {
@@ -905,6 +1053,9 @@ func (s *columnVectorGraphRabitQQuantizedScorer) validate() error {
 	if s == nil || s.plan == nil || !s.codeRows.Valid() || s.bytesPerCode <= 0 || s.codeDimensions <= 0 || len(s.codePayload) != s.codeRows.Rows()*s.bytesPerCode || len(s.codeCountPayload) != s.codeRows.Rows()*4 || len(s.quantizedDotProductInvPayload) != s.codeRows.Rows()*4 || !rabitqQueryShapeValidForPlan(s.query, s.plan) || !rabitq.QueryByteMismatchWeightsValid(s.query, s.queryByteMismatchWeights, s.queryWeightSum) {
 		return fmt.Errorf("%w: column_graph quantized rabitq_1bit scorer is unavailable", ErrVectorIndexSearchUnavailable)
 	}
+	if s.metric != VectorMetricCosine && len(s.invNormValues) != s.codeRows.Rows() {
+		return fmt.Errorf("%w: column_graph quantized rabitq_1bit scorer inv_norm state is unavailable", ErrVectorIndexSearchUnavailable)
+	}
 	return nil
 }
 
@@ -932,6 +1083,12 @@ func (s *columnVectorGraphRabitQQuantizedScorer) scoreOrdinalUnchecked(ordinal i
 	if !ok {
 		return 0, fmt.Errorf("%w: column_graph quantized index %q rabitq_1bit score ordinal=%d unavailable", ErrVectorIndexSearchUnavailable, s.indexName, ordinal)
 	}
+	if s.metric != VectorMetricCosine {
+		score, ok = quantizedMetricScoreFromCosine(s.metric, score, s.queryNorm, s.queryNormSq, s.invNormValues[ordinal])
+		if !ok {
+			return 0, fmt.Errorf("%w: column_graph quantized index %q rabitq_1bit metric score ordinal=%d unavailable", ErrVectorIndexSearchUnavailable, s.indexName, ordinal)
+		}
+	}
 	return score, nil
 }
 
@@ -948,6 +1105,10 @@ func (s *columnVectorGraphRabitQQuantizedScorer) recordScoreStats(stats *columnV
 
 type columnVectorGraphBRQQuantizedScorer struct {
 	indexName                     string
+	metric                        VectorMetric
+	queryNorm                     float64
+	queryNormSq                   float64
+	invNormValues                 []float32
 	plan                          *brq.Plan
 	query                         brq.Query
 	codeRows                      quantizedasset.CodeRowView
@@ -982,7 +1143,7 @@ func (r *columnVectorGraphPhysicalRowReader) prepareBRQQuantizedScorer(mode colu
 	if qdef.Codec != brq.CodecName || qdef.Version != brq.CodecVersion {
 		return columnVectorGraphBRQQuantizedScorer{}, fmt.Errorf("%w: %w: column_graph %q quantized index %q codec/version=(%q,%d) is not brq_1bit v%d", ErrVectorIndexSearchUnavailable, errColumnVectorGraphQuantizedAssetInvalid, r.def.Name, indexName, qdef.Codec, qdef.Version, brq.CodecVersion)
 	}
-	if r.def.Metric != VectorMetricCosine {
+	if _, err := normalizeVectorMetric(r.def.Metric); err != nil {
 		return columnVectorGraphBRQQuantizedScorer{}, fmt.Errorf("%w: %w: column_graph %q quantized index %q metric %q is unsupported for brq_1bit scorer", ErrVectorIndexSearchUnavailable, errColumnVectorGraphQuantizedAssetInvalid, r.def.Name, indexName, r.def.Metric)
 	}
 	if len(query) != r.def.Dimensions {
@@ -990,6 +1151,25 @@ func (r *columnVectorGraphPhysicalRowReader) prepareBRQQuantizedScorer(mode colu
 	}
 	if scratch == nil {
 		return columnVectorGraphBRQQuantizedScorer{}, fmt.Errorf("collections: column_graph %q: %w", r.def.Name, errColumnVectorGraphNativeSearchScratchRequired)
+	}
+	var queryNorm, queryNormSq float64
+	var invNormValues []float32
+	encodeQuery := query
+	if r.def.Metric != VectorMetricCosine {
+		_, qNorm, qNormSq, normErr := columnVectorGraphQueryNormDecomposition(r.def.Metric, query)
+		if normErr != nil {
+			return columnVectorGraphBRQQuantizedScorer{}, fmt.Errorf("collections: column_graph %q query norm: %w: %w", r.def.Name, errColumnVectorGraphNativeSearchQueryNormInvalid, normErr)
+		}
+		queryNorm = qNorm
+		queryNormSq = qNormSq
+		var invErr error
+		invNormValues, invErr = r.quantizedInvNormValues(mode, indexName)
+		if invErr != nil {
+			return columnVectorGraphBRQQuantizedScorer{}, invErr
+		}
+		if queryNorm == 0 {
+			encodeQuery = columnVectorGraphQuantizedZeroUnitQuery(r.def.Dimensions)
+		}
 	}
 	prepared := status.Prepared
 	if prepared.Rows() != r.RowCount() {
@@ -1024,11 +1204,11 @@ func (r *columnVectorGraphPhysicalRowReader) prepareBRQQuantizedScorer(mode colu
 	if !ok || len(qdpInvPayload) != r.RowCount()*4 {
 		return columnVectorGraphBRQQuantizedScorer{}, fmt.Errorf("%w: %w: column_graph %q query_mode=%s quantized index %q quantized_dot_product_inv payload bytes=%d ok=%v want %d", ErrVectorIndexSearchUnavailable, errColumnVectorGraphQuantizedAssetInvalid, r.def.Name, mode.String(), indexName, len(qdpInvPayload), ok, r.RowCount()*4)
 	}
-	encodedQuery, err := plan.EncodeQuery(query, &scratch.quantizedBRQWorkspace)
+	encodedQuery, err := plan.EncodeQuery(encodeQuery, &scratch.quantizedBRQWorkspace)
 	if err != nil {
 		return columnVectorGraphBRQQuantizedScorer{}, fmt.Errorf("%w: %w: column_graph %q query_mode=%s quantized index %q brq_1bit query encode: %v", ErrVectorIndexSearchUnavailable, errColumnVectorGraphQuantizedAssetInvalid, r.def.Name, mode.String(), indexName, err)
 	}
-	return columnVectorGraphBRQQuantizedScorer{indexName: indexName, plan: plan, query: encodedQuery, codeRows: codeRows, codePayload: codePayload, codeCountPayload: codeCountPayload, quantizedDotProductInvPayload: qdpInvPayload, bytesPerCode: plan.BytesPerCode(), codeDimensions: plan.CodeDimensions()}, nil
+	return columnVectorGraphBRQQuantizedScorer{indexName: indexName, metric: r.def.Metric, queryNorm: queryNorm, queryNormSq: queryNormSq, invNormValues: invNormValues, plan: plan, query: encodedQuery, codeRows: codeRows, codePayload: codePayload, codeCountPayload: codeCountPayload, quantizedDotProductInvPayload: qdpInvPayload, bytesPerCode: plan.BytesPerCode(), codeDimensions: plan.CodeDimensions()}, nil
 }
 
 func (s *columnVectorGraphBRQQuantizedScorer) scoreOrdinal(ordinal int, scratch *columnVectorGraphNativeSearchScratch, stats *columnVectorGraphNativeSearchStats) (float64, error) {
@@ -1134,6 +1314,13 @@ func (s *columnVectorGraphBRQQuantizedScorer) scoreOrdinals(ordinals []int, dst 
 					columnVectorGraphNativeSearchFinishDistanceKernel(stats, scoreStart)
 					return dst[:chunkStart+j], fmt.Errorf("%w: column_graph quantized index %q brq_1bit score ordinal=%d unavailable", ErrVectorIndexSearchUnavailable, s.indexName, ordinal)
 				}
+				if s.metric != VectorMetricCosine {
+					score, ok = quantizedMetricScoreFromCosine(s.metric, score, s.queryNorm, s.queryNormSq, s.invNormValues[ordinal])
+					if !ok {
+						columnVectorGraphNativeSearchFinishDistanceKernel(stats, scoreStart)
+						return dst[:chunkStart+j], fmt.Errorf("%w: column_graph quantized index %q brq_1bit metric score ordinal=%d unavailable", ErrVectorIndexSearchUnavailable, s.indexName, ordinal)
+					}
+				}
 				dst[chunkStart+j] = score
 			}
 		}
@@ -1155,6 +1342,9 @@ func (s *columnVectorGraphBRQQuantizedScorer) scoreOrdinals(ordinals []int, dst 
 func (s *columnVectorGraphBRQQuantizedScorer) validate() error {
 	if s == nil || s.plan == nil || !s.codeRows.Valid() || s.bytesPerCode <= 0 || s.codeDimensions <= 0 || len(s.codePayload) != s.codeRows.Rows()*s.bytesPerCode || len(s.codeCountPayload) != s.codeRows.Rows()*4 || len(s.quantizedDotProductInvPayload) != s.codeRows.Rows()*4 || !brqQueryShapeValidForPlan(s.query, s.plan) {
 		return fmt.Errorf("%w: column_graph quantized brq_1bit scorer is unavailable", ErrVectorIndexSearchUnavailable)
+	}
+	if s.metric != VectorMetricCosine && len(s.invNormValues) != s.codeRows.Rows() {
+		return fmt.Errorf("%w: column_graph quantized brq_1bit scorer inv_norm state is unavailable", ErrVectorIndexSearchUnavailable)
 	}
 	return nil
 }
@@ -1182,6 +1372,12 @@ func (s *columnVectorGraphBRQQuantizedScorer) scoreOrdinalUnchecked(ordinal int)
 	score, ok := brqQuantizedCosineScore(s.query, code, qdpInv)
 	if !ok {
 		return 0, fmt.Errorf("%w: column_graph quantized index %q brq_1bit score ordinal=%d unavailable", ErrVectorIndexSearchUnavailable, s.indexName, ordinal)
+	}
+	if s.metric != VectorMetricCosine {
+		score, ok = quantizedMetricScoreFromCosine(s.metric, score, s.queryNorm, s.queryNormSq, s.invNormValues[ordinal])
+		if !ok {
+			return 0, fmt.Errorf("%w: column_graph quantized index %q brq_1bit metric score ordinal=%d unavailable", ErrVectorIndexSearchUnavailable, s.indexName, ordinal)
+		}
 	}
 	return score, nil
 }

@@ -875,8 +875,8 @@ func (c *Collection) searchVectorIndexFilteredUnchecked(ctx context.Context, opt
 	var qView *onlineBaseQuantizedView
 	var releaseQView func()
 	if queryMode.quantized() {
-		if def.Metric != VectorMetricCosine {
-			return resp, fmt.Errorf("%w: column_graph %q quantized filtered search requires cosine metric; got %q", ErrVectorIndexSearchUnavailable, def.Name, def.Metric)
+		if _, metricErr := normalizeVectorMetric(def.Metric); metricErr != nil {
+			return resp, fmt.Errorf("%w: column_graph %q quantized filtered search uses unsupported metric %q", ErrVectorIndexSearchUnavailable, def.Name, def.Metric)
 		}
 		var openStatus VectorIndexStatus
 		var openedGen uint64

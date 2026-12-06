@@ -141,12 +141,24 @@ func TestVectorIndexNumericDefaultsAndUnsupportedControls(t *testing.T) {
 	if err != nil || def.EfConstruction != 8 {
 		t.Fatalf("construction clamp changed: %+v %v", def, err)
 	}
+	for _, metric := range []VectorMetric{VectorMetricCosine, VectorMetricL2, VectorMetricInnerProduct} {
+		for _, codec := range []string{QuantizedVectorCodecScalarU8, "rabitq_1bit", "brq_1bit"} {
+			qdef, err := normalizeVectorIndexDefinition(VectorIndexDefinition{
+				Field:            "embedding",
+				Dimensions:       2,
+				Metric:           metric,
+				QuantizedIndexes: []QuantizedVectorIndexDefinition{{Name: "q", Codec: codec}},
+			})
+			if err != nil || qdef.Metric != metric || len(qdef.QuantizedIndexes) != 1 || qdef.QuantizedIndexes[0].Codec != codec {
+				t.Fatalf("quantized metric=%v codec=%q normalization failed: def=%+v err=%v", metric, codec, qdef, err)
+			}
+		}
+	}
 	for _, def := range []VectorIndexDefinition{
 		{Strategy: "native_runtime"},
 		{Encoding: VectorIndexEncodingInt8},
 		{Strategy: "native_runtime", Representation: VectorIndexRepresentationCosineNormalizedF32V1},
 		{Strategy: "native_runtime", QuantizedIndexes: []QuantizedVectorIndexDefinition{{Name: "q"}}},
-		{Metric: VectorMetricL2, QuantizedIndexes: []QuantizedVectorIndexDefinition{{Name: "q"}}},
 	} {
 		def.Field, def.Dimensions = "embedding", 2
 		normalized, err := normalizeVectorIndexDefinition(def)

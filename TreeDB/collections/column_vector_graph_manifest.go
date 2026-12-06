@@ -449,10 +449,12 @@ func (c *Collection) columnGraphVectorIndexStatusAndOptionalPackAtSnapshot(name 
 		}
 		return VectorIndexStatus{}, nil, nil, 0, fmt.Errorf("collections: unsupported vector index strategy %q", def.Strategy)
 	}
-	if openQuantized && def.Metric != VectorMetricCosine {
-		status.State = VectorIndexStateColumnGraphUnavailable
-		status.Reason = VectorIndexReasonColumnGraphUnsupportedMetric
-		return status, nil, nil, 0, fmt.Errorf("%w: column_graph %q quantized online search requires cosine metric; got %q", ErrVectorIndexSearchUnavailable, def.Name, def.Metric)
+	if openQuantized {
+		if _, metricErr := normalizeVectorMetric(def.Metric); metricErr != nil {
+			status.State = VectorIndexStateColumnGraphUnavailable
+			status.Reason = VectorIndexReasonColumnGraphUnsupportedMetric
+			return status, nil, nil, 0, fmt.Errorf("%w: column_graph %q quantized online search uses unsupported metric %q", ErrVectorIndexSearchUnavailable, def.Name, def.Metric)
+		}
 	}
 	cfg := catalog.meta.Options.ColumnStore
 	if cfg == nil || !cfg.Enabled || cfg.AssetManager == nil {
@@ -706,12 +708,29 @@ func (c *Collection) columnGraphVectorIndexStatusAndOptionalPackAtSnapshot(name 
 		_ = pack.Close()
 		return stOut, nil, nil, openedGen, fmt.Errorf("%w: column_graph %q quantized online search requires live hnsw_search_pack_v1 vectors: %v", ErrVectorIndexSearchUnavailable, def.Name, liveErr)
 	}
+	var invNormSource *columnVectorGraphInvNormStateSource
+	if def.Metric != VectorMetricCosine && state.RowCount > 0 {
+		var invErr error
+		invNormSource, _, invErr = c.openColumnVectorGraphInvNormStateSourceForReader(catalog.meta.Name, *cfg, def, graph, state)
+		if invErr != nil || invNormSource == nil {
+			if invNormSource != nil {
+				_ = invNormSource.Close()
+			}
+			if typedVectorSource != nil {
+				_ = typedVectorSource.Close()
+			}
+			_ = rowRefSource.Close()
+			_ = pack.Close()
+			return stOut, nil, nil, openedGen, fmt.Errorf("%w: column_graph %q quantized online search requires inv_norm state for metric %q: %v", ErrVectorIndexSearchUnavailable, def.Name, def.Metric, invErr)
+		}
+	}
 	quantizedStatus := loadColumnVectorGraphQuantizedAssetsForReader(c.db.ColumnAssetRootDir(), catalog.meta.Name, *cfg, def, graph, state, true)
 	reader := &columnVectorGraphPhysicalRowReader{
 		def:                        def,
 		graph:                      graph,
 		catalog:                    catalog.copy(),
 		typedVectorSource:          typedVectorSource,
+		invNormSource:              invNormSource,
 		rowRefSource:               rowRefSource,
 		documentIDSource:           &columnVectorGraphDocumentIDStateSource{rows: state.RowCount, pack: pack},
 		adjacencyLayerSources:      &columnVectorGraphAdjacencyDirectSources{pack: pack, allLayers: true},

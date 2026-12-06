@@ -30870,8 +30870,10 @@ func validateVectorIndexCapabilities(def VectorIndexDefinition) error {
 	if len(def.QuantizedIndexes) > 0 && def.Strategy != VectorIndexStrategyColumnGraph {
 		return fmt.Errorf("collections: quantized vector indexes require strategy %q", VectorIndexStrategyColumnGraph)
 	}
-	if len(def.QuantizedIndexes) > 0 && def.Metric != VectorMetricCosine {
-		return fmt.Errorf("%w: quantized vector indexes require metric %q", backenddb.ErrNativeSemanticUnsupported, VectorMetricCosine)
+	if len(def.QuantizedIndexes) > 0 {
+		if _, err := normalizeVectorMetric(def.Metric); err != nil {
+			return fmt.Errorf("%w: quantized vector indexes: %v", backenddb.ErrNativeSemanticUnsupported, err)
+		}
 	}
 	if def.Strategy == VectorIndexStrategyColumnGraph {
 		if _, err := normalizeVectorMetric(def.Metric); err != nil {
