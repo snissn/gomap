@@ -77,6 +77,79 @@ func L2SquaredFloat16Float32Batch4(a0, a1, a2, a3 []uint16, b []float32) [4]floa
 	return l2SquaredFloat16Float32Batch4(a0, a1, a2, a3, b)
 }
 
+const (
+	fastFP32MinAbs = 1e-18
+	fastFP32MaxAbs = 1e35
+)
+
+// fastFP32ResultSafe reports whether an FP32-accumulated distance/dot result is
+// guaranteed free of FP32 overflow, NaN, or non-negligible subnormal underflow.
+// Results outside [1e-18, 1e35] (including 0, subnormals, Inf, and NaN) fall
+// back to the exact FP64-widened kernel.
+func fastFP32ResultSafe(v float64) bool {
+	a := math.Abs(v)
+	return a >= fastFP32MinAbs && a <= fastFP32MaxAbs
+}
+
+// DotFloat16Float32Fast computes the dot product of an IEEE-754 binary16 vector
+// a and an IEEE-754 float32 vector b using 8-wide FP32 FMA accumulation on
+// supported CPUs, with automatic fallback to exact FP64-widened accumulation
+// when the result is near zero, non-finite, or near FP32 overflow. Intended for
+// bounded/unit-normalized vectors (e.g. cosine search); callers requiring
+// cancellation-free accumulation on arbitrary unnormalized inner products
+// should use DotFloat16Float32.
+func DotFloat16Float32Fast(a []uint16, b []float32) float64 {
+	if len(a) != len(b) {
+		panic("vectorops: dot vector dimensions differ")
+	}
+	if len(a) == 0 {
+		return 0
+	}
+	return dotFloat16Float32Fast(a, b)
+}
+
+// L2SquaredFloat16Float32Fast computes the squared Euclidean distance between
+// an IEEE-754 binary16 vector a and an IEEE-754 float32 vector b using 8-wide
+// FP32 FMA accumulation on supported CPUs, with automatic FP64 fallback.
+func L2SquaredFloat16Float32Fast(a []uint16, b []float32) float64 {
+	if len(a) != len(b) {
+		panic("vectorops: l2 vector dimensions differ")
+	}
+	if len(a) == 0 {
+		return 0
+	}
+	return l2SquaredFloat16Float32Fast(a, b)
+}
+
+// DotFloat16Float32Batch4Fast computes dot products of four IEEE-754 binary16
+// vectors against a shared float32 query vector b using 8-wide FP32 FMA
+// accumulation on supported CPUs, with per-lane FP64 fallback.
+func DotFloat16Float32Batch4Fast(a0, a1, a2, a3 []uint16, b []float32) [4]float64 {
+	n := len(b)
+	if len(a0) != n || len(a1) != n || len(a2) != n || len(a3) != n {
+		panic("vectorops: dot batch4 vector dimensions differ")
+	}
+	if n == 0 {
+		return [4]float64{}
+	}
+	return dotFloat16Float32Batch4Fast(a0, a1, a2, a3, b)
+}
+
+// L2SquaredFloat16Float32Batch4Fast computes squared Euclidean distances
+// between four IEEE-754 binary16 vectors and a shared float32 query vector b
+// using 8-wide FP32 FMA accumulation on supported CPUs, with per-lane FP64
+// fallback.
+func L2SquaredFloat16Float32Batch4Fast(a0, a1, a2, a3 []uint16, b []float32) [4]float64 {
+	n := len(b)
+	if len(a0) != n || len(a1) != n || len(a2) != n || len(a3) != n {
+		panic("vectorops: l2 batch4 vector dimensions differ")
+	}
+	if n == 0 {
+		return [4]float64{}
+	}
+	return l2SquaredFloat16Float32Batch4Fast(a0, a1, a2, a3, b)
+}
+
 func float32ToFloat16One(f float32) uint16 {
 	bits := math.Float32bits(f)
 	sign := uint16((bits >> 16) & 0x8000)

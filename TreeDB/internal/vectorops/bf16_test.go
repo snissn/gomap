@@ -137,6 +137,16 @@ func TestBFloat16DistanceParityAllLengths(t *testing.T) {
 		for r := 0; r < 4; r++ {
 			assertCloseFloat64(t, fmt.Sprintf("L2BFloat16Batch4[%d] dim=%d", r, dims), gotL2B4[r], wantL2B4[r])
 		}
+
+		// Fast FP32-accumulated variants
+		assertCloseFloat32Accum(t, fmt.Sprintf("DotBFloat16Fast dim=%d", dims), DotBFloat16Float32Fast(aBF[0], b), wantDot)
+		assertCloseFloat32Accum(t, fmt.Sprintf("L2BFloat16Fast dim=%d", dims), L2SquaredBFloat16Float32Fast(aBF[0], b), wantL2)
+		gotDotB4Fast := DotBFloat16Float32Batch4Fast(aBF[0], aBF[1], aBF[2], aBF[3], b)
+		gotL2B4Fast := L2SquaredBFloat16Float32Batch4Fast(aBF[0], aBF[1], aBF[2], aBF[3], b)
+		for r := 0; r < 4; r++ {
+			assertCloseFloat32Accum(t, fmt.Sprintf("DotBFloat16Batch4Fast[%d] dim=%d", r, dims), gotDotB4Fast[r], wantDotB4[r])
+			assertCloseFloat32Accum(t, fmt.Sprintf("L2BFloat16Batch4Fast[%d] dim=%d", r, dims), gotL2B4Fast[r], wantL2B4[r])
+		}
 	}
 }
 
@@ -158,6 +168,18 @@ func TestBFloat16Panics(t *testing.T) {
 	})
 	assertPanics(t, "L2SquaredBFloat16Float32Batch4 mismatch", func() {
 		L2SquaredBFloat16Float32Batch4(make([]uint16, 4), make([]uint16, 4), make([]uint16, 3), make([]uint16, 4), make([]float32, 4))
+	})
+	assertPanics(t, "DotBFloat16Float32Fast mismatch", func() {
+		DotBFloat16Float32Fast(make([]uint16, 3), make([]float32, 4))
+	})
+	assertPanics(t, "L2SquaredBFloat16Float32Fast mismatch", func() {
+		L2SquaredBFloat16Float32Fast(make([]uint16, 3), make([]float32, 4))
+	})
+	assertPanics(t, "DotBFloat16Float32Batch4Fast mismatch", func() {
+		DotBFloat16Float32Batch4Fast(make([]uint16, 4), make([]uint16, 3), make([]uint16, 4), make([]uint16, 4), make([]float32, 4))
+	})
+	assertPanics(t, "L2SquaredBFloat16Float32Batch4Fast mismatch", func() {
+		L2SquaredBFloat16Float32Batch4Fast(make([]uint16, 4), make([]uint16, 4), make([]uint16, 3), make([]uint16, 4), make([]float32, 4))
 	})
 }
 
@@ -190,6 +212,18 @@ func TestBFloat16ZeroAllocs(t *testing.T) {
 	}
 	if allocs := testing.AllocsPerRun(50, func() { _ = L2SquaredBFloat16Float32Batch4(a0, a1, a2, a3, srcF32) }); allocs != 0 {
 		t.Fatalf("L2SquaredBFloat16Float32Batch4 allocs=%v, want 0", allocs)
+	}
+	if allocs := testing.AllocsPerRun(50, func() { _ = DotBFloat16Float32Fast(a0, srcF32) }); allocs != 0 {
+		t.Fatalf("DotBFloat16Float32Fast allocs=%v, want 0", allocs)
+	}
+	if allocs := testing.AllocsPerRun(50, func() { _ = L2SquaredBFloat16Float32Fast(a0, srcF32) }); allocs != 0 {
+		t.Fatalf("L2SquaredBFloat16Float32Fast allocs=%v, want 0", allocs)
+	}
+	if allocs := testing.AllocsPerRun(50, func() { _ = DotBFloat16Float32Batch4Fast(a0, a1, a2, a3, srcF32) }); allocs != 0 {
+		t.Fatalf("DotBFloat16Float32Batch4Fast allocs=%v, want 0", allocs)
+	}
+	if allocs := testing.AllocsPerRun(50, func() { _ = L2SquaredBFloat16Float32Batch4Fast(a0, a1, a2, a3, srcF32) }); allocs != 0 {
+		t.Fatalf("L2SquaredBFloat16Float32Batch4Fast allocs=%v, want 0", allocs)
 	}
 }
 
@@ -266,6 +300,15 @@ func BenchmarkBFloat16Distances(b *testing.B) {
 			}
 			benchBF16SinkF64 = s
 		})
+		b.Run(fmt.Sprintf("Dot/Fast/dim=%d", dims), func(b *testing.B) {
+			b.ReportAllocs()
+			b.SetBytes(int64(dims * 6))
+			var s float64
+			for i := 0; i < b.N; i++ {
+				s = DotBFloat16Float32Fast(rows[0], q)
+			}
+			benchBF16SinkF64 = s
+		})
 		b.Run(fmt.Sprintf("Dot/Scalar/dim=%d", dims), func(b *testing.B) {
 			b.ReportAllocs()
 			b.SetBytes(int64(dims * 6))
@@ -281,6 +324,15 @@ func BenchmarkBFloat16Distances(b *testing.B) {
 			var s float64
 			for i := 0; i < b.N; i++ {
 				s = L2SquaredBFloat16Float32(rows[0], q)
+			}
+			benchBF16SinkF64 = s
+		})
+		b.Run(fmt.Sprintf("L2Squared/Fast/dim=%d", dims), func(b *testing.B) {
+			b.ReportAllocs()
+			b.SetBytes(int64(dims * 6))
+			var s float64
+			for i := 0; i < b.N; i++ {
+				s = L2SquaredBFloat16Float32Fast(rows[0], q)
 			}
 			benchBF16SinkF64 = s
 		})
@@ -302,6 +354,15 @@ func BenchmarkBFloat16Distances(b *testing.B) {
 			}
 			benchBF16SinkB4 = s
 		})
+		b.Run(fmt.Sprintf("DotBatch4/Fast/dim=%d", dims), func(b *testing.B) {
+			b.ReportAllocs()
+			b.SetBytes(int64(dims * 12))
+			var s [4]float64
+			for i := 0; i < b.N; i++ {
+				s = DotBFloat16Float32Batch4Fast(rows[0], rows[1], rows[2], rows[3], q)
+			}
+			benchBF16SinkB4 = s
+		})
 		b.Run(fmt.Sprintf("DotBatch4/Scalar/dim=%d", dims), func(b *testing.B) {
 			b.ReportAllocs()
 			b.SetBytes(int64(dims * 12))
@@ -317,6 +378,15 @@ func BenchmarkBFloat16Distances(b *testing.B) {
 			var s [4]float64
 			for i := 0; i < b.N; i++ {
 				s = L2SquaredBFloat16Float32Batch4(rows[0], rows[1], rows[2], rows[3], q)
+			}
+			benchBF16SinkB4 = s
+		})
+		b.Run(fmt.Sprintf("L2SquaredBatch4/Fast/dim=%d", dims), func(b *testing.B) {
+			b.ReportAllocs()
+			b.SetBytes(int64(dims * 12))
+			var s [4]float64
+			for i := 0; i < b.N; i++ {
+				s = L2SquaredBFloat16Float32Batch4Fast(rows[0], rows[1], rows[2], rows[3], q)
 			}
 			benchBF16SinkB4 = s
 		})
@@ -377,6 +447,16 @@ func TestBFloat16FiniteOutsideFP32Range(t *testing.T) {
 		for lane := 0; lane < 4; lane++ {
 			assertRelCloseFloat64(t, fmt.Sprintf("n=%d L2Batch4[%d]", n, lane), gotL24[lane], wantL24[lane])
 		}
+
+		assertRelCloseFloat64(t, fmt.Sprintf("n=%d DotBFloat16Float32Fast", n), DotBFloat16Float32Fast(a, b), wantDot)
+		assertRelCloseFloat64(t, fmt.Sprintf("n=%d DotBFloat16Float32Fast(cancel)", n), DotBFloat16Float32Fast(ac, b), wantCancel)
+		assertRelCloseFloat64(t, fmt.Sprintf("n=%d L2SquaredBFloat16Float32Fast", n), L2SquaredBFloat16Float32Fast(ac, b), wantL2)
+		gotDot4Fast := DotBFloat16Float32Batch4Fast(a, ac, a, ac, b)
+		gotL24Fast := L2SquaredBFloat16Float32Batch4Fast(a, ac, a, ac, b)
+		for lane := 0; lane < 4; lane++ {
+			assertRelCloseFloat64(t, fmt.Sprintf("n=%d DotBatch4Fast[%d]", n, lane), gotDot4Fast[lane], wantDot4[lane])
+			assertRelCloseFloat64(t, fmt.Sprintf("n=%d L2Batch4Fast[%d]", n, lane), gotL24Fast[lane], wantL24[lane])
+		}
 	}
 }
 
@@ -412,6 +492,15 @@ func TestBFloat16UnderflowOutsideFP32Range(t *testing.T) {
 		wantL24 := l2SquaredBFloat16Float32Batch4Scalar(aZero, a, aZero, a, b)
 		for lane := 0; lane < 4; lane++ {
 			assertRelCloseFloat64(t, fmt.Sprintf("n=%d L2Batch4Underflow[%d]", n, lane), gotL24[lane], wantL24[lane])
+		}
+
+		assertRelCloseFloat64(t, fmt.Sprintf("n=%d DotBFloat16UnderflowFast", n), DotBFloat16Float32Fast(a, b), wantDot)
+		assertRelCloseFloat64(t, fmt.Sprintf("n=%d L2BFloat16UnderflowFast", n), L2SquaredBFloat16Float32Fast(aZero, b), wantL2)
+		gotDot4Fast := DotBFloat16Float32Batch4Fast(a, aZero, a, aZero, b)
+		gotL24Fast := L2SquaredBFloat16Float32Batch4Fast(aZero, a, aZero, a, b)
+		for lane := 0; lane < 4; lane++ {
+			assertRelCloseFloat64(t, fmt.Sprintf("n=%d DotBatch4UnderflowFast[%d]", n, lane), gotDot4Fast[lane], wantDot4[lane])
+			assertRelCloseFloat64(t, fmt.Sprintf("n=%d L2Batch4UnderflowFast[%d]", n, lane), gotL24Fast[lane], wantL24[lane])
 		}
 	}
 }

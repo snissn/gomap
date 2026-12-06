@@ -11,6 +11,7 @@ import (
 	backenddb "github.com/snissn/gomap/TreeDB/db"
 	"github.com/snissn/gomap/TreeDB/internal/brq"
 	"github.com/snissn/gomap/TreeDB/internal/rabitq"
+	"github.com/snissn/gomap/TreeDB/internal/vectorops"
 )
 
 func TestHalfPrecisionDefinitionNormalization6501(t *testing.T) {
@@ -538,6 +539,36 @@ func TestHalfPrecisionOnlineDeltaAndCompaction6501(t *testing.T) {
 			}
 
 			checkSearch("post-compact")
+		})
+	}
+}
+
+func TestHalfPrecisionInnerProductCancellingQueryExactFP64(t *testing.T) {
+	query := []float32{1e10, 1, -1e10, 0, 1, 0, 0, 0}
+	ones := []float32{1, 1, 1, 1, 1, 1, 1, 1}
+	for _, isBF16 := range []bool{false, true} {
+		name := "float16"
+		row := make([]uint16, len(ones))
+		if isBF16 {
+			name = "bfloat16"
+			vectorops.Float32ToBFloat16(row, ones)
+		} else {
+			vectorops.Float32ToFloat16(row, ones)
+		}
+		t.Run(name, func(t *testing.T) {
+			scorer := columnVectorGraphHalfPrecisionQuantizedScorer{
+				metric:     VectorMetricInnerProduct,
+				isBFloat16: isBF16,
+				query:      query,
+			}
+			gotSingle, ok := scorer.scoreSingleWords(row)
+			if !ok || gotSingle != 2 {
+				t.Fatalf("scoreSingleWords=%v ok=%v want 2", gotSingle, ok)
+			}
+			gotBatch, ok := scorer.scoreBatch4Words(row, row, row, row)
+			if !ok || gotBatch != [4]float64{2, 2, 2, 2} {
+				t.Fatalf("scoreBatch4Words=%v ok=%v want [2 2 2 2]", gotBatch, ok)
+			}
 		})
 	}
 }

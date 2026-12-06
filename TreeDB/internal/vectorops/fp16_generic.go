@@ -25,3 +25,19 @@ func dotFloat16Float32Batch4(a0, a1, a2, a3 []uint16, b []float32) [4]float64 {
 func l2SquaredFloat16Float32Batch4(a0, a1, a2, a3 []uint16, b []float32) [4]float64 {
 	return l2SquaredFloat16Float32Batch4Scalar(a0, a1, a2, a3, b)
 }
+
+func dotFloat16Float32Fast(a []uint16, b []float32) float64 {
+	return dotFloat16Float32Scalar(a, b)
+}
+
+func l2SquaredFloat16Float32Fast(a []uint16, b []float32) float64 {
+	return l2SquaredFloat16Float32Scalar(a, b)
+}
+
+func dotFloat16Float32Batch4Fast(a0, a1, a2, a3 []uint16, b []float32) [4]float64 {
+	return dotFloat16Float32Batch4Scalar(a0, a1, a2, a3, b)
+}
+
+func l2SquaredFloat16Float32Batch4Fast(a0, a1, a2, a3 []uint16, b []float32) [4]float64 {
+	return l2SquaredFloat16Float32Batch4Scalar(a0, a1, a2, a3, b)
+}

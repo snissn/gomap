@@ -2082,13 +2082,25 @@ func (s *columnVectorGraphHalfPrecisionQuantizedScorer) rowWords(ordinal int, fa
 
 func (s *columnVectorGraphHalfPrecisionQuantizedScorer) scoreSingleWords(row []uint16) (float64, bool) {
 	var score float64
-	if s.metric == VectorMetricL2 {
+	switch s.metric {
+	case VectorMetricL2:
 		if s.isBFloat16 {
-			score = -vectorops.L2SquaredBFloat16Float32(row, s.query)
+			score = -vectorops.L2SquaredBFloat16Float32Fast(row, s.query)
 		} else {
-			score = -vectorops.L2SquaredFloat16Float32(row, s.query)
+			score = -vectorops.L2SquaredFloat16Float32Fast(row, s.query)
 		}
-	} else {
+	case VectorMetricCosine:
+		// Both stored vectors and the prepared query are unit-normalized
+		// (sum(|a_i * b_i|) <= 1), so FP32 FMA accumulation has bounded
+		// rounding error without catastrophic cancellation.
+		if s.isBFloat16 {
+			score = vectorops.DotBFloat16Float32Fast(row, s.query)
+		} else {
+			score = vectorops.DotFloat16Float32Fast(row, s.query)
+		}
+	default:
+		// InnerProduct queries/rows can have large cancelling components
+		// where FP32 accumulation loses precision; retain FP64 accumulation.
 		if s.isBFloat16 {
 			score = vectorops.DotBFloat16Float32(row, s.query)
 		} else {
@@ -2103,15 +2115,22 @@ func (s *columnVectorGraphHalfPrecisionQuantizedScorer) scoreSingleWords(row []u
 
 func (s *columnVectorGraphHalfPrecisionQuantizedScorer) scoreBatch4Words(r0, r1, r2, r3 []uint16) ([4]float64, bool) {
 	var out [4]float64
-	if s.metric == VectorMetricL2 {
+	switch s.metric {
+	case VectorMetricL2:
 		if s.isBFloat16 {
-			d := vectorops.L2SquaredBFloat16Float32Batch4(r0, r1, r2, r3, s.query)
+			d := vectorops.L2SquaredBFloat16Float32Batch4Fast(r0, r1, r2, r3, s.query)
 			out = [4]float64{-d[0], -d[1], -d[2], -d[3]}
 		} else {
-			d := vectorops.L2SquaredFloat16Float32Batch4(r0, r1, r2, r3, s.query)
+			d := vectorops.L2SquaredFloat16Float32Batch4Fast(r0, r1, r2, r3, s.query)
 			out = [4]float64{-d[0], -d[1], -d[2], -d[3]}
 		}
-	} else {
+	case VectorMetricCosine:
+		if s.isBFloat16 {
+			out = vectorops.DotBFloat16Float32Batch4Fast(r0, r1, r2, r3, s.query)
+		} else {
+			out = vectorops.DotFloat16Float32Batch4Fast(r0, r1, r2, r3, s.query)
+		}
+	default:
 		if s.isBFloat16 {
 			out = vectorops.DotBFloat16Float32Batch4(r0, r1, r2, r3, s.query)
 		} else {
