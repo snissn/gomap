@@ -631,7 +631,10 @@ func ReplayRawTicksFromDB(d *treedb.DB, product string, speed float64, onTick fu
 		}
 		if prevNS > 0 && speed > 0 {
 			delta := time.Duration(float64(t.TimeNS-prevNS) / speed)
-			if delta > 0 && delta < 100*time.Millisecond {
+			if delta > 0 {
+				if delta > 100*time.Millisecond {
+					delta = 100 * time.Millisecond
+				}
 				time.Sleep(delta)
 			}
 		}
