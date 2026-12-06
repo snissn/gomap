@@ -21,18 +21,19 @@ import (
 )
 
 const (
-	columnVectorGraphQuantizedCodesColumnName                = "codes"
-	columnVectorGraphQuantizedPackedCodesColumnName          = "packed_codes"
-	columnVectorGraphQuantizedCodeCountColumnName            = "code_count"
-	columnVectorGraphQuantizedDotProductInvColumnName        = "quantized_dot_product_inv"
-	columnVectorGraphQuantizedScalarU8AlphaColumnName        = "scalar_u8_alpha"
-	columnVectorGraphQuantizedGranuleRowCountColumnName      = "granule_row_count"
-	columnVectorGraphQuantizedFP8ScaleColumnName             = "fp8_scale"
-	columnVectorGraphQuantizedSQ4ScaleColumnName             = "sq4_scale"
-	columnVectorGraphQuantizedRabitQPathConfigHashFormat     = "%s_quantized_rabitq_1bit_%016x_%s"
-	columnVectorGraphQuantizedBRQPathConfigHashFormat        = "%s_quantized_brq_1bit_%016x_%s"
-	columnVectorGraphQuantizedScalarU8UnsupportedVersionText = "scalar_u8 version=%d is unsupported"
-	columnVectorGraphScalarU8CodesAlignment                  = 64
+	columnVectorGraphQuantizedCodesColumnName                    = "codes"
+	columnVectorGraphQuantizedPackedCodesColumnName              = "packed_codes"
+	columnVectorGraphQuantizedCodeCountColumnName                = "code_count"
+	columnVectorGraphQuantizedDotProductInvColumnName            = "quantized_dot_product_inv"
+	columnVectorGraphQuantizedScalarU8AlphaColumnName            = "scalar_u8_alpha"
+	columnVectorGraphQuantizedGranuleRowCountColumnName          = "granule_row_count"
+	columnVectorGraphQuantizedFP8ScaleColumnName                 = "fp8_scale"
+	columnVectorGraphQuantizedSQ4ScaleColumnName                 = "sq4_scale"
+	columnVectorGraphQuantizedRabitQPathConfigHashFormat         = "%s_quantized_rabitq_1bit_%016x_%s"
+	columnVectorGraphQuantizedRabitQFastScanPathConfigHashFormat = "%s_quantized_rabitq_1bit_fastscan_%016x_%s"
+	columnVectorGraphQuantizedBRQPathConfigHashFormat            = "%s_quantized_brq_1bit_%016x_%s"
+	columnVectorGraphQuantizedScalarU8UnsupportedVersionText     = "scalar_u8 version=%d is unsupported"
+	columnVectorGraphScalarU8CodesAlignment                      = 64
 )
 
 type columnVectorGraphPreparedQuantizedAsset struct {
@@ -107,19 +108,20 @@ func closeColumnVectorGraphQuantizedAssetLoadStatuses(statuses map[string]column
 }
 
 type columnVectorGraphQuantizedAssetLoadStatus struct {
-	Definition       QuantizedVectorIndexDefinition
-	Asset            columnVectorIndexStateAssetSnapshot
-	Prepared         *quantizedasset.Prepared
-	ScalarU8Alpha    *columnVectorGraphScalarU8AlphaLookup
-	ScalarU8CodeSums []uint32
-	RabitQPlan       *rabitq.Plan
-	BRQPlan          *brq.Plan
-	Err              error
-	Health           columnVectorGraphQuantizedAssetHealth
-	OpenNanos        uint64
-	MappedBytes      uint64
-	HeapCopyBytes    uint64
-	ActiveHandles    int64
+	Definition           QuantizedVectorIndexDefinition
+	Asset                columnVectorIndexStateAssetSnapshot
+	Prepared             *quantizedasset.Prepared
+	ScalarU8Alpha        *columnVectorGraphScalarU8AlphaLookup
+	ScalarU8CodeSums     []uint32
+	RabitQPlan           *rabitq.Plan
+	RabitQFastScanBlocks []byte
+	BRQPlan              *brq.Plan
+	Err                  error
+	Health               columnVectorGraphQuantizedAssetHealth
+	OpenNanos            uint64
+	MappedBytes          uint64
+	HeapCopyBytes        uint64
+	ActiveHandles        int64
 
 	resource     *columnVectorGraphQuantizedAssetResource
 	ownsResource bool
@@ -260,6 +262,8 @@ func columnVectorGraphQuantizedAssetIDChecked(q QuantizedVectorIndexDefinition) 
 		return "quantized/" + q.Name + "/brq_1bit/packed_codes", nil
 	case rabitq.CodecName:
 		return "quantized/" + q.Name + "/packed_codes", nil
+	case QuantizedVectorCodecRaBitQ1BitFastScan:
+		return "quantized/" + q.Name + "/rabitq_1bit_fastscan/packed_codes", nil
 	case "", QuantizedVectorCodecScalarU8:
 		cfgHash, err := scalarU8CalibrationConfigHashForAssetID(q)
 		if err != nil {
@@ -456,9 +460,9 @@ func prepareColumnVectorGraphQuantizedCodesPayload(collection string, base Colum
 			return nil, ColumnStoreConfig{}, fmt.Errorf("collections: column_graph quantized index %q sq4 version=%d is unsupported", q.Name, q.Version)
 		}
 		return prepareColumnVectorGraphSQ4QuantizedCodesPayload(collection, base, def, q, partID, rows)
-	case rabitq.CodecName:
+	case rabitq.CodecName, QuantizedVectorCodecRaBitQ1BitFastScan:
 		if q.Version != rabitq.CodecVersion {
-			return nil, ColumnStoreConfig{}, fmt.Errorf("collections: column_graph quantized index %q rabitq_1bit version=%d is unsupported", q.Name, q.Version)
+			return nil, ColumnStoreConfig{}, fmt.Errorf("collections: column_graph quantized index %q %s version=%d is unsupported", q.Name, q.Codec, q.Version)
 		}
 		return prepareColumnVectorGraphRabitQQuantizedCodesPayload(collection, base, def, q, partID, rows)
 	case brq.CodecName:
@@ -1363,19 +1367,23 @@ func columnVectorGraphQuantizedCodesColumnStoreConfig(collection string, base Co
 				FixedWidthEncoding: ColumnFixedWidthEncodingLittleEndian,
 			},
 		}
-	case rabitq.CodecName:
+	case rabitq.CodecName, QuantizedVectorCodecRaBitQ1BitFastScan:
 		if q.Version != rabitq.CodecVersion {
-			return ColumnStoreConfig{}, fmt.Errorf("collections: column_graph quantized index %q rabitq_1bit version=%d is unsupported", q.Name, q.Version)
+			return ColumnStoreConfig{}, fmt.Errorf("collections: column_graph quantized index %q %s version=%d is unsupported", q.Name, q.Codec, q.Version)
 		}
 		plan, err := rabitq.NewPlan(def.Dimensions, rabitq.DefaultConfig())
 		if err != nil {
 			return ColumnStoreConfig{}, err
 		}
 		cfgHash := rabitq.DefaultConfig().Hash64()
+		pathFormat := columnVectorGraphQuantizedRabitQPathConfigHashFormat
+		if q.Codec == QuantizedVectorCodecRaBitQ1BitFastScan {
+			pathFormat = columnVectorGraphQuantizedRabitQFastScanPathConfigHashFormat
+		}
 		columns = []ColumnStoreColumn{
 			{
 				Name:           columnVectorGraphQuantizedPackedCodesColumnName,
-				Path:           fmt.Sprintf(columnVectorGraphQuantizedRabitQPathConfigHashFormat, def.Field, cfgHash, columnVectorGraphQuantizedPackedCodesColumnName),
+				Path:           fmt.Sprintf(pathFormat, def.Field, cfgHash, columnVectorGraphQuantizedPackedCodesColumnName),
 				Owner:          TypedStorageOwnerColumnPart,
 				ValueType:      ColumnStoreValuePackedBitVector,
 				ElementsPerRow: plan.CodeDimensions(),
@@ -1383,14 +1391,14 @@ func columnVectorGraphQuantizedCodesColumnStoreConfig(collection string, base Co
 			},
 			{
 				Name:               columnVectorGraphQuantizedCodeCountColumnName,
-				Path:               fmt.Sprintf(columnVectorGraphQuantizedRabitQPathConfigHashFormat, def.Field, cfgHash, columnVectorGraphQuantizedCodeCountColumnName),
+				Path:               fmt.Sprintf(pathFormat, def.Field, cfgHash, columnVectorGraphQuantizedCodeCountColumnName),
 				Owner:              TypedStorageOwnerColumnPart,
 				ValueType:          ColumnStoreValueUint32,
 				FixedWidthEncoding: ColumnFixedWidthEncodingLittleEndian,
 			},
 			{
 				Name:               columnVectorGraphQuantizedDotProductInvColumnName,
-				Path:               fmt.Sprintf(columnVectorGraphQuantizedRabitQPathConfigHashFormat, def.Field, cfgHash, columnVectorGraphQuantizedDotProductInvColumnName),
+				Path:               fmt.Sprintf(pathFormat, def.Field, cfgHash, columnVectorGraphQuantizedDotProductInvColumnName),
 				Owner:              TypedStorageOwnerColumnPart,
 				ValueType:          ColumnStoreValueFloat32,
 				FixedWidthEncoding: ColumnFixedWidthEncodingLittleEndian,
@@ -1798,7 +1806,7 @@ func columnVectorGraphScalarU8Code(value float32) byte {
 
 func columnVectorGraphQuantizedAssetStateType(q QuantizedVectorIndexDefinition) (logicalType, physicalEncoding string) {
 	switch q.Codec {
-	case brq.CodecName, rabitq.CodecName:
+	case brq.CodecName, rabitq.CodecName, QuantizedVectorCodecRaBitQ1BitFastScan:
 		return columnVectorIndexStateLogicalTypePackedBitVector, columnVectorIndexStateEncodingRawPackedBitVector
 	case QuantizedVectorCodecSQ4:
 		return columnVectorIndexStateLogicalTypePackedUint4Vector, columnVectorIndexStateEncodingRawPackedUint4Vector
@@ -2038,16 +2046,28 @@ func loadColumnVectorGraphQuantizedAssetsForReader(rootDir, collection string, c
 					status.ScalarU8CodeSums = prepareColumnVectorGraphScalarU8CodeSums(prepared, def.Dimensions)
 				}
 				switch q.Codec {
-				case rabitq.CodecName:
+				case rabitq.CodecName, QuantizedVectorCodecRaBitQ1BitFastScan:
 					plan, planErr := rabitq.NewPlan(def.Dimensions, rabitq.DefaultConfig())
 					if planErr != nil {
 						status.Prepared = nil
-						status.Err = fmt.Errorf("%w: quantized asset %q rabitq_1bit plan: %v", errColumnVectorGraphQuantizedAssetInvalid, q.Name, planErr)
+						status.Err = fmt.Errorf("%w: quantized asset %q %s plan: %v", errColumnVectorGraphQuantizedAssetInvalid, q.Name, q.Codec, planErr)
 						status.Health = columnVectorGraphQuantizedAssetHealthInvalid
 						out[q.Name] = status
 						continue
 					}
 					status.RabitQPlan = plan
+					if q.Codec == QuantizedVectorCodecRaBitQ1BitFastScan {
+						blocks, blkErr := prepareColumnVectorGraphRabitQFastScanBlocks(prepared, plan)
+						if blkErr != nil {
+							status.Prepared = nil
+							status.RabitQPlan = nil
+							status.Err = fmt.Errorf("%w: quantized asset %q rabitq_1bit_fastscan blocks: %v", errColumnVectorGraphQuantizedAssetInvalid, q.Name, blkErr)
+							status.Health = columnVectorGraphQuantizedAssetHealthInvalid
+							out[q.Name] = status
+							continue
+						}
+						status.RabitQFastScanBlocks = blocks
+					}
 				case brq.CodecName:
 					plan, planErr := brq.NewPlan(def.Dimensions, brq.DefaultConfig())
 					if planErr != nil {
@@ -2520,7 +2540,7 @@ func columnVectorGraphQuantizedRequiredRoles(q QuantizedVectorIndexDefinition) [
 
 func columnVectorGraphQuantizedRequiredRolesForRows(q QuantizedVectorIndexDefinition, rowCount int) []quantizedasset.Role {
 	switch q.Codec {
-	case brq.CodecName, rabitq.CodecName:
+	case brq.CodecName, rabitq.CodecName, QuantizedVectorCodecRaBitQ1BitFastScan:
 		return []quantizedasset.Role{quantizedasset.RolePackedCodes, quantizedasset.RoleCodeCount, quantizedasset.RoleQuantizedDotProductInv}
 	case QuantizedVectorCodecSQ4:
 		return []quantizedasset.Role{quantizedasset.RolePackedCodes, quantizedasset.RoleStep}
@@ -2542,7 +2562,7 @@ func validateColumnVectorGraphQuantizedPreparedAsset(def VectorIndexDefinition, 
 		return fmt.Errorf("prepared rows=%d", prepared.Rows())
 	}
 	switch q.Codec {
-	case rabitq.CodecName:
+	case rabitq.CodecName, QuantizedVectorCodecRaBitQ1BitFastScan:
 		plan, err := rabitq.NewPlan(def.Dimensions, rabitq.DefaultConfig())
 		if err != nil {
 			return err
@@ -2986,9 +3006,9 @@ func columnVectorGraphQuantizedAssetSchemaFromAssets(def VectorIndexDefinition, 
 				Ref:              ref,
 			},
 		}
-	case rabitq.CodecName:
+	case rabitq.CodecName, QuantizedVectorCodecRaBitQ1BitFastScan:
 		if q.Version != rabitq.CodecVersion {
-			return quantizedasset.SchemaDescriptor{}, fmt.Errorf("rabitq_1bit version=%d is unsupported", q.Version)
+			return quantizedasset.SchemaDescriptor{}, fmt.Errorf("%s version=%d is unsupported", q.Codec, q.Version)
 		}
 		plan, err := rabitq.NewPlan(def.Dimensions, rabitq.DefaultConfig())
 		if err != nil {
@@ -2997,7 +3017,7 @@ func columnVectorGraphQuantizedAssetSchemaFromAssets(def VectorIndexDefinition, 
 		cfg := rabitq.DefaultConfig()
 		schema.CodeDimensions = plan.CodeDimensions()
 		schema.CodeWidthBits = rabitq.CodeWidthBits
-		schema.Codec = quantizedasset.CodecDescriptor{Name: rabitq.CodecName, Version: rabitq.CodecVersion, ConfigHash: cfg.Hash64(), Config: cfg.CanonicalBytes()}
+		schema.Codec = quantizedasset.CodecDescriptor{Name: q.Codec, Version: rabitq.CodecVersion, ConfigHash: cfg.Hash64(), Config: cfg.CanonicalBytes()}
 		schema.Columns = []quantizedasset.ColumnDescriptor{
 			{
 				Role:             quantizedasset.RolePackedCodes,
@@ -3090,4 +3110,40 @@ func columnVectorGraphQuantizedAssetSchemaFromAssets(def VectorIndexDefinition, 
 		return quantizedasset.SchemaDescriptor{}, fmt.Errorf("codec %q is unsupported", q.Codec)
 	}
 	return schema, nil
+}
+
+func prepareColumnVectorGraphRabitQFastScanBlocks(prepared *quantizedasset.Prepared, plan *rabitq.Plan) ([]byte, error) {
+	if prepared == nil || plan == nil {
+		return nil, errors.New("rabitq_1bit_fastscan prepared asset or plan is nil")
+	}
+	rows := prepared.Rows()
+	if rows == 0 {
+		return nil, nil
+	}
+	codeRows, ok := prepared.CodeRowView(quantizedasset.RolePackedCodes)
+	if !ok {
+		return nil, errors.New("rabitq_1bit_fastscan packed code row view unavailable")
+	}
+	bytesPerCode := plan.BytesPerCode()
+	codePayload, ok := codeRows.PayloadBytes()
+	if !ok || len(codePayload) != rows*bytesPerCode {
+		return nil, fmt.Errorf("rabitq_1bit_fastscan packed code payload bytes=%d ok=%v want %d", len(codePayload), ok, rows*bytesPerCode)
+	}
+	numBlocks := (rows + vectorops.RaBitQFastScanBlockWidth - 1) / vectorops.RaBitQFastScanBlockWidth
+	blockBytes := vectorops.RaBitQFastScanBlockBytes(bytesPerCode)
+	blocks := make([]byte, numBlocks*blockBytes)
+	for b := 0; b < numBlocks; b++ {
+		startRow := b * vectorops.RaBitQFastScanBlockWidth
+		cnt := rows - startRow
+		if cnt > vectorops.RaBitQFastScanBlockWidth {
+			cnt = vectorops.RaBitQFastScanBlockWidth
+		}
+		vectorops.PackRaBitQFastScanBlock32Flat(
+			blocks[b*blockBytes:(b+1)*blockBytes],
+			codePayload[startRow*bytesPerCode:(startRow+cnt)*bytesPerCode],
+			bytesPerCode,
+			cnt,
+		)
+	}
+	return blocks, nil
 }

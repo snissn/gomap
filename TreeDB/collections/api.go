@@ -30914,11 +30914,12 @@ func normalizeVectorIndexStrategySyntax(strategy VectorIndexStrategy) (VectorInd
 }
 
 const (
-	QuantizedVectorCodecScalarU8 = "scalar_u8"
-	QuantizedVectorCodecFloat16  = "float16"
-	QuantizedVectorCodecBFloat16 = "bfloat16"
-	QuantizedVectorCodecFP8E4M3  = "fp8_e4m3"
-	QuantizedVectorCodecSQ4      = "sq4"
+	QuantizedVectorCodecScalarU8           = "scalar_u8"
+	QuantizedVectorCodecFloat16            = "float16"
+	QuantizedVectorCodecBFloat16           = "bfloat16"
+	QuantizedVectorCodecFP8E4M3            = "fp8_e4m3"
+	QuantizedVectorCodecSQ4                = "sq4"
+	QuantizedVectorCodecRaBitQ1BitFastScan = "rabitq_1bit_fastscan"
 )
 
 func normalizeQuantizedVectorIndexDefinitions(def VectorIndexDefinition) ([]QuantizedVectorIndexDefinition, error) {
@@ -30947,7 +30948,7 @@ func normalizeQuantizedVectorIndexDefinitions(def VectorIndexDefinition) ([]Quan
 			q.Codec = QuantizedVectorCodecBFloat16
 		case "fp8":
 			q.Codec = QuantizedVectorCodecFP8E4M3
-		case QuantizedVectorCodecScalarU8, QuantizedVectorCodecFloat16, QuantizedVectorCodecBFloat16, QuantizedVectorCodecFP8E4M3, QuantizedVectorCodecSQ4, rabitq.CodecName, brq.CodecName:
+		case QuantizedVectorCodecScalarU8, QuantizedVectorCodecFloat16, QuantizedVectorCodecBFloat16, QuantizedVectorCodecFP8E4M3, QuantizedVectorCodecSQ4, rabitq.CodecName, QuantizedVectorCodecRaBitQ1BitFastScan, brq.CodecName:
 		default:
 			return nil, fmt.Errorf("collections: vector index %q quantized index %q codec %q is unsupported", def.Name, q.Name, q.Codec)
 		}
@@ -30983,6 +30984,10 @@ func normalizeQuantizedVectorIndexDefinitions(def VectorIndexDefinition) ([]Quan
 		case rabitq.CodecName:
 			if q.Version != rabitq.CodecVersion {
 				return nil, fmt.Errorf("collections: vector index %q quantized index %q rabitq_1bit version=%d is unsupported", def.Name, q.Name, q.Version)
+			}
+		case QuantizedVectorCodecRaBitQ1BitFastScan:
+			if q.Version != rabitq.CodecVersion {
+				return nil, fmt.Errorf("collections: vector index %q quantized index %q rabitq_1bit_fastscan version=%d is unsupported", def.Name, q.Name, q.Version)
 			}
 		case brq.CodecName:
 			if q.Version != brq.CodecVersion {
