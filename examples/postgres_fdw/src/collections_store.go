@@ -3500,6 +3500,21 @@ func restoreSingleRowLocked(entry *collEntry, pk []byte, orig *collRowSnap) erro
 		return err
 	}
 	// Try in-place restore first; if row was deleted, re-insert it.
+	if entry.useTypedBatchAdmission {
+		retained, cols, err := buildTypedBatchInputs(entry, []stagedMutOp{{cells: orig.cells}})
+		if err != nil {
+			return err
+		}
+		results, rerr := entry.col.ReplaceTypedBatch([][]byte{pk}, retained, cols)
+		if rerr != nil {
+			return rerr
+		}
+		if len(results) == 1 && results[0].Matched {
+			return nil
+		}
+		_, _, err = entry.col.InsertTypedBatchWithStats([][]byte{pk}, retained, cols)
+		return err
+	}
 	if entry.isTemplateV1 {
 		if patches, err := buildTemplateV1Patches(entry, orig.cells, 0); err == nil {
 			if matched, _, _, uerr := entry.col.UpdateTemplateV1Patch(pk, patches); uerr == nil && matched {
@@ -3879,6 +3894,22 @@ func (cs *collSession) applyOpsToCollection(entry *collEntry, ops []stagedMutOp,
 			}
 			op := ops[i]
 			recordTouched(op.oldPK)
+			if entry.useTypedBatchAdmission {
+				retained, cols, berr := buildTypedBatchInputs(entry, []stagedMutOp{op})
+				if berr != nil {
+					return rollback(berr)
+				}
+				results, uerr := entry.col.ReplaceTypedBatch([][]byte{op.oldPK}, retained, cols)
+				if uerr != nil {
+					return rollback(uerr)
+				}
+				if len(results) != 1 || !results[0].Matched {
+					return rollback(errMissingRow)
+				}
+				mutated = true
+				i++
+				continue
+			}
 			doc, err := encodeCellsToJSON(entry.spec.Columns, op.cells)
 			if err != nil {
 				return rollback(err)
@@ -6066,46 +6097,54 @@ func (cs *collSession) handleQueryClose(p []byte, out []byte) ([]byte, error) {
 	return out, nil
 }
 
+func buildTypedBatchInputs(entry *collEntry, ops []stagedMutOp) ([][]byte, []collections.TypedColumnBatch, error) {
+	n := len(ops)
+	retained := make([][]byte, n)
+	subCells := make([]collCell, len(entry.typedRetainedCols))
+	for k, op := range ops {
+		for dst, srcIdx := range entry.typedRetainedSpecIdxs {
+			subCells[dst] = op.cells[srcIdx]
+		}
+		doc, err := encodeCellsToJSON(entry.typedRetainedCols, subCells)
+		if err != nil {
+			return nil, nil, err
+		}
+		retained[k] = doc
+	}
+	cols := make([]collections.TypedColumnBatch, len(entry.typedCols))
+	for ci, b := range entry.typedCols {
+		if b.isVec {
+			vecs := make([][]float32, n)
+			for k, op := range ops {
+				cell := op.cells[b.specIdx]
+				if cell.isNull || len(cell.vec) != b.dims {
+					return nil, nil, fmt.Errorf("ERR_INVALID_VECTOR: vector column %q requires non-null %d-dim float4[]", b.name, b.dims)
+				}
+				vecs[k] = cell.vec
+			}
+			cols[ci] = collections.TypedColumnBatch{Name: b.name, Float32Vectors: vecs}
+		} else {
+			strs := make([]string, n)
+			for k, op := range ops {
+				cell := op.cells[b.specIdx]
+				if cell.isNull {
+					return nil, nil, fmt.Errorf("ERR_INVALID_VALUE: column %q requires non-null text for cosine_normalized_f32_v1", b.name)
+				}
+				strs[k] = cell.str
+			}
+			cols[ci] = collections.TypedColumnBatch{Name: b.name, Strings: strs}
+		}
+	}
+	return retained, cols, nil
+}
+
 func insertCellsBatch(entry *collEntry, ids [][]byte, ops []stagedMutOp) error {
 	if entry.useTypedBatchAdmission {
-		n := len(ops)
-		retained := make([][]byte, n)
-		subCells := make([]collCell, len(entry.typedRetainedCols))
-		for k, op := range ops {
-			for dst, srcIdx := range entry.typedRetainedSpecIdxs {
-				subCells[dst] = op.cells[srcIdx]
-			}
-			doc, err := encodeCellsToJSON(entry.typedRetainedCols, subCells)
-			if err != nil {
-				return err
-			}
-			retained[k] = doc
+		retained, cols, err := buildTypedBatchInputs(entry, ops)
+		if err != nil {
+			return err
 		}
-		cols := make([]collections.TypedColumnBatch, len(entry.typedCols))
-		for ci, b := range entry.typedCols {
-			if b.isVec {
-				vecs := make([][]float32, n)
-				for k, op := range ops {
-					cell := op.cells[b.specIdx]
-					if cell.isNull || len(cell.vec) != b.dims {
-						return fmt.Errorf("ERR_INVALID_VECTOR: vector column %q requires non-null %d-dim float4[]", b.name, b.dims)
-					}
-					vecs[k] = cell.vec
-				}
-				cols[ci] = collections.TypedColumnBatch{Name: b.name, Float32Vectors: vecs}
-			} else {
-				strs := make([]string, n)
-				for k, op := range ops {
-					cell := op.cells[b.specIdx]
-					if cell.isNull {
-						return fmt.Errorf("ERR_INVALID_VALUE: column %q requires non-null text for cosine_normalized_f32_v1", b.name)
-					}
-					strs[k] = cell.str
-				}
-				cols[ci] = collections.TypedColumnBatch{Name: b.name, Strings: strs}
-			}
-		}
-		_, _, err := entry.col.InsertTypedBatchWithStats(ids, retained, cols)
+		_, _, err = entry.col.InsertTypedBatchWithStats(ids, retained, cols)
 		return err
 	}
 	if entry.useValidatedFloat32Proj && entry.vecColIdx >= 0 && len(ops) > 0 {

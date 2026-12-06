@@ -295,6 +295,41 @@ func TestVectorQuantCodecsMultiMetricAndRepresentation(t *testing.T) {
 			}
 		}
 
+		// Codex P2 regression: UPDATE with a non-unit vector must normalize via ReplaceTypedBatch.
+		nonUnit := make([]float32, dim)
+		nonUnit[0] = 3.0
+		nonUnit[1] = 4.0
+		updOp := stagedMutOp{
+			op:    collMutUpdate,
+			oldPK: ids[0],
+			newPK: ids[0],
+			cells: []collCell{{i64: 1}, {str: "c0"}, {vec: nonUnit}},
+		}
+		if err := cs.applyOpsToCollection(entry, []stagedMutOp{updOp}, nil, nil); err != nil {
+			t.Fatalf("UPDATE non-unit vector failed: %v", err)
+		}
+		rawUpd, err := entry.col.Get(ids[0])
+		if err != nil || rawUpd == nil {
+			t.Fatalf("Get after UPDATE: raw=%v err=%v", rawUpd != nil, err)
+		}
+		cellsUpd, err := cs.decodeStoredDocumentForEntry(entry, rawUpd)
+		if err != nil || math.Abs(float64(cellsUpd[2].vec[0]-0.6)) > 1e-5 || math.Abs(float64(cellsUpd[2].vec[1]-0.8)) > 1e-5 {
+			t.Fatalf("UPDATE non-unit vector not normalized: got[0..1]=%v err=%v", cellsUpd[2].vec[:2], err)
+		}
+
+		// Codex P1 regression: DELETE followed by commit-time sync failure must roll back via typed admission.
+		delOp := stagedMutOp{op: collMutDelete, oldPK: ids[0]}
+		simFail := context.DeadlineExceeded
+		if err := cs.applyOpsToCollection(entry, []stagedMutOp{delOp}, nil, func() error { return simFail }); err == nil {
+			t.Fatalf("expected simulated durability failure on DELETE")
+		} else if strings.Contains(err.Error(), "rollback restore failed") {
+			t.Fatalf("DELETE rollback restore failed: %v", err)
+		}
+		rawRestored, err := entry.col.Get(ids[0])
+		if err != nil || rawRestored == nil {
+			t.Fatalf("Get after rolled-back DELETE: raw=%v err=%v", rawRestored != nil, err)
+		}
+
 		// Rebuild HNSW + scalar_u8 quantized index.
 		if err := rebuildEntryVectorIndexLocked(ctx, entry); err != nil {
 			t.Fatalf("RebuildVectorIndex: %v", err)
