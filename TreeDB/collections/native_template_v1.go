@@ -23,30 +23,80 @@ type nativeTemplateResolver struct {
 	admit func(uint64) error
 }
 
-func nativeTemplateParseCharge(source int) (uint64, error) {
+func nativeTemplateRecordParseCharge(recordLen int) (uint64, error) {
 	// Each field consumes at least a length byte; include its owned string header,
 	// bytes, parsed record and decoder's object/map entry backing. Two original
-	// resolver maps may grow while their old buckets remain live. Record count is
-	// bounded by the input envelope's 32-byte hash + length + TD1T header.
-	if source < 0 {
+	// resolver maps may grow while their old buckets remain live.
+	if recordLen < 0 {
 		return 0, memtable.ErrCOWCapacity
 	}
-	n := uint64(source)
+	n := uint64(recordLen)
 	field := uint64(unsafe.Sizeof(string(""))) + 8
 	record := 3*uint64(unsafe.Sizeof(templateV1Record{})) + uint64(unsafe.Sizeof(templateV1Template{})) + 4*768
 	if n > ^uint64(0)/(field+8) {
 		return 0, memtable.ErrCOWCapacity
 	}
 	amount := memtable.COWAllocationCharge(n * (field + 8))
-	count := n/38 + 1
-	if count > ^uint64(0)/record {
-		return 0, memtable.ErrCOWCapacity
-	}
-	extra := memtable.COWAllocationCharge(count * record)
+	extra := memtable.COWAllocationCharge(record)
 	if extra > ^uint64(0)-amount {
 		return 0, memtable.ErrCOWCapacity
 	}
 	return amount + extra, nil
+}
+
+// nativeTemplateEnvelopeParseCharge scans a TD1E envelope header without
+// allocating and computes the exact conservative parse charge for its inline
+// TD1T template records (excluding the trailing TD1H/TD1D document payload).
+func nativeTemplateEnvelopeParseCharge(raw []byte) (int, uint64, error) {
+	if !hasTemplateV1Magic(raw, templateV1InputMagic) {
+		return 0, 0, nil
+	}
+	pos := len(templateV1InputMagic)
+	templateCount, err := readTemplateV1Uvarint(raw, &pos)
+	if err != nil || templateCount == 0 || templateCount > uint64((len(raw)-pos)/38) {
+		return 0, 0, nil
+	}
+	if templateCount > uint64(int(^uint(0)>>1)) {
+		return 0, 0, memtable.ErrCOWCapacity
+	}
+	recSize := uint64(unsafe.Sizeof(templateV1Record{}))
+	if templateCount > ^uint64(0)/recSize {
+		return 0, 0, memtable.ErrCOWCapacity
+	}
+	total := memtable.COWAllocationCharge(templateCount * recSize)
+	for i := uint64(0); i < templateCount; i++ {
+		if len(raw)-pos < 32 {
+			break
+		}
+		pos += 32
+		recordLen, rErr := readTemplateV1Uvarint(raw, &pos)
+		if rErr != nil || recordLen > uint64(len(raw)-pos) {
+			break
+		}
+		if recordLen > uint64(int(^uint(0)>>1)) {
+			return 0, 0, memtable.ErrCOWCapacity
+		}
+		recCharge, cErr := nativeTemplateRecordParseCharge(int(recordLen))
+		if cErr != nil {
+			return 0, 0, cErr
+		}
+		if recCharge > ^uint64(0)-total {
+			return 0, 0, memtable.ErrCOWCapacity
+		}
+		total += recCharge
+		pos += int(recordLen)
+	}
+	return int(templateCount), total, nil
+}
+
+// nativeTemplateInsertDocumentParseCharge returns the inline template record
+// count and conservative parse charge for a template-v1 insert document. Plain
+// TD1H hash-ref and TD1D stored documents carry zero inline TD1T records.
+func nativeTemplateInsertDocumentParseCharge(raw []byte) (int, uint64, error) {
+	if len(raw) >= 4 && raw[0] == 'T' && raw[1] == 'D' && raw[2] == '1' && (raw[3] == 'H' || raw[3] == 'D') {
+		return 0, 0, nil
+	}
+	return nativeTemplateEnvelopeParseCharge(raw)
 }
 func (r *nativeTemplateResolver) lookupTemplateV1(id uint64) (*templateV1Template, error) {
 	if err := r.admit(memtable.COWAllocationCharge(12)); err != nil {
@@ -59,7 +109,7 @@ func (r *nativeTemplateResolver) lookupTemplateV1(id uint64) (*templateV1Templat
 	if err != nil {
 		return nil, err
 	}
-	amount, err := nativeTemplateParseCharge(len(raw))
+	amount, err := nativeTemplateRecordParseCharge(len(raw))
 	if err != nil {
 		return nil, err
 	}
@@ -190,12 +240,30 @@ func (t *NativeJSONTxn) prepareTemplateDocuments(g *nativeJSONTxnBinding, docume
 		prepared, _, _, _, err := prepareInsertDocuments(documents, opts)
 		return prepared, opts, err
 	}
+	admit := func(n uint64) error { return t.admitStage(g, n) }
+	if err = admitNativeInsertArray(len(documents), uint64(unsafe.Sizeof(int(0)))+uint64(unsafe.Sizeof([]byte{})), admit); err != nil {
+		return nil, opts, err
+	}
+	var conversionBytes uint64
 	for _, doc := range documents {
-		amount, err := nativeTemplateParseCharge(len(doc))
-		if err != nil {
-			return nil, opts, err
+		_, amount, chargeErr := nativeTemplateInsertDocumentParseCharge(doc)
+		if chargeErr != nil {
+			return nil, opts, chargeErr
 		}
-		if err = t.admitStage(g, amount); err != nil {
+		if amount > 0 {
+			if err = admit(amount); err != nil {
+				return nil, opts, err
+			}
+		}
+		if !(len(doc) >= 4 && doc[0] == 'T' && doc[1] == 'D' && doc[2] == '1' && doc[3] == 'D') {
+			if uint64(len(doc)) > ^uint64(0)-conversionBytes {
+				return nil, opts, memtable.ErrCOWCapacity
+			}
+			conversionBytes += uint64(len(doc))
+		}
+	}
+	if conversionBytes > 0 {
+		if err = admit(memtable.COWAllocationCharge(conversionBytes)); err != nil {
 			return nil, opts, err
 		}
 	}
@@ -624,21 +692,25 @@ func (t *NativeJSONTxn) lowerNativeTemplateDocuments(g *nativeJSONTxnBinding, ki
 	}
 	recordCapacity := len(sidecar)
 	for _, document := range documents {
-		// Every embedded definition consumes at least hash+length+TD1T+count.
-		if len(document)/38 > limit-recordCapacity {
+		if hasTemplateV1Magic(document, templateV1StoredMagic) {
+			continue
+		}
+		recCount, amount, chargeErr := nativeTemplateEnvelopeParseCharge(document)
+		if chargeErr != nil {
+			return nil, chargeErr
+		}
+		if recCount > limit-recordCapacity {
 			return nil, memtable.ErrCOWCapacity
 		}
-		recordCapacity += len(document) / 38
-		amount, err := nativeTemplateParseCharge(len(document))
-		if err != nil {
-			return nil, err
-		}
-		if err = admit(amount); err != nil {
-			return nil, err
+		recordCapacity += recCount
+		if amount > 0 {
+			if err := admit(amount); err != nil {
+				return nil, err
+			}
 		}
 	}
 	for _, record := range sidecar {
-		amount, err := nativeTemplateParseCharge(len(record))
+		amount, err := nativeTemplateRecordParseCharge(len(record))
 		if err != nil {
 			return nil, err
 		}

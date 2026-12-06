@@ -183,7 +183,7 @@ func (r *nativeBulkTemplateResolver) lookupTemplateV1(id uint64) (*templateV1Tem
 	if err != nil {
 		return nil, err
 	}
-	amount, err := nativeTemplateParseCharge(len(raw))
+	amount, err := nativeTemplateRecordParseCharge(len(raw))
 	if err != nil {
 		return nil, err
 	}
@@ -453,10 +453,10 @@ func prepareNativeBulkInsertPreimage(m *NativeJSONManager, name string, ids, doc
 		plannerOpts.trustedBSONDocuments = true
 	}
 	var tplResolver *nativeBulkTemplateResolver
+	var tplParseCharge uint64
 	if isTemplateV1 {
-		var tplParseCharge uint64
 		for _, doc := range documents {
-			amount, chargeErr := nativeTemplateParseCharge(len(doc))
+			_, amount, chargeErr := nativeTemplateInsertDocumentParseCharge(doc)
 			if chargeErr != nil {
 				return nil, chargeErr
 			}
@@ -465,8 +465,10 @@ func prepareNativeBulkInsertPreimage(m *NativeJSONManager, name string, ids, doc
 			}
 			tplParseCharge += amount
 		}
-		if err = admitTemp(tplParseCharge); err != nil {
-			return nil, err
+		if tplParseCharge > 0 {
+			if err = admitTemp(tplParseCharge); err != nil {
+				return nil, err
+			}
 		}
 		if err = admitNativeInsertArray(n, uint64(unsafe.Sizeof(int(0)))+uint64(unsafe.Sizeof([]byte{})), admitTemp); err != nil {
 			return nil, err
@@ -490,6 +492,16 @@ func prepareNativeBulkInsertPreimage(m *NativeJSONManager, name string, ids, doc
 	if isTemplateV1 {
 		if len(tplRecords) > 0 {
 			return nil, nil
+		}
+		// Release dead temporary inline-template parse admission immediately
+		// before index extraction and WAL payload encoding.
+		if tplParseCharge > 0 && tplParseCharge <= tempCharge && tplParseCharge <= p.charge {
+			tempCharge -= tplParseCharge
+			nextCharge := p.charge - tplParseCharge
+			if resizeErr := p.lease.Resize(nextCharge); resizeErr == nil {
+				p.charge = nextCharge
+			}
+			tplParseCharge = 0
 		}
 		if preparedResolver != nil {
 			plannerOpts.templateResolver = preparedResolver

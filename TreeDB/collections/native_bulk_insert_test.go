@@ -1773,11 +1773,18 @@ func TestNativeBulkInsertPreimageTemplateV1RejectsOversizedParseBeforePrepare(t 
 		t.Fatalf("open col: %v", err)
 	}
 
-	// Build a batch of template-v1 envelopes whose combined
-	// nativeTemplateParseCharge (~22 MiB) exceeds the 4 MiB MaxInFlightBytes
-	// COW budget so admission must reject before parsing.
-	bigPad := strings.Repeat("a", 8192)
-	doc, err := EncodeTemplateV1DocumentJSON([]byte(`{"_id":"big","payload":"` + bigPad + `"}`))
+	// Build a batch of TD1E envelopes with a genuinely large inline TD1T
+	// template definition (128 long field names => ~16.6 KiB TD1T record) so
+	// the combined inline-template parse charge (~17 MiB) exceeds the 4 MiB
+	// MaxInFlightBytes COW budget and admission rejects before parsing.
+	var sb strings.Builder
+	sb.WriteString(`{"_id":"big"`)
+	fieldPad := strings.Repeat("k", 120)
+	for f := 0; f < 128; f++ {
+		fmt.Fprintf(&sb, `,"%s_%03d":1`, fieldPad, f)
+	}
+	sb.WriteByte('}')
+	doc, err := EncodeTemplateV1DocumentJSON([]byte(sb.String()))
 	if err != nil {
 		t.Fatalf("encode: %v", err)
 	}
@@ -1796,5 +1803,180 @@ func TestNativeBulkInsertPreimageTemplateV1RejectsOversizedParseBeforePrepare(t 
 	}
 	if !errors.Is(err, memtable.ErrCOWCapacity) {
 		t.Fatalf("prepareNativeBulkInsertPreimage err=%v want ErrCOWCapacity", err)
+	}
+}
+
+func TestNativeBulkInsertPreimageTemplateV1LargeValuePayloadNotMischarged(t *testing.T) {
+	dir := t.TempDir()
+	opts := treedb.OptionsFor(treedb.ProfileNoWALFast, dir)
+	opts.MemtableMode = "cow_btree"
+	limits := treedb.DefaultCOWMemtableLimits()
+	limits.MaxTotalBytes = 8 << 20
+	limits.MaxInFlightBytes = 4 << 20
+	limits.MaxRetiredBytes = 8 << 20
+	limits.MaxGenerationBytes = 2 << 20
+	opts.COWMemtableLimits = limits
+	opts.BackgroundCheckpointInterval = -1
+	opts.BackgroundCheckpointIdleDuration = -1
+	owner, err := treedb.Open(opts)
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	defer owner.Close()
+	backend, err := owner.NativeSemanticBackend()
+	if err != nil {
+		t.Fatalf("backend: %v", err)
+	}
+	mgr := NewCollectionManager(backend)
+	defer mgr.Close()
+	meta := &CollectionMeta{
+		Name:    "tv1_val_payload",
+		Options: CollectionOptions{DocumentFormat: DocumentFormatTemplateV1},
+	}
+	if _, err := mgr.CreateCollection(meta); err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	col, err := mgr.OpenCollection("tv1_val_payload")
+	if err != nil {
+		t.Fatalf("open col: %v", err)
+	}
+
+	// Seed the 2-field template first so preimage runs on the known-template fast path.
+	bigPad := strings.Repeat("a", 8192)
+	seedDoc, err := EncodeTemplateV1DocumentJSON([]byte(`{"_id":"seed","payload":"` + bigPad + `"}`))
+	if err != nil {
+		t.Fatalf("encode seed: %v", err)
+	}
+	if _, err := col.InsertBatch([][]byte{[]byte("seed")}, [][]byte{seedDoc}); err != nil {
+		t.Fatalf("seed insert: %v", err)
+	}
+
+	// Both TD1E envelopes with an 8 KiB value body (tiny 2-field TD1T header)
+	// and TD1H hash-ref docs (zero inline templates) must fit comfortably inside
+	// the 4 MiB MaxInFlightBytes budget.
+	parsedSeed, err := parseTemplateV1InsertDocument(seedDoc, false)
+	if err != nil {
+		t.Fatalf("parse seed: %v", err)
+	}
+	hashOnlyDoc := seedDoc[parsedSeed.hashDocumentOffset:]
+
+	for _, tc := range []struct {
+		name string
+		doc  []byte
+	}{
+		{name: "td1e_large_value_body", doc: seedDoc},
+		{name: "td1h_hash_ref", doc: hashOnlyDoc},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const batchCount = 32
+			ids := make([][]byte, batchCount)
+			docs := make([][]byte, batchCount)
+			for i := 0; i < batchCount; i++ {
+				ids[i] = []byte(fmt.Sprintf("%s-%02d", tc.name, i))
+				docs[i] = tc.doc
+			}
+			pre, err := prepareNativeBulkInsertPreimage(col.nativeJSON, col.name, ids, docs, false, false)
+			if err != nil {
+				t.Fatalf("prepareNativeBulkInsertPreimage(%s) err=%v want nil", tc.name, err)
+			}
+			if pre == nil {
+				t.Fatalf("prepareNativeBulkInsertPreimage(%s) returned nil preimage", tc.name)
+			}
+			pre.Close()
+		})
+	}
+}
+
+func TestNativeBulkInsertTemplateV1ConcurrentExtra32Standalone(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		profile treedb.Profile
+	}{
+		{name: "command_wal_relaxed", profile: treedb.ProfileCommandWALRelaxed},
+		{name: "command_wal_durable", profile: treedb.ProfileCommandWALDurable},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			opts := treedb.OptionsFor(tc.profile, t.TempDir())
+			opts.MemtableMode = "cow_btree"
+			opts.COWMemtableLimits = treedb.StandaloneCOWMemtableLimits()
+			owner, err := treedb.Open(opts)
+			if err != nil {
+				t.Fatalf("open: %v", err)
+			}
+			defer owner.Close()
+			backend, err := owner.NativeSemanticBackend()
+			if err != nil {
+				t.Fatalf("backend: %v", err)
+			}
+			mgr := NewCollectionManager(backend)
+			defer mgr.Close()
+			meta := &CollectionMeta{
+				Name:    "tv1_extra32",
+				Options: CollectionOptions{DocumentFormat: DocumentFormatTemplateV1},
+			}
+			if _, err := mgr.CreateCollection(meta); err != nil {
+				t.Fatalf("create: %v", err)
+			}
+			col, err := mgr.OpenCollection("tv1_extra32")
+			if err != nil {
+				t.Fatalf("open col: %v", err)
+			}
+
+			// Build an extra=32 (~1.2 KB) template-v1 document matching the 1MM benchmark shape.
+			var sb strings.Builder
+			sb.WriteString(`{"_id":"seed","seq":0,"bucket":0,"tag":"t0"`)
+			valPad := strings.Repeat("v", 24)
+			for f := 0; f < 32; f++ {
+				fmt.Fprintf(&sb, `,"extra_%02d":"%s"`, f, valPad)
+			}
+			sb.WriteByte('}')
+			tplDoc, err := EncodeTemplateV1DocumentJSON([]byte(sb.String()))
+			if err != nil {
+				t.Fatalf("encode: %v", err)
+			}
+			if _, err := col.InsertBatch([][]byte{[]byte("seed")}, [][]byte{tplDoc}); err != nil {
+				t.Fatalf("seed insert: %v", err)
+			}
+			parsed, err := parseTemplateV1InsertDocument(tplDoc, false)
+			if err != nil {
+				t.Fatalf("parse: %v", err)
+			}
+			hashDoc := tplDoc[parsed.hashDocumentOffset:]
+
+			const (
+				producers = 8
+				batchSize = 2500
+			)
+			var wg sync.WaitGroup
+			errs := make([]error, producers)
+			for p := 0; p < producers; p++ {
+				wg.Add(1)
+				go func(pid int) {
+					defer wg.Done()
+					ids := make([][]byte, batchSize)
+					docs := make([][]byte, batchSize)
+					for i := 0; i < batchSize; i++ {
+						ids[i] = []byte(fmt.Sprintf("p%02d-d%05d", pid, i))
+						docs[i] = hashDoc
+					}
+					_, errs[pid] = col.InsertBatch(ids, docs)
+				}(p)
+			}
+			wg.Wait()
+			for p, err := range errs {
+				if err != nil {
+					t.Fatalf("producer %d InsertBatch failed: %v", p, err)
+				}
+			}
+			for p := 0; p < producers; p++ {
+				for _, idx := range []int{0, batchSize - 1} {
+					id := []byte(fmt.Sprintf("p%02d-d%05d", p, idx))
+					got, err := col.Get(id)
+					if err != nil || len(got) == 0 {
+						t.Fatalf("Get(%q) len=%d err=%v", id, len(got), err)
+					}
+				}
+			}
+		})
 	}
 }
