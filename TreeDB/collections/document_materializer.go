@@ -201,6 +201,7 @@ type CollectionReadView struct {
 	validatedPointRowRefs           *columnPhysicalScanSnapshotView
 	forceAssetReadAtFallbackForTest bool
 	rlsEnforce                      bool
+	rlsBypass                       bool
 	rlsCtx                          context.Context
 	rlsPrincipal                    Principal
 	rlsPolicy                       RLSPolicy
@@ -222,10 +223,17 @@ func (v *CollectionReadView) Meta() (CollectionMeta, error) {
 	return *v.catalog.meta.copy(), nil
 }
 
+func (v *CollectionReadView) rlsPostOpenUnauthenticated() bool {
+	return v != nil && !v.rlsEnforce && !v.rlsBypass && v.collection != nil && v.collection.RLSEnabled()
+}
+
 // GetIntoWithFormat reads one document by primary ID into dst from this view's
 // pinned snapshot and returns the collection's DocumentFormat from the same
 // captured catalog.
 func (v *CollectionReadView) GetIntoWithFormat(documentID []byte, dst []byte) ([]byte, DocumentFormat, bool, error) {
+	if v.rlsPostOpenUnauthenticated() {
+		return dst[:0], "", false, ErrRLSMissingPrincipal
+	}
 	if v == nil || !v.rlsEnforce || v.collection == nil {
 		return v.getIntoWithFormatUnchecked(documentID, dst)
 	}
@@ -388,6 +396,7 @@ func (c *Collection) OpenCollectionReadView() (*CollectionReadView, error) {
 func (c *Collection) OpenCollectionReadViewContext(ctx context.Context) (*CollectionReadView, error) {
 	var (
 		enforce   bool
+		bypassRLS bool
 		principal Principal
 		policy    RLSPolicy
 	)
@@ -396,7 +405,9 @@ func (c *Collection) OpenCollectionReadViewContext(ctx context.Context) (*Collec
 		if err != nil {
 			return nil, err
 		}
-		if !bypass {
+		if bypass {
+			bypassRLS = true
+		} else {
 			enforce = true
 			principal = p
 			policy = pol
@@ -405,6 +416,9 @@ func (c *Collection) OpenCollectionReadViewContext(ctx context.Context) (*Collec
 	view, err := c.openCollectionReadViewUnchecked()
 	if err != nil {
 		return nil, err
+	}
+	if bypassRLS {
+		view.rlsBypass = true
 	}
 	if enforce {
 		view.rlsEnforce = true
@@ -604,6 +618,9 @@ func (v *CollectionReadView) Close() error {
 // FetchDocumentsByID materializes full documents for ids in input order. Missing
 // documents produce Found=false results without failing the whole fetch.
 func (v *CollectionReadView) FetchDocumentsByID(ids [][]byte, opts DocumentFetchOptions) (DocumentFetchResponse, error) {
+	if v.rlsPostOpenUnauthenticated() {
+		return DocumentFetchResponse{}, ErrRLSMissingPrincipal
+	}
 	if v != nil && v.rlsEnforce && v.collection != nil {
 		resp, err := v.fetchDocumentsByIDUnchecked(ids, opts)
 		if err != nil {
@@ -925,6 +942,9 @@ func (v *CollectionReadView) clearDerivedRowFetchCaches() {
 // refs in input order using the read view's persisted point locator. Missing
 // or deleted documents return Found=false.
 func (v *CollectionReadView) LookupDocumentRowRefsByID(ids [][]byte, opts DocumentFetchOptions) (DocumentRowRefLookupResponse, error) {
+	if v.rlsPostOpenUnauthenticated() {
+		return DocumentRowRefLookupResponse{}, ErrRLSMissingPrincipal
+	}
 	if v != nil && v.rlsEnforce {
 		return DocumentRowRefLookupResponse{}, ErrRLSDenied
 	}
@@ -1469,6 +1489,9 @@ func (v *CollectionReadView) pointRowScanProjection(view columnPhysicalScanSnaps
 // fetches are strict: a missing primary-root document, stale ref, or physical
 // mismatch fails the request instead of silently returning a partial batch.
 func (v *CollectionReadView) FetchDocumentsByRowRef(refs []DocumentRowRef, opts DocumentFetchOptions) (DocumentFetchResponse, error) {
+	if v.rlsPostOpenUnauthenticated() {
+		return DocumentFetchResponse{}, ErrRLSMissingPrincipal
+	}
 	if v != nil && v.rlsEnforce {
 		return DocumentFetchResponse{}, ErrRLSDenied
 	}

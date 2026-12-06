@@ -1406,7 +1406,7 @@ func (c *Collection) searchVectorIndexOneShot(opts VectorIndexSearchOptions) (Ve
 		markCollectionVectorIndexOneShotOpenSetup(&response.Stats)
 		return response, err
 	}
-	response, err = searcher.Search(VectorIndexSearcherSearchOptions{
+	response, err = searcher.searchUnchecked(VectorIndexSearcherSearchOptions{
 		Query:                     opts.Query,
 		QueryMode:                 opts.QueryMode,
 		QuantizedIndexName:        opts.QuantizedIndexName,
@@ -2083,12 +2083,16 @@ func failClosedColumnGraphReaderOpenStatus(def VectorIndexDefinition, status Vec
 // Search runs one vector-index query against the searcher's bound snapshot.
 // Returned result IDs and documents are copied into response-owned buffers.
 func (s *VectorIndexSearcher) Search(opts VectorIndexSearcherSearchOptions) (VectorIndexSearchResponse, error) {
+	if s != nil && s.collection != nil && s.collection.RLSEnabled() {
+		return VectorIndexSearchResponse{}, ErrRLSMissingPrincipal
+	}
+	return s.searchUnchecked(opts)
+}
+
+func (s *VectorIndexSearcher) searchUnchecked(opts VectorIndexSearcherSearchOptions) (VectorIndexSearchResponse, error) {
 	var response VectorIndexSearchResponse
 	if s == nil || s.reader == nil || s.collection == nil {
 		return response, errors.New("collections: nil vector index searcher")
-	}
-	if s.collection.RLSEnabled() {
-		return response, ErrRLSMissingPrincipal
 	}
 	response.IndexName = s.indexName
 	response.Strategy = s.strategy
