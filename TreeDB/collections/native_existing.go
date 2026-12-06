@@ -8,6 +8,7 @@ import (
 	"weak"
 
 	backenddb "github.com/snissn/gomap/TreeDB/db"
+	"github.com/snissn/gomap/TreeDB/internal/dictdb"
 	"github.com/snissn/gomap/TreeDB/internal/memtable"
 	"github.com/snissn/gomap/TreeDB/tree"
 )
@@ -33,7 +34,7 @@ func setNativeBulkCapacityDrainHookForTest(fn func()) func() {
 }
 
 func isRetryableBulkCapacityRefusal(err error, journal *nativeOperationJournal) bool {
-	if !errors.Is(err, memtable.ErrCOWCapacity) {
+	if !errors.Is(err, memtable.ErrCOWCapacity) && !errors.Is(err, dictdb.ErrReadDefinitionCapacity) {
 		return false
 	}
 	if errors.Is(err, ErrCommitAmbiguous) || errors.Is(err, backenddb.ErrClosed) || backenddb.CommitPublicationAccepted(err) {

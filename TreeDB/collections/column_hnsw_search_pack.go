@@ -260,6 +260,7 @@ type columnHNSWSearchPackDecodeOptions struct {
 	MaxLayers                uint32
 	MaxNeighbors             uint64
 	MaxDocumentIDBytes       uint64
+	DecryptRootDir           string
 }
 
 type columnHNSWSearchPack struct {

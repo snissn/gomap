@@ -204,11 +204,14 @@ func (c *Collection) openColumnHNSWSearchPackPreparedViewForReaderNoTimerWithSou
 	if err != nil {
 		return nil, columnHNSWSearchPackPreparedStatusInvalid, err
 	}
-	view, err := newColumnHNSWSearchPackPreparedViewFromHandle(manager, handle, columnHNSWSearchPackDecodeOptions{ExpectedBaseIdentity: columnHNSWSearchPackBaseIdentity{
-		ManifestGeneration: graph.BaseManifestGeneration,
-		ManifestChecksum:   graph.BaseManifestChecksum,
-		SchemaHash:         graph.BaseSchemaHash,
-	}})
+	view, err := newColumnHNSWSearchPackPreparedViewFromHandle(manager, handle, columnHNSWSearchPackDecodeOptions{
+		DecryptRootDir: c.db.ColumnAssetRootDir(),
+		ExpectedBaseIdentity: columnHNSWSearchPackBaseIdentity{
+			ManifestGeneration: graph.BaseManifestGeneration,
+			ManifestChecksum:   graph.BaseManifestChecksum,
+			SchemaHash:         graph.BaseSchemaHash,
+		},
+	})
 	if err != nil {
 		releaseErr := handle.Release()
 		return nil, columnHNSWSearchPackPreparedStatusInvalid, errors.Join(err, releaseErr)
@@ -274,16 +277,31 @@ func newColumnHNSWSearchPackPreparedViewFromHandleWithContext(ctx context.Contex
 	if err := validateColumnHNSWSearchPackHandleChecksumWithContext(ctx, handle); err != nil {
 		return nil, err
 	}
+	decrypted := false
+	if hasColumnAssetEncryptedEnvelope(raw) {
+		key := handle.Key()
+		fc := columnAssetCipherForRoot(opts.DecryptRootDir)
+		plain, decErr := OpenColumnAssetBlock(fc, key.FileID, key.Offset, raw)
+		if decErr != nil {
+			return nil, decErr
+		}
+		raw = plain
+		decrypted = true
+	}
 	pack, opts, err := decodeColumnHNSWSearchPackEnvelopeWithContext(ctx, raw, opts)
 	if err != nil {
 		return nil, err
+	}
+	viewSource := handle.Source()
+	if decrypted {
+		viewSource = mappedresource.SourceHeapCopy
 	}
 	view := &columnHNSWSearchPackPreparedView{
 		Header:   pack.Header,
 		Sections: append([]columnHNSWSearchPackSection(nil), pack.Sections...),
 		manager:  manager,
 		handle:   handle,
-		source:   handle.Source(),
+		source:   viewSource,
 	}
 	switch view.source {
 	case mappedresource.SourceMapped:
@@ -329,6 +347,19 @@ func newColumnHNSWSearchPackPreparedViewFromSectionHandlesWithContext(ctx contex
 	if err := validateColumnHNSWSearchPackHandleChecksumWithContext(ctx, root); err != nil {
 		return nil, err
 	}
+	decryptedRoot := false
+	if hasColumnAssetEncryptedEnvelope(raw) {
+		rk := root.Key()
+		plain, decErr := OpenColumnAssetBlock(columnAssetCipherForRoot(opts.DecryptRootDir), rk.FileID, rk.Offset, raw)
+		if decErr != nil {
+			return nil, decErr
+		}
+		raw = plain
+		decryptedRoot = true
+		if len(raw) < columnHNSWSearchPackHeaderSizeV2 {
+			return nil, errors.New("collections: chunked hnsw_search_pack_v1 root is truncated")
+		}
+	}
 	totalLength := hnswPackU64(raw, columnHNSWSearchPackHeaderTotalLengthOffset)
 	pack, opts, err := decodeColumnHNSWSearchPackEnvelopeMetadataWithContext(ctx, raw, totalLength, opts, false)
 	if err != nil {
@@ -340,10 +371,14 @@ func newColumnHNSWSearchPackPreparedViewFromSectionHandlesWithContext(ctx contex
 	if err := validateColumnHNSWSearchPackChunkedGeometry(raw, pack); err != nil {
 		return nil, err
 	}
+	rootSource := root.Source()
+	if decryptedRoot {
+		rootSource = mappedresource.SourceHeapCopy
+	}
 	allHandles := make([]*mappedresource.Handle, 0)
 	view := &columnHNSWSearchPackPreparedView{
 		Header: pack.Header, Sections: append([]columnHNSWSearchPackSection(nil), pack.Sections...),
-		manager: manager, handle: root, source: root.Source(),
+		manager: manager, handle: root, source: rootSource,
 	}
 	allMapped := view.source == mappedresource.SourceMapped
 	sectionChunks := make(map[columnHNSWSearchPackSectionKey][][]byte, len(pack.Sections))
@@ -355,20 +390,33 @@ func newColumnHNSWSearchPackPreparedViewFromSectionHandlesWithContext(ctx contex
 		var length uint64
 		var checksum uint32
 		for _, h := range handles {
-			if h == nil || h.Released() || len(h.Bytes()) == 0 || uint64(len(h.Bytes())) > section.Length-length {
+			if h == nil || h.Released() || len(h.Bytes()) == 0 {
 				return nil, fmt.Errorf("collections: chunked hnsw_search_pack_v1 section %s[%d] extent", section.Kind, section.Index)
 			}
 			if err := validateColumnHNSWSearchPackHandleChecksumWithContext(ctx, h); err != nil {
 				return nil, err
 			}
 			bytes := h.Bytes()
+			decryptedChunk := false
+			if hasColumnAssetEncryptedEnvelope(bytes) {
+				hk := h.Key()
+				plain, decErr := OpenColumnAssetBlock(columnAssetCipherForRoot(opts.DecryptRootDir), hk.FileID, hk.Offset, bytes)
+				if decErr != nil {
+					return nil, decErr
+				}
+				bytes = plain
+				decryptedChunk = true
+			}
+			if len(bytes) == 0 || uint64(len(bytes)) > section.Length-length {
+				return nil, fmt.Errorf("collections: chunked hnsw_search_pack_v1 section %s[%d] extent", section.Kind, section.Index)
+			}
 			length += uint64(len(bytes))
 			checksum = internalcrc.Update(checksum, bytes)
 			sectionChunks[key] = append(sectionChunks[key], bytes)
 			allHandles = append(allHandles, h)
-			if h.Source() == mappedresource.SourceMapped {
+			if !decryptedChunk && h.Source() == mappedresource.SourceMapped {
 				view.mappedBytes += uint64(h.AccountedBytes())
-			} else if h.Source() == mappedresource.SourceHeapCopy {
+			} else if decryptedChunk || h.Source() == mappedresource.SourceHeapCopy {
 				view.heapCopyBytes += uint64(len(bytes))
 				allMapped = false
 			} else {

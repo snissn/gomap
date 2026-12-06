@@ -117,6 +117,7 @@ func vacuumIndexOffline(opts Options, fail vacuumFailpoint) (retErr error) {
 			AutoPolicy:         opts.ValueLog.AutoPolicy,
 			BlockCodec:         opts.ValueLog.BlockCodec,
 			AllowOuterLeafZSTD: opts.ValueLog.AllowOuterLeafZSTD,
+			EncryptionKeyRing:  opts.EncryptionKeyRing,
 		})
 		if err != nil {
 			return err

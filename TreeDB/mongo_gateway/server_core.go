@@ -946,7 +946,7 @@ func (s *Server) handleMsgIntoWithID(ctx context.Context, dst []byte, h wire.Hea
 		return msgResponse, retainRequestBody, err
 	}
 
-	if name == "find" && (s.clusterSubmitterConfigured() || !hasTransactionMarkersFast(msg.Body)) {
+	if name == "find" && !hasTransactionMarkersFast(msg.Body) {
 		// The find path builds a raw OP_MSG response directly.
 		responseID := s.nextResponseIDForConn(nextRespID)
 		var responseOK bool
@@ -1022,8 +1022,11 @@ func (s *Server) commandResponse(ctx context.Context, name string, command wire.
 			return response, err
 		}
 	}
-	if !s.clusterSubmitterConfigured() && isSupportedStandaloneTxnCommand(name) && hasTransactionMarkersFast(command) {
-		return s.dispatchTransactionalCommand(ctx, name, command, sequences, cursorOwner)
+	if isSupportedStandaloneTxnCommand(name) && hasTransactionMarkersFast(command) {
+		if !s.clusterSubmitterConfigured() || s.clusterSingleOwnerSupported() {
+			return s.dispatchTransactionalCommand(ctx, name, command, sequences, cursorOwner)
+		}
+		return commandError(commandCodeBadValue, "BadValue", "Mongo gateway cluster "+name+" does not support transactions")
 	}
 	if commandRejectsTransactionMarkers(name) {
 		if doc, rejected, err := rejectTransactionalCommand(command, name); rejected {

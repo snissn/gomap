@@ -410,7 +410,7 @@ func appendColumnVectorGraphQuantizedPreparedAssetWithStableAuthority(assetRootD
 	if closeErr != nil {
 		return columnVectorGraphPreparedQuantizedAsset{}, closeErr
 	}
-	if ref.Namespace != sourceCfg.AssetManager.Namespace || ref.Kind != ColumnAssetKindTCS1TypedColumnPart || ref.Generation != generation || ref.PartID != partID || ref.Length != int64(len(payload)) {
+	if ref.Namespace != sourceCfg.AssetManager.Namespace || ref.Kind != ColumnAssetKindTCS1TypedColumnPart || ref.Generation != generation || ref.PartID != partID || !columnAssetMatchesDecryptedRefLen(int64(len(payload)), ref) {
 		return columnVectorGraphPreparedQuantizedAsset{}, fmt.Errorf("collections: invalid column_graph quantized asset ref %+v", ref)
 	}
 	return columnVectorGraphPreparedQuantizedAsset{Definition: q, Role: role, AssetID: assetID, Config: sourceCfg, Ref: ref, Bytes: ref.Length, Rows: rows, SchemaHash: sourceCfg.SchemaHash}, nil
@@ -1729,17 +1729,27 @@ func prepareColumnVectorGraphQuantizedAssetFromImage(def VectorIndexDefinition, 
 
 func prepareColumnVectorGraphQuantizedAssetFromImages(def VectorIndexDefinition, graph columnVectorGraphManifestSnapshot, q QuantizedVectorIndexDefinition, assets columnVectorGraphQuantizedAssetSet, codeImage, alphaImage typedcolumn.ColumnPartImage) (*quantizedasset.Prepared, error) {
 	codeRef := columnVectorGraphQuantizedAssetRefIdentity(assets.Codes.Ref)
+	codeAssetBytes := assets.Codes.AssetBytes
+	if int64(len(codeImage.Bytes)) != codeRef.Length && columnAssetMatchesDecryptedRefLen(int64(len(codeImage.Bytes)), assets.Codes.Ref) {
+		codeRef.Length = int64(len(codeImage.Bytes))
+		codeAssetBytes = int64(len(codeImage.Bytes))
+	}
 	alphaRef := quantizedasset.AssetRefIdentity{}
+	alphaAssetBytes := assets.Alpha.AssetBytes
 	if assets.HasAlpha {
 		alphaRef = columnVectorGraphQuantizedAssetRefIdentity(assets.Alpha.Ref)
+		if int64(len(alphaImage.Bytes)) != alphaRef.Length && columnAssetMatchesDecryptedRefLen(int64(len(alphaImage.Bytes)), assets.Alpha.Ref) {
+			alphaRef.Length = int64(len(alphaImage.Bytes))
+			alphaAssetBytes = int64(len(alphaImage.Bytes))
+		}
 	}
 	schema, err := columnVectorGraphQuantizedAssetSchemaFromAssets(def, graph, q, assets, codeRef, alphaRef)
 	if err != nil {
 		return nil, fmt.Errorf("%w: quantized asset %q schema: %v", errColumnVectorGraphQuantizedAssetInvalid, q.Name, err)
 	}
-	parts := []quantizedasset.PartImageSource{{AssetID: assets.Codes.AssetID, Image: codeImage, Ref: codeRef, AssetBytes: assets.Codes.AssetBytes, SourceSchemaHash: assets.Codes.SourceSchemaHash}}
+	parts := []quantizedasset.PartImageSource{{AssetID: assets.Codes.AssetID, Image: codeImage, Ref: codeRef, AssetBytes: codeAssetBytes, SourceSchemaHash: assets.Codes.SourceSchemaHash}}
 	if assets.HasAlpha {
-		parts = append(parts, quantizedasset.PartImageSource{AssetID: assets.Alpha.AssetID, Image: alphaImage, Ref: alphaRef, AssetBytes: assets.Alpha.AssetBytes, SourceSchemaHash: assets.Alpha.SourceSchemaHash})
+		parts = append(parts, quantizedasset.PartImageSource{AssetID: assets.Alpha.AssetID, Image: alphaImage, Ref: alphaRef, AssetBytes: alphaAssetBytes, SourceSchemaHash: assets.Alpha.SourceSchemaHash})
 	}
 	expectedGranuleCount := schema.GranuleCount
 	if q.Codec == QuantizedVectorCodecScalarU8 && !scalarU8CalibrationIsLegacy(q) {
@@ -1897,6 +1907,14 @@ func readColumnVectorGraphQuantizedAssetResourceBytesWithSourceAccess(ctx contex
 				return nil, nil, "", err
 			}
 		}
+		if hasColumnAssetEncryptedEnvelope(raw) {
+			plain, openErr := OpenColumnAssetBlock(columnAssetCipherForRoot(rootDir), ref.FileID, ref.Offset, raw)
+			if openErr != nil {
+				_ = handle.Release()
+				return nil, nil, "", openErr
+			}
+			return plain, &columnVectorGraphQuantizedAssetResource{manager: manager, handle: handle}, mappedresource.SourceHeapCopy, nil
+		}
 		return raw, &columnVectorGraphQuantizedAssetResource{manager: manager, handle: handle}, handle.Source(), nil
 	}
 	readCache, err := newColumnPhysicalAssetReadCache(rootDir, ref.Namespace)
@@ -1923,6 +1941,15 @@ func readColumnVectorGraphQuantizedAssetResourceBytesWithSourceAccess(ctx contex
 			_ = readCache.close()
 			return nil, nil, "", err
 		}
+		if hasColumnAssetEncryptedEnvelope(raw) {
+			plain, openErr := OpenColumnAssetBlock(columnAssetCipherForRoot(rootDir), ref.FileID, ref.Offset, raw)
+			if openErr != nil {
+				_ = handle.Release()
+				_ = readCache.close()
+				return nil, nil, "", openErr
+			}
+			return plain, &columnVectorGraphQuantizedAssetResource{manager: manager, handle: handle, readCache: &readCache}, mappedresource.SourceHeapCopy, nil
+		}
 		return raw, &columnVectorGraphQuantizedAssetResource{manager: manager, handle: handle, readCache: &readCache}, mappedresource.SourceMapped, nil
 	}
 	raw, err := readColumnPhysicalAssetFromReaderAtWithChecksum(reader.readerAt(), ref, nil, false)
@@ -1940,6 +1967,14 @@ func readColumnVectorGraphQuantizedAssetResourceBytesWithSourceAccess(ctx contex
 	handle, err := manager.AcquireBytes(key, scope, mappedresource.SourceHeapCopy, raw, opts)
 	if err != nil {
 		return nil, nil, "", err
+	}
+	if hasColumnAssetEncryptedEnvelope(raw) {
+		plain, openErr := OpenColumnAssetBlock(columnAssetCipherForRoot(rootDir), ref.FileID, ref.Offset, raw)
+		if openErr != nil {
+			_ = handle.Release()
+			return nil, nil, "", openErr
+		}
+		return plain, &columnVectorGraphQuantizedAssetResource{manager: manager, handle: handle}, mappedresource.SourceHeapCopy, nil
 	}
 	return raw, &columnVectorGraphQuantizedAssetResource{manager: manager, handle: handle}, mappedresource.SourceHeapCopy, nil
 }

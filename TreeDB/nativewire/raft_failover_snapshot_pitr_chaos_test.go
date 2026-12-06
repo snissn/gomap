@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -219,6 +220,214 @@ func (c *chaosThreeNodeDataCluster) waitForLeader(t *testing.T, ctx context.Cont
 	return leader
 }
 
+func isTransientRaftLeaderErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, raftcluster.ErrNotLeader) ||
+		errors.Is(err, raftcluster.ErrAdmissionUnavailable) ||
+		errors.Is(err, raftcluster.ErrCommitAmbiguous) ||
+		errors.Is(err, hraft.ErrNotLeader) ||
+		errors.Is(err, hraft.ErrLeadershipLost) ||
+		errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "not leader") ||
+		strings.Contains(msg, "commit ambiguous") ||
+		strings.Contains(msg, "leadership lost") ||
+		strings.Contains(msg, "leader unavailable")
+}
+
+func (c *chaosThreeNodeDataCluster) waitForRoutedLeaderReady(t *testing.T, ctx context.Context, exclude raftcluster.NodeID) *chaosDataNode {
+	t.Helper()
+	var leader *chaosDataNode
+	fixedPeerWaitV1(t, ctx, func() bool {
+		for _, n := range c.nodes {
+			if n.id == exclude || n.provider == nil || n.fsm == nil {
+				continue
+			}
+			status, err := n.provider.ClusterAdmissionStatus(ctx)
+			if err != nil || !status.Leader || status.Unavailable {
+				continue
+			}
+			if _, ok, verErr := n.fsm.CurrentCatalogVersion(ctx); verErr != nil || !ok {
+				continue
+			}
+			// Require at least one peer to observe this leader so initial election
+			// heartbeats have established quorum before pre-test DDL submission.
+			peerAck := false
+			for _, peer := range c.nodes {
+				if peer.id == n.id || peer.id == exclude || peer.provider == nil {
+					continue
+				}
+				pst, perr := peer.provider.ClusterAdmissionStatus(ctx)
+				if perr == nil && !pst.Leader && pst.LeaderHint == n.id {
+					peerAck = true
+					break
+				}
+			}
+			if peerAck {
+				leader = n
+				return true
+			}
+		}
+		return false
+	})
+	return leader
+}
+
+func (c *chaosThreeNodeDataCluster) ensureCollectionCreated(t *testing.T, ctx context.Context, collection string) (*chaosDataNode, uint64, uint64) {
+	t.Helper()
+	const maxAttempts = 12
+	var lastErr error
+	for attempt := 0; attempt < maxAttempts && ctx.Err() == nil; attempt++ {
+		leader := c.waitForRoutedLeaderReady(t, ctx, "")
+		if _, openErr := leader.manager.OpenCollection(collection); openErr == nil {
+			curVer, ok, verErr := leader.fsm.CurrentCatalogVersion(ctx)
+			if verErr == nil && ok {
+				var appliedIdx uint64
+				if got, hasApplied := leader.fsm.LastApplied(); hasApplied {
+					appliedIdx = got.Index
+				}
+				return leader, curVer, appliedIdx
+			}
+		}
+		curVer, ok, err := leader.fsm.CurrentCatalogVersion(ctx)
+		if err != nil || !ok {
+			lastErr = fmt.Errorf("CurrentCatalogVersion: ver=%d ok=%v err=%v", curVer, ok, err)
+			time.Sleep(25 * time.Millisecond)
+			continue
+		}
+		createEntry := fixedPeerCreateEntryV1(t, collection, curVer)
+		attemptCtx, attemptCancel := context.WithTimeout(ctx, 3*time.Second)
+		createRes, err := leader.submitter.SubmitCommandEntryV1(attemptCtx, createEntry, raftentry.RequestMetadataV1{
+			RequestID: uint64(attempt + 1),
+			AckPolicy: iwire.AckRaftCommitted,
+		})
+		attemptCancel()
+		if err == nil {
+			return leader, createRes.CatalogVersion, createRes.CommittedEntry.Index
+		}
+		lastErr = err
+		if _, openErr := leader.manager.OpenCollection(collection); openErr == nil {
+			curVer, ok, verErr := leader.fsm.CurrentCatalogVersion(ctx)
+			if verErr == nil && ok {
+				var appliedIdx uint64
+				if got, hasApplied := leader.fsm.LastApplied(); hasApplied {
+					appliedIdx = got.Index
+				}
+				return leader, curVer, appliedIdx
+			}
+		}
+		if !isTransientRaftLeaderErr(err) && !errors.Is(err, raftcluster.ErrCatalogVersionMismatch) {
+			t.Fatalf("create_collection(%s): %v", collection, err)
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	t.Fatalf("create_collection(%s) exhausted retries: %v", collection, lastErr)
+	return nil, 0, 0
+}
+
+func waitForCatalogLeaderReady(t *testing.T, ctx context.Context, providers []*raftcluster.CatalogMetaRaftProviderV1) int {
+	t.Helper()
+	leaderIdx := -1
+	fixedPeerWaitV1(t, ctx, func() bool {
+		for i, p := range providers {
+			st, err := p.ClusterAdmissionStatus(ctx)
+			if err != nil || !st.Leader || st.Unavailable {
+				continue
+			}
+			probeCtx, probeCancel := context.WithTimeout(ctx, 250*time.Millisecond)
+			_, proofErr := p.LinearizableCatalogMetaReadProofV1(probeCtx)
+			probeCancel()
+			if proofErr == nil {
+				leaderIdx = i
+				return true
+			}
+		}
+		return false
+	})
+	return leaderIdx
+}
+
+func submitCatalogMetaWithRetry(t *testing.T, ctx context.Context, auth []*raftplacement.CatalogMetaAuthorityV1, providers []*raftcluster.CatalogMetaRaftProviderV1, cmd []byte, wantEpoch uint64) int {
+	t.Helper()
+	const maxAttempts = 12
+	var lastErr error
+	for attempt := 0; attempt < maxAttempts && ctx.Err() == nil; attempt++ {
+		leaderIdx := waitForCatalogLeaderReady(t, ctx, providers)
+		if p, err := auth[leaderIdx].CurrentCatalogProof(ctx); err == nil && p.Epoch >= wantEpoch {
+			return leaderIdx
+		}
+		attemptCtx, attemptCancel := context.WithTimeout(ctx, 3*time.Second)
+		_, _, err := providers[leaderIdx].SubmitCatalogMetaCommandV1(attemptCtx, cmd)
+		attemptCancel()
+		if err == nil {
+			return leaderIdx
+		}
+		lastErr = err
+		if p, proofErr := auth[leaderIdx].CurrentCatalogProof(ctx); proofErr == nil && p.Epoch >= wantEpoch {
+			return leaderIdx
+		}
+		if !isTransientRaftLeaderErr(err) {
+			t.Fatalf("SubmitCatalogMetaCommandV1: %v", err)
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	t.Fatalf("SubmitCatalogMetaCommandV1 exhausted retries: %v", lastErr)
+	return -1
+}
+
+func exportCatalogMetaBackupWithRetry(t *testing.T, ctx context.Context, providers []*raftcluster.CatalogMetaRaftProviderV1) ([]byte, int) {
+	t.Helper()
+	const maxAttempts = 12
+	var lastErr error
+	for attempt := 0; attempt < maxAttempts && ctx.Err() == nil; attempt++ {
+		leaderIdx := waitForCatalogLeaderReady(t, ctx, providers)
+		attemptCtx, attemptCancel := context.WithTimeout(ctx, 3*time.Second)
+		archive, err := providers[leaderIdx].ExportCatalogMetaBackupV1(attemptCtx)
+		attemptCancel()
+		if err == nil {
+			return archive, leaderIdx
+		}
+		lastErr = err
+		if !isTransientRaftLeaderErr(err) {
+			t.Fatalf("ExportCatalogMetaBackupV1: %v", err)
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	t.Fatalf("ExportCatalogMetaBackupV1 exhausted retries: %v", lastErr)
+	return nil, -1
+}
+
+func restoreCatalogMetaBackupWithRetry(t *testing.T, ctx context.Context, auth []*raftplacement.CatalogMetaAuthorityV1, providers []*raftcluster.CatalogMetaRaftProviderV1, archive []byte, wantProof raftplacement.CatalogProofV1) {
+	t.Helper()
+	const maxAttempts = 12
+	var lastErr error
+	for attempt := 0; attempt < maxAttempts && ctx.Err() == nil; attempt++ {
+		leaderIdx := waitForCatalogLeaderReady(t, ctx, providers)
+		if p, err := auth[leaderIdx].CurrentCatalogProof(ctx); err == nil && p.Epoch == wantProof.Epoch && p.Digest == wantProof.Digest {
+			return
+		}
+		attemptCtx, attemptCancel := context.WithTimeout(ctx, 3*time.Second)
+		err := providers[leaderIdx].RestoreCatalogMetaBackupV1(attemptCtx, archive)
+		attemptCancel()
+		if err == nil {
+			return
+		}
+		lastErr = err
+		if p, proofErr := auth[leaderIdx].CurrentCatalogProof(ctx); proofErr == nil && p.Epoch == wantProof.Epoch && p.Digest == wantProof.Digest {
+			return
+		}
+		if !isTransientRaftLeaderErr(err) {
+			t.Fatalf("RestoreCatalogMetaBackupV1: %v", err)
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	t.Fatalf("RestoreCatalogMetaBackupV1 exhausted retries: %v", lastErr)
+}
+
 func (c *chaosThreeNodeDataCluster) waitAppliedOn(t *testing.T, ctx context.Context, wantIndex uint64, ids ...raftcluster.NodeID) {
 	t.Helper()
 	fixedPeerWaitV1(t, ctx, func() bool {
@@ -308,21 +517,8 @@ func TestRaftFailoverSnapshotPITRChaos(t *testing.T) {
 		defer cancel()
 
 		cluster := openChaosThreeNodeDataCluster(t, "group-a")
-		initialLeader := cluster.waitForLeader(t, ctx, "")
-
-		curVer, ok, err := initialLeader.fsm.CurrentCatalogVersion(ctx)
-		if err != nil || !ok {
-			t.Fatalf("CurrentCatalogVersion: ver=%d ok=%v err=%v", curVer, ok, err)
-		}
-		createEntry := fixedPeerCreateEntryV1(t, "items", curVer)
-		createRes, err := initialLeader.submitter.SubmitCommandEntryV1(ctx, createEntry, raftentry.RequestMetadataV1{
-			RequestID: 1,
-			AckPolicy: iwire.AckRaftCommitted,
-		})
-		if err != nil {
-			t.Fatalf("create_collection: %v", err)
-		}
-		cluster.waitAppliedOn(t, ctx, createRes.CommittedEntry.Index, "node-a", "node-b", "node-c")
+		initialLeader, _, createIdx := cluster.ensureCollectionCreated(t, ctx, "items")
+		cluster.waitAppliedOn(t, ctx, createIdx, "node-a", "node-b", "node-c")
 
 		// Continuous client writer goroutine targeting whichever node is leader.
 		var (
@@ -483,7 +679,8 @@ func TestRaftFailoverSnapshotPITRChaos(t *testing.T) {
 		defer cancel()
 
 		cluster := openChaosThreeNodeDataCluster(t, "group-a")
-		leader := cluster.waitForLeader(t, ctx, "")
+		leader, catalogVer, createIdx := cluster.ensureCollectionCreated(t, ctx, "items")
+		cluster.waitAppliedOn(t, ctx, createIdx, "node-a", "node-b", "node-c")
 
 		var lagging, healthy *chaosDataNode
 		for _, n := range cluster.nodes {
@@ -496,20 +693,6 @@ func TestRaftFailoverSnapshotPITRChaos(t *testing.T) {
 				healthy = n
 			}
 		}
-
-		curVer, ok, err := leader.fsm.CurrentCatalogVersion(ctx)
-		if err != nil || !ok {
-			t.Fatalf("CurrentCatalogVersion: ver=%d ok=%v err=%v", curVer, ok, err)
-		}
-		createRes, err := leader.submitter.SubmitCommandEntryV1(ctx, fixedPeerCreateEntryV1(t, "items", curVer), raftentry.RequestMetadataV1{
-			RequestID: 1,
-			AckPolicy: iwire.AckRaftCommitted,
-		})
-		if err != nil {
-			t.Fatalf("create_collection: %v", err)
-		}
-		catalogVer := createRes.CatalogVersion
-		cluster.waitAppliedOn(t, ctx, createRes.CommittedEntry.Index, "node-a", "node-b", "node-c")
 
 		// Isolate lagging follower before advancing log and compacting via snapshot.
 		cluster.disconnectNode(lagging.id)
@@ -576,17 +759,7 @@ func TestRaftFailoverSnapshotPITRChaos(t *testing.T) {
 
 		// 1. Source 3-node catalog-meta Raft cluster -> publish catalog -> export backup.
 		srcAuth, srcProviders := openChaosThreeNodeMetaCluster(t)
-		var srcLeaderIdx int
-		fixedPeerWaitV1(t, ctx, func() bool {
-			for i, p := range srcProviders {
-				st, err := p.ClusterAdmissionStatus(ctx)
-				if err == nil && st.Leader {
-					srcLeaderIdx = i
-					return true
-				}
-			}
-			return false
-		})
+		_ = waitForCatalogLeaderReady(t, ctx, srcProviders)
 		catalog := raftplacement.CatalogV1{
 			Groups: []raftplacement.GroupV1{
 				{ID: "group-a", Members: []raftcluster.NodeID{"node-a", "node-b", "node-c"}, LeaderHint: "node-a"},
@@ -611,34 +784,16 @@ func TestRaftFailoverSnapshotPITRChaos(t *testing.T) {
 		if err != nil {
 			t.Fatalf("EncodeCatalogMetaCommandV1: %v", err)
 		}
-		if _, _, err := srcProviders[srcLeaderIdx].SubmitCatalogMetaCommandV1(ctx, cmd); err != nil {
-			t.Fatalf("SubmitCatalogMetaCommandV1: %v", err)
-		}
+		srcLeaderIdx := submitCatalogMetaWithRetry(t, ctx, srcAuth, srcProviders, cmd, 1)
 		srcProof, err := srcAuth[srcLeaderIdx].CurrentCatalogProof(ctx)
 		if err != nil {
 			t.Fatalf("src CurrentCatalogProof: %v", err)
 		}
-		metaArchive, err := srcProviders[srcLeaderIdx].ExportCatalogMetaBackupV1(ctx)
-		if err != nil {
-			t.Fatalf("ExportCatalogMetaBackupV1: %v", err)
-		}
+		metaArchive, _ := exportCatalogMetaBackupWithRetry(t, ctx, srcProviders)
 
 		// 2. Restore catalog-meta backup into a fresh 3-node target cluster.
 		dstAuth, dstProviders := openChaosThreeNodeMetaCluster(t)
-		var dstLeaderIdx int
-		fixedPeerWaitV1(t, ctx, func() bool {
-			for i, p := range dstProviders {
-				st, err := p.ClusterAdmissionStatus(ctx)
-				if err == nil && st.Leader {
-					dstLeaderIdx = i
-					return true
-				}
-			}
-			return false
-		})
-		if err := dstProviders[dstLeaderIdx].RestoreCatalogMetaBackupV1(ctx, metaArchive); err != nil {
-			t.Fatalf("RestoreCatalogMetaBackupV1: %v", err)
-		}
+		restoreCatalogMetaBackupWithRetry(t, ctx, dstAuth, dstProviders, metaArchive, srcProof)
 		fixedPeerWaitV1(t, ctx, func() bool {
 			for _, a := range dstAuth {
 				p, err := a.CurrentCatalogProof(ctx)

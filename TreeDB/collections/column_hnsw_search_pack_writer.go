@@ -426,15 +426,18 @@ func validateColumnHNSWSearchPackAssetPayloadWithManager(rootDir string, ref Col
 	})
 	if err != nil {
 		if errors.Is(err, mappedresource.ErrMmapUnsupported) {
-			return validateColumnHNSWSearchPackAssetPayloadDirectFile(path, ref, graph, def)
+			return validateColumnHNSWSearchPackAssetPayloadDirectFileWithRoot(rootDir, path, ref, graph, def)
 		}
 		return err
 	}
-	view, err := newColumnHNSWSearchPackPreparedViewFromHandle(manager, handle, columnHNSWSearchPackDecodeOptions{ExpectedBaseIdentity: columnHNSWSearchPackBaseIdentity{
-		ManifestGeneration: graph.BaseManifestGeneration,
-		ManifestChecksum:   graph.BaseManifestChecksum,
-		SchemaHash:         graph.BaseSchemaHash,
-	}})
+	view, err := newColumnHNSWSearchPackPreparedViewFromHandle(manager, handle, columnHNSWSearchPackDecodeOptions{
+		DecryptRootDir: rootDir,
+		ExpectedBaseIdentity: columnHNSWSearchPackBaseIdentity{
+			ManifestGeneration: graph.BaseManifestGeneration,
+			ManifestChecksum:   graph.BaseManifestChecksum,
+			SchemaHash:         graph.BaseSchemaHash,
+		},
+	})
 	if err != nil {
 		return errors.Join(err, handle.Release())
 	}
@@ -446,6 +449,10 @@ func validateColumnHNSWSearchPackAssetPayloadWithManager(rootDir string, ref Col
 // for platforms which explicitly cannot mmap. It reads only the fixed header
 // and directory, then streams checksums over the referenced file range.
 func validateColumnHNSWSearchPackAssetPayloadDirectFile(path string, ref ColumnAssetRef, graph columnVectorGraphManifestSnapshot, def VectorIndexDefinition) error {
+	return validateColumnHNSWSearchPackAssetPayloadDirectFileWithRoot("", path, ref, graph, def)
+}
+
+func validateColumnHNSWSearchPackAssetPayloadDirectFileWithRoot(rootDir, path string, ref ColumnAssetRef, graph columnVectorGraphManifestSnapshot, def VectorIndexDefinition) error {
 	file, err := os.Open(path)
 	if err != nil {
 		return err
@@ -461,6 +468,40 @@ func validateColumnHNSWSearchPackAssetPayloadDirectFile(path string, ref ColumnA
 	prefix := make([]byte, columnHNSWSearchPackHeaderSizeV2)
 	if err := readColumnHNSWSearchPackFileAt(file, ref.Offset, prefix[:columnHNSWSearchPackHeaderSize]); err != nil {
 		return err
+	}
+	if hasColumnAssetEncryptedMagic(prefix[:columnAssetEncryptedHeaderLen]) {
+		raw := make([]byte, ref.Length)
+		if err := readColumnHNSWSearchPackFileAt(file, ref.Offset, raw); err != nil {
+			return err
+		}
+		if got := internalcrc.Checksum(raw); got != ref.Checksum {
+			return fmt.Errorf("collections: hnsw search pack encrypted checksum=%d want %d", got, ref.Checksum)
+		}
+		plain, decErr := OpenColumnAssetBlock(columnAssetCipherForRoot(rootDir), ref.FileID, ref.Offset, raw)
+		if decErr != nil {
+			return decErr
+		}
+		manager := mappedresource.NewManager()
+		scope := mappedresource.Scope{Kind: mappedresource.ScopePreparedSearch, ID: fmt.Sprintf("hnsw-pack-validate-direct-%s-%d-%d", ref.Namespace, ref.Generation, ref.PartID), Namespace: ref.Namespace, Generation: ref.Generation, Reason: "hnsw_search_pack_v1 direct encrypted validation"}
+		key := mappedResourceKeyForColumnAssetRef(ref)
+		key.Length = int64(len(plain))
+		key.Checksum = uint64(internalcrc.Checksum(plain))
+		handle, acqErr := manager.AcquireBytes(key, scope, mappedresource.SourceHeapCopy, plain, mappedresource.AcquireOptions{Reason: "hnsw_search_pack_v1 direct encrypted validation", ValidationMode: mappedresource.ValidationVerify, AllowHeapCopy: true, ResourceRoot: rootDir, ResourcePath: path})
+		if acqErr != nil {
+			return acqErr
+		}
+		view, viewErr := newColumnHNSWSearchPackPreparedViewFromHandle(manager, handle, columnHNSWSearchPackDecodeOptions{
+			DecryptRootDir: rootDir,
+			ExpectedBaseIdentity: columnHNSWSearchPackBaseIdentity{
+				ManifestGeneration: graph.BaseManifestGeneration,
+				ManifestChecksum:   graph.BaseManifestChecksum,
+				SchemaHash:         graph.BaseSchemaHash,
+			},
+		})
+		if viewErr != nil {
+			return errors.Join(viewErr, handle.Release())
+		}
+		return errors.Join(validateColumnHNSWSearchPackPreparedView(view, graph, def), view.Close())
 	}
 	headerSize := columnHNSWSearchPackHeaderSize
 	version := hnswPackU16(prefix, columnHNSWSearchPackHeaderVersionOffset)

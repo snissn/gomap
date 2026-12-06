@@ -86,19 +86,32 @@ func (c *nativewireMutateCombiner) run(s *Server, req mutateCombineRequest) (mut
 		return mutateCombineResult{}, false
 	}
 
+	durable := mutateCombineUsesDurableSync(s, req.ack)
+	nonDurableVisible := !durable && (req.ack == 0 || req.ack == iwire.AckVisible)
 	key := mutateCombineLaneKey{server: s, collectionName: req.collectionName}
 
 	c.mu.Lock()
 	lane := c.lanes[key]
 	recent, hasRecent := c.recent[key]
-	// Fast single-writer bypass: when no lane is active, only one request is in
-	// flight on the server, and there is no fresh sustained durable slow-wave
-	// multi-writer history, run directly on the caller goroutine with zero
-	// combiner overhead.
-	if lane == nil && s.inFlight.Load() <= 1 {
-		if !mutateCombineUsesDurableSync(s, req.ack) || !hasRecent || recent.recentMaxBatch <= 1 || recent.consecutiveSlow < 2 || time.Since(recent.lastWaveEnd) > mutateCombinerRecentTTL {
-			c.mu.Unlock()
-			return mutateCombineResult{}, false
+	// Fast bypass:
+	// - In non-durable visible-ack mode (relaxed / fast), low-concurrency
+	//   workloads (w <= 4) run faster directly in parallel on caller goroutines
+	//   without combiner queueing/goroutine handoff, while higher concurrency
+	//   (w > 4) benefits from tight 64-item batch coalescing.
+	// - In durable / flushed mode, bypass only when w == 1 and there is no
+	//   fresh sustained durable slow-wave multi-writer history.
+	if lane == nil {
+		inFlight := s.inFlight.Load()
+		if nonDurableVisible {
+			if inFlight <= 1 || (inFlight <= 4 && (!hasRecent || recent.recentMaxBatch <= 4 || time.Since(recent.lastWaveEnd) > mutateCombinerRecentTTL)) {
+				c.mu.Unlock()
+				return mutateCombineResult{}, false
+			}
+		} else if inFlight <= 1 {
+			if !durable || !hasRecent || recent.recentMaxBatch <= 1 || recent.consecutiveSlow < 2 || time.Since(recent.lastWaveEnd) > mutateCombinerRecentTTL {
+				c.mu.Unlock()
+				return mutateCombineResult{}, false
+			}
 		}
 	}
 
@@ -124,6 +137,20 @@ func (c *nativewireMutateCombiner) run(s *Server, req mutateCombineRequest) (mut
 		lane.draining = true
 	}
 	c.mu.Unlock()
+
+	if nonDurableVisible {
+		if isLeader {
+			go c.drainNonDurableLaneLoop(s, key, lane)
+			return <-item.done, true
+		}
+		select {
+		case res := <-item.done:
+			return res, true
+		case <-item.promote:
+			go c.drainNonDurableLaneLoop(s, key, lane)
+			return <-item.done, true
+		}
+	}
 
 	promoted := false
 	if !isLeader {
@@ -155,10 +182,82 @@ func canCombineMutateRequest(s *Server, req mutateCombineRequest) bool {
 	return true
 }
 
+func (c *nativewireMutateCombiner) drainNonDurableLaneLoop(s *Server, key mutateCombineLaneKey, lane *mutateCombineLane) {
+	var batchBuf [64]*mutateCombineItem
+	peakInFlight := 0
+	for {
+		c.mu.Lock()
+		if len(lane.queue) == 0 {
+			if peakInFlight > 4 {
+				c.recordWaveLocked(key, peakInFlight, 0, time.Now())
+			}
+			lane.draining = false
+			delete(c.lanes, key)
+			releaseMutateCombineLane(lane)
+			c.mu.Unlock()
+			return
+		}
+		if mutateCombineLaneUsesDurableSyncLocked(s, lane) {
+			c.mu.Unlock()
+			c.waitForCoalesceWindow(s, key, lane, true)
+			c.mu.Lock()
+			batch := popMutateCombineItems(lane, s.insertBatchCombineMaxBatch, batchBuf[:0])
+			c.mu.Unlock()
+			if len(batch) == 0 {
+				continue
+			}
+			waveStart := time.Now()
+			applyMutateCombineBatch(s, batch)
+			waveDur := time.Since(waveStart)
+			batchSize := len(batch)
+			clear(batch)
+			c.mu.Lock()
+			c.recordWaveLocked(key, batchSize, waveDur, time.Now())
+			c.mu.Unlock()
+			continue
+		}
+		maxBatch := s.insertBatchCombineMaxBatch
+		if maxBatch <= 0 {
+			maxBatch = len(batchBuf)
+		}
+		inFlight := int(s.inFlight.Load())
+		if inFlight > peakInFlight {
+			peakInFlight = inFlight
+		}
+		// When other requests are already in flight on the server and haven't
+		// pushed to lane.queue yet, yield once so runnable connection handlers
+		// can coalesce into this wave instead of splitting w=8/w=16 into tiny
+		// partial commits.
+		if len(lane.queue) < inFlight && len(lane.queue) < maxBatch {
+			c.mu.Unlock()
+			yieldMutateCombiner(s)
+			c.mu.Lock()
+			if len(lane.queue) == 0 {
+				if peakInFlight > 4 {
+					c.recordWaveLocked(key, peakInFlight, 0, time.Now())
+				}
+				lane.draining = false
+				delete(c.lanes, key)
+				releaseMutateCombineLane(lane)
+				c.mu.Unlock()
+				return
+			}
+			if cur := int(s.inFlight.Load()); cur > peakInFlight {
+				peakInFlight = cur
+			}
+		}
+		batch := popMutateCombineItems(lane, maxBatch, batchBuf[:0])
+		c.mu.Unlock()
+
+		applyMutateCombineBatch(s, batch)
+		clear(batch)
+	}
+}
+
 func (c *nativewireMutateCombiner) drainOneAndHandoff(s *Server, key mutateCombineLaneKey, lane *mutateCombineLane, promoted bool) {
 	c.waitForCoalesceWindow(s, key, lane, promoted)
 
-	var batchBuf [32]*mutateCombineItem
+	var batchBuf [64]*mutateCombineItem
 	c.mu.Lock()
 	batch := popMutateCombineItems(lane, s.insertBatchCombineMaxBatch, batchBuf[:0])
 	c.mu.Unlock()
@@ -376,9 +475,9 @@ func applyMutateCombineBatch(s *Server, batch []*mutateCombineItem) {
 	// Partition duplicate _ids and distinct collection incarnations (e.g. across
 	// a concurrent drop/recreate) into FIFO-ordered waves where every wave has
 	// unique _ids and one collection incarnation.
-	var remBuf [32]*mutateCombineItem
-	var waveBuf [32]*mutateCombineItem
-	var nextBuf [32]*mutateCombineItem
+	var remBuf [64]*mutateCombineItem
+	var waveBuf [64]*mutateCombineItem
+	var nextBuf [64]*mutateCombineItem
 	remaining := append(remBuf[:0], batch...)
 	wave := waveBuf[:0]
 	next := nextBuf[:0]
@@ -647,16 +746,22 @@ func isSafeToSplitMutateBatchError(err error) bool {
 }
 
 func tryApplyBSONSetMutateWave(col *collections.Collection, wave []*mutateCombineItem) ([]collections.UpdateBatchResult, bool, error) {
-	var inlineItems [32]collections.BSONSetUpdateBatchItem
+	var inlineItems [64]collections.BSONSetUpdateBatchItem
 	items := inlineItems[:0]
 	if len(wave) > len(inlineItems) {
 		items = make([]collections.BSONSetUpdateBatchItem, 0, len(wave))
 	}
+	var inlineFields [192]collections.BSONSetField
+	fieldsPool := inlineFields[:0]
+	var inlineRaw [512]byte
+	rawPool := inlineRaw[:0]
 	for _, item := range wave {
 		if err := item.req.mutation.Validate(); err != nil {
 			return nil, false, nil
 		}
-		fields, ok := convertMutationToBSONSetFields(item.req.mutation)
+		var fields []collections.BSONSetField
+		var ok bool
+		fieldsPool, rawPool, fields, ok = appendMutationAsBSONSetFields(fieldsPool, rawPool, item.req.mutation)
 		if !ok {
 			return nil, false, nil
 		}
@@ -668,12 +773,82 @@ func tryApplyBSONSetMutateWave(col *collections.Collection, wave []*mutateCombin
 	return col.UpdateBSONSetBatchIfNoSecondaryUniqueIndexChanges(items)
 }
 
+func appendMutationAsBSONSetFields(fieldsDst []collections.BSONSetField, rawDst []byte, mut collections.DocumentMutation) ([]collections.BSONSetField, []byte, []collections.BSONSetField, bool) {
+	if hasDuplicateOrConflictingMutationPaths(mut.Ops) {
+		return fieldsDst, rawDst, nil, false
+	}
+	startFields := len(fieldsDst)
+	for i := range mut.Ops {
+		op := &mut.Ops[i]
+		if op.Op == collections.FieldOpSetOnInsert {
+			continue
+		}
+		if op.Op != collections.FieldOpSet || strings.ContainsRune(op.Path, '.') {
+			return fieldsDst[:startFields], rawDst, nil, false
+		}
+		rawStart := len(rawDst)
+		var typ byte
+		switch op.Value.Kind {
+		case collections.FieldValueNull:
+			typ = byte(bson.TypeNull)
+		case collections.FieldValueBool:
+			typ = byte(bson.TypeBoolean)
+			rawDst = bsoncore.AppendBoolean(rawDst, op.Value.Bool)
+		case collections.FieldValueInt32:
+			typ = byte(bson.TypeInt32)
+			rawDst = bsoncore.AppendInt32(rawDst, int32(op.Value.Int64))
+		case collections.FieldValueInt64:
+			typ = byte(bson.TypeInt64)
+			rawDst = bsoncore.AppendInt64(rawDst, op.Value.Int64)
+		case collections.FieldValueFloat64:
+			if math.IsNaN(op.Value.Float64) || math.IsInf(op.Value.Float64, 0) {
+				return fieldsDst[:startFields], rawDst, nil, false
+			}
+			typ = byte(bson.TypeDouble)
+			rawDst = bsoncore.AppendDouble(rawDst, op.Value.Float64)
+		case collections.FieldValueString:
+			typ = byte(bson.TypeString)
+			rawDst = bsoncore.AppendString(rawDst, op.Value.Str)
+		case collections.FieldValueBytes:
+			typ = byte(bson.TypeBinary)
+			rawDst = bsoncore.AppendBinary(rawDst, 0, op.Value.Bytes)
+		case collections.FieldValueDateTime:
+			typ = byte(bson.TypeDateTime)
+			rawDst = bsoncore.AppendDateTime(rawDst, op.Value.Int64)
+		case collections.FieldValueTimestamp:
+			typ = byte(bson.TypeTimestamp)
+			rawDst = bsoncore.AppendTimestamp(rawDst, op.Value.TimestampT, op.Value.TimestampI)
+		case collections.FieldValueObjectID:
+			typ = byte(bson.TypeObjectID)
+			rawDst = bsoncore.AppendObjectID(rawDst, bson.ObjectID(op.Value.ObjectID))
+		case collections.FieldValueRawBSON:
+			if op.Value.BSONType == 0 {
+				return fieldsDst[:startFields], rawDst, nil, false
+			}
+			typ = op.Value.BSONType
+			rawDst = append(rawDst, op.Value.Bytes...)
+		default:
+			return fieldsDst[:startFields], rawDst, nil, false
+		}
+		fieldsDst = append(fieldsDst, collections.BSONSetField{
+			Key:   op.Path,
+			Value: bson.RawValue{Type: bson.Type(typ), Value: rawDst[rawStart:len(rawDst):len(rawDst)]},
+		})
+	}
+	if len(fieldsDst) == startFields {
+		return fieldsDst, rawDst, nil, false
+	}
+	return fieldsDst, rawDst, fieldsDst[startFields:len(fieldsDst):len(fieldsDst)], true
+}
+
 func tryApplyTemplateV1MutateWave(s *Server, col *collections.Collection, wave []*mutateCombineItem) ([]collections.UpdateBatchResult, bool, error) {
-	var inlineItems [32]collections.TemplateV1PatchBatchItem
+	var inlineItems [64]collections.TemplateV1PatchBatchItem
 	items := inlineItems[:0]
 	if len(wave) > len(inlineItems) {
 		items = make([]collections.TemplateV1PatchBatchItem, 0, len(wave))
 	}
+	var inlinePatches [192]collections.TemplateV1FieldPatch
+	patchesPool := inlinePatches[:0]
 	for _, item := range wave {
 		if err := item.req.mutation.Validate(); err != nil {
 			return nil, false, nil
@@ -682,9 +857,11 @@ func tryApplyTemplateV1MutateWave(s *Server, col *collections.Collection, wave [
 		if !ok {
 			return nil, false, nil
 		}
+		start := len(patchesPool)
+		patchesPool = append(patchesPool, patches...)
 		items = append(items, collections.TemplateV1PatchBatchItem{
 			DocumentID: item.req.docID,
-			Patches:    patches,
+			Patches:    patchesPool[start:len(patchesPool):len(patchesPool)],
 		})
 	}
 	if s != nil {
@@ -752,10 +929,10 @@ func templateV1PatchItemsOverlapField(items []collections.TemplateV1PatchBatchIt
 }
 
 func tryApplyJSONSetMutateWave(col *collections.Collection, wave []*mutateCombineItem) ([]collections.UpdateBatchResult, bool, error) {
-	var inlineItems [32]collections.UpdateBatchItem
+	var inlineItems [64]collections.JSONMutationBatchItem
 	items := inlineItems[:0]
 	if len(wave) > len(inlineItems) {
-		items = make([]collections.UpdateBatchItem, 0, len(wave))
+		items = make([]collections.JSONMutationBatchItem, 0, len(wave))
 	}
 	for _, item := range wave {
 		if err := item.req.mutation.Validate(); err != nil {
@@ -764,18 +941,12 @@ func tryApplyJSONSetMutateWave(col *collections.Collection, wave []*mutateCombin
 		if !canBatchJSONSimpleSetMutation(item.req.mutation) {
 			return nil, false, nil
 		}
-		mut := item.req.mutation
-		items = append(items, collections.UpdateBatchItem{
+		items = append(items, collections.JSONMutationBatchItem{
 			DocumentID: item.req.docID,
-			Update: func(current []byte) ([]byte, bool, error) {
-				if current == nil {
-					return nil, false, nil
-				}
-				return applyJSONSimpleSetMutation(current, mut)
-			},
+			Mutation:   item.req.mutation,
 		})
 	}
-	return col.UpdateBatchIfNoSecondaryUniqueIndexChanges(items)
+	return col.UpdateJSONMutationBatchIfNoSecondaryUniqueIndexChanges(items)
 }
 
 func hasDuplicateOrConflictingMutationPaths(ops []collections.FieldMutation) bool {

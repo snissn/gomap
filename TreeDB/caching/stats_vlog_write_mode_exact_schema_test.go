@@ -28,7 +28,7 @@ func TestStatsVlogWriteModeExactSchema(t *testing.T) {
 	modes := [...]struct {
 		mode vlogCompressionWriteMode
 		name string
-	}{{vlogWriteOff, "off"}, {vlogWriteBlock, "block"}, {vlogWriteDict, "dict"}}
+	}{{vlogWriteOff, "off"}, {vlogWriteBlock, "block"}, {vlogWriteDict, "dict"}, {vlogWriteDictLZ4, "dict_lz4"}}
 	if len(labels) != vlogPayloadBucketCount || len(modes) != vlogCompressionWriteModeCount {
 		t.Fatal("update exact-schema fixture for intentional schema change")
 	}
@@ -71,8 +71,8 @@ func TestStatsVlogWriteModeExactSchema(t *testing.T) {
 		}
 		return out
 	}
-	if len(expected(false)) != 99 || len(expected(true)) != 117 {
-		t.Fatal("exact-schema oracle must cover 99 zero and 117 populated fields")
+	if len(expected(false)) != 132 || len(expected(true)) != 156 {
+		t.Fatal("exact-schema oracle must cover 132 zero and 156 populated fields")
 	}
 	empty := db.Stats()
 	if got, want := selectFields(empty), expected(false); !maps.Equal(got, want) {

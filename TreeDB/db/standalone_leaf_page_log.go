@@ -1,6 +1,10 @@
 package db
 
-import "fmt"
+import (
+	"fmt"
+
+	"github.com/snissn/gomap/TreeDB/internal/crypto"
+)
 
 const (
 	standaloneLeafPageLogCRCPrefixBytes  int64 = 4
@@ -23,6 +27,7 @@ type StandaloneLeafPageLogOptions struct {
 	AutoPolicy         ValueLogAutoPolicy
 	BlockCodec         ValueLogBlockCodec
 	AllowOuterLeafZSTD bool
+	EncryptionKeyRing  crypto.KeyRing
 }
 
 // NewStandaloneLeafPageLog creates a persistent leaf-page log for direct DB
@@ -57,6 +62,13 @@ func NewStandaloneLeafPageLog(dir string, opts StandaloneLeafPageLogOptions) (Le
 		compression = ValueLogCompressionAuto
 	}
 	writer := newRewriteWriter(ValueLogDirPath(dir), 0, 0, maxSegmentBytes)
+	if opts.EncryptionKeyRing != nil {
+		fc, err := crypto.NewFrameCipher(opts.EncryptionKeyRing)
+		if err != nil {
+			return nil, err
+		}
+		writer.cipher = fc
+	}
 	writer.ConfigureLeafLog(LeafLogDirPath(dir), rewriteLeafLogLaneID, maxRewriteLaneSeq(segments, rewriteLeafLogLaneID))
 	writer.nextRID = nextRID
 	writer.blockCompression = compression != ValueLogCompressionOff
