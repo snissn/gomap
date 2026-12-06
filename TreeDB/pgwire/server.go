@@ -1,0 +1,2785 @@
+package pgwire
+
+import (
+	"context"
+	"crypto/rand"
+	stdsql "database/sql"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"io"
+	"math"
+	"net"
+	"os"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"syscall"
+	"time"
+
+	"github.com/snissn/gomap/TreeDB/collections"
+	"github.com/snissn/gomap/TreeDB/query"
+	tdbsql "github.com/snissn/gomap/TreeDB/sql"
+)
+
+// Config configures a PostgreSQL Wire Protocol v3 Server.
+type Config struct {
+	// DefaultEngine, when non-empty (e.g. "row", "column", "hybrid", "vector", "document"),
+	// is automatically injected into CREATE TABLE statements that omit an explicit ENGINE clause.
+	DefaultEngine string
+
+	// DefaultFormat sets the default DocumentFormat for auto-created document collections.
+	DefaultFormat collections.DocumentFormat
+
+	// MaxFrameBytes bounds incoming PG wire message lengths (defaults to 64 MiB).
+	MaxFrameBytes int
+
+	// SQLOptions are forwarded to tdbsql.OpenDB when DB is nil.
+	SQLOptions []tdbsql.Option
+
+	// DB optionally overrides the *sql.DB used by the server (e.g., for testing
+	// custom drivers or mock transaction semantics). When set, Server.Close does
+	// not close DB.
+	DB *stdsql.DB
+}
+
+type backendKey struct {
+	pid    int32
+	secret int32
+}
+
+// Server implements a pure-Go PostgreSQL Wire Protocol v3 server backed by TreeDB/sql.
+type Server struct {
+	mgr      *collections.CollectionManager
+	db       *stdsql.DB
+	ownsDB   bool
+	cfg      Config
+	nextPID  atomic.Int32
+	baseCtx  context.Context
+	cancelFn context.CancelFunc
+
+	mu       sync.Mutex
+	ln       net.Listener
+	closed   bool
+	conns    map[net.Conn]struct{}
+	backends map[backendKey]*connHandler
+
+	wg        sync.WaitGroup
+	closeOnce sync.Once
+}
+
+// New creates a new PG wire v3 Server backed by mgr.
+func New(mgr *collections.CollectionManager, cfg Config) *Server {
+	if cfg.MaxFrameBytes <= 0 {
+		cfg.MaxFrameBytes = DefaultMaxFrameBytes
+	}
+	cfg.DefaultEngine = strings.ToLower(strings.TrimSpace(cfg.DefaultEngine))
+
+	var db *stdsql.DB
+	ownsDB := false
+	if cfg.DB != nil {
+		db = cfg.DB
+	} else if mgr != nil {
+		opts := make([]tdbsql.Option, 0, len(cfg.SQLOptions)+1)
+		if cfg.DefaultFormat != "" {
+			opts = append(opts, tdbsql.WithDefaultFormat(cfg.DefaultFormat))
+		}
+		opts = append(opts, cfg.SQLOptions...)
+		db = tdbsql.OpenDB(mgr, opts...)
+		ownsDB = true
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	s := &Server{
+		mgr:      mgr,
+		db:       db,
+		ownsDB:   ownsDB,
+		cfg:      cfg,
+		baseCtx:  ctx,
+		cancelFn: cancel,
+		conns:    make(map[net.Conn]struct{}),
+		backends: make(map[backendKey]*connHandler),
+	}
+	s.nextPID.Store(1000)
+	return s
+}
+
+// Listen creates a TCP or Unix domain socket listener. For Unix sockets, any
+// stale socket file at addr is safely removed only if it is actually a socket.
+// A Server supports at most one active listener.
+func (s *Server) Listen(network, addr string) (net.Listener, error) {
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return nil, net.ErrClosed
+	}
+	if s.ln != nil {
+		s.mu.Unlock()
+		return nil, errors.New("pgwire: server is already listening")
+	}
+	s.mu.Unlock()
+
+	switch network {
+	case "tcp", "tcp4", "tcp6":
+	case "unix":
+		if addr == "" {
+			return nil, errors.New("pgwire: unix socket address cannot be empty")
+		}
+		if fi, err := os.Lstat(addr); err == nil {
+			if fi.Mode()&os.ModeSocket == 0 {
+				return nil, fmt.Errorf("pgwire: refusing to remove non-socket path %q", addr)
+			}
+			probeConn, dialErr := net.DialTimeout("unix", addr, 200*time.Millisecond)
+			if dialErr == nil {
+				_ = probeConn.Close()
+				return nil, fmt.Errorf("pgwire: unix socket %q is already in use", addr)
+			}
+			if errors.Is(dialErr, syscall.ECONNREFUSED) {
+				if err := os.Remove(addr); err != nil && !os.IsNotExist(err) {
+					return nil, fmt.Errorf("pgwire: remove stale unix socket %q: %w", addr, err)
+				}
+			} else if !errors.Is(dialErr, os.ErrNotExist) {
+				return nil, fmt.Errorf("pgwire: probe existing unix socket %q: %w", addr, dialErr)
+			}
+		} else if !os.IsNotExist(err) {
+			return nil, fmt.Errorf("pgwire: stat unix socket %q: %w", addr, err)
+		}
+	default:
+		return nil, fmt.Errorf("pgwire: unsupported network %q (expected tcp or unix)", network)
+	}
+
+	ln, err := net.Listen(network, addr)
+	if err != nil {
+		return nil, err
+	}
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		_ = ln.Close()
+		return nil, net.ErrClosed
+	}
+	if s.ln != nil {
+		s.mu.Unlock()
+		_ = ln.Close()
+		return nil, errors.New("pgwire: server is already listening")
+	}
+	s.ln = ln
+	s.mu.Unlock()
+	return ln, nil
+}
+
+// Addr returns the bound listener address, or nil if not listening.
+func (s *Server) Addr() net.Addr {
+	s.mu.Lock()
+	ln := s.ln
+	s.mu.Unlock()
+	if ln == nil {
+		return nil
+	}
+	return ln.Addr()
+}
+
+// ListenAndServe listens on network/addr and serves PG wire connections until Close.
+func (s *Server) ListenAndServe(network, addr string) error {
+	ln, err := s.Listen(network, addr)
+	if err != nil {
+		return err
+	}
+	return s.Serve(ln)
+}
+
+// Serve accepts connections on ln until Close is called or ln returns a fatal error.
+func (s *Server) Serve(ln net.Listener) error {
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return nil
+	}
+	if s.ln == nil {
+		s.ln = ln
+	} else if s.ln != ln {
+		s.mu.Unlock()
+		return errors.New("pgwire: server is already serving a different listener")
+	}
+	s.mu.Unlock()
+
+	for {
+		conn, err := ln.Accept()
+		if err != nil {
+			s.mu.Lock()
+			closed := s.closed
+			s.mu.Unlock()
+			if closed || errors.Is(err, net.ErrClosed) {
+				return nil
+			}
+			return err
+		}
+		if tc, ok := conn.(*net.TCPConn); ok {
+			_ = tc.SetNoDelay(true)
+		}
+		s.mu.Lock()
+		if s.closed {
+			s.mu.Unlock()
+			_ = conn.Close()
+			return nil
+		}
+		s.conns[conn] = struct{}{}
+		s.wg.Add(1)
+		s.mu.Unlock()
+
+		go s.serveConn(conn)
+	}
+}
+
+// Close stops accepting new connections, cancels active queries, closes all
+// active client connections, and waits for handler goroutines to drain.
+func (s *Server) Close() error {
+	var firstErr error
+	s.closeOnce.Do(func() {
+		s.cancelFn()
+
+		s.mu.Lock()
+		s.closed = true
+		ln := s.ln
+		conns := make([]net.Conn, 0, len(s.conns))
+		for c := range s.conns {
+			conns = append(conns, c)
+		}
+		backends := make([]*connHandler, 0, len(s.backends))
+		for _, h := range s.backends {
+			backends = append(backends, h)
+		}
+		s.mu.Unlock()
+
+		if ln != nil {
+			if err := ln.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
+				firstErr = err
+			}
+		}
+		for _, h := range backends {
+			h.cancelActiveQuery()
+		}
+		for _, c := range conns {
+			_ = c.Close()
+		}
+		s.wg.Wait()
+
+		if s.ownsDB && s.db != nil {
+			if err := s.db.Close(); err != nil && firstErr == nil {
+				firstErr = err
+			}
+		}
+	})
+	return firstErr
+}
+
+func (s *Server) cancelBackend(pid, secret int32) {
+	s.mu.Lock()
+	h := s.backends[backendKey{pid: pid, secret: secret}]
+	s.mu.Unlock()
+	if h != nil {
+		h.cancelActiveQuery()
+	}
+}
+
+func (s *Server) serveConn(nc net.Conn) {
+	defer s.wg.Done()
+	defer func() {
+		s.mu.Lock()
+		delete(s.conns, nc)
+		s.mu.Unlock()
+		_ = nc.Close()
+	}()
+
+	wc := newWireConn(nc, s.cfg.MaxFrameBytes)
+
+	// Startup handshake (handles SSLRequest, GSSENCRequest, CancelRequest, StartupMessage).
+	var startup startupPacket
+	for {
+		pkt, err := wc.readStartupPacket()
+		if err != nil {
+			if !errors.Is(err, io.EOF) && !errors.Is(err, net.ErrClosed) {
+				pgErr := MapError(err)
+				_ = wc.writeErrorResponse(pgErr.Code, pgErr.Message)
+				_ = wc.flush()
+			}
+			return
+		}
+		switch pkt.code {
+		case SSLRequestCode, GSSENCRequestCode:
+			if err := wc.writeRawByte('N'); err != nil {
+				return
+			}
+			if err := wc.flush(); err != nil {
+				return
+			}
+			continue
+		case CancelRequestCode:
+			s.cancelBackend(pkt.pid, pkt.secret)
+			return
+		case ProtocolVersion30:
+			startup = pkt
+		default:
+			_ = wc.writeErrorResponse(SQLStateProtocolViolation, "unsupported protocol version")
+			_ = wc.flush()
+			return
+		}
+		break
+	}
+
+	pid := s.nextPID.Add(1)
+	secret := randomSecret()
+	key := backendKey{pid: pid, secret: secret}
+
+	var sqlConn *stdsql.Conn
+	if s.db != nil {
+		var err error
+		sqlConn, err = s.db.Conn(s.baseCtx)
+		if err != nil {
+			pgErr := MapError(err)
+			_ = wc.writeErrorResponse(pgErr.Code, pgErr.Message)
+			_ = wc.flush()
+			return
+		}
+	}
+
+	h := &connHandler{
+		srv:     s,
+		nc:      nc,
+		wc:      wc,
+		sqlConn: sqlConn,
+		pid:     pid,
+		secret:  secret,
+		txState: 'I',
+		params:  startup.params,
+		session: map[string]string{
+			"server_version":              "17.0 (TreeDB)",
+			"client_encoding":             "UTF8",
+			"server_encoding":             "UTF8",
+			"standard_conforming_strings": "on",
+			"integer_datetimes":           "on",
+			"DateStyle":                   "ISO, MDY",
+			"TimeZone":                    "UTC",
+			"bytea_output":                "hex",
+			"transaction_isolation":       "repeatable read",
+			"fsync":                       "on",
+			"synchronous_commit":          "on",
+			"full_page_writes":            "on",
+		},
+		stmts:   make(map[string]*preparedStmt),
+		portals: make(map[string]*portal),
+	}
+	if app, ok := startup.params["application_name"]; ok && app != "" {
+		h.session["application_name"] = app
+	}
+
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		h.cleanup()
+		return
+	}
+	s.backends[key] = h
+	s.mu.Unlock()
+
+	defer func() {
+		s.mu.Lock()
+		delete(s.backends, key)
+		s.mu.Unlock()
+		h.cleanup()
+	}()
+
+	// Send startup confirmation messages.
+	if err := h.sendStartupResponse(); err != nil {
+		return
+	}
+
+	h.runLoop()
+}
+
+func randomSecret() int32 {
+	var b [4]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return 0x54444231
+	}
+	v := int32(binary.BigEndian.Uint32(b[:]))
+	if v == 0 {
+		v = 1
+	}
+	return v
+}
+
+type stmtKind uint8
+
+const (
+	stmtKindEmpty stmtKind = iota
+	stmtKindQuery
+	stmtKindExec
+	stmtKindSession
+	stmtKindTxn
+	stmtKindCopy
+)
+
+type preparedStmt struct {
+	name         string
+	rawSQL       string
+	rewrittenSQL string
+	ast          tdbsql.Stmt
+	stmt         *stdsql.Stmt
+	paramOIDs    []uint32
+	cols         []colDesc
+	returnsRows  bool
+	kind         stmtKind
+	tag          string // fixed tag like "CREATE TABLE" or prefix like "SELECT "
+	tagHasCount  bool
+}
+
+type portal struct {
+	name      string
+	ps        *preparedStmt
+	args      []any
+	cols      []colDesc
+	rows      *stdsql.Rows
+	rowsSent  int64
+	completed bool
+	rowCancel context.CancelFunc
+}
+
+func (p *portal) closeRows() {
+	if p.rows != nil {
+		_ = p.rows.Close()
+		p.rows = nil
+	}
+	if p.rowCancel != nil {
+		p.rowCancel()
+		p.rowCancel = nil
+	}
+}
+
+type connHandler struct {
+	srv        *Server
+	nc         net.Conn
+	wc         *wireConn
+	sqlConn    *stdsql.Conn
+	tx         *stdsql.Tx
+	implicitTx *stdsql.Tx
+	pid        int32
+	secret     int32
+
+	txState             byte // 'I' idle, 'T' in txn, 'E' failed txn
+	skipUntilSync       bool
+	discardTrailingCopy bool
+
+	params  map[string]string
+	session map[string]string
+
+	stmts         map[string]*preparedStmt
+	portals       map[string]*portal
+	unnamedPortal portal
+
+	// Reusable per-connection row scanning buffers to avoid per-row allocs.
+	scanVals []any
+	scanPtrs []any
+
+	activeMu     sync.Mutex
+	activeCancel context.CancelFunc
+}
+
+func (c *connHandler) beginActiveCtx() (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithCancel(c.srv.baseCtx)
+	c.activeMu.Lock()
+	c.activeCancel = cancel
+	c.activeMu.Unlock()
+	return ctx, func() {
+		c.activeMu.Lock()
+		c.activeCancel = nil
+		c.activeMu.Unlock()
+		cancel()
+	}
+}
+
+func (c *connHandler) cancelActiveQuery() {
+	c.activeMu.Lock()
+	cancel := c.activeCancel
+	c.activeMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+}
+
+func (c *connHandler) closeAllPortals() {
+	for name, p := range c.portals {
+		p.closeRows()
+		delete(c.portals, name)
+	}
+	c.unnamedPortal.closeRows()
+	c.unnamedPortal.ps = nil
+	c.unnamedPortal.rowsSent = 0
+	c.unnamedPortal.completed = false
+}
+
+func (c *connHandler) cleanup() {
+	c.cancelActiveQuery()
+	c.closeAllPortals()
+	for _, ps := range c.stmts {
+		if ps.stmt != nil {
+			_ = ps.stmt.Close()
+			ps.stmt = nil
+		}
+	}
+	if c.tx != nil {
+		_ = c.tx.Rollback()
+		c.tx = nil
+	}
+	c.rollbackImplicitTx()
+	if c.sqlConn != nil {
+		_ = c.sqlConn.Close()
+		c.sqlConn = nil
+	}
+}
+
+func (c *connHandler) sendStartupResponse() error {
+	if err := c.wc.writeAuthOK(); err != nil {
+		return err
+	}
+	startupParams := [][2]string{
+		{"server_version", "17.0 (TreeDB)"},
+		{"client_encoding", "UTF8"},
+		{"server_encoding", "UTF8"},
+		{"standard_conforming_strings", "on"},
+		{"integer_datetimes", "on"},
+		{"DateStyle", "ISO, MDY"},
+		{"TimeZone", "UTC"},
+		{"bytea_output", "hex"},
+	}
+	for _, kv := range startupParams {
+		if err := c.wc.writeParamStatus(kv[0], kv[1]); err != nil {
+			return err
+		}
+	}
+	if err := c.wc.writeBackendKeyData(c.pid, c.secret); err != nil {
+		return err
+	}
+	if err := c.wc.writeReadyForQuery(c.txState); err != nil {
+		return err
+	}
+	return c.wc.flush()
+}
+
+func (c *connHandler) runLoop() {
+	for {
+		msgType, payload, err := c.wc.readMessage()
+		if err != nil {
+			if !errors.Is(err, io.EOF) && !errors.Is(err, net.ErrClosed) {
+				pgErr := MapError(err)
+				_ = c.wc.writeErrorResponse(pgErr.Code, pgErr.Message)
+				_ = c.wc.flush()
+			}
+			return
+		}
+
+		if msgType == msgTerminate {
+			return
+		}
+
+		if c.skipUntilSync {
+			switch msgType {
+			case msgFlush:
+				if err := c.wc.flush(); err != nil {
+					return
+				}
+			case msgSync:
+				c.skipUntilSync = false
+				if c.tx == nil {
+					c.closeAllPortals()
+				}
+				if err := c.wc.writeReadyForQuery(c.txState); err != nil {
+					return
+				}
+				if err := c.wc.flush(); err != nil {
+					return
+				}
+			default:
+				// Ignore all messages (including Query and COPY frames) until Sync.
+			}
+			continue
+		}
+
+		if c.discardTrailingCopy {
+			switch msgType {
+			case msgCopyData:
+				continue
+			case msgCopyDone, msgCopyFail:
+				c.discardTrailingCopy = false
+				continue
+			default:
+				c.discardTrailingCopy = false
+			}
+		}
+
+		switch msgType {
+		case msgQuery:
+			if err := c.handleSimpleQuery(payload); err != nil {
+				return
+			}
+		case msgParse:
+			if err := c.handleParse(payload); err != nil {
+				return
+			}
+		case msgBind:
+			if err := c.handleBind(payload); err != nil {
+				return
+			}
+		case msgDescribe:
+			if err := c.handleDescribe(payload); err != nil {
+				return
+			}
+		case msgExecute:
+			if err := c.handleExecute(payload); err != nil {
+				return
+			}
+		case msgClose:
+			if err := c.handleClose(payload); err != nil {
+				return
+			}
+		case msgFlush:
+			if err := c.wc.flush(); err != nil {
+				return
+			}
+		case msgSync:
+			if c.tx == nil {
+				c.closeAllPortals()
+			}
+			if err := c.commitImplicitTx(); err != nil {
+				pgErr := MapError(err)
+				if werr := c.wc.writeErrorResponse(pgErr.Code, pgErr.Message); werr != nil {
+					return
+				}
+			}
+			if err := c.wc.writeReadyForQuery(c.txState); err != nil {
+				return
+			}
+			if err := c.wc.flush(); err != nil {
+				return
+			}
+		default:
+			err := &PGError{Code: SQLStateProtocolViolation, Message: fmt.Sprintf("unsupported message type %q", msgType)}
+			if c.implicitTx != nil {
+				if werr := c.failExtended(err); werr != nil {
+					return
+				}
+				continue
+			}
+			if werr := c.failSimple(err); werr != nil {
+				return
+			}
+		}
+	}
+}
+
+func (c *connHandler) failExtended(err error) error {
+	if c.tx == nil {
+		c.closeAllPortals()
+	}
+	c.rollbackImplicitTx()
+	if c.txState == 'T' {
+		c.txState = 'E'
+	}
+	c.skipUntilSync = true
+	pgErr := MapError(err)
+	if werr := c.wc.writeErrorResponse(pgErr.Code, pgErr.Message); werr != nil {
+		return werr
+	}
+	return c.wc.flush()
+}
+
+func (c *connHandler) failSimple(err error) error {
+	if c.txState == 'T' {
+		c.txState = 'E'
+	}
+	pgErr := MapError(err)
+	if werr := c.wc.writeErrorResponse(pgErr.Code, pgErr.Message); werr != nil {
+		return werr
+	}
+	if werr := c.wc.writeReadyForQuery(c.txState); werr != nil {
+		return werr
+	}
+	return c.wc.flush()
+}
+
+func (c *connHandler) handleSimpleQuery(payload []byte) error {
+	queryStr, _, err := readCString(payload, 0)
+	if err != nil {
+		return c.failSimple(err)
+	}
+	trimmed := trimSQL(queryStr)
+	if trimmed == "" {
+		if err := c.wc.writeEmptyQueryResponse(); err != nil {
+			return err
+		}
+		if err := c.wc.writeReadyForQuery(c.txState); err != nil {
+			return err
+		}
+		return c.wc.flush()
+	}
+	if hasMultipleStatements(trimmed) {
+		return c.failSimple(errMultiStatement)
+	}
+	if c.implicitTx != nil {
+		c.closeAllPortals()
+		if err := c.commitImplicitTx(); err != nil {
+			return c.failSimple(err)
+		}
+	}
+
+	ctx, done := c.beginActiveCtx()
+	defer done()
+
+	// Transaction control statements are handled first (including in 'E' state).
+	if handled, err := c.tryHandleTxnControl(ctx, trimmed); handled {
+		if err != nil {
+			return c.failSimple(err)
+		}
+		if err := c.wc.writeReadyForQuery(c.txState); err != nil {
+			return err
+		}
+		return c.wc.flush()
+	}
+
+	// Reject all non-ROLLBACK/COMMIT commands while in failed transaction ('E').
+	if c.txState == 'E' {
+		return c.failSimple(ErrInFailedTxn)
+	}
+
+	// COPY ... FROM STDIN
+	if isCopyStatement(trimmed) {
+		n, err := c.handleCopy(ctx, trimmed, false)
+		if err != nil {
+			return c.failSimple(err)
+		}
+		if err := c.wc.writeCommandCompleteCount("COPY ", n); err != nil {
+			return err
+		}
+		if err := c.wc.writeReadyForQuery(c.txState); err != nil {
+			return err
+		}
+		return c.wc.flush()
+	}
+
+	// Session compatibility commands (SET, SHOW <guc>, RESET, DISCARD, DEALLOCATE, SELECT pg_backend_pid(), etc.).
+	if handled, err := c.tryHandleSession(trimmed, true, FormatText); handled {
+		if err != nil {
+			return c.failSimple(err)
+		}
+		if err := c.wc.writeReadyForQuery(c.txState); err != nil {
+			return err
+		}
+		return c.wc.flush()
+	}
+
+	// Regular SQL via TreeDB/sql.
+	execSQL := c.rewriteCreateTableDefaultEngine(trimmed)
+	parsed, parseErr := tdbsql.Parse(execSQL)
+	if parseErr != nil {
+		// If a custom DB is wired (mock driver in tests), fall through on unknown SQL only if mgr == nil.
+		if c.srv.mgr != nil {
+			return c.failSimple(parseErr)
+		}
+	}
+
+	isQuery, tag, hasCount := classifyStmt(parsed, execSQL)
+	if isQuery {
+		rows, err := c.queryDB(ctx, execSQL)
+		if err != nil {
+			return c.failSimple(err)
+		}
+		defer rows.Close()
+
+		cols, err := c.resolveRowsCols(rows, parsed, nil)
+		if err != nil {
+			return c.failSimple(err)
+		}
+		n, err := c.streamRowsSimple(rows, cols)
+		if err != nil {
+			return c.failSimple(err)
+		}
+		if hasCount {
+			if err := c.wc.writeCommandCompleteCount(tag, n); err != nil {
+				return err
+			}
+		} else {
+			if err := c.wc.writeCommandComplete(tag); err != nil {
+				return err
+			}
+		}
+	} else {
+		res, err := c.execDB(ctx, execSQL)
+		if err != nil {
+			return c.failSimple(err)
+		}
+		if hasCount {
+			n, _ := res.RowsAffected()
+			if err := c.wc.writeCommandCompleteCount(tag, n); err != nil {
+				return err
+			}
+		} else {
+			if err := c.wc.writeCommandComplete(tag); err != nil {
+				return err
+			}
+		}
+	}
+
+	if err := c.wc.writeReadyForQuery(c.txState); err != nil {
+		return err
+	}
+	return c.wc.flush()
+}
+
+func (c *connHandler) handleParse(payload []byte) error {
+	stmtName, off, err := readCString(payload, 0)
+	if err != nil {
+		return c.failExtended(err)
+	}
+	queryStr, off, err := readCString(payload, off)
+	if err != nil {
+		return c.failExtended(err)
+	}
+	if off+2 > len(payload) {
+		return c.failExtended(&PGError{Code: SQLStateProtocolViolation, Message: "truncated Parse parameter count"})
+	}
+	numParamOIDs := int(binary.BigEndian.Uint16(payload[off : off+2]))
+	off += 2
+	if off+numParamOIDs*4 > len(payload) {
+		return c.failExtended(&PGError{Code: SQLStateProtocolViolation, Message: "truncated Parse parameter OIDs"})
+	}
+	clientOIDs := make([]uint32, numParamOIDs)
+	for i := 0; i < numParamOIDs; i++ {
+		clientOIDs[i] = binary.BigEndian.Uint32(payload[off : off+4])
+		off += 4
+	}
+
+	trimmed := trimSQL(queryStr)
+	if hasMultipleStatements(trimmed) {
+		return c.failExtended(errMultiStatement)
+	}
+	if c.txState == 'E' && !isTxnEndStatement(trimmed) {
+		return c.failExtended(ErrInFailedTxn)
+	}
+
+	ps := &preparedStmt{
+		name:   stmtName,
+		rawSQL: trimmed,
+	}
+
+	switch {
+	case trimmed == "":
+		ps.kind = stmtKindEmpty
+	case isTxnControlStatement(trimmed):
+		ps.kind = stmtKindTxn
+	case isCopyStatement(trimmed):
+		ps.kind = stmtKindCopy
+	case isSessionStatement(trimmed):
+		ps.kind = stmtKindSession
+		ps.cols, ps.returnsRows = describeSessionStatement(trimmed)
+	default:
+		execSQL := c.rewriteCreateTableDefaultEngine(trimmed)
+		ps.rewrittenSQL = execSQL
+		parsed, parseErr := tdbsql.Parse(execSQL)
+		if parseErr != nil && c.srv.mgr != nil {
+			return c.failExtended(parseErr)
+		}
+		ps.ast = parsed
+		isQuery, tag, hasCount := classifyStmt(parsed, execSQL)
+		if isQuery {
+			ps.kind = stmtKindQuery
+			ps.returnsRows = true
+		} else {
+			ps.kind = stmtKindExec
+		}
+		ps.tag = tag
+		ps.tagHasCount = hasCount
+
+		// Infer parameter count & OIDs from AST + RowSchema, merged with client-supplied OIDs.
+		nParams := astNumParams(parsed)
+		if nParams < 0 || nParams > math.MaxUint16 {
+			return c.failExtended(&PGError{
+				Code:    SQLStateProgramLimitExceeded,
+				Message: fmt.Sprintf("number of parameters (%d) exceeds wire protocol maximum (%d)", nParams, math.MaxUint16),
+			})
+		}
+		inferredOIDs, err := c.inferParamOIDs(parsed)
+		if err != nil {
+			return c.failExtended(err)
+		}
+		maxParams := len(clientOIDs)
+		if len(inferredOIDs) > maxParams {
+			maxParams = len(inferredOIDs)
+		}
+		if nParams > maxParams {
+			maxParams = nParams
+		}
+		if maxParams > math.MaxUint16 {
+			return c.failExtended(&PGError{
+				Code:    SQLStateProgramLimitExceeded,
+				Message: fmt.Sprintf("number of parameters (%d) exceeds wire protocol maximum (%d)", maxParams, math.MaxUint16),
+			})
+		}
+		if maxParams > 0 {
+			ps.paramOIDs = make([]uint32, maxParams)
+			for i := 0; i < maxParams; i++ {
+				if i < len(clientOIDs) && clientOIDs[i] != 0 {
+					ps.paramOIDs[i] = clientOIDs[i]
+				} else if i < len(inferredOIDs) {
+					ps.paramOIDs[i] = inferredOIDs[i]
+				}
+			}
+		}
+
+		if ps.returnsRows {
+			ps.cols = c.describeSelectAST(parsed)
+		}
+
+		// Pre-prepare against sqlConn for fast repeated Bind+Execute.
+		if c.sqlConn != nil {
+			ctx, done := c.beginActiveCtx()
+			st, err := c.sqlConn.PrepareContext(ctx, execSQL)
+			done()
+			if err != nil {
+				return c.failExtended(err)
+			}
+			ps.stmt = st
+		}
+	}
+
+	if old, exists := c.stmts[stmtName]; exists && old.stmt != nil {
+		_ = old.stmt.Close()
+	}
+	c.stmts[stmtName] = ps
+	return c.wc.writeParseComplete()
+}
+
+func (c *connHandler) handleBind(payload []byte) error {
+	portalName, off, err := readCString(payload, 0)
+	if err != nil {
+		return c.failExtended(err)
+	}
+	stmtName, off, err := readCString(payload, off)
+	if err != nil {
+		return c.failExtended(err)
+	}
+	ps, ok := c.stmts[stmtName]
+	if !ok {
+		return c.failExtended(&PGError{Code: SQLStateUndefinedObject, Message: fmt.Sprintf("prepared statement %q does not exist", stmtName)})
+	}
+	if c.txState == 'E' && !isTxnEndStatement(ps.rawSQL) {
+		return c.failExtended(ErrInFailedTxn)
+	}
+
+	// Parameter format codes.
+	if off+2 > len(payload) {
+		return c.failExtended(&PGError{Code: SQLStateProtocolViolation, Message: "truncated Bind param format count"})
+	}
+	numParamFmts := int(binary.BigEndian.Uint16(payload[off : off+2]))
+	off += 2
+	if off+numParamFmts*2 > len(payload) {
+		return c.failExtended(&PGError{Code: SQLStateProtocolViolation, Message: "truncated Bind param formats"})
+	}
+	paramFmtOff := off
+	off += numParamFmts * 2
+
+	// Parameter values.
+	if off+2 > len(payload) {
+		return c.failExtended(&PGError{Code: SQLStateProtocolViolation, Message: "truncated Bind param count"})
+	}
+	numParams := int(binary.BigEndian.Uint16(payload[off : off+2]))
+	off += 2
+
+	// Reuse unnamedPortal struct & slices for the common unnamed portal case.
+	var p *portal
+	if portalName == "" {
+		c.unnamedPortal.closeRows()
+		p = &c.unnamedPortal
+		p.name = ""
+		p.ps = ps
+		p.rowsSent = 0
+		p.completed = false
+	} else {
+		if old, exists := c.portals[portalName]; exists {
+			old.closeRows()
+		}
+		p = &portal{name: portalName, ps: ps}
+		c.portals[portalName] = p
+	}
+
+	if cap(p.args) < numParams {
+		p.args = make([]any, numParams)
+	} else {
+		p.args = p.args[:numParams]
+	}
+
+	for i := 0; i < numParams; i++ {
+		if off+4 > len(payload) {
+			return c.failExtended(&PGError{Code: SQLStateProtocolViolation, Message: "truncated Bind param length"})
+		}
+		pLen := int(int32(binary.BigEndian.Uint32(payload[off : off+4])))
+		off += 4
+		var fmtCode int16 = FormatText
+		if numParamFmts == 1 {
+			fmtCode = int16(binary.BigEndian.Uint16(payload[paramFmtOff : paramFmtOff+2]))
+		} else if i < numParamFmts {
+			fmtCode = int16(binary.BigEndian.Uint16(payload[paramFmtOff+i*2 : paramFmtOff+i*2+2]))
+		}
+		var oid uint32
+		if i < len(ps.paramOIDs) {
+			oid = ps.paramOIDs[i]
+		}
+		if pLen == -1 {
+			p.args[i] = nil
+			continue
+		}
+		if pLen < 0 || off+pLen > len(payload) {
+			return c.failExtended(&PGError{Code: SQLStateProtocolViolation, Message: "truncated Bind param value"})
+		}
+		val, err := decodeParam(payload[off:off+pLen], false, oid, fmtCode)
+		if err != nil {
+			return c.failExtended(err)
+		}
+		p.args[i] = val
+		off += pLen
+	}
+
+	// Result format codes.
+	if off+2 > len(payload) {
+		return c.failExtended(&PGError{Code: SQLStateProtocolViolation, Message: "truncated Bind result format count"})
+	}
+	numResFmts := int(binary.BigEndian.Uint16(payload[off : off+2]))
+	off += 2
+	if off+numResFmts*2 > len(payload) {
+		return c.failExtended(&PGError{Code: SQLStateProtocolViolation, Message: "truncated Bind result formats"})
+	}
+	resFmtOff := off
+
+	if len(ps.cols) > 0 {
+		if cap(p.cols) < len(ps.cols) {
+			p.cols = make([]colDesc, len(ps.cols))
+		} else {
+			p.cols = p.cols[:len(ps.cols)]
+		}
+		copy(p.cols, ps.cols)
+		for i := range p.cols {
+			var f int16 = FormatText
+			if numResFmts == 1 {
+				f = int16(binary.BigEndian.Uint16(payload[resFmtOff : resFmtOff+2]))
+			} else if i < numResFmts {
+				f = int16(binary.BigEndian.Uint16(payload[resFmtOff+i*2 : resFmtOff+i*2+2]))
+			}
+			p.cols[i].Format = f
+		}
+	} else {
+		p.cols = p.cols[:0]
+	}
+
+	return c.wc.writeBindComplete()
+}
+
+func (c *connHandler) handleDescribe(payload []byte) error {
+	if len(payload) < 2 {
+		return c.failExtended(&PGError{Code: SQLStateProtocolViolation, Message: "truncated Describe message"})
+	}
+	targetType := payload[0]
+	name, _, err := readCString(payload, 1)
+	if err != nil {
+		return c.failExtended(err)
+	}
+
+	switch targetType {
+	case 'S':
+		ps, ok := c.stmts[name]
+		if !ok {
+			return c.failExtended(&PGError{Code: SQLStateUndefinedObject, Message: fmt.Sprintf("prepared statement %q does not exist", name)})
+		}
+		if err := c.wc.writeParameterDescription(ps.paramOIDs); err != nil {
+			return err
+		}
+		if ps.returnsRows && len(ps.cols) > 0 {
+			return c.wc.writeRowDescription(ps.cols)
+		}
+		return c.wc.writeNoData()
+
+	case 'P':
+		p := c.getPortal(name)
+		if p == nil {
+			return c.failExtended(&PGError{Code: SQLStateUndefinedObject, Message: fmt.Sprintf("portal %q does not exist", name)})
+		}
+		if p.ps.returnsRows && len(p.cols) > 0 {
+			return c.wc.writeRowDescription(p.cols)
+		}
+		return c.wc.writeNoData()
+
+	default:
+		return c.failExtended(&PGError{Code: SQLStateProtocolViolation, Message: fmt.Sprintf("invalid Describe target %q", targetType)})
+	}
+}
+
+func (c *connHandler) handleExecute(payload []byte) error {
+	portalName, off, err := readCString(payload, 0)
+	if err != nil {
+		return c.failExtended(err)
+	}
+	if off+4 > len(payload) {
+		return c.failExtended(&PGError{Code: SQLStateProtocolViolation, Message: "truncated Execute maxRows"})
+	}
+	maxRows := int(int32(binary.BigEndian.Uint32(payload[off : off+4])))
+
+	p := c.getPortal(portalName)
+	if p == nil {
+		return c.failExtended(&PGError{Code: SQLStateUndefinedObject, Message: fmt.Sprintf("portal %q does not exist", portalName)})
+	}
+	ps := p.ps
+
+	ctx, done := c.beginActiveCtx()
+	defer done()
+
+	switch ps.kind {
+	case stmtKindEmpty:
+		return c.wc.writeEmptyQueryResponse()
+
+	case stmtKindTxn:
+		_, err := c.tryHandleTxnControl(ctx, ps.rawSQL)
+		if err != nil {
+			return c.failExtended(err)
+		}
+		return nil
+
+	case stmtKindCopy:
+		if c.txState == 'E' {
+			return c.failExtended(ErrInFailedTxn)
+		}
+		n, err := c.handleCopy(ctx, ps.rawSQL, true)
+		if err != nil {
+			return c.failExtended(err)
+		}
+		if err := c.wc.writeCommandCompleteCount("COPY ", n); err != nil {
+			return err
+		}
+		return c.wc.flush()
+
+	case stmtKindSession:
+		if c.txState == 'E' {
+			return c.failExtended(ErrInFailedTxn)
+		}
+		var fmtCode int16 = FormatText
+		if len(p.cols) > 0 {
+			fmtCode = p.cols[0].Format
+		}
+		_, err := c.tryHandleSession(ps.rawSQL, false, fmtCode)
+		if err != nil {
+			return c.failExtended(err)
+		}
+		return nil
+
+	case stmtKindQuery:
+		if c.txState == 'E' {
+			return c.failExtended(ErrInFailedTxn)
+		}
+		if p.completed {
+			if ps.tagHasCount {
+				return c.wc.writeCommandCompleteCount(ps.tag, 0)
+			}
+			return c.wc.writeCommandComplete(ps.tag)
+		}
+		if p.rows == nil {
+			// Use a portal-scoped context (not the per-Execute ctx) so rows remain
+			// open across PortalSuspended -> Execute resume cycles.
+			rowCtx, rowCancel := context.WithCancel(c.srv.baseCtx)
+			c.activeMu.Lock()
+			c.activeCancel = rowCancel
+			c.activeMu.Unlock()
+			rows, err := c.queryPrepared(rowCtx, ps, p.args)
+			if err != nil {
+				rowCancel()
+				return c.failExtended(err)
+			}
+			p.rows = rows
+			p.rowCancel = rowCancel
+			liveCols, err := c.resolveRowsCols(rows, ps.ast, nil)
+			if err != nil {
+				p.closeRows()
+				return c.failExtended(err)
+			}
+			if len(p.cols) == 0 {
+				p.cols = liveCols
+			} else if !colsMatchSignature(p.cols, liveCols) {
+				p.closeRows()
+				return c.failExtended(&PGError{
+					Code:    SQLStateFeatureNotSupported,
+					Message: "cached plan must not change result type",
+				})
+			}
+		} else {
+			c.activeMu.Lock()
+			c.activeCancel = p.rowCancel
+			c.activeMu.Unlock()
+		}
+
+		c.prepareScanBuffers(len(p.cols))
+		fetched := 0
+		for p.rows.Next() {
+			if err := p.rows.Scan(c.scanPtrs...); err != nil {
+				p.closeRows()
+				return c.failExtended(err)
+			}
+			if err := c.wc.writeDataRow(c.scanVals, p.cols); err != nil {
+				p.closeRows()
+				return err
+			}
+			fetched++
+			p.rowsSent++
+			if maxRows > 0 && fetched >= maxRows {
+				return c.wc.writePortalSuspended()
+			}
+		}
+		rowErr := p.rows.Err()
+		p.closeRows()
+		p.completed = true
+		if rowErr != nil {
+			return c.failExtended(rowErr)
+		}
+		if ps.tagHasCount {
+			return c.wc.writeCommandCompleteCount(ps.tag, p.rowsSent)
+		}
+		return c.wc.writeCommandComplete(ps.tag)
+
+	case stmtKindExec:
+		if c.txState == 'E' {
+			return c.failExtended(ErrInFailedTxn)
+		}
+		if p.completed {
+			if ps.tagHasCount {
+				return c.wc.writeCommandCompleteCount(ps.tag, 0)
+			}
+			return c.wc.writeCommandComplete(ps.tag)
+		}
+		startedImplicit := false
+		if c.tx == nil && isDMLAST(ps.ast) && c.implicitTx == nil {
+			if err := c.ensureImplicitTx(); err != nil {
+				if !errors.Is(err, tdbsql.ErrTransactionsUnsupported) {
+					return c.failExtended(err)
+				}
+			} else {
+				startedImplicit = true
+			}
+		}
+		res, err := c.execPrepared(ctx, ps, p.args)
+		if err != nil && startedImplicit && (errors.Is(err, tdbsql.ErrTransactionsUnsupported) || errors.Is(err, collections.ErrTxnUnsupportedSchema)) {
+			c.rollbackImplicitTx()
+			res, err = c.execPrepared(ctx, ps, p.args)
+		}
+		if err != nil {
+			return c.failExtended(err)
+		}
+		p.completed = true
+		if ps.tagHasCount {
+			n, _ := res.RowsAffected()
+			return c.wc.writeCommandCompleteCount(ps.tag, n)
+		}
+		return c.wc.writeCommandComplete(ps.tag)
+
+	default:
+		return c.failExtended(&PGError{Code: SQLStateInternalError, Message: "unknown prepared statement kind"})
+	}
+}
+
+func (c *connHandler) handleClose(payload []byte) error {
+	if len(payload) < 2 {
+		return c.failExtended(&PGError{Code: SQLStateProtocolViolation, Message: "truncated Close message"})
+	}
+	targetType := payload[0]
+	name, _, err := readCString(payload, 1)
+	if err != nil {
+		return c.failExtended(err)
+	}
+	switch targetType {
+	case 'S':
+		if ps, ok := c.stmts[name]; ok {
+			if ps.stmt != nil {
+				_ = ps.stmt.Close()
+			}
+			delete(c.stmts, name)
+		}
+		return c.wc.writeCloseComplete()
+	case 'P':
+		if name == "" {
+			c.unnamedPortal.closeRows()
+			c.unnamedPortal.ps = nil
+		} else if p, ok := c.portals[name]; ok {
+			p.closeRows()
+			delete(c.portals, name)
+		}
+		return c.wc.writeCloseComplete()
+	default:
+		return c.failExtended(&PGError{Code: SQLStateProtocolViolation, Message: fmt.Sprintf("invalid Close target %q", targetType)})
+	}
+}
+
+func (c *connHandler) getPortal(name string) *portal {
+	if name == "" {
+		if c.unnamedPortal.ps == nil {
+			return nil
+		}
+		return &c.unnamedPortal
+	}
+	return c.portals[name]
+}
+
+func (c *connHandler) prepareScanBuffers(n int) {
+	if cap(c.scanVals) < n {
+		c.scanVals = make([]any, n)
+		c.scanPtrs = make([]any, n)
+		for i := range c.scanVals {
+			c.scanPtrs[i] = &c.scanVals[i]
+		}
+	} else {
+		c.scanVals = c.scanVals[:n]
+		c.scanPtrs = c.scanPtrs[:n]
+		for i := range c.scanVals {
+			c.scanVals[i] = nil
+			c.scanPtrs[i] = &c.scanVals[i]
+		}
+	}
+}
+
+func (c *connHandler) streamRowsSimple(rows *stdsql.Rows, cols []colDesc) (int64, error) {
+	c.prepareScanBuffers(len(cols))
+	var count int64
+	headerSent := false
+
+	// If any column OID is still 0 (unknown from AST/RowSchema), peek the first row
+	// to infer accurate PG OIDs before emitting RowDescription.
+	needInfer := false
+	for _, col := range cols {
+		if col.OID == 0 {
+			needInfer = true
+			break
+		}
+	}
+
+	if !needInfer {
+		if err := c.wc.writeRowDescription(cols); err != nil {
+			return 0, err
+		}
+		headerSent = true
+	}
+
+	for rows.Next() {
+		if err := rows.Scan(c.scanPtrs...); err != nil {
+			return count, err
+		}
+		if !headerSent {
+			for i := range cols {
+				if cols[i].OID == 0 {
+					if c.scanVals[i] != nil {
+						cols[i].OID = valueToOID(c.scanVals[i])
+					} else {
+						cols[i].OID = OIDText
+					}
+				}
+			}
+			if err := c.wc.writeRowDescription(cols); err != nil {
+				return count, err
+			}
+			headerSent = true
+		}
+		if err := c.wc.writeDataRow(c.scanVals, cols); err != nil {
+			return count, err
+		}
+		count++
+	}
+	if err := rows.Err(); err != nil {
+		return count, err
+	}
+	if !headerSent {
+		for i := range cols {
+			if cols[i].OID == 0 {
+				cols[i].OID = OIDText
+			}
+		}
+		if err := c.wc.writeRowDescription(cols); err != nil {
+			return count, err
+		}
+	}
+	return count, nil
+}
+
+func (c *connHandler) activeTx() *stdsql.Tx {
+	if c.tx != nil {
+		return c.tx
+	}
+	return c.implicitTx
+}
+
+func (c *connHandler) ensureImplicitTx() error {
+	if c.tx != nil || c.implicitTx != nil || c.sqlConn == nil {
+		return nil
+	}
+	tx, err := c.sqlConn.BeginTx(c.srv.baseCtx, &stdsql.TxOptions{})
+	if err != nil {
+		return err
+	}
+	c.implicitTx = tx
+	return nil
+}
+
+func (c *connHandler) commitImplicitTx() error {
+	if c.implicitTx == nil {
+		return nil
+	}
+	tx := c.implicitTx
+	c.implicitTx = nil
+	return tx.Commit()
+}
+
+func (c *connHandler) rollbackImplicitTx() {
+	if c.implicitTx == nil {
+		return
+	}
+	tx := c.implicitTx
+	c.implicitTx = nil
+	_ = tx.Rollback()
+}
+
+func isDMLAST(ast tdbsql.Stmt) bool {
+	switch ast.(type) {
+	case *tdbsql.InsertStmt, *tdbsql.UpdateStmt, *tdbsql.DeleteStmt:
+		return true
+	default:
+		return false
+	}
+}
+
+func (c *connHandler) queryDB(ctx context.Context, query string, args ...any) (*stdsql.Rows, error) {
+	if tx := c.activeTx(); tx != nil {
+		return tx.QueryContext(ctx, query, args...)
+	}
+	if c.sqlConn == nil {
+		return nil, &PGError{Code: SQLStateInternalError, Message: "no SQL connection"}
+	}
+	return c.sqlConn.QueryContext(ctx, query, args...)
+}
+
+func (c *connHandler) execDB(ctx context.Context, query string, args ...any) (stdsql.Result, error) {
+	if tx := c.activeTx(); tx != nil {
+		return tx.ExecContext(ctx, query, args...)
+	}
+	if c.sqlConn == nil {
+		return nil, &PGError{Code: SQLStateInternalError, Message: "no SQL connection"}
+	}
+	return c.sqlConn.ExecContext(ctx, query, args...)
+}
+
+func (c *connHandler) queryPrepared(ctx context.Context, ps *preparedStmt, args []any) (*stdsql.Rows, error) {
+	if tx := c.activeTx(); tx != nil {
+		return tx.QueryContext(ctx, ps.rewrittenSQL, args...)
+	}
+	if ps.stmt != nil {
+		return ps.stmt.QueryContext(ctx, args...)
+	}
+	return c.queryDB(ctx, ps.rewrittenSQL, args...)
+}
+
+func (c *connHandler) execPrepared(ctx context.Context, ps *preparedStmt, args []any) (stdsql.Result, error) {
+	if tx := c.activeTx(); tx != nil {
+		return tx.ExecContext(ctx, ps.rewrittenSQL, args...)
+	}
+	if ps.stmt != nil {
+		return ps.stmt.ExecContext(ctx, args...)
+	}
+	return c.execDB(ctx, ps.rewrittenSQL, args...)
+}
+
+// --- Transaction Control ---
+
+func isTxnControlStatement(s string) bool {
+	kw := firstKeywordUpper(s)
+	switch kw {
+	case "BEGIN", "START", "COMMIT", "END", "ROLLBACK", "ABORT":
+		return true
+	default:
+		return false
+	}
+}
+
+func isTxnEndStatement(s string) bool {
+	kw := firstKeywordUpper(s)
+	return kw == "ROLLBACK" || kw == "ABORT" || kw == "COMMIT" || kw == "END"
+}
+
+func tokenizeSQL(s string) ([]tdbsql.Token, error) {
+	lex := tdbsql.NewLexer(s)
+	var toks []tdbsql.Token
+	for {
+		tok := lex.Next()
+		if tok.Kind == tdbsql.TokError {
+			return nil, &PGError{Code: SQLStateSyntaxError, Message: fmt.Sprintf("syntax error near %q", tok.Raw)}
+		}
+		if tok.Kind == tdbsql.TokEOF || tok.Kind == tdbsql.TokSemicolon {
+			break
+		}
+		toks = append(toks, tok)
+	}
+	return toks, nil
+}
+
+func parseBeginTxOptions(toks []tdbsql.Token) (*stdsql.TxOptions, error) {
+	opts := &stdsql.TxOptions{}
+	i := 0
+	for i < len(toks) {
+		if i > 0 && toks[i].Kind == tdbsql.TokComma {
+			i++
+			if i >= len(toks) || toks[i].Kind == tdbsql.TokComma {
+				return nil, &PGError{Code: SQLStateSyntaxError, Message: "syntax error in transaction options"}
+			}
+		} else if i == 0 && toks[i].Kind == tdbsql.TokComma {
+			return nil, &PGError{Code: SQLStateSyntaxError, Message: "syntax error in transaction options"}
+		}
+
+		kw := strings.ToUpper(toks[i].Raw)
+		switch kw {
+		case "READ":
+			if i+1 >= len(toks) {
+				return nil, &PGError{Code: SQLStateSyntaxError, Message: "incomplete READ transaction mode"}
+			}
+			next := strings.ToUpper(toks[i+1].Raw)
+			switch next {
+			case "ONLY":
+				opts.ReadOnly = true
+			case "WRITE":
+				opts.ReadOnly = false
+			default:
+				return nil, &PGError{Code: SQLStateSyntaxError, Message: fmt.Sprintf("invalid READ transaction mode %q", toks[i+1].Raw)}
+			}
+			i += 2
+
+		case "ISOLATION":
+			if i+2 >= len(toks) || !strings.EqualFold(toks[i+1].Raw, "LEVEL") {
+				return nil, &PGError{Code: SQLStateSyntaxError, Message: "expected ISOLATION LEVEL <level>"}
+			}
+			lvl1 := strings.ToUpper(toks[i+2].Raw)
+			switch lvl1 {
+			case "SERIALIZABLE":
+				opts.Isolation = stdsql.LevelSerializable
+				i += 3
+			case "REPEATABLE":
+				if i+3 >= len(toks) || !strings.EqualFold(toks[i+3].Raw, "READ") {
+					return nil, &PGError{Code: SQLStateSyntaxError, Message: "expected REPEATABLE READ"}
+				}
+				opts.Isolation = stdsql.LevelSnapshot
+				i += 4
+			case "READ":
+				if i+3 >= len(toks) {
+					return nil, &PGError{Code: SQLStateSyntaxError, Message: "incomplete READ isolation level"}
+				}
+				lvl2 := strings.ToUpper(toks[i+3].Raw)
+				switch lvl2 {
+				case "COMMITTED":
+					opts.Isolation = stdsql.LevelReadCommitted
+				case "UNCOMMITTED":
+					opts.Isolation = stdsql.LevelReadUncommitted
+				default:
+					return nil, &PGError{Code: SQLStateSyntaxError, Message: fmt.Sprintf("invalid isolation level READ %q", toks[i+3].Raw)}
+				}
+				i += 4
+			default:
+				return nil, fmt.Errorf("%w: unsupported isolation level %q", tdbsql.ErrTransactionsUnsupported, toks[i+2].Raw)
+			}
+
+		case "DEFERRABLE":
+			return nil, fmt.Errorf("%w: DEFERRABLE transaction mode is not supported", tdbsql.ErrTransactionsUnsupported)
+
+		case "NOT":
+			if i+1 < len(toks) && strings.EqualFold(toks[i+1].Raw, "DEFERRABLE") {
+				return nil, fmt.Errorf("%w: NOT DEFERRABLE transaction mode is not supported", tdbsql.ErrTransactionsUnsupported)
+			}
+			return nil, fmt.Errorf("%w: unsupported transaction mode %q", tdbsql.ErrTransactionsUnsupported, toks[i].Raw)
+
+		default:
+			return nil, fmt.Errorf("%w: unsupported transaction mode %q", tdbsql.ErrTransactionsUnsupported, toks[i].Raw)
+		}
+	}
+	return opts, nil
+}
+
+func parseEndTxOptions(toks []tdbsql.Token) error {
+	i := 0
+	if i < len(toks) && (strings.EqualFold(toks[i].Raw, "TRANSACTION") || strings.EqualFold(toks[i].Raw, "WORK")) {
+		i++
+	}
+	if i == len(toks) {
+		return nil
+	}
+	if strings.EqualFold(toks[i].Raw, "AND") {
+		if i+2 < len(toks) &&
+			strings.EqualFold(toks[i+1].Raw, "NO") &&
+			strings.EqualFold(toks[i+2].Raw, "CHAIN") &&
+			i+3 == len(toks) {
+			return nil
+		}
+		if i+1 < len(toks) && strings.EqualFold(toks[i+1].Raw, "CHAIN") {
+			return fmt.Errorf("%w: chained transactions (AND CHAIN) are not supported", tdbsql.ErrTransactionsUnsupported)
+		}
+	}
+	if strings.EqualFold(toks[i].Raw, "TO") {
+		return fmt.Errorf("%w: savepoints are not supported", tdbsql.ErrTransactionsUnsupported)
+	}
+	return fmt.Errorf("%w: unsupported transaction termination option %q", tdbsql.ErrTransactionsUnsupported, toks[i].Raw)
+}
+
+func (c *connHandler) tryHandleTxnControl(ctx context.Context, s string) (bool, error) {
+	if hasMultipleStatements(s) {
+		return true, errMultiStatement
+	}
+	toks, err := tokenizeSQL(s)
+	if err != nil {
+		return false, nil
+	}
+	if len(toks) == 0 {
+		return false, nil
+	}
+	cmd := strings.ToUpper(toks[0].Raw)
+	switch cmd {
+	case "BEGIN", "START":
+		optStart := 1
+		if cmd == "START" {
+			if len(toks) < 2 || !strings.EqualFold(toks[1].Raw, "TRANSACTION") {
+				return false, nil
+			}
+			optStart = 2
+		} else if len(toks) >= 2 && (strings.EqualFold(toks[1].Raw, "TRANSACTION") || strings.EqualFold(toks[1].Raw, "WORK")) {
+			optStart = 2
+		}
+		if c.txState == 'E' {
+			return true, ErrInFailedTxn
+		}
+		txOpts, err := parseBeginTxOptions(toks[optStart:])
+		if err != nil {
+			return true, err
+		}
+		if c.txState == 'T' {
+			// PG allows nested BEGIN as a no-op warning.
+			return true, c.wc.writeCommandComplete("BEGIN")
+		}
+		if c.implicitTx != nil {
+			// Per PG extended-query pipeline semantics, BEGIN after a pipelined
+			// statement before Sync promotes the existing implicit transaction into
+			// an explicit transaction rather than committing it early.
+			if txOpts != nil && (txOpts.ReadOnly || (txOpts.Isolation != stdsql.LevelDefault && txOpts.Isolation != stdsql.LevelSnapshot && txOpts.Isolation != stdsql.LevelRepeatableRead)) {
+				return true, &PGError{
+					Code:    SQLStateFeatureNotSupported,
+					Message: "cannot promote active pipelined transaction with incompatible BEGIN options",
+				}
+			}
+			c.tx = c.implicitTx
+			c.implicitTx = nil
+			c.txState = 'T'
+			return true, c.wc.writeCommandComplete("BEGIN")
+		}
+		if c.sqlConn == nil {
+			return true, &PGError{Code: SQLStateInternalError, Message: "no SQL connection"}
+		}
+		// Pass the server/connection-lifetime context to BeginTx (not the per-query ctx,
+		// because database/sql cancels the entire transaction if BeginTx's ctx is canceled).
+		tx, err := c.sqlConn.BeginTx(c.srv.baseCtx, txOpts)
+		if err != nil {
+			return true, err
+		}
+		c.tx = tx
+		c.txState = 'T'
+		return true, c.wc.writeCommandComplete("BEGIN")
+
+	case "COMMIT", "END":
+		if err := parseEndTxOptions(toks[1:]); err != nil {
+			return true, err
+		}
+		c.closeAllPortals()
+		if c.txState == 'E' {
+			// Per PG spec, COMMIT in a failed transaction rolls back and returns ROLLBACK tag.
+			if c.tx != nil {
+				_ = c.tx.Rollback()
+				c.tx = nil
+			}
+			c.rollbackImplicitTx()
+			c.txState = 'I'
+			return true, c.wc.writeCommandComplete("ROLLBACK")
+		}
+		if c.txState == 'I' || c.tx == nil {
+			if err := c.commitImplicitTx(); err != nil {
+				return true, err
+			}
+			return true, c.wc.writeCommandComplete("COMMIT")
+		}
+		err := c.tx.Commit()
+		c.tx = nil
+		c.txState = 'I'
+		if err != nil {
+			return true, err
+		}
+		return true, c.wc.writeCommandComplete("COMMIT")
+
+	case "ROLLBACK", "ABORT":
+		if err := parseEndTxOptions(toks[1:]); err != nil {
+			return true, err
+		}
+		c.closeAllPortals()
+		if c.tx != nil {
+			_ = c.tx.Rollback()
+			c.tx = nil
+		}
+		c.rollbackImplicitTx()
+		c.txState = 'I'
+		return true, c.wc.writeCommandComplete("ROLLBACK")
+
+	default:
+		return false, nil
+	}
+}
+
+// --- Session Compatibility ---
+
+func isSessionStatement(s string) bool {
+	fields := strings.Fields(strings.ToUpper(s))
+	if len(fields) == 0 {
+		return false
+	}
+	switch fields[0] {
+	case "SET", "RESET", "DISCARD", "DEALLOCATE":
+		return true
+	case "SHOW":
+		return !(len(fields) >= 2 && fields[1] == "TABLES")
+	case "SELECT":
+		norm := normalizeNoSpaceLower(s)
+		switch norm {
+		case "selectpg_backend_pid()", "selectversion()", "selectcurrent_database()", "select1":
+			return true
+		}
+	}
+	return false
+}
+
+func describeSessionStatement(s string) ([]colDesc, bool) {
+	fields := strings.Fields(s)
+	if len(fields) == 0 {
+		return nil, false
+	}
+	switch strings.ToUpper(fields[0]) {
+	case "SHOW":
+		if len(fields) >= 2 && !strings.EqualFold(fields[1], "TABLES") {
+			return []colDesc{{Name: strings.ToLower(fields[1]), OID: OIDText}}, true
+		}
+	case "SELECT":
+		switch normalizeNoSpaceLower(s) {
+		case "selectpg_backend_pid()":
+			return []colDesc{{Name: "pg_backend_pid", OID: OIDInt4}}, true
+		case "selectversion()":
+			return []colDesc{{Name: "version", OID: OIDText}}, true
+		case "selectcurrent_database()":
+			return []colDesc{{Name: "current_database", OID: OIDText}}, true
+		case "select1":
+			return []colDesc{{Name: "?column?", OID: OIDInt4}}, true
+		}
+	}
+	return nil, false
+}
+
+func isUnsupportedSetTxnMode(s string) (string, bool) {
+	var parts []string
+	if toks, err := tokenizeSQL(s); err == nil && len(toks) > 0 {
+		parts = make([]string, 0, len(toks))
+		for _, tok := range toks {
+			parts = append(parts, strings.ToLower(unquoteToken(tok.Raw)))
+		}
+	} else {
+		for _, f := range strings.Fields(s) {
+			if eq := strings.IndexByte(f, '='); eq > 0 {
+				parts = append(parts, strings.ToLower(unquoteToken(f[:eq])))
+				if eq+1 < len(f) {
+					parts = append(parts, strings.ToLower(unquoteToken(f[eq+1:])))
+				}
+			} else {
+				parts = append(parts, strings.ToLower(unquoteToken(f)))
+			}
+		}
+	}
+	if len(parts) < 2 || parts[0] != "set" {
+		return "", false
+	}
+	idx := 1
+	if parts[idx] == "transaction" {
+		return "SET TRANSACTION", true
+	}
+	if parts[idx] == "session" && len(parts) >= 3 && parts[2] == "characteristics" {
+		return "SET SESSION CHARACTERISTICS AS TRANSACTION", true
+	}
+	if parts[idx] == "session" || parts[idx] == "local" {
+		idx++
+	}
+	if idx >= len(parts) {
+		return "", false
+	}
+	switch parts[idx] {
+	case "default_transaction_isolation",
+		"default_transaction_read_only",
+		"default_transaction_deferrable",
+		"transaction_isolation",
+		"transaction_read_only",
+		"transaction_deferrable":
+		return "SET " + parts[idx], true
+	}
+	return "", false
+}
+
+func (c *connHandler) tryHandleSession(s string, sendRowDesc bool, format int16) (bool, error) {
+	fields := strings.Fields(s)
+	if len(fields) == 0 {
+		return false, nil
+	}
+	switch strings.ToUpper(fields[0]) {
+	case "SET":
+		if mode, unsupported := isUnsupportedSetTxnMode(s); unsupported {
+			return true, fmt.Errorf("%w: %s is not supported", tdbsql.ErrTransactionsUnsupported, mode)
+		}
+		// Record simple SET key = val / SET key TO val.
+		if len(fields) >= 3 {
+			key := strings.ToLower(fields[1])
+			if key == "session" || key == "local" {
+				if len(fields) >= 4 {
+					key = strings.ToLower(fields[2])
+				}
+			}
+			val := strings.Trim(fields[len(fields)-1], "'\"")
+			c.session[key] = val
+		}
+		return true, c.wc.writeCommandComplete("SET")
+
+	case "SHOW":
+		if len(fields) >= 2 && strings.EqualFold(fields[1], "TABLES") {
+			return false, nil // Forward SHOW TABLES to TreeDB/sql.
+		}
+		if len(fields) < 2 {
+			return true, &PGError{Code: SQLStateSyntaxError, Message: "SHOW requires a parameter name"}
+		}
+		param := strings.ToLower(fields[1])
+		val, ok := c.lookupSessionParam(param)
+		if !ok {
+			return true, &PGError{Code: SQLStateUndefinedObject, Message: fmt.Sprintf("unrecognized configuration parameter %q", param)}
+		}
+		cols := []colDesc{{Name: param, OID: OIDText, Format: format}}
+		if sendRowDesc {
+			if err := c.wc.writeRowDescription(cols); err != nil {
+				return true, err
+			}
+		}
+		if err := c.wc.writeDataRow([]any{val}, cols); err != nil {
+			return true, err
+		}
+		return true, c.wc.writeCommandComplete("SHOW")
+
+	case "RESET":
+		return true, c.wc.writeCommandComplete("RESET")
+
+	case "DISCARD":
+		for name, ps := range c.stmts {
+			if ps.stmt != nil {
+				_ = ps.stmt.Close()
+			}
+			delete(c.stmts, name)
+		}
+		for name, p := range c.portals {
+			p.closeRows()
+			delete(c.portals, name)
+		}
+		c.unnamedPortal.closeRows()
+		c.unnamedPortal.ps = nil
+		return true, c.wc.writeCommandComplete("DISCARD ALL")
+
+	case "DEALLOCATE":
+		if len(fields) >= 2 && strings.EqualFold(fields[len(fields)-1], "ALL") {
+			for name, ps := range c.stmts {
+				if ps.stmt != nil {
+					_ = ps.stmt.Close()
+				}
+				delete(c.stmts, name)
+			}
+			return true, c.wc.writeCommandComplete("DEALLOCATE ALL")
+		}
+		if len(fields) >= 2 {
+			target := unquoteToken(fields[len(fields)-1])
+			if ps, ok := c.stmts[target]; ok {
+				if ps.stmt != nil {
+					_ = ps.stmt.Close()
+				}
+				delete(c.stmts, target)
+			}
+		}
+		return true, c.wc.writeCommandComplete("DEALLOCATE")
+
+	case "SELECT":
+		switch normalizeNoSpaceLower(s) {
+		case "selectpg_backend_pid()":
+			cols := []colDesc{{Name: "pg_backend_pid", OID: OIDInt4, Format: format}}
+			if sendRowDesc {
+				if err := c.wc.writeRowDescription(cols); err != nil {
+					return true, err
+				}
+			}
+			if err := c.wc.writeDataRow([]any{int64(c.pid)}, cols); err != nil {
+				return true, err
+			}
+			return true, c.wc.writeCommandComplete("SELECT 1")
+
+		case "selectversion()":
+			cols := []colDesc{{Name: "version", OID: OIDText, Format: format}}
+			if sendRowDesc {
+				if err := c.wc.writeRowDescription(cols); err != nil {
+					return true, err
+				}
+			}
+			if err := c.wc.writeDataRow([]any{"PostgreSQL 17.0 (TreeDB)"}, cols); err != nil {
+				return true, err
+			}
+			return true, c.wc.writeCommandComplete("SELECT 1")
+
+		case "selectcurrent_database()":
+			dbName := c.params["database"]
+			if dbName == "" {
+				dbName = "treedb"
+			}
+			cols := []colDesc{{Name: "current_database", OID: OIDText, Format: format}}
+			if sendRowDesc {
+				if err := c.wc.writeRowDescription(cols); err != nil {
+					return true, err
+				}
+			}
+			if err := c.wc.writeDataRow([]any{dbName}, cols); err != nil {
+				return true, err
+			}
+			return true, c.wc.writeCommandComplete("SELECT 1")
+
+		case "select1":
+			cols := []colDesc{{Name: "?column?", OID: OIDInt4, Format: format}}
+			if sendRowDesc {
+				if err := c.wc.writeRowDescription(cols); err != nil {
+					return true, err
+				}
+			}
+			if err := c.wc.writeDataRow([]any{int64(1)}, cols); err != nil {
+				return true, err
+			}
+			return true, c.wc.writeCommandComplete("SELECT 1")
+		}
+	}
+	return false, nil
+}
+
+func (c *connHandler) lookupSessionParam(param string) (string, bool) {
+	if v, ok := c.session[param]; ok {
+		return v, true
+	}
+	for k, v := range c.session {
+		if strings.EqualFold(k, param) {
+			return v, true
+		}
+	}
+	return "", false
+}
+
+// --- CREATE TABLE -default-engine auto-injection ---
+
+func (c *connHandler) rewriteCreateTableDefaultEngine(sqlStr string) string {
+	eng := c.srv.cfg.DefaultEngine
+	if eng == "" || eng == "document" {
+		return sqlStr
+	}
+	lex := tdbsql.NewLexer(sqlStr)
+	t1 := lex.Next()
+	if t1.Kind == tdbsql.TokError || !strings.EqualFold(t1.Raw, "CREATE") {
+		return sqlStr
+	}
+	t2 := lex.Next()
+	if t2.Kind == tdbsql.TokError || !strings.EqualFold(t2.Raw, "TABLE") {
+		return sqlStr
+	}
+
+	depth := 0
+	insertPos := len(sqlStr)
+	for {
+		tok := lex.Next()
+		if tok.Kind == tdbsql.TokError || tok.Kind == tdbsql.TokEOF {
+			break
+		}
+		switch tok.Kind {
+		case tdbsql.TokLParen:
+			depth++
+		case tdbsql.TokRParen:
+			if depth > 0 {
+				depth--
+			}
+		case tdbsql.TokSemicolon:
+			if depth == 0 && tok.Pos < insertPos {
+				insertPos = tok.Pos
+			}
+		case tdbsql.TokWith:
+			if depth == 0 && tok.Pos < insertPos {
+				insertPos = tok.Pos
+			}
+		default:
+			if depth == 0 && strings.EqualFold(tok.Raw, "ENGINE") {
+				// Explicit ENGINE clause already present.
+				return sqlStr
+			}
+		}
+	}
+	// Prepend a newline before ENGINE so any trailing "-- ..." line comment
+	// preceding insertPos is terminated instead of swallowing the injected clause.
+	return sqlStr[:insertPos] + "\n ENGINE = " + eng + " " + sqlStr[insertPos:]
+}
+
+// --- AST & Schema Metadata Resolution ---
+
+func classifyStmt(ast tdbsql.Stmt, rawSQL string) (isQuery bool, tag string, hasCount bool) {
+	switch s := ast.(type) {
+	case *tdbsql.SelectStmt:
+		if s.Explain {
+			return true, "EXPLAIN", false
+		}
+		return true, "SELECT ", true
+	case *tdbsql.ShowTablesStmt:
+		return true, "SHOW", false
+	case *tdbsql.InsertStmt:
+		return false, "INSERT 0 ", true
+	case *tdbsql.UpdateStmt:
+		return false, "UPDATE ", true
+	case *tdbsql.DeleteStmt:
+		return false, "DELETE ", true
+	case *tdbsql.CreateTableStmt:
+		return false, "CREATE TABLE", false
+	case *tdbsql.DropTableStmt:
+		return false, "DROP TABLE", false
+	case *tdbsql.CreateIndexStmt:
+		return false, "CREATE INDEX", false
+	}
+	switch firstKeywordUpper(rawSQL) {
+	case "SELECT":
+		return true, "SELECT ", true
+	case "EXPLAIN":
+		return true, "EXPLAIN", false
+	case "SHOW":
+		return true, "SHOW", false
+	case "INSERT":
+		return false, "INSERT 0 ", true
+	case "UPDATE":
+		return false, "UPDATE ", true
+	case "DELETE":
+		return false, "DELETE ", true
+	case "CREATE":
+		return false, "CREATE TABLE", false
+	case "DROP":
+		return false, "DROP TABLE", false
+	default:
+		return false, "OK", false
+	}
+}
+
+func astNumParams(ast tdbsql.Stmt) int {
+	switch s := ast.(type) {
+	case *tdbsql.SelectStmt:
+		return s.NumParam
+	case *tdbsql.InsertStmt:
+		return s.NumParam
+	case *tdbsql.UpdateStmt:
+		return s.NumParam
+	case *tdbsql.DeleteStmt:
+		return s.NumParam
+	default:
+		return 0
+	}
+}
+
+func (c *connHandler) lookupRowSchema(table string) *collections.RowSchema {
+	if c.srv.mgr == nil || table == "" {
+		return nil
+	}
+	col, err := c.srv.mgr.OpenCollection(table)
+	if err != nil {
+		return nil
+	}
+	return col.Meta().Options.RowSchema
+}
+
+func schemaOIDMap(schema *collections.RowSchema) map[string]uint32 {
+	return schemaOIDMapWith(schema, rowColTypeToOID)
+}
+
+func schemaParamOIDMap(schema *collections.RowSchema) map[string]uint32 {
+	return schemaOIDMapWith(schema, rowColTypeToParamOID)
+}
+
+func schemaOIDMapWith(schema *collections.RowSchema, mapType func(collections.RowColumnType) uint32) map[string]uint32 {
+	if schema == nil || len(schema.Columns) == 0 {
+		return nil
+	}
+	m := make(map[string]uint32, len(schema.Columns))
+	for _, sc := range schema.Columns {
+		m[sc.Name] = mapType(sc.Type)
+	}
+	return m
+}
+
+type selectSchemaScope struct {
+	primaryTable string
+	primaryAlias string
+	primaryOIDs  map[string]uint32
+
+	joinTable string
+	joinAlias string
+	joinOIDs  map[string]uint32
+
+	unnestAlias string
+}
+
+func (c *connHandler) buildSelectSchemaScope(s *tdbsql.SelectStmt) *selectSchemaScope {
+	return c.buildSelectSchemaScopeWith(s, schemaOIDMap)
+}
+
+func (c *connHandler) buildSelectParamSchemaScope(s *tdbsql.SelectStmt) *selectSchemaScope {
+	return c.buildSelectSchemaScopeWith(s, schemaParamOIDMap)
+}
+
+func (c *connHandler) buildSelectSchemaScopeWith(s *tdbsql.SelectStmt, mapSchema func(*collections.RowSchema) map[string]uint32) *selectSchemaScope {
+	scope := &selectSchemaScope{
+		primaryTable: s.From.Name,
+		primaryAlias: s.From.Alias,
+		primaryOIDs:  mapSchema(c.lookupRowSchema(s.From.Name)),
+	}
+	if s.Unnest != nil {
+		scope.unnestAlias = s.Unnest.Alias
+	}
+	if s.Join != nil {
+		scope.joinTable = s.Join.Table
+		scope.joinAlias = s.Join.Alias
+		scope.joinOIDs = mapSchema(c.lookupRowSchema(s.Join.Table))
+	}
+	return scope
+}
+
+func (s *selectSchemaScope) isForeignPrefix(name string) bool {
+	if s == nil || name == "" {
+		return false
+	}
+	if s.joinAlias != "" && name == s.joinAlias {
+		return true
+	}
+	if s.primaryAlias != "" && name == s.primaryAlias {
+		return false
+	}
+	return s.joinTable != "" && name == s.joinTable
+}
+
+func (s *selectSchemaScope) lookupIdentOID(id *tdbsql.IdentExpr) uint32 {
+	if s == nil || id == nil || len(id.Parts) == 0 {
+		return 0
+	}
+	if len(id.Parts) == 1 {
+		col := id.Parts[0]
+		if (s.joinAlias != "" && col == s.joinAlias) || (s.unnestAlias != "" && col == s.unnestAlias) {
+			return 0
+		}
+		if oid, ok := s.primaryOIDs[col]; ok {
+			return oid
+		}
+		return 0
+	}
+	prefix := id.Parts[0]
+	rest := strings.Join(id.Parts[1:], ".")
+	if s.isForeignPrefix(prefix) {
+		if oid, ok := s.joinOIDs[rest]; ok {
+			return oid
+		}
+		return 0
+	}
+	if s.unnestAlias != "" && prefix == s.unnestAlias {
+		return 0
+	}
+	if (s.primaryAlias != "" && prefix == s.primaryAlias) || (s.primaryTable != "" && prefix == s.primaryTable) {
+		if oid, ok := s.primaryOIDs[rest]; ok {
+			return oid
+		}
+		return 0
+	}
+	if oid, ok := s.primaryOIDs[id.Path()]; ok {
+		return oid
+	}
+	return 0
+}
+
+func (c *connHandler) describeSelectAST(ast tdbsql.Stmt) []colDesc {
+	switch s := ast.(type) {
+	case *tdbsql.ShowTablesStmt:
+		return []colDesc{
+			{Name: "name", OID: OIDText},
+			{Name: "engine", OID: OIDText},
+			{Name: "primary_layout", OID: OIDText},
+			{Name: "document_format", OID: OIDText},
+			{Name: "has_column_sidecars", OID: OIDBool},
+			{Name: "index_count", OID: OIDInt8},
+		}
+	case *tdbsql.SelectStmt:
+		if s.Explain {
+			return []colDesc{
+				{Name: "engine", OID: OIDText},
+				{Name: "route", OID: OIDText},
+				{Name: "selected_indexes", OID: OIDText},
+				{Name: "pushed_predicates", OID: OIDText},
+				{Name: "notes", OID: OIDText},
+			}
+		}
+		scope := c.buildSelectSchemaScope(s)
+		cols := make([]colDesc, 0, len(s.Select))
+		for i, item := range s.Select {
+			if item.Star {
+				// TreeDB/sql always expands SELECT * into (_id, _doc), including for
+				// row-schema tables and joins (see TreeDB/sql/compiler.go).
+				cols = append(cols,
+					colDesc{Name: "_id", OID: OIDText},
+					colDesc{Name: "_doc", OID: OIDJSON},
+				)
+				continue
+			}
+			name := item.Alias
+			oid := inferExprOID(item.Expr, scope)
+			if name == "" {
+				name = inferExprName(item.Expr, i)
+			}
+			if oid == 0 {
+				oid = OIDText
+			}
+			cols = append(cols, colDesc{Name: name, OID: oid})
+		}
+		return cols
+	default:
+		return nil
+	}
+}
+
+func colsMatchSignature(cached, live []colDesc) bool {
+	if len(cached) != len(live) {
+		return false
+	}
+	for i := range cached {
+		if cached[i].OID != live[i].OID {
+			return false
+		}
+	}
+	return true
+}
+
+func (c *connHandler) resolveRowsCols(rows *stdsql.Rows, ast tdbsql.Stmt, formats []int16) ([]colDesc, error) {
+	names, err := rows.Columns()
+	if err != nil {
+		return nil, err
+	}
+	var astCols []colDesc
+	if ast != nil {
+		astCols = c.describeSelectAST(ast)
+	}
+	cols := make([]colDesc, len(names))
+	for i, name := range names {
+		var oid uint32
+		if i < len(astCols) {
+			oid = astCols[i].OID
+		}
+		var fmtCode int16 = FormatText
+		if len(formats) == 1 {
+			fmtCode = formats[0]
+		} else if i < len(formats) {
+			fmtCode = formats[i]
+		}
+		cols[i] = colDesc{Name: name, OID: oid, Format: fmtCode}
+	}
+	return cols, nil
+}
+
+func inferExprName(e tdbsql.Expr, idx int) string {
+	switch x := e.(type) {
+	case *tdbsql.IdentExpr:
+		if len(x.Parts) > 0 {
+			return x.Parts[len(x.Parts)-1]
+		}
+	case *tdbsql.FuncExpr:
+		return strings.ToLower(x.Name)
+	}
+	return "col" + strconv.Itoa(idx+1)
+}
+
+func inferExprOID(e tdbsql.Expr, scope *selectSchemaScope) uint32 {
+	switch x := e.(type) {
+	case *tdbsql.IdentExpr:
+		return scope.lookupIdentOID(x)
+	case *tdbsql.LiteralExpr:
+		switch x.Val.Kind {
+		case query.KindInt64:
+			return OIDInt8
+		case query.KindUint64:
+			if x.Val.U64 <= math.MaxInt64 {
+				return OIDInt8
+			}
+			return OIDText
+		case query.KindFloat64:
+			return OIDFloat8
+		case query.KindBool:
+			return OIDBool
+		case query.KindString:
+			return OIDText
+		case query.KindBytes:
+			return OIDBytea
+		default:
+			return 0
+		}
+	case *tdbsql.BinaryExpr:
+		switch x.Op {
+		case query.OpEq, query.OpNeq, query.OpLt, query.OpLte, query.OpGt, query.OpGte, query.OpAnd, query.OpOr:
+			return OIDBool
+		case query.OpDiv:
+			return OIDFloat8
+		case query.OpAdd, query.OpSub, query.OpMul:
+			l := inferExprOID(x.Left, scope)
+			r := inferExprOID(x.Right, scope)
+			if isIntOID(l) && isIntOID(r) {
+				// Integer +, -, * can overflow signed int64 and promote to
+				// uint64/float64 (returned as ASCII decimal string by TreeDB/sql).
+				// Advertise OIDText so both text and binary wire encodings always
+				// match the advertised type.
+				return OIDText
+			}
+			if (isFloatOID(l) && (isIntOID(r) || isFloatOID(r))) ||
+				(isFloatOID(r) && (isIntOID(l) || isFloatOID(l))) {
+				return OIDFloat8
+			}
+			return 0
+		case query.OpMod:
+			l := inferExprOID(x.Left, scope)
+			r := inferExprOID(x.Right, scope)
+			if isIntOID(l) && isIntOID(r) {
+				return OIDInt8
+			}
+			if (isFloatOID(l) && (isIntOID(r) || isFloatOID(r))) ||
+				(isFloatOID(r) && (isIntOID(l) || isFloatOID(l))) {
+				return OIDFloat8
+			}
+			return 0
+		default:
+			return 0
+		}
+	case *tdbsql.UnaryExpr:
+		switch x.Op {
+		case query.OpNot, query.OpIsNull, query.OpIsNotNull:
+			return OIDBool
+		case query.OpNeg:
+			if inner := inferExprOID(x.Child, scope); inner != 0 {
+				// Unary negation of math.MinInt64 promotes to uint64
+				// (9223372036854775808), which cannot fit in signed int64.
+				// Advertise OIDText so both text and binary wire encodings
+				// always match the advertised type.
+				if isIntOID(inner) {
+					return OIDText
+				}
+				return inner
+			}
+			return 0
+		default:
+			return 0
+		}
+	case *tdbsql.InExpr, *tdbsql.BetweenExpr, *tdbsql.LikeExpr:
+		return OIDBool
+	case *tdbsql.JSONPathExpr:
+		if x.AsText {
+			return OIDText
+		}
+		return 0
+	case *tdbsql.CaseExpr:
+		var out uint32
+		merge := func(branch tdbsql.Expr) bool {
+			if isNullLiteralExpr(branch) {
+				return true
+			}
+			oid := inferExprOID(branch, scope)
+			if oid == 0 {
+				return false
+			}
+			if out == 0 {
+				out = oid
+				return true
+			}
+			if out == oid {
+				return true
+			}
+			if (isIntOID(out) && isFloatOID(oid)) || (isFloatOID(out) && isIntOID(oid)) {
+				out = OIDFloat8
+				return true
+			}
+			return false
+		}
+		for _, w := range x.Whens {
+			if !merge(w.Result) {
+				return 0
+			}
+		}
+		if x.Else != nil {
+			if !merge(x.Else) {
+				return 0
+			}
+		}
+		return out
+	case *tdbsql.FuncExpr:
+		switch strings.ToUpper(x.Name) {
+		case "COUNT", "LENGTH":
+			return OIDInt8
+		case "AVG", "BM25_SCORE", "VECTOR_DISTANCE", "ROUND":
+			return OIDFloat8
+		case "SUM", "ABS":
+			if len(x.Args) > 0 {
+				if inner := inferExprOID(x.Args[0], scope); inner != 0 {
+					// Integer SUM and ABS(math.MinInt64) can exceed signed int64 and
+					// promote to uint64/float64 (returned as ASCII decimal string by
+					// TreeDB/sql). Advertise OIDText so both text and binary wire
+					// encodings always match the advertised type.
+					if isIntOID(inner) {
+						return OIDText
+					}
+					return inner
+				}
+			}
+			return 0
+		case "MIN", "MAX":
+			if len(x.Args) > 0 {
+				if inner := inferExprOID(x.Args[0], scope); inner != 0 {
+					return inner
+				}
+			}
+			return 0
+		case "LOWER", "UPPER":
+			return OIDText
+		}
+		return 0
+	case *tdbsql.CastExpr:
+		switch strings.ToUpper(x.TargetType) {
+		case "INT", "INTEGER", "BIGINT", "INT8", "INT64":
+			return OIDInt8
+		case "INT4":
+			return OIDInt4
+		case "FLOAT", "DOUBLE", "FLOAT8", "FLOAT64":
+			return OIDFloat8
+		case "BOOL", "BOOLEAN":
+			return OIDBool
+		case "BYTEA", "BYTES":
+			return OIDBytea
+		case "TEXT", "STRING", "VARCHAR":
+			return OIDText
+		}
+		return 0
+	default:
+		return 0
+	}
+}
+
+func isNullLiteralExpr(e tdbsql.Expr) bool {
+	lit, ok := e.(*tdbsql.LiteralExpr)
+	return ok && lit.Val.Kind == query.KindNull
+}
+
+func isIntOID(oid uint32) bool {
+	return oid == OIDInt8 || oid == OIDInt4 || oid == OIDInt2
+}
+
+func isFloatOID(oid uint32) bool {
+	return oid == OIDFloat8 || oid == OIDFloat4
+}
+
+func (c *connHandler) inferParamOIDs(ast tdbsql.Stmt) ([]uint32, error) {
+	if ast == nil || c.srv.mgr == nil {
+		return nil, nil
+	}
+	nParams := astNumParams(ast)
+	if nParams == 0 {
+		return nil, nil
+	}
+	if nParams < 0 || nParams > math.MaxUint16 {
+		return nil, &PGError{
+			Code:    SQLStateProgramLimitExceeded,
+			Message: fmt.Sprintf("number of parameters (%d) exceeds wire protocol maximum (%d)", nParams, math.MaxUint16),
+		}
+	}
+	oids := make([]uint32, nParams)
+
+	switch s := ast.(type) {
+	case *tdbsql.SelectStmt:
+		scope := c.buildSelectParamSchemaScope(s)
+		for _, item := range s.Select {
+			if !item.Star {
+				collectExprParamOIDs(item.Expr, scope, oids)
+			}
+		}
+		collectExprParamOIDs(s.Where, scope, oids)
+		for _, ge := range s.GroupBy {
+			collectExprParamOIDs(ge, scope, oids)
+		}
+		collectExprParamOIDs(s.Having, scope, oids)
+		for _, ob := range s.OrderBy {
+			collectExprParamOIDs(ob.Expr, scope, oids)
+		}
+		if pe, ok := s.Limit.(*tdbsql.ParamExpr); ok && pe.Index >= 0 && pe.Index < len(oids) {
+			oids[pe.Index] = OIDInt8
+		}
+		if pe, ok := s.Offset.(*tdbsql.ParamExpr); ok && pe.Index >= 0 && pe.Index < len(oids) {
+			oids[pe.Index] = OIDInt8
+		}
+	case *tdbsql.DeleteStmt:
+		schemaOIDs := schemaParamOIDMap(c.lookupRowSchema(s.Table))
+		if schemaOIDs == nil {
+			return nil, nil
+		}
+		scope := &selectSchemaScope{primaryTable: s.Table, primaryOIDs: schemaOIDs}
+		collectExprParamOIDs(s.Where, scope, oids)
+	case *tdbsql.UpdateStmt:
+		schemaOIDs := schemaParamOIDMap(c.lookupRowSchema(s.Table))
+		if schemaOIDs == nil {
+			return nil, nil
+		}
+		scope := &selectSchemaScope{primaryTable: s.Table, primaryOIDs: schemaOIDs}
+		for _, a := range s.Assignments {
+			if pe, ok := a.Value.(*tdbsql.ParamExpr); ok && pe.Index >= 0 && pe.Index < len(oids) {
+				if oid, found := schemaOIDs[a.Column]; found {
+					oids[pe.Index] = oid
+				}
+			} else {
+				collectExprParamOIDs(a.Value, scope, oids)
+			}
+		}
+		collectExprParamOIDs(s.Where, scope, oids)
+	case *tdbsql.InsertStmt:
+		schemaOIDs := schemaParamOIDMap(c.lookupRowSchema(s.Table))
+		if schemaOIDs == nil {
+			return nil, nil
+		}
+		for _, row := range s.Rows {
+			for ci, expr := range row {
+				if ci >= len(s.Columns) {
+					break
+				}
+				if pe, ok := expr.(*tdbsql.ParamExpr); ok && pe.Index >= 0 && pe.Index < len(oids) {
+					if oid, found := schemaOIDs[s.Columns[ci]]; found {
+						oids[pe.Index] = oid
+					}
+				}
+			}
+		}
+	}
+	return oids, nil
+}
+
+// inferParamExprOID infers the expected PostgreSQL parameter OID for an
+// expression compared against or combined with a $N placeholder. Unlike
+// inferExprOID (which maps integer arithmetic results to OIDText for wire
+// overflow safety), parameter inference preserves numeric OIDs (OIDInt8 /
+// OIDFloat8) so text-encoded parameters like "43" in `WHERE n + 1 = $1`
+// decode as numbers rather than strings.
+func inferParamExprOID(e tdbsql.Expr, scope *selectSchemaScope) uint32 {
+	if e == nil {
+		return 0
+	}
+	switch x := e.(type) {
+	case *tdbsql.IdentExpr:
+		return scope.lookupIdentOID(x)
+	case *tdbsql.LiteralExpr:
+		switch x.Val.Kind {
+		case query.KindInt64:
+			return OIDInt8
+		case query.KindFloat64:
+			return OIDFloat8
+		case query.KindBool:
+			return OIDBool
+		case query.KindString:
+			return OIDText
+		case query.KindBytes:
+			return OIDBytea
+		default:
+			return 0
+		}
+	case *tdbsql.BinaryExpr:
+		switch x.Op {
+		case query.OpDiv:
+			return OIDFloat8
+		case query.OpAdd, query.OpSub, query.OpMul, query.OpMod:
+			l := inferParamExprOID(x.Left, scope)
+			r := inferParamExprOID(x.Right, scope)
+			if isFloatOID(l) || isFloatOID(r) {
+				return OIDFloat8
+			}
+			if isIntOID(l) || isIntOID(r) {
+				return OIDInt8
+			}
+			return 0
+		case query.OpEq, query.OpNeq, query.OpLt, query.OpLte, query.OpGt, query.OpGte, query.OpAnd, query.OpOr:
+			return OIDBool
+		default:
+			return 0
+		}
+	case *tdbsql.UnaryExpr:
+		switch x.Op {
+		case query.OpNeg:
+			return inferParamExprOID(x.Child, scope)
+		case query.OpNot, query.OpIsNull, query.OpIsNotNull:
+			return OIDBool
+		default:
+			return 0
+		}
+	case *tdbsql.FuncExpr:
+		if strings.EqualFold(x.Name, "ABS") && len(x.Args) == 1 {
+			return inferParamExprOID(x.Args[0], scope)
+		}
+		return inferExprOID(x, scope)
+	default:
+		return inferExprOID(e, scope)
+	}
+}
+
+func collectExprParamOIDs(e tdbsql.Expr, scope *selectSchemaScope, out []uint32) {
+	if e == nil {
+		return
+	}
+	switch x := e.(type) {
+	case *tdbsql.BinaryExpr:
+		if pe, ok := x.Right.(*tdbsql.ParamExpr); ok && pe.Index >= 0 && pe.Index < len(out) {
+			if oid := inferParamExprOID(x.Left, scope); oid != 0 {
+				out[pe.Index] = oid
+			} else if x.Op == query.OpDiv {
+				out[pe.Index] = OIDFloat8
+			}
+		}
+		if pe, ok := x.Left.(*tdbsql.ParamExpr); ok && pe.Index >= 0 && pe.Index < len(out) {
+			if oid := inferParamExprOID(x.Right, scope); oid != 0 {
+				out[pe.Index] = oid
+			} else if x.Op == query.OpDiv {
+				out[pe.Index] = OIDFloat8
+			}
+		}
+		collectExprParamOIDs(x.Left, scope, out)
+		collectExprParamOIDs(x.Right, scope, out)
+	case *tdbsql.UnaryExpr:
+		collectExprParamOIDs(x.Child, scope, out)
+	case *tdbsql.BetweenExpr:
+		colOID := inferParamExprOID(x.Child, scope)
+		if colOID != 0 {
+			if pe, ok := x.Low.(*tdbsql.ParamExpr); ok && pe.Index >= 0 && pe.Index < len(out) {
+				out[pe.Index] = colOID
+			}
+			if pe, ok := x.High.(*tdbsql.ParamExpr); ok && pe.Index >= 0 && pe.Index < len(out) {
+				out[pe.Index] = colOID
+			}
+		}
+		collectExprParamOIDs(x.Child, scope, out)
+		collectExprParamOIDs(x.Low, scope, out)
+		collectExprParamOIDs(x.High, scope, out)
+	case *tdbsql.InExpr:
+		colOID := inferParamExprOID(x.Child, scope)
+		if colOID != 0 {
+			for _, item := range x.List {
+				if pe, ok := item.(*tdbsql.ParamExpr); ok && pe.Index >= 0 && pe.Index < len(out) {
+					out[pe.Index] = colOID
+				}
+			}
+		}
+		collectExprParamOIDs(x.Child, scope, out)
+		for _, item := range x.List {
+			collectExprParamOIDs(item, scope, out)
+		}
+	case *tdbsql.FuncExpr:
+		for _, arg := range x.Args {
+			collectExprParamOIDs(arg, scope, out)
+		}
+	case *tdbsql.CastExpr:
+		collectExprParamOIDs(x.Expr, scope, out)
+	case *tdbsql.CaseExpr:
+		collectExprParamOIDs(x.Operand, scope, out)
+		for _, w := range x.Whens {
+			collectExprParamOIDs(w.Cond, scope, out)
+			collectExprParamOIDs(w.Result, scope, out)
+		}
+		collectExprParamOIDs(x.Else, scope, out)
+	}
+}
+
+var errMultiStatement = &PGError{
+	Code:    SQLStateFeatureNotSupported,
+	Message: "multi-statement SQL batches are not supported",
+}
+
+// hasMultipleStatements reports whether s contains a non-empty SQL statement
+// following a top-level semicolon.
+func hasMultipleStatements(s string) bool {
+	lex := tdbsql.NewLexer(s)
+	seenToken := false
+	seenSemiAfterToken := false
+	for {
+		tok := lex.Next()
+		if tok.Kind == tdbsql.TokEOF {
+			return false
+		}
+		if tok.Kind == tdbsql.TokSemicolon {
+			if seenToken {
+				seenSemiAfterToken = true
+			}
+			continue
+		}
+		if seenSemiAfterToken {
+			return true
+		}
+		seenToken = true
+	}
+}
+
+func trimSQL(s string) string {
+	s = strings.TrimSpace(s)
+	for strings.HasSuffix(s, ";") {
+		s = strings.TrimSpace(s[:len(s)-1])
+	}
+	return s
+}
+
+func firstKeywordUpper(s string) string {
+	lex := tdbsql.NewLexer(s)
+	tok := lex.Next()
+	if tok.Kind == tdbsql.TokEOF || tok.Kind == tdbsql.TokError {
+		return ""
+	}
+	return strings.ToUpper(tok.Raw)
+}
+
+func isSpaceByte(b byte) bool {
+	return b == ' ' || b == '\t' || b == '\n' || b == '\r'
+}
+
+func normalizeNoSpaceLower(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); i++ {
+		if !isSpaceByte(s[i]) {
+			c := s[i]
+			if c >= 'A' && c <= 'Z' {
+				c += 'a' - 'A'
+			}
+			b.WriteByte(c)
+		}
+	}
+	return b.String()
+}
