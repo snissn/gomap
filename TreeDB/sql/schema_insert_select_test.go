@@ -549,3 +549,92 @@ func TestInsertIntoSelectInTxRejectsTableReadingSubquery(t *testing.T) {
 		t.Fatalf("got err %v, want ErrTransactionsUnsupported", err)
 	}
 }
+
+func TestSchemaQualifiedImplicitBareQualifier(t *testing.T) {
+	db := openSchemaInsSelTestDB(t)
+
+	if _, err := db.Exec(`CREATE TABLE s.items (id INT PRIMARY KEY, name TEXT)`); err != nil {
+		t.Fatalf("CREATE s.items: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO s.items (id, name) VALUES (1, 'one'), (2, 'two')`); err != nil {
+		t.Fatalf("INSERT s.items: %v", err)
+	}
+
+	// Both bare table qualifier (items.id) and full schema-qualified (s.items.id) must work.
+	var id int
+	var name string
+	if err := db.QueryRow(`SELECT items.id, items.name FROM s.items WHERE items.id = 1`).Scan(&id, &name); err != nil {
+		t.Fatalf("SELECT items.id FROM s.items WHERE items.id = 1: %v", err)
+	}
+	if id != 1 || name != "one" {
+		t.Fatalf("got (%d, %q), want (1, one)", id, name)
+	}
+
+	if err := db.QueryRow(`SELECT s.items.id, s.items.name FROM s.items WHERE s.items.id = 2`).Scan(&id, &name); err != nil {
+		t.Fatalf("SELECT s.items.id FROM s.items WHERE s.items.id = 2: %v", err)
+	}
+	if id != 2 || name != "two" {
+		t.Fatalf("got (%d, %q), want (2, two)", id, name)
+	}
+
+	// Implicit bare qualifier in JOIN and comma-separated FROM.
+	if _, err := db.Exec(`CREATE TABLE s.other (id INT PRIMARY KEY, label TEXT)`); err != nil {
+		t.Fatalf("CREATE s.other: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO s.other (id, label) VALUES (1, 'L1')`); err != nil {
+		t.Fatalf("INSERT s.other: %v", err)
+	}
+	var label string
+	if err := db.QueryRow(`SELECT items.name, other.label FROM s.items, s.other WHERE items.id = other.id`).Scan(&name, &label); err != nil {
+		t.Fatalf("comma FROM s.items, s.other with bare qualifiers: %v", err)
+	}
+	if name != "one" || label != "L1" {
+		t.Fatalf("got (%q, %q), want (one, L1)", name, label)
+	}
+}
+
+func TestCrossJoinSubqueryCorrelationScope(t *testing.T) {
+	db := openSchemaInsSelTestDB(t)
+
+	if _, err := db.Exec(`CREATE TABLE sc_a (x INT PRIMARY KEY)`); err != nil {
+		t.Fatalf("CREATE sc_a: %v", err)
+	}
+	if _, err := db.Exec(`CREATE TABLE sc_b (y INT PRIMARY KEY)`); err != nil {
+		t.Fatalf("CREATE sc_b: %v", err)
+	}
+	if _, err := db.Exec(`CREATE TABLE sc_c (z INT PRIMARY KEY)`); err != nil {
+		t.Fatalf("CREATE sc_c: %v", err)
+	}
+	if _, err := db.Exec(`CREATE TABLE sc_o (z INT PRIMARY KEY)`); err != nil {
+		t.Fatalf("CREATE sc_o: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO sc_a VALUES (1)`); err != nil {
+		t.Fatalf("INSERT sc_a: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO sc_b VALUES (2)`); err != nil {
+		t.Fatalf("INSERT sc_b: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO sc_c VALUES (42)`); err != nil {
+		t.Fatalf("INSERT sc_c: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO sc_o VALUES (99)`); err != nil {
+		t.Fatalf("INSERT sc_o: %v", err)
+	}
+
+	// Inner column z from 3rd comma-joined table sc_c shadows outer sc_o.z and is uncorrelated.
+	var got int
+	if err := db.QueryRow(`SELECT (SELECT z FROM sc_a, sc_b, sc_c) FROM sc_o`).Scan(&got); err != nil {
+		t.Fatalf("uncorrelated scalar subquery over 3-way comma FROM: %v", err)
+	}
+	if got != 42 {
+		t.Fatalf("got %d, want 42", got)
+	}
+
+	// Derived cross-join target inside uncorrelated scalar subquery.
+	if err := db.QueryRow(`SELECT (SELECT z FROM sc_a, (SELECT 77 AS z) d) FROM sc_o`).Scan(&got); err != nil {
+		t.Fatalf("uncorrelated scalar subquery with derived comma FROM: %v", err)
+	}
+	if got != 77 {
+		t.Fatalf("got %d, want 77", got)
+	}
+}

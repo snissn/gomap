@@ -1716,24 +1716,38 @@ func collectInnerScopeWithUnnest(sub *SelectStmt, mgr *collections.CollectionMan
 
 	// Collect known inner column names when available (no FROM -> known empty,
 	// derived tables, CTEs, or strict RowSchema tables). Schemaless collections remain nil (unknown).
-	if sub.From.Name == "" && sub.From.Subquery == nil && sub.Join == nil {
+	var allJoins []*JoinClause
+	if sub.Join != nil {
+		allJoins = append(allJoins, sub.Join)
+	}
+	allJoins = append(allJoins, sub.ExtraJoins...)
+
+	if sub.From.Name == "" && sub.From.Subquery == nil && len(allJoins) == 0 {
 		cols = make(map[string]bool)
 	} else {
 		fromCols, fromKnown := collectTableRefColumns(sub.From, mgr, scopeCTEs)
 		if fromKnown {
-			if sub.Join == nil {
+			if len(allJoins) == 0 {
 				cols = fromCols
 			} else {
-				joinRef := TableRef{Name: sub.Join.Table, Alias: sub.Join.Alias}
-				joinCols, joinKnown := collectTableRefColumns(joinRef, mgr, scopeCTEs)
-				if joinKnown {
-					cols = make(map[string]bool, len(fromCols)+len(joinCols))
-					for k := range fromCols {
-						cols[k] = true
+				merged := make(map[string]bool, len(fromCols))
+				for k := range fromCols {
+					merged[k] = true
+				}
+				allKnown := true
+				for _, j := range allJoins {
+					joinRef := TableRef{Name: j.Table, Subquery: j.Subquery, Alias: j.Alias}
+					joinCols, joinKnown := collectTableRefColumns(joinRef, mgr, scopeCTEs)
+					if !joinKnown {
+						allKnown = false
+						break
 					}
 					for k := range joinCols {
-						cols[k] = true
+						merged[k] = true
 					}
+				}
+				if allKnown {
+					cols = merged
 				}
 			}
 		}
@@ -1754,10 +1768,14 @@ func collectInnerScopeWithUnnest(sub *SelectStmt, mgr *collections.CollectionMan
 				cols["_doc"] = true
 			}
 		}
-		joinIsCol := sub.Join != nil && sub.Join.Table != "" && scopeCTEs[sub.Join.Table] == nil
-		if joinIsCol && !cols["_doc"] {
-			if _, err := mgr.OpenCollection(sub.Join.Table); err == nil {
-				cols["_doc"] = true
+		for _, j := range allJoins {
+			if cols["_doc"] {
+				break
+			}
+			if j.Subquery == nil && j.Table != "" && scopeCTEs[j.Table] == nil {
+				if _, err := mgr.OpenCollection(j.Table); err == nil {
+					cols["_doc"] = true
+				}
 			}
 		}
 	}
@@ -2445,32 +2463,40 @@ func (ec *extendedExecCtx) resolveInnerScopeWithUnnest(sub *SelectStmt, outer *o
 	if !fromKnown {
 		return innerAliases, nil, nil
 	}
+	var allJoins []*JoinClause
+	if sub.Join != nil {
+		allJoins = append(allJoins, sub.Join)
+	}
+	allJoins = append(allJoins, sub.ExtraJoins...)
+
 	var cols map[string]bool
-	if sub.Join == nil {
+	if len(allJoins) == 0 {
 		cols = fromCols
 	} else {
-		joinRef := TableRef{Name: sub.Join.Table, Alias: sub.Join.Alias}
-		joinCols, joinKnown := collectTableRefColumns(joinRef, ec.mgr, effCTEs)
-		if !joinKnown && sub.Join.Table != "" && effCTEs[sub.Join.Table] == nil && !localCTENames[sub.Join.Table] {
-			tbl, err := ec.loadTableSource(sub.Join.Table, sub.Join.Alias)
-			if err != nil {
-				return nil, nil, err
-			}
-			joinCols = collectMemTableCols(tbl)
-			if _, openErr := ec.mgr.OpenCollection(sub.Join.Table); openErr == nil {
-				joinCols["_doc"] = true
-			}
-			joinKnown = true
-		}
-		if !joinKnown {
-			return innerAliases, nil, nil
-		}
-		cols = make(map[string]bool, len(fromCols)+len(joinCols))
+		cols = make(map[string]bool, len(fromCols))
 		for k := range fromCols {
 			cols[k] = true
 		}
-		for k := range joinCols {
-			cols[k] = true
+		for _, j := range allJoins {
+			joinRef := TableRef{Name: j.Table, Subquery: j.Subquery, Alias: j.Alias}
+			joinCols, joinKnown := collectTableRefColumns(joinRef, ec.mgr, effCTEs)
+			if !joinKnown && j.Subquery == nil && j.Table != "" && effCTEs[j.Table] == nil && !localCTENames[j.Table] {
+				tbl, err := ec.loadTableSource(j.Table, j.Alias)
+				if err != nil {
+					return nil, nil, err
+				}
+				joinCols = collectMemTableCols(tbl)
+				if _, openErr := ec.mgr.OpenCollection(j.Table); openErr == nil {
+					joinCols["_doc"] = true
+				}
+				joinKnown = true
+			}
+			if !joinKnown {
+				return innerAliases, nil, nil
+			}
+			for k := range joinCols {
+				cols[k] = true
+			}
 		}
 	}
 	if includeUnnest && sub.Unnest != nil && sub.Unnest.Alias != "" {

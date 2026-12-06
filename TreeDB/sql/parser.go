@@ -621,6 +621,13 @@ func (p *parser) parseTableName() (string, error) {
 	return first + "." + second, nil
 }
 
+func bareTableQualifier(tableName string) string {
+	if dot := strings.LastIndexByte(tableName, '.'); dot >= 0 && dot+1 < len(tableName) {
+		return tableName[dot+1:]
+	}
+	return tableName
+}
+
 func (p *parser) parseCrossJoinTarget() (*JoinClause, error) {
 	j := &JoinClause{
 		Kind:    query.JoinInner,
@@ -645,7 +652,7 @@ func (p *parser) parseCrossJoinTarget() (*JoinClause, error) {
 			return nil, err
 		}
 		j.Table = table
-		j.Alias = table
+		j.Alias = bareTableQualifier(table)
 	}
 	if p.cur.Kind == TokAs {
 		p.advance()
@@ -746,6 +753,9 @@ func (p *parser) parseSelect() (*SelectStmt, error) {
 				return nil, err
 			}
 			stmt.From.Alias = alias
+		}
+		if stmt.From.Alias == "" && strings.Contains(stmt.From.Name, ".") {
+			stmt.From.Alias = bareTableQualifier(stmt.From.Name)
 		}
 
 		// Optional UNNEST and/or JOIN clauses.
@@ -1059,7 +1069,7 @@ func (p *parser) parseJoin() (*JoinClause, error) {
 	if err != nil {
 		return nil, err
 	}
-	alias := table
+	alias := bareTableQualifier(table)
 	if p.cur.Kind == TokAs {
 		p.advance()
 		a, err := p.expectIdent()
