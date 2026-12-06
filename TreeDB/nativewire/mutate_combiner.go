@@ -177,12 +177,12 @@ func canCombineMutateRequest(s *Server, req mutateCombineRequest) bool {
 
 func (c *nativewireMutateCombiner) drainNonDurableLaneLoop(s *Server, key mutateCombineLaneKey, lane *mutateCombineLane) {
 	var batchBuf [64]*mutateCombineItem
-	peakBatch := 0
+	peakInFlight := 0
 	for {
 		c.mu.Lock()
 		if len(lane.queue) == 0 {
-			if peakBatch > 4 {
-				c.recordWaveLocked(key, peakBatch, 0, time.Now())
+			if peakInFlight > 4 {
+				c.recordWaveLocked(key, peakInFlight, 0, time.Now())
 			}
 			lane.draining = false
 			delete(c.lanes, key)
@@ -213,12 +213,35 @@ func (c *nativewireMutateCombiner) drainNonDurableLaneLoop(s *Server, key mutate
 		if maxBatch < len(batchBuf) {
 			maxBatch = len(batchBuf)
 		}
+		inFlight := int(s.inFlight.Load())
+		if inFlight > peakInFlight {
+			peakInFlight = inFlight
+		}
+		// When other requests are already in flight on the server and haven't
+		// pushed to lane.queue yet, yield once so runnable connection handlers
+		// can coalesce into this wave instead of splitting w=8/w=16 into tiny
+		// partial commits.
+		if len(lane.queue) < inFlight && len(lane.queue) < maxBatch {
+			c.mu.Unlock()
+			yieldMutateCombiner(s)
+			c.mu.Lock()
+			if len(lane.queue) == 0 {
+				if peakInFlight > 4 {
+					c.recordWaveLocked(key, peakInFlight, 0, time.Now())
+				}
+				lane.draining = false
+				delete(c.lanes, key)
+				releaseMutateCombineLane(lane)
+				c.mu.Unlock()
+				return
+			}
+			if cur := int(s.inFlight.Load()); cur > peakInFlight {
+				peakInFlight = cur
+			}
+		}
 		batch := popMutateCombineItems(lane, maxBatch, batchBuf[:0])
 		c.mu.Unlock()
 
-		if len(batch) > peakBatch {
-			peakBatch = len(batch)
-		}
 		applyMutateCombineBatch(s, batch)
 		clear(batch)
 	}
