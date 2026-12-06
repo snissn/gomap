@@ -1016,7 +1016,7 @@ func ExecCreateIndex(ctx context.Context, mgr *collections.CollectionManager, st
 	if stmt.Table == reservedViewsCollection {
 		return fmt.Errorf("treedb/sql: cannot create index on reserved collection %q", stmt.Table)
 	}
-	unlockBarrier, err := acquireTableWriteLock(ctx, mgr, "__treedb_sql_tx_ddl_barrier__")
+	unlockBarrier, err := acquireTableWriteLock(ctx, mgr, txDDLBarrierLockKey)
 	if err != nil {
 		return err
 	}
@@ -1399,7 +1399,7 @@ func ExecDropIndex(ctx context.Context, mgr *collections.CollectionManager, stmt
 	if stmt.Table == reservedViewsCollection {
 		return fmt.Errorf("treedb/sql: cannot drop index on reserved collection %q", stmt.Table)
 	}
-	unlockBarrier, err := acquireTableWriteLock(ctx, mgr, "__treedb_sql_tx_ddl_barrier__")
+	unlockBarrier, err := acquireTableWriteLock(ctx, mgr, txDDLBarrierLockKey)
 	if err != nil {
 		return err
 	}
@@ -1556,7 +1556,7 @@ func ExecAlterTableAddColumn(ctx context.Context, mgr *collections.CollectionMan
 		return fmt.Errorf("treedb/sql: declared column %q must have type TEXT (got %s)", colDef.Name, colDef.TypeName)
 	}
 
-	unlockBarrier, err := acquireTableWriteLock(ctx, mgr, "__treedb_sql_tx_ddl_barrier__")
+	unlockBarrier, err := acquireTableWriteLock(ctx, mgr, txDDLBarrierLockKey)
 	if err != nil {
 		return err
 	}

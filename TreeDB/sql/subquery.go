@@ -375,6 +375,24 @@ func postJoinUnnestResolvesToJoin(mgr *collections.CollectionManager, sel *Selec
 	return (fromKnown && !fromCols[root]) && (!joinKnown || joinCols[root])
 }
 
+func collectionDeclaredColumnNames(meta collections.CollectionMeta) []string {
+	if rs := meta.Options.RowSchema; rs != nil && len(rs.Columns) > 0 {
+		out := make([]string, len(rs.Columns))
+		for i, c := range rs.Columns {
+			out[i] = c.Name
+		}
+		return out
+	}
+	if layout, err := collections.ResolveTypedStorageLayout(meta); err == nil && layout.Enabled && len(layout.Fields) > 0 {
+		out := make([]string, len(layout.Fields))
+		for i, f := range layout.Fields {
+			out[i] = f.Name
+		}
+		return out
+	}
+	return nil
+}
+
 func (ec *extendedExecCtx) evalSelect(stmt *SelectStmt, outer *outerScope) (*memTable, error) {
 	if err := ec.ctx.Err(); err != nil {
 		return nil, err
@@ -431,7 +449,7 @@ func (ec *extendedExecCtx) evalSelect(stmt *SelectStmt, outer *outerScope) (*mem
 					joinIsCTEOrView = true
 				} else if err == nil {
 					jm := jcol.Meta()
-					if jm.Options.RowSchema != nil && len(jm.Options.RowSchema.Columns) > 0 {
+					if len(collectionDeclaredColumnNames(jm)) > 0 {
 						joinHasRowSchema = true
 					}
 				}
@@ -440,7 +458,7 @@ func (ec *extendedExecCtx) evalSelect(stmt *SelectStmt, outer *outerScope) (*mem
 				col, err := ec.mgr.OpenCollection(stmt.From.Name)
 				if err == nil {
 					meta := col.Meta()
-					fromHasRowSchema := meta.Options.RowSchema != nil && len(meta.Options.RowSchema.Columns) > 0
+					fromHasRowSchema := len(collectionDeclaredColumnNames(meta)) > 0
 					if !hasStar || (!fromHasRowSchema && !joinHasRowSchema) {
 						return ec.evalNativeSelect(col, stmt)
 					}
@@ -1119,26 +1137,25 @@ func navigateNestedValue(v query.Value, subPath string) query.Value {
 
 func (ec *extendedExecCtx) loadCollectionToMemTable(col *collections.Collection, name, alias string) (*memTable, error) {
 	meta := col.Meta()
-	if meta.Options.RowSchema != nil && len(meta.Options.RowSchema.Columns) > 0 {
-		schemaCols := meta.Options.RowSchema.Columns
+	if schemaColNames := collectionDeclaredColumnNames(meta); len(schemaColNames) > 0 {
 		hasID := false
 		hasDoc := false
-		for _, c := range schemaCols {
-			if c.Name == "_id" {
+		for _, cn := range schemaColNames {
+			if cn == "_id" {
 				hasID = true
-			} else if c.Name == "_doc" {
+			} else if cn == "_doc" {
 				hasDoc = true
 			}
 		}
-		cols := make([]string, 0, len(schemaCols)+2)
-		postProj := make([]query.NamedExpr, 0, len(schemaCols)+2)
+		cols := make([]string, 0, len(schemaColNames)+2)
+		postProj := make([]query.NamedExpr, 0, len(schemaColNames)+2)
 		if !hasID {
 			cols = append(cols, "_id")
 			postProj = append(postProj, query.NamedExpr{Name: "_id", Expr: query.Field("_id")})
 		}
-		for _, c := range schemaCols {
-			cols = append(cols, c.Name)
-			postProj = append(postProj, query.NamedExpr{Name: c.Name, Expr: query.Field(c.Name)})
+		for _, cn := range schemaColNames {
+			cols = append(cols, cn)
+			postProj = append(postProj, query.NamedExpr{Name: cn, Expr: query.Field(cn)})
 		}
 		docColIdx := -1
 		if !hasDoc {

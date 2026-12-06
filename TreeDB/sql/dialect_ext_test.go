@@ -3954,5 +3954,40 @@ func TestSQLDialect_CodexFinalRegressions(t *testing.T) {
 		if jeExID != 1 {
 			t.Fatalf("correlated EXISTS JSON_EXTRACT(t, '$.id') got %d, want 1", jeExID)
 		}
+
+		// Codex 4818040623: Creating and altering a table named __treedb_sql_tx_ddl_barrier__ does not self-deadlock.
+		ctxTO, cancelTO := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancelTO()
+		if _, err := db.ExecContext(ctxTO, `CREATE TABLE __treedb_sql_tx_ddl_barrier__ (id INT PRIMARY KEY)`); err != nil {
+			t.Fatalf("create barrier-named table: %v", err)
+		}
+		if _, err := db.ExecContext(ctxTO, `ALTER TABLE __treedb_sql_tx_ddl_barrier__ ADD COLUMN note TEXT`); err != nil {
+			t.Fatalf("alter barrier-named table: %v", err)
+		}
+
+		// Codex 4818040619: ENGINE = column SELECT * materializes declared columns consistently with schema inference.
+		if _, err := db.Exec(`CREATE TABLE cfr_col_star (k INT) ENGINE = column`); err != nil {
+			t.Fatalf("create cfr_col_star: %v", err)
+		}
+		if _, err := db.Exec(`INSERT INTO cfr_col_star (_id, k) VALUES ('c1', 1), ('c2', 2)`); err != nil {
+			t.Fatalf("insert cfr_col_star: %v", err)
+		}
+		colStarRows, err := db.Query(`SELECT id FROM cfr_sl_outer WHERE EXISTS (SELECT 1 FROM (SELECT * FROM cfr_col_star) d WHERE d.k = id) ORDER BY id`)
+		if err != nil {
+			t.Fatalf("ENGINE=column derived SELECT * correlated EXISTS: %v", err)
+		}
+		var colStarIDs []int64
+		for colStarRows.Next() {
+			var cid int64
+			if err := colStarRows.Scan(&cid); err != nil {
+				_ = colStarRows.Close()
+				t.Fatalf("scan cfr_col_star: %v", err)
+			}
+			colStarIDs = append(colStarIDs, cid)
+		}
+		_ = colStarRows.Close()
+		if len(colStarIDs) != 2 || colStarIDs[0] != 1 || colStarIDs[1] != 2 {
+			t.Fatalf("ENGINE=column derived SELECT * correlated EXISTS got %v, want [1 2]", colStarIDs)
+		}
 	})
 }

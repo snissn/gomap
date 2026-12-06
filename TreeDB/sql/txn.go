@@ -160,7 +160,7 @@ type sqlTx struct {
 	done     bool
 }
 
-const txDDLBarrierLockKey = "__treedb_sql_tx_ddl_barrier__"
+const txDDLBarrierLockKey = "\x00tx_ddl_barrier"
 
 func (c *sqlConn) acquireTxDDLReadLock(ctx context.Context) error {
 	if c.txDDLUnlock != nil || c.connector == nil || c.connector.mgr == nil {
