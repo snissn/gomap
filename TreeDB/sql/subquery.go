@@ -1099,10 +1099,15 @@ func (ec *extendedExecCtx) loadCollectionToMemTable(col *collections.Collection,
 				docVal = query.NullValue()
 			}
 		case collections.DocumentFormatBSON:
-			if m, bErr := unmarshalBSONToMap(raw); bErr == nil && len(m) > 0 {
-				fields = make(map[string]query.Value, len(m))
-				for k, v := range m {
-					fields[k] = query.ValueFromAny(v)
+			var doc bson.D
+			if len(raw) > 0 && bson.Unmarshal(raw, &doc) == nil && len(doc) > 0 {
+				fields = make(map[string]query.Value, len(doc))
+				for _, elem := range doc {
+					if qv, qErr := bsonAnyToQueryValue(elem.Value); qErr == nil {
+						fields[elem.Key] = qv
+					} else {
+						fields[elem.Key] = query.ValueFromAny(elem.Value)
+					}
 				}
 			}
 			if len(raw) > 0 {
@@ -2320,7 +2325,7 @@ func (ec *extendedExecCtx) execMemGroupBy(
 	newOrd := make([]OrderByItem, len(orderBy))
 	for i, ob := range orderBy {
 		newOrd[i] = ob
-		re, err := rewriteAggExpr(ob.Expr, false)
+		re, err := rewriteAggExpr(ob.Expr, true)
 		if err != nil {
 			return nil, nil, nil, err
 		}

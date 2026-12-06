@@ -13,6 +13,7 @@ import (
 	"github.com/snissn/gomap/TreeDB/collections"
 	"github.com/snissn/gomap/TreeDB/query"
 	tdbsql "github.com/snissn/gomap/TreeDB/sql"
+	"go.mongodb.org/mongo-driver/v2/bson"
 )
 
 func openPersistentTestDB(t *testing.T, dir string) (*stdsql.DB, *collections.CollectionManager, func()) {
@@ -2251,6 +2252,138 @@ func TestRound4CodexFixes(t *testing.T) {
 		}
 		if len(vIDs) != 2 || vIDs[0] != 1 || vIDs[1] != 2 {
 			t.Fatalf("view r4_v.id got %v, want [1 2]", vIDs)
+		}
+	})
+}
+
+func TestRound5CodexFixes(t *testing.T) {
+	mgr, cleanup := openTestManager(t)
+	defer cleanup()
+
+	db := tdbsql.OpenDB(mgr)
+	defer func() { _ = db.Close() }()
+
+	// 1. Codex 4816100643: Recursively preserve BSON objects and arrays during materialization.
+	t.Run("bson_preserve_nested_objects_and_arrays", func(t *testing.T) {
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+			Name:    "r5_bson_docs",
+			Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatBSON},
+		}); err != nil {
+			t.Fatalf("create r5_bson_docs: %v", err)
+		}
+		rawBSON, err := bson.Marshal(bson.D{
+			{Key: "nested", Value: bson.D{{Key: "x", Value: int64(7)}}},
+			{Key: "tags", Value: bson.A{"go", "sql"}},
+		})
+		if err != nil {
+			t.Fatalf("bson.Marshal: %v", err)
+		}
+		if _, err := db.Exec(`INSERT INTO r5_bson_docs (_id, doc) VALUES (?, ?)`, "d1", rawBSON); err != nil {
+			t.Fatalf("insert r5_bson_docs: %v", err)
+		}
+
+		var x, rn int64
+		if err := db.QueryRow(`SELECT nested.x, ROW_NUMBER() OVER () FROM r5_bson_docs`).Scan(&x, &rn); err != nil {
+			t.Fatalf("query nested.x with window: %v", err)
+		}
+		if x != 7 || rn != 1 {
+			t.Fatalf("nested.x with window got (%d, %d), want (7, 1)", x, rn)
+		}
+
+		rows, err := db.Query(`SELECT t, ROW_NUMBER() OVER (ORDER BY t) FROM r5_bson_docs, UNNEST(tags) AS t ORDER BY t`)
+		if err != nil {
+			t.Fatalf("query UNNEST(tags) with window: %v", err)
+		}
+		defer func() { _ = rows.Close() }()
+		var tags []string
+		var rns []int64
+		for rows.Next() {
+			var tag string
+			var rowNum int64
+			if err := rows.Scan(&tag, &rowNum); err != nil {
+				t.Fatalf("scan UNNEST(tags): %v", err)
+			}
+			tags = append(tags, tag)
+			rns = append(rns, rowNum)
+		}
+		if err := rows.Err(); err != nil {
+			t.Fatalf("rows err: %v", err)
+		}
+		if len(tags) != 2 || tags[0] != "go" || tags[1] != "sql" || rns[0] != 1 || rns[1] != 2 {
+			t.Fatalf("UNNEST(tags) with window got tags=%v rns=%v, want [go sql] [1 2]", tags, rns)
+		}
+	})
+
+	// 2. Codex 4816100645: Preserve integer sums across intermediate overflow.
+	t.Run("sum_preserve_integer_across_intermediate_overflow", func(t *testing.T) {
+		if _, err := db.Exec(`CREATE TABLE r5_big (id BIGINT PRIMARY KEY, n BIGINT)`); err != nil {
+			t.Fatalf("create r5_big: %v", err)
+		}
+		if _, err := db.Exec(`INSERT INTO r5_big (id, n) VALUES (1, 9223372036854775807), (2, 1), (3, -9223372036854775807)`); err != nil {
+			t.Fatalf("insert r5_big: %v", err)
+		}
+
+		var cteSum int64
+		if err := db.QueryRow(`WITH v AS (SELECT n FROM r5_big) SELECT SUM(n) FROM v`).Scan(&cteSum); err != nil {
+			t.Fatalf("CTE SUM(n): %v", err)
+		}
+		if cteSum != 1 {
+			t.Fatalf("CTE SUM(n) got %d, want 1", cteSum)
+		}
+
+		rows, err := db.Query(`SELECT SUM(n) OVER () FROM r5_big`)
+		if err != nil {
+			t.Fatalf("window SUM(n) OVER (): %v", err)
+		}
+		defer func() { _ = rows.Close() }()
+		count := 0
+		for rows.Next() {
+			var winSum int64
+			if err := rows.Scan(&winSum); err != nil {
+				t.Fatalf("scan window SUM(n): %v", err)
+			}
+			count++
+			if winSum != 1 {
+				t.Fatalf("row %d: window SUM(n) OVER () got %d, want 1", count, winSum)
+			}
+		}
+		if err := rows.Err(); err != nil {
+			t.Fatalf("window rows err: %v", err)
+		}
+		if count != 3 {
+			t.Fatalf("window SUM(n) OVER () returned %d rows, want 3", count)
+		}
+	})
+
+	// 3. Codex 4816100649: Resolve aggregate SELECT aliases inside ORDER BY expressions.
+	t.Run("grouped_order_by_aggregate_alias_expr", func(t *testing.T) {
+		if _, err := db.Exec(`CREATE TABLE r5_grp (id BIGINT PRIMARY KEY, x BIGINT)`); err != nil {
+			t.Fatalf("create r5_grp: %v", err)
+		}
+		if _, err := db.Exec(`INSERT INTO r5_grp (id, x) VALUES (1, 10), (2, 20)`); err != nil {
+			t.Fatalf("insert r5_grp: %v", err)
+		}
+
+		rows, err := db.Query(`WITH v AS (SELECT id, x FROM r5_grp) SELECT id, SUM(x) AS s FROM v GROUP BY id ORDER BY s + 1 DESC`)
+		if err != nil {
+			t.Fatalf("grouped ORDER BY s + 1 DESC: %v", err)
+		}
+		defer func() { _ = rows.Close() }()
+		var ids []int64
+		var sums []int64
+		for rows.Next() {
+			var id, s int64
+			if err := rows.Scan(&id, &s); err != nil {
+				t.Fatalf("scan grouped ORDER BY: %v", err)
+			}
+			ids = append(ids, id)
+			sums = append(sums, s)
+		}
+		if err := rows.Err(); err != nil {
+			t.Fatalf("grouped rows err: %v", err)
+		}
+		if len(ids) != 2 || ids[0] != 2 || ids[1] != 1 || sums[0] != 20 || sums[1] != 10 {
+			t.Fatalf("grouped ORDER BY s + 1 DESC got ids=%v sums=%v, want [2 1] [20 10]", ids, sums)
 		}
 	})
 }

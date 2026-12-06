@@ -3,6 +3,7 @@ package sql
 import (
 	"fmt"
 	"math"
+	"math/big"
 	"sort"
 
 	"github.com/snissn/gomap/TreeDB/query"
@@ -479,6 +480,7 @@ type windowAggAcc struct {
 	star     bool
 	count    int64
 	sumInt   int64
+	sumBig   *big.Int
 	sumFloat float64
 	useFloat bool
 	hasMin   bool
@@ -499,21 +501,49 @@ func (a *windowAggAcc) add(v query.Value) {
 	case "COUNT":
 		a.count++
 	case "SUM", "AVG":
-		if v.Kind == query.KindInt64 && !a.useFloat {
+		switch v.Kind {
+		case query.KindInt64, query.KindDateTime:
 			a.count++
-			if (v.I64 > 0 && a.sumInt > math.MaxInt64-v.I64) || (v.I64 < 0 && a.sumInt < math.MinInt64-v.I64) {
-				a.useFloat = true
-				a.sumFloat = float64(a.sumInt) + float64(v.I64)
+			if a.useFloat {
+				a.sumFloat += float64(v.I64)
+			} else if a.sumBig != nil {
+				a.sumBig.Add(a.sumBig, big.NewInt(v.I64))
+			} else if (v.I64 > 0 && a.sumInt > math.MaxInt64-v.I64) || (v.I64 < 0 && a.sumInt < math.MinInt64-v.I64) {
+				a.sumBig = big.NewInt(a.sumInt)
+				a.sumBig.Add(a.sumBig, big.NewInt(v.I64))
 			} else {
 				a.sumInt += v.I64
 			}
-		} else if f, ok := v.AsFloat64(); ok {
+		case query.KindUint64:
 			a.count++
-			if !a.useFloat {
-				a.useFloat = true
-				a.sumFloat = float64(a.sumInt)
+			if a.useFloat {
+				a.sumFloat += float64(v.U64)
+			} else if a.sumBig != nil {
+				a.sumBig.Add(a.sumBig, new(big.Int).SetUint64(v.U64))
+			} else if v.U64 <= math.MaxInt64 && a.sumInt <= math.MaxInt64-int64(v.U64) {
+				a.sumInt += int64(v.U64)
+			} else {
+				a.sumBig = big.NewInt(a.sumInt)
+				a.sumBig.Add(a.sumBig, new(big.Int).SetUint64(v.U64))
 			}
-			a.sumFloat += f
+		default:
+			if f, ok := v.AsFloat64(); ok {
+				if math.IsNaN(f) {
+					return
+				}
+				a.count++
+				if !a.useFloat {
+					a.useFloat = true
+					if a.sumBig != nil {
+						bf, _ := new(big.Float).SetInt(a.sumBig).Float64()
+						a.sumFloat = bf
+						a.sumBig = nil
+					} else {
+						a.sumFloat = float64(a.sumInt)
+					}
+				}
+				a.sumFloat += f
+			}
 		}
 	case "MIN":
 		a.count++
@@ -545,6 +575,16 @@ func (a *windowAggAcc) result() query.Value {
 		if a.useFloat {
 			return query.Float64Value(a.sumFloat)
 		}
+		if a.sumBig != nil {
+			if a.sumBig.IsInt64() {
+				return query.Int64Value(a.sumBig.Int64())
+			}
+			if a.sumBig.IsUint64() {
+				return query.Uint64Value(a.sumBig.Uint64())
+			}
+			f, _ := new(big.Float).SetInt(a.sumBig).Float64()
+			return query.Float64Value(f)
+		}
 		return query.Int64Value(a.sumInt)
 	case "AVG":
 		if a.count == 0 {
@@ -552,6 +592,10 @@ func (a *windowAggAcc) result() query.Value {
 		}
 		if a.useFloat {
 			return query.Float64Value(a.sumFloat / float64(a.count))
+		}
+		if a.sumBig != nil {
+			f, _ := new(big.Float).SetInt(a.sumBig).Float64()
+			return query.Float64Value(f / float64(a.count))
 		}
 		return query.Float64Value(float64(a.sumInt) / float64(a.count))
 	case "MIN":
