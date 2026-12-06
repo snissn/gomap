@@ -692,9 +692,12 @@ func execInsertInTx(
 	var rawJSONs [][]byte
 	if format == collections.DocumentFormatTemplateV1 {
 		rawJSONs = make([][]byte, len(docs))
-		var enc collections.TemplateV1Encoder
 		for i, rawJSON := range docs {
 			rawJSONs[i] = rawJSON
+			// Use a fresh encoder per staged document so every staged TD1I
+			// carries its own template definition independently of later
+			// in-transaction deletes/updates to earlier rows.
+			var enc collections.TemplateV1Encoder
 			b, err := enc.EncodeDocumentJSON(rawJSON)
 			if err != nil {
 				return 0, err
@@ -765,7 +768,6 @@ func encodeRowSchemaValuesForTx(schema *collections.RowSchema, rows [][]collecti
 	if format == collections.DocumentFormatTemplateV1 {
 		rawJSONs = make([][]byte, len(rows))
 	}
-	var enc collections.TemplateV1Encoder
 	for ri, cells := range rows {
 		m := make(map[string]any, len(schema.Columns))
 		for ci, col := range schema.Columns {
@@ -801,6 +803,7 @@ func encodeRowSchemaValuesForTx(schema *collections.RowSchema, rows [][]collecti
 		}
 		if format == collections.DocumentFormatTemplateV1 {
 			rawJSONs[ri] = raw
+			var enc collections.TemplateV1Encoder
 			raw, err = enc.EncodeDocumentJSON(raw)
 			if err != nil {
 				return nil, nil, err
