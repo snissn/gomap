@@ -11,9 +11,11 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 
+	"github.com/snissn/gomap/TreeDB/internal/lockfile"
 	"github.com/snissn/gomap/TreeDB/iterator"
 	"github.com/snissn/gomap/TreeDB/node"
 	"github.com/snissn/gomap/TreeDB/page"
@@ -38,6 +40,12 @@ var (
 	ErrClosed = errors.New("readonly: db is closed")
 	// ErrNoValidMeta is returned when neither meta page yields a valid root.
 	ErrNoValidMeta = errors.New("readonly: no valid meta page found")
+	// ErrRecoveryRequired is returned when unapplied WAL/redo segments exist and
+	// the database must be opened read-write for recovery before read-only access.
+	ErrRecoveryRequired = errors.New("readonly: recovery required")
+	// ErrUnsupportedTemplatePayload is returned when a value-log record uses
+	// template encoding, which the minimal read-only reader does not decode.
+	ErrUnsupportedTemplatePayload = errors.New("readonly: template-encoded payloads are not supported")
 )
 
 // RemoteSegment describes a read-only value-log or leaf-log segment backed by
@@ -59,6 +67,7 @@ type Options struct {
 
 // DB is a minimal read-only TreeDB handle.
 type DB struct {
+	lock    *lockfile.Lock
 	pager   *pager.Pager
 	vlog    *vlogStore
 	tree    *tree.Tree
@@ -87,16 +96,35 @@ func Open(opts Options) (*DB, error) {
 		return nil, err
 	}
 
+	var lock *lockfile.Lock
+	lockPath := filepath.Join(baseDir, "LOCK")
+	if l, err := lockfile.AcquireShared(lockPath); err == nil {
+		lock = l
+	} else if !(errors.Is(err, os.ErrNotExist) || errors.Is(err, lockfile.ErrUnsupported)) {
+		return nil, err
+	}
+	closeLock := func() error {
+		if lock == nil {
+			return nil
+		}
+		err := lock.Close()
+		lock = nil
+		return err
+	}
+
+	if err := requireNoUnrecoveredWAL(baseDir); err != nil {
+		return nil, errors.Join(err, closeLock())
+	}
+
 	p, err := pager.OpenReadOnly(idxPath, defaultChunkSize)
 	if err != nil {
-		return nil, err
+		return nil, errors.Join(err, closeLock())
 	}
 	p.SetVerifyOnRead(opts.VerifyChecksums)
 
 	root, err := selectRoot(p)
 	if err != nil {
-		_ = p.Close()
-		return nil, err
+		return nil, errors.Join(err, p.Close(), closeLock())
 	}
 	if root.totalPages > 0 && root.totalPages <= p.PageCount() {
 		p.SetPageCount(root.totalPages)
@@ -104,7 +132,7 @@ func Open(opts Options) (*DB, error) {
 
 	vs := newVLogStore(opts.VerifyChecksums)
 	cleanup := func(cause error) (*DB, error) {
-		return nil, errors.Join(cause, vs.close(), p.Close())
+		return nil, errors.Join(cause, vs.close(), p.Close(), closeLock())
 	}
 
 	if err := vs.scanLocalDir(filepath.Join(baseDir, "value_vlog")); err != nil {
@@ -136,6 +164,7 @@ func Open(opts Options) (*DB, error) {
 	}
 
 	db := &DB{
+		lock:    lock,
 		pager:   p,
 		vlog:    vs,
 		tree:    userTree,
@@ -207,7 +236,61 @@ func (db *DB) Close() error {
 			errs = append(errs, err)
 		}
 	}
+	if db.lock != nil {
+		if err := db.lock.Close(); err != nil {
+			errs = append(errs, err)
+		}
+		db.lock = nil
+	}
 	return errors.Join(errs...)
+}
+
+// requireNoUnrecoveredWAL rejects databases that contain non-empty WAL or
+// collection WAL segments because the minimal read-only reader does not replay
+// redo journals.
+func requireNoUnrecoveredWAL(baseDir string) error {
+	checkDir := func(dir string, matchAllLogs bool) error {
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			if os.IsNotExist(err) {
+				return nil
+			}
+			return err
+		}
+		for _, entry := range entries {
+			if entry.IsDir() {
+				continue
+			}
+			name := entry.Name()
+			if !strings.HasSuffix(name, ".log") {
+				continue
+			}
+			if !matchAllLogs && !strings.HasPrefix(name, "commit-") && !strings.HasPrefix(name, "wal-") {
+				continue
+			}
+			info, err := entry.Info()
+			if err != nil {
+				if os.IsNotExist(err) {
+					continue
+				}
+				return err
+			}
+			if info.Size() > 0 {
+				return fmt.Errorf("%w: non-empty WAL segment %s", ErrRecoveryRequired, filepath.Join(dir, name))
+			}
+		}
+		return nil
+	}
+	if err := checkDir(filepath.Join(baseDir, "wal"), false); err != nil {
+		return err
+	}
+	if err := checkDir(filepath.Join(baseDir, "collection_wal"), true); err != nil {
+		return err
+	}
+	if err := checkDir(baseDir, false); err != nil {
+		return err
+	}
+	return nil
 }
 
 func resolveIndexPath(dir string) (idxPath, baseDir string, err error) {

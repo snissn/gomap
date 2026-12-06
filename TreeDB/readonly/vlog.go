@@ -578,6 +578,9 @@ func finalizeValue(allowCompactLeaf bool, val []byte, dst []byte, copyResult boo
 	if allowCompactLeaf && hasCompactLeafPayload(val) {
 		return decodeCompactLeafPayload(val, dst)
 	}
+	if isTemplateEncodedPayload(val) {
+		return nil, false, ErrUnsupportedTemplatePayload
+	}
 	if cap(dst) >= len(val) && dst != nil {
 		out := dst[:len(val)]
 		copy(out, val)
@@ -597,6 +600,23 @@ func finalizeValue(allowCompactLeaf bool, val []byte, dst []byte, copyResult boo
 func hasCompactLeafPayload(payload []byte) bool {
 	return len(payload) >= compactLeafPayloadHeaderSize &&
 		bytes.Equal(payload[:len(compactLeafPayloadMagic)], compactLeafPayloadMagic[:])
+}
+
+// isTemplateEncodedPayload mirrors TreeDB/template.IsEncodedPayload without
+// importing the template package.
+func isTemplateEncodedPayload(payload []byte) bool {
+	const (
+		templateMagic0      = 'T'
+		templateMagic1      = 'M'
+		templateVersion     = 1
+		templateFlagEncoded = 1 << 0
+		templateHeaderBytes = 4
+	)
+	return len(payload) >= templateHeaderBytes &&
+		payload[0] == templateMagic0 &&
+		payload[1] == templateMagic1 &&
+		payload[2] == templateVersion &&
+		payload[3]&templateFlagEncoded != 0
 }
 
 func decodeCompactLeafPayload(payload, dst []byte) ([]byte, bool, error) {

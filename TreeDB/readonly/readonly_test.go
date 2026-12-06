@@ -445,3 +445,138 @@ func TestOpen_DependencyBoundary(t *testing.T) {
 }
 
 var _ io.ReaderAt = (*countingReaderAt)(nil)
+
+func TestOpen_SharedLockRejectsActiveWriter(t *testing.T) {
+	dir := t.TempDir()
+	opts := treedb.OptionsFor(treedb.ProfileNoWALFast, dir)
+	opts.ValueLog.PointerThreshold = 64
+
+	wdb, err := treedb.Open(opts)
+	if err != nil {
+		t.Fatalf("treedb.Open: %v", err)
+	}
+	if err := wdb.Set([]byte("k1"), []byte("v1")); err != nil {
+		_ = wdb.Close()
+		t.Fatalf("Set: %v", err)
+	}
+	if err := wdb.Checkpoint(); err != nil {
+		_ = wdb.Close()
+		t.Fatalf("Checkpoint: %v", err)
+	}
+
+	// While the writer holds LOCK, readonly.Open must fail.
+	if ro, err := readonly.Open(readonly.Options{Dir: dir}); err == nil {
+		_ = ro.Close()
+		_ = wdb.Close()
+		t.Fatalf("readonly.Open unexpectedly succeeded while writer held LOCK")
+	}
+	if err := wdb.Close(); err != nil {
+		t.Fatalf("writer Close: %v", err)
+	}
+
+	// Once the writer closes, readonly.Open acquires the shared lock and blocks a writer.
+	ro1, err := readonly.Open(readonly.Options{Dir: dir})
+	if err != nil {
+		t.Fatalf("readonly.Open(1): %v", err)
+	}
+
+	// A writer must be blocked while the shared reader holds LOCK.
+	if wdb2, err := treedb.Open(opts); err == nil {
+		_ = wdb2.Close()
+		_ = ro1.Close()
+		t.Fatalf("writer Open unexpectedly succeeded while shared readonly handle was open")
+	}
+
+	if err := ro1.Close(); err != nil {
+		t.Fatalf("ro1.Close: %v", err)
+	}
+
+	// Once the reader closes, a writer can re-open cleanly.
+	wdb3, err := treedb.Open(opts)
+	if err != nil {
+		t.Fatalf("writer re-Open after readers closed: %v", err)
+	}
+	if err := wdb3.Close(); err != nil {
+		t.Fatalf("wdb3.Close: %v", err)
+	}
+}
+
+func TestOpen_RejectsUnrecoveredWAL(t *testing.T) {
+	dir := t.TempDir()
+	opts := treedb.OptionsFor(treedb.ProfileNoWALFast, dir)
+	opts.ValueLog.PointerThreshold = 64
+
+	wdb, err := treedb.Open(opts)
+	if err != nil {
+		t.Fatalf("treedb.Open: %v", err)
+	}
+	if err := wdb.Set([]byte("k1"), []byte("v1")); err != nil {
+		_ = wdb.Close()
+		t.Fatalf("Set: %v", err)
+	}
+	if err := wdb.Checkpoint(); err != nil {
+		_ = wdb.Close()
+		t.Fatalf("Checkpoint: %v", err)
+	}
+	if err := wdb.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	// Simulate an unapplied WAL segment left after a crash next to index.db.
+	baseDir := dir
+	if _, err := os.Stat(filepath.Join(dir, "maindb", "index.db")); err == nil {
+		baseDir = filepath.Join(dir, "maindb")
+	}
+	walDir := filepath.Join(baseDir, "wal")
+	if err := os.MkdirAll(walDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll(wal): %v", err)
+	}
+	walSeg := filepath.Join(walDir, "commit-l0-000001.log")
+	if err := os.WriteFile(walSeg, []byte("unapplied-wal-bytes"), 0o644); err != nil {
+		t.Fatalf("WriteFile(wal): %v", err)
+	}
+
+	ro, err := readonly.Open(readonly.Options{Dir: dir})
+	if err == nil {
+		_ = ro.Close()
+		t.Fatalf("readonly.Open succeeded with non-empty WAL segment, want ErrRecoveryRequired")
+	}
+	if !errors.Is(err, readonly.ErrRecoveryRequired) {
+		t.Fatalf("readonly.Open error = %v, want ErrRecoveryRequired", err)
+	}
+}
+
+func TestGet_RejectsUnsupportedTemplatePayload(t *testing.T) {
+	dir := t.TempDir()
+	opts := treedb.OptionsFor(treedb.ProfileNoWALFast, dir)
+	opts.ValueLog.PointerThreshold = 1
+
+	wdb, err := treedb.Open(opts)
+	if err != nil {
+		t.Fatalf("treedb.Open: %v", err)
+	}
+	// Construct a value-log payload carrying the TreeDB template header magic ('T','M',1,1).
+	tmplVal := append([]byte{'T', 'M', 1, 1, 0x01}, bytes.Repeat([]byte("x"), 64)...)
+	if err := wdb.Set([]byte("tmpl-key"), tmplVal); err != nil {
+		_ = wdb.Close()
+		t.Fatalf("Set(tmpl-key): %v", err)
+	}
+	if err := wdb.Checkpoint(); err != nil {
+		_ = wdb.Close()
+		t.Fatalf("Checkpoint: %v", err)
+	}
+	if err := wdb.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	ro, err := readonly.Open(readonly.Options{Dir: dir})
+	if err != nil {
+		t.Fatalf("readonly.Open: %v", err)
+	}
+	defer func() { _ = ro.Close() }()
+
+	_, err = ro.Get([]byte("tmpl-key"))
+	if !errors.Is(err, readonly.ErrUnsupportedTemplatePayload) {
+		t.Fatalf("Get(tmpl-key) error = %v, want ErrUnsupportedTemplatePayload", err)
+	}
+}
