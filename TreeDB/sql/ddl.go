@@ -9,12 +9,16 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
+	"time"
 
 	"github.com/snissn/gomap/TreeDB/collections"
 	"github.com/snissn/gomap/TreeDB/query"
 )
 
 const reservedViewsCollection = "_treedb_sql_views"
+
+var alterTempSeq atomic.Uint64
 
 // TableInfo describes one table returned by SHOW TABLES.
 type TableInfo struct {
@@ -1296,6 +1300,12 @@ func ExecAlterTableAddColumn(ctx context.Context, mgr *collections.CollectionMan
 		}
 	}
 
+	// Collections with typed-column sidecars or vector indexes cannot be swapped
+	// atomically via RenameCollection, so fail closed before mutating anything.
+	if meta.Options.ColumnSidecars != nil || len(meta.VectorIndexes) > 0 {
+		return fmt.Errorf("%w: ALTER TABLE ADD COLUMN is not supported on tables with column sidecars or vector indexes", ErrUnsupportedSQL)
+	}
+
 	// Check whether table has any existing rows.
 	nonEmpty := false
 	_, err = col.ScanDocumentIDsFunc(1, func(_ []byte) (bool, error) {
@@ -1361,30 +1371,60 @@ func ExecAlterTableAddColumn(ctx context.Context, mgr *collections.CollectionMan
 		}
 	}
 
-	newMeta := meta
-	newMeta.Options.RowSchema = newSchema
-	if _, err := mgr.DropCollection(stmt.Table); err != nil {
-		return err
+	// Stage the new schema in a temporary collection and atomically swap it into
+	// place via RenameCollection so the original table is never destroyed before
+	// the replacement is durably populated.
+	var tempName string
+	for attempt := 0; attempt < 32; attempt++ {
+		cand := fmt.Sprintf("__treedb_sql_alter_%s_%d_%d", stmt.Table, time.Now().UnixNano(), alterTempSeq.Add(1))
+		tempMeta := meta
+		tempMeta.Name = cand
+		tempMeta.Options.RowSchema = newSchema
+		_, existed, cErr := mgr.CreateCollectionWithStatus(tempMeta)
+		if cErr != nil {
+			return cErr
+		}
+		if !existed {
+			tempName = cand
+			break
+		}
 	}
-	if _, err := mgr.CreateCollection(&newMeta); err != nil {
-		return err
+	if tempName == "" {
+		return fmt.Errorf("treedb/sql: failed to allocate staging collection for ALTER TABLE %q", stmt.Table)
 	}
+	published := false
+	defer func() {
+		if !published {
+			_, _ = mgr.DropCollection(tempName)
+		}
+	}()
+
 	if len(savedIDs) > 0 {
-		newCol, err := mgr.OpenCollection(stmt.Table)
+		tempCol, err := mgr.OpenCollection(tempName)
 		if err != nil {
 			return err
 		}
 		const chunkSize = 1024
 		for start := 0; start < len(savedIDs); start += chunkSize {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 			end := start + chunkSize
 			if end > len(savedIDs) {
 				end = len(savedIDs)
 			}
-			if _, err := newCol.InsertRowBatch(savedIDs[start:end], savedRows[start:end]); err != nil {
+			if _, err := tempCol.InsertRowBatch(savedIDs[start:end], savedRows[start:end]); err != nil {
 				return err
 			}
 		}
 	}
+	if err := mgr.RenameCollection(tempName, stmt.Table, true); err != nil {
+		if errors.Is(err, collections.ErrRenameCollectionUnsupported) {
+			return fmt.Errorf("%w: %v", ErrUnsupportedSQL, err)
+		}
+		return err
+	}
+	published = true
 	return nil
 }
 

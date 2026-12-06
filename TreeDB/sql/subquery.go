@@ -1,6 +1,7 @@
 package sql
 
 import (
+	"bytes"
 	"context"
 	"database/sql/driver"
 	"encoding/json"
@@ -9,6 +10,7 @@ import (
 	"io"
 	"math"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/snissn/gomap/TreeDB/collections"
@@ -49,6 +51,17 @@ func estimateValueBytes(v query.Value) int64 {
 	}
 }
 
+func (b *memBudget) addBytes(delta int64) error {
+	if b == nil || b.limit <= 0 {
+		return nil
+	}
+	b.used += delta
+	if b.used > b.limit {
+		return fmt.Errorf("%w: query memory limit exceeded (%d > %d bytes)", query.ErrMemoryLimitExceeded, b.used, b.limit)
+	}
+	return nil
+}
+
 func (b *memBudget) addValues(vals []query.Value) error {
 	if b == nil || b.limit <= 0 {
 		return nil
@@ -57,11 +70,7 @@ func (b *memBudget) addValues(vals []query.Value) error {
 	for _, v := range vals {
 		delta += estimateValueBytes(v)
 	}
-	b.used += delta
-	if b.used > b.limit {
-		return fmt.Errorf("treedb/sql: query memory limit exceeded (%d > %d bytes)", b.used, b.limit)
-	}
-	return nil
+	return b.addBytes(delta)
 }
 
 // memTable is a bounded in-memory relational table used for CTEs, derived tables,
@@ -107,14 +116,37 @@ func (t *memTable) cloneWithAlias(alias, tableName string) *memTable {
 	}
 }
 
-func (t *memTable) resolveSlot(path string) int {
-	if slot, ok := t.colIndex[path]; ok {
-		return slot
+func (t *memTable) resolvePath(path string) (slot int, subPath string, ok bool) {
+	if slot, exists := t.colIndex[path]; exists {
+		return slot, "", true
 	}
-	if dot := strings.IndexByte(path, '.'); dot >= 0 {
-		if slot, ok := t.colIndex[path[dot+1:]]; ok {
-			return slot
+	if !strings.ContainsRune(path, '.') {
+		return -1, "", false
+	}
+	parts := strings.Split(path, ".")
+	if len(parts) > 2 {
+		if slot, exists := t.colIndex[parts[0]+"."+parts[1]]; exists {
+			return slot, strings.Join(parts[2:], "."), true
 		}
+	}
+	if slot, exists := t.colIndex[parts[0]]; exists {
+		return slot, strings.Join(parts[1:], "."), true
+	}
+	if len(parts) >= 2 {
+		if slot, exists := t.colIndex[parts[1]]; exists {
+			if len(parts) == 2 {
+				return slot, "", true
+			}
+			return slot, strings.Join(parts[2:], "."), true
+		}
+	}
+	return -1, "", false
+}
+
+func (t *memTable) resolveSlot(path string) int {
+	slot, subPath, ok := t.resolvePath(path)
+	if ok && subPath == "" {
+		return slot
 	}
 	return -1
 }
@@ -336,16 +368,16 @@ func (ec *extendedExecCtx) evalSelect(stmt *SelectStmt, outer *outerScope) (*mem
 			curScope.columns[k] = v
 		}
 	}
-	if stmt.From.Name != "" {
-		curScope.aliases[stmt.From.Name] = true
-	}
 	if stmt.From.Alias != "" {
 		curScope.aliases[stmt.From.Alias] = true
+	} else if stmt.From.Name != "" {
+		curScope.aliases[stmt.From.Name] = true
 	}
 	if stmt.Join != nil {
-		curScope.aliases[stmt.Join.Table] = true
 		if stmt.Join.Alias != "" {
 			curScope.aliases[stmt.Join.Alias] = true
+		} else if stmt.Join.Table != "" {
+			curScope.aliases[stmt.Join.Table] = true
 		}
 	}
 	for _, c := range src.columns {
@@ -439,6 +471,7 @@ func (ec *extendedExecCtx) evalSelect(stmt *SelectStmt, outer *outerScope) (*mem
 	}
 
 	// 7. Window functions stage (evaluated after GROUP BY / HAVING, before SELECT projection).
+	visibleCols := len(src.columns)
 	winPlan := &windowEvalPlan{}
 	for i := range selItems {
 		if !selItems[i].Star && selItems[i].Expr != nil {
@@ -463,7 +496,8 @@ func (ec *extendedExecCtx) evalSelect(stmt *SelectStmt, outer *outerScope) (*mem
 
 	for i, item := range selItems {
 		if item.Star {
-			for colIdx, colName := range src.columns {
+			for colIdx := 0; colIdx < visibleCols; colIdx++ {
+				colName := src.columns[colIdx]
 				outCols = append(outCols, colName)
 				cIdx := colIdx
 				projExprs = append(projExprs, &compiledMemExpr{slotOnly: true, slotIdx: cIdx})
@@ -790,15 +824,32 @@ func (ec *extendedExecCtx) loadCollectionToMemTable(col *collections.Collection,
 	colSet := make(map[string]int)
 	cols := []string{"_id"}
 	colSet["_id"] = 0
-	var docMaps []map[string]any
+	var docFields []map[string]query.Value
 	var docIDs []string
+
+	decodeJSONFields := func(raw []byte) map[string]query.Value {
+		if len(raw) == 0 {
+			return nil
+		}
+		dec := json.NewDecoder(bytes.NewReader(raw))
+		dec.UseNumber()
+		root, dErr := decodeOrderedJSONValue(dec)
+		if dErr != nil || root.Kind != query.KindObject {
+			return nil
+		}
+		fields := make(map[string]query.Value, len(root.Elems)/2)
+		for i := 0; i+1 < len(root.Elems); i += 2 {
+			fields[root.Elems[i].AsString()] = root.Elems[i+1]
+		}
+		return fields
+	}
 
 	_, err := col.ScanDocumentsFunc(math.MaxInt, func(rec collections.DocumentRecord) (bool, error) {
 		if err := ec.ctx.Err(); err != nil {
 			return false, err
 		}
 		raw := rec.Document
-		var m map[string]any
+		var fields map[string]query.Value
 		switch docFmt {
 		case collections.DocumentFormatTemplateV1:
 			if len(raw) > 0 && raw[0] != '{' && mat != nil {
@@ -809,28 +860,30 @@ func (ec *extendedExecCtx) loadCollectionToMemTable(col *collections.Collection,
 				}
 				raw = matBuf
 			}
-			if err := json.Unmarshal(raw, &m); err != nil {
-				m = map[string]any{}
-			}
+			fields = decodeJSONFields(raw)
 		case collections.DocumentFormatBSON:
-			var bErr error
-			m, bErr = unmarshalBSONToMap(raw)
-			if bErr != nil {
-				m = map[string]any{}
+			if m, bErr := unmarshalBSONToMap(raw); bErr == nil && len(m) > 0 {
+				fields = make(map[string]query.Value, len(m))
+				for k, v := range m {
+					fields[k] = query.ValueFromAny(v)
+				}
 			}
 		default:
-			if err := json.Unmarshal(raw, &m); err != nil {
-				m = map[string]any{}
-			}
+			fields = decodeJSONFields(raw)
 		}
-		for k := range m {
+		docBytes := int64(56) + int64(len(rec.ID))
+		for k, v := range fields {
+			docBytes += 48 + int64(len(k)) + estimateValueBytes(v)
 			if _, exists := colSet[k]; !exists {
 				colSet[k] = len(cols)
 				cols = append(cols, k)
 			}
 		}
+		if err := ec.budget.addBytes(docBytes); err != nil {
+			return false, err
+		}
 		docIDs = append(docIDs, string(rec.ID))
-		docMaps = append(docMaps, m)
+		docFields = append(docFields, fields)
 		return true, nil
 	})
 	if err != nil {
@@ -838,19 +891,20 @@ func (ec *extendedExecCtx) loadCollectionToMemTable(col *collections.Collection,
 	}
 
 	tbl := newMemTable(cols)
-	tbl.rows = make([][]query.Value, len(docMaps))
-	for i, m := range docMaps {
+	tbl.rows = make([][]query.Value, len(docFields))
+	rowOverhead := int64(24) + int64(len(cols))*32
+	for i, fields := range docFields {
+		if err := ec.budget.addBytes(rowOverhead); err != nil {
+			return nil, err
+		}
 		row := make([]query.Value, len(cols))
 		row[0] = query.StringValue(docIDs[i])
 		for cIdx := 1; cIdx < len(cols); cIdx++ {
-			if val, ok := m[cols[cIdx]]; ok {
-				row[cIdx] = query.ValueFromAny(val)
+			if val, ok := fields[cols[cIdx]]; ok {
+				row[cIdx] = val
 			} else {
 				row[cIdx] = query.NullValue()
 			}
-		}
-		if err := ec.budget.addValues(row); err != nil {
-			return nil, err
 		}
 		tbl.rows[i] = row
 	}
@@ -1016,20 +1070,17 @@ func (ec *extendedExecCtx) execMemJoin(
 
 func collectInnerScope(sub *SelectStmt, mgr *collections.CollectionManager, ctes map[string]*memTable) (aliases map[string]bool, cols map[string]bool) {
 	aliases = make(map[string]bool)
-	if sub.From.Name != "" {
-		aliases[sub.From.Name] = true
-	}
 	if sub.From.Alias != "" {
 		aliases[sub.From.Alias] = true
+	} else if sub.From.Name != "" {
+		aliases[sub.From.Name] = true
 	}
 	if sub.Join != nil {
-		aliases[sub.Join.Table] = true
 		if sub.Join.Alias != "" {
 			aliases[sub.Join.Alias] = true
+		} else if sub.Join.Table != "" {
+			aliases[sub.Join.Table] = true
 		}
-	}
-	for _, cte := range sub.With {
-		aliases[cte.Name] = true
 	}
 
 	// Collect known inner column names when available (CTEs or strict RowSchema tables).
@@ -1446,6 +1497,43 @@ func (ec *extendedExecCtx) resolveExistsSubquery(ex *ExistsExpr, outer *outerSco
 	// Correlated EXISTS: only allow simple equality conjuncts (inner.fk = outer.pk).
 	if len(sub.GroupBy) > 0 || sub.Having != nil || sub.Limit != nil || sub.Offset != nil {
 		return nil, fmt.Errorf("%w: correlated EXISTS with GROUP BY/HAVING/LIMIT/OFFSET is not supported", ErrUnsupportedSQL)
+	}
+
+	// Scalar aggregate without GROUP BY / HAVING / LIMIT / OFFSET always produces
+	// 1 row even when 0 inner rows match the correlation predicate, so EXISTS is
+	// unconditionally true (and NOT EXISTS unconditionally false) once the inner
+	// source is validated.
+	hasScalarAgg := false
+	for _, item := range sub.Select {
+		if !item.Star && containsNonWindowAggregate(item.Expr) {
+			hasScalarAgg = true
+			break
+		}
+	}
+	if !hasScalarAgg {
+		for _, ob := range sub.OrderBy {
+			if containsNonWindowAggregate(ob.Expr) {
+				hasScalarAgg = true
+				break
+			}
+		}
+	}
+	if hasScalarAgg {
+		if sub.From.Subquery != nil {
+			if _, err := ec.evalSelect(sub.From.Subquery, nil); err != nil {
+				return nil, err
+			}
+		} else if sub.From.Name != "" {
+			if _, err := ec.loadTableSource(sub.From.Name, sub.From.Alias); err != nil {
+				return nil, err
+			}
+		}
+		if sub.Join != nil {
+			if _, err := ec.loadTableSource(sub.Join.Table, sub.Join.Alias); err != nil {
+				return nil, err
+			}
+		}
+		return &LiteralExpr{Val: query.BoolValue(!ex.Negated)}, nil
 	}
 
 	conjs := splitAndConjuncts(sub.Where)
@@ -1962,9 +2050,22 @@ func exprHasCustomNode(e Expr) bool {
 
 func compileMemExpr(e Expr, tbl *memTable, params []ParamValue) (*compiledMemExpr, error) {
 	if id, ok := e.(*IdentExpr); ok {
-		slot := tbl.resolveSlot(id.Path())
-		if slot >= 0 {
-			return &compiledMemExpr{slotOnly: true, slotIdx: slot}, nil
+		if slot, subPath, found := tbl.resolvePath(id.Path()); found {
+			if subPath == "" {
+				return &compiledMemExpr{slotOnly: true, slotIdx: slot}, nil
+			}
+			return &compiledMemExpr{
+				custom: func(row []query.Value) (query.Value, error) {
+					if slot < 0 || slot >= len(row) {
+						return query.NullValue(), nil
+					}
+					v := lookupOrderedJSONPathValue(row[slot], subPath)
+					if v.IsNullOrMissing() {
+						return query.NullValue(), nil
+					}
+					return v, nil
+				},
+			}, nil
 		}
 	}
 	if exprHasCustomNode(e) {
@@ -1974,7 +2075,7 @@ func compileMemExpr(e Expr, tbl *memTable, params []ParamValue) (*compiledMemExp
 		}
 		return &compiledMemExpr{custom: fn}, nil
 	}
-	qe, err := lowerExprForMem(e, params)
+	qe, err := lowerExprForMem(e, tbl, params)
 	if err != nil {
 		return nil, err
 	}
@@ -1987,6 +2088,11 @@ func compileMemExpr(e Expr, tbl *memTable, params []ParamValue) (*compiledMemExp
 		}
 	}
 	ce, err := query.CompileExpr(qe, func(path string) int {
+		if strings.HasPrefix(path, "__slot_") {
+			if idx, err := strconv.Atoi(path[len("__slot_"):]); err == nil && idx >= 0 && idx < len(tbl.columns) {
+				return idx
+			}
+		}
 		return tbl.resolveSlot(path)
 	}, qParams)
 	if err != nil {
@@ -2224,7 +2330,7 @@ func compileCustomMemExpr(e Expr, tbl *memTable, params []ParamValue) (func(row 
 	}
 }
 
-func lowerExprForMem(e Expr, params []ParamValue) (*query.Expr, error) {
+func lowerExprForMem(e Expr, tbl *memTable, params []ParamValue) (*query.Expr, error) {
 	if e == nil {
 		return nil, nil
 	}
@@ -2237,33 +2343,38 @@ func lowerExprForMem(e Expr, params []ParamValue) (*query.Expr, error) {
 		}
 		return query.Param(n.Index), nil
 	case *IdentExpr:
+		if tbl != nil {
+			if slot, subPath, ok := tbl.resolvePath(n.Path()); ok && subPath != "" {
+				return query.Call("JSON_EXTRACT", query.Field(fmt.Sprintf("__slot_%d", slot)), query.Lit(query.StringValue("$."+subPath))), nil
+			}
+		}
 		return query.Field(n.Path()), nil
 	case *BinaryExpr:
-		l, err := lowerExprForMem(n.Left, params)
+		l, err := lowerExprForMem(n.Left, tbl, params)
 		if err != nil {
 			return nil, err
 		}
-		r, err := lowerExprForMem(n.Right, params)
+		r, err := lowerExprForMem(n.Right, tbl, params)
 		if err != nil {
 			return nil, err
 		}
 		return query.Bin(n.Op, l, r), nil
 	case *UnaryExpr:
-		ch, err := lowerExprForMem(n.Child, params)
+		ch, err := lowerExprForMem(n.Child, tbl, params)
 		if err != nil {
 			return nil, err
 		}
 		return &query.Expr{Kind: query.ExprUnary, UnOp: n.Op, Child: ch}, nil
 	case *BetweenExpr:
-		ch, err := lowerExprForMem(n.Child, params)
+		ch, err := lowerExprForMem(n.Child, tbl, params)
 		if err != nil {
 			return nil, err
 		}
-		lo, err := lowerExprForMem(n.Low, params)
+		lo, err := lowerExprForMem(n.Low, tbl, params)
 		if err != nil {
 			return nil, err
 		}
-		hi, err := lowerExprForMem(n.High, params)
+		hi, err := lowerExprForMem(n.High, tbl, params)
 		if err != nil {
 			return nil, err
 		}
@@ -2273,7 +2384,7 @@ func lowerExprForMem(e Expr, params []ParamValue) (*query.Expr, error) {
 		}
 		return expr, nil
 	case *InExpr:
-		ch, err := lowerExprForMem(n.Child, params)
+		ch, err := lowerExprForMem(n.Child, tbl, params)
 		if err != nil {
 			return nil, err
 		}
@@ -2290,7 +2401,7 @@ func lowerExprForMem(e Expr, params []ParamValue) (*query.Expr, error) {
 		}
 		return query.In(ch, vals...), nil
 	case *LikeExpr:
-		ch, err := lowerExprForMem(n.Child, params)
+		ch, err := lowerExprForMem(n.Child, tbl, params)
 		if err != nil {
 			return nil, err
 		}
@@ -2306,7 +2417,7 @@ func lowerExprForMem(e Expr, params []ParamValue) (*query.Expr, error) {
 			Negated:         n.Negated,
 		}, nil
 	case *JSONPathExpr:
-		target, err := lowerExprForMem(n.Target, params)
+		target, err := lowerExprForMem(n.Target, tbl, params)
 		if err != nil {
 			return nil, err
 		}
@@ -2316,7 +2427,7 @@ func lowerExprForMem(e Expr, params []ParamValue) (*query.Expr, error) {
 		}
 		return out, nil
 	case *CastExpr:
-		ch, err := lowerExprForMem(n.Expr, params)
+		ch, err := lowerExprForMem(n.Expr, tbl, params)
 		if err != nil {
 			return nil, err
 		}
@@ -2326,27 +2437,27 @@ func lowerExprForMem(e Expr, params []ParamValue) (*query.Expr, error) {
 		var opExpr *query.Expr
 		if n.Operand != nil {
 			var err error
-			opExpr, err = lowerExprForMem(n.Operand, params)
+			opExpr, err = lowerExprForMem(n.Operand, tbl, params)
 			if err != nil {
 				return nil, err
 			}
 		}
 		for _, w := range n.Whens {
-			cond, err := lowerExprForMem(w.Cond, params)
+			cond, err := lowerExprForMem(w.Cond, tbl, params)
 			if err != nil {
 				return nil, err
 			}
 			if opExpr != nil {
 				cond = query.Eq(opExpr, cond)
 			}
-			res, err := lowerExprForMem(w.Result, params)
+			res, err := lowerExprForMem(w.Result, tbl, params)
 			if err != nil {
 				return nil, err
 			}
 			args = append(args, cond, res)
 		}
 		if n.Else != nil {
-			el, err := lowerExprForMem(n.Else, params)
+			el, err := lowerExprForMem(n.Else, tbl, params)
 			if err != nil {
 				return nil, err
 			}
@@ -2362,7 +2473,7 @@ func lowerExprForMem(e Expr, params []ParamValue) (*query.Expr, error) {
 		}
 		args := make([]*query.Expr, len(n.Args))
 		for i, a := range n.Args {
-			qa, err := lowerExprForMem(a, params)
+			qa, err := lowerExprForMem(a, tbl, params)
 			if err != nil {
 				return nil, err
 			}

@@ -1013,3 +1013,369 @@ func TestSQLDialect_TxFailClosed(t *testing.T) {
 		t.Fatalf("expected 2 rows after commit, got %d", cnt)
 	}
 }
+
+func TestSQLDialect_CodexPR6429_AlterTableAtomicSwapAndPersistence(t *testing.T) {
+	dir := t.TempDir()
+	mgr, closeMgr := openNonWALBackendTestManager(t, dir)
+	db := tdbsql.OpenDB(mgr)
+	closeDB := func() {
+		_ = db.Close()
+		closeMgr()
+	}
+
+	if _, err := db.Exec(`CREATE TABLE orders (id INT PRIMARY KEY, customer TEXT)`); err != nil {
+		t.Fatalf("create orders: %v", err)
+	}
+	if _, err := db.Exec(`CREATE INDEX idx_orders_customer ON orders (customer)`); err != nil {
+		t.Fatalf("create index: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO orders (id, customer) VALUES (1, 'alice'), (2, 'bob')`); err != nil {
+		t.Fatalf("insert orders: %v", err)
+	}
+
+	// Non-empty RowSchema table with secondary index: ALTER TABLE ADD COLUMN uses atomic RenameCollection swap.
+	if _, err := db.Exec(`ALTER TABLE orders ADD COLUMN total INT NULL`); err != nil {
+		t.Fatalf("ALTER TABLE ADD COLUMN: %v", err)
+	}
+
+	// Verify no temporary staging collections were left behind.
+	metas, err := mgr.ListCollections()
+	if err != nil {
+		t.Fatalf("ListCollections: %v", err)
+	}
+	for _, m := range metas {
+		if strings.HasPrefix(m.Name, "__treedb_sql_alter_") {
+			t.Fatalf("leftover staging collection %q after ALTER TABLE", m.Name)
+		}
+	}
+
+	// Verify existing rows, secondary index, and inserts using the new column.
+	var gotID int64
+	var gotTotal stdsql.NullInt64
+	if err := db.QueryRow(`SELECT id, total FROM orders WHERE customer = 'alice'`).Scan(&gotID, &gotTotal); err != nil {
+		t.Fatalf("query by secondary index after alter: %v", err)
+	}
+	if gotID != 1 || gotTotal.Valid {
+		t.Fatalf("alice row after alter: got (%d, %+v), want (1, NULL)", gotID, gotTotal)
+	}
+	if _, err := db.Exec(`INSERT INTO orders (id, customer, total) VALUES (3, 'carol', 420)`); err != nil {
+		t.Fatalf("insert with new column: %v", err)
+	}
+
+	// Fail closed on table with vector index without destroying existing rows.
+	if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+		Name: "vec_orders",
+		Options: collections.CollectionOptions{
+			Engine:         collections.EngineRow,
+			DocumentFormat: collections.DocumentFormatTemplateV1,
+			RowSchema: &collections.RowSchema{
+				Columns: []collections.RowColumnDef{
+					{Name: "id", Type: collections.RowColInt64, PrimaryKey: true},
+					{Name: "emb", Type: collections.RowColFloat32Vector, Nullable: true},
+				},
+			},
+		},
+		VectorIndexes: []collections.VectorIndexDefinition{
+			{
+				Name:       "vidx_emb",
+				Field:      "emb",
+				Dimensions: 2,
+				Metric:     collections.VectorMetricL2,
+			},
+		},
+	}); err != nil {
+		t.Fatalf("create vec_orders: %v", err)
+	}
+	vcol, err := mgr.OpenCollection("vec_orders")
+	if err != nil {
+		t.Fatalf("open vec_orders: %v", err)
+	}
+	if _, err := vcol.InsertRowBatch(
+		[][]byte{[]byte("1")},
+		[][]collections.RowValue{{collections.RowInt64(1), collections.RowFloat32Vector([]float32{1, 2})}},
+	); err != nil {
+		t.Fatalf("insert vec_orders: %v", err)
+	}
+	if _, err := db.Exec(`ALTER TABLE vec_orders ADD COLUMN note TEXT NULL`); !errors.Is(err, tdbsql.ErrUnsupportedSQL) {
+		t.Fatalf("ALTER TABLE on vector-indexed table err=%v, want ErrUnsupportedSQL", err)
+	}
+	var vecCnt int64
+	if err := db.QueryRow(`SELECT COUNT(*) FROM vec_orders`).Scan(&vecCnt); err != nil || vecCnt != 1 {
+		t.Fatalf("vec_orders must remain intact after rejected ALTER TABLE: count=%d err=%v", vecCnt, err)
+	}
+
+	// Checkpoint & reopen to verify durability of ALTER TABLE ADD COLUMN on non-empty table.
+	if err := mgr.CheckpointStorage(); err != nil {
+		t.Fatalf("checkpoint: %v", err)
+	}
+	closeDB()
+
+	mgr2, closeMgr2 := openNonWALBackendTestManager(t, dir)
+	db2 := tdbsql.OpenDB(mgr2)
+	defer func() {
+		_ = db2.Close()
+		closeMgr2()
+	}()
+
+	rows, err := db2.Query(`SELECT id, customer, total FROM orders ORDER BY id ASC`)
+	if err != nil {
+		t.Fatalf("query orders after reopen: %v", err)
+	}
+	defer func() { _ = rows.Close() }()
+	type row struct {
+		id       int64
+		customer string
+		total    stdsql.NullInt64
+	}
+	var got []row
+	for rows.Next() {
+		var r row
+		if err := rows.Scan(&r.id, &r.customer, &r.total); err != nil {
+			t.Fatalf("scan orders: %v", err)
+		}
+		got = append(got, r)
+	}
+	if len(got) != 3 ||
+		got[0].id != 1 || got[0].customer != "alice" || got[0].total.Valid ||
+		got[1].id != 2 || got[1].customer != "bob" || got[1].total.Valid ||
+		got[2].id != 3 || got[2].customer != "carol" || !got[2].total.Valid || got[2].total.Int64 != 420 {
+		t.Fatalf("orders after reopen got %+v", got)
+	}
+}
+
+func TestSQLDialect_CodexPR6429_JSONInt64Precision(t *testing.T) {
+	mgr, cleanup := openTestManager(t)
+	defer cleanup()
+
+	const bigInt int64 = 9007199254740993 // 2^53 + 1, loses precision if decoded as float64
+
+	db := tdbsql.OpenDB(mgr)
+	defer func() { _ = db.Close() }()
+
+	if _, err := db.Exec(`CREATE TABLE json_bigints ENGINE = document WITH (document_format = 'json')`); err != nil {
+		t.Fatalf("create json_bigints: %v", err)
+	}
+	if _, err := db.Exec(`CREATE TABLE tpl_bigints ENGINE = document WITH (document_format = 'template_v1')`); err != nil {
+		t.Fatalf("create tpl_bigints: %v", err)
+	}
+	for _, tbl := range []string{"json_bigints", "tpl_bigints"} {
+		if _, err := db.Exec(fmt.Sprintf(`INSERT INTO %s (_id, v) VALUES ('1', %d)`, tbl, bigInt)); err != nil {
+			t.Fatalf("insert %s: %v", tbl, err)
+		}
+	}
+
+	for _, tbl := range []string{"json_bigints", "tpl_bigints"} {
+		var gotV, gotRN int64
+		if err := db.QueryRow(fmt.Sprintf(`SELECT v, ROW_NUMBER() OVER () AS rn FROM %s`, tbl)).Scan(&gotV, &gotRN); err != nil {
+			t.Fatalf("query %s: %v", tbl, err)
+		}
+		if gotV != bigInt || gotRN != 1 {
+			t.Fatalf("%s: got (v=%d, rn=%d), want (v=%d, rn=1)", tbl, gotV, gotRN, bigInt)
+		}
+	}
+}
+
+func TestSQLDialect_CodexPR6429_NestedDocumentPaths(t *testing.T) {
+	mgr, cleanup := openTestManager(t)
+	defer cleanup()
+
+	if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+		Name: "docs",
+		Options: collections.CollectionOptions{
+			DocumentFormat: collections.DocumentFormatJSON,
+		},
+	}); err != nil {
+		t.Fatalf("create docs: %v", err)
+	}
+	col, err := mgr.OpenCollection("docs")
+	if err != nil {
+		t.Fatalf("open docs: %v", err)
+	}
+	if _, err := col.InsertBatch(
+		[][]byte{[]byte("d1")},
+		[][]byte{[]byte(`{"nested":{"x":7}}`)},
+	); err != nil {
+		t.Fatalf("insert docs: %v", err)
+	}
+
+	db := tdbsql.OpenDB(mgr)
+	defer func() { _ = db.Close() }()
+
+	var x, rn int64
+	if err := db.QueryRow(`SELECT nested.x, ROW_NUMBER() OVER () FROM docs`).Scan(&x, &rn); err != nil {
+		t.Fatalf("query nested.x: %v", err)
+	}
+	if x != 7 || rn != 1 {
+		t.Fatalf("nested.x: got (%d, %d), want (7, 1)", x, rn)
+	}
+
+	var plusOne int64
+	if err := db.QueryRow(`SELECT d.nested.x + 1 FROM docs d WHERE d.nested.x = 7`).Scan(&plusOne); err != nil {
+		t.Fatalf("query aliased nested expression: %v", err)
+	}
+	if plusOne != 8 {
+		t.Fatalf("d.nested.x + 1: got %d, want 8", plusOne)
+	}
+}
+
+func TestSQLDialect_CodexPR6429_StarExcludesSyntheticWindowCols(t *testing.T) {
+	mgr, cleanup := openTestManager(t)
+	defer cleanup()
+	db := tdbsql.OpenDB(mgr)
+	defer func() { _ = db.Close() }()
+
+	if _, err := db.Exec(`CREATE TABLE t (id INT PRIMARY KEY, name TEXT)`); err != nil {
+		t.Fatalf("create t: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO t (id, name) VALUES (1, 'a'), (2, 'b')`); err != nil {
+		t.Fatalf("insert t: %v", err)
+	}
+
+	rows, err := db.Query(`SELECT *, ROW_NUMBER() OVER (ORDER BY id) AS rn FROM t ORDER BY id ASC`)
+	if err != nil {
+		t.Fatalf("query SELECT *, ROW_NUMBER(): %v", err)
+	}
+	defer func() { _ = rows.Close() }()
+
+	cols, err := rows.Columns()
+	if err != nil {
+		t.Fatalf("Columns(): %v", err)
+	}
+	wantCols := []string{"_id", "id", "name", "rn"}
+	if len(cols) != len(wantCols) {
+		t.Fatalf("Columns() = %v (len %d), want %v (len %d)", cols, len(cols), wantCols, len(wantCols))
+	}
+	for i := range wantCols {
+		if cols[i] != wantCols[i] {
+			t.Fatalf("col[%d] = %q, want %q (all=%v)", i, cols[i], wantCols[i], cols)
+		}
+	}
+
+	var count int
+	for rows.Next() {
+		var docID, name string
+		var id, rn int64
+		if err := rows.Scan(&docID, &id, &name, &rn); err != nil {
+			t.Fatalf("scan: %v", err)
+		}
+		count++
+		if id != int64(count) || rn != int64(count) {
+			t.Fatalf("row %d: got (id=%d, rn=%d), want (%d, %d)", count, id, rn, count, count)
+		}
+	}
+	if count != 2 {
+		t.Fatalf("expected 2 rows, got %d", count)
+	}
+}
+
+func TestSQLDialect_CodexPR6429_CorrelatedExistsAliasScope(t *testing.T) {
+	mgr, cleanup := openTestManager(t)
+	defer cleanup()
+	db := tdbsql.OpenDB(mgr)
+	defer func() { _ = db.Close() }()
+
+	if _, err := db.Exec(`CREATE TABLE t (id INT PRIMARY KEY)`); err != nil {
+		t.Fatalf("create t: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO t (id) VALUES (1), (2)`); err != nil {
+		t.Fatalf("insert t: %v", err)
+	}
+
+	rows, err := db.Query(`SELECT id FROM t WHERE EXISTS (SELECT 1 FROM t x WHERE x.id = t.id - 1) ORDER BY id ASC`)
+	if err != nil {
+		t.Fatalf("correlated self-EXISTS with alias: %v", err)
+	}
+	defer func() { _ = rows.Close() }()
+	var got []int64
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			t.Fatalf("scan: %v", err)
+		}
+		got = append(got, id)
+	}
+	if len(got) != 1 || got[0] != 2 {
+		t.Fatalf("correlated self-EXISTS got %v, want [2]", got)
+	}
+}
+
+func TestSQLDialect_CodexPR6429_CorrelatedExistsScalarAggregate(t *testing.T) {
+	mgr, cleanup := openTestManager(t)
+	defer cleanup()
+	db := tdbsql.OpenDB(mgr)
+	defer func() { _ = db.Close() }()
+
+	if _, err := db.Exec(`CREATE TABLE t (id INT PRIMARY KEY)`); err != nil {
+		t.Fatalf("create t: %v", err)
+	}
+	if _, err := db.Exec(`CREATE TABLE u (id INT PRIMARY KEY)`); err != nil {
+		t.Fatalf("create u: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO t (id) VALUES (1), (2)`); err != nil {
+		t.Fatalf("insert t: %v", err)
+	}
+
+	// Scalar aggregate COUNT(*) without GROUP BY produces 1 row even when u is empty,
+	// so EXISTS must be true for every row of t.
+	rows, err := db.Query(`SELECT id FROM t WHERE EXISTS (SELECT COUNT(*) FROM u WHERE u.id = t.id) ORDER BY id ASC`)
+	if err != nil {
+		t.Fatalf("correlated EXISTS scalar aggregate: %v", err)
+	}
+	var got []int64
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			t.Fatalf("scan: %v", err)
+		}
+		got = append(got, id)
+	}
+	_ = rows.Close()
+	if len(got) != 2 || got[0] != 1 || got[1] != 2 {
+		t.Fatalf("correlated EXISTS scalar aggregate got %v, want [1 2]", got)
+	}
+
+	// NOT EXISTS with scalar aggregate must return 0 rows.
+	rows2, err := db.Query(`SELECT id FROM t WHERE NOT EXISTS (SELECT COUNT(*) FROM u WHERE u.id = t.id)`)
+	if err != nil {
+		t.Fatalf("correlated NOT EXISTS scalar aggregate: %v", err)
+	}
+	if rows2.Next() {
+		t.Fatalf("expected 0 rows for NOT EXISTS (SELECT COUNT(*) ...)")
+	}
+	_ = rows2.Close()
+}
+
+func TestSQLDialect_CodexPR6429_MaterializationMemoryBudget(t *testing.T) {
+	mgr, cleanup := openTestManager(t)
+	defer cleanup()
+
+	if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+		Name: "big_docs",
+		Options: collections.CollectionOptions{
+			DocumentFormat: collections.DocumentFormatJSON,
+		},
+	}); err != nil {
+		t.Fatalf("create big_docs: %v", err)
+	}
+	col, err := mgr.OpenCollection("big_docs")
+	if err != nil {
+		t.Fatalf("open big_docs: %v", err)
+	}
+	payload := strings.Repeat("x", 4096)
+	ids := make([][]byte, 16)
+	docs := make([][]byte, 16)
+	for i := range ids {
+		ids[i] = []byte(fmt.Sprintf("doc-%d", i))
+		docs[i] = []byte(fmt.Sprintf(`{"payload":%q}`, payload))
+	}
+	if _, err := col.InsertBatch(ids, docs); err != nil {
+		t.Fatalf("insert big_docs: %v", err)
+	}
+
+	db := tdbsql.OpenDB(mgr, tdbsql.WithMaxMemoryBytes(512))
+	defer func() { _ = db.Close() }()
+
+	if _, err := db.Query(`SELECT _id, ROW_NUMBER() OVER () FROM big_docs`); !errors.Is(err, query.ErrMemoryLimitExceeded) {
+		t.Fatalf("expected query.ErrMemoryLimitExceeded under tiny MaxMemoryBytes, got %v", err)
+	}
+}
