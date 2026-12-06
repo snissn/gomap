@@ -4,6 +4,8 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+
+	"github.com/snissn/gomap/TreeDB/internal/typedcolumn/pco"
 )
 
 func rawScalarEncodingForColumnType(t ColumnType) Encoding {
@@ -72,10 +74,50 @@ func (b *GranuleBuilder) BuildUint16(values []uint16) (EncodedGranule, error) {
 }
 
 func (b *GranuleBuilder) BuildInt32(values []int32) (EncodedGranule, error) {
+	if b.cfg.Encoding == EncodingPCO {
+		if err := validateRawScalarBuildRows(len(values)); err != nil {
+			return EncodedGranule{}, err
+		}
+		if err := validateCompression(b.cfg.Compression); err != nil {
+			return EncodedGranule{}, fmt.Errorf("typedcolumn: unsupported int32 compression %s", b.cfg.Compression)
+		}
+		raw, err := pco.CompressInt32(b.raw[:0], values, &b.pcoScratch)
+		if err != nil {
+			return EncodedGranule{}, err
+		}
+		b.raw = raw
+		selection, err := admitCompressionInto(b.compressed[:0], raw, EncodingPCO, b.cfg.Compression)
+		if err != nil {
+			return EncodedGranule{}, err
+		}
+		b.compressed = selection.Scratch
+		min, max := minMaxInt32(values)
+		return newEncodedGranule(len(values), int64(min), int64(max), true, EncodingPCO, selection), nil
+	}
 	return b.buildRawInt32(values, EncodingRawInt32, "int32")
 }
 
 func (b *GranuleBuilder) BuildUint32(values []uint32) (EncodedGranule, error) {
+	if b.cfg.Encoding == EncodingPCO {
+		if err := validateRawScalarBuildRows(len(values)); err != nil {
+			return EncodedGranule{}, err
+		}
+		if err := validateCompression(b.cfg.Compression); err != nil {
+			return EncodedGranule{}, fmt.Errorf("typedcolumn: unsupported uint32 compression %s", b.cfg.Compression)
+		}
+		raw, err := pco.CompressUint32(b.raw[:0], values, &b.pcoScratch)
+		if err != nil {
+			return EncodedGranule{}, err
+		}
+		b.raw = raw
+		selection, err := admitCompressionInto(b.compressed[:0], raw, EncodingPCO, b.cfg.Compression)
+		if err != nil {
+			return EncodedGranule{}, err
+		}
+		b.compressed = selection.Scratch
+		min, max := minMaxUint32(values)
+		return newEncodedGranule(len(values), int64(min), int64(max), true, EncodingPCO, selection), nil
+	}
 	return b.buildRawUint32(values, EncodingRawUint32, "uint32", true)
 }
 
@@ -83,22 +125,35 @@ func (b *GranuleBuilder) BuildUint64(values []uint64) (EncodedGranule, error) {
 	if err := validateRawScalarBuildRows(len(values)); err != nil {
 		return EncodedGranule{}, err
 	}
-	if err := validateRawScalarBuildConfig(b.cfg, EncodingRawUint64, "uint64"); err != nil {
-		return EncodedGranule{}, err
+	enc := b.cfg.Encoding
+	if enc == 0 {
+		enc = EncodingRawUint64
 	}
-	raw, err := encodeLittleEndian8Payload(b.raw[:0], values, "uint64")
+	if enc != EncodingRawUint64 && enc != EncodingPCO {
+		return EncodedGranule{}, fmt.Errorf("typedcolumn: uint64 encoding=%s want %s or %s", b.cfg.Encoding, EncodingRawUint64, EncodingPCO)
+	}
+	if err := validateCompression(b.cfg.Compression); err != nil {
+		return EncodedGranule{}, fmt.Errorf("typedcolumn: unsupported uint64 compression %s", b.cfg.Compression)
+	}
+	var raw []byte
+	var err error
+	if enc == EncodingPCO {
+		raw, err = pco.CompressUint64(b.raw[:0], values, &b.pcoScratch)
+	} else {
+		raw, err = encodeLittleEndian8Payload(b.raw[:0], values, "uint64")
+	}
 	if err != nil {
 		return EncodedGranule{}, err
 	}
 	b.raw = raw
-	selection, err := admitCompressionInto(b.compressed[:0], raw, EncodingRawUint64, b.cfg.Compression)
+	selection, err := admitCompressionInto(b.compressed[:0], raw, enc, b.cfg.Compression)
 	if err != nil {
 		return EncodedGranule{}, err
 	}
 	b.compressed = selection.Scratch
 	// The descriptor min/max fields are signed int64, so full-range uint64 cannot
 	// advertise ordered min/max without losing ordering for values above MaxInt64.
-	return newEncodedGranule(len(values), 0, 0, false, EncodingRawUint64, selection), nil
+	return newEncodedGranule(len(values), 0, 0, false, enc, selection), nil
 }
 
 // BuildFloat16Bits stores IEEE binary16 raw uint16 bits without arithmetic
@@ -372,12 +427,15 @@ func (r *GranuleReader) DecodeInt32(g EncodedGranule) ([]int32, error) {
 }
 
 func (r *GranuleReader) DecodeInt32Into(dst []int32, g EncodedGranule) ([]int32, error) {
-	if g.Encoding != EncodingRawInt32 {
+	if g.Encoding != EncodingRawInt32 && g.Encoding != EncodingPCO {
 		return nil, fmt.Errorf("typedcolumn: int32 decode got encoding %d", g.Encoding)
 	}
 	raw, err := r.decompressPayload(g)
 	if err != nil {
 		return nil, err
+	}
+	if g.Encoding == EncodingPCO {
+		return pco.DecompressInt32(dst, raw, g.Rows, &r.pcoScratch)
 	}
 	return DecodeRawInt32Payload(dst, raw, g.Rows)
 }
@@ -392,12 +450,15 @@ func (r *GranuleReader) DecodeUint32(g EncodedGranule) ([]uint32, error) {
 }
 
 func (r *GranuleReader) DecodeUint32Into(dst []uint32, g EncodedGranule) ([]uint32, error) {
-	if g.Encoding != EncodingRawUint32 {
+	if g.Encoding != EncodingRawUint32 && g.Encoding != EncodingPCO {
 		return nil, fmt.Errorf("typedcolumn: uint32 decode got encoding %d", g.Encoding)
 	}
 	raw, err := r.decompressPayload(g)
 	if err != nil {
 		return nil, err
+	}
+	if g.Encoding == EncodingPCO {
+		return pco.DecompressUint32(dst, raw, g.Rows, &r.pcoScratch)
 	}
 	return DecodeRawUint32Payload(dst, raw, g.Rows, "uint32")
 }
@@ -412,12 +473,15 @@ func (r *GranuleReader) DecodeUint64(g EncodedGranule) ([]uint64, error) {
 }
 
 func (r *GranuleReader) DecodeUint64Into(dst []uint64, g EncodedGranule) ([]uint64, error) {
-	if g.Encoding != EncodingRawUint64 {
+	if g.Encoding != EncodingRawUint64 && g.Encoding != EncodingPCO {
 		return nil, fmt.Errorf("typedcolumn: uint64 decode got encoding %d", g.Encoding)
 	}
 	raw, err := r.decompressPayload(g)
 	if err != nil {
 		return nil, err
+	}
+	if g.Encoding == EncodingPCO {
+		return pco.DecompressUint64(dst, raw, g.Rows, &r.pcoScratch)
 	}
 	return DecodeRawUint64Payload(dst, raw, g.Rows)
 }

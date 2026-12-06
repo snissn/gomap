@@ -1007,7 +1007,7 @@ func normalizeColumnDefinition(def ColumnDefinition, defaultCompression Compress
 		if def.Encoding == 0 {
 			def.Encoding = EncodingDeltaVarint
 		}
-		if def.Encoding != EncodingRawInt64 && def.Encoding != EncodingDeltaVarint && def.Encoding != EncodingDoubleDeltaVarint && def.Encoding != EncodingDeltaBitpack && def.Encoding != EncodingNullableInt64 {
+		if def.Encoding != EncodingRawInt64 && def.Encoding != EncodingDeltaVarint && def.Encoding != EncodingDoubleDeltaVarint && def.Encoding != EncodingDeltaBitpack && def.Encoding != EncodingPCO && def.Encoding != EncodingNullableInt64 {
 			return ColumnDefinition{}, fmt.Errorf("typedcolumn: unsupported int64 encoding %s for %s", def.Encoding, def.Name)
 		}
 	case ColumnTypeLowCardinalityCode:
@@ -1028,14 +1028,14 @@ func normalizeColumnDefinition(def ColumnDefinition, defaultCompression Compress
 		if def.Encoding == 0 {
 			def.Encoding = EncodingRawFloat32
 		}
-		if def.Encoding != EncodingRawFloat32 {
+		if def.Encoding != EncodingRawFloat32 && def.Encoding != EncodingPCO {
 			return ColumnDefinition{}, fmt.Errorf("typedcolumn: unsupported float32 encoding %s for %s", def.Encoding, def.Name)
 		}
 	case ColumnTypeFloat64:
 		if def.Encoding == 0 {
 			def.Encoding = EncodingRawFloat64
 		}
-		if def.Encoding != EncodingRawFloat64 {
+		if def.Encoding != EncodingRawFloat64 && def.Encoding != EncodingPCO {
 			return ColumnDefinition{}, fmt.Errorf("typedcolumn: unsupported float64 encoding %s for %s", def.Encoding, def.Name)
 		}
 	case ColumnTypeInt8, ColumnTypeUint8, ColumnTypeInt16, ColumnTypeUint16, ColumnTypeInt32, ColumnTypeUint32, ColumnTypeUint64, ColumnTypeFloat16, ColumnTypeBFloat16:
@@ -1046,7 +1046,8 @@ func normalizeColumnDefinition(def ColumnDefinition, defaultCompression Compress
 		if def.Encoding == 0 {
 			def.Encoding = want
 		}
-		if def.Encoding != want {
+		pcoAllowed := def.Encoding == EncodingPCO && (def.Type == ColumnTypeInt32 || def.Type == ColumnTypeUint32 || def.Type == ColumnTypeUint64)
+		if def.Encoding != want && !pcoAllowed {
 			return ColumnDefinition{}, fmt.Errorf("typedcolumn: unsupported %s encoding %s for %s", def.Type, def.Encoding, def.Name)
 		}
 		if def.FixedWidthElements != 0 {

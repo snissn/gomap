@@ -9,6 +9,7 @@ import (
 	"unsafe"
 
 	"github.com/snissn/compress/s2"
+	"github.com/snissn/gomap/TreeDB/internal/typedcolumn/pco"
 	"github.com/snissn/lz4/v4"
 )
 
@@ -847,7 +848,7 @@ func validateDecodedColumnBlockDescriptor(desc ColumnPartDescriptor, column stri
 			return fmt.Errorf("typedcolumn: descriptor column %s block %d dense raw bytes=%d want %d for %d rows", column, blockIndex, block.RawBytes, maxRawBytes, block.RowCount)
 		}
 	}
-	if columnType == ColumnTypeFloat32 || columnType == ColumnTypeFloat64 || rawScalarWidthForColumnType(columnType) != 0 {
+	if block.Encoding != EncodingPCO && (columnType == ColumnTypeFloat32 || columnType == ColumnTypeFloat64 || rawScalarWidthForColumnType(columnType) != 0) {
 		if block.RawBytes != maxRawBytes {
 			return fmt.Errorf("typedcolumn: descriptor column %s block %d fixed-width raw bytes=%d want %d for %d rows", column, blockIndex, block.RawBytes, maxRawBytes, block.RowCount)
 		}
@@ -955,6 +956,8 @@ func maxDecodedBlockRawBytes(columnType ColumnType, cardinality uint32, fixedWid
 			return checkedMulInt(rows, binary.MaxVarintLen64, "varint bytes")
 		case EncodingDeltaBitpack:
 			return maxDeltaBitpackRawBytesChecked(rows)
+		case EncodingPCO:
+			return pco.MaxEncodedBytesChecked(rows, 8)
 		case EncodingNullableInt64:
 			return maxNullableInt64RawBytes(rows, binary.MaxVarintLen64)
 		default:
@@ -988,11 +991,17 @@ func maxDecodedBlockRawBytes(columnType ColumnType, cardinality uint32, fixedWid
 		}
 		return checkedAddInt(2, rleBytes, "bool raw bytes")
 	case ColumnTypeFloat32:
+		if encoding == EncodingPCO {
+			return pco.MaxEncodedBytesChecked(rows, 4)
+		}
 		if encoding != EncodingRawFloat32 {
 			return 0, fmt.Errorf("unsupported float32 encoding %d", encoding)
 		}
 		return checkedMulInt(rows, 4, "float32 raw bytes")
 	case ColumnTypeFloat64:
+		if encoding == EncodingPCO {
+			return pco.MaxEncodedBytesChecked(rows, 8)
+		}
 		if encoding != EncodingRawFloat64 {
 			return 0, fmt.Errorf("unsupported float64 encoding %d", encoding)
 		}
@@ -1000,6 +1009,9 @@ func maxDecodedBlockRawBytes(columnType ColumnType, cardinality uint32, fixedWid
 	case ColumnTypeInt8, ColumnTypeUint8, ColumnTypeInt16, ColumnTypeUint16, ColumnTypeInt32, ColumnTypeUint32, ColumnTypeUint64, ColumnTypeFloat16, ColumnTypeBFloat16:
 		if fixedWidthElements != 0 {
 			return 0, fmt.Errorf("unsupported %s fixed_width_elements=%d", columnType, fixedWidthElements)
+		}
+		if encoding == EncodingPCO && (columnType == ColumnTypeInt32 || columnType == ColumnTypeUint32 || columnType == ColumnTypeUint64) {
+			return pco.MaxEncodedBytesChecked(rows, rawScalarWidthForColumnType(columnType))
 		}
 		want := rawScalarEncodingForColumnType(columnType)
 		if want == 0 || encoding != want {

@@ -3030,7 +3030,15 @@ header (`bitWidth` uint8 in `0..64` + `minDelta` int64 LE) and
 `ceil(blockRows * bitWidth / 8)` bytes of LSB-first packed unsigned offsets
 `uint64(delta_i - minDelta)` (0 payload bytes when `bitWidth == 0`, unused high
 bits in the final byte must be zero, fail-closed on invalid version, `bitWidth > 64`,
-non-zero padding bits, or truncated/trailing bytes). A non-null scalar
+non-zero padding bits, or truncated/trailing bytes). Numeric typed-column fields
+(`int32`, `uint32`, `int64`, `uint64`, `float32`, `float64`) also support `pco`
+(`EncodingPCO`, Issue `#6459`): a self-contained PCO v1 numeric stream beginning
+with `version = 1` (uint8), `flags` (uint8: low 3 bits `dtype` in `0..5`, bits
+3..5 `mode` in `0..3` for Classic / IntMult / FloatMult / FloatQuant, high 2
+bits must be zero), and `uvarint(rows)` (capped at `MaxRows = 1<<20`), followed
+by mode parameters, optional 1st/2nd-order delta headers, binned 12-bit tANS
+state tables, and bit-packed offsets (fail-closed on version/dtype/row mismatch,
+reserved flag bits, malformed tANS tables, or truncated/trailing bytes). A non-null scalar
 `typed_column_part` field that explicitly sets
 `fixed_width_encoding: "little_endian"` uses an uncompressed native raw
 little-endian payload: `raw_int64` for `int64` (`rows * 8` bytes),
