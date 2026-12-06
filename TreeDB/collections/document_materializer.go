@@ -199,6 +199,7 @@ type CollectionReadView struct {
 	pointRowProjection              *columnPhysicalScanProjection
 	orderedPointRowRefs             bool // ephemeral GetInto and bounded range views avoid a full part lookup map
 	singleRowPointRead              bool // ephemeral single-row GetInto avoids full typed_column_part decode
+	singleRowRetainedObj            map[string]any
 	validatedPointRowRefs           *columnPhysicalScanSnapshotView
 	forceAssetReadAtFallbackForTest bool
 	rlsEnforce                      bool
@@ -1351,8 +1352,8 @@ func (v *CollectionReadView) fetchDocumentPointRowUnresolved(view columnPhysical
 	if err != nil {
 		return columnPhysicalVisibleRow{}, err
 	}
-	if ref.RowIndex < 0 || ref.RowIndex >= len(block.rowOffsets) {
-		return columnPhysicalVisibleRow{}, fmt.Errorf("collections: document row ref for id %q row_index=%d outside physical rows=%d", string(ref.DocumentID), ref.RowIndex, len(block.rowOffsets))
+	if ref.RowIndex < 0 || ref.RowIndex >= block.rowCount() {
+		return columnPhysicalVisibleRow{}, fmt.Errorf("collections: document row ref for id %q row_index=%d outside physical rows=%d", string(ref.DocumentID), ref.RowIndex, block.rowCount())
 	}
 	reader := &columnPhysicalRowReader{view: view, projection: projection}
 	row, err := reader.decodeRowFromBlock(block, ref.RowIndex, ref.RowIndex, scratch)
@@ -1473,6 +1474,7 @@ func (v *CollectionReadView) loadPointRowBlock(view columnPhysicalScanSnapshotVi
 		header:        header,
 		rowOffsets:    rowIndex.offsets,
 		rowEncoding:   rowIndex.rowEncoding,
+		fixedIDStart:  rowIndex.fixedIDStart,
 		fixedIDWidth:  rowIndex.fixedIDWidth,
 		denseIDBase:   rowIndex.denseIDBase,
 		residentBytes: int64(len(raw)),
@@ -1834,7 +1836,11 @@ func (v *CollectionReadView) fetchColumnStoreDocumentsByRowRef(response Document
 			return out, err
 		}
 		var document []byte
-		documentArena, document, err = reconstructColumnDocumentFromVisibleRowValuesProjectedIntoWithResolver(documentArena, cfg, retained[i], row, fullValues, projection, &out.Stats, retainedTemplateResolver)
+		if v.singleRowRetainedObj != nil && len(out.Results) == 1 && cfg.Reconstruction == ColumnReconstructionRetainedPayloadAndColumns {
+			documentArena, document, err = reconstructColumnJSONDocumentFromObjectProjectedInto(documentArena, len(documentArena), cfg, v.singleRowRetainedObj, fullValues, projection, &out.Stats)
+		} else {
+			documentArena, document, err = reconstructColumnDocumentFromVisibleRowValuesProjectedIntoWithResolver(documentArena, cfg, retained[i], row, fullValues, projection, &out.Stats, retainedTemplateResolver)
+		}
 		if err != nil {
 			return out, err
 		}
@@ -1918,9 +1924,24 @@ func (v *CollectionReadView) materializeRetainedTypedDocument(id, retained []byt
 		return document, err
 	}
 	if columnStoreRetainedPayloadUsesSemanticStreamV1(v.catalog.meta.Options.ColumnStore) {
-		retained, err = resolveColumnRetainedPayloadAtSnapshot(v.snapshot, v.catalog, *v.catalog.meta.Options.ColumnStore, retained)
-		if err != nil {
-			return nil, err
+		cfg := *v.catalog.meta.Options.ColumnStore
+		if cfg.Reconstruction == ColumnReconstructionRetainedPayloadAndColumns {
+			retainedObj, ok, err := resolveColumnRetainedPayloadObjectAtSnapshot(v.snapshot, v.catalog, cfg, retained)
+			if err != nil {
+				return nil, err
+			}
+			if ok {
+				prevObj := v.singleRowRetainedObj
+				v.singleRowRetainedObj = retainedObj
+				defer func() {
+					v.singleRowRetainedObj = prevObj
+				}()
+			}
+		} else {
+			retained, err = resolveColumnRetainedPayloadAtSnapshot(v.snapshot, v.catalog, cfg, retained)
+			if err != nil {
+				return nil, err
+			}
 		}
 	}
 	results := [1]DocumentFetchResult{{ID: id, Found: true}}

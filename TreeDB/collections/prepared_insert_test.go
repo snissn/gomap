@@ -400,12 +400,32 @@ func TestPreparedInsertRejectsTypedPrebuildWithoutCredit(t *testing.T) {
 	enableColumnRetainedPlacementCommandWAL(t, dir)
 	d := openColumnRetainedPlacementDB(t, dir, backenddb.Options{})
 	defer func() { _ = d.Close() }()
-	col := createColumnRetainedSemanticStreamCollection(t, d, "events")
-	const rows = 4096
+	cfg := &ColumnStoreConfig{
+		Enabled: true,
+		Columns: []ColumnStoreColumn{
+			{Name: "row_id", Path: "row_id", ValueType: ColumnStoreValueInt64, Owner: TypedStorageOwnerRowAsset},
+			{Name: "kind", Path: "kind", ValueType: ColumnStoreValueString, Owner: TypedStorageOwnerColumnPart, Dictionary: true},
+			{Name: "extra", Path: "extra", ValueType: ColumnStoreValueInt64, Owner: TypedStorageOwnerColumnPart},
+		},
+		RetainedPayload:         ColumnRetainedPayloadNonColumn,
+		RetainedPayloadEncoding: ColumnRetainedPayloadEncodingSemanticStreamV1,
+		Reconstruction:          ColumnReconstructionRetainedPayloadAndColumns,
+	}
+	if _, err := NewCollectionManager(d).CreateCollection(&CollectionMeta{
+		Name: "events",
+		Options: CollectionOptions{
+			DocumentFormat: DocumentFormatJSON,
+			ColumnStore:    cfg,
+		},
+	}); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col := openColumnRetainedPlacementCollection(t, d, "events")
+	const rows = columnRetainedSemanticStreamV1BlockRows
 	ids, documents := make([][]byte, rows), make([][]byte, rows)
 	for i := range ids {
 		ids[i] = []byte(fmt.Sprintf("%08d", i))
-		documents[i] = []byte(fmt.Sprintf(`{"row_id":%d,"kind":"one"}`, i))
+		documents[i] = []byte(fmt.Sprintf(`{"row_id":%d,"kind":"one","extra":%d}`, i, i))
 	}
 	before, applied := d.CommandWALNextLSN(), d.State().AppliedCommandLSN
 	prepared, err := col.PrepareInsertBatchOwned(ids, documents, 32<<20)

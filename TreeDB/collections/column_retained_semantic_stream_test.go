@@ -214,7 +214,16 @@ func TestColumnRetainedSemanticStreamV2ReopenMonotonicBlockIDsAndCompactStorage(
 		return ids
 	}
 
-	// Session 1: ingest 5,000 docs (2 blocks -> IDs 1, 2).
+	blocksPer5k := (5000 + columnRetainedSemanticStreamV1BlockRows - 1) / columnRetainedSemanticStreamV1BlockRows
+	makeSeqIDs := func(n int) []uint64 {
+		out := make([]uint64, n)
+		for i := range out {
+			out[i] = uint64(i + 1)
+		}
+		return out
+	}
+
+	// Session 1: ingest 5,000 docs.
 	ids1, docs1 := makeHeterogeneousSemanticStreamDocs(5000, 0)
 	d, cleanup, col := openDB()
 	if _, err := col.InsertBatch(ids1, docs1); err != nil {
@@ -222,16 +231,17 @@ func TestColumnRetainedSemanticStreamV2ReopenMonotonicBlockIDsAndCompactStorage(
 		t.Fatalf("InsertBatch 1: %v", err)
 	}
 	blockIDs1 := readSideRootBlockIDs(col)
-	if !reflect.DeepEqual(blockIDs1, []uint64{1, 2}) {
+	want1 := makeSeqIDs(blocksPer5k)
+	if !reflect.DeepEqual(blockIDs1, want1) {
 		_ = cleanup()
-		t.Fatalf("session 1 block IDs=%v want [1 2]", blockIDs1)
+		t.Fatalf("session 1 block IDs=%v want %v", blockIDs1, want1)
 	}
 	if err := cleanup(); err != nil {
 		t.Fatalf("Close 1: %v", err)
 	}
 
-	// Session 2 (after reopen): ingest 5,000 more docs (IDs 3, 4),
-	// plus PrepareInsertBatchOwned (ID 5), plus Update (ID 6), then CompactStorage + ValueLogGC.
+	// Session 2 (after reopen): ingest 5,000 more docs,
+	// plus PrepareInsertBatchOwned (+1 block), plus Update (+1 block), then CompactStorage + ValueLogGC.
 	ids2, docs2 := makeHeterogeneousSemanticStreamDocs(5000, 5000)
 	ids3, docs3 := makeHeterogeneousSemanticStreamDocs(200, 10000)
 	d, cleanup, col = openDB()
@@ -240,9 +250,10 @@ func TestColumnRetainedSemanticStreamV2ReopenMonotonicBlockIDsAndCompactStorage(
 		t.Fatalf("InsertBatch 2 after reopen: %v", err)
 	}
 	blockIDs2 := readSideRootBlockIDs(col)
-	if !reflect.DeepEqual(blockIDs2, []uint64{1, 2, 3, 4}) {
+	want2 := makeSeqIDs(blocksPer5k * 2)
+	if !reflect.DeepEqual(blockIDs2, want2) {
 		_ = cleanup()
-		t.Fatalf("session 2 block IDs=%v want [1 2 3 4]", blockIDs2)
+		t.Fatalf("session 2 block IDs=%v want %v", blockIDs2, want2)
 	}
 
 	prepared, err := col.PrepareInsertBatchOwned(ids3, docs3, 2<<30)
@@ -262,9 +273,10 @@ func TestColumnRetainedSemanticStreamV2ReopenMonotonicBlockIDsAndCompactStorage(
 		t.Fatalf("Update after reopen: %v", err)
 	}
 	blockIDs3 := readSideRootBlockIDs(col)
-	if len(blockIDs3) < 6 || blockIDs3[len(blockIDs3)-1] != 6 {
+	wantLastID := uint64(blocksPer5k*2 + 2)
+	if len(blockIDs3) < int(wantLastID) || blockIDs3[len(blockIDs3)-1] != wantLastID {
 		_ = cleanup()
-		t.Fatalf("session 2 post-prepared/update block IDs=%v want monotonic ending at 6", blockIDs3)
+		t.Fatalf("session 2 post-prepared/update block IDs=%v want monotonic ending at %d", blockIDs3, wantLastID)
 	}
 
 	if _, err := col.CompactStorage(ctx, CompactStorageOptions{SyncEachPhase: true}); err != nil {

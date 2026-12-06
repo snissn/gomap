@@ -468,6 +468,14 @@ func reconstructColumnJSONDocumentProjectedIntoWithResolver(arena []byte, cfg Co
 	if err != nil {
 		return arena[:start], nil, err
 	}
+	return reconstructColumnJSONDocumentFromObjectProjectedInto(arena, start, cfg, obj, values, projection, stats)
+}
+
+func reconstructColumnJSONDocumentFromObjectProjectedInto(arena []byte, start int, cfg ColumnStoreConfig, obj map[string]any, values []columnDeclaredValue, projection *documentProjection, stats *DocumentMaterializationStats) ([]byte, []byte, error) {
+	projectionActive := projection.active()
+	if obj == nil {
+		obj = make(map[string]any)
+	}
 	if len(values) != len(cfg.Columns) {
 		return arena[:start], nil, fmt.Errorf("collections: column reconstruction values=%d columns=%d", len(values), len(cfg.Columns))
 	}
@@ -519,6 +527,7 @@ func reconstructColumnJSONDocumentProjectedIntoWithResolver(arena []byte, cfg Co
 			}
 		}
 	}
+	var err error
 	arena, err = marshalColumnReconstructedJSONObjectProjectedInto(arena, cfg, obj, declared, projection, stats)
 	if err != nil {
 		return arena[:start], nil, fmt.Errorf("collections: encode reconstructed column payload: %w", err)

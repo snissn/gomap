@@ -102,14 +102,26 @@ type columnPhysicalRowReaderBlock struct {
 	header        columnPhysicalAssetScanHeader
 	rowOffsets    []int
 	rowEncoding   string
+	fixedIDStart  int
 	fixedIDWidth  int
 	denseIDBase   uint64
 	residentBytes int64
 }
 
+func (b *columnPhysicalRowReaderBlock) rowCount() int {
+	if b == nil {
+		return 0
+	}
+	if b.version == columnPhysicalAssetVersionV7 || b.version == columnPhysicalAssetVersionV8 {
+		return b.header.RowCount
+	}
+	return len(b.rowOffsets)
+}
+
 type columnPhysicalAssetReaderRowIndex struct {
 	offsets      []int
 	rowEncoding  string
+	fixedIDStart int
 	fixedIDWidth int
 	denseIDBase  uint64
 }
@@ -338,8 +350,8 @@ func (r *columnPhysicalRowReader) fetchRow(ordinal int, scratch *columnPhysicalR
 		return columnPhysicalRowReaderRow{}, err
 	}
 	rowIndex := ordinal - rowRange.startOrdinal
-	if rowIndex < 0 || rowIndex >= len(block.rowOffsets) {
-		return columnPhysicalRowReaderRow{}, fmt.Errorf("collections: physical column row index=%d outside block rows=%d", rowIndex, len(block.rowOffsets))
+	if rowIndex < 0 || rowIndex >= block.rowCount() {
+		return columnPhysicalRowReaderRow{}, fmt.Errorf("collections: physical column row index=%d outside block rows=%d", rowIndex, block.rowCount())
 	}
 	return r.decodeRowFromBlock(block, ordinal, rowIndex, scratch)
 }
@@ -433,6 +445,7 @@ func (r *columnPhysicalRowReader) loadBlock(rowRange columnPhysicalRowReaderRang
 		header:       header,
 		rowOffsets:   rowIndex.offsets,
 		rowEncoding:  rowIndex.rowEncoding,
+		fixedIDStart: rowIndex.fixedIDStart,
 		fixedIDWidth: rowIndex.fixedIDWidth,
 		denseIDBase:  rowIndex.denseIDBase,
 	}
@@ -563,12 +576,12 @@ func (r *columnPhysicalRowReader) decodeFixedIDRowFromBlock(block *columnPhysica
 	if block.header.ColumnCount != 0 {
 		return columnPhysicalRowReaderRow{}, fmt.Errorf("column physical asset row encoding %q requires zero columns", columnPhysicalAssetRowEncodingFixedID)
 	}
-	start := block.rowOffsets[rowIndex]
-	end := len(block.raw)
-	if next := rowIndex + 1; next < len(block.rowOffsets) {
-		end = block.rowOffsets[next]
+	if rowIndex < 0 || rowIndex >= block.header.RowCount || block.fixedIDWidth <= 0 {
+		return columnPhysicalRowReaderRow{}, fmt.Errorf("column physical asset fixed row[%d] outside row_count=%d", rowIndex, block.header.RowCount)
 	}
-	if start < 0 || start > end || end > len(block.raw) {
+	start := block.fixedIDStart + rowIndex*block.fixedIDWidth
+	end := start + block.fixedIDWidth
+	if start < block.fixedIDStart || start > end || end > len(block.raw) {
 		return columnPhysicalRowReaderRow{}, fmt.Errorf("column physical asset fixed row[%d] offset range [%d,%d) outside len=%d", rowIndex, start, end, len(block.raw))
 	}
 	scratch.Values = scratch.Values[:0]
@@ -710,23 +723,23 @@ func indexColumnPhysicalAssetReaderFixedIDRows(raw []byte, rowsOffset int, heade
 			return columnPhysicalAssetReaderRowIndex{}, fmt.Errorf("column physical asset fixed id width=%d invalid", idWidth64)
 		}
 		idWidth := int(idWidth64)
-		offsets := make([]int, header.RowCount)
-		for rowIdx := 0; rowIdx < header.RowCount; rowIdx++ {
-			if cur.pos > len(raw) || len(raw)-cur.pos < idWidth {
-				return columnPhysicalAssetReaderRowIndex{}, errors.New("short column physical asset fixed row id block")
-			}
-			offsets[rowIdx] = cur.pos
-			cur.pos += idWidth
+		fixedStart := cur.pos
+		if header.RowCount > 0 && idWidth64 > uint64(maxCollectionInt)/uint64(header.RowCount) {
+			return columnPhysicalAssetReaderRowIndex{}, errors.New("short column physical asset fixed row id block")
+		}
+		needBytes := header.RowCount * idWidth
+		if fixedStart > len(raw) || len(raw)-fixedStart < needBytes {
+			return columnPhysicalAssetReaderRowIndex{}, errors.New("short column physical asset fixed row id block")
 		}
 		if cur.err != nil {
 			return columnPhysicalAssetReaderRowIndex{}, cur.err
 		}
-		if cur.pos != len(raw) {
+		if fixedStart+needBytes != len(raw) {
 			return columnPhysicalAssetReaderRowIndex{}, errors.New("trailing bytes in column physical asset")
 		}
 		return columnPhysicalAssetReaderRowIndex{
-			offsets:      offsets,
 			rowEncoding:  rowEncoding,
+			fixedIDStart: fixedStart,
 			fixedIDWidth: idWidth,
 		}, nil
 	case columnPhysicalAssetRowEncodingDenseIDRange:
@@ -741,7 +754,6 @@ func indexColumnPhysicalAssetReaderFixedIDRows(raw []byte, rowsOffset int, heade
 			return columnPhysicalAssetReaderRowIndex{}, errors.New("trailing bytes in column physical asset")
 		}
 		return columnPhysicalAssetReaderRowIndex{
-			offsets:      make([]int, header.RowCount),
 			rowEncoding:  rowEncoding,
 			fixedIDWidth: 8,
 			denseIDBase:  baseID,

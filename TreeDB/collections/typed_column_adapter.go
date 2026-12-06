@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unsafe"
 
 	"github.com/snissn/gomap/TreeDB/internal/columnsemantics"
 	"github.com/snissn/gomap/TreeDB/internal/mappedresource"
@@ -10982,21 +10983,122 @@ type typedColumnPointDictCacheKey struct {
 	Checksum  uint32
 }
 
+type typedColumnPointBlockLayout struct {
+	descriptor    typedcolumn.ColumnBlockDescriptor
+	granule       typedcolumn.EncodedGranule // Payload is always nil; sliced from raw using payloadOffset/payloadLength.
+	payloadOffset int
+	payloadLength int
+}
+
+type typedColumnPointColumnLayout struct {
+	definition typedcolumn.ColumnDefinition
+	blocks     []typedColumnPointBlockLayout
+}
+
+type typedColumnPointPartLayout struct {
+	schemaVersion uint32
+	rowCount      int
+	rawLen        int
+	columns       map[string]typedColumnPointColumnLayout
+	adapterCols   []typedColumnAdapterColumn
+}
+
+type typedColumnPointReadScratch struct {
+	reader       typedcolumn.GranuleReader
+	singleScalar []columnDeclaredValue
+}
+
+var typedColumnPointReadScratchPool = sync.Pool{
+	New: func() any {
+		return &typedColumnPointReadScratch{}
+	},
+}
+
+func buildTypedColumnPointPartLayout(part *typedcolumn.ColumnPart, raw []byte, adapterCols []typedColumnAdapterColumn) (*typedColumnPointPartLayout, bool) {
+	if part == nil || len(raw) == 0 {
+		return nil, false
+	}
+	rawBase := uintptr(unsafe.Pointer(unsafe.SliceData(raw)))
+	rawEnd := rawBase + uintptr(len(raw))
+	cols := make(map[string]typedColumnPointColumnLayout, len(part.Columns))
+	for name, col := range part.Columns {
+		blocks := make([]typedColumnPointBlockLayout, len(col.Blocks))
+		for i, blk := range col.Blocks {
+			payload := blk.Granule.Payload
+			var off int
+			if len(payload) > 0 {
+				p := uintptr(unsafe.Pointer(unsafe.SliceData(payload)))
+				if p < rawBase || p+uintptr(len(payload)) > rawEnd {
+					return nil, false
+				}
+				off = int(p - rawBase)
+			}
+			g := blk.Granule
+			g.Payload = nil
+			blocks[i] = typedColumnPointBlockLayout{
+				descriptor:    blk.Descriptor,
+				granule:       g,
+				payloadOffset: off,
+				payloadLength: len(payload),
+			}
+		}
+		cols[name] = typedColumnPointColumnLayout{
+			definition: col.Definition,
+			blocks:     blocks,
+		}
+	}
+	copiedCols := make([]typedColumnAdapterColumn, len(adapterCols))
+	copy(copiedCols, adapterCols)
+	return &typedColumnPointPartLayout{
+		schemaVersion: part.Descriptor.SchemaVersion,
+		rowCount:      part.Descriptor.RowCount,
+		rawLen:        len(raw),
+		columns:       cols,
+		adapterCols:   copiedCols,
+	}, true
+}
+
+func (b typedColumnPointBlockLayout) granuleForRaw(raw []byte) (typedcolumn.EncodedGranule, error) {
+	g := b.granule
+	if b.payloadLength > 0 {
+		end := b.payloadOffset + b.payloadLength
+		if b.payloadOffset < 0 || end > len(raw) {
+			return typedcolumn.EncodedGranule{}, fmt.Errorf("collections: cached typed-column block payload [%d:%d] outside raw len=%d", b.payloadOffset, end, len(raw))
+		}
+		g.Payload = raw[b.payloadOffset:end]
+	}
+	return g, nil
+}
+
+func findTypedColumnPointBlockForRow(blocks []typedColumnPointBlockLayout, row int) int {
+	idx := sort.Search(len(blocks), func(i int) bool {
+		d := blocks[i].descriptor
+		return row < d.FirstRow || row-d.FirstRow < d.RowCount
+	})
+	if idx == len(blocks) || row < blocks[idx].descriptor.FirstRow {
+		return -1
+	}
+	return idx
+}
+
 type typedColumnPointDictCacheEntry struct {
 	valuesByCode map[string][]string
 	approxBytes  int64
 }
 
 // typedColumnPointDictCache caches immutable ValuesByCode string dictionaries
-// for repeated single-row point reads against the same verified typed_column_part
-// asset. It uses 2-hit admission so a one-off cold touch pays only the single-code
-// lookup, while repeated point reads against a part resolve codes in O(1).
+// and parsed immutable part layouts for repeated single-row point reads against
+// the same verified typed_column_part asset. It uses 2-hit admission for
+// dictionaries so a one-off cold touch pays only the single-code lookup, while
+// repeated point reads against a part resolve codes and block offsets in O(1).
 type typedColumnPointDictCache struct {
 	mu                sync.RWMutex
 	seenOnce          map[typedColumnPointDictCacheKey]struct{}
 	inFlight          map[typedColumnPointDictCacheKey]struct{}
 	oversized         map[typedColumnPointDictCacheKey]struct{}
 	metadataValidated map[typedColumnPointDictCacheKey]struct{}
+	layouts           map[typedColumnPointDictCacheKey]*typedColumnPointPartLayout
+	layoutOrder       []typedColumnPointDictCacheKey
 	entries           map[typedColumnPointDictCacheKey]*typedColumnPointDictCacheEntry
 	order             []typedColumnPointDictCacheKey
 	approxBytes       int64
@@ -11014,10 +11116,43 @@ func (c *Collection) ensureTypedColumnPointDictCache() *typedColumnPointDictCach
 			inFlight:          make(map[typedColumnPointDictCacheKey]struct{}, typedColumnPointDictCacheMaxEntries),
 			oversized:         make(map[typedColumnPointDictCacheKey]struct{}, typedColumnPointDictCacheMaxEntries),
 			metadataValidated: make(map[typedColumnPointDictCacheKey]struct{}, typedColumnPointDictCacheMaxEntries*2),
+			layouts:           make(map[typedColumnPointDictCacheKey]*typedColumnPointPartLayout, typedColumnPointDictCacheMaxEntries),
 			entries:           make(map[typedColumnPointDictCacheKey]*typedColumnPointDictCacheEntry, typedColumnPointDictCacheMaxEntries),
 		}
 	}
 	return c.typedColumnPointDicts
+}
+
+func (dc *typedColumnPointDictCache) lookupLayout(key typedColumnPointDictCacheKey, rawLen int) *typedColumnPointPartLayout {
+	if dc == nil {
+		return nil
+	}
+	dc.mu.RLock()
+	layout := dc.layouts[key]
+	dc.mu.RUnlock()
+	if layout != nil && layout.rawLen == rawLen {
+		return layout
+	}
+	return nil
+}
+
+func (dc *typedColumnPointDictCache) storeLayout(key typedColumnPointDictCacheKey, layout *typedColumnPointPartLayout) {
+	if dc == nil || layout == nil {
+		return
+	}
+	dc.mu.Lock()
+	defer dc.mu.Unlock()
+	if _, exists := dc.layouts[key]; exists {
+		return
+	}
+	for len(dc.layoutOrder) > 0 && len(dc.layouts) >= typedColumnPointDictCacheMaxEntries {
+		evict := dc.layoutOrder[0]
+		copy(dc.layoutOrder, dc.layoutOrder[1:])
+		dc.layoutOrder = dc.layoutOrder[:len(dc.layoutOrder)-1]
+		delete(dc.layouts, evict)
+	}
+	dc.layouts[key] = layout
+	dc.layoutOrder = append(dc.layoutOrder, key)
 }
 
 func (dc *typedColumnPointDictCache) isMetadataValidated(key typedColumnPointDictCacheKey) bool {
@@ -11163,55 +11298,110 @@ func typedColumnPartPointValuesFromBytesWithDictCache(
 	dst []columnDeclaredValue,
 	dictCache *typedColumnPointDictCache,
 ) ([]columnDeclaredValue, bool, error) {
-	image, err := typedcolumn.ParseColumnPartImage(raw)
-	if err != nil {
-		return nil, true, err
-	}
-	part, err := typedcolumn.ColumnPartFromImageWithOptions(image, typedcolumn.ColumnPartImageReadOptions{
-		IncludeRowLocators:       false,
-		ValidateRowLocators:      false,
-		IncludeAggregateMetadata: false,
-	})
-	if err != nil {
-		return nil, true, err
-	}
-	columns, err := typedColumnAdapterColumnsForFieldsWithOptions(opts.Fields, opts)
-	if err != nil {
-		return nil, true, err
-	}
-	if err := validateTypedColumnAdapterImageSchema(part, columns, opts.SchemaVersion); err != nil {
-		return nil, true, err
-	}
-	applyTypedColumnAdapterStoredDefinitions(columns, part)
 	dictKey, hasKey := typedColumnPointDictKeyForRef(ref)
-	if !hasKey || dictCache == nil || !dictCache.isMetadataValidated(dictKey) {
-		decodedMeta, err := image.DictionariesForModes(map[string]typedcolumn.DictionaryDecodeMode{
-			typedColumnAdapterMetadataDictionary: {Forward: true},
+	var layout *typedColumnPointPartLayout
+	if hasKey && dictCache != nil && dictCache.isMetadataValidated(dictKey) {
+		layout = dictCache.lookupLayout(dictKey, len(raw))
+	}
+
+	var image typedcolumn.ColumnPartImage
+	var hasImage bool
+	var part *typedcolumn.ColumnPart
+	var columns []typedColumnAdapterColumn
+	var err error
+
+	if layout != nil && len(layout.adapterCols) == len(opts.Fields) && (opts.SchemaVersion == 0 || layout.schemaVersion == opts.SchemaVersion) {
+		match := true
+		for i, f := range opts.Fields {
+			if layout.adapterCols[i].Field != f {
+				match = false
+				break
+			}
+		}
+		if match {
+			columns = layout.adapterCols
+		} else {
+			layout = nil
+		}
+	} else {
+		layout = nil
+	}
+
+	if layout == nil {
+		columns, err = typedColumnAdapterColumnsForFieldsWithOptions(opts.Fields, opts)
+		if err != nil {
+			return nil, true, err
+		}
+		image, err = typedcolumn.ParseColumnPartImage(raw)
+		if err != nil {
+			return nil, true, err
+		}
+		hasImage = true
+		part, err = typedcolumn.ColumnPartFromImageWithOptions(image, typedcolumn.ColumnPartImageReadOptions{
+			IncludeRowLocators:       false,
+			ValidateRowLocators:      false,
+			IncludeAggregateMetadata: false,
 		})
 		if err != nil {
 			return nil, true, err
 		}
-		if err := validateTypedColumnAdapterMetadata(decodedMeta.Forward, columns); err != nil {
+		if err := validateTypedColumnAdapterImageSchema(part, columns, opts.SchemaVersion); err != nil {
 			return nil, true, err
 		}
-		if hasKey && dictCache != nil {
-			dictCache.markMetadataValidated(dictKey)
+		applyTypedColumnAdapterStoredDefinitions(columns, part)
+		if !hasKey || dictCache == nil || !dictCache.isMetadataValidated(dictKey) {
+			decodedMeta, err := image.DictionariesForModes(map[string]typedcolumn.DictionaryDecodeMode{
+				typedColumnAdapterMetadataDictionary: {Forward: true},
+			})
+			if err != nil {
+				return nil, true, err
+			}
+			if err := validateTypedColumnAdapterMetadata(decodedMeta.Forward, columns); err != nil {
+				return nil, true, err
+			}
+			if hasKey && dictCache != nil {
+				dictCache.markMetadataValidated(dictKey)
+			}
+		}
+		if built, ok := buildTypedColumnPointPartLayout(part, raw, columns); ok {
+			layout = built
+			if hasKey && dictCache != nil {
+				dictCache.storeLayout(dictKey, built)
+			}
 		}
 	}
+
 	if selected != nil && len(selected) != len(columns) {
 		return nil, true, fmt.Errorf("collections: typed-column point reconstruction projection columns=%d want %d", len(selected), len(columns))
 	}
-	totalRows := part.Descriptor.RowCount
+	var totalRows int
+	if layout != nil {
+		totalRows = layout.rowCount
+	} else {
+		totalRows = part.Descriptor.RowCount
+	}
 	if primaryID < 0 || primaryID >= totalRows {
 		return nil, true, fmt.Errorf("collections: typed-column reconstruction row=%d outside rows=%d", primaryID, totalRows)
 	}
-	primaryCol, ok := part.Columns[typedColumnAdapterPrimaryIDColumn]
-	if !ok {
-		return nil, true, fmt.Errorf("collections: typed-column point reconstruction missing primary-id column %q", typedColumnAdapterPrimaryIDColumn)
-	}
 
-	var reader typedcolumn.GranuleReader
-	partRow, err := findTypedColumnPartRowByPrimaryID(&reader, primaryCol, totalRows, primaryID)
+	scratch := typedColumnPointReadScratchPool.Get().(*typedColumnPointReadScratch)
+	defer typedColumnPointReadScratchPool.Put(scratch)
+	reader := &scratch.reader
+
+	var partRow int
+	if layout != nil {
+		primaryCol, ok := layout.columns[typedColumnAdapterPrimaryIDColumn]
+		if !ok {
+			return nil, true, fmt.Errorf("collections: typed-column point reconstruction missing primary-id column %q", typedColumnAdapterPrimaryIDColumn)
+		}
+		partRow, err = findTypedColumnPointPartRowByPrimaryID(reader, primaryCol, raw, totalRows, primaryID)
+	} else {
+		primaryCol, ok := part.Columns[typedColumnAdapterPrimaryIDColumn]
+		if !ok {
+			return nil, true, fmt.Errorf("collections: typed-column point reconstruction missing primary-id column %q", typedColumnAdapterPrimaryIDColumn)
+		}
+		partRow, err = findTypedColumnPartRowByPrimaryID(reader, primaryCol, totalRows, primaryID)
+	}
 	if err != nil {
 		return nil, true, err
 	}
@@ -11224,57 +11414,85 @@ func typedColumnPartPointValuesFromBytesWithDictCache(
 		clear(out)
 	}
 
+	var cachedDict *typedColumnPointDictCacheEntry
+	if hasKey && dictCache != nil {
+		cachedDict = dictCache.lookup(dictKey)
+	}
 	var dictCodes map[string]int64
 	var dictIndices []int
-	var nullableVals []int64
-	var nullableNulls []bool
-	var nullableDefaults []bool
 	var singleRow [1]int
 	singleRow[0] = partRow
-	var singleScalar []columnDeclaredValue
 
 	for i, col := range columns {
 		if selected != nil && !selected[i] {
 			continue
 		}
-		partCol, ok := part.Columns[col.Definition.Name]
-		if !ok {
-			return nil, true, fmt.Errorf("collections: typed-column adapter missing column %q", col.Definition.Name)
+		var blockDesc typedcolumn.ColumnBlockDescriptor
+		var blockGranule typedcolumn.EncodedGranule
+		var colDef typedcolumn.ColumnDefinition
+		var blockIdx int
+		if layout != nil {
+			partCol, ok := layout.columns[col.Definition.Name]
+			if !ok {
+				return nil, true, fmt.Errorf("collections: typed-column adapter missing column %q", col.Definition.Name)
+			}
+			colDef = partCol.definition
+			blockIdx = findTypedColumnPointBlockForRow(partCol.blocks, partRow)
+			if blockIdx < 0 {
+				return nil, true, fmt.Errorf("collections: typed-column adapter row %d outside column %q blocks", partRow, col.Definition.Name)
+			}
+			blk := partCol.blocks[blockIdx]
+			blockDesc = blk.descriptor
+			blockGranule, err = blk.granuleForRaw(raw)
+			if err != nil {
+				return nil, true, err
+			}
+		} else {
+			partCol, ok := part.Columns[col.Definition.Name]
+			if !ok {
+				return nil, true, fmt.Errorf("collections: typed-column adapter missing column %q", col.Definition.Name)
+			}
+			colDef = partCol.Definition
+			blockIdx = findTypedColumnBlockForRow(partCol.Blocks, partRow)
+			if blockIdx < 0 {
+				return nil, true, fmt.Errorf("collections: typed-column adapter row %d outside column %q blocks", partRow, col.Definition.Name)
+			}
+			blockDesc = partCol.Blocks[blockIdx].Descriptor
+			blockGranule = partCol.Blocks[blockIdx].Granule
 		}
-		blockIdx := findTypedColumnBlockForRow(partCol.Blocks, partRow)
-		if blockIdx < 0 {
-			return nil, true, fmt.Errorf("collections: typed-column adapter row %d outside column %q blocks", partRow, col.Definition.Name)
-		}
-		block := partCol.Blocks[blockIdx]
-		local := partRow - block.Descriptor.FirstRow
+		local := partRow - blockDesc.FirstRow
 
 		if col.Field.Nullable {
-			if partCol.Definition.Encoding != typedcolumn.EncodingNullableInt64 {
+			if colDef.Encoding != typedcolumn.EncodingNullableInt64 {
 				return nil, false, nil
 			}
-			var err error
-			nullableVals, nullableNulls, nullableDefaults, err = reader.DecodeNullableInt64Into(
-				nullableVals[:0], nullableNulls[:0], nullableDefaults[:0], block.Granule,
-			)
+			v, isNull, isDefault, err := reader.DecodeNullableInt64At(blockGranule, local)
 			if err != nil {
 				return nil, true, fmt.Errorf("collections: typed-column adapter nullable column %q block %d: %w", col.Definition.Name, blockIdx, err)
 			}
-			if len(nullableVals) != block.Descriptor.RowCount || len(nullableNulls) != block.Descriptor.RowCount || len(nullableDefaults) != block.Descriptor.RowCount {
-				return nil, true, fmt.Errorf("collections: typed-column adapter nullable column %q block %d decoded rows mismatch", col.Definition.Name, blockIdx)
-			}
 			switch {
-			case nullableNulls[local]:
+			case isNull:
 				out[i] = columnDeclaredValue{Type: col.Field.ValueType, Present: true, Null: true}
-			case nullableDefaults[local]:
+			case isDefault:
 				out[i] = columnDeclaredValue{Type: col.Field.ValueType, Present: false, Null: true}
 			case col.Field.ValueType == ColumnStoreValueString:
+				if cachedDict != nil {
+					if vals, ok := cachedDict.valuesByCode[col.Definition.Name]; ok && v >= 0 && v < int64(len(vals)) {
+						out[i] = columnDeclaredValue{
+							Type:    ColumnStoreValueString,
+							Present: true,
+							String:  vals[v],
+						}
+						continue
+					}
+				}
 				if dictCodes == nil {
 					dictCodes = make(map[string]int64, len(columns))
 				}
-				dictCodes[col.Definition.Name] = nullableVals[local]
+				dictCodes[col.Definition.Name] = v
 				dictIndices = append(dictIndices, i)
 			default:
-				val, err := decodeTypedColumnAdapterValue(col, nullableVals[local])
+				val, err := decodeTypedColumnAdapterValue(col, v)
 				if err != nil {
 					return nil, true, fmt.Errorf("collections: typed-column adapter row %d column %q: %w", partRow, col.Definition.Name, err)
 				}
@@ -11286,7 +11504,24 @@ func typedColumnPartPointValuesFromBytesWithDictCache(
 		if col.Field.ValueType == ColumnStoreValueFloat32Vector &&
 			col.Definition.Encoding == typedcolumn.EncodingRawFloat32Vector &&
 			col.Definition.Compression == typedcolumn.CompressionNone {
-			vec, err := typedColumnPointFloat32Vector(partCol, partRow)
+			if part == nil {
+				if !hasImage {
+					image, err = typedcolumn.ParseColumnPartImage(raw)
+					if err != nil {
+						return nil, true, err
+					}
+					hasImage = true
+				}
+				part, err = typedcolumn.ColumnPartFromImageWithOptions(image, typedcolumn.ColumnPartImageReadOptions{
+					IncludeRowLocators:       false,
+					ValidateRowLocators:      false,
+					IncludeAggregateMetadata: false,
+				})
+				if err != nil {
+					return nil, true, err
+				}
+			}
+			vec, err := typedColumnPointFloat32Vector(part.Columns[col.Definition.Name], partRow)
 			if err != nil {
 				return nil, true, err
 			}
@@ -11295,40 +11530,47 @@ func typedColumnPartPointValuesFromBytesWithDictCache(
 		}
 
 		if typedColumnAdapterPrimitiveScalarColumnType(col.Definition.Type) {
-			singleScalar = singleScalar[:0]
-			if err := appendPrimitiveScalarSelectedBlockValues(&singleScalar, &reader, col, block, blockIdx, singleRow[:]); err != nil {
+			scratch.singleScalar = scratch.singleScalar[:0]
+			blk := typedcolumn.ColumnBlock{Descriptor: blockDesc, Granule: blockGranule}
+			if err := appendPrimitiveScalarSelectedBlockValues(&scratch.singleScalar, reader, col, blk, blockIdx, singleRow[:]); err != nil {
 				return nil, true, err
 			}
-			if len(singleScalar) != 1 {
-				return nil, true, fmt.Errorf("collections: typed-column adapter column %q decoded %d rows want 1", col.Definition.Name, len(singleScalar))
+			if len(scratch.singleScalar) != 1 {
+				return nil, true, fmt.Errorf("collections: typed-column adapter column %q decoded %d rows want 1", col.Definition.Name, len(scratch.singleScalar))
 			}
-			out[i] = singleScalar[0]
+			out[i] = scratch.singleScalar[0]
 			continue
 		}
 
 		switch col.Field.ValueType {
 		case ColumnStoreValueString, ColumnStoreValueInt64, ColumnStoreValueBool, ColumnStoreValueFloat32, ColumnStoreValueDouble:
-			if partCol.Definition.Type != typedcolumn.ColumnTypeInt64 &&
-				partCol.Definition.Type != typedcolumn.ColumnTypeLowCardinalityCode &&
-				partCol.Definition.Type != typedcolumn.ColumnTypeBool {
+			if colDef.Type != typedcolumn.ColumnTypeInt64 &&
+				colDef.Type != typedcolumn.ColumnTypeLowCardinalityCode &&
+				colDef.Type != typedcolumn.ColumnTypeBool {
 				return nil, false, nil
 			}
-			scan, err := part.NewScanner().ScanProjectedRows([]string{col.Definition.Name}, singleRow[:])
+			encodedVal, err := reader.DecodeInt64At(blockGranule, local)
 			if err != nil {
-				return nil, true, err
-			}
-			encoded := scan.Columns[col.Definition.Name]
-			if len(encoded) != 1 {
-				return nil, true, fmt.Errorf("collections: typed-column adapter column %q decoded %d rows want 1", col.Definition.Name, len(encoded))
+				return nil, true, fmt.Errorf("collections: typed-column adapter column %q block %d: %w", col.Definition.Name, blockIdx, err)
 			}
 			if col.Field.ValueType == ColumnStoreValueString {
+				if cachedDict != nil {
+					if vals, ok := cachedDict.valuesByCode[col.Definition.Name]; ok && encodedVal >= 0 && encodedVal < int64(len(vals)) {
+						out[i] = columnDeclaredValue{
+							Type:    ColumnStoreValueString,
+							Present: true,
+							String:  vals[encodedVal],
+						}
+						continue
+					}
+				}
 				if dictCodes == nil {
 					dictCodes = make(map[string]int64, len(columns))
 				}
-				dictCodes[col.Definition.Name] = encoded[0]
+				dictCodes[col.Definition.Name] = encodedVal
 				dictIndices = append(dictIndices, i)
 			} else {
-				val, err := decodeTypedColumnAdapterValue(col, encoded[0])
+				val, err := decodeTypedColumnAdapterValue(col, encodedVal)
 				if err != nil {
 					return nil, true, fmt.Errorf("collections: typed-column adapter row %d column %q: %w", partRow, col.Definition.Name, err)
 				}
@@ -11363,6 +11605,13 @@ func typedColumnPartPointValuesFromBytesWithDictCache(
 			if allResolved {
 				return out, true, nil
 			}
+		}
+		if !hasImage {
+			image, err = typedcolumn.ParseColumnPartImage(raw)
+			if err != nil {
+				return nil, true, err
+			}
+			hasImage = true
 		}
 		if hasKey && dictCache != nil && dictCache.markSeenAndShouldAdmit(dictKey) {
 			modes := make(map[string]typedcolumn.DictionaryDecodeMode, len(columns))
@@ -11418,6 +11667,48 @@ func typedColumnPartPointValuesFromBytesWithDictCache(
 	return out, true, nil
 }
 
+func findTypedColumnPointPartRowByPrimaryID(
+	reader *typedcolumn.GranuleReader,
+	primaryCol typedColumnPointColumnLayout,
+	raw []byte,
+	totalRows int,
+	primaryID int,
+) (int, error) {
+	target := int64(primaryID)
+	foundRow := -1
+
+	for _, blk := range primaryCol.blocks {
+		if blk.granule.HasMinMax && (target < blk.granule.Min || target > blk.granule.Max) {
+			continue
+		}
+		g, err := blk.granuleForRaw(raw)
+		if err != nil {
+			return -1, err
+		}
+		local, dup, err := reader.FindInt64Row(g, target)
+		if err != nil {
+			return -1, err
+		}
+		if dup {
+			return -1, fmt.Errorf("collections: typed-column reconstruction duplicate primary_id=%d", primaryID)
+		}
+		if local >= 0 {
+			partRow := blk.descriptor.FirstRow + local
+			if partRow < 0 || partRow >= totalRows {
+				return -1, fmt.Errorf("collections: typed-column primary-id=%d mapped to out-of-range row=%d", primaryID, partRow)
+			}
+			if foundRow >= 0 {
+				return -1, fmt.Errorf("collections: typed-column reconstruction duplicate primary_id=%d", primaryID)
+			}
+			foundRow = partRow
+		}
+	}
+	if foundRow >= 0 {
+		return foundRow, nil
+	}
+	return -1, fmt.Errorf("collections: typed-column reconstruction missing primary_id=%d", primaryID)
+}
+
 func findTypedColumnBlockForRow(blocks []typedcolumn.ColumnBlock, row int) int {
 	idx := sort.Search(len(blocks), func(i int) bool {
 		d := blocks[i].Descriptor
@@ -11436,34 +11727,30 @@ func findTypedColumnPartRowByPrimaryID(
 	primaryID int,
 ) (int, error) {
 	target := int64(primaryID)
-	var ids []int64
 	foundRow := -1
 
 	// Scan only blocks whose [Min, Max] range can contain target, rejecting any
 	// duplicate primary_id identically to the full-part locator builder.
-	for blockIdx, block := range primaryCol.Blocks {
+	for _, block := range primaryCol.Blocks {
 		if block.Granule.HasMinMax && (target < block.Granule.Min || target > block.Granule.Max) {
 			continue
 		}
-		var err error
-		ids, err = reader.DecodeInt64Into(ids[:0], block.Granule)
+		local, dup, err := reader.FindInt64Row(block.Granule, target)
 		if err != nil {
 			return -1, err
 		}
-		if len(ids) != block.Descriptor.RowCount {
-			return -1, fmt.Errorf("collections: typed-column primary-id block %d decoded rows=%d want %d", blockIdx, len(ids), block.Descriptor.RowCount)
+		if dup {
+			return -1, fmt.Errorf("collections: typed-column reconstruction duplicate primary_id=%d", primaryID)
 		}
-		for i, v := range ids {
-			if v == target {
-				partRow := block.Descriptor.FirstRow + i
-				if partRow < 0 || partRow >= totalRows {
-					return -1, fmt.Errorf("collections: typed-column primary-id=%d mapped to out-of-range row=%d", primaryID, partRow)
-				}
-				if foundRow >= 0 {
-					return -1, fmt.Errorf("collections: typed-column reconstruction duplicate primary_id=%d", primaryID)
-				}
-				foundRow = partRow
+		if local >= 0 {
+			partRow := block.Descriptor.FirstRow + local
+			if partRow < 0 || partRow >= totalRows {
+				return -1, fmt.Errorf("collections: typed-column primary-id=%d mapped to out-of-range row=%d", primaryID, partRow)
 			}
+			if foundRow >= 0 {
+				return -1, fmt.Errorf("collections: typed-column reconstruction duplicate primary_id=%d", primaryID)
+			}
+			foundRow = partRow
 		}
 	}
 	if foundRow >= 0 {
