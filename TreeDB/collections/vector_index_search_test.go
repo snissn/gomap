@@ -367,20 +367,6 @@ func TestSameCollectionMetaScalarU8LegacyCalibrationIdentity2842(t *testing.T) {
 	explicitLegacy.VectorIndexes = copyVectorIndexDefinitions(base.VectorIndexes)
 	explicitLegacy.VectorIndexes[0].QuantizedIndexes[0].ScalarU8Calibration = &ScalarU8CalibrationConfig{Mode: ScalarU8CalibrationModeLegacy}
 
-	for _, other := range []struct {
-		name string
-		meta CollectionMeta
-	}{
-		{name: "empty", meta: explicitEmpty},
-		{name: "legacy", meta: explicitLegacy},
-	} {
-		t.Run(other.name, func(t *testing.T) {
-			if !sameCollectionMeta(base, other.meta) || !sameCollectionMeta(other.meta, base) {
-				t.Fatalf("sameCollectionMeta omitted vs explicit %s scalar_u8_calibration = false", other.name)
-			}
-		})
-	}
-
 	alpha := base
 	alpha.VectorIndexes = copyVectorIndexDefinitions(base.VectorIndexes)
 	alpha.VectorIndexes[0].QuantizedIndexes[0].ScalarU8Calibration = &ScalarU8CalibrationConfig{
@@ -390,8 +376,23 @@ func TestSameCollectionMetaScalarU8LegacyCalibrationIdentity2842(t *testing.T) {
 			Name: ScalarU8AlphaPolicyMaxAbs,
 		},
 	}
-	if sameCollectionMeta(base, alpha) {
-		t.Fatal("sameCollectionMeta omitted vs per_granule_alpha scalar_u8_calibration = true")
+
+	for _, other := range []struct {
+		name string
+		meta CollectionMeta
+	}{
+		{name: "empty", meta: explicitEmpty},
+		{name: "per_granule_alpha", meta: alpha},
+	} {
+		t.Run(other.name, func(t *testing.T) {
+			if !sameCollectionMeta(base, other.meta) || !sameCollectionMeta(other.meta, base) {
+				t.Fatalf("sameCollectionMeta omitted vs explicit %s scalar_u8_calibration = false", other.name)
+			}
+		})
+	}
+
+	if sameCollectionMeta(base, explicitLegacy) || sameCollectionMeta(explicitLegacy, base) {
+		t.Fatal("sameCollectionMeta omitted vs explicit legacy scalar_u8_calibration = true")
 	}
 }
 
@@ -615,7 +616,7 @@ func TestSearchVectorIndexQuantizedOnlyAndRerankSupported1926(t *testing.T) {
 		t.Fatalf("OpenCollection reopen: %v", err)
 	}
 	reopenedMeta := reopenedCol.Meta()
-	if got := reopenedMeta.VectorIndexes[0].QuantizedIndexes; len(got) != 1 || got[0] != def.QuantizedIndexes[0] {
+	if got := reopenedMeta.VectorIndexes[0].QuantizedIndexes; len(got) != 1 || !quantizedVectorIndexDefinitionValuesEqual(got[0], def.QuantizedIndexes[0]) {
 		t.Fatalf("reopened QuantizedIndexes=%+v want %+v", got, def.QuantizedIndexes)
 	}
 }
@@ -1048,7 +1049,7 @@ func TestSearchVectorIndexWithBufferQuantizedOnlyAndRerank2415(t *testing.T) {
 		{id: "doc-d", vector: []float32{0, 0, 1}},
 		{id: "doc-e", vector: []float32{0.4, 0.6, 0}},
 	}
-	_, d, col, def := openColumnGraphQuantizedGuardrailTestCollection1926(t, rows)
+	_, d, col, def := openColumnGraphLegacyQuantizedGuardrailTestCollection1926(t, rows)
 	defer func() { _ = d.Close() }()
 	if _, err := col.RebuildVectorIndex(def.Name); err != nil {
 		t.Fatalf("RebuildVectorIndex: %v", err)
@@ -1406,7 +1407,7 @@ func TestSearchVectorIndexWithBufferScalarU8PreparedReadersShareQuantizedAsset26
 				{id: "doc-d", vector: []float32{0, 0, 1}},
 				{id: "doc-e", vector: []float32{0.4, 0.6, 0}},
 			}
-			_, d, col, def := openColumnGraphQuantizedGuardrailTestCollection1926(t, rows)
+			_, d, col, def := openColumnGraphLegacyQuantizedGuardrailTestCollection1926(t, rows)
 			defer func() { _ = d.Close() }()
 			if _, err := col.RebuildVectorIndex(def.Name); err != nil {
 				t.Fatalf("RebuildVectorIndex: %v", err)
@@ -1684,7 +1685,7 @@ func TestSearchVectorIndexWithBufferScalarU8PreparedTraversalPackRouteWhenAdjace
 		{id: "doc-d", vector: []float32{0, 0, 1}},
 		{id: "doc-e", vector: []float32{0.4, 0.6, 0}},
 	}
-	_, d, col, def := openColumnGraphQuantizedGuardrailTestCollection1926(t, rows)
+	_, d, col, def := openColumnGraphLegacyQuantizedGuardrailTestCollection1926(t, rows)
 	defer func() { _ = d.Close() }()
 	if _, err := col.RebuildVectorIndex(def.Name); err != nil {
 		t.Fatalf("RebuildVectorIndex: %v", err)

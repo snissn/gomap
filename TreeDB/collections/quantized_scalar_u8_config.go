@@ -176,7 +176,7 @@ func scalarU8CalibrationConfigClone(in *ScalarU8CalibrationConfig) *ScalarU8Cali
 }
 
 func scalarU8CalibrationConfigEqual(a, b *ScalarU8CalibrationConfig) bool {
-	if scalarU8CalibrationConfigLegacyEquivalent(a) && scalarU8CalibrationConfigLegacyEquivalent(b) {
+	if scalarU8CalibrationConfigDefaultEquivalent(a) && scalarU8CalibrationConfigDefaultEquivalent(b) {
 		return true
 	}
 	return scalarU8CalibrationConfigStrictEqual(a, b)
@@ -189,13 +189,16 @@ func scalarU8CalibrationConfigStrictEqual(a, b *ScalarU8CalibrationConfig) bool 
 	return *a == *b
 }
 
-func scalarU8CalibrationConfigLegacyEquivalent(cfg *ScalarU8CalibrationConfig) bool {
+func scalarU8CalibrationConfigDefaultEquivalent(cfg *ScalarU8CalibrationConfig) bool {
 	if cfg == nil {
 		return true
 	}
-	return (cfg.Mode == "" || cfg.Mode == ScalarU8CalibrationModeLegacy) &&
-		cfg.Grouping == "" &&
-		scalarU8AlphaPolicyZero(cfg.AlphaPolicy)
+	if cfg.Mode == "" && cfg.Grouping == "" && scalarU8AlphaPolicyZero(cfg.AlphaPolicy) {
+		return true
+	}
+	return cfg.Mode == ScalarU8CalibrationModePerGranuleAlpha &&
+		(cfg.Grouping == "" || cfg.Grouping == ScalarU8CalibrationGroupingStorageLayoutGranule) &&
+		(scalarU8AlphaPolicyZero(cfg.AlphaPolicy) || cfg.AlphaPolicy == ScalarU8AlphaPolicy{Name: ScalarU8AlphaPolicyMaxAbs})
 }
 
 func scalarU8CalibrationMode(q QuantizedVectorIndexDefinition) ScalarU8CalibrationMode {
