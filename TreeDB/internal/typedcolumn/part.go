@@ -1063,10 +1063,14 @@ func normalizeColumnDefinition(def ColumnDefinition, defaultCompression Compress
 		if def.Encoding == 0 {
 			def.Encoding = EncodingRawFloat32Vector
 		}
-		if def.Encoding != EncodingRawFloat32Vector {
+		if def.Encoding != EncodingRawFloat32Vector && def.Encoding != EncodingByteSplitFloat32Vector {
 			return ColumnDefinition{}, fmt.Errorf("typedcolumn: unsupported float32_vector encoding %s for %s", def.Encoding, def.Name)
 		}
-		if def.Compression != CompressionNone {
+		if def.Encoding == EncodingByteSplitFloat32Vector {
+			if err := validateByteSplitVectorCompression(def.Compression); err != nil {
+				return ColumnDefinition{}, fmt.Errorf("typedcolumn: %w for %s", err, def.Name)
+			}
+		} else if def.Compression != CompressionNone {
 			return ColumnDefinition{}, fmt.Errorf("typedcolumn: float32_vector column %s requires uncompressed dense sections", def.Name)
 		}
 	case ColumnTypeUint8Vector, ColumnTypeInt8Vector, ColumnTypeUint16Vector, ColumnTypeInt16Vector, ColumnTypeUint32Vector, ColumnTypeInt32Vector, ColumnTypeUint64Vector, ColumnTypeInt64Vector, ColumnTypeFloat16Vector, ColumnTypeBFloat16Vector, ColumnTypeFloat64Vector:
@@ -1083,10 +1087,16 @@ func normalizeColumnDefinition(def ColumnDefinition, defaultCompression Compress
 		if def.Encoding == 0 {
 			def.Encoding = wantEncoding
 		}
-		if def.Encoding != wantEncoding {
+		byteSplitEnc, hasByteSplit := ByteSplitVectorEncoding(def.Type)
+		isByteSplit := hasByteSplit && def.Encoding == byteSplitEnc
+		if def.Encoding != wantEncoding && !isByteSplit {
 			return ColumnDefinition{}, fmt.Errorf("typedcolumn: unsupported dense vector encoding %s for %s type=%s want %s", def.Encoding, def.Name, def.Type, wantEncoding)
 		}
-		if def.Compression != CompressionNone {
+		if isByteSplit {
+			if err := validateByteSplitVectorCompression(def.Compression); err != nil {
+				return ColumnDefinition{}, fmt.Errorf("typedcolumn: %w for %s type=%s", err, def.Name, def.Type)
+			}
+		} else if def.Compression != CompressionNone {
 			return ColumnDefinition{}, fmt.Errorf("typedcolumn: dense vector column %s type=%s requires uncompressed dense sections", def.Name, def.Type)
 		}
 	case ColumnTypeFixedBytes:

@@ -134,11 +134,21 @@ func (b *ColumnPartBuilder) gatherBytesOffsets(source RawBytesOffsets, start int
 }
 
 func (b *GranuleBuilder) BuildFloat32Vector(values []float32, rows int, elementsPerRow int) (EncodedGranule, error) {
-	if b.cfg.Encoding != 0 && b.cfg.Encoding != EncodingRawFloat32Vector {
-		return EncodedGranule{}, fmt.Errorf("typedcolumn: float32_vector encoding=%s want %s", b.cfg.Encoding, EncodingRawFloat32Vector)
+	enc := b.cfg.Encoding
+	if enc == 0 {
+		enc = EncodingRawFloat32Vector
 	}
-	if b.cfg.Compression != CompressionNone {
-		return EncodedGranule{}, fmt.Errorf("typedcolumn: float32_vector dense sections require compression=none, got %s", b.cfg.Compression)
+	if enc != EncodingRawFloat32Vector && enc != EncodingByteSplitFloat32Vector {
+		return EncodedGranule{}, fmt.Errorf("typedcolumn: float32_vector encoding=%s want %s or %s", b.cfg.Encoding, EncodingRawFloat32Vector, EncodingByteSplitFloat32Vector)
+	}
+	if enc == EncodingRawFloat32Vector {
+		if b.cfg.Compression != CompressionNone {
+			return EncodedGranule{}, fmt.Errorf("typedcolumn: float32_vector dense sections require compression=none, got %s", b.cfg.Compression)
+		}
+	} else {
+		if err := validateByteSplitVectorCompression(b.cfg.Compression); err != nil {
+			return EncodedGranule{}, fmt.Errorf("typedcolumn: float32_vector %w", err)
+		}
 	}
 	if rows <= 0 {
 		return EncodedGranule{}, fmt.Errorf("typedcolumn: invalid float32_vector rows %d", rows)
@@ -146,17 +156,26 @@ func (b *GranuleBuilder) BuildFloat32Vector(values []float32, rows int, elements
 	if err := validateDenseElementCount(len(values), rows, elementsPerRow, "float32_vector"); err != nil {
 		return EncodedGranule{}, err
 	}
-	raw, err := encodeFloat32DensePayload(b.raw[:0], values)
+	var raw []byte
+	var err error
+	if enc == EncodingByteSplitFloat32Vector {
+		raw, err = encodeByteSplitFloat32Payload(b.raw[:0], values)
+	} else {
+		raw, err = encodeFloat32DensePayload(b.raw[:0], values)
+	}
 	if err != nil {
 		return EncodedGranule{}, err
 	}
+	if enc == EncodingByteSplitFloat32Vector && len(raw) > maxByteSplitVectorGranuleRawBytes {
+		return EncodedGranule{}, fmt.Errorf("typedcolumn: byte_split_float32_vector raw bytes=%d exceed max=%d", len(raw), maxByteSplitVectorGranuleRawBytes)
+	}
 	b.raw = raw
-	selection, err := admitCompressionInto(b.compressed[:0], raw, EncodingRawFloat32Vector, b.cfg.Compression)
+	selection, err := admitCompressionIntoWithCodec(b.compressed[:0], raw, enc, b.cfg.Compression, b.cfg.BuildCodec)
 	if err != nil {
 		return EncodedGranule{}, err
 	}
 	b.compressed = selection.Scratch
-	return newEncodedGranule(rows, 0, 0, false, EncodingRawFloat32Vector, selection), nil
+	return newEncodedGranule(rows, 0, 0, false, enc, selection), nil
 }
 
 func (b *GranuleBuilder) BuildUint32Dense(values []uint32, rows int, elementsPerRow int) (EncodedGranule, error) {
@@ -192,7 +211,7 @@ func validateDenseElementCount(values int, rows int, elementsPerRow int, name st
 	if err := validateGranuleDecodeRows(rows); err != nil {
 		return err
 	}
-	want, err := checkedMulInt(rows, elementsPerRow, name+" elements")
+	want, err := checkedMulInt(rows, elementsPerRow, name)
 	if err != nil {
 		return err
 	}
@@ -271,14 +290,22 @@ func validateDensePayloadBytes(rawBytes int, rows int, elementsPerRow int, eleme
 }
 
 func (r *GranuleReader) DecodeFloat32VectorInto(dst []float32, g EncodedGranule, elementsPerRow int) ([]float32, error) {
-	if g.Encoding != EncodingRawFloat32Vector {
-		return nil, fmt.Errorf("typedcolumn: float32_vector encoding=%s want %s", g.Encoding, EncodingRawFloat32Vector)
+	switch g.Encoding {
+	case EncodingRawFloat32Vector:
+		raw, err := r.decompressDensePayload(g, elementsPerRow, 4, "float32_vector")
+		if err != nil {
+			return nil, err
+		}
+		return DecodeRawFloat32VectorPayload(dst, raw, g.Rows, elementsPerRow)
+	case EncodingByteSplitFloat32Vector:
+		raw, err := r.decompressByteSplitDensePayload(g, elementsPerRow, 4, "byte_split_float32_vector")
+		if err != nil {
+			return nil, err
+		}
+		return DecodeByteSplitFloat32VectorPayload(dst, raw, g.Rows, elementsPerRow)
+	default:
+		return nil, fmt.Errorf("typedcolumn: float32_vector encoding=%s want %s or %s", g.Encoding, EncodingRawFloat32Vector, EncodingByteSplitFloat32Vector)
 	}
-	raw, err := r.decompressDensePayload(g, elementsPerRow, 4, "float32_vector")
-	if err != nil {
-		return nil, err
-	}
-	return DecodeRawFloat32VectorPayload(dst, raw, g.Rows, elementsPerRow)
 }
 
 func (r *GranuleReader) DecodeUint32DenseInto(dst []uint32, g EncodedGranule, elementsPerRow int) ([]uint32, error) {
@@ -399,11 +426,13 @@ func denseFloat32ColumnInto(dst []float32, rows int, column ColumnPartColumn) ([
 		out = out[:elements]
 	}
 	var reader GranuleReader
+	var scratch []float32
 	for _, block := range column.Blocks {
-		values, err := reader.DecodeFloat32VectorInto(nil, block.Granule, column.Definition.FixedWidthElements)
+		values, err := reader.DecodeFloat32VectorInto(scratch[:0], block.Granule, column.Definition.FixedWidthElements)
 		if err != nil {
 			return nil, err
 		}
+		scratch = values
 		wantElements, err := checkedMulInt(block.Descriptor.RowCount, column.Definition.FixedWidthElements, "float32_vector block elements")
 		if err != nil {
 			return nil, err

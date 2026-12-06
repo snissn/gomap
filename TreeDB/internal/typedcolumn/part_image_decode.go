@@ -841,7 +841,11 @@ func validateDecodedColumnBlockDescriptor(desc ColumnPartDescriptor, column stri
 		return fmt.Errorf("typedcolumn: descriptor column %s block %d raw bytes=%d exceed max=%d for %d rows", column, blockIndex, block.RawBytes, maxRawBytes, block.RowCount)
 	}
 	if IsDenseFixedWidthVectorColumnType(columnType) || IsPackedUintVectorColumnType(columnType) || columnType == ColumnTypeFixedBytes || columnType == ColumnTypeAdjacencyList {
-		if block.Compression != CompressionNone {
+		if IsByteSplitVectorEncoding(block.Encoding) {
+			if err := validateByteSplitVectorCompression(block.Compression); err != nil {
+				return fmt.Errorf("typedcolumn: descriptor column %s block %d %w", column, blockIndex, err)
+			}
+		} else if block.Compression != CompressionNone {
 			return fmt.Errorf("typedcolumn: descriptor column %s block %d dense compression=%s want %s", column, blockIndex, block.Compression, CompressionNone)
 		}
 		if block.RawBytes != maxRawBytes {
@@ -1023,17 +1027,26 @@ func maxDecodedBlockRawBytes(columnType ColumnType, cardinality uint32, fixedWid
 		}
 		return checkedMulInt(rows, width, string(columnType)+" raw bytes")
 	case ColumnTypeFloat32Vector:
-		if encoding != EncodingRawFloat32Vector {
+		if encoding != EncodingRawFloat32Vector && encoding != EncodingByteSplitFloat32Vector {
 			return 0, fmt.Errorf("unsupported float32_vector encoding %d", encoding)
 		}
 		elements, err := checkedMulInt(rows, fixedWidthElements, "float32_vector elements")
 		if err != nil {
 			return 0, err
 		}
-		return checkedMulInt(elements, 4, "float32_vector raw bytes")
+		rawBytes, err := checkedMulInt(elements, 4, "float32_vector raw bytes")
+		if err != nil {
+			return 0, err
+		}
+		if encoding == EncodingByteSplitFloat32Vector && rawBytes > maxByteSplitVectorGranuleRawBytes {
+			return 0, fmt.Errorf("byte_split_float32_vector raw bytes=%d exceed max=%d", rawBytes, maxByteSplitVectorGranuleRawBytes)
+		}
+		return rawBytes, nil
 	case ColumnTypeUint8Vector, ColumnTypeInt8Vector, ColumnTypeUint16Vector, ColumnTypeInt16Vector, ColumnTypeUint32Vector, ColumnTypeInt32Vector, ColumnTypeUint64Vector, ColumnTypeInt64Vector, ColumnTypeFloat16Vector, ColumnTypeBFloat16Vector, ColumnTypeFloat64Vector:
 		wantEncoding, ok := DenseFixedWidthVectorEncoding(columnType)
-		if !ok || encoding != wantEncoding {
+		byteSplitEnc, hasByteSplit := ByteSplitVectorEncoding(columnType)
+		isByteSplit := hasByteSplit && encoding == byteSplitEnc
+		if !ok || (encoding != wantEncoding && !isByteSplit) {
 			return 0, fmt.Errorf("unsupported %s encoding %d", columnType, encoding)
 		}
 		width, ok := DenseFixedWidthVectorElementWidth(columnType)
@@ -1044,7 +1057,14 @@ func maxDecodedBlockRawBytes(columnType ColumnType, cardinality uint32, fixedWid
 		if err != nil {
 			return 0, err
 		}
-		return checkedMulInt(elements, width, string(columnType)+" raw bytes")
+		rawBytes, err := checkedMulInt(elements, width, string(columnType)+" raw bytes")
+		if err != nil {
+			return 0, err
+		}
+		if isByteSplit && rawBytes > maxByteSplitVectorGranuleRawBytes {
+			return 0, fmt.Errorf("%s raw bytes=%d exceed max=%d", encoding, rawBytes, maxByteSplitVectorGranuleRawBytes)
+		}
+		return rawBytes, nil
 	case ColumnTypeFixedBytes:
 		if encoding != EncodingRawFixedBytes {
 			return 0, fmt.Errorf("unsupported fixed_bytes encoding %d", encoding)
