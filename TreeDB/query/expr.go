@@ -2464,6 +2464,9 @@ func evalNumericCastValue(v Value, precision, scale int) (Value, error) {
 	if math.IsInf(f, 0) || math.IsNaN(f) {
 		return Value{}, fmt.Errorf("numeric field overflow for numeric(%d,%d)", precision, scale)
 	}
+	if resRat.Sign() != 0 && f == 0 {
+		return Value{}, fmt.Errorf("numeric field underflow for numeric(%d,%d)", precision, scale)
+	}
 	return Float64Value(f), nil
 }
 

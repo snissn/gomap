@@ -832,3 +832,41 @@ func TestPGCast_UnaryInListAndStrictDecimalNumeric(t *testing.T) {
 		}
 	}
 }
+
+func TestPGCast_NumericUnderflowToZero(t *testing.T) {
+	mgr, cleanup := openTestManager(t)
+	defer cleanup()
+	db := tdbsql.OpenDB(mgr)
+	defer func() { _ = db.Close() }()
+
+	// Nonzero rounded rational values that underflow float64 to 0 must error.
+	underflowQueries := []string{
+		`SELECT '1e-400'::numeric(500,500)`,
+		`SELECT '-1e-400'::numeric(500,500)`,
+		`SELECT numeric(500,500) '1e-400'`,
+		`SELECT CAST('-1e-400' AS numeric(500,500))`,
+	}
+	for _, q := range underflowQueries {
+		var dummy float64
+		if err := db.QueryRow(q).Scan(&dummy); err == nil {
+			t.Fatalf("%s: expected underflow error, got nil (val=%v)", q, dummy)
+		}
+	}
+
+	// Exact zero and values that legitimately round to exact 0 at scale S succeed with 0.
+	zeroQueries := []string{
+		`SELECT '0'::numeric(500,500)`,
+		`SELECT '-0'::numeric(500,500)`,
+		`SELECT '0.0001'::numeric(4,2)`,
+		`SELECT '-0.0001'::numeric(4,2)`,
+	}
+	for _, q := range zeroQueries {
+		var got float64
+		if err := db.QueryRow(q).Scan(&got); err != nil {
+			t.Fatalf("%s: unexpected error: %v", q, err)
+		}
+		if got != 0 {
+			t.Fatalf("%s: got %v, want 0", q, got)
+		}
+	}
+}
