@@ -42,6 +42,12 @@ func filterEq2Uint8IndicesAVX2(v0, v1 *byte, c0, c1 uint64, start, rows int, dst
 func filterEq3Uint8IndicesAVX2(v0, v1, v2 *byte, c0, c1, c2 uint64, start, rows int, dst *int, limit int) (int, int)
 
 //go:noescape
+func filterEq2Uint8IndicesMaskedAVX2(v0, v1 *byte, c0, c1 uint64, abs0, abs1 *byte, start, rows int, dst *int, limit int) (int, int)
+
+//go:noescape
+func filterEq3Uint8IndicesMaskedAVX2(v0, v1, v2 *byte, c0, c1, c2 uint64, abs0, abs1, abs2 *byte, start, rows int, dst *int, limit int) (int, int)
+
+//go:noescape
 func bitmapAnd64AVX2(dst, a, b *uint64, n int)
 
 //go:noescape
@@ -208,6 +214,79 @@ func filterEq3Uint8Indices(v0, v1, v2 []byte, c0, c1, c2 uint8, start, rows int,
 		}
 	}
 	next, tail := filterEq3Uint8IndicesScalar(v0, v1, v2, c0, c1, c2, row, rows, dst[n:])
+	return next, n + tail
+}
+
+func filterEq2Uint8IndicesMasked(v0, v1 []byte, c0, c1 uint8, abs0, abs1 []byte, start, rows int, dst []int) (int, int) {
+	row, n := start, 0
+	if hasAVX2 && rows-row >= 32 && len(dst) >= 32 {
+		if rem := row & 7; rem != 0 {
+			alignEnd := row + (8 - rem)
+			if alignEnd > rows {
+				alignEnd = rows
+			}
+			var prefix int
+			row, prefix = filterEq2Uint8IndicesMaskedScalar(v0, v1, c0, c1, abs0, abs1, row, alignEnd, dst)
+			n += prefix
+			if n == len(dst) || row >= rows {
+				return row, n
+			}
+		}
+		if rows-row >= 32 && len(dst)-n >= 32 {
+			var a0, a1 *byte
+			if len(abs0) != 0 {
+				a0 = &abs0[0]
+			}
+			if len(abs1) != 0 {
+				a1 = &abs1[0]
+			}
+			var simdN int
+			row, simdN = filterEq2Uint8IndicesMaskedAVX2(&v0[0], &v1[0], uint64(c0), uint64(c1), a0, a1, row, rows, &dst[n], len(dst)-n)
+			n += simdN
+			if n == len(dst) || row >= rows {
+				return row, n
+			}
+		}
+	}
+	next, tail := filterEq2Uint8IndicesMaskedScalar(v0, v1, c0, c1, abs0, abs1, row, rows, dst[n:])
+	return next, n + tail
+}
+
+func filterEq3Uint8IndicesMasked(v0, v1, v2 []byte, c0, c1, c2 uint8, abs0, abs1, abs2 []byte, start, rows int, dst []int) (int, int) {
+	row, n := start, 0
+	if hasAVX2 && rows-row >= 32 && len(dst) >= 32 {
+		if rem := row & 7; rem != 0 {
+			alignEnd := row + (8 - rem)
+			if alignEnd > rows {
+				alignEnd = rows
+			}
+			var prefix int
+			row, prefix = filterEq3Uint8IndicesMaskedScalar(v0, v1, v2, c0, c1, c2, abs0, abs1, abs2, row, alignEnd, dst)
+			n += prefix
+			if n == len(dst) || row >= rows {
+				return row, n
+			}
+		}
+		if rows-row >= 32 && len(dst)-n >= 32 {
+			var a0, a1, a2 *byte
+			if len(abs0) != 0 {
+				a0 = &abs0[0]
+			}
+			if len(abs1) != 0 {
+				a1 = &abs1[0]
+			}
+			if len(abs2) != 0 {
+				a2 = &abs2[0]
+			}
+			var simdN int
+			row, simdN = filterEq3Uint8IndicesMaskedAVX2(&v0[0], &v1[0], &v2[0], uint64(c0), uint64(c1), uint64(c2), a0, a1, a2, row, rows, &dst[n], len(dst)-n)
+			n += simdN
+			if n == len(dst) || row >= rows {
+				return row, n
+			}
+		}
+	}
+	next, tail := filterEq3Uint8IndicesMaskedScalar(v0, v1, v2, c0, c1, c2, abs0, abs1, abs2, row, rows, dst[n:])
 	return next, n + tail
 }
 

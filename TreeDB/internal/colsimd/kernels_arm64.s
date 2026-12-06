@@ -537,6 +537,167 @@ feq3_idx_done:
 	MOVD R6, ret1+88(FP)
 	RET
 
+// func filterEq2Uint8IndicesMaskedNEON(v0, v1 *byte, c0, c1 uint64, abs0, abs1 *byte, start, rows int, dst *int, limit int) (int, int)
+TEXT ·filterEq2Uint8IndicesMaskedNEON(SB), NOSPLIT, $0-96
+	MOVD v0+0(FP), R0
+	MOVD v1+8(FP), R1
+	MOVD c0+16(FP), R9
+	MOVD c1+24(FP), R10
+	MOVD abs0+32(FP), R14
+	MOVD abs1+40(FP), R15
+	MOVD start+48(FP), R2        // row (8-row aligned)
+	MOVD rows+56(FP), R3
+	MOVD dst+64(FP), R4
+	MOVD limit+72(FP), R5
+	MOVD $0, R6                  // n
+
+	ADD R2, R0, R0
+	ADD R2, R1, R1
+	SUB $16, R3, R7
+	SUB $16, R5, R8
+
+	VDUP R9, V0.B16
+	VDUP R10, V1.B16
+	MOVD $·neonBitMask<>(SB), R9
+	VLD1 (R9), [V7.B16]
+
+feq2m_idx_loop:
+	CMP R7, R2
+	BGT feq2m_idx_done
+	CMP R8, R6
+	BGT feq2m_idx_done
+
+	VLD1.P 16(R0), [V2.B16]
+	VLD1.P 16(R1), [V3.B16]
+	VCMEQ V0.B16, V2.B16, V2.B16
+	VCMEQ V1.B16, V3.B16, V3.B16
+	VAND V3.B16, V2.B16, V2.B16
+	VAND V7.B16, V2.B16, V2.B16
+	WORD $0x4E22BC42 // ADDP V2.16B, V2.16B, V2.16B
+	WORD $0x4E22BC42 // ADDP V2.16B, V2.16B, V2.16B
+	WORD $0x4E22BC42 // ADDP V2.16B, V2.16B, V2.16B
+	VMOV V2.H[0], R10
+	CBZ R10, feq2m_idx_next
+
+	LSR $3, R2, R11
+	CBZ R14, feq2m_idx_no_abs0
+	ADD R11, R14, R12
+	MOVHU (R12), R12
+	BIC R12, R10, R10
+feq2m_idx_no_abs0:
+	CBZ R15, feq2m_idx_no_abs1
+	ADD R11, R15, R12
+	MOVHU (R12), R12
+	BIC R12, R10, R10
+feq2m_idx_no_abs1:
+	CBZ R10, feq2m_idx_next
+
+feq2m_idx_bits:
+	RBIT R10, R11
+	CLZ R11, R11
+	ADD R2, R11, R12
+	MOVD.P R12, 8(R4)
+	ADD $1, R6
+	SUB $1, R10, R11
+	AND R11, R10, R10
+	CBNZ R10, feq2m_idx_bits
+
+feq2m_idx_next:
+	ADD $16, R2
+	B feq2m_idx_loop
+
+feq2m_idx_done:
+	MOVD R2, ret+80(FP)
+	MOVD R6, ret1+88(FP)
+	RET
+
+// func filterEq3Uint8IndicesMaskedNEON(v0, v1, v2 *byte, c0, c1, c2 uint64, abs0, abs1, abs2 *byte, start, rows int, dst *int, limit int) (int, int)
+TEXT ·filterEq3Uint8IndicesMaskedNEON(SB), NOSPLIT, $0-120
+	MOVD v0+0(FP), R0
+	MOVD v1+8(FP), R1
+	MOVD v2+16(FP), R13
+	MOVD c0+24(FP), R9
+	MOVD c1+32(FP), R10
+	MOVD c2+40(FP), R11
+	MOVD abs0+48(FP), R14
+	MOVD abs1+56(FP), R15
+	MOVD abs2+64(FP), R16
+	MOVD start+72(FP), R2        // row (8-row aligned)
+	MOVD rows+80(FP), R3
+	MOVD dst+88(FP), R4
+	MOVD limit+96(FP), R5
+	MOVD $0, R6                  // n
+
+	ADD R2, R0, R0
+	ADD R2, R1, R1
+	ADD R2, R13, R13
+	SUB $16, R3, R7
+	SUB $16, R5, R8
+
+	VDUP R9, V0.B16
+	VDUP R10, V1.B16
+	VDUP R11, V2.B16
+	MOVD $·neonBitMask<>(SB), R9
+	VLD1 (R9), [V7.B16]
+
+feq3m_idx_loop:
+	CMP R7, R2
+	BGT feq3m_idx_done
+	CMP R8, R6
+	BGT feq3m_idx_done
+
+	VLD1.P 16(R0), [V3.B16]
+	VLD1.P 16(R1), [V4.B16]
+	VLD1.P 16(R13), [V5.B16]
+	VCMEQ V0.B16, V3.B16, V3.B16
+	VCMEQ V1.B16, V4.B16, V4.B16
+	VCMEQ V2.B16, V5.B16, V5.B16
+	VAND V4.B16, V3.B16, V3.B16
+	VAND V5.B16, V3.B16, V3.B16
+	VAND V7.B16, V3.B16, V3.B16
+	WORD $0x4E23BC63 // ADDP V3.16B, V3.16B, V3.16B
+	WORD $0x4E23BC63 // ADDP V3.16B, V3.16B, V3.16B
+	WORD $0x4E23BC63 // ADDP V3.16B, V3.16B, V3.16B
+	VMOV V3.H[0], R10
+	CBZ R10, feq3m_idx_next
+
+	LSR $3, R2, R11
+	CBZ R14, feq3m_idx_no_abs0
+	ADD R11, R14, R12
+	MOVHU (R12), R12
+	BIC R12, R10, R10
+feq3m_idx_no_abs0:
+	CBZ R15, feq3m_idx_no_abs1
+	ADD R11, R15, R12
+	MOVHU (R12), R12
+	BIC R12, R10, R10
+feq3m_idx_no_abs1:
+	CBZ R16, feq3m_idx_no_abs2
+	ADD R11, R16, R12
+	MOVHU (R12), R12
+	BIC R12, R10, R10
+feq3m_idx_no_abs2:
+	CBZ R10, feq3m_idx_next
+
+feq3m_idx_bits:
+	RBIT R10, R11
+	CLZ R11, R11
+	ADD R2, R11, R12
+	MOVD.P R12, 8(R4)
+	ADD $1, R6
+	SUB $1, R10, R11
+	AND R11, R10, R10
+	CBNZ R10, feq3m_idx_bits
+
+feq3m_idx_next:
+	ADD $16, R2
+	B feq3m_idx_loop
+
+feq3m_idx_done:
+	MOVD R2, ret+104(FP)
+	MOVD R6, ret1+112(FP)
+	RET
+
 // func bitmapAnd64NEON(dst, a, b *uint64, n int)
 TEXT ·bitmapAnd64NEON(SB), NOSPLIT, $0-32
 	MOVD dst+0(FP), R0

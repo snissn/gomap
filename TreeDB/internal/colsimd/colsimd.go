@@ -98,6 +98,51 @@ func FilterEq3Uint8Indices(v0, v1, v2 []byte, c0, c1, c2 uint8, start, rows int,
 	return filterEq3Uint8Indices(v0[:rows], v1[:rows], v2[:rows], c0, c1, c2, start, rows, dst)
 }
 
+// FilterEq2Uint8IndicesMasked scans rows in [start, rows) where
+// v0[row] == c0 && v1[row] == c1 and neither abs0 nor abs1 marks row absent,
+// writing matching row indices into dst. Each non-empty absent bitmap must
+// have length >= (rows+7)/8. It returns (nextRow, count).
+func FilterEq2Uint8IndicesMasked(v0, v1 []byte, c0, c1 uint8, abs0, abs1 []byte, start, rows int, dst []int) (int, int) {
+	if start >= rows || len(dst) == 0 {
+		return start, 0
+	}
+	if len(abs0) == 0 && len(abs1) == 0 {
+		return filterEq2Uint8Indices(v0[:rows], v1[:rows], c0, c1, start, rows, dst)
+	}
+	absBytes := (rows + 7) >> 3
+	if len(abs0) != 0 {
+		abs0 = abs0[:absBytes]
+	}
+	if len(abs1) != 0 {
+		abs1 = abs1[:absBytes]
+	}
+	return filterEq2Uint8IndicesMasked(v0[:rows], v1[:rows], c0, c1, abs0, abs1, start, rows, dst)
+}
+
+// FilterEq3Uint8IndicesMasked scans rows in [start, rows) where
+// v0[row] == c0 && v1[row] == c1 && v2[row] == c2 and none of abs0, abs1, abs2
+// marks row absent, writing matching row indices into dst. Each non-empty
+// absent bitmap must have length >= (rows+7)/8. It returns (nextRow, count).
+func FilterEq3Uint8IndicesMasked(v0, v1, v2 []byte, c0, c1, c2 uint8, abs0, abs1, abs2 []byte, start, rows int, dst []int) (int, int) {
+	if start >= rows || len(dst) == 0 {
+		return start, 0
+	}
+	if len(abs0) == 0 && len(abs1) == 0 && len(abs2) == 0 {
+		return filterEq3Uint8Indices(v0[:rows], v1[:rows], v2[:rows], c0, c1, c2, start, rows, dst)
+	}
+	absBytes := (rows + 7) >> 3
+	if len(abs0) != 0 {
+		abs0 = abs0[:absBytes]
+	}
+	if len(abs1) != 0 {
+		abs1 = abs1[:absBytes]
+	}
+	if len(abs2) != 0 {
+		abs2 = abs2[:absBytes]
+	}
+	return filterEq3Uint8IndicesMasked(v0[:rows], v1[:rows], v2[:rows], c0, c1, c2, abs0, abs1, abs2, start, rows, dst)
+}
+
 // BitmapAnd64 computes dst[i] = a[i] & b[i] for i in [0, len(dst)).
 // Caller must ensure len(a) >= len(dst) and len(b) >= len(dst).
 func BitmapAnd64(dst, a, b []uint64) {
@@ -336,6 +381,52 @@ func filterEq3Uint8IndicesScalar(v0, v1, v2 []byte, c0, c1, c2 uint8, start, row
 			if n == limit {
 				return row + 1, n
 			}
+		}
+	}
+	return rows, n
+}
+
+func filterEq2Uint8IndicesMaskedScalar(v0, v1 []byte, c0, c1 uint8, abs0, abs1 []byte, start, rows int, dst []int) (int, int) {
+	n := 0
+	limit := len(dst)
+	hasAbs0 := len(abs0) != 0
+	hasAbs1 := len(abs1) != 0
+	for row := start; row < rows; row++ {
+		if v1[row] != c1 || v0[row] != c0 {
+			continue
+		}
+		if (hasAbs0 && abs0[row>>3]&(uint8(1)<<uint(row&7)) != 0) ||
+			(hasAbs1 && abs1[row>>3]&(uint8(1)<<uint(row&7)) != 0) {
+			continue
+		}
+		dst[n] = row
+		n++
+		if n == limit {
+			return row + 1, n
+		}
+	}
+	return rows, n
+}
+
+func filterEq3Uint8IndicesMaskedScalar(v0, v1, v2 []byte, c0, c1, c2 uint8, abs0, abs1, abs2 []byte, start, rows int, dst []int) (int, int) {
+	n := 0
+	limit := len(dst)
+	hasAbs0 := len(abs0) != 0
+	hasAbs1 := len(abs1) != 0
+	hasAbs2 := len(abs2) != 0
+	for row := start; row < rows; row++ {
+		if v2[row] != c2 || v1[row] != c1 || v0[row] != c0 {
+			continue
+		}
+		if (hasAbs0 && abs0[row>>3]&(uint8(1)<<uint(row&7)) != 0) ||
+			(hasAbs1 && abs1[row>>3]&(uint8(1)<<uint(row&7)) != 0) ||
+			(hasAbs2 && abs2[row>>3]&(uint8(1)<<uint(row&7)) != 0) {
+			continue
+		}
+		dst[n] = row
+		n++
+		if n == limit {
+			return row + 1, n
 		}
 	}
 	return rows, n
