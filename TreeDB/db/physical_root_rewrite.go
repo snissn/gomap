@@ -2,30 +2,46 @@ package db
 
 import "github.com/snissn/gomap/TreeDB/pager"
 
-const maxPhysicalRootRewriteEntries = 4096
+const (
+	maxPhysicalRootRewriteEntries = 4096
+	maxPhysicalRootRetiredEntries = 16384
+)
 
 type physicalRootRewriteEntry struct {
-	newRootID     uint64
-	fromCommitSeq uint64
+	newRootID        uint64
+	minBaseCommitSeq uint64
+	fromCommitSeq    uint64
 }
 
 // applyPhysicalRootRewriteCommit updates the DB's physical-only root rewrite
 // certificates at the commit visibility boundary.
 //
-// Invariant: every entry oldRoot -> {newRoot, fromCommitSeq} certifies that
-// newRoot is currently live (never retired since the physical rewrite that
-// created it) and is logically identical to the incarnation of oldRoot that was
-// live at or before fromCommitSeq.
+// Invariant: every entry oldRoot -> {newRoot, minBaseCommitSeq, fromCommitSeq}
+// certifies that:
+//  1. newRoot is currently live (never retired since the physical rewrite that
+//     created it), and
+//  2. newRoot is logically identical to the incarnation of oldRoot whose
+//     observed baseCommitSeq lies in [minBaseCommitSeq, fromCommitSeq].
 //
-// Any subsequent commit that retires newRoot immediately invalidates all
-// certificates targeting newRoot before newRoot can be reclaimed or reused by
-// the freelist allocator. Any later reuse of oldRoot at commitSeq >
-// fromCommitSeq fails the baseCommitSeq <= fromCommitSeq check.
+// Lower bound (minBaseCommitSeq): any commit that retires a page P records
+// lastRetiredSeq[P] = commitSeq (or advances physicalRootRetiredFloor on map
+// overflow, failing closed for all older baseCommitSeq). If P is later reused
+// and physically rewritten, the new certificate's minBaseCommitSeq is strictly
+// greater than lastRetiredSeq[P] (and physicalRootRetiredFloor), rejecting any
+// domain that observed an earlier retired incarnation of P.
+//
+// Upper bound (fromCommitSeq): strictly precedes the physical rewrite commit
+// that retired oldRoot, rejecting any domain that observes a later reuse of
+// oldRoot.
+//
+// Target retirement: any subsequent commit that retires newRoot immediately
+// invalidates all certificates targeting newRoot before newRoot can be
+// reclaimed or reused by the freelist allocator.
 func (db *DB) applyPhysicalRootRewriteCommit(p *pager.Pager, retired []uint64, relocations map[uint64]uint64, commitSeq uint64) {
 	if db == nil || p == nil {
 		return
 	}
-	if len(relocations) == 0 && !db.physicalRootRewritesActive.Load() {
+	if len(relocations) == 0 && len(retired) == 0 {
 		return
 	}
 	db.physicalRootRewritesMu.Lock()
@@ -35,10 +51,9 @@ func (db *DB) applyPhysicalRootRewriteCommit(p *pager.Pager, retired []uint64, r
 		db.physicalRootRewritesPager = p
 		db.physicalRootRewrites = nil
 		db.physicalRootRewritesByLive = nil
+		db.physicalRootRetiredSeq = nil
+		db.physicalRootRetiredFloor = 0
 		db.physicalRootRewritesActive.Store(false)
-		if len(relocations) == 0 {
-			return
-		}
 	}
 
 	removeOldKeyLocked := func(oldRoot uint64) {
@@ -73,6 +88,27 @@ func (db *DB) applyPhysicalRootRewriteCommit(p *pager.Pager, retired []uint64, r
 		delete(db.physicalRootRewritesByLive, liveRoot)
 	}
 
+	recordRetiredLocked := func(pids []uint64) {
+		if len(pids) == 0 {
+			return
+		}
+		if db.physicalRootRetiredSeq == nil {
+			db.physicalRootRetiredSeq = make(map[uint64]uint64, max(64, len(pids)))
+		}
+		if len(db.physicalRootRetiredSeq)+len(pids) > maxPhysicalRootRetiredEntries {
+			// Advance the fail-closed floor before clearing so any domain whose
+			// baseCommitSeq predates this eviction can never match a future
+			// certificate built on a reused page ID.
+			db.physicalRootRetiredFloor = commitSeq
+			db.physicalRootRetiredSeq = make(map[uint64]uint64, max(64, len(pids)))
+		}
+		for _, pid := range pids {
+			if pid != 0 {
+				db.physicalRootRetiredSeq[pid] = commitSeq
+			}
+		}
+	}
+
 	if len(relocations) > 0 {
 		if db.physicalRootRewrites == nil {
 			db.physicalRootRewrites = make(map[uint64]physicalRootRewriteEntry, max(64, len(relocations)))
@@ -88,12 +124,22 @@ func (db *DB) applyPhysicalRootRewriteCommit(p *pager.Pager, retired []uint64, r
 				continue
 			}
 			newTargets[newRoot] = struct{}{}
+			// Compute the lower bound for oldRoot's current incarnation BEFORE
+			// recording this commit's retirements.
+			priorRetired := db.physicalRootRetiredFloor
+			if seq, ok := db.physicalRootRetiredSeq[oldRoot]; ok && seq > priorRetired {
+				priorRetired = seq
+			}
+			var minBaseCommitSeq uint64
+			if priorRetired > 0 {
+				minBaseCommitSeq = priorRetired + 1
+			}
 			// If newRoot was previously a stale source key from an earlier
 			// incarnation before page reuse, drop that stale entry.
 			removeOldKeyLocked(newRoot)
 			// Chain any earlier physical-only sources that targeted oldRoot so
 			// they now target newRoot while preserving their original
-			// fromCommitSeq bound.
+			// [minBaseCommitSeq, fromCommitSeq] interval.
 			if chainedOlds, ok := db.physicalRootRewritesByLive[oldRoot]; ok {
 				delete(db.physicalRootRewritesByLive, oldRoot)
 				for _, chainedOld := range chainedOlds {
@@ -109,11 +155,14 @@ func (db *DB) applyPhysicalRootRewriteCommit(p *pager.Pager, retired []uint64, r
 			}
 			// Record oldRoot -> newRoot for this commit's incarnation.
 			removeOldKeyLocked(oldRoot)
-			db.physicalRootRewrites[oldRoot] = physicalRootRewriteEntry{
-				newRootID:     newRoot,
-				fromCommitSeq: fromCommitSeq,
+			if minBaseCommitSeq <= fromCommitSeq {
+				db.physicalRootRewrites[oldRoot] = physicalRootRewriteEntry{
+					newRootID:        newRoot,
+					minBaseCommitSeq: minBaseCommitSeq,
+					fromCommitSeq:    fromCommitSeq,
+				}
+				db.physicalRootRewritesByLive[newRoot] = append(db.physicalRootRewritesByLive[newRoot], oldRoot)
 			}
-			db.physicalRootRewritesByLive[newRoot] = append(db.physicalRootRewritesByLive[newRoot], oldRoot)
 		}
 		for _, pid := range retired {
 			if _, isNewTarget := newTargets[pid]; isNewTarget {
@@ -121,6 +170,7 @@ func (db *DB) applyPhysicalRootRewriteCommit(p *pager.Pager, retired []uint64, r
 			}
 			invalidateLiveLocked(pid)
 		}
+		recordRetiredLocked(retired)
 		if len(db.physicalRootRewrites) > maxPhysicalRootRewriteEntries {
 			// Fail closed on overflow: clearing certificates only forces
 			// conservative mismatch detection, never false positives.
@@ -131,10 +181,13 @@ func (db *DB) applyPhysicalRootRewriteCommit(p *pager.Pager, retired []uint64, r
 		return
 	}
 
-	for _, pid := range retired {
-		invalidateLiveLocked(pid)
+	if db.physicalRootRewritesActive.Load() {
+		for _, pid := range retired {
+			invalidateLiveLocked(pid)
+		}
+		db.physicalRootRewritesActive.Store(len(db.physicalRootRewrites) > 0)
 	}
-	db.physicalRootRewritesActive.Store(len(db.physicalRootRewrites) > 0)
+	recordRetiredLocked(retired)
 }
 
 // IsPhysicalRootRewrite reports whether newRootID is the currently live
@@ -157,5 +210,8 @@ func (db *DB) IsPhysicalRootRewrite(p *pager.Pager, oldRootID, baseCommitSeq, ne
 		return false
 	}
 	entry, ok := db.physicalRootRewrites[oldRootID]
-	return ok && entry.newRootID == newRootID && baseCommitSeq <= entry.fromCommitSeq
+	return ok &&
+		entry.newRootID == newRootID &&
+		baseCommitSeq >= entry.minBaseCommitSeq &&
+		baseCommitSeq <= entry.fromCommitSeq
 }

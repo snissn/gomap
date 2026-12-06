@@ -842,6 +842,8 @@ type DB struct {
 	physicalRootRewritesPager  *pager.Pager
 	physicalRootRewrites       map[uint64]physicalRootRewriteEntry
 	physicalRootRewritesByLive map[uint64][]uint64
+	physicalRootRetiredSeq     map[uint64]uint64
+	physicalRootRetiredFloor   uint64
 }
 
 // These hooks let package tests attach producer-side fixtures to the exact DB
