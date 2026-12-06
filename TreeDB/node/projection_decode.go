@@ -18,15 +18,18 @@ const ProjectionKeyCapacity = 2 * int(^uint16(0))
 // and the page must stay owned until completion/cancellation. No payload read,
 // allocation, root lookup, publication or independent work counter occurs here.
 type ProjectionDecoder struct {
-	n              Node
-	scratch        []byte
-	target, at     uint16
-	prefix, copied int
-	suffix, prior  []byte
-	leaf           LeafEntry
-	child          page.ChildRef
-	phase          uint8
-	active         bool
+	n                Node
+	scratch          []byte
+	target, at       uint16
+	prefix, copied   int
+	suffix, prior    []byte
+	leaf             LeafEntry
+	child            page.ChildRef
+	prefixMeta       internalPrefixMeta
+	prefixChildState internalPrefixChildDecodeState
+	prefixPos        int
+	phase            uint8
+	active           bool
 }
 
 func (d *ProjectionDecoder) Begin(n Node, index uint16, scratch []byte, w *iterator.OrdinalScanWork) (bool, error) {
@@ -42,8 +45,57 @@ func (d *ProjectionDecoder) Begin(n Node, index uint16, scratch []byte, w *itera
 	*d = ProjectionDecoder{n: n, scratch: scratch, target: index, at: index, active: true}
 	if n.Type() == page.PageTypeLeaf && n.leafPrefixCompressed() {
 		d.at = index - index%leafPrefixRestartInterval
+	} else if n.Type() == page.PageTypeInternal && n.internalPrefixCompressed() {
+		d.at = index - index%internalPrefixRestartInterval
 	}
 	return true, nil
+}
+
+func (d *ProjectionDecoder) parseInternalPrefix() error {
+	n := &d.n
+	isRestart := d.at%internalPrefixRestartInterval == 0
+	if isRestart {
+		m, err := n.parseInternalPrefixMeta()
+		if err != nil {
+			return err
+		}
+		if int(d.at) >= m.count {
+			return ErrCorruptedNode
+		}
+		r := int(d.at) / internalPrefixRestartInterval
+		pos := int(getUint16At(n.data, NodeHeaderSize+r*DirectoryEntrySize))
+		if pos < m.streamStart || pos >= m.streamEnd {
+			return ErrCorruptedNode
+		}
+		d.prefixMeta = m
+		d.prefixChildState = internalPrefixChildDecodeState{}
+		d.prefixPos = pos
+	}
+	data := n.data
+	limit := d.prefixMeta.streamEnd
+	pos := d.prefixPos
+	if !isRestart {
+		sv, npos, ok := readUvarintFast(data, pos, limit)
+		if !ok || sv > uint64(len(d.prior)) {
+			return ErrCorruptedNode
+		}
+		d.prefix = int(sv)
+		pos = npos
+	}
+	sufV, npos, ok := readUvarintFast(data, pos, limit)
+	if !ok || sufV > uint64(limit-npos) {
+		return ErrCorruptedNode
+	}
+	sufLen := int(sufV)
+	childPos := npos + sufLen
+	child, nextPos, err := decodeInternalPrefixChild(data, childPos, limit, isRestart, &d.prefixMeta, &d.prefixChildState)
+	if err != nil {
+		return err
+	}
+	d.suffix = data[npos:childPos]
+	d.child = child
+	d.prefixPos = nextPos
+	return nil
 }
 
 // Each header parser below has fixed field reads and no entry walk. The full
@@ -52,6 +104,9 @@ func (d *ProjectionDecoder) Begin(n Node, index uint16, scratch []byte, w *itera
 func (d *ProjectionDecoder) parse() error {
 	n := &d.n
 	if n.Type() == page.PageTypeInternal {
+		if n.internalPrefixCompressed() {
+			return d.parseInternalPrefix()
+		}
 		if !n.internalBaseDelta() {
 			k, r, e := n.GetInternalEntryRefView(d.at)
 			d.suffix = k
