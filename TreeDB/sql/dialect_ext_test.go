@@ -2605,4 +2605,27 @@ func TestSQLDialect_Round7Regressions(t *testing.T) {
 	if firstID != 1 || firstRN != 1 {
 		t.Fatalf("window scalar subquery got (%d, %d), want (1, 1)", firstID, firstRN)
 	}
+
+	// Round 11: self-join aliasing only right-hand table with window function.
+	sjRows, err := db.Query(`SELECT t_corr_derived.id, b.id, ROW_NUMBER() OVER (ORDER BY t_corr_derived.id) FROM t_corr_derived JOIN t_corr_derived b ON t_corr_derived.id = b.id`)
+	if err != nil {
+		t.Fatalf("self-join with window: %v", err)
+	}
+	defer func() { _ = sjRows.Close() }()
+	sjCount := 0
+	for sjRows.Next() {
+		var a, b, rn int64
+		if err := sjRows.Scan(&a, &b, &rn); err != nil {
+			t.Fatalf("self-join Scan: %v", err)
+		}
+		sjCount++
+	}
+	if sjCount != 2 {
+		t.Fatalf("self-join with window got %d rows, want 2", sjCount)
+	}
+
+	// Round 11: outer reference inside subquery JOIN ON must fail closed.
+	if _, err := db.Query(`SELECT id FROM t_corr_derived WHERE EXISTS (SELECT 1 FROM u_corr_case a JOIN u_corr_case b ON b.id = t_corr_derived.id)`); !errors.Is(err, tdbsql.ErrUnsupportedSQL) {
+		t.Fatalf("correlated EXISTS in JOIN ON: expected ErrUnsupportedSQL, got %v", err)
+	}
 }

@@ -1193,20 +1193,20 @@ func (ec *extendedExecCtx) execMemJoin(
 ) (*memTable, error) {
 	// Resolve which ON operand belongs to left vs right.
 	isLeftPref := func(path string) bool {
-		if leftAlias != "" && strings.HasPrefix(path, leftAlias+".") {
-			return true
+		if leftAlias != "" {
+			return strings.HasPrefix(path, leftAlias+".")
 		}
-		if leftTable != "" && leftTable != leftAlias && strings.HasPrefix(path, leftTable+".") {
-			return true
+		if leftTable != "" {
+			return strings.HasPrefix(path, leftTable+".")
 		}
 		return false
 	}
 	isRightPref := func(path string) bool {
-		if rightAlias != "" && strings.HasPrefix(path, rightAlias+".") {
-			return true
+		if rightAlias != "" {
+			return strings.HasPrefix(path, rightAlias+".")
 		}
-		if j.Table != "" && j.Table != rightAlias && strings.HasPrefix(path, j.Table+".") {
-			return true
+		if j.Table != "" {
+			return strings.HasPrefix(path, j.Table+".")
 		}
 		return false
 	}
@@ -1610,9 +1610,27 @@ func collectNestedSubqueryScope(sub *SelectStmt, parentAliases, parentCols map[s
 	return mergedAliases, mergedCols
 }
 
+func joinRefsOuter(j *JoinClause, outer *outerScope, innerAliases, innerCols map[string]bool) bool {
+	if j == nil || outer == nil {
+		return false
+	}
+	for _, f := range []string{j.LeftField, j.RightField} {
+		if f == "" {
+			continue
+		}
+		if exprRefsOuter(&IdentExpr{Parts: strings.Split(f, ".")}, outer, innerAliases, innerCols) {
+			return true
+		}
+	}
+	return false
+}
+
 func selectRefsOuter(sub *SelectStmt, outer *outerScope, innerAliases, innerCols map[string]bool, mgr *collections.CollectionManager, ctes map[string]*memTable) bool {
 	if sub == nil || outer == nil {
 		return false
+	}
+	if joinRefsOuter(sub.Join, outer, innerAliases, innerCols) {
+		return true
 	}
 	for _, cte := range sub.With {
 		if cte.Query != nil {
@@ -1982,6 +2000,9 @@ func (ec *extendedExecCtx) resolveExistsSubquery(ex *ExistsExpr, outer *outerSco
 		if selectRefsOuter(sub.From.Subquery, outer, dAliases, dCols, ec.mgr, ec.ctes) {
 			return nil, fmt.Errorf("%w: correlated EXISTS does not support outer references in derived FROM", ErrUnsupportedSQL)
 		}
+	}
+	if joinRefsOuter(sub.Join, outer, innerAliases, innerCols) {
+		return nil, fmt.Errorf("%w: correlated EXISTS does not support outer references in JOIN ON", ErrUnsupportedSQL)
 	}
 	for _, item := range sub.Select {
 		if !item.Star && exprRefsOuter(item.Expr, outer, innerAliases, innerCols) {
