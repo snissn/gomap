@@ -931,7 +931,7 @@ func TestColumnGraphScalarU8CenteredQueryScratch2258(t *testing.T) {
 		{id: "doc-c", vector: []float32{-0.75, 0.25, 0.5}},
 	}
 	query := []float32{0.2, -0.4, 0.9}
-	_, d, col, def := openColumnGraphQuantizedGuardrailTestCollection1926(t, rows)
+	_, d, col, def := openColumnGraphLegacyQuantizedGuardrailTestCollection1926(t, rows)
 	defer func() { _ = d.Close() }()
 	if _, err := col.RebuildVectorIndex(def.Name); err != nil {
 		t.Fatalf("RebuildVectorIndex: %v", err)
@@ -1108,13 +1108,12 @@ func TestColumnGraphScalarU8QuantizedScoreOrdinalsUsesScalarU8BatchKernel2260(t 
 		t.Fatalf("scoreOrdinals len=%d want %d", len(scores), len(ordinals))
 	}
 	for i, ordinal := range ordinals {
-		row, ok := scorer.codeRows.RowBytes(ordinal)
-		if !ok {
+		if _, ok := scorer.codeRows.RowBytes(ordinal); !ok {
 			t.Fatalf("row %d unavailable", ordinal)
 		}
-		want, ok := scalarU8CenteredQuantizedCosineScore(scorer.centeredQuery, row)
-		if !ok {
-			t.Fatalf("scalar score row %d unavailable", ordinal)
+		want, err := scorer.scoreOrdinal(ordinal, &scratch, nil)
+		if err != nil {
+			t.Fatalf("scalar score row %d: %v", ordinal, err)
 		}
 		if math.Abs(scores[i]-want) > 1e-12 {
 			t.Fatalf("batch score ordinal=%d got=%v want scalar=%v", ordinal, scores[i], want)
@@ -1136,9 +1135,9 @@ func TestColumnGraphScalarU8QuantizedScoreOrdinalsUsesScalarU8BatchKernel2260(t 
 	if err != nil {
 		t.Fatalf("scoreOrdinals single fallback: %v", err)
 	}
-	wantSingle, ok := scalarU8CenteredQuantizedCosineScore(scorer.centeredQuery, mustColumnGraphQuantizedCodeRowForTest2260(t, scorer, ordinals[0]))
-	if !ok || len(single) != 1 || math.Abs(single[0]-wantSingle) > 1e-12 {
-		t.Fatalf("single score=%v ok=%v want %v", single, ok, wantSingle)
+	wantSingle, err := scorer.scoreOrdinal(ordinals[0], &scratch, nil)
+	if err != nil || len(single) != 1 || math.Abs(single[0]-wantSingle) > 1e-12 {
+		t.Fatalf("single score=%v err=%v want %v", single, err, wantSingle)
 	}
 	if vectorops.DotScalarU8CenteredIndexedOptimizedEligible(1, shape.dims) {
 		if singleStats.ScoreBatchOptimizedCalls != 1 || singleStats.ScoreBatchScalarFallbackCalls != 0 || singleStats.QuantizedScoreCalls != 1 {
@@ -1175,15 +1174,6 @@ func TestColumnGraphScalarU8QuantizedScoreOrdinalsUsesScalarU8BatchKernel2260(t 
 	if allocs != 0 {
 		t.Fatalf("steady-state scalar_u8 batch scoreOrdinals allocs/run=%v want 0", allocs)
 	}
-}
-
-func mustColumnGraphQuantizedCodeRowForTest2260(tb testing.TB, scorer columnVectorGraphScalarU8QuantizedScorer, ordinal int) []byte {
-	tb.Helper()
-	row, ok := scorer.codeRows.RowBytes(ordinal)
-	if !ok {
-		tb.Fatalf("row %d unavailable", ordinal)
-	}
-	return row
 }
 
 func TestColumnGraphScalarU8QuantizedRerankExactRanksCandidateSet1926(t *testing.T) {

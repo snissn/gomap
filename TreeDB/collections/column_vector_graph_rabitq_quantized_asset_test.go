@@ -711,7 +711,7 @@ func TestCollectionVectorIndexPreparedQuantizedSearchCacheKeyRabitQIdentity2452(
 		return key
 	}
 
-	scalarKey := makeKey(t, QuantizedVectorIndexDefinition{Name: columnGraphScalarU8QuantizedBenchIndexName1926, Codec: QuantizedVectorCodecScalarU8})
+	scalarKey := makeKey(t, QuantizedVectorIndexDefinition{Name: columnGraphScalarU8QuantizedBenchIndexName1926, Codec: QuantizedVectorCodecScalarU8, ScalarU8Calibration: &ScalarU8CalibrationConfig{Mode: ScalarU8CalibrationModeLegacy}})
 	rabitqKey := makeKey(t, QuantizedVectorIndexDefinition{Name: columnGraphRabitQQuantizedIndexName2450, Codec: rabitq.CodecName})
 	if scalarKey == rabitqKey {
 		t.Fatalf("scalar_u8 and rabitq cache keys are equal: %q", scalarKey)
