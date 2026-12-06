@@ -2805,6 +2805,9 @@ func patchTemplateV1General(
 // UpdateTemplateV1Patch applies value-typed field patches ($set/$inc/$unset) to
 // a single document in a template-v1 collection.
 func (c *Collection) UpdateTemplateV1Patch(docID []byte, patches []TemplateV1FieldPatch) (matched, modified bool, stats TemplateV1PatchStats, err error) {
+	if c.RLSEnabled() {
+		return false, false, stats, ErrRLSMissingPrincipal
+	}
 	return c.updateTemplateV1PatchValidated(docID, patches, false)
 }
 
@@ -2841,6 +2844,9 @@ func (c *Collection) updateTemplateV1PatchValidated(docID []byte, patches []Temp
 // UpdateTemplateV1PatchBatch applies value-typed field patches ($set/$inc/$unset)
 // atomically across a batch of documents in a template-v1 collection.
 func (c *Collection) UpdateTemplateV1PatchBatch(items []TemplateV1PatchBatchItem) ([]UpdateBatchResult, TemplateV1PatchStats, error) {
+	if c.RLSEnabled() {
+		return nil, TemplateV1PatchStats{}, ErrRLSMissingPrincipal
+	}
 	return c.updateTemplateV1PatchBatchValidated(items, false, false)
 }
 

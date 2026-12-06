@@ -50,6 +50,9 @@ type typedUpsertGroupResult struct {
 // path. handled=false means no command LSN was assigned and the caller must
 // run UpsertTypedBatchWithStats through its existing exclusive admission path.
 func (c *Collection) TryUpsertTypedBatchGroup(ids, retained [][]byte, columns []TypedColumnBatch) (updated int, handled bool, stats CollectionInsertStats, err error) {
+	if c.RLSEnabled() {
+		return 0, false, stats, ErrRLSMissingPrincipal
+	}
 	if c != nil && c.nativeJSON != nil {
 		return c.nativeTryUpsertTypedBatchGroup(ids, retained, columns)
 	}

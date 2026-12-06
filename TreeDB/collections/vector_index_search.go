@@ -1187,6 +1187,15 @@ func (c *Collection) SearchVectorIndex(opts VectorIndexSearchOptions) (VectorInd
 	if opts.AllowedDocIDs != nil {
 		return c.SearchVectorIndexFiltered(opts.Context, opts, *opts.AllowedDocIDs)
 	}
+	if c.RLSEnabled() {
+		p, policy, bypass, err := c.ResolveRLSPrincipal(opts.Context)
+		if err != nil {
+			return VectorIndexSearchResponse{}, err
+		}
+		if !bypass {
+			return c.searchVectorIndexFilteredWithRLS(opts.Context, opts, p, policy, nil)
+		}
+	}
 	if c != nil && c.nativeJSON != nil && c.typedGraphServingPolicy() == nil {
 		return c.searchNativeVectorOwned(opts)
 	}
@@ -1397,7 +1406,7 @@ func (c *Collection) searchVectorIndexOneShot(opts VectorIndexSearchOptions) (Ve
 		markCollectionVectorIndexOneShotOpenSetup(&response.Stats)
 		return response, err
 	}
-	response, err = searcher.Search(VectorIndexSearcherSearchOptions{
+	response, err = searcher.searchUnchecked(VectorIndexSearcherSearchOptions{
 		Query:                     opts.Query,
 		QueryMode:                 opts.QueryMode,
 		QuantizedIndexName:        opts.QuantizedIndexName,
@@ -1444,6 +1453,9 @@ func (c *Collection) searchVectorIndexOneShot(opts VectorIndexSearchOptions) (Ve
 // manifest identity; steady-state searches reuse that prepared state and
 // caller-owned result buffer instead of opening a VectorIndexSearcher per call.
 func (c *Collection) SearchVectorIndexWithBuffer(opts VectorIndexSearchOptions, buffer *VectorIndexSearchBuffer) (VectorIndexSearchResponse, error) {
+	if c != nil && c.RLSEnabled() {
+		return VectorIndexSearchResponse{}, ErrRLSMissingPrincipal
+	}
 	return c.searchVectorIndexWithBuffer(opts, buffer, false)
 }
 
@@ -1925,6 +1937,9 @@ func vectorIndexSearchStatsAreBufferedNoDocumentQuantizedRoute(stats VectorIndex
 // document fetch. For the current exact no-document high-QPS contract, pair a
 // reusable searcher with SearchWithBuffer and a warmed caller-owned buffer.
 func (c *Collection) OpenVectorIndexSearcher(opts VectorIndexSearcherOptions) (*VectorIndexSearcher, error) {
+	if c != nil && c.RLSEnabled() {
+		return nil, ErrRLSMissingPrincipal
+	}
 	searcher, _, err := c.openVectorIndexSearcher(opts)
 	return searcher, err
 }
@@ -2068,6 +2083,13 @@ func failClosedColumnGraphReaderOpenStatus(def VectorIndexDefinition, status Vec
 // Search runs one vector-index query against the searcher's bound snapshot.
 // Returned result IDs and documents are copied into response-owned buffers.
 func (s *VectorIndexSearcher) Search(opts VectorIndexSearcherSearchOptions) (VectorIndexSearchResponse, error) {
+	if s != nil && s.collection != nil && s.collection.RLSEnabled() {
+		return VectorIndexSearchResponse{}, ErrRLSMissingPrincipal
+	}
+	return s.searchUnchecked(opts)
+}
+
+func (s *VectorIndexSearcher) searchUnchecked(opts VectorIndexSearcherSearchOptions) (VectorIndexSearchResponse, error) {
 	var response VectorIndexSearchResponse
 	if s == nil || s.reader == nil || s.collection == nil {
 		return response, errors.New("collections: nil vector index searcher")
@@ -2176,7 +2198,7 @@ func (s *VectorIndexSearcher) Search(opts VectorIndexSearcherSearchOptions) (Vec
 			}
 		} else {
 			response.Stats.DocumentRowRefUnsupported++
-			documents, err = s.documentView.FetchDocumentsByID(ids, documentFetchOptions)
+			documents, err = s.documentView.fetchDocumentsByIDUnchecked(ids, documentFetchOptions)
 			if err != nil {
 				return response, err
 			}
@@ -2232,6 +2254,10 @@ func (s *VectorIndexSearcher) SearchWithBuffer(opts VectorIndexSearcherSearchOpt
 	if s == nil || s.reader == nil || s.collection == nil {
 		clear(previousResults)
 		return response, errors.New("collections: nil vector index searcher")
+	}
+	if s.collection.RLSEnabled() {
+		clear(previousResults)
+		return response, ErrRLSMissingPrincipal
 	}
 	response.IndexName = s.indexName
 	response.Strategy = s.strategy

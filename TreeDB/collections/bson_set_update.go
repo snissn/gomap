@@ -57,6 +57,13 @@ var bsonSetBatchDocumentIDHashSeed = maphash.MakeSeed()
 // updates append their deterministic command frame before returning, and
 // Flush/Close later publishes the covered roots.
 func (c *Collection) UpdateBSONSet(documentID []byte, fields []BSONSetField) (bool, bool, error) {
+	if c.RLSEnabled() {
+		return false, false, ErrRLSMissingPrincipal
+	}
+	return c.updateBSONSetUnchecked(documentID, fields)
+}
+
+func (c *Collection) updateBSONSetUnchecked(documentID []byte, fields []BSONSetField) (bool, bool, error) {
 	if c != nil && c.nativeJSON != nil {
 		return c.nativeUpdateBSONSet(documentID, fields)
 	}
@@ -103,6 +110,9 @@ func (c *Collection) CanParallelNativeBSONSet() bool {
 // if a concurrent row conflict triggered a retry so callers can escalate hot
 // keys to serialized batch coalescing.
 func (c *Collection) UpdateBSONSetParallel(documentID []byte, fields []BSONSetField) (matched, modified, contended bool, err error) {
+	if c.RLSEnabled() {
+		return false, false, false, ErrRLSMissingPrincipal
+	}
 	if c != nil && c.nativeJSON != nil {
 		matched, modified, _, contended, err = c.nativeUpdateBSONSetWithJournalObserved(documentID, fields, false)
 		return matched, modified, contended, err
@@ -114,6 +124,9 @@ func (c *Collection) UpdateBSONSetParallel(documentID []byte, fields []BSONSetFi
 // UpdateBSONSetWithJournalReceipt runs the original singleton BSON update and
 // returns any checked journal completion from its final attempt.
 func (c *Collection) UpdateBSONSetWithJournalReceipt(documentID []byte, fields []BSONSetField) (matched, modified bool, completion backenddb.NativeJournalCompletion, err error) {
+	if c.RLSEnabled() {
+		return false, false, completion, ErrRLSMissingPrincipal
+	}
 	if c != nil && c.nativeJSON != nil && c.manager != nil && c.manager.CanShareStandaloneJournalBoundary() {
 		matched, modified, completion, err = c.nativeUpdateBSONSetWithJournal(documentID, fields, true)
 		if !c.nativeJSON.db.OwnsNativeJournalCompletion(completion) {
@@ -194,6 +207,9 @@ func (c *Collection) updateBSONSetDirect(documentID []byte, spec bsonSetUpdate, 
 // value changes in the planning snapshot. This is the BSON-set equivalent of
 // UpdateBatchIfNoSecondaryUniqueIndexChanges.
 func (c *Collection) UpdateBSONSetBatchIfNoSecondaryUniqueIndexChanges(items []BSONSetUpdateBatchItem) ([]UpdateBatchResult, bool, error) {
+	if c.RLSEnabled() {
+		return nil, false, ErrRLSMissingPrincipal
+	}
 	if c != nil && c.nativeJSON != nil {
 		if items == nil {
 			items = []BSONSetUpdateBatchItem{}
@@ -221,6 +237,9 @@ func (c *Collection) UpdateBSONSetBatchIfNoSecondaryUniqueIndexChanges(items []B
 // result can report proved logical installation alongside such an error.
 // Missing and unchanged rows retain the caller's fresh-fence duty.
 func (c *Collection) UpdateBSONSetBatchIfNoSecondaryUniqueIndexChangesWithJournalReceipt(items []BSONSetUpdateBatchItem) (results []UpdateBatchResult, batched bool, completion backenddb.NativeJournalCompletion, err error) {
+	if c.RLSEnabled() {
+		return nil, false, completion, ErrRLSMissingPrincipal
+	}
 	if c == nil {
 		return nil, false, completion, errCollectionNil
 	}
@@ -243,6 +262,9 @@ func (c *Collection) UpdateBSONSetBatchIfNoSecondaryUniqueIndexChangesWithJourna
 // externally-owned collection update command-WAL frame. It is reserved for R3a
 // deterministic apply.
 func (c *Collection) PrepareBSONSetUpdateBatchCommandWAL(items []BSONSetUpdateBatchItem) ([]UpdateBatchResult, []commitlog.CollectionDocument, error) {
+	if c.RLSEnabled() {
+		return nil, nil, ErrRLSMissingPrincipal
+	}
 	if c == nil {
 		return nil, nil, errCollectionNil
 	}
@@ -285,6 +307,9 @@ func (c *Collection) PrepareBSONSetUpdateBatchCommandWAL(items []BSONSetUpdateBa
 // callers use UpdateBSONSet or
 // UpdateBSONSetBatchIfNoSecondaryUniqueIndexChanges.
 func (c *Collection) UpdateBSONSetBatchWithCommandWALIntent(setItems []BSONSetUpdateBatchItem, commandWALDocuments []commitlog.CollectionDocument, commandWALIntent *backenddb.CommandWALIntent) ([]UpdateBatchResult, error) {
+	if c.RLSEnabled() {
+		return nil, ErrRLSMissingPrincipal
+	}
 	if commandWALIntent == nil {
 		return nil, errors.New("collections: UpdateBSONSetBatchWithCommandWALIntent requires command WAL intent")
 	}

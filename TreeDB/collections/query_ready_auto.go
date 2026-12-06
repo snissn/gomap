@@ -849,6 +849,35 @@ func (c *Collection) RunColumnAnalyticalQuery(ctx context.Context, req ColumnPhy
 	if c == nil {
 		return ColumnPhysicalQueryResult{}, errCollectionNil
 	}
+	if c.RLSEnabled() {
+		p, policy, bypass, err := c.ResolveRLSPrincipal(ctx)
+		if err != nil {
+			return ColumnPhysicalQueryResult{}, err
+		}
+		if !bypass {
+			if req.AggregateMetadataName != "" {
+				return ColumnPhysicalQueryResult{}, fmt.Errorf("%w: aggregate metadata shortcut is disabled when RLS is enabled", ErrColumnQueryPlanUnsupported)
+			}
+			if policy.ReadPredicate != nil {
+				return ColumnPhysicalQueryResult{}, fmt.Errorf("%w: custom RLS ReadPredicate requires row-level evaluation", ErrColumnQueryPlanUnsupported)
+			}
+			tenantField := policy.EffectiveTenantField()
+			hasTenantEq := false
+			for _, pred := range req.Predicates {
+				colPath := pred.Column
+				if _, col, ok, colErr := c.typedColumnBoolPredicateCatalogColumn(pred.Column); colErr == nil && ok && col.Path != "" {
+					colPath = col.Path
+				}
+				if colPath == tenantField && (pred.Kind == "" || pred.Kind == ColumnPhysicalQueryPredicateEqual) && pred.Value == p.TenantID {
+					hasTenantEq = true
+					break
+				}
+			}
+			if !hasTenantEq {
+				return ColumnPhysicalQueryResult{}, fmt.Errorf("%w: analytical column query missing RLS tenant predicate", ErrColumnQueryPlanUnsupported)
+			}
+		}
+	}
 	if err := validateColumnPhysicalQueryRequest(req); err != nil {
 		return ColumnPhysicalQueryResult{}, err
 	}
@@ -862,7 +891,7 @@ func (c *Collection) RunColumnAnalyticalQuery(ctx context.Context, req ColumnPhy
 	// Aggregate metadata fast path is valid only on insert-only state.
 	if req.AggregateMetadataName != "" {
 		if !hasMutations {
-			if res, err := c.RunColumnPhysicalQuery(req); err == nil {
+			if res, err := c.runColumnPhysicalQueryUnchecked(req); err == nil {
 				return res, nil
 			}
 		}
@@ -888,7 +917,7 @@ func (c *Collection) RunColumnAnalyticalQuery(ctx context.Context, req ColumnPhy
 		runner, runErr = c.prepareQueryReadyColumnPhysicalQueryForIdentity(pinnedIdentity, files, req)
 		if runErr == nil {
 			var execErr error
-			res, execErr = runner.Run()
+			res, execErr = runner.runUnchecked()
 			runErr = errors.Join(execErr, runner.Close())
 		}
 		if releasePin != nil {
@@ -920,7 +949,7 @@ func (c *Collection) RunColumnAnalyticalQuery(ctx context.Context, req ColumnPhy
 	// so row-primary sidecars get the same columnar physical execution as
 	// column-shredded collections.
 	if meta.Options.ColumnStore != nil && meta.Options.ColumnStore.Enabled {
-		res, err := c.RunColumnPhysicalQuery(req)
+		res, err := c.runColumnPhysicalQueryUnchecked(req)
 		if err == nil {
 			return res, nil
 		}

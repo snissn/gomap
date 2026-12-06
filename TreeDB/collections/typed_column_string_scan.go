@@ -53,6 +53,9 @@ type TypedColumnStringPredicateScanResult struct {
 // assets and fails closed for unsupported columns instead of reconstructing
 // documents or using row-asset dictionary sidecars.
 func (c *Collection) RunTypedColumnStringPredicateScan(req TypedColumnStringPredicateScanRequest) (TypedColumnStringPredicateScanResult, error) {
+	if c != nil && c.RLSEnabled() {
+		return TypedColumnStringPredicateScanResult{}, ErrRLSMissingPrincipal
+	}
 	if err := validateTypedColumnStringPredicateScanRequest(req); err != nil {
 		return TypedColumnStringPredicateScanResult{}, err
 	}

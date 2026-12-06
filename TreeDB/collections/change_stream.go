@@ -346,6 +346,10 @@ type ChangeStream struct {
 	fullDocument     string
 	maxBuffer        int
 
+	rlsCtx       context.Context
+	rlsPrincipal Principal
+	rlsHasPrinc  bool
+
 	mu          sync.Mutex
 	queue       []ChangeEvent
 	head        int
@@ -870,6 +874,13 @@ func (m *CollectionManager) Watch(ctx context.Context, opts WatchOptions) (*Chan
 		return nil, fmt.Errorf("collections: unsupported FullDocument option %q", opts.FullDocument)
 	}
 
+	rlsPrincipal, rlsHasPrinc := PrincipalFromContext(ctx)
+	if m.rlsEnabledForScope(opts.Collection, opts.CollectionPrefix) {
+		if !rlsHasPrinc || (!rlsPrincipal.AllowBypass && rlsPrincipal.TenantID == "") {
+			return nil, ErrRLSMissingPrincipal
+		}
+	}
+
 	var resumeTok *ChangeResumeToken
 	if opts.ResumeAfter != nil {
 		resumeTok = opts.ResumeAfter
@@ -897,6 +908,19 @@ func (m *CollectionManager) Watch(ctx context.Context, opts WatchOptions) (*Chan
 		return nil, err
 	}
 
+	cs := &ChangeStream{
+		manager:          m,
+		ownerID:          m.changeStreamOwnerID(),
+		collection:       opts.Collection,
+		collectionPrefix: opts.CollectionPrefix,
+		fullDocument:     opts.FullDocument,
+		rlsCtx:           ctx,
+		rlsPrincipal:     rlsPrincipal,
+		rlsHasPrinc:      rlsHasPrinc,
+		notify:           make(chan struct{}, 1),
+		done:             make(chan struct{}),
+	}
+
 	var replay []ChangeEvent
 	initialToken := hub.lastToken
 	if resumeTok != nil {
@@ -915,23 +939,16 @@ func (m *CollectionManager) Watch(ctx context.Context, opts WatchOptions) (*Chan
 		for i := 0; i < hub.historyLen(); i++ {
 			ev := hub.historyAt(i)
 			if ev.Token.Compare(tok) > 0 && matchesWatchEvent(opts.Collection, opts.CollectionPrefix, ev) {
-				replay = append(replay, cloneChangeEventForOptions(ev, opts.FullDocument))
+				if filteredEv, ok := cs.filterRLSEvent(ev); ok {
+					replay = append(replay, cloneChangeEventForOptions(filteredEv, opts.FullDocument))
+				}
 			}
 		}
 	}
 
-	cs := &ChangeStream{
-		manager:          m,
-		ownerID:          m.changeStreamOwnerID(),
-		collection:       opts.Collection,
-		collectionPrefix: opts.CollectionPrefix,
-		fullDocument:     opts.FullDocument,
-		maxBuffer:        max(bufSize, len(replay)+bufSize),
-		queue:            replay,
-		lastToken:        initialToken,
-		notify:           make(chan struct{}, 1),
-		done:             make(chan struct{}),
-	}
+	cs.maxBuffer = max(bufSize, len(replay)+bufSize)
+	cs.queue = replay
+	cs.lastToken = initialToken
 	if len(replay) > 0 {
 		cs.notify <- struct{}{}
 	}
@@ -939,6 +956,75 @@ func (m *CollectionManager) Watch(ctx context.Context, opts WatchOptions) (*Chan
 	hub.setActiveLocked(m, true)
 	hub.mu.Unlock()
 	return cs, nil
+}
+
+func (cs *ChangeStream) filterRLSEvent(ev ChangeEvent) (ChangeEvent, bool) {
+	if cs == nil || cs.manager == nil || !cs.manager.rlsAnyEnabled.Load() {
+		return ev, true
+	}
+	policy := cs.manager.CollectionRLSPolicy(ev.Collection)
+	if !policy.Enabled {
+		return ev, true
+	}
+	if !cs.rlsHasPrinc {
+		return ChangeEvent{}, false
+	}
+	if cs.rlsPrincipal.AllowBypass {
+		return ev, true
+	}
+	if cs.rlsPrincipal.TenantID == "" {
+		return ChangeEvent{}, false
+	}
+	var doc []byte
+	docIsPrior := false
+	switch ev.OperationType {
+	case ChangeOpInsert, ChangeOpReplace:
+		doc = ev.FullDocument
+	case ChangeOpUpdate:
+		if len(ev.FullDocument) > 0 {
+			doc = ev.FullDocument
+		} else if len(ev.UpdatedDocument) > 0 {
+			doc = ev.UpdatedDocument
+		} else {
+			doc = ev.PriorDocument
+			docIsPrior = true
+		}
+	case ChangeOpDelete:
+		doc = ev.PriorDocument
+		docIsPrior = true
+	default:
+		return ChangeEvent{}, false
+	}
+	if len(doc) == 0 {
+		return ChangeEvent{}, false
+	}
+	ok, err := cs.checkRLSEventDocRead(ev.Collection, policy, ev.DocumentFormat, doc)
+	if err != nil || !ok {
+		return ChangeEvent{}, false
+	}
+	// Independently authorize PriorDocument before exposing it on update/replace
+	// events so a cross-tenant reassignment by a bypass admin never leaks the
+	// previous tenant's document to the new tenant's watcher.
+	if !docIsPrior && len(ev.PriorDocument) > 0 {
+		priorOK, priorErr := cs.checkRLSEventDocRead(ev.Collection, policy, ev.DocumentFormat, ev.PriorDocument)
+		if priorErr != nil || !priorOK {
+			ev.PriorDocument = nil
+		}
+	}
+	return ev, true
+}
+
+func (cs *ChangeStream) checkRLSEventDocRead(collection string, policy RLSPolicy, format DocumentFormat, doc []byte) (bool, error) {
+	if (format == DocumentFormatTemplateV1 || hasTemplateV1Magic(doc, templateV1StoredMagic)) && hasTemplateV1Magic(doc, templateV1StoredMagic) {
+		if cs != nil && cs.manager != nil {
+			col, err := cs.manager.OpenCollection(collection)
+			if err != nil {
+				return false, err
+			}
+			return col.checkRLSReadWithMaterializer(cs.rlsCtx, cs.rlsPrincipal, policy, format, doc, nil, nil)
+		}
+	}
+	return checkRLSDocRead(cs.rlsCtx, cs.rlsPrincipal, policy, format, doc)
 }
 
 func matchesWatchEvent(exact, prefix string, ev ChangeEvent) bool {
@@ -1028,35 +1114,41 @@ func (cs *ChangeStream) TryNext() (ChangeEvent, bool, error) {
 	if cs == nil {
 		return ChangeEvent{}, false, ErrChangeStreamClosed
 	}
-	cs.mu.Lock()
-	if cs.head < len(cs.queue) {
-		ev := cs.queue[cs.head]
-		cs.queue[cs.head] = ChangeEvent{}
-		cs.head++
-		if cs.head == len(cs.queue) {
-			cs.queue = cs.queue[:0]
-			cs.head = 0
-		} else if cs.head >= 64 && cs.head*2 >= len(cs.queue) {
-			remaining := copy(cs.queue, cs.queue[cs.head:])
-			clear(cs.queue[remaining:])
-			cs.queue = cs.queue[:remaining]
-			cs.head = 0
+	for {
+		cs.mu.Lock()
+		if cs.head < len(cs.queue) {
+			ev := cs.queue[cs.head]
+			cs.queue[cs.head] = ChangeEvent{}
+			cs.head++
+			if cs.head == len(cs.queue) {
+				cs.queue = cs.queue[:0]
+				cs.head = 0
+			} else if cs.head >= 64 && cs.head*2 >= len(cs.queue) {
+				remaining := copy(cs.queue, cs.queue[cs.head:])
+				clear(cs.queue[remaining:])
+				cs.queue = cs.queue[:remaining]
+				cs.head = 0
+			}
+			cs.lastToken = ev.Token
+			cs.mu.Unlock()
+			filtered, ok := cs.filterRLSEvent(ev)
+			if !ok {
+				continue
+			}
+			return cs.maybePopulateUpdateLookup(filtered), true, nil
 		}
-		cs.lastToken = ev.Token
+		if cs.overflowErr != nil {
+			err := cs.overflowErr
+			cs.mu.Unlock()
+			return ChangeEvent{}, false, err
+		}
+		if cs.closed {
+			cs.mu.Unlock()
+			return ChangeEvent{}, false, ErrChangeStreamClosed
+		}
 		cs.mu.Unlock()
-		return cs.maybePopulateUpdateLookup(ev), true, nil
+		return ChangeEvent{}, false, nil
 	}
-	if cs.overflowErr != nil {
-		err := cs.overflowErr
-		cs.mu.Unlock()
-		return ChangeEvent{}, false, err
-	}
-	if cs.closed {
-		cs.mu.Unlock()
-		return ChangeEvent{}, false, ErrChangeStreamClosed
-	}
-	cs.mu.Unlock()
-	return ChangeEvent{}, false, nil
 }
 
 func (cs *ChangeStream) maybePopulateUpdateLookup(ev ChangeEvent) ChangeEvent {
@@ -1074,7 +1166,16 @@ func (cs *ChangeStream) maybePopulateUpdateLookup(ev ChangeEvent) ChangeEvent {
 		return ev
 	}
 	if col, err := cs.manager.OpenCollection(ev.Collection); err == nil && col != nil {
-		if doc, err := col.Get(ev.DocumentID); err == nil && len(doc) > 0 {
+		var (
+			doc []byte
+			err error
+		)
+		if cs.manager.rlsAnyEnabled.Load() {
+			doc, err = col.GetContext(cs.rlsCtx, ev.DocumentID)
+		} else {
+			doc, err = col.Get(ev.DocumentID)
+		}
+		if err == nil && len(doc) > 0 {
 			ev.FullDocument = doc
 			ev.FullDocumentNull = false
 			if ev.SnapshotDocumentFormat == "" {
@@ -1550,7 +1651,9 @@ func (m *CollectionManager) emitChangeEvents(drafts []changeEventDraft) {
 	for w := range hub.watchers {
 		for i := range emitted {
 			if matchesWatchEvent(w.collection, w.collectionPrefix, emitted[i]) {
-				w.enqueue(emitted[i])
+				if filteredEv, ok := w.filterRLSEvent(emitted[i]); ok {
+					w.enqueue(filteredEv)
+				}
 			}
 		}
 	}
@@ -1798,16 +1901,25 @@ func (c *Collection) emitInsertBatchChangeEvents(resultIDs, inputIDs, documents 
 }
 
 func (c *Collection) emitDeleteBatchChangeEvents(ids [][]byte) {
+	c.emitDeleteBatchChangeEventsWithPriors(ids, nil)
+}
+
+func (c *Collection) emitDeleteBatchChangeEventsWithPriors(ids [][]byte, priors [][]byte) {
 	if c == nil || !c.manager.changeStreamEnabled() || len(ids) == 0 {
 		return
 	}
 	format := c.currentDocumentFormat()
 	drafts := make([]changeEventDraft, len(ids))
 	for i, id := range ids {
+		var prior []byte
+		if i < len(priors) {
+			prior = priors[i]
+		}
 		drafts[i] = changeEventDraft{
 			op:             ChangeOpDelete,
 			collection:     c.name,
 			docID:          id,
+			priorDocument:  prior,
 			documentFormat: format,
 		}
 	}

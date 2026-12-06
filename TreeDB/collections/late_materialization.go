@@ -831,6 +831,13 @@ func (c *Collection) QueryLateMaterialized(ctx context.Context, req LateMaterial
 	if err := ctx.Err(); err != nil {
 		return LateMaterializedQueryResult{}, err
 	}
+	_, policy, bypassRLS, err := c.ResolveRLSPrincipal(ctx)
+	if err != nil {
+		return LateMaterializedQueryResult{}, err
+	}
+	if policy.Enabled && !bypassRLS {
+		return LateMaterializedQueryResult{}, ErrRLSDenied
+	}
 	if req.Offset < 0 {
 		return LateMaterializedQueryResult{}, errors.New("collections: QueryLateMaterialized offset cannot be negative")
 	}

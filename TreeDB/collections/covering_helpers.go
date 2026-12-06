@@ -95,7 +95,7 @@ func (c *Collection) estimatedDocumentCount(ctx context.Context) (int64, error) 
 				}
 			}
 			var count int64
-			_, err := c.ScanDocumentIDsFunc(math.MaxInt, func(_ []byte) (bool, error) {
+			_, err := c.scanDocumentIDsFuncUnchecked(math.MaxInt, func(_ []byte) (bool, error) {
 				if ctx != nil {
 					if err := ctx.Err(); err != nil {
 						return false, err
@@ -134,6 +134,22 @@ func (c *Collection) CountDocuments(ctx context.Context, filter DocumentFilter, 
 	if err := ctx.Err(); err != nil {
 		return CountResult{}, err
 	}
+	var (
+		rlsPrincipal Principal
+		rlsPolicy    RLSPolicy
+		rlsEnforce   bool
+	)
+	if c.RLSEnabled() {
+		var (
+			bypass bool
+			rlsErr error
+		)
+		rlsPrincipal, rlsPolicy, bypass, rlsErr = c.ResolveRLSPrincipal(ctx)
+		if rlsErr != nil {
+			return CountResult{}, rlsErr
+		}
+		rlsEnforce = !bypass
+	}
 	compiledFilter, err := compileDocumentFilter(filter)
 	if err != nil {
 		return CountResult{}, err
@@ -144,8 +160,9 @@ func (c *Collection) CountDocuments(ctx context.Context, filter DocumentFilter, 
 	}
 
 	// Empty filter: O(1) live document count when unbounded; otherwise key-only
-	// primary ID scan (0 value-log reads).
-	if filter.IsEmpty() {
+	// primary ID scan (0 value-log reads). Bypassed when RLS is enforced so
+	// cross-tenant documents are never counted.
+	if filter.IsEmpty() && !rlsEnforce {
 		if opts.Limit <= 0 && maxScan <= 0 {
 			count, err := c.estimatedDocumentCount(ctx)
 			if err != nil {
@@ -158,7 +175,7 @@ func (c *Collection) CountDocuments(ctx context.Context, filter DocumentFilter, 
 		if maxScan > 0 {
 			limit = maxScan + 1
 		}
-		_, err := c.ScanDocumentIDsFunc(limit, func(_ []byte) (bool, error) {
+		_, err := c.scanDocumentIDsFuncUnchecked(limit, func(_ []byte) (bool, error) {
 			if err := ctx.Err(); err != nil {
 				return false, err
 			}
@@ -177,22 +194,25 @@ func (c *Collection) CountDocuments(ctx context.Context, filter DocumentFilter, 
 		return CountResult{Count: count, Covering: true}, nil
 	}
 
-	// Covering index fast path.
+	// Covering index fast path (disabled when RLS is enforced because covering
+	// index entries do not evaluate document-level RLS policies).
 	meta := c.currentMeta()
-	if req, empty, ok := planCoveringCountQuery(meta, filter, opts.Limit, maxScan); ok {
-		if empty {
-			return CountResult{Count: 0, Covering: true}, nil
+	if !rlsEnforce {
+		if req, empty, ok := planCoveringCountQuery(meta, filter, opts.Limit, maxScan); ok {
+			if empty {
+				return CountResult{Count: 0, Covering: true}, nil
+			}
+			covRes, err := c.RunCoveringIndexQuery(ctx, req)
+			if err != nil {
+				return CountResult{}, err
+			}
+			return CountResult{
+				Count:               covRes.Count,
+				Covering:            true,
+				PrimaryDocsRead:     covRes.Diagnostics.PrimaryDocsRead,
+				IndexEntriesScanned: covRes.Diagnostics.IndexEntriesScanned,
+			}, nil
 		}
-		covRes, err := c.RunCoveringIndexQuery(ctx, req)
-		if err != nil {
-			return CountResult{}, err
-		}
-		return CountResult{
-			Count:               covRes.Count,
-			Covering:            true,
-			PrimaryDocsRead:     covRes.Diagnostics.PrimaryDocsRead,
-			IndexEntriesScanned: covRes.Diagnostics.IndexEntriesScanned,
-		}, nil
 	}
 
 	// Fallback: index-narrowed or primary scan with predicate evaluation.
@@ -215,7 +235,7 @@ func (c *Collection) CountDocuments(ctx context.Context, filter DocumentFilter, 
 			scanCap = math.MaxInt
 		}
 		if branches, allEmpty, ok := planFilterIndexUnion(meta, filter, scanCap); ok {
-			return c.countDocumentsByIndexUnion(ctx, meta, format, compiledFilter, mat, &jsonScratch, branches, allEmpty, opts.Limit, maxScan)
+			return c.countDocumentsByIndexUnion(ctx, meta, format, compiledFilter, mat, &jsonScratch, branches, allEmpty, opts.Limit, maxScan, rlsEnforce, rlsPrincipal, rlsPolicy)
 		}
 	}
 
@@ -223,7 +243,7 @@ func (c *Collection) CountDocuments(ctx context.Context, filter DocumentFilter, 
 		if empty {
 			return CountResult{}, nil
 		}
-		ids, truncated, err := c.FindByIndexRange(idx.Name, rangeOpts)
+		ids, truncated, err := c.findByIndexRange(idx.Name, rangeOpts)
 		if err != nil {
 			return CountResult{}, err
 		}
@@ -233,7 +253,7 @@ func (c *Collection) CountDocuments(ctx context.Context, filter DocumentFilter, 
 			if err := ctx.Err(); err != nil {
 				return CountResult{}, err
 			}
-			doc, found, err := c.GetInto(id, docScratch[:0])
+			doc, found, err := c.getIntoUnchecked(id, docScratch[:0])
 			if err != nil {
 				return CountResult{}, err
 			}
@@ -242,6 +262,15 @@ func (c *Collection) CountDocuments(ctx context.Context, filter DocumentFilter, 
 			}
 			docScratch = doc
 			res.PrimaryDocsRead++
+			if rlsEnforce {
+				allowed, err := c.checkRLSReadWithMaterializer(ctx, rlsPrincipal, rlsPolicy, format, doc, mat, &jsonScratch)
+				if err != nil {
+					return CountResult{}, err
+				}
+				if !allowed {
+					continue
+				}
+			}
 			ok, err := matchCompiledStoredDocumentFilter(format, doc, compiledFilter, mat, &jsonScratch)
 			if err != nil {
 				return CountResult{}, err
@@ -263,13 +292,22 @@ func (c *Collection) CountDocuments(ctx context.Context, filter DocumentFilter, 
 	if maxScan > 0 {
 		limit = maxScan + 1
 	}
-	_, err = c.ScanBorrowedDocumentsFunc(limit, func(rec BorrowedDocumentRecord) (bool, error) {
+	_, err = c.scanBorrowedDocumentsFunc(nil, limit, func(rec BorrowedDocumentRecord) (bool, error) {
 		if err := ctx.Err(); err != nil {
 			return false, err
 		}
 		res.PrimaryDocsRead++
 		if maxScan > 0 && res.PrimaryDocsRead > int64(maxScan) {
 			return false, fmt.Errorf("collections: count exceeded max scan limit %d", maxScan)
+		}
+		if rlsEnforce {
+			allowed, err := c.checkRLSReadWithMaterializer(ctx, rlsPrincipal, rlsPolicy, format, rec.Document, mat, &jsonScratch)
+			if err != nil {
+				return false, err
+			}
+			if !allowed {
+				return true, nil
+			}
 		}
 		ok, err := matchCompiledStoredDocumentFilter(format, rec.Document, compiledFilter, mat, &jsonScratch)
 		if err != nil {
@@ -307,6 +345,22 @@ func (c *Collection) ScanDocumentsByFilter(ctx context.Context, filter DocumentF
 	if maxResults < 0 {
 		return nil, false, fmt.Errorf("collections: max results must not be negative")
 	}
+	var (
+		rlsEnforce   bool
+		rlsPrincipal Principal
+		rlsPolicy    RLSPolicy
+	)
+	if c.RLSEnabled() {
+		p, policy, bypass, rlsErr := c.ResolveRLSPrincipal(ctx)
+		if rlsErr != nil {
+			return nil, false, rlsErr
+		}
+		if !bypass {
+			rlsEnforce = true
+			rlsPrincipal = p
+			rlsPolicy = policy
+		}
+	}
 	compiledFilter, err := compileDocumentFilter(filter)
 	if err != nil {
 		return nil, false, err
@@ -321,16 +375,18 @@ func (c *Collection) ScanDocumentsByFilter(ctx context.Context, filter DocumentF
 
 	meta := c.currentMeta()
 	format := normalizedDocumentFormat(meta.Options.DocumentFormat)
-	if len(filter.Or) == 0 {
-		if idx, rangeOpts, empty, ok := planFilterIndexScan(meta, filter, scanCap); ok {
-			return c.scanDocumentsByIndexPlan(ctx, meta, format, compiledFilter, idx, rangeOpts, empty, maxResults, scanCap)
-		}
-	} else {
-		if branches, allEmpty, ok := planFilterIndexUnion(meta, filter, scanCap); ok {
-			return c.scanDocumentsByIndexUnion(ctx, meta, format, compiledFilter, branches, allEmpty, maxResults, scanCap)
-		}
-		if idx, rangeOpts, empty, ok := planFilterIndexScan(meta, filter, scanCap); ok {
-			return c.scanDocumentsByIndexPlan(ctx, meta, format, compiledFilter, idx, rangeOpts, empty, maxResults, scanCap)
+	if !rlsEnforce {
+		if len(filter.Or) == 0 {
+			if idx, rangeOpts, empty, ok := planFilterIndexScan(meta, filter, scanCap); ok {
+				return c.scanDocumentsByIndexPlan(ctx, meta, format, compiledFilter, idx, rangeOpts, empty, maxResults, scanCap)
+			}
+		} else {
+			if branches, allEmpty, ok := planFilterIndexUnion(meta, filter, scanCap); ok {
+				return c.scanDocumentsByIndexUnion(ctx, meta, format, compiledFilter, branches, allEmpty, maxResults, scanCap)
+			}
+			if idx, rangeOpts, empty, ok := planFilterIndexScan(meta, filter, scanCap); ok {
+				return c.scanDocumentsByIndexPlan(ctx, meta, format, compiledFilter, idx, rangeOpts, empty, maxResults, scanCap)
+			}
 		}
 	}
 	var mat *StoredDocumentJSONMaterializer
@@ -349,9 +405,18 @@ func (c *Collection) ScanDocumentsByFilter(ctx context.Context, filter DocumentF
 	}
 	out := make([]DocumentRecord, 0, initialCap)
 	reachedLimit := false
-	scanTruncated, err := c.ScanBorrowedDocumentsFunc(scanCap, func(rec BorrowedDocumentRecord) (bool, error) {
+	scanTruncated, err := c.scanBorrowedDocumentsFunc(nil, scanCap, func(rec BorrowedDocumentRecord) (bool, error) {
 		if err := ctx.Err(); err != nil {
 			return false, err
+		}
+		if rlsEnforce {
+			allowed, rlsErr := c.checkRLSReadWithMaterializer(ctx, rlsPrincipal, rlsPolicy, format, rec.Document, mat, &jsonScratch)
+			if rlsErr != nil {
+				return false, rlsErr
+			}
+			if !allowed {
+				return true, nil
+			}
 		}
 		ok, err := matchCompiledStoredDocumentFilter(format, rec.Document, compiledFilter, mat, &jsonScratch)
 		if err != nil {
@@ -395,6 +460,22 @@ func (c *Collection) Distinct(ctx context.Context, field string, filter Document
 	if err := validateMutationPath(field); err != nil {
 		return DistinctResult{}, fmt.Errorf("collections: invalid distinct field %q: %w", field, err)
 	}
+	var (
+		rlsPrincipal Principal
+		rlsPolicy    RLSPolicy
+		rlsEnforce   bool
+	)
+	if c.RLSEnabled() {
+		var (
+			bypass bool
+			rlsErr error
+		)
+		rlsPrincipal, rlsPolicy, bypass, rlsErr = c.ResolveRLSPrincipal(ctx)
+		if rlsErr != nil {
+			return DistinctResult{}, rlsErr
+		}
+		rlsEnforce = !bypass
+	}
 	compiledFilter, err := compileDocumentFilter(filter)
 	if err != nil {
 		return DistinctResult{}, err
@@ -406,48 +487,50 @@ func (c *Collection) Distinct(ctx context.Context, field string, filter Document
 
 	meta := c.currentMeta()
 	format := normalizedDocumentFormat(meta.Options.DocumentFormat)
-	if req, empty, ok := planCoveringDistinctQuery(meta, field, filter, opts.Limit, maxScan); ok {
-		if empty {
-			return DistinctResult{Covering: true}, nil
-		}
-		req.DistinctExcludeMissing = true
-		covRes, err := c.RunCoveringIndexQuery(ctx, req)
-		if err != nil {
-			return DistinctResult{}, err
-		}
-		vals := make([]FieldValue, 0, len(covRes.DistinctValues))
-		coveringOK := true
-		dupCollapsed := false
-		for _, cv := range covRes.DistinctValues {
-			if cv.Kind == ProjectedScalarMissing {
-				continue
+	if !rlsEnforce {
+		if req, empty, ok := planCoveringDistinctQuery(meta, field, filter, opts.Limit, maxScan); ok {
+			if empty {
+				return DistinctResult{Covering: true}, nil
 			}
-			fv, ok := coveringIndexValueToFieldValueForFormat(format, cv)
-			if !ok {
+			req.DistinctExcludeMissing = true
+			covRes, err := c.RunCoveringIndexQuery(ctx, req)
+			if err != nil {
+				return DistinctResult{}, err
+			}
+			vals := make([]FieldValue, 0, len(covRes.DistinctValues))
+			coveringOK := true
+			dupCollapsed := false
+			for _, cv := range covRes.DistinctValues {
+				if cv.Kind == ProjectedScalarMissing {
+					continue
+				}
+				fv, ok := coveringIndexValueToFieldValueForFormat(format, cv)
+				if !ok {
+					coveringOK = false
+					break
+				}
+				if len(vals) > 0 && fieldValuesEqual(vals[len(vals)-1], fv) {
+					dupCollapsed = true
+					continue
+				}
+				vals = append(vals, fv)
+				if opts.Limit > 0 && len(vals) >= opts.Limit {
+					break
+				}
+			}
+			if coveringOK && opts.Limit > 0 && dupCollapsed && len(vals) < opts.Limit {
+				// Rounded unsigned keys collapsed distinct index entries and may have
+				// consumed req.Limit prematurely; fall back to guarantee full Limit.
 				coveringOK = false
-				break
 			}
-			if len(vals) > 0 && fieldValuesEqual(vals[len(vals)-1], fv) {
-				dupCollapsed = true
-				continue
+			if coveringOK {
+				return DistinctResult{
+					Values:              vals,
+					Covering:            true,
+					PrimaryDocsRead:     covRes.Diagnostics.PrimaryDocsRead,
+					IndexEntriesScanned: covRes.Diagnostics.IndexEntriesScanned,
+				}, nil
 			}
-			vals = append(vals, fv)
-			if opts.Limit > 0 && len(vals) >= opts.Limit {
-				break
-			}
-		}
-		if coveringOK && opts.Limit > 0 && dupCollapsed && len(vals) < opts.Limit {
-			// Rounded unsigned keys collapsed distinct index entries and may have
-			// consumed req.Limit prematurely; fall back to guarantee full Limit.
-			coveringOK = false
-		}
-		if coveringOK {
-			return DistinctResult{
-				Values:              vals,
-				Covering:            true,
-				PrimaryDocsRead:     covRes.Diagnostics.PrimaryDocsRead,
-				IndexEntriesScanned: covRes.Diagnostics.IndexEntriesScanned,
-			}, nil
 		}
 	}
 
@@ -476,7 +559,7 @@ func (c *Collection) Distinct(ctx context.Context, field string, filter Document
 		if empty {
 			return DistinctResult{}, nil
 		}
-		ids, truncated, err := c.FindByIndexRange(idx.Name, rangeOpts)
+		ids, truncated, err := c.findByIndexRange(idx.Name, rangeOpts)
 		if err != nil {
 			return DistinctResult{}, err
 		}
@@ -486,7 +569,7 @@ func (c *Collection) Distinct(ctx context.Context, field string, filter Document
 			if err := ctx.Err(); err != nil {
 				return DistinctResult{}, err
 			}
-			doc, found, err := c.GetInto(id, docScratch[:0])
+			doc, found, err := c.getIntoUnchecked(id, docScratch[:0])
 			if err != nil {
 				return DistinctResult{}, err
 			}
@@ -495,6 +578,15 @@ func (c *Collection) Distinct(ctx context.Context, field string, filter Document
 			}
 			docScratch = doc
 			res.PrimaryDocsRead++
+			if rlsEnforce {
+				allowed, err := c.checkRLSReadWithMaterializer(ctx, rlsPrincipal, rlsPolicy, format, doc, mat, &jsonScratch)
+				if err != nil {
+					return DistinctResult{}, err
+				}
+				if !allowed {
+					continue
+				}
+			}
 			ok, err := matchCompiledStoredDocumentFilter(format, doc, compiledFilter, mat, &jsonScratch)
 			if err != nil {
 				return DistinctResult{}, err
@@ -518,13 +610,22 @@ func (c *Collection) Distinct(ctx context.Context, field string, filter Document
 	if maxScan > 0 {
 		limit = maxScan + 1
 	}
-	_, err = c.ScanDocumentsFunc(limit, func(rec DocumentRecord) (bool, error) {
+	_, err = c.scanDocumentsFunc(nil, limit, func(rec DocumentRecord) (bool, error) {
 		if err := ctx.Err(); err != nil {
 			return false, err
 		}
 		res.PrimaryDocsRead++
 		if maxScan > 0 && res.PrimaryDocsRead > int64(maxScan) {
 			return false, fmt.Errorf("collections: distinct exceeded max scan limit %d", maxScan)
+		}
+		if rlsEnforce {
+			allowed, err := c.checkRLSReadWithMaterializer(ctx, rlsPrincipal, rlsPolicy, format, rec.Document, mat, &jsonScratch)
+			if err != nil {
+				return false, err
+			}
+			if !allowed {
+				return true, nil
+			}
 		}
 		ok, err := matchCompiledStoredDocumentFilter(format, rec.Document, compiledFilter, mat, &jsonScratch)
 		if err != nil {
@@ -539,7 +640,7 @@ func (c *Collection) Distinct(ctx context.Context, field string, filter Document
 			}
 		}
 		return true, nil
-	})
+	}, false)
 	if err != nil {
 		return DistinctResult{}, err
 	}
@@ -1223,6 +1324,48 @@ func primaryKeyRangeScanBounds(opts PrimaryKeyRangeScanOptions) (startBound, end
 // views valid only until fn returns. Callers must not mutate or retain either
 // slice, and must not reenter Collection from within fn.
 func (c *Collection) ScanBorrowedDocumentsRangeFunc(opts PrimaryKeyRangeScanOptions, maxDocuments int, fn func(BorrowedDocumentRecord) (bool, error)) (bool, error) {
+	if c.RLSEnabled() {
+		return false, ErrRLSMissingPrincipal
+	}
+	return c.scanBorrowedDocumentsRangeFuncUnchecked(opts, maxDocuments, fn)
+}
+
+// ScanBorrowedDocumentsRangeFuncContext is the context-aware form of
+// ScanBorrowedDocumentsRangeFunc that enforces RLS when enabled.
+func (c *Collection) ScanBorrowedDocumentsRangeFuncContext(ctx context.Context, opts PrimaryKeyRangeScanOptions, maxDocuments int, fn func(BorrowedDocumentRecord) (bool, error)) (bool, error) {
+	if !c.RLSEnabled() {
+		return c.scanBorrowedDocumentsRangeFuncUnchecked(opts, maxDocuments, fn)
+	}
+	p, policy, bypass, err := c.ResolveRLSPrincipal(ctx)
+	if err != nil {
+		return false, err
+	}
+	if bypass {
+		return c.scanBorrowedDocumentsRangeFuncUnchecked(opts, maxDocuments, fn)
+	}
+	format := c.rlsDocFormat()
+	var mat *StoredDocumentJSONMaterializer
+	if format == DocumentFormatTemplateV1 {
+		mat, err = c.NewStoredDocumentJSONMaterializer()
+		if err != nil {
+			return false, err
+		}
+		defer func() { _ = mat.Close() }()
+	}
+	var jsonScratch []byte
+	return c.scanBorrowedDocumentsRangeFuncUnchecked(opts, maxDocuments, func(rec BorrowedDocumentRecord) (bool, error) {
+		allowed, rlsErr := c.checkRLSReadWithMaterializer(ctx, p, policy, format, rec.Document, mat, &jsonScratch)
+		if rlsErr != nil {
+			return false, rlsErr
+		}
+		if !allowed {
+			return true, nil
+		}
+		return fn(rec)
+	})
+}
+
+func (c *Collection) scanBorrowedDocumentsRangeFuncUnchecked(opts PrimaryKeyRangeScanOptions, maxDocuments int, fn func(BorrowedDocumentRecord) (bool, error)) (bool, error) {
 	if c == nil {
 		return false, errCollectionNil
 	}
@@ -1334,6 +1477,7 @@ func (c *Collection) ScanBorrowedDocumentsRangeFunc(opts PrimaryKeyRangeScanOpti
 // snapshot and iterator without reopening snapshots or re-seeking between pages.
 // Callers must always call Close when finished.
 type PrimaryKeyRangeCursor struct {
+	collection *Collection
 	snap       *backenddb.Snapshot
 	it         iterator.UnsafeIterator
 	startBound []byte
@@ -1349,6 +1493,9 @@ type PrimaryKeyRangeCursor struct {
 // collection requires native or column-reconstructed scanning (callers should
 // fall back to ScanBorrowedDocumentsRangeFunc).
 func (c *Collection) OpenPrimaryKeyRangeCursor(opts PrimaryKeyRangeScanOptions) (*PrimaryKeyRangeCursor, error) {
+	if c.RLSEnabled() {
+		return nil, ErrRLSMissingPrincipal
+	}
 	if c == nil {
 		return nil, errCollectionNil
 	}
@@ -1399,6 +1546,7 @@ func (c *Collection) OpenPrimaryKeyRangeCursor(opts PrimaryKeyRangeScanOptions) 
 		return nil, nil
 	}
 	return &PrimaryKeyRangeCursor{
+		collection: c,
 		snap:       snap,
 		it:         it,
 		startBound: ownedStart,
@@ -1410,6 +1558,9 @@ func (c *Collection) OpenPrimaryKeyRangeCursor(opts PrimaryKeyRangeScanOptions) 
 // Next returns the next live primary document. The returned slices are borrowed
 // from the underlying iterator and are only valid until the next Next or Close.
 func (cur *PrimaryKeyRangeCursor) Next() (BorrowedDocumentRecord, bool, error) {
+	if cur != nil && cur.collection != nil && cur.collection.RLSEnabled() {
+		return BorrowedDocumentRecord{}, false, ErrRLSMissingPrincipal
+	}
 	if cur == nil || cur.closed || cur.done || cur.it == nil {
 		return BorrowedDocumentRecord{}, false, nil
 	}

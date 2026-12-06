@@ -363,6 +363,16 @@ func (c *Collection) MutateDocument(id []byte, mut DocumentMutation, opts Mutate
 	if c == nil {
 		return MutateResult{}, errCollectionNil
 	}
+	if c.RLSEnabled() {
+		return MutateResult{}, ErrRLSMissingPrincipal
+	}
+	return c.mutateDocumentUnchecked(id, mut, opts)
+}
+
+func (c *Collection) mutateDocumentUnchecked(id []byte, mut DocumentMutation, opts MutateOptions) (MutateResult, error) {
+	if c == nil {
+		return MutateResult{}, errCollectionNil
+	}
 	if len(id) == 0 {
 		return MutateResult{}, errors.New("collections: document id cannot be empty")
 	}
@@ -387,7 +397,7 @@ func (c *Collection) MutateDocument(id []byte, mut DocumentMutation, opts Mutate
 	// Fast path 1: template-v1 slotted TD1D byte-splice patching (zero JSON materialization).
 	if format == DocumentFormatTemplateV1 {
 		if patches, ok := documentMutationToTemplateV1Patches(mut); ok {
-			matched, modified, _, err := c.UpdateTemplateV1Patch(id, patches)
+			matched, modified, _, err := c.updateTemplateV1PatchValidated(id, patches, false)
 			if err != nil {
 				return MutateResult{}, err
 			}
@@ -409,7 +419,7 @@ func (c *Collection) MutateDocument(id []byte, mut DocumentMutation, opts Mutate
 	// Fast path 2: BSON pure top-level $set -> UpdateBSONSet.
 	if format == DocumentFormatBSON {
 		if bsonFields, ok := documentMutationToBSONSetFields(mut); ok {
-			matched, modified, err := c.UpdateBSONSet(id, bsonFields)
+			matched, modified, err := c.updateBSONSetUnchecked(id, bsonFields)
 			if err != nil {
 				return MutateResult{}, err
 			}
@@ -425,9 +435,9 @@ func (c *Collection) MutateDocument(id []byte, mut DocumentMutation, opts Mutate
 			}
 			return c.upsertMutatedDocument(id, format, nil, mut, opts)
 		}
-		matched, modified, err := c.Update(id, func(current []byte) ([]byte, bool, error) {
+		matched, modified, err := c.updateWithChangeOpUnchecked(id, func(current []byte) ([]byte, bool, error) {
 			return applyDocumentMutationBSON(current, mut)
-		})
+		}, ChangeOpUpdate, nil)
 		if err != nil {
 			return MutateResult{}, err
 		}
@@ -452,9 +462,9 @@ func (c *Collection) MutateDocument(id []byte, mut DocumentMutation, opts Mutate
 	if c.nativeJSON != nil {
 		matched, modified, err = c.nativeUpdateJSONMutation(id, mut)
 	} else {
-		matched, modified, err = c.Update(id, func(current []byte) ([]byte, bool, error) {
+		matched, modified, err = c.updateWithChangeOpUnchecked(id, func(current []byte) ([]byte, bool, error) {
 			return applyDocumentMutationJSON(current, mut)
-		})
+		}, ChangeOpUpdate, nil)
 	}
 	if err != nil {
 		return MutateResult{}, err
@@ -477,7 +487,7 @@ func (c *Collection) upsertMutatedDocument(id []byte, format DocumentFormat, fil
 	if err != nil {
 		return MutateResult{}, err
 	}
-	insertedID, err := c.Insert(id, doc)
+	insertedID, err := c.insertUnchecked(id, doc)
 	if err == nil {
 		return MutateResult{
 			MatchedCount: 0,
@@ -507,7 +517,7 @@ func (c *Collection) upsertMutatedDocument(id []byte, format DocumentFormat, fil
 	// Concurrent insert won the race on an unfiltered by-ID upsert: retry once as an update.
 	retryOpts := opts
 	retryOpts.Upsert = false
-	return c.MutateDocument(id, mut, retryOpts)
+	return c.mutateDocumentUnchecked(id, mut, retryOpts)
 }
 
 func buildUpsertDocument(format DocumentFormat, id []byte, mut DocumentMutation, opts MutateOptions) ([]byte, error) {
@@ -536,6 +546,13 @@ func (c *Collection) MutateByFilter(ctx context.Context, filter DocumentFilter, 
 	}
 	if err := ctx.Err(); err != nil {
 		return MutateResult{}, err
+	}
+	_, policy, bypassRLS, rlsErr := c.ResolveRLSPrincipal(ctx)
+	if rlsErr != nil {
+		return MutateResult{}, rlsErr
+	}
+	if policy.Enabled && !bypassRLS {
+		return MutateResult{}, ErrRLSDenied
 	}
 	if err := mut.Validate(); err != nil {
 		return MutateResult{}, err
@@ -626,7 +643,7 @@ func (c *Collection) MutateByFilter(ctx context.Context, filter DocumentFilter, 
 				for _, id := range candidateIDs[start:end] {
 					items = append(items, TemplateV1PatchBatchItem{DocumentID: id, Patches: patches})
 				}
-				results, _, err := c.UpdateTemplateV1PatchBatch(items)
+				results, _, err := c.updateTemplateV1PatchBatchValidated(items, false, false)
 				if err != nil {
 					return total.result(), err
 				}
@@ -689,13 +706,13 @@ func (c *Collection) MutateByFilter(ctx context.Context, filter DocumentFilter, 
 				},
 			})
 		}
-		results, batched, err := c.UpdateBatchIfNoSecondaryUniqueIndexChanges(items)
+		results, batched, err := c.updateBatchIfNoSecondaryUniqueIndexChangesUnchecked(items)
 		if err != nil {
 			return total.result(), err
 		}
 		if !batched {
 			clear(matchedFlags)
-			results, err = c.UpdateBatch(items)
+			results, err = c.updateBatchUnchecked(items)
 			if err != nil {
 				return total.result(), err
 			}
@@ -744,7 +761,7 @@ func (c *Collection) mutateIfFilterMatches(id []byte, format DocumentFormat, fil
 	}
 	var jsonScratch []byte
 	filterMatched := false
-	_, modified, err := c.Update(id, func(current []byte) ([]byte, bool, error) {
+	_, modified, err := c.updateWithChangeOpUnchecked(id, func(current []byte) ([]byte, bool, error) {
 		ok, err := matchCompiledStoredDocumentFilter(format, current, compiledFilter, mat, &jsonScratch)
 		if err != nil || !ok {
 			filterMatched = false
@@ -752,7 +769,7 @@ func (c *Collection) mutateIfFilterMatches(id []byte, format DocumentFormat, fil
 		}
 		filterMatched = true
 		return applyStoredDocumentMutationWithFilter(format, current, compiledFilter, mut, mat, &jsonScratch)
-	})
+	}, ChangeOpUpdate, nil)
 	if err != nil {
 		return false, false, err
 	}
@@ -770,6 +787,13 @@ func (c *Collection) DeleteByFilter(ctx context.Context, filter DocumentFilter, 
 	}
 	if err := ctx.Err(); err != nil {
 		return 0, err
+	}
+	_, policy, bypassRLS, err := c.ResolveRLSPrincipal(ctx)
+	if err != nil {
+		return 0, err
+	}
+	if policy.Enabled && !bypassRLS {
+		return 0, ErrRLSDenied
 	}
 	compiledFilter, err := compileDocumentFilter(filter)
 	if err != nil {
@@ -791,7 +815,7 @@ func (c *Collection) DeleteByFilter(ctx context.Context, filter DocumentFilter, 
 	var jsonScratch []byte
 	if !opts.Multi {
 		applied, err := c.applyFirstMatchingCandidate(ctx, filter, maxScan, "filter", func(id []byte) (bool, error) {
-			return c.DeleteDocumentIf(id, func(current []byte) (bool, error) {
+			return c.deleteDocumentIfUnchecked(id, func(current []byte) (bool, error) {
 				return matchCompiledStoredDocumentFilter(format, current, compiledFilter, mat, &jsonScratch)
 			})
 		})
@@ -826,7 +850,7 @@ func (c *Collection) DeleteByFilter(ctx context.Context, filter DocumentFilter, 
 				return deletedTotal, err
 			}
 			end := min(start+batchSize, len(candidateIDs))
-			n, err := c.DeleteBatch(candidateIDs[start:end])
+			n, err := c.DeleteBatchContext(ctx, candidateIDs[start:end])
 			if err != nil {
 				return deletedTotal, err
 			}
@@ -840,7 +864,7 @@ func (c *Collection) DeleteByFilter(ctx context.Context, filter DocumentFilter, 
 		if err := ctx.Err(); err != nil {
 			return deletedTotal, err
 		}
-		deleted, err := c.DeleteDocumentIf(id, func(current []byte) (bool, error) {
+		deleted, err := c.deleteDocumentIfUnchecked(id, func(current []byte) (bool, error) {
 			return matchCompiledStoredDocumentFilter(format, current, compiledFilter, mat, &jsonScratch)
 		})
 		if err != nil {
@@ -903,7 +927,7 @@ func (c *Collection) applyFirstMatchingCandidate(ctx context.Context, filter Doc
 		if empty {
 			return false, nil
 		}
-		ids, truncated, err := c.FindByIndexRange(idx.Name, opts)
+		ids, truncated, err := c.findByIndexRange(idx.Name, opts)
 		if err != nil {
 			return false, err
 		}
@@ -959,7 +983,7 @@ func (c *Collection) applyFirstMatchingCandidate(ctx context.Context, filter Doc
 		var selectedID []byte
 		var err error
 		if filter.IsEmpty() && afterID == nil {
-			_, err = c.ScanDocumentIDsFunc(stepLimit, func(id []byte) (bool, error) {
+			_, err = c.scanDocumentIDsFuncUnchecked(stepLimit, func(id []byte) (bool, error) {
 				if err := ctx.Err(); err != nil {
 					return false, err
 				}
@@ -971,7 +995,7 @@ func (c *Collection) applyFirstMatchingCandidate(ctx context.Context, filter Doc
 				return false, nil
 			})
 		} else {
-			_, err = c.ScanDocumentsAfterFunc(afterID, stepLimit, func(rec DocumentRecord) (bool, error) {
+			_, err = c.scanDocumentsFunc(afterID, stepLimit, func(rec DocumentRecord) (bool, error) {
 				if err := ctx.Err(); err != nil {
 					return false, err
 				}
@@ -990,7 +1014,7 @@ func (c *Collection) applyFirstMatchingCandidate(ctx context.Context, filter Doc
 				}
 				selectedID = bytes.Clone(rec.ID)
 				return false, nil
-			})
+			}, false)
 		}
 		if err != nil {
 			return false, err
@@ -1021,7 +1045,7 @@ func (c *Collection) selectCandidateIDsForMultiFilter(ctx context.Context, filte
 		if empty {
 			return nil, nil
 		}
-		ids, truncated, err := c.FindByIndexRange(idx.Name, opts)
+		ids, truncated, err := c.findByIndexRange(idx.Name, opts)
 		if err != nil {
 			return nil, err
 		}
@@ -1049,7 +1073,7 @@ func (c *Collection) selectCandidateIDsForMultiFilter(ctx context.Context, filte
 		if maxScan > 0 {
 			limit = maxScan + 1
 		}
-		_, err := c.ScanDocumentIDsFunc(limit, func(id []byte) (bool, error) {
+		_, err := c.scanDocumentIDsFuncUnchecked(limit, func(id []byte) (bool, error) {
 			if err := ctx.Err(); err != nil {
 				return false, err
 			}
@@ -1066,7 +1090,7 @@ func (c *Collection) selectCandidateIDsForMultiFilter(ctx context.Context, filte
 	if maxScan > 0 {
 		limit = maxScan + 1
 	}
-	_, err = c.ScanDocumentsFunc(limit, func(rec DocumentRecord) (bool, error) {
+	_, err = c.scanDocumentsFunc(nil, limit, func(rec DocumentRecord) (bool, error) {
 		if err := ctx.Err(); err != nil {
 			return false, err
 		}
@@ -1082,7 +1106,7 @@ func (c *Collection) selectCandidateIDsForMultiFilter(ctx context.Context, filte
 			ids = append(ids, bytes.Clone(rec.ID))
 		}
 		return true, nil
-	})
+	}, false)
 	return ids, err
 }
 

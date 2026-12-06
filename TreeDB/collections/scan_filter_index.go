@@ -298,7 +298,7 @@ func (c *Collection) scanDocumentsByIndexPlan(
 	}
 	rangeOpts.Limit = scanCap
 	reachedLimit := false
-	scanTruncated, err := c.ScanBorrowedDocumentsByIndexRange(idx.Name, rangeOpts, func(rec BorrowedDocumentRecord) (bool, error) {
+	scanTruncated, _, err := c.scanDocumentsByIndexRange(idx.Name, rangeOpts, func(rec BorrowedDocumentRecord) (bool, error) {
 		if err := ctx.Err(); err != nil {
 			return false, err
 		}
@@ -455,6 +455,9 @@ func (c *Collection) countDocumentsByIndexUnion(
 	allEmpty bool,
 	limit int64,
 	maxScan int,
+	rlsEnforce bool,
+	rlsPrincipal Principal,
+	rlsPolicy RLSPolicy,
 ) (CountResult, error) {
 	if allEmpty || len(branches) == 0 {
 		return CountResult{}, nil
@@ -510,6 +513,15 @@ func (c *Collection) countDocumentsByIndexUnion(
 						return true, nil
 					}
 					seenIDs[string(rec.ID)] = struct{}{}
+				}
+				if rlsEnforce {
+					allowed, err := c.checkRLSReadWithMaterializer(ctx, rlsPrincipal, rlsPolicy, format, rec.Document, mat, jsonScratch)
+					if err != nil {
+						return false, err
+					}
+					if !allowed {
+						return true, nil
+					}
 				}
 				ok, err := matchCompiledStoredDocumentFilter(format, rec.Document, compiledFilter, mat, jsonScratch)
 				if err != nil {

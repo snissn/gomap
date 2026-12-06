@@ -54,6 +54,7 @@ type hybridSearchExecutionPlan struct {
 	topK                          int
 	scalarLookupLimit             int
 	scalarAggregateLimit          int
+	rlsAllowedIDs                 hybridScalarIDs
 }
 
 var hybridSearchAfterReadOwnerAcquiredHookForTest struct {
@@ -109,7 +110,7 @@ func (c *Collection) searchHybridWithCandidateBudgetPolicy(opts HybridSearchOpti
 
 	var baseState hybridSearchStateToken
 	if c.nativeJSON != nil {
-		view, openErr := c.OpenCollectionReadView()
+		view, openErr := c.openCollectionReadViewUnchecked()
 		if openErr != nil {
 			return hybridSearchFailClosed(response, HybridFailClosedReasonSnapshotMismatch, openErr)
 		}
@@ -197,7 +198,8 @@ func (c *Collection) searchHybridWithCandidateBudgetPolicy(opts HybridSearchOpti
 		nativeVectorOnlyShape := plan.text == nil && plan.vector != nil
 		if nativeVectorOnlyShape {
 			// Selected typed serving owns vector-only scalar preparation.
-			plan.ownerBoundVectorScalar = plan.readView != nil &&
+			plan.ownerBoundVectorScalar = !plan.rlsAllowedIDs.present() &&
+				plan.readView != nil &&
 				!plan.nativeColumnGraph &&
 				plan.scalarFilter != nil &&
 				plan.scalarFilterStrategy == HybridScalarFilterStrategyPrefilter
@@ -226,7 +228,12 @@ func (c *Collection) searchHybridWithCandidateBudgetPolicy(opts HybridSearchOpti
 	if plan.scalarFilterStrategy == HybridScalarFilterStrategyPrefilter {
 		candidateAllowSet = allowSet
 	}
-	candidates, candidateStats, err := c.hybridSearchCandidatesWithBudgetPolicy(plan, candidateAllowSet, allowSet, budgetPolicy)
+	filterAllowSet := allowSet
+	if plan.rlsAllowedIDs.present() {
+		candidateAllowSet = intersectHybridScalarIDs(candidateAllowSet, plan.rlsAllowedIDs)
+		filterAllowSet = intersectHybridScalarIDs(filterAllowSet, plan.rlsAllowedIDs)
+	}
+	candidates, candidateStats, err := c.hybridSearchCandidatesWithBudgetPolicy(plan, candidateAllowSet, filterAllowSet, budgetPolicy)
 	hybridMergeStats(&response.Stats, candidateStats)
 	if err != nil {
 		return hybridSearchFailClosed(response, hybridStatsFailClosedReason(candidateStats, hybridCandidateErrorFailClosedReason(err)), err)
@@ -236,8 +243,11 @@ func (c *Collection) searchHybridWithCandidateBudgetPolicy(opts HybridSearchOpti
 	}
 
 	fusionCandidates := candidates
+	if plan.rlsAllowedIDs.present() {
+		fusionCandidates = hybridFilterCandidatesByRLSAllowSet(fusionCandidates, plan.rlsAllowedIDs)
+	}
 	if allowSet.present() && plan.scalarFilterStrategy != HybridScalarFilterStrategyPostfilter {
-		fusionCandidates = hybridFilterCandidatesByScalarAllowSet(candidates, allowSet, &response.Stats)
+		fusionCandidates = hybridFilterCandidatesByScalarAllowSet(fusionCandidates, allowSet, &response.Stats)
 		response.Stats.CandidatesAfterFilter = uint64(len(fusionCandidates))
 	}
 
@@ -379,6 +389,7 @@ func planHybridSearch(opts HybridSearchOptions) (hybridSearchExecutionPlan, erro
 		return plan, fmt.Errorf("%w: max_chunks_per_parent cannot be negative", ErrHybridSearchUnsupported)
 	}
 	plan.topK = opts.TopK
+	plan.rlsAllowedIDs = opts.rlsAllowedIDs
 	plan.fusion = opts.Fusion
 	plan.resultMode = resultMode
 	plan.maxChunksPerParent = opts.MaxChunksPerParent
@@ -1029,9 +1040,9 @@ func (c *Collection) hybridScalarLeafAllowSet(filter HybridScalarFilter, limit i
 	if filter.Range != nil {
 		rangeOpts := *filter.Range
 		rangeOpts.Limit = limit
-		ids, truncated, err = c.FindByIndexRange(filter.IndexName, rangeOpts)
+		ids, truncated, err = c.findByIndexRange(filter.IndexName, rangeOpts)
 	} else {
-		ids, truncated, err = c.FindByIndexValueLimit(filter.IndexName, filter.Value, limit)
+		ids, truncated, err = c.findByIndexValue(filter.IndexName, filter.Value, limit)
 	}
 	inputIDs := uint64(len(ids))
 	if err != nil {
@@ -1105,7 +1116,7 @@ func (c *Collection) hybridSearchCandidates(plan hybridSearchExecutionPlan, allo
 	switch plan.scalarFilterStrategy {
 	case HybridScalarFilterStrategyTextFirst:
 		if plan.text != nil {
-			textResponse, textErr = c.searchHybridTextCandidatesWithScanBudgetAtReadView(*plan.text, allowSet, plan.textCandidateScanBudget, plan.readView)
+			textResponse, textErr = c.searchHybridTextCandidatesWithScanBudgetAndRLSAtReadView(*plan.text, allowSet, plan.rlsAllowedIDs, plan.textCandidateScanBudget, plan.readView)
 		}
 		if textErr == nil && plan.vector != nil {
 			vectorResponse, vectorErr = searchVector()
@@ -1115,7 +1126,7 @@ func (c *Collection) hybridSearchCandidates(plan hybridSearchExecutionPlan, allo
 			vectorResponse, vectorErr = searchVector()
 		}
 		if vectorErr == nil && plan.text != nil {
-			textResponse, textErr = c.searchHybridTextCandidatesWithScanBudgetAtReadView(*plan.text, allowSet, plan.textCandidateScanBudget, plan.readView)
+			textResponse, textErr = c.searchHybridTextCandidatesWithScanBudgetAndRLSAtReadView(*plan.text, allowSet, plan.rlsAllowedIDs, plan.textCandidateScanBudget, plan.readView)
 		}
 	default:
 		if plan.text != nil && plan.vector != nil {
@@ -1149,11 +1160,11 @@ func (c *Collection) hybridSearchCandidates(plan hybridSearchExecutionPlan, allo
 					vectorResponse, vectorErr = searchVector()
 				}()
 			}
-			textResponse, textErr = c.searchHybridTextCandidatesWithScanBudgetAtReadView(*plan.text, allowSet, plan.textCandidateScanBudget, plan.readView)
+			textResponse, textErr = c.searchHybridTextCandidatesWithScanBudgetAndRLSAtReadView(*plan.text, allowSet, plan.rlsAllowedIDs, plan.textCandidateScanBudget, plan.readView)
 			wg.Wait()
 		} else {
 			if plan.text != nil {
-				textResponse, textErr = c.searchHybridTextCandidatesWithScanBudgetAtReadView(*plan.text, allowSet, plan.textCandidateScanBudget, plan.readView)
+				textResponse, textErr = c.searchHybridTextCandidatesWithScanBudgetAndRLSAtReadView(*plan.text, allowSet, plan.rlsAllowedIDs, plan.textCandidateScanBudget, plan.readView)
 			}
 			if plan.vector != nil {
 				vectorResponse, vectorErr = searchVector()
@@ -1217,6 +1228,57 @@ func appendHybridSearchCandidates(dst, src []HybridSearchCandidate) []HybridSear
 		return src
 	}
 	return append(dst, src...)
+}
+
+func hybridFilterCandidatesByRLSAllowSet(candidates []HybridSearchCandidate, allowSet hybridScalarIDs) []HybridSearchCandidate {
+	if !allowSet.present() || len(candidates) == 0 {
+		return candidates
+	}
+	filtered := make([]HybridSearchCandidate, 0, len(candidates))
+	for _, cand := range candidates {
+		if allowSet.contains(string(cand.ID)) {
+			filtered = append(filtered, cand)
+		}
+	}
+	return filtered
+}
+
+func intersectHybridScalarIDs(a, b hybridScalarIDs) hybridScalarIDs {
+	if !a.present() {
+		return b
+	}
+	if !b.present() {
+		return a
+	}
+	if b.sorted != nil {
+		var ids [][]byte
+		for _, id := range b.sorted.IDs {
+			if a.contains(string(id)) {
+				ids = append(ids, id)
+			}
+		}
+		set := SortedDocIDSet{IDs: ids}
+		return sortedScalarIDs(&set)
+	}
+	if a.sorted != nil {
+		var ids [][]byte
+		for _, id := range a.sorted.IDs {
+			if b.contains(string(id)) {
+				ids = append(ids, id)
+			}
+		}
+		set := SortedDocIDSet{IDs: ids}
+		return sortedScalarIDs(&set)
+	}
+	var ids [][]byte
+	a.all(func(id string) bool {
+		if b.contains(id) {
+			ids = append(ids, []byte(id))
+		}
+		return true
+	})
+	set := NewSortedDocIDSet(ids)
+	return sortedScalarIDs(&set)
 }
 
 func hybridFilterCandidatesByScalarAllowSet(candidates []HybridSearchCandidate, allowSet hybridScalarIDs, stats *HybridSearchStats) []HybridSearchCandidate {
@@ -1389,7 +1451,7 @@ func (c *Collection) hybridFetchResultDocuments(response *HybridSearchResponse, 
 	if response == nil || len(response.Results) == 0 {
 		return nil
 	}
-	view, err := c.OpenCollectionReadView()
+	view, err := c.openCollectionReadViewUnchecked()
 	if err != nil {
 		return fmt.Errorf("%w: hybrid final document read view unavailable: %w", ErrHybridSearchIndexUnavailable, err)
 	}
@@ -1411,7 +1473,7 @@ func (c *Collection) hybridFetchResultDocumentsAtReadView(response *HybridSearch
 	if err := hybridSearchCheckCurrentSnapshot(hybridSearchReadViewStateToken(view), baseState); err != nil {
 		return err
 	}
-	fetch, err := view.FetchDocumentsByID(ids, opts)
+	fetch, err := view.fetchDocumentsByIDUnchecked(ids, opts)
 	hybridMergeDocumentFetchStats(&response.Stats, fetch.Stats)
 	if err != nil {
 		return fmt.Errorf("%w: hybrid final document fetch failed: %w", ErrHybridSearchIndexUnavailable, err)

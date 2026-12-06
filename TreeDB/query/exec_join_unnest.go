@@ -381,8 +381,25 @@ func (cp *CompiledPlan) applyLookup(
 		return nil, fmt.Errorf("%w: foreign collection %q is nil", ErrUnsupportedPlan, spec.ForeignCollection)
 	}
 
+	var (
+		foreignRLSEnforced bool
+		foreignRLSPrinc    collections.Principal
+		foreignRLSPolicy   collections.RLSPolicy
+	)
+	if foreignCol.RLSEnabled() {
+		fp, fpol, fbypass, rlsErr := foreignCol.ResolveRLSPrincipal(ctx)
+		if rlsErr != nil {
+			return nil, rlsErr
+		}
+		if !fbypass {
+			foreignRLSEnforced = true
+			foreignRLSPrinc = fp
+			foreignRLSPolicy = fpol
+		}
+	}
+
 	maxMem := cp.opts.effectiveMaxMemoryBytes()
-	foreignView, err := foreignCol.OpenCollectionReadView()
+	foreignView, err := foreignCol.OpenCollectionReadViewContext(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -497,6 +514,10 @@ func (cp *CompiledPlan) applyLookup(
 
 	// Check which lookup strategy applies.
 	foreignIdxName, foreignIdxVT := findSingleOrPrefixIndex(foreignMeta, spec.ForeignField)
+	if foreignRLSEnforced {
+		// Force Strategy 1 or Strategy 3 where full foreign documents are available for RLS checks.
+		foreignIdxName = ""
+	}
 	if foreignIdxName != "" {
 		for _, k := range uniqueKeys {
 			if !valueCompatibleForIndexEquality(foreignIdxVT, foreignFmt, k) {
@@ -553,6 +574,24 @@ func (cp *CompiledPlan) applyLookup(
 			if !found {
 				scratch.RowArena.Reset()
 				continue
+			}
+			if foreignRLSEnforced {
+				checkDoc := scratch.DocBuf
+				if docFmt == collections.DocumentFormatTemplateV1 && mat != nil && len(checkDoc) > 0 {
+					var matErr error
+					checkDoc, matErr = mat.StoredDocumentJSON(checkDoc)
+					if matErr != nil {
+						return nil, matErr
+					}
+				}
+				allowed, rlsErr := foreignCol.CheckRLSRead(ctx, foreignRLSPrinc, foreignRLSPolicy, checkDoc)
+				if rlsErr != nil {
+					return nil, rlsErr
+				}
+				if !allowed {
+					scratch.RowArena.Reset()
+					continue
+				}
 			}
 			var obj Value
 			if proj != nil {
@@ -738,6 +777,23 @@ func (cp *CompiledPlan) applyLookup(
 				}
 				if !ok {
 					return nil
+				}
+				if foreignRLSEnforced {
+					checkDoc := rec.Document
+					if foreignFmt == collections.DocumentFormatTemplateV1 && mat != nil && len(checkDoc) > 0 {
+						var matErr error
+						checkDoc, matErr = mat.StoredDocumentJSON(checkDoc)
+						if matErr != nil {
+							return matErr
+						}
+					}
+					allowed, rlsErr := foreignCol.CheckRLSRead(ctx, foreignRLSPrinc, foreignRLSPolicy, checkDoc)
+					if rlsErr != nil {
+						return rlsErr
+					}
+					if !allowed {
+						continue
+					}
 				}
 				n++
 				stats.PrimaryDocsRead++

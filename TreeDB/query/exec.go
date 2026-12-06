@@ -44,6 +44,13 @@ func (cp *CompiledPlan) Execute(ctx context.Context) (*QueryResult, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	if cp.col.RLSEnabled() {
+		return cp.executeWithRLS(ctx)
+	}
+	return cp.executeUnchecked(ctx)
+}
+
+func (cp *CompiledPlan) executeUnchecked(ctx context.Context) (*QueryResult, error) {
 
 	stats := ExecutionStats{Route: cp.explain.Route}
 
@@ -414,7 +421,7 @@ func (cp *CompiledPlan) execTextBM25F(ctx context.Context, stats *ExecutionStats
 		}
 	}
 	needDocs := len(cp.projectedFields) > 0 || cp.needsFullDoc || cp.scanNeedsRawDoc || cp.plan.Filter != nil || cp.plan.Unnest != nil
-	resp, err := cp.col.SearchText(collections.TextSearchOptions{
+	textOpts := collections.TextSearchOptions{
 		IndexName:        cp.textIndex,
 		Query:            spec.Query,
 		QueryMode:        spec.QueryMode,
@@ -424,7 +431,16 @@ func (cp *CompiledPlan) execTextBM25F(ctx context.Context, stats *ExecutionStats
 		TopK:             topK,
 		CandidateLimit:   spec.CandidateLimit,
 		IncludeDocuments: needDocs,
-	})
+	}
+	var (
+		resp collections.TextSearchResponse
+		err  error
+	)
+	if cp.col.RLSEnabled() {
+		resp, err = cp.col.SearchTextContext(ctx, textOpts)
+	} else {
+		resp, err = cp.col.SearchText(textOpts)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -638,6 +654,16 @@ func (cp *CompiledPlan) processSearchHits(ctx context.Context, hits []searchHitD
 			}
 		}
 		meta := cp.makeRowMeta(h.id, h.score, h.hasScore, h.doc, mat)
+		if cp.rlsReadCheck != nil {
+			allowed, err := cp.checkRLSRow(h.doc, docFmt, mat)
+			if err != nil {
+				return nil, err
+			}
+			if !allowed {
+				scratch.RowArena.Reset()
+				continue
+			}
+		}
 		if cp.filterExpr != nil {
 			ok, err := cp.filterExpr.EvalBool(scratch.Tuple, meta, &scratch.RowArena, cp.opts.NullSemantics)
 			if err != nil {
@@ -887,7 +913,7 @@ func (cp *CompiledPlan) execLateMaterializedTopN(ctx context.Context, stats *Exe
 				if r.Values[pi].Kind == collections.ProjectedScalarOther {
 					if !docLoaded {
 						var gErr error
-						scratch.DocBuf, rowFmt, docFound, gErr = cp.col.GetIntoWithFormat(r.ID, scratch.DocBuf[:0])
+						scratch.DocBuf, rowFmt, docFound, gErr = cp.col.GetIntoWithFormatContext(ctx, r.ID, scratch.DocBuf[:0])
 						if gErr != nil {
 							return nil, gErr
 						}
@@ -1166,7 +1192,7 @@ func (cp *CompiledPlan) execLateMaterializedTopN(ctx context.Context, stats *Exe
 		var found bool
 		var rowFmt collections.DocumentFormat
 		var err error
-		scratch.DocBuf, rowFmt, found, err = cp.col.GetIntoWithFormat(wid, scratch.DocBuf[:0])
+		scratch.DocBuf, rowFmt, found, err = cp.col.GetIntoWithFormatContext(ctx, wid, scratch.DocBuf[:0])
 		if err != nil {
 			return nil, err
 		}
@@ -1346,7 +1372,7 @@ func (cp *CompiledPlan) execPrimaryKeyRange(ctx context.Context, stats *Executio
 			scratch.GroupKeys = scratch.GroupKeys[:len(cp.groupKeys)]
 		}
 		var scanned int64
-		_, err = cp.col.ScanBorrowedDocumentsRangeFunc(scanOpts, math.MaxInt, func(rec collections.BorrowedDocumentRecord) (bool, error) {
+		_, err = cp.col.ScanBorrowedDocumentsRangeFuncContext(ctx, scanOpts, math.MaxInt, func(rec collections.BorrowedDocumentRecord) (bool, error) {
 			if scanned&1023 == 0 {
 				if err := ctx.Err(); err != nil {
 					return false, err
@@ -1362,6 +1388,16 @@ func (cp *CompiledPlan) execPrimaryKeyRange(ctx context.Context, stats *Executio
 				return false, err
 			}
 			meta := cp.makeRowMeta(rec.ID, 0, false, rec.Document, mat)
+			if cp.rlsReadCheck != nil {
+				allowed, err := cp.checkRLSRow(rec.Document, docFmt, mat)
+				if err != nil {
+					return false, err
+				}
+				if !allowed {
+					scratch.RowArena.Reset()
+					return true, nil
+				}
+			}
 			if spec.residualFilter && cp.filterExpr != nil {
 				ok, err := cp.filterExpr.EvalBool(scratch.Tuple, meta, &scratch.RowArena, cp.opts.NullSemantics)
 				if err != nil {
@@ -1410,7 +1446,7 @@ func (cp *CompiledPlan) execPrimaryKeyRange(ctx context.Context, stats *Executio
 	var stagedMem int64
 	var scanned int64
 
-	_, err := cp.col.ScanBorrowedDocumentsRangeFunc(scanOpts, math.MaxInt, func(rec collections.BorrowedDocumentRecord) (bool, error) {
+	_, err := cp.col.ScanBorrowedDocumentsRangeFuncContext(ctx, scanOpts, math.MaxInt, func(rec collections.BorrowedDocumentRecord) (bool, error) {
 		if scanned&1023 == 0 {
 			if err := ctx.Err(); err != nil {
 				return false, err
@@ -1426,6 +1462,16 @@ func (cp *CompiledPlan) execPrimaryKeyRange(ctx context.Context, stats *Executio
 			return false, err
 		}
 		meta := cp.makeRowMeta(rec.ID, 0, false, rec.Document, mat)
+		if cp.rlsReadCheck != nil {
+			allowed, err := cp.checkRLSRow(rec.Document, docFmt, mat)
+			if err != nil {
+				return false, err
+			}
+			if !allowed {
+				scratch.RowArena.Reset()
+				return true, nil
+			}
+		}
 		if spec.residualFilter && cp.filterExpr != nil {
 			ok, err := cp.filterExpr.EvalBool(scratch.Tuple, meta, &scratch.RowArena, cp.opts.NullSemantics)
 			if err != nil {
@@ -1528,7 +1574,7 @@ func (cp *CompiledPlan) execIndexedRowScan(ctx context.Context, stats *Execution
 						return ErrScanLimitExceeded
 					}
 					var gErr error
-					scratch.DocBuf, rowFmt, docFound, gErr = cp.col.GetIntoWithFormat(r.ID, scratch.DocBuf[:0])
+					scratch.DocBuf, rowFmt, docFound, gErr = cp.col.GetIntoWithFormatContext(ctx, r.ID, scratch.DocBuf[:0])
 					if gErr != nil {
 						return gErr
 					}
@@ -1818,6 +1864,16 @@ func (cp *CompiledPlan) execParallelProjectedScan(ctx context.Context, stats *Ex
 			}
 
 			meta := cp.makeRowMeta(rec.ID, 0, false, rec.Document, mat)
+			if cp.rlsReadCheck != nil {
+				allowed, err := cp.checkRLSRow(rec.Document, docFmt, mat)
+				if err != nil {
+					return err
+				}
+				if !allowed {
+					scratch.RowArena.Reset()
+					continue
+				}
+			}
 			if cp.filterExpr != nil {
 				ok, err := cp.filterExpr.EvalBool(scratch.Tuple, meta, &scratch.RowArena, cp.opts.NullSemantics)
 				if err != nil {
@@ -2055,6 +2111,17 @@ func (cp *CompiledPlan) execParallelGroupBy(
 				}
 			}
 			meta := cp.makeRowMeta(rec.ID, 0, false, rec.Document, mat)
+			if cp.rlsReadCheck != nil {
+				allowed, err := cp.checkRLSRow(rec.Document, docFmt, mat)
+				if err != nil {
+					scanErr = err
+					break
+				}
+				if !allowed {
+					scratch.RowArena.Reset()
+					continue
+				}
+			}
 			if cp.filterExpr != nil {
 				ok, err := cp.filterExpr.EvalBool(scratch.Tuple, meta, &scratch.RowArena, cp.opts.NullSemantics)
 				if err != nil {

@@ -35,6 +35,7 @@ type TypedColumnBoolPredicateAggregateResult struct {
 }
 
 type TypedColumnBoolPredicateAggregateSession struct {
+	collection          *Collection
 	view                columnPhysicalScanSnapshotView
 	closeView           func()
 	req                 TypedColumnBoolPredicateAggregateRequest
@@ -58,6 +59,9 @@ type TypedColumnBoolPredicateAggregateSessionDiagnostics = TypedColumnInt64Predi
 var errTypedColumnBoolPredicateAggregateSessionClosed = errors.New("collections: typed-column bool predicate aggregate session is closed")
 
 func (c *Collection) RunTypedColumnBoolPredicateAggregate(req TypedColumnBoolPredicateAggregateRequest) (TypedColumnBoolPredicateAggregateResult, error) {
+	if c != nil && c.RLSEnabled() {
+		return TypedColumnBoolPredicateAggregateResult{}, ErrRLSMissingPrincipal
+	}
 	if err := validateTypedColumnBoolPredicateAggregateRequest(req); err != nil {
 		return TypedColumnBoolPredicateAggregateResult{}, err
 	}
@@ -109,6 +113,9 @@ func (c *Collection) RunTypedColumnBoolPredicateAggregate(req TypedColumnBoolPre
 }
 
 func (c *Collection) PrepareTypedColumnBoolPredicateAggregate(req TypedColumnBoolPredicateAggregateRequest) (*TypedColumnBoolPredicateAggregateSession, error) {
+	if c != nil && c.RLSEnabled() {
+		return nil, ErrRLSMissingPrincipal
+	}
 	if err := validateTypedColumnBoolPredicateAggregateRequest(req); err != nil {
 		return nil, err
 	}
@@ -134,6 +141,7 @@ func (c *Collection) PrepareTypedColumnBoolPredicateAggregate(req TypedColumnBoo
 		session.view.snapshot = nil
 	}
 	release = false
+	session.collection = c
 	return session, nil
 }
 
@@ -480,6 +488,9 @@ func (s *TypedColumnBoolPredicateAggregateSession) Diagnostics() TypedColumnBool
 }
 
 func (s *TypedColumnBoolPredicateAggregateSession) Run() (TypedColumnBoolPredicateAggregateResult, error) {
+	if s != nil && s.collection != nil && s.collection.RLSEnabled() {
+		return TypedColumnBoolPredicateAggregateResult{}, ErrRLSMissingPrincipal
+	}
 	if s == nil || s.closed {
 		return s.run(time.Now(), TypedColumnInt64PredicateScanDiagnostics{})
 	}

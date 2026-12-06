@@ -583,6 +583,14 @@ func (tx *Transaction) commitWithCommandWALIntent(ctx context.Context, replayInt
 	if tx.closed {
 		return ErrTxnClosed
 	}
+	if replayIntent == nil && tx.manager != nil {
+		for name := range tx.collections {
+			if tx.manager.CollectionRLSPolicy(name).Enabled {
+				_ = tx.closeLocked(false)
+				return ErrRLSMissingPrincipal
+			}
+		}
+	}
 
 	hasAnyWrites := false
 	for _, st := range tx.collections {
@@ -715,6 +723,9 @@ func (tx *Transaction) closeLocked(commitMuHeld bool) error {
 }
 
 func (tx *Transaction) ensureCollectionLocked(name string) (*txnCollectionState, error) {
+	if tx.manager != nil && tx.manager.CollectionRLSPolicy(name).Enabled {
+		return nil, ErrRLSMissingPrincipal
+	}
 	if tx.collections != nil {
 		if st, ok := tx.collections[name]; ok {
 			return st, nil

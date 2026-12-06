@@ -44,6 +44,9 @@ type columnAggregateMetadataRunnerGroupKey struct {
 }
 
 func prepareColumnAggregateMetadataRunner(view columnPhysicalScanSnapshotView, req ColumnPhysicalQueryRequest, readCache *columnPhysicalAssetReadCache) (*columnAggregateMetadataRunner, error) {
+	if view.rlsEnforced {
+		return nil, fmt.Errorf("%w: aggregate metadata shortcut is disabled when RLS is enabled", ErrColumnQueryPlanUnsupported)
+	}
 	if view.MutationParts != 0 {
 		return nil, fmt.Errorf("%w: prepared aggregate metadata query requires insert-only manifest", ErrColumnQueryPlanUnsupported)
 	}

@@ -541,6 +541,9 @@ func (c *Collection) DeleteChunkedDocuments(parentIDs [][]byte) (int, error) {
 	if c == nil {
 		return 0, errCollectionNil
 	}
+	if c.RLSEnabled() {
+		return 0, ErrRLSMissingPrincipal
+	}
 	if c.db == nil {
 		return 0, errCollectionDBNil
 	}

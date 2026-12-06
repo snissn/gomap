@@ -642,6 +642,9 @@ func (c *Collection) UpdateJSONMutationBatchIfNoSecondaryUniqueIndexChanges(item
 	if c == nil {
 		return nil, false, errCollectionNil
 	}
+	if c.RLSEnabled() {
+		return nil, false, ErrRLSMissingPrincipal
+	}
 	if len(items) == 0 {
 		return nil, true, nil
 	}
@@ -875,6 +878,108 @@ func (c *Collection) nativeDeleteBatch(ids [][]byte) (count int, resultErr error
 		return 0, err
 	}
 
+	return count, nil
+}
+
+func (c *Collection) nativeDeleteBatchIf(ids [][]byte, predicate func([]byte) (bool, error)) (int, error) {
+	if predicate == nil {
+		return c.nativeDeleteBatch(ids)
+	}
+	var lastErr error
+	for attempt := 0; attempt < maxCollectionMutationRetries; attempt++ {
+		deleted, err := c.nativeDeleteBatchIfOnce(ids, predicate)
+		if !nativeSingleMutationRetryable(err) {
+			return deleted, err
+		}
+		lastErr = err
+		waitBeforeCollectionMutationRetry(attempt)
+	}
+	return 0, collectionMutationRetryExhausted(lastErr)
+}
+
+func (c *Collection) nativeDeleteBatchIfOnce(ids [][]byte, predicate func([]byte) (bool, error)) (count int, resultErr error) {
+	if c.manager.isClosing() {
+		return 0, backenddb.ErrClosed
+	}
+	for i, id := range ids {
+		if len(id) == 0 {
+			return 0, fmt.Errorf("collections: document id cannot be empty at index %d", i)
+		}
+	}
+	if len(ids) == 0 {
+		return 0, nil
+	}
+	seen := make(map[string]struct{}, len(ids))
+	for i, id := range ids {
+		key := string(id)
+		if _, ok := seen[key]; ok {
+			return 0, fmt.Errorf("%w at index %d", ErrDuplicateDocumentID, i)
+		}
+		seen[key] = struct{}{}
+	}
+	unlockVector, _, err := c.prepareNativeProducerMutation()
+	if err != nil {
+		return 0, err
+	}
+	defer unlockVector()
+	tx, err := c.nativeJSON.beginPreparedPooled(c.name)
+	if err != nil {
+		return 0, err
+	}
+	defer func() { resultErr = errors.Join(resultErr, tx.releasePooled()) }()
+	capturePrior := c.RLSEnabled() && c.manager.changeStreamEnabled()
+	var priorDocs map[string][]byte
+	if capturePrior {
+		priorDocs = make(map[string][]byte, len(ids))
+	}
+	for _, id := range ids {
+		current, err := tx.Get(id)
+		if errors.Is(err, tree.ErrKeyNotFound) {
+			continue
+		}
+		if err != nil {
+			return 0, err
+		}
+		accepted, err := predicate(current)
+		if err != nil {
+			return 0, err
+		}
+		if !accepted {
+			return 0, ErrNotFound
+		}
+		if capturePrior {
+			priorDocs[string(id)] = bytes.Clone(current)
+		}
+	}
+	count, err = tx.DeleteBatch(ids)
+	if err != nil {
+		return 0, err
+	}
+	if len(tx.members) == 0 {
+		return 0, nil
+	}
+	csCaptured, csExclusive := c.manager.enterChangeStreamCommit()
+	var deletedIDs [][]byte
+	if count > 0 && csCaptured && tx.members[0].PayloadFormat == commitlog.PayloadFormatCollectionDeleteBatchByIDV1 {
+		if decoded, decErr := commitlog.DecodeCollectionDeleteBatchByIDPayload(tx.members[0].Payload); decErr == nil {
+			deletedIDs = decoded.IDs
+		}
+	}
+	err = tx.Commit()
+	if (err == nil || backenddb.CommitPublicationAccepted(err) || errors.Is(err, ErrCommitAmbiguous)) && len(deletedIDs) > 0 {
+		if capturePrior {
+			fmtID := c.currentDocumentFormat()
+			for _, id := range deletedIDs {
+				c.manager.emitChangeEventWithPrior(ChangeOpDelete, c.name, id, priorDocs[string(id)], nil, fmtID)
+			}
+		} else {
+			c.emitDeleteBatchChangeEvents(deletedIDs)
+		}
+	}
+	c.manager.exitChangeStreamCommit(csExclusive)
+	if err != nil {
+		return 0, err
+	}
 	return count, nil
 }
 
@@ -1360,6 +1465,7 @@ func (c *Collection) nativeDeleteDocumentIfOnce(id []byte, predicate func([]byte
 		return false, err
 	}
 	defer func() { resultErr = errors.Join(resultErr, tx.releasePooled()) }()
+	var priorDoc []byte
 	if predicate != nil {
 		current, err := tx.Get(id)
 		if errors.Is(err, tree.ErrKeyNotFound) {
@@ -1372,6 +1478,13 @@ func (c *Collection) nativeDeleteDocumentIfOnce(id []byte, predicate func([]byte
 		if err != nil || !accepted {
 			return false, err
 		}
+		if c.RLSEnabled() && c.manager.changeStreamEnabled() {
+			priorDoc = bytes.Clone(current)
+		}
+	} else if c.RLSEnabled() && c.manager.changeStreamEnabled() {
+		if current, getErr := tx.Get(id); getErr == nil {
+			priorDoc = bytes.Clone(current)
+		}
 	}
 	count, err := tx.DeleteBatch([][]byte{id})
 	if err != nil || count == 0 {
@@ -1380,7 +1493,7 @@ func (c *Collection) nativeDeleteDocumentIfOnce(id []byte, predicate func([]byte
 	csCaptured, csExclusive := c.manager.enterChangeStreamCommit()
 	err = tx.Commit()
 	if (err == nil || backenddb.CommitPublicationAccepted(err) || errors.Is(err, ErrCommitAmbiguous)) && csCaptured {
-		c.manager.emitChangeEvent(ChangeOpDelete, c.name, id, nil, c.currentDocumentFormat())
+		c.manager.emitChangeEventWithPrior(ChangeOpDelete, c.name, id, priorDoc, nil, c.currentDocumentFormat())
 	}
 	c.manager.exitChangeStreamCommit(csExclusive)
 	if err != nil {

@@ -24,8 +24,11 @@ var errHybridVectorAllowSetScanBudgetExceeded = errors.New("collections: hybrid 
 // ranks, and fails closed if the backing vector path reports any document
 // materialization or unavailable vector-index state.
 func (c *Collection) SearchHybridVectorCandidates(query HybridVectorQuery) (HybridCandidateResponse, error) {
+	if c != nil && c.RLSEnabled() {
+		return HybridCandidateResponse{}, ErrRLSMissingPrincipal
+	}
 	if c != nil && c.nativeJSON != nil && c.typedGraphServingPolicy() == nil {
-		view, err := c.OpenCollectionReadView()
+		view, err := c.openCollectionReadViewUnchecked()
 		if err != nil {
 			return HybridCandidateResponse{}, err
 		}
@@ -86,7 +89,8 @@ func (c *Collection) searchHybridVectorCandidatesWithAllowSetBudget(query Hybrid
 	opts := hybridVectorSearchOptions(query)
 	if allowSet.present() {
 		sortedAllow := sortedDocIDSetFromHybridScalarIDs(allowSet)
-		vectorResponse, err := c.SearchVectorIndexFiltered(context.Background(), opts, sortedAllow)
+		// allowSet has already been authorized by SearchHybridContext when RLS is active.
+		vectorResponse, err := c.SearchVectorIndexFiltered(WithPrincipal(context.Background(), Principal{AllowBypass: true}), opts, sortedAllow)
 		if err != nil {
 			response := HybridCandidateResponse{Stats: hybridVectorCandidateStatsFromSearch(requested, vectorResponse.Stats, 0)}
 			response.Stats.FailClosed = 1
@@ -98,7 +102,7 @@ func (c *Collection) searchHybridVectorCandidatesWithAllowSetBudget(query Hybrid
 
 	var buffer VectorIndexSearchBuffer
 	defer buffer.Reset()
-	vectorResponse, err := c.SearchVectorIndexWithBuffer(opts, &buffer)
+	vectorResponse, err := c.searchVectorIndexWithBuffer(opts, &buffer, false)
 	if err != nil {
 		response := HybridCandidateResponse{Stats: hybridVectorCandidateStatsFromSearch(requested, vectorResponse.Stats, 0)}
 		response.Stats.FailClosed = 1
@@ -132,7 +136,7 @@ func (c *Collection) searchHybridVectorCandidatesDeclaredScalar(query HybridVect
 	if selected {
 		vectorResponse, view, err = c.SearchVectorIndexWithBufferReadView(opts, &buffer)
 	} else {
-		vectorResponse, err = c.SearchVectorIndexWithBuffer(opts, &buffer)
+		vectorResponse, err = c.searchVectorIndexWithBuffer(opts, &buffer, false)
 	}
 	if err != nil {
 		stats := hybridVectorCandidateStatsFromSearch(requested, vectorResponse.Stats, 0)

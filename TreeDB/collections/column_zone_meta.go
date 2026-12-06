@@ -221,6 +221,15 @@ func (c *Collection) QueryColumnMetadataAggregates(
 	if err := ctx.Err(); err != nil {
 		return ColumnMetadataAggResult{}, err
 	}
+	if c.RLSEnabled() {
+		_, _, bypass, err := c.ResolveRLSPrincipal(ctx)
+		if err != nil {
+			return ColumnMetadataAggResult{}, err
+		}
+		if !bypass {
+			return ColumnMetadataAggResult{}, fmt.Errorf("%w: metadata-direct global aggregates are disabled when RLS is enabled", ErrColumnQueryPlanUnsupported)
+		}
+	}
 
 	if err := c.flushBufferedWrites(); err != nil {
 		return ColumnMetadataAggResult{}, err

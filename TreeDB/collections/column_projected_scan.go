@@ -145,6 +145,15 @@ func (c *Collection) ScanProjectedColumnsParallel(
 	if err := ctx.Err(); err != nil {
 		return ColumnarBatchScanStats{}, err
 	}
+	if c.RLSEnabled() {
+		_, _, bypass, err := c.ResolveRLSPrincipal(ctx)
+		if err != nil {
+			return ColumnarBatchScanStats{}, err
+		}
+		if !bypass {
+			return ColumnarBatchScanStats{}, fmt.Errorf("%w: projected column scan is disabled when RLS is enforced", ErrColumnQueryPlanUnsupported)
+		}
+	}
 
 	if err := c.flushBufferedWrites(); err != nil {
 		return ColumnarBatchScanStats{}, err

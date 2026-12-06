@@ -113,6 +113,9 @@ type VectorIndexRangeFilter struct {
 // nearest TopK matches. The collection primary row remains the canonical vector
 // storage; missing or null vector fields are skipped.
 func (c *Collection) SearchVectorsExact(query []float32, opts VectorSearchOptions) ([]VectorSearchResult, error) {
+	if c.RLSEnabled() {
+		return nil, ErrRLSMissingPrincipal
+	}
 	return c.searchVectorsExactWithRead(query, opts, nil)
 }
 
@@ -236,7 +239,7 @@ func (c *Collection) searchVectorsExactWithRead(query []float32, opts VectorSear
 					continue
 				}
 			} else {
-				document, err = c.Get(id)
+				document, err = c.getUnchecked(id)
 			}
 			if err != nil {
 				return nil, err
@@ -270,7 +273,7 @@ func (c *Collection) searchVectorsExactWithRead(query []float32, opts VectorSear
 			return visit(record)
 		})
 	} else {
-		_, err = c.ScanDocumentsFunc(maxCollectionInt, visit)
+		_, err = c.scanDocumentsFunc(nil, maxCollectionInt, visit, false)
 	}
 	if err != nil {
 		return nil, err
@@ -290,7 +293,7 @@ func (c *Collection) vectorSearchIndexRangeDocumentIDs(filter *VectorIndexRangeF
 	}
 	opts := filter.Range
 	opts.Limit = limit
-	ids, truncated, err := c.FindByIndexRange(filter.IndexName, opts)
+	ids, truncated, err := c.findByIndexRange(filter.IndexName, opts)
 	if err != nil {
 		return nil, false, err
 	}

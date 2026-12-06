@@ -62,6 +62,13 @@ func (c *Collection) FindAndModify(ctx context.Context, req FindAndModifyRequest
 	if err := ctx.Err(); err != nil {
 		return FindAndModifyResult{}, err
 	}
+	_, policy, bypassRLS, rlsErr := c.ResolveRLSPrincipal(ctx)
+	if rlsErr != nil {
+		return FindAndModifyResult{}, rlsErr
+	}
+	if policy.Enabled && !bypassRLS {
+		return FindAndModifyResult{}, ErrRLSDenied
+	}
 	actionCount := 0
 	if req.Remove {
 		actionCount++
@@ -211,7 +218,7 @@ func (c *Collection) findAndModifyBySortIndex(ctx context.Context, format Docume
 				Desc:  req.Sort.Descending,
 				Limit: 1,
 			}
-			truncated, err = c.ScanIndexRange(indexName, opts, func(id []byte) (bool, error) {
+			truncated, _, err = c.scanIndexRange(indexName, opts, func(id []byte) (bool, error) {
 				if err := ctx.Err(); err != nil {
 					return false, err
 				}
@@ -230,7 +237,7 @@ func (c *Collection) findAndModifyBySortIndex(ctx context.Context, format Docume
 				Desc:  req.Sort.Descending,
 				Limit: scanLimit,
 			}
-			truncated, err = c.ScanBorrowedDocumentsByIndexRange(indexName, opts, func(rec BorrowedDocumentRecord) (bool, error) {
+			truncated, _, err = c.scanDocumentsByIndexRange(indexName, opts, func(rec BorrowedDocumentRecord) (bool, error) {
 				if err := ctx.Err(); err != nil {
 					return false, err
 				}
@@ -431,7 +438,7 @@ func (c *Collection) findBestSortedCandidate(ctx context.Context, format Documen
 func (c *Collection) tryApplyFindAndModifyToID(id []byte, format DocumentFormat, req FindAndModifyRequest, compiledFilter *compiledDocumentFilter, mat *StoredDocumentJSONMaterializer, jsonScratch *[]byte) (FindAndModifyResult, bool, error) {
 	if req.Remove {
 		var returned []byte
-		deleted, err := c.DeleteDocumentIf(id, func(current []byte) (bool, error) {
+		deleted, err := c.deleteDocumentIfUnchecked(id, func(current []byte) (bool, error) {
 			ok, err := matchCompiledStoredDocumentFilter(format, current, compiledFilter, mat, jsonScratch)
 			if err != nil || !ok {
 				return false, err
@@ -469,7 +476,7 @@ func (c *Collection) tryApplyFindAndModifyToID(id []byte, format DocumentFormat,
 		matched  bool
 		returned []byte
 	)
-	_, _, err = c.Update(id, func(current []byte) ([]byte, bool, error) {
+	_, _, err = c.updateWithChangeOpUnchecked(id, func(current []byte) ([]byte, bool, error) {
 		ok, err := matchCompiledStoredDocumentFilter(format, current, compiledFilter, mat, jsonScratch)
 		if err != nil || !ok {
 			matched = false
@@ -531,7 +538,7 @@ func (c *Collection) tryApplyFindAndModifyToID(id []byte, format DocumentFormat,
 			return nil, false, nil
 		}
 		return next, true, nil
-	})
+	}, ChangeOpUpdate, nil)
 	if err != nil {
 		return FindAndModifyResult{}, false, err
 	}
@@ -574,7 +581,7 @@ func (c *Collection) findAndModifyUpsert(format DocumentFormat, req FindAndModif
 			return FindAndModifyResult{}, ErrResponseTooLarge
 		}
 	}
-	insertedID, err := c.Insert(req.UpsertID, doc)
+	insertedID, err := c.insertUnchecked(req.UpsertID, doc)
 	if err == nil {
 		return FindAndModifyResult{
 			Found:      false,

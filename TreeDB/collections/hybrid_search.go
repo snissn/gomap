@@ -231,6 +231,10 @@ type HybridSearchOptions struct {
 	DocumentFetchOptions DocumentFetchOptions     `json:"document_fetch_options,omitempty"`
 	Consistency          HybridConsistencyOptions `json:"consistency,omitempty"`
 	Debug                HybridSearchDebugOptions `json:"debug,omitempty"`
+	// rlsAllowedIDs is an internal fail-closed allow-set populated by
+	// SearchHybrid when RLS is enforced so foreign documents are excluded
+	// before candidate selection, fusion, and top-K truncation.
+	rlsAllowedIDs hybridScalarIDs
 }
 
 // HybridTextMatch carries text attribution when the lexical source can provide
@@ -421,5 +425,98 @@ func (c *Collection) SearchHybrid(opts HybridSearchOptions) (HybridSearchRespons
 	if c.db == nil && c.nativeJSON == nil {
 		return HybridSearchResponse{}, errCollectionDBNil
 	}
-	return c.searchHybrid(opts)
+	if !c.RLSEnabled() {
+		return c.searchHybrid(opts)
+	}
+	p, policy, bypass, err := c.ResolveRLSPrincipal(opts.Context)
+	if err != nil {
+		return HybridSearchResponse{}, err
+	}
+	if bypass {
+		return c.searchHybrid(opts)
+	}
+	allowedSet, err := c.buildRLSAllowedDocIDSet(opts.Context, p, policy, nil)
+	if err != nil {
+		return HybridSearchResponse{}, err
+	}
+	wantDocs := opts.IncludeDocuments
+	reqTopK := opts.TopK
+	fetchOpts := opts
+	fetchOpts.rlsAllowedIDs = sortedScalarIDs(&allowedSet)
+	if fetchOpts.ResultMode == "" || fetchOpts.ResultMode == HybridResultModeFull {
+		fetchOpts.IncludeDocuments = true
+	}
+	resp, err := c.searchHybrid(fetchOpts)
+	if err != nil {
+		return resp, err
+	}
+	filtered := make([]HybridSearchResult, 0, min(len(resp.Results), max(reqTopK, 0)))
+	var allowedByID map[string]bool
+	if len(resp.Candidates) > 0 {
+		allowedByID = make(map[string]bool, len(resp.Results)+len(resp.Candidates))
+	}
+	projected := len(opts.DocumentFetchOptions.IncludePaths) > 0 || len(opts.DocumentFetchOptions.ExcludePaths) > 0
+	var scratch []byte
+	for _, r := range resp.Results {
+		doc := r.Document
+		if projected || len(doc) == 0 {
+			fetched, found, getErr := c.getIntoUnchecked(r.ID, scratch[:0])
+			if getErr != nil {
+				return HybridSearchResponse{}, getErr
+			}
+			scratch = fetched
+			if !found {
+				if allowedByID != nil {
+					allowedByID[string(r.ID)] = false
+				}
+				continue
+			}
+			doc = fetched
+		}
+		allowed, checkErr := c.CheckRLSRead(opts.Context, p, policy, doc)
+		if checkErr != nil {
+			return HybridSearchResponse{}, checkErr
+		}
+		if allowedByID != nil {
+			allowedByID[string(r.ID)] = allowed
+		}
+		if !allowed {
+			continue
+		}
+		if !wantDocs {
+			r.Document = nil
+		}
+		filtered = append(filtered, r)
+		if reqTopK > 0 && len(filtered) >= reqTopK {
+			break
+		}
+	}
+	resp.Results = filtered
+	if len(resp.Candidates) > 0 {
+		filteredCandidates := make([]HybridSearchCandidate, 0, len(resp.Candidates))
+		for _, cand := range resp.Candidates {
+			idKey := string(cand.ID)
+			allowed, seen := allowedByID[idKey]
+			if !seen {
+				fetched, found, getErr := c.getIntoUnchecked(cand.ID, scratch[:0])
+				if getErr != nil {
+					return HybridSearchResponse{}, getErr
+				}
+				scratch = fetched
+				if found {
+					var checkErr error
+					allowed, checkErr = c.CheckRLSRead(opts.Context, p, policy, fetched)
+					if checkErr != nil {
+						return HybridSearchResponse{}, checkErr
+					}
+				}
+				allowedByID[idKey] = allowed
+			}
+			if allowed {
+				filteredCandidates = append(filteredCandidates, cand)
+			}
+		}
+		resp.Candidates = filteredCandidates
+	}
+	return resp, nil
 }

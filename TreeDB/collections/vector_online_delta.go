@@ -1192,7 +1192,7 @@ func (c *Collection) recordOnlineVectorDeletes(docIDs [][]byte) {
 		if len(id) == 0 {
 			continue
 		}
-		raw, ok, getErr := c.GetInto(id, scratch[:0])
+		raw, ok, getErr := c.getIntoUnchecked(id, scratch[:0])
 		if getErr != nil {
 			cs.markAllUnhydrated()
 			return
@@ -1634,7 +1634,7 @@ func (c *Collection) rehydrateOnlineVectorIndexStateAtSnapshotWithAutoCompact(st
 		}
 		overflowed := false
 
-		_, scanErr := c.ScanDocumentsFunc(maxCollectionInt, func(record DocumentRecord) (bool, error) {
+		_, scanErr := c.scanDocumentsFunc(nil, maxCollectionInt, func(record DocumentRecord) (bool, error) {
 			vec, ok, vecErr := vectorFromStoredDocument(materializer, record.Document, fieldPath)
 			if vecErr != nil {
 				ok = false
@@ -1679,7 +1679,7 @@ func (c *Collection) rehydrateOnlineVectorIndexStateAtSnapshotWithAutoCompact(st
 				})
 			}
 			return true, nil
-		})
+		}, false)
 		_ = materializer.Close()
 		if basePack != nil {
 			_ = basePack.Close()
@@ -1817,7 +1817,7 @@ func (c *Collection) populateOnlineVectorResultDocuments(results []VectorIndexSe
 	if len(results) == 0 {
 		return nil
 	}
-	view, err := c.OpenCollectionReadView()
+	view, err := c.openCollectionReadViewUnchecked()
 	if err != nil {
 		return err
 	}
@@ -1826,7 +1826,7 @@ func (c *Collection) populateOnlineVectorResultDocuments(results []VectorIndexSe
 	for i := range results {
 		ids[i] = results[i].ID
 	}
-	documents, err := view.FetchDocumentsByID(ids, fetchOpts)
+	documents, err := view.fetchDocumentsByIDUnchecked(ids, fetchOpts)
 	if err != nil {
 		return err
 	}
@@ -2030,7 +2030,7 @@ func (c *Collection) recordOnlineVectorUpsertIDs(documentIDs [][]byte) {
 		if len(id) == 0 {
 			continue
 		}
-		raw, ok, getErr := c.GetInto(id, scratch[:0])
+		raw, ok, getErr := c.getIntoUnchecked(id, scratch[:0])
 		if getErr != nil {
 			cs.markAllUnhydrated()
 			return

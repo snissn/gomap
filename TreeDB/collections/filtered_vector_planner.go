@@ -385,11 +385,64 @@ func (v *columnHNSWSearchPackPreparedView) eligibleOrdinalsForHybridScalarIDs(al
 	return ordinals, bits
 }
 
+// rlsVectorAfterAllowSetTestHook is an optional test-only hook invoked between
+// RLS allow-set construction and filtered vector execution so tests can
+// deterministically exercise concurrent tenant reassignment.
+var rlsVectorAfterAllowSetTestHook func()
+
+func (c *Collection) searchVectorIndexFilteredWithRLS(ctx context.Context, opts VectorIndexSearchOptions, p Principal, policy RLSPolicy, candidateSet *SortedDocIDSet) (VectorIndexSearchResponse, error) {
+	const maxRLSAttempts = 3
+	for attempt := 0; attempt < maxRLSAttempts; attempt++ {
+		beforeTok, tokErr := c.CaptureStateToken()
+		if tokErr != nil {
+			return VectorIndexSearchResponse{IndexName: opts.IndexName}, tokErr
+		}
+		rlsAllowSet, buildErr := c.buildRLSAllowedDocIDSet(ctx, p, policy, candidateSet)
+		if buildErr != nil {
+			return VectorIndexSearchResponse{}, buildErr
+		}
+		if hook := rlsVectorAfterAllowSetTestHook; hook != nil {
+			hook()
+		}
+		resp, searchErr := c.searchVectorIndexFilteredUnchecked(ctx, opts, rlsAllowSet)
+		if searchErr != nil {
+			return resp, searchErr
+		}
+		afterTok, tokErr := c.CaptureStateToken()
+		if tokErr != nil {
+			return VectorIndexSearchResponse{IndexName: opts.IndexName}, tokErr
+		}
+		if beforeTok.Available() && afterTok.Available() && beforeTok == afterTok {
+			return resp, nil
+		}
+	}
+	return VectorIndexSearchResponse{IndexName: opts.IndexName}, ErrVectorIndexSnapshotMismatch
+}
+
 // SearchVectorIndexFiltered executes a 3-route cost-based filtered ANN search
 // restricted to allowSet across base column_graph/hnsw_search_pack rows and the
 // online delta buffer. It supports Cosine, L2, and InnerProduct metrics across
 // json, template-v1, and bson collections.
 func (c *Collection) SearchVectorIndexFiltered(ctx context.Context, opts VectorIndexSearchOptions, allowSet SortedDocIDSet) (VectorIndexSearchResponse, error) {
+	if c == nil {
+		return VectorIndexSearchResponse{}, errCollectionNil
+	}
+	if ctx == nil {
+		ctx = opts.Context
+	}
+	if c.RLSEnabled() {
+		p, policy, bypass, err := c.ResolveRLSPrincipal(ctx)
+		if err != nil {
+			return VectorIndexSearchResponse{}, err
+		}
+		if !bypass {
+			return c.searchVectorIndexFilteredWithRLS(ctx, opts, p, policy, &allowSet)
+		}
+	}
+	return c.searchVectorIndexFilteredUnchecked(ctx, opts, allowSet)
+}
+
+func (c *Collection) searchVectorIndexFilteredUnchecked(ctx context.Context, opts VectorIndexSearchOptions, allowSet SortedDocIDSet) (VectorIndexSearchResponse, error) {
 	if c == nil {
 		return VectorIndexSearchResponse{}, errCollectionNil
 	}
@@ -590,7 +643,7 @@ func (c *Collection) SearchVectorIndexFiltered(ctx context.Context, opts VectorI
 			var ownsSnap bool
 			if opts.IncludeDocuments {
 				var rvErr error
-				readView, rvErr = c.OpenCollectionReadView()
+				readView, rvErr = c.openCollectionReadViewUnchecked()
 				if rvErr != nil {
 					return resp, rvErr
 				}
@@ -679,7 +732,7 @@ func (c *Collection) SearchVectorIndexFiltered(ctx context.Context, opts VectorI
 	} else if opts.IncludeDocuments && len(allowSet.IDs) > 0 {
 		for attempt := 0; attempt < 3; attempt++ {
 			var rvErr error
-			readView, rvErr = c.OpenCollectionReadView()
+			readView, rvErr = c.openCollectionReadViewUnchecked()
 			if rvErr != nil {
 				return resp, rvErr
 			}
@@ -1018,7 +1071,7 @@ func (c *Collection) populateFilteredVectorResultDocuments(ctx context.Context, 
 	}
 	if view == nil {
 		var err error
-		view, err = c.OpenCollectionReadView()
+		view, err = c.openCollectionReadViewUnchecked()
 		if err != nil {
 			return err
 		}
@@ -1032,7 +1085,7 @@ func (c *Collection) populateFilteredVectorResultDocuments(ctx context.Context, 
 		for i := range results {
 			ids[i] = results[i].ID
 		}
-		fetched, err := view.FetchDocumentsByID(ids, fetchOpts)
+		fetched, err := view.fetchDocumentsByIDUnchecked(ids, fetchOpts)
 		if err != nil {
 			return err
 		}
@@ -1072,7 +1125,7 @@ func (c *Collection) searchNativeVectorFilteredOwned(ctx context.Context, opts V
 
 	scalarIDs := sortedScalarIDs(&allowSet)
 
-	view, err := c.OpenCollectionReadView()
+	view, err := c.openCollectionReadViewUnchecked()
 	if err != nil {
 		return response, err
 	}
@@ -1140,7 +1193,7 @@ func (c *Collection) CaptureStateToken() (CollectionStateToken, error) {
 		return CollectionStateToken{}, errCollectionNil
 	}
 	if c.nativeJSON != nil {
-		view, err := c.OpenCollectionReadView()
+		view, err := c.openCollectionReadViewUnchecked()
 		if err != nil {
 			return CollectionStateToken{}, err
 		}

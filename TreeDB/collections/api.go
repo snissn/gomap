@@ -469,6 +469,9 @@ type CollectionManager struct {
 
 	changeStreamActive   atomic.Bool
 	changeStreamCommitMu sync.RWMutex
+	rlsAnyEnabled        atomic.Bool
+	rlsMu                sync.RWMutex
+	rlsPolicies          map[string]*rlsPolicySlot
 	changeStreamInitMu   sync.Mutex
 	changeStreams        *changeStreamHub
 	changeStreamShared   atomic.Pointer[sharedChangeStreamState]
@@ -554,6 +557,8 @@ type Collection struct {
 
 	rowSchemaCompiled atomic.Pointer[compiledRowSchema]
 	rowTemplateID     atomic.Uint64
+
+	rlsLocal rlsPolicySlot
 }
 
 // CollectionDocumentScanStats describes the most recent ScanDocumentsFunc
@@ -5387,6 +5392,13 @@ func (c *Collection) dropIndexes(names map[string]struct{}, all bool) (*Collecti
 // relaxed success remains process-local until Flush, FlushAll, Checkpoint, or
 // Close covers the write.
 func (c *Collection) Insert(id, document []byte) ([]byte, error) {
+	if c.RLSEnabled() {
+		return nil, ErrRLSMissingPrincipal
+	}
+	return c.insertUnchecked(id, document)
+}
+
+func (c *Collection) insertUnchecked(id, document []byte) ([]byte, error) {
 	if c != nil && c.nativeJSON != nil {
 		ids, err := c.nativeInsertBatch([][]byte{id}, [][]byte{document}, false)
 		if len(ids) == 0 {
@@ -12973,6 +12985,13 @@ func (c *Collection) insertOneViaBatchWithCoverageLocked(id, document []byte, cs
 // batch recoverable as one mutation boundary. Ordinary pre-commit errors expose
 // no partial batch. Post-commit failures must be reported as commit-ambiguous.
 func (c *Collection) InsertBatch(ids, documents [][]byte) ([][]byte, error) {
+	if c.RLSEnabled() {
+		return nil, ErrRLSMissingPrincipal
+	}
+	return c.insertBatchUnchecked(ids, documents)
+}
+
+func (c *Collection) insertBatchUnchecked(ids, documents [][]byte) ([][]byte, error) {
 	if c != nil && c.nativeJSON != nil {
 		return c.nativeInsertBatch(ids, documents, true)
 	}
@@ -12995,6 +13014,9 @@ func (c *Collection) InsertBatch(ids, documents [][]byte) ([][]byte, error) {
 // stats from its successful insert attempt. LastInsertStats remains available
 // for legacy callers, but is not safe for attributing concurrent requests.
 func (c *Collection) InsertBatchWithStats(ids, documents [][]byte) ([][]byte, CollectionInsertStats, error) {
+	if c.RLSEnabled() {
+		return nil, CollectionInsertStats{}, ErrRLSMissingPrincipal
+	}
 	return c.insertBatchWithStats(ids, documents)
 }
 
@@ -13003,6 +13025,9 @@ func (c *Collection) InsertBatchWithStats(ids, documents [][]byte) ([][]byte, Co
 // column into the existing typed-storage write plan. The collection still owns
 // duplicate, command-WAL, schema, and publication validation.
 func (c *Collection) InsertBatchWithStatsValidatedFloat32Projection(ids, documents [][]byte, column string, metric VectorMetric, vectors [][]float32, retainedJSONOption ...[][]byte) ([][]byte, CollectionInsertStats, error) {
+	if c.RLSEnabled() {
+		return nil, CollectionInsertStats{}, ErrRLSMissingPrincipal
+	}
 	if len(retainedJSONOption) > 1 {
 		return nil, CollectionInsertStats{}, errors.New("collections: validated float32 projection accepts at most one retained JSON batch")
 	}
@@ -13066,6 +13091,9 @@ func (c *Collection) insertBatchWithStats(ids, documents [][]byte) ([][]byte, Co
 // EncodeDocument calls on the same encoder can then emit compact TD1D stored
 // documents directly instead of hash-addressed TD1H insert documents.
 func (c *Collection) InsertBatchWithTemplateV1Encoder(ids, documents [][]byte, encoder *TemplateV1Encoder) ([][]byte, error) {
+	if c.RLSEnabled() {
+		return nil, ErrRLSMissingPrincipal
+	}
 	return c.insertBatchWithTemplateV1EncoderTrusted(ids, documents, encoder, false)
 }
 
@@ -13098,6 +13126,9 @@ func (c *Collection) insertBatchWithTemplateV1EncoderTrusted(ids, documents [][]
 // BSON while parsing the request and need to avoid a duplicate full-document
 // validation pass on the insert hot path.
 func (c *Collection) InsertBatchValidatedBSON(ids, documents [][]byte) ([][]byte, error) {
+	if c.RLSEnabled() {
+		return nil, ErrRLSMissingPrincipal
+	}
 	if c != nil && c.nativeJSON != nil {
 		return c.nativeInsertBatchWithJournalTrusted(ids, documents, nil, nil, true, false, true, nil)
 	}
@@ -13122,6 +13153,9 @@ func (c *Collection) InsertBatchValidatedBSON(ids, documents [][]byte) ([][]byte
 // Default insert APIs and direct Sync retain their existing physical contract.
 // A selected error is terminal. IDs still report proved logical installation.
 func (c *Collection) InsertBatchValidatedBSONWithJournalReceipt(ids, documents [][]byte) (resultIDs [][]byte, completion backenddb.NativeJournalCompletion, err error) {
+	if c.RLSEnabled() {
+		return nil, completion, ErrRLSMissingPrincipal
+	}
 	if c == nil {
 		return nil, completion, errCollectionNil
 	}
@@ -13147,6 +13181,9 @@ func (c *Collection) InsertBatchValidatedBSONWithJournalReceipt(ids, documents [
 // gateways that discard returned document IDs while participating in shared
 // standalone durable journal completion.
 func (c *Collection) InsertBatchValidatedBSONNoResultIDsWithJournalReceipt(ids, documents [][]byte) (completion backenddb.NativeJournalCompletion, err error) {
+	if c.RLSEnabled() {
+		return completion, ErrRLSMissingPrincipal
+	}
 	if c == nil {
 		return completion, errCollectionNil
 	}
@@ -13304,6 +13341,9 @@ func (c *Collection) preflightReplaceBatchConflictsLocked(ownedItems []updateBat
 // Live append owners use WithPreparedCommandWALMutation before Append; ordinary callers use InsertBatch or
 // InsertBatchValidatedBSON so the collection owns command-WAL creation.
 func (c *Collection) InsertBatchWithCommandWALIntent(ids, documents [][]byte, trustedValidBSON bool, commandWALIntent *backenddb.CommandWALIntent) ([][]byte, error) {
+	if c.RLSEnabled() {
+		return nil, ErrRLSMissingPrincipal
+	}
 	if commandWALIntent == nil {
 		return nil, errors.New("collections: InsertBatchWithCommandWALIntent requires command WAL intent")
 	}
@@ -13327,6 +13367,9 @@ func (c *Collection) InsertBatchWithCommandWALIntent(ids, documents [][]byte, tr
 // non-BSON wire documents and returns the ordinary owned result IDs.
 // Validated BSON wire documents use InsertBatchValidatedBSON.
 func (c *Collection) InsertBatchFromWire(ids, documents [][]byte) ([][]byte, error) {
+	if c.RLSEnabled() {
+		return nil, ErrRLSMissingPrincipal
+	}
 	if c != nil && c.nativeJSON != nil {
 		return c.nativeInsertBatch(ids, documents, false)
 	}
@@ -13338,6 +13381,9 @@ func (c *Collection) InsertBatchFromWire(ids, documents [][]byte) ([][]byte, err
 // fast path; public callers that need returned IDs should keep using
 // InsertBatch or InsertBatchValidatedBSON.
 func (c *Collection) NativewireInsertBatchNoResultIDs(ids, documents [][]byte, trustedValidBSON bool) error {
+	if c.RLSEnabled() {
+		return ErrRLSMissingPrincipal
+	}
 	if c != nil && c.nativeJSON != nil {
 		if trustedValidBSON && normalizedDocumentFormat(c.currentMeta().Options.DocumentFormat) != DocumentFormatBSON {
 			return errors.New("collections: trusted BSON insert requires BSON document format")
@@ -15975,6 +16021,9 @@ func rejectNoIndexBatchDocumentConflicts(snap *backenddb.Snapshot, catalog *coll
 // recoverable; WAL-off relaxed success is not durable-at-ack until an explicit
 // persistence boundary covers the write.
 func (c *Collection) Delete(documentID []byte) error {
+	if c.RLSEnabled() {
+		return ErrRLSMissingPrincipal
+	}
 	_, err := c.DeleteDocument(documentID)
 	return err
 }
@@ -15982,7 +16031,10 @@ func (c *Collection) Delete(documentID []byte) error {
 // DeleteDocument removes a document and reports whether this call deleted an
 // existing primary document.
 func (c *Collection) DeleteDocument(documentID []byte) (bool, error) {
-	return c.deleteDocumentIf(documentID, nil)
+	if c.RLSEnabled() {
+		return false, ErrRLSMissingPrincipal
+	}
+	return c.deleteDocumentIfUnchecked(documentID, nil)
 }
 
 // DeleteDocumentIf removes a document only when predicate accepts its current
@@ -15992,13 +16044,16 @@ func (c *Collection) DeleteDocument(documentID []byte) (bool, error) {
 // retried after a retriable publish failure, so it must be side-effect free and
 // safe to invoke more than once.
 func (c *Collection) DeleteDocumentIf(documentID []byte, predicate func(current []byte) (bool, error)) (bool, error) {
+	if c.RLSEnabled() {
+		return false, ErrRLSMissingPrincipal
+	}
 	if predicate == nil {
 		return false, errors.New("collections: delete predicate is nil")
 	}
-	return c.deleteDocumentIf(documentID, predicate)
+	return c.deleteDocumentIfUnchecked(documentID, predicate)
 }
 
-func (c *Collection) deleteDocumentIf(documentID []byte, predicate func(current []byte) (bool, error)) (bool, error) {
+func (c *Collection) deleteDocumentIfUnchecked(documentID []byte, predicate func(current []byte) (bool, error)) (bool, error) {
 	if c != nil && c.nativeJSON != nil {
 		return c.nativeDeleteDocumentIf(documentID, predicate)
 	}
@@ -16069,7 +16124,21 @@ func (c *Collection) deleteDocumentIf(documentID []byte, predicate func(current 
 // delete batch recoverable as one mutation boundary. Pre-commit errors expose no
 // partial batch; post-commit failures must be commit-ambiguous.
 func (c *Collection) DeleteBatch(documentIDs [][]byte) (int, error) {
+	if c.RLSEnabled() {
+		return 0, ErrRLSMissingPrincipal
+	}
+	return c.deleteBatchUnchecked(documentIDs)
+}
+
+func (c *Collection) deleteBatchUnchecked(documentIDs [][]byte) (int, error) {
+	return c.deleteBatchUncheckedWithPredicate(documentIDs, nil)
+}
+
+func (c *Collection) deleteBatchUncheckedWithPredicate(documentIDs [][]byte, predicate func(current []byte) (bool, error)) (int, error) {
 	if c != nil && c.nativeJSON != nil {
+		if predicate != nil {
+			return c.nativeDeleteBatchIf(documentIDs, predicate)
+		}
 		return c.nativeDeleteBatch(documentIDs)
 	}
 	if c == nil {
@@ -16123,7 +16192,7 @@ func (c *Collection) DeleteBatch(documentIDs [][]byte) (int, error) {
 			return 0, err
 		}
 	}
-	deleted, err := c.deleteBatchWithCommandWALIntentOut(ids, nil, nil, admission)
+	deleted, err := c.deleteBatchWithCommandWALIntentOutWithPredicate(ids, nil, nil, predicate, admission)
 	committed := err == nil && deleted > 0
 	if committed {
 		unlockMutation.Unlock()
@@ -16204,6 +16273,10 @@ func (c *Collection) deleteBatchWithCommandWALIntent(ids [][]byte, commandWALInt
 }
 
 func (c *Collection) deleteBatchWithCommandWALIntentOut(ids [][]byte, commandWALIntent *backenddb.CommandWALIntent, deletedIDsOut *[][]byte, admissions ...*collectionCommandWALAdmission) (deleted int, resultErr error) {
+	return c.deleteBatchWithCommandWALIntentOutWithPredicate(ids, commandWALIntent, deletedIDsOut, nil, admissions...)
+}
+
+func (c *Collection) deleteBatchWithCommandWALIntentOutWithPredicate(ids [][]byte, commandWALIntent *backenddb.CommandWALIntent, deletedIDsOut *[][]byte, predicate func(current []byte) (bool, error), admissions ...*collectionCommandWALAdmission) (deleted int, resultErr error) {
 	if coord := c.collectionSchemaCoordinator(); coord != nil && len(ids) > 0 {
 		coord.liveDocCount.beginMutation()
 		defer func() {
@@ -16224,7 +16297,7 @@ func (c *Collection) deleteBatchWithCommandWALIntentOut(ids [][]byte, commandWAL
 	}
 	var lastErr error
 	for attempt := 0; attempt < maxCollectionMutationRetries; attempt++ {
-		deleted, err := c.deleteBatchOnce(ids, commandWALIntent, deletedIDsOut, admissions...)
+		deleted, err := c.deleteBatchOnceWithPredicate(ids, commandWALIntent, deletedIDsOut, predicate, admissions...)
 		if (commandWALIntent == nil || commandWALIntent.AssignedLSN() == 0) && errors.Is(err, ErrConcurrentMutation) && isRetriableCollectionMutationError(err) {
 			lastErr = err
 			if flushErr := c.flushBufferedWritesWithVectorAdmissionLocked(); flushErr != nil {
@@ -16239,6 +16312,10 @@ func (c *Collection) deleteBatchWithCommandWALIntentOut(ids [][]byte, commandWAL
 }
 
 func (c *Collection) deleteBatchOnce(documentIDs [][]byte, commandWALIntent *backenddb.CommandWALIntent, deletedIDsOut *[][]byte, admissions ...*collectionCommandWALAdmission) (int, error) {
+	return c.deleteBatchOnceWithPredicate(documentIDs, commandWALIntent, deletedIDsOut, nil, admissions...)
+}
+
+func (c *Collection) deleteBatchOnceWithPredicate(documentIDs [][]byte, commandWALIntent *backenddb.CommandWALIntent, deletedIDsOut *[][]byte, predicate func(current []byte) (bool, error), admissions ...*collectionCommandWALAdmission) (int, error) {
 	isReplay := commandWALIntent != nil
 	admission := collectionCommandWALAdmissionArgument(admissions)
 	snap := c.db.AcquireSnapshot()
@@ -16309,7 +16386,9 @@ func (c *Collection) deleteBatchOnce(documentIDs [][]byte, commandWALIntent *bac
 		state        documentIndexState
 		document     []byte
 		primaryValue []byte
+		priorDoc     []byte
 	}
+	captureRLSPriors := !isReplay && c.RLSEnabled() && c.manager.changeStreamEnabled()
 	existing := make([]existingDelete, 0, len(documentIDs))
 	for _, documentID := range documentIDs {
 		if c.writeDomain != nil {
@@ -16331,7 +16410,68 @@ func (c *Collection) deleteBatchOnce(documentIDs [][]byte, commandWALIntent *bac
 		if entry.Flags&node.FlagTombstone != 0 {
 			continue
 		}
+		var resolvedDoc []byte
+		docResolved := false
+		if predicate != nil {
+			deleteDoc := entry.Value
+			if entry.Flags&node.FlagPointer != 0 {
+				var found bool
+				deleteDoc, found, err = collectionGetAppendAtCatalogRoot(snap, catalog, primaryRootName, documentID, nil)
+				if err != nil {
+					_ = snap.Close()
+					return 0, err
+				}
+				if !found {
+					continue
+				}
+			}
+			if len(deleteDoc) > 0 && columnStoreCanReconstructDocument(c.currentMeta()) {
+				deleteDoc, err = c.reconstructColumnDocumentAtSnapshot(snap, catalog, documentID, deleteDoc)
+				if err != nil {
+					_ = snap.Close()
+					return 0, err
+				}
+			}
+			accepted, predErr := predicate(deleteDoc)
+			if predErr != nil {
+				_ = snap.Close()
+				return 0, predErr
+			}
+			if !accepted {
+				_ = snap.Close()
+				return 0, ErrNotFound
+			}
+			resolvedDoc = deleteDoc
+			docResolved = true
+		}
 		item := existingDelete{id: documentID}
+		if captureRLSPriors {
+			priorDoc := resolvedDoc
+			if !docResolved {
+				priorDoc = entry.Value
+				if entry.Flags&node.FlagPointer != 0 {
+					var found bool
+					priorDoc, found, err = collectionGetAppendAtCatalogRoot(snap, catalog, primaryRootName, documentID, nil)
+					if err != nil {
+						_ = snap.Close()
+						return 0, err
+					}
+					if !found {
+						continue
+					}
+				}
+				if len(priorDoc) > 0 && columnStoreCanReconstructDocument(c.currentMeta()) {
+					priorDoc, err = c.reconstructColumnDocumentAtSnapshot(snap, catalog, documentID, priorDoc)
+					if err != nil {
+						_ = snap.Close()
+						return 0, err
+					}
+				}
+				resolvedDoc = priorDoc
+				docResolved = true
+			}
+			item.priorDoc = bytes.Clone(priorDoc)
+		}
 		if columnStoreRetainedPayloadUsesSemanticStreamV1(c.currentMeta().Options.ColumnStore) {
 			primaryValue, ok, err := columnRetainedSemanticStreamV1PrimaryValueForReclaim(snap, catalog, primaryRootName, documentID, entry)
 			if err != nil {
@@ -16346,16 +16486,19 @@ func (c *Collection) deleteBatchOnce(documentIDs [][]byte, commandWALIntent *bac
 			item.document = bytes.Clone(entry.Value)
 		}
 		if len(runtimes) > 0 {
-			deleteDoc := entry.Value
-			if entry.Flags&node.FlagPointer != 0 {
-				var found bool
-				deleteDoc, found, err = collectionGetAppendAtCatalogRoot(snap, catalog, primaryRootName, documentID, nil)
-				if err != nil {
-					_ = snap.Close()
-					return 0, err
-				}
-				if !found {
-					continue
+			deleteDoc := resolvedDoc
+			if !docResolved {
+				deleteDoc = entry.Value
+				if entry.Flags&node.FlagPointer != 0 {
+					var found bool
+					deleteDoc, found, err = collectionGetAppendAtCatalogRoot(snap, catalog, primaryRootName, documentID, nil)
+					if err != nil {
+						_ = snap.Close()
+						return 0, err
+					}
+					if !found {
+						continue
+					}
 				}
 			}
 			item.state, err = loadDeleteIndexState(snap, catalog, documentID, deleteDoc, runtimes, plannerOptions)
@@ -16382,8 +16525,15 @@ func (c *Collection) deleteBatchOnce(documentIDs [][]byte, commandWALIntent *bac
 		return 0, nil
 	}
 	deleteIDs := make([][]byte, len(existing))
+	var deletePriors [][]byte
+	if captureRLSPriors {
+		deletePriors = make([][]byte, len(existing))
+	}
 	for i := range existing {
 		deleteIDs[i] = existing[i].id
+		if captureRLSPriors {
+			deletePriors[i] = existing[i].priorDoc
+		}
 	}
 	rootNames := []string{primaryRootName}
 	baseRootIDs := map[string]uint64{primaryRootName: primaryRoot}
@@ -16527,7 +16677,7 @@ func (c *Collection) deleteBatchOnce(documentIDs [][]byte, commandWALIntent *bac
 		})
 		if !isReplay {
 			if (err == nil || backenddb.CommitPublicationAccepted(err) || errors.Is(err, ErrCommitAmbiguous)) && csCaptured {
-				c.emitDeleteBatchChangeEvents(deleteIDs)
+				c.emitDeleteBatchChangeEventsWithPriors(deleteIDs, deletePriors)
 			}
 			c.manager.exitChangeStreamCommit(csExclusive)
 		}
@@ -16565,7 +16715,7 @@ func (c *Collection) deleteBatchOnce(documentIDs [][]byte, commandWALIntent *bac
 	}
 	if !isReplay {
 		if (err == nil || backenddb.CommitPublicationAccepted(err) || errors.Is(err, ErrCommitAmbiguous)) && csCaptured {
-			c.emitDeleteBatchChangeEvents(deleteIDs)
+			c.emitDeleteBatchChangeEventsWithPriors(deleteIDs, deletePriors)
 		}
 		c.manager.exitChangeStreamCommit(csExclusive)
 	}
@@ -16698,6 +16848,7 @@ func (c *Collection) deleteDocumentOnce(documentID []byte, predicate func(curren
 		}
 		return false, nil
 	}
+	var rlsPriorDoc []byte
 	if predicate != nil {
 		current, found, err := collectionGetAppendAtCatalogRoot(snap, catalog, primaryRootName, documentID, nil)
 		if err != nil {
@@ -16724,12 +16875,35 @@ func (c *Collection) deleteDocumentOnce(documentID []byte, predicate func(curren
 			_ = snap.Close()
 			return false, nil
 		}
+		rlsPriorDoc = current
 		if commandWALIntent == nil && commandWALActive {
 			commandWALIntent, err = c.newCollectionDeleteCommandWALIntent([][]byte{documentID}, nil)
 			if err != nil {
 				_ = snap.Close()
 				return false, err
 			}
+		}
+	}
+	if rlsPriorDoc == nil && !isReplay && c.RLSEnabled() && c.manager.changeStreamEnabled() {
+		if entry.Flags&node.FlagPointer != 0 {
+			resolved, found, err := collectionGetAppendAtCatalogRoot(snap, catalog, primaryRootName, documentID, nil)
+			if err != nil {
+				_ = snap.Close()
+				return false, err
+			}
+			if found {
+				rlsPriorDoc = resolved
+			}
+		} else {
+			rlsPriorDoc = entry.Value
+		}
+		if len(rlsPriorDoc) > 0 && columnStoreCanReconstructDocument(c.currentMeta()) {
+			reconstructed, err := c.reconstructColumnDocumentAtSnapshot(snap, catalog, documentID, rlsPriorDoc)
+			if err != nil {
+				_ = snap.Close()
+				return false, err
+			}
+			rlsPriorDoc = reconstructed
 		}
 	}
 	var semanticReclaimValue []byte
@@ -16906,7 +17080,7 @@ func (c *Collection) deleteDocumentOnce(documentID []byte, predicate func(curren
 	}
 	if !isReplay {
 		if (err == nil || backenddb.CommitPublicationAccepted(err) || errors.Is(err, ErrCommitAmbiguous)) && csCaptured {
-			c.manager.emitChangeEvent(ChangeOpDelete, c.name, documentID, nil, c.currentDocumentFormat())
+			c.manager.emitChangeEventWithPrior(ChangeOpDelete, c.name, documentID, rlsPriorDoc, nil, c.currentDocumentFormat())
 		}
 		c.manager.exitChangeStreamCommit(csExclusive)
 	}
@@ -16929,7 +17103,10 @@ func (c *Collection) deleteDocumentOnce(documentID []byte, predicate func(curren
 }
 
 func (c *Collection) Replace(documentID, document []byte) (bool, error) {
-	matched, modified, err := c.updateWithChangeOp(documentID, func(current []byte) ([]byte, bool, error) {
+	if c.RLSEnabled() {
+		return false, ErrRLSMissingPrincipal
+	}
+	matched, modified, err := c.updateWithChangeOpUnchecked(documentID, func(current []byte) ([]byte, bool, error) {
 		if bytes.Equal(current, document) {
 			return current, false, nil
 		}
@@ -16966,10 +17143,13 @@ func (c *Collection) Replace(documentID, document []byte) (bool, error) {
 // idempotent or protected by an application-level guard or durable idempotency
 // key.
 func (c *Collection) Update(documentID []byte, update func(current []byte) (replacement []byte, changed bool, err error)) (bool, bool, error) {
-	return c.updateWithChangeOp(documentID, update, ChangeOpUpdate, nil)
+	if c.RLSEnabled() {
+		return false, false, ErrRLSMissingPrincipal
+	}
+	return c.updateWithChangeOpUnchecked(documentID, update, ChangeOpUpdate, nil)
 }
 
-func (c *Collection) updateWithChangeOp(documentID []byte, update func(current []byte) (replacement []byte, changed bool, err error), changeOp ChangeOperationType, replaceDoc []byte) (bool, bool, error) {
+func (c *Collection) updateWithChangeOpUnchecked(documentID []byte, update func(current []byte) (replacement []byte, changed bool, err error), changeOp ChangeOperationType, replaceDoc []byte) (bool, bool, error) {
 	if c != nil && c.nativeJSON != nil {
 		return c.nativeUpdateDocument(documentID, update, changeOp, replaceDoc)
 	}
@@ -17210,6 +17390,13 @@ func (c *Collection) updateDirectBSONSet(documentID []byte, spec bsonSetUpdate, 
 // pre-commit unless explicitly documented otherwise and must expose no partial
 // batch. Post-commit failures must be commit-ambiguous for the whole batch.
 func (c *Collection) UpdateBatch(items []UpdateBatchItem) ([]UpdateBatchResult, error) {
+	if c.RLSEnabled() {
+		return nil, ErrRLSMissingPrincipal
+	}
+	return c.updateBatchUnchecked(items)
+}
+
+func (c *Collection) updateBatchUnchecked(items []UpdateBatchItem) ([]UpdateBatchResult, error) {
 	if c != nil && c.nativeJSON != nil {
 		return c.nativeUpdateBatch(items)
 	}
@@ -17243,6 +17430,9 @@ func (c *Collection) UpdateBatch(items []UpdateBatchItem) ([]UpdateBatchResult, 
 // present so callers can preserve ordered per-document update semantics. When
 // batched=false and err=nil, the returned results are zero-valued with len(items).
 func (c *Collection) UpdateBatchIfNoSecondaryUniqueIndexes(items []UpdateBatchItem) ([]UpdateBatchResult, bool, error) {
+	if c.RLSEnabled() {
+		return nil, false, ErrRLSMissingPrincipal
+	}
 	if c != nil && c.nativeJSON != nil {
 		return c.nativeUpdateBatchMode(items, updateBatchModeNoSecondaryUniqueIndexes, nil)
 	}
@@ -17266,6 +17456,13 @@ func (c *Collection) UpdateBatchIfNoSecondaryUniqueIndexes(items []UpdateBatchIt
 // for unique value mutations. When batched=false and err=nil, the returned
 // results are zero-valued with len(items).
 func (c *Collection) UpdateBatchIfNoSecondaryUniqueIndexChanges(items []UpdateBatchItem) ([]UpdateBatchResult, bool, error) {
+	if c.RLSEnabled() {
+		return nil, false, ErrRLSMissingPrincipal
+	}
+	return c.updateBatchIfNoSecondaryUniqueIndexChangesUnchecked(items)
+}
+
+func (c *Collection) updateBatchIfNoSecondaryUniqueIndexChangesUnchecked(items []UpdateBatchItem) ([]UpdateBatchResult, bool, error) {
 	if c != nil && c.nativeJSON != nil {
 		return c.nativeUpdateBatchMode(items, updateBatchModeNoSecondaryUniqueIndexChanges, nil)
 	}
@@ -24883,13 +25080,13 @@ func (c *Collection) bufferIndexedDeleteTablesWithCommandWALLocked(
 // buffered writes, typed-column reconstruction, or concurrent root drift.
 func (c *Collection) scanBorrowedDocumentsSkipFlushOnBufferedDeletes(maxDocuments int, fn func(BorrowedDocumentRecord) (bool, error)) (bool, error) {
 	if c == nil || c.db == nil || c.nativeJSON != nil || c.writeDomain == nil || maxDocuments <= 0 || fn == nil {
-		return c.ScanBorrowedDocumentsFunc(maxDocuments, fn)
+		return c.scanBorrowedDocumentsFunc(nil, maxDocuments, fn)
 	}
 	domain := c.writeDomain
 	domain.mu.RLock()
 	if domain.count == 0 || !domain.indexedDeletesOnly || domain.catalog == nil || columnStoreCanReconstructDocument(domain.meta) {
 		domain.mu.RUnlock()
-		return c.ScanBorrowedDocumentsFunc(maxDocuments, fn)
+		return c.scanBorrowedDocumentsFunc(nil, maxDocuments, fn)
 	}
 	baseCommitSeq := domain.baseCommitSeq
 	baseSystemRoot := domain.baseSystemRoot
@@ -24913,13 +25110,13 @@ func (c *Collection) scanBorrowedDocumentsSkipFlushOnBufferedDeletes(maxDocument
 			_ = runIt.Close()
 			if iterErr != nil {
 				domain.mu.RUnlock()
-				return c.ScanBorrowedDocumentsFunc(maxDocuments, fn)
+				return c.scanBorrowedDocumentsFunc(nil, maxDocuments, fn)
 			}
 		}
 	}
 	domain.mu.RUnlock()
 	if len(tombstones) == 0 {
-		return c.ScanBorrowedDocumentsFunc(maxDocuments, fn)
+		return c.scanBorrowedDocumentsFunc(nil, maxDocuments, fn)
 	}
 
 	snap := c.db.AcquireSnapshot()
@@ -24928,7 +25125,7 @@ func (c *Collection) scanBorrowedDocumentsSkipFlushOnBufferedDeletes(maxDocument
 	}
 	if snapshotCommitSeq(snap) != baseCommitSeq || snapshotSystemRoot(snap) != baseSystemRoot {
 		_ = snap.Close()
-		return c.ScanBorrowedDocumentsFunc(maxDocuments, fn)
+		return c.scanBorrowedDocumentsFunc(nil, maxDocuments, fn)
 	}
 	defer func() { _ = snap.Close() }()
 	catalog, err := c.catalogForSnapshot(snap)
@@ -24939,7 +25136,7 @@ func (c *Collection) scanBorrowedDocumentsSkipFlushOnBufferedDeletes(maxDocument
 		return false, errCollectionNotFound
 	}
 	if columnStoreCanReconstructDocument(catalog.meta) {
-		return c.ScanBorrowedDocumentsFunc(maxDocuments, fn)
+		return c.scanBorrowedDocumentsFunc(nil, maxDocuments, fn)
 	}
 	it, err := collectionIteratorAtCatalogRoot(snap, catalog, primaryRootName, nil, nil, false)
 	if err != nil {
@@ -25830,7 +26027,10 @@ func (c *Collection) CheckReadable() error {
 // Missing documents return (nil, nil), matching the existing collection API.
 // Present-but-empty documents return a non-nil empty slice.
 func (c *Collection) Get(documentID []byte) ([]byte, error) {
-	out, found, err := c.GetInto(documentID, nil)
+	if c.RLSEnabled() {
+		return nil, ErrRLSMissingPrincipal
+	}
+	out, found, err := c.getIntoUnchecked(documentID, nil)
 	if err != nil || !found {
 		return nil, err
 	}
@@ -25959,10 +26159,13 @@ func (c *Collection) StoredDocumentJSON(document []byte) ([]byte, error) {
 // the collection's DocumentFormat from the same read view without allocating a
 // CollectionReadView or copying CollectionMeta.
 func (c *Collection) GetIntoWithFormat(documentID []byte, dst []byte) ([]byte, DocumentFormat, bool, error) {
+	if c.RLSEnabled() {
+		return dst[:0], "", false, ErrRLSMissingPrincipal
+	}
 	if c != nil && c.nativeJSON != nil {
 		return c.nativeGetIntoWithFormat(documentID, dst)
 	}
-	val, found, err := c.GetInto(documentID, dst)
+	val, found, err := c.getIntoUnchecked(documentID, dst)
 	if err != nil {
 		return val, "", false, err
 	}
@@ -25970,6 +26173,13 @@ func (c *Collection) GetIntoWithFormat(documentID []byte, dst []byte) ([]byte, D
 }
 
 func (c *Collection) GetInto(documentID []byte, dst []byte) ([]byte, bool, error) {
+	if c.RLSEnabled() {
+		return dst[:0], false, ErrRLSMissingPrincipal
+	}
+	return c.getIntoUnchecked(documentID, dst)
+}
+
+func (c *Collection) getIntoUnchecked(documentID []byte, dst []byte) ([]byte, bool, error) {
 	if c != nil && c.nativeJSON != nil {
 		return c.nativeGetInto(documentID, dst)
 	}
@@ -26361,6 +26571,9 @@ func (c *Collection) getCurrentPrimaryRootRunEntryLocked(domain *collectionWrite
 }
 
 func (c *Collection) FindByIndex(indexName, value string) ([][]byte, error) {
+	if c != nil && c.RLSEnabled() {
+		return nil, ErrRLSMissingPrincipal
+	}
 	out, _, err := c.findByIndexExact(indexName, value, true, nil, 0)
 	return out, err
 }
@@ -26446,6 +26659,9 @@ func compoundIndexRangeInspectedCap(limit int) int {
 // value. Query values must match the index value type. If indexName does not
 // exist, it returns nil, nil.
 func (c *Collection) FindByIndexValue(indexName string, value any) ([][]byte, error) {
+	if c != nil && c.RLSEnabled() {
+		return nil, ErrRLSMissingPrincipal
+	}
 	out, _, err := c.findByIndexValue(indexName, value, 0)
 	return out, err
 }
@@ -26454,6 +26670,9 @@ func (c *Collection) FindByIndexValue(indexName string, value any) ([][]byte, er
 // document IDs and reports whether additional matches were present. If
 // indexName does not exist, it returns nil, false, nil.
 func (c *Collection) FindByIndexValueLimit(indexName string, value any, maxResults int) ([][]byte, bool, error) {
+	if c != nil && c.RLSEnabled() {
+		return nil, false, ErrRLSMissingPrincipal
+	}
 	if maxResults <= 0 {
 		return nil, false, errors.New("collections: max index results must be positive")
 	}
@@ -26461,6 +26680,9 @@ func (c *Collection) FindByIndexValueLimit(indexName string, value any, maxResul
 }
 
 func (c *Collection) FindByIndexRange(indexName string, opts IndexRangeOptions) ([][]byte, bool, error) {
+	if c != nil && c.RLSEnabled() {
+		return nil, false, ErrRLSMissingPrincipal
+	}
 	if opts.Limit < 0 {
 		return nil, false, errors.New("collections: index range limit cannot be negative")
 	}
@@ -26476,6 +26698,9 @@ func (c *Collection) FindByIndexRange(indexName string, opts IndexRangeOptions) 
 func (c *Collection) FindByCompoundIndexRange(indexName string, opts CompoundIndexRangeOptions) ([][]byte, bool, error) {
 	if c == nil {
 		return nil, false, errCollectionNil
+	}
+	if c.RLSEnabled() {
+		return nil, false, ErrRLSMissingPrincipal
 	}
 	if err := ValidateIndexName(indexName); err != nil {
 		return nil, false, err
@@ -26651,6 +26876,9 @@ func (c *Collection) FindByCompoundIndexRange(indexName string, opts CompoundInd
 // write-domain read lock while pairing secondary IDs with buffered primary
 // documents, callers must provide a positive Limit.
 func (c *Collection) FindDocumentsByIndexRange(indexName string, opts IndexRangeOptions) ([]DocumentRecord, bool, error) {
+	if c.RLSEnabled() {
+		return nil, false, ErrRLSMissingPrincipal
+	}
 	capHint := defaultIndexRangeResultCap
 	if opts.Limit > 0 && opts.Limit < capHint {
 		capHint = opts.Limit
@@ -26688,6 +26916,9 @@ func (c *Collection) FindDocumentsByIndexRange(indexName string, opts IndexRange
 // Descending scans are not supported, and opts.Limit must be positive. General
 // callers should use FindDocumentsByIndexRange.
 func (c *Collection) ScanBorrowedDocumentsByIndexRange(indexName string, opts IndexRangeOptions, fn func(BorrowedDocumentRecord) (bool, error)) (bool, error) {
+	if c.RLSEnabled() {
+		return false, ErrRLSMissingPrincipal
+	}
 	if fn == nil {
 		return false, errors.New("collections: nil borrowed index document range callback")
 	}
@@ -26902,6 +27133,9 @@ func (c *Collection) scanDocumentsByIndexRange(indexName string, opts IndexRange
 }
 
 func (c *Collection) ScanIndexRange(indexName string, opts IndexRangeOptions, fn func(id []byte) (bool, error)) (bool, error) {
+	if c != nil && c.RLSEnabled() {
+		return false, ErrRLSMissingPrincipal
+	}
 	if fn == nil {
 		return false, errors.New("collections: nil index range callback")
 	}
@@ -28887,6 +29121,13 @@ func (c *Collection) ScanDocuments(maxDocuments int) ([]DocumentRecord, bool, er
 // the collection is exhausted, or fn returns false. Unlike ScanDocumentsFunc,
 // it does not materialize or reconstruct document payloads.
 func (c *Collection) ScanDocumentIDsFunc(maxDocuments int, fn func([]byte) (bool, error)) (bool, error) {
+	if c != nil && c.RLSEnabled() {
+		return false, ErrRLSMissingPrincipal
+	}
+	return c.scanDocumentIDsFuncUnchecked(maxDocuments, fn)
+}
+
+func (c *Collection) scanDocumentIDsFuncUnchecked(maxDocuments int, fn func([]byte) (bool, error)) (bool, error) {
 	if c != nil && c.nativeJSON != nil {
 		if fn == nil {
 			return false, errors.New("collections: scan callback is nil")
@@ -28964,6 +29205,9 @@ func (c *Collection) ScanDocumentIDsFunc(maxDocuments int, fn func([]byte) (bool
 // Native COW scans charge each source successor probe, including exhausted
 // sources; the inspected count can therefore exceed the number of stored rows.
 func (c *Collection) ScanDocumentIDsPhysicalFunc(maxEntries int, fn func([]byte) (bool, error)) (inspected int, truncated bool, err error) {
+	if c != nil && c.RLSEnabled() {
+		return 0, false, ErrRLSMissingPrincipal
+	}
 	if c != nil && c.nativeJSON != nil {
 		return c.nativeScanDocumentIDsPhysical(maxEntries, fn)
 	}
@@ -29039,12 +29283,18 @@ func (c *Collection) ScanDocumentIDsPhysicalFunc(maxEntries int, fn func([]byte)
 // collection is exhausted, or fn returns false. The returned boolean is true
 // only when additional documents were present beyond the maxDocuments limit.
 func (c *Collection) ScanDocumentsFunc(maxDocuments int, fn func(DocumentRecord) (bool, error)) (bool, error) {
+	if c.RLSEnabled() {
+		return false, ErrRLSMissingPrincipal
+	}
 	return c.scanDocumentsFunc(nil, maxDocuments, fn, false)
 }
 
 // ScanDocumentsAfterFunc is the bounded cursor form of ScanDocumentsFunc.
 // It returns documents whose IDs sort strictly after afterID.
 func (c *Collection) ScanDocumentsAfterFunc(afterID []byte, maxDocuments int, fn func(DocumentRecord) (bool, error)) (bool, error) {
+	if c.RLSEnabled() {
+		return false, ErrRLSMissingPrincipal
+	}
 	return c.scanDocumentsFunc(afterID, maxDocuments, fn, false)
 }
 

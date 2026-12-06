@@ -383,6 +383,13 @@ func validateColumnPhysicalTopKRequest(req ColumnPhysicalQueryRequest) error {
 // typed-column reducers; unsupported mutation-bearing shapes fail closed or use
 // the legacy typed-row visibility overlay only where explicitly routed.
 func (c *Collection) RunColumnPhysicalQuery(req ColumnPhysicalQueryRequest) (ColumnPhysicalQueryResult, error) {
+	if c != nil && c.RLSEnabled() {
+		return ColumnPhysicalQueryResult{}, ErrRLSMissingPrincipal
+	}
+	return c.runColumnPhysicalQueryUnchecked(req)
+}
+
+func (c *Collection) runColumnPhysicalQueryUnchecked(req ColumnPhysicalQueryRequest) (ColumnPhysicalQueryResult, error) {
 	if c != nil && c.nativeJSON != nil {
 		return c.runNativeColumnPhysicalQuery(req)
 	}
@@ -448,6 +455,9 @@ func (c *Collection) RunColumnPhysicalQuery(req ColumnPhysicalQueryRequest) (Col
 // until Close and fail-closes for mutation-bearing manifests or unsupported
 // query shapes rather than silently changing semantics.
 func (c *Collection) PrepareColumnPhysicalQuery(req ColumnPhysicalQueryRequest) (*ColumnPhysicalQueryRunner, error) {
+	if c != nil && c.RLSEnabled() {
+		return nil, ErrRLSMissingPrincipal
+	}
 	if c != nil && c.nativeJSON != nil {
 		return c.prepareNativeColumnPhysicalQuery(req)
 	}
@@ -669,6 +679,13 @@ func (r *ColumnPhysicalQueryRunner) PrepareDiagnostics() ColumnPhysicalQueryDiag
 // allocation-free; copy Groups before calling Run again or Close if the result
 // must be retained.
 func (r *ColumnPhysicalQueryRunner) Run() (ColumnPhysicalQueryResult, error) {
+	if r != nil && r.collection != nil && r.collection.RLSEnabled() {
+		return ColumnPhysicalQueryResult{}, ErrRLSMissingPrincipal
+	}
+	return r.runUnchecked()
+}
+
+func (r *ColumnPhysicalQueryRunner) runUnchecked() (ColumnPhysicalQueryResult, error) {
 	if r == nil || r.closed {
 		return ColumnPhysicalQueryResult{}, errors.New("collections: prepared physical column query runner is closed")
 	}
@@ -749,6 +766,9 @@ func (r *ColumnPhysicalQueryRunner) Run() (ColumnPhysicalQueryResult, error) {
 }
 
 func (c *Collection) runColumnPhysicalQueryAggregateMetadataInSnapshotView(view columnPhysicalScanSnapshotView, req ColumnPhysicalQueryRequest) (ColumnPhysicalQueryResult, error) {
+	if view.rlsEnforced {
+		return ColumnPhysicalQueryResult{}, fmt.Errorf("%w: aggregate metadata shortcut is disabled when RLS is enabled", ErrColumnQueryPlanUnsupported)
+	}
 	if view.MutationParts != 0 {
 		return ColumnPhysicalQueryResult{}, fmt.Errorf("%w: aggregate metadata physical query requires insert-only manifest", ErrColumnQueryPlanUnsupported)
 	}
@@ -948,6 +968,9 @@ func (c *Collection) scanColumnPhysicalQueryDirectInSnapshotViewWithReadCache(
 // Mutation-bearing manifests stay fail-closed until partitioned visibility
 // reconstruction is available.
 func (c *Collection) RunColumnPhysicalQueryParallel(req ColumnPhysicalQueryRequest, maxWorkers int) (ColumnPhysicalQueryResult, error) {
+	if c != nil && c.RLSEnabled() {
+		return ColumnPhysicalQueryResult{}, ErrRLSMissingPrincipal
+	}
 	if err := validateColumnPhysicalQueryRequest(req); err != nil {
 		return ColumnPhysicalQueryResult{}, err
 	}
