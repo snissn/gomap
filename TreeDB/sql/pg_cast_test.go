@@ -438,3 +438,143 @@ func TestPGCast_FromBackedQueriesAndPredicates(t *testing.T) {
 		t.Fatalf("expected error for dynamic flag_str::bool on 'test', got nil (val=%v)", badBool)
 	}
 }
+
+func TestPGCast_TypeModifierEnforcement(t *testing.T) {
+	mgr, cleanup := openTestManager(t)
+	defer cleanup()
+	db := tdbsql.OpenDB(mgr)
+	defer func() { _ = db.Close() }()
+
+	// FROM-less varchar/char length enforcement.
+	strCases := []struct {
+		query string
+		want  string
+	}{
+		{`SELECT 'abcdef'::varchar(3)`, "abc"},
+		{`SELECT 'abcdef'::character varying(3)`, "abc"},
+		{`SELECT CAST('abcdef' AS varchar(3))`, "abc"},
+		{`SELECT varchar(3) 'abcdef'`, "abc"},
+		{`SELECT 'ab'::varchar(5)`, "ab"},
+		{`SELECT 'ab'::char(4)`, "ab  "},
+		{`SELECT 'abcdef'::char(4)`, "abcd"},
+		{`SELECT 'ab'::character(4)`, "ab  "},
+		{`SELECT 'ab'::bpchar(4)`, "ab  "},
+		{`SELECT char(4) 'ab'`, "ab  "},
+		{`SELECT 'αβγδ'::varchar(2)`, "αβ"},
+		{`SELECT 'αβ'::char(4)`, "αβ  "},
+	}
+	for _, tc := range strCases {
+		var got string
+		if err := db.QueryRow(tc.query).Scan(&got); err != nil {
+			t.Fatalf("%s: unexpected error: %v", tc.query, err)
+		}
+		if got != tc.want {
+			t.Fatalf("%s: got %q, want %q", tc.query, got, tc.want)
+		}
+	}
+
+	// FROM-less numeric/decimal precision & scale rounding.
+	numCases := []struct {
+		query string
+		want  float64
+	}{
+		{`SELECT '1.239'::numeric(4,2)`, 1.24},
+		{`SELECT '1.235'::numeric(4,2)`, 1.24},
+		{`SELECT '-1.235'::numeric(4,2)`, -1.24},
+		{`SELECT '99.994'::numeric(4,2)`, 99.99},
+		{`SELECT '42.6'::numeric(3)`, 43},
+		{`SELECT '1.239'::decimal(4,2)`, 1.24},
+		{`SELECT numeric(4,2) '1.239'`, 1.24},
+		{`SELECT CAST('1.239' AS numeric(4, 2))`, 1.24},
+	}
+	for _, tc := range numCases {
+		var got float64
+		if err := db.QueryRow(tc.query).Scan(&got); err != nil {
+			t.Fatalf("%s: unexpected error: %v", tc.query, err)
+		}
+		if got != tc.want {
+			t.Fatalf("%s: got %v, want %v", tc.query, got, tc.want)
+		}
+	}
+
+	// Overflow & invalid modifier errors.
+	errQueries := []string{
+		`SELECT '100.00'::numeric(4,2)`,
+		`SELECT '99.996'::numeric(4,2)`,
+		`SELECT '1000'::numeric(3)`,
+		`SELECT '999.5'::numeric(3)`,
+		`SELECT 'a'::varchar(0)`,
+		`SELECT 'a'::char(0)`,
+		`SELECT '1'::numeric(2,3)`,
+		`SELECT '1'::numeric(0,0)`,
+	}
+	for _, q := range errQueries {
+		var dummy any
+		if err := db.QueryRow(q).Scan(&dummy); err == nil {
+			t.Fatalf("%s: expected error, got nil (val=%v)", q, dummy)
+		}
+	}
+
+	// FROM-backed dynamic runtime enforcement (TreeDB/query EvalCastValue path).
+	if _, err := db.Exec(`CREATE TABLE pg_cast_mod_t (_id TEXT PRIMARY KEY, s TEXT, n TEXT)`); err != nil {
+		t.Fatalf("CREATE TABLE pg_cast_mod_t: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO pg_cast_mod_t (_id, s, n) VALUES ('1', 'abcdef', '1.239')`); err != nil {
+		t.Fatalf("INSERT 1: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO pg_cast_mod_t (_id, s, n) VALUES ('2', 'ab', '99.994')`); err != nil {
+		t.Fatalf("INSERT 2: %v", err)
+	}
+
+	rows, err := db.Query(`SELECT s::varchar(3), s::char(4), n::numeric(4,2) FROM pg_cast_mod_t ORDER BY _id`)
+	if err != nil {
+		t.Fatalf("SELECT pg_cast_mod_t: %v", err)
+	}
+	defer func() { _ = rows.Close() }()
+
+	type modRow struct {
+		vc, ch string
+		num    float64
+	}
+	var gotRows []modRow
+	for rows.Next() {
+		var r modRow
+		if err := rows.Scan(&r.vc, &r.ch, &r.num); err != nil {
+			t.Fatalf("scan: %v", err)
+		}
+		gotRows = append(gotRows, r)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("rows.Err: %v", err)
+	}
+	wantRows := []modRow{
+		{"abc", "abcd", 1.24},
+		{"ab", "ab  ", 99.99},
+	}
+	if len(gotRows) != len(wantRows) {
+		t.Fatalf("got %d rows, want %d", len(gotRows), len(wantRows))
+	}
+	for i := range wantRows {
+		if gotRows[i] != wantRows[i] {
+			t.Fatalf("row[%d] = %+v, want %+v", i, gotRows[i], wantRows[i])
+		}
+	}
+
+	// WHERE predicate with length modifier.
+	var matchID string
+	if err := db.QueryRow(`SELECT _id FROM pg_cast_mod_t WHERE s::varchar(3) = 'abc'`).Scan(&matchID); err != nil {
+		t.Fatalf("WHERE s::varchar(3): %v", err)
+	}
+	if matchID != "1" {
+		t.Fatalf("WHERE s::varchar(3) got %q, want \"1\"", matchID)
+	}
+
+	// Dynamic numeric overflow on a table row must fail.
+	if _, err := db.Exec(`INSERT INTO pg_cast_mod_t (_id, s, n) VALUES ('3', 'zz', '100.00')`); err != nil {
+		t.Fatalf("INSERT 3: %v", err)
+	}
+	var overflowVal float64
+	if err := db.QueryRow(`SELECT n::numeric(4,2) FROM pg_cast_mod_t WHERE _id = '3'`).Scan(&overflowVal); err == nil {
+		t.Fatalf("expected numeric overflow error for row '3', got nil (val=%v)", overflowVal)
+	}
+}

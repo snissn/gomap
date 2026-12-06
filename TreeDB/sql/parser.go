@@ -1671,13 +1671,15 @@ func (p *parser) parseCastTypeName() (string, error) {
 	// Optional parenthesized type modifiers before WITH/WITHOUT TIME ZONE
 	// (e.g. varchar(10), numeric(10, 2), timestamp(6) with time zone).
 	if p.cur.Kind == TokLParen {
-		if err := p.parseCastTypeModifiers(); err != nil {
+		mods, err := p.parseCastTypeModifiers()
+		if err != nil {
 			return "", err
 		}
+		upper += mods
 	}
 
 	// TIME / TIMESTAMP [WITH | WITHOUT] TIME ZONE
-	if upper == "TIME" || upper == "TIMESTAMP" {
+	if upper == "TIME" || upper == "TIMESTAMP" || strings.HasPrefix(upper, "TIME(") || strings.HasPrefix(upper, "TIMESTAMP(") {
 		if p.cur.Kind == TokWith {
 			p.advance()
 			if !p.isIdentWord("TIME") {
@@ -1721,25 +1723,37 @@ func (p *parser) parseCastTypeName() (string, error) {
 	return upper, nil
 }
 
-func (p *parser) parseCastTypeModifiers() error {
+func (p *parser) parseCastTypeModifiers() (string, error) {
 	if _, err := p.expect(TokLParen); err != nil {
-		return err
+		return "", err
 	}
+	var b strings.Builder
+	b.WriteByte('(')
+	first := true
 	for {
+		if !first {
+			b.WriteByte(',')
+		}
+		first = false
 		if p.cur.Kind == TokMinus {
+			b.WriteByte('-')
 			p.advance()
 		}
 		if p.cur.Kind != TokInt {
-			return fmt.Errorf("%w: expected integer type modifier, got %q at offset %d", ErrSyntax, p.cur.Raw, p.cur.Pos)
+			return "", fmt.Errorf("%w: expected integer type modifier, got %q at offset %d", ErrSyntax, p.cur.Raw, p.cur.Pos)
 		}
+		b.WriteString(p.cur.Raw)
 		p.advance()
 		if p.cur.Kind != TokComma {
 			break
 		}
 		p.advance()
 	}
-	_, err := p.expect(TokRParen)
-	return err
+	if _, err := p.expect(TokRParen); err != nil {
+		return "", err
+	}
+	b.WriteByte(')')
+	return b.String(), nil
 }
 
 func (p *parser) parseCase() (Expr, error) {
