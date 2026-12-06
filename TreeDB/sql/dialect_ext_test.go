@@ -4017,5 +4017,18 @@ func TestSQLDialect_CodexFinalRegressions(t *testing.T) {
 		if _, err := memDB.Query(`WITH c AS (SELECT id FROM cr3_win_mem) SELECT ` + strings.Join(inExprs, ", ") + ` FROM c WHERE 1 = 0`); !errors.Is(err, query.ErrMemoryLimitExceeded) {
 			t.Fatalf("8 repeated IN subqueries over 1000 rows under 1MiB err=%v, want ErrMemoryLimitExceeded", err)
 		}
+
+		// Codex 4818236454: Exported CompileSelect rejects extended ASTs fail-closed.
+		extParsed, err := tdbsql.Parse(`WITH cfr_sl_outer AS (SELECT 999 AS id) SELECT id FROM cfr_sl_outer`)
+		if err != nil {
+			t.Fatalf("parse extended CTE: %v", err)
+		}
+		outerCol, err := mgr.OpenCollection("cfr_sl_outer")
+		if err != nil {
+			t.Fatalf("open cfr_sl_outer: %v", err)
+		}
+		if _, err := tdbsql.CompileSelect(outerCol, mgr, extParsed.(*tdbsql.SelectStmt), nil, query.QueryOptions{}); !errors.Is(err, tdbsql.ErrUnsupportedSQL) {
+			t.Fatalf("CompileSelect on extended CTE err=%v, want ErrUnsupportedSQL", err)
+		}
 	})
 }

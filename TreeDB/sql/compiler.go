@@ -57,6 +57,9 @@ func CompileSelect(
 	if stmt == nil {
 		return nil, fmt.Errorf("%w: nil select statement", ErrSyntax)
 	}
+	if stmt.HasExtended || len(stmt.With) > 0 || stmt.From.Subquery != nil || stmt.From.Name == "" || (stmt.Join != nil && (stmt.Join.IsRight || stmt.Join.IsFull)) {
+		return nil, fmt.Errorf("%w: extended SELECT features (CTEs, subqueries, windows, RIGHT/FULL JOIN, literal SELECT) require execution via database/sql rather than CompileSelect", ErrUnsupportedSQL)
+	}
 
 	opts.NullSemantics = query.NullSemanticsSQL
 	qParams := make([]query.Value, len(params))
