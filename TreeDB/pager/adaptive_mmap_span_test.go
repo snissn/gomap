@@ -176,3 +176,53 @@ func TestAdaptiveMmapSpanCoalescing_GrowAndReopen(t *testing.T) {
 		t.Fatalf("Close partial RO: %v", err)
 	}
 }
+
+func TestExpectedAllocatedSize(t *testing.T) {
+	const (
+		chunk256K = int64(256 << 10)
+		chunk64K  = int64(64 << 10)
+		chunk4M   = int64(4 << 20)
+	)
+
+	// Small index well below 4 MiB stays at 256 KiB granularity.
+	if got := ExpectedAllocatedSize(10, chunk256K); got != chunk256K {
+		t.Fatalf("ExpectedAllocatedSize(10, 256KiB) = %d want %d", got, chunk256K)
+	}
+
+	// Just over 4 MiB with 256 KiB chunks rounds up to 8 MiB when adaptive mmap
+	// span coalescing is active, or 4.25 MiB otherwise.
+	over4MiBPages := uint64((4<<20)/page.PageSize) + 10
+	wantOver4MiB := int64(17) * chunk256K
+	if nativePartialMappingSupported() {
+		wantOver4MiB = 8 << 20
+	}
+	if got := ExpectedAllocatedSize(over4MiBPages, chunk256K); got != wantOver4MiB {
+		t.Fatalf("ExpectedAllocatedSize(%d, 256KiB) = %d want %d", over4MiBPages, got, wantOver4MiB)
+	}
+
+	// Within chunkSize/2 of 4 MiB with 256 KiB chunks triggers async pre-grow
+	// past 4 MiB, which coalesces to 8 MiB on native partial mapping platforms.
+	near4MiBPages := uint64((4<<20)/page.PageSize) - 8
+	wantNear4MiB := int64(17) * chunk256K
+	if nativePartialMappingSupported() {
+		wantNear4MiB = 8 << 20
+	}
+	if got := ExpectedAllocatedSize(near4MiBPages, chunk256K); got != wantNear4MiB {
+		t.Fatalf("ExpectedAllocatedSize(%d, 256KiB) = %d want %d", near4MiBPages, got, wantNear4MiB)
+	}
+
+	// 64 KiB chunks (< minAsyncPregrowChunkSize) do not pre-grow, but still
+	// coalesce to 8 MiB once logical size exceeds 4 MiB.
+	want64KOver4MiB := int64(65) * chunk64K
+	if nativePartialMappingSupported() {
+		want64KOver4MiB = 8 << 20
+	}
+	if got := ExpectedAllocatedSize(over4MiBPages, chunk64K); got != want64KOver4MiB {
+		t.Fatalf("ExpectedAllocatedSize(%d, 64KiB) = %d want %d", over4MiBPages, got, want64KOver4MiB)
+	}
+
+	// 4 MiB chunks use 4 MiB granularity directly.
+	if got := ExpectedAllocatedSize(over4MiBPages, chunk4M); got != 8<<20 {
+		t.Fatalf("ExpectedAllocatedSize(%d, 4MiB) = %d want %d", over4MiBPages, got, 8<<20)
+	}
+}
