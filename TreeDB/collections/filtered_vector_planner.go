@@ -8,10 +8,15 @@ import (
 	"fmt"
 	"math"
 	"sort"
+	"sync"
 
 	backenddb "github.com/snissn/gomap/TreeDB/db"
 	"github.com/snissn/gomap/TreeDB/internal/mappedresource"
 )
+
+var filteredVectorSearchScratchPool = sync.Pool{
+	New: func() any { return &columnVectorGraphNativeSearchScratch{} },
+}
 
 const (
 	filteredVectorExactBitmapMaxDocs   = 4096
@@ -527,6 +532,17 @@ func (c *Collection) searchVectorIndexFilteredUnchecked(ctx context.Context, opt
 		hasBaseGraph = onlineSnap.baseGraphGeneration != 0 && onlineSnap.baseRowCount > 0
 	} else if status.Loaded {
 		if queryMode.quantized() {
+			if prepared, _, acquireStats, pErr := c.acquireCollectionVectorIndexPreparedSearch(opts); pErr == nil {
+				resp, fErr := prepared.SearchFiltered(ctx, opts, allowSet)
+				acquireStats.apply(&resp.Stats)
+				if fErr == nil {
+					return resp, nil
+				}
+				if !errors.Is(fErr, ErrVectorIndexSearchUnavailable) && !errors.Is(fErr, errColumnHNSWSearchPackPreparedViewClosed) {
+					return resp, fErr
+				}
+				c.invalidateCollectionVectorIndexPreparedSearch(collectionVectorIndexPreparedSearchCacheSlotForOptions(opts, queryMode), prepared)
+			}
 			searcher, sErr := c.OpenVectorIndexSearcher(VectorIndexSearcherOptions{IndexName: opts.IndexName})
 			if sErr != nil {
 				return VectorIndexSearchResponse{IndexName: opts.IndexName, Strategy: status.Strategy, Status: status}, sErr
@@ -1321,6 +1337,13 @@ func (s *VectorIndexSearcher) CompileOrdinalFilter(allowSet SortedDocIDSet) (*Ve
 	default:
 		return nil, ErrVectorIndexSearchUnavailable
 	}
+	return compileOrdinalFilterForPack(pack, allowSet)
+}
+
+func compileOrdinalFilterForPack(pack *columnHNSWSearchPackPreparedView, allowSet SortedDocIDSet) (*VectorIndexOrdinalFilter, error) {
+	if pack == nil {
+		return nil, ErrVectorIndexSearchUnavailable
+	}
 	if len(allowSet.IDs) > 1 {
 		sorted := true
 		for i := 1; i < len(allowSet.IDs); i++ {
@@ -1365,6 +1388,98 @@ func (s *VectorIndexSearcher) CompileOrdinalFilter(allowSet SortedDocIDSet) (*Ve
 	}, nil
 }
 
+// SearchFiltered executes cost-based filtered ANN directly against the cached
+// prepared search state and shared mapped quantized score planes, avoiding
+// per-query searcher opens and asset CRC32 re-certification.
+func (p *collectionVectorIndexPreparedSearch) SearchFiltered(ctx context.Context, opts VectorIndexSearchOptions, allowSet SortedDocIDSet) (VectorIndexSearchResponse, error) {
+	if p == nil {
+		return VectorIndexSearchResponse{}, errors.New("collections: nil collection vector index prepared search")
+	}
+	resp := p.responseForSearch()
+	queryMode, err := normalizeVectorIndexSearchQueryMode(opts.QueryMode, opts.QuantizedIndexName, opts.QuantizedRerankCandidates, opts.TopK)
+	if err != nil {
+		return resp, err
+	}
+
+	p.mu.RLock()
+	if p.closed || p.searcher == nil || p.searcher.closed || p.searcher.snapshot == nil {
+		p.mu.RUnlock()
+		resp.Stats = VectorIndexSearchStats{HNSWSearchPackClosed: 1}
+		return resp, errColumnHNSWSearchPackPreparedViewClosed
+	}
+	var reader *columnVectorGraphPhysicalRowReader
+	readerIndex := -1
+	if queryMode.quantized() {
+		var checkoutStats VectorIndexSearchStats
+		var checkoutErr error
+		reader, readerIndex, checkoutStats, checkoutErr = p.checkoutCollectionVectorIndexPreparedQuantizedReader(opts, queryMode)
+		if checkoutErr != nil {
+			p.mu.RUnlock()
+			resp.Stats = checkoutStats
+			return resp, checkoutErr
+		}
+	} else {
+		reader = p.searcher.reader
+	}
+	defer func() {
+		if readerIndex >= 0 {
+			p.returnCollectionVectorIndexPreparedQuantizedReader(readerIndex)
+		}
+		p.mu.RUnlock()
+	}()
+
+	if reader == nil || reader.hnswSearchPack == nil {
+		return resp, ErrVectorIndexSearchUnavailable
+	}
+	pack := reader.hnswSearchPack
+	switch pack.fastStatus(reader.hnswSearchPackStatus) {
+	case columnHNSWSearchPackPreparedStatusDirect, columnHNSWSearchPackPreparedStatusHeap:
+	default:
+		return resp, ErrVectorIndexSearchUnavailable
+	}
+	filter, err := compileOrdinalFilterForPack(pack, allowSet)
+	if err != nil {
+		return resp, err
+	}
+
+	scratch := filteredVectorSearchScratchPool.Get().(*columnVectorGraphNativeSearchScratch)
+	defer filteredVectorSearchScratchPool.Put(scratch)
+
+	var docView *CollectionReadView
+	if opts.IncludeDocuments && p.searcher.snapshot != nil && p.searcher.catalog != nil {
+		docView = newCollectionReadViewAtSnapshot(p.collection, p.searcher.snapshot, p.searcher.catalog, false, mappedresource.ScopePreparedSearch)
+		defer func() { _ = docView.Close() }()
+	}
+
+	return executeFilteredVectorSearchWithReader(
+		ctx,
+		p.collection,
+		reader,
+		p.routeStats,
+		resp,
+		VectorIndexSearcherSearchOptions{
+			Query:                     opts.Query,
+			QueryMode:                 opts.QueryMode,
+			QuantizedIndexName:        opts.QuantizedIndexName,
+			QuantizedRerankCandidates: opts.QuantizedRerankCandidates,
+			TopK:                      opts.TopK,
+			EfSearch:                  opts.EfSearch,
+			IncludeDocuments:          opts.IncludeDocuments,
+			DocumentFetchOptions:      opts.DocumentFetchOptions,
+			StatsMode:                 opts.StatsMode,
+			scoreBatchMode:            opts.scoreBatchMode,
+		},
+		filter,
+		scratch,
+		func() (*CollectionReadView, error) {
+			if docView == nil {
+				return nil, ErrVectorIndexSearchUnavailable
+			}
+			return docView, nil
+		},
+	)
+}
+
 // SearchFiltered executes cost-based filtered ANN (ExactBitmap, BitmapGatedHNSW,
 // or OversampledPostFilter) directly on s's already-open prepared search pack
 // and reusable scratch buffers using a pre-compiled VectorIndexOrdinalFilter.
@@ -1384,11 +1499,46 @@ func (s *VectorIndexSearcher) SearchFiltered(ctx context.Context, opts VectorInd
 	if s.onlineSnap != nil {
 		return resp, ErrVectorIndexSearchUnavailable
 	}
-	pack := s.reader.hnswSearchPack
+	return executeFilteredVectorSearchWithReader(
+		ctx,
+		s.collection,
+		s.reader,
+		s.routeStats,
+		resp,
+		opts,
+		filter,
+		&s.scratch,
+		func() (*CollectionReadView, error) {
+			if s.documentView == nil && s.snapshot != nil && s.catalog != nil {
+				s.documentView = newCollectionReadViewAtSnapshot(s.collection, s.snapshot, s.catalog, false, mappedresource.ScopePreparedSearch)
+			}
+			if s.documentView == nil {
+				return nil, ErrVectorIndexSearchUnavailable
+			}
+			return s.documentView, nil
+		},
+	)
+}
+
+func executeFilteredVectorSearchWithReader(
+	ctx context.Context,
+	col *Collection,
+	reader *columnVectorGraphPhysicalRowReader,
+	routeStats vectorIndexSearchRouteStats,
+	resp VectorIndexSearchResponse,
+	opts VectorIndexSearcherSearchOptions,
+	filter *VectorIndexOrdinalFilter,
+	scratch *columnVectorGraphNativeSearchScratch,
+	getDocView func() (*CollectionReadView, error),
+) (VectorIndexSearchResponse, error) {
+	if reader == nil || col == nil {
+		return resp, errors.New("collections: nil vector index searcher")
+	}
+	pack := reader.hnswSearchPack
 	if pack == nil {
 		return resp, ErrVectorIndexSearchUnavailable
 	}
-	switch pack.fastStatus(s.reader.hnswSearchPackStatus) {
+	switch pack.fastStatus(reader.hnswSearchPackStatus) {
 	case columnHNSWSearchPackPreparedStatusDirect, columnHNSWSearchPackPreparedStatusHeap:
 	default:
 		return resp, ErrVectorIndexSearchUnavailable
@@ -1420,7 +1570,7 @@ func (s *VectorIndexSearcher) SearchFiltered(ctx context.Context, opts VectorInd
 	}
 	if queryMode.quantized() {
 		var qCheckStats columnVectorGraphNativeSearchStats
-		s.reader.populateQuantizedAssetSearchStats(opts.QuantizedIndexName, &qCheckStats)
+		reader.populateQuantizedAssetSearchStats(opts.QuantizedIndexName, &qCheckStats)
 		qCheckOpts := columnVectorGraphNativeSearchOptions{
 			TopK:                      opts.TopK,
 			EfSearch:                  opts.EfSearch,
@@ -1428,9 +1578,9 @@ func (s *VectorIndexSearcher) SearchFiltered(ctx context.Context, opts VectorInd
 			QuantizedIndexName:        opts.QuantizedIndexName,
 			QuantizedRerankCandidates: opts.QuantizedRerankCandidates,
 		}
-		if err := s.reader.validateQuantizedNativeSearchOptions(queryMode, qCheckOpts); err != nil {
+		if err := reader.validateQuantizedNativeSearchOptions(queryMode, qCheckOpts); err != nil {
 			resp.Stats = vectorIndexSearchStatsFromInternal(qCheckStats, columnPhysicalRowReaderStats{})
-			vectorIndexSearchRouteStatsForQueryMode(s.routeStats, queryMode).apply(&resp.Stats)
+			vectorIndexSearchRouteStatsForQueryMode(routeStats, queryMode).apply(&resp.Stats)
 			return resp, err
 		}
 	}
@@ -1453,7 +1603,7 @@ func (s *VectorIndexSearcher) SearchFiltered(ctx context.Context, opts VectorInd
 		}
 	}
 
-	endForegroundRead := s.collection.db.BeginForegroundRead()
+	endForegroundRead := col.db.BeginForegroundRead()
 	defer endForegroundRead()
 
 	M := len(filter.ordinals)
@@ -1467,7 +1617,7 @@ func (s *VectorIndexSearcher) SearchFiltered(ctx context.Context, opts VectorInd
 
 	baseEf := opts.EfSearch
 	if baseEf <= 0 {
-		baseEf = s.reader.def.EfSearch
+		baseEf = reader.def.EfSearch
 	}
 	if baseEf <= 0 {
 		baseEf = defaultVectorIndexEfSearch
@@ -1499,28 +1649,28 @@ func (s *VectorIndexSearcher) SearchFiltered(ctx context.Context, opts VectorInd
 					so.QuantizedRerankCandidates = so.TopK
 				}
 			}
-			if u8Pack, ok := collectionScalarU8PreparedTraversalPackForReader(s.reader, so.QueryMode, so.StatsMode, so.QuantizedIndexName); ok {
+			if u8Pack, ok := collectionScalarU8PreparedTraversalPackForReader(reader, so.QueryMode, so.StatsMode, so.QuantizedIndexName); ok {
 				usedPreparedQuantizedPack = true
-				return s.reader.SearchCosineScalarU8PreparedTraversal(u8Pack, opts.Query, so, &s.scratch)
-			} else if hpPack, ok := collectionHalfPrecisionPreparedTraversalPackForReader(s.reader, so.QueryMode, so.StatsMode, so.QuantizedIndexName); ok {
+				return reader.SearchCosineScalarU8PreparedTraversal(u8Pack, opts.Query, so, scratch)
+			} else if hpPack, ok := collectionHalfPrecisionPreparedTraversalPackForReader(reader, so.QueryMode, so.StatsMode, so.QuantizedIndexName); ok {
 				usedPreparedQuantizedPack = true
-				return s.reader.SearchCosineHalfPrecisionPreparedTraversal(hpPack, opts.Query, so, &s.scratch)
-			} else if fp8Pack, ok := collectionFP8E4M3PreparedTraversalPackForReader(s.reader, so.QueryMode, so.StatsMode, so.QuantizedIndexName); ok {
+				return reader.SearchCosineHalfPrecisionPreparedTraversal(hpPack, opts.Query, so, scratch)
+			} else if fp8Pack, ok := collectionFP8E4M3PreparedTraversalPackForReader(reader, so.QueryMode, so.StatsMode, so.QuantizedIndexName); ok {
 				usedPreparedQuantizedPack = true
-				return s.reader.SearchCosineFP8E4M3PreparedTraversal(fp8Pack, opts.Query, so, &s.scratch)
-			} else if sq4Pack, ok := collectionSQ4PreparedTraversalPackForReader(s.reader, so.QueryMode, so.StatsMode, so.QuantizedIndexName); ok {
+				return reader.SearchCosineFP8E4M3PreparedTraversal(fp8Pack, opts.Query, so, scratch)
+			} else if sq4Pack, ok := collectionSQ4PreparedTraversalPackForReader(reader, so.QueryMode, so.StatsMode, so.QuantizedIndexName); ok {
 				usedPreparedQuantizedPack = true
-				return s.reader.SearchCosineSQ4PreparedTraversal(sq4Pack, opts.Query, so, &s.scratch)
-			} else if s.reader.rabitqHNSWSearchPackPreparedRouteEligible(so.QueryMode, so.QuantizedIndexName, so.StatsMode) {
+				return reader.SearchCosineSQ4PreparedTraversal(sq4Pack, opts.Query, so, scratch)
+			} else if reader.rabitqHNSWSearchPackPreparedRouteEligible(so.QueryMode, so.QuantizedIndexName, so.StatsMode) {
 				usedPreparedQuantizedPack = true
-				return s.reader.searchRabitQCosinePreparedHNSWPack(opts.Query, so, &s.scratch)
-			} else if s.reader.brqHNSWSearchPackPreparedRouteEligible(so.QueryMode, so.QuantizedIndexName, so.StatsMode) {
+				return reader.searchRabitQCosinePreparedHNSWPack(opts.Query, so, scratch)
+			} else if reader.brqHNSWSearchPackPreparedRouteEligible(so.QueryMode, so.QuantizedIndexName, so.StatsMode) {
 				usedPreparedQuantizedPack = true
-				return s.reader.searchBRQCosinePreparedHNSWPack(opts.Query, so, &s.scratch)
+				return reader.searchBRQCosinePreparedHNSWPack(opts.Query, so, scratch)
 			}
-			return s.reader.SearchCosine(opts.Query, so, &s.scratch)
+			return reader.SearchCosine(opts.Query, so, scratch)
 		}
-		return pack.searchCosineWithContext(ctx, opts.Query, so, &s.scratch)
+		return pack.searchCosineWithContext(ctx, opts.Query, so, scratch)
 	}
 
 	var rawBase []columnVectorGraphNativeSearchResult
@@ -1534,14 +1684,14 @@ func (s *VectorIndexSearcher) SearchFiltered(ctx context.Context, opts VectorInd
 				rerankLim = max(searchOpts.EfSearch, opts.TopK)
 			}
 			if queryMode == columnVectorGraphNativeSearchQueryModeQuantizedOnly || len(filter.ordinals) > rerankLim {
-				if qPack, ok := collectionQuantizedPreparedTraversalPackForReader(s.reader, queryMode, statsMode, opts.QuantizedIndexName); ok {
+				if qPack, ok := collectionQuantizedPreparedTraversalPackForReader(reader, queryMode, statsMode, opts.QuantizedIndexName); ok {
 					usedPreparedQuantizedPack = true
-					return s.reader.scoreAllowedOrdinalsQuantized(ctx, qPack, opts.Query, filter.ordinals, searchOpts, &s.scratch)
+					return reader.scoreAllowedOrdinalsQuantized(ctx, qPack, opts.Query, filter.ordinals, searchOpts, scratch)
 				}
-				return s.reader.scoreAllowedOrdinalsQuantized(ctx, pack, opts.Query, filter.ordinals, searchOpts, &s.scratch)
+				return reader.scoreAllowedOrdinalsQuantized(ctx, pack, opts.Query, filter.ordinals, searchOpts, scratch)
 			}
 		}
-		return pack.scoreAllowedOrdinalsExact(ctx, opts.Query, filter.ordinals, opts.TopK, opts.scoreBatchMode, statsMode, &s.scratch)
+		return pack.scoreAllowedOrdinalsExact(ctx, opts.Query, filter.ordinals, opts.TopK, opts.scoreBatchMode, statsMode, scratch)
 	}
 
 	switch plan.route {
@@ -1646,13 +1796,11 @@ func (s *VectorIndexSearcher) SearchFiltered(ctx context.Context, opts VectorInd
 		}
 	}
 	if opts.IncludeDocuments && len(results) > 0 {
-		if s.documentView == nil && s.snapshot != nil && s.catalog != nil {
-			s.documentView = newCollectionReadViewAtSnapshot(s.collection, s.snapshot, s.catalog, false, mappedresource.ScopePreparedSearch)
+		docView, err := getDocView()
+		if err != nil {
+			return resp, err
 		}
-		if s.documentView == nil {
-			return resp, ErrVectorIndexSearchUnavailable
-		}
-		if err := s.collection.populateFilteredVectorResultDocuments(ctx, s.documentView, results, opts.DocumentFetchOptions); err != nil {
+		if err := col.populateFilteredVectorResultDocuments(ctx, docView, results, opts.DocumentFetchOptions); err != nil {
 			return resp, err
 		}
 	}
@@ -1660,9 +1808,9 @@ func (s *VectorIndexSearcher) SearchFiltered(ctx context.Context, opts VectorInd
 	resp.Results = results
 	resp.Stats = vectorIndexSearchStatsFromInternal(searchStats, columnPhysicalRowReaderStats{})
 	if queryMode.quantized() && !usedPreparedQuantizedPack {
-		vectorIndexSearchRouteStatsForQueryMode(s.routeStats, queryMode).apply(&resp.Stats)
+		vectorIndexSearchRouteStatsForQueryMode(routeStats, queryMode).apply(&resp.Stats)
 	} else if usedPreparedQuantizedPack {
-		s.routeStats.apply(&resp.Stats)
+		routeStats.apply(&resp.Stats)
 		resp.Stats.SearchRouteHNSWSearchPack = 1
 	} else {
 		resp.Stats.SearchRouteHNSWSearchPack = 1
