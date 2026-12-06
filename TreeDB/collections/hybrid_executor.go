@@ -1042,7 +1042,7 @@ func (c *Collection) hybridScalarLeafAllowSet(filter HybridScalarFilter, limit i
 		rangeOpts.Limit = limit
 		ids, truncated, err = c.findByIndexRange(filter.IndexName, rangeOpts)
 	} else {
-		ids, truncated, err = c.FindByIndexValueLimit(filter.IndexName, filter.Value, limit)
+		ids, truncated, err = c.findByIndexValue(filter.IndexName, filter.Value, limit)
 	}
 	inputIDs := uint64(len(ids))
 	if err != nil {

@@ -530,6 +530,14 @@ func (tx *Transaction) putForReplay(collectionName string, id, document []byte) 
 	if tx.closed {
 		return ErrTxnClosed
 	}
+	if replayIntent == nil && tx.manager != nil {
+		for name := range tx.collections {
+			if tx.manager.CollectionRLSPolicy(name).Enabled {
+				_ = tx.closeLocked(false)
+				return ErrRLSMissingPrincipal
+			}
+		}
+	}
 	if len(id) == 0 {
 		return errors.New("collections: document id cannot be empty")
 	}
@@ -582,6 +590,14 @@ func (tx *Transaction) commitWithCommandWALIntent(ctx context.Context, replayInt
 	defer tx.mu.Unlock()
 	if tx.closed {
 		return ErrTxnClosed
+	}
+	if replayIntent == nil && tx.manager != nil {
+		for name := range tx.collections {
+			if tx.manager.CollectionRLSPolicy(name).Enabled {
+				_ = tx.closeLocked(false)
+				return ErrRLSMissingPrincipal
+			}
+		}
 	}
 
 	hasAnyWrites := false
@@ -715,6 +731,9 @@ func (tx *Transaction) closeLocked(commitMuHeld bool) error {
 }
 
 func (tx *Transaction) ensureCollectionLocked(name string) (*txnCollectionState, error) {
+	if tx.manager != nil && tx.manager.CollectionRLSPolicy(name).Enabled {
+		return nil, ErrRLSMissingPrincipal
+	}
 	if tx.collections != nil {
 		if st, ok := tx.collections[name]; ok {
 			return st, nil
