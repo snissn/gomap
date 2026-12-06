@@ -1294,11 +1294,7 @@ func evalStaticJSONKeyValue(expr Expr, keyPos int) (query.Value, error) {
 		if err != nil {
 			return query.Value{}, err
 		}
-		normTarget, err := normalizeCastTargetType(n.TargetType)
-		if err != nil {
-			return query.Value{}, err
-		}
-		return evalSQLCastValue(inner, normTarget)
+		return evalSQLCastExprValue(n.Expr, inner, n.TargetType)
 	default:
 		return query.Value{}, fmt.Errorf("%w: JSON path operator requires string key at offset %d", ErrSyntax, keyPos)
 	}

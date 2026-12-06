@@ -179,6 +179,7 @@ const (
 	fnAbs
 	fnRound
 	fnCast
+	fnRTrimSpaces
 	fnArrayLength
 	fnCond
 	fnCase
@@ -292,6 +293,8 @@ func lookupFuncID(name string) (funcID, bool) {
 		return fnRound, true
 	case "CAST":
 		return fnCast, true
+	case "RTRIM_SPACES":
+		return fnRTrimSpaces, true
 	case "ARRAY_LENGTH":
 		return fnArrayLength, true
 	case "COND":
@@ -1821,6 +1824,22 @@ func (ce *CompiledExpr) evalFunc(tuple []Value, meta RowMeta, arena *ByteArena, 
 		}
 		target := strings.ToUpper(strings.TrimSpace(tv.AsStringUnsafe()))
 		return EvalCastValue(v, target, arena)
+
+	case fnRTrimSpaces:
+		if len(ce.args) != 1 {
+			return NullValue(), nil
+		}
+		v, err := ce.args[0].Eval(tuple, meta, arena, semantics)
+		if err != nil {
+			return Value{}, err
+		}
+		if v.IsNullOrMissing() {
+			return NullValue(), nil
+		}
+		if v.Kind == KindString {
+			return StringBytesValue(bytes.TrimRight(v.Bytes, " ")), nil
+		}
+		return v, nil
 
 	case fnArrayLength:
 		if len(ce.args) != 1 {

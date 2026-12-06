@@ -978,7 +978,7 @@ func (c *selectCompiler) lowerExprWithGroup(e Expr, inPostGroup bool, groupKeyNa
 		if err != nil {
 			return nil, err
 		}
-		return query.Bin(n.Op, l, r), nil
+		return lowerSQLBinaryExpr(n.Op, n.Left, n.Right, l, r), nil
 
 	case *UnaryExpr:
 		ch, err := c.lowerExprWithGroup(n.Child, inPostGroup, groupKeyNames)
@@ -1000,7 +1000,7 @@ func (c *selectCompiler) lowerExprWithGroup(e Expr, inPostGroup bool, groupKeyNa
 		if err != nil {
 			return nil, err
 		}
-		expr := query.And(query.Gte(ch, lo), query.Lte(ch, hi))
+		expr := query.And(lowerSQLBinaryExpr(query.OpGte, n.Child, n.Low, ch, lo), lowerSQLBinaryExpr(query.OpLte, n.Child, n.High, ch, hi))
 		if n.Negated {
 			return query.Not(expr), nil
 		}
@@ -1047,7 +1047,7 @@ func (c *selectCompiler) lowerExprWithGroup(e Expr, inPostGroup bool, groupKeyNa
 		if err != nil {
 			return nil, err
 		}
-		return lowerCastExpr(inner, n.TargetType)
+		return lowerSQLCastExpr(n.Expr, inner, n.TargetType)
 
 	case *CaseExpr:
 		var args []*query.Expr
@@ -1294,11 +1294,7 @@ func (c *selectCompiler) evalStaticValue(e Expr) (query.Value, error) {
 		if err != nil {
 			return query.Value{}, err
 		}
-		normTarget, err := normalizeCastTargetType(n.TargetType)
-		if err != nil {
-			return query.Value{}, err
-		}
-		return evalSQLCastValue(v, normTarget)
+		return evalSQLCastExprValue(n.Expr, v, n.TargetType)
 	case *UnaryExpr:
 		v, err := c.evalStaticValue(n.Child)
 		if err != nil {
@@ -1463,14 +1459,83 @@ func evalSQLCastValue(v query.Value, normTarget string) (query.Value, error) {
 	return query.EvalCastValue(v, normTarget, nil)
 }
 
-// lowerCastExpr lowers a SQL CastExpr to a TreeDB/query expression. Static
+func isFixedCharNormTarget(normTarget string) bool {
+	return normTarget == "CHAR" || normTarget == "BPCHAR" ||
+		strings.HasPrefix(normTarget, "CHAR(") ||
+		strings.HasPrefix(normTarget, "BPCHAR(")
+}
+
+func isTextOrVarcharNormTarget(normTarget string) bool {
+	return normTarget == "TEXT" || normTarget == "VARCHAR" || strings.HasPrefix(normTarget, "VARCHAR(")
+}
+
+func isFixedCharCastExpr(e Expr) bool {
+	c, ok := e.(*CastExpr)
+	if !ok {
+		return false
+	}
+	norm, err := normalizeCastTargetType(c.TargetType)
+	if err != nil {
+		return false
+	}
+	return isFixedCharNormTarget(norm)
+}
+
+func trimTrailingSpacesValue(v query.Value) query.Value {
+	if v.Kind == query.KindString {
+		return query.StringValue(strings.TrimRight(v.AsString(), " "))
+	}
+	return v
+}
+
+func trimTrailingSpacesExpr(e *query.Expr) *query.Expr {
+	if e != nil && e.Kind == query.ExprLiteral {
+		return query.Lit(trimTrailingSpacesValue(e.Lit))
+	}
+	return query.Call("RTRIM_SPACES", e)
+}
+
+func isComparisonBinaryOp(op query.BinaryOp) bool {
+	switch op {
+	case query.OpEq, query.OpNeq, query.OpLt, query.OpLte, query.OpGt, query.OpGte:
+		return true
+	default:
+		return false
+	}
+}
+
+func lowerSQLBinaryExpr(op query.BinaryOp, leftAST, rightAST Expr, l, r *query.Expr) *query.Expr {
+	if isComparisonBinaryOp(op) && isFixedCharCastExpr(leftAST) && isFixedCharCastExpr(rightAST) {
+		l = trimTrailingSpacesExpr(l)
+		r = trimTrailingSpacesExpr(r)
+	}
+	return query.Bin(op, l, r)
+}
+
+func evalSQLCastExprValue(innerAST Expr, v query.Value, targetType string) (query.Value, error) {
+	normTarget, err := normalizeCastTargetType(targetType)
+	if err != nil {
+		return query.Value{}, err
+	}
+	if isFixedCharCastExpr(innerAST) && isTextOrVarcharNormTarget(normTarget) {
+		v = trimTrailingSpacesValue(v)
+	}
+	return evalSQLCastValue(v, normTarget)
+}
+
+// lowerSQLCastExpr lowers a SQL CastExpr to a TreeDB/query expression. Static
 // literal operands are folded eagerly using PostgreSQL cast semantics so both
 // FROM-less and FROM-backed queries evaluate identically and reject invalid
-// literal casts such as `bool 'test'`.
-func lowerCastExpr(inner *query.Expr, targetType string) (*query.Expr, error) {
+// literal casts such as `bool 'test'`. When casting a fixed-length CHAR
+// expression to TEXT or VARCHAR, trailing pad spaces are stripped first to
+// match PostgreSQL bpchar->text/varchar conversion semantics.
+func lowerSQLCastExpr(innerAST Expr, inner *query.Expr, targetType string) (*query.Expr, error) {
 	normTarget, err := normalizeCastTargetType(targetType)
 	if err != nil {
 		return nil, err
+	}
+	if isFixedCharCastExpr(innerAST) && isTextOrVarcharNormTarget(normTarget) {
+		inner = trimTrailingSpacesExpr(inner)
 	}
 	if inner != nil && inner.Kind == query.ExprLiteral {
 		v, err := evalSQLCastValue(inner.Lit, normTarget)

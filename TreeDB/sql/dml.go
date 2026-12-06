@@ -1362,11 +1362,7 @@ func evalDMLExpr(e Expr, params []ParamValue) (query.Value, error) {
 		if err != nil {
 			return query.Value{}, err
 		}
-		normTarget, err := normalizeCastTargetType(n.TargetType)
-		if err != nil {
-			return query.Value{}, err
-		}
-		return evalSQLCastValue(v, normTarget)
+		return evalSQLCastExprValue(n.Expr, v, n.TargetType)
 	default:
 		return query.Value{}, fmt.Errorf("%w: unsupported DML value expression %T", ErrUnsupportedSQL, e)
 	}

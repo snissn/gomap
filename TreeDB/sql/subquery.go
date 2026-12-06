@@ -4156,7 +4156,7 @@ func lowerExprForMem(e Expr, tbl *memTable, params []ParamValue) (*query.Expr, e
 		if err != nil {
 			return nil, err
 		}
-		return query.Bin(n.Op, l, r), nil
+		return lowerSQLBinaryExpr(n.Op, n.Left, n.Right, l, r), nil
 	case *UnaryExpr:
 		ch, err := lowerExprForMem(n.Child, tbl, params)
 		if err != nil {
@@ -4176,7 +4176,7 @@ func lowerExprForMem(e Expr, tbl *memTable, params []ParamValue) (*query.Expr, e
 		if err != nil {
 			return nil, err
 		}
-		expr := query.And(query.Gte(ch, lo), query.Lte(ch, hi))
+		expr := query.And(lowerSQLBinaryExpr(query.OpGte, n.Child, n.Low, ch, lo), lowerSQLBinaryExpr(query.OpLte, n.Child, n.High, ch, hi))
 		if n.Negated {
 			return query.Not(expr), nil
 		}
@@ -4267,7 +4267,7 @@ func lowerExprForMem(e Expr, tbl *memTable, params []ParamValue) (*query.Expr, e
 		if err != nil {
 			return nil, err
 		}
-		return lowerCastExpr(ch, n.TargetType)
+		return lowerSQLCastExpr(n.Expr, ch, n.TargetType)
 	case *CaseExpr:
 		var args []*query.Expr
 		var opExpr *query.Expr

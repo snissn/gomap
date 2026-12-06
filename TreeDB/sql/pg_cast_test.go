@@ -1083,3 +1083,81 @@ func TestPGCast_DMLInsertAndUpdate(t *testing.T) {
 		}
 	}
 }
+
+func TestPGCast_CharSemantics(t *testing.T) {
+	mgr, cleanup := openTestManager(t)
+	defer cleanup()
+	db := tdbsql.OpenDB(mgr)
+	defer func() { _ = db.Close() }()
+
+	// Fixed-CHAR comparisons ignore trailing pad spaces (PostgreSQL bpchar semantics).
+	boolCases := []struct {
+		query string
+		want  bool
+	}{
+		{`SELECT 'a'::char(2) = 'a'::char(3)`, true},
+		{`SELECT 'a'::char(2) = 'b'::char(3)`, false},
+		{`SELECT 'a'::char(2) != 'a'::char(3)`, false},
+		{`SELECT 'a'::char(2) < 'b'::char(3)`, true},
+		{`SELECT 'ab'::character(4) = 'ab'::bpchar(6)`, true},
+		{`SELECT 'a'::char(2) BETWEEN 'a'::char(3) AND 'b'::char(4)`, true},
+	}
+	for _, tc := range boolCases {
+		var got bool
+		if err := db.QueryRow(tc.query).Scan(&got); err != nil {
+			t.Fatalf("%s: unexpected error: %v", tc.query, err)
+		}
+		if got != tc.want {
+			t.Fatalf("%s: got %v, want %v", tc.query, got, tc.want)
+		}
+	}
+
+	// Converting CHAR to TEXT/VARCHAR strips trailing pad spaces, while direct CHAR stays padded.
+	strCases := []struct {
+		query string
+		want  string
+	}{
+		{`SELECT ('a'::char(2))::text`, "a"},
+		{`SELECT ('ab'::char(4))::varchar(5)`, "ab"},
+		{`SELECT ('abcd'::char(4))::varchar(2)`, "ab"},
+		{`SELECT 'ab'::char(4)`, "ab  "},
+	}
+	for _, tc := range strCases {
+		var got string
+		if err := db.QueryRow(tc.query).Scan(&got); err != nil {
+			t.Fatalf("%s: unexpected error: %v", tc.query, err)
+		}
+		if got != tc.want {
+			t.Fatalf("%s: got %q, want %q", tc.query, got, tc.want)
+		}
+	}
+
+	// Dynamic FROM-backed CHAR comparisons and CHAR->TEXT/VARCHAR conversions.
+	if _, err := db.Exec(`CREATE TABLE pg_cast_char_t (_id TEXT PRIMARY KEY, s TEXT)`); err != nil {
+		t.Fatalf("CREATE TABLE pg_cast_char_t: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO pg_cast_char_t (_id, s) VALUES ('1', 'a'), ('2', 'ab')`); err != nil {
+		t.Fatalf("INSERT pg_cast_char_t: %v", err)
+	}
+
+	var eqSame, eqDiff bool
+	var asText, asVarchar, rawChar string
+	if err := db.QueryRow(`SELECT s::char(2) = s::char(3), s::char(2) = 'b'::char(3), (s::char(4))::text, (s::char(4))::varchar(5), s::char(4) FROM pg_cast_char_t WHERE _id = '2'`).Scan(&eqSame, &eqDiff, &asText, &asVarchar, &rawChar); err != nil {
+		t.Fatalf("FROM-backed CHAR query: %v", err)
+	}
+	if !eqSame || eqDiff || asText != "ab" || asVarchar != "ab" || rawChar != "ab  " {
+		t.Fatalf("FROM-backed CHAR = (%v, %v, %q, %q, %q), want (true, false, %q, %q, %q)", eqSame, eqDiff, asText, asVarchar, rawChar, "ab", "ab", "ab  ")
+	}
+
+	// DML INSERT of CHAR->TEXT strips trailing pad spaces.
+	if _, err := db.Exec(`INSERT INTO pg_cast_char_t (_id, s) VALUES ('3', ('a'::char(2))::text)`); err != nil {
+		t.Fatalf("INSERT CHAR->TEXT: %v", err)
+	}
+	var dmlS string
+	if err := db.QueryRow(`SELECT s FROM pg_cast_char_t WHERE _id = '3'`).Scan(&dmlS); err != nil {
+		t.Fatalf("SELECT DML CHAR->TEXT: %v", err)
+	}
+	if dmlS != "a" {
+		t.Fatalf("DML CHAR->TEXT = %q, want %q", dmlS, "a")
+	}
+}
