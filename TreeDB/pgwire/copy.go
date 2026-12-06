@@ -1067,38 +1067,17 @@ func copyRowValueToIDBytes(col collections.RowColumnDef, v collections.RowValue)
 	if v.IsNull {
 		return nil, &PGError{Code: SQLStateNotNullViolation, Message: fmt.Sprintf("PRIMARY KEY column %q cannot be NULL", col.Name)}
 	}
-	switch col.Type {
-	case collections.RowColInt64:
-		return strconv.AppendInt(nil, v.Int64, 10), nil
-	case collections.RowColUint64:
-		return strconv.AppendUint(nil, v.Uint64, 10), nil
-	case collections.RowColString:
-		if v.String == "" {
-			return nil, &PGError{Code: SQLStateInvalidParameter, Message: fmt.Sprintf("PRIMARY KEY column %q cannot be empty", col.Name)}
+	idBytes, err := tdbsql.EncodeRowPrimaryKeyID(col, v)
+	if err != nil {
+		code := SQLStateInvalidParameter
+		switch col.Type {
+		case collections.RowColInt64, collections.RowColUint64, collections.RowColString, collections.RowColBytes, collections.RowColFloat64, collections.RowColBool:
+		default:
+			code = SQLStateFeatureNotSupported
 		}
-		return []byte(v.String), nil
-	case collections.RowColBytes:
-		if len(v.Bytes) == 0 {
-			return nil, &PGError{Code: SQLStateInvalidParameter, Message: fmt.Sprintf("PRIMARY KEY column %q cannot be empty", col.Name)}
-		}
-		return append([]byte(nil), v.Bytes...), nil
-	case collections.RowColFloat64:
-		if math.IsNaN(v.Float64) || math.IsInf(v.Float64, 0) {
-			return nil, &PGError{Code: SQLStateInvalidParameter, Message: fmt.Sprintf("PRIMARY KEY column %q cannot be NaN or Inf", col.Name)}
-		}
-		f := v.Float64
-		if f == 0 {
-			f = 0
-		}
-		return strconv.AppendFloat(nil, f, 'g', -1, 64), nil
-	case collections.RowColBool:
-		if v.Bool {
-			return []byte("true"), nil
-		}
-		return []byte("false"), nil
-	default:
-		return nil, &PGError{Code: SQLStateFeatureNotSupported, Message: fmt.Sprintf("column %q of type %s cannot be row ID", col.Name, col.Type)}
+		return nil, &PGError{Code: code, Message: err.Error()}
 	}
+	return idBytes, nil
 }
 
 func wrapCopyReadErr(err error, msg string) error {

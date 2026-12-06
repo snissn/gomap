@@ -94,6 +94,7 @@ func CompileSelect(
 	if err != nil {
 		return nil, err
 	}
+	rewritePlanPrimaryKeyPredicates(&plan, c.meta, qParams)
 
 	cp, err := query.Compile(col, resolver, plan, opts)
 	if err != nil {

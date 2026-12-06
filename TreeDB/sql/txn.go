@@ -1056,8 +1056,8 @@ func execUpdateInTx(
 		return 0, err
 	}
 
-	// Fast path: WHERE _id = ?
-	if pointID, ok, err := extractPointIDPredicate(stmt.Where, params); err != nil {
+	// Fast path: WHERE _id = ? or WHERE <pk_col> = ?
+	if pointID, ok, err := extractPointIDPredicateForSchema(stmt.Where, params, meta.Options.RowSchema, stmt.Table, ""); err != nil {
 		return 0, err
 	} else if ok {
 		var newRawJSON []byte
@@ -1221,8 +1221,8 @@ func execDeleteInTx(
 		return 0, err
 	}
 
-	// Fast path: WHERE _id = ?
-	if pointID, ok, err := extractPointIDPredicate(stmt.Where, params); err != nil {
+	// Fast path: WHERE _id = ? or WHERE <pk_col> = ?
+	if pointID, ok, err := extractPointIDPredicateForSchema(stmt.Where, params, col.Meta().Options.RowSchema, stmt.Table, ""); err != nil {
 		return 0, err
 	} else if ok {
 		deleted, err := tx.Delete(stmt.Table, pointID)
@@ -1609,8 +1609,8 @@ func executeSelectInTx(
 		orderVals []query.Value
 	}
 
-	// Point-lookup fast path: WHERE _id = ? (uses tx.GetInto directly, zero full scan).
-	if pointID, ok, err := extractPointIDPredicate(sel.Where, params); err != nil {
+	// Point-lookup fast path: WHERE _id = ? or WHERE <pk_col> = ? (uses tx.GetInto directly, zero full scan).
+	if pointID, ok, err := extractPointIDPredicateForSchema(sel.Where, params, sc.meta.Options.RowSchema, sel.From.Name, sel.From.Alias); err != nil {
 		return nil, nil, err
 	} else if ok {
 		rawDoc, found, err := tx.GetInto(sel.From.Name, pointID, nil)
