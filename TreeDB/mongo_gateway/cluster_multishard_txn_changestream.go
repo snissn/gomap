@@ -111,8 +111,10 @@ type multiShard2PCState struct {
 	txnID            string
 	decisionRecorded bool
 	decisionPending  bool
+	abortPending     bool
 	participants     []ShardParticipant
 	committedGroups  map[string]bool
+	abortedGroups    map[string]bool
 }
 
 func (st *multiShard2PCState) canRetryCommit() bool {
@@ -123,6 +125,20 @@ func (st *multiShard2PCState) canRetryCommit() bool {
 	ok := st.decisionRecorded || st.decisionPending
 	st.mu.Unlock()
 	return ok
+}
+
+func (st *multiShard2PCState) canRetryAbort() bool {
+	if st == nil {
+		return false
+	}
+	st.mu.Lock()
+	ok := st.abortPending && len(st.participants) > 0
+	st.mu.Unlock()
+	return ok
+}
+
+func (st *multiShard2PCState) needsRecovery() bool {
+	return st.canRetryCommit() || st.canRetryAbort()
 }
 
 type multiShard2PCResult struct {
@@ -298,9 +314,8 @@ func executeMultiShard2PC(ctx context.Context, provider ClusterMultiShardTxnProv
 				CommitToken: r.CommitToken,
 			})
 		}
-		_ = provider.RecordCoordinatorDecision(abortCtx, txnID, DecisionAbort, abortParticipants)
-		abortMultiShardParticipants(abortCtx, provider, txnID, abortParticipants)
-		return multiShard2PCResult{err: firstPrepErr}
+		abortState := abortMultiShardWithRecovery(abortCtx, provider, txnID, abortParticipants)
+		return multiShard2PCResult{err: firstPrepErr, state: abortState}
 	}
 
 	participants := make([]ShardParticipant, n)
@@ -333,8 +348,8 @@ func executeMultiShard2PC(ctx context.Context, provider ClusterMultiShardTxnProv
 			}
 		}
 		abortCtx := context.WithoutCancel(ctx)
-		abortMultiShardParticipants(abortCtx, provider, txnID, participants)
-		return multiShard2PCResult{err: decErr}
+		abortState := abortMultiShardWithRecovery(abortCtx, provider, txnID, participants)
+		return multiShard2PCResult{err: decErr, state: abortState}
 	}
 	state.decisionPending = false
 	state.decisionRecorded = true
@@ -349,26 +364,78 @@ func executeMultiShard2PC(ctx context.Context, provider ClusterMultiShardTxnProv
 	return multiShard2PCResult{state: state}
 }
 
-func abortMultiShardParticipants(ctx context.Context, provider ClusterMultiShardTxnProvider, txnID string, participants []ShardParticipant) {
+func abortMultiShardWithRecovery(ctx context.Context, provider ClusterMultiShardTxnProvider, txnID string, participants []ShardParticipant) *multiShard2PCState {
 	if len(participants) == 0 {
-		return
+		return nil
 	}
-	maxConc := multiShard2PCMaxConcurrency
-	if len(participants) < maxConc {
-		maxConc = len(participants)
+	state := &multiShard2PCState{
+		txnID:         txnID,
+		abortPending:  true,
+		participants:  participants,
+		abortedGroups: make(map[string]bool, len(participants)),
 	}
-	sem := make(chan struct{}, maxConc)
-	var wg sync.WaitGroup
-	for _, p := range participants {
-		wg.Add(1)
-		sem <- struct{}{}
-		go func(groupID string) {
-			defer wg.Done()
-			defer func() { <-sem }()
-			_ = provider.AbortShardTransaction(ctx, txnID, groupID)
-		}(p.GroupID)
+	if err := redriveMultiShardAbortCleanup(ctx, provider, state); err == nil {
+		return nil
 	}
-	wg.Wait()
+	return state
+}
+
+// redriveMultiShardAbortCleanup attempts to record a durable DecisionAbort and
+// abort every attempted participant not yet confirmed aborted. Recovery is
+// considered complete once either a durable DecisionAbort is recorded or every
+// participant confirms AbortShardTransaction.
+func redriveMultiShardAbortCleanup(ctx context.Context, provider ClusterMultiShardTxnProvider, state *multiShard2PCState) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	state.mu.Lock()
+	defer state.mu.Unlock()
+
+	if !state.abortPending {
+		return nil
+	}
+
+	decErr := provider.RecordCoordinatorDecision(ctx, state.txnID, DecisionAbort, state.participants)
+
+	pending := make([]ShardParticipant, 0, len(state.participants))
+	for _, p := range state.participants {
+		if !state.abortedGroups[p.GroupID] {
+			pending = append(pending, p)
+		}
+	}
+	var firstAbortErr error
+	if len(pending) > 0 {
+		errs := make([]error, len(pending))
+		maxConc := multiShard2PCMaxConcurrency
+		if len(pending) < maxConc {
+			maxConc = len(pending)
+		}
+		sem := make(chan struct{}, maxConc)
+		var wg sync.WaitGroup
+		for i, p := range pending {
+			wg.Add(1)
+			sem <- struct{}{}
+			go func(idx int, groupID string) {
+				defer wg.Done()
+				defer func() { <-sem }()
+				errs[idx] = provider.AbortShardTransaction(ctx, state.txnID, groupID)
+			}(i, p.GroupID)
+		}
+		wg.Wait()
+		for i, p := range pending {
+			if errs[i] == nil {
+				state.abortedGroups[p.GroupID] = true
+			} else if firstAbortErr == nil {
+				firstAbortErr = errs[i]
+			}
+		}
+	}
+
+	if decErr == nil || firstAbortErr == nil {
+		state.abortPending = false
+		return nil
+	}
+	return firstAbortErr
 }
 
 // redriveMultiShardPhase2Commit drives CommitShardTransaction for every

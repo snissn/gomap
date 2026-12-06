@@ -53,6 +53,7 @@ type testMultiShardSubmitter struct {
 	decisionCalls                int
 	commitErrByGroup             map[string]error
 	commitFailOnce               map[string]error // fails first commit call for group, succeeds on retry
+	abortErrByGroup              map[string]error
 	commitTokenCounter           atomic.Uint64
 }
 
@@ -70,6 +71,7 @@ func newTestMultiShardSubmitter() *testMultiShardSubmitter {
 		prepareDurablyThenErrByGroup: make(map[string]error),
 		commitErrByGroup:             make(map[string]error),
 		commitFailOnce:               make(map[string]error),
+		abortErrByGroup:              make(map[string]error),
 	}
 }
 
@@ -236,6 +238,9 @@ func (m *testMultiShardSubmitter) AbortShardTransaction(_ context.Context, txnID
 	defer m.mu.Unlock()
 	m.abortCalls[groupID]++
 	m.timeline = append(m.timeline, "abort:"+groupID)
+	if err := m.abortErrByGroup[groupID]; err != nil {
+		return err
+	}
 	if byGroup := m.prepared[txnID]; byGroup != nil {
 		delete(byGroup, groupID)
 	}
@@ -2195,4 +2200,103 @@ func TestClusterMultiShard2PC_PendingRecoverySurvivesOutcomeCacheEvictionAndTTL(
 		t.Fatalf("expected finalized outcome in completed cache, got %d", len(mgr.completed))
 	}
 	mgr.mu.Unlock()
+}
+
+func TestClusterMultiShard2PC_AbortCleanupFailureRetainsRecoveryUntilConverged(t *testing.T) {
+	sub := newTestMultiShardSubmitter()
+	sub.setRoute("app", "users", "group-a", 1)
+	sub.setRoute("app", "orders", "group-b", 1)
+	sub.prepareErrByGroup["group-b"] = collections.ErrTxnConflict
+	sub.decisionErr = errors.New("coordinator unavailable during abort")
+	sub.abortErrByGroup["group-a"] = errors.New("group-a abort timeout")
+
+	server, _ := openClusterTestGatewayServer(t, 0, sub)
+
+	lsid := testSessionDoc(0x9b)
+	assertOK(t, serveCommand(t, server, 1, bson.D{
+		{Key: "insert", Value: "users"},
+		{Key: "documents", Value: bson.A{bson.D{{Key: "_id", Value: "u-abort-rec"}}}},
+		{Key: "$db", Value: "app"},
+		{Key: "lsid", Value: lsid},
+		{Key: "txnNumber", Value: int64(1)},
+		{Key: "autocommit", Value: false},
+		{Key: "startTransaction", Value: true},
+	}))
+	assertOK(t, serveCommand(t, server, 2, bson.D{
+		{Key: "insert", Value: "orders"},
+		{Key: "documents", Value: bson.A{bson.D{{Key: "_id", Value: "o-abort-rec"}}}},
+		{Key: "$db", Value: "app"},
+		{Key: "lsid", Value: lsid},
+		{Key: "txnNumber", Value: int64(1)},
+		{Key: "autocommit", Value: false},
+	}))
+
+	// Commit fails in Phase 1, and both DecisionAbort and AbortShardTransaction("group-a") fail.
+	commitResp := serveCommand(t, server, 3, bson.D{
+		{Key: "commitTransaction", Value: int32(1)},
+		{Key: "$db", Value: "admin"},
+		{Key: "lsid", Value: lsid},
+		{Key: "txnNumber", Value: int64(1)},
+		{Key: "autocommit", Value: false},
+	})
+	rawCommit := bson.Raw(commitResp)
+	if okVal, _ := rawCommit.Lookup("ok").DoubleOK(); okVal != 0 {
+		t.Fatalf("expected commit failure on Phase-1 conflict, got ok=%v", okVal)
+	}
+
+	mgr := server.txnManagerForServer()
+	mgr.mu.Lock()
+	if len(mgr.pendingRecovery) != 1 {
+		mgr.mu.Unlock()
+		t.Fatalf("expected abort cleanup failure to retain pendingRecovery entry, got %d", len(mgr.pendingRecovery))
+	}
+	mgr.mu.Unlock()
+
+	// While outage persists, abortTransaction retry MUST NOT return cached ok: 1.
+	abortResp1 := serveCommand(t, server, 4, bson.D{
+		{Key: "abortTransaction", Value: int32(1)},
+		{Key: "$db", Value: "admin"},
+		{Key: "lsid", Value: lsid},
+		{Key: "txnNumber", Value: int64(1)},
+		{Key: "autocommit", Value: false},
+	})
+	rawAbort1 := bson.Raw(abortResp1)
+	if okVal, _ := rawAbort1.Lookup("ok").DoubleOK(); okVal != 0 {
+		t.Fatalf("expected abortTransaction retry to fail while abort cleanup is unresolved, got ok=%v", okVal)
+	}
+	mgr.mu.Lock()
+	if len(mgr.pendingRecovery) != 1 {
+		mgr.mu.Unlock()
+		t.Fatalf("expected pendingRecovery to remain retained after failed abort retry, got %d", len(mgr.pendingRecovery))
+	}
+	mgr.mu.Unlock()
+
+	// Once group-a abort connectivity returns, abortTransaction retry aborts
+	// group-a, clears pendingRecovery, and returns ok: 1.
+	sub.mu.Lock()
+	delete(sub.abortErrByGroup, "group-a")
+	sub.mu.Unlock()
+
+	abortResp2 := serveCommand(t, server, 5, bson.D{
+		{Key: "abortTransaction", Value: int32(1)},
+		{Key: "$db", Value: "admin"},
+		{Key: "lsid", Value: lsid},
+		{Key: "txnNumber", Value: int64(1)},
+		{Key: "autocommit", Value: false},
+	})
+	assertOK(t, abortResp2)
+
+	mgr.mu.Lock()
+	if len(mgr.pendingRecovery) != 0 {
+		mgr.mu.Unlock()
+		t.Fatalf("expected pendingRecovery cleared after abort cleanup converged, got %d", len(mgr.pendingRecovery))
+	}
+	mgr.mu.Unlock()
+
+	sub.mu.Lock()
+	abortedA := sub.abortCalls["group-a"]
+	sub.mu.Unlock()
+	if abortedA < 2 {
+		t.Fatalf("expected group-a AbortShardTransaction to be retried until confirmed, calls=%d", abortedA)
+	}
 }

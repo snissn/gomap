@@ -423,7 +423,7 @@ func (m *mongoTxnManager) recordCompletedWithRetryLocked(key mongoTxnKey, kind m
 		createdAt:       now,
 		seq:             seq,
 	}
-	if retryState != nil && retryState.canRetryCommit() {
+	if retryState != nil && retryState.needsRecovery() {
 		delete(m.completed, key)
 		m.pendingRecovery[key] = out
 		return
@@ -1067,6 +1067,9 @@ func (s *Server) commitTransactionResponse(ctx context.Context, command wire.Doc
 				}
 				return reply, replyErr
 			}
+			if res.state != nil && res.state.canRetryAbort() {
+				storedRetry = res.state
+			}
 			reply, replyErr = mapMultiShard2PCError(res)
 			return reply, replyErr
 		}
@@ -1230,6 +1233,21 @@ func (s *Server) abortTransactionResponse(ctx context.Context, command wire.Docu
 		if done {
 			switch out.kind {
 			case mongoTxnOutcomeAborted:
+				if out.multiShardRetry != nil && out.multiShardRetry.canRetryAbort() {
+					if provider, ok := s.ClusterSubmitter.(ClusterMultiShardTxnProvider); ok {
+						if retryErr := redriveMultiShardAbortCleanup(ctx, provider, out.multiShardRetry); retryErr != nil {
+							return mongoTransientTxnError(mongoTxnCodeInternalError, "InternalError", retryErr.Error())
+						}
+						okDoc, okErr := marshalDocument(bson.D{{Key: "ok", Value: 1.0}})
+						if okErr != nil {
+							return nil, okErr
+						}
+						mgr.mu.Lock()
+						mgr.recordCompletedWithRetryLocked(hdr.key, mongoTxnOutcomeAborted, okDoc, nil, time.Now().UnixNano())
+						mgr.mu.Unlock()
+						return okDoc, nil
+					}
+				}
 				if len(out.reply) > 0 {
 					return append(wire.Document(nil), out.reply...), nil
 				}
