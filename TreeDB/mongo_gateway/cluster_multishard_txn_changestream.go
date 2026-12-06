@@ -68,6 +68,13 @@ type ClusterMultiShardTxnProvider interface {
 
 // GroupChangeStreamSource streams committed change events for a single Raft
 // group/shard. *collections.ChangeStream satisfies this interface directly.
+//
+// Remote shard implementations MUST emit materialized DocumentFormatBSON or
+// DocumentFormatJSON FullDocument payloads (materializing any shard-local
+// DocumentFormatTemplateV1 documents on the owning shard before returning from
+// TryNext or Next). The multi-group gateway formatter fails closed with an
+// error if a non-empty FullDocument cannot be decoded locally rather than
+// silently omitting fullDocument and acknowledging the event.
 type GroupChangeStreamSource interface {
 	TryNext() (collections.ChangeEvent, bool, error)
 	Next(ctx context.Context) (collections.ChangeEvent, error)
@@ -631,10 +638,17 @@ func lookupMultiShardTxnDocument(
 	groupID, colName string,
 	docID []byte,
 ) (doc []byte, found bool, baseFound bool, baseDoc []byte, err error) {
+	key := multiShardDocKey(groupID, colName, docID)
 	for i := len(pending) - 1; i >= 0; i-- {
 		w := pending[i]
 		if w.Collection == colName && bytes.Equal(w.DocumentID, docID) {
 			bf, bd := w.ExpectedPrevFound, append([]byte(nil), w.ExpectedPrevDocument...)
+			if entry != nil && entry.multiShardBaselines != nil {
+				if b, ok := entry.multiShardBaselines[key]; ok {
+					bf = b.found
+					bd = append([]byte(nil), b.doc...)
+				}
+			}
 			if w.Op == ClusterTxnWriteDelete {
 				return nil, false, bf, bd, nil
 			}
@@ -647,7 +661,7 @@ func lookupMultiShardTxnDocument(
 			if sw.groupID == groupID && sw.write.Collection == colName && bytes.Equal(sw.write.DocumentID, docID) {
 				bf, bd := sw.write.ExpectedPrevFound, append([]byte(nil), sw.write.ExpectedPrevDocument...)
 				if entry.multiShardBaselines != nil {
-					if b, ok := entry.multiShardBaselines[multiShardDocKey(groupID, colName, docID)]; ok {
+					if b, ok := entry.multiShardBaselines[key]; ok {
 						bf = b.found
 						bd = append([]byte(nil), b.doc...)
 					}
@@ -658,15 +672,38 @@ func lookupMultiShardTxnDocument(
 				return append([]byte(nil), sw.write.Document...), true, bf, bd, nil
 			}
 		}
+		if entry.multiShardBaselines != nil {
+			if b, ok := entry.multiShardBaselines[key]; ok {
+				if !b.found {
+					return nil, false, false, nil, nil
+				}
+				cloned := append([]byte(nil), b.doc...)
+				return cloned, true, true, append([]byte(nil), cloned...), nil
+			}
+		}
 	}
 	curDoc, curFound, err := provider.GetShardDocument(ctx, groupID, colName, docID)
 	if err != nil {
 		return nil, false, false, nil, err
 	}
+	var cloned []byte
+	if curFound {
+		cloned = append([]byte(nil), curDoc...)
+	}
+	if entry != nil {
+		if entry.multiShardBaselines == nil {
+			entry.multiShardBaselines = make(map[string]multiShardDocBaseline)
+		}
+		if _, exists := entry.multiShardBaselines[key]; !exists {
+			entry.multiShardBaselines[key] = multiShardDocBaseline{
+				found: curFound,
+				doc:   append([]byte(nil), cloned...),
+			}
+		}
+	}
 	if !curFound {
 		return nil, false, false, nil, nil
 	}
-	cloned := append([]byte(nil), curDoc...)
 	return cloned, true, true, append([]byte(nil), cloned...), nil
 }
 

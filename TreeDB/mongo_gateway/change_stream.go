@@ -458,10 +458,18 @@ func buildChangeEventUpdateDescription(mgr *collections.CollectionManager, ev co
 }
 
 func formatChangeEventDocument(mgr *collections.CollectionManager, ev collections.ChangeEvent) (wire.Document, error) {
-	return formatChangeEventDocumentWithToken(mgr, ev, ev.Token.EncodeHex())
+	return formatChangeEventDocumentWithTokenOpts(mgr, ev, ev.Token.EncodeHex(), false)
 }
 
 func formatChangeEventDocumentWithToken(mgr *collections.CollectionManager, ev collections.ChangeEvent, tokenHex string) (wire.Document, error) {
+	return formatChangeEventDocumentWithTokenOpts(mgr, ev, tokenHex, false)
+}
+
+func formatMultiGroupChangeEventDocumentWithToken(mgr *collections.CollectionManager, ev collections.ChangeEvent, tokenHex string) (wire.Document, error) {
+	return formatChangeEventDocumentWithTokenOpts(mgr, ev, tokenHex, true)
+}
+
+func formatChangeEventDocumentWithTokenOpts(mgr *collections.CollectionManager, ev collections.ChangeEvent, tokenHex string, requireFullDocumentDecode bool) (wire.Document, error) {
 	if ev.OperationType == collections.ChangeOpInvalidate {
 		return formatInvalidateEventDocumentWithToken(tokenHex, ev.Token.OpIndex, ev.ClusterTime)
 	}
@@ -509,8 +517,15 @@ func formatChangeEventDocumentWithToken(mgr *collections.CollectionManager, ev c
 	}
 	if ev.FullDocumentNull {
 		doc = append(doc, bson.E{Key: "fullDocument", Value: nil})
-	} else if fullRaw, ok := encodeChangeEventFullDocument(mgr, ev); ok {
-		doc = append(doc, bson.E{Key: "fullDocument", Value: fullRaw})
+	} else if len(ev.FullDocument) > 0 {
+		fullRaw, ok := encodeChangeEventFullDocument(mgr, ev)
+		if !ok {
+			if requireFullDocumentDecode {
+				return nil, fmt.Errorf("cannot decode multi-group change event fullDocument for collection %q (format=%q): remote shard sources must emit materialized BSON or JSON payloads", ev.Collection, ev.DocumentFormat)
+			}
+		} else {
+			doc = append(doc, bson.E{Key: "fullDocument", Value: fullRaw})
+		}
 	}
 	return marshalDocument(doc)
 }
@@ -871,12 +886,12 @@ func (c *mongoChangeStreamCursor) drainMultiGroupImmediateIntoLocked(ctx context
 			}
 		}
 
-		doc, err := formatChangeEventDocumentWithToken(c.collections, ev, ctok.EncodeHex())
+		doc, err := formatMultiGroupChangeEventDocumentWithToken(c.collections, ev, ctok.EncodeHex())
 		if err != nil {
+			c.pendingEvent = ev
+			c.pendingCompositeToken = ctok
+			c.hasPendingEvent = true
 			if len(batch) > 0 {
-				c.pendingEvent = ev
-				c.pendingCompositeToken = ctok
-				c.hasPendingEvent = true
 				break
 			}
 			return nil, c.lastCompositeToken.Clone(), err
@@ -1135,8 +1150,11 @@ func (s *Server) changeStreamGetMoreResponse(ctx context.Context, cursorID int64
 					}
 					return s.changeStreamCommandErrorAndCleanup(cursorID, nextErr)
 				}
-				doc, fmtErr := formatChangeEventDocumentWithToken(s.Collections, ev, ctok.EncodeHex())
+				doc, fmtErr := formatMultiGroupChangeEventDocumentWithToken(s.Collections, ev, ctok.EncodeHex())
 				if fmtErr != nil {
+					csCursor.pendingEvent = ev
+					csCursor.pendingCompositeToken = ctok
+					csCursor.hasPendingEvent = true
 					errDoc, err2 := commandError(commandCodeBadValue, "BadValue", fmtErr.Error())
 					return errDoc, true, err2
 				}

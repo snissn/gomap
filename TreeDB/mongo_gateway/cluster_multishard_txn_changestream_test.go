@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -1876,6 +1877,197 @@ func TestClusterMultiShardTxn_DeleteItemValidationFailClosed(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestClusterMultiShardTxn_NoOpUpdateRetainsFirstReadBaseline(t *testing.T) {
+	sub := newTestMultiShardSubmitter()
+	sub.setRoute("app", "users", "group-a", 1)
+	sub.setRoute("app", "orders", "group-b", 1)
+	sub.seedDocument(t, "group-a", "app", "users", bson.D{{Key: "_id", Value: "u1"}, {Key: "count", Value: int32(0)}})
+
+	server, _ := openClusterTestGatewayServer(t, 0, sub)
+	lsidA := testSessionDoc(0x81)
+	lsidB := testSessionDoc(0x82)
+
+	// Txn A performs a no-op $set: {count: 0} against count: 0.
+	noopResp := serveCommand(t, server, 1, bson.D{
+		{Key: "update", Value: "users"},
+		{Key: "updates", Value: bson.A{bson.D{
+			{Key: "q", Value: bson.D{{Key: "_id", Value: "u1"}}},
+			{Key: "u", Value: bson.D{{Key: "$set", Value: bson.D{{Key: "count", Value: int32(0)}}}}},
+		}}},
+		{Key: "$db", Value: "app"},
+		{Key: "lsid", Value: lsidA},
+		{Key: "txnNumber", Value: int64(1)},
+		{Key: "startTransaction", Value: true},
+		{Key: "autocommit", Value: false},
+	})
+	assertOK(t, noopResp)
+	if n, ok := bson.Raw(noopResp).Lookup("n").Int32OK(); !ok || n != 1 {
+		t.Fatalf("expected no-op update n=1, got %d (ok=%v)", n, ok)
+	}
+	if nMod, ok := bson.Raw(noopResp).Lookup("nModified").Int32OK(); !ok || nMod != 0 {
+		t.Fatalf("expected no-op update nModified=0, got %d (ok=%v)", nMod, ok)
+	}
+
+	// Txn B concurrently updates u1 to count: 1 and commits.
+	assertOK(t, serveCommand(t, server, 2, bson.D{
+		{Key: "update", Value: "users"},
+		{Key: "updates", Value: bson.A{bson.D{
+			{Key: "q", Value: bson.D{{Key: "_id", Value: "u1"}}},
+			{Key: "u", Value: bson.D{{Key: "$inc", Value: bson.D{{Key: "count", Value: int32(1)}}}}},
+		}}},
+		{Key: "$db", Value: "app"},
+		{Key: "lsid", Value: lsidB},
+		{Key: "txnNumber", Value: int64(1)},
+		{Key: "startTransaction", Value: true},
+		{Key: "autocommit", Value: false},
+	}))
+	assertOK(t, serveCommand(t, server, 3, bson.D{
+		{Key: "commitTransaction", Value: int32(1)},
+		{Key: "$db", Value: "admin"},
+		{Key: "lsid", Value: lsidB},
+		{Key: "txnNumber", Value: int64(1)},
+		{Key: "autocommit", Value: false},
+	}))
+
+	// Txn A now increments u1 ($inc: {count: 1}) and writes to group-b.
+	// It must compute count: 1 from its first-read baseline (count: 0) rather than
+	// re-reading count: 1 from the shard, and therefore fail at prepare with WriteConflict.
+	incResp := serveCommand(t, server, 4, bson.D{
+		{Key: "update", Value: "users"},
+		{Key: "updates", Value: bson.A{bson.D{
+			{Key: "q", Value: bson.D{{Key: "_id", Value: "u1"}}},
+			{Key: "u", Value: bson.D{{Key: "$inc", Value: bson.D{{Key: "count", Value: int32(1)}}}}},
+		}}},
+		{Key: "$db", Value: "app"},
+		{Key: "lsid", Value: lsidA},
+		{Key: "txnNumber", Value: int64(1)},
+		{Key: "autocommit", Value: false},
+	})
+	assertOK(t, incResp)
+	assertOK(t, serveCommand(t, server, 5, bson.D{
+		{Key: "insert", Value: "orders"},
+		{Key: "documents", Value: bson.A{bson.D{{Key: "_id", Value: "oA"}, {Key: "from", Value: "txnA"}}}},
+		{Key: "$db", Value: "app"},
+		{Key: "lsid", Value: lsidA},
+		{Key: "txnNumber", Value: int64(1)},
+		{Key: "autocommit", Value: false},
+	}))
+
+	commitResp := serveCommand(t, server, 6, bson.D{
+		{Key: "commitTransaction", Value: int32(1)},
+		{Key: "$db", Value: "admin"},
+		{Key: "lsid", Value: lsidA},
+		{Key: "txnNumber", Value: int64(1)},
+		{Key: "autocommit", Value: false},
+	})
+	if code, ok := bson.Raw(commitResp).Lookup("code").Int32OK(); !ok || code != mongoTxnCodeWriteConflict {
+		t.Fatalf("expected WriteConflict (%d) after no-op first-read baseline changed, got resp=%v", mongoTxnCodeWriteConflict, bson.Raw(commitResp))
+	}
+	if !responseHasErrorLabel(commitResp, "TransientTransactionError") {
+		t.Fatalf("expected TransientTransactionError label on WriteConflict, got resp=%v", bson.Raw(commitResp))
+	}
+
+	// Verify u1 remains count: 1 and oA was never committed on group-b.
+	colUsers, err := gatewayCollectionName("app", "users")
+	if err != nil {
+		t.Fatalf("gatewayCollectionName(users): %v", err)
+	}
+	u1ID, _, err := prepareInsertDocument(mustMarshalBSON(t, bson.D{{Key: "_id", Value: "u1"}}), collections.DocumentFormatBSON)
+	if err != nil {
+		t.Fatalf("prepareInsertDocument(u1): %v", err)
+	}
+	rawU1, found, err := sub.GetShardDocument(context.Background(), "group-a", colUsers, u1ID)
+	if err != nil || !found {
+		t.Fatalf("expected u1 to exist, found=%v err=%v", found, err)
+	}
+	if gotCount, ok := bson.Raw(rawU1).Lookup("count").Int32OK(); !ok || gotCount != 1 {
+		t.Fatalf("expected u1 count=1 after Txn A conflict abort, got %d (ok=%v)", gotCount, ok)
+	}
+	if gotOrders := sub.snapshotCommitted("group-b"); len(gotOrders) != 0 {
+		t.Fatalf("expected 0 committed writes on group-b after Txn A abort, got %d", len(gotOrders))
+	}
+}
+
+func TestClusterMultiGroupChangeStream_UnmaterializedRemoteTemplateV1FailsClosed(t *testing.T) {
+	baseTime := time.Unix(1700000000, 0).UTC()
+	makeTemplateUpdateEvent := func() collections.ChangeEvent {
+		ev := makeTestChangeEvent("app.items", "u1", baseTime.Add(1*time.Millisecond), 1, 0)
+		ev.OperationType = collections.ChangeOpUpdate
+		ev.DocumentFormat = collections.DocumentFormatTemplateV1
+		// Non-JSON binary payload simulating an unmaterialized shard-local TemplateV1 document.
+		ev.FullDocument = []byte{0x01, 0x00, 0x02, 0x03, 0xff}
+		return ev
+	}
+
+	t.Run("firstBatch_fails_closed", func(t *testing.T) {
+		sub := newTestMultiGroupChangeStreamSubmitter([]string{"group-a", "group-b"})
+		sub.shardEvents["group-a"] = []collections.ChangeEvent{makeTemplateUpdateEvent()}
+
+		server, _ := openClusterTestGatewayServer(t, 0, sub)
+		server.Collections = nil
+
+		resp := serveCommand(t, server, 1, bson.D{
+			{Key: "aggregate", Value: int32(1)},
+			{Key: "pipeline", Value: bson.A{
+				bson.D{{Key: "$changeStream", Value: bson.D{
+					{Key: "fullDocument", Value: "updateLookup"},
+				}}},
+			}},
+			{Key: "cursor", Value: bson.D{{Key: "batchSize", Value: int32(10)}}},
+			{Key: "$db", Value: "app"},
+		})
+		if okVal, ok := bson.Raw(resp).Lookup("ok").DoubleOK(); !ok || okVal != 0 {
+			t.Fatalf("expected error (ok=0) for unmaterialized remote TemplateV1 fullDocument, got resp=%v", bson.Raw(resp))
+		}
+		if code, ok := bson.Raw(resp).Lookup("code").Int32OK(); !ok || code != commandCodeBadValue {
+			t.Fatalf("expected BadValue (%d), got code=%d resp=%v", commandCodeBadValue, code, bson.Raw(resp))
+		}
+		if msg, ok := bson.Raw(resp).Lookup("errmsg").StringValueOK(); !ok || !strings.Contains(msg, "fullDocument") {
+			t.Fatalf("expected errmsg mentioning fullDocument, got %q", msg)
+		}
+	})
+
+	t.Run("getMore_fails_closed_without_acknowledging", func(t *testing.T) {
+		sub := newTestMultiGroupChangeStreamSubmitter([]string{"group-a", "group-b"})
+		sub.shardEvents["group-a"] = []collections.ChangeEvent{makeTemplateUpdateEvent()}
+
+		server, _ := openClusterTestGatewayServer(t, 0, sub)
+		server.Collections = nil
+
+		openResp := serveCommand(t, server, 1, bson.D{
+			{Key: "aggregate", Value: int32(1)},
+			{Key: "pipeline", Value: bson.A{
+				bson.D{{Key: "$changeStream", Value: bson.D{
+					{Key: "fullDocument", Value: "updateLookup"},
+				}}},
+			}},
+			{Key: "cursor", Value: bson.D{{Key: "batchSize", Value: int32(0)}}},
+			{Key: "$db", Value: "app"},
+		})
+		assertOK(t, openResp)
+		cursorID, ok := bson.Raw(openResp).Lookup("cursor", "id").Int64OK()
+		if !ok || cursorID == 0 {
+			t.Fatalf("expected open cursor id, got resp=%v", bson.Raw(openResp))
+		}
+
+		for attempt := 1; attempt <= 2; attempt++ {
+			moreResp := serveCommand(t, server, int32(attempt+1), bson.D{
+				{Key: "getMore", Value: cursorID},
+				{Key: "collection", Value: "$cmd.aggregate"},
+				{Key: "batchSize", Value: int32(10)},
+				{Key: "maxTimeMS", Value: int32(50)},
+				{Key: "$db", Value: "app"},
+			})
+			if okVal, ok := bson.Raw(moreResp).Lookup("ok").DoubleOK(); !ok || okVal != 0 {
+				t.Fatalf("attempt %d: expected error (ok=0) for unmaterialized remote TemplateV1 fullDocument, got resp=%v", attempt, bson.Raw(moreResp))
+			}
+			if code, ok := bson.Raw(moreResp).Lookup("code").Int32OK(); !ok || code != commandCodeBadValue {
+				t.Fatalf("attempt %d: expected BadValue (%d), got code=%d resp=%v", attempt, commandCodeBadValue, code, bson.Raw(moreResp))
+			}
+		}
+	})
 }
 
 func mustMarshalBSON(t *testing.T, doc bson.D) []byte {
