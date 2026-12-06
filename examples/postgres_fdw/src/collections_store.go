@@ -4261,11 +4261,16 @@ func (cs *collSession) handleQueryOpen(p []byte, out []byte) ([]byte, error) {
 							if vecQueryMode == collections.VectorIndexQueryModeQuantizedRerank && vecRerankCand > 0 {
 								sfEfSearch = vecRerankCand
 							}
+							exactMaxDocs := 8192
+							if (vecQueryMode == collections.VectorIndexQueryModeQuantizedRerank || vecQueryMode == collections.VectorIndexQueryModeQuantizedOnly) &&
+								(vecQuantIdx == "scalar_u8" || strings.Contains(vecQuantIdx, "scalar_u8")) {
+								exactMaxDocs = 32768
+							}
 							vResp, verr := searcher.SearchFiltered(ctx, collections.VectorIndexSearcherSearchOptions{
 								Query:                     vecSpec.Query,
 								TopK:                      vecSpec.TopK,
 								EfSearch:                  sfEfSearch,
-								ExactFilterMaxDocs:        8192,
+								ExactFilterMaxDocs:        exactMaxDocs,
 								IncludeDocuments:          false,
 								StatsMode:                 collections.VectorIndexSearchStatsModeMinimal,
 								QueryMode:                 vecQueryMode,
