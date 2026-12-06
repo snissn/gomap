@@ -650,4 +650,22 @@ func TestPGWire_ComputedPredicateParamOIDAndDMLPortalCompletion(t *testing.T) {
 	if res.err != nil || len(res.rows) != 1 || string(res.rows[0][0]) != "43" {
 		t.Fatalf("expected n=43 (single update), got %+v", res)
 	}
+
+	// 3. Codex 4816603277: SELECT projection arithmetic `SELECT n + $1 FROM probe_r2` with omitted Parse OIDs.
+	c.writeParse("s_proj_arith", "SELECT n + $1 FROM probe_r2 WHERE id = 1", nil)
+	c.writeBind("", "s_proj_arith", []int16{FormatText}, [][]byte{[]byte("41")}, nil)
+	c.writeExecute("", 0)
+	c.writeSync()
+
+	expectMsg(t, c, respParseComplete)
+	expectMsg(t, c, respBindComplete)
+	typ, payload, err = c.readMsg()
+	if err != nil || typ != respDataRow {
+		t.Fatalf("expected DataRow for SELECT n + $1, got typ=%q err=%v", typ, err)
+	}
+	if cols := parseDataRow(payload); len(cols) != 1 || string(cols[0]) != "84" {
+		t.Fatalf("expected row [84], got %q", cols)
+	}
+	expectCommandComplete(t, c, "SELECT 1")
+	expectReady(t, c, 'I')
 }

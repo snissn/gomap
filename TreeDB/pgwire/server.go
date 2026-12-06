@@ -2514,8 +2514,19 @@ func (c *connHandler) inferParamOIDs(ast tdbsql.Stmt) ([]uint32, error) {
 	switch s := ast.(type) {
 	case *tdbsql.SelectStmt:
 		scope := c.buildSelectParamSchemaScope(s)
+		for _, item := range s.Select {
+			if !item.Star {
+				collectExprParamOIDs(item.Expr, scope, oids)
+			}
+		}
 		collectExprParamOIDs(s.Where, scope, oids)
+		for _, ge := range s.GroupBy {
+			collectExprParamOIDs(ge, scope, oids)
+		}
 		collectExprParamOIDs(s.Having, scope, oids)
+		for _, ob := range s.OrderBy {
+			collectExprParamOIDs(ob.Expr, scope, oids)
+		}
 		if pe, ok := s.Limit.(*tdbsql.ParamExpr); ok && pe.Index >= 0 && pe.Index < len(oids) {
 			oids[pe.Index] = OIDInt8
 		}
@@ -2682,6 +2693,19 @@ func collectExprParamOIDs(e tdbsql.Expr, scope *selectSchemaScope, out []uint32)
 		for _, item := range x.List {
 			collectExprParamOIDs(item, scope, out)
 		}
+	case *tdbsql.FuncExpr:
+		for _, arg := range x.Args {
+			collectExprParamOIDs(arg, scope, out)
+		}
+	case *tdbsql.CastExpr:
+		collectExprParamOIDs(x.Expr, scope, out)
+	case *tdbsql.CaseExpr:
+		collectExprParamOIDs(x.Operand, scope, out)
+		for _, w := range x.Whens {
+			collectExprParamOIDs(w.Cond, scope, out)
+			collectExprParamOIDs(w.Result, scope, out)
+		}
+		collectExprParamOIDs(x.Else, scope, out)
 	}
 }
 
