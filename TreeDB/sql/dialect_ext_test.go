@@ -3618,5 +3618,40 @@ func TestSQLDialect_CodexFinalRegressions(t *testing.T) {
 		if arrowID != 1 {
 			t.Fatalf("correlated EXISTS JSON-arrow t->'id' got %d, want 1", arrowID)
 		}
+
+		// Codex 4817338082: Expand SELECT * against input schema before GROUP BY rewriting.
+		starRows, err := db.Query(`SELECT *, COUNT(*) FROM (SELECT 1 AS id) d GROUP BY id`)
+		if err != nil {
+			t.Fatalf("SELECT *, COUNT(*) GROUP BY: %v", err)
+		}
+		starCols, err := starRows.Columns()
+		if err != nil {
+			_ = starRows.Close()
+			t.Fatalf("columns: %v", err)
+		}
+		if len(starCols) != 2 || starCols[0] != "id" || starCols[1] != "count(*)" {
+			_ = starRows.Close()
+			t.Fatalf("SELECT *, COUNT(*) columns got %v, want [id count(*)]", starCols)
+		}
+		if !starRows.Next() {
+			_ = starRows.Close()
+			t.Fatalf("expected 1 row for SELECT *, COUNT(*) GROUP BY")
+		}
+		var sid, scnt int64
+		if err := starRows.Scan(&sid, &scnt); err != nil {
+			_ = starRows.Close()
+			t.Fatalf("scan: %v", err)
+		}
+		_ = starRows.Close()
+		if sid != 1 || scnt != 1 {
+			t.Fatalf("SELECT *, COUNT(*) got (%d, %d), want (1, 1)", sid, scnt)
+		}
+		var nestedID int64
+		if err := db.QueryRow(`SELECT q.id FROM (SELECT * FROM (SELECT 1 AS id) d GROUP BY id) q`).Scan(&nestedID); err != nil {
+			t.Fatalf("nested SELECT * GROUP BY: %v", err)
+		}
+		if nestedID != 1 {
+			t.Fatalf("nested SELECT * GROUP BY got %d, want 1", nestedID)
+		}
 	})
 }

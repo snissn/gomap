@@ -612,6 +612,34 @@ func (ec *extendedExecCtx) evalSelect(stmt *SelectStmt, outer *outerScope) (*mem
 		}
 	}
 
+	if hasAgg {
+		hasStar := false
+		for _, item := range selItems {
+			if item.Star {
+				hasStar = true
+				break
+			}
+		}
+		if hasStar {
+			expanded := make([]SelectItem, 0, len(selItems)+len(src.columns))
+			for _, item := range selItems {
+				if !item.Star {
+					expanded = append(expanded, item)
+					continue
+				}
+				for colIdx, colName := range src.columns {
+					if src.isHidden(colIdx) {
+						continue
+					}
+					expanded = append(expanded, SelectItem{
+						Expr: &IdentExpr{Parts: []string{colName}},
+					})
+				}
+			}
+			selItems = expanded
+		}
+	}
+
 	// Capture default projected column names BEFORE GROUP BY and window rewriting
 	// replace expressions with synthetic identifiers (__grp_N, __agg_N, __win_N).
 	origColNames := make([]string, len(selItems))
