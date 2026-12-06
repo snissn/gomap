@@ -798,7 +798,7 @@ func TestVectorIndexSearcherQuantizedSearchWithBufferSuccessAndErrorReset1926(t 
 	if err != nil {
 		t.Fatalf("quantized SearchWithBuffer: %v", err)
 	}
-	assertVectorIndexSearchResultsV4(t, quantized.Results, scalarU8PerGranuleAlphaTopKForTest(t, rows, query, 2), false)
+	assertVectorIndexSearchResultsV4(t, quantized.Results, scalarU8QuantizedTopKForTest1926(t, rows, query, 2), false)
 	if len(buffer.results) != 2 || len(buffer.idBytes) == 0 || quantized.Stats.QuantizedScoreCalls == 0 {
 		t.Fatalf("quantized buffer/results stats=%+v buffer.results=%d idBytes=%d", quantized.Stats, len(buffer.results), len(buffer.idBytes))
 	}
