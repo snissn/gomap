@@ -1067,8 +1067,9 @@ func normalizeDenseQueryOptions(req *DenseVectorSearchRequest, info IndexInfo) (
 
 func validatePublicTypedScalarU8Index(info IndexInfo, name string) error {
 	// The public metadata is the only service-owned declaration exposed here;
-	// require an exact legacy scalar-u8/v1 match before handing the request to
-	// the collection owner. Unknown names and unsupported codecs fail closed.
+	// require an exact scalar_u8/v1 (per_granule_alpha or legacy) or sq4/v1
+	// match before handing the request to the collection owner. Unknown names
+	// and unsupported codecs fail closed.
 	for _, q := range info.QuantizedIndexes {
 		if q.Name != name {
 			continue
@@ -1077,8 +1078,8 @@ func validatePublicTypedScalarU8Index(info IndexInfo, name string) error {
 		if codec == "" {
 			codec = collections.QuantizedVectorCodecScalarU8
 		}
-		if codec != collections.QuantizedVectorCodecScalarU8 || q.Version != 1 || q.ScalarU8Calibration != nil && q.ScalarU8Calibration.Mode != "" && q.ScalarU8Calibration.Mode != collections.ScalarU8CalibrationModeLegacy {
-			return serviceErrorf(CodeUnsupported, "typed quantized index %q is not the supported scalar_u8/v1 legacy asset", q.Name)
+		if (codec != collections.QuantizedVectorCodecScalarU8 && codec != collections.QuantizedVectorCodecSQ4) || q.Version != 1 {
+			return serviceErrorf(CodeUnsupported, "typed quantized index %q is not a supported scalar_u8/v1 or sq4/v1 asset", q.Name)
 		}
 		return nil
 	}
@@ -1982,7 +1983,7 @@ func benchmarkVectorIndexOptionsForCreateWithTypedInput(metric Metric, opts *Ben
 			q.Codec = collections.QuantizedVectorCodecBFloat16
 		case "rabitq":
 			q.Codec = "rabitq_1bit"
-		case collections.QuantizedVectorCodecScalarU8, collections.QuantizedVectorCodecFloat16, collections.QuantizedVectorCodecBFloat16, "rabitq_1bit":
+		case collections.QuantizedVectorCodecScalarU8, collections.QuantizedVectorCodecSQ4, collections.QuantizedVectorCodecFloat16, collections.QuantizedVectorCodecBFloat16, "rabitq_1bit":
 			q.Codec = strings.ToLower(strings.TrimSpace(q.Codec))
 		case "brq_1bit":
 			return normalizedBenchmarkVectorIndexOptions{}, serviceErrorf(CodeInvalidRequest, "vector index quantized_indexes[%d].codec %q is not supported by the document service benchmark contract", i, q.Codec)
@@ -1996,13 +1997,7 @@ func benchmarkVectorIndexOptionsForCreateWithTypedInput(metric Metric, opts *Ben
 			return normalizedBenchmarkVectorIndexOptions{}, serviceErrorf(CodeInvalidRequest, "quantized index %q version=%d is unsupported", q.Name, q.Version)
 		}
 		collectionQ := collections.QuantizedVectorIndexDefinition{Name: q.Name, Codec: q.Codec, Version: q.Version, ScalarU8Calibration: q.ScalarU8Calibration}
-		if typedInput && collectionQ.Codec == collections.QuantizedVectorCodecScalarU8 &&
-			(collectionQ.ScalarU8Calibration == nil ||
-				(collectionQ.ScalarU8Calibration.Mode == "" &&
-					collectionQ.ScalarU8Calibration.Grouping == "" &&
-					collectionQ.ScalarU8Calibration.AlphaPolicy == (collections.ScalarU8AlphaPolicy{}))) {
-			collectionQ.ScalarU8Calibration = &collections.ScalarU8CalibrationConfig{Mode: collections.ScalarU8CalibrationModeLegacy}
-		}
+		_ = typedInput
 		scalarU8Calibration, err := collections.NormalizeScalarU8CalibrationConfig(defaultVectorIndexName, i, collectionQ)
 		if err != nil {
 			return normalizedBenchmarkVectorIndexOptions{}, wrapServiceError(CodeInvalidRequest, fmt.Sprintf("vector_index_options.quantized_indexes[%d].scalar_u8_calibration is invalid", i), err)

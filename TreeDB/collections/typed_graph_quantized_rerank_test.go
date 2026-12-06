@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"testing"
 	"time"
@@ -109,7 +110,7 @@ func TestTypedGraphQuantizedRerankLegacyScalarU8DefinitionRejectsOutOfScopePlane
 	}{
 		{name: "legacy_scalar_u8_v1_cosine", metric: VectorMetricCosine, q: legacy},
 		{
-			name:   "calibrated_scalar_u8",
+			name:   "calibrated_scalar_u8_max_abs",
 			metric: VectorMetricCosine,
 			q: QuantizedVectorIndexDefinition{Name: "q", Codec: QuantizedVectorCodecScalarU8, Version: 1, ScalarU8Calibration: &ScalarU8CalibrationConfig{
 				Mode:     ScalarU8CalibrationModePerGranuleAlpha,
@@ -118,11 +119,25 @@ func TestTypedGraphQuantizedRerankLegacyScalarU8DefinitionRejectsOutOfScopePlane
 					Name: ScalarU8AlphaPolicyMaxAbs,
 				},
 			}},
-			wantErr: ErrHybridSearchUnsupported,
 		},
+		{
+			name:   "calibrated_scalar_u8_abs_quantile",
+			metric: VectorMetricCosine,
+			q: QuantizedVectorIndexDefinition{Name: "q", Codec: QuantizedVectorCodecScalarU8, Version: 1, ScalarU8Calibration: &ScalarU8CalibrationConfig{
+				Mode:     ScalarU8CalibrationModePerGranuleAlpha,
+				Grouping: ScalarU8CalibrationGroupingStorageLayoutGranule,
+				AlphaPolicy: ScalarU8AlphaPolicy{
+					Name:        ScalarU8AlphaPolicyAbsQuantile,
+					QuantilePPM: ScalarU8AlphaPolicyAbsQuantilePPM999,
+				},
+			}},
+		},
+		{name: "sq4_v1_cosine", metric: VectorMetricCosine, q: QuantizedVectorIndexDefinition{Name: "q", Codec: QuantizedVectorCodecSQ4, Version: 1}},
+		{name: "float16", metric: VectorMetricCosine, q: QuantizedVectorIndexDefinition{Name: "q", Codec: QuantizedVectorCodecFloat16, Version: 1}, wantErr: ErrHybridSearchUnsupported},
 		{name: "rabitq", metric: VectorMetricCosine, q: QuantizedVectorIndexDefinition{Name: "q", Codec: "rabitq_1bit", Version: 1}, wantErr: ErrHybridSearchUnsupported},
 		{name: "brq", metric: VectorMetricCosine, q: QuantizedVectorIndexDefinition{Name: "q", Codec: "brq_1bit", Version: 1}, wantErr: ErrHybridSearchUnsupported},
 		{name: "non_cosine", metric: VectorMetricL2, q: legacy, wantErr: ErrVectorIndexSearchUnavailable},
+		{name: "sq4_non_cosine", metric: VectorMetricL2, q: QuantizedVectorIndexDefinition{Name: "q", Codec: QuantizedVectorCodecSQ4, Version: 1}, wantErr: ErrVectorIndexSearchUnavailable},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1018,5 +1033,263 @@ func TestTypedGraphPublicScalarU8QuantizedRerankReopen(t *testing.T) {
 	docs, err := view.FetchDocumentsForVectorIndexSearchResults(response.Results, DocumentFetchOptions{})
 	if err != nil || len(docs.Results) != 1 || !bytes.Contains(docs.Results[0].Document, []byte("after-reopen")) {
 		t.Fatalf("reopened selected fetch docs=%+v err=%v", docs.Results, err)
+	}
+}
+
+func TestTypedGraphPublicQuantizedRerankPerGranuleAlphaAndSQ4(t *testing.T) {
+	requireTypedGraphPublicServingTest(t)
+	tests := []struct {
+		name           string
+		qdef           QuantizedVectorIndexDefinition
+		wantCodec      string
+		wantConfigHash bool
+	}{
+		{
+			name:           "scalar_u8_per_granule_alpha_max_abs",
+			qdef:           QuantizedVectorIndexDefinition{Name: "embedding.scalar_u8.alpha_max"},
+			wantCodec:      QuantizedVectorCodecScalarU8,
+			wantConfigHash: true,
+		},
+		{
+			name: "scalar_u8_per_granule_alpha_abs_quantile",
+			qdef: QuantizedVectorIndexDefinition{
+				Name:  "embedding.scalar_u8.alpha_q99",
+				Codec: QuantizedVectorCodecScalarU8,
+				ScalarU8Calibration: &ScalarU8CalibrationConfig{
+					Mode:     ScalarU8CalibrationModePerGranuleAlpha,
+					Grouping: ScalarU8CalibrationGroupingStorageLayoutGranule,
+					AlphaPolicy: ScalarU8AlphaPolicy{
+						Name:        ScalarU8AlphaPolicyAbsQuantile,
+						QuantilePPM: ScalarU8AlphaPolicyAbsQuantilePPM999,
+					},
+				},
+			},
+			wantCodec:      QuantizedVectorCodecScalarU8,
+			wantConfigHash: true,
+		},
+		{
+			name:           "sq4_v1",
+			qdef:           QuantizedVectorIndexDefinition{Name: "embedding.sq4.v1", Codec: QuantizedVectorCodecSQ4},
+			wantCodec:      QuantizedVectorCodecSQ4,
+			wantConfigHash: false,
+		},
+		{
+			name: "scalar_u8_explicit_legacy",
+			qdef: QuantizedVectorIndexDefinition{
+				Name:                "embedding.scalar_u8.legacy",
+				Codec:               QuantizedVectorCodecScalarU8,
+				ScalarU8Calibration: &ScalarU8CalibrationConfig{Mode: ScalarU8CalibrationModeLegacy},
+			},
+			wantCodec:      QuantizedVectorCodecScalarU8,
+			wantConfigHash: false,
+		},
+	}
+
+	const numDocs = 24
+	const dims = 8
+	ids := make([][]byte, numDocs)
+	retained := make([][]byte, numDocs)
+	vectors := make([][]float32, numDocs)
+	contents := make([]string, numDocs)
+	users := make([]string, numDocs)
+	paths := make([]string, numDocs)
+	for i := 0; i < numDocs; i++ {
+		ids[i] = []byte(fmt.Sprintf("doc-%02d", i))
+		retained[i] = []byte(fmt.Sprintf(`{"id":"doc-%02d"}`, i))
+		vec := make([]float32, dims)
+		// Place doc-00 at [1,0,...], doc-01 near [0.98, 0.2, ...], and spread others around the unit circle.
+		angle := float64(i) * (math.Pi / float64(numDocs))
+		vec[0] = float32(math.Cos(angle))
+		vec[1] = float32(math.Sin(angle))
+		vec[2] = float32(0.05 * math.Sin(float64(i)*1.3))
+		vectors[i] = vec
+		contents[i] = fmt.Sprintf("content-%02d", i)
+		users[i] = "u"
+		paths[i] = "p"
+	}
+	query := []float32{1, 0, 0, 0, 0, 0, 0, 0}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			meta := typedMinimaCollectionMeta()
+			meta.VectorIndexes[0].QuantizedIndexes = []QuantizedVectorIndexDefinition{tc.qdef}
+			dir, db, col := openTypedMinimaCollectionMeta(t, meta)
+
+			columns := []TypedColumnBatch{
+				{Name: "embedding", Float32Vectors: vectors},
+				{Name: "content", Strings: contents},
+				{Name: "user", Strings: users},
+				{Name: "path", Strings: paths},
+			}
+			if _, _, err := col.InsertTypedBatchWithStats(ids, retained, columns); err != nil {
+				db.Close()
+				t.Fatal(err)
+			}
+			if _, err := col.RebuildVectorIndex("embedding_graph"); err != nil {
+				db.Close()
+				t.Fatal(err)
+			}
+			serving := typedGraphPublicTestOptions()
+			if err := col.EnsureColumnGraphServing(context.Background(), "embedding_graph", serving); errors.Is(err, errColumnVectorGraphSharedPreparedSearchNotEligible) {
+				db.Close()
+				t.Skip("typed shared prepared holder is unavailable on this host")
+			} else if err != nil {
+				db.Close()
+				t.Fatal(err)
+			}
+
+			verifySearch := func(target *Collection, phase string) {
+				var buffer VectorIndexSearchBuffer
+				response, view, err := target.SearchVectorIndexWithBufferReadView(VectorIndexSearchOptions{
+					IndexName:                 "embedding_graph",
+					Query:                     query,
+					QueryMode:                 VectorIndexQueryModeQuantizedRerank,
+					QuantizedIndexName:        tc.qdef.Name,
+					QuantizedRerankCandidates: 12,
+					TopK:                      3,
+					EfSearch:                  16,
+					StatsMode:                 VectorIndexSearchStatsModeProduction,
+				}, &buffer)
+				if err != nil || view == nil {
+					t.Fatalf("%s: quantized rerank failed: response=%+v view=%v err=%v", phase, response, view, err)
+				}
+				defer view.Close()
+				if len(response.Results) != 3 || string(response.Results[0].ID) != "doc-00" || string(response.Results[1].ID) != "doc-01" || string(response.Results[2].ID) != "doc-02" {
+					t.Fatalf("%s: results=%+v want [doc-00 doc-01 doc-02]", phase, response.Results)
+				}
+				if math.Abs(response.Results[0].Score-1.0) > 1e-5 {
+					t.Fatalf("%s: exact rerank top-1 score=%v want ~1.0", phase, response.Results[0].Score)
+				}
+				if response.Stats.SearchRouteQuantizedRerank != 1 || response.Stats.SearchRouteQuantizedOnly != 0 || response.Stats.QuantizedScorerActive != 1 || response.Stats.QuantizedScoreCalls == 0 {
+					t.Fatalf("%s: unexpected stats=%+v", phase, response.Stats)
+				}
+				if response.Stats.ColumnGraphReceipt.QuantizedCodec != tc.wantCodec || response.Stats.ColumnGraphReceipt.QuantizedVersion != 1 || response.Stats.ColumnGraphReceipt.QuantizedIndexName != tc.qdef.Name {
+					t.Fatalf("%s: receipt=%+v want codec=%q name=%q", phase, response.Stats.ColumnGraphReceipt, tc.wantCodec, tc.qdef.Name)
+				}
+				sp := response.Stats.ColumnGraphWork.ScorePlane
+				if !sp.Available || !sp.Completed || sp.QuantizedCodec != tc.wantCodec || sp.QuantizedVersion != 1 || sp.QuantizedIndexName != tc.qdef.Name || sp.QuantizedScoreCalls == 0 {
+					t.Fatalf("%s: scorePlane=%+v", phase, sp)
+				}
+				if tc.wantConfigHash && sp.QuantizedConfigHash == 0 {
+					t.Fatalf("%s: expected non-zero QuantizedConfigHash for per_granule_alpha, got 0", phase)
+				}
+				if !tc.wantConfigHash && sp.QuantizedConfigHash != 0 {
+					t.Fatalf("%s: expected zero QuantizedConfigHash, got %d", phase, sp.QuantizedConfigHash)
+				}
+			}
+
+			verifySearch(col, "initial")
+			if err := db.Checkpoint(); err != nil {
+				db.Close()
+				t.Fatal(err)
+			}
+			if err := db.Close(); err != nil {
+				t.Fatal(err)
+			}
+
+			reopened := openTypedMinimaDB(t, dir)
+			defer reopened.Close()
+			reopenedCol, err := NewCollectionManager(reopened).OpenCollection("minima")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := reopenedCol.EnsureColumnGraphServing(context.Background(), "embedding_graph", serving); err != nil {
+				t.Fatal(err)
+			}
+			verifySearch(reopenedCol, "reopened")
+		})
+	}
+}
+
+func TestTypedGraphQuantizedRerankFailClosedMissingAlphaAndSQ4Asset(t *testing.T) {
+	requireTypedGraphPublicServingTest(t)
+	tests := []struct {
+		name       string
+		qdef       QuantizedVectorIndexDefinition
+		corruptRef func(assets columnVectorGraphQuantizedAssetSet) ColumnAssetRef
+	}{
+		{
+			name: "missing_scalar_u8_alpha_asset",
+			qdef: QuantizedVectorIndexDefinition{Name: "embedding.scalar_u8.alpha"},
+			corruptRef: func(assets columnVectorGraphQuantizedAssetSet) ColumnAssetRef {
+				if !assets.HasAlpha {
+					t.Fatal("expected scalar_u8 per_granule_alpha index to publish an alpha asset")
+				}
+				return assets.Alpha.Ref
+			},
+		},
+		{
+			name: "missing_sq4_codes_asset",
+			qdef: QuantizedVectorIndexDefinition{Name: "embedding.sq4.v1", Codec: QuantizedVectorCodecSQ4},
+			corruptRef: func(assets columnVectorGraphQuantizedAssetSet) ColumnAssetRef {
+				if !assets.HasCodes {
+					t.Fatal("expected sq4 index to publish a codes asset")
+				}
+				return assets.Codes.Ref
+			},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			meta := typedMinimaCollectionMeta()
+			meta.VectorIndexes[0].QuantizedIndexes = []QuantizedVectorIndexDefinition{tc.qdef}
+			_, db, col := openTypedMinimaCollectionMeta(t, meta)
+			defer db.Close()
+
+			ids := [][]byte{[]byte("a"), []byte("b"), []byte("c")}
+			retained := [][]byte{[]byte(`{"id":"a"}`), []byte(`{"id":"b"}`), []byte(`{"id":"c"}`)}
+			columns := []TypedColumnBatch{
+				{Name: "embedding", Float32Vectors: [][]float32{{1, 0, 0, 0, 0, 0, 0, 0}, {0.9, 0.1, 0, 0, 0, 0, 0, 0}, {0, 1, 0, 0, 0, 0, 0, 0}}},
+				{Name: "content", Strings: []string{"a", "b", "c"}},
+				{Name: "user", Strings: []string{"u", "u", "u"}},
+				{Name: "path", Strings: []string{"p", "p", "p"}},
+			}
+			if _, _, err := col.InsertTypedBatchWithStats(ids, retained, columns); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := col.RebuildVectorIndex("embedding_graph"); err != nil {
+				t.Fatal(err)
+			}
+			if err := col.EnsureColumnGraphServing(context.Background(), "embedding_graph", typedGraphPublicTestOptions()); errors.Is(err, errColumnVectorGraphSharedPreparedSearchNotEligible) {
+				t.Skip("typed shared prepared holder is unavailable on this host")
+			} else if err != nil {
+				t.Fatal(err)
+			}
+
+			// Corrupt the target quantized asset file on disk before the first quantized request.
+			coord := col.collectionSchemaCoordinator()
+			pub := coord.typedPublication.Load()
+			if pub == nil || pub.servingBase == nil {
+				t.Fatal("expected admitted servingBase")
+			}
+			assetsByName := columnVectorGraphQuantizedAssetSetsByName(pub.servingBase.view.VectorIndexState, pub.servingBase.view.Catalog.meta.VectorIndexes[0])
+			ref := tc.corruptRef(assetsByName[tc.qdef.Name])
+			assetPath, err := columnAssetSegmentPath(db.ColumnAssetRootDir(), ref)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(assetPath, []byte("corrupt"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+
+			var buffer VectorIndexSearchBuffer
+			resp, view, err := col.SearchVectorIndexWithBufferReadView(VectorIndexSearchOptions{
+				IndexName:                 "embedding_graph",
+				Query:                     columns[0].Float32Vectors[0],
+				QueryMode:                 VectorIndexQueryModeQuantizedRerank,
+				QuantizedIndexName:        tc.qdef.Name,
+				QuantizedRerankCandidates: 3,
+				TopK:                      2,
+				EfSearch:                  3,
+				StatsMode:                 VectorIndexSearchStatsModeProduction,
+			}, &buffer)
+			if view != nil {
+				_ = view.Close()
+			}
+			if !errors.Is(err, ErrVectorIndexSearchUnavailable) || len(resp.Results) != 0 {
+				t.Fatalf("expected fail-closed ErrVectorIndexSearchUnavailable with no fallback results, got resp=%+v err=%v", resp, err)
+			}
+		})
 	}
 }

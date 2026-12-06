@@ -454,7 +454,7 @@ func columnVectorGraphSharedPreparedLegacyScalarU8AssetDescriptors(def VectorInd
 	byName := columnVectorGraphQuantizedAssetSetsByName(state, def)
 	out := make([]columnVectorGraphSharedPreparedLegacyScalarU8AssetDescriptor, 0, columnVectorGraphSharedPreparedLegacyScalarU8AssetDescriptorCount(def))
 	for _, q := range def.QuantizedIndexes {
-		if q.Codec != QuantizedVectorCodecScalarU8 || q.Version != 1 || !scalarU8CalibrationIsLegacy(q) {
+		if !typedGraphQuantizedRerankSupportedDefinition(q) {
 			continue
 		}
 		copied := q
@@ -470,7 +470,7 @@ func columnVectorGraphSharedPreparedLegacyScalarU8AssetDescriptors(def VectorInd
 func columnVectorGraphSharedPreparedLegacyScalarU8AssetDescriptorCount(def VectorIndexDefinition) int {
 	count := 0
 	for _, q := range def.QuantizedIndexes {
-		if q.Codec == QuantizedVectorCodecScalarU8 && q.Version == 1 && scalarU8CalibrationIsLegacy(q) {
+		if typedGraphQuantizedRerankSupportedDefinition(q) {
 			count++
 		}
 	}
@@ -495,9 +495,17 @@ func columnVectorGraphSharedPreparedLegacyScalarU8AssetDescriptorEqual(a, b colu
 
 func columnVectorGraphSharedPreparedLegacyScalarU8AssetStatusReady(status columnVectorGraphQuantizedAssetLoadStatus, descriptor columnVectorGraphSharedPreparedLegacyScalarU8AssetDescriptor) bool {
 	q := descriptor.definition
-	return q.Codec == QuantizedVectorCodecScalarU8 && q.Version == 1 && scalarU8CalibrationIsLegacy(q) &&
-		status.Err == nil && status.Prepared != nil && status.resource != nil && status.ownsResource &&
-		quantizedVectorIndexDefinitionValuesEqual(status.Definition, q) && status.Asset == descriptor.assets.Codes
+	if !typedGraphQuantizedRerankSupportedDefinition(q) {
+		return false
+	}
+	if status.Err != nil || status.Prepared == nil || status.resource == nil || !status.ownsResource ||
+		!quantizedVectorIndexDefinitionValuesEqual(status.Definition, q) || status.Asset != descriptor.assets.Codes {
+		return false
+	}
+	if q.Codec == QuantizedVectorCodecScalarU8 && !scalarU8CalibrationIsLegacy(q) && status.ScalarU8Alpha == nil {
+		return false
+	}
+	return true
 }
 
 // removeLegacyScalarU8AssetEntryLocked removes one terminal failed entry while
@@ -803,8 +811,8 @@ func (c *Collection) requestAndAttachColumnVectorGraphSharedPreparedLegacyScalar
 	if !ok {
 		return fmt.Errorf("%w: column_graph %q quantized index %q is not declared", ErrVectorIndexSearchUnavailable, reader.def.Name, name)
 	}
-	if q.Codec != QuantizedVectorCodecScalarU8 || q.Version != 1 || !scalarU8CalibrationIsLegacy(q) {
-		return fmt.Errorf("%w: %w: column_graph %q quantized index %q must be legacy scalar_u8 v1", ErrVectorIndexSearchUnavailable, errColumnVectorGraphQuantizedAssetInvalid, reader.def.Name, name)
+	if !typedGraphQuantizedRerankSupportedDefinition(q) {
+		return fmt.Errorf("%w: %w: column_graph %q quantized index %q must be scalar_u8 v1 or sq4 v1", ErrVectorIndexSearchUnavailable, errColumnVectorGraphQuantizedAssetInvalid, reader.def.Name, name)
 	}
 	if reader.catalog == nil || reader.catalog.meta.Name == "" || reader.catalog.meta.Name != c.collectionName() || reader.catalog.meta.Options.ColumnStore == nil {
 		return fmt.Errorf("%w: %w: column_graph %q quantized index %q has no matching collection asset authority", ErrVectorIndexSearchUnavailable, errColumnVectorGraphQuantizedAssetStale, reader.def.Name, name)
@@ -845,12 +853,17 @@ func (c *Collection) requestAndAttachColumnVectorGraphSharedPreparedLegacyScalar
 		return fmt.Errorf("%w: %w: column_graph %q quantized index %q requires a live shared prepared holder", ErrVectorIndexSearchUnavailable, errColumnVectorGraphQuantizedAssetClosed, reader.def.Name, name)
 	}
 	descriptor, ok := ref.holder.legacyScalarU8AssetDescriptor(name, q)
-	if !ok || descriptor.definition.Name != name || descriptor.definition.Codec != QuantizedVectorCodecScalarU8 || descriptor.definition.Version != 1 || !scalarU8CalibrationIsLegacy(descriptor.definition) {
+	if !ok || descriptor.definition.Name != name || !typedGraphQuantizedRerankSupportedDefinition(descriptor.definition) {
 		return fmt.Errorf("%w: %w: column_graph %q quantized index %q does not match shared holder declaration", ErrVectorIndexSearchUnavailable, errColumnVectorGraphQuantizedAssetStale, reader.def.Name, name)
 	}
 	wantAssetID := columnVectorGraphQuantizedCodesAssetID(q)
 	if !descriptor.assets.HasCodes || descriptor.assets.Codes.Role != columnVectorIndexStateAssetRoleQuantizedCodes || descriptor.assets.Codes.AssetID != wantAssetID {
-		return fmt.Errorf("%w: %w: column_graph %q quantized index %q has no matching scalar_u8 code-plane identity", ErrVectorIndexSearchUnavailable, errColumnVectorGraphQuantizedAssetMissing, reader.def.Name, name)
+		return fmt.Errorf("%w: %w: column_graph %q quantized index %q has no matching quantized code-plane identity", ErrVectorIndexSearchUnavailable, errColumnVectorGraphQuantizedAssetMissing, reader.def.Name, name)
+	}
+	if q.Codec == QuantizedVectorCodecScalarU8 && !scalarU8CalibrationIsLegacy(q) {
+		if !descriptor.assets.HasAlpha || descriptor.assets.Alpha.Role != columnVectorIndexStateAssetRoleQuantizedAlpha {
+			return fmt.Errorf("%w: %w: column_graph %q quantized index %q has no matching scalar_u8 alpha metadata identity", ErrVectorIndexSearchUnavailable, errColumnVectorGraphQuantizedAssetMissing, reader.def.Name, name)
+		}
 	}
 	access := ref.holder.servingSourceAccess
 	if ref.key.family == columnVectorGraphSharedPreparedSearchKeyServing && (access == nil || access.pool != ref.holder.servingSegments) {

@@ -433,8 +433,13 @@ func (c *Collection) searchTypedGraphServingWithOwner(opts VectorIndexSearchOpti
 	}
 	if receipt.QueryMode == VectorIndexQueryModeQuantizedRerank {
 		receipt.QuantizedIndexName = opts.QuantizedIndexName
-		receipt.QuantizedCodec = QuantizedVectorCodecScalarU8
-		receipt.QuantizedVersion = 1
+		if q, ok := findQuantizedVectorIndex(owner.overlay.base.reader.def, opts.QuantizedIndexName); ok {
+			receipt.QuantizedCodec = q.Codec
+			receipt.QuantizedVersion = uint16(q.Version)
+		} else {
+			receipt.QuantizedCodec = QuantizedVectorCodecScalarU8
+			receipt.QuantizedVersion = 1
+		}
 	}
 	response.Stats.ColumnGraphReceipt = receipt
 	// Preserve the logical pack source diagnostics captured when this exact

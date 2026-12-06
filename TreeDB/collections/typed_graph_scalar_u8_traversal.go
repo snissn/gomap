@@ -37,6 +37,7 @@ type typedGraphScalarU8TraversalOptions struct {
 type typedGraphScalarU8ScorePlane struct {
 	ctx        context.Context
 	base       *columnHNSWPreparedScalarU8ScorePlane
+	sq4        *columnHNSWPreparedSQ4ScorePlane
 	ordinals   []uint32
 	baseRows   int
 	scoreLimit uint64
@@ -50,13 +51,22 @@ func (p *typedGraphScalarU8ScorePlane) prepareForHNSWPreparedTraversal(pack *col
 	if err := p.contextErr(); err != nil {
 		return err
 	}
-	if p == nil || p.base == nil || !p.base.ready || pack == nil || p.baseRows < 0 {
-		return errColumnHNSWPreparedTraversalScorePlaneUnavailable
-	}
-	if len(query) != pack.Header.Dimensions || p.base.scorer.dims != pack.Header.Dimensions || p.base.scorer.codeRows.Rows() != p.baseRows {
+	if p == nil || pack == nil || p.baseRows < 0 {
 		return errColumnHNSWPreparedTraversalScorePlaneUnavailable
 	}
 	if p.ordinals != nil && len(p.ordinals) != pack.Header.Rows {
+		return errColumnHNSWPreparedTraversalScorePlaneUnavailable
+	}
+	if p.sq4 != nil {
+		if !p.sq4.ready || len(query) != pack.Header.Dimensions || p.sq4.scorer.dims != pack.Header.Dimensions || p.sq4.scorer.codeRows.Rows() != p.baseRows {
+			return errColumnHNSWPreparedTraversalScorePlaneUnavailable
+		}
+		return p.sq4.scorer.validatePrepared()
+	}
+	if p.base == nil || !p.base.ready {
+		return errColumnHNSWPreparedTraversalScorePlaneUnavailable
+	}
+	if len(query) != pack.Header.Dimensions || p.base.scorer.dims != pack.Header.Dimensions || p.base.scorer.codeRows.Rows() != p.baseRows {
 		return errColumnHNSWPreparedTraversalScorePlaneUnavailable
 	}
 	return p.base.scorer.validatePrepared()
@@ -72,6 +82,12 @@ func (p *typedGraphScalarU8ScorePlane) scoreOrdinal(ordinal int, scratch *column
 	}
 	if err := p.preflight(stats, 1); err != nil {
 		return 0, err
+	}
+	if p.sq4 != nil {
+		return p.sq4.scorer.scoreOrdinal(int(rowID), scratch, stats)
+	}
+	if p.base == nil || !p.base.ready {
+		return 0, errColumnHNSWPreparedTraversalScorePlaneUnavailable
 	}
 	score, err := p.base.scorer.scoreRowIDPrevalidated(rowID, scratch, stats)
 	if err != nil {
@@ -105,6 +121,13 @@ func (p *typedGraphScalarU8ScorePlane) scoreGreedyBestRowIDsPrevalidated(rowIDs 
 		return best, bestScore, false, err
 	}
 	if p.ordinals == nil {
+		if p.sq4 != nil {
+			newBest, newBestScore, changed, err := p.sq4.scoreGreedyBestRowIDsPrevalidated(mapped, best, bestScore, scratch, stats)
+			if err != nil {
+				return best, bestScore, false, err
+			}
+			return newBest, newBestScore, changed, nil
+		}
 		newBest, newBestScore, changed, err := p.base.scoreGreedyBestRowIDsPrevalidated(mapped, best, bestScore, scratch, stats)
 		if err != nil {
 			return best, bestScore, false, err
@@ -112,7 +135,7 @@ func (p *typedGraphScalarU8ScorePlane) scoreGreedyBestRowIDsPrevalidated(rowIDs 
 		return newBest, newBestScore, changed, nil
 	}
 	scratch.scoreTileScores = ensureColumnVectorGraphNativeFloat64Scratch(scratch.scoreTileScores, len(mapped))
-	scores, err := p.base.scoreRowIDsPrevalidated(mapped, scratch.scoreTileScores, scratch, stats)
+	scores, err := p.scoreBaseRowIDsPrevalidated(mapped, scratch.scoreTileScores, scratch, stats)
 	if err != nil {
 		return best, bestScore, false, err
 	}
@@ -136,6 +159,13 @@ func (p *typedGraphScalarU8ScorePlane) scoreAndPushFrontierVisitedRowIDsPrevalid
 		return 0, err
 	}
 	if p.ordinals == nil {
+		if p.sq4 != nil {
+			n, err := p.sq4.scoreAndPushFrontierVisitedRowIDsPrevalidated(mapped, topK, scratch, stats)
+			if err != nil {
+				return 0, err
+			}
+			return n, nil
+		}
 		n, err := p.base.scoreAndPushFrontierVisitedRowIDsPrevalidated(mapped, topK, scratch, stats)
 		if err != nil {
 			return 0, err
@@ -143,7 +173,7 @@ func (p *typedGraphScalarU8ScorePlane) scoreAndPushFrontierVisitedRowIDsPrevalid
 		return n, nil
 	}
 	scratch.scoreTileScores = ensureColumnVectorGraphNativeFloat64Scratch(scratch.scoreTileScores, len(mapped))
-	scores, err := p.base.scoreRowIDsPrevalidated(mapped, scratch.scoreTileScores, scratch, stats)
+	scores, err := p.scoreBaseRowIDsPrevalidated(mapped, scratch.scoreTileScores, scratch, stats)
 	if err != nil {
 		return 0, err
 	}
@@ -264,14 +294,30 @@ func (p *typedGraphScalarU8ScorePlane) mapRowIDs(rowIDs []uint32, scratch *colum
 	return mapped, nil
 }
 
+func (p *typedGraphScalarU8ScorePlane) scoreBaseRowIDsPrevalidated(rowIDs []uint32, dst []float64, scratch *columnVectorGraphNativeSearchScratch, stats *columnVectorGraphNativeSearchStats) ([]float64, error) {
+	if p == nil {
+		return dst[:0], errColumnHNSWPreparedTraversalScorePlaneUnavailable
+	}
+	if p.sq4 != nil {
+		if !p.sq4.ready {
+			return dst[:0], errColumnHNSWPreparedTraversalScorePlaneUnavailable
+		}
+		return p.sq4.scoreRowIDsPrevalidated(rowIDs, dst, scratch, stats)
+	}
+	if p.base == nil || !p.base.ready {
+		return dst[:0], errColumnHNSWPreparedTraversalScorePlaneUnavailable
+	}
+	return p.base.scoreRowIDsPrevalidated(rowIDs, dst, scratch, stats)
+}
+
 func (p *typedGraphScalarU8ScorePlane) scoreMappedRowIDs(rowIDs []uint32, dst []float64, scratch *columnVectorGraphNativeSearchScratch, stats *columnVectorGraphNativeSearchStats) ([]float64, error) {
-	if p == nil || p.base == nil || !p.base.ready {
+	if p == nil || ((p.base == nil || !p.base.ready) && (p.sq4 == nil || !p.sq4.ready)) {
 		return dst[:0], errColumnHNSWPreparedTraversalScorePlaneUnavailable
 	}
 	if err := p.preflight(stats, len(rowIDs)); err != nil {
 		return dst[:0], err
 	}
-	scores, err := p.base.scoreRowIDsPrevalidated(rowIDs, dst, scratch, stats)
+	scores, err := p.scoreBaseRowIDsPrevalidated(rowIDs, dst, scratch, stats)
 	if err != nil {
 		return dst[:0], err
 	}
@@ -338,8 +384,8 @@ func (v *typedGraphOverlaySearch) searchScalarU8PreparedCandidatesWithContext(ct
 		return nil, setupStats, ErrVectorIndexSnapshotMismatch
 	}
 	qdef, qdefOK := findQuantizedVectorIndex(reader.def, opts.QuantizedIndexName)
-	if !qdefOK || qdef.Codec != QuantizedVectorCodecScalarU8 || qdef.Version != 1 || !scalarU8CalibrationIsLegacy(qdef) {
-		return nil, setupStats, fmt.Errorf("%w: %w: typed scalar_u8 candidate collection requires legacy scalar_u8 v1 index %q", ErrVectorIndexSearchUnavailable, errColumnVectorGraphQuantizedAssetInvalid, opts.QuantizedIndexName)
+	if !qdefOK || !typedGraphQuantizedRerankSupportedDefinition(qdef) {
+		return nil, setupStats, fmt.Errorf("%w: %w: typed quantized candidate collection requires scalar_u8 v1 or sq4 v1 index %q", ErrVectorIndexSearchUnavailable, errColumnVectorGraphQuantizedAssetInvalid, opts.QuantizedIndexName)
 	}
 	if len(query) != reader.def.Dimensions {
 		return nil, setupStats, errColumnVectorGraphNativeSearchQueryDimensionMismatch
@@ -359,13 +405,27 @@ func (v *typedGraphOverlaySearch) searchScalarU8PreparedCandidatesWithContext(ct
 	// Validate and encode the selected code plane once even for an empty typed
 	// domain so a stale/corrupt requested asset cannot be hidden by a shortcut.
 	scratch.preparedScalarU8Plane.ready = false
-	scorer, err := reader.prepareScalarU8QuantizedScorer(columnVectorGraphNativeSearchQueryModeQuantizedOnly, opts.QuantizedIndexName, query, queryInvNorm, scratch)
-	if err != nil {
-		recordColumnVectorGraphQuantizedAssetErrorStats(&setupStats, err)
-		return nil, setupStats, err
+	scratch.preparedSQ4Plane.ready = false
+	switch qdef.Codec {
+	case QuantizedVectorCodecScalarU8:
+		scorer, err := reader.prepareScalarU8QuantizedScorer(columnVectorGraphNativeSearchQueryModeQuantizedOnly, opts.QuantizedIndexName, query, queryInvNorm, scratch)
+		if err != nil {
+			recordColumnVectorGraphQuantizedAssetErrorStats(&setupStats, err)
+			return nil, setupStats, err
+		}
+		scratch.preparedScalarU8Plane.scorer = scorer
+		scratch.preparedScalarU8Plane.ready = true
+	case QuantizedVectorCodecSQ4:
+		scorer, err := reader.prepareSQ4QuantizedScorer(columnVectorGraphNativeSearchQueryModeQuantizedOnly, opts.QuantizedIndexName, query, queryInvNorm, scratch)
+		if err != nil {
+			recordColumnVectorGraphQuantizedAssetErrorStats(&setupStats, err)
+			return nil, setupStats, err
+		}
+		scratch.preparedSQ4Plane.scorer = scorer
+		scratch.preparedSQ4Plane.ready = true
+	default:
+		return nil, setupStats, fmt.Errorf("%w: %w: typed quantized candidate collection requires scalar_u8 v1 or sq4 v1 index %q", ErrVectorIndexSearchUnavailable, errColumnVectorGraphQuantizedAssetInvalid, opts.QuantizedIndexName)
 	}
-	scratch.preparedScalarU8Plane.scorer = scorer
-	scratch.preparedScalarU8Plane.ready = true
 	setupStats.QuantizedScorerActive = 1
 	if reader.preparedSearch != nil && reader.preparedSearch.ready() {
 		setupStats.PreparedGraphSearchViews = 1
@@ -383,7 +443,11 @@ func (v *typedGraphOverlaySearch) searchScalarU8PreparedCandidatesWithContext(ct
 		admission = &scratch.typedScalarU8Admission
 	}
 	plane := &scratch.typedScalarU8Plane
-	*plane = typedGraphScalarU8ScorePlane{ctx: ctx, base: &scratch.preparedScalarU8Plane, baseRows: baseRows, scoreLimit: uint64(opts.ScoreBudget)}
+	if qdef.Codec == QuantizedVectorCodecSQ4 {
+		*plane = typedGraphScalarU8ScorePlane{ctx: ctx, sq4: &scratch.preparedSQ4Plane, baseRows: baseRows, scoreLimit: uint64(opts.ScoreBudget)}
+	} else {
+		*plane = typedGraphScalarU8ScorePlane{ctx: ctx, base: &scratch.preparedScalarU8Plane, baseRows: baseRows, scoreLimit: uint64(opts.ScoreBudget)}
+	}
 	var navigation *typedGraphFilterNavigation
 	if plan != nil {
 		baseFilter := plan.borrowedBaseFilter

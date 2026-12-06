@@ -673,10 +673,15 @@ func validateDenseTypedNormalizedVectorSearchRoute(response collections.VectorIn
 func validateDenseTypedQuantizedVectorSearchRouteLean(response collections.VectorIndexSearchResponse, req DenseVectorSearchRequest, info IndexInfo) error {
 	stats := response.Stats
 	receipt := stats.ColumnGraphReceipt
-	if receipt.QuantizedIndexName != req.QuantizedIndexName || receipt.QuantizedCodec != collections.QuantizedVectorCodecScalarU8 || receipt.QuantizedVersion != 1 || stats.SearchRouteQuantizedRerank != 1 || stats.SearchRouteQuantizedOnly != 0 {
+	supportedCodec := receipt.QuantizedCodec == collections.QuantizedVectorCodecScalarU8 || receipt.QuantizedCodec == collections.QuantizedVectorCodecSQ4
+	if receipt.QuantizedIndexName != req.QuantizedIndexName || !supportedCodec || receipt.QuantizedVersion != 1 || stats.SearchRouteQuantizedRerank != 1 || stats.SearchRouteQuantizedOnly != 0 {
 		return serviceError(CodeIndexUnavailable, "typed quantized dense search route identity does not match the request")
 	}
-	wantCodeBytes, ok := denseUint64Product(stats.QuantizedScoreCalls, uint64(info.Dimension))
+	bytesPerRow := uint64(info.Dimension)
+	if receipt.QuantizedCodec == collections.QuantizedVectorCodecSQ4 {
+		bytesPerRow = uint64((info.Dimension + 1) / 2)
+	}
+	wantCodeBytes, ok := denseUint64Product(stats.QuantizedScoreCalls, bytesPerRow)
 	if !ok || stats.QuantizedCodeBytesRead != wantCodeBytes {
 		return serviceError(CodeIndexUnavailable, "typed quantized dense search code-byte accounting is invalid")
 	}
@@ -800,7 +805,11 @@ func validateDenseSearchRouteIdentity(identity DenseSearchRouteIdentity, req Den
 		(resultCount != 0 && identity.FP32ScoreCalls == 0) || identity.PackedScoreCandidates > identity.FP32ScoreCalls {
 		return serviceError(CodeIndexUnavailable, "typed dense search route identity has invalid FP32 byte accounting")
 	}
-	wantCodeBytes, ok := denseUint64Product(identity.QuantizedScoreCalls, uint64(info.Dimension))
+	bytesPerRow := uint64(info.Dimension)
+	if identity.QuantizedCodec == collections.QuantizedVectorCodecSQ4 {
+		bytesPerRow = uint64((info.Dimension + 1) / 2)
+	}
+	wantCodeBytes, ok := denseUint64Product(identity.QuantizedScoreCalls, bytesPerRow)
 	if !ok || identity.QuantizedCodeBytesRead != wantCodeBytes {
 		return serviceError(CodeIndexUnavailable, "typed dense search route identity has invalid quantized byte accounting")
 	}
@@ -831,7 +840,8 @@ func validateDenseTypedQuantizedVectorSearchRoute(response collections.VectorInd
 	if serviceGeneration == 0 || proof.Snapshot.SchemaGeneration > serviceGeneration {
 		return serviceError(CodeIndexUnavailable, "typed quantized dense search snapshot exceeds the admitted service generation")
 	}
-	if proof.QuantizedIndexName != req.QuantizedIndexName || proof.QuantizedCodec != collections.QuantizedVectorCodecScalarU8 || proof.QuantizedVersion != 1 || proof.RequestedTopK != uint64(req.TopK) || proof.RequestedEFSearch != uint64(req.EfSearch) || proof.RequestedRerankCandidates != uint64(req.QuantizedRerankCandidates) {
+	supportedCodec := proof.QuantizedCodec == collections.QuantizedVectorCodecScalarU8 || proof.QuantizedCodec == collections.QuantizedVectorCodecSQ4
+	if proof.QuantizedIndexName != req.QuantizedIndexName || !supportedCodec || proof.QuantizedVersion != 1 || proof.RequestedTopK != uint64(req.TopK) || proof.RequestedEFSearch != uint64(req.EfSearch) || proof.RequestedRerankCandidates != uint64(req.QuantizedRerankCandidates) {
 		return serviceError(CodeIndexUnavailable, "typed quantized dense search score-plane proof does not match the request")
 	}
 	resolvedEFSearch := req.EfSearch
