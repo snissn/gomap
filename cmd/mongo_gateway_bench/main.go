@@ -129,6 +129,8 @@ type config struct {
 	Tier1Ops                                      int
 	Tier2Phases                                   []string
 	Tier2Ops                                      int
+	WaveDPhases                                   bool
+	WaveDOps                                      int
 	Timeout                                       time.Duration
 	PhaseMaxDuration                              time.Duration
 	PhaseMinOps                                   int
@@ -704,6 +706,8 @@ func parseConfig(args []string) (config, error) {
 	var tier2PhasesRaw string
 	fs.StringVar(&tier2PhasesRaw, "tier2-phases", "", "comma-separated Tier 2 query predicate benchmark phases (baseline, all, or specific phase names)")
 	fs.IntVar(&cfg.Tier2Ops, "tier2-ops", 500, "operations per Tier 2 query predicate benchmark phase when -tier2-phases is set")
+	fs.BoolVar(&cfg.WaveDPhases, "wave-d-phases", false, "run Wave D end-to-end transaction, retryable-write replay, and change-stream benchmark phases")
+	fs.IntVar(&cfg.WaveDOps, "wave-d-ops", 500, "operations per Wave D benchmark phase when -wave-d-phases is set")
 	fs.DurationVar(&cfg.Timeout, "timeout", 10*time.Minute, "overall benchmark timeout")
 	fs.DurationVar(&cfg.PhaseMaxDuration, "phase-max-duration", 0, "soft wall-clock cap for steady-state non-load RPC phases (0 disables)")
 	fs.IntVar(&cfg.PhaseMinOps, "phase-min-ops", 1000, "minimum completed operations before -phase-max-duration stops a phase")
@@ -756,6 +760,9 @@ func parseConfig(args []string) (config, error) {
 	if cfg.Tier2Ops < 0 {
 		return config{}, errors.New("-tier2-ops must be >= 0")
 	}
+	if cfg.WaveDOps < 0 {
+		return config{}, errors.New("-wave-d-ops must be >= 0")
+	}
 	mongoWriteConcern, err := parseMongoWriteConcern(cfg.MongoWriteConcern)
 	if err != nil {
 		return config{}, err
@@ -777,6 +784,9 @@ func parseConfig(args []string) (config, error) {
 		if !seenFlags["treedb-document-format"] {
 			treeDBDocumentFormat = string(collections.DocumentFormatBSON)
 		}
+	}
+	if cfg.Target == "treedb" && cfg.WaveDPhases && !seenFlags["treedb-document-format"] {
+		treeDBDocumentFormat = string(collections.DocumentFormatBSON)
 	}
 	if cfg.Target != "treedb" && cfg.TreeDBCommandWAL {
 		return config{}, errors.New("treedb-command-wal is only supported with -target treedb")
@@ -2570,6 +2580,14 @@ func runBenchmark(ctx context.Context, cfg config, target *benchTarget, profiler
 			return nil, err
 		}
 		result.Phases = append(result.Phases, tier2Results...)
+	}
+
+	if cfg.WaveDPhases {
+		waveDResults, err := runWaveDBenchmarkPhases(ctx, cfg, target, profiler, db)
+		if err != nil {
+			return nil, err
+		}
+		result.Phases = append(result.Phases, waveDResults...)
 	}
 
 	if cfg.Deletes > 0 {
@@ -8248,7 +8266,7 @@ func isBudgetedBenchmarkPhase(name string) bool {
 	if strings.HasPrefix(name, "concurrent_") && !strings.HasPrefix(name, "concurrent_ping_") {
 		return true
 	}
-	if strings.HasPrefix(name, "tier1_") || strings.HasPrefix(name, "tier2_") {
+	if strings.HasPrefix(name, "tier1_") || strings.HasPrefix(name, "tier2_") || strings.HasPrefix(name, "wave_d_") {
 		return true
 	}
 	return false

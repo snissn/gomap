@@ -138,12 +138,8 @@ func buildRows() []Row {
 		add(adjacent("page.MetaPageBody."+entry.field, "meta-page scalar", "page-file publication scalar", entry.issue, "owned by page/meta publication ordering rather than an external resource token"))
 	}
 	add(active("page.MetaPageBody.AppliedCommandLSN", "meta-page scalar", "command-WAL applied-prefix publication scalar", "root/meta publication", "selected meta-page generation", "contiguous applied command-LSN prefix", "page file", "finalizeCommit command-WAL coverage validation", "V2 recovery starts at the selected applied prefix and rejects holes through the durable horizon", "page/meta lifecycle plus covered command-WAL retention"))
-	for _, field := range []string{"ActiveSlabID", "ActiveSlabTail"} {
-		add(quarantined("page.MetaPageBody."+field, "legacy meta-page scalar", "removed legacy value-store namespace", "#3677", "TreeDB no longer has the legacy value-store path; these format fields are decoded only for compatibility"))
-	}
 	add(adjacent("collections.CollectionRoot", "named collection root", "index/value-log transitive closure", "#3679", "named roots are page-index authority, not external resource kinds"))
 	add(adjacent("collections.VectorNativeRoot", "native vector root", "index/value-log transitive closure", "#3679", "native vector state is stored in named roots and value-log closure, not vector sidecar files"))
-	add(nonAuthoritative("collections.LegacyVectorSidecar", "legacy vector sidecar", "rebuildable exact-search cache", "#3677", "legacy vector sidecars are validated accelerators with exact-search fallback and never select recovery state"))
 
 	return rows
 }

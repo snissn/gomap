@@ -72,8 +72,16 @@ func TestVlogCompressionSelector_ExplorationProbesDictWhenAvailable(t *testing.T
 	if !probe {
 		t.Fatalf("expected exploration probe with dict available")
 	}
-	if mode != vlogWriteDict {
+	if !isVlogWriteDictMode(mode) {
 		t.Fatalf("expected dict exploration probe, got %v", mode)
+	}
+	// After observing the first dict candidate, the next exploration probe should
+	// explore the other dict candidate (ZSTD-dict vs LZ4-dict).
+	s.observe(mode, valuelog.BlockCodecLZ4, 1024, 420, 800, true)
+	s.exploreRemaining = 64
+	mode2, _, probe2 := s.choose(true, 512, 512)
+	if !probe2 || !isVlogWriteDictMode(mode2) || mode2 == mode {
+		t.Fatalf("expected second dict exploration probe for alternate dict codec, got mode=%v probe=%v (first=%v)", mode2, probe2, mode)
 	}
 }
 

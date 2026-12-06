@@ -199,6 +199,20 @@ jobs:
             xargs go test -trimpath -json -timeout 30m -p 1 < "$tmp_dir/shard.txt" | tee treedb-test.jsonl
           fi
 
+      - name: Run bounded storagefuzz native fuzz and stress sweep (Linux)
+        if: ${{ runner.os == 'Linux' && matrix.shard == 1 }}
+        working-directory: TreeDB
+        shell: bash
+        env:
+          GOWORK: "off"
+          GOMEMLIMIT: 4GiB
+          GOMAXPROCS: 2
+          TREEDB_STORAGEFUZZ_STRESS: "1"
+        run: |
+          set -euo pipefail
+          go test -trimpath -count=1 -timeout 10m -run '^TestStorage(CutMatrix|ProcessKill)$' ./internal/storagefuzz
+          go test -trimpath -run '^$' -fuzz '^FuzzStorageKV$' -parallel=1 -fuzztime=10s -fuzzminimizetime=5s ./internal/storagefuzz
+
       - name: Summarize test timings
         if: always()
         working-directory: TreeDB
@@ -403,6 +417,19 @@ jobs:
           GOMAXPROCS: 2
         run: |
           go test -trimpath -json -mod=readonly -tags=treedb_test -race -p 1 -count=1 -timeout=540s ./mvcc -run '^TestCommitAtPrimaryOnlyRetainsActualDataGeneration$' | tee -a treedb-race.jsonl
+
+      - name: Run storagefuzz -race stress (Linux)
+        if: ${{ matrix.shard == 1 }}
+        timeout-minutes: 10
+        working-directory: TreeDB
+        shell: bash
+        env:
+          GOWORK: "off"
+          GOMEMLIMIT: 4GiB
+          GOMAXPROCS: 2
+          TREEDB_STORAGEFUZZ_STRESS: "1"
+        run: |
+          go test -trimpath -json -race -p 1 -count=1 -timeout 8m ./internal/storagefuzz -run '^TestStorageRaceStress$' | tee -a treedb-race.jsonl
 
       - name: Summarize race timing
         if: always()

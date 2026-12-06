@@ -680,16 +680,7 @@ func acquireColumnVectorGraphTypedColumnDenseVectorValuesAtRoot(rootDir string, 
 	}
 	scope := mappedresource.Scope{Kind: mappedresource.ScopeColumnPartReader, ID: columnVectorGraphTypedColumnVectorScopeID, Collection: collection, Namespace: ref.Namespace, Generation: ref.Generation, Reason: "column_graph typed-column vector source"}
 	opts := mappedresource.AcquireOptions{Reason: "column_graph typed-column dense vector section", ValidationMode: mappedresource.ValidationVerify, PreferMapped: true, AllowHeapCopy: true}
-	var handle *mappedresource.Handle
-	if access != nil {
-		handle, err = access.acquireRange(nil, rootDir, ref, manager, key, scope, opts)
-	} else {
-		path, pathErr := columnAssetSegmentPath(rootDir, ref)
-		if pathErr != nil {
-			return nil, nil, columnVectorGraphTypedColumnVectorOutcomeUnknown, "", pathErr
-		}
-		handle, err = manager.AcquireFileRange(key, scope, path, opts)
-	}
+	handle, err := acquireColumnVectorGraphSectionHandle(rootDir, ref, key.Offset, key.Length, manager, key, scope, opts, access)
 	if err != nil {
 		return nil, nil, columnVectorGraphTypedColumnVectorOutcomeUnknown, "", err
 	}

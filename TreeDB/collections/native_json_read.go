@@ -29,16 +29,17 @@ type NativeJSONRead struct {
 	collection      *nativeCollectionState
 	// engine borrows the resolved immutable catalog from capture or privateEngine.
 	// Only private successor preparation may produce mutation/publication state.
-	engine             *nativeEngineVersion
-	privateEngine      *nativeEngineVersion
-	scratch            *nativeDomainReadScratch
-	scratchLease       *memtable.COWExternalLease
-	templateCache      map[uint64]*templateV1Template
-	templateCacheLease *memtable.COWExternalLease
-	templateCacheBytes uint64
-	lease              *memtable.COWExternalLease
-	failure            error
-	oneShot            bool
+	engine                     *nativeEngineVersion
+	privateEngine              *nativeEngineVersion
+	scratch                    *nativeDomainReadScratch
+	scratchLease               *memtable.COWExternalLease
+	templateCache              map[uint64]*templateV1Template
+	templateCacheLease         *memtable.COWExternalLease
+	templateCacheBytes         uint64
+	templateCacheRetainedBytes uint64
+	lease                      *memtable.COWExternalLease
+	failure                    error
+	oneShot                    bool
 }
 
 type nativePhysicalEntryIntoReader interface {
@@ -583,6 +584,7 @@ func (r *NativeJSONRead) detachTemplateCache() *memtable.COWExternalLease {
 	r.templateCacheLease = nil
 	r.templateCache = nil
 	r.templateCacheBytes = 0
+	r.templateCacheRetainedBytes = 0
 	return lease
 }
 

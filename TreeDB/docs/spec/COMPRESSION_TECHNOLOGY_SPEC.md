@@ -786,6 +786,34 @@ Decompression reads the key id and nonce, validates that the encrypted body
 has exactly `uncompressed_size + 16` bytes, then authenticates and decrypts
 with OpenSSL EVP. s390x uses AES-GCM compatibility paths.
 
+#### TreeDB Tier-3 Storage Frame Cipher (`FrameFlagEncrypted`)
+
+TreeDB implements compress-then-encrypt AEAD framing across append-only and
+immutable storage segments via `TreeDB/internal/crypto.FrameCipher` (AES-256-GCM
+over a caller-supplied `EncryptionKeyRing`):
+
+- **Value log (`TreeDB/internal/valuelog`)**: `FrameFlagEncrypted = 1 << 1`
+  composes with `FrameFlagCompressed = 1 << 0`. Writers compress first and then
+  seal the frame payload as `[key_id(uint32 LE) || nonce(12B CSPRNG) || ciphertext || tag(16B)]`
+  with AEAD AAD bound to `("vlog", file_id, frame_offset, key_id)`. Readers
+  bypass zero-copy `mmap` value-slice views when `FrameFlagEncrypted` is set,
+  decrypting into a pooled/caller scratch buffer before decompression.
+- **Commit log WAL (`TreeDB/internal/commitlog`)**: `segmentFlagEncrypted = 1 << 30`
+  in the 32-bit segment length field composes with `segmentFlagCompressed = 1 << 31`,
+  binding AAD to `("wal\x00", lane_id, segment_id, offset, key_id)`.
+- **Column assets (`TreeDB/collections`)**: encrypted `.tca` blocks use a 5-byte
+  `TCAE\x01` envelope prefix followed by the sealed AEAD frame, binding AAD to
+  `("tca\x00", asset_id, block_offset, key_id)`.
+- **Zero-overhead disabled path & fail-closed recovery**: when `EncryptionKeyRing`
+  is `nil`, all write/read/mmap paths skip encryption with zero extra allocations.
+  Reading an encrypted frame without a configured key ring or with a wrong/missing
+  key fails closed with typed errors (`ErrMissingKeyRing`, `ErrKeyNotFound`,
+  `ErrAuthFailed`).
+- **Lazy DEK rotation**: `EncryptionKeyRing` serves an active write `key_id` plus
+  historical read keys; `ValueLogRewriteOnline` / full segment rewrite re-encrypts
+  live frames under the active `key_id`, and `ValueLogGC` reclaims evacuated
+  old-key segments.
+
 ## 6. Native Read and Write Buffers
 
 `CompressedWriteBuffer` accumulates uncompressed bytes until it flushes a

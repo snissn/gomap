@@ -303,7 +303,7 @@ func TestCOWRecordRefusesLimitsMalformedAndEncodings(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, mutate := range []func([]byte){
-		func(b []byte) { b[0] = 99 }, func(b []byte) { b[1] = 2 }, func(b []byte) { b[2] = 0 },
+		func(b []byte) { b[0] = 99 }, func(b []byte) { b[1] = 4 }, func(b []byte) { b[2] = 0 },
 		func(b []byte) { b[FrameHeaderSize] = 0 },
 		func(b []byte) { binary.LittleEndian.PutUint32(b[FrameHeaderSize+16:], 1) },
 		func(b []byte) { binary.LittleEndian.PutUint32(b[FrameHeaderSize+20:], 20) },

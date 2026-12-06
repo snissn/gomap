@@ -113,6 +113,8 @@ const (
 	SectionTextIndexDefinition            SectionID = 153
 	SectionRetryWriteKey                  SectionID = 154
 	SectionTier1Payload                   SectionID = 155
+	SectionTxnPayload                     SectionID = 156
+	SectionWatchPayload                   SectionID = 157
 )
 
 type CommandID uint64
@@ -172,6 +174,15 @@ const (
 	CommandDistinct                  CommandID = 79
 	CommandEndRetrySessions          CommandID = 80
 	CommandRenameCollection          CommandID = 81
+	CommandBeginTxn                  CommandID = 82
+	CommandTxnGet                    CommandID = 83
+	CommandTxnPut                    CommandID = 84
+	CommandTxnDelete                 CommandID = 85
+	CommandTxnCommit                 CommandID = 86
+	CommandTxnAbort                  CommandID = 87
+	CommandWatchOpen                 CommandID = 88
+	CommandWatchNext                 CommandID = 89
+	CommandWatchClose                CommandID = 90
 )
 
 type DocumentFormat uint64
