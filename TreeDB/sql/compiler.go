@@ -1300,6 +1300,8 @@ func (c *selectCompiler) evalStaticValue(e Expr) (query.Value, error) {
 	}
 }
 
+const maxSQLCharTypmod = 10485760
+
 // normalizeCastTargetType maps PostgreSQL and SQL cast target type names onto
 // canonical TreeDB/query CAST target types while preserving and validating
 // type modifiers (VARCHAR(N), CHAR(N), NUMERIC(P,S)).
@@ -1366,16 +1368,16 @@ func normalizeCastTargetType(raw string) (string, error) {
 		if len(mods) == 0 {
 			return "TEXT", nil
 		}
-		if len(mods) != 1 || mods[0] < 1 {
-			return "", fmt.Errorf("%w: length for type %s must be at least 1", ErrSyntax, base)
+		if len(mods) != 1 || mods[0] < 1 || mods[0] > maxSQLCharTypmod {
+			return "", fmt.Errorf("%w: length for type %s must be between 1 and %d", ErrSyntax, base, maxSQLCharTypmod)
 		}
 		return fmt.Sprintf("VARCHAR(%d)", mods[0]), nil
 	case "CHAR", "CHARACTER", "BPCHAR":
 		if len(mods) == 0 {
 			return "TEXT", nil
 		}
-		if len(mods) != 1 || mods[0] < 1 {
-			return "", fmt.Errorf("%w: length for type %s must be at least 1", ErrSyntax, base)
+		if len(mods) != 1 || mods[0] < 1 || mods[0] > maxSQLCharTypmod {
+			return "", fmt.Errorf("%w: length for type %s must be between 1 and %d", ErrSyntax, base, maxSQLCharTypmod)
 		}
 		return fmt.Sprintf("CHAR(%d)", mods[0]), nil
 	case "TIME", "TIME WITH TIME ZONE", "TIME WITHOUT TIME ZONE",
