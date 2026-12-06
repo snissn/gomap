@@ -2843,4 +2843,17 @@ func TestQueryReadyDirectGroupInt64AndPred1ParallelParity(t *testing.T) {
 	if len(gotCancel.Groups) != 1 || gotCancel.Groups[0].Int64 != 1 {
 		t.Fatalf("cancelling sum got %+v want [{g0 1}]", gotCancel.Groups)
 	}
+
+	// Cancelling part prefix that overflows serially: [MaxInt64] in part 0, [1, -1] in part 1
+	// Must fall back to serial and return ErrQueryReadyInt64SumOverflow identically to GOMAXPROCS=1.
+	opPrefixOvf := buildOp(QueryReadyOperatorGroupSumInt64, 1, false,
+		[][]int64{{math.MaxInt64}, {1, -1}},
+		[][]int{{0}, {0, 0}},
+		nil)
+	if _, ok := opPrefixOvf.runDirectGroupInt64Parallel(QueryReadyExecutionStats{}, 2); ok {
+		t.Fatalf("expected ok=false fallback on cancelling-prefix overflow")
+	}
+	if _, err := opPrefixOvf.runDirect(QueryReadyExecutionStats{}); !errors.Is(err, ErrQueryReadyInt64SumOverflow) {
+		t.Fatalf("cancelling-prefix overflow got err=%v want ErrQueryReadyInt64SumOverflow", err)
+	}
 }

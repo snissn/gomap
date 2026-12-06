@@ -4932,6 +4932,7 @@ func (r *QueryReadyOperator) runDirectGroupInt64Parallel(stats QueryReadyExecuti
 
 	started := time.Now()
 	workerVals := make([][]int64, workers)
+	workerNeg := make([][]int64, workers)
 	workerSeen := make([][]uint64, workers)
 	workerErrs := make([]error, workers)
 	workerCodes := make([]int, workers)
@@ -4944,6 +4945,10 @@ func (r *QueryReadyOperator) runDirectGroupInt64Parallel(stats QueryReadyExecuti
 			defer wg.Done()
 		}
 		localVals := make([]int64, groups)
+		var localNeg []int64
+		if kind == QueryReadyOperatorGroupSumInt64 {
+			localNeg = make([]int64, groups)
+		}
 		localSeen := make([]uint64, seenWords)
 		translated := 0
 		matched := 0
@@ -4965,6 +4970,7 @@ func (r *QueryReadyOperator) runDirectGroupInt64Parallel(stats QueryReadyExecuti
 			if groupCol.codeWidth == 1 {
 				gVals := groupCol.values[:rows]
 				var pAcc [256]int64
+				var pNeg [256]int64
 				var pCnt [256]int
 				switch kind {
 				case QueryReadyOperatorGroupSumInt64:
@@ -4972,13 +4978,21 @@ func (r *QueryReadyOperator) runDirectGroupInt64Parallel(stats QueryReadyExecuti
 						for i := 0; i < rows; i++ {
 							c := gVals[i]
 							v := int64(binary.LittleEndian.Uint64(vBytes[i*8:]))
-							prev := pAcc[c]
-							next := prev + v
-							if ((prev ^ next) & (v ^ next)) < 0 {
-								workerErrs[worker] = ErrQueryReadyInt64SumOverflow
-								return
+							if v >= 0 {
+								next := pAcc[c] + v
+								if next < 0 {
+									workerErrs[worker] = ErrQueryReadyInt64SumOverflow
+									return
+								}
+								pAcc[c] = next
+							} else {
+								next := pNeg[c] + v
+								if next > 0 {
+									workerErrs[worker] = ErrQueryReadyInt64SumOverflow
+									return
+								}
+								pNeg[c] = next
 							}
-							pAcc[c] = next
 							pCnt[c]++
 						}
 						matched += rows
@@ -4989,13 +5003,21 @@ func (r *QueryReadyOperator) runDirectGroupInt64Parallel(stats QueryReadyExecuti
 							}
 							c := gVals[i]
 							v := int64(binary.LittleEndian.Uint64(vBytes[i*8:]))
-							prev := pAcc[c]
-							next := prev + v
-							if ((prev ^ next) & (v ^ next)) < 0 {
-								workerErrs[worker] = ErrQueryReadyInt64SumOverflow
-								return
+							if v >= 0 {
+								next := pAcc[c] + v
+								if next < 0 {
+									workerErrs[worker] = ErrQueryReadyInt64SumOverflow
+									return
+								}
+								pAcc[c] = next
+							} else {
+								next := pNeg[c] + v
+								if next > 0 {
+									workerErrs[worker] = ErrQueryReadyInt64SumOverflow
+									return
+								}
+								pNeg[c] = next
 							}
-							pAcc[c] = next
 							pCnt[c]++
 							matched++
 						}
@@ -5072,16 +5094,21 @@ func (r *QueryReadyOperator) runDirectGroupInt64Parallel(stats QueryReadyExecuti
 					v := pAcc[code]
 					if localSeen[wIdx]&bit == 0 {
 						localVals[g] = v
+						if kind == QueryReadyOperatorGroupSumInt64 {
+							localNeg[g] = pNeg[code]
+						}
 						localSeen[wIdx] |= bit
 					} else {
 						switch kind {
 						case QueryReadyOperatorGroupSumInt64:
-							next, ok := addCheckedInt64(localVals[g], v)
-							if !ok {
+							nextPos, okP := addCheckedInt64(localVals[g], v)
+							nextNeg, okN := addCheckedInt64(localNeg[g], pNeg[code])
+							if !okP || !okN {
 								workerErrs[worker] = ErrQueryReadyInt64SumOverflow
 								return
 							}
-							localVals[g] = next
+							localVals[g] = nextPos
+							localNeg[g] = nextNeg
 						case QueryReadyOperatorGroupMaxInt64:
 							if v > localVals[g] {
 								localVals[g] = v
@@ -5108,18 +5135,28 @@ func (r *QueryReadyOperator) runDirectGroupInt64Parallel(stats QueryReadyExecuti
 					translated++
 					v := int64(binary.LittleEndian.Uint64(vBytes[i*8:]))
 					wIdx, bit := g>>6, uint64(1)<<uint(g&63)
-					if localSeen[wIdx]&bit == 0 {
-						localVals[g] = v
+					if kind == QueryReadyOperatorGroupSumInt64 {
 						localSeen[wIdx] |= bit
-					} else {
-						switch kind {
-						case QueryReadyOperatorGroupSumInt64:
+						if v >= 0 {
 							next, ok := addCheckedInt64(localVals[g], v)
 							if !ok {
 								workerErrs[worker] = ErrQueryReadyInt64SumOverflow
 								return
 							}
 							localVals[g] = next
+						} else {
+							next, ok := addCheckedInt64(localNeg[g], v)
+							if !ok {
+								workerErrs[worker] = ErrQueryReadyInt64SumOverflow
+								return
+							}
+							localNeg[g] = next
+						}
+					} else if localSeen[wIdx]&bit == 0 {
+						localVals[g] = v
+						localSeen[wIdx] |= bit
+					} else {
+						switch kind {
 						case QueryReadyOperatorGroupMaxInt64:
 							if v > localVals[g] {
 								localVals[g] = v
@@ -5134,6 +5171,7 @@ func (r *QueryReadyOperator) runDirectGroupInt64Parallel(stats QueryReadyExecuti
 			}
 		}
 		workerVals[worker] = localVals
+		workerNeg[worker] = localNeg
 		workerSeen[worker] = localSeen
 		workerCodes[worker] = translated
 		workerMatched[worker] = matched
@@ -5145,6 +5183,10 @@ func (r *QueryReadyOperator) runDirectGroupInt64Parallel(stats QueryReadyExecuti
 	runWorker(0)
 	wg.Wait()
 	elapsed := time.Since(started).Nanoseconds()
+	var mergedNeg []int64
+	if kind == QueryReadyOperatorGroupSumInt64 {
+		mergedNeg = make([]int64, groups)
+	}
 	for w := range workerErrs {
 		if errors.Is(workerErrs[w], ErrQueryReadyInt64SumOverflow) {
 			clear(r.int64Values)
@@ -5155,6 +5197,7 @@ func (r *QueryReadyOperator) runDirectGroupInt64Parallel(stats QueryReadyExecuti
 			return queryReadyFusedParallelResult{result: QueryReadyOperatorResult{Stats: stats}, err: workerErrs[w]}, true
 		}
 		wVals := workerVals[w]
+		wNeg := workerNeg[w]
 		wSeen := workerSeen[w]
 		for wi, word := range wSeen {
 			for word != 0 {
@@ -5165,17 +5208,22 @@ func (r *QueryReadyOperator) runDirectGroupInt64Parallel(stats QueryReadyExecuti
 				v := wVals[g]
 				if r.seenBits[wi]&bit == 0 {
 					r.int64Values[g] = v
+					if kind == QueryReadyOperatorGroupSumInt64 {
+						mergedNeg[g] = wNeg[g]
+					}
 					r.seenBits[wi] |= bit
 				} else {
 					switch kind {
 					case QueryReadyOperatorGroupSumInt64:
-						next, ok := addCheckedInt64(r.int64Values[g], v)
-						if !ok {
+						nextPos, okP := addCheckedInt64(r.int64Values[g], v)
+						nextNeg, okN := addCheckedInt64(mergedNeg[g], wNeg[g])
+						if !okP || !okN {
 							clear(r.int64Values)
 							clear(r.seenBits)
 							return queryReadyFusedParallelResult{}, false
 						}
-						r.int64Values[g] = next
+						r.int64Values[g] = nextPos
+						mergedNeg[g] = nextNeg
 					case QueryReadyOperatorGroupMaxInt64:
 						if v > r.int64Values[g] {
 							r.int64Values[g] = v
@@ -5190,6 +5238,16 @@ func (r *QueryReadyOperator) runDirectGroupInt64Parallel(stats QueryReadyExecuti
 		}
 		stats.CodeTranslations += workerCodes[w]
 		stats.RowsMatched += workerMatched[w]
+	}
+	if kind == QueryReadyOperatorGroupSumInt64 {
+		for wi, word := range r.seenBits {
+			for word != 0 {
+				bitPos := bits.TrailingZeros64(word)
+				g := wi*64 + bitPos
+				word &^= uint64(1) << uint(bitPos)
+				r.int64Values[g] += mergedNeg[g]
+			}
+		}
 	}
 	for i := range r.parts {
 		part := &r.parts[i]
