@@ -1255,6 +1255,12 @@ func (c *connHandler) handleExecute(payload []byte) error {
 		if c.txState == 'E' {
 			return c.failExtended(ErrInFailedTxn)
 		}
+		if p.completed {
+			if ps.tagHasCount {
+				return c.wc.writeCommandCompleteCount(ps.tag, 0)
+			}
+			return c.wc.writeCommandComplete(ps.tag)
+		}
 		startedImplicit := false
 		if c.tx == nil && isDMLAST(ps.ast) && c.implicitTx == nil {
 			if err := c.ensureImplicitTx(); err != nil {
@@ -1273,6 +1279,7 @@ func (c *connHandler) handleExecute(payload []byte) error {
 		if err != nil {
 			return c.failExtended(err)
 		}
+		p.completed = true
 		if ps.tagHasCount {
 			n, _ := res.RowsAffected()
 			return c.wc.writeCommandCompleteCount(ps.tag, n)
@@ -2559,24 +2566,90 @@ func (c *connHandler) inferParamOIDs(ast tdbsql.Stmt) ([]uint32, error) {
 	return oids, nil
 }
 
+// inferParamExprOID infers the expected PostgreSQL parameter OID for an
+// expression compared against or combined with a $N placeholder. Unlike
+// inferExprOID (which maps integer arithmetic results to OIDText for wire
+// overflow safety), parameter inference preserves numeric OIDs (OIDInt8 /
+// OIDFloat8) so text-encoded parameters like "43" in `WHERE n + 1 = $1`
+// decode as numbers rather than strings.
+func inferParamExprOID(e tdbsql.Expr, scope *selectSchemaScope) uint32 {
+	if e == nil {
+		return 0
+	}
+	switch x := e.(type) {
+	case *tdbsql.IdentExpr:
+		return scope.lookupIdentOID(x)
+	case *tdbsql.LiteralExpr:
+		switch x.Val.Kind {
+		case query.KindInt64:
+			return OIDInt8
+		case query.KindFloat64:
+			return OIDFloat8
+		case query.KindBool:
+			return OIDBool
+		case query.KindString:
+			return OIDText
+		case query.KindBytes:
+			return OIDBytea
+		default:
+			return 0
+		}
+	case *tdbsql.BinaryExpr:
+		switch x.Op {
+		case query.OpDiv:
+			return OIDFloat8
+		case query.OpAdd, query.OpSub, query.OpMul, query.OpMod:
+			l := inferParamExprOID(x.Left, scope)
+			r := inferParamExprOID(x.Right, scope)
+			if isFloatOID(l) || isFloatOID(r) {
+				return OIDFloat8
+			}
+			if isIntOID(l) || isIntOID(r) {
+				return OIDInt8
+			}
+			return 0
+		case query.OpEq, query.OpNeq, query.OpLt, query.OpLte, query.OpGt, query.OpGte, query.OpAnd, query.OpOr:
+			return OIDBool
+		default:
+			return 0
+		}
+	case *tdbsql.UnaryExpr:
+		switch x.Op {
+		case query.OpNeg:
+			return inferParamExprOID(x.Child, scope)
+		case query.OpNot, query.OpIsNull, query.OpIsNotNull:
+			return OIDBool
+		default:
+			return 0
+		}
+	case *tdbsql.FuncExpr:
+		if strings.EqualFold(x.Name, "ABS") && len(x.Args) == 1 {
+			return inferParamExprOID(x.Args[0], scope)
+		}
+		return inferExprOID(x, scope)
+	default:
+		return inferExprOID(e, scope)
+	}
+}
+
 func collectExprParamOIDs(e tdbsql.Expr, scope *selectSchemaScope, out []uint32) {
 	if e == nil {
 		return
 	}
 	switch x := e.(type) {
 	case *tdbsql.BinaryExpr:
-		if id, ok := x.Left.(*tdbsql.IdentExpr); ok {
-			if pe, ok2 := x.Right.(*tdbsql.ParamExpr); ok2 && pe.Index >= 0 && pe.Index < len(out) {
-				if oid := scope.lookupIdentOID(id); oid != 0 {
-					out[pe.Index] = oid
-				}
+		if pe, ok := x.Right.(*tdbsql.ParamExpr); ok && pe.Index >= 0 && pe.Index < len(out) {
+			if oid := inferParamExprOID(x.Left, scope); oid != 0 {
+				out[pe.Index] = oid
+			} else if x.Op == query.OpDiv {
+				out[pe.Index] = OIDFloat8
 			}
 		}
-		if id, ok := x.Right.(*tdbsql.IdentExpr); ok {
-			if pe, ok2 := x.Left.(*tdbsql.ParamExpr); ok2 && pe.Index >= 0 && pe.Index < len(out) {
-				if oid := scope.lookupIdentOID(id); oid != 0 {
-					out[pe.Index] = oid
-				}
+		if pe, ok := x.Left.(*tdbsql.ParamExpr); ok && pe.Index >= 0 && pe.Index < len(out) {
+			if oid := inferParamExprOID(x.Right, scope); oid != 0 {
+				out[pe.Index] = oid
+			} else if x.Op == query.OpDiv {
+				out[pe.Index] = OIDFloat8
 			}
 		}
 		collectExprParamOIDs(x.Left, scope, out)
@@ -2584,10 +2657,7 @@ func collectExprParamOIDs(e tdbsql.Expr, scope *selectSchemaScope, out []uint32)
 	case *tdbsql.UnaryExpr:
 		collectExprParamOIDs(x.Child, scope, out)
 	case *tdbsql.BetweenExpr:
-		var colOID uint32
-		if id, ok := x.Child.(*tdbsql.IdentExpr); ok {
-			colOID = scope.lookupIdentOID(id)
-		}
+		colOID := inferParamExprOID(x.Child, scope)
 		if colOID != 0 {
 			if pe, ok := x.Low.(*tdbsql.ParamExpr); ok && pe.Index >= 0 && pe.Index < len(out) {
 				out[pe.Index] = colOID
@@ -2596,17 +2666,21 @@ func collectExprParamOIDs(e tdbsql.Expr, scope *selectSchemaScope, out []uint32)
 				out[pe.Index] = colOID
 			}
 		}
+		collectExprParamOIDs(x.Child, scope, out)
+		collectExprParamOIDs(x.Low, scope, out)
+		collectExprParamOIDs(x.High, scope, out)
 	case *tdbsql.InExpr:
-		var colOID uint32
-		if id, ok := x.Child.(*tdbsql.IdentExpr); ok {
-			colOID = scope.lookupIdentOID(id)
-		}
+		colOID := inferParamExprOID(x.Child, scope)
 		if colOID != 0 {
 			for _, item := range x.List {
 				if pe, ok := item.(*tdbsql.ParamExpr); ok && pe.Index >= 0 && pe.Index < len(out) {
 					out[pe.Index] = colOID
 				}
 			}
+		}
+		collectExprParamOIDs(x.Child, scope, out)
+		for _, item := range x.List {
+			collectExprParamOIDs(item, scope, out)
 		}
 	}
 }

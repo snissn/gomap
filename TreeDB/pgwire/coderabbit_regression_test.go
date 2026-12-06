@@ -602,3 +602,52 @@ func TestPGWire_PreparedStatementSchemaDriftRejected(t *testing.T) {
 	}
 	expectReady(t, c, 'I')
 }
+
+func TestPGWire_ComputedPredicateParamOIDAndDMLPortalCompletion(t *testing.T) {
+	env := startTestServer(t, Config{DefaultEngine: "row"})
+	c := dialPG(t, "tcp", env.addr, false)
+	defer c.close()
+
+	if res := c.simpleQuery("CREATE TABLE probe_r2 (id BIGINT PRIMARY KEY, n BIGINT)"); res.err != nil {
+		t.Fatalf("CREATE TABLE: %v", res.err)
+	}
+	if res := c.simpleQuery("INSERT INTO probe_r2 (id, n) VALUES (1, 42)"); res.err != nil {
+		t.Fatalf("INSERT: %v", res.err)
+	}
+
+	// 1. Codex 4816566270: computed numeric predicate `n + 1 = $1` with omitted Parse OIDs.
+	c.writeParse("s_arith", "SELECT id FROM probe_r2 WHERE n + 1 = $1", nil)
+	c.writeBind("", "s_arith", []int16{FormatText}, [][]byte{[]byte("43")}, nil)
+	c.writeExecute("", 0)
+	c.writeSync()
+
+	expectMsg(t, c, respParseComplete)
+	expectMsg(t, c, respBindComplete)
+	typ, payload, err := c.readMsg()
+	if err != nil || typ != respDataRow {
+		t.Fatalf("expected DataRow for n+1=$1 with text '43', got typ=%q err=%v", typ, err)
+	}
+	if cols := parseDataRow(payload); len(cols) != 1 || string(cols[0]) != "1" {
+		t.Fatalf("expected row [1], got %q", cols)
+	}
+	expectCommandComplete(t, c, "SELECT 1")
+	expectReady(t, c, 'I')
+
+	// 2. Codex 4816566274: executing the same bound UPDATE portal twice must not repeat the write.
+	c.writeParse("s_upd", "UPDATE probe_r2 SET n = n + 1 WHERE id = 1", nil)
+	c.writeBind("p_upd", "s_upd", nil, nil, nil)
+	c.writeExecute("p_upd", 0)
+	c.writeExecute("p_upd", 0)
+	c.writeSync()
+
+	expectMsg(t, c, respParseComplete)
+	expectMsg(t, c, respBindComplete)
+	expectCommandComplete(t, c, "UPDATE 1")
+	expectCommandComplete(t, c, "UPDATE 0")
+	expectReady(t, c, 'I')
+
+	res := c.simpleQuery("SELECT n FROM probe_r2 WHERE id = 1")
+	if res.err != nil || len(res.rows) != 1 || string(res.rows[0][0]) != "43" {
+		t.Fatalf("expected n=43 (single update), got %+v", res)
+	}
+}
