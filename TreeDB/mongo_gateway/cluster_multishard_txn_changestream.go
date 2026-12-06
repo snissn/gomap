@@ -1,6 +1,7 @@
 package mongogateway
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"encoding/hex"
@@ -58,6 +59,7 @@ type ShardParticipant struct {
 // transactions spanning >= 2 Raft groups.
 type ClusterMultiShardTxnProvider interface {
 	ResolveRouteGroup(ctx context.Context, dbName, collection string) (groupID string, term uint64, err error)
+	GetShardDocument(ctx context.Context, groupID, collection string, docID []byte) (doc []byte, found bool, err error)
 	PrepareShardTransaction(ctx context.Context, txnID, groupID string, expectedTerm uint64, writes []ClusterTxnWrite) (ShardPrepareReceipt, error)
 	RecordCoordinatorDecision(ctx context.Context, txnID string, decision CoordinatorTxnDecision, participants []ShardParticipant) error
 	CommitShardTransaction(ctx context.Context, txnID, groupID string, commitToken uint64) error
@@ -258,25 +260,22 @@ func executeMultiShard2PC(ctx context.Context, provider ClusterMultiShardTxnProv
 
 	if firstPrepErr != nil {
 		abortCtx := context.WithoutCancel(ctx)
-		prepared := make([]ShardParticipant, 0, n)
+		abortParticipants := make([]ShardParticipant, 0, n)
 		for i, gid := range groupIDs {
-			if prepErrs[i] != nil {
-				continue
-			}
 			r := receipts[i]
 			term := r.Term
 			if term == 0 {
 				term = byGroup[gid].term
 			}
-			prepared = append(prepared, ShardParticipant{
+			abortParticipants = append(abortParticipants, ShardParticipant{
 				GroupID:     gid,
 				Term:        term,
 				PrepareLSN:  r.PrepareLSN,
 				CommitToken: r.CommitToken,
 			})
 		}
-		_ = provider.RecordCoordinatorDecision(abortCtx, txnID, DecisionAbort, prepared)
-		abortMultiShardParticipants(abortCtx, provider, txnID, prepared)
+		_ = provider.RecordCoordinatorDecision(abortCtx, txnID, DecisionAbort, abortParticipants)
+		abortMultiShardParticipants(abortCtx, provider, txnID, abortParticipants)
 		return multiShard2PCResult{err: firstPrepErr}
 	}
 
@@ -446,11 +445,18 @@ func (s *Server) stageMultiShardTxnCommand(ctx context.Context, provider Cluster
 			if err != nil {
 				return commandError(commandCodeBadValue, "BadValue", err.Error())
 			}
+			_, exists, err := lookupMultiShardTxnDocument(ctx, provider, entry, staged, groupID, colName, id)
+			if err != nil {
+				return mongoClusterMutationCommandError(err)
+			}
+			if exists {
+				return commandError(mongoTxnCodeDuplicateKey, "DuplicateKey", fmt.Sprintf("E11000 duplicate key error collection: %s", colName))
+			}
 			staged = append(staged, ClusterTxnWrite{
 				Collection: colName,
 				DocumentID: id,
 				Document:   payload,
-				Op:         ClusterTxnWritePut,
+				Op:         ClusterTxnWriteInsert,
 			})
 		}
 		for _, w := range staged {
@@ -467,42 +473,84 @@ func (s *Server) stageMultiShardTxnCommand(ctx context.Context, provider Cluster
 			return commandError(commandCodeFailedToParse, "FailedToParse", err.Error())
 		}
 		staged := make([]ClusterTxnWrite, 0, len(updates))
-		for _, upd := range updates {
+		var matchedTotal, modifiedTotal int32
+		var upserted []mongoUpdateUpserted
+		for i, upd := range updates {
 			rawUpd := bson.Raw(upd)
 			qDoc, ok := rawUpd.Lookup("q").DocumentOK()
 			if !ok {
 				return commandError(commandCodeBadValue, "BadValue", "update entry missing q document")
 			}
-			uDoc, ok := rawUpd.Lookup("u").DocumentOK()
-			if !ok {
+			if _, ok := rawUpd.Lookup("u").DocumentOK(); !ok {
 				return commandError(commandCodeBadValue, "BadValue", "update entry missing u document")
 			}
 			idBytes, err := extractExactIDFilter(qDoc, "update")
 			if err != nil {
 				return commandError(commandCodeBadValue, "BadValue", err.Error())
 			}
-			op := ClusterTxnWritePut
-			if elems, err := uDoc.Elements(); err == nil && len(elems) > 0 {
-				if key, kErr := elems[0].KeyErr(); kErr == nil && strings.HasPrefix(key, "$") {
-					op = ClusterTxnWriteUpdate
+			item, err := parseMongoUpdateItem(i, upd)
+			if err != nil {
+				return mongoUpdateParseCommandError(err)
+			}
+			item.key = idBytes
+
+			existing, found, err := lookupMultiShardTxnDocument(ctx, provider, entry, staged, groupID, colName, idBytes)
+			if err != nil {
+				return mongoClusterMutationCommandError(err)
+			}
+			if !found {
+				if !item.upsert {
+					continue
 				}
+				upsertDoc, err := mongoUpsertDocument(item)
+				if err != nil {
+					return commandError(commandCodeBadValue, "BadValue", err.Error())
+				}
+				id, payload, err := prepareInsertDocument(upsertDoc, collections.DocumentFormatBSON)
+				if err != nil {
+					return commandError(commandCodeBadValue, "BadValue", err.Error())
+				}
+				staged = append(staged, ClusterTxnWrite{
+					Collection: colName,
+					DocumentID: id,
+					Document:   payload,
+					Op:         ClusterTxnWritePut,
+				})
+				matchedTotal++
+				upserted = append(upserted, mongoUpdateUpserted{
+					index: i,
+					id:    bson.Raw(upsertDoc).Lookup("_id"),
+				})
+				continue
+			}
+
+			matchedTotal++
+			replacement, changed, err := applyMongoUpdateToBSONDocument(item, existing)
+			if err != nil {
+				return commandError(commandCodeBadValue, "BadValue", err.Error())
+			}
+			if !changed {
+				continue
+			}
+			op := ClusterTxnWriteUpdate
+			if len(item.mutation.replace) > 0 {
+				op = ClusterTxnWritePut
 			}
 			staged = append(staged, ClusterTxnWrite{
 				Collection: colName,
 				DocumentID: idBytes,
-				Document:   append([]byte(nil), uDoc...),
+				Document:   replacement,
 				Op:         op,
 			})
+			modifiedTotal++
 		}
 		for _, w := range staged {
 			entry.recordMultiShardWrite(groupID, term, w)
 		}
-		n := int32(len(staged))
-		return marshalDocument(bson.D{
-			{Key: "n", Value: n},
-			{Key: "nModified", Value: n},
-			{Key: "ok", Value: 1.0},
-		})
+		if len(upserted) > 0 {
+			return marshalUpdateResponse(matchedTotal, modifiedTotal, upserted)
+		}
+		return marshalUpdateResponse(matchedTotal, modifiedTotal)
 
 	case "delete":
 		deletes, err := commandDocuments(command, sequences, "deletes")
@@ -510,6 +558,7 @@ func (s *Server) stageMultiShardTxnCommand(ctx context.Context, provider Cluster
 			return commandError(commandCodeFailedToParse, "FailedToParse", err.Error())
 		}
 		staged := make([]ClusterTxnWrite, 0, len(deletes))
+		var deleted int32
 		for _, del := range deletes {
 			qDoc, ok := bson.Raw(del).Lookup("q").DocumentOK()
 			if !ok {
@@ -519,23 +568,95 @@ func (s *Server) stageMultiShardTxnCommand(ctx context.Context, provider Cluster
 			if err != nil {
 				return commandError(commandCodeBadValue, "BadValue", err.Error())
 			}
+			_, found, err := lookupMultiShardTxnDocument(ctx, provider, entry, staged, groupID, colName, idBytes)
+			if err != nil {
+				return mongoClusterMutationCommandError(err)
+			}
+			if !found {
+				continue
+			}
 			staged = append(staged, ClusterTxnWrite{
 				Collection: colName,
 				DocumentID: idBytes,
 				Op:         ClusterTxnWriteDelete,
 			})
+			deleted++
 		}
 		for _, w := range staged {
 			entry.recordMultiShardWrite(groupID, term, w)
 		}
 		return marshalDocument(bson.D{
-			{Key: "n", Value: int32(len(staged))},
+			{Key: "n", Value: deleted},
 			{Key: "ok", Value: 1.0},
 		})
 
 	default:
 		return commandError(commandCodeBadValue, "BadValue", "Mongo gateway cross-shard transaction does not support command "+name)
 	}
+}
+
+// lookupMultiShardTxnDocument provides read-your-writes lookup over uncommitted
+// mutations in pending (the current command batch) and entry.multiShardWrites,
+// falling back to provider.GetShardDocument for committed shard state.
+func lookupMultiShardTxnDocument(
+	ctx context.Context,
+	provider ClusterMultiShardTxnProvider,
+	entry *mongoActiveTxn,
+	pending []ClusterTxnWrite,
+	groupID, colName string,
+	docID []byte,
+) ([]byte, bool, error) {
+	for i := len(pending) - 1; i >= 0; i-- {
+		w := pending[i]
+		if w.Collection == colName && bytes.Equal(w.DocumentID, docID) {
+			if w.Op == ClusterTxnWriteDelete {
+				return nil, false, nil
+			}
+			return append([]byte(nil), w.Document...), true, nil
+		}
+	}
+	if entry != nil {
+		for i := len(entry.multiShardWrites) - 1; i >= 0; i-- {
+			sw := entry.multiShardWrites[i]
+			if sw.groupID == groupID && sw.write.Collection == colName && bytes.Equal(sw.write.DocumentID, docID) {
+				if sw.write.Op == ClusterTxnWriteDelete {
+					return nil, false, nil
+				}
+				return append([]byte(nil), sw.write.Document...), true, nil
+			}
+		}
+	}
+	return provider.GetShardDocument(ctx, groupID, colName, docID)
+}
+
+func applyMongoUpdateToBSONDocument(update mongoUpdateItem, existing []byte) ([]byte, bool, error) {
+	raw := wire.Document(existing)
+	var updated wire.Document
+	var changed bool
+	var err error
+	if update.pureSet {
+		if update.bsonSetFieldsOK {
+			updated, changed, err = applyBSONSetUpdate(raw, update.bsonSetFields)
+		} else {
+			updated, changed, err = applySetUpdate(raw, update.updateDoc)
+		}
+	} else {
+		updated, changed, err = applyMongoMutationWithContext(raw, update.mutation, false, update.plan, update.elemMatchPreds)
+	}
+	if err != nil {
+		return nil, false, fmt.Errorf("updates[%d]: %w", update.index, err)
+	}
+	updatedKey, encoded, err := prepareInsertDocument(updated, collections.DocumentFormatBSON)
+	if err != nil {
+		return nil, false, fmt.Errorf("updates[%d]: %w", update.index, err)
+	}
+	if !bytes.Equal(updatedKey, update.key) {
+		return nil, false, fmt.Errorf("updates[%d]: Mongo gateway update cannot modify _id", update.index)
+	}
+	if !changed || bytes.Equal(encoded, existing) {
+		return nil, false, nil
+	}
+	return encoded, true, nil
 }
 
 // extractExactIDFilter validates that qDoc contains solely an exact single _id

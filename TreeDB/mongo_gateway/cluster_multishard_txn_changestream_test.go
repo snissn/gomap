@@ -31,6 +31,8 @@ type testMultiShardSubmitter struct {
 
 	// Per-shard committed writes applied in order.
 	committed map[string][]ClusterTxnWrite
+	// Per-shard committed documents keyed by groupID + "\x00" + collection + "\x00" + string(docID).
+	docs map[string][]byte
 	// In-flight prepared writes per (txnID, groupID).
 	prepared map[string]map[string][]ClusterTxnWrite
 
@@ -43,27 +45,30 @@ type testMultiShardSubmitter struct {
 	decisions    []recordedCoordinatorDecision
 
 	// Fault injection hooks.
-	prepareErrByGroup  map[string]error
-	decisionErr        error
-	decisionFailOnce   error
-	decisionCalls      int
-	commitErrByGroup   map[string]error
-	commitFailOnce     map[string]error // fails first commit call for group, succeeds on retry
-	commitTokenCounter atomic.Uint64
+	prepareErrByGroup            map[string]error
+	prepareDurablyThenErrByGroup map[string]error
+	decisionErr                  error
+	decisionFailOnce             error
+	decisionCalls                int
+	commitErrByGroup             map[string]error
+	commitFailOnce               map[string]error // fails first commit call for group, succeeds on retry
+	commitTokenCounter           atomic.Uint64
 }
 
 func newTestMultiShardSubmitter() *testMultiShardSubmitter {
 	return &testMultiShardSubmitter{
-		routes:            make(map[string]string),
-		terms:             make(map[string]uint64),
-		committed:         make(map[string][]ClusterTxnWrite),
-		prepared:          make(map[string]map[string][]ClusterTxnWrite),
-		prepareCalls:      make(map[string]int),
-		commitCalls:       make(map[string]int),
-		abortCalls:        make(map[string]int),
-		prepareErrByGroup: make(map[string]error),
-		commitErrByGroup:  make(map[string]error),
-		commitFailOnce:    make(map[string]error),
+		routes:                       make(map[string]string),
+		terms:                        make(map[string]uint64),
+		committed:                    make(map[string][]ClusterTxnWrite),
+		docs:                         make(map[string][]byte),
+		prepared:                     make(map[string]map[string][]ClusterTxnWrite),
+		prepareCalls:                 make(map[string]int),
+		commitCalls:                  make(map[string]int),
+		abortCalls:                   make(map[string]int),
+		prepareErrByGroup:            make(map[string]error),
+		prepareDurablyThenErrByGroup: make(map[string]error),
+		commitErrByGroup:             make(map[string]error),
+		commitFailOnce:               make(map[string]error),
 	}
 }
 
@@ -78,6 +83,29 @@ func (m *testMultiShardSubmitter) setRoute(db, coll, groupID string, term uint64
 	m.mu.Unlock()
 }
 
+func testShardDocKey(groupID, collection string, docID []byte) string {
+	return groupID + "\x00" + collection + "\x00" + string(docID)
+}
+
+func (m *testMultiShardSubmitter) seedDocument(t *testing.T, groupID, db, coll string, doc bson.D) {
+	t.Helper()
+	raw, err := bson.Marshal(doc)
+	if err != nil {
+		t.Fatalf("marshal seed doc: %v", err)
+	}
+	id, payload, err := prepareInsertDocument(raw, collections.DocumentFormatBSON)
+	if err != nil {
+		t.Fatalf("prepareInsertDocument seed doc: %v", err)
+	}
+	colName, err := gatewayCollectionName(db, coll)
+	if err != nil {
+		t.Fatalf("gatewayCollectionName: %v", err)
+	}
+	m.mu.Lock()
+	m.docs[testShardDocKey(groupID, colName, id)] = payload
+	m.mu.Unlock()
+}
+
 func (m *testMultiShardSubmitter) ResolveRouteGroup(_ context.Context, dbName, collection string) (string, uint64, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -86,6 +114,16 @@ func (m *testMultiShardSubmitter) ResolveRouteGroup(_ context.Context, dbName, c
 		return "", 0, fmt.Errorf("no route for %s.%s", dbName, collection)
 	}
 	return gid, m.terms[gid], nil
+}
+
+func (m *testMultiShardSubmitter) GetShardDocument(_ context.Context, groupID, collection string, docID []byte) ([]byte, bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	doc, ok := m.docs[testShardDocKey(groupID, collection, docID)]
+	if !ok {
+		return nil, false, nil
+	}
+	return append([]byte(nil), doc...), true, nil
 }
 
 func (m *testMultiShardSubmitter) PrepareShardTransaction(_ context.Context, txnID, groupID string, expectedTerm uint64, writes []ClusterTxnWrite) (ShardPrepareReceipt, error) {
@@ -105,6 +143,9 @@ func (m *testMultiShardSubmitter) PrepareShardTransaction(_ context.Context, txn
 	copied := make([]ClusterTxnWrite, len(writes))
 	copy(copied, writes)
 	m.prepared[txnID][groupID] = copied
+	if err := m.prepareDurablyThenErrByGroup[groupID]; err != nil {
+		return ShardPrepareReceipt{}, err
+	}
 	tok := m.commitTokenCounter.Add(1)
 	return ShardPrepareReceipt{
 		GroupID:     groupID,
@@ -156,6 +197,14 @@ func (m *testMultiShardSubmitter) CommitShardTransaction(_ context.Context, txnI
 	if byGroup := m.prepared[txnID]; byGroup != nil {
 		if ws, ok := byGroup[groupID]; ok {
 			m.committed[groupID] = append(m.committed[groupID], ws...)
+			for _, w := range ws {
+				key := testShardDocKey(groupID, w.Collection, w.DocumentID)
+				if w.Op == ClusterTxnWriteDelete {
+					delete(m.docs, key)
+				} else {
+					m.docs[key] = append([]byte(nil), w.Document...)
+				}
+			}
 			delete(byGroup, groupID)
 		}
 	}
@@ -1237,4 +1286,343 @@ func TestClusterMultiGroupChangeStream_FullDocumentPropagatedOnOpenAndReconnect(
 	if len(bModes) != 1 || bModes[0] != "updateLookup" {
 		t.Fatalf("group-b fullDocument modes=%v, want [updateLookup]", bModes)
 	}
+}
+
+func TestClusterMultiShard2PCPrepareFailureAbortsEveryAttemptedParticipant(t *testing.T) {
+	sub := newTestMultiShardSubmitter()
+	sub.setRoute("app", "users", "group-a", 1)
+	sub.setRoute("app", "orders", "group-b", 2)
+	sub.setRoute("app", "audit", "group-c", 3)
+	// group-a succeeds prepare; group-b durably prepares then times out before replying;
+	// group-c fails prepare with a write conflict.
+	sub.prepareDurablyThenErrByGroup["group-b"] = context.DeadlineExceeded
+	sub.prepareErrByGroup["group-c"] = collections.ErrTxnConflict
+
+	server, _ := openClusterTestGatewayServer(t, 0, sub)
+	lsid := testSessionDoc(0x61)
+
+	for i, coll := range []string{"users", "orders", "audit"} {
+		cmd := bson.D{
+			{Key: "insert", Value: coll},
+			{Key: "documents", Value: bson.A{bson.D{{Key: "_id", Value: fmt.Sprintf("p-%d", i)}}}},
+			{Key: "$db", Value: "app"},
+			{Key: "lsid", Value: lsid},
+			{Key: "txnNumber", Value: int64(1)},
+			{Key: "autocommit", Value: false},
+		}
+		if i == 0 {
+			cmd = append(cmd, bson.E{Key: "startTransaction", Value: true})
+		}
+		assertOK(t, serveCommand(t, server, int32(i+1), cmd))
+	}
+
+	commitResp := serveCommand(t, server, 10, bson.D{
+		{Key: "commitTransaction", Value: int32(1)},
+		{Key: "$db", Value: "admin"},
+		{Key: "lsid", Value: lsid},
+		{Key: "txnNumber", Value: int64(1)},
+		{Key: "autocommit", Value: false},
+	})
+	if okVal, _ := bson.Raw(commitResp).Lookup("ok").DoubleOK(); okVal != 0 {
+		t.Fatalf("expected commit failure on Phase-1 failure, got ok=%v", okVal)
+	}
+
+	sub.mu.Lock()
+	defer sub.mu.Unlock()
+	for _, gid := range []string{"group-a", "group-b", "group-c"} {
+		if sub.abortCalls[gid] != 1 {
+			t.Fatalf("expected AbortShardTransaction invoked on %s (abortCalls=%v)", gid, sub.abortCalls)
+		}
+		if sub.commitCalls[gid] != 0 {
+			t.Fatalf("expected 0 commits on %s, got %d", gid, sub.commitCalls[gid])
+		}
+	}
+	if len(sub.decisions) != 1 || sub.decisions[0].decision != DecisionAbort {
+		t.Fatalf("expected 1 DecisionAbort coordinator record, got %+v", sub.decisions)
+	}
+	if len(sub.decisions[0].participants) != 3 {
+		t.Fatalf("expected DecisionAbort to record all 3 attempted participants, got %+v", sub.decisions[0].participants)
+	}
+	for txnID, byGroup := range sub.prepared {
+		if len(byGroup) > 0 {
+			t.Fatalf("expected all prepared shard state (including timed-out group-b) cleaned up for txn %s, remaining=%v", txnID, byGroup)
+		}
+	}
+}
+
+func TestClusterMultiShardTxn_InsertOpAndDuplicateKey(t *testing.T) {
+	sub := newTestMultiShardSubmitter()
+	sub.setRoute("app", "users", "group-a", 1)
+	sub.setRoute("app", "orders", "group-b", 1)
+	sub.seedDocument(t, "group-a", "app", "users", bson.D{{Key: "_id", Value: "u1"}, {Key: "name", Value: "original"}})
+
+	server, _ := openClusterTestGatewayServer(t, 0, sub)
+	lsid := testSessionDoc(0x62)
+
+	// Txn 1: duplicate insert against existing shard document u1 fails with DuplicateKey (11000) without staging.
+	assertOK(t, serveCommand(t, server, 1, bson.D{
+		{Key: "insert", Value: "users"},
+		{Key: "documents", Value: bson.A{bson.D{{Key: "_id", Value: "u2"}, {Key: "name", Value: "bob"}}}},
+		{Key: "$db", Value: "app"},
+		{Key: "lsid", Value: lsid},
+		{Key: "txnNumber", Value: int64(1)},
+		{Key: "startTransaction", Value: true},
+		{Key: "autocommit", Value: false},
+	}))
+	dupExisting := serveCommand(t, server, 2, bson.D{
+		{Key: "insert", Value: "users"},
+		{Key: "documents", Value: bson.A{bson.D{{Key: "_id", Value: "u1"}, {Key: "name", Value: "overwrite"}}}},
+		{Key: "$db", Value: "app"},
+		{Key: "lsid", Value: lsid},
+		{Key: "txnNumber", Value: int64(1)},
+		{Key: "autocommit", Value: false},
+	})
+	if code, ok := bson.Raw(dupExisting).Lookup("code").Int32OK(); !ok || code != mongoTxnCodeDuplicateKey {
+		t.Fatalf("expected DuplicateKey (11000) for existing shard doc u1, got resp=%v", bson.Raw(dupExisting))
+	}
+
+	// Txn 2: duplicate insert against already-staged doc u2 in the same transaction fails with DuplicateKey (11000).
+	assertOK(t, serveCommand(t, server, 3, bson.D{
+		{Key: "insert", Value: "users"},
+		{Key: "documents", Value: bson.A{bson.D{{Key: "_id", Value: "u2"}, {Key: "name", Value: "bob"}}}},
+		{Key: "$db", Value: "app"},
+		{Key: "lsid", Value: lsid},
+		{Key: "txnNumber", Value: int64(2)},
+		{Key: "startTransaction", Value: true},
+		{Key: "autocommit", Value: false},
+	}))
+	dupStaged := serveCommand(t, server, 4, bson.D{
+		{Key: "insert", Value: "users"},
+		{Key: "documents", Value: bson.A{bson.D{{Key: "_id", Value: "u2"}, {Key: "name", Value: "bob2"}}}},
+		{Key: "$db", Value: "app"},
+		{Key: "lsid", Value: lsid},
+		{Key: "txnNumber", Value: int64(2)},
+		{Key: "autocommit", Value: false},
+	})
+	if code, ok := bson.Raw(dupStaged).Lookup("code").Int32OK(); !ok || code != mongoTxnCodeDuplicateKey {
+		t.Fatalf("expected DuplicateKey (11000) for already-staged doc u2, got resp=%v", bson.Raw(dupStaged))
+	}
+
+	// Txn 3: valid cross-shard inserts commit with ClusterTxnWriteInsert and leave u1 untouched.
+	assertOK(t, serveCommand(t, server, 5, bson.D{
+		{Key: "insert", Value: "users"},
+		{Key: "documents", Value: bson.A{bson.D{{Key: "_id", Value: "u2"}, {Key: "name", Value: "bob"}}}},
+		{Key: "$db", Value: "app"},
+		{Key: "lsid", Value: lsid},
+		{Key: "txnNumber", Value: int64(3)},
+		{Key: "startTransaction", Value: true},
+		{Key: "autocommit", Value: false},
+	}))
+	assertOK(t, serveCommand(t, server, 6, bson.D{
+		{Key: "insert", Value: "orders"},
+		{Key: "documents", Value: bson.A{bson.D{{Key: "_id", Value: "o1"}, {Key: "total", Value: int32(10)}}}},
+		{Key: "$db", Value: "app"},
+		{Key: "lsid", Value: lsid},
+		{Key: "txnNumber", Value: int64(3)},
+		{Key: "autocommit", Value: false},
+	}))
+	assertOK(t, serveCommand(t, server, 7, bson.D{
+		{Key: "commitTransaction", Value: int32(1)},
+		{Key: "$db", Value: "admin"},
+		{Key: "lsid", Value: lsid},
+		{Key: "txnNumber", Value: int64(3)},
+		{Key: "autocommit", Value: false},
+	}))
+
+	groupAWrites := sub.snapshotCommitted("group-a")
+	if len(groupAWrites) != 1 {
+		t.Fatalf("expected 1 committed write on group-a (u2 only), got %d", len(groupAWrites))
+	}
+	if groupAWrites[0].Op != ClusterTxnWriteInsert {
+		t.Fatalf("expected insert to stage ClusterTxnWriteInsert(%d), got %d", ClusterTxnWriteInsert, groupAWrites[0].Op)
+	}
+	groupBWrites := sub.snapshotCommitted("group-b")
+	if len(groupBWrites) != 1 || groupBWrites[0].Op != ClusterTxnWriteInsert {
+		t.Fatalf("expected 1 ClusterTxnWriteInsert on group-b, got %+v", groupBWrites)
+	}
+	// Verify u1 was not overwritten on group-a.
+	u1ID, _, _ := prepareInsertDocument(mustMarshalBSON(t, bson.D{{Key: "_id", Value: "u1"}}), collections.DocumentFormatBSON)
+	u1Doc, found, err := sub.GetShardDocument(context.Background(), "group-a", "app.users", u1ID)
+	if err != nil || !found {
+		t.Fatalf("expected u1 to remain present on group-a, found=%v err=%v", found, err)
+	}
+	if name, _ := bson.Raw(u1Doc).Lookup("name").StringValueOK(); name != "original" {
+		t.Fatalf("expected u1 name=original (unmodified), got %q", name)
+	}
+}
+
+func TestClusterMultiShardTxn_UpdateAndDeleteCountsAndUpsert(t *testing.T) {
+	sub := newTestMultiShardSubmitter()
+	sub.setRoute("app", "users", "group-a", 1)
+	sub.setRoute("app", "orders", "group-b", 1)
+	sub.seedDocument(t, "group-a", "app", "users", bson.D{{Key: "_id", Value: "u1"}, {Key: "name", Value: "alice"}, {Key: "count", Value: int32(1)}})
+	sub.seedDocument(t, "group-b", "app", "orders", bson.D{{Key: "_id", Value: "o1"}, {Key: "status", Value: "open"}})
+
+	server, _ := openClusterTestGatewayServer(t, 0, sub)
+	lsid := testSessionDoc(0x63)
+
+	// 1. Update with upsert: false on nonexistent _id -> n: 0, nModified: 0, 0 writes staged.
+	missUpd := serveCommand(t, server, 1, bson.D{
+		{Key: "update", Value: "users"},
+		{Key: "updates", Value: bson.A{bson.D{
+			{Key: "q", Value: bson.D{{Key: "_id", Value: "u-missing"}}},
+			{Key: "u", Value: bson.D{{Key: "$set", Value: bson.D{{Key: "name", Value: "nobody"}}}}},
+			{Key: "upsert", Value: false},
+		}}},
+		{Key: "$db", Value: "app"},
+		{Key: "lsid", Value: lsid},
+		{Key: "txnNumber", Value: int64(1)},
+		{Key: "startTransaction", Value: true},
+		{Key: "autocommit", Value: false},
+	})
+	assertOK(t, missUpd)
+	if n, _ := bson.Raw(missUpd).Lookup("n").Int32OK(); n != 0 {
+		t.Fatalf("miss update n=%d, want 0", n)
+	}
+	if nMod, _ := bson.Raw(missUpd).Lookup("nModified").Int32OK(); nMod != 0 {
+		t.Fatalf("miss update nModified=%d, want 0", nMod)
+	}
+
+	// 2. Update leaving existing doc unchanged -> n: 1, nModified: 0, 0 writes staged.
+	noopUpd := serveCommand(t, server, 2, bson.D{
+		{Key: "update", Value: "users"},
+		{Key: "updates", Value: bson.A{bson.D{
+			{Key: "q", Value: bson.D{{Key: "_id", Value: "u1"}}},
+			{Key: "u", Value: bson.D{{Key: "$set", Value: bson.D{{Key: "name", Value: "alice"}}}}},
+		}}},
+		{Key: "$db", Value: "app"},
+		{Key: "lsid", Value: lsid},
+		{Key: "txnNumber", Value: int64(1)},
+		{Key: "autocommit", Value: false},
+	})
+	assertOK(t, noopUpd)
+	if n, _ := bson.Raw(noopUpd).Lookup("n").Int32OK(); n != 1 {
+		t.Fatalf("noop update n=%d, want 1", n)
+	}
+	if nMod, _ := bson.Raw(noopUpd).Lookup("nModified").Int32OK(); nMod != 0 {
+		t.Fatalf("noop update nModified=%d, want 0", nMod)
+	}
+
+	// 3. Modifying update on existing doc -> n: 1, nModified: 1, stages ClusterTxnWriteUpdate.
+	modUpd := serveCommand(t, server, 3, bson.D{
+		{Key: "update", Value: "users"},
+		{Key: "updates", Value: bson.A{bson.D{
+			{Key: "q", Value: bson.D{{Key: "_id", Value: "u1"}}},
+			{Key: "u", Value: bson.D{{Key: "$set", Value: bson.D{{Key: "count", Value: int32(2)}}}}},
+		}}},
+		{Key: "$db", Value: "app"},
+		{Key: "lsid", Value: lsid},
+		{Key: "txnNumber", Value: int64(1)},
+		{Key: "autocommit", Value: false},
+	})
+	assertOK(t, modUpd)
+	if n, _ := bson.Raw(modUpd).Lookup("n").Int32OK(); n != 1 {
+		t.Fatalf("modifying update n=%d, want 1", n)
+	}
+	if nMod, _ := bson.Raw(modUpd).Lookup("nModified").Int32OK(); nMod != 1 {
+		t.Fatalf("modifying update nModified=%d, want 1", nMod)
+	}
+
+	// 4. Upsert on nonexistent _id -> n: 1, nModified: 0, upserted=[{_id: "u-upsert"}], stages ClusterTxnWritePut.
+	upsertResp := serveCommand(t, server, 4, bson.D{
+		{Key: "update", Value: "users"},
+		{Key: "updates", Value: bson.A{bson.D{
+			{Key: "q", Value: bson.D{{Key: "_id", Value: "u-upsert"}}},
+			{Key: "u", Value: bson.D{{Key: "$set", Value: bson.D{{Key: "name", Value: "bob"}}}}},
+			{Key: "upsert", Value: true},
+		}}},
+		{Key: "$db", Value: "app"},
+		{Key: "lsid", Value: lsid},
+		{Key: "txnNumber", Value: int64(1)},
+		{Key: "autocommit", Value: false},
+	})
+	assertOK(t, upsertResp)
+	if n, _ := bson.Raw(upsertResp).Lookup("n").Int32OK(); n != 1 {
+		t.Fatalf("upsert n=%d, want 1", n)
+	}
+	if nMod, _ := bson.Raw(upsertResp).Lookup("nModified").Int32OK(); nMod != 0 {
+		t.Fatalf("upsert nModified=%d, want 0", nMod)
+	}
+	if upsertedArr, ok := bson.Raw(upsertResp).Lookup("upserted").ArrayOK(); !ok || len(upsertedArr) == 0 {
+		t.Fatalf("expected upserted array in response, got %v", bson.Raw(upsertResp))
+	}
+
+	// 5. Delete on nonexistent _id -> n: 0, 0 writes staged.
+	missDel := serveCommand(t, server, 5, bson.D{
+		{Key: "delete", Value: "orders"},
+		{Key: "deletes", Value: bson.A{bson.D{
+			{Key: "q", Value: bson.D{{Key: "_id", Value: "o-missing"}}},
+			{Key: "limit", Value: int32(1)},
+		}}},
+		{Key: "$db", Value: "app"},
+		{Key: "lsid", Value: lsid},
+		{Key: "txnNumber", Value: int64(1)},
+		{Key: "autocommit", Value: false},
+	})
+	assertOK(t, missDel)
+	if n, _ := bson.Raw(missDel).Lookup("n").Int32OK(); n != 0 {
+		t.Fatalf("miss delete n=%d, want 0", n)
+	}
+
+	// 6. Delete existing o1 -> n: 1; second delete of o1 in same txn -> n: 0 (read-your-writes).
+	hitDel := serveCommand(t, server, 6, bson.D{
+		{Key: "delete", Value: "orders"},
+		{Key: "deletes", Value: bson.A{bson.D{
+			{Key: "q", Value: bson.D{{Key: "_id", Value: "o1"}}},
+			{Key: "limit", Value: int32(1)},
+		}}},
+		{Key: "$db", Value: "app"},
+		{Key: "lsid", Value: lsid},
+		{Key: "txnNumber", Value: int64(1)},
+		{Key: "autocommit", Value: false},
+	})
+	assertOK(t, hitDel)
+	if n, _ := bson.Raw(hitDel).Lookup("n").Int32OK(); n != 1 {
+		t.Fatalf("existing delete n=%d, want 1", n)
+	}
+	repeatDel := serveCommand(t, server, 7, bson.D{
+		{Key: "delete", Value: "orders"},
+		{Key: "deletes", Value: bson.A{bson.D{
+			{Key: "q", Value: bson.D{{Key: "_id", Value: "o1"}}},
+			{Key: "limit", Value: int32(1)},
+		}}},
+		{Key: "$db", Value: "app"},
+		{Key: "lsid", Value: lsid},
+		{Key: "txnNumber", Value: int64(1)},
+		{Key: "autocommit", Value: false},
+	})
+	assertOK(t, repeatDel)
+	if n, _ := bson.Raw(repeatDel).Lookup("n").Int32OK(); n != 0 {
+		t.Fatalf("repeat delete n=%d, want 0", n)
+	}
+
+	assertOK(t, serveCommand(t, server, 8, bson.D{
+		{Key: "commitTransaction", Value: int32(1)},
+		{Key: "$db", Value: "admin"},
+		{Key: "lsid", Value: lsid},
+		{Key: "txnNumber", Value: int64(1)},
+		{Key: "autocommit", Value: false},
+	}))
+
+	groupAWrites := sub.snapshotCommitted("group-a")
+	if len(groupAWrites) != 2 {
+		t.Fatalf("expected 2 committed writes on group-a (1 update + 1 upsert), got %d", len(groupAWrites))
+	}
+	if groupAWrites[0].Op != ClusterTxnWriteUpdate || groupAWrites[1].Op != ClusterTxnWritePut {
+		t.Fatalf("unexpected group-a ops: [%d, %d], want [Update(%d), Put(%d)]",
+			groupAWrites[0].Op, groupAWrites[1].Op, ClusterTxnWriteUpdate, ClusterTxnWritePut)
+	}
+	groupBWrites := sub.snapshotCommitted("group-b")
+	if len(groupBWrites) != 1 || groupBWrites[0].Op != ClusterTxnWriteDelete {
+		t.Fatalf("expected 1 ClusterTxnWriteDelete on group-b, got %+v", groupBWrites)
+	}
+}
+
+func mustMarshalBSON(t *testing.T, doc bson.D) []byte {
+	t.Helper()
+	raw, err := bson.Marshal(doc)
+	if err != nil {
+		t.Fatalf("bson.Marshal: %v", err)
+	}
+	return raw
 }

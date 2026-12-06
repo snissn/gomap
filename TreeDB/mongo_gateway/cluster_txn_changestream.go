@@ -26,13 +26,17 @@ var ErrClusterTxnSteppedDown = errors.New("cluster transaction coordinator stepp
 type ClusterTxnWriteOp uint8
 
 const (
-	// ClusterTxnWritePut inserts or replaces a document in the target collection.
+	// ClusterTxnWritePut inserts or replaces a document in the target collection
+	// (replacement update or upsert semantics).
 	ClusterTxnWritePut ClusterTxnWriteOp = iota + 1
 	// ClusterTxnWriteDelete removes a document from the target collection.
 	ClusterTxnWriteDelete
 	// ClusterTxnWriteUpdate applies a modifier update to an existing document in
 	// the target collection, preserving update change-stream semantics.
 	ClusterTxnWriteUpdate
+	// ClusterTxnWriteInsert inserts a new document and requires strict
+	// duplicate-key enforcement (must fail rather than overwrite an existing _id).
+	ClusterTxnWriteInsert
 )
 
 // ClusterTxnWrite describes a single document mutation staged inside a
