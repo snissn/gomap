@@ -1107,10 +1107,10 @@ func TestChangeStream_BatchExceedingMaxHistoryDoesNotLeakEvictedPersistedEvents(
 
 	hub := mgr2.getChangeStreamHub()
 	hub.mu.Lock()
-	histLen := len(hub.history)
+	histLen := hub.historyLen()
 	gotIDs := make([]string, histLen)
-	for i := range hub.history {
-		gotIDs[i] = string(hub.history[i].DocumentID)
+	for i := 0; i < histLen; i++ {
+		gotIDs[i] = string(hub.historyAt(i).DocumentID)
 	}
 	hub.mu.Unlock()
 	if histLen != 3 || gotIDs[0] != "d07" || gotIDs[1] != "d08" || gotIDs[2] != "d09" {
@@ -2043,7 +2043,8 @@ func TestChangeStream_PausedUpdateCallbackEmitsAfterWatchOpens(t *testing.T) {
 		hub := mgr.getChangeStreamHub()
 		hub.mu.Lock()
 		foundInHistory := false
-		for _, h := range hub.history {
+		for i := 0; i < hub.historyLen(); i++ {
+			h := hub.historyAt(i)
 			if h.Token == ev.Token && h.OperationType == ChangeOpUpdate && h.Collection == colName && string(h.DocumentID) == "k1" {
 				foundInHistory = true
 				break
@@ -3476,4 +3477,338 @@ func TestChangeStream_NativeBSONSameShapeUpdatePreservesPreimage(t *testing.T) {
 	}
 	t.Run("native", func(t *testing.T) { runCase(t, true) })
 	t.Run("legacy", func(t *testing.T) { runCase(t, false) })
+}
+
+func TestChangeStream_RingBufferWraparoundAndResize(t *testing.T) {
+	database, err := backenddb.Open(backenddb.Options{
+		Dir:        t.TempDir(),
+		Durability: backenddb.DurabilityWALOffRelaxed,
+	})
+	if err != nil {
+		t.Fatalf("open db: %v", err)
+	}
+	defer func() { _ = database.Close() }()
+
+	mgr := NewCollectionManager(database)
+	defer func() { _ = mgr.Close() }()
+
+	if err := mgr.EnableChangeStreamHistory(4); err != nil {
+		t.Fatalf("EnableChangeStreamHistory(4): %v", err)
+	}
+	col := mustCreateAndOpenCollection(t, mgr, "app.ring_wrap")
+
+	w, err := mgr.Watch(context.Background(), WatchOptions{Collection: "app.ring_wrap"})
+	if err != nil {
+		t.Fatalf("Watch: %v", err)
+	}
+	defer func() { _ = w.Close() }()
+
+	tokens := make([]ChangeResumeToken, 12)
+	for i := 0; i < 12; i++ {
+		id := fmt.Sprintf("doc-%02d", i)
+		doc := fmt.Sprintf(`{"_id":%q,"i":%d}`, id, i)
+		if _, err := col.Insert([]byte(id), []byte(doc)); err != nil {
+			t.Fatalf("Insert %d: %v", i, err)
+		}
+		ev := nextChangeEventWithTimeout(t, w, 2*time.Second)
+		tokens[i] = ev.Token
+	}
+
+	// Verify ring wrapped in-place and contains exactly doc-08..doc-11.
+	hub := mgr.getChangeStreamHub()
+	hub.mu.Lock()
+	if hub.historyLen() != 4 {
+		hub.mu.Unlock()
+		t.Fatalf("historyLen=%d, want 4", hub.historyLen())
+	}
+	if len(hub.history) != 4 {
+		hub.mu.Unlock()
+		t.Fatalf("ring capacity=%d, want 4", len(hub.history))
+	}
+	for i := 0; i < 4; i++ {
+		wantID := fmt.Sprintf("doc-%02d", 8+i)
+		if gotID := string(hub.historyAt(i).DocumentID); gotID != wantID {
+			hub.mu.Unlock()
+			t.Fatalf("historyAt(%d)=%q, want %q", i, gotID, wantID)
+		}
+	}
+	hub.mu.Unlock()
+
+	// Evicted tokens (0..7) must fail with ErrChangeStreamHistoryLost.
+	for _, evictedIdx := range []int{0, 6, 7} {
+		tok := tokens[evictedIdx]
+		if _, err := mgr.Watch(context.Background(), WatchOptions{
+			Collection:  "app.ring_wrap",
+			ResumeAfter: &tok,
+		}); !errors.Is(err, ErrChangeStreamHistoryLost) {
+			t.Fatalf("ResumeAfter evicted idx=%d err=%v, want ErrChangeStreamHistoryLost", evictedIdx, err)
+		}
+	}
+
+	// Oldest surviving token (idx=8) must replay doc-09, doc-10, doc-11.
+	oldestSurviving := tokens[8]
+	resumed, err := mgr.Watch(context.Background(), WatchOptions{
+		Collection:  "app.ring_wrap",
+		ResumeAfter: &oldestSurviving,
+	})
+	if err != nil {
+		t.Fatalf("Watch ResumeAfter oldest surviving: %v", err)
+	}
+	for _, wantIdx := range []int{9, 10, 11} {
+		ev := nextChangeEventWithTimeout(t, resumed, 2*time.Second)
+		wantID := fmt.Sprintf("doc-%02d", wantIdx)
+		if string(ev.DocumentID) != wantID {
+			_ = resumed.Close()
+			t.Fatalf("replayed docID=%q, want %q", string(ev.DocumentID), wantID)
+		}
+	}
+	_ = resumed.Close()
+
+	// Resize smaller (4 -> 2): doc-08 and doc-09 are evicted; doc-10 and doc-11 survive.
+	if err := mgr.EnableChangeStreamHistory(2); err != nil {
+		t.Fatalf("EnableChangeStreamHistory(2): %v", err)
+	}
+	if _, err := mgr.Watch(context.Background(), WatchOptions{
+		Collection:  "app.ring_wrap",
+		ResumeAfter: &tokens[9],
+	}); !errors.Is(err, ErrChangeStreamHistoryLost) {
+		t.Fatalf("ResumeAfter shrunk-evicted idx=9 err=%v, want ErrChangeStreamHistoryLost", err)
+	}
+	resumedSmall, err := mgr.Watch(context.Background(), WatchOptions{
+		Collection:  "app.ring_wrap",
+		ResumeAfter: &tokens[10],
+	})
+	if err != nil {
+		t.Fatalf("Watch ResumeAfter idx=10 after shrink: %v", err)
+	}
+	ev11 := nextChangeEventWithTimeout(t, resumedSmall, 2*time.Second)
+	if string(ev11.DocumentID) != "doc-11" {
+		_ = resumedSmall.Close()
+		t.Fatalf("replayed after shrink=%q, want doc-11", string(ev11.DocumentID))
+	}
+	_ = resumedSmall.Close()
+
+	// Resize larger (2 -> 8) and emit 6 more events; all 8 (doc-10..doc-17) must survive.
+	if err := mgr.EnableChangeStreamHistory(8); err != nil {
+		t.Fatalf("EnableChangeStreamHistory(8): %v", err)
+	}
+	for i := 12; i < 18; i++ {
+		id := fmt.Sprintf("doc-%02d", i)
+		doc := fmt.Sprintf(`{"_id":%q,"i":%d}`, id, i)
+		if _, err := col.Insert([]byte(id), []byte(doc)); err != nil {
+			t.Fatalf("Insert %d: %v", i, err)
+		}
+		_ = nextChangeEventWithTimeout(t, w, 2*time.Second)
+	}
+	resumedLarge, err := mgr.Watch(context.Background(), WatchOptions{
+		Collection:  "app.ring_wrap",
+		ResumeAfter: &tokens[10],
+	})
+	if err != nil {
+		t.Fatalf("Watch ResumeAfter idx=10 after grow: %v", err)
+	}
+	defer func() { _ = resumedLarge.Close() }()
+	for wantIdx := 11; wantIdx < 18; wantIdx++ {
+		ev := nextChangeEventWithTimeout(t, resumedLarge, 2*time.Second)
+		wantID := fmt.Sprintf("doc-%02d", wantIdx)
+		if string(ev.DocumentID) != wantID {
+			t.Fatalf("replayed after grow=%q, want %q", string(ev.DocumentID), wantID)
+		}
+	}
+
+	// Verify historyPopFront zeroes evicted slots so old byte slices can be GC'd.
+	hub.mu.Lock()
+	poppedIdx := hub.historyHead
+	evPopped, ok := hub.historyPopFront()
+	if !ok || string(evPopped.DocumentID) != "doc-10" {
+		hub.mu.Unlock()
+		t.Fatalf("historyPopFront=(%q, %v), want (doc-10, true)", string(evPopped.DocumentID), ok)
+	}
+	if hub.history[poppedIdx].DocumentID != nil || hub.history[poppedIdx].FullDocument != nil {
+		hub.mu.Unlock()
+		t.Fatalf("evicted ring slot %d was not zeroed", poppedIdx)
+	}
+	hub.mu.Unlock()
+}
+
+func TestChangeStream_MultiManagerSharedHubCrossVisibility(t *testing.T) {
+	database, err := backenddb.Open(backenddb.Options{
+		Dir:        t.TempDir(),
+		Durability: backenddb.DurabilityWALOffRelaxed,
+	})
+	if err != nil {
+		t.Fatalf("open db: %v", err)
+	}
+	defer func() { _ = database.Close() }()
+
+	mgrA := NewCollectionManager(database)
+	mgrB := NewCollectionManager(database)
+
+	if mgrA.changeStreamEnabled() || mgrB.changeStreamEnabled() {
+		t.Fatal("expected changeStreamEnabled=false before Watch")
+	}
+	if mgrA.getChangeStreamHub() != mgrB.getChangeStreamHub() {
+		t.Fatal("expected managers sharing *backenddb.DB to share one changeStreamHub")
+	}
+
+	colA := mustCreateAndOpenCollection(t, mgrA, "app.shared.a")
+	_ = mustCreateAndOpenCollection(t, mgrA, "app.shared.b")
+	colBB, err := mgrB.OpenCollection("app.shared.b")
+	if err != nil {
+		t.Fatalf("mgrB.OpenCollection(b): %v", err)
+	}
+
+	// Manager A watches; Manager B must immediately observe active=true.
+	wA, err := mgrA.Watch(context.Background(), WatchOptions{CollectionPrefix: "app.shared."})
+	if err != nil {
+		t.Fatalf("mgrA.Watch: %v", err)
+	}
+	defer func() { _ = wA.Close() }()
+
+	if !mgrA.changeStreamEnabled() || !mgrB.changeStreamEnabled() {
+		t.Fatalf("expected both managers active after mgrA.Watch: A=%v B=%v", mgrA.changeStreamEnabled(), mgrB.changeStreamEnabled())
+	}
+
+	// Manager B also opens a watcher so we can verify closing mgrB closes wB but keeps wA alive.
+	wB, err := mgrB.Watch(context.Background(), WatchOptions{CollectionPrefix: "app.shared."})
+	if err != nil {
+		t.Fatalf("mgrB.Watch: %v", err)
+	}
+
+	// Manager B performs insert, update, delete on app.shared.b -> Manager A receives all three.
+	if _, err := colBB.Insert([]byte("k1"), []byte(`{"_id":"k1","v":1}`)); err != nil {
+		t.Fatalf("colBB.Insert: %v", err)
+	}
+	if _, _, err := colBB.Update([]byte("k1"), func(_ []byte) ([]byte, bool, error) {
+		return []byte(`{"_id":"k1","v":2}`), true, nil
+	}); err != nil {
+		t.Fatalf("colBB.Update: %v", err)
+	}
+	if err := colBB.Delete([]byte("k1")); err != nil {
+		t.Fatalf("colBB.Delete: %v", err)
+	}
+
+	wantOps := []ChangeOperationType{ChangeOpInsert, ChangeOpUpdate, ChangeOpDelete}
+	var prevTok ChangeResumeToken
+	for _, wantOp := range wantOps {
+		ev := nextChangeEventWithTimeout(t, wA, 2*time.Second)
+		if ev.OperationType != wantOp || string(ev.DocumentID) != "k1" {
+			t.Fatalf("wA got (%s, %q), want (%s, k1)", ev.OperationType, string(ev.DocumentID), wantOp)
+		}
+		if !prevTok.IsZero() && ev.Token.Compare(prevTok) <= 0 {
+			t.Fatalf("non-monotonic token: prev=%+v cur=%+v", prevTok, ev.Token)
+		}
+		prevTok = ev.Token
+	}
+
+	// Concurrent writes from mgrA (app.shared.a) and mgrB (app.shared.b) under -race.
+	var (
+		wg   sync.WaitGroup
+		errA error
+		errB error
+	)
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 16; i++ {
+			id := fmt.Sprintf("a-%02d", i)
+			if _, err := colA.Insert([]byte(id), []byte(fmt.Sprintf(`{"_id":%q,"src":"A"}`, id))); err != nil {
+				errA = err
+				return
+			}
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 16; i++ {
+			id := fmt.Sprintf("b-%02d", i)
+			if _, err := colBB.Insert([]byte(id), []byte(fmt.Sprintf(`{"_id":%q,"src":"B"}`, id))); err != nil {
+				errB = err
+				return
+			}
+		}
+	}()
+	wg.Wait()
+	if errA != nil {
+		t.Fatalf("concurrent colA.Insert: %v", errA)
+	}
+	if errB != nil {
+		t.Fatalf("concurrent colBB.Insert: %v", errB)
+	}
+	for i := 0; i < 32; i++ {
+		_ = nextChangeEventWithTimeout(t, wA, 2*time.Second)
+	}
+
+	// Closing Manager B closes wB, but keeps Manager A's stream alive!
+	if err := mgrB.Close(); err != nil {
+		t.Fatalf("mgrB.Close: %v", err)
+	}
+	if _, err := wB.Next(context.Background()); !errors.Is(err, ErrChangeStreamClosed) {
+		t.Fatalf("wB.Next after mgrB.Close err=%v, want ErrChangeStreamClosed", err)
+	}
+	if !mgrA.changeStreamEnabled() {
+		t.Fatal("expected mgrA to remain active after mgrB.Close")
+	}
+
+	// Open Manager C on the same DB after mgrB closed; C writes and A receives.
+	mgrC := NewCollectionManager(database)
+	colC, err := mgrC.OpenCollection("app.shared.b")
+	if err != nil {
+		t.Fatalf("mgrC.OpenCollection: %v", err)
+	}
+	if !mgrC.changeStreamEnabled() {
+		t.Fatal("expected newly opened mgrC to inherit active=true from shared hub")
+	}
+	if _, err := colC.Insert([]byte("from-c"), []byte(`{"_id":"from-c","v":3}`)); err != nil {
+		t.Fatalf("colC.Insert: %v", err)
+	}
+	evC := nextChangeEventWithTimeout(t, wA, 2*time.Second)
+	if evC.OperationType != ChangeOpInsert || string(evC.DocumentID) != "from-c" {
+		t.Fatalf("wA got (%s, %q), want (insert, from-c)", evC.OperationType, string(evC.DocumentID))
+	}
+
+	// Enable durable history on mgrA, emit via mgrC, close mgrA (non-last),
+	// emit another via mgrC, then close mgrC (last manager -> persists cleanly).
+	if err := mgrA.EnableChangeStreamHistory(32); err != nil {
+		t.Fatalf("mgrA.EnableChangeStreamHistory: %v", err)
+	}
+	if _, err := colC.Insert([]byte("persist-1"), []byte(`{"_id":"persist-1","v":10}`)); err != nil {
+		t.Fatalf("colC.Insert persist-1: %v", err)
+	}
+	evP1 := nextChangeEventWithTimeout(t, wA, 2*time.Second)
+
+	if err := mgrA.Close(); err != nil {
+		t.Fatalf("mgrA.Close: %v", err)
+	}
+	if _, err := colC.Insert([]byte("persist-2"), []byte(`{"_id":"persist-2","v":20}`)); err != nil {
+		t.Fatalf("colC.Insert persist-2: %v", err)
+	}
+	if err := mgrC.Close(); err != nil {
+		t.Fatalf("mgrC.Close: %v", err)
+	}
+
+	// Verify registry entry is removed once the last referencing manager closes.
+	sharedChangeStreamRegistryMu.Lock()
+	_, stillRegistered := sharedChangeStreamRegistry[database]
+	sharedChangeStreamRegistryMu.Unlock()
+	if stillRegistered {
+		t.Fatal("expected sharedChangeStreamRegistry entry to be removed when last manager closed")
+	}
+
+	// Reopen a fresh manager on the same DB and resume from evP1.Token -> receives persist-2.
+	mgrD := NewCollectionManager(database)
+	defer func() { _ = mgrD.Close() }()
+	wD, err := mgrD.Watch(context.Background(), WatchOptions{
+		Collection:  "app.shared.b",
+		ResumeAfter: &evP1.Token,
+	})
+	if err != nil {
+		t.Fatalf("mgrD.Watch ResumeAfter evP1: %v", err)
+	}
+	defer func() { _ = wD.Close() }()
+
+	evP2 := nextChangeEventWithTimeout(t, wD, 2*time.Second)
+	if evP2.OperationType != ChangeOpInsert || string(evP2.DocumentID) != "persist-2" {
+		t.Fatalf("wD resumed got (%s, %q), want (insert, persist-2)", evP2.OperationType, string(evP2.DocumentID))
+	}
 }
