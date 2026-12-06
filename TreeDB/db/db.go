@@ -5016,7 +5016,7 @@ func (db *DB) finalizeCommitLockedWithOptions(newRootID uint64, sysRootID uint64
 	rootReuseLocked = false
 	watermarkHold += time.Since(holdStart)
 	db.observePublishWatermark(watermarkWait, watermarkHold, watermarkWait+watermarkHold)
-	commitWriteBytes := int64(metrics.IndexWriteBytes) + int64(metrics.SlabWriteBytes) + int64(metrics.PrimaryBytesWritten)
+	commitWriteBytes := int64(metrics.IndexWriteBytes) + int64(metrics.PrimaryBytesWritten)
 	if retiredBytes := int64(len(retired)) * page.PageSize; retiredBytes > commitWriteBytes {
 		commitWriteBytes = retiredBytes
 	}
