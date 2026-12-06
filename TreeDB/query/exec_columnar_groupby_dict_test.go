@@ -220,3 +220,81 @@ func TestAccumulateDictKeyPart_Float64AllNaNGroupAndMemGuard(t *testing.T) {
 		t.Fatalf("expected handled=false when float64 workspace exceeds maxMemBytes/2")
 	}
 }
+
+func TestAccumulateDictKeyPart_Float64SubtotalOverflowFallsBack(t *testing.T) {
+	dict := [][]byte{[]byte("g1")}
+	b1 := &collections.ProjectedColumnBatch{
+		Rows: 1,
+		Columns: []collections.ProjectedColumnSlice{
+			{Kind: collections.ProjectedColumnString, DictBytes: dict, DictCodes: []int64{0}},
+			{Kind: collections.ProjectedColumnFloat64, Float64s: []float64{math.MaxFloat64}},
+		},
+	}
+	b2 := &collections.ProjectedColumnBatch{
+		Rows: 2,
+		Columns: []collections.ProjectedColumnSlice{
+			{Kind: collections.ProjectedColumnString, DictBytes: dict, DictCodes: []int64{0, 0}},
+			{Kind: collections.ProjectedColumnFloat64, Float64s: []float64{-math.MaxFloat64, -math.MaxFloat64}},
+		},
+	}
+
+	// Single-agg fast path (AggSum and AggAvg)
+	for _, op := range []AggOp{AggSum, AggAvg} {
+		tbl := newTestArenaGroupTable(t, op)
+		scratch := &ExecutorScratch{GroupKeys: make([]Value, 1)}
+		aggs := []fastIntAggSpec{{op: op, colSlot: 1}}
+
+		handled, err := accumulateDictKeyPart(b1, 0, aggs, false, nil, tbl, scratch)
+		if err != nil || !handled {
+			t.Fatalf("op=%v batch 1 expected handled=true err=nil, got handled=%v err=%v", op, handled, err)
+		}
+		handled, err = accumulateDictKeyPart(b2, 0, aggs, false, nil, tbl, scratch)
+		if err != nil {
+			t.Fatalf("op=%v batch 2 unexpected err: %v", op, err)
+		}
+		if handled {
+			t.Fatalf("op=%v batch 2 expected handled=false on subtotal overflow", op)
+		}
+		// Verify tbl was not mutated by declined batch 2.
+		if got := tbl.aggs[0].sumFloat(); got != math.MaxFloat64 || tbl.aggs[0].count != 1 {
+			t.Fatalf("op=%v tbl mutated on fallback: sum=%v count=%d", op, got, tbl.aggs[0].count)
+		}
+		// Apply batch 2 via row-based fallback and verify exact finite result.
+		for _, v := range b2.Columns[1].Float64s {
+			if err := tbl.updateAggState(&tbl.aggs[0], Float64Value(v)); err != nil {
+				t.Fatalf("op=%v row fallback updateAggState: %v", op, err)
+			}
+		}
+		got := tbl.finalizeAgg(&tbl.aggs[0])
+		want := -math.MaxFloat64
+		if op == AggAvg {
+			want = -math.MaxFloat64 / 3
+		}
+		if got.Kind != KindFloat64 || got.F64 != want {
+			t.Fatalf("op=%v finalized fallback got %+v want %v", op, got, want)
+		}
+	}
+
+	// Multi-agg path: COUNT(*) + SUM(v)
+	specs := []compiledAggSpec{{op: AggCountStar}, {op: AggSum}}
+	tblMulti, err := newArenaGroupTable(1, specs, NullSemanticsSQL, NewByteArena(0), NewValueArena(0), 0, nil)
+	if err != nil {
+		t.Fatalf("newArenaGroupTable multi: %v", err)
+	}
+	scratch := &ExecutorScratch{GroupKeys: make([]Value, 1)}
+	multiAggs := []fastIntAggSpec{{op: AggCountStar, colSlot: -1}, {op: AggSum, colSlot: 1}}
+	handled, err := accumulateDictKeyPart(b1, 0, multiAggs, false, nil, tblMulti, scratch)
+	if err != nil || !handled {
+		t.Fatalf("multi batch 1 expected handled=true err=nil, got handled=%v err=%v", handled, err)
+	}
+	handled, err = accumulateDictKeyPart(b2, 0, multiAggs, false, nil, tblMulti, scratch)
+	if err != nil {
+		t.Fatalf("multi batch 2 unexpected err: %v", err)
+	}
+	if handled {
+		t.Fatalf("multi batch 2 expected handled=false on subtotal overflow")
+	}
+	if tblMulti.aggs[0].count != 1 || tblMulti.aggs[1].sumFloat() != math.MaxFloat64 || tblMulti.aggs[1].count != 1 {
+		t.Fatalf("multi tbl mutated on fallback: count=%d sum=%v sumCount=%d", tblMulti.aggs[0].count, tblMulti.aggs[1].sumFloat(), tblMulti.aggs[1].count)
+	}
+}

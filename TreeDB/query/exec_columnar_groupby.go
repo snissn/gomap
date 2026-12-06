@@ -1445,6 +1445,13 @@ func accumulateDictKeyFloatPart(
 					}
 				}
 			}
+			if a0.op == AggSum || a0.op == AggAvg {
+				for ci := range partAggs {
+					if partAggs[ci].count > 0 && (math.IsInf(partAggs[ci].sum, 0) || math.IsNaN(partAggs[ci].sum)) {
+						return false, nil
+					}
+				}
+			}
 			for ci := range partAggs {
 				if !partAggs[ci].seen && partAggs[ci].count == 0 {
 					continue
@@ -1497,6 +1504,27 @@ func accumulateDictKeyFloatPart(
 				continue
 			}
 			updateRow(r)
+		}
+	}
+
+	for ai, a := range aggs {
+		if a.op != AggSum && a.op != AggAvg {
+			continue
+		}
+		for ci := 0; ci < dictLen; ci++ {
+			if active[ci] == 0 {
+				continue
+			}
+			acc := &partAggs[ci*numAggs+ai]
+			if acc.count > 0 && (math.IsInf(acc.sum, 0) || math.IsNaN(acc.sum)) {
+				return false, nil
+			}
+		}
+		if hasNullKey {
+			acc := &nullAggs[ai]
+			if acc.count > 0 && (math.IsInf(acc.sum, 0) || math.IsNaN(acc.sum)) {
+				return false, nil
+			}
 		}
 	}
 
