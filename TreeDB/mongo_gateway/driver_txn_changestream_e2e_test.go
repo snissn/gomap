@@ -49,17 +49,21 @@ func (m *driverMultiShardSubmitter) PrepareShardTransaction(ctx context.Context,
 	return m.testMultiShardSubmitter.PrepareShardTransaction(ctx, txnID, groupID, expectedTerm, writes)
 }
 
-func (m *driverMultiShardSubmitter) ScanShardDocuments(_ context.Context, groupID, collection string) ([][]byte, error) {
+func (m *driverMultiShardSubmitter) ScanShardDocuments(_ context.Context, groupID, collection string, maxDocs int) ([][]byte, bool, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	prefix := groupID + "\x00" + collection + "\x00"
 	var out [][]byte
 	for k, v := range m.docs {
-		if strings.HasPrefix(k, prefix) {
-			out = append(out, append([]byte(nil), v...))
+		if !strings.HasPrefix(k, prefix) {
+			continue
 		}
+		if maxDocs > 0 && len(out) >= maxDocs {
+			return nil, true, nil
+		}
+		out = append(out, append([]byte(nil), v...))
 	}
-	return out, nil
+	return out, false, nil
 }
 
 // driverMultiShardNoQuerySubmitter intentionally does NOT implement
@@ -806,6 +810,101 @@ func TestDriverE2E_CrossShardRYW_FindAggregateCountUpdateManyDeleteMany(t *testi
 		})
 		if err != nil {
 			t.Fatalf("WithTransaction exact-_id snapshot test failed: %v", err)
+		}
+	})
+
+	t.Run("ScanBudgetExceeded_FailsClosedWithoutRetainingSnapshot", func(t *testing.T) {
+		sub := newDriverMultiShardSubmitter()
+		sub.setRoute("app", "users", "group-a", 1)
+		for i := 1; i <= 5; i++ {
+			sub.seedDocument(t, "group-a", "app", "users", bson.D{
+				{Key: "_id", Value: "u" + string(rune('0'+i))},
+				{Key: "role", Value: "member"},
+			})
+		}
+
+		srv := NewServer()
+		srv.ClusterSubmitter = sub
+		srv.MaxFindScanDocuments = 3
+
+		// Direct helper assertion: scanMultiShardTxnCollection fails closed before retaining snapshot or baselines.
+		entry := &mongoActiveTxn{multiShard: true}
+		if _, err := scanMultiShardTxnCollection(context.Background(), sub, entry, nil, "group-a", "app.users", srv.maxFindScanDocuments()); err == nil || !strings.Contains(err.Error(), "exceeded 3 documents") {
+			t.Fatalf("expected scan-budget error for 5 docs with maxDocs=3, got %v", err)
+		}
+		if len(entry.multiShardColSnapshots) != 0 || len(entry.multiShardBaselines) != 0 {
+			t.Fatalf("expected no retained snapshot or baselines on budget error, got snapshots=%d baselines=%d",
+				len(entry.multiShardColSnapshots), len(entry.multiShardBaselines))
+		}
+
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("net.Listen: %v", err)
+		}
+		srvCtx, srvCancel := context.WithCancel(context.Background())
+		go func() {
+			for {
+				conn, err := ln.Accept()
+				if err != nil {
+					return
+				}
+				go func(c net.Conn) {
+					_ = srv.ServeConn(srvCtx, c)
+				}(conn)
+			}
+		}()
+		defer func() {
+			srv.Close()
+			srvCancel()
+			_ = ln.Close()
+		}()
+
+		client, err := mongo.Connect(options.Client().
+			ApplyURI("mongodb://" + ln.Addr().String()).
+			SetDirect(true).
+			SetServerSelectionTimeout(3 * time.Second))
+		if err != nil {
+			t.Fatalf("mongo.Connect: %v", err)
+		}
+		defer func() { _ = client.Disconnect(context.Background()) }()
+
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+
+		// Transactional non-exact find must fail closed with scan-budget error.
+		sess1, err := client.StartSession()
+		if err != nil {
+			t.Fatalf("StartSession(find): %v", err)
+		}
+		defer sess1.EndSession(ctx)
+		if err := sess1.StartTransaction(); err != nil {
+			t.Fatalf("StartTransaction(find): %v", err)
+		}
+		findErr := mongo.WithSession(ctx, sess1, func(sessCtx context.Context) error {
+			_, err := client.Database("app").Collection("users").Find(sessCtx, bson.D{{Key: "role", Value: "member"}})
+			return err
+		})
+		if findErr == nil || !strings.Contains(findErr.Error(), "exceeded 3 documents") {
+			t.Fatalf("expected transactional find scan-budget error, got %v", findErr)
+		}
+
+		// Transactional non-exact count must also fail closed with scan-budget error.
+		sess2, err := client.StartSession()
+		if err != nil {
+			t.Fatalf("StartSession(count): %v", err)
+		}
+		defer sess2.EndSession(ctx)
+		if err := sess2.StartTransaction(); err != nil {
+			t.Fatalf("StartTransaction(count): %v", err)
+		}
+		countErr := mongo.WithSession(ctx, sess2, func(sessCtx context.Context) error {
+			return client.Database("app").RunCommand(sessCtx, bson.D{
+				{Key: "count", Value: "users"},
+				{Key: "query", Value: bson.D{{Key: "role", Value: "member"}}},
+			}).Err()
+		})
+		if countErr == nil || !strings.Contains(countErr.Error(), "exceeded 3 documents") {
+			t.Fatalf("expected transactional count scan-budget error, got %v", countErr)
 		}
 	})
 

@@ -71,7 +71,7 @@ type ClusterMultiShardTxnProvider interface {
 // to support cross-shard transactional reads (find, count, aggregate) and
 // non-exact-_id transactional update/delete filters over an RYW shard snapshot.
 type ClusterMultiShardQueryProvider interface {
-	ScanShardDocuments(ctx context.Context, groupID, collection string) ([][]byte, error)
+	ScanShardDocuments(ctx context.Context, groupID, collection string, maxDocs int) (docs [][]byte, truncated bool, err error)
 }
 
 // GroupChangeStreamSource streams committed change events for a single Raft
@@ -605,7 +605,7 @@ func (s *Server) stageMultiShardTxnCommand(ctx context.Context, provider Cluster
 			if !ok {
 				return commandError(commandCodeBadValue, "BadValue", "cross-shard transactional find with non-_id filter requires ClusterMultiShardQueryProvider")
 			}
-			rows, err = scanMultiShardTxnCollection(ctx, qp, entry, nil, groupID, colName)
+			rows, err = scanMultiShardTxnCollection(ctx, qp, entry, nil, groupID, colName, s.maxFindScanDocuments())
 			if err != nil {
 				return mongoClusterMutationCommandError(err)
 			}
@@ -695,7 +695,7 @@ func (s *Server) stageMultiShardTxnCommand(ctx context.Context, provider Cluster
 			if !ok {
 				return commandError(commandCodeBadValue, "BadValue", "cross-shard transactional count with non-_id filter requires ClusterMultiShardQueryProvider")
 			}
-			rows, err = scanMultiShardTxnCollection(ctx, qp, entry, nil, groupID, colName)
+			rows, err = scanMultiShardTxnCollection(ctx, qp, entry, nil, groupID, colName, s.maxFindScanDocuments())
 			if err != nil {
 				return mongoClusterMutationCommandError(err)
 			}
@@ -771,7 +771,7 @@ func (s *Server) stageMultiShardTxnCommand(ctx context.Context, provider Cluster
 			if !ok {
 				return commandError(commandCodeBadValue, "BadValue", "cross-shard transactional aggregate requires ClusterMultiShardQueryProvider")
 			}
-			rows, err = scanMultiShardTxnCollection(ctx, qp, entry, nil, groupID, colName)
+			rows, err = scanMultiShardTxnCollection(ctx, qp, entry, nil, groupID, colName, s.maxFindScanDocuments())
 			if err != nil {
 				return mongoClusterMutationCommandError(err)
 			}
@@ -873,7 +873,7 @@ func (s *Server) stageMultiShardTxnCommand(ctx context.Context, provider Cluster
 				if !ok {
 					return commandError(commandCodeBadValue, "BadValue", exactErr.Error())
 				}
-				rows, err := scanMultiShardTxnCollection(ctx, qp, entry, staged, groupID, colName)
+				rows, err := scanMultiShardTxnCollection(ctx, qp, entry, staged, groupID, colName, s.maxFindScanDocuments())
 				if err != nil {
 					return mongoClusterMutationCommandError(err)
 				}
@@ -1000,7 +1000,7 @@ func (s *Server) stageMultiShardTxnCommand(ctx context.Context, provider Cluster
 				if !ok {
 					return commandError(commandCodeBadValue, "BadValue", exactErr.Error())
 				}
-				rows, err := scanMultiShardTxnCollection(ctx, qp, entry, staged, groupID, colName)
+				rows, err := scanMultiShardTxnCollection(ctx, qp, entry, staged, groupID, colName, s.maxFindScanDocuments())
 				if err != nil {
 					return mongoClusterMutationCommandError(err)
 				}
@@ -1060,6 +1060,7 @@ func scanMultiShardTxnCollection(
 	entry *mongoActiveTxn,
 	pending []ClusterTxnWrite,
 	groupID, colName string,
+	maxDocs int,
 ) ([]multiShardOverlayDoc, error) {
 	colKey := groupID + "\x00" + colName
 	var overlay map[string]multiShardOverlayDoc
@@ -1080,9 +1081,12 @@ func scanMultiShardTxnCollection(
 	}
 
 	if overlay == nil {
-		committedDocs, err := queryProvider.ScanShardDocuments(ctx, groupID, colName)
+		committedDocs, truncated, err := queryProvider.ScanShardDocuments(ctx, groupID, colName, maxDocs)
 		if err != nil {
 			return nil, err
+		}
+		if truncated || (maxDocs > 0 && len(committedDocs) > maxDocs) {
+			return nil, fmt.Errorf("Mongo gateway transaction scan requires a bounded scan and exceeded %d documents", maxDocs)
 		}
 		overlay = make(map[string]multiShardOverlayDoc, len(committedDocs))
 		snap := make(map[string][]byte, len(committedDocs))
