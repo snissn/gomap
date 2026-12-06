@@ -777,8 +777,13 @@ func execCreateTable(ctx context.Context, mgr *collections.CollectionManager, st
 
 	switch engine {
 	case collections.EngineDocument:
-		if len(stmt.Columns) > 0 {
-			return fmt.Errorf("treedb/sql: ENGINE = document does not support typed column definitions (use ENGINE = row, column, hybrid, or vector)")
+		if hasPrimaryKey {
+			return fmt.Errorf("treedb/sql: PRIMARY KEY column %q is not supported on ENGINE = document", pkColName)
+		}
+		for _, col := range stmt.Columns {
+			if !col.Nullable {
+				return fmt.Errorf("treedb/sql: NOT NULL constraint on column %q is not supported on ENGINE = document (use ENGINE = row or template_v1 ENGINE = hybrid)", col.Name)
+			}
 		}
 		if hasColumnFilter {
 			return fmt.Errorf("treedb/sql: CREATE TABLE option \"columns\" is not supported for ENGINE = document")
@@ -987,7 +992,7 @@ func execCreateTable(ctx context.Context, mgr *collections.CollectionManager, st
 	if _, hasDeclaredID := colIdxByName["_id"]; hasDeclaredID && cfg.RowSchema == nil {
 		return fmt.Errorf("treedb/sql: declared column \"_id\" is only supported on tables with a strict row schema (ENGINE = row or template_v1 ENGINE = hybrid)")
 	}
-	if cfg.RowSchema == nil && len(stmt.Columns) > 0 {
+	if cfg.RowSchema == nil && engine != collections.EngineDocument && len(stmt.Columns) > 0 {
 		projected := make(map[string]struct{}, len(cfg.Columns))
 		for _, c := range cfg.Columns {
 			projected[c.Name] = struct{}{}
@@ -1739,9 +1744,16 @@ func ExecAlterTableAddColumn(ctx context.Context, mgr *collections.CollectionMan
 		return fmt.Errorf("%w: ALTER TABLE ADD COLUMN is not supported on typed column tables or tables with column sidecars or vector indexes", ErrUnsupportedSQL)
 	}
 
-	// Schemaless document/json collections: validated no-op.
+	// Document collections without a strict RowSchema still persist declared
+	// column order in Options.DeclaredColumns so positional INSERT stays in sync.
 	if meta.Options.RowSchema == nil {
-		return nil
+		if colDef.Name == "_id" {
+			return fmt.Errorf("treedb/sql: declared column \"_id\" is only supported on tables with a strict row schema (ENGINE = row or template_v1 ENGINE = hybrid)")
+		}
+		if !colDef.Nullable {
+			return fmt.Errorf("treedb/sql: NOT NULL constraint on column %q is not supported on ENGINE = document (use ENGINE = row or template_v1 ENGINE = hybrid)", colDef.Name)
+		}
+		return execAlterDocumentTableAddColumn(ctx, mgr, col, meta, stmt.Table, colDef.Name)
 	}
 
 	if engine == collections.EngineRow && mc.isVector && colDef.VectorDims > 0 {
@@ -1917,6 +1929,148 @@ func ExecAlterTableAddColumn(ctx context.Context, mgr *collections.CollectionMan
 	published = true
 	if policy.Enabled {
 		if newCol, oErr := mgr.OpenCollection(stmt.Table); oErr == nil {
+			newCol.SetRLSPolicy(policy)
+		}
+	}
+	return nil
+}
+
+func execAlterDocumentTableAddColumn(
+	ctx context.Context,
+	mgr *collections.CollectionManager,
+	col *collections.Collection,
+	meta collections.CollectionMeta,
+	table string,
+	colName string,
+) error {
+	var existingDeclared []string
+	if meta.Options.DeclaredColumns != nil {
+		existingDeclared = *meta.Options.DeclaredColumns
+	}
+	for _, existing := range existingDeclared {
+		if existing == colName {
+			return fmt.Errorf("treedb/sql: duplicate column %q in table %q", colName, table)
+		}
+	}
+
+	policy := col.RLSPolicy()
+	if policy.Enabled {
+		p, ok := collections.PrincipalFromContext(ctx)
+		if !ok {
+			return collections.ErrRLSMissingPrincipal
+		}
+		if !p.AllowBypass {
+			return fmt.Errorf("%w: ALTER TABLE ADD COLUMN on RLS-enabled table %q requires an AllowBypass principal", collections.ErrRLSDenied, table)
+		}
+	}
+
+	// Read all existing document IDs (honoring RLS) and copy raw payloads
+	// losslessly across all formats: BSON/JSON bytes are copied bit-for-bit,
+	// and template-v1 stored documents are re-enveloped as self-contained
+	// TD1I+TD1H with their template definitions so native types (including
+	// raw bytes, int64, uint64, etc.) are preserved without JSON round-trips.
+	cp, err := query.Compile(col, mgr, query.QueryPlan{
+		CollectionName: table,
+		PostProject: []query.NamedExpr{
+			{Name: "_id", Expr: query.Field("_id")},
+		},
+	}, query.QueryOptions{NullSemantics: query.NullSemanticsSQL})
+	if err != nil {
+		return err
+	}
+	res, err := cp.Execute(ctx)
+	if err != nil {
+		return err
+	}
+
+	format := normalizeDocFormat(col.StorageLayoutSummary().DocumentFormat)
+	var mat *collections.StoredDocumentJSONMaterializer
+	if format == collections.DocumentFormatTemplateV1 && len(res.Rows) > 0 {
+		mat, err = col.NewStoredDocumentJSONMaterializer()
+		if err != nil {
+			return err
+		}
+		defer func() { _ = mat.Close() }()
+	}
+
+	savedIDs := make([][]byte, len(res.Rows))
+	savedDocs := make([][]byte, len(res.Rows))
+	for i, r := range res.Rows {
+		idBytes := []byte(r.Values[0].AsString())
+		rawDoc, getErr := col.GetContext(ctx, idBytes)
+		if getErr != nil {
+			return getErr
+		}
+		if mat != nil {
+			rawDoc, getErr = mat.StoredDocumentTemplateV1IngestEnvelope(rawDoc)
+			if getErr != nil {
+				return getErr
+			}
+		}
+		savedIDs[i] = idBytes
+		savedDocs[i] = rawDoc
+	}
+
+	extended := make([]string, len(existingDeclared)+1)
+	copy(extended, existingDeclared)
+	extended[len(existingDeclared)] = colName
+
+	var tempName string
+	for attempt := 0; attempt < 32; attempt++ {
+		cand := fmt.Sprintf("__treedb_sql_alter_%d_%d", time.Now().UnixNano(), alterTempSeq.Add(1))
+		tempMeta := meta
+		tempMeta.Name = cand
+		tempMeta.Options.DeclaredColumns = &extended
+		_, existed, cErr := mgr.CreateCollectionWithStatus(tempMeta)
+		if cErr != nil {
+			return cErr
+		}
+		if !existed {
+			tempName = cand
+			break
+		}
+	}
+	if tempName == "" {
+		return fmt.Errorf("treedb/sql: failed to allocate staging collection for ALTER TABLE %q", table)
+	}
+	published := false
+	defer func() {
+		if !published {
+			_, _ = mgr.DropCollection(tempName)
+		}
+	}()
+
+	tempCol, err := mgr.OpenCollection(tempName)
+	if err != nil {
+		return err
+	}
+	if policy.Enabled {
+		tempCol.SetRLSPolicy(policy)
+	}
+	if len(savedIDs) > 0 {
+		const chunkSize = 1024
+		for start := 0; start < len(savedIDs); start += chunkSize {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			end := start + chunkSize
+			if end > len(savedIDs) {
+				end = len(savedIDs)
+			}
+			if _, err := tempCol.InsertBatchContext(ctx, savedIDs[start:end], savedDocs[start:end]); err != nil {
+				return err
+			}
+		}
+	}
+	if err := mgr.RenameCollection(tempName, table, true); err != nil {
+		if errors.Is(err, collections.ErrRenameCollectionUnsupported) {
+			return fmt.Errorf("%w: %v", ErrUnsupportedSQL, err)
+		}
+		return err
+	}
+	published = true
+	if policy.Enabled {
+		if newCol, oErr := mgr.OpenCollection(table); oErr == nil {
 			newCol.SetRLSPolicy(policy)
 		}
 	}
