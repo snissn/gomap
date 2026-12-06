@@ -251,7 +251,7 @@ func (f *File) appendGroupedRecordBatchFromRecord(header []byte, payload []byte,
 	raw := framePayload
 	pooledRaw := false
 	if frame.Flags&frameFlagEncoded != 0 {
-		decodeDst := f.takeDecodeScratch(int(rawLen))
+		decodeDst := f.takeDecodeScratch(zstdDecodeDstCap(rawLen))
 		pooledRaw = true
 		raw, err = decodeFramePayloadWithCipherTo(frame, framePayload, f.dictLookup, f.cipher, first.FileID, first.Offset-4, rawLen, decodeDst)
 		if err != nil {

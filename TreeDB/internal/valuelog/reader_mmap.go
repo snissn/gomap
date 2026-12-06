@@ -726,7 +726,7 @@ func (f *File) readViaMmapView(ptr page.ValuePtr, verifyCRC bool) ([]byte, error
 		// spans the full decoded payload. Decode directly into the output slice
 		// to avoid an intermediate decode scratch + copy.
 		if f.templateLookup == nil && k == 1 && valStart == 0 && valEnd == rawLen {
-			out := make([]byte, 0, int(rawLen))
+			out := make([]byte, 0, zstdDecodeDstCap(rawLen))
 			out, err := decodeFramePayloadWithCipherTo(frame, payload[prefixLen:], f.dictLookup, f.cipher, f.ID, uint64(start), rawLen, out)
 			if err != nil {
 				return nil, err, true
@@ -745,9 +745,9 @@ func (f *File) readViaMmapView(ptr page.ValuePtr, verifyCRC bool) ([]byte, error
 		if retainRaw {
 			// Cached grouped payload bytes must not be backed by pooled decode
 			// scratch, since readViaMmapView may hand out views into cached raw.
-			raw = make([]byte, 0, int(rawLen))
+			raw = make([]byte, 0, zstdDecodeDstCap(rawLen))
 		} else {
-			raw = f.takeDecodeScratch(int(rawLen))
+			raw = f.takeDecodeScratch(zstdDecodeDstCap(rawLen))
 		}
 
 		raw, err := decodeFramePayloadWithCipherTo(frame, payload[prefixLen:], f.dictLookup, f.cipher, f.ID, uint64(start), rawLen, raw)

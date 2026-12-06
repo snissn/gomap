@@ -187,10 +187,13 @@ func decodeBlockPayload(codecID uint8, payload []byte, rawLen uint32, dst []byte
 		}
 		return dst[:n], nil
 	case BlockCodecZSTD:
+		needCap := zstdDecodeDstCap(rawLen)
 		if cap(dst) < int(rawLen) {
-			dst = make([]byte, 0, int(rawLen))
+			dst = make([]byte, 0, needCap)
+		} else if cap(dst) >= needCap {
+			dst = dst[:0:needCap]
 		} else {
-			dst = dst[:0:rawLen]
+			dst = dst[:0:int(rawLen)]
 		}
 		dec, err := getNoDictDecoder()
 		if err != nil {

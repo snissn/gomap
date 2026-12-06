@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"io"
+	"math"
 	"math/bits"
 	"os"
 	"sync"
@@ -23,7 +24,20 @@ const (
 	maxDecodeScratchKeep      = 256 << 10 // 256KiB (small scratch, bounded pool + per-file stash)
 	maxLargeDecodeScratchKeep = 4 << 20   // 4MiB (bounded pool to cap RSS overhead)
 	decodeScratchDefaultCap   = 8 << 10   // 8KiB default small scratch cap
+
+	// zstdDecodeFastSlack is the trailing capacity slack (>= zstd's
+	// compressedBlockOverAlloc = 32 B) needed so zstd.DecodeAll selects its
+	// fast unrolled assembly path instead of the bounds-exact _safe_ fallback.
+	zstdDecodeFastSlack = 32
 )
+
+func zstdDecodeDstCap(rawLen uint32) int {
+	n := int(rawLen)
+	if n > math.MaxInt-zstdDecodeFastSlack {
+		return n
+	}
+	return n + zstdDecodeFastSlack
+}
 
 const (
 	smallDecodeScratchPoolEntries = 128
@@ -1068,12 +1082,16 @@ func decodeFramePayloadTo(header FrameHeader, payload []byte, dictLookup DictLoo
 	}
 
 	if header.DictID == 0 && header.Flags&FrameFlagCompressed != 0 && header.Reserved != 0 {
-		if dst == nil {
-			dst = make([]byte, 0, rawLen)
-		} else if cap(dst) < int(rawLen) {
-			dst = make([]byte, 0, rawLen)
+		needCap := int(rawLen)
+		if BlockCodec(header.Reserved) == BlockCodecZSTD {
+			needCap = zstdDecodeDstCap(rawLen)
+		}
+		if dst == nil || cap(dst) < int(rawLen) {
+			dst = make([]byte, 0, needCap)
+		} else if cap(dst) >= needCap {
+			dst = dst[:0:needCap]
 		} else {
-			dst = dst[:0:rawLen]
+			dst = dst[:0:int(rawLen)]
 		}
 		return decodeBlockPayload(header.Reserved, payload, rawLen, dst)
 	}
@@ -1134,14 +1152,13 @@ func decodeFramePayloadTo(header FrameHeader, payload []byte, dictLookup DictLoo
 	}
 	defer release()
 
-	if dst == nil {
-		dst = make([]byte, 0, rawLen)
+	needCap := zstdDecodeDstCap(rawLen)
+	if dst == nil || cap(dst) < int(rawLen) {
+		dst = make([]byte, 0, needCap)
+	} else if cap(dst) >= needCap {
+		dst = dst[:0:needCap]
 	} else {
-		if cap(dst) < int(rawLen) {
-			dst = make([]byte, 0, rawLen)
-		} else {
-			dst = dst[:0:rawLen]
-		}
+		dst = dst[:0:int(rawLen)]
 	}
 	out, err = dec.DecodeAll(payload, dst)
 	if err != nil {
@@ -1632,7 +1649,7 @@ func decodeRecordWithCipher(header []byte, payload []byte, ptr page.ValuePtr, ve
 		if end < start || end > rawLen {
 			return nil, ErrCorrupt
 		}
-		scratch := getDecodeScratch(int(rawLen))
+		scratch := getDecodeScratch(zstdDecodeDstCap(rawLen))
 		raw, err := decodeFramePayloadWithCipherTo(frameHeader, framePayload, dictLookup, fc, ptr.FileID, ptr.Offset-4, rawLen, scratch)
 		if err != nil {
 			putDecodeScratch(scratch)

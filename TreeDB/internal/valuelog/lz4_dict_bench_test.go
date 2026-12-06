@@ -191,6 +191,7 @@ func BenchmarkLZ4DictVsZSTDDict(b *testing.B) {
 				zstd.WithEncoderDict(zstdDict),
 				zstd.WithEncoderLevel(zstd.SpeedFastest),
 				zstd.WithNoEntropyCompression(true),
+				zstd.WithDictFastDecode(true),
 				zstd.WithEncoderConcurrency(1),
 				zstd.WithEncoderCRC(false),
 			)
@@ -201,6 +202,7 @@ func BenchmarkLZ4DictVsZSTDDict(b *testing.B) {
 				zstd.WithEncoderDict(zstdDict),
 				zstd.WithEncoderLevel(zstd.SpeedFastest),
 				zstd.WithNoEntropyCompression(false),
+				zstd.WithDictFastDecode(true),
 				zstd.WithEncoderConcurrency(1),
 				zstd.WithEncoderCRC(false),
 			)
@@ -329,7 +331,7 @@ func BenchmarkLZ4DictVsZSTDDict(b *testing.B) {
 			for _, tc := range cases {
 				encodedFrames := make([][]byte, len(frames))
 				var totalRaw, totalEnc int64
-				decScratch := make([]byte, sz)
+				decScratch := make([]byte, sz+zstdDecodeFastSlack)
 				for i, f := range frames {
 					enc, err := tc.encode(f, nil)
 					if err != nil {

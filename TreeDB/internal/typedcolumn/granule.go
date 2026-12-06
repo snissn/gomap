@@ -911,6 +911,11 @@ func putZstdDecoder(dec *zstd.Decoder, pooled bool) {
 	dec.Close()
 }
 
+// zstdDecodeFastSlack is the trailing capacity slack (>= zstd's
+// compressedBlockOverAlloc = 32 B) needed so zstd.DecodeAll selects its fast
+// unrolled assembly path instead of the bounds-exact _safe_ fallback.
+const zstdDecodeFastSlack = 32
+
 func decodeZstdPayload(label string, payload []byte, rawBytes int, dst []byte) ([]byte, error) {
 	if rawBytes < 0 {
 		return nil, fmt.Errorf("typedcolumn: %s zstd raw bytes=%d is invalid", label, rawBytes)
@@ -921,12 +926,16 @@ func decodeZstdPayload(label string, payload []byte, rawBytes int, dst []byte) (
 	}
 	defer putZstdDecoder(dec, pooled)
 	decodeDst := dst[:0]
-	if rawBytes >= 0 {
-		if cap(decodeDst) >= rawBytes {
-			decodeDst = decodeDst[:0:rawBytes]
-		} else {
-			decodeDst = make([]byte, 0, rawBytes)
-		}
+	needCap := rawBytes + zstdDecodeFastSlack
+	if rawBytes > math.MaxInt-zstdDecodeFastSlack {
+		needCap = rawBytes
+	}
+	if cap(decodeDst) >= needCap {
+		decodeDst = decodeDst[:0:needCap]
+	} else if cap(decodeDst) >= rawBytes {
+		decodeDst = decodeDst[:0:rawBytes]
+	} else {
+		decodeDst = make([]byte, 0, needCap)
 	}
 	out, err := dec.DecodeAll(payload, decodeDst)
 	if err != nil {

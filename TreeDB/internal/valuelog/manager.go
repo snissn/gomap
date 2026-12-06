@@ -1121,7 +1121,7 @@ func (f *File) readGroupedCompressedFromFileToVerify(ptr page.ValuePtr, verifyCR
 	pooledRaw := false
 	var err error
 	if encoded {
-		raw = f.takeDecodeScratch(int(rawLen))
+		raw = f.takeDecodeScratch(zstdDecodeDstCap(rawLen))
 		pooledRaw = true
 		raw, err = decodeFramePayloadWithCipherTo(frame, framePayload, f.dictLookup, f.cipher, f.ID, uint64(start), rawLen, raw)
 	}
