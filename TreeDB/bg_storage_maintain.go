@@ -235,16 +235,21 @@ func (w *bgStorageMaintainWorker) Start(db *DB, interval time.Duration) {
 
 	// Capture stable backend/cached pointers so observers and cleanup never
 	// race with DB.Close() nil-ing db.backend / db.cached.
+	// Cached flushes are always foreground writes (never maintenance), so they
+	// remain accounted even while maintenance is in progress.
 	backend := db.backend
 	cached := db.cached
-	observer := func(deltaBytes int64) {
-		w.noteWriteActivity(deltaBytes)
+	backendObserver := func(deltaBytes int64) {
+		w.noteWriteActivity(deltaBytes, false)
+	}
+	cachedObserver := func(deltaBytes int64) {
+		w.noteWriteActivity(deltaBytes, true)
 	}
 	if backend != nil {
-		backend.SetWriteVolumeObserver(observer)
+		backend.SetWriteVolumeObserver(backendObserver)
 	}
 	if cached != nil {
-		cached.SetWriteVolumeObserver(observer)
+		cached.SetWriteVolumeObserver(cachedObserver)
 	}
 	w.clearObservers = func() {
 		if backend != nil {
@@ -272,11 +277,19 @@ func (w *bgStorageMaintainWorker) Start(db *DB, interval time.Duration) {
 	}()
 }
 
-func (w *bgStorageMaintainWorker) noteWriteActivity(deltaBytes int64) {
-	if w == nil || deltaBytes <= 0 || w.closed.Load() || !w.Enabled() || w.inMaintenance.Load() {
+func (w *bgStorageMaintainWorker) noteWriteActivity(deltaBytes int64, alwaysForeground bool) {
+	if w == nil || deltaBytes <= 0 || w.closed.Load() || !w.Enabled() {
+		return
+	}
+	if !alwaysForeground && w.inMaintenance.Load() {
 		return
 	}
 	curFgBytes := w.foregroundWriteBytes.Add(uint64(deltaBytes))
+	if w.inMaintenance.Load() {
+		// Record concurrent foreground bytes for backoff-reset accounting, but
+		// do not arm a kick while a maintenance pass is already running.
+		return
+	}
 	now := w.now()
 
 	shouldKickNow := false
@@ -704,7 +717,7 @@ func (w *bgStorageMaintainWorker) runOnceMode(ctx context.Context, db *DB, auton
 
 	if autonomous {
 		if assessment.band == bgStorageBandConverged {
-			canLatch := !planHasHiddenPinnedDebt(corePlan)
+			canLatch := !planHasHiddenPinnedDebt(corePlan) && !hookPlan.HasHiddenPinnedDebt
 			w.stateMu.Lock()
 			w.hasCleanLatch = canLatch
 			if canLatch {

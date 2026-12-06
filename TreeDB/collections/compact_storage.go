@@ -30,6 +30,7 @@ type TypedStorageCompactionStats struct {
 	GCReclaimableSegmentsBefore int   `json:"gc_reclaimable_segments_before,omitempty"`
 	GCReclaimableBytesBefore    int64 `json:"gc_reclaimable_bytes_before,omitempty"`
 	ColumnAssetsTotalBytes      int64 `json:"column_assets_total_bytes,omitempty"`
+	HasHiddenPinnedDebt         bool  `json:"has_hidden_pinned_debt,omitempty"`
 
 	PartsCompacted           bool  `json:"parts_compacted,omitempty"`
 	VectorIndexesRebuilt     int   `json:"vector_indexes_rebuilt,omitempty"`
@@ -389,6 +390,11 @@ func (c *Collection) planTypedStorageCompaction(ctx context.Context) (TypedStora
 	stats.GCReclaimableSegmentsBefore = gcDry.SegmentsEligible
 	stats.GCReclaimableBytesBefore = gcDry.BytesEligible
 	stats.ColumnAssetsTotalBytes = gcDry.Plan.Segments.BytesTotal
+	stats.HasHiddenPinnedDebt = gcDry.Plan.Sources.PinnedRefs > 0 ||
+		gcDry.Plan.Sources.MappedResourcePins > 0 ||
+		gcDry.Plan.Sources.PreparedRefs > 0 ||
+		gcDry.Plan.Sources.PreparedQueryRefs > 0 ||
+		gcDry.Plan.MappedResources.ActiveHandles > 0
 	stats.RemainingGCSegments = gcDry.SegmentsEligible
 	stats.RemainingGCBytes = gcDry.BytesEligible
 
@@ -819,6 +825,9 @@ func (m *CollectionManager) planCollectionStorageMaintenance(ctx context.Context
 		}
 		if tsStats.RemainingPartCompactionDebt {
 			plan.StructuralDebt = true
+		}
+		if tsStats.HasHiddenPinnedDebt {
+			plan.HasHiddenPinnedDebt = true
 		}
 		if tsStats.RemainingRewriteBytes > 0 {
 			plan.ReclaimableBytes += tsStats.RemainingRewriteBytes
