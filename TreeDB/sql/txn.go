@@ -387,11 +387,12 @@ func fillTupleFromScalarsForTx(
 		if err := bson.Unmarshal(doc, &m); err != nil {
 			return err
 		}
-		var err error
-		rawJSON, err = json.Marshal(m)
-		if err != nil {
-			return err
+		for i, s := range scalars {
+			if s.Kind == collections.ProjectedScalarOther {
+				tuple[i] = lookupBSONPathValue(m, paths[i])
+			}
 		}
+		return nil
 	default:
 		rawJSON = doc
 	}
@@ -407,6 +408,86 @@ func fillTupleFromScalarsForTx(
 		}
 	}
 	return nil
+}
+
+func lookupBSONPathValue(root bson.M, path string) query.Value {
+	var cur any = root
+	parts := strings.Split(path, ".")
+	for _, p := range parts {
+		switch m := cur.(type) {
+		case bson.M:
+			next, exists := m[p]
+			if !exists {
+				return query.MissingValue()
+			}
+			cur = next
+		case bson.D:
+			found := false
+			for _, e := range m {
+				if e.Key == p {
+					cur = e.Value
+					found = true
+					break
+				}
+			}
+			if !found {
+				return query.MissingValue()
+			}
+		default:
+			return query.MissingValue()
+		}
+	}
+	return bsonAnyToQueryValue(cur)
+}
+
+func bsonAnyToQueryValue(v any) query.Value {
+	switch x := v.(type) {
+	case nil:
+		return query.NullValue()
+	case bool:
+		return query.BoolValue(x)
+	case int32:
+		return query.Int64Value(int64(x))
+	case int64:
+		return query.Int64Value(x)
+	case uint64:
+		return query.Uint64Value(x)
+	case float64:
+		return query.Float64Value(x)
+	case string:
+		return query.StringValue(x)
+	case bson.DateTime:
+		return query.DateTimeValue(int64(x))
+	case bson.Binary:
+		return query.BytesValue(append([]byte(nil), x.Data...))
+	case bson.ObjectID:
+		return query.StringValue(x.Hex())
+	case bson.A:
+		elems := make([]query.Value, len(x))
+		for i, item := range x {
+			elems[i] = bsonAnyToQueryValue(item)
+		}
+		return query.ArrayValue(elems)
+	case bson.D:
+		pairs := make([]query.Value, 0, len(x)*2)
+		for _, e := range x {
+			pairs = append(pairs, query.StringValue(e.Key), bsonAnyToQueryValue(e.Value))
+		}
+		return query.ObjectValue(pairs)
+	case bson.M:
+		keys := make([]string, 0, len(x))
+		for k := range x {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		pairs := make([]query.Value, 0, len(keys)*2)
+		for _, k := range keys {
+			pairs = append(pairs, query.StringValue(k), bsonAnyToQueryValue(x[k]))
+		}
+		return query.ObjectValue(pairs)
+	default:
+		return anyToQueryValue(x)
+	}
 }
 
 func (c *sqlConn) beginMVCC(ctx context.Context, opts driver.TxOptions) (driver.Tx, error) {
