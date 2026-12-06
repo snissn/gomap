@@ -95,7 +95,7 @@ func (c *Collection) estimatedDocumentCount(ctx context.Context) (int64, error) 
 				}
 			}
 			var count int64
-			_, err := c.ScanDocumentIDsFunc(math.MaxInt, func(_ []byte) (bool, error) {
+			_, err := c.scanDocumentIDsFuncUnchecked(math.MaxInt, func(_ []byte) (bool, error) {
 				if ctx != nil {
 					if err := ctx.Err(); err != nil {
 						return false, err
@@ -175,7 +175,7 @@ func (c *Collection) CountDocuments(ctx context.Context, filter DocumentFilter, 
 		if maxScan > 0 {
 			limit = maxScan + 1
 		}
-		_, err := c.ScanDocumentIDsFunc(limit, func(_ []byte) (bool, error) {
+		_, err := c.scanDocumentIDsFuncUnchecked(limit, func(_ []byte) (bool, error) {
 			if err := ctx.Err(); err != nil {
 				return false, err
 			}

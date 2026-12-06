@@ -976,7 +976,7 @@ func (c *Collection) applyFirstMatchingCandidate(ctx context.Context, filter Doc
 		var selectedID []byte
 		var err error
 		if filter.IsEmpty() && afterID == nil {
-			_, err = c.ScanDocumentIDsFunc(stepLimit, func(id []byte) (bool, error) {
+			_, err = c.scanDocumentIDsFuncUnchecked(stepLimit, func(id []byte) (bool, error) {
 				if err := ctx.Err(); err != nil {
 					return false, err
 				}
@@ -1066,7 +1066,7 @@ func (c *Collection) selectCandidateIDsForMultiFilter(ctx context.Context, filte
 		if maxScan > 0 {
 			limit = maxScan + 1
 		}
-		_, err := c.ScanDocumentIDsFunc(limit, func(id []byte) (bool, error) {
+		_, err := c.scanDocumentIDsFuncUnchecked(limit, func(id []byte) (bool, error) {
 			if err := ctx.Err(); err != nil {
 				return false, err
 			}

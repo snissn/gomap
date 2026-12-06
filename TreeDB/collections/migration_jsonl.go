@@ -1306,7 +1306,7 @@ func importJSONL(mgr *CollectionManager, r io.Reader, opts ImportJSONLOptions, s
 			overwriteExisting := false
 			if alreadyExisted {
 				hasDocs := false
-				if _, scanErr := col.ScanDocumentIDsFunc(1, func([]byte) (bool, error) {
+				if _, scanErr := col.scanDocumentIDsFuncUnchecked(1, func([]byte) (bool, error) {
 					hasDocs = true
 					return false, nil
 				}); scanErr != nil {

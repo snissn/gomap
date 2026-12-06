@@ -28773,6 +28773,13 @@ func (c *Collection) ScanDocuments(maxDocuments int) ([]DocumentRecord, bool, er
 // the collection is exhausted, or fn returns false. Unlike ScanDocumentsFunc,
 // it does not materialize or reconstruct document payloads.
 func (c *Collection) ScanDocumentIDsFunc(maxDocuments int, fn func([]byte) (bool, error)) (bool, error) {
+	if c != nil && c.RLSEnabled() {
+		return false, ErrRLSMissingPrincipal
+	}
+	return c.scanDocumentIDsFuncUnchecked(maxDocuments, fn)
+}
+
+func (c *Collection) scanDocumentIDsFuncUnchecked(maxDocuments int, fn func([]byte) (bool, error)) (bool, error) {
 	if c != nil && c.nativeJSON != nil {
 		if fn == nil {
 			return false, errors.New("collections: scan callback is nil")
@@ -28850,6 +28857,9 @@ func (c *Collection) ScanDocumentIDsFunc(maxDocuments int, fn func([]byte) (bool
 // Native COW scans charge each source successor probe, including exhausted
 // sources; the inspected count can therefore exceed the number of stored rows.
 func (c *Collection) ScanDocumentIDsPhysicalFunc(maxEntries int, fn func([]byte) (bool, error)) (inspected int, truncated bool, err error) {
+	if c != nil && c.RLSEnabled() {
+		return 0, false, ErrRLSMissingPrincipal
+	}
 	if c != nil && c.nativeJSON != nil {
 		return c.nativeScanDocumentIDsPhysical(maxEntries, fn)
 	}
