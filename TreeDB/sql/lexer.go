@@ -95,10 +95,19 @@ const (
 	TokSet
 	TokDelete
 	TokWith
+	TokRecursive
 	TokOver
+	TokPartition
+	TokRows
+	TokRange
+	TokExists
 	TokCreate
+	TokReplace
+	TokView
 	TokDrop
 	TokAlter
+	TokAdd
+	TokColumn
 	TokTruncate
 	TokShow
 	TokBegin
@@ -391,6 +400,9 @@ func lookupKeyword(raw string) TokenKind {
 			return TokOr
 		}
 	case 3:
+		if eqFoldASCII(raw, "ADD") {
+			return TokAdd
+		}
 		if eqFoldASCII(raw, "AND") {
 			return TokAnd
 		}
@@ -449,6 +461,9 @@ func lookupKeyword(raw string) TokenKind {
 		if eqFoldASCII(raw, "OVER") {
 			return TokOver
 		}
+		if eqFoldASCII(raw, "ROWS") {
+			return TokRows
+		}
 		if eqFoldASCII(raw, "SHOW") {
 			return TokShow
 		}
@@ -457,6 +472,9 @@ func lookupKeyword(raw string) TokenKind {
 		}
 		if eqFoldASCII(raw, "TRUE") {
 			return TokTrue
+		}
+		if eqFoldASCII(raw, "VIEW") {
+			return TokView
 		}
 		if eqFoldASCII(raw, "WHEN") {
 			return TokWhen
@@ -501,6 +519,9 @@ func lookupKeyword(raw string) TokenKind {
 		if eqFoldASCII(raw, "OUTER") {
 			return TokOuter
 		}
+		if eqFoldASCII(raw, "RANGE") {
+			return TokRange
+		}
 		if eqFoldASCII(raw, "RIGHT") {
 			return TokRight
 		}
@@ -508,6 +529,9 @@ func lookupKeyword(raw string) TokenKind {
 			return TokWhere
 		}
 	case 6:
+		if eqFoldASCII(raw, "COLUMN") {
+			return TokColumn
+		}
 		if eqFoldASCII(raw, "COMMIT") {
 			return TokCommit
 		}
@@ -516,6 +540,9 @@ func lookupKeyword(raw string) TokenKind {
 		}
 		if eqFoldASCII(raw, "DELETE") {
 			return TokDelete
+		}
+		if eqFoldASCII(raw, "EXISTS") {
+			return TokExists
 		}
 		if eqFoldASCII(raw, "HAVING") {
 			return TokHaving
@@ -545,6 +572,9 @@ func lookupKeyword(raw string) TokenKind {
 		if eqFoldASCII(raw, "EXPLAIN") {
 			return TokExplain
 		}
+		if eqFoldASCII(raw, "REPLACE") {
+			return TokReplace
+		}
 	case 8:
 		if eqFoldASCII(raw, "DISTINCT") {
 			return TokDistinct
@@ -554,6 +584,13 @@ func lookupKeyword(raw string) TokenKind {
 		}
 		if eqFoldASCII(raw, "TRUNCATE") {
 			return TokTruncate
+		}
+	case 9:
+		if eqFoldASCII(raw, "PARTITION") {
+			return TokPartition
+		}
+		if eqFoldASCII(raw, "RECURSIVE") {
+			return TokRecursive
 		}
 	}
 	return TokIdent

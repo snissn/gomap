@@ -2,6 +2,7 @@ package collections
 
 import (
 	"bytes"
+	"context"
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
@@ -425,6 +426,32 @@ func (c *Collection) InsertRowBatch(ids [][]byte, rows [][]RowValue) (InsertBatc
 	if c.RLSEnabled() {
 		return InsertBatchStats{}, ErrRLSMissingPrincipal
 	}
+	return c.insertRowBatchUnchecked(ids, rows)
+}
+
+// InsertRowBatchContext inserts typed RowSchema rows while enforcing Row-Level
+// Security. When RLS is enabled, an AllowBypass principal is required.
+func (c *Collection) InsertRowBatchContext(ctx context.Context, ids [][]byte, rows [][]RowValue) (InsertBatchStats, error) {
+	if c == nil {
+		return InsertBatchStats{}, errCollectionNil
+	}
+	if !c.RLSEnabled() {
+		return c.insertRowBatchUnchecked(ids, rows)
+	}
+	if err := ctx.Err(); err != nil {
+		return InsertBatchStats{}, err
+	}
+	_, _, bypass, err := c.ResolveRLSPrincipal(ctx)
+	if err != nil {
+		return InsertBatchStats{}, err
+	}
+	if !bypass {
+		return InsertBatchStats{}, fmt.Errorf("%w: InsertRowBatchContext on RLS-enabled collection requires AllowBypass principal", ErrRLSDenied)
+	}
+	return c.insertRowBatchUnchecked(ids, rows)
+}
+
+func (c *Collection) insertRowBatchUnchecked(ids [][]byte, rows [][]RowValue) (InsertBatchStats, error) {
 	if c == nil {
 		return InsertBatchStats{}, errCollectionNil
 	}
