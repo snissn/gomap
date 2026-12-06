@@ -7259,6 +7259,7 @@ func (c *Collection) initializeWriteDomainFromCatalogLocked(domain *collectionWr
 	domain.publicationBytes = 0
 	domain.rootRunCount = 0
 	domain.indexedDeletesOnly = false
+	domain.indexedHasUpdates = false
 	domain.mutableCount = 0
 	domain.mutableBytes = 0
 	domain.primaryIDIndex = nil
@@ -11732,6 +11733,11 @@ func (c *Collection) completePreparedIndexedFlush(work *indexedFlushPublishWork,
 		retargetPendingIndexedRootBaseIDsLocked(domain, work.rootNames, work.rootBaseIDs, rootIDs)
 	}
 	rebuildBufferedPendingIndexesLocked(domain, work.meta.Name, preservePrimaryRunIndex)
+	if domain.count == 0 && !hasBufferedIndexedPendingWrites(domain) {
+		domain.indexedDeletesOnly = false
+		domain.indexedHasUpdates = false
+		domain.primaryWriteIndex = nil
+	}
 	c.setMeta(work.meta)
 	c.rememberCatalogAtSystemRoot(newSystemRoot, nextCatalog)
 	resetIndexedFlushUnits(oldPublishing)
