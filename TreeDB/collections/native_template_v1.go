@@ -330,15 +330,17 @@ func (r *NativeJSONRead) cachedTemplateV1Locked(id uint64, admit func(uint64) er
 		if leaseErr == nil {
 			r.templateCacheLease = lease
 			r.templateCacheBytes = initCharge
+			r.templateCacheRetainedBytes = initCharge
 			r.templateCache = make(map[uint64]*templateV1Template, 8)
 			r.templateCache[id] = tpl
 		}
 		return tpl, nil
 	}
-	if entryCharge <= ^uint64(0)-r.templateCacheBytes {
+	if entryCharge <= ^uint64(0)-r.templateCacheBytes && entryCharge <= ^uint64(0)-r.templateCacheRetainedBytes {
 		newTotal := r.templateCacheBytes + entryCharge
 		if resizeErr := r.templateCacheLease.Resize(newTotal); resizeErr == nil {
 			r.templateCacheBytes = newTotal
+			r.templateCacheRetainedBytes += entryCharge
 			r.templateCache[id] = tpl
 		}
 	}
@@ -427,17 +429,6 @@ var nativeFastCachedTemplateResolverPool = sync.Pool{
 	},
 }
 
-func (r *NativeJSONRead) templateCacheRetainedBytesLocked() uint64 {
-	if r.templateCache == nil {
-		return 0
-	}
-	used := memtable.COWAllocationCharge(128)
-	for _, tpl := range r.templateCache {
-		used += nativeTemplateRetainedCharge(tpl)
-	}
-	return used
-}
-
 func (r *NativeJSONRead) templateJSONAppend(dst, document []byte) (out []byte, resultErr error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -465,7 +456,7 @@ func (r *NativeJSONRead) templateJSONAppend(dst, document []byte) (out []byte, r
 					if nameErr == nil && nameCharge <= ^uint64(0)-docCharge {
 						rootCharge := docCharge + nameCharge
 						if rootCharge <= nativeTemplateFastWorkMaxBytes {
-							retained := r.templateCacheRetainedBytesLocked()
+							retained := r.templateCacheRetainedBytes
 							avail := uint64(0)
 							if r.templateCacheBytes > retained {
 								avail = r.templateCacheBytes - retained

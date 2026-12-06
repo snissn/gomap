@@ -1737,3 +1737,64 @@ func BenchmarkTemplateV1MaterializeJSONInto(b *testing.B) {
 		}
 	}
 }
+
+func TestNativeBulkInsertPreimageTemplateV1RejectsOversizedParseBeforePrepare(t *testing.T) {
+	dir := t.TempDir()
+	opts := treedb.OptionsFor(treedb.ProfileNoWALFast, dir)
+	opts.MemtableMode = "cow_btree"
+	limits := treedb.DefaultCOWMemtableLimits()
+	limits.MaxTotalBytes = 8 << 20
+	limits.MaxInFlightBytes = 4 << 20
+	limits.MaxRetiredBytes = 8 << 20
+	limits.MaxGenerationBytes = 2 << 20
+	opts.COWMemtableLimits = limits
+	opts.BackgroundCheckpointInterval = -1
+	opts.BackgroundCheckpointIdleDuration = -1
+	owner, err := treedb.Open(opts)
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	defer owner.Close()
+	backend, err := owner.NativeSemanticBackend()
+	if err != nil {
+		t.Fatalf("backend: %v", err)
+	}
+	mgr := NewCollectionManager(backend)
+	defer mgr.Close()
+	meta := &CollectionMeta{
+		Name:    "tv1_parse_admit",
+		Options: CollectionOptions{DocumentFormat: DocumentFormatTemplateV1},
+	}
+	if _, err := mgr.CreateCollection(meta); err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	col, err := mgr.OpenCollection("tv1_parse_admit")
+	if err != nil {
+		t.Fatalf("open col: %v", err)
+	}
+
+	// Build a batch of template-v1 envelopes whose combined
+	// nativeTemplateParseCharge (~22 MiB) exceeds the 4 MiB MaxInFlightBytes
+	// COW budget so admission must reject before parsing.
+	bigPad := strings.Repeat("a", 8192)
+	doc, err := EncodeTemplateV1DocumentJSON([]byte(`{"_id":"big","payload":"` + bigPad + `"}`))
+	if err != nil {
+		t.Fatalf("encode: %v", err)
+	}
+	const batchCount = 32
+	ids := make([][]byte, batchCount)
+	docs := make([][]byte, batchCount)
+	for i := 0; i < batchCount; i++ {
+		ids[i] = []byte(fmt.Sprintf("big-%02d", i))
+		docs[i] = doc
+	}
+
+	pre, err := prepareNativeBulkInsertPreimage(col.nativeJSON, col.name, ids, docs, false, false)
+	if pre != nil {
+		pre.Close()
+		t.Fatal("expected nil preimage when template-v1 parse charge exceeds COW capacity")
+	}
+	if !errors.Is(err, memtable.ErrCOWCapacity) {
+		t.Fatalf("prepareNativeBulkInsertPreimage err=%v want ErrCOWCapacity", err)
+	}
+}

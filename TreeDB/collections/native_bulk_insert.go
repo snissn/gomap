@@ -454,6 +454,20 @@ func prepareNativeBulkInsertPreimage(m *NativeJSONManager, name string, ids, doc
 	}
 	var tplResolver *nativeBulkTemplateResolver
 	if isTemplateV1 {
+		var tplParseCharge uint64
+		for _, doc := range documents {
+			amount, chargeErr := nativeTemplateParseCharge(len(doc))
+			if chargeErr != nil {
+				return nil, chargeErr
+			}
+			if amount > ^uint64(0)-tplParseCharge {
+				return nil, memtable.ErrCOWCapacity
+			}
+			tplParseCharge += amount
+		}
+		if err = admitTemp(tplParseCharge); err != nil {
+			return nil, err
+		}
 		if err = admitNativeInsertArray(n, uint64(unsafe.Sizeof(int(0)))+uint64(unsafe.Sizeof([]byte{})), admitTemp); err != nil {
 			return nil, err
 		}
