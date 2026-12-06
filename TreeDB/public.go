@@ -1102,6 +1102,7 @@ func openValidatedWithCacheRole(opts Options, backendOnly bool) (*DB, error) {
 		JournalLanes:                               opts.JournalLanes,
 		WALMaxSegmentBytes:                         opts.WALMaxSegmentBytes,
 		JournalCompression:                         opts.JournalCompression,
+		EncryptionKeyRing:                          opts.EncryptionKeyRing,
 		RelaxedSync:                                relaxedSync,
 		DisableReadChecksum:                        disableReadChecksum,
 		ValueLogPointerThreshold:                   opts.ValueLog.PointerThreshold,

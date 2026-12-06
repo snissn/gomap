@@ -718,7 +718,7 @@ func (db *DB) buildSystemMetadataAuditPlanWithMaintenanceLockHeld(ctx context.Co
 						continue
 					}
 				}
-				scanned, scanErr := valuelog.ScanSegmentCompressionIDs(f.Path, id, segScanTemplates, dictLookup)
+				scanned, scanErr := valuelog.ScanSegmentCompressionIDsWithCipher(f.Path, id, segScanTemplates, dictLookup, db.frameCipher)
 				if scanErr != nil {
 					return nil, fmt.Errorf("treedb: scan segment %d (%s) compression ids: %w", id, f.Path, scanErr)
 				}
