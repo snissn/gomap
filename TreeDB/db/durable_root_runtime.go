@@ -6,7 +6,6 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
-	"hash/crc32"
 	"io"
 	"math"
 	"os"
@@ -21,6 +20,7 @@ import (
 	"unsafe"
 
 	"github.com/snissn/gomap/TreeDB/freelist"
+	"github.com/snissn/gomap/TreeDB/internal/crc"
 	"github.com/snissn/gomap/TreeDB/internal/durabilitycut"
 	"github.com/snissn/gomap/TreeDB/internal/leafrefscan"
 	"github.com/snissn/gomap/TreeDB/internal/memtable"
@@ -3508,7 +3508,7 @@ func validateDurableDependencyContent(file *os.File, entry rootpublication.Depen
 				obligation.Digest != durableColumnLogicalObligationDigestV1(obligation) {
 				return fmt.Errorf("%w: invalid column logical obligation", rootpublication.ErrResourceConflict)
 			}
-			hash := crc32.NewIEEE()
+			hash := crc.NewIEEE()
 			if _, err := io.CopyN(hash, io.NewSectionReader(file, obligation.Offset, obligation.Length), obligation.Length); err != nil {
 				return fmt.Errorf("read column logical obligation: %w", err)
 			}

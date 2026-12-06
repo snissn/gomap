@@ -5,7 +5,6 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
-	"hash/crc32"
 	"io"
 	"math"
 	"os"
@@ -1831,7 +1830,7 @@ func crc32cCombine(crc1, crc2 uint32, len2 int64) uint32 {
 	}
 	var even, odd [32]uint32
 	// Put operator for one zero bit in odd.
-	odd[0] = crc32.Castagnoli
+	odd[0] = crc.Castagnoli
 	row := uint32(1)
 	for n := 1; n < 32; n++ {
 		odd[n] = row

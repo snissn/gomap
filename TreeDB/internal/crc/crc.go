@@ -14,12 +14,35 @@
 // treat either path as the same fail-closed verification primitive.
 package crc
 
-import crc32 "github.com/snissn/go-crc32-asm"
+import (
+	"hash"
+
+	crc32 "github.com/snissn/go-crc32-asm"
+)
+
+const (
+	// IEEE is the IEEE 802.3 CRC-32 polynomial.
+	IEEE = crc32.IEEE
+	// Castagnoli is the Castagnoli CRC-32C polynomial.
+	Castagnoli = crc32.Castagnoli
+)
 
 var (
 	table           = crc32.MakeTable(crc32.IEEE)
 	castagnoliTable = crc32.MakeTable(crc32.Castagnoli)
 )
+
+// NewIEEE returns a new hash.Hash32 computing the CRC-32/IEEE checksum via
+// go-crc32-asm.
+func NewIEEE() hash.Hash32 {
+	return crc32.NewIEEE()
+}
+
+// NewCastagnoli returns a new hash.Hash32 computing the CRC-32C (Castagnoli)
+// checksum via go-crc32-asm.
+func NewCastagnoli() hash.Hash32 {
+	return crc32.New(castagnoliTable)
+}
 
 // Checksum returns the CRC-32/IEEE checksum of data.
 func Checksum(data []byte) uint32 {
