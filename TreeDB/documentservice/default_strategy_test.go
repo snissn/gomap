@@ -11,7 +11,7 @@ import (
 	backenddb "github.com/snissn/gomap/TreeDB/db"
 )
 
-// Omitted strategies select ColumnGraph, while unsupported metrics fail closed.
+// Omitted strategies select ColumnGraph across cosine, l2, and inner_product metrics.
 func TestServiceDefaultVectorStrategyPublic(t *testing.T) {
 	for _, test := range []struct {
 		name   string
@@ -20,8 +20,9 @@ func TestServiceDefaultVectorStrategyPublic(t *testing.T) {
 	}{
 		{name: "omitted-metric", want: collections.VectorIndexStrategyColumnGraph},
 		{name: "cosine", metric: MetricCosine, want: collections.VectorIndexStrategyColumnGraph},
-		{name: "l2", metric: MetricL2},
-		{name: "inner-product", metric: MetricInnerProduct},
+		{name: "l2", metric: MetricL2, want: collections.VectorIndexStrategyColumnGraph},
+		{name: "inner-product", metric: MetricInnerProduct, want: collections.VectorIndexStrategyColumnGraph},
+		{name: "dot-alias", metric: Metric("dot"), want: collections.VectorIndexStrategyColumnGraph},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			svc, db := newTestService(t)

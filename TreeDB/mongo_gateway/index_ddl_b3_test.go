@@ -258,3 +258,126 @@ func TestMongoListIndexesGroupsSameFieldPartialFilterOperators(t *testing.T) {
 		t.Fatalf("expected grouped {$gte: 10, $lt: 20}, got %v", opsDoc)
 	}
 }
+
+func TestMongoGatewayVectorQuantizationAndMetricParityDDL(t *testing.T) {
+	db, err := backenddb.Open(backenddb.Options{Dir: t.TempDir()})
+	if err != nil {
+		t.Fatalf("open db: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+
+	s := NewServer()
+	s.Collections = collections.NewCollectionManager(db)
+	defer func() { _ = s.Collections.Close() }()
+	s.DefaultCollectionOptions = collections.CollectionOptions{DocumentFormat: collections.DocumentFormatBSON}
+
+	cases := []struct {
+		name       string
+		field      string
+		metric     string
+		wantMetric string
+		quantKey   string
+		quantVal   any
+		wantCodecs []string
+	}{
+		{
+			name:       "vec_cos_arr",
+			field:      "emb_cos",
+			metric:     "cosine",
+			wantMetric: "cosine",
+			quantKey:   "quantization",
+			quantVal:   bson.A{"sq8", "fp16", "bf16", "rabitq"},
+			wantCodecs: []string{"scalar_u8", "float16", "bfloat16", "rabitq_1bit"},
+		},
+		{
+			name:       "vec_l2_csv",
+			field:      "emb_l2",
+			metric:     "l2",
+			wantMetric: "l2",
+			quantKey:   "quantized",
+			quantVal:   "float16, bfloat16",
+			wantCodecs: []string{"float16", "bfloat16"},
+		},
+		{
+			name:       "vec_dot_fp16",
+			field:      "emb_dot",
+			metric:     "dot",
+			wantMetric: "inner_product",
+			quantKey:   "quantization",
+			quantVal:   "fp16",
+			wantCodecs: []string{"float16"},
+		},
+	}
+
+	for i, tc := range cases {
+		resp := serveCommand(t, s, int32(10+i), bson.D{
+			{Key: "createIndexes", Value: "vecs"},
+			{Key: "indexes", Value: bson.A{bson.D{
+				{Key: "key", Value: bson.D{{Key: tc.field, Value: "vector"}}},
+				{Key: "name", Value: tc.name},
+				{Key: "treedbIndexType", Value: "vector"},
+				{Key: "treedbVector", Value: bson.D{
+					{Key: "dimensions", Value: int32(4)},
+					{Key: "metric", Value: tc.metric},
+					{Key: tc.quantKey, Value: tc.quantVal},
+				}},
+			}}},
+			{Key: "$db", Value: "app"},
+		})
+		assertOK(t, resp)
+	}
+
+	badResp := serveCommand(t, s, 99, bson.D{
+		{Key: "createIndexes", Value: "vecs"},
+		{Key: "indexes", Value: bson.A{bson.D{
+			{Key: "key", Value: bson.D{{Key: "emb_bad", Value: "vector"}}},
+			{Key: "name", Value: "vec_bad"},
+			{Key: "treedbIndexType", Value: "vector"},
+			{Key: "treedbVector", Value: bson.D{
+				{Key: "dimensions", Value: int32(4)},
+				{Key: "metric", Value: "cosine"},
+				{Key: "quantization", Value: "bogus"},
+			}},
+		}}},
+		{Key: "$db", Value: "app"},
+	})
+	assertCommandError(t, badResp, "BadValue")
+
+	listed := cursorFirstBatch(t, serveCommand(t, s, 100, bson.D{
+		{Key: "listIndexes", Value: "vecs"},
+		{Key: "$db", Value: "app"},
+	}))
+	byName := make(map[string]bson.Raw, len(listed))
+	for _, raw := range listed {
+		byName[raw.Lookup("name").StringValue()] = raw
+	}
+	for _, tc := range cases {
+		raw, ok := byName[tc.name]
+		if !ok {
+			t.Fatalf("missing index %q in listIndexes", tc.name)
+		}
+		vecDoc, ok := raw.Lookup("treedbVector").DocumentOK()
+		if !ok {
+			t.Fatalf("index %q missing treedbVector", tc.name)
+		}
+		if gotMetric := vecDoc.Lookup("metric").StringValue(); gotMetric != tc.wantMetric {
+			t.Fatalf("index %q metric=%q want %q", tc.name, gotMetric, tc.wantMetric)
+		}
+		qArr, ok := vecDoc.Lookup("quantization").ArrayOK()
+		if !ok {
+			t.Fatalf("index %q missing quantization array in listIndexes", tc.name)
+		}
+		vals, err := qArr.Values()
+		if err != nil {
+			t.Fatalf("index %q quantization values: %v", tc.name, err)
+		}
+		if len(vals) != len(tc.wantCodecs) {
+			t.Fatalf("index %q quantization len=%d want %d", tc.name, len(vals), len(tc.wantCodecs))
+		}
+		for i, wantCodec := range tc.wantCodecs {
+			if got := vals[i].StringValue(); got != wantCodec {
+				t.Fatalf("index %q quantization[%d]=%q want %q", tc.name, i, got, wantCodec)
+			}
+		}
+	}
+}

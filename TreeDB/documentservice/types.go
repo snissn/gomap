@@ -597,7 +597,7 @@ func normalizeMetric(metric Metric) (Metric, error) {
 		return MetricCosine, nil
 	case string(MetricL2):
 		return MetricL2, nil
-	case "inner_product", "inner-product", "innerproduct":
+	case "inner_product", "inner-product", "innerproduct", "dot":
 		return MetricInnerProduct, nil
 	default:
 		return "", serviceErrorf(CodeInvalidRequest, "unsupported metric %q", metric)
@@ -635,7 +635,8 @@ func metricFromCollection(metric collections.VectorMetric) (Metric, error) {
 }
 
 func indexCapabilities(vectorDef collections.VectorIndexDefinition, hybridSearch bool) IndexCapabilities {
-	columnGraph := vectorDef.Strategy == collections.VectorIndexStrategyColumnGraph && vectorDef.Metric == collections.VectorMetricCosine && vectorDef.Encoding == collections.VectorIndexEncodingFloat32
+	metricSupported := vectorDef.Metric == collections.VectorMetricCosine || vectorDef.Metric == collections.VectorMetricL2 || vectorDef.Metric == collections.VectorMetricInnerProduct
+	columnGraph := vectorDef.Strategy == collections.VectorIndexStrategyColumnGraph && metricSupported && vectorDef.Encoding == collections.VectorIndexEncodingFloat32
 	quantized := columnGraph && len(vectorDef.QuantizedIndexes) > 0
 	quantizedRerank := columnGraph && quantizedIndexRerankCapabilityDeclared(vectorDef)
 	return IndexCapabilities{
@@ -702,10 +703,9 @@ func scalarU8QuantizedRerankCapabilityDeclared(def collections.VectorIndexDefini
 	return false
 }
 
-// typedDenseQuantizedRerankCapabilityDeclared is intentionally narrower than
-// the benchmark scalar-u8 capability. Q3 exposes only the legacy scalar-u8/v1
-// asset on the typed cosine float32 column_graph route; calibrated and other
-// codec declarations remain internal/unsupported for public negotiation.
+// typedDenseQuantizedRerankCapabilityDeclared reports whether a typed cosine
+// float32 column_graph index declares a legacy scalar_u8/v1 asset supported by
+// the public typed quantized rerank validator and EnsureColumnGraphServing.
 func typedDenseQuantizedRerankCapabilityDeclared(def collections.VectorIndexDefinition) bool {
 	if def.Strategy != collections.VectorIndexStrategyColumnGraph || def.Metric != collections.VectorMetricCosine || def.Encoding != collections.VectorIndexEncodingFloat32 {
 		return false

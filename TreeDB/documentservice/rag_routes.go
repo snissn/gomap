@@ -164,7 +164,7 @@ func (s *Service) searchDenseVectorAnn(ctx context.Context, col *collections.Col
 // Its returned documents belong to that search; no primary lookup follows it.
 func (s *Service) searchDenseVectorOrdinaryAnnRaw(ctx context.Context, col *collections.Collection, info IndexInfo, req DenseVectorSearchRequest, dst []RawDenseVectorResult) (RawDenseVectorSearchResponse, error) {
 	if !info.Capabilities.ColumnGraphVectorSearch {
-		return RawDenseVectorSearchResponse{}, serviceError(CodeUnsupported, "dense route \"ann\" requires a cosine column_graph vector index; use route \"exact\" for this index")
+		return RawDenseVectorSearchResponse{}, serviceError(CodeUnsupported, "dense route \"ann\" requires a column_graph vector index; use route \"exact\" for this index")
 	}
 	const maxFilteredAnnRetries = 3
 	maxAttempts := 1

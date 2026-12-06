@@ -1259,17 +1259,64 @@ func TestServiceKeywordHybridFiltersAndMissingIndexesFailClosed(t *testing.T) {
 	}
 }
 
-func TestServiceNonCosineANNCreationFailsClosed(t *testing.T) {
+func TestServiceAllMetricsColumnGraphAndQuantizedCapabilities(t *testing.T) {
 	svc, db := newTestService(t)
 	defer db.Close()
 	defer svc.Close()
-	for _, metric := range []Metric{MetricL2, MetricInnerProduct} {
-		name := "unsupported-" + string(metric)
-		if _, err := svc.CreateIndex(context.Background(), CreateIndexRequest{Name: name, Dimension: 2, Metric: metric}); ErrorCodeOf(err) != CodeUnsupported {
-			t.Fatalf("metric %s: %v", metric, err)
+	for _, tc := range []struct {
+		name   string
+		metric Metric
+		want   Metric
+	}{
+		{name: "cosine", metric: MetricCosine, want: MetricCosine},
+		{name: "l2", metric: MetricL2, want: MetricL2},
+		{name: "inner_product", metric: MetricInnerProduct, want: MetricInnerProduct},
+		{name: "dot", metric: Metric("dot"), want: MetricInnerProduct},
+	} {
+		idxName := "metric-" + tc.name
+		info, err := svc.CreateIndex(context.Background(), CreateIndexRequest{
+			Name:       idxName,
+			Dimension:  2,
+			Metric:     tc.metric,
+			TypedInput: tc.want == MetricCosine,
+			VectorIndexOptions: &BenchmarkVectorIndexOptions{
+				Strategy: collections.VectorIndexStrategyColumnGraph,
+				QuantizedIndexes: []QuantizedIndexInfo{
+					{Name: "q_fp16", Codec: "fp16"},
+					{Name: "q_bf16", Codec: "bf16"},
+					{Name: "q_u8", Codec: collections.QuantizedVectorCodecScalarU8},
+					{Name: "q_rabitq", Codec: "rabitq_1bit"},
+				},
+			},
+		})
+		if err != nil {
+			t.Fatalf("metric %s: %v", tc.metric, err)
 		}
-		if _, err := svc.manager.OpenCollection(name); err == nil {
-			t.Fatalf("metric %s created collection", metric)
+		if info.Metric != tc.want || info.VectorStrategy != collections.VectorIndexStrategyColumnGraph {
+			t.Fatalf("metric %s info=%+v", tc.metric, info)
+		}
+		wantTypedRerank := tc.want == MetricCosine
+		if !info.Capabilities.ColumnGraphVectorSearch || !info.Capabilities.QuantizedVectorSearch ||
+			!info.Capabilities.QuantizedRerank || !info.Capabilities.ScalarU8QuantizedRerank ||
+			info.Capabilities.TypedDenseQuantizedRerank != wantTypedRerank || !info.Capabilities.RabitQ1BitExperimental {
+			t.Fatalf("metric %s capabilities=%+v", tc.metric, info.Capabilities)
+		}
+		if len(info.QuantizedIndexes) != 4 ||
+			info.QuantizedIndexes[0].Codec != collections.QuantizedVectorCodecFloat16 ||
+			info.QuantizedIndexes[1].Codec != collections.QuantizedVectorCodecBFloat16 ||
+			info.QuantizedIndexes[2].Codec != collections.QuantizedVectorCodecScalarU8 ||
+			info.QuantizedIndexes[3].Codec != "rabitq_1bit" {
+			t.Fatalf("metric %s quantized=%+v", tc.metric, info.QuantizedIndexes)
+		}
+		if tc.want != MetricCosine {
+			if _, err := svc.CreateIndex(context.Background(), CreateIndexRequest{
+				Name:       idxName + "-typed-rejected",
+				Dimension:  2,
+				Metric:     tc.metric,
+				TypedInput: true,
+			}); ErrorCodeOf(err) != CodeUnsupported {
+				t.Fatalf("metric %s typed_input err=%v want CodeUnsupported", tc.metric, err)
+			}
 		}
 	}
 }
@@ -1992,8 +2039,9 @@ func TestServiceBenchmarkVectorFailClosed(t *testing.T) {
 		t.Fatalf("dense exact fallback contract changed dense=%+v err=%v", dense, err)
 	}
 
-	if _, err := svc.CreateIndex(ctx, CreateIndexRequest{Name: "l2bench", Dimension: 2, Metric: MetricL2}); ErrorCodeOf(err) != CodeUnsupported {
-		t.Fatalf("unsupported metric accepted: %v", err)
+	l2Info, err := svc.CreateIndex(ctx, CreateIndexRequest{Name: "l2bench", Dimension: 2, Metric: MetricL2})
+	if err != nil || l2Info.Metric != MetricL2 || !l2Info.Capabilities.ColumnGraphVectorSearch {
+		t.Fatalf("l2bench create failed: info=%+v err=%v", l2Info, err)
 	}
 }
 

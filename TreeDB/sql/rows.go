@@ -17,6 +17,36 @@ type explainRows struct {
 	done bool
 }
 
+func newExplainRows(col *collections.Collection, plan query.ExplainPlan) *explainRows {
+	if col != nil && len(plan.SelectedIndexes) > 0 {
+		meta := col.Meta()
+		if len(meta.VectorIndexes) > 0 {
+			for _, selected := range plan.SelectedIndexes {
+				for _, vi := range meta.VectorIndexes {
+					if vi.Name != selected {
+						continue
+					}
+					note := "vector_index=" + vi.Name + " metric=" + vi.Metric.String()
+					if len(vi.QuantizedIndexes) > 0 {
+						codecs := make([]string, 0, len(vi.QuantizedIndexes))
+						for _, q := range vi.QuantizedIndexes {
+							codec := q.Codec
+							if codec == "" {
+								codec = collections.QuantizedVectorCodecScalarU8
+							}
+							codecs = append(codecs, codec)
+						}
+						note += " quantized=" + strings.Join(codecs, ",")
+					}
+					plan.Notes = append(plan.Notes, note)
+					break
+				}
+			}
+		}
+	}
+	return &explainRows{plan: plan}
+}
+
 func (r *explainRows) Columns() []string {
 	return []string{"engine", "route", "selected_indexes", "pushed_predicates", "notes"}
 }

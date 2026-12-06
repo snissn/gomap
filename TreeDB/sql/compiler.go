@@ -776,15 +776,15 @@ func (c *selectCompiler) registerVectorSearch(fn *FuncExpr) (*query.Expr, error)
 	if len(fn.Args) == 3 {
 		mv, err := c.evalStaticValue(fn.Args[2])
 		if err != nil || mv.Kind != query.KindString {
-			return nil, fmt.Errorf("%w: VECTOR_DISTANCE metric must be a string ('cosine', 'l2', or 'ip')", ErrSyntax)
+			return nil, fmt.Errorf("%w: VECTOR_DISTANCE metric must be a string ('cosine', 'l2', 'dot', or 'inner_product')", ErrSyntax)
 		}
 		metricStr := strings.ToLower(strings.TrimSpace(mv.AsString()))
 		switch metricStr {
 		case "cosine":
 			reqMetric = collections.VectorMetricCosine
-		case "l2":
+		case "l2", "euclidean":
 			reqMetric = collections.VectorMetricL2
-		case "ip", "inner_product":
+		case "ip", "inner_product", "dot":
 			reqMetric = collections.VectorMetricInnerProduct
 		default:
 			return nil, fmt.Errorf("%w: unsupported VECTOR_DISTANCE metric %q", ErrUnsupportedSQL, metricStr)

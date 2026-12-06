@@ -197,14 +197,18 @@ func TestFormatErrorChainIncludesWrappedRootCause(t *testing.T) {
 	}
 }
 
-func TestHTTPL2VectorIndexFailsClosed(t *testing.T) {
+func TestHTTPL2AndDotVectorIndexCreation(t *testing.T) {
 	svc, db := newTestService(t)
 	defer db.Close()
 	handler := NewHandler(svc)
-	status, payload := ragParityPost(t, handler, "/v1/indexes", `{"name":"l2docs","dimension":1,"metric":"l2"}`)
-	code, _ := ragParityError(t, payload)
-	if status != http.StatusNotImplemented || code != string(CodeUnsupported) {
-		t.Fatalf("l2 declaration status=%d body=%s", status, mustJSON(payload))
+	for _, body := range []string{
+		`{"name":"l2docs","dimension":2,"metric":"l2","vector_index_options":{"quantized_indexes":[{"name":"q_fp16","codec":"fp16"}]}}`,
+		`{"name":"dotdocs","dimension":2,"metric":"dot","vector_index_options":{"quantized_indexes":[{"name":"q_bf16","codec":"bf16"}]}}`,
+	} {
+		status, payload := ragParityPost(t, handler, "/v1/indexes", body)
+		if status != http.StatusOK {
+			t.Fatalf("create status=%d body=%s", status, mustJSON(payload))
+		}
 	}
 }
 
