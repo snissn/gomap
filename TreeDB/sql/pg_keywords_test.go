@@ -264,6 +264,23 @@ func TestPGKeywords_ClauseBoundariesAndAmbiguity(t *testing.T) {
 		t.Fatalf("ORDER BY DESC NULLS LAST: %v", err)
 	}
 
+	// Bare UNNEST after FROM must remain a clause boundary (not consumed as a table alias).
+	stmt, err = tdbsql.ParseUncached(`SELECT tag FROM docs UNNEST(tags) AS tag`)
+	if err != nil {
+		t.Fatalf("SELECT tag FROM docs UNNEST(tags) AS tag: %v", err)
+	}
+	sel = stmt.(*tdbsql.SelectStmt)
+	if sel.From.Alias != "" {
+		t.Fatalf("SELECT tag FROM docs UNNEST(tags) AS tag: unexpected FROM alias %q", sel.From.Alias)
+	}
+	if sel.Unnest == nil || sel.Unnest.Path != "tags" || sel.Unnest.Alias != "tag" {
+		t.Fatalf("SELECT tag FROM docs UNNEST(tags) AS tag: unexpected Unnest %#v", sel.Unnest)
+	}
+	// Explicit AS unnest remains valid for aliases.
+	if _, err := tdbsql.ParseUncached(`SELECT * FROM docs AS unnest`); err != nil {
+		t.Fatalf("SELECT * FROM docs AS unnest: %v", err)
+	}
+
 	// Window OVER clause must remain unambiguous.
 	if _, err := tdbsql.ParseUncached(`SELECT count(*) OVER (PARTITION BY key ORDER BY value) FROM t`); err != nil {
 		t.Fatalf("window OVER: %v", err)

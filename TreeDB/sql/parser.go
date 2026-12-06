@@ -298,7 +298,7 @@ func isBareAliasToken(k TokenKind) bool {
 	if k == TokIdent || k == TokQuotedIdent {
 		return true
 	}
-	if k == TokOffset {
+	if k == TokOffset || k == TokUnnest {
 		return false
 	}
 	return isUnreservedKeyword(k)
