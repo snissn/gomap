@@ -3787,12 +3787,16 @@ func TestChangeStream_MultiManagerSharedHubCrossVisibility(t *testing.T) {
 		t.Fatalf("mgrC.Close: %v", err)
 	}
 
-	// Verify registry entry is removed once the last referencing manager closes.
+	// Verify DB-scoped registry entry stays live while database remains open
+	// (so surviving hookless writers and future observers share the same hub).
 	sharedChangeStreamRegistryMu.Lock()
-	_, stillRegistered := sharedChangeStreamRegistry[database]
+	sharedAfterClose := sharedChangeStreamRegistry[database]
 	sharedChangeStreamRegistryMu.Unlock()
-	if stillRegistered {
-		t.Fatal("expected sharedChangeStreamRegistry entry to be removed when last manager closed")
+	if sharedAfterClose == nil {
+		t.Fatal("expected sharedChangeStreamRegistry entry to remain live while DB is open")
+	}
+	if !sharedAfterClose.active.Load() {
+		t.Fatal("expected sharedChangeStreamState to remain active with durable history enabled")
 	}
 
 	// Reopen a fresh manager on the same DB and resume from evP1.Token -> receives persist-2.
@@ -3856,13 +3860,9 @@ func TestChangeStream_HooklessManagerReleasedOnDBClose(t *testing.T) {
 
 		sharedChangeStreamRegistryMu.Lock()
 		_, presentAfterClose := sharedChangeStreamRegistry[database]
-		remainingRefs := shared.refs
 		sharedChangeStreamRegistryMu.Unlock()
 		if presentAfterClose {
 			t.Fatal("expected database to be evicted from sharedChangeStreamRegistry on db.Close")
-		}
-		if remainingRefs != 0 {
-			t.Fatalf("expected shared refs cleared on db.Close, got refs=%d", remainingRefs)
 		}
 		shared.hub.mu.Lock()
 		hubClosed := shared.hub.closed
@@ -3990,13 +3990,6 @@ func TestChangeStream_HooklessManagerReleasedOnDBClose(t *testing.T) {
 		if shared == nil {
 			t.Fatal("expected non-nil sharedChangeStreamState")
 		}
-		sharedChangeStreamRegistryMu.Lock()
-		refsBefore := shared.refs
-		sharedChangeStreamRegistryMu.Unlock()
-		if refsBefore != 1 {
-			t.Fatalf("refs before transient hookless managers = %d, want 1", refsBefore)
-		}
-
 		// Create 100 transient hookless replay managers on the open DB without calling Close().
 		var lastHookless *CollectionManager
 		for i := 0; i < 100; i++ {
@@ -4008,13 +4001,6 @@ func TestChangeStream_HooklessManagerReleasedOnDBClose(t *testing.T) {
 				t.Fatalf("transient manager %d did not inherit active change-stream state", i)
 			}
 			lastHookless = transient
-		}
-
-		sharedChangeStreamRegistryMu.Lock()
-		refsAfter := shared.refs
-		sharedChangeStreamRegistryMu.Unlock()
-		if refsAfter != refsBefore {
-			t.Fatalf("shared.refs grew after 100 transient hookless managers: got %d, want %d", refsAfter, refsBefore)
 		}
 
 		// Verify cross-visibility from a hookless manager to the hooked manager watcher.
@@ -4042,6 +4028,187 @@ func TestChangeStream_HooklessManagerReleasedOnDBClose(t *testing.T) {
 		sharedChangeStreamRegistryMu.Unlock()
 		if presentAfterClose {
 			t.Fatal("expected database evicted from sharedChangeStreamRegistry after close")
+		}
+	})
+}
+
+func TestChangeStream_SurvivingHooklessWriterAfterManagerClose(t *testing.T) {
+	t.Run("DurableHistoryAndLiveObserver", func(t *testing.T) {
+		dir := t.TempDir()
+		database, err := backenddb.Open(backenddb.Options{
+			Dir:        dir,
+			Durability: backenddb.DurabilityWALOffRelaxed,
+		})
+		if err != nil {
+			t.Fatalf("open db: %v", err)
+		}
+
+		// Public manager M1 enables durable history and seeds the collection.
+		m1 := NewCollectionManager(database)
+		col1 := mustCreateAndOpenCollection(t, m1, "raft.surviving")
+		if err := m1.EnableChangeStreamHistory(32); err != nil {
+			t.Fatalf("m1.EnableChangeStreamHistory: %v", err)
+		}
+		w1, err := m1.Watch(context.Background(), WatchOptions{Collection: "raft.surviving"})
+		if err != nil {
+			t.Fatalf("m1.Watch: %v", err)
+		}
+		if _, err := col1.Insert([]byte("k1"), []byte(`{"_id":"k1","v":1}`)); err != nil {
+			t.Fatalf("col1.Insert k1: %v", err)
+		}
+		ev1 := nextChangeEventWithTimeout(t, w1, 2*time.Second)
+		if string(ev1.DocumentID) != "k1" {
+			t.Fatalf("ev1 docID=%q, want k1", string(ev1.DocumentID))
+		}
+
+		// Hookless replay manager M2 attaches to the same DB.
+		m2 := NewCommandWALReplayCollectionManager(database)
+		col2, err := m2.OpenCollection("raft.surviving")
+		if err != nil {
+			t.Fatalf("m2.OpenCollection: %v", err)
+		}
+
+		// Closing M1 must close M1's watcher but keep the DB-scoped shared hub
+		// alive and active for surviving hookless writer M2 and future observers.
+		if err := m1.Close(); err != nil {
+			t.Fatalf("m1.Close: %v", err)
+		}
+		if _, err := w1.Next(context.Background()); !errors.Is(err, ErrChangeStreamClosed) {
+			t.Fatalf("w1.Next after m1.Close err=%v, want ErrChangeStreamClosed", err)
+		}
+
+		sharedChangeStreamRegistryMu.Lock()
+		shared := sharedChangeStreamRegistry[database]
+		sharedChangeStreamRegistryMu.Unlock()
+		if shared == nil {
+			t.Fatal("expected sharedChangeStreamState to remain registered after m1.Close while DB is open")
+		}
+		if !shared.active.Load() {
+			t.Fatal("expected sharedChangeStreamState to remain active after m1.Close with durable history")
+		}
+		shared.hub.mu.Lock()
+		hubClosed := shared.hub.closed
+		shared.hub.mu.Unlock()
+		if hubClosed {
+			t.Fatal("expected shared changeStreamHub to remain open after m1.Close while DB is open")
+		}
+
+		// Open observer manager M3 on the same open DB and watch live events.
+		m3 := NewCollectionManager(database)
+		w3, err := m3.Watch(context.Background(), WatchOptions{Collection: "raft.surviving"})
+		if err != nil {
+			t.Fatalf("m3.Watch: %v", err)
+		}
+		defer func() { _ = w3.Close() }()
+
+		// Surviving hookless manager M2 inserts k2 -> M3 must receive it live.
+		if _, err := col2.Insert([]byte("k2"), []byte(`{"_id":"k2","v":2}`)); err != nil {
+			t.Fatalf("col2.Insert k2: %v", err)
+		}
+		ev2 := nextChangeEventWithTimeout(t, w3, 2*time.Second)
+		if ev2.OperationType != ChangeOpInsert || string(ev2.DocumentID) != "k2" {
+			t.Fatalf("w3 live event = (%s, %q), want (insert, k2)", ev2.OperationType, string(ev2.DocumentID))
+		}
+
+		if err := m3.Close(); err != nil {
+			t.Fatalf("m3.Close: %v", err)
+		}
+		if err := database.Close(); err != nil {
+			t.Fatalf("database.Close: %v", err)
+		}
+
+		// db.Close() must evict shared state cleanly.
+		sharedChangeStreamRegistryMu.Lock()
+		_, presentAfterClose := sharedChangeStreamRegistry[database]
+		sharedChangeStreamRegistryMu.Unlock()
+		if presentAfterClose {
+			t.Fatal("expected database evicted from sharedChangeStreamRegistry after db.Close")
+		}
+
+		// Reopen DB and verify durable history persisted M2's insert cleanly.
+		reopened, err := backenddb.Open(backenddb.Options{
+			Dir:        dir,
+			Durability: backenddb.DurabilityWALOffRelaxed,
+		})
+		if err != nil {
+			t.Fatalf("reopen db: %v", err)
+		}
+		defer func() { _ = reopened.Close() }()
+
+		m4 := NewCollectionManager(reopened)
+		defer func() { _ = m4.Close() }()
+		w4, err := m4.Watch(context.Background(), WatchOptions{
+			Collection:  "raft.surviving",
+			ResumeAfter: &ev1.Token,
+		})
+		if err != nil {
+			t.Fatalf("m4.Watch ResumeAfter ev1: %v", err)
+		}
+		defer func() { _ = w4.Close() }()
+
+		resumed := nextChangeEventWithTimeout(t, w4, 2*time.Second)
+		if resumed.OperationType != ChangeOpInsert || string(resumed.DocumentID) != "k2" {
+			t.Fatalf("resumed event after reopen = (%s, %q), want (insert, k2)", resumed.OperationType, string(resumed.DocumentID))
+		}
+	})
+
+	t.Run("LiveObserverWithoutDurableHistory", func(t *testing.T) {
+		dir := t.TempDir()
+		database, err := backenddb.Open(backenddb.Options{
+			Dir:        dir,
+			Durability: backenddb.DurabilityWALOffRelaxed,
+		})
+		if err != nil {
+			t.Fatalf("open db: %v", err)
+		}
+
+		m1 := NewCollectionManager(database)
+		_ = mustCreateAndOpenCollection(t, m1, "raft.surviving.live")
+		w1, err := m1.Watch(context.Background(), WatchOptions{Collection: "raft.surviving.live"})
+		if err != nil {
+			t.Fatalf("m1.Watch: %v", err)
+		}
+
+		m2 := NewCommandWALReplayCollectionManager(database)
+		col2, err := m2.OpenCollection("raft.surviving.live")
+		if err != nil {
+			t.Fatalf("m2.OpenCollection: %v", err)
+		}
+
+		if err := m1.Close(); err != nil {
+			t.Fatalf("m1.Close: %v", err)
+		}
+		if _, err := w1.Next(context.Background()); !errors.Is(err, ErrChangeStreamClosed) {
+			t.Fatalf("w1.Next after m1.Close err=%v, want ErrChangeStreamClosed", err)
+		}
+
+		m3 := NewCollectionManager(database)
+		w3, err := m3.Watch(context.Background(), WatchOptions{Collection: "raft.surviving.live"})
+		if err != nil {
+			t.Fatalf("m3.Watch: %v", err)
+		}
+		defer func() { _ = w3.Close() }()
+
+		if _, err := col2.Insert([]byte("k1"), []byte(`{"_id":"k1","v":1}`)); err != nil {
+			t.Fatalf("col2.Insert k1: %v", err)
+		}
+		ev := nextChangeEventWithTimeout(t, w3, 2*time.Second)
+		if ev.OperationType != ChangeOpInsert || string(ev.DocumentID) != "k1" {
+			t.Fatalf("w3 live event = (%s, %q), want (insert, k1)", ev.OperationType, string(ev.DocumentID))
+		}
+
+		if err := m3.Close(); err != nil {
+			t.Fatalf("m3.Close: %v", err)
+		}
+		if err := database.Close(); err != nil {
+			t.Fatalf("database.Close: %v", err)
+		}
+
+		sharedChangeStreamRegistryMu.Lock()
+		_, presentAfterClose := sharedChangeStreamRegistry[database]
+		sharedChangeStreamRegistryMu.Unlock()
+		if presentAfterClose {
+			t.Fatal("expected database evicted from sharedChangeStreamRegistry after db.Close")
 		}
 	})
 }

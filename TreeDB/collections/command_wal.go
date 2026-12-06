@@ -54,7 +54,7 @@ func NewCommandWALReplayCollectionManager(db *backenddb.DB) *CollectionManager {
 }
 
 func newCommandWALReplayCollectionManager(db *backenddb.DB) *CollectionManager {
-	return NewCommandWALReplayCollectionManager(db)
+	return newCollectionManager(db, collectionManagerOptions{skipChangeStreamRestore: true})
 }
 
 func (c *Collection) commandWALActive(intent *backenddb.CommandWALIntent) bool {
