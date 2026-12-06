@@ -1625,7 +1625,7 @@ after reopen, the counter is lazily seeded with an `O(log N)` reverse-iterator
 seek for the maximum existing 8-byte key in `<collection>/retained/semantic-stream-v1`,
 ensuring strictly monotonic, collision-free block IDs across reopens,
 concurrent handles, prepared batches, updates, and compaction while coexisting
-cleanly with legacy 32-byte `crss1loc\0` entries. Blocks contain at most 4096
+cleanly with legacy 32-byte `crss1loc\0` entries. Blocks contain at most 2048
 retained documents; single-row insert/update batches still produce one
 side-root block and one primary locator per retained document.
 

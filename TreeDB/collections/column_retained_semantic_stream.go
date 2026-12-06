@@ -29,7 +29,7 @@ import (
 	"github.com/tidwall/gjson"
 )
 
-const columnRetainedSemanticStreamV1BlockRows = 4096
+const columnRetainedSemanticStreamV1BlockRows = 2048
 const maxColumnRetainedSemanticStreamV1CompressedRawBlockBytes = 512 << 20
 const columnRetainedSemanticStreamV1ZSTDWindowSize = 1 << 20
 
@@ -2212,6 +2212,31 @@ func resolveColumnRetainedPayloadAtSnapshot(snap *backenddb.Snapshot, catalog *c
 	return resolveColumnRetainedPayloadAtSnapshotWithCache(snap, catalog, cfg, retained, nil)
 }
 
+func resolveColumnRetainedPayloadObjectAtSnapshot(snap *backenddb.Snapshot, catalog *collectionCatalog, cfg ColumnStoreConfig, retained []byte) (map[string]any, bool, error) {
+	if !columnStoreRetainedPayloadUsesSemanticStreamV1(&cfg) {
+		return nil, false, nil
+	}
+	blockKey, row, ok, err := parseColumnRetainedSemanticStreamV1Locator(retained)
+	if err != nil || !ok {
+		return nil, false, err
+	}
+	if snap == nil || catalog == nil {
+		return nil, false, errors.New("collections: semantic-stream-v1 retained payload requires snapshot catalog")
+	}
+	block, found, err := collectionGetAppendAtCatalogRoot(snap, catalog, collectionRetainedSemanticStreamRootName(catalog.meta.Name), blockKey, nil)
+	if err != nil {
+		return nil, false, err
+	}
+	if !found {
+		return nil, false, fmt.Errorf("collections: semantic-stream-v1 retained block %x missing", blockKey)
+	}
+	obj, err := decodeColumnRetainedSemanticStreamV1BlockRowObject(block, row)
+	if err != nil {
+		return nil, false, err
+	}
+	return obj, true, nil
+}
+
 func resolveColumnRetainedPayloadAtSnapshotWithCache(snap *backenddb.Snapshot, catalog *collectionCatalog, cfg ColumnStoreConfig, retained []byte, cache *columnRetainedSemanticStreamV1DecodeCache) ([]byte, error) {
 	if !columnStoreRetainedPayloadUsesSemanticStreamV1(&cfg) {
 		return retained, nil
@@ -3582,7 +3607,8 @@ func decodeColumnRetainedSemanticStreamV1BlockRowObject(block []byte, row uint64
 		return nil, errors.New("collections: malformed semantic-stream-v1 retained block path count")
 	}
 	off += n
-	obj := make(map[string]any)
+	obj := make(map[string]any, 4)
+	nData := len(data)
 	for pathOrdinal := uint64(0); pathOrdinal < pathCount; pathOrdinal++ {
 		pathStart := off
 		nextOff, err := skipColumnRetainedSemanticStreamV1PathSlice(data, off)
@@ -3599,7 +3625,18 @@ func decodeColumnRetainedSemanticStreamV1BlockRowObject(block []byte, row uint64
 		var decodedPath []string
 		for entryOrdinal := uint64(0); entryOrdinal < entryCount; entryOrdinal++ {
 			var delta uint64
-			if off < len(data) && data[off] < 0x80 {
+			var valueLen uint64
+			if off+2 <= nData {
+				b0 := data[off]
+				b1 := data[off+1]
+				if b0 < 0x80 && b1 < 0x80 {
+					delta = uint64(b0)
+					valueLen = uint64(b1)
+					off += 2
+					goto haveEntryHeader
+				}
+			}
+			if off < nData && data[off] < 0x80 {
 				delta = uint64(data[off])
 				off++
 			} else {
@@ -3610,6 +3647,18 @@ func decodeColumnRetainedSemanticStreamV1BlockRowObject(block []byte, row uint64
 				}
 				off += n
 			}
+			if off < nData && data[off] < 0x80 {
+				valueLen = uint64(data[off])
+				off++
+			} else {
+				var n int
+				valueLen, n = binary.Uvarint(data[off:])
+				if n <= 0 {
+					return nil, errors.New("collections: malformed semantic-stream-v1 retained block value length")
+				}
+				off += n
+			}
+		haveEntryHeader:
 			var entryRow uint64
 			if entryOrdinal == 0 {
 				entryRow = delta
@@ -3623,19 +3672,7 @@ func decodeColumnRetainedSemanticStreamV1BlockRowObject(block []byte, row uint64
 				return nil, fmt.Errorf("collections: semantic-stream-v1 entry row %d outside block rows %d", entryRow, rows)
 			}
 			last = entryRow
-			var valueLen uint64
-			if off < len(data) && data[off] < 0x80 {
-				valueLen = uint64(data[off])
-				off++
-			} else {
-				var n int
-				valueLen, n = binary.Uvarint(data[off:])
-				if n <= 0 {
-					return nil, errors.New("collections: malformed semantic-stream-v1 retained block value length")
-				}
-				off += n
-			}
-			if valueLen > uint64(len(data)-off) {
+			if valueLen > uint64(nData-off) {
 				return nil, errors.New("collections: truncated semantic-stream-v1 retained block value")
 			}
 			valStart := off
@@ -3653,7 +3690,12 @@ func decodeColumnRetainedSemanticStreamV1BlockRowObject(block []byte, row uint64
 					return nil, err
 				}
 			}
-			decoded := json.RawMessage(append([]byte(nil), value...))
+			var decoded any
+			if bytes.Equal(bytes.TrimSpace(value), columnRetainedSemanticStreamEmptyObjectBytes) {
+				decoded = make(map[string]any)
+			} else {
+				decoded = json.RawMessage(append([]byte(nil), value...))
+			}
 			if err := setColumnRetainedSemanticStreamPathValue(obj, decodedPath, decoded); err != nil {
 				return nil, err
 			}
