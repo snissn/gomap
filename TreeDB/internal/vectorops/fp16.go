@@ -94,7 +94,10 @@ func fastFP32ResultSafe(v float64) bool {
 // DotFloat16Float32Fast computes the dot product of an IEEE-754 binary16 vector
 // a and an IEEE-754 float32 vector b using 8-wide FP32 FMA accumulation on
 // supported CPUs, with automatic fallback to exact FP64-widened accumulation
-// when the result is near zero, non-finite, or near FP32 overflow.
+// when the result is near zero, non-finite, or near FP32 overflow. Intended for
+// bounded/unit-normalized vectors (e.g. cosine search); callers requiring
+// cancellation-free accumulation on arbitrary unnormalized inner products
+// should use DotFloat16Float32.
 func DotFloat16Float32Fast(a []uint16, b []float32) float64 {
 	if len(a) != len(b) {
 		panic("vectorops: dot vector dimensions differ")

@@ -81,7 +81,10 @@ func L2SquaredBFloat16Float32Batch4(a0, a1, a2, a3 []uint16, b []float32) [4]flo
 // DotBFloat16Float32Fast computes the dot product of a bfloat16 vector a and
 // an IEEE-754 float32 vector b using 8-wide FP32 FMA accumulation on supported
 // CPUs, with automatic fallback to exact FP64-widened accumulation when the
-// result is near zero, non-finite, or near FP32 overflow.
+// result is near zero, non-finite, or near FP32 overflow. Intended for
+// bounded/unit-normalized vectors (e.g. cosine search); callers requiring
+// cancellation-free accumulation on arbitrary unnormalized inner products
+// should use DotBFloat16Float32.
 func DotBFloat16Float32Fast(a []uint16, b []float32) float64 {
 	if len(a) != len(b) {
 		panic("vectorops: dot vector dimensions differ")
