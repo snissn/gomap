@@ -2326,22 +2326,6 @@ func mergeOrderedRootPublishMetrics(dst *adaptive.Metrics, src adaptive.Metrics)
 	dst.ZipperInternalLeafLogRefs += src.ZipperInternalLeafLogRefs
 	dst.ZipperInternalLeafLogRefCopies += src.ZipperInternalLeafLogRefCopies
 	dst.ZipperRootSplitLevels += src.ZipperRootSplitLevels
-	if len(src.SlabWriteBytesByFile) != 0 {
-		if dst.SlabWriteBytesByFile == nil {
-			dst.SlabWriteBytesByFile = make(map[uint32]int64, len(src.SlabWriteBytesByFile))
-		}
-		for fileID, bytes := range src.SlabWriteBytesByFile {
-			dst.SlabWriteBytesByFile[fileID] += bytes
-		}
-	}
-	if len(src.SlabDeadBytesByFile) != 0 {
-		if dst.SlabDeadBytesByFile == nil {
-			dst.SlabDeadBytesByFile = make(map[uint32]int64, len(src.SlabDeadBytesByFile))
-		}
-		for fileID, bytes := range src.SlabDeadBytesByFile {
-			dst.SlabDeadBytesByFile[fileID] += bytes
-		}
-	}
 }
 
 // RegisterLogicalOrderedRootPublicationObserver installs the cached layer's

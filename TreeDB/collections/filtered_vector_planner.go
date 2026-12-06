@@ -847,12 +847,23 @@ func (c *Collection) SearchVectorIndexFiltered(ctx context.Context, opts VectorI
 			return resp, valErr
 		}
 	}
+	usedOnlinePreparedQuantizedPack := false
 	runGraphSearch := func(so columnVectorGraphNativeSearchOptions) ([]columnVectorGraphNativeSearchResult, columnVectorGraphNativeSearchStats, error) {
 		if so.QueryMode.quantized() && qView != nil {
 			if so.QueryMode == columnVectorGraphNativeSearchQueryModeQuantizedRerank {
 				if so.QuantizedRerankCandidates > 0 && so.QuantizedRerankCandidates < so.TopK {
 					so.QuantizedRerankCandidates = so.TopK
 				}
+			}
+			if u8Pack, ok := collectionScalarU8PreparedTraversalPackForReader(qView.reader, so.QueryMode, so.StatsMode, so.QuantizedIndexName); ok {
+				usedOnlinePreparedQuantizedPack = true
+				return qView.reader.SearchCosineScalarU8PreparedTraversal(u8Pack, opts.Query, so, &scratch)
+			} else if qView.reader.rabitqHNSWSearchPackPreparedRouteEligible(so.QueryMode, so.QuantizedIndexName, so.StatsMode) {
+				usedOnlinePreparedQuantizedPack = true
+				return qView.reader.searchRabitQCosinePreparedHNSWPack(opts.Query, so, &scratch)
+			} else if qView.reader.brqHNSWSearchPackPreparedRouteEligible(so.QueryMode, so.QuantizedIndexName, so.StatsMode) {
+				usedOnlinePreparedQuantizedPack = true
+				return qView.reader.searchBRQCosinePreparedHNSWPack(opts.Query, so, &scratch)
 			}
 			return qView.reader.SearchCosine(opts.Query, so, &scratch)
 		}
@@ -982,7 +993,12 @@ func (c *Collection) SearchVectorIndexFiltered(ctx context.Context, opts VectorI
 	resp.Results = merged
 	resp.Stats = vectorIndexSearchStatsFromInternal(searchStats, columnPhysicalRowReaderStats{})
 	if queryMode.quantized() && qView != nil {
-		vectorIndexSearchRouteStatsForQueryMode(qView.routeStats, queryMode).apply(&resp.Stats)
+		if usedOnlinePreparedQuantizedPack {
+			qView.routeStats.apply(&resp.Stats)
+			resp.Stats.SearchRouteHNSWSearchPack = 1
+		} else {
+			vectorIndexSearchRouteStatsForQueryMode(qView.routeStats, queryMode).apply(&resp.Stats)
+		}
 	} else {
 		resp.Stats.SearchRouteHNSWSearchPack = 1
 	}
@@ -1396,12 +1412,23 @@ func (s *VectorIndexSearcher) SearchFiltered(ctx context.Context, opts VectorInd
 		QuantizedIndexName:        opts.QuantizedIndexName,
 		QuantizedRerankCandidates: opts.QuantizedRerankCandidates,
 	}
+	usedPreparedQuantizedPack := false
 	runGraphSearch := func(so columnVectorGraphNativeSearchOptions) ([]columnVectorGraphNativeSearchResult, columnVectorGraphNativeSearchStats, error) {
 		if so.QueryMode.quantized() {
 			if so.QueryMode == columnVectorGraphNativeSearchQueryModeQuantizedRerank {
 				if so.QuantizedRerankCandidates > 0 && so.QuantizedRerankCandidates < so.TopK {
 					so.QuantizedRerankCandidates = so.TopK
 				}
+			}
+			if u8Pack, ok := collectionScalarU8PreparedTraversalPackForReader(s.reader, so.QueryMode, so.StatsMode, so.QuantizedIndexName); ok {
+				usedPreparedQuantizedPack = true
+				return s.reader.SearchCosineScalarU8PreparedTraversal(u8Pack, opts.Query, so, &s.scratch)
+			} else if s.reader.rabitqHNSWSearchPackPreparedRouteEligible(so.QueryMode, so.QuantizedIndexName, so.StatsMode) {
+				usedPreparedQuantizedPack = true
+				return s.reader.searchRabitQCosinePreparedHNSWPack(opts.Query, so, &s.scratch)
+			} else if s.reader.brqHNSWSearchPackPreparedRouteEligible(so.QueryMode, so.QuantizedIndexName, so.StatsMode) {
+				usedPreparedQuantizedPack = true
+				return s.reader.searchBRQCosinePreparedHNSWPack(opts.Query, so, &s.scratch)
 			}
 			return s.reader.SearchCosine(opts.Query, so, &s.scratch)
 		}
@@ -1412,9 +1439,25 @@ func (s *VectorIndexSearcher) SearchFiltered(ctx context.Context, opts VectorInd
 	var searchStats columnVectorGraphNativeSearchStats
 	var topUp uint64
 
+	runExactBitmap := func() ([]columnVectorGraphNativeSearchResult, columnVectorGraphNativeSearchStats, error) {
+		if queryMode.quantized() {
+			if u8Pack, ok := collectionScalarU8PreparedTraversalPackForReader(s.reader, queryMode, statsMode, opts.QuantizedIndexName); ok {
+				rerankLim := searchOpts.QuantizedRerankCandidates
+				if rerankLim == 0 {
+					rerankLim = max(searchOpts.EfSearch, opts.TopK)
+				}
+				if queryMode == columnVectorGraphNativeSearchQueryModeQuantizedOnly || len(filter.ordinals) > rerankLim {
+					usedPreparedQuantizedPack = true
+					return s.reader.scoreAllowedOrdinalsScalarU8(ctx, u8Pack, opts.Query, filter.ordinals, searchOpts, &s.scratch)
+				}
+			}
+		}
+		return pack.scoreAllowedOrdinalsExact(ctx, opts.Query, filter.ordinals, opts.TopK, opts.scoreBatchMode, statsMode, &s.scratch)
+	}
+
 	switch plan.route {
 	case FilteredVectorRouteExactBitmap:
-		rawBase, searchStats, err = pack.scoreAllowedOrdinalsExact(ctx, opts.Query, filter.ordinals, opts.TopK, opts.scoreBatchMode, statsMode, &s.scratch)
+		rawBase, searchStats, err = runExactBitmap()
 		if err != nil {
 			return resp, err
 		}
@@ -1527,8 +1570,11 @@ func (s *VectorIndexSearcher) SearchFiltered(ctx context.Context, opts VectorInd
 
 	resp.Results = results
 	resp.Stats = vectorIndexSearchStatsFromInternal(searchStats, columnPhysicalRowReaderStats{})
-	if queryMode.quantized() {
+	if queryMode.quantized() && !usedPreparedQuantizedPack {
 		vectorIndexSearchRouteStatsForQueryMode(s.routeStats, queryMode).apply(&resp.Stats)
+	} else if usedPreparedQuantizedPack {
+		s.routeStats.apply(&resp.Stats)
+		resp.Stats.SearchRouteHNSWSearchPack = 1
 	} else {
 		resp.Stats.SearchRouteHNSWSearchPack = 1
 	}

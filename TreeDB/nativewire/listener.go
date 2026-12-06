@@ -133,10 +133,16 @@ type localEndpoint struct {
 }
 
 func newLocalEndpoint(server *Server) (*localEndpoint, bool) {
-	state := &connState{id: uint64(server.nextConn.Add(1))}
+	connCtx, connCancel := context.WithCancel(context.Background())
+	state := &connState{
+		id:     uint64(server.nextConn.Add(1)),
+		ctx:    connCtx,
+		cancel: connCancel,
+	}
 	done := make(chan struct{})
 	endpoint := &localEndpoint{server: server, state: state, done: done}
 	if !server.registerLocalEndpoint(endpoint) {
+		connCancel()
 		close(done)
 		endpoint.closed.Store(true)
 		return nil, false
@@ -149,6 +155,9 @@ func (e *localEndpoint) close() error {
 	if e == nil {
 		return nil
 	}
+	if e.state != nil {
+		e.state.cancelConn()
+	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	return e.closeLocked()
@@ -160,6 +169,10 @@ func (e *localEndpoint) closeLocked() error {
 	}
 	if e.done != nil {
 		close(e.done)
+	}
+	if e.state != nil {
+		e.state.cancelConn()
+		e.state.closeTxnAndWatchState()
 	}
 	if e.server != nil {
 		_ = e.state.closeVectorPinned()

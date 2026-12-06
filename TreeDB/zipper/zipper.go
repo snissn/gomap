@@ -2773,10 +2773,6 @@ func (z *Zipper) mergeLeaf(oldNode *node.Node, builder *node.Builder, ops []batc
 			cfg.oldPointerRefs.add(ptr.FileID, 1)
 		}
 		metrics.SlabDeadBytes += int(ptr.Length)
-		if metrics.SlabDeadBytesByFile == nil {
-			metrics.SlabDeadBytesByFile = make(map[uint32]int64, 4)
-		}
-		metrics.SlabDeadBytesByFile[ptr.FileID] += int64(ptr.Length)
 	}
 	var (
 		oldLoaded      bool
@@ -3674,23 +3670,6 @@ func mergeMetrics(dst, src *adaptive.Metrics) {
 		dst.ZipperSpanNativeTaskBytesMax = src.ZipperSpanNativeTaskBytesMax
 	}
 	dst.ZipperSpanNativeSingleSpanTasks += src.ZipperSpanNativeSingleSpanTasks
-
-	if src.SlabWriteBytesByFile != nil {
-		if dst.SlabWriteBytesByFile == nil {
-			dst.SlabWriteBytesByFile = make(map[uint32]int64, len(src.SlabWriteBytesByFile))
-		}
-		for id, n := range src.SlabWriteBytesByFile {
-			dst.SlabWriteBytesByFile[id] += n
-		}
-	}
-	if src.SlabDeadBytesByFile != nil {
-		if dst.SlabDeadBytesByFile == nil {
-			dst.SlabDeadBytesByFile = make(map[uint32]int64, len(src.SlabDeadBytesByFile))
-		}
-		for id, n := range src.SlabDeadBytesByFile {
-			dst.SlabDeadBytesByFile[id] += n
-		}
-	}
 }
 
 func (z *Zipper) coalesceLeafChildren(entries []internalEntry, budget *maintenanceBudget, metrics *adaptive.Metrics, scratch *mergeScratch, rawLeaves *rawLeafEvidence) ([]internalEntry, []uint64, error) {

@@ -10,6 +10,7 @@ import (
 	"hash/maphash"
 	"io"
 	"math"
+	"math/bits"
 	"runtime"
 	"runtime/pprof"
 	"slices"
@@ -27165,6 +27166,10 @@ const (
 	seenIDSlotOffShift        = 8
 	seenIDSlot24Mask          = 0x00ffffff
 	seenIDSlotMatchMask       = uint64(0xffffffff000000ff)
+	seenIDBitsetMaxBits       = 4 << 20 // 4,194,304 bits = 512 KiB (L2-resident)
+	seenIDBitsetWords         = seenIDBitsetMaxBits >> 6
+	seenIDBitsetMaxPrefix     = 64
+	seenIDBitsetMaxDigits     = 10
 )
 
 // seenIDSlot packs a table entry into 8 bytes (64 bits) so 8 slots fit per
@@ -27183,13 +27188,34 @@ type seenIDTable struct {
 	overflow map[string]struct{}
 }
 
+type seenIDBitset struct {
+	words []uint64
+}
+
 var (
-	seenIDHashSeed = maphash.MakeSeed()
-	seenIDPool     sync.Pool
+	seenIDHashSeed   = maphash.MakeSeed()
+	seenIDPool       sync.Pool
+	seenIDBitsetPool sync.Pool
 )
 
 type seenIDSet struct {
-	table *seenIDTable
+	table     *seenIDTable
+	bitset    *seenIDBitset
+	prefixBuf [seenIDBitsetMaxPrefix]byte
+	prefixLen int
+	fixedLen  int
+	digitLen  int
+	minWord   int
+	maxWord   int
+}
+
+func acquireSeenIDBitset() *seenIDBitset {
+	if pooled, ok := seenIDBitsetPool.Get().(*seenIDBitset); ok && pooled != nil && len(pooled.words) == seenIDBitsetWords {
+		return pooled
+	}
+	return &seenIDBitset{
+		words: make([]uint64, seenIDBitsetWords),
+	}
 }
 
 func (s *seenIDSet) acquire(limitHint int) *seenIDTable {
@@ -27230,6 +27256,13 @@ func (s *seenIDSet) acquire(limitHint int) *seenIDTable {
 }
 
 func (s *seenIDSet) release() {
+	if bs := s.bitset; bs != nil {
+		s.bitset = nil
+		if s.minWord <= s.maxWord {
+			clear(bs.words[s.minWord : s.maxWord+1])
+		}
+		seenIDBitsetPool.Put(bs)
+	}
 	t := s.table
 	if t == nil {
 		return
@@ -27239,6 +27272,41 @@ func (s *seenIDSet) release() {
 	if len(t.slots) <= seenIDTableMaxPoolSlots && cap(t.slab) <= seenIDTableMaxPoolSlab {
 		seenIDPool.Put(t)
 	}
+}
+
+func (s *seenIDSet) migrateBitsetToTable(limitHint int) {
+	bs := s.bitset
+	if bs == nil {
+		return
+	}
+	s.bitset = nil
+
+	var buf [seenIDBitsetMaxPrefix + seenIDBitsetMaxDigits]byte
+	prefixLen := s.prefixLen
+	fixedLen := s.fixedLen
+	copy(buf[:prefixLen], s.prefixBuf[:prefixLen])
+	idBuf := buf[:fixedLen]
+
+	words := bs.words
+	for wIdx := s.minWord; wIdx <= s.maxWord; wIdx++ {
+		w := words[wIdx]
+		if w == 0 {
+			continue
+		}
+		base := uint64(wIdx) << 6
+		for w != 0 {
+			bit := uint64(bits.TrailingZeros64(w))
+			w &= w - 1
+			v := base + bit
+			for j := fixedLen - 1; j >= prefixLen; j-- {
+				idBuf[j] = byte('0' + v%10)
+				v /= 10
+			}
+			s.addTable(idBuf, limitHint)
+		}
+		words[wIdx] = 0
+	}
+	seenIDBitsetPool.Put(bs)
 }
 
 func (t *seenIDTable) grow() {
@@ -27275,6 +27343,77 @@ func (t *seenIDTable) addOverflow(raw []byte) bool {
 }
 
 func (s *seenIDSet) add(raw []byte, limitHint int) bool {
+	if bs := s.bitset; bs != nil {
+		if len(raw) == s.fixedLen && bytes.Equal(raw[:s.prefixLen], s.prefixBuf[:s.prefixLen]) {
+			var val uint64
+			ok := true
+			for i := s.prefixLen; i < s.fixedLen; i++ {
+				d := raw[i] - '0'
+				if d > 9 {
+					ok = false
+					break
+				}
+				val = val*10 + uint64(d)
+			}
+			if ok && val < seenIDBitsetMaxBits {
+				wordIdx := int(val >> 6)
+				mask := uint64(1) << (val & 63)
+				w := bs.words[wordIdx]
+				if w&mask != 0 {
+					return false
+				}
+				bs.words[wordIdx] = w | mask
+				if wordIdx < s.minWord {
+					s.minWord = wordIdx
+				}
+				if wordIdx > s.maxWord {
+					s.maxWord = wordIdx
+				}
+				return true
+			}
+		}
+		s.migrateBitsetToTable(limitHint)
+		return s.addTable(raw, limitHint)
+	}
+	if s.table != nil {
+		return s.addTable(raw, limitHint)
+	}
+	n := len(raw)
+	if n > 0 {
+		digitStart := n
+		minStart := n - seenIDBitsetMaxDigits
+		if minStart < 0 {
+			minStart = 0
+		}
+		for digitStart > minStart && raw[digitStart-1] >= '0' && raw[digitStart-1] <= '9' {
+			digitStart--
+		}
+		digitLen := n - digitStart
+		prefixLen := digitStart
+		if digitLen > 0 && prefixLen <= seenIDBitsetMaxPrefix {
+			var val uint64
+			for i := digitStart; i < n; i++ {
+				val = val*10 + uint64(raw[i]-'0')
+			}
+			if val < seenIDBitsetMaxBits {
+				bs := acquireSeenIDBitset()
+				wordIdx := int(val >> 6)
+				bs.words[wordIdx] = uint64(1) << (val & 63)
+				s.bitset = bs
+				copy(s.prefixBuf[:prefixLen], raw[:prefixLen])
+				s.prefixLen = prefixLen
+				s.fixedLen = n
+				s.digitLen = digitLen
+				s.minWord = wordIdx
+				s.maxWord = wordIdx
+				return true
+			}
+		}
+	}
+	return s.addTable(raw, limitHint)
+}
+
+func (s *seenIDSet) addTable(raw []byte, limitHint int) bool {
 	t := s.table
 	if t == nil {
 		t = s.acquire(limitHint)
