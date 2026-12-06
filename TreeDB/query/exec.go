@@ -1327,7 +1327,7 @@ func (cp *CompiledPlan) execPrimaryKeyRange(ctx context.Context, stats *Executio
 			_ = mat.Close()
 		}
 	}()
-	if docFmt == collections.DocumentFormatTemplateV1 && (cp.needsFullDoc || cp.rlsReadCheck != nil) {
+	if docFmt == collections.DocumentFormatTemplateV1 && (cp.needsFullDoc || cp.scanNeedsRawDoc || cp.rlsReadCheck != nil) {
 		if _, err := ensureMat(); err != nil {
 			return nil, err
 		}

@@ -314,6 +314,24 @@ func TestPrimaryKeyRangePlanningAndParity(t *testing.T) {
 			t.Fatalf("mongo_fallback: must fall back from RoutePrimaryKeyRange")
 		}
 	})
+
+	t.Run("raw_doc_residual_filter_materializes_template_v1", func(t *testing.T) {
+		rawDocPlan := query.QueryPlan{
+			CollectionName: "pk_range_rows",
+			Filter: query.And(
+				query.Eq(query.Field("_id"), query.Lit(query.StringValue("id_0010"))),
+				query.Not(query.IsNull(query.Field("_doc"))),
+			),
+			PostProject: baseProject,
+		}
+		got := runPlan(t, "raw_doc_residual", rawDocPlan, sqlOpts)
+		if got.Explain.Route != query.RoutePrimaryKeyRange {
+			t.Fatalf("raw_doc_residual: route=%s want %s", got.Explain.Route, query.RoutePrimaryKeyRange)
+		}
+		if len(got.Rows) != 1 || string(got.Rows[0].ID) != "id_0010" {
+			t.Fatalf("raw_doc_residual: got %d rows (%+v), want 1 row id_0010", len(got.Rows), got.Rows)
+		}
+	})
 }
 
 func TestTypedIndexCoveringPlanningAndParity(t *testing.T) {
