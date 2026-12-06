@@ -174,6 +174,51 @@ func (e *collEntry) closeVectorSearcherLocked() {
 	e.vecSearcherMu.Unlock()
 }
 
+// prewarmVectorSearchersLocked pre-opens up to min(4, GOMAXPROCS) pooled
+// VectorIndexSearchers for the current version after a clean vector rebuild so
+// concurrent queries do not pay cold searcher-open latency on their first call.
+// Caller must hold e.mu.Lock().
+func (e *collEntry) prewarmVectorSearchersLocked() {
+	if e.vectorIndexName == "" {
+		return
+	}
+	target := runtime.GOMAXPROCS(0)
+	if target > 4 {
+		target = 4
+	}
+	if target < 1 {
+		target = 1
+	}
+	curVer := e.version.Load()
+	st, err := e.col.VectorIndexStatus(e.vectorIndexName)
+	isReady := err == nil && !st.RebuildNeeded && !st.OnlineDeltaActive && st.OnlineDeltaVectors == 0 && st.OnlineDeltaTombstones == 0
+	if !isReady {
+		return
+	}
+	warmed := make([]*collections.VectorIndexSearcher, 0, target)
+	for i := 0; i < target; i++ {
+		s, oerr := e.col.OpenVectorIndexSearcher(collections.VectorIndexSearcherOptions{
+			IndexName: e.vectorIndexName,
+		})
+		if oerr != nil {
+			break
+		}
+		warmed = append(warmed, s)
+	}
+	e.vecSearcherMu.Lock()
+	for _, old := range e.vecSearcherPool {
+		if old != nil {
+			_ = old.Close()
+		}
+	}
+	e.vecSearcherPool = warmed
+	e.vecSearcherVer = curVer
+	e.vecSearcherReadySet = true
+	e.vecSearcherReadyVer = curVer
+	e.vecSearcherReady = true
+	e.vecSearcherMu.Unlock()
+}
+
 // acquireVectorSearcherUnderRLock returns a pooled VectorIndexSearcher for the
 // current entry version when the HNSW graph is cleanly built with zero online deltas.
 // Caller must hold e.mu.RLock() and call releaseVectorSearcher(s, ver) when done.
@@ -2795,15 +2840,19 @@ func (cs *collSession) handleMultiGet(p []byte, out []byte) ([]byte, error) {
 	}
 
 	var outTypes []byte
+	var projCols []uint16
 	if projMask == 0 {
 		outTypes = make([]byte, len(entry.spec.Columns))
+		projCols = make([]uint16, len(entry.spec.Columns))
 		for i, c := range entry.spec.Columns {
 			outTypes[i] = c.Type
+			projCols[i] = uint16(i)
 		}
 	} else {
 		for i, c := range entry.spec.Columns {
 			if i < 64 && (projMask&(1<<uint(i))) != 0 {
 				outTypes = append(outTypes, c.Type)
+				projCols = append(projCols, uint16(i))
 			}
 		}
 	}
@@ -2832,6 +2881,18 @@ func (cs *collSession) handleMultiGet(p []byte, out []byte) ([]byte, error) {
 		pinnedVer = entry.version.Load()
 	}
 
+	var mgProj *collections.RowFieldProjector
+	var mgProjVals []collections.ProjectedScalar
+	if entry.useRowAPI && len(projCols) > 0 && canStreamProjectTypes(outTypes) {
+		projFields := make([]string, len(projCols))
+		for i, ci := range projCols {
+			projFields[i] = escapeTemplatePatchPath(entry.spec.Columns[ci].Name)
+		}
+		if p, perr := entry.col.NewRowFieldProjector(projFields, collections.RowFieldProjectorOptions{}); perr == nil {
+			mgProj = p
+			mgProjVals = make([]collections.ProjectedScalar, len(projCols))
+		}
+	}
 	cur := &collCursor{
 		outTypes:      outTypes,
 		active:        true,
@@ -2842,6 +2903,9 @@ func (cs *collSession) handleMultiGet(p []byte, out []byte) ([]byte, error) {
 		docIDPos:      0,
 		pinnedVersion: pinnedVer,
 		projMask:      projMask,
+		projCols:      projCols,
+		proj:          mgProj,
+		projVals:      mgProjVals,
 		explicit:      explicit,
 	}
 	cidPos := len(out)
@@ -2879,92 +2943,83 @@ func (cs *collSession) encodeStreamMultiGetPageLocked(out []byte, cur *collCurso
 		return nil, false, errors.New("ERR_UNSUPPORTED: concurrent modification invalidated multi-point cursor")
 	}
 
-	var pr *pinnedReadEntry
+	var view *collections.CollectionReadView
 	if cur.explicit {
-		var perr error
-		pr, perr = cs.ensurePinnedReadLocked(entry)
+		pr, perr := cs.ensurePinnedReadLocked(entry)
 		if perr != nil {
 			return nil, false, perr
 		}
+		view = pr.view
+	} else {
+		v, verr := entry.col.OpenCollectionReadView()
+		if verr != nil {
+			return nil, false, verr
+		}
+		defer v.Close()
+		view = v
 	}
 
+	const fetchChunk = 256
 	startLen := len(out)
 	n := 0
-	for cur.docIDPos < len(cur.docIDs) && len(out)-startLen < maxPageBytes {
-		pkBytes := cur.docIDs[cur.docIDPos]
-		var cells []collCell
-		var found bool
-		var err error
-		if cur.explicit {
-			resp, ferr := pr.view.FetchDocumentsByID([][]byte{pkBytes}, collections.DocumentFetchOptions{})
-			if ferr != nil {
-				return nil, false, ferr
-			}
-			if len(resp.Results) == 1 && resp.Results[0].Found {
-				found = true
-				cells, err = cs.decodeStoredDocumentForEntry(entry, resp.Results[0].Document)
-				if err != nil {
-					return nil, false, err
-				}
-			}
-		} else if entry.useRowAPI {
-			vals, ok, gerr := entry.col.GetRow(pkBytes, cs.rowValScratch[:0])
-			if gerr != nil {
-				return nil, false, gerr
-			}
-			cs.rowValScratch = vals[:0]
-			found = ok
-			if found {
-				ncols := len(entry.spec.Columns)
-				if cap(cs.cellScratch) < ncols {
-					cs.cellScratch = make([]collCell, ncols)
-				}
-				cells = cs.cellScratch[:ncols]
-				for i, c := range entry.spec.Columns {
-					cells[i] = rowValueToCell(c, vals[i])
-				}
-			}
-		} else {
-			raw, gerr := entry.col.Get(pkBytes)
-			if gerr != nil {
-				return nil, false, gerr
-			}
-			if raw != nil {
-				found = true
-				cells, err = cs.decodeStoredDocumentForEntry(entry, raw)
-				if err != nil {
-					return nil, false, err
-				}
-			}
+	pageFull := false
+	for cur.docIDPos < len(cur.docIDs) && len(out)-startLen < maxPageBytes && !pageFull {
+		endPos := cur.docIDPos + fetchChunk
+		if endPos > len(cur.docIDs) {
+			endPos = len(cur.docIDs)
 		}
-
-		if !found {
+		resp, ferr := view.FetchDocumentsByID(cur.docIDs[cur.docIDPos:endPos], collections.DocumentFetchOptions{})
+		if ferr != nil {
+			return nil, false, ferr
+		}
+		for _, res := range resp.Results {
+			if !res.Found {
+				cur.docIDPos++
+				continue
+			}
+			prevLen := len(out)
+			if cur.proj != nil {
+				if _, perr := cur.proj.Extract(res.Document, cur.projVals); perr != nil {
+					return nil, false, perr
+				}
+				var ok bool
+				out, ok = appendProjectedWireRow(out, cur.outTypes, cur.projVals)
+				if !ok {
+					return nil, false, errors.New("ERR_UNSUPPORTED: projected value type mismatch on MultiGet stream")
+				}
+			} else {
+				cells, derr := cs.decodeStoredDocumentForEntry(entry, res.Document)
+				if derr != nil {
+					return nil, false, derr
+				}
+				if cur.projMask == 0 {
+					out = appendEncodedWireRow(out, cur.outTypes, cells)
+				} else {
+					projCells := cs.projCellScratch[:0]
+					for i := range entry.spec.Columns {
+						if i < 64 && (cur.projMask&(1<<uint(i))) != 0 {
+							projCells = append(projCells, cells[i])
+						}
+					}
+					cs.projCellScratch = projCells[:0]
+					out = appendEncodedWireRow(out, cur.outTypes, projCells)
+				}
+			}
+			if len(out) > maxBodyBytes {
+				if n > 0 {
+					out = out[:prevLen]
+					pageFull = true
+					break
+				}
+				return nil, false, fmt.Errorf("ERR_FRAME_LIMIT: single result row exceeds maximum IPC frame size (%d bytes)", maxBodyBytes)
+			}
+			n++
 			cur.docIDPos++
-			continue
-		}
-
-		prevLen := len(out)
-		if cur.projMask == 0 {
-			out = appendEncodedWireRow(out, cur.outTypes, cells)
-		} else {
-			projCells := cs.projCellScratch[:0]
-			for i := range entry.spec.Columns {
-				if i < 64 && (cur.projMask&(1<<uint(i))) != 0 {
-					projCells = append(projCells, cells[i])
-				}
-			}
-			cs.projCellScratch = projCells[:0]
-			out = appendEncodedWireRow(out, cur.outTypes, projCells)
-		}
-		if len(out) > maxBodyBytes {
-			if n > 0 {
-				out = out[:prevLen]
+			if len(out)-startLen >= maxPageBytes {
+				pageFull = true
 				break
 			}
-			return nil, false, fmt.Errorf("ERR_FRAME_LIMIT: single result row exceeds maximum IPC frame size (%d bytes)", maxBodyBytes)
 		}
-		n++
-		cur.docIDPos++
 	}
 
 	terminal := cur.docIDPos >= len(cur.docIDs)
@@ -5264,6 +5319,7 @@ func rebuildEntryVectorIndexLocked(ctx context.Context, entry *collEntry) error 
 	}
 	// Reclaim stale/retry column asset (.tca) segments after RebuildVectorIndex.
 	_, _ = entry.col.ColumnAssetGC(ctx, collections.ColumnAssetGCOptions{})
+	entry.prewarmVectorSearchersLocked()
 	return nil
 }
 
