@@ -2049,6 +2049,15 @@ func TestRLS_QueryRowsWithIndexes_AndMultikeyCovering(t *testing.T) {
 	if _, _, err := col.UpsertTypedBatchWithStats([][]byte{[]byte("a1")}, nil, nil); !errors.Is(err, ErrRLSMissingPrincipal) {
 		t.Fatalf("UpsertTypedBatchWithStats err=%v, want ErrRLSMissingPrincipal", err)
 	}
+	if _, _, _, err := col.TryUpsertTypedBatchGroup([][]byte{[]byte("a1")}, nil, nil); !errors.Is(err, ErrRLSMissingPrincipal) {
+		t.Fatalf("TryUpsertTypedBatchGroup err=%v, want ErrRLSMissingPrincipal", err)
+	}
+	if err := viewA.VisitIndexValueIDs("category", "ops", func([]byte) error { return nil }); !errors.Is(err, ErrRLSDenied) {
+		t.Fatalf("viewA.VisitIndexValueIDs err=%v, want ErrRLSDenied", err)
+	}
+	if _, err := viewA.VisitIndexRangeIDs("category", IndexRangeOptions{}, func([]byte) (bool, error) { return true, nil }); !errors.Is(err, ErrRLSDenied) {
+		t.Fatalf("viewA.VisitIndexRangeIDs err=%v, want ErrRLSDenied", err)
+	}
 	if _, err := col.UpdateTypedMetadataByID([][]byte{[]byte("a1")}, map[string]any{"x": 1}, nil, 1); !errors.Is(err, ErrRLSMissingPrincipal) {
 		t.Fatalf("UpdateTypedMetadataByID err=%v, want ErrRLSMissingPrincipal", err)
 	}

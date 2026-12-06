@@ -294,6 +294,12 @@ func (v *CollectionReadView) getIntoWithFormatUnchecked(documentID []byte, dst [
 // index. IDs are borrowed until the callback returns. Callback errors stop the
 // scan and are returned; a missing index is an error, not an empty result.
 func (v *CollectionReadView) VisitIndexValueIDs(indexName string, value any, visit func([]byte) error) error {
+	if v.rlsPostOpenUnauthenticated() {
+		return ErrRLSMissingPrincipal
+	}
+	if v != nil && v.rlsEnforce {
+		return ErrRLSDenied
+	}
 	if v != nil && v.nativeRead != nil {
 		if v.closed {
 			return backenddb.ErrClosed
@@ -327,6 +333,12 @@ func (v *CollectionReadView) VisitIndexValueIDs(indexName string, value any, vis
 // stops the scan without error; callback errors stop the scan and are
 // returned. A missing index returns ErrIndexNotFound.
 func (v *CollectionReadView) VisitIndexRangeIDs(indexName string, opts IndexRangeOptions, visit func([]byte) (bool, error)) (bool, error) {
+	if v.rlsPostOpenUnauthenticated() {
+		return false, ErrRLSMissingPrincipal
+	}
+	if v != nil && v.rlsEnforce {
+		return false, ErrRLSDenied
+	}
 	if v != nil && v.nativeRead != nil {
 		if v.closed {
 			return false, backenddb.ErrClosed
