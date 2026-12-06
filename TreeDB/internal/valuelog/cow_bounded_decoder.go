@@ -339,7 +339,7 @@ func (d *COWBoundedDecoder) Decode(frame FrameHeader, payload, dst []byte) ([]by
 	if uint64(len(payload)) > d.inputCap {
 		return nil, ErrCOWReadCapacity
 	}
-	if frame.Version != FrameVersion || frame.Flags != FrameFlagCompressed || frame.K == 0 || uint64(len(dst)) > d.rawCap || frame.DictID != 0 && frame.Reserved != 0 {
+	if frame.Version != FrameVersion || frame.Flags&FrameFlagCompressed == 0 || frame.Flags&^frameFlagEncoded != 0 || frame.K == 0 || uint64(len(dst)) > d.rawCap || frame.DictID != 0 && frame.Reserved != 0 {
 		return nil, ErrCorrupt
 	}
 	if BlockCodec(frame.Reserved) != BlockCodecNone && BlockCodec(frame.Reserved) != BlockCodecZSTD {

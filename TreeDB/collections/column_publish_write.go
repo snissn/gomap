@@ -1827,7 +1827,7 @@ func (context columnPhysicalAssetBuildContext) prepareRows(prepared ColumnPublis
 						sharedSegmentAppendCount++
 					}
 					if ref.Namespace != hookInput.ColumnStore.AssetManager.Namespace || ref.Kind != asset.kind ||
-						ref.Generation != generation || ref.PartID != asset.partID || ref.Length != int64(len(asset.payload)) || ref.FileID != group.fileID {
+						ref.Generation != generation || ref.PartID != asset.partID || !columnAssetMatchesDecryptedRefLen(int64(len(asset.payload)), ref) || ref.FileID != group.fileID {
 						return fmt.Errorf("collections: invalid %s asset ref %+v", asset.kind, ref)
 					}
 				}
@@ -2073,7 +2073,7 @@ func (context columnPhysicalAssetBuildContext) prepareRows(prepared ColumnPublis
 			}
 			validateTypedColumnRef := func(ref ColumnAssetRef) error {
 				if ref.Namespace != hookInput.ColumnStore.AssetManager.Namespace || ref.Kind != ColumnAssetKindTCS1TypedColumnPart ||
-					ref.Generation != generation || ref.PartID != typedPartID || ref.Length != int64(len(typedColumnImage)) {
+					ref.Generation != generation || ref.PartID != typedPartID || !columnAssetMatchesDecryptedRefLen(int64(len(typedColumnImage)), ref) {
 					return fmt.Errorf("collections: invalid typed-column part asset ref %+v", ref)
 				}
 				return nil
@@ -2296,7 +2296,7 @@ func validateColumnPhysicalAssetPreparedRefForManifest(ref ColumnAssetRef, cfg C
 	if ref.PartID != partID {
 		return fmt.Errorf("collections: column physical asset part_id=%d want %d", ref.PartID, partID)
 	}
-	if ref.Length != int64(payloadLen) {
+	if !columnAssetMatchesDecryptedRefLen(int64(payloadLen), ref) {
 		return fmt.Errorf("collections: column physical asset length=%d want %d", ref.Length, payloadLen)
 	}
 	return nil

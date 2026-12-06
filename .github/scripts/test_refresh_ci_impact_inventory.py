@@ -16,6 +16,7 @@ import ci_impact
 
 HAS_YAML = importlib.util.find_spec('yaml') is not None
 if HAS_YAML:
+    import yaml
     import refresh_ci_impact_inventory
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -160,8 +161,8 @@ class RefreshSnapshotContract(unittest.TestCase):
         self.assertEqual((self.repo / 'source.go').read_text(), 'package unstaged\n')
 
     def test_partially_staged_source_and_workflow_use_index_bytes(self):
-        workflow = '.github/workflows/treedb-tests.yml'
-        staged = (self.repo / workflow).read_text().replace('run: go vet ./...', 'run: go vet -printf ./...')
+        workflow = '.github/workflows/ci-full-sweep.yml'
+        staged = (self.repo / workflow).read_text().replace('go vet -trimpath ./...', 'go vet -trimpath -printf ./...')
         self.assertTrue(staged != (self.repo / workflow).read_text())
         self.write(workflow, staged)
         self.write('source.go', 'package intended\n')
@@ -169,16 +170,23 @@ class RefreshSnapshotContract(unittest.TestCase):
         self.write('source.go', 'package unstaged\n')
         self.write(workflow, 'unstaged invalid YAML: [')
         policy = self.refresh()
-        self.assertEqual(policy['workflows']['treedb-tests.yml']['sha256'], ci_impact.digest(staged.encode()))
-        commands = policy['workflows']['treedb-tests.yml']['jobs']['vet']['commands']
-        self.assertTrue(any(c['invocation'] == 'go vet -printf ./...' for c in commands))
+        self.assertEqual(policy['workflows']['ci-full-sweep.yml']['sha256'], ci_impact.digest(staged.encode()))
+        staged_yaml = yaml.safe_load(staged)
+        edited_run = next(
+            step['run']
+            for step in staged_yaml['jobs']['unified-bench-linux']['steps']
+            if 'run' in step and 'go vet -trimpath -printf ./...' in step['run']
+        )
+        expected_sha = ci_impact.digest(edited_run.encode())
+        commands = policy['workflows']['ci-full-sweep.yml']['jobs']['unified-bench-linux']['commands']
+        self.assertIn(expected_sha, [c['command_sha256'] for c in commands])
         self.assertCommittedSnapshot(policy)
         self.assertEqual((self.repo / 'source.go').read_text(), 'package unstaged\n')
         self.assertEqual((self.repo / workflow).read_text(), 'unstaged invalid YAML: [')
 
     def test_staged_source_and_workflow_additions_and_deletions(self):
-        old = 'hashdb-tests.yml'
-        new = 'hashdb-renamed.yaml'
+        old = 'race.yml'
+        new = 'race-renamed.yaml'
         self.write('.github/workflows/' + new, (self.repo / '.github/workflows' / old).read_text())
         self.write('added.go', 'package added\n')
         self.git('rm', '--cached', 'old.py', '.github/workflows/' + old)
@@ -198,11 +206,11 @@ class RefreshSnapshotContract(unittest.TestCase):
         self.assertTrue((self.repo / '.github/workflows' / old).exists())
 
     def test_unstaged_workflow_deletion_does_not_change_snapshot(self):
-        (self.repo / '.github/workflows/treedb-tests.yml').unlink()
+        (self.repo / '.github/workflows/ci-full-sweep.yml').unlink()
         policy = self.refresh()
-        self.assertIn('treedb-tests.yml', policy['workflows'])
+        self.assertIn('ci-full-sweep.yml', policy['workflows'])
         self.assertCommittedSnapshot(policy)
-        self.assertFalse((self.repo / '.github/workflows/treedb-tests.yml').exists())
+        self.assertFalse((self.repo / '.github/workflows/ci-full-sweep.yml').exists())
 
     def test_unmerged_index_rejected_without_manifest_write(self):
         before = self.manifest.read_bytes()
@@ -289,23 +297,23 @@ class RefreshSnapshotContract(unittest.TestCase):
 
     def test_coordinated_matrix_metadata_and_members_cannot_pass_source_check(self):
         original = self.refresh()
-        target = 'treedb-tests/test/windows-core-8'
+        target = 'ci-full-sweep/treedb-race/8'
         for field in ('matrix', 'runs_on', 'race'):
             with self.subTest(coordinated_field=field):
                 policy = copy.deepcopy(original)
-                contract = policy['workflows']['treedb-tests.yml']['jobs']['test']
+                contract = policy['workflows']['ci-full-sweep.yml']['jobs']['treedb-race']
                 for member in policy['members']:
-                    if member['workflow'] == 'treedb-tests.yml' and member['job'] == 'test':
+                    if member['workflow'] == 'ci-full-sweep.yml' and member['job'] == 'treedb-race':
                         if field == 'matrix' and member['id'] == target:
-                            member['variant']['matrix']['package_shard_index'] = 0
+                            member['variant']['matrix']['shard_index'] = 99
                         elif field != 'matrix':
-                            member['variant'][field] = 'ubuntu-latest' if field == 'runs_on' else True
+                            member['variant'][field] = 'macos-latest' if field == 'runs_on' else False
                 if field == 'matrix':
                     for variant in contract['matrix']['include']:
-                        if variant['name'] == 'windows-core-8':
-                            variant['package_shard_index'] = 0
+                        if variant['shard'] == 8:
+                            variant['shard_index'] = 99
                 else:
-                    contract[field] = 'ubuntu-latest' if field == 'runs_on' else True
+                    contract[field] = 'macos-latest' if field == 'runs_on' else False
                 # Internal consistency alone must not corroborate source truth.
                 ci_impact.check_policy(policy)
                 self.manifest.write_text(json.dumps(policy))
@@ -317,15 +325,102 @@ class RefreshSnapshotContract(unittest.TestCase):
                 self.assertEqual(self.manifest.read_bytes(), before)
 
     def test_impact_shadow_is_excluded_only_from_treedb_control_workflow(self):
-        path = '.github/workflows/hashdb-tests.yml'
+        path = '.github/workflows/race.yml'
         source = (self.repo / path).read_text()
         source += '\n  impact-shadow:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo original execution\n'
         self.write(path, source)
         self.git('add', path)
         policy = self.refresh()
-        self.assertIn('hashdb-tests/impact-shadow/single', {m['id'] for m in policy['members']})
+        self.assertIn('race/impact-shadow/single', {m['id'] for m in policy['members']})
         self.assertNotIn('treedb-tests/impact-shadow/single', {m['id'] for m in policy['members']})
         self.assertCommittedSnapshot(policy)
+
+    def test_reusable_workflow_caller_without_runs_on_and_missing_runner_fail_closed(self):
+        policy = self.refresh()
+        full_sweep = policy['workflows']['ci.yml']['jobs']['full-sweep']
+        self.assertEqual(full_sweep['uses'], './.github/workflows/ci-full-sweep.yml')
+        self.assertEqual(full_sweep['runs_on'], 'reusable-workflow:./.github/workflows/ci-full-sweep.yml')
+        self.assertEqual(full_sweep['commands'], [])
+        self.assertIsNone(full_sweep['matrix'])
+        self.assertFalse(full_sweep['race'])
+        member = next(m for m in policy['members'] if m['id'] == 'ci/full-sweep/single')
+        self.assertEqual(member['variant']['runs_on'], 'reusable-workflow:./.github/workflows/ci-full-sweep.yml')
+
+        # Adding a reusable workflow caller job without runs-on refreshes cleanly.
+        path = '.github/workflows/race.yml'
+        original_wf = (self.repo / path).read_text()
+        self.write(path, original_wf + '\n  reusable-caller:\n    uses: ./.github/workflows/ci-full-sweep.yml\n')
+        self.git('add', path)
+        updated = self.refresh()
+        caller = updated['workflows']['race.yml']['jobs']['reusable-caller']
+        self.assertEqual(caller['runs_on'], 'reusable-workflow:./.github/workflows/ci-full-sweep.yml')
+        self.assertEqual(caller['uses'], './.github/workflows/ci-full-sweep.yml')
+        self.assertIn('race/reusable-caller/single', {m['id'] for m in updated['members']})
+
+        # Adding a remote reusable workflow caller job refreshes cleanly.
+        self.write(path, original_wf + '\n  remote-reusable:\n    uses: snissn/gomap/.github/workflows/ci-full-sweep.yml@v1\n')
+        self.git('add', path)
+        remote_updated = self.refresh()
+        remote_caller = remote_updated['workflows']['race.yml']['jobs']['remote-reusable']
+        self.assertEqual(remote_caller['runs_on'], 'reusable-workflow:snissn/gomap/.github/workflows/ci-full-sweep.yml@v1')
+        self.assertEqual(remote_caller['uses'], 'snissn/gomap/.github/workflows/ci-full-sweep.yml@v1')
+
+        # Action refs and nonexistent local workflow paths must fail closed.
+        for bad_uses in ('actions/checkout@v4', './.github/workflows/does-not-exist.yml'):
+            with self.subTest(bad_uses=bad_uses):
+                before = self.manifest.read_bytes()
+                self.write(path, original_wf + f'\n  bad-caller:\n    uses: {bad_uses}\n')
+                self.git('add', path)
+                with self.assertRaisesRegex(ci_impact.ContractError, 'malformed-source-runner'):
+                    self.refresh()
+                self.assertEqual(self.manifest.read_bytes(), before)
+
+        # A job with neither runs-on nor uses must fail closed without writing.
+        before = self.manifest.read_bytes()
+        self.write(path, original_wf + '\n  broken-job:\n    steps:\n      - run: echo missing runner\n')
+        self.git('add', path)
+        with self.assertRaisesRegex(ci_impact.ContractError, 'malformed-source-runner'):
+            self.refresh()
+        self.assertEqual(self.manifest.read_bytes(), before)
+
+    def test_dynamic_matrix_is_normalized_and_source_bound(self):
+        policy = self.refresh()
+        vet_job = policy['workflows']['ci.yml']['jobs']['vet']
+        self.assertIsNone(vet_job['matrix'])
+        self.assertIn('dynamic_matrix', vet_job)
+        self.assertIn('fromJSON', str(vet_job['dynamic_matrix']))
+        self.assertIn('ci/vet/single', {m['id'] for m in policy['members']})
+        # Mutating dynamic_matrix in the manifest must fail --check.
+        mutated = copy.deepcopy(policy)
+        mutated['workflows']['ci.yml']['jobs']['vet']['dynamic_matrix'] = {'shard': '${{ fromJSON(needs.preflight.outputs.other) }}'}
+        self.manifest.write_text(json.dumps(mutated))
+        result = self.cli('--check')
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        self.assertIn('workflow-source-contract-mismatch', result.stderr)
+
+    def test_dynamic_matrix_rejects_unbalanced_expressions_and_invalid_static_sibling_axes(self):
+        path = '.github/workflows/race.yml'
+        original_wf = (self.repo / path).read_text()
+        invalid_matrices = [
+            '    strategy:\n      matrix:\n        shard: "${{ fromJSON(needs.preflight.outputs.shards)"\n',
+            '    strategy:\n      matrix:\n        shard: "${{ fromJSON(needs.preflight.outputs.shards) }}"\n        os: 42\n',
+            '    strategy:\n      matrix: "${{ unclosed"\n',
+        ]
+        for snippet in invalid_matrices:
+            with self.subTest(snippet=snippet):
+                before = self.manifest.read_bytes()
+                self.write(path, original_wf + '\n  bad-matrix:\n    runs-on: ubuntu-latest\n' + snippet + '    steps:\n      - run: echo bad\n')
+                self.git('add', path)
+                with self.assertRaisesRegex(ci_impact.ContractError, 'malformed-source-matrix'):
+                    self.refresh()
+                self.assertEqual(self.manifest.read_bytes(), before)
+
+    def test_race_linux_ci_scope_kind_race_sets_race_true(self):
+        policy = self.refresh()
+        race_job = policy['workflows']['ci.yml']['jobs']['race-linux']
+        self.assertTrue(race_job['race'])
+        race_member = next(m for m in policy['members'] if m['id'] == 'ci/race-linux/single')
+        self.assertTrue(race_member['variant']['race'])
 
 
 if __name__ == '__main__':

@@ -629,6 +629,114 @@
       "support_matrix_status": "read-only",
       "relationship": "read_rejected_v1",
       "notes": "In-memory retry session cache eviction; does not mutate durable storage."
+    },
+    {
+      "nativewire_command": "CommandBeginTxn",
+      "nativewire_fixture": "",
+      "nativewire_fixture_sha256": "",
+      "command_wal_kind": "none",
+      "command_wal_payload_format": "none",
+      "local_fixture": "",
+      "local_fixture_sha256": "",
+      "support_matrix_status": "read-only",
+      "relationship": "read_rejected_v1",
+      "notes": "Connection-local transaction open does not mutate durable storage."
+    },
+    {
+      "nativewire_command": "CommandTxnGet",
+      "nativewire_fixture": "",
+      "nativewire_fixture_sha256": "",
+      "command_wal_kind": "none",
+      "command_wal_payload_format": "none",
+      "local_fixture": "",
+      "local_fixture_sha256": "",
+      "support_matrix_status": "read-only",
+      "relationship": "read_rejected_v1",
+      "notes": "Transactional point reads do not append a local command-WAL frame."
+    },
+    {
+      "nativewire_command": "CommandTxnPut",
+      "nativewire_fixture": "",
+      "nativewire_fixture_sha256": "",
+      "command_wal_kind": "CollectionTxnBatch",
+      "command_wal_payload_format": "CollectionTxnBatchV1",
+      "local_fixture": "",
+      "local_fixture_sha256": "",
+      "support_matrix_status": "WAL-supported",
+      "relationship": "local_only_mutation_v1",
+      "notes": "Connection-local transaction put staging lowers to CollectionTxnBatchV1 on commit."
+    },
+    {
+      "nativewire_command": "CommandTxnDelete",
+      "nativewire_fixture": "",
+      "nativewire_fixture_sha256": "",
+      "command_wal_kind": "CollectionTxnBatch",
+      "command_wal_payload_format": "CollectionTxnBatchV1",
+      "local_fixture": "",
+      "local_fixture_sha256": "",
+      "support_matrix_status": "WAL-supported",
+      "relationship": "local_only_mutation_v1",
+      "notes": "Connection-local transaction delete staging lowers to CollectionTxnBatchV1 on commit."
+    },
+    {
+      "nativewire_command": "CommandTxnCommit",
+      "nativewire_fixture": "",
+      "nativewire_fixture_sha256": "",
+      "command_wal_kind": "CollectionTxnBatch",
+      "command_wal_payload_format": "CollectionTxnBatchV1",
+      "local_fixture": "",
+      "local_fixture_sha256": "",
+      "support_matrix_status": "WAL-supported",
+      "relationship": "local_only_mutation_v1",
+      "notes": "Local-only multi-document transaction commit lowers to CollectionTxnBatchV1."
+    },
+    {
+      "nativewire_command": "CommandTxnAbort",
+      "nativewire_fixture": "",
+      "nativewire_fixture_sha256": "",
+      "command_wal_kind": "none",
+      "command_wal_payload_format": "none",
+      "local_fixture": "",
+      "local_fixture_sha256": "",
+      "support_matrix_status": "read-only",
+      "relationship": "read_rejected_v1",
+      "notes": "Connection-local transaction abort does not mutate durable storage."
+    },
+    {
+      "nativewire_command": "CommandWatchOpen",
+      "nativewire_fixture": "",
+      "nativewire_fixture_sha256": "",
+      "command_wal_kind": "none",
+      "command_wal_payload_format": "none",
+      "local_fixture": "",
+      "local_fixture_sha256": "",
+      "support_matrix_status": "read-only",
+      "relationship": "read_rejected_v1",
+      "notes": "Change-stream watch open is connection-local read state."
+    },
+    {
+      "nativewire_command": "CommandWatchNext",
+      "nativewire_fixture": "",
+      "nativewire_fixture_sha256": "",
+      "command_wal_kind": "none",
+      "command_wal_payload_format": "none",
+      "local_fixture": "",
+      "local_fixture_sha256": "",
+      "support_matrix_status": "read-only",
+      "relationship": "read_rejected_v1",
+      "notes": "Change-stream watch polling is connection-local read state."
+    },
+    {
+      "nativewire_command": "CommandWatchClose",
+      "nativewire_fixture": "",
+      "nativewire_fixture_sha256": "",
+      "command_wal_kind": "none",
+      "command_wal_payload_format": "none",
+      "local_fixture": "",
+      "local_fixture_sha256": "",
+      "support_matrix_status": "read-only",
+      "relationship": "read_rejected_v1",
+      "notes": "Change-stream watch close is connection-local read state."
     }
   ]
 }

@@ -199,6 +199,27 @@ class TestWorkflowYAMLContracts(unittest.TestCase):
         self.assertNotIn("windows-caching-heavy-1", raw)
         self.assertIn("go vet -trimpath", raw)
         self.assertIn("go test -trimpath", raw)
+        ubuntu_steps = doc["jobs"]["treedb-ubuntu"]["steps"]
+        fuzz_step = next(
+            (s for s in ubuntu_steps if s.get("name") == "Run bounded storagefuzz native fuzz and stress sweep (Linux)"),
+            None,
+        )
+        self.assertIsNotNone(fuzz_step, "missing storagefuzz native fuzz/stress step in treedb-ubuntu")
+        self.assertEqual(str(fuzz_step.get("if", "")), "${{ runner.os == 'Linux' && matrix.shard == 1 }}")
+        self.assertEqual(str((fuzz_step.get("env") or {}).get("TREEDB_STORAGEFUZZ_STRESS", "")), "1")
+        self.assertIn("TestStorage(CutMatrix|ProcessKill)", str(fuzz_step.get("run", "")))
+        self.assertIn("-fuzz '^FuzzStorageKV$'", str(fuzz_step.get("run", "")))
+        self.assertIn("-fuzztime=10s", str(fuzz_step.get("run", "")))
+
+        race_steps = doc["jobs"]["treedb-race"]["steps"]
+        race_stress_step = next(
+            (s for s in race_steps if s.get("name") == "Run storagefuzz -race stress (Linux)"),
+            None,
+        )
+        self.assertIsNotNone(race_stress_step, "missing storagefuzz -race stress step in treedb-race")
+        self.assertEqual(str(race_stress_step.get("if", "")), "${{ matrix.shard == 1 }}")
+        self.assertEqual(str((race_stress_step.get("env") or {}).get("TREEDB_STORAGEFUZZ_STRESS", "")), "1")
+        self.assertIn("TestStorageRaceStress", str(race_stress_step.get("run", "")))
         # No non-matrix job in ci-full-sweep.yml may reference matrix.*
         for job_name, job in doc["jobs"].items():
             if isinstance(job, dict) and "strategy" not in job:
@@ -267,6 +288,36 @@ class TestCIScopeRouter(unittest.TestCase):
         self.assertIn(
             "github.com/snissn/gomap/TreeDB/internal/authorityinventory",
             plan["test_packages"],
+        )
+
+    def test_surgical_treedb_storage_change_includes_storagefuzz(self) -> None:
+        pkg_to_dir = dict(
+            SAMPLE_PKG_TO_DIR,
+            **{"github.com/snissn/gomap/TreeDB/internal/storagefuzz": "TreeDB/internal/storagefuzz"},
+        )
+        pkg_to_imports = dict(
+            SAMPLE_PKG_TO_IMPORTS,
+            **{"github.com/snissn/gomap/TreeDB/internal/storagefuzz": []},
+        )
+        db_plan = self._plan(
+            changed_files=["TreeDB/db/db.go"],
+            pkg_to_dir=pkg_to_dir,
+            pkg_to_imports=pkg_to_imports,
+        )
+        self.assertEqual(db_plan["tier"], "surgical")
+        self.assertIn(
+            "github.com/snissn/gomap/TreeDB/internal/storagefuzz",
+            db_plan["test_packages"],
+        )
+        # Unrelated downstream packages (like mongo_gateway) stay narrow.
+        gw_plan = self._plan(
+            changed_files=["TreeDB/mongo_gateway/server.go"],
+            pkg_to_dir=pkg_to_dir,
+            pkg_to_imports=pkg_to_imports,
+        )
+        self.assertNotIn(
+            "github.com/snissn/gomap/TreeDB/internal/storagefuzz",
+            gw_plan["test_packages"],
         )
 
     def test_tier05_draft_pr_preflight_only(self) -> None:
@@ -341,12 +392,13 @@ class TestCIScopeRouter(unittest.TestCase):
     def test_heavy_touched_package_splits_race_for_fast_wallclock(self) -> None:
         plan = self._plan(changed_files=["TreeDB/collections/store.go"])
         self._assert_shards_cover_packages(plan["race_shards"], plan["race_packages"])
-        self.assertGreaterEqual(len(plan["race_shards"]), 5)
+        self.assertGreaterEqual(len(plan["race_shards"]), 2)
+        self.assertLessEqual(len(plan["race_shards"]), ci_scope.MAX_RACE_SHARDS)
         for shard in plan["race_shards"]:
-            self.assertLessEqual(shard["estimated_seconds"], 160.0)
+            self.assertLessEqual(shard["estimated_seconds"], 270.0)
 
         # Wide multi-package PR (collections + db + caching + mongo_gateway) spreads
-        # slices across parallel shards instead of stacking heavy packages sequentially.
+        # slices across packed shards while keeping total job fan-out bounded.
         wide = self._plan(
             changed_files=[
                 "TreeDB/collections/store.go",
@@ -357,11 +409,13 @@ class TestCIScopeRouter(unittest.TestCase):
         )
         self._assert_shards_cover_packages(wide["test_shards"], wide["test_packages"])
         self._assert_shards_cover_packages(wide["race_shards"], wide["race_packages"])
-        self.assertGreaterEqual(len(wide["race_shards"]), 8)
-        self.assertLessEqual(max(s["estimated_seconds"] for s in wide["race_shards"]), 180.0)
-        self.assertLessEqual(max(s["estimated_seconds"] for s in wide["test_shards"]), 175.0)
+        self.assertGreaterEqual(len(wide["race_shards"]), 4)
+        self.assertLessEqual(len(wide["race_shards"]), ci_scope.MAX_RACE_SHARDS)
+        self.assertLessEqual(len(wide["test_shards"]), ci_scope.MAX_SURGICAL_TEST_SHARDS)
+        self.assertLessEqual(max(s["estimated_seconds"] for s in wide["race_shards"]), 360.0)
+        self.assertLessEqual(max(s["estimated_seconds"] for s in wide["test_shards"]), 280.0)
 
-    def test_compile_sharding_splits_large_cones_and_skips_empty_cross(self) -> None:
+    def test_compile_sharding_packs_large_cones_and_skips_empty_cross(self) -> None:
         # Script-only PR runs vet-0 for Python script tests and skips both cross-compile jobs.
         script_plan = self._plan(changed_files=["scripts/treedb_peer_ec2.py"])
         self.assertEqual(len(script_plan["vet_shards"]), 1)
@@ -369,10 +423,10 @@ class TestCIScopeRouter(unittest.TestCase):
         self.assertEqual(script_plan["cross_darwin_shards"], [])
         self.assertEqual(script_plan["cross_windows_shards"], [])
 
-        # Large >=45 package cone splits into 2 disjoint complete compile shards.
+        # Large >=45 package cone packs into 1 complete compile shard to avoid runner fan-out.
         many = [f"github.com/snissn/gomap/pkg{i:03d}" for i in range(60)]
         shards = ci_scope.build_compile_shards(many)
-        self.assertEqual(len(shards), 2)
+        self.assertEqual(len(shards), 1)
         combined = [p for s in shards for p in s["packages"]]
         self.assertEqual(sorted(combined), sorted(many))
 
@@ -433,7 +487,8 @@ class TestCIScopeRouter(unittest.TestCase):
         self.assertEqual(len(mixed["os_macos_shards"]), 1)
         self.assertEqual(len(mixed["os_windows_shards"]), 1)
 
-        # Heavy OS-escalated PR (TreeDB/db + TreeDB/caching) dynamically shards macOS & Windows under 5m.
+        # Heavy OS-escalated PR (TreeDB/db + TreeDB/caching) dynamically shards macOS & Windows under 5m
+        # while capping OS runner fan-out.
         heavy_os = self._plan(
             changed_files=[
                 "TreeDB/db/durable_root_runtime.go",
@@ -443,11 +498,11 @@ class TestCIScopeRouter(unittest.TestCase):
         self._assert_shards_cover_packages(heavy_os["os_macos_shards"], heavy_os["os_macos_packages"])
         self._assert_shards_cover_packages(heavy_os["os_windows_shards"], heavy_os["os_windows_packages"])
         self.assertGreaterEqual(len(heavy_os["os_macos_shards"]), 2)
-        self.assertLessEqual(len(heavy_os["os_macos_shards"]), 4)
-        self.assertGreaterEqual(len(heavy_os["os_windows_shards"]), 4)
-        self.assertLessEqual(len(heavy_os["os_windows_shards"]), 6)
-        self.assertLessEqual(max(s["estimated_seconds"] for s in heavy_os["os_macos_shards"]), 140.0)
-        self.assertLessEqual(max(s["estimated_seconds"] for s in heavy_os["os_windows_shards"]), 140.0)
+        self.assertLessEqual(len(heavy_os["os_macos_shards"]), ci_scope.MAX_MACOS_SHARDS)
+        self.assertGreaterEqual(len(heavy_os["os_windows_shards"]), 2)
+        self.assertLessEqual(len(heavy_os["os_windows_shards"]), ci_scope.MAX_WINDOWS_SHARDS)
+        self.assertLessEqual(max(s["estimated_seconds"] for s in heavy_os["os_macos_shards"]), 240.0)
+        self.assertLessEqual(max(s["estimated_seconds"] for s in heavy_os["os_windows_shards"]), 260.0)
 
         # Also detect OS build constraints in arbitrarily named .go files.
         with tempfile.TemporaryDirectory() as td:

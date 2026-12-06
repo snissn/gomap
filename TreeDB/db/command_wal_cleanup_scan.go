@@ -235,7 +235,12 @@ func (db *DB) StartCommandWALClosedSegmentPreScan() *CommandWALClosedSegmentPreS
 			if !pre.fixed {
 				readBuffer = new(commitlog.CleanupReadBuffer)
 			}
-			r, err := readBuffer.Open(entry.file, commitlog.Options{MaxSegmentSize: maxSegmentBytes})
+			r, err := readBuffer.Open(entry.file, commitlog.Options{
+				MaxSegmentSize: maxSegmentBytes,
+				Cipher:         db.frameCipher,
+				LaneID:         uint32(entry.segment.lane),
+				SegmentID:      uint32(entry.segment.seq),
+			})
 			if err != nil {
 				entry.err = err
 				return
@@ -326,6 +331,7 @@ func (db *DB) scanCommandWALCleanupProofWithPreScan(proof durableWALCleanupProof
 		}
 	}
 	scan := newCommandWALCleanupScan(proof.cleanupThrough, proof.durableWALLSN, db.walMaxSegmentBytes, beforeSegment, &proof.journal)
+	scan.cipher = db.frameCipher
 	if !scanSealedPrefix || proof.journalPool != nil {
 		// Checkpoint, Close, explicit cleanup, and multi-lane pools use the
 		// direct locked scan under full lane exclusion.
@@ -452,6 +458,7 @@ func (db *DB) scanCommandWALCleanupProofWithPreScan(proof durableWALCleanupProof
 				return errors.Join(inventoryErr, err)
 			}
 			scan = newCommandWALCleanupScan(proof.cleanupThrough, proof.durableWALLSN, db.walMaxSegmentBytes, beforeSegment, &proof.journal)
+			scan.cipher = db.frameCipher
 			if !current.FixedContainer && current.SegmentSeq > 1 {
 				scan.closedStreamBuffer = new(commitlog.CleanupReadBuffer)
 			}
@@ -617,6 +624,7 @@ func (db *DB) hasClosedNonActiveCommandWALSegment(proof durableWALCleanupProofV1
 func (db *DB) finishCommandWALCleanupPreScan(proof durableWALCleanupProofV1, preScan *CommandWALClosedSegmentPreScan) ([]commandWALSegmentCleanupDecision, bool, error) {
 	dir := resolveStorageLayout(db.dir).walDir
 	scan := newCommandWALCleanupScan(proof.cleanupThrough, proof.durableWALLSN, db.walMaxSegmentBytes, nil, &proof.journal)
+	scan.cipher = db.frameCipher
 	usedPreScan := false
 	err := proof.journalOwner.WithCleanupScanSnapshot(proof.journal, func(current commitlog.CommandJournalCleanupSnapshot) error {
 		if current.FixedContainer != preScan.fixed {
