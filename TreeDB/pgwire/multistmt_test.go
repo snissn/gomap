@@ -2,6 +2,7 @@ package pgwire
 
 import (
 	"reflect"
+	"strings"
 	"testing"
 )
 
@@ -12,10 +13,11 @@ type batchStmtResult struct {
 }
 
 type batchQueryResult struct {
-	stmts []batchStmtResult
-	empty bool
-	err   *PGError
-	state byte
+	stmts       []batchStmtResult
+	empty       bool
+	err         *PGError
+	afterErrMsg byte // non-zero if a non-ReadyForQuery message arrived after ErrorResponse
+	state       byte
 }
 
 func (c *pgClient) simpleQueryBatch(sqlStr string) batchQueryResult {
@@ -32,6 +34,12 @@ func (c *pgClient) simpleQueryBatch(sqlStr string) batchQueryResult {
 		if err != nil {
 			res.err = &PGError{Code: "08006", Message: err.Error()}
 			return res
+		}
+		if res.err != nil && t != respReadyForQuery {
+			if res.afterErrMsg == 0 {
+				res.afterErrMsg = t
+			}
+			continue
 		}
 		switch t {
 		case respRowDescription:
@@ -62,15 +70,18 @@ func (c *pgClient) simpleQueryBatch(sqlStr string) batchQueryResult {
 	}
 }
 
-func collectSplit(s string) []string {
-	first, rest := splitSQLStatements(s)
+func collectSplit(s string) ([]string, error) {
+	first, rest, err := splitSQLStatements(s)
+	if err != nil {
+		return nil, err
+	}
 	if first == "" {
-		return nil
+		return nil, nil
 	}
 	out := make([]string, 0, 1+len(rest))
 	out = append(out, first)
 	out = append(out, rest...)
-	return out
+	return out, nil
 }
 
 func TestSplitSQLStatements(t *testing.T) {
@@ -126,8 +137,8 @@ func TestSplitSQLStatements(t *testing.T) {
 		},
 		{
 			name: "ident_ending_in_E_before_quote_not_escape_string",
-			in:   `SELECT CASE'a\\'; SELECT 2`,
-			want: []string{`SELECT CASE'a\\'`, `SELECT 2`},
+			in:   `SELECT CASE'\'; SELECT 2`,
+			want: []string{`SELECT CASE'\'`, `SELECT 2`},
 		},
 		{
 			name: "double_quoted_identifiers_with_semicolons",
@@ -135,19 +146,27 @@ func TestSplitSQLStatements(t *testing.T) {
 			want: []string{`SELECT "col;1" FROM "tbl""semi;2"`, `SELECT "x;y"`},
 		},
 		{
-			name: "line_comments_with_semicolons",
-			in:   "-- ignore ; this\nSELECT 1 -- inline ; comment\n; SELECT 2 -- eof ; comment",
+			name: "backtick_quoted_identifiers_with_semicolons",
+			in:   "CREATE TABLE `review;table` (id bigint NOT NULL PRIMARY KEY); SELECT `a``b;c`",
+			want: []string{
+				"CREATE TABLE `review;table` (id bigint NOT NULL PRIMARY KEY)",
+				"SELECT `a``b;c`",
+			},
+		},
+		{
+			name: "line_comments_with_semicolons_and_bare_cr",
+			in:   "-- ignore ; this\nSELECT 1 -- inline ; comment\r; SELECT 2 -- bare cr ; \rSELECT 3",
+			want: []string{"SELECT 1", "SELECT 2  \rSELECT 3"},
+		},
+		{
+			name: "line_comments_bare_cr_separator",
+			in:   "-- comment ; bare cr\rSELECT 1; -- c2\rSELECT 2",
 			want: []string{"SELECT 1", "SELECT 2"},
 		},
 		{
 			name: "nested_block_comments_with_semicolons",
-			in:   "/* outer ; /* inner ; */ still ; */ SELECT /* mid ; */ 1 /* end ; */; SELECT 2",
-			want: []string{"SELECT /* mid ; */ 1", "SELECT 2"},
-		},
-		{
-			name: "unterminated_block_comment_preserved_for_parser",
-			in:   "/* unclosed comment",
-			want: []string{"/* unclosed comment"},
+			in:   "/* outer ; /* inner ; */ still ; */ SELECT /* mid ; /* deep ; */ */ 1 /* end ; */; SELECT 2",
+			want: []string{"SELECT   1", "SELECT 2"},
 		},
 		{
 			name: "dollar_quoted_strings",
@@ -159,22 +178,53 @@ func TestSplitSQLStatements(t *testing.T) {
 			},
 		},
 		{
+			name: "unquoted_ident_with_dollar_not_dollar_quote",
+			in:   `SELECT foo$bar$baz; SELECT 2`,
+			want: []string{`SELECT foo$bar$baz`, `SELECT 2`},
+		},
+		{
 			name: "positional_params_not_dollar_quotes",
 			in:   `SELECT $1; SELECT $2`,
 			want: []string{`SELECT $1`, `SELECT $2`},
-		},
-		{
-			name: "unterminated_dollar_quote_not_split",
-			in:   `SELECT $tag$unterminated; SELECT 2`,
-			want: []string{`SELECT $tag$unterminated; SELECT 2`},
 		},
 	}
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			got := collectSplit(tc.in)
+			got, err := collectSplit(tc.in)
+			if err != nil {
+				t.Fatalf("splitSQLStatements(%q) unexpected error: %v", tc.in, err)
+			}
 			if !reflect.DeepEqual(got, tc.want) {
 				t.Fatalf("splitSQLStatements(%q)\n got: %#v\nwant: %#v", tc.in, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestSplitSQLStatements_UnterminatedErrors(t *testing.T) {
+	cases := []struct {
+		name string
+		in   string
+	}{
+		{"unterminated_block_comment", "/* unclosed comment"},
+		{"unterminated_nested_block_comment", "/* outer /* inner */ still open"},
+		{"unterminated_block_comment_before_set", "SET application_name = 'ok' /* unclosed"},
+		{"unterminated_single_quote", "SELECT 'unterminated; SELECT 2"},
+		{"unterminated_escape_quote", `SELECT E'unterminated\'; SELECT 2`},
+		{"unterminated_double_quote", `SELECT "unterminated; SELECT 2`},
+		{"unterminated_backtick_quote", "SELECT `unterminated; SELECT 2"},
+		{"unterminated_dollar_quote", `SELECT $tag$unterminated; SELECT 2`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, _, err := splitSQLStatements(tc.in)
+			if err == nil {
+				t.Fatalf("expected syntax error for %q, got nil", tc.in)
+			}
+			pgErr := MapError(err)
+			if pgErr.Code != SQLStateSyntaxError {
+				t.Fatalf("expected SQLSTATE 42601 for %q, got %+v", tc.in, pgErr)
 			}
 		})
 	}
@@ -183,13 +233,26 @@ func TestSplitSQLStatements(t *testing.T) {
 func TestSplitSQLStatements_SingleStmtZeroAlloc(t *testing.T) {
 	q := "SELECT id, val FROM users WHERE id = 42;"
 	allocs := testing.AllocsPerRun(100, func() {
-		first, rest := splitSQLStatements(q)
-		if first == "" || len(rest) != 0 {
-			t.Fatalf("unexpected split: first=%q rest=%v", first, rest)
+		first, rest, err := splitSQLStatements(q)
+		if err != nil || first == "" || len(rest) != 0 {
+			t.Fatalf("unexpected split: first=%q rest=%v err=%v", first, rest, err)
 		}
 	})
 	if allocs != 0 {
 		t.Fatalf("expected 0 allocs on single-statement fast path, got %v", allocs)
+	}
+}
+
+func TestSplitSingleSQLStatement_BoundedZeroAlloc(t *testing.T) {
+	huge := strings.Repeat("SELECT 1; ", 5000)
+	allocs := testing.AllocsPerRun(50, func() {
+		stmt, multi, err := splitSingleSQLStatement(huge)
+		if err != nil || !multi || stmt != "SELECT 1" {
+			t.Fatalf("unexpected bounded split: stmt=%q multi=%v err=%v", stmt, multi, err)
+		}
+	})
+	if allocs != 0 {
+		t.Fatalf("expected 0 allocs on bounded multi-statement detection, got %v", allocs)
 	}
 }
 
@@ -203,8 +266,8 @@ func TestPGWire_MultiStmt_DDLDMLSelect(t *testing.T) {
 		INSERT INTO ms_items (id, val) VALUES (1, 'alpha'), (2, 'beta');
 		SELECT id, val FROM ms_items ORDER BY id;
 	`)
-	if res.err != nil {
-		t.Fatalf("unexpected error: %v", res.err)
+	if res.err != nil || res.afterErrMsg != 0 {
+		t.Fatalf("unexpected error: err=%v afterErr=%q", res.err, res.afterErrMsg)
 	}
 	if res.state != 'I' {
 		t.Fatalf("expected ReadyForQuery state 'I', got %q", res.state)
@@ -243,7 +306,7 @@ func TestPGWire_MultiStmt_Transactions(t *testing.T) {
 
 	// 1) BEGIN; INSERT; COMMIT; in one 'Q' message.
 	res := c.simpleQueryBatch(`BEGIN; INSERT INTO ms_tx (_id, val) VALUES ('1', 'committed'); COMMIT;`)
-	if res.err != nil || res.state != 'I' {
+	if res.err != nil || res.afterErrMsg != 0 || res.state != 'I' {
 		t.Fatalf("BEGIN/INSERT/COMMIT failed: %+v", res)
 	}
 	if len(res.stmts) != 3 || res.stmts[0].tag != "BEGIN" || res.stmts[1].tag != "INSERT 0 1" || res.stmts[2].tag != "COMMIT" {
@@ -252,7 +315,7 @@ func TestPGWire_MultiStmt_Transactions(t *testing.T) {
 
 	// 2) BEGIN; INSERT; ROLLBACK; in one 'Q' message.
 	res = c.simpleQueryBatch(`BEGIN; INSERT INTO ms_tx (_id, val) VALUES ('2', 'rolledback'); ROLLBACK;`)
-	if res.err != nil || res.state != 'I' {
+	if res.err != nil || res.afterErrMsg != 0 || res.state != 'I' {
 		t.Fatalf("BEGIN/INSERT/ROLLBACK failed: %+v", res)
 	}
 	if len(res.stmts) != 3 || res.stmts[0].tag != "BEGIN" || res.stmts[1].tag != "INSERT 0 1" || res.stmts[2].tag != "ROLLBACK" {
@@ -267,11 +330,11 @@ func TestPGWire_MultiStmt_Transactions(t *testing.T) {
 
 	// 4) BEGIN; INSERT without COMMIT leaves connection in 'T', then COMMIT; SELECT in next batch returns to 'I'.
 	res = c.simpleQueryBatch(`BEGIN; INSERT INTO ms_tx (_id, val) VALUES ('3', 'in_tx');`)
-	if res.err != nil || res.state != 'T' {
+	if res.err != nil || res.afterErrMsg != 0 || res.state != 'T' {
 		t.Fatalf("expected state 'T' after BEGIN; INSERT, got %+v", res)
 	}
 	res = c.simpleQueryBatch(`COMMIT; SELECT _id FROM ms_tx ORDER BY _id;`)
-	if res.err != nil || res.state != 'I' {
+	if res.err != nil || res.afterErrMsg != 0 || res.state != 'I' {
 		t.Fatalf("expected state 'I' after COMMIT; SELECT, got %+v", res)
 	}
 	if len(res.stmts) != 2 || res.stmts[0].tag != "COMMIT" || res.stmts[1].tag != "SELECT 2" || len(res.stmts[1].rows) != 2 {
@@ -297,6 +360,9 @@ func TestPGWire_MultiStmt_MidBatchErrorHaltsAndAbortsTx(t *testing.T) {
 	if res.err == nil {
 		t.Fatalf("expected error on nonexistent table, got nil")
 	}
+	if res.afterErrMsg != 0 {
+		t.Fatalf("protocol violation: received message %q after ErrorResponse", res.afterErrMsg)
+	}
 	if res.state != 'I' {
 		t.Fatalf("expected ReadyForQuery state 'I' outside tx, got %q", res.state)
 	}
@@ -319,6 +385,9 @@ func TestPGWire_MultiStmt_MidBatchErrorHaltsAndAbortsTx(t *testing.T) {
 	if res.err == nil {
 		t.Fatalf("expected error inside explicit tx batch, got nil")
 	}
+	if res.afterErrMsg != 0 {
+		t.Fatalf("protocol violation: received message %q after ErrorResponse", res.afterErrMsg)
+	}
 	if res.state != 'E' {
 		t.Fatalf("expected ReadyForQuery state 'E' after error inside BEGIN, got %q", res.state)
 	}
@@ -334,7 +403,7 @@ func TestPGWire_MultiStmt_MidBatchErrorHaltsAndAbortsTx(t *testing.T) {
 
 	// ROLLBACK; SELECT in one batch recovers from 'E' to 'I' and confirms row 10 was rolled back.
 	rec := c.simpleQueryBatch(`ROLLBACK; SELECT _id FROM ms_err ORDER BY _id;`)
-	if rec.err != nil || rec.state != 'I' {
+	if rec.err != nil || rec.afterErrMsg != 0 || rec.state != 'I' {
 		t.Fatalf("expected clean recovery after ROLLBACK; SELECT, got %+v", rec)
 	}
 	if len(rec.stmts) != 2 || rec.stmts[0].tag != "ROLLBACK" || len(rec.stmts[1].rows) != 1 || string(rec.stmts[1].rows[0][0]) != "1" {
@@ -352,11 +421,11 @@ func TestPGWire_MultiStmt_QuotesCommentsAndDollarQuotes(t *testing.T) {
 		CREATE TABLE ms_q (id bigint NOT NULL PRIMARY KEY, val text NOT NULL);
 		/* Outer block comment ; /* nested ; comment */ still comment ; */
 		INSERT INTO ms_q (id, val) VALUES (1, 'a;b'), (2, 'it''s;fine');
-		SET application_name = 'app;semi';
+		SET application_name='app;semi';
 		SHOW application_name;
-		SELECT id, val FROM ms_q ORDER BY id; -- trailing ; comment
+		SELECT /* mid /* nested ; */ */ id, val FROM ms_q ORDER BY id; -- trailing ; comment
 	`)
-	if res.err != nil || res.state != 'I' {
+	if res.err != nil || res.afterErrMsg != 0 || res.state != 'I' {
 		t.Fatalf("unexpected error/state: %+v", res)
 	}
 	if len(res.stmts) != 5 {
@@ -372,19 +441,37 @@ func TestPGWire_MultiStmt_QuotesCommentsAndDollarQuotes(t *testing.T) {
 		t.Fatalf("unexpected string literal rows: %+v", res.stmts[4].rows)
 	}
 
-	// Dollar-quoted strings and double-quoted identifiers with semicolons must not split.
-	res = c.simpleQueryBatch(`SET custom_dq1 = $$hello;world$$; SET custom_dq2 = $tag$foo;$inner$bar;$tag$; SET "quoted;guc" = 'ok;val'; SHOW custom_dq1; SHOW custom_dq2;`)
-	if res.err != nil || res.state != 'I' {
+	// Dollar-quoted strings (including spaces and semicolons) and quoted GUC names.
+	res = c.simpleQueryBatch(`SET custom_dq1 = $$hello;world$$; SET custom_dq2 = $tag$foo; $inner$ bar;$tag$; SET "quoted;guc" = 'ok; val'; SHOW custom_dq1; SHOW custom_dq2; SHOW "quoted;guc";`)
+	if res.err != nil || res.afterErrMsg != 0 || res.state != 'I' {
 		t.Fatalf("dollar-quoted SET/SHOW batch failed: %+v", res)
 	}
-	if len(res.stmts) != 5 {
-		t.Fatalf("expected 5 results for dollar-quoted batch, got %d: %+v", len(res.stmts), res.stmts)
+	if len(res.stmts) != 6 {
+		t.Fatalf("expected 6 results for dollar-quoted batch, got %d: %+v", len(res.stmts), res.stmts)
 	}
 	if string(res.stmts[3].rows[0][0]) != "$$hello;world$$" {
 		t.Fatalf("SHOW custom_dq1 = %q, want $$hello;world$$", res.stmts[3].rows[0][0])
 	}
-	if string(res.stmts[4].rows[0][0]) != "$tag$foo;$inner$bar;$tag$" {
-		t.Fatalf("SHOW custom_dq2 = %q, want $tag$foo;$inner$bar;$tag$", res.stmts[4].rows[0][0])
+	if string(res.stmts[4].rows[0][0]) != "$tag$foo; $inner$ bar;$tag$" {
+		t.Fatalf("SHOW custom_dq2 = %q, want $tag$foo; $inner$ bar;$tag$", res.stmts[4].rows[0][0])
+	}
+	if string(res.stmts[5].rows[0][0]) != "ok; val" {
+		t.Fatalf(`SHOW "quoted;guc" = %q, want "ok; val"`, res.stmts[5].rows[0][0])
+	}
+
+	// Backtick-quoted identifier containing a semicolon must not split.
+	res = c.simpleQueryBatch("CREATE TABLE `review;table` (id bigint NOT NULL PRIMARY KEY); INSERT INTO `review;table` (id) VALUES (7); SELECT id FROM `review;table`;")
+	if res.err != nil || res.afterErrMsg != 0 || res.state != 'I' {
+		t.Fatalf("backtick identifier batch failed: %+v", res)
+	}
+	if len(res.stmts) != 3 || len(res.stmts[2].rows) != 1 || string(res.stmts[2].rows[0][0]) != "7" {
+		t.Fatalf("unexpected backtick identifier batch results: %+v", res.stmts)
+	}
+
+	// Unterminated block comment must fail with syntax error (42601) before session dispatch.
+	res = c.simpleQueryBatch("SET application_name = 'bad' /* unclosed")
+	if res.err == nil || res.err.Code != SQLStateSyntaxError || res.state != 'I' {
+		t.Fatalf("expected 42601 for unterminated block comment, got %+v", res)
 	}
 }
 
