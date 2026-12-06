@@ -274,7 +274,7 @@ func evalWindows(tbl *memTable, plan *windowEvalPlan, params []ParamValue, budge
 	// closed against the memory budget.
 	if numRows > 0 {
 		totalSlots := int64(len(tbl.columns)) + int64(len(plan.exprs))
-		perRowBytes := int64(24) + totalSlots*32
+		perRowBytes := int64(24) + totalSlots*int64(unsafe.Sizeof(query.Value{}))
 		if err := reserveMatrixBytes(budget, numRows, perRowBytes); err != nil {
 			return err
 		}
@@ -397,7 +397,7 @@ func evalSingleWindow(tbl *memTable, we *WindowExpr, params []ParamValue, budget
 	if numRows == 0 {
 		return nil, nil
 	}
-	if err := reserveMatrixBytes(budget, numRows, 32); err != nil {
+	if err := reserveMatrixBytes(budget, numRows, int64(unsafe.Sizeof(query.Value{}))); err != nil {
 		return nil, err
 	}
 	results := make([]query.Value, numRows)

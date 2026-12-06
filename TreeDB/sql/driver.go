@@ -306,6 +306,7 @@ type sqlConn struct {
 	inReadOnlyTx              bool
 	txManagedByDriver         bool
 	stagedTemplateJSON        map[string]map[string][]byte
+	txTableLocks              map[string]func()
 }
 
 var (

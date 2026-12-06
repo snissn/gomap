@@ -160,6 +160,43 @@ type sqlTx struct {
 	done     bool
 }
 
+func (c *sqlConn) acquireTxTableReadLock(ctx context.Context, table string) error {
+	if table == "" || c.connector == nil || c.connector.mgr == nil {
+		return nil
+	}
+	if c.txTableLocks != nil {
+		if _, held := c.txTableLocks[table]; held {
+			return nil
+		}
+	}
+	unlock, err := acquireTableReadLock(ctx, c.connector.mgr, table)
+	if err != nil {
+		return err
+	}
+	if c.txTableLocks == nil {
+		c.txTableLocks = make(map[string]func())
+	}
+	c.txTableLocks[table] = unlock
+	return nil
+}
+
+func (c *sqlConn) detachTxTableLocks() map[string]func() {
+	if c == nil || len(c.txTableLocks) == 0 {
+		return nil
+	}
+	locks := c.txTableLocks
+	c.txTableLocks = nil
+	return locks
+}
+
+func releaseTxTableLocks(locks map[string]func()) {
+	for _, unlock := range locks {
+		if unlock != nil {
+			unlock()
+		}
+	}
+}
+
 func (t *sqlTx) Commit() error {
 	if t == nil || t.done || t.tx == nil {
 		return fmt.Errorf("treedb/sql: transaction already closed")
@@ -167,9 +204,12 @@ func (t *sqlTx) Commit() error {
 	t.done = true
 	tx := t.tx
 	t.tx = nil
+	var unlocks map[string]func()
 	if t.conn != nil {
+		unlocks = t.conn.detachTxTableLocks()
 		t.conn.clearActiveTx(tx)
 	}
+	defer releaseTxTableLocks(unlocks)
 	if err := tx.Commit(context.Background()); err != nil {
 		_ = tx.Abort()
 		return err
@@ -184,9 +224,12 @@ func (t *sqlTx) Rollback() error {
 	t.done = true
 	tx := t.tx
 	t.tx = nil
+	var unlocks map[string]func()
 	if t.conn != nil {
+		unlocks = t.conn.detachTxTableLocks()
 		t.conn.clearActiveTx(tx)
 	}
+	defer releaseTxTableLocks(unlocks)
 	return tx.Abort()
 }
 
@@ -200,6 +243,8 @@ func (c *sqlConn) clearActiveTx(tx *collections.Transaction) {
 }
 
 func (c *sqlConn) abortActiveTx() error {
+	unlocks := c.detachTxTableLocks()
+	defer releaseTxTableLocks(unlocks)
 	if c.activeTx == nil {
 		c.inReadOnlyTx = false
 		c.txManagedByDriver = false
@@ -679,6 +724,8 @@ func (c *sqlConn) execSQLTxnControl(ctx context.Context, kind sqlTxnControlKind,
 			return nil, fmt.Errorf("%w: COMMIT with no active transaction", ErrTransactionsUnsupported)
 		}
 		tx := c.activeTx
+		unlocks := c.detachTxTableLocks()
+		defer releaseTxTableLocks(unlocks)
 		c.clearActiveTx(tx)
 		if err := ctx.Err(); err != nil {
 			_ = tx.Abort()
@@ -695,6 +742,8 @@ func (c *sqlConn) execSQLTxnControl(ctx context.Context, kind sqlTxnControlKind,
 			return nil, fmt.Errorf("%w: ROLLBACK with no active transaction", ErrTransactionsUnsupported)
 		}
 		tx := c.activeTx
+		unlocks := c.detachTxTableLocks()
+		defer releaseTxTableLocks(unlocks)
 		c.clearActiveTx(tx)
 		if err := tx.Abort(); err != nil {
 			return nil, err
@@ -737,6 +786,9 @@ func (c *sqlConn) execDMLASTInTx(ctx context.Context, stmt Stmt, args []driver.N
 		if s.Table == reservedViewsCollection {
 			return nil, fmt.Errorf("treedb/sql: cannot INSERT into reserved collection %q", s.Table)
 		}
+		if err := c.acquireTxTableReadLock(ctx, s.Table); err != nil {
+			return nil, err
+		}
 		n, err := execInsertInTx(ctx, c.connector.mgr, c.activeTx, &c.stagedTemplateJSON, s, params)
 		if err != nil {
 			return nil, err
@@ -747,6 +799,9 @@ func (c *sqlConn) execDMLASTInTx(ctx context.Context, stmt Stmt, args []driver.N
 		if s.Table == reservedViewsCollection {
 			return nil, fmt.Errorf("treedb/sql: cannot UPDATE reserved collection %q", s.Table)
 		}
+		if err := c.acquireTxTableReadLock(ctx, s.Table); err != nil {
+			return nil, err
+		}
 		n, err := execUpdateInTx(ctx, c.connector.mgr, c.activeTx, &c.stagedTemplateJSON, s, params, c.connector.cfg.queryOpts)
 		if err != nil {
 			return nil, err
@@ -756,6 +811,9 @@ func (c *sqlConn) execDMLASTInTx(ctx context.Context, stmt Stmt, args []driver.N
 	case *DeleteStmt:
 		if s.Table == reservedViewsCollection {
 			return nil, fmt.Errorf("treedb/sql: cannot DELETE from reserved collection %q", s.Table)
+		}
+		if err := c.acquireTxTableReadLock(ctx, s.Table); err != nil {
+			return nil, err
 		}
 		n, err := execDeleteInTx(ctx, c.connector.mgr, c.activeTx, &c.stagedTemplateJSON, s, params, c.connector.cfg.queryOpts)
 		if err != nil {

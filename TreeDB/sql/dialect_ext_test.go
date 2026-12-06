@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 
 	treedb "github.com/snissn/gomap/TreeDB"
 	"github.com/snissn/gomap/TreeDB/collections"
@@ -3661,6 +3662,76 @@ func TestSQLDialect_CodexFinalRegressions(t *testing.T) {
 		}
 		if lID != 1 || lX != 10 || rID != 1 || rX != 20 || jCnt != 1 {
 			t.Fatalf("grouped JOIN SELECT * got (%d,%d,%d,%d,%d), want (1,10,1,20,1)", lID, lX, rID, rX, jCnt)
+		}
+
+		// Codex 4817422610: Window cloned row backing storage reserves full query.Value width (80B).
+		memDB4M := tdbsql.OpenDB(mgr, tdbsql.WithMaxMemoryBytes(4<<20))
+		defer func() { _ = memDB4M.Close() }()
+		winExprs30 := make([]string, 30)
+		for i := range winExprs30 {
+			winExprs30[i] = fmt.Sprintf("ROW_NUMBER() OVER () AS w%d", i)
+		}
+		if _, err := memDB4M.Query(`SELECT ` + strings.Join(winExprs30, ", ") + ` FROM cr3_win_mem`); !errors.Is(err, query.ErrMemoryLimitExceeded) {
+			t.Fatalf("30 windows over 1000 rows under 4MiB err=%v, want ErrMemoryLimitExceeded", err)
+		}
+
+		// Codex 4817422608: Concurrent transactional INSERT + COMMIT is serialized with ALTER TABLE ADD COLUMN.
+		txOpts := treedb.OptionsFor(treedb.ProfileCommandWALRelaxed, t.TempDir())
+		txOpts.MemtableMode = "cow_btree"
+		txOpts.FlushThreshold = 1 << 30
+		txOpts.BackgroundCheckpointInterval = -1
+		txOpts.BackgroundCheckpointIdleDuration = -1
+		txOwner, err := treedb.Open(txOpts)
+		if err != nil {
+			t.Fatalf("treedb.Open(cow_btree): %v", err)
+		}
+		defer func() { _ = txOwner.Close() }()
+		txBackend, err := txOwner.NativeSemanticBackend()
+		if err != nil {
+			t.Fatalf("NativeSemanticBackend: %v", err)
+		}
+		txMgr := collections.NewCollectionManager(txBackend)
+		defer func() { _ = txMgr.Close() }()
+		txDB := tdbsql.OpenDB(txMgr)
+		defer func() { _ = txDB.Close() }()
+		if _, err := txDB.Exec(`CREATE TABLE cfr_tx_alter (id INT PRIMARY KEY, v INT)`); err != nil {
+			t.Fatalf("create cfr_tx_alter: %v", err)
+		}
+		if _, err := txDB.Exec(`INSERT INTO cfr_tx_alter (id, v) VALUES (1, 10)`); err != nil {
+			t.Fatalf("seed cfr_tx_alter: %v", err)
+		}
+		tx, err := txDB.Begin()
+		if err != nil {
+			t.Fatalf("begin tx: %v", err)
+		}
+		if _, err := tx.Exec(`INSERT INTO cfr_tx_alter (id, v) VALUES (2, 20)`); err != nil {
+			_ = tx.Rollback()
+			t.Fatalf("tx insert: %v", err)
+		}
+		alterDone := make(chan error, 1)
+		go func() {
+			_, err := txDB.Exec(`ALTER TABLE cfr_tx_alter ADD COLUMN extra TEXT`)
+			alterDone <- err
+		}()
+		// Give ALTER a moment to block on the table write lock held by tx.
+		select {
+		case err := <-alterDone:
+			_ = tx.Rollback()
+			t.Fatalf("ALTER TABLE completed before active writing transaction committed (err=%v)", err)
+		case <-time.After(30 * time.Millisecond):
+		}
+		if err := tx.Commit(); err != nil {
+			t.Fatalf("tx commit: %v", err)
+		}
+		if err := <-alterDone; err != nil {
+			t.Fatalf("ALTER TABLE after tx commit: %v", err)
+		}
+		var cnt int64
+		if err := txDB.QueryRow(`SELECT COUNT(*) FROM cfr_tx_alter`).Scan(&cnt); err != nil {
+			t.Fatalf("count cfr_tx_alter: %v", err)
+		}
+		if cnt != 2 {
+			t.Fatalf("cfr_tx_alter count after concurrent tx commit + ALTER got %d, want 2", cnt)
 		}
 	})
 }
