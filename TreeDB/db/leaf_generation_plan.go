@@ -114,12 +114,23 @@ type leafGenerationScanFileState struct {
 	sealedExtent uint64
 }
 
+func leafGenerationSourceReaderAt(f *valuelog.File) io.ReaderAt {
+	if f == nil || (f.File == nil && !f.IsRemote()) {
+		return nil
+	}
+	return f
+}
+
 // An omitted length is resolved from the file retained by the snapshot.
 func (file *leafGenerationScanFileState) readRecordLength(ptr page.LeafLogPtr) (uint32, error) {
 	if err := file.source.EnsureCurrentWritableReadableFor(ptr.ValuePtr()); err != nil {
 		return 0, err
 	}
-	length, err := readValueLogRecordLengthFromHeader(file.source.File, int64(ptr.Offset)-4)
+	rd := leafGenerationSourceReaderAt(file.source)
+	if rd == nil {
+		return 0, valuelog.ErrFileNotFound
+	}
+	length, err := readValueLogRecordLengthFromHeader(rd, int64(ptr.Offset)-4)
 	if err != nil {
 		return 0, err
 	}
@@ -142,11 +153,20 @@ func (file *leafGenerationScanFileState) checkRecordExtent(offset uint64, length
 	if !writable && end <= file.sealedExtent {
 		return nil
 	}
-	info, err := source.File.Stat()
-	if err != nil {
-		return err
+	var size uint64
+	if source.IsRemote() {
+		remoteSize := source.RemoteSize()
+		if remoteSize < 0 {
+			return fmt.Errorf("leaf generation record exceeds retained file %d at offset %d: %w", source.ID, offset, io.ErrUnexpectedEOF)
+		}
+		size = uint64(remoteSize)
+	} else {
+		info, err := source.File.Stat()
+		if err != nil {
+			return err
+		}
+		size = uint64(info.Size())
 	}
-	size := uint64(info.Size())
 	if end > size {
 		return fmt.Errorf("leaf generation record exceeds retained file %d at offset %d: %w", source.ID, offset, io.ErrUnexpectedEOF)
 	}
@@ -919,7 +939,8 @@ func (db *DB) leafGenerationGroupedFrameInfo(scan *leafGenerationScanContext, pt
 		return info, true, nil
 	}
 	f := scan.snap.state.ValueLogSet.Files[vptr.FileID]
-	if f == nil || f.File == nil {
+	rd := leafGenerationSourceReaderAt(f)
+	if f == nil || rd == nil {
 		return leafGenerationGroupedFrameInfo{}, false, nil
 	}
 	if err := f.EnsureCurrentWritableReadableFor(vptr); err != nil {
@@ -927,7 +948,7 @@ func (db *DB) leafGenerationGroupedFrameInfo(scan *leafGenerationScanContext, pt
 	}
 	start := int64(ptr.Offset - 4)
 	var header [valuelog.HeaderSize]byte
-	if _, err := f.File.ReadAt(header[:], start); err != nil {
+	if _, err := rd.ReadAt(header[:], start); err != nil {
 		return leafGenerationGroupedFrameInfo{}, false, err
 	}
 	if header[4] != valuelog.Version {
@@ -961,7 +982,7 @@ func (db *DB) leafGenerationGroupedFrameInfo(scan *leafGenerationScanContext, pt
 	const maxPrefixLen = valuelog.FrameHeaderSize + (valuelog.MaxFrameK * 8) + ((valuelog.MaxFrameK + 1) * 4)
 	var prefix [maxPrefixLen]byte
 	frameOff := start + valuelog.HeaderSize
-	if _, err := f.File.ReadAt(prefix[:valuelog.FrameHeaderSize], frameOff); err != nil {
+	if _, err := rd.ReadAt(prefix[:valuelog.FrameHeaderSize], frameOff); err != nil {
 		return leafGenerationGroupedFrameInfo{}, false, err
 	}
 	if prefix[0] != valuelog.FrameVersion {
@@ -975,7 +996,7 @@ func (db *DB) leafGenerationGroupedFrameInfo(scan *leafGenerationScanContext, pt
 	if int(valueLen) < prefixLen {
 		return leafGenerationGroupedFrameInfo{}, false, valuelog.ErrCorrupt
 	}
-	if _, err := f.File.ReadAt(prefix[valuelog.FrameHeaderSize:prefixLen], frameOff+valuelog.FrameHeaderSize); err != nil {
+	if _, err := rd.ReadAt(prefix[valuelog.FrameHeaderSize:prefixLen], frameOff+valuelog.FrameHeaderSize); err != nil {
 		return leafGenerationGroupedFrameInfo{}, false, err
 	}
 
@@ -1021,7 +1042,7 @@ func (db *DB) newLeafGenerationScanContext(snap *Snapshot) (*leafGenerationScanC
 		var source *valuelog.File
 		if snap.state.ValueLogSet != nil {
 			valueFileID := page.ValueLogFileID(fileID)
-			if retained := snap.state.ValueLogSet.Files[valueFileID]; retained != nil && retained.File != nil && retained.ID == valueFileID {
+			if retained := snap.state.ValueLogSet.Files[valueFileID]; retained != nil && (retained.File != nil || retained.IsRemote()) && retained.ID == valueFileID {
 				source = retained
 			}
 		}

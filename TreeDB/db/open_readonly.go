@@ -267,7 +267,7 @@ func openReadOnly(opts Options) (result *DB, retErr error) {
 	if opts.IndexOuterLeavesInValueLog {
 		manifest, selectedExact, err := db.loadSelectedDurableLeafGenerationManifest()
 		if err == nil && !selectedExact {
-			manifest, err = loadOrCreateLeafGenerationManifestWithStore(layout.leafVLogDir, db.meta.CommitSeq, true, db.leafGenerationManifestStore)
+			manifest, err = loadOrCreateLeafGenerationManifestWithStoreAndRemote(layout.leafVLogDir, db.meta.CommitSeq, true, db.leafGenerationManifestStore, db.valueLogManager)
 		}
 		if err != nil {
 			return nil, err
@@ -624,7 +624,7 @@ func openReadOnlyNoLockWithRegistryV6(opts Options, valueLogIdentityPins *rootpu
 	if opts.IndexOuterLeavesInValueLog {
 		manifest, selectedExact, err := db.loadSelectedDurableLeafGenerationManifest()
 		if err == nil && !selectedExact {
-			manifest, err = loadOrCreateLeafGenerationManifestWithStore(layout.leafVLogDir, db.meta.CommitSeq, true, db.leafGenerationManifestStore)
+			manifest, err = loadOrCreateLeafGenerationManifestWithStoreAndRemote(layout.leafVLogDir, db.meta.CommitSeq, true, db.leafGenerationManifestStore, db.valueLogManager)
 		}
 		if err != nil {
 			return nil, err

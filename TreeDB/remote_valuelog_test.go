@@ -611,6 +611,24 @@ func TestHybridRemoteReadWrite_MaintenanceSkipsRemoteSegmentsAndZeroActionableDe
 		}
 	}()
 
+	ctx := context.Background()
+
+	// Immediately after hybrid open — BEFORE deleting any cold keys so remote
+	// leaf_vlog and value_vlog segments are still actively referenced —
+	// CompactStoragePlan MUST preserve remote leaf generations during manifest
+	// reconciliation, succeed cleanly, skip remote generations as immutable,
+	// and report 0 actionable remote debt.
+	initialPlan, err := rw.CompactStoragePlan(ctx, db.CompactStorageOptions{})
+	if err != nil {
+		t.Fatalf("initial CompactStoragePlan with still-referenced remote leaf_vlog/value_vlog: %v", err)
+	}
+	if initialPlan.LeafGenerationPlan.RemoteImmutableSkippedGenerations == 0 || initialPlan.LeafGenerationPlan.RemoteImmutableSkippedBytes == 0 {
+		t.Fatalf("expected initial LeafGenerationPlan to report RemoteImmutableSkipped generations/bytes, got %+v", initialPlan.LeafGenerationPlan)
+	}
+	if initialPlan.LeafGenerationPlan.Admission == "eligible" || initialPlan.RemainingDebt.LeafGCGenerations != 0 || initialPlan.RemainingDebt.LeafPackGenerations != 0 || initialPlan.RemainingDebt.ValueLogGCSegments != 0 || initialPlan.RemainingDebt.ValueLogRewriteSegments != 0 {
+		t.Fatalf("expected 0 actionable remote debt on initial CompactStoragePlan, got plan=%+v debt=%+v", initialPlan.LeafGenerationPlan, initialPlan.RemainingDebt)
+	}
+
 	// Delete ALL cold keys so every remote segment becomes 100% unreferenced/stale.
 	// Maintenance planners and executors MUST still treat remote segments as
 	// immutable, skip them, report 0 actionable remote debt, and never delete them.
@@ -630,7 +648,6 @@ func TestHybridRemoteReadWrite_MaintenanceSkipsRemoteSegmentsAndZeroActionableDe
 		t.Fatalf("Checkpoint: %v", err)
 	}
 
-	ctx := context.Background()
 	gcStats, err := rw.ValueLogGC(ctx, ValueLogGCOptions{})
 	if err != nil {
 		t.Fatalf("ValueLogGC: %v", err)

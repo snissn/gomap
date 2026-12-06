@@ -3295,7 +3295,7 @@ func openWithLock(opts Options, lock *lockfile.Lock, nativeSemanticOwner bool) (
 		if opts.IndexOuterLeavesInValueLog {
 			manifest, selectedExact, err := db.loadSelectedDurableLeafGenerationManifest()
 			if err == nil && !selectedExact {
-				manifest, err = loadOrCreateLeafGenerationManifestWithStore(layout.leafVLogDir, db.meta.CommitSeq, false, db.leafGenerationManifestStore)
+				manifest, err = loadOrCreateLeafGenerationManifestWithStoreAndRemote(layout.leafVLogDir, db.meta.CommitSeq, false, db.leafGenerationManifestStore, db.valueLogManager)
 			}
 			if err != nil {
 				return nil, err
@@ -3507,7 +3507,7 @@ func openWithLock(opts Options, lock *lockfile.Lock, nativeSemanticOwner bool) (
 	if opts.IndexOuterLeavesInValueLog {
 		manifest, selectedExact, err := db.loadSelectedDurableLeafGenerationManifest()
 		if err == nil && !selectedExact {
-			manifest, err = loadOrCreateLeafGenerationManifestWithStore(layout.leafVLogDir, db.meta.CommitSeq, false, db.leafGenerationManifestStore)
+			manifest, err = loadOrCreateLeafGenerationManifestWithStoreAndRemote(layout.leafVLogDir, db.meta.CommitSeq, false, db.leafGenerationManifestStore, db.valueLogManager)
 		}
 		if err != nil {
 			return nil, err

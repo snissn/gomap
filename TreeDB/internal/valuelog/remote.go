@@ -74,6 +74,13 @@ func (f *File) readerAt() io.ReaderAt {
 	return nil
 }
 
+// ReadAt reads len(p) bytes from the segment starting at byte offset off,
+// routing transparently to the remote io.ReaderAt when f is remote or the
+// underlying os.File when local.
+func (f *File) ReadAt(p []byte, off int64) (int, error) {
+	return f.readAt(p, off)
+}
+
 func (f *File) readAt(p []byte, off int64) (int, error) {
 	if f == nil {
 		return 0, errors.New("valuelog: nil file")

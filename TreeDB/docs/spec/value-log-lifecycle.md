@@ -1316,3 +1316,25 @@ both dual-meta recovery slots advance past the pre-GC root, ordinary
 `ValueLogGC` deletes any lane-254 segment with no remaining live references.
 See [storage format](storage-format.md#systemrootpageid-dictionary-and-template-garbage-collection).
 
+## Hybrid cold-remote immutable maintenance exclusions
+
+In hybrid read-write mode (`Options.ValueLog.AllowHybridRemoteReadWrite == true`),
+mounted cold `RemoteSegments` (`value_vlog/*.log` and `leaf_vlog/*.log`) are
+treated as immutable read-only backing storage while all new mutations allocate
+fresh local segments strictly above each lane's remote `FileID` floor:
+
+- **Preservation across manifest reconciliation:** Leaf-generation manifest
+  loading and reconciliation preserve mounted remote `leaf_vlog` FileIDs
+  (`HasRemoteSegment`) so reachability scans and `CompactStoragePlan` succeed
+  whether cold keys remain live or have been overwritten/deleted locally.
+- **Zero destructive action and zero actionable remote debt:** `ValueLogGC`,
+  `ValueLogRewriteOnline`, `LeafGenerationPlan`, `LeafGenerationGC`,
+  `CompactStoragePlan`, and `CompactStorage` skip mounted remote segments and
+  remote-backed leaf generations without rewriting, unlinking, or closing their
+  `io.ReaderAt` handles.
+- **Explicit observability:** Skipped remote storage is excluded from actionable
+  debt counters (`SegmentsEligible`, `SegmentsSelected`, `GenerationsEligible`,
+  `RemainingDebt.*`) and reported separately under `RemoteImmutableSkipped*`
+  counters so operators can distinguish immutable cold remote bytes from local
+  reclaimable debt.
+
