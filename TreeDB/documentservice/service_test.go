@@ -1278,7 +1278,7 @@ func TestServiceAllMetricsColumnGraphAndQuantizedCapabilities(t *testing.T) {
 			Name:       idxName,
 			Dimension:  2,
 			Metric:     tc.metric,
-			TypedInput: true,
+			TypedInput: tc.want == MetricCosine,
 			VectorIndexOptions: &BenchmarkVectorIndexOptions{
 				Strategy: collections.VectorIndexStrategyColumnGraph,
 				QuantizedIndexes: []QuantizedIndexInfo{
@@ -1295,9 +1295,10 @@ func TestServiceAllMetricsColumnGraphAndQuantizedCapabilities(t *testing.T) {
 		if info.Metric != tc.want || info.VectorStrategy != collections.VectorIndexStrategyColumnGraph {
 			t.Fatalf("metric %s info=%+v", tc.metric, info)
 		}
+		wantTypedRerank := tc.want == MetricCosine
 		if !info.Capabilities.ColumnGraphVectorSearch || !info.Capabilities.QuantizedVectorSearch ||
 			!info.Capabilities.QuantizedRerank || !info.Capabilities.ScalarU8QuantizedRerank ||
-			!info.Capabilities.TypedDenseQuantizedRerank || !info.Capabilities.RabitQ1BitExperimental {
+			info.Capabilities.TypedDenseQuantizedRerank != wantTypedRerank || !info.Capabilities.RabitQ1BitExperimental {
 			t.Fatalf("metric %s capabilities=%+v", tc.metric, info.Capabilities)
 		}
 		if len(info.QuantizedIndexes) != 4 ||
@@ -1306,6 +1307,16 @@ func TestServiceAllMetricsColumnGraphAndQuantizedCapabilities(t *testing.T) {
 			info.QuantizedIndexes[2].Codec != collections.QuantizedVectorCodecScalarU8 ||
 			info.QuantizedIndexes[3].Codec != "rabitq_1bit" {
 			t.Fatalf("metric %s quantized=%+v", tc.metric, info.QuantizedIndexes)
+		}
+		if tc.want != MetricCosine {
+			if _, err := svc.CreateIndex(context.Background(), CreateIndexRequest{
+				Name:       idxName + "-typed-rejected",
+				Dimension:  2,
+				Metric:     tc.metric,
+				TypedInput: true,
+			}); ErrorCodeOf(err) != CodeUnsupported {
+				t.Fatalf("metric %s typed_input err=%v want CodeUnsupported", tc.metric, err)
+			}
 		}
 	}
 }
