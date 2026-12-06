@@ -51,7 +51,7 @@ def dir_bytes_excl_wal(root: Path) -> int:
 
 
 class PGWireServer:
-    def __init__(self, area, output, pgwire_bin, durability="durable", default_engine="row"):
+    def __init__(self, area, output, pgwire_bin, durability="command-wal-durable", default_engine="row"):
         self.area = Path(area)
         self.db_dir = self.area / "pgwire_db"
         self.output = Path(output)
@@ -1206,7 +1206,7 @@ if __name__ == "__main__":
     pa.add_argument("--owner-bin", default=str(base / "owner"))
     pa.add_argument("--include-pgwire", action="store_true")
     pa.add_argument("--pgwire-bin", default=None)
-    pa.add_argument("--pgwire-durability", choices=["durable", "relaxed", "fast"], default="durable")
+    pa.add_argument("--pgwire-durability", choices=["command-wal-durable", "durable", "relaxed", "fast"], default="command-wal-durable")
     pa.add_argument("--native-sql-bin", default=None)
     pa.add_argument("--no-crashes", action="store_true")
     pa.add_argument("--no-direct", action="store_true", help=argparse.SUPPRESS)

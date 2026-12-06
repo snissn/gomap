@@ -1314,13 +1314,23 @@ func (cp *CompiledPlan) execPrimaryKeyRange(ctx context.Context, stats *Executio
 		defer proj.Close()
 	}
 	var mat *collections.StoredDocumentJSONMaterializer
-	if docFmt == collections.DocumentFormatTemplateV1 {
+	ensureMat := func() (*collections.StoredDocumentJSONMaterializer, error) {
+		if mat != nil || docFmt != collections.DocumentFormatTemplateV1 {
+			return mat, nil
+		}
 		var err error
 		mat, err = cp.col.NewStoredDocumentJSONMaterializer()
-		if err != nil {
+		return mat, err
+	}
+	defer func() {
+		if mat != nil {
+			_ = mat.Close()
+		}
+	}()
+	if docFmt == collections.DocumentFormatTemplateV1 && (cp.needsFullDoc || cp.rlsReadCheck != nil) {
+		if _, err := ensureMat(); err != nil {
 			return nil, err
 		}
-		defer mat.Close()
 	}
 
 	scratch := AcquireExecutorScratch(maxMem)
@@ -1337,7 +1347,11 @@ func (cp *CompiledPlan) execPrimaryKeyRange(ctx context.Context, stats *Executio
 		}
 		for pi := range cp.projectedFields {
 			if scratch.Projected[pi].Kind == collections.ProjectedScalarOther {
-				v, err := extractStructuredFieldValue(docFmt, rec.Document, cp.projectedFields[pi], mat, scratch, false)
+				m, err := ensureMat()
+				if err != nil {
+					return err
+				}
+				v, err := extractStructuredFieldValue(docFmt, rec.Document, cp.projectedFields[pi], m, scratch, false)
 				if err != nil {
 					return err
 				}
@@ -1442,6 +1456,210 @@ func (cp *CompiledPlan) execPrimaryKeyRange(ctx context.Context, stats *Executio
 	if canEarlyStop && limitTarget < initCap {
 		initCap = limitTarget
 	}
+
+	// Direct-emit low-allocation streaming fast path: when output order is
+	// already satisfied by the primary B+Tree scan and no Lookup/Distinct/GroupBy
+	// post-stage is needed, project directly into slab-backed Rows in one pass
+	// without allocating intermediate stagedRow slices or double-cloning values.
+	if directOrder {
+		numOutCols := len(cp.postProject)
+		usePostProject := numOutCols > 0
+		if !usePostProject {
+			numOutCols = len(cp.outputCols)
+		}
+
+		// Pre-resolve direct slot-only projections so common SELECT col1, col2...
+		// queries avoid CompiledExpr.Eval dispatch per column per row.
+		var stackDirectSlots [16]int
+		var directSlots []int
+		allDirectSlots := true
+		if numOutCols <= len(stackDirectSlots) {
+			directSlots = stackDirectSlots[:numOutCols]
+		} else {
+			directSlots = make([]int, numOutCols)
+		}
+		if usePostProject {
+			for pi, pp := range cp.postProject {
+				ce := pp.expr
+				if ce != nil && ce.kind == ExprFieldRef && ce.slotIdx >= 0 && len(ce.subPath) == 0 {
+					directSlots[pi] = ce.slotIdx
+				} else {
+					allDirectSlots = false
+					break
+				}
+			}
+		} else {
+			for ci, colName := range cp.outputCols {
+				if idx, ok := cp.slotIndex[colName]; ok && idx < cp.totalRowSlots {
+					directSlots[ci] = idx
+				} else {
+					directSlots[ci] = -1
+				}
+			}
+		}
+
+		const (
+			valSlabRows   = 64
+			byteSlabChunk = 16 << 10
+		)
+		slabChunkRows := valSlabRows
+		if canEarlyStop && limitTarget > 0 && limitTarget < slabChunkRows {
+			slabChunkRows = limitTarget
+		}
+		var (
+			valSlab    []Value
+			valSlabPos int
+			byteSlab   []byte
+		)
+		allocValues := func() []Value {
+			if numOutCols == 0 {
+				return nil
+			}
+			if valSlabPos+numOutCols > len(valSlab) {
+				valSlab = make([]Value, slabChunkRows*numOutCols)
+				valSlabPos = 0
+			}
+			out := valSlab[valSlabPos : valSlabPos+numOutCols : valSlabPos+numOutCols]
+			valSlabPos += numOutCols
+			return out
+		}
+		allocBytes := func(src []byte) []byte {
+			n := len(src)
+			if n == 0 {
+				return nil
+			}
+			if n > cap(byteSlab)-len(byteSlab) {
+				sz := byteSlabChunk
+				if n > sz {
+					sz = n
+				}
+				byteSlab = make([]byte, 0, sz)
+			}
+			start := len(byteSlab)
+			byteSlab = append(byteSlab, src...)
+			return byteSlab[start : start+n : start+n]
+		}
+		cloneValueIntoSlab := func(v Value) Value {
+			switch v.Kind {
+			case KindString, KindBytes, KindObjectID:
+				if len(v.Bytes) == 0 {
+					return Value{Kind: v.Kind, I64: v.I64}
+				}
+				return Value{Kind: v.Kind, I64: v.I64, Bytes: allocBytes(v.Bytes)}
+			case KindArray, KindObject:
+				return CloneValueOwned(v)
+			default:
+				return v
+			}
+		}
+
+		rows := make([]Row, 0, initCap)
+		var outMem int64
+		var scanned int64
+
+		_, err := cp.col.ScanBorrowedDocumentsRangeFuncContext(ctx, scanOpts, math.MaxInt, func(rec collections.BorrowedDocumentRecord) (bool, error) {
+			if scanned&1023 == 0 {
+				if err := ctx.Err(); err != nil {
+					return false, err
+				}
+			}
+			scanned++
+			if maxScan > 0 && scanned > maxScan {
+				return false, ErrScanLimitExceeded
+			}
+			stats.RowsExamined++
+			stats.PrimaryDocsRead++
+			if err := projectRecord(rec); err != nil {
+				return false, err
+			}
+			var meta RowMeta
+			needMeta := cp.rlsReadCheck != nil || (spec.residualFilter && cp.filterExpr != nil) || len(cp.preProject) > 0 || !allDirectSlots
+			if needMeta {
+				meta = cp.makeRowMeta(rec.ID, 0, false, rec.Document, mat)
+			}
+			if cp.rlsReadCheck != nil {
+				allowed, err := cp.checkRLSRow(rec.Document, docFmt, mat)
+				if err != nil {
+					return false, err
+				}
+				if !allowed {
+					scratch.RowArena.Reset()
+					return true, nil
+				}
+			}
+			if spec.residualFilter && cp.filterExpr != nil {
+				ok, err := cp.filterExpr.EvalBool(scratch.Tuple, meta, &scratch.RowArena, cp.opts.NullSemantics)
+				if err != nil {
+					return false, err
+				}
+				if !ok {
+					scratch.RowArena.Reset()
+					return true, nil
+				}
+			}
+			if offsetRemaining > 0 {
+				offsetRemaining--
+				scratch.RowArena.Reset()
+				return true, nil
+			}
+			for _, pp := range cp.preProject {
+				v, err := pp.expr.Eval(scratch.Tuple, meta, &scratch.RowArena, cp.opts.NullSemantics)
+				if err != nil {
+					return false, err
+				}
+				scratch.Tuple[pp.slotIdx] = v
+			}
+
+			vals := allocValues()
+			rowBytes := int64(len(rec.ID)) + int64(numOutCols)*valueElemSize
+			if allDirectSlots {
+				for ci := 0; ci < numOutCols; ci++ {
+					slot := directSlots[ci]
+					if slot >= 0 {
+						vals[ci] = cloneValueIntoSlab(scratch.Tuple[slot])
+						rowBytes += ValueApproxBytes(vals[ci])
+					}
+				}
+			} else {
+				for pi, pp := range cp.postProject {
+					v, err := pp.expr.Eval(scratch.Tuple, meta, &scratch.RowArena, cp.opts.NullSemantics)
+					if err != nil {
+						return false, err
+					}
+					vals[pi] = cloneValueIntoSlab(v)
+					rowBytes += ValueApproxBytes(vals[pi])
+				}
+			}
+			var docCopy []byte
+			if cp.needsFullDoc && len(rec.Document) > 0 {
+				docCopy = allocBytes(rec.Document)
+				rowBytes += int64(len(docCopy))
+			}
+			outMem += rowBytes
+			if maxMem > 0 && outMem > maxMem {
+				return false, ErrMemoryLimitExceeded
+			}
+			rows = append(rows, Row{
+				ID:       allocBytes(rec.ID),
+				Columns:  cp.outputCols,
+				Values:   vals,
+				Document: docCopy,
+			})
+			scratch.RowArena.Reset()
+			if canEarlyStop && len(rows) >= limitTarget {
+				return false, nil
+			}
+			return true, nil
+		})
+		if err != nil {
+			return nil, err
+		}
+		if outMem > stats.MemoryBytesUsed {
+			stats.MemoryBytesUsed = outMem
+		}
+		return rows, nil
+	}
+
 	staged := make([]stagedRow, 0, initCap)
 	var stagedMem int64
 	var scanned int64
