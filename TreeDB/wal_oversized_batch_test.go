@@ -25,7 +25,10 @@ func copyDirForCrashReplay(t *testing.T, src, dst string) {
 		if rel == "." {
 			return nil
 		}
-		if strings.EqualFold(info.Name(), "LOCK") {
+		// A crash drops process ownership, not WAL data. Windows also
+		// prevents reading the held byte range from another file handle.
+		if strings.EqualFold(rel, "LOCK") || strings.EqualFold(rel, "INIT.LOCK") ||
+			strings.EqualFold(rel, filepath.Join("wal", "command-wal-journal-owner.lock")) {
 			return nil
 		}
 		target := filepath.Join(dst, rel)
@@ -75,6 +78,12 @@ func testOversizedBatchWALReopen(t *testing.T, opts treedb.Options) {
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
+	closed := false
+	defer func() {
+		if !closed {
+			_ = db.Close()
+		}
+	}()
 
 	// Write a small initial batch so the active segment is non-empty.
 	b0 := db.NewBatch()
@@ -122,6 +131,7 @@ func testOversizedBatchWALReopen(t *testing.T, opts treedb.Options) {
 	if err := db.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
 	}
+	closed = true
 
 	verifyReopen := func(label, dir string) {
 		t.Helper()
