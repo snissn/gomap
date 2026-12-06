@@ -530,14 +530,6 @@ func (tx *Transaction) putForReplay(collectionName string, id, document []byte) 
 	if tx.closed {
 		return ErrTxnClosed
 	}
-	if replayIntent == nil && tx.manager != nil {
-		for name := range tx.collections {
-			if tx.manager.CollectionRLSPolicy(name).Enabled {
-				_ = tx.closeLocked(false)
-				return ErrRLSMissingPrincipal
-			}
-		}
-	}
 	if len(id) == 0 {
 		return errors.New("collections: document id cannot be empty")
 	}
