@@ -1632,7 +1632,11 @@ func (s *sharedChangeStreamState) closeForDB() {
 		return
 	}
 	hub := s.hub
-	s.commitMu.Lock()
+	commitLocked := s.commitMu.TryLock()
+	if !commitLocked && s.active.Load() {
+		s.commitMu.Lock()
+		commitLocked = true
+	}
 	hub.mu.Lock()
 	sharedChangeStreamRegistryMu.Lock()
 	if sharedChangeStreamRegistry[s.db] == s {
@@ -1670,7 +1674,9 @@ func (s *sharedChangeStreamState) closeForDB() {
 		}
 	}
 	hub.mu.Unlock()
-	s.commitMu.Unlock()
+	if commitLocked {
+		s.commitMu.Unlock()
+	}
 
 	closeChangeStreamWatchers(watchers)
 }
@@ -1686,12 +1692,22 @@ func (m *CollectionManager) closeChangeStreams() {
 		return
 	}
 
+	if hub.shared != nil && !hub.shared.active.Load() && m.changeStreamOwner.Load() == 0 {
+		m.changeStreamActive.Store(false)
+		return
+	}
 	commitMu := &m.changeStreamCommitMu
 	if hub.shared != nil {
 		commitMu = &hub.shared.commitMu
 	}
-	commitMu.Lock()
-	defer commitMu.Unlock()
+	commitLocked := commitMu.TryLock()
+	if !commitLocked && (hub.shared == nil || hub.shared.active.Load()) {
+		commitMu.Lock()
+		commitLocked = true
+	}
+	if commitLocked {
+		defer commitMu.Unlock()
+	}
 
 	hub.mu.Lock()
 	m.changeStreamActive.Store(false)
