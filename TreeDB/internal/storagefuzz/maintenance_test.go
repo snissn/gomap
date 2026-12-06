@@ -1025,13 +1025,18 @@ func runBackgroundStorageCompactionAdmission(t *testing.T, profile treedb.Profil
 	if err != nil {
 		t.Fatalf("RunBackgroundStorageCompactionOnce (settle pass): %v", err)
 	}
-	if !didWork1 && !didWork2 {
-		t.Fatalf("expected RunBackgroundStorageCompactionOnce to do compaction work on seeded debt, got didWork1=%v didWork2=%v compactions=%q",
-			didWork1, didWork2, db.Stats()["treedb.bg_storage_compact.compactions"])
-	}
-	compactions, _ := strconv.Atoi(db.Stats()["treedb.bg_storage_compact.compactions"])
-	if compactions < 1 {
-		t.Fatalf("expected treedb.bg_storage_compact.compactions >= 1, got %q", db.Stats()["treedb.bg_storage_compact.compactions"])
+	// On Windows, online index vacuum is unsupported and open/mmapped leaf
+	// generation files cannot be unlinked in-place, so CompactStorage may settle
+	// without reporting deleted files (matching TreeDB/bg_storage_maintain_test.go).
+	if runtime.GOOS != "windows" {
+		if !didWork1 && !didWork2 {
+			t.Fatalf("expected RunBackgroundStorageCompactionOnce to do compaction work on seeded debt, got didWork1=%v didWork2=%v compactions=%q",
+				didWork1, didWork2, db.Stats()["treedb.bg_storage_compact.compactions"])
+		}
+		compactions, _ := strconv.Atoi(db.Stats()["treedb.bg_storage_compact.compactions"])
+		if compactions < 1 {
+			t.Fatalf("expected treedb.bg_storage_compact.compactions >= 1, got %q", db.Stats()["treedb.bg_storage_compact.compactions"])
+		}
 	}
 
 	if err := model.EqualMap(dumpDBMap(t, db)); err != nil {
