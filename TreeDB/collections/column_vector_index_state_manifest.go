@@ -35,29 +35,31 @@ const (
 	columnVectorIndexStateHNSWTopologyPackAssetID    = "hnsw_topology_pack_v2"
 	columnVectorIndexStateNormalizedVectorsAssetID   = "cosine_normalized_f32_v1"
 
-	columnVectorIndexStateLogicalTypeUint32List      = "uint32_list"
-	columnVectorIndexStateLogicalTypeInt64           = "int64"
-	columnVectorIndexStateLogicalTypeFloat32         = "float32"
-	columnVectorIndexStateLogicalTypeFloat32Vector   = "float32_vector"
-	columnVectorIndexStateLogicalTypeFloat16Vector   = "float16_vector"
-	columnVectorIndexStateLogicalTypeBFloat16Vector  = "bfloat16_vector"
-	columnVectorIndexStateLogicalTypeBytes           = "bytes"
-	columnVectorIndexStateLogicalTypeByteVector      = "byte_vector"
-	columnVectorIndexStateLogicalTypePackedBitVector = "packed_bit_vector"
-	columnVectorIndexStateLogicalTypeScalarU8Alpha   = "scalar_u8_alpha"
-	columnVectorIndexStateLogicalTypeSearchPack      = "hnsw_search_pack"
-	columnVectorIndexStateEncodingRawUint32List      = "raw_uint32_offsets_list"
-	columnVectorIndexStateEncodingRawInt64           = "raw_int64"
-	columnVectorIndexStateEncodingRawFloat32         = "raw_float32"
-	columnVectorIndexStateEncodingRawFloat32Vector   = "raw_float32_vector"
-	columnVectorIndexStateEncodingRawFloat16Vector   = "raw_float16_vector"
-	columnVectorIndexStateEncodingRawBFloat16Vector  = "raw_bfloat16_vector"
-	columnVectorIndexStateEncodingRawBytesOffsets    = "raw_bytes_offsets"
-	columnVectorIndexStateEncodingRawFixedBytes      = "raw_fixed_bytes"
-	columnVectorIndexStateEncodingRawPackedBitVector = "raw_packed_bit_vector"
-	columnVectorIndexStateEncodingRawFloat32Uint32   = "raw_float32_uint32"
-	columnVectorIndexStateEncodingHNSWSearchPackV1   = "hnsw_search_pack_v1"
-	columnVectorIndexStateEncodingHNSWSearchPackV2   = "hnsw_topology_pack_v2"
+	columnVectorIndexStateLogicalTypeUint32List        = "uint32_list"
+	columnVectorIndexStateLogicalTypeInt64             = "int64"
+	columnVectorIndexStateLogicalTypeFloat32           = "float32"
+	columnVectorIndexStateLogicalTypeFloat32Vector     = "float32_vector"
+	columnVectorIndexStateLogicalTypeFloat16Vector     = "float16_vector"
+	columnVectorIndexStateLogicalTypeBFloat16Vector    = "bfloat16_vector"
+	columnVectorIndexStateLogicalTypeBytes             = "bytes"
+	columnVectorIndexStateLogicalTypeByteVector        = "byte_vector"
+	columnVectorIndexStateLogicalTypePackedBitVector   = "packed_bit_vector"
+	columnVectorIndexStateLogicalTypePackedUint4Vector = "packed_uint4_vector"
+	columnVectorIndexStateLogicalTypeScalarU8Alpha     = "scalar_u8_alpha"
+	columnVectorIndexStateLogicalTypeSearchPack        = "hnsw_search_pack"
+	columnVectorIndexStateEncodingRawUint32List        = "raw_uint32_offsets_list"
+	columnVectorIndexStateEncodingRawInt64             = "raw_int64"
+	columnVectorIndexStateEncodingRawFloat32           = "raw_float32"
+	columnVectorIndexStateEncodingRawFloat32Vector     = "raw_float32_vector"
+	columnVectorIndexStateEncodingRawFloat16Vector     = "raw_float16_vector"
+	columnVectorIndexStateEncodingRawBFloat16Vector    = "raw_bfloat16_vector"
+	columnVectorIndexStateEncodingRawBytesOffsets      = "raw_bytes_offsets"
+	columnVectorIndexStateEncodingRawFixedBytes        = "raw_fixed_bytes"
+	columnVectorIndexStateEncodingRawPackedBitVector   = "raw_packed_bit_vector"
+	columnVectorIndexStateEncodingRawPackedUint4Vector = "raw_packed_uint4_vector"
+	columnVectorIndexStateEncodingRawFloat32Uint32     = "raw_float32_uint32"
+	columnVectorIndexStateEncodingHNSWSearchPackV1     = "hnsw_search_pack_v1"
+	columnVectorIndexStateEncodingHNSWSearchPackV2     = "hnsw_topology_pack_v2"
 )
 
 var columnVectorIndexStateRecordPrefixBytes = []byte(columnVectorIndexStateRecordPrefix)
@@ -443,7 +445,7 @@ func validateColumnVectorIndexStateAssetSnapshot(snapshot columnVectorIndexState
 	}
 	if asset.Role == columnVectorIndexStateAssetRoleQuantizedCodes {
 		if !columnVectorIndexStateQuantizedAssetTypeEncodingKnown(asset.LogicalType, asset.PhysicalEncoding) {
-			return fmt.Errorf("role=%q type/encoding=(%q,%q) want one of (%q,%q), (%q,%q), (%q,%q), (%q,%q)", asset.Role, asset.LogicalType, asset.PhysicalEncoding, columnVectorIndexStateLogicalTypeByteVector, columnVectorIndexStateEncodingRawFixedBytes, columnVectorIndexStateLogicalTypePackedBitVector, columnVectorIndexStateEncodingRawPackedBitVector, columnVectorIndexStateLogicalTypeFloat16Vector, columnVectorIndexStateEncodingRawFloat16Vector, columnVectorIndexStateLogicalTypeBFloat16Vector, columnVectorIndexStateEncodingRawBFloat16Vector)
+			return fmt.Errorf("role=%q type/encoding=(%q,%q) want one of (%q,%q), (%q,%q), (%q,%q), (%q,%q), (%q,%q)", asset.Role, asset.LogicalType, asset.PhysicalEncoding, columnVectorIndexStateLogicalTypeByteVector, columnVectorIndexStateEncodingRawFixedBytes, columnVectorIndexStateLogicalTypePackedBitVector, columnVectorIndexStateEncodingRawPackedBitVector, columnVectorIndexStateLogicalTypePackedUint4Vector, columnVectorIndexStateEncodingRawPackedUint4Vector, columnVectorIndexStateLogicalTypeFloat16Vector, columnVectorIndexStateEncodingRawFloat16Vector, columnVectorIndexStateLogicalTypeBFloat16Vector, columnVectorIndexStateEncodingRawBFloat16Vector)
 		}
 	} else if asset.Role == columnVectorIndexStateAssetRoleHNSWSearchPack {
 		if asset.LogicalType != columnVectorIndexStateLogicalTypeSearchPack || (asset.PhysicalEncoding != columnVectorIndexStateEncodingHNSWSearchPackV1 && asset.PhysicalEncoding != columnVectorIndexStateEncodingHNSWSearchPackV2) {
@@ -491,6 +493,7 @@ func validateColumnVectorIndexStateAssetSnapshot(snapshot columnVectorIndexState
 func columnVectorIndexStateQuantizedAssetTypeEncodingKnown(logicalType, physicalEncoding string) bool {
 	return (logicalType == columnVectorIndexStateLogicalTypeByteVector && physicalEncoding == columnVectorIndexStateEncodingRawFixedBytes) ||
 		(logicalType == columnVectorIndexStateLogicalTypePackedBitVector && physicalEncoding == columnVectorIndexStateEncodingRawPackedBitVector) ||
+		(logicalType == columnVectorIndexStateLogicalTypePackedUint4Vector && physicalEncoding == columnVectorIndexStateEncodingRawPackedUint4Vector) ||
 		(logicalType == columnVectorIndexStateLogicalTypeFloat16Vector && physicalEncoding == columnVectorIndexStateEncodingRawFloat16Vector) ||
 		(logicalType == columnVectorIndexStateLogicalTypeBFloat16Vector && physicalEncoding == columnVectorIndexStateEncodingRawBFloat16Vector)
 }

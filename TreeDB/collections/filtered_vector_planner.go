@@ -917,6 +917,9 @@ func (c *Collection) searchVectorIndexFilteredUnchecked(ctx context.Context, opt
 			} else if fp8Pack, ok := collectionFP8E4M3PreparedTraversalPackForReader(qView.reader, so.QueryMode, so.StatsMode, so.QuantizedIndexName); ok {
 				usedOnlinePreparedQuantizedPack = true
 				return qView.reader.SearchCosineFP8E4M3PreparedTraversal(fp8Pack, opts.Query, so, &scratch)
+			} else if sq4Pack, ok := collectionSQ4PreparedTraversalPackForReader(qView.reader, so.QueryMode, so.StatsMode, so.QuantizedIndexName); ok {
+				usedOnlinePreparedQuantizedPack = true
+				return qView.reader.SearchCosineSQ4PreparedTraversal(sq4Pack, opts.Query, so, &scratch)
 			} else if qView.reader.rabitqHNSWSearchPackPreparedRouteEligible(so.QueryMode, so.QuantizedIndexName, so.StatsMode) {
 				usedOnlinePreparedQuantizedPack = true
 				return qView.reader.searchRabitQCosinePreparedHNSWPack(opts.Query, so, &scratch)
@@ -1505,6 +1508,9 @@ func (s *VectorIndexSearcher) SearchFiltered(ctx context.Context, opts VectorInd
 			} else if fp8Pack, ok := collectionFP8E4M3PreparedTraversalPackForReader(s.reader, so.QueryMode, so.StatsMode, so.QuantizedIndexName); ok {
 				usedPreparedQuantizedPack = true
 				return s.reader.SearchCosineFP8E4M3PreparedTraversal(fp8Pack, opts.Query, so, &s.scratch)
+			} else if sq4Pack, ok := collectionSQ4PreparedTraversalPackForReader(s.reader, so.QueryMode, so.StatsMode, so.QuantizedIndexName); ok {
+				usedPreparedQuantizedPack = true
+				return s.reader.SearchCosineSQ4PreparedTraversal(sq4Pack, opts.Query, so, &s.scratch)
 			} else if s.reader.rabitqHNSWSearchPackPreparedRouteEligible(so.QueryMode, so.QuantizedIndexName, so.StatsMode) {
 				usedPreparedQuantizedPack = true
 				return s.reader.searchRabitQCosinePreparedHNSWPack(opts.Query, so, &s.scratch)

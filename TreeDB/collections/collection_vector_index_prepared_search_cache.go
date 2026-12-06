@@ -717,7 +717,7 @@ func promoteCollectionVectorIndexPreparedScalarU8QuantizedAssets(reader *columnV
 }
 
 func collectionVectorIndexPreparedQuantizedAssetShareable(status columnVectorGraphQuantizedAssetLoadStatus) bool {
-	return (status.Definition.Codec == QuantizedVectorCodecScalarU8 || status.Definition.Codec == QuantizedVectorCodecFloat16 || status.Definition.Codec == QuantizedVectorCodecBFloat16 || status.Definition.Codec == QuantizedVectorCodecFP8E4M3) && status.Prepared != nil && status.Err == nil && status.resource != nil
+	return (status.Definition.Codec == QuantizedVectorCodecScalarU8 || status.Definition.Codec == QuantizedVectorCodecFloat16 || status.Definition.Codec == QuantizedVectorCodecBFloat16 || status.Definition.Codec == QuantizedVectorCodecFP8E4M3 || status.Definition.Codec == QuantizedVectorCodecSQ4) && status.Prepared != nil && status.Err == nil && status.resource != nil
 }
 
 func (p *collectionVectorIndexPreparedSearch) hasSharedQuantizedAsset(name string) bool {
@@ -995,6 +995,10 @@ func (p *collectionVectorIndexPreparedSearch) SearchQuantizedWithBuffer(opts Vec
 		p.routeStats.apply(&response.Stats)
 	} else if pack, ok := collectionFP8E4M3PreparedTraversalPackForReader(reader, queryMode, statsMode, opts.QuantizedIndexName); ok {
 		results, searchStats, err = reader.SearchCosineFP8E4M3PreparedTraversal(pack, opts.Query, searchOpts, &buffer.searchScratch)
+		response.Stats = vectorIndexSearchStatsFromInternal(searchStats, columnPhysicalRowReaderStats{})
+		p.routeStats.apply(&response.Stats)
+	} else if pack, ok := collectionSQ4PreparedTraversalPackForReader(reader, queryMode, statsMode, opts.QuantizedIndexName); ok {
+		results, searchStats, err = reader.SearchCosineSQ4PreparedTraversal(pack, opts.Query, searchOpts, &buffer.searchScratch)
 		response.Stats = vectorIndexSearchStatsFromInternal(searchStats, columnPhysicalRowReaderStats{})
 		p.routeStats.apply(&response.Stats)
 	} else if reader.rabitqHNSWSearchPackPreparedRouteEligible(queryMode, opts.QuantizedIndexName, statsMode) {

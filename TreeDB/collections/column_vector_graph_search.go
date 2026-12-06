@@ -1179,6 +1179,7 @@ type columnVectorGraphNativeSearchScratch struct {
 	preparedScalarU8Plane        columnHNSWPreparedScalarU8ScorePlane
 	preparedHalfPrecisionPlane   columnHNSWPreparedHalfPrecisionScorePlane
 	preparedFP8E4M3Plane         columnHNSWPreparedFP8E4M3ScorePlane
+	preparedSQ4Plane             columnHNSWPreparedSQ4ScorePlane
 	// typedScalarU8Plane is reused by the private typed-graph scalar-u8
 	// candidate collector. Keeping the adapter in caller scratch avoids a
 	// per-query interface escape while the immutable prepared scalar plane stays
