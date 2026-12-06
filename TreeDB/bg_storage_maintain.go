@@ -687,11 +687,11 @@ func (w *bgStorageMaintainWorker) runOnceMode(ctx context.Context, db *DB, auton
 		}
 	}
 	if err != nil {
-		// Under continuous writes, planning audits can repeatedly fail with
-		// ErrCompactStorageAuditStale. Rather than starving compaction forever,
-		// fall back directly to CompactStorageFull (which owns internal fencing
-		// and revalidation) on autonomous runs.
-		if autonomous && errors.Is(err, ErrCompactStorageAuditStale) {
+		// Under continuous writes (backlog > 0 after deferral ceiling bypass),
+		// planning audits can repeatedly fail with ErrCompactStorageAuditStale.
+		// Rather than starving compaction forever, fall back directly to
+		// CompactStorageFull (which owns internal fencing and revalidation).
+		if autonomous && backlog > 0 && errors.Is(err, ErrCompactStorageAuditStale) {
 			return w.runFallbackFullCompactionOnStalePlan(runCtx, db, now, beforeFgBytes)
 		}
 		w.runs.Add(1)
