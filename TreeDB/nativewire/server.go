@@ -203,6 +203,7 @@ type connState struct {
 	updateFields      []collections.BSONSetField
 	vectorQuery       []float32
 	vectorPinned      *public.PinnedSearchSnapshotV1
+	txnWatch          *connTxnWatchState
 	denseFilter       documentservice.Filter
 	denseFilters      []documentservice.Filter
 	denseMeta         []byte
@@ -568,6 +569,7 @@ func (s *Server) serveRegisteredConn(ctx context.Context, conn net.Conn) error {
 	state := &connState{id: uint64(s.nextConn.Add(1))}
 	defer s.killCursorsForOwner(state.id)
 	defer state.closeVectorPinned()
+	defer state.closeTxnAndWatchState()
 	done := make(chan struct{})
 	defer close(done)
 	go func() {
@@ -946,6 +948,7 @@ func (s *Server) handleRequest(ctx context.Context, w io.Writer, state *connStat
 		cmd.Header.ID == iwire.CommandCountDocuments ||
 		cmd.Header.ID == iwire.CommandDistinct ||
 		cmd.Header.ID == iwire.CommandEndRetrySessions ||
+		isTxnOrWatchCommand(cmd.Header.ID) ||
 		(cmd.Header.ID == iwire.CommandGetMany && cmd.Header.Version == 2)) {
 		err = protocolError(iwire.ErrUnsupportedFeature, "local-only command is unavailable through cluster submission")
 	} else if s.clusterSubmitter != nil && cmd.Schema.Kind == iwire.CommandKindMutation && cmd.Header.ID != iwire.CommandVectorInsert && cmd.Header.ID != iwire.CommandVectorReplace && cmd.Header.ID != iwire.CommandVectorDelete {
@@ -1031,6 +1034,17 @@ func (s *Server) handleRequest(ctx context.Context, w io.Writer, state *connStat
 			responseBodySet = true
 		case iwire.CommandEndRetrySessions:
 			responseBody, err = s.handleEndRetrySessions(state, cmd.Known)
+			responseBodySet = true
+		case iwire.CommandBeginTxn,
+			iwire.CommandTxnGet,
+			iwire.CommandTxnPut,
+			iwire.CommandTxnDelete,
+			iwire.CommandTxnCommit,
+			iwire.CommandTxnAbort,
+			iwire.CommandWatchOpen,
+			iwire.CommandWatchNext,
+			iwire.CommandWatchClose:
+			responseBody, err = s.handleTxnOrWatchCommand(ctx, state, cmd.Header.ID, cmd.Known)
 			responseBodySet = true
 		case iwire.CommandDenseVectorSearch:
 			responseBody, err = s.handleVersionedDenseVectorSearch(ctx, state, cmd.Header.Version, cmd.Known, state.responseScratch())
