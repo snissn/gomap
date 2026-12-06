@@ -331,7 +331,7 @@ func (r *columnVectorGraphPhysicalRowReader) populateScalarU8PreparedTraversalSe
 // scoreAllowedOrdinalsScalarU8 scores a pre-filtered slice of allowed ordinals
 // directly against the prepared scalar_u8 code table (4x smaller than FP32)
 // using AVX2/NEON raw-dot tiles, then optionally reranks the top shortlist with
-// exact FP32 cosine distances from the prepared search pack.
+// exact FP32 metric distances from the prepared search pack.
 func (r *columnVectorGraphPhysicalRowReader) scoreAllowedOrdinalsScalarU8(
 	ctx context.Context,
 	pack *columnHNSWSearchPackPreparedView,
@@ -399,7 +399,7 @@ func (r *columnVectorGraphPhysicalRowReader) scoreAllowedOrdinalsScalarU8(
 			limit = len(ordinals)
 		}
 	}
-	queryInvNorm, err := columnVectorGraphInvNorm(query)
+	queryInvNorm, err := columnVectorGraphInvNormForMetric(r.def.Metric, query)
 	if err != nil {
 		return nil, setupStats, err
 	}
@@ -435,8 +435,8 @@ func (r *columnVectorGraphPhysicalRowReader) scoreAllowedOrdinalsScalarU8(
 
 	var tileBuf [filteredVectorExactScoreTileSize]uint32
 	rowCountU32 := uint32(rowCount)
-	useCalibratedFloat := scorer.alphaLookup != nil
-	if useCalibratedFloat {
+	useFloatScore := scorer.alphaLookup != nil || r.def.Metric != VectorMetricCosine
+	if useFloatScore {
 		var scoreBuf [filteredVectorExactScoreTileSize]float64
 		for start := 0; start < len(ordinals); start += filteredVectorExactScoreTileSize {
 			if err := ctx.Err(); err != nil {
@@ -502,7 +502,7 @@ func (r *columnVectorGraphPhysicalRowReader) scoreAllowedOrdinalsScalarU8(
 	columnVectorGraphApplyQuantizedPreparedTraversalSetupStats(&stats, setupStats)
 	r.populateScalarU8PreparedTraversalSearchStats(&stats)
 
-	if useCalibratedFloat {
+	if useFloatScore {
 		if len(scratch.top) == 0 {
 			return nil, stats, nil
 		}

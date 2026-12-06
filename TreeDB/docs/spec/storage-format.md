@@ -353,11 +353,18 @@ normalized-vector row asset. Versions 1 through 3 retain the legacy
 embedded-vector layouts.
 
 `hnsw_search_pack_v1` header metric codes at offset 48 support three float32
-vector metrics: `1` (`cosine_normalized_dot`, storing unit-normalized vectors),
-`2` (`l2`, storing raw float32 vectors scored by negative squared L2 distance),
-and `3` (`inner_product`, storing raw float32 vectors scored by inner product).
-The `cosine_normalized_f32_v1` representation and derived quantized score planes
-remain restricted to metric `1` (`cosine`).
+vector metrics: `1` (`cosine_normalized_dot`, persisting unit-normalized FP32
+vectors), `2` (`l2`, persisting raw unnormalized FP32 vectors scored by
+negative squared L2 distance), and `3` (`inner_product`, persisting raw
+unnormalized FP32 vectors scored by inner product). The
+`cosine_normalized_f32_v1` representation remains restricted to metric `1`
+(`cosine`). Derived quantized score planes (`scalar_u8`, `rabitq_1bit`,
+`brq_1bit`) support `Cosine`, `InnerProduct`, and `L2`: quantized codes store
+unit-direction representations while `inv_norm_by_ordinal` persists true
+reciprocal L2 norms (`1 / ||v||`, with `0` as the zero-vector sentinel). For
+`Cosine`, `quantized_only` performs zero norm reads; for `InnerProduct` and
+`L2`, quantized scoring reads `inv_norm_by_ordinal` for norm decomposition
+(`||q||*||v||*c_hat` and `-max(0, ||q||^2 + ||v||^2 - 2*||q||*||v||*c_hat)`).
 
 For M3 bounded-overlap manifests, the canonical balance-policy grammar is
 `m3_bounded_overlap_v1:capacity=<u64>,budget=<u64>,realized=<u64>,unspent=<u64>`
@@ -3236,7 +3243,9 @@ readers validate the declared and Snappy decoded lengths before allocation.
 The logical record stores index identity, row count, base manifest identity,
 expected adjacency layer count, and typed-column asset refs by logical type plus
 physical encoding. Its asset roles include adjacency (`uint32_list` over
-`raw_uint32_offsets_list`), inverse norms (`float32` over `raw_float32`),
+`raw_uint32_offsets_list`), inverse norms (`float32` over `raw_float32`,
+persisting true reciprocal L2 norms `1 / ||v||` in `inv_norm_by_ordinal` across
+`Cosine`, `InnerProduct`, and `L2`, with `0` as the zero-vector sentinel),
 optional normalized vectors (`float32_vector` over `raw_float32_vector`), row
 references (`int64` over `raw_int64`), exact returned document IDs (`bytes`
 over `raw_bytes_offsets`), quantized code assets (`quantized_codes` role), and

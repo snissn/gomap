@@ -1,6 +1,7 @@
 package collections
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"math"
@@ -603,6 +604,166 @@ func TestQuantizedMetricParityFilteredOnlineDeltaAndReopen(t *testing.T) {
 					} else if !foundDeltaTop {
 						t.Fatalf("reopened search codec=%s mode=%s top-%d=%v missing doc-delta-top", qDef.Name, mode, topK, resp.Results)
 					}
+				}
+			}
+		})
+	}
+}
+
+func TestQuantizedMetricParityFilteredExactBitmapScalarU8(t *testing.T) {
+	const (
+		dims = 64
+		rows = 120
+		topK = 5
+	)
+	ctx := context.Background()
+
+	// Verify our variable-norm "even" subset yields genuinely distinct top-K
+	// rankings across Cosine, InnerProduct, and L2 so cosine-only rawDot scoring
+	// cannot accidentally pass for InnerProduct or L2.
+	nonZeroDocs, sampleQueries := makeMetricParityDataset(dims, rows, false)
+	cosEvenGT := groundTruthTopK(VectorMetricCosine, nonZeroDocs, sampleQueries[0], topK, "even")
+	dotEvenGT := groundTruthTopK(VectorMetricInnerProduct, nonZeroDocs, sampleQueries[0], topK, "even")
+	l2EvenGT := groundTruthTopK(VectorMetricL2, nonZeroDocs, sampleQueries[0], topK, "even")
+	if recallAtK(cosEvenGT, dotEvenGT) >= 0.8 || recallAtK(cosEvenGT, l2EvenGT) >= 0.8 {
+		t.Fatalf("even filtered subset must separate Cosine from Dot/L2: cos-vs-dot=%.2f cos-vs-l2=%.2f",
+			recallAtK(cosEvenGT, dotEvenGT), recallAtK(cosEvenGT, l2EvenGT))
+	}
+
+	metrics := []struct {
+		name        string
+		metric      VectorMetric
+		includeZero bool
+	}{
+		{name: "cosine", metric: VectorMetricCosine, includeZero: false},
+		{name: "inner_product", metric: VectorMetricInnerProduct, includeZero: true},
+		{name: "l2", metric: VectorMetricL2, includeZero: true},
+	}
+
+	for _, mc := range metrics {
+		t.Run(mc.name, func(t *testing.T) {
+			docs, qs := makeMetricParityDataset(dims, rows, mc.includeZero)
+			docVecs := make(map[string][]float32, len(docs))
+			evenIDs := make([][]byte, 0, len(docs)/2)
+			for _, d := range docs {
+				docVecs[d.id] = d.vector
+				if d.group == "even" {
+					evenIDs = append(evenIDs, []byte(d.id))
+				}
+			}
+			db, col, _ := openMetricParityCollection(t, t.TempDir(), mc.metric, dims, docs)
+			defer db.Close()
+
+			searcher, err := col.OpenVectorIndexSearcher(VectorIndexSearcherOptions{IndexName: "emb"})
+			if err != nil {
+				t.Fatalf("OpenVectorIndexSearcher: %v", err)
+			}
+			defer searcher.Close()
+
+			allowedEven := NewSortedDocIDSet(evenIDs)
+			ordFilter, err := searcher.CompileOrdinalFilter(allowedEven)
+			if err != nil {
+				t.Fatalf("CompileOrdinalFilter: %v", err)
+			}
+			if ordFilter.EligibleCount() != len(evenIDs) {
+				t.Fatalf("EligibleCount=%d want %d", ordFilter.EligibleCount(), len(evenIDs))
+			}
+
+			for _, qIndexName := range []string{"q_u8", "q_u8_alpha"} {
+				for _, mode := range []VectorIndexQueryMode{VectorIndexQueryModeQuantizedOnly, VectorIndexQueryModeQuantizedRerank} {
+					t.Run(fmt.Sprintf("%s_%s", qIndexName, mode), func(t *testing.T) {
+						rerankCandidates := 0
+						if mode == VectorIndexQueryModeQuantizedRerank {
+							// Keep rerankCandidates strictly below EligibleCount (60) so
+							// SearchFiltered takes scoreAllowedOrdinalsScalarU8 instead of
+							// bypassing directly to exact FP32 scoring.
+							rerankCandidates = 16
+						}
+						var recallSum float64
+						for qi, q := range qs {
+							gt := groundTruthTopK(mc.metric, docs, q, topK, "even")
+							resp, err := searcher.SearchFiltered(ctx, VectorIndexSearcherSearchOptions{
+								Query:                     q,
+								TopK:                      topK,
+								EfSearch:                  16,
+								QueryMode:                 mode,
+								QuantizedIndexName:        qIndexName,
+								QuantizedRerankCandidates: rerankCandidates,
+							}, ordFilter)
+							if err != nil {
+								t.Fatalf("SearchFiltered q=%d: %v", qi, err)
+							}
+							if resp.Stats.FilteredRoute != FilteredVectorRouteExactBitmap {
+								t.Fatalf("q=%d route=%q want %q", qi, resp.Stats.FilteredRoute, FilteredVectorRouteExactBitmap)
+							}
+							if resp.Stats.QuantizedScorerActive == 0 {
+								t.Fatalf("q=%d expected QuantizedScorerActive=1, stats=%+v", qi, resp.Stats)
+							}
+							if len(resp.Results) != topK {
+								t.Fatalf("q=%d got %d results want %d", qi, len(resp.Results), topK)
+							}
+							for ri, res := range resp.Results {
+								if !sortedDocIDSetContains(allowedEven, res.ID) {
+									t.Fatalf("q=%d returned disallowed doc %q", qi, string(res.ID))
+								}
+								if ri > 0 && res.Score > resp.Results[ri-1].Score+1e-9 {
+									t.Fatalf("q=%d results not sorted descending: [%d]=%v > [%d]=%v", qi, ri, res.Score, ri-1, resp.Results[ri-1].Score)
+								}
+								exactScore := exactMetricScoreForParityTest(mc.metric, q, docVecs[string(res.ID)])
+								if mode == VectorIndexQueryModeQuantizedRerank {
+									if math.Abs(res.Score-exactScore) > 1e-3 {
+										t.Fatalf("q=%d rank=%d id=%s rerank score=%v want exact %v", qi, ri, string(res.ID), res.Score, exactScore)
+									}
+								} else if mc.metric == VectorMetricL2 && res.Score > 1e-6 {
+									t.Fatalf("q=%d rank=%d id=%s L2 quantized_only score=%v must be <= 0", qi, ri, string(res.ID), res.Score)
+								}
+							}
+							recallSum += recallAtK(resp.Results, gt)
+						}
+						avgRecall := recallSum / float64(len(qs))
+						if avgRecall < 0.90 {
+							t.Fatalf("metric=%v index=%s mode=%s exact_bitmap avgRecall@%d=%.3f < 0.90", mc.metric, qIndexName, mode, topK, avgRecall)
+						}
+
+						// Zero-query edge case on FilteredVectorRouteExactBitmap:
+						// allowed and exact for L2/InnerProduct, rejected for Cosine.
+						zeroQ := make([]float32, dims)
+						zResp, zErr := searcher.SearchFiltered(ctx, VectorIndexSearcherSearchOptions{
+							Query:                     zeroQ,
+							TopK:                      topK,
+							EfSearch:                  16,
+							QueryMode:                 mode,
+							QuantizedIndexName:        qIndexName,
+							QuantizedRerankCandidates: rerankCandidates,
+						}, ordFilter)
+						if mc.metric == VectorMetricCosine {
+							if zErr == nil {
+								t.Fatalf("expected zero query to fail for cosine on exact_bitmap")
+							}
+						} else {
+							if zErr != nil {
+								t.Fatalf("zero query exact_bitmap failed for metric=%v: %v", mc.metric, zErr)
+							}
+							if zResp.Stats.FilteredRoute != FilteredVectorRouteExactBitmap {
+								t.Fatalf("zero query route=%q want %q", zResp.Stats.FilteredRoute, FilteredVectorRouteExactBitmap)
+							}
+							if len(zResp.Results) != topK {
+								t.Fatalf("zero query got %d results want %d", len(zResp.Results), topK)
+							}
+							if mc.metric == VectorMetricL2 {
+								if string(zResp.Results[0].ID) != "doc-0000" || math.Abs(zResp.Results[0].Score) > 1e-6 {
+									t.Fatalf("zero query L2 exact_bitmap top-1=(%s,%v) want (doc-0000,0)", string(zResp.Results[0].ID), zResp.Results[0].Score)
+								}
+							}
+							if mc.metric == VectorMetricInnerProduct {
+								for _, r := range zResp.Results {
+									if math.Abs(r.Score) > 1e-6 {
+										t.Fatalf("zero query InnerProduct exact_bitmap score=%v want 0", r.Score)
+									}
+								}
+							}
+						}
+					})
 				}
 			}
 		})

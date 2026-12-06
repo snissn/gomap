@@ -109,7 +109,7 @@ Defined v1 roles and type contracts are:
 | Role | Logical type | Physical encoding | Owner |
 | --- | --- | --- | --- |
 | `adjacency` | `uint32_list` | `raw_uint32_offsets_list` | HNSW adjacency consumers (#1987/#1988). |
-| `inverse_norm` | `float32` | `raw_float32` | cosine inverse norms (#1992). |
+| `inverse_norm` | `float32` | `raw_float32` | true reciprocal L2 norms (`1 / ||v||`, `0` zero-vector sentinel) in `inv_norm_by_ordinal` across `Cosine`, `InnerProduct`, and `L2` (#1992, #6499). |
 | `normalized_vectors` | `float32_vector` | `raw_float32_vector` | optional derived normalized vectors (#1977). |
 | `row_refs` | `int64` | `raw_int64` | ordinal-to-base-row `DocumentRowRef` coordinates (#1993). |
 | `document_ids` | `bytes` | `raw_bytes_offsets` | ordinal-to-exact returned document ID bytes (#2013). |
@@ -125,7 +125,15 @@ uses one `document_ids` asset with one opaque byte value per graph ordinal.
 Quantized-code state uses one `quantized_codes` asset per declared quantized
 index, distinguished by asset id (`quantized/<name>/codes` for legacy scalar_u8,
 codec-specific ids for packed codecs, or config-hashed scalar_u8 ids for
-calibrated scalar_u8). Calibrated scalar_u8 `per_granule_alpha` state also
+calibrated scalar_u8). Derived quantized score planes (`scalar_u8`,
+`rabitq_1bit`, `brq_1bit`) support `Cosine`, `InnerProduct`, and `L2`:
+`inv_norm_by_ordinal` persists true reciprocal L2 norms (`1 / ||v||`) with `0`
+as the zero-vector sentinel across all three metrics, and `hnsw_search_pack_v1`
+persists unit-normalized FP32 vectors for `Cosine` and raw unnormalized FP32
+vectors for `InnerProduct` and `L2`. For `Cosine`, `quantized_only` performs
+zero norm reads; for `InnerProduct` and `L2`, quantized scoring reads
+`inv_norm_by_ordinal` for norm decomposition (`||q||*||v||*c_hat` and
+`-max(0, ||q||^2 + ||v||^2 - 2*||q||*||v||*c_hat)`). Calibrated scalar_u8 `per_granule_alpha` state also
 requires a sibling `quantized_alpha` asset with one `float32` alpha and one
 `uint32` row count per storage-layout granule; row counts must sum to the graph
 row count. Legacy #1926 scalar_u8 slices use prepared code state for explicit
