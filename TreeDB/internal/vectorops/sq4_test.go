@@ -225,6 +225,117 @@ func BenchmarkFastScanSQ4Block32(b *testing.B) {
 	}
 }
 
+func TestSQ4DotAndL2SIMDvsScalarParity(t *testing.T) {
+	rng := rand.New(rand.NewSource(652902))
+	dimsList := []int{0, 1, 2, 3, 7, 8, 15, 16, 31, 32, 64, 127, 128, 768, 1536}
+	for _, dims := range dimsList {
+		query := make([]float32, dims)
+		var qSum float64
+		for i := range query {
+			query[i] = float32(rng.NormFloat64() * 3.5)
+			qSum += float64(query[i])
+		}
+
+		var codes [4][]byte
+		var scales [4]float64
+		for r := 0; r < 4; r++ {
+			v := make([]float32, dims)
+			switch r {
+			case 0:
+				// Normal Gaussian vector
+				for i := range v {
+					v[i] = float32(rng.NormFloat64())
+				}
+			case 1:
+				// Zero vector (scale == 0)
+			case 2:
+				// All-negative vector
+				for i := range v {
+					v[i] = -float32(rng.Float64()*10.0 + 0.1)
+				}
+			case 3:
+				// Alternating extremes (nibbles 0 and 14)
+				for i := range v {
+					if i&1 == 0 {
+						v[i] = 7.0
+					} else {
+						v[i] = -7.0
+					}
+				}
+			}
+			codes[r] = make([]byte, SQ4PackedBytes(dims))
+			scales[r] = float64(Float32ToSQ4(codes[r], v))
+
+			gotDot := DotSQ4Float32(codes[r], dims, query, qSum)
+			wantDot := dotSQ4Float32Scalar(codes[r], dims, query, qSum)
+			if math.Abs(gotDot-wantDot) > 1e-9*(1+math.Abs(wantDot)) {
+				t.Fatalf("dims=%d row=%d DotSQ4Float32 SIMD=%v scalar=%v", dims, r, gotDot, wantDot)
+			}
+
+			gotL2 := L2SquaredSQ4Float32(codes[r], dims, scales[r], query)
+			wantL2 := l2SquaredSQ4Float32Scalar(codes[r], dims, scales[r], query)
+			if math.Abs(gotL2-wantL2) > 1e-9*(1+math.Abs(wantL2)) {
+				t.Fatalf("dims=%d row=%d L2SquaredSQ4Float32 SIMD=%v scalar=%v", dims, r, gotL2, wantL2)
+			}
+		}
+
+		gotBatchDot := DotSQ4Float32Batch4(codes[0], codes[1], codes[2], codes[3], dims, query)
+		wantBatchDot := dotSQ4Float32Batch4Scalar(codes[0], codes[1], codes[2], codes[3], dims, query)
+		gotBatchL2 := L2SquaredSQ4Float32Batch4(codes[0], codes[1], codes[2], codes[3], dims, scales[0], scales[1], scales[2], scales[3], query)
+		wantBatchL2 := l2SquaredSQ4Float32Batch4Scalar(codes[0], codes[1], codes[2], codes[3], dims, scales[0], scales[1], scales[2], scales[3], query)
+		for r := 0; r < 4; r++ {
+			if math.Abs(gotBatchDot[r]-wantBatchDot[r]) > 1e-9*(1+math.Abs(wantBatchDot[r])) {
+				t.Fatalf("dims=%d row=%d DotSQ4Float32Batch4 SIMD=%v scalar=%v", dims, r, gotBatchDot[r], wantBatchDot[r])
+			}
+			if math.Abs(gotBatchL2[r]-wantBatchL2[r]) > 1e-9*(1+math.Abs(wantBatchL2[r])) {
+				t.Fatalf("dims=%d row=%d L2SquaredSQ4Float32Batch4 SIMD=%v scalar=%v", dims, r, gotBatchL2[r], wantBatchL2[r])
+			}
+		}
+	}
+}
+
+func TestSQ4DotAndL2ZeroAllocs(t *testing.T) {
+	const dims = 768
+	rng := rand.New(rand.NewSource(777))
+	query := make([]float32, dims)
+	var qSum float64
+	for i := range query {
+		query[i] = float32(rng.NormFloat64())
+		qSum += float64(query[i])
+	}
+	var codes [4][]byte
+	var scales [4]float64
+	for r := 0; r < 4; r++ {
+		vec := make([]float32, dims)
+		for i := range vec {
+			vec[i] = float32(rng.NormFloat64())
+		}
+		codes[r] = make([]byte, SQ4PackedBytes(dims))
+		scales[r] = float64(Float32ToSQ4(codes[r], vec))
+	}
+
+	if allocs := testing.AllocsPerRun(200, func() {
+		_ = DotSQ4Float32(codes[0], dims, query, qSum)
+	}); allocs != 0 {
+		t.Fatalf("DotSQ4Float32 allocs/op=%v want 0", allocs)
+	}
+	if allocs := testing.AllocsPerRun(200, func() {
+		_ = DotSQ4Float32Batch4(codes[0], codes[1], codes[2], codes[3], dims, query)
+	}); allocs != 0 {
+		t.Fatalf("DotSQ4Float32Batch4 allocs/op=%v want 0", allocs)
+	}
+	if allocs := testing.AllocsPerRun(200, func() {
+		_ = L2SquaredSQ4Float32(codes[0], dims, scales[0], query)
+	}); allocs != 0 {
+		t.Fatalf("L2SquaredSQ4Float32 allocs/op=%v want 0", allocs)
+	}
+	if allocs := testing.AllocsPerRun(200, func() {
+		_ = L2SquaredSQ4Float32Batch4(codes[0], codes[1], codes[2], codes[3], dims, scales[0], scales[1], scales[2], scales[3], query)
+	}); allocs != 0 {
+		t.Fatalf("L2SquaredSQ4Float32Batch4 allocs/op=%v want 0", allocs)
+	}
+}
+
 func BenchmarkDotSQ4Float32(b *testing.B) {
 	rng := rand.New(rand.NewSource(101))
 	for _, dims := range []int{128, 384, 768} {
@@ -235,13 +346,14 @@ func BenchmarkDotSQ4Float32(b *testing.B) {
 			qSum += float64(query[i])
 		}
 		var codes [4][]byte
+		var scales [4]float64
 		for r := 0; r < 4; r++ {
 			vec := make([]float32, dims)
 			for i := range vec {
 				vec[i] = float32(rng.NormFloat64())
 			}
 			codes[r] = make([]byte, SQ4PackedBytes(dims))
-			Float32ToSQ4(codes[r], vec)
+			scales[r] = float64(Float32ToSQ4(codes[r], vec))
 		}
 		b.Run(fmt.Sprintf("dims=%d/Single", dims), func(b *testing.B) {
 			var sink float64
@@ -254,12 +366,58 @@ func BenchmarkDotSQ4Float32(b *testing.B) {
 				b.Fatal(sink)
 			}
 		})
+		b.Run(fmt.Sprintf("dims=%d/SingleScalar", dims), func(b *testing.B) {
+			var sink float64
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				sink += dotSQ4Float32Scalar(codes[0], dims, query, qSum)
+			}
+			if sink == math.MaxFloat64 {
+				b.Fatal(sink)
+			}
+		})
 		b.Run(fmt.Sprintf("dims=%d/Batch4", dims), func(b *testing.B) {
 			var sink float64
 			b.ReportAllocs()
 			b.ResetTimer()
 			for i := 0; i < b.N; i++ {
 				res := DotSQ4Float32Batch4(codes[0], codes[1], codes[2], codes[3], dims, query)
+				sink += res[0] + res[1] + res[2] + res[3]
+			}
+			if sink == math.MaxFloat64 {
+				b.Fatal(sink)
+			}
+		})
+		b.Run(fmt.Sprintf("dims=%d/Batch4Scalar", dims), func(b *testing.B) {
+			var sink float64
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				res := dotSQ4Float32Batch4Scalar(codes[0], codes[1], codes[2], codes[3], dims, query)
+				sink += res[0] + res[1] + res[2] + res[3]
+			}
+			if sink == math.MaxFloat64 {
+				b.Fatal(sink)
+			}
+		})
+		b.Run(fmt.Sprintf("dims=%d/L2Single", dims), func(b *testing.B) {
+			var sink float64
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				sink += L2SquaredSQ4Float32(codes[0], dims, scales[0], query)
+			}
+			if sink == math.MaxFloat64 {
+				b.Fatal(sink)
+			}
+		})
+		b.Run(fmt.Sprintf("dims=%d/L2Batch4", dims), func(b *testing.B) {
+			var sink float64
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				res := L2SquaredSQ4Float32Batch4(codes[0], codes[1], codes[2], codes[3], dims, scales[0], scales[1], scales[2], scales[3], query)
 				sink += res[0] + res[1] + res[2] + res[3]
 			}
 			if sink == math.MaxFloat64 {

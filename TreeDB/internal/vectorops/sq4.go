@@ -111,6 +111,14 @@ func DotSQ4Float32(code []byte, dims int, query []float32, querySum float64) flo
 	if len(code) < packed || len(query) < dims {
 		panic("vectorops: DotSQ4Float32 input length mismatch")
 	}
+	return dotSQ4Float32(code[:packed], dims, query[:dims], querySum)
+}
+
+func dotSQ4Float32Scalar(code []byte, dims int, query []float32, querySum float64) float64 {
+	if dims <= 0 {
+		return 0
+	}
+	packed := SQ4PackedBytes(dims)
 	code = code[:packed]
 	query = query[:dims]
 
@@ -140,6 +148,25 @@ func DotSQ4Float32(code []byte, dims int, query []float32, querySum float64) flo
 	return sum - 7.0*querySum
 }
 
+// dotSQ4Float32TailScalar computes sum_{i=0}^{dims-1} ((float64(nibble[i]) - 7.0) * float64(query[i]))
+// directly without requiring a precomputed querySum, used for <8-dim SIMD tails.
+func dotSQ4Float32TailScalar(code []byte, dims int, query []float32) float64 {
+	if dims <= 0 {
+		return 0
+	}
+	var sum float64
+	pairs := dims / 2
+	for j := 0; j < pairs; j++ {
+		b := code[j]
+		i := j * 2
+		sum += (float64(b&0x0f)-7.0)*float64(query[i]) + (float64(b>>4)-7.0)*float64(query[i+1])
+	}
+	if dims&1 != 0 {
+		sum += (float64(code[pairs]&0x0f) - 7.0) * float64(query[dims-1])
+	}
+	return sum
+}
+
 // L2SquaredSQ4Float32 computes the exact FP64 squared L2 distance between the
 // reconstructed SQ4 vector scale*(code[i]-7) and query[i].
 func L2SquaredSQ4Float32(code []byte, dims int, scale float64, query []float32) float64 {
@@ -150,6 +177,14 @@ func L2SquaredSQ4Float32(code []byte, dims int, scale float64, query []float32) 
 	if len(code) < packed || len(query) < dims {
 		panic("vectorops: L2SquaredSQ4Float32 input length mismatch")
 	}
+	return l2SquaredSQ4Float32(code[:packed], dims, scale, query[:dims])
+}
+
+func l2SquaredSQ4Float32Scalar(code []byte, dims int, scale float64, query []float32) float64 {
+	if dims <= 0 {
+		return 0
+	}
+	packed := SQ4PackedBytes(dims)
 	code = code[:packed]
 	query = query[:dims]
 
@@ -181,6 +216,14 @@ func L2SquaredSQ4Float32Batch4(c0, c1, c2, c3 []byte, dims int, s0, s1, s2, s3 f
 	if len(c0) < packed || len(c1) < packed || len(c2) < packed || len(c3) < packed || len(query) < dims {
 		panic("vectorops: L2SquaredSQ4Float32Batch4 input length mismatch")
 	}
+	return l2SquaredSQ4Float32Batch4(c0[:packed], c1[:packed], c2[:packed], c3[:packed], dims, s0, s1, s2, s3, query[:dims])
+}
+
+func l2SquaredSQ4Float32Batch4Scalar(c0, c1, c2, c3 []byte, dims int, s0, s1, s2, s3 float64, query []float32) [4]float64 {
+	if dims <= 0 {
+		return [4]float64{}
+	}
+	packed := SQ4PackedBytes(dims)
 	c0, c1, c2, c3 = c0[:packed], c1[:packed], c2[:packed], c3[:packed]
 	query = query[:dims]
 
@@ -236,6 +279,14 @@ func DotSQ4Float32Batch4(c0, c1, c2, c3 []byte, dims int, query []float32) [4]fl
 	if len(c0) < packed || len(c1) < packed || len(c2) < packed || len(c3) < packed || len(query) < dims {
 		panic("vectorops: DotSQ4Float32Batch4 input length mismatch")
 	}
+	return dotSQ4Float32Batch4(c0[:packed], c1[:packed], c2[:packed], c3[:packed], dims, query[:dims])
+}
+
+func dotSQ4Float32Batch4Scalar(c0, c1, c2, c3 []byte, dims int, query []float32) [4]float64 {
+	if dims <= 0 {
+		return [4]float64{}
+	}
+	packed := SQ4PackedBytes(dims)
 	c0, c1, c2, c3 = c0[:packed], c1[:packed], c2[:packed], c3[:packed]
 	query = query[:dims]
 
