@@ -1,0 +1,2422 @@
+package sql
+
+import (
+	"context"
+	"database/sql/driver"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"math"
+	"sort"
+	"strings"
+
+	"github.com/snissn/gomap/TreeDB/collections"
+	"github.com/snissn/gomap/TreeDB/query"
+)
+
+const defaultExtendedMaxMemoryBytes int64 = 64 << 20
+
+type memBudget struct {
+	used  int64
+	limit int64
+}
+
+func newMemBudget(opts query.QueryOptions) *memBudget {
+	limit := opts.MaxMemoryBytes
+	if limit <= 0 {
+		limit = defaultExtendedMaxMemoryBytes
+	}
+	if opts.MaxResultBytes > 0 && opts.MaxResultBytes < limit {
+		limit = opts.MaxResultBytes
+	}
+	return &memBudget{limit: limit}
+}
+
+func estimateValueBytes(v query.Value) int64 {
+	const base = 32
+	switch v.Kind {
+	case query.KindString, query.KindBytes:
+		return base + int64(len(v.Bytes))
+	case query.KindArray, query.KindObject:
+		n := int64(base)
+		for _, e := range v.Elems {
+			n += estimateValueBytes(e)
+		}
+		return n
+	default:
+		return base
+	}
+}
+
+func (b *memBudget) addValues(vals []query.Value) error {
+	if b == nil || b.limit <= 0 {
+		return nil
+	}
+	var delta int64 = 24
+	for _, v := range vals {
+		delta += estimateValueBytes(v)
+	}
+	b.used += delta
+	if b.used > b.limit {
+		return fmt.Errorf("treedb/sql: query memory limit exceeded (%d > %d bytes)", b.used, b.limit)
+	}
+	return nil
+}
+
+// memTable is a bounded in-memory relational table used for CTEs, derived tables,
+// views, subqueries, RIGHT/FULL joins, and window function evaluation.
+type memTable struct {
+	columns  []string
+	colIndex map[string]int // maps column names and alias.col names -> slot index
+	rows     [][]query.Value
+}
+
+func newMemTable(cols []string) *memTable {
+	idx := make(map[string]int, len(cols)*2)
+	for i, c := range cols {
+		if _, exists := idx[c]; !exists {
+			idx[c] = i
+		}
+	}
+	return &memTable{
+		columns:  cols,
+		colIndex: idx,
+	}
+}
+
+func (t *memTable) cloneWithAlias(alias, tableName string) *memTable {
+	idx := make(map[string]int, len(t.columns)*3)
+	for i, c := range t.columns {
+		if _, exists := idx[c]; !exists {
+			idx[c] = i
+		}
+		if alias != "" {
+			idx[alias+"."+c] = i
+		}
+		if tableName != "" && tableName != alias {
+			if _, exists := idx[tableName+"."+c]; !exists {
+				idx[tableName+"."+c] = i
+			}
+		}
+	}
+	return &memTable{
+		columns:  t.columns,
+		colIndex: idx,
+		rows:     t.rows,
+	}
+}
+
+func (t *memTable) resolveSlot(path string) int {
+	if slot, ok := t.colIndex[path]; ok {
+		return slot
+	}
+	if dot := strings.IndexByte(path, '.'); dot >= 0 {
+		if slot, ok := t.colIndex[path[dot+1:]]; ok {
+			return slot
+		}
+	}
+	return -1
+}
+
+type memTableRows struct {
+	cols []string
+	rows [][]query.Value
+	pos  int
+}
+
+func (r *memTableRows) Columns() []string { return r.cols }
+func (r *memTableRows) Close() error {
+	r.rows = nil
+	return nil
+}
+func (r *memTableRows) Next(dest []driver.Value) error {
+	if r.pos >= len(r.rows) {
+		return io.EOF
+	}
+	row := r.rows[r.pos]
+	r.pos++
+	for i := range dest {
+		if i >= len(row) {
+			dest[i] = nil
+			continue
+		}
+		dv, err := queryValueToDriverValue(row[i])
+		if err != nil {
+			return err
+		}
+		dest[i] = dv
+	}
+	return nil
+}
+
+// --- Internal resolved subquery AST nodes (never produced by parser) ---
+
+type resolvedInSubqueryExpr struct {
+	Child   Expr
+	Values  []query.Value
+	HasNull bool
+	Negated bool
+}
+
+func (*resolvedInSubqueryExpr) exprNode() {}
+
+type resolvedExistsExpr struct {
+	OuterExprs []Expr
+	KeySet     map[uint64][][]query.Value
+	Negated    bool
+}
+
+func (*resolvedExistsExpr) exprNode() {}
+
+// --- Extended SELECT Executor ---
+
+type extendedExecCtx struct {
+	ctx          context.Context
+	mgr          *collections.CollectionManager
+	params       []ParamValue
+	qParams      []query.Value
+	opts         query.QueryOptions
+	budget       *memBudget
+	ctes         map[string]*memTable
+	visitedViews map[string]bool
+}
+
+type outerScope struct {
+	aliases map[string]bool
+	columns map[string]bool
+}
+
+func execExtendedSelect(
+	ctx context.Context,
+	mgr *collections.CollectionManager,
+	stmt *SelectStmt,
+	params []ParamValue,
+	opts query.QueryOptions,
+) (driver.Rows, error) {
+	if stmt.Explain {
+		plan := query.ExplainPlan{
+			Engine: collections.EngineDefault,
+			Route:  "sql_extended",
+			Notes:  []string{"executed via TreeDB/sql extended executor (CTE/subquery/window/view/outer-join)"},
+		}
+		return &explainRows{plan: plan}, nil
+	}
+	qParams := make([]query.Value, len(params))
+	for i, p := range params {
+		if p.IsVec {
+			qParams[i] = query.NullValue()
+		} else {
+			qParams[i] = p.Val
+		}
+	}
+	ec := &extendedExecCtx{
+		ctx:          ctx,
+		mgr:          mgr,
+		params:       params,
+		qParams:      qParams,
+		opts:         opts,
+		budget:       newMemBudget(opts),
+		ctes:         make(map[string]*memTable),
+		visitedViews: make(map[string]bool),
+	}
+	tbl, err := ec.evalSelect(stmt, nil)
+	if err != nil {
+		return nil, err
+	}
+	return &memTableRows{cols: tbl.columns, rows: tbl.rows}, nil
+}
+
+func (ec *extendedExecCtx) evalSelect(stmt *SelectStmt, outer *outerScope) (*memTable, error) {
+	if err := ec.ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	// 1. Materialize CTEs sequentially in definition order.
+	var prevCTEs map[string]*memTable
+	if len(stmt.With) > 0 {
+		prevCTEs = make(map[string]*memTable, len(ec.ctes))
+		for k, v := range ec.ctes {
+			prevCTEs[k] = v
+		}
+		defer func() { ec.ctes = prevCTEs }()
+
+		for _, cte := range stmt.With {
+			mat, err := ec.evalSelect(cte.Query, outer)
+			if err != nil {
+				return nil, err
+			}
+			if len(cte.Columns) > 0 {
+				if len(cte.Columns) != len(mat.columns) {
+					return nil, fmt.Errorf("%w: CTE %q declares %d columns, query produces %d", ErrSyntax, cte.Name, len(cte.Columns), len(mat.columns))
+				}
+				renamed := newMemTable(cte.Columns)
+				renamed.rows = mat.rows
+				mat = renamed
+			}
+			ec.ctes[cte.Name] = mat
+		}
+	}
+
+	// Fast path: if this sub-SELECT has no extended features, no CTE reference,
+	// no view reference, and a real collection, delegate directly to TreeDB/query!
+	if !stmt.HasExtended && stmt.From.Name != "" && stmt.From.Subquery == nil {
+		if _, isCTE := ec.ctes[stmt.From.Name]; !isCTE {
+			joinIsCTEOrView := false
+			if stmt.Join != nil {
+				if _, isCTE2 := ec.ctes[stmt.Join.Table]; isCTE2 {
+					joinIsCTEOrView = true
+				} else if _, err := ec.mgr.OpenCollection(stmt.Join.Table); errors.Is(err, collections.ErrCollectionNotFound) {
+					joinIsCTEOrView = true
+				}
+			}
+			if !joinIsCTEOrView {
+				col, err := ec.mgr.OpenCollection(stmt.From.Name)
+				if err == nil {
+					return ec.evalNativeSelect(col, stmt)
+				}
+				if !errors.Is(err, collections.ErrCollectionNotFound) {
+					return nil, err
+				}
+			}
+		}
+	}
+
+	// 2. Build FROM source memTable.
+	var src *memTable
+	var err error
+	primaryAlias := stmt.From.Alias
+	if primaryAlias == "" {
+		primaryAlias = stmt.From.Name
+	}
+
+	if stmt.From.Name == "" && stmt.From.Subquery == nil {
+		// Literal SELECT without FROM: 1 empty row.
+		src = newMemTable(nil)
+		src.rows = [][]query.Value{{}}
+	} else if stmt.From.Subquery != nil {
+		subTbl, err := ec.evalSelect(stmt.From.Subquery, outer)
+		if err != nil {
+			return nil, err
+		}
+		src = subTbl.cloneWithAlias(stmt.From.Alias, "")
+	} else {
+		src, err = ec.loadTableSource(stmt.From.Name, stmt.From.Alias)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	// 3. Apply JOIN if present.
+	if stmt.Join != nil {
+		rightAlias := stmt.Join.Alias
+		if rightAlias == "" {
+			rightAlias = stmt.Join.Table
+		}
+		rightTbl, err := ec.loadTableSource(stmt.Join.Table, rightAlias)
+		if err != nil {
+			return nil, err
+		}
+		src, err = ec.execMemJoin(src, primaryAlias, stmt.From.Name, rightTbl, rightAlias, stmt.Join)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	// Build current scope for resolving subqueries inside WHERE / SELECT / HAVING / ORDER BY.
+	curScope := &outerScope{
+		aliases: make(map[string]bool),
+		columns: make(map[string]bool),
+	}
+	if outer != nil {
+		for k, v := range outer.aliases {
+			curScope.aliases[k] = v
+		}
+		for k, v := range outer.columns {
+			curScope.columns[k] = v
+		}
+	}
+	if stmt.From.Name != "" {
+		curScope.aliases[stmt.From.Name] = true
+	}
+	if stmt.From.Alias != "" {
+		curScope.aliases[stmt.From.Alias] = true
+	}
+	if stmt.Join != nil {
+		curScope.aliases[stmt.Join.Table] = true
+		if stmt.Join.Alias != "" {
+			curScope.aliases[stmt.Join.Alias] = true
+		}
+	}
+	for _, c := range src.columns {
+		curScope.columns[c] = true
+	}
+
+	// 4. Resolve subqueries in WHERE and filter rows.
+	if stmt.Where != nil {
+		resolvedWhere, err := ec.resolveSubqueriesInExpr(stmt.Where, curScope, src)
+		if err != nil {
+			return nil, err
+		}
+		ce, err := compileMemExpr(resolvedWhere, src, ec.params)
+		if err != nil {
+			return nil, err
+		}
+		filtered := make([][]query.Value, 0, len(src.rows))
+		for _, row := range src.rows {
+			ok, err := ce.evalBool(row)
+			if err != nil {
+				return nil, err
+			}
+			if ok {
+				filtered = append(filtered, row)
+			}
+		}
+		src.rows = filtered
+	}
+
+	// 5. Resolve subqueries in SELECT, GROUP BY, HAVING, ORDER BY.
+	selItems := make([]SelectItem, len(stmt.Select))
+	for i, item := range stmt.Select {
+		selItems[i] = item
+		if !item.Star && item.Expr != nil {
+			re, err := ec.resolveSubqueriesInExpr(item.Expr, curScope, src)
+			if err != nil {
+				return nil, err
+			}
+			selItems[i].Expr = re
+		}
+	}
+	groupBy := make([]Expr, len(stmt.GroupBy))
+	for i, ge := range stmt.GroupBy {
+		re, err := ec.resolveSubqueriesInExpr(ge, curScope, src)
+		if err != nil {
+			return nil, err
+		}
+		groupBy[i] = re
+	}
+	var having Expr
+	if stmt.Having != nil {
+		having, err = ec.resolveSubqueriesInExpr(stmt.Having, curScope, src)
+		if err != nil {
+			return nil, err
+		}
+	}
+	orderBy := make([]OrderByItem, len(stmt.OrderBy))
+	for i, ob := range stmt.OrderBy {
+		orderBy[i] = ob
+		re, err := ec.resolveSubqueriesInExpr(ob.Expr, curScope, src)
+		if err != nil {
+			return nil, err
+		}
+		orderBy[i].Expr = re
+	}
+
+	// 6. GROUP BY & Aggregates & HAVING.
+	hasAgg := len(groupBy) > 0 || having != nil
+	if !hasAgg {
+		for _, item := range selItems {
+			if !item.Star && containsNonWindowAggregate(item.Expr) {
+				hasAgg = true
+				break
+			}
+		}
+	}
+	if !hasAgg {
+		for _, ob := range orderBy {
+			if containsNonWindowAggregate(ob.Expr) {
+				hasAgg = true
+				break
+			}
+		}
+	}
+
+	if hasAgg {
+		src, selItems, orderBy, err = ec.execMemGroupBy(src, selItems, groupBy, having, orderBy)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	// 7. Window functions stage (evaluated after GROUP BY / HAVING, before SELECT projection).
+	winPlan := &windowEvalPlan{}
+	for i := range selItems {
+		if !selItems[i].Star && selItems[i].Expr != nil {
+			selItems[i].Expr = winPlan.rewriteExpr(selItems[i].Expr)
+		}
+	}
+	for i := range orderBy {
+		orderBy[i].Expr = winPlan.rewriteExpr(orderBy[i].Expr)
+	}
+	if len(winPlan.exprs) > 0 {
+		if err := evalWindows(src, winPlan, ec.params, ec.budget); err != nil {
+			return nil, err
+		}
+	}
+
+	// 8. ORDER BY (computed against pre-projection + projected aliases).
+	// Evaluate projected columns first so ORDER BY can reference aliases or ordinals,
+	// while also keeping access to pre-projection columns if ORDER BY references a non-projected column!
+	var outCols []string
+	var projExprs []*compiledMemExpr
+	aliasToOutIdx := make(map[string]int, len(selItems))
+
+	for i, item := range selItems {
+		if item.Star {
+			for colIdx, colName := range src.columns {
+				outCols = append(outCols, colName)
+				cIdx := colIdx
+				projExprs = append(projExprs, &compiledMemExpr{slotOnly: true, slotIdx: cIdx})
+			}
+			continue
+		}
+		colName := item.Alias
+		if colName == "" {
+			colName = defaultExprName(item.Expr, fmt.Sprintf("col%d", i))
+		}
+		ce, err := compileMemExpr(item.Expr, src, ec.params)
+		if err != nil {
+			return nil, err
+		}
+		outIdx := len(outCols)
+		outCols = append(outCols, colName)
+		projExprs = append(projExprs, ce)
+		if item.Alias != "" {
+			aliasToOutIdx[item.Alias] = outIdx
+		}
+	}
+
+	projRows := make([][]query.Value, len(src.rows))
+	for rIdx, row := range src.rows {
+		outRow := make([]query.Value, len(projExprs))
+		for cIdx, ce := range projExprs {
+			v, err := ce.eval(row)
+			if err != nil {
+				return nil, err
+			}
+			outRow[cIdx] = v
+		}
+		if err := ec.budget.addValues(outRow); err != nil {
+			return nil, err
+		}
+		projRows[rIdx] = outRow
+	}
+
+	// Evaluate ORDER BY keys and sort projRows.
+	if len(orderBy) > 0 && len(projRows) > 1 {
+		type orderKeyEval struct {
+			fromProj bool
+			projIdx  int
+			srcExpr  *compiledMemExpr
+		}
+		evals := make([]orderKeyEval, len(orderBy))
+		for i, ob := range orderBy {
+			if lit, ok := ob.Expr.(*LiteralExpr); ok && lit.Val.Kind == query.KindInt64 {
+				if lit.Val.I64 < 1 || lit.Val.I64 > int64(len(outCols)) {
+					return nil, fmt.Errorf("%w: ORDER BY position %d out of range (1..%d)", ErrSyntax, lit.Val.I64, len(outCols))
+				}
+				evals[i] = orderKeyEval{fromProj: true, projIdx: int(lit.Val.I64) - 1}
+				continue
+			}
+			if id, ok := ob.Expr.(*IdentExpr); ok && len(id.Parts) == 1 {
+				if pIdx, found := aliasToOutIdx[id.Parts[0]]; found {
+					evals[i] = orderKeyEval{fromProj: true, projIdx: pIdx}
+					continue
+				}
+			}
+			ce, err := compileMemExpr(ob.Expr, src, ec.params)
+			if err != nil {
+				return nil, err
+			}
+			evals[i] = orderKeyEval{srcExpr: ce}
+		}
+
+		orderKeys := make([][]query.Value, len(projRows))
+		for rIdx := range projRows {
+			keys := make([]query.Value, len(evals))
+			for k, ev := range evals {
+				if ev.fromProj {
+					keys[k] = projRows[rIdx][ev.projIdx]
+				} else {
+					v, err := ev.srcExpr.eval(src.rows[rIdx])
+					if err != nil {
+						return nil, err
+					}
+					keys[k] = v
+				}
+			}
+			orderKeys[rIdx] = keys
+		}
+
+		perm := make([]int, len(projRows))
+		for i := range perm {
+			perm[i] = i
+		}
+		sort.SliceStable(perm, func(i, j int) bool {
+			ki := orderKeys[perm[i]]
+			kj := orderKeys[perm[j]]
+			for k, ob := range orderBy {
+				nullsLast := ob.NullsLast
+				if !ob.HasNullsOrder {
+					nullsLast = !ob.Desc
+				}
+				cmp := query.CompareForSort(ki[k], kj[k], query.NullSemanticsSQL, ob.Desc, nullsLast)
+				if cmp != 0 {
+					return cmp < 0
+				}
+			}
+			return false
+		})
+		sorted := make([][]query.Value, len(projRows))
+		for i, p := range perm {
+			sorted[i] = projRows[p]
+		}
+		projRows = sorted
+	}
+
+	// 9. DISTINCT.
+	if stmt.Distinct && len(projRows) > 1 {
+		seen := make(map[uint64][][]query.Value, len(projRows))
+		deduped := make([][]query.Value, 0, len(projRows))
+		for _, row := range projRows {
+			h := query.HashValueTuple(row)
+			dup := false
+			for _, existing := range seen[h] {
+				if valueTuplesEqual(existing, row) {
+					dup = true
+					break
+				}
+			}
+			if !dup {
+				seen[h] = append(seen[h], row)
+				deduped = append(deduped, row)
+			}
+		}
+		projRows = deduped
+	}
+
+	// 10. OFFSET / LIMIT.
+	offset := 0
+	if stmt.Offset != nil {
+		v, err := evalStaticParamExpr(stmt.Offset, ec.params)
+		if err != nil || v.Kind != query.KindInt64 || v.I64 < 0 {
+			return nil, fmt.Errorf("%w: OFFSET must be a non-negative integer", ErrSyntax)
+		}
+		offset = int(v.I64)
+	}
+	if offset > 0 {
+		if offset >= len(projRows) {
+			projRows = nil
+		} else {
+			projRows = projRows[offset:]
+		}
+	}
+	if stmt.Limit != nil {
+		v, err := evalStaticParamExpr(stmt.Limit, ec.params)
+		if err != nil || v.Kind != query.KindInt64 || v.I64 < 0 {
+			return nil, fmt.Errorf("%w: LIMIT must be a non-negative integer", ErrSyntax)
+		}
+		lim := int(v.I64)
+		if lim < len(projRows) {
+			projRows = projRows[:lim]
+		}
+	}
+
+	out := newMemTable(outCols)
+	out.rows = projRows
+	return out, nil
+}
+
+func (ec *extendedExecCtx) evalNativeSelect(col *collections.Collection, stmt *SelectStmt) (*memTable, error) {
+	cs, err := CompileSelect(col, ec.mgr, stmt, ec.params, ec.opts)
+	if err != nil {
+		return nil, err
+	}
+	if cs.LimitZero {
+		return newMemTable(cs.Columns), nil
+	}
+	res, err := cs.Plan.Execute(ec.ctx)
+	if err != nil {
+		return nil, err
+	}
+	cols := cs.Columns
+	if len(cols) == 0 {
+		cols = res.Columns
+	}
+	tbl := newMemTable(cols)
+	tbl.rows = make([][]query.Value, 0, len(res.Rows))
+	for _, r := range res.Rows {
+		row := make([]query.Value, len(cols))
+		if len(cs.JoinExtracts) > 0 {
+			for _, je := range cs.JoinExtracts {
+				if je.OutColIdx >= len(row) {
+					continue
+				}
+				var v query.Value
+				if je.SourceColIdx >= 0 && je.SourceColIdx < len(r.Values) {
+					v = r.Values[je.SourceColIdx]
+				}
+				if je.Field != "" {
+					v = lookupObjectPath(v, je.Field)
+				}
+				row[je.OutColIdx] = v
+			}
+		} else {
+			for i := range row {
+				if i < len(r.Values) {
+					row[i] = r.Values[i]
+				} else {
+					row[i] = query.NullValue()
+				}
+			}
+		}
+		if err := ec.budget.addValues(row); err != nil {
+			return nil, err
+		}
+		tbl.rows = append(tbl.rows, row)
+	}
+	return tbl, nil
+}
+
+func (ec *extendedExecCtx) loadTableSource(name, alias string) (*memTable, error) {
+	// 1. Check active CTEs first (standard SQL shadowing).
+	if cteTbl, ok := ec.ctes[name]; ok {
+		return cteTbl.cloneWithAlias(alias, name), nil
+	}
+
+	// 2. Check real collections.
+	col, err := ec.mgr.OpenCollection(name)
+	if err == nil {
+		return ec.loadCollectionToMemTable(col, name, alias)
+	}
+	if !errors.Is(err, collections.ErrCollectionNotFound) {
+		return nil, err
+	}
+
+	// 3. Check persisted SQL views in _treedb_sql_views.
+	viewSQL, found, vErr := lookupView(ec.ctx, ec.mgr, name)
+	if vErr != nil {
+		return nil, vErr
+	}
+	if !found {
+		return nil, err
+	}
+	if ec.visitedViews[name] {
+		return nil, fmt.Errorf("treedb/sql: cyclic view reference detected involving %q", name)
+	}
+	ec.visitedViews[name] = true
+	defer delete(ec.visitedViews, name)
+
+	parsed, err := Parse(viewSQL)
+	if err != nil {
+		return nil, fmt.Errorf("treedb/sql: failed to parse view %q: %w", name, err)
+	}
+	viewSel, ok := parsed.(*SelectStmt)
+	if !ok {
+		return nil, fmt.Errorf("treedb/sql: view %q does not contain a SELECT statement", name)
+	}
+	viewTbl, err := ec.evalSelect(viewSel, nil)
+	if err != nil {
+		return nil, err
+	}
+	return viewTbl.cloneWithAlias(alias, name), nil
+}
+
+func (ec *extendedExecCtx) loadCollectionToMemTable(col *collections.Collection, name, alias string) (*memTable, error) {
+	meta := col.Meta()
+	if meta.Options.RowSchema != nil && len(meta.Options.RowSchema.Columns) > 0 {
+		schemaCols := meta.Options.RowSchema.Columns
+		hasID := false
+		for _, c := range schemaCols {
+			if c.Name == "_id" {
+				hasID = true
+				break
+			}
+		}
+		cols := make([]string, 0, len(schemaCols)+1)
+		postProj := make([]query.NamedExpr, 0, len(schemaCols)+1)
+		if !hasID {
+			cols = append(cols, "_id")
+			postProj = append(postProj, query.NamedExpr{Name: "_id", Expr: query.Field("_id")})
+		}
+		for _, c := range schemaCols {
+			cols = append(cols, c.Name)
+			postProj = append(postProj, query.NamedExpr{Name: c.Name, Expr: query.Field(c.Name)})
+		}
+		opts := ec.opts
+		opts.NullSemantics = query.NullSemanticsSQL
+		cp, err := query.Compile(col, ec.mgr, query.QueryPlan{
+			CollectionName: name,
+			PostProject:    postProj,
+		}, opts)
+		if err != nil {
+			return nil, err
+		}
+		res, err := cp.Execute(ec.ctx)
+		if err != nil {
+			return nil, err
+		}
+		tbl := newMemTable(cols)
+		tbl.rows = make([][]query.Value, 0, len(res.Rows))
+		for _, r := range res.Rows {
+			row := make([]query.Value, len(cols))
+			for i := range row {
+				if i < len(r.Values) {
+					row[i] = r.Values[i]
+				} else {
+					row[i] = query.NullValue()
+				}
+			}
+			if err := ec.budget.addValues(row); err != nil {
+				return nil, err
+			}
+			tbl.rows = append(tbl.rows, row)
+		}
+		return tbl.cloneWithAlias(alias, name), nil
+	}
+
+	// Schemaless collection: scan documents and materialize top-level JSON fields.
+	docFmt := col.StorageLayoutSummary().DocumentFormat
+	var mat *collections.StoredDocumentJSONMaterializer
+	if docFmt == collections.DocumentFormatTemplateV1 {
+		var err error
+		mat, err = col.NewStoredDocumentJSONMaterializer()
+		if err != nil {
+			return nil, err
+		}
+		defer func() { _ = mat.Close() }()
+	}
+	var matBuf []byte
+	colSet := make(map[string]int)
+	cols := []string{"_id"}
+	colSet["_id"] = 0
+	var docMaps []map[string]any
+	var docIDs []string
+
+	_, err := col.ScanDocumentsFunc(math.MaxInt, func(rec collections.DocumentRecord) (bool, error) {
+		if err := ec.ctx.Err(); err != nil {
+			return false, err
+		}
+		raw := rec.Document
+		var m map[string]any
+		switch docFmt {
+		case collections.DocumentFormatTemplateV1:
+			if len(raw) > 0 && raw[0] != '{' && mat != nil {
+				var mErr error
+				matBuf, mErr = mat.MaterializeJSONInto(matBuf[:0], raw)
+				if mErr != nil {
+					return false, mErr
+				}
+				raw = matBuf
+			}
+			if err := json.Unmarshal(raw, &m); err != nil {
+				m = map[string]any{}
+			}
+		case collections.DocumentFormatBSON:
+			var bErr error
+			m, bErr = unmarshalBSONToMap(raw)
+			if bErr != nil {
+				m = map[string]any{}
+			}
+		default:
+			if err := json.Unmarshal(raw, &m); err != nil {
+				m = map[string]any{}
+			}
+		}
+		for k := range m {
+			if _, exists := colSet[k]; !exists {
+				colSet[k] = len(cols)
+				cols = append(cols, k)
+			}
+		}
+		docIDs = append(docIDs, string(rec.ID))
+		docMaps = append(docMaps, m)
+		return true, nil
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	tbl := newMemTable(cols)
+	tbl.rows = make([][]query.Value, len(docMaps))
+	for i, m := range docMaps {
+		row := make([]query.Value, len(cols))
+		row[0] = query.StringValue(docIDs[i])
+		for cIdx := 1; cIdx < len(cols); cIdx++ {
+			if val, ok := m[cols[cIdx]]; ok {
+				row[cIdx] = query.ValueFromAny(val)
+			} else {
+				row[cIdx] = query.NullValue()
+			}
+		}
+		if err := ec.budget.addValues(row); err != nil {
+			return nil, err
+		}
+		tbl.rows[i] = row
+	}
+	return tbl.cloneWithAlias(alias, name), nil
+}
+
+// --- Hash Join (INNER / LEFT / RIGHT / FULL) ---
+
+func (ec *extendedExecCtx) execMemJoin(
+	left *memTable,
+	leftAlias, leftTable string,
+	right *memTable,
+	rightAlias string,
+	j *JoinClause,
+) (*memTable, error) {
+	// Resolve which ON operand belongs to left vs right.
+	isRightPref := func(path string) bool {
+		if rightAlias != "" && strings.HasPrefix(path, rightAlias+".") {
+			return true
+		}
+		if leftAlias != "" && strings.HasPrefix(path, leftAlias+".") {
+			return false
+		}
+		if j.Table != "" && strings.HasPrefix(path, j.Table+".") {
+			return true
+		}
+		return false
+	}
+
+	leftKeyPath := j.LeftField
+	rightKeyPath := j.RightField
+	if isRightPref(j.LeftField) && !isRightPref(j.RightField) {
+		leftKeyPath, rightKeyPath = j.RightField, j.LeftField
+	} else if isRightPref(j.LeftField) && isRightPref(j.RightField) {
+		return nil, fmt.Errorf("%w: JOIN ON must reference one left and one right column", ErrUnsupportedSQL)
+	}
+
+	leftSlot := left.resolveSlot(leftKeyPath)
+	rightSlot := right.resolveSlot(rightKeyPath)
+	if leftSlot < 0 {
+		return nil, fmt.Errorf("%w: unknown join column %q", ErrSyntax, leftKeyPath)
+	}
+	if rightSlot < 0 {
+		return nil, fmt.Errorf("%w: unknown join column %q", ErrSyntax, rightKeyPath)
+	}
+
+	// Build combined column index.
+	nLeft := len(left.columns)
+	nRight := len(right.columns)
+	outCols := make([]string, 0, nLeft+nRight)
+	outCols = append(outCols, left.columns...)
+	outCols = append(outCols, right.columns...)
+
+	colIdx := make(map[string]int, (nLeft+nRight)*3)
+	// First register qualified names so they never collide.
+	for i, c := range left.columns {
+		if leftAlias != "" {
+			colIdx[leftAlias+"."+c] = i
+		}
+		if leftTable != "" && leftTable != leftAlias {
+			colIdx[leftTable+"."+c] = i
+		}
+	}
+	for i, c := range right.columns {
+		if rightAlias != "" {
+			colIdx[rightAlias+"."+c] = nLeft + i
+		}
+		if j.Table != "" && j.Table != rightAlias {
+			colIdx[j.Table+"."+c] = nLeft + i
+		}
+	}
+	// Register unqualified names (left first, then right if not colliding).
+	for i, c := range left.columns {
+		if _, exists := colIdx[c]; !exists {
+			colIdx[c] = i
+		}
+	}
+	for i, c := range right.columns {
+		if _, exists := colIdx[c]; !exists {
+			colIdx[c] = nLeft + i
+		}
+	}
+
+	// Hash build on right table (skipping NULL join keys).
+	hashBuckets := make(map[uint64][]int, len(right.rows))
+	for rIdx, rRow := range right.rows {
+		kv := rRow[rightSlot]
+		if kv.IsNullOrMissing() {
+			continue
+		}
+		h := query.HashValue(kv)
+		hashBuckets[h] = append(hashBuckets[h], rIdx)
+	}
+
+	emitLeftUnmatched := j.Kind == query.JoinLeft || j.IsFull
+	emitRightUnmatched := j.IsRight || j.IsFull
+
+	matchedRight := make([]bool, len(right.rows))
+	var outRows [][]query.Value
+
+	makeNullSlice := func(n int) []query.Value {
+		s := make([]query.Value, n)
+		for i := range s {
+			s[i] = query.NullValue()
+		}
+		return s
+	}
+
+	for _, lRow := range left.rows {
+		kv := lRow[leftSlot]
+		matched := false
+		if !kv.IsNullOrMissing() {
+			h := query.HashValue(kv)
+			for _, rIdx := range hashBuckets[h] {
+				rv := right.rows[rIdx][rightSlot]
+				if cmp, ok := query.CompareValues(kv, rv, query.NullSemanticsSQL); ok && cmp == 0 {
+					matched = true
+					matchedRight[rIdx] = true
+					combined := make([]query.Value, nLeft+nRight)
+					copy(combined, lRow)
+					copy(combined[nLeft:], right.rows[rIdx])
+					if err := ec.budget.addValues(combined); err != nil {
+						return nil, err
+					}
+					outRows = append(outRows, combined)
+				}
+			}
+		}
+		if !matched && emitLeftUnmatched {
+			combined := make([]query.Value, nLeft+nRight)
+			copy(combined, lRow)
+			copy(combined[nLeft:], makeNullSlice(nRight))
+			if err := ec.budget.addValues(combined); err != nil {
+				return nil, err
+			}
+			outRows = append(outRows, combined)
+		}
+	}
+
+	if emitRightUnmatched {
+		nullLeft := makeNullSlice(nLeft)
+		for rIdx, rRow := range right.rows {
+			if !matchedRight[rIdx] {
+				combined := make([]query.Value, nLeft+nRight)
+				copy(combined, nullLeft)
+				copy(combined[nLeft:], rRow)
+				if err := ec.budget.addValues(combined); err != nil {
+					return nil, err
+				}
+				outRows = append(outRows, combined)
+			}
+		}
+	}
+
+	return &memTable{
+		columns:  outCols,
+		colIndex: colIdx,
+		rows:     outRows,
+	}, nil
+}
+
+// --- Subquery Resolution (Scalar, IN, EXISTS) ---
+
+func collectInnerScope(sub *SelectStmt, mgr *collections.CollectionManager, ctes map[string]*memTable) (aliases map[string]bool, cols map[string]bool) {
+	aliases = make(map[string]bool)
+	if sub.From.Name != "" {
+		aliases[sub.From.Name] = true
+	}
+	if sub.From.Alias != "" {
+		aliases[sub.From.Alias] = true
+	}
+	if sub.Join != nil {
+		aliases[sub.Join.Table] = true
+		if sub.Join.Alias != "" {
+			aliases[sub.Join.Alias] = true
+		}
+	}
+	for _, cte := range sub.With {
+		aliases[cte.Name] = true
+	}
+
+	// Collect known inner column names when available (CTEs or strict RowSchema tables).
+	if sub.From.Name != "" && sub.Join == nil {
+		if cteTbl, ok := ctes[sub.From.Name]; ok {
+			cols = make(map[string]bool, len(cteTbl.columns))
+			for _, c := range cteTbl.columns {
+				cols[c] = true
+			}
+		} else if col, err := mgr.OpenCollection(sub.From.Name); err == nil {
+			if rs := col.Meta().Options.RowSchema; rs != nil {
+				cols = make(map[string]bool, len(rs.Columns)+1)
+				cols["_id"] = true
+				for _, c := range rs.Columns {
+					cols[c.Name] = true
+				}
+			}
+		}
+	}
+	return aliases, cols
+}
+
+func exprRefsOuter(e Expr, outer *outerScope, innerAliases, innerCols map[string]bool) bool {
+	if e == nil || outer == nil {
+		return false
+	}
+	switch n := e.(type) {
+	case *IdentExpr:
+		if len(n.Parts) >= 2 {
+			return outer.aliases[n.Parts[0]] && !innerAliases[n.Parts[0]]
+		}
+		if len(n.Parts) == 1 && innerCols != nil {
+			return !innerCols[n.Parts[0]] && outer.columns[n.Parts[0]]
+		}
+		return false
+	case *BinaryExpr:
+		return exprRefsOuter(n.Left, outer, innerAliases, innerCols) || exprRefsOuter(n.Right, outer, innerAliases, innerCols)
+	case *UnaryExpr:
+		return exprRefsOuter(n.Child, outer, innerAliases, innerCols)
+	case *BetweenExpr:
+		return exprRefsOuter(n.Child, outer, innerAliases, innerCols) ||
+			exprRefsOuter(n.Low, outer, innerAliases, innerCols) ||
+			exprRefsOuter(n.High, outer, innerAliases, innerCols)
+	case *InExpr:
+		if exprRefsOuter(n.Child, outer, innerAliases, innerCols) {
+			return true
+		}
+		for _, item := range n.List {
+			if exprRefsOuter(item, outer, innerAliases, innerCols) {
+				return true
+			}
+		}
+		return false
+	case *InSubqueryExpr:
+		return exprRefsOuter(n.Child, outer, innerAliases, innerCols) || selectRefsOuter(n.Query, outer, innerAliases, innerCols)
+	case *ExistsExpr:
+		return selectRefsOuter(n.Query, outer, innerAliases, innerCols)
+	case *SubqueryExpr:
+		return selectRefsOuter(n.Query, outer, innerAliases, innerCols)
+	case *LikeExpr:
+		return exprRefsOuter(n.Child, outer, innerAliases, innerCols) || exprRefsOuter(n.Pattern, outer, innerAliases, innerCols)
+	case *JSONPathExpr:
+		return exprRefsOuter(n.Target, outer, innerAliases, innerCols)
+	case *FuncExpr:
+		for _, a := range n.Args {
+			if exprRefsOuter(a, outer, innerAliases, innerCols) {
+				return true
+			}
+		}
+		return false
+	case *CastExpr:
+		return exprRefsOuter(n.Expr, outer, innerAliases, innerCols)
+	case *CaseExpr:
+		if exprRefsOuter(n.Operand, outer, innerAliases, innerCols) || exprRefsOuter(n.Else, outer, innerAliases, innerCols) {
+			return true
+		}
+		for _, w := range n.Whens {
+			if exprRefsOuter(w.Cond, outer, innerAliases, innerCols) || exprRefsOuter(w.Result, outer, innerAliases, innerCols) {
+				return true
+			}
+		}
+		return false
+	case *WindowExpr:
+		if exprRefsOuter(n.Func, outer, innerAliases, innerCols) {
+			return true
+		}
+		for _, p := range n.Over.PartitionBy {
+			if exprRefsOuter(p, outer, innerAliases, innerCols) {
+				return true
+			}
+		}
+		for _, o := range n.Over.OrderBy {
+			if exprRefsOuter(o.Expr, outer, innerAliases, innerCols) {
+				return true
+			}
+		}
+		return false
+	default:
+		return false
+	}
+}
+
+func selectRefsOuter(sub *SelectStmt, outer *outerScope, innerAliases, innerCols map[string]bool) bool {
+	if sub == nil || outer == nil {
+		return false
+	}
+	for _, item := range sub.Select {
+		if !item.Star && exprRefsOuter(item.Expr, outer, innerAliases, innerCols) {
+			return true
+		}
+	}
+	if exprRefsOuter(sub.Where, outer, innerAliases, innerCols) {
+		return true
+	}
+	for _, ge := range sub.GroupBy {
+		if exprRefsOuter(ge, outer, innerAliases, innerCols) {
+			return true
+		}
+	}
+	if exprRefsOuter(sub.Having, outer, innerAliases, innerCols) {
+		return true
+	}
+	for _, ob := range sub.OrderBy {
+		if exprRefsOuter(ob.Expr, outer, innerAliases, innerCols) {
+			return true
+		}
+	}
+	return false
+}
+
+func exprRefsInner(e Expr, innerAliases, innerCols map[string]bool, outer *outerScope) bool {
+	if e == nil {
+		return false
+	}
+	switch n := e.(type) {
+	case *IdentExpr:
+		if len(n.Parts) >= 2 {
+			return innerAliases[n.Parts[0]] || !outer.aliases[n.Parts[0]]
+		}
+		if len(n.Parts) == 1 {
+			if innerCols != nil {
+				return innerCols[n.Parts[0]]
+			}
+			return !outer.columns[n.Parts[0]]
+		}
+		return false
+	case *BinaryExpr:
+		return exprRefsInner(n.Left, innerAliases, innerCols, outer) || exprRefsInner(n.Right, innerAliases, innerCols, outer)
+	case *UnaryExpr:
+		return exprRefsInner(n.Child, innerAliases, innerCols, outer)
+	case *FuncExpr:
+		for _, a := range n.Args {
+			if exprRefsInner(a, innerAliases, innerCols, outer) {
+				return true
+			}
+		}
+		return false
+	case *CastExpr:
+		return exprRefsInner(n.Expr, innerAliases, innerCols, outer)
+	default:
+		return false
+	}
+}
+
+func splitAndConjuncts(e Expr) []Expr {
+	if e == nil {
+		return nil
+	}
+	if bin, ok := e.(*BinaryExpr); ok && bin.Op == query.OpAnd {
+		return append(splitAndConjuncts(bin.Left), splitAndConjuncts(bin.Right)...)
+	}
+	return []Expr{e}
+}
+
+func combineAndConjuncts(conjs []Expr) Expr {
+	if len(conjs) == 0 {
+		return nil
+	}
+	cur := conjs[0]
+	for i := 1; i < len(conjs); i++ {
+		cur = &BinaryExpr{Op: query.OpAnd, Left: cur, Right: conjs[i]}
+	}
+	return cur
+}
+
+func (ec *extendedExecCtx) resolveSubqueriesInExpr(e Expr, outer *outerScope, outerTbl *memTable) (Expr, error) {
+	if e == nil {
+		return nil, nil
+	}
+	switch n := e.(type) {
+	case *SubqueryExpr:
+		innerAliases, innerCols := collectInnerScope(n.Query, ec.mgr, ec.ctes)
+		if selectRefsOuter(n.Query, outer, innerAliases, innerCols) {
+			return nil, fmt.Errorf("%w: correlated scalar subqueries are not supported", ErrUnsupportedSQL)
+		}
+		tbl, err := ec.evalSelect(n.Query, nil)
+		if err != nil {
+			return nil, err
+		}
+		if len(tbl.columns) != 1 {
+			return nil, fmt.Errorf("%w: scalar subquery must return exactly 1 column, got %d", ErrSyntax, len(tbl.columns))
+		}
+		if len(tbl.rows) == 0 {
+			return &LiteralExpr{Val: query.NullValue()}, nil
+		}
+		if len(tbl.rows) > 1 {
+			return nil, fmt.Errorf("treedb/sql: scalar subquery returned more than one row (%d rows)", len(tbl.rows))
+		}
+		return &LiteralExpr{Val: tbl.rows[0][0]}, nil
+
+	case *InSubqueryExpr:
+		innerAliases, innerCols := collectInnerScope(n.Query, ec.mgr, ec.ctes)
+		if selectRefsOuter(n.Query, outer, innerAliases, innerCols) {
+			return nil, fmt.Errorf("%w: correlated IN subqueries are not supported", ErrUnsupportedSQL)
+		}
+		ch, err := ec.resolveSubqueriesInExpr(n.Child, outer, outerTbl)
+		if err != nil {
+			return nil, err
+		}
+		tbl, err := ec.evalSelect(n.Query, nil)
+		if err != nil {
+			return nil, err
+		}
+		if len(tbl.columns) != 1 {
+			return nil, fmt.Errorf("%w: IN subquery must return exactly 1 column, got %d", ErrSyntax, len(tbl.columns))
+		}
+		vals := make([]query.Value, 0, len(tbl.rows))
+		hasNull := false
+		for _, r := range tbl.rows {
+			if r[0].IsNullOrMissing() {
+				hasNull = true
+			} else {
+				vals = append(vals, r[0])
+			}
+		}
+		return &resolvedInSubqueryExpr{
+			Child:   ch,
+			Values:  vals,
+			HasNull: hasNull,
+			Negated: n.Negated,
+		}, nil
+
+	case *ExistsExpr:
+		return ec.resolveExistsSubquery(n, outer)
+
+	case *BinaryExpr:
+		l, err := ec.resolveSubqueriesInExpr(n.Left, outer, outerTbl)
+		if err != nil {
+			return nil, err
+		}
+		r, err := ec.resolveSubqueriesInExpr(n.Right, outer, outerTbl)
+		if err != nil {
+			return nil, err
+		}
+		if l == n.Left && r == n.Right {
+			return n, nil
+		}
+		return &BinaryExpr{Op: n.Op, Left: l, Right: r}, nil
+
+	case *UnaryExpr:
+		ch, err := ec.resolveSubqueriesInExpr(n.Child, outer, outerTbl)
+		if err != nil {
+			return nil, err
+		}
+		if ch == n.Child {
+			return n, nil
+		}
+		return &UnaryExpr{Op: n.Op, Child: ch}, nil
+
+	case *BetweenExpr:
+		ch, err := ec.resolveSubqueriesInExpr(n.Child, outer, outerTbl)
+		if err != nil {
+			return nil, err
+		}
+		lo, err := ec.resolveSubqueriesInExpr(n.Low, outer, outerTbl)
+		if err != nil {
+			return nil, err
+		}
+		hi, err := ec.resolveSubqueriesInExpr(n.High, outer, outerTbl)
+		if err != nil {
+			return nil, err
+		}
+		return &BetweenExpr{Child: ch, Low: lo, High: hi, Negated: n.Negated}, nil
+
+	case *InExpr:
+		ch, err := ec.resolveSubqueriesInExpr(n.Child, outer, outerTbl)
+		if err != nil {
+			return nil, err
+		}
+		list := make([]Expr, len(n.List))
+		for i, item := range n.List {
+			ri, err := ec.resolveSubqueriesInExpr(item, outer, outerTbl)
+			if err != nil {
+				return nil, err
+			}
+			list[i] = ri
+		}
+		return &InExpr{Child: ch, List: list, Negated: n.Negated}, nil
+
+	case *LikeExpr:
+		ch, err := ec.resolveSubqueriesInExpr(n.Child, outer, outerTbl)
+		if err != nil {
+			return nil, err
+		}
+		pat, err := ec.resolveSubqueriesInExpr(n.Pattern, outer, outerTbl)
+		if err != nil {
+			return nil, err
+		}
+		return &LikeExpr{Child: ch, Pattern: pat, CaseInsensitive: n.CaseInsensitive, Negated: n.Negated}, nil
+
+	case *FuncExpr:
+		args := make([]Expr, len(n.Args))
+		changed := false
+		for i, a := range n.Args {
+			ra, err := ec.resolveSubqueriesInExpr(a, outer, outerTbl)
+			if err != nil {
+				return nil, err
+			}
+			args[i] = ra
+			if ra != a {
+				changed = true
+			}
+		}
+		if !changed {
+			return n, nil
+		}
+		cp := *n
+		cp.Args = args
+		return &cp, nil
+
+	case *CastExpr:
+		ch, err := ec.resolveSubqueriesInExpr(n.Expr, outer, outerTbl)
+		if err != nil {
+			return nil, err
+		}
+		return &CastExpr{Expr: ch, TargetType: n.TargetType}, nil
+
+	case *CaseExpr:
+		op, err := ec.resolveSubqueriesInExpr(n.Operand, outer, outerTbl)
+		if err != nil {
+			return nil, err
+		}
+		el, err := ec.resolveSubqueriesInExpr(n.Else, outer, outerTbl)
+		if err != nil {
+			return nil, err
+		}
+		whens := make([]CaseWhen, len(n.Whens))
+		for i, w := range n.Whens {
+			c, err := ec.resolveSubqueriesInExpr(w.Cond, outer, outerTbl)
+			if err != nil {
+				return nil, err
+			}
+			r, err := ec.resolveSubqueriesInExpr(w.Result, outer, outerTbl)
+			if err != nil {
+				return nil, err
+			}
+			whens[i] = CaseWhen{Cond: c, Result: r}
+		}
+		return &CaseExpr{Operand: op, Whens: whens, Else: el}, nil
+
+	case *WindowExpr:
+		fnExpr, err := ec.resolveSubqueriesInExpr(n.Func, outer, outerTbl)
+		if err != nil {
+			return nil, err
+		}
+		return &WindowExpr{Func: fnExpr.(*FuncExpr), Over: n.Over}, nil
+
+	default:
+		return e, nil
+	}
+}
+
+func (ec *extendedExecCtx) resolveExistsSubquery(ex *ExistsExpr, outer *outerScope) (Expr, error) {
+	sub := ex.Query
+	innerAliases, innerCols := collectInnerScope(sub, ec.mgr, ec.ctes)
+
+	// Non-WHERE clauses referencing outer are unsupported.
+	for _, item := range sub.Select {
+		if !item.Star && exprRefsOuter(item.Expr, outer, innerAliases, innerCols) {
+			return nil, fmt.Errorf("%w: correlated EXISTS only supports equality predicates in WHERE", ErrUnsupportedSQL)
+		}
+	}
+	for _, ge := range sub.GroupBy {
+		if exprRefsOuter(ge, outer, innerAliases, innerCols) {
+			return nil, fmt.Errorf("%w: correlated EXISTS does not support outer references in GROUP BY", ErrUnsupportedSQL)
+		}
+	}
+	if exprRefsOuter(sub.Having, outer, innerAliases, innerCols) {
+		return nil, fmt.Errorf("%w: correlated EXISTS does not support outer references in HAVING", ErrUnsupportedSQL)
+	}
+	for _, ob := range sub.OrderBy {
+		if exprRefsOuter(ob.Expr, outer, innerAliases, innerCols) {
+			return nil, fmt.Errorf("%w: correlated EXISTS does not support outer references in ORDER BY", ErrUnsupportedSQL)
+		}
+	}
+
+	// Uncorrelated EXISTS: evaluate once.
+	if !exprRefsOuter(sub.Where, outer, innerAliases, innerCols) {
+		evalSub := *sub
+		if evalSub.Limit == nil && evalSub.Offset == nil && len(evalSub.GroupBy) == 0 && evalSub.Having == nil {
+			evalSub.Limit = &LiteralExpr{Val: query.Int64Value(1)}
+		}
+		tbl, err := ec.evalSelect(&evalSub, nil)
+		if err != nil {
+			return nil, err
+		}
+		res := len(tbl.rows) > 0
+		if ex.Negated {
+			res = !res
+		}
+		return &LiteralExpr{Val: query.BoolValue(res)}, nil
+	}
+
+	// Correlated EXISTS: only allow simple equality conjuncts (inner.fk = outer.pk).
+	if len(sub.GroupBy) > 0 || sub.Having != nil || sub.Limit != nil || sub.Offset != nil {
+		return nil, fmt.Errorf("%w: correlated EXISTS with GROUP BY/HAVING/LIMIT/OFFSET is not supported", ErrUnsupportedSQL)
+	}
+
+	conjs := splitAndConjuncts(sub.Where)
+	var innerOnly []Expr
+	var innerCorrExprs []Expr
+	var outerCorrExprs []Expr
+
+	for _, conj := range conjs {
+		if !exprRefsOuter(conj, outer, innerAliases, innerCols) {
+			innerOnly = append(innerOnly, conj)
+			continue
+		}
+		bin, ok := conj.(*BinaryExpr)
+		if !ok || bin.Op != query.OpEq {
+			return nil, fmt.Errorf("%w: correlated EXISTS only supports equality predicates (inner.col = outer.col)", ErrUnsupportedSQL)
+		}
+		lOuter := exprRefsOuter(bin.Left, outer, innerAliases, innerCols)
+		rOuter := exprRefsOuter(bin.Right, outer, innerAliases, innerCols)
+		lInner := exprRefsInner(bin.Left, innerAliases, innerCols, outer)
+		rInner := exprRefsInner(bin.Right, innerAliases, innerCols, outer)
+		if lOuter && !lInner && !rOuter {
+			outerCorrExprs = append(outerCorrExprs, bin.Left)
+			innerCorrExprs = append(innerCorrExprs, bin.Right)
+		} else if rOuter && !rInner && !lOuter {
+			outerCorrExprs = append(outerCorrExprs, bin.Right)
+			innerCorrExprs = append(innerCorrExprs, bin.Left)
+		} else {
+			return nil, fmt.Errorf("%w: correlated EXISTS equality must equate an inner expression to an outer expression", ErrUnsupportedSQL)
+		}
+	}
+	if len(innerCorrExprs) == 0 {
+		return nil, fmt.Errorf("%w: correlated EXISTS requires an equality predicate referencing an outer column", ErrUnsupportedSQL)
+	}
+
+	// Execute inner query once projecting the inner correlation keys.
+	innerProj := make([]SelectItem, len(innerCorrExprs))
+	for i, ie := range innerCorrExprs {
+		innerProj[i] = SelectItem{Expr: ie, Alias: fmt.Sprintf("__corr_%d", i)}
+	}
+	innerCopy := *sub
+	innerCopy.Select = innerProj
+	innerCopy.Where = combineAndConjuncts(innerOnly)
+	innerCopy.OrderBy = nil
+	innerCopy.HasExtended = true
+
+	innerTbl, err := ec.evalSelect(&innerCopy, nil)
+	if err != nil {
+		return nil, err
+	}
+
+	keySet := make(map[uint64][][]query.Value, len(innerTbl.rows))
+	for _, r := range innerTbl.rows {
+		hasNull := false
+		for _, v := range r {
+			if v.IsNullOrMissing() {
+				hasNull = true
+				break
+			}
+		}
+		if hasNull {
+			continue
+		}
+		h := query.HashValueTuple(r)
+		keySet[h] = append(keySet[h], r)
+	}
+
+	return &resolvedExistsExpr{
+		OuterExprs: outerCorrExprs,
+		KeySet:     keySet,
+		Negated:    ex.Negated,
+	}, nil
+}
+
+// --- In-memory GROUP BY & Aggregates ---
+
+func containsNonWindowAggregate(e Expr) bool {
+	if e == nil {
+		return false
+	}
+	switch n := e.(type) {
+	case *WindowExpr:
+		return false
+	case *FuncExpr:
+		switch n.Name {
+		case "COUNT", "SUM", "AVG", "MIN", "MAX":
+			return true
+		}
+		for _, a := range n.Args {
+			if containsNonWindowAggregate(a) {
+				return true
+			}
+		}
+	case *BinaryExpr:
+		return containsNonWindowAggregate(n.Left) || containsNonWindowAggregate(n.Right)
+	case *UnaryExpr:
+		return containsNonWindowAggregate(n.Child)
+	case *BetweenExpr:
+		return containsNonWindowAggregate(n.Child) || containsNonWindowAggregate(n.Low) || containsNonWindowAggregate(n.High)
+	case *InExpr:
+		return containsNonWindowAggregate(n.Child)
+	case *LikeExpr:
+		return containsNonWindowAggregate(n.Child) || containsNonWindowAggregate(n.Pattern)
+	case *CastExpr:
+		return containsNonWindowAggregate(n.Expr)
+	case *CaseExpr:
+		if containsNonWindowAggregate(n.Operand) || containsNonWindowAggregate(n.Else) {
+			return true
+		}
+		for _, w := range n.Whens {
+			if containsNonWindowAggregate(w.Cond) || containsNonWindowAggregate(w.Result) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+type memAggSpec struct {
+	name     string
+	fn       *FuncExpr
+	argExpr  *compiledMemExpr
+	distinct bool
+}
+
+func (ec *extendedExecCtx) execMemGroupBy(
+	src *memTable,
+	selItems []SelectItem,
+	groupBy []Expr,
+	having Expr,
+	orderBy []OrderByItem,
+) (*memTable, []SelectItem, []OrderByItem, error) {
+	// Compile GROUP BY key expressions.
+	grpExprs := make([]*compiledMemExpr, len(groupBy))
+	grpKeyNames := make([]string, len(groupBy))
+	grpCanon := make(map[string]string, len(groupBy))
+	for i, ge := range groupBy {
+		ce, err := compileMemExpr(ge, src, ec.params)
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		grpExprs[i] = ce
+		kName := fmt.Sprintf("__grp_%d", i)
+		grpKeyNames[i] = kName
+		grpCanon[exprCanonKey(ge)] = kName
+		if id, ok := ge.(*IdentExpr); ok {
+			grpCanon[id.Path()] = kName
+			if len(id.Parts) > 1 {
+				grpCanon[id.Parts[len(id.Parts)-1]] = kName
+			}
+		}
+	}
+
+	// Collect all non-window aggregate calls and rewrite expressions to reference __agg_N / __grp_N.
+	var aggs []memAggSpec
+	aggCanon := make(map[string]string)
+
+	var rewriteAggExpr func(e Expr) (Expr, error)
+	rewriteAggExpr = func(e Expr) (Expr, error) {
+		if e == nil {
+			return nil, nil
+		}
+		if kName, ok := grpCanon[exprCanonKey(e)]; ok {
+			return &IdentExpr{Parts: []string{kName}}, nil
+		}
+		if id, ok := e.(*IdentExpr); ok {
+			if kName, found := grpCanon[id.Path()]; found {
+				return &IdentExpr{Parts: []string{kName}}, nil
+			}
+		}
+		switch n := e.(type) {
+		case *WindowExpr:
+			newArgs := make([]Expr, len(n.Func.Args))
+			for i, a := range n.Func.Args {
+				ra, err := rewriteAggExpr(a)
+				if err != nil {
+					return nil, err
+				}
+				newArgs[i] = ra
+			}
+			newFn := *n.Func
+			newFn.Args = newArgs
+			newPart := make([]Expr, len(n.Over.PartitionBy))
+			for i, p := range n.Over.PartitionBy {
+				rp, err := rewriteAggExpr(p)
+				if err != nil {
+					return nil, err
+				}
+				newPart[i] = rp
+			}
+			newOrd := make([]OrderByItem, len(n.Over.OrderBy))
+			for i, o := range n.Over.OrderBy {
+				ro, err := rewriteAggExpr(o.Expr)
+				if err != nil {
+					return nil, err
+				}
+				newOrd[i] = o
+				newOrd[i].Expr = ro
+			}
+			return &WindowExpr{Func: &newFn, Over: &WindowSpec{PartitionBy: newPart, OrderBy: newOrd}}, nil
+
+		case *FuncExpr:
+			switch n.Name {
+			case "COUNT", "SUM", "AVG", "MIN", "MAX":
+				ck := exprCanonKey(n)
+				if existing, ok := aggCanon[ck]; ok {
+					return &IdentExpr{Parts: []string{existing}}, nil
+				}
+				var argCE *compiledMemExpr
+				if !n.Star {
+					if len(n.Args) != 1 {
+						return nil, fmt.Errorf("%w: %s requires 1 argument", ErrSyntax, n.Name)
+					}
+					var err error
+					argCE, err = compileMemExpr(n.Args[0], src, ec.params)
+					if err != nil {
+						return nil, err
+					}
+				}
+				aName := fmt.Sprintf("__agg_%d", len(aggs))
+				aggs = append(aggs, memAggSpec{
+					name:     aName,
+					fn:       n,
+					argExpr:  argCE,
+					distinct: n.Distinct,
+				})
+				aggCanon[ck] = aName
+				return &IdentExpr{Parts: []string{aName}}, nil
+			default:
+				newArgs := make([]Expr, len(n.Args))
+				for i, a := range n.Args {
+					ra, err := rewriteAggExpr(a)
+					if err != nil {
+						return nil, err
+					}
+					newArgs[i] = ra
+				}
+				cp := *n
+				cp.Args = newArgs
+				return &cp, nil
+			}
+
+		case *BinaryExpr:
+			l, err := rewriteAggExpr(n.Left)
+			if err != nil {
+				return nil, err
+			}
+			r, err := rewriteAggExpr(n.Right)
+			if err != nil {
+				return nil, err
+			}
+			return &BinaryExpr{Op: n.Op, Left: l, Right: r}, nil
+
+		case *UnaryExpr:
+			ch, err := rewriteAggExpr(n.Child)
+			if err != nil {
+				return nil, err
+			}
+			return &UnaryExpr{Op: n.Op, Child: ch}, nil
+
+		case *CastExpr:
+			ch, err := rewriteAggExpr(n.Expr)
+			if err != nil {
+				return nil, err
+			}
+			return &CastExpr{Expr: ch, TargetType: n.TargetType}, nil
+
+		case *CaseExpr:
+			op, err := rewriteAggExpr(n.Operand)
+			if err != nil {
+				return nil, err
+			}
+			el, err := rewriteAggExpr(n.Else)
+			if err != nil {
+				return nil, err
+			}
+			whens := make([]CaseWhen, len(n.Whens))
+			for i, w := range n.Whens {
+				c, err := rewriteAggExpr(w.Cond)
+				if err != nil {
+					return nil, err
+				}
+				r, err := rewriteAggExpr(w.Result)
+				if err != nil {
+					return nil, err
+				}
+				whens[i] = CaseWhen{Cond: c, Result: r}
+			}
+			return &CaseExpr{Operand: op, Whens: whens, Else: el}, nil
+
+		default:
+			return e, nil
+		}
+	}
+
+	newSel := make([]SelectItem, len(selItems))
+	for i, item := range selItems {
+		newSel[i] = item
+		if !item.Star && item.Expr != nil {
+			re, err := rewriteAggExpr(item.Expr)
+			if err != nil {
+				return nil, nil, nil, err
+			}
+			newSel[i].Expr = re
+		}
+	}
+	var newHaving Expr
+	if having != nil {
+		var err error
+		newHaving, err = rewriteAggExpr(having)
+		if err != nil {
+			return nil, nil, nil, err
+		}
+	}
+	newOrd := make([]OrderByItem, len(orderBy))
+	for i, ob := range orderBy {
+		newOrd[i] = ob
+		re, err := rewriteAggExpr(ob.Expr)
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		newOrd[i].Expr = re
+	}
+
+	// Build groups.
+	type groupState struct {
+		keys         []query.Value
+		accs         []windowAggAcc
+		distinctSets []map[uint64][]query.Value
+	}
+	newGroupState := func(keys []query.Value) *groupState {
+		accs := make([]windowAggAcc, len(aggs))
+		var dSets []map[uint64][]query.Value
+		for i, a := range aggs {
+			accs[i] = windowAggAcc{op: a.fn.Name, star: a.fn.Star}
+			if a.distinct {
+				if dSets == nil {
+					dSets = make([]map[uint64][]query.Value, len(aggs))
+				}
+				dSets[i] = make(map[uint64][]query.Value)
+			}
+		}
+		return &groupState{keys: keys, accs: accs, distinctSets: dSets}
+	}
+
+	buckets := make(map[uint64][]*groupState)
+	var groups []*groupState
+	keyBuf := make([]query.Value, len(grpExprs))
+
+	for _, row := range src.rows {
+		for i, ce := range grpExprs {
+			v, err := ce.eval(row)
+			if err != nil {
+				return nil, nil, nil, err
+			}
+			keyBuf[i] = v
+		}
+		var gs *groupState
+		if len(grpExprs) == 0 {
+			if len(groups) == 0 {
+				gs = newGroupState(nil)
+				groups = append(groups, gs)
+			} else {
+				gs = groups[0]
+			}
+		} else {
+			h := query.HashValueTuple(keyBuf)
+			for _, cand := range buckets[h] {
+				if valueTuplesEqual(cand.keys, keyBuf) {
+					gs = cand
+					break
+				}
+			}
+			if gs == nil {
+				kCopy := make([]query.Value, len(keyBuf))
+				copy(kCopy, keyBuf)
+				gs = newGroupState(kCopy)
+				groups = append(groups, gs)
+				buckets[h] = append(buckets[h], gs)
+			}
+		}
+
+		for i, a := range aggs {
+			if a.fn.Star {
+				gs.accs[i].add(query.Int64Value(1))
+				continue
+			}
+			v, err := a.argExpr.eval(row)
+			if err != nil {
+				return nil, nil, nil, err
+			}
+			if a.distinct {
+				if v.IsNullOrMissing() {
+					continue
+				}
+				h := query.HashValue(v)
+				dup := false
+				for _, prev := range gs.distinctSets[i][h] {
+					if query.ValuesEqualForGroup(prev, v, query.NullSemanticsSQL) {
+						dup = true
+						break
+					}
+				}
+				if dup {
+					continue
+				}
+				gs.distinctSets[i][h] = append(gs.distinctSets[i][h], v)
+			}
+			gs.accs[i].add(v)
+		}
+	}
+
+	// Scalar aggregate without GROUP BY on empty input produces 1 row.
+	if len(groups) == 0 && len(grpExprs) == 0 {
+		groups = append(groups, newGroupState(nil))
+	}
+
+	// Build grouped memTable.
+	outCols := make([]string, 0, len(grpKeyNames)+len(aggs))
+	outCols = append(outCols, grpKeyNames...)
+	for _, a := range aggs {
+		outCols = append(outCols, a.name)
+	}
+	grpTbl := newMemTable(outCols)
+	grpTbl.rows = make([][]query.Value, 0, len(groups))
+	for _, gs := range groups {
+		row := make([]query.Value, len(outCols))
+		copy(row, gs.keys)
+		for i := range aggs {
+			row[len(grpKeyNames)+i] = gs.accs[i].result()
+		}
+		if err := ec.budget.addValues(row); err != nil {
+			return nil, nil, nil, err
+		}
+		grpTbl.rows = append(grpTbl.rows, row)
+	}
+
+	// Apply HAVING filter.
+	if newHaving != nil {
+		hCE, err := compileMemExpr(newHaving, grpTbl, ec.params)
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		filtered := make([][]query.Value, 0, len(grpTbl.rows))
+		for _, row := range grpTbl.rows {
+			ok, err := hCE.evalBool(row)
+			if err != nil {
+				return nil, nil, nil, err
+			}
+			if ok {
+				filtered = append(filtered, row)
+			}
+		}
+		grpTbl.rows = filtered
+	}
+
+	return grpTbl, newSel, newOrd, nil
+}
+
+// --- Expression Evaluator over memTable rows ---
+
+type compiledMemExpr struct {
+	slotOnly bool
+	slotIdx  int
+	qExpr    *query.CompiledExpr
+	custom   func(row []query.Value) (query.Value, error)
+}
+
+func (c *compiledMemExpr) eval(row []query.Value) (query.Value, error) {
+	if c.slotOnly {
+		if c.slotIdx < 0 || c.slotIdx >= len(row) {
+			return query.NullValue(), nil
+		}
+		return row[c.slotIdx], nil
+	}
+	if c.custom != nil {
+		return c.custom(row)
+	}
+	return c.qExpr.Eval(row, query.RowMeta{}, nil, query.NullSemanticsSQL)
+}
+
+func (c *compiledMemExpr) evalBool(row []query.Value) (bool, error) {
+	v, err := c.eval(row)
+	if err != nil {
+		return false, err
+	}
+	return v.Kind == query.KindBool && v.Bool, nil
+}
+
+func exprHasCustomNode(e Expr) bool {
+	if e == nil {
+		return false
+	}
+	switch n := e.(type) {
+	case *resolvedInSubqueryExpr, *resolvedExistsExpr:
+		return true
+	case *BinaryExpr:
+		return exprHasCustomNode(n.Left) || exprHasCustomNode(n.Right)
+	case *UnaryExpr:
+		return exprHasCustomNode(n.Child)
+	case *CaseExpr:
+		if exprHasCustomNode(n.Operand) || exprHasCustomNode(n.Else) {
+			return true
+		}
+		for _, w := range n.Whens {
+			if exprHasCustomNode(w.Cond) || exprHasCustomNode(w.Result) {
+				return true
+			}
+		}
+		return false
+	default:
+		return false
+	}
+}
+
+func compileMemExpr(e Expr, tbl *memTable, params []ParamValue) (*compiledMemExpr, error) {
+	if id, ok := e.(*IdentExpr); ok {
+		slot := tbl.resolveSlot(id.Path())
+		if slot >= 0 {
+			return &compiledMemExpr{slotOnly: true, slotIdx: slot}, nil
+		}
+	}
+	if exprHasCustomNode(e) {
+		fn, err := compileCustomMemExpr(e, tbl, params)
+		if err != nil {
+			return nil, err
+		}
+		return &compiledMemExpr{custom: fn}, nil
+	}
+	qe, err := lowerExprForMem(e, params)
+	if err != nil {
+		return nil, err
+	}
+	qParams := make([]query.Value, len(params))
+	for i, p := range params {
+		if p.IsVec {
+			qParams[i] = query.NullValue()
+		} else {
+			qParams[i] = p.Val
+		}
+	}
+	ce, err := query.CompileExpr(qe, func(path string) int {
+		return tbl.resolveSlot(path)
+	}, qParams)
+	if err != nil {
+		return nil, err
+	}
+	return &compiledMemExpr{qExpr: ce}, nil
+}
+
+func compileCustomMemExpr(e Expr, tbl *memTable, params []ParamValue) (func(row []query.Value) (query.Value, error), error) {
+	switch n := e.(type) {
+	case *resolvedInSubqueryExpr:
+		chCE, err := compileMemExpr(n.Child, tbl, params)
+		if err != nil {
+			return nil, err
+		}
+		// Pre-index non-null values in a hash map for O(1) lookup.
+		valBuckets := make(map[uint64][]query.Value, len(n.Values))
+		for _, v := range n.Values {
+			h := query.HashValue(v)
+			valBuckets[h] = append(valBuckets[h], v)
+		}
+		totalLen := len(n.Values)
+		if n.HasNull {
+			totalLen++
+		}
+		return func(row []query.Value) (query.Value, error) {
+			lhs, err := chCE.eval(row)
+			if err != nil {
+				return query.Value{}, err
+			}
+			// SQL 3-valued NULL semantics for IN / NOT IN:
+			if totalLen == 0 {
+				return query.BoolValue(n.Negated), nil
+			}
+			if lhs.IsNullOrMissing() {
+				return query.NullValue(), nil
+			}
+			h := query.HashValue(lhs)
+			matched := false
+			for _, cand := range valBuckets[h] {
+				if cmp, ok := query.CompareValues(lhs, cand, query.NullSemanticsSQL); ok && cmp == 0 {
+					matched = true
+					break
+				}
+			}
+			if matched {
+				return query.BoolValue(!n.Negated), nil
+			}
+			if n.HasNull {
+				return query.NullValue(), nil
+			}
+			return query.BoolValue(n.Negated), nil
+		}, nil
+
+	case *resolvedExistsExpr:
+		outerCEs := make([]*compiledMemExpr, len(n.OuterExprs))
+		for i, oe := range n.OuterExprs {
+			ce, err := compileMemExpr(oe, tbl, params)
+			if err != nil {
+				return nil, err
+			}
+			outerCEs[i] = ce
+		}
+		return func(row []query.Value) (query.Value, error) {
+			tuple := make([]query.Value, len(outerCEs))
+			for i, ce := range outerCEs {
+				v, err := ce.eval(row)
+				if err != nil {
+					return query.Value{}, err
+				}
+				if v.IsNullOrMissing() {
+					return query.BoolValue(n.Negated), nil
+				}
+				tuple[i] = v
+			}
+			h := query.HashValueTuple(tuple)
+			found := false
+			for _, cand := range n.KeySet[h] {
+				if valueTuplesEqual(cand, tuple) {
+					found = true
+					break
+				}
+			}
+			if n.Negated {
+				found = !found
+			}
+			return query.BoolValue(found), nil
+		}, nil
+
+	case *BinaryExpr:
+		lCE, err := compileMemExpr(n.Left, tbl, params)
+		if err != nil {
+			return nil, err
+		}
+		rCE, err := compileMemExpr(n.Right, tbl, params)
+		if err != nil {
+			return nil, err
+		}
+		if n.Op == query.OpAnd {
+			return func(row []query.Value) (query.Value, error) {
+				lv, err := lCE.eval(row)
+				if err != nil {
+					return query.Value{}, err
+				}
+				if lv.Kind == query.KindBool && !lv.Bool {
+					return query.BoolValue(false), nil
+				}
+				rv, err := rCE.eval(row)
+				if err != nil {
+					return query.Value{}, err
+				}
+				if rv.Kind == query.KindBool && !rv.Bool {
+					return query.BoolValue(false), nil
+				}
+				if lv.Kind == query.KindBool && lv.Bool && rv.Kind == query.KindBool && rv.Bool {
+					return query.BoolValue(true), nil
+				}
+				return query.NullValue(), nil
+			}, nil
+		}
+		if n.Op == query.OpOr {
+			return func(row []query.Value) (query.Value, error) {
+				lv, err := lCE.eval(row)
+				if err != nil {
+					return query.Value{}, err
+				}
+				if lv.Kind == query.KindBool && lv.Bool {
+					return query.BoolValue(true), nil
+				}
+				rv, err := rCE.eval(row)
+				if err != nil {
+					return query.Value{}, err
+				}
+				if rv.Kind == query.KindBool && rv.Bool {
+					return query.BoolValue(true), nil
+				}
+				if lv.Kind == query.KindBool && !lv.Bool && rv.Kind == query.KindBool && !rv.Bool {
+					return query.BoolValue(false), nil
+				}
+				return query.NullValue(), nil
+			}, nil
+		}
+		return nil, fmt.Errorf("%w: unsupported binary operator with subquery predicate", ErrUnsupportedSQL)
+
+	case *UnaryExpr:
+		chCE, err := compileMemExpr(n.Child, tbl, params)
+		if err != nil {
+			return nil, err
+		}
+		if n.Op == query.OpNot {
+			return func(row []query.Value) (query.Value, error) {
+				v, err := chCE.eval(row)
+				if err != nil {
+					return query.Value{}, err
+				}
+				if v.IsNullOrMissing() {
+					return query.NullValue(), nil
+				}
+				if v.Kind == query.KindBool {
+					return query.BoolValue(!v.Bool), nil
+				}
+				return query.NullValue(), nil
+			}, nil
+		}
+		return nil, fmt.Errorf("%w: unsupported unary operator with subquery predicate", ErrUnsupportedSQL)
+
+	case *CaseExpr:
+		var opCE *compiledMemExpr
+		if n.Operand != nil {
+			var err error
+			opCE, err = compileMemExpr(n.Operand, tbl, params)
+			if err != nil {
+				return nil, err
+			}
+		}
+		condCEs := make([]*compiledMemExpr, len(n.Whens))
+		resCEs := make([]*compiledMemExpr, len(n.Whens))
+		for i, w := range n.Whens {
+			var err error
+			condCEs[i], err = compileMemExpr(w.Cond, tbl, params)
+			if err != nil {
+				return nil, err
+			}
+			resCEs[i], err = compileMemExpr(w.Result, tbl, params)
+			if err != nil {
+				return nil, err
+			}
+		}
+		var elseCE *compiledMemExpr
+		if n.Else != nil {
+			var err error
+			elseCE, err = compileMemExpr(n.Else, tbl, params)
+			if err != nil {
+				return nil, err
+			}
+		}
+		return func(row []query.Value) (query.Value, error) {
+			var opVal query.Value
+			if opCE != nil {
+				var err error
+				opVal, err = opCE.eval(row)
+				if err != nil {
+					return query.Value{}, err
+				}
+			}
+			for i := range condCEs {
+				cv, err := condCEs[i].eval(row)
+				if err != nil {
+					return query.Value{}, err
+				}
+				matched := false
+				if opCE != nil {
+					if cmp, ok := query.CompareValues(opVal, cv, query.NullSemanticsSQL); ok && cmp == 0 {
+						matched = true
+					}
+				} else {
+					matched = cv.Kind == query.KindBool && cv.Bool
+				}
+				if matched {
+					return resCEs[i].eval(row)
+				}
+			}
+			if elseCE != nil {
+				return elseCE.eval(row)
+			}
+			return query.NullValue(), nil
+		}, nil
+
+	default:
+		ce, err := compileMemExpr(e, tbl, params)
+		if err != nil {
+			return nil, err
+		}
+		return ce.eval, nil
+	}
+}
+
+func lowerExprForMem(e Expr, params []ParamValue) (*query.Expr, error) {
+	if e == nil {
+		return nil, nil
+	}
+	switch n := e.(type) {
+	case *LiteralExpr:
+		return query.Lit(n.Val), nil
+	case *ParamExpr:
+		if n.Index < 0 || n.Index >= len(params) {
+			return nil, fmt.Errorf("%w: parameter index %d out of range", ErrSyntax, n.Index+1)
+		}
+		return query.Param(n.Index), nil
+	case *IdentExpr:
+		return query.Field(n.Path()), nil
+	case *BinaryExpr:
+		l, err := lowerExprForMem(n.Left, params)
+		if err != nil {
+			return nil, err
+		}
+		r, err := lowerExprForMem(n.Right, params)
+		if err != nil {
+			return nil, err
+		}
+		return query.Bin(n.Op, l, r), nil
+	case *UnaryExpr:
+		ch, err := lowerExprForMem(n.Child, params)
+		if err != nil {
+			return nil, err
+		}
+		return &query.Expr{Kind: query.ExprUnary, UnOp: n.Op, Child: ch}, nil
+	case *BetweenExpr:
+		ch, err := lowerExprForMem(n.Child, params)
+		if err != nil {
+			return nil, err
+		}
+		lo, err := lowerExprForMem(n.Low, params)
+		if err != nil {
+			return nil, err
+		}
+		hi, err := lowerExprForMem(n.High, params)
+		if err != nil {
+			return nil, err
+		}
+		expr := query.And(query.Gte(ch, lo), query.Lte(ch, hi))
+		if n.Negated {
+			return query.Not(expr), nil
+		}
+		return expr, nil
+	case *InExpr:
+		ch, err := lowerExprForMem(n.Child, params)
+		if err != nil {
+			return nil, err
+		}
+		vals := make([]query.Value, len(n.List))
+		for i, item := range n.List {
+			v, err := evalStaticParamExpr(item, params)
+			if err != nil {
+				return nil, fmt.Errorf("%w: IN list elements must be literals or parameters", ErrUnsupportedSQL)
+			}
+			vals[i] = v
+		}
+		if n.Negated {
+			return query.NotIn(ch, vals...), nil
+		}
+		return query.In(ch, vals...), nil
+	case *LikeExpr:
+		ch, err := lowerExprForMem(n.Child, params)
+		if err != nil {
+			return nil, err
+		}
+		pv, err := evalStaticParamExpr(n.Pattern, params)
+		if err != nil || pv.Kind != query.KindString {
+			return nil, fmt.Errorf("%w: LIKE/ILIKE pattern must be a string literal or parameter", ErrUnsupportedSQL)
+		}
+		return &query.Expr{
+			Kind:            query.ExprLike,
+			Child:           ch,
+			Pattern:         pv.AsString(),
+			CaseInsensitive: n.CaseInsensitive,
+			Negated:         n.Negated,
+		}, nil
+	case *JSONPathExpr:
+		target, err := lowerExprForMem(n.Target, params)
+		if err != nil {
+			return nil, err
+		}
+		out := query.Call("JSON_EXTRACT", target, query.Lit(query.StringValue("$."+strings.Join(n.Path, "."))))
+		if n.AsText {
+			return query.Call("JSON_TEXT", out), nil
+		}
+		return out, nil
+	case *CastExpr:
+		ch, err := lowerExprForMem(n.Expr, params)
+		if err != nil {
+			return nil, err
+		}
+		return query.Call("CAST", ch, query.Lit(query.StringValue(n.TargetType))), nil
+	case *CaseExpr:
+		var args []*query.Expr
+		var opExpr *query.Expr
+		if n.Operand != nil {
+			var err error
+			opExpr, err = lowerExprForMem(n.Operand, params)
+			if err != nil {
+				return nil, err
+			}
+		}
+		for _, w := range n.Whens {
+			cond, err := lowerExprForMem(w.Cond, params)
+			if err != nil {
+				return nil, err
+			}
+			if opExpr != nil {
+				cond = query.Eq(opExpr, cond)
+			}
+			res, err := lowerExprForMem(w.Result, params)
+			if err != nil {
+				return nil, err
+			}
+			args = append(args, cond, res)
+		}
+		if n.Else != nil {
+			el, err := lowerExprForMem(n.Else, params)
+			if err != nil {
+				return nil, err
+			}
+			args = append(args, el)
+		}
+		return query.Call("CASE", args...), nil
+	case *FuncExpr:
+		if n.Name == "VERSION" {
+			if len(n.Args) != 0 {
+				return nil, fmt.Errorf("%w: VERSION() takes no arguments", ErrSyntax)
+			}
+			return query.Lit(query.StringValue("TreeDB/sql")), nil
+		}
+		args := make([]*query.Expr, len(n.Args))
+		for i, a := range n.Args {
+			qa, err := lowerExprForMem(a, params)
+			if err != nil {
+				return nil, err
+			}
+			args[i] = qa
+		}
+		return query.Call(n.Name, args...), nil
+	default:
+		return nil, fmt.Errorf("%w: unsupported expression %T", ErrUnsupportedSQL, e)
+	}
+}
+
+func evalStaticParamExpr(e Expr, params []ParamValue) (query.Value, error) {
+	switch n := e.(type) {
+	case *LiteralExpr:
+		return n.Val, nil
+	case *ParamExpr:
+		if n.Index < 0 || n.Index >= len(params) {
+			return query.Value{}, fmt.Errorf("%w: parameter index %d out of range", ErrSyntax, n.Index+1)
+		}
+		return params[n.Index].Val, nil
+	default:
+		return query.Value{}, fmt.Errorf("%w: expected literal or parameter", ErrSyntax)
+	}
+}
+
+func exprCanonKey(e Expr) string {
+	switch n := e.(type) {
+	case *IdentExpr:
+		return "id:" + n.Path()
+	case *LiteralExpr:
+		return fmt.Sprintf("lit:%v:%v:%v:%s", n.Val.Kind, n.Val.I64, n.Val.F64, n.Val.AsString())
+	case *FuncExpr:
+		var b strings.Builder
+		b.WriteString("fn:")
+		b.WriteString(n.Name)
+		if n.Distinct {
+			b.WriteString(":D")
+		}
+		if n.Star {
+			b.WriteString(":*")
+		}
+		for _, a := range n.Args {
+			b.WriteByte('(')
+			b.WriteString(exprCanonKey(a))
+			b.WriteByte(')')
+		}
+		return b.String()
+	case *BinaryExpr:
+		return fmt.Sprintf("bin:%d(%s,%s)", n.Op, exprCanonKey(n.Left), exprCanonKey(n.Right))
+	case *UnaryExpr:
+		return fmt.Sprintf("un:%d(%s)", n.Op, exprCanonKey(n.Child))
+	default:
+		return fmt.Sprintf("%T:%v", e, e)
+	}
+}
+
+var _ = math.MaxInt64

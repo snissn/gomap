@@ -6,6 +6,7 @@ import (
 	"database/sql/driver"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"math/big"
@@ -718,7 +719,9 @@ func (c *sqlConn) execDMLASTInTx(ctx context.Context, stmt Stmt, args []driver.N
 		return nil, fmt.Errorf("%w: write statements are not permitted in read-only transactions", ErrTransactionsUnsupported)
 	}
 	switch stmt.(type) {
-	case *CreateTableStmt, *DropTableStmt, *CreateIndexStmt:
+	case *CreateTableStmt, *DropTableStmt, *CreateIndexStmt,
+		*DropIndexStmt, *TruncateTableStmt, *AlterTableAddColumnStmt,
+		*CreateViewStmt, *DropViewStmt:
 		return nil, fmt.Errorf("%w: DDL statements are not permitted inside a transaction", ErrTransactionsUnsupported)
 	}
 	if expected := stmtNumParams(stmt); expected >= 0 && len(args) != expected {
@@ -1298,8 +1301,16 @@ func (c *sqlConn) execQueryASTInTx(ctx context.Context, stmt Stmt, args []driver
 	if err != nil {
 		return nil, err
 	}
+	if sel.HasExtended || sel.From.Name == "" {
+		return nil, fmt.Errorf("%w: extended SELECT (CTEs, subqueries, window functions, outer joins, literal SELECT) is not supported inside a transaction", ErrTransactionsUnsupported)
+	}
 	col, err := c.connector.mgr.OpenCollection(sel.From.Name)
 	if err != nil {
+		if errors.Is(err, collections.ErrCollectionNotFound) {
+			if _, isView, vErr := lookupView(ctx, c.connector.mgr, sel.From.Name); vErr == nil && isView {
+				return nil, fmt.Errorf("%w: views are not supported inside a transaction", ErrTransactionsUnsupported)
+			}
+		}
 		return nil, err
 	}
 	if sel.Explain {

@@ -89,19 +89,14 @@ func TestSQLFailClosedUnsupported(t *testing.T) {
 		name string
 		sql  string
 	}{
-		{"scalar_subquery", "SELECT (SELECT COUNT(*) FROM b) FROM a"},
-		{"from_subquery", "SELECT x FROM (SELECT x FROM a)"},
-		{"in_subquery", "SELECT x FROM a WHERE x IN (SELECT y FROM b)"},
-		{"cte_with", "WITH cte AS (SELECT x FROM a) SELECT x FROM cte"},
-		{"window_over", "SELECT ROW_NUMBER() OVER (ORDER BY x) FROM a"},
-		{"right_join", "SELECT a.x FROM a RIGHT JOIN b ON a.id = b._id"},
-		{"full_join", "SELECT a.x FROM a FULL OUTER JOIN b ON a.id = b._id"},
-		{"ddl_create_view", "CREATE VIEW v AS SELECT * FROM users"},
-		{"ddl_drop_view", "DROP VIEW v"},
-		{"ddl_alter", "ALTER TABLE users ADD COLUMN age INT"},
-		{"ddl_truncate", "TRUNCATE TABLE users"},
-		{"multi_statement", "SELECT a FROM t; SELECT b FROM t"},
-		{"sql_begin", "BEGIN"},
+		{"cte_recursive", "WITH RECURSIVE cte AS (SELECT 1) SELECT * FROM cte"},
+		{"window_rows_frame", "SELECT SUM(x) OVER (ORDER BY x ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) FROM a"},
+		{"window_range_frame", "SELECT SUM(x) OVER (ORDER BY x RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) FROM a"},
+		{"window_in_where", "SELECT x FROM a WHERE ROW_NUMBER() OVER (ORDER BY x) = 1"},
+		{"ddl_alter_drop_column", "ALTER TABLE users DROP COLUMN age"},
+		{"ddl_drop_index_no_on", "DROP INDEX idx_users"},
+		{"multi_statement_parse", "SELECT a FROM t; SELECT b FROM t"},
+		{"sql_begin_parse", "BEGIN"},
 	}
 
 	for _, tc := range unsupported {

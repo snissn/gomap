@@ -243,7 +243,8 @@ func (p *parser) expectIdent() (string, error) {
 
 func isSoftIdentKeyword(k TokenKind) bool {
 	switch k {
-	case TokDesc, TokAsc, TokFirst, TokLast, TokValues, TokSet, TokOffset, TokShow:
+	case TokDesc, TokAsc, TokFirst, TokLast, TokValues, TokSet, TokOffset, TokShow,
+		TokRecursive, TokPartition, TokAdd, TokColumn, TokView, TokReplace, TokRows, TokRange:
 		return true
 	default:
 		return false
@@ -262,23 +263,30 @@ func (p *parser) parseStatement() (Stmt, error) {
 	var err error
 	switch p.cur.Kind {
 	case TokWith:
-		return nil, fmt.Errorf("%w: CTEs (WITH) are not supported", ErrUnsupportedSQL)
+		stmt, err = p.parseWithSelect()
 	case TokCreate:
 		stmt, err = p.parseCreate()
 	case TokDrop:
 		stmt, err = p.parseDrop()
 	case TokShow:
 		stmt, err = p.parseShow()
-	case TokAlter, TokTruncate:
-		return nil, fmt.Errorf("%w: DDL statements (%s) are not supported", ErrUnsupportedSQL, strings.ToUpper(p.cur.Raw))
+	case TokAlter:
+		stmt, err = p.parseAlter()
+	case TokTruncate:
+		stmt, err = p.parseTruncate()
 	case TokBegin, TokCommit, TokRollback:
 		return nil, fmt.Errorf("%w: SQL transaction control (%s) is not supported", ErrUnsupportedSQL, strings.ToUpper(p.cur.Raw))
 	case TokExplain:
 		p.advance()
-		if p.cur.Kind != TokSelect {
+		var sel *SelectStmt
+		switch p.cur.Kind {
+		case TokSelect:
+			sel, err = p.parseSelect()
+		case TokWith:
+			sel, err = p.parseWithSelect()
+		default:
 			return nil, fmt.Errorf("%w: EXPLAIN only supports SELECT statements", ErrUnsupportedSQL)
 		}
-		sel, err := p.parseSelect()
 		if err != nil {
 			return nil, err
 		}
@@ -313,6 +321,82 @@ func (p *parser) parseStatement() (Stmt, error) {
 		return nil, fmt.Errorf("%w: unexpected trailing token %q at offset %d", ErrSyntax, p.cur.Raw, p.cur.Pos)
 	}
 	return stmt, nil
+}
+
+func (p *parser) parseWithSelect() (*SelectStmt, error) {
+	if _, err := p.expect(TokWith); err != nil {
+		return nil, err
+	}
+	if p.cur.Kind == TokRecursive {
+		return nil, fmt.Errorf("%w: WITH RECURSIVE CTEs are not supported", ErrUnsupportedSQL)
+	}
+	var ctes []*CTEDef
+	seen := make(map[string]struct{}, 4)
+	for {
+		name, err := p.expectIdent()
+		if err != nil {
+			return nil, err
+		}
+		if _, dup := seen[name]; dup {
+			return nil, fmt.Errorf("%w: duplicate CTE name %q", ErrSyntax, name)
+		}
+		seen[name] = struct{}{}
+		cte := &CTEDef{Name: name}
+		if p.cur.Kind == TokLParen {
+			p.advance()
+			if p.cur.Kind == TokRParen {
+				return nil, fmt.Errorf("%w: CTE %q column list cannot be empty", ErrSyntax, name)
+			}
+			for {
+				colName, err := p.expectIdent()
+				if err != nil {
+					return nil, err
+				}
+				cte.Columns = append(cte.Columns, colName)
+				if p.cur.Kind != TokComma {
+					break
+				}
+				p.advance()
+			}
+			if _, err := p.expect(TokRParen); err != nil {
+				return nil, err
+			}
+		}
+		if _, err := p.expect(TokAs); err != nil {
+			return nil, err
+		}
+		if _, err := p.expect(TokLParen); err != nil {
+			return nil, err
+		}
+		sub, err := p.parseSubquerySelect()
+		if err != nil {
+			return nil, err
+		}
+		if _, err := p.expect(TokRParen); err != nil {
+			return nil, err
+		}
+		cte.Query = sub
+		ctes = append(ctes, cte)
+		if p.cur.Kind != TokComma {
+			break
+		}
+		p.advance()
+	}
+	sel, err := p.parseSelect()
+	if err != nil {
+		return nil, err
+	}
+	sel.With = ctes
+	sel.HasExtended = true
+	sel.NumParam = p.maxParamIdx
+	return sel, nil
+}
+
+func (p *parser) parseSubquerySelect() (*SelectStmt, error) {
+	if p.cur.Kind == TokWith {
+		return p.parseWithSelect()
+	}
+	return p.parseSelect()
 }
 
 func (p *parser) parseSelect() (*SelectStmt, error) {
@@ -360,97 +444,112 @@ func (p *parser) parseSelect() (*SelectStmt, error) {
 		p.advance()
 	}
 
-	// FROM clause (required for collection queries).
-	if p.cur.Kind != TokFrom {
-		return nil, fmt.Errorf("%w: SELECT requires a FROM clause", ErrUnsupportedSQL)
-	}
-	p.advance()
-	if p.cur.Kind == TokLParen {
-		if p.peekToken().Kind == TokSelect || p.peekToken().Kind == TokWith {
-			return nil, fmt.Errorf("%w: subqueries in FROM are not supported", ErrUnsupportedSQL)
-		}
-		return nil, fmt.Errorf("%w: parenthesized FROM source is not supported", ErrUnsupportedSQL)
-	}
-	tableName, err := p.expectIdent()
-	if err != nil {
-		return nil, err
-	}
-	stmt.From.Name = tableName
-	if p.cur.Kind == TokAs {
+	// Optional FROM clause (omitted for literal SELECT).
+	if p.cur.Kind == TokFrom {
 		p.advance()
-		alias, err := p.expectIdent()
-		if err != nil {
-			return nil, err
-		}
-		stmt.From.Alias = alias
-	} else if p.cur.Kind == TokIdent || p.cur.Kind == TokQuotedIdent {
-		alias, err := p.expectIdent()
-		if err != nil {
-			return nil, err
-		}
-		stmt.From.Alias = alias
-	}
-
-	// Optional UNNEST and/or JOIN clauses.
-	for {
-		switch p.cur.Kind {
-		case TokComma:
+		if p.cur.Kind == TokLParen {
 			p.advance()
-			if p.cur.Kind != TokUnnest {
-				return nil, fmt.Errorf("%w: comma-separated FROM tables are only supported for UNNEST", ErrUnsupportedSQL)
+			if p.cur.Kind != TokSelect && p.cur.Kind != TokWith {
+				return nil, fmt.Errorf("%w: parenthesized FROM source is not supported", ErrUnsupportedSQL)
 			}
-			u, err := p.parseUnnest()
+			sub, err := p.parseSubquerySelect()
 			if err != nil {
 				return nil, err
 			}
-			if stmt.Unnest != nil {
-				return nil, fmt.Errorf("%w: multiple UNNEST clauses are not supported", ErrUnsupportedSQL)
+			if _, err := p.expect(TokRParen); err != nil {
+				return nil, err
 			}
-			stmt.Unnest = u
-
-		case TokCross:
+			stmt.From.Subquery = sub
+			stmt.HasExtended = true
+		} else {
+			tableName, err := p.expectIdent()
+			if err != nil {
+				return nil, err
+			}
+			stmt.From.Name = tableName
+		}
+		if p.cur.Kind == TokAs {
 			p.advance()
-			if _, err := p.expect(TokJoin); err != nil {
-				return nil, err
-			}
-			if p.cur.Kind != TokUnnest {
-				return nil, fmt.Errorf("%w: CROSS JOIN is only supported with UNNEST", ErrUnsupportedSQL)
-			}
-			u, err := p.parseUnnest()
+			alias, err := p.expectIdent()
 			if err != nil {
 				return nil, err
 			}
-			if stmt.Unnest != nil {
-				return nil, fmt.Errorf("%w: multiple UNNEST clauses are not supported", ErrUnsupportedSQL)
-			}
-			stmt.Unnest = u
-
-		case TokUnnest:
-			u, err := p.parseUnnest()
+			stmt.From.Alias = alias
+		} else if p.cur.Kind == TokIdent || p.cur.Kind == TokQuotedIdent {
+			alias, err := p.expectIdent()
 			if err != nil {
 				return nil, err
 			}
-			if stmt.Unnest != nil {
-				return nil, fmt.Errorf("%w: multiple UNNEST clauses are not supported", ErrUnsupportedSQL)
-			}
-			stmt.Unnest = u
+			stmt.From.Alias = alias
+		}
 
-		case TokRight, TokFull:
-			kw := strings.ToUpper(p.cur.Raw)
-			return nil, fmt.Errorf("%w: %s JOIN is not supported", ErrUnsupportedSQL, kw)
+		// Optional UNNEST and/or JOIN clauses.
+		for {
+			switch p.cur.Kind {
+			case TokComma:
+				p.advance()
+				if p.cur.Kind != TokUnnest {
+					return nil, fmt.Errorf("%w: comma-separated FROM tables are only supported for UNNEST", ErrUnsupportedSQL)
+				}
+				u, err := p.parseUnnest()
+				if err != nil {
+					return nil, err
+				}
+				if stmt.Unnest != nil {
+					return nil, fmt.Errorf("%w: multiple UNNEST clauses are not supported", ErrUnsupportedSQL)
+				}
+				stmt.Unnest = u
 
-		case TokInner, TokLeft, TokJoin:
-			j, err := p.parseJoin()
-			if err != nil {
-				return nil, err
-			}
-			if stmt.Join != nil {
-				return nil, fmt.Errorf("%w: multiple JOIN clauses are not supported", ErrUnsupportedSQL)
-			}
-			stmt.Join = j
+			case TokCross:
+				p.advance()
+				if _, err := p.expect(TokJoin); err != nil {
+					return nil, err
+				}
+				if p.cur.Kind != TokUnnest {
+					return nil, fmt.Errorf("%w: CROSS JOIN is only supported with UNNEST", ErrUnsupportedSQL)
+				}
+				u, err := p.parseUnnest()
+				if err != nil {
+					return nil, err
+				}
+				if stmt.Unnest != nil {
+					return nil, fmt.Errorf("%w: multiple UNNEST clauses are not supported", ErrUnsupportedSQL)
+				}
+				stmt.Unnest = u
 
-		default:
-			goto afterFrom
+			case TokUnnest:
+				u, err := p.parseUnnest()
+				if err != nil {
+					return nil, err
+				}
+				if stmt.Unnest != nil {
+					return nil, fmt.Errorf("%w: multiple UNNEST clauses are not supported", ErrUnsupportedSQL)
+				}
+				stmt.Unnest = u
+
+			case TokInner, TokLeft, TokRight, TokFull, TokJoin:
+				j, err := p.parseJoin()
+				if err != nil {
+					return nil, err
+				}
+				if stmt.Join != nil {
+					return nil, fmt.Errorf("%w: multiple JOIN clauses are not supported", ErrUnsupportedSQL)
+				}
+				if j.IsRight || j.IsFull {
+					stmt.HasExtended = true
+				}
+				stmt.Join = j
+
+			default:
+				goto afterFrom
+			}
+		}
+	} else {
+		stmt.HasExtended = true
+		for _, item := range stmt.Select {
+			if item.Star {
+				return nil, fmt.Errorf("%w: SELECT * requires a FROM clause", ErrSyntax)
+			}
 		}
 	}
 
@@ -559,6 +658,21 @@ afterFrom:
 		}
 	}
 
+	if stmt.Where != nil && exprContainsWindow(stmt.Where) {
+		return nil, fmt.Errorf("%w: window functions are not allowed in WHERE", ErrUnsupportedSQL)
+	}
+	for _, ge := range stmt.GroupBy {
+		if exprContainsWindow(ge) {
+			return nil, fmt.Errorf("%w: window functions are not allowed in GROUP BY", ErrUnsupportedSQL)
+		}
+	}
+	if stmt.Having != nil && exprContainsWindow(stmt.Having) {
+		return nil, fmt.Errorf("%w: window functions are not allowed in HAVING", ErrUnsupportedSQL)
+	}
+	if !stmt.HasExtended {
+		stmt.HasExtended = selectExprsNeedExtended(stmt)
+	}
+
 	stmt.NumParam = p.maxParamIdx
 	return stmt, nil
 }
@@ -600,6 +714,8 @@ func (p *parser) parseUnnest() (*UnnestClause, error) {
 
 func (p *parser) parseJoin() (*JoinClause, error) {
 	kind := query.JoinInner
+	isRight := false
+	isFull := false
 	switch p.cur.Kind {
 	case TokInner:
 		p.advance()
@@ -608,6 +724,24 @@ func (p *parser) parseJoin() (*JoinClause, error) {
 		}
 	case TokLeft:
 		kind = query.JoinLeft
+		p.advance()
+		if p.cur.Kind == TokOuter {
+			p.advance()
+		}
+		if _, err := p.expect(TokJoin); err != nil {
+			return nil, err
+		}
+	case TokRight:
+		isRight = true
+		p.advance()
+		if p.cur.Kind == TokOuter {
+			p.advance()
+		}
+		if _, err := p.expect(TokJoin); err != nil {
+			return nil, err
+		}
+	case TokFull:
+		isFull = true
 		p.advance()
 		if p.cur.Kind == TokOuter {
 			p.advance()
@@ -660,6 +794,8 @@ func (p *parser) parseJoin() (*JoinClause, error) {
 	}
 	return &JoinClause{
 		Kind:       kind,
+		IsRight:    isRight,
+		IsFull:     isFull,
 		Table:      table,
 		Alias:      alias,
 		LeftField:  left.Path(),
@@ -846,6 +982,9 @@ func (p *parser) parseAnd() (Expr, error) {
 func (p *parser) parseNot() (Expr, error) {
 	if p.cur.Kind == TokNot {
 		p.advance()
+		if p.cur.Kind == TokExists && p.peekToken().Kind == TokLParen {
+			return p.parseExists(true)
+		}
 		child, err := p.parseNot()
 		if err != nil {
 			return nil, err
@@ -853,6 +992,26 @@ func (p *parser) parseNot() (Expr, error) {
 		return &UnaryExpr{Op: query.OpNot, Child: child}, nil
 	}
 	return p.parseComparison()
+}
+
+func (p *parser) parseExists(negated bool) (Expr, error) {
+	if _, err := p.expect(TokExists); err != nil {
+		return nil, err
+	}
+	if _, err := p.expect(TokLParen); err != nil {
+		return nil, err
+	}
+	if p.cur.Kind != TokSelect && p.cur.Kind != TokWith {
+		return nil, fmt.Errorf("%w: EXISTS requires a SELECT subquery at offset %d", ErrSyntax, p.cur.Pos)
+	}
+	sub, err := p.parseSubquerySelect()
+	if err != nil {
+		return nil, err
+	}
+	if _, err := p.expect(TokRParen); err != nil {
+		return nil, err
+	}
+	return &ExistsExpr{Query: sub, Negated: negated}, nil
 }
 
 func (p *parser) parseComparison() (Expr, error) {
@@ -919,7 +1078,14 @@ func (p *parser) parsePostfixPredicate(left Expr, negated bool) (Expr, error) {
 			return nil, err
 		}
 		if p.cur.Kind == TokSelect || p.cur.Kind == TokWith {
-			return nil, fmt.Errorf("%w: subqueries in IN (...) are not supported", ErrUnsupportedSQL)
+			sub, err := p.parseSubquerySelect()
+			if err != nil {
+				return nil, err
+			}
+			if _, err := p.expect(TokRParen); err != nil {
+				return nil, err
+			}
+			return &InSubqueryExpr{Child: left, Query: sub, Negated: negated}, nil
 		}
 		var list []Expr
 		if p.cur.Kind != TokRParen {
@@ -1141,10 +1307,23 @@ func (p *parser) parsePrimary() (Expr, error) {
 		p.advance()
 		return &ParamExpr{Index: idx}, nil
 
+	case TokExists:
+		if p.peekToken().Kind == TokLParen {
+			return p.parseExists(false)
+		}
+		return p.parseIdentPath()
+
 	case TokLParen:
 		p.advance()
 		if p.cur.Kind == TokSelect || p.cur.Kind == TokWith {
-			return nil, fmt.Errorf("%w: scalar subqueries are not supported", ErrUnsupportedSQL)
+			sub, err := p.parseSubquerySelect()
+			if err != nil {
+				return nil, err
+			}
+			if _, err := p.expect(TokRParen); err != nil {
+				return nil, err
+			}
+			return &SubqueryExpr{Query: sub}, nil
 		}
 		inner, err := p.parseExpr()
 		if err != nil {
@@ -1265,11 +1444,94 @@ func (p *parser) parseFuncCall() (Expr, error) {
 	if _, err := p.expect(TokRParen); err != nil {
 		return nil, err
 	}
-	// Fail closed on window functions: OVER (...)
+	// Optional OVER (...) window specification.
 	if p.cur.Kind == TokOver {
-		return nil, fmt.Errorf("%w: window functions (OVER) are not supported", ErrUnsupportedSQL)
+		return p.parseWindowOver(fn)
 	}
 	return fn, nil
+}
+
+func (p *parser) parseWindowOver(fn *FuncExpr) (Expr, error) {
+	if _, err := p.expect(TokOver); err != nil {
+		return nil, err
+	}
+	for _, a := range fn.Args {
+		if exprContainsWindow(a) {
+			return nil, fmt.Errorf("%w: nested window functions are not supported", ErrUnsupportedSQL)
+		}
+	}
+	if _, err := p.expect(TokLParen); err != nil {
+		return nil, err
+	}
+	spec := &WindowSpec{}
+	if p.cur.Kind == TokPartition {
+		p.advance()
+		if _, err := p.expect(TokBy); err != nil {
+			return nil, err
+		}
+		for {
+			e, err := p.parseExpr()
+			if err != nil {
+				return nil, err
+			}
+			if exprContainsWindow(e) {
+				return nil, fmt.Errorf("%w: window functions are not allowed in PARTITION BY", ErrUnsupportedSQL)
+			}
+			spec.PartitionBy = append(spec.PartitionBy, e)
+			if p.cur.Kind != TokComma {
+				break
+			}
+			p.advance()
+		}
+	}
+	if p.cur.Kind == TokOrder {
+		p.advance()
+		if _, err := p.expect(TokBy); err != nil {
+			return nil, err
+		}
+		for {
+			e, err := p.parseExpr()
+			if err != nil {
+				return nil, err
+			}
+			if exprContainsWindow(e) {
+				return nil, fmt.Errorf("%w: window functions are not allowed in window ORDER BY", ErrUnsupportedSQL)
+			}
+			item := OrderByItem{Expr: e}
+			if p.cur.Kind == TokAsc {
+				p.advance()
+			} else if p.cur.Kind == TokDesc {
+				item.Desc = true
+				p.advance()
+			}
+			if p.cur.Kind == TokNulls {
+				p.advance()
+				item.HasNullsOrder = true
+				switch p.cur.Kind {
+				case TokFirst:
+					item.NullsLast = false
+					p.advance()
+				case TokLast:
+					item.NullsLast = true
+					p.advance()
+				default:
+					return nil, fmt.Errorf("%w: expected FIRST or LAST after NULLS at offset %d", ErrSyntax, p.cur.Pos)
+				}
+			}
+			spec.OrderBy = append(spec.OrderBy, item)
+			if p.cur.Kind != TokComma {
+				break
+			}
+			p.advance()
+		}
+	}
+	if p.cur.Kind == TokRows || p.cur.Kind == TokRange || p.isIdentWord("GROUPS") {
+		return nil, fmt.Errorf("%w: explicit window frame clauses (%s) are not supported", ErrUnsupportedSQL, strings.ToUpper(p.cur.Raw))
+	}
+	if _, err := p.expect(TokRParen); err != nil {
+		return nil, err
+	}
+	return &WindowExpr{Func: fn, Over: spec}, nil
 }
 
 func (p *parser) parseCast() (Expr, error) {
@@ -1351,6 +1613,19 @@ func (p *parser) parseCreate() (Stmt, error) {
 	if _, err := p.expect(TokCreate); err != nil {
 		return nil, err
 	}
+	if p.cur.Kind == TokOr {
+		p.advance()
+		if _, err := p.expect(TokReplace); err != nil {
+			return nil, err
+		}
+		if p.cur.Kind != TokView {
+			return nil, fmt.Errorf("%w: expected VIEW after CREATE OR REPLACE, got %q at offset %d", ErrSyntax, p.cur.Raw, p.cur.Pos)
+		}
+		return p.parseCreateView(true)
+	}
+	if p.cur.Kind == TokView {
+		return p.parseCreateView(false)
+	}
 	if p.isIdentWord("TABLE") {
 		return p.parseCreateTable()
 	}
@@ -1387,32 +1662,161 @@ func (p *parser) parseCreate() (Stmt, error) {
 	return nil, fmt.Errorf("%w: DDL statement CREATE %s is not supported", ErrUnsupportedSQL, strings.ToUpper(p.cur.Raw))
 }
 
-func (p *parser) parseDrop() (Stmt, error) {
-	if _, err := p.expect(TokDrop); err != nil {
+func (p *parser) parseCreateView(orReplace bool) (*CreateViewStmt, error) {
+	if _, err := p.expect(TokView); err != nil {
 		return nil, err
-	}
-	if !p.isIdentWord("TABLE") {
-		if p.cur.Kind == TokEOF {
-			return nil, fmt.Errorf("%w: unexpected EOF after DROP", ErrSyntax)
-		}
-		return nil, fmt.Errorf("%w: DDL statement DROP %s is not supported", ErrUnsupportedSQL, strings.ToUpper(p.cur.Raw))
-	}
-	p.advance() // consume TABLE
-	stmt := &DropTableStmt{}
-	if p.isIdentWord("IF") {
-		p.advance()
-		if !p.isIdentWord("EXISTS") {
-			return nil, fmt.Errorf("%w: expected EXISTS after IF, got %q at offset %d", ErrSyntax, p.cur.Raw, p.cur.Pos)
-		}
-		p.advance()
-		stmt.IfExists = true
 	}
 	name, err := p.expectIdent()
 	if err != nil {
 		return nil, err
 	}
-	stmt.Name = name
-	return stmt, nil
+	if _, err := p.expect(TokAs); err != nil {
+		return nil, err
+	}
+	if p.cur.Kind != TokSelect && p.cur.Kind != TokWith {
+		return nil, fmt.Errorf("%w: CREATE VIEW requires a SELECT query at offset %d", ErrSyntax, p.cur.Pos)
+	}
+	startPos := p.cur.Pos
+	sub, err := p.parseSubquerySelect()
+	if err != nil {
+		return nil, err
+	}
+	if sub.NumParam > 0 {
+		return nil, fmt.Errorf("%w: CREATE VIEW query cannot contain parameters", ErrUnsupportedSQL)
+	}
+	endPos := len(p.lex.src)
+	if p.cur.Kind != TokEOF {
+		endPos = p.cur.Pos
+	}
+	querySQL := strings.TrimSpace(p.lex.src[startPos:endPos])
+	return &CreateViewStmt{
+		Name:      name,
+		OrReplace: orReplace,
+		QuerySQL:  querySQL,
+		Query:     sub,
+	}, nil
+}
+
+func (p *parser) parseDrop() (Stmt, error) {
+	if _, err := p.expect(TokDrop); err != nil {
+		return nil, err
+	}
+	if p.isIdentWord("TABLE") {
+		p.advance() // consume TABLE
+		stmt := &DropTableStmt{}
+		if p.isIdentWord("IF") {
+			p.advance()
+			if p.cur.Kind != TokExists {
+				return nil, fmt.Errorf("%w: expected EXISTS after IF, got %q at offset %d", ErrSyntax, p.cur.Raw, p.cur.Pos)
+			}
+			p.advance()
+			stmt.IfExists = true
+		}
+		name, err := p.expectIdent()
+		if err != nil {
+			return nil, err
+		}
+		stmt.Name = name
+		return stmt, nil
+	}
+	if p.isIdentWord("INDEX") {
+		p.advance() // consume INDEX
+		stmt := &DropIndexStmt{}
+		if p.isIdentWord("IF") {
+			p.advance()
+			if p.cur.Kind != TokExists {
+				return nil, fmt.Errorf("%w: expected EXISTS after IF, got %q at offset %d", ErrSyntax, p.cur.Raw, p.cur.Pos)
+			}
+			p.advance()
+			stmt.IfExists = true
+		}
+		name, err := p.expectIdent()
+		if err != nil {
+			return nil, err
+		}
+		stmt.Name = name
+		if p.cur.Kind != TokOn {
+			return nil, fmt.Errorf("%w: DROP INDEX requires ON table_name", ErrUnsupportedSQL)
+		}
+		p.advance() // consume ON
+		tbl, err := p.expectIdent()
+		if err != nil {
+			return nil, err
+		}
+		stmt.Table = tbl
+		return stmt, nil
+	}
+	if p.cur.Kind == TokView {
+		p.advance() // consume VIEW
+		stmt := &DropViewStmt{}
+		if p.isIdentWord("IF") {
+			p.advance()
+			if p.cur.Kind != TokExists {
+				return nil, fmt.Errorf("%w: expected EXISTS after IF, got %q at offset %d", ErrSyntax, p.cur.Raw, p.cur.Pos)
+			}
+			p.advance()
+			stmt.IfExists = true
+		}
+		name, err := p.expectIdent()
+		if err != nil {
+			return nil, err
+		}
+		stmt.Name = name
+		return stmt, nil
+	}
+	if p.cur.Kind == TokEOF {
+		return nil, fmt.Errorf("%w: unexpected EOF after DROP", ErrSyntax)
+	}
+	return nil, fmt.Errorf("%w: DDL statement DROP %s is not supported", ErrUnsupportedSQL, strings.ToUpper(p.cur.Raw))
+}
+
+func (p *parser) parseTruncate() (Stmt, error) {
+	if _, err := p.expect(TokTruncate); err != nil {
+		return nil, err
+	}
+	if p.isIdentWord("TABLE") {
+		p.advance()
+	}
+	tbl, err := p.expectIdent()
+	if err != nil {
+		return nil, err
+	}
+	return &TruncateTableStmt{Table: tbl}, nil
+}
+
+func (p *parser) parseAlter() (Stmt, error) {
+	if _, err := p.expect(TokAlter); err != nil {
+		return nil, err
+	}
+	if !p.isIdentWord("TABLE") {
+		if p.cur.Kind == TokEOF {
+			return nil, fmt.Errorf("%w: unexpected EOF after ALTER", ErrSyntax)
+		}
+		return nil, fmt.Errorf("%w: DDL statement ALTER %s is not supported", ErrUnsupportedSQL, strings.ToUpper(p.cur.Raw))
+	}
+	p.advance() // consume TABLE
+	tbl, err := p.expectIdent()
+	if err != nil {
+		return nil, err
+	}
+	if p.cur.Kind != TokAdd {
+		if p.cur.Kind == TokEOF {
+			return nil, fmt.Errorf("%w: unexpected EOF after ALTER TABLE %s", ErrSyntax, tbl)
+		}
+		return nil, fmt.Errorf("%w: ALTER TABLE %s is not supported (only ADD [COLUMN] is supported)", ErrUnsupportedSQL, strings.ToUpper(p.cur.Raw))
+	}
+	p.advance() // consume ADD
+	if p.cur.Kind == TokColumn {
+		p.advance()
+	}
+	col, err := p.parseColumnDef()
+	if err != nil {
+		return nil, err
+	}
+	if col.PrimaryKey {
+		return nil, fmt.Errorf("%w: ALTER TABLE ADD COLUMN does not support PRIMARY KEY", ErrUnsupportedSQL)
+	}
+	return &AlterTableAddColumnStmt{Table: tbl, Column: col}, nil
 }
 
 func (p *parser) parseShow() (Stmt, error) {
@@ -1437,7 +1841,7 @@ func (p *parser) parseIfNotExists() (bool, error) {
 	if _, err := p.expect(TokNot); err != nil {
 		return false, err
 	}
-	if !p.isIdentWord("EXISTS") {
+	if p.cur.Kind != TokExists {
 		return false, fmt.Errorf("%w: expected EXISTS after IF NOT, got %q at offset %d", ErrSyntax, p.cur.Raw, p.cur.Pos)
 	}
 	p.advance()
@@ -1503,7 +1907,15 @@ func (p *parser) parseCreateTable() (*CreateTableStmt, error) {
 					return nil, err
 				}
 			default:
-				return nil, fmt.Errorf("%w: expected engine name after ENGINE, got %q at offset %d", ErrSyntax, p.cur.Raw, p.cur.Pos)
+				if isSoftIdentKeyword(p.cur.Kind) {
+					var err error
+					eng, err = p.expectIdent()
+					if err != nil {
+						return nil, err
+					}
+				} else {
+					return nil, fmt.Errorf("%w: expected engine name after ENGINE, got %q at offset %d", ErrSyntax, p.cur.Raw, p.cur.Pos)
+				}
 			}
 			stmt.Engine = eng
 			stmt.HasEngine = true
@@ -1846,4 +2258,215 @@ func (p *parser) parseDDLOptionScalar() (string, error) {
 		}
 		return "", fmt.Errorf("%w: expected option value, got %q at offset %d", ErrSyntax, p.cur.Raw, p.cur.Pos)
 	}
+}
+
+func exprContainsWindow(e Expr) bool {
+	if e == nil {
+		return false
+	}
+	switch n := e.(type) {
+	case *WindowExpr:
+		return true
+	case *BinaryExpr:
+		return exprContainsWindow(n.Left) || exprContainsWindow(n.Right)
+	case *UnaryExpr:
+		return exprContainsWindow(n.Child)
+	case *InExpr:
+		if exprContainsWindow(n.Child) {
+			return true
+		}
+		for _, item := range n.List {
+			if exprContainsWindow(item) {
+				return true
+			}
+		}
+	case *InSubqueryExpr:
+		return exprContainsWindow(n.Child)
+	case *BetweenExpr:
+		return exprContainsWindow(n.Child) || exprContainsWindow(n.Low) || exprContainsWindow(n.High)
+	case *LikeExpr:
+		return exprContainsWindow(n.Child) || exprContainsWindow(n.Pattern)
+	case *JSONPathExpr:
+		return exprContainsWindow(n.Target)
+	case *FuncExpr:
+		for _, a := range n.Args {
+			if exprContainsWindow(a) {
+				return true
+			}
+		}
+	case *CastExpr:
+		return exprContainsWindow(n.Expr)
+	case *CaseExpr:
+		if exprContainsWindow(n.Operand) || exprContainsWindow(n.Else) {
+			return true
+		}
+		for _, w := range n.Whens {
+			if exprContainsWindow(w.Cond) || exprContainsWindow(w.Result) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func exprNeedsExtended(e Expr) bool {
+	if e == nil {
+		return false
+	}
+	switch n := e.(type) {
+	case *WindowExpr, *SubqueryExpr, *InSubqueryExpr, *ExistsExpr:
+		return true
+	case *BinaryExpr:
+		return exprNeedsExtended(n.Left) || exprNeedsExtended(n.Right)
+	case *UnaryExpr:
+		return exprNeedsExtended(n.Child)
+	case *InExpr:
+		if exprNeedsExtended(n.Child) {
+			return true
+		}
+		for _, item := range n.List {
+			if exprNeedsExtended(item) {
+				return true
+			}
+		}
+	case *BetweenExpr:
+		return exprNeedsExtended(n.Child) || exprNeedsExtended(n.Low) || exprNeedsExtended(n.High)
+	case *LikeExpr:
+		return exprNeedsExtended(n.Child) || exprNeedsExtended(n.Pattern)
+	case *JSONPathExpr:
+		return exprNeedsExtended(n.Target)
+	case *FuncExpr:
+		for _, a := range n.Args {
+			if exprNeedsExtended(a) {
+				return true
+			}
+		}
+	case *CastExpr:
+		return exprNeedsExtended(n.Expr)
+	case *CaseExpr:
+		if exprNeedsExtended(n.Operand) || exprNeedsExtended(n.Else) {
+			return true
+		}
+		for _, w := range n.Whens {
+			if exprNeedsExtended(w.Cond) || exprNeedsExtended(w.Result) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func selectExprsNeedExtended(stmt *SelectStmt) bool {
+	for _, item := range stmt.Select {
+		if !item.Star && exprNeedsExtended(item.Expr) {
+			return true
+		}
+	}
+	if exprNeedsExtended(stmt.Where) || exprNeedsExtended(stmt.Having) {
+		return true
+	}
+	for _, ge := range stmt.GroupBy {
+		if exprNeedsExtended(ge) {
+			return true
+		}
+	}
+	for _, ob := range stmt.OrderBy {
+		if exprNeedsExtended(ob.Expr) {
+			return true
+		}
+	}
+	return false
+}
+
+// splitSQLStatements splits a SQL string on top-level semicolons while
+// respecting single-quoted strings, double-quoted/backtick identifiers, and
+// '--' / '/* ... */' comments. Returns nil, nil when src contains at most one
+// statement (zero-allocation fast path for single statements).
+func splitSQLStatements(src string) ([]string, error) {
+	if !strings.ContainsRune(src, ';') {
+		return nil, nil
+	}
+	var stmts []string
+	n := len(src)
+	start := 0
+	i := 0
+	for i < n {
+		c := src[i]
+		switch c {
+		case '\'':
+			i++
+			for i < n {
+				if src[i] == '\'' {
+					if i+1 < n && src[i+1] == '\'' {
+						i += 2
+						continue
+					}
+					i++
+					break
+				}
+				i++
+			}
+		case '"', '`':
+			q := c
+			i++
+			for i < n {
+				if src[i] == q {
+					if i+1 < n && src[i+1] == q {
+						i += 2
+						continue
+					}
+					i++
+					break
+				}
+				i++
+			}
+		case '-':
+			if i+1 < n && src[i+1] == '-' {
+				i += 2
+				for i < n && src[i] != '\n' {
+					i++
+				}
+			} else {
+				i++
+			}
+		case '/':
+			if i+1 < n && src[i+1] == '*' {
+				pos := i
+				i += 2
+				closed := false
+				for i+1 < n {
+					if src[i] == '*' && src[i+1] == '/' {
+						i += 2
+						closed = true
+						break
+					}
+					i++
+				}
+				if !closed {
+					return nil, fmt.Errorf("%w: unterminated block comment at offset %d", ErrSyntax, pos)
+				}
+			} else {
+				i++
+			}
+		case ';':
+			seg := src[start:i]
+			if pos, ok := skipSQLSpaceAndComments(seg, 0); !ok || pos < len(seg) {
+				stmts = append(stmts, seg)
+			}
+			i++
+			start = i
+		default:
+			i++
+		}
+	}
+	if start < n {
+		seg := src[start:n]
+		if pos, ok := skipSQLSpaceAndComments(seg, 0); !ok || pos < len(seg) {
+			stmts = append(stmts, seg)
+		}
+	}
+	if len(stmts) <= 1 {
+		return nil, nil
+	}
+	return stmts, nil
 }

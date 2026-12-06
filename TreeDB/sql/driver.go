@@ -4,6 +4,7 @@ import (
 	"context"
 	stdsql "database/sql"
 	"database/sql/driver"
+	"errors"
 	"fmt"
 	"math"
 	"net/url"
@@ -401,6 +402,55 @@ func (c *sqlConn) QueryContext(ctx context.Context, queryStr string, args []driv
 }
 
 func (c *sqlConn) ExecContext(ctx context.Context, queryStr string, args []driver.NamedValue) (driver.Result, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	parts, err := splitSQLStatements(queryStr)
+	if err != nil {
+		return nil, err
+	}
+	if len(parts) > 1 {
+		if c.activeTx != nil || c.inReadOnlyTx {
+			return nil, fmt.Errorf("%w: multi-statement batches are not permitted inside a transaction", ErrTransactionsUnsupported)
+		}
+		var lastRes driver.Result = driver.RowsAffected(0)
+		argOff := 0
+		for _, part := range parts {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			if kind, ok := matchSQLTxnControl(part); ok {
+				res, err := c.execSQLTxnControl(ctx, kind, nil)
+				if err != nil {
+					return nil, err
+				}
+				lastRes = res
+				continue
+			}
+			stmt, err := c.connector.cfg.parseCache.Parse(part)
+			if err != nil {
+				return nil, err
+			}
+			nParams := stmtNumParams(stmt)
+			var stmtArgs []driver.NamedValue
+			if nParams > 0 {
+				if argOff+nParams > len(args) {
+					return nil, fmt.Errorf("%w: expected at least %d statement arguments, got %d", ErrSyntax, argOff+nParams, len(args))
+				}
+				stmtArgs = args[argOff : argOff+nParams]
+				argOff += nParams
+			}
+			res, err := c.execDMLAST(ctx, stmt, stmtArgs)
+			if err != nil {
+				return nil, err
+			}
+			lastRes = res
+		}
+		if argOff != len(args) {
+			return nil, fmt.Errorf("%w: expected %d statement arguments, got %d", ErrSyntax, argOff, len(args))
+		}
+		return lastRes, nil
+	}
 	if kind, ok := matchSQLTxnControl(queryStr); ok {
 		return c.execSQLTxnControl(ctx, kind, args)
 	}
@@ -439,9 +489,24 @@ func (c *sqlConn) execQueryAST(ctx context.Context, stmt Stmt, args []driver.Nam
 	if err != nil {
 		return nil, err
 	}
+	if sel.HasExtended {
+		return execExtendedSelect(ctx, c.connector.mgr, sel, params, c.connector.cfg.queryOpts)
+	}
 	col, err := c.connector.mgr.OpenCollection(sel.From.Name)
 	if err != nil {
+		if errors.Is(err, collections.ErrCollectionNotFound) {
+			if _, isView, vErr := lookupView(ctx, c.connector.mgr, sel.From.Name); vErr == nil && isView {
+				return execExtendedSelect(ctx, c.connector.mgr, sel, params, c.connector.cfg.queryOpts)
+			}
+		}
 		return nil, err
+	}
+	if sel.Join != nil {
+		if _, jErr := c.connector.mgr.OpenCollection(sel.Join.Table); errors.Is(jErr, collections.ErrCollectionNotFound) {
+			if _, isView, vErr := lookupView(ctx, c.connector.mgr, sel.Join.Table); vErr == nil && isView {
+				return execExtendedSelect(ctx, c.connector.mgr, sel, params, c.connector.cfg.queryOpts)
+			}
+		}
 	}
 	cs, err := CompileSelect(col, c.connector.mgr, sel, params, c.connector.cfg.queryOpts)
 	if err != nil {
@@ -515,8 +580,38 @@ func (c *sqlConn) execDMLAST(ctx context.Context, stmt Stmt, args []driver.Named
 		}
 		return driver.RowsAffected(0), nil
 
+	case *DropIndexStmt:
+		if err := ExecDropIndex(ctx, c.connector.mgr, s); err != nil {
+			return nil, err
+		}
+		return driver.RowsAffected(0), nil
+
+	case *TruncateTableStmt:
+		if err := ExecTruncateTable(ctx, c.connector.mgr, s); err != nil {
+			return nil, err
+		}
+		return driver.RowsAffected(0), nil
+
+	case *AlterTableAddColumnStmt:
+		if err := ExecAlterTableAddColumn(ctx, c.connector.mgr, s); err != nil {
+			return nil, err
+		}
+		return driver.RowsAffected(0), nil
+
+	case *CreateViewStmt:
+		if err := ExecCreateView(ctx, c.connector.mgr, s); err != nil {
+			return nil, err
+		}
+		return driver.RowsAffected(0), nil
+
+	case *DropViewStmt:
+		if err := ExecDropView(ctx, c.connector.mgr, s); err != nil {
+			return nil, err
+		}
+		return driver.RowsAffected(0), nil
+
 	default:
-		return nil, fmt.Errorf("%w: Exec requires INSERT, UPDATE, DELETE, CREATE, or DROP", ErrSyntax)
+		return nil, fmt.Errorf("%w: Exec requires INSERT, UPDATE, DELETE, CREATE, DROP, ALTER, or TRUNCATE", ErrSyntax)
 	}
 }
 
@@ -547,7 +642,8 @@ func stmtNumParams(ast Stmt) int {
 		return n.NumParam
 	case *DeleteStmt:
 		return n.NumParam
-	case *CreateTableStmt, *DropTableStmt, *CreateIndexStmt, *ShowTablesStmt:
+	case *CreateTableStmt, *DropTableStmt, *CreateIndexStmt, *DropIndexStmt,
+		*TruncateTableStmt, *AlterTableAddColumnStmt, *CreateViewStmt, *DropViewStmt, *ShowTablesStmt:
 		return 0
 	default:
 		return -1

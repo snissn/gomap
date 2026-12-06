@@ -2,14 +2,19 @@ package sql
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"slices"
 	"strconv"
 	"strings"
 
 	"github.com/snissn/gomap/TreeDB/collections"
+	"github.com/snissn/gomap/TreeDB/query"
 )
+
+const reservedViewsCollection = "_treedb_sql_views"
 
 // TableInfo describes one table returned by SHOW TABLES.
 type TableInfo struct {
@@ -262,6 +267,14 @@ func ExecCreateTable(ctx context.Context, mgr *collections.CollectionManager, st
 	}
 	if err := collections.ValidateCollectionName(stmt.Name); err != nil {
 		return err
+	}
+	if stmt.Name == reservedViewsCollection {
+		return fmt.Errorf("treedb/sql: table name %q is reserved for internal SQL views", stmt.Name)
+	}
+	if _, isView, err := lookupView(ctx, mgr, stmt.Name); err != nil {
+		return err
+	} else if isView {
+		return fmt.Errorf("treedb/sql: cannot create table %q: a view with the same name already exists", stmt.Name)
 	}
 
 	// Resolve collection engine preset.
@@ -1087,6 +1100,9 @@ func ListTables(ctx context.Context, mgr *collections.CollectionManager) ([]Tabl
 
 	out := make([]TableInfo, 0, len(metas))
 	for _, meta := range metas {
+		if meta.Name == reservedViewsCollection {
+			continue
+		}
 		var summary collections.StorageLayoutSummary
 		if col, openErr := mgr.OpenCollection(meta.Name); openErr == nil {
 			summary = col.StorageLayoutSummary()
@@ -1140,4 +1156,423 @@ func fallbackStorageLayoutSummary(meta collections.CollectionMeta) collections.S
 		summary.HasColumnSidecars = true
 	}
 	return summary
+}
+
+// ExecDropIndex executes a parsed DROP INDEX [IF EXISTS] idx ON tbl statement.
+func ExecDropIndex(ctx context.Context, mgr *collections.CollectionManager, stmt *DropIndexStmt) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if mgr == nil {
+		return errors.New("treedb/sql: nil CollectionManager")
+	}
+	if stmt == nil {
+		return fmt.Errorf("%w: nil DROP INDEX statement", ErrSyntax)
+	}
+	col, err := mgr.OpenCollection(stmt.Table)
+	if err != nil {
+		if stmt.IfExists && errors.Is(err, collections.ErrCollectionNotFound) {
+			return nil
+		}
+		return err
+	}
+	meta := col.Meta()
+	for _, idx := range meta.Indexes {
+		if idx.Name == stmt.Name {
+			_, err := col.DropIndex(stmt.Name)
+			return err
+		}
+	}
+	for _, idx := range meta.VectorIndexes {
+		if idx.Name == stmt.Name {
+			_, err := col.DropVectorIndex(stmt.Name)
+			return err
+		}
+	}
+	for _, idx := range meta.TextIndexes {
+		if idx.Name == stmt.Name {
+			_, err := col.DropTextIndex(stmt.Name)
+			return err
+		}
+	}
+	if stmt.IfExists {
+		return nil
+	}
+	return fmt.Errorf("%w: index %q does not exist on table %q", collections.ErrIndexNotFound, stmt.Name, stmt.Table)
+}
+
+// ExecTruncateTable executes TRUNCATE [TABLE] tbl by deleting all rows in chunks
+// while preserving the collection schema, options, and indexes.
+func ExecTruncateTable(ctx context.Context, mgr *collections.CollectionManager, stmt *TruncateTableStmt) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if mgr == nil {
+		return errors.New("treedb/sql: nil CollectionManager")
+	}
+	if stmt == nil {
+		return fmt.Errorf("%w: nil TRUNCATE TABLE statement", ErrSyntax)
+	}
+	if stmt.Table == reservedViewsCollection {
+		return fmt.Errorf("treedb/sql: cannot truncate reserved collection %q", stmt.Table)
+	}
+	col, err := mgr.OpenCollection(stmt.Table)
+	if err != nil {
+		return err
+	}
+	const chunkSize = 1024
+	var ids [][]byte
+	_, err = col.ScanDocumentIDsFunc(math.MaxInt, func(id []byte) (bool, error) {
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
+		cp := make([]byte, len(id))
+		copy(cp, id)
+		ids = append(ids, cp)
+		return true, nil
+	})
+	if err != nil {
+		return err
+	}
+	for start := 0; start < len(ids); start += chunkSize {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		end := start + chunkSize
+		if end > len(ids) {
+			end = len(ids)
+		}
+		if _, err := col.DeleteBatch(ids[start:end]); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// ExecAlterTableAddColumn executes ALTER TABLE tbl ADD [COLUMN] col type [NULL | NOT NULL].
+func ExecAlterTableAddColumn(ctx context.Context, mgr *collections.CollectionManager, stmt *AlterTableAddColumnStmt) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if mgr == nil {
+		return errors.New("treedb/sql: nil CollectionManager")
+	}
+	if stmt == nil {
+		return fmt.Errorf("%w: nil ALTER TABLE statement", ErrSyntax)
+	}
+	if stmt.Table == reservedViewsCollection {
+		return fmt.Errorf("treedb/sql: cannot alter reserved collection %q", stmt.Table)
+	}
+	colDef := stmt.Column
+	if colDef.Name == "" || colDef.Name == "_doc" || colDef.Name == "_score" {
+		return fmt.Errorf("treedb/sql: invalid or reserved column name %q", colDef.Name)
+	}
+	if strings.ContainsAny(colDef.Name, ".\\\x00") {
+		return fmt.Errorf("treedb/sql: column name %q cannot contain '.', '\\', or NUL characters", colDef.Name)
+	}
+	mc, err := mapSQLColumnType(colDef)
+	if err != nil {
+		return err
+	}
+
+	col, err := mgr.OpenCollection(stmt.Table)
+	if err != nil {
+		return err
+	}
+	meta := col.Meta()
+
+	// Schemaless document/json collections: validated no-op.
+	if meta.Options.RowSchema == nil {
+		return nil
+	}
+
+	engine := collections.InferCollectionEngine(meta)
+	if engine == collections.EngineRow && mc.isVector && colDef.VectorDims > 0 {
+		return fmt.Errorf("%w: fixed-dimension VECTOR(%d) on column %q is not supported by ENGINE = row", ErrUnsupportedSQL, colDef.VectorDims, colDef.Name)
+	}
+	for _, existing := range meta.Options.RowSchema.Columns {
+		if existing.Name == colDef.Name {
+			return fmt.Errorf("treedb/sql: duplicate column %q in table %q", colDef.Name, stmt.Table)
+		}
+	}
+
+	// Check whether table has any existing rows.
+	nonEmpty := false
+	_, err = col.ScanDocumentIDsFunc(1, func(_ []byte) (bool, error) {
+		nonEmpty = true
+		return false, nil
+	})
+	if err != nil {
+		return err
+	}
+	if !colDef.Nullable && nonEmpty {
+		return fmt.Errorf("treedb/sql: cannot add NOT NULL column %q without default to non-empty table %q", colDef.Name, stmt.Table)
+	}
+
+	// Build updated CollectionMeta with extended RowSchema.
+	oldCols := meta.Options.RowSchema.Columns
+	newCols := make([]collections.RowColumnDef, len(oldCols)+1)
+	copy(newCols, oldCols)
+	newCols[len(oldCols)] = collections.RowColumnDef{
+		Name:     colDef.Name,
+		Type:     mc.rowType,
+		Nullable: colDef.Nullable,
+	}
+	newSchema := &collections.RowSchema{Columns: newCols}
+	if err := collections.ValidateRowSchema(newSchema); err != nil {
+		return err
+	}
+
+	// If non-empty, read all existing rows before rebuilding the collection metadata.
+	var savedIDs [][]byte
+	var savedRows [][]collections.RowValue
+	if nonEmpty {
+		postProj := make([]query.NamedExpr, 0, len(oldCols)+1)
+		postProj = append(postProj, query.NamedExpr{Name: "_id", Expr: query.Field("_id")})
+		for _, c := range oldCols {
+			postProj = append(postProj, query.NamedExpr{Name: c.Name, Expr: query.Field(c.Name)})
+		}
+		cp, err := query.Compile(col, mgr, query.QueryPlan{
+			CollectionName: stmt.Table,
+			PostProject:    postProj,
+		}, query.QueryOptions{NullSemantics: query.NullSemanticsSQL})
+		if err != nil {
+			return err
+		}
+		res, err := cp.Execute(ctx)
+		if err != nil {
+			return err
+		}
+		savedIDs = make([][]byte, len(res.Rows))
+		savedRows = make([][]collections.RowValue, len(res.Rows))
+		for rIdx, r := range res.Rows {
+			idStr := r.Values[0].AsString()
+			savedIDs[rIdx] = []byte(idStr)
+			rowVals := make([]collections.RowValue, len(newCols))
+			for cIdx, c := range oldCols {
+				rv, convErr := queryValueToRowValue(r.Values[cIdx+1], c.Type)
+				if convErr != nil {
+					return convErr
+				}
+				rowVals[cIdx] = rv
+			}
+			rowVals[len(oldCols)] = collections.RowNull()
+			savedRows[rIdx] = rowVals
+		}
+	}
+
+	newMeta := meta
+	newMeta.Options.RowSchema = newSchema
+	if _, err := mgr.DropCollection(stmt.Table); err != nil {
+		return err
+	}
+	if _, err := mgr.CreateCollection(&newMeta); err != nil {
+		return err
+	}
+	if len(savedIDs) > 0 {
+		newCol, err := mgr.OpenCollection(stmt.Table)
+		if err != nil {
+			return err
+		}
+		const chunkSize = 1024
+		for start := 0; start < len(savedIDs); start += chunkSize {
+			end := start + chunkSize
+			if end > len(savedIDs) {
+				end = len(savedIDs)
+			}
+			if _, err := newCol.InsertRowBatch(savedIDs[start:end], savedRows[start:end]); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func queryValueToRowValue(v query.Value, typ collections.RowColumnType) (collections.RowValue, error) {
+	if v.IsNullOrMissing() {
+		return collections.RowNull(), nil
+	}
+	switch typ {
+	case collections.RowColInt64:
+		if v.Kind == query.KindInt64 {
+			return collections.RowInt64(v.I64), nil
+		}
+		if v.Kind == query.KindFloat64 {
+			return collections.RowInt64(int64(v.F64)), nil
+		}
+	case collections.RowColUint64:
+		if v.Kind == query.KindUint64 {
+			return collections.RowUint64(v.U64), nil
+		}
+		if v.Kind == query.KindInt64 && v.I64 >= 0 {
+			return collections.RowUint64(uint64(v.I64)), nil
+		}
+	case collections.RowColFloat64:
+		if f, ok := v.AsFloat64(); ok {
+			return collections.RowFloat64(f), nil
+		}
+	case collections.RowColBool:
+		if v.Kind == query.KindBool {
+			return collections.RowBool(v.Bool), nil
+		}
+	case collections.RowColString:
+		return collections.RowString(v.AsString()), nil
+	case collections.RowColBytes:
+		return collections.RowBytes(append([]byte(nil), v.Bytes...)), nil
+	case collections.RowColJSON:
+		b, err := json.Marshal(queryValueToJSONAny(v))
+		if err != nil {
+			return collections.RowValue{}, err
+		}
+		return collections.RowJSON(b), nil
+	case collections.RowColFloat32Vector:
+		if v.Kind == query.KindArray {
+			vec := make([]float32, len(v.Elems))
+			for i, e := range v.Elems {
+				f, ok := e.AsFloat64()
+				if !ok {
+					return collections.RowValue{}, fmt.Errorf("treedb/sql: invalid vector element in row")
+				}
+				vec[i] = float32(f)
+			}
+			return collections.RowFloat32Vector(vec), nil
+		}
+	}
+	return collections.RowNull(), nil
+}
+
+type persistedViewRecord struct {
+	Name string `json:"name"`
+	SQL  string `json:"sql"`
+}
+
+func openOrCreateViewsCollection(mgr *collections.CollectionManager) (*collections.Collection, error) {
+	col, err := mgr.OpenCollection(reservedViewsCollection)
+	if err == nil {
+		return col, nil
+	}
+	if !errors.Is(err, collections.ErrCollectionNotFound) {
+		return nil, err
+	}
+	meta := collections.CollectionMeta{
+		Name: reservedViewsCollection,
+		Options: collections.CollectionOptions{
+			DocumentFormat: collections.DocumentFormatJSON,
+		},
+	}
+	if _, _, err := mgr.CreateCollectionWithStatus(meta); err != nil {
+		return nil, err
+	}
+	return mgr.OpenCollection(reservedViewsCollection)
+}
+
+func lookupView(ctx context.Context, mgr *collections.CollectionManager, name string) (string, bool, error) {
+	if err := ctx.Err(); err != nil {
+		return "", false, err
+	}
+	if mgr == nil || name == "" || name == reservedViewsCollection {
+		return "", false, nil
+	}
+	col, err := mgr.OpenCollection(reservedViewsCollection)
+	if err != nil {
+		if errors.Is(err, collections.ErrCollectionNotFound) {
+			return "", false, nil
+		}
+		return "", false, err
+	}
+	raw, err := col.Get([]byte(name))
+	if err != nil {
+		return "", false, err
+	}
+	if len(raw) == 0 {
+		return "", false, nil
+	}
+	var rec persistedViewRecord
+	if err := json.Unmarshal(raw, &rec); err != nil {
+		return "", false, fmt.Errorf("treedb/sql: corrupt view metadata for %q: %w", name, err)
+	}
+	return rec.SQL, true, nil
+}
+
+// ExecCreateView executes CREATE [OR REPLACE] VIEW name AS SELECT ...
+func ExecCreateView(ctx context.Context, mgr *collections.CollectionManager, stmt *CreateViewStmt) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if mgr == nil {
+		return errors.New("treedb/sql: nil CollectionManager")
+	}
+	if stmt == nil {
+		return fmt.Errorf("%w: nil CREATE VIEW statement", ErrSyntax)
+	}
+	if err := collections.ValidateCollectionName(stmt.Name); err != nil {
+		return err
+	}
+	if stmt.Name == reservedViewsCollection {
+		return fmt.Errorf("treedb/sql: view name %q is reserved", stmt.Name)
+	}
+	existsTable, err := tableExists(mgr, stmt.Name)
+	if err != nil {
+		return err
+	}
+	if existsTable {
+		return fmt.Errorf("treedb/sql: cannot create view %q: a table with the same name already exists", stmt.Name)
+	}
+
+	col, err := openOrCreateViewsCollection(mgr)
+	if err != nil {
+		return err
+	}
+	existing, err := col.Get([]byte(stmt.Name))
+	if err != nil {
+		return err
+	}
+	if len(existing) > 0 && !stmt.OrReplace {
+		return fmt.Errorf("treedb/sql: view %q already exists", stmt.Name)
+	}
+	payload, err := json.Marshal(persistedViewRecord{
+		Name: stmt.Name,
+		SQL:  stmt.QuerySQL,
+	})
+	if err != nil {
+		return err
+	}
+	if len(existing) > 0 {
+		if _, err := col.DeleteDocument([]byte(stmt.Name)); err != nil {
+			return err
+		}
+	}
+	_, err = col.InsertBatch([][]byte{[]byte(stmt.Name)}, [][]byte{payload})
+	return err
+}
+
+// ExecDropView executes DROP VIEW [IF EXISTS] name.
+func ExecDropView(ctx context.Context, mgr *collections.CollectionManager, stmt *DropViewStmt) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if mgr == nil {
+		return errors.New("treedb/sql: nil CollectionManager")
+	}
+	if stmt == nil {
+		return fmt.Errorf("%w: nil DROP VIEW statement", ErrSyntax)
+	}
+	col, err := mgr.OpenCollection(reservedViewsCollection)
+	if err != nil {
+		if errors.Is(err, collections.ErrCollectionNotFound) {
+			if stmt.IfExists {
+				return nil
+			}
+			return fmt.Errorf("treedb/sql: view %q does not exist", stmt.Name)
+		}
+		return err
+	}
+	deleted, err := col.DeleteDocument([]byte(stmt.Name))
+	if err != nil {
+		return err
+	}
+	if !deleted && !stmt.IfExists {
+		return fmt.Errorf("treedb/sql: view %q does not exist", stmt.Name)
+	}
+	return nil
 }

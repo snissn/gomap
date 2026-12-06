@@ -9,7 +9,8 @@ import (
 
 var (
 	// ErrUnsupportedSQL is returned fail-closed for unsupported SQL constructs
-	// (subqueries, CTEs, window functions, RIGHT/FULL joins, ALTER/TRUNCATE/unsupported DDL, multi-statement batches).
+	// (e.g. WITH RECURSIVE, explicit window frames, correlated scalar/IN subqueries,
+	// non-equality correlated EXISTS, unsupported ALTER/DDL, multi-statement QueryContext).
 	ErrUnsupportedSQL = errors.New("treedb/sql: unsupported SQL construct")
 
 	// ErrSyntax is returned when SQL input cannot be parsed.
@@ -32,22 +33,31 @@ type Expr interface {
 	exprNode()
 }
 
-// SelectStmt represents SELECT [DISTINCT] ... [FROM ...] [UNNEST ...] [JOIN ...]
+// CTEDef represents one non-recursive Common Table Expression in a WITH clause.
+type CTEDef struct {
+	Name    string
+	Columns []string
+	Query   *SelectStmt
+}
+
+// SelectStmt represents [WITH ...] SELECT [DISTINCT] ... [FROM ...] [UNNEST ...] [JOIN ...]
 // [WHERE ...] [GROUP BY ...] [HAVING ...] [ORDER BY ...] [LIMIT ...] [OFFSET ...].
 type SelectStmt struct {
-	Explain  bool
-	Distinct bool
-	Select   []SelectItem
-	From     TableRef
-	Unnest   *UnnestClause
-	Join     *JoinClause
-	Where    Expr
-	GroupBy  []Expr
-	Having   Expr
-	OrderBy  []OrderByItem
-	Limit    Expr
-	Offset   Expr
-	NumParam int
+	Explain     bool
+	Distinct    bool
+	With        []*CTEDef
+	Select      []SelectItem
+	From        TableRef
+	Unnest      *UnnestClause
+	Join        *JoinClause
+	Where       Expr
+	GroupBy     []Expr
+	Having      Expr
+	OrderBy     []OrderByItem
+	Limit       Expr
+	Offset      Expr
+	NumParam    int
+	HasExtended bool // true when CTEs, literal SELECT, subqueries, windows, or RIGHT/FULL joins are used
 }
 
 func (*SelectStmt) stmtNode() {}
@@ -59,10 +69,11 @@ type SelectItem struct {
 	Alias string
 }
 
-// TableRef identifies a collection in a FROM clause.
+// TableRef identifies a collection, CTE, view, or derived subquery in a FROM clause.
 type TableRef struct {
-	Name  string
-	Alias string
+	Name     string
+	Subquery *SelectStmt
+	Alias    string
 }
 
 // UnnestClause represents [CROSS JOIN | ,] UNNEST(path) [AS alias].
@@ -71,9 +82,11 @@ type UnnestClause struct {
 	Alias string
 }
 
-// JoinClause represents [INNER | LEFT [OUTER]] JOIN table [AS alias] ON left = right.
+// JoinClause represents [INNER | LEFT [OUTER] | RIGHT [OUTER] | FULL [OUTER]] JOIN table [AS alias] ON left = right.
 type JoinClause struct {
 	Kind       query.JoinKind
+	IsRight    bool
+	IsFull     bool
 	Table      string
 	Alias      string
 	LeftField  string
@@ -212,6 +225,55 @@ type ShowTablesStmt struct{}
 
 func (*ShowTablesStmt) stmtNode() {}
 
+// DropIndexStmt represents DROP INDEX [IF EXISTS] name ON table.
+type DropIndexStmt struct {
+	Name     string
+	Table    string
+	IfExists bool
+}
+
+func (*DropIndexStmt) stmtNode() {}
+
+// TruncateTableStmt represents TRUNCATE [TABLE] table.
+type TruncateTableStmt struct {
+	Table string
+}
+
+func (*TruncateTableStmt) stmtNode() {}
+
+// AlterTableAddColumnStmt represents ALTER TABLE table ADD [COLUMN] col_def.
+type AlterTableAddColumnStmt struct {
+	Table  string
+	Column ColumnDef
+}
+
+func (*AlterTableAddColumnStmt) stmtNode() {}
+
+// CreateViewStmt represents CREATE [OR REPLACE] VIEW name AS SELECT ...
+type CreateViewStmt struct {
+	Name      string
+	OrReplace bool
+	QuerySQL  string
+	Query     *SelectStmt
+}
+
+func (*CreateViewStmt) stmtNode() {}
+
+// DropViewStmt represents DROP VIEW [IF EXISTS] name.
+type DropViewStmt struct {
+	Name     string
+	IfExists bool
+}
+
+func (*DropViewStmt) stmtNode() {}
+
+// MultiStmt represents a ';'-separated batch of raw SQL statements.
+type MultiStmt struct {
+	RawStmts []string
+}
+
+func (*MultiStmt) stmtNode() {}
+
 // IdentExpr represents a simple or dotted identifier path (e.g. user.country or "user.country").
 type IdentExpr struct {
 	Parts []string
@@ -328,3 +390,41 @@ type CaseExpr struct {
 }
 
 func (*CaseExpr) exprNode() {}
+
+// SubqueryExpr represents a scalar subquery: (SELECT ...).
+type SubqueryExpr struct {
+	Query *SelectStmt
+}
+
+func (*SubqueryExpr) exprNode() {}
+
+// InSubqueryExpr represents expr [NOT] IN (SELECT ...).
+type InSubqueryExpr struct {
+	Child   Expr
+	Query   *SelectStmt
+	Negated bool
+}
+
+func (*InSubqueryExpr) exprNode() {}
+
+// ExistsExpr represents [NOT] EXISTS (SELECT ...).
+type ExistsExpr struct {
+	Query   *SelectStmt
+	Negated bool
+}
+
+func (*ExistsExpr) exprNode() {}
+
+// WindowSpec represents OVER ([PARTITION BY ...] [ORDER BY ...]).
+type WindowSpec struct {
+	PartitionBy []Expr
+	OrderBy     []OrderByItem
+}
+
+// WindowExpr represents a window function call: func(...) OVER (...).
+type WindowExpr struct {
+	Func *FuncExpr
+	Over *WindowSpec
+}
+
+func (*WindowExpr) exprNode() {}

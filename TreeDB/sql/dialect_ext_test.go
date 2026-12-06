@@ -1,0 +1,1015 @@
+package sql_test
+
+import (
+	"context"
+	stdsql "database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strings"
+	"testing"
+
+	treedb "github.com/snissn/gomap/TreeDB"
+	"github.com/snissn/gomap/TreeDB/collections"
+	"github.com/snissn/gomap/TreeDB/query"
+	tdbsql "github.com/snissn/gomap/TreeDB/sql"
+)
+
+func openPersistentTestDB(t *testing.T, dir string) (*stdsql.DB, *collections.CollectionManager, func()) {
+	t.Helper()
+	opts := treedb.OptionsFor(treedb.ProfileDurable, dir)
+	opts.ValueLog.PointerThreshold = 128
+	opts.BackgroundCheckpointInterval = -1
+	opts.BackgroundCheckpointIdleDuration = -1
+	d, cleanup, err := treedb.OpenBackendWithCachedLeafLog(opts)
+	if err != nil {
+		t.Fatalf("open backend: %v", err)
+	}
+	mgr := collections.NewCollectionManager(d)
+	db := tdbsql.OpenDB(mgr)
+	return db, mgr, func() {
+		_ = db.Close()
+		_ = mgr.Close()
+		_ = cleanup()
+	}
+}
+
+func TestSQLDialect_LiteralSelect(t *testing.T) {
+	mgr, cleanup := openTestManager(t)
+	defer cleanup()
+	db := tdbsql.OpenDB(mgr)
+	defer func() { _ = db.Close() }()
+
+	var one int64
+	if err := db.QueryRow(`SELECT 1`).Scan(&one); err != nil || one != 1 {
+		t.Fatalf("SELECT 1: got (%d, %v), want (1, nil)", one, err)
+	}
+
+	var sum int64
+	if err := db.QueryRow(`SELECT 1 + 2 AS s`).Scan(&sum); err != nil || sum != 3 {
+		t.Fatalf("SELECT 1 + 2 AS s: got (%d, %v), want (3, nil)", sum, err)
+	}
+
+	var low string
+	if err := db.QueryRow(`SELECT LOWER('ABC')`).Scan(&low); err != nil || low != "abc" {
+		t.Fatalf("SELECT LOWER('ABC'): got (%q, %v), want (\"abc\", nil)", low, err)
+	}
+
+	var ver string
+	if err := db.QueryRow(`SELECT version()`).Scan(&ver); err != nil || ver == "" {
+		t.Fatalf("SELECT version(): got (%q, %v), want non-empty string", ver, err)
+	}
+
+	var psum int64
+	if err := db.QueryRow(`SELECT ? + ? AS total`, int64(10), int64(32)).Scan(&psum); err != nil || psum != 42 {
+		t.Fatalf("SELECT ? + ?: got (%d, %v), want (42, nil)", psum, err)
+	}
+
+	rows, err := db.Query(`SELECT 1 WHERE 1 = 0`)
+	if err != nil {
+		t.Fatalf("SELECT 1 WHERE 1=0: %v", err)
+	}
+	if rows.Next() {
+		t.Fatalf("expected 0 rows for SELECT 1 WHERE 1=0")
+	}
+	_ = rows.Close()
+
+	if _, err := db.Query(`SELECT *`); err == nil {
+		t.Fatalf("expected error for SELECT * without FROM")
+	}
+}
+
+func TestSQLDialect_CTE(t *testing.T) {
+	mgr, cleanup := openTestManager(t)
+	defer cleanup()
+	db := tdbsql.OpenDB(mgr)
+	defer func() { _ = db.Close() }()
+
+	if _, err := db.Exec(`CREATE TABLE sales (id INT PRIMARY KEY, dept TEXT, amount INT)`); err != nil {
+		t.Fatalf("create table: %v", err)
+	}
+	for _, q := range []string{
+		`INSERT INTO sales (id, dept, amount) VALUES (1, 'eng', 100)`,
+		`INSERT INTO sales (id, dept, amount) VALUES (2, 'eng', 250)`,
+		`INSERT INTO sales (id, dept, amount) VALUES (3, 'ops', 50)`,
+		`INSERT INTO sales (id, dept, amount) VALUES (4, 'ops', 150)`,
+		`INSERT INTO sales (id, dept, amount) VALUES (5, 'hr', 80)`,
+	} {
+		if _, err := db.Exec(q); err != nil {
+			t.Fatalf("insert: %v", err)
+		}
+	}
+
+	// Chained CTEs with column alias list on the second CTE.
+	rows, err := db.Query(`
+		WITH dept_totals AS (
+			SELECT dept, SUM(amount) AS total FROM sales GROUP BY dept
+		),
+		high_depts (d, tot) AS (
+			SELECT dept, total FROM dept_totals WHERE total >= 150
+		)
+		SELECT d, tot FROM high_depts ORDER BY tot DESC
+	`)
+	if err != nil {
+		t.Fatalf("chained CTE query: %v", err)
+	}
+	defer func() { _ = rows.Close() }()
+
+	type rowRes struct {
+		dept string
+		tot  int64
+	}
+	var got []rowRes
+	for rows.Next() {
+		var r rowRes
+		if err := rows.Scan(&r.dept, &r.tot); err != nil {
+			t.Fatalf("scan: %v", err)
+		}
+		got = append(got, r)
+	}
+	want := []rowRes{{"eng", 350}, {"ops", 200}}
+	if len(got) != len(want) || got[0] != want[0] || got[1] != want[1] {
+		t.Fatalf("chained CTE got %+v, want %+v", got, want)
+	}
+
+	// WITH RECURSIVE must fail closed with ErrUnsupportedSQL.
+	if _, err := db.Query(`WITH RECURSIVE r AS (SELECT 1) SELECT * FROM r`); !errors.Is(err, tdbsql.ErrUnsupportedSQL) {
+		t.Fatalf("WITH RECURSIVE err=%v, want ErrUnsupportedSQL", err)
+	}
+
+	// Memory bound enforcement on CTE materialization.
+	tightDB := tdbsql.OpenDB(mgr, tdbsql.WithMaxMemoryBytes(64))
+	defer func() { _ = tightDB.Close() }()
+	if _, err := tightDB.Query(`WITH big AS (SELECT id, dept, amount FROM sales) SELECT id FROM big`); err == nil {
+		t.Fatalf("expected memory limit error on tight MaxMemoryBytes")
+	}
+}
+
+func TestSQLDialect_Subqueries(t *testing.T) {
+	mgr, cleanup := openTestManager(t)
+	defer cleanup()
+	db := tdbsql.OpenDB(mgr)
+	defer func() { _ = db.Close() }()
+
+	if _, err := db.Exec(`CREATE TABLE users (id INT PRIMARY KEY, name TEXT, tier INT)`); err != nil {
+		t.Fatalf("create users: %v", err)
+	}
+	if _, err := db.Exec(`CREATE TABLE orders (id INT PRIMARY KEY, user_id INT NULL, amount INT)`); err != nil {
+		t.Fatalf("create orders: %v", err)
+	}
+	for _, q := range []string{
+		`INSERT INTO users (id, name, tier) VALUES (1, 'alice', 10)`,
+		`INSERT INTO users (id, name, tier) VALUES (2, 'bob', 20)`,
+		`INSERT INTO users (id, name, tier) VALUES (3, 'carol', 30)`,
+		`INSERT INTO orders (id, user_id, amount) VALUES (10, 1, 50)`,
+		`INSERT INTO orders (id, user_id, amount) VALUES (11, 1, 120)`,
+		`INSERT INTO orders (id, user_id, amount) VALUES (12, 2, 15)`,
+		`INSERT INTO orders (id, user_id, amount) VALUES (13, NULL, 99)`,
+	} {
+		if _, err := db.Exec(q); err != nil {
+			t.Fatalf("seed: %v", err)
+		}
+	}
+
+	// 1. Derived table in FROM.
+	rows, err := db.Query(`
+		SELECT sub.user_id, sub.cnt
+		FROM (SELECT user_id, COUNT(*) AS cnt FROM orders WHERE user_id IS NOT NULL GROUP BY user_id) AS sub
+		ORDER BY sub.cnt DESC
+	`)
+	if err != nil {
+		t.Fatalf("derived table: %v", err)
+	}
+	var uids []int64
+	var cnts []int64
+	for rows.Next() {
+		var u, c int64
+		if err := rows.Scan(&u, &c); err != nil {
+			t.Fatalf("scan: %v", err)
+		}
+		uids = append(uids, u)
+		cnts = append(cnts, c)
+	}
+	_ = rows.Close()
+	if len(uids) != 2 || uids[0] != 1 || cnts[0] != 2 || uids[1] != 2 || cnts[1] != 1 {
+		t.Fatalf("derived table got uids=%v cnts=%v", uids, cnts)
+	}
+
+	// 2. IN subquery.
+	rows, err = db.Query(`SELECT name FROM users WHERE id IN (SELECT user_id FROM orders WHERE user_id IS NOT NULL) ORDER BY id ASC`)
+	if err != nil {
+		t.Fatalf("IN subquery: %v", err)
+	}
+	var names []string
+	for rows.Next() {
+		var n string
+		if err := rows.Scan(&n); err != nil {
+			t.Fatalf("scan: %v", err)
+		}
+		names = append(names, n)
+	}
+	_ = rows.Close()
+	if len(names) != 2 || names[0] != "alice" || names[1] != "bob" {
+		t.Fatalf("IN subquery got %v, want [alice bob]", names)
+	}
+
+	// 3. NOT IN subquery with SQL 3-valued NULL semantics:
+	// orders.user_id contains NULL, so `id NOT IN (SELECT user_id FROM orders)` MUST return 0 rows!
+	rows, err = db.Query(`SELECT name FROM users WHERE id NOT IN (SELECT user_id FROM orders)`)
+	if err != nil {
+		t.Fatalf("NOT IN with NULL: %v", err)
+	}
+	if rows.Next() {
+		t.Fatalf("expected 0 rows for NOT IN when subquery contains NULL")
+	}
+	_ = rows.Close()
+
+	// NOT IN without NULL returns carol.
+	var onlyCarol string
+	if err := db.QueryRow(`SELECT name FROM users WHERE id NOT IN (SELECT user_id FROM orders WHERE user_id IS NOT NULL)`).Scan(&onlyCarol); err != nil || onlyCarol != "carol" {
+		t.Fatalf("NOT IN without NULL: got (%q, %v), want (carol, nil)", onlyCarol, err)
+	}
+
+	// 4. Uncorrelated EXISTS / NOT EXISTS.
+	var cExists int64
+	if err := db.QueryRow(`SELECT COUNT(*) FROM users WHERE EXISTS (SELECT 1 FROM orders WHERE amount > 100)`).Scan(&cExists); err != nil || cExists != 3 {
+		t.Fatalf("uncorrelated EXISTS: got (%d, %v), want 3", cExists, err)
+	}
+	if err := db.QueryRow(`SELECT COUNT(*) FROM users WHERE NOT EXISTS (SELECT 1 FROM orders WHERE amount > 1000)`).Scan(&cExists); err != nil || cExists != 3 {
+		t.Fatalf("uncorrelated NOT EXISTS: got (%d, %v), want 3", cExists, err)
+	}
+
+	// 5. Correlated equality EXISTS and NOT EXISTS.
+	rows, err = db.Query(`
+		SELECT u.name FROM users u
+		WHERE EXISTS (SELECT 1 FROM orders o WHERE o.user_id = u.id AND o.amount >= 50)
+		ORDER BY u.id ASC
+	`)
+	if err != nil {
+		t.Fatalf("correlated EXISTS: %v", err)
+	}
+	names = nil
+	for rows.Next() {
+		var n string
+		if err := rows.Scan(&n); err != nil {
+			t.Fatalf("scan: %v", err)
+		}
+		names = append(names, n)
+	}
+	_ = rows.Close()
+	if len(names) != 1 || names[0] != "alice" {
+		t.Fatalf("correlated EXISTS got %v, want [alice]", names)
+	}
+
+	rows, err = db.Query(`
+		SELECT u.name FROM users u
+		WHERE NOT EXISTS (SELECT 1 FROM orders o WHERE o.user_id = u.id)
+		ORDER BY u.id ASC
+	`)
+	if err != nil {
+		t.Fatalf("correlated NOT EXISTS: %v", err)
+	}
+	names = nil
+	for rows.Next() {
+		var n string
+		if err := rows.Scan(&n); err != nil {
+			t.Fatalf("scan: %v", err)
+		}
+		names = append(names, n)
+	}
+	_ = rows.Close()
+	if len(names) != 1 || names[0] != "carol" {
+		t.Fatalf("correlated NOT EXISTS got %v, want [carol]", names)
+	}
+
+	// 6. Uncorrelated scalar subquery: 1 row, 0 rows -> NULL, >1 rows -> error.
+	var maxAmt int64
+	if err := db.QueryRow(`SELECT (SELECT MAX(amount) FROM orders)`).Scan(&maxAmt); err != nil || maxAmt != 120 {
+		t.Fatalf("scalar subquery 1 row: got (%d, %v), want 120", maxAmt, err)
+	}
+	var nullAmt stdsql.NullInt64
+	if err := db.QueryRow(`SELECT (SELECT amount FROM orders WHERE amount > 9999)`).Scan(&nullAmt); err != nil || nullAmt.Valid {
+		t.Fatalf("scalar subquery 0 rows: got (%+v, %v), want NULL", nullAmt, err)
+	}
+	if _, err := db.Query(`SELECT (SELECT amount FROM orders)`); err == nil {
+		t.Fatalf("expected error for scalar subquery returning >1 rows")
+	}
+
+	// Scalar subquery in WHERE.
+	var topUser string
+	if err := db.QueryRow(`SELECT name FROM users WHERE id = (SELECT user_id FROM orders WHERE amount = 120)`).Scan(&topUser); err != nil || topUser != "alice" {
+		t.Fatalf("scalar subquery in WHERE: got (%q, %v), want alice", topUser, err)
+	}
+
+	// 7. Fail-closed boundaries: correlated scalar, correlated IN, non-equality correlated EXISTS.
+	failClosed := []string{
+		`SELECT u.name, (SELECT COUNT(*) FROM orders o WHERE o.user_id = u.id) FROM users u`,
+		`SELECT u.name FROM users u WHERE u.tier IN (SELECT o.amount FROM orders o WHERE o.user_id = u.id)`,
+		`SELECT u.name FROM users u WHERE EXISTS (SELECT 1 FROM orders o WHERE o.amount > u.tier)`,
+	}
+	for _, q := range failClosed {
+		if _, err := db.Query(q); !errors.Is(err, tdbsql.ErrUnsupportedSQL) {
+			t.Fatalf("query %q: err=%v, want ErrUnsupportedSQL", q, err)
+		}
+	}
+}
+
+func TestSQLDialect_WindowFunctions(t *testing.T) {
+	mgr, cleanup := openTestManager(t)
+	defer cleanup()
+	db := tdbsql.OpenDB(mgr)
+	defer func() { _ = db.Close() }()
+
+	if _, err := db.Exec(`CREATE TABLE emp_win (id INT PRIMARY KEY, dept TEXT, name TEXT, salary INT)`); err != nil {
+		t.Fatalf("create table: %v", err)
+	}
+	for _, q := range []string{
+		`INSERT INTO emp_win (id, dept, name, salary) VALUES (1, 'eng', 'a', 100)`,
+		`INSERT INTO emp_win (id, dept, name, salary) VALUES (2, 'eng', 'b', 200)`,
+		`INSERT INTO emp_win (id, dept, name, salary) VALUES (3, 'eng', 'c', 200)`,
+		`INSERT INTO emp_win (id, dept, name, salary) VALUES (4, 'eng', 'd', 300)`,
+		`INSERT INTO emp_win (id, dept, name, salary) VALUES (5, 'ops', 'e', 150)`,
+		`INSERT INTO emp_win (id, dept, name, salary) VALUES (6, 'ops', 'f', 250)`,
+	} {
+		if _, err := db.Exec(q); err != nil {
+			t.Fatalf("insert: %v", err)
+		}
+	}
+
+	// Ranking + navigation + RANGE peer-group running sum & LAST_VALUE.
+	rows, err := db.Query(`
+		SELECT
+			name,
+			ROW_NUMBER() OVER (PARTITION BY dept ORDER BY salary ASC, name ASC) AS rn,
+			RANK() OVER (PARTITION BY dept ORDER BY salary ASC) AS rnk,
+			DENSE_RANK() OVER (PARTITION BY dept ORDER BY salary ASC) AS drnk,
+			LAG(salary, 1, 0) OVER (PARTITION BY dept ORDER BY salary ASC, name ASC) AS prev_sal,
+			LEAD(salary, 1, -1) OVER (PARTITION BY dept ORDER BY salary ASC, name ASC) AS next_sal,
+			FIRST_VALUE(name) OVER (PARTITION BY dept ORDER BY salary ASC, name ASC) AS first_n,
+			LAST_VALUE(salary) OVER (PARTITION BY dept ORDER BY salary ASC) AS last_peer_sal,
+			SUM(salary) OVER (PARTITION BY dept ORDER BY salary ASC) AS run_sum,
+			COUNT(*) OVER (PARTITION BY dept) AS dept_cnt,
+			AVG(salary) OVER (PARTITION BY dept) AS dept_avg,
+			MIN(salary) OVER (PARTITION BY dept) AS dept_min,
+			MAX(salary) OVER (PARTITION BY dept) AS dept_max
+		FROM emp_win
+		WHERE dept = 'eng'
+		ORDER BY name ASC
+	`)
+	if err != nil {
+		t.Fatalf("window query: %v", err)
+	}
+	defer func() { _ = rows.Close() }()
+
+	type winRow struct {
+		name                         string
+		rn, rnk, drnk                int64
+		prevSal, nextSal             int64
+		firstN                       string
+		lastPeerSal, runSum, deptCnt int64
+		deptAvg                      float64
+		deptMin, deptMax             int64
+	}
+	var got []winRow
+	for rows.Next() {
+		var r winRow
+		if err := rows.Scan(
+			&r.name, &r.rn, &r.rnk, &r.drnk,
+			&r.prevSal, &r.nextSal, &r.firstN,
+			&r.lastPeerSal, &r.runSum, &r.deptCnt, &r.deptAvg, &r.deptMin, &r.deptMax,
+		); err != nil {
+			t.Fatalf("scan: %v", err)
+		}
+		got = append(got, r)
+	}
+	// For dept='eng': salaries 100 (a), 200 (b), 200 (c), 300 (d).
+	// Under SQL RANGE peer-group semantics for ORDER BY salary ASC:
+	// - a (100): rn=1, rnk=1, drnk=1, run_sum=100
+	// - b (200): rn=2, rnk=2, drnk=2, run_sum=500 (100+200+200 because b & c are peers!)
+	// - c (200): rn=3, rnk=2, drnk=2, run_sum=500
+	// - d (300): rn=4, rnk=4, drnk=3, run_sum=800
+	want := []winRow{
+		{"a", 1, 1, 1, 0, 200, "a", 100, 100, 4, 200, 100, 300},
+		{"b", 2, 2, 2, 100, 200, "a", 200, 500, 4, 200, 100, 300},
+		{"c", 3, 2, 2, 200, 300, "a", 200, 500, 4, 200, 100, 300},
+		{"d", 4, 4, 3, 200, -1, "a", 300, 800, 4, 200, 100, 300},
+	}
+	if len(got) != len(want) {
+		t.Fatalf("got %d rows, want %d", len(got), len(want))
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("row %d: got %+v, want %+v", i, got[i], want[i])
+		}
+	}
+
+	// Fail-closed: explicit ROWS/RANGE frame clauses and window in WHERE.
+	for _, q := range []string{
+		`SELECT SUM(salary) OVER (ORDER BY salary ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) FROM emp_win`,
+		`SELECT SUM(salary) OVER (ORDER BY salary RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) FROM emp_win`,
+		`SELECT name FROM emp_win WHERE ROW_NUMBER() OVER (ORDER BY salary) = 1`,
+	} {
+		if _, err := db.Query(q); !errors.Is(err, tdbsql.ErrUnsupportedSQL) {
+			t.Fatalf("query %q: err=%v, want ErrUnsupportedSQL", q, err)
+		}
+	}
+}
+
+func TestSQLDialect_RightAndFullJoins(t *testing.T) {
+	mgr, cleanup := openTestManager(t)
+	defer cleanup()
+	db := tdbsql.OpenDB(mgr)
+	defer func() { _ = db.Close() }()
+
+	if _, err := db.Exec(`CREATE TABLE lj (id INT PRIMARY KEY, k INT NULL, lval TEXT)`); err != nil {
+		t.Fatalf("create lj: %v", err)
+	}
+	if _, err := db.Exec(`CREATE TABLE rj (id INT PRIMARY KEY, k INT NULL, rval TEXT)`); err != nil {
+		t.Fatalf("create rj: %v", err)
+	}
+	for _, q := range []string{
+		`INSERT INTO lj (id, k, lval) VALUES (1, 10, 'L1')`,
+		`INSERT INTO lj (id, k, lval) VALUES (2, 20, 'L2')`,
+		`INSERT INTO lj (id, k, lval) VALUES (3, NULL, 'LN')`,
+		`INSERT INTO rj (id, k, rval) VALUES (1, 20, 'R2')`,
+		`INSERT INTO rj (id, k, rval) VALUES (2, 30, 'R3')`,
+		`INSERT INTO rj (id, k, rval) VALUES (3, NULL, 'RN')`,
+	} {
+		if _, err := db.Exec(q); err != nil {
+			t.Fatalf("seed: %v", err)
+		}
+	}
+
+	// RIGHT OUTER JOIN
+	rows, err := db.Query(`SELECT l.lval, r.rval FROM lj l RIGHT OUTER JOIN rj r ON l.k = r.k ORDER BY r.id ASC`)
+	if err != nil {
+		t.Fatalf("RIGHT OUTER JOIN: %v", err)
+	}
+	var rightGot [][2]string
+	for rows.Next() {
+		var lv, rv stdsql.NullString
+		if err := rows.Scan(&lv, &rv); err != nil {
+			t.Fatalf("scan: %v", err)
+		}
+		ls, rs := "NULL", "NULL"
+		if lv.Valid {
+			ls = lv.String
+		}
+		if rv.Valid {
+			rs = rv.String
+		}
+		rightGot = append(rightGot, [2]string{ls, rs})
+	}
+	_ = rows.Close()
+	wantRight := [][2]string{{"L2", "R2"}, {"NULL", "R3"}, {"NULL", "RN"}}
+	if len(rightGot) != len(wantRight) {
+		t.Fatalf("RIGHT JOIN got %v, want %v", rightGot, wantRight)
+	}
+	for i := range wantRight {
+		if rightGot[i] != wantRight[i] {
+			t.Fatalf("RIGHT JOIN row %d: got %v, want %v", i, rightGot[i], wantRight[i])
+		}
+	}
+
+	// FULL OUTER JOIN
+	rows, err = db.Query(`SELECT l.lval, r.rval FROM lj l FULL OUTER JOIN rj r ON l.k = r.k`)
+	if err != nil {
+		t.Fatalf("FULL OUTER JOIN: %v", err)
+	}
+	gotSet := make(map[[2]string]int)
+	for rows.Next() {
+		var lv, rv stdsql.NullString
+		if err := rows.Scan(&lv, &rv); err != nil {
+			t.Fatalf("scan: %v", err)
+		}
+		ls, rs := "NULL", "NULL"
+		if lv.Valid {
+			ls = lv.String
+		}
+		if rv.Valid {
+			rs = rv.String
+		}
+		gotSet[[2]string{ls, rs}]++
+	}
+	_ = rows.Close()
+	wantFull := [][2]string{
+		{"L1", "NULL"},
+		{"L2", "R2"},
+		{"LN", "NULL"},
+		{"NULL", "R3"},
+		{"NULL", "RN"},
+	}
+	if len(gotSet) != len(wantFull) {
+		t.Fatalf("FULL JOIN got %v, want %v", gotSet, wantFull)
+	}
+	for _, p := range wantFull {
+		if gotSet[p] != 1 {
+			t.Fatalf("FULL JOIN missing %v in %v", p, gotSet)
+		}
+	}
+}
+
+func TestSQLDDL_Extended(t *testing.T) {
+	dir := t.TempDir()
+	mgr, closeMgr := openNonWALBackendTestManager(t, dir)
+	db := tdbsql.OpenDB(mgr)
+	closeDB := func() {
+		_ = db.Close()
+		closeMgr()
+	}
+
+	// 1. DROP INDEX [IF EXISTS] idx ON tbl (B-Tree, Text, Vector) + fail-closed without ON tbl.
+	if _, err := db.Exec(`CREATE TABLE items (id INT PRIMARY KEY, name TEXT, body TEXT, emb VECTOR)`); err != nil {
+		t.Fatalf("create items: %v", err)
+	}
+	if _, err := db.Exec(`CREATE INDEX idx_name ON items (name)`); err != nil {
+		t.Fatalf("create btree index: %v", err)
+	}
+	if _, err := db.Exec(`CREATE TEXT INDEX idx_body ON items (body)`); err != nil {
+		t.Fatalf("create text index: %v", err)
+	}
+	if _, err := db.Exec(`CREATE VECTOR INDEX idx_emb ON items (emb) WITH (dimensions = 2, metric = 'cosine')`); err != nil {
+		t.Fatalf("create vector index: %v", err)
+	}
+	if _, err := db.Exec(`DROP INDEX idx_name ON items`); err != nil {
+		t.Fatalf("DROP INDEX btree: %v", err)
+	}
+	if _, err := db.Exec(`DROP INDEX idx_body ON items`); err != nil {
+		t.Fatalf("DROP INDEX text: %v", err)
+	}
+	if _, err := db.Exec(`DROP INDEX idx_emb ON items`); err != nil {
+		t.Fatalf("DROP INDEX vector: %v", err)
+	}
+	if _, err := db.Exec(`DROP INDEX idx_name ON items`); err == nil {
+		t.Fatalf("expected error dropping missing index without IF EXISTS")
+	}
+	if _, err := db.Exec(`DROP INDEX IF EXISTS idx_name ON items`); err != nil {
+		t.Fatalf("DROP INDEX IF EXISTS missing: %v", err)
+	}
+	if _, err := db.Exec(`DROP INDEX idx_name`); !errors.Is(err, tdbsql.ErrUnsupportedSQL) {
+		t.Fatalf("DROP INDEX without ON tbl err=%v, want ErrUnsupportedSQL", err)
+	}
+
+	// 2. TRUNCATE TABLE (preserves schema + indexes, survives reopen).
+	if _, err := db.Exec(`CREATE INDEX idx_name2 ON items (name)`); err != nil {
+		t.Fatalf("recreate index: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO items (id, name, body) VALUES (1, 'one', 'hello'), (2, 'two', 'world')`); err != nil {
+		t.Fatalf("insert items: %v", err)
+	}
+	if _, err := db.Exec(`TRUNCATE TABLE items`); err != nil {
+		t.Fatalf("TRUNCATE TABLE: %v", err)
+	}
+	var cnt int64
+	if err := db.QueryRow(`SELECT COUNT(*) FROM items`).Scan(&cnt); err != nil || cnt != 0 {
+		t.Fatalf("count after TRUNCATE: got (%d, %v), want 0", cnt, err)
+	}
+
+	// 3. ALTER TABLE ADD COLUMN on EngineRow (persisted across reopen) + fail-closed checks.
+	if _, err := db.Exec(`INSERT INTO items (id, name, body) VALUES (10, 'ten', 'txt')`); err != nil {
+		t.Fatalf("insert after truncate: %v", err)
+	}
+	// NOT NULL on non-empty table must fail.
+	if _, err := db.Exec(`ALTER TABLE items ADD COLUMN required_col INT NOT NULL`); err == nil {
+		t.Fatalf("expected error adding NOT NULL column to non-empty table")
+	}
+	// Duplicate column must fail.
+	if _, err := db.Exec(`ALTER TABLE items ADD COLUMN name TEXT`); err == nil {
+		t.Fatalf("expected error adding duplicate column")
+	}
+	// Nullable column succeeds on non-empty table.
+	if _, err := db.Exec(`ALTER TABLE items ADD COLUMN score INT NULL`); err != nil {
+		t.Fatalf("ALTER TABLE ADD COLUMN nullable: %v", err)
+	}
+	// DROP COLUMN fails closed with ErrUnsupportedSQL.
+	if _, err := db.Exec(`ALTER TABLE items DROP COLUMN score`); !errors.Is(err, tdbsql.ErrUnsupportedSQL) {
+		t.Fatalf("ALTER TABLE DROP COLUMN err=%v, want ErrUnsupportedSQL", err)
+	}
+	// Schemaless EngineDocument ALTER TABLE ADD COLUMN succeeds as no-op validation.
+	if _, err := db.Exec(`CREATE TABLE doc_tbl ENGINE = document`); err != nil {
+		t.Fatalf("create doc_tbl: %v", err)
+	}
+	if _, err := db.Exec(`ALTER TABLE doc_tbl ADD COLUMN extra TEXT`); err != nil {
+		t.Fatalf("ALTER TABLE on EngineDocument: %v", err)
+	}
+
+	// 4. CREATE [OR REPLACE] VIEW & DROP VIEW + _treedb_sql_views hidden from SHOW TABLES + collisions + cycles.
+	if _, err := db.Exec(`CREATE VIEW v_items AS SELECT id, name, score FROM items`); err != nil {
+		t.Fatalf("CREATE VIEW: %v", err)
+	}
+	if _, err := db.Exec(`CREATE VIEW items AS SELECT id FROM items`); err == nil {
+		t.Fatalf("expected error on view colliding with existing table")
+	}
+	if _, err := db.Exec(`CREATE VIEW v_items AS SELECT id FROM items`); err == nil {
+		t.Fatalf("expected error on duplicate view without OR REPLACE")
+	}
+	if _, err := db.Exec(`CREATE OR REPLACE VIEW v_items AS SELECT id, name, score FROM items WHERE id >= 10`); err != nil {
+		t.Fatalf("CREATE OR REPLACE VIEW: %v", err)
+	}
+	// Cyclic views: v_cyc1 -> v_cyc2 -> v_cyc1.
+	if _, err := db.Exec(`CREATE VIEW v_cyc1 AS SELECT * FROM v_cyc2`); err != nil {
+		t.Fatalf("create v_cyc1: %v", err)
+	}
+	if _, err := db.Exec(`CREATE VIEW v_cyc2 AS SELECT * FROM v_cyc1`); err != nil {
+		t.Fatalf("create v_cyc2: %v", err)
+	}
+	if _, err := db.Query(`SELECT * FROM v_cyc1`); err == nil || !strings.Contains(strings.ToLower(err.Error()), "cycl") {
+		t.Fatalf("expected cyclic view error, got %v", err)
+	}
+
+	// SHOW TABLES must hide _treedb_sql_views.
+	rows, err := db.Query(`SHOW TABLES`)
+	if err != nil {
+		t.Fatalf("SHOW TABLES: %v", err)
+	}
+	for rows.Next() {
+		var name, eng, layout, docFmt string
+		var hasCol bool
+		var idxCnt int64
+		if err := rows.Scan(&name, &eng, &layout, &docFmt, &hasCol, &idxCnt); err != nil {
+			t.Fatalf("scan SHOW TABLES: %v", err)
+		}
+		if name == "_treedb_sql_views" {
+			t.Fatalf("SHOW TABLES must hide reserved _treedb_sql_views collection")
+		}
+	}
+	_ = rows.Close()
+
+	// Checkpoint & Reopen to verify durability of TRUNCATE, ALTER TABLE ADD COLUMN, and VIEWs.
+	if err := mgr.CheckpointStorage(); err != nil {
+		t.Fatalf("checkpoint: %v", err)
+	}
+	closeDB()
+
+	mgr2, closeMgr2 := openNonWALBackendTestManager(t, dir)
+	db2 := tdbsql.OpenDB(mgr2)
+	defer func() {
+		_ = db2.Close()
+		closeMgr2()
+	}()
+
+	// Verify ALTER TABLE ADD COLUMN survived reopen: existing row has score=NULL, new row accepts score=99.
+	if _, err := db2.Exec(`INSERT INTO items (id, name, body, score) VALUES (20, 'twenty', 'b2', 99)`); err != nil {
+		t.Fatalf("insert with new column after reopen: %v", err)
+	}
+	rows, err = db2.Query(`SELECT id, name, score FROM v_items ORDER BY id ASC`)
+	if err != nil {
+		t.Fatalf("query view after reopen: %v", err)
+	}
+	type itemRow struct {
+		id    int64
+		name  string
+		score stdsql.NullInt64
+	}
+	var gotItems []itemRow
+	for rows.Next() {
+		var r itemRow
+		if err := rows.Scan(&r.id, &r.name, &r.score); err != nil {
+			t.Fatalf("scan view: %v", err)
+		}
+		gotItems = append(gotItems, r)
+	}
+	_ = rows.Close()
+	if len(gotItems) != 2 || gotItems[0].id != 10 || gotItems[0].score.Valid || gotItems[1].id != 20 || !gotItems[1].score.Valid || gotItems[1].score.Int64 != 99 {
+		t.Fatalf("view after reopen got %+v", gotItems)
+	}
+
+	if _, err := db2.Exec(`DROP VIEW v_items`); err != nil {
+		t.Fatalf("DROP VIEW: %v", err)
+	}
+	if _, err := db2.Exec(`DROP VIEW v_items`); err == nil {
+		t.Fatalf("expected error dropping missing view without IF EXISTS")
+	}
+	if _, err := db2.Exec(`DROP VIEW IF EXISTS v_items`); err != nil {
+		t.Fatalf("DROP VIEW IF EXISTS: %v", err)
+	}
+}
+
+func TestSQLDialect_MultiStatement(t *testing.T) {
+	mgr, cleanup := openTestManager(t)
+	defer cleanup()
+	db := tdbsql.OpenDB(mgr)
+	defer func() { _ = db.Close() }()
+
+	// Multi-statement batch with DDL, txn control, string literal containing ';', and comments.
+	res, err := db.Exec(`
+		CREATE TABLE ms ENGINE = document WITH (document_format = 'json');
+		-- comment with ; semicolon
+		/* block comment ; */
+		BEGIN;
+		INSERT INTO ms (_id, note) VALUES ('1', 'a;b');
+		INSERT INTO ms (_id, note) VALUES ('2', 'c;d');
+		COMMIT;
+	`)
+	if err != nil {
+		t.Fatalf("multi-statement Exec: %v", err)
+	}
+	if res == nil {
+		t.Fatalf("expected non-nil driver.Result")
+	}
+
+	var cnt int64
+	if err := db.QueryRow(`SELECT COUNT(*) FROM ms;`).Scan(&cnt); err != nil || cnt != 2 {
+		t.Fatalf("count after multi-stmt: got (%d, %v), want 2", cnt, err)
+	}
+
+	// Stop on first error: third statement must not execute.
+	if _, err := db.Exec(`INSERT INTO ms (_id, note) VALUES ('3', 'ok'); INVALID SYNTAX HERE; INSERT INTO ms (_id, note) VALUES ('4', 'nope');`); err == nil {
+		t.Fatalf("expected error on invalid middle statement")
+	}
+	if err := db.QueryRow(`SELECT COUNT(*) FROM ms`).Scan(&cnt); err != nil || cnt != 3 {
+		t.Fatalf("expected 3 rows (stopped on error), got %d (err=%v)", cnt, err)
+	}
+
+	// QueryContext rejects multi-statement with ErrUnsupportedSQL.
+	if _, err := db.Query(`SELECT _id FROM ms; SELECT note FROM ms`); !errors.Is(err, tdbsql.ErrUnsupportedSQL) {
+		t.Fatalf("QueryContext multi-stmt err=%v, want ErrUnsupportedSQL", err)
+	}
+}
+
+func TestSQLDialect_FastPathPreservation(t *testing.T) {
+	mgr, cleanup := openTestManager(t)
+	defer cleanup()
+
+	var sidecarOpts collections.CollectionOptions
+	raw := `{
+		"document_format": "json",
+		"primary_layout": "row",
+		"column_sidecars": {
+			"profile_support": "benchmark-relaxed",
+			"columns": [
+				{"name": "dept", "path": "dept", "value_type": "string", "dictionary": true},
+				{"name": "salary", "path": "salary", "value_type": "int64"}
+			]
+		}
+	}`
+	if err := json.Unmarshal([]byte(raw), &sidecarOpts); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+		Name:    "fp_sidecar",
+		Options: sidecarOpts,
+		Indexes: []collections.IndexDefinition{
+			{
+				Name:      "idx_salary",
+				ValueType: collections.IndexValueBSONOrderedV2,
+				Components: []collections.IndexComponent{
+					{Field: "salary", Direction: 1},
+				},
+			},
+		},
+	}); err != nil {
+		t.Fatalf("create fp_sidecar: %v", err)
+	}
+	col, err := mgr.OpenCollection("fp_sidecar")
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	if _, err := col.InsertBatch(
+		[][]byte{[]byte("1"), []byte("2")},
+		[][]byte{[]byte(`{"dept":"eng","salary":100}`), []byte(`{"dept":"ops","salary":200}`)},
+	); err != nil {
+		t.Fatalf("insert: %v", err)
+	}
+
+	db := tdbsql.OpenDB(mgr)
+	defer func() { _ = db.Close() }()
+
+	// 1. RouteColumnSidecar
+	var engine, route, idxs, preds, notes string
+	if err := db.QueryRow(`EXPLAIN SELECT dept, COUNT(*) FROM fp_sidecar GROUP BY dept`).Scan(&engine, &route, &idxs, &preds, &notes); err != nil {
+		t.Fatalf("EXPLAIN sidecar: %v", err)
+	}
+	if route != string(query.RouteColumnSidecar) {
+		t.Fatalf("expected RouteColumnSidecar, got %q", route)
+	}
+
+	// 2. RouteLateMaterializedTopN
+	if err := db.QueryRow(`EXPLAIN SELECT _id, dept, salary FROM fp_sidecar ORDER BY salary DESC LIMIT 1`).Scan(&engine, &route, &idxs, &preds, &notes); err != nil {
+		t.Fatalf("EXPLAIN topn: %v", err)
+	}
+	if route != string(query.RouteLateMaterializedTopN) {
+		t.Fatalf("expected RouteLateMaterializedTopN, got %q", route)
+	}
+
+	// 3. RouteCoveringIndex (on a non-sidecar collection with BSONOrderedV2 B-Tree index)
+	if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+		Name: "fp_cov",
+		Indexes: []collections.IndexDefinition{
+			{
+				Name:      "idx_salary",
+				ValueType: collections.IndexValueBSONOrderedV2,
+				Components: []collections.IndexComponent{
+					{Field: "salary", Direction: 1},
+				},
+			},
+		},
+	}); err != nil {
+		t.Fatalf("create fp_cov: %v", err)
+	}
+	if err := db.QueryRowContext(context.Background(), `EXPLAIN SELECT salary, COUNT(*) FROM fp_cov GROUP BY salary`).Scan(&engine, &route, &idxs, &preds, &notes); err != nil {
+		t.Fatalf("EXPLAIN covering: %v", err)
+	}
+	if route != string(query.RouteCoveringIndex) {
+		t.Fatalf("expected RouteCoveringIndex, got %q", route)
+	}
+}
+
+func seedDialectBench10k(b *testing.B, mgr *collections.CollectionManager, name string) {
+	b.Helper()
+	if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+		Name: name,
+		Options: collections.CollectionOptions{
+			Engine:         collections.EngineRow,
+			DocumentFormat: collections.DocumentFormatTemplateV1,
+			RowSchema: &collections.RowSchema{
+				Columns: []collections.RowColumnDef{
+					{Name: "id", Type: collections.RowColInt64, PrimaryKey: true},
+					{Name: "dept", Type: collections.RowColString},
+					{Name: "salary", Type: collections.RowColInt64},
+				},
+			},
+		},
+	}); err != nil {
+		b.Fatalf("CreateCollection(%s): %v", name, err)
+	}
+	col, err := mgr.OpenCollection(name)
+	if err != nil {
+		b.Fatalf("OpenCollection(%s): %v", name, err)
+	}
+	depts := []string{"eng", "sales", "ops", "hr", "fin", "ml", "infra", "sec"}
+	const total = 10_000
+	const batchSize = 1000
+	for start := 0; start < total; start += batchSize {
+		n := batchSize
+		if start+n > total {
+			n = total - start
+		}
+		ids := make([][]byte, n)
+		rows := make([][]collections.RowValue, n)
+		for i := 0; i < n; i++ {
+			idx := start + i
+			ids[i] = []byte(fmt.Sprintf("%d", idx+1))
+			rows[i] = []collections.RowValue{
+				collections.RowInt64(int64(idx + 1)),
+				collections.RowString(depts[idx%len(depts)]),
+				collections.RowInt64(int64(50 + (idx*37)%10000)),
+			}
+		}
+		if _, err := col.InsertRowBatch(ids, rows); err != nil {
+			b.Fatalf("InsertRowBatch: %v", err)
+		}
+	}
+	if err := col.Flush(); err != nil {
+		b.Fatalf("Flush: %v", err)
+	}
+}
+
+func BenchmarkSQLDialect_CTE_10k(b *testing.B) {
+	mgr, cleanup := openBenchManager(b)
+	defer cleanup()
+	seedDialectBench10k(b, mgr, "cte_emps")
+
+	db := tdbsql.OpenDB(mgr)
+	defer func() { _ = db.Close() }()
+
+	const q = `
+		WITH dept_totals AS (
+			SELECT dept, COUNT(*) AS cnt, SUM(salary) AS total FROM cte_emps GROUP BY dept
+		)
+		SELECT dept, cnt, total FROM dept_totals WHERE total > 0 ORDER BY total DESC
+	`
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		rows, err := db.Query(q)
+		if err != nil {
+			b.Fatalf("query: %v", err)
+		}
+		var n int
+		for rows.Next() {
+			var dept string
+			var cnt, tot int64
+			if err := rows.Scan(&dept, &cnt, &tot); err != nil {
+				b.Fatalf("scan: %v", err)
+			}
+			n++
+		}
+		_ = rows.Close()
+		if n != 8 {
+			b.Fatalf("expected 8 rows, got %d", n)
+		}
+	}
+}
+
+func BenchmarkSQLDialect_WindowRowNumber_10k(b *testing.B) {
+	mgr, cleanup := openBenchManager(b)
+	defer cleanup()
+	seedDialectBench10k(b, mgr, "win_emps")
+
+	db := tdbsql.OpenDB(mgr)
+	defer func() { _ = db.Close() }()
+
+	const q = `
+		SELECT dept, salary, ROW_NUMBER() OVER (PARTITION BY dept ORDER BY salary DESC) AS rn
+		FROM win_emps
+		LIMIT 100
+	`
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		rows, err := db.Query(q)
+		if err != nil {
+			b.Fatalf("query: %v", err)
+		}
+		var n int
+		for rows.Next() {
+			var dept string
+			var sal, rn int64
+			if err := rows.Scan(&dept, &sal, &rn); err != nil {
+				b.Fatalf("scan: %v", err)
+			}
+			n++
+		}
+		_ = rows.Close()
+		if n != 100 {
+			b.Fatalf("expected 100 rows, got %d", n)
+		}
+	}
+}
+
+func TestSQLDialect_TxFailClosed(t *testing.T) {
+	mgr, closeMgr := openNonWALBackendTestManager(t, t.TempDir())
+	defer closeMgr()
+	db := tdbsql.OpenDB(mgr)
+	defer func() { _ = db.Close() }()
+
+	if _, err := db.Exec(`CREATE TABLE items WITH (document_format = 'json')`); err != nil {
+		t.Fatalf("create table: %v", err)
+	}
+	if _, err := db.Exec(`CREATE INDEX idx_score ON items (score)`); err != nil {
+		t.Fatalf("create index: %v", err)
+	}
+	if _, err := db.Exec(`CREATE VIEW v_items AS SELECT _id, name FROM items`); err != nil {
+		t.Fatalf("create view: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO items (_id, name, score) VALUES ('i1', 'a', 10)`); err != nil {
+		t.Fatalf("seed insert: %v", err)
+	}
+
+	tx, err := db.Begin()
+	if err != nil {
+		t.Fatalf("begin: %v", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	rejectedExecs := []struct {
+		name string
+		sql  string
+	}{
+		{"multi_stmt", `INSERT INTO items (_id, name, score) VALUES ('i2', 'b', 20); INSERT INTO items (_id, name, score) VALUES ('i3', 'c', 30)`},
+		{"drop_index", `DROP INDEX idx_score ON items`},
+		{"truncate", `TRUNCATE TABLE items`},
+		{"alter_add_column", `ALTER TABLE items ADD COLUMN extra TEXT NULL`},
+		{"create_view", `CREATE VIEW v2 AS SELECT _id FROM items`},
+		{"drop_view", `DROP VIEW v_items`},
+	}
+	for _, tc := range rejectedExecs {
+		if _, err := tx.Exec(tc.sql); !errors.Is(err, tdbsql.ErrTransactionsUnsupported) {
+			t.Fatalf("%s inside tx: got err=%v, want ErrTransactionsUnsupported", tc.name, err)
+		}
+	}
+
+	rejectedQueries := []struct {
+		name string
+		sql  string
+	}{
+		{"literal_select", `SELECT 1`},
+		{"cte", `WITH c AS (SELECT _id, score FROM items) SELECT _id FROM c`},
+		{"window", `SELECT _id, ROW_NUMBER() OVER (ORDER BY score) FROM items`},
+		{"view", `SELECT _id, name FROM v_items`},
+	}
+	for _, tc := range rejectedQueries {
+		if rows, err := tx.Query(tc.sql); !errors.Is(err, tdbsql.ErrTransactionsUnsupported) {
+			if rows != nil {
+				_ = rows.Close()
+			}
+			t.Fatalf("%s inside tx: got err=%v, want ErrTransactionsUnsupported", tc.name, err)
+		}
+	}
+
+	// Verify the transaction remains healthy and commits normal DML cleanly.
+	if _, err := tx.Exec(`INSERT INTO items (_id, name, score) VALUES ('i2', 'b', 20)`); err != nil {
+		t.Fatalf("insert in tx after rejected statements: %v", err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatalf("commit: %v", err)
+	}
+	var cnt int64
+	if err := db.QueryRow(`SELECT COUNT(*) FROM items`).Scan(&cnt); err != nil {
+		t.Fatalf("count after commit: %v", err)
+	}
+	if cnt != 2 {
+		t.Fatalf("expected 2 rows after commit, got %d", cnt)
+	}
+}

@@ -94,8 +94,12 @@ db, err := sql.Open("treedb", "file:///path/to/dir?format=template-v1")
   `SUM`, `AVG`, `MIN`, `MAX`, arithmetic `+ - * / %`, `COALESCE`, `NULLIF`,
   `LOWER`, `UPPER`, `LENGTH`, `ABS`, `ROUND`, `CAST(x AS INT|BIGINT|FLOAT|DOUBLE|TEXT|BOOL)`,
   and `CASE WHEN ... THEN ... ELSE ... END`.
+- **Literal `SELECT` & scalar functions**: `SELECT 1`, `SELECT 1 + 2 AS s`, `SELECT LOWER('ABC')`, `SELECT version()`.
+- **Common Table Expressions (CTEs)**: non-recursive `WITH cte1 [(c1, c2)] AS (SELECT ...), cte2 AS (...) SELECT ...` bounded by `MaxMemoryBytes` / `MaxResultBytes`.
+- **Subqueries**: derived tables (`FROM (SELECT ...) [AS alias]`), uncorrelated `expr [NOT] IN (SELECT ...)` with SQL 3-valued `NULL` semantics, uncorrelated and basic correlated equality `[NOT] EXISTS (SELECT ... WHERE inner.fk = outer.pk)`, and uncorrelated scalar subqueries (0 rows -> `NULL`, >1 rows -> error).
+- **Window functions**: `ROW_NUMBER()`, `RANK()`, `DENSE_RANK()`, `LAG`, `LEAD`, `FIRST_VALUE`, `LAST_VALUE`, and window aggregates (`COUNT`, `SUM`, `AVG`, `MIN`, `MAX`) with `OVER ([PARTITION BY ...] [ORDER BY ...])` using SQL `RANGE` peer-group semantics when `ORDER BY` is present.
 - **Array unnest & same-DB joins**: `[CROSS JOIN] UNNEST(path) [AS alias]` and
-  `[INNER | LEFT] JOIN other [AS o] ON a.fk = o._id`.
+  `[INNER | LEFT [OUTER] | RIGHT [OUTER] | FULL [OUTER]] JOIN other [AS o] ON a.fk = o._id`.
 - **Typed storage & column sidecars**: `GROUP BY` and `ORDER BY ... LIMIT N`
   queries automatically lower onto column sidecars (`RouteColumnSidecar`),
   covering indexes (`RouteCoveringIndex`), or late-materialized Top-N
@@ -106,11 +110,16 @@ db, err := sql.Open("treedb", "file:///path/to/dir?format=template-v1")
     accepting `[]float32` parameters directly via `driver.NamedValueChecker`,
     combined with scalar `WHERE` predicates and `ORDER BY ... ASC LIMIT K`.
   - Hybrid RRF fusion: combining `MATCH(...)` and `VECTOR_DISTANCE(...)` in the same query.
-- **Table & index DDL**:
+- **Table, index, and view DDL**:
   - `CREATE TABLE [IF NOT EXISTS] name [(col type [NOT NULL | NULL] [PRIMARY KEY], ...)] [ENGINE = document|row|column|hybrid|vector] [WITH (...)]`
   - `DROP TABLE [IF EXISTS] name`
+  - `TRUNCATE [TABLE] name` (deletes all rows while preserving schema and indexes)
+  - `ALTER TABLE name ADD [COLUMN] col type [NULL | NOT NULL]`
   - `CREATE [UNIQUE | TEXT | VECTOR] INDEX [IF NOT EXISTS] idx ON tbl (col [ASC|DESC], ...) [WITH (...)]`
+  - `DROP INDEX [IF EXISTS] idx ON tbl`
+  - `CREATE [OR REPLACE] VIEW name AS SELECT ...` and `DROP VIEW [IF EXISTS] name` (persisted in reserved `_treedb_sql_views`, hidden from `SHOW TABLES`)
   - `SHOW TABLES` (returns sorted `name`, `engine`, `primary_layout`, `document_format`, `has_column_sidecars`, `index_count`)
+- **Multi-statement `;` batches**: `ExecContext` executes `;`-separated DDL, DML, and SQL transaction control statements sequentially (respecting quotes and comments; stops on first error). `QueryContext` accepts a single statement with an optional trailing `;` and rejects multiple statements with `ErrUnsupportedSQL`.
 - **Query plan inspection**: `EXPLAIN SELECT ...` returns `engine`, `route`,
   `selected_indexes`, `pushed_predicates`, and `notes`.
 - **Format-aware DML**:
@@ -175,19 +184,20 @@ if err := tx.Commit(); err != nil {
 `TreeDB/sql` fails closed with `ErrUnsupportedSQL` for constructs outside the
 embedded analytical/document subset:
 
-- Subqueries (`SELECT ... (SELECT ...)`, `FROM (SELECT ...)`, `IN (SELECT ...)`)
-- Common Table Expressions (`WITH ...`)
-- Window functions (`OVER (...)`)
-- `RIGHT` and `FULL` joins
-- Unsupported SQL DDL (`ALTER`, `TRUNCATE`, `CREATE VIEW`, `DROP VIEW`, `DROP INDEX`)
-- Multi-statement `;` batches
+- Recursive CTEs (`WITH RECURSIVE ...`)
+- Correlated scalar or `IN` subqueries, and non-equality correlated `EXISTS` predicates
+- Explicit window frame clauses (`ROWS` / `RANGE` / `GROUPS BETWEEN ...`) and window functions in `WHERE` / `GROUP BY` / `HAVING`
+- Unsupported SQL DDL (`ALTER TABLE ... DROP COLUMN`, `DROP INDEX idx` without `ON table`, `SHOW DATABASES`)
+- Multi-statement `;` batches in `QueryContext` / `PrepareContext`
 
 - `SAVEPOINT` / `ROLLBACK TO` (fail closed with `ErrUnsupportedSQL`)
 
 Unsupported transaction constructs fail closed with `ErrTransactionsUnsupported`:
 
 - Nested transactions (`BEGIN` inside an active transaction)
-- DDL (`CREATE TABLE`, `DROP TABLE`, `CREATE INDEX`) inside a transaction
+- DDL (`CREATE TABLE`, `DROP TABLE`, `TRUNCATE`, `ALTER TABLE`, `CREATE INDEX`, `DROP INDEX`, `CREATE VIEW`, `DROP VIEW`) inside a transaction
+- Multi-statement `;` batches inside an active transaction
+- Extended `SELECT` constructs (CTEs, subqueries, window functions, `RIGHT`/`FULL` joins, literal `SELECT`, views) inside a transaction
 - Unsupported isolation levels (e.g. `sql.LevelReadUncommitted`)
 - Mixing SQL `BEGIN`/`COMMIT`/`ROLLBACK` inside a driver-managed `db.Begin()`/`BeginTx`
 

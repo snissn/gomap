@@ -1092,6 +1092,12 @@ func (c *selectCompiler) lowerFunc(fn *FuncExpr, inPostGroup bool, groupKeyNames
 		}
 		return query.Field("_score"), nil
 
+	case "VERSION":
+		if len(fn.Args) != 0 {
+			return nil, fmt.Errorf("%w: VERSION() takes no arguments", ErrSyntax)
+		}
+		return query.Lit(query.StringValue("TreeDB/sql")), nil
+
 	case "VECTOR_DISTANCE":
 		return c.registerVectorSearch(fn)
 
