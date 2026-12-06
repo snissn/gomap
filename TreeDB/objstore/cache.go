@@ -26,10 +26,13 @@ const (
 )
 
 // BlockKey uniquely identifies a cached range block strictly by the immutable
-// content hash of its segment and the block index. It NEVER keys by relative
-// path so cross-rebuild segments with reused filenames cannot poison each other.
+// content hash of its segment, the block alignment size, and the block index.
+// It NEVER keys by relative path so cross-rebuild segments with reused
+// filenames cannot poison each other, and including BlockSize prevents readers
+// with different block sizes from aliasing different byte ranges.
 type BlockKey struct {
 	SegmentSHA256 string
+	BlockSize     int64
 	BlockIdx      int64
 }
 
@@ -66,7 +69,7 @@ func NewSharedRangeBlockCache(maxBytes int64) *SharedRangeBlockCache {
 // Get returns the immutable cached block bytes for key if present. Callers must
 // treat the returned slice as read-only.
 func (c *SharedRangeBlockCache) Get(key BlockKey) ([]byte, bool) {
-	if c == nil || key.SegmentSHA256 == "" || key.BlockIdx < 0 {
+	if c == nil || key.SegmentSHA256 == "" || key.BlockSize <= 0 || key.BlockIdx < 0 {
 		return nil, false
 	}
 	c.mu.Lock()
@@ -84,7 +87,7 @@ func (c *SharedRangeBlockCache) Get(key BlockKey) ([]byte, bool) {
 // Put inserts a copy of data under key, evicting least-recently-used entries as
 // needed to remain within maxBytes. Blocks larger than maxBytes are not cached.
 func (c *SharedRangeBlockCache) Put(key BlockKey, data []byte) {
-	if c == nil || key.SegmentSHA256 == "" || key.BlockIdx < 0 || len(data) == 0 {
+	if c == nil || key.SegmentSHA256 == "" || key.BlockSize <= 0 || key.BlockIdx < 0 || len(data) == 0 {
 		return
 	}
 	size := int64(len(data))
@@ -246,6 +249,9 @@ func (d *DiskRangeBlockCache) blockPath(key BlockKey) (string, error) {
 	if d == nil || d.dir == "" {
 		return "", errors.New("objstore: disk cache is nil")
 	}
+	if key.BlockSize <= 0 {
+		return "", fmt.Errorf("objstore: non-positive block size %d", key.BlockSize)
+	}
 	if key.BlockIdx < 0 {
 		return "", fmt.Errorf("objstore: negative block index %d", key.BlockIdx)
 	}
@@ -253,7 +259,7 @@ func (d *DiskRangeBlockCache) blockPath(key BlockKey) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	return filepath.Join(d.dir, sha[:2], sha, "blk-"+strconv.FormatInt(key.BlockIdx, 10)+".bin"), nil
+	return filepath.Join(d.dir, sha[:2], sha, "b"+strconv.FormatInt(key.BlockSize, 10), "blk-"+strconv.FormatInt(key.BlockIdx, 10)+".bin"), nil
 }
 
 // BlockPathForTest returns the on-disk path for key (useful for verifying

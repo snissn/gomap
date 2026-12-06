@@ -246,39 +246,39 @@ func TestFSBackend_PublishAndOpenRemoteSnapshot_CollectionsTCA(t *testing.T) {
 	}
 
 	mgr := collections.NewCollectionManager(rwDB)
-	vecDef := collections.VectorIndexDefinition{
-		Name:           "embedding_graph",
-		Field:          "embedding",
-		Metric:         collections.VectorMetricCosine,
-		Dimensions:     dims,
-		M:              8,
-		EfConstruction: 32,
-		EfSearch:       32,
-		Strategy:       collections.VectorIndexStrategyColumnGraph,
-	}
-	colMeta := &collections.CollectionMeta{
-		Name: "docs",
-		Options: collections.CollectionOptions{
-			DocumentFormat: collections.DocumentFormatJSON,
-			ColumnStore: &collections.ColumnStoreConfig{
-				Enabled: true,
-				Columns: []collections.ColumnStoreColumn{
-					{Name: "time_us", Path: "time_us", ValueType: collections.ColumnStoreValueInt64},
-					{Name: "kind", Path: "kind", ValueType: collections.ColumnStoreValueString, Dictionary: true},
-					{
-						Name:       "embedding",
-						Path:       "embedding",
-						Owner:      collections.TypedStorageOwnerColumnPart,
-						ValueType:  collections.ColumnStoreValueFloat32Vector,
-						VectorDims: dims,
-					},
-				},
-				SortKey: []collections.ColumnSortKey{{Column: "time_us"}},
-			},
+	const vecIndexName = "embedding_graph"
+	var colMeta collections.CollectionMeta
+	metaJSON := fmt.Sprintf(`{
+		"name": "docs",
+		"options": {
+			"engine": "hybrid",
+			"document_format": "json",
+			"primary_layout": "row",
+			"column_sidecars": {
+				"columns": [
+					{"name": "time_us", "path": "time_us", "value_type": "int64"},
+					{"name": "kind", "path": "kind", "value_type": "string", "dictionary": true},
+					{"name": "embedding", "path": "embedding", "owner": "typed_column_part", "value_type": "float32_vector", "vector_dims": %d}
+				],
+				"sort_key": [{"column": "time_us"}]
+			}
 		},
-		VectorIndexes: []collections.VectorIndexDefinition{vecDef},
+		"vector_indexes": [{
+			"name": %q,
+			"field": "embedding",
+			"metric": "cosine",
+			"dimensions": %d,
+			"m": 8,
+			"ef_construction": 32,
+			"ef_search": 32,
+			"strategy": "column_graph"
+		}]
+	}`, dims, vecIndexName, dims)
+	if err := json.Unmarshal([]byte(metaJSON), &colMeta); err != nil {
+		_ = closeRW()
+		t.Fatalf("unmarshal collection meta: %v", err)
 	}
-	if _, err := mgr.CreateCollection(colMeta); err != nil {
+	if _, err := mgr.CreateCollection(&colMeta); err != nil {
 		_ = rwDB.Close()
 		t.Fatalf("CreateCollection: %v", err)
 	}
@@ -321,13 +321,13 @@ func TestFSBackend_PublishAndOpenRemoteSnapshot_CollectionsTCA(t *testing.T) {
 			t.Fatalf("Insert %s: %v", id, err)
 		}
 	}
-	if _, err := col.RebuildVectorIndex(vecDef.Name); err != nil {
+	if _, err := col.RebuildVectorIndex(vecIndexName); err != nil {
 		_ = rwDB.Close()
 		t.Fatalf("RebuildVectorIndex: %v", err)
 	}
 	queryVec := makeVec(10)
 	baseline, err := col.SearchVectorIndex(collections.VectorIndexSearchOptions{
-		IndexName: vecDef.Name,
+		IndexName: vecIndexName,
 		Query:     queryVec,
 		TopK:      5,
 	})
@@ -376,7 +376,7 @@ func TestFSBackend_PublishAndOpenRemoteSnapshot_CollectionsTCA(t *testing.T) {
 		t.Fatalf("ro OpenCollection: %v", err)
 	}
 	got, err := roCol.SearchVectorIndex(collections.VectorIndexSearchOptions{
-		IndexName: vecDef.Name,
+		IndexName: vecIndexName,
 		Query:     queryVec,
 		TopK:      5,
 	})
@@ -511,7 +511,7 @@ func TestHTTPBackend_RangeVerificationAndStaleDetection(t *testing.T) {
 	if _, err := rd.ReadAt(buf, 4096); !errors.Is(err, objstore.ErrRemoteSnapshotStale) {
 		t.Fatalf("expected ErrRemoteSnapshotStale on Content-Range total mismatch, got %v", err)
 	}
-	if _, ok := diskCache.Get(objstore.BlockKey{SegmentSHA256: payloadSHA, BlockIdx: 1}); ok {
+	if _, ok := diskCache.Get(objstore.BlockKey{SegmentSHA256: payloadSHA, BlockSize: 4096, BlockIdx: 1}); ok {
 		t.Fatalf("DiskRangeBlockCache was poisoned by Content-Range mismatch")
 	}
 
@@ -523,7 +523,7 @@ func TestHTTPBackend_RangeVerificationAndStaleDetection(t *testing.T) {
 	if _, err := rd.ReadAt(buf, 8192); !errors.Is(err, objstore.ErrRemoteSnapshotStale) {
 		t.Fatalf("expected ErrRemoteSnapshotStale on ETag drift, got %v", err)
 	}
-	if _, ok := diskCache.Get(objstore.BlockKey{SegmentSHA256: payloadSHA, BlockIdx: 2}); ok {
+	if _, ok := diskCache.Get(objstore.BlockKey{SegmentSHA256: payloadSHA, BlockSize: 4096, BlockIdx: 2}); ok {
 		t.Fatalf("DiskRangeBlockCache was poisoned by ETag drift")
 	}
 
@@ -724,7 +724,7 @@ func TestDiskRangeBlockCache_CorruptEntryFallsBackToRemote(t *testing.T) {
 
 	// Clear RAM and corrupt 1 payload byte on disk.
 	ramCache.Clear()
-	blkPath, err := diskCache.BlockPath(objstore.BlockKey{SegmentSHA256: sha, BlockIdx: 0})
+	blkPath, err := diskCache.BlockPath(objstore.BlockKey{SegmentSHA256: sha, BlockSize: 4096, BlockIdx: 0})
 	if err != nil {
 		t.Fatalf("BlockPath: %v", err)
 	}
@@ -876,6 +876,82 @@ func TestOpenRemoteSnapshot_MetaSHA256AndPostOpenValidityMarker(t *testing.T) {
 	}
 	if !bytes.Equal(got2, bytes.Repeat([]byte("v2-"), 40)) {
 		t.Fatalf("Get k2 mismatch")
+	}
+}
+
+func TestBlockCache_BlockSizeIsolationAcrossReaders(t *testing.T) {
+	ctx := context.Background()
+	fsBackend, err := objstore.NewFSBackend(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewFSBackend: %v", err)
+	}
+
+	payload := []byte("0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz!!")
+	sha := testSHA256(payload)
+	key := fmt.Sprintf("objects/%s/%s/seg.log", sha[:2], sha)
+	if err := fsBackend.Put(ctx, key, payload, "application/octet-stream"); err != nil {
+		t.Fatalf("Put: %v", err)
+	}
+
+	sharedRAM := objstore.NewSharedRangeBlockCache(1 << 20)
+	sharedDisk, err := objstore.NewDiskRangeBlockCache(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewDiskRangeBlockCache: %v", err)
+	}
+
+	rd8, err := objstore.NewCachedRangeReaderAt(fsBackend, key, sha, int64(len(payload)), objstore.RangeReaderOptions{
+		BlockSize: 8,
+		RAMCache:  sharedRAM,
+		DiskCache: sharedDisk,
+	})
+	if err != nil {
+		t.Fatalf("reader BlockSize=8: %v", err)
+	}
+	defer func() { _ = rd8.Close() }()
+
+	rd4, err := objstore.NewCachedRangeReaderAt(fsBackend, key, sha, int64(len(payload)), objstore.RangeReaderOptions{
+		BlockSize: 4,
+		RAMCache:  sharedRAM,
+		DiskCache: sharedDisk,
+	})
+	if err != nil {
+		t.Fatalf("reader BlockSize=4: %v", err)
+	}
+	defer func() { _ = rd4.Close() }()
+
+	// Populate BlockSize=8 block 1 (bytes [8:16]) in both RAM and Disk caches.
+	got8 := make([]byte, 8)
+	if _, err := rd8.ReadAt(got8, 8); err != nil {
+		t.Fatalf("rd8 ReadAt(8): %v", err)
+	}
+	if !bytes.Equal(got8, payload[8:16]) {
+		t.Fatalf("rd8 ReadAt(8) = %q, want %q", got8, payload[8:16])
+	}
+
+	// Read BlockSize=4 block 1 (bytes [4:8]) via shared RAM cache: must NOT alias BlockSize=8 block 1!
+	got4 := make([]byte, 4)
+	if _, err := rd4.ReadAt(got4, 4); err != nil {
+		t.Fatalf("rd4 ReadAt(4): %v", err)
+	}
+	if !bytes.Equal(got4, payload[4:8]) {
+		t.Fatalf("BlockSize RAM cache aliasing: rd4 ReadAt(4) = %q, want %q", got4, payload[4:8])
+	}
+
+	// Clear RAM cache and verify DiskRangeBlockCache also isolates BlockSize=8 vs BlockSize=4.
+	sharedRAM.Clear()
+	got4Disk := make([]byte, 4)
+	if _, err := rd4.ReadAt(got4Disk, 4); err != nil {
+		t.Fatalf("rd4 disk ReadAt(4): %v", err)
+	}
+	if !bytes.Equal(got4Disk, payload[4:8]) {
+		t.Fatalf("BlockSize Disk cache aliasing: rd4 ReadAt(4) = %q, want %q", got4Disk, payload[4:8])
+	}
+	got8Disk := make([]byte, 8)
+	if _, err := rd8.ReadAt(got8Disk, 8); err != nil {
+		t.Fatalf("rd8 disk ReadAt(8): %v", err)
+	}
+	if !bytes.Equal(got8Disk, payload[8:16]) {
+		t.Fatalf("BlockSize Disk cache aliasing: rd8 ReadAt(8) = %q, want %q", got8Disk, payload[8:16])
 	}
 }
 

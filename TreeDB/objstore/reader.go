@@ -57,7 +57,7 @@ type CachedRangeReaderAt struct {
 	etag   string
 
 	sfMu     sync.Mutex
-	inflight map[int64]*inflightBlock
+	inflight map[BlockKey]*inflightBlock
 
 	closed atomic.Bool
 
@@ -110,7 +110,7 @@ func NewCachedRangeReaderAt(backend Backend, key, segmentSHA256 string, size int
 		diskCache:      opts.DiskCache,
 		ctx:            ctx,
 		etag:           opts.ETag,
-		inflight:       make(map[int64]*inflightBlock),
+		inflight:       make(map[BlockKey]*inflightBlock),
 	}, nil
 }
 
@@ -196,6 +196,7 @@ func (r *CachedRangeReaderAt) ReadAt(p []byte, off int64) (int, error) {
 func (r *CachedRangeReaderAt) getBlock(blockIdx int64) ([]byte, error) {
 	key := BlockKey{
 		SegmentSHA256: r.sha256,
+		BlockSize:     r.blockSize,
 		BlockIdx:      blockIdx,
 	}
 	// Fast path: zero-allocation RAM cache hit.
@@ -206,15 +207,15 @@ func (r *CachedRangeReaderAt) getBlock(blockIdx int64) ([]byte, error) {
 		}
 	}
 
-	// Singleflight deduplication for concurrent misses on the same block.
+	// Singleflight deduplication for concurrent misses on the same (sha256, blockSize, blockIdx).
 	r.sfMu.Lock()
-	if call, ok := r.inflight[blockIdx]; ok {
+	if call, ok := r.inflight[key]; ok {
 		r.sfMu.Unlock()
 		<-call.done
 		return call.data, call.err
 	}
 	call := &inflightBlock{done: make(chan struct{})}
-	r.inflight[blockIdx] = call
+	r.inflight[key] = call
 	r.sfMu.Unlock()
 
 	data, err := r.loadBlockMiss(blockIdx, key)
@@ -223,7 +224,7 @@ func (r *CachedRangeReaderAt) getBlock(blockIdx int64) ([]byte, error) {
 	close(call.done)
 
 	r.sfMu.Lock()
-	delete(r.inflight, blockIdx)
+	delete(r.inflight, key)
 	r.sfMu.Unlock()
 
 	return data, err
@@ -276,7 +277,7 @@ func (r *CachedRangeReaderAt) fetchRemoteBlocks(blockIdx int64) ([]byte, error) 
 	// Stop coalescing at the first already-cached prefetch block.
 	if r.ramCache != nil && endBlock > blockIdx {
 		for idx := blockIdx + 1; idx <= endBlock; idx++ {
-			if _, ok := r.ramCache.Get(BlockKey{SegmentSHA256: r.sha256, BlockIdx: idx}); ok {
+			if _, ok := r.ramCache.Get(BlockKey{SegmentSHA256: r.sha256, BlockSize: r.blockSize, BlockIdx: idx}); ok {
 				endBlock = idx - 1
 				break
 			}
@@ -342,7 +343,7 @@ func (r *CachedRangeReaderAt) fetchRemoteBlocks(blockIdx int64) ([]byte, error) 
 		chunk := raw[pos : pos+bLen]
 		pos += bLen
 
-		bKey := BlockKey{SegmentSHA256: r.sha256, BlockIdx: idx}
+		bKey := BlockKey{SegmentSHA256: r.sha256, BlockSize: r.blockSize, BlockIdx: idx}
 		if r.ramCache != nil {
 			r.ramCache.Put(bKey, chunk)
 		}
