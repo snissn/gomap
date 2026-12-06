@@ -234,39 +234,16 @@ func runBenchmark(ctx context.Context, cfg config, out io.Writer) error {
 		return fmt.Errorf("seed table: %w", err)
 	}
 
-	// 3. Disk footprint: raw WAL-included dir_bytes + post-Checkpoint() WAL-excluded bytes.
+	// Capture pre-checkpoint raw bytes before timed cells so the timed state
+	// matches pgwire_t (which runs timed cells immediately after COPY without an
+	// intervening checkpoint). Post-checkpoint WAL-excluded footprint is measured
+	// after the timed cells finish.
 	rawBytes, err := dirBytes(dir, false)
 	if err != nil {
 		return fmt.Errorf("measure raw dir bytes: %w", err)
 	}
-	if err := backend.Checkpoint(); err != nil {
-		return fmt.Errorf("checkpoint: %w", err)
-	}
-	postCkptBytes, err := dirBytes(dir, false)
-	if err != nil {
-		return fmt.Errorf("measure post-checkpoint dir bytes: %w", err)
-	}
-	walExclBytes, err := dirBytes(dir, true)
-	if err != nil {
-		return fmt.Errorf("measure wal-excluded dir bytes: %w", err)
-	}
-	if err := emitter.emit(map[string]any{
-		"op":                       "disk_footprint",
-		"table":                    cfg.table,
-		"engine":                   engineName,
-		"rows":                     cfg.rows,
-		"payload_bytes":            cfg.payloadBytes,
-		"bytes":                    rawBytes,
-		"disk_mib":                 roundMiB(rawBytes),
-		"post_checkpoint_bytes":    postCkptBytes,
-		"post_checkpoint_disk_mib": roundMiB(postCkptBytes),
-		"wal_excluded_bytes":       walExclBytes,
-		"wal_excluded_disk_mib":    roundMiB(walExclBytes),
-	}); err != nil {
-		return err
-	}
 
-	// 4. Timed cells (1c and 4c) + optional 4c mixed_rw.
+	// 3. Timed cells (1c and 4c) + optional 4c mixed_rw.
 	ops := []string{"point", "hot", "range8", "range128", "secondary", "secondary_keyonly", "update"}
 	for rep := 0; rep < cfg.reps; rep++ {
 		for _, clients := range []int{1, 4} {
@@ -295,6 +272,34 @@ func runBenchmark(ctx context.Context, cfg config, out io.Writer) error {
 				return fmt.Errorf("mixed_rw rep=%d: %w", rep, err)
 			}
 		}
+	}
+
+	// 4. Post-run checkpoint & WAL-excluded disk footprint.
+	if err := backend.Checkpoint(); err != nil {
+		return fmt.Errorf("checkpoint: %w", err)
+	}
+	postCkptBytes, err := dirBytes(dir, false)
+	if err != nil {
+		return fmt.Errorf("measure post-checkpoint dir bytes: %w", err)
+	}
+	walExclBytes, err := dirBytes(dir, true)
+	if err != nil {
+		return fmt.Errorf("measure wal-excluded dir bytes: %w", err)
+	}
+	if err := emitter.emit(map[string]any{
+		"op":                       "disk_footprint",
+		"table":                    cfg.table,
+		"engine":                   engineName,
+		"rows":                     cfg.rows,
+		"payload_bytes":            cfg.payloadBytes,
+		"bytes":                    rawBytes,
+		"disk_mib":                 roundMiB(rawBytes),
+		"post_checkpoint_bytes":    postCkptBytes,
+		"post_checkpoint_disk_mib": roundMiB(postCkptBytes),
+		"wal_excluded_bytes":       walExclBytes,
+		"wal_excluded_disk_mib":    roundMiB(walExclBytes),
+	}); err != nil {
+		return err
 	}
 
 	return nil
