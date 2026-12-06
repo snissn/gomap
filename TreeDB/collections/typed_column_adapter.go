@@ -11242,6 +11242,9 @@ func typedColumnPartPointValuesFromBytesWithDictCache(
 
 		switch col.Field.ValueType {
 		case ColumnStoreValueString, ColumnStoreValueInt64, ColumnStoreValueBool, ColumnStoreValueFloat32, ColumnStoreValueDouble:
+			if partCol.Definition.Type != typedcolumn.ColumnTypeInt64 && partCol.Definition.Type != typedcolumn.ColumnTypeLowCardinalityString {
+				return nil, false, nil
+			}
 			scan, err := part.NewScanner().ScanProjectedRows([]string{col.Definition.Name}, singleRow[:])
 			if err != nil {
 				return nil, true, err
