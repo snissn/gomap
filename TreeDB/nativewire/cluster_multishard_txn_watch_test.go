@@ -327,6 +327,8 @@ func (p *simMultiShardClusterProvider) CommitShardTransaction(ctx context.Contex
 	for _, w := range writes {
 		k := simShardDocKey(w.Collection, w.DocumentID)
 		switch w.Op {
+		case ClusterTxnWriteVerifyRead:
+			// Read-set verification only; no mutation on commit.
 		case ClusterTxnWriteDelete:
 			delete(sh.docs, k)
 		default:
@@ -961,6 +963,183 @@ func TestNativeWireMultiGroupWatchConcurrentNextAndCloseRace(t *testing.T) {
 	if _, _, _, err := mg.TryNext(context.Background()); !errors.Is(err, collections.ErrChangeStreamClosed) {
 		t.Fatalf("expected ErrChangeStreamClosed after Close, got %v", err)
 	}
+}
+
+func TestNativeWireMultiShard2PCUniqueCoordinatorTxnIDAcrossServers(t *testing.T) {
+	provider := newSimMultiShardClusterProvider(
+		map[string]string{
+			"accounts": "group-a",
+			"ledger":   "group-b",
+		},
+		[]string{"group-a", "group-b"},
+	)
+
+	var (
+		mu             sync.Mutex
+		preparedTxnIDs []string
+		commitTxnIDs   []string
+	)
+	var failFirstGroupBCommit atomic.Bool
+
+	provider.prepareHook = func(_ context.Context, txnID, groupID string, _ uint64, _ []ClusterTxnWrite) error {
+		if groupID == "group-a" {
+			mu.Lock()
+			preparedTxnIDs = append(preparedTxnIDs, txnID)
+			mu.Unlock()
+		}
+		return nil
+	}
+	provider.commitHook = func(_ context.Context, txnID, groupID string, _ uint64) error {
+		if groupID == "group-b" {
+			mu.Lock()
+			commitTxnIDs = append(commitTxnIDs, txnID)
+			mu.Unlock()
+			if failFirstGroupBCommit.Swap(false) {
+				return raftcluster.ErrCommitAmbiguous
+			}
+		}
+		return nil
+	}
+
+	cli1, cleanup1 := startMultiShardTestServer(t, provider)
+	defer cleanup1()
+	cli2, cleanup2 := startMultiShardTestServer(t, provider)
+	defer cleanup2()
+
+	ctx := context.Background()
+
+	// Server 1 first txn (with ambiguous Phase-2 retry to verify same coordinator ID is reused).
+	failFirstGroupBCommit.Store(true)
+	txn1, err := cli1.BeginTxn(ctx)
+	if err != nil {
+		t.Fatalf("cli1 BeginTxn: %v", err)
+	}
+	if err := cli1.TxnInsert(ctx, txn1, "accounts", []byte("a1"), []byte(`{"v":1}`)); err != nil {
+		t.Fatalf("cli1 TxnInsert accounts: %v", err)
+	}
+	if err := cli1.TxnInsert(ctx, txn1, "ledger", []byte("l1"), []byte(`{"v":1}`)); err != nil {
+		t.Fatalf("cli1 TxnInsert ledger: %v", err)
+	}
+	if err := cli1.CommitTxn(ctx, txn1); err == nil {
+		t.Fatalf("expected ambiguous commit error on first attempt")
+	}
+	if err := cli1.CommitTxn(ctx, txn1); err != nil {
+		t.Fatalf("expected idempotent retry to succeed: %v", err)
+	}
+
+	// Server 2 first txn (same local conn/txn sequence numbers, must get distinct coordinator ID).
+	txn2, err := cli2.BeginTxn(ctx)
+	if err != nil {
+		t.Fatalf("cli2 BeginTxn: %v", err)
+	}
+	if err := cli2.TxnInsert(ctx, txn2, "accounts", []byte("a2"), []byte(`{"v":2}`)); err != nil {
+		t.Fatalf("cli2 TxnInsert accounts: %v", err)
+	}
+	if err := cli2.TxnInsert(ctx, txn2, "ledger", []byte("l2"), []byte(`{"v":2}`)); err != nil {
+		t.Fatalf("cli2 TxnInsert ledger: %v", err)
+	}
+	if err := cli2.CommitTxn(ctx, txn2); err != nil {
+		t.Fatalf("cli2 CommitTxn: %v", err)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(preparedTxnIDs) != 2 {
+		t.Fatalf("expected 2 prepared txn IDs, got %v", preparedTxnIDs)
+	}
+	if preparedTxnIDs[0] == preparedTxnIDs[1] {
+		t.Fatalf("two separate servers generated identical coordinator txn ID %q", preparedTxnIDs[0])
+	}
+	if len(commitTxnIDs) != 3 {
+		t.Fatalf("expected 3 group-b commit attempts (initial + retry + server2), got %v", commitTxnIDs)
+	}
+	if commitTxnIDs[0] != commitTxnIDs[1] || commitTxnIDs[0] != preparedTxnIDs[0] {
+		t.Fatalf("retry did not reuse exact coordinator txn ID: initial=%q retry=%q prepared=%q", commitTxnIDs[0], commitTxnIDs[1], preparedTxnIDs[0])
+	}
+	if commitTxnIDs[2] != preparedTxnIDs[1] || commitTxnIDs[2] == commitTxnIDs[0] {
+		t.Fatalf("server 2 commit txn ID mismatch or collision: s1=%q s2=%q", commitTxnIDs[0], commitTxnIDs[2])
+	}
+}
+
+func TestNativeWireMultiShard2PCTrackReadSetConflict(t *testing.T) {
+	provider := newSimMultiShardClusterProvider(
+		map[string]string{
+			"accounts": "group-a",
+			"ledger":   "group-b",
+		},
+		[]string{"group-a", "group-b"},
+	)
+	provider.setDoc("group-a", "accounts", []byte("acct-1"), []byte(`{"balance":100}`))
+
+	cli, cleanup := startMultiShardTestServer(t, provider)
+	defer cleanup()
+	ctx := context.Background()
+
+	t.Run("read_on_shard_a_modified_externally_aborts_write_on_shard_b", func(t *testing.T) {
+		txnID, err := cli.BeginTxn(ctx, collections.TransactionOptions{TrackReadSet: true})
+		if err != nil {
+			t.Fatalf("BeginTxn: %v", err)
+		}
+		doc, found, err := cli.TxnGet(ctx, txnID, "accounts", []byte("acct-1"))
+		if err != nil || !found || string(doc) != `{"balance":100}` {
+			t.Fatalf("TxnGet = (%q, %v, %v)", doc, found, err)
+		}
+		// External writer mutates acct-1 on group-a while txn only writes to group-b.
+		provider.setDoc("group-a", "accounts", []byte("acct-1"), []byte(`{"balance":25}`))
+
+		if err := cli.TxnInsert(ctx, txnID, "ledger", []byte("l-conflict"), []byte(`{"delta":-50}`)); err != nil {
+			t.Fatalf("TxnInsert ledger: %v", err)
+		}
+		err = cli.CommitTxn(ctx, txnID)
+		var wireErr *WireError
+		if !errors.As(err, &wireErr) || wireErr.Code != iwire.ErrCatalogChanged {
+			t.Fatalf("expected ErrCatalogChanged on tracked read-set conflict, got %v", err)
+		}
+		if _, exists := provider.getDoc("group-b", "ledger", []byte("l-conflict")); exists {
+			t.Fatalf("group-b write should have been aborted on tracked read-set conflict")
+		}
+	})
+
+	t.Run("read_only_tracked_read_set_conflict", func(t *testing.T) {
+		provider.setDoc("group-a", "accounts", []byte("acct-ro"), []byte(`{"balance":10}`))
+		txnID, err := cli.BeginTxn(ctx, collections.TransactionOptions{ReadOnly: true, TrackReadSet: true})
+		if err != nil {
+			t.Fatalf("BeginTxn read-only: %v", err)
+		}
+		if _, found, err := cli.TxnGet(ctx, txnID, "accounts", []byte("acct-ro")); err != nil || !found {
+			t.Fatalf("TxnGet: found=%v err=%v", found, err)
+		}
+		provider.setDoc("group-a", "accounts", []byte("acct-ro"), []byte(`{"balance":99}`))
+
+		err = cli.CommitTxn(ctx, txnID)
+		var wireErr *WireError
+		if !errors.As(err, &wireErr) || wireErr.Code != iwire.ErrCatalogChanged {
+			t.Fatalf("expected ErrCatalogChanged on read-only tracked read-set conflict, got %v", err)
+		}
+	})
+
+	t.Run("unchanged_tracked_read_commits_without_mutating_read_doc", func(t *testing.T) {
+		provider.setDoc("group-a", "accounts", []byte("acct-ok"), []byte(`{"balance":500}`))
+		txnID, err := cli.BeginTxn(ctx, collections.TransactionOptions{TrackReadSet: true})
+		if err != nil {
+			t.Fatalf("BeginTxn: %v", err)
+		}
+		if _, found, err := cli.TxnGet(ctx, txnID, "accounts", []byte("acct-ok")); err != nil || !found {
+			t.Fatalf("TxnGet: found=%v err=%v", found, err)
+		}
+		if err := cli.TxnInsert(ctx, txnID, "ledger", []byte("l-ok"), []byte(`{"ok":true}`)); err != nil {
+			t.Fatalf("TxnInsert: %v", err)
+		}
+		if err := cli.CommitTxn(ctx, txnID); err != nil {
+			t.Fatalf("CommitTxn: %v", err)
+		}
+		if cur, ok := provider.getDoc("group-a", "accounts", []byte("acct-ok")); !ok || string(cur) != `{"balance":500}` {
+			t.Fatalf("read-only tracked doc mutated: %q (%v)", cur, ok)
+		}
+		if cur, ok := provider.getDoc("group-b", "ledger", []byte("l-ok")); !ok || string(cur) != `{"ok":true}` {
+			t.Fatalf("ledger doc not committed: %q (%v)", cur, ok)
+		}
+	})
 }
 
 func BenchmarkNativeWireMultiShard2PCCommit(b *testing.B) {

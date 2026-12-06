@@ -105,6 +105,9 @@ const (
 	// ClusterTxnWriteInsert inserts a new document and fails if the target
 	// document ID already exists.
 	ClusterTxnWriteInsert
+	// ClusterTxnWriteVerifyRead validates an OCC read-set precondition during
+	// Phase-1 prepare without mutating the target document on commit.
+	ClusterTxnWriteVerifyRead
 )
 
 // ClusterTxnWrite describes a single document mutation staged inside a

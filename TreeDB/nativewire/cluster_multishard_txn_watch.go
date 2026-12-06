@@ -3,6 +3,7 @@ package nativewire
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"encoding/binary"
 	"encoding/hex"
 	"errors"
@@ -51,8 +52,12 @@ type stagedMultiShardWrite struct {
 }
 
 type multiShardDocBaseline struct {
-	found bool
-	doc   []byte
+	groupID    string
+	term       uint64
+	collection string
+	docID      []byte
+	found      bool
+	doc        []byte
 }
 
 type multiShardTxnState struct {
@@ -109,11 +114,43 @@ func (stx *serverTxn) appendMultiShardWrite(groupID string, term uint64, w Clust
 
 func (stx *serverTxn) snapshotMultiShardWrites() []stagedMultiShardWrite {
 	stx.mu.Lock()
-	var out []stagedMultiShardWrite
-	if stx.multiShard != nil && len(stx.multiShard.writes) > 0 {
-		out = append([]stagedMultiShardWrite(nil), stx.multiShard.writes...)
+	defer stx.mu.Unlock()
+	ms := stx.multiShard
+	if ms == nil {
+		return nil
 	}
-	stx.mu.Unlock()
+	var out []stagedMultiShardWrite
+	if len(ms.writes) > 0 {
+		out = append([]stagedMultiShardWrite(nil), ms.writes...)
+	}
+	if ms.trackReadSet && len(ms.baselines) > 0 {
+		covered := make(map[string]struct{}, len(ms.writes))
+		for _, sw := range ms.writes {
+			covered[multiShardDocKey(sw.groupID, sw.write.Collection, sw.write.DocumentID)] = struct{}{}
+		}
+		keys := make([]string, 0, len(ms.baselines))
+		for k := range ms.baselines {
+			if _, ok := covered[k]; !ok {
+				keys = append(keys, k)
+			}
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			b := ms.baselines[k]
+			out = append(out, stagedMultiShardWrite{
+				groupID: b.groupID,
+				term:    b.term,
+				write: ClusterTxnWrite{
+					Collection:           b.collection,
+					DocumentID:           bytes.Clone(b.docID),
+					Op:                   ClusterTxnWriteVerifyRead,
+					HasExpectedPrev:      true,
+					ExpectedPrevFound:    b.found,
+					ExpectedPrevDocument: bytes.Clone(b.doc),
+				},
+			})
+		}
+	}
 	return out
 }
 
@@ -126,7 +163,9 @@ func lookupMultiShardTxnDocument(
 	ctx context.Context,
 	provider ClusterMultiShardTxnProvider,
 	stx *serverTxn,
-	groupID, colName string,
+	groupID string,
+	term uint64,
+	colName string,
 	docID []byte,
 ) (doc []byte, found bool, baseFound bool, baseDoc []byte, err error) {
 	key := multiShardDocKey(groupID, colName, docID)
@@ -185,8 +224,12 @@ func lookupMultiShardTxnDocument(
 			cloned = bytes.Clone(existingBase.doc)
 		} else {
 			stx.multiShard.baselines[key] = multiShardDocBaseline{
-				found: curFound,
-				doc:   bytes.Clone(cloned),
+				groupID:    groupID,
+				term:       term,
+				collection: colName,
+				docID:      bytes.Clone(docID),
+				found:      curFound,
+				doc:        bytes.Clone(cloned),
 			}
 		}
 	}
@@ -520,6 +563,10 @@ func redriveMultiShardPhase2Commit(ctx context.Context, provider ClusterMultiSha
 // --- TDB1 multi-shard transaction RPC handlers ---
 
 func (s *Server) handleMultiShardBeginTxn(state *connState, req iwire.BeginTxnRequest) ([]byte, error) {
+	var nonce [16]byte
+	if _, err := rand.Read(nonce[:]); err != nil {
+		return nil, protocolError(iwire.ErrInternal, "generate coordinator txn id: %v", err)
+	}
 	tw := state.ensureTxnWatchState()
 	tw.mu.Lock()
 	if tw.closed {
@@ -537,7 +584,7 @@ func (s *Server) handleMultiShardBeginTxn(state *connState, req iwire.BeginTxnRe
 	}
 	tw.txns[txnID] = &serverTxn{
 		multiShard: &multiShardTxnState{
-			coordTxnID:   fmt.Sprintf("nw-c%d-t%d", state.id, txnID),
+			coordTxnID:   fmt.Sprintf("nw-%x-c%d-t%d", nonce, state.id, txnID),
 			readOnly:     req.ReadOnly,
 			trackReadSet: req.TrackReadSet,
 		},
@@ -555,11 +602,11 @@ func (s *Server) handleMultiShardTxnGet(ctx context.Context, state *connState, p
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	groupID, _, err := provider.ResolveRouteGroup(ctx, defaultNativeWireDatabase, req.Collection)
+	groupID, term, err := provider.ResolveRouteGroup(ctx, defaultNativeWireDatabase, req.Collection)
 	if err != nil {
 		return nil, mapMultiShardTxnError("txn_get", err)
 	}
-	doc, found, _, _, err := lookupMultiShardTxnDocument(ctx, provider, stx, groupID, req.Collection, req.DocID)
+	doc, found, _, _, err := lookupMultiShardTxnDocument(ctx, provider, stx, groupID, term, req.Collection, req.DocID)
 	if err != nil {
 		return nil, mapMultiShardTxnError("txn_get", err)
 	}
@@ -587,7 +634,7 @@ func (s *Server) handleMultiShardTxnPut(ctx context.Context, state *connState, p
 	if err != nil {
 		return nil, mapMultiShardTxnError("txn_put", err)
 	}
-	existing, found, baseFound, baseDoc, err := lookupMultiShardTxnDocument(ctx, provider, stx, groupID, req.Collection, req.DocID)
+	existing, found, baseFound, baseDoc, err := lookupMultiShardTxnDocument(ctx, provider, stx, groupID, term, req.Collection, req.DocID)
 	if err != nil {
 		return nil, mapMultiShardTxnError("txn_put", err)
 	}
@@ -651,7 +698,7 @@ func (s *Server) handleMultiShardTxnDelete(ctx context.Context, state *connState
 	if err != nil {
 		return nil, mapMultiShardTxnError("txn_delete", err)
 	}
-	_, found, baseFound, baseDoc, err := lookupMultiShardTxnDocument(ctx, provider, stx, groupID, req.Collection, req.DocID)
+	_, found, baseFound, baseDoc, err := lookupMultiShardTxnDocument(ctx, provider, stx, groupID, term, req.Collection, req.DocID)
 	if err != nil {
 		return nil, mapMultiShardTxnError("txn_delete", err)
 	}
