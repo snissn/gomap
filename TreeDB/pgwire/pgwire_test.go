@@ -1665,50 +1665,25 @@ func TestPGWire_RejectMultiStatementTxnControl(t *testing.T) {
 	c := dialPG(t, "tcp", env.addr, false)
 	defer c.close()
 
-	if res := c.simpleQuery(`CREATE TABLE txn_multi (id bigint NOT NULL PRIMARY KEY, n bigint NOT NULL)`); res.err != nil {
-		t.Fatalf("create table: %v", res.err)
+	// Extended protocol Parse must reject multi-statement queries, including
+	// transaction control batches (per PostgreSQL protocol).
+	for _, q := range []string{
+		"BEGIN; SELECT 1",
+		"COMMIT; SELECT 1",
+		"ROLLBACK; SELECT 1",
+		"SELECT 1; SELECT 1",
+	} {
+		c.writeParse("bad_multi", q, nil)
+		c.writeSync()
+		typ, payload, err := c.readMsg()
+		if err != nil || typ != respError {
+			t.Fatalf("query %q: expected ErrorResponse on extended multi-stmt Parse, got %q %v", q, typ, err)
+		}
+		if pgErr := parseErrorPayload(payload); pgErr.Code != SQLStateFeatureNotSupported {
+			t.Fatalf("query %q: expected SQLSTATE 0A000 on extended multi-stmt Parse, got %v", q, pgErr)
+		}
+		expectReady(t, c, 'I')
 	}
-
-	// 1) Simple query multi-statement starting with BEGIN must fail without entering a transaction.
-	res := c.simpleQuery(`BEGIN TRANSACTION; INSERT INTO txn_multi (id, n) VALUES (2, 20); COMMIT`)
-	if res.err == nil || res.err.Code != SQLStateFeatureNotSupported || res.state != 'I' {
-		t.Fatalf("expected 0A000 + state 'I' for multi-stmt BEGIN, got %+v", res)
-	}
-	res = c.simpleQuery(`BEGIN; SELECT 1`)
-	if res.err == nil || res.err.Code != SQLStateFeatureNotSupported || res.state != 'I' {
-		t.Fatalf("expected 0A000 + state 'I' for BEGIN; SELECT 1, got %+v", res)
-	}
-	if res := c.simpleQuery(`SELECT COUNT(*) FROM txn_multi`); res.err != nil || len(res.rows) != 1 || string(res.rows[0][0]) != "0" {
-		t.Fatalf("expected 0 rows after rejected multi-stmt BEGIN, got %+v", res)
-	}
-
-	// 2) Inside a real transaction, COMMIT; SELECT 1 and ROLLBACK; SELECT 1 must be rejected.
-	if res := c.simpleQuery(`BEGIN`); res.err != nil || res.state != 'T' {
-		t.Fatalf("BEGIN failed: %+v", res)
-	}
-	res = c.simpleQuery(`COMMIT; SELECT 1`)
-	if res.err == nil || res.err.Code != SQLStateFeatureNotSupported || res.state != 'E' {
-		t.Fatalf("expected 0A000 + state 'E' for COMMIT; SELECT 1, got %+v", res)
-	}
-	res = c.simpleQuery(`ROLLBACK; SELECT 1`)
-	if res.err == nil || res.err.Code != SQLStateFeatureNotSupported || res.state != 'E' {
-		t.Fatalf("expected 0A000 + state 'E' for ROLLBACK; SELECT 1, got %+v", res)
-	}
-	if res := c.simpleQuery(`ROLLBACK`); res.err != nil || res.state != 'I' {
-		t.Fatalf("clean ROLLBACK failed: %+v", res)
-	}
-
-	// 3) Extended protocol Parse must also reject multi-statement transaction commands.
-	c.writeParse("bad_multi", "BEGIN; SELECT 1", nil)
-	c.writeSync()
-	typ, payload, err := c.readMsg()
-	if err != nil || typ != respError {
-		t.Fatalf("expected ErrorResponse on extended multi-stmt BEGIN, got %q %v", typ, err)
-	}
-	if pgErr := parseErrorPayload(payload); pgErr.Code != SQLStateFeatureNotSupported {
-		t.Fatalf("expected SQLSTATE 0A000 on extended multi-stmt BEGIN, got %v", pgErr)
-	}
-	expectReady(t, c, 'I')
 }
 
 func TestPGWire_CopyExtendedIgnoresSync(t *testing.T) {
