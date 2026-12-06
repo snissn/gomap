@@ -4,12 +4,14 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"math"
 	"sync"
 	"time"
 
 	"github.com/snissn/gomap/TreeDB/collections"
 	iwire "github.com/snissn/gomap/TreeDB/internal/nativewire"
+	"github.com/snissn/gomap/TreeDB/internal/raftcluster"
 )
 
 const (
@@ -56,11 +58,34 @@ type WatchNextResult struct {
 	PostBatchResumeToken []byte
 }
 
+type serverTxn struct {
+	mu             sync.Mutex
+	tx             *collections.Transaction
+	clusterGroupID string
+	clusterTerm    uint64
+	writes         []ClusterTxnWrite
+}
+
+func (stx *serverTxn) appendWrite(w ClusterTxnWrite) {
+	stx.mu.Lock()
+	stx.writes = append(stx.writes, w)
+	stx.mu.Unlock()
+}
+
+func (stx *serverTxn) snapshotWrites() []ClusterTxnWrite {
+	stx.mu.Lock()
+	out := append([]ClusterTxnWrite(nil), stx.writes...)
+	stx.mu.Unlock()
+	return out
+}
+
 type serverWatch struct {
 	mu              sync.Mutex
 	stream          *collections.ChangeStream
 	hasPendingEvent bool
 	pendingEvent    iwire.WatchEventPayload
+	clusterGroupID  string
+	clusterTerm     uint64
 }
 
 func (w *serverWatch) takePending() (iwire.WatchEventPayload, bool) {
@@ -86,7 +111,7 @@ type connTxnWatchState struct {
 	mu          sync.Mutex
 	closed      bool
 	nextTxnID   uint64
-	txns        map[uint64]*collections.Transaction
+	txns        map[uint64]*serverTxn
 	nextWatchID uint64
 	watches     map[uint64]*serverWatch
 }
@@ -119,9 +144,9 @@ func (state *connState) closeTxnAndWatchState() {
 	tw.watches = nil
 	tw.mu.Unlock()
 
-	for _, tx := range txns {
-		if tx != nil {
-			_ = tx.Abort()
+	for _, stx := range txns {
+		if stx != nil && stx.tx != nil {
+			_ = stx.tx.Abort()
 		}
 	}
 	for _, w := range watches {
@@ -175,19 +200,157 @@ func mapTxnWatchError(err error) error {
 	}
 }
 
+func clusterTxnNotLeaderError(op string, status ClusterSingleOwnerStatus) error {
+	message := fmt.Sprintf("cluster %s requires leader", op)
+	if status.Reason != "" {
+		message = status.Reason
+	}
+	if status.LeaderHint != "" {
+		message += "; leader_hint=" + status.LeaderHint
+	}
+	protoErr := protocolError(iwire.ErrReadOnly, "%s", message)
+	if status.LeaderHint != "" {
+		return &clusterRouteProtocolError{
+			err:        protoErr,
+			leaderHint: status.LeaderHint,
+		}
+	}
+	return protoErr
+}
+
+func clusterTxnUnsupportedError(op string, status ClusterSingleOwnerStatus) error {
+	reason := status.Reason
+	if reason == "" {
+		reason = fmt.Sprintf("cluster %s requires single-owner group locality", op)
+	}
+	return protocolError(iwire.ErrUnsupportedFeature, "%s", reason)
+}
+
+func (s *Server) clusterTxnWatchProvider(op string) (ClusterTxnWatchProvider, error) {
+	provider, ok := s.clusterSubmitter.(ClusterTxnWatchProvider)
+	if !ok {
+		return nil, protocolError(iwire.ErrUnsupportedFeature, "cluster submitter does not support %s", op)
+	}
+	return provider, nil
+}
+
+// authorizeClusterSingleOwnerLeader verifies that the configured cluster
+// submitter implements ClusterTxnWatchProvider and currently holds single-owner
+// leadership. Callers MUST invoke this outside tw.mu and w.mu.
+func (s *Server) authorizeClusterSingleOwnerLeader(ctx context.Context, op string) (ClusterTxnWatchProvider, ClusterSingleOwnerStatus, error) {
+	provider, err := s.clusterTxnWatchProvider(op)
+	if err != nil {
+		return nil, ClusterSingleOwnerStatus{}, err
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	status, err := provider.ClusterSingleOwnerStatus(ctx)
+	if err != nil {
+		return nil, ClusterSingleOwnerStatus{}, protocolError(iwire.ErrDurabilityUnavailable, "cluster %s owner status unavailable: %v", op, err)
+	}
+	if !status.SingleOwner || status.GroupID == "" {
+		return nil, status, clusterTxnUnsupportedError(op, status)
+	}
+	if !status.Leader {
+		return nil, status, clusterTxnNotLeaderError(op, status)
+	}
+	return provider, status, nil
+}
+
+// verifyClusterCollectionRoute verifies collection route locality when
+// ClusterRouteProvider is configured. Callers MUST invoke this outside tw.mu
+// and w.mu.
+func (s *Server) verifyClusterCollectionRoute(ctx context.Context, expectedGroupID, collection string, cmdID iwire.CommandID, cmdName string) error {
+	router, ok := s.clusterSubmitter.(ClusterRouteProvider)
+	if !ok || collection == "" {
+		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	req := ClusterRouteRequest{
+		Database:    "default",
+		Catalog:     "default",
+		Collection:  collection,
+		CommandID:   cmdID,
+		CommandName: cmdName,
+		Shape:       ClusterRouteShapeCollection,
+	}
+	target, err := router.ClusterRoute(ctx, req)
+	if err != nil {
+		return nativeErrorForRaftClusterSubmit(err)
+	}
+	if target.GroupID == "" || target.GroupID != expectedGroupID {
+		return clusterRouteTargetProtocolError(
+			iwire.ErrReadOnly,
+			req,
+			target,
+			"remote_owner_redirect",
+			fmt.Sprintf("%s collection %s routes to group %q, not local owner %q", cmdName, collection, target.GroupID, expectedGroupID),
+		)
+	}
+	return nil
+}
+
+func (s *Server) verifyClusterWatchLeadership(ctx context.Context, w *serverWatch) error {
+	_, status, err := s.authorizeClusterSingleOwnerLeader(ctx, "watch_next")
+	if err != nil {
+		return err
+	}
+	if status.GroupID != w.clusterGroupID || status.Term != w.clusterTerm {
+		return clusterTxnNotLeaderError("watch_next", ClusterSingleOwnerStatus{
+			LeaderHint: status.LeaderHint,
+			Reason:     "watch leadership term changed",
+		})
+	}
+	return nil
+}
+
+func (s *Server) mapClusterTxnCommitError(ctx context.Context, provider ClusterTxnWatchProvider, err error) error {
+	if err == nil {
+		return nil
+	}
+	if _, ok := iwire.ErrorCodeOf(err); ok {
+		return err
+	}
+	if errors.Is(err, ErrClusterTxnSteppedDown) || errors.Is(err, raftcluster.ErrNotLeader) {
+		hint := clusterLeaderHint(err)
+		if hint == "" && provider != nil {
+			if ctx == nil {
+				ctx = context.Background()
+			}
+			if st, stErr := provider.ClusterSingleOwnerStatus(ctx); stErr == nil && st.LeaderHint != "" {
+				hint = st.LeaderHint
+			}
+		}
+		return clusterTxnNotLeaderError("txn_commit", ClusterSingleOwnerStatus{
+			LeaderHint: hint,
+			Reason:     err.Error(),
+		})
+	}
+	if errors.Is(err, raftcluster.ErrCommitAmbiguous) {
+		return protocolError(iwire.ErrCommitAmbiguous, "%v", err)
+	}
+	if mapped := mapTxnWatchError(err); mapped != err {
+		return mapped
+	}
+	return nativeErrorForRaftClusterSubmit(err)
+}
+
 func (s *Server) handleTxnOrWatchCommand(ctx context.Context, state *connState, id iwire.CommandID, sections []iwire.Section) ([]byte, error) {
 	if s.collections == nil {
 		return nil, protocolError(iwire.ErrUnsupportedFeature, "collections manager unavailable")
 	}
 	switch id {
 	case iwire.CommandBeginTxn:
-		return s.handleBeginTxn(state, sections)
+		return s.handleBeginTxn(ctx, state, sections)
 	case iwire.CommandTxnGet:
-		return s.handleTxnGet(state, sections)
+		return s.handleTxnGet(ctx, state, sections)
 	case iwire.CommandTxnPut:
-		return s.handleTxnPut(state, sections)
+		return s.handleTxnPut(ctx, state, sections)
 	case iwire.CommandTxnDelete:
-		return s.handleTxnDelete(state, sections)
+		return s.handleTxnDelete(ctx, state, sections)
 	case iwire.CommandTxnCommit:
 		return s.handleTxnCommit(ctx, state, sections)
 	case iwire.CommandTxnAbort:
@@ -203,7 +366,7 @@ func (s *Server) handleTxnOrWatchCommand(ctx context.Context, state *connState, 
 	}
 }
 
-func (s *Server) handleBeginTxn(state *connState, sections []iwire.Section) ([]byte, error) {
+func (s *Server) handleBeginTxn(ctx context.Context, state *connState, sections []iwire.Section) ([]byte, error) {
 	payload, ok, err := singletonSection(sections, iwire.SectionTxnPayload)
 	if err != nil {
 		return nil, err
@@ -215,6 +378,18 @@ func (s *Server) handleBeginTxn(state *connState, sections []iwire.Section) ([]b
 	if err != nil {
 		return nil, err
 	}
+
+	var clusterGroupID string
+	var clusterTerm uint64
+	if s.clusterSubmitter != nil {
+		_, status, err := s.authorizeClusterSingleOwnerLeader(ctx, "begin_txn")
+		if err != nil {
+			return nil, err
+		}
+		clusterGroupID = status.GroupID
+		clusterTerm = status.Term
+	}
+
 	tw := state.ensureTxnWatchState()
 	tw.mu.Lock()
 	if tw.closed {
@@ -249,9 +424,13 @@ func (s *Server) handleBeginTxn(state *connState, sections []iwire.Section) ([]b
 	tw.nextTxnID++
 	txnID := tw.nextTxnID
 	if tw.txns == nil {
-		tw.txns = make(map[uint64]*collections.Transaction)
+		tw.txns = make(map[uint64]*serverTxn)
 	}
-	tw.txns[txnID] = tx
+	tw.txns[txnID] = &serverTxn{
+		tx:             tx,
+		clusterGroupID: clusterGroupID,
+		clusterTerm:    clusterTerm,
+	}
 	tw.mu.Unlock()
 
 	respBytes := iwire.AppendBeginTxnResponse(nil, iwire.BeginTxnResponse{TxnID: txnID})
@@ -261,30 +440,30 @@ func (s *Server) handleBeginTxn(state *connState, sections []iwire.Section) ([]b
 	})
 }
 
-func (tw *connTxnWatchState) lookupTxn(id uint64) (*collections.Transaction, error) {
+func (tw *connTxnWatchState) lookupTxn(id uint64) (*serverTxn, error) {
 	tw.mu.Lock()
-	tx := tw.txns[id]
+	stx := tw.txns[id]
 	tw.mu.Unlock()
-	if tx == nil {
+	if stx == nil || stx.tx == nil {
 		return nil, protocolError(iwire.ErrCursorNotFound, "transaction %d not found", id)
 	}
-	return tx, nil
+	return stx, nil
 }
 
-func (tw *connTxnWatchState) popTxn(id uint64) (*collections.Transaction, error) {
+func (tw *connTxnWatchState) popTxn(id uint64) (*serverTxn, error) {
 	tw.mu.Lock()
-	tx := tw.txns[id]
-	if tx != nil {
+	stx := tw.txns[id]
+	if stx != nil {
 		delete(tw.txns, id)
 	}
 	tw.mu.Unlock()
-	if tx == nil {
+	if stx == nil || stx.tx == nil {
 		return nil, protocolError(iwire.ErrCursorNotFound, "transaction %d not found", id)
 	}
-	return tx, nil
+	return stx, nil
 }
 
-func (s *Server) handleTxnGet(state *connState, sections []iwire.Section) ([]byte, error) {
+func (s *Server) handleTxnGet(ctx context.Context, state *connState, sections []iwire.Section) ([]byte, error) {
 	payload, ok, err := singletonSection(sections, iwire.SectionTxnPayload)
 	if err != nil {
 		return nil, err
@@ -296,11 +475,16 @@ func (s *Server) handleTxnGet(state *connState, sections []iwire.Section) ([]byt
 	if err != nil {
 		return nil, err
 	}
-	tx, err := state.ensureTxnWatchState().lookupTxn(req.TxnID)
+	stx, err := state.ensureTxnWatchState().lookupTxn(req.TxnID)
 	if err != nil {
 		return nil, err
 	}
-	doc, found, err := tx.GetInto(req.Collection, req.DocID, nil)
+	if s.clusterSubmitter != nil {
+		if err := s.verifyClusterCollectionRoute(ctx, stx.clusterGroupID, req.Collection, iwire.CommandTxnGet, "txn_get"); err != nil {
+			return nil, err
+		}
+	}
+	doc, found, err := stx.tx.GetInto(req.Collection, req.DocID, nil)
 	if err != nil {
 		return nil, mapTxnWatchError(err)
 	}
@@ -314,7 +498,7 @@ func (s *Server) handleTxnGet(state *connState, sections []iwire.Section) ([]byt
 	})
 }
 
-func (s *Server) handleTxnPut(state *connState, sections []iwire.Section) ([]byte, error) {
+func (s *Server) handleTxnPut(ctx context.Context, state *connState, sections []iwire.Section) ([]byte, error) {
 	payload, ok, err := singletonSection(sections, iwire.SectionTxnPayload)
 	if err != nil {
 		return nil, err
@@ -326,25 +510,45 @@ func (s *Server) handleTxnPut(state *connState, sections []iwire.Section) ([]byt
 	if err != nil {
 		return nil, err
 	}
-	tx, err := state.ensureTxnWatchState().lookupTxn(req.TxnID)
+	stx, err := state.ensureTxnWatchState().lookupTxn(req.TxnID)
 	if err != nil {
 		return nil, err
 	}
+	if s.clusterSubmitter != nil {
+		_, status, err := s.authorizeClusterSingleOwnerLeader(ctx, "txn_put")
+		if err != nil {
+			return nil, err
+		}
+		if status.GroupID != stx.clusterGroupID || status.Term != stx.clusterTerm {
+			return nil, clusterTxnNotLeaderError("txn_put", ClusterSingleOwnerStatus{
+				LeaderHint: status.LeaderHint,
+				Reason:     "transaction leadership term changed",
+			})
+		}
+		if err := s.verifyClusterCollectionRoute(ctx, stx.clusterGroupID, req.Collection, iwire.CommandTxnPut, "txn_put"); err != nil {
+			return nil, err
+		}
+	}
 	var resp iwire.TxnPutResponse
+	var writeOp ClusterTxnWriteOp
 	switch req.Mode {
 	case iwire.TxnPutModeInsert:
-		if _, err := tx.Insert(req.Collection, req.DocID, req.Doc); err != nil {
+		if _, err := stx.tx.Insert(req.Collection, req.DocID, req.Doc); err != nil {
 			return nil, mapTxnWatchError(err)
 		}
 		resp = iwire.TxnPutResponse{Found: true, Modified: true}
+		writeOp = ClusterTxnWritePut
 	case iwire.TxnPutModeReplace:
-		existed, err := tx.Replace(req.Collection, req.DocID, req.Doc)
+		existed, err := stx.tx.Replace(req.Collection, req.DocID, req.Doc)
 		if err != nil {
 			return nil, mapTxnWatchError(err)
 		}
 		resp = iwire.TxnPutResponse{Found: existed, Modified: existed}
+		if existed {
+			writeOp = ClusterTxnWritePut
+		}
 	case iwire.TxnPutModeUpdate:
-		found, modified, err := tx.Update(req.Collection, req.DocID, func(current []byte) ([]byte, bool, error) {
+		found, modified, err := stx.tx.Update(req.Collection, req.DocID, func(current []byte) ([]byte, bool, error) {
 			if bytes.Equal(current, req.Doc) {
 				return current, false, nil
 			}
@@ -354,8 +558,19 @@ func (s *Server) handleTxnPut(state *connState, sections []iwire.Section) ([]byt
 			return nil, mapTxnWatchError(err)
 		}
 		resp = iwire.TxnPutResponse{Found: found, Modified: modified}
+		if modified {
+			writeOp = ClusterTxnWriteUpdate
+		}
 	default:
 		return nil, protocolError(iwire.ErrInvalidCommand, "unknown txn_put mode %d", req.Mode)
+	}
+	if s.clusterSubmitter != nil && writeOp != 0 {
+		stx.appendWrite(ClusterTxnWrite{
+			Collection: req.Collection,
+			DocumentID: bytes.Clone(req.DocID),
+			Document:   bytes.Clone(req.Doc),
+			Op:         writeOp,
+		})
 	}
 	respBytes := iwire.AppendTxnPutResponse(nil, resp)
 	return iwire.AppendSection(state.responseScratch(), iwire.Section{
@@ -364,7 +579,7 @@ func (s *Server) handleTxnPut(state *connState, sections []iwire.Section) ([]byt
 	})
 }
 
-func (s *Server) handleTxnDelete(state *connState, sections []iwire.Section) ([]byte, error) {
+func (s *Server) handleTxnDelete(ctx context.Context, state *connState, sections []iwire.Section) ([]byte, error) {
 	payload, ok, err := singletonSection(sections, iwire.SectionTxnPayload)
 	if err != nil {
 		return nil, err
@@ -376,13 +591,35 @@ func (s *Server) handleTxnDelete(state *connState, sections []iwire.Section) ([]
 	if err != nil {
 		return nil, err
 	}
-	tx, err := state.ensureTxnWatchState().lookupTxn(req.TxnID)
+	stx, err := state.ensureTxnWatchState().lookupTxn(req.TxnID)
 	if err != nil {
 		return nil, err
 	}
-	deleted, err := tx.Delete(req.Collection, req.DocID)
+	if s.clusterSubmitter != nil {
+		_, status, err := s.authorizeClusterSingleOwnerLeader(ctx, "txn_delete")
+		if err != nil {
+			return nil, err
+		}
+		if status.GroupID != stx.clusterGroupID || status.Term != stx.clusterTerm {
+			return nil, clusterTxnNotLeaderError("txn_delete", ClusterSingleOwnerStatus{
+				LeaderHint: status.LeaderHint,
+				Reason:     "transaction leadership term changed",
+			})
+		}
+		if err := s.verifyClusterCollectionRoute(ctx, stx.clusterGroupID, req.Collection, iwire.CommandTxnDelete, "txn_delete"); err != nil {
+			return nil, err
+		}
+	}
+	deleted, err := stx.tx.Delete(req.Collection, req.DocID)
 	if err != nil {
 		return nil, mapTxnWatchError(err)
+	}
+	if s.clusterSubmitter != nil && deleted {
+		stx.appendWrite(ClusterTxnWrite{
+			Collection: req.Collection,
+			DocumentID: bytes.Clone(req.DocID),
+			Op:         ClusterTxnWriteDelete,
+		})
 	}
 	respBytes := iwire.AppendTxnDeleteResponse(nil, iwire.TxnDeleteResponse{Deleted: deleted})
 	return iwire.AppendSection(state.responseScratch(), iwire.Section{
@@ -403,15 +640,43 @@ func (s *Server) handleTxnCommit(ctx context.Context, state *connState, sections
 	if err != nil {
 		return nil, err
 	}
+	if s.clusterSubmitter != nil {
+		if _, err := ackPolicyFromSections(sections, iwire.AckRaftCommitted); err != nil {
+			return nil, err
+		}
+		provider, status, err := s.authorizeClusterSingleOwnerLeader(ctx, "txn_commit")
+		if err != nil {
+			return nil, err
+		}
+		stx, err := state.ensureTxnWatchState().popTxn(req.TxnID)
+		if err != nil {
+			return nil, err
+		}
+		if status.GroupID != stx.clusterGroupID || status.Term != stx.clusterTerm {
+			_ = stx.tx.Abort()
+			return nil, clusterTxnNotLeaderError("txn_commit", ClusterSingleOwnerStatus{
+				LeaderHint: status.LeaderHint,
+				Reason:     "transaction leadership term changed",
+			})
+		}
+		writes := stx.snapshotWrites()
+		if err := provider.SubmitReplicatedTransaction(ctx, stx.clusterGroupID, stx.clusterTerm, stx.tx, writes); err != nil {
+			_ = stx.tx.Abort()
+			return nil, s.mapClusterTxnCommitError(ctx, provider, err)
+		}
+		return iwire.AppendSection(state.responseScratch(), iwire.Section{
+			ID: iwire.SectionTxnPayload,
+		})
+	}
 	ack, err := s.admitMutationAckPolicy(sections)
 	if err != nil {
 		return nil, err
 	}
-	tx, err := state.ensureTxnWatchState().popTxn(req.TxnID)
+	stx, err := state.ensureTxnWatchState().popTxn(req.TxnID)
 	if err != nil {
 		return nil, err
 	}
-	if err := tx.Commit(ctx); err != nil {
+	if err := stx.tx.Commit(ctx); err != nil {
 		return nil, mapTxnWatchError(err)
 	}
 	if _, err := s.satisfyMutationAckPolicyValue(ack, nil); err != nil {
@@ -434,11 +699,11 @@ func (s *Server) handleTxnAbort(state *connState, sections []iwire.Section) ([]b
 	if err != nil {
 		return nil, err
 	}
-	tx, err := state.ensureTxnWatchState().popTxn(req.TxnID)
+	stx, err := state.ensureTxnWatchState().popTxn(req.TxnID)
 	if err != nil {
 		return nil, err
 	}
-	if err := tx.Abort(); err != nil {
+	if err := stx.tx.Abort(); err != nil {
 		return nil, mapTxnWatchError(err)
 	}
 	return iwire.AppendSection(state.responseScratch(), iwire.Section{
@@ -458,6 +723,34 @@ func (s *Server) handleWatchOpen(ctx context.Context, state *connState, sections
 	if err != nil {
 		return nil, err
 	}
+
+	var clusterGroupID string
+	var clusterTerm uint64
+	if s.clusterSubmitter != nil {
+		_, status, err := s.authorizeClusterSingleOwnerLeader(ctx, "watch_open")
+		if err != nil {
+			return nil, err
+		}
+		if req.Collection != "" {
+			if err := s.verifyClusterCollectionRoute(ctx, status.GroupID, req.Collection, iwire.CommandWatchOpen, "watch_open"); err != nil {
+				return nil, err
+			}
+		} else {
+			owned := status.DatabaseWideOwned
+			if status.OwnsPrefix != nil {
+				owned = status.OwnsPrefix(req.CollectionPrefix)
+			}
+			if !owned {
+				if req.CollectionPrefix != "" {
+					return nil, protocolError(iwire.ErrUnsupportedFeature, "prefix watch %q requires verified single-owner locality", req.CollectionPrefix)
+				}
+				return nil, protocolError(iwire.ErrUnsupportedFeature, "database-wide watch requires verified single-owner locality")
+			}
+		}
+		clusterGroupID = status.GroupID
+		clusterTerm = status.Term
+	}
+
 	tw := state.ensureTxnWatchState()
 	tw.mu.Lock()
 	if tw.closed {
@@ -512,7 +805,11 @@ func (s *Server) handleWatchOpen(ctx context.Context, state *connState, sections
 	if tw.watches == nil {
 		tw.watches = make(map[uint64]*serverWatch)
 	}
-	tw.watches[watchID] = &serverWatch{stream: cs}
+	tw.watches[watchID] = &serverWatch{
+		stream:         cs,
+		clusterGroupID: clusterGroupID,
+		clusterTerm:    clusterTerm,
+	}
 	tw.mu.Unlock()
 
 	respBytes := iwire.AppendWatchOpenResponse(nil, iwire.WatchOpenResponse{
@@ -622,6 +919,11 @@ func (s *Server) handleWatchNext(ctx context.Context, state *connState, sections
 	if err != nil {
 		return nil, err
 	}
+	if s.clusterSubmitter != nil {
+		if err := s.verifyClusterWatchLeadership(ctx, w); err != nil {
+			return nil, err
+		}
+	}
 
 	maxBatch := int(req.MaxBatch)
 	if maxBatch <= 0 {
@@ -715,6 +1017,11 @@ func (s *Server) handleWatchNext(ctx context.Context, state *connState, sections
 			}
 		} else if !errors.Is(err, context.DeadlineExceeded) || baseCtx.Err() != nil {
 			return nil, mapTxnWatchError(err)
+		}
+		if s.clusterSubmitter != nil && len(events) == 0 {
+			if err := s.verifyClusterWatchLeadership(ctx, w); err != nil {
+				return nil, err
+			}
 		}
 	}
 

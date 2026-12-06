@@ -997,7 +997,6 @@ func (s *Server) handleRequest(ctx context.Context, w io.Writer, state *connStat
 		cmd.Header.ID == iwire.CommandCountDocuments ||
 		cmd.Header.ID == iwire.CommandDistinct ||
 		cmd.Header.ID == iwire.CommandEndRetrySessions ||
-		isTxnOrWatchCommand(cmd.Header.ID) ||
 		(cmd.Header.ID == iwire.CommandGetMany && cmd.Header.Version == 2)) {
 		err = protocolError(iwire.ErrUnsupportedFeature, "local-only command is unavailable through cluster submission")
 	} else if s.clusterSubmitter != nil && cmd.Schema.Kind == iwire.CommandKindMutation && cmd.Header.ID != iwire.CommandVectorInsert && cmd.Header.ID != iwire.CommandVectorReplace && cmd.Header.ID != iwire.CommandVectorDelete {

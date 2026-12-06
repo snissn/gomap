@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/snissn/gomap/TreeDB/collections"
 	iwire "github.com/snissn/gomap/TreeDB/internal/nativewire"
 	"github.com/snissn/gomap/TreeDB/internal/raftentry"
 	"github.com/snissn/gomap/TreeDB/internal/raftplacement"
@@ -82,6 +83,78 @@ type ClusterRouteTarget struct {
 // this interface fails closed as admission-unavailable.
 type ClusterAdmissionProvider interface {
 	ClusterAdmissionStatus(ctx context.Context) (ClusterAdmissionStatus, error)
+}
+
+// ErrClusterTxnSteppedDown may be returned by
+// ClusterTxnWatchProvider.SubmitReplicatedTransaction when leadership is lost
+// or the term changes before the replicated commit completes.
+var ErrClusterTxnSteppedDown = errors.New("cluster transaction coordinator stepped down")
+
+// ClusterTxnWriteOp identifies the mutation kind for a staged write in a
+// single-owner cluster transaction.
+type ClusterTxnWriteOp uint8
+
+const (
+	// ClusterTxnWritePut inserts or replaces a document in the target collection.
+	ClusterTxnWritePut ClusterTxnWriteOp = iota + 1
+	// ClusterTxnWriteDelete removes a document from the target collection.
+	ClusterTxnWriteDelete
+	// ClusterTxnWriteUpdate applies a modifier update to an existing document in
+	// the target collection, preserving update change-stream semantics.
+	ClusterTxnWriteUpdate
+)
+
+// ClusterTxnWrite describes a single document mutation staged inside a
+// single-owner cluster transaction for replicated commit.
+type ClusterTxnWrite struct {
+	Collection string
+	DocumentID []byte
+	Document   []byte
+	Op         ClusterTxnWriteOp
+}
+
+// ClusterSingleOwnerStatus describes whether the local node is the single
+// authoritative Raft/shard owner for local multi-document transaction and
+// change-stream execution.
+type ClusterSingleOwnerStatus struct {
+	// SingleOwner reports whether the cluster deployment authorizes local
+	// single-owner execution backed by the server CollectionManager.
+	SingleOwner bool
+	// Leader reports whether this node currently holds primary leadership for
+	// its owned shard/group.
+	Leader bool
+	// GroupID identifies the local Raft group/shard owned by this node. Must be
+	// non-empty when SingleOwner is true.
+	GroupID string
+	// Term identifies the current leadership term for GroupID. Passed as
+	// expectedTerm to SubmitReplicatedTransaction so leadership loss or term
+	// changes between statement authorization and replicated commit fail closed.
+	Term uint64
+	// LeaderHint optionally identifies the known primary when Leader is false.
+	LeaderHint string
+	// Reason provides an optional diagnostic explanation when not admitted.
+	Reason string
+	// DatabaseWideOwned reports whether the local GroupID is verified to own
+	// every collection in the database (for example, a single-group deployment).
+	DatabaseWideOwned bool
+	// OwnsPrefix optionally verifies whether the local GroupID owns every
+	// collection matching prefix (or the full database when prefix is empty).
+	// When non-nil, it takes precedence over DatabaseWideOwned for prefix and
+	// database-wide watches.
+	OwnsPrefix func(prefix string) bool
+}
+
+// ClusterTxnWatchProvider is an optional extension interface that a
+// ClusterSubmitter may implement to explicitly authorize single-owner
+// multi-document transactions and resumable change-stream watches backed by
+// the node's local replicated CollectionManager.
+type ClusterTxnWatchProvider interface {
+	ClusterSingleOwnerStatus(ctx context.Context) (ClusterSingleOwnerStatus, error)
+	// SubmitReplicatedTransaction atomically replicates and commits tx through
+	// the cluster consensus layer for groupID at expectedTerm. In cluster mode,
+	// CommandTxnCommit ALWAYS delegates commit execution to this method and
+	// never calls tx.Commit directly.
+	SubmitReplicatedTransaction(ctx context.Context, groupID string, expectedTerm uint64, tx *collections.Transaction, writes []ClusterTxnWrite) error
 }
 
 // VectorPartitionMutationAdmissionProviderV1 is the M7 extension point for
