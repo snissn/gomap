@@ -6,6 +6,7 @@ import (
 	"database/sql/driver"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"net/url"
 	"strings"
@@ -388,6 +389,22 @@ func (c *sqlConn) dropTempTables() error {
 	return firstErr
 }
 
+func countDriverRows(rows driver.Rows) (int, error) {
+	defer func() { _ = rows.Close() }()
+	dest := make([]driver.Value, len(rows.Columns()))
+	count := 0
+	for {
+		err := rows.Next(dest)
+		if errors.Is(err, io.EOF) {
+			return count, nil
+		}
+		if err != nil {
+			return 0, err
+		}
+		count++
+	}
+}
+
 func appendExplainAnalyzeNotes(plan query.ExplainPlan, opts *ExplainOptions, rowCount int, elapsed time.Duration) query.ExplainPlan {
 	notes := make([]string, len(plan.Notes), len(plan.Notes)+2)
 	copy(notes, plan.Notes)
@@ -641,9 +658,11 @@ func (c *sqlConn) execQueryAST(ctx context.Context, stmt Stmt, args []driver.Nam
 				if err != nil {
 					return nil, err
 				}
-				if res != nil {
-					rowCount = len(res.Rows)
+				n, err := countDriverRows(newQueryRows(cs, res))
+				if err != nil {
+					return nil, err
 				}
+				rowCount = n
 			}
 			plan = appendExplainAnalyzeNotes(plan, sel.ExplainOpts, rowCount, time.Since(start))
 		}

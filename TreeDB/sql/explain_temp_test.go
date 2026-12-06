@@ -671,3 +671,63 @@ func TestExplainAnalyzeInTransaction(t *testing.T) {
 		t.Fatalf("Commit: %v", err)
 	}
 }
+
+func TestExplainAnalyzePostProcessingDistinctLimit(t *testing.T) {
+	mgr, cleanup := openTestManager(t)
+	defer cleanup()
+
+	db := stdsql.OpenDB(tdbsql.NewConnector(mgr))
+	defer db.Close()
+
+	if _, err := db.Exec(`CREATE TABLE exp_docs ENGINE = document WITH (document_format = 'json')`); err != nil {
+		t.Fatalf("CREATE TABLE: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO exp_docs (_id, doc) VALUES ('1', '{"x":"alpha"}'), ('2', '{"x":"alpha"}'), ('3', '{"x":"beta"}')`); err != nil {
+		t.Fatalf("INSERT: %v", err)
+	}
+
+	// Non-transactional: DISTINCT over text-arrow projection + LIMIT 1 is deferred
+	// to queryRows.Next(), so ANALYZE must drain queryRows and report rows=1.
+	var engine, route, idxs, preds, notes string
+	if err := db.QueryRow(`EXPLAIN ANALYZE SELECT DISTINCT doc->>'x' FROM exp_docs LIMIT 1`).Scan(&engine, &route, &idxs, &preds, &notes); err != nil {
+		t.Fatalf("EXPLAIN ANALYZE DISTINCT LIMIT: %v", err)
+	}
+	if !strings.Contains(notes, "analyze: rows=1") || !strings.Contains(notes, "actual_time=") {
+		t.Fatalf("non-tx EXPLAIN ANALYZE DISTINCT LIMIT notes = %q, want analyze: rows=1 and actual_time=", notes)
+	}
+
+	// Also verify DISTINCT without LIMIT deduplicates 3 rows to 2 distinct values.
+	if err := db.QueryRow(`EXPLAIN (ANALYZE, TIMING OFF) SELECT DISTINCT doc->>'x' FROM exp_docs`).Scan(&engine, &route, &idxs, &preds, &notes); err != nil {
+		t.Fatalf("EXPLAIN ANALYZE DISTINCT: %v", err)
+	}
+	if !strings.Contains(notes, "analyze: rows=2") {
+		t.Fatalf("non-tx EXPLAIN ANALYZE DISTINCT notes = %q, want analyze: rows=2", notes)
+	}
+
+	// Transactional: same post-processing path inside an explicit read-write tx.
+	ctx := context.Background()
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatalf("BeginTx: %v", err)
+	}
+	defer tx.Rollback()
+
+	if _, err := tx.ExecContext(ctx, `INSERT INTO exp_docs (_id, doc) VALUES ('4', '{"x":"gamma"}')`); err != nil {
+		t.Fatalf("tx INSERT: %v", err)
+	}
+	if err := tx.QueryRowContext(ctx, `EXPLAIN ANALYZE SELECT DISTINCT doc->>'x' FROM exp_docs LIMIT 1`).Scan(&engine, &route, &idxs, &preds, &notes); err != nil {
+		t.Fatalf("tx EXPLAIN ANALYZE DISTINCT LIMIT: %v", err)
+	}
+	if !strings.Contains(notes, "analyze: rows=1") || !strings.Contains(notes, "actual_time=") {
+		t.Fatalf("tx EXPLAIN ANALYZE DISTINCT LIMIT notes = %q, want analyze: rows=1 and actual_time=", notes)
+	}
+	if err := tx.QueryRowContext(ctx, `EXPLAIN (ANALYZE, TIMING OFF) SELECT DISTINCT doc->>'x' FROM exp_docs`).Scan(&engine, &route, &idxs, &preds, &notes); err != nil {
+		t.Fatalf("tx EXPLAIN ANALYZE DISTINCT: %v", err)
+	}
+	if !strings.Contains(notes, "analyze: rows=3") {
+		t.Fatalf("tx EXPLAIN ANALYZE DISTINCT notes = %q, want analyze: rows=3", notes)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatalf("Commit: %v", err)
+	}
+}

@@ -1381,13 +1381,13 @@ func (c *sqlConn) execQueryASTInTx(ctx context.Context, stmt Stmt, args []driver
 		plan := cs.Plan.Explain()
 		if sel.ExplainOpts != nil && sel.ExplainOpts.Analyze {
 			start := time.Now()
-			_, res, err := executeSelectInTx(ctx, col, c.connector.mgr, c.activeTx, c.stagedTemplateJSON, sel, params, c.connector.cfg.queryOpts)
+			txCS, res, err := executeSelectInTx(ctx, col, c.connector.mgr, c.activeTx, c.stagedTemplateJSON, sel, params, c.connector.cfg.queryOpts)
 			if err != nil {
 				return nil, err
 			}
-			rowCount := 0
-			if res != nil {
-				rowCount = len(res.Rows)
+			rowCount, err := countDriverRows(newQueryRows(txCS, res))
+			if err != nil {
+				return nil, err
 			}
 			plan = appendExplainAnalyzeNotes(plan, sel.ExplainOpts, rowCount, time.Since(start))
 		}
