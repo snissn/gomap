@@ -923,6 +923,13 @@ func ExecCreateTable(ctx context.Context, mgr *collections.CollectionManager, st
 	if err != nil {
 		return err
 	}
+	if len(stmt.Columns) > 0 {
+		declared := make([]string, len(stmt.Columns))
+		for i, col := range stmt.Columns {
+			declared[i] = col.Name
+		}
+		opts.DeclaredColumns = &declared
+	}
 
 	// If IF NOT EXISTS was requested and the table already exists, return no-op.
 	if stmt.IfNotExists {
@@ -1701,6 +1708,10 @@ func ExecAlterTableAddColumn(ctx context.Context, mgr *collections.CollectionMan
 		tempMeta := meta
 		tempMeta.Name = cand
 		tempMeta.Options.RowSchema = newSchema
+		if meta.Options.DeclaredColumns != nil && len(*meta.Options.DeclaredColumns) > 0 {
+			extended := append(append([]string(nil), (*meta.Options.DeclaredColumns)...), colDef.Name)
+			tempMeta.Options.DeclaredColumns = &extended
+		}
 		_, existed, cErr := mgr.CreateCollectionWithStatus(tempMeta)
 		if cErr != nil {
 			return cErr

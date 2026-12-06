@@ -1790,6 +1790,9 @@ func nextAutoRowID() []byte {
 }
 
 func declaredSchemaColumns(meta collections.CollectionMeta) []string {
+	if meta.Options.DeclaredColumns != nil && len(*meta.Options.DeclaredColumns) > 0 {
+		return append([]string(nil), (*meta.Options.DeclaredColumns)...)
+	}
 	if meta.Options.RowSchema != nil && len(meta.Options.RowSchema.Columns) > 0 {
 		cols := make([]string, len(meta.Options.RowSchema.Columns))
 		for i, c := range meta.Options.RowSchema.Columns {
