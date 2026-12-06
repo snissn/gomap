@@ -514,7 +514,7 @@ func TestCosineNormalizedF32V1RebuildPublishesOneCanonicalFP32Plane(t *testing.T
 func TestCosineNormalizedF32V1ExactAndSQ8MatchExhaustivePackedTruth(t *testing.T) {
 	requireTypedGraphPublicServingTest(t)
 	meta := cosineNormalizedF32V1TestMeta()
-	meta.VectorIndexes[0].QuantizedIndexes = []QuantizedVectorIndexDefinition{{Name: "embedding.scalar_u8.legacy"}}
+	meta.VectorIndexes[0].QuantizedIndexes = []QuantizedVectorIndexDefinition{{Name: "embedding.scalar_u8.legacy", ScalarU8Calibration: &ScalarU8CalibrationConfig{Mode: ScalarU8CalibrationModeLegacy}}}
 	_, db, col := openTypedMinimaCollectionMeta(t, meta)
 	defer db.Close()
 
@@ -729,7 +729,7 @@ func TestCosineNormalizedF32V1EmptyRebuildPublishesTopologyOnlyPack(t *testing.T
 func TestCosineNormalizedF32V1PublicSQ8UsesPackedCanonicalRerank(t *testing.T) {
 	requireTypedGraphPublicServingTest(t)
 	meta := cosineNormalizedF32V1TestMeta()
-	meta.VectorIndexes[0].QuantizedIndexes = []QuantizedVectorIndexDefinition{{Name: "embedding.scalar_u8.legacy"}}
+	meta.VectorIndexes[0].QuantizedIndexes = []QuantizedVectorIndexDefinition{{Name: "embedding.scalar_u8.legacy", ScalarU8Calibration: &ScalarU8CalibrationConfig{Mode: ScalarU8CalibrationModeLegacy}}}
 	_, db, col := openTypedMinimaCollectionMeta(t, meta)
 	defer db.Close()
 
@@ -817,7 +817,7 @@ func TestCosineNormalizedF32V1PublicSQ8UsesPackedCanonicalRerank(t *testing.T) {
 func TestCosineNormalizedF32V1MutableFoldPinProjectionAndReopen(t *testing.T) {
 	requireTypedGraphPublicServingTest(t)
 	meta := cosineNormalizedF32V1TestMeta()
-	meta.VectorIndexes[0].QuantizedIndexes = []QuantizedVectorIndexDefinition{{Name: "embedding.scalar_u8.legacy"}}
+	meta.VectorIndexes[0].QuantizedIndexes = []QuantizedVectorIndexDefinition{{Name: "embedding.scalar_u8.legacy", ScalarU8Calibration: &ScalarU8CalibrationConfig{Mode: ScalarU8CalibrationModeLegacy}}}
 	dir, db, col := openTypedMinimaCollectionMeta(t, meta)
 
 	ids := [][]byte{[]byte("a"), []byte("b"), []byte("c")}

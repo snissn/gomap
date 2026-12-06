@@ -60,15 +60,15 @@ func TestVectorIndexQuantizedDefinitionNormalization1926(t *testing.T) {
 	if err != nil {
 		t.Fatalf("normalizeVectorIndexDefinition: %v", err)
 	}
-	if got := def.QuantizedIndexes; len(got) != 1 || got[0].Name != "embedding.scalar_u8.fast" || got[0].Codec != QuantizedVectorCodecScalarU8 || got[0].Version != 1 || got[0].ScalarU8Calibration != nil {
-		t.Fatalf("QuantizedIndexes=%+v want normalized legacy scalar_u8 v1 without explicit calibration config", got)
+	if got := def.QuantizedIndexes; len(got) != 1 || got[0].Name != "embedding.scalar_u8.fast" || got[0].Codec != QuantizedVectorCodecScalarU8 || got[0].Version != 1 || got[0].ScalarU8Calibration == nil || got[0].ScalarU8Calibration.Mode != ScalarU8CalibrationModePerGranuleAlpha || got[0].ScalarU8Calibration.Grouping != ScalarU8CalibrationGroupingStorageLayoutGranule || got[0].ScalarU8Calibration.AlphaPolicy.Name != ScalarU8AlphaPolicyMaxAbs {
+		t.Fatalf("QuantizedIndexes=%+v want normalized scalar_u8 v1 defaulting to per_granule_alpha (storage_layout_granule, max_abs)", got)
 	}
 	codecConfig, codecConfigHash, err := scalarU8CalibrationCodecConfig(def.QuantizedIndexes[0])
 	if err != nil {
-		t.Fatalf("legacy scalar_u8 codec config identity: %v", err)
+		t.Fatalf("default scalar_u8 codec config identity: %v", err)
 	}
-	if codecConfigHash != 0 || len(codecConfig) != 0 {
-		t.Fatalf("legacy scalar_u8 codec config hash/bytes=(%d,%q) want zero/empty", codecConfigHash, codecConfig)
+	if codecConfigHash == 0 || !strings.Contains(string(codecConfig), "calibration_mode=per_granule_alpha") || !strings.Contains(string(codecConfig), "grouping=storage_layout_granule") || !strings.Contains(string(codecConfig), "alpha_policy=max_abs") {
+		t.Fatalf("default scalar_u8 codec config hash/bytes=(%d,%q) want non-zero per_granule_alpha identity", codecConfigHash, codecConfig)
 	}
 	if _, ok := findQuantizedVectorIndex(def, "embedding.scalar_u8.fast"); !ok {
 		t.Fatalf("findQuantizedVectorIndex did not find normalized quantized index")
@@ -143,11 +143,26 @@ func TestScalarU8CalibrationDefinitionNormalization2842(t *testing.T) {
 		Strategy:   VectorIndexStrategyColumnGraph,
 	}
 
+	emptyCfgDef := base
+	emptyCfgDef.QuantizedIndexes = []QuantizedVectorIndexDefinition{{
+		Name:                "embedding.scalar_u8.default",
+		Codec:               QuantizedVectorCodecScalarU8,
+		ScalarU8Calibration: &ScalarU8CalibrationConfig{},
+	}}
+	normalizedEmpty, err := normalizeVectorIndexDefinition(emptyCfgDef)
+	if err != nil {
+		t.Fatalf("normalize empty scalar_u8 calibration: %v", err)
+	}
+	emptyCfg := normalizedEmpty.QuantizedIndexes[0].ScalarU8Calibration
+	if emptyCfg == nil || emptyCfg.Mode != ScalarU8CalibrationModePerGranuleAlpha || emptyCfg.Grouping != ScalarU8CalibrationGroupingStorageLayoutGranule || emptyCfg.AlphaPolicy.Name != ScalarU8AlphaPolicyMaxAbs {
+		t.Fatalf("empty scalar_u8 config=%+v want default per_granule_alpha (storage_layout_granule, max_abs)", emptyCfg)
+	}
+
 	explicitLegacy := base
 	explicitLegacy.QuantizedIndexes = []QuantizedVectorIndexDefinition{{
 		Name:                "embedding.scalar_u8.legacy",
 		Codec:               QuantizedVectorCodecScalarU8,
-		ScalarU8Calibration: &ScalarU8CalibrationConfig{},
+		ScalarU8Calibration: &ScalarU8CalibrationConfig{Mode: ScalarU8CalibrationModeLegacy},
 	}}
 	normalizedLegacy, err := normalizeVectorIndexDefinition(explicitLegacy)
 	if err != nil {
@@ -219,9 +234,28 @@ func TestScalarU8CalibrationDefinitionNormalization2842(t *testing.T) {
 }
 
 func TestNormalizeScalarU8CalibrationConfigDefaultsEmptyCodec2842(t *testing.T) {
+	defaultedNil, err := NormalizeScalarU8CalibrationConfig("embedding_graph", 0, QuantizedVectorIndexDefinition{
+		Name: "embedding.scalar_u8.default_nil",
+	})
+	if err != nil {
+		t.Fatalf("NormalizeScalarU8CalibrationConfig empty codec nil: %v", err)
+	}
+	if defaultedNil == nil || defaultedNil.Mode != ScalarU8CalibrationModePerGranuleAlpha || defaultedNil.Grouping != ScalarU8CalibrationGroupingStorageLayoutGranule || defaultedNil.AlphaPolicy.Name != ScalarU8AlphaPolicyMaxAbs {
+		t.Fatalf("nil config=%+v want default per_granule_alpha", defaultedNil)
+	}
+	defaultedEmpty, err := NormalizeScalarU8CalibrationConfig("embedding_graph", 0, QuantizedVectorIndexDefinition{
+		Name:                "embedding.scalar_u8.default_empty",
+		ScalarU8Calibration: &ScalarU8CalibrationConfig{},
+	})
+	if err != nil {
+		t.Fatalf("NormalizeScalarU8CalibrationConfig empty codec empty struct: %v", err)
+	}
+	if defaultedEmpty == nil || defaultedEmpty.Mode != ScalarU8CalibrationModePerGranuleAlpha || defaultedEmpty.Grouping != ScalarU8CalibrationGroupingStorageLayoutGranule || defaultedEmpty.AlphaPolicy.Name != ScalarU8AlphaPolicyMaxAbs {
+		t.Fatalf("empty config=%+v want default per_granule_alpha", defaultedEmpty)
+	}
 	legacy, err := NormalizeScalarU8CalibrationConfig("embedding_graph", 0, QuantizedVectorIndexDefinition{
 		Name:                "embedding.scalar_u8.legacy",
-		ScalarU8Calibration: &ScalarU8CalibrationConfig{},
+		ScalarU8Calibration: &ScalarU8CalibrationConfig{Mode: ScalarU8CalibrationModeLegacy},
 	})
 	if err != nil {
 		t.Fatalf("NormalizeScalarU8CalibrationConfig empty codec legacy: %v", err)
@@ -728,7 +762,7 @@ func TestVectorIndexSearcherQuantizedSearchWithBufferSuccessAndErrorReset1926(t 
 	if err != nil {
 		t.Fatalf("quantized SearchWithBuffer: %v", err)
 	}
-	assertVectorIndexSearchResultsV4(t, quantized.Results, scalarU8QuantizedTopKForTest1926(t, rows, query, 2), false)
+	assertVectorIndexSearchResultsV4(t, quantized.Results, scalarU8PerGranuleAlphaTopKForTest(t, rows, query, 2), false)
 	if len(buffer.results) != 2 || len(buffer.idBytes) == 0 || quantized.Stats.QuantizedScoreCalls == 0 {
 		t.Fatalf("quantized buffer/results stats=%+v buffer.results=%d idBytes=%d", quantized.Stats, len(buffer.results), len(buffer.idBytes))
 	}
@@ -1503,7 +1537,7 @@ func TestScalarU8QuantizedPreparedTraversalPackRouteWhenAdjacencyClosed2586(t *t
 	if err != nil {
 		t.Fatalf("quantized_only SearchWithBuffer with closed prepared adjacency: %v", err)
 	}
-	assertVectorIndexSearchResultsV4(t, quantizedOnly.Results, scalarU8QuantizedTopKForTest1926(t, rows, query, 3), false)
+	assertVectorIndexSearchResultsV4(t, quantizedOnly.Results, scalarU8PerGranuleAlphaTopKForTest(t, rows, query, 3), false)
 	assertQuantizedOnlyGuardrailStats2416(t, quantizedOnly.Stats, def.Dimensions)
 	assertScalarU8PreparedTraversalPackAdjacencyStats2586(t, quantizedOnly.Stats, packStatus, "quantized_only")
 
@@ -2204,6 +2238,16 @@ func TestCollectionSearchVectorIndexWithBufferRabitQBenchmarkRows2452(t *testing
 
 func openColumnGraphQuantizedGuardrailTestCollection1926(tb testing.TB, rows []columnGraphRebuildInputRowV2A) (string, *backenddb.DB, *Collection, VectorIndexDefinition) {
 	tb.Helper()
+	return openColumnGraphQuantizedGuardrailTestCollectionWithCalibration1926(tb, rows, nil)
+}
+
+func openColumnGraphLegacyQuantizedGuardrailTestCollection1926(tb testing.TB, rows []columnGraphRebuildInputRowV2A) (string, *backenddb.DB, *Collection, VectorIndexDefinition) {
+	tb.Helper()
+	return openColumnGraphQuantizedGuardrailTestCollectionWithCalibration1926(tb, rows, &ScalarU8CalibrationConfig{Mode: ScalarU8CalibrationModeLegacy})
+}
+
+func openColumnGraphQuantizedGuardrailTestCollectionWithCalibration1926(tb testing.TB, rows []columnGraphRebuildInputRowV2A, calibration *ScalarU8CalibrationConfig) (string, *backenddb.DB, *Collection, VectorIndexDefinition) {
+	tb.Helper()
 	dims := 3
 	if len(rows) > 0 {
 		dims = len(rows[0].vector)
@@ -2221,7 +2265,8 @@ func openColumnGraphQuantizedGuardrailTestCollection1926(tb testing.TB, rows []c
 		M:          3,
 		Strategy:   VectorIndexStrategyColumnGraph,
 		QuantizedIndexes: []QuantizedVectorIndexDefinition{{
-			Name: "embedding.scalar_u8.fast",
+			Name:                "embedding.scalar_u8.fast",
+			ScalarU8Calibration: calibration,
 		}},
 	})
 	if err != nil {

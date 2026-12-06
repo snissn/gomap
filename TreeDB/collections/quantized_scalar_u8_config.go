@@ -66,27 +66,59 @@ type ScalarU8CalibrationConfig struct {
 	AlphaPolicy ScalarU8AlphaPolicy         `json:"alpha_policy,omitempty"`
 }
 
+// DefaultScalarU8CalibrationConfig returns the default calibration policy for
+// new scalar_u8 quantized vector index declarations: per-granule max_abs
+// scaling aligned to existing storage layout granules.
+func DefaultScalarU8CalibrationConfig() *ScalarU8CalibrationConfig {
+	return &ScalarU8CalibrationConfig{
+		Mode:        ScalarU8CalibrationModePerGranuleAlpha,
+		Grouping:    ScalarU8CalibrationGroupingStorageLayoutGranule,
+		AlphaPolicy: ScalarU8AlphaPolicy{Name: ScalarU8AlphaPolicyMaxAbs},
+	}
+}
+
 // NormalizeScalarU8CalibrationConfig validates and canonicalizes the optional
-// scalar_u8 calibration config on q. Nil preserves the legacy scalar_u8 v1
-// behavior and empty codec identity; explicit empty/legacy configs normalize to
-// legacy mode so callers that send the field get deterministic metadata back.
+// scalar_u8 calibration config on q. For scalar_u8, nil or an empty mode
+// defaults to per_granule_alpha (storage_layout_granule, max_abs); explicit
+// {"mode":"legacy"} preserves the legacy scalar_u8 v1 behavior and empty codec
+// identity.
 func NormalizeScalarU8CalibrationConfig(defName string, index int, q QuantizedVectorIndexDefinition) (*ScalarU8CalibrationConfig, error) {
 	return normalizeScalarU8CalibrationConfig(defName, index, q)
 }
 
 func normalizeScalarU8CalibrationConfig(defName string, index int, q QuantizedVectorIndexDefinition) (*ScalarU8CalibrationConfig, error) {
-	if q.ScalarU8Calibration == nil {
-		return nil, nil
-	}
 	if q.Codec == "" {
 		q.Codec = QuantizedVectorCodecScalarU8
+	}
+	if q.ScalarU8Calibration == nil {
+		if q.Codec == QuantizedVectorCodecScalarU8 {
+			return DefaultScalarU8CalibrationConfig(), nil
+		}
+		return nil, nil
 	}
 	if q.Codec != QuantizedVectorCodecScalarU8 {
 		return nil, fmt.Errorf("collections: vector index %q quantized index[%d] scalar_u8_calibration requires codec %q", defName, index, QuantizedVectorCodecScalarU8)
 	}
 	cfg := *q.ScalarU8Calibration
 	switch cfg.Mode {
-	case "", ScalarU8CalibrationModeLegacy:
+	case "":
+		if cfg.Grouping != "" || !scalarU8AlphaPolicyZero(cfg.AlphaPolicy) {
+			cfg.Mode = ScalarU8CalibrationModePerGranuleAlpha
+			if cfg.Grouping == "" {
+				cfg.Grouping = ScalarU8CalibrationGroupingStorageLayoutGranule
+			}
+			if cfg.Grouping != ScalarU8CalibrationGroupingStorageLayoutGranule {
+				return nil, fmt.Errorf("collections: vector index %q quantized index %q scalar_u8 per_granule_alpha grouping=%q is unsupported", defName, q.Name, cfg.Grouping)
+			}
+			policy, err := normalizeScalarU8AlphaPolicy(defName, q.Name, cfg.AlphaPolicy)
+			if err != nil {
+				return nil, err
+			}
+			cfg.AlphaPolicy = policy
+			return &cfg, nil
+		}
+		return DefaultScalarU8CalibrationConfig(), nil
+	case ScalarU8CalibrationModeLegacy:
 		if cfg.Grouping != "" {
 			return nil, fmt.Errorf("collections: vector index %q quantized index %q legacy scalar_u8 calibration cannot set grouping %q", defName, q.Name, cfg.Grouping)
 		}

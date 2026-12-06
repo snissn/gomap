@@ -1607,6 +1607,62 @@ func scalarU8AlphaQuantizedTopKForCodesForTest2844(tb testing.TB, ids []string, 
 	return out
 }
 
+func scalarU8PerGranuleAlphaTopKForTest(tb testing.TB, rows []columnGraphRebuildInputRowV2A, query []float32, topK int) []columnVectorGraphNativeSearchResult {
+	tb.Helper()
+	queryInvNorm, err := columnVectorGraphInvNorm(query)
+	if err != nil {
+		tb.Fatalf("columnVectorGraphInvNorm query: %v", err)
+	}
+	queryAlpha := columnVectorGraphScalarU8MaxAbsQueryAlpha(query, queryInvNorm)
+	queryCodeScale := queryInvNorm * (1 / queryAlpha)
+	queryCodes := make([]byte, len(query))
+	for i, value := range query {
+		queryCodes[i] = columnVectorGraphScalarU8Code(value * queryCodeScale)
+	}
+	queryCentered, _, ok := vectorops.PrepareScalarU8CenteredQuery(make([]vectorops.ScalarU8CenteredCode, 0, len(queryCodes)), queryCodes, len(queryCodes))
+	if !ok {
+		tb.Fatalf("PrepareScalarU8CenteredQuery query dims=%d", len(queryCodes))
+	}
+	var granuleAlpha float32
+	rowInvNorms := make([]float32, len(rows))
+	for ordinal, row := range rows {
+		invNorm, err := columnVectorGraphInvNorm(row.vector)
+		if err != nil {
+			tb.Fatalf("columnVectorGraphInvNorm row %d: %v", ordinal, err)
+		}
+		rowInvNorms[ordinal] = invNorm
+		for _, value := range row.vector {
+			absVal := float32(math.Abs(float64(value * invNorm)))
+			if absVal > granuleAlpha {
+				granuleAlpha = absVal
+			}
+		}
+	}
+	if !validColumnVectorGraphScalarU8Alpha(granuleAlpha) {
+		granuleAlpha = 1
+	}
+	scoreScale := (float64(queryAlpha) / columnVectorGraphScalarU8CodeScale) * float64(granuleAlpha)
+	var top []columnVectorGraphSearchCandidate
+	rowCodes := make([]byte, len(query))
+	for ordinal, row := range rows {
+		rowCodeScale := rowInvNorms[ordinal] * (1 / granuleAlpha)
+		for i, value := range row.vector {
+			rowCodes[i] = columnVectorGraphScalarU8Code(value * rowCodeScale)
+		}
+		dot, ok := vectorops.ScalarU8CenteredDot(queryCentered, rowCodes)
+		if !ok {
+			tb.Fatalf("ScalarU8CenteredDot row %d", ordinal)
+		}
+		score := float64(dot) * scoreScale
+		top = insertColumnGraphTopForTest(top, topK, columnVectorGraphSearchCandidate{ordinal: ordinal, score: score})
+	}
+	out := make([]columnVectorGraphNativeSearchResult, len(top))
+	for i, candidate := range top {
+		out[i] = columnVectorGraphNativeSearchResult{Ordinal: candidate.ordinal, ID: []byte(rows[candidate.ordinal].id), Score: candidate.score}
+	}
+	return out
+}
+
 func scalarU8QuantizedTopKForTest1926(tb testing.TB, rows []columnGraphRebuildInputRowV2A, query []float32, topK int) []columnVectorGraphNativeSearchResult {
 	tb.Helper()
 	queryInvNorm, err := columnVectorGraphInvNorm(query)

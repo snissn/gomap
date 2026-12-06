@@ -32,7 +32,7 @@ func openTypedGraphScalarU8Fixture4684(tb testing.TB) typedGraphScalarU8Fixture4
 		{id: "doc-3", vector: []float32{0, 0, 1}},
 		{id: "doc-4", vector: []float32{1, 0, 0}},
 	}
-	_, db, collection, def := openColumnGraphQuantizedGuardrailTestCollection1926(tb, rows)
+	_, db, collection, def := openColumnGraphLegacyQuantizedGuardrailTestCollection1926(tb, rows)
 	tb.Cleanup(func() { _ = db.Close() })
 	if _, err := collection.RebuildVectorIndex(def.Name); err != nil {
 		tb.Fatalf("RebuildVectorIndex: %v", err)

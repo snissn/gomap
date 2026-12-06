@@ -254,7 +254,7 @@ func (s *Service) createIndexLocked(ctx context.Context, req CreateIndexRequest)
 			return IndexInfo{}, err
 		}
 	}
-	vectorOptions, err := benchmarkVectorIndexOptionsForCreate(metric, req.VectorIndexOptions, defaultStrategy)
+	vectorOptions, err := benchmarkVectorIndexOptionsForCreateWithTypedInput(metric, req.VectorIndexOptions, defaultStrategy, req.TypedInput)
 	if err != nil {
 		return IndexInfo{}, err
 	}
@@ -1925,6 +1925,10 @@ type normalizedBenchmarkVectorIndexOptions struct {
 }
 
 func benchmarkVectorIndexOptionsForCreate(metric Metric, opts *BenchmarkVectorIndexOptions, defaultStrategy collections.VectorIndexStrategy) (normalizedBenchmarkVectorIndexOptions, error) {
+	return benchmarkVectorIndexOptionsForCreateWithTypedInput(metric, opts, defaultStrategy, false)
+}
+
+func benchmarkVectorIndexOptionsForCreateWithTypedInput(metric Metric, opts *BenchmarkVectorIndexOptions, defaultStrategy collections.VectorIndexStrategy, typedInput bool) (normalizedBenchmarkVectorIndexOptions, error) {
 	out := normalizedBenchmarkVectorIndexOptions{strategy: defaultStrategy}
 	if opts == nil {
 		opts = &BenchmarkVectorIndexOptions{}
@@ -1992,6 +1996,9 @@ func benchmarkVectorIndexOptionsForCreate(metric Metric, opts *BenchmarkVectorIn
 			return normalizedBenchmarkVectorIndexOptions{}, serviceErrorf(CodeInvalidRequest, "quantized index %q version=%d is unsupported", q.Name, q.Version)
 		}
 		collectionQ := collections.QuantizedVectorIndexDefinition{Name: q.Name, Codec: q.Codec, Version: q.Version, ScalarU8Calibration: q.ScalarU8Calibration}
+		if typedInput && collectionQ.Codec == collections.QuantizedVectorCodecScalarU8 && collectionQ.ScalarU8Calibration == nil {
+			collectionQ.ScalarU8Calibration = &collections.ScalarU8CalibrationConfig{Mode: collections.ScalarU8CalibrationModeLegacy}
+		}
 		scalarU8Calibration, err := collections.NormalizeScalarU8CalibrationConfig(defaultVectorIndexName, i, collectionQ)
 		if err != nil {
 			return normalizedBenchmarkVectorIndexOptions{}, wrapServiceError(CodeInvalidRequest, fmt.Sprintf("vector_index_options.quantized_indexes[%d].scalar_u8_calibration is invalid", i), err)
