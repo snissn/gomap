@@ -477,7 +477,7 @@ func bsonAnyToQueryValue(v any) (query.Value, error) {
 	case bson.Binary:
 		return query.BytesValue(append([]byte(nil), x.Data...)), nil
 	case bson.ObjectID:
-		return query.StringValue(x.Hex()), nil
+		return query.ObjectIDValue([12]byte(x)), nil
 	case bson.Decimal128:
 		ds := x.String()
 		if r, rok := new(big.Rat).SetString(ds); rok && r.IsInt() {

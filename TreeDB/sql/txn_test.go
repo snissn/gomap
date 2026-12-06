@@ -1049,4 +1049,29 @@ func TestSQLTxn_BSONDecimal128PreservesExactInt64(t *testing.T) {
 	if gotDT != 1000 {
 		t.Fatalf("tx3 SELECT dt: got %d, want 1000", gotDT)
 	}
+
+	oid := bson.NewObjectID()
+	rawOID, err := bson.Marshal(bson.D{{Key: "obj", Value: bson.D{{Key: "id", Value: oid}}}})
+	if err != nil {
+		t.Fatalf("bson.Marshal(oid): %v", err)
+	}
+	rawHex, err := bson.Marshal(bson.D{{Key: "obj", Value: bson.D{{Key: "id", Value: oid.Hex()}}}})
+	if err != nil {
+		t.Fatalf("bson.Marshal(hex): %v", err)
+	}
+	if _, err := col.InsertBatch([][]byte{[]byte("r4"), []byte("r5")}, [][]byte{rawOID, rawHex}); err != nil {
+		t.Fatalf("InsertBatch(r4,r5): %v", err)
+	}
+	tx4, err := db.Begin()
+	if err != nil {
+		t.Fatalf("Begin tx4: %v", err)
+	}
+	defer func() { _ = tx4.Rollback() }()
+	var distinctOID int64
+	if err := tx4.QueryRow(`SELECT COUNT(DISTINCT JSON_EXTRACT(obj, '$.id')) FROM bson_dec`).Scan(&distinctOID); err != nil {
+		t.Fatalf("tx4 COUNT(DISTINCT): %v", err)
+	}
+	if distinctOID != 2 {
+		t.Fatalf("tx4 COUNT(DISTINCT ObjectID vs hex string): got %d, want 2", distinctOID)
+	}
 }
