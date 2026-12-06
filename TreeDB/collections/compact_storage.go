@@ -40,13 +40,15 @@ type TypedStorageCompactionStats struct {
 	GCSegmentsDeleted        int   `json:"gc_segments_deleted,omitempty"`
 	GCBytesDeleted           int64 `json:"gc_bytes_deleted,omitempty"`
 
-	MutationPartsAfter          int   `json:"mutation_parts_after,omitempty"`
-	LivePartsAfter              int   `json:"live_parts_after,omitempty"`
-	RemainingPartCompactionDebt bool  `json:"remaining_part_compaction_debt,omitempty"`
-	RemainingRewriteSegments    int   `json:"remaining_rewrite_segments,omitempty"`
-	RemainingRewriteBytes       int64 `json:"remaining_rewrite_bytes,omitempty"`
-	RemainingGCSegments         int   `json:"remaining_gc_segments,omitempty"`
-	RemainingGCBytes            int64 `json:"remaining_gc_bytes,omitempty"`
+	MutationPartsAfter             int   `json:"mutation_parts_after,omitempty"`
+	LivePartsAfter                 int   `json:"live_parts_after,omitempty"`
+	RemainingPartCompactionDebt    bool  `json:"remaining_part_compaction_debt,omitempty"`
+	RemainingRewriteSegments       int   `json:"remaining_rewrite_segments,omitempty"`
+	RemainingRewriteBytes          int64 `json:"remaining_rewrite_bytes,omitempty"`
+	RemainingGCSegments            int   `json:"remaining_gc_segments,omitempty"`
+	RemainingGCBytes               int64 `json:"remaining_gc_bytes,omitempty"`
+	RemoteImmutableSkippedSegments int   `json:"remote_immutable_skipped_segments,omitempty"`
+	RemoteImmutableSkippedBytes    int64 `json:"remote_immutable_skipped_bytes,omitempty"`
 }
 
 // HasDebt reports whether this typed-storage collection still has remaining
@@ -397,6 +399,8 @@ func (c *Collection) planTypedStorageCompaction(ctx context.Context) (TypedStora
 		gcDry.Plan.MappedResources.ActiveHandles > 0
 	stats.RemainingGCSegments = gcDry.SegmentsEligible
 	stats.RemainingGCBytes = gcDry.BytesEligible
+	stats.RemoteImmutableSkippedSegments = gcDry.RemoteImmutableSkippedSegments
+	stats.RemoteImmutableSkippedBytes = gcDry.RemoteImmutableSkippedBytes
 
 	if gcDry.Plan.Complete && gcDry.Plan.Segments.Mixed > 0 {
 		rwDry, err := c.ColumnAssetRewrite(ctx, ColumnAssetRewriteOptions{DryRun: true})
@@ -723,6 +727,8 @@ func (c *Collection) compactTypedStorage(ctx context.Context, opts CompactStorag
 	stats.RemainingRewriteBytes = after.RewriteReclaimableBytes
 	stats.RemainingGCSegments = after.GCReclaimableSegmentsBefore
 	stats.RemainingGCBytes = after.GCReclaimableBytesBefore
+	stats.RemoteImmutableSkippedSegments = after.RemoteImmutableSkippedSegments
+	stats.RemoteImmutableSkippedBytes = after.RemoteImmutableSkippedBytes
 	return stats, nil
 }
 

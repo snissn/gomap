@@ -1322,10 +1322,11 @@ func (db *DB) valueLogRecordLengthForRewriteInSet(ptr page.ValuePtr, set *valuel
 		return 0, fmt.Errorf("vlog-rewrite: invalid pointer offset %d", ptr.Offset)
 	}
 	if set != nil {
-		f := set.Files[ptr.FileID]
-		if f != nil && f.File != nil {
-			start := int64(ptr.Offset - 4)
-			return readValueLogRecordLengthFromHeader(f.File, start)
+		if f := set.Files[ptr.FileID]; f != nil {
+			if r := f.ReaderAt(); r != nil {
+				start := int64(ptr.Offset - 4)
+				return readValueLogRecordLengthFromHeader(r, start)
+			}
 		}
 	}
 	if db == nil || db.valueLogManager == nil {
@@ -1346,11 +1347,15 @@ func (db *DB) valueLogRecordLengthForRewriteInSet(ptr page.ValuePtr, set *valuel
 	}
 	defer func() { _ = db.valueLogManager.Release(currentSet) }()
 	f := currentSet.Files[ptr.FileID]
-	if f == nil || f.File == nil {
+	var r io.ReaderAt
+	if f != nil {
+		r = f.ReaderAt()
+	}
+	if r == nil {
 		return 0, fmt.Errorf("vlog-rewrite: missing segment for pointer %s", formatValueLogPtr(ptr))
 	}
 	start := int64(ptr.Offset - 4)
-	return readValueLogRecordLengthFromHeader(f.File, start)
+	return readValueLogRecordLengthFromHeader(r, start)
 }
 
 type rewriteSourceSegment struct {
@@ -1715,6 +1720,18 @@ func (db *DB) valueLogRewriteOnlineWithOwner(ctx context.Context, opts ValueLogR
 		for id := range sourceIDs {
 			sourceSegmentBytes[id] = fileSize(files[id])
 		}
+	} else if remoteSegs > 0 {
+		// Full online rewrite in hybrid mode must only rewrite pointers in local
+		// mutable segments and never touch immutable remote segments.
+		sourceIDs = make(map[uint32]struct{}, len(oldValueIDs))
+		sourceSegmentBytes = make(map[uint32]int64, len(oldValueIDs))
+		for id := range oldValueIDs {
+			sourceIDs[id] = struct{}{}
+			sourceSegmentBytes[id] = fileSize(files[id])
+		}
+		restrictSource = true
+		sourceSegmentCount = len(sourceIDs)
+		stats.SourceSegmentsRequested = sourceSegmentCount
 	} else if hasOnlyExplicitRewriteSources(opts) {
 		if id, ok := selectSingleExplicitRewriteSourceID(opts.SourceFileIDs, files); ok {
 			singleSourceID = id
@@ -1754,6 +1771,18 @@ func (db *DB) valueLogRewriteOnlineWithOwner(ctx context.Context, opts ValueLogR
 		for id := range sourceIDs {
 			sourceSegmentBytes[id] = fileSize(files[id])
 		}
+	} else if remoteSegs > 0 {
+		// Full online rewrite in hybrid mode must only rewrite pointers in local
+		// mutable segments and never touch immutable remote segments.
+		sourceIDs = make(map[uint32]struct{}, len(oldValueIDs))
+		sourceSegmentBytes = make(map[uint32]int64, len(oldValueIDs))
+		for id := range oldValueIDs {
+			sourceIDs[id] = struct{}{}
+			sourceSegmentBytes[id] = fileSize(files[id])
+		}
+		restrictSource = true
+		sourceSegmentCount = len(sourceIDs)
+		stats.SourceSegmentsRequested = sourceSegmentCount
 	}
 	if sourceSegmentCount > 0 && stats.SourceBytesRequested == 0 {
 		if restrictSingleID {

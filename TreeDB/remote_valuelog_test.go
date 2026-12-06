@@ -387,20 +387,18 @@ func TestHybridRemoteReadWrite_OpenWriteReopenWALReplayAndFileIDFloor(t *testing
 		}
 	}
 
-	// 2. RemoteColumnAssets remains fail-closed even with AllowHybridRemoteReadWrite == true (until O-2b).
+	// 2. RemoteColumnAssets fails closed when AllowHybridRemoteReadWrite == false.
 	{
-		segs, _ := makeCapturedRemoteSegs(captured)
 		opts := OptionsFor(ProfileDurable, dstDir)
 		opts.ReadOnly = false
-		opts.ValueLog.RemoteSegments = segs
-		opts.ValueLog.AllowHybridRemoteReadWrite = true
+		opts.ValueLog.AllowHybridRemoteReadWrite = false
 		opts.RemoteColumnAssets = []RemoteColumnAsset{{
 			Path:   "column_assets/ns/assets/segments/segment-000001.tca",
 			Size:   4,
 			Reader: bytes.NewReader([]byte("test")),
 		}}
 		if _, err := Open(opts); err == nil {
-			t.Fatal("expected RW Open with RemoteColumnAssets to remain fail-closed")
+			t.Fatal("expected RW Open with RemoteColumnAssets and AllowHybridRemoteReadWrite=false to fail closed")
 		}
 	}
 

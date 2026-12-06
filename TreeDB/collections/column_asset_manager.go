@@ -573,8 +573,21 @@ func writeColumnAssetToManager(rootDir string, cfg ColumnStoreConfig, payload []
 	return ref, err
 }
 
+func defaultWritableColumnAssetSegmentFileID(rootDir string, assetMgr *ColumnAssetManagerConfig) (uint32, error) {
+	if assetMgr != nil {
+		if ns, err := columnAssetManagerNamespaceForRoot(rootDir, assetMgr.Namespace); err == nil && remotecolumn.HasDirEntries(ns.SegmentDir) {
+			return nextColumnAssetSegmentFileID(ns)
+		}
+	}
+	return columnAssetM12ASegmentFileID, nil
+}
+
 func writeColumnAssetToManagerWithStats(rootDir string, cfg ColumnStoreConfig, payload []byte, kind ColumnAssetKind, generation, partID uint64) (ColumnAssetRef, columnPhysicalAssetSegmentCloseStats, error) {
-	return writeColumnAssetToManagerSegmentWithStats(rootDir, cfg, payload, kind, generation, partID, columnAssetM12ASegmentFileID)
+	fileID, err := defaultWritableColumnAssetSegmentFileID(rootDir, cfg.AssetManager)
+	if err != nil {
+		return ColumnAssetRef{}, columnPhysicalAssetSegmentCloseStats{}, err
+	}
+	return writeColumnAssetToManagerSegmentWithStats(rootDir, cfg, payload, kind, generation, partID, fileID)
 }
 
 // ColumnAssetStreamReadWriter exposes offset-relative WriteAt/ReadAt access
@@ -646,7 +659,11 @@ func (m *columnAssetMemRW) ReadAt(p []byte, off int64) (int, error) {
 }
 
 func writeColumnAssetStreamToManager(rootDir string, cfg ColumnStoreConfig, kind ColumnAssetKind, generation, partID uint64, writeFn func(ColumnAssetStreamReadWriter) (int64, error)) (ColumnAssetRef, error) {
-	ref, _, err := writeColumnAssetStreamToManagerSegmentWithStats(rootDir, cfg, kind, generation, partID, columnAssetM12ASegmentFileID, writeFn)
+	fileID, err := defaultWritableColumnAssetSegmentFileID(rootDir, cfg.AssetManager)
+	if err != nil {
+		return ColumnAssetRef{}, err
+	}
+	ref, _, err := writeColumnAssetStreamToManagerSegmentWithStats(rootDir, cfg, kind, generation, partID, fileID, writeFn)
 	return ref, err
 }
 
@@ -874,7 +891,11 @@ func writeColumnAssetToManagerWithStableResource(rootDir string, cfg ColumnStore
 		token, err = stableColumnAssetResourceTokenForPublish(file, ref, namespaceToken)
 		return namespaceNeedsSync, err
 	}
-	ref, _, err := writeColumnAssetToManagerSegmentWithStatsAndCapture(rootDir, cfg, payload, kind, generation, partID, columnAssetM12ASegmentFileID, capture)
+	fileID, err := defaultWritableColumnAssetSegmentFileID(rootDir, cfg.AssetManager)
+	if err != nil {
+		return ColumnAssetRef{}, nil, err
+	}
+	ref, _, err := writeColumnAssetToManagerSegmentWithStatsAndCapture(rootDir, cfg, payload, kind, generation, partID, fileID, capture)
 	if err != nil {
 		token.Release()
 		return ColumnAssetRef{}, nil, err
@@ -1145,7 +1166,19 @@ func nextColumnAssetSegmentFileIDWithUpper(namespace columnAssetManagerNamespace
 	return 0, errors.New("collections: column asset segment file_id exhausted before direct-view reserved band")
 }
 
+// ErrRemoteColumnAssetImmutable is returned if a write or delete path attempts
+// to mutate an immutable mounted remote .tca column asset segment.
+var ErrRemoteColumnAssetImmutable = errors.New("collections: remote column asset segment is immutable")
+
 func scanColumnAssetSegmentFileIDs(segmentDir string, visit func(uint32)) error {
+	remotecolumn.VisitDirFileNames(segmentDir, func(name string) {
+		if len(name) > columnAssetSegmentIDMaxNameBytes {
+			return
+		}
+		if fileID, ok := columnAssetReachabilitySegmentFileID(name); ok {
+			visit(fileID)
+		}
+	})
 	var dir *os.File
 	var err error
 	if rootpublication.StableNamespaceCreationSupported() {
@@ -2154,6 +2187,9 @@ func openColumnAssetSegmentStreamFile(assetPath string) (*os.File, bool, bool, e
 }
 
 func openColumnAssetSegmentAppendFile(assetPath string) (*os.File, bool, bool, error) {
+	if _, _, isRemote := remotecolumn.Lookup(assetPath); isRemote {
+		return nil, false, false, fmt.Errorf("%w: %s", ErrRemoteColumnAssetImmutable, assetPath)
+	}
 	file, err := os.OpenFile(assetPath, os.O_CREATE|os.O_EXCL|os.O_RDWR|os.O_APPEND, 0o600)
 	if err == nil {
 		return file, true, true, nil
@@ -2169,6 +2205,9 @@ func openColumnAssetSegmentAppendFile(assetPath string) (*os.File, bool, bool, e
 }
 
 func openColumnAssetSegmentAppendFileAt(parent *os.File, assetPath string) (*os.File, bool, bool, error) {
+	if _, _, isRemote := remotecolumn.Lookup(assetPath); isRemote {
+		return nil, false, false, fmt.Errorf("%w: %s", ErrRemoteColumnAssetImmutable, assetPath)
+	}
 	name := filepath.Base(assetPath)
 	// Stable appenders seek under the segment lock and need Truncate on rollback.
 	file, err := rootpublication.OpenStableChildFile(parent, name, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0o600)

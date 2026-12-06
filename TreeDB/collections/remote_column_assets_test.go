@@ -3,7 +3,9 @@ package collections
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"io/fs"
 	"os"
@@ -242,6 +244,345 @@ func TestReadOnlyRemoteColumnAssetsVectorSearch(t *testing.T) {
 		absPath := filepath.Clean(filepath.Join(dstDir, filepath.FromSlash(remoteColAssets[i].Path)))
 		if _, _, ok := remotecolumn.Lookup(absPath); ok {
 			t.Fatalf("expected remotecolumn entry %q to be unregistered after Close", absPath)
+		}
+	}
+}
+
+func TestHybridRemoteReadWriteColumnAssetsAndVectorSearch(t *testing.T) {
+	const (
+		coldDocs = 64
+		hotDocs  = 16
+		dims     = 16
+	)
+	d, col, def := openColumnHNSWSearchPackRebuildBenchCollection2313(t, coldDocs, dims, columnHNSWSearchPackRebuildBenchParams2313{
+		m:              8,
+		efConstruction: 32,
+		efSearch:       32,
+	})
+	srcDir := d.Dir()
+
+	if _, err := col.RebuildVectorIndex(def.Name); err != nil {
+		_ = d.Close()
+		t.Fatalf("RebuildVectorIndex: %v", err)
+	}
+	if err := d.Close(); err != nil {
+		t.Fatalf("close source db: %v", err)
+	}
+
+	// Copy the DB directory without column_assets/ files or value_vlog/leaf_vlog .log files.
+	type capturedBlob struct {
+		path string
+		raw  []byte
+	}
+	dstDir := t.TempDir()
+	var (
+		capturedCol  []capturedBlob
+		capturedVLog []capturedBlob
+		remotePaths  = make(map[string]struct{})
+	)
+	maxRemoteTCAFileID := uint32(0)
+	if err := filepath.WalkDir(srcDir, func(path string, entry fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		rel, err := filepath.Rel(srcDir, path)
+		if err != nil {
+			return err
+		}
+		if rel == "." {
+			return nil
+		}
+		slashRel := filepath.ToSlash(rel)
+		if entry.IsDir() {
+			if slashRel == "wal" {
+				return filepath.SkipDir
+			}
+			if slashRel == "column_assets" || strings.HasPrefix(slashRel, "column_assets/") {
+				return nil
+			}
+			return os.MkdirAll(filepath.Join(dstDir, rel), 0o755)
+		}
+		base := filepath.Base(slashRel)
+		if base == "LOCK" || base == "INIT.LOCK" || strings.HasSuffix(base, ".tmp") {
+			return nil
+		}
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		if strings.HasPrefix(slashRel, "column_assets/") {
+			capturedCol = append(capturedCol, capturedBlob{path: slashRel, raw: raw})
+			remotePaths[slashRel] = struct{}{}
+			if fid, ok := columnAssetReachabilitySegmentFileID(base); ok && fid < columnAssetDirectViewSegmentFileIDBase && fid > maxRemoteTCAFileID {
+				maxRemoteTCAFileID = fid
+			}
+			return nil
+		}
+		if (strings.HasPrefix(slashRel, "value_vlog/") || strings.HasPrefix(slashRel, "leaf_vlog/")) && strings.HasSuffix(slashRel, ".log") {
+			capturedVLog = append(capturedVLog, capturedBlob{path: slashRel, raw: raw})
+			remotePaths[slashRel] = struct{}{}
+			return nil
+		}
+		return os.WriteFile(filepath.Join(dstDir, rel), raw, 0o600)
+	}); err != nil {
+		t.Fatalf("copy db without column_assets/vlog: %v", err)
+	}
+	if len(capturedCol) == 0 {
+		t.Fatalf("expected at least one remote column_assets/ file")
+	}
+	if err := backenddb.RebindDurableRootSnapshotLayoutWithRemotePathsV1(context.Background(), dstDir, "", remotePaths); err != nil {
+		if !rootpublication.StableRelativeNamespaceSupported() && errors.Is(err, rootpublication.ErrNamespacePersistenceUnsupported) {
+			t.Skipf("durable-root snapshot rebind requires durable rename and removal namespaces: %v", err)
+		}
+		t.Fatalf("RebindDurableRootSnapshotLayoutWithRemotePathsV1: %v", err)
+	}
+
+	makeRemoteAssets := func() ([]backenddb.RemoteColumnAsset, []*countingRemoteColumnReader, []backenddb.RemoteValueLogSegment) {
+		colAssets := make([]backenddb.RemoteColumnAsset, 0, len(capturedCol))
+		colReaders := make([]*countingRemoteColumnReader, 0, len(capturedCol))
+		for _, c := range capturedCol {
+			r := &countingRemoteColumnReader{data: c.raw}
+			colReaders = append(colReaders, r)
+			colAssets = append(colAssets, backenddb.RemoteColumnAsset{
+				Path:   c.path,
+				Size:   int64(len(c.raw)),
+				Reader: r,
+				Closer: r,
+			})
+		}
+		vlogSegs := make([]backenddb.RemoteValueLogSegment, 0, len(capturedVLog))
+		for _, v := range capturedVLog {
+			r := &countingRemoteColumnReader{data: v.raw}
+			vlogSegs = append(vlogSegs, backenddb.RemoteValueLogSegment{
+				Path:   v.path,
+				Size:   int64(len(v.raw)),
+				Reader: r,
+				Closer: r,
+			})
+		}
+		return colAssets, colReaders, vlogSegs
+	}
+
+	// 1. Default fail-closed when AllowHybridRemoteReadWrite == false.
+	{
+		colAssets, _, vlogSegs := makeRemoteAssets()
+		if badDB, err := backenddb.Open(backenddb.Options{
+			Dir:                dstDir,
+			ReadOnly:           false,
+			RemoteColumnAssets: colAssets,
+			ValueLog: backenddb.ValueLogOptions{
+				RemoteSegments: vlogSegs,
+			},
+		}); err == nil {
+			_ = badDB.Close()
+			t.Fatalf("expected RW Open with AllowHybridRemoteReadWrite=false to fail closed")
+		}
+	}
+
+	// 2. Hybrid RW open with AllowHybridRemoteReadWrite == true.
+	colAssets1, colReaders1, vlogSegs1 := makeRemoteAssets()
+	rwDB, err := backenddb.Open(backenddb.Options{
+		Dir:                dstDir,
+		ReadOnly:           false,
+		RemoteColumnAssets: colAssets1,
+		ValueLog: backenddb.ValueLogOptions{
+			RemoteSegments:             vlogSegs1,
+			AllowHybridRemoteReadWrite: true,
+		},
+	})
+	if err != nil {
+		t.Fatalf("Hybrid RW Open with RemoteColumnAssets: %v", err)
+	}
+	rwMgr := NewCollectionManager(rwDB)
+	rwCol, err := rwMgr.OpenCollection("docs")
+	if err != nil {
+		_ = rwDB.Close()
+		t.Fatalf("OpenCollection: %v", err)
+	}
+
+	// Insert new hot documents + vectors locally.
+	hotIDs := make([][]byte, 0, hotDocs)
+	hotPayloads := make([][]byte, 0, hotDocs)
+	for i := 0; i < hotDocs; i++ {
+		idx := coldDocs + i
+		docID := fmt.Sprintf("doc-%06d", idx)
+		raw, err := json.Marshal(map[string]any{
+			"time_us":   int64(idx + 1),
+			"kind":      "vector",
+			"did":       docID,
+			"embedding": vectorBenchmarkEmbedding(idx, dims),
+		})
+		if err != nil {
+			_ = rwDB.Close()
+			t.Fatalf("json.Marshal hot doc %q: %v", docID, err)
+		}
+		hotIDs = append(hotIDs, []byte(docID))
+		hotPayloads = append(hotPayloads, raw)
+	}
+	if _, err := rwCol.InsertBatch(hotIDs, hotPayloads); err != nil {
+		_ = rwDB.Close()
+		t.Fatalf("InsertBatch hot docs: %v", err)
+	}
+
+	// Verify local .tca segment IDs allocated strictly above maxRemoteTCAFileID.
+	var localTCACount int
+	if err := filepath.WalkDir(filepath.Join(dstDir, "column_assets"), func(path string, entry fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			if os.IsNotExist(walkErr) {
+				return nil
+			}
+			return walkErr
+		}
+		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".tca") {
+			return nil
+		}
+		if fid, ok := columnAssetReachabilitySegmentFileID(entry.Name()); ok && fid < columnAssetDirectViewSegmentFileIDBase {
+			localTCACount++
+			if fid <= maxRemoteTCAFileID {
+				t.Fatalf("local .tca segment %s (file_id=%d) did not start strictly above remote floor %d", path, fid, maxRemoteTCAFileID)
+			}
+		}
+		return nil
+	}); err != nil {
+		_ = rwDB.Close()
+		t.Fatalf("walk local column_assets: %v", err)
+	}
+	if localTCACount == 0 {
+		_ = rwDB.Close()
+		t.Fatalf("expected at least one newly created local .tca segment after hot InsertBatch")
+	}
+
+	// Verify Get across both cold remote and hot local documents.
+	for _, id := range []string{"doc-000010", fmt.Sprintf("doc-%06d", coldDocs+5)} {
+		doc, err := rwCol.Get([]byte(id))
+		if err != nil {
+			_ = rwDB.Close()
+			t.Fatalf("Get(%s): %v", id, err)
+		}
+		if !bytes.Contains(doc, []byte(id)) {
+			_ = rwDB.Close()
+			t.Fatalf("Get(%s) payload mismatch: %s", id, doc)
+		}
+	}
+
+	// Verify vector search hits both cold remote and hot local vectors after rebuild.
+	if _, err := rwCol.RebuildVectorIndex(def.Name); err != nil {
+		_ = rwDB.Close()
+		t.Fatalf("RebuildVectorIndex hybrid: %v", err)
+	}
+	coldRes, err := rwCol.SearchVectorIndex(VectorIndexSearchOptions{
+		IndexName: def.Name,
+		Query:     vectorBenchmarkEmbedding(10, dims),
+		TopK:      5,
+	})
+	if err != nil {
+		_ = rwDB.Close()
+		t.Fatalf("SearchVectorIndex cold query: %v", err)
+	}
+	if len(coldRes.Results) == 0 || !bytes.Equal(coldRes.Results[0].ID, []byte("doc-000010")) {
+		_ = rwDB.Close()
+		t.Fatalf("expected cold vector hit doc-000010, got %+v", coldRes.Results)
+	}
+	hotTargetID := fmt.Sprintf("doc-%06d", coldDocs+5)
+	hotRes, err := rwCol.SearchVectorIndex(VectorIndexSearchOptions{
+		IndexName: def.Name,
+		Query:     vectorBenchmarkEmbedding(coldDocs+5, dims),
+		TopK:      5,
+	})
+	if err != nil {
+		_ = rwDB.Close()
+		t.Fatalf("SearchVectorIndex hot query: %v", err)
+	}
+	if len(hotRes.Results) == 0 || !bytes.Equal(hotRes.Results[0].ID, []byte(hotTargetID)) {
+		_ = rwDB.Close()
+		t.Fatalf("expected hot vector hit %s, got %+v", hotTargetID, hotRes.Results)
+	}
+
+	// Run ColumnAssetGC & CompactStorage: must skip remote .tca segments and never delete or close them.
+	ctx := context.Background()
+	gcStats, err := rwCol.ColumnAssetGC(ctx, ColumnAssetGCOptions{})
+	if err != nil {
+		_ = rwDB.Close()
+		t.Fatalf("ColumnAssetGC: %v", err)
+	}
+	if gcStats.Plan.Segments.Missing != 0 {
+		_ = rwDB.Close()
+		t.Fatalf("expected 0 missing segments in ColumnAssetGC plan, got %+v", gcStats.Plan.Segments)
+	}
+	if _, err := rwCol.CompactStorage(ctx, CompactStorageOptions{}); err != nil {
+		_ = rwDB.Close()
+		t.Fatalf("CompactStorage: %v", err)
+	}
+	for i, r := range colReaders1 {
+		if r.closed.Load() != 0 {
+			_ = rwDB.Close()
+			t.Fatalf("remote column reader[%d] closed prematurely during maintenance", i)
+		}
+	}
+
+	if err := rwDB.Close(); err != nil {
+		t.Fatalf("Close hybrid RW #1: %v", err)
+	}
+	for i, r := range colReaders1 {
+		if r.closed.Load() != 1 {
+			t.Fatalf("remote column reader[%d] closed=%d after Close #1, want 1", i, r.closed.Load())
+		}
+		absPath := filepath.Clean(filepath.Join(dstDir, filepath.FromSlash(colAssets1[i].Path)))
+		if _, _, ok := remotecolumn.Lookup(absPath); ok {
+			t.Fatalf("expected remotecolumn entry %q unregistered after Close #1", absPath)
+		}
+	}
+
+	// 3. Reopen cleanly in hybrid RW mode and verify both cold and hot data survive.
+	colAssets2, colReaders2, vlogSegs2 := makeRemoteAssets()
+	rwDB2, err := backenddb.Open(backenddb.Options{
+		Dir:                dstDir,
+		ReadOnly:           false,
+		RemoteColumnAssets: colAssets2,
+		ValueLog: backenddb.ValueLogOptions{
+			RemoteSegments:             vlogSegs2,
+			AllowHybridRemoteReadWrite: true,
+		},
+	})
+	if err != nil {
+		t.Fatalf("Hybrid RW Reopen #2: %v", err)
+	}
+	rwMgr2 := NewCollectionManager(rwDB2)
+	rwCol2, err := rwMgr2.OpenCollection("docs")
+	if err != nil {
+		_ = rwDB2.Close()
+		t.Fatalf("OpenCollection #2: %v", err)
+	}
+	for _, id := range []string{"doc-000010", hotTargetID} {
+		doc, err := rwCol2.Get([]byte(id))
+		if err != nil {
+			_ = rwDB2.Close()
+			t.Fatalf("reopen Get(%s): %v", id, err)
+		}
+		if !bytes.Contains(doc, []byte(id)) {
+			_ = rwDB2.Close()
+			t.Fatalf("reopen Get(%s) payload mismatch: %s", id, doc)
+		}
+	}
+	hotRes2, err := rwCol2.SearchVectorIndex(VectorIndexSearchOptions{
+		IndexName: def.Name,
+		Query:     vectorBenchmarkEmbedding(coldDocs+5, dims),
+		TopK:      5,
+	})
+	if err != nil {
+		_ = rwDB2.Close()
+		t.Fatalf("reopen SearchVectorIndex: %v", err)
+	}
+	if len(hotRes2.Results) == 0 || !bytes.Equal(hotRes2.Results[0].ID, []byte(hotTargetID)) {
+		_ = rwDB2.Close()
+		t.Fatalf("reopen expected hot vector hit %s, got %+v", hotTargetID, hotRes2.Results)
+	}
+	if err := rwDB2.Close(); err != nil {
+		t.Fatalf("Close hybrid RW #2: %v", err)
+	}
+	for i, r := range colReaders2 {
+		if r.closed.Load() != 1 {
+			t.Fatalf("remote column reader[%d] closed=%d after Close #2, want 1", i, r.closed.Load())
 		}
 	}
 }

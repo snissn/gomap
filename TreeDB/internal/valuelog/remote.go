@@ -61,6 +61,12 @@ func (f *File) DisplayName() string {
 	return f.Path
 }
 
+// ReaderAt returns the underlying io.ReaderAt for f (either the remote reader
+// or the local *os.File).
+func (f *File) ReaderAt() io.ReaderAt {
+	return f.readerAt()
+}
+
 func (f *File) readerAt() io.ReaderAt {
 	if f == nil {
 		return nil

@@ -145,3 +145,46 @@ func Lookup(absPath string) (io.ReaderAt, int64, bool) {
 	mu.RUnlock()
 	return e.reader, e.size, true
 }
+
+// VisitDirFileNames calls visit with the base filename of every registered
+// remote column asset whose parent directory matches dir.
+func VisitDirFileNames(dir string, visit func(name string)) {
+	if dir == "" || visit == nil {
+		return
+	}
+	cleanDir := filepath.Clean(dir)
+	mu.RLock()
+	var names []string
+	for path, list := range registry {
+		if len(list) == 0 {
+			continue
+		}
+		if filepath.Dir(path) == cleanDir {
+			names = append(names, filepath.Base(path))
+		}
+	}
+	mu.RUnlock()
+	for _, name := range names {
+		visit(name)
+	}
+}
+
+// HasDirEntries reports whether at least one remote column asset is registered
+// directly inside dir.
+func HasDirEntries(dir string) bool {
+	if dir == "" {
+		return false
+	}
+	cleanDir := filepath.Clean(dir)
+	mu.RLock()
+	defer mu.RUnlock()
+	for path, list := range registry {
+		if len(list) == 0 {
+			continue
+		}
+		if filepath.Dir(path) == cleanDir {
+			return true
+		}
+	}
+	return false
+}

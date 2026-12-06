@@ -1179,7 +1179,7 @@ type remoteColumnAssetEntry struct {
 // HasRemoteColumnAsset reports whether diagnosticPath (relative to the DB dir,
 // e.g. "column_assets/...") is backed by a registered read-only remote reader.
 func (db *DB) HasRemoteColumnAsset(diagnosticPath string) bool {
-	if db == nil || !db.readOnly || len(db.remoteColumnAssets) == 0 {
+	if !db.remoteValueLogSegmentsAdmitted() || len(db.remoteColumnAssets) == 0 {
 		return false
 	}
 	_, ok := db.remoteColumnAssets[filepath.ToSlash(filepath.Clean(diagnosticPath))]
@@ -1202,7 +1202,7 @@ func (db *DB) RemoteValueLogMaxSeqByLane() map[uint32]uint32 {
 }
 
 func (db *DB) lookupRemoteColumnAsset(diagnosticPath string) (io.ReaderAt, int64, bool) {
-	if db == nil || !db.readOnly || len(db.remoteColumnAssets) == 0 {
+	if !db.remoteValueLogSegmentsAdmitted() || len(db.remoteColumnAssets) == 0 {
 		return nil, 0, false
 	}
 	entry, ok := db.remoteColumnAssets[filepath.ToSlash(filepath.Clean(diagnosticPath))]
@@ -2905,8 +2905,8 @@ func validateOptions(opts Options) error {
 	if len(opts.ValueLog.RemoteSegments) > 0 && !opts.ValueLog.AllowHybridRemoteReadWrite {
 		return errors.New("treedb: ValueLog.RemoteSegments requires ReadOnly mode or ValueLog.AllowHybridRemoteReadWrite")
 	}
-	if len(opts.RemoteColumnAssets) > 0 {
-		return errors.New("treedb: RemoteColumnAssets is only supported in ReadOnly mode")
+	if len(opts.RemoteColumnAssets) > 0 && !opts.ValueLog.AllowHybridRemoteReadWrite {
+		return errors.New("treedb: RemoteColumnAssets requires ReadOnly mode or ValueLog.AllowHybridRemoteReadWrite")
 	}
 	switch opts.Durability {
 	case DurabilityDurable, DurabilityWALOnRelaxed, DurabilityWALOffRelaxed:
@@ -3138,6 +3138,20 @@ func openWithLock(opts Options, lock *lockfile.Lock, nativeSemanticOwner bool) (
 			return nil, err
 		}
 	}
+	remoteColAssets, remoteColUnregs, err := registerRemoteColumnAssets(opts.Dir, opts.RemoteColumnAssets)
+	if err != nil {
+		return nil, err
+	}
+	remoteColTransferred := false
+	defer func() {
+		if !remoteColTransferred {
+			for _, unreg := range remoteColUnregs {
+				if unreg != nil {
+					_ = unreg()
+				}
+			}
+		}
+	}()
 	vm.SetDisableReadChecksum(opts.ValueLog.ReadIntegrity == IntegritySkipChecksums)
 	vm.SetCurrentWritableMmapEnabled(opts.ValueLog.CurrentWritableMmap)
 	applyValueLogGroupedFrameCacheOptions(vm, opts.ValueLog)
@@ -3218,6 +3232,8 @@ func openWithLock(opts Options, lock *lockfile.Lock, nativeSemanticOwner bool) (
 		allowHybridRemoteReadWrite:     opts.ValueLog.AllowHybridRemoteReadWrite,
 		commandWALDir:                  layout.walDir,
 		columnAssetRootDir:             layout.columnAssetDir,
+		remoteColumnAssets:             remoteColAssets,
+		remoteColumnUnregisters:        remoteColUnregs,
 		chunkSize:                      opts.ChunkSize,
 		preferAppendAlloc:              opts.PreferAppendAlloc,
 		freelistRegionPages:            opts.FreelistRegionPages,
@@ -3255,6 +3271,7 @@ func openWithLock(opts Options, lock *lockfile.Lock, nativeSemanticOwner bool) (
 	db.idx.Store(gen)
 	gen.startupConstructed = true
 	dirCipherTransferred = true
+	remoteColTransferred = true
 	if opts.testCommandWALRecoveryFailAfterLSN != 0 {
 		db.testCommandWALRecoveryFailAfterLSN.Store(opts.testCommandWALRecoveryFailAfterLSN)
 	}

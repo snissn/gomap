@@ -229,7 +229,7 @@ func (db *DB) recoverDependencyDirectoryResourcesV2(directory *rootpublication.D
 			}
 			return nil, rootpublication.ErrRemoteResourceAdmitted
 		}
-		if db.readOnly && isRemoteColumnAssetKindV1(entry.Kind) && db.HasRemoteColumnAsset(entry.DiagnosticPath) {
+		if db.remoteValueLogSegmentsAdmitted() && isRemoteColumnAssetKindV1(entry.Kind) && db.HasRemoteColumnAsset(entry.DiagnosticPath) {
 			if res != nil {
 				res.Release()
 			}
@@ -240,7 +240,7 @@ func (db *DB) recoverDependencyDirectoryResourcesV2(directory *rootpublication.D
 		switch entry.Kind {
 		case rootpublication.ResourceColumnAsset, rootpublication.ResourceTypedColumnAsset, rootpublication.ResourceVectorGraphPack:
 			entry.LogicalObligations = []rootpublication.StableLogicalObligation{obligation}
-			if file == nil && db.readOnly {
+			if file == nil && db.remoteValueLogSegmentsAdmitted() {
 				if _, size, ok := db.lookupRemoteColumnAsset(entry.DiagnosticPath); ok {
 					return validateRemoteColumnDurableDependencyMetadataV1(size, entry, false)
 				}

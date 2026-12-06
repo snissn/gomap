@@ -49,12 +49,14 @@ type ColumnAssetGCStats struct {
 
 	Plan ColumnAssetReachabilityPlan
 
-	SegmentsEligible int
-	SegmentsDeleted  int
-	SegmentsRetained int
-	BytesEligible    int64
-	BytesDeleted     int64
-	BytesRetained    int64
+	SegmentsEligible               int
+	SegmentsDeleted                int
+	SegmentsRetained               int
+	BytesEligible                  int64
+	BytesDeleted                   int64
+	BytesRetained                  int64
+	RemoteImmutableSkippedSegments int
+	RemoteImmutableSkippedBytes    int64
 }
 
 // ErrColumnAssetGCPlanStale reports that a parent directory, candidate file,
@@ -368,10 +370,12 @@ func (c *Collection) columnAssetGC(ctx context.Context, opts ColumnAssetGCOption
 		ColumnAssetReachabilityOptions: planOpts,
 	})
 	stats = ColumnAssetGCStats{
-		DryRun:           opts.DryRun,
-		Plan:             plan,
-		SegmentsRetained: columnAssetGCExistingSegmentCount(plan),
-		BytesRetained:    plan.Segments.BytesTotal,
+		DryRun:                         opts.DryRun,
+		Plan:                           plan,
+		SegmentsRetained:               columnAssetGCExistingSegmentCount(plan),
+		BytesRetained:                  plan.Segments.BytesTotal,
+		RemoteImmutableSkippedSegments: plan.Segments.RemoteImmutableSkipped,
+		RemoteImmutableSkippedBytes:    plan.Segments.BytesRemoteImmutableSkipped,
 	}
 	if err != nil {
 		return stats, c.columnAssetGCNormalizeMaintenanceRaceError(err)
@@ -410,10 +414,12 @@ func (c *Collection) columnAssetGC(ctx context.Context, opts ColumnAssetGCOption
 					ColumnAssetReachabilityOptions: planOpts,
 				})
 				stats = ColumnAssetGCStats{
-					DryRun:           opts.DryRun,
-					Plan:             plan,
-					SegmentsRetained: columnAssetGCExistingSegmentCount(plan),
-					BytesRetained:    plan.Segments.BytesTotal,
+					DryRun:                         opts.DryRun,
+					Plan:                           plan,
+					SegmentsRetained:               columnAssetGCExistingSegmentCount(plan),
+					BytesRetained:                  plan.Segments.BytesTotal,
+					RemoteImmutableSkippedSegments: plan.Segments.RemoteImmutableSkipped,
+					RemoteImmutableSkippedBytes:    plan.Segments.BytesRemoteImmutableSkipped,
 				}
 				if err != nil {
 					return stats, c.columnAssetGCNormalizeMaintenanceRaceError(err)
