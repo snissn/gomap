@@ -2955,4 +2955,19 @@ func TestSQLDialect_Round7Regressions(t *testing.T) {
 	if strings.Join(juGot, ",") != "alpha:1,beta:2" {
 		t.Fatalf("post-JOIN UNNEST got %v, want [alpha:1 beta:2]", juGot)
 	}
+
+	// Round 24: ENGINE = column typed storage columns included in correlation detection (Codex 4816940109).
+	if _, err := db.Exec(`CREATE TABLE r24_col_tbl (id INT, x INT) ENGINE = column`); err != nil {
+		t.Fatalf("CREATE TABLE r24_col_tbl: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO r24_col_tbl (_id, id, x) VALUES ('k1', 1, 10)`); err != nil {
+		t.Fatalf("INSERT r24_col_tbl: %v", err)
+	}
+	var colY int64
+	if err := db.QueryRow(`SELECT y FROM (SELECT 1 AS y) o WHERE EXISTS (SELECT 1 FROM r24_col_tbl WHERE id = y)`).Scan(&colY); err != nil {
+		t.Fatalf("correlated EXISTS over ENGINE=column table: %v", err)
+	}
+	if colY != 1 {
+		t.Fatalf("correlated EXISTS over ENGINE=column table got %d, want 1", colY)
+	}
 }

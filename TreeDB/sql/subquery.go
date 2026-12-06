@@ -1492,11 +1492,25 @@ func collectTableRefColumnsSeen(ref TableRef, mgr *collections.CollectionManager
 	}
 	if mgr != nil {
 		if col, err := mgr.OpenCollection(ref.Name); err == nil {
-			if rs := col.Meta().Options.RowSchema; rs != nil {
+			meta := col.Meta()
+			if rs := meta.Options.RowSchema; rs != nil {
 				cols := make(map[string]bool, len(rs.Columns)+1)
 				cols["_id"] = true
 				for _, c := range rs.Columns {
 					cols[c.Name] = true
+				}
+				return cols, true
+			}
+			if layout, lErr := collections.ResolveTypedStorageLayout(meta); lErr == nil && layout.Enabled && len(layout.Fields) > 0 {
+				cols := make(map[string]bool, len(layout.Fields)+1)
+				cols["_id"] = true
+				for _, f := range layout.Fields {
+					if f.Name != "" {
+						cols[f.Name] = true
+					}
+					if f.Path != "" {
+						cols[f.Path] = true
+					}
 				}
 				return cols, true
 			}
