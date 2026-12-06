@@ -1,9 +1,10 @@
 # TreeDB `storagefuzz` Suite
 
-`TreeDB/internal/storagefuzz` is TreeDB's stateful, oracle-backed fuzzing, crash-recovery, `-race` concurrency, and physical-maintenance verification harness. All tests exercise TreeDB through its public Go API and verify exact parity against an in-memory reference model (`Model`) and whole-history durability oracle (`HistoryOracle`).
+`TreeDB/internal/storagefuzz` is TreeDB's stateful, oracle-backed fuzzing, crash-recovery, `-race` concurrency, fault-injection, and physical-maintenance verification harness. All tests exercise TreeDB through its public Go API and verify exact parity against an in-memory reference model (`Model`) and whole-history durability oracle (`HistoryOracle`).
 
 ## Target Bug Classes
 
+### Wave 1
 - **Public KV, Snapshot, Iterator & Compression Parity (`kv_test.go`, `FuzzStorageKV`):**
   - `Set`/`SetSync`/`Delete`/`DeleteSync`/`DeleteRange`, atomic `Batch` (`Write`/`WriteSync`), `Checkpoint`, `Close`/reopen, `AcquireSnapshot` point-in-time isolation, and forward/reverse `Iterator` parity.
   - All supported durability profiles (`ProfileCommandWALDurable`, `ProfileCommandWALRelaxed`, `ProfileNoWALFast`), memtable modes (`auto`, `skiplist`, `append_only`, `btree`, `hash_sorted`), semantic COW mode, multi-lane Command WAL fanout (`LargeLaneFanoutValueBytes` = 36 KiB), and all value-log compression systems (`Off`, `Block` with Snappy/LZ4/ZSTD, `Dict`, `Auto`, outer-leaf ZSTD).
@@ -17,40 +18,62 @@
 - **Physical Maintenance Across All Codecs (`maintenance_test.go`):**
   - `ValueLogGC` and `ValueLogRewriteOnline` across every value-log codec (`off`, `snappy`, `lz4`, `zstd`, `dict`, `auto`), plus dedicated `CompactIndex` (no-WAL positive control), `VacuumIndexOnline` catch-up under concurrent writers, and `RunBackgroundStorageCompactionOnce` admission subtests.
 
+### Wave 2
+- **F1 — Deep COW (`cow_btree`/`cow_ordered`) & PITR Backup/Restore (`cow_pitr_test.go`, `cow_unix_test.go`):**
+  - `TestCOWPressureEvictionFuzz`: asserts pressure-watermark COW generation rollover (`rollovers_total`) and drain handoff (`handoffs_total`) while a snapshot is pinned before explicit `Checkpoint()`, across `cow_btree` and `cow_ordered` on all 3 durability profiles.
+  - `TestCOWConcurrentRaceChaos`: concurrent `-race` writers, forward/reverse/snapshot readers, and `Checkpoint`/`ValueLogGC` on `cow_btree` and `cow_ordered` with shared-key linearizability (`verifySharedLinearizability`), unified full-map iterator parity, and `goleak.VerifyNone`.
+  - `TestCOWProcessKillSmoke` / `TestCOWProcessKillStress` (`//go:build linux || darwin`): real subprocess `SIGKILL` crash-reopen under tight COW pressure limits with double-reopen idempotence and post-recovery writes.
+  - `TestPITRBackupRestoreFuzz` & `TestPITRBackupRestoreFailClosed`: stateful `db.ExportPITRBackup` / `db.RestorePITRBackup` across intermediate rewind LSNs, `BaseLSN`, and latest LSN, plus fail-closed checks for non-empty targets (`ErrPITRTargetNotEmpty`), out-of-range LSNs (`ErrPITRTargetLSNOutOfRange`), and physical occupied-frame WAL truncation/corruption (`ErrPITRChecksumMismatch` / `ErrPITRCorruptWAL`).
+- **F2 — Stateful Collections & Index Fuzzer (`TreeDB/collections/storagefuzz_fuzz_test.go`, `FuzzStorageCollections`, `TestStorageCollectionsStress`):**
+  - Coverage-guided fuzzing over `collections` document inserts/updates/deletes, secondary indexes, unique constraints, text queries, column-shredded assets, checkpoints, compaction, and reopen parity against an in-memory reference model, backed by a checked-in seed corpus under `TreeDB/collections/testdata/fuzz/FuzzStorageCollections/`.
+- **F3 — `ENOSPC` / `EIO` Durability-Cut Fault Injection (`fault_inject_test.go`):**
+  - `TestStorageFaultInjectSmoke` / `TestStorageFaultInjectStress`: serialized `durabilitycut.Install` injection of `syscall.ENOSPC` and `syscall.EIO` across Command WAL append/sync, outer-leaf append, grouped `value_vlog` dependency sync, index sync, publication seal write, and meta write/sync boundaries across all 3 profiles and `cow_btree`. Verifies false-green guards, fail-closed error propagation, `ErrRecoveryRequired` post-meta poisoning, `HistoryOracle` reopen parity, post-recovery writes, and `goleak.VerifyNone`.
+- **F4 — Longer CI Fuzzing & Bare-Metal Qualification (`.github/workflows/ci-full-sweep.yml`):**
+  - Runs `FuzzStorageKV` (`-fuzztime=60s`), `FuzzStorageCollections` (`-fuzztime=30s`), and `TREEDB_STORAGEFUZZ_STRESS=1` across all Wave 1 + Wave 2 stress suites on `CI: Full Matrix Sweep`.
+
+## Real Production Bugs Caught
+
+- **`#6356`** (Wave 1): Durability/recovery edge cases uncovered by `storagefuzz` crash and KV parity harnesses.
+- **`#6450`** (Wave 2, fixed in `#6453`): Collections/storage defect surfaced during Wave 2 `FuzzStorageCollections` development and qualification.
+- **`#6492`** (Wave 2): Two real `TreeDB/caching` bugs surfaced by `CI: Full Matrix Sweep` stress runs.
+
 ## Running & Replaying Locally
 
 Always run with `GOWORK=off` from the repository root:
 
 ```sh
-# Fast PR smoke suite (includes checked-in FuzzStorageKV corpus)
+# Fast PR smoke suite (includes checked-in FuzzStorageKV corpus, COW, PITR, fault injection)
 GOWORK=off go test -trimpath -count=1 ./TreeDB/internal/storagefuzz
 
-# Concurrent -race + maintenance smoke
-GOWORK=off go test -trimpath -race -count=1 -run '^TestStorage(RaceSmoke|MaintenanceSmoke)' ./TreeDB/internal/storagefuzz
+# Concurrent -race + maintenance + COW/PITR/fault-injection smoke
+GOWORK=off go test -trimpath -race -count=1 -run '^TestStorage(RaceSmoke|MaintenanceSmoke|FaultInjectSmoke)|^Test(COW|PITR)' ./TreeDB/internal/storagefuzz
 
 # Replay a specific deterministic KV seed across all three profiles
 TREEDB_FUZZ_SEED=42 GOWORK=off go test -trimpath -count=1 -v -run '^TestStorageKVReplay$' ./TreeDB/internal/storagefuzz
 
-# Replay the 5 built-in f.Add seeds plus the 4 checked-in FuzzStorageKV corpus files (or one specific corpus hash)
+# Replay checked-in FuzzStorageKV and FuzzStorageCollections corpora
 GOWORK=off go test -trimpath -count=1 -run '^FuzzStorageKV$' ./TreeDB/internal/storagefuzz
-GOWORK=off go test -trimpath -count=1 -v -run '^FuzzStorageKV/<corpus_hash>$' ./TreeDB/internal/storagefuzz
+GOWORK=off go test -trimpath -count=1 -run '^FuzzStorageCollections$' ./TreeDB/collections
 
-# Run bounded coverage-guided native fuzzing
-GOWORK=off go test -trimpath -run '^$' -fuzz '^FuzzStorageKV$' -parallel=1 -fuzztime=90s -fuzzminimizetime=30s ./TreeDB/internal/storagefuzz
+# Run bounded coverage-guided native fuzzing (bare-metal qualification)
+GOWORK=off go test -trimpath -run '^$' -fuzz '^FuzzStorageKV$' -parallel=1 -fuzztime=60s -fuzzminimizetime=5s ./TreeDB/internal/storagefuzz
+GOWORK=off go test -trimpath -run '^$' -fuzz '^FuzzStorageCollections$' -parallel=1 -fuzztime=30s -fuzzminimizetime=5s ./TreeDB/collections
 ```
 
 ### Deep Stress Mode (`TREEDB_STORAGEFUZZ_STRESS=1`)
 
-Several tests gate deeper matrices behind `TREEDB_STORAGEFUZZ_STRESS=1` (`TestStorageCutMatrix`, `TestStorageProcessKill`, `TestStorageRaceStress`, `TestStorageMaintenanceStress`):
+Deeper matrices are gated behind `TREEDB_STORAGEFUZZ_STRESS=1` (`TestStorageCutMatrix`, `TestStorageProcessKill`, `TestStorageRaceStress`, `TestStorageMaintenanceStress`, `TestStorageFaultInjectStress`, `TestCOWPressureEvictionFuzz`, `TestCOWConcurrentRaceChaos`, `TestCOWProcessKillStress`, `TestPITRBackupRestoreFuzz`):
 
 ```sh
-TREEDB_STORAGEFUZZ_STRESS=1 GOWORK=off go test -trimpath -count=1 -run '^TestStorage(CutMatrix|ProcessKill|MaintenanceStress)$' ./TreeDB/internal/storagefuzz
-TREEDB_STORAGEFUZZ_STRESS=1 GOWORK=off go test -trimpath -race -count=1 -run '^TestStorageRaceStress$' ./TreeDB/internal/storagefuzz
+TREEDB_STORAGEFUZZ_STRESS=1 GOWORK=off go test -trimpath -count=1 -run '^TestStorage(CutMatrix|ProcessKill|MaintenanceStress|FaultInjectStress)$|^Test(COWPressureEvictionFuzz|COWProcessKillStress|PITRBackupRestoreFuzz)$' ./TreeDB/internal/storagefuzz
+TREEDB_STORAGEFUZZ_STRESS=1 GOWORK=off go test -trimpath -race -count=1 -run '^TestStorageRaceStress$|^TestCOWConcurrentRaceChaos$' ./TreeDB/internal/storagefuzz
 ```
 
-### Checked-In Fuzz Corpus
+### Checked-In Fuzz Corpora
 
-`TreeDB/internal/storagefuzz/testdata/fuzz/FuzzStorageKV/` contains compact, high-coverage Go fuzz corpus inputs generated by bare-metal `FuzzStorageKV` qualification. Every `go test ./TreeDB/internal/storagefuzz` run replays all checked-in corpus entries automatically as subtests of `FuzzStorageKV`.
+- `TreeDB/internal/storagefuzz/testdata/fuzz/FuzzStorageKV/` contains compact, high-coverage Go fuzz corpus inputs generated by bare-metal `FuzzStorageKV` qualification.
+- `TreeDB/collections/testdata/fuzz/FuzzStorageCollections/` contains checked-in Go fuzz corpus inputs for `FuzzStorageCollections`.
+- Every `go test` run replays all checked-in corpus entries automatically as subtests.
 
 ## GitHub Actions CI Coverage Matrix
 
@@ -58,13 +81,13 @@ All `storagefuzz` verification runs directly on GitHub Actions CI (no separate n
 
 | Workflow / Trigger | Platforms | What Runs |
 | --- | --- | --- |
-| **PR CI** (`.github/workflows/ci.yml`, Tier 1 surgical & `main_fast`) | Linux (`ubuntu-latest`); macOS/Windows when `TreeDB/internal/storagefuzz` itself is touched on OS-escalated paths | Automatically includes `./TreeDB/internal/storagefuzz` on Linux whenever core TreeDB storage or durability-testing paths change (`TestStorageKVSmoke`, `TestStorageKVReplay`, `TestStorageCutMatrixSmoke`, `TestStorageDamagedFormat`, `TestStorageProcessKillSmoke`, `TestStorageRaceSmoke`, `TestStorageMaintenanceSmoke`, and checked-in `FuzzStorageKV` corpus; hosted Linux smoke ~`11.4s`). Touching `TreeDB/internal/storagefuzz` on PRs also runs Linux `-race` (note `main_fast` skips touched-package `-race`). |
-| **Full Matrix Sweep** (`.github/workflows/ci-full-sweep.yml`, `[ci full]`, `ci:full` label, 8h schedule, `workflow_dispatch`) | Linux (`ubuntu-latest`), macOS (`macos-latest`), Windows (`windows-latest`) | Full `./TreeDB/internal/storagefuzz` package on Linux, macOS, Windows (shard 7), and Linux `-race` (`treedb-race`), plus `TREEDB_STORAGEFUZZ_STRESS=1` (`TestStorage(CutMatrix|ProcessKill)` + bounded `-fuzz '^FuzzStorageKV$' -fuzztime=10s` on `treedb-ubuntu` shard 1, and `TestStorageRaceStress` on `treedb-race` shard 1). |
+| **PR CI** (`.github/workflows/ci.yml`, Tier 1 surgical & `main_fast`) | Linux (`ubuntu-latest`); macOS/Windows when `TreeDB/internal/storagefuzz` itself is touched on OS-escalated paths | Automatically includes `./TreeDB/internal/storagefuzz` on Linux whenever core TreeDB storage or durability-testing paths change (all Wave 1 + Wave 2 smoke tests and checked-in `FuzzStorageKV` corpus). Touching `TreeDB/internal/storagefuzz` on PRs also runs Linux `-race`. |
+| **Full Matrix Sweep** (`.github/workflows/ci-full-sweep.yml`, `[ci full]`, `ci:full` label, 8h schedule, `workflow_dispatch`) | Linux (`ubuntu-latest`), macOS (`macos-latest`), Windows (`windows-latest`) | Full `./TreeDB/internal/storagefuzz` package on Linux, macOS, Windows (shard 7), and Linux `-race` (`treedb-race`), plus `TREEDB_STORAGEFUZZ_STRESS=1` (`TestStorage(CutMatrix|ProcessKill|MaintenanceStress|FaultInjectStress)`, `Test(COWPressureEvictionFuzz|COWProcessKillStress|PITRBackupRestoreFuzz)`, `TestStorageCollectionsStress`, `-fuzz '^FuzzStorageKV$' -fuzztime=60s`, and `-fuzz '^FuzzStorageCollections$' -fuzztime=30s` on `treedb-ubuntu` shard 1; `TestStorageRaceStress` + `TestCOWConcurrentRaceChaos` on `treedb-race` shard 1). |
 
 ## Platform Notes
 
 - **Windows (`ErrVacuumUnsupported` & parent-dir barriers):**
-  - `VacuumIndexOnline` is unsupported on Windows; `maintenance_test.go` and `race_test.go` explicitly assert `errors.Is(err, treedbdb.ErrVacuumUnsupported)` rather than silently ignoring errors.
+  - `VacuumIndexOnline` is unsupported on Windows; `maintenance_test.go` and `race_test.go` explicitly assert `errors.Is(err, treedbdb.ErrVacuumUnsupported)` rather than silently ignoring errors, and `runBackgroundStorageCompactionAdmission` seals value-log segments across a reopen so real value-log compaction work runs on Windows as well as Unix.
   - Modeled generic parent-directory barriers (`runModeledStableChildFreshRoot` in `crash_test.go`) skip on Windows because Windows does not support POSIX directory-fsync barrier modeling.
 - **Unix-Only `SIGKILL` Crash Tests (`//go:build linux || darwin`):**
-  - `crash_unix_test.go` (`TestStorageProcessKillSmoke`, `TestStorageProcessKill`, `TestStorageProcessKillHelper`) is guarded by `//go:build linux || darwin` and exercises real `syscall.SIGKILL` process termination on Linux and macOS runners.
+  - `crash_unix_test.go` (`TestStorageProcessKillSmoke`, `TestStorageProcessKill`, `TestStorageProcessKillHelper`) and `cow_unix_test.go` (`TestCOWProcessKillSmoke`, `TestCOWProcessKillStress`, `TestCOWProcessKillHelper`) are guarded by `//go:build linux || darwin` and exercise real `syscall.SIGKILL` process termination on Linux and macOS runners.

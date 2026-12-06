@@ -207,9 +207,45 @@ class TestWorkflowYAMLContracts(unittest.TestCase):
         self.assertIsNotNone(fuzz_step, "missing storagefuzz native fuzz/stress step in treedb-ubuntu")
         self.assertEqual(str(fuzz_step.get("if", "")), "${{ runner.os == 'Linux' && matrix.shard == 1 }}")
         self.assertEqual(str((fuzz_step.get("env") or {}).get("TREEDB_STORAGEFUZZ_STRESS", "")), "1")
-        self.assertIn("TestStorage(CutMatrix|ProcessKill)", str(fuzz_step.get("run", "")))
-        self.assertIn("-fuzz '^FuzzStorageKV$'", str(fuzz_step.get("run", "")))
-        self.assertIn("-fuzztime=10s", str(fuzz_step.get("run", "")))
+        fuzz_lines = [line.strip() for line in str(fuzz_step.get("run", "")).splitlines() if line.strip()]
+        self.assertTrue(
+            any(
+                line.startswith("go test ")
+                and "./internal/storagefuzz" in line
+                and "-run '^TestStorage(CutMatrix|ProcessKill|MaintenanceStress|FaultInjectStress)$|^Test(COWPressureEvictionFuzz|COWProcessKillStress|PITRBackupRestoreFuzz)$'" in line
+                for line in fuzz_lines
+            ),
+            f"missing storagefuzz stress command in treedb-ubuntu: {fuzz_lines}",
+        )
+        self.assertTrue(
+            any(
+                line.startswith("go test ")
+                and "./collections" in line
+                and "-run '^TestStorageCollectionsStress$'" in line
+                for line in fuzz_lines
+            ),
+            f"missing collections stress command in treedb-ubuntu: {fuzz_lines}",
+        )
+        self.assertTrue(
+            any(
+                line.startswith("go test ")
+                and "./internal/storagefuzz" in line
+                and "-fuzz '^FuzzStorageKV$'" in line
+                and "-fuzztime=60s" in line
+                for line in fuzz_lines
+            ),
+            f"missing 60s FuzzStorageKV command in treedb-ubuntu: {fuzz_lines}",
+        )
+        self.assertTrue(
+            any(
+                line.startswith("go test ")
+                and "./collections" in line
+                and "-fuzz '^FuzzStorageCollections$'" in line
+                and "-fuzztime=30s" in line
+                for line in fuzz_lines
+            ),
+            f"missing 30s FuzzStorageCollections command in treedb-ubuntu: {fuzz_lines}",
+        )
 
         race_steps = doc["jobs"]["treedb-race"]["steps"]
         race_stress_step = next(
@@ -219,7 +255,17 @@ class TestWorkflowYAMLContracts(unittest.TestCase):
         self.assertIsNotNone(race_stress_step, "missing storagefuzz -race stress step in treedb-race")
         self.assertEqual(str(race_stress_step.get("if", "")), "${{ matrix.shard == 1 }}")
         self.assertEqual(str((race_stress_step.get("env") or {}).get("TREEDB_STORAGEFUZZ_STRESS", "")), "1")
-        self.assertIn("TestStorageRaceStress", str(race_stress_step.get("run", "")))
+        race_lines = [line.strip() for line in str(race_stress_step.get("run", "")).splitlines() if line.strip()]
+        self.assertTrue(
+            any(
+                line.startswith("go test ")
+                and "-race" in line
+                and "./internal/storagefuzz" in line
+                and "-run '^TestStorageRaceStress$|^TestCOWConcurrentRaceChaos$'" in line
+                for line in race_lines
+            ),
+            f"missing storagefuzz -race stress command in treedb-race: {race_lines}",
+        )
         # No non-matrix job in ci-full-sweep.yml may reference matrix.*
         for job_name, job in doc["jobs"].items():
             if isinstance(job, dict) and "strategy" not in job:
