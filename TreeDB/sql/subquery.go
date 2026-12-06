@@ -1075,7 +1075,7 @@ func (ec *extendedExecCtx) loadCollectionToMemTable(col *collections.Collection,
 	if ec.opts.MaxScanDocs > 0 && ec.opts.MaxScanDocs < int64(math.MaxInt) {
 		scanLimit = int(ec.opts.MaxScanDocs)
 	}
-	truncated, err := col.ScanDocumentsFunc(scanLimit, func(rec collections.DocumentRecord) (bool, error) {
+	truncated, err := col.ScanBorrowedDocumentsRangeFuncContext(ec.ctx, collections.PrimaryKeyRangeScanOptions{}, scanLimit, func(rec collections.BorrowedDocumentRecord) (bool, error) {
 		if err := ec.ctx.Err(); err != nil {
 			return false, err
 		}
@@ -1222,13 +1222,19 @@ func (ec *extendedExecCtx) execMemJoin(
 		leftKeyPath, rightKeyPath = j.RightField, j.LeftField
 	}
 
-	leftSlot := left.resolveSlot(leftKeyPath)
-	rightSlot := right.resolveSlot(rightKeyPath)
-	if leftSlot < 0 {
+	if leftKeyPath == "" {
 		return nil, fmt.Errorf("%w: unknown join column %q", ErrSyntax, leftKeyPath)
 	}
-	if rightSlot < 0 {
+	if rightKeyPath == "" {
 		return nil, fmt.Errorf("%w: unknown join column %q", ErrSyntax, rightKeyPath)
+	}
+	leftKeyCE, err := compileMemExpr(&IdentExpr{Parts: strings.Split(leftKeyPath, ".")}, left, ec.params)
+	if err != nil {
+		return nil, err
+	}
+	rightKeyCE, err := compileMemExpr(&IdentExpr{Parts: strings.Split(rightKeyPath, ".")}, right, ec.params)
+	if err != nil {
+		return nil, err
 	}
 
 	// Build combined column index.
@@ -1269,9 +1275,14 @@ func (ec *extendedExecCtx) execMemJoin(
 	}
 
 	// Hash build on right table (skipping NULL join keys).
+	rightKeys := make([]query.Value, len(right.rows))
 	hashBuckets := make(map[uint64][]int, len(right.rows))
 	for rIdx, rRow := range right.rows {
-		kv := rRow[rightSlot]
+		kv, err := rightKeyCE.eval(rRow)
+		if err != nil {
+			return nil, err
+		}
+		rightKeys[rIdx] = kv
 		if kv.IsNullOrMissing() {
 			continue
 		}
@@ -1294,12 +1305,15 @@ func (ec *extendedExecCtx) execMemJoin(
 	}
 
 	for _, lRow := range left.rows {
-		kv := lRow[leftSlot]
+		kv, err := leftKeyCE.eval(lRow)
+		if err != nil {
+			return nil, err
+		}
 		matched := false
 		if !kv.IsNullOrMissing() {
 			h := query.HashValue(kv)
 			for _, rIdx := range hashBuckets[h] {
-				rv := right.rows[rIdx][rightSlot]
+				rv := rightKeys[rIdx]
 				if cmp, ok := query.CompareValues(kv, rv, query.NullSemanticsSQL); ok && cmp == 0 {
 					matched = true
 					matchedRight[rIdx] = true
@@ -1925,6 +1939,25 @@ func containsNonWindowAggregate(e Expr) bool {
 	}
 	switch n := e.(type) {
 	case *WindowExpr:
+		if n.Func != nil {
+			for _, a := range n.Func.Args {
+				if containsNonWindowAggregate(a) {
+					return true
+				}
+			}
+		}
+		if n.Over != nil {
+			for _, p := range n.Over.PartitionBy {
+				if containsNonWindowAggregate(p) {
+					return true
+				}
+			}
+			for _, o := range n.Over.OrderBy {
+				if containsNonWindowAggregate(o.Expr) {
+					return true
+				}
+			}
+		}
 		return false
 	case *FuncExpr:
 		switch n.Name {
@@ -1943,7 +1976,17 @@ func containsNonWindowAggregate(e Expr) bool {
 	case *BetweenExpr:
 		return containsNonWindowAggregate(n.Child) || containsNonWindowAggregate(n.Low) || containsNonWindowAggregate(n.High)
 	case *InExpr:
-		return containsNonWindowAggregate(n.Child)
+		if containsNonWindowAggregate(n.Child) {
+			return true
+		}
+		for _, item := range n.List {
+			if containsNonWindowAggregate(item) {
+				return true
+			}
+		}
+		return false
+	case *JSONPathExpr:
+		return containsNonWindowAggregate(n.Target)
 	case *LikeExpr:
 		return containsNonWindowAggregate(n.Child) || containsNonWindowAggregate(n.Pattern)
 	case *CastExpr:

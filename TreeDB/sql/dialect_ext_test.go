@@ -2387,3 +2387,153 @@ func TestRound5CodexFixes(t *testing.T) {
 		}
 	})
 }
+
+func TestSQLDialect_Round6Regressions(t *testing.T) {
+	t.Run("RLSProtectedSchemalessWindow", func(t *testing.T) {
+		mgr, cleanup := openTestManager(t)
+		defer cleanup()
+		db := tdbsql.OpenDB(mgr)
+		defer func() { _ = db.Close() }()
+
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{Name: "rls_docs"}); err != nil {
+			t.Fatalf("CreateCollection: %v", err)
+		}
+		col, err := mgr.OpenCollection("rls_docs")
+		if err != nil {
+			t.Fatalf("OpenCollection: %v", err)
+		}
+		if _, err := col.Insert([]byte("d1"), []byte(`{"tenant_id":"tenant-a","val":10}`)); err != nil {
+			t.Fatalf("Insert d1: %v", err)
+		}
+		if _, err := col.Insert([]byte("d2"), []byte(`{"tenant_id":"tenant-b","val":20}`)); err != nil {
+			t.Fatalf("Insert d2: %v", err)
+		}
+		col.SetRLSPolicy(collections.RLSPolicy{Enabled: true, TenantField: "tenant_id"})
+
+		// Without principal, extended query must still fail closed.
+		if _, err := db.QueryContext(context.Background(), `SELECT _id, ROW_NUMBER() OVER () FROM rls_docs`); !errors.Is(err, collections.ErrRLSMissingPrincipal) {
+			t.Fatalf("QueryContext(no principal) err=%v, want ErrRLSMissingPrincipal", err)
+		}
+
+		// With authorized principal, extended window query must succeed and return only tenant-a rows.
+		ctxA := collections.WithPrincipal(context.Background(), collections.Principal{
+			TenantID:  "tenant-a",
+			SubjectID: "u1",
+		})
+		rows, err := db.QueryContext(ctxA, `SELECT _id, ROW_NUMBER() OVER () FROM rls_docs`)
+		if err != nil {
+			t.Fatalf("QueryContext(tenant-a): %v", err)
+		}
+		defer func() { _ = rows.Close() }()
+		var ids []string
+		var rns []int64
+		for rows.Next() {
+			var id string
+			var rn int64
+			if err := rows.Scan(&id, &rn); err != nil {
+				t.Fatalf("Scan: %v", err)
+			}
+			ids = append(ids, id)
+			rns = append(rns, rn)
+		}
+		if err := rows.Err(); err != nil {
+			t.Fatalf("rows.Err: %v", err)
+		}
+		if len(ids) != 1 || ids[0] != "d1" || rns[0] != 1 {
+			t.Fatalf("RLS window query got ids=%v rns=%v, want [d1] [1]", ids, rns)
+		}
+	})
+
+	t.Run("NestedDocumentPathJoinKey", func(t *testing.T) {
+		mgr, cleanup := openTestManager(t)
+		defer cleanup()
+		db := tdbsql.OpenDB(mgr)
+		defer func() { _ = db.Close() }()
+
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{Name: "nested_docs"}); err != nil {
+			t.Fatalf("CreateCollection: %v", err)
+		}
+		col, err := mgr.OpenCollection("nested_docs")
+		if err != nil {
+			t.Fatalf("OpenCollection: %v", err)
+		}
+		for _, rec := range []struct {
+			id  string
+			doc string
+		}{
+			{"d1", `{"nested":{"x":10}}`},
+			{"d2", `{"nested":{"x":10}}`},
+			{"d3", `{"nested":{"x":20}}`},
+			{"d4", `{"other":1}`},
+		} {
+			if _, err := col.Insert([]byte(rec.id), []byte(rec.doc)); err != nil {
+				t.Fatalf("Insert %s: %v", rec.id, err)
+			}
+		}
+
+		rows, err := db.Query(`SELECT a._id, b._id, ROW_NUMBER() OVER (ORDER BY a._id, b._id) FROM nested_docs a JOIN nested_docs b ON a.nested.x = b.nested.x ORDER BY a._id, b._id`)
+		if err != nil {
+			t.Fatalf("nested path join query: %v", err)
+		}
+		defer func() { _ = rows.Close() }()
+		var got []string
+		for rows.Next() {
+			var aID, bID string
+			var rn int64
+			if err := rows.Scan(&aID, &bID, &rn); err != nil {
+				t.Fatalf("Scan: %v", err)
+			}
+			got = append(got, fmt.Sprintf("%s:%s:%d", aID, bID, rn))
+		}
+		if err := rows.Err(); err != nil {
+			t.Fatalf("rows.Err: %v", err)
+		}
+		want := []string{"d1:d1:1", "d1:d2:2", "d2:d1:3", "d2:d2:4", "d3:d3:5"}
+		if strings.Join(got, ",") != strings.Join(want, ",") {
+			t.Fatalf("nested path join got %v, want %v", got, want)
+		}
+	})
+
+	t.Run("ScalarAggregateInsideWindowArg", func(t *testing.T) {
+		mgr, cleanup := openTestManager(t)
+		defer cleanup()
+		db := tdbsql.OpenDB(mgr)
+		defer func() { _ = db.Close() }()
+
+		if _, err := db.Exec(`CREATE TABLE t_win_agg (id INT PRIMARY KEY, grp TEXT, val INT)`); err != nil {
+			t.Fatalf("CREATE TABLE: %v", err)
+		}
+		if _, err := db.Exec(`INSERT INTO t_win_agg (id, grp, val) VALUES (1, 'a', 10), (2, 'b', 20)`); err != nil {
+			t.Fatalf("INSERT: %v", err)
+		}
+
+		var total int64
+		if err := db.QueryRow(`SELECT SUM(COUNT(*)) OVER () FROM t_win_agg`).Scan(&total); err != nil {
+			t.Fatalf("SELECT SUM(COUNT(*)) OVER (): %v", err)
+		}
+		if total != 2 {
+			t.Fatalf("SUM(COUNT(*)) OVER () got %d, want 2", total)
+		}
+
+		rows, err := db.Query(`SELECT grp, SUM(COUNT(*)) OVER () FROM t_win_agg GROUP BY grp ORDER BY grp`)
+		if err != nil {
+			t.Fatalf("grouped SUM(COUNT(*)) OVER (): %v", err)
+		}
+		defer func() { _ = rows.Close() }()
+		var got []string
+		for rows.Next() {
+			var grp string
+			var s int64
+			if err := rows.Scan(&grp, &s); err != nil {
+				t.Fatalf("Scan: %v", err)
+			}
+			got = append(got, fmt.Sprintf("%s:%d", grp, s))
+		}
+		if err := rows.Err(); err != nil {
+			t.Fatalf("rows.Err: %v", err)
+		}
+		if strings.Join(got, ",") != "a:2,b:2" {
+			t.Fatalf("grouped SUM(COUNT(*)) OVER () got %v, want [a:2 b:2]", got)
+		}
+	})
+}
