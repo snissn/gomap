@@ -229,6 +229,122 @@ func TestFP8E4M3DotAndL2ParityAcrossLengths(t *testing.T) {
 	}
 }
 
+func TestFP8E4M3SIMD256CodepointParity(t *testing.T) {
+	// 1. Exhaustive per-codepoint check across all 256 FP8 E4M3FN byte values
+	// placed in every lane position 0..7 of an 8-element vector (exercising both
+	// 8-wide AVX2 and 4-wide NEON SIMD paths).
+	var a0, a1, a2, a3 [8]byte
+	var b [8]float32
+	for code := 0; code < 256; code++ {
+		c := byte(code)
+		want := fp8E4M3ToFloat64LUT[c]
+		isNaN := math.IsNaN(want)
+		for lane := 0; lane < 8; lane++ {
+			a0, a1, a2, a3 = [8]byte{}, [8]byte{}, [8]byte{}, [8]byte{}
+			b = [8]float32{}
+			a0[lane] = c
+			a1[lane] = c
+			a2[lane] = c
+			a3[lane] = c
+			b[lane] = 1.0
+
+			gotDot := DotFP8E4M3Float32(a0[:], b[:])
+			gotL2 := L2SquaredFP8E4M3Float32(a0[:], 1.5, b[:])
+			gotDot4 := DotFP8E4M3Float32Batch4(a0[:], a1[:], a2[:], a3[:], b[:])
+			gotL24 := L2SquaredFP8E4M3Float32Batch4(a0[:], a1[:], a2[:], a3[:], 1.5, 2.0, 0.5, 0.25, b[:])
+
+			wantL2 := (1.5*want - 1.0) * (1.5*want - 1.0)
+			if isNaN {
+				if !math.IsNaN(gotDot) {
+					t.Fatalf("code=0x%02x lane=%d Dot=%v want NaN", c, lane, gotDot)
+				}
+				if !math.IsNaN(gotL2) {
+					t.Fatalf("code=0x%02x lane=%d L2=%v want NaN", c, lane, gotL2)
+				}
+				for k := 0; k < 4; k++ {
+					if !math.IsNaN(gotDot4[k]) {
+						t.Fatalf("code=0x%02x lane=%d DotBatch4[%d]=%v want NaN", c, lane, k, gotDot4[k])
+					}
+					if !math.IsNaN(gotL24[k]) {
+						t.Fatalf("code=0x%02x lane=%d L2Batch4[%d]=%v want NaN", c, lane, k, gotL24[k])
+					}
+				}
+				continue
+			}
+
+			if gotDot != want {
+				t.Fatalf("code=0x%02x lane=%d Dot got=%g want=%g", c, lane, gotDot, want)
+			}
+			if !fp8ApproxEqual(gotL2, wantL2, 1e-12) {
+				t.Fatalf("code=0x%02x lane=%d L2 got=%g want=%g", c, lane, gotL2, wantL2)
+			}
+			scales := [4]float64{1.5, 2.0, 0.5, 0.25}
+			for k := 0; k < 4; k++ {
+				if gotDot4[k] != want {
+					t.Fatalf("code=0x%02x lane=%d DotBatch4[%d] got=%g want=%g", c, lane, k, gotDot4[k], want)
+				}
+				wk := (scales[k]*want - 1.0) * (scales[k]*want - 1.0)
+				if !fp8ApproxEqual(gotL24[k], wk, 1e-12) {
+					t.Fatalf("code=0x%02x lane=%d L2Batch4[%d] got=%g want=%g", c, lane, k, gotL24[k], wk)
+				}
+			}
+		}
+	}
+
+	// 2. Multi-length SIMD vs scalar LUT reference parity across all 254 finite
+	// codepoints cycling through each vector.
+	finiteCodes := make([]byte, 0, 254)
+	for code := 0; code < 256; code++ {
+		if (code & 0x7f) != 0x7f {
+			finiteCodes = append(finiteCodes, byte(code))
+		}
+	}
+	dimsList := []int{0, 1, 3, 7, 8, 15, 16, 31, 32, 64, 128, 768, 1536}
+	rng := rand.New(rand.NewSource(652803))
+	for _, n := range dimsList {
+		v0 := make([]byte, n)
+		v1 := make([]byte, n)
+		v2 := make([]byte, n)
+		v3 := make([]byte, n)
+		q := make([]float32, n)
+		for i := 0; i < n; i++ {
+			v0[i] = finiteCodes[i%len(finiteCodes)]
+			v1[i] = finiteCodes[(i+37)%len(finiteCodes)]
+			v2[i] = finiteCodes[(i+113)%len(finiteCodes)]
+			v3[i] = finiteCodes[(i+197)%len(finiteCodes)]
+			q[i] = rng.Float32()*4 - 2
+		}
+
+		gotDot := DotFP8E4M3Float32(v0, q)
+		wantDot := dotFP8E4M3Float32Scalar(v0, q)
+		if !fp8ApproxEqual(gotDot, wantDot, 1e-10) {
+			t.Fatalf("dim=%d Dot SIMD=%g scalar=%g", n, gotDot, wantDot)
+		}
+
+		gotL2 := L2SquaredFP8E4M3Float32(v0, 0.375, q)
+		wantL2 := l2SquaredFP8E4M3Float32Scalar(v0, 0.375, q)
+		if !fp8ApproxEqual(gotL2, wantL2, 1e-10) {
+			t.Fatalf("dim=%d L2 SIMD=%g scalar=%g", n, gotL2, wantL2)
+		}
+
+		gotDot4 := DotFP8E4M3Float32Batch4(v0, v1, v2, v3, q)
+		wantDot4 := dotFP8E4M3Float32Batch4Scalar(v0, v1, v2, v3, q)
+		for k := 0; k < 4; k++ {
+			if !fp8ApproxEqual(gotDot4[k], wantDot4[k], 1e-10) {
+				t.Fatalf("dim=%d DotBatch4[%d] SIMD=%g scalar=%g", n, k, gotDot4[k], wantDot4[k])
+			}
+		}
+
+		gotL24 := L2SquaredFP8E4M3Float32Batch4(v0, v1, v2, v3, 0.375, 1.25, 0.05, 7.5, q)
+		wantL24 := l2SquaredFP8E4M3Float32Batch4Scalar(v0, v1, v2, v3, 0.375, 1.25, 0.05, 7.5, q)
+		for k := 0; k < 4; k++ {
+			if !fp8ApproxEqual(gotL24[k], wantL24[k], 1e-10) {
+				t.Fatalf("dim=%d L2Batch4[%d] SIMD=%g scalar=%g", n, k, gotL24[k], wantL24[k])
+			}
+		}
+	}
+}
+
 func TestFP8E4M3ZeroAllocs(t *testing.T) {
 	const dims = 768
 	rng := rand.New(rand.NewSource(652802))
@@ -352,6 +468,38 @@ func BenchmarkL2SquaredFP8E4M3Float32(b *testing.B) {
 				sink += L2SquaredFP8E4M3Float32(code, scale, q)
 			}
 			fp8BenchSinkF64 = sink
+		})
+	}
+}
+
+func BenchmarkL2SquaredFP8E4M3Float32Batch4(b *testing.B) {
+	for _, dims := range []int{128, 768, 1536} {
+		b.Run(fmt.Sprintf("dim=%d", dims), func(b *testing.B) {
+			rng := rand.New(rand.NewSource(int64(dims + 3)))
+			q := make([]float32, dims)
+			codes := [4][]byte{make([]byte, dims), make([]byte, dims), make([]byte, dims), make([]byte, dims)}
+			var scales [4]float64
+			tmp := make([]float32, dims)
+			for i := range q {
+				q[i] = rng.Float32()*2 - 1
+			}
+			for j := 0; j < 4; j++ {
+				for i := range tmp {
+					tmp[i] = rng.Float32()*2 - 1
+				}
+				scales[j] = float64(Float32ToFP8E4M3Scaled(codes[j], tmp))
+			}
+			b.ReportAllocs()
+			b.ResetTimer()
+			var sink [4]float64
+			for i := 0; i < b.N; i++ {
+				r := L2SquaredFP8E4M3Float32Batch4(codes[0], codes[1], codes[2], codes[3], scales[0], scales[1], scales[2], scales[3], q)
+				sink[0] += r[0]
+				sink[1] += r[1]
+				sink[2] += r[2]
+				sink[3] += r[3]
+			}
+			fp8BenchSinkArr4 = sink
 		})
 	}
 }

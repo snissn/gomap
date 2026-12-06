@@ -180,8 +180,7 @@ func FP8E4M3ToFloat32(dst []float32, src []byte) {
 }
 
 // DotFP8E4M3Float32 computes the FP64-accumulated dot product of an OCP FP8
-// E4M3FN vector a and an IEEE-754 float32 vector b using the L1-resident decode
-// LUT. Panics if len(a) != len(b).
+// E4M3FN vector a and an IEEE-754 float32 vector b. Panics if len(a) != len(b).
 func DotFP8E4M3Float32(a []byte, b []float32) float64 {
 	n := len(a)
 	if n != len(b) {
@@ -190,6 +189,11 @@ func DotFP8E4M3Float32(a []byte, b []float32) float64 {
 	if n == 0 {
 		return 0
 	}
+	return dotFP8E4M3Float32(a, b)
+}
+
+func dotFP8E4M3Float32Scalar(a []byte, b []float32) float64 {
+	n := len(a)
 	lut := &fp8E4M3ToFloat64LUT
 	var s0, s1, s2, s3 float64
 	i := 0
@@ -212,7 +216,7 @@ func DotFP8E4M3Float32(a []byte, b []float32) float64 {
 }
 
 // L2SquaredFP8E4M3Float32 computes sum((scale*lut[a[i]] - float64(b[i]))^2) in
-// FP64 using the L1-resident decode LUT. Panics if len(a) != len(b).
+// FP64. Panics if len(a) != len(b).
 func L2SquaredFP8E4M3Float32(a []byte, scale float64, b []float32) float64 {
 	n := len(a)
 	if n != len(b) {
@@ -221,6 +225,11 @@ func L2SquaredFP8E4M3Float32(a []byte, scale float64, b []float32) float64 {
 	if n == 0 {
 		return 0
 	}
+	return l2SquaredFP8E4M3Float32(a, scale, b)
+}
+
+func l2SquaredFP8E4M3Float32Scalar(a []byte, scale float64, b []float32) float64 {
+	n := len(a)
 	lut := &fp8E4M3ToFloat64LUT
 	var s0, s1, s2, s3 float64
 	i := 0
@@ -261,6 +270,11 @@ func DotFP8E4M3Float32Batch4(a0, a1, a2, a3 []byte, b []float32) [4]float64 {
 	if n == 0 {
 		return [4]float64{}
 	}
+	return dotFP8E4M3Float32Batch4(a0, a1, a2, a3, b)
+}
+
+func dotFP8E4M3Float32Batch4Scalar(a0, a1, a2, a3 []byte, b []float32) [4]float64 {
+	n := len(b)
 	lut := &fp8E4M3ToFloat64LUT
 	var sum0, sum1, sum2, sum3 float64
 	i := 0
@@ -302,6 +316,11 @@ func L2SquaredFP8E4M3Float32Batch4(a0, a1, a2, a3 []byte, s0, s1, s2, s3 float64
 	if n == 0 {
 		return [4]float64{}
 	}
+	return l2SquaredFP8E4M3Float32Batch4(a0, a1, a2, a3, s0, s1, s2, s3, b)
+}
+
+func l2SquaredFP8E4M3Float32Batch4Scalar(a0, a1, a2, a3 []byte, s0, s1, s2, s3 float64, b []float32) [4]float64 {
+	n := len(b)
 	lut := &fp8E4M3ToFloat64LUT
 	var sum0, sum1, sum2, sum3 float64
 	i := 0
