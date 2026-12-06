@@ -22,8 +22,15 @@ const reservedViewsCollection = "_treedb_sql_views"
 var alterTempSeq atomic.Uint64
 
 type tableLockKey struct {
-	mgr   *collections.CollectionManager
+	dbID  any
 	table string
+}
+
+func makeTableLockKey(mgr *collections.CollectionManager, table string) tableLockKey {
+	return tableLockKey{
+		dbID:  mgr.BackendIdentity(),
+		table: table,
+	}
 }
 
 type ctxRWMutex struct {
@@ -172,7 +179,7 @@ func acquireTableLock(ctx context.Context, mgr *collections.CollectionManager, t
 	if mgr == nil || table == "" {
 		return func() {}, nil
 	}
-	key := tableLockKey{mgr: mgr, table: table}
+	key := makeTableLockKey(mgr, table)
 	sqlTableLockMu.Lock()
 	entry := sqlTableLocks[key]
 	if entry == nil {
@@ -978,7 +985,7 @@ func execCreateTable(ctx context.Context, mgr *collections.CollectionManager, st
 		}
 	}
 
-	key := tableLockKey{mgr: mgr, table: stmt.Name}
+	key := makeTableLockKey(mgr, stmt.Name)
 	tempTableOwnerMu.Lock()
 	if stmt.Temporary && tempOwnerOut != nil {
 		token := nextTempOwnerSeq.Add(1)
@@ -1016,7 +1023,7 @@ func ExecDropTable(ctx context.Context, mgr *collections.CollectionManager, stmt
 	}
 	if dropped {
 		tempTableOwnerMu.Lock()
-		delete(tempTableOwners, tableLockKey{mgr: mgr, table: stmt.Name})
+		delete(tempTableOwners, makeTableLockKey(mgr, stmt.Name))
 		tempTableOwnerMu.Unlock()
 	}
 	if !dropped && !stmt.IfExists {
@@ -1042,7 +1049,7 @@ func execDropOwnedTempTable(ctx context.Context, mgr *collections.CollectionMana
 	}
 	defer unlock()
 
-	key := tableLockKey{mgr: mgr, table: name}
+	key := makeTableLockKey(mgr, name)
 	tempTableOwnerMu.Lock()
 	curToken, ok := tempTableOwners[key]
 	if !ok || curToken != ownerToken {

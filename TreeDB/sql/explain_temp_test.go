@@ -9,6 +9,8 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/snissn/gomap/TreeDB/collections"
+	backenddb "github.com/snissn/gomap/TreeDB/db"
 	tdbsql "github.com/snissn/gomap/TreeDB/sql"
 )
 
@@ -729,5 +731,114 @@ func TestExplainAnalyzePostProcessingDistinctLimit(t *testing.T) {
 	}
 	if err := tx.Commit(); err != nil {
 		t.Fatalf("Commit: %v", err)
+	}
+}
+
+func TestCreateTempTableSiblingManagersOwnershipSafety(t *testing.T) {
+	dir := t.TempDir()
+	backend, err := backenddb.Open(backenddb.Options{Dir: dir})
+	if err != nil {
+		t.Fatalf("open backend db: %v", err)
+	}
+	defer func() { _ = backend.Close() }()
+
+	mgrA := collections.NewCollectionManager(backend)
+	defer func() { _ = mgrA.Close() }()
+	mgrB := collections.NewCollectionManager(backend)
+	defer func() { _ = mgrB.Close() }()
+
+	dbA := stdsql.OpenDB(tdbsql.NewConnector(mgrA))
+	defer dbA.Close()
+	dbA.SetMaxIdleConns(0)
+
+	dbB := stdsql.OpenDB(tdbsql.NewConnector(mgrB))
+	defer dbB.Close()
+	dbB.SetMaxIdleConns(0)
+
+	ctx := context.Background()
+
+	// Scenario 1: Sibling manager A creates temp table, sibling manager B drops it
+	// and recreates it as a permanent table. Closing A's connection must NOT drop B's table.
+	connA, err := dbA.Conn(ctx)
+	if err != nil {
+		t.Fatalf("dbA.Conn: %v", err)
+	}
+	connB, err := dbB.Conn(ctx)
+	if err != nil {
+		_ = connA.Close()
+		t.Fatalf("dbB.Conn: %v", err)
+	}
+
+	if _, err := connA.ExecContext(ctx, `CREATE TEMP TABLE sibling_t (id INT PRIMARY KEY, v TEXT)`); err != nil {
+		t.Fatalf("connA CREATE TEMP TABLE: %v", err)
+	}
+	if _, err := connB.ExecContext(ctx, `DROP TABLE sibling_t`); err != nil {
+		t.Fatalf("connB DROP TABLE: %v", err)
+	}
+	if _, err := connB.ExecContext(ctx, `CREATE TABLE sibling_t (id INT PRIMARY KEY, v TEXT)`); err != nil {
+		t.Fatalf("connB CREATE permanent TABLE: %v", err)
+	}
+	if _, err := connB.ExecContext(ctx, `INSERT INTO sibling_t (id, v) VALUES (1, 'from_sibling_B')`); err != nil {
+		t.Fatalf("connB INSERT: %v", err)
+	}
+
+	if err := connA.Close(); err != nil {
+		t.Fatalf("connA.Close: %v", err)
+	}
+
+	var got string
+	if err := connB.QueryRowContext(ctx, `SELECT v FROM sibling_t WHERE id = 1`).Scan(&got); err != nil {
+		t.Fatalf("permanent sibling_t should survive sibling connA.Close: %v", err)
+	}
+	if got != "from_sibling_B" {
+		t.Fatalf("sibling_t v = %q, want %q", got, "from_sibling_B")
+	}
+	if err := connB.Close(); err != nil {
+		t.Fatalf("connB.Close: %v", err)
+	}
+
+	// Scenario 2: Sibling manager A creates temp table, sibling manager B drops it
+	// and creates its own temp table with the same name. Closing A must NOT drop B's
+	// temp table; closing B MUST drop it.
+	connA2, err := dbA.Conn(ctx)
+	if err != nil {
+		t.Fatalf("dbA.Conn 2: %v", err)
+	}
+	connB2, err := dbB.Conn(ctx)
+	if err != nil {
+		_ = connA2.Close()
+		t.Fatalf("dbB.Conn 2: %v", err)
+	}
+
+	if _, err := connA2.ExecContext(ctx, `CREATE TEMP TABLE sibling_t2 (id INT PRIMARY KEY)`); err != nil {
+		t.Fatalf("connA2 CREATE TEMP TABLE: %v", err)
+	}
+	if _, err := connB2.ExecContext(ctx, `DROP TABLE sibling_t2`); err != nil {
+		t.Fatalf("connB2 DROP TABLE: %v", err)
+	}
+	if _, err := connB2.ExecContext(ctx, `CREATE TEMP TABLE sibling_t2 (id INT PRIMARY KEY)`); err != nil {
+		t.Fatalf("connB2 CREATE TEMP TABLE: %v", err)
+	}
+	if _, err := connB2.ExecContext(ctx, `INSERT INTO sibling_t2 (id) VALUES (77)`); err != nil {
+		t.Fatalf("connB2 INSERT: %v", err)
+	}
+
+	if err := connA2.Close(); err != nil {
+		t.Fatalf("connA2.Close: %v", err)
+	}
+
+	var gotID int
+	if err := connB2.QueryRowContext(ctx, `SELECT id FROM sibling_t2 WHERE id = 77`).Scan(&gotID); err != nil {
+		t.Fatalf("sibling connB2 temp table should survive connA2.Close: %v", err)
+	}
+	if gotID != 77 {
+		t.Fatalf("sibling_t2 id = %d, want 77", gotID)
+	}
+
+	if err := connB2.Close(); err != nil {
+		t.Fatalf("connB2.Close: %v", err)
+	}
+	if _, err := dbB.QueryContext(ctx, `SELECT * FROM sibling_t2`); err == nil {
+		t.Fatalf("expected sibling_t2 to be dropped after connB2.Close")
 	}
 }
