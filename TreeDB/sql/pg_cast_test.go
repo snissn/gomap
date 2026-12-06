@@ -578,3 +578,60 @@ func TestPGCast_TypeModifierEnforcement(t *testing.T) {
 		t.Fatalf("expected numeric overflow error for row '3', got nil (val=%v)", overflowVal)
 	}
 }
+
+func TestPGCast_BoundedCharTypmodAndInMemStaticCast(t *testing.T) {
+	mgr, cleanup := openTestManager(t)
+	defer cleanup()
+	db := tdbsql.OpenDB(mgr)
+	defer func() { _ = db.Close() }()
+
+	// Oversized CHAR/VARCHAR typmods must return a clean error without panicking
+	// or allocating unbounded memory (PostgreSQL max typmod = 10485760).
+	oversizedQueries := []string{
+		`SELECT 'α'::char(9223372036854775807)`,
+		`SELECT 'a'::char(10485761)`,
+		`SELECT 'a'::character(10485761)`,
+		`SELECT 'a'::bpchar(10485761)`,
+		`SELECT 'a'::varchar(10485761)`,
+		`SELECT 'a'::varchar(9223372036854775807)`,
+		`SELECT 'a'::character varying(10485761)`,
+	}
+	for _, q := range oversizedQueries {
+		var dummy any
+		if err := db.QueryRow(q).Scan(&dummy); err == nil {
+			t.Fatalf("%s: expected error for oversized typmod, got nil (val=%v)", q, dummy)
+		}
+	}
+
+	// Static cast evaluation in the in-memory / extended executor path (evalStaticParamExpr).
+	var inTrue bool
+	if err := db.QueryRow(`SELECT 1 IN ('1'::int4)`).Scan(&inTrue); err != nil {
+		t.Fatalf("SELECT 1 IN ('1'::int4): %v", err)
+	}
+	if !inTrue {
+		t.Fatalf("SELECT 1 IN ('1'::int4): got false, want true")
+	}
+
+	var inFalse bool
+	if err := db.QueryRow(`SELECT 2 IN ('1'::int4, int4 '3')`).Scan(&inFalse); err != nil {
+		t.Fatalf("SELECT 2 IN ('1'::int4, int4 '3'): %v", err)
+	}
+	if inFalse {
+		t.Fatalf("SELECT 2 IN ('1'::int4, int4 '3'): got true, want false")
+	}
+
+	var cteVal int64
+	if err := db.QueryRow(`WITH t AS (SELECT 1 AS x) SELECT x FROM t WHERE x IN (int4 '1')`).Scan(&cteVal); err != nil {
+		t.Fatalf("CTE WHERE x IN (int4 '1'): %v", err)
+	}
+	if cteVal != 1 {
+		t.Fatalf("CTE WHERE x IN (int4 '1'): got %d, want 1", cteVal)
+	}
+
+	if err := db.QueryRow(`WITH t AS (SELECT 1 AS x) SELECT x FROM t WHERE x IN ('1'::int4, '2'::int4)`).Scan(&cteVal); err != nil {
+		t.Fatalf("CTE WHERE x IN ('1'::int4, '2'::int4): %v", err)
+	}
+	if cteVal != 1 {
+		t.Fatalf("CTE WHERE x IN ('1'::int4, '2'::int4): got %d, want 1", cteVal)
+	}
+}

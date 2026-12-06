@@ -2187,6 +2187,9 @@ func EvalCastValue(v Value, target string, arena *ByteArena) (Value, error) {
 			return NullValue(), nil
 		}
 	case "VARCHAR", "CHARACTER VARYING":
+		if len(mods) == 1 && (mods[0] < 1 || mods[0] > maxCharTypmod) {
+			return Value{}, fmt.Errorf("length for type %s must be between 1 and %d", strings.ToLower(base), maxCharTypmod)
+		}
 		b, err := FormatValueString(v, arena)
 		if err != nil {
 			return Value{}, err
@@ -2196,6 +2199,9 @@ func EvalCastValue(v Value, target string, arena *ByteArena) (Value, error) {
 		}
 		return StringBytesValue(b), nil
 	case "CHAR", "CHARACTER", "BPCHAR":
+		if len(mods) == 1 && (mods[0] < 1 || mods[0] > maxCharTypmod) {
+			return Value{}, fmt.Errorf("length for type %s must be between 1 and %d", strings.ToLower(base), maxCharTypmod)
+		}
 		b, err := FormatValueString(v, arena)
 		if err != nil {
 			return Value{}, err
@@ -2281,9 +2287,17 @@ func truncateUTF8Bytes(b []byte, maxRunes int) []byte {
 	return b
 }
 
+// maxCharTypmod matches PostgreSQL's MaxAttrSize (10 MiB) upper bound on
+// explicit CHAR(N)/VARCHAR(N) type modifiers to prevent integer overflow and
+// unbounded allocations during literal folding or runtime cast evaluation.
+const maxCharTypmod = 10485760
+
 func fitFixedCharUTF8Bytes(b []byte, width int, arena *ByteArena) ([]byte, error) {
 	if width <= 0 {
 		return b[:0], nil
+	}
+	if width > maxCharTypmod {
+		return nil, fmt.Errorf("length for type char cannot exceed %d", maxCharTypmod)
 	}
 	count := 0
 	for i := 0; i < len(b); {
@@ -2298,6 +2312,9 @@ func fitFixedCharUTF8Bytes(b []byte, width int, arena *ByteArena) ([]byte, error
 		return b, nil
 	}
 	pad := width - count
+	if len(b) > maxCharTypmod || pad > maxCharTypmod-len(b) {
+		return nil, fmt.Errorf("char(%d) cast result exceeds maximum length %d", width, maxCharTypmod)
+	}
 	var out []byte
 	if arena != nil {
 		var err error
