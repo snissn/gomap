@@ -227,6 +227,55 @@ func TestAggregateArenaSelectedCodeReducers(t *testing.T) {
 	}
 }
 
+func TestCodeSelectionTargetExceedsEncodedWidth(t *testing.T) {
+	builder := NewGranuleBuilder(Config{Encoding: EncodingLowCardinalityUint32, Compression: CompressionNone})
+	var reader GranuleReader
+	var scratch Uint32CodeSelectionScratch
+
+	cases := []struct {
+		name        string
+		codes       []uint32
+		cardinality uint32
+		target      uint32
+	}{
+		{
+			name:        "width1_target256",
+			codes:       []uint32{0, 1, 2, 0, 1},
+			cardinality: 300,
+			target:      256,
+		},
+		{
+			name:        "width2_target65536",
+			codes:       []uint32{0, 300, 1, 300, 2},
+			cardinality: 70000,
+			target:      65536,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			g, err := builder.BuildUint32Codes(tc.codes, tc.cardinality)
+			if err != nil {
+				t.Fatalf("BuildUint32Codes: %v", err)
+			}
+			sel := mustCodeSelection(NewAllRowSelection(len(tc.codes)))
+			gotCount, err := reader.CountUint32Code(g, sel, tc.target)
+			if err != nil {
+				t.Fatalf("CountUint32Code: %v", err)
+			}
+			if gotCount != 0 {
+				t.Fatalf("CountUint32Code(%d)=%d want 0", tc.target, gotCount)
+			}
+			gotSel, err := reader.SelectUint32Code(g, sel, tc.target, &scratch)
+			if err != nil {
+				t.Fatalf("SelectUint32Code: %v", err)
+			}
+			if !gotSel.IsEmpty() {
+				t.Fatalf("SelectUint32Code(%d) rows=%v want empty", tc.target, gotSel.AppendRows(nil))
+			}
+		})
+	}
+}
+
 func expectedCodeRows(codes []uint32, selection RowSelection, want map[uint32]struct{}) []int {
 	rows := selection.AppendRows(nil)
 	out := rows[:0]

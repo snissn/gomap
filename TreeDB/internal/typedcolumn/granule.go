@@ -10,6 +10,7 @@ import (
 
 	"github.com/snissn/compress/s2"
 	"github.com/snissn/compress/zstd"
+	"github.com/snissn/gomap/TreeDB/internal/colsimd"
 	"github.com/snissn/lz4/v4"
 )
 
@@ -400,6 +401,22 @@ func (r *GranuleReader) CountSumInt64(g EncodedGranule) (int, int64, error) {
 	case EncodingRawInt64:
 		if len(raw)%8 != 0 || len(raw)/8 != g.Rows {
 			return 0, 0, fmt.Errorf("typedcolumn: raw int64 length=%d rows=%d", len(raw), g.Rows)
+		}
+		if g.HasMinMax && g.Rows > 0 && g.Min != math.MinInt64 {
+			maxAbs := g.Max
+			if maxAbs < 0 {
+				maxAbs = -maxAbs
+			}
+			minAbs := g.Min
+			if minAbs < 0 {
+				minAbs = -minAbs
+			}
+			if minAbs > maxAbs {
+				maxAbs = minAbs
+			}
+			if maxAbs <= math.MaxInt64/int64(g.Rows) {
+				return g.Rows, colsimd.SumInt64LE(raw), nil
+			}
 		}
 		for row := 0; row < g.Rows; row++ {
 			v := int64(readLittleEndianUint64(raw[row*8:]))
