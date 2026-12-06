@@ -133,6 +133,13 @@ type fdwOwner struct {
 	colVersions map[string]*atomic.Uint64
 }
 
+type fdwTypedColBinding struct {
+	name    string
+	specIdx int
+	isVec   bool
+	dims    int
+}
+
 type collEntry struct {
 	mu                      sync.RWMutex
 	spec                    fdwTableSpec
@@ -142,6 +149,10 @@ type collEntry struct {
 	isTemplateV1            bool
 	vectorIndexName         string
 	vectorMetric            collections.VectorMetric
+	useTypedBatchAdmission  bool
+	typedCols               []fdwTypedColBinding
+	typedRetainedCols       []fdwColumnSpec
+	typedRetainedSpecIdxs   []int
 	useValidatedFloat32Proj bool
 	vecColIdx               int
 	vecColDims              int
@@ -459,6 +470,7 @@ type fdwTableSpec struct {
 	VectorRerankCandidates uint32          `json:"vector_rerank_candidates,omitempty"`
 	VectorM                uint32          `json:"vector_m,omitempty"`
 	VectorEfConstruction   uint32          `json:"vector_ef_construction,omitempty"`
+	VectorRepresentation   string          `json:"vector_representation,omitempty"`
 	Columns                []fdwColumnSpec `json:"columns"`
 }
 
@@ -642,8 +654,17 @@ func parseVectorQuantOpt(raw string) ([]collections.QuantizedVectorIndexDefiniti
 		case "rabitq_1bit", "rabitq":
 			name = "rabitq_1bit"
 			codec = "rabitq_1bit"
+		case "rabitq_1bit_fastscan", "fastscan", "rabitq_fastscan":
+			name = "rabitq_1bit_fastscan"
+			codec = collections.QuantizedVectorCodecRaBitQ1BitFastScan
+		case "sq4":
+			name = "sq4"
+			codec = collections.QuantizedVectorCodecSQ4
+		case "fp8_e4m3", "fp8":
+			name = "fp8_e4m3"
+			codec = collections.QuantizedVectorCodecFP8E4M3
 		default:
-			return nil, "", fmt.Errorf("ERR_UNSUPPORTED: unsupported vector_quant codec %q (expected none, scalar_u8, float16, bfloat16, rabitq_1bit)", part)
+			return nil, "", fmt.Errorf("ERR_UNSUPPORTED: unsupported vector_quant codec %q (expected none, scalar_u8, float16, bfloat16, fp8_e4m3, sq4, rabitq_1bit, rabitq_1bit_fastscan)", part)
 		}
 		if _, dup := seen[name]; dup {
 			continue
@@ -681,6 +702,10 @@ func resolveVectorQueryModeOptions(
 		qIdx = "bfloat16"
 	case "rabitq":
 		qIdx = "rabitq_1bit"
+	case "fastscan", "rabitq_fastscan":
+		qIdx = "rabitq_1bit_fastscan"
+	case "fp8":
+		qIdx = "fp8_e4m3"
 	}
 	switch modeStr {
 	case "", "auto":
@@ -728,6 +753,17 @@ func resolveVectorQueryModeOptions(
 		rerank = topK
 	}
 	return collections.VectorIndexQueryModeQuantizedRerank, qIdx, rerank, nil
+}
+
+func parseVectorRepresentationOpt(raw string) (collections.VectorIndexRepresentation, string, error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "", "legacy":
+		return "", "", nil
+	case string(collections.VectorIndexRepresentationCosineNormalizedF32V1):
+		return collections.VectorIndexRepresentationCosineNormalizedF32V1, string(collections.VectorIndexRepresentationCosineNormalizedF32V1), nil
+	default:
+		return "", "", fmt.Errorf("ERR_UNSUPPORTED: unsupported vector_representation %q (expected legacy or cosine_normalized_f32_v1)", raw)
+	}
 }
 
 func parseDocFormatOpt(raw string) (collections.DocumentFormat, string, error) {
@@ -796,8 +832,31 @@ func normalizeTableSpec(spec fdwTableSpec) (fdwTableSpec, error) {
 			return spec, qerr
 		}
 		spec.VectorQuant = normQuant
+		vecRep, normRep, rerr := parseVectorRepresentationOpt(spec.VectorRepresentation)
+		if rerr != nil {
+			return spec, rerr
+		}
+		if vecRep == collections.VectorIndexRepresentationCosineNormalizedF32V1 {
+			if spec.Engine != wireEngineVector {
+				return spec, errors.New("ERR_UNSUPPORTED: vector_representation cosine_normalized_f32_v1 requires engine='vector'")
+			}
+			if spec.VectorMetric != "" && spec.VectorMetric != "cosine" {
+				return spec, fmt.Errorf("ERR_UNSUPPORTED: vector_representation cosine_normalized_f32_v1 requires metric='cosine', got %q", spec.VectorMetric)
+			}
+			if int(spec.PKIdx) >= len(spec.Columns) || spec.Columns[spec.PKIdx].Name != "id" {
+				return spec, errors.New("ERR_UNSUPPORTED: vector_representation cosine_normalized_f32_v1 requires primary key column named 'id'")
+			}
+			for _, c := range spec.Columns {
+				if c.Name == spec.VectorCol && !c.NotNull {
+					return spec, fmt.Errorf("ERR_UNSUPPORTED: vector_representation cosine_normalized_f32_v1 requires vector_col %q to be NOT NULL", spec.VectorCol)
+				}
+			}
+		}
+		spec.VectorRepresentation = normRep
 	} else if spec.Engine == wireEngineVector {
 		return spec, errors.New("ERR_UNSUPPORTED: vector engine requires vector_col and vector_dim")
+	} else if strings.TrimSpace(spec.VectorRepresentation) != "" {
+		return spec, errors.New("ERR_UNSUPPORTED: vector_representation requires vector_col")
 	}
 	return spec, nil
 }
@@ -810,6 +869,7 @@ func specsEqual(a, b fdwTableSpec) bool {
 		a.VectorMetric != b.VectorMetric || a.VectorQuant != b.VectorQuant ||
 		a.VectorRerankCandidates != b.VectorRerankCandidates ||
 		a.VectorM != b.VectorM || a.VectorEfConstruction != b.VectorEfConstruction ||
+		a.VectorRepresentation != b.VectorRepresentation ||
 		len(a.Columns) != len(b.Columns) {
 		return false
 	}
@@ -1140,7 +1200,7 @@ func (o *fdwOwner) openOrCreateCollection(spec fdwTableSpec, noCreate bool) (*co
 	if err != nil {
 		return nil, false, err
 	}
-	if eng == collections.EngineVector && spec.VectorCol != "" {
+	if (eng == collections.EngineVector || eng == collections.EngineHybrid) && spec.VectorCol != "" {
 		hasVecCol := false
 		for _, c := range colDefs {
 			if c.Path == spec.VectorCol || c.Name == spec.VectorCol {
@@ -1175,6 +1235,33 @@ func (o *fdwOwner) openOrCreateCollection(spec fdwTableSpec, noCreate bool) (*co
 	if err != nil {
 		return nil, false, err
 	}
+	vecRep, _, repErr := parseVectorRepresentationOpt(spec.VectorRepresentation)
+	if repErr != nil {
+		return nil, false, repErr
+	}
+	if vecRep == collections.VectorIndexRepresentationCosineNormalizedF32V1 {
+		for _, idx := range indexes {
+			if idx.ValueType != collections.IndexValueString || idx.MultiKey || len(idx.Components) != 0 {
+				return nil, false, fmt.Errorf("ERR_UNSUPPORTED: vector_representation cosine_normalized_f32_v1 only supports single-field non-null string scalar indexes, got %q", idx.Name)
+			}
+			found := false
+			for _, c := range colDefs {
+				if c.Path == idx.Field || c.Name == idx.Field {
+					found = true
+					break
+				}
+			}
+			if !found {
+				colDefs = append(colDefs, collections.ColumnStoreColumn{
+					Name:      idx.Field,
+					Path:      idx.Field,
+					Owner:     collections.TypedStorageOwnerRowAsset,
+					ValueType: collections.ColumnStoreValueString,
+					Nullable:  false,
+				})
+			}
+		}
+	}
 
 	var rowSchema *collections.RowSchema
 	wantRowSchema := eng == collections.EngineRow ||
@@ -1200,6 +1287,13 @@ func (o *fdwOwner) openOrCreateCollection(spec fdwTableSpec, noCreate bool) (*co
 		rowSchema = &collections.RowSchema{Columns: rc}
 	}
 
+	if vecRep == collections.VectorIndexRepresentationCosineNormalizedF32V1 {
+		if docFmt == collections.DocumentFormatDefault {
+			docFmt = collections.DocumentFormatJSON
+		} else if docFmt != collections.DocumentFormatJSON {
+			return nil, false, fmt.Errorf("ERR_UNSUPPORTED: vector_representation cosine_normalized_f32_v1 requires document_format '''json''', got %q", docFmt)
+		}
+	}
 	presetCfg := collections.EnginePresetConfig{
 		DocumentFormat: docFmt,
 		RowSchema:      rowSchema,
@@ -1217,6 +1311,9 @@ func (o *fdwOwner) openOrCreateCollection(spec fdwTableSpec, noCreate bool) (*co
 		overlaps := false
 		for _, idx := range indexes {
 			for _, c := range colDefs {
+				if c.Owner == collections.TypedStorageOwnerRowAsset {
+					continue
+				}
 				if idx.Field == c.Path {
 					overlaps = true
 					break
@@ -1245,7 +1342,9 @@ func (o *fdwOwner) openOrCreateCollection(spec fdwTableSpec, noCreate bool) (*co
 		return nil, false, fmt.Errorf("ERR_UNSUPPORTED: %w", err)
 	}
 	if useVectorNonCol && collOpts.ColumnStore != nil {
-		if collOpts.DocumentFormat == collections.DocumentFormatTemplateV1 {
+		if vecRep == collections.VectorIndexRepresentationCosineNormalizedF32V1 {
+			collOpts.ColumnStore.RetainedPayloadEncoding = collections.ColumnRetainedPayloadEncodingJSON
+		} else if collOpts.DocumentFormat == collections.DocumentFormatTemplateV1 {
 			collOpts.ColumnStore.RetainedPayloadEncoding = collections.ColumnRetainedPayloadEncodingTemplateV1
 		} else {
 			collOpts.ColumnStore.RetainedPayloadEncoding = collections.ColumnRetainedPayloadEncodingJSON
@@ -1270,6 +1369,7 @@ func (o *fdwOwner) openOrCreateCollection(spec fdwTableSpec, noCreate bool) (*co
 				Dimensions:       int(spec.VectorDim),
 				M:                int(spec.VectorM),
 				EfConstruction:   int(spec.VectorEfConstruction),
+				Representation:   vecRep,
 				QuantizedIndexes: qDefs,
 			},
 		}
@@ -1364,6 +1464,51 @@ func (o *fdwOwner) buildCollEntryLocked(spec fdwTableSpec, col *collections.Coll
 			}
 		}
 	}
+	useTypedBatchAdmission := false
+	var typedCols []fdwTypedColBinding
+	var typedRetainedCols []fdwColumnSpec
+	var typedRetainedSpecIdxs []int
+	if eng == collections.EngineVector && len(meta.VectorIndexes) == 1 &&
+		meta.VectorIndexes[0].Representation == collections.VectorIndexRepresentationCosineNormalizedF32V1 &&
+		meta.Options.ColumnStore != nil && meta.Options.ColumnStore.Enabled {
+		cfg := meta.Options.ColumnStore
+		declaredIdx := make(map[int]struct{}, len(cfg.Columns))
+		allBound := len(cfg.Columns) > 0
+		for _, csCol := range cfg.Columns {
+			found := false
+			for i, c := range spec.Columns {
+				if c.Name != csCol.Name {
+					continue
+				}
+				if csCol.ValueType == collections.ColumnStoreValueFloat32Vector && c.Type == colTypeFloat4Array {
+					typedCols = append(typedCols, fdwTypedColBinding{name: csCol.Name, specIdx: i, isVec: true, dims: csCol.VectorDims})
+					declaredIdx[i] = struct{}{}
+					found = true
+					break
+				}
+				if csCol.ValueType == collections.ColumnStoreValueString && c.Type == colTypeText {
+					typedCols = append(typedCols, fdwTypedColBinding{name: csCol.Name, specIdx: i, isVec: false})
+					declaredIdx[i] = struct{}{}
+					found = true
+					break
+				}
+			}
+			if !found {
+				allBound = false
+				break
+			}
+		}
+		if allBound {
+			for i, c := range spec.Columns {
+				if _, isDecl := declaredIdx[i]; isDecl {
+					continue
+				}
+				typedRetainedCols = append(typedRetainedCols, c)
+				typedRetainedSpecIdxs = append(typedRetainedSpecIdxs, i)
+			}
+			useTypedBatchAdmission = true
+		}
+	}
 	return &collEntry{
 		spec:                    spec,
 		col:                     col,
@@ -1372,6 +1517,10 @@ func (o *fdwOwner) buildCollEntryLocked(spec fdwTableSpec, col *collections.Coll
 		isTemplateV1:            meta.Options.DocumentFormat == collections.DocumentFormatTemplateV1,
 		vectorIndexName:         vecName,
 		vectorMetric:            vecMetric,
+		useTypedBatchAdmission:  useTypedBatchAdmission,
+		typedCols:               typedCols,
+		typedRetainedCols:       typedRetainedCols,
+		typedRetainedSpecIdxs:   typedRetainedSpecIdxs,
 		useValidatedFloat32Proj: useValidatedFloat32Proj,
 		vecColIdx:               vecColIdx,
 		vecColDims:              vecColDims,
@@ -2553,20 +2702,31 @@ func (cs *collSession) handleOpen(p []byte, out []byte) ([]byte, error) {
 		}
 		p = rest[2:]
 	}
-	var vecQuant string
+	var vecQuant, vecRep string
 	var vecRerank, vecM, vecEfC uint32
 	if len(p) > 0 {
 		vq, rest, qerr := readU16Str(p)
-		if qerr != nil || (len(rest) != 4 && len(rest) != 12) {
+		if qerr != nil || len(rest) < 4 {
 			return nil, errBadRequest
 		}
 		vecQuant = vq
 		vecRerank = le.Uint32(rest[:4])
 		rest = rest[4:]
-		if len(rest) == 8 {
+		if len(rest) > 0 {
+			if len(rest) < 8 {
+				return nil, errBadRequest
+			}
 			vecM = le.Uint32(rest[:4])
 			vecEfC = le.Uint32(rest[4:8])
 			rest = rest[8:]
+			if len(rest) > 0 {
+				vr, rest2, rerr := readU16Str(rest)
+				if rerr != nil {
+					return nil, errBadRequest
+				}
+				vecRep = vr
+				rest = rest2
+			}
 		}
 		p = rest
 	}
@@ -2589,6 +2749,7 @@ func (cs *collSession) handleOpen(p []byte, out []byte) ([]byte, error) {
 		VectorRerankCandidates: vecRerank,
 		VectorM:                vecM,
 		VectorEfConstruction:   vecEfC,
+		VectorRepresentation:   vecRep,
 		Columns:                cols,
 	}
 	noCreate := (flags & collFlagNoCreate) != 0
@@ -3339,6 +3500,21 @@ func restoreSingleRowLocked(entry *collEntry, pk []byte, orig *collRowSnap) erro
 		return err
 	}
 	// Try in-place restore first; if row was deleted, re-insert it.
+	if entry.useTypedBatchAdmission {
+		retained, cols, err := buildTypedBatchInputs(entry, []stagedMutOp{{cells: orig.cells}})
+		if err != nil {
+			return err
+		}
+		results, rerr := entry.col.ReplaceTypedBatch([][]byte{pk}, retained, cols)
+		if rerr != nil {
+			return rerr
+		}
+		if len(results) == 1 && results[0].Matched {
+			return nil
+		}
+		_, _, err = entry.col.InsertTypedBatchWithStats([][]byte{pk}, retained, cols)
+		return err
+	}
 	if entry.isTemplateV1 {
 		if patches, err := buildTemplateV1Patches(entry, orig.cells, 0); err == nil {
 			if matched, _, _, uerr := entry.col.UpdateTemplateV1Patch(pk, patches); uerr == nil && matched {
@@ -3718,6 +3894,22 @@ func (cs *collSession) applyOpsToCollection(entry *collEntry, ops []stagedMutOp,
 			}
 			op := ops[i]
 			recordTouched(op.oldPK)
+			if entry.useTypedBatchAdmission {
+				retained, cols, berr := buildTypedBatchInputs(entry, []stagedMutOp{op})
+				if berr != nil {
+					return rollback(berr)
+				}
+				results, uerr := entry.col.ReplaceTypedBatch([][]byte{op.oldPK}, retained, cols)
+				if uerr != nil {
+					return rollback(uerr)
+				}
+				if len(results) != 1 || !results[0].Matched {
+					return rollback(errMissingRow)
+				}
+				mutated = true
+				i++
+				continue
+			}
 			doc, err := encodeCellsToJSON(entry.spec.Columns, op.cells)
 			if err != nil {
 				return rollback(err)
@@ -5905,7 +6097,56 @@ func (cs *collSession) handleQueryClose(p []byte, out []byte) ([]byte, error) {
 	return out, nil
 }
 
+func buildTypedBatchInputs(entry *collEntry, ops []stagedMutOp) ([][]byte, []collections.TypedColumnBatch, error) {
+	n := len(ops)
+	retained := make([][]byte, n)
+	subCells := make([]collCell, len(entry.typedRetainedCols))
+	for k, op := range ops {
+		for dst, srcIdx := range entry.typedRetainedSpecIdxs {
+			subCells[dst] = op.cells[srcIdx]
+		}
+		doc, err := encodeCellsToJSON(entry.typedRetainedCols, subCells)
+		if err != nil {
+			return nil, nil, err
+		}
+		retained[k] = doc
+	}
+	cols := make([]collections.TypedColumnBatch, len(entry.typedCols))
+	for ci, b := range entry.typedCols {
+		if b.isVec {
+			vecs := make([][]float32, n)
+			for k, op := range ops {
+				cell := op.cells[b.specIdx]
+				if cell.isNull || len(cell.vec) != b.dims {
+					return nil, nil, fmt.Errorf("ERR_INVALID_VECTOR: vector column %q requires non-null %d-dim float4[]", b.name, b.dims)
+				}
+				vecs[k] = cell.vec
+			}
+			cols[ci] = collections.TypedColumnBatch{Name: b.name, Float32Vectors: vecs}
+		} else {
+			strs := make([]string, n)
+			for k, op := range ops {
+				cell := op.cells[b.specIdx]
+				if cell.isNull {
+					return nil, nil, fmt.Errorf("ERR_INVALID_VALUE: column %q requires non-null text for cosine_normalized_f32_v1", b.name)
+				}
+				strs[k] = cell.str
+			}
+			cols[ci] = collections.TypedColumnBatch{Name: b.name, Strings: strs}
+		}
+	}
+	return retained, cols, nil
+}
+
 func insertCellsBatch(entry *collEntry, ids [][]byte, ops []stagedMutOp) error {
+	if entry.useTypedBatchAdmission {
+		retained, cols, err := buildTypedBatchInputs(entry, ops)
+		if err != nil {
+			return err
+		}
+		_, _, err = entry.col.InsertTypedBatchWithStats(ids, retained, cols)
+		return err
+	}
 	if entry.useValidatedFloat32Proj && entry.vecColIdx >= 0 && len(ops) > 0 {
 		vecIdx := entry.vecColIdx
 		wantDim := entry.vecColDims

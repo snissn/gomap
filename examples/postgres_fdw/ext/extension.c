@@ -313,7 +313,7 @@ Datum treedb_ipc_validator(PG_FUNCTION_ARGS) {
        has_vector_col = false, has_vector_dim = false, has_metric = false,
        has_vector_quant = false, has_vector_rerank = false,
        has_vector_m = false, has_vector_ef_c = false,
-       has_doc_format = false;
+       has_vector_rep = false, has_doc_format = false;
   const char *doc_format_val = NULL;
   TreeEngineKind engine = TREE_ENGINE_KV;
   ListCell *lc;
@@ -462,6 +462,20 @@ Datum treedb_ipc_validator(PG_FUNCTION_ARGS) {
                 (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
                  errmsg("vector_ef_construction must be an integer between 8 and 2048")));
       has_vector_ef_c = true;
+    } else if (strcmp(name, "vector_representation") == 0) {
+      if (has_vector_rep)
+        ereport(ERROR, (errcode(ERRCODE_FDW_INVALID_OPTION_NAME),
+                        errmsg("duplicate TreeDB IPC option: %s", name)));
+      if (strlen(val) >= 64)
+        ereport(ERROR, (errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
+                        errmsg("vector_representation option exceeds maximum length 63")));
+      if (val[0] != '\0' &&
+          pg_strcasecmp(val, "legacy") != 0 &&
+          pg_strcasecmp(val, "cosine_normalized_f32_v1") != 0)
+        ereport(ERROR,
+                (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+                 errmsg("invalid vector_representation: %s (expected legacy or cosine_normalized_f32_v1)", val)));
+      has_vector_rep = true;
     } else if (strcmp(name, "document_format") == 0) {
       if (has_doc_format)
         ereport(ERROR, (errcode(ERRCODE_FDW_INVALID_OPTION_NAME),
@@ -480,7 +494,7 @@ Datum treedb_ipc_validator(PG_FUNCTION_ARGS) {
 
     if (engine == TREE_ENGINE_KV) {
       if (has_pk || has_indexes || has_columns || has_sort_key ||
-          has_vector_col || has_vector_dim || has_metric || has_vector_quant || has_vector_rerank || has_doc_format)
+          has_vector_col || has_vector_dim || has_metric || has_vector_quant || has_vector_rerank || has_vector_m || has_vector_ef_c || has_vector_rep || has_doc_format)
         ereport(ERROR,
                 (errcode(ERRCODE_FDW_INVALID_OPTION_NAME),
                  errmsg("collection engine options (pk, indexes, columns, "
@@ -515,9 +529,9 @@ Datum treedb_ipc_validator(PG_FUNCTION_ARGS) {
       if (has_metric && !has_vector_col)
         ereport(ERROR, (errcode(ERRCODE_FDW_OPTION_NAME_NOT_FOUND),
                         errmsg("option metric requires vector_col")));
-      if ((has_vector_quant || has_vector_rerank) && !has_vector_col)
+      if ((has_vector_quant || has_vector_rerank || has_vector_m || has_vector_ef_c || has_vector_rep) && !has_vector_col)
         ereport(ERROR, (errcode(ERRCODE_FDW_OPTION_NAME_NOT_FOUND),
-                        errmsg("options vector_quant/vector_rerank_candidates require vector_col")));
+                        errmsg("options vector_quant/vector_rerank_candidates/vector_m/vector_ef_construction/vector_representation require vector_col")));
       if (has_doc_format) {
         if (pg_strcasecmp(doc_format_val, "bson") == 0) {
           if (engine == TREE_ENGINE_ROW)
