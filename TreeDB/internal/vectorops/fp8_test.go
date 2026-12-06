@@ -201,20 +201,20 @@ func TestFP8E4M3DotAndL2ParityAcrossLengths(t *testing.T) {
 
 		gotDot := DotFP8E4M3Float32(a0, b)
 		wantDot := refDot(a0)
-		if !fp8ApproxEqual(gotDot, wantDot, 1e-10) {
+		if !fp8ApproxEqual(gotDot, wantDot, 1e-5) {
 			t.Fatalf("len=%d DotFP8E4M3Float32 got=%g want=%g", n, gotDot, wantDot)
 		}
 
 		gotL2 := L2SquaredFP8E4M3Float32(a0, scales[0], b)
 		wantL2 := refL2(a0, scales[0])
-		if !fp8ApproxEqual(gotL2, wantL2, 1e-10) {
+		if !fp8ApproxEqual(gotL2, wantL2, 1e-5) {
 			t.Fatalf("len=%d L2SquaredFP8E4M3Float32 got=%g want=%g", n, gotL2, wantL2)
 		}
 
 		gotDot4 := DotFP8E4M3Float32Batch4(a0, a1, a2, a3, b)
 		wantDot4 := [4]float64{refDot(a0), refDot(a1), refDot(a2), refDot(a3)}
 		for j := 0; j < 4; j++ {
-			if !fp8ApproxEqual(gotDot4[j], wantDot4[j], 1e-10) {
+			if !fp8ApproxEqual(gotDot4[j], wantDot4[j], 1e-5) {
 				t.Fatalf("len=%d DotBatch4[%d] got=%g want=%g", n, j, gotDot4[j], wantDot4[j])
 			}
 		}
@@ -222,7 +222,7 @@ func TestFP8E4M3DotAndL2ParityAcrossLengths(t *testing.T) {
 		gotL24 := L2SquaredFP8E4M3Float32Batch4(a0, a1, a2, a3, scales[0], scales[1], scales[2], scales[3], b)
 		wantL24 := [4]float64{refL2(a0, scales[0]), refL2(a1, scales[1]), refL2(a2, scales[2]), refL2(a3, scales[3])}
 		for j := 0; j < 4; j++ {
-			if !fp8ApproxEqual(gotL24[j], wantL24[j], 1e-10) {
+			if !fp8ApproxEqual(gotL24[j], wantL24[j], 1e-5) {
 				t.Fatalf("len=%d L2Batch4[%d] got=%g want=%g", n, j, gotL24[j], wantL24[j])
 			}
 		}
@@ -317,20 +317,20 @@ func TestFP8E4M3SIMD256CodepointParity(t *testing.T) {
 
 		gotDot := DotFP8E4M3Float32(v0, q)
 		wantDot := dotFP8E4M3Float32Scalar(v0, q)
-		if !fp8ApproxEqual(gotDot, wantDot, 1e-10) {
+		if !fp8ApproxEqual(gotDot, wantDot, 1e-5) {
 			t.Fatalf("dim=%d Dot SIMD=%g scalar=%g", n, gotDot, wantDot)
 		}
 
 		gotL2 := L2SquaredFP8E4M3Float32(v0, 0.375, q)
 		wantL2 := l2SquaredFP8E4M3Float32Scalar(v0, 0.375, q)
-		if !fp8ApproxEqual(gotL2, wantL2, 1e-10) {
+		if !fp8ApproxEqual(gotL2, wantL2, 1e-5) {
 			t.Fatalf("dim=%d L2 SIMD=%g scalar=%g", n, gotL2, wantL2)
 		}
 
 		gotDot4 := DotFP8E4M3Float32Batch4(v0, v1, v2, v3, q)
 		wantDot4 := dotFP8E4M3Float32Batch4Scalar(v0, v1, v2, v3, q)
 		for k := 0; k < 4; k++ {
-			if !fp8ApproxEqual(gotDot4[k], wantDot4[k], 1e-10) {
+			if !fp8ApproxEqual(gotDot4[k], wantDot4[k], 1e-5) {
 				t.Fatalf("dim=%d DotBatch4[%d] SIMD=%g scalar=%g", n, k, gotDot4[k], wantDot4[k])
 			}
 		}
@@ -338,7 +338,7 @@ func TestFP8E4M3SIMD256CodepointParity(t *testing.T) {
 		gotL24 := L2SquaredFP8E4M3Float32Batch4(v0, v1, v2, v3, 0.375, 1.25, 0.05, 7.5, q)
 		wantL24 := l2SquaredFP8E4M3Float32Batch4Scalar(v0, v1, v2, v3, 0.375, 1.25, 0.05, 7.5, q)
 		for k := 0; k < 4; k++ {
-			if !fp8ApproxEqual(gotL24[k], wantL24[k], 1e-10) {
+			if !fp8ApproxEqual(gotL24[k], wantL24[k], 1e-5) {
 				t.Fatalf("dim=%d L2Batch4[%d] SIMD=%g scalar=%g", n, k, gotL24[k], wantL24[k])
 			}
 		}
@@ -378,6 +378,110 @@ func TestFP8E4M3ZeroAllocs(t *testing.T) {
 	check("L2SquaredFP8E4M3Float32Batch4", func() {
 		fp8BenchSinkArr4 = L2SquaredFP8E4M3Float32Batch4(a0, a1, a2, a3, 0.01, 0.02, 0.03, 0.04, src)
 	})
+}
+
+func TestFP8E4M3ExtremeQueryAndScaleFP64Fallback(t *testing.T) {
+	rng := rand.New(rand.NewSource(652804))
+	const dims = 64
+	a0 := make([]byte, dims)
+	a1 := make([]byte, dims)
+	a2 := make([]byte, dims)
+	a3 := make([]byte, dims)
+	for i := 0; i < dims; i++ {
+		a0[i] = randomFiniteFP8(rng)
+		a1[i] = randomFiniteFP8(rng)
+		a2[i] = randomFiniteFP8(rng)
+		a3[i] = randomFiniteFP8(rng)
+	}
+
+	assertMatch := func(t *testing.T, name string, got, want float64, tol float64) {
+		t.Helper()
+		if math.IsNaN(want) {
+			if !math.IsNaN(got) {
+				t.Fatalf("%s got=%v want NaN", name, got)
+			}
+			return
+		}
+		if math.IsInf(want, 0) {
+			if !math.IsInf(got, 0) || math.Signbit(got) != math.Signbit(want) {
+				t.Fatalf("%s got=%v want %v", name, got, want)
+			}
+			return
+		}
+		if !fp8ApproxEqual(got, want, tol) {
+			t.Fatalf("%s got=%g want=%g", name, got, want)
+		}
+	}
+
+	extremeQueries := []struct {
+		name string
+		val  float32
+		tol  float64
+	}{
+		{"huge_pos_1e20", 1e20, 1e-10},
+		{"huge_neg_1e20", -1e20, 1e-10},
+		{"near_max_1e35", 1e35, 1e-10},
+		{"tiny_pos_1e-20", 1e-20, 1e-10},
+		{"tiny_neg_1e-20", -1e-20, 1e-10},
+		{"subnormal_min", math.SmallestNonzeroFloat32, 1e-10},
+		{"below_min_exp_2m41", float32(math.Ldexp(1, -41)), 1e-10},
+		{"above_max_exp_2p41", float32(math.Ldexp(1, 41)), 1e-10},
+		{"at_min_exp_2m40", float32(math.Ldexp(1, -40)), 1e-5},
+		{"at_max_exp_2p40", float32(math.Ldexp(1, 40)), 1e-5},
+		{"pos_inf", float32(math.Inf(1)), 1e-10},
+		{"neg_inf", float32(math.Inf(-1)), 1e-10},
+		{"nan", float32(math.NaN()), 1e-10},
+	}
+
+	for _, tc := range extremeQueries {
+		t.Run("query_"+tc.name, func(t *testing.T) {
+			q := make([]float32, dims)
+			for i := range q {
+				if i%7 == 0 {
+					q[i] = 0
+				} else if i == 37 {
+					q[i] = tc.val
+				} else {
+					q[i] = (rng.Float32()*2 - 1) * tc.val
+					if math.IsInf(float64(tc.val), 0) || math.IsNaN(float64(tc.val)) {
+						q[i] = rng.Float32()*2 - 1
+					}
+				}
+			}
+
+			assertMatch(t, "Dot", DotFP8E4M3Float32(a0, q), dotFP8E4M3Float32Scalar(a0, q), tc.tol)
+			assertMatch(t, "L2", L2SquaredFP8E4M3Float32(a0, 1.25, q), l2SquaredFP8E4M3Float32Scalar(a0, 1.25, q), tc.tol)
+
+			gotDot4 := DotFP8E4M3Float32Batch4(a0, a1, a2, a3, q)
+			wantDot4 := dotFP8E4M3Float32Batch4Scalar(a0, a1, a2, a3, q)
+			for k := 0; k < 4; k++ {
+				assertMatch(t, fmt.Sprintf("DotBatch4[%d]", k), gotDot4[k], wantDot4[k], tc.tol)
+			}
+
+			gotL24 := L2SquaredFP8E4M3Float32Batch4(a0, a1, a2, a3, 1.25, 0.5, 2.0, 0.25, q)
+			wantL24 := l2SquaredFP8E4M3Float32Batch4Scalar(a0, a1, a2, a3, 1.25, 0.5, 2.0, 0.25, q)
+			for k := 0; k < 4; k++ {
+				assertMatch(t, fmt.Sprintf("L2Batch4[%d]", k), gotL24[k], wantL24[k], tc.tol)
+			}
+		})
+	}
+
+	// Extreme scales with normal query must fall back to exact FP64 for L2Squared.
+	normalQ := make([]float32, dims)
+	for i := range normalQ {
+		normalQ[i] = rng.Float32()*2 - 1
+	}
+	extremeScales := []float64{1e20, -1e20, 1e-20, 1e100, 1e-100, math.Inf(1), math.NaN()}
+	for _, sc := range extremeScales {
+		t.Run(fmt.Sprintf("scale_%g", sc), func(t *testing.T) {
+			assertMatch(t, "L2", L2SquaredFP8E4M3Float32(a0, sc, normalQ), l2SquaredFP8E4M3Float32Scalar(a0, sc, normalQ), 1e-10)
+			gotL24 := L2SquaredFP8E4M3Float32Batch4(a0, a1, a2, a3, 1.0, sc, 0.5, 2.0, normalQ)
+			wantL24 := l2SquaredFP8E4M3Float32Batch4Scalar(a0, a1, a2, a3, 1.0, sc, 0.5, 2.0, normalQ)
+			for k := 0; k < 4; k++ {
+				assertMatch(t, fmt.Sprintf("L2Batch4[%d]", k), gotL24[k], wantL24[k], 1e-10)
+			}
+		})
+	}
 }
 
 func randomFiniteFP8(rng *rand.Rand) byte {

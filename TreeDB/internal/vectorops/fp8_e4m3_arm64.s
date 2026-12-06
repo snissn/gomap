@@ -3,15 +3,19 @@
 #include "textflag.h"
 
 // Baseline ARMv8.0-A NEON bit-parallel OCP FP8 E4M3FN -> IEEE-754 FP32
-// distance kernels with FP64 accumulation.
+// distance kernels with FP32 fast path (safe-range queries) and FP64 fallback.
 // Precondition for all kernels: n is a positive multiple of 4.
 //
-// Decode constants (held in V27..V31):
+// Decode constants (held in V27..V30):
 //   V27.S4 = 0x0000007F (abs mask & NaN sentinel)
 //   V28.S4 = 0x00000007 (subnormal/normal threshold: normal iff abs > 7)
-//   V29.S4 = 0x3C000000 (exponent bias adjustment (127 - 7) << 23)
-//   V30.S4 = 0x3B000000 (float32(1.0 / 512.0) = 2^-9 subnormal scale)
-//   V31.S4 = 0x7FC00000 (quiet NaN payload)
+//   V29.S4 = 0x3C000000 (normal exponent bias adjustment (127 - 7) << 23)
+//   V30.S4 = 0x3C800000 (subnormal bias adjustment AND float32(2^-6))
+//
+// Safe-range constants for fast kernels (held in V25, V26, V31):
+//   V25.S4 = 0x7FFFFFFF (abs mask)
+//   V26.S4 = 0x2B800000 (min safe exp 2^-40)
+//   V31.S4 = 0x2C000000 (max safe exp addend: abs_b + 0x2C000000 sets bit31 iff abs_b >= 2^41 || Inf || NaN)
 #define LOAD_FP8_CONSTS_ARM64 \
 	MOVW $0x0000007f, R7; \
 	VDUP R7, V27.S4; \
@@ -19,15 +23,20 @@
 	VDUP R7, V28.S4; \
 	MOVW $0x3c000000, R7; \
 	VDUP R7, V29.S4; \
-	MOVW $0x3b000000, R7; \
-	VDUP R7, V30.S4; \
-	MOVW $0x7fc00000, R7; \
+	MOVW $0x3c800000, R7; \
+	VDUP R7, V30.S4
+
+#define LOAD_FP8_SAFE_CONSTS_ARM64 \
+	MOVW $0x7fffffff, R7; \
+	VDUP R7, V25.S4; \
+	MOVW $0x2b800000, R7; \
+	VDUP R7, V26.S4; \
+	MOVW $0x2c000000, R7; \
 	VDUP R7, V31.S4
 
-// Load 4 OCP FP8 E4M3FN bytes from (REG), advance REG by 4, decode bit-parallel
-// into 4 IEEE-754 float32 values in V20.4S, and widen to V21.2D (low 2) and
-// V22.2D (high 2). Clobbers V19..V24.
-#define DECODE_FP8_4_TO_F64_ARM64(REG) \
+// Load 4 OCP FP8 E4M3FN bytes from (REG), advance REG by 4, and decode
+// bit-parallel into 4 IEEE-754 float32 lanes in V20.4S. Clobbers V19..V24.
+#define DECODE_FP8_4_TO_F32_ARM64(REG) \
 	FMOVS (REG), F19; \
 	ADD $4, REG; \
 	WORD $0x2F08A673; /* USHLL V19.8H, V19.8B, #0 (UXTL) */ \
@@ -35,17 +44,356 @@
 	VAND V27.B16, V20.B16, V21.B16; \
 	VEOR V21.B16, V20.B16, V20.B16; \
 	WORD $0x4F385694; /* SHL V20.4S, V20.4S, #24 */ \
-	WORD $0x4E21DAB6; /* SCVTF V22.4S, V21.4S */ \
-	WORD $0x6E3EDED6; /* FMUL V22.4S, V22.4S, V30.4S */ \
-	WORD $0x4F3456B7; /* SHL V23.4S, V21.4S, #20 */ \
-	VADD V29.S4, V23.S4, V23.S4; \
+	WORD $0x4F3456B6; /* SHL V22.4S, V21.4S, #20 */ \
+	VADD V29.S4, V22.S4, V23.S4; \
+	VADD V30.S4, V22.S4, V22.S4; \
+	WORD $0x4EBED6D6; /* FSUB V22.4S, V22.4S, V30.4S */ \
 	WORD $0x4EBC36B8; /* CMGT V24.4S, V21.4S, V28.4S */ \
 	WORD $0x6E761EF8; /* BSL V24.16B, V23.16B, V22.16B */ \
 	WORD $0x6EBB8EB5; /* CMEQ V21.4S, V21.4S, V27.4S */ \
-	WORD $0x6E781FF5; /* BSL V21.16B, V31.16B, V24.16B */ \
-	VORR V20.B16, V21.B16, V20.B16; \
+	VORR V21.B16, V24.B16, V24.B16; \
+	VORR V20.B16, V24.B16, V20.B16
+
+// Decode 4 FP8 bytes into V20.4S and widen to V21.2D (low 2) and V22.2D (high 2).
+#define DECODE_FP8_4_TO_F64_ARM64(REG) \
+	DECODE_FP8_4_TO_F32_ARM64(REG); \
 	WORD $0x0E617A95; /* FCVTL V21.2D, V20.2S */ \
 	WORD $0x4E617A96  /* FCVTL2 V22.2D, V20.4S */
+
+// Accumulate unsafe-range sign bits for 4 float32 lanes in V16 into V15.
+// Clobbers V21, V22, V23.
+#define CHECK_B_SAFE_ARM64 \
+	VAND V25.B16, V16.B16, V21.B16; \
+	VADD V25.S4, V21.S4, V22.S4; \
+	VSUB V26.S4, V21.S4, V23.S4; \
+	VAND V23.B16, V22.B16, V22.B16; \
+	VADD V31.S4, V21.S4, V23.S4; \
+	VORR V23.B16, V22.B16, V22.B16; \
+	VORR V22.B16, V15.B16, V15.B16
+
+// func dotFP8E4M3Float32FastARM64(a *byte, b *float32, n int) (float64, bool)
+// Precondition: n is a positive multiple of 4.
+TEXT ·dotFP8E4M3Float32FastARM64(SB), NOSPLIT, $0-33
+	MOVD a+0(FP), R0
+	MOVD b+8(FP), R1
+	MOVD n+16(FP), R2
+
+	LOAD_FP8_CONSTS_ARM64
+	LOAD_FP8_SAFE_CONSTS_ARM64
+
+	VEOR V0.B16, V0.B16, V0.B16
+	VEOR V1.B16, V1.B16, V1.B16
+	VEOR V15.B16, V15.B16, V15.B16
+
+	CMP $8, R2
+	BLT dot_fp8_fast_arm64_tail4
+
+dot_fp8_fast_arm64_loop8:
+	VLD1.P 16(R1), [V16.S4]
+	CHECK_B_SAFE_ARM64
+	DECODE_FP8_4_TO_F32_ARM64(R0)
+	WORD $0x4E30CE80 // FMLA V0.4S, V20.4S, V16.4S
+
+	VLD1.P 16(R1), [V16.S4]
+	CHECK_B_SAFE_ARM64
+	DECODE_FP8_4_TO_F32_ARM64(R0)
+	WORD $0x4E30CE81 // FMLA V1.4S, V20.4S, V16.4S
+
+	SUB $8, R2
+	CMP $8, R2
+	BGE dot_fp8_fast_arm64_loop8
+
+dot_fp8_fast_arm64_tail4:
+	CBZ R2, dot_fp8_fast_arm64_done
+
+	VLD1.P 16(R1), [V16.S4]
+	CHECK_B_SAFE_ARM64
+	DECODE_FP8_4_TO_F32_ARM64(R0)
+	WORD $0x4E30CE80 // FMLA V0.4S, V20.4S, V16.4S
+
+dot_fp8_fast_arm64_done:
+	VMOV V15.D[0], R7
+	VMOV V15.D[1], R8
+	ORR R8, R7, R7
+	MOVD $0x8000000080000000, R8
+	TST R8, R7
+	BNE dot_fp8_fast_arm64_unsafe
+
+	WORD $0x0E617815 // FCVTL V21.2D, V0.2S
+	WORD $0x4E617816 // FCVTL2 V22.2D, V0.4S
+	WORD $0x4E76D6B5 // FADD V21.2D, V21.2D, V22.2D
+	WORD $0x0E617837 // FCVTL V23.2D, V1.2S
+	WORD $0x4E617838 // FCVTL2 V24.2D, V1.4S
+	WORD $0x4E78D6F7 // FADD V23.2D, V23.2D, V24.2D
+	WORD $0x4E77D6B5 // FADD V21.2D, V21.2D, V23.2D
+	WORD $0x7E70DAB5 // FADDP D21, V21.2D
+	FMOVD F21, ret+24(FP)
+	MOVW $1, R7
+	MOVB R7, ret1+32(FP)
+	RET
+
+dot_fp8_fast_arm64_unsafe:
+	FMOVD ZR, F0
+	FMOVD F0, ret+24(FP)
+	MOVB ZR, ret1+32(FP)
+	RET
+
+// func l2SquaredFP8E4M3Float32FastARM64(a *byte, scale float32, b *float32, n int) (float64, bool)
+// Precondition: n is a positive multiple of 4.
+TEXT ·l2SquaredFP8E4M3Float32FastARM64(SB), NOSPLIT, $0-41
+	MOVD a+0(FP), R0
+	FMOVS scale+8(FP), F8
+	WORD $0x4E040508 // DUP V8.4S, V8.S[0]
+	MOVD b+16(FP), R1
+	MOVD n+24(FP), R2
+
+	LOAD_FP8_CONSTS_ARM64
+	LOAD_FP8_SAFE_CONSTS_ARM64
+
+	VEOR V0.B16, V0.B16, V0.B16
+	VEOR V1.B16, V1.B16, V1.B16
+	VEOR V15.B16, V15.B16, V15.B16
+
+	CMP $8, R2
+	BLT l2_fp8_fast_arm64_tail4
+
+l2_fp8_fast_arm64_loop8:
+	VLD1.P 16(R1), [V16.S4]
+	CHECK_B_SAFE_ARM64
+	DECODE_FP8_4_TO_F32_ARM64(R0)
+	VORR V16.B16, V16.B16, V21.B16
+	WORD $0x4EA8CE95 // FMLS V21.4S, V20.4S, V8.4S (b - scale*a)
+	WORD $0x4E35CEA0 // FMLA V0.4S, V21.4S, V21.4S
+
+	VLD1.P 16(R1), [V16.S4]
+	CHECK_B_SAFE_ARM64
+	DECODE_FP8_4_TO_F32_ARM64(R0)
+	VORR V16.B16, V16.B16, V21.B16
+	WORD $0x4EA8CE95 // FMLS V21.4S, V20.4S, V8.4S
+	WORD $0x4E35CEA1 // FMLA V1.4S, V21.4S, V21.4S
+
+	SUB $8, R2
+	CMP $8, R2
+	BGE l2_fp8_fast_arm64_loop8
+
+l2_fp8_fast_arm64_tail4:
+	CBZ R2, l2_fp8_fast_arm64_done
+
+	VLD1.P 16(R1), [V16.S4]
+	CHECK_B_SAFE_ARM64
+	DECODE_FP8_4_TO_F32_ARM64(R0)
+	VORR V16.B16, V16.B16, V21.B16
+	WORD $0x4EA8CE95 // FMLS V21.4S, V20.4S, V8.4S
+	WORD $0x4E35CEA0 // FMLA V0.4S, V21.4S, V21.4S
+
+l2_fp8_fast_arm64_done:
+	VMOV V15.D[0], R7
+	VMOV V15.D[1], R8
+	ORR R8, R7, R7
+	MOVD $0x8000000080000000, R8
+	TST R8, R7
+	BNE l2_fp8_fast_arm64_unsafe
+
+	WORD $0x0E617815 // FCVTL V21.2D, V0.2S
+	WORD $0x4E617816 // FCVTL2 V22.2D, V0.4S
+	WORD $0x4E76D6B5 // FADD V21.2D, V21.2D, V22.2D
+	WORD $0x0E617837 // FCVTL V23.2D, V1.2S
+	WORD $0x4E617838 // FCVTL2 V24.2D, V1.4S
+	WORD $0x4E78D6F7 // FADD V23.2D, V23.2D, V24.2D
+	WORD $0x4E77D6B5 // FADD V21.2D, V21.2D, V23.2D
+	WORD $0x7E70DAB5 // FADDP D21, V21.2D
+	FMOVD F21, ret+32(FP)
+	MOVW $1, R7
+	MOVB R7, ret1+40(FP)
+	RET
+
+l2_fp8_fast_arm64_unsafe:
+	FMOVD ZR, F0
+	FMOVD F0, ret+32(FP)
+	MOVB ZR, ret1+40(FP)
+	RET
+
+// func dotFP8E4M3Float32Batch4FastARM64(a0, a1, a2, a3 *byte, b *float32, n int, out *float64) bool
+// Precondition: n is a positive multiple of 4.
+TEXT ·dotFP8E4M3Float32Batch4FastARM64(SB), NOSPLIT, $0-57
+	MOVD a0+0(FP), R0
+	MOVD a1+8(FP), R1
+	MOVD a2+16(FP), R2
+	MOVD a3+24(FP), R3
+	MOVD b+32(FP), R4
+	MOVD n+40(FP), R5
+	MOVD out+48(FP), R6
+
+	LOAD_FP8_CONSTS_ARM64
+	LOAD_FP8_SAFE_CONSTS_ARM64
+
+	VEOR V0.B16, V0.B16, V0.B16
+	VEOR V1.B16, V1.B16, V1.B16
+	VEOR V2.B16, V2.B16, V2.B16
+	VEOR V3.B16, V3.B16, V3.B16
+	VEOR V15.B16, V15.B16, V15.B16
+
+dot_fp8_b4_fast_arm64_loop4:
+	VLD1.P 16(R4), [V16.S4]
+	CHECK_B_SAFE_ARM64
+
+	DECODE_FP8_4_TO_F32_ARM64(R0)
+	WORD $0x4E30CE80 // FMLA V0.4S, V20.4S, V16.4S
+
+	DECODE_FP8_4_TO_F32_ARM64(R1)
+	WORD $0x4E30CE81 // FMLA V1.4S, V20.4S, V16.4S
+
+	DECODE_FP8_4_TO_F32_ARM64(R2)
+	WORD $0x4E30CE82 // FMLA V2.4S, V20.4S, V16.4S
+
+	DECODE_FP8_4_TO_F32_ARM64(R3)
+	WORD $0x4E30CE83 // FMLA V3.4S, V20.4S, V16.4S
+
+	SUB $4, R5
+	CBNZ R5, dot_fp8_b4_fast_arm64_loop4
+
+	VMOV V15.D[0], R7
+	VMOV V15.D[1], R8
+	ORR R8, R7, R7
+	MOVD $0x8000000080000000, R8
+	TST R8, R7
+	BNE dot_fp8_b4_fast_arm64_unsafe
+
+	// Reduce V0 -> out[0]
+	WORD $0x0E617815 // FCVTL V21.2D, V0.2S
+	WORD $0x4E617816 // FCVTL2 V22.2D, V0.4S
+	WORD $0x4E76D6B5 // FADD V21.2D, V21.2D, V22.2D
+	WORD $0x7E70DAB5 // FADDP D21, V21.2D
+	FMOVD F21, 0(R6)
+
+	// Reduce V1 -> out[1]
+	WORD $0x0E617835 // FCVTL V21.2D, V1.2S
+	WORD $0x4E617836 // FCVTL2 V22.2D, V1.4S
+	WORD $0x4E76D6B5 // FADD V21.2D, V21.2D, V22.2D
+	WORD $0x7E70DAB5 // FADDP D21, V21.2D
+	FMOVD F21, 8(R6)
+
+	// Reduce V2 -> out[2]
+	WORD $0x0E617855 // FCVTL V21.2D, V2.2S
+	WORD $0x4E617856 // FCVTL2 V22.2D, V2.4S
+	WORD $0x4E76D6B5 // FADD V21.2D, V21.2D, V22.2D
+	WORD $0x7E70DAB5 // FADDP D21, V21.2D
+	FMOVD F21, 16(R6)
+
+	// Reduce V3 -> out[3]
+	WORD $0x0E617875 // FCVTL V21.2D, V3.2S
+	WORD $0x4E617876 // FCVTL2 V22.2D, V3.4S
+	WORD $0x4E76D6B5 // FADD V21.2D, V21.2D, V22.2D
+	WORD $0x7E70DAB5 // FADDP D21, V21.2D
+	FMOVD F21, 24(R6)
+
+	MOVW $1, R7
+	MOVB R7, ret+56(FP)
+	RET
+
+dot_fp8_b4_fast_arm64_unsafe:
+	MOVB ZR, ret+56(FP)
+	RET
+
+// func l2SquaredFP8E4M3Float32Batch4FastARM64(a0, a1, a2, a3 *byte, s0, s1, s2, s3 float32, b *float32, n int, out *float64) bool
+// Precondition: n is a positive multiple of 4.
+TEXT ·l2SquaredFP8E4M3Float32Batch4FastARM64(SB), NOSPLIT, $0-73
+	MOVD a0+0(FP), R0
+	MOVD a1+8(FP), R1
+	MOVD a2+16(FP), R2
+	MOVD a3+24(FP), R3
+	FMOVS s0+32(FP), F8
+	WORD $0x4E040508 // DUP V8.4S, V8.S[0]
+	FMOVS s1+36(FP), F9
+	WORD $0x4E040529 // DUP V9.4S, V9.S[0]
+	FMOVS s2+40(FP), F10
+	WORD $0x4E04054A // DUP V10.4S, V10.S[0]
+	FMOVS s3+44(FP), F11
+	WORD $0x4E04056B // DUP V11.4S, V11.S[0]
+	MOVD b+48(FP), R4
+	MOVD n+56(FP), R5
+	MOVD out+64(FP), R6
+
+	LOAD_FP8_CONSTS_ARM64
+	LOAD_FP8_SAFE_CONSTS_ARM64
+
+	VEOR V0.B16, V0.B16, V0.B16
+	VEOR V1.B16, V1.B16, V1.B16
+	VEOR V2.B16, V2.B16, V2.B16
+	VEOR V3.B16, V3.B16, V3.B16
+	VEOR V15.B16, V15.B16, V15.B16
+
+l2_fp8_b4_fast_arm64_loop4:
+	VLD1.P 16(R4), [V16.S4]
+	CHECK_B_SAFE_ARM64
+
+	DECODE_FP8_4_TO_F32_ARM64(R0)
+	VORR V16.B16, V16.B16, V21.B16
+	WORD $0x4EA8CE95 // FMLS V21.4S, V20.4S, V8.4S
+	WORD $0x4E35CEA0 // FMLA V0.4S, V21.4S, V21.4S
+
+	DECODE_FP8_4_TO_F32_ARM64(R1)
+	VORR V16.B16, V16.B16, V21.B16
+	WORD $0x4EA9CE95 // FMLS V21.4S, V20.4S, V9.4S
+	WORD $0x4E35CEA1 // FMLA V1.4S, V21.4S, V21.4S
+
+	DECODE_FP8_4_TO_F32_ARM64(R2)
+	VORR V16.B16, V16.B16, V21.B16
+	WORD $0x4EAACE95 // FMLS V21.4S, V20.4S, V10.4S
+	WORD $0x4E35CEA2 // FMLA V2.4S, V21.4S, V21.4S
+
+	DECODE_FP8_4_TO_F32_ARM64(R3)
+	VORR V16.B16, V16.B16, V21.B16
+	WORD $0x4EABCE95 // FMLS V21.4S, V20.4S, V11.4S
+	WORD $0x4E35CEA3 // FMLA V3.4S, V21.4S, V21.4S
+
+	SUB $4, R5
+	CBNZ R5, l2_fp8_b4_fast_arm64_loop4
+
+	VMOV V15.D[0], R7
+	VMOV V15.D[1], R8
+	ORR R8, R7, R7
+	MOVD $0x8000000080000000, R8
+	TST R8, R7
+	BNE l2_fp8_b4_fast_arm64_unsafe
+
+	// Reduce V0 -> out[0]
+	WORD $0x0E617815 // FCVTL V21.2D, V0.2S
+	WORD $0x4E617816 // FCVTL2 V22.2D, V0.4S
+	WORD $0x4E76D6B5 // FADD V21.2D, V21.2D, V22.2D
+	WORD $0x7E70DAB5 // FADDP D21, V21.2D
+	FMOVD F21, 0(R6)
+
+	// Reduce V1 -> out[1]
+	WORD $0x0E617835 // FCVTL V21.2D, V1.2S
+	WORD $0x4E617836 // FCVTL2 V22.2D, V1.4S
+	WORD $0x4E76D6B5 // FADD V21.2D, V21.2D, V22.2D
+	WORD $0x7E70DAB5 // FADDP D21, V21.2D
+	FMOVD F21, 8(R6)
+
+	// Reduce V2 -> out[2]
+	WORD $0x0E617855 // FCVTL V21.2D, V2.2S
+	WORD $0x4E617856 // FCVTL2 V22.2D, V2.4S
+	WORD $0x4E76D6B5 // FADD V21.2D, V21.2D, V22.2D
+	WORD $0x7E70DAB5 // FADDP D21, V21.2D
+	FMOVD F21, 16(R6)
+
+	// Reduce V3 -> out[3]
+	WORD $0x0E617875 // FCVTL V21.2D, V3.2S
+	WORD $0x4E617876 // FCVTL2 V22.2D, V3.4S
+	WORD $0x4E76D6B5 // FADD V21.2D, V21.2D, V22.2D
+	WORD $0x7E70DAB5 // FADDP D21, V21.2D
+	FMOVD F21, 24(R6)
+
+	MOVW $1, R7
+	MOVB R7, ret+72(FP)
+	RET
+
+l2_fp8_b4_fast_arm64_unsafe:
+	MOVB ZR, ret+72(FP)
+	RET
+
+// --- Exact FP64-widened fallback kernels ---
 
 // func dotFP8E4M3Float32ARM64(a *byte, b *float32, n int) float64
 // Precondition: n is a positive multiple of 4.

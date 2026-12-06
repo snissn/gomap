@@ -2,12 +2,35 @@
 
 #include "textflag.h"
 
-// Load the 5 broadcast constants for bit-parallel OCP FP8 E4M3FN -> IEEE-754 FP32:
+// Broadcast 32-byte constants for in-loop query safe-range checks.
+// Safe FP32 query range: b == ±0.0 || exp(b) ∈ [87, 167] (i.e. [2^-40, 2^41)).
+// For abs_b = bits(b) & 0x7FFFFFFF:
+//   bit31(abs_b + 0x7FFFFFFF) == 1 iff abs_b != 0
+//   bit31(abs_b - 0x2B800000) == 1 iff abs_b < 2^-40
+//   bit31(abs_b + 0x2C000000) == 1 iff abs_b >= 2^41 || Inf || NaN
+DATA fp8AbsMask<>+0(SB)/8, $0x7fffffff7fffffff
+DATA fp8AbsMask<>+8(SB)/8, $0x7fffffff7fffffff
+DATA fp8AbsMask<>+16(SB)/8, $0x7fffffff7fffffff
+DATA fp8AbsMask<>+24(SB)/8, $0x7fffffff7fffffff
+GLOBL fp8AbsMask<>(SB), (RODATA|NOPTR), $32
+
+DATA fp8MinExp<>+0(SB)/8, $0x2b8000002b800000
+DATA fp8MinExp<>+8(SB)/8, $0x2b8000002b800000
+DATA fp8MinExp<>+16(SB)/8, $0x2b8000002b800000
+DATA fp8MinExp<>+24(SB)/8, $0x2b8000002b800000
+GLOBL fp8MinExp<>(SB), (RODATA|NOPTR), $32
+
+DATA fp8MaxAdd<>+0(SB)/8, $0x2c0000002c000000
+DATA fp8MaxAdd<>+8(SB)/8, $0x2c0000002c000000
+DATA fp8MaxAdd<>+16(SB)/8, $0x2c0000002c000000
+DATA fp8MaxAdd<>+24(SB)/8, $0x2c0000002c000000
+GLOBL fp8MaxAdd<>(SB), (RODATA|NOPTR), $32
+
+// Load the 4 broadcast constants for bit-parallel OCP FP8 E4M3FN -> IEEE-754 FP32:
 //   Y11 = 0x0000007F (abs mask & NaN sentinel)
 //   Y12 = 0x00000007 (subnormal/normal threshold: normal iff abs > 7)
-//   Y13 = 0x3C000000 (exponent bias adjustment (127 - 7) << 23)
-//   Y14 = 0x3B000000 (float32(1.0 / 512.0) = 2^-9 subnormal scale)
-//   Y15 = 0x7FC00000 (quiet NaN payload)
+//   Y13 = 0x3C000000 (normal exponent bias adjustment (127 - 7) << 23)
+//   Y14 = 0x3C800000 (subnormal bias adjustment AND float32(2^-6))
 #define LOAD_FP8_CONSTS_AVX2 \
 	MOVL $0x0000007f, AX; \
 	VMOVD AX, X11; \
@@ -18,30 +41,335 @@
 	MOVL $0x3c000000, AX; \
 	VMOVD AX, X13; \
 	VPBROADCASTD X13, Y13; \
-	MOVL $0x3b000000, AX; \
+	MOVL $0x3c800000, AX; \
 	VMOVD AX, X14; \
-	VPBROADCASTD X14, Y14; \
-	MOVL $0x7fc00000, AX; \
-	VMOVD AX, X15; \
-	VPBROADCASTD X15, Y15
+	VPBROADCASTD X14, Y14
 
 // Decode 8 OCP FP8 E4M3FN bytes at (PTR) into 8 IEEE-754 float32 lanes in Y8.
-// Preserves all 256 codepoints identically (including ±0, subnormals, normals,
-// and ±qNaN for 0x7F/0xFF). Clobbers Y6, Y7, Y8, Y9, Y10.
-#define DECODE_FP8_8_AVX2(PTR) \
-	VPMOVZXBD (PTR), Y6; \
+// Preserves all 256 codepoints (including ±0, subnormals, normals, and qNaN
+// for 0x7F/0xFF). Clobbers Y6, Y7, Y8, Y9, Y10.
+#define DECODE_FP8_8_AVX2(SRC) \
+	VPMOVZXBD SRC, Y6; \
 	VPAND Y11, Y6, Y7; \
 	VPXOR Y7, Y6, Y6; \
 	VPSLLD $24, Y6, Y6; \
-	VCVTDQ2PS Y7, Y8; \
-	VMULPS Y14, Y8, Y8; \
-	VPSLLD $20, Y7, Y9; \
-	VPADDD Y13, Y9, Y9; \
+	VPSLLD $20, Y7, Y8; \
+	VPADDD Y13, Y8, Y9; \
+	VPADDD Y14, Y8, Y8; \
+	VSUBPS Y14, Y8, Y8; \
 	VPCMPGTD Y12, Y7, Y10; \
-	VPBLENDVB Y10, Y9, Y8, Y8; \
+	VBLENDVPS Y10, Y9, Y8, Y8; \
 	VPCMPEQD Y11, Y7, Y10; \
-	VPBLENDVB Y10, Y15, Y8, Y8; \
-	VPOR Y6, Y8, Y8
+	VORPS Y10, Y8, Y8; \
+	VORPS Y6, Y8, Y8
+
+// Accumulate unsafe-range sign bits for 8 float32 query lanes in BREG into STICKY.
+// Clobbers Y6, Y7, Y8.
+#define CHECK_B_SAFE_AVX2(BREG, STICKY) \
+	VPAND fp8AbsMask<>(SB), BREG, Y6; \
+	VPADDD fp8AbsMask<>(SB), Y6, Y7; \
+	VPSUBD fp8MinExp<>(SB), Y6, Y8; \
+	VPAND Y8, Y7, Y7; \
+	VPADDD fp8MaxAdd<>(SB), Y6, Y8; \
+	VPOR Y8, Y7, Y7; \
+	VPOR Y7, STICKY, STICKY
+
+// Widen 8 float32 lanes in YACC/XACC to float64, horizontally sum, and store to DST.
+// Clobbers Y6, Y7.
+#define REDUCE_F32_TO_F64_AVX2(YACC, XACC, DST) \
+	VCVTPS2PD XACC, Y6; \
+	VEXTRACTF128 $1, YACC, X7; \
+	VCVTPS2PD X7, Y7; \
+	VADDPD Y7, Y6, Y6; \
+	VEXTRACTF128 $1, Y6, X7; \
+	VADDPD X7, X6, X6; \
+	VUNPCKHPD X6, X6, X7; \
+	VADDSD X7, X6, X6; \
+	VMOVSD X6, DST
+
+// func dotFP8E4M3Float32FastAVX2(a *byte, b *float32, n int) (float64, bool)
+// Precondition: n is a positive multiple of 8.
+TEXT ·dotFP8E4M3Float32FastAVX2(SB), NOSPLIT, $0-33
+	MOVQ a+0(FP), SI
+	MOVQ b+8(FP), DI
+	MOVQ n+16(FP), CX
+
+	LOAD_FP8_CONSTS_AVX2
+
+	VXORPS Y0, Y0, Y0
+	VXORPS Y1, Y1, Y1
+	VPXOR Y5, Y5, Y5
+
+	CMPQ CX, $16
+	JB dot_fp8_fast_tail8
+
+dot_fp8_fast_loop16:
+	VMOVUPS 0(DI), Y4
+	CHECK_B_SAFE_AVX2(Y4, Y5)
+	DECODE_FP8_8_AVX2((SI))
+	VFMADD231PS Y4, Y8, Y0
+
+	VMOVUPS 32(DI), Y4
+	CHECK_B_SAFE_AVX2(Y4, Y5)
+	DECODE_FP8_8_AVX2(8(SI))
+	VFMADD231PS Y4, Y8, Y1
+
+	ADDQ $16, SI
+	ADDQ $64, DI
+	SUBQ $16, CX
+	CMPQ CX, $16
+	JAE dot_fp8_fast_loop16
+
+dot_fp8_fast_tail8:
+	TESTQ CX, CX
+	JZ dot_fp8_fast_done
+
+	VMOVUPS 0(DI), Y4
+	CHECK_B_SAFE_AVX2(Y4, Y5)
+	DECODE_FP8_8_AVX2((SI))
+	VFMADD231PS Y4, Y8, Y0
+
+dot_fp8_fast_done:
+	VMOVMSKPS Y5, AX
+	TESTL AX, AX
+	JNZ dot_fp8_fast_unsafe
+
+	VCVTPS2PD X0, Y6
+	VEXTRACTF128 $1, Y0, X7
+	VCVTPS2PD X7, Y7
+	VADDPD Y7, Y6, Y6
+
+	VCVTPS2PD X1, Y8
+	VEXTRACTF128 $1, Y1, X9
+	VCVTPS2PD X9, Y9
+	VADDPD Y9, Y8, Y8
+
+	VADDPD Y8, Y6, Y6
+	VEXTRACTF128 $1, Y6, X7
+	VADDPD X7, X6, X6
+	VUNPCKHPD X6, X6, X7
+	VADDSD X7, X6, X6
+	VMOVSD X6, ret+24(FP)
+	MOVB $1, ret1+32(FP)
+	VZEROUPPER
+	RET
+
+dot_fp8_fast_unsafe:
+	VXORPD X0, X0, X0
+	VMOVSD X0, ret+24(FP)
+	MOVB $0, ret1+32(FP)
+	VZEROUPPER
+	RET
+
+// func l2SquaredFP8E4M3Float32FastAVX2(a *byte, scale float32, b *float32, n int) (float64, bool)
+// Precondition: n is a positive multiple of 8.
+TEXT ·l2SquaredFP8E4M3Float32FastAVX2(SB), NOSPLIT, $0-41
+	MOVQ a+0(FP), SI
+	VBROADCASTSS scale+8(FP), Y2
+	MOVQ b+16(FP), DI
+	MOVQ n+24(FP), CX
+
+	LOAD_FP8_CONSTS_AVX2
+
+	VXORPS Y0, Y0, Y0
+	VXORPS Y1, Y1, Y1
+	VPXOR Y5, Y5, Y5
+
+	CMPQ CX, $16
+	JB l2_fp8_fast_tail8
+
+l2_fp8_fast_loop16:
+	VMOVUPS 0(DI), Y4
+	CHECK_B_SAFE_AVX2(Y4, Y5)
+	DECODE_FP8_8_AVX2((SI))
+	VFMSUB213PS Y4, Y2, Y8
+	VFMADD231PS Y8, Y8, Y0
+
+	VMOVUPS 32(DI), Y4
+	CHECK_B_SAFE_AVX2(Y4, Y5)
+	DECODE_FP8_8_AVX2(8(SI))
+	VFMSUB213PS Y4, Y2, Y8
+	VFMADD231PS Y8, Y8, Y1
+
+	ADDQ $16, SI
+	ADDQ $64, DI
+	SUBQ $16, CX
+	CMPQ CX, $16
+	JAE l2_fp8_fast_loop16
+
+l2_fp8_fast_tail8:
+	TESTQ CX, CX
+	JZ l2_fp8_fast_done
+
+	VMOVUPS 0(DI), Y4
+	CHECK_B_SAFE_AVX2(Y4, Y5)
+	DECODE_FP8_8_AVX2((SI))
+	VFMSUB213PS Y4, Y2, Y8
+	VFMADD231PS Y8, Y8, Y0
+
+l2_fp8_fast_done:
+	VMOVMSKPS Y5, AX
+	TESTL AX, AX
+	JNZ l2_fp8_fast_unsafe
+
+	VCVTPS2PD X0, Y6
+	VEXTRACTF128 $1, Y0, X7
+	VCVTPS2PD X7, Y7
+	VADDPD Y7, Y6, Y6
+
+	VCVTPS2PD X1, Y8
+	VEXTRACTF128 $1, Y1, X9
+	VCVTPS2PD X9, Y9
+	VADDPD Y9, Y8, Y8
+
+	VADDPD Y8, Y6, Y6
+	VEXTRACTF128 $1, Y6, X7
+	VADDPD X7, X6, X6
+	VUNPCKHPD X6, X6, X7
+	VADDSD X7, X6, X6
+	VMOVSD X6, ret+32(FP)
+	MOVB $1, ret1+40(FP)
+	VZEROUPPER
+	RET
+
+l2_fp8_fast_unsafe:
+	VXORPD X0, X0, X0
+	VMOVSD X0, ret+32(FP)
+	MOVB $0, ret1+40(FP)
+	VZEROUPPER
+	RET
+
+// func dotFP8E4M3Float32Batch4FastAVX2(a0, a1, a2, a3 *byte, b *float32, n int, out *float64) bool
+// Precondition: n is a positive multiple of 8.
+TEXT ·dotFP8E4M3Float32Batch4FastAVX2(SB), NOSPLIT, $0-57
+	MOVQ a0+0(FP), R8
+	MOVQ a1+8(FP), R9
+	MOVQ a2+16(FP), R10
+	MOVQ a3+24(FP), R11
+	MOVQ b+32(FP), DI
+	MOVQ n+40(FP), CX
+	MOVQ out+48(FP), DX
+
+	LOAD_FP8_CONSTS_AVX2
+
+	VXORPS Y0, Y0, Y0
+	VXORPS Y1, Y1, Y1
+	VXORPS Y2, Y2, Y2
+	VXORPS Y3, Y3, Y3
+	VPXOR Y5, Y5, Y5
+
+dot_fp8_b4_fast_loop8:
+	VMOVUPS 0(DI), Y4
+	CHECK_B_SAFE_AVX2(Y4, Y5)
+
+	DECODE_FP8_8_AVX2((R8))
+	VFMADD231PS Y4, Y8, Y0
+
+	DECODE_FP8_8_AVX2((R9))
+	VFMADD231PS Y4, Y8, Y1
+
+	DECODE_FP8_8_AVX2((R10))
+	VFMADD231PS Y4, Y8, Y2
+
+	DECODE_FP8_8_AVX2((R11))
+	VFMADD231PS Y4, Y8, Y3
+
+	ADDQ $8, R8
+	ADDQ $8, R9
+	ADDQ $8, R10
+	ADDQ $8, R11
+	ADDQ $32, DI
+	SUBQ $8, CX
+	JNZ dot_fp8_b4_fast_loop8
+
+	VMOVMSKPS Y5, AX
+	TESTL AX, AX
+	JNZ dot_fp8_b4_fast_unsafe
+
+	REDUCE_F32_TO_F64_AVX2(Y0, X0, 0(DX))
+	REDUCE_F32_TO_F64_AVX2(Y1, X1, 8(DX))
+	REDUCE_F32_TO_F64_AVX2(Y2, X2, 16(DX))
+	REDUCE_F32_TO_F64_AVX2(Y3, X3, 24(DX))
+
+	MOVB $1, ret+56(FP)
+	VZEROUPPER
+	RET
+
+dot_fp8_b4_fast_unsafe:
+	MOVB $0, ret+56(FP)
+	VZEROUPPER
+	RET
+
+// func l2SquaredFP8E4M3Float32Batch4FastAVX2(a0, a1, a2, a3 *byte, s0, s1, s2, s3 float32, b *float32, n int, out *float64) bool
+// Precondition: n is a positive multiple of 8.
+TEXT ·l2SquaredFP8E4M3Float32Batch4FastAVX2(SB), NOSPLIT, $0-73
+	MOVQ a0+0(FP), R8
+	MOVQ a1+8(FP), R9
+	MOVQ a2+16(FP), R10
+	MOVQ a3+24(FP), R11
+	MOVQ b+48(FP), DI
+	MOVQ n+56(FP), CX
+	MOVQ out+64(FP), DX
+
+	LOAD_FP8_CONSTS_AVX2
+
+	VXORPS Y0, Y0, Y0
+	VXORPS Y1, Y1, Y1
+	VXORPS Y2, Y2, Y2
+	VXORPS Y3, Y3, Y3
+	VPXOR Y5, Y5, Y5
+
+l2_fp8_b4_fast_loop8:
+	VMOVUPS 0(DI), Y4
+	CHECK_B_SAFE_AVX2(Y4, Y5)
+
+	DECODE_FP8_8_AVX2((R8))
+	VBROADCASTSS s0+32(FP), Y9
+	VFMSUB213PS Y4, Y9, Y8
+	VFMADD231PS Y8, Y8, Y0
+
+	DECODE_FP8_8_AVX2((R9))
+	VBROADCASTSS s1+36(FP), Y9
+	VFMSUB213PS Y4, Y9, Y8
+	VFMADD231PS Y8, Y8, Y1
+
+	DECODE_FP8_8_AVX2((R10))
+	VBROADCASTSS s2+40(FP), Y9
+	VFMSUB213PS Y4, Y9, Y8
+	VFMADD231PS Y8, Y8, Y2
+
+	DECODE_FP8_8_AVX2((R11))
+	VBROADCASTSS s3+44(FP), Y9
+	VFMSUB213PS Y4, Y9, Y8
+	VFMADD231PS Y8, Y8, Y3
+
+	ADDQ $8, R8
+	ADDQ $8, R9
+	ADDQ $8, R10
+	ADDQ $8, R11
+	ADDQ $32, DI
+	SUBQ $8, CX
+	JNZ l2_fp8_b4_fast_loop8
+
+	VMOVMSKPS Y5, AX
+	TESTL AX, AX
+	JNZ l2_fp8_b4_fast_unsafe
+
+	REDUCE_F32_TO_F64_AVX2(Y0, X0, 0(DX))
+	REDUCE_F32_TO_F64_AVX2(Y1, X1, 8(DX))
+	REDUCE_F32_TO_F64_AVX2(Y2, X2, 16(DX))
+	REDUCE_F32_TO_F64_AVX2(Y3, X3, 24(DX))
+
+	MOVB $1, ret+72(FP)
+	VZEROUPPER
+	RET
+
+l2_fp8_b4_fast_unsafe:
+	MOVB $0, ret+72(FP)
+	VZEROUPPER
+	RET
+
+// --- Exact FP64-widened fallback kernels (used when query or scale is outside safe FP32 range) ---
 
 // func dotFP8E4M3Float32AVX2(a *byte, b *float32, n int) float64
 // Precondition: n is a positive multiple of 8.
@@ -56,7 +384,7 @@ TEXT ·dotFP8E4M3Float32AVX2(SB), NOSPLIT, $0-32
 	VXORPD Y1, Y1, Y1
 
 dot_fp8_loop8:
-	DECODE_FP8_8_AVX2(SI)
+	DECODE_FP8_8_AVX2((SI))
 	VCVTPS2PD X8, Y6
 	VEXTRACTF128 $1, Y8, X7
 	VCVTPS2PD X7, Y7
@@ -92,7 +420,7 @@ TEXT ·l2SquaredFP8E4M3Float32AVX2(SB), NOSPLIT, $0-40
 	VXORPD Y1, Y1, Y1
 
 l2_fp8_loop8:
-	DECODE_FP8_8_AVX2(SI)
+	DECODE_FP8_8_AVX2((SI))
 	VCVTPS2PD X8, Y6
 	VEXTRACTF128 $1, Y8, X7
 	VCVTPS2PD X7, Y7
@@ -140,28 +468,28 @@ dot_fp8_b4_loop8:
 	VCVTPS2PD 0(DI), Y4
 	VCVTPS2PD 16(DI), Y5
 
-	DECODE_FP8_8_AVX2(R8)
+	DECODE_FP8_8_AVX2((R8))
 	VCVTPS2PD X8, Y6
 	VEXTRACTF128 $1, Y8, X7
 	VCVTPS2PD X7, Y7
 	VFMADD231PD Y4, Y6, Y0
 	VFMADD231PD Y5, Y7, Y0
 
-	DECODE_FP8_8_AVX2(R9)
+	DECODE_FP8_8_AVX2((R9))
 	VCVTPS2PD X8, Y6
 	VEXTRACTF128 $1, Y8, X7
 	VCVTPS2PD X7, Y7
 	VFMADD231PD Y4, Y6, Y1
 	VFMADD231PD Y5, Y7, Y1
 
-	DECODE_FP8_8_AVX2(R10)
+	DECODE_FP8_8_AVX2((R10))
 	VCVTPS2PD X8, Y6
 	VEXTRACTF128 $1, Y8, X7
 	VCVTPS2PD X7, Y7
 	VFMADD231PD Y4, Y6, Y2
 	VFMADD231PD Y5, Y7, Y2
 
-	DECODE_FP8_8_AVX2(R11)
+	DECODE_FP8_8_AVX2((R11))
 	VCVTPS2PD X8, Y6
 	VEXTRACTF128 $1, Y8, X7
 	VCVTPS2PD X7, Y7
@@ -229,7 +557,7 @@ l2_fp8_b4_loop8:
 	VCVTPS2PD 0(DI), Y4
 	VCVTPS2PD 16(DI), Y5
 
-	DECODE_FP8_8_AVX2(R8)
+	DECODE_FP8_8_AVX2((R8))
 	VCVTPS2PD X8, Y6
 	VEXTRACTF128 $1, Y8, X7
 	VCVTPS2PD X7, Y7
@@ -241,7 +569,7 @@ l2_fp8_b4_loop8:
 	VFMADD231PD Y6, Y6, Y0
 	VFMADD231PD Y7, Y7, Y0
 
-	DECODE_FP8_8_AVX2(R9)
+	DECODE_FP8_8_AVX2((R9))
 	VCVTPS2PD X8, Y6
 	VEXTRACTF128 $1, Y8, X7
 	VCVTPS2PD X7, Y7
@@ -253,7 +581,7 @@ l2_fp8_b4_loop8:
 	VFMADD231PD Y6, Y6, Y1
 	VFMADD231PD Y7, Y7, Y1
 
-	DECODE_FP8_8_AVX2(R10)
+	DECODE_FP8_8_AVX2((R10))
 	VCVTPS2PD X8, Y6
 	VEXTRACTF128 $1, Y8, X7
 	VCVTPS2PD X7, Y7
@@ -265,7 +593,7 @@ l2_fp8_b4_loop8:
 	VFMADD231PD Y6, Y6, Y2
 	VFMADD231PD Y7, Y7, Y2
 
-	DECODE_FP8_8_AVX2(R11)
+	DECODE_FP8_8_AVX2((R11))
 	VCVTPS2PD X8, Y6
 	VEXTRACTF128 $1, Y8, X7
 	VCVTPS2PD X7, Y7
