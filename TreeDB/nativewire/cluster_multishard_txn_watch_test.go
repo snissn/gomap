@@ -1453,6 +1453,138 @@ func TestNativeWireMultiShard2PCServerOwnedRecoverySurvivesClientDisconnect(t *t
 	})
 }
 
+func TestNativeWireMultiShard2PCBackgroundRetiredAbortNeverReportsCommitSuccess(t *testing.T) {
+	provider := newSimMultiShardClusterProvider(
+		map[string]string{"accounts": "group-a", "ledger": "group-b"},
+		[]string{"group-a", "group-b"},
+	)
+	var failAbort atomic.Bool
+	failAbort.Store(true)
+	provider.prepareHook = func(_ context.Context, _, groupID string, _ uint64, _ []ClusterTxnWrite) error {
+		if groupID == "group-b" {
+			return collections.ErrTxnConflict
+		}
+		return nil
+	}
+	provider.decisionErr = func(_ context.Context, _ string, decision CoordinatorTxnDecision, _ []ShardParticipant) error {
+		if decision == DecisionAbort && failAbort.Load() {
+			return errors.New("coordinator unavailable")
+		}
+		return nil
+	}
+	provider.abortHook = func(_ context.Context, _, groupID string) error {
+		if groupID == "group-a" && failAbort.Load() {
+			return errors.New("group-a unreachable")
+		}
+		return nil
+	}
+
+	srv, cli, cleanup := startMultiShardTestServerWithOpts(t, ServerOptions{
+		ClusterSubmitter: provider,
+	})
+	defer cleanup()
+
+	ctx := context.Background()
+	txnID, err := cli.BeginTxn(ctx)
+	if err != nil {
+		t.Fatalf("BeginTxn: %v", err)
+	}
+	if err := cli.TxnInsert(ctx, txnID, "accounts", []byte("a1"), []byte(`{"v":1}`)); err != nil {
+		t.Fatalf("TxnInsert accounts: %v", err)
+	}
+	if err := cli.TxnInsert(ctx, txnID, "ledger", []byte("l1"), []byte(`{"v":2}`)); err != nil {
+		t.Fatalf("TxnInsert ledger: %v", err)
+	}
+	if err := cli.CommitTxn(ctx, txnID); err == nil {
+		t.Fatalf("expected Phase-1 conflict error")
+	}
+
+	// Heal abort cleanup and wait for server background recovery to retire the entry.
+	failAbort.Store(false)
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if srv.multiShardRecoveryCount() == 0 {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if got := srv.multiShardRecoveryCount(); got != 0 {
+		t.Fatalf("expected background abort recovery to drain to 0, got %d", got)
+	}
+
+	// Retrying CommitTxn after background abort recovery MUST fail (never return ok!).
+	err = cli.CommitTxn(ctx, txnID)
+	var wireErr *WireError
+	if !errors.As(err, &wireErr) || wireErr.Code != iwire.ErrCatalogChanged {
+		t.Fatalf("expected ErrCatalogChanged on CommitTxn after background abort retirement, got %v", err)
+	}
+}
+
+func TestNativeWireMultiShard2PCBackgroundRetiredCommitEnforcesAckBarrier(t *testing.T) {
+	base := newSimMultiShardClusterProvider(
+		map[string]string{"accounts": "group-a", "ledger": "group-b"},
+		[]string{"group-a", "group-b"},
+	)
+	var failGroupBCommit atomic.Bool
+	failGroupBCommit.Store(true)
+	base.commitHook = func(_ context.Context, _, groupID string, _ uint64) error {
+		if groupID == "group-b" && failGroupBCommit.Load() {
+			return raftcluster.ErrCommitAmbiguous
+		}
+		return nil
+	}
+	provider := &simMultiShardAckBarrierProvider{simMultiShardClusterProvider: base}
+
+	srv, cli, cleanup := startMultiShardTestServerWithOpts(t, ServerOptions{
+		ClusterSubmitter: provider,
+		DefaultAckPolicy: iwire.AckSynced,
+	})
+	defer cleanup()
+
+	ctx := context.Background()
+	txnID, err := cli.BeginTxn(ctx)
+	if err != nil {
+		t.Fatalf("BeginTxn: %v", err)
+	}
+	if err := cli.TxnInsert(ctx, txnID, "accounts", []byte("a1"), []byte(`{"v":1}`)); err != nil {
+		t.Fatalf("TxnInsert accounts: %v", err)
+	}
+	if err := cli.TxnInsert(ctx, txnID, "ledger", []byte("l1"), []byte(`{"v":2}`)); err != nil {
+		t.Fatalf("TxnInsert ledger: %v", err)
+	}
+	if err := cli.CommitTxn(ctx, txnID); err == nil {
+		t.Fatalf("expected ambiguous Phase-2 commit error")
+	}
+
+	// Heal group-b and wait for background recovery to finish Phase-2 commit.
+	failGroupBCommit.Store(false)
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if srv.multiShardRecoveryCount() == 0 {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if got := srv.multiShardRecoveryCount(); got != 0 {
+		t.Fatalf("expected background commit recovery to drain to 0, got %d", got)
+	}
+
+	// Retry CommitTxn on the same connection: MUST enforce AckSynced barrier on every shard!
+	if err := cli.CommitTxn(ctx, txnID); err != nil {
+		t.Fatalf("CommitTxn retry after background commit recovery failed: %v", err)
+	}
+	provider.mu.Lock()
+	callsA := append([]iwire.AckPolicy(nil), provider.ackCalls["group-a"]...)
+	callsB := append([]iwire.AckPolicy(nil), provider.ackCalls["group-b"]...)
+	provider.mu.Unlock()
+	if len(callsA) != 1 || callsA[0] != iwire.AckSynced {
+		t.Fatalf("expected group-a AckSynced barrier after background recovery, got %v", callsA)
+	}
+	if len(callsB) != 1 || callsB[0] != iwire.AckSynced {
+		t.Fatalf("expected group-b AckSynced barrier after background recovery, got %v", callsB)
+	}
+}
+
 func BenchmarkNativeWireMultiShard2PCCommit(b *testing.B) {
 	provider := newSimMultiShardClusterProvider(
 		map[string]string{

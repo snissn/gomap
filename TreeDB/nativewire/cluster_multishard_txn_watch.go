@@ -26,12 +26,38 @@ const (
 	multiGroupMaxReconnectAttempts      = 3
 	defaultNativeWireDatabase           = "default"
 	multiShardRecoveryPollInterval      = 25 * time.Millisecond
+	maxMultiShardTerminalOutcomes       = 4096
 )
 
+type multiShardTerminalOutcome struct {
+	committed    bool
+	participants []ShardParticipant
+}
+
 type serverMultiShardRecovery struct {
-	mu      sync.Mutex
-	entries map[string]*multiShard2PCState
-	running bool
+	mu            sync.Mutex
+	entries       map[string]*multiShard2PCState
+	terminal      map[string]multiShardTerminalOutcome
+	terminalOrder []string
+	running       bool
+}
+
+func (reg *serverMultiShardRecovery) recordTerminalLocked(txnID string, outcome multiShardTerminalOutcome) {
+	if txnID == "" {
+		return
+	}
+	if reg.terminal == nil {
+		reg.terminal = make(map[string]multiShardTerminalOutcome)
+	}
+	if _, exists := reg.terminal[txnID]; !exists {
+		reg.terminalOrder = append(reg.terminalOrder, txnID)
+	}
+	reg.terminal[txnID] = outcome
+	for len(reg.terminalOrder) > maxMultiShardTerminalOutcomes {
+		oldest := reg.terminalOrder[0]
+		reg.terminalOrder = reg.terminalOrder[1:]
+		delete(reg.terminal, oldest)
+	}
 }
 
 var serverMultiShardRecoveryMap sync.Map // *Server -> *serverMultiShardRecovery
@@ -47,7 +73,8 @@ func (s *Server) multiShardRecoveryRegistry(create bool) *serverMultiShardRecove
 		return nil
 	}
 	reg := &serverMultiShardRecovery{
-		entries: make(map[string]*multiShard2PCState),
+		entries:  make(map[string]*multiShard2PCState),
+		terminal: make(map[string]multiShardTerminalOutcome),
 	}
 	actual, _ := serverMultiShardRecoveryMap.LoadOrStore(s, reg)
 	return actual.(*serverMultiShardRecovery)
@@ -72,24 +99,29 @@ func (s *Server) retainMultiShardRecovery(provider ClusterMultiShardTxnProvider,
 	}
 }
 
-func (s *Server) lookupMultiShardRecovery(coordTxnID string) *multiShard2PCState {
+func (s *Server) lookupMultiShardRecoveryOrTerminal(coordTxnID string) (*multiShard2PCState, multiShardTerminalOutcome, bool) {
 	reg := s.multiShardRecoveryRegistry(false)
 	if reg == nil || coordTxnID == "" {
-		return nil
+		return nil, multiShardTerminalOutcome{}, false
 	}
 	reg.mu.Lock()
 	rec := reg.entries[coordTxnID]
+	term, hasTerm := reg.terminal[coordTxnID]
 	reg.mu.Unlock()
-	return rec
+	return rec, term, hasTerm
 }
 
-func (s *Server) deleteMultiShardRecovery(coordTxnID string) {
+func (s *Server) retireMultiShardRecovery(coordTxnID string, committed bool, participants []ShardParticipant) {
 	reg := s.multiShardRecoveryRegistry(false)
 	if reg == nil || coordTxnID == "" {
 		return
 	}
 	reg.mu.Lock()
 	delete(reg.entries, coordTxnID)
+	reg.recordTerminalLocked(coordTxnID, multiShardTerminalOutcome{
+		committed:    committed,
+		participants: append([]ShardParticipant(nil), participants...),
+	})
 	reg.mu.Unlock()
 }
 
@@ -138,6 +170,7 @@ func (s *Server) runMultiShardRecoveryLoop(reg *serverMultiShardRecovery, provid
 			abortPending := st.abortPending
 			commitPending := st.decisionPending || st.decisionRecorded
 			txnID := st.txnID
+			participants := append([]ShardParticipant(nil), st.participants...)
 			st.mu.Unlock()
 
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -153,6 +186,10 @@ func (s *Server) runMultiShardRecoveryLoop(reg *serverMultiShardRecovery, provid
 				reg.mu.Lock()
 				if reg.entries[txnID] == st {
 					delete(reg.entries, txnID)
+					reg.recordTerminalLocked(txnID, multiShardTerminalOutcome{
+						committed:    !abortPending && commitPending,
+						participants: participants,
+					})
 				}
 				reg.mu.Unlock()
 			}
@@ -944,9 +981,20 @@ func (s *Server) handleMultiShardTxnCommit(ctx context.Context, state *connState
 		if recCoordID == "" {
 			return nil, protocolError(iwire.ErrCursorNotFound, "transaction %d not found", req.TxnID)
 		}
-		rec := s.lookupMultiShardRecovery(recCoordID)
+		rec, termOutcome, hasTerm := s.lookupMultiShardRecoveryOrTerminal(recCoordID)
 		if rec == nil {
-			// Already converged by server-owned background recovery.
+			if !hasTerm {
+				return nil, protocolError(iwire.ErrCursorNotFound, "transaction %d not found", req.TxnID)
+			}
+			if !termOutcome.committed {
+				tw.mu.Lock()
+				delete(tw.recoveryIDs, req.TxnID)
+				tw.mu.Unlock()
+				return nil, protocolError(iwire.ErrCatalogChanged, "transaction %d aborted", req.TxnID)
+			}
+			if err := satisfyMultiShardAckBarrier(ctx, ackBarrier, ack, termOutcome.participants); err != nil {
+				return nil, err
+			}
 			tw.mu.Lock()
 			delete(tw.recoveryIDs, req.TxnID)
 			tw.mu.Unlock()
@@ -964,13 +1012,13 @@ func (s *Server) handleMultiShardTxnCommit(ctx context.Context, state *connState
 		if err := redriveMultiShardPhase2Commit(ctx, provider, rec); err != nil {
 			return nil, protocolError(iwire.ErrCommitAmbiguous, "multi-shard commit retry pending: %v", err)
 		}
-		s.deleteMultiShardRecovery(recCoordID)
-		tw.mu.Lock()
-		delete(tw.recoveryIDs, req.TxnID)
-		tw.mu.Unlock()
+		s.retireMultiShardRecovery(recCoordID, true, participants)
 		if err := satisfyMultiShardAckBarrier(ctx, ackBarrier, ack, participants); err != nil {
 			return nil, err
 		}
+		tw.mu.Lock()
+		delete(tw.recoveryIDs, req.TxnID)
+		tw.mu.Unlock()
 		return iwire.AppendSection(state.responseScratch(), iwire.Section{
 			ID: iwire.SectionTxnPayload,
 		})
@@ -1022,8 +1070,14 @@ func (s *Server) handleMultiShardTxnAbort(ctx context.Context, state *connState,
 	if recCoordID == "" {
 		return nil, protocolError(iwire.ErrCursorNotFound, "transaction %d not found", req.TxnID)
 	}
-	rec := s.lookupMultiShardRecovery(recCoordID)
+	rec, termOutcome, hasTerm := s.lookupMultiShardRecoveryOrTerminal(recCoordID)
 	if rec == nil {
+		if !hasTerm {
+			return nil, protocolError(iwire.ErrCursorNotFound, "transaction %d not found", req.TxnID)
+		}
+		if termOutcome.committed {
+			return nil, protocolError(iwire.ErrCommitAmbiguous, "transaction %d already committed; cannot abort", req.TxnID)
+		}
 		tw.mu.Lock()
 		delete(tw.recoveryIDs, req.TxnID)
 		tw.mu.Unlock()
@@ -1034,6 +1088,7 @@ func (s *Server) handleMultiShardTxnAbort(ctx context.Context, state *connState,
 
 	rec.mu.Lock()
 	committedOrPending := rec.decisionPending || rec.decisionRecorded
+	participants := append([]ShardParticipant(nil), rec.participants...)
 	rec.mu.Unlock()
 	if committedOrPending {
 		return nil, protocolError(iwire.ErrCommitAmbiguous, "transaction %d commit decision already recorded; cannot abort", req.TxnID)
@@ -1042,7 +1097,7 @@ func (s *Server) handleMultiShardTxnAbort(ctx context.Context, state *connState,
 	if err := redriveMultiShardAbortCleanup(ctx, provider, rec); err != nil {
 		return nil, mapMultiShardTxnError("txn_abort", err)
 	}
-	s.deleteMultiShardRecovery(recCoordID)
+	s.retireMultiShardRecovery(recCoordID, false, participants)
 	tw.mu.Lock()
 	delete(tw.recoveryIDs, req.TxnID)
 	tw.mu.Unlock()
