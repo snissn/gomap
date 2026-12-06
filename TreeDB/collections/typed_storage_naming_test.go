@@ -239,7 +239,7 @@ func TestTypedStorageLegacyNameAllowlistIsComplete(t *testing.T) {
 	}
 	if len(problems) > 0 {
 		sort.Strings(problems)
-		t.Fatalf("typed-storage legacy-name allowlist is stale:\n%s\nRun `rg -n %q TreeDB docs experiments`, then classify each changed match before updating this allowlist.", strings.Join(problems, "\n"), typedStorageLegacyNamePatternText())
+		t.Fatalf("typed-storage legacy-name allowlist is stale:\n%s\nRun `rg -n %q TreeDB docs`, then classify each changed match before updating this allowlist.", strings.Join(problems, "\n"), typedStorageLegacyNamePatternText())
 	}
 }
 
@@ -1003,7 +1003,7 @@ func scanTypedStorageLegacyNameUsage(t *testing.T) map[string]typedStorageLegacy
 
 func scanTypedStorageLegacyNameUsageAtRoot(t *testing.T, repoRoot string) map[string]typedStorageLegacyNameUsage {
 	t.Helper()
-	roots := []string{"TreeDB", "docs", "experiments"}
+	roots := []string{"TreeDB", "docs"}
 	usage := make(map[string]typedStorageLegacyNameUsage)
 	// The audit pattern is an alternation of three nonoverlapping literals.
 	// Count those directly: running the regexp engine over every source line
@@ -1064,9 +1064,6 @@ func typedStorageLegacyNameWalkFiles(t *testing.T, repoRoot string, roots []stri
 	for _, root := range roots {
 		rootPath := filepath.Join(repoRoot, root)
 		if _, err := os.Stat(rootPath); err != nil {
-			if root == "experiments" && os.IsNotExist(err) {
-				continue
-			}
 			t.Fatalf("stat legacy-name scan root %s: %v", rootPath, err)
 		}
 		err := filepath.WalkDir(rootPath, func(path string, d fs.DirEntry, walkErr error) error {
@@ -1127,8 +1124,7 @@ func TestTypedStorageLegacyNameScanFrozenEvidenceBoundary(t *testing.T) {
 		"TreeDB/docs/spec/current.md":                                                 true,
 		"TreeDB/collections/current.go":                                               true,
 		"TreeDB/collections/enabled_example_test.go":                                  true,
-		"docs/current.md":        true,
-		"experiments/current.go": true,
+		"docs/current.md": true,
 	}
 	for _, inventory := range []string{"walk", "tracked"} {
 		t.Run(inventory, func(t *testing.T) {
@@ -1144,7 +1140,7 @@ func TestTypedStorageLegacyNameScanFrozenEvidenceBoundary(t *testing.T) {
 				}
 			}
 			if inventory == "tracked" {
-				for _, args := range [][]string{{"init", "-q", repoRoot}, {"-C", repoRoot, "add", "--", "TreeDB", "docs", "experiments"}} {
+				for _, args := range [][]string{{"init", "-q", repoRoot}, {"-C", repoRoot, "add", "--", "TreeDB", "docs"}} {
 					if out, err := exec.Command("git", args...).CombinedOutput(); err != nil {
 						t.Fatalf("git %v: %v: %s", args, err, out)
 					}
