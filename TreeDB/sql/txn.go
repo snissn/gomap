@@ -524,7 +524,7 @@ func (c *sqlConn) execDMLASTInTx(ctx context.Context, stmt Stmt, args []driver.N
 		return driver.RowsAffected(n), nil
 
 	case *DeleteStmt:
-		n, err := execDeleteInTx(ctx, c.connector.mgr, c.activeTx, c.stagedTemplateJSON, s, params, c.connector.cfg.queryOpts)
+		n, err := execDeleteInTx(ctx, c.connector.mgr, c.activeTx, &c.stagedTemplateJSON, s, params, c.connector.cfg.queryOpts)
 		if err != nil {
 			return nil, err
 		}
@@ -899,7 +899,7 @@ func execDeleteInTx(
 	ctx context.Context,
 	mgr *collections.CollectionManager,
 	tx *collections.Transaction,
-	stagedTemplateJSON map[string]map[string][]byte,
+	stagedTemplateJSON *map[string]map[string][]byte,
 	stmt *DeleteStmt,
 	params []ParamValue,
 	qOpts query.QueryOptions,
@@ -924,27 +924,69 @@ func execDeleteInTx(
 			return 0, err
 		}
 		if deleted {
-			deleteStagedTemplateJSON(stagedTemplateJSON, stmt.Table, pointID)
+			deleteStagedTemplateJSON(*stagedTemplateJSON, stmt.Table, pointID)
 			return 1, nil
 		}
 		return 0, nil
 	}
 
-	ids, err := resolveMatchingIDsInTx(ctx, col, mgr, tx, stagedTemplateJSON, stmt.Table, stmt.Where, params, qOpts)
+	ids, err := resolveMatchingIDsInTx(ctx, col, mgr, tx, *stagedTemplateJSON, stmt.Table, stmt.Where, params, qOpts)
 	if err != nil {
 		return 0, err
 	}
-	var deletedCount int64
+	// Snapshot pre-statement docs before deleting so mid-statement cancellation
+	// or error restores every already-deleted row atomically.
+	type pendingTxDelete struct {
+		id          []byte
+		original    []byte
+		prevRawJSON []byte
+		hadPrevRaw  bool
+		deleted     bool
+	}
+	pending := make([]pendingTxDelete, 0, len(ids))
 	for _, id := range ids {
 		if err := ctx.Err(); err != nil {
-			return deletedCount, err
+			return 0, err
 		}
-		deleted, err := tx.Delete(stmt.Table, id)
+		cur, found, err := tx.GetInto(stmt.Table, id, nil)
 		if err != nil {
-			return deletedCount, err
+			return 0, err
+		}
+		if !found {
+			continue
+		}
+		prevRaw, hadPrev := lookupStagedTemplateJSON(*stagedTemplateJSON, stmt.Table, id)
+		pending = append(pending, pendingTxDelete{
+			id:          id,
+			original:    cur,
+			prevRawJSON: prevRaw,
+			hadPrevRaw:  hadPrev,
+		})
+	}
+	rollbackDeletes := func(limit int) {
+		for j := limit - 1; j >= 0; j-- {
+			if pending[j].deleted {
+				_, _ = tx.Insert(stmt.Table, pending[j].id, pending[j].original)
+				if pending[j].hadPrevRaw {
+					setStagedTemplateJSON(stagedTemplateJSON, stmt.Table, pending[j].id, pending[j].prevRawJSON)
+				}
+			}
+		}
+	}
+	var deletedCount int64
+	for i := range pending {
+		if err := ctx.Err(); err != nil {
+			rollbackDeletes(i)
+			return 0, err
+		}
+		deleted, err := tx.Delete(stmt.Table, pending[i].id)
+		if err != nil {
+			rollbackDeletes(i)
+			return 0, err
 		}
 		if deleted {
-			deleteStagedTemplateJSON(stagedTemplateJSON, stmt.Table, id)
+			pending[i].deleted = true
+			deleteStagedTemplateJSON(*stagedTemplateJSON, stmt.Table, pending[i].id)
 			deletedCount++
 		}
 	}

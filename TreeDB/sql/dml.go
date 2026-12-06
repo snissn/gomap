@@ -1077,7 +1077,19 @@ func applyOpsToMap(m map[string]any, ops []compiledUpdateOp) error {
 	for _, op := range ops {
 		switch op.Kind {
 		case updateOpSet:
-			setNestedMap(m, op.Path, queryValueToGo(op.Val))
+			val := queryValueToGo(op.Val)
+			if op.RowCol != nil && op.RowCol.Type == collections.RowColJSON && !op.Val.IsNullOrMissing() {
+				if op.Val.Kind == query.KindString || op.Val.Kind == query.KindBytes {
+					var parsed any
+					dec := json.NewDecoder(bytes.NewReader(op.Val.Bytes))
+					dec.UseNumber()
+					if err := dec.Decode(&parsed); err != nil {
+						return fmt.Errorf("treedb/sql: invalid JSON for column %q: %w", op.RowCol.Name, err)
+					}
+					val = parsed
+				}
+			}
+			setNestedMap(m, op.Path, val)
 		case updateOpUnset:
 			deleteNestedMap(m, op.Path)
 		case updateOpInc:
