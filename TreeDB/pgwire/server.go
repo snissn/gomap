@@ -1753,6 +1753,96 @@ func (c *connHandler) lookupRowSchema(table string) *collections.RowSchema {
 	return col.Meta().Options.RowSchema
 }
 
+func schemaOIDMap(schema *collections.RowSchema) map[string]uint32 {
+	if schema == nil || len(schema.Columns) == 0 {
+		return nil
+	}
+	m := make(map[string]uint32, len(schema.Columns))
+	for _, sc := range schema.Columns {
+		m[sc.Name] = rowColTypeToOID(sc.Type)
+	}
+	return m
+}
+
+type selectSchemaScope struct {
+	primaryTable string
+	primaryAlias string
+	primaryOIDs  map[string]uint32
+
+	joinTable string
+	joinAlias string
+	joinOIDs  map[string]uint32
+
+	unnestAlias string
+}
+
+func (c *connHandler) buildSelectSchemaScope(s *tdbsql.SelectStmt) *selectSchemaScope {
+	scope := &selectSchemaScope{
+		primaryTable: s.From.Name,
+		primaryAlias: s.From.Alias,
+		primaryOIDs:  schemaOIDMap(c.lookupRowSchema(s.From.Name)),
+	}
+	if s.Unnest != nil {
+		scope.unnestAlias = s.Unnest.Alias
+	}
+	if s.Join != nil {
+		scope.joinTable = s.Join.Table
+		scope.joinAlias = s.Join.Alias
+		scope.joinOIDs = schemaOIDMap(c.lookupRowSchema(s.Join.Table))
+	}
+	return scope
+}
+
+func (s *selectSchemaScope) isForeignPrefix(name string) bool {
+	if s == nil || name == "" {
+		return false
+	}
+	if s.joinAlias != "" && name == s.joinAlias {
+		return true
+	}
+	if s.primaryAlias != "" && name == s.primaryAlias {
+		return false
+	}
+	return s.joinTable != "" && name == s.joinTable
+}
+
+func (s *selectSchemaScope) lookupIdentOID(id *tdbsql.IdentExpr) uint32 {
+	if s == nil || id == nil || len(id.Parts) == 0 {
+		return 0
+	}
+	if len(id.Parts) == 1 {
+		col := id.Parts[0]
+		if (s.joinAlias != "" && col == s.joinAlias) || (s.unnestAlias != "" && col == s.unnestAlias) {
+			return 0
+		}
+		if oid, ok := s.primaryOIDs[col]; ok {
+			return oid
+		}
+		return 0
+	}
+	prefix := id.Parts[0]
+	rest := strings.Join(id.Parts[1:], ".")
+	if s.isForeignPrefix(prefix) {
+		if oid, ok := s.joinOIDs[rest]; ok {
+			return oid
+		}
+		return 0
+	}
+	if s.unnestAlias != "" && prefix == s.unnestAlias {
+		return 0
+	}
+	if (s.primaryAlias != "" && prefix == s.primaryAlias) || (s.primaryTable != "" && prefix == s.primaryTable) {
+		if oid, ok := s.primaryOIDs[rest]; ok {
+			return oid
+		}
+		return 0
+	}
+	if oid, ok := s.primaryOIDs[id.Path()]; ok {
+		return oid
+	}
+	return 0
+}
+
 func (c *connHandler) describeSelectAST(ast tdbsql.Stmt) []colDesc {
 	switch s := ast.(type) {
 	case *tdbsql.ShowTablesStmt:
@@ -1774,30 +1864,20 @@ func (c *connHandler) describeSelectAST(ast tdbsql.Stmt) []colDesc {
 				{Name: "notes", OID: OIDText},
 			}
 		}
-		schema := c.lookupRowSchema(s.From.Name)
-		schemaOIDs := make(map[string]uint32)
-		if schema != nil {
-			for _, sc := range schema.Columns {
-				schemaOIDs[sc.Name] = rowColTypeToOID(sc.Type)
-			}
-		}
+		scope := c.buildSelectSchemaScope(s)
 		cols := make([]colDesc, 0, len(s.Select))
 		for i, item := range s.Select {
 			if item.Star {
-				if schema != nil {
-					for _, sc := range schema.Columns {
-						cols = append(cols, colDesc{Name: sc.Name, OID: rowColTypeToOID(sc.Type)})
-					}
-				} else {
-					cols = append(cols,
-						colDesc{Name: "_id", OID: OIDText},
-						colDesc{Name: "_doc", OID: OIDJSON},
-					)
-				}
+				// TreeDB/sql always expands SELECT * into (_id, _doc), including for
+				// row-schema tables and joins (see TreeDB/sql/compiler.go).
+				cols = append(cols,
+					colDesc{Name: "_id", OID: OIDText},
+					colDesc{Name: "_doc", OID: OIDJSON},
+				)
 				continue
 			}
 			name := item.Alias
-			oid := inferExprOID(item.Expr, schemaOIDs)
+			oid := inferExprOID(item.Expr, scope)
 			if name == "" {
 				name = inferExprName(item.Expr, i)
 			}
@@ -1850,16 +1930,10 @@ func inferExprName(e tdbsql.Expr, idx int) string {
 	return "col" + strconv.Itoa(idx+1)
 }
 
-func inferExprOID(e tdbsql.Expr, schemaOIDs map[string]uint32) uint32 {
+func inferExprOID(e tdbsql.Expr, scope *selectSchemaScope) uint32 {
 	switch x := e.(type) {
 	case *tdbsql.IdentExpr:
-		if len(x.Parts) > 0 {
-			colName := x.Parts[len(x.Parts)-1]
-			if oid, ok := schemaOIDs[colName]; ok {
-				return oid
-			}
-		}
-		return 0
+		return scope.lookupIdentOID(x)
 	case *tdbsql.LiteralExpr:
 		switch x.Val.Kind {
 		case query.KindInt64, query.KindUint64:
@@ -1882,8 +1956,8 @@ func inferExprOID(e tdbsql.Expr, schemaOIDs map[string]uint32) uint32 {
 		case query.OpDiv:
 			return OIDFloat8
 		case query.OpAdd, query.OpSub, query.OpMul, query.OpMod:
-			l := inferExprOID(x.Left, schemaOIDs)
-			r := inferExprOID(x.Right, schemaOIDs)
+			l := inferExprOID(x.Left, scope)
+			r := inferExprOID(x.Right, scope)
 			if isIntOID(l) && isIntOID(r) {
 				return OIDInt8
 			}
@@ -1900,7 +1974,7 @@ func inferExprOID(e tdbsql.Expr, schemaOIDs map[string]uint32) uint32 {
 		case query.OpNot, query.OpIsNull, query.OpIsNotNull:
 			return OIDBool
 		case query.OpNeg:
-			return inferExprOID(x.Child, schemaOIDs)
+			return inferExprOID(x.Child, scope)
 		default:
 			return 0
 		}
@@ -1931,12 +2005,12 @@ func inferExprOID(e tdbsql.Expr, schemaOIDs map[string]uint32) uint32 {
 			return false
 		}
 		for _, w := range x.Whens {
-			if !merge(inferExprOID(w.Result, schemaOIDs)) {
+			if !merge(inferExprOID(w.Result, scope)) {
 				return 0
 			}
 		}
 		if x.Else != nil {
-			if !merge(inferExprOID(x.Else, schemaOIDs)) {
+			if !merge(inferExprOID(x.Else, scope)) {
 				return 0
 			}
 		}
@@ -1949,7 +2023,7 @@ func inferExprOID(e tdbsql.Expr, schemaOIDs map[string]uint32) uint32 {
 			return OIDFloat8
 		case "SUM", "MIN", "MAX", "ABS":
 			if len(x.Args) > 0 {
-				if inner := inferExprOID(x.Args[0], schemaOIDs); inner != 0 {
+				if inner := inferExprOID(x.Args[0], scope); inner != 0 {
 					return inner
 				}
 			}
@@ -1991,35 +2065,17 @@ func (c *connHandler) inferParamOIDs(ast tdbsql.Stmt) []uint32 {
 	if ast == nil || c.srv.mgr == nil {
 		return nil
 	}
-	var table string
 	nParams := astNumParams(ast)
 	if nParams <= 0 {
 		return nil
-	}
-	switch s := ast.(type) {
-	case *tdbsql.SelectStmt:
-		table = s.From.Name
-	case *tdbsql.InsertStmt:
-		table = s.Table
-	case *tdbsql.UpdateStmt:
-		table = s.Table
-	case *tdbsql.DeleteStmt:
-		table = s.Table
-	}
-	schema := c.lookupRowSchema(table)
-	if schema == nil {
-		return nil
-	}
-	schemaOIDs := make(map[string]uint32, len(schema.Columns))
-	for _, sc := range schema.Columns {
-		schemaOIDs[sc.Name] = rowColTypeToOID(sc.Type)
 	}
 	oids := make([]uint32, nParams)
 
 	switch s := ast.(type) {
 	case *tdbsql.SelectStmt:
-		collectExprParamOIDs(s.Where, schemaOIDs, oids)
-		collectExprParamOIDs(s.Having, schemaOIDs, oids)
+		scope := c.buildSelectSchemaScope(s)
+		collectExprParamOIDs(s.Where, scope, oids)
+		collectExprParamOIDs(s.Having, scope, oids)
 		if pe, ok := s.Limit.(*tdbsql.ParamExpr); ok && pe.Index >= 0 && pe.Index < len(oids) {
 			oids[pe.Index] = OIDInt8
 		}
@@ -2027,19 +2083,33 @@ func (c *connHandler) inferParamOIDs(ast tdbsql.Stmt) []uint32 {
 			oids[pe.Index] = OIDInt8
 		}
 	case *tdbsql.DeleteStmt:
-		collectExprParamOIDs(s.Where, schemaOIDs, oids)
+		schemaOIDs := schemaOIDMap(c.lookupRowSchema(s.Table))
+		if schemaOIDs == nil {
+			return nil
+		}
+		scope := &selectSchemaScope{primaryTable: s.Table, primaryOIDs: schemaOIDs}
+		collectExprParamOIDs(s.Where, scope, oids)
 	case *tdbsql.UpdateStmt:
+		schemaOIDs := schemaOIDMap(c.lookupRowSchema(s.Table))
+		if schemaOIDs == nil {
+			return nil
+		}
+		scope := &selectSchemaScope{primaryTable: s.Table, primaryOIDs: schemaOIDs}
 		for _, a := range s.Assignments {
 			if pe, ok := a.Value.(*tdbsql.ParamExpr); ok && pe.Index >= 0 && pe.Index < len(oids) {
 				if oid, found := schemaOIDs[a.Column]; found {
 					oids[pe.Index] = oid
 				}
 			} else {
-				collectExprParamOIDs(a.Value, schemaOIDs, oids)
+				collectExprParamOIDs(a.Value, scope, oids)
 			}
 		}
-		collectExprParamOIDs(s.Where, schemaOIDs, oids)
+		collectExprParamOIDs(s.Where, scope, oids)
 	case *tdbsql.InsertStmt:
+		schemaOIDs := schemaOIDMap(c.lookupRowSchema(s.Table))
+		if schemaOIDs == nil {
+			return nil
+		}
 		for _, row := range s.Rows {
 			for ci, expr := range row {
 				if ci >= len(s.Columns) {
@@ -2056,7 +2126,7 @@ func (c *connHandler) inferParamOIDs(ast tdbsql.Stmt) []uint32 {
 	return oids
 }
 
-func collectExprParamOIDs(e tdbsql.Expr, schemaOIDs map[string]uint32, out []uint32) {
+func collectExprParamOIDs(e tdbsql.Expr, scope *selectSchemaScope, out []uint32) {
 	if e == nil {
 		return
 	}
@@ -2064,30 +2134,26 @@ func collectExprParamOIDs(e tdbsql.Expr, schemaOIDs map[string]uint32, out []uin
 	case *tdbsql.BinaryExpr:
 		if id, ok := x.Left.(*tdbsql.IdentExpr); ok {
 			if pe, ok2 := x.Right.(*tdbsql.ParamExpr); ok2 && pe.Index >= 0 && pe.Index < len(out) {
-				if len(id.Parts) > 0 {
-					if oid, found := schemaOIDs[id.Parts[len(id.Parts)-1]]; found {
-						out[pe.Index] = oid
-					}
+				if oid := scope.lookupIdentOID(id); oid != 0 {
+					out[pe.Index] = oid
 				}
 			}
 		}
 		if id, ok := x.Right.(*tdbsql.IdentExpr); ok {
 			if pe, ok2 := x.Left.(*tdbsql.ParamExpr); ok2 && pe.Index >= 0 && pe.Index < len(out) {
-				if len(id.Parts) > 0 {
-					if oid, found := schemaOIDs[id.Parts[len(id.Parts)-1]]; found {
-						out[pe.Index] = oid
-					}
+				if oid := scope.lookupIdentOID(id); oid != 0 {
+					out[pe.Index] = oid
 				}
 			}
 		}
-		collectExprParamOIDs(x.Left, schemaOIDs, out)
-		collectExprParamOIDs(x.Right, schemaOIDs, out)
+		collectExprParamOIDs(x.Left, scope, out)
+		collectExprParamOIDs(x.Right, scope, out)
 	case *tdbsql.UnaryExpr:
-		collectExprParamOIDs(x.Child, schemaOIDs, out)
+		collectExprParamOIDs(x.Child, scope, out)
 	case *tdbsql.BetweenExpr:
 		var colOID uint32
-		if id, ok := x.Child.(*tdbsql.IdentExpr); ok && len(id.Parts) > 0 {
-			colOID = schemaOIDs[id.Parts[len(id.Parts)-1]]
+		if id, ok := x.Child.(*tdbsql.IdentExpr); ok {
+			colOID = scope.lookupIdentOID(id)
 		}
 		if colOID != 0 {
 			if pe, ok := x.Low.(*tdbsql.ParamExpr); ok && pe.Index >= 0 && pe.Index < len(out) {
@@ -2099,8 +2165,8 @@ func collectExprParamOIDs(e tdbsql.Expr, schemaOIDs map[string]uint32, out []uin
 		}
 	case *tdbsql.InExpr:
 		var colOID uint32
-		if id, ok := x.Child.(*tdbsql.IdentExpr); ok && len(id.Parts) > 0 {
-			colOID = schemaOIDs[id.Parts[len(id.Parts)-1]]
+		if id, ok := x.Child.(*tdbsql.IdentExpr); ok {
+			colOID = scope.lookupIdentOID(id)
 		}
 		if colOID != 0 {
 			for _, item := range x.List {

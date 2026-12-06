@@ -1848,6 +1848,179 @@ func TestPGWire_CopyTextOctalAndHexEscapes(t *testing.T) {
 	}
 }
 
+func TestPGWire_SelectStarMatchesSQLProjection(t *testing.T) {
+	env := startTestServer(t, Config{DefaultEngine: "row"})
+	c := dialPG(t, "tcp", env.addr, false)
+	defer c.close()
+
+	// Three-column row-schema table beginning with two bigint columns.
+	if res := c.simpleQuery(`CREATE TABLE star_tbl (id bigint NOT NULL PRIMARY KEY, n bigint NOT NULL, label text NOT NULL)`); res.err != nil {
+		t.Fatalf("CREATE TABLE star_tbl: %v", res.err)
+	}
+	if res := c.simpleQuery(`INSERT INTO star_tbl (id, n, label) VALUES (1, 42, 'alpha')`); res.err != nil {
+		t.Fatalf("INSERT star_tbl: %v", res.err)
+	}
+	if res := c.simpleQuery(`CREATE TABLE star_doc ENGINE = document`); res.err != nil {
+		t.Fatalf("CREATE TABLE star_doc: %v", res.err)
+	}
+	if res := c.simpleQuery(`INSERT INTO star_doc (_id, id, label) VALUES ('d1', 1, 'doc_alpha')`); res.err != nil {
+		t.Fatalf("INSERT star_doc: %v", res.err)
+	}
+
+	// 1) Simple query SELECT * on a 3-column row-schema table must advertise (_id text, _doc json),
+	// matching TreeDB/sql's actual projection instead of advertising bigint for _doc.
+	res := c.simpleQuery(`SELECT * FROM star_tbl`)
+	if res.err != nil {
+		t.Fatalf("simple SELECT * failed: %v", res.err)
+	}
+	if len(res.cols) != 2 {
+		t.Fatalf("simple SELECT * cols=%d, want 2 (%+v)", len(res.cols), res.cols)
+	}
+	if res.cols[0].Name != "_id" || res.cols[0].OID != OIDText ||
+		res.cols[1].Name != "_doc" || res.cols[1].OID != OIDJSON {
+		t.Fatalf("simple SELECT * RowDescription = %+v, want (_id:OIDText, _doc:OIDJSON)", res.cols)
+	}
+	if len(res.rows) != 1 || !strings.Contains(string(res.rows[0][1]), `"alpha"`) {
+		t.Fatalf("simple SELECT * rows = %+v, want 1 row containing alpha", res.rows)
+	}
+
+	// 2) Extended protocol (binary format) on row-schema, schemaless, and joined SELECT *
+	// must all agree on (_id:OIDText, _doc:OIDJSON) and scan cleanly without column-count mismatch.
+	cases := []struct {
+		name  string
+		query string
+		want  string
+	}{
+		{name: "row_star", query: `SELECT * FROM star_tbl`, want: `"alpha"`},
+		{name: "doc_star", query: `SELECT * FROM star_doc`, want: `"doc_alpha"`},
+		{name: "join_star", query: `SELECT * FROM star_tbl a JOIN star_tbl b ON a.id = b.id`, want: `"alpha"`},
+	}
+	for _, tc := range cases {
+		c.writeParse(tc.name, tc.query, nil)
+		c.writeBind("", tc.name, nil, nil, []int16{FormatBinary})
+		c.writeDescribe('P', "")
+		c.writeExecute("", 0)
+		c.writeSync()
+
+		expectMsg(t, c, respParseComplete)
+		expectMsg(t, c, respBindComplete)
+
+		typ, payload, err := c.readMsg()
+		if err != nil || typ != respRowDescription {
+			t.Fatalf("%s: expected RowDescription, got %q %v", tc.name, typ, err)
+		}
+		cols := parseRowDescription(payload)
+		if len(cols) != 2 ||
+			cols[0].Name != "_id" || cols[0].OID != OIDText || cols[0].Format != FormatBinary ||
+			cols[1].Name != "_doc" || cols[1].OID != OIDJSON || cols[1].Format != FormatBinary {
+			t.Fatalf("%s: RowDescription = %+v, want (_id:OIDText, _doc:OIDJSON) binary", tc.name, cols)
+		}
+
+		typ, payload, err = c.readMsg()
+		if err != nil || typ != respDataRow {
+			t.Fatalf("%s: expected DataRow, got %q %v", tc.name, typ, err)
+		}
+		row := parseDataRow(payload)
+		if len(row) != 2 || !strings.Contains(string(row[1]), tc.want) {
+			t.Fatalf("%s: DataRow = (%q, %q), want _doc containing %s", tc.name, row[0], row[1], tc.want)
+		}
+
+		expectCommandComplete(t, c, "SELECT 1")
+		expectReady(t, c, 'I')
+	}
+}
+
+func TestPGWire_JoinQualifiedColumnOIDs(t *testing.T) {
+	env := startTestServer(t, Config{DefaultEngine: "row"})
+	c := dialPG(t, "tcp", env.addr, false)
+	defer c.close()
+
+	if res := c.simpleQuery(`CREATE TABLE join_a (id bigint NOT NULL PRIMARY KEY, n bigint NOT NULL)`); res.err != nil {
+		t.Fatalf("CREATE TABLE join_a: %v", res.err)
+	}
+	if res := c.simpleQuery(`CREATE TABLE join_b (id bigint NOT NULL PRIMARY KEY, n text NOT NULL)`); res.err != nil {
+		t.Fatalf("CREATE TABLE join_b: %v", res.err)
+	}
+	if res := c.simpleQuery(`CREATE TABLE join_doc ENGINE = document`); res.err != nil {
+		t.Fatalf("CREATE TABLE join_doc: %v", res.err)
+	}
+	if res := c.simpleQuery(`INSERT INTO join_a (id, n) VALUES (1, 99)`); res.err != nil {
+		t.Fatalf("INSERT join_a: %v", res.err)
+	}
+	if res := c.simpleQuery(`INSERT INTO join_b (id, n) VALUES (1, 'hello')`); res.err != nil {
+		t.Fatalf("INSERT join_b: %v", res.err)
+	}
+	if res := c.simpleQuery(`INSERT INTO join_doc (_id, id, n) VALUES ('d1', 1, 'docval')`); res.err != nil {
+		t.Fatalf("INSERT join_doc: %v", res.err)
+	}
+
+	cases := []struct {
+		name     string
+		query    string
+		wantText string
+	}{
+		{
+			name:     "table_qualified",
+			query:    `SELECT join_a.n, join_b.n FROM join_a JOIN join_b ON join_a.id = join_b.id`,
+			wantText: "hello",
+		},
+		{
+			name:     "alias_qualified",
+			query:    `SELECT x.n, y.n FROM join_a AS x JOIN join_b AS y ON x.id = y.id`,
+			wantText: "hello",
+		},
+		{
+			name:     "schemaless_join_fallback",
+			query:    `SELECT a.n, d.n FROM join_a AS a JOIN join_doc AS d ON a.id = d.id`,
+			wantText: "docval",
+		},
+	}
+
+	for _, tc := range cases {
+		c.writeParse(tc.name, tc.query, nil)
+		c.writeBind("", tc.name, nil, nil, []int16{FormatBinary})
+		c.writeDescribe('P', "")
+		c.writeExecute("", 0)
+		c.writeSync()
+
+		expectMsg(t, c, respParseComplete)
+		expectMsg(t, c, respBindComplete)
+
+		typ, payload, err := c.readMsg()
+		if err != nil || typ != respRowDescription {
+			t.Fatalf("%s: expected RowDescription, got %q %v", tc.name, typ, err)
+		}
+		cols := parseRowDescription(payload)
+		if len(cols) != 2 {
+			t.Fatalf("%s: RowDescription cols=%d, want 2", tc.name, len(cols))
+		}
+		if cols[0].OID != OIDInt8 || cols[0].Format != FormatBinary {
+			t.Fatalf("%s: col[0] = (OID=%d, fmt=%d), want (OID=%d, fmt=%d)", tc.name, cols[0].OID, cols[0].Format, OIDInt8, FormatBinary)
+		}
+		if cols[1].OID != OIDText || cols[1].Format != FormatBinary {
+			t.Fatalf("%s: col[1] = (OID=%d, fmt=%d), want (OID=%d, fmt=%d)", tc.name, cols[1].OID, cols[1].Format, OIDText, FormatBinary)
+		}
+
+		typ, payload, err = c.readMsg()
+		if err != nil || typ != respDataRow {
+			t.Fatalf("%s: expected DataRow, got %q %v", tc.name, typ, err)
+		}
+		row := parseDataRow(payload)
+		if len(row) != 2 {
+			t.Fatalf("%s: DataRow cols=%d, want 2", tc.name, len(row))
+		}
+		if len(row[0]) != 8 || int64(binary.BigEndian.Uint64(row[0])) != 99 {
+			t.Fatalf("%s: col[0] binary = %x, want int64(99)", tc.name, row[0])
+		}
+		if string(row[1]) != tc.wantText {
+			t.Fatalf("%s: col[1] = %q (%x), want %q", tc.name, string(row[1]), row[1], tc.wantText)
+		}
+
+		expectCommandComplete(t, c, "SELECT 1")
+		expectReady(t, c, 'I')
+	}
+}
+
 // --- 7. Benchmarks ---
 
 func setupBenchTable(b *testing.B, rows int64) (*testEnv, *pgClient) {
