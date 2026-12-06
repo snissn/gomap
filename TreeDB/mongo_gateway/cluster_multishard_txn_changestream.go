@@ -66,6 +66,14 @@ type ClusterMultiShardTxnProvider interface {
 	AbortShardTransaction(ctx context.Context, txnID, groupID string) error
 }
 
+// ClusterMultiShardQueryProvider is an optional extension interface that a
+// ClusterSubmitter implementing ClusterMultiShardTxnProvider may also implement
+// to support cross-shard transactional reads (find, count, aggregate) and
+// non-exact-_id transactional update/delete filters over an RYW shard snapshot.
+type ClusterMultiShardQueryProvider interface {
+	ScanShardDocuments(ctx context.Context, groupID, collection string) ([][]byte, error)
+}
+
 // GroupChangeStreamSource streams committed change events for a single Raft
 // group/shard. *collections.ChangeStream satisfies this interface directly.
 //
@@ -561,6 +569,204 @@ func (s *Server) stageMultiShardTxnCommand(ctx context.Context, provider Cluster
 			{Key: "ok", Value: 1.0},
 		})
 
+	case "find":
+		filter, err := commandOptionalDocument(command, "filter")
+		if err != nil {
+			return commandError(commandCodeFailedToParse, "FailedToParse", err.Error())
+		}
+		plan, err := parseFindPlan(command, filter)
+		if err != nil {
+			return commandError(commandCodeBadValue, "BadValue", err.Error())
+		}
+		var rows []multiShardOverlayDoc
+		if exactID, ok := planExactIDKey(plan); ok {
+			doc, found, baseFound, baseDoc, err := lookupMultiShardTxnDocument(ctx, provider, entry, nil, groupID, colName, exactID)
+			if err != nil {
+				return mongoClusterMutationCommandError(err)
+			}
+			if found {
+				rows = []multiShardOverlayDoc{{
+					id:        exactID,
+					doc:       doc,
+					baseFound: baseFound,
+					baseDoc:   baseDoc,
+				}}
+			}
+		} else {
+			qp, ok := provider.(ClusterMultiShardQueryProvider)
+			if !ok {
+				return commandError(commandCodeBadValue, "BadValue", "cross-shard transactional find with non-_id filter requires ClusterMultiShardQueryProvider")
+			}
+			rows, err = scanMultiShardTxnCollection(ctx, qp, entry, nil, groupID, colName)
+			if err != nil {
+				return mongoClusterMutationCommandError(err)
+			}
+		}
+		matched := make([]wire.Document, 0, len(rows))
+		for _, row := range rows {
+			ok, err := documentMatchesPlan(row.doc, plan)
+			if err != nil {
+				return commandError(commandCodeBadValue, "BadValue", err.Error())
+			}
+			if ok {
+				matched = append(matched, row.doc)
+			}
+		}
+		if plan.sort.field != "" || len(plan.sort.terms) > 0 {
+			if err := validateFindSortDocuments(matched, plan.sort); err != nil {
+				return commandError(commandCodeBadValue, "BadValue", err.Error())
+			}
+			sort.SliceStable(matched, func(i, j int) bool {
+				return compareDocumentsForFindSort(matched[i], matched[j], plan.sort) < 0
+			})
+		}
+		if plan.skip > 0 {
+			if int(plan.skip) >= len(matched) {
+				matched = nil
+			} else {
+				matched = matched[plan.skip:]
+			}
+		}
+		if plan.limit > 0 && int(plan.limit) < len(matched) {
+			matched = matched[:plan.limit]
+		}
+		batch := matched
+		if plan.projection.mode != projectionNone && len(matched) > 0 {
+			batch = make([]wire.Document, 0, len(matched))
+			for _, doc := range matched {
+				proj, err := projectDocumentWithProjection(doc, plan.projection)
+				if err != nil {
+					return commandError(commandCodeBadValue, "BadValue", err.Error())
+				}
+				batch = append(batch, proj)
+			}
+		}
+		return marshalCursorResponseWithID(db+"."+collection, 0, "firstBatch", wireDocsToBSONArray(batch))
+
+	case "count":
+		filter, err := commandOptionalDocument(command, "query")
+		if err != nil {
+			return commandError(commandCodeFailedToParse, "FailedToParse", err.Error())
+		}
+		predicates, orBranches, norBranches, err := parseFindFilter(filter)
+		if err != nil {
+			return commandError(commandCodeBadValue, "BadValue", err.Error())
+		}
+		skip, limit, err := parseFindPagination(command)
+		if err != nil {
+			return commandError(commandCodeBadValue, "BadValue", err.Error())
+		}
+		plan := finalizeFindPlan(findPlan{
+			predicates:  predicates,
+			orBranches:  orBranches,
+			norBranches: norBranches,
+			skip:        skip,
+			limit:       limit,
+		})
+		var rows []multiShardOverlayDoc
+		if exactID, ok := planExactIDKey(plan); ok {
+			doc, found, baseFound, baseDoc, err := lookupMultiShardTxnDocument(ctx, provider, entry, nil, groupID, colName, exactID)
+			if err != nil {
+				return mongoClusterMutationCommandError(err)
+			}
+			if found {
+				rows = []multiShardOverlayDoc{{
+					id:        exactID,
+					doc:       doc,
+					baseFound: baseFound,
+					baseDoc:   baseDoc,
+				}}
+			}
+		} else {
+			qp, ok := provider.(ClusterMultiShardQueryProvider)
+			if !ok {
+				return commandError(commandCodeBadValue, "BadValue", "cross-shard transactional count with non-_id filter requires ClusterMultiShardQueryProvider")
+			}
+			rows, err = scanMultiShardTxnCollection(ctx, qp, entry, nil, groupID, colName)
+			if err != nil {
+				return mongoClusterMutationCommandError(err)
+			}
+		}
+		var matched int64
+		for _, row := range rows {
+			ok, err := documentMatchesPlan(row.doc, plan)
+			if err != nil {
+				return commandError(commandCodeBadValue, "BadValue", err.Error())
+			}
+			if ok {
+				matched++
+			}
+		}
+		if plan.skip > 0 {
+			if int64(plan.skip) >= matched {
+				matched = 0
+			} else {
+				matched -= int64(plan.skip)
+			}
+		}
+		if plan.limit > 0 && int64(plan.limit) < matched {
+			matched = int64(plan.limit)
+		}
+		return marshalDocument(bson.D{
+			{Key: "n", Value: matched},
+			{Key: "ok", Value: 1.0},
+		})
+
+	case "aggregate":
+		pipeline, err := commandDocumentArray(command, "pipeline")
+		if err != nil {
+			return commandError(commandCodeFailedToParse, "FailedToParse", err.Error())
+		}
+		cursorDoc, err := requiredDocumentField(command, "cursor")
+		if err != nil {
+			return commandError(commandCodeFailedToParse, "FailedToParse", err.Error())
+		}
+		if err := validateAggregateCursor(cursorDoc); err != nil {
+			return commandError(commandCodeBadValue, "BadValue", err.Error())
+		}
+		stages, err := parseAggregateStages(pipeline)
+		if err != nil {
+			return commandError(commandCodeBadValue, "BadValue", err.Error())
+		}
+		var rows []multiShardOverlayDoc
+		if len(stages) > 0 && stages[0].name == "$match" {
+			if exactID, ok := planExactIDKey(stages[0].plan); ok {
+				doc, found, baseFound, baseDoc, err := lookupMultiShardTxnDocument(ctx, provider, entry, nil, groupID, colName, exactID)
+				if err != nil {
+					return mongoClusterMutationCommandError(err)
+				}
+				if found {
+					rows = []multiShardOverlayDoc{{
+						id:        exactID,
+						doc:       doc,
+						baseFound: baseFound,
+						baseDoc:   baseDoc,
+					}}
+				}
+				goto runAggregate
+			}
+		}
+		{
+			qp, ok := provider.(ClusterMultiShardQueryProvider)
+			if !ok {
+				return commandError(commandCodeBadValue, "BadValue", "cross-shard transactional aggregate requires ClusterMultiShardQueryProvider")
+			}
+			rows, err = scanMultiShardTxnCollection(ctx, qp, entry, nil, groupID, colName)
+			if err != nil {
+				return mongoClusterMutationCommandError(err)
+			}
+		}
+	runAggregate:
+		docs := make([]wire.Document, len(rows))
+		for i := range rows {
+			docs[i] = rows[i].doc
+		}
+		resultDocs, err := executeAggregateStages(ctx, docs, stages)
+		if err != nil {
+			return commandError(commandCodeBadValue, "BadValue", err.Error())
+		}
+		return marshalCursorResponseWithID(db+"."+collection, 0, "firstBatch", wireDocsToBSONArray(resultDocs))
+
 	case "update":
 		updates, err := commandDocuments(command, sequences, "updates")
 		if err != nil {
@@ -579,67 +785,148 @@ func (s *Server) stageMultiShardTxnCommand(ctx context.Context, provider Cluster
 			if !ok {
 				return commandError(commandCodeBadValue, "BadValue", "update entry missing q document")
 			}
-			idBytes, err := extractExactIDFilter(qDoc, "update")
-			if err != nil {
-				return commandError(commandCodeBadValue, "BadValue", err.Error())
-			}
-			item.key = idBytes
-
-			existing, found, baseFound, baseDoc, err := lookupMultiShardTxnDocument(ctx, provider, entry, staged, groupID, colName, idBytes)
-			if err != nil {
-				return mongoClusterMutationCommandError(err)
-			}
-			if !found {
-				if !item.upsert {
+			if idBytes, exactErr := extractExactIDFilter(qDoc, "update"); exactErr == nil {
+				item.key = idBytes
+				existing, found, baseFound, baseDoc, err := lookupMultiShardTxnDocument(ctx, provider, entry, staged, groupID, colName, idBytes)
+				if err != nil {
+					return mongoClusterMutationCommandError(err)
+				}
+				if !found {
+					if !item.upsert {
+						continue
+					}
+					upsertDoc, err := mongoUpsertDocument(item)
+					if err != nil {
+						return commandError(commandCodeBadValue, "BadValue", err.Error())
+					}
+					id, payload, err := prepareInsertDocument(upsertDoc, collections.DocumentFormatBSON)
+					if err != nil {
+						return commandError(commandCodeBadValue, "BadValue", err.Error())
+					}
+					staged = append(staged, ClusterTxnWrite{
+						Collection:           colName,
+						DocumentID:           id,
+						Document:             payload,
+						Op:                   ClusterTxnWritePut,
+						HasExpectedPrev:      true,
+						ExpectedPrevFound:    baseFound,
+						ExpectedPrevDocument: baseDoc,
+					})
+					matchedTotal++
+					upserted = append(upserted, mongoUpdateUpserted{
+						index: i,
+						id:    bson.Raw(upsertDoc).Lookup("_id"),
+					})
 					continue
 				}
-				upsertDoc, err := mongoUpsertDocument(item)
+
+				matchedTotal++
+				replacement, changed, err := applyMongoUpdateToBSONDocument(item, existing)
 				if err != nil {
 					return commandError(commandCodeBadValue, "BadValue", err.Error())
 				}
-				id, payload, err := prepareInsertDocument(upsertDoc, collections.DocumentFormatBSON)
-				if err != nil {
-					return commandError(commandCodeBadValue, "BadValue", err.Error())
+				if !changed {
+					continue
+				}
+				op := ClusterTxnWriteUpdate
+				if len(item.mutation.replace) > 0 {
+					op = ClusterTxnWritePut
 				}
 				staged = append(staged, ClusterTxnWrite{
 					Collection:           colName,
-					DocumentID:           id,
-					Document:             payload,
-					Op:                   ClusterTxnWritePut,
+					DocumentID:           idBytes,
+					Document:             replacement,
+					Op:                   op,
 					HasExpectedPrev:      true,
 					ExpectedPrevFound:    baseFound,
 					ExpectedPrevDocument: baseDoc,
 				})
-				matchedTotal++
-				upserted = append(upserted, mongoUpdateUpserted{
-					index: i,
-					id:    bson.Raw(upsertDoc).Lookup("_id"),
-				})
+				modifiedTotal++
 				continue
+			} else {
+				qp, ok := provider.(ClusterMultiShardQueryProvider)
+				if !ok {
+					return commandError(commandCodeBadValue, "BadValue", exactErr.Error())
+				}
+				rows, err := scanMultiShardTxnCollection(ctx, qp, entry, staged, groupID, colName)
+				if err != nil {
+					return mongoClusterMutationCommandError(err)
+				}
+				itemMatched := false
+				for _, row := range rows {
+					match, err := documentMatchesPlan(row.doc, item.plan)
+					if err != nil {
+						return commandError(commandCodeBadValue, "BadValue", err.Error())
+					}
+					if match && len(item.elemMatchPreds) > 0 {
+						match, err = documentMatchesPositionalElemMatch(row.doc, item.elemMatchPreds)
+						if err != nil {
+							return commandError(commandCodeBadValue, "BadValue", err.Error())
+						}
+					}
+					if !match {
+						continue
+					}
+					itemMatched = true
+					matchedTotal++
+					itemCopy := item
+					itemCopy.key = row.id
+					replacement, changed, err := applyMongoUpdateToBSONDocument(itemCopy, row.doc)
+					if err != nil {
+						return commandError(commandCodeBadValue, "BadValue", err.Error())
+					}
+					if changed {
+						op := ClusterTxnWriteUpdate
+						if len(itemCopy.mutation.replace) > 0 {
+							op = ClusterTxnWritePut
+						}
+						staged = append(staged, ClusterTxnWrite{
+							Collection:           colName,
+							DocumentID:           append([]byte(nil), row.id...),
+							Document:             replacement,
+							Op:                   op,
+							HasExpectedPrev:      true,
+							ExpectedPrevFound:    row.baseFound,
+							ExpectedPrevDocument: append([]byte(nil), row.baseDoc...),
+						})
+						modifiedTotal++
+					}
+					if !item.multi {
+						break
+					}
+				}
+				if !itemMatched && item.upsert {
+					upsertDoc, err := mongoUpsertDocument(item)
+					if err != nil {
+						return commandError(commandCodeBadValue, "BadValue", err.Error())
+					}
+					id, payload, err := prepareInsertDocument(upsertDoc, collections.DocumentFormatBSON)
+					if err != nil {
+						return commandError(commandCodeBadValue, "BadValue", err.Error())
+					}
+					_, exists, baseFound, baseDoc, err := lookupMultiShardTxnDocument(ctx, provider, entry, staged, groupID, colName, id)
+					if err != nil {
+						return mongoClusterMutationCommandError(err)
+					}
+					if exists {
+						return commandError(mongoTxnCodeDuplicateKey, "DuplicateKey", fmt.Sprintf("E11000 duplicate key error collection: %s", colName))
+					}
+					staged = append(staged, ClusterTxnWrite{
+						Collection:           colName,
+						DocumentID:           id,
+						Document:             payload,
+						Op:                   ClusterTxnWritePut,
+						HasExpectedPrev:      true,
+						ExpectedPrevFound:    baseFound,
+						ExpectedPrevDocument: baseDoc,
+					})
+					matchedTotal++
+					upserted = append(upserted, mongoUpdateUpserted{
+						index: i,
+						id:    bson.Raw(upsertDoc).Lookup("_id"),
+					})
+				}
 			}
-
-			matchedTotal++
-			replacement, changed, err := applyMongoUpdateToBSONDocument(item, existing)
-			if err != nil {
-				return commandError(commandCodeBadValue, "BadValue", err.Error())
-			}
-			if !changed {
-				continue
-			}
-			op := ClusterTxnWriteUpdate
-			if len(item.mutation.replace) > 0 {
-				op = ClusterTxnWritePut
-			}
-			staged = append(staged, ClusterTxnWrite{
-				Collection:           colName,
-				DocumentID:           idBytes,
-				Document:             replacement,
-				Op:                   op,
-				HasExpectedPrev:      true,
-				ExpectedPrevFound:    baseFound,
-				ExpectedPrevDocument: baseDoc,
-			})
-			modifiedTotal++
 		}
 		for _, w := range staged {
 			entry.recordMultiShardWrite(groupID, term, w)
@@ -657,33 +944,63 @@ func (s *Server) stageMultiShardTxnCommand(ctx context.Context, provider Cluster
 		staged := make([]ClusterTxnWrite, 0, len(deletes))
 		var deleted int32
 		for i, del := range deletes {
-			if _, err := parseMongoDeleteItem(i, del); err != nil {
+			delItem, err := parseMongoDeleteItem(i, del)
+			if err != nil {
 				return mongoUpdateParseCommandError(err)
 			}
 			qDoc, ok := bson.Raw(del).Lookup("q").DocumentOK()
 			if !ok {
 				return commandError(commandCodeBadValue, "BadValue", "delete entry missing q document")
 			}
-			idBytes, err := extractExactIDFilter(qDoc, "delete")
-			if err != nil {
-				return commandError(commandCodeBadValue, "BadValue", err.Error())
-			}
-			_, found, baseFound, baseDoc, err := lookupMultiShardTxnDocument(ctx, provider, entry, staged, groupID, colName, idBytes)
-			if err != nil {
-				return mongoClusterMutationCommandError(err)
-			}
-			if !found {
+			if idBytes, exactErr := extractExactIDFilter(qDoc, "delete"); exactErr == nil {
+				_, found, baseFound, baseDoc, err := lookupMultiShardTxnDocument(ctx, provider, entry, staged, groupID, colName, idBytes)
+				if err != nil {
+					return mongoClusterMutationCommandError(err)
+				}
+				if !found {
+					continue
+				}
+				staged = append(staged, ClusterTxnWrite{
+					Collection:           colName,
+					DocumentID:           idBytes,
+					Op:                   ClusterTxnWriteDelete,
+					HasExpectedPrev:      true,
+					ExpectedPrevFound:    baseFound,
+					ExpectedPrevDocument: baseDoc,
+				})
+				deleted++
 				continue
+			} else {
+				qp, ok := provider.(ClusterMultiShardQueryProvider)
+				if !ok {
+					return commandError(commandCodeBadValue, "BadValue", exactErr.Error())
+				}
+				rows, err := scanMultiShardTxnCollection(ctx, qp, entry, staged, groupID, colName)
+				if err != nil {
+					return mongoClusterMutationCommandError(err)
+				}
+				for _, row := range rows {
+					match, err := documentMatchesPlan(row.doc, delItem.plan)
+					if err != nil {
+						return commandError(commandCodeBadValue, "BadValue", err.Error())
+					}
+					if !match {
+						continue
+					}
+					staged = append(staged, ClusterTxnWrite{
+						Collection:           colName,
+						DocumentID:           append([]byte(nil), row.id...),
+						Op:                   ClusterTxnWriteDelete,
+						HasExpectedPrev:      true,
+						ExpectedPrevFound:    row.baseFound,
+						ExpectedPrevDocument: append([]byte(nil), row.baseDoc...),
+					})
+					deleted++
+					if delItem.limit == 1 {
+						break
+					}
+				}
 			}
-			staged = append(staged, ClusterTxnWrite{
-				Collection:           colName,
-				DocumentID:           idBytes,
-				Op:                   ClusterTxnWriteDelete,
-				HasExpectedPrev:      true,
-				ExpectedPrevFound:    baseFound,
-				ExpectedPrevDocument: baseDoc,
-			})
-			deleted++
 		}
 		for _, w := range staged {
 			entry.recordMultiShardWrite(groupID, term, w)
@@ -696,6 +1013,138 @@ func (s *Server) stageMultiShardTxnCommand(ctx context.Context, provider Cluster
 	default:
 		return commandError(commandCodeBadValue, "BadValue", "Mongo gateway cross-shard transaction does not support command "+name)
 	}
+}
+
+func wireDocsToBSONArray(docs []wire.Document) bson.A {
+	out := make(bson.A, len(docs))
+	for i, doc := range docs {
+		out[i] = bson.Raw(doc)
+	}
+	return out
+}
+
+type multiShardOverlayDoc struct {
+	id        []byte
+	doc       wire.Document
+	baseFound bool
+	baseDoc   []byte
+}
+
+// scanMultiShardTxnCollection scans committed shard documents via
+// queryProvider.ScanShardDocuments, records first-read OCC baselines in
+// entry.multiShardBaselines for repeatable-read and prepare-time conflict
+// detection, and overlays uncommitted staged writes from entry.multiShardWrites
+// and pending (the current command batch) in deterministic _id order.
+func scanMultiShardTxnCollection(
+	ctx context.Context,
+	queryProvider ClusterMultiShardQueryProvider,
+	entry *mongoActiveTxn,
+	pending []ClusterTxnWrite,
+	groupID, colName string,
+) ([]multiShardOverlayDoc, error) {
+	committedDocs, err := queryProvider.ScanShardDocuments(ctx, groupID, colName)
+	if err != nil {
+		return nil, err
+	}
+	overlay := make(map[string]multiShardOverlayDoc, len(committedDocs))
+	if entry != nil && entry.multiShardBaselines == nil {
+		entry.multiShardBaselines = make(map[string]multiShardDocBaseline)
+	}
+	for _, rawDoc := range committedDocs {
+		idVal := bson.Raw(rawDoc).Lookup("_id")
+		if idVal.IsZero() {
+			return nil, fmt.Errorf("shard document in %s.%s missing _id", groupID, colName)
+		}
+		docID, err := encodePrimaryKey(idVal)
+		if err != nil {
+			return nil, err
+		}
+		cloned := append([]byte(nil), rawDoc...)
+		bKey := multiShardDocKey(groupID, colName, docID)
+		if entry != nil {
+			if b, exists := entry.multiShardBaselines[bKey]; exists {
+				if b.found {
+					baseClone := append([]byte(nil), b.doc...)
+					overlay[string(docID)] = multiShardOverlayDoc{
+						id:        docID,
+						doc:       baseClone,
+						baseFound: true,
+						baseDoc:   append([]byte(nil), baseClone...),
+					}
+				}
+				continue
+			}
+			entry.multiShardBaselines[bKey] = multiShardDocBaseline{
+				found: true,
+				doc:   append([]byte(nil), cloned...),
+			}
+		}
+		overlay[string(docID)] = multiShardOverlayDoc{
+			id:        docID,
+			doc:       cloned,
+			baseFound: true,
+			baseDoc:   append([]byte(nil), cloned...),
+		}
+	}
+	if entry != nil && len(entry.multiShardBaselines) > 0 {
+		prefix := groupID + "\x00" + colName + "\x00"
+		for bKey, b := range entry.multiShardBaselines {
+			if !strings.HasPrefix(bKey, prefix) || !b.found {
+				continue
+			}
+			docIDStr := bKey[len(prefix):]
+			if _, already := overlay[docIDStr]; already {
+				continue
+			}
+			baseClone := append([]byte(nil), b.doc...)
+			overlay[docIDStr] = multiShardOverlayDoc{
+				id:        []byte(docIDStr),
+				doc:       baseClone,
+				baseFound: true,
+				baseDoc:   append([]byte(nil), baseClone...),
+			}
+		}
+	}
+	applyWrite := func(w ClusterTxnWrite) {
+		docIDStr := string(w.DocumentID)
+		if w.Op == ClusterTxnWriteDelete {
+			delete(overlay, docIDStr)
+			return
+		}
+		bf, bd := w.ExpectedPrevFound, append([]byte(nil), w.ExpectedPrevDocument...)
+		if entry != nil && entry.multiShardBaselines != nil {
+			if b, ok := entry.multiShardBaselines[multiShardDocKey(groupID, colName, w.DocumentID)]; ok {
+				bf = b.found
+				bd = append([]byte(nil), b.doc...)
+			}
+		}
+		overlay[docIDStr] = multiShardOverlayDoc{
+			id:        append([]byte(nil), w.DocumentID...),
+			doc:       append([]byte(nil), w.Document...),
+			baseFound: bf,
+			baseDoc:   bd,
+		}
+	}
+	if entry != nil {
+		for _, sw := range entry.multiShardWrites {
+			if sw.groupID == groupID && sw.write.Collection == colName {
+				applyWrite(sw.write)
+			}
+		}
+	}
+	for _, w := range pending {
+		if w.Collection == colName {
+			applyWrite(w)
+		}
+	}
+	rows := make([]multiShardOverlayDoc, 0, len(overlay))
+	for _, row := range overlay {
+		rows = append(rows, row)
+	}
+	sort.Slice(rows, func(i, j int) bool {
+		return bytes.Compare(rows[i].id, rows[j].id) < 0
+	})
+	return rows, nil
 }
 
 // lookupMultiShardTxnDocument provides read-your-writes lookup over uncommitted

@@ -561,7 +561,7 @@ type mongoTxnHeader struct {
 // inside a standalone multi-document transaction.
 func isSupportedStandaloneTxnCommand(commandName string) bool {
 	switch commandName {
-	case "find", "getMore", "insert", "update", "delete", "findAndModify", "aggregate":
+	case "find", "count", "getMore", "insert", "update", "delete", "findAndModify", "aggregate":
 		return true
 	default:
 		return false
@@ -1434,6 +1434,8 @@ func (s *Server) dispatchTransactionalCommand(ctx context.Context, name string, 
 	switch name {
 	case "find":
 		return s.txnFindResponse(entry.tx, hdr.key, command, cursorOwner)
+	case "count":
+		return s.txnCountResponse(entry.tx, command)
 	case "getMore":
 		return s.getMoreResponseForTxn(command, cursorOwner, true, hdr.key)
 	case "insert":
@@ -2401,6 +2403,76 @@ func (s *Server) txnAggregateResponse(tx *collections.Transaction, txnKey mongoT
 		return commandError(commandCodeBadValue, "BadValue", err.Error())
 	}
 	return marshalCursorResponseWithID(ns, cursorID, "firstBatch", firstBatch)
+}
+
+func (s *Server) txnCountResponse(tx *collections.Transaction, command wire.Document) (wire.Document, error) {
+	collection, err := commandString(command, "count")
+	if err != nil {
+		return commandError(commandCodeFailedToParse, "FailedToParse", err.Error())
+	}
+	db, err := commandString(command, "$db")
+	if err != nil {
+		return commandError(commandCodeFailedToParse, "FailedToParse", err.Error())
+	}
+	colName, err := gatewayCollectionName(db, collection)
+	if err != nil {
+		return commandError(commandCodeBadValue, "BadValue", err.Error())
+	}
+	filter, err := commandOptionalDocument(command, "query")
+	if err != nil {
+		return commandError(commandCodeFailedToParse, "FailedToParse", err.Error())
+	}
+	predicates, orBranches, norBranches, err := parseFindFilter(filter)
+	if err != nil {
+		return commandError(commandCodeBadValue, "BadValue", err.Error())
+	}
+	skip, limit, err := parseFindPagination(command)
+	if err != nil {
+		return commandError(commandCodeBadValue, "BadValue", err.Error())
+	}
+	plan := finalizeFindPlan(findPlan{
+		predicates:  predicates,
+		orBranches:  orBranches,
+		norBranches: norBranches,
+		skip:        skip,
+		limit:       limit,
+	})
+	var rows []struct {
+		id  []byte
+		doc wire.Document
+	}
+	if exactID, ok := planExactIDKey(plan); ok {
+		rows, _, _, err = s.txnGetCollectionDoc(tx, colName, exactID)
+	} else {
+		rows, _, _, err = s.txnScanCollectionDocs(tx, colName)
+	}
+	if err != nil {
+		return commandError(mongoTxnCodeInternalError, "InternalError", err.Error())
+	}
+	var matched int64
+	for _, row := range rows {
+		ok, err := documentMatchesPlan(row.doc, plan)
+		if err != nil {
+			return commandError(commandCodeBadValue, "BadValue", err.Error())
+		}
+		if ok {
+			matched++
+		}
+	}
+	if plan.skip > 0 {
+		if int64(plan.skip) >= matched {
+			matched = 0
+		} else {
+			matched -= int64(plan.skip)
+		}
+	}
+	if plan.limit > 0 && int64(plan.limit) < matched {
+		matched = int64(plan.limit)
+	}
+	return marshalDocument(bson.D{
+		{Key: "n", Value: matched},
+		{Key: "ok", Value: 1.0},
+	})
 }
 
 func stageTxnMongoMutation(tx *collections.Transaction, recordEntry *mongoActiveTxn, colName string, id, replacement []byte, isReplace bool) error {
