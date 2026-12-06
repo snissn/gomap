@@ -731,6 +731,84 @@ func TestDriverE2E_CrossShardRYW_FindAggregateCountUpdateManyDeleteMany(t *testi
 		}
 	})
 
+	t.Run("ExactIDReads_HonorFrozenCollectionSnapshot", func(t *testing.T) {
+		sub := newDriverMultiShardSubmitter()
+		sub.setRoute("app", "users", "group-a", 1)
+
+		client, cleanup := startDriverTestGatewayServer(t, sub)
+		defer cleanup()
+
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+
+		users := client.Database("app").Collection("users")
+		sess, err := client.StartSession()
+		if err != nil {
+			t.Fatalf("StartSession: %v", err)
+		}
+		defer sess.EndSession(ctx)
+
+		_, err = sess.WithTransaction(ctx, func(sessCtx context.Context) (any, error) {
+			// 1. Scan an empty collection inside the transaction to freeze its snapshot.
+			initCount, err := users.CountDocuments(sessCtx, bson.D{})
+			if err != nil {
+				return nil, err
+			}
+			if initCount != 0 {
+				t.Fatalf("expected empty collection initial count=0, got %d", initCount)
+			}
+
+			// 2. External committed insert appears after the snapshot was frozen.
+			sub.seedDocument(t, "group-a", "app", "users", bson.D{
+				{Key: "_id", Value: "phantom-exact"}, {Key: "role", Value: "member"},
+			})
+
+			// 3. Exact-_id find must return 0 docs.
+			findCur, err := users.Find(sessCtx, bson.D{{Key: "_id", Value: "phantom-exact"}})
+			if err != nil {
+				return nil, err
+			}
+			var findDocs []bson.M
+			if err := findCur.All(sessCtx, &findDocs); err != nil {
+				return nil, err
+			}
+			if len(findDocs) != 0 {
+				t.Fatalf("exact-_id find leaked phantom doc: %+v", findDocs)
+			}
+
+			// 4. Exact-_id count command must return 0.
+			var countRes bson.M
+			if err := client.Database("app").RunCommand(sessCtx, bson.D{
+				{Key: "count", Value: "users"},
+				{Key: "query", Value: bson.D{{Key: "_id", Value: "phantom-exact"}}},
+			}).Decode(&countRes); err != nil {
+				return nil, err
+			}
+			if countRes["n"] != int64(0) && countRes["n"] != int32(0) {
+				t.Fatalf("exact-_id count leaked phantom doc: n=%+v", countRes["n"])
+			}
+
+			// 5. Exact-_id $match aggregate must return 0 docs.
+			aggCur, err := users.Aggregate(sessCtx, mongo.Pipeline{
+				{{Key: "$match", Value: bson.D{{Key: "_id", Value: "phantom-exact"}}}},
+			})
+			if err != nil {
+				return nil, err
+			}
+			var aggDocs []bson.M
+			if err := aggCur.All(sessCtx, &aggDocs); err != nil {
+				return nil, err
+			}
+			if len(aggDocs) != 0 {
+				t.Fatalf("exact-_id $match aggregate leaked phantom doc: %+v", aggDocs)
+			}
+			return nil, nil
+		})
+		if err != nil {
+			t.Fatalf("WithTransaction exact-_id snapshot test failed: %v", err)
+		}
+	})
+
 	t.Run("FailClosed_WithoutQueryProvider", func(t *testing.T) {
 		sub := &driverMultiShardNoQuerySubmitter{testMultiShardSubmitter: newTestMultiShardSubmitter()}
 		sub.setRoute("app", "users", "group-a", 1)

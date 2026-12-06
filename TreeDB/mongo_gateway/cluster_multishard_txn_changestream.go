@@ -1254,6 +1254,26 @@ func lookupMultiShardTxnDocument(
 				return cloned, true, true, append([]byte(nil), cloned...), nil
 			}
 		}
+		if entry.multiShardColSnapshots != nil {
+			colKey := groupID + "\x00" + colName
+			if snap, scanned := entry.multiShardColSnapshots[colKey]; scanned {
+				if entry.multiShardBaselines == nil {
+					entry.multiShardBaselines = make(map[string]multiShardDocBaseline)
+				}
+				if rawDoc, ok := snap[string(docID)]; ok {
+					cloned := append([]byte(nil), rawDoc...)
+					entry.multiShardBaselines[key] = multiShardDocBaseline{
+						found: true,
+						doc:   append([]byte(nil), cloned...),
+					}
+					return cloned, true, true, append([]byte(nil), cloned...), nil
+				}
+				entry.multiShardBaselines[key] = multiShardDocBaseline{
+					found: false,
+				}
+				return nil, false, false, nil, nil
+			}
+		}
 	}
 	curDoc, curFound, err := provider.GetShardDocument(ctx, groupID, colName, docID)
 	if err != nil {
