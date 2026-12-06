@@ -12,6 +12,8 @@ import json
 import math
 import os
 import random
+import secrets
+import threading
 import shutil
 import statistics
 import subprocess
@@ -92,7 +94,7 @@ def gen_clustered_vectors(n, dims, n_cats=10, seed=42):
 
     vecs = []
     cats = []
-    noise_scale = 0.35
+    noise_scale = 0.14 / math.sqrt(dims / 128.0)
     for i in range(n):
         cat = i % n_cats
         base = centers[cat]
@@ -105,10 +107,11 @@ def gen_clustered_vectors(n, dims, n_cats=10, seed=42):
 
 def gen_queries(centers, dims, n_queries=50, seed=999):
     rng = random.Random(seed)
+    q_noise = 0.10 / math.sqrt(dims / 128.0)
     qs = []
     for q in range(n_queries):
         base = centers[q % len(centers)]
-        raw = [base[d] + rng.gauss(0.0, 0.25) for d in range(dims)]
+        raw = [base[d] + rng.gauss(0.0, q_noise) for d in range(dims)]
         inv = 1.0 / math.sqrt(sum(x * x for x in raw))
         qs.append([round(x * inv, 5) for x in raw])
     return qs
@@ -200,28 +203,42 @@ def run_queries_1c(conn, sql_list, truths, setup_sqls=()):
 
 
 def run_queries_4c(dsn, sql_list, setup_sqls=(), workers=4, rounds=2):
+    start_barrier = threading.Barrier(workers + 1)
+    done_barrier = threading.Barrier(workers + 1)
+
     def worker_fn(wid):
         c = Connection(dsn)
+        started = False
         try:
             for s in setup_sqls:
                 c.query(s)
+            start_barrier.wait()
+            started = True
             lats = []
             for _ in range(rounds):
                 for i in range(wid, len(sql_list), workers):
                     t0 = time.perf_counter()
                     c.query(sql_list[i])
                     lats.append((time.perf_counter() - t0) * 1000.0)
+            done_barrier.wait()
             return lats
+        except Exception:
+            if not started:
+                start_barrier.abort()
+            done_barrier.abort()
+            raise
         finally:
             c.close()
 
-    t0 = time.perf_counter()
     all_lats = []
     with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as ex:
         futs = [ex.submit(worker_fn, w) for w in range(workers)]
+        start_barrier.wait()
+        t0 = time.perf_counter()
+        done_barrier.wait()
+        elapsed = time.perf_counter() - t0
         for f in futs:
             all_lats.extend(f.result())
-    elapsed = time.perf_counter() - t0
     all_lats.sort()
     p50 = all_lats[len(all_lats) // 2] if all_lats else 0.0
     qps = len(all_lats) / elapsed if elapsed > 0 else 0.0
@@ -290,9 +307,11 @@ def run_case(dsn, tdb_dir: Path, n_rows: int, dims: int, n_queries: int, m: int,
         )
 
         # --- 2) TreeDB engine='vector' ---
+        tdb_disk_before_mib = wal_excl_mib(tdb_dir)
+        tdb_store = f"m3c_{n_rows}_{dims}_{secrets.token_hex(4)}"
         c.query(
             f"CREATE FOREIGN TABLE {tdb_tbl} (id bigint NOT NULL, cat text NOT NULL, emb float4[] NOT NULL) "
-            f"SERVER tdb OPTIONS (store '{tdb_tbl}', engine 'vector', pk 'id', indexes 'cat', "
+            f"SERVER tdb OPTIONS (store '{tdb_store}', engine 'vector', pk 'id', indexes 'cat', "
             f"vector_col 'emb', vector_dim '{dims}', metric 'cosine', "
             f"vector_m '{m}', vector_ef_construction '{ef_c}', "
             f"vector_quant 'scalar_u8', vector_rerank_candidates '{rerank}')"
@@ -309,7 +328,7 @@ def run_case(dsn, tdb_dir: Path, n_rows: int, dims: int, n_queries: int, m: int,
         t1 = time.perf_counter()
         c.query(f"SELECT treedb_rebuild_vector_index('{tdb_tbl}'::regclass)")
         tdb_build_s = time.perf_counter() - t1
-        tdb_disk_mib = wal_excl_mib(tdb_dir)
+        tdb_disk_mib = max(0.0, wal_excl_mib(tdb_dir) - tdb_disk_before_mib)
 
         tdb_sql_unf = [
             f"SELECT id, treedb_vector_distance(emb, ARRAY[{','.join(f'{x:.5f}' for x in q)}]::float4[], 'cosine') AS d FROM {tdb_tbl} ORDER BY d LIMIT 10"
