@@ -1477,6 +1477,7 @@ func (c *Collection) scanBorrowedDocumentsRangeFuncUnchecked(opts PrimaryKeyRang
 // snapshot and iterator without reopening snapshots or re-seeking between pages.
 // Callers must always call Close when finished.
 type PrimaryKeyRangeCursor struct {
+	collection *Collection
 	snap       *backenddb.Snapshot
 	it         iterator.UnsafeIterator
 	startBound []byte
@@ -1545,6 +1546,7 @@ func (c *Collection) OpenPrimaryKeyRangeCursor(opts PrimaryKeyRangeScanOptions) 
 		return nil, nil
 	}
 	return &PrimaryKeyRangeCursor{
+		collection: c,
 		snap:       snap,
 		it:         it,
 		startBound: ownedStart,
@@ -1556,6 +1558,9 @@ func (c *Collection) OpenPrimaryKeyRangeCursor(opts PrimaryKeyRangeScanOptions) 
 // Next returns the next live primary document. The returned slices are borrowed
 // from the underlying iterator and are only valid until the next Next or Close.
 func (cur *PrimaryKeyRangeCursor) Next() (BorrowedDocumentRecord, bool, error) {
+	if cur != nil && cur.collection != nil && cur.collection.RLSEnabled() {
+		return BorrowedDocumentRecord{}, false, ErrRLSMissingPrincipal
+	}
 	if cur == nil || cur.closed || cur.done || cur.it == nil {
 		return BorrowedDocumentRecord{}, false, nil
 	}
