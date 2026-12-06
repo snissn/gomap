@@ -2011,4 +2011,17 @@ func TestNativeTemplateConversionChargeCoversSlottedExpansion(t *testing.T) {
 	if charge < minExpected {
 		t.Fatalf("conversion charge=%d < minExpected=%d (hashDoc=%d B)", charge, minExpected, len(hashDoc))
 	}
+
+	// Wide-offset TD1H docs (> 0xFFFF/3 bytes, e.g. 70,000 1-byte fields) can
+	// expand ~5x with 4-byte offsets and must receive the 32x retained bound.
+	wideDoc := make([]byte, 70000)
+	copy(wideDoc, "TD1H")
+	wideCharge, err := nativeTemplateConversionCharge([][]byte{wideDoc})
+	if err != nil {
+		t.Fatalf("nativeTemplateConversionCharge(wide): %v", err)
+	}
+	wideMin := uint64(len(wideDoc))*32 + uint64(len(wideDoc))*uint64(unsafe.Sizeof(int(0)))
+	if wideCharge < wideMin {
+		t.Fatalf("wide conversion charge=%d < wideMin=%d", wideCharge, wideMin)
+	}
 }

@@ -105,7 +105,13 @@ func nativeTemplateInsertDocumentParseCharge(raw []byte) (int, uint64, error) {
 // per-worker offset/value scratch allocated while converting non-stored
 // template-v1 documents (TD1H / TD1E) into stored TD1D/TD1S form.
 func nativeTemplateConversionCharge(documents [][]byte) (uint64, error) {
-	var totalBytes uint64
+	// Any document <= 0xFFFF/3 bytes cannot reach valuesLen > 0xFFFF even under
+	// worst-case 3x nested slotted expansion, so it can only use 2-byte narrow
+	// offsets (<=3x output; <=16x geometric sum of retained >=1.25x arena
+	// generations). Larger documents may trigger 4-byte wide offsets (<=5x
+	// output; <=32x geometric sum of retained >=1.25x arena generations).
+	const narrowOnlyMaxDocBytes = 0xFFFF / 3
+	var arenaUpper uint64
 	var maxDoc uint64
 	var nonStoredCount uint64
 	for _, doc := range documents {
@@ -113,10 +119,14 @@ func nativeTemplateConversionCharge(documents [][]byte) (uint64, error) {
 			continue
 		}
 		n := uint64(len(doc))
-		if n > ^uint64(0)-totalBytes {
+		mult := uint64(16)
+		if n > narrowOnlyMaxDocBytes {
+			mult = 32
+		}
+		if n > ^uint64(0)/mult || n*mult > ^uint64(0)-arenaUpper {
 			return 0, memtable.ErrCOWCapacity
 		}
-		totalBytes += n
+		arenaUpper += n * mult
 		if n > maxDoc {
 			maxDoc = n
 		}
@@ -125,15 +135,6 @@ func nativeTemplateConversionCharge(documents [][]byte) (uint64, error) {
 	if nonStoredCount == 0 {
 		return 0, nil
 	}
-	// Each 1-byte scalar field can expand by a 2-byte slotted offset entry
-	// (~3x output size). Because prepared slices borrow earlier arena backing
-	// arrays across Go's >=1.25x large-slice growth steps from the ~1x initial
-	// estimate up to <=3.75x final capacity, the geometric sum of all retained
-	// generations is strictly bounded by 16x input bytes + 200 B/doc headers.
-	if totalBytes > ^uint64(0)/16 {
-		return 0, memtable.ErrCOWCapacity
-	}
-	arenaUpper := totalBytes * 16
 	if nonStoredCount > ^uint64(0)/200 {
 		return 0, memtable.ErrCOWCapacity
 	}
