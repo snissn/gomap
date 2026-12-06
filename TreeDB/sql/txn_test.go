@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/snissn/gomap/TreeDB/collections"
@@ -416,24 +417,10 @@ func TestSQLTxn_ReadOnlySnapshotAndIsolationLevels(t *testing.T) {
 		t.Fatalf("read-only Commit: %v", err)
 	}
 
-	// LevelSerializable detects read-write conflicts.
-	sTx, err := db.BeginTx(ctx, &stdsql.TxOptions{Isolation: stdsql.LevelSerializable})
-	if err != nil {
-		t.Fatalf("BeginTx Serializable: %v", err)
-	}
-	if err := sTx.QueryRow(`SELECT balance FROM accounts WHERE _id = 'a1'`).Scan(&bal); err != nil || bal != 777 {
-		t.Fatalf("serializable read a1: got (%d, %v), want (777, nil)", bal, err)
-	}
-	// Concurrent write to a1 (which sTx read).
-	if _, err := db.Exec(`UPDATE accounts SET balance = 888 WHERE _id = 'a1'`); err != nil {
-		t.Fatalf("concurrent UPDATE a1: %v", err)
-	}
-	// sTx writes a2 (disjoint key), Commit should detect read-set conflict on a1.
-	if _, err := sTx.Exec(`UPDATE accounts SET balance = 201 WHERE _id = 'a2'`); err != nil {
-		t.Fatalf("sTx UPDATE a2: %v", err)
-	}
-	if err := sTx.Commit(); !errors.Is(err, collections.ErrTxnConflict) {
-		t.Fatalf("serializable Commit conflict: expected collections.ErrTxnConflict, got %v", err)
+	// LevelSerializable is rejected fail-closed because scan phantom/range
+	// locking is not implemented; only snapshot isolation is honored.
+	if _, err := db.BeginTx(ctx, &stdsql.TxOptions{Isolation: stdsql.LevelSerializable}); !errors.Is(err, tdbsql.ErrTransactionsUnsupported) {
+		t.Fatalf("BeginTx Serializable: expected ErrTransactionsUnsupported, got %v", err)
 	}
 }
 
@@ -689,42 +676,65 @@ func TestSQLTxn_MultiRowInsertFailureAtomicRollback(t *testing.T) {
 	}
 }
 
-func TestSQLTxn_ReadOnlySerializableReadSetValidation(t *testing.T) {
+func TestSQLTxn_ExactSumAfterIntermediateOverflow(t *testing.T) {
 	mgr, cleanup := openTestManager(t)
 	defer cleanup()
 	db := tdbsql.OpenDB(mgr)
 	defer func() { _ = db.Close() }()
 
 	if _, err := mgr.CreateCollection(&collections.CollectionMeta{
-		Name:    "kv",
+		Name:    "nums",
 		Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatJSON},
 	}); err != nil {
 		t.Fatalf("create table: %v", err)
 	}
-	if _, err := db.Exec(`INSERT INTO kv (_id, v) VALUES ('k1', 10)`); err != nil {
+	if _, err := db.Exec(`INSERT INTO nums (_id, x) VALUES ('1', 9223372036854775807), ('2', 1), ('3', -9223372036854775807)`); err != nil {
 		t.Fatalf("seed: %v", err)
 	}
 
-	ctx := context.Background()
-	roTx, err := db.BeginTx(ctx, &stdsql.TxOptions{
-		ReadOnly:  true,
-		Isolation: stdsql.LevelSerializable,
-	})
+	tx, err := db.Begin()
 	if err != nil {
-		t.Fatalf("BeginTx(ReadOnly, Serializable): %v", err)
+		t.Fatalf("Begin: %v", err)
 	}
-	var v int64
-	if err := roTx.QueryRow(`SELECT v FROM kv WHERE _id = 'k1'`).Scan(&v); err != nil || v != 10 {
-		t.Fatalf("roTx SELECT: got (%d, %v), want (10, nil)", v, err)
+	defer func() { _ = tx.Rollback() }()
+
+	var sum int64
+	if err := tx.QueryRow(`SELECT SUM(x) FROM nums`).Scan(&sum); err != nil {
+		t.Fatalf("SELECT SUM(x): %v", err)
+	}
+	if sum != 1 {
+		t.Fatalf("SELECT SUM(x) = %d, want 1", sum)
+	}
+}
+
+func TestSQLTxn_CountDistinctMemoryBudgetEnforced(t *testing.T) {
+	mgr, cleanup := openTestManager(t)
+	defer cleanup()
+	db := tdbsql.OpenDB(mgr, tdbsql.WithMaxMemoryBytes(1024))
+	defer func() { _ = db.Close() }()
+
+	if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+		Name:    "bigvals",
+		Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatJSON},
+	}); err != nil {
+		t.Fatalf("create table: %v", err)
+	}
+	for i := 0; i < 8; i++ {
+		val := fmt.Sprintf("v%d-%s", i, strings.Repeat("x", 2048))
+		if _, err := db.Exec(`INSERT INTO bigvals (_id, s) VALUES (?, ?)`, fmt.Sprintf("k%d", i), val); err != nil {
+			t.Fatalf("seed %d: %v", i, err)
+		}
 	}
 
-	// Concurrent committed update on the read key.
-	if _, err := db.Exec(`UPDATE kv SET v = 20 WHERE _id = 'k1'`); err != nil {
-		t.Fatalf("concurrent UPDATE: %v", err)
+	tx, err := db.Begin()
+	if err != nil {
+		t.Fatalf("Begin: %v", err)
 	}
+	defer func() { _ = tx.Rollback() }()
 
-	if err := roTx.Commit(); !errors.Is(err, collections.ErrTxnConflict) {
-		t.Fatalf("roTx.Commit() expected ErrTxnConflict, got %v", err)
+	var cnt int64
+	if err := tx.QueryRow(`SELECT COUNT(DISTINCT s) FROM bigvals`).Scan(&cnt); err == nil {
+		t.Fatalf("COUNT(DISTINCT s) expected ErrMemoryLimitExceeded, got count=%d", cnt)
 	}
 }
 

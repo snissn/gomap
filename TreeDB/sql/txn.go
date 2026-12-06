@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"math/big"
 	"sort"
 	"strings"
 
@@ -207,9 +208,9 @@ func (c *sqlConn) beginMVCC(ctx context.Context, opts driver.TxOptions) (driver.
 	switch stdsql.IsolationLevel(opts.Isolation) {
 	case stdsql.LevelDefault, stdsql.LevelSnapshot:
 		// Snapshot isolation (default MVCC semantics).
-	case stdsql.LevelSerializable:
-		txOpts.TrackReadSet = true
 	default:
+		// Reject LevelSerializable (no range/phantom predicate locking) and
+		// other unsupported isolation levels fail-closed.
 		return nil, fmt.Errorf("%w: isolation level %s is not supported", ErrTransactionsUnsupported, stdsql.IsolationLevel(opts.Isolation))
 	}
 
@@ -1142,6 +1143,7 @@ type txAggAccum struct {
 	op       query.AggOp
 	count    int64
 	sumInt   int64
+	sumBig   *big.Int
 	sumFloat float64
 	hasFloat bool
 	hasVal   bool
@@ -1149,7 +1151,7 @@ type txAggAccum struct {
 	distinct map[uint64][]query.Value
 }
 
-func (a *txAggAccum) add(v query.Value) {
+func (a *txAggAccum) add(v query.Value, memUsed *int64, maxMem int64) error {
 	switch a.op {
 	case query.AggCountStar:
 		a.count++
@@ -1159,7 +1161,7 @@ func (a *txAggAccum) add(v query.Value) {
 		}
 	case query.AggCountDistinct:
 		if v.IsNullOrMissing() {
-			return
+			return nil
 		}
 		if a.distinct == nil {
 			a.distinct = make(map[uint64][]query.Value, 8)
@@ -1167,14 +1169,21 @@ func (a *txAggAccum) add(v query.Value) {
 		h := query.HashValue(v)
 		for _, prev := range a.distinct[h] {
 			if query.ValuesEqualForGroup(prev, v, query.NullSemanticsSQL) {
-				return
+				return nil
 			}
 		}
-		a.distinct[h] = append(a.distinct[h], query.CloneValueOwned(v))
+		owned := query.CloneValueOwned(v)
+		if memUsed != nil {
+			*memUsed += query.ValueApproxBytes(owned) + 64
+			if maxMem > 0 && *memUsed > maxMem {
+				return query.ErrMemoryLimitExceeded
+			}
+		}
+		a.distinct[h] = append(a.distinct[h], owned)
 		a.count++
 	case query.AggSum, query.AggAvg:
 		if v.IsNullOrMissing() {
-			return
+			return nil
 		}
 		switch v.Kind {
 		case query.KindInt64:
@@ -1182,11 +1191,13 @@ func (a *txAggAccum) add(v query.Value) {
 			a.hasVal = true
 			if a.hasFloat {
 				a.sumFloat += float64(v.I64)
+			} else if a.sumBig != nil {
+				a.sumBig.Add(a.sumBig, big.NewInt(v.I64))
 			} else {
 				sum, err := checkedAddInt64(a.sumInt, v.I64, "")
 				if err != nil {
-					a.hasFloat = true
-					a.sumFloat = float64(a.sumInt) + float64(v.I64)
+					a.sumBig = big.NewInt(a.sumInt)
+					a.sumBig.Add(a.sumBig, big.NewInt(v.I64))
 				} else {
 					a.sumInt = sum
 				}
@@ -1194,52 +1205,63 @@ func (a *txAggAccum) add(v query.Value) {
 		case query.KindUint64:
 			a.count++
 			a.hasVal = true
-			if !a.hasFloat && v.U64 <= math.MaxInt64 {
+			if a.hasFloat {
+				a.sumFloat += float64(v.U64)
+			} else if a.sumBig != nil {
+				a.sumBig.Add(a.sumBig, new(big.Int).SetUint64(v.U64))
+			} else if v.U64 <= math.MaxInt64 {
 				sum, err := checkedAddInt64(a.sumInt, int64(v.U64), "")
-				if err == nil {
+				if err != nil {
+					a.sumBig = big.NewInt(a.sumInt)
+					a.sumBig.Add(a.sumBig, new(big.Int).SetUint64(v.U64))
+				} else {
 					a.sumInt = sum
-					return
 				}
+			} else {
+				a.sumBig = big.NewInt(a.sumInt)
+				a.sumBig.Add(a.sumBig, new(big.Int).SetUint64(v.U64))
 			}
-			if !a.hasFloat {
-				a.hasFloat = true
-				a.sumFloat = float64(a.sumInt)
-			}
-			a.sumFloat += float64(v.U64)
 		case query.KindFloat64:
 			a.count++
 			a.hasVal = true
 			if !a.hasFloat {
 				a.hasFloat = true
-				a.sumFloat = float64(a.sumInt)
+				if a.sumBig != nil {
+					f, _ := new(big.Float).SetInt(a.sumBig).Float64()
+					a.sumFloat = f
+					a.sumBig = nil
+				} else {
+					a.sumFloat = float64(a.sumInt)
+				}
 			}
 			a.sumFloat += v.F64
 		}
 	case query.AggMin:
 		if v.IsNullOrMissing() {
-			return
+			return nil
 		}
 		if !a.hasVal {
 			a.hasVal = true
 			a.best = query.CloneValueOwned(v)
-			return
+			return nil
 		}
 		if cmp, ok := query.CompareValues(v, a.best, query.NullSemanticsSQL); ok && cmp < 0 {
 			a.best = query.CloneValueOwned(v)
 		}
 	case query.AggMax:
 		if v.IsNullOrMissing() {
-			return
+			return nil
 		}
 		if !a.hasVal {
 			a.hasVal = true
 			a.best = query.CloneValueOwned(v)
-			return
+			return nil
 		}
 		if cmp, ok := query.CompareValues(v, a.best, query.NullSemanticsSQL); ok && cmp > 0 {
 			a.best = query.CloneValueOwned(v)
 		}
 	}
+	return nil
 }
 
 func (a *txAggAccum) result() query.Value {
@@ -1253,6 +1275,16 @@ func (a *txAggAccum) result() query.Value {
 		if a.hasFloat {
 			return query.Float64Value(a.sumFloat)
 		}
+		if a.sumBig != nil {
+			if a.sumBig.IsInt64() {
+				return query.Int64Value(a.sumBig.Int64())
+			}
+			if a.sumBig.IsUint64() {
+				return query.Uint64Value(a.sumBig.Uint64())
+			}
+			f, _ := new(big.Float).SetInt(a.sumBig).Float64()
+			return query.Float64Value(f)
+		}
 		return query.Int64Value(a.sumInt)
 	case query.AggAvg:
 		if a.count == 0 {
@@ -1260,6 +1292,10 @@ func (a *txAggAccum) result() query.Value {
 		}
 		if a.hasFloat {
 			return query.Float64Value(a.sumFloat / float64(a.count))
+		}
+		if a.sumBig != nil {
+			f, _ := new(big.Float).SetInt(a.sumBig).Float64()
+			return query.Float64Value(f / float64(a.count))
 		}
 		return query.Float64Value(float64(a.sumInt) / float64(a.count))
 	case query.AggMin, query.AggMax:
@@ -1454,14 +1490,18 @@ func executeGroupedSelectInTx(
 		}
 		for i, ag := range gb.Aggs {
 			if ag.Op == query.AggCountStar {
-				gs.aggs[i].add(query.NullValue())
+				if err := gs.aggs[i].add(query.NullValue(), &memUsed, maxMem); err != nil {
+					return false, err
+				}
 				continue
 			}
 			av, err := compiledAggArgs[i].Eval(tuple, meta, arena, query.NullSemanticsSQL)
 			if err != nil {
 				return false, err
 			}
-			gs.aggs[i].add(av)
+			if err := gs.aggs[i].add(av, &memUsed, maxMem); err != nil {
+				return false, err
+			}
 		}
 		return true, nil
 	})

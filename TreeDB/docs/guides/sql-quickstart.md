@@ -130,7 +130,7 @@ db, err := sql.Open("treedb", "file:///path/to/dir?format=template-v1")
 API and standalone SQL transaction control statements:
 
 - **`database/sql` API**: `db.Begin()` and `db.BeginTx(ctx, opts)` with
-  `LevelDefault`, `LevelSnapshot`, or `LevelSerializable` (read-set validation).
+  `LevelDefault` or `LevelSnapshot` (snapshot isolation; `LevelSerializable` and other levels fail closed with `ErrTransactionsUnsupported`).
   Read-only transactions (`ReadOnly: true`) pin a consistent MVCC snapshot and
   reject write/DDL statements with `ErrTransactionsUnsupported`.
 - **SQL transaction control**: `BEGIN [TRANSACTION | WORK]`,
