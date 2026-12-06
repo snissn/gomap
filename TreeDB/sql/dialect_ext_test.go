@@ -2562,4 +2562,20 @@ func TestSQLDialect_Round7Regressions(t *testing.T) {
 	if _, err := db.Query(`SELECT (SELECT x FROM (SELECT 1 AS x) d WHERE x = id) FROM t_corr_derived`); !errors.Is(err, tdbsql.ErrUnsupportedSQL) {
 		t.Fatalf("correlated scalar subquery over derived table: expected ErrUnsupportedSQL, got %v", err)
 	}
+
+	// Round 8: correlated scalar subquery referencing outer inside derived FROM source must fail closed.
+	if _, err := db.Query(`SELECT id, (SELECT x FROM (SELECT t_corr_derived.id AS x) d) FROM t_corr_derived`); !errors.Is(err, tdbsql.ErrUnsupportedSQL) {
+		t.Fatalf("correlated scalar subquery with outer ref in derived FROM: expected ErrUnsupportedSQL, got %v", err)
+	}
+
+	// Round 8: CASE expression mixing inner & outer scopes inside EXISTS must not be misclassified as outer-only.
+	if _, err := db.Exec(`CREATE TABLE u_corr_case (id BIGINT PRIMARY KEY)`); err != nil {
+		t.Fatalf("CREATE TABLE u_corr_case: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO u_corr_case (id) VALUES (1)`); err != nil {
+		t.Fatalf("INSERT u_corr_case: %v", err)
+	}
+	if _, err := db.Query(`SELECT id FROM t_corr_derived WHERE EXISTS (SELECT 1 FROM u_corr_case u WHERE CASE WHEN u.id = t_corr_derived.id THEN TRUE ELSE FALSE END = TRUE)`); !errors.Is(err, tdbsql.ErrUnsupportedSQL) {
+		t.Fatalf("mixed-scope CASE in correlated EXISTS: expected ErrUnsupportedSQL, got %v", err)
+	}
 }

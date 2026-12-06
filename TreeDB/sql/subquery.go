@@ -1534,11 +1534,11 @@ func exprRefsOuter(e Expr, outer *outerScope, innerAliases, innerCols map[string
 		}
 		return false
 	case *InSubqueryExpr:
-		return exprRefsOuter(n.Child, outer, innerAliases, innerCols) || selectRefsOuter(n.Query, outer, innerAliases, innerCols)
+		return exprRefsOuter(n.Child, outer, innerAliases, innerCols) || selectRefsOuter(n.Query, outer, innerAliases, innerCols, nil, nil)
 	case *ExistsExpr:
-		return selectRefsOuter(n.Query, outer, innerAliases, innerCols)
+		return selectRefsOuter(n.Query, outer, innerAliases, innerCols, nil, nil)
 	case *SubqueryExpr:
-		return selectRefsOuter(n.Query, outer, innerAliases, innerCols)
+		return selectRefsOuter(n.Query, outer, innerAliases, innerCols, nil, nil)
 	case *LikeExpr:
 		return exprRefsOuter(n.Child, outer, innerAliases, innerCols) || exprRefsOuter(n.Pattern, outer, innerAliases, innerCols)
 	case *JSONPathExpr:
@@ -1582,9 +1582,23 @@ func exprRefsOuter(e Expr, outer *outerScope, innerAliases, innerCols map[string
 	}
 }
 
-func selectRefsOuter(sub *SelectStmt, outer *outerScope, innerAliases, innerCols map[string]bool) bool {
+func selectRefsOuter(sub *SelectStmt, outer *outerScope, innerAliases, innerCols map[string]bool, mgr *collections.CollectionManager, ctes map[string]*memTable) bool {
 	if sub == nil || outer == nil {
 		return false
+	}
+	for _, cte := range sub.With {
+		if cte.Query != nil {
+			cAliases, cCols := collectInnerScope(cte.Query, mgr, ctes)
+			if selectRefsOuter(cte.Query, outer, cAliases, cCols, mgr, ctes) {
+				return true
+			}
+		}
+	}
+	if sub.From.Subquery != nil {
+		dAliases, dCols := collectInnerScope(sub.From.Subquery, mgr, ctes)
+		if selectRefsOuter(sub.From.Subquery, outer, dAliases, dCols, mgr, ctes) {
+			return true
+		}
 	}
 	for _, item := range sub.Select {
 		if !item.Star && exprRefsOuter(item.Expr, outer, innerAliases, innerCols) {
@@ -1630,6 +1644,26 @@ func exprRefsInner(e Expr, innerAliases, innerCols map[string]bool, outer *outer
 		return exprRefsInner(n.Left, innerAliases, innerCols, outer) || exprRefsInner(n.Right, innerAliases, innerCols, outer)
 	case *UnaryExpr:
 		return exprRefsInner(n.Child, innerAliases, innerCols, outer)
+	case *BetweenExpr:
+		return exprRefsInner(n.Child, innerAliases, innerCols, outer) ||
+			exprRefsInner(n.Low, innerAliases, innerCols, outer) ||
+			exprRefsInner(n.High, innerAliases, innerCols, outer)
+	case *InExpr:
+		if exprRefsInner(n.Child, innerAliases, innerCols, outer) {
+			return true
+		}
+		for _, item := range n.List {
+			if exprRefsInner(item, innerAliases, innerCols, outer) {
+				return true
+			}
+		}
+		return false
+	case *InSubqueryExpr:
+		return exprRefsInner(n.Child, innerAliases, innerCols, outer)
+	case *LikeExpr:
+		return exprRefsInner(n.Child, innerAliases, innerCols, outer) || exprRefsInner(n.Pattern, innerAliases, innerCols, outer)
+	case *JSONPathExpr:
+		return exprRefsInner(n.Target, innerAliases, innerCols, outer)
 	case *FuncExpr:
 		for _, a := range n.Args {
 			if exprRefsInner(a, innerAliases, innerCols, outer) {
@@ -1639,6 +1673,31 @@ func exprRefsInner(e Expr, innerAliases, innerCols map[string]bool, outer *outer
 		return false
 	case *CastExpr:
 		return exprRefsInner(n.Expr, innerAliases, innerCols, outer)
+	case *CaseExpr:
+		if exprRefsInner(n.Operand, innerAliases, innerCols, outer) || exprRefsInner(n.Else, innerAliases, innerCols, outer) {
+			return true
+		}
+		for _, w := range n.Whens {
+			if exprRefsInner(w.Cond, innerAliases, innerCols, outer) || exprRefsInner(w.Result, innerAliases, innerCols, outer) {
+				return true
+			}
+		}
+		return false
+	case *WindowExpr:
+		if exprRefsInner(n.Func, innerAliases, innerCols, outer) {
+			return true
+		}
+		for _, p := range n.Over.PartitionBy {
+			if exprRefsInner(p, innerAliases, innerCols, outer) {
+				return true
+			}
+		}
+		for _, o := range n.Over.OrderBy {
+			if exprRefsInner(o.Expr, innerAliases, innerCols, outer) {
+				return true
+			}
+		}
+		return false
 	default:
 		return false
 	}
@@ -1672,7 +1731,7 @@ func (ec *extendedExecCtx) resolveSubqueriesInExpr(e Expr, outer *outerScope, ou
 	switch n := e.(type) {
 	case *SubqueryExpr:
 		innerAliases, innerCols := collectInnerScope(n.Query, ec.mgr, ec.ctes)
-		if selectRefsOuter(n.Query, outer, innerAliases, innerCols) {
+		if selectRefsOuter(n.Query, outer, innerAliases, innerCols, ec.mgr, ec.ctes) {
 			return nil, fmt.Errorf("%w: correlated scalar subqueries are not supported", ErrUnsupportedSQL)
 		}
 		tbl, err := ec.evalSelect(n.Query, nil)
@@ -1692,7 +1751,7 @@ func (ec *extendedExecCtx) resolveSubqueriesInExpr(e Expr, outer *outerScope, ou
 
 	case *InSubqueryExpr:
 		innerAliases, innerCols := collectInnerScope(n.Query, ec.mgr, ec.ctes)
-		if selectRefsOuter(n.Query, outer, innerAliases, innerCols) {
+		if selectRefsOuter(n.Query, outer, innerAliases, innerCols, ec.mgr, ec.ctes) {
 			return nil, fmt.Errorf("%w: correlated IN subqueries are not supported", ErrUnsupportedSQL)
 		}
 		ch, err := ec.resolveSubqueriesInExpr(n.Child, outer, outerTbl)
