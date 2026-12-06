@@ -828,22 +828,22 @@ func (p *parser) parseInsert() (*InsertStmt, error) {
 	}
 	stmt := &InsertStmt{Table: table}
 
-	if _, err := p.expect(TokLParen); err != nil {
-		return nil, err
-	}
-	for {
-		colIdent, err := p.parseIdentPath()
-		if err != nil {
+	if p.cur.Kind == TokLParen {
+		p.advance()
+		for {
+			colIdent, err := p.parseIdentPath()
+			if err != nil {
+				return nil, err
+			}
+			stmt.Columns = append(stmt.Columns, colIdent.Path())
+			if p.cur.Kind != TokComma {
+				break
+			}
+			p.advance()
+		}
+		if _, err := p.expect(TokRParen); err != nil {
 			return nil, err
 		}
-		stmt.Columns = append(stmt.Columns, colIdent.Path())
-		if p.cur.Kind != TokComma {
-			break
-		}
-		p.advance()
-	}
-	if _, err := p.expect(TokRParen); err != nil {
-		return nil, err
 	}
 
 	if p.cur.Kind == TokSelect {
@@ -871,7 +871,7 @@ func (p *parser) parseInsert() (*InsertStmt, error) {
 		if _, err := p.expect(TokRParen); err != nil {
 			return nil, err
 		}
-		if len(row) != len(stmt.Columns) {
+		if len(stmt.Columns) > 0 && len(row) != len(stmt.Columns) {
 			return nil, fmt.Errorf("%w: INSERT values count %d does not match column count %d", ErrSyntax, len(row), len(stmt.Columns))
 		}
 		stmt.Rows = append(stmt.Rows, row)
