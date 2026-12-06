@@ -638,13 +638,17 @@ func hasOccupiedEncryptedFrame(dirSubstr string, raw []byte) bool {
 	}
 }
 
+func isLockFileName(name string) bool {
+	return name == "LOCK" || strings.HasSuffix(strings.ToLower(name), ".lock")
+}
+
 func assertNoPlaintextInMatchingFiles(t testing.TB, rootDir, dirSubstr string, needles [][]byte) (checked int, encryptedFiles int) {
 	t.Helper()
 	err := filepath.WalkDir(rootDir, func(path string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return walkErr
 		}
-		if d.IsDir() {
+		if d.IsDir() || isLockFileName(d.Name()) {
 			return nil
 		}
 		rel, err := filepath.Rel(rootDir, path)
@@ -1196,7 +1200,7 @@ func flipByteInOccupiedValueLogFrame(t testing.TB, rootDir string) string {
 	var raw []byte
 	var recEnd int
 	err := filepath.WalkDir(rootDir, func(path string, d fs.DirEntry, walkErr error) error {
-		if walkErr != nil || d.IsDir() || target != "" {
+		if walkErr != nil || d.IsDir() || isLockFileName(d.Name()) || target != "" {
 			return walkErr
 		}
 		rel, err := filepath.Rel(rootDir, path)
@@ -1241,7 +1245,7 @@ func flipByteInOccupiedWALFrame(t testing.TB, rootDir string) string {
 	var raw []byte
 	var frameLen int
 	err := filepath.WalkDir(rootDir, func(path string, d fs.DirEntry, walkErr error) error {
-		if walkErr != nil || d.IsDir() || target != "" {
+		if walkErr != nil || d.IsDir() || isLockFileName(d.Name()) || target != "" {
 			return walkErr
 		}
 		rel, err := filepath.Rel(rootDir, path)
@@ -1290,8 +1294,9 @@ func copyEncDir(t testing.TB, src, dst string) {
 		if err != nil {
 			return err
 		}
-		// Skip lock files if present.
-		if d.Name() == "LOCK" {
+		// Skip lock files (e.g. LOCK, command-wal-journal-owner.lock) which are
+		// exclusively locked by the open DB on Windows.
+		if isLockFileName(d.Name()) {
 			return nil
 		}
 		target := filepath.Join(dst, rel)

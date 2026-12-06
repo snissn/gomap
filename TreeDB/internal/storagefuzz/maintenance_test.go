@@ -952,7 +952,10 @@ func runBackgroundStorageCompactionAdmission(t *testing.T, profile treedb.Profil
 			t.Fatalf("round %d Checkpoint: %v", round, err)
 		}
 	}
-	for i := 0; i < 56; i++ {
+	// Delete all churn keys so the pre-reopen value-log segment(s) become 100%
+	// unreferenced (producing actionable ValueLogGC debt on every OS, including
+	// Windows where online index vacuum is unsupported).
+	for i := 0; i < 64; i++ {
 		k := []byte(fmt.Sprintf("bgc/%04d", i))
 		if err := db.Delete(k); err != nil {
 			t.Fatalf("Delete(%d): %v", i, err)
@@ -968,8 +971,8 @@ func runBackgroundStorageCompactionAdmission(t *testing.T, profile treedb.Profil
 		t.Fatalf("second Checkpoint after deletes: %v", err)
 	}
 	// Close and reopen once so value-log segments written during the churn
-	// rounds are sealed (inactive) and eligible for value-log GC/rewrite on
-	// every platform, including Windows where online index vacuum is unsupported.
+	// rounds are sealed (inactive) and eligible for value-log GC on every
+	// platform, including Windows.
 	if err := db.Close(); err != nil {
 		t.Fatalf("pre-compaction Close: %v", err)
 	}
@@ -979,12 +982,19 @@ func runBackgroundStorageCompactionAdmission(t *testing.T, profile treedb.Profil
 		t.Fatalf("pre-compaction reopen(%s): %v", profile, err)
 	}
 	closed = false
-	if err := db.Set([]byte("bgc/post-reopen"), []byte("seal-prev-segment")); err != nil {
-		t.Fatalf("post-reopen Set: %v", err)
+	for i := 0; i < 8; i++ {
+		k := []byte(fmt.Sprintf("bgc/post-reopen/%02d", i))
+		v := bytes.Repeat([]byte(fmt.Sprintf("seal-prev-segment-%02d-", i)), 16)
+		if err := db.Set(k, v); err != nil {
+			t.Fatalf("post-reopen Set(%d): %v", i, err)
+		}
+		model.Set(k, v)
 	}
-	model.Set([]byte("bgc/post-reopen"), []byte("seal-prev-segment"))
 	if err := db.Checkpoint(); err != nil {
-		t.Fatalf("post-reopen Checkpoint: %v", err)
+		t.Fatalf("post-reopen Checkpoint #1: %v", err)
+	}
+	if err := db.Checkpoint(); err != nil {
+		t.Fatalf("post-reopen Checkpoint #2: %v", err)
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
