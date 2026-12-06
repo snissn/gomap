@@ -302,26 +302,29 @@ func (l *Lakehouse) IngestTickBatch(ticks []Tick) ([]Candle, error) {
 	tickDocs := make([][]byte, 0, len(ticks))
 	seenRawKeys := make(map[string]struct{}, len(ticks))
 
-	for i, t := range ticks {
+	for _, t := range ticks {
 		rk := rawKey(t.ProductID, t.TimeNS)
 		rkStr := string(rk)
 		if _, dup := seenRawKeys[rkStr]; dup {
 			continue
 		}
 		seenRawKeys[rkStr] = struct{}{}
-		if existing, err := l.ingestDB.Get(rk); err != nil {
+		existingRaw, err := l.ingestDB.Get(rk)
+		if err != nil {
 			return nil, fmt.Errorf("check raw tick %s: %w", rkStr, err)
-		} else if len(existing) > 0 {
-			continue
 		}
+		alreadyArchived := len(existingRaw) > 0
+
 		tickBytes, err := json.Marshal(t)
 		if err != nil {
 			return nil, err
 		}
-		if err := streamBatch.Set(rk, tickBytes); err != nil {
-			return nil, err
+		if !alreadyArchived {
+			if err := streamBatch.Set(rk, tickBytes); err != nil {
+				return nil, err
+			}
 		}
-		tickIDs = append(tickIDs, []byte(fmt.Sprintf("%s-%020d-%04d", t.ProductID, t.TimeNS, i)))
+		tickIDs = append(tickIDs, []byte(fmt.Sprintf("%s-%020d", t.ProductID, t.TimeNS)))
 		tickDocs = append(tickDocs, tickBytes)
 		latestByProduct[t.ProductID] = t
 
@@ -347,7 +350,7 @@ func (l *Lakehouse) IngestTickBatch(ticks []Tick) ([]Candle, error) {
 				Volume:      t.Size,
 				Ticks:       1,
 			}
-		} else {
+		} else if !alreadyArchived {
 			if t.Price > c.High {
 				c.High = t.Price
 			}

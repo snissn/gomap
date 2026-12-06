@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"io/fs"
 	"path/filepath"
 	"runtime"
@@ -291,8 +292,27 @@ func TestLakehouse_IdempotentRerunPreTopKFilterAndStableCandleUpsert(t *testing.
 	}
 	defer func() { _ = lh2.Close() }()
 
+	// Simulate a prior partial failure after streamBatch.Write() by removing
+	// the hot-ledger entry and one candle collection doc, then re-ingesting
+	// the already-archived btcTicks batch. Downstream stores must reconcile
+	// without double-counting candle Ticks/Volume.
+	if err := lh2.ledgerDB.Delete(hotKey("BTC-USD")); err != nil {
+		t.Fatalf("Delete hotKey: %v", err)
+	}
+	firstBTCMinute := (btcTicks[0].TimeNS / int64(time.Minute)) * int64(time.Minute)
+	firstCandleID := []byte(fmt.Sprintf("%s-%020d", "BTC-USD", firstBTCMinute))
+	if err := lh2.candlesCol.Delete(firstCandleID); err != nil {
+		t.Fatalf("Delete candle doc: %v", err)
+	}
+
 	if _, err := lh2.IngestTickBatch(btcTicks); err != nil {
 		t.Fatalf("IngestTickBatch BTC re-run: %v", err)
+	}
+	if hotVal, err := lh2.ledgerDB.Get(hotKey("BTC-USD")); err != nil || len(hotVal) == 0 {
+		t.Fatalf("expected hotKey(BTC-USD) reconciled on retry, got len=%d err=%v", len(hotVal), err)
+	}
+	if doc, err := lh2.candlesCol.Get(firstCandleID); err != nil || len(doc) == 0 {
+		t.Fatalf("expected candles_1m doc %q reconciled on retry, got len=%d err=%v", string(firstCandleID), len(doc), err)
 	}
 	candlesAfterRerun, err := lh2.ListCandles("BTC-USD")
 	if err != nil {
