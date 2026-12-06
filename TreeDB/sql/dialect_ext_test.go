@@ -2744,4 +2744,35 @@ func TestSQLDialect_Round7Regressions(t *testing.T) {
 	if col1Got != 1 {
 		t.Fatalf("derived output name col1 got %d, want 1", col1Got)
 	}
+
+	// Round 16: UNNEST alias shadows outer column name in correlation scope (Codex 4816628443).
+	if _, err := mgr.CreateCollection(&collections.CollectionMeta{Name: "r16_unnest_shadow"}); err != nil {
+		t.Fatalf("CreateCollection r16_unnest_shadow: %v", err)
+	}
+	sCol, err := mgr.OpenCollection("r16_unnest_shadow")
+	if err != nil {
+		t.Fatalf("OpenCollection r16_unnest_shadow: %v", err)
+	}
+	if _, err := sCol.Insert([]byte("s1"), []byte(`{"tags":[2]}`)); err != nil {
+		t.Fatalf("Insert s1: %v", err)
+	}
+	uRows, err := db.Query(`SELECT id FROM t_corr_derived WHERE EXISTS (SELECT 1 FROM (SELECT tags FROM r16_unnest_shadow) d CROSS JOIN UNNEST(d.tags) AS id WHERE id = 1)`)
+	if err != nil {
+		t.Fatalf("UNNEST alias shadowing outer column: %v", err)
+	}
+	defer func() { _ = uRows.Close() }()
+	if uRows.Next() {
+		t.Fatalf("UNNEST alias shadowing outer column: expected 0 rows, got at least 1")
+	}
+
+	// Round 16: unqualified outer JSON document path detected as correlated (Codex 4816628449).
+	if _, err := db.Exec(`CREATE TABLE r16_json_outer (id BIGINT PRIMARY KEY, obj JSON)`); err != nil {
+		t.Fatalf("CREATE TABLE r16_json_outer: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO r16_json_outer (id, obj) VALUES (1, '{"x":42}')`); err != nil {
+		t.Fatalf("INSERT r16_json_outer: %v", err)
+	}
+	if _, err := db.Query(`SELECT id, (SELECT obj.x) FROM r16_json_outer`); !errors.Is(err, tdbsql.ErrUnsupportedSQL) {
+		t.Fatalf("unqualified outer JSON path in scalar subquery: expected ErrUnsupportedSQL, got %v", err)
+	}
 }

@@ -1452,6 +1452,12 @@ func collectInnerScope(sub *SelectStmt, mgr *collections.CollectionManager, ctes
 			}
 		}
 	}
+	if sub.Unnest != nil && sub.Unnest.Alias != "" {
+		aliases[sub.Unnest.Alias] = true
+		if cols != nil {
+			cols[sub.Unnest.Alias] = true
+		}
+	}
 	return aliases, cols
 }
 
@@ -1554,7 +1560,17 @@ func exprRefsOuter(e Expr, outer *outerScope, innerAliases, innerCols map[string
 	switch n := e.(type) {
 	case *IdentExpr:
 		if len(n.Parts) >= 2 {
-			return outer.aliases[n.Parts[0]] && !innerAliases[n.Parts[0]]
+			root := n.Parts[0]
+			if innerAliases[root] {
+				return false
+			}
+			if outer.aliases[root] {
+				return true
+			}
+			if innerCols != nil && !innerCols[root] && outer.columns[root] {
+				return true
+			}
+			return false
 		}
 		if len(n.Parts) == 1 && innerCols != nil {
 			return !innerCols[n.Parts[0]] && outer.columns[n.Parts[0]]
