@@ -7,6 +7,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	treedbdb "github.com/snissn/gomap/TreeDB/db"
 )
 
 func TestBackgroundStorageCompactionDefaultOnAndOptOut(t *testing.T) {
@@ -235,5 +237,67 @@ func TestBackgroundStorageCompactionReclaimsCoreStorageDebt(t *testing.T) {
 		if err != nil || !bytes.Equal(got, val) {
 			t.Fatalf("Get surviving key k-%03d: len=%d err=%v", i, len(got), err)
 		}
+	}
+}
+
+func TestCompactStorageDidWork(t *testing.T) {
+	if compactStorageDidWork(CompactStorageStats{}) {
+		t.Fatal("empty CompactStorageStats must not report work")
+	}
+	if compactStorageDidWork(CompactStorageStats{
+		Phases: []CompactStoragePhaseStats{
+			{Name: "value-log-rewrite", Status: CompactStoragePhaseStatusNotRequired},
+			{Name: "index-vacuum", Status: CompactStoragePhaseStatusUnsupported},
+		},
+	}) {
+		t.Fatal("unsupported/not-required phases must not report compaction work")
+	}
+	if !compactStorageDidWork(CompactStorageStats{
+		Phases: []CompactStoragePhaseStats{
+			{Name: "value-log-gc", Status: CompactStoragePhaseStatusSucceeded},
+		},
+	}) {
+		t.Fatal("succeeded phase must report compaction work")
+	}
+	if !compactStorageDidWork(CompactStorageStats{ZeroByteValueLogFilesDeleted: 1}) {
+		t.Fatal("deleted zero-byte value-log files must report compaction work")
+	}
+	if !compactStorageDidWork(CompactStorageStats{
+		ValueLogGC: treedbdb.ValueLogGCStats{SegmentsDeleted: 1},
+		Phases: []CompactStoragePhaseStats{
+			{Name: "value-log-gc"},
+			{Name: "index-vacuum", Status: CompactStoragePhaseStatusUnsupported},
+		},
+	}) {
+		t.Fatal("value-log GC deleting segments must report compaction work even when index vacuum is unsupported")
+	}
+	if !compactStorageDidWork(CompactStorageStats{
+		ValueLogRewrite: treedbdb.ValueLogRewriteStats{RecordsCopied: 4},
+	}) {
+		t.Fatal("value-log rewrite copying records must report compaction work")
+	}
+	if !compactStorageDidWork(CompactStorageStats{
+		LeafGenerationGC: treedbdb.LeafGenerationGCStats{FilesDeleted: 1},
+	}) {
+		t.Fatal("leaf-generation GC deleting files must report compaction work")
+	}
+	if !compactStorageDidWork(CompactStorageStats{
+		SystemMetadataGC: treedbdb.SystemMetadataGCStats{OpsCommitted: 1},
+	}) {
+		t.Fatal("system-metadata GC committing ops must report compaction work")
+	}
+	if compactStorageDidWork(CompactStorageStats{
+		LeafGenerationPacks: []treedbdb.LeafGenerationPackRunOnceStats{
+			{Ran: false, SkipReason: "below_threshold"},
+		},
+	}) {
+		t.Fatal("skipped leaf-generation pack must not report compaction work")
+	}
+	if !compactStorageDidWork(CompactStorageStats{
+		LeafGenerationPacks: []treedbdb.LeafGenerationPackRunOnceStats{
+			{Ran: true},
+		},
+	}) {
+		t.Fatal("executed leaf-generation pack must report compaction work")
 	}
 }
