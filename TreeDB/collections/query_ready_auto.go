@@ -864,7 +864,11 @@ func (c *Collection) RunColumnAnalyticalQuery(ctx context.Context, req ColumnPhy
 			tenantField := policy.EffectiveTenantField()
 			hasTenantEq := false
 			for _, pred := range req.Predicates {
-				if pred.Column == tenantField && (pred.Kind == "" || pred.Kind == ColumnPhysicalQueryPredicateEqual) && pred.Value == p.TenantID {
+				colPath := pred.Column
+				if _, col, ok, colErr := c.typedColumnBoolPredicateCatalogColumn(pred.Column); colErr == nil && ok && col.Path != "" {
+					colPath = col.Path
+				}
+				if colPath == tenantField && (pred.Kind == "" || pred.Kind == ColumnPhysicalQueryPredicateEqual) && pred.Value == p.TenantID {
 					hasTenantEq = true
 					break
 				}

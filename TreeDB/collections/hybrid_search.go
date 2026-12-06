@@ -455,10 +455,11 @@ func (c *Collection) SearchHybrid(opts HybridSearchOptions) (HybridSearchRespons
 	if len(resp.Candidates) > 0 {
 		allowedByID = make(map[string]bool, len(resp.Results)+len(resp.Candidates))
 	}
+	projected := len(opts.DocumentFetchOptions.IncludePaths) > 0 || len(opts.DocumentFetchOptions.ExcludePaths) > 0
 	var scratch []byte
 	for _, r := range resp.Results {
 		doc := r.Document
-		if len(doc) == 0 {
+		if projected || len(doc) == 0 {
 			fetched, found, getErr := c.getIntoUnchecked(r.ID, scratch[:0])
 			if getErr != nil {
 				return HybridSearchResponse{}, getErr
