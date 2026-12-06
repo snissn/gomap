@@ -1,6 +1,7 @@
 package mongogateway
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -44,6 +45,8 @@ type testMultiShardSubmitter struct {
 	// Fault injection hooks.
 	prepareErrByGroup  map[string]error
 	decisionErr        error
+	decisionFailOnce   error
+	decisionCalls      int
 	commitErrByGroup   map[string]error
 	commitFailOnce     map[string]error // fails first commit call for group, succeeds on retry
 	commitTokenCounter atomic.Uint64
@@ -114,11 +117,17 @@ func (m *testMultiShardSubmitter) PrepareShardTransaction(_ context.Context, txn
 func (m *testMultiShardSubmitter) RecordCoordinatorDecision(_ context.Context, txnID string, decision CoordinatorTxnDecision, participants []ShardParticipant) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.decisionCalls++
 	label := "decision:abort"
 	if decision == DecisionCommit {
 		label = "decision:commit"
 	}
 	m.timeline = append(m.timeline, label)
+	if decision == DecisionCommit && m.decisionFailOnce != nil {
+		err := m.decisionFailOnce
+		m.decisionFailOnce = nil
+		return err
+	}
 	if m.decisionErr != nil {
 		return m.decisionErr
 	}
@@ -562,24 +571,29 @@ func (s *testShardChangeSource) Close() error {
 type testMultiGroupChangeStreamSubmitter struct {
 	mu sync.Mutex
 
-	groups        []string
-	shardEvents   map[string][]collections.ChangeEvent
-	latestScanned map[string]collections.ChangeResumeToken
-	failOnceGroup string
-	failOnceAtIdx int
-	failOnceErr   error
-	failTriggered bool
-	openCalls     map[string]int
-	activeSources map[string]*testShardChangeSource
+	groups           []string
+	shardEvents      map[string][]collections.ChangeEvent
+	latestScanned    map[string]collections.ChangeResumeToken
+	headAtNil        bool // when true, nil resumeAfter starts at current head (skipping existing shardEvents)
+	failOnceGroup    string
+	failOnceAtIdx    int
+	failOnceErr      error
+	failTriggered    bool
+	openCalls        map[string]int
+	openResumeTokens map[string][][]byte
+	openFullDocument map[string][]string
+	activeSources    map[string]*testShardChangeSource
 }
 
 func newTestMultiGroupChangeStreamSubmitter(groups []string) *testMultiGroupChangeStreamSubmitter {
 	return &testMultiGroupChangeStreamSubmitter{
-		groups:        append([]string(nil), groups...),
-		shardEvents:   make(map[string][]collections.ChangeEvent),
-		latestScanned: make(map[string]collections.ChangeResumeToken),
-		openCalls:     make(map[string]int),
-		activeSources: make(map[string]*testShardChangeSource),
+		groups:           append([]string(nil), groups...),
+		shardEvents:      make(map[string][]collections.ChangeEvent),
+		latestScanned:    make(map[string]collections.ChangeResumeToken),
+		openCalls:        make(map[string]int),
+		openResumeTokens: make(map[string][][]byte),
+		openFullDocument: make(map[string][]string),
+		activeSources:    make(map[string]*testShardChangeSource),
 	}
 }
 
@@ -593,10 +607,16 @@ func (p *testMultiGroupChangeStreamSubmitter) ListDatabaseGroups(_ context.Conte
 	return append([]string(nil), p.groups...), nil
 }
 
-func (p *testMultiGroupChangeStreamSubmitter) OpenGroupChangeStream(_ context.Context, groupID, _, _ string, resumeAfter []byte) (GroupChangeStreamSource, error) {
+func (p *testMultiGroupChangeStreamSubmitter) OpenGroupChangeStream(_ context.Context, groupID, _, _ string, resumeAfter []byte, fullDocument string) (GroupChangeStreamSource, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.openCalls[groupID]++
+	var tokCopy []byte
+	if resumeAfter != nil {
+		tokCopy = append([]byte(nil), resumeAfter...)
+	}
+	p.openResumeTokens[groupID] = append(p.openResumeTokens[groupID], tokCopy)
+	p.openFullDocument[groupID] = append(p.openFullDocument[groupID], fullDocument)
 
 	var afterTok collections.ChangeResumeToken
 	if len(resumeAfter) > 0 {
@@ -607,9 +627,16 @@ func (p *testMultiGroupChangeStreamSubmitter) OpenGroupChangeStream(_ context.Co
 		}
 	}
 	var filtered []collections.ChangeEvent
-	for _, ev := range p.shardEvents[groupID] {
-		if ev.Token.Compare(afterTok) > 0 {
-			filtered = append(filtered, ev)
+	if resumeAfter == nil && p.headAtNil {
+		// Mirror CollectionManager.Watch: nil resumeAfter starts at current head.
+		if evs := p.shardEvents[groupID]; len(evs) > 0 {
+			afterTok = evs[len(evs)-1].Token
+		}
+	} else {
+		for _, ev := range p.shardEvents[groupID] {
+			if ev.Token.Compare(afterTok) > 0 {
+				filtered = append(filtered, ev)
+			}
 		}
 	}
 	scanned := p.latestScanned[groupID]
@@ -847,7 +874,7 @@ func BenchmarkClusterMultiGroupChangeStreamMerge(b *testing.B) {
 		for g, evs := range eventsByGroup {
 			sub.shardEvents[g] = evs
 		}
-		merger, err := openMultiGroupChangeStream(ctx, sub, "app", "", nil)
+		merger, err := openMultiGroupChangeStream(ctx, sub, "app", "", nil, "default")
 		if err != nil {
 			b.Fatalf("openMultiGroupChangeStream: %v", err)
 		}
@@ -866,5 +893,348 @@ func BenchmarkClusterMultiGroupChangeStreamMerge(b *testing.B) {
 			b.Fatalf("merged count=%d, want %d", count, len(groups)*perShard)
 		}
 		_ = merger.Close()
+	}
+}
+
+func TestClusterMultiShardTxn_RejectsNonExactIDFilterBeforeStaging(t *testing.T) {
+	cases := []struct {
+		name string
+		cmd  func(lsid bson.D, txnNum int64) bson.D
+	}{
+		{
+			name: "delete_multi_field_filter",
+			cmd: func(lsid bson.D, txnNum int64) bson.D {
+				return bson.D{
+					{Key: "delete", Value: "users"},
+					{Key: "deletes", Value: bson.A{
+						bson.D{{Key: "q", Value: bson.D{{Key: "_id", Value: "u0"}}}, {Key: "limit", Value: int32(1)}},
+						bson.D{{Key: "q", Value: bson.D{{Key: "_id", Value: "u1"}, {Key: "status", Value: "pending"}}}, {Key: "limit", Value: int32(1)}},
+					}},
+					{Key: "$db", Value: "app"},
+					{Key: "lsid", Value: lsid},
+					{Key: "txnNumber", Value: txnNum},
+					{Key: "autocommit", Value: false},
+				}
+			},
+		},
+		{
+			name: "update_multi_field_filter",
+			cmd: func(lsid bson.D, txnNum int64) bson.D {
+				return bson.D{
+					{Key: "update", Value: "users"},
+					{Key: "updates", Value: bson.A{
+						bson.D{
+							{Key: "q", Value: bson.D{{Key: "_id", Value: "u1"}, {Key: "status", Value: "pending"}}},
+							{Key: "u", Value: bson.D{{Key: "$set", Value: bson.D{{Key: "status", Value: "done"}}}}},
+						},
+					}},
+					{Key: "$db", Value: "app"},
+					{Key: "lsid", Value: lsid},
+					{Key: "txnNumber", Value: txnNum},
+					{Key: "autocommit", Value: false},
+				}
+			},
+		},
+		{
+			name: "delete_operator_id_filter",
+			cmd: func(lsid bson.D, txnNum int64) bson.D {
+				return bson.D{
+					{Key: "delete", Value: "users"},
+					{Key: "deletes", Value: bson.A{
+						bson.D{{Key: "q", Value: bson.D{{Key: "_id", Value: bson.D{{Key: "$in", Value: bson.A{"u1"}}}}}}, {Key: "limit", Value: int32(1)}},
+					}},
+					{Key: "$db", Value: "app"},
+					{Key: "lsid", Value: lsid},
+					{Key: "txnNumber", Value: txnNum},
+					{Key: "autocommit", Value: false},
+				}
+			},
+		},
+	}
+
+	for i, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			sub := newTestMultiShardSubmitter()
+			sub.setRoute("app", "users", "group-a", 1)
+			sub.setRoute("app", "orders", "group-b", 1)
+
+			server, _ := openClusterTestGatewayServer(t, 0, sub)
+			lsid := testSessionDoc(byte(0x51 + i))
+			txnNum := int64(i + 1)
+
+			// Start cross-shard txn with a valid insert on group-b.
+			assertOK(t, serveCommand(t, server, 1, bson.D{
+				{Key: "insert", Value: "orders"},
+				{Key: "documents", Value: bson.A{bson.D{{Key: "_id", Value: "o1"}}}},
+				{Key: "$db", Value: "app"},
+				{Key: "lsid", Value: lsid},
+				{Key: "txnNumber", Value: txnNum},
+				{Key: "startTransaction", Value: true},
+				{Key: "autocommit", Value: false},
+			}))
+
+			// Unsupported filter must fail closed with BadValue before staging any mutation.
+			resp := serveCommand(t, server, 2, tc.cmd(lsid, txnNum))
+			if code, ok := bson.Raw(resp).Lookup("code").Int32OK(); !ok || code != commandCodeBadValue {
+				t.Fatalf("expected BadValue (%d), got resp=%v", commandCodeBadValue, resp)
+			}
+
+			// Verify zero writes were prepared or committed on any shard.
+			if got := len(sub.snapshotCommitted("group-a")) + len(sub.snapshotCommitted("group-b")); got != 0 {
+				t.Fatalf("expected 0 committed writes after rejected filter, got %d", got)
+			}
+		})
+	}
+}
+
+func TestClusterMultiShardTxn_AmbiguousCoordinatorDecisionRetryConverges(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{
+		{name: "ErrCommitAmbiguous", err: collections.ErrCommitAmbiguous},
+		{name: "DeadlineExceeded", err: context.DeadlineExceeded},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sub := newTestMultiShardSubmitter()
+			sub.setRoute("app", "users", "group-a", 1)
+			sub.setRoute("app", "orders", "group-b", 1)
+			sub.decisionFailOnce = tc.err
+
+			server, _ := openClusterTestGatewayServer(t, 0, sub)
+			lsid := testSessionDoc(0x52)
+
+			assertOK(t, serveCommand(t, server, 1, bson.D{
+				{Key: "insert", Value: "users"},
+				{Key: "documents", Value: bson.A{bson.D{{Key: "_id", Value: "u1"}}}},
+				{Key: "$db", Value: "app"},
+				{Key: "lsid", Value: lsid},
+				{Key: "txnNumber", Value: int64(1)},
+				{Key: "startTransaction", Value: true},
+				{Key: "autocommit", Value: false},
+			}))
+			assertOK(t, serveCommand(t, server, 2, bson.D{
+				{Key: "insert", Value: "orders"},
+				{Key: "documents", Value: bson.A{bson.D{{Key: "_id", Value: "o1"}}}},
+				{Key: "$db", Value: "app"},
+				{Key: "lsid", Value: lsid},
+				{Key: "txnNumber", Value: int64(1)},
+				{Key: "autocommit", Value: false},
+			}))
+
+			// First commitTransaction hits ambiguous coordinator decision -> UnknownTransactionCommitResult.
+			firstCommit := serveCommand(t, server, 3, bson.D{
+				{Key: "commitTransaction", Value: int32(1)},
+				{Key: "$db", Value: "admin"},
+				{Key: "lsid", Value: lsid},
+				{Key: "txnNumber", Value: int64(1)},
+				{Key: "autocommit", Value: false},
+			})
+			if !responseHasErrorLabel(bson.Raw(firstCommit), "UnknownTransactionCommitResult") {
+				t.Fatalf("expected UnknownTransactionCommitResult label on ambiguous decision, got %v", firstCommit)
+			}
+			// Neither shard should have committed yet.
+			if got := len(sub.snapshotCommitted("group-a")) + len(sub.snapshotCommitted("group-b")); got != 0 {
+				t.Fatalf("expected 0 committed writes before decision retry, got %d", got)
+			}
+
+			// Second idempotent commitTransaction retries RecordCoordinatorDecision and drives Phase-2 commits to ok: 1.
+			retryCommit := serveCommand(t, server, 4, bson.D{
+				{Key: "commitTransaction", Value: int32(1)},
+				{Key: "$db", Value: "admin"},
+				{Key: "lsid", Value: lsid},
+				{Key: "txnNumber", Value: int64(1)},
+				{Key: "autocommit", Value: false},
+			})
+			assertOK(t, retryCommit)
+
+			sub.mu.Lock()
+			decCalls := sub.decisionCalls
+			sub.mu.Unlock()
+			if decCalls != 2 {
+				t.Fatalf("expected 2 RecordCoordinatorDecision calls (initial ambiguous + retry), got %d", decCalls)
+			}
+			if got := len(sub.snapshotCommitted("group-a")); got != 1 {
+				t.Fatalf("group-a committed=%d, want 1", got)
+			}
+			if got := len(sub.snapshotCommitted("group-b")); got != 1 {
+				t.Fatalf("group-b committed=%d, want 1", got)
+			}
+
+			// Third commitTransaction is idempotent and returns cached ok: 1 without extra calls.
+			thirdCommit := serveCommand(t, server, 5, bson.D{
+				{Key: "commitTransaction", Value: int32(1)},
+				{Key: "$db", Value: "admin"},
+				{Key: "lsid", Value: lsid},
+				{Key: "txnNumber", Value: int64(1)},
+				{Key: "autocommit", Value: false},
+			})
+			assertOK(t, thirdCommit)
+		})
+	}
+}
+
+func TestClusterMultiGroupChangeStream_ZeroPositionShardExplicitResume(t *testing.T) {
+	baseTime := time.Unix(1700000000, 0).UTC()
+	sub := newTestMultiGroupChangeStreamSubmitter([]string{"group-a", "group-b"})
+	sub.headAtNil = true
+	sub.shardEvents["group-a"] = []collections.ChangeEvent{
+		makeTestChangeEvent("app.items", "a1", baseTime.Add(1*time.Millisecond), 1, 0),
+		makeTestChangeEvent("app.items", "a2", baseTime.Add(3*time.Millisecond), 3, 0),
+	}
+	sub.shardEvents["group-b"] = []collections.ChangeEvent{
+		makeTestChangeEvent("app.items", "b1", baseTime.Add(2*time.Millisecond), 2, 0),
+	}
+
+	// Composite token where group-a is at LSN=1 and group-b is explicitly at zero position (no events at cursor creation).
+	compTok := CompositeResumeToken{
+		Groups: map[string]collections.ChangeResumeToken{
+			"group-a": {LSN: 1, OpIndex: 0},
+			"group-b": {},
+		},
+	}
+
+	ctx := context.Background()
+	mg, err := openMultiGroupChangeStream(ctx, sub, "app", "", &compTok, "default")
+	if err != nil {
+		t.Fatalf("openMultiGroupChangeStream: %v", err)
+	}
+	defer func() { _ = mg.Close() }()
+
+	// Verify group-b received explicit non-nil 13-byte canonical zero token bytes (not nil).
+	wantZeroBytes := (collections.ChangeResumeToken{}).EncodeBytes()
+	sub.mu.Lock()
+	bTokens := sub.openResumeTokens["group-b"]
+	sub.mu.Unlock()
+	if len(bTokens) != 1 || bTokens[0] == nil || !bytes.Equal(bTokens[0], wantZeroBytes) {
+		t.Fatalf("group-b resumeAfter=%v, want non-nil canonical zero token %x", bTokens, wantZeroBytes)
+	}
+
+	// Both b1 (from zero-position group-b) and a2 (from group-a after LSN=1) must be replayed in order.
+	var gotIDs []string
+	for {
+		ev, _, ok, err := mg.TryNext(ctx)
+		if err != nil {
+			t.Fatalf("TryNext: %v", err)
+		}
+		if !ok {
+			break
+		}
+		gotIDs = append(gotIDs, string(ev.DocumentID))
+	}
+	if len(gotIDs) != 2 || gotIDs[0] != "b1" || gotIDs[1] != "a2" {
+		t.Fatalf("replayed IDs=%v, want [b1 a2]", gotIDs)
+	}
+
+	// Also verify reconnectShard on a zero-position shard passes explicit canonical zero token bytes (not nil).
+	sub2 := newTestMultiGroupChangeStreamSubmitter([]string{"group-z"})
+	sub2.headAtNil = true
+	mg2, err := openMultiGroupChangeStream(ctx, sub2, "app", "", nil, "default")
+	if err != nil {
+		t.Fatalf("openMultiGroupChangeStream(sub2): %v", err)
+	}
+	defer func() { _ = mg2.Close() }()
+
+	sub2.mu.Lock()
+	sub2.shardEvents["group-z"] = []collections.ChangeEvent{
+		makeTestChangeEvent("app.items", "z1", baseTime.Add(5*time.Millisecond), 5, 0),
+	}
+	sub2.mu.Unlock()
+	if err := mg2.reconnectShard(ctx, mg2.shards[0]); err != nil {
+		t.Fatalf("reconnectShard: %v", err)
+	}
+	sub2.mu.Lock()
+	zTokens := sub2.openResumeTokens["group-z"]
+	sub2.mu.Unlock()
+	if len(zTokens) != 2 || zTokens[0] != nil || zTokens[1] == nil || !bytes.Equal(zTokens[1], wantZeroBytes) {
+		t.Fatalf("group-z open tokens=%v, want [nil, %x]", zTokens, wantZeroBytes)
+	}
+	ev, _, ok, err := mg2.TryNext(ctx)
+	if err != nil || !ok || string(ev.DocumentID) != "z1" {
+		t.Fatalf("expected z1 after zero-position reconnect, got ev=%v ok=%v err=%v", ev, ok, err)
+	}
+}
+
+func TestClusterMultiGroupChangeStream_ConcurrentNextAndCloseRace(t *testing.T) {
+	for iter := 0; iter < 32; iter++ {
+		sub := newTestMultiGroupChangeStreamSubmitter([]string{"group-a", "group-b", "group-c"})
+		mg, err := openMultiGroupChangeStream(context.Background(), sub, "app", "", nil, "default")
+		if err != nil {
+			t.Fatalf("openMultiGroupChangeStream: %v", err)
+		}
+
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		errCh := make(chan error, 1)
+		go func() {
+			_, _, nextErr := mg.Next(ctx)
+			errCh <- nextErr
+		}()
+
+		// Concurrently close the multi-group stream (simulating killCursors / cursor reap / shutdown).
+		if iter%2 == 0 {
+			time.Sleep(time.Duration(iter%5) * time.Millisecond)
+		}
+		if closeErr := mg.Close(); closeErr != nil {
+			cancel()
+			t.Fatalf("Close: %v", closeErr)
+		}
+		// Second Close must be a no-op.
+		if closeErr := mg.Close(); closeErr != nil {
+			cancel()
+			t.Fatalf("second Close: %v", closeErr)
+		}
+
+		select {
+		case nextErr := <-errCh:
+			if !errors.Is(nextErr, collections.ErrChangeStreamClosed) {
+				cancel()
+				t.Fatalf("iter %d: Next() returned %v, want ErrChangeStreamClosed", iter, nextErr)
+			}
+		case <-time.After(1500 * time.Millisecond):
+			cancel()
+			t.Fatalf("iter %d: Next() did not wake up promptly after Close()", iter)
+		}
+		cancel()
+	}
+}
+
+func TestClusterMultiGroupChangeStream_FullDocumentPropagatedOnOpenAndReconnect(t *testing.T) {
+	baseTime := time.Unix(1700000000, 0).UTC()
+	sub := newTestMultiGroupChangeStreamSubmitter([]string{"group-a", "group-b"})
+	sub.shardEvents["group-a"] = []collections.ChangeEvent{
+		makeTestChangeEvent("app.items", "a1", baseTime.Add(1*time.Millisecond), 1, 0),
+		makeTestChangeEvent("app.items", "a2", baseTime.Add(2*time.Millisecond), 2, 0),
+	}
+	sub.shardEvents["group-b"] = []collections.ChangeEvent{
+		makeTestChangeEvent("app.items", "b1", baseTime.Add(3*time.Millisecond), 3, 0),
+	}
+	sub.failOnceGroup = "group-a"
+	sub.failOnceAtIdx = 1
+	sub.failOnceErr = ErrClusterTxnSteppedDown
+
+	server, _ := openClusterTestGatewayServer(t, 0, sub)
+	resp := serveCommand(t, server, 1, bson.D{
+		{Key: "aggregate", Value: int32(1)},
+		{Key: "pipeline", Value: bson.A{
+			bson.D{{Key: "$changeStream", Value: bson.D{
+				{Key: "fullDocument", Value: "updateLookup"},
+			}}},
+		}},
+		{Key: "cursor", Value: bson.D{{Key: "batchSize", Value: int32(10)}}},
+		{Key: "$db", Value: "app"},
+	})
+	assertOK(t, resp)
+
+	sub.mu.Lock()
+	aModes := append([]string(nil), sub.openFullDocument["group-a"]...)
+	bModes := append([]string(nil), sub.openFullDocument["group-b"]...)
+	sub.mu.Unlock()
+
+	// group-a opened initially AND reconnected on failover -> 2 calls, both "updateLookup".
+	if len(aModes) != 2 || aModes[0] != "updateLookup" || aModes[1] != "updateLookup" {
+		t.Fatalf("group-a fullDocument modes=%v, want [updateLookup updateLookup]", aModes)
+	}
+	if len(bModes) != 1 || bModes[0] != "updateLookup" {
+		t.Fatalf("group-b fullDocument modes=%v, want [updateLookup]", bModes)
 	}
 }

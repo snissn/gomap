@@ -751,7 +751,7 @@ func (s *Server) multiGroupChangeStreamAggregateResponse(
 	explicitZeroBatchSize bool,
 	cursorOwner int64,
 ) (wire.Document, error) {
-	resumeAfter, _, err := parseMultiGroupChangeStreamOptions(pipeline[0])
+	resumeAfter, fullDocument, err := parseMultiGroupChangeStreamOptions(pipeline[0])
 	if err != nil {
 		if errors.Is(err, collections.ErrChangeStreamInvalidToken) {
 			return commandError(commandCodeInvalidResumeToken, "InvalidResumeToken", err.Error())
@@ -765,7 +765,7 @@ func (s *Server) multiGroupChangeStreamAggregateResponse(
 	if ctx != nil && ctx.Err() != nil {
 		return readCommandError(ctx, ctx.Err())
 	}
-	mgStream, err := openMultiGroupChangeStream(ctx, provider, db, collection, resumeAfter)
+	mgStream, err := openMultiGroupChangeStream(ctx, provider, db, collection, resumeAfter, fullDocument)
 	if err != nil {
 		if errors.Is(err, collections.ErrChangeStreamHistoryLost) {
 			return commandError(commandCodeChangeStreamHistoryLost, "ChangeStreamHistoryLost", err.Error())

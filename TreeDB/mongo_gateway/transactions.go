@@ -915,7 +915,7 @@ func (s *Server) commitTransactionResponse(ctx context.Context, command wire.Doc
 				}
 				return marshalDocument(bson.D{{Key: "ok", Value: 1.0}})
 			case mongoTxnOutcomeAmbiguous:
-				if out.multiShardRetry != nil && out.multiShardRetry.decisionRecorded {
+				if out.multiShardRetry != nil && out.multiShardRetry.canRetryCommit() {
 					if provider, ok := s.ClusterSubmitter.(ClusterMultiShardTxnProvider); ok {
 						if retryErr := redriveMultiShardPhase2Commit(ctx, provider, out.multiShardRetry); retryErr == nil {
 							okDoc, okErr := marshalDocument(bson.D{{Key: "ok", Value: 1.0}})
@@ -1025,7 +1025,7 @@ func (s *Server) commitTransactionResponse(ctx context.Context, command wire.Doc
 				outcomeKind = mongoTxnOutcomeAmbiguous
 				reply, replyErr = mapMultiShard2PCError(res)
 				storedReply = reply
-				if res.state != nil && res.state.decisionRecorded {
+				if res.state != nil && res.state.canRetryCommit() {
 					storedRetry = res.state
 				}
 				return reply, replyErr

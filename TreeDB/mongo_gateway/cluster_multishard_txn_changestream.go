@@ -79,7 +79,7 @@ type GroupChangeStreamSource interface {
 // multi-group $changeStream cursors merged in canonical LSN order.
 type ClusterMultiGroupChangeStreamProvider interface {
 	ListDatabaseGroups(ctx context.Context, dbName string) ([]string, error)
-	OpenGroupChangeStream(ctx context.Context, groupID, dbName, collection string, resumeAfter []byte) (GroupChangeStreamSource, error)
+	OpenGroupChangeStream(ctx context.Context, groupID, dbName, collection string, resumeAfter []byte, fullDocument string) (GroupChangeStreamSource, error)
 }
 
 type stagedMultiShardWrite struct {
@@ -92,8 +92,19 @@ type multiShard2PCState struct {
 	mu               sync.Mutex
 	txnID            string
 	decisionRecorded bool
+	decisionPending  bool
 	participants     []ShardParticipant
 	committedGroups  map[string]bool
+}
+
+func (st *multiShard2PCState) canRetryCommit() bool {
+	if st == nil {
+		return false
+	}
+	st.mu.Lock()
+	ok := st.decisionRecorded || st.decisionPending
+	st.mu.Unlock()
+	return ok
 }
 
 type multiShard2PCResult struct {
@@ -284,21 +295,26 @@ func executeMultiShard2PC(ctx context.Context, provider ClusterMultiShardTxnProv
 		}
 	}
 
+	state := &multiShard2PCState{
+		txnID:           txnID,
+		decisionPending: true,
+		participants:    participants,
+		committedGroups: make(map[string]bool, n),
+	}
 	if decErr := provider.RecordCoordinatorDecision(ctx, txnID, DecisionCommit, participants); decErr != nil {
 		if isClusterCommitAmbiguousError(decErr) || errors.Is(decErr, context.DeadlineExceeded) || errors.Is(decErr, context.Canceled) {
-			return multiShard2PCResult{ambiguous: true, err: decErr}
+			return multiShard2PCResult{
+				ambiguous: true,
+				state:     state,
+				err:       decErr,
+			}
 		}
 		abortCtx := context.WithoutCancel(ctx)
 		abortMultiShardParticipants(abortCtx, provider, txnID, participants)
 		return multiShard2PCResult{err: decErr}
 	}
-
-	state := &multiShard2PCState{
-		txnID:            txnID,
-		decisionRecorded: true,
-		participants:     participants,
-		committedGroups:  make(map[string]bool, n),
-	}
+	state.decisionPending = false
+	state.decisionRecorded = true
 
 	if commitErr := redriveMultiShardPhase2Commit(ctx, provider, state); commitErr != nil {
 		return multiShard2PCResult{
@@ -341,6 +357,14 @@ func redriveMultiShardPhase2Commit(ctx context.Context, provider ClusterMultiSha
 	}
 	state.mu.Lock()
 	defer state.mu.Unlock()
+
+	if state.decisionPending {
+		if err := provider.RecordCoordinatorDecision(ctx, state.txnID, DecisionCommit, state.participants); err != nil {
+			return err
+		}
+		state.decisionPending = false
+		state.decisionRecorded = true
+	}
 
 	pending := make([]ShardParticipant, 0, len(state.participants))
 	for _, p := range state.participants {
@@ -416,20 +440,24 @@ func (s *Server) stageMultiShardTxnCommand(ctx context.Context, provider Cluster
 		if err != nil {
 			return commandError(commandCodeFailedToParse, "FailedToParse", err.Error())
 		}
+		staged := make([]ClusterTxnWrite, 0, len(docs))
 		for _, doc := range docs {
 			id, payload, err := prepareInsertDocument(doc, collections.DocumentFormatBSON)
 			if err != nil {
 				return commandError(commandCodeBadValue, "BadValue", err.Error())
 			}
-			entry.recordMultiShardWrite(groupID, term, ClusterTxnWrite{
+			staged = append(staged, ClusterTxnWrite{
 				Collection: colName,
 				DocumentID: id,
 				Document:   payload,
 				Op:         ClusterTxnWritePut,
 			})
 		}
+		for _, w := range staged {
+			entry.recordMultiShardWrite(groupID, term, w)
+		}
 		return marshalDocument(bson.D{
-			{Key: "n", Value: int32(len(docs))},
+			{Key: "n", Value: int32(len(staged))},
 			{Key: "ok", Value: 1.0},
 		})
 
@@ -438,7 +466,7 @@ func (s *Server) stageMultiShardTxnCommand(ctx context.Context, provider Cluster
 		if err != nil {
 			return commandError(commandCodeFailedToParse, "FailedToParse", err.Error())
 		}
-		var n int32
+		staged := make([]ClusterTxnWrite, 0, len(updates))
 		for _, upd := range updates {
 			rawUpd := bson.Raw(upd)
 			qDoc, ok := rawUpd.Lookup("q").DocumentOK()
@@ -449,14 +477,7 @@ func (s *Server) stageMultiShardTxnCommand(ctx context.Context, provider Cluster
 			if !ok {
 				return commandError(commandCodeBadValue, "BadValue", "update entry missing u document")
 			}
-			idVal := qDoc.Lookup("_id")
-			if idVal.IsZero() {
-				idVal = uDoc.Lookup("_id")
-			}
-			if idVal.IsZero() {
-				return commandError(commandCodeBadValue, "BadValue", "cross-shard transactional update requires _id in filter")
-			}
-			idBytes, err := encodePrimaryKey(idVal)
+			idBytes, err := extractExactIDFilter(qDoc, "update")
 			if err != nil {
 				return commandError(commandCodeBadValue, "BadValue", err.Error())
 			}
@@ -466,14 +487,17 @@ func (s *Server) stageMultiShardTxnCommand(ctx context.Context, provider Cluster
 					op = ClusterTxnWriteUpdate
 				}
 			}
-			entry.recordMultiShardWrite(groupID, term, ClusterTxnWrite{
+			staged = append(staged, ClusterTxnWrite{
 				Collection: colName,
 				DocumentID: idBytes,
 				Document:   append([]byte(nil), uDoc...),
 				Op:         op,
 			})
-			n++
 		}
+		for _, w := range staged {
+			entry.recordMultiShardWrite(groupID, term, w)
+		}
+		n := int32(len(staged))
 		return marshalDocument(bson.D{
 			{Key: "n", Value: n},
 			{Key: "nModified", Value: n},
@@ -485,35 +509,77 @@ func (s *Server) stageMultiShardTxnCommand(ctx context.Context, provider Cluster
 		if err != nil {
 			return commandError(commandCodeFailedToParse, "FailedToParse", err.Error())
 		}
-		var n int32
+		staged := make([]ClusterTxnWrite, 0, len(deletes))
 		for _, del := range deletes {
 			qDoc, ok := bson.Raw(del).Lookup("q").DocumentOK()
 			if !ok {
 				return commandError(commandCodeBadValue, "BadValue", "delete entry missing q document")
 			}
-			idVal := qDoc.Lookup("_id")
-			if idVal.IsZero() {
-				return commandError(commandCodeBadValue, "BadValue", "cross-shard transactional delete requires _id in filter")
-			}
-			idBytes, err := encodePrimaryKey(idVal)
+			idBytes, err := extractExactIDFilter(qDoc, "delete")
 			if err != nil {
 				return commandError(commandCodeBadValue, "BadValue", err.Error())
 			}
-			entry.recordMultiShardWrite(groupID, term, ClusterTxnWrite{
+			staged = append(staged, ClusterTxnWrite{
 				Collection: colName,
 				DocumentID: idBytes,
 				Op:         ClusterTxnWriteDelete,
 			})
-			n++
+		}
+		for _, w := range staged {
+			entry.recordMultiShardWrite(groupID, term, w)
 		}
 		return marshalDocument(bson.D{
-			{Key: "n", Value: n},
+			{Key: "n", Value: int32(len(staged))},
 			{Key: "ok", Value: 1.0},
 		})
 
 	default:
 		return commandError(commandCodeBadValue, "BadValue", "Mongo gateway cross-shard transaction does not support command "+name)
 	}
+}
+
+// extractExactIDFilter validates that qDoc contains solely an exact single _id
+// equality predicate (rejecting extra filter fields or query operators such as
+// {$in: ...} before any cross-shard write is staged).
+func extractExactIDFilter(qDoc bson.Raw, cmdName string) ([]byte, error) {
+	elems, err := qDoc.Elements()
+	if err != nil {
+		return nil, err
+	}
+	if len(elems) != 1 {
+		return nil, fmt.Errorf("cross-shard transactional %s requires an exact single _id equality filter", cmdName)
+	}
+	key, err := elems[0].KeyErr()
+	if err != nil {
+		return nil, err
+	}
+	if key != "_id" {
+		return nil, fmt.Errorf("cross-shard transactional %s requires an exact single _id equality filter", cmdName)
+	}
+	idVal := elems[0].Value()
+	if idVal.IsZero() {
+		return nil, fmt.Errorf("cross-shard transactional %s requires _id in filter", cmdName)
+	}
+	if idVal.Type == bson.TypeEmbeddedDocument {
+		subDoc, ok := idVal.DocumentOK()
+		if !ok {
+			return nil, fmt.Errorf("cross-shard transactional %s _id filter is invalid", cmdName)
+		}
+		subElems, err := subDoc.Elements()
+		if err != nil {
+			return nil, err
+		}
+		for _, se := range subElems {
+			sk, err := se.KeyErr()
+			if err != nil {
+				return nil, err
+			}
+			if strings.HasPrefix(sk, "$") {
+				return nil, fmt.Errorf("cross-shard transactional %s does not support query operator %q on _id", cmdName, sk)
+			}
+		}
+	}
+	return encodePrimaryKey(idVal)
 }
 
 // --- Composite v2 resume token for multi-group $changeStream ---
@@ -677,14 +743,22 @@ type multiGroupChangeStream struct {
 	provider       ClusterMultiGroupChangeStreamProvider
 	dbName         string
 	collection     string
+	fullDocument   string
 	shards         []*multiGroupShardStream // sorted by groupID
 	compositeToken CompositeResumeToken
-	closed         bool
+
+	mu          sync.Mutex
+	closed      bool
+	closeCtx    context.Context
+	closeCancel context.CancelFunc
 }
 
-func openMultiGroupChangeStream(ctx context.Context, provider ClusterMultiGroupChangeStreamProvider, dbName, collection string, resumeAfter *CompositeResumeToken) (*multiGroupChangeStream, error) {
+func openMultiGroupChangeStream(ctx context.Context, provider ClusterMultiGroupChangeStreamProvider, dbName, collection string, resumeAfter *CompositeResumeToken, fullDocument string) (*multiGroupChangeStream, error) {
 	if ctx == nil {
 		ctx = context.Background()
+	}
+	if fullDocument == "" {
+		fullDocument = "default"
 	}
 	rawGroups, err := provider.ListDatabaseGroups(ctx, dbName)
 	if err != nil {
@@ -711,24 +785,28 @@ func openMultiGroupChangeStream(ctx context.Context, provider ClusterMultiGroupC
 	}
 	sort.Strings(groups)
 
+	closeCtx, closeCancel := context.WithCancel(context.Background())
 	m := &multiGroupChangeStream{
 		provider:       provider,
 		dbName:         dbName,
 		collection:     collection,
+		fullDocument:   fullDocument,
 		shards:         make([]*multiGroupShardStream, 0, len(groups)),
 		compositeToken: CompositeResumeToken{Groups: make(map[string]collections.ChangeResumeToken, len(groups))},
+		closeCtx:       closeCtx,
+		closeCancel:    closeCancel,
 	}
 
 	for _, g := range groups {
 		var resumeBytes []byte
 		var initTok collections.ChangeResumeToken
 		if resumeAfter != nil {
-			if tok, ok := resumeAfter.Groups[g]; ok && !tok.IsZero() {
+			if tok, ok := resumeAfter.Groups[g]; ok {
 				initTok = tok
 				resumeBytes = tok.EncodeBytes()
 			}
 		}
-		src, openErr := provider.OpenGroupChangeStream(ctx, g, dbName, collection, resumeBytes)
+		src, openErr := provider.OpenGroupChangeStream(ctx, g, dbName, collection, resumeBytes, fullDocument)
 		if openErr != nil {
 			_ = m.Close()
 			return nil, openErr
@@ -744,6 +822,22 @@ func openMultiGroupChangeStream(ctx context.Context, provider ClusterMultiGroupC
 		m.compositeToken.Groups[g] = initTok
 	}
 	return m, nil
+}
+
+func (m *multiGroupChangeStream) isClosed() bool {
+	m.mu.Lock()
+	closed := m.closed
+	m.mu.Unlock()
+	return closed
+}
+
+func (m *multiGroupChangeStream) shardSource(sh *multiGroupShardStream) (GroupChangeStreamSource, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.closed {
+		return nil, false
+	}
+	return sh.src, true
 }
 
 func compareMultiGroupEvents(aGroup string, a collections.ChangeEvent, bGroup string, b collections.ChangeEvent) int {
@@ -777,34 +871,61 @@ func compareMultiGroupEvents(aGroup string, a collections.ChangeEvent, bGroup st
 }
 
 func (m *multiGroupChangeStream) reconnectShard(ctx context.Context, shard *multiGroupShardStream) error {
-	if shard.src != nil {
-		_ = shard.src.Close()
-		shard.src = nil
+	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		return collections.ErrChangeStreamClosed
 	}
-	var resumeBytes []byte
-	if !shard.lastToken.IsZero() {
-		resumeBytes = shard.lastToken.EncodeBytes()
+	oldSrc := shard.src
+	m.mu.Unlock()
+
+	if oldSrc != nil {
+		_ = oldSrc.Close()
 	}
-	src, err := m.provider.OpenGroupChangeStream(ctx, shard.groupID, m.dbName, m.collection, resumeBytes)
+
+	// Always pass the canonical 13-byte encoded token (even when zero) so the
+	// provider explicitly replays after the shard's saved position rather than
+	// jumping to current head.
+	resumeBytes := shard.lastToken.EncodeBytes()
+	src, err := m.provider.OpenGroupChangeStream(ctx, shard.groupID, m.dbName, m.collection, resumeBytes, m.fullDocument)
 	if err != nil {
 		return err
 	}
+
+	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		_ = src.Close()
+		return collections.ErrChangeStreamClosed
+	}
 	shard.src = src
+	m.mu.Unlock()
 	return nil
 }
 
 func (m *multiGroupChangeStream) tryNextShard(ctx context.Context, shard *multiGroupShardStream) (collections.ChangeEvent, bool, error) {
 	for attempt := 0; attempt < multiGroupMaxReconnectAttempts; attempt++ {
-		if shard.src == nil {
+		src, open := m.shardSource(shard)
+		if !open {
+			return collections.ChangeEvent{}, false, collections.ErrChangeStreamClosed
+		}
+		if src == nil {
 			if err := m.reconnectShard(ctx, shard); err != nil {
 				return collections.ChangeEvent{}, false, err
 			}
+			src, open = m.shardSource(shard)
+			if !open || src == nil {
+				return collections.ChangeEvent{}, false, collections.ErrChangeStreamClosed
+			}
 		}
-		ev, ok, err := shard.src.TryNext()
+		ev, ok, err := src.TryNext()
 		if err == nil {
 			return ev, ok, nil
 		}
-		if !isMultiGroupFailoverError(err) || m.closed {
+		if m.isClosed() {
+			return collections.ChangeEvent{}, false, collections.ErrChangeStreamClosed
+		}
+		if !isMultiGroupFailoverError(err) {
 			return collections.ChangeEvent{}, false, err
 		}
 		if reconnErr := m.reconnectShard(ctx, shard); reconnErr != nil {
@@ -837,7 +958,7 @@ func (m *multiGroupChangeStream) popMinPeeked() (collections.ChangeEvent, Compos
 
 // TryNext returns the globally minimal ready event across all shards without blocking.
 func (m *multiGroupChangeStream) TryNext(ctx context.Context) (collections.ChangeEvent, CompositeResumeToken, bool, error) {
-	if m.closed {
+	if m.isClosed() {
 		return collections.ChangeEvent{}, CompositeResumeToken{}, false, collections.ErrChangeStreamClosed
 	}
 	if ctx == nil {
@@ -863,7 +984,7 @@ func (m *multiGroupChangeStream) TryNext(ctx context.Context) (collections.Chang
 // Next blocks until at least one shard yields an event or ctx expires, returning
 // the globally minimal event across all ready shards.
 func (m *multiGroupChangeStream) Next(ctx context.Context) (collections.ChangeEvent, CompositeResumeToken, error) {
-	if m.closed {
+	if m.isClosed() {
 		return collections.ChangeEvent{}, CompositeResumeToken{}, collections.ErrChangeStreamClosed
 	}
 	if ctx == nil {
@@ -877,6 +998,30 @@ func (m *multiGroupChangeStream) Next(ctx context.Context) (collections.ChangeEv
 		return ev, tok, nil
 	}
 
+	srcs := make([]GroupChangeStreamSource, len(m.shards))
+	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		return collections.ChangeEvent{}, CompositeResumeToken{}, collections.ErrChangeStreamClosed
+	}
+	for i, sh := range m.shards {
+		srcs[i] = sh.src
+	}
+	m.mu.Unlock()
+
+	for i, src := range srcs {
+		if src == nil {
+			if err := m.reconnectShard(ctx, m.shards[i]); err != nil {
+				return collections.ChangeEvent{}, CompositeResumeToken{}, err
+			}
+			var open bool
+			srcs[i], open = m.shardSource(m.shards[i])
+			if !open || srcs[i] == nil {
+				return collections.ChangeEvent{}, CompositeResumeToken{}, collections.ErrChangeStreamClosed
+			}
+		}
+	}
+
 	type shardNextResult struct {
 		idx int
 		ev  collections.ChangeEvent
@@ -884,19 +1029,21 @@ func (m *multiGroupChangeStream) Next(ctx context.Context) (collections.ChangeEv
 	}
 	waitCtx, cancelWait := context.WithCancel(ctx)
 	defer cancelWait()
+	stopCloseWatch := context.AfterFunc(m.closeCtx, cancelWait)
+	defer stopCloseWatch()
 
-	resCh := make(chan shardNextResult, len(m.shards))
+	resCh := make(chan shardNextResult, len(srcs))
 	var wg sync.WaitGroup
-	for i, sh := range m.shards {
+	for i, src := range srcs {
 		wg.Add(1)
-		go func(idx int, shard *multiGroupShardStream) {
+		go func(idx int, s GroupChangeStreamSource) {
 			defer wg.Done()
-			nextEv, nextErr := shard.src.Next(waitCtx)
+			nextEv, nextErr := s.Next(waitCtx)
 			resCh <- shardNextResult{idx: idx, ev: nextEv, err: nextErr}
 			if nextErr == nil {
 				cancelWait()
 			}
-		}(i, sh)
+		}(i, src)
 	}
 
 	firstRes := <-resCh
@@ -904,7 +1051,11 @@ func (m *multiGroupChangeStream) Next(ctx context.Context) (collections.ChangeEv
 	wg.Wait()
 	close(resCh)
 
-	results := make([]shardNextResult, 0, len(m.shards))
+	if m.isClosed() {
+		return collections.ChangeEvent{}, CompositeResumeToken{}, collections.ErrChangeStreamClosed
+	}
+
+	results := make([]shardNextResult, 0, len(srcs))
 	results = append(results, firstRes)
 	for r := range resCh {
 		results = append(results, r)
@@ -917,18 +1068,22 @@ func (m *multiGroupChangeStream) Next(ctx context.Context) (collections.ChangeEv
 			m.shards[r.idx].peeked = &evCopy
 			continue
 		}
-		if isMultiGroupFailoverError(r.err) && !m.closed {
+		if isMultiGroupFailoverError(r.err) && !m.isClosed() {
 			if reconnErr := m.reconnectShard(ctx, m.shards[r.idx]); reconnErr != nil && firstErr == nil {
 				firstErr = reconnErr
 			}
 			continue
 		}
-		if errors.Is(r.err, context.Canceled) && ctx.Err() == nil {
+		if errors.Is(r.err, context.Canceled) && ctx.Err() == nil && !m.isClosed() {
 			continue
 		}
 		if firstErr == nil {
 			firstErr = r.err
 		}
+	}
+
+	if m.isClosed() {
+		return collections.ChangeEvent{}, CompositeResumeToken{}, collections.ErrChangeStreamClosed
 	}
 
 	// Refill any other shards that became immediately ready so k-way order stays canonical.
@@ -960,10 +1115,14 @@ func (m *multiGroupChangeStream) ResumeToken() CompositeResumeToken {
 
 func (m *multiGroupChangeStream) LatestScannedCompositeToken() CompositeResumeToken {
 	for _, sh := range m.shards {
-		if sh.peeked != nil || sh.src == nil {
+		if sh.peeked != nil {
 			continue
 		}
-		scanned := sh.src.LatestScannedToken()
+		src, open := m.shardSource(sh)
+		if !open || src == nil {
+			continue
+		}
+		scanned := src.LatestScannedToken()
 		if scanned.Compare(sh.lastToken) > 0 {
 			sh.lastToken = scanned
 			m.compositeToken.Advance(sh.groupID, scanned)
@@ -973,17 +1132,28 @@ func (m *multiGroupChangeStream) LatestScannedCompositeToken() CompositeResumeTo
 }
 
 func (m *multiGroupChangeStream) Close() error {
+	m.mu.Lock()
 	if m.closed {
+		m.mu.Unlock()
 		return nil
 	}
 	m.closed = true
-	var firstErr error
+	cancel := m.closeCancel
+	srcs := make([]GroupChangeStreamSource, 0, len(m.shards))
 	for _, sh := range m.shards {
 		if sh.src != nil {
-			if err := sh.src.Close(); err != nil && firstErr == nil {
-				firstErr = err
-			}
-			sh.src = nil
+			srcs = append(srcs, sh.src)
+		}
+	}
+	m.mu.Unlock()
+
+	if cancel != nil {
+		cancel()
+	}
+	var firstErr error
+	for _, src := range srcs {
+		if err := src.Close(); err != nil && firstErr == nil {
+			firstErr = err
 		}
 	}
 	return firstErr
