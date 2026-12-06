@@ -4,11 +4,13 @@ import (
 	"context"
 	stdsql "database/sql"
 	"database/sql/driver"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"math"
 	"math/big"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/snissn/gomap/TreeDB/collections"
@@ -231,7 +233,7 @@ func lookupStagedTemplateJSON(m map[string]map[string][]byte, table string, id [
 	return nil, false
 }
 
-func extractJSONFieldsForTx(rawJSON []byte, paths []string, out []query.Value) error {
+func extractJSONFieldsForTx(rawJSON []byte, paths []string, rowSchema *collections.RowSchema, out []query.Value) error {
 	for i := range out {
 		out[i] = query.MissingValue()
 	}
@@ -245,9 +247,38 @@ func extractJSONFieldsForTx(rawJSON []byte, paths []string, out []query.Value) e
 		return err
 	}
 	for i, path := range paths {
-		out[i] = lookupJSONPathValue(root, path)
+		v := lookupJSONPathValue(root, path)
+		if rowSchema != nil {
+			v = coerceRowSchemaQueryValue(rowSchema, path, v)
+		}
+		out[i] = v
 	}
 	return nil
+}
+
+func coerceRowSchemaQueryValue(schema *collections.RowSchema, path string, v query.Value) query.Value {
+	if v.IsNullOrMissing() {
+		return v
+	}
+	for _, col := range schema.Columns {
+		if col.Name != path {
+			continue
+		}
+		switch col.Type {
+		case collections.RowColBytes:
+			if v.Kind == query.KindString {
+				if decoded, err := base64.StdEncoding.DecodeString(string(v.Bytes)); err == nil {
+					return query.BytesValue(decoded)
+				}
+			}
+		case collections.RowColUint64:
+			if v.Kind == query.KindInt64 && v.I64 >= 0 {
+				return query.Uint64Value(uint64(v.I64))
+			}
+		}
+		break
+	}
+	return v
 }
 
 func lookupJSONPathValue(root any, path string) query.Value {
@@ -277,6 +308,9 @@ func anyToQueryValue(v any) query.Value {
 		if i64, err := x.Int64(); err == nil {
 			return query.Int64Value(i64)
 		}
+		if u64, err := strconv.ParseUint(x.String(), 10, 64); err == nil {
+			return query.Uint64Value(u64)
+		}
 		if f64, err := x.Float64(); err == nil {
 			return query.Float64Value(f64)
 		}
@@ -285,6 +319,23 @@ func anyToQueryValue(v any) query.Value {
 		return query.Float64Value(x)
 	case string:
 		return query.StringValue(x)
+	case []any:
+		elems := make([]query.Value, len(x))
+		for i, item := range x {
+			elems[i] = anyToQueryValue(item)
+		}
+		return query.ArrayValue(elems)
+	case map[string]any:
+		keys := make([]string, 0, len(x))
+		for k := range x {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		pairs := make([]query.Value, 0, len(keys)*2)
+		for _, k := range keys {
+			pairs = append(pairs, query.StringValue(k), anyToQueryValue(x[k]))
+		}
+		return query.ObjectValue(pairs)
 	default:
 		if raw, err := json.Marshal(x); err == nil {
 			return query.StringValue(string(raw))
@@ -1156,7 +1207,7 @@ func executeSelectInTx(
 				rowFmt = collections.DocumentFormatJSON
 				rowMat = nil
 				if len(paths) > 0 {
-					if err := extractJSONFieldsForTx(stagedRaw, paths, tuple); err != nil {
+					if err := extractJSONFieldsForTx(stagedRaw, paths, col.Meta().Options.RowSchema, tuple); err != nil {
 						return query.Row{}, nil, false, err
 					}
 				}
@@ -1747,7 +1798,7 @@ func executeGroupedSelectInTx(
 				rowFmt = collections.DocumentFormatJSON
 				rowMat = nil
 				if len(paths) > 0 {
-					if err := extractJSONFieldsForTx(stagedRaw, paths, tuple); err != nil {
+					if err := extractJSONFieldsForTx(stagedRaw, paths, col.Meta().Options.RowSchema, tuple); err != nil {
 						return false, err
 					}
 				}
@@ -1884,6 +1935,17 @@ func executeGroupedSelectInTx(
 				}
 				orderVals[i] = query.CloneValueOwned(v)
 			}
+		}
+		outBytes := int64(64)
+		for _, v := range vals {
+			outBytes += query.ValueApproxBytes(v)
+		}
+		for _, v := range orderVals {
+			outBytes += query.ValueApproxBytes(v)
+		}
+		memUsed += outBytes
+		if maxMem > 0 && memUsed > maxMem {
+			return nil, query.ErrMemoryLimitExceeded
 		}
 		staged = append(staged, stagedRow{
 			row:       query.Row{Values: vals},
