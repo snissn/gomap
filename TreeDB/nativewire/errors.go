@@ -292,7 +292,7 @@ func errorCodeFor(err error) iwire.ErrorCode {
 	case errors.Is(err, collections.ErrUniqueIndexConflict):
 		return iwire.ErrUniqueIndexConflict
 	case errors.Is(err, collections.ErrResponseTooLarge),
-		errors.Is(err, memtable.ErrCOWCapacity),
+		errors.Is(err, collections.ErrMutationNotAccepted) && errors.Is(err, memtable.ErrCOWCapacity),
 		errors.Is(err, dictdb.ErrReadDefinitionCapacity):
 		return iwire.ErrResourceExhausted
 	case errors.Is(err, collections.ErrDurabilityUnavailable):

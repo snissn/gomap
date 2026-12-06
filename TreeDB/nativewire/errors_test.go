@@ -3,6 +3,7 @@ package nativewire
 import (
 	"context"
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 
@@ -108,13 +109,34 @@ func (e acceptedPublicationError) Unwrap() error                   { return e.er
 func (e acceptedPublicationError) CommitPublicationAccepted() bool { return true }
 
 func TestErrorCodeForPrePublicationCapacityErrors(t *testing.T) {
-	// Pre-publication capacity sentinels must map to retryable ErrResourceExhausted.
+	// Bare memtable.ErrCOWCapacity (e.g. from Checkpoint maintenance) must remain
+	// non-retryable ErrInternal so the wire hides internal maintenance causes.
 	for _, tc := range []struct {
 		name string
 		err  error
 	}{
-		{name: "cow_capacity", err: memtable.ErrCOWCapacity},
-		{name: "cow_capacity_wrapped", err: metadataWrap(memtable.ErrCOWCapacity)},
+		{name: "bare_cow_capacity", err: memtable.ErrCOWCapacity},
+		{name: "bare_cow_capacity_wrapped", err: metadataWrap(memtable.ErrCOWCapacity)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			code := errorCodeFor(tc.err)
+			if code != iwire.ErrInternal {
+				t.Fatalf("errorCodeFor(%v)=%v want %v", tc.err, code, iwire.ErrInternal)
+			}
+			if retryableError(tc.err, code) {
+				t.Fatalf("retryableError(%v, %v)=true want false", tc.err, code)
+			}
+		})
+	}
+
+	// Pre-publication capacity sentinels must map to retryable ErrResourceExhausted.
+	notAcceptedCOW := fmt.Errorf("%w: %w", collections.ErrMutationNotAccepted, memtable.ErrCOWCapacity)
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{
+		{name: "mutation_not_accepted_cow_capacity", err: notAcceptedCOW},
+		{name: "mutation_not_accepted_cow_capacity_wrapped", err: metadataWrap(notAcceptedCOW)},
 		{name: "dict_read_definition_capacity", err: dictdb.ErrReadDefinitionCapacity},
 		{name: "dict_read_definition_capacity_wrapped", err: metadataWrap(dictdb.ErrReadDefinitionCapacity)},
 	} {
@@ -149,17 +171,17 @@ func TestErrorCodeForPrePublicationCapacityErrors(t *testing.T) {
 	}{
 		{
 			name:     "cow_capacity_with_commit_ambiguous",
-			err:      errors.Join(memtable.ErrCOWCapacity, collections.ErrCommitAmbiguous),
+			err:      errors.Join(notAcceptedCOW, collections.ErrCommitAmbiguous),
 			wantCode: iwire.ErrCommitAmbiguous,
 		},
 		{
 			name:     "cow_capacity_with_raft_commit_ambiguous",
-			err:      errors.Join(memtable.ErrCOWCapacity, raftcluster.ErrCommitAmbiguous),
+			err:      errors.Join(notAcceptedCOW, raftcluster.ErrCommitAmbiguous),
 			wantCode: iwire.ErrCommitAmbiguous,
 		},
 		{
 			name:     "cow_capacity_with_accepted_publication",
-			err:      acceptedPublicationError{err: memtable.ErrCOWCapacity},
+			err:      acceptedPublicationError{err: notAcceptedCOW},
 			wantCode: iwire.ErrCommitAmbiguous,
 		},
 		{
@@ -174,7 +196,7 @@ func TestErrorCodeForPrePublicationCapacityErrors(t *testing.T) {
 		},
 		{
 			name:     "cow_capacity_with_recovery_required",
-			err:      errors.Join(memtable.ErrCOWCapacity, collections.ErrRecoveryRequired),
+			err:      errors.Join(notAcceptedCOW, collections.ErrRecoveryRequired),
 			wantCode: iwire.ErrDurabilityUnavailable,
 		},
 		{
