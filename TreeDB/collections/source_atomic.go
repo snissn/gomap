@@ -713,24 +713,48 @@ func (c *Collection) publishSourceReplacementPlan(plan *sourceReplacementPlan, h
 		coord.liveDocCount.beginMutation()
 	}
 	var (
-		csCaptured  bool
-		csExclusive bool
+		nextCatalog   *collectionCatalog
+		rootCountErr  error
+		publishAccept bool
 	)
-	if !plan.skipChangeStreamEmit {
-		csCaptured, csExclusive = c.manager.enterChangeStreamCommit()
-	}
-	if err = c.withCommandWALPublishCoordinatorAdmission(plan.commandWAL, collectionCommandWALAdmissionArgument(admissions), preflight, publish); err != nil {
-		accepted := backenddb.CommitPublicationAccepted(err) || errors.Is(err, ErrCommitAmbiguous)
+	func() {
+		var csCaptured bool
 		if !plan.skipChangeStreamEmit {
-			if accepted && csCaptured {
+			var csExclusive bool
+			csCaptured, csExclusive = c.manager.enterChangeStreamCommit()
+			defer c.manager.exitChangeStreamCommit(csExclusive)
+		}
+		if err = c.withCommandWALPublishCoordinatorAdmission(plan.commandWAL, collectionCommandWALAdmissionArgument(admissions), preflight, publish); err != nil {
+			publishAccept = backenddb.CommitPublicationAccepted(err) || errors.Is(err, ErrCommitAmbiguous)
+			if !plan.skipChangeStreamEmit && publishAccept && csCaptured {
 				if csDrafts := c.buildSourceReplacementChangeEvents(plan, nil); len(csDrafts) > 0 {
 					c.manager.emitChangeEvents(csDrafts)
 				}
 			}
-			c.manager.exitChangeStreamCommit(csExclusive)
+			return
 		}
+		if len(rootIDs) != len(publishRootNames) {
+			if !plan.skipChangeStreamEmit && csCaptured {
+				if csDrafts := c.buildSourceReplacementChangeEvents(plan, nil); len(csDrafts) > 0 {
+					c.manager.emitChangeEvents(csDrafts)
+				}
+			}
+			rootCountErr = &CommitAmbiguousError{
+				Operation: "atomic source replacement root publication",
+				Err:       unexpectedOrderedRootCountError(plan.meta.Name, len(publishRootNames), len(rootIDs)),
+			}
+			return
+		}
+		nextCatalog = cloneCatalogWithRootUpdates(plan.catalog, publishMeta, publishRootNames, rootIDs)
+		if !plan.skipChangeStreamEmit && csCaptured {
+			if csDrafts := c.buildSourceReplacementChangeEvents(plan, nextCatalog); len(csDrafts) > 0 {
+				c.manager.emitChangeEvents(csDrafts)
+			}
+		}
+	}()
+	if err != nil {
 		if coord != nil {
-			if accepted {
+			if publishAccept {
 				coord.liveDocCount.endMutationInvalidate()
 			} else {
 				coord.liveDocCount.endMutationNoop()
@@ -738,31 +762,11 @@ func (c *Collection) publishSourceReplacementPlan(plan *sourceReplacementPlan, h
 		}
 		return err
 	}
-	if len(rootIDs) != len(publishRootNames) {
-		if !plan.skipChangeStreamEmit {
-			if csCaptured {
-				if csDrafts := c.buildSourceReplacementChangeEvents(plan, nil); len(csDrafts) > 0 {
-					c.manager.emitChangeEvents(csDrafts)
-				}
-			}
-			c.manager.exitChangeStreamCommit(csExclusive)
-		}
+	if rootCountErr != nil {
 		if coord != nil {
 			coord.liveDocCount.endMutationInvalidate()
 		}
-		return &CommitAmbiguousError{
-			Operation: "atomic source replacement root publication",
-			Err:       unexpectedOrderedRootCountError(plan.meta.Name, len(publishRootNames), len(rootIDs)),
-		}
-	}
-	nextCatalog := cloneCatalogWithRootUpdates(plan.catalog, publishMeta, publishRootNames, rootIDs)
-	if !plan.skipChangeStreamEmit {
-		if csCaptured {
-			if csDrafts := c.buildSourceReplacementChangeEvents(plan, nextCatalog); len(csDrafts) > 0 {
-				c.manager.emitChangeEvents(csDrafts)
-			}
-		}
-		c.manager.exitChangeStreamCommit(csExclusive)
+		return rootCountErr
 	}
 	if coord != nil {
 		coord.liveDocCount.endMutationInvalidate()

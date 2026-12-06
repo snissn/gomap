@@ -271,6 +271,7 @@ func (c *Collection) tryDeleteNativeVerifiedExpiredTTLOnce(candidateIDs [][]byte
 		return 0, false, nil
 	}
 	csCaptured, csExclusive := c.manager.enterChangeStreamCommit()
+	defer c.manager.exitChangeStreamCommit(csExclusive)
 	var deletedIDs [][]byte
 	if count > 0 && csCaptured && tx.members[0].PayloadFormat == commitlog.PayloadFormatCollectionDeleteBatchByIDV1 {
 		if decoded, decErr := commitlog.DecodeCollectionDeleteBatchByIDPayload(tx.members[0].Payload); decErr == nil {
@@ -281,7 +282,6 @@ func (c *Collection) tryDeleteNativeVerifiedExpiredTTLOnce(candidateIDs [][]byte
 	if (err == nil || backenddb.CommitPublicationAccepted(err) || errors.Is(err, ErrCommitAmbiguous)) && len(deletedIDs) > 0 {
 		c.emitDeleteBatchChangeEvents(deletedIDs)
 	}
-	c.manager.exitChangeStreamCommit(csExclusive)
 	if err != nil {
 		if errors.Is(err, rootpublication.ErrResourceConflict) {
 			return 0, true, err

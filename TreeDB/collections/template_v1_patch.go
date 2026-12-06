@@ -3050,6 +3050,7 @@ func (c *Collection) nativeUpdateTemplateV1PatchBatchCommit(items []TemplateV1Pa
 	}
 	if len(tx.members) != 0 {
 		csCaptured, csExclusive := c.manager.enterChangeStreamCommit()
+		defer c.manager.exitChangeStreamCommit(csExclusive)
 		var csDrafts []changeEventDraft
 		if csCaptured {
 			csDrafts = c.buildTemplateV1PatchBatchChangeEvents(tx.binding(c.name), items, results)
@@ -3059,7 +3060,6 @@ func (c *Collection) nativeUpdateTemplateV1PatchBatchCommit(items []TemplateV1Pa
 		if accepted && len(csDrafts) > 0 {
 			c.manager.emitChangeEvents(csDrafts)
 		}
-		c.manager.exitChangeStreamCommit(csExclusive)
 		if err != nil {
 			return nil, TemplateV1PatchStats{}, false, false, err
 		}

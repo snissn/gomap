@@ -188,6 +188,7 @@ func (c *Collection) finishPreparedNativeUpdateBatchWithJournalDstChangeStream(t
 	if len(tx.members) != 0 {
 		tx.structuredBSONUpdate = bsonItems != nil
 		csCaptured, csExclusive := c.manager.enterChangeStreamCommit()
+		defer c.manager.exitChangeStreamCommit(csExclusive)
 		var csDrafts []changeEventDraft
 		if csCaptured {
 			if bsonItems != nil {
@@ -248,7 +249,6 @@ func (c *Collection) finishPreparedNativeUpdateBatchWithJournalDstChangeStream(t
 		if accepted && len(csDrafts) > 0 {
 			c.manager.emitChangeEvents(csDrafts)
 		}
-		c.manager.exitChangeStreamCommit(csExclusive)
 		if err != nil {
 			if journal != nil && journal.completion.Installed() {
 				return results, true, err
@@ -613,6 +613,7 @@ func (c *Collection) nativeUpdateJSONMutationOnce(id []byte, mut DocumentMutatio
 	}
 	if len(tx.members) != 0 {
 		csCaptured, csExclusive := c.manager.enterChangeStreamCommit()
+		defer c.manager.exitChangeStreamCommit(csExclusive)
 		var csPriorDoc, csFullDoc []byte
 		if csCaptured && len(results) == 1 && results[0].Modified {
 			priorDoc, updatedDoc := g.changeStreamUpdateDocs(id)
@@ -624,7 +625,6 @@ func (c *Collection) nativeUpdateJSONMutationOnce(id []byte, mut DocumentMutatio
 		if accepted && csCaptured && len(results) == 1 && results[0].Modified {
 			c.manager.emitChangeEventWithPrior(ChangeOpUpdate, c.name, id, csPriorDoc, csFullDoc, DocumentFormatJSON)
 		}
-		c.manager.exitChangeStreamCommit(csExclusive)
 		if err != nil {
 			return false, false, true, err
 		}
@@ -730,6 +730,7 @@ func (c *Collection) UpdateJSONMutationBatchIfNoSecondaryUniqueIndexChanges(item
 	}
 	if len(tx.members) != 0 {
 		csCaptured, csExclusive := c.manager.enterChangeStreamCommit()
+		defer c.manager.exitChangeStreamCommit(csExclusive)
 		var csDrafts []changeEventDraft
 		if csCaptured {
 			csDrafts = make([]changeEventDraft, 0, len(items))
@@ -753,7 +754,6 @@ func (c *Collection) UpdateJSONMutationBatchIfNoSecondaryUniqueIndexChanges(item
 		if accepted && len(csDrafts) > 0 {
 			c.manager.emitChangeEvents(csDrafts)
 		}
-		c.manager.exitChangeStreamCommit(csExclusive)
 		if err != nil {
 			return nil, false, err
 		}
@@ -863,6 +863,7 @@ func (c *Collection) nativeDeleteBatch(ids [][]byte) (count int, resultErr error
 		return 0, nil
 	}
 	csCaptured, csExclusive := c.manager.enterChangeStreamCommit()
+	defer c.manager.exitChangeStreamCommit(csExclusive)
 	var deletedIDs [][]byte
 	if count > 0 && csCaptured && tx.members[0].PayloadFormat == commitlog.PayloadFormatCollectionDeleteBatchByIDV1 {
 		if decoded, decErr := commitlog.DecodeCollectionDeleteBatchByIDPayload(tx.members[0].Payload); decErr == nil {
@@ -873,7 +874,6 @@ func (c *Collection) nativeDeleteBatch(ids [][]byte) (count int, resultErr error
 	if (err == nil || backenddb.CommitPublicationAccepted(err) || errors.Is(err, ErrCommitAmbiguous)) && len(deletedIDs) > 0 {
 		c.emitDeleteBatchChangeEvents(deletedIDs)
 	}
-	c.manager.exitChangeStreamCommit(csExclusive)
 	if err != nil {
 		return 0, err
 	}
@@ -959,6 +959,7 @@ func (c *Collection) nativeDeleteBatchIfOnce(ids [][]byte, predicate func([]byte
 		return 0, nil
 	}
 	csCaptured, csExclusive := c.manager.enterChangeStreamCommit()
+	defer c.manager.exitChangeStreamCommit(csExclusive)
 	var deletedIDs [][]byte
 	if count > 0 && csCaptured && tx.members[0].PayloadFormat == commitlog.PayloadFormatCollectionDeleteBatchByIDV1 {
 		if decoded, decErr := commitlog.DecodeCollectionDeleteBatchByIDPayload(tx.members[0].Payload); decErr == nil {
@@ -976,7 +977,6 @@ func (c *Collection) nativeDeleteBatchIfOnce(ids [][]byte, predicate func([]byte
 			c.emitDeleteBatchChangeEvents(deletedIDs)
 		}
 	}
-	c.manager.exitChangeStreamCommit(csExclusive)
 	if err != nil {
 		return 0, err
 	}
@@ -1491,11 +1491,11 @@ func (c *Collection) nativeDeleteDocumentIfOnce(id []byte, predicate func([]byte
 		return false, err
 	}
 	csCaptured, csExclusive := c.manager.enterChangeStreamCommit()
+	defer c.manager.exitChangeStreamCommit(csExclusive)
 	err = tx.Commit()
 	if (err == nil || backenddb.CommitPublicationAccepted(err) || errors.Is(err, ErrCommitAmbiguous)) && csCaptured {
 		c.manager.emitChangeEventWithPrior(ChangeOpDelete, c.name, id, priorDoc, nil, c.currentDocumentFormat())
 	}
-	c.manager.exitChangeStreamCommit(csExclusive)
 	if err != nil {
 		return false, err
 	}
@@ -1605,23 +1605,26 @@ func (c *Collection) nativeUpdateDocument(id []byte, update func([]byte) ([]byte
 			len(g.rows.rows) == 1 &&
 			bytes.Equal(g.rows.rows[0].id, id)
 		if !canCoalesce {
-			csCaptured, csExclusive := c.manager.enterChangeStreamCommit()
-			var csPriorDoc, csFullDoc []byte
-			if csCaptured {
-				priorDoc, updatedDoc := g.changeStreamUpdateDocs(id)
-				csFullDoc = replaceDoc
-				if len(csFullDoc) == 0 {
-					csFullDoc = bytes.Clone(updatedDoc)
+			commitErr := func() error {
+				csCaptured, csExclusive := c.manager.enterChangeStreamCommit()
+				defer c.manager.exitChangeStreamCommit(csExclusive)
+				var csPriorDoc, csFullDoc []byte
+				if csCaptured {
+					priorDoc, updatedDoc := g.changeStreamUpdateDocs(id)
+					csFullDoc = replaceDoc
+					if len(csFullDoc) == 0 {
+						csFullDoc = bytes.Clone(updatedDoc)
+					}
+					if changeOp == ChangeOpUpdate {
+						csPriorDoc = bytes.Clone(priorDoc)
+					}
 				}
-				if changeOp == ChangeOpUpdate {
-					csPriorDoc = bytes.Clone(priorDoc)
+				err := tx.commitNativePlanWithJournal(false, nil, false, nil, nil, nil, nil, nil)
+				if (err == nil || backenddb.CommitPublicationAccepted(err) || errors.Is(err, ErrCommitAmbiguous)) && csCaptured {
+					c.manager.emitChangeEventWithPrior(changeOp, c.name, id, csPriorDoc, csFullDoc, c.currentDocumentFormat())
 				}
-			}
-			commitErr := tx.commitNativePlanWithJournal(false, nil, false, nil, nil, nil, nil, nil)
-			if (commitErr == nil || backenddb.CommitPublicationAccepted(commitErr) || errors.Is(commitErr, ErrCommitAmbiguous)) && csCaptured {
-				c.manager.emitChangeEventWithPrior(changeOp, c.name, id, csPriorDoc, csFullDoc, c.currentDocumentFormat())
-			}
-			c.manager.exitChangeStreamCommit(csExclusive)
+				return err
+			}()
 			commitErr = errors.Join(commitErr, tx.releasePooled())
 			unlockVector()
 			if nativeSingleMutationRetryable(commitErr) {
@@ -1639,23 +1642,26 @@ func (c *Collection) nativeUpdateDocument(id []byte, update func([]byte) ([]byte
 		if !coord.nativeUpdateCommitActive {
 			coord.nativeUpdateCommitActive = true
 			coord.nativeUpdateCommitMu.Unlock()
-			csCaptured, csExclusive := c.manager.enterChangeStreamCommit()
-			var csPriorDoc, csFullDoc []byte
-			if csCaptured {
-				priorDoc, updatedDoc := g.changeStreamUpdateDocs(id)
-				csFullDoc = replaceDoc
-				if len(csFullDoc) == 0 {
-					csFullDoc = bytes.Clone(updatedDoc)
+			commitErr := func() error {
+				csCaptured, csExclusive := c.manager.enterChangeStreamCommit()
+				defer c.manager.exitChangeStreamCommit(csExclusive)
+				var csPriorDoc, csFullDoc []byte
+				if csCaptured {
+					priorDoc, updatedDoc := g.changeStreamUpdateDocs(id)
+					csFullDoc = replaceDoc
+					if len(csFullDoc) == 0 {
+						csFullDoc = bytes.Clone(updatedDoc)
+					}
+					if changeOp == ChangeOpUpdate {
+						csPriorDoc = bytes.Clone(priorDoc)
+					}
 				}
-				if changeOp == ChangeOpUpdate {
-					csPriorDoc = bytes.Clone(priorDoc)
+				err := tx.commitNativePlanWithJournal(false, nil, false, nil, nil, nil, nil, nil)
+				if (err == nil || backenddb.CommitPublicationAccepted(err) || errors.Is(err, ErrCommitAmbiguous)) && csCaptured {
+					c.manager.emitChangeEventWithPrior(changeOp, c.name, id, csPriorDoc, csFullDoc, c.currentDocumentFormat())
 				}
-			}
-			commitErr := tx.commitNativePlanWithJournal(false, nil, false, nil, nil, nil, nil, nil)
-			if (commitErr == nil || backenddb.CommitPublicationAccepted(commitErr) || errors.Is(commitErr, ErrCommitAmbiguous)) && csCaptured {
-				c.manager.emitChangeEventWithPrior(changeOp, c.name, id, csPriorDoc, csFullDoc, c.currentDocumentFormat())
-			}
-			c.manager.exitChangeStreamCommit(csExclusive)
+				return err
+			}()
 			commitErr = errors.Join(commitErr, tx.releasePooled())
 			// Drain queued follower commits while still holding unlockVector so
 			// coalesced commits never re-acquire vectorDDLMutationMu.RLock behind
