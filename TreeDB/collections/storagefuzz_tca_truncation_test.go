@@ -455,9 +455,9 @@ func runTCATruncationCase(t *testing.T, layout tcaTruncLayout, encrypted bool, s
 					{"name": "tag", "path": "tag", "value_type": "string"},
 					{"name": "note", "path": "note", "value_type": "string"}
 				],
-				"retained_payload": "non_column",
-				"retained_payload_encoding": "semantic_stream_v1",
-				"reconstruction": "retained_payload_and_columns"
+				"retained_payload": "non-column",
+				"retained_payload_encoding": "semantic-stream-v1",
+				"reconstruction": "retained-payload-and-columns"
 			}
 		}`
 		if err := json.Unmarshal([]byte(shreddedOptsJSON), &colOpts); err != nil {

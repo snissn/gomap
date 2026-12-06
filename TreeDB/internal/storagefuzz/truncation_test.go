@@ -1289,9 +1289,10 @@ func runTruncScenarioMatrix(t *testing.T, sc truncScenario, stress bool) {
 	if stress && len(vlogTargets) > 1 {
 		vlogLimit = 2
 	}
-	hasInnerIntegrity := sc.encrypted ||
-		sc.codec.compression == treedb.ValueLogCompressionDict ||
-		(sc.codec.compression == treedb.ValueLogCompressionBlock && sc.codec.blockCodec == treedb.ValueLogBlockZSTD)
+	// Only AEAD-authenticated (encrypted) frames guarantee inner integrity when
+	// the outer record CRC is repaired; unencrypted ZSTD/Dict frames disable
+	// inner ZSTD checksums (WithEncoderCRC(false)).
+	hasInnerIntegrity := sc.encrypted
 	var vlogPlans []truncMutationPlan
 	for i := 0; i < vlogLimit; i++ {
 		vlogPlans = append(vlogPlans, buildMutationsForTarget(t, fx.closedDir, vlogTargets[i], wantCompressed, sc.encrypted, hasInnerIntegrity)...)
