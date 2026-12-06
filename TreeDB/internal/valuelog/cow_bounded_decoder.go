@@ -350,9 +350,17 @@ func (d *COWBoundedDecoder) Decode(frame FrameHeader, payload, dst []byte) ([]by
 		return nil, ErrCOWReadUnsupported
 	}
 	need := len(dst)
+	// Preserve caller's trailing +zstdDecodeFastSlack (+32 B) when available so
+	// DecodeAll exits zstd's bounds-exact _safe_ asm fallback while keeping the
+	// returned slice strictly bounded to dst[:need:need].
+	fastCap := need
+	if cap(dst) >= need+zstdDecodeFastSlack {
+		fastCap = need + zstdDecodeFastSlack
+	}
+	dstFast := dst[:0:fastCap]
 	dst = dst[:need:need]
-	if d.fast != nil && !slicesOverlap(dst, payload) && !slicesOverlap(dst, d.dictionary.Data) {
-		out, err := d.fast.DecodeAll(payload, dst[:0:need])
+	if d.fast != nil && !slicesOverlap(dstFast[:fastCap], payload) && !slicesOverlap(dstFast[:fastCap], d.dictionary.Data) {
+		out, err := d.fast.DecodeAll(payload, dstFast)
 		if err == nil && (len(out) != need || (need > 0 && unsafe.SliceData(out) != unsafe.SliceData(dst))) {
 			err = ErrCorrupt
 		}
@@ -365,7 +373,7 @@ func (d *COWBoundedDecoder) Decode(frame FrameHeader, payload, dst []byte) ([]by
 			d.closeLocked()
 			return nil, detachErr
 		}
-		return out, nil
+		return out[:need:need], nil
 	}
 	d.work.beginOperation()
 	err := d.reset(payload, dst, nil)

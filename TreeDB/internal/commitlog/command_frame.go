@@ -4395,7 +4395,7 @@ func (r *Reader) ScanValidatedCommandFrameLSNs(maxWorkers int, onFrame func(lsn 
 				}
 				r.dec = dec
 			}
-			dst := resizeReaderBuffer(&r.scanDecoded, int(rawLen))[:0]
+			dst := resizeReaderBuffer(&r.scanDecoded, commitlogZstdDecodeDstCap(rawLen))[:0]
 			decoded, err := r.dec.DecodeAll(payload[4:], dst)
 			if err != nil || uint32(len(decoded)) != rawLen {
 				slot.err = ErrCorrupt
