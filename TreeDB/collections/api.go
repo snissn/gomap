@@ -26222,6 +26222,9 @@ func (c *Collection) getCurrentPrimaryRootRunEntryLocked(domain *collectionWrite
 }
 
 func (c *Collection) FindByIndex(indexName, value string) ([][]byte, error) {
+	if c != nil && c.RLSEnabled() {
+		return nil, ErrRLSMissingPrincipal
+	}
 	out, _, err := c.findByIndexExact(indexName, value, true, nil, 0)
 	return out, err
 }
@@ -26307,6 +26310,9 @@ func compoundIndexRangeInspectedCap(limit int) int {
 // value. Query values must match the index value type. If indexName does not
 // exist, it returns nil, nil.
 func (c *Collection) FindByIndexValue(indexName string, value any) ([][]byte, error) {
+	if c != nil && c.RLSEnabled() {
+		return nil, ErrRLSMissingPrincipal
+	}
 	out, _, err := c.findByIndexValue(indexName, value, 0)
 	return out, err
 }
@@ -26315,6 +26321,9 @@ func (c *Collection) FindByIndexValue(indexName string, value any) ([][]byte, er
 // document IDs and reports whether additional matches were present. If
 // indexName does not exist, it returns nil, false, nil.
 func (c *Collection) FindByIndexValueLimit(indexName string, value any, maxResults int) ([][]byte, bool, error) {
+	if c != nil && c.RLSEnabled() {
+		return nil, false, ErrRLSMissingPrincipal
+	}
 	if maxResults <= 0 {
 		return nil, false, errors.New("collections: max index results must be positive")
 	}
@@ -26322,6 +26331,9 @@ func (c *Collection) FindByIndexValueLimit(indexName string, value any, maxResul
 }
 
 func (c *Collection) FindByIndexRange(indexName string, opts IndexRangeOptions) ([][]byte, bool, error) {
+	if c != nil && c.RLSEnabled() {
+		return nil, false, ErrRLSMissingPrincipal
+	}
 	if opts.Limit < 0 {
 		return nil, false, errors.New("collections: index range limit cannot be negative")
 	}
@@ -26337,6 +26349,9 @@ func (c *Collection) FindByIndexRange(indexName string, opts IndexRangeOptions) 
 func (c *Collection) FindByCompoundIndexRange(indexName string, opts CompoundIndexRangeOptions) ([][]byte, bool, error) {
 	if c == nil {
 		return nil, false, errCollectionNil
+	}
+	if c.RLSEnabled() {
+		return nil, false, ErrRLSMissingPrincipal
 	}
 	if err := ValidateIndexName(indexName); err != nil {
 		return nil, false, err
@@ -26769,6 +26784,9 @@ func (c *Collection) scanDocumentsByIndexRange(indexName string, opts IndexRange
 }
 
 func (c *Collection) ScanIndexRange(indexName string, opts IndexRangeOptions, fn func(id []byte) (bool, error)) (bool, error) {
+	if c != nil && c.RLSEnabled() {
+		return false, ErrRLSMissingPrincipal
+	}
 	if fn == nil {
 		return false, errors.New("collections: nil index range callback")
 	}

@@ -902,7 +902,7 @@ func (c *Collection) applyFirstMatchingCandidate(ctx context.Context, filter Doc
 		if empty {
 			return false, nil
 		}
-		ids, truncated, err := c.FindByIndexRange(idx.Name, opts)
+		ids, truncated, err := c.findByIndexRange(idx.Name, opts)
 		if err != nil {
 			return false, err
 		}
@@ -1020,7 +1020,7 @@ func (c *Collection) selectCandidateIDsForMultiFilter(ctx context.Context, filte
 		if empty {
 			return nil, nil
 		}
-		ids, truncated, err := c.FindByIndexRange(idx.Name, opts)
+		ids, truncated, err := c.findByIndexRange(idx.Name, opts)
 		if err != nil {
 			return nil, err
 		}

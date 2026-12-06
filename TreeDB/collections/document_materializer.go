@@ -231,17 +231,21 @@ func (v *CollectionReadView) rlsPostOpenUnauthenticated() bool {
 // pinned snapshot and returns the collection's DocumentFormat from the same
 // captured catalog.
 func (v *CollectionReadView) GetIntoWithFormat(documentID []byte, dst []byte) ([]byte, DocumentFormat, bool, error) {
-	if v.rlsPostOpenUnauthenticated() {
-		return dst[:0], "", false, ErrRLSMissingPrincipal
-	}
-	if v == nil || !v.rlsEnforce || v.collection == nil {
+	if v == nil || v.collection == nil {
 		return v.getIntoWithFormatUnchecked(documentID, dst)
+	}
+	policy := v.collection.RLSPolicy()
+	if !policy.Enabled || v.rlsBypass {
+		return v.getIntoWithFormatUnchecked(documentID, dst)
+	}
+	if !v.rlsEnforce {
+		return dst[:0], "", false, ErrRLSMissingPrincipal
 	}
 	out, format, found, err := v.getIntoWithFormatUnchecked(documentID, nil)
 	if err != nil || !found {
 		return dst[:0], format, found, err
 	}
-	allowed, rlsErr := v.collection.CheckRLSRead(v.rlsCtx, v.rlsPrincipal, v.rlsPolicy, out)
+	allowed, rlsErr := v.collection.CheckRLSRead(v.rlsCtx, v.rlsPrincipal, policy, out)
 	if rlsErr != nil {
 		return dst[:0], format, false, rlsErr
 	}
@@ -618,43 +622,46 @@ func (v *CollectionReadView) Close() error {
 // FetchDocumentsByID materializes full documents for ids in input order. Missing
 // documents produce Found=false results without failing the whole fetch.
 func (v *CollectionReadView) FetchDocumentsByID(ids [][]byte, opts DocumentFetchOptions) (DocumentFetchResponse, error) {
-	if v.rlsPostOpenUnauthenticated() {
-		return DocumentFetchResponse{}, ErrRLSMissingPrincipal
-	}
-	if v != nil && v.rlsEnforce && v.collection != nil {
-		resp, err := v.fetchDocumentsByIDUnchecked(ids, opts)
-		if err != nil {
-			return resp, err
-		}
-		for i := range resp.Results {
-			if !resp.Results[i].Found {
-				continue
+	if v != nil && v.collection != nil {
+		policy := v.collection.RLSPolicy()
+		if policy.Enabled && !v.rlsBypass {
+			if !v.rlsEnforce {
+				return DocumentFetchResponse{}, ErrRLSMissingPrincipal
 			}
-			checkDoc := resp.Results[i].Document
-			if len(opts.IncludePaths) > 0 || len(opts.ExcludePaths) > 0 {
-				var found bool
-				checkDoc, _, found, err = v.getIntoWithFormatUnchecked(resp.Results[i].ID, nil)
-				if err != nil {
-					return DocumentFetchResponse{}, err
+			resp, err := v.fetchDocumentsByIDUnchecked(ids, opts)
+			if err != nil {
+				return resp, err
+			}
+			for i := range resp.Results {
+				if !resp.Results[i].Found {
+					continue
 				}
-				if !found {
+				checkDoc := resp.Results[i].Document
+				if len(opts.IncludePaths) > 0 || len(opts.ExcludePaths) > 0 {
+					var found bool
+					checkDoc, _, found, err = v.getIntoWithFormatUnchecked(resp.Results[i].ID, nil)
+					if err != nil {
+						return DocumentFetchResponse{}, err
+					}
+					if !found {
+						resp.Results[i].Found = false
+						resp.Results[i].Document = nil
+						resp.Results[i].RowRef = DocumentRowRef{}
+						continue
+					}
+				}
+				allowed, rlsErr := v.collection.CheckRLSRead(v.rlsCtx, v.rlsPrincipal, policy, checkDoc)
+				if rlsErr != nil {
+					return DocumentFetchResponse{}, rlsErr
+				}
+				if !allowed {
 					resp.Results[i].Found = false
 					resp.Results[i].Document = nil
 					resp.Results[i].RowRef = DocumentRowRef{}
-					continue
 				}
 			}
-			allowed, rlsErr := v.collection.CheckRLSRead(v.rlsCtx, v.rlsPrincipal, v.rlsPolicy, checkDoc)
-			if rlsErr != nil {
-				return DocumentFetchResponse{}, rlsErr
-			}
-			if !allowed {
-				resp.Results[i].Found = false
-				resp.Results[i].Document = nil
-				resp.Results[i].RowRef = DocumentRowRef{}
-			}
+			return resp, nil
 		}
-		return resp, nil
 	}
 	return v.fetchDocumentsByIDUnchecked(ids, opts)
 }

@@ -293,7 +293,7 @@ func (c *Collection) vectorSearchIndexRangeDocumentIDs(filter *VectorIndexRangeF
 	}
 	opts := filter.Range
 	opts.Limit = limit
-	ids, truncated, err := c.FindByIndexRange(filter.IndexName, opts)
+	ids, truncated, err := c.findByIndexRange(filter.IndexName, opts)
 	if err != nil {
 		return nil, false, err
 	}

@@ -179,6 +179,27 @@ func (c *Collection) EvaluateIndexPredicate(ctx context.Context, pred IndexedSca
 	if err := ctx.Err(); err != nil {
 		return SortedDocIDSet{}, err
 	}
+	p, policy, bypassRLS, err := c.ResolveRLSPrincipal(ctx)
+	if err != nil {
+		return SortedDocIDSet{}, err
+	}
+	set, err := c.evaluateIndexPredicateUnchecked(ctx, pred)
+	if err != nil || !policy.Enabled || bypassRLS {
+		return set, err
+	}
+	return c.buildRLSAllowedDocIDSet(ctx, p, policy, &set)
+}
+
+func (c *Collection) evaluateIndexPredicateUnchecked(ctx context.Context, pred IndexedScalarPredicate) (SortedDocIDSet, error) {
+	if c == nil {
+		return SortedDocIDSet{}, errCollectionNil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return SortedDocIDSet{}, err
+	}
 	if c.nativeJSON != nil {
 		return c.evaluateNativeIndexPredicate(ctx, pred)
 	}
@@ -366,18 +387,20 @@ func (v *CollectionReadView) QueryRowsWithIndexes(ctx context.Context, req Index
 		return IndexedRowQueryResult{}, err
 	}
 	var rlsCheck func([]byte) (bool, error)
-	if v.rlsEnforce {
-		rlsCheck = func(rawDoc []byte) (bool, error) {
-			return v.collection.CheckRLSRead(v.rlsCtx, v.rlsPrincipal, v.rlsPolicy, rawDoc)
-		}
-	} else if v.collection.RLSEnabled() {
-		p, policy, bypassRLS, err := v.collection.ResolveRLSPrincipal(ctx)
-		if err != nil {
-			return IndexedRowQueryResult{}, err
-		}
-		if policy.Enabled && !bypassRLS {
+	if policy := v.collection.RLSPolicy(); policy.Enabled && !v.rlsBypass {
+		if v.rlsEnforce {
 			rlsCheck = func(rawDoc []byte) (bool, error) {
-				return v.collection.CheckRLSRead(ctx, p, policy, rawDoc)
+				return v.collection.CheckRLSRead(v.rlsCtx, v.rlsPrincipal, policy, rawDoc)
+			}
+		} else {
+			p, curPolicy, bypassRLS, err := v.collection.ResolveRLSPrincipal(ctx)
+			if err != nil {
+				return IndexedRowQueryResult{}, err
+			}
+			if curPolicy.Enabled && !bypassRLS {
+				rlsCheck = func(rawDoc []byte) (bool, error) {
+					return v.collection.CheckRLSRead(ctx, p, curPolicy, rawDoc)
+				}
 			}
 		}
 	}

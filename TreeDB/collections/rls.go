@@ -975,7 +975,7 @@ func (c *Collection) buildRLSAllowedDocIDSet(ctx context.Context, p Principal, p
 				firstField = idx.Components[0].Field
 			}
 			if firstField == tenantField && idx.ValueType == IndexValueString {
-				set, err := c.EvaluateIndexPredicate(ctx, IndexedScalarPredicate{
+				set, err := c.evaluateIndexPredicateUnchecked(ctx, IndexedScalarPredicate{
 					IndexName: idx.Name,
 					Op:        IndexedPredicateEq,
 					Value:     p.TenantID,

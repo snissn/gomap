@@ -218,7 +218,7 @@ func (c *Collection) findAndModifyBySortIndex(ctx context.Context, format Docume
 				Desc:  req.Sort.Descending,
 				Limit: 1,
 			}
-			truncated, err = c.ScanIndexRange(indexName, opts, func(id []byte) (bool, error) {
+			truncated, _, err = c.scanIndexRange(indexName, opts, func(id []byte) (bool, error) {
 				if err := ctx.Err(); err != nil {
 					return false, err
 				}

@@ -243,7 +243,7 @@ func (c *Collection) CountDocuments(ctx context.Context, filter DocumentFilter, 
 		if empty {
 			return CountResult{}, nil
 		}
-		ids, truncated, err := c.FindByIndexRange(idx.Name, rangeOpts)
+		ids, truncated, err := c.findByIndexRange(idx.Name, rangeOpts)
 		if err != nil {
 			return CountResult{}, err
 		}
@@ -559,7 +559,7 @@ func (c *Collection) Distinct(ctx context.Context, field string, filter Document
 		if empty {
 			return DistinctResult{}, nil
 		}
-		ids, truncated, err := c.FindByIndexRange(idx.Name, rangeOpts)
+		ids, truncated, err := c.findByIndexRange(idx.Name, rangeOpts)
 		if err != nil {
 			return DistinctResult{}, err
 		}
