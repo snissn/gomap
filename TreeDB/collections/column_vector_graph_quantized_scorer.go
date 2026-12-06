@@ -2662,8 +2662,11 @@ type columnVectorGraphSQ4QuantizedScorer struct {
 	scalePayload []byte
 	scales       []float32
 	// query aliases caller-owned scratch (unit-normalized for Cosine; raw for InnerProduct/L2).
-	query    []float32
-	querySum float64
+	query []float32
+	// queryInt8 aliases caller-owned scratch.quantizedQueryHalf for Cosine/InnerProduct.
+	queryInt8 []int8
+	qScale    float64
+	qBias     int64
 }
 
 func (r *columnVectorGraphPhysicalRowReader) prepareSQ4QuantizedScorer(mode columnVectorGraphNativeSearchQueryMode, indexName string, query []float32, queryInvNorm float32, scratch *columnVectorGraphNativeSearchScratch) (columnVectorGraphSQ4QuantizedScorer, error) {
@@ -2741,9 +2744,15 @@ func (r *columnVectorGraphPhysicalRowReader) prepareSQ4QuantizedScorer(mode colu
 		}
 		copy(preparedQuery, query)
 	}
-	var querySum float64
-	for _, v := range preparedQuery {
-		querySum += float64(v)
+	var queryInt8 []int8
+	var qScale float64
+	var qBias int64
+	if r.def.Metric != VectorMetricL2 {
+		queryInt8 = resizeColumnVectorGraphNativeInt8Scratch(scratch.quantizedQueryHalf, r.def.Dimensions)[:r.def.Dimensions]
+		var qSum int64
+		qScale, qSum = vectorops.QuantizeSQ4Int8Query(queryInt8, preparedQuery)
+		scratch.quantizedQueryHalf = queryInt8
+		qBias = 7 * qSum
 	}
 	var scales []float32
 	if quantizedHalfPrecisionHostLittleEndian && len(scalePayload) > 0 && len(scalePayload)%4 == 0 && uintptr(unsafe.Pointer(unsafe.SliceData(scalePayload)))%4 == 0 {
@@ -2759,12 +2768,14 @@ func (r *columnVectorGraphPhysicalRowReader) prepareSQ4QuantizedScorer(mode colu
 		scalePayload: scalePayload,
 		scales:       scales,
 		query:        preparedQuery,
-		querySum:     querySum,
+		queryInt8:    queryInt8,
+		qScale:       qScale,
+		qBias:        qBias,
 	}, nil
 }
 
 func (s *columnVectorGraphSQ4QuantizedScorer) validatePrepared() error {
-	if s == nil || !s.codeRows.Valid() || s.dims <= 0 || s.packedBytes != vectorops.SQ4PackedBytes(s.dims) || len(s.codePayload) != s.codeRows.Rows()*s.packedBytes || len(s.scalePayload) != s.codeRows.Rows()*4 || len(s.query) != s.dims {
+	if s == nil || !s.codeRows.Valid() || s.dims <= 0 || s.packedBytes != vectorops.SQ4PackedBytes(s.dims) || len(s.codePayload) != s.codeRows.Rows()*s.packedBytes || len(s.scalePayload) != s.codeRows.Rows()*4 || len(s.query) != s.dims || (s.metric != VectorMetricL2 && len(s.queryInt8) != s.dims) {
 		return fmt.Errorf("%w: column_graph quantized sq4 scorer is unavailable", ErrVectorIndexSearchUnavailable)
 	}
 	return nil
@@ -2783,7 +2794,8 @@ func (s *columnVectorGraphSQ4QuantizedScorer) scoreSingleRow(row []byte, scale f
 	if s.metric == VectorMetricL2 {
 		score = -vectorops.L2SquaredSQ4Float32(row, s.dims, scale, s.query)
 	} else {
-		score = scale * vectorops.DotSQ4Float32(row, s.dims, s.query, s.querySum)
+		rawDot := vectorops.DotSQ4Int8Query(row, s.queryInt8, s.dims) - s.qBias
+		score = float64(rawDot) * s.qScale * scale
 	}
 	if math.IsNaN(score) || math.IsInf(score, 0) {
 		return 0, false
@@ -2797,8 +2809,15 @@ func (s *columnVectorGraphSQ4QuantizedScorer) scoreBatch4Rows(r0, r1, r2, r3 []b
 		d := vectorops.L2SquaredSQ4Float32Batch4(r0, r1, r2, r3, s.dims, s0, s1, s2, s3, s.query)
 		out = [4]float64{-d[0], -d[1], -d[2], -d[3]}
 	} else {
-		dots := vectorops.DotSQ4Float32Batch4(r0, r1, r2, r3, s.dims, s.query)
-		out = [4]float64{s0 * dots[0], s1 * dots[1], s2 * dots[2], s3 * dots[3]}
+		dots := vectorops.DotSQ4Int8QueryBatch4(r0, r1, r2, r3, s.queryInt8, s.dims)
+		bias := s.qBias
+		qs := s.qScale
+		out = [4]float64{
+			float64(dots[0]-bias) * qs * s0,
+			float64(dots[1]-bias) * qs * s1,
+			float64(dots[2]-bias) * qs * s2,
+			float64(dots[3]-bias) * qs * s3,
+		}
 	}
 	for i := range out {
 		if math.IsNaN(out[i]) || math.IsInf(out[i], 0) {
