@@ -2293,6 +2293,14 @@ func containsNonWindowAggregate(e Expr) bool {
 				return true
 			}
 		}
+	case *resolvedInSubqueryExpr:
+		return containsNonWindowAggregate(n.Child)
+	case *resolvedExistsExpr:
+		for _, oe := range n.OuterExprs {
+			if containsNonWindowAggregate(oe) {
+				return true
+			}
+		}
 	}
 	return false
 }

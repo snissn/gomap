@@ -2775,4 +2775,30 @@ func TestSQLDialect_Round7Regressions(t *testing.T) {
 	if _, err := db.Query(`SELECT id, (SELECT obj.x) FROM r16_json_outer`); !errors.Is(err, tdbsql.ErrUnsupportedSQL) {
 		t.Fatalf("unqualified outer JSON path in scalar subquery: expected ErrUnsupportedSQL, got %v", err)
 	}
+
+	// Round 17: aggregates and windows inside resolved IN subquery predicates (Codex 4816661558, 4816661563).
+	var aggIn bool
+	if err := db.QueryRow(`SELECT COUNT(*) IN (SELECT 2) FROM t_corr_derived`).Scan(&aggIn); err != nil {
+		t.Fatalf("SELECT COUNT(*) IN (SELECT 2): %v", err)
+	}
+	if !aggIn {
+		t.Fatalf("SELECT COUNT(*) IN (SELECT 2) got %v, want true", aggIn)
+	}
+
+	wInRows, err := db.Query(`SELECT ROW_NUMBER() OVER (ORDER BY id) IN (SELECT 1) FROM t_corr_derived ORDER BY id`)
+	if err != nil {
+		t.Fatalf("SELECT ROW_NUMBER() OVER (...) IN (SELECT 1): %v", err)
+	}
+	defer func() { _ = wInRows.Close() }()
+	var wInGot []bool
+	for wInRows.Next() {
+		var b bool
+		if err := wInRows.Scan(&b); err != nil {
+			t.Fatalf("scan window IN: %v", err)
+		}
+		wInGot = append(wInGot, b)
+	}
+	if len(wInGot) != 2 || !wInGot[0] || wInGot[1] {
+		t.Fatalf("SELECT ROW_NUMBER() OVER (...) IN (SELECT 1) got %v, want [true false]", wInGot)
+	}
 }

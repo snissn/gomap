@@ -142,6 +142,29 @@ func (p *windowEvalPlan) rewriteExpr(e Expr) Expr {
 			return n
 		}
 		return &CaseExpr{Operand: op, Whens: whens, Else: el}
+	case *resolvedInSubqueryExpr:
+		ch := p.rewriteExpr(n.Child)
+		if ch == n.Child {
+			return n
+		}
+		cp := *n
+		cp.Child = ch
+		return &cp
+	case *resolvedExistsExpr:
+		changed := false
+		outs := make([]Expr, len(n.OuterExprs))
+		for i, oe := range n.OuterExprs {
+			outs[i] = p.rewriteExpr(oe)
+			if outs[i] != oe {
+				changed = true
+			}
+		}
+		if !changed {
+			return n
+		}
+		cp := *n
+		cp.OuterExprs = outs
+		return &cp
 	default:
 		return e
 	}

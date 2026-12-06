@@ -2282,6 +2282,14 @@ func exprContainsWindow(e Expr) bool {
 		}
 	case *InSubqueryExpr:
 		return exprContainsWindow(n.Child)
+	case *resolvedInSubqueryExpr:
+		return exprContainsWindow(n.Child)
+	case *resolvedExistsExpr:
+		for _, oe := range n.OuterExprs {
+			if exprContainsWindow(oe) {
+				return true
+			}
+		}
 	case *BetweenExpr:
 		return exprContainsWindow(n.Child) || exprContainsWindow(n.Low) || exprContainsWindow(n.High)
 	case *LikeExpr:
