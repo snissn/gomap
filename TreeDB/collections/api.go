@@ -30918,6 +30918,7 @@ const (
 	QuantizedVectorCodecFloat16  = "float16"
 	QuantizedVectorCodecBFloat16 = "bfloat16"
 	QuantizedVectorCodecFP8E4M3  = "fp8_e4m3"
+	QuantizedVectorCodecSQ4      = "sq4"
 )
 
 func normalizeQuantizedVectorIndexDefinitions(def VectorIndexDefinition) ([]QuantizedVectorIndexDefinition, error) {
@@ -30946,7 +30947,7 @@ func normalizeQuantizedVectorIndexDefinitions(def VectorIndexDefinition) ([]Quan
 			q.Codec = QuantizedVectorCodecBFloat16
 		case "fp8":
 			q.Codec = QuantizedVectorCodecFP8E4M3
-		case QuantizedVectorCodecScalarU8, QuantizedVectorCodecFloat16, QuantizedVectorCodecBFloat16, QuantizedVectorCodecFP8E4M3, rabitq.CodecName, brq.CodecName:
+		case QuantizedVectorCodecScalarU8, QuantizedVectorCodecFloat16, QuantizedVectorCodecBFloat16, QuantizedVectorCodecFP8E4M3, QuantizedVectorCodecSQ4, rabitq.CodecName, brq.CodecName:
 		default:
 			return nil, fmt.Errorf("collections: vector index %q quantized index %q codec %q is unsupported", def.Name, q.Name, q.Codec)
 		}
@@ -30974,6 +30975,10 @@ func normalizeQuantizedVectorIndexDefinitions(def VectorIndexDefinition) ([]Quan
 		case QuantizedVectorCodecFP8E4M3:
 			if q.Version != 1 {
 				return nil, fmt.Errorf("collections: vector index %q quantized index %q fp8_e4m3 version=%d is unsupported", def.Name, q.Name, q.Version)
+			}
+		case QuantizedVectorCodecSQ4:
+			if q.Version != 1 {
+				return nil, fmt.Errorf("collections: vector index %q quantized index %q sq4 version=%d is unsupported", def.Name, q.Name, q.Version)
 			}
 		case rabitq.CodecName:
 			if q.Version != rabitq.CodecVersion {

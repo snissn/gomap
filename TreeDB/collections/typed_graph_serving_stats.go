@@ -71,6 +71,9 @@ func columnGraphServingAssetLogicalPayloadBytes(asset columnVectorIndexStateAsse
 			(asset.LogicalType == columnVectorIndexStateLogicalTypeBFloat16Vector && asset.PhysicalEncoding == columnVectorIndexStateEncodingRawBFloat16Vector) {
 			return int64(asset.RowCount) * int64(dimensions) * 2
 		}
+		if asset.LogicalType == columnVectorIndexStateLogicalTypePackedUint4Vector && asset.PhysicalEncoding == columnVectorIndexStateEncodingRawPackedUint4Vector {
+			return int64(asset.RowCount) * int64((dimensions+1)/2)
+		}
 	}
 	// Packed-bit codecs may pad or transform dimensions. Do not report their
 	// logical payload as a byte-vector plane; AssetBytes still reports storage.
