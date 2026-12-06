@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"math/big"
 	"math/bits"
 	"regexp"
 	"regexp/syntax"
@@ -1819,7 +1820,7 @@ func (ce *CompiledExpr) evalFunc(tuple []Value, meta RowMeta, arena *ByteArena, 
 			return Value{}, err
 		}
 		target := strings.ToUpper(strings.TrimSpace(tv.AsStringUnsafe()))
-		return evalCastValue(v, target, arena)
+		return EvalCastValue(v, target, arena)
 
 	case fnArrayLength:
 		if len(ce.args) != 1 {
@@ -2111,8 +2112,18 @@ func (ce *CompiledExpr) evalFunc(tuple []Value, meta RowMeta, arena *ByteArena, 
 	return NullValue(), nil
 }
 
-func evalCastValue(v Value, target string, arena *ByteArena) (Value, error) {
-	switch target {
+// EvalCastValue evaluates a SQL CAST / PostgreSQL :: typecast on v for a
+// normalized uppercase target type (including optional modifiers such as
+// VARCHAR(N), CHAR(N), and NUMERIC(P,S)).
+func EvalCastValue(v Value, target string, arena *ByteArena) (Value, error) {
+	if v.IsNullOrMissing() {
+		return NullValue(), nil
+	}
+	base, mods, err := parseQueryCastTarget(target)
+	if err != nil {
+		return Value{}, err
+	}
+	switch base {
 	case "INT", "INT2", "INT4", "INT8", "INT64", "INTEGER", "SMALLINT", "BIGINT":
 		switch v.Kind {
 		case KindInt64:
@@ -2142,7 +2153,17 @@ func evalCastValue(v Value, target string, arena *ByteArena) (Value, error) {
 		default:
 			return NullValue(), nil
 		}
-	case "FLOAT", "FLOAT4", "FLOAT8", "FLOAT64", "DOUBLE", "DOUBLE PRECISION", "REAL", "NUMERIC", "DECIMAL":
+	case "NUMERIC", "DECIMAL":
+		if len(mods) > 0 {
+			prec := mods[0]
+			scale := 0
+			if len(mods) == 2 {
+				scale = mods[1]
+			}
+			return evalNumericCastValue(v, prec, scale)
+		}
+		fallthrough
+	case "FLOAT", "FLOAT4", "FLOAT8", "FLOAT64", "DOUBLE", "DOUBLE PRECISION", "REAL":
 		switch v.Kind {
 		case KindFloat64:
 			return v, nil
@@ -2165,7 +2186,28 @@ func evalCastValue(v Value, target string, arena *ByteArena) (Value, error) {
 		default:
 			return NullValue(), nil
 		}
-	case "STRING", "TEXT", "VARCHAR", "CHAR", "CHARACTER", "CHARACTER VARYING", "BPCHAR", "NAME":
+	case "VARCHAR", "CHARACTER VARYING":
+		b, err := FormatValueString(v, arena)
+		if err != nil {
+			return Value{}, err
+		}
+		if len(mods) == 1 {
+			b = truncateUTF8Bytes(b, mods[0])
+		}
+		return StringBytesValue(b), nil
+	case "CHAR", "CHARACTER", "BPCHAR":
+		b, err := FormatValueString(v, arena)
+		if err != nil {
+			return Value{}, err
+		}
+		if len(mods) == 1 {
+			b, err = fitFixedCharUTF8Bytes(b, mods[0], arena)
+			if err != nil {
+				return Value{}, err
+			}
+		}
+		return StringBytesValue(b), nil
+	case "STRING", "TEXT", "NAME":
 		b, err := FormatValueString(v, arena)
 		if err != nil {
 			return Value{}, err
@@ -2196,6 +2238,147 @@ func evalCastValue(v Value, target string, arena *ByteArena) (Value, error) {
 	default:
 		return NullValue(), nil
 	}
+}
+
+func parseQueryCastTarget(target string) (string, []int, error) {
+	upper := strings.ToUpper(strings.TrimSpace(target))
+	lp := strings.IndexByte(upper, '(')
+	if lp < 0 {
+		return upper, nil, nil
+	}
+	rp := strings.IndexByte(upper[lp+1:], ')')
+	if rp < 0 {
+		return "", nil, fmt.Errorf("invalid cast target type %q", target)
+	}
+	rp += lp + 1
+	base := strings.TrimSpace(upper[:lp] + upper[rp+1:])
+	modStr := strings.TrimSpace(upper[lp+1 : rp])
+	parts := strings.Split(modStr, ",")
+	mods := make([]int, 0, len(parts))
+	for _, part := range parts {
+		n, err := strconv.Atoi(strings.TrimSpace(part))
+		if err != nil {
+			return "", nil, fmt.Errorf("invalid type modifier %q in %q", part, target)
+		}
+		mods = append(mods, n)
+	}
+	return base, mods, nil
+}
+
+func truncateUTF8Bytes(b []byte, maxRunes int) []byte {
+	if maxRunes <= 0 {
+		return b[:0]
+	}
+	count := 0
+	for i := 0; i < len(b); {
+		if count == maxRunes {
+			return b[:i]
+		}
+		_, size := utf8.DecodeRune(b[i:])
+		i += size
+		count++
+	}
+	return b
+}
+
+func fitFixedCharUTF8Bytes(b []byte, width int, arena *ByteArena) ([]byte, error) {
+	if width <= 0 {
+		return b[:0], nil
+	}
+	count := 0
+	for i := 0; i < len(b); {
+		if count == width {
+			return b[:i], nil
+		}
+		_, size := utf8.DecodeRune(b[i:])
+		i += size
+		count++
+	}
+	if count == width {
+		return b, nil
+	}
+	pad := width - count
+	var out []byte
+	if arena != nil {
+		var err error
+		out, err = arena.Alloc(len(b) + pad)
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		out = make([]byte, len(b)+pad)
+	}
+	copy(out, b)
+	for i := len(b); i < len(out); i++ {
+		out[i] = ' '
+	}
+	return out, nil
+}
+
+func evalNumericCastValue(v Value, precision, scale int) (Value, error) {
+	if precision < 1 || scale < 0 || scale > precision {
+		return Value{}, fmt.Errorf("invalid numeric(%d,%d) precision/scale", precision, scale)
+	}
+	var r *big.Rat
+	switch v.Kind {
+	case KindInt64:
+		r = new(big.Rat).SetInt64(v.I64)
+	case KindUint64:
+		r = new(big.Rat).SetInt(new(big.Int).SetUint64(v.U64))
+	case KindFloat64:
+		if math.IsNaN(v.F64) || math.IsInf(v.F64, 0) {
+			return Value{}, fmt.Errorf("numeric field overflow: %v", v.F64)
+		}
+		s := strconv.FormatFloat(v.F64, 'g', -1, 64)
+		var ok bool
+		r, ok = new(big.Rat).SetString(s)
+		if !ok {
+			return Value{}, fmt.Errorf("invalid input syntax for type numeric: %v", v.F64)
+		}
+	case KindBool:
+		if v.Bool {
+			r = big.NewRat(1, 1)
+		} else {
+			r = big.NewRat(0, 1)
+		}
+	case KindString:
+		s := strings.TrimSpace(v.AsStringUnsafe())
+		var ok bool
+		r, ok = new(big.Rat).SetString(s)
+		if !ok {
+			return Value{}, fmt.Errorf("invalid input syntax for type numeric: %q", v.AsString())
+		}
+	default:
+		return Value{}, fmt.Errorf("cannot cast value of kind %s to numeric", v.Kind)
+	}
+
+	ten := big.NewInt(10)
+	powScale := new(big.Int).Exp(ten, big.NewInt(int64(scale)), nil)
+	scaled := new(big.Rat).Mul(r, new(big.Rat).SetInt(powScale))
+	neg := scaled.Sign() < 0
+	if neg {
+		scaled.Neg(scaled)
+	}
+
+	q, rem := new(big.Int).QuoRem(scaled.Num(), scaled.Denom(), new(big.Int))
+	// Round half away from zero: 2*rem >= denom.
+	twoRem := new(big.Int).Lsh(rem, 1)
+	if twoRem.Cmp(scaled.Denom()) >= 0 {
+		q.Add(q, big.NewInt(1))
+	}
+
+	// Validate precision: rounded scaled integer magnitude must be < 10^precision.
+	limit := new(big.Int).Exp(ten, big.NewInt(int64(precision)), nil)
+	if q.Cmp(limit) >= 0 {
+		return Value{}, fmt.Errorf("numeric field overflow for numeric(%d,%d)", precision, scale)
+	}
+
+	resRat := new(big.Rat).SetFrac(q, powScale)
+	if neg && q.Sign() != 0 {
+		resRat.Neg(resRat)
+	}
+	f, _ := resRat.Float64()
+	return Float64Value(f), nil
 }
 
 func parseJSONParserValue(raw []byte, dt jsonparser.ValueType, arena *ByteArena) (Value, error) {

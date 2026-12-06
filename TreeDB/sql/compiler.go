@@ -3,7 +3,6 @@ package sql
 import (
 	"encoding/json"
 	"fmt"
-	"math"
 	"sort"
 	"strconv"
 	"strings"
@@ -1305,128 +1304,108 @@ func (c *selectCompiler) evalStaticValue(e Expr) (query.Value, error) {
 }
 
 // normalizeCastTargetType maps PostgreSQL and SQL cast target type names onto
-// the canonical TreeDB/query CAST target types ("INT64", "FLOAT64", "TEXT", "BOOL").
+// canonical TreeDB/query CAST target types while preserving and validating
+// type modifiers (VARCHAR(N), CHAR(N), NUMERIC(P,S)).
 func normalizeCastTargetType(raw string) (string, error) {
 	upper := strings.ToUpper(strings.TrimSpace(raw))
-	switch upper {
+	base := upper
+	var mods []int
+	if lp := strings.IndexByte(upper, '('); lp >= 0 {
+		rp := strings.IndexByte(upper[lp+1:], ')')
+		if rp < 0 {
+			return "", fmt.Errorf("%w: malformed cast target type %q", ErrSyntax, raw)
+		}
+		rp += lp + 1
+		base = strings.TrimSpace(upper[:lp] + upper[rp+1:])
+		modStr := strings.TrimSpace(upper[lp+1 : rp])
+		for _, part := range strings.Split(modStr, ",") {
+			n, err := strconv.Atoi(strings.TrimSpace(part))
+			if err != nil {
+				return "", fmt.Errorf("%w: invalid type modifier %q in %q", ErrSyntax, part, raw)
+			}
+			mods = append(mods, n)
+		}
+	}
+
+	switch base {
 	case "INT", "INT2", "INT4", "INT8", "INT64", "INTEGER", "SMALLINT", "BIGINT", "SERIAL", "BIGSERIAL", "SMALLSERIAL":
+		if len(mods) > 0 {
+			return "", fmt.Errorf("%w: type %s does not accept type modifiers", ErrSyntax, base)
+		}
 		return "INT64", nil
-	case "FLOAT", "FLOAT4", "FLOAT8", "FLOAT64", "REAL", "DOUBLE", "DOUBLE PRECISION", "NUMERIC", "DECIMAL":
+	case "NUMERIC", "DECIMAL":
+		if len(mods) == 0 {
+			return "FLOAT64", nil
+		}
+		if len(mods) > 2 {
+			return "", fmt.Errorf("%w: type %s accepts at most 2 modifiers (precision, scale)", ErrSyntax, base)
+		}
+		prec := mods[0]
+		scale := 0
+		if len(mods) == 2 {
+			scale = mods[1]
+		}
+		if prec < 1 || prec > 1000 {
+			return "", fmt.Errorf("%w: NUMERIC precision %d must be between 1 and 1000", ErrSyntax, prec)
+		}
+		if scale < 0 || scale > prec {
+			return "", fmt.Errorf("%w: NUMERIC scale %d must be between 0 and precision %d", ErrSyntax, scale, prec)
+		}
+		return fmt.Sprintf("NUMERIC(%d,%d)", prec, scale), nil
+	case "FLOAT":
+		if len(mods) > 1 {
+			return "", fmt.Errorf("%w: type FLOAT accepts at most 1 precision modifier", ErrSyntax)
+		}
+		if len(mods) == 1 && (mods[0] < 1 || mods[0] > 53) {
+			return "", fmt.Errorf("%w: FLOAT precision %d must be between 1 and 53", ErrSyntax, mods[0])
+		}
 		return "FLOAT64", nil
-	case "TEXT", "STRING", "VARCHAR", "CHAR", "CHARACTER", "CHARACTER VARYING", "BPCHAR", "NAME",
-		"DATE", "TIME", "TIME WITH TIME ZONE", "TIME WITHOUT TIME ZONE",
-		"TIMESTAMP", "TIMESTAMPTZ", "TIMESTAMP WITH TIME ZONE", "TIMESTAMP WITHOUT TIME ZONE",
-		"INTERVAL", "JSON", "JSONB", "UUID":
+	case "FLOAT4", "FLOAT8", "FLOAT64", "REAL", "DOUBLE", "DOUBLE PRECISION":
+		if len(mods) > 0 {
+			return "", fmt.Errorf("%w: type %s does not accept type modifiers", ErrSyntax, base)
+		}
+		return "FLOAT64", nil
+	case "VARCHAR", "CHARACTER VARYING":
+		if len(mods) == 0 {
+			return "TEXT", nil
+		}
+		if len(mods) != 1 || mods[0] < 1 {
+			return "", fmt.Errorf("%w: length for type %s must be at least 1", ErrSyntax, base)
+		}
+		return fmt.Sprintf("VARCHAR(%d)", mods[0]), nil
+	case "CHAR", "CHARACTER", "BPCHAR":
+		if len(mods) == 0 {
+			return "TEXT", nil
+		}
+		if len(mods) != 1 || mods[0] < 1 {
+			return "", fmt.Errorf("%w: length for type %s must be at least 1", ErrSyntax, base)
+		}
+		return fmt.Sprintf("CHAR(%d)", mods[0]), nil
+	case "TIME", "TIME WITH TIME ZONE", "TIME WITHOUT TIME ZONE",
+		"TIMESTAMP", "TIMESTAMPTZ", "TIMESTAMP WITH TIME ZONE", "TIMESTAMP WITHOUT TIME ZONE":
+		if len(mods) > 1 || (len(mods) == 1 && (mods[0] < 0 || mods[0] > 6)) {
+			return "", fmt.Errorf("%w: precision for type %s must be between 0 and 6", ErrSyntax, base)
+		}
+		return "TEXT", nil
+	case "TEXT", "STRING", "NAME", "DATE", "INTERVAL", "JSON", "JSONB", "UUID":
+		if len(mods) > 0 {
+			return "", fmt.Errorf("%w: type %s does not accept type modifiers", ErrSyntax, base)
+		}
 		return "TEXT", nil
 	case "BOOL", "BOOLEAN":
+		if len(mods) > 0 {
+			return "", fmt.Errorf("%w: type %s does not accept type modifiers", ErrSyntax, base)
+		}
 		return "BOOL", nil
 	default:
 		return "", fmt.Errorf("%w: unsupported cast target type %q", ErrUnsupportedSQL, raw)
 	}
 }
 
-// parsePostgresBool parses PostgreSQL boolean text literals (case-insensitive,
-// whitespace-trimmed):
-//   - true:  t, true, y, yes, on, 1
-//   - false: f, false, n, no, off, 0
-func parsePostgresBool(s string) (bool, bool) {
-	switch strings.ToLower(strings.TrimSpace(s)) {
-	case "t", "true", "y", "yes", "on", "1":
-		return true, true
-	case "f", "false", "n", "no", "off", "0":
-		return false, true
-	default:
-		return false, false
-	}
-}
-
 // evalSQLCastValue evaluates a cast of a scalar query.Value to a normalized
-// canonical target type ("INT64", "FLOAT64", "TEXT", "BOOL").
+// canonical target type using the shared TreeDB/query cast evaluator.
 func evalSQLCastValue(v query.Value, normTarget string) (query.Value, error) {
-	if v.IsNullOrMissing() {
-		return query.NullValue(), nil
-	}
-	switch normTarget {
-	case "INT64":
-		switch v.Kind {
-		case query.KindInt64:
-			return v, nil
-		case query.KindUint64:
-			if v.U64 > math.MaxInt64 {
-				return query.Value{}, fmt.Errorf("treedb/sql: value %d out of range for type integer", v.U64)
-			}
-			return query.Int64Value(int64(v.U64)), nil
-		case query.KindFloat64:
-			if math.IsNaN(v.F64) || math.IsInf(v.F64, 0) {
-				return query.Value{}, fmt.Errorf("treedb/sql: value %v out of range for type integer", v.F64)
-			}
-			return query.Int64Value(int64(v.F64)), nil
-		case query.KindBool:
-			if v.Bool {
-				return query.Int64Value(1), nil
-			}
-			return query.Int64Value(0), nil
-		case query.KindString:
-			s := strings.TrimSpace(v.AsString())
-			n, err := strconv.ParseInt(s, 10, 64)
-			if err != nil {
-				return query.Value{}, fmt.Errorf("treedb/sql: invalid input syntax for type integer: %q", v.AsString())
-			}
-			return query.Int64Value(n), nil
-		default:
-			return query.Value{}, fmt.Errorf("treedb/sql: cannot cast value of kind %s to integer", v.Kind)
-		}
-	case "FLOAT64":
-		switch v.Kind {
-		case query.KindFloat64:
-			return v, nil
-		case query.KindInt64:
-			return query.Float64Value(float64(v.I64)), nil
-		case query.KindUint64:
-			return query.Float64Value(float64(v.U64)), nil
-		case query.KindBool:
-			if v.Bool {
-				return query.Float64Value(1), nil
-			}
-			return query.Float64Value(0), nil
-		case query.KindString:
-			s := strings.TrimSpace(v.AsString())
-			f, err := strconv.ParseFloat(s, 64)
-			if err != nil {
-				return query.Value{}, fmt.Errorf("treedb/sql: invalid input syntax for type double precision: %q", v.AsString())
-			}
-			return query.Float64Value(f), nil
-		default:
-			return query.Value{}, fmt.Errorf("treedb/sql: cannot cast value of kind %s to double precision", v.Kind)
-		}
-	case "TEXT":
-		b, err := query.FormatValueString(v, nil)
-		if err != nil {
-			return query.Value{}, err
-		}
-		return query.StringBytesValue(b), nil
-	case "BOOL":
-		switch v.Kind {
-		case query.KindBool:
-			return v, nil
-		case query.KindInt64:
-			return query.BoolValue(v.I64 != 0), nil
-		case query.KindUint64:
-			return query.BoolValue(v.U64 != 0), nil
-		case query.KindFloat64:
-			return query.BoolValue(v.F64 != 0 && !math.IsNaN(v.F64)), nil
-		case query.KindString:
-			b, ok := parsePostgresBool(v.AsString())
-			if !ok {
-				return query.Value{}, fmt.Errorf("treedb/sql: invalid input syntax for type boolean: %q", v.AsString())
-			}
-			return query.BoolValue(b), nil
-		default:
-			return query.Value{}, fmt.Errorf("treedb/sql: cannot cast value of kind %s to boolean", v.Kind)
-		}
-	default:
-		return query.Value{}, fmt.Errorf("%w: unsupported cast target type %q", ErrUnsupportedSQL, normTarget)
-	}
+	return query.EvalCastValue(v, normTarget, nil)
 }
 
 // lowerCastExpr lowers a SQL CastExpr to a TreeDB/query expression. Static
