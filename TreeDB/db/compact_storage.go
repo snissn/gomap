@@ -19,6 +19,7 @@ import (
 	"github.com/snissn/gomap/TreeDB/internal/transactionowner"
 	"github.com/snissn/gomap/TreeDB/internal/valuelog"
 	"github.com/snissn/gomap/TreeDB/page"
+	"github.com/snissn/gomap/TreeDB/pager"
 )
 
 // CompactStorageMode selects how aggressively CompactStorage should reclaim
@@ -1469,7 +1470,7 @@ func (db *DB) compactStorageIndexChunkSlackReclaimable(opts CompactStorageOption
 		return false
 	}
 	replacementChunk := vacuumReplacementChunkSize(db.chunkSize, gen)
-	if replacementChunk <= 0 || db.chunkSize <= replacementChunk {
+	if replacementChunk <= 0 {
 		return false
 	}
 	info, err := os.Stat(filepath.Join(db.dir, indexFileName))
@@ -1495,13 +1496,28 @@ func (db *DB) compactStorageIndexChunkSlackReclaimable(opts CompactStorageOption
 	if estPages < 2 {
 		estPages = 2
 	}
-	targetChunks := (estPages + replacementChunkPages - 1) / replacementChunkPages
+	targetBytes := pager.ExpectedAllocatedSize(estPages, replacementChunk)
+	targetChunks := (uint64(targetBytes) + uint64(replacementChunk) - 1) / uint64(replacementChunk)
 	if targetChunks == 0 {
 		targetChunks = 1
 	}
 	currentChunks := uint64(info.Size()) / uint64(replacementChunk)
 	if currentChunks <= targetChunks+1 {
 		return false
+	}
+	if db.chunkSize <= replacementChunk {
+		// When the current pager chunk size is already <= replacementChunk,
+		// chunk_slack only applies when index.db carries oversized unallocated
+		// trailing chunk padding (for example, a file originally created with
+		// larger chunks such as 4 MiB and reopened at 256 KiB). Expected
+		// adaptive mmap span padding that the replacement pager would recreate
+		// is excluded, and normal allocated-page bloat is governed by
+		// whole_file_slack.
+		allocatedBytes := pager.ExpectedAllocatedSize(report.TotalPages, replacementChunk)
+		allocatedChunks := (uint64(allocatedBytes) + uint64(replacementChunk) - 1) / uint64(replacementChunk)
+		if currentChunks <= allocatedChunks+1 {
+			return false
+		}
 	}
 	if opts.Mode == CompactStorageExhaustive {
 		return true

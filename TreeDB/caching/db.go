@@ -13383,6 +13383,11 @@ func Open(dir string, backend BackendDB, opts Options) (*DB, error) {
 			indexer.Close()
 		}
 	}()
+	const initialAppendOnlyShardCapacity = 16 << 10
+	initialAppendOnlyCap := warmupCap
+	if initialAppendOnlyCap > initialAppendOnlyShardCapacity {
+		initialAppendOnlyCap = initialAppendOnlyShardCapacity
+	}
 	mutableShards := make([]memShard, shardCount)
 	appendOnlyEstimate := appendOnlyEstimatedBytesPerEntryDefault
 	for i := range mutableShards {
@@ -13391,7 +13396,7 @@ func Open(dir string, backend BackendDB, opts Options) (*DB, error) {
 			continue
 		}
 		if mode == memtable.ModeAppendOnly {
-			mutableShards[i] = memShard{mem: memtable.NewAppendOnlyWithCapacityHint(warmupCap, appendOnlyEstimate)}
+			mutableShards[i] = memShard{mem: memtable.NewAppendOnlyWithCapacityHint(initialAppendOnlyCap, appendOnlyEstimate)}
 			continue
 		}
 		mt, err := memtable.NewWithCapacityModeAndIndexer(warmupCap, mode, indexer)
@@ -16385,15 +16390,36 @@ func (db *DB) startVlogWriter(l *lane) {
 	if l == nil {
 		return
 	}
-	l.vlogCh = make(chan vlogWriteRequest, vlogWriteBuffer)
-	l.vlogDictBytes = make(map[uint64][]byte)
+	l.vlogWriterMu.Lock()
+	l.vlogWriterEnabled = true
+	l.vlogWriterMu.Unlock()
 	db.startVlogDictPreparer(l)
+}
+
+func (db *DB) ensureVlogWriter(l *lane) chan vlogWriteRequest {
+	if l == nil {
+		return nil
+	}
+	if l.vlogWriterStarted.Load() {
+		return l.vlogCh
+	}
+	l.vlogWriterMu.Lock()
+	defer l.vlogWriterMu.Unlock()
+	if l.vlogWriterStarted.Load() {
+		return l.vlogCh
+	}
+	if l.vlogWriterClosed || !l.vlogWriterEnabled {
+		return nil
+	}
+	l.vlogCh = make(chan vlogWriteRequest, vlogWriteBuffer)
 	workers := db.vlogWriteWorkerCount()
 	l.vlogWorkers = workers
 	for i := 0; i < workers; i++ {
 		db.wg.Add(1)
 		go db.vlogWriteLoop(l)
 	}
+	l.vlogWriterStarted.Store(true)
+	return l.vlogCh
 }
 
 func (db *DB) vlogWriteWorkerCount() int {
@@ -16459,14 +16485,15 @@ func (db *DB) startVlogDictPreparerWithMaxWorkers(l *lane, maxWorkers int) {
 	if maxWorkers <= 1 {
 		return
 	}
+	l.vlogPrepMu.Lock()
 	l.vlogPrepWorkers = 0
 	l.vlogPrepMaxWorkers = maxWorkers
-	l.vlogPrepCh = make(chan vlogDictPrepareTask, vlogDictPrepBuffer)
+	l.vlogPrepMu.Unlock()
 }
 
-func (db *DB) ensureVlogDictPrepWorkers(l *lane, wanted int) {
-	if l == nil || l.vlogPrepCh == nil || l.vlogPrepMaxWorkers <= 1 {
-		return
+func (db *DB) ensureVlogDictPrepWorkers(l *lane, wanted int) chan vlogDictPrepareTask {
+	if l == nil || l.vlogPrepMaxWorkers <= 1 {
+		return nil
 	}
 	if wanted <= 0 {
 		wanted = 1
@@ -16475,17 +16502,26 @@ func (db *DB) ensureVlogDictPrepWorkers(l *lane, wanted int) {
 		wanted = l.vlogPrepMaxWorkers
 	}
 	l.vlogPrepMu.Lock()
+	if l.vlogPrepClosed {
+		l.vlogPrepMu.Unlock()
+		return nil
+	}
+	if l.vlogPrepCh == nil {
+		l.vlogPrepCh = make(chan vlogDictPrepareTask, vlogDictPrepBuffer)
+	}
+	prepCh := l.vlogPrepCh
 	start := l.vlogPrepWorkers
 	if start >= wanted {
 		l.vlogPrepMu.Unlock()
-		return
+		return prepCh
 	}
 	l.vlogPrepWorkers = wanted
-	l.vlogPrepMu.Unlock()
 	for i := start; i < wanted; i++ {
 		db.wg.Add(1)
 		go db.vlogDictPrepareLoop(l)
 	}
+	l.vlogPrepMu.Unlock()
+	return prepCh
 }
 
 func (db *DB) vlogDictPrepareLoop(l *lane) {
@@ -18069,7 +18105,7 @@ func (db *DB) valueLogKeepPolicy() (ioNsPerStoredByte, encodeNsPerRawByte, safet
 }
 
 func (db *DB) shouldUseVlogDictPrepWorkers(l *lane, frameCount, rawPayloadBytes int) bool {
-	if l == nil || l.vlogPrepCh == nil || l.vlogPrepMaxWorkers < 2 {
+	if l == nil || l.vlogPrepMaxWorkers < 2 {
 		return false
 	}
 	if frameCount <= 0 {
@@ -18088,7 +18124,7 @@ func (db *DB) shouldUseVlogDictPrepWorkers(l *lane, frameCount, rawPayloadBytes 
 }
 
 func (db *DB) shouldQueueValueLogOne(l *lane, dictID uint64, valueLen int, durability journalDurability, writeMode vlogCompressionWriteMode, wallStart time.Time) bool {
-	if l == nil || l.vlogCh == nil {
+	if l == nil || !l.vlogWriterEnabled {
 		return false
 	}
 	if durability == journalDurabilitySync {
@@ -18120,7 +18156,7 @@ func (db *DB) shouldQueueValueLogOne(l *lane, dictID uint64, valueLen int, durab
 	if l.vlogQueueing.Load() {
 		return true
 	}
-	if len(l.vlogCh) > 0 {
+	if l.vlogWriterStarted.Load() && len(l.vlogCh) > 0 {
 		return true
 	}
 	return false
@@ -18225,7 +18261,12 @@ func (db *DB) prepareAppendFrames(
 	if rawPayloadBytes >= 1<<20 {
 		wantedWorkers++
 	}
-	db.ensureVlogDictPrepWorkers(l, wantedWorkers)
+	prepCh := db.ensureVlogDictPrepWorkers(l, wantedWorkers)
+	if prepCh == nil {
+		releasePreparedDictFrames(prepared)
+		putVlogPreparedFrames(prepared)
+		return nil, time.Since(prepStart).Nanoseconds(), errWALClosed
+	}
 	// Parallel prep frames can execute across multiple goroutines, so summing
 	// per-frame encode times would overcount relative to write-path wall time.
 	// Leave encodeNs unset for worker-prepared frames to avoid poisoning
@@ -18242,7 +18283,7 @@ func (db *DB) prepareAppendFrames(
 			select {
 			case res := <-results:
 				return res
-			case task := <-l.vlogPrepCh:
+			case task := <-prepCh:
 				// A worker may observe close immediately before a sender wins the
 				// channel race. Complete such stranded work here as closed.
 				db.publishVlogDictPrepareResult(task, vlogDictPrepareResult{
@@ -18276,7 +18317,7 @@ func (db *DB) prepareAppendFrames(
 			out:              results,
 		}
 		select {
-		case l.vlogPrepCh <- task:
+		case prepCh <- task:
 			submitted++
 		case <-db.closeCh:
 			// Submitted workers still reference records owned by the caller. Drain
@@ -19690,12 +19731,18 @@ func (db *DB) appendValueLogOneInternal(l *lane, dictID uint64, dict []byte, rid
 			enqueuedAt:       time.Now(),
 			ack:              ack,
 		}
-		select {
-		case l.vlogCh <- req:
-			observeLaneVlogQueueEnqueue(l, len(l.vlogCh))
-		case <-db.closeCh:
+		vlogCh := db.ensureVlogWriter(l)
+		if vlogCh == nil {
 			ack.err = errWALClosed
 			ack.wg.Done()
+		} else {
+			select {
+			case vlogCh <- req:
+				observeLaneVlogQueueEnqueue(l, len(vlogCh))
+			case <-db.closeCh:
+				ack.err = errWALClosed
+				ack.wg.Done()
+			}
 		}
 
 		ack.wg.Wait()
@@ -27699,6 +27746,24 @@ func (db *DB) Close() error {
 	}
 
 	close(db.closeCh)
+	closeLaneWorkers := func(l *lane) {
+		if l == nil {
+			return
+		}
+		l.vlogWriterMu.Lock()
+		l.vlogWriterClosed = true
+		l.vlogWriterMu.Unlock()
+		l.vlogPrepMu.Lock()
+		l.vlogPrepClosed = true
+		l.vlogPrepMu.Unlock()
+	}
+	for i := range db.lanes {
+		closeLaneWorkers(&db.lanes[i])
+	}
+	for _, l := range db.nativeRootValueLogAppendAuxLanesSnapshot() {
+		closeLaneWorkers(l)
+	}
+	closeLaneWorkers(&db.leafLog)
 	if writeMuHeld {
 		db.writeMu.Unlock()
 	}

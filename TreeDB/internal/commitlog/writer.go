@@ -34,17 +34,27 @@ const (
 	pendingAppendBatchInitialPayload = 64 << 10
 	pendingAppendBatchMaxPayload     = defaultBufferSize - segmentHeaderSize
 	fixedWALBufioSize                = 4096
+	initialStreamBufioSize           = 64 << 10
 )
 
 var syncDirFn = syncDir
 
 var (
-	writerBufio4MPool  sync.Pool
-	writerBufio16MPool sync.Pool
+	writerBufio64KPool  sync.Pool
+	writerBufio256KPool sync.Pool
+	writerBufio1MPool   sync.Pool
+	writerBufio4MPool   sync.Pool
+	writerBufio16MPool  sync.Pool
 )
 
 func writerBufioPoolForSize(size int) *sync.Pool {
 	switch size {
+	case 64 << 10:
+		return &writerBufio64KPool
+	case 256 << 10:
+		return &writerBufio256KPool
+	case 1 << 20:
+		return &writerBufio1MPool
 	case defaultBufferSize:
 		return &writerBufio4MPool
 	case 16 << 20:
@@ -52,6 +62,29 @@ func writerBufioPoolForSize(size int) *sync.Pool {
 	default:
 		return nil
 	}
+}
+
+func initialStreamBufioSizeFor(configured int) int {
+	if configured <= 0 || configured <= initialStreamBufioSize {
+		return configured
+	}
+	return initialStreamBufioSize
+}
+
+func nextStreamBufioSize(cur, need, configured int) int {
+	if configured <= cur {
+		return configured
+	}
+	target := cur * 4
+	if need > target {
+		target = need
+	}
+	for _, tier := range [...]int{64 << 10, 256 << 10, 1 << 20, defaultBufferSize, 16 << 20} {
+		if tier >= target && tier <= configured {
+			return tier
+		}
+	}
+	return configured
 }
 
 func acquireWriterBufio(sink io.Writer, size int) (*bufio.Writer, int) {
@@ -179,6 +212,7 @@ type Writer struct {
 	bw                     *bufio.Writer
 	bwPooledSize           int
 	bwConfiguredSize       int
+	streamWrittenBytes     int64
 	fileSink               writerFileSink
 	scratch                []byte
 	encScratch             []byte
@@ -410,7 +444,7 @@ func NewWriterWithOptions(path string, opts Options) (*Writer, error) {
 		// multi-MiB bufio.Writer unless rotating to a stream segment.
 		w.bw = bufio.NewWriterSize(&w.fileSink, fixedWALBufioSize)
 	} else {
-		w.bw, w.bwPooledSize = acquireWriterBufio(&w.fileSink, configuredBufSize)
+		w.bw, w.bwPooledSize = acquireWriterBufio(&w.fileSink, initialStreamBufioSizeFor(configuredBufSize))
 	}
 	w.commandBuf = commandBuf
 	w.commandBufLimit = commandBufLimit
@@ -657,7 +691,7 @@ func (w *Writer) BufferStats() WriterBufferStats {
 	}
 	if w.bw != nil {
 		stats.BufferedWriterSize = w.bw.Size()
-		if w.fixed != nil && w.bwConfiguredSize > stats.BufferedWriterSize {
+		if w.bwConfiguredSize > stats.BufferedWriterSize {
 			stats.BufferedWriterSize = w.bwConfiguredSize
 		}
 		stats.BufferedWriterBufferedBytes = w.bw.Buffered()
@@ -967,11 +1001,43 @@ func (w *Writer) rotateToWithSyncObservedAhead(path string, syncCurrent bool, ro
 }
 
 func (w *Writer) resetBufioForContainer() {
-	if w.fixed == nil && w.bwConfiguredSize > 0 && (w.bw == nil || w.bw.Size() < w.bwConfiguredSize) {
-		w.bw, w.bwPooledSize = acquireWriterBufio(&w.fileSink, w.bwConfiguredSize)
-		return
+	w.streamWrittenBytes = 0
+	if w.fixed == nil && w.bwConfiguredSize > 0 {
+		minSize := initialStreamBufioSizeFor(w.bwConfiguredSize)
+		if w.bw == nil || w.bw.Size() < minSize {
+			if w.bw != nil && w.bwPooledSize > 0 {
+				releaseWriterBufio(w.bw, w.bwPooledSize)
+			}
+			w.bw, w.bwPooledSize = acquireWriterBufio(&w.fileSink, minSize)
+			return
+		}
 	}
 	w.bw.Reset(&w.fileSink)
+}
+
+func (w *Writer) ensureStreamBufioCapacity(incomingBytes int) error {
+	if w.fixed != nil || w.bw == nil || w.bwConfiguredSize <= 0 {
+		return nil
+	}
+	cur := w.bw.Size()
+	if cur >= w.bwConfiguredSize {
+		return nil
+	}
+	if w.bw.Buffered()+incomingBytes <= cur && w.streamWrittenBytes+int64(incomingBytes) < int64(cur)*4 {
+		return nil
+	}
+	next := nextStreamBufioSize(cur, incomingBytes, w.bwConfiguredSize)
+	if next <= cur {
+		return nil
+	}
+	if err := w.bw.Flush(); err != nil {
+		return err
+	}
+	if w.bwPooledSize > 0 {
+		releaseWriterBufio(w.bw, w.bwPooledSize)
+	}
+	w.bw, w.bwPooledSize = acquireWriterBufio(&w.fileSink, next)
+	return nil
 }
 
 func (w *Writer) closeRotatedResource(file *os.File) error {
@@ -1684,9 +1750,13 @@ func (w *Writer) AppendRawKVSingleCommandDirect(lsn, baseAppliedLSN uint64, op R
 	frame = frame[:size]
 	binary.LittleEndian.PutUint32(buf[0:4], uint32(size))
 	binary.LittleEndian.PutUint32(buf[4:8], crc.Checksum(frame))
+	if err := w.ensureStreamBufioCapacity(total); err != nil {
+		return err
+	}
 	if _, err := w.bw.Write(buf); err != nil {
 		return err
 	}
+	w.streamWrittenBytes += int64(total)
 	w.size += int64(total)
 	return nil
 }
@@ -1743,9 +1813,13 @@ func (w *Writer) appendRawKVPointCommandDirectTrustedSizedWithRevision(lsn, base
 		}
 		binary.LittleEndian.PutUint32(buf[0:4], uint32(size))
 		binary.LittleEndian.PutUint32(buf[4:8], crc.Checksum(frame))
+		if err := w.ensureStreamBufioCapacity(total); err != nil {
+			return err
+		}
 		if _, err := w.bw.Write(buf); err != nil {
 			return err
 		}
+		w.streamWrittenBytes += int64(total)
 		w.size += int64(total)
 		return nil
 	}
@@ -1957,12 +2031,16 @@ func (w *Writer) appendRawKVBatchPayloadCommandDirect(lsn, baseAppliedLSN uint64
 		w.size += int64(segmentHeaderSize + size)
 		return nil
 	}
+	if err := w.ensureStreamBufioCapacity(segmentHeaderSize + size); err != nil {
+		return err
+	}
 	if _, err := w.bw.Write(prefix[:]); err != nil {
 		return err
 	}
 	if _, err := w.bw.Write(payload); err != nil {
 		return err
 	}
+	w.streamWrittenBytes += int64(segmentHeaderSize + size)
 	w.size += int64(segmentHeaderSize + size)
 	return nil
 }
@@ -2086,12 +2164,16 @@ func (w *Writer) appendCommandPayloadDirectTrusted(lsn, baseAppliedLSN uint64, k
 		w.size += int64(segmentHeaderSize + size)
 		return nil
 	}
+	if err := w.ensureStreamBufioCapacity(segmentHeaderSize + size); err != nil {
+		return err
+	}
 	if _, err := w.bw.Write(prefix[:]); err != nil {
 		return err
 	}
 	if _, err := w.bw.Write(payload); err != nil {
 		return err
 	}
+	w.streamWrittenBytes += int64(segmentHeaderSize + size)
 	w.size += int64(segmentHeaderSize + size)
 	return nil
 }
@@ -2376,6 +2458,9 @@ func (w *Writer) writeSegment(payload []byte) error {
 		return nil
 	}
 
+	if err := w.ensureStreamBufioCapacity(segmentHeaderSize + storedLen); err != nil {
+		return err
+	}
 	if _, err := w.bw.Write(header); err != nil {
 		return err
 	}
@@ -2387,6 +2472,7 @@ func (w *Writer) writeSegment(payload []byte) error {
 	if _, err := w.bw.Write(stored); err != nil {
 		return err
 	}
+	w.streamWrittenBytes += int64(segmentHeaderSize) + int64(storedLen)
 	w.size += int64(segmentHeaderSize) + int64(storedLen)
 	return nil
 }
@@ -2436,12 +2522,16 @@ func (w *Writer) writeRawSegmentWithChecksumNoPending(payload []byte, wantCRC ui
 		return nil
 	}
 
+	if err := w.ensureStreamBufioCapacity(segmentHeaderSize + storedLen); err != nil {
+		return err
+	}
 	if _, err := w.bw.Write(header); err != nil {
 		return err
 	}
 	if _, err := w.bw.Write(payload); err != nil {
 		return err
 	}
+	w.streamWrittenBytes += int64(segmentHeaderSize) + int64(storedLen)
 	w.size += int64(segmentHeaderSize) + int64(storedLen)
 	return nil
 }

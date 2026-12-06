@@ -323,44 +323,60 @@ func (g *Growth) stepLockedAtCount(p *Pager, w *iterator.OrdinalScanWork, r, b u
 			g.mapped = g.oldChunks
 			g.phase++
 		case 7:
+			maxSpan := 1
+			if !p.memoryOnly {
+				maxSpan = maxMmapSpanChunks(p.chunkSize)
+			}
 			for g.mapped < g.totalChunks {
+				span := g.totalChunks - g.mapped
+				if span > maxSpan {
+					span = maxSpan
+				}
 				traffic := uint64(2048)
 				if p.memoryOnly {
 					traffic += 2 * uint64(p.chunkSize)
 				} else if p.mmapPopulate {
-					traffic += uint64(p.chunkSize)
+					traffic += uint64(span) * uint64(p.chunkSize)
 				}
 				if ok, e := pagerReserve(w, 3, traffic); !ok || e != nil {
 					return false, e
 				}
-				var c []byte
-				var mapping mappingOwner
-				var e error
 				if p.memoryOnly {
-					c = make([]byte, p.chunkSize)
+					c := make([]byte, p.chunkSize)
+					g.primary[g.mapped] = c
+					g.mappings[g.mapped] = mappingOwner{}
+					g.atomicView[g.mapped] = c
+					g.mapped++
 				} else {
+					var mapping mappingOwner
+					var e error
 					p.mu.Unlock()
 					p.mu.RLock()
 					if !g.valid(p) {
 						e = ErrGrowthStale
 					} else {
-						mapping, e = mapConstructor(p.file.Fd(), int64(g.mapped)*p.chunkSize, int(p.chunkSize), p.mmapPopulate, false)
-						c = mapping.data
+						mapping, e = mapConstructor(p.file.Fd(), int64(g.mapped)*p.chunkSize, int(int64(span)*p.chunkSize), p.mmapPopulate, false)
 						if e == nil {
-							madviseChunk(c)
+							madviseChunk(mapping.data)
 						}
 					}
 					p.mu.RUnlock()
 					p.mu.Lock()
+					if e != nil {
+						g.failure = e
+						return g.finishFailure(w)
+					}
+					g.mappings[g.mapped] = mapping
+					for k := 0; k < span; k++ {
+						c := mapping.data[int64(k)*p.chunkSize : int64(k+1)*p.chunkSize]
+						g.primary[g.mapped+k] = c
+						g.atomicView[g.mapped+k] = c
+						if k > 0 {
+							g.mappings[g.mapped+k] = mappingOwner{subchunk: true}
+						}
+					}
+					g.mapped += span
 				}
-				if e != nil {
-					g.failure = e
-					return g.finishFailure(w)
-				}
-				g.primary[g.mapped] = c
-				g.mappings[g.mapped] = mapping
-				g.atomicView[g.mapped] = c
-				g.mapped++
 				if !g.valid(p) {
 					g.failure = ErrGrowthStale
 					return g.finishFailure(w)
@@ -423,6 +439,12 @@ func (g *Growth) capture(p *Pager) error {
 			return fmt.Errorf("pager: pregrowth size overflow")
 		}
 		target += p.chunkSize
+	}
+	if !p.memoryOnly && target > capacity && capacity >= adaptiveMmapSpanTargetBytes && maxMmapSpanChunks(p.chunkSize) > 1 {
+		if target > math.MaxInt64-(adaptiveMmapSpanTargetBytes-1) {
+			return fmt.Errorf("pager: growth size overflow")
+		}
+		target = ((target + adaptiveMmapSpanTargetBytes - 1) / adaptiveMmapSpanTargetBytes) * adaptiveMmapSpanTargetBytes
 	}
 	g.owner = weak.Make(p)
 	g.source = weak.Make(p.atomicChunks.Load())
@@ -548,7 +570,11 @@ func (g *Growth) Cancel(w *iterator.OrdinalScanWork) (bool, error) {
 		control := 2*uint64(unsafe.Sizeof(mappingOwner{})) + 128
 		if c != nil && !g.memoryOnly {
 			m := &g.mappings[i]
-			if m.issued {
+			if m.subchunk {
+				if ok, e := pagerReserve(w, 1, control); !ok || e != nil {
+					return false, e
+				}
+			} else if m.issued {
 				amount := uint64(m.remaining())
 				if w != nil {
 					available := uint64(0)

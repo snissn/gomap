@@ -906,6 +906,9 @@ func runBackgroundStorageCompactionAdmission(t *testing.T, profile treedb.Profil
 
 	dir := t.TempDir()
 	opts := treedb.OptionsFor(profile, dir)
+	// Explicitly size index chunks to 4 MiB so the small fixture seeds
+	// deterministic index chunk_slack debt for background compaction admission.
+	opts.ChunkSize = 4 << 20
 	opts.WALMaxSegmentBytes = 64 << 10
 	opts.KeepRecent = 1
 	opts.IndexOuterLeavesInValueLog = true

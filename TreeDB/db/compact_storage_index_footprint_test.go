@@ -1178,3 +1178,89 @@ func TestStableResourceDependencyObservationMapsStagedOuterLeafManifestPath(t *t
 		t.Fatalf("observation paths=%v want [%q]", paths, publishedPath)
 	}
 }
+
+func TestCompactStorageAdaptiveMmapChunkSlackConverges(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("online index vacuum is unsupported on windows")
+	}
+
+	dir := t.TempDir()
+	opts := Options{
+		Dir:                           dir,
+		ChunkSize:                     defaultChunkSize,
+		IndexOuterLeavesInValueLog:    false,
+		BackgroundIndexVacuumInterval: -1,
+		DisableBackgroundPrune:        true,
+		LeafPrefixCompression:         true,
+	}
+	d, err := Open(opts)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer closeNoErr(t, d)
+
+	// Populate ~18,000 inline 220-byte values so the logical index crosses 4 MiB
+	// and adaptive mmap span coalescing rounds index.db up to 8 MiB.
+	const numKeys = 18000
+	val := bytes.Repeat([]byte("v"), 220)
+	for base := 0; base < numKeys; base += 1000 {
+		b := d.NewBatch()
+		for i := base; i < base+1000 && i < numKeys; i++ {
+			if err := b.Set([]byte(fmt.Sprintf("k-%06d", i)), val); err != nil {
+				_ = b.Close()
+				t.Fatalf("Set(%d): %v", i, err)
+			}
+		}
+		if err := b.WriteSync(); err != nil {
+			_ = b.Close()
+			t.Fatalf("WriteSync(%d): %v", base, err)
+		}
+		_ = b.Close()
+	}
+	if err := d.Checkpoint(); err != nil {
+		t.Fatalf("Checkpoint: %v", err)
+	}
+
+	infoBefore, err := os.Stat(filepath.Join(dir, indexFileName))
+	if err != nil {
+		t.Fatalf("stat before: %v", err)
+	}
+	if infoBefore.Size() < 8<<20 {
+		t.Fatalf("expected adaptive mmap growth to reach >= 8 MiB, got %d bytes", infoBefore.Size())
+	}
+
+	// First CompactStorage (Full) must converge without leaving chunk_slack debt.
+	stats1, err := d.CompactStorage(context.Background(), CompactStorageOptions{})
+	if err != nil {
+		t.Fatalf("CompactStorage #1: %v", err)
+	}
+	if stats1.RemainingDebt.IndexVacuumReason == "chunk_slack" {
+		t.Fatalf("CompactStorage #1 left chunk_slack debt: %+v", stats1.RemainingDebt)
+	}
+
+	// Plan (Full and Exhaustive) must not report chunk_slack for expected
+	// adaptive mmap span padding that vacuum would recreate.
+	for _, mode := range []CompactStorageMode{CompactStorageFull, CompactStorageExhaustive} {
+		plan, err := d.CompactStoragePlan(context.Background(), CompactStorageOptions{Mode: mode})
+		if err != nil {
+			t.Fatalf("CompactStoragePlan(%q): %v", mode, err)
+		}
+		if plan.RemainingDebt.IndexVacuumReason == "chunk_slack" {
+			t.Fatalf("CompactStoragePlan(%q) reported chunk_slack for adaptive mmap padding: %+v", mode, plan.RemainingDebt)
+		}
+	}
+
+	// Second CompactStorage (Full) must be a no-op for index vacuum rather than
+	// repeatedly rebuilding an unchanged 8 MiB index.
+	stats2, err := d.CompactStorage(context.Background(), CompactStorageOptions{})
+	if err != nil {
+		t.Fatalf("CompactStorage #2: %v", err)
+	}
+	phase2 := compactStorageIndexVacuumPhase(t, stats2)
+	if phase2.Required || phase2.Status != CompactStoragePhaseStatusNotRequired {
+		t.Fatalf("CompactStorage #2 unexpectedly re-vacuumed unchanged index: phase=%+v", phase2)
+	}
+	if stats2.RemainingDebt.IndexVacuumRequired || stats2.RemainingDebt.IndexVacuumReason == "chunk_slack" {
+		t.Fatalf("CompactStorage #2 reported residual index debt: %+v", stats2.RemainingDebt)
+	}
+}

@@ -19,6 +19,9 @@ import (
 func openIndexBloatTestDB(tb testing.TB, profile treedb.Profile, dir string) (*backenddb.DB, func() error) {
 	tb.Helper()
 	opts := treedb.OptionsFor(profile, dir)
+	// Explicitly allocate 4 MiB index chunks so this chunk-slack bloat fixture
+	// creates >2x index.db bloat over the compacted fresh baseline.
+	opts.ChunkSize = 4 << 20
 	opts.IndexOuterLeavesInValueLog = true
 	opts.BackgroundIndexVacuumInterval = -1
 	opts.BackgroundCheckpointInterval = -1
