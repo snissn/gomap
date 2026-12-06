@@ -3105,6 +3105,7 @@ func (db *DB) installCompactStorageLeafPageLog(opts CompactStorageOptions) (*rew
 	ridAlloc := newRewriteRIDAllocator(nextRID, opts.ReserveRIDs)
 	newWriter := func(startSeq uint32) *rewriteWriter {
 		w := newRewriteWriter(ValueLogDirPath(db.dir), 0, 0, 0, db.valueLogIdentityPins)
+		w.cipher = db.frameCipher
 		w.ConfigureLeafLog(LeafLogDirPath(db.dir), rewriteLeafLogLaneID, startSeq)
 		w.ridAlloc = ridAlloc
 		w.blockCompression = db.valueLogCompression != ValueLogCompressionOff

@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/snissn/gomap/TreeDB/internal/commitlog"
+	"github.com/snissn/gomap/TreeDB/internal/crypto"
 )
 
 type commandWALStatsSummary struct {
@@ -453,7 +454,7 @@ func (db *DB) cachedCommandWALStatsSummary() (commandWALStatsSummary, error) {
 	db.commandWALStatsMu.Lock()
 	defer db.commandWALStatsMu.Unlock()
 
-	summary, err := summarizeCommandWALStats(db.dir, db.walMaxSegmentBytes)
+	summary, err := summarizeCommandWALStatsWithCipher(db.dir, db.walMaxSegmentBytes, db.frameCipher)
 	if err != nil {
 		return commandWALStatsSummary{}, err
 	}
@@ -464,6 +465,10 @@ func (db *DB) cachedCommandWALStatsSummary() (commandWALStatsSummary, error) {
 }
 
 func summarizeCommandWALStats(dir string, maxSegmentBytes int64) (commandWALStatsSummary, error) {
+	return summarizeCommandWALStatsWithCipher(dir, maxSegmentBytes, nil)
+}
+
+func summarizeCommandWALStatsWithCipher(dir string, maxSegmentBytes int64, cipher *crypto.FrameCipher) (commandWALStatsSummary, error) {
 	segments, err := listWALSegments(dir)
 	if err != nil {
 		return commandWALStatsSummary{}, err
@@ -490,7 +495,7 @@ func summarizeCommandWALStats(dir string, maxSegmentBytes int64) (commandWALStat
 		if seg.size == 0 {
 			continue
 		}
-		typed, frames, maxLSN, err := summarizeCommandWALSegment(seg.path, maxSegmentBytes, active)
+		typed, frames, maxLSN, err := summarizeCommandWALSegmentWithCipher(seg.path, maxSegmentBytes, active, cipher, uint32(seg.lane), uint32(seg.seq))
 		if err != nil {
 			return summary, err
 		}
@@ -507,7 +512,16 @@ func summarizeCommandWALStats(dir string, maxSegmentBytes int64) (commandWALStat
 }
 
 func summarizeCommandWALSegment(path string, maxSegmentBytes int64, allowTerminalTail bool) (typed bool, frames uint64, maxLSN uint64, err error) {
-	reader, err := commitlog.NewReaderWithOptions(path, commitlog.Options{MaxSegmentSize: commitlog.EffectiveMaxFrameSize(maxSegmentBytes)})
+	return summarizeCommandWALSegmentWithCipher(path, maxSegmentBytes, allowTerminalTail, nil, 0, 0)
+}
+
+func summarizeCommandWALSegmentWithCipher(path string, maxSegmentBytes int64, allowTerminalTail bool, cipher *crypto.FrameCipher, laneID, segmentID uint32) (typed bool, frames uint64, maxLSN uint64, err error) {
+	reader, err := commitlog.NewReaderWithOptions(path, commitlog.Options{
+		MaxSegmentSize: commitlog.EffectiveMaxFrameSize(maxSegmentBytes),
+		Cipher:         cipher,
+		LaneID:         laneID,
+		SegmentID:      segmentID,
+	})
 	if err != nil {
 		return false, 0, 0, err
 	}

@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+
+	"github.com/snissn/gomap/TreeDB/internal/crypto"
 	"strings"
 
 	"github.com/snissn/gomap/TreeDB/page"
@@ -116,7 +118,7 @@ func (db *DB) InspectClosedCommandWALV1() (CommandWALClosedDiagnosticsV1, error)
 		validProof = &proof
 	}
 	var scanErr error
-	out.Segments, scanErr = scanCommandWALDiagnosticInventoryV1(db.dir, db.walMaxSegmentBytes, validProof)
+	out.Segments, scanErr = scanCommandWALDiagnosticInventoryV1WithCipher(db.dir, db.walMaxSegmentBytes, validProof, db.frameCipher)
 	if scanErr != nil {
 		out.ScanError = scanErr.Error()
 	}
@@ -128,6 +130,10 @@ func (db *DB) InspectClosedCommandWALV1() (CommandWALClosedDiagnosticsV1, error)
 // replay validation is permitted solely when a captured proof defines the lower
 // and upper bounds; physical/frame inventory does not require that authority.
 func scanCommandWALDiagnosticInventoryV1(dir string, maxSegmentBytes int64, proof *durableWALCleanupProofV1) ([]CommandWALDiagnosticSegmentV1, error) {
+	return scanCommandWALDiagnosticInventoryV1WithCipher(dir, maxSegmentBytes, proof, nil)
+}
+
+func scanCommandWALDiagnosticInventoryV1WithCipher(dir string, maxSegmentBytes int64, proof *durableWALCleanupProofV1, cipher *crypto.FrameCipher) ([]CommandWALDiagnosticSegmentV1, error) {
 	segments, err := listWALSegments(dir)
 	if err != nil {
 		return nil, err
@@ -135,7 +141,7 @@ func scanCommandWALDiagnosticInventoryV1(dir string, maxSegmentBytes int64, proo
 	activeByLane := commandWALActiveSeqByLane(segments)
 	var out []CommandWALDiagnosticSegmentV1
 	var scanErr error
-	options := commandWALSegmentScanOptions{}
+	options := commandWALSegmentScanOptions{cipher: cipher}
 	if proof != nil {
 		options.seenLSNs = make(map[uint64]struct{})
 		options.seenLSNAppliedLSN = proof.cleanupThrough
@@ -159,7 +165,10 @@ func scanCommandWALDiagnosticInventoryV1(dir string, maxSegmentBytes int64, proo
 			if statErr == nil {
 				item.PhysicalBytes = info.Size()
 			}
-			scan, frameErr := scanCommandWALSegmentFileWithOptions(file, maxSegmentBytes, item.ActiveByLane, options)
+			segOpts := options
+			segOpts.laneID = uint32(segment.lane)
+			segOpts.segmentID = uint32(segment.seq)
+			scan, frameErr := scanCommandWALSegmentFileWithOptions(file, maxSegmentBytes, item.ActiveByLane, segOpts)
 			item.Frames, item.MinLSN, item.MaxLSN = scan.frames, scan.minLSN, scan.maxLSN
 			item.CoveredByRoots = proof != nil && frameErr == nil && (scan.typed || scan.emptyFixed) && scan.maxLSN <= proof.cleanupThrough
 			if itemErr := errors.Join(statErr, frameErr, file.Close()); itemErr != nil {

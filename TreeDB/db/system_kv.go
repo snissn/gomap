@@ -830,6 +830,7 @@ func (db *DB) ensureSystemValueLogWriterLocked() (*valuelog.Writer, error) {
 	if err != nil {
 		return nil, err
 	}
+	writer.SetCipher(db.frameCipher)
 	if err := db.RegisterValueLogSegment(path, fileID); err != nil {
 		return nil, errors.Join(err, writer.Close())
 	}

@@ -314,6 +314,9 @@ func TestPositionalArrayUpdateCommandWALRecovery(t *testing.T) {
 		if info.IsDir() {
 			return os.MkdirAll(dst, info.Mode())
 		}
+		if strings.HasSuffix(info.Name(), ".lock") || info.Name() == "LOCK" {
+			return nil
+		}
 		srcF, err := os.Open(path)
 		if err != nil {
 			return err

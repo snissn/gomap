@@ -23,6 +23,7 @@ import (
 	"github.com/snissn/gomap/TreeDB/internal/bulk"
 	"github.com/snissn/gomap/TreeDB/internal/collectionwal"
 	"github.com/snissn/gomap/TreeDB/internal/compression"
+	"github.com/snissn/gomap/TreeDB/internal/crypto"
 	"github.com/snissn/gomap/TreeDB/internal/durabilitycut"
 	"github.com/snissn/gomap/TreeDB/internal/iterator"
 	"github.com/snissn/gomap/TreeDB/internal/leafrefscan"
@@ -1838,6 +1839,7 @@ func (db *DB) valueLogRewriteOnlineWithOwner(ctx context.Context, opts ValueLogR
 	}
 	layout := resolveStorageLayout(db.dir)
 	writer := newRewriteWriter(layout.valueVLogDir, lane, startSeq, maxBytes, db.valueLogIdentityPins)
+	writer.cipher = db.frameCipher
 	if db.indexOuterLeavesInValueLog {
 		writer.ConfigureLeafLog(layout.leafVLogDir, rewriteLeafLogLaneID, leafStartSeq)
 	}
@@ -3405,6 +3407,7 @@ func ValueLogRewriteOffline(opts Options) (stats ValueLogRewriteStats, retErr er
 	}
 	layout := resolveStorageLayout(opts.Dir)
 	writer := newRewriteWriter(layout.valueVLogDir, lane, startSeq, maxBytes, d.valueLogIdentityPins)
+	writer.cipher = d.frameCipher
 	writerCleanupAttempted := false
 	defer func() {
 		if !writerCleanupAttempted {
@@ -3878,6 +3881,7 @@ type rewriteCreatedSegment struct {
 }
 
 type rewriteWriter struct {
+	cipher           *crypto.FrameCipher
 	walDir           string
 	lane             uint32
 	seq              uint32
@@ -4061,6 +4065,7 @@ func (w *rewriteWriter) cloneLeafPageLogLane(seqAlloc *leafLogSeqAllocator, ridA
 		return nil, errors.New("vlog-rewrite: leaf lane cloning requires a leaf writer")
 	}
 	clone := newRewriteWriter(w.walDir, w.lane, 0, w.maxSize)
+	clone.cipher = w.cipher
 	clone.leafDir = w.leafDir
 	clone.leafLane = w.leafLane
 	clone.leafStaging = w.leafStaging
@@ -4905,6 +4910,7 @@ func (w *rewriteWriter) rotate() error {
 		}
 		writer.SetBlockCompression(w.blockCodec, w.blockCompression)
 		writer.SetKeepPolicy(w.keepIoNsPerByte, w.keepEncodeNsRaw, w.keepSafetyMargin)
+		writer.SetCipher(w.cipher)
 		w.w = writer
 		w.seq = nextSeq
 		if err := w.noteCreatedSegment(path, fileID, w.w); err != nil {
@@ -5050,6 +5056,7 @@ func (w *rewriteWriter) rotateLeafCaptureWith(capture rewriteLeafRotationCapture
 		writer.SetBlockCompression(leafCodec, w.blockCompression)
 		writer.SetDictFrameEncoderOptions(zstd.SpeedDefault, true)
 		writer.SetKeepPolicy(w.keepIoNsPerByte, w.keepEncodeNsRaw, w.keepSafetyMargin)
+		writer.SetCipher(w.cipher)
 		w.leafW = writer
 		w.leafSeq = nextSeq
 		if err := w.noteCreatedSegment(path, fileID, w.leafW); err != nil {
@@ -5791,6 +5798,30 @@ func (it *rewriteIterator) rewritePtr(ptr page.ValuePtr) (page.ValuePtr, error) 
 	}
 	newPtr := page.ValuePtr{}
 	var ok bool
+	if (frameHeader.Flags&valuelog.FrameFlagEncrypted != 0 || (it.writer != nil && it.writer.cipher != nil)) && it.readValue != nil {
+		val, readErr := it.readValue(ptr)
+		if readErr != nil {
+			return page.ValuePtr{}, readErr
+		}
+		rid, ridErr := it.writer.nextRecordRID()
+		if ridErr != nil {
+			return page.ValuePtr{}, ridErr
+		}
+		if it.writer.blockCompression && !it.rawOnly {
+			newPtr, err = it.writer.appendValue(rid, val)
+		} else {
+			newPtr, err = it.writer.appendRawUnencodedValue(rid, val)
+		}
+		if err != nil {
+			return page.ValuePtr{}, err
+		}
+		it.ptrMap[key] = recordLoc{
+			offset: newPtr.Offset,
+			fileID: newPtr.FileID,
+			length: newPtr.Length,
+		}
+		return newPtr, nil
+	}
 	if !it.rawOnly {
 		var reencoded page.ValuePtr
 		reencoded, ok, err = it.reencodeGroupedDictFrame(ptr, frameHeader, rids)

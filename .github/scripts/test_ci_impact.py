@@ -100,9 +100,10 @@ class ImpactContract(unittest.TestCase):
         receipt = self.plan(self.event())
         self.assertTrue(receipt['forecast_qualified'], receipt['fallback'])
         self.assertFalse(receipt['omission_authority'])
-        self.assertEqual(len([m for m in receipt['members'] if m['workflow'] == 'treedb-tests.yml']), 39)
+        self.assertEqual(len([m for m in receipt['members'] if m['workflow'] == 'ci-full-sweep.yml']), 32)
         for m in receipt['members']:
-            if (m['workflow'] == 'treedb-tests.yml' and m['job'] in ('test', 'race', 'required')) or m['workflow'] == 'root-tests.yml':
+            if (m['workflow'] == 'ci.yml' and m['job'] in ('preflight', 'docs-checks', 'ci-gate')) or (
+                    m['workflow'] == 'ci-full-sweep.yml' and m['job'] in ('treedb-ubuntu', 'treedb-race')):
                 self.assertEqual(m['decision'], 'would_run', m)
         self.assertTrue(any(m['decision'] == 'would_be_inapplicable' for m in receipt['members']))
         ci_impact.validate(self.repo, self.event_data(receipt), ENV, receipt)
@@ -211,7 +212,7 @@ class ImpactContract(unittest.TestCase):
 
     def test_unreviewed_owners_and_unused_consumer_selectors_are_rejected(self):
         original = json.loads((self.repo / '.github/ci/ci_impact.json').read_text())
-        for consumer in ('treedb-tests.yml/tezt', 'treedb-tests.yml/test/missing', 'missing.yml'):
+        for consumer in ('ci.yml/tezt', 'ci.yml/vet/missing', 'missing.yml'):
             with self.subTest(consumer=consumer):
                 policy = copy.deepcopy(original)
                 policy['rules'][0]['consumers'] = [consumer]
@@ -222,15 +223,15 @@ class ImpactContract(unittest.TestCase):
         with self.assertRaises(ci_impact.ContractError):
             ci_impact.check_policy(policy)
         policy = copy.deepcopy(original)
-        policy['always_members'].append('treedb-tests/missing/single')
+        policy['always_members'].append('ci/missing/single')
         with self.assertRaises(ci_impact.ContractError):
             ci_impact.check_policy(policy)
 
     def test_each_inventoried_job_requires_a_member_even_with_same_workflow_retained(self):
         policy = json.loads((self.repo / '.github/ci/ci_impact.json').read_text())
         policy['members'] = [m for m in policy['members']
-                             if not (m['workflow'] == 'treedb-tests.yml' and m['job'] == 'vet')]
-        self.assertTrue(any(m['workflow'] == 'treedb-tests.yml' for m in policy['members']))
+                             if not (m['workflow'] == 'ci.yml' and m['job'] == 'vet')]
+        self.assertTrue(any(m['workflow'] == 'ci.yml' for m in policy['members']))
         with self.assertRaises(ci_impact.ContractError):
             ci_impact.check_policy(policy)
         # A malformed accepted policy must not shrink the reported universe.
@@ -238,24 +239,24 @@ class ImpactContract(unittest.TestCase):
         self.base = self.commit()
         receipt = self.plan(self.event())
         self.assertFull(receipt, 'bootstrap-no-accepted-policy')
-        self.assertEqual(len(receipt['members']), 70)
-        self.assertTrue(any(m['workflow'] == 'treedb-tests.yml' and m['job'] == 'vet'
+        self.assertEqual(len(receipt['members']), 66)
+        self.assertTrue(any(m['workflow'] == 'ci.yml' and m['job'] == 'vet'
                             for m in receipt['members']))
-        policy['workflows']['treedb-tests.yml']['jobs'] = {}
+        policy['workflows']['ci.yml']['jobs'] = {}
         with self.assertRaises(ci_impact.ContractError):
             ci_impact.check_policy(policy)
 
     def test_every_matrix_member_and_full_typed_descriptor_are_required(self):
         original = json.loads((self.repo / ci_impact.POLICY).read_text())
-        target = next(i for i, m in enumerate(original['members']) if m['id'] == 'treedb-tests/test/windows-core-8')
+        target = next(i for i, m in enumerate(original['members']) if m['id'] == 'ci-full-sweep/treedb-race/8')
         mutations = [lambda p: p['members'].pop(target),
                      lambda p: p['members'][target].update(id='forged'),
-                     lambda p: p['members'][target]['variant']['matrix'].update(package_shard_index=0),
-                     lambda p: p['members'][target]['variant']['matrix'].update(package_shard_count=7),
-                     lambda p: p['members'][target]['variant']['matrix'].update(package_shard_index=True),
-                     lambda p: p['members'][target]['variant']['matrix'].update(os='ubuntu-latest'),
-                     lambda p: p['members'][target]['variant'].update(runs_on='ubuntu-latest'),
-                     lambda p: p['members'][target]['variant'].update(race=True),
+                     lambda p: p['members'][target]['variant']['matrix'].update(shard_index=9),
+                     lambda p: p['members'][target]['variant']['matrix'].update(shard_count=7),
+                     lambda p: p['members'][target]['variant']['matrix'].update(shard_index=True),
+                     lambda p: p['members'][target]['variant']['matrix'].update(shard_kind='other'),
+                     lambda p: p['members'][target]['variant'].update(runs_on='macos-latest'),
+                     lambda p: p['members'][target]['variant'].update(race=False),
                      lambda p: p['members'][target]['variant'].update(race=0)]
         for index, mutate in enumerate(mutations):
             with self.subTest(mutation=index):
@@ -270,7 +271,7 @@ class ImpactContract(unittest.TestCase):
         self.base = self.commit()
         receipt = self.plan(self.event())
         self.assertFull(receipt, 'bootstrap-no-accepted-policy')
-        self.assertEqual(len(receipt['members']), 70)
+        self.assertEqual(len(receipt['members']), 66)
 
     def test_matrix_invalid_forms_and_label_collisions_fail_closed(self):
         original = json.loads((self.repo / ci_impact.POLICY).read_text())
@@ -281,7 +282,7 @@ class ImpactContract(unittest.TestCase):
         for matrix in invalid:
             with self.subTest(matrix=matrix):
                 policy = copy.deepcopy(original)
-                policy['workflows']['treedb-tests.yml']['jobs']['test']['matrix'] = matrix
+                policy['workflows']['ci-full-sweep.yml']['jobs']['treedb-race']['matrix'] = matrix
                 with self.assertRaises(ci_impact.ContractError):
                     ci_impact.check_policy(policy)
 
@@ -337,7 +338,7 @@ class ImpactContract(unittest.TestCase):
         self.assertFull(self.plan(self.event()), 'bootstrap-no-accepted-policy')
 
     def test_workflow_bindings_cover_base_even_when_candidate_restores_blob(self):
-        workflow = '.github/workflows/hashdb-tests.yml'
+        workflow = '.github/workflows/race.yml'
         before = (self.repo / workflow).read_text()
         self.write(workflow, before + '\n# accepted source drift\n')
         self.base = self.commit()
@@ -382,7 +383,7 @@ class ImpactContract(unittest.TestCase):
         self.assertEqual(receipt['identity']['accepted_policy_commit'], self.base)
         # Missing declared workflow is unsuccessful discovery, never a smaller universe.
         self.git('checkout', '-q', self.base)
-        self.git('rm', '.github/workflows/hashdb-tests.yml')
+        self.git('rm', '.github/workflows/race.yml')
         self.assertFull(self.plan(self.event(['docs/retained/RESULTS.json'])))
 
     def test_discovery_errors_and_stale_dynamic_consumer_contract_force_full(self):
@@ -432,8 +433,8 @@ class SourceInventoryContract(unittest.TestCase):
         policy = ci_impact.check_policy(json.loads((ROOT / '.github/ci/ci_impact.json').read_text()))
         files = [p for p in (ROOT / '.github/workflows').iterdir() if p.suffix in ('.yml', '.yaml')]
         self.assertEqual({p.name for p in files}, set(policy['workflows']))
-        self.assertEqual(len(files), 19)
-        self.assertEqual(len(policy['members']), 70)
+        self.assertEqual(len(files), 17)
+        self.assertEqual(len(policy['members']), 66)
         raw_short = policy['workflows']['treedb-raw-cow-5677-short.yml']
         self.assertEqual(set(raw_short['events']), {'workflow_dispatch'})
         self.assertEqual(set(raw_short['jobs']), {'short'})
@@ -442,41 +443,14 @@ class SourceInventoryContract(unittest.TestCase):
                          {('controls', 1, 'ubuntu-24.04'), ('controls', 2, 'ubuntu-24.04')})
         for p in files:
             self.assertEqual(ci_impact.digest(p.read_bytes()), policy['workflows'][p.name]['sha256'], p)
-        tree_members = [m for m in policy['members'] if m['workflow'] == 'treedb-tests.yml']
-        self.assertEqual(len(tree_members), 39)
-        self.assertFalse(any(m['job'] == 'getversioned-timing-acceptance' for m in tree_members))
-        self.assertEqual(len([m for m in tree_members if m['job'] == 'getversioned-bytes-acceptance']), 1)
-        # The added fixed job runs both normal and race without adding a matrix.
-        # Keep its complete descriptor explicit; an arbitrary extra member is not
-        # interchangeable with this reviewed qualification job.
-        self.assertEqual([m for m in tree_members if m['job'] == 'getversioned-bindings-qualification'], [{
-            'id': 'treedb-tests/getversioned-bindings-qualification/single',
-            'workflow': 'treedb-tests.yml',
-            'job': 'getversioned-bindings-qualification',
-            'owner': 'CI maintainer with affected package/harness owner',
-            'variant': {
-                'cgo': 'setup-go platform default; explicit command overrides retained',
-                'matrix': {},
-                'race': True,
-                'runs_on': 'ubuntu-latest',
-                'tags': 'entry command defaults/flags retained',
-            },
-        }])
-        tests = [m for m in tree_members if m['job'] == 'test']
-        source = (ROOT / '.github/workflows/treedb-tests.yml').read_text()
-        import re
-        block = source.split('  test:\n', 1)[1].split('  race:\n', 1)[0]
-        names = re.findall(r'^          - name: (.+)$', block, re.MULTILINE)
-        self.assertEqual({m['variant']['matrix']['name'] for m in tests}, set(names))
-        self.assertEqual(len(names), 22)
-        required = source.split('  required:\n', 1)[1]
-        self.assertNotIn('impact-shadow', required)
-        self.assertIn('[[ "$result" == "success" ]]', required)
-        shadow = re.split(r'(?m)^  [A-Za-z0-9_-]+:\n', source.split('  impact-shadow:\n', 1)[1], maxsplit=1)[0]
-        self.assertNotIn('needs:', shadow)
-        self.assertIn('continue-on-error: true', shadow)
-        self.assertIn('retention-days: 30', shadow)
-        self.assertIn('ci-impact-shadow-${{ github.run_id }}-${{ github.run_attempt }}', shadow)
+        ci_members = [m for m in policy['members'] if m['workflow'] == 'ci.yml']
+        self.assertEqual(len(ci_members), 12)
+        full_sweep_caller = next(m for m in ci_members if m['job'] == 'full-sweep')
+        self.assertEqual(full_sweep_caller['variant']['runs_on'], 'reusable-workflow:./.github/workflows/ci-full-sweep.yml')
+        sweep_members = [m for m in policy['members'] if m['workflow'] == 'ci-full-sweep.yml']
+        self.assertEqual(len(sweep_members), 32)
+        self.assertEqual(len([m for m in sweep_members if m['job'] == 'treedb-windows']), 7)
+        self.assertEqual(len([m for m in sweep_members if m['job'] == 'treedb-race']), 8)
 
 
 if __name__ == '__main__':

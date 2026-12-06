@@ -963,6 +963,18 @@ func sessionWithOwner(c net.Conn, owner *fdwOwner, secret string) {
 
 	for {
 		now := time.Now()
+		if s.coll != nil && s.coll.hasDocMat() && br.Buffered() == 0 {
+			_ = c.SetReadDeadline(now.Add(docMatCacheTTL))
+			if _, perr := br.Peek(1); perr != nil {
+				if ne, ok := perr.(net.Error); ok && ne.Timeout() {
+					s.coll.closeAllDocMats()
+					lastDeadline = time.Time{}
+					continue
+				}
+				return
+			}
+			lastDeadline = time.Time{}
+		}
 		if lastDeadline.IsZero() || now.Sub(lastDeadline) > 5*time.Second {
 			_ = c.SetDeadline(now.Add(45 * time.Second))
 			lastDeadline = now

@@ -165,6 +165,9 @@ func captureWithIdentity(root string, excludeLockFiles bool, excluded []string, 
 	m.identityFromFile = identityFromFile
 	err := filepath.WalkDir(root, func(path string, entry fs.DirEntry, err error) error {
 		if err != nil {
+			if errors.Is(err, os.ErrNotExist) && strings.HasPrefix(filepath.Base(path), ".wal-ahead-") {
+				return nil
+			}
 			return err
 		}
 		rel, err := filepath.Rel(root, path)
@@ -424,6 +427,9 @@ func (m *Model) overlayLocked(root string) error {
 	}
 	err := filepath.WalkDir(root, func(path string, entry fs.DirEntry, err error) error {
 		if err != nil {
+			if errors.Is(err, os.ErrNotExist) && strings.HasPrefix(filepath.Base(path), ".wal-ahead-") {
+				return nil
+			}
 			return err
 		}
 		rel, err := filepath.Rel(root, path)
@@ -453,6 +459,9 @@ func (m *Model) overlayLocked(root string) error {
 		}
 		data, identity, err := m.captureRegularPathSnapshot(path)
 		if err != nil {
+			if errors.Is(err, os.ErrNotExist) && strings.HasPrefix(entry.Name(), ".wal-ahead-") {
+				return nil
+			}
 			return fmt.Errorf("powerlossoracle: overlay-regular-capture %q: %w", rel, err)
 		}
 		seenFiles[rel] = struct{}{}

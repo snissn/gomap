@@ -64,17 +64,7 @@ func acquireColumnVectorGraphPreparedStateSectionWithSourceAccess(access *column
 		AllowHeapCopy:  true,
 		ResourceRoot:   rootDir,
 	}
-	var handle *mappedresource.Handle
-	if access != nil {
-		handle, err = access.acquireRange(nil, rootDir, ref, manager, key, scope, opts)
-	} else {
-		path, pathErr := columnAssetSegmentPath(rootDir, ref)
-		if pathErr != nil {
-			return nil, key, pathErr
-		}
-		opts.ResourcePath = path
-		handle, err = manager.AcquireFileRange(key, scope, path, opts)
-	}
+	handle, err := acquireColumnVectorGraphSectionHandle(rootDir, ref, key.Offset, key.Length, manager, key, scope, opts, access)
 	if err != nil {
 		return nil, key, err
 	}

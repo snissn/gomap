@@ -21,6 +21,7 @@ import (
 	"github.com/snissn/gomap/TreeDB/internal/bulk"
 	"github.com/snissn/gomap/TreeDB/internal/commitlog"
 	"github.com/snissn/gomap/TreeDB/internal/compression"
+	"github.com/snissn/gomap/TreeDB/internal/crypto"
 	"github.com/snissn/gomap/TreeDB/internal/durabilitycut"
 	"github.com/snissn/gomap/TreeDB/internal/keyupdate"
 	"github.com/snissn/gomap/TreeDB/internal/lockfile"
@@ -133,6 +134,7 @@ type DB struct {
 	acceptedPrefix                    atomic.Pointer[rootpublication.Coordinator] // immutable logical owner after private binding
 	mvccAdmission                     mvccadmission.Authority
 	valueLogManager                   *valuelog.Manager
+	frameCipher                       *crypto.FrameCipher
 	valueLogIdentityPins              *rootpublication.IdentityPinRegistry
 	snapshotViewRO                    atomic.Pointer[snapshotView]
 	_                                 [120]byte
@@ -1386,6 +1388,11 @@ type Options struct {
 	// (e.g. HTTP Range / S3) instead of local files on disk. Supported only
 	// when ReadOnly is true.
 	RemoteColumnAssets []RemoteColumnAsset
+
+	// EncryptionKeyRing optionally enables Tier-3 compress-then-encrypt AEAD
+	// framing for value-log segments, commitlog WAL segments, and column assets.
+	// When nil, encryption is disabled with zero hot-path overhead.
+	EncryptionKeyRing crypto.KeyRing
 
 	// ResolvedProfile is the canonical public durability contract selected by
 	// the TreeDB profile resolver. Public constructors populate it before any
@@ -3044,11 +3051,32 @@ func openWithLock(opts Options, lock *lockfile.Lock, nativeSemanticOwner bool) (
 	}
 	p.SetVerifyOnRead(opts.VerifyOnRead)
 
+	var frameCipher *crypto.FrameCipher
+	if opts.EncryptionKeyRing != nil {
+		var fcErr error
+		frameCipher, fcErr = crypto.NewFrameCipher(opts.EncryptionKeyRing)
+		if fcErr != nil {
+			return nil, fcErr
+		}
+	}
+
 	layout := resolveStorageLayout(opts.Dir)
 	vm, err := valuelog.NewManagerForBoundedRecoveryWithStableResourcePinRegistry(layout.valueVLogDir, valueLogIdentityPins)
 	if err != nil {
 		return nil, err
 	}
+	dirCipherRegistered := false
+	if frameCipher != nil {
+		vm.SetCipher(frameCipher)
+		crypto.RegisterDirCipher(opts.Dir, frameCipher)
+		dirCipherRegistered = true
+	}
+	dirCipherTransferred := false
+	defer func() {
+		if dirCipherRegistered && !dirCipherTransferred {
+			crypto.UnregisterDirCipher(opts.Dir)
+		}
+	}()
 	gen.startupManager, db.valueLogManager = vm, vm
 	if err := vm.AddScanDirForBoundedRecovery(layout.leafVLogDir); err != nil {
 		return nil, err
@@ -3090,6 +3118,7 @@ func openWithLock(opts Options, lock *lockfile.Lock, nativeSemanticOwner bool) (
 		dependencyDirectoryRequiredFeature:     requiresDependencyDirectory,
 
 		valueLogManager:                vm,
+		frameCipher:                    frameCipher,
 		valueLogIdentityPins:           valueLogIdentityPins,
 		lock:                           lock,
 		adaptive:                       adaptiveCtrl,
@@ -3164,6 +3193,7 @@ func openWithLock(opts Options, lock *lockfile.Lock, nativeSemanticOwner bool) (
 	db.ghostManager.start(db)
 	db.idx.Store(gen)
 	gen.startupConstructed = true
+	dirCipherTransferred = true
 	if opts.testCommandWALRecoveryFailAfterLSN != 0 {
 		db.testCommandWALRecoveryFailAfterLSN.Store(opts.testCommandWALRecoveryFailAfterLSN)
 	}
@@ -3263,7 +3293,7 @@ func openWithLock(opts Options, lock *lockfile.Lock, nativeSemanticOwner bool) (
 		if commandSegmentSeq == ^uint64(0) {
 			return nil, fmt.Errorf("%w: dir=%s lane=0 active_seq=%d", ErrCommandWALSegmentSeqExhausted, WALDirPath(opts.Dir), commandSegmentSeq)
 		}
-		hasTerminalTail, err := commandWALLaneActiveHasTerminalTail(journalSegments, 0, opts.WALMaxSegmentBytes)
+		hasTerminalTail, err := commandWALLaneActiveHasTerminalTailWithCipher(journalSegments, 0, opts.WALMaxSegmentBytes, db.frameCipher)
 		if err != nil {
 			return nil, err
 		}
@@ -3290,6 +3320,7 @@ func openWithLock(opts Options, lock *lockfile.Lock, nativeSemanticOwner bool) (
 			DeferredCommandBufferSize:       commandWALDeferredPointBufferSize,
 			DeferredCommandBufferRetainSize: commandWALDeferredPointBufferRetainSize,
 			Compress:                        opts.JournalCompression,
+			Cipher:                          db.frameCipher,
 			OnSegmentRotated:                db.observeCommandWALSegmentRotated,
 			OnFileSyncError:                 func() { db.commandWALFlushPoisoned.Store(true) },
 			InitialLSN:                      db.meta.AppliedCommandLSN,
@@ -3314,7 +3345,7 @@ func openWithLock(opts Options, lock *lockfile.Lock, nativeSemanticOwner bool) (
 				if seq == ^uint64(0) {
 					return nil, fmt.Errorf("%w: dir=%s lane=%d active_seq=%d", ErrCommandWALSegmentSeqExhausted, WALDirPath(opts.Dir), lane, seq)
 				}
-				laneTerminalTail, err := commandWALLaneActiveHasTerminalTail(journalSegments, lane, opts.WALMaxSegmentBytes)
+				laneTerminalTail, err := commandWALLaneActiveHasTerminalTailWithCipher(journalSegments, lane, opts.WALMaxSegmentBytes, db.frameCipher)
 				if err != nil {
 					return nil, err
 				}
@@ -3363,7 +3394,7 @@ func openWithLock(opts Options, lock *lockfile.Lock, nativeSemanticOwner bool) (
 		// If a directory requires command replay but this open is not command-WAL
 		// enabled, fail closed before legacy replay can misinterpret typed frames.
 		// Frames already covered by AppliedCommandLSN are filtered below.
-		if err := requireNoUnappliedCommandWALFrames(opts.Dir, db.meta.AppliedCommandLSN, opts.WALMaxSegmentBytes); err != nil {
+		if err := requireNoUnappliedCommandWALFrames(opts.Dir, db.meta.AppliedCommandLSN, opts.WALMaxSegmentBytes, db.frameCipher); err != nil {
 			return nil, err
 		}
 		legacySegments, hasLegacyRedoJournal, err := legacyCachedRedoJournalReplaySegments(db, segments, opts.WALMaxSegmentBytes)
@@ -3371,7 +3402,7 @@ func openWithLock(opts Options, lock *lockfile.Lock, nativeSemanticOwner bool) (
 			return nil, err
 		}
 		if hasLegacyRedoJournal && !opts.AllowLegacyCachedRedoJournalReplay {
-			return nil, legacyCachedRedoJournalReplayDisabledError(legacySegments, opts.WALMaxSegmentBytes)
+			return nil, legacyCachedRedoJournalReplayDisabledError(legacySegments, opts.WALMaxSegmentBytes, db.frameCipher)
 		}
 		// The explicit compatibility escape hatch also classifies incomplete-only
 		// legacy segments. They contain no replayable batch, but the authorized
@@ -4016,6 +4047,9 @@ func (db *DB) closeAfterHooks() (outcome, cleanup error) {
 	if err := db.valueLogRefTracker.close(); err != nil {
 		db.retainOriginalCleanupError(err)
 		cleanupFailed(err)
+	}
+	if db.frameCipher != nil {
+		crypto.UnregisterDirCipher(db.dir)
 	}
 	if db.ghostManager != nil {
 		db.closeGhostManagerCompletionV6(true)

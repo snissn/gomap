@@ -40,6 +40,7 @@ NORMAL_WEIGHTS: dict[str, float] = {
     "github.com/snissn/gomap/TreeDB/internal/raftcluster": 80.0,
     "github.com/snissn/gomap/cmd/unified_bench": 73.0,
     "github.com/snissn/gomap/TreeDB/mongo_gateway": 47.0,
+    "github.com/snissn/gomap/TreeDB/internal/storagefuzz": 35.0,
     "github.com/snissn/gomap/TreeDB/mvcc": 34.0,
     "github.com/snissn/gomap/TreeDB/internal/commitlog": 25.0,
     "github.com/snissn/gomap/TreeDB/cmd/treedb_rag_benchmark": 20.0,
@@ -66,6 +67,7 @@ RACE_WEIGHTS: dict[str, float] = {
     "github.com/snissn/gomap/TreeDB/documentservice": 86.0,
     "github.com/snissn/gomap/TreeDB/internal/raftcluster": 84.0,
     "github.com/snissn/gomap/TreeDB/mvcc": 81.0,
+    "github.com/snissn/gomap/TreeDB/internal/storagefuzz": 45.0,
 }
 
 # Known slow tests pinned across distinct slices via LPT during package test splitting.
@@ -138,6 +140,7 @@ MACOS_WEIGHTS: dict[str, float] = {
     "github.com/snissn/gomap/cmd/unified_bench": 75.0,
     "github.com/snissn/gomap/TreeDB/mongo_gateway": 60.0,
     "github.com/snissn/gomap/TreeDB/mvcc": 45.0,
+    "github.com/snissn/gomap/TreeDB/internal/storagefuzz": 45.0,
     "github.com/snissn/gomap/TreeDB/internal/commitlog": 30.0,
     "github.com/snissn/gomap/TreeDB/internal/rootpublication": 18.0,
 }
@@ -150,35 +153,36 @@ WINDOWS_WEIGHTS: dict[str, float] = {
     "github.com/snissn/gomap/TreeDB/caching": 200.0,
     "github.com/snissn/gomap/TreeDB/mongo_gateway": 130.0,
     "github.com/snissn/gomap/TreeDB/mvcc": 100.0,
+    "github.com/snissn/gomap/TreeDB/internal/storagefuzz": 60.0,
     "github.com/snissn/gomap/TreeDB/internal/commitlog": 60.0,
     "github.com/snissn/gomap/TreeDB/internal/rootpublication": 15.0,
 }
 
-# Dynamic sharding targets tuned for ~4-5 minute wall-clock on wide PRs.
-COMPILE_SHARD_MIN_PACKAGES = 45
-TARGET_NORMAL_SHARD_SECONDS = 135.0
-TARGET_MAIN_NORMAL_SHARD_SECONDS = 165.0
-NORMAL_SPLIT_THRESHOLD_SECONDS = 155.0
-MAX_SURGICAL_TEST_SHARDS = 8
-MAX_MAIN_TEST_SHARDS = 12
-MAX_NORMAL_SLICES_PER_PACKAGE = 4
+# Dynamic sharding targets tuned to pack CI into ~12-16 jobs on wide PRs
+# (reducing account-wide runner queue waits 2-3x while keeping shard wall-clock <8-10m).
+TARGET_NORMAL_SHARD_SECONDS = 260.0
+TARGET_MAIN_NORMAL_SHARD_SECONDS = 360.0
+NORMAL_SPLIT_THRESHOLD_SECONDS = 280.0
+MAX_SURGICAL_TEST_SHARDS = 4
+MAX_MAIN_TEST_SHARDS = 6
+MAX_NORMAL_SLICES_PER_PACKAGE = 3
 
-TARGET_RACE_SHARD_SECONDS = 145.0
-RACE_SPLIT_THRESHOLD_SECONDS = 175.0
-MAX_RACE_SHARDS = 12
-MAX_RACE_SLICES_PER_PACKAGE = 6
+TARGET_RACE_SHARD_SECONDS = 270.0
+RACE_SPLIT_THRESHOLD_SECONDS = 300.0
+MAX_RACE_SHARDS = 5
+MAX_RACE_SLICES_PER_PACKAGE = 4
 
-# OS-escalated sharding targets (<5m wall-clock on macOS and Windows, while
-# keeping tiny packages on 1 runner so 10x macOS billing isn't wasted).
-TARGET_MACOS_SHARD_SECONDS = 130.0
-MACOS_SPLIT_THRESHOLD_SECONDS = 140.0
-MAX_MACOS_SHARDS = 4
-MAX_MACOS_SLICES_PER_PACKAGE = 3
+# OS-escalated sharding targets (<8m wall-clock on macOS and Windows, while
+# keeping tiny packages on 1 runner and capping runner fan-out).
+TARGET_MACOS_SHARD_SECONDS = 240.0
+MACOS_SPLIT_THRESHOLD_SECONDS = 260.0
+MAX_MACOS_SHARDS = 2
+MAX_MACOS_SLICES_PER_PACKAGE = 2
 
-TARGET_WINDOWS_SHARD_SECONDS = 135.0
-WINDOWS_SPLIT_THRESHOLD_SECONDS = 150.0
-MAX_WINDOWS_SHARDS = 6
-MAX_WINDOWS_SLICES_PER_PACKAGE = 6
+TARGET_WINDOWS_SHARD_SECONDS = 260.0
+WINDOWS_SPLIT_THRESHOLD_SECONDS = 280.0
+MAX_WINDOWS_SHARDS = 3
+MAX_WINDOWS_SLICES_PER_PACKAGE = 3
 
 SPLIT_TEST_CHUNK_MAX_BYTES = 28000
 WINDOWS_SPLIT_TEST_CHUNK_MAX_BYTES = 12000
@@ -517,14 +521,10 @@ def pack_lpt(packages: list[str], weights: dict[str, float], shard_count: int) -
 
 
 def build_compile_shards(packages: list[str], *, include_empty_zero: bool = False) -> list[dict[str, Any]]:
-    """Split large vet/cross-compile cones into 2 parallel shards when >= 45 packages."""
+    """Pack vet/cross-compile cones into a single shard to minimize runner fan-out."""
     if not packages:
         return [{"id": 0, "packages": []}] if include_empty_zero else []
-    n_shards = 2 if len(packages) >= COMPILE_SHARD_MIN_PACKAGES else 1
-    if n_shards == 1:
-        return [{"id": 0, "packages": sorted(packages)}]
-    bins = pack_lpt(packages, NORMAL_WEIGHTS, n_shards)
-    return [{"id": i, "packages": b} for i, b in enumerate(bins)]
+    return [{"id": 0, "packages": sorted(packages)}]
 
 
 def build_weighted_shards(
@@ -822,6 +822,26 @@ def build_plan(
         ):
             surgical_tests.append(authority_pkg)
             surgical_tests.sort()
+        # TreeDB/internal/storagefuzz imports TreeDB only from external *_test.go
+        # files (not production .Imports), so include its fast smoke & corpus suite
+        # whenever a PR touches core TreeDB storage or durability-testing paths.
+        storagefuzz_pkg = f"{MODULE_PREFIX}/TreeDB/internal/storagefuzz"
+        storagefuzz_prefixes = (
+            "TreeDB/internal/durabilitycut/",
+            "TreeDB/internal/powerlossoracle/",
+            "TreeDB/internal/powerlossreopen/",
+            "TreeDB/internal/storagefuzz/",
+        )
+        if (
+            storagefuzz_pkg in pkg_to_dir
+            and storagefuzz_pkg not in surgical_tests
+            and (
+                f"{MODULE_PREFIX}/TreeDB" in prod_cone
+                or any(f.startswith(storagefuzz_prefixes) for f in files)
+            )
+        ):
+            surgical_tests.append(storagefuzz_pkg)
+            surgical_tests.sort()
         test_packages = surgical_tests
         race_packages = [p for p in touched_packages if p not in RACE_EXCLUDED_PACKAGES]
         escalate_os = (bool(os_escalated_packages_set) or has_unmapped_os_escalation) and bool(touched_packages)
@@ -893,7 +913,7 @@ def build_plan(
         slice_compile_overhead=45.0,
     )
 
-    # Build OS-escalated shards (macOS <=4 shards, Windows <=6 shards; tiny packages stay 1 shard).
+    # Build OS-escalated shards (macOS <=2 shards, Windows <=3 shards; tiny packages stay 1 shard).
     macos_pkg_weights = {p: MACOS_WEIGHTS.get(p, NORMAL_WEIGHTS.get(p, 2.0) * 1.3) for p in os_macos_packages}
     windows_pkg_weights = {p: WINDOWS_WEIGHTS.get(p, NORMAL_WEIGHTS.get(p, 2.0) * 2.5) for p in os_windows_packages}
     os_macos_shards = build_weighted_shards(
@@ -1317,7 +1337,7 @@ def cmd_run_shard(args: argparse.Namespace) -> int:
                 sl["index"],
                 sl["count"],
                 race=True,
-                timeout="12m",
+                timeout="15m",
                 repo=repo,
                 plan=plan,
                 compile_env=compile_env,

@@ -3,6 +3,8 @@ package commitlog
 import (
 	"errors"
 	"fmt"
+
+	"github.com/snissn/gomap/TreeDB/internal/crypto"
 )
 
 const (
@@ -33,7 +35,8 @@ const (
 
 const (
 	segmentFlagCompressed uint32 = 1 << 31
-	segmentLenMask        uint32 = ^segmentFlagCompressed
+	segmentFlagEncrypted  uint32 = 1 << 30
+	segmentLenMask        uint32 = ^(segmentFlagCompressed | segmentFlagEncrypted)
 )
 
 var (
@@ -100,6 +103,15 @@ type Options struct {
 	// size amplification. Small segments are left uncompressed to avoid adding
 	// hot-path CPU overhead for minimal disk savings.
 	Compress bool
+
+	// Cipher optionally encrypts WAL segment payloads after optional compression.
+	// When nil, encryption is disabled with zero hot-path overhead.
+	Cipher *crypto.FrameCipher
+
+	// LaneID and SegmentID bind encrypted WAL segment frames via AEAD AAD
+	// (file_kind="wal", lane_id, segment_id, offset).
+	LaneID    uint32
+	SegmentID uint32
 }
 
 // DefaultMaxSegmentSize is the default per-frame safety cap (64 MiB).

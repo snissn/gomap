@@ -376,7 +376,7 @@ func appendColumnVectorIndexStateAdjacencyPayload(appender *columnPhysicalAssetS
 }
 
 func validateColumnVectorIndexStatePreparedAdjacencyRef(payload columnVectorIndexStatePreparedAdjacencyPayload, ref ColumnAssetRef, generation uint64) error {
-	if ref.Namespace != payload.Config.AssetManager.Namespace || ref.Kind != ColumnAssetKindTCS1TypedColumnPart || ref.Generation != generation || ref.PartID != payload.PartID || ref.Length != payload.Bytes {
+	if ref.Namespace != payload.Config.AssetManager.Namespace || ref.Kind != ColumnAssetKindTCS1TypedColumnPart || ref.Generation != generation || ref.PartID != payload.PartID || !columnAssetMatchesDecryptedRefLen(payload.Bytes, ref) {
 		return fmt.Errorf("collections: invalid vector-index state adjacency layer %d asset ref %+v", payload.Layer, ref)
 	}
 	if ref.Offset%8 != 0 {

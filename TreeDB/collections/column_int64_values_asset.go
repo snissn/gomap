@@ -194,10 +194,11 @@ func decodeColumnInt64ValuesAssetPayload(raw []byte, ref ColumnAssetRef, cfg Col
 	if ref.Kind != ColumnAssetKindTCS1Int64Values {
 		return columnInt64ValuesAsset{}, columnInt64ValuesAssetPayload{}, fmt.Errorf("collections: int64 values asset ref kind=%q want %q", ref.Kind, ColumnAssetKindTCS1Int64Values)
 	}
-	if int64(len(raw)) != ref.Length {
+	encrypted, ok := columnAssetMatchesDecryptedRef(raw, ref)
+	if !ok {
 		return columnInt64ValuesAsset{}, columnInt64ValuesAssetPayload{}, fmt.Errorf("collections: int64 values asset length=%d does not match ref length=%d", len(raw), ref.Length)
 	}
-	if verifyChecksum {
+	if verifyChecksum && !encrypted {
 		if checksum := page.Checksum(raw); checksum != ref.Checksum {
 			return columnInt64ValuesAsset{}, columnInt64ValuesAssetPayload{}, fmt.Errorf("collections: int64 values asset checksum=%d does not match ref checksum=%d", checksum, ref.Checksum)
 		}

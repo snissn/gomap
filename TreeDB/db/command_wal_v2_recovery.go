@@ -9,6 +9,7 @@ import (
 	"sort"
 
 	"github.com/snissn/gomap/TreeDB/internal/commitlog"
+	"github.com/snissn/gomap/TreeDB/internal/crypto"
 	"github.com/snissn/gomap/TreeDB/internal/durabilitycut"
 )
 
@@ -49,6 +50,10 @@ type CommandWALV2RecoveryDiagnostic struct {
 // A terminal partial record is tolerated only in the active segment for its
 // lane; any resulting LSN hole is decided later against the durable horizon.
 func readCommandWALV2PhysicalFrames(segments []logSegment, appliedLSN uint64, maxSegmentBytes int64) ([]commandWALV2PhysicalFrame, error) {
+	return readCommandWALV2PhysicalFramesWithCipher(segments, appliedLSN, maxSegmentBytes, nil)
+}
+
+func readCommandWALV2PhysicalFramesWithCipher(segments []logSegment, appliedLSN uint64, maxSegmentBytes int64, fc *crypto.FrameCipher) ([]commandWALV2PhysicalFrame, error) {
 	activeByLane := commandWALActiveSeqByLane(segments)
 	frames := make([]commandWALV2PhysicalFrame, 0, 64)
 	for _, segment := range segments {
@@ -58,7 +63,12 @@ func readCommandWALV2PhysicalFrames(segments []logSegment, appliedLSN uint64, ma
 		if !isCommandWALLaneSegment(segment) {
 			return nil, commitlog.ErrCommandWALLegacyPayload
 		}
-		reader, err := commitlog.NewReaderWithOptions(segment.path, commitlog.Options{MaxSegmentSize: commitlog.EffectiveMaxFrameSize(maxSegmentBytes)})
+		reader, err := commitlog.NewReaderWithOptions(segment.path, commitlog.Options{
+			MaxSegmentSize: commitlog.EffectiveMaxFrameSize(maxSegmentBytes),
+			Cipher:         fc,
+			LaneID:         uint32(segment.lane),
+			SegmentID:      uint32(segment.seq),
+		})
 		if err != nil {
 			return nil, err
 		}
