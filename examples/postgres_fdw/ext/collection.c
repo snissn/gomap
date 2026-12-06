@@ -2751,18 +2751,67 @@ static void col_init_multiget_keys(ForeignScanState *node, CollScanState *s) {
   pfree(nulls);
   if ((Pointer)arr != DatumGetPointer(d))
     pfree(arr);
+
+  /* If multi-get spans more than one IPC chunk (either >4096 keys or >2 MiB of
+   * encoded text keys), disable autocommit_ro and pin a statement-wide read
+   * version so all chunks observe a single consistent database snapshot. */
+  if (!s->empty && s->autocommit_ro) {
+    bool multi_chunk = (s->mg_total > 4096);
+    if (!multi_chunk && pk_t != COL_TYPE_INT8 && pk_t != COL_TYPE_INT4) {
+      size_t total_bytes = 32;
+      for (int i = 0; i < s->mg_total; i++) {
+        size_t kl = s->mg_slen[i];
+        if (kl > (size_t)(2 * 1024 * 1024) ||
+            total_bytes + 4 + kl > (size_t)(2 * 1024 * 1024)) {
+          multi_chunk = true;
+          break;
+        }
+        total_bytes += 4 + kl;
+      }
+    }
+    if (multi_chunk) {
+      s->autocommit_ro = false;
+      s->handle = col_ensure_open_ex(&s->meta, false, false, false);
+    }
+  }
 }
 
 static bool col_fetch_next_multiget_chunk(ForeignScanState *node,
                                           CollScanState *s) {
+  const size_t max_chunk_bytes = 2 * 1024 * 1024;
+  const size_t max_single_key_bytes = 3 * 1024 * 1024;
+  uint8_t pk_t = s->meta.col_types[s->meta.pk_idx];
+
+  /* Skip any impossible text key exceeding the IPC frame budget (cannot exist
+   * in TreeDB because inserts are bounded by the same 4 MiB IPC frame limit). */
+  if (pk_t != COL_TYPE_INT8 && pk_t != COL_TYPE_INT4) {
+    while (s->mg_pos < s->mg_total && s->mg_slen[s->mg_pos] > max_single_key_bytes)
+      s->mg_pos++;
+  }
   if (s->mg_pos >= s->mg_total)
     return false;
-  int chunk = s->mg_total - s->mg_pos;
-  if (chunk > 4096)
-    chunk = 4096;
+
+  int chunk = 0;
+  size_t est_bytes = 32;
+  if (pk_t == COL_TYPE_INT8 || pk_t == COL_TYPE_INT4) {
+    chunk = s->mg_total - s->mg_pos;
+    if (chunk > 4096)
+      chunk = 4096;
+    est_bytes += (size_t)chunk * 8;
+  } else {
+    while (s->mg_pos + chunk < s->mg_total && chunk < 4096) {
+      size_t kl = s->mg_slen[s->mg_pos + chunk];
+      if (kl > max_single_key_bytes)
+        break;
+      if (chunk > 0 && est_bytes + 4 + kl > max_chunk_bytes)
+        break;
+      est_bytes += 4 + kl;
+      chunk++;
+    }
+  }
 
   WireBuf wb;
-  wb_init(&wb, 64 + (size_t)chunk * 16);
+  wb_init(&wb, est_bytes + 32);
   wb_u8(&wb, COLL_OP_PREFIX);
   wb_u8(&wb, COLL_SUB_MULTI_GET);
   wb_u32(&wb, s->handle);
@@ -2770,7 +2819,6 @@ static bool col_fetch_next_multiget_chunk(ForeignScanState *node,
                  ? COLL_FLAG_AUTOCOMMIT_RO
                  : (IsTransactionBlock() ? COLL_FLAG_EXPLICIT_TXN : 0));
   wb_u32(&wb, (uint32_t)chunk);
-  uint8_t pk_t = s->meta.col_types[s->meta.pk_idx];
   for (int i = 0; i < chunk; i++) {
     int idx = s->mg_pos + i;
     if (pk_t == COL_TYPE_INT8 || pk_t == COL_TYPE_INT4) {

@@ -4957,6 +4957,9 @@ func (cs *collSession) handleQueryOpen(p []byte, out []byte) ([]byte, error) {
 						if cerr != nil {
 							return nil, cerr
 						}
+						if outTypes[i] == colTypeFloat8 && !cell.isNull && (math.IsInf(cell.f64, 0) || math.IsNaN(cell.f64)) {
+							return nil, fmt.Errorf("value out of range: overflow")
+						}
 						row[i] = cell
 					}
 				} else {
