@@ -192,16 +192,16 @@ type leafRefRewriteCtx struct {
 	ctx context.Context
 	db  *DB
 
-	pager             *pager.Pager
-	leafReader        tree.SlabReader
-	leafToer          unsafeToReader
+	pager              *pager.Pager
+	leafReader         tree.SlabReader
+	leafToer           unsafeToReader
 	privateLeafReader  *valuelog.Manager
 	leafScratch        []byte
 	leafBatchValuePtrs []page.ValuePtr
 	leafBatchArena     []byte
 	leafBatchPages     [][]byte
 	leafFramePreparers []*valuelog.FramePreparer
-	alloc             interface {
+	alloc              interface {
 		Alloc(hint uint64) (uint64, error)
 	}
 

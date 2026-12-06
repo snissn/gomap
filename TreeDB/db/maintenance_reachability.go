@@ -749,12 +749,12 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 			ptr    page.ValuePtr
 		}
 		type workerResult struct {
-			err                error
-			outerLeafRecords   int64
-			outerLeafBytes     int64
-			recordsScanned     int64
-			physicalBytesRead  uint64
-			ptrs               []scannedPtr
+			err               error
+			outerLeafRecords  int64
+			outerLeafBytes    int64
+			recordsScanned    int64
+			physicalBytesRead uint64
+			ptrs              []scannedPtr
 		}
 		results := make([]workerResult, len(chunks))
 		readChecksum := snap.reader.ReadChecksumEnabled()
