@@ -453,10 +453,10 @@ func prepareNativeBulkInsertPreimage(m *NativeJSONManager, name string, ids, doc
 		plannerOpts.trustedBSONDocuments = true
 	}
 	var tplResolver *nativeBulkTemplateResolver
+	var tplParseCharge uint64
 	if isTemplateV1 {
-		var tplParseCharge uint64
 		for _, doc := range documents {
-			amount, chargeErr := nativeTemplateParseCharge(len(doc))
+			amount, chargeErr := nativeTemplateInsertDocumentParseCharge(doc)
 			if chargeErr != nil {
 				return nil, chargeErr
 			}
@@ -465,8 +465,10 @@ func prepareNativeBulkInsertPreimage(m *NativeJSONManager, name string, ids, doc
 			}
 			tplParseCharge += amount
 		}
-		if err = admitTemp(tplParseCharge); err != nil {
-			return nil, err
+		if tplParseCharge > 0 {
+			if err = admitTemp(tplParseCharge); err != nil {
+				return nil, err
+			}
 		}
 		if err = admitNativeInsertArray(n, uint64(unsafe.Sizeof(int(0)))+uint64(unsafe.Sizeof([]byte{})), admitTemp); err != nil {
 			return nil, err
@@ -504,6 +506,13 @@ func prepareNativeBulkInsertPreimage(m *NativeJSONManager, name string, ids, doc
 		if storedDocBytes > totalDocBytes {
 			if err = p.admit(memtable.COWAllocationCharge(storedDocBytes - totalDocBytes)); err != nil {
 				return nil, err
+			}
+		}
+		if tplParseCharge > 0 && tplParseCharge <= tempCharge && tplParseCharge <= p.charge {
+			nextCharge := p.charge - tplParseCharge
+			if resizeErr := p.lease.Resize(nextCharge); resizeErr == nil {
+				p.charge = nextCharge
+				tempCharge -= tplParseCharge
 			}
 		}
 	}
