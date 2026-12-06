@@ -112,7 +112,7 @@ func TestFloat32ToFloat16EdgeCasesAndRNE(t *testing.T) {
 }
 
 func TestFloat16DistanceParityAllLengths(t *testing.T) {
-	dimsList := []int{0, 1, 3, 7, 8, 15, 16, 31, 64, 128, 384, 768, 1536}
+	dimsList := []int{0, 1, 3, 4, 5, 7, 8, 15, 16, 31, 64, 128, 384, 768, 1536}
 	rng := rand.New(rand.NewSource(65001))
 
 	for _, dims := range dimsList {
@@ -216,9 +216,27 @@ func assertCloseFloat64(t *testing.T, name string, got, want float64) {
 		t.Fatalf("%s: unexpected NaN (got=%v want=%v)", name, got, want)
 	}
 	diff := math.Abs(got - want)
-	tol := 1e-4 + 1e-5*math.Abs(want)
+	tol := 1e-12 + 1e-12*math.Abs(want)
 	if diff > tol {
-		t.Fatalf("%s: got=%.9g want=%.9g diff=%.3e tol=%.3e", name, got, want, diff, tol)
+		t.Fatalf("%s: got=%.17g want=%.17g diff=%.3e tol=%.3e", name, got, want, diff, tol)
+	}
+}
+
+func assertRelCloseFloat64(t *testing.T, name string, got, want float64) {
+	t.Helper()
+	if math.IsInf(got, 0) || math.IsNaN(got) || math.IsInf(want, 0) || math.IsNaN(want) {
+		t.Fatalf("%s: non-finite result (got=%v want=%v)", name, got, want)
+	}
+	if want == 0 {
+		if got != 0 {
+			t.Fatalf("%s: got=%.17g want=0", name, got)
+		}
+		return
+	}
+	diff := math.Abs(got - want)
+	tol := 1e-12 * math.Abs(want)
+	if got == 0 || diff > tol {
+		t.Fatalf("%s: got=%.17g want=%.17g diff=%.3e tol=%.3e", name, got, want, diff, tol)
 	}
 }
 
@@ -375,7 +393,7 @@ func TestFloat16FiniteOutsideFP32Range(t *testing.T) {
 	// FP16 max is 65504; paired with large float32 query values (e.g. 1e35),
 	// products (6.55e39) and squared differences (1e70) overflow FP32 but remain
 	// finite in float64.
-	for _, n := range []int{8, 11, 16, 23} {
+	for _, n := range []int{4, 5, 8, 11, 16, 23} {
 		aF32 := make([]float32, n)
 		b := make([]float32, n)
 		aZero := make([]float32, n)
@@ -390,30 +408,59 @@ func TestFloat16FiniteOutsideFP32Range(t *testing.T) {
 
 		gotDot := DotFloat16Float32(a, b)
 		wantDot := dotFloat16Float32Scalar(a, b)
-		if math.IsInf(gotDot, 0) || math.IsNaN(gotDot) || gotDot != wantDot {
-			t.Fatalf("n=%d DotFloat16Float32=%v want=%v", n, gotDot, wantDot)
-		}
+		assertRelCloseFloat64(t, fmt.Sprintf("n=%d DotFloat16Float32", n), gotDot, wantDot)
 
 		gotL2 := L2SquaredFloat16Float32(a, b)
 		wantL2 := l2SquaredFloat16Float32Scalar(a, b)
-		if math.IsInf(gotL2, 0) || math.IsNaN(gotL2) || gotL2 != wantL2 {
-			t.Fatalf("n=%d L2SquaredFloat16Float32=%v want=%v", n, gotL2, wantL2)
-		}
+		assertRelCloseFloat64(t, fmt.Sprintf("n=%d L2SquaredFloat16Float32", n), gotL2, wantL2)
 
 		gotDot4 := DotFloat16Float32Batch4(a, az, a, az, b)
 		wantDot4 := dotFloat16Float32Batch4Scalar(a, az, a, az, b)
 		for lane := 0; lane < 4; lane++ {
-			if math.IsInf(gotDot4[lane], 0) || math.IsNaN(gotDot4[lane]) || gotDot4[lane] != wantDot4[lane] {
-				t.Fatalf("n=%d DotBatch4[%d]=%v want=%v", n, lane, gotDot4[lane], wantDot4[lane])
-			}
+			assertRelCloseFloat64(t, fmt.Sprintf("n=%d DotBatch4[%d]", n, lane), gotDot4[lane], wantDot4[lane])
 		}
 
 		gotL24 := L2SquaredFloat16Float32Batch4(a, az, a, az, b)
 		wantL24 := l2SquaredFloat16Float32Batch4Scalar(a, az, a, az, b)
 		for lane := 0; lane < 4; lane++ {
-			if math.IsInf(gotL24[lane], 0) || math.IsNaN(gotL24[lane]) || gotL24[lane] != wantL24[lane] {
-				t.Fatalf("n=%d L2Batch4[%d]=%v want=%v", n, lane, gotL24[lane], wantL24[lane])
-			}
+			assertRelCloseFloat64(t, fmt.Sprintf("n=%d L2Batch4[%d]", n, lane), gotL24[lane], wantL24[lane])
+		}
+	}
+}
+
+func TestFloat16UnderflowOutsideFP32Range(t *testing.T) {
+	// Small products (e.g. FP16 smallest subnormal 2^-24 * 1e-38 ≈ 5.96e-46) and
+	// squared differences (e.g. (0 - 1e-30)^2 = 1e-60) underflow to 0 in FP32
+	// but remain exact normal values in float64.
+	for _, n := range []int{4, 5, 8, 11, 16, 23} {
+		aMin := make([]uint16, n)
+		aZero := make([]uint16, n)
+		bDot := make([]float32, n)
+		bL2 := make([]float32, n)
+		for i := 0; i < n; i++ {
+			aMin[i] = 0x0001 // 2^-24 ≈ 5.960464477539063e-8
+			bDot[i] = 1e-38
+			bL2[i] = 1e-30
+		}
+
+		gotDot := DotFloat16Float32(aMin, bDot)
+		wantDot := dotFloat16Float32Scalar(aMin, bDot)
+		assertRelCloseFloat64(t, fmt.Sprintf("n=%d DotFloat16Underflow", n), gotDot, wantDot)
+
+		gotL2 := L2SquaredFloat16Float32(aZero, bL2)
+		wantL2 := l2SquaredFloat16Float32Scalar(aZero, bL2)
+		assertRelCloseFloat64(t, fmt.Sprintf("n=%d L2Float16Underflow", n), gotL2, wantL2)
+
+		gotDot4 := DotFloat16Float32Batch4(aMin, aZero, aMin, aZero, bDot)
+		wantDot4 := dotFloat16Float32Batch4Scalar(aMin, aZero, aMin, aZero, bDot)
+		for lane := 0; lane < 4; lane++ {
+			assertRelCloseFloat64(t, fmt.Sprintf("n=%d DotBatch4Underflow[%d]", n, lane), gotDot4[lane], wantDot4[lane])
+		}
+
+		gotL24 := L2SquaredFloat16Float32Batch4(aZero, aMin, aZero, aMin, bL2)
+		wantL24 := l2SquaredFloat16Float32Batch4Scalar(aZero, aMin, aZero, aMin, bL2)
+		for lane := 0; lane < 4; lane++ {
+			assertRelCloseFloat64(t, fmt.Sprintf("n=%d L2Batch4Underflow[%d]", n, lane), gotL24[lane], wantL24[lane])
 		}
 	}
 }
