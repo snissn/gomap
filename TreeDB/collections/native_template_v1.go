@@ -48,6 +48,90 @@ func nativeTemplateParseCharge(source int) (uint64, error) {
 	}
 	return amount + extra, nil
 }
+
+// nativeTemplateDocConversionCharge bounds worst-case slotted conversion
+// expansion + offset scratch for a TD1H/TD1E document body (1-byte null/bool
+// fields can expand to ~5B stored slotted data + 8B offset slice entry = 13B/B).
+func nativeTemplateDocConversionCharge(docBytes uint64) (uint64, error) {
+	if docBytes == 0 {
+		return 0, nil
+	}
+	const maxExpansionFactor = 14
+	if docBytes > ^uint64(0)/maxExpansionFactor {
+		return 0, memtable.ErrCOWCapacity
+	}
+	return memtable.COWAllocationCharge(docBytes * maxExpansionFactor), nil
+}
+
+// nativeTemplateInsertDocumentParseCharge bounds the temporary allocations
+// performed by parseTemplateV1InsertDocument and prepareTemplateV1InsertDocuments
+// for a single insert document input (TD1E envelope, TD1H hash document, or
+// TD1D stored document) by inspecting the zero-alloc envelope header rather
+// than charging the entire document payload as template definitions.
+func nativeTemplateInsertDocumentParseCharge(raw []byte) (uint64, error) {
+	if len(raw) >= 4 && raw[0] == 'T' && raw[1] == 'D' && raw[2] == '1' {
+		switch raw[3] {
+		case 'D':
+			return 0, nil
+		case 'H':
+			return nativeTemplateDocConversionCharge(uint64(len(raw)))
+		}
+	}
+	pos := 0
+	if !consumeMagic(raw, &pos, templateV1InputMagic) {
+		return 0, nil
+	}
+	templateCount, err := readTemplateV1Uvarint(raw, &pos)
+	if err != nil {
+		return nativeTemplateParseCharge(len(raw))
+	}
+	if templateCount > uint64((len(raw)-pos)/38) {
+		return nativeTemplateParseCharge(len(raw))
+	}
+	var templateBytes uint64
+	for i := uint64(0); i < templateCount; i++ {
+		if len(raw)-pos < 32 {
+			return nativeTemplateParseCharge(len(raw))
+		}
+		pos += 32
+		recordLen, err := readTemplateV1Uvarint(raw, &pos)
+		if err != nil || recordLen > uint64(len(raw)-pos) {
+			return nativeTemplateParseCharge(len(raw))
+		}
+		if recordLen > ^uint64(0)-templateBytes {
+			return 0, memtable.ErrCOWCapacity
+		}
+		templateBytes += recordLen
+		pos += int(recordLen)
+	}
+	docBytes := uint64(len(raw) - pos)
+	total, err := nativeTemplateDocConversionCharge(docBytes)
+	if err != nil {
+		return 0, err
+	}
+	if templateCount == 0 {
+		return total, nil
+	}
+	field := uint64(unsafe.Sizeof(string(""))) + 8
+	record := 3*uint64(unsafe.Sizeof(templateV1Record{})) + uint64(unsafe.Sizeof(templateV1Template{})) + 4*768
+	if templateBytes > ^uint64(0)/(field+8) {
+		return 0, memtable.ErrCOWCapacity
+	}
+	fieldCharge := memtable.COWAllocationCharge(templateBytes * (field + 8))
+	if templateCount > ^uint64(0)/record {
+		return 0, memtable.ErrCOWCapacity
+	}
+	recordCharge := memtable.COWAllocationCharge(templateCount * record)
+	if fieldCharge > ^uint64(0)-total {
+		return 0, memtable.ErrCOWCapacity
+	}
+	total += fieldCharge
+	if recordCharge > ^uint64(0)-total {
+		return 0, memtable.ErrCOWCapacity
+	}
+	total += recordCharge
+	return total, nil
+}
 func (r *nativeTemplateResolver) lookupTemplateV1(id uint64) (*templateV1Template, error) {
 	if err := r.admit(memtable.COWAllocationCharge(12)); err != nil {
 		return nil, err
@@ -191,9 +275,12 @@ func (t *NativeJSONTxn) prepareTemplateDocuments(g *nativeJSONTxnBinding, docume
 		return prepared, opts, err
 	}
 	for _, doc := range documents {
-		amount, err := nativeTemplateParseCharge(len(doc))
+		amount, err := nativeTemplateInsertDocumentParseCharge(doc)
 		if err != nil {
 			return nil, opts, err
+		}
+		if amount == 0 {
+			continue
 		}
 		if err = t.admitStage(g, amount); err != nil {
 			return nil, opts, err

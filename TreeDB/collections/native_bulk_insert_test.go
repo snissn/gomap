@@ -1774,14 +1774,20 @@ func TestNativeBulkInsertPreimageTemplateV1RejectsOversizedParseBeforePrepare(t 
 	}
 
 	// Build a batch of template-v1 envelopes whose combined
-	// nativeTemplateParseCharge (~22 MiB) exceeds the 4 MiB MaxInFlightBytes
-	// COW budget so admission must reject before parsing.
-	bigPad := strings.Repeat("a", 8192)
-	doc, err := EncodeTemplateV1DocumentJSON([]byte(`{"_id":"big","payload":"` + bigPad + `"}`))
+	// nativeTemplateInsertDocumentParseCharge exceeds the 4 MiB MaxInFlightBytes
+	// COW budget (2 MiB usable after maintenance reservation) so admission must
+	// reject before parsing.
+	var sb strings.Builder
+	sb.WriteString(`{"_id":"big"`)
+	for f := 0; f < 64; f++ {
+		fmt.Fprintf(&sb, `,"field_%02d_template_name":"v"`, f)
+	}
+	sb.WriteByte('}')
+	doc, err := EncodeTemplateV1DocumentJSON([]byte(sb.String()))
 	if err != nil {
 		t.Fatalf("encode: %v", err)
 	}
-	const batchCount = 32
+	const batchCount = 128
 	ids := make([][]byte, batchCount)
 	docs := make([][]byte, batchCount)
 	for i := 0; i < batchCount; i++ {
