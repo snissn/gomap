@@ -2196,6 +2196,7 @@ typedef struct CollScanState {
   uint64_t cursor_id;
   bool terminal;
   unsigned char *page_buf;
+  size_t page_cap;
   size_t page_len;
   size_t page_off;
   uint32_t page_left;
@@ -2473,15 +2474,19 @@ static void build_and_send_query_open(ForeignScanState *node, CollScanState *s,
   s->page_left = rflags & 0x7fffffffU;
 
   size_t rem = (size_t)(end - p);
-  if (s->page_buf) {
-    pfree(s->page_buf);
-    s->page_buf = NULL;
-  }
   if (rem > 0) {
-    MemoryContext old = MemoryContextSwitchTo(node->ss.ps.state->es_query_cxt);
-    s->page_buf = (unsigned char *)palloc(rem);
+    if (rem > s->page_cap) {
+      MemoryContext old = MemoryContextSwitchTo(node->ss.ps.state->es_query_cxt);
+      if (s->page_buf) {
+        pfree(s->page_buf);
+        s->page_buf = NULL;
+        s->page_cap = 0;
+      }
+      s->page_buf = (unsigned char *)palloc(rem);
+      s->page_cap = rem;
+      MemoryContextSwitchTo(old);
+    }
     memcpy(s->page_buf, p, rem);
-    MemoryContextSwitchTo(old);
   }
   s->page_len = rem;
   s->page_off = 0;
@@ -2583,15 +2588,19 @@ static bool col_fetch_next_page(ForeignScanState *node, CollScanState *s) {
     s->cursor_id = 0;
 
   size_t rem = (size_t)(end - p);
-  if (s->page_buf) {
-    pfree(s->page_buf);
-    s->page_buf = NULL;
-  }
   if (rem > 0) {
-    MemoryContext old = MemoryContextSwitchTo(node->ss.ps.state->es_query_cxt);
-    s->page_buf = (unsigned char *)palloc(rem);
+    if (rem > s->page_cap) {
+      MemoryContext old = MemoryContextSwitchTo(node->ss.ps.state->es_query_cxt);
+      if (s->page_buf) {
+        pfree(s->page_buf);
+        s->page_buf = NULL;
+        s->page_cap = 0;
+      }
+      s->page_buf = (unsigned char *)palloc(rem);
+      s->page_cap = rem;
+      MemoryContextSwitchTo(old);
+    }
     memcpy(s->page_buf, p, rem);
-    MemoryContextSwitchTo(old);
   }
   s->page_len = rem;
   s->page_off = 0;
@@ -2843,15 +2852,19 @@ static bool col_fetch_next_multiget_chunk(ForeignScanState *node,
     s->cursor_id = 0;
 
   size_t rem = (size_t)(end - p);
-  if (s->page_buf) {
-    pfree(s->page_buf);
-    s->page_buf = NULL;
-  }
   if (rem > 0) {
-    MemoryContext old = MemoryContextSwitchTo(node->ss.ps.state->es_query_cxt);
-    s->page_buf = (unsigned char *)palloc(rem);
+    if (rem > s->page_cap) {
+      MemoryContext old = MemoryContextSwitchTo(node->ss.ps.state->es_query_cxt);
+      if (s->page_buf) {
+        pfree(s->page_buf);
+        s->page_buf = NULL;
+        s->page_cap = 0;
+      }
+      s->page_buf = (unsigned char *)palloc(rem);
+      s->page_cap = rem;
+      MemoryContextSwitchTo(old);
+    }
     memcpy(s->page_buf, p, rem);
-    MemoryContextSwitchTo(old);
   }
   s->page_len = rem;
   s->page_off = 0;
@@ -3003,6 +3016,7 @@ static void col_close_cursor(CollScanState *s) {
     pfree(s->page_buf);
     s->page_buf = NULL;
   }
+  s->page_cap = 0;
   s->page_len = 0;
   s->page_off = 0;
   s->page_left = 0;
