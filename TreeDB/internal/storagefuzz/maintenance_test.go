@@ -909,11 +909,13 @@ func runBackgroundStorageCompactionAdmission(t *testing.T, profile treedb.Profil
 	// Explicitly size index chunks to 4 MiB so the small fixture seeds
 	// deterministic index chunk_slack debt for background compaction admission.
 	opts.ChunkSize = 4 << 20
+	opts.FlushThreshold = 16 << 10
 	opts.WALMaxSegmentBytes = 64 << 10
 	opts.KeepRecent = 1
 	opts.IndexOuterLeavesInValueLog = true
 	opts.IndexInternalBaseDelta = false
-	opts.ValueLog.PointerThreshold = 64
+	opts.ValueLog.PointerThreshold = 1
+	opts.ValueLog.ForcePointers = true
 	opts.ValueLog.AllowOuterLeafZSTD = true
 	opts.BackgroundIndexVacuumInterval = -1
 	opts.BackgroundStorageCompactionInterval = time.Hour
@@ -999,6 +1001,19 @@ func runBackgroundStorageCompactionAdmission(t *testing.T, profile treedb.Profil
 
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
+
+	// Explicitly assert non-vacuum actionable debt before running background
+	// compaction so Linux/macOS never mask a missing Windows debt seed (on
+	// Windows, IndexVacuumRequired alone is not actionable).
+	plan, err := db.CompactStoragePlan(ctx, treedb.CompactStorageOptions{Mode: treedb.CompactStorageDefault})
+	if err != nil {
+		t.Fatalf("CompactStoragePlan: %v", err)
+	}
+	debt := plan.RemainingDebt
+	t.Logf("bg_storage_compaction_admission pre-run plan.RemainingDebt=%+v", debt)
+	if debt.ValueLogGCSegments == 0 && debt.ValueLogRewriteSegments == 0 && debt.LeafGCGenerations == 0 && debt.LeafPackGenerations == 0 {
+		t.Fatalf("expected non-vacuum actionable storage debt before RunBackgroundStorageCompactionOnce, got %+v", debt)
+	}
 
 	// Run synchronous debt-gated compaction pass and verify it actually performed work.
 	didWork1, err := db.RunBackgroundStorageCompactionOnce(ctx)
