@@ -4030,5 +4030,14 @@ func TestSQLDialect_CodexFinalRegressions(t *testing.T) {
 		if _, err := tdbsql.CompileSelect(outerCol, mgr, extParsed.(*tdbsql.SelectStmt), nil, query.QueryOptions{}); !errors.Is(err, tdbsql.ErrUnsupportedSQL) {
 			t.Fatalf("CompileSelect on extended CTE err=%v, want ErrUnsupportedSQL", err)
 		}
+
+		// Codex 4818277791: Unqualified JOIN ON operands resolve against both source schemas regardless of order.
+		var jx, jy int64
+		if err := db.QueryRow(`WITH l AS (SELECT 1 AS x), r AS (SELECT 1 AS y) SELECT x, y FROM l JOIN r ON y = x`).Scan(&jx, &jy); err != nil {
+			t.Fatalf("unqualified reversed JOIN ON y = x: %v", err)
+		}
+		if jx != 1 || jy != 1 {
+			t.Fatalf("unqualified reversed JOIN ON y = x got (%d, %d), want (1, 1)", jx, jy)
+		}
 	})
 }

@@ -1387,6 +1387,21 @@ func (ec *extendedExecCtx) execMemJoin(
 	}
 	if lIsRight || rIsLeft {
 		leftKeyPath, rightKeyPath = j.RightField, j.LeftField
+	} else if !lIsLeft && !lIsRight && !rIsLeft && !rIsRight {
+		_, _, lInLeft := left.resolvePath(j.LeftField)
+		_, _, lInRight := right.resolvePath(j.LeftField)
+		_, _, rInLeft := left.resolvePath(j.RightField)
+		_, _, rInRight := right.resolvePath(j.RightField)
+		lOnlyLeft := lInLeft && !lInRight
+		lOnlyRight := lInRight && !lInLeft
+		rOnlyLeft := rInLeft && !rInRight
+		rOnlyRight := rInRight && !rInLeft
+		if (lOnlyLeft && rOnlyLeft) || (lOnlyRight && rOnlyRight) {
+			return nil, fmt.Errorf("%w: JOIN ON must reference one left and one right column", ErrUnsupportedSQL)
+		}
+		if lOnlyRight || rOnlyLeft {
+			leftKeyPath, rightKeyPath = j.RightField, j.LeftField
+		}
 	}
 
 	if leftKeyPath == "" {
