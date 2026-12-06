@@ -210,12 +210,36 @@ func (db *DB) beginRootPublicationBuildGroup(basis *Snapshot, lease *StableResou
 		return nil, err
 	}
 	for {
+		// The teardown admission keeps Close out. Vacuum replaces the runtime
+		// under db.mu, then retires it outside the cutover. Capture both
+		// pointers while the runtime is still current, without holding db.mu
+		// across builder admission, which can wait for publication.
+		db.mu.RLock()
 		runtime := db.rootPublication
-		if runtime == nil || runtime.coordinator == nil {
+		var coordinator *rootpublication.Coordinator
+		if runtime != nil {
+			coordinator = runtime.coordinator
+		}
+		db.mu.RUnlock()
+		if coordinator == nil {
 			return nil, errors.New("missing root publication coordinator")
 		}
-		builder, err := runtime.coordinator.AcquireBuilder(context.Background())
+		if hook := db.testBuildGroupAfterRuntimeCaptureHook; hook != nil {
+			hook()
+		}
+		builder, err := coordinator.AcquireBuilder(context.Background())
 		if err != nil {
+			if err == rootpublication.ErrClosed && !db.closing.Load() {
+				db.mu.RLock()
+				displaced := db.rootPublication != nil && db.rootPublication != runtime
+				db.mu.RUnlock()
+				if displaced {
+					if poison := db.publicationPoisonedError(); poison != nil {
+						return nil, poison
+					}
+					continue
+				}
+			}
 			return nil, publicRootPublicationErrorV1(err)
 		}
 
@@ -243,7 +267,7 @@ func (db *DB) beginRootPublicationBuildGroup(basis *Snapshot, lease *StableResou
 			}
 			continue
 		}
-		group.coordinator = runtime.coordinator
+		group.coordinator = coordinator
 		group.builder = builder
 		group.writeLocked = true
 		break
