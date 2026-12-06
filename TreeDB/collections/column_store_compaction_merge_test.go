@@ -365,6 +365,15 @@ func TestColumnStoreCompactInsertOnlyMergeExhaustsVacuumRetries(t *testing.T) {
 	}
 }
 
+func loadTypedCompactionStateForTest(tb testing.TB, col *Collection, ctx context.Context) (columnStoreCompactionState, func()) {
+	tb.Helper()
+	state, closeState, err := col.loadColumnStoreCompactionState(ctx)
+	if err != nil {
+		tb.Fatalf("loadColumnStoreCompactionState: %v", err)
+	}
+	return state, closeState
+}
+
 func TestMaterializeInsertOnlyWindowRowsParallelMatchesSerial(t *testing.T) {
 	const numBatches = 12
 	const rowsPerBatch = 16
@@ -564,10 +573,7 @@ func BenchmarkMaterializeInsertOnlyWindowRows(b *testing.B) {
 	defer closeFn()
 
 	ctx := context.Background()
-	state, closeState, err := col.loadColumnStoreCompactionState(ctx)
-	if err != nil {
-		b.Fatalf("loadColumnStoreCompactionState: %v", err)
-	}
+	state, closeState := loadTypedCompactionStateForTest(b, col, ctx)
 	defer closeState()
 
 	genSet := make(map[uint64]struct{}, numBatches)
@@ -976,6 +982,11 @@ func BenchmarkColumnStoreCompactInsertOnlyMergeBatchedVsSingleWindow(b *testing.
 
 func openTypedSemanticStreamEventsCollection(tb testing.TB) (*backenddb.DB, *Collection) {
 	tb.Helper()
+	return openTypedEventsCollection(tb, "events", true, false)
+}
+
+func openTypedEventsCollection(tb testing.TB, name string, semanticStream bool, withExtraBool bool) (*backenddb.DB, *Collection) {
+	tb.Helper()
 	dir := tb.TempDir()
 	if err := backenddb.SaveFormatConfig(dir, backenddb.FormatConfig{RequiredFeatures: []string{backenddb.RequiredFeatureCommandWALV1}}); err != nil {
 		tb.Fatalf("SaveFormatConfig: %v", err)
@@ -986,13 +997,24 @@ func openTypedSemanticStreamEventsCollection(tb testing.TB) (*backenddb.DB, *Col
 	}
 	mgr := NewCollectionManager(d)
 	cfg := typedColumnSortKeyConfig1948(typedColumnQ2ClickHouseSortKey1950())
-	cfg.RetainedPayload = ColumnRetainedPayloadNonColumn
-	cfg.RetainedPayloadEncoding = ColumnRetainedPayloadEncodingSemanticStreamV1
-	if _, err := mgr.CreateCollection(&CollectionMeta{Name: "events", Options: CollectionOptions{ColumnStore: cfg}}); err != nil {
+	if semanticStream {
+		cfg.RetainedPayload = ColumnRetainedPayloadNonColumn
+		cfg.RetainedPayloadEncoding = ColumnRetainedPayloadEncodingSemanticStreamV1
+	}
+	if withExtraBool {
+		extra := cfg.Columns[0]
+		extra.Name = "is_reply"
+		extra.Path = "is_reply"
+		extra.ValueType = "bool"
+		extra.Nullable = true
+		extra.Owner = TypedStorageOwnerColumnPart
+		cfg.Columns = append(cfg.Columns, extra)
+	}
+	if _, err := mgr.CreateCollection(&CollectionMeta{Name: name, Options: CollectionOptions{ColumnStore: cfg}}); err != nil {
 		_ = d.Close()
 		tb.Fatalf("CreateCollection: %v", err)
 	}
-	col, err := mgr.OpenCollection("events")
+	col, err := mgr.OpenCollection(name)
 	if err != nil {
 		_ = d.Close()
 		tb.Fatalf("OpenCollection: %v", err)
@@ -1106,32 +1128,8 @@ func TestMaterializeInsertOnlyWindowRowsDenseIDRangeParity(t *testing.T) {
 	const rowsPerBatch = 512
 	const totalRows = numBatches * rowsPerBatch
 
-	dir := t.TempDir()
-	if err := backenddb.SaveFormatConfig(dir, backenddb.FormatConfig{RequiredFeatures: []string{backenddb.RequiredFeatureCommandWALV1}}); err != nil {
-		t.Fatalf("SaveFormatConfig: %v", err)
-	}
-	d, err := backenddb.Open(backenddb.Options{Dir: dir, DisableBackgroundPrune: true})
-	if err != nil {
-		t.Fatalf("Open: %v", err)
-	}
+	d, col := openTypedEventsCollection(t, "events_dense_parity", false, true)
 	defer func() { _ = d.Close() }()
-
-	mgr := NewCollectionManager(d)
-	cfg := typedColumnSortKeyConfig1948(typedColumnQ2ClickHouseSortKey1950())
-	cfg.Columns = append(cfg.Columns, ColumnStoreColumn{
-		Name:      "is_reply",
-		Path:      "is_reply",
-		ValueType: ColumnStoreValueBool,
-		Nullable:  true,
-		Owner:     TypedStorageOwnerColumnPart,
-	})
-	if _, err := mgr.CreateCollection(&CollectionMeta{Name: "events_dense_parity", Options: CollectionOptions{ColumnStore: cfg}}); err != nil {
-		t.Fatalf("CreateCollection: %v", err)
-	}
-	col, err := mgr.OpenCollection("events_dense_parity")
-	if err != nil {
-		t.Fatalf("OpenCollection: %v", err)
-	}
 
 	for batchIdx := 0; batchIdx < numBatches; batchIdx++ {
 		ids := make([][]byte, rowsPerBatch)
@@ -1166,10 +1164,7 @@ func TestMaterializeInsertOnlyWindowRowsDenseIDRangeParity(t *testing.T) {
 	}
 
 	ctx := context.Background()
-	state, closeState, err := col.loadColumnStoreCompactionState(ctx)
-	if err != nil {
-		t.Fatalf("loadColumnStoreCompactionState: %v", err)
-	}
+	state, closeState := loadTypedCompactionStateForTest(t, col, ctx)
 	defer closeState()
 
 	genSet := make(map[uint64]struct{}, numBatches)
@@ -1251,32 +1246,8 @@ func BenchmarkInsertOnlyWindowMaterializeDenseIDRange(b *testing.B) {
 	const rowsPerBatch = 16384
 	const totalRows = numBatches * rowsPerBatch
 
-	dir := b.TempDir()
-	if err := backenddb.SaveFormatConfig(dir, backenddb.FormatConfig{RequiredFeatures: []string{backenddb.RequiredFeatureCommandWALV1}}); err != nil {
-		b.Fatalf("SaveFormatConfig: %v", err)
-	}
-	d, err := backenddb.Open(backenddb.Options{Dir: dir, DisableBackgroundPrune: true})
-	if err != nil {
-		b.Fatalf("Open: %v", err)
-	}
+	d, col := openTypedEventsCollection(b, "events_dense", false, true)
 	defer func() { _ = d.Close() }()
-
-	mgr := NewCollectionManager(d)
-	cfg := typedColumnSortKeyConfig1948(typedColumnQ2ClickHouseSortKey1950())
-	cfg.Columns = append(cfg.Columns, ColumnStoreColumn{
-		Name:      "is_reply",
-		Path:      "is_reply",
-		ValueType: ColumnStoreValueBool,
-		Nullable:  true,
-		Owner:     TypedStorageOwnerColumnPart,
-	})
-	if _, err := mgr.CreateCollection(&CollectionMeta{Name: "events_dense", Options: CollectionOptions{ColumnStore: cfg}}); err != nil {
-		b.Fatalf("CreateCollection: %v", err)
-	}
-	col, err := mgr.OpenCollection("events_dense")
-	if err != nil {
-		b.Fatalf("OpenCollection: %v", err)
-	}
 
 	ids := make([][]byte, rowsPerBatch)
 	docs := make([][]byte, rowsPerBatch)
@@ -1301,10 +1272,7 @@ func BenchmarkInsertOnlyWindowMaterializeDenseIDRange(b *testing.B) {
 	}
 
 	ctx := context.Background()
-	state, closeState, err := col.loadColumnStoreCompactionState(ctx)
-	if err != nil {
-		b.Fatalf("loadColumnStoreCompactionState: %v", err)
-	}
+	state, closeState := loadTypedCompactionStateForTest(b, col, ctx)
 	defer closeState()
 
 	genSet := make(map[uint64]struct{}, numBatches)

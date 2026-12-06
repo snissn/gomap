@@ -2480,11 +2480,10 @@ type columnPhysicalAssetEncodedIDMeta struct {
 func parseColumnPhysicalAssetEncodedIDMeta(
 	raw []byte,
 	ref ColumnAssetRef,
-	expectedCollection string,
-	cfg *ColumnStoreConfig,
+	view *columnPhysicalScanSnapshotView,
 	expectedOperation ColumnPublishOperation,
 ) (columnPhysicalAssetEncodedIDMeta, bool, error) {
-	header, version, rowsOffset, err := parseColumnPhysicalAssetScanHeader(raw, ref, expectedCollection, cfg, expectedOperation)
+	header, version, rowsOffset, err := parseColumnPhysicalAssetScanHeader(raw, ref, view.CollectionName, &view.Config, expectedOperation)
 	if err != nil {
 		return columnPhysicalAssetEncodedIDMeta{}, false, err
 	}

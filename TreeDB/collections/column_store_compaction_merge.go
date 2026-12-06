@@ -554,14 +554,14 @@ func (c *Collection) materializeInsertOnlySingleAssetRows(
 	// carry zero inline row columns, so all columns come from typed_column_part.
 	// Bypass per-row visitor dispatch and materialize IDs + typed columns in
 	// L2-cache-friendly tiles directly into pre-zeroed value slabs.
-	if expectedRowCols == 0 && (numCols == 0 || hasTypedOwners) && view.ColumnStoreEnabled && view.Config.Enabled && view.Config.ActiveManifest != nil {
+	if expectedRowCols == 0 && (numCols == 0 || hasTypedOwners) && view.Config.Enabled && view.Config.ActiveManifest != nil {
 		raw, err := readCache.read(ref, rawScratch)
 		if err != nil {
 			return nil, 0, rawScratch, fmt.Errorf("collections: column physical scan read generation=%d part_id=%d: %w", ref.Generation, ref.PartID, err)
 		}
 		rawScratch = raw
 		physBytes := int64(len(raw))
-		meta, ok, err := parseColumnPhysicalAssetEncodedIDMeta(raw, ref, view.CollectionName, &view.Config, assetRef.Reason)
+		meta, ok, err := parseColumnPhysicalAssetEncodedIDMeta(raw, ref, &view, assetRef.Reason)
 		if err != nil {
 			return nil, physBytes, rawScratch, fmt.Errorf("collections: column physical scan decode generation=%d part_id=%d: %w", ref.Generation, ref.PartID, err)
 		}
