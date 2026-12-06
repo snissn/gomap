@@ -32,6 +32,11 @@ import (
 const columnRetainedSemanticStreamV1BlockRows = 4096
 const maxColumnRetainedSemanticStreamV1CompressedRawBlockBytes = 512 << 20
 const columnRetainedSemanticStreamV1ZSTDWindowSize = 1 << 20
+
+// zstdDecodeFastSlack is the trailing capacity slack (>= zstd's
+// compressedBlockOverAlloc = 32 B) needed so zstd.DecodeAll selects its fast
+// unrolled assembly path instead of the bounds-exact _safe_ fallback.
+const zstdDecodeFastSlack = 32
 const columnRetainedSemanticStreamV1RawBlockScratchMaxRetainedBytes = 8 << 20
 const columnRetainedSemanticStreamV1RawBlockScratchPoolSlots = 4
 const columnRetainedSemanticStreamV2BlockKeySize = 8
@@ -2975,7 +2980,8 @@ func decodeColumnRetainedSemanticStreamV1StoredBlock(block []byte) ([]byte, erro
 		if err != nil {
 			return nil, fmt.Errorf("collections: create semantic-stream-v1 retained block zstd decoder: %w", err)
 		}
-		raw, err = dec.DecodeAll(block[off:], make([]byte, 0, int(rawBytes)))
+		// +zstdDecodeFastSlack (+32 B) exits zstd's bounds-exact _safe_ asm fallback.
+		raw, err = dec.DecodeAll(block[off:], make([]byte, 0, int(rawBytes)+zstdDecodeFastSlack))
 		if err != nil {
 			dec.Close()
 			return nil, fmt.Errorf("collections: decode semantic-stream-v1 retained block zstd payload: %w", err)

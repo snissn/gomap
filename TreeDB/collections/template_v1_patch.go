@@ -2987,17 +2987,13 @@ func (c *Collection) nativeUpdateTemplateV1PatchBatch(items []TemplateV1PatchBat
 		lastErr             error
 		expectedIncarnation uint64
 	)
-	maxAttempts := 1
-	if len(items) == 1 {
-		maxAttempts = maxCollectionMutationRetries
-	}
-	for attempt := 0; attempt < maxAttempts; attempt++ {
+	for attempt := 0; attempt < maxCollectionMutationRetries; attempt++ {
 		if c.manager.isClosing() {
 			return nil, TemplateV1PatchStats{}, backenddb.ErrClosed
 		}
 		var incarnationChanged bool
 		results, stats, committed, incarnationChanged, err = c.nativeUpdateTemplateV1PatchBatchCommit(items, trustedRowSchema, &expectedIncarnation)
-		if err != nil && !incarnationChanged && maxAttempts > 1 && nativeSingleMutationRetryable(err) {
+		if err != nil && !incarnationChanged && nativeSingleMutationRetryable(err) {
 			lastErr = err
 			waitBeforeCollectionMutationRetry(attempt)
 			continue

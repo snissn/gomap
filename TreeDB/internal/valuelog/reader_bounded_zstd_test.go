@@ -199,3 +199,25 @@ func TestNoDictBlockDecodeIgnoresExcessDestinationCapacity(t *testing.T) {
 		t.Fatalf("pooled block destination error=%v, want decoder size limit", err)
 	}
 }
+
+func TestNoDictFrameDecodeRejectsOutputWithinFastSlack(t *testing.T) {
+	enc, err := zstd.NewWriter(nil, zstd.WithEncoderConcurrency(1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer enc.Close()
+
+	raw := bytes.Repeat([]byte("slack-check"), 16) // 176 bytes
+	payload := enc.EncodeAll(raw, nil)
+	// Admitted rawLen is 16 bytes smaller than actual decoded output (within the
+	// 32-byte zstdDecodeFastSlack window). DecodeAll may decode into the slack,
+	// and decodeFramePayloadTo must still reject with ErrCorrupt.
+	_, err = decodeFramePayloadTo(FrameHeader{Flags: FrameFlagCompressed}, payload, nil, uint32(len(raw)-16), nil)
+	if !errors.Is(err, ErrCorrupt) {
+		t.Fatalf("within-slack oversized frame error=%v, want ErrCorrupt", err)
+	}
+	_, err = decodeBlockPayload(uint8(BlockCodecZSTD), payload, uint32(len(raw)-16), nil)
+	if !errors.Is(err, ErrCorrupt) {
+		t.Fatalf("within-slack oversized block error=%v, want ErrCorrupt", err)
+	}
+}

@@ -275,6 +275,19 @@ func typedColumnCodecLayouts() []typedColumnCodecLayout {
 			},
 		},
 		{
+			name: "delta_bitpack",
+			rows: len(deltaValues),
+			encode: func(tb testing.TB, builder *GranuleBuilder, compression Compression) EncodedGranule {
+				return mustBuildTypedColumnInt64(tb, builder, EncodingDeltaBitpack, compression, deltaValues)
+			},
+			assertRoundTrip: func(tb testing.TB, reader *GranuleReader, g EncodedGranule) {
+				assertTypedColumnInt64RoundTrip(tb, reader, g, deltaValues)
+			},
+			decodeChecksum: func(tb testing.TB, reader *GranuleReader, g EncodedGranule) uint64 {
+				return checksumTypedColumnInt64(tb, reader, g)
+			},
+		},
+		{
 			name: "nullable_int64",
 			rows: len(nullableValues),
 			encode: func(tb testing.TB, builder *GranuleBuilder, compression Compression) EncodedGranule {

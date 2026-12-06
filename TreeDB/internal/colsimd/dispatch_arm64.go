@@ -47,6 +47,9 @@ func bitmapExtractIndicesARM64(dst *int, bitmap *uint64, words int) int
 func bitmapExtractIndicesU32ARM64(dst *uint32, bitmap *uint64, words int) int
 
 //go:noescape
+func bitmapExtractIndicesU32NEON(dst *uint32, bitmap *uint64, words int, need int) int
+
+//go:noescape
 func sumInt64NEON(src *int64, n int) int64
 
 //go:noescape
@@ -243,7 +246,11 @@ func bitmapExtractIndicesU32(dst []uint32, bitmap []uint64, maxRow int) []uint32
 	dst = dst[:oldLen+need]
 	written := 0
 	if fullWords > 0 {
-		written = bitmapExtractIndicesU32ARM64(&dst[oldLen], &bitmap[0], fullWords)
+		if need >= fullWords*8 {
+			written = bitmapExtractIndicesU32NEON(&dst[oldLen], &bitmap[0], fullWords, need)
+		} else {
+			written = bitmapExtractIndicesU32ARM64(&dst[oldLen], &bitmap[0], fullWords)
+		}
 	}
 	if rem := maxRow - fullWords*64; rem > 0 && fullWords < len(bitmap) {
 		word := bitmap[fullWords] & ((uint64(1) << uint(rem)) - 1)

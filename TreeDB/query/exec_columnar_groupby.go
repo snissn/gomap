@@ -273,7 +273,7 @@ func accumulateDictKeyPart(
 		return false, nil
 	}
 	if !fastIntAggColumnsReady(batch, aggs) {
-		return false, nil
+		return accumulateDictKeyFloatPart(batch, keySlot, aggs, filtered, matched, tbl, scratch)
 	}
 	if filtered && len(matched) == 0 {
 		return true, nil
@@ -286,10 +286,175 @@ func accumulateDictKeyPart(
 	if tbl.maxMemBytes > 0 && int64(dictLen)*(int64(numAggs)*32+1) > tbl.maxMemBytes/2 {
 		return false, nil
 	}
-	active := make([]uint8, dictLen)
-	partAggs := make([]fastIntAggAccum, dictLen*numAggs)
 	codes := keyCol.DictCodes
 	keyNullable := keyCol.Valid != nil || keyCol.Missing != nil
+
+	// Specialized zero-closure single-aggregate hot paths when key and
+	// visibility are dense (non-null key, no visibility bitmap).
+	if numAggs == 1 && !keyNullable && batch.Visible == nil {
+		a0 := aggs[0]
+		uDict := uint32(dictLen)
+		if a0.op == AggCountStar {
+			counts := make([]int64, dictLen)
+			if filtered {
+				for _, r := range matched {
+					if c := uint32(codes[r]); c < uDict {
+						counts[c]++
+					}
+				}
+			} else {
+				for _, c := range codes {
+					if uc := uint32(c); uc < uDict {
+						counts[uc]++
+					}
+				}
+			}
+			for ci, cnt := range counts {
+				if cnt == 0 {
+					continue
+				}
+				scratch.GroupKeys[0] = StringBytesValue(keyCol.DictBytes[ci])
+				entryIdx, err := tbl.findOrCreateGroup(scratch.GroupKeys)
+				if err != nil {
+					return true, err
+				}
+				tbl.aggs[entryIdx].count += cnt
+			}
+			return true, nil
+		}
+		col := &batch.Columns[a0.colSlot]
+		if col.Valid == nil && col.Missing == nil {
+			vals := col.Int64s
+			partAggs := make([]fastIntAggAccum, dictLen)
+			switch a0.op {
+			case AggCount:
+				if filtered {
+					for _, r := range matched {
+						if c := uint32(codes[r]); c < uDict {
+							partAggs[c].count++
+						}
+					}
+				} else {
+					for _, c := range codes {
+						if uc := uint32(c); uc < uDict {
+							partAggs[uc].count++
+						}
+					}
+				}
+			case AggSum, AggAvg:
+				if filtered {
+					for _, r := range matched {
+						c := uint32(codes[r])
+						if c >= uDict {
+							continue
+						}
+						acc := &partAggs[c]
+						v := vals[r]
+						prev := acc.sumLo
+						acc.sumLo += uint64(v)
+						if v < 0 {
+							acc.sumHi--
+						}
+						if acc.sumLo < prev {
+							acc.sumHi++
+						}
+						acc.count++
+					}
+				} else {
+					for r, c := range codes {
+						uc := uint32(c)
+						if uc >= uDict {
+							continue
+						}
+						acc := &partAggs[uc]
+						v := vals[r]
+						prev := acc.sumLo
+						acc.sumLo += uint64(v)
+						if v < 0 {
+							acc.sumHi--
+						}
+						if acc.sumLo < prev {
+							acc.sumHi++
+						}
+						acc.count++
+					}
+				}
+			case AggMax:
+				if filtered {
+					for _, r := range matched {
+						c := uint32(codes[r])
+						if c >= uDict {
+							continue
+						}
+						acc := &partAggs[c]
+						v := vals[r]
+						if acc.count == 0 || v > acc.ext {
+							acc.ext = v
+						}
+						acc.count++
+					}
+				} else {
+					for r, c := range codes {
+						uc := uint32(c)
+						if uc >= uDict {
+							continue
+						}
+						acc := &partAggs[uc]
+						v := vals[r]
+						if acc.count == 0 || v > acc.ext {
+							acc.ext = v
+						}
+						acc.count++
+					}
+				}
+			case AggMin:
+				if filtered {
+					for _, r := range matched {
+						c := uint32(codes[r])
+						if c >= uDict {
+							continue
+						}
+						acc := &partAggs[c]
+						v := vals[r]
+						if acc.count == 0 || v < acc.ext {
+							acc.ext = v
+						}
+						acc.count++
+					}
+				} else {
+					for r, c := range codes {
+						uc := uint32(c)
+						if uc >= uDict {
+							continue
+						}
+						acc := &partAggs[uc]
+						v := vals[r]
+						if acc.count == 0 || v < acc.ext {
+							acc.ext = v
+						}
+						acc.count++
+					}
+				}
+			}
+			for ci := range partAggs {
+				if partAggs[ci].count == 0 {
+					continue
+				}
+				scratch.GroupKeys[0] = StringBytesValue(keyCol.DictBytes[ci])
+				entryIdx, err := tbl.findOrCreateGroup(scratch.GroupKeys)
+				if err != nil {
+					return true, err
+				}
+				if err := partAggs[ci].applyToArenaState(tbl, &tbl.aggs[entryIdx], a0.op); err != nil {
+					return true, err
+				}
+			}
+			return true, nil
+		}
+	}
+
+	active := make([]uint8, dictLen)
+	partAggs := make([]fastIntAggAccum, dictLen*numAggs)
 	var hasNullKey bool
 	var nullAggs []fastIntAggAccum
 
@@ -979,4 +1144,492 @@ func (cp *CompiledPlan) execColumnarPairHashCountDistinct(
 	stats.MemoryBytesUsed = finalTbl.memoryUsed()
 	rows, err := cp.finalizeGroupedTable(ctx, finalTbl, stats)
 	return rows, true, err
+}
+
+const maxSafeFloatPartSum = math.MaxFloat64 / 2
+
+type fastFloatAggAccum struct {
+	count  int64
+	sum    float64
+	absSum float64
+	ext    float64
+	hasNaN bool
+	seen   bool
+}
+
+func fastFloatSumSafe(acc *fastFloatAggAccum, existing float64, hasExisting bool) bool {
+	if acc.count == 0 {
+		return true
+	}
+	if math.IsInf(acc.absSum, 0) || math.IsNaN(acc.absSum) || acc.absSum > maxSafeFloatPartSum {
+		return false
+	}
+	if math.IsInf(acc.sum, 0) || math.IsNaN(acc.sum) {
+		return false
+	}
+	if hasExisting {
+		if math.IsInf(existing, 0) || math.IsNaN(existing) {
+			return false
+		}
+		absExisting := math.Abs(existing)
+		if absExisting > maxSafeFloatPartSum || absExisting+acc.absSum > maxSafeFloatPartSum {
+			return false
+		}
+	}
+	return true
+}
+
+func fastFloatAggColumnsReady(batch *collections.ProjectedColumnBatch, aggs []fastIntAggSpec) bool {
+	n := batch.Rows
+	hasFloat := false
+	for _, a := range aggs {
+		if a.colSlot < 0 {
+			continue
+		}
+		if a.colSlot >= len(batch.Columns) {
+			return false
+		}
+		c := &batch.Columns[a.colSlot]
+		if c.Kind == collections.ProjectedColumnFloat64 && len(c.Float64s) == n {
+			hasFloat = true
+			continue
+		}
+		return false
+	}
+	return hasFloat
+}
+
+func (a *fastFloatAggAccum) applyToArenaState(tbl *arenaGroupTable, st *aggState, op AggOp) error {
+	if a.count == 0 {
+		return nil
+	}
+	switch op {
+	case AggCountStar, AggCount:
+		st.count += a.count
+	case AggSum, AggAvg:
+		if !st.hasFloat() {
+			if st.extraIdx >= 0 && tbl.aggExtras[st.extraIdx].sumBig != nil {
+				sf, _ := new(big.Float).SetInt(tbl.aggExtras[st.extraIdx].sumBig).Float64()
+				tbl.aggExtras[st.extraIdx].sumBig = nil
+				st.setSumFloat(sf)
+			} else {
+				st.setSumFloat(float64(st.sumInt()))
+			}
+			st.setHasFloat()
+		}
+		st.setSumFloat(st.sumFloat() + a.sum)
+		st.count += a.count
+	case AggMin:
+		extra, err := tbl.ensureAggExtra(st)
+		if err != nil {
+			return err
+		}
+		v := Float64Value(a.ext)
+		if !st.hasVal() {
+			extra.val = v
+			st.setHasVal()
+		} else if cmp, ok := CompareValues(v, extra.val, tbl.semantics); ok && cmp < 0 {
+			extra.val = v
+		}
+		st.count += a.count
+	case AggMax:
+		extra, err := tbl.ensureAggExtra(st)
+		if err != nil {
+			return err
+		}
+		v := Float64Value(a.ext)
+		if !st.hasVal() {
+			extra.val = v
+			st.setHasVal()
+		} else if cmp, ok := CompareValues(v, extra.val, tbl.semantics); ok && cmp > 0 {
+			extra.val = v
+		}
+		st.count += a.count
+	}
+	return nil
+}
+
+func updateFastFloatAggsRow(batch *collections.ProjectedColumnBatch, aggs []fastIntAggSpec, dst []fastFloatAggAccum, r int, sem NullSemantics) {
+	for ai, a := range aggs {
+		acc := &dst[ai]
+		if a.op == AggCountStar {
+			acc.count++
+			continue
+		}
+		col := &batch.Columns[a.colSlot]
+		if (col.Missing != nil && col.Missing[r]) || (col.Valid != nil && !col.Valid[r]) {
+			continue
+		}
+		v := col.Float64s[r]
+		switch a.op {
+		case AggCount:
+			acc.count++
+		case AggSum, AggAvg:
+			if v == v || sem == NullSemanticsMongo {
+				acc.sum += v
+				acc.absSum += math.Abs(v)
+				acc.count++
+			}
+		case AggMin:
+			if acc.count == 0 {
+				acc.ext = v
+				acc.hasNaN = v != v
+			} else if !acc.hasNaN && v == v {
+				if v < acc.ext {
+					acc.ext = v
+				}
+			} else if cmp, ok := CompareValues(Float64Value(v), Float64Value(acc.ext), sem); ok && cmp < 0 {
+				acc.ext = v
+				acc.hasNaN = v != v
+			}
+			acc.count++
+		case AggMax:
+			if acc.count == 0 {
+				acc.ext = v
+				acc.hasNaN = v != v
+			} else if !acc.hasNaN && v == v {
+				if v > acc.ext {
+					acc.ext = v
+				}
+			} else if cmp, ok := CompareValues(Float64Value(v), Float64Value(acc.ext), sem); ok && cmp > 0 {
+				acc.ext = v
+				acc.hasNaN = v != v
+			}
+			acc.count++
+		}
+	}
+}
+
+func accumulateDictKeyFloatPart(
+	batch *collections.ProjectedColumnBatch,
+	keySlot int,
+	aggs []fastIntAggSpec,
+	filtered bool,
+	matched []int,
+	tbl *arenaGroupTable,
+	scratch *ExecutorScratch,
+) (bool, error) {
+	if !fastFloatAggColumnsReady(batch, aggs) {
+		return false, nil
+	}
+	keyCol := &batch.Columns[keySlot]
+	if filtered && len(matched) == 0 {
+		return true, nil
+	}
+	dictLen := len(keyCol.DictBytes)
+	numAggs := len(aggs)
+	if dictLen == 0 || numAggs == 0 {
+		return false, nil
+	}
+	if tbl.maxMemBytes > 0 && int64(dictLen)*(int64(numAggs)*32+1) > tbl.maxMemBytes/2 {
+		return false, nil
+	}
+	codes := keyCol.DictCodes
+	keyNullable := keyCol.Valid != nil || keyCol.Missing != nil
+	sem := tbl.semantics
+
+	if numAggs == 1 && !keyNullable && batch.Visible == nil {
+		a0 := aggs[0]
+		col := &batch.Columns[a0.colSlot]
+		if col.Valid == nil && col.Missing == nil {
+			vals := col.Float64s
+			uDict := uint32(dictLen)
+			partAggs := make([]fastFloatAggAccum, dictLen)
+			switch a0.op {
+			case AggCount:
+				if filtered {
+					for _, r := range matched {
+						if c := uint32(codes[r]); c < uDict {
+							partAggs[c].count++
+							partAggs[c].seen = true
+						}
+					}
+				} else {
+					for _, c := range codes {
+						if uc := uint32(c); uc < uDict {
+							partAggs[uc].count++
+							partAggs[uc].seen = true
+						}
+					}
+				}
+			case AggSum, AggAvg:
+				if filtered {
+					for _, r := range matched {
+						c := uint32(codes[r])
+						if c >= uDict {
+							continue
+						}
+						acc := &partAggs[c]
+						acc.seen = true
+						v := vals[r]
+						if v == v || sem == NullSemanticsMongo {
+							acc.sum += v
+							acc.absSum += math.Abs(v)
+							acc.count++
+						}
+					}
+				} else {
+					for r, c := range codes {
+						uc := uint32(c)
+						if uc >= uDict {
+							continue
+						}
+						acc := &partAggs[uc]
+						acc.seen = true
+						v := vals[r]
+						if v == v || sem == NullSemanticsMongo {
+							acc.sum += v
+							acc.absSum += math.Abs(v)
+							acc.count++
+						}
+					}
+				}
+			case AggMax:
+				if filtered {
+					for _, r := range matched {
+						c := uint32(codes[r])
+						if c >= uDict {
+							continue
+						}
+						acc := &partAggs[c]
+						v := vals[r]
+						if acc.count == 0 {
+							acc.ext = v
+							acc.hasNaN = v != v
+						} else if !acc.hasNaN && v == v {
+							if v > acc.ext {
+								acc.ext = v
+							}
+						} else if cmp, ok := CompareValues(Float64Value(v), Float64Value(acc.ext), sem); ok && cmp > 0 {
+							acc.ext = v
+							acc.hasNaN = v != v
+						}
+						acc.count++
+					}
+				} else {
+					for r, c := range codes {
+						uc := uint32(c)
+						if uc >= uDict {
+							continue
+						}
+						acc := &partAggs[uc]
+						v := vals[r]
+						if acc.count == 0 {
+							acc.ext = v
+							acc.hasNaN = v != v
+						} else if !acc.hasNaN && v == v {
+							if v > acc.ext {
+								acc.ext = v
+							}
+						} else if cmp, ok := CompareValues(Float64Value(v), Float64Value(acc.ext), sem); ok && cmp > 0 {
+							acc.ext = v
+							acc.hasNaN = v != v
+						}
+						acc.count++
+					}
+				}
+			case AggMin:
+				if filtered {
+					for _, r := range matched {
+						c := uint32(codes[r])
+						if c >= uDict {
+							continue
+						}
+						acc := &partAggs[c]
+						v := vals[r]
+						if acc.count == 0 {
+							acc.ext = v
+							acc.hasNaN = v != v
+						} else if !acc.hasNaN && v == v {
+							if v < acc.ext {
+								acc.ext = v
+							}
+						} else if cmp, ok := CompareValues(Float64Value(v), Float64Value(acc.ext), sem); ok && cmp < 0 {
+							acc.ext = v
+							acc.hasNaN = v != v
+						}
+						acc.count++
+					}
+				} else {
+					for r, c := range codes {
+						uc := uint32(c)
+						if uc >= uDict {
+							continue
+						}
+						acc := &partAggs[uc]
+						v := vals[r]
+						if acc.count == 0 {
+							acc.ext = v
+							acc.hasNaN = v != v
+						} else if !acc.hasNaN && v == v {
+							if v < acc.ext {
+								acc.ext = v
+							}
+						} else if cmp, ok := CompareValues(Float64Value(v), Float64Value(acc.ext), sem); ok && cmp < 0 {
+							acc.ext = v
+							acc.hasNaN = v != v
+						}
+						acc.count++
+					}
+				}
+			}
+			if a0.op == AggSum || a0.op == AggAvg {
+				hasExisting := len(tbl.entries) > 0
+				for ci := range partAggs {
+					if partAggs[ci].count == 0 {
+						continue
+					}
+					var existing float64
+					var found bool
+					if hasExisting {
+						scratch.GroupKeys[0] = StringBytesValue(keyCol.DictBytes[ci])
+						if idx := tbl.findGroup(scratch.GroupKeys); idx >= 0 {
+							existing = tbl.currentSumFloat(&tbl.aggs[idx])
+							found = true
+						}
+					}
+					if !fastFloatSumSafe(&partAggs[ci], existing, found) {
+						return false, nil
+					}
+				}
+			}
+			for ci := range partAggs {
+				if !partAggs[ci].seen && partAggs[ci].count == 0 {
+					continue
+				}
+				scratch.GroupKeys[0] = StringBytesValue(keyCol.DictBytes[ci])
+				entryIdx, err := tbl.findOrCreateGroup(scratch.GroupKeys)
+				if err != nil {
+					return true, err
+				}
+				if err := partAggs[ci].applyToArenaState(tbl, &tbl.aggs[entryIdx], a0.op); err != nil {
+					return true, err
+				}
+			}
+			return true, nil
+		}
+	}
+
+	active := make([]uint8, dictLen)
+	partAggs := make([]fastFloatAggAccum, dictLen*numAggs)
+	var hasNullKey bool
+	var nullAggs []fastFloatAggAccum
+
+	updateRow := func(r int) {
+		if keyNullable && columnarRowIsNullOrMissing(keyCol, r) {
+			if !hasNullKey {
+				hasNullKey = true
+				nullAggs = make([]fastFloatAggAccum, numAggs)
+			}
+			updateFastFloatAggsRow(batch, aggs, nullAggs, r, sem)
+			return
+		}
+		c := codes[r]
+		if c < 0 || int(c) >= dictLen {
+			return
+		}
+		ci := int(c)
+		active[ci] = 1
+		base := ci * numAggs
+		updateFastFloatAggsRow(batch, aggs, partAggs[base:base+numAggs], r, sem)
+	}
+
+	if filtered {
+		for _, r := range matched {
+			updateRow(r)
+		}
+	} else {
+		vis := batch.Visible
+		for r := 0; r < batch.Rows; r++ {
+			if vis != nil && !vis[r] {
+				continue
+			}
+			updateRow(r)
+		}
+	}
+
+	hasSumAgg := false
+	for _, a := range aggs {
+		if a.op == AggSum || a.op == AggAvg {
+			hasSumAgg = true
+			break
+		}
+	}
+	if hasSumAgg {
+		hasExisting := len(tbl.entries) > 0
+		for ci := 0; ci < dictLen; ci++ {
+			if active[ci] == 0 {
+				continue
+			}
+			existingIdx := -1
+			if hasExisting {
+				scratch.GroupKeys[0] = StringBytesValue(keyCol.DictBytes[ci])
+				existingIdx = tbl.findGroup(scratch.GroupKeys)
+			}
+			base := ci * numAggs
+			for ai, a := range aggs {
+				if a.op != AggSum && a.op != AggAvg {
+					continue
+				}
+				var existing float64
+				if existingIdx >= 0 {
+					existing = tbl.currentSumFloat(&tbl.aggs[existingIdx*numAggs+ai])
+				}
+				if !fastFloatSumSafe(&partAggs[base+ai], existing, existingIdx >= 0) {
+					return false, nil
+				}
+			}
+		}
+		if hasNullKey {
+			existingIdx := -1
+			if hasExisting {
+				scratch.GroupKeys[0] = NullValue()
+				existingIdx = tbl.findGroup(scratch.GroupKeys)
+			}
+			for ai, a := range aggs {
+				if a.op != AggSum && a.op != AggAvg {
+					continue
+				}
+				var existing float64
+				if existingIdx >= 0 {
+					existing = tbl.currentSumFloat(&tbl.aggs[existingIdx*numAggs+ai])
+				}
+				if !fastFloatSumSafe(&nullAggs[ai], existing, existingIdx >= 0) {
+					return false, nil
+				}
+			}
+		}
+	}
+
+	for ci := 0; ci < dictLen; ci++ {
+		if active[ci] == 0 {
+			continue
+		}
+		scratch.GroupKeys[0] = StringBytesValue(keyCol.DictBytes[ci])
+		entryIdx, err := tbl.findOrCreateGroup(scratch.GroupKeys)
+		if err != nil {
+			return true, err
+		}
+		base := ci * numAggs
+		dstBase := entryIdx * numAggs
+		for ai, a := range aggs {
+			if err := partAggs[base+ai].applyToArenaState(tbl, &tbl.aggs[dstBase+ai], a.op); err != nil {
+				return true, err
+			}
+		}
+	}
+	if hasNullKey {
+		scratch.GroupKeys[0] = NullValue()
+		entryIdx, err := tbl.findOrCreateGroup(scratch.GroupKeys)
+		if err != nil {
+			return true, err
+		}
+		dstBase := entryIdx * numAggs
+		for ai, a := range aggs {
+			if err := nullAggs[ai].applyToArenaState(tbl, &tbl.aggs[dstBase+ai], a.op); err != nil {
+				return true, err
+			}
+		}
+	}
+	return true, nil
 }

@@ -2,6 +2,7 @@ package colsimd
 
 import (
 	"encoding/binary"
+	"fmt"
 	"math"
 	"math/rand"
 	"slices"
@@ -259,6 +260,101 @@ func TestBitmapAndAndExtractDifferential(t *testing.T) {
 			}
 		}
 	}
+}
+
+func makeDensityBitmap(rng *rand.Rand, words int, pct int) []uint64 {
+	bm := make([]uint64, words)
+	if pct <= 0 {
+		return bm
+	}
+	if pct >= 100 {
+		for i := range bm {
+			bm[i] = ^uint64(0)
+		}
+		return bm
+	}
+	for w := 0; w < words; w++ {
+		var word uint64
+		for b := 0; b < 64; b++ {
+			if rng.Intn(100) < pct {
+				word |= uint64(1) << uint(b)
+			}
+		}
+		bm[w] = word
+	}
+	return bm
+}
+
+func verifyBitmapExtractDifferential(t *testing.T, label string) {
+	t.Helper()
+	rng := rand.New(rand.NewSource(42))
+	densities := []int{0, 1, 5, 10, 25, 50, 75, 95, 100}
+	wordCounts := []int{0, 1, 2, 3, 4, 7, 16, 64, 131}
+	trims := []int{0, 1, 7, 13, 63}
+	const canaryU32 = uint32(0xDEADBEEF)
+	const canaryInt = 0x5A5A5A5A
+
+	for _, pct := range densities {
+		for _, words := range wordCounts {
+			bm := makeDensityBitmap(rng, words, pct)
+			maxRows := make([]int, 0, len(trims)+2)
+			for _, trim := range trims {
+				mr := words*64 - trim
+				if mr >= 0 {
+					maxRows = append(maxRows, mr)
+				}
+			}
+			maxRows = append(maxRows, words*64+17) // maxRow > len(bitmap)*64
+
+			for _, maxRow := range maxRows {
+				wantIdx := bitmapExtractIndicesScalar(nil, bm, maxRow)
+				wantIdx32 := bitmapExtractIndicesU32Scalar(nil, bm, maxRow)
+
+				// 1. Nil dst (allocates exact capacity).
+				if got := BitmapExtractIndices(nil, bm, maxRow); !slices.Equal(got, wantIdx) {
+					t.Fatalf("%s BitmapExtractIndices(nil) pct=%d words=%d maxRow=%d: got len=%d want len=%d", label, pct, words, maxRow, len(got), len(wantIdx))
+				}
+				if got32 := BitmapExtractIndicesU32(nil, bm, maxRow); !slices.Equal(got32, wantIdx32) {
+					t.Fatalf("%s BitmapExtractIndicesU32(nil) pct=%d words=%d maxRow=%d: got len=%d want len=%d", label, pct, words, maxRow, len(got32), len(wantIdx32))
+				}
+
+				// 2. Pre-populated dst with canary guard past oldLen+need to detect any SIMD over-write.
+				const prefixLen = 3
+				const guardLen = 32
+				bufInt := make([]int, prefixLen+len(wantIdx)+guardLen)
+				for i := range bufInt {
+					bufInt[i] = canaryInt
+				}
+				gotInt := BitmapExtractIndices(bufInt[:prefixLen], bm, maxRow)
+				if len(gotInt) != prefixLen+len(wantIdx) || !slices.Equal(gotInt[prefixLen:], wantIdx) {
+					t.Fatalf("%s BitmapExtractIndices(canary) pct=%d words=%d maxRow=%d mismatch", label, pct, words, maxRow)
+				}
+				for i := prefixLen + len(wantIdx); i < len(bufInt); i++ {
+					if bufInt[i] != canaryInt {
+						t.Fatalf("%s BitmapExtractIndices overwrote canary at +%d (pct=%d words=%d maxRow=%d): got %#x", label, i-(prefixLen+len(wantIdx)), pct, words, maxRow, bufInt[i])
+					}
+				}
+
+				bufU32 := make([]uint32, prefixLen+len(wantIdx32)+guardLen)
+				for i := range bufU32 {
+					bufU32[i] = canaryU32
+				}
+				gotU32 := BitmapExtractIndicesU32(bufU32[:prefixLen], bm, maxRow)
+				if len(gotU32) != prefixLen+len(wantIdx32) || !slices.Equal(gotU32[prefixLen:], wantIdx32) {
+					t.Fatalf("%s BitmapExtractIndicesU32(canary) pct=%d words=%d maxRow=%d mismatch", label, pct, words, maxRow)
+				}
+				for i := prefixLen + len(wantIdx32); i < len(bufU32); i++ {
+					if bufU32[i] != canaryU32 {
+						t.Fatalf("%s BitmapExtractIndicesU32 overwrote canary at +%d (pct=%d words=%d maxRow=%d): got %#x", label, i-(prefixLen+len(wantIdx32)), pct, words, maxRow, bufU32[i])
+					}
+				}
+			}
+		}
+	}
+}
+
+func TestBitmapExtractIndicesDensitiesDifferential(t *testing.T) {
+	verifyBitmapExtractDifferential(t, "default")
 }
 
 func TestInt64AggregationsDifferential(t *testing.T) {
@@ -532,6 +628,33 @@ func BenchmarkBitmapExtractIndices(b *testing.B) {
 		}
 		benchSinkInt = acc
 	})
+}
+
+func BenchmarkBitmapExtractIndicesU32(b *testing.B) {
+	const words = benchN / 64
+	for _, pct := range []int{1, 10, 25, 50, 90} {
+		rng := rand.New(rand.NewSource(int64(100 + pct)))
+		bm := makeDensityBitmap(rng, words, pct)
+		dst := make([]uint32, 0, benchN)
+		b.Run(fmt.Sprintf("pct=%d/SIMD", pct), func(b *testing.B) {
+			b.SetBytes(words * 8)
+			var acc int
+			for i := 0; i < b.N; i++ {
+				dst = BitmapExtractIndicesU32(dst[:0], bm, benchN)
+				acc += len(dst)
+			}
+			benchSinkInt = acc
+		})
+		b.Run(fmt.Sprintf("pct=%d/Scalar", pct), func(b *testing.B) {
+			b.SetBytes(words * 8)
+			var acc int
+			for i := 0; i < b.N; i++ {
+				dst = bitmapExtractIndicesU32Scalar(dst[:0], bm, benchN)
+				acc += len(dst)
+			}
+			benchSinkInt = acc
+		})
+	}
 }
 
 func BenchmarkSumInt64(b *testing.B) {

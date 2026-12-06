@@ -59,6 +59,35 @@ DATA ·ones64<>+16(SB)/8, $1
 DATA ·ones64<>+24(SB)/8, $1
 GLOBL ·ones64<>(SB), RODATA|NOPTR, $32
 
+// Sequence constants for AVX-512 bitmap index extraction (64-byte aligned, PIE safe).
+DATA ·seq16U32<>(SB)/4, $0
+DATA ·seq16U32<>+4(SB)/4, $1
+DATA ·seq16U32<>+8(SB)/4, $2
+DATA ·seq16U32<>+12(SB)/4, $3
+DATA ·seq16U32<>+16(SB)/4, $4
+DATA ·seq16U32<>+20(SB)/4, $5
+DATA ·seq16U32<>+24(SB)/4, $6
+DATA ·seq16U32<>+28(SB)/4, $7
+DATA ·seq16U32<>+32(SB)/4, $8
+DATA ·seq16U32<>+36(SB)/4, $9
+DATA ·seq16U32<>+40(SB)/4, $10
+DATA ·seq16U32<>+44(SB)/4, $11
+DATA ·seq16U32<>+48(SB)/4, $12
+DATA ·seq16U32<>+52(SB)/4, $13
+DATA ·seq16U32<>+56(SB)/4, $14
+DATA ·seq16U32<>+60(SB)/4, $15
+GLOBL ·seq16U32<>(SB), RODATA|NOPTR, $64
+
+DATA ·seq8U64<>(SB)/8, $0
+DATA ·seq8U64<>+8(SB)/8, $1
+DATA ·seq8U64<>+16(SB)/8, $2
+DATA ·seq8U64<>+24(SB)/8, $3
+DATA ·seq8U64<>+32(SB)/8, $4
+DATA ·seq8U64<>+40(SB)/8, $5
+DATA ·seq8U64<>+48(SB)/8, $6
+DATA ·seq8U64<>+56(SB)/8, $7
+GLOBL ·seq8U64<>(SB), RODATA|NOPTR, $64
+
 // func filterEqUint8MaskAVX2(src *byte, words int, target uint64, dst *uint64) int
 TEXT ·filterEqUint8MaskAVX2(SB), NOSPLIT, $0-40
 	MOVQ src+0(FP), SI
@@ -749,6 +778,270 @@ bext32_amd64_next:
 
 bext32_amd64_done:
 	MOVQ R8, ret+24(FP)
+	RET
+
+// func bitmapExtractIndicesAVX2(dst *int, bitmap *uint64, words int, need int) int
+// Hybrid AVX2 8-bit LUT + TZCNT extraction for 64-bit int indices.
+// Dense words (popcount >= 12) use the 8 KiB L1-resident bitmapExtractU32LUT
+// with VPMOVZXDQ + VPADDQ; sparse words and the final <64 output slots use BSFQ.
+TEXT ·bitmapExtractIndicesAVX2(SB), NOSPLIT, $0-40
+	MOVQ dst+0(FP), DI
+	MOVQ bitmap+8(FP), SI
+	MOVQ words+16(FP), CX
+	MOVQ need+24(FP), R15
+	SUBQ $64, R15                // safe limit: written <= need - 64 guarantees 8x int64 tail room
+	XORQ R8, R8                  // written
+	XORQ R9, R9                  // base = wordIndex * 64
+
+	LEAQ ·bitmapExtractU32LUT(SB), R11
+	MOVQ $8, AX
+	MOVQ AX, X1
+	VPBROADCASTQ X1, Y1          // {8, 8, 8, 8}
+
+bext_avx2_loop:
+	TESTQ CX, CX
+	JZ bext_avx2_done
+	MOVQ (SI), AX
+	TESTQ AX, AX
+	JZ bext_avx2_next
+	CMPQ R8, R15
+	JG bext_avx2_bits
+
+	MOVQ R9, X0
+	VPBROADCASTQ X0, Y0          // {base, base, base, base}
+
+bext_avx2_dense:
+	MOVBLZX AL, DX
+	MOVQ DX, BX
+	SHLQ $5, BX                  // m * 32
+	VPMOVZXDQ 0(R11)(BX*1), Y2
+	VPADDQ Y0, Y2, Y2
+	VMOVDQU Y2, 0(DI)
+	VPMOVZXDQ 16(R11)(BX*1), Y3
+	VPADDQ Y0, Y3, Y3
+	VMOVDQU Y3, 32(DI)
+	POPCNTL DX, BX
+	LEAQ (DI)(BX*8), DI
+	ADDQ BX, R8
+	VPADDQ Y1, Y0, Y0
+	SHRQ $8, AX
+	JNZ bext_avx2_dense
+	JMP bext_avx2_next
+
+bext_avx2_bits:
+	BSFQ AX, DX
+	LEAQ (R9)(DX*1), R10
+	MOVQ R10, (DI)
+	ADDQ $8, DI
+	INCQ R8
+	LEAQ -1(AX), BX
+	ANDQ BX, AX
+	JNZ bext_avx2_bits
+
+bext_avx2_next:
+	ADDQ $8, SI
+	ADDQ $64, R9
+	DECQ CX
+	JMP bext_avx2_loop
+
+bext_avx2_done:
+	MOVQ R8, ret+32(FP)
+	VZEROUPPER
+	RET
+
+// func bitmapExtractIndicesAVX512(dst *int, bitmap *uint64, words int, need int) int
+// Hybrid AVX-512F VPCOMPRESSQ + TZCNT extraction for 64-bit int indices.
+// Dense words (popcount >= 8) compress 8 int64 indices per VPCOMPRESSQ (8 chunks/word);
+// sparse words and the final <64 output slots use BSFQ.
+TEXT ·bitmapExtractIndicesAVX512(SB), NOSPLIT, $0-40
+	MOVQ dst+0(FP), DI
+	MOVQ bitmap+8(FP), SI
+	MOVQ words+16(FP), CX
+	MOVQ need+24(FP), R15
+	SUBQ $64, R15
+	XORQ R8, R8                  // written
+	XORQ R9, R9                  // base = wordIndex * 64
+
+	VMOVDQU64 ·seq8U64<>(SB), Z12
+	MOVQ $8, AX
+	MOVQ AX, X11
+	VPBROADCASTQ X11, Z11        // {8, 8, ..., 8}
+
+bext_avx512_loop:
+	TESTQ CX, CX
+	JZ bext_avx512_done
+	MOVQ (SI), AX
+	TESTQ AX, AX
+	JZ bext_avx512_next
+	CMPQ R8, R15
+	JG bext_avx512_bits
+
+	MOVQ R9, X0
+	VPBROADCASTQ X0, Z0
+	VPADDQ Z12, Z0, Z0           // {base+0 .. base+7}
+
+bext_avx512_chunk:
+	MOVBLZX AL, DX
+	KMOVW DX, K1
+	VPCOMPRESSQ Z0, K1, Z1
+	VMOVDQU64 Z1, (DI)
+	POPCNTL DX, BX
+	LEAQ (DI)(BX*8), DI
+	ADDQ BX, R8
+	VPADDQ Z11, Z0, Z0
+	SHRQ $8, AX
+	JNZ bext_avx512_chunk
+	JMP bext_avx512_next
+
+bext_avx512_bits:
+	BSFQ AX, DX
+	LEAQ (R9)(DX*1), R10
+	MOVQ R10, (DI)
+	ADDQ $8, DI
+	INCQ R8
+	LEAQ -1(AX), BX
+	ANDQ BX, AX
+	JNZ bext_avx512_bits
+
+bext_avx512_next:
+	ADDQ $8, SI
+	ADDQ $64, R9
+	DECQ CX
+	JMP bext_avx512_loop
+
+bext_avx512_done:
+	MOVQ R8, ret+32(FP)
+	VZEROUPPER
+	RET
+
+// func bitmapExtractIndicesU32AVX2(dst *uint32, bitmap *uint64, words int, need int) int
+// Hybrid AVX2 8-bit LUT + TZCNT extraction for uint32 indices.
+// Dense words (popcount >= 12) extract up to 8 uint32 indices per byte using the
+// 8 KiB L1-resident bitmapExtractU32LUT + VPADDD; sparse words and final <64 slots use BSFQ.
+TEXT ·bitmapExtractIndicesU32AVX2(SB), NOSPLIT, $0-40
+	MOVQ dst+0(FP), DI
+	MOVQ bitmap+8(FP), SI
+	MOVQ words+16(FP), CX
+	MOVQ need+24(FP), R15
+	SUBQ $64, R15                // safe limit: written <= need - 64 guarantees 8x uint32 tail room
+	XORQ R8, R8                  // written
+	XORQ R9, R9                  // base = wordIndex * 64
+
+	LEAQ ·bitmapExtractU32LUT(SB), R11
+	MOVL $8, AX
+	MOVD AX, X1
+	VPBROADCASTD X1, Y1          // {8, 8, 8, 8, 8, 8, 8, 8}
+
+bext32_avx2_loop:
+	TESTQ CX, CX
+	JZ bext32_avx2_done
+	MOVQ (SI), AX
+	TESTQ AX, AX
+	JZ bext32_avx2_next
+	CMPQ R8, R15
+	JG bext32_avx2_bits
+
+	MOVL R9, X0
+	VPBROADCASTD X0, Y0          // {base, base, ..., base}
+
+bext32_avx2_dense:
+	MOVBLZX AL, DX
+	MOVQ DX, BX
+	SHLQ $5, BX                  // m * 32
+	VPADDD (R11)(BX*1), Y0, Y2
+	VMOVDQU Y2, (DI)
+	POPCNTL DX, BX
+	LEAQ (DI)(BX*4), DI
+	ADDQ BX, R8
+	VPADDD Y1, Y0, Y0
+	SHRQ $8, AX
+	JNZ bext32_avx2_dense
+	JMP bext32_avx2_next
+
+bext32_avx2_bits:
+	BSFQ AX, DX
+	LEAQ (R9)(DX*1), R10
+	MOVL R10, (DI)
+	ADDQ $4, DI
+	INCQ R8
+	LEAQ -1(AX), BX
+	ANDQ BX, AX
+	JNZ bext32_avx2_bits
+
+bext32_avx2_next:
+	ADDQ $8, SI
+	ADDQ $64, R9
+	DECQ CX
+	JMP bext32_avx2_loop
+
+bext32_avx2_done:
+	MOVQ R8, ret+32(FP)
+	VZEROUPPER
+	RET
+
+// func bitmapExtractIndicesU32AVX512(dst *uint32, bitmap *uint64, words int, need int) int
+// Hybrid AVX-512F VPCOMPRESSD + TZCNT extraction for uint32 indices.
+// Dense words (popcount >= 6) compress up to 16 uint32 indices per VPCOMPRESSD
+// (4 chunks per uint64 word) with POPCNT advance; sparse words and final <64 slots use BSFQ.
+TEXT ·bitmapExtractIndicesU32AVX512(SB), NOSPLIT, $0-40
+	MOVQ dst+0(FP), DI
+	MOVQ bitmap+8(FP), SI
+	MOVQ words+16(FP), CX
+	MOVQ need+24(FP), R15
+	SUBQ $64, R15                // safe limit: written <= need - 64 guarantees 16x uint32 tail room
+	XORQ R8, R8                  // written
+	XORQ R9, R9                  // base = wordIndex * 64
+
+	VMOVDQU32 ·seq16U32<>(SB), Z12
+	MOVL $16, AX
+	MOVD AX, X11
+	VPBROADCASTD X11, Z11        // {16, 16, ..., 16}
+
+bext32_avx512_loop:
+	TESTQ CX, CX
+	JZ bext32_avx512_done
+	MOVQ (SI), AX
+	TESTQ AX, AX
+	JZ bext32_avx512_next
+	CMPQ R8, R15
+	JG bext32_avx512_bits
+
+	MOVL R9, X0
+	VPBROADCASTD X0, Z0
+	VPADDD Z12, Z0, Z0           // {base+0 .. base+15}
+
+bext32_avx512_chunk:
+	MOVWLZX AX, DX
+	KMOVW DX, K1
+	VPCOMPRESSD Z0, K1, Z1
+	VMOVDQU32 Z1, (DI)
+	POPCNTL DX, BX
+	LEAQ (DI)(BX*4), DI
+	ADDQ BX, R8
+	VPADDD Z11, Z0, Z0
+	SHRQ $16, AX
+	JNZ bext32_avx512_chunk
+	JMP bext32_avx512_next
+
+bext32_avx512_bits:
+	BSFQ AX, DX
+	LEAQ (R9)(DX*1), R10
+	MOVL R10, (DI)
+	ADDQ $4, DI
+	INCQ R8
+	LEAQ -1(AX), BX
+	ANDQ BX, AX
+	JNZ bext32_avx512_bits
+
+bext32_avx512_next:
+	ADDQ $8, SI
+	ADDQ $64, R9
+	DECQ CX
+	JMP bext32_avx512_loop
+
+bext32_avx512_done:
+	MOVQ R8, ret+32(FP)
+	VZEROUPPER
 	RET
 
 // func sumInt64AVX2(src *int64, n int) int64

@@ -1507,7 +1507,7 @@ func decodeTypedColumnPreparedDictionarySectionBytes(section typedcolumn.ColumnP
 		if err != nil {
 			return nil, fmt.Errorf("collections: typed-column prepared dictionaries zstd decoder: %w", err)
 		}
-		out, err := dec.DecodeAll(stored, make([]byte, 0, rawBytes))
+		out, err := dec.DecodeAll(stored, make([]byte, 0, rawBytes+zstdDecodeFastSlack))
 		dec.Close()
 		if err != nil {
 			return nil, fmt.Errorf("collections: typed-column prepared dictionaries zstd decode: %w", err)
