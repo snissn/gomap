@@ -30405,28 +30405,33 @@ func encodeNormalizedCollectionMeta(meta CollectionMeta) ([]byte, error) {
 }
 
 func decodeCollectionMeta(raw []byte) (CollectionMeta, error) {
+	meta, _, err := decodeCollectionMetaWithOmittedScalarU8(raw)
+	return meta, err
+}
+
+func decodeCollectionMetaWithOmittedScalarU8(raw []byte) (CollectionMeta, []scalarU8CalibrationSlot, error) {
 	raw, err := decodeCollectionMetaEnvelope(raw)
 	if err != nil {
-		return CollectionMeta{}, err
+		return CollectionMeta{}, nil, err
 	}
 	var disk collectionMetaDisk
 	if err := json.Unmarshal(raw, &disk); err != nil {
-		return CollectionMeta{}, err
+		return CollectionMeta{}, nil, err
 	}
 	if disk.Version != collectionMetaVersionV5 && disk.Version != collectionMetaVersionV6 && disk.Version != collectionMetaVersion {
-		return CollectionMeta{}, fmt.Errorf("collections: unsupported collection metadata version %d", disk.Version)
+		return CollectionMeta{}, nil, fmt.Errorf("collections: unsupported collection metadata version %d", disk.Version)
 	}
 	if disk.Version == collectionMetaVersionV5 {
 		for _, index := range disk.Indexes {
 			if len(index.Components) != 0 {
-				return CollectionMeta{}, errors.New("collections: version 5 metadata cannot define compound index components")
+				return CollectionMeta{}, nil, errors.New("collections: version 5 metadata cannot define compound index components")
 			}
 		}
 	}
 	if disk.Version != collectionMetaVersion {
 		for _, index := range disk.VectorIndexes {
 			if index.Representation != "" {
-				return CollectionMeta{}, fmt.Errorf("collections: metadata version %d cannot define vector representation %q", disk.Version, index.Representation)
+				return CollectionMeta{}, nil, fmt.Errorf("collections: metadata version %d cannot define vector representation %q", disk.Version, index.Representation)
 			}
 		}
 	}
@@ -30437,18 +30442,22 @@ func decodeCollectionMeta(raw []byte) (CollectionMeta, error) {
 		VectorIndexes: disk.VectorIndexes,
 		TextIndexes:   disk.TextIndexes,
 	}
-	preserveLegacyScalarU8CalibrationOnMeta(&meta)
+	omittedSlots := preserveLegacyScalarU8CalibrationOnMeta(&meta)
 	for _, def := range meta.TextIndexes {
 		if def.Version != TextIndexVersionV2 {
-			return CollectionMeta{}, fmt.Errorf("%w: stored text index %q has retired or ambiguous version %q; use a fresh database directory", backenddb.ErrNativeSemanticUnsupported, def.Name, def.Version)
+			return CollectionMeta{}, nil, fmt.Errorf("%w: stored text index %q has retired or ambiguous version %q; use a fresh database directory", backenddb.ErrNativeSemanticUnsupported, def.Name, def.Version)
 		}
 	}
 	for _, def := range meta.VectorIndexes {
 		if def.Strategy != VectorIndexStrategyColumnGraph {
-			return CollectionMeta{}, fmt.Errorf("%w: stored vector index %q has retired or ambiguous strategy %q; use a fresh database directory", backenddb.ErrNativeSemanticUnsupported, def.Name, def.Strategy)
+			return CollectionMeta{}, nil, fmt.Errorf("%w: stored vector index %q has retired or ambiguous strategy %q; use a fresh database directory", backenddb.ErrNativeSemanticUnsupported, def.Name, def.Strategy)
 		}
 	}
-	return normalizeCollectionMeta(meta)
+	normalized, err := normalizeCollectionMeta(meta)
+	if err != nil {
+		return CollectionMeta{}, nil, err
+	}
+	return normalized, omittedSlots, nil
 }
 
 // NormalizeCollectionMetaV1 validates and canonicalizes a complete collection

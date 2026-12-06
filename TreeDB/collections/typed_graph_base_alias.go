@@ -170,28 +170,15 @@ func decodeTypedGraphBaseControl(raw []byte, collection string) (CollectionMeta,
 	if count < 3 || count > typedGraphBaseMaxRoots || uint64(binary.LittleEndian.Uint32(raw[8:12])) != uint64(len(raw)-typedGraphBaseControlHeader) {
 		return CollectionMeta{}, errors.New("collections: invalid typed graph base control bounds")
 	}
-	meta, err := decodeCollectionMeta(raw[typedGraphBaseControlHeader:])
+	meta, omittedSlots, err := decodeCollectionMetaWithOmittedScalarU8(raw[typedGraphBaseControlHeader:])
 	if err != nil {
 		return CollectionMeta{}, err
 	}
 	// The fixed input cap bounds the existing metadata decoder. Require its
 	// canonical encoding too: duplicate/unknown fields cannot smuggle a second
 	// interpretation or an arbitrary nested descriptor set into this record.
-	canonical, err := encodeNormalizedCollectionMeta(meta)
-	if err != nil {
+	if !matchesCanonicalCollectionMetaBytes(meta, raw[typedGraphBaseControlHeader:], omittedSlots) {
 		return CollectionMeta{}, errors.New("collections: noncanonical typed graph base metadata")
-	}
-	if !bytes.Equal(canonical, raw[typedGraphBaseControlHeader:]) {
-		// Accept historical canonical records written before per_granule_alpha
-		// became default, which omitted scalar_u8_calibration for legacy v1.
-		historical, hasLegacy := stripLegacyScalarU8CalibrationForCanonicalCheck(meta)
-		if !hasLegacy {
-			return CollectionMeta{}, errors.New("collections: noncanonical typed graph base metadata")
-		}
-		historicalCanonical, histErr := encodeNormalizedCollectionMeta(historical)
-		if histErr != nil || !bytes.Equal(historicalCanonical, raw[typedGraphBaseControlHeader:]) {
-			return CollectionMeta{}, errors.New("collections: noncanonical typed graph base metadata")
-		}
 	}
 	roots, err := typedGraphBaseRootNames(meta)
 	if err != nil || len(roots) != count || meta.Name != collection {

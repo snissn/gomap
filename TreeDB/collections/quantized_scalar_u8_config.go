@@ -1,6 +1,7 @@
 package collections
 
 import (
+	"bytes"
 	"fmt"
 	"strconv"
 
@@ -175,56 +176,57 @@ func scalarU8CalibrationConfigClone(in *ScalarU8CalibrationConfig) *ScalarU8Cali
 	return &out
 }
 
+type scalarU8CalibrationSlot struct {
+	vectorIndex    int
+	quantizedIndex int
+}
+
 // preserveLegacyScalarU8CalibrationOnMeta marks omitted scalar_u8 calibration
-// in historical persisted metadata or JSONL exports as explicit legacy v1 so
-// reopening or importing pre-default collections retains their original codec
-// identity instead of reinterpreting them as per_granule_alpha.
-func preserveLegacyScalarU8CalibrationOnMeta(meta *CollectionMeta) {
+// in historical persisted metadata, JSONL exports, or command-WAL/Raft payloads
+// as explicit legacy v1, returning the exact slots that were originally nil.
+func preserveLegacyScalarU8CalibrationOnMeta(meta *CollectionMeta) []scalarU8CalibrationSlot {
 	if meta == nil {
-		return
+		return nil
 	}
+	var omitted []scalarU8CalibrationSlot
 	for i := range meta.VectorIndexes {
 		for j := range meta.VectorIndexes[i].QuantizedIndexes {
 			q := &meta.VectorIndexes[i].QuantizedIndexes[j]
 			if (q.Codec == "" || q.Codec == QuantizedVectorCodecScalarU8) && q.ScalarU8Calibration == nil {
 				q.ScalarU8Calibration = &ScalarU8CalibrationConfig{Mode: ScalarU8CalibrationModeLegacy}
+				omitted = append(omitted, scalarU8CalibrationSlot{vectorIndex: i, quantizedIndex: j})
 			}
 		}
 	}
+	return omitted
 }
 
-func stripLegacyScalarU8CalibrationForCanonicalCheck(meta CollectionMeta) (CollectionMeta, bool) {
-	hasLegacy := false
-	for i := range meta.VectorIndexes {
-		for j := range meta.VectorIndexes[i].QuantizedIndexes {
-			q := meta.VectorIndexes[i].QuantizedIndexes[j]
-			if (q.Codec == "" || q.Codec == QuantizedVectorCodecScalarU8) &&
-				q.ScalarU8Calibration != nil &&
-				q.ScalarU8Calibration.Mode == ScalarU8CalibrationModeLegacy &&
-				q.ScalarU8Calibration.Grouping == "" &&
-				scalarU8AlphaPolicyZero(q.ScalarU8Calibration.AlphaPolicy) {
-				hasLegacy = true
-			}
+// matchesCanonicalCollectionMetaBytes verifies that raw matches
+// encodeNormalizedCollectionMeta(meta), or when omittedSlots is non-empty,
+// matches the historical pre-promotion canonical encoding with only those
+// originally-omitted scalar_u8 slots cleared back to nil (preserving any
+// explicitly-encoded legacy slots in mixed declarations).
+func matchesCanonicalCollectionMetaBytes(meta CollectionMeta, raw []byte, omittedSlots []scalarU8CalibrationSlot) bool {
+	canonical, err := encodeNormalizedCollectionMeta(meta)
+	if err != nil {
+		return false
+	}
+	if bytes.Equal(canonical, raw) {
+		return true
+	}
+	if len(omittedSlots) == 0 {
+		return false
+	}
+	historical := meta
+	historical.VectorIndexes = copyVectorIndexDefinitions(meta.VectorIndexes)
+	for _, slot := range omittedSlots {
+		if slot.vectorIndex >= 0 && slot.vectorIndex < len(historical.VectorIndexes) &&
+			slot.quantizedIndex >= 0 && slot.quantizedIndex < len(historical.VectorIndexes[slot.vectorIndex].QuantizedIndexes) {
+			historical.VectorIndexes[slot.vectorIndex].QuantizedIndexes[slot.quantizedIndex].ScalarU8Calibration = nil
 		}
 	}
-	if !hasLegacy {
-		return meta, false
-	}
-	out := meta
-	out.VectorIndexes = copyVectorIndexDefinitions(meta.VectorIndexes)
-	for i := range out.VectorIndexes {
-		for j := range out.VectorIndexes[i].QuantizedIndexes {
-			q := &out.VectorIndexes[i].QuantizedIndexes[j]
-			if (q.Codec == "" || q.Codec == QuantizedVectorCodecScalarU8) &&
-				q.ScalarU8Calibration != nil &&
-				q.ScalarU8Calibration.Mode == ScalarU8CalibrationModeLegacy &&
-				q.ScalarU8Calibration.Grouping == "" &&
-				scalarU8AlphaPolicyZero(q.ScalarU8Calibration.AlphaPolicy) {
-				q.ScalarU8Calibration = nil
-			}
-		}
-	}
-	return out, true
+	historicalCanonical, histErr := encodeNormalizedCollectionMeta(historical)
+	return histErr == nil && bytes.Equal(historicalCanonical, raw)
 }
 
 func scalarU8CalibrationConfigEqual(a, b *ScalarU8CalibrationConfig) bool {

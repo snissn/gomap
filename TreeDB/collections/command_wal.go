@@ -429,17 +429,17 @@ func DecodeCatalogCreateCollectionCommandWALPayload(raw []byte, create bool) (Co
 			}
 		}
 	}
-	meta, err := normalizeCollectionMeta(CollectionMeta{Name: disk.Name, Options: disk.Options, Indexes: disk.Indexes, VectorIndexes: disk.VectorIndexes, TextIndexes: disk.TextIndexes})
-	if err != nil {
-		return CollectionMeta{}, err
-	}
-	canonical, err := encodeNormalizedCollectionMeta(meta)
+	rawMeta := CollectionMeta{Name: disk.Name, Options: disk.Options, Indexes: disk.Indexes, VectorIndexes: disk.VectorIndexes, TextIndexes: disk.TextIndexes}
+	omittedSlots := preserveLegacyScalarU8CalibrationOnMeta(&rawMeta)
+	meta, err := normalizeCollectionMeta(rawMeta)
 	if err != nil {
 		return CollectionMeta{}, err
 	}
 	// Canonical comparison also rejects duplicate JSON keys, case aliases and
-	// normalization-changing input without another JSON schema/parser layer.
-	if !bytes.Equal(canonical, payload.Metadata) {
+	// normalization-changing input without another JSON schema/parser layer,
+	// while accepting historical pre-promotion wire payloads that omitted
+	// scalar_u8_calibration for legacy v1 indexes.
+	if !matchesCanonicalCollectionMetaBytes(meta, payload.Metadata, omittedSlots) {
 		return CollectionMeta{}, errors.New("collections: catalog create wire metadata is not canonical")
 	}
 	if create {
