@@ -3307,6 +3307,13 @@ func (ec *extendedExecCtx) execMemGroupBy(
 				if dup {
 					continue
 				}
+				inc := estimateValueBytes(v)
+				if len(gs.distinctSets[i][h]) == 0 {
+					inc += 32
+				}
+				if err := ec.budget.addBytes(inc); err != nil {
+					return nil, nil, nil, err
+				}
 				gs.distinctSets[i][h] = append(gs.distinctSets[i][h], v)
 			}
 			gs.accs[i].add(v)

@@ -3840,5 +3840,32 @@ func TestSQLDialect_CodexFinalRegressions(t *testing.T) {
 		if tenantACnt != 1 {
 			t.Fatalf("cfr_rls_alt tenant-a count after ALTER got %d, want 1", tenantACnt)
 		}
+
+		// Codex 4817640227: TRUNCATE TABLE on RLS-enabled table requires AllowBypass and succeeds for admin.
+		if _, err := db.ExecContext(context.Background(), `TRUNCATE TABLE cfr_rls_alt`); !errors.Is(err, collections.ErrRLSMissingPrincipal) {
+			t.Fatalf("TRUNCATE RLS table without principal err=%v, want ErrRLSMissingPrincipal", err)
+		}
+		if _, err := db.ExecContext(tenantCtx, `TRUNCATE TABLE cfr_rls_alt`); !errors.Is(err, collections.ErrRLSDenied) {
+			t.Fatalf("TRUNCATE RLS table with non-bypass principal err=%v, want ErrRLSDenied", err)
+		}
+		if _, err := db.ExecContext(adminCtx, `TRUNCATE TABLE cfr_rls_alt`); err != nil {
+			t.Fatalf("TRUNCATE RLS table with AllowBypass principal: %v", err)
+		}
+		var afterTruncCnt int64
+		if err := db.QueryRowContext(adminCtx, `SELECT COUNT(*) FROM cfr_rls_alt`).Scan(&afterTruncCnt); err != nil {
+			t.Fatalf("count cfr_rls_alt after TRUNCATE: %v", err)
+		}
+		if afterTruncCnt != 0 {
+			t.Fatalf("cfr_rls_alt count after TRUNCATE got %d, want 0", afterTruncCnt)
+		}
+
+		// Codex 4817640218: DISTINCT aggregate sets are charged against MaxMemoryBytes.
+		distExprs := make([]string, 30)
+		for i := range distExprs {
+			distExprs[i] = fmt.Sprintf("COUNT(DISTINCT id + %d)", i)
+		}
+		if _, err := memDB.Query(`WITH c AS (SELECT id FROM cr3_win_mem) SELECT ` + strings.Join(distExprs, ", ") + ` FROM c`); !errors.Is(err, query.ErrMemoryLimitExceeded) {
+			t.Fatalf("30 COUNT(DISTINCT) over 1000 rows under 1MiB err=%v, want ErrMemoryLimitExceeded", err)
+		}
 	})
 }

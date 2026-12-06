@@ -1468,17 +1468,43 @@ func ExecTruncateTable(ctx context.Context, mgr *collections.CollectionManager, 
 	}
 	const chunkSize = 1024
 	var ids [][]byte
-	_, err = col.ScanDocumentIDsFunc(math.MaxInt, func(id []byte) (bool, error) {
-		if err := ctx.Err(); err != nil {
-			return false, err
+	policy := col.RLSPolicy()
+	if policy.Enabled {
+		p, ok := collections.PrincipalFromContext(ctx)
+		if !ok {
+			return collections.ErrRLSMissingPrincipal
 		}
-		cp := make([]byte, len(id))
-		copy(cp, id)
-		ids = append(ids, cp)
-		return true, nil
-	})
-	if err != nil {
-		return err
+		if !p.AllowBypass {
+			return fmt.Errorf("%w: TRUNCATE TABLE on RLS-enabled table %q requires an AllowBypass principal", collections.ErrRLSDenied, stmt.Table)
+		}
+		cp, cErr := query.Compile(col, mgr, query.QueryPlan{
+			CollectionName: stmt.Table,
+			PostProject:    []query.NamedExpr{{Name: "_id", Expr: query.Field("_id")}},
+		}, query.QueryOptions{NullSemantics: query.NullSemanticsSQL})
+		if cErr != nil {
+			return cErr
+		}
+		res, eErr := cp.Execute(ctx)
+		if eErr != nil {
+			return eErr
+		}
+		ids = make([][]byte, len(res.Rows))
+		for i, r := range res.Rows {
+			ids[i] = []byte(r.Values[0].AsString())
+		}
+	} else {
+		_, err = col.ScanDocumentIDsFunc(math.MaxInt, func(id []byte) (bool, error) {
+			if err := ctx.Err(); err != nil {
+				return false, err
+			}
+			cp := make([]byte, len(id))
+			copy(cp, id)
+			ids = append(ids, cp)
+			return true, nil
+		})
+		if err != nil {
+			return err
+		}
 	}
 	for start := 0; start < len(ids); start += chunkSize {
 		if err := ctx.Err(); err != nil {
@@ -1488,8 +1514,14 @@ func ExecTruncateTable(ctx context.Context, mgr *collections.CollectionManager, 
 		if end > len(ids) {
 			end = len(ids)
 		}
-		if _, err := col.DeleteBatch(ids[start:end]); err != nil {
-			return err
+		if policy.Enabled {
+			if _, err := col.DeleteBatchContext(ctx, ids[start:end]); err != nil {
+				return err
+			}
+		} else {
+			if _, err := col.DeleteBatch(ids[start:end]); err != nil {
+				return err
+			}
 		}
 	}
 	return nil
