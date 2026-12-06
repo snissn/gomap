@@ -1,6 +1,9 @@
 package query
 
 import (
+	"context"
+	"fmt"
+	treedb "github.com/snissn/gomap/TreeDB"
 	"math"
 	"math/big"
 	"testing"
@@ -316,5 +319,127 @@ func TestAccumulateDictKeyPart_Float64SubtotalOverflowFallsBack(t *testing.T) {
 	}
 	if tblMulti.aggs[0].count != 1 || tblMulti.aggs[1].sumFloat() != 0.4*math.MaxFloat64 || tblMulti.aggs[1].count != 1 {
 		t.Fatalf("multi tbl mutated on fallback: count=%d sum=%v sumCount=%d", tblMulti.aggs[0].count, tblMulti.aggs[1].sumFloat(), tblMulti.aggs[1].count)
+	}
+}
+
+func TestColumnarProjectedFloat64AndFloat32MultiAggParity(t *testing.T) {
+	ctx := context.Background()
+	opts := treedb.Options{
+		Dir:                              t.TempDir(),
+		Durability:                       treedb.DurabilityWALOffRelaxed,
+		DisableBackgroundPrune:           true,
+		BackgroundCheckpointInterval:     -1,
+		BackgroundCheckpointIdleDuration: -1,
+		ValueLog:                         treedb.ValueLogOptions{PointerThreshold: 256},
+	}
+	d, cleanup, err := treedb.OpenBackendWithCachedLeafLog(opts)
+	if err != nil {
+		t.Fatalf("OpenBackendWithCachedLeafLog: %v", err)
+	}
+	mgr := collections.NewCollectionManager(d)
+	t.Cleanup(func() {
+		_ = mgr.Close()
+		_ = cleanup()
+	})
+
+	cols := []collections.ColumnStoreColumn{
+		{Name: "grp", Path: "grp", ValueType: collections.ColumnStoreValueString, Owner: collections.TypedStorageOwnerColumnPart, Dictionary: true},
+		{Name: "f64", Path: "f64", ValueType: collections.ColumnStoreValueDouble, Owner: collections.TypedStorageOwnerColumnPart},
+		{Name: "f32", Path: "f32", ValueType: collections.ColumnStoreValueFloat32, Owner: collections.TypedStorageOwnerColumnPart},
+	}
+	colOpts, err := collections.NewColumnCollectionOptions(collections.EnginePresetConfig{
+		DocumentFormat:  collections.DocumentFormatJSON,
+		RetainedPayload: collections.ColumnRetainedPayloadNonColumn,
+		Columns:         cols,
+	})
+	if err != nil {
+		t.Fatalf("NewColumnCollectionOptions: %v", err)
+	}
+	if _, err := mgr.CreateCollection(&collections.CollectionMeta{Name: "flt_col", Options: colOpts}); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection("flt_col")
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+
+	const n = 2000
+	ids := make([][]byte, n)
+	docs := make([][]byte, n)
+	wantSum64 := make(map[string]float64)
+	wantMin64 := make(map[string]float64)
+	wantMax64 := make(map[string]float64)
+	wantSum32 := make(map[string]float64)
+	wantCnt := make(map[string]int64)
+	for i := 0; i < n; i++ {
+		g := fmt.Sprintf("g%d", i%17)
+		v64 := float64(i%100-50) * 1.25
+		v32 := float32(float64(i%40-20) * 0.5)
+		ids[i] = []byte(fmt.Sprintf("%06d", i))
+		docs[i] = []byte(fmt.Sprintf(`{"grp":%q,"f64":%.6f,"f32":%.6f}`, g, v64, v32))
+		if wantCnt[g] == 0 {
+			wantMin64[g] = v64
+			wantMax64[g] = v64
+		} else {
+			if v64 < wantMin64[g] {
+				wantMin64[g] = v64
+			}
+			if v64 > wantMax64[g] {
+				wantMax64[g] = v64
+			}
+		}
+		wantSum64[g] += v64
+		wantSum32[g] += float64(v32)
+		wantCnt[g]++
+	}
+	if _, err := col.InsertBatch(ids, docs); err != nil {
+		t.Fatalf("InsertBatch: %v", err)
+	}
+
+	plan := QueryPlan{
+		CollectionName: "flt_col",
+		GroupBy: &GroupBySpec{
+			Keys: []NamedExpr{{Name: "grp", Expr: Field("grp")}},
+			Aggs: []AggSpec{
+				{Name: "cnt", Op: AggCountStar},
+				{Name: "s64", Op: AggSum, Expr: Field("f64")},
+				{Name: "mn64", Op: AggMin, Expr: Field("f64")},
+				{Name: "mx64", Op: AggMax, Expr: Field("f64")},
+				{Name: "s32", Op: AggSum, Expr: Field("f32")},
+			},
+		},
+		OrderBy: []OrderBySpec{{Field: "grp"}},
+	}
+	cp, err := Compile(col, nil, plan, QueryOptions{})
+	if err != nil {
+		t.Fatalf("Compile: %v", err)
+	}
+	res, err := cp.Execute(ctx)
+	if err != nil {
+		t.Fatalf("Execute: %v", err)
+	}
+	if res.Stats.Route != RouteColumnarScan {
+		t.Fatalf("expected RouteColumnarScan, got %s", res.Stats.Route)
+	}
+	if len(res.Rows) != len(wantCnt) {
+		t.Fatalf("rows=%d want %d", len(res.Rows), len(wantCnt))
+	}
+	for _, row := range res.Rows {
+		g := row.Values[0].AsString()
+		if got := row.Values[1].I64; got != wantCnt[g] {
+			t.Fatalf("%s cnt=%d want %d", g, got, wantCnt[g])
+		}
+		if got, _ := row.Values[2].AsFloat64(); math.Abs(got-wantSum64[g]) > 1e-6 {
+			t.Fatalf("%s sum64=%v want %v", g, got, wantSum64[g])
+		}
+		if got, _ := row.Values[3].AsFloat64(); got != wantMin64[g] {
+			t.Fatalf("%s min64=%v want %v", g, got, wantMin64[g])
+		}
+		if got, _ := row.Values[4].AsFloat64(); got != wantMax64[g] {
+			t.Fatalf("%s max64=%v want %v", g, got, wantMax64[g])
+		}
+		if got, _ := row.Values[5].AsFloat64(); math.Abs(got-wantSum32[g]) > 1e-4 {
+			t.Fatalf("%s sum32=%v want %v", g, got, wantSum32[g])
+		}
 	}
 }
