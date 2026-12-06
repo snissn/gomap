@@ -90,7 +90,17 @@ const ProfileFlagHelp = "command_wal_durable, command_wal_relaxed, or no_wal_fas
 // BenchmarkProfileFlagHelp is the explicit benchmark/test parser vocabulary.
 const BenchmarkProfileFlagHelp = "command_wal_durable, command_wal_relaxed, no_wal_fast, or bench_unsafe"
 
-const fastProfileChunkSize = 4 << 20
+const (
+	fastProfileChunkSize                = 256 << 10
+	embeddedFlushThreshold              = 4 << 20
+	embeddedMemtableShards              = 2
+	embeddedJournalLanes                = 1
+	embeddedChunkSize                   = 256 << 10
+	embeddedWALSegmentTargetBytes int64 = 4 << 20
+	embeddedFlushBuildConcurrency       = 1
+	embeddedLeafPageReadCacheEntries    = 256
+	embeddedGroupedFrameCacheEntries    = 256
+)
 
 // defaultSemanticLeafPageReadCacheEntries sizes the standalone semantic/collection
 // outer-leaf read cache ceiling at 32768 entries (128 MiB of 4 KiB pages).
@@ -329,6 +339,43 @@ func OptionsForSemantic(profile Profile, dir string) Options {
 		opts.ValueLog.GroupedFrameCacheMaxBytes = defaultSemanticGroupedFrameCacheMaxBytes
 	}
 	return opts
+}
+
+// OptionsForEmbedded returns Options pre-filled for the given production
+// Profile with low-footprint sizing suitable for embedded, CLI, and small-DB
+// workloads (<100k keys or memory-constrained hosts).
+//
+// All sizing fields set by OptionsForEmbedded remain caller-overridable after
+// construction. Like OptionsFor and OptionsForSemantic, OptionsForEmbedded
+// rejects bench_unsafe and panics for unknown profiles.
+func OptionsForEmbedded(profile Profile, dir string) Options {
+	opts := OptionsFor(profile, dir)
+	ApplyEmbeddedSizing(&opts)
+	return opts
+}
+
+// ApplyEmbeddedSizing applies low-footprint embedded sizing defaults to opts.
+// Unlike ApplyProfile, it intentionally narrows profile-populated server
+// defaults (such as 256 MiB WAL segment targets) to compact embedded budgets;
+// callers who want custom overrides should set them after ApplyEmbeddedSizing.
+func ApplyEmbeddedSizing(opts *Options) {
+	if opts == nil {
+		return
+	}
+	opts.FlushThreshold = embeddedFlushThreshold
+	opts.MemtableShards = embeddedMemtableShards
+	opts.JournalLanes = embeddedJournalLanes
+	opts.ChunkSize = embeddedChunkSize
+	opts.WALMaxSegmentBytes = embeddedWALSegmentTargetBytes
+	opts.CommandWALSegmentTargetBytes = embeddedWALSegmentTargetBytes
+	opts.FlushBuildConcurrency = embeddedFlushBuildConcurrency
+	opts.ValueLog.Generational.Policy = ValueLogGenerationOff
+	if opts.LeafPageReadCacheEntries == 0 && strings.TrimSpace(os.Getenv(db.LeafPageReadCacheEntriesEnvKey)) == "" {
+		opts.LeafPageReadCacheEntries = embeddedLeafPageReadCacheEntries
+	}
+	if opts.ValueLog.GroupedFrameCacheEntries == 0 {
+		opts.ValueLog.GroupedFrameCacheEntries = embeddedGroupedFrameCacheEntries
+	}
 }
 
 // OptionsForBenchmark is the explicit benchmark/test constructor boundary. It

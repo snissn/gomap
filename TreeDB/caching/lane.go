@@ -44,9 +44,14 @@ type lane struct {
 	vlogMu                         sync.Mutex
 	vlogCh                         chan vlogWriteRequest
 	vlogWorkers                    int
+	vlogWriterMu                   sync.Mutex
+	vlogWriterEnabled              bool
+	vlogWriterStarted              atomic.Bool
+	vlogWriterClosed               bool
 	vlogPrepCh                     chan vlogDictPrepareTask
 	vlogPrepWorkers                int
 	vlogPrepMaxWorkers             int
+	vlogPrepClosed                 bool
 	vlogPrepMu                     sync.Mutex
 	vlogDictBytesMu                sync.RWMutex
 	vlogDictBytes                  map[uint64][]byte
