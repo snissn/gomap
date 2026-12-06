@@ -12,6 +12,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"unsafe"
 
 	"github.com/snissn/gomap/TreeDB/collections"
 	"github.com/snissn/gomap/TreeDB/query"
@@ -740,7 +741,7 @@ func (ec *extendedExecCtx) evalSelect(stmt *SelectStmt, outer *outerScope) (*mem
 			evals[i] = orderKeyEval{srcExpr: ce}
 		}
 
-		perRowKeyBase := int64(24) + int64(len(evals))*32
+		perRowKeyBase := int64(24) + int64(len(evals))*int64(unsafe.Sizeof(query.Value{}))
 		if err := ec.budget.addBytes(int64(len(projRows)) * (24 + perRowKeyBase)); err != nil {
 			return nil, err
 		}
@@ -1763,6 +1764,15 @@ func exprRefsOuterWithAliases(e Expr, outer *outerScope, innerAliases, innerCols
 		return exprRefsOuterWithAliases(n.Child, outer, innerAliases, innerCols, localAliases, mgr, ctes) ||
 			exprRefsOuterWithAliases(n.Pattern, outer, innerAliases, innerCols, localAliases, mgr, ctes)
 	case *JSONPathExpr:
+		if id, ok := n.Target.(*IdentExpr); ok && len(id.Parts) == 1 {
+			root := id.Parts[0]
+			if innerAliases[root] || localAliases[root] {
+				return false
+			}
+			if outer.aliases[root] {
+				return true
+			}
+		}
 		return exprRefsOuterWithAliases(n.Target, outer, innerAliases, innerCols, localAliases, mgr, ctes)
 	case *FuncExpr:
 		for _, a := range n.Args {
@@ -2025,6 +2035,15 @@ func exprRefsInner(e Expr, innerAliases, innerCols map[string]bool, outer *outer
 	case *LikeExpr:
 		return exprRefsInner(n.Child, innerAliases, innerCols, outer) || exprRefsInner(n.Pattern, innerAliases, innerCols, outer)
 	case *JSONPathExpr:
+		if id, ok := n.Target.(*IdentExpr); ok && len(id.Parts) == 1 {
+			root := id.Parts[0]
+			if innerAliases[root] {
+				return true
+			}
+			if outer != nil && outer.aliases[root] {
+				return false
+			}
+		}
 		return exprRefsInner(n.Target, innerAliases, innerCols, outer)
 	case *FuncExpr:
 		for _, a := range n.Args {

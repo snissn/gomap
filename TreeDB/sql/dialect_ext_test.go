@@ -3601,5 +3601,22 @@ func TestSQLDialect_CodexFinalRegressions(t *testing.T) {
 		if _, err := memDB.Query(`SELECT ROW_NUMBER() OVER (ORDER BY ` + strings.Join(ordTerms20, ", ") + `) FROM cr3_win_mem`); !errors.Is(err, query.ErrMemoryLimitExceeded) {
 			t.Fatalf("20 window ORDER BY terms over 1000 rows err=%v, want ErrMemoryLimitExceeded", err)
 		}
+
+		// Codex 4817302140: Ordinary extended ORDER BY reserves full query.Value width.
+		if _, err := memDB.Query(`WITH c AS (SELECT id FROM cr3_win_mem) SELECT id FROM c ORDER BY ` + strings.Join(ordTerms20, ", ")); !errors.Is(err, query.ErrMemoryLimitExceeded) {
+			t.Fatalf("20 ordinary ORDER BY terms over 1000 rows err=%v, want ErrMemoryLimitExceeded", err)
+		}
+
+		// Codex 4817302137: Outer document alias in JSON-arrow expressions (t->'id').
+		if _, err := db.Query(`SELECT id, (SELECT t->'id') FROM cfr_sl_outer t`); !errors.Is(err, tdbsql.ErrUnsupportedSQL) {
+			t.Fatalf("correlated scalar JSON-arrow t->'id' err=%v, want ErrUnsupportedSQL", err)
+		}
+		var arrowID int64
+		if err := db.QueryRow(`SELECT id FROM cfr_sl_outer t WHERE EXISTS (SELECT 1 FROM (SELECT 1 AS y) u WHERE u.y = t->'id')`).Scan(&arrowID); err != nil {
+			t.Fatalf("correlated EXISTS JSON-arrow t->'id': %v", err)
+		}
+		if arrowID != 1 {
+			t.Fatalf("correlated EXISTS JSON-arrow t->'id' got %d, want 1", arrowID)
+		}
 	})
 }
