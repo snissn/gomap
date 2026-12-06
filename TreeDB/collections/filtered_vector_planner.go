@@ -1455,7 +1455,7 @@ func (p *collectionVectorIndexPreparedSearch) SearchFiltered(ctx context.Context
 		ctx,
 		p.collection,
 		reader,
-		p.routeStats,
+		p.searcher.routeStats,
 		resp,
 		VectorIndexSearcherSearchOptions{
 			Query:                     opts.Query,
@@ -1811,7 +1811,11 @@ func executeFilteredVectorSearchWithReader(
 		vectorIndexSearchRouteStatsForQueryMode(routeStats, queryMode).apply(&resp.Stats)
 	} else if usedPreparedQuantizedPack {
 		routeStats.apply(&resp.Stats)
-		resp.Stats.SearchRouteHNSWSearchPack = 1
+		if reader.hnswSearchPack != nil {
+			vectorIndexSearchRouteStatsForHNSWSearchPackRoute(reader.hnswSearchPack.routeStats(reader.hnswSearchPackStatus, reader.hnswSearchPackOpenNanos)).apply(&resp.Stats)
+		} else {
+			resp.Stats.SearchRouteHNSWSearchPack = 1
+		}
 	} else {
 		resp.Stats.SearchRouteHNSWSearchPack = 1
 	}
