@@ -210,7 +210,8 @@ jobs:
           TREEDB_STORAGEFUZZ_STRESS: "1"
         run: |
           set -euo pipefail
-          go test -trimpath -count=1 -timeout 12m -run '^TestStorage(CutMatrix|ProcessKill|FaultInjectStress)$|^Test(COWPressureEvictionFuzz|COWProcessKillStress|PITRBackupRestoreFuzz)$' ./internal/storagefuzz
+          go test -trimpath -count=1 -timeout 12m -run '^TestStorage(CutMatrix|ProcessKill|MaintenanceStress|FaultInjectStress)$|^Test(COWPressureEvictionFuzz|COWProcessKillStress|PITRBackupRestoreFuzz)$' ./internal/storagefuzz
+          go test -trimpath -count=1 -timeout 10m -run '^TestStorageCollectionsStress$' ./collections
           go test -trimpath -run '^$' -fuzz '^FuzzStorageKV$' -parallel=1 -fuzztime=60s -fuzzminimizetime=5s ./internal/storagefuzz
           go test -trimpath -run '^$' -fuzz '^FuzzStorageCollections$' -parallel=1 -fuzztime=30s -fuzzminimizetime=5s ./collections
 

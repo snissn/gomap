@@ -986,7 +986,6 @@ func isCloseRaceErr(err error) bool {
 	}
 	if errors.Is(err, treedb.ErrClosed) ||
 		errors.Is(err, treedbdb.ErrClosed) ||
-		errors.Is(err, treedbdb.ErrRecoverableRootSetStale) ||
 		errors.Is(err, context.Canceled) ||
 		errors.Is(err, context.DeadlineExceeded) {
 		return true
@@ -1134,7 +1133,11 @@ func runCloseOverlapEpoch(t *testing.T, db *treedb.DB, dir string, opts treedb.O
 		defer cancel()
 		recordOutcome("Checkpoint", db.Checkpoint())
 		_, gcErr := db.ValueLogGC(ctx, treedb.ValueLogGCOptions{Mode: treedb.ValueLogGCModeStrict})
-		recordOutcome("ValueLogGC", gcErr)
+		if errors.Is(gcErr, treedbdb.ErrRecoverableRootSetStale) {
+			closedOps.Add(1)
+		} else {
+			recordOutcome("ValueLogGC", gcErr)
+		}
 	}()
 
 	// Closer goroutine waits for the active-workers barrier before calling Close().
