@@ -2168,3 +2168,85 @@ func TestCollectionVectorBuildParams(t *testing.T) {
 		t.Fatalf("expected schema mismatch error when reopening w4_vec_custom with changed vector_ef_construction")
 	}
 }
+
+func TestCollSessionDocMaterializerCacheLifecycle(t *testing.T) {
+	owner, cleanup := openTestOwner(t, t.TempDir())
+	defer cleanup()
+
+	sess := newCollSession(owner)
+	defer sess.closeAllPinnedReads()
+
+	spec := fdwTableSpec{
+		Store:  "hyb_mat_cache",
+		Engine: wireEngineHybrid,
+		Columns: []fdwColumnSpec{
+			{Name: "id", Type: colTypeInt8},
+			{Name: "bucket", Type: colTypeText},
+			{Name: "doc", Type: colTypeJSONB},
+		},
+		PKIdx:      0,
+		ColumnsOpt: "bucket",
+	}
+	entry, _, err := owner.openOrCreateCollection(spec, false)
+	if err != nil {
+		t.Fatalf("openOrCreateCollection: %v", err)
+	}
+	pk := make([]byte, 8)
+	binary.BigEndian.PutUint64(pk, uint64(1)^(uint64(1)<<63))
+	if err := insertJSONDocs(entry, [][]byte{pk}, [][]byte{[]byte(`{"id":1,"bucket":"b0","doc":{"x":42}}`)}); err != nil {
+		t.Fatalf("insertJSONDocs: %v", err)
+	}
+	raw, err := entry.col.Get(pk)
+	if err != nil || raw == nil {
+		t.Fatalf("Get: %v raw=%v", err, raw)
+	}
+
+	// 1. Repeated decodes on the same session reuse the cached materializer
+	c1, err := sess.decodeStoredDocumentForEntry(entry, raw)
+	if err != nil || c1[0].i64 != 1 || c1[1].str != "b0" {
+		t.Fatalf("decode 1: err=%v cells=%+v", err, c1)
+	}
+	cm1 := sess.docMat
+	c2, err := sess.decodeStoredDocumentForEntry(entry, raw)
+	if err != nil || c2[0].i64 != 1 {
+		t.Fatalf("decode 2: err=%v cells=%+v", err, c2)
+	}
+	if len(raw) >= 4 && string(raw[:4]) == "TD1D" {
+		if cm1 == nil || sess.docMat != cm1 {
+			t.Fatalf("expected cached docMaterializer to be reused across lookups")
+		}
+		// 2. Version bump invalidates and refreshes cached materializer
+		entry.version.Add(1)
+		if _, err := sess.decodeStoredDocumentForEntry(entry, raw); err != nil {
+			t.Fatalf("decode after version bump: %v", err)
+		}
+		if sess.docMat == cm1 {
+			t.Fatalf("expected cached docMaterializer to refresh on entry.version change")
+		}
+		// 3. TTL expiry invalidates and refreshes cached materializer
+		cm2 := sess.docMat
+		cm2.createdAt = cm2.createdAt.Add(-2 * docMatCacheTTL)
+		if _, err := sess.decodeStoredDocumentForEntry(entry, raw); err != nil {
+			t.Fatalf("decode after TTL expiry: %v", err)
+		}
+		if sess.docMat == cm2 {
+			t.Fatalf("expected cached docMaterializer to refresh after TTL expiry")
+		}
+	}
+
+	// 4. Zero-value temporary collSession (allowDocMatCache=false) must not panic or retain state
+	tmpSess := &collSession{}
+	c3, err := tmpSess.decodeStoredDocumentForEntry(entry, raw)
+	if err != nil || c3[0].i64 != 1 {
+		t.Fatalf("tmpSess decode: err=%v cells=%+v", err, c3)
+	}
+	if tmpSess.docMat != nil {
+		t.Fatalf("expected tmpSess not to retain docMat")
+	}
+
+	// 5. closeAllPinnedReads clears and closes cached materializer
+	sess.closeAllPinnedReads()
+	if sess.hasDocMat() {
+		t.Fatalf("expected docMat cleared on closeAllPinnedReads")
+	}
+}
