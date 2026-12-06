@@ -212,7 +212,7 @@ class TestWorkflowYAMLContracts(unittest.TestCase):
             any(
                 line.startswith("go test ")
                 and "./internal/storagefuzz" in line
-                and "-run '^TestStorage(CutMatrix|ProcessKill|MaintenanceStress|FaultInjectStress)$|^Test(COWPressureEvictionFuzz|COWProcessKillStress|PITRBackupRestoreFuzz)$'" in line
+                and "-run '^TestStorage(CutMatrix|ProcessKill|MaintenanceStress|FaultInjectStress|EncryptionStress|EncryptionProcessKillStress)$|^Test(COWPressureEvictionFuzz|COWProcessKillStress|PITRBackupRestoreFuzz)$'" in line
                 for line in fuzz_lines
             ),
             f"missing storagefuzz stress command in treedb-ubuntu: {fuzz_lines}",
@@ -221,7 +221,7 @@ class TestWorkflowYAMLContracts(unittest.TestCase):
             any(
                 line.startswith("go test ")
                 and "./collections" in line
-                and "-run '^TestStorageCollectionsStress$'" in line
+                and "-run '^TestStorageCollections(Stress|EncryptionStress)$'" in line
                 for line in fuzz_lines
             ),
             f"missing collections stress command in treedb-ubuntu: {fuzz_lines}",
@@ -261,7 +261,7 @@ class TestWorkflowYAMLContracts(unittest.TestCase):
                 line.startswith("go test ")
                 and "-race" in line
                 and "./internal/storagefuzz" in line
-                and "-run '^TestStorageRaceStress$|^TestCOWConcurrentRaceChaos$'" in line
+                and "-run '^TestStorageRaceStress$|^TestCOWConcurrentRaceChaos$|^TestStorageEncryptionStress/concurrent_race_chaos_stress$'" in line
                 for line in race_lines
             ),
             f"missing storagefuzz -race stress command in treedb-race: {race_lines}",

@@ -12,7 +12,7 @@
     "M0 observation is manual diagnostic-only on a separately fixed product; no forecast starts it or replaces failed M0 acceptance.",
     "Bounded maintenance comparison is a manually granted diagnostic on fixed baseline/candidate products; no forecast starts it or establishes cost, M0 or native acceptance."
   ],
-  "discovery_source_sha256": "7dde3155b9c4e43ecc67130eac5a10afb1d1e5f7c5899e1c7235aed86dbe5a8b",
+  "discovery_source_sha256": "b867db626b35aa1378f516568db7a5c920c5113989dee8dda69e731c08d92d15",
   "dynamic_consumers": [
     {
       "behavior": "AST/WalkDir discovery and go test subprocess producer witnesses; all TreeDB test/race members retained",
@@ -1534,7 +1534,7 @@
           }
         }
       },
-      "git_blob": "f15ff321ce6bd19d0e7d9108c53df8c3631bcede",
+      "git_blob": "5c80093168c00dc0c305bad4018112ec0659347e",
       "jobs": {
         "full-sweep-gate": {
           "checkout": [],
@@ -1806,7 +1806,7 @@
               "working-directory": "TreeDB"
             },
             {
-              "command_sha256": "64c5dd743c33c41101835d113c1f98586b0f3147cede2a64e511295231a51bde",
+              "command_sha256": "33ec5e56f064cd71a08ecf9865be9945c6273f8c40dbd919bdd0eb7bb4517dd7",
               "entrypoint": ".github/workflows/ci-full-sweep.yml:211",
               "env": {
                 "GOMAXPROCS": 2,
@@ -1879,7 +1879,7 @@
               "working-directory": "TreeDB"
             },
             {
-              "command_sha256": "36966beafef8a0c073f423667b1b7e794a3ae56a1ada091950f7296ab708ab2e",
+              "command_sha256": "8ea79ea70ab1ecefec1c73d307c6c4112aadfbef3896e2e99156c8177de11b51",
               "entrypoint": ".github/workflows/ci-full-sweep.yml:433",
               "env": {
                 "GOMAXPROCS": 2,
@@ -1985,7 +1985,7 @@
               "working-directory": "TreeDB"
             },
             {
-              "command_sha256": "64c5dd743c33c41101835d113c1f98586b0f3147cede2a64e511295231a51bde",
+              "command_sha256": "33ec5e56f064cd71a08ecf9865be9945c6273f8c40dbd919bdd0eb7bb4517dd7",
               "entrypoint": ".github/workflows/ci-full-sweep.yml:211",
               "env": {
                 "GOMAXPROCS": 2,
@@ -2122,7 +2122,7 @@
           "runs_on": "macos-latest"
         }
       },
-      "sha256": "0da63926119e870275b2a973b44422e3d0a60025c1c96d232a406c7aba0fc277"
+      "sha256": "995173b1f7da5da0a5c8b8f764b7875a1a6ea9d11826a2f566d100a4d83106bd"
     },
     "ci.yml": {
       "coverage": "source workflow owns actual event eligibility; forecast never changes execution",
