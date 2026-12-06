@@ -1867,7 +1867,7 @@ func (c *Collection) searchVectorIndexOnlineDeltaOnly(opts VectorIndexSearchOpti
 		return VectorIndexSearchResponse{}, qErr
 	}
 	if queryMode.quantized() {
-		if onlineSnap.def.Metric != VectorMetricCosine {
+		if _, metricErr := normalizeVectorMetric(onlineSnap.def.Metric); metricErr != nil {
 			return VectorIndexSearchResponse{
 				IndexName: onlineSnap.def.Name,
 				Strategy:  onlineSnap.def.Strategy,
@@ -1878,7 +1878,7 @@ func (c *Collection) searchVectorIndexOnlineDeltaOnly(opts VectorIndexSearchOpti
 					Reason:        VectorIndexReasonColumnGraphUnsupportedMetric,
 					RebuildNeeded: true,
 				},
-			}, fmt.Errorf("%w: column_graph %q quantized query mode %q requires cosine metric; got %q", ErrVectorIndexSearchUnavailable, onlineSnap.def.Name, opts.QueryMode, onlineSnap.def.Metric)
+			}, fmt.Errorf("%w: column_graph %q quantized query mode %q uses unsupported metric %q", ErrVectorIndexSearchUnavailable, onlineSnap.def.Name, opts.QueryMode, onlineSnap.def.Metric)
 		}
 		if _, ok := findQuantizedVectorIndex(onlineSnap.def, opts.QuantizedIndexName); !ok {
 			return VectorIndexSearchResponse{
@@ -2314,7 +2314,7 @@ func (c *Collection) searchVectorIndexOnlineHybridWithScratch(opts VectorIndexSe
 		var baseResults []VectorIndexSearchResult
 		usedBasePack := false
 		if queryMode.quantized() {
-			if onlineSnap.def.Metric != VectorMetricCosine {
+			if _, metricErr := normalizeVectorMetric(onlineSnap.def.Metric); metricErr != nil {
 				baseResp.Path = ""
 				baseResp.Status = VectorIndexStatus{
 					Name:                onlineSnap.def.Name,
@@ -2324,7 +2324,7 @@ func (c *Collection) searchVectorIndexOnlineHybridWithScratch(opts VectorIndexSe
 					RebuildNeeded:       true,
 					BaseGraphGeneration: onlineSnap.baseGraphGeneration,
 				}
-				return baseResp, fmt.Errorf("%w: column_graph %q quantized online search requires cosine metric; got %q", ErrVectorIndexSearchUnavailable, onlineSnap.def.Name, onlineSnap.def.Metric)
+				return baseResp, fmt.Errorf("%w: column_graph %q quantized online search uses unsupported metric %q", ErrVectorIndexSearchUnavailable, onlineSnap.def.Name, onlineSnap.def.Metric)
 			}
 			view, releaseView, openStatus, openedGen, openErr := c.acquireOnlineBaseQuantizedView(opts.Context, onlineSnap)
 			if openErr != nil {
@@ -2430,7 +2430,7 @@ func (c *Collection) searchVectorIndexOnlineHybridWithScratch(opts VectorIndexSe
 					}
 				}
 			} else {
-				if _, normErr := columnVectorGraphInvNorm(opts.Query); normErr != nil {
+				if _, normErr := columnVectorGraphInvNormForMetric(onlineSnap.def.Metric, opts.Query); normErr != nil {
 					releaseView()
 					return VectorIndexSearchResponse{}, fmt.Errorf("collections: column_graph %q query norm: %w: %w", onlineSnap.def.Name, errColumnVectorGraphNativeSearchQueryNormInvalid, normErr)
 				}

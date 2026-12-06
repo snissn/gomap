@@ -1020,7 +1020,7 @@ func (r *columnVectorGraphPhysicalRowReader) graphRowFromPhysicalRowUnchecked(ro
 		}
 		vectorValues = vector.Float32Vector
 	}
-	if invNorm.Float32 <= 0 || math.IsNaN(float64(invNorm.Float32)) || math.IsInf(float64(invNorm.Float32), 0) {
+	if math.IsNaN(float64(invNorm.Float32)) || math.IsInf(float64(invNorm.Float32), 0) || (r.def.Metric == VectorMetricCosine && invNorm.Float32 <= 0) || invNorm.Float32 < 0 {
 		return columnVectorGraphPhysicalRow{}, fmt.Errorf("collections: column_graph %q ordinal=%d invalid inv_norm=%v", r.def.Name, row.Ordinal, invNorm.Float32)
 	}
 	return columnVectorGraphPhysicalRow{

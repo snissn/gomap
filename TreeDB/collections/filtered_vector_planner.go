@@ -875,8 +875,8 @@ func (c *Collection) searchVectorIndexFilteredUnchecked(ctx context.Context, opt
 	var qView *onlineBaseQuantizedView
 	var releaseQView func()
 	if queryMode.quantized() {
-		if def.Metric != VectorMetricCosine {
-			return resp, fmt.Errorf("%w: column_graph %q quantized filtered search requires cosine metric; got %q", ErrVectorIndexSearchUnavailable, def.Name, def.Metric)
+		if _, metricErr := normalizeVectorMetric(def.Metric); metricErr != nil {
+			return resp, fmt.Errorf("%w: column_graph %q quantized filtered search uses unsupported metric %q", ErrVectorIndexSearchUnavailable, def.Name, def.Metric)
 		}
 		var openStatus VectorIndexStatus
 		var openedGen uint64
@@ -927,9 +927,28 @@ func (c *Collection) searchVectorIndexFilteredUnchecked(ctx context.Context, opt
 	var searchStats columnVectorGraphNativeSearchStats
 	var topUp uint64
 
+	runExactBitmap := func() ([]columnVectorGraphNativeSearchResult, columnVectorGraphNativeSearchStats, error) {
+		if queryMode.quantized() && qView != nil {
+			rerankLim := searchOpts.QuantizedRerankCandidates
+			if rerankLim == 0 {
+				rerankLim = max(searchOpts.EfSearch, opts.TopK)
+			}
+			if u8Pack, ok := collectionScalarU8PreparedTraversalPackForReader(qView.reader, queryMode, statsMode, opts.QuantizedIndexName); ok {
+				if queryMode == columnVectorGraphNativeSearchQueryModeQuantizedOnly || len(eligibleBaseOrdinals) > rerankLim {
+					usedOnlinePreparedQuantizedPack = true
+					return qView.reader.scoreAllowedOrdinalsScalarU8(ctx, u8Pack, opts.Query, eligibleBaseOrdinals, searchOpts, &scratch)
+				}
+			}
+			if queryMode == columnVectorGraphNativeSearchQueryModeQuantizedOnly || len(eligibleBaseOrdinals) > rerankLim {
+				return qView.reader.scoreAllowedOrdinalsQuantized(ctx, pack, opts.Query, eligibleBaseOrdinals, searchOpts, &scratch)
+			}
+		}
+		return pack.scoreAllowedOrdinalsExact(ctx, opts.Query, eligibleBaseOrdinals, opts.TopK, opts.scoreBatchMode, statsMode, &scratch)
+	}
+
 	switch plan.route {
 	case FilteredVectorRouteExactBitmap:
-		rawBase, searchStats, err = pack.scoreAllowedOrdinalsExact(ctx, opts.Query, eligibleBaseOrdinals, opts.TopK, opts.scoreBatchMode, statsMode, &scratch)
+		rawBase, searchStats, err = runExactBitmap()
 		if err != nil {
 			return resp, err
 		}
@@ -943,7 +962,7 @@ func (c *Collection) searchVectorIndexFilteredUnchecked(ctx context.Context, opt
 		}
 		targetBase := min(opts.TopK, len(eligibleBaseOrdinals))
 		if len(rawBase)+eligibleDeltaCount < min(opts.TopK, M) && len(rawBase) < targetBase {
-			topUpRes, topUpSt, topUpErr := pack.scoreAllowedOrdinalsExact(ctx, opts.Query, eligibleBaseOrdinals, opts.TopK, opts.scoreBatchMode, statsMode, &scratch)
+			topUpRes, topUpSt, topUpErr := runExactBitmap()
 			if topUpErr != nil {
 				return resp, topUpErr
 			}
@@ -1009,7 +1028,7 @@ func (c *Collection) searchVectorIndexFilteredUnchecked(ctx context.Context, opt
 			searchStats.VisitedEdges += gatedSt.VisitedEdges
 			searchStats.ScoreBatchCandidates += gatedSt.ScoreBatchCandidates
 			if len(rawBase)+eligibleDeltaCount < min(opts.TopK, M) {
-				exactRes, exactSt, exactErr := pack.scoreAllowedOrdinalsExact(ctx, opts.Query, eligibleBaseOrdinals, opts.TopK, opts.scoreBatchMode, statsMode, &scratch)
+				exactRes, exactSt, exactErr := runExactBitmap()
 				if exactErr != nil {
 					return resp, exactErr
 				}
@@ -1494,15 +1513,18 @@ func (s *VectorIndexSearcher) SearchFiltered(ctx context.Context, opts VectorInd
 
 	runExactBitmap := func() ([]columnVectorGraphNativeSearchResult, columnVectorGraphNativeSearchStats, error) {
 		if queryMode.quantized() {
+			rerankLim := searchOpts.QuantizedRerankCandidates
+			if rerankLim == 0 {
+				rerankLim = max(searchOpts.EfSearch, opts.TopK)
+			}
 			if u8Pack, ok := collectionScalarU8PreparedTraversalPackForReader(s.reader, queryMode, statsMode, opts.QuantizedIndexName); ok {
-				rerankLim := searchOpts.QuantizedRerankCandidates
-				if rerankLim == 0 {
-					rerankLim = max(searchOpts.EfSearch, opts.TopK)
-				}
 				if queryMode == columnVectorGraphNativeSearchQueryModeQuantizedOnly || len(filter.ordinals) > rerankLim {
 					usedPreparedQuantizedPack = true
 					return s.reader.scoreAllowedOrdinalsScalarU8(ctx, u8Pack, opts.Query, filter.ordinals, searchOpts, &s.scratch)
 				}
+			}
+			if queryMode == columnVectorGraphNativeSearchQueryModeQuantizedOnly || len(filter.ordinals) > rerankLim {
+				return s.reader.scoreAllowedOrdinalsQuantized(ctx, pack, opts.Query, filter.ordinals, searchOpts, &s.scratch)
 			}
 		}
 		return pack.scoreAllowedOrdinalsExact(ctx, opts.Query, filter.ordinals, opts.TopK, opts.scoreBatchMode, statsMode, &s.scratch)
@@ -1523,7 +1545,7 @@ func (s *VectorIndexSearcher) SearchFiltered(ctx context.Context, opts VectorInd
 			return resp, err
 		}
 		if len(rawBase) < min(opts.TopK, M) {
-			topUpRes, topUpSt, topUpErr := pack.scoreAllowedOrdinalsExact(ctx, opts.Query, filter.ordinals, opts.TopK, opts.scoreBatchMode, statsMode, &s.scratch)
+			topUpRes, topUpSt, topUpErr := runExactBitmap()
 			if topUpErr != nil {
 				return resp, topUpErr
 			}
@@ -1591,7 +1613,7 @@ func (s *VectorIndexSearcher) SearchFiltered(ctx context.Context, opts VectorInd
 			searchStats.VisitedEdges += gatedSt.VisitedEdges
 			searchStats.ScoreBatchCandidates += gatedSt.ScoreBatchCandidates
 			if len(rawBase) < min(opts.TopK, M) {
-				exactRes, exactSt, exactErr := pack.scoreAllowedOrdinalsExact(ctx, opts.Query, filter.ordinals, opts.TopK, opts.scoreBatchMode, statsMode, &s.scratch)
+				exactRes, exactSt, exactErr := runExactBitmap()
 				if exactErr != nil {
 					return resp, exactErr
 				}

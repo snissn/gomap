@@ -135,17 +135,11 @@ func prepareColumnVectorGraphInvNormStatePayload(collection string, base ColumnS
 	}
 	invNorms := make([]float32, len(rows))
 	for ordinal, row := range rows {
-		invNorm := float32(1)
-		if def.Metric == VectorMetricCosine {
-			var err error
-			invNorm, err = columnVectorGraphInvNorm(row.Vector)
-			if err != nil {
-				return columnVectorGraphPreparedInvNormStatePayload{}, fmt.Errorf("collections: column_graph inv_norm state ordinal=%d: %w", ordinal, err)
-			}
-		} else if err := validateFloat32Vector(row.Vector); err != nil {
+		invNorm, err := columnVectorGraphInvNormForIndex(def, row.Vector)
+		if err != nil {
 			return columnVectorGraphPreparedInvNormStatePayload{}, fmt.Errorf("collections: column_graph inv_norm state ordinal=%d: %w", ordinal, err)
 		}
-		if err := validateColumnVectorGraphInvNormValue(def.Name, ordinal, invNorm); err != nil {
+		if err := validateColumnVectorGraphInvNormValueForMetric(def.Name, def.Metric, ordinal, invNorm); err != nil {
 			return columnVectorGraphPreparedInvNormStatePayload{}, err
 		}
 		invNorms[ordinal] = invNorm
@@ -411,7 +405,7 @@ func newColumnVectorGraphInvNormStateSourceFromRaw(rootDir, collection string, d
 		return nil, fallbackReason, fmt.Errorf("collections: serving inv_norm source requires a pool-backed typed view; scratch decode reason=%s", fallbackReason)
 	}
 	source := &columnVectorGraphInvNormStateSource{rows: asset.RowCount, values: values, outcome: outcome, fallbackReason: fallbackReason, manager: manager, handle: retained}
-	if err := validateColumnVectorGraphInvNormValues(def.Name, values, asset.RowCount); err != nil {
+	if err := validateColumnVectorGraphInvNormValuesForMetric(def.Name, def.Metric, values, asset.RowCount); err != nil {
 		_ = source.Close()
 		return nil, typeddecode.ReasonValidationFailed, err
 	}
@@ -598,11 +592,15 @@ func columnVectorGraphInvNormStateValuesFromHandle(manager *mappedresource.Manag
 }
 
 func validateColumnVectorGraphInvNormValues(indexName string, values []float32, rows int) error {
+	return validateColumnVectorGraphInvNormValuesForMetric(indexName, VectorMetricCosine, values, rows)
+}
+
+func validateColumnVectorGraphInvNormValuesForMetric(indexName string, metric VectorMetric, values []float32, rows int) error {
 	if len(values) != rows {
 		return fmt.Errorf("collections: column_graph %q inv_norm state values=%d want rows=%d", indexName, len(values), rows)
 	}
 	for ordinal, value := range values {
-		if err := validateColumnVectorGraphInvNormValue(indexName, ordinal, value); err != nil {
+		if err := validateColumnVectorGraphInvNormValueForMetric(indexName, metric, ordinal, value); err != nil {
 			return err
 		}
 	}
@@ -610,7 +608,11 @@ func validateColumnVectorGraphInvNormValues(indexName string, values []float32, 
 }
 
 func validateColumnVectorGraphInvNormValue(indexName string, ordinal int, value float32) error {
-	if value <= 0 || math.IsNaN(float64(value)) || math.IsInf(float64(value), 0) {
+	return validateColumnVectorGraphInvNormValueForMetric(indexName, VectorMetricCosine, ordinal, value)
+}
+
+func validateColumnVectorGraphInvNormValueForMetric(indexName string, metric VectorMetric, ordinal int, value float32) error {
+	if math.IsNaN(float64(value)) || math.IsInf(float64(value), 0) || (metric == VectorMetricCosine && value <= 0) || value < 0 {
 		return fmt.Errorf("collections: column_graph %q ordinal=%d invalid inv_norm state value=%v", indexName, ordinal, value)
 	}
 	return nil
