@@ -446,19 +446,22 @@ func runTCATruncationCase(t *testing.T, layout tcaTruncLayout, encrypted bool, s
 			},
 		}
 	case tcaTruncLayoutColumnShredded:
-		colOpts = CollectionOptions{
-			PrimaryLayout: PrimaryLayoutColumnShredded,
-			ColumnStore: &ColumnStoreConfig{
-				Enabled: true,
-				Columns: []ColumnStoreColumn{
-					{Name: "time_us", Path: "time_us", ValueType: ColumnStoreValueInt64},
-					{Name: "tag", Path: "tag", ValueType: ColumnStoreValueString},
-					{Name: "note", Path: "note", ValueType: ColumnStoreValueString},
-				},
-				RetainedPayload:         ColumnRetainedPayloadNonColumn,
-				RetainedPayloadEncoding: ColumnRetainedPayloadEncodingSemanticStreamV1,
-				Reconstruction:          ColumnReconstructionRetainedPayloadAndColumns,
-			},
+		const shreddedOptsJSON = `{
+			"primary_layout": "column_shredded",
+			"column_store": {
+				"enabled": true,
+				"columns": [
+					{"name": "time_us", "path": "time_us", "value_type": "int64"},
+					{"name": "tag", "path": "tag", "value_type": "string"},
+					{"name": "note", "path": "note", "value_type": "string"}
+				],
+				"retained_payload": "non_column",
+				"retained_payload_encoding": "semantic_stream_v1",
+				"reconstruction": "retained_payload_and_columns"
+			}
+		}`
+		if err := json.Unmarshal([]byte(shreddedOptsJSON), &colOpts); err != nil {
+			t.Fatalf("unmarshal column_shredded options: %v", err)
 		}
 	default:
 		t.Fatalf("unknown tcaTruncLayout %q", layout)
