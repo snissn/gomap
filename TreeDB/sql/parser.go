@@ -1617,6 +1617,14 @@ func (p *parser) parsePrimary() (Expr, error) {
 		if p.cur.Kind == TokIdent && p.peekToken().Kind == TokLParen {
 			return p.parseFuncCall()
 		}
+		// PostgreSQL niladic session expressions: CURRENT_USER, SESSION_USER.
+		if p.cur.Kind == TokIdent && p.peekToken().Kind != TokDot {
+			if strings.EqualFold(p.cur.Raw, "CURRENT_USER") || strings.EqualFold(p.cur.Raw, "SESSION_USER") {
+				name := strings.ToUpper(p.cur.Raw)
+				p.advance()
+				return &FuncExpr{Name: name}, nil
+			}
+		}
 		return p.parseIdentPath()
 
 	case TokLeft, TokRight:

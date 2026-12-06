@@ -573,3 +573,42 @@ func TestPGScalarFuncs_CodexRound2DivUnsignedExact(t *testing.T) {
 		t.Fatalf("div(uint64_max, -1): expected out-of-range error, got nil")
 	}
 }
+
+func TestPGScalarFuncs_CodexRound3SQLParsingAndSessionExprs(t *testing.T) {
+	mgr, cleanup := openTestManager(t)
+	defer cleanup()
+	db := tdbsql.OpenDB(mgr)
+	defer func() { _ = db.Close() }()
+
+	// P2 4819459383: SQL-level left(), right(), replace() end-to-end.
+	var l, r, rep string
+	if err := db.QueryRow(`SELECT left('hello', 2), right('hello', 2), replace('abc', 'b', 'x')`).Scan(&l, &r, &rep); err != nil {
+		t.Fatalf("static left/right/replace: %v", err)
+	}
+	if l != "he" || r != "lo" || rep != "axc" {
+		t.Fatalf("static left/right/replace: got (%q, %q, %q), want (he, lo, axc)", l, r, rep)
+	}
+
+	// P2 4819459387: Bare CURRENT_USER and SESSION_USER without parentheses.
+	var cu, su string
+	if err := db.QueryRow(`SELECT current_user, session_user`).Scan(&cu, &su); err != nil {
+		t.Fatalf("static bare current_user/session_user: %v", err)
+	}
+	if cu != "postgres" || su != "postgres" {
+		t.Fatalf("static bare current_user/session_user: got (%q, %q), want (postgres, postgres)", cu, su)
+	}
+
+	// Dynamic FROM-backed table test for left/right/replace + bare current_user/session_user.
+	if _, err := db.Exec(`CREATE TABLE r3_t (id INT PRIMARY KEY, s TEXT)`); err != nil {
+		t.Fatalf("create r3_t: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO r3_t (id, s) VALUES (1, 'abcdef')`); err != nil {
+		t.Fatalf("insert r3_t: %v", err)
+	}
+	if err := db.QueryRow(`SELECT left(s, 3), right(s, 3), replace(s, 'cd', 'XY'), CURRENT_USER, SESSION_USER FROM r3_t WHERE id = 1`).Scan(&l, &r, &rep, &cu, &su); err != nil {
+		t.Fatalf("dynamic left/right/replace/session_user: %v", err)
+	}
+	if l != "abc" || r != "def" || rep != "abXYef" || cu != "postgres" || su != "postgres" {
+		t.Fatalf("dynamic mismatch: got (%q, %q, %q, %q, %q)", l, r, rep, cu, su)
+	}
+}
