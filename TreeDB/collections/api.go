@@ -471,10 +471,13 @@ type CollectionManager struct {
 	changeStreamCommitMu sync.RWMutex
 	changeStreamInitMu   sync.Mutex
 	changeStreams        *changeStreamHub
+	changeStreamShared   atomic.Pointer[sharedChangeStreamState]
+	changeStreamOwner    atomic.Uint64
 }
 
 type collectionManagerOptions struct {
-	registerBackendHooks bool
+	registerBackendHooks    bool
+	skipChangeStreamRestore bool
 }
 
 type cachedCollectionCatalog struct {
@@ -1968,11 +1971,13 @@ func newCollectionManager(database *backenddb.DB, opts collectionManagerOptions)
 			if nativeErr == nil {
 				manager.db = nil // no legacy write domain or producer can escape this role
 				manager.nativeJSON = native
-				if err := manager.restoreChangeStreamHistoryOnOpen(); err != nil {
-					manager.initializationError = err
-					manager.nativeJSON = nil
-					manager.closing.Store(true)
-					return manager
+				if !opts.skipChangeStreamRestore {
+					if err := manager.restoreChangeStreamHistoryOnOpen(); err != nil {
+						manager.initializationError = err
+						manager.nativeJSON = nil
+						manager.closing.Store(true)
+						return manager
+					}
 				}
 				if opts.registerBackendHooks {
 					manager.closeUnregister = database.RegisterCloseHookBefore(manager.closeForBackend)
@@ -1997,13 +2002,15 @@ func newCollectionManager(database *backenddb.DB, opts collectionManagerOptions)
 			return manager
 		}
 		manager.commandWALCoordinator = collectionCommandWALCoordinatorForDB(database)
-		if err := manager.restoreChangeStreamHistoryOnOpen(); err != nil {
-			manager.initializationError = err
-			manager.legacyProducerRelease()
-			manager.legacyProducerRelease = nil
-			manager.db = nil
-			manager.closing.Store(true)
-			return manager
+		if !opts.skipChangeStreamRestore {
+			if err := manager.restoreChangeStreamHistoryOnOpen(); err != nil {
+				manager.initializationError = err
+				manager.legacyProducerRelease()
+				manager.legacyProducerRelease = nil
+				manager.db = nil
+				manager.closing.Store(true)
+				return manager
+			}
 		}
 		if opts.registerBackendHooks {
 			manager.commandWALRawUnregister = database.RegisterCommandWALRawPublishBarrier(manager.flushPendingCommandWALBeforeRawPublish)
