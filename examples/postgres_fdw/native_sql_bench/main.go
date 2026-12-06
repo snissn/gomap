@@ -57,7 +57,7 @@ func parseFlags(args []string) config {
 	fs.IntVar(&cfg.rows, "rows", 64000, "number of rows to seed")
 	fs.IntVar(&cfg.iterations, "iterations", 1000, "base timed iterations per client per rep")
 	fs.IntVar(&cfg.reps, "reps", 3, "number of benchmark repetitions")
-	fs.IntVar(&cfg.payloadBytes, "payload-bytes", 128, "payload size in bytes (must be >= 8)")
+	fs.IntVar(&cfg.payloadBytes, "payload-bytes", 128, "payload size in bytes (must be >= 9)")
 	fs.BoolVar(&cfg.mixed, "mixed", true, "include 4-client mixed_rw (3R+1W) workload")
 	_ = fs.Parse(args)
 	return cfg
@@ -166,8 +166,8 @@ func runBenchmark(ctx context.Context, cfg config, out io.Writer) error {
 	if cfg.rows < 301 {
 		return fmt.Errorf("rows must be >= 301 (got %d)", cfg.rows)
 	}
-	if cfg.payloadBytes < 8 {
-		return fmt.Errorf("payload-bytes must be >= 8 (got %d)", cfg.payloadBytes)
+	if cfg.payloadBytes < 9 {
+		return fmt.Errorf("payload-bytes must be >= 9 (got %d)", cfg.payloadBytes)
 	}
 	if cfg.iterations < 1 {
 		return fmt.Errorf("iterations must be >= 1 (got %d)", cfg.iterations)

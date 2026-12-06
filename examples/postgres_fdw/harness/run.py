@@ -1213,6 +1213,8 @@ if __name__ == "__main__":
     pa.add_argument("--baseline-compat", action="store_true")
     pa.add_argument("--mixed", action="store_true")
     a = pa.parse_args()
+    if a.payload_bytes < 9:
+        pa.error("--payload-bytes must be >= 9 (8-byte row-ID prefix + >=1 mutable suffix byte)")
 
     pgwire_bin = a.pgwire_bin or (str(base / "treedb-pgwire") if a.include_pgwire else None)
 
