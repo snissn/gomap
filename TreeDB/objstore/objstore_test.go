@@ -1203,6 +1203,33 @@ func TestPublishIncrementalSnapshot_DestinationAndIdentityGuards(t *testing.T) {
 			t.Fatalf("rebuilt DB Get(%s) mismatch: got=%x want=%x err=%v", k, got[:min(8, len(got))], wantVal[:min(8, len(wantVal))], err)
 		}
 	}
+
+	// 3. Same explicit SnapshotID across two distinct prefixes: prefix-c already
+	// has a different manifest at snapshots/snap-1/manifest.json (from dbRebuilt).
+	// Publishing dbA to prefix-c with prev from prefix-d (also snap-1) must
+	// detect the manifest content mismatch and upload dbA's objects instead of
+	// skipping them.
+	mSharedD, err := objstore.PublishSnapshot(ctx, dbA, dirA, fsBackend, "prefix-d", objstore.PublishOptions{SnapshotID: "snap-1"})
+	if err != nil {
+		t.Fatalf("PublishSnapshot prefix-d snap-1: %v", err)
+	}
+	if _, err := objstore.PublishSnapshot(ctx, dbRebuilt, dirRebuilt, fsBackend, "prefix-c", objstore.PublishOptions{SnapshotID: "snap-1"}); err != nil {
+		t.Fatalf("PublishSnapshot prefix-c snap-1: %v", err)
+	}
+	if _, err := objstore.PublishIncrementalSnapshot(ctx, dbA, dirA, fsBackend, "prefix-c", mSharedD, objstore.PublishOptions{SnapshotID: "snap-2"}); err != nil {
+		t.Fatalf("PublishIncrementalSnapshot prefix-c with same-ID prev from prefix-d: %v", err)
+	}
+	hC, err := objstore.OpenRemoteSnapshot(ctx, t.TempDir(), fsBackend, "prefix-c", objstore.OpenOptions{})
+	if err != nil {
+		t.Fatalf("OpenRemoteSnapshot prefix-c: %v", err)
+	}
+	defer func() { _ = hC.Close() }()
+	for k, wantVal := range wantA {
+		got, err := hC.DB.Get([]byte(k))
+		if err != nil || !bytes.Equal(got, wantVal) {
+			t.Fatalf("prefix-c same-SnapshotID guard Get(%s) mismatch: err=%v", k, err)
+		}
+	}
 }
 
 func TestReadonlyPackageDoesNotImportObjstore(t *testing.T) {

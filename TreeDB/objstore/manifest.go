@@ -400,21 +400,41 @@ func PublishIncrementalSnapshot(ctx context.Context, d *treedb.DB, localDir stri
 	prevAssetByPath := make(map[string]RemoteObjectRef)
 	if prev != nil && strings.TrimSpace(prev.SnapshotID) != "" {
 		// Prove destination provenance: only reuse object refs from prev when
-		// prev's versioned manifest exists at this exact backend + prefix.
+		// prev's versioned manifest exists at this exact backend + prefix AND
+		// its contents (SnapshotID, MetaSHA256, and matching RemoteObjectRefs)
+		// agree with prev. Fall back to normal hashing/uploading otherwise.
 		prevVersionedKey := joinPrefixKey(prefix, "snapshots", prev.SnapshotID, DefaultManifestFileName)
-		if _, statErr := backend.Stat(ctx, prevVersionedKey); statErr == nil {
-			for _, ref := range prev.RemoteSegments {
-				if isValidSHA256Hex(ref.SHA256) && ref.ObjectKey != "" {
-					prevSegByPath[ref.Path] = ref
+		rawPrev, getErr := backend.Get(ctx, prevVersionedKey)
+		if getErr == nil {
+			var dstPrev SnapshotManifest
+			if json.Unmarshal(rawPrev, &dstPrev) == nil &&
+				dstPrev.SnapshotID == prev.SnapshotID &&
+				dstPrev.MetaSHA256 == prev.MetaSHA256 {
+				dstSegs := make(map[string]RemoteObjectRef, len(dstPrev.RemoteSegments))
+				for _, ref := range dstPrev.RemoteSegments {
+					dstSegs[ref.Path] = ref
+				}
+				dstAssets := make(map[string]RemoteObjectRef, len(dstPrev.RemoteColumnAssets))
+				for _, ref := range dstPrev.RemoteColumnAssets {
+					dstAssets[ref.Path] = ref
+				}
+				for _, ref := range prev.RemoteSegments {
+					if dstRef, ok := dstSegs[ref.Path]; ok &&
+						isValidSHA256Hex(ref.SHA256) && ref.ObjectKey != "" &&
+						dstRef.ObjectKey == ref.ObjectKey && dstRef.SHA256 == ref.SHA256 && dstRef.Bytes == ref.Bytes {
+						prevSegByPath[ref.Path] = ref
+					}
+				}
+				for _, ref := range prev.RemoteColumnAssets {
+					if dstRef, ok := dstAssets[ref.Path]; ok &&
+						isValidSHA256Hex(ref.SHA256) && ref.ObjectKey != "" &&
+						dstRef.ObjectKey == ref.ObjectKey && dstRef.SHA256 == ref.SHA256 && dstRef.Bytes == ref.Bytes {
+						prevAssetByPath[ref.Path] = ref
+					}
 				}
 			}
-			for _, ref := range prev.RemoteColumnAssets {
-				if isValidSHA256Hex(ref.SHA256) && ref.ObjectKey != "" {
-					prevAssetByPath[ref.Path] = ref
-				}
-			}
-		} else if !errors.Is(statErr, ErrNotFound) {
-			return nil, fmt.Errorf("objstore: verify prior snapshot %q: %w", prevVersionedKey, statErr)
+		} else if !errors.Is(getErr, ErrNotFound) {
+			return nil, fmt.Errorf("objstore: verify prior snapshot %q: %w", prevVersionedKey, getErr)
 		}
 	}
 
