@@ -1244,9 +1244,7 @@ func addCollectionVectorIndexPreparedQuantizedAssetStats(out *mappedresource.Sta
 	out.ActiveHandles += status.ActiveHandles
 	out.ActiveMappedBytes += int64(status.MappedBytes)
 	out.ActiveHeapCopyBytes += int64(status.HeapCopyBytes)
-	out.ActiveDerivedMetadataBytes += int64(len(status.ScalarU8CodeSums))*4 +
-		int64(len(status.RabitQFastScanBlocks)) +
-		int64(len(status.RabitQFastScanRowScales))*8
+	out.ActiveDerivedMetadataBytes += int64(len(status.ScalarU8CodeSums)) * 4
 }
 
 func (c *Collection) invalidateCollectionVectorIndexPreparedSearch(slot collectionVectorIndexPreparedSearchCacheSlot, prepared *collectionVectorIndexPreparedSearch) {
