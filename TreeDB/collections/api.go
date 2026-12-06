@@ -639,6 +639,83 @@ func (m *StoredDocumentJSONMaterializer) DocumentFormat() DocumentFormat {
 	return m.documentFormat
 }
 
+type recordingTemplateV1Resolver struct {
+	base    templateV1Resolver
+	seen    map[[32]byte]struct{}
+	records []templateV1Record
+}
+
+func (r *recordingTemplateV1Resolver) lookupTemplateV1(id uint64) (*templateV1Template, error) {
+	tpl, err := r.base.lookupTemplateV1(id)
+	if err != nil {
+		return nil, err
+	}
+	if _, ok := r.seen[tpl.hash]; !ok {
+		rec, err := buildTemplateV1Record(tpl.fields)
+		if err != nil {
+			return nil, err
+		}
+		r.seen[tpl.hash] = struct{}{}
+		r.records = append(r.records, rec)
+	}
+	return tpl, nil
+}
+
+func (r *recordingTemplateV1Resolver) lookupTemplateV1ByHash(hash [32]byte) (*templateV1Template, error) {
+	return r.base.lookupTemplateV1ByHash(hash)
+}
+
+func (r *recordingTemplateV1Resolver) nextTemplateV1ID() (uint64, error) {
+	return r.base.nextTemplateV1ID()
+}
+
+// PatchTemplateV1Document applies native TemplateV1FieldPatch operations to a
+// stored (TD1D) or staged ingest-envelope (TD1I/TD1H) template-v1 document,
+// returning a self-contained template-v1 ingest envelope (TD1I+TD1H) that
+// preserves all untouched native field types (bytes, int64, uint64, float64,
+// float32 vectors, nested objects) without round-tripping through JSON.
+func (m *StoredDocumentJSONMaterializer) PatchTemplateV1Document(document []byte, patches []TemplateV1FieldPatch) ([]byte, bool, error) {
+	if m == nil {
+		return nil, false, errCollectionNil
+	}
+	if m.documentFormat != DocumentFormatTemplateV1 {
+		return nil, false, fmt.Errorf("collections: PatchTemplateV1Document requires template-v1 format, got %q", m.documentFormat)
+	}
+	resolver := m.activeTemplateV1Resolver()
+	storedDoc := document
+	if hasTemplateV1Magic(document, templateV1InputMagic) || hasTemplateV1Magic(document, templateV1InsertDocumentMagic) {
+		prepared, _, _, nextResolver, err := prepareTemplateV1InsertDocuments([][]byte{document}, resolver, false, false)
+		if err != nil {
+			return nil, false, err
+		}
+		storedDoc = prepared[0]
+		resolver = nextResolver
+	}
+	patched, changed, _, err := PatchTemplateV1StoredDocumentInto(nil, storedDoc, patches, resolver, nil)
+	if err != nil || !changed {
+		return nil, false, err
+	}
+	patchedStored := patched
+	patchedResolver := resolver
+	if hasTemplateV1Magic(patched, templateV1InputMagic) || hasTemplateV1Magic(patched, templateV1InsertDocumentMagic) {
+		prepared, _, _, nextResolver, err := prepareTemplateV1InsertDocuments([][]byte{patched}, resolver, false, false)
+		if err != nil {
+			return nil, false, err
+		}
+		patchedStored = prepared[0]
+		patchedResolver = nextResolver
+	}
+	recResolver := &recordingTemplateV1Resolver{
+		base: patchedResolver,
+		seen: make(map[[32]byte]struct{}, 4),
+	}
+	hashDoc, err := convertStoredTemplateV1ToHashDocument(nil, patchedStored, recResolver)
+	if err != nil {
+		return nil, false, err
+	}
+	return wrapTemplateV1IngestEnvelope(recResolver.records, hashDoc), true, nil
+}
+
 // StoredDocumentJSON materializes one stored collection document as JSON bytes.
 func (m *StoredDocumentJSONMaterializer) StoredDocumentJSON(document []byte) ([]byte, error) {
 	if m == nil {
@@ -709,6 +786,18 @@ func (m *StoredDocumentJSONMaterializer) appendMaterializedJSON(dst, document []
 	}
 	if byteSlicesAlias(dst[len(dst):cap(dst)], document) {
 		dst = slices.Clone(dst)
+	}
+	if m.documentFormat == DocumentFormatTemplateV1 &&
+		(hasTemplateV1Magic(document, templateV1InputMagic) || hasTemplateV1Magic(document, templateV1InsertDocumentMagic)) {
+		prepared, _, _, nextResolver, err := prepareTemplateV1InsertDocuments([][]byte{document}, nil, false, false)
+		if err != nil {
+			return nil, err
+		}
+		raw, err := templateV1StoredDocumentJSON(prepared[0], nextResolver)
+		if err != nil {
+			return nil, err
+		}
+		return append(dst, raw...), nil
 	}
 	if m.nativeRead != nil && m.documentFormat == DocumentFormatTemplateV1 {
 		return m.nativeRead.templateJSONAppend(dst, document)

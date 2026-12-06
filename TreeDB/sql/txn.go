@@ -994,30 +994,31 @@ func patchDocBytesForTx(
 		b, chg, err := patchBSONDocument(current, ops)
 		return b, nil, chg, err
 	case collections.DocumentFormatTemplateV1:
-		var rawJSON []byte
-		if hasStagedRawJSON {
-			rawJSON = stagedRawJSON
-		} else {
-			mat, err := col.NewStoredDocumentJSONMaterializer()
+		activeOps := ops
+		if hasIncOp(ops) {
+			filtered, err := filterTemplateV1IncOpsForRawDoc(col, current, ops)
 			if err != nil {
 				return nil, nil, false, err
 			}
-			defer func() { _ = mat.Close() }()
-			rawJSON, err = mat.MaterializeJSONInto(nil, current)
-			if err != nil {
-				return nil, nil, false, err
+			if len(filtered) == 0 {
+				return nil, nil, false, nil
 			}
+			activeOps = filtered
 		}
-		patchedJSON, changed, err := patchJSONDocument(rawJSON, ops)
-		if err != nil || !changed {
-			return nil, nil, false, err
-		}
-		var enc collections.TemplateV1Encoder
-		reencoded, err := enc.EncodeDocumentJSON(patchedJSON)
+		patches, err := buildTemplateV1Patches(activeOps)
 		if err != nil {
 			return nil, nil, false, err
 		}
-		return reencoded, patchedJSON, true, nil
+		mat, err := col.NewStoredDocumentJSONMaterializer()
+		if err != nil {
+			return nil, nil, false, err
+		}
+		defer func() { _ = mat.Close() }()
+		reencoded, changed, err := mat.PatchTemplateV1Document(current, patches)
+		if err != nil || !changed {
+			return nil, nil, false, err
+		}
+		return reencoded, nil, true, nil
 	default:
 		b, chg, err := patchJSONDocument(current, ops)
 		return b, nil, chg, err
@@ -1371,25 +1372,7 @@ func executeSelectInTx(
 		rowDoc := doc
 		rowFmt := docFmt
 		rowMat := mat
-		if docFmt == collections.DocumentFormatTemplateV1 {
-			if stagedRaw, ok := lookupStagedTemplateJSON(stagedTemplateJSON, sel.From.Name, id); ok {
-				rowDoc = stagedRaw
-				rowFmt = collections.DocumentFormatJSON
-				rowMat = nil
-				if len(paths) > 0 {
-					if err := extractJSONFieldsForTx(stagedRaw, paths, col.Meta().Options.RowSchema, tuple); err != nil {
-						return query.Row{}, nil, false, err
-					}
-				}
-			} else if proj != nil {
-				if _, err := proj.Extract(doc, scalars); err != nil {
-					return query.Row{}, nil, false, err
-				}
-				if err := fillTupleFromScalarsForTx(col, docFmt, doc, paths, scalars, tuple); err != nil {
-					return query.Row{}, nil, false, err
-				}
-			}
-		} else if proj != nil {
+		if proj != nil {
 			if _, err := proj.Extract(doc, scalars); err != nil {
 				return query.Row{}, nil, false, err
 			}
@@ -1962,25 +1945,7 @@ func executeGroupedSelectInTx(
 		rowDoc := rec.Document
 		rowFmt := docFmt
 		rowMat := mat
-		if docFmt == collections.DocumentFormatTemplateV1 {
-			if stagedRaw, ok := lookupStagedTemplateJSON(stagedTemplateJSON, tableName, rec.ID); ok {
-				rowDoc = stagedRaw
-				rowFmt = collections.DocumentFormatJSON
-				rowMat = nil
-				if len(paths) > 0 {
-					if err := extractJSONFieldsForTx(stagedRaw, paths, col.Meta().Options.RowSchema, tuple); err != nil {
-						return false, err
-					}
-				}
-			} else if proj != nil {
-				if _, err := proj.Extract(rec.Document, scalars); err != nil {
-					return false, err
-				}
-				if err := fillTupleFromScalarsForTx(col, docFmt, rec.Document, paths, scalars, tuple); err != nil {
-					return false, err
-				}
-			}
-		} else if proj != nil {
+		if proj != nil {
 			if _, err := proj.Extract(rec.Document, scalars); err != nil {
 				return false, err
 			}

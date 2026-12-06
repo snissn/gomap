@@ -1574,6 +1574,15 @@ func filterTemplateV1IncOpsForDoc(
 	if err != nil || !found {
 		return nil, found, err
 	}
+	filtered, err := filterTemplateV1IncOpsForRawDoc(col, rawDoc, ops)
+	return filtered, true, err
+}
+
+func filterTemplateV1IncOpsForRawDoc(
+	col *collections.Collection,
+	rawDoc []byte,
+	ops []compiledUpdateOp,
+) ([]compiledUpdateOp, error) {
 	incPaths := make([]string, 0, len(ops))
 	incOpIdx := make([]int, 0, len(ops))
 	for i, op := range ops {
@@ -1584,12 +1593,12 @@ func filterTemplateV1IncOpsForDoc(
 	}
 	proj, err := col.NewRowFieldProjector(incPaths, collections.RowFieldProjectorOptions{})
 	if err != nil {
-		return nil, true, err
+		return nil, err
 	}
 	defer proj.Close()
 	vals := make([]collections.ProjectedScalar, len(incPaths))
 	if _, err := proj.Extract(rawDoc, vals); err != nil {
-		return nil, true, err
+		return nil, err
 	}
 	skip := make([]bool, len(ops))
 	skipCount := 0
@@ -1617,20 +1626,20 @@ func filterTemplateV1IncOpsForDoc(
 				}
 				nextVal, err := applyExactSignedMagInc(curNeg, curMag, op)
 				if err != nil {
-					return nil, true, err
+					return nil, err
 				}
 				ensureRewritten()
 				rewritten[oi] = compiledUpdateOp{Path: op.Path, Kind: updateOpSet, Val: nextVal, RowCol: op.RowCol}
 			} else if !op.IsFloat {
 				if _, err := checkedAddInt64(v.Int64, op.DeltaI64, op.Path); err != nil {
-					return nil, true, err
+					return nil, err
 				}
 			}
 		case collections.ProjectedScalarUint64:
 			if op.IsUint {
 				nextVal, err := applyExactSignedMagInc(false, v.Uint64, op)
 				if err != nil {
-					return nil, true, err
+					return nil, err
 				}
 				ensureRewritten()
 				rewritten[oi] = compiledUpdateOp{Path: op.Path, Kind: updateOpSet, Val: nextVal, RowCol: op.RowCol}
@@ -1647,7 +1656,7 @@ func filterTemplateV1IncOpsForDoc(
 		srcOps = rewritten
 	}
 	if skipCount == 0 {
-		return srcOps, true, nil
+		return srcOps, nil
 	}
 	out := make([]compiledUpdateOp, 0, len(srcOps)-skipCount)
 	for i, op := range srcOps {
@@ -1655,7 +1664,7 @@ func filterTemplateV1IncOpsForDoc(
 			out = append(out, op)
 		}
 	}
-	return out, true, nil
+	return out, nil
 }
 
 func rowSchemaColumnByName(schema *collections.RowSchema, name string) (collections.RowColumnDef, bool) {

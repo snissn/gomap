@@ -1,6 +1,7 @@
 package sql_test
 
 import (
+	"bytes"
 	"context"
 	stdsql "database/sql"
 	"errors"
@@ -9,6 +10,7 @@ import (
 	"strings"
 	"testing"
 
+	treedb "github.com/snissn/gomap/TreeDB"
 	"github.com/snissn/gomap/TreeDB/collections"
 	"github.com/snissn/gomap/TreeDB/query"
 	tdbsql "github.com/snissn/gomap/TreeDB/sql"
@@ -871,5 +873,86 @@ func TestSQLTxn_MaxResultBytesEnforcedOnPointAndGroupedPaths(t *testing.T) {
 	var cnt int64
 	if err := tx.QueryRow(`SELECT COUNT(*) FROM items`).Scan(&cnt); !errors.Is(err, query.ErrResultSizeExceeded) {
 		t.Fatalf("grouped COUNT(*) expected ErrResultSizeExceeded, got %v", err)
+	}
+}
+
+func TestSQLTxn_TemplateV1UpdatePreservesNativeBinaryFields(t *testing.T) {
+	opts := treedb.OptionsFor(treedb.ProfileCommandWALRelaxed, t.TempDir())
+	opts.MemtableMode = "cow_btree"
+	opts.FlushThreshold = 1 << 30
+	opts.BackgroundCheckpointInterval = -1
+	opts.BackgroundCheckpointIdleDuration = -1
+	owner, err := treedb.Open(opts)
+	if err != nil {
+		t.Fatalf("treedb.Open: %v", err)
+	}
+	defer func() { _ = owner.Close() }()
+	backend, err := owner.NativeSemanticBackend()
+	if err != nil {
+		t.Fatalf("NativeSemanticBackend: %v", err)
+	}
+	mgr := collections.NewCollectionManager(backend)
+	defer func() { _ = mgr.Close() }()
+	db := tdbsql.OpenDB(mgr)
+	defer func() { _ = db.Close() }()
+
+	if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+		Name: "tpl_bin",
+		Options: collections.CollectionOptions{
+			DocumentFormat: collections.DocumentFormatTemplateV1,
+		},
+	}); err != nil {
+		t.Fatalf("create template-v1 collection: %v", err)
+	}
+	col, err := mgr.OpenCollection("tpl_bin")
+	if err != nil {
+		t.Fatalf("open template-v1 collection: %v", err)
+	}
+	wantPayload := []byte{0x00, 0x01, 0x02}
+	var enc collections.TemplateV1Encoder
+	docBytes, err := enc.EncodeDocument(
+		[]string{"payload", "tag"},
+		[]any{wantPayload, "x"},
+	)
+	if err != nil {
+		t.Fatalf("EncodeDocument: %v", err)
+	}
+	if _, err := col.InsertBatch([][]byte{[]byte("a")}, [][]byte{docBytes}); err != nil {
+		t.Fatalf("InsertBatch: %v", err)
+	}
+
+	tx, err := db.Begin()
+	if err != nil {
+		t.Fatalf("Begin: %v", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if _, err := tx.Exec(`UPDATE tpl_bin SET tag = 'y' WHERE _id = 'a'`); err != nil {
+		t.Fatalf("tx UPDATE: %v", err)
+	}
+	var gotBefore any
+	if err := tx.QueryRow(`SELECT payload FROM tpl_bin WHERE _id = 'a'`).Scan(&gotBefore); err != nil {
+		t.Fatalf("tx SELECT before Commit: %v", err)
+	}
+	gotBytesBefore, ok := gotBefore.([]byte)
+	if !ok || !bytes.Equal(gotBytesBefore, wantPayload) {
+		t.Fatalf("before Commit payload: got %T (%v), want []byte(%x)", gotBefore, gotBefore, wantPayload)
+	}
+
+	if err := tx.Commit(); err != nil {
+		t.Fatalf("Commit: %v", err)
+	}
+
+	var gotAfter any
+	var gotTag string
+	if err := db.QueryRow(`SELECT payload, tag FROM tpl_bin WHERE _id = 'a'`).Scan(&gotAfter, &gotTag); err != nil {
+		t.Fatalf("SELECT after Commit: %v", err)
+	}
+	gotBytesAfter, ok := gotAfter.([]byte)
+	if !ok || !bytes.Equal(gotBytesAfter, wantPayload) {
+		t.Fatalf("after Commit payload: got %T (%v), want []byte(%x)", gotAfter, gotAfter, wantPayload)
+	}
+	if gotTag != "y" {
+		t.Fatalf("after Commit tag: got %q, want %q", gotTag, "y")
 	}
 }
