@@ -1170,11 +1170,14 @@ type columnVectorGraphNativeSearchScratch struct {
 	scoreTileQuantizedDots       []int64
 	quantizedQueryCentered       []vectorops.ScalarU8CenteredCode
 	quantizedQueryHalf           []int8
+	quantizedQueryFloat32        []float32
+	quantizedHalfRowScratch      []uint16
 	quantizedScalarU8AlphaScales []float64
 	quantizedRabitQWorkspace     rabitq.Workspace
 	quantizedBRQWorkspace        brq.Workspace
 	preparedQuantizedPlane       columnHNSWPreparedQuantizedScorePlane
 	preparedScalarU8Plane        columnHNSWPreparedScalarU8ScorePlane
+	preparedHalfPrecisionPlane   columnHNSWPreparedHalfPrecisionScorePlane
 	// typedScalarU8Plane is reused by the private typed-graph scalar-u8
 	// candidate collector. Keeping the adapter in caller scratch avoids a
 	// per-query interface escape while the immutable prepared scalar plane stays

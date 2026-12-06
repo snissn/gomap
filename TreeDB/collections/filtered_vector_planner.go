@@ -911,6 +911,9 @@ func (c *Collection) searchVectorIndexFilteredUnchecked(ctx context.Context, opt
 			if u8Pack, ok := collectionScalarU8PreparedTraversalPackForReader(qView.reader, so.QueryMode, so.StatsMode, so.QuantizedIndexName); ok {
 				usedOnlinePreparedQuantizedPack = true
 				return qView.reader.SearchCosineScalarU8PreparedTraversal(u8Pack, opts.Query, so, &scratch)
+			} else if hpPack, ok := collectionHalfPrecisionPreparedTraversalPackForReader(qView.reader, so.QueryMode, so.StatsMode, so.QuantizedIndexName); ok {
+				usedOnlinePreparedQuantizedPack = true
+				return qView.reader.SearchCosineHalfPrecisionPreparedTraversal(hpPack, opts.Query, so, &scratch)
 			} else if qView.reader.rabitqHNSWSearchPackPreparedRouteEligible(so.QueryMode, so.QuantizedIndexName, so.StatsMode) {
 				usedOnlinePreparedQuantizedPack = true
 				return qView.reader.searchRabitQCosinePreparedHNSWPack(opts.Query, so, &scratch)
@@ -933,13 +936,11 @@ func (c *Collection) searchVectorIndexFilteredUnchecked(ctx context.Context, opt
 			if rerankLim == 0 {
 				rerankLim = max(searchOpts.EfSearch, opts.TopK)
 			}
-			if u8Pack, ok := collectionScalarU8PreparedTraversalPackForReader(qView.reader, queryMode, statsMode, opts.QuantizedIndexName); ok {
-				if queryMode == columnVectorGraphNativeSearchQueryModeQuantizedOnly || len(eligibleBaseOrdinals) > rerankLim {
-					usedOnlinePreparedQuantizedPack = true
-					return qView.reader.scoreAllowedOrdinalsScalarU8(ctx, u8Pack, opts.Query, eligibleBaseOrdinals, searchOpts, &scratch)
-				}
-			}
 			if queryMode == columnVectorGraphNativeSearchQueryModeQuantizedOnly || len(eligibleBaseOrdinals) > rerankLim {
+				if qPack, ok := collectionQuantizedPreparedTraversalPackForReader(qView.reader, queryMode, statsMode, opts.QuantizedIndexName); ok {
+					usedOnlinePreparedQuantizedPack = true
+					return qView.reader.scoreAllowedOrdinalsQuantized(ctx, qPack, opts.Query, eligibleBaseOrdinals, searchOpts, &scratch)
+				}
 				return qView.reader.scoreAllowedOrdinalsQuantized(ctx, pack, opts.Query, eligibleBaseOrdinals, searchOpts, &scratch)
 			}
 		}
@@ -1495,6 +1496,9 @@ func (s *VectorIndexSearcher) SearchFiltered(ctx context.Context, opts VectorInd
 			if u8Pack, ok := collectionScalarU8PreparedTraversalPackForReader(s.reader, so.QueryMode, so.StatsMode, so.QuantizedIndexName); ok {
 				usedPreparedQuantizedPack = true
 				return s.reader.SearchCosineScalarU8PreparedTraversal(u8Pack, opts.Query, so, &s.scratch)
+			} else if hpPack, ok := collectionHalfPrecisionPreparedTraversalPackForReader(s.reader, so.QueryMode, so.StatsMode, so.QuantizedIndexName); ok {
+				usedPreparedQuantizedPack = true
+				return s.reader.SearchCosineHalfPrecisionPreparedTraversal(hpPack, opts.Query, so, &s.scratch)
 			} else if s.reader.rabitqHNSWSearchPackPreparedRouteEligible(so.QueryMode, so.QuantizedIndexName, so.StatsMode) {
 				usedPreparedQuantizedPack = true
 				return s.reader.searchRabitQCosinePreparedHNSWPack(opts.Query, so, &s.scratch)
@@ -1517,13 +1521,11 @@ func (s *VectorIndexSearcher) SearchFiltered(ctx context.Context, opts VectorInd
 			if rerankLim == 0 {
 				rerankLim = max(searchOpts.EfSearch, opts.TopK)
 			}
-			if u8Pack, ok := collectionScalarU8PreparedTraversalPackForReader(s.reader, queryMode, statsMode, opts.QuantizedIndexName); ok {
-				if queryMode == columnVectorGraphNativeSearchQueryModeQuantizedOnly || len(filter.ordinals) > rerankLim {
-					usedPreparedQuantizedPack = true
-					return s.reader.scoreAllowedOrdinalsScalarU8(ctx, u8Pack, opts.Query, filter.ordinals, searchOpts, &s.scratch)
-				}
-			}
 			if queryMode == columnVectorGraphNativeSearchQueryModeQuantizedOnly || len(filter.ordinals) > rerankLim {
+				if qPack, ok := collectionQuantizedPreparedTraversalPackForReader(s.reader, queryMode, statsMode, opts.QuantizedIndexName); ok {
+					usedPreparedQuantizedPack = true
+					return s.reader.scoreAllowedOrdinalsQuantized(ctx, qPack, opts.Query, filter.ordinals, searchOpts, &s.scratch)
+				}
 				return s.reader.scoreAllowedOrdinalsQuantized(ctx, pack, opts.Query, filter.ordinals, searchOpts, &s.scratch)
 			}
 		}
