@@ -29,6 +29,9 @@ type CommandWALAdmittedCollection struct {
 // mutation before the caller appends a frame and through materialization.
 // Finalize or Abort expires the owner before waiting for its exact seal.
 func (c *Collection) WithPreparedCommandWALMutation(apply func(*CommandWALAdmittedCollection) error) error {
+	if c.RLSEnabled() {
+		return ErrRLSMissingPrincipal
+	}
 	return c.withPreparedCommandWALMutation(func() func() { return c.lockVectorIndexCoverageMutationWithColdCarrier(true) }, false, apply)
 }
 
@@ -216,6 +219,9 @@ func (owner *CommandWALAdmittedCollection) PrepareBSONSetUpdateBatchCommandWAL(i
 		return nil, nil, err
 	}
 	c := owner.collection
+	if c.RLSEnabled() {
+		return nil, nil, ErrRLSMissingPrincipal
+	}
 	if err := c.validateBSONSetDocumentFormat(); err != nil {
 		return nil, nil, err
 	}
@@ -348,6 +354,9 @@ func (owner *CommandWALAdmittedCollection) DeleteBatchWithCommandWALIntent(ids [
 // The pre-owner phase restores persisted carriers. Locked validation below
 // checks the current binding without recursively acquiring native admission.
 func (c *Collection) WithPreparedCommandWALSplitMutationV1(ctx context.Context, v commitlog.SplitVectorInsertV1, apply func(*CommandWALAdmittedCollection) error) error {
+	if c.RLSEnabled() {
+		return ErrRLSMissingPrincipal
+	}
 	if err := c.PreflightVectorPartitionSplitInsertV1(ctx, v); err != nil {
 		return err
 	}

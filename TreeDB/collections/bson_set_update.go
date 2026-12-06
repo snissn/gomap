@@ -262,6 +262,9 @@ func (c *Collection) UpdateBSONSetBatchIfNoSecondaryUniqueIndexChangesWithJourna
 // externally-owned collection update command-WAL frame. It is reserved for R3a
 // deterministic apply.
 func (c *Collection) PrepareBSONSetUpdateBatchCommandWAL(items []BSONSetUpdateBatchItem) ([]UpdateBatchResult, []commitlog.CollectionDocument, error) {
+	if c.RLSEnabled() {
+		return nil, nil, ErrRLSMissingPrincipal
+	}
 	if c == nil {
 		return nil, nil, errCollectionNil
 	}

@@ -2052,6 +2052,12 @@ func TestRLS_QueryRowsWithIndexes_AndMultikeyCovering(t *testing.T) {
 	if _, _, _, err := col.TryUpsertTypedBatchGroup([][]byte{[]byte("a1")}, nil, nil); !errors.Is(err, ErrRLSMissingPrincipal) {
 		t.Fatalf("TryUpsertTypedBatchGroup err=%v, want ErrRLSMissingPrincipal", err)
 	}
+	if _, _, err := col.PrepareBSONSetUpdateBatchCommandWAL(nil); !errors.Is(err, ErrRLSMissingPrincipal) {
+		t.Fatalf("PrepareBSONSetUpdateBatchCommandWAL err=%v, want ErrRLSMissingPrincipal", err)
+	}
+	if err := col.WithPreparedCommandWALMutation(func(*CommandWALAdmittedCollection) error { return nil }); !errors.Is(err, ErrRLSMissingPrincipal) {
+		t.Fatalf("WithPreparedCommandWALMutation err=%v, want ErrRLSMissingPrincipal", err)
+	}
 	if err := viewA.VisitIndexValueIDs("category", "ops", func([]byte) error { return nil }); !errors.Is(err, ErrRLSDenied) {
 		t.Fatalf("viewA.VisitIndexValueIDs err=%v, want ErrRLSDenied", err)
 	}
