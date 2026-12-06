@@ -1882,20 +1882,89 @@ func selectRefsOuter(sub *SelectStmt, outer *outerScope, innerAliases, innerCols
 	if exprRefsOuter(sub.Where, outer, innerAliases, innerCols, mgr, scopeCTEs) {
 		return true
 	}
+	allAliases, unambigAliases, hasAgg := collectSelectAliases(sub)
+	aliasCols := mergeColsWithAliases(innerCols, unambigAliases)
 	for _, ge := range sub.GroupBy {
-		if exprRefsOuter(ge, outer, innerAliases, innerCols, mgr, scopeCTEs) {
+		if groupByExprRefsOuter(ge, outer, innerAliases, innerCols, unambigAliases, mgr, scopeCTEs) {
 			return true
 		}
 	}
-	if exprRefsOuter(sub.Having, outer, innerAliases, innerCols, mgr, scopeCTEs) {
+	if exprRefsOuter(sub.Having, outer, innerAliases, aliasCols, mgr, scopeCTEs) {
 		return true
 	}
 	for _, ob := range sub.OrderBy {
-		if exprRefsOuter(ob.Expr, outer, innerAliases, innerCols, mgr, scopeCTEs) {
+		if orderByExprRefsOuter(ob.Expr, outer, innerAliases, innerCols, allAliases, aliasCols, hasAgg, mgr, scopeCTEs) {
 			return true
 		}
 	}
 	return false
+}
+
+func collectSelectAliases(sub *SelectStmt) (allAliases, unambigAliases map[string]bool, hasAgg bool) {
+	hasAgg = len(sub.GroupBy) > 0 || sub.Having != nil
+	seen := make(map[string]int, len(sub.Select))
+	for _, item := range sub.Select {
+		if item.Star {
+			continue
+		}
+		if !hasAgg && containsNonWindowAggregate(item.Expr) {
+			hasAgg = true
+		}
+		if item.Alias != "" {
+			seen[item.Alias]++
+		}
+	}
+	if !hasAgg {
+		for _, ob := range sub.OrderBy {
+			if containsNonWindowAggregate(ob.Expr) {
+				hasAgg = true
+				break
+			}
+		}
+	}
+	if len(seen) > 0 {
+		allAliases = make(map[string]bool, len(seen))
+		unambigAliases = make(map[string]bool, len(seen))
+		for k, cnt := range seen {
+			allAliases[k] = true
+			if cnt == 1 {
+				unambigAliases[k] = true
+			}
+		}
+	}
+	return allAliases, unambigAliases, hasAgg
+}
+
+func mergeColsWithAliases(innerCols, aliases map[string]bool) map[string]bool {
+	if innerCols == nil || len(aliases) == 0 {
+		return innerCols
+	}
+	out := make(map[string]bool, len(innerCols)+len(aliases))
+	for k, v := range innerCols {
+		out[k] = v
+	}
+	for k := range aliases {
+		out[k] = true
+	}
+	return out
+}
+
+func groupByExprRefsOuter(ge Expr, outer *outerScope, innerAliases, innerCols, unambigAliases map[string]bool, mgr *collections.CollectionManager, scopeCTEs map[string]*memTable) bool {
+	if id, ok := ge.(*IdentExpr); ok && len(id.Parts) == 1 && unambigAliases[id.Parts[0]] {
+		return false
+	}
+	return exprRefsOuter(ge, outer, innerAliases, innerCols, mgr, scopeCTEs)
+}
+
+func orderByExprRefsOuter(oe Expr, outer *outerScope, innerAliases, innerCols, allAliases, aliasCols map[string]bool, hasAgg bool, mgr *collections.CollectionManager, scopeCTEs map[string]*memTable) bool {
+	if id, ok := oe.(*IdentExpr); ok && len(id.Parts) == 1 && allAliases[id.Parts[0]] {
+		return false
+	}
+	cols := innerCols
+	if hasAgg {
+		cols = aliasCols
+	}
+	return exprRefsOuter(oe, outer, innerAliases, cols, mgr, scopeCTEs)
 }
 
 func exprRefsInner(e Expr, innerAliases, innerCols map[string]bool, outer *outerScope) bool {
@@ -2271,16 +2340,18 @@ func (ec *extendedExecCtx) resolveExistsSubquery(ex *ExistsExpr, outer *outerSco
 			return nil, fmt.Errorf("%w: correlated EXISTS only supports equality predicates in WHERE", ErrUnsupportedSQL)
 		}
 	}
+	allAliases, unambigAliases, hasAgg := collectSelectAliases(sub)
+	aliasCols := mergeColsWithAliases(innerCols, unambigAliases)
 	for _, ge := range sub.GroupBy {
-		if exprRefsOuter(ge, outer, innerAliases, innerCols, ec.mgr, scopeCTEs) {
+		if groupByExprRefsOuter(ge, outer, innerAliases, innerCols, unambigAliases, ec.mgr, scopeCTEs) {
 			return nil, fmt.Errorf("%w: correlated EXISTS does not support outer references in GROUP BY", ErrUnsupportedSQL)
 		}
 	}
-	if exprRefsOuter(sub.Having, outer, innerAliases, innerCols, ec.mgr, scopeCTEs) {
+	if exprRefsOuter(sub.Having, outer, innerAliases, aliasCols, ec.mgr, scopeCTEs) {
 		return nil, fmt.Errorf("%w: correlated EXISTS does not support outer references in HAVING", ErrUnsupportedSQL)
 	}
 	for _, ob := range sub.OrderBy {
-		if exprRefsOuter(ob.Expr, outer, innerAliases, innerCols, ec.mgr, scopeCTEs) {
+		if orderByExprRefsOuter(ob.Expr, outer, innerAliases, innerCols, allAliases, aliasCols, hasAgg, ec.mgr, scopeCTEs) {
 			return nil, fmt.Errorf("%w: correlated EXISTS does not support outer references in ORDER BY", ErrUnsupportedSQL)
 		}
 	}

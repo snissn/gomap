@@ -3407,4 +3407,22 @@ func TestSQLDialect_CodexFinalRegressions(t *testing.T) {
 			}
 		}
 	})
+
+	// 4. Codex 4817112225: Local SELECT aliases in ORDER BY / GROUP BY / HAVING
+	// must not be misclassified as outer references when sharing an outer column name.
+	t.Run("local_select_aliases_not_outer_correlated", func(t *testing.T) {
+		for _, q := range []string{
+			`WITH v AS (SELECT 1 AS id) SELECT id FROM v WHERE EXISTS (SELECT 1 AS id ORDER BY id)`,
+			`WITH v AS (SELECT 1 AS id) SELECT id FROM v WHERE EXISTS (SELECT 1 AS id GROUP BY id HAVING id = 1 ORDER BY id + 1)`,
+			`WITH v AS (SELECT 1 AS id) SELECT id FROM v WHERE id IN (SELECT 1 AS id GROUP BY id HAVING id > 0 ORDER BY id)`,
+		} {
+			var got int64
+			if err := db.QueryRow(q).Scan(&got); err != nil {
+				t.Fatalf("query %q: %v", q, err)
+			}
+			if got != 1 {
+				t.Fatalf("query %q got %d, want 1", q, got)
+			}
+		}
+	})
 }
