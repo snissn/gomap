@@ -1,11 +1,15 @@
 package collections
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"io/fs"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -36,10 +40,117 @@ func (d storagefuzzRichDoc) canonicalJSON() []byte {
 func mustParseStoragefuzzRichDoc(tb testing.TB, raw []byte) storagefuzzRichDoc {
 	tb.Helper()
 	var doc storagefuzzRichDoc
-	if err := json.Unmarshal(raw, &doc); err != nil {
-		tb.Fatalf("unmarshal materialized rich doc %q: %v", string(raw), err)
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&doc); err != nil {
+		tb.Fatalf("strict unmarshal materialized rich doc %q: %v", string(raw), err)
+	}
+	if err := dec.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
+		tb.Fatalf("unexpected trailing JSON data in materialized rich doc %q: %v", string(raw), err)
 	}
 	return doc
+}
+
+func assertStoragefuzzFindAndModifyPreimage(tb testing.TB, raw []byte, want storagefuzzRichDoc, label string) {
+	tb.Helper()
+	if len(raw) == 0 {
+		tb.Fatalf("%s: expected non-empty FindAndModify preimage document for %s", label, want.ID)
+	}
+	got := mustParseStoragefuzzRichDoc(tb, raw)
+	if string(got.canonicalJSON()) != string(want.canonicalJSON()) {
+		tb.Fatalf("%s: FindAndModify preimage=%s, want %s", label, string(got.canonicalJSON()), string(want.canonicalJSON()))
+	}
+}
+
+func listStoragefuzzTCASegments(tb testing.TB, rootDir string) map[string]struct{} {
+	tb.Helper()
+	out := make(map[string]struct{})
+	if rootDir == "" {
+		return out
+	}
+	if _, err := os.Stat(rootDir); errors.Is(err, os.ErrNotExist) {
+		return out
+	}
+	err := filepath.WalkDir(rootDir, func(path string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if !d.IsDir() && strings.HasSuffix(d.Name(), ".tca") {
+			out[filepath.Clean(path)] = struct{}{}
+		}
+		return nil
+	})
+	if err != nil {
+		tb.Fatalf("walk .tca segments under %s: %v", rootDir, err)
+	}
+	return out
+}
+
+func assertStoragefuzzTCASegmentSetEquals(tb testing.TB, label string, got, want map[string]struct{}) {
+	tb.Helper()
+	if len(got) != len(want) {
+		tb.Fatalf("%s: .tca file count=%d (%v), want %d (%v)", label, len(got), storagefuzzSortedKeys(got), len(want), storagefuzzSortedKeys(want))
+	}
+	for path := range want {
+		if _, ok := got[path]; !ok {
+			tb.Fatalf("%s: expected .tca file %s missing (got=%v)", label, path, storagefuzzSortedKeys(got))
+		}
+	}
+}
+
+func verifyStoragefuzzColumnAssetGCFiles(
+	tb testing.TB,
+	rootDir string,
+	beforeTCA map[string]struct{},
+	plan ColumnAssetReachabilityPlan,
+	gcStats ColumnAssetGCStats,
+	exactDeleteSupported bool,
+	label string,
+) {
+	tb.Helper()
+	afterTCA := listStoragefuzzTCASegments(tb, rootDir)
+	if !exactDeleteSupported {
+		assertStoragefuzzTCASegmentSetEquals(tb, label+":dry_run_tca_unchanged", afterTCA, beforeTCA)
+		if gcStats.SegmentsDeleted != 0 || gcStats.BytesDeleted != 0 {
+			tb.Fatalf("%s: dry-run ColumnAssetGC deleted segments: %+v", label, gcStats)
+		}
+		if plan.Segments.Reclaimable > 0 && gcStats.SegmentsEligible != plan.Segments.Reclaimable {
+			tb.Fatalf("%s: dry-run SegmentsEligible=%d, want %d", label, gcStats.SegmentsEligible, plan.Segments.Reclaimable)
+		}
+		return
+	}
+
+	expectedDeleted := make(map[string]struct{})
+	for _, seg := range gcStats.Plan.SegmentEntries {
+		segPath, err := columnAssetSegmentPath(rootDir, ColumnAssetRef{
+			Namespace: gcStats.Plan.Namespace,
+			FileID:    seg.FileID,
+		})
+		if err != nil {
+			tb.Fatalf("%s: columnAssetSegmentPath(file=%d): %v", label, seg.FileID, err)
+		}
+		cleanPath := filepath.Clean(segPath)
+		if seg.Status == ColumnAssetReachabilitySegmentReclaimable {
+			expectedDeleted[cleanPath] = struct{}{}
+			if _, stillPresent := afterTCA[cleanPath]; stillPresent {
+				tb.Fatalf("%s: reclaimable .tca segment %s still present after ColumnAssetGC", label, cleanPath)
+			}
+		} else {
+			if _, present := afterTCA[cleanPath]; !present {
+				tb.Fatalf("%s: live/referenced .tca segment %s (status=%v) was deleted by ColumnAssetGC", label, cleanPath, seg.Status)
+			}
+		}
+	}
+	if len(expectedDeleted) != gcStats.SegmentsDeleted {
+		tb.Fatalf("%s: ColumnAssetGC SegmentsDeleted=%d, want %d reclaimable segments", label, gcStats.SegmentsDeleted, len(expectedDeleted))
+	}
+	wantAfter := make(map[string]struct{}, len(beforeTCA))
+	for path := range beforeTCA {
+		if _, del := expectedDeleted[path]; !del {
+			wantAfter[path] = struct{}{}
+		}
+	}
+	assertStoragefuzzTCASegmentSetEquals(tb, label+":post_gc_tca_set", afterTCA, wantAfter)
 }
 
 type storagefuzzMode uint8
@@ -341,8 +452,12 @@ func runStoragefuzzCollectionsProgram(t *testing.T, data []byte) {
 	closed := false
 	defer func() {
 		if !closed {
-			_ = mgr.Close()
-			_ = db.Close()
+			if err := mgr.Close(); err != nil {
+				t.Errorf("cleanup mgr.Close: %v", err)
+			}
+			if err := db.Close(); err != nil {
+				t.Errorf("cleanup db.Close: %v", err)
+			}
 		}
 	}()
 
@@ -445,7 +560,8 @@ func runStoragefuzzCollectionsProgram(t *testing.T, data []byte) {
 			batchStructs := make([]storagefuzzRichDoc, 0, batchLen)
 			seenIDs := make(map[string]struct{}, batchLen)
 			seenCodes := make(map[string]struct{}, batchLen)
-			expectDupID := false
+			expectIntraBatchDupID := false
+			expectPersistedDocExists := false
 			expectUniqueConflict := false
 
 			for j := 0; j < batchLen; j++ {
@@ -457,10 +573,10 @@ func runStoragefuzzCollectionsProgram(t *testing.T, data []byte) {
 				}
 				id := keySpace[int(kb)%len(keySpace)]
 				if _, dup := seenIDs[id]; dup {
-					expectDupID = true
+					expectIntraBatchDupID = true
 				}
 				if _, exists := docsMap[id]; exists {
-					expectDupID = true
+					expectPersistedDocExists = true
 				}
 				seenIDs[id] = struct{}{}
 
@@ -494,13 +610,19 @@ func runStoragefuzzCollectionsProgram(t *testing.T, data []byte) {
 			}
 
 			_, err := col.InsertBatch(batchIDs, batchDocs)
-			if expectDupID || expectUniqueConflict {
+			if expectIntraBatchDupID || expectPersistedDocExists || expectUniqueConflict {
 				if err == nil {
-					t.Fatalf("step %d InsertBatch expected conflict (dupID=%v unique=%v), got nil", step, expectDupID, expectUniqueConflict)
+					t.Fatalf("step %d InsertBatch expected conflict (intraDup=%v exists=%v unique=%v), got nil",
+						step, expectIntraBatchDupID, expectPersistedDocExists, expectUniqueConflict)
 				}
-				if !errors.Is(err, ErrDocumentExists) && !errors.Is(err, ErrDuplicateDocumentID) && !errors.Is(err, ErrUniqueIndexConflict) && !errors.Is(err, ErrMutationNotAccepted) {
-					t.Fatalf("step %d InsertBatch expected document-exists/duplicate/unique error, got: %v", step, err)
+				matchedExpected := (expectIntraBatchDupID && errors.Is(err, ErrDuplicateDocumentID)) ||
+					(expectPersistedDocExists && errors.Is(err, ErrDocumentExists)) ||
+					(expectUniqueConflict && errors.Is(err, ErrUniqueIndexConflict))
+				if !matchedExpected {
+					t.Fatalf("step %d InsertBatch expected specific conflict sentinel (intraDup=%v exists=%v unique=%v), got: %v",
+						step, expectIntraBatchDupID, expectPersistedDocExists, expectUniqueConflict, err)
 				}
+				verifyStoragefuzzRichParity(t, col, spec, model, docsMap, keySpace, codes, fmt.Sprintf("step%d_post_rejected_insert", step))
 				continue
 			}
 			if err != nil {
@@ -539,9 +661,10 @@ func runStoragefuzzCollectionsProgram(t *testing.T, data []byte) {
 				if err == nil {
 					t.Fatalf("step %d Update(%s) expected unique conflict on code %q, got nil", step, id, newCode)
 				}
-				if !errors.Is(err, ErrUniqueIndexConflict) && !errors.Is(err, ErrMutationNotAccepted) {
+				if !errors.Is(err, ErrUniqueIndexConflict) {
 					t.Fatalf("step %d Update(%s) expected ErrUniqueIndexConflict, got: %v", step, id, err)
 				}
+				verifyStoragefuzzRichParity(t, col, spec, model, docsMap, keySpace, codes, fmt.Sprintf("step%d_post_rejected_update", step))
 				continue
 			}
 			if err != nil {
@@ -627,6 +750,7 @@ func runStoragefuzzCollectionsProgram(t *testing.T, data []byte) {
 				t.Fatalf("step %d FindAndModify(Remove) found=%v, want %v", step, res.Found, hasMin)
 			}
 			if hasMin {
+				assertStoragefuzzFindAndModifyPreimage(t, res.Document, docsMap[minID], fmt.Sprintf("step%d_fam_remove", step))
 				delete(docsMap, minID)
 				model.Delete([]byte(minID))
 			}
@@ -666,6 +790,7 @@ func runStoragefuzzCollectionsProgram(t *testing.T, data []byte) {
 			}
 			if hasMax {
 				doc := docsMap[maxID]
+				assertStoragefuzzFindAndModifyPreimage(t, res.Document, doc, fmt.Sprintf("step%d_fam_mutate", step))
 				doc.Group = newGroup
 				doc.Score = newScore
 				doc.Tag = nextTag
@@ -710,91 +835,105 @@ func runStoragefuzzCollectionsProgram(t *testing.T, data []byte) {
 				continue
 			}
 
-			var olderView *CollectionReadView
-			var olderSampleID string
-			if arg1&1 == 1 && len(docsMap) > 0 {
-				for id := range docsMap {
-					olderSampleID = id
-					break
+			if err := func() error {
+				var olderView *CollectionReadView
+				var pinnedDocs map[string]storagefuzzRichDoc
+				if arg1&1 == 1 && len(docsMap) > 0 {
+					pinnedDocs = make(map[string]storagefuzzRichDoc, len(docsMap))
+					for id, d := range docsMap {
+						pinnedDocs[id] = d
+					}
+					if err := db.Checkpoint(); err != nil {
+						return fmt.Errorf("step %d pre-compact Checkpoint: %w", step, err)
+					}
+					var viewErr error
+					olderView, viewErr = col.OpenCollectionReadView()
+					if viewErr != nil {
+						return fmt.Errorf("step %d OpenCollectionReadView: %w", step, viewErr)
+					}
+					defer func() {
+						if olderView != nil {
+							if closeErr := olderView.Close(); closeErr != nil {
+								t.Errorf("step %d deferred olderView.Close: %v", step, closeErr)
+							}
+						}
+					}()
 				}
-				if err := db.Checkpoint(); err != nil {
-					t.Fatalf("step %d pre-compact Checkpoint: %v", step, err)
-				}
-				var viewErr error
-				olderView, viewErr = col.OpenCollectionReadView()
-				if viewErr != nil {
-					t.Fatalf("step %d OpenCollectionReadView: %v", step, viewErr)
-				}
-			}
 
-			mergeStats, err := col.ColumnStoreCompact(ctx, ColumnStoreCompactOptions{
-				MergeInsertOnlyParts:   true,
-				TargetMergedPartRows:   DefaultTargetMergedPartRows,
-				TypedColumnCompression: ColumnStoreTypedColumnCompressionZSTD,
-			})
-			if err != nil {
-				if olderView != nil {
-					_ = olderView.Close()
-				}
-				t.Fatalf("step %d ColumnStoreCompact: %v", step, err)
-			}
-			if len(mergeStats.SupersededRefs) > 0 {
-				allSuperseded = append(allSuperseded, mergeStats.SupersededRefs...)
-			}
-
-			if err := db.Checkpoint(); err != nil {
-				if olderView != nil {
-					_ = olderView.Close()
-				}
-				t.Fatalf("step %d post-compact Checkpoint: %v", step, err)
-			}
-			if err := col.AdvanceColumnAssetDurableFallback(ctx); err != nil {
-				if olderView != nil {
-					_ = olderView.Close()
-				}
-				t.Fatalf("step %d AdvanceColumnAssetDurableFallback: %v", step, err)
-			}
-
-			if olderView != nil {
-				planPinned, err := col.PlanColumnAssetReachability(ctx, ColumnAssetReachabilityOptions{
-					Detailed:                              true,
-					ProtectCandidateRefsForOlderSnapshots: true,
-					CandidateRefs:                         mergeStats.SupersededRefs,
+				mergeStats, compactErr := col.ColumnStoreCompact(ctx, ColumnStoreCompactOptions{
+					MergeInsertOnlyParts:   true,
+					TargetMergedPartRows:   DefaultTargetMergedPartRows,
+					TypedColumnCompression: ColumnStoreTypedColumnCompressionZSTD,
 				})
-				if err != nil {
-					_ = olderView.Close()
-					t.Fatalf("step %d PlanColumnAssetReachability(pinned): %v", step, err)
-				}
-				if !planPinned.Complete || planPinned.Segments.Unknown != 0 || planPinned.Segments.Missing != 0 {
-					_ = olderView.Close()
-					t.Fatalf("step %d pinned reachability incomplete: %+v", step, planPinned.Segments)
+				if compactErr != nil {
+					return fmt.Errorf("step %d ColumnStoreCompact: %w", step, compactErr)
 				}
 				if len(mergeStats.SupersededRefs) > 0 {
-					gcPinned, err := col.ColumnAssetGC(ctx, ColumnAssetGCOptions{
-						DryRun:                   !exactDeleteSupported,
-						TruncateUnpublishedTails: false,
-						Detailed:                 true,
-						CandidateRefs:            mergeStats.SupersededRefs,
+					allSuperseded = append(allSuperseded, mergeStats.SupersededRefs...)
+				}
+
+				if err := db.Checkpoint(); err != nil {
+					return fmt.Errorf("step %d post-compact Checkpoint: %w", step, err)
+				}
+				if err := col.AdvanceColumnAssetDurableFallback(ctx); err != nil {
+					return fmt.Errorf("step %d AdvanceColumnAssetDurableFallback: %w", step, err)
+				}
+
+				if olderView != nil {
+					beforePinnedTCA := listStoragefuzzTCASegments(t, db.ColumnAssetRootDir())
+					planPinned, err := col.PlanColumnAssetReachability(ctx, ColumnAssetReachabilityOptions{
+						Detailed:                              true,
+						ProtectCandidateRefsForOlderSnapshots: true,
+						CandidateRefs:                         mergeStats.SupersededRefs,
 					})
 					if err != nil {
-						_ = olderView.Close()
-						t.Fatalf("step %d ColumnAssetGC(pinned): %v", step, err)
+						return fmt.Errorf("step %d PlanColumnAssetReachability(pinned): %w", step, err)
 					}
-					if gcPinned.SegmentsDeleted != 0 || gcPinned.SegmentsEligible != 0 {
-						_ = olderView.Close()
-						t.Fatalf("step %d ColumnAssetGC deleted/marked while pinned: deleted=%d eligible=%d",
-							step, gcPinned.SegmentsDeleted, gcPinned.SegmentsEligible)
+					if !planPinned.Complete || planPinned.Segments.Unknown != 0 || planPinned.Segments.Missing != 0 {
+						return fmt.Errorf("step %d pinned reachability incomplete: %+v", step, planPinned.Segments)
+					}
+					if len(mergeStats.SupersededRefs) > 0 {
+						gcPinned, err := col.ColumnAssetGC(ctx, ColumnAssetGCOptions{
+							DryRun:                   !exactDeleteSupported,
+							TruncateUnpublishedTails: false,
+							Detailed:                 true,
+							CandidateRefs:            mergeStats.SupersededRefs,
+						})
+						if err != nil {
+							return fmt.Errorf("step %d ColumnAssetGC(pinned): %w", step, err)
+						}
+						if gcPinned.SegmentsDeleted != 0 || gcPinned.SegmentsEligible != 0 {
+							return fmt.Errorf("step %d ColumnAssetGC deleted/marked while pinned: deleted=%d eligible=%d",
+								step, gcPinned.SegmentsDeleted, gcPinned.SegmentsEligible)
+						}
+						afterPinnedTCA := listStoragefuzzTCASegments(t, db.ColumnAssetRootDir())
+						assertStoragefuzzTCASegmentSetEquals(t, fmt.Sprintf("step%d_pinned_tca_unchanged", step), afterPinnedTCA, beforePinnedTCA)
+					}
+					for _, id := range keySpace {
+						wantDoc, ok := pinnedDocs[id]
+						if !ok {
+							continue
+						}
+						raw, _, found, readErr := olderView.GetIntoWithFormat([]byte(id), nil)
+						if readErr != nil || !found || len(raw) == 0 {
+							return fmt.Errorf("step %d pinned olderView.GetIntoWithFormat(%s) = (len=%d, found=%v, err=%v)",
+								step, id, len(raw), found, readErr)
+						}
+						gotDoc := mustParseStoragefuzzRichDoc(t, raw)
+						if string(gotDoc.canonicalJSON()) != string(wantDoc.canonicalJSON()) {
+							return fmt.Errorf("step %d pinned olderView doc(%s)=%s, want %s",
+								step, id, string(gotDoc.canonicalJSON()), string(wantDoc.canonicalJSON()))
+						}
+					}
+					closeErr := olderView.Close()
+					olderView = nil
+					if closeErr != nil {
+						return fmt.Errorf("step %d olderView.Close: %w", step, closeErr)
 					}
 				}
-				raw, _, found, readErr := olderView.GetIntoWithFormat([]byte(olderSampleID), nil)
-				closeErr := olderView.Close()
-				if readErr != nil || !found || len(raw) == 0 {
-					t.Fatalf("step %d pinned olderView.GetIntoWithFormat(%s) = (len=%d, found=%v, err=%v)",
-						step, olderSampleID, len(raw), found, readErr)
-				}
-				if closeErr != nil {
-					t.Fatalf("step %d olderView.Close: %v", step, closeErr)
-				}
+				return nil
+			}(); err != nil {
+				t.Fatal(err)
 			}
 
 			plan, err := col.PlanColumnAssetReachability(ctx, ColumnAssetReachabilityOptions{
@@ -808,6 +947,7 @@ func runStoragefuzzCollectionsProgram(t *testing.T, data []byte) {
 				t.Fatalf("step %d reachability plan not clean: %+v", step, plan.Segments)
 			}
 
+			beforeTCA := listStoragefuzzTCASegments(t, db.ColumnAssetRootDir())
 			gcOpts := ColumnAssetGCOptions{
 				DryRun:                   !exactDeleteSupported,
 				TruncateUnpublishedTails: false,
@@ -821,6 +961,7 @@ func runStoragefuzzCollectionsProgram(t *testing.T, data []byte) {
 			if !gcStats.Plan.Complete || gcStats.Plan.Segments.Unknown != 0 || gcStats.Plan.Segments.Missing != 0 {
 				t.Fatalf("step %d ColumnAssetGC plan not clean: %+v", step, gcStats.Plan.Segments)
 			}
+			verifyStoragefuzzColumnAssetGCFiles(t, db.ColumnAssetRootDir(), beforeTCA, plan, gcStats, exactDeleteSupported, fmt.Sprintf("step%d_gc", step))
 			if !gcOpts.DryRun && gcStats.SegmentsDeleted > 0 {
 				deletedFileIDs := make(map[uint32]struct{}, gcStats.SegmentsDeleted)
 				for _, seg := range gcStats.Plan.SegmentEntries {
@@ -835,25 +976,6 @@ func runStoragefuzzCollectionsProgram(t *testing.T, data []byte) {
 					}
 				}
 				allSuperseded = remaining
-			}
-			if exactDeleteSupported && len(mergeStats.SupersededRefs) > 0 {
-				supPath, pathErr := columnAssetSegmentPath(db.ColumnAssetRootDir(), mergeStats.SupersededRefs[0])
-				if pathErr == nil {
-					if _, statErr := os.Stat(supPath); statErr == nil && gcStats.SegmentsDeleted == 0 {
-						// Only fail if the superseded segment is NOT shared with any live published ref.
-						sharedWithPublished := false
-						for _, pub := range mergeStats.PublishedRefs {
-							if pub.FileID == mergeStats.SupersededRefs[0].FileID {
-								sharedWithPublished = true
-								break
-							}
-						}
-						if !sharedWithPublished && plan.Segments.Reclaimable > 0 {
-							t.Fatalf("step %d ColumnAssetGC failed to reclaim unreferenced superseded segment %s (plan=%+v gc=%+v)",
-								step, supPath, plan.Segments, gcStats)
-						}
-					}
-				}
 			}
 			verifyStoragefuzzRichParity(t, col, spec, model, docsMap, keySpace, codes, fmt.Sprintf("step%d_post_compact_gc", step))
 
@@ -887,6 +1009,7 @@ func runStoragefuzzCollectionsProgram(t *testing.T, data []byte) {
 		if err := col.AdvanceColumnAssetDurableFallback(ctx); err != nil {
 			t.Fatalf("final AdvanceColumnAssetDurableFallback: %v", err)
 		}
+		beforeFinalTCA := listStoragefuzzTCASegments(t, db.ColumnAssetRootDir())
 		gcFinalOpts := ColumnAssetGCOptions{
 			DryRun:                   !exactDeleteSupported,
 			TruncateUnpublishedTails: false,
@@ -900,6 +1023,7 @@ func runStoragefuzzCollectionsProgram(t *testing.T, data []byte) {
 		if !gcFinal.Plan.Complete || gcFinal.Plan.Segments.Unknown != 0 || gcFinal.Plan.Segments.Missing != 0 {
 			t.Fatalf("final ColumnAssetGC plan not clean: %+v", gcFinal.Plan.Segments)
 		}
+		verifyStoragefuzzColumnAssetGCFiles(t, db.ColumnAssetRootDir(), beforeFinalTCA, gcFinal.Plan, gcFinal, exactDeleteSupported, "final_gc")
 		if !gcFinalOpts.DryRun && gcFinal.SegmentsDeleted > 0 {
 			deletedFileIDs := make(map[uint32]struct{}, gcFinal.SegmentsDeleted)
 			for _, seg := range gcFinal.Plan.SegmentEntries {
@@ -952,8 +1076,8 @@ func FuzzStorageCollections(f *testing.F) {
 	// Seed 0: Strict JSON + secondary + unique + text indexes (insert, conflict, update, findAndModify, lookup, delete, flush, reopen).
 	f.Add([]byte{
 		byte(storagefuzzModeStrictJSONIndexes),
-		sfOpInsertBatch, 0x02, 0x00, 0x01, 0x01, 0x02, 0x02,
-		sfOpInsertBatch, 0x00, 0x00, // duplicate ID conflict
+		sfOpInsertBatch, 0x02, 0x00, 0x01, 0x01, 0x02, 0x03, // batchLen=3: k-000(c-02), k-001(c-01), k-002(c-03)
+		sfOpInsertBatch, 0x00, 0x00, // batchLen=1: k-000 -> ErrDocumentExists
 		sfOpUpdate, 0x01, 0x05,
 		sfOpFindAndModifyMutate, 0x02, 0x03,
 		sfOpLookupIndexes, 0x00, 0x00,
@@ -967,13 +1091,13 @@ func FuzzStorageCollections(f *testing.F) {
 	// Seed 1: #6336 Buffered relaxed TemplateV1 + 2 secondary indexes (TD1I insert, update, buffered deletes, lookup while buffered, flush, reopen).
 	f.Add([]byte{
 		byte(storagefuzzModeBufferedRelaxedTV1Indexes),
-		sfOpInsertBatch, 0x12, 0x00, 0x01, 0x11, 0x02, 0x02,
+		sfOpInsertBatch, 0x11, 0x00, 0x01, 0x11, 0x02, 0x02, // batchLen=3 (0x11%3==2): k-000, k-001, k-002
 		sfOpLookupIndexes, 0x00, 0x00,
 		sfOpUpdate, 0x00, 0x24,
 		sfOpDeleteDocument, 0x01, 0x00,
 		sfOpFindAndModifyRemove, 0x00, 0x00,
 		sfOpLookupIndexes, 0x00, 0x00,
-		sfOpInsertBatch, 0x10, 0x01, // reinsert deleted doc while buffered
+		sfOpInsertBatch, 0x12, 0x01, // batchLen=1 (0x12%3==0): reinsert k-001 while buffered
 		sfOpFlush, 0x00, 0x00,
 		sfOpReopen, 0x00, 0x00,
 	})
@@ -981,11 +1105,11 @@ func FuzzStorageCollections(f *testing.F) {
 	// Seed 2: #6336 Buffered relaxed TemplateV1 + unique index (insert, unique conflict, delete+reinsert code reuse, flushAll, reopen).
 	f.Add([]byte{
 		byte(storagefuzzModeBufferedRelaxedTV1Unique),
-		sfOpInsertBatch, 0x01, 0x00, 0x01, 0x01,
-		sfOpInsertBatch, 0x00, 0x02, // unique code 0x00 conflict with k-000
-		sfOpDeleteDocument, 0x00, 0x00,
-		sfOpInsertBatch, 0x00, 0x02, // now code 0x00 is free
-		sfOpUpdate, 0x02, 0x03,
+		sfOpInsertBatch, 0x01, 0x00, 0x01, 0x02, // batchLen=2: k-000(c-01), k-001(c-02)
+		sfOpInsertBatch, 0x15, 0x02, // batchLen=1 (21%3==0): k-002(c-01) -> ErrUniqueIndexConflict with k-000
+		sfOpDeleteDocument, 0x00, 0x00, // delete k-000, freeing c-01
+		sfOpInsertBatch, 0x15, 0x02, // batchLen=1: k-002(c-01) now succeeds
+		sfOpUpdate, 0x02, 0x03, // update k-002 to c-03
 		sfOpFlush, 0x01, 0x00,
 		sfOpLookupIndexes, 0x00, 0x00,
 		sfOpReopen, 0x00, 0x00,
@@ -1022,7 +1146,7 @@ func FuzzStorageCollections(f *testing.F) {
 		byte(storagefuzzModeBufferedRelaxedTV1Indexes),
 		sfOpInsertBatch, 0x02, 0x04, 0x05, 0x05, 0x06, 0x06,
 		sfOpDeleteBatch, 0x02, 0x04, 0x05, 0x06,
-		sfOpInsertBatch, 0x11, 0x04, 0x05, 0x15,
+		sfOpInsertBatch, 0x10, 0x04, 0x05, 0x15, // batchLen=2 (0x10%3==1): k-004, k-005
 		sfOpFindAndModifyMutate, 0x03, 0x01,
 		sfOpFlush, 0x01, 0x00,
 		sfOpDeleteDocument, 0x04, 0x00,
