@@ -86,6 +86,13 @@ func (c *Collection) PurgeExpiredTTL(ctx context.Context, now time.Time, maxDele
 	if err := ctx.Err(); err != nil {
 		return TTLPurgeStats{}, err
 	}
+	_, policy, bypassRLS, rlsErr := c.ResolveRLSPrincipal(ctx)
+	if rlsErr != nil {
+		return TTLPurgeStats{}, rlsErr
+	}
+	if policy.Enabled && !bypassRLS {
+		return TTLPurgeStats{}, ErrRLSDenied
+	}
 	if now.IsZero() {
 		now = time.Now().UTC()
 	} else {
@@ -322,11 +329,11 @@ func (c *Collection) deleteLegacyVerifiedExpiredTTL(ctx context.Context, candida
 	}
 	stillExpired := make([][]byte, 0, len(candidateIDs))
 	for _, id := range candidateIDs {
-		doc, err := c.Get(id)
+		doc, found, err := c.getIntoUnchecked(id, nil)
 		if err != nil {
 			return 0, err
 		}
-		if doc == nil {
+		if !found || doc == nil {
 			continue
 		}
 		expired, err := isDocumentTTLExpired(doc, ttlIndexes, ttlRuntimes, opts, now)
@@ -340,7 +347,7 @@ func (c *Collection) deleteLegacyVerifiedExpiredTTL(ctx context.Context, candida
 	if len(stillExpired) == 0 {
 		return 0, nil
 	}
-	return c.DeleteBatch(stillExpired)
+	return c.deleteBatchUnchecked(stillExpired)
 }
 
 func compileTTLIndexRuntimes(meta CollectionMeta) ([]IndexDefinition, []indexRuntime, error) {
@@ -730,6 +737,7 @@ func (m *CollectionManager) runTTLSweepOnce(stopCh <-chan struct{}, now time.Tim
 		if !hasTTL {
 			continue
 		}
-		_, _ = col.PurgeExpiredTTL(ctx, now, defaultTTLSweepBatchLimit)
+		sweepCtx := WithPrincipal(ctx, Principal{TenantID: "system-ttl-sweeper", AllowBypass: true})
+		_, _ = col.PurgeExpiredTTL(sweepCtx, now, defaultTTLSweepBatchLimit)
 	}
 }

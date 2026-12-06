@@ -630,7 +630,7 @@ func (v *CollectionReadView) FetchDocumentsByID(ids [][]byte, opts DocumentFetch
 			}
 			resp, err := v.fetchDocumentsByIDUnchecked(ids, opts)
 			if err != nil {
-				return resp, err
+				return DocumentFetchResponse{}, err
 			}
 			for i := range resp.Results {
 				if !resp.Results[i].Found {
