@@ -821,9 +821,11 @@ def is_retryable_pg_conflict(err: PGError) -> bool:
     return "40001" in msg or "conflict" in msg or "serialization" in msg or "concurrent" in msg
 
 
-def encode_op_args(table, op, arity, k, range_rows, payload_bytes):
+def encode_op_args(table, op, arity, k, range_rows, payload_bytes, seq=0):
     if op == "update" and table == "pgwire_t":
-        return (I64.pack(k), make_blob(k, payload_bytes))
+        blob = bytearray(make_blob(k, payload_bytes))
+        blob[-1] = ord("b") + (seq % 25)
+        return (I64.pack(k), bytes(blob))
     bind = [k] if arity == 1 else [k, k + range_rows] if arity == 2 else [k % 128, k, k + 256]
     return tuple(I64.pack(x) for x in bind)
 
@@ -845,7 +847,7 @@ def cell(cluster, table, op, clients, rows, n, rep, payload_bytes=128):
             range_rows = 128 if op == "range128" else 8
             for j in range(12):
                 kk = (j * 31 + i) % max(1, rows - 300)
-                encoded = encode_op_args(table, op, arity, kk, range_rows, payload_bytes)
+                encoded = encode_op_args(table, op, arity, kk, range_rows, payload_bytes, seq=rep * 100000 + i * 1000 + j)
                 rr, _ = wire.timed_execute("q", encoded)
                 try:
                     wire.check(rr, 1 if op == "update" else 2)
@@ -861,7 +863,7 @@ def cell(cluster, table, op, clients, rows, n, rep, payload_bytes=128):
                     if op == "update"
                     else rng.randrange(min(rows - 257, 32) if op == "hot" else rows - 257)
                 )
-                encoded = encode_op_args(table, op, arity, k, range_rows, payload_bytes)
+                encoded = encode_op_args(table, op, arity, k, range_rows, payload_bytes, seq=rep * 100000 + i * 10000 + j + 1)
                 total_d = 0
                 while True:
                     r, d = wire.timed_execute("q", encoded)
@@ -883,10 +885,16 @@ def cell(cluster, table, op, clients, rows, n, rep, payload_bytes=128):
                                     v = k + (x if arity == 2 else x * 128 if arity == 3 else 0)
                                     assert I64.unpack(wire.bytes_at(r, x, 0))[0] == v and I64.unpack(wire.bytes_at(r, x, 1))[0] == v % 128
                                     if op != "secondary_keyonly":
-                                        want_payload = echo_payload_bytes if table in ["sql_echo", "ipc_echo"] else make_blob(v, payload_bytes)
-                                        if table == "ipc_echo":
-                                            want_payload = b"a" * 128
-                                        assert wire.bytes_at(r, x, 2) == want_payload
+                                        got_payload = wire.bytes_at(r, x, 2)
+                                        if table == "pgwire_t":
+                                            # Updates mutate the trailing byte to force a real durable write;
+                                            # verify payload length and 8-byte row-ID prefix.
+                                            assert len(got_payload) == payload_bytes and got_payload[:8] == I64.pack(v), (table, op, v, len(got_payload))
+                                        else:
+                                            want_payload = echo_payload_bytes if table in ["sql_echo", "ipc_echo"] else make_blob(v, payload_bytes)
+                                            if table == "ipc_echo":
+                                                want_payload = b"a" * 128
+                                            assert got_payload == want_payload
                         else:
                             assert wire.pq.PQcmdTuples(r) == b"1"
                         break
@@ -983,9 +991,9 @@ def mixed_cell(cluster, table, rows, n, rep, payload_bytes=128):
             ns = []
             retries = 0
             iters = max(10, n // 2) if is_writer else n
-            for _ in range(iters):
+            for step in range(iters):
                 k = rng.randrange(rows - 257)
-                encoded = encode_op_args(table, op_name, arity, k, 128, payload_bytes)
+                encoded = encode_op_args(table, op_name, arity, k, 128, payload_bytes, seq=rep * 100000 + i * 10000 + step + 1)
                 total_d = 0
                 while True:
                     r, d = wire.timed_execute("q", encoded)

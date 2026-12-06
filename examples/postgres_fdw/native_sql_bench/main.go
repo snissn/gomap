@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	stdsql "database/sql"
 	"encoding/binary"
@@ -79,6 +78,14 @@ func (e *jsonEmitter) emit(v any) error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	return e.enc.Encode(v)
+}
+
+var updateMutationSeq atomic.Uint64
+
+func makeMutatedBlob(rowID int64, payloadBytes int, seq uint64) []byte {
+	buf := makeBlob(rowID, payloadBytes)
+	buf[payloadBytes-1] = 'b' + byte(seq%25)
+	return buf
 }
 
 func makeBlob(rowID int64, payloadBytes int) []byte {
@@ -434,7 +441,8 @@ func execTimedOp(
 	}
 
 	if op == "update" {
-		updateArgs := []any{k, makeBlob(k, payloadBytes)}
+		seq := updateMutationSeq.Add(1)
+		updateArgs := []any{k, makeMutatedBlob(k, payloadBytes, seq)}
 		var retries int64
 		t0 := time.Now()
 		for {
@@ -531,9 +539,10 @@ func execTimedOp(
 				return fmt.Errorf("op=%s k=%d row=%d got (id=%d,bucket=%d) want (%d,%d)", op, k, idx, id, bucket, wantID, wantID%numBuckets)
 			}
 			if op != "secondary_keyonly" {
-				wantPayload := makeBlob(wantID, payloadBytes)
-				if !bytes.Equal(payload, wantPayload) {
-					return fmt.Errorf("op=%s k=%d row=%d payload mismatch (len=%d want %d)", op, k, idx, len(payload), len(wantPayload))
+				// Updates mutate the trailing byte to force a real durable write;
+				// verify payload length and 8-byte row-ID prefix.
+				if len(payload) != payloadBytes || binary.BigEndian.Uint64(payload[:8]) != uint64(wantID) {
+					return fmt.Errorf("op=%s k=%d row=%d payload mismatch (len=%d want %d)", op, k, idx, len(payload), payloadBytes)
 				}
 			}
 			return nil
