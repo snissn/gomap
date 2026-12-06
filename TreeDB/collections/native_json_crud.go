@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"sync"
 	"unsafe"
 
@@ -269,6 +270,463 @@ func bsonSetFieldTouchesIndexPath(fieldKey, indexPath string) bool {
 		return true
 	}
 	return len(fieldKey) > len(indexPath) && fieldKey[len(indexPath)] == '.' && fieldKey[:len(indexPath)] == indexPath
+}
+
+func fieldPathTouchesIndexPath(fieldKey, indexPath string) bool {
+	if fieldKey == "" || indexPath == "" {
+		return true
+	}
+	if strings.ContainsAny(fieldKey, "*\\") || strings.ContainsAny(indexPath, "*\\") {
+		return true
+	}
+	return bsonSetFieldTouchesIndexPath(fieldKey, indexPath)
+}
+
+func metaSupportsPrimaryOnlyNonIndexedUpdate(meta *CollectionMeta) bool {
+	if meta == nil {
+		return false
+	}
+	if meta.Options.ColumnStore != nil || meta.Options.ColumnSidecars != nil || meta.Options.RowSchema != nil {
+		return false
+	}
+	if len(meta.TextIndexes) != 0 || len(meta.VectorIndexes) != 0 {
+		return false
+	}
+	return true
+}
+
+func fieldPathMayTouchAnyIndex(meta *CollectionMeta, fieldPath string) bool {
+	if fieldPath == "" || strings.ContainsAny(fieldPath, "*\\") {
+		return true
+	}
+	for i := range meta.Indexes {
+		idx := &meta.Indexes[i]
+		if idx.PartialFilter != nil {
+			for j := range idx.PartialFilter.Conditions {
+				if fieldPathTouchesIndexPath(fieldPath, idx.PartialFilter.Conditions[j].Field) {
+					return true
+				}
+			}
+		}
+		if len(idx.Components) == 0 {
+			if idx.Field == "" || fieldPathTouchesIndexPath(fieldPath, idx.Field) {
+				return true
+			}
+			continue
+		}
+		for j := range idx.Components {
+			if idx.Components[j].Field == "" || fieldPathTouchesIndexPath(fieldPath, idx.Components[j].Field) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func documentMutationMayTouchAnyIndex(meta *CollectionMeta, mut DocumentMutation) bool {
+	if !metaSupportsPrimaryOnlyNonIndexedUpdate(meta) {
+		return true
+	}
+	for i := range mut.Ops {
+		op := &mut.Ops[i]
+		if op.Op == FieldOpSetOnInsert {
+			continue
+		}
+		if fieldPathMayTouchAnyIndex(meta, op.Path) {
+			return true
+		}
+		if op.Op == FieldOpRename && fieldPathMayTouchAnyIndex(meta, op.TargetPath) {
+			return true
+		}
+	}
+	return false
+}
+
+func jsonMutationItemsMayTouchAnyIndex(meta *CollectionMeta, items []JSONMutationBatchItem) bool {
+	if !metaSupportsPrimaryOnlyNonIndexedUpdate(meta) {
+		return true
+	}
+	for i := range items {
+		if documentMutationMayTouchAnyIndex(meta, items[i].Mutation) {
+			return true
+		}
+	}
+	return false
+}
+
+// JSONMutationBatchItem targets one JSON document for batch mutation.
+type JSONMutationBatchItem struct {
+	DocumentID []byte
+	Mutation   DocumentMutation
+}
+
+func (t *NativeJSONTxn) setPrimaryOnlyNativePlan(g *nativeJSONTxnBinding) (bool, error) {
+	if g == nil || g.plan != nil || g.resolvedFinal.valid || g.typed != nil || g.projection != nil || len(g.templateRecords) != 0 {
+		return false, nil
+	}
+	if !metaSupportsPrimaryOnlyNonIndexedUpdate(&g.probe.meta) {
+		return false, nil
+	}
+	n := 0
+	for i := range g.rows.rows {
+		row := &g.rows.rows[i]
+		if row.opening == nil && row.current == nil {
+			continue
+		}
+		if row.opening == nil || row.current == nil {
+			return false, nil
+		}
+		n++
+	}
+	if n == 0 {
+		return false, nil
+	}
+	opts, err := collectionPlannerOptions(g.probe.meta)
+	if err != nil {
+		return false, err
+	}
+	mutSize := uint64(unsafe.Sizeof(memtable.COWMutation{}))
+	effSize := uint64(unsafe.Sizeof(txnhistory.Effect{}))
+	if uint64(n) > ^uint64(0)/mutSize || uint64(n) > ^uint64(0)/effSize {
+		return false, memtable.ErrCOWCapacity
+	}
+	charge := memtable.COWAllocationCharge(uint64(unsafe.Sizeof(nativeJSONLogicalInsert{})))
+	mutCharge := memtable.COWAllocationCharge(uint64(n) * mutSize)
+	effCharge := memtable.COWAllocationCharge(uint64(n) * effSize)
+	if mutCharge > ^uint64(0)-charge || effCharge > ^uint64(0)-charge-mutCharge {
+		return false, memtable.ErrCOWCapacity
+	}
+	if err = t.admitStage(g, charge+mutCharge+effCharge); err != nil {
+		return false, err
+	}
+	var (
+		mutations []memtable.COWMutation
+		effects   []txnhistory.Effect
+		plan      *nativeJSONLogicalInsert
+	)
+	if n == 1 {
+		mutations = g.singleMutation[:1]
+		effects = g.singleEffect[:1]
+		plan = &g.singlePlan
+	} else {
+		mutations = make([]memtable.COWMutation, n)
+		effects = make([]txnhistory.Effect, n)
+		plan = &nativeJSONLogicalInsert{}
+	}
+	primaryNS := g.namespace()
+	j := 0
+	for i := range g.rows.rows {
+		row := &g.rows.rows[i]
+		if row.opening == nil && row.current == nil {
+			continue
+		}
+		mutations[j] = memtable.COWMutation{Key: row.id, Value: row.current, Flags: node.FlagInline}
+		effects[j] = txnhistory.Effect{Namespace: primaryNS, Kind: txnhistory.PointEffect, Key: row.id}
+		j++
+	}
+	*plan = nativeJSONLogicalInsert{
+		name:          g.name,
+		incarnation:   g.incarnation,
+		bootstrap:     t.imported,
+		custody:       t.custody,
+		primaryPolicy: opts.dataStoragePolicy,
+		mutations:     mutations,
+	}
+	g.plan = plan
+	g.effects = effects
+	return true, nil
+}
+
+func (t *NativeJSONTxn) updatePrimaryOnlyJSONMutationBatchIntoDst(name string, items []JSONMutationBatchItem, resultDst []UpdateBatchResult) (result []UpdateBatchResult, resultErr error) {
+	if t == nil {
+		return nil, backenddb.ErrClosed
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.core == nil {
+		return nil, backenddb.ErrClosed
+	}
+	if t.failure != nil {
+		return nil, t.failure
+	}
+	defer func() {
+		if resultErr != nil {
+			t.failure = resultErr
+		}
+	}()
+	g := t.binding(name)
+	if g == nil || normalizedDocumentFormat(g.probe.meta.Options.DocumentFormat) != DocumentFormatJSON {
+		return nil, backenddb.ErrNativeSemanticUnsupported
+	}
+	if len(items) == 0 {
+		return nil, nil
+	}
+	var docIDCharge uint64
+	for i := range items {
+		ids := memtable.COWAllocationCharge(uint64(len(items[i].DocumentID)))
+		if ids > (^uint64(0)-docIDCharge)/2 {
+			return nil, memtable.ErrCOWCapacity
+		}
+		docIDCharge += 2 * ids
+	}
+	if err := t.admitRowControlsAndExtra(g, len(items), docIDCharge); err != nil {
+		return nil, err
+	}
+	g.resolvedFinal = nativeJSONResolvedFinalRows{}
+	g.primaryOnlyBSONSet = false
+
+	if cap(resultDst) >= len(items) {
+		result = resultDst[:len(items)]
+		clear(result)
+	} else {
+		result = make([]UpdateBatchResult, len(items))
+	}
+	var inlineDocs [64]commitlog.CollectionDocument
+	var docs []commitlog.CollectionDocument
+	if len(items) <= len(inlineDocs) {
+		docs = inlineDocs[:0]
+	} else {
+		docs = make([]commitlog.CollectionDocument, 0, len(items))
+	}
+
+	for i := range items {
+		row, err := t.touchNativeRowWithOptions(g, items[i].DocumentID, false, true)
+		if err != nil {
+			return nil, err
+		}
+		if row == nil || row.current == nil {
+			continue
+		}
+		result[i].Matched = true
+		updated, modified, err := applyDocumentMutationJSON(row.current, items[i].Mutation)
+		if err != nil {
+			return nil, updateBatchItemError(i, err)
+		}
+		if !modified {
+			continue
+		}
+		if len(updated) == 0 {
+			return nil, updateBatchItemError(i, errors.New("changed replacement document cannot be empty"))
+		}
+		if err := t.admitRowDocument(g, row.id, updated); err != nil {
+			return nil, err
+		}
+		row.current = updated
+		row.currentExclusive = false
+		row.currentState = nil
+		result[i].Modified = true
+		docs = append(docs, commitlog.CollectionDocument{ID: row.id, Document: row.current})
+	}
+	if len(docs) == 0 {
+		return result, nil
+	}
+	var payload []byte
+	if t.db == nil || t.db.CommandWALEnabled() || !t.pooled || t.rawStaged || len(t.members) != 0 {
+		if err := t.admitMemberPayload(g, docs, nil); err != nil {
+			return nil, err
+		}
+		var err error
+		if t.pooled && !t.rawStaged && len(t.members) == 0 {
+			payload, err = commitlog.EncodeCollectionUpdateBatchByIDPayloadTo(t.updatePayloadBuf[:0], g.name, docs)
+			if err != nil {
+				return nil, err
+			}
+			t.updatePayloadBuf = payload
+			if len(payload) >= 4096 {
+				t.precomputedPayloadCRC = commitlog.ChecksumCommandPayload(payload)
+				t.hasPrecomputedPayloadCRC = true
+			}
+		} else {
+			payload, err = commitlog.EncodeCollectionUpdateBatchByIDPayload(g.name, docs)
+			if err != nil {
+				return nil, err
+			}
+		}
+	}
+	if err := t.appendNativeMember(g, commitlog.CommandKindCollectionUpdateBatchByID, commitlog.PayloadFormatCollectionUpdateBatchByIDV1, payload); err != nil {
+		return nil, err
+	}
+	if _, err := t.setPrimaryOnlyNativePlan(g); err != nil {
+		return nil, err
+	}
+	return result, nil
+}
+
+func (c *Collection) nativeUpdateJSONMutation(id []byte, mut DocumentMutation) (bool, bool, error) {
+	var lastErr error
+	for attempt := 0; attempt < maxCollectionMutationRetries; attempt++ {
+		if c.manager.isClosing() {
+			return false, false, backenddb.ErrClosed
+		}
+		matched, modified, eligible, err := c.nativeUpdateJSONMutationOnce(id, mut)
+		if !eligible {
+			return c.Update(id, func(current []byte) ([]byte, bool, error) {
+				return applyDocumentMutationJSON(current, mut)
+			})
+		}
+		if nativeSingleMutationRetryable(err) {
+			lastErr = err
+			waitBeforeCollectionMutationRetry(attempt)
+			continue
+		}
+		if err != nil {
+			var itemErr *UpdateBatchItemError
+			if errors.As(err, &itemErr) && itemErr.Index == 0 {
+				err = itemErr.Err
+			}
+			return false, false, err
+		}
+		return matched, modified, nil
+	}
+	return false, false, collectionMutationRetryExhausted(lastErr)
+}
+
+func (c *Collection) nativeUpdateJSONMutationOnce(id []byte, mut DocumentMutation) (matched, modified, eligible bool, resultErr error) {
+	lockVector, _, err := c.prepareNativeProducerMutationLock()
+	if err != nil {
+		return false, false, true, err
+	}
+	defer lockVector.unlock()
+	tx, err := c.nativeJSON.beginPreparedPooled(c.name)
+	if err != nil {
+		return false, false, true, err
+	}
+	defer func() {
+		resultErr = errors.Join(resultErr, tx.releasePooled())
+	}()
+	g := tx.binding(c.name)
+	if g == nil ||
+		normalizedDocumentFormat(g.probe.meta.Options.DocumentFormat) != DocumentFormatJSON ||
+		g.typed != nil ||
+		g.projection != nil ||
+		len(g.templateRecords) != 0 ||
+		documentMutationMayTouchAnyIndex(&g.probe.meta, mut) {
+		return false, false, false, nil
+	}
+	var itemBuf [1]JSONMutationBatchItem
+	itemBuf[0] = JSONMutationBatchItem{DocumentID: id, Mutation: mut}
+	var resBuf [1]UpdateBatchResult
+	results, err := tx.updatePrimaryOnlyJSONMutationBatchIntoDst(c.name, itemBuf[:], resBuf[:0])
+	if err != nil {
+		return false, false, true, err
+	}
+	if len(tx.members) != 0 {
+		csCaptured, csExclusive := c.manager.enterChangeStreamCommit()
+		var csPriorDoc, csFullDoc []byte
+		if csCaptured && len(results) == 1 && results[0].Modified {
+			priorDoc, updatedDoc := g.changeStreamUpdateDocs(id)
+			csPriorDoc = bytes.Clone(priorDoc)
+			csFullDoc = bytes.Clone(updatedDoc)
+		}
+		err = tx.commitNativePlanWithJournal(false, nil, false, nil, nil, nil, nil, nil)
+		accepted := err == nil || backenddb.CommitPublicationAccepted(err) || errors.Is(err, ErrCommitAmbiguous)
+		if accepted && csCaptured && len(results) == 1 && results[0].Modified {
+			c.manager.emitChangeEventWithPrior(ChangeOpUpdate, c.name, id, csPriorDoc, csFullDoc, DocumentFormatJSON)
+		}
+		c.manager.exitChangeStreamCommit(csExclusive)
+		if err != nil {
+			return false, false, true, err
+		}
+	}
+	if len(results) != 1 {
+		return false, false, true, nil
+	}
+	return results[0].Matched, results[0].Modified, true, nil
+}
+
+// UpdateJSONMutationBatchIfNoSecondaryUniqueIndexChanges applies a batch of
+// DocumentMutation updates to a JSON collection, taking the primary-only fast
+// path when no mutated field touches any secondary/unique/text/vector index.
+func (c *Collection) UpdateJSONMutationBatchIfNoSecondaryUniqueIndexChanges(items []JSONMutationBatchItem) (results []UpdateBatchResult, complete bool, resultErr error) {
+	if c == nil {
+		return nil, false, errCollectionNil
+	}
+	if len(items) == 0 {
+		return nil, true, nil
+	}
+	if c.nativeJSON == nil {
+		fallback := make([]UpdateBatchItem, len(items))
+		for i := range items {
+			mut := items[i].Mutation
+			fallback[i] = UpdateBatchItem{
+				DocumentID: items[i].DocumentID,
+				Update: func(current []byte) ([]byte, bool, error) {
+					return applyDocumentMutationJSON(current, mut)
+				},
+			}
+		}
+		return c.UpdateBatchIfNoSecondaryUniqueIndexChanges(fallback)
+	}
+	if c.manager.isClosing() {
+		return nil, false, backenddb.ErrClosed
+	}
+	lockVector, _, err := c.prepareNativeProducerMutationLock()
+	if err != nil {
+		return nil, false, err
+	}
+	defer lockVector.unlock()
+	tx, err := c.nativeJSON.beginPreparedPooled(c.name)
+	if err != nil {
+		return nil, false, err
+	}
+	g := tx.binding(c.name)
+	primaryOnly := g != nil &&
+		normalizedDocumentFormat(g.probe.meta.Options.DocumentFormat) == DocumentFormatJSON &&
+		g.typed == nil &&
+		g.projection == nil &&
+		len(g.templateRecords) == 0 &&
+		!jsonMutationItemsMayTouchAnyIndex(&g.probe.meta, items)
+	if !primaryOnly {
+		fallback := make([]UpdateBatchItem, len(items))
+		for i := range items {
+			mut := items[i].Mutation
+			fallback[i] = UpdateBatchItem{
+				DocumentID: items[i].DocumentID,
+				Update: func(current []byte) ([]byte, bool, error) {
+					return applyDocumentMutationJSON(current, mut)
+				},
+			}
+		}
+		return c.finishPreparedNativeUpdateBatchWithJournalDst(tx, fallback, updateBatchModeNoSecondaryUniqueIndexChanges, nil, nil, nil, nil)
+	}
+	defer func() {
+		resultErr = errors.Join(resultErr, tx.releasePooled())
+	}()
+	results, err = tx.updatePrimaryOnlyJSONMutationBatchIntoDst(c.name, items, nil)
+	if err != nil {
+		return nil, false, err
+	}
+	if len(tx.members) != 0 {
+		csCaptured, csExclusive := c.manager.enterChangeStreamCommit()
+		var csDrafts []changeEventDraft
+		if csCaptured {
+			csDrafts = make([]changeEventDraft, 0, len(items))
+			for i := range items {
+				if !results[i].Modified {
+					continue
+				}
+				priorDoc, updatedDoc := g.changeStreamUpdateDocs(items[i].DocumentID)
+				csDrafts = append(csDrafts, changeEventDraft{
+					op:             ChangeOpUpdate,
+					collection:     c.name,
+					docID:          items[i].DocumentID,
+					fullDocument:   bytes.Clone(updatedDoc),
+					priorDocument:  bytes.Clone(priorDoc),
+					documentFormat: DocumentFormatJSON,
+				})
+			}
+		}
+		err = tx.commitNativePlanWithJournal(false, nil, false, nil, nil, nil, nil, nil)
+		accepted := err == nil || backenddb.CommitPublicationAccepted(err) || errors.Is(err, ErrCommitAmbiguous)
+		if accepted && len(csDrafts) > 0 {
+			c.manager.emitChangeEvents(csDrafts)
+		}
+		c.manager.exitChangeStreamCommit(csExclusive)
+		if err != nil {
+			return nil, false, err
+		}
+	}
+	return results, true, nil
 }
 
 func bsonSetFieldsMayTouchAnyIndex(meta CollectionMeta, items []BSONSetUpdateBatchItem) bool {
