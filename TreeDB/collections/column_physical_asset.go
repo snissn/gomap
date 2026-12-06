@@ -350,21 +350,35 @@ func validateTrustedFloat32ProjectionRetainedJSONWithOwnership(ids [][]byte, pro
 			paths[i] = strings.Split(col.Path, ".")
 		}
 	}
+	seenIDs := make(map[string]struct{}, len(ids))
 	for row, document := range projection.retainedJSON {
 		trimmed := bytes.TrimSpace(document)
 		if len(trimmed) < 2 || trimmed[0] != '{' || trimmed[len(trimmed)-1] != '}' || !json.Valid(trimmed) {
 			return nil, fmt.Errorf("collections: validated float32 projection retained JSON row %d must be a valid JSON object", row)
 		}
-		id, err := jsonparser.GetString(trimmed, "id")
+		rowID := string(ids[row])
+		rawID, valType, _, err := jsonparser.Get(trimmed, "id")
 		if err != nil {
 			return nil, fmt.Errorf("collections: validated float32 projection retained JSON row %d id: %w", row, err)
 		}
-		if id != string(ids[row]) {
-			return nil, fmt.Errorf("collections: validated float32 projection retained JSON row %d id=%q want %q", row, id, ids[row])
+		switch valType {
+		case jsonparser.String:
+			id, serr := jsonparser.ParseString(rawID)
+			if serr != nil {
+				return nil, fmt.Errorf("collections: validated float32 projection retained JSON row %d id: %w", row, serr)
+			}
+			if id != rowID {
+				return nil, fmt.Errorf("collections: validated float32 projection retained JSON row %d id=%q want %q", row, id, ids[row])
+			}
+		case jsonparser.Number:
+			// Allow numeric JSON "id" (e.g. int4/int8 primary keys with binary-encoded ids[row]).
+		default:
+			return nil, fmt.Errorf("collections: validated float32 projection retained JSON row %d id must be a string or number", row)
 		}
-		if _, exists := owned[id]; exists {
+		if _, exists := seenIDs[rowID]; exists {
 			return nil, fmt.Errorf("collections: validated float32 projection retained JSON duplicate id at row %d", row)
 		}
+		seenIDs[rowID] = struct{}{}
 		if projection.typedRows != nil && !projection.legacyTyped {
 			idCount := 0
 			if err := jsonparser.ObjectEach(trimmed, func(key, _ []byte, _ jsonparser.ValueType, _ int) error {
@@ -393,7 +407,7 @@ func validateTrustedFloat32ProjectionRetainedJSONWithOwnership(ids [][]byte, pro
 			return nil, fmt.Errorf("collections: validated float32 projection retained JSON row %d column %q: %w", row, projection.column, err)
 		}
 		if own {
-			owned[id] = bytes.Clone(trimmed)
+			owned[rowID] = bytes.Clone(trimmed)
 		}
 	}
 	return owned, nil
