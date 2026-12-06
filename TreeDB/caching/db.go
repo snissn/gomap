@@ -6562,7 +6562,7 @@ func (db *DB) collectValueLogLiveIDsUntilWithContextAndTimeout(ctx context.Conte
 	return live, nil
 }
 
-func (db *DB) collectPublishedRootValueLogLiveIDsUntil(ctx context.Context, p *pager.Pager, reader tree.SlabReader, published *publishedRootSet, userRootID, systemRootID uint64, maintenanceRootIDs []uint64, live map[uint32]struct{}, lastWrite int64, scanStats *valueLogLiveIDScanStats) error {
+func (db *DB) collectPublishedRootValueLogLiveIDsUntil(ctx context.Context, p *pager.Pager, reader tree.ValueLogReader, published *publishedRootSet, userRootID, systemRootID uint64, maintenanceRootIDs []uint64, live map[uint32]struct{}, lastWrite int64, scanStats *valueLogLiveIDScanStats) error {
 	if db == nil || p == nil || reader == nil || live == nil {
 		return nil
 	}

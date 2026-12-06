@@ -11,7 +11,7 @@ import (
 )
 
 type pointerViewReader struct {
-	SlabReader
+	ValueLogReader
 	leaf                                 []byte
 	reads, appends, keyReads, keyAppends int
 	destination                          *byte
@@ -19,7 +19,7 @@ type pointerViewReader struct {
 
 func (r *pointerViewReader) ReadUnsafe(p page.ValuePtr) ([]byte, error) {
 	r.reads++
-	return r.SlabReader.ReadUnsafe(p)
+	return r.ValueLogReader.ReadUnsafe(p)
 }
 
 // Decode into the active leaf scratch so value destination reuse must be separate.
@@ -39,7 +39,7 @@ func (r *pointerViewAppender) ReadUnsafeAppend(p page.ValuePtr, dst []byte) ([]b
 		return nil, errors.New("destination changed within batch")
 	}
 	r.destination = base
-	v, err := r.SlabReader.ReadUnsafe(p)
+	v, err := r.ValueLogReader.ReadUnsafe(p)
 	return append(dst, v...), err
 }
 
@@ -47,7 +47,7 @@ type pointerViewKeyReader struct{ *pointerViewAppender }
 
 func (r *pointerViewKeyReader) ReadUnsafeForKey(p page.ValuePtr, key []byte) ([]byte, error) {
 	r.keyReads++
-	return r.SlabReader.ReadUnsafe(p)
+	return r.ValueLogReader.ReadUnsafe(p)
 }
 
 type pointerViewKeyAppender struct{ *pointerViewKeyReader }
@@ -95,10 +95,10 @@ func TestTreeGetManyPointerViewReaderPriority(t *testing.T) {
 				ptrs[i] = values.Add(want[i])
 			}
 			leaf, keys := pointerViewLeaf(t, ptrs)
-			r := &pointerViewReader{SlabReader: values, leaf: leaf}
+			r := &pointerViewReader{ValueLogReader: values, leaf: leaf}
 			a := &pointerViewAppender{r}
 			kr := &pointerViewKeyReader{a}
-			var sr SlabReader = r
+			var sr ValueLogReader = r
 			switch kind {
 			case "append":
 				sr = a
@@ -177,7 +177,7 @@ func TestTreeGetManyPointerViewScratchLifetime(t *testing.T) {
 	large := values.Add(bytes.Repeat([]byte{'x'}, 2*page.PageSize))
 	small := values.Add([]byte("small"))
 	leaf, _ := pointerViewLeaf(t, []page.ValuePtr{large, small})
-	r := &pointerViewReader{SlabReader: values, leaf: leaf}
+	r := &pointerViewReader{ValueLogReader: values, leaf: leaf}
 	tr, _ := newTreeWithLeafLogRoot(t, &pointerViewAppender{r}, nil, page.LeafLogPtr{FileID: 1, Offset: 100, RecordLengthHint: page.PageSize})
 	var scratch *leafRefPageScratch
 	defer func() { putLeafRefPageScratch(scratch) }()

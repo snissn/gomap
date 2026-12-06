@@ -8,18 +8,18 @@ import (
 	"github.com/snissn/gomap/TreeDB/page"
 )
 
-type errorSlabReader struct{}
+type errorValueLogReader struct{}
 type errorPageGetter struct{}
 
 func (errorPageGetter) Get(pageID uint64) ([]byte, error) {
 	return nil, errors.New("unexpected Get call")
 }
 
-func (errorSlabReader) Read(ptr page.ValuePtr) ([]byte, error) {
+func (errorValueLogReader) Read(ptr page.ValuePtr) ([]byte, error) {
 	return nil, errors.New("unexpected Read call")
 }
 
-func (errorSlabReader) ReadUnsafe(ptr page.ValuePtr) ([]byte, error) {
+func (errorValueLogReader) ReadUnsafe(ptr page.ValuePtr) ([]byte, error) {
 	return nil, errors.New("unexpected ReadUnsafe call")
 }
 
@@ -28,7 +28,7 @@ func TestCollectLeafRefValueLogLiveIDs_RespectsCanceledContext(t *testing.T) {
 	cancel()
 	live := make(map[uint32]struct{})
 
-	err := collectLeafRefValueLogLiveIDs(ctx, errorPageGetter{}, 1, errorSlabReader{}, live)
+	err := collectLeafRefValueLogLiveIDs(ctx, errorPageGetter{}, 1, errorValueLogReader{}, live)
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("collectLeafRefValueLogLiveIDs err=%v want context.Canceled", err)
 	}

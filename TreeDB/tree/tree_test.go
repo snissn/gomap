@@ -12,7 +12,7 @@ import (
 	"github.com/snissn/gomap/TreeDB/pager"
 )
 
-func newTreeWithLeafLogRoot(t *testing.T, sr SlabReader, key []byte, ptr page.LeafLogPtr) (*Tree, func()) {
+func newTreeWithLeafLogRoot(t *testing.T, sr ValueLogReader, key []byte, ptr page.LeafLogPtr) (*Tree, func()) {
 	t.Helper()
 	dir := t.TempDir()
 	p, err := pager.Open(filepath.Join(dir, "index.db"), 65536)

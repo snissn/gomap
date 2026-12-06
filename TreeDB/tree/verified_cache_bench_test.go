@@ -58,7 +58,7 @@ func setupTwoLevelTree(b *testing.B) (*Tree, *pager.Pager) {
 	return New(p, panicValueReader{}, 0), p
 }
 
-func getNoCache(p *pager.Pager, sr SlabReader, root uint64, key []byte) ([]byte, error) {
+func getNoCache(p *pager.Pager, sr ValueLogReader, root uint64, key []byte) ([]byte, error) {
 	currID := root
 
 	for depth := 0; depth < maxTraversalDepth; depth++ {

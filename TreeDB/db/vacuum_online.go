@@ -1671,7 +1671,7 @@ func (db *DB) vacuumIndexOnlineRebuildV1(ctx context.Context, lockMaintenance bo
 			var initialFree []uint64
 			initialFree, finalSyncErr = drainVacuumLegacyFreelistPages(newAlloc, newPager.PageCount(), db.preferAppendAlloc)
 			if finalSyncErr == nil {
-				var reader tree.SlabReader
+				var reader tree.ValueLogReader
 				if db.valueLogManager != nil {
 					reader = db.valueLogManager
 				}

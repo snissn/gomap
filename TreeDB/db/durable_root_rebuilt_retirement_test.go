@@ -343,7 +343,7 @@ func TestWriteRebuiltDurableRootsV1ExcludesSuccessorReachablePages(t *testing.T)
 	}
 }
 
-func collectSlotReachablePagesForTest(t *testing.T, p *pager.Pager, reader tree.SlabReader, rec rootpublication.DurableRootRecordV1) map[uint64]struct{} {
+func collectSlotReachablePagesForTest(t *testing.T, p *pager.Pager, reader tree.ValueLogReader, rec rootpublication.DurableRootRecordV1) map[uint64]struct{} {
 	t.Helper()
 	out := make(map[uint64]struct{})
 	walk := func(rootID uint64) {

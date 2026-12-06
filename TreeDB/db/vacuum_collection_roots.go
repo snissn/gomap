@@ -160,11 +160,11 @@ func vacuumDescriptorPrefixEnd(prefix []byte) []byte {
 	return nil
 }
 
-func vacuumCollectCollectionRootDescriptors(p *pager.Pager, reader tree.SlabReader, systemRootID uint64) ([]vacuumCollectionRootDescriptor, error) {
+func vacuumCollectCollectionRootDescriptors(p *pager.Pager, reader tree.ValueLogReader, systemRootID uint64) ([]vacuumCollectionRootDescriptor, error) {
 	return vacuumCollectCollectionRootDescriptorsWithContext(context.Background(), p, reader, systemRootID)
 }
 
-func vacuumCollectCollectionRootDescriptorsWithContext(ctx context.Context, p *pager.Pager, reader tree.SlabReader, systemRootID uint64) ([]vacuumCollectionRootDescriptor, error) {
+func vacuumCollectCollectionRootDescriptorsWithContext(ctx context.Context, p *pager.Pager, reader tree.ValueLogReader, systemRootID uint64) ([]vacuumCollectionRootDescriptor, error) {
 	entries, err := vacuumCollectCollectionEntriesFromRoot(ctx, p, reader, systemRootID)
 	if err != nil {
 		return nil, err
@@ -211,7 +211,7 @@ func (db *DB) CheckPreparedCollectionRootDescriptorBudget(maxEntries int, maxByt
 	return checkCollectionRootDescriptorBudgetFromRootWithTopology(idx.pager, db.valueLogManager, root, userRoot, maxEntries, maxBytes, maxRootIDs)
 }
 
-func checkCollectionRootDescriptorBudgetFromRootWithTopology(p *pager.Pager, reader tree.SlabReader, root, userRoot uint64, maxEntries int, maxBytes int64, maxRootIDs int) error {
+func checkCollectionRootDescriptorBudgetFromRootWithTopology(p *pager.Pager, reader tree.ValueLogReader, root, userRoot uint64, maxEntries int, maxBytes int64, maxRootIDs int) error {
 	if maxEntries < 0 || maxBytes < 0 {
 		return ErrCollectionRootDescriptorBudget
 	}
@@ -288,14 +288,14 @@ func checkCollectionRootDescriptorBudgetFromRootWithTopology(p *pager.Pager, rea
 	return nil
 }
 
-func vacuumCollectCollectionEntriesFromRoot(ctx context.Context, p *pager.Pager, reader tree.SlabReader, systemRootID uint64) ([]collectionEntry, error) {
+func vacuumCollectCollectionEntriesFromRoot(ctx context.Context, p *pager.Pager, reader tree.ValueLogReader, systemRootID uint64) ([]collectionEntry, error) {
 	return vacuumCollectCollectionEntriesFromRootWithLimits(ctx, p, reader, systemRootID, -1, -1, -1)
 }
 
 // A prepared command passes its pre-WAL descriptor census here again before
 // the post-WAL collector allocates keys and root-ID slices. Ordinary callers
 // retain the unrestricted collector through the wrapper above.
-func vacuumCollectCollectionEntriesFromRootWithLimits(ctx context.Context, p *pager.Pager, reader tree.SlabReader, systemRootID uint64, maxEntries int, maxBytes int64, maxRootIDs int) ([]collectionEntry, error) {
+func vacuumCollectCollectionEntriesFromRootWithLimits(ctx context.Context, p *pager.Pager, reader tree.ValueLogReader, systemRootID uint64, maxEntries int, maxBytes int64, maxRootIDs int) ([]collectionEntry, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -651,7 +651,7 @@ func decodeCollectionRootDescriptorRootIDs(key, val []byte, allowList bool) ([]u
 	return out, nil
 }
 
-func vacuumCollectionRootDescriptorValue(reader tree.SlabReader, key []byte, val []byte, ptr page.ValuePtr, flags byte, scratch []byte) ([]byte, []byte, error) {
+func vacuumCollectionRootDescriptorValue(reader tree.ValueLogReader, key []byte, val []byte, ptr page.ValuePtr, flags byte, scratch []byte) ([]byte, []byte, error) {
 	if flags&node.FlagPointer == 0 {
 		return val, scratch, nil
 	}
@@ -682,11 +682,11 @@ func vacuumCollectionRootDescriptorValue(reader tree.SlabReader, key []byte, val
 	return resolved, scratch, nil
 }
 
-func vacuumRewriteCollectionRoots(oldPager *pager.Pager, reader tree.SlabReader, systemRootID uint64, alloc vacuumAllocator, newPager *pager.Pager) ([]vacuumCollectionRootReplacement, error) {
+func vacuumRewriteCollectionRoots(oldPager *pager.Pager, reader tree.ValueLogReader, systemRootID uint64, alloc vacuumAllocator, newPager *pager.Pager) ([]vacuumCollectionRootReplacement, error) {
 	return vacuumRewriteCollectionRootsWithOptions(oldPager, reader, systemRootID, alloc, newPager, bulk.BuildOptions{})
 }
 
-func vacuumRewriteCollectionRootsWithOptions(oldPager *pager.Pager, reader tree.SlabReader, systemRootID uint64, alloc vacuumAllocator, newPager *pager.Pager, buildOpts bulk.BuildOptions) ([]vacuumCollectionRootReplacement, error) {
+func vacuumRewriteCollectionRootsWithOptions(oldPager *pager.Pager, reader tree.ValueLogReader, systemRootID uint64, alloc vacuumAllocator, newPager *pager.Pager, buildOpts bulk.BuildOptions) ([]vacuumCollectionRootReplacement, error) {
 	descriptors, err := vacuumCollectCollectionRootDescriptors(oldPager, reader, systemRootID)
 	if err != nil || len(descriptors) == 0 {
 		return nil, err
@@ -988,7 +988,7 @@ func vacuumCollectLeafRefChildrenIfComplete(p *pager.Pager, rootID uint64) ([]va
 	return out, true, nil
 }
 
-func (db *DB) vacuumBuildSystemRoot(oldPager *pager.Pager, reader tree.SlabReader, systemRootID uint64, alloc vacuumAllocator, newPager *pager.Pager, opts bulk.BuildOptions, replacements []vacuumCollectionRootReplacement) (uint64, bool, error) {
+func (db *DB) vacuumBuildSystemRoot(oldPager *pager.Pager, reader tree.ValueLogReader, systemRootID uint64, alloc vacuumAllocator, newPager *pager.Pager, opts bulk.BuildOptions, replacements []vacuumCollectionRootReplacement) (uint64, bool, error) {
 	appendOuterLeaves := db != nil && db.systemRootUsesOuterLeaves()
 	opts.LeafPageLog = nil
 	if appendOuterLeaves {

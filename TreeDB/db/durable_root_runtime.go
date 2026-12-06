@@ -2921,7 +2921,7 @@ func writeRebuiltDurableRootsV1WithFree(dir, indexPath string, p *pager.Pager, r
 	return writeRebuiltDurableRootsV1WithFreeAndReader(dir, indexPath, p, nil, roots, initialFree)
 }
 
-func writeRebuiltDurableRootsV1WithFreeAndReader(dir, indexPath string, p *pager.Pager, reader tree.SlabReader, roots []rebuiltDurableRootV1, initialFree []uint64) error {
+func writeRebuiltDurableRootsV1WithFreeAndReader(dir, indexPath string, p *pager.Pager, reader tree.ValueLogReader, roots []rebuiltDurableRootV1, initialFree []uint64) error {
 	if len(roots) != 2 || roots[0].meta.CommitSeq == 0 || roots[1].meta.CommitSeq <= roots[0].meta.CommitSeq {
 		return errors.New("invalid rebuilt durable-root pair")
 	}
@@ -2962,7 +2962,7 @@ func writeRebuiltDurableRootsV1WithFreeAndReader(dir, indexPath string, p *pager
 // tree.WalkPages.
 func collectRebuiltSuccessorReachablePagesV1(
 	p *pager.Pager,
-	reader tree.SlabReader,
+	reader tree.ValueLogReader,
 	meta page.MetaPageBody,
 	directory rootpublication.DependencyDirectoryRefV2,
 ) (map[uint64]struct{}, error) {
@@ -3006,7 +3006,7 @@ func collectRebuiltSuccessorReachablePagesV1(
 	return reachable, nil
 }
 
-func appendRebuiltDurableRootV1(dir, indexPath string, p *pager.Pager, reader tree.SlabReader, current durableRootSelectionV1, older rebuiltDurableRootV1, next rebuiltDurableRootV1) error {
+func appendRebuiltDurableRootV1(dir, indexPath string, p *pager.Pager, reader tree.ValueLogReader, current durableRootSelectionV1, older rebuiltDurableRootV1, next rebuiltDurableRootV1) error {
 	meta := next.meta
 	if p == nil || current.Record.CommitSeq == 0 || meta.CommitSeq <= current.Record.CommitSeq ||
 		meta.UserRootPageID < 2 || meta.SystemRootPageID < 2 ||

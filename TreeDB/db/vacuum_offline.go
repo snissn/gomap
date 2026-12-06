@@ -427,7 +427,7 @@ func vacuumIndexOffline(opts Options, fail vacuumFailpoint) (retErr error) {
 	return nil
 }
 
-func vacuumOutputHasLeafLogRefs(p *pager.Pager, reader tree.SlabReader, userRoot, systemRoot uint64) (bool, error) {
+func vacuumOutputHasLeafLogRefs(p *pager.Pager, reader tree.ValueLogReader, userRoot, systemRoot uint64) (bool, error) {
 	for _, rootID := range []uint64{userRoot, systemRoot} {
 		hasRefs, err := vacuumTreeHasLeafLogRefs(p, rootID)
 		if err != nil || hasRefs {
@@ -605,7 +605,7 @@ func removeLeafGenerationResetPendingAfterOfflineVacuum(dir string) error {
 	return nil
 }
 
-func recoverLeafGenerationResetAfterOfflineVacuum(dir string, p *pager.Pager, reader tree.SlabReader, userRoot, systemRoot, commitSeq uint64, beforeReset func() error, evictSegment func(uint32) error) (bool, error) {
+func recoverLeafGenerationResetAfterOfflineVacuum(dir string, p *pager.Pager, reader tree.ValueLogReader, userRoot, systemRoot, commitSeq uint64, beforeReset func() error, evictSegment func(uint32) error) (bool, error) {
 	markerPath := leafGenerationResetPendingAfterOfflineVacuumPath(dir)
 	if _, err := os.Stat(markerPath); err != nil {
 		if os.IsNotExist(err) {
