@@ -3278,10 +3278,14 @@ func openWithLock(opts Options, lock *lockfile.Lock, nativeSemanticOwner bool) (
 			}
 			preferExt4Stream = cfg.RelaxedStandaloneWALStream
 		}
+		segmentTargetBytes := opts.CommandWALSegmentTargetBytes
+		if opts.WALMaxSegmentBytes > 0 && (segmentTargetBytes <= 0 || opts.WALMaxSegmentBytes < segmentTargetBytes) {
+			segmentTargetBytes = opts.WALMaxSegmentBytes
+		}
 		commandJournalOpts := commitlog.CommandJournalOptions{
 			PreferExt4Stream:                preferExt4Stream,
-			MaxSegmentSize:                  opts.WALMaxSegmentBytes,
-			SegmentTargetBytes:              opts.CommandWALSegmentTargetBytes,
+			MaxSegmentSize:                  commitlog.EffectiveMaxFrameSize(opts.WALMaxSegmentBytes),
+			SegmentTargetBytes:              segmentTargetBytes,
 			BufferSize:                      commandWALWriterBufferSize,
 			DeferredCommandBufferSize:       commandWALDeferredPointBufferSize,
 			DeferredCommandBufferRetainSize: commandWALDeferredPointBufferRetainSize,

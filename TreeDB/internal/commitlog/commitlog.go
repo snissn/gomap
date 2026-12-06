@@ -101,3 +101,23 @@ type Options struct {
 	// hot-path CPU overhead for minimal disk savings.
 	Compress bool
 }
+
+// DefaultMaxSegmentSize is the default per-frame safety cap (64 MiB).
+const DefaultMaxSegmentSize = defaultMaxSegmentSize
+
+// EffectiveMaxFrameSize returns the per-frame safety cap for a caller-supplied
+// WALMaxSegmentBytes segment target. When a positive WALMaxSegmentBytes is
+// smaller than DefaultMaxSegmentSize, single batches/frames up to
+// DefaultMaxSegmentSize are still permitted (written to a fresh segment and
+// rotated immediately after) instead of failing with ErrRecordTooLarge.
+const minSoftWALSegmentTargetBytes = 64 << 10
+
+func EffectiveMaxFrameSize(walMaxSegmentBytes int64) int64 {
+	if walMaxSegmentBytes <= 0 {
+		return walMaxSegmentBytes
+	}
+	if walMaxSegmentBytes >= minSoftWALSegmentTargetBytes && walMaxSegmentBytes < defaultMaxSegmentSize {
+		return defaultMaxSegmentSize
+	}
+	return walMaxSegmentBytes
+}

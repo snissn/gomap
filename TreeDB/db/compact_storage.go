@@ -809,6 +809,8 @@ func (db *DB) compactStorageWithOwner(ctx context.Context, opts CompactStorageOp
 	if err != nil {
 		return stats, err
 	}
+	initialValueLogGCEligible := stats.ValueLogGC.SegmentsEligible
+	initialAuditStateToken, initialAuditStateOK := db.StateToken()
 	initialIndexDebt, err := db.compactStorageIndexVacuumDebt(ctx, opts)
 	if err != nil {
 		return stats, err
@@ -850,40 +852,89 @@ func (db *DB) compactStorageWithOwner(ctx context.Context, opts CompactStorageOp
 		}
 	}
 
-	if err := db.runCompactStoragePhase(&stats, "value-log-rewrite", func() error {
-		protectedPaths := compactStorageOnlineRewriteProtectedPaths(opts)
-		protectedRootIDs, protectedSystemRootIDs := db.compactStorageLeafGenerationProtectedRootIDPair(opts)
-		rewriteOpts := compactStorageRewritePlanOptions(opts, protectedPaths)
-		rewriteOpts.LeafGenerationProtectedRootIDs = protectedRootIDs
-		rewriteOpts.LeafGenerationProtectedSystemRootIDs = protectedSystemRootIDs
-		rewriteOpts.BatchSize = opts.ValueLogRewriteBatchSize
-		rewriteOpts.SyncEachBatch = opts.SyncEachPhase
-		rewriteOpts.MaxSegmentBytes = opts.ValueLogRewriteMaxSegmentBytes
-		rewriteOpts.LocalityPolicy = ValueLogRewriteLocalityGrouped
-		rewriteOpts.ReserveRIDs = opts.ReserveRIDs
-		rewrite, err := db.valueLogRewriteOnlineWithOwner(ctx, rewriteOpts, !maintenanceLocked, owner)
-		stats.ValueLogRewrite = rewrite
-		return err
-	}); err != nil {
-		return stats, err
+	initialStateUnchanged := func() bool {
+		if !initialAuditStateOK {
+			return false
+		}
+		cur, ok := db.StateToken()
+		return ok && cur == initialAuditStateToken
 	}
-	if err := db.runCompactStoragePhase(&stats, "checkpoint-after-value-log-rewrite", func() error {
-		return db.checkpoint(maintenanceLocked)
-	}); err != nil {
-		return stats, err
+	skipValueLogRewrite := initialDebt.ValueLogRewriteSegments == 0 && initialDebt.ValueLogRewriteBytes == 0 && initialStateUnchanged()
+	if skipValueLogRewrite {
+		if err := db.runCompactStoragePhase(&stats, "value-log-rewrite", func() error { return nil }); err != nil {
+			return stats, err
+		}
+		if len(stats.Phases) > 0 {
+			stats.Phases[len(stats.Phases)-1].Skipped = true
+			stats.Phases[len(stats.Phases)-1].SkipReason = "no eligible value-log segments"
+		}
+		if err := db.runCompactStoragePhase(&stats, "checkpoint-after-value-log-rewrite", func() error { return nil }); err != nil {
+			return stats, err
+		}
+		if len(stats.Phases) > 0 {
+			stats.Phases[len(stats.Phases)-1].Skipped = true
+			stats.Phases[len(stats.Phases)-1].SkipReason = "value-log-rewrite skipped"
+		}
+	} else {
+		if err := db.runCompactStoragePhase(&stats, "value-log-rewrite", func() error {
+			protectedPaths := compactStorageOnlineRewriteProtectedPaths(opts)
+			protectedRootIDs, protectedSystemRootIDs := db.compactStorageLeafGenerationProtectedRootIDPair(opts)
+			rewriteOpts := compactStorageRewritePlanOptions(opts, protectedPaths)
+			rewriteOpts.LeafGenerationProtectedRootIDs = protectedRootIDs
+			rewriteOpts.LeafGenerationProtectedSystemRootIDs = protectedSystemRootIDs
+			rewriteOpts.BatchSize = opts.ValueLogRewriteBatchSize
+			rewriteOpts.SyncEachBatch = opts.SyncEachPhase
+			rewriteOpts.MaxSegmentBytes = opts.ValueLogRewriteMaxSegmentBytes
+			rewriteOpts.LocalityPolicy = ValueLogRewriteLocalityGrouped
+			rewriteOpts.ReserveRIDs = opts.ReserveRIDs
+			rewrite, err := db.valueLogRewriteOnlineWithOwner(ctx, rewriteOpts, !maintenanceLocked, owner)
+			stats.ValueLogRewrite = rewrite
+			return err
+		}); err != nil {
+			return stats, err
+		}
+		if err := db.runCompactStoragePhase(&stats, "checkpoint-after-value-log-rewrite", func() error {
+			if stats.ValueLogRewrite.RecordsCopied == 0 && stats.ValueLogRewrite.SourceSegmentsUnreferenced == 0 {
+				return nil
+			}
+			return db.checkpoint(maintenanceLocked)
+		}); err != nil {
+			return stats, err
+		}
 	}
 
-	if err := db.runCompactStorageReclamationPhase(&stats, "value-log-gc", func() error {
-		gc, err := db.valueLogGC(ctx, ValueLogGCOptions{ProtectedPaths: compactStorageValueLogProtectedPaths(opts)}, !maintenanceLocked)
-		stats.ValueLogGC = gc
-		return err
-	}); err != nil {
-		return stats, err
-	}
-	if err := db.runCompactStoragePhase(&stats, "checkpoint-after-value-log-gc", func() error {
-		return db.checkpoint(maintenanceLocked)
-	}); err != nil {
-		return stats, err
+	skipValueLogGC := initialValueLogGCEligible == 0 && stats.ValueLogRewrite.RecordsCopied == 0 && len(stats.ValueLogRewrite.SourceFileIDsUnreferenced) == 0 && initialStateUnchanged()
+	if skipValueLogGC {
+		if err := db.runCompactStoragePhase(&stats, "value-log-gc", func() error { return nil }); err != nil {
+			return stats, err
+		}
+		if len(stats.Phases) > 0 {
+			stats.Phases[len(stats.Phases)-1].Skipped = true
+			stats.Phases[len(stats.Phases)-1].SkipReason = "no eligible value-log segments"
+		}
+		if err := db.runCompactStoragePhase(&stats, "checkpoint-after-value-log-gc", func() error { return nil }); err != nil {
+			return stats, err
+		}
+		if len(stats.Phases) > 0 {
+			stats.Phases[len(stats.Phases)-1].Skipped = true
+			stats.Phases[len(stats.Phases)-1].SkipReason = "value-log-gc skipped"
+		}
+	} else {
+		if err := db.runCompactStorageReclamationPhase(&stats, "value-log-gc", func() error {
+			gc, err := db.valueLogGC(ctx, ValueLogGCOptions{ProtectedPaths: compactStorageValueLogProtectedPaths(opts)}, !maintenanceLocked)
+			stats.ValueLogGC = gc
+			return err
+		}); err != nil {
+			return stats, err
+		}
+		if err := db.runCompactStoragePhase(&stats, "checkpoint-after-value-log-gc", func() error {
+			if stats.ValueLogGC.SegmentsDeleted == 0 && stats.ValueLogGC.SegmentsPending == 0 {
+				return nil
+			}
+			return db.checkpoint(maintenanceLocked)
+		}); err != nil {
+			return stats, err
+		}
 	}
 
 	// Leaf-pack/GC can make pre-compact leaf generations unreachable before

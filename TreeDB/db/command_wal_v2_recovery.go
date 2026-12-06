@@ -58,7 +58,7 @@ func readCommandWALV2PhysicalFrames(segments []logSegment, appliedLSN uint64, ma
 		if !isCommandWALLaneSegment(segment) {
 			return nil, commitlog.ErrCommandWALLegacyPayload
 		}
-		reader, err := commitlog.NewReaderWithOptions(segment.path, commitlog.Options{MaxSegmentSize: maxSegmentBytes})
+		reader, err := commitlog.NewReaderWithOptions(segment.path, commitlog.Options{MaxSegmentSize: commitlog.EffectiveMaxFrameSize(maxSegmentBytes)})
 		if err != nil {
 			return nil, err
 		}

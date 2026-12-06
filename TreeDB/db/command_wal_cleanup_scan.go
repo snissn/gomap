@@ -235,7 +235,7 @@ func (db *DB) StartCommandWALClosedSegmentPreScan() *CommandWALClosedSegmentPreS
 			if !pre.fixed {
 				readBuffer = new(commitlog.CleanupReadBuffer)
 			}
-			r, err := readBuffer.Open(entry.file, commitlog.Options{MaxSegmentSize: maxSegmentBytes})
+			r, err := readBuffer.Open(entry.file, commitlog.Options{MaxSegmentSize: commitlog.EffectiveMaxFrameSize(maxSegmentBytes)})
 			if err != nil {
 				entry.err = err
 				return

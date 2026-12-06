@@ -507,7 +507,7 @@ func summarizeCommandWALStats(dir string, maxSegmentBytes int64) (commandWALStat
 }
 
 func summarizeCommandWALSegment(path string, maxSegmentBytes int64, allowTerminalTail bool) (typed bool, frames uint64, maxLSN uint64, err error) {
-	reader, err := commitlog.NewReaderWithOptions(path, commitlog.Options{MaxSegmentSize: maxSegmentBytes})
+	reader, err := commitlog.NewReaderWithOptions(path, commitlog.Options{MaxSegmentSize: commitlog.EffectiveMaxFrameSize(maxSegmentBytes)})
 	if err != nil {
 		return false, 0, 0, err
 	}

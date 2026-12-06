@@ -281,7 +281,7 @@ func legacyCachedRedoJournalReplaySegments(db *DB, segments []logSegment, maxSeg
 }
 
 func segmentHasReplayableLegacyBatch(seg logSegment, maxSegmentBytes int64) (bool, error) {
-	r, err := commitlog.NewReaderWithOptions(seg.path, commitlog.Options{MaxSegmentSize: maxSegmentBytes})
+	r, err := commitlog.NewReaderWithOptions(seg.path, commitlog.Options{MaxSegmentSize: commitlog.EffectiveMaxFrameSize(maxSegmentBytes)})
 	if err != nil {
 		return false, err
 	}
@@ -590,7 +590,7 @@ func readCommandWALReplayFrames(segments []logSegment, appliedLSN uint64, maxSeg
 			return nil, commitlog.ErrCommandWALLegacyPayload
 		}
 		active := seg.seq == activeByLane[seg.lane]
-		reader, err := commitlog.NewReaderWithOptions(seg.path, commitlog.Options{MaxSegmentSize: maxSegmentBytes})
+		reader, err := commitlog.NewReaderWithOptions(seg.path, commitlog.Options{MaxSegmentSize: commitlog.EffectiveMaxFrameSize(maxSegmentBytes)})
 		if err != nil {
 			return nil, err
 		}
@@ -642,7 +642,7 @@ func commandWALLaneActiveHasTerminalTail(segments []logSegment, lane int, maxSeg
 		if seg.valueLog || seg.lane != lane || seg.seq != activeSeq || !isCommandWALLaneSegment(seg) {
 			continue
 		}
-		reader, err := commitlog.NewReaderWithOptions(seg.path, commitlog.Options{MaxSegmentSize: maxSegmentBytes})
+		reader, err := commitlog.NewReaderWithOptions(seg.path, commitlog.Options{MaxSegmentSize: commitlog.EffectiveMaxFrameSize(maxSegmentBytes)})
 		if err != nil {
 			return false, err
 		}
@@ -933,7 +933,7 @@ func replayCommitLogSegments(db *DB, segments []logSegment, ridMap map[uint64]pa
 		if segment.valueLog {
 			continue
 		}
-		reader, err := commitlog.NewReaderWithOptions(segment.path, commitlog.Options{MaxSegmentSize: maxSegmentBytes})
+		reader, err := commitlog.NewReaderWithOptions(segment.path, commitlog.Options{MaxSegmentSize: commitlog.EffectiveMaxFrameSize(maxSegmentBytes)})
 		if err != nil {
 			return err
 		}

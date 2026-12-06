@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sync"
 	"time"
 
@@ -22,6 +23,7 @@ import (
 	"github.com/snissn/gomap/TreeDB/node"
 	"github.com/snissn/gomap/TreeDB/page"
 	"github.com/snissn/gomap/TreeDB/pager"
+	"github.com/snissn/gomap/TreeDB/template"
 	"github.com/snissn/gomap/TreeDB/tree"
 	"github.com/snissn/gomap/TreeDB/zipper"
 )
@@ -193,8 +195,12 @@ type leafRefRewriteCtx struct {
 	pager             *pager.Pager
 	leafReader        tree.SlabReader
 	leafToer          unsafeToReader
-	privateLeafReader *valuelog.Manager
-	leafScratch       []byte
+	privateLeafReader  *valuelog.Manager
+	leafScratch        []byte
+	leafBatchValuePtrs []page.ValuePtr
+	leafBatchArena     []byte
+	leafBatchPages     [][]byte
+	leafFramePreparers []*valuelog.FramePreparer
 	alloc             interface {
 		Alloc(hint uint64) (uint64, error)
 	}
@@ -722,32 +728,254 @@ func (c *leafRefRewriteCtx) rewriteLeafRef(ptr page.LeafLogPtr) (page.ChildRef, 
 	return next, true, nil
 }
 
+func (c *leafRefRewriteCtx) readLeafPagesBatch(ptrs []page.LeafLogPtr) ([][]byte, error) {
+	if len(ptrs) == 0 {
+		return nil, nil
+	}
+	bytesNeeded := len(ptrs) * page.PageSize
+	if cap(c.leafBatchArena) < bytesNeeded {
+		c.leafBatchArena = make([]byte, bytesNeeded)
+	} else {
+		c.leafBatchArena = c.leafBatchArena[:bytesNeeded]
+	}
+	if cap(c.leafBatchPages) < len(ptrs) {
+		c.leafBatchPages = make([][]byte, len(ptrs))
+	} else {
+		c.leafBatchPages = c.leafBatchPages[:len(ptrs)]
+	}
+	if cap(c.leafBatchValuePtrs) < len(ptrs) {
+		c.leafBatchValuePtrs = make([]page.ValuePtr, len(ptrs))
+	} else {
+		c.leafBatchValuePtrs = c.leafBatchValuePtrs[:len(ptrs)]
+	}
+	for i, ptr := range ptrs {
+		c.leafBatchValuePtrs[i] = ptr.ValuePtr()
+		start := i * page.PageSize
+		c.leafBatchPages[i] = c.leafBatchArena[start : start : start+page.PageSize]
+	}
+
+	if c.privateLeafReader != nil {
+		allPrivate := true
+		for _, vp := range c.leafBatchValuePtrs {
+			if !c.privateLeafReader.HasSegment(vp.FileID) {
+				allPrivate = false
+				break
+			}
+		}
+		if allPrivate {
+			return c.privateLeafReader.ReadUnsafeAppendBatch(c.leafBatchValuePtrs, c.leafBatchPages)
+		}
+	} else if batcher, ok := c.leafReader.(unsafeAppendBatchReader); ok {
+		return batcher.ReadUnsafeAppendBatch(c.leafBatchValuePtrs, c.leafBatchPages)
+	}
+
+	for i, vp := range c.leafBatchValuePtrs {
+		leafPage, err := c.readLeafPage(vp)
+		if err != nil {
+			return nil, err
+		}
+		c.leafBatchPages[i] = append(c.leafBatchPages[i][:0], leafPage...)
+	}
+	return c.leafBatchPages, nil
+}
+
+func (c *leafRefRewriteCtx) ensureLeafFramePreparers(n int) []*valuelog.FramePreparer {
+	for len(c.leafFramePreparers) < n {
+		c.leafFramePreparers = append(c.leafFramePreparers, c.writer.newLeafFramePreparer())
+	}
+	return c.leafFramePreparers[:n]
+}
+
 func (c *leafRefRewriteCtx) rewriteLeafRefBatch(ptrs []page.LeafLogPtr) ([]page.ChildRef, error) {
 	if len(ptrs) == 0 {
 		return nil, nil
 	}
+	k := c.leafFrameK
+	if k <= 0 {
+		k = 1
+	}
+	if k > valuelog.MaxFrameK {
+		k = valuelog.MaxFrameK
+	}
+	numFrames := (len(ptrs) + k - 1) / k
+	workers := runtime.GOMAXPROCS(0)
+	if workers > 8 {
+		workers = 8
+	}
+	if workers > numFrames {
+		workers = numFrames
+	}
+	canParallelEncode := workers > 1 &&
+		c.writer != nil &&
+		c.ridAlloc != nil &&
+		c.writer.leafDir != "" &&
+		(c.writer.templateStore == nil || c.writer.templateMode == template.TemplateOff) &&
+		k <= rewriteLeafLogBatchMaxK &&
+		(c.maxCopiedBytes == 0 || c.copiedBytes+int64(len(ptrs)*page.PageSize) <= c.maxCopiedBytes)
+
+	if canParallelEncode {
+		if c.ctx != nil {
+			if err := c.ctx.Err(); err != nil {
+				return nil, err
+			}
+		}
+		canParallelRead := c.leafToer != nil && (c.privateLeafReader == nil || func() bool {
+			for _, ptr := range ptrs {
+				if c.privateLeafReader.HasSegment(ptr.FileID) {
+					return false
+				}
+			}
+			return true
+		}())
+		var allPages [][]byte
+		if !canParallelRead {
+			var err error
+			allPages, err = c.readLeafPagesBatch(ptrs)
+			if err != nil {
+				return nil, err
+			}
+		}
+		startRID, err := c.ridAlloc.Reserve(len(ptrs))
+		if err != nil {
+			return nil, err
+		}
+		useCompact := c.writer.leafPagesUseCompactPayload()
+		baseUseDict := c.writer.blockCompression && c.writer.leafDictID != 0 && len(c.writer.leafDict) > 0
+		leafDictID := c.writer.leafDictID
+		leafDict := c.writer.leafDict
+		preparers := c.ensureLeafFramePreparers(workers)
+
+		type encodedFrame struct {
+			body  []byte
+			start int
+			count int
+			err   error
+		}
+		frames := make([]encodedFrame, numFrames)
+		var wg sync.WaitGroup
+		for wi := 0; wi < workers; wi++ {
+			fStart := numFrames * wi / workers
+			fEnd := numFrames * (wi + 1) / workers
+			if fStart >= fEnd {
+				continue
+			}
+			wg.Add(1)
+			go func(workerIdx, fromFrame, toFrame int) {
+				defer wg.Done()
+				fp := preparers[workerIdx]
+				records := make([]valuelog.Record, k)
+				var compactArena []byte
+				var pageArena []byte
+				if canParallelRead {
+					pageArena = make([]byte, k*page.PageSize)
+				}
+				for fi := fromFrame; fi < toFrame; fi++ {
+					pStart := fi * k
+					pEnd := pStart + k
+					if pEnd > len(ptrs) {
+						pEnd = len(ptrs)
+					}
+					frameLen := pEnd - pStart
+					compactArena = compactArena[:0]
+					dictID := uint64(0)
+					var dict []byte
+					useDict := baseUseDict
+					if useDict {
+						dictID = leafDictID
+						dict = leafDict
+					}
+					var prepErr error
+					for j := 0; j < frameLen; j++ {
+						var encodedLeafPage []byte
+						if canParallelRead {
+							slot := pageArena[j*page.PageSize : j*page.PageSize : (j+1)*page.PageSize]
+							encodedLeafPage, _, prepErr = c.leafToer.ReadUnsafeTo(ptrs[pStart+j].ValuePtr(), slot)
+							if prepErr != nil {
+								break
+							}
+						} else {
+							encodedLeafPage = allPages[pStart+j]
+						}
+						if len(encodedLeafPage) != page.PageSize {
+							prepErr = fmt.Errorf("vlog-rewrite: leaf page %d has invalid size: got=%dB want=%dB", pStart+j, len(encodedLeafPage), page.PageSize)
+							break
+						}
+						if useCompact {
+							compactArena, encodedLeafPage, _, prepErr = valuelog.MaybeAppendCompactLeafLogPayloadTo(compactArena, encodedLeafPage)
+							if prepErr != nil {
+								break
+							}
+						}
+						if useDict && !rewriteAllowDictForSmallPayload(encodedLeafPage) {
+							useDict = false
+							dictID = 0
+							dict = nil
+						}
+						records[j] = valuelog.Record{
+							RID:   startRID + uint64(pStart+j),
+							Value: encodedLeafPage,
+						}
+					}
+					if prepErr != nil {
+						frames[fi].err = prepErr
+						return
+					}
+					body, _, encErr := fp.PrepareFrameInto(nil, dictID, dict, records[:frameLen])
+					if encErr != nil {
+						frames[fi].err = encErr
+						return
+					}
+					frames[fi] = encodedFrame{
+						body:  body,
+						start: pStart,
+						count: frameLen,
+					}
+				}
+			}(wi, fStart, fEnd)
+		}
+		wg.Wait()
+		for fi := range frames {
+			if frames[fi].err != nil {
+				return nil, frames[fi].err
+			}
+		}
+		out := make([]page.ChildRef, len(ptrs))
+		for fi := range frames {
+			fr := &frames[fi]
+			newPtrs, err := c.writer.appendEncodedLeafFrame(fr.body, fr.count)
+			if err != nil {
+				return nil, err
+			}
+			c.copied += fr.count
+			c.copiedBytes += int64(fr.count * page.PageSize)
+			c.leafFrames++
+			if fr.count > c.maxLeafFrameK {
+				c.maxLeafFrameK = fr.count
+			}
+			for i, newPtr := range newPtrs {
+				ref := page.LeafLogChildRef(newPtr)
+				oldPtr := ptrs[fr.start+i]
+				if err := c.noteSourceLeafMoved(oldPtr); err != nil {
+					return nil, err
+				}
+				c.storeLeafPtrRemap(oldPtr, ref)
+				out[fr.start+i] = ref
+			}
+		}
+		return out, nil
+	}
+
+	allPages, err := c.readLeafPagesBatch(ptrs)
+	if err != nil {
+		return nil, err
+	}
 	out := make([]page.ChildRef, len(ptrs))
 	for start := 0; start < len(ptrs); {
-		k := c.leafFrameK
-		if k <= 0 {
-			k = 1
-		}
-		if k > valuelog.MaxFrameK {
-			k = valuelog.MaxFrameK
-		}
 		end := start + k
 		if end > len(ptrs) {
 			end = len(ptrs)
 		}
-		pages := make([][]byte, end-start)
-		for i := start; i < end; i++ {
-			leafPage, err := c.readLeafPage(ptrs[i].ValuePtr())
-			if err != nil {
-				return nil, err
-			}
-			pages[i-start] = append([]byte(nil), leafPage...)
-		}
-		newPtrs, err := c.appendLeafPages(pages)
+		newPtrs, err := c.appendLeafPages(allPages[start:end])
 		if err != nil {
 			return nil, err
 		}
@@ -976,7 +1204,11 @@ func (c *leafRefRewriteCtx) rewriteNode(id uint64) (uint64, bool, error) {
 				if k > valuelog.MaxFrameK {
 					k = valuelog.MaxFrameK
 				}
-				if len(pending) >= k {
+				batchCap := k
+				if runtime.GOMAXPROCS(0) > 1 && (c.maxCopiedBytes == 0 || c.copiedBytes+int64(k*8*page.PageSize) <= c.maxCopiedBytes) {
+					batchCap = k * 8
+				}
+				if len(pending) >= batchCap {
 					if err := flushPending(); err != nil {
 						return id, false, err
 					}

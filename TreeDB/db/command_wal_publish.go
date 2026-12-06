@@ -793,7 +793,7 @@ func scanCommandWALSegmentWithOptions(path string, maxSegmentBytes int64, allowT
 	// payloads. TODO(command-wal): cache validated per-segment min/max LSN
 	// summaries once the cleanup manifest/catalog is introduced so restart
 	// does not rescan old covered typed bytes.
-	r, err := commitlog.NewReaderWithOptions(path, commitlog.Options{MaxSegmentSize: maxSegmentBytes})
+	r, err := commitlog.NewReaderWithOptions(path, commitlog.Options{MaxSegmentSize: commitlog.EffectiveMaxFrameSize(maxSegmentBytes)})
 	if err != nil {
 		return commandWALSegmentScanResult{}, err
 	}
@@ -802,7 +802,7 @@ func scanCommandWALSegmentWithOptions(path string, maxSegmentBytes int64, allowT
 }
 
 func scanCommandWALSegmentFileWithOptions(file *os.File, maxSegmentBytes int64, allowTerminalTail bool, opts commandWALSegmentScanOptions) (commandWALSegmentScanResult, error) {
-	r, err := commitlog.NewReaderFromFileWithOptions(file, commitlog.Options{MaxSegmentSize: maxSegmentBytes})
+	r, err := commitlog.NewReaderFromFileWithOptions(file, commitlog.Options{MaxSegmentSize: commitlog.EffectiveMaxFrameSize(maxSegmentBytes)})
 	if err != nil {
 		return commandWALSegmentScanResult{}, err
 	}
@@ -1001,7 +1001,7 @@ func (s *commandWALCleanupScan) scanFile(seg logSegment, file *os.File, active b
 	if active {
 		readBuffer = nil
 	}
-	r, err := readBuffer.Open(file, commitlog.Options{MaxSegmentSize: s.maxSegmentBytes})
+	r, err := readBuffer.Open(file, commitlog.Options{MaxSegmentSize: commitlog.EffectiveMaxFrameSize(s.maxSegmentBytes)})
 	if err != nil {
 		s.hardErr = errors.Join(s.hardErr, fmt.Errorf("open reader for command WAL segment %s: %w", filepath.Base(seg.path), err))
 		return false

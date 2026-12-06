@@ -748,6 +748,16 @@ func (j *CommandJournal) stableRotationFailStopErrorLocked() error {
 	return nil
 }
 
+func (j *CommandJournal) maybeRotateAfterOversizedFrameLocked(syncCurrent bool) error {
+	if j == nil || j.writer == nil || j.segmentTargetBytes <= 0 {
+		return nil
+	}
+	if j.writer.ActiveBytes() > j.segmentTargetBytes {
+		return j.rotateActiveSegmentLocked(syncCurrent)
+	}
+	return nil
+}
+
 func (j *CommandJournal) rotateActiveSegmentLocked(syncCurrent bool) error {
 	return j.rotateActiveSegmentLockedObserved(syncCurrent, false)
 }
