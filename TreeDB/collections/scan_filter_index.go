@@ -298,7 +298,7 @@ func (c *Collection) scanDocumentsByIndexPlan(
 	}
 	rangeOpts.Limit = scanCap
 	reachedLimit := false
-	scanTruncated, err := c.ScanBorrowedDocumentsByIndexRange(idx.Name, rangeOpts, func(rec BorrowedDocumentRecord) (bool, error) {
+	scanTruncated, _, err := c.scanDocumentsByIndexRange(idx.Name, rangeOpts, func(rec BorrowedDocumentRecord) (bool, error) {
 		if err := ctx.Err(); err != nil {
 			return false, err
 		}

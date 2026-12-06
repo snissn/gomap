@@ -967,7 +967,7 @@ func (c *Collection) buildRLSAllowedDocIDSet(ctx context.Context, p Principal, p
 		tenantField := policy.EffectiveTenantField()
 		meta := c.MetaView()
 		for _, idx := range meta.Indexes {
-			if idx.PartialFilter != nil || idx.Sparse || idx.MultiKey || len(idx.Components) > 1 {
+			if idx.PartialFilter != nil || idx.Sparse || shouldDedupeIndexDocumentIDs(idx, meta.Options) || len(idx.Components) > 1 {
 				continue
 			}
 			firstField := idx.Field
