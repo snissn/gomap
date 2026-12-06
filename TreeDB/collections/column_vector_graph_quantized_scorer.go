@@ -2084,15 +2084,15 @@ func (s *columnVectorGraphHalfPrecisionQuantizedScorer) scoreSingleWords(row []u
 	var score float64
 	if s.metric == VectorMetricL2 {
 		if s.isBFloat16 {
-			score = -vectorops.L2SquaredBFloat16Float32(row, s.query)
+			score = -vectorops.L2SquaredBFloat16Float32Fast(row, s.query)
 		} else {
-			score = -vectorops.L2SquaredFloat16Float32(row, s.query)
+			score = -vectorops.L2SquaredFloat16Float32Fast(row, s.query)
 		}
 	} else {
 		if s.isBFloat16 {
-			score = vectorops.DotBFloat16Float32(row, s.query)
+			score = vectorops.DotBFloat16Float32Fast(row, s.query)
 		} else {
-			score = vectorops.DotFloat16Float32(row, s.query)
+			score = vectorops.DotFloat16Float32Fast(row, s.query)
 		}
 	}
 	if math.IsNaN(score) || math.IsInf(score, 0) {
@@ -2105,17 +2105,17 @@ func (s *columnVectorGraphHalfPrecisionQuantizedScorer) scoreBatch4Words(r0, r1,
 	var out [4]float64
 	if s.metric == VectorMetricL2 {
 		if s.isBFloat16 {
-			d := vectorops.L2SquaredBFloat16Float32Batch4(r0, r1, r2, r3, s.query)
+			d := vectorops.L2SquaredBFloat16Float32Batch4Fast(r0, r1, r2, r3, s.query)
 			out = [4]float64{-d[0], -d[1], -d[2], -d[3]}
 		} else {
-			d := vectorops.L2SquaredFloat16Float32Batch4(r0, r1, r2, r3, s.query)
+			d := vectorops.L2SquaredFloat16Float32Batch4Fast(r0, r1, r2, r3, s.query)
 			out = [4]float64{-d[0], -d[1], -d[2], -d[3]}
 		}
 	} else {
 		if s.isBFloat16 {
-			out = vectorops.DotBFloat16Float32Batch4(r0, r1, r2, r3, s.query)
+			out = vectorops.DotBFloat16Float32Batch4Fast(r0, r1, r2, r3, s.query)
 		} else {
-			out = vectorops.DotFloat16Float32Batch4(r0, r1, r2, r3, s.query)
+			out = vectorops.DotFloat16Float32Batch4Fast(r0, r1, r2, r3, s.query)
 		}
 	}
 	for i := range out {

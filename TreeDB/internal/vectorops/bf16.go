@@ -78,6 +78,61 @@ func L2SquaredBFloat16Float32Batch4(a0, a1, a2, a3 []uint16, b []float32) [4]flo
 	return l2SquaredBFloat16Float32Batch4(a0, a1, a2, a3, b)
 }
 
+// DotBFloat16Float32Fast computes the dot product of a bfloat16 vector a and
+// an IEEE-754 float32 vector b using 8-wide FP32 FMA accumulation on supported
+// CPUs, with automatic fallback to exact FP64-widened accumulation when the
+// result is near zero, non-finite, or near FP32 overflow.
+func DotBFloat16Float32Fast(a []uint16, b []float32) float64 {
+	if len(a) != len(b) {
+		panic("vectorops: dot vector dimensions differ")
+	}
+	if len(a) == 0 {
+		return 0
+	}
+	return dotBFloat16Float32Fast(a, b)
+}
+
+// L2SquaredBFloat16Float32Fast computes the squared Euclidean distance between
+// a bfloat16 vector a and an IEEE-754 float32 vector b using 8-wide FP32 FMA
+// accumulation on supported CPUs, with automatic FP64 fallback.
+func L2SquaredBFloat16Float32Fast(a []uint16, b []float32) float64 {
+	if len(a) != len(b) {
+		panic("vectorops: l2 vector dimensions differ")
+	}
+	if len(a) == 0 {
+		return 0
+	}
+	return l2SquaredBFloat16Float32Fast(a, b)
+}
+
+// DotBFloat16Float32Batch4Fast computes dot products of four bfloat16 vectors
+// against a shared float32 query vector b using 8-wide FP32 FMA accumulation
+// on supported CPUs, with per-lane FP64 fallback.
+func DotBFloat16Float32Batch4Fast(a0, a1, a2, a3 []uint16, b []float32) [4]float64 {
+	n := len(b)
+	if len(a0) != n || len(a1) != n || len(a2) != n || len(a3) != n {
+		panic("vectorops: dot batch4 vector dimensions differ")
+	}
+	if n == 0 {
+		return [4]float64{}
+	}
+	return dotBFloat16Float32Batch4Fast(a0, a1, a2, a3, b)
+}
+
+// L2SquaredBFloat16Float32Batch4Fast computes squared Euclidean distances
+// between four bfloat16 vectors and a shared float32 query vector b using
+// 8-wide FP32 FMA accumulation on supported CPUs, with per-lane FP64 fallback.
+func L2SquaredBFloat16Float32Batch4Fast(a0, a1, a2, a3 []uint16, b []float32) [4]float64 {
+	n := len(b)
+	if len(a0) != n || len(a1) != n || len(a2) != n || len(a3) != n {
+		panic("vectorops: l2 batch4 vector dimensions differ")
+	}
+	if n == 0 {
+		return [4]float64{}
+	}
+	return l2SquaredBFloat16Float32Batch4Fast(a0, a1, a2, a3, b)
+}
+
 func float32ToBFloat16One(f float32) uint16 {
 	bits := math.Float32bits(f)
 	if (bits & 0x7fffffff) > 0x7f800000 {
