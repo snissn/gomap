@@ -1029,4 +1029,24 @@ func TestSQLTxn_BSONDecimal128PreservesExactInt64(t *testing.T) {
 	if err := tx2.QueryRow(`SELECT x FROM bson_dec WHERE _id = 'r2'`).Scan(&gotAny); !errors.Is(err, query.ErrUnsupportedPlan) {
 		t.Fatalf("tx2 SELECT fractional Decimal128: expected ErrUnsupportedPlan, got %v (val=%v)", err, gotAny)
 	}
+
+	rawDT, err := bson.Marshal(bson.D{{Key: "dt", Value: bson.DateTime(1000)}})
+	if err != nil {
+		t.Fatalf("bson.Marshal(dt): %v", err)
+	}
+	if _, err := col.InsertBatch([][]byte{[]byte("r3")}, [][]byte{rawDT}); err != nil {
+		t.Fatalf("InsertBatch(r3): %v", err)
+	}
+	tx3, err := db.Begin()
+	if err != nil {
+		t.Fatalf("Begin tx3: %v", err)
+	}
+	defer func() { _ = tx3.Rollback() }()
+	var gotDT int64
+	if err := tx3.QueryRow(`SELECT dt FROM bson_dec WHERE _id = 'r3'`).Scan(&gotDT); err != nil {
+		t.Fatalf("tx3 SELECT dt: %v", err)
+	}
+	if gotDT != 1000 {
+		t.Fatalf("tx3 SELECT dt: got %d, want 1000", gotDT)
+	}
 }

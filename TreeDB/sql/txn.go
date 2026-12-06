@@ -473,7 +473,7 @@ func bsonAnyToQueryValue(v any) (query.Value, error) {
 	case string:
 		return query.StringValue(x), nil
 	case bson.DateTime:
-		return query.DateTimeValue(int64(x)), nil
+		return query.Int64Value(int64(x)), nil
 	case bson.Binary:
 		return query.BytesValue(append([]byte(nil), x.Data...)), nil
 	case bson.ObjectID:
