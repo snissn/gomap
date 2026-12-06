@@ -21,6 +21,18 @@ def mapping(node):
     return {key.value: value for key, value in node.value}
 
 
+def is_dynamic_matrix(matrix):
+    if isinstance(matrix, str):
+        return '${{' in matrix
+    if isinstance(matrix, dict):
+        return any(
+            (isinstance(v, str) and '${{' in v) or
+            (isinstance(v, list) and any(isinstance(item, str) and '${{' in item for item in v))
+            for v in matrix.values()
+        )
+    return False
+
+
 def source_workflows(root, inputs):
     """Extract contracts from immutable blobs, using PyYAML only in maintenance."""
     workflows = {}
@@ -39,6 +51,15 @@ def source_workflows(root, inputs):
             strategy = job.get('strategy', {})
             if not isinstance(strategy, dict) or 'matrix' in strategy and strategy['matrix'] is None:
                 raise ci_impact.ContractError('malformed-source-matrix')
+            raw_matrix = strategy.get('matrix')
+            dynamic_matrix = raw_matrix if is_dynamic_matrix(raw_matrix) else None
+            matrix = None if dynamic_matrix is not None else raw_matrix
+            if 'runs-on' in job:
+                runs_on = job['runs-on']
+            elif isinstance(job.get('uses'), str) and job['uses']:
+                runs_on = 'reusable-workflow:' + job['uses']
+            else:
+                raise ci_impact.ContractError('malformed-source-runner')
             node_steps = mapping(nodes[name]).get('steps')
             commands = []
             for step, node in zip(job.get('steps', []), node_steps.value if node_steps else []):
@@ -49,12 +70,17 @@ def source_workflows(root, inputs):
                 record['command_sha256'] = ci_impact.digest(step['run'].encode())
                 record['invocation'] = step['run'] if '\n' not in step['run'] else 'shell block at source entrypoint; source workflow owns exact commands'
                 commands.append(record)
-            workflows[path.name]['jobs'][name] = {'commands': commands, 'runs_on': job['runs-on'],
-                                                  'matrix': strategy.get('matrix'),
-                                                  'race': name == 'race' or any(' -race ' in s.get('run', '') for s in job.get('steps', [])),
-                                                  'checkout': [s.get('with', {}) for s in job.get('steps', []) if s.get('uses', '').startswith('actions/checkout@')],
-                                                  'environment': job.get('env', {}),
-                                                  'module': 'root go.mod (GOWORK per entry command; no nested module qualification)'}
+            job_contract = {'commands': commands, 'runs_on': runs_on,
+                            'matrix': matrix,
+                            'race': name == 'race' or any(' -race ' in s.get('run', '') for s in job.get('steps', [])),
+                            'checkout': [s.get('with', {}) for s in job.get('steps', []) if s.get('uses', '').startswith('actions/checkout@')],
+                            'environment': job.get('env', {}),
+                            'module': 'root go.mod (GOWORK per entry command; no nested module qualification)'}
+            if isinstance(job.get('uses'), str) and job['uses']:
+                job_contract['uses'] = job['uses']
+            if dynamic_matrix is not None:
+                job_contract['dynamic_matrix'] = dynamic_matrix
+            workflows[path.name]['jobs'][name] = job_contract
     return workflows
 
 
