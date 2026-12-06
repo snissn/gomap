@@ -1379,3 +1379,315 @@ func TestSQLDialect_CodexPR6429_MaterializationMemoryBudget(t *testing.T) {
 		t.Fatalf("expected query.ErrMemoryLimitExceeded under tiny MaxMemoryBytes, got %v", err)
 	}
 }
+
+func TestSQLDialect_Round2_CodexAndCodeRabbitFixes(t *testing.T) {
+	mgr, cleanup := openTestManager(t)
+	defer cleanup()
+
+	db := tdbsql.OpenDB(mgr)
+	defer func() { _ = db.Close() }()
+
+	// Seed base table t(id, x, label)
+	if _, err := db.Exec(`CREATE TABLE t (id BIGINT PRIMARY KEY, x BIGINT, label TEXT)`); err != nil {
+		t.Fatalf("create t: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO t (id, x, label) VALUES (1, 10, 'alpha'), (2, 20, 'beta')`); err != nil {
+		t.Fatalf("insert t: %v", err)
+	}
+
+	// 1. Codex 4815813684: Preserve projected column names before rewriting expressions.
+	t.Run("preserve_grouped_col_names", func(t *testing.T) {
+		rows, err := db.Query(`WITH v AS (SELECT id FROM t), g AS (SELECT id FROM v GROUP BY id) SELECT id FROM g ORDER BY id`)
+		if err != nil {
+			t.Fatalf("query: %v", err)
+		}
+		defer func() { _ = rows.Close() }()
+		var got []int64
+		for rows.Next() {
+			var id int64
+			if err := rows.Scan(&id); err != nil {
+				t.Fatalf("scan: %v", err)
+			}
+			got = append(got, id)
+		}
+		if len(got) != 2 || got[0] != 1 || got[1] != 2 {
+			t.Fatalf("got %v, want [1 2]", got)
+		}
+	})
+
+	// 2. Codex 4815813689 + CR 4815783150: Apply UNNEST before evaluating extended expressions.
+	t.Run("extended_unnest_with_window", func(t *testing.T) {
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+			Name: "unnest_docs",
+			Options: collections.CollectionOptions{
+				DocumentFormat: collections.DocumentFormatJSON,
+			},
+		}); err != nil {
+			t.Fatalf("create unnest_docs: %v", err)
+		}
+		col, err := mgr.OpenCollection("unnest_docs")
+		if err != nil {
+			t.Fatalf("open unnest_docs: %v", err)
+		}
+		if _, err := col.InsertBatch([][]byte{[]byte("d1")}, [][]byte{[]byte(`{"tags":["go","sql"]}`)}); err != nil {
+			t.Fatalf("insert unnest_docs: %v", err)
+		}
+
+		rows, err := db.Query(`SELECT tag, ROW_NUMBER() OVER (ORDER BY tag) AS rn FROM unnest_docs CROSS JOIN UNNEST(tags) AS tag ORDER BY rn`)
+		if err != nil {
+			t.Fatalf("query: %v", err)
+		}
+		defer func() { _ = rows.Close() }()
+		var tags []string
+		var rns []int64
+		for rows.Next() {
+			var tag string
+			var rn int64
+			if err := rows.Scan(&tag, &rn); err != nil {
+				t.Fatalf("scan: %v", err)
+			}
+			tags = append(tags, tag)
+			rns = append(rns, rn)
+		}
+		if len(tags) != 2 || tags[0] != "go" || tags[1] != "sql" || rns[0] != 1 || rns[1] != 2 {
+			t.Fatalf("got tags=%v rns=%v, want [go sql] [1 2]", tags, rns)
+		}
+	})
+
+	// 3. Codex 4815813692 + CR 4815783192: Rewrite predicates (BETWEEN/IN/LIKE) in grouped expressions.
+	t.Run("grouped_predicate_rewriting", func(t *testing.T) {
+		rows, err := db.Query(`WITH v AS (SELECT x FROM t) SELECT x, x BETWEEN 1 AND 15 FROM v GROUP BY x HAVING x BETWEEN 1 AND 100 ORDER BY x`)
+		if err != nil {
+			t.Fatalf("between query: %v", err)
+		}
+		defer func() { _ = rows.Close() }()
+		var xs []int64
+		var flags []bool
+		for rows.Next() {
+			var x int64
+			var b bool
+			if err := rows.Scan(&x, &b); err != nil {
+				t.Fatalf("scan: %v", err)
+			}
+			xs = append(xs, x)
+			flags = append(flags, b)
+		}
+		if len(xs) != 2 || xs[0] != 10 || xs[1] != 20 || !flags[0] || flags[1] {
+			t.Fatalf("between got xs=%v flags=%v, want [10 20] [true false]", xs, flags)
+		}
+
+		rows2, err := db.Query(`WITH v AS (SELECT x FROM t) SELECT x FROM v GROUP BY x HAVING SUM(x) BETWEEN 15 AND 100`)
+		if err != nil {
+			t.Fatalf("having sum between: %v", err)
+		}
+		defer func() { _ = rows2.Close() }()
+		var xs2 []int64
+		for rows2.Next() {
+			var x int64
+			if err := rows2.Scan(&x); err != nil {
+				t.Fatalf("scan: %v", err)
+			}
+			xs2 = append(xs2, x)
+		}
+		if len(xs2) != 1 || xs2[0] != 20 {
+			t.Fatalf("having sum between got %v, want [20]", xs2)
+		}
+
+		rows3, err := db.Query(`WITH v AS (SELECT x, label FROM t) SELECT label FROM v GROUP BY label HAVING label LIKE 'al%' AND label IN ('alpha', 'gamma')`)
+		if err != nil {
+			t.Fatalf("having like/in: %v", err)
+		}
+		defer func() { _ = rows3.Close() }()
+		var labels []string
+		for rows3.Next() {
+			var l string
+			if err := rows3.Scan(&l); err != nil {
+				t.Fatalf("scan: %v", err)
+			}
+			labels = append(labels, l)
+		}
+		if len(labels) != 1 || labels[0] != "alpha" {
+			t.Fatalf("having like/in got %v, want [alpha]", labels)
+		}
+	})
+
+	// 4. Codex 4815813695 + CR 4815783159: Isolate persisted view definitions from caller CTE scope.
+	t.Run("view_isolated_from_caller_cte", func(t *testing.T) {
+		if _, err := db.Exec(`CREATE VIEW v_t AS SELECT id FROM t`); err != nil {
+			t.Fatalf("create view: %v", err)
+		}
+		rows, err := db.Query(`WITH t AS (SELECT 999 AS id) SELECT id FROM v_t ORDER BY id`)
+		if err != nil {
+			t.Fatalf("query view with shadowing CTE: %v", err)
+		}
+		defer func() { _ = rows.Close() }()
+		var got []int64
+		for rows.Next() {
+			var id int64
+			if err := rows.Scan(&id); err != nil {
+				t.Fatalf("scan: %v", err)
+			}
+			got = append(got, id)
+		}
+		if len(got) != 2 || got[0] != 1 || got[1] != 2 {
+			t.Fatalf("got %v, want [1 2] (not shadowed by caller CTE)", got)
+		}
+		// CREATE OR REPLACE VIEW replaces definition atomically (CR 4815783142).
+		if _, err := db.Exec(`CREATE OR REPLACE VIEW v_t AS SELECT x FROM t`); err != nil {
+			t.Fatalf("replace view: %v", err)
+		}
+		var xVal int64
+		if err := db.QueryRow(`SELECT x FROM v_t ORDER BY x LIMIT 1`).Scan(&xVal); err != nil {
+			t.Fatalf("query replaced view: %v", err)
+		}
+		if xVal != 10 {
+			t.Fatalf("replaced view got %d, want 10", xVal)
+		}
+	})
+
+	// 5. CR 4815783125: ALTER TABLE ADD COLUMN on typed column table fails closed.
+	t.Run("alter_typed_column_table_rejected", func(t *testing.T) {
+		if _, err := db.Exec(`CREATE TABLE col_t (n BIGINT) ENGINE = column`); err != nil {
+			t.Fatalf("create col_t: %v", err)
+		}
+		if _, err := db.Exec(`ALTER TABLE col_t ADD COLUMN x TEXT`); !errors.Is(err, tdbsql.ErrUnsupportedSQL) {
+			t.Fatalf("expected ErrUnsupportedSQL for ALTER TABLE on ENGINE=column, got %v", err)
+		}
+	})
+
+	// 6. CR 4815783147: Multi-statement batch validates surplus args BEFORE mutating.
+	t.Run("batch_surplus_args_preflight", func(t *testing.T) {
+		if _, err := db.Exec(`CREATE TABLE del_a (id BIGINT PRIMARY KEY)`); err != nil {
+			t.Fatalf("create del_a: %v", err)
+		}
+		if _, err := db.Exec(`INSERT INTO del_a (id) VALUES (1)`); err != nil {
+			t.Fatalf("insert del_a: %v", err)
+		}
+		if _, err := db.Exec(`DELETE FROM del_a; DELETE FROM del_a`, 42); !errors.Is(err, tdbsql.ErrSyntax) {
+			t.Fatalf("expected ErrSyntax for surplus batch arg, got %v", err)
+		}
+		var cnt int64
+		if err := db.QueryRow(`SELECT COUNT(*) FROM del_a`).Scan(&cnt); err != nil {
+			t.Fatalf("count del_a: %v", err)
+		}
+		if cnt != 1 {
+			t.Fatalf("surplus batch arg mutated del_a: count=%d, want 1", cnt)
+		}
+	})
+
+	// 7. CR 4815783162: Honor WithMaxScanDocs for schemaless extended queries.
+	t.Run("schemaless_max_scan_docs", func(t *testing.T) {
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+			Name: "scan_docs",
+			Options: collections.CollectionOptions{
+				DocumentFormat: collections.DocumentFormatJSON,
+			},
+		}); err != nil {
+			t.Fatalf("create scan_docs: %v", err)
+		}
+		col, err := mgr.OpenCollection("scan_docs")
+		if err != nil {
+			t.Fatalf("open scan_docs: %v", err)
+		}
+		if _, err := col.InsertBatch(
+			[][]byte{[]byte("s1"), []byte("s2")},
+			[][]byte{[]byte(`{"v":1}`), []byte(`{"v":2}`)},
+		); err != nil {
+			t.Fatalf("insert scan_docs: %v", err)
+		}
+		limitedDB := tdbsql.OpenDB(mgr, tdbsql.WithMaxScanDocs(1))
+		defer func() { _ = limitedDB.Close() }()
+		if _, err := limitedDB.Query(`SELECT ROW_NUMBER() OVER () FROM scan_docs`); !errors.Is(err, query.ErrScanLimitExceeded) {
+			t.Fatalf("expected ErrScanLimitExceeded with WithMaxScanDocs(1), got %v", err)
+		}
+	})
+
+	// 8. CR 4815783170: Reject same-side JOIN ON operands.
+	t.Run("reject_same_side_join_on", func(t *testing.T) {
+		if _, err := db.Exec(`CREATE TABLE jl (k BIGINT PRIMARY KEY, other BIGINT)`); err != nil {
+			t.Fatalf("create jl: %v", err)
+		}
+		if _, err := db.Exec(`CREATE TABLE jr (other BIGINT PRIMARY KEY)`); err != nil {
+			t.Fatalf("create jr: %v", err)
+		}
+		if _, err := db.Exec(`INSERT INTO jl (k, other) VALUES (1, 0)`); err != nil {
+			t.Fatalf("insert jl: %v", err)
+		}
+		if _, err := db.Exec(`INSERT INTO jr (other) VALUES (1)`); err != nil {
+			t.Fatalf("insert jr: %v", err)
+		}
+		if _, err := db.Query(`SELECT jl.k FROM jl FULL JOIN jr ON jl.k = jl.other`); !errors.Is(err, tdbsql.ErrUnsupportedSQL) {
+			t.Fatalf("expected ErrUnsupportedSQL for same-side JOIN ON, got %v", err)
+		}
+	})
+
+	// 9. CR 4815783175: Subquery with no FROM has known empty local scope.
+	t.Run("correlated_subquery_no_from", func(t *testing.T) {
+		if _, err := db.Query(`SELECT (SELECT x) FROM (SELECT 7 AS x) o`); !errors.Is(err, tdbsql.ErrUnsupportedSQL) {
+			t.Fatalf("expected ErrUnsupportedSQL for correlated scalar subquery with no FROM, got %v", err)
+		}
+	})
+
+	// 10. CR 4815783187: Positional GROUP BY in extended path + reject window position.
+	t.Run("extended_group_by_position", func(t *testing.T) {
+		var x, cnt int64
+		if err := db.QueryRow(`WITH c AS (SELECT 7 AS x) SELECT x, COUNT(*) FROM c GROUP BY 1`).Scan(&x, &cnt); err != nil {
+			t.Fatalf("group by 1: %v", err)
+		}
+		if x != 7 || cnt != 1 {
+			t.Fatalf("group by 1 got (%d, %d), want (7, 1)", x, cnt)
+		}
+		if _, err := db.Query(`WITH c AS (SELECT 7 AS x) SELECT ROW_NUMBER() OVER () AS rn FROM c GROUP BY 1`); !errors.Is(err, tdbsql.ErrUnsupportedSQL) {
+			t.Fatalf("expected ErrUnsupportedSQL for GROUP BY position referencing window, got %v", err)
+		}
+	})
+
+	// 11. CR 4815783197: Boolean literal canonical keys in GROUP BY.
+	t.Run("group_by_bool_literal_key", func(t *testing.T) {
+		var b bool
+		var cnt int64
+		if err := db.QueryRow(`SELECT FALSE, COUNT(*) FROM (SELECT 1) d GROUP BY TRUE`).Scan(&b, &cnt); err != nil {
+			t.Fatalf("group by bool: %v", err)
+		}
+		if b || cnt != 1 {
+			t.Fatalf("got (%v, %d), want (false, 1)", b, cnt)
+		}
+	})
+
+	// 12. CR 4815783206: Collision-free synthetic window column names.
+	t.Run("window_synthetic_col_collision", func(t *testing.T) {
+		var w0, rn int64
+		if err := db.QueryRow(`SELECT __win_0, ROW_NUMBER() OVER () AS rn FROM (SELECT 7 AS __win_0) d`).Scan(&w0, &rn); err != nil {
+			t.Fatalf("window col collision: %v", err)
+		}
+		if w0 != 7 || rn != 1 {
+			t.Fatalf("got (%d, %d), want (7, 1)", w0, rn)
+		}
+	})
+
+	// 13. CR 4815783208: Window writes do not corrupt shared CTE rows.
+	t.Run("window_does_not_mutate_shared_cte", func(t *testing.T) {
+		var s int64
+		if err := db.QueryRow(`WITH c AS (SELECT 1 AS x), a AS (SELECT ROW_NUMBER() OVER () FROM c) SELECT SUM(x + 10) OVER () FROM c`).Scan(&s); err != nil {
+			t.Fatalf("shared cte window: %v", err)
+		}
+		if s != 11 {
+			t.Fatalf("got %d, want 11", s)
+		}
+	})
+
+	// 14. CR 4815783210: AVG/SUM window ignores nonnumeric values; COUNT still counts non-NULL.
+	t.Run("window_avg_nonnumeric_returns_null", func(t *testing.T) {
+		var avgVal any
+		var cntVal int64
+		if err := db.QueryRow(`SELECT AVG('x') OVER (), COUNT('x') OVER ()`).Scan(&avgVal, &cntVal); err != nil {
+			t.Fatalf("window avg nonnumeric: %v", err)
+		}
+		if avgVal != nil {
+			t.Fatalf("AVG('x') OVER () got %v, want nil", avgVal)
+		}
+		if cntVal != 1 {
+			t.Fatalf("COUNT('x') OVER () got %d, want 1", cntVal)
+		}
+	})
+}

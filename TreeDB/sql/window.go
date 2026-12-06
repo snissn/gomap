@@ -9,10 +9,34 @@ import (
 )
 
 // windowEvalPlan collects all WindowExpr occurrences in a SELECT/ORDER BY
-// and maps them to synthetic column names (__win_0, __win_1, ...).
+// and maps them to collision-free synthetic column names (__win_0, __win_1, ...).
 type windowEvalPlan struct {
-	exprs []*WindowExpr
-	names []string
+	exprs     []*WindowExpr
+	names     []string
+	usedNames map[string]struct{}
+	nextSeq   int
+}
+
+func newWindowEvalPlan(existingCols map[string]int) *windowEvalPlan {
+	used := make(map[string]struct{}, len(existingCols))
+	for name := range existingCols {
+		used[name] = struct{}{}
+	}
+	return &windowEvalPlan{usedNames: used}
+}
+
+func (p *windowEvalPlan) allocName() string {
+	for {
+		cand := fmt.Sprintf("__win_%d", p.nextSeq)
+		p.nextSeq++
+		if p.usedNames != nil {
+			if _, taken := p.usedNames[cand]; taken {
+				continue
+			}
+			p.usedNames[cand] = struct{}{}
+		}
+		return cand
+	}
 }
 
 func (p *windowEvalPlan) rewriteExpr(e Expr) Expr {
@@ -21,8 +45,7 @@ func (p *windowEvalPlan) rewriteExpr(e Expr) Expr {
 	}
 	switch n := e.(type) {
 	case *WindowExpr:
-		idx := len(p.exprs)
-		name := fmt.Sprintf("__win_%d", idx)
+		name := p.allocName()
 		p.exprs = append(p.exprs, n)
 		p.names = append(p.names, name)
 		return &IdentExpr{Parts: []string{name}}
@@ -130,6 +153,27 @@ func evalWindows(tbl *memTable, plan *windowEvalPlan, params []ParamValue, budge
 		return nil
 	}
 	numRows := len(tbl.rows)
+	// Detach tbl.rows, tbl.columns, and tbl.colIndex from any shared CTE backing
+	// arrays before appending synthetic window slots.
+	newCols := make([]string, len(tbl.columns), len(tbl.columns)+len(plan.exprs))
+	copy(newCols, tbl.columns)
+	tbl.columns = newCols
+
+	newColIdx := make(map[string]int, len(tbl.colIndex)+len(plan.exprs))
+	for k, v := range tbl.colIndex {
+		newColIdx[k] = v
+	}
+	tbl.colIndex = newColIdx
+
+	newRows := make([][]query.Value, numRows)
+	for r := 0; r < numRows; r++ {
+		orig := tbl.rows[r]
+		cloned := make([]query.Value, len(orig), len(orig)+len(plan.exprs))
+		copy(cloned, orig)
+		newRows[r] = cloned
+	}
+	tbl.rows = newRows
+
 	for wIdx, we := range plan.exprs {
 		colName := plan.names[wIdx]
 		outVals, err := evalSingleWindow(tbl, we, params)
@@ -451,10 +495,12 @@ func (a *windowAggAcc) add(v query.Value) {
 	if v.IsNullOrMissing() {
 		return
 	}
-	a.count++
 	switch a.op {
+	case "COUNT":
+		a.count++
 	case "SUM", "AVG":
 		if v.Kind == query.KindInt64 && !a.useFloat {
+			a.count++
 			if (v.I64 > 0 && a.sumInt > math.MaxInt64-v.I64) || (v.I64 < 0 && a.sumInt < math.MinInt64-v.I64) {
 				a.useFloat = true
 				a.sumFloat = float64(a.sumInt) + float64(v.I64)
@@ -462,6 +508,7 @@ func (a *windowAggAcc) add(v query.Value) {
 				a.sumInt += v.I64
 			}
 		} else if f, ok := v.AsFloat64(); ok {
+			a.count++
 			if !a.useFloat {
 				a.useFloat = true
 				a.sumFloat = float64(a.sumInt)
@@ -469,6 +516,7 @@ func (a *windowAggAcc) add(v query.Value) {
 			a.sumFloat += f
 		}
 	case "MIN":
+		a.count++
 		if !a.hasMin {
 			a.hasMin = true
 			a.minVal = v
@@ -476,6 +524,7 @@ func (a *windowAggAcc) add(v query.Value) {
 			a.minVal = v
 		}
 	case "MAX":
+		a.count++
 		if !a.hasMax {
 			a.hasMax = true
 			a.maxVal = v

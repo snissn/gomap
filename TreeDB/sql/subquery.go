@@ -339,6 +339,14 @@ func (ec *extendedExecCtx) evalSelect(stmt *SelectStmt, outer *outerScope) (*mem
 		}
 	}
 
+	// 2b. Apply UNNEST if present (before JOIN, WHERE, GROUP BY, windows, and projection).
+	if stmt.Unnest != nil {
+		src, err = ec.applyMemUnnest(src, stmt.Unnest)
+		if err != nil {
+			return nil, err
+		}
+	}
+
 	// 3. Apply JOIN if present.
 	if stmt.Join != nil {
 		rightAlias := stmt.Join.Alias
@@ -372,6 +380,9 @@ func (ec *extendedExecCtx) evalSelect(stmt *SelectStmt, outer *outerScope) (*mem
 		curScope.aliases[stmt.From.Alias] = true
 	} else if stmt.From.Name != "" {
 		curScope.aliases[stmt.From.Name] = true
+	}
+	if stmt.Unnest != nil && stmt.Unnest.Alias != "" {
+		curScope.aliases[stmt.Unnest.Alias] = true
 	}
 	if stmt.Join != nil {
 		if stmt.Join.Alias != "" {
@@ -463,6 +474,20 @@ func (ec *extendedExecCtx) evalSelect(stmt *SelectStmt, outer *outerScope) (*mem
 		}
 	}
 
+	// Capture default projected column names BEFORE GROUP BY and window rewriting
+	// replace expressions with synthetic identifiers (__grp_N, __agg_N, __win_N).
+	origColNames := make([]string, len(selItems))
+	for i, item := range selItems {
+		if item.Star {
+			continue
+		}
+		if item.Alias != "" {
+			origColNames[i] = item.Alias
+		} else {
+			origColNames[i] = defaultExprName(item.Expr, fmt.Sprintf("col%d", i))
+		}
+	}
+
 	if hasAgg {
 		src, selItems, orderBy, err = ec.execMemGroupBy(src, selItems, groupBy, having, orderBy)
 		if err != nil {
@@ -472,7 +497,7 @@ func (ec *extendedExecCtx) evalSelect(stmt *SelectStmt, outer *outerScope) (*mem
 
 	// 7. Window functions stage (evaluated after GROUP BY / HAVING, before SELECT projection).
 	visibleCols := len(src.columns)
-	winPlan := &windowEvalPlan{}
+	winPlan := newWindowEvalPlan(src.colIndex)
 	for i := range selItems {
 		if !selItems[i].Star && selItems[i].Expr != nil {
 			selItems[i].Expr = winPlan.rewriteExpr(selItems[i].Expr)
@@ -504,7 +529,7 @@ func (ec *extendedExecCtx) evalSelect(stmt *SelectStmt, outer *outerScope) (*mem
 			}
 			continue
 		}
-		colName := item.Alias
+		colName := origColNames[i]
 		if colName == "" {
 			colName = defaultExprName(item.Expr, fmt.Sprintf("col%d", i))
 		}
@@ -565,9 +590,14 @@ func (ec *extendedExecCtx) evalSelect(stmt *SelectStmt, outer *outerScope) (*mem
 			evals[i] = orderKeyEval{srcExpr: ce}
 		}
 
+		perRowKeyBase := int64(24) + int64(len(evals))*32
+		if err := ec.budget.addBytes(int64(len(projRows)) * (24 + perRowKeyBase)); err != nil {
+			return nil, err
+		}
 		orderKeys := make([][]query.Value, len(projRows))
 		for rIdx := range projRows {
 			keys := make([]query.Value, len(evals))
+			var extraBytes int64
 			for k, ev := range evals {
 				if ev.fromProj {
 					keys[k] = projRows[rIdx][ev.projIdx]
@@ -577,6 +607,14 @@ func (ec *extendedExecCtx) evalSelect(stmt *SelectStmt, outer *outerScope) (*mem
 						return nil, err
 					}
 					keys[k] = v
+					if b := estimateValueBytes(v) - 32; b > 0 {
+						extraBytes += b
+					}
+				}
+			}
+			if extraBytes > 0 {
+				if err := ec.budget.addBytes(extraBytes); err != nil {
+					return nil, err
 				}
 			}
 			orderKeys[rIdx] = keys
@@ -749,11 +787,85 @@ func (ec *extendedExecCtx) loadTableSource(name, alias string) (*memTable, error
 	if !ok {
 		return nil, fmt.Errorf("treedb/sql: view %q does not contain a SELECT statement", name)
 	}
+	// Evaluate persisted view in an isolated CTE namespace so caller CTEs cannot
+	// shadow tables referenced by the view definition, while retaining shared
+	// memory accounting and cycle detection.
+	savedCTEs := ec.ctes
+	ec.ctes = make(map[string]*memTable)
 	viewTbl, err := ec.evalSelect(viewSel, nil)
+	ec.ctes = savedCTEs
 	if err != nil {
 		return nil, err
 	}
 	return viewTbl.cloneWithAlias(alias, name), nil
+}
+
+func (ec *extendedExecCtx) applyMemUnnest(src *memTable, u *UnnestClause) (*memTable, error) {
+	if u == nil {
+		return src, nil
+	}
+	alias := u.Alias
+	if alias == "" {
+		alias = u.Path
+	}
+	slot, subPath, ok := src.resolvePath(u.Path)
+	outCols := make([]string, len(src.columns)+1)
+	copy(outCols, src.columns)
+	outCols[len(src.columns)] = alias
+	outIdx := make(map[string]int, len(src.colIndex)+2)
+	for k, v := range src.colIndex {
+		outIdx[k] = v
+	}
+	outIdx[alias] = len(src.columns)
+
+	outRows := make([][]query.Value, 0, len(src.rows))
+	for _, row := range src.rows {
+		if !ok || slot < 0 || slot >= len(row) {
+			continue
+		}
+		val := row[slot]
+		if subPath != "" {
+			val = navigateNestedValue(val, subPath)
+		}
+		if val.Kind != query.KindArray {
+			continue
+		}
+		for _, elem := range val.Elems {
+			newRow := make([]query.Value, len(row)+1)
+			copy(newRow, row)
+			newRow[len(row)] = elem
+			if err := ec.budget.addValues(newRow); err != nil {
+				return nil, err
+			}
+			outRows = append(outRows, newRow)
+		}
+	}
+	return &memTable{
+		columns:  outCols,
+		colIndex: outIdx,
+		rows:     outRows,
+	}, nil
+}
+
+func navigateNestedValue(v query.Value, subPath string) query.Value {
+	cur := v
+	for _, part := range strings.Split(subPath, ".") {
+		if cur.Kind != query.KindObject {
+			return query.NullValue()
+		}
+		found := false
+		for i := 0; i+1 < len(cur.Elems); i += 2 {
+			if cur.Elems[i].AsString() == part {
+				cur = cur.Elems[i+1]
+				found = true
+				break
+			}
+		}
+		if !found {
+			return query.NullValue()
+		}
+	}
+	return cur
 }
 
 func (ec *extendedExecCtx) loadCollectionToMemTable(col *collections.Collection, name, alias string) (*memTable, error) {
@@ -844,7 +956,11 @@ func (ec *extendedExecCtx) loadCollectionToMemTable(col *collections.Collection,
 		return fields
 	}
 
-	_, err := col.ScanDocumentsFunc(math.MaxInt, func(rec collections.DocumentRecord) (bool, error) {
+	scanLimit := math.MaxInt
+	if ec.opts.MaxScanDocs > 0 && ec.opts.MaxScanDocs < int64(math.MaxInt) {
+		scanLimit = int(ec.opts.MaxScanDocs)
+	}
+	truncated, err := col.ScanDocumentsFunc(scanLimit, func(rec collections.DocumentRecord) (bool, error) {
 		if err := ec.ctx.Err(); err != nil {
 			return false, err
 		}
@@ -889,6 +1005,9 @@ func (ec *extendedExecCtx) loadCollectionToMemTable(col *collections.Collection,
 	if err != nil {
 		return nil, err
 	}
+	if truncated {
+		return nil, fmt.Errorf("%w: scan exceeded limit of %d documents", query.ErrScanLimitExceeded, scanLimit)
+	}
 
 	tbl := newMemTable(cols)
 	tbl.rows = make([][]query.Value, len(docFields))
@@ -921,14 +1040,20 @@ func (ec *extendedExecCtx) execMemJoin(
 	j *JoinClause,
 ) (*memTable, error) {
 	// Resolve which ON operand belongs to left vs right.
+	isLeftPref := func(path string) bool {
+		if leftAlias != "" && strings.HasPrefix(path, leftAlias+".") {
+			return true
+		}
+		if leftTable != "" && leftTable != leftAlias && strings.HasPrefix(path, leftTable+".") {
+			return true
+		}
+		return false
+	}
 	isRightPref := func(path string) bool {
 		if rightAlias != "" && strings.HasPrefix(path, rightAlias+".") {
 			return true
 		}
-		if leftAlias != "" && strings.HasPrefix(path, leftAlias+".") {
-			return false
-		}
-		if j.Table != "" && strings.HasPrefix(path, j.Table+".") {
+		if j.Table != "" && j.Table != rightAlias && strings.HasPrefix(path, j.Table+".") {
 			return true
 		}
 		return false
@@ -936,10 +1061,13 @@ func (ec *extendedExecCtx) execMemJoin(
 
 	leftKeyPath := j.LeftField
 	rightKeyPath := j.RightField
-	if isRightPref(j.LeftField) && !isRightPref(j.RightField) {
-		leftKeyPath, rightKeyPath = j.RightField, j.LeftField
-	} else if isRightPref(j.LeftField) && isRightPref(j.RightField) {
+	lIsLeft, lIsRight := isLeftPref(j.LeftField), isRightPref(j.LeftField)
+	rIsLeft, rIsRight := isLeftPref(j.RightField), isRightPref(j.RightField)
+	if (lIsLeft && rIsLeft) || (lIsRight && rIsRight) {
 		return nil, fmt.Errorf("%w: JOIN ON must reference one left and one right column", ErrUnsupportedSQL)
+	}
+	if lIsRight || rIsLeft {
+		leftKeyPath, rightKeyPath = j.RightField, j.LeftField
 	}
 
 	leftSlot := left.resolveSlot(leftKeyPath)
@@ -1083,8 +1211,11 @@ func collectInnerScope(sub *SelectStmt, mgr *collections.CollectionManager, ctes
 		}
 	}
 
-	// Collect known inner column names when available (CTEs or strict RowSchema tables).
-	if sub.From.Name != "" && sub.Join == nil {
+	// Collect known inner column names when available (no FROM -> known empty,
+	// or CTEs / strict RowSchema tables). Schemaless collections remain nil (unknown).
+	if sub.From.Name == "" && sub.From.Subquery == nil && sub.Join == nil {
+		cols = make(map[string]bool)
+	} else if sub.From.Name != "" && sub.Join == nil {
 		if cteTbl, ok := ctes[sub.From.Name]; ok {
 			cols = make(map[string]bool, len(cteTbl.columns))
 			for _, c := range cteTbl.columns {
@@ -1665,11 +1796,21 @@ func (ec *extendedExecCtx) execMemGroupBy(
 	having Expr,
 	orderBy []OrderByItem,
 ) (*memTable, []SelectItem, []OrderByItem, error) {
-	// Compile GROUP BY key expressions.
+	// Compile GROUP BY key expressions (resolving positional GROUP BY 1..N first).
 	grpExprs := make([]*compiledMemExpr, len(groupBy))
 	grpKeyNames := make([]string, len(groupBy))
 	grpCanon := make(map[string]string, len(groupBy))
 	for i, ge := range groupBy {
+		if lit, ok := ge.(*LiteralExpr); ok && lit.Val.Kind == query.KindInt64 {
+			if lit.Val.I64 < 1 || lit.Val.I64 > int64(len(selItems)) {
+				return nil, nil, nil, fmt.Errorf("%w: GROUP BY position %d is not in select list (1..%d)", ErrSyntax, lit.Val.I64, len(selItems))
+			}
+			selItem := selItems[int(lit.Val.I64)-1]
+			if selItem.Star || containsAggregate(selItem.Expr) || exprContainsWindow(selItem.Expr) {
+				return nil, nil, nil, fmt.Errorf("%w: GROUP BY position %d cannot reference *, an aggregate, or a window expression", ErrUnsupportedSQL, lit.Val.I64)
+			}
+			ge = selItem.Expr
+		}
 		ce, err := compileMemExpr(ge, src, ec.params)
 		if err != nil {
 			return nil, nil, nil, err
@@ -1792,6 +1933,54 @@ func (ec *extendedExecCtx) execMemGroupBy(
 				return nil, err
 			}
 			return &UnaryExpr{Op: n.Op, Child: ch}, nil
+
+		case *BetweenExpr:
+			ch, err := rewriteAggExpr(n.Child)
+			if err != nil {
+				return nil, err
+			}
+			lo, err := rewriteAggExpr(n.Low)
+			if err != nil {
+				return nil, err
+			}
+			hi, err := rewriteAggExpr(n.High)
+			if err != nil {
+				return nil, err
+			}
+			return &BetweenExpr{Child: ch, Low: lo, High: hi, Negated: n.Negated}, nil
+
+		case *InExpr:
+			ch, err := rewriteAggExpr(n.Child)
+			if err != nil {
+				return nil, err
+			}
+			list := make([]Expr, len(n.List))
+			for i, item := range n.List {
+				ri, err := rewriteAggExpr(item)
+				if err != nil {
+					return nil, err
+				}
+				list[i] = ri
+			}
+			return &InExpr{Child: ch, List: list, Negated: n.Negated}, nil
+
+		case *LikeExpr:
+			ch, err := rewriteAggExpr(n.Child)
+			if err != nil {
+				return nil, err
+			}
+			pat, err := rewriteAggExpr(n.Pattern)
+			if err != nil {
+				return nil, err
+			}
+			return &LikeExpr{Child: ch, Pattern: pat, CaseInsensitive: n.CaseInsensitive, Negated: n.Negated}, nil
+
+		case *JSONPathExpr:
+			t, err := rewriteAggExpr(n.Target)
+			if err != nil {
+				return nil, err
+			}
+			return &JSONPathExpr{Target: t, Path: n.Path, AsText: n.AsText}, nil
 
 		case *CastExpr:
 			ch, err := rewriteAggExpr(n.Expr)
@@ -2504,7 +2693,24 @@ func exprCanonKey(e Expr) string {
 	case *IdentExpr:
 		return "id:" + n.Path()
 	case *LiteralExpr:
-		return fmt.Sprintf("lit:%v:%v:%v:%s", n.Val.Kind, n.Val.I64, n.Val.F64, n.Val.AsString())
+		switch n.Val.Kind {
+		case query.KindNull, query.KindMissing:
+			return fmt.Sprintf("lit:%v", n.Val.Kind)
+		case query.KindBool:
+			return fmt.Sprintf("lit:bool:%t", n.Val.Bool)
+		case query.KindInt64:
+			return fmt.Sprintf("lit:i64:%d", n.Val.I64)
+		case query.KindUint64:
+			return fmt.Sprintf("lit:u64:%d", n.Val.U64)
+		case query.KindFloat64:
+			return fmt.Sprintf("lit:f64:%x", math.Float64bits(n.Val.F64))
+		case query.KindString:
+			return fmt.Sprintf("lit:str:%q", string(n.Val.Bytes))
+		case query.KindBytes:
+			return fmt.Sprintf("lit:bytes:%x", n.Val.Bytes)
+		default:
+			return fmt.Sprintf("lit:%v:%t:%d:%d:%x:%s", n.Val.Kind, n.Val.Bool, n.Val.I64, n.Val.U64, math.Float64bits(n.Val.F64), n.Val.AsString())
+		}
 	case *FuncExpr:
 		var b strings.Builder
 		b.WriteString("fn:")

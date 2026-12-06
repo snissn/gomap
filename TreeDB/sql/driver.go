@@ -413,34 +413,62 @@ func (c *sqlConn) ExecContext(ctx context.Context, queryStr string, args []drive
 		if c.activeTx != nil || c.inReadOnlyTx {
 			return nil, fmt.Errorf("%w: multi-statement batches are not permitted inside a transaction", ErrTransactionsUnsupported)
 		}
+		type parsedBatchPart struct {
+			txnKind  sqlTxnControlKind
+			isTxn    bool
+			stmt     Stmt
+			parseErr error
+			nParams  int
+		}
+		parsed := make([]parsedBatchPart, len(parts))
+		totalParams := 0
+		hasParseErr := false
+		for i, part := range parts {
+			if kind, ok := matchSQLTxnControl(part); ok {
+				parsed[i] = parsedBatchPart{txnKind: kind, isTxn: true}
+				continue
+			}
+			stmt, err := c.connector.cfg.parseCache.Parse(part)
+			if err != nil {
+				parsed[i] = parsedBatchPart{parseErr: err}
+				hasParseErr = true
+				continue
+			}
+			nParams := stmtNumParams(stmt)
+			if nParams > 0 {
+				totalParams += nParams
+			}
+			parsed[i] = parsedBatchPart{stmt: stmt, nParams: nParams}
+		}
+		if !hasParseErr && totalParams != len(args) {
+			return nil, fmt.Errorf("%w: expected %d statement arguments, got %d", ErrSyntax, totalParams, len(args))
+		}
 		var lastRes driver.Result = driver.RowsAffected(0)
 		argOff := 0
-		for _, part := range parts {
+		for _, p := range parsed {
 			if err := ctx.Err(); err != nil {
 				return nil, err
 			}
-			if kind, ok := matchSQLTxnControl(part); ok {
-				res, err := c.execSQLTxnControl(ctx, kind, nil)
+			if p.isTxn {
+				res, err := c.execSQLTxnControl(ctx, p.txnKind, nil)
 				if err != nil {
 					return nil, err
 				}
 				lastRes = res
 				continue
 			}
-			stmt, err := c.connector.cfg.parseCache.Parse(part)
-			if err != nil {
-				return nil, err
+			if p.parseErr != nil {
+				return nil, p.parseErr
 			}
-			nParams := stmtNumParams(stmt)
 			var stmtArgs []driver.NamedValue
-			if nParams > 0 {
-				if argOff+nParams > len(args) {
-					return nil, fmt.Errorf("%w: expected at least %d statement arguments, got %d", ErrSyntax, argOff+nParams, len(args))
+			if p.nParams > 0 {
+				if argOff+p.nParams > len(args) {
+					return nil, fmt.Errorf("%w: expected at least %d statement arguments, got %d", ErrSyntax, argOff+p.nParams, len(args))
 				}
-				stmtArgs = args[argOff : argOff+nParams]
-				argOff += nParams
+				stmtArgs = args[argOff : argOff+p.nParams]
+				argOff += p.nParams
 			}
-			res, err := c.execDMLAST(ctx, stmt, stmtArgs)
+			res, err := c.execDMLAST(ctx, p.stmt, stmtArgs)
 			if err != nil {
 				return nil, err
 			}

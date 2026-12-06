@@ -50,6 +50,7 @@ func ExecInsert(
 	if err := ctx.Err(); err != nil {
 		return 0, err
 	}
+	defer acquireTableReadLock(mgr, stmt.Table)()
 	col, err := openOrAutoCreateCollection(mgr, stmt.Table, defaultFormat)
 	if err != nil {
 		return 0, err
@@ -116,6 +117,7 @@ func ExecUpdate(
 	if chunkSize <= 0 {
 		chunkSize = defaultDMLChunkSize
 	}
+	defer acquireTableReadLock(mgr, stmt.Table)()
 	col, err := mgr.OpenCollection(stmt.Table)
 	if err != nil {
 		return 0, stats, err
@@ -185,6 +187,7 @@ func ExecDelete(
 	if chunkSize <= 0 {
 		chunkSize = defaultDMLChunkSize
 	}
+	defer acquireTableReadLock(mgr, stmt.Table)()
 	col, err := mgr.OpenCollection(stmt.Table)
 	if err != nil {
 		return 0, err

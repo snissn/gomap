@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -19,6 +20,63 @@ import (
 const reservedViewsCollection = "_treedb_sql_views"
 
 var alterTempSeq atomic.Uint64
+
+type tableLockKey struct {
+	mgr   *collections.CollectionManager
+	table string
+}
+
+type tableLockEntry struct {
+	mu   sync.RWMutex
+	refs int
+}
+
+var (
+	sqlTableLockMu sync.Mutex
+	sqlTableLocks  = make(map[tableLockKey]*tableLockEntry)
+)
+
+func acquireTableLock(mgr *collections.CollectionManager, table string, exclusive bool) func() {
+	if mgr == nil || table == "" {
+		return func() {}
+	}
+	key := tableLockKey{mgr: mgr, table: table}
+	sqlTableLockMu.Lock()
+	entry := sqlTableLocks[key]
+	if entry == nil {
+		entry = &tableLockEntry{}
+		sqlTableLocks[key] = entry
+	}
+	entry.refs++
+	sqlTableLockMu.Unlock()
+
+	if exclusive {
+		entry.mu.Lock()
+	} else {
+		entry.mu.RLock()
+	}
+	return func() {
+		if exclusive {
+			entry.mu.Unlock()
+		} else {
+			entry.mu.RUnlock()
+		}
+		sqlTableLockMu.Lock()
+		entry.refs--
+		if entry.refs == 0 {
+			delete(sqlTableLocks, key)
+		}
+		sqlTableLockMu.Unlock()
+	}
+}
+
+func acquireTableReadLock(mgr *collections.CollectionManager, table string) func() {
+	return acquireTableLock(mgr, table, false)
+}
+
+func acquireTableWriteLock(mgr *collections.CollectionManager, table string) func() {
+	return acquireTableLock(mgr, table, true)
+}
 
 // TableInfo describes one table returned by SHOW TABLES.
 type TableInfo struct {
@@ -1220,6 +1278,7 @@ func ExecTruncateTable(ctx context.Context, mgr *collections.CollectionManager, 
 	if stmt.Table == reservedViewsCollection {
 		return fmt.Errorf("treedb/sql: cannot truncate reserved collection %q", stmt.Table)
 	}
+	defer acquireTableReadLock(mgr, stmt.Table)()
 	col, err := mgr.OpenCollection(stmt.Table)
 	if err != nil {
 		return err
@@ -1279,18 +1338,27 @@ func ExecAlterTableAddColumn(ctx context.Context, mgr *collections.CollectionMan
 		return err
 	}
 
+	defer acquireTableWriteLock(mgr, stmt.Table)()
+
 	col, err := mgr.OpenCollection(stmt.Table)
 	if err != nil {
 		return err
 	}
 	meta := col.Meta()
+	engine := collections.InferCollectionEngine(meta)
+
+	// Typed column tables (ENGINE = column/vector) and collections with typed-column
+	// sidecars or vector indexes cannot be altered via RowSchema staging/RenameCollection,
+	// so fail closed before treating RowSchema == nil as a schemaless no-op.
+	if meta.Options.ColumnSidecars != nil || len(meta.VectorIndexes) > 0 || engine == collections.EngineColumn || engine == collections.EngineVector {
+		return fmt.Errorf("%w: ALTER TABLE ADD COLUMN is not supported on typed column tables or tables with column sidecars or vector indexes", ErrUnsupportedSQL)
+	}
 
 	// Schemaless document/json collections: validated no-op.
 	if meta.Options.RowSchema == nil {
 		return nil
 	}
 
-	engine := collections.InferCollectionEngine(meta)
 	if engine == collections.EngineRow && mc.isVector && colDef.VectorDims > 0 {
 		return fmt.Errorf("%w: fixed-dimension VECTOR(%d) on column %q is not supported by ENGINE = row", ErrUnsupportedSQL, colDef.VectorDims, colDef.Name)
 	}
@@ -1298,12 +1366,6 @@ func ExecAlterTableAddColumn(ctx context.Context, mgr *collections.CollectionMan
 		if existing.Name == colDef.Name {
 			return fmt.Errorf("treedb/sql: duplicate column %q in table %q", colDef.Name, stmt.Table)
 		}
-	}
-
-	// Collections with typed-column sidecars or vector indexes cannot be swapped
-	// atomically via RenameCollection, so fail closed before mutating anything.
-	if meta.Options.ColumnSidecars != nil || len(meta.VectorIndexes) > 0 {
-		return fmt.Errorf("%w: ALTER TABLE ADD COLUMN is not supported on tables with column sidecars or vector indexes", ErrUnsupportedSQL)
 	}
 
 	// Check whether table has any existing rows.
@@ -1578,8 +1640,12 @@ func ExecCreateView(ctx context.Context, mgr *collections.CollectionManager, stm
 		return err
 	}
 	if len(existing) > 0 {
-		if _, err := col.DeleteDocument([]byte(stmt.Name)); err != nil {
+		matched, err := col.Replace([]byte(stmt.Name), payload)
+		if err != nil {
 			return err
+		}
+		if matched {
+			return nil
 		}
 	}
 	_, err = col.InsertBatch([][]byte{[]byte(stmt.Name)}, [][]byte{payload})
