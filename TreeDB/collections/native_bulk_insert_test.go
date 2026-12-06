@@ -15,6 +15,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"unsafe"
 
 	treedb "github.com/snissn/gomap/TreeDB"
 	backenddb "github.com/snissn/gomap/TreeDB/db"
@@ -1773,25 +1774,25 @@ func TestNativeBulkInsertPreimageTemplateV1RejectsOversizedParseBeforePrepare(t 
 		t.Fatalf("open col: %v", err)
 	}
 
-	// Build a batch of template-v1 envelopes whose combined
-	// nativeTemplateInsertDocumentParseCharge exceeds the 4 MiB MaxInFlightBytes
-	// COW budget (2 MiB usable after maintenance reservation) so admission must
-	// reject before parsing.
-	var sb strings.Builder
-	sb.WriteString(`{"_id":"big"`)
-	for f := 0; f < 64; f++ {
-		fmt.Fprintf(&sb, `,"field_%02d_template_name":"v"`, f)
-	}
-	sb.WriteByte('}')
-	doc, err := EncodeTemplateV1DocumentJSON([]byte(sb.String()))
-	if err != nil {
-		t.Fatalf("encode: %v", err)
-	}
+	// Build a batch of distinct oversized TD1E templates (varying a field name
+	// per document so they cannot deduplicate) whose combined parse charge
+	// exceeds the 4 MiB MaxInFlightBytes COW budget (2 MiB usable after
+	// maintenance reservation) so admission must reject before parsing.
 	const batchCount = 128
 	ids := make([][]byte, batchCount)
 	docs := make([][]byte, batchCount)
 	for i := 0; i < batchCount; i++ {
-		ids[i] = []byte(fmt.Sprintf("big-%02d", i))
+		var sb strings.Builder
+		fmt.Fprintf(&sb, `{"_id":"big-%03d"`, i)
+		for f := 0; f < 64; f++ {
+			fmt.Fprintf(&sb, `,"field_%03d_%02d_template_name":"v"`, i, f)
+		}
+		sb.WriteByte('}')
+		doc, err := EncodeTemplateV1DocumentJSON([]byte(sb.String()))
+		if err != nil {
+			t.Fatalf("encode %d: %v", i, err)
+		}
+		ids[i] = []byte(fmt.Sprintf("big-%03d", i))
 		docs[i] = doc
 	}
 
@@ -1802,5 +1803,122 @@ func TestNativeBulkInsertPreimageTemplateV1RejectsOversizedParseBeforePrepare(t 
 	}
 	if !errors.Is(err, memtable.ErrCOWCapacity) {
 		t.Fatalf("prepareNativeBulkInsertPreimage err=%v want ErrCOWCapacity", err)
+	}
+}
+
+func TestNativeBulkInsertPreimageTemplateV1DedupsIdenticalInlineTemplates(t *testing.T) {
+	opts := treedb.OptionsFor(treedb.ProfileNoWALFast, t.TempDir())
+	opts.MemtableMode = "cow_btree"
+	opts.COWMemtableLimits = treedb.StandaloneCOWMemtableLimits()
+	owner, err := treedb.Open(opts)
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	defer owner.Close()
+	backend, err := owner.NativeSemanticBackend()
+	if err != nil {
+		t.Fatalf("backend: %v", err)
+	}
+	mgr := NewCollectionManager(backend)
+	defer mgr.Close()
+	meta := &CollectionMeta{
+		Name:    "tv1_dedup_inline",
+		Options: CollectionOptions{DocumentFormat: DocumentFormatTemplateV1},
+	}
+	if _, err := mgr.CreateCollection(meta); err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	col, err := mgr.OpenCollection("tv1_dedup_inline")
+	if err != nil {
+		t.Fatalf("open col: %v", err)
+	}
+
+	var sb strings.Builder
+	sb.WriteString(`{"_id":"seed","seq":0,"profile":{"rank":1,"bio":"hi"}`)
+	for f := 0; f < 32; f++ {
+		fmt.Fprintf(&sb, `,"extra_%02d":"val_%02d"`, f, f)
+	}
+	sb.WriteByte('}')
+	envDoc, err := EncodeTemplateV1DocumentJSON([]byte(sb.String()))
+	if err != nil {
+		t.Fatalf("encode: %v", err)
+	}
+	if _, err := col.InsertBatch([][]byte{[]byte("seed")}, [][]byte{envDoc}); err != nil {
+		t.Fatalf("seed insert: %v", err)
+	}
+
+	// 2,500 identical-template TD1E envelopes should charge only the 2 unique
+	// inline templates once (< 64 KiB parse charge, vs ~61 MiB without dedup).
+	const batchCount = 2500
+	ids := make([][]byte, batchCount)
+	docs := make([][]byte, batchCount)
+	for i := 0; i < batchCount; i++ {
+		ids[i] = []byte(fmt.Sprintf("doc-%05d", i))
+		docs[i] = envDoc
+	}
+	parseCharge, convCharge, err := nativeTemplateBatchParseAndConversionCharge(docs)
+	if err != nil {
+		t.Fatalf("nativeTemplateBatchParseAndConversionCharge: %v", err)
+	}
+	if parseCharge > 128<<10 {
+		t.Fatalf("parseCharge=%d want <= 128 KiB for 2 unique inline templates across %d docs", parseCharge, batchCount)
+	}
+	if convCharge == 0 {
+		t.Fatal("expected non-zero conversionCharge for TD1E batch")
+	}
+
+	pre, err := prepareNativeBulkInsertPreimage(col.nativeJSON, col.name, ids, docs, false, false)
+	if err != nil {
+		t.Fatalf("prepareNativeBulkInsertPreimage err=%v", err)
+	}
+	if pre == nil {
+		t.Fatal("expected non-nil preimage for known-template TD1E batch")
+	}
+	pre.Close()
+
+	// A corrupted inline TD1T payload under a previously-seen hash must still be rejected.
+	corrupt := append([]byte(nil), envDoc...)
+	// Flip a byte inside the first inline TD1T record (past TD1E + count + 32B hash + len).
+	corrupt[4+1+32+4] ^= 0xFF
+	badDocs := [][]byte{envDoc, corrupt}
+	if _, _, _, _, err := prepareTemplateV1InsertDocuments(badDocs, nil, false, false); err == nil {
+		t.Fatal("expected error for corrupted inline TD1T record under duplicate hash")
+	}
+}
+
+func TestNativeTemplateBatchConversionChargeCoversNarrowAndWideSlotted(t *testing.T) {
+	var sb strings.Builder
+	sb.WriteString(`{"_id":"bools"`)
+	for f := 0; f < 128; f++ {
+		fmt.Fprintf(&sb, `,"b%03d":true`, f)
+	}
+	sb.WriteByte('}')
+	env, err := EncodeTemplateV1DocumentJSON([]byte(sb.String()))
+	if err != nil {
+		t.Fatalf("encode: %v", err)
+	}
+	parsed, err := parseTemplateV1InsertDocument(env, false)
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	hashDoc := env[parsed.hashDocumentOffset:]
+	_, narrowCharge, err := nativeTemplateBatchParseAndConversionCharge([][]byte{hashDoc})
+	if err != nil {
+		t.Fatalf("narrow charge: %v", err)
+	}
+	narrowMin := uint64(len(hashDoc))*16 + uint64(len(hashDoc))*uint64(unsafe.Sizeof(int(0)))
+	if narrowCharge < narrowMin {
+		t.Fatalf("narrowCharge=%d < narrowMin=%d", narrowCharge, narrowMin)
+	}
+
+	wideDoc := make([]byte, 70000)
+	copy(wideDoc, "TD1H")
+	_, wideCharge, err := nativeTemplateBatchParseAndConversionCharge([][]byte{wideDoc})
+	if err != nil {
+		t.Fatalf("wide charge: %v", err)
+	}
+	wideMin := uint64(len(wideDoc))*32 + uint64(len(wideDoc))*uint64(unsafe.Sizeof(int(0)))
+	if wideCharge < wideMin {
+		t.Fatalf("wideCharge=%d < wideMin=%d", wideCharge, wideMin)
 	}
 }
