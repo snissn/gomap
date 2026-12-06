@@ -6,9 +6,11 @@ import (
 	"sync"
 
 	backenddb "github.com/snissn/gomap/TreeDB/db"
+	"github.com/snissn/gomap/TreeDB/internal/brq"
 	"github.com/snissn/gomap/TreeDB/internal/mappedresource"
 	"github.com/snissn/gomap/TreeDB/internal/memtable"
 	"github.com/snissn/gomap/TreeDB/internal/quantizedasset"
+	"github.com/snissn/gomap/TreeDB/internal/rabitq"
 )
 
 type collectionVectorIndexPreparedSearchFamily uint8
@@ -717,7 +719,23 @@ func promoteCollectionVectorIndexPreparedScalarU8QuantizedAssets(reader *columnV
 }
 
 func collectionVectorIndexPreparedQuantizedAssetShareable(status columnVectorGraphQuantizedAssetLoadStatus) bool {
-	return (status.Definition.Codec == QuantizedVectorCodecScalarU8 || status.Definition.Codec == QuantizedVectorCodecFloat16 || status.Definition.Codec == QuantizedVectorCodecBFloat16 || status.Definition.Codec == QuantizedVectorCodecFP8E4M3 || status.Definition.Codec == QuantizedVectorCodecSQ4) && status.Prepared != nil && status.Err == nil && status.resource != nil
+	if status.Prepared == nil || status.Err != nil || status.resource == nil {
+		return false
+	}
+	switch status.Definition.Codec {
+	case QuantizedVectorCodecScalarU8,
+		QuantizedVectorCodecFloat16,
+		QuantizedVectorCodecBFloat16,
+		QuantizedVectorCodecFP8E4M3,
+		QuantizedVectorCodecSQ4:
+		return true
+	case rabitq.CodecName, QuantizedVectorCodecRaBitQ1BitFastScan:
+		return status.RabitQPlan != nil
+	case brq.CodecName:
+		return status.BRQPlan != nil
+	default:
+		return false
+	}
 }
 
 func (p *collectionVectorIndexPreparedSearch) hasSharedQuantizedAsset(name string) bool {

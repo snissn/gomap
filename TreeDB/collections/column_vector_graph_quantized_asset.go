@@ -2016,7 +2016,7 @@ func loadColumnVectorGraphQuantizedAssetsForReader(rootDir, collection string, c
 		}
 		status.Asset = assetSet.Codes
 		start := time.Now()
-		if (q.Codec == QuantizedVectorCodecScalarU8 || q.Codec == QuantizedVectorCodecFloat16 || q.Codec == QuantizedVectorCodecBFloat16 || q.Codec == QuantizedVectorCodecFP8E4M3 || q.Codec == QuantizedVectorCodecSQ4) && useResourceScalarU8 {
+		if (q.Codec == QuantizedVectorCodecScalarU8 || q.Codec == QuantizedVectorCodecFloat16 || q.Codec == QuantizedVectorCodecBFloat16 || q.Codec == QuantizedVectorCodecFP8E4M3 || q.Codec == QuantizedVectorCodecSQ4 || q.Codec == rabitq.CodecName || q.Codec == QuantizedVectorCodecRaBitQ1BitFastScan || q.Codec == brq.CodecName) && useResourceScalarU8 {
 			loaded, err := loadColumnVectorGraphQuantizedAssetResourceStatus(rootDir, collection, cfg, def, graph, q, assetSet)
 			status = loaded
 			status.OpenNanos = uint64(time.Since(start).Nanoseconds())
@@ -2408,6 +2408,26 @@ func loadColumnVectorGraphQuantizedAssetResourceStatusWithSourceAccess(ctx conte
 	status.ScalarU8Alpha = lookup
 	if q.Codec == QuantizedVectorCodecScalarU8 {
 		status.ScalarU8CodeSums = prepareColumnVectorGraphScalarU8CodeSums(prepared, def.Dimensions)
+	}
+	switch q.Codec {
+	case rabitq.CodecName, QuantizedVectorCodecRaBitQ1BitFastScan:
+		plan, planErr := rabitq.NewPlan(def.Dimensions, rabitq.DefaultConfig())
+		if planErr != nil {
+			status.Prepared = nil
+			status.Err = fmt.Errorf("%w: quantized asset %q %s plan: %v", errColumnVectorGraphQuantizedAssetInvalid, q.Name, q.Codec, planErr)
+			status.Health = columnVectorGraphQuantizedAssetHealthInvalid
+			return status, status.Err
+		}
+		status.RabitQPlan = plan
+	case brq.CodecName:
+		plan, planErr := brq.NewPlan(def.Dimensions, brq.DefaultConfig())
+		if planErr != nil {
+			status.Prepared = nil
+			status.Err = fmt.Errorf("%w: quantized asset %q brq_1bit plan: %v", errColumnVectorGraphQuantizedAssetInvalid, q.Name, planErr)
+			status.Health = columnVectorGraphQuantizedAssetHealthInvalid
+			return status, status.Err
+		}
+		status.BRQPlan = plan
 	}
 	stats := resource.manager.Stats()
 	status.ActiveHandles = stats.ActiveHandles
