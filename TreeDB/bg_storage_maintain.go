@@ -274,12 +274,16 @@ func compactStorageDidWork(stats CompactStorageStats) bool {
 	if stats.ValueLogRewrite.RecordsCopied > 0 ||
 		stats.ValueLogRewrite.ValueRecordsCopied > 0 ||
 		stats.ValueLogGC.SegmentsDeleted > 0 ||
-		len(stats.LeafGenerationPacks) > 0 ||
 		stats.LeafGenerationGC.GenerationsDeleted > 0 ||
 		stats.LeafGenerationGC.FilesDeleted > 0 ||
 		stats.SystemMetadataGC.OpsCommitted > 0 ||
 		stats.ZeroByteValueLogFilesDeleted > 0 {
 		return true
+	}
+	for _, pack := range stats.LeafGenerationPacks {
+		if pack.Ran {
+			return true
+		}
 	}
 	for _, phase := range stats.Phases {
 		if phase.Status == CompactStoragePhaseStatusSucceeded {

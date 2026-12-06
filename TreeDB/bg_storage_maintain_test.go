@@ -286,4 +286,18 @@ func TestCompactStorageDidWork(t *testing.T) {
 	}) {
 		t.Fatal("system-metadata GC committing ops must report compaction work")
 	}
+	if compactStorageDidWork(CompactStorageStats{
+		LeafGenerationPacks: []treedbdb.LeafGenerationPackRunOnceStats{
+			{Ran: false, SkipReason: "below_threshold"},
+		},
+	}) {
+		t.Fatal("skipped leaf-generation pack must not report compaction work")
+	}
+	if !compactStorageDidWork(CompactStorageStats{
+		LeafGenerationPacks: []treedbdb.LeafGenerationPackRunOnceStats{
+			{Ran: true},
+		},
+	}) {
+		t.Fatal("executed leaf-generation pack must report compaction work")
+	}
 }
