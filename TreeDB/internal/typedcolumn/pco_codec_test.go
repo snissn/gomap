@@ -3,6 +3,9 @@ package typedcolumn
 import (
 	"math"
 	"math/rand"
+	"os"
+	"path/filepath"
+	"slices"
 	"testing"
 )
 
@@ -442,5 +445,152 @@ func BenchmarkTypedColumnPCOVsRaw(b *testing.B) {
 			}
 			b.ReportMetric(ratio, "ratio")
 		})
+	}
+}
+
+func TestEncodingPCO_TCS1PersistedReopen(t *testing.T) {
+	const totalRows = 512
+	ids := make([]int64, totalRows)
+	ts := make([]int64, totalRows)
+	prices := make([]float64, totalRows)
+	scores := make([]float32, totalRows)
+	rng := rand.New(rand.NewSource(645901))
+	curTS := int64(1700000000000)
+	for i := 0; i < totalRows; i++ {
+		ids[i] = int64(i + 1)
+		curTS += 1000 + int64(rng.Intn(7)-3)
+		ts[i] = curTS
+		prices[i] = float64(rng.Intn(20000)-10000) * 0.01
+		scores[i] = float32(rng.Intn(10000)-5000) * 0.01
+	}
+	prices[0] = math.Copysign(0, -1)
+	prices[1] = math.Float64frombits(0x7FF8000012345678)
+	scores[0] = float32(math.Copysign(0, -1))
+	scores[1] = math.Float32frombits(0x7FC01234)
+
+	part, err := BuildColumnPart(6459, Options{
+		SchemaVersion: 1,
+		SchemaMode:    ColumnSchemaFixed,
+		Columns: []ColumnDefinition{
+			{Name: "id", Type: ColumnTypeInt64, Encoding: EncodingPCO, Compression: CompressionNone, CompressionSet: true},
+			{Name: "ts", Type: ColumnTypeInt64, Encoding: EncodingPCO, Compression: CompressionNone, CompressionSet: true},
+			{Name: "price", Type: ColumnTypeFloat64, Encoding: EncodingPCO, Compression: CompressionNone, CompressionSet: true},
+			{Name: "score", Type: ColumnTypeFloat32, Encoding: EncodingPCO, Compression: CompressionNone, CompressionSet: true},
+		},
+		LogicalPrimaryKey: LogicalPrimaryKey{Columns: []string{"id"}},
+		SortKey:           SortKey{Columns: []SortKeyColumn{{Column: "id"}}},
+		PartPolicy:        ColumnPartPolicy{RowsPerGranule: 128},
+		Compression:       ColumnCompressionPolicy{Default: CompressionNone},
+	}, Batch{
+		Rows: totalRows,
+		Columns: map[string][]int64{
+			"id": ids,
+			"ts": ts,
+		},
+		Float64Columns: map[string][]float64{
+			"price": prices,
+		},
+		Float32Columns: map[string][]float32{
+			"score": scores,
+		},
+	})
+	if err != nil {
+		t.Fatalf("BuildColumnPart: %v", err)
+	}
+	image, err := BuildColumnPartImage(part, ColumnPartImageOptions{
+		LayoutLogicalTypes: map[string]string{
+			"id":    "int64",
+			"ts":    "int64",
+			"price": "float64",
+			"score": "float32",
+		},
+	})
+	if err != nil {
+		t.Fatalf("BuildColumnPartImage: %v", err)
+	}
+	encoded, _, err := EncodeTCS1ColumnPartImage(image)
+	if err != nil {
+		t.Fatalf("EncodeTCS1ColumnPartImage: %v", err)
+	}
+	partPath := filepath.Join(t.TempDir(), "part-pco.tcs1")
+	if err := os.WriteFile(partPath, encoded, 0o600); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+
+	rawBytes, err := os.ReadFile(partPath)
+	if err != nil {
+		t.Fatalf("ReadFile: %v", err)
+	}
+	reopenedImage, _, err := DecodeTCS1ColumnPartImage(rawBytes)
+	if err != nil {
+		t.Fatalf("DecodeTCS1ColumnPartImage: %v", err)
+	}
+	reopenedPart, err := ColumnPartFromImage(reopenedImage)
+	if err != nil {
+		t.Fatalf("ColumnPartFromImage: %v", err)
+	}
+
+	var reader GranuleReader
+	for colName, want := range map[string][]int64{"id": ids, "ts": ts} {
+		col := reopenedPart.Columns[colName]
+		if col.Definition.Encoding != EncodingPCO {
+			t.Fatalf("%s reopened encoding=%s want %s", colName, col.Definition.Encoding, EncodingPCO)
+		}
+		if len(col.Blocks) != 4 {
+			t.Fatalf("%s blocks=%d want 4", colName, len(col.Blocks))
+		}
+		var gotAll []int64
+		for bi, blk := range col.Blocks {
+			if blk.Descriptor.Encoding != EncodingPCO {
+				t.Fatalf("%s block[%d] descriptor encoding=%s want %s", colName, bi, blk.Descriptor.Encoding, EncodingPCO)
+			}
+			if !blk.Granule.HasMinMax {
+				t.Fatalf("%s block[%d] missing min/max stats after reopen", colName, bi)
+			}
+			vals, err := reader.DecodeInt64(blk.Granule)
+			if err != nil {
+				t.Fatalf("%s block[%d] DecodeInt64: %v", colName, bi, err)
+			}
+			gotAll = append(gotAll, vals...)
+		}
+		if !slices.Equal(gotAll, want) {
+			t.Fatalf("%s reopened values mismatch", colName)
+		}
+	}
+
+	priceCol := reopenedPart.Columns["price"]
+	if priceCol.Definition.Encoding != EncodingPCO || len(priceCol.Blocks) != 4 {
+		t.Fatalf("price reopened encoding=%s blocks=%d", priceCol.Definition.Encoding, len(priceCol.Blocks))
+	}
+	var gotPrices []float64
+	for bi, blk := range priceCol.Blocks {
+		vals, err := reader.DecodeFloat64(blk.Granule)
+		if err != nil {
+			t.Fatalf("price block[%d] DecodeFloat64: %v", bi, err)
+		}
+		gotPrices = append(gotPrices, vals...)
+	}
+	for i := range prices {
+		if math.Float64bits(gotPrices[i]) != math.Float64bits(prices[i]) {
+			t.Fatalf("price[%d] bits=%x want=%x", i, math.Float64bits(gotPrices[i]), math.Float64bits(prices[i]))
+		}
+	}
+
+	scoreCol := reopenedPart.Columns["score"]
+	if scoreCol.Definition.Encoding != EncodingPCO || len(scoreCol.Blocks) != 4 {
+		t.Fatalf("score reopened encoding=%s blocks=%d", scoreCol.Definition.Encoding, len(scoreCol.Blocks))
+	}
+	var gotScores []float32
+	for bi, blk := range scoreCol.Blocks {
+		vals, err := reader.DecodeFloat32(blk.Granule)
+		if err != nil {
+			t.Fatalf("score block[%d] DecodeFloat32: %v", bi, err)
+		}
+		gotScores = append(gotScores, vals...)
+	}
+	for i := range scores {
+		if math.Float32bits(gotScores[i]) != math.Float32bits(scores[i]) {
+			t.Fatalf("score[%d] bits=%x want=%x", i, math.Float32bits(gotScores[i]), math.Float32bits(scores[i]))
+		}
 	}
 }
