@@ -232,7 +232,7 @@ func (p *parser) expectIdent() (string, error) {
 		return raw, nil
 	default:
 		// Allow non-reserved keywords as identifiers in column/table/alias positions when unambiguous.
-		if isSoftIdentKeyword(p.cur.Kind) {
+		if isUnreservedKeyword(p.cur.Kind) {
 			raw := p.cur.Raw
 			p.advance()
 			return raw, nil
@@ -241,14 +241,67 @@ func (p *parser) expectIdent() (string, error) {
 	}
 }
 
-func isSoftIdentKeyword(k TokenKind) bool {
+// parseAliasLabel parses an explicit AS <col_label> alias in a SELECT target
+// list. In PostgreSQL (ColLabel), any identifier or SQL keyword token is valid
+// after AS (e.g. SELECT true AS true, SELECT false AS false, SELECT 1 AS order).
+func (p *parser) parseAliasLabel() (string, error) {
+	if p.cur.Kind == TokError {
+		return "", fmt.Errorf("%w: %s at offset %d", ErrSyntax, p.cur.Raw, p.cur.Pos)
+	}
+	switch p.cur.Kind {
+	case TokIdent:
+		raw := p.cur.Raw
+		p.advance()
+		return raw, nil
+	case TokQuotedIdent:
+		q := p.cur.Quote
+		if q == 0 {
+			q = '"'
+		}
+		raw := unescapeSQLQuote(p.cur.Raw, q)
+		p.advance()
+		return raw, nil
+	default:
+		if isKeywordToken(p.cur.Kind) {
+			raw := p.cur.Raw
+			p.advance()
+			return raw, nil
+		}
+		return "", fmt.Errorf("%w: expected identifier, got %q at offset %d", ErrSyntax, p.cur.Raw, p.cur.Pos)
+	}
+}
+
+func isKeywordToken(k TokenKind) bool {
+	return k >= TokSelect && k <= TokRollback
+}
+
+func isUnreservedKeyword(k TokenKind) bool {
 	switch k {
-	case TokDesc, TokAsc, TokFirst, TokLast, TokValues, TokSet, TokOffset, TokShow,
-		TokRecursive, TokPartition, TokAdd, TokColumn, TokView, TokReplace, TokRows, TokRange:
+	case TokDesc, TokAsc, TokFirst, TokLast, TokNulls, TokValues, TokSet, TokOffset, TokShow,
+		TokRecursive, TokOver, TokPartition, TokAdd, TokColumn, TokView, TokReplace, TokRows, TokRange,
+		TokExists, TokExplain, TokInsert, TokUpdate, TokDelete, TokDrop, TokAlter, TokTruncate,
+		TokBegin, TokCommit, TokRollback, TokBy, TokUnnest:
 		return true
 	default:
 		return false
 	}
+}
+
+func isSoftIdentKeyword(k TokenKind) bool {
+	return isUnreservedKeyword(k)
+}
+
+// isBareAliasToken reports whether k can appear as an implicit (without AS)
+// alias after a SELECT item or table/join/unnest source without colliding with
+// SQL clause boundaries (e.g. FROM, WHERE, GROUP, ORDER, HAVING, LIMIT, OFFSET).
+func isBareAliasToken(k TokenKind) bool {
+	if k == TokIdent || k == TokQuotedIdent {
+		return true
+	}
+	if k == TokOffset || k == TokUnnest {
+		return false
+	}
+	return isUnreservedKeyword(k)
 }
 
 func (p *parser) parseStatement() (Stmt, error) {
@@ -567,12 +620,12 @@ func (p *parser) parseSelect() (*SelectStmt, error) {
 			item.Expr = expr
 			if p.cur.Kind == TokAs {
 				p.advance()
-				alias, err := p.expectIdent()
+				alias, err := p.parseAliasLabel()
 				if err != nil {
 					return nil, err
 				}
 				item.Alias = alias
-			} else if p.cur.Kind == TokIdent || p.cur.Kind == TokQuotedIdent {
+			} else if isBareAliasToken(p.cur.Kind) {
 				alias, err := p.expectIdent()
 				if err != nil {
 					return nil, err
@@ -618,7 +671,7 @@ func (p *parser) parseSelect() (*SelectStmt, error) {
 				return nil, err
 			}
 			stmt.From.Alias = alias
-		} else if p.cur.Kind == TokIdent || p.cur.Kind == TokQuotedIdent {
+		} else if isBareAliasToken(p.cur.Kind) {
 			alias, err := p.expectIdent()
 			if err != nil {
 				return nil, err
@@ -854,7 +907,7 @@ func (p *parser) parseUnnest() (*UnnestClause, error) {
 			return nil, err
 		}
 		alias = a
-	} else if p.cur.Kind == TokIdent || p.cur.Kind == TokQuotedIdent {
+	} else if isBareAliasToken(p.cur.Kind) {
 		a, err := p.expectIdent()
 		if err != nil {
 			return nil, err
@@ -925,7 +978,7 @@ func (p *parser) parseJoin() (*JoinClause, error) {
 			return nil, err
 		}
 		alias = a
-	} else if p.cur.Kind == TokIdent || p.cur.Kind == TokQuotedIdent {
+	} else if isBareAliasToken(p.cur.Kind) {
 		a, err := p.expectIdent()
 		if err != nil {
 			return nil, err
@@ -1566,8 +1619,17 @@ func (p *parser) parsePrimary() (Expr, error) {
 		}
 		return p.parseIdentPath()
 
+	case TokLeft, TokRight:
+		if p.peekToken().Kind == TokLParen {
+			return p.parseFuncCall()
+		}
+		return nil, fmt.Errorf("%w: unexpected token %q in expression at offset %d", ErrSyntax, p.cur.Raw, p.cur.Pos)
+
 	default:
-		if isSoftIdentKeyword(p.cur.Kind) {
+		if isUnreservedKeyword(p.cur.Kind) {
+			if p.peekToken().Kind == TokLParen {
+				return p.parseFuncCall()
+			}
 			return p.parseIdentPath()
 		}
 		return nil, fmt.Errorf("%w: unexpected token %q in expression at offset %d", ErrSyntax, p.cur.Raw, p.cur.Pos)
