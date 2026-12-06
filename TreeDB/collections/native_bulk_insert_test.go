@@ -1305,3 +1305,435 @@ func TestNativeBulkInsertPreimagePayloadSkipAndPrecomputedCRC(t *testing.T) {
 		}
 	})
 }
+
+func TestNativeBulkInsertPreimageJSONIndexedActivationAndFallback(t *testing.T) {
+	openCol := func(t *testing.T, dir string, profile treedb.Profile, meta *CollectionMeta) (*treedb.DB, *CollectionManager, *Collection) {
+		t.Helper()
+		opts := treedb.OptionsFor(profile, dir)
+		opts.MemtableMode = "cow_btree"
+		opts.COWMemtableLimits = treedb.StandaloneCOWMemtableLimits()
+		opts.BackgroundCheckpointInterval = -1
+		opts.BackgroundCheckpointIdleDuration = -1
+		owner, err := treedb.Open(opts)
+		if err != nil {
+			t.Fatalf("open: %v", err)
+		}
+		backend, err := owner.NativeSemanticBackend()
+		if err != nil {
+			owner.Close()
+			t.Fatalf("backend: %v", err)
+		}
+		mgr := NewCollectionManager(backend)
+		if _, err := mgr.CreateCollection(meta); err != nil {
+			mgr.Close()
+			owner.Close()
+			t.Fatalf("create: %v", err)
+		}
+		col, err := mgr.OpenCollection(meta.Name)
+		if err != nil {
+			mgr.Close()
+			owner.Close()
+			t.Fatalf("open collection: %v", err)
+		}
+		return owner, mgr, col
+	}
+
+	t.Run("flat_scalar_activates_and_recovers", func(t *testing.T) {
+		dir := t.TempDir()
+		meta := &CollectionMeta{
+			Name:    "json_flat",
+			Options: CollectionOptions{DocumentFormat: DocumentFormatJSON},
+			Indexes: []IndexDefinition{
+				{Name: "email_1", Field: "email", ValueType: IndexValueString, Unique: true},
+				{Name: "age_1", Field: "age", ValueType: IndexValueInt64},
+			},
+		}
+		owner, mgr, col := openCol(t, dir, treedb.ProfileCommandWALRelaxed, meta)
+
+		ids := [][]byte{[]byte("j1"), []byte("j2"), []byte("j3")}
+		docs := [][]byte{
+			[]byte(`{"_id":"j1","email":"a@example.com","age":25}`),
+			[]byte(`{"_id":"j2","email":"b@example.com","age":30}`),
+			[]byte(`{"_id":"j3","email":"c@example.com","age":35}`),
+		}
+		pre, err := prepareNativeBulkInsertPreimage(col.nativeJSON, col.name, ids, docs, false, false)
+		if err != nil {
+			t.Fatalf("prepareNativeBulkInsertPreimage: %v", err)
+		}
+		if pre == nil {
+			t.Fatal("expected flat scalar indexed JSON to activate parallel bulk preimage")
+		}
+		pre.Close()
+
+		// Concurrent producers with unique + non-unique indexes.
+		const (
+			producers = 8
+			batchSize = 200
+		)
+		start := make(chan struct{})
+		errs := make([]error, producers)
+		var wg sync.WaitGroup
+		for p := 0; p < producers; p++ {
+			wg.Add(1)
+			go func(pid int) {
+				defer wg.Done()
+				pIDs := make([][]byte, batchSize)
+				pDocs := make([][]byte, batchSize)
+				for i := 0; i < batchSize; i++ {
+					id := fmt.Sprintf("p%02d-r%04d", pid, i)
+					pIDs[i] = []byte(id)
+					pDocs[i] = []byte(fmt.Sprintf(`{"_id":%q,"email":"u-%02d-%04d@example.com","age":%d}`, id, pid, i, 20+(i%50)))
+				}
+				<-start
+				_, errs[pid] = col.InsertBatch(pIDs, pDocs)
+			}(p)
+		}
+		close(start)
+		wg.Wait()
+		for p, err := range errs {
+			if err != nil {
+				t.Fatalf("producer %d: %v", p, err)
+			}
+		}
+
+		// Intra-batch unique conflict must fail cleanly with zero partial publication.
+		_, conflictErr := col.InsertBatch(
+			[][]byte{[]byte("dup-u1"), []byte("dup-u2")},
+			[][]byte{
+				[]byte(`{"_id":"dup-u1","email":"same@example.com","age":40}`),
+				[]byte(`{"_id":"dup-u2","email":"same@example.com","age":41}`),
+			},
+		)
+		if !errors.Is(conflictErr, ErrUniqueIndexConflict) {
+			t.Fatalf("intra-batch unique conflict err=%v want ErrUniqueIndexConflict", conflictErr)
+		}
+		if got, err := col.Get([]byte("dup-u1")); err != nil || got != nil {
+			t.Fatalf("partial publication after unique conflict: got=%q err=%v", got, err)
+		}
+
+		// Cross-batch unique conflict must fail cleanly.
+		_, crossErr := col.InsertBatch(
+			[][]byte{[]byte("cross-u1"), []byte("cross-u2")},
+			[][]byte{
+				[]byte(`{"_id":"cross-u1","email":"fresh@example.com","age":42}`),
+				[]byte(`{"_id":"cross-u2","email":"u-00-0000@example.com","age":43}`),
+			},
+		)
+		if !errors.Is(crossErr, ErrUniqueIndexConflict) {
+			t.Fatalf("cross-batch unique conflict err=%v want ErrUniqueIndexConflict", crossErr)
+		}
+		if got, err := col.Get([]byte("cross-u1")); err != nil || got != nil {
+			t.Fatalf("partial publication after cross-batch unique conflict: got=%q err=%v", got, err)
+		}
+
+		if err := mgr.Close(); err != nil {
+			t.Fatalf("close mgr: %v", err)
+		}
+		if err := owner.Close(); err != nil {
+			t.Fatalf("close owner: %v", err)
+		}
+
+		// Reopen and verify Command WAL recovery + secondary index queries.
+		opts := treedb.OptionsFor(treedb.ProfileCommandWALRelaxed, dir)
+		opts.MemtableMode = "cow_btree"
+		opts.COWMemtableLimits = treedb.StandaloneCOWMemtableLimits()
+		reopened, err := treedb.Open(opts)
+		if err != nil {
+			t.Fatalf("reopen: %v", err)
+		}
+		defer reopened.Close()
+		reopenedBackend, err := reopened.NativeSemanticBackend()
+		if err != nil {
+			t.Fatalf("reopen backend: %v", err)
+		}
+		reopenedMgr := NewCollectionManager(reopenedBackend)
+		defer reopenedMgr.Close()
+		reopenedCol, err := reopenedMgr.OpenCollection("json_flat")
+		if err != nil {
+			t.Fatalf("reopen col: %v", err)
+		}
+		foundIDs, _, err := reopenedCol.FindByIndexValueLimit("email_1", "u-07-0199@example.com", 2)
+		if err != nil || len(foundIDs) != 1 || string(foundIDs[0]) != "p07-r0199" {
+			t.Fatalf("reopen email lookup got=%q err=%v", foundIDs, err)
+		}
+	})
+
+	t.Run("dotted_json_falls_back_cleanly", func(t *testing.T) {
+		meta := &CollectionMeta{
+			Name:    "json_dotted",
+			Options: CollectionOptions{DocumentFormat: DocumentFormatJSON},
+			Indexes: []IndexDefinition{
+				{Name: "rank_1", Field: "profile.rank", ValueType: IndexValueInt64},
+			},
+		}
+		owner, mgr, col := openCol(t, t.TempDir(), treedb.ProfileNoWALFast, meta)
+		defer owner.Close()
+		defer mgr.Close()
+
+		ids := [][]byte{[]byte("d1"), []byte("d2")}
+		docs := [][]byte{
+			[]byte(`{"_id":"d1","profile":{"rank":10}}`),
+			[]byte(`{"_id":"d2","profile":{"rank":20}}`),
+		}
+		pre, err := prepareNativeBulkInsertPreimage(col.nativeJSON, col.name, ids, docs, false, false)
+		if err != nil {
+			t.Fatalf("prepareNativeBulkInsertPreimage: %v", err)
+		}
+		if pre != nil {
+			pre.Close()
+			t.Fatal("expected dotted-path indexed JSON to fall back cleanly (pre == nil)")
+		}
+		if _, err := col.InsertBatch(ids, docs); err != nil {
+			t.Fatalf("InsertBatch dotted JSON: %v", err)
+		}
+		foundIDs, _, err := col.FindByIndexValueLimit("rank_1", int64(20), 2)
+		if err != nil || len(foundIDs) != 1 || string(foundIDs[0]) != "d2" {
+			t.Fatalf("dotted lookup got=%q err=%v", foundIDs, err)
+		}
+	})
+}
+
+func TestNativeBulkInsertPreimageTemplateV1ActivationFallbackAndReopen(t *testing.T) {
+	for _, profile := range []treedb.Profile{treedb.ProfileCommandWALRelaxed, treedb.ProfileNoWALFast} {
+		t.Run(string(profile), func(t *testing.T) {
+			dir := t.TempDir()
+			opts := treedb.OptionsFor(profile, dir)
+			opts.MemtableMode = "cow_btree"
+			opts.COWMemtableLimits = treedb.StandaloneCOWMemtableLimits()
+			opts.BackgroundCheckpointInterval = -1
+			opts.BackgroundCheckpointIdleDuration = -1
+			owner, err := treedb.Open(opts)
+			if err != nil {
+				t.Fatalf("open: %v", err)
+			}
+			backend, err := owner.NativeSemanticBackend()
+			if err != nil {
+				owner.Close()
+				t.Fatalf("backend: %v", err)
+			}
+			mgr := NewCollectionManager(backend)
+			meta := &CollectionMeta{
+				Name:    "tv1_bulk",
+				Options: CollectionOptions{DocumentFormat: DocumentFormatTemplateV1},
+				Indexes: []IndexDefinition{
+					{Name: "email_1", Field: "email", ValueType: IndexValueString, Unique: true},
+					{Name: "age_1", Field: "age", ValueType: IndexValueInt64},
+				},
+			}
+			if _, err := mgr.CreateCollection(meta); err != nil {
+				mgr.Close()
+				owner.Close()
+				t.Fatalf("create: %v", err)
+			}
+			col, err := mgr.OpenCollection("tv1_bulk")
+			if err != nil {
+				mgr.Close()
+				owner.Close()
+				t.Fatalf("open col: %v", err)
+			}
+
+			encodeDoc := func(raw string) []byte {
+				enc, err := EncodeTemplateV1DocumentJSON([]byte(raw))
+				if err != nil {
+					t.Fatalf("EncodeTemplateV1DocumentJSON: %v", err)
+				}
+				return enc
+			}
+
+			// First batch has unseen template -> must fall back cleanly (pre == nil, err == nil).
+			seedIDs := [][]byte{[]byte("seed-1"), []byte("seed-2")}
+			seedDocs := [][]byte{
+				encodeDoc(`{"_id":"seed-1","email":"seed1@example.com","age":21,"profile":{"rank":1,"bio":"hello"}}`),
+				encodeDoc(`{"_id":"seed-2","email":"seed2@example.com","age":22,"profile":{"rank":2,"bio":"world"}}`),
+			}
+			pre, err := prepareNativeBulkInsertPreimage(col.nativeJSON, col.name, seedIDs, seedDocs, false, false)
+			if err != nil {
+				t.Fatalf("unseen template prepare: %v", err)
+			}
+			if pre != nil {
+				pre.Close()
+				t.Fatal("expected unseen template-v1 batch to fall back cleanly (pre == nil)")
+			}
+			if _, err := col.InsertBatch(seedIDs, seedDocs); err != nil {
+				t.Fatalf("seed InsertBatch: %v", err)
+			}
+
+			// Subsequent batch with already-committed template -> must activate preimage (pre != nil).
+			knownIDs := [][]byte{[]byte("known-1"), []byte("known-2")}
+			knownDocs := [][]byte{
+				encodeDoc(`{"_id":"known-1","email":"known1@example.com","age":23,"profile":{"rank":3,"bio":"alpha"}}`),
+				encodeDoc(`{"_id":"known-2","email":"known2@example.com","age":24,"profile":{"rank":4,"bio":"beta"}}`),
+			}
+			pre, err = prepareNativeBulkInsertPreimage(col.nativeJSON, col.name, knownIDs, knownDocs, false, false)
+			if err != nil {
+				t.Fatalf("known template prepare: %v", err)
+			}
+			if pre == nil {
+				t.Fatal("expected known template-v1 batch to activate parallel bulk preimage")
+			}
+			pre.Close()
+
+			// Concurrent producers inserting known-template batches + one producer introducing a new template.
+			const (
+				producers = 8
+				batchSize = 150
+			)
+			start := make(chan struct{})
+			errs := make([]error, producers)
+			var wg sync.WaitGroup
+			for p := 0; p < producers; p++ {
+				wg.Add(1)
+				go func(pid int) {
+					defer wg.Done()
+					pIDs := make([][]byte, batchSize)
+					pDocs := make([][]byte, batchSize)
+					for i := 0; i < batchSize; i++ {
+						id := fmt.Sprintf("tv1-p%02d-r%04d", pid, i)
+						pIDs[i] = []byte(id)
+						if pid == producers-1 && i == 0 {
+							// Introduce a new template shape concurrently.
+							pDocs[i] = encodeDoc(fmt.Sprintf(`{"_id":%q,"email":"t-%02d-%04d@example.com","age":%d,"extra":"new-shape","profile":{"rank":%d,"bio":"new"}}`, id, pid, i, 30+(i%40), i))
+						} else {
+							pDocs[i] = encodeDoc(fmt.Sprintf(`{"_id":%q,"email":"t-%02d-%04d@example.com","age":%d,"profile":{"rank":%d,"bio":"std"}}`, id, pid, i, 30+(i%40), i))
+						}
+					}
+					<-start
+					_, errs[pid] = col.InsertBatch(pIDs, pDocs)
+				}(p)
+			}
+			close(start)
+			wg.Wait()
+			for p, err := range errs {
+				if err != nil {
+					t.Fatalf("producer %d: %v", p, err)
+				}
+			}
+
+			// Verify JSON materialization on steady-state repeated calls (nested object included).
+			mat, err := col.NewStoredDocumentJSONMaterializer()
+			if err != nil {
+				t.Fatalf("NewStoredDocumentJSONMaterializer: %v", err)
+			}
+			rawStored, err := col.Get([]byte("tv1-p00-r0005"))
+			if err != nil || len(rawStored) == 0 {
+				mat.Close()
+				t.Fatalf("Get stored: len=%d err=%v", len(rawStored), err)
+			}
+			var scratch []byte
+			firstJSON, err := mat.MaterializeJSONInto(scratch[:0], rawStored)
+			if err != nil {
+				mat.Close()
+				t.Fatalf("MaterializeJSONInto #1: %v", err)
+			}
+			firstCopy := bytes.Clone(firstJSON)
+			secondJSON, err := mat.MaterializeJSONInto(firstJSON[:0], rawStored)
+			if err != nil {
+				mat.Close()
+				t.Fatalf("MaterializeJSONInto #2: %v", err)
+			}
+			if !bytes.Equal(firstCopy, secondJSON) {
+				mat.Close()
+				t.Fatalf("materialized JSON mismatch:\nfirst:  %s\nsecond: %s", firstCopy, secondJSON)
+			}
+			if err := mat.Close(); err != nil {
+				t.Fatalf("mat.Close: %v", err)
+			}
+
+			if profile == treedb.ProfileNoWALFast {
+				if err := owner.Checkpoint(); err != nil {
+					t.Fatalf("checkpoint: %v", err)
+				}
+			}
+			if err := mgr.Close(); err != nil {
+				t.Fatalf("close mgr: %v", err)
+			}
+			if err := owner.Close(); err != nil {
+				t.Fatalf("close owner: %v", err)
+			}
+
+			// Reopen and verify primary, secondary, and template materialization survive recovery.
+			reopened, err := treedb.Open(opts)
+			if err != nil {
+				t.Fatalf("reopen: %v", err)
+			}
+			defer reopened.Close()
+			reopenedBackend, err := reopened.NativeSemanticBackend()
+			if err != nil {
+				t.Fatalf("reopen backend: %v", err)
+			}
+			reopenedMgr := NewCollectionManager(reopenedBackend)
+			defer reopenedMgr.Close()
+			reopenedCol, err := reopenedMgr.OpenCollection("tv1_bulk")
+			if err != nil {
+				t.Fatalf("reopen col: %v", err)
+			}
+			foundIDs, _, err := reopenedCol.FindByIndexValueLimit("email_1", "t-07-0000@example.com", 2)
+			if err != nil || len(foundIDs) != 1 || string(foundIDs[0]) != "tv1-p07-r0000" {
+				t.Fatalf("reopen new-shape email lookup got=%q err=%v", foundIDs, err)
+			}
+			gotJSON, err := reopenedCol.StoredDocumentJSON(rawStored)
+			if err != nil || !bytes.Equal(gotJSON, firstCopy) {
+				t.Fatalf("reopen StoredDocumentJSON err=%v got=%s want=%s", err, gotJSON, firstCopy)
+			}
+		})
+	}
+}
+
+func BenchmarkTemplateV1MaterializeJSONInto(b *testing.B) {
+	opts := treedb.OptionsFor(treedb.ProfileNoWALFast, b.TempDir())
+	opts.MemtableMode = "cow_btree"
+	opts.COWMemtableLimits = treedb.StandaloneCOWMemtableLimits()
+	owner, err := treedb.Open(opts)
+	if err != nil {
+		b.Fatalf("open: %v", err)
+	}
+	defer owner.Close()
+	backend, err := owner.NativeSemanticBackend()
+	if err != nil {
+		b.Fatalf("backend: %v", err)
+	}
+	mgr := NewCollectionManager(backend)
+	defer mgr.Close()
+	meta := &CollectionMeta{
+		Name:    "bench_tv1",
+		Options: CollectionOptions{DocumentFormat: DocumentFormatTemplateV1},
+	}
+	if _, err := mgr.CreateCollection(meta); err != nil {
+		b.Fatalf("create: %v", err)
+	}
+	col, err := mgr.OpenCollection("bench_tv1")
+	if err != nil {
+		b.Fatalf("open col: %v", err)
+	}
+	docJSON := []byte(`{"_id":"doc-000001","email":"user-000001@example.com","city":"seattle","age":42,"active":true,"score":87.5,"tags":["seattle","bucket-01"],"profile":{"rank":123,"bio":"` + strings.Repeat("x", 96) + `"}}`)
+	enc, err := EncodeTemplateV1DocumentJSON(docJSON)
+	if err != nil {
+		b.Fatalf("encode: %v", err)
+	}
+	if _, err := col.InsertBatch([][]byte{[]byte("doc-000001")}, [][]byte{enc}); err != nil {
+		b.Fatalf("insert: %v", err)
+	}
+	stored, err := col.Get([]byte("doc-000001"))
+	if err != nil {
+		b.Fatalf("get: %v", err)
+	}
+	mat, err := col.NewStoredDocumentJSONMaterializer()
+	if err != nil {
+		b.Fatalf("materializer: %v", err)
+	}
+	defer mat.Close()
+	scratch := make([]byte, 0, 512)
+	// Warm template cache.
+	scratch, err = mat.MaterializeJSONInto(scratch[:0], stored)
+	if err != nil {
+		b.Fatalf("warmup: %v", err)
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		scratch, err = mat.MaterializeJSONInto(scratch[:0], stored)
+		if err != nil {
+			b.Fatalf("MaterializeJSONInto: %v", err)
+		}
+	}
+}
