@@ -3942,5 +3942,17 @@ func TestSQLDialect_CodexFinalRegressions(t *testing.T) {
 		if len(jeIDs) != 2 || jeIDs[0] != 1 || jeIDs[1] != 2 {
 			t.Fatalf("JSON_EXTRACT(t, '$.id') with window got %v, want [1 2]", jeIDs)
 		}
+
+		// Codex 4817983565: Outer document alias in JSON_EXTRACT(t, '$.id') correlation.
+		if _, err := db.Query(`SELECT id, (SELECT JSON_EXTRACT(t, '$.id')) FROM cfr_sl_outer t`); !errors.Is(err, tdbsql.ErrUnsupportedSQL) {
+			t.Fatalf("correlated scalar JSON_EXTRACT(t, '$.id') err=%v, want ErrUnsupportedSQL", err)
+		}
+		var jeExID int64
+		if err := db.QueryRow(`SELECT id FROM cfr_sl_outer t WHERE EXISTS (SELECT 1 FROM (SELECT 1 AS y) u WHERE u.y = JSON_EXTRACT(t, '$.id'))`).Scan(&jeExID); err != nil {
+			t.Fatalf("correlated EXISTS JSON_EXTRACT(t, '$.id'): %v", err)
+		}
+		if jeExID != 1 {
+			t.Fatalf("correlated EXISTS JSON_EXTRACT(t, '$.id') got %d, want 1", jeExID)
+		}
 	})
 }

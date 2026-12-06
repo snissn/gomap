@@ -1874,7 +1874,18 @@ func exprRefsOuterWithAliases(e Expr, outer *outerScope, innerAliases, innerCols
 		}
 		return exprRefsOuterWithAliases(n.Target, outer, innerAliases, innerCols, localAliases, mgr, ctes)
 	case *FuncExpr:
-		for _, a := range n.Args {
+		for i, a := range n.Args {
+			if i == 0 && n.Name == "JSON_EXTRACT" {
+				if id, ok := a.(*IdentExpr); ok && len(id.Parts) == 1 {
+					root := id.Parts[0]
+					if innerAliases[root] || localAliases[root] || (innerCols != nil && innerCols[root]) {
+						continue
+					}
+					if outer.aliases[root] {
+						return true
+					}
+				}
+			}
 			if exprRefsOuterWithAliases(a, outer, innerAliases, innerCols, localAliases, mgr, ctes) {
 				return true
 			}
@@ -2145,7 +2156,18 @@ func exprRefsInner(e Expr, innerAliases, innerCols map[string]bool, outer *outer
 		}
 		return exprRefsInner(n.Target, innerAliases, innerCols, outer)
 	case *FuncExpr:
-		for _, a := range n.Args {
+		for i, a := range n.Args {
+			if i == 0 && n.Name == "JSON_EXTRACT" {
+				if id, ok := a.(*IdentExpr); ok && len(id.Parts) == 1 {
+					root := id.Parts[0]
+					if innerAliases[root] || (innerCols != nil && innerCols[root]) {
+						return true
+					}
+					if outer != nil && outer.aliases[root] {
+						continue
+					}
+				}
+			}
 			if exprRefsInner(a, innerAliases, innerCols, outer) {
 				return true
 			}
