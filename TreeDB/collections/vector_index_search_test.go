@@ -496,7 +496,7 @@ func TestSearchVectorIndexQuantizedOnlyAndRerankSupported1926(t *testing.T) {
 		{id: "doc-c", vector: []float32{0, 1, 0}},
 		{id: "doc-d", vector: []float32{0, 0, 1}},
 	}
-	dir, d, col, def := openColumnGraphQuantizedGuardrailTestCollection1926(t, rows)
+	dir, d, col, def := openColumnGraphLegacyQuantizedGuardrailTestCollection1926(t, rows)
 	status, err := col.RebuildVectorIndex(def.Name)
 	if err != nil {
 		t.Fatalf("RebuildVectorIndex: %v", err)
@@ -769,7 +769,7 @@ func TestVectorIndexSearcherQuantizedSearchWithBufferSuccessAndErrorReset1926(t 
 		{id: "doc-b", vector: []float32{0, 1, 0}},
 		{id: "doc-c", vector: []float32{0, 0, 1}},
 	}
-	_, d, col, def := openColumnGraphQuantizedGuardrailTestCollection1926(t, rows)
+	_, d, col, def := openColumnGraphLegacyQuantizedGuardrailTestCollection1926(t, rows)
 	defer func() { _ = d.Close() }()
 	if _, err := col.RebuildVectorIndex(def.Name); err != nil {
 		t.Fatalf("RebuildVectorIndex: %v", err)
@@ -888,7 +888,7 @@ func TestVectorIndexSearcherQuantizedAssetUnavailableCounters2416(t *testing.T) 
 		{id: "doc-b", vector: []float32{0, 1, 0}},
 		{id: "doc-c", vector: []float32{0, 0, 1}},
 	}
-	_, d, col, def := openColumnGraphQuantizedGuardrailTestCollection1926(t, rows)
+	_, d, col, def := openColumnGraphLegacyQuantizedGuardrailTestCollection1926(t, rows)
 	defer func() { _ = d.Close() }()
 	if _, err := col.RebuildVectorIndex(def.Name); err != nil {
 		t.Fatalf("RebuildVectorIndex: %v", err)
@@ -1782,7 +1782,7 @@ func TestSearchVectorIndexWithBufferQuantizedAssetUnavailableFailClosed2415(t *t
 		{id: "doc-b", vector: []float32{0, 1, 0}},
 		{id: "doc-c", vector: []float32{0, 0, 1}},
 	}
-	_, d, col, def := openColumnGraphQuantizedGuardrailTestCollection1926(t, rows)
+	_, d, col, def := openColumnGraphLegacyQuantizedGuardrailTestCollection1926(t, rows)
 	defer func() { _ = d.Close() }()
 	if _, err := col.RebuildVectorIndex(def.Name); err != nil {
 		t.Fatalf("RebuildVectorIndex: %v", err)

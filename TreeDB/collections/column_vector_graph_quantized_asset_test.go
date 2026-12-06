@@ -1359,7 +1359,7 @@ func TestColumnGraphScalarU8QuantizedModesConcurrentSearch1926(t *testing.T) {
 		{id: "doc-c", vector: []float32{0, 0, 1}},
 		{id: "doc-d", vector: []float32{0.5, 0.5, 0}},
 	}
-	_, d, col, def := openColumnGraphQuantizedGuardrailTestCollection1926(t, rows)
+	_, d, col, def := openColumnGraphLegacyQuantizedGuardrailTestCollection1926(t, rows)
 	defer func() { _ = d.Close() }()
 	if _, err := col.RebuildVectorIndex(def.Name); err != nil {
 		t.Fatalf("RebuildVectorIndex: %v", err)
