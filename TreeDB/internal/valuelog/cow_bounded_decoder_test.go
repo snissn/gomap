@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/snissn/compress/huff0"
+	"github.com/snissn/compress/zstd"
 
 	"github.com/snissn/gomap/TreeDB/internal/memtable"
 	"github.com/snissn/gomap/TreeDB/internal/retainedalloc"
@@ -520,5 +521,120 @@ func TestCOWBoundedDecoderBlockZSTDFastPathAndBudgetRefusal(t *testing.T) {
 	gotRetry, err := dRetry.Decode(frame, payload, make([]byte, len(want)))
 	if err != nil || !bytes.Equal(gotRetry, want) {
 		t.Fatalf("retry BlockCodecZSTD decode mismatch: err=%v len=%d/%d", err, len(gotRetry), len(want))
+	}
+}
+
+func TestCOWBoundedDecoderByteSplit4BudgetAndLimits(t *testing.T) {
+	// Structured 64 KiB u32 array with zero high bytes so ByteSplit4 compresses
+	// multiple planes cleanly.
+	want := make([]byte, 64<<10)
+	for i := 0; i < len(want); i += 4 {
+		binary.LittleEndian.PutUint32(want[i:i+4], uint32(i/4))
+	}
+	payload, err := encodeByteSplit4PayloadWithScratch(want, nil, false, nil)
+	if err != nil {
+		t.Fatalf("encodeByteSplit4PayloadWithScratch: %v", err)
+	}
+	frame := FrameHeader{Version: FrameVersion, Flags: FrameFlagCompressed, K: 1, Reserved: byte(BlockCodecZSTDByteSplit4)}
+
+	// 1. Both fast and bounded-stepping paths decode accurately and refund scratch.
+	budget, lease, base := cowBoundedTestOwner(t, 256<<10, 256<<10)
+	d, err := NewCOWBoundedDecoder(0, nil, nil, 256<<10, 256<<10, 256<<10, lease, base)
+	if err != nil {
+		t.Fatalf("NewCOWBoundedDecoder: %v", err)
+	}
+	defer d.Close()
+
+	beforeFast := d.work.retained
+	dst := make([]byte, len(want))
+	got, err := d.Decode(frame, payload, dst)
+	if err != nil || !bytes.Equal(got, want) || &got[0] != &dst[0] {
+		t.Fatalf("fast ByteSplit4 decode: err=%v equal=%v", err, bytes.Equal(got, want))
+	}
+	if d.work.retained != beforeFast {
+		t.Fatalf("fast ByteSplit4 leaked retained bytes: before=%d after=%d", beforeFast, d.work.retained)
+	}
+
+	// Overlapping dst and payload also decodes cleanly and refunds scratch.
+	overlapBuf := make([]byte, len(want))
+	copy(overlapBuf, payload)
+	gotOverlap, err := d.Decode(frame, overlapBuf[:len(payload)], overlapBuf)
+	if err != nil || !bytes.Equal(gotOverlap, want) || &gotOverlap[0] != &overlapBuf[0] {
+		t.Fatalf("overlap ByteSplit4 decode: err=%v equal=%v", err, bytes.Equal(gotOverlap, want))
+	}
+	if d.work.retained != beforeFast {
+		t.Fatalf("overlap ByteSplit4 leaked retained bytes: before=%d after=%d", beforeFast, d.work.retained)
+	}
+
+	// Disable d.fast to exercise the bounded stepping decoder path too.
+	if d.fast != nil {
+		d.fast.Close()
+		d.fast = nil
+		if d.fastRetained > 0 {
+			d.work.Release(d.fastRetained)
+			d.fastRetained = 0
+		}
+	}
+	gotStep, err := d.Decode(frame, payload, make([]byte, len(want)))
+	if err != nil || !bytes.Equal(gotStep, want) {
+		t.Fatalf("stepping ByteSplit4 decode: err=%v equal=%v", err, bytes.Equal(gotStep, want))
+	}
+	d.Close()
+
+	// 2. Budget exhaustion must refuse plane scratch admission through the existing
+	// COW receipt rather than allocating uncharged scratch.
+	dTight, err := NewCOWBoundedDecoder(0, nil, nil, 256<<10, 256<<10, 256<<10, lease, base)
+	if err != nil {
+		t.Fatalf("NewCOWBoundedDecoder(tight): %v", err)
+	}
+	defer dTight.Close()
+	stats := budget.Stats()
+	headroom := budget.Limits().MaxInFlightBytes - stats.ReservedBytes
+	blocker, err := budget.AcquireExternal(headroom - 1024)
+	if err != nil {
+		t.Fatalf("AcquireExternal: %v", err)
+	}
+	_, err = dTight.Decode(frame, payload, make([]byte, len(want)))
+	blocker.Close()
+	if !errors.Is(err, memtable.ErrCOWCapacity) || !dTight.Closed() || dTight.work.retained != 0 {
+		t.Fatalf("ByteSplit4 budget refusal custody: closed=%v retained=%d err=%v", dTight.Closed(), dTight.work.retained, err)
+	}
+
+	// 3. Owner windowCap limit must be enforced on compressed ByteSplit4 planes
+	// (not bypassed via a global decoder).
+	planeLen := 8 << 10
+	plane0 := make([]byte, planeLen)
+	for i := range plane0 {
+		plane0[i] = byte((i * 31) ^ (i >> 3))
+	}
+	// Repeat a block at distance 4096 (> windowCap=1024) so the ZSTD frame requires >1024B window.
+	copy(plane0[4096:], plane0[:4096])
+	encBigWin, err := zstd.NewWriter(nil, zstd.WithWindowSize(64<<10), zstd.WithEncoderLevel(zstd.SpeedDefault), zstd.WithEncoderCRC(false))
+	if err != nil {
+		t.Fatal(err)
+	}
+	compPlane0 := encBigWin.EncodeAll(plane0, nil)
+	encBigWin.Close()
+
+	rawLen := planeLen * 4
+	var crafted []byte
+	crafted = append(crafted, 0x01) // only plane 0 compressed, rot1=false
+	var lenBuf [4]byte
+	binary.LittleEndian.PutUint32(lenBuf[:], uint32(len(compPlane0)))
+	crafted = append(crafted, lenBuf[:]...)
+	crafted = append(crafted, compPlane0...)
+	crafted = append(crafted, make([]byte, planeLen*3)...) // planes 1..3 uncompressed
+
+	_, leaseSmallWin, baseSmallWin := cowBoundedTestOwner(t, uint64(rawLen), uint64(len(crafted)))
+	dSmallWin, err := NewCOWBoundedDecoder(0, nil, nil, uint64(rawLen), uint64(len(crafted)), 1024, leaseSmallWin, baseSmallWin)
+	if err != nil {
+		t.Fatalf("NewCOWBoundedDecoder(smallWin): %v", err)
+	}
+	defer dSmallWin.Close()
+	if _, err := dSmallWin.Decode(frame, crafted, make([]byte, rawLen)); err == nil {
+		t.Fatal("expected ByteSplit4 decode to reject plane exceeding owner windowCap=1024")
+	}
+	if !dSmallWin.Closed() || dSmallWin.work.retained != 0 {
+		t.Fatalf("smallWin failure custody: closed=%v retained=%d", dSmallWin.Closed(), dSmallWin.work.retained)
 	}
 }

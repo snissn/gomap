@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"math"
+	"math/bits"
 	"sync"
 	"unsafe"
 
@@ -343,15 +344,7 @@ func (d *COWBoundedDecoder) Decode(frame FrameHeader, payload, dst []byte) ([]by
 		return nil, ErrCorrupt
 	}
 	if BlockCodec(frame.Reserved) == BlockCodecZSTDByteSplit4 {
-		need := len(dst)
-		out, err := decodeByteSplit4Payload(payload, uint32(need), dst[:need:need])
-		if err != nil {
-			return nil, err
-		}
-		if len(out) != need || (need > 0 && unsafe.SliceData(out) != unsafe.SliceData(dst)) {
-			return nil, ErrCorrupt
-		}
-		return out, nil
+		return d.decodeByteSplit4Locked(payload, dst)
 	}
 	if BlockCodec(frame.Reserved) != BlockCodecNone && BlockCodec(frame.Reserved) != BlockCodecZSTD {
 		return nil, ErrCOWReadUnsupported
@@ -394,6 +387,178 @@ func (d *COWBoundedDecoder) Decode(frame FrameHeader, payload, dst []byte) ([]by
 		return nil, err
 	}
 	return out, nil
+}
+
+func (d *COWBoundedDecoder) decodeByteSplit4Locked(payload, dst []byte) ([]byte, error) {
+	need := len(dst)
+	if need == 0 {
+		if len(payload) != 0 {
+			return nil, ErrCorrupt
+		}
+		return dst[:0], nil
+	}
+	if need < 4 || len(payload) < 1 {
+		return nil, ErrCorrupt
+	}
+	flags := payload[0]
+	if flags&byteSplit4ReservedMask != 0 {
+		return nil, ErrCorrupt
+	}
+	planeMask := flags & 0x0F
+	rot1 := flags&byteSplit4FlagRot1 != 0
+
+	elems := need >> 2
+	tail := need & 3
+	pos := 1
+
+	var planeSrc [4][]byte
+	var planeCompressed [4]bool
+	for p := 0; p < 4; p++ {
+		if planeMask&(1<<uint(p)) != 0 {
+			if pos+4 > len(payload) {
+				return nil, ErrCorrupt
+			}
+			compLen := int(binary.LittleEndian.Uint32(payload[pos : pos+4]))
+			pos += 4
+			if compLen < 0 || pos+compLen > len(payload) {
+				return nil, ErrCorrupt
+			}
+			planeSrc[p] = payload[pos : pos+compLen]
+			planeCompressed[p] = true
+			pos += compLen
+		} else {
+			if pos+elems > len(payload) {
+				return nil, ErrCorrupt
+			}
+			planeSrc[p] = payload[pos : pos+elems]
+			pos += elems
+		}
+	}
+	if pos+tail != len(payload) {
+		return nil, ErrCorrupt
+	}
+	tailSrc := payload[pos:]
+
+	dst = dst[:need:need]
+	overlap := slicesOverlap(dst, payload)
+	compPlanes := bits.OnesCount8(planeMask)
+	var scratchBytes uint64
+	if overlap {
+		scratchBytes = uint64(need)
+	} else if compPlanes > 0 {
+		scratchBytes = uint64(compPlanes) * uint64(elems)
+	}
+
+	var (
+		scratchCharge uint64
+		decBuf        []byte
+		planes        [4][]byte
+		tailBuf       []byte
+	)
+	releaseScratch := func() {
+		planes = [4][]byte{}
+		tailBuf = nil
+		decBuf = nil
+		if scratchCharge > 0 {
+			charge := scratchCharge
+			scratchCharge = 0
+			d.work.Release(charge)
+		}
+	}
+	if scratchBytes > 0 {
+		d.work.beginOperation()
+		charge := retainedalloc.AllocationCharge(scratchBytes)
+		if !d.work.Retain(charge) {
+			err := d.work.err
+			if err == nil {
+				err = ErrCOWReadCapacity
+			}
+			d.closeLocked()
+			return nil, err
+		}
+		scratchCharge = charge
+		decBuf = make([]byte, scratchBytes)
+	}
+
+	off := 0
+	usedFast := false
+	for p := 0; p < 4; p++ {
+		if !planeCompressed[p] {
+			if overlap {
+				planeDst := decBuf[off : off+elems : off+elems]
+				copy(planeDst, planeSrc[p])
+				planes[p] = planeDst
+				off += elems
+			} else {
+				planes[p] = planeSrc[p]
+			}
+			continue
+		}
+		planeDst := decBuf[off : off+elems : off+elems]
+		off += elems
+		var err error
+		if d.fast != nil && !slicesOverlap(planeDst, planeSrc[p]) && !slicesOverlap(planeDst, d.dictionary.Data) {
+			usedFast = true
+			var out []byte
+			out, err = d.fast.DecodeAll(planeSrc[p], planeDst[:0:elems])
+			if err == nil && (len(out) != elems || (elems > 0 && unsafe.SliceData(out) != unsafe.SliceData(planeDst))) {
+				err = ErrCorrupt
+			}
+		} else {
+			d.work.beginOperation()
+			err = d.reset(planeSrc[p], planeDst, nil)
+			if err == nil {
+				err = d.run()
+			}
+			if err == nil {
+				var out []byte
+				out, err = d.decoder.RawResult()
+				if err == nil && (len(out) != elems || (elems > 0 && unsafe.SliceData(out) != unsafe.SliceData(planeDst))) {
+					err = ErrCorrupt
+				}
+			}
+			if err == nil {
+				err = d.reset(nil, nil, nil)
+			}
+		}
+		if err != nil {
+			if usedFast && d.fast != nil {
+				_, _ = d.fast.DecodeAll(zstdAliasDetachFrame[:], d.fastDetach[:0])
+			}
+			releaseScratch()
+			d.closeLocked()
+			return nil, err
+		}
+		planes[p] = planeDst
+	}
+	if usedFast {
+		// Detach internal decoder slice aliases to caller payload / decBuf before releasing scratch.
+		if _, detachErr := d.fast.DecodeAll(zstdAliasDetachFrame[:], d.fastDetach[:0]); detachErr != nil {
+			releaseScratch()
+			d.closeLocked()
+			return nil, detachErr
+		}
+	}
+	if tail > 0 {
+		if overlap {
+			tailBuf = decBuf[off : off+tail : off+tail]
+			copy(tailBuf, tailSrc)
+		} else {
+			tailBuf = tailSrc
+		}
+	}
+
+	unsplitBytes4MSB(planes[0], planes[1], planes[2], planes[3], dst, rot1)
+	if tail > 0 {
+		copy(dst[need-tail:], tailBuf)
+	}
+	releaseScratch()
+	if d.work.err != nil {
+		err := d.work.err
+		d.closeLocked()
+		return nil, err
+	}
+	return dst, nil
 }
 func (d *COWBoundedDecoder) closeLocked() {
 	if d.fast != nil {

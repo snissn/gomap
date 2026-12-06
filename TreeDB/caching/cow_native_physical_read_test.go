@@ -1136,3 +1136,172 @@ func TestCOWNativeValueBlockMultiLaneAndGroupedFrameCache(t *testing.T) {
 		t.Fatalf("close leaked budget: %+v", stats)
 	}
 }
+
+func TestCOWReadNativePhysicalLeafByteSplit4(t *testing.T) {
+	dir := t.TempDir()
+	backend, err := backenddb.Open(backenddb.Options{
+		Dir:                        dir,
+		DisableBackgroundPrune:     true,
+		IndexOuterLeavesInValueLog: true,
+		ValueLog: backenddb.ValueLogOptions{
+			Compression:        backenddb.ValueLogCompressionBlock,
+			BlockCodec:         backenddb.ValueLogBlockZSTD,
+			AllowOuterLeafZSTD: true,
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	owner := transactionowner.New()
+	if err := backend.BindPrivateCOWOwner(owner); err != nil {
+		t.Fatal(err)
+	}
+	db, err := Open(dir, backend, Options{
+		TransactionOwner:           owner,
+		DisableWAL:                 true,
+		AllowUnsafe:                true,
+		MemtableMode:               "cow_btree",
+		COWMemtableLimits:          cowStandaloneLimitsForTest(),
+		FlushThreshold:             1 << 30,
+		IndexOuterLeavesInValueLog: true,
+		ValueLogPointerThreshold:   512,
+		ValueLogCompression:        uint8(vlogCompressionBlock),
+		ValueLogBlockCodec:         2, // ZSTD (auto-selects BlockCodecZSTDByteSplit4 on compact 308B leaf)
+		ValueLogAllowOuterLeafZSTD: true,
+	})
+	if err != nil {
+		_ = backend.Close()
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if !db.closing.Load() {
+			if err := db.Close(); err != nil {
+				t.Error(err)
+			}
+		}
+	})
+	if err := backend.BindNativeSemanticBridge(owner, db); err != nil {
+		t.Fatal(err)
+	}
+
+	// Force a multi-leaf split where one compact outer leaf holds a single 258-byte
+	// zero-filled inline value (308-byte payload -> BlockCodecZSTDByteSplit4).
+	keys := make([][]byte, 0, 17)
+	vals := make([][]byte, 0, 17)
+	filler := make([]byte, 300)
+	for i := 0; i < 16; i++ {
+		k := []byte(fmt.Sprintf("a%02d", i))
+		keys = append(keys, k)
+		vals = append(vals, filler)
+		if err := db.Set(k, filler); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := db.Checkpoint(); err != nil {
+		t.Fatal(err)
+	}
+	zKey := []byte("z")
+	zVal := make([]byte, 258)
+	keys = append(keys, zKey)
+	vals = append(vals, zVal)
+	if err := db.Set(zKey, zVal); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Checkpoint(); err != nil {
+		t.Fatal(err)
+	}
+	if err := backend.ActivateNativeSemanticOwner(); err != nil {
+		t.Fatal(err)
+	}
+	capRaw, err := backend.CaptureNativeSemanticState()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer capRaw.Close()
+	capture := capRaw.(*NativeSemanticCapture)
+	token, ok := capture.Snapshot().StateToken()
+	if !ok {
+		t.Fatal("missing basis state token")
+	}
+
+	// Verify persisted outer leaves actually selected BlockCodecZSTDByteSplit4.
+	leafRefs := collectLeafRefs(t, backend.Pager(), token.RootPageID)
+	if len(leafRefs) == 0 {
+		t.Fatalf("expected outer-leaf refs under root %d", token.RootPageID)
+	}
+	limit := db.cow.budget.Limits().MaxInFlightBytes
+	limits := valuelog.COWReadLimits{MaxRecordBytes: limit, MaxRawBytes: limit, MaxValueBytes: limit}
+	byteSplitLeaves := 0
+	var shapes []valuelog.COWRecordShape
+	for _, leafPtr := range leafRefs {
+		if _, err := capture.Snapshot().WithPinnedCOWLeafRecord(leafPtr, limits, func(record backenddb.PinnedCOWLeafRead) ([]byte, error) {
+			shape := record.Shape()
+			shapes = append(shapes, shape)
+			if shape.Compressed && shape.DictID == 0 && shape.Codec == valuelog.BlockCodecZSTDByteSplit4 {
+				byteSplitLeaves++
+			}
+			return nil, nil
+		}); err != nil {
+			t.Fatalf("WithPinnedCOWLeafRecord: %v", err)
+		}
+	}
+	if byteSplitLeaves == 0 {
+		t.Fatalf("expected at least one outer leaf encoded with BlockCodecZSTDByteSplit4 (shapes=%+v)", shapes)
+	}
+
+	// 1. NativeEntryAtRoot (readInspectedPhysicalLeaf + readNativeEntryWithWorkspaceAdmitted).
+	for i, key := range keys {
+		entry, err := capture.NativeEntryAtRoot(token.RootPageID, key, true)
+		if err != nil {
+			t.Fatalf("NativeEntryAtRoot(%d): %v", i, err)
+		}
+		if !bytes.Equal(entry.Value, vals[i]) {
+			t.Fatalf("NativeEntryAtRoot(%d) value mismatch: got %d bytes", i, len(entry.Value))
+		}
+	}
+
+	// 2. NativeEntriesAtRoot (cowNativeBatchReadState.checkShape + readInspectedPhysicalLeaf).
+	entries := make([]node.LeafEntry, len(keys))
+	found := make([]bool, len(keys))
+	if err := capture.NativeEntriesAtRoot(token.RootPageID, keys, entries, found, true); err != nil {
+		t.Fatalf("NativeEntriesAtRoot: %v", err)
+	}
+	for i := range keys {
+		if !found[i] || !bytes.Equal(entries[i].Value, vals[i]) {
+			t.Fatalf("NativeEntriesAtRoot(%d) mismatch: found=%v len=%d", i, found[i], len(entries[i].Value))
+		}
+	}
+
+	// 3. NativeSeekLiveKeyAtRoot (seekLiveKeyWithWorkspace).
+	gotKey, ok, err := capture.NativeSeekLiveKeyAtRoot(token.RootPageID, []byte("b"), []byte("zz"))
+	if err != nil || !ok || !bytes.Equal(gotKey, zKey) {
+		t.Fatalf("NativeSeekLiveKeyAtRoot: key=%q ok=%v err=%v", gotKey, ok, err)
+	}
+
+	// 4. NativeScanLiveKeysAtRoot (cowNativeScanLiveKeysState.checkShape).
+	var scanned [][]byte
+	if err := capture.NativeScanLiveKeysAtRoot(token.RootPageID, []byte("a"), []byte("zz"), func(k []byte) (bool, error) {
+		scanned = append(scanned, bytes.Clone(k))
+		return true, nil
+	}); err != nil {
+		t.Fatalf("NativeScanLiveKeysAtRoot: %v", err)
+	}
+	if len(scanned) != len(keys) {
+		t.Fatalf("NativeScanLiveKeysAtRoot: got %d keys want %d", len(scanned), len(keys))
+	}
+	for i, k := range scanned {
+		if !bytes.Equal(k, keys[i]) {
+			t.Fatalf("NativeScanLiveKeysAtRoot[%d]: got %q want %q", i, k, keys[i])
+		}
+	}
+
+	if err := capture.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if stats := db.cow.budget.Stats(); stats.TotalBytes != 0 || stats.ExternalLeases != 0 {
+		t.Fatalf("close leaked budget: %+v", stats)
+	}
+}

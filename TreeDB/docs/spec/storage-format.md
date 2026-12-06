@@ -2345,6 +2345,36 @@ bytes FramePayload
   - `1`: Snappy
   - `2`: LZ4
   - `3`: Zstandard
+  - `4`: Zstandard 4-lane byte-plane split (`BlockCodecZSTDByteSplit4`).
+    Given `rawLen = Offsets[K]`, an empty payload (`rawLen == 0`) requires an
+    empty `FramePayload`, and `0 < rawLen < 4` is invalid. For `rawLen >= 4`,
+    let `elems = rawLen / 4` and `tail = rawLen % 4`; `FramePayload` is:
+    ```text
+    u8    Flags             // bits 0..3 = plane_mask (bit p = 1 iff plane p is ZSTD-compressed)
+                            // bit 4     = rot1 (1 iff each LE u32 was rotated left 1 bit before splitting)
+                            // bits 5..7 = reserved (must be 0)
+    Plane[0..3]             // 4 planes in MSB-first order: plane 0 (MSB) .. plane 3 (LSB)
+    bytes Tail[rawLen % 4]  // raw trailing bytes when rawLen is not a multiple of 4 (0..3 bytes)
+    ```
+    - Each `Plane[p]` (`p = 0, 1, 2, 3`) is encoded according to bit `p` of `Flags`:
+      - If `Flags & (1 << p) != 0` (compressed plane): `u32 LE comp_len`
+        followed by `comp_len` bytes of a standard Zstandard frame that
+        decompresses to exactly `elems` bytes.
+      - If `Flags & (1 << p) == 0` (uncompressed passthrough): `elems` raw bytes
+        directly with no length prefix.
+    - Reconstruction (unsplit) writes each 4-byte element `i` (`0 <= i < elems`)
+      at `raw[4*i : 4*i+4]`:
+      - When `rot1 == 0`: `raw[4*i] = p3[i]`, `raw[4*i+1] = p2[i]`,
+        `raw[4*i+2] = p1[i]`, `raw[4*i+3] = p0[i]`.
+      - When `rot1 == 1`: form `u = (u32(p0[i])<<24) | (u32(p1[i])<<16) | (u32(p2[i])<<8) | u32(p3[i])`,
+        rotate right by 1 bit (`rotl32(u, -1)`), and write `u` as little-endian
+        `u32` (grouping all 8 IEEE-754 float32 exponent bits into plane 0).
+    - If `tail > 0`, the final `tail` bytes of `FramePayload` are copied verbatim
+      to `raw[rawLen-tail : rawLen]`.
+    - Readers must fail closed if reserved flag bits (`0xE0`) are non-zero, any
+      plane length exceeds the remaining payload, any compressed plane
+      decompresses to a length other than `elems`, or trailing bytes do not
+      match `tail` exactly.
 - For compressed dictionary frames (`DictID!=0`), `Reserved` selects the
   dictionary codec:
   - `0`: Zstandard dictionary compression (default / backwards-compatible)
