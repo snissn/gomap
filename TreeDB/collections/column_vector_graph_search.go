@@ -3339,18 +3339,9 @@ func columnVectorGraphNativeMetricScoreDot(metric VectorMetric, query []float32,
 }
 
 func columnVectorGraphNativeL2SquaredFloat64(left, right []float32) float64 {
-	var sum float64
-	for i, v := range left {
-		d := float64(v) - float64(right[i])
-		sum += d * d
-	}
-	return sum
+	return vectorops.L2SquaredFloat32(left, right)
 }
 
 func columnVectorGraphNativeDotProductFloat64(left, right []float32) float64 {
-	var dot float64
-	for i, v := range left {
-		dot += float64(v) * float64(right[i])
-	}
-	return dot
+	return vectorops.DotFloat32AsFloat64(left, right)
 }

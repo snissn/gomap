@@ -808,6 +808,9 @@ func vectorDistanceToStoredNodeWithQueryNorm(query []float32, queryNormSquared f
 		}
 		return float32(1 - dot/(math.Sqrt(leftNorm)*math.Sqrt(rightNorm))), nil
 	case VectorMetricL2:
+		if len(node.vector) > 0 {
+			return float32(vectorops.L2SquaredFloat32(query, node.vector)), nil
+		}
 		var sum float64
 		for i, left := range query {
 			diff := float64(left) - float64(node.vectorValueAt(i))
@@ -849,6 +852,9 @@ func vectorDistanceBetweenStoredNodes(left, right *vectorIndexNode, metric Vecto
 		}
 		return float32(1 - dot/(math.Sqrt(leftNorm)*math.Sqrt(rightNorm))), nil
 	case VectorMetricL2:
+		if len(left.vector) > 0 && len(right.vector) > 0 {
+			return float32(vectorops.L2SquaredFloat32(left.vector, right.vector)), nil
+		}
 		var sum float64
 		for i := 0; i < dims; i++ {
 			diff := float64(left.vectorValueAt(i)) - float64(right.vectorValueAt(i))

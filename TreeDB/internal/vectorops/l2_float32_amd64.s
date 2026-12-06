@@ -1,0 +1,770 @@
+//go:build amd64 && !purego
+
+#include "textflag.h"
+
+// Convert FP32 components to FP64 before arithmetic, then accumulate squared
+// differences in FP64 without FMA rounding drift.
+// func l2SquaredFloat32AVX(a, b *float32, n int) float64
+TEXT ·l2SquaredFloat32AVX(SB), NOSPLIT, $0-32
+	MOVQ a+0(FP), SI
+	MOVQ b+8(FP), DI
+	MOVQ n+16(FP), CX
+	VXORPD Y0, Y0, Y0
+	VXORPD Y1, Y1, Y1
+
+l2_avx_loop8:
+	CMPQ CX, $8
+	JL l2_avx_tail4
+	VCVTPS2PD (SI), Y2
+	VCVTPS2PD (DI), Y3
+	VCVTPS2PD 16(SI), Y4
+	VCVTPS2PD 16(DI), Y5
+	VSUBPD Y3, Y2, Y2
+	VSUBPD Y5, Y4, Y4
+	VMULPD Y2, Y2, Y2
+	VMULPD Y4, Y4, Y4
+	VADDPD Y2, Y0, Y0
+	VADDPD Y4, Y1, Y1
+	ADDQ $32, SI
+	ADDQ $32, DI
+	SUBQ $8, CX
+	JMP l2_avx_loop8
+
+l2_avx_tail4:
+	CMPQ CX, $4
+	JL l2_avx_reduce
+	VCVTPS2PD (SI), Y2
+	VCVTPS2PD (DI), Y3
+	VSUBPD Y3, Y2, Y2
+	VMULPD Y2, Y2, Y2
+	VADDPD Y2, Y0, Y0
+	ADDQ $16, SI
+	ADDQ $16, DI
+	SUBQ $4, CX
+
+l2_avx_reduce:
+	VADDPD Y1, Y0, Y0
+	VEXTRACTF128 $1, Y0, X1
+	VADDPD X1, X0, X0
+	VUNPCKHPD X0, X0, X1
+	VADDSD X1, X0, X0
+	TESTQ CX, CX
+	JZ l2_avx_done
+
+l2_avx_tail:
+	VCVTSS2SD (SI), X2, X2
+	VCVTSS2SD (DI), X3, X3
+	VSUBSD X3, X2, X2
+	VMULSD X2, X2, X2
+	VADDSD X2, X0, X0
+	ADDQ $4, SI
+	ADDQ $4, DI
+	DECQ CX
+	JNZ l2_avx_tail
+
+l2_avx_done:
+	VMOVSD X0, ret+24(FP)
+	VZEROUPPER
+	RET
+
+// func l2SquaredFloat32AVX512(a, b *float32, n int) float64
+TEXT ·l2SquaredFloat32AVX512(SB), NOSPLIT, $0-32
+	MOVQ a+0(FP), SI
+	MOVQ b+8(FP), DI
+	MOVQ n+16(FP), CX
+	VXORPD Z0, Z0, Z0
+	VXORPD Z1, Z1, Z1
+
+l2_avx512_loop16:
+	CMPQ CX, $16
+	JL l2_avx512_tail8
+	VCVTPS2PD (SI), Z2
+	VCVTPS2PD (DI), Z3
+	VCVTPS2PD 32(SI), Z4
+	VCVTPS2PD 32(DI), Z5
+	VSUBPD Z3, Z2, Z2
+	VSUBPD Z5, Z4, Z4
+	VMULPD Z2, Z2, Z2
+	VMULPD Z4, Z4, Z4
+	VADDPD Z2, Z0, Z0
+	VADDPD Z4, Z1, Z1
+	ADDQ $64, SI
+	ADDQ $64, DI
+	SUBQ $16, CX
+	JMP l2_avx512_loop16
+
+l2_avx512_tail8:
+	CMPQ CX, $8
+	JL l2_avx512_reduce
+	VCVTPS2PD (SI), Z2
+	VCVTPS2PD (DI), Z3
+	VSUBPD Z3, Z2, Z2
+	VMULPD Z2, Z2, Z2
+	VADDPD Z2, Z0, Z0
+	ADDQ $32, SI
+	ADDQ $32, DI
+	SUBQ $8, CX
+
+l2_avx512_reduce:
+	VADDPD Z1, Z0, Z0
+	VEXTRACTF64X4 $1, Z0, Y1
+	VADDPD Y1, Y0, Y0
+	VEXTRACTF128 $1, Y0, X1
+	VADDPD X1, X0, X0
+	VUNPCKHPD X0, X0, X1
+	VADDSD X1, X0, X0
+	TESTQ CX, CX
+	JZ l2_avx512_done
+
+l2_avx512_tail:
+	VCVTSS2SD (SI), X2, X2
+	VCVTSS2SD (DI), X3, X3
+	VSUBSD X3, X2, X2
+	VMULSD X2, X2, X2
+	VADDSD X2, X0, X0
+	ADDQ $4, SI
+	ADDQ $4, DI
+	DECQ CX
+	JNZ l2_avx512_tail
+
+l2_avx512_done:
+	VMOVSD X0, ret+24(FP)
+	VZEROUPPER
+	RET
+
+// FP64-accumulated dot product without FMA rounding drift.
+// func dotFloat32AsFloat64AVX(a, b *float32, n int) float64
+TEXT ·dotFloat32AsFloat64AVX(SB), NOSPLIT, $0-32
+	MOVQ a+0(FP), SI
+	MOVQ b+8(FP), DI
+	MOVQ n+16(FP), CX
+	VXORPD Y0, Y0, Y0
+	VXORPD Y1, Y1, Y1
+
+dot64_avx_loop8:
+	CMPQ CX, $8
+	JL dot64_avx_tail4
+	VCVTPS2PD (SI), Y2
+	VCVTPS2PD (DI), Y3
+	VCVTPS2PD 16(SI), Y4
+	VCVTPS2PD 16(DI), Y5
+	VMULPD Y3, Y2, Y2
+	VMULPD Y5, Y4, Y4
+	VADDPD Y2, Y0, Y0
+	VADDPD Y4, Y1, Y1
+	ADDQ $32, SI
+	ADDQ $32, DI
+	SUBQ $8, CX
+	JMP dot64_avx_loop8
+
+dot64_avx_tail4:
+	CMPQ CX, $4
+	JL dot64_avx_reduce
+	VCVTPS2PD (SI), Y2
+	VCVTPS2PD (DI), Y3
+	VMULPD Y3, Y2, Y2
+	VADDPD Y2, Y0, Y0
+	ADDQ $16, SI
+	ADDQ $16, DI
+	SUBQ $4, CX
+
+dot64_avx_reduce:
+	VADDPD Y1, Y0, Y0
+	VEXTRACTF128 $1, Y0, X1
+	VADDPD X1, X0, X0
+	VUNPCKHPD X0, X0, X1
+	VADDSD X1, X0, X0
+	TESTQ CX, CX
+	JZ dot64_avx_done
+
+dot64_avx_tail:
+	VCVTSS2SD (SI), X2, X2
+	VCVTSS2SD (DI), X3, X3
+	VMULSD X3, X2, X2
+	VADDSD X2, X0, X0
+	ADDQ $4, SI
+	ADDQ $4, DI
+	DECQ CX
+	JNZ dot64_avx_tail
+
+dot64_avx_done:
+	VMOVSD X0, ret+24(FP)
+	VZEROUPPER
+	RET
+
+// func dotFloat32AsFloat64AVX512(a, b *float32, n int) float64
+TEXT ·dotFloat32AsFloat64AVX512(SB), NOSPLIT, $0-32
+	MOVQ a+0(FP), SI
+	MOVQ b+8(FP), DI
+	MOVQ n+16(FP), CX
+	VXORPD Z0, Z0, Z0
+	VXORPD Z1, Z1, Z1
+
+dot64_avx512_loop16:
+	CMPQ CX, $16
+	JL dot64_avx512_tail8
+	VCVTPS2PD (SI), Z2
+	VCVTPS2PD (DI), Z3
+	VCVTPS2PD 32(SI), Z4
+	VCVTPS2PD 32(DI), Z5
+	VMULPD Z3, Z2, Z2
+	VMULPD Z5, Z4, Z4
+	VADDPD Z2, Z0, Z0
+	VADDPD Z4, Z1, Z1
+	ADDQ $64, SI
+	ADDQ $64, DI
+	SUBQ $16, CX
+	JMP dot64_avx512_loop16
+
+dot64_avx512_tail8:
+	CMPQ CX, $8
+	JL dot64_avx512_reduce
+	VCVTPS2PD (SI), Z2
+	VCVTPS2PD (DI), Z3
+	VMULPD Z3, Z2, Z2
+	VADDPD Z2, Z0, Z0
+	ADDQ $32, SI
+	ADDQ $32, DI
+	SUBQ $8, CX
+
+dot64_avx512_reduce:
+	VADDPD Z1, Z0, Z0
+	VEXTRACTF64X4 $1, Z0, Y1
+	VADDPD Y1, Y0, Y0
+	VEXTRACTF128 $1, Y0, X1
+	VADDPD X1, X0, X0
+	VUNPCKHPD X0, X0, X1
+	VADDSD X1, X0, X0
+	TESTQ CX, CX
+	JZ dot64_avx512_done
+
+dot64_avx512_tail:
+	VCVTSS2SD (SI), X2, X2
+	VCVTSS2SD (DI), X3, X3
+	VMULSD X3, X2, X2
+	VADDSD X2, X0, X0
+	ADDQ $4, SI
+	ADDQ $4, DI
+	DECQ CX
+	JNZ dot64_avx512_tail
+
+dot64_avx512_done:
+	VMOVSD X0, ret+24(FP)
+	VZEROUPPER
+	RET
+
+// 4-row unrolled indexed batch FP64-accumulated L2 squared kernel (AVX).
+// func l2SquaredFloat32IndexedAVX(query []float32, flat []float32, dims int, ordinals []uint32, dst []float64, rows int)
+TEXT ·l2SquaredFloat32IndexedAVX(SB), NOSPLIT, $0-112
+	MOVQ query_base+0(FP), R10
+	MOVQ flat_base+24(FP), R9
+	MOVQ dims+48(FP), R12
+	MOVQ ordinals_base+56(FP), R11
+	MOVQ dst_base+80(FP), R8
+	MOVQ rows+104(FP), R13
+
+l2_idx_avx_row4:
+	CMPQ R13, $4
+	JL l2_idx_avx_row1
+	MOVL (R11), AX
+	IMULQ R12, AX
+	LEAQ (R9)(AX*4), SI
+	MOVL 4(R11), AX
+	IMULQ R12, AX
+	LEAQ (R9)(AX*4), DI
+	MOVL 8(R11), AX
+	IMULQ R12, AX
+	LEAQ (R9)(AX*4), R14
+	MOVL 12(R11), AX
+	IMULQ R12, AX
+	LEAQ (R9)(AX*4), R15
+	ADDQ $16, R11
+	MOVQ R10, BX
+	MOVQ R12, CX
+
+	VXORPD Y0, Y0, Y0
+	VXORPD Y1, Y1, Y1
+	VXORPD Y2, Y2, Y2
+	VXORPD Y3, Y3, Y3
+
+l2_idx_avx_4row_loop8:
+	CMPQ CX, $8
+	JL l2_idx_avx_4row_tail4
+	VCVTPS2PD (BX), Y4
+	VCVTPS2PD 16(BX), Y5
+
+	VCVTPS2PD (SI), Y6
+	VCVTPS2PD 16(SI), Y7
+	VSUBPD Y6, Y4, Y6
+	VSUBPD Y7, Y5, Y7
+	VMULPD Y6, Y6, Y6
+	VMULPD Y7, Y7, Y7
+	VADDPD Y6, Y0, Y0
+	VADDPD Y7, Y0, Y0
+
+	VCVTPS2PD (DI), Y6
+	VCVTPS2PD 16(DI), Y7
+	VSUBPD Y6, Y4, Y6
+	VSUBPD Y7, Y5, Y7
+	VMULPD Y6, Y6, Y6
+	VMULPD Y7, Y7, Y7
+	VADDPD Y6, Y1, Y1
+	VADDPD Y7, Y1, Y1
+
+	VCVTPS2PD (R14), Y6
+	VCVTPS2PD 16(R14), Y7
+	VSUBPD Y6, Y4, Y6
+	VSUBPD Y7, Y5, Y7
+	VMULPD Y6, Y6, Y6
+	VMULPD Y7, Y7, Y7
+	VADDPD Y6, Y2, Y2
+	VADDPD Y7, Y2, Y2
+
+	VCVTPS2PD (R15), Y6
+	VCVTPS2PD 16(R15), Y7
+	VSUBPD Y6, Y4, Y6
+	VSUBPD Y7, Y5, Y7
+	VMULPD Y6, Y6, Y6
+	VMULPD Y7, Y7, Y7
+	VADDPD Y6, Y3, Y3
+	VADDPD Y7, Y3, Y3
+
+	ADDQ $32, BX
+	ADDQ $32, SI
+	ADDQ $32, DI
+	ADDQ $32, R14
+	ADDQ $32, R15
+	SUBQ $8, CX
+	JMP l2_idx_avx_4row_loop8
+
+l2_idx_avx_4row_tail4:
+	CMPQ CX, $4
+	JL l2_idx_avx_4row_reduce
+	VCVTPS2PD (BX), Y4
+
+	VCVTPS2PD (SI), Y6
+	VSUBPD Y6, Y4, Y6
+	VMULPD Y6, Y6, Y6
+	VADDPD Y6, Y0, Y0
+
+	VCVTPS2PD (DI), Y6
+	VSUBPD Y6, Y4, Y6
+	VMULPD Y6, Y6, Y6
+	VADDPD Y6, Y1, Y1
+
+	VCVTPS2PD (R14), Y6
+	VSUBPD Y6, Y4, Y6
+	VMULPD Y6, Y6, Y6
+	VADDPD Y6, Y2, Y2
+
+	VCVTPS2PD (R15), Y6
+	VSUBPD Y6, Y4, Y6
+	VMULPD Y6, Y6, Y6
+	VADDPD Y6, Y3, Y3
+
+	ADDQ $16, BX
+	ADDQ $16, SI
+	ADDQ $16, DI
+	ADDQ $16, R14
+	ADDQ $16, R15
+	SUBQ $4, CX
+
+l2_idx_avx_4row_reduce:
+	VEXTRACTF128 $1, Y0, X6
+	VADDPD X6, X0, X0
+	VUNPCKHPD X0, X0, X6
+	VADDSD X6, X0, X0
+
+	VEXTRACTF128 $1, Y1, X6
+	VADDPD X6, X1, X1
+	VUNPCKHPD X1, X1, X6
+	VADDSD X6, X1, X1
+
+	VEXTRACTF128 $1, Y2, X6
+	VADDPD X6, X2, X2
+	VUNPCKHPD X2, X2, X6
+	VADDSD X6, X2, X2
+
+	VEXTRACTF128 $1, Y3, X6
+	VADDPD X6, X3, X3
+	VUNPCKHPD X3, X3, X6
+	VADDSD X6, X3, X3
+
+	TESTQ CX, CX
+	JZ l2_idx_avx_4row_store
+
+l2_idx_avx_4row_scalar:
+	VCVTSS2SD (BX), X4, X4
+
+	VCVTSS2SD (SI), X6, X6
+	VSUBSD X6, X4, X6
+	VMULSD X6, X6, X6
+	VADDSD X6, X0, X0
+
+	VCVTSS2SD (DI), X6, X6
+	VSUBSD X6, X4, X6
+	VMULSD X6, X6, X6
+	VADDSD X6, X1, X1
+
+	VCVTSS2SD (R14), X6, X6
+	VSUBSD X6, X4, X6
+	VMULSD X6, X6, X6
+	VADDSD X6, X2, X2
+
+	VCVTSS2SD (R15), X6, X6
+	VSUBSD X6, X4, X6
+	VMULSD X6, X6, X6
+	VADDSD X6, X3, X3
+
+	ADDQ $4, BX
+	ADDQ $4, SI
+	ADDQ $4, DI
+	ADDQ $4, R14
+	ADDQ $4, R15
+	DECQ CX
+	JNZ l2_idx_avx_4row_scalar
+
+l2_idx_avx_4row_store:
+	VMOVSD X0, (R8)
+	VMOVSD X1, 8(R8)
+	VMOVSD X2, 16(R8)
+	VMOVSD X3, 24(R8)
+	ADDQ $32, R8
+	SUBQ $4, R13
+	JMP l2_idx_avx_row4
+
+l2_idx_avx_row1:
+	TESTQ R13, R13
+	JZ l2_idx_avx_done
+	MOVL (R11), AX
+	ADDQ $4, R11
+	IMULQ R12, AX
+	LEAQ (R9)(AX*4), SI
+	MOVQ R10, DI
+	MOVQ R12, CX
+
+	VXORPD Y0, Y0, Y0
+	VXORPD Y1, Y1, Y1
+
+l2_idx_avx_1row_loop8:
+	CMPQ CX, $8
+	JL l2_idx_avx_1row_tail4
+	VCVTPS2PD (DI), Y2
+	VCVTPS2PD (SI), Y3
+	VCVTPS2PD 16(DI), Y4
+	VCVTPS2PD 16(SI), Y5
+	VSUBPD Y3, Y2, Y2
+	VSUBPD Y5, Y4, Y4
+	VMULPD Y2, Y2, Y2
+	VMULPD Y4, Y4, Y4
+	VADDPD Y2, Y0, Y0
+	VADDPD Y4, Y1, Y1
+	ADDQ $32, SI
+	ADDQ $32, DI
+	SUBQ $8, CX
+	JMP l2_idx_avx_1row_loop8
+
+l2_idx_avx_1row_tail4:
+	CMPQ CX, $4
+	JL l2_idx_avx_1row_reduce
+	VCVTPS2PD (DI), Y2
+	VCVTPS2PD (SI), Y3
+	VSUBPD Y3, Y2, Y2
+	VMULPD Y2, Y2, Y2
+	VADDPD Y2, Y0, Y0
+	ADDQ $16, SI
+	ADDQ $16, DI
+	SUBQ $4, CX
+
+l2_idx_avx_1row_reduce:
+	VADDPD Y1, Y0, Y0
+	VEXTRACTF128 $1, Y0, X1
+	VADDPD X1, X0, X0
+	VUNPCKHPD X0, X0, X1
+	VADDSD X1, X0, X0
+	TESTQ CX, CX
+	JZ l2_idx_avx_1row_store
+
+l2_idx_avx_1row_scalar:
+	VCVTSS2SD (DI), X2, X2
+	VCVTSS2SD (SI), X3, X3
+	VSUBSD X3, X2, X2
+	VMULSD X2, X2, X2
+	VADDSD X2, X0, X0
+	ADDQ $4, SI
+	ADDQ $4, DI
+	DECQ CX
+	JNZ l2_idx_avx_1row_scalar
+
+l2_idx_avx_1row_store:
+	VMOVSD X0, (R8)
+	ADDQ $8, R8
+	DECQ R13
+	JMP l2_idx_avx_row1
+
+l2_idx_avx_done:
+	VZEROUPPER
+	RET
+
+// 4-row unrolled indexed batch FP64-accumulated L2 squared kernel (AVX-512).
+// func l2SquaredFloat32IndexedAVX512(query []float32, flat []float32, dims int, ordinals []uint32, dst []float64, rows int)
+TEXT ·l2SquaredFloat32IndexedAVX512(SB), NOSPLIT, $0-112
+	MOVQ query_base+0(FP), R10
+	MOVQ flat_base+24(FP), R9
+	MOVQ dims+48(FP), R12
+	MOVQ ordinals_base+56(FP), R11
+	MOVQ dst_base+80(FP), R8
+	MOVQ rows+104(FP), R13
+
+l2_idx_avx512_row4:
+	CMPQ R13, $4
+	JL l2_idx_avx512_row1
+	MOVL (R11), AX
+	IMULQ R12, AX
+	LEAQ (R9)(AX*4), SI
+	MOVL 4(R11), AX
+	IMULQ R12, AX
+	LEAQ (R9)(AX*4), DI
+	MOVL 8(R11), AX
+	IMULQ R12, AX
+	LEAQ (R9)(AX*4), R14
+	MOVL 12(R11), AX
+	IMULQ R12, AX
+	LEAQ (R9)(AX*4), R15
+	ADDQ $16, R11
+	MOVQ R10, BX
+	MOVQ R12, CX
+
+	VXORPD Z0, Z0, Z0
+	VXORPD Z1, Z1, Z1
+	VXORPD Z2, Z2, Z2
+	VXORPD Z3, Z3, Z3
+
+l2_idx_avx512_4row_loop16:
+	CMPQ CX, $16
+	JL l2_idx_avx512_4row_tail8
+	VCVTPS2PD (BX), Z4
+	VCVTPS2PD 32(BX), Z5
+
+	VCVTPS2PD (SI), Z6
+	VCVTPS2PD 32(SI), Z7
+	VSUBPD Z6, Z4, Z6
+	VSUBPD Z7, Z5, Z7
+	VMULPD Z6, Z6, Z6
+	VMULPD Z7, Z7, Z7
+	VADDPD Z6, Z0, Z0
+	VADDPD Z7, Z0, Z0
+
+	VCVTPS2PD (DI), Z6
+	VCVTPS2PD 32(DI), Z7
+	VSUBPD Z6, Z4, Z6
+	VSUBPD Z7, Z5, Z7
+	VMULPD Z6, Z6, Z6
+	VMULPD Z7, Z7, Z7
+	VADDPD Z6, Z1, Z1
+	VADDPD Z7, Z1, Z1
+
+	VCVTPS2PD (R14), Z6
+	VCVTPS2PD 32(R14), Z7
+	VSUBPD Z6, Z4, Z6
+	VSUBPD Z7, Z5, Z7
+	VMULPD Z6, Z6, Z6
+	VMULPD Z7, Z7, Z7
+	VADDPD Z6, Z2, Z2
+	VADDPD Z7, Z2, Z2
+
+	VCVTPS2PD (R15), Z6
+	VCVTPS2PD 32(R15), Z7
+	VSUBPD Z6, Z4, Z6
+	VSUBPD Z7, Z5, Z7
+	VMULPD Z6, Z6, Z6
+	VMULPD Z7, Z7, Z7
+	VADDPD Z6, Z3, Z3
+	VADDPD Z7, Z3, Z3
+
+	ADDQ $64, BX
+	ADDQ $64, SI
+	ADDQ $64, DI
+	ADDQ $64, R14
+	ADDQ $64, R15
+	SUBQ $16, CX
+	JMP l2_idx_avx512_4row_loop16
+
+l2_idx_avx512_4row_tail8:
+	CMPQ CX, $8
+	JL l2_idx_avx512_4row_reduce
+	VCVTPS2PD (BX), Z4
+
+	VCVTPS2PD (SI), Z6
+	VSUBPD Z6, Z4, Z6
+	VMULPD Z6, Z6, Z6
+	VADDPD Z6, Z0, Z0
+
+	VCVTPS2PD (DI), Z6
+	VSUBPD Z6, Z4, Z6
+	VMULPD Z6, Z6, Z6
+	VADDPD Z6, Z1, Z1
+
+	VCVTPS2PD (R14), Z6
+	VSUBPD Z6, Z4, Z6
+	VMULPD Z6, Z6, Z6
+	VADDPD Z6, Z2, Z2
+
+	VCVTPS2PD (R15), Z6
+	VSUBPD Z6, Z4, Z6
+	VMULPD Z6, Z6, Z6
+	VADDPD Z6, Z3, Z3
+
+	ADDQ $32, BX
+	ADDQ $32, SI
+	ADDQ $32, DI
+	ADDQ $32, R14
+	ADDQ $32, R15
+	SUBQ $8, CX
+
+l2_idx_avx512_4row_reduce:
+	VEXTRACTF64X4 $1, Z0, Y6
+	VADDPD Y6, Y0, Y0
+	VEXTRACTF128 $1, Y0, X6
+	VADDPD X6, X0, X0
+	VUNPCKHPD X0, X0, X6
+	VADDSD X6, X0, X0
+
+	VEXTRACTF64X4 $1, Z1, Y6
+	VADDPD Y6, Y1, Y1
+	VEXTRACTF128 $1, Y1, X6
+	VADDPD X6, X1, X1
+	VUNPCKHPD X1, X1, X6
+	VADDSD X6, X1, X1
+
+	VEXTRACTF64X4 $1, Z2, Y6
+	VADDPD Y6, Y2, Y2
+	VEXTRACTF128 $1, Y2, X6
+	VADDPD X6, X2, X2
+	VUNPCKHPD X2, X2, X6
+	VADDSD X6, X2, X2
+
+	VEXTRACTF64X4 $1, Z3, Y6
+	VADDPD Y6, Y3, Y3
+	VEXTRACTF128 $1, Y3, X6
+	VADDPD X6, X3, X3
+	VUNPCKHPD X3, X3, X6
+	VADDSD X6, X3, X3
+
+	TESTQ CX, CX
+	JZ l2_idx_avx512_4row_store
+
+l2_idx_avx512_4row_scalar:
+	VCVTSS2SD (BX), X4, X4
+
+	VCVTSS2SD (SI), X6, X6
+	VSUBSD X6, X4, X6
+	VMULSD X6, X6, X6
+	VADDSD X6, X0, X0
+
+	VCVTSS2SD (DI), X6, X6
+	VSUBSD X6, X4, X6
+	VMULSD X6, X6, X6
+	VADDSD X6, X1, X1
+
+	VCVTSS2SD (R14), X6, X6
+	VSUBSD X6, X4, X6
+	VMULSD X6, X6, X6
+	VADDSD X6, X2, X2
+
+	VCVTSS2SD (R15), X6, X6
+	VSUBSD X6, X4, X6
+	VMULSD X6, X6, X6
+	VADDSD X6, X3, X3
+
+	ADDQ $4, BX
+	ADDQ $4, SI
+	ADDQ $4, DI
+	ADDQ $4, R14
+	ADDQ $4, R15
+	DECQ CX
+	JNZ l2_idx_avx512_4row_scalar
+
+l2_idx_avx512_4row_store:
+	VMOVSD X0, (R8)
+	VMOVSD X1, 8(R8)
+	VMOVSD X2, 16(R8)
+	VMOVSD X3, 24(R8)
+	ADDQ $32, R8
+	SUBQ $4, R13
+	JMP l2_idx_avx512_row4
+
+l2_idx_avx512_row1:
+	TESTQ R13, R13
+	JZ l2_idx_avx512_done
+	MOVL (R11), AX
+	ADDQ $4, R11
+	IMULQ R12, AX
+	LEAQ (R9)(AX*4), SI
+	MOVQ R10, DI
+	MOVQ R12, CX
+
+	VXORPD Z0, Z0, Z0
+	VXORPD Z1, Z1, Z1
+
+l2_idx_avx512_1row_loop16:
+	CMPQ CX, $16
+	JL l2_idx_avx512_1row_tail8
+	VCVTPS2PD (DI), Z2
+	VCVTPS2PD (SI), Z3
+	VCVTPS2PD 32(DI), Z4
+	VCVTPS2PD 32(SI), Z5
+	VSUBPD Z3, Z2, Z2
+	VSUBPD Z5, Z4, Z4
+	VMULPD Z2, Z2, Z2
+	VMULPD Z4, Z4, Z4
+	VADDPD Z2, Z0, Z0
+	VADDPD Z4, Z1, Z1
+	ADDQ $64, SI
+	ADDQ $64, DI
+	SUBQ $16, CX
+	JMP l2_idx_avx512_1row_loop16
+
+l2_idx_avx512_1row_tail8:
+	CMPQ CX, $8
+	JL l2_idx_avx512_1row_reduce
+	VCVTPS2PD (DI), Z2
+	VCVTPS2PD (SI), Z3
+	VSUBPD Z3, Z2, Z2
+	VMULPD Z2, Z2, Z2
+	VADDPD Z2, Z0, Z0
+	ADDQ $32, SI
+	ADDQ $32, DI
+	SUBQ $8, CX
+
+l2_idx_avx512_1row_reduce:
+	VADDPD Z1, Z0, Z0
+	VEXTRACTF64X4 $1, Z0, Y1
+	VADDPD Y1, Y0, Y0
+	VEXTRACTF128 $1, Y0, X1
+	VADDPD X1, X0, X0
+	VUNPCKHPD X0, X0, X1
+	VADDSD X1, X0, X0
+	TESTQ CX, CX
+	JZ l2_idx_avx512_1row_store
+
+l2_idx_avx512_1row_scalar:
+	VCVTSS2SD (DI), X2, X2
+	VCVTSS2SD (SI), X3, X3
+	VSUBSD X3, X2, X2
+	VMULSD X2, X2, X2
+	VADDSD X2, X0, X0
+	ADDQ $4, SI
+	ADDQ $4, DI
+	DECQ CX
+	JNZ l2_idx_avx512_1row_scalar
+
+l2_idx_avx512_1row_store:
+	VMOVSD X0, (R8)
+	ADDQ $8, R8
+	DECQ R13
+	JMP l2_idx_avx512_row1
+
+l2_idx_avx512_done:
+	VZEROUPPER
+	RET

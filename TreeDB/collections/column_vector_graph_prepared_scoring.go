@@ -5,6 +5,7 @@ import (
 	"math"
 
 	"github.com/snissn/gomap/TreeDB/internal/typeddecode"
+	"github.com/snissn/gomap/TreeDB/internal/vectorops"
 )
 
 const (
@@ -308,7 +309,7 @@ func (s *columnVectorGraphSearchSource) scorePreparedOrdinal(plan *columnVectorG
 	var score float64
 	switch s.reader.def.Metric {
 	case VectorMetricL2:
-		score = -columnVectorGraphNativeL2SquaredFloat64(query, vector)
+		score = -vectorops.L2SquaredFloat32(query, vector)
 	case VectorMetricInnerProduct:
 		dot := float64(vectorDotProductFloat32(query, vector))
 		if math.IsInf(dot, 0) || math.IsNaN(dot) {

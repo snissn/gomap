@@ -470,30 +470,16 @@ func exactVectorDistance(left, right []float32, metric VectorMetric) (float32, e
 		}
 		return vectorops.CosineDistanceFloat32Normalized(left, right, 1/math.Sqrt(leftNorm), 1/math.Sqrt(rightNorm)), nil
 	case VectorMetricL2:
-		var sum float64
-		for i := range left {
-			d := float64(left[i]) - float64(right[i])
-			sum += d * d
-		}
-		return float32(sum), nil
+		return float32(vectorops.L2SquaredFloat32(left, right)), nil
 	case VectorMetricInnerProduct:
-		var dot float64
-		for i := range left {
-			dot += float64(left[i]) * float64(right[i])
-		}
-		return float32(-dot), nil
+		return float32(-vectorops.DotFloat32AsFloat64(left, right)), nil
 	default:
 		return 0, fmt.Errorf("collections: unsupported vector metric %d", metric)
 	}
 }
 
 func vectorNormSquared(vector []float32) float64 {
-	var sum float64
-	for _, v := range vector {
-		f := float64(v)
-		sum += f * f
-	}
-	return sum
+	return vectorops.DotFloat32AsFloat64(vector, vector)
 }
 
 func validateFloat32Vector(vector []float32) error {

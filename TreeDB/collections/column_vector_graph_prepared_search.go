@@ -204,7 +204,13 @@ func (v *columnVectorGraphPreparedSearchView) indexedScoringDefaultEligible() bo
 }
 
 func (v *columnVectorGraphPreparedSearchView) indexedScoreBatchOptimizedEligible(count int) bool {
-	return v != nil && v.ready() && v.vector.singlePart != nil && vectorops.DotFloat32IndexedOptimizedEligible(count, v.dims)
+	if v == nil || !v.ready() || v.vector.singlePart == nil {
+		return false
+	}
+	if v.metric == VectorMetricL2 {
+		return vectorops.L2SquaredFloat32IndexedOptimizedEligible(count, v.dims)
+	}
+	return vectorops.DotFloat32IndexedOptimizedEligible(count, v.dims)
 }
 
 func (v *columnVectorGraphPreparedSearchView) recordIndexedScoreBatchMinimalCounters(counters *columnVectorGraphPreparedMinimalSearchCounters, ordinals []int) {
@@ -242,6 +248,9 @@ func (v *columnVectorGraphPreparedSearchView) recordIndexedScoreBatchMinimalCoun
 		}
 		runLen := runEnd - runStart
 		optimized := vectorops.DotFloat32IndexedOptimizedEligible(runLen, v.dims)
+		if v.metric == VectorMetricL2 {
+			optimized = vectorops.L2SquaredFloat32IndexedOptimizedEligible(runLen, v.dims)
+		}
 		counters.recordPreparedScoreBatch(ordinals[runStart:runEnd], optimized, !optimized)
 		runStart = runEnd
 	}
@@ -612,7 +621,7 @@ func (v *columnVectorGraphPreparedSearchView) scoreOrdinalsScalar(plan *columnVe
 }
 
 func (v *columnVectorGraphPreparedSearchView) scoreOrdinalsIndexed(plan *columnVectorGraphSearchPlan, query []float32, queryInvNorm float32, ordinals []int, dst []float64, scratch *columnVectorGraphNativeSearchScratch, stats *columnVectorGraphNativeSearchStats) ([]float64, bool, error) {
-	if v == nil || !v.ready() || v.metric == VectorMetricL2 || len(query) != v.dims || len(ordinals) == 0 || scratch == nil {
+	if v == nil || !v.ready() || len(query) != v.dims || len(ordinals) == 0 || scratch == nil {
 		return dst, false, nil
 	}
 	if got, ok, err := v.scoreOrdinalsIndexedSinglePart(plan, query, queryInvNorm, ordinals, dst, scratch, stats); ok || err != nil {
@@ -646,7 +655,9 @@ func (v *columnVectorGraphPreparedSearchView) scoreOrdinalsIndexed(plan *columnV
 		return dst, false, nil
 	}
 	scratch.scoreTileRowIDs = ensureColumnVectorGraphNativeUint32Scratch(scratch.scoreTileRowIDs, maxRun)
-	scratch.scoreTileDots = ensureColumnVectorGraphNativeFloat32Scratch(scratch.scoreTileDots, maxRun)
+	if v.metric != VectorMetricL2 {
+		scratch.scoreTileDots = ensureColumnVectorGraphNativeFloat32Scratch(scratch.scoreTileDots, maxRun)
+	}
 	var optimizedCalls uint64
 	var scalarFallbackCalls uint64
 	for runStart := 0; runStart < len(ordinals); {
@@ -664,6 +675,28 @@ func (v *columnVectorGraphPreparedSearchView) scoreOrdinalsIndexed(plan *columnV
 		for i, ordinal := range ordinals[runStart:runEnd] {
 			_, row, _ := v.vector.locationForOrdinal(ordinal)
 			rowIDs[i] = uint32(row)
+		}
+		if v.metric == VectorMetricL2 {
+			scoreStart := columnVectorGraphNativeSearchStartDistanceKernel(stats)
+			status := vectorops.L2SquaredFloat32IndexedPrevalidated(query, part.values, v.dims, rowIDs, dst[runStart:runEnd])
+			columnVectorGraphNativeSearchFinishDistanceKernel(stats, scoreStart)
+			if status.Invalid || status.Rows != runLen {
+				return dst, false, nil
+			}
+			if status.Optimized {
+				optimizedCalls++
+			} else {
+				scalarFallbackCalls++
+			}
+			for i, ordinal := range ordinals[runStart:runEnd] {
+				score := -dst[runStart+i]
+				if math.IsNaN(score) || math.IsInf(score, 0) {
+					return dst, true, fmt.Errorf("collections: column_graph candidate ordinal=%d l2 score is not finite", ordinal)
+				}
+				dst[runStart+i] = score
+			}
+			runStart = runEnd
+			continue
 		}
 		dots := scratch.scoreTileDots[:runLen]
 		scoreStart := columnVectorGraphNativeSearchStartDistanceKernel(stats)
@@ -736,6 +769,53 @@ func (v *columnVectorGraphPreparedSearchView) scoreOrdinalsIndexedSinglePart(pla
 	}
 	dims := v.dims
 	values := part.values
+	if v.metric == VectorMetricL2 {
+		scratch.scoreTileRowIDs = ensureColumnVectorGraphNativeUint32Scratch(scratch.scoreTileRowIDs, len(ordinals))
+		rowIDs := scratch.scoreTileRowIDs[:len(ordinals)]
+		if rowIndexByOrdinal == nil {
+			for i, ordinal := range ordinals {
+				if ordinal < 0 || ordinal >= v.rows || ordinal >= part.rows || uint64(ordinal) > uint64(^uint32(0)) {
+					return dst, false, nil
+				}
+				rowIDs[i] = uint32(ordinal)
+			}
+		} else {
+			for i, ordinal := range ordinals {
+				if ordinal < 0 || ordinal >= v.rows {
+					return dst, false, nil
+				}
+				rowID := rowIndexByOrdinal[ordinal]
+				if uint64(rowID) >= uint64(part.rows) {
+					return dst, false, nil
+				}
+				rowIDs[i] = rowID
+			}
+		}
+		scoreStart := columnVectorGraphNativeSearchStartDistanceKernel(stats)
+		status := vectorops.L2SquaredFloat32IndexedPrevalidated(query, values, dims, rowIDs, dst)
+		columnVectorGraphNativeSearchFinishDistanceKernel(stats, scoreStart)
+		if status.Invalid || status.Rows != len(ordinals) {
+			return dst, false, nil
+		}
+		for i, ordinal := range ordinals {
+			score := -dst[i]
+			if math.IsNaN(score) || math.IsInf(score, 0) {
+				return dst, true, fmt.Errorf("collections: column_graph candidate ordinal=%d l2 score is not finite", ordinal)
+			}
+			dst[i] = score
+		}
+		if stats != nil {
+			recordColumnVectorGraphScoreBatchStats(stats, len(ordinals), false, false)
+			if status.Optimized {
+				stats.ScoreBatchOptimizedCalls++
+			} else {
+				stats.ScoreBatchScalarFallbackCalls++
+			}
+			v.recordScoreStats(stats, plan, ordinals...)
+			v.recordMappingStatsCount(stats, len(ordinals))
+		}
+		return dst, true, nil
+	}
 	if !vectorops.DotFloat32BatchOptimizedAvailable() {
 		if rowIndexByOrdinal == nil {
 			for i, ordinal := range ordinals {
