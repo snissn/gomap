@@ -1409,11 +1409,21 @@ func normalizeCastTargetType(raw string) (string, error) {
 		if len(mods) > 1 {
 			return "", fmt.Errorf("%w: type FLOAT accepts at most 1 precision modifier", ErrSyntax)
 		}
-		if len(mods) == 1 && (mods[0] < 1 || mods[0] > 53) {
-			return "", fmt.Errorf("%w: FLOAT precision %d must be between 1 and 53", ErrSyntax, mods[0])
+		if len(mods) == 1 {
+			if mods[0] < 1 || mods[0] > 53 {
+				return "", fmt.Errorf("%w: FLOAT precision %d must be between 1 and 53", ErrSyntax, mods[0])
+			}
+			if mods[0] <= 24 {
+				return "FLOAT4", nil
+			}
 		}
 		return "FLOAT64", nil
-	case "FLOAT4", "FLOAT8", "FLOAT64", "REAL", "DOUBLE", "DOUBLE PRECISION":
+	case "FLOAT4", "REAL":
+		if len(mods) > 0 {
+			return "", fmt.Errorf("%w: type %s does not accept type modifiers", ErrSyntax, base)
+		}
+		return "FLOAT4", nil
+	case "FLOAT8", "FLOAT64", "DOUBLE", "DOUBLE PRECISION":
 		if len(mods) > 0 {
 			return "", fmt.Errorf("%w: type %s does not accept type modifiers", ErrSyntax, base)
 		}

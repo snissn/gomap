@@ -2195,7 +2195,41 @@ func EvalCastValue(v Value, target string, arena *ByteArena) (Value, error) {
 			return evalNumericCastValue(v, prec, scale)
 		}
 		fallthrough
-	case "FLOAT", "FLOAT4", "FLOAT8", "FLOAT64", "DOUBLE", "DOUBLE PRECISION", "REAL":
+	case "FLOAT4", "REAL":
+		switch v.Kind {
+		case KindFloat64:
+			f32 := float32(v.F64)
+			if !math.IsInf(v.F64, 0) && !math.IsNaN(v.F64) && (math.IsInf(float64(f32), 0) || (v.F64 != 0 && f32 == 0)) {
+				return Value{}, fmt.Errorf("value %v is out of range for type real", v.F64)
+			}
+			return Float64Value(float64(f32)), nil
+		case KindInt64:
+			return Float64Value(float64(float32(v.I64))), nil
+		case KindUint64:
+			return Float64Value(float64(float32(v.U64))), nil
+		case KindBool:
+			if v.Bool {
+				return Float64Value(1), nil
+			}
+			return Float64Value(0), nil
+		case KindString:
+			s := strings.TrimSpace(v.AsStringUnsafe())
+			f, err := strconv.ParseFloat(s, 32)
+			if err != nil {
+				if errors.Is(err, strconv.ErrRange) {
+					return Value{}, fmt.Errorf("value %q is out of range for type real", v.AsString())
+				}
+				return Value{}, fmt.Errorf("invalid input syntax for type real: %q", v.AsString())
+			}
+			f32 := float32(f)
+			if f32 == 0 && floatStringHasNonZeroMantissa(s) {
+				return Value{}, fmt.Errorf("value %q is out of range for type real", v.AsString())
+			}
+			return Float64Value(float64(f32)), nil
+		default:
+			return NullValue(), nil
+		}
+	case "FLOAT", "FLOAT8", "FLOAT64", "DOUBLE", "DOUBLE PRECISION":
 		switch v.Kind {
 		case KindFloat64:
 			return v, nil
@@ -3848,4 +3882,17 @@ func evalUnsignedOrMixedIntBinary(op BinaryOp, lv, rv Value, semantics NullSeman
 		return nonNegMagnitudeValue(rem), nil
 	}
 	return NullValue(), nil
+}
+
+func floatStringHasNonZeroMantissa(s string) bool {
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c == 'e' || c == 'E' {
+			break
+		}
+		if c >= '1' && c <= '9' {
+			return true
+		}
+	}
+	return false
 }

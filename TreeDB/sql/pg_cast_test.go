@@ -1243,3 +1243,81 @@ func TestPGCast_IntegerWidthBounds(t *testing.T) {
 		t.Fatalf("dynamic 2147483648::int4: expected overflow error, got nil")
 	}
 }
+
+func TestPGCast_Float4PrecisionAndRange(t *testing.T) {
+	mgr, cleanup := openTestManager(t)
+	defer cleanup()
+	db := tdbsql.OpenDB(mgr)
+	defer func() { _ = db.Close() }()
+
+	okCases := []struct {
+		query string
+		want  float64
+	}{
+		{`SELECT '16777217'::float4`, 16777216},
+		{`SELECT '16777217'::real`, 16777216},
+		{`SELECT '16777217'::float(24)`, 16777216},
+		{`SELECT 16777217::float4`, 16777216},
+		{`SELECT float4 '16777217'`, 16777216},
+		{`SELECT '16777217'::float(25)`, 16777217},
+		{`SELECT '16777217'::float8`, 16777217},
+		{`SELECT '0'::float4`, 0},
+		{`SELECT '-0.0'::float4`, 0},
+	}
+	for _, tc := range okCases {
+		var got float64
+		if err := db.QueryRow(tc.query).Scan(&got); err != nil {
+			t.Fatalf("%s: unexpected error: %v", tc.query, err)
+		}
+		if got != tc.want {
+			t.Fatalf("%s: got %v, want %v", tc.query, got, tc.want)
+		}
+	}
+
+	errCases := []string{
+		`SELECT '1e100'::float4`,
+		`SELECT '-1e100'::real`,
+		`SELECT '1e100'::float(24)`,
+		`SELECT (1e100)::float4`,
+		`SELECT '1e-50'::float4`,
+		`SELECT '-1e-50'::real`,
+		`SELECT (1e-50)::float4`,
+		`SELECT '1.5'::float(0)`,
+		`SELECT '1.5'::float(54)`,
+	}
+	for _, q := range errCases {
+		var dummy float64
+		if err := db.QueryRow(q).Scan(&dummy); err == nil {
+			t.Fatalf("%s: expected range/precision error, got nil (val=%v)", q, dummy)
+		}
+	}
+
+	// Dynamic FROM-backed and DML INSERT enforcement for FLOAT4.
+	if _, err := db.Exec(`CREATE TABLE pg_cast_f4 (_id TEXT PRIMARY KEY, x DOUBLE, s TEXT)`); err != nil {
+		t.Fatalf("CREATE TABLE pg_cast_f4: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO pg_cast_f4 (_id, x, s) VALUES ('1', '16777217'::float4, '16777217')`); err != nil {
+		t.Fatalf("INSERT float4: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO pg_cast_f4 (_id, x, s) VALUES ('2', 1e100, '1e100')`); err != nil {
+		t.Fatalf("INSERT 1e100: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO pg_cast_f4 (_id, x, s) VALUES ('bad', '1e100'::float4, 'x')`); err == nil {
+		t.Fatalf("INSERT 1e100::float4: expected overflow error, got nil")
+	}
+
+	var storedX, dynS float64
+	if err := db.QueryRow(`SELECT x, s::float4 FROM pg_cast_f4 WHERE _id = '1'`).Scan(&storedX, &dynS); err != nil {
+		t.Fatalf("SELECT pg_cast_f4 row 1: %v", err)
+	}
+	if storedX != 16777216 || dynS != 16777216 {
+		t.Fatalf("row 1 = (%v, %v), want (16777216, 16777216)", storedX, dynS)
+	}
+	var dummy float64
+	if err := db.QueryRow(`SELECT x::float4 FROM pg_cast_f4 WHERE _id = '2'`).Scan(&dummy); err == nil {
+		t.Fatalf("dynamic 1e100::float4: expected overflow error, got nil")
+	}
+	if err := db.QueryRow(`SELECT s::float4 FROM pg_cast_f4 WHERE _id = '2'`).Scan(&dummy); err == nil {
+		t.Fatalf("dynamic string 1e100::float4: expected overflow error, got nil")
+	}
+}
