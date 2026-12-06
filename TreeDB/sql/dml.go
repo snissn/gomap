@@ -1777,6 +1777,13 @@ func rowSchemaHasColumn(schema *collections.RowSchema, name string) bool {
 }
 
 func collectionDeclaresTypedColumn(meta collections.CollectionMeta, name string) bool {
+	if meta.Options.DeclaredColumns != nil {
+		for _, c := range *meta.Options.DeclaredColumns {
+			if c == name {
+				return true
+			}
+		}
+	}
 	if rowSchemaHasColumn(meta.Options.RowSchema, name) {
 		return true
 	}

@@ -471,7 +471,7 @@ func TestSQLDDLFailClosedNegativeCases(t *testing.T) {
 			{"hybrid_missing_columns", `CREATE TABLE t7 ENGINE = hybrid`},
 			{"column_full_retained_conflict", `CREATE TABLE t8 (dept TEXT NOT NULL) ENGINE = column WITH (retained_payload = 'full')`},
 			{"hybrid_none_retained_conflict", `CREATE TABLE t9 (dept TEXT NOT NULL) ENGINE = hybrid WITH (retained_payload = 'none')`},
-			{"document_with_columns_conflict", `CREATE TABLE t10 (id BIGINT) ENGINE = document`},
+			{"document_with_columns_option_conflict", `CREATE TABLE t10 (id BIGINT) ENGINE = document WITH (columns = 'id')`},
 			{"document_with_sort_key_conflict", `CREATE TABLE t11 ENGINE = document WITH (sort_key = 'id')`},
 			{"row_with_metric_conflict", `CREATE TABLE t12 (id BIGINT) ENGINE = row WITH (metric = 'cosine')`},
 			{"invalid_column_type", `CREATE TABLE t13 (x BOGUSTYPE) ENGINE = row`},
