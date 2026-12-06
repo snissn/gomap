@@ -1,0 +1,440 @@
+package sql_test
+
+import (
+	stdsql "database/sql"
+	"strings"
+	"testing"
+
+	tdbsql "github.com/snissn/gomap/TreeDB/sql"
+)
+
+func TestPGCast_LexerDoubleColon(t *testing.T) {
+	lex := tdbsql.NewLexer("'1'::int4::text")
+	var kinds []tdbsql.TokenKind
+	for {
+		tok := lex.Next()
+		if tok.Kind == tdbsql.TokEOF {
+			break
+		}
+		kinds = append(kinds, tok.Kind)
+	}
+	want := []tdbsql.TokenKind{
+		tdbsql.TokString,
+		tdbsql.TokDoubleColon,
+		tdbsql.TokIdent,
+		tdbsql.TokDoubleColon,
+		tdbsql.TokIdent,
+	}
+	if len(kinds) != len(want) {
+		t.Fatalf("token count = %d, want %d (%v)", len(kinds), len(want), kinds)
+	}
+	for i := range want {
+		if kinds[i] != want[i] {
+			t.Fatalf("token[%d] = %v, want %v", i, kinds[i], want[i])
+		}
+	}
+
+	// Single colon must remain a syntax error.
+	badLex := tdbsql.NewLexer("1:int4")
+	_ = badLex.Next() // 1
+	errTok := badLex.Next()
+	if errTok.Kind != tdbsql.TokError {
+		t.Fatalf("single colon token kind = %v, want TokError", errTok.Kind)
+	}
+	if !strings.Contains(errTok.Raw, "unexpected character ':'") {
+		t.Fatalf("single colon error = %q, want unexpected character ':'", errTok.Raw)
+	}
+}
+
+func TestPGCast_PostfixAndChained(t *testing.T) {
+	mgr, cleanup := openTestManager(t)
+	defer cleanup()
+	db := tdbsql.OpenDB(mgr)
+	defer func() { _ = db.Close() }()
+
+	intCases := []struct {
+		query string
+		want  int64
+	}{
+		{`SELECT '123'::int4`, 123},
+		{`SELECT '42'::int8`, 42},
+		{`SELECT '7'::int2`, 7},
+		{`SELECT '99'::integer`, 99},
+		{`SELECT '100'::bigint`, 100},
+		{`SELECT '5'::smallint`, 5},
+		{`SELECT '123'::pg_catalog.int4`, 123},
+		{`SELECT -5::int4`, -5},
+		{`SELECT (-5)::int4`, -5},
+		{`SELECT (CONCAT('1', '2'))::int4`, 12},
+		{`SELECT CAST('42' AS int4)`, 42},
+	}
+	for _, tc := range intCases {
+		var got int64
+		if err := db.QueryRow(tc.query).Scan(&got); err != nil {
+			t.Fatalf("%s: unexpected error: %v", tc.query, err)
+		}
+		if got != tc.want {
+			t.Fatalf("%s: got %d, want %d", tc.query, got, tc.want)
+		}
+	}
+
+	floatCases := []struct {
+		query string
+		want  float64
+	}{
+		{`SELECT '1.5'::float4`, 1.5},
+		{`SELECT '2.5'::float8`, 2.5},
+		{`SELECT '3.25'::real`, 3.25},
+		{`SELECT '4.5'::double precision`, 4.5},
+		{`SELECT '3.14'::numeric`, 3.14},
+		{`SELECT '3.14'::numeric(10, 2)`, 3.14},
+		{`SELECT '6.5'::decimal(8, 2)`, 6.5},
+		{`SELECT CAST('4.5' AS double precision)`, 4.5},
+		{`SELECT CAST('3.14' AS numeric(10, 2))`, 3.14},
+	}
+	for _, tc := range floatCases {
+		var got float64
+		if err := db.QueryRow(tc.query).Scan(&got); err != nil {
+			t.Fatalf("%s: unexpected error: %v", tc.query, err)
+		}
+		if got != tc.want {
+			t.Fatalf("%s: got %v, want %v", tc.query, got, tc.want)
+		}
+	}
+
+	textCases := []struct {
+		query string
+		want  string
+	}{
+		{`SELECT true::text`, "true"},
+		{`SELECT false::text`, "false"},
+		{`SELECT 123::text`, "123"},
+		{`SELECT (-5)::text`, "-5"},
+		{`SELECT (1 + 2)::text`, "3"},
+		{`SELECT '1'::int4::text`, "1"},
+		{`SELECT '42'::int4::float8::text`, "42"},
+		{`SELECT '1'::int4::bool::text`, "true"},
+		{`SELECT int4 '42'::text`, "42"},
+		{`SELECT 'hello'::varchar(10)`, "hello"},
+		{`SELECT 'abcd'::char(4)`, "abcd"},
+		{`SELECT 'hi'::character varying(20)`, "hi"},
+		{`SELECT '2024-01-01 00:00:00+00'::timestamp with time zone`, "2024-01-01 00:00:00+00"},
+		{`SELECT '2024-01-01 00:00:00'::timestamp without time zone`, "2024-01-01 00:00:00"},
+		{`SELECT '2024-01-01 00:00:00+00'::timestamp(6) with time zone`, "2024-01-01 00:00:00+00"},
+		{`SELECT CAST('hi' AS varchar(10))`, "hi"},
+		{`SELECT CAST('hi' AS character varying(20))`, "hi"},
+	}
+	for _, tc := range textCases {
+		var got string
+		if err := db.QueryRow(tc.query).Scan(&got); err != nil {
+			t.Fatalf("%s: unexpected error: %v", tc.query, err)
+		}
+		if got != tc.want {
+			t.Fatalf("%s: got %q, want %q", tc.query, got, tc.want)
+		}
+	}
+
+	// NULL cast to any valid type remains NULL.
+	for _, q := range []string{
+		`SELECT NULL::int4`,
+		`SELECT NULL::float8`,
+		`SELECT NULL::text`,
+		`SELECT NULL::bool`,
+	} {
+		var got stdsql.NullString
+		if err := db.QueryRow(q).Scan(&got); err != nil {
+			t.Fatalf("%s: unexpected error: %v", q, err)
+		}
+		if got.Valid {
+			t.Fatalf("%s: got valid %q, want NULL", q, got.String)
+		}
+	}
+}
+
+func TestPGCast_TypedStringLiterals(t *testing.T) {
+	mgr, cleanup := openTestManager(t)
+	defer cleanup()
+	db := tdbsql.OpenDB(mgr)
+	defer func() { _ = db.Close() }()
+
+	intCases := []struct {
+		query string
+		want  int64
+	}{
+		{`SELECT int2 '1'`, 1},
+		{`SELECT int4 '42'`, 42},
+		{`SELECT int8 '99'`, 99},
+		{`SELECT integer '5'`, 5},
+		{`SELECT bigint '10'`, 10},
+		{`SELECT smallint '2'`, 2},
+		{`SELECT int4 '40' + int4 '2'`, 42},
+	}
+	for _, tc := range intCases {
+		var got int64
+		if err := db.QueryRow(tc.query).Scan(&got); err != nil {
+			t.Fatalf("%s: unexpected error: %v", tc.query, err)
+		}
+		if got != tc.want {
+			t.Fatalf("%s: got %d, want %d", tc.query, got, tc.want)
+		}
+	}
+
+	floatCases := []struct {
+		query string
+		want  float64
+	}{
+		{`SELECT float4 '1.5'`, 1.5},
+		{`SELECT float8 '2.5'`, 2.5},
+		{`SELECT real '1.0'`, 1.0},
+		{`SELECT double precision '3.5'`, 3.5},
+		{`SELECT numeric '3.14'`, 3.14},
+		{`SELECT numeric(10, 2) '3.14'`, 3.14},
+	}
+	for _, tc := range floatCases {
+		var got float64
+		if err := db.QueryRow(tc.query).Scan(&got); err != nil {
+			t.Fatalf("%s: unexpected error: %v", tc.query, err)
+		}
+		if got != tc.want {
+			t.Fatalf("%s: got %v, want %v", tc.query, got, tc.want)
+		}
+	}
+
+	textCases := []struct {
+		query string
+		want  string
+	}{
+		{`SELECT text 'hi'`, "hi"},
+		{`SELECT varchar 'hi'`, "hi"},
+		{`SELECT varchar(10) 'hi'`, "hi"},
+		{`SELECT char 'a'`, "a"},
+		{`SELECT char(4) 'abcd'`, "abcd"},
+		{`SELECT character varying 'hello'`, "hello"},
+		{`SELECT timestamp with time zone '2024-01-01 00:00:00+00'`, "2024-01-01 00:00:00+00"},
+	}
+	for _, tc := range textCases {
+		var got string
+		if err := db.QueryRow(tc.query).Scan(&got); err != nil {
+			t.Fatalf("%s: unexpected error: %v", tc.query, err)
+		}
+		if got != tc.want {
+			t.Fatalf("%s: got %q, want %q", tc.query, got, tc.want)
+		}
+	}
+}
+
+func TestPGCast_PostgresBoolParsing(t *testing.T) {
+	mgr, cleanup := openTestManager(t)
+	defer cleanup()
+	db := tdbsql.OpenDB(mgr)
+	defer func() { _ = db.Close() }()
+
+	trueInputs := []string{"t", "T", "true", "TRUE", " True ", "y", "Y", "yes", "YES", "on", "ON", "1", " 1 "}
+	for _, s := range trueInputs {
+		for _, q := range []string{
+			"SELECT '" + s + "'::bool",
+			"SELECT '" + s + "'::boolean",
+			"SELECT bool '" + s + "'",
+			"SELECT boolean '" + s + "'",
+			"SELECT CAST('" + s + "' AS bool)",
+		} {
+			var got bool
+			if err := db.QueryRow(q).Scan(&got); err != nil {
+				t.Fatalf("%s: unexpected error: %v", q, err)
+			}
+			if !got {
+				t.Fatalf("%s: got false, want true", q)
+			}
+		}
+	}
+
+	falseInputs := []string{"f", "F", "false", "FALSE", " False ", "n", "N", "no", "NO", "off", "OFF", "0", " 0 "}
+	for _, s := range falseInputs {
+		for _, q := range []string{
+			"SELECT '" + s + "'::bool",
+			"SELECT '" + s + "'::boolean",
+			"SELECT bool '" + s + "'",
+			"SELECT boolean '" + s + "'",
+			"SELECT CAST('" + s + "' AS boolean)",
+		} {
+			var got bool
+			if err := db.QueryRow(q).Scan(&got); err != nil {
+				t.Fatalf("%s: unexpected error: %v", q, err)
+			}
+			if got {
+				t.Fatalf("%s: got true, want false", q)
+			}
+		}
+	}
+}
+
+func TestPGCast_InvalidCasts(t *testing.T) {
+	mgr, cleanup := openTestManager(t)
+	defer cleanup()
+	db := tdbsql.OpenDB(mgr)
+	defer func() { _ = db.Close() }()
+
+	badQueries := []string{
+		`SELECT bool 'test'`,
+		`SELECT boolean 'maybe'`,
+		`SELECT 'test'::bool`,
+		`SELECT CAST('test' AS boolean)`,
+		`SELECT 'abc'::int4`,
+		`SELECT int4 'abc'`,
+		`SELECT 'abc'::float8`,
+		`SELECT float8 'notanumber'`,
+		`SELECT 1:int4`,
+		`SELECT '1'::nonexistent_pg_type`,
+	}
+	for _, q := range badQueries {
+		var dummy any
+		err := db.QueryRow(q).Scan(&dummy)
+		if err == nil {
+			t.Fatalf("%s: expected error, got nil (val=%v)", q, dummy)
+		}
+	}
+}
+
+func TestPGCast_FromBackedQueriesAndPredicates(t *testing.T) {
+	mgr, cleanup := openTestManager(t)
+	defer cleanup()
+	db := tdbsql.OpenDB(mgr)
+	defer func() { _ = db.Close() }()
+
+	if _, err := db.Exec(`CREATE TABLE pg_cast_t (
+		_id TEXT PRIMARY KEY,
+		num INT,
+		num_str TEXT,
+		flt_str TEXT,
+		flag_str TEXT,
+		text TEXT,
+		bool TEXT
+	)`); err != nil {
+		t.Fatalf("CREATE TABLE: %v", err)
+	}
+
+	rowsToInsert := []struct {
+		id, numStr, fltStr, flagStr, textCol, boolCol string
+		num                                           int
+	}{
+		{"1", "10", "1.5", "y", "alpha", "first", 10},
+		{"2", "42", "2.5", "on", "beta", "second", 42},
+		{"3", "99", "3.5", "off", "gamma", "third", 99},
+	}
+	for _, r := range rowsToInsert {
+		if _, err := db.Exec(
+			`INSERT INTO pg_cast_t (_id, num, num_str, flt_str, flag_str, text, bool) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+			r.id, r.num, r.numStr, r.fltStr, r.flagStr, r.textCol, r.boolCol,
+		); err != nil {
+			t.Fatalf("INSERT %s: %v", r.id, err)
+		}
+	}
+
+	// Projection with :: casts and type-keyword column names (text, bool).
+	rows, err := db.Query(`SELECT text, bool, num_str::int4, flt_str::float8, flag_str::bool, num::text FROM pg_cast_t ORDER BY _id`)
+	if err != nil {
+		t.Fatalf("SELECT projection: %v", err)
+	}
+	defer func() { _ = rows.Close() }()
+
+	type projRow struct {
+		textCol, boolCol, numText string
+		numInt                    int64
+		flt                       float64
+		flag                      bool
+	}
+	var got []projRow
+	for rows.Next() {
+		var r projRow
+		if err := rows.Scan(&r.textCol, &r.boolCol, &r.numInt, &r.flt, &r.flag, &r.numText); err != nil {
+			t.Fatalf("scan: %v", err)
+		}
+		got = append(got, r)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("rows.Err: %v", err)
+	}
+	want := []projRow{
+		{"alpha", "first", "10", 10, 1.5, true},
+		{"beta", "second", "42", 42, 2.5, true},
+		{"gamma", "third", "99", 99, 3.5, false},
+	}
+	if len(got) != len(want) {
+		t.Fatalf("got %d rows, want %d", len(got), len(want))
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("row[%d] = %+v, want %+v", i, got[i], want[i])
+		}
+	}
+
+	// Aliases using type keywords must not be broken by typed literal parsing.
+	aliasRows, err := db.Query(`SELECT num_str AS bool, num_str text FROM pg_cast_t WHERE _id = '1'`)
+	if err != nil {
+		t.Fatalf("SELECT alias: %v", err)
+	}
+	cols, err := aliasRows.Columns()
+	if err != nil {
+		t.Fatalf("Columns: %v", err)
+	}
+	if len(cols) != 2 || cols[0] != "bool" || cols[1] != "text" {
+		t.Fatalf("alias columns = %v, want [bool text]", cols)
+	}
+	var a1, a2 string
+	if !aliasRows.Next() {
+		t.Fatalf("expected 1 row from alias query")
+	}
+	if err := aliasRows.Scan(&a1, &a2); err != nil {
+		t.Fatalf("scan alias: %v", err)
+	}
+	_ = aliasRows.Close()
+	if a1 != "10" || a2 != "10" {
+		t.Fatalf("alias values = (%q, %q), want (\"10\", \"10\")", a1, a2)
+	}
+
+	// WHERE predicates with :: casts and typed literals.
+	whereCases := []struct {
+		query string
+		want  []string
+	}{
+		{`SELECT _id FROM pg_cast_t WHERE num_str::int4 = 42`, []string{"2"}},
+		{`SELECT _id FROM pg_cast_t WHERE num_str::int4 = int4 '42'`, []string{"2"}},
+		{`SELECT _id FROM pg_cast_t WHERE flag_str::bool = bool 't' ORDER BY _id`, []string{"1", "2"}},
+		{`SELECT _id FROM pg_cast_t WHERE flag_str::bool = false`, []string{"3"}},
+		{`SELECT _id FROM pg_cast_t WHERE num::text = '10'`, []string{"1"}},
+		{`SELECT _id FROM pg_cast_t WHERE num_str::int4 IN ('10'::int4, '99'::int4) ORDER BY _id`, []string{"1", "3"}},
+	}
+	for _, tc := range whereCases {
+		r, err := db.Query(tc.query)
+		if err != nil {
+			t.Fatalf("%s: query error: %v", tc.query, err)
+		}
+		var ids []string
+		for r.Next() {
+			var id string
+			if err := r.Scan(&id); err != nil {
+				t.Fatalf("%s: scan error: %v", tc.query, err)
+			}
+			ids = append(ids, id)
+		}
+		if err := r.Err(); err != nil {
+			t.Fatalf("%s: rows.Err: %v", tc.query, err)
+		}
+		_ = r.Close()
+		if strings.Join(ids, ",") != strings.Join(tc.want, ",") {
+			t.Fatalf("%s: got %v, want %v", tc.query, ids, tc.want)
+		}
+	}
+
+	// Dynamic invalid boolean cast on a table row must return an error.
+	if _, err := db.Exec(`CREATE TABLE pg_cast_bad (_id TEXT PRIMARY KEY, flag_str TEXT)`); err != nil {
+		t.Fatalf("CREATE TABLE pg_cast_bad: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO pg_cast_bad (_id, flag_str) VALUES ('1', 'test')`); err != nil {
+		t.Fatalf("INSERT pg_cast_bad: %v", err)
+	}
+	var badBool bool
+	if err := db.QueryRow(`SELECT flag_str::bool FROM pg_cast_bad WHERE _id = '1'`).Scan(&badBool); err == nil {
+		t.Fatalf("expected error for dynamic flag_str::bool on 'test', got nil (val=%v)", badBool)
+	}
+}

@@ -4267,7 +4267,7 @@ func lowerExprForMem(e Expr, tbl *memTable, params []ParamValue) (*query.Expr, e
 		if err != nil {
 			return nil, err
 		}
-		return query.Call("CAST", ch, query.Lit(query.StringValue(n.TargetType))), nil
+		return lowerCastExpr(ch, n.TargetType)
 	case *CaseExpr:
 		var args []*query.Expr
 		var opExpr *query.Expr

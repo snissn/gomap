@@ -369,7 +369,7 @@ type FuncExpr struct {
 
 func (*FuncExpr) exprNode() {}
 
-// CastExpr represents CAST(expr AS targetType).
+// CastExpr represents CAST(expr AS targetType), expr::targetType, or a typed string literal.
 type CastExpr struct {
 	Expr       Expr
 	TargetType string // normalized uppercase

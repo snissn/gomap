@@ -3,7 +3,9 @@ package sql
 import (
 	"encoding/json"
 	"fmt"
+	"math"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/snissn/gomap/TreeDB/collections"
@@ -1045,7 +1047,7 @@ func (c *selectCompiler) lowerExprWithGroup(e Expr, inPostGroup bool, groupKeyNa
 		if err != nil {
 			return nil, err
 		}
-		return query.Call("CAST", inner, query.Lit(query.StringValue(n.TargetType))), nil
+		return lowerCastExpr(inner, n.TargetType)
 
 	case *CaseExpr:
 		var args []*query.Expr
@@ -1287,9 +1289,163 @@ func (c *selectCompiler) evalStaticValue(e Expr) (query.Value, error) {
 			return query.Value{}, fmt.Errorf("%w: parameter index %d out of range", ErrSyntax, n.Index+1)
 		}
 		return c.params[n.Index].Val, nil
+	case *CastExpr:
+		v, err := c.evalStaticValue(n.Expr)
+		if err != nil {
+			return query.Value{}, err
+		}
+		normTarget, err := normalizeCastTargetType(n.TargetType)
+		if err != nil {
+			return query.Value{}, err
+		}
+		return evalSQLCastValue(v, normTarget)
 	default:
 		return query.Value{}, fmt.Errorf("%w: expected literal or parameter", ErrSyntax)
 	}
+}
+
+// normalizeCastTargetType maps PostgreSQL and SQL cast target type names onto
+// the canonical TreeDB/query CAST target types ("INT64", "FLOAT64", "TEXT", "BOOL").
+func normalizeCastTargetType(raw string) (string, error) {
+	upper := strings.ToUpper(strings.TrimSpace(raw))
+	switch upper {
+	case "INT", "INT2", "INT4", "INT8", "INT64", "INTEGER", "SMALLINT", "BIGINT", "SERIAL", "BIGSERIAL", "SMALLSERIAL":
+		return "INT64", nil
+	case "FLOAT", "FLOAT4", "FLOAT8", "FLOAT64", "REAL", "DOUBLE", "DOUBLE PRECISION", "NUMERIC", "DECIMAL":
+		return "FLOAT64", nil
+	case "TEXT", "STRING", "VARCHAR", "CHAR", "CHARACTER", "CHARACTER VARYING", "BPCHAR", "NAME",
+		"DATE", "TIME", "TIME WITH TIME ZONE", "TIME WITHOUT TIME ZONE",
+		"TIMESTAMP", "TIMESTAMPTZ", "TIMESTAMP WITH TIME ZONE", "TIMESTAMP WITHOUT TIME ZONE",
+		"INTERVAL", "JSON", "JSONB", "UUID":
+		return "TEXT", nil
+	case "BOOL", "BOOLEAN":
+		return "BOOL", nil
+	default:
+		return "", fmt.Errorf("%w: unsupported cast target type %q", ErrUnsupportedSQL, raw)
+	}
+}
+
+// parsePostgresBool parses PostgreSQL boolean text literals (case-insensitive,
+// whitespace-trimmed):
+//   - true:  t, true, y, yes, on, 1
+//   - false: f, false, n, no, off, 0
+func parsePostgresBool(s string) (bool, bool) {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "t", "true", "y", "yes", "on", "1":
+		return true, true
+	case "f", "false", "n", "no", "off", "0":
+		return false, true
+	default:
+		return false, false
+	}
+}
+
+// evalSQLCastValue evaluates a cast of a scalar query.Value to a normalized
+// canonical target type ("INT64", "FLOAT64", "TEXT", "BOOL").
+func evalSQLCastValue(v query.Value, normTarget string) (query.Value, error) {
+	if v.IsNullOrMissing() {
+		return query.NullValue(), nil
+	}
+	switch normTarget {
+	case "INT64":
+		switch v.Kind {
+		case query.KindInt64:
+			return v, nil
+		case query.KindUint64:
+			if v.U64 > math.MaxInt64 {
+				return query.Value{}, fmt.Errorf("treedb/sql: value %d out of range for type integer", v.U64)
+			}
+			return query.Int64Value(int64(v.U64)), nil
+		case query.KindFloat64:
+			if math.IsNaN(v.F64) || math.IsInf(v.F64, 0) {
+				return query.Value{}, fmt.Errorf("treedb/sql: value %v out of range for type integer", v.F64)
+			}
+			return query.Int64Value(int64(v.F64)), nil
+		case query.KindBool:
+			if v.Bool {
+				return query.Int64Value(1), nil
+			}
+			return query.Int64Value(0), nil
+		case query.KindString:
+			s := strings.TrimSpace(v.AsString())
+			n, err := strconv.ParseInt(s, 10, 64)
+			if err != nil {
+				return query.Value{}, fmt.Errorf("treedb/sql: invalid input syntax for type integer: %q", v.AsString())
+			}
+			return query.Int64Value(n), nil
+		default:
+			return query.Value{}, fmt.Errorf("treedb/sql: cannot cast value of kind %s to integer", v.Kind)
+		}
+	case "FLOAT64":
+		switch v.Kind {
+		case query.KindFloat64:
+			return v, nil
+		case query.KindInt64:
+			return query.Float64Value(float64(v.I64)), nil
+		case query.KindUint64:
+			return query.Float64Value(float64(v.U64)), nil
+		case query.KindBool:
+			if v.Bool {
+				return query.Float64Value(1), nil
+			}
+			return query.Float64Value(0), nil
+		case query.KindString:
+			s := strings.TrimSpace(v.AsString())
+			f, err := strconv.ParseFloat(s, 64)
+			if err != nil {
+				return query.Value{}, fmt.Errorf("treedb/sql: invalid input syntax for type double precision: %q", v.AsString())
+			}
+			return query.Float64Value(f), nil
+		default:
+			return query.Value{}, fmt.Errorf("treedb/sql: cannot cast value of kind %s to double precision", v.Kind)
+		}
+	case "TEXT":
+		b, err := query.FormatValueString(v, nil)
+		if err != nil {
+			return query.Value{}, err
+		}
+		return query.StringBytesValue(b), nil
+	case "BOOL":
+		switch v.Kind {
+		case query.KindBool:
+			return v, nil
+		case query.KindInt64:
+			return query.BoolValue(v.I64 != 0), nil
+		case query.KindUint64:
+			return query.BoolValue(v.U64 != 0), nil
+		case query.KindFloat64:
+			return query.BoolValue(v.F64 != 0 && !math.IsNaN(v.F64)), nil
+		case query.KindString:
+			b, ok := parsePostgresBool(v.AsString())
+			if !ok {
+				return query.Value{}, fmt.Errorf("treedb/sql: invalid input syntax for type boolean: %q", v.AsString())
+			}
+			return query.BoolValue(b), nil
+		default:
+			return query.Value{}, fmt.Errorf("treedb/sql: cannot cast value of kind %s to boolean", v.Kind)
+		}
+	default:
+		return query.Value{}, fmt.Errorf("%w: unsupported cast target type %q", ErrUnsupportedSQL, normTarget)
+	}
+}
+
+// lowerCastExpr lowers a SQL CastExpr to a TreeDB/query expression. Static
+// literal operands are folded eagerly using PostgreSQL cast semantics so both
+// FROM-less and FROM-backed queries evaluate identically and reject invalid
+// literal casts such as `bool 'test'`.
+func lowerCastExpr(inner *query.Expr, targetType string) (*query.Expr, error) {
+	normTarget, err := normalizeCastTargetType(targetType)
+	if err != nil {
+		return nil, err
+	}
+	if inner != nil && inner.Kind == query.ExprLiteral {
+		v, err := evalSQLCastValue(inner.Lit, normTarget)
+		if err != nil {
+			return nil, err
+		}
+		return query.Lit(v), nil
+	}
+	return query.Call("CAST", inner, query.Lit(query.StringValue(normTarget))), nil
 }
 
 func (c *selectCompiler) evalIntParam(e Expr, clause string) (int, error) {
