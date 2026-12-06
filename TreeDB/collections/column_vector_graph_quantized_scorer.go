@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"math"
-	"math/bits"
 
 	"github.com/snissn/gomap/TreeDB/internal/brq"
 	"github.com/snissn/gomap/TreeDB/internal/quantizedasset"
@@ -1016,14 +1015,83 @@ func (s *columnVectorGraphBRQQuantizedScorer) scoreOrdinals(ordinals []int, dst 
 		return dst[:0], fmt.Errorf("collections: column_graph quantized brq_1bit scorer: %w", errColumnVectorGraphNativeSearchScratchRequired)
 	}
 	scoreStart := columnVectorGraphNativeSearchStartDistanceKernel(stats)
-	for i, ordinal := range ordinals {
-		score, err := s.scoreOrdinalUnchecked(ordinal)
+	if len(ordinals) == 1 {
+		score, err := s.scoreOrdinalUnchecked(ordinals[0])
+		columnVectorGraphNativeSearchFinishDistanceKernel(stats, scoreStart)
 		if err != nil {
-			columnVectorGraphNativeSearchFinishDistanceKernel(stats, scoreStart)
-			return dst[:i], err
+			return dst[:0], err
 		}
-		dst[i] = score
+		dst[0] = score
+		if stats != nil {
+			recordColumnVectorGraphScoreBatchStats(stats, 1, false, true)
+			s.recordScoreStats(stats, 1)
+		}
+		return dst, nil
 	}
+
+	const chunkCap = 64
+	var rowIDsBuf [chunkCap]uint32
+	var posBuf [chunkCap]uint32
+	var negBuf [chunkCap]uint32
+	rows := s.codeRows.Rows()
+
+	for chunkStart := 0; chunkStart < len(ordinals); chunkStart += chunkCap {
+		chunkEnd := chunkStart + chunkCap
+		if chunkEnd > len(ordinals) {
+			chunkEnd = len(ordinals)
+		}
+		chunk := ordinals[chunkStart:chunkEnd]
+
+		validLen := len(chunk)
+		hasInvalid := false
+		invalidOrdinal := 0
+		for k, ordinal := range chunk {
+			if ordinal < 0 || ordinal >= rows || uint64(ordinal) > uint64(^uint32(0)) {
+				validLen = k
+				hasInvalid = true
+				invalidOrdinal = ordinal
+				break
+			}
+			rowIDsBuf[k] = uint32(ordinal)
+		}
+
+		if validLen > 0 {
+			rowIDs := rowIDsBuf[:validLen]
+			posCounts := posBuf[:validLen]
+			negCounts := negBuf[:validLen]
+			if !vectorops.BRQScoreBatch4PlaneIndexed(posCounts, s.codePayload, s.query.PosQ1, s.query.PosQ2, s.query.PosQ4, s.query.PosQ8, rowIDs, s.bytesPerCode) ||
+				!vectorops.BRQScoreBatch4PlaneIndexed(negCounts, s.codePayload, s.query.NegQ1, s.query.NegQ2, s.query.NegQ4, s.query.NegQ8, rowIDs, s.bytesPerCode) {
+				columnVectorGraphNativeSearchFinishDistanceKernel(stats, scoreStart)
+				return dst[:chunkStart], fmt.Errorf("%w: column_graph quantized index %q brq_1bit batch scorer unavailable", ErrVectorIndexSearchUnavailable, s.indexName)
+			}
+			for j := 0; j < validLen; j++ {
+				ordinal := chunk[j]
+				sideStart := ordinal * 4
+				if sideStart < 0 || sideStart > len(s.codeCountPayload)-4 || sideStart > len(s.quantizedDotProductInvPayload)-4 {
+					columnVectorGraphNativeSearchFinishDistanceKernel(stats, scoreStart)
+					return dst[:chunkStart+j], fmt.Errorf("%w: column_graph quantized index %q brq_1bit side row ordinal=%d unavailable", ErrVectorIndexSearchUnavailable, s.indexName, ordinal)
+				}
+				codeCount := binary.LittleEndian.Uint32(s.codeCountPayload[sideStart : sideStart+4])
+				if codeCount > uint32(s.codeDimensions) {
+					columnVectorGraphNativeSearchFinishDistanceKernel(stats, scoreStart)
+					return dst[:chunkStart+j], fmt.Errorf("%w: column_graph quantized index %q brq_1bit code_count ordinal=%d value=%d exceeds code_dimensions=%d", ErrVectorIndexSearchUnavailable, s.indexName, ordinal, codeCount, s.codeDimensions)
+				}
+				qdpInv := math.Float32frombits(binary.LittleEndian.Uint32(s.quantizedDotProductInvPayload[sideStart : sideStart+4]))
+				score, ok := brqQuantizedCosineScoreFromBitProducts(s.query, posCounts[j], negCounts[j], qdpInv)
+				if !ok {
+					columnVectorGraphNativeSearchFinishDistanceKernel(stats, scoreStart)
+					return dst[:chunkStart+j], fmt.Errorf("%w: column_graph quantized index %q brq_1bit score ordinal=%d unavailable", ErrVectorIndexSearchUnavailable, s.indexName, ordinal)
+				}
+				dst[chunkStart+j] = score
+			}
+		}
+
+		if hasInvalid {
+			columnVectorGraphNativeSearchFinishDistanceKernel(stats, scoreStart)
+			return dst[:chunkStart+validLen], fmt.Errorf("%w: column_graph quantized index %q brq_1bit code row ordinal=%d unavailable want rows=%d", ErrVectorIndexSearchUnavailable, s.indexName, invalidOrdinal, rows)
+		}
+	}
+
 	columnVectorGraphNativeSearchFinishDistanceKernel(stats, scoreStart)
 	if stats != nil {
 		recordColumnVectorGraphScoreBatchStats(stats, len(ordinals), false, true)
@@ -1091,7 +1159,11 @@ func brqQuantizedCosineScore(query brq.Query, code []byte, quantizedDotProductIn
 	}
 	posSet := brqBitProductNoValidate(code, query.PosQ1, query.PosQ2, query.PosQ4, query.PosQ8)
 	negSet := brqBitProductNoValidate(code, query.NegQ1, query.NegQ2, query.NegQ4, query.NegQ8)
-	if negSet > query.NegativeWeightSumInt {
+	return brqQuantizedCosineScoreFromBitProducts(query, posSet, negSet, quantizedDotProductInv)
+}
+
+func brqQuantizedCosineScoreFromBitProducts(query brq.Query, posSet, negSet uint32, quantizedDotProductInv float32) (float64, bool) {
+	if quantizedDotProductInv <= 0 || math.IsNaN(float64(quantizedDotProductInv)) || math.IsInf(float64(quantizedDotProductInv), 0) || negSet > query.NegativeWeightSumInt {
 		return 0, false
 	}
 	matchWeight := posSet + (query.NegativeWeightSumInt - negSet)
@@ -1104,14 +1176,7 @@ func brqQuantizedCosineScore(query brq.Query, code []byte, quantizedDotProductIn
 }
 
 func brqBitProductNoValidate(code, q1, q2, q4, q8 []byte) uint32 {
-	var total uint32
-	for i, b := range code {
-		total += uint32(bits.OnesCount8(b & q1[i]))
-		total += 2 * uint32(bits.OnesCount8(b&q2[i]))
-		total += 4 * uint32(bits.OnesCount8(b&q4[i]))
-		total += 8 * uint32(bits.OnesCount8(b&q8[i]))
-	}
-	return total
+	return vectorops.BRQBitProduct4Plane(code, q1, q2, q4, q8)
 }
 
 func rabitqQueryShapeValidForPlan(query rabitq.Query, plan *rabitq.Plan) bool {
