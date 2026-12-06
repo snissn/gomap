@@ -160,6 +160,11 @@ func TestCOWProcessKillHelper(t *testing.T) {
 	if err != nil {
 		t.Fatalf("child treedb.Open(%s/%s): %v", profile, memtableMode, err)
 	}
+	t.Cleanup(func() {
+		if t.Failed() {
+			_ = db.Close()
+		}
+	})
 	stats := verifyResolvedProfile(t, db, profile, "cow-kill-child")
 	if got := stats["treedb.cache.memtable_mode"]; got != memtableMode {
 		t.Fatalf("child treedb.cache.memtable_mode=%q want %q", got, memtableMode)
@@ -448,8 +453,13 @@ func runCOWProcessKillCase(t *testing.T, tc cowProcessKillCase) {
 				continue
 			}
 			idx, convErr := strconv.Atoi(parts[1])
-			if convErr == nil && issuedIdx == idx {
-				issuedIdx = -1
+			if convErr == nil {
+				if issuedIdx == idx {
+					issuedIdx = -1
+				}
+				if tc.kind == "midop" && idx == tc.killOpIdx {
+					sawMidOpTarget = false
+				}
 			}
 		case "acked":
 			if len(parts) != 2 {
