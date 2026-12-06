@@ -41,8 +41,37 @@ const (
 	typedColumnCompactKindFallback
 )
 
+type typedColumnCompactScalarType uint8
+
+const (
+	typedColumnCompactScalarUnknown typedColumnCompactScalarType = iota
+	typedColumnCompactScalarBool
+	typedColumnCompactScalarInt64
+	typedColumnCompactScalarFloat32
+	typedColumnCompactScalarDouble
+	typedColumnCompactScalarString
+)
+
+func typedColumnCompactScalarTypeFor(valueType string) typedColumnCompactScalarType {
+	switch valueType {
+	case "bool":
+		return typedColumnCompactScalarBool
+	case "int64":
+		return typedColumnCompactScalarInt64
+	case "float32":
+		return typedColumnCompactScalarFloat32
+	case "double":
+		return typedColumnCompactScalarDouble
+	case "string":
+		return typedColumnCompactScalarString
+	default:
+		return typedColumnCompactScalarUnknown
+	}
+}
+
 type typedColumnCompactColumn struct {
 	kind         typedColumnCompactKind
+	scalarType   typedColumnCompactScalarType
 	valueType    string
 	template     columnDeclaredValue
 	colName      string
@@ -144,6 +173,7 @@ func (d *typedColumnCompactPart) decodeFromPart(part *typedColumnAdapterPart, bo
 		c := &d.columns[i]
 		c.colName = col.Definition.Name
 		c.valueType = string(col.Field.ValueType)
+		c.scalarType = typedColumnCompactScalarTypeFor(c.valueType)
 		c.template = columnDeclaredValue{Type: col.Field.ValueType}
 		c.dictByCode = nil
 		c.revDict = nil
@@ -318,24 +348,24 @@ func (d *typedColumnCompactPart) writeValueAt(colIdx, partRow int, dst *columnDe
 
 func writeTypedColumnCompactScalarValue(c *typedColumnCompactColumn, raw int64, partRow int, dst *columnDeclaredValue) error {
 	vt := c.template.Type
-	switch c.valueType {
-	case "bool":
-		if raw != 0 && raw != 1 {
+	switch c.scalarType {
+	case typedColumnCompactScalarBool:
+		if uint64(raw) > 1 {
 			return fmt.Errorf("collections: typed-column adapter row %d column %q: bool encoded value %d outside 0/1", partRow, c.colName, raw)
 		}
 		*dst = columnDeclaredValue{Type: vt, Present: true, Bool: raw != 0}
-	case "int64":
+	case typedColumnCompactScalarInt64:
 		*dst = columnDeclaredValue{Type: vt, Present: true, Int64: raw}
-	case "float32":
-		if raw < 0 || raw > int64(^uint32(0)) {
+	case typedColumnCompactScalarFloat32:
+		if uint64(raw) > uint64(^uint32(0)) {
 			return fmt.Errorf("collections: typed-column adapter row %d column %q: float32 encoded bits %d outside uint32", partRow, c.colName, raw)
 		}
 		*dst = columnDeclaredValue{Type: vt, Present: true, Float32: math.Float32frombits(uint32(raw))}
-	case "double":
+	case typedColumnCompactScalarDouble:
 		*dst = columnDeclaredValue{Type: vt, Present: true, Double: math.Float64frombits(uint64(raw))}
-	case "string":
+	case typedColumnCompactScalarString:
 		if len(c.dictByCode) > 0 {
-			if raw < 0 || raw >= int64(len(c.dictByCode)) {
+			if uint64(raw) >= uint64(len(c.dictByCode)) {
 				return fmt.Errorf("collections: typed-column adapter row %d column %q: missing dictionary value for code %d", partRow, c.colName, raw)
 			}
 			*dst = columnDeclaredValue{Type: vt, Present: true, String: c.dictByCode[raw]}
@@ -350,6 +380,537 @@ func writeTypedColumnCompactScalarValue(c *typedColumnCompactColumn, raw int64, 
 		return fmt.Errorf("collections: typed-column adapter row %d column %q: %w: %s", partRow, c.colName, errTypedColumnAdapterUnsupportedType, c.valueType)
 	}
 	return nil
+}
+
+// writeColumnRangeZeroed bulk-writes rowCount logical rows starting at startRow
+// for column colIdx into a pre-zeroed row-major destination slab dst with stride
+// dstStride and column offset dstColIdx. Because dst is guaranteed pre-zeroed
+// (e.g. freshly acquired from acquireColumnDeclaredValueSlabLoose), only the
+// non-zero fields of each columnDeclaredValue are written, and all column kind /
+// scalar type / dictionary dispatch is hoisted out of the per-row loop.
+func (d *typedColumnCompactPart) writeColumnRangeZeroed(colIdx, startRow, rowCount int, dst []columnDeclaredValue, dstColIdx, dstStride int) error {
+	if rowCount == 0 {
+		return nil
+	}
+	if rowCount < 0 || startRow < 0 || startRow+rowCount > d.rows {
+		return fmt.Errorf("collections: typed-column reconstruction row range [%d,%d) outside typed_column_part rows=%d", startRow, startRow+rowCount, d.rows)
+	}
+	if colIdx < 0 || colIdx >= len(d.columns) {
+		return fmt.Errorf("collections: typed-column reconstruction column=%d outside columns=%d", colIdx, len(d.columns))
+	}
+	if dstStride <= 0 || dstColIdx < 0 || dstColIdx >= dstStride {
+		return fmt.Errorf("collections: typed-column reconstruction invalid destination layout col=%d stride=%d", dstColIdx, dstStride)
+	}
+	lastDstIdx := (rowCount-1)*dstStride + dstColIdx
+	if lastDstIdx >= len(dst) {
+		return fmt.Errorf("collections: typed-column reconstruction destination len=%d need > %d", len(dst), lastDstIdx)
+	}
+
+	c := &d.columns[colIdx]
+	var rowMap []int
+	if d.hasRowByPrimaryID {
+		rowMap = d.rowByPrimaryID[startRow : startRow+rowCount]
+	}
+
+	switch c.kind {
+	case typedColumnCompactKindDenseScalar:
+		return writeTypedColumnCompactDenseScalarRangeZeroed(c, rowMap, startRow, rowCount, dst, dstColIdx, dstStride)
+	case typedColumnCompactKindNullableScalar:
+		return writeTypedColumnCompactNullableScalarRangeZeroed(c, rowMap, startRow, rowCount, dst, dstColIdx, dstStride)
+	case typedColumnCompactKindRawFloat32Vector:
+		vt := c.template.Type
+		dstOff := dstColIdx
+		if rowMap == nil {
+			for i := 0; i < rowCount; i++ {
+				vector, err := typedColumnPointFloat32Vector(c.rawFloat32, startRow+i)
+				if err != nil {
+					return err
+				}
+				cell := &dst[dstOff]
+				cell.Type = vt
+				cell.Present = true
+				cell.Float32Vector = vector
+				dstOff += dstStride
+			}
+		} else {
+			for _, partRow := range rowMap {
+				vector, err := typedColumnPointFloat32Vector(c.rawFloat32, partRow)
+				if err != nil {
+					return err
+				}
+				cell := &dst[dstOff]
+				cell.Type = vt
+				cell.Present = true
+				cell.Float32Vector = vector
+				dstOff += dstStride
+			}
+		}
+		return nil
+	case typedColumnCompactKindFallback:
+		fallback := c.fallbackVals
+		dstOff := dstColIdx
+		if rowMap == nil {
+			for i := 0; i < rowCount; i++ {
+				cloneColumnDeclaredValueInto(&dst[dstOff], fallback[startRow+i])
+				dstOff += dstStride
+			}
+		} else {
+			for _, partRow := range rowMap {
+				cloneColumnDeclaredValueInto(&dst[dstOff], fallback[partRow])
+				dstOff += dstStride
+			}
+		}
+		return nil
+	default:
+		// dst is already zeroed.
+		return nil
+	}
+}
+
+func writeTypedColumnCompactDenseScalarRangeZeroed(c *typedColumnCompactColumn, rowMap []int, startRow, rowCount int, dst []columnDeclaredValue, dstColIdx, dstStride int) error {
+	vt := c.template.Type
+	dstOff := dstColIdx
+	if rowMap == nil {
+		vals := c.int64Vals[startRow : startRow+rowCount]
+		switch c.scalarType {
+		case typedColumnCompactScalarInt64:
+			for _, raw := range vals {
+				cell := &dst[dstOff]
+				cell.Type = vt
+				cell.Present = true
+				cell.Int64 = raw
+				dstOff += dstStride
+			}
+			return nil
+		case typedColumnCompactScalarString:
+			if len(c.dictByCode) > 0 {
+				dict := c.dictByCode
+				dictLen := uint64(len(dict))
+				for i, raw := range vals {
+					if uint64(raw) >= dictLen {
+						return fmt.Errorf("collections: typed-column adapter row %d column %q: missing dictionary value for code %d", startRow+i, c.colName, raw)
+					}
+					cell := &dst[dstOff]
+					cell.Type = vt
+					cell.Present = true
+					cell.String = dict[raw]
+					dstOff += dstStride
+				}
+				return nil
+			}
+			revDict := c.revDict
+			for i, raw := range vals {
+				text, ok := revDict[raw]
+				if !ok {
+					return fmt.Errorf("collections: typed-column adapter row %d column %q: missing dictionary value for code %d", startRow+i, c.colName, raw)
+				}
+				cell := &dst[dstOff]
+				cell.Type = vt
+				cell.Present = true
+				cell.String = text
+				dstOff += dstStride
+			}
+			return nil
+		case typedColumnCompactScalarBool:
+			for i, raw := range vals {
+				if uint64(raw) > 1 {
+					return fmt.Errorf("collections: typed-column adapter row %d column %q: bool encoded value %d outside 0/1", startRow+i, c.colName, raw)
+				}
+				cell := &dst[dstOff]
+				cell.Type = vt
+				cell.Present = true
+				cell.Bool = raw != 0
+				dstOff += dstStride
+			}
+			return nil
+		case typedColumnCompactScalarDouble:
+			for _, raw := range vals {
+				cell := &dst[dstOff]
+				cell.Type = vt
+				cell.Present = true
+				cell.Double = math.Float64frombits(uint64(raw))
+				dstOff += dstStride
+			}
+			return nil
+		case typedColumnCompactScalarFloat32:
+			const maxU32 = uint64(^uint32(0))
+			for i, raw := range vals {
+				if uint64(raw) > maxU32 {
+					return fmt.Errorf("collections: typed-column adapter row %d column %q: float32 encoded bits %d outside uint32", startRow+i, c.colName, raw)
+				}
+				cell := &dst[dstOff]
+				cell.Type = vt
+				cell.Present = true
+				cell.Float32 = math.Float32frombits(uint32(raw))
+				dstOff += dstStride
+			}
+			return nil
+		default:
+			return fmt.Errorf("collections: typed-column adapter row %d column %q: %w: %s", startRow, c.colName, errTypedColumnAdapterUnsupportedType, c.valueType)
+		}
+	}
+
+	vals := c.int64Vals
+	switch c.scalarType {
+	case typedColumnCompactScalarInt64:
+		for _, partRow := range rowMap {
+			cell := &dst[dstOff]
+			cell.Type = vt
+			cell.Present = true
+			cell.Int64 = vals[partRow]
+			dstOff += dstStride
+		}
+		return nil
+	case typedColumnCompactScalarString:
+		if len(c.dictByCode) > 0 {
+			dict := c.dictByCode
+			dictLen := uint64(len(dict))
+			for _, partRow := range rowMap {
+				raw := vals[partRow]
+				if uint64(raw) >= dictLen {
+					return fmt.Errorf("collections: typed-column adapter row %d column %q: missing dictionary value for code %d", partRow, c.colName, raw)
+				}
+				cell := &dst[dstOff]
+				cell.Type = vt
+				cell.Present = true
+				cell.String = dict[raw]
+				dstOff += dstStride
+			}
+			return nil
+		}
+		revDict := c.revDict
+		for _, partRow := range rowMap {
+			raw := vals[partRow]
+			text, ok := revDict[raw]
+			if !ok {
+				return fmt.Errorf("collections: typed-column adapter row %d column %q: missing dictionary value for code %d", partRow, c.colName, raw)
+			}
+			cell := &dst[dstOff]
+			cell.Type = vt
+			cell.Present = true
+			cell.String = text
+			dstOff += dstStride
+		}
+		return nil
+	case typedColumnCompactScalarBool:
+		for _, partRow := range rowMap {
+			raw := vals[partRow]
+			if uint64(raw) > 1 {
+				return fmt.Errorf("collections: typed-column adapter row %d column %q: bool encoded value %d outside 0/1", partRow, c.colName, raw)
+			}
+			cell := &dst[dstOff]
+			cell.Type = vt
+			cell.Present = true
+			cell.Bool = raw != 0
+			dstOff += dstStride
+		}
+		return nil
+	case typedColumnCompactScalarDouble:
+		for _, partRow := range rowMap {
+			cell := &dst[dstOff]
+			cell.Type = vt
+			cell.Present = true
+			cell.Double = math.Float64frombits(uint64(vals[partRow]))
+			dstOff += dstStride
+		}
+		return nil
+	case typedColumnCompactScalarFloat32:
+		const maxU32 = uint64(^uint32(0))
+		for _, partRow := range rowMap {
+			raw := vals[partRow]
+			if uint64(raw) > maxU32 {
+				return fmt.Errorf("collections: typed-column adapter row %d column %q: float32 encoded bits %d outside uint32", partRow, c.colName, raw)
+			}
+			cell := &dst[dstOff]
+			cell.Type = vt
+			cell.Present = true
+			cell.Float32 = math.Float32frombits(uint32(raw))
+			dstOff += dstStride
+		}
+		return nil
+	default:
+		return fmt.Errorf("collections: typed-column adapter row %d column %q: %w: %s", rowMap[0], c.colName, errTypedColumnAdapterUnsupportedType, c.valueType)
+	}
+}
+
+func writeTypedColumnCompactNullableScalarRangeZeroed(c *typedColumnCompactColumn, rowMap []int, startRow, rowCount int, dst []columnDeclaredValue, dstColIdx, dstStride int) error {
+	vt := c.template.Type
+	dstOff := dstColIdx
+	if rowMap == nil {
+		vals := c.int64Vals[startRow : startRow+rowCount]
+		nulls := c.nulls[startRow : startRow+rowCount]
+		defaults := c.defaults[startRow : startRow+rowCount]
+		switch c.scalarType {
+		case typedColumnCompactScalarInt64:
+			for i, raw := range vals {
+				cell := &dst[dstOff]
+				cell.Type = vt
+				if nulls[i] {
+					cell.Present = true
+					cell.Null = true
+				} else if defaults[i] {
+					cell.Null = true
+				} else {
+					cell.Present = true
+					cell.Int64 = raw
+				}
+				dstOff += dstStride
+			}
+			return nil
+		case typedColumnCompactScalarString:
+			if len(c.dictByCode) > 0 {
+				dict := c.dictByCode
+				dictLen := uint64(len(dict))
+				for i, raw := range vals {
+					cell := &dst[dstOff]
+					cell.Type = vt
+					if nulls[i] {
+						cell.Present = true
+						cell.Null = true
+					} else if defaults[i] {
+						cell.Null = true
+					} else {
+						if uint64(raw) >= dictLen {
+							return fmt.Errorf("collections: typed-column adapter row %d column %q: missing dictionary value for code %d", startRow+i, c.colName, raw)
+						}
+						cell.Present = true
+						cell.String = dict[raw]
+					}
+					dstOff += dstStride
+				}
+				return nil
+			}
+			revDict := c.revDict
+			for i, raw := range vals {
+				cell := &dst[dstOff]
+				cell.Type = vt
+				if nulls[i] {
+					cell.Present = true
+					cell.Null = true
+				} else if defaults[i] {
+					cell.Null = true
+				} else {
+					text, ok := revDict[raw]
+					if !ok {
+						return fmt.Errorf("collections: typed-column adapter row %d column %q: missing dictionary value for code %d", startRow+i, c.colName, raw)
+					}
+					cell.Present = true
+					cell.String = text
+				}
+				dstOff += dstStride
+			}
+			return nil
+		case typedColumnCompactScalarBool:
+			for i, raw := range vals {
+				cell := &dst[dstOff]
+				cell.Type = vt
+				if nulls[i] {
+					cell.Present = true
+					cell.Null = true
+				} else if defaults[i] {
+					cell.Null = true
+				} else {
+					if uint64(raw) > 1 {
+						return fmt.Errorf("collections: typed-column adapter row %d column %q: bool encoded value %d outside 0/1", startRow+i, c.colName, raw)
+					}
+					cell.Present = true
+					cell.Bool = raw != 0
+				}
+				dstOff += dstStride
+			}
+			return nil
+		case typedColumnCompactScalarDouble:
+			for i, raw := range vals {
+				cell := &dst[dstOff]
+				cell.Type = vt
+				if nulls[i] {
+					cell.Present = true
+					cell.Null = true
+				} else if defaults[i] {
+					cell.Null = true
+				} else {
+					cell.Present = true
+					cell.Double = math.Float64frombits(uint64(raw))
+				}
+				dstOff += dstStride
+			}
+			return nil
+		case typedColumnCompactScalarFloat32:
+			const maxU32 = uint64(^uint32(0))
+			for i, raw := range vals {
+				cell := &dst[dstOff]
+				cell.Type = vt
+				if nulls[i] {
+					cell.Present = true
+					cell.Null = true
+				} else if defaults[i] {
+					cell.Null = true
+				} else {
+					if uint64(raw) > maxU32 {
+						return fmt.Errorf("collections: typed-column adapter row %d column %q: float32 encoded bits %d outside uint32", startRow+i, c.colName, raw)
+					}
+					cell.Present = true
+					cell.Float32 = math.Float32frombits(uint32(raw))
+				}
+				dstOff += dstStride
+			}
+			return nil
+		default:
+			for i := range vals {
+				cell := &dst[dstOff]
+				cell.Type = vt
+				if nulls[i] {
+					cell.Present = true
+					cell.Null = true
+				} else if defaults[i] {
+					cell.Null = true
+				} else {
+					return fmt.Errorf("collections: typed-column adapter row %d column %q: %w: %s", startRow+i, c.colName, errTypedColumnAdapterUnsupportedType, c.valueType)
+				}
+				dstOff += dstStride
+			}
+			return nil
+		}
+	}
+
+	vals := c.int64Vals
+	nulls := c.nulls
+	defaults := c.defaults
+	switch c.scalarType {
+	case typedColumnCompactScalarInt64:
+		for _, partRow := range rowMap {
+			cell := &dst[dstOff]
+			cell.Type = vt
+			if nulls[partRow] {
+				cell.Present = true
+				cell.Null = true
+			} else if defaults[partRow] {
+				cell.Null = true
+			} else {
+				cell.Present = true
+				cell.Int64 = vals[partRow]
+			}
+			dstOff += dstStride
+		}
+		return nil
+	case typedColumnCompactScalarString:
+		if len(c.dictByCode) > 0 {
+			dict := c.dictByCode
+			dictLen := uint64(len(dict))
+			for _, partRow := range rowMap {
+				cell := &dst[dstOff]
+				cell.Type = vt
+				if nulls[partRow] {
+					cell.Present = true
+					cell.Null = true
+				} else if defaults[partRow] {
+					cell.Null = true
+				} else {
+					raw := vals[partRow]
+					if uint64(raw) >= dictLen {
+						return fmt.Errorf("collections: typed-column adapter row %d column %q: missing dictionary value for code %d", partRow, c.colName, raw)
+					}
+					cell.Present = true
+					cell.String = dict[raw]
+				}
+				dstOff += dstStride
+			}
+			return nil
+		}
+		revDict := c.revDict
+		for _, partRow := range rowMap {
+			cell := &dst[dstOff]
+			cell.Type = vt
+			if nulls[partRow] {
+				cell.Present = true
+				cell.Null = true
+			} else if defaults[partRow] {
+				cell.Null = true
+			} else {
+				raw := vals[partRow]
+				text, ok := revDict[raw]
+				if !ok {
+					return fmt.Errorf("collections: typed-column adapter row %d column %q: missing dictionary value for code %d", partRow, c.colName, raw)
+				}
+				cell.Present = true
+				cell.String = text
+			}
+			dstOff += dstStride
+		}
+		return nil
+	case typedColumnCompactScalarBool:
+		for _, partRow := range rowMap {
+			cell := &dst[dstOff]
+			cell.Type = vt
+			if nulls[partRow] {
+				cell.Present = true
+				cell.Null = true
+			} else if defaults[partRow] {
+				cell.Null = true
+			} else {
+				raw := vals[partRow]
+				if uint64(raw) > 1 {
+					return fmt.Errorf("collections: typed-column adapter row %d column %q: bool encoded value %d outside 0/1", partRow, c.colName, raw)
+				}
+				cell.Present = true
+				cell.Bool = raw != 0
+			}
+			dstOff += dstStride
+		}
+		return nil
+	case typedColumnCompactScalarDouble:
+		for _, partRow := range rowMap {
+			cell := &dst[dstOff]
+			cell.Type = vt
+			if nulls[partRow] {
+				cell.Present = true
+				cell.Null = true
+			} else if defaults[partRow] {
+				cell.Null = true
+			} else {
+				cell.Present = true
+				cell.Double = math.Float64frombits(uint64(vals[partRow]))
+			}
+			dstOff += dstStride
+		}
+		return nil
+	case typedColumnCompactScalarFloat32:
+		const maxU32 = uint64(^uint32(0))
+		for _, partRow := range rowMap {
+			cell := &dst[dstOff]
+			cell.Type = vt
+			if nulls[partRow] {
+				cell.Present = true
+				cell.Null = true
+			} else if defaults[partRow] {
+				cell.Null = true
+			} else {
+				raw := vals[partRow]
+				if uint64(raw) > maxU32 {
+					return fmt.Errorf("collections: typed-column adapter row %d column %q: float32 encoded bits %d outside uint32", partRow, c.colName, raw)
+				}
+				cell.Present = true
+				cell.Float32 = math.Float32frombits(uint32(raw))
+			}
+			dstOff += dstStride
+		}
+		return nil
+	default:
+		for _, partRow := range rowMap {
+			cell := &dst[dstOff]
+			cell.Type = vt
+			if nulls[partRow] {
+				cell.Present = true
+				cell.Null = true
+			} else if defaults[partRow] {
+				cell.Null = true
+			} else {
+				return fmt.Errorf("collections: typed-column adapter row %d column %q: %w: %s", partRow, c.colName, errTypedColumnAdapterUnsupportedType, c.valueType)
+			}
+			dstOff += dstStride
+		}
+		return nil
+	}
 }
 
 func cloneColumnDeclaredValueInto(dst *columnDeclaredValue, src columnDeclaredValue) {

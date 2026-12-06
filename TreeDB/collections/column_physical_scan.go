@@ -2462,6 +2462,94 @@ func scanColumnPhysicalAssetDenseIDRangeRows(cur *manifestCursor, header columnP
 	return summary, nil
 }
 
+type columnPhysicalAssetEncodedIDMeta struct {
+	Generation     uint64
+	PartID         uint64
+	Operation      ColumnPublishOperation
+	RowCount       int
+	IsDenseIDRange bool
+	BaseID         uint64
+	IDWidth        int
+	FixedIDBytes   []byte
+}
+
+// parseColumnPhysicalAssetEncodedIDMeta validates and extracts bulk-scannable
+// metadata from V7/V8 encoded-ID column physical assets (dense_id_range or
+// fixed_id, which carry zero inline row columns). For non-V7/V8 assets it
+// returns ok=false, err=nil so callers can fall back to the row-by-row scanner.
+func parseColumnPhysicalAssetEncodedIDMeta(
+	raw []byte,
+	ref ColumnAssetRef,
+	view *columnPhysicalScanSnapshotView,
+	expectedOperation ColumnPublishOperation,
+) (columnPhysicalAssetEncodedIDMeta, bool, error) {
+	header, version, rowsOffset, err := parseColumnPhysicalAssetScanHeader(raw, ref, view.CollectionName, &view.Config, expectedOperation)
+	if err != nil {
+		return columnPhysicalAssetEncodedIDMeta{}, false, err
+	}
+	if version != columnPhysicalAssetVersionV7 && version != columnPhysicalAssetVersionV8 {
+		return columnPhysicalAssetEncodedIDMeta{}, false, nil
+	}
+	cur := manifestCursor{raw: raw, pos: rowsOffset}
+	rowEncoding := cur.string()
+	if cur.err != nil {
+		return columnPhysicalAssetEncodedIDMeta{}, false, cur.err
+	}
+	if header.ColumnCount != 0 {
+		return columnPhysicalAssetEncodedIDMeta{}, false, fmt.Errorf("column physical asset row encoding %q requires zero columns", rowEncoding)
+	}
+	if header.Operation != ColumnPublishOperationInsert && header.Operation != ColumnPublishOperationUpdate && header.Operation != ColumnPublishOperationDelete {
+		return columnPhysicalAssetEncodedIDMeta{}, false, fmt.Errorf("unsupported column physical asset operation %q", header.Operation)
+	}
+	meta := columnPhysicalAssetEncodedIDMeta{
+		Generation: header.Generation,
+		PartID:     header.PartID,
+		Operation:  header.Operation,
+		RowCount:   header.RowCount,
+	}
+	switch rowEncoding {
+	case columnPhysicalAssetRowEncodingDenseIDRange:
+		if version < columnPhysicalAssetVersionV8 {
+			return columnPhysicalAssetEncodedIDMeta{}, false, fmt.Errorf("column physical asset row encoding %q requires version >= %d", rowEncoding, columnPhysicalAssetVersionV8)
+		}
+		baseID := cur.u64()
+		if cur.err != nil {
+			return columnPhysicalAssetEncodedIDMeta{}, false, cur.err
+		}
+		if header.RowCount > 0 && baseID > ^uint64(0)-uint64(header.RowCount-1) {
+			return columnPhysicalAssetEncodedIDMeta{}, false, errors.New("column physical asset dense id range overflows uint64")
+		}
+		if cur.pos != len(cur.raw) {
+			return columnPhysicalAssetEncodedIDMeta{}, false, errors.New("trailing bytes in column physical asset")
+		}
+		meta.IsDenseIDRange = true
+		meta.BaseID = baseID
+		meta.IDWidth = 8
+		return meta, true, nil
+	case columnPhysicalAssetRowEncodingFixedID:
+		idWidth := cur.u64()
+		if cur.err != nil {
+			return columnPhysicalAssetEncodedIDMeta{}, false, cur.err
+		}
+		if idWidth == 0 || idWidth > uint64(maxCollectionInt) {
+			return columnPhysicalAssetEncodedIDMeta{}, false, fmt.Errorf("column physical asset fixed id width=%d invalid", idWidth)
+		}
+		remaining := len(raw) - cur.pos
+		if header.RowCount > 0 && idWidth > uint64(remaining)/uint64(header.RowCount) {
+			return columnPhysicalAssetEncodedIDMeta{}, false, errors.New("short column physical asset fixed row id block")
+		}
+		totalIDBytes := header.RowCount * int(idWidth)
+		if remaining != totalIDBytes {
+			return columnPhysicalAssetEncodedIDMeta{}, false, errors.New("trailing bytes in column physical asset")
+		}
+		meta.IDWidth = int(idWidth)
+		meta.FixedIDBytes = raw[cur.pos : cur.pos+totalIDBytes]
+		return meta, true, nil
+	default:
+		return columnPhysicalAssetEncodedIDMeta{}, false, fmt.Errorf("unsupported column physical asset row encoding %q", rowEncoding)
+	}
+}
+
 func validateColumnPhysicalAssetScanHeader(header columnPhysicalAssetScanHeader, ref ColumnAssetRef, expectedCollection string, cfg *ColumnStoreConfig) error {
 	if cfg == nil {
 		return errors.New("column physical asset scan requires column store config")

@@ -3,6 +3,7 @@ package collections
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"runtime"
@@ -459,21 +460,222 @@ func (c *Collection) materializeInsertOnlyWindowRowsWithSlabs(ctx context.Contex
 		Refs:       typedRefs,
 		RefsLoaded: typedRefsLoaded,
 	}
+	var valuesSlab []columnDeclaredValue
+	var allocatedSlabs [][]columnDeclaredValue
+	var rawScratch []byte
+	var compactPart typedColumnCompactPart
+	defer func() {
+		compactPart.resetRefs()
+	}()
+
+	totalRowsHint := 0
+	for _, ref := range view.AssetRefs {
+		if ref.Rows > 0 {
+			totalRowsHint += ref.Rows
+		}
+	}
+	rows := make([]columnDeclaredRow, 0, totalRowsHint)
+	var totalBytes int64
+	for idx := range view.AssetRefs {
+		var assetRows []columnDeclaredRow
+		var physBytes int64
+		assetRows, physBytes, rawScratch, err = c.materializeInsertOnlySingleAssetRows(
+			ctx,
+			state,
+			view,
+			idx,
+			readIntegrity,
+			&readCache,
+			&typedCache,
+			colRoutes,
+			expectedRowCols,
+			hasTypedOwners,
+			typedFields,
+			typedDictModes,
+			&compactPart,
+			slabRows,
+			numCols,
+			rawScratch,
+			&valuesSlab,
+			&allocatedSlabs,
+		)
+		totalBytes += physBytes
+		if err != nil {
+			if len(allocatedSlabs) > 0 && len(valuesSlab) > 0 {
+				lastIdx := len(allocatedSlabs) - 1
+				allocatedSlabs[lastIdx] = allocatedSlabs[lastIdx][:len(allocatedSlabs[lastIdx])-len(valuesSlab)]
+				valuesSlab = nil
+			}
+			releaseColumnDeclaredValueSlabs(allocatedSlabs)
+			return nil, nil, totalBytes, err
+		}
+		if len(rows) == 0 && len(view.AssetRefs) == 1 {
+			rows = assetRows
+		} else {
+			rows = append(rows, assetRows...)
+		}
+	}
+	if len(allocatedSlabs) > 0 && len(valuesSlab) > 0 {
+		lastIdx := len(allocatedSlabs) - 1
+		allocatedSlabs[lastIdx] = allocatedSlabs[lastIdx][:len(allocatedSlabs[lastIdx])-len(valuesSlab)]
+	}
+	return rows, allocatedSlabs, totalBytes, nil
+}
+
+func (c *Collection) materializeInsertOnlySingleAssetRows(
+	ctx context.Context,
+	state columnStoreCompactionState,
+	view columnPhysicalScanSnapshotView,
+	assetIdx int,
+	readIntegrity ColumnAssetReadIntegrity,
+	readCache *columnPhysicalAssetReadCache,
+	typedCache *typedColumnPartReconstructionCache,
+	colRoutes []insertOnlyColumnRoute,
+	expectedRowCols int,
+	hasTypedOwners bool,
+	typedFields []TypedStorageField,
+	typedDictModes map[string]typedColumnAdapterDictionaryMode,
+	compactPart *typedColumnCompactPart,
+	slabRows int,
+	numCols int,
+	rawScratch []byte,
+	valuesSlab *[]columnDeclaredValue,
+	allocatedSlabs *[][]columnDeclaredValue,
+) ([]columnDeclaredRow, int64, []byte, error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, 0, rawScratch, err
+		}
+	}
+	assetRef := view.AssetRefs[assetIdx]
+	ref := assetRef.Ref
+
+	// Fast path: V7/V8 encoded-ID physical assets (dense_id_range / fixed_id)
+	// carry zero inline row columns, so all columns come from typed_column_part.
+	// Bypass per-row visitor dispatch and materialize IDs + typed columns in
+	// L2-cache-friendly tiles directly into pre-zeroed value slabs.
+	if expectedRowCols == 0 && (numCols == 0 || hasTypedOwners) && view.Config.Enabled && view.Config.ActiveManifest != nil {
+		raw, err := readCache.read(ref, rawScratch)
+		if err != nil {
+			return nil, 0, rawScratch, fmt.Errorf("collections: column physical scan read generation=%d part_id=%d: %w", ref.Generation, ref.PartID, err)
+		}
+		rawScratch = raw
+		physBytes := int64(len(raw))
+		meta, ok, err := parseColumnPhysicalAssetEncodedIDMeta(raw, ref, &view, assetRef.Reason)
+		if err != nil {
+			return nil, physBytes, rawScratch, fmt.Errorf("collections: column physical scan decode generation=%d part_id=%d: %w", ref.Generation, ref.PartID, err)
+		}
+		if ok {
+			if meta.RowCount > 0 && meta.Operation == ColumnPublishOperationDelete {
+				return nil, physBytes, rawScratch, fmt.Errorf("collections: column physical scan decode generation=%d part_id=%d: %w", ref.Generation, ref.PartID, errors.New("collections: unexpected delete row during insert-only part merge"))
+			}
+			if meta.RowCount == 0 {
+				return nil, physBytes, rawScratch, nil
+			}
+			if hasTypedOwners {
+				if err := c.loadInsertOnlyTypedCompactPart(state, meta.Generation, typedFields, typedDictModes, typedCache, compactPart); err != nil {
+					return nil, physBytes, rawScratch, fmt.Errorf("collections: column physical scan decode generation=%d part_id=%d: %w", ref.Generation, ref.PartID, err)
+				}
+				defer compactPart.resetRefs()
+				if meta.RowCount > compactPart.rows {
+					return nil, physBytes, rawScratch, fmt.Errorf("collections: column physical scan decode generation=%d part_id=%d: collections: typed-column reconstruction row_index=%d outside typed_column_part rows=%d", ref.Generation, ref.PartID, compactPart.rows, compactPart.rows)
+				}
+			}
+
+			assetRows := make([]columnDeclaredRow, meta.RowCount)
+			if meta.IsDenseIDRange {
+				idArena := make([]byte, meta.RowCount*8)
+				baseID := meta.BaseID
+				for i := 0; i < meta.RowCount; i++ {
+					off := i * 8
+					binary.BigEndian.PutUint64(idArena[off:off+8], baseID+uint64(i))
+					assetRows[i].ID = idArena[off : off+8 : off+8]
+				}
+			} else {
+				idWidth := meta.IDWidth
+				idArena := make([]byte, meta.RowCount*idWidth)
+				copy(idArena, meta.FixedIDBytes)
+				for i := 0; i < meta.RowCount; i++ {
+					off := i * idWidth
+					assetRows[i].ID = idArena[off : off+idWidth : off+idWidth]
+				}
+			}
+
+			if numCols > 0 {
+				// Seal any partially-used tail slab from an earlier fallback asset
+				// before appending full fast-path slabs.
+				if len(*allocatedSlabs) > 0 && len(*valuesSlab) > 0 {
+					lastIdx := len(*allocatedSlabs) - 1
+					(*allocatedSlabs)[lastIdx] = (*allocatedSlabs)[lastIdx][:len((*allocatedSlabs)[lastIdx])-len(*valuesSlab)]
+					*valuesSlab = nil
+				}
+				const tileRows = 256
+				for chunkStart := 0; chunkStart < meta.RowCount; chunkStart += slabRows {
+					chunkLen := meta.RowCount - chunkStart
+					if chunkLen > slabRows {
+						chunkLen = slabRows
+					}
+					slab := acquireColumnDeclaredValueSlabLoose(chunkLen * numCols)
+					*allocatedSlabs = append(*allocatedSlabs, slab)
+					for i := 0; i < chunkLen; i++ {
+						off := i * numCols
+						assetRows[chunkStart+i].Values = slab[off : off+numCols : off+numCols]
+					}
+					for tileStart := 0; tileStart < chunkLen; tileStart += tileRows {
+						if ctx != nil {
+							if err := ctx.Err(); err != nil {
+								return nil, physBytes, rawScratch, err
+							}
+						}
+						tileLen := chunkLen - tileStart
+						if tileLen > tileRows {
+							tileLen = tileRows
+						}
+						tileDst := slab[tileStart*numCols : (tileStart+tileLen)*numCols]
+						for colIdx, route := range colRoutes {
+							if err := compactPart.writeColumnRangeZeroed(route.srcIdx, chunkStart+tileStart, tileLen, tileDst, colIdx, numCols); err != nil {
+								return nil, physBytes, rawScratch, fmt.Errorf("collections: column physical scan decode generation=%d part_id=%d: %w", ref.Generation, ref.PartID, err)
+							}
+						}
+					}
+				}
+			}
+			return assetRows, physBytes, rawScratch, nil
+		}
+	}
+
+	// Fallback path: non-encoded-ID assets or assets with inline row columns.
+	subView := view
+	subView.AssetRefs = view.AssetRefs[assetIdx : assetIdx+1]
+	if len(view.TypedColumnPartRefs) > 0 {
+		var genTyped []columnManifestAssetRefForScan
+		for _, tref := range view.TypedColumnPartRefs {
+			if tref.Ref.Generation == ref.Generation {
+				genTyped = append(genTyped, tref)
+			}
+		}
+		subView.TypedColumnPartRefs = genTyped
+	}
 	var shouldCancel func() bool
 	if ctx != nil {
 		shouldCancel = func() bool { return ctx.Err() != nil }
 	}
-	var rows []columnDeclaredRow
-	var valuesSlab []columnDeclaredValue
-	var allocatedSlabs [][]columnDeclaredValue
+	var assetRows []columnDeclaredRow
 	var idArena []byte
-	var compactPart typedColumnCompactPart
+	workerSlabRows := slabRows
+	if hint := assetRef.Rows; hint > 0 {
+		assetRows = make([]columnDeclaredRow, 0, hint)
+		idArena = make([]byte, 0, hint*24)
+		if hint < workerSlabRows {
+			workerSlabRows = hint
+		}
+	}
 	var compactGen uint64
 	compactLoaded := false
 	rowsSinceCheck := 0
-	diag, err := c.scanColumnPhysicalRowsInSnapshotView(view, columnPhysicalScanRequest{
+	diag, err := c.scanColumnPhysicalRowsInSnapshotView(subView, columnPhysicalScanRequest{
 		ReadIntegrity: readIntegrity,
-		ReadCache:     &readCache,
+		ReadCache:     readCache,
 		ShouldCancel:  shouldCancel,
 		Visitor: func(row columnPhysicalScanRowView) error {
 			rowsSinceCheck++
@@ -494,7 +696,7 @@ func (c *Collection) materializeInsertOnlyWindowRowsWithSlabs(ctx context.Contex
 			partRow := 0
 			if hasTypedOwners {
 				if !compactLoaded || compactGen != row.Generation {
-					if err := c.loadInsertOnlyTypedCompactPart(state, row.Generation, typedFields, typedDictModes, &typedCache, &compactPart); err != nil {
+					if err := c.loadInsertOnlyTypedCompactPart(state, row.Generation, typedFields, typedDictModes, typedCache, compactPart); err != nil {
 						return err
 					}
 					compactGen = row.Generation
@@ -511,16 +713,16 @@ func (c *Collection) materializeInsertOnlyWindowRowsWithSlabs(ctx context.Contex
 			rowID := idArena[idStart:len(idArena):len(idArena)]
 			var rowVals []columnDeclaredValue
 			if numCols > 0 {
-				if len(valuesSlab) < numCols {
-					if len(allocatedSlabs) > 0 {
-						lastIdx := len(allocatedSlabs) - 1
-						allocatedSlabs[lastIdx] = allocatedSlabs[lastIdx][:len(allocatedSlabs[lastIdx])-len(valuesSlab)]
+				if len(*valuesSlab) < numCols {
+					if len(*allocatedSlabs) > 0 && len(*valuesSlab) > 0 {
+						lastIdx := len(*allocatedSlabs) - 1
+						(*allocatedSlabs)[lastIdx] = (*allocatedSlabs)[lastIdx][:len((*allocatedSlabs)[lastIdx])-len(*valuesSlab)]
 					}
-					valuesSlab = acquireColumnDeclaredValueSlabLoose(slabRows * numCols)
-					allocatedSlabs = append(allocatedSlabs, valuesSlab)
+					*valuesSlab = acquireColumnDeclaredValueSlabLoose(workerSlabRows * numCols)
+					*allocatedSlabs = append(*allocatedSlabs, *valuesSlab)
 				}
-				dst := valuesSlab[:numCols:numCols]
-				valuesSlab = valuesSlab[numCols:]
+				dst := (*valuesSlab)[:numCols:numCols]
+				*valuesSlab = (*valuesSlab)[numCols:]
 				for colIdx, route := range colRoutes {
 					if route.isTyped {
 						if err := compactPart.writeValueAt(route.srcIdx, partRow, &dst[colIdx]); err != nil {
@@ -532,7 +734,7 @@ func (c *Collection) materializeInsertOnlyWindowRowsWithSlabs(ctx context.Contex
 				}
 				rowVals = dst
 			}
-			rows = append(rows, columnDeclaredRow{
+			assetRows = append(assetRows, columnDeclaredRow{
 				ID:     rowID,
 				Values: rowVals,
 			})
@@ -540,15 +742,7 @@ func (c *Collection) materializeInsertOnlyWindowRowsWithSlabs(ctx context.Contex
 		},
 	})
 	compactPart.resetRefs()
-	if len(allocatedSlabs) > 0 {
-		lastIdx := len(allocatedSlabs) - 1
-		allocatedSlabs[lastIdx] = allocatedSlabs[lastIdx][:len(allocatedSlabs[lastIdx])-len(valuesSlab)]
-	}
-	if err != nil {
-		releaseColumnDeclaredValueSlabs(allocatedSlabs)
-		return nil, nil, diag.PhysicalBytesScanned, err
-	}
-	return rows, allocatedSlabs, diag.PhysicalBytesScanned, nil
+	return assetRows, diag.PhysicalBytesScanned, rawScratch, err
 }
 
 func (c *Collection) materializeInsertOnlyWindowRowsParallel(
@@ -622,13 +816,13 @@ func (c *Collection) materializeInsertOnlyWindowRowsParallel(
 				Refs:       typedRefs,
 				RefsLoaded: typedRefsLoaded,
 			}
-			shouldCancel := func() bool { return workCtx.Err() != nil }
 			var valuesSlab []columnDeclaredValue
 			var workerSlabs [][]columnDeclaredValue
+			var rawScratch []byte
 			var compactPart typedColumnCompactPart
 			defer func() {
 				compactPart.resetRefs()
-				if len(workerSlabs) > 0 {
+				if len(workerSlabs) > 0 && len(valuesSlab) > 0 {
 					lastIdx := len(workerSlabs) - 1
 					workerSlabs[lastIdx] = workerSlabs[lastIdx][:len(workerSlabs[lastIdx])-len(valuesSlab)]
 				}
@@ -643,101 +837,29 @@ func (c *Collection) materializeInsertOnlyWindowRowsParallel(
 				if idx >= len(view.AssetRefs) {
 					return
 				}
-				subView := view
-				subView.AssetRefs = view.AssetRefs[idx : idx+1]
-				assetGen := view.AssetRefs[idx].Ref.Generation
-				if len(view.TypedColumnPartRefs) > 0 {
-					var genTyped []columnManifestAssetRefForScan
-					for _, tref := range view.TypedColumnPartRefs {
-						if tref.Ref.Generation == assetGen {
-							genTyped = append(genTyped, tref)
-						}
-					}
-					subView.TypedColumnPartRefs = genTyped
-				}
 				var assetRows []columnDeclaredRow
-				var idArena []byte
-				workerSlabRows := slabRows
-				if hint := view.AssetRefs[idx].Rows; hint > 0 {
-					assetRows = make([]columnDeclaredRow, 0, hint)
-					idArena = make([]byte, 0, hint*24)
-					if hint < workerSlabRows {
-						workerSlabRows = hint
-					}
-				}
-				var compactGen uint64
-				compactLoaded := false
-				rowsSinceCheck := 0
-				diag, err := c.scanColumnPhysicalRowsInSnapshotView(subView, columnPhysicalScanRequest{
-					ReadIntegrity: readIntegrity,
-					ReadCache:     &readCache,
-					ShouldCancel:  shouldCancel,
-					Visitor: func(row columnPhysicalScanRowView) error {
-						rowsSinceCheck++
-						if rowsSinceCheck&63 == 0 {
-							if err := workCtx.Err(); err != nil {
-								return err
-							}
-						}
-						if row.Operation == ColumnPublishOperationDelete {
-							return errors.New("collections: unexpected delete row during insert-only part merge")
-						}
-						if len(row.Values) != expectedRowCols {
-							if len(row.Values) < expectedRowCols {
-								return fmt.Errorf("collections: column reconstruction missing typed_row_asset values=%d want %d", len(row.Values), expectedRowCols)
-							}
-							return fmt.Errorf("collections: column reconstruction unused typed_row_asset values=%d", len(row.Values)-expectedRowCols)
-						}
-						partRow := 0
-						if hasTypedOwners {
-							if !compactLoaded || compactGen != row.Generation {
-								if err := c.loadInsertOnlyTypedCompactPart(state, row.Generation, typedFields, typedDictModes, &typedCache, &compactPart); err != nil {
-									return err
-								}
-								compactGen = row.Generation
-								compactLoaded = true
-							}
-							var err error
-							partRow, err = compactPart.resolveRow(row.RowIndex)
-							if err != nil {
-								return err
-							}
-						}
-						idStart := len(idArena)
-						idArena = append(idArena, row.ID...)
-						rowID := idArena[idStart:len(idArena):len(idArena)]
-						var rowVals []columnDeclaredValue
-						if numCols > 0 {
-							if len(valuesSlab) < numCols {
-								if len(workerSlabs) > 0 {
-									lastIdx := len(workerSlabs) - 1
-									workerSlabs[lastIdx] = workerSlabs[lastIdx][:len(workerSlabs[lastIdx])-len(valuesSlab)]
-								}
-								valuesSlab = acquireColumnDeclaredValueSlabLoose(workerSlabRows * numCols)
-								workerSlabs = append(workerSlabs, valuesSlab)
-							}
-							dst := valuesSlab[:numCols:numCols]
-							valuesSlab = valuesSlab[numCols:]
-							for colIdx, route := range colRoutes {
-								if route.isTyped {
-									if err := compactPart.writeValueAt(route.srcIdx, partRow, &dst[colIdx]); err != nil {
-										return err
-									}
-								} else {
-									cloneColumnDeclaredValueInto(&dst[colIdx], row.Values[route.srcIdx])
-								}
-							}
-							rowVals = dst
-						}
-						assetRows = append(assetRows, columnDeclaredRow{
-							ID:     rowID,
-							Values: rowVals,
-						})
-						return nil
-					},
-				})
-				compactPart.resetRefs()
-				perAssetBytes[idx] = diag.PhysicalBytesScanned
+				var physBytes int64
+				assetRows, physBytes, rawScratch, err = c.materializeInsertOnlySingleAssetRows(
+					workCtx,
+					state,
+					view,
+					idx,
+					readIntegrity,
+					&readCache,
+					&typedCache,
+					colRoutes,
+					expectedRowCols,
+					hasTypedOwners,
+					typedFields,
+					typedDictModes,
+					&compactPart,
+					slabRows,
+					numCols,
+					rawScratch,
+					&valuesSlab,
+					&workerSlabs,
+				)
+				perAssetBytes[idx] = physBytes
 				if err != nil {
 					recordErr(err)
 					return
