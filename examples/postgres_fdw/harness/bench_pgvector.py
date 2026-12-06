@@ -207,9 +207,10 @@ def run_queries_4c(dsn, sql_list, setup_sqls=(), workers=4, rounds=2):
     done_barrier = threading.Barrier(workers + 1)
 
     def worker_fn(wid):
-        c = Connection(dsn)
+        c = None
         started = False
         try:
+            c = Connection(dsn)
             for s in setup_sqls:
                 c.query(s)
             start_barrier.wait()
@@ -228,7 +229,8 @@ def run_queries_4c(dsn, sql_list, setup_sqls=(), workers=4, rounds=2):
             done_barrier.abort()
             raise
         finally:
-            c.close()
+            if c is not None:
+                c.close()
 
     all_lats = []
     with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as ex:
