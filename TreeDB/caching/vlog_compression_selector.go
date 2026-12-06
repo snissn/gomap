@@ -80,9 +80,10 @@ const (
 )
 
 var (
-	vlogAutoCandidatesNoDict   = [...]vlogAutoCandidate{vlogAutoCandidateOff, vlogAutoCandidateBlockSnappy, vlogAutoCandidateBlockLZ4, vlogAutoCandidateBlockZSTD}
-	vlogAutoCandidatesWithDict = [...]vlogAutoCandidate{vlogAutoCandidateOff, vlogAutoCandidateBlockSnappy, vlogAutoCandidateBlockLZ4, vlogAutoCandidateBlockZSTD, vlogAutoCandidateDictLZ4, vlogAutoCandidateDict}
-	vlogSelectorBlockCodecs    = [...]valuelog.BlockCodec{valuelog.BlockCodecSnappy, valuelog.BlockCodecLZ4, valuelog.BlockCodecZSTD}
+	vlogAutoCandidatesNoDict        = [...]vlogAutoCandidate{vlogAutoCandidateOff, vlogAutoCandidateBlockSnappy, vlogAutoCandidateBlockLZ4, vlogAutoCandidateBlockZSTD}
+	vlogAutoCandidatesWithDict      = [...]vlogAutoCandidate{vlogAutoCandidateOff, vlogAutoCandidateBlockSnappy, vlogAutoCandidateBlockLZ4, vlogAutoCandidateBlockZSTD, vlogAutoCandidateDictLZ4, vlogAutoCandidateDict}
+	vlogAutoCandidatesWithDictNoLZ4 = [...]vlogAutoCandidate{vlogAutoCandidateOff, vlogAutoCandidateBlockSnappy, vlogAutoCandidateBlockLZ4, vlogAutoCandidateBlockZSTD, vlogAutoCandidateDict}
+	vlogSelectorBlockCodecs         = [...]valuelog.BlockCodec{valuelog.BlockCodecSnappy, valuelog.BlockCodecLZ4, valuelog.BlockCodecZSTD}
 )
 
 var (
@@ -267,6 +268,7 @@ type vlogCompressionSelector struct {
 
 	seedCodec        valuelog.BlockCodec
 	currentCandidate vlogAutoCandidate
+	disableDictLZ4   bool
 	modeBytes        uint64
 
 	holdRemaining    uint64
@@ -315,6 +317,9 @@ func (s *vlogCompressionSelector) seedDictCandidate(ratio float64) {
 	s.metrics[vlogAutoCandidateDict] = m
 	s.seededCandidates[vlogAutoCandidateDict] = true
 
+	if s.disableDictLZ4 {
+		return
+	}
 	// Also seed LZ4-dict with a slightly conservative ratio hint so exploration
 	// probes both ZSTD-dict and LZ4-dict when a dictionary is published.
 	lz4Ratio := normalizeMetricRatio(ratio * 1.12)
@@ -377,6 +382,9 @@ func (s *vlogCompressionSelector) shouldPreferLargePayloadDict(dictAvailable boo
 	bestDictScore := -1.0
 	var dict vlogCandidateMetrics
 	for _, cand := range []vlogAutoCandidate{vlogAutoCandidateDict, vlogAutoCandidateDictLZ4} {
+		if cand == vlogAutoCandidateDictLZ4 && s.disableDictLZ4 {
+			continue
+		}
 		m := s.metric(cand)
 		if m.samples < largePayloadDictPreferMinSamples {
 			continue
@@ -911,6 +919,9 @@ func (s *vlogCompressionSelector) candidateLikelyBeneficial(c vlogAutoCandidate)
 
 func (s *vlogCompressionSelector) availableCandidates(dictAvailable bool) []vlogAutoCandidate {
 	if dictAvailable {
+		if s.disableDictLZ4 {
+			return vlogAutoCandidatesWithDictNoLZ4[:]
+		}
 		return vlogAutoCandidatesWithDict[:]
 	}
 	return vlogAutoCandidatesNoDict[:]
@@ -1057,6 +1068,22 @@ func (s *vlogCompressionSelector) skipExplorationCandidate(current vlogAutoCandi
 
 func (s *vlogCompressionSelector) maybeSwitch(target vlogAutoCandidate, rawBytes uint64, dictAvailable bool) vlogAutoCandidate {
 	current := s.currentCandidate
+	if s.disableDictLZ4 && current == vlogAutoCandidateDictLZ4 {
+		if dictAvailable {
+			current = vlogAutoCandidateDict
+		} else {
+			current = blockCandidateFromCodec(s.seedCodec)
+		}
+		s.currentCandidate = current
+		s.modeBytes = 0
+	}
+	if s.disableDictLZ4 && target == vlogAutoCandidateDictLZ4 {
+		if dictAvailable {
+			target = vlogAutoCandidateDict
+		} else {
+			target = blockCandidateFromCodec(s.seedCodec)
+		}
+	}
 	if isDictCandidate(current) && !dictAvailable {
 		current = blockCandidateFromCodec(s.seedCodec)
 		s.currentCandidate = current
@@ -1269,6 +1296,9 @@ func (s *vlogCompressionSelector) shouldSkipExploration(dictAvailable bool) bool
 	// allow occasional exploration so auto can discover dict wins.
 	if dictAvailable {
 		for _, dc := range []vlogAutoCandidate{vlogAutoCandidateDictLZ4, vlogAutoCandidateDict} {
+			if dc == vlogAutoCandidateDictLZ4 && s.disableDictLZ4 {
+				continue
+			}
 			if s.metric(dc).samples == 0 || s.seededCandidates[dc] {
 				return false
 			}
@@ -1819,6 +1849,9 @@ func (db *DB) resolveVlogWriteMode(l *lane, dictID uint64, rawPayloadBytes, unit
 				// vs block, but block writes should honor configured block codec.
 				return vlogWriteBlock, db.valueLogBlockCodec, probe
 			}
+			if chosenMode == vlogWriteDictLZ4 && db.cow != nil {
+				return vlogWriteDict, db.valueLogBlockCodec, probe
+			}
 			return chosenMode, chosenCodec, probe
 		}
 		return vlogWriteDict, db.valueLogBlockCodec, false
@@ -1846,6 +1879,9 @@ func (db *DB) resolveVlogWriteMode(l *lane, dictID uint64, rawPayloadBytes, unit
 			return vlogWriteBlock, db.valueLogBlockCodec, false
 		}
 		chosenMode, chosenCodec, probe := l.vlogCompressionSelector.choose(dictID != 0, rawPayloadBytes, unitPayloadBytes)
+		if chosenMode == vlogWriteDictLZ4 && db.cow != nil {
+			return vlogWriteDict, db.valueLogBlockCodec, probe
+		}
 		if chosenMode == vlogWriteOff && db.storageFirstValueLogAuto(unitPayloadBytes) {
 			return vlogWriteBlock, chooseLargePayloadNoDictBlockCodec(l, db.valueLogBlockCodec), probe
 		}

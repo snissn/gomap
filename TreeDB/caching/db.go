@@ -3435,12 +3435,14 @@ func (db *DB) newValueLogCompressionSelector() *vlogCompressionSelector {
 	if normalizeVlogCompressionMode(db.valueLogCompressionMode) == vlogCompressionAuto && normalizeVlogAutoPolicy(db.valueLogAutoPolicy) != vlogAutoThroughput {
 		seedCodec = valuelog.BlockCodecLZ4
 	}
-	return newVlogCompressionSelectorWithSeed(
+	sel := newVlogCompressionSelectorWithSeed(
 		normalizeVlogAutoPolicy(db.valueLogAutoPolicy),
 		uint64(db.valueLogIncompressibleHold),
 		uint64(db.valueLogIncompressibleProbe),
 		seedCodec,
 	)
+	sel.disableDictLZ4 = db.cow != nil
+	return sel
 }
 
 func (db *DB) initLeafLogAppendState(maxLeafVlogSeq int) {
@@ -13625,6 +13627,7 @@ func Open(dir string, backend BackendDB, opts Options) (*DB, error) {
 			uint64(valueLogIncompressibleProbe),
 			selectorSeedCodec,
 		)
+		lanes[i].vlogCompressionSelector.disableDictLZ4 = cowMode
 	}
 	if valueLogGenerationPolicyUint8 == uint8(backenddb.ValueLogGenerationHotWarmCold) && len(lanes) >= 3 {
 		// Reserve one lane for warm and one for cold; remaining lanes serve hot.

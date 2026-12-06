@@ -262,3 +262,101 @@ func TestCachingDB_AutoLZ4DictEndToEndAndStats(t *testing.T) {
 		}
 	}
 }
+
+func TestCachingDB_COWBTreeDisablesLZ4DictAndReadsCleanly(t *testing.T) {
+	maindbDir := t.TempDir()
+
+	const valueCount = 64
+	values := make([][]byte, valueCount)
+	var history bytes.Buffer
+	for i := 0; i < valueCount; i++ {
+		v := []byte(fmt.Sprintf(`{"$type":"app.bsky.feed.post","createdAt":"2026-04-01T12:00:%02d.000Z","langs":["en"],"did":"did:plc:%08x","text":"cow_btree dict gate test record %06d with repeated json schema keys and content"}`, i%60, i*2654435761, i))
+		values[i] = v
+		if history.Len() < 32<<10 {
+			history.Write(v)
+		}
+	}
+	dict, err := zstd.BuildDict(zstd.BuildDictOptions{
+		ID:       1,
+		Contents: values,
+		History:  history.Bytes(),
+		Offsets:  [3]int{1, 4, 8},
+		Level:    zstd.SpeedFastest,
+	})
+	if err != nil || len(dict) == 0 {
+		t.Fatalf("BuildDict: %v", err)
+	}
+
+	backend, err := db.Open(db.Options{Dir: maindbDir})
+	if err != nil {
+		t.Fatalf("open maindb: %v", err)
+	}
+	store := dictdb.New(backend)
+	ctx := context.Background()
+	dictID, err := store.PutDictBytes(ctx, dict)
+	if err != nil {
+		_ = backend.Close()
+		t.Fatalf("PutDictBytes: %v", err)
+	}
+	if err := store.SetCurrent(ctx, dictID); err != nil {
+		_ = backend.Close()
+		t.Fatalf("SetCurrent: %v", err)
+	}
+	cached, err := Open(maindbDir, backend, Options{
+		MemtableMode:             "cow_btree",
+		DisableWAL:               true,
+		AllowUnsafe:              true,
+		FlushThreshold:           8 << 20,
+		ValueLogPointerThreshold: 64,
+		ValueLogCompression:      uint8(vlogCompressionAuto),
+		ValueLogAutoPolicy:       uint8(vlogAutoThroughput),
+	})
+	if err != nil {
+		_ = backend.Close()
+		t.Fatalf("open cached cow_btree: %v", err)
+	}
+	defer func() { _ = cached.Close() }()
+	cached.SetDictStore(store)
+
+	for i := range cached.lanes {
+		s := cached.lanes[i].vlogCompressionSelector
+		if s == nil {
+			continue
+		}
+		if !s.disableDictLZ4 {
+			t.Fatalf("expected cow_btree lane %d selector to disable dict_lz4", i)
+		}
+	}
+
+	b := cached.NewBatch()
+	for i, val := range values {
+		key := []byte(fmt.Sprintf("k%06d", i))
+		if err := b.Set(key, val); err != nil {
+			_ = b.Close()
+			t.Fatalf("batch Set: %v", err)
+		}
+	}
+	if err := b.WriteSync(); err != nil {
+		_ = b.Close()
+		t.Fatalf("batch WriteSync: %v", err)
+	}
+	_ = b.Close()
+	if err := cached.Checkpoint(); err != nil {
+		t.Fatalf("Checkpoint: %v", err)
+	}
+
+	stats := cached.Stats()
+	if got := stats["treedb.cache.vlog_write_mode.frames.dict_lz4"]; got != "0" {
+		t.Fatalf("expected cow_btree to emit 0 dict_lz4 frames, got %q", got)
+	}
+	for i, want := range values {
+		key := []byte(fmt.Sprintf("k%06d", i))
+		got, err := cached.Get(key)
+		if err != nil {
+			t.Fatalf("cow_btree Get(%s): %v", key, err)
+		}
+		if !bytes.Equal(got, want) {
+			t.Fatalf("cow_btree Get(%s) mismatch", key)
+		}
+	}
+}
