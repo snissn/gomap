@@ -358,20 +358,60 @@ func typedGraphCapturedBaseBackingBoundWithLegacyScalarU8Assets(rows, records, l
 			return 0, errTypedGraphOwnerBudget
 		}
 		// The descriptor slice and request-entry slice retain exactly one slot per
-		// declared legacy plane. Entries are allocated lazily, but a captured keeper
-		// can outlive the owner that first populates them, so admit their maximum
-		// safely at holder construction time.
+		// declared plane. Entries are allocated lazily, but a captured keeper can
+		// outlive the owner that first populates them, so admit their codec-specific
+		// retained maximum safely at holder construction time.
 		for _, size := range []uintptr{
 			reflect.TypeFor[columnVectorGraphSharedPreparedLegacyScalarU8AssetDescriptor]().Size(),
 			reflect.TypeFor[*columnVectorGraphSharedPreparedLegacyScalarU8AssetEntry]().Size(),
 			reflect.TypeFor[columnVectorGraphSharedPreparedLegacyScalarU8AssetEntry]().Size(),
 			typedGraphLegacyScalarU8EntryReadyChannelBackingBound,
 			reflect.TypeFor[columnVectorGraphQuantizedAssetResource]().Size(),
-			preparedMetadataBound,
 			reflect.TypeFor[ScalarU8CalibrationConfig]().Size(),
 		} {
 			if !add(len(legacyScalarU8Assets), size) {
 				return 0, errTypedGraphOwnerBudget
+			}
+		}
+		for _, descriptor := range legacyScalarU8Assets {
+			q := descriptor.definition
+			preparedRoles := 1
+			switch {
+			case q.Codec == QuantizedVectorCodecSQ4:
+				// SQ4 prepared image retains 2 roles (codes + per-row scales).
+				preparedRoles = 2
+			case (q.Codec == "" || q.Codec == QuantizedVectorCodecScalarU8) && !scalarU8CalibrationIsLegacy(q):
+				// Calibrated scalar_u8 retains 1 code role plus 3 alpha sidecar roles.
+				preparedRoles = 4
+			}
+			if !add(preparedRoles, preparedMetadataBound) {
+				return 0, errTypedGraphOwnerBudget
+			}
+			if (q.Codec == "" || q.Codec == QuantizedVectorCodecScalarU8) && !scalarU8CalibrationIsLegacy(q) {
+				if !add(1, reflect.TypeFor[columnVectorGraphScalarU8AlphaLookup]().Size()) {
+					return 0, errTypedGraphOwnerBudget
+				}
+				if descriptor.assets.HasAlpha {
+					alphaBytes := descriptor.assets.Alpha.Ref.Length
+					if descriptor.assets.Alpha.AssetBytes > alphaBytes {
+						alphaBytes = descriptor.assets.Alpha.AssetBytes
+					}
+					if alphaBytes > uint64(limit-total) {
+						return 0, errTypedGraphOwnerBudget
+					}
+					total += int64(alphaBytes)
+					granuleCount := descriptor.assets.Alpha.RowCount
+					if granuleCount == 0 && rows > 0 {
+						granuleCount = uint64(rows)
+					}
+					intSize := uint64(reflect.TypeFor[int]().Size())
+					if granuleCount > 0 {
+						if intSize == 0 || granuleCount > uint64(limit-total)/intSize {
+							return 0, errTypedGraphOwnerBudget
+						}
+						total += int64(granuleCount * intSize)
+					}
+				}
 			}
 		}
 	}
@@ -380,20 +420,28 @@ func typedGraphCapturedBaseBackingBoundWithLegacyScalarU8Assets(rows, records, l
 		return 0, err
 	}
 	total += descriptorPayloadBytes
-	// Resource loading derives one uint32 sum per base row. Keep this checked
-	// separately so the product cannot overflow and no query can add an
+	// Scalar-u8 resource loading derives one uint32 sum per base row. Keep this
+	// checked separately so the product cannot overflow and no query can add an
 	// unadmitted O(N) slice after its owner was accepted.
 	if rows > 0 && len(legacyScalarU8Assets) > 0 {
-		remaining := limit - total
-		sumSize := int64(reflect.TypeFor[uint32]().Size())
-		if sumSize <= 0 || int64(rows) > remaining/sumSize {
-			return 0, errTypedGraphOwnerBudget
+		scalarU8Planes := 0
+		for _, descriptor := range legacyScalarU8Assets {
+			if descriptor.definition.Codec == "" || descriptor.definition.Codec == QuantizedVectorCodecScalarU8 {
+				scalarU8Planes++
+			}
 		}
-		perPlane := int64(rows) * sumSize
-		if perPlane <= 0 || int64(len(legacyScalarU8Assets)) > remaining/perPlane {
-			return 0, errTypedGraphOwnerBudget
+		if scalarU8Planes > 0 {
+			remaining := limit - total
+			sumSize := int64(reflect.TypeFor[uint32]().Size())
+			if sumSize <= 0 || int64(rows) > remaining/sumSize {
+				return 0, errTypedGraphOwnerBudget
+			}
+			perPlane := int64(rows) * sumSize
+			if perPlane <= 0 || int64(scalarU8Planes) > remaining/perPlane {
+				return 0, errTypedGraphOwnerBudget
+			}
+			total += int64(scalarU8Planes) * perPlane
 		}
-		total += int64(len(legacyScalarU8Assets)) * perPlane
 	}
 	return total, nil
 }
