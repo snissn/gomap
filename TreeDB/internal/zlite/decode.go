@@ -46,17 +46,19 @@ func DecodeWithScratch(dst, src []byte, dict *Dict, sc *Scratch) ([]byte, error)
 	if !ok {
 		return nil, ErrCorrupt
 	}
-	if rawLenU64 > MaxBlockSize {
-		return nil, ErrBlockTooLarge
-	}
 	pos += n
-	rawLen := int(rawLenU64)
 
-	// Fast path: raw uncompressed block.
+	// Fast path: raw uncompressed block. Raw blocks carry no expansion ratio,
+	// so any size whose payload is actually present in src is safe to decode
+	// (matching Encode's raw fallback for inputs > MaxBlockSize).
 	if mode == modeRaw {
-		if len(src)-pos != rawLen {
+		if rawLenU64 != uint64(len(src)-pos) {
+			if rawLenU64 > MaxBlockSize {
+				return nil, ErrBlockTooLarge
+			}
 			return nil, ErrCorrupt
 		}
+		rawLen := int(rawLenU64)
 		if cap(dst) < rawLen {
 			dst = make([]byte, rawLen)
 		} else {
@@ -65,6 +67,11 @@ func DecodeWithScratch(dst, src []byte, dict *Dict, sc *Scratch) ([]byte, error)
 		copy(dst, src[pos:])
 		return dst, nil
 	}
+
+	if rawLenU64 > MaxBlockSize {
+		return nil, ErrBlockTooLarge
+	}
+	rawLen := int(rawLenU64)
 
 	// Read literal stream length.
 	litLenU64, n, ok := readUvarint(src[pos:])

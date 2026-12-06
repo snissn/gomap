@@ -239,6 +239,21 @@ func TestRoundTripMatrix(t *testing.T) {
 			}
 		})
 	}
+
+	// Test oversized input (> MaxBlockSize) round-trips cleanly via raw fallback.
+	t.Run("oversized_raw_fallback", func(t *testing.T) {
+		big := make([]byte, zlite.MaxBlockSize+1)
+		big[0] = 0x42
+		big[len(big)-1] = 0x99
+		comp := zlite.Encode(nil, big, dict)
+		got, err := zlite.Decode(nil, comp, dict)
+		if err != nil {
+			t.Fatalf("oversized Decode failed: %v", err)
+		}
+		if !bytes.Equal(got, big) {
+			t.Fatalf("oversized round-trip mismatch: got len %d want %d", len(got), len(big))
+		}
+	})
 }
 
 func TestCorruptAndTruncatedFailClosed(t *testing.T) {
@@ -405,7 +420,21 @@ func BenchmarkZLiteMicro(b *testing.B) {
 			}
 			avgRaw := int64(totalRaw / numTest)
 
-			// Train dictionaries for each codec on the exact same training samples.
+			// Build shared 64 KiB raw history tail for LZ4-dict and ZSTD-dict
+			// so all dictionary codecs receive the exact same 64 KiB history budget.
+			var histBuf bytes.Buffer
+			for _, s := range trainSamples {
+				if histBuf.Len() >= zlite.MaxDictHistory {
+					break
+				}
+				histBuf.Write(s)
+			}
+			lz4Dict := histBuf.Bytes()
+			if len(lz4Dict) > zlite.MaxDictHistory {
+				lz4Dict = lz4Dict[len(lz4Dict)-zlite.MaxDictHistory:]
+			}
+
+			// Train dictionaries for each codec on the exact same training samples & 64 KiB budget.
 			zDict, err := zlite.TrainDict(trainSamples, zlite.MaxDictHistory)
 			if err != nil {
 				b.Fatal(err)
@@ -413,23 +442,11 @@ func BenchmarkZLiteMicro(b *testing.B) {
 			zstdDictBytes, err := zstd.BuildDict(zstd.BuildDictOptions{
 				ID:       1,
 				Contents: trainSamples,
-				History:  trainSamples[0],
+				History:  lz4Dict,
 				Level:    zstd.SpeedDefault,
 			})
 			if err != nil {
 				b.Fatal(err)
-			}
-			// Raw 64 KiB history tail for LZ4-dict (same history budget).
-			var lz4DictBuf bytes.Buffer
-			for _, s := range trainSamples {
-				if lz4DictBuf.Len() >= 64<<10 {
-					break
-				}
-				lz4DictBuf.Write(s)
-			}
-			lz4Dict := lz4DictBuf.Bytes()
-			if len(lz4Dict) > 64<<10 {
-				lz4Dict = lz4Dict[len(lz4Dict)-64<<10:]
 			}
 
 			// Pre-compress testDocs for decode benchmarks and compute exact ratios.

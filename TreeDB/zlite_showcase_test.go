@@ -232,11 +232,11 @@ func buildShowcaseCodecs(tb testing.TB, trainSamples [][]byte) []showcaseCodec {
 		},
 	}
 
-	// 3. Standard ZSTD-dict (SpeedDefault).
+	// 3. Standard ZSTD-dict (SpeedDefault) with the exact same 64 KiB history budget.
 	zstdDictBytes, err := zstd.BuildDict(zstd.BuildDictOptions{
 		ID:       1,
 		Contents: trainSamples,
-		History:  trainSamples[0],
+		History:  lz4Dict,
 		Level:    zstd.SpeedDefault,
 	})
 	if err != nil {
