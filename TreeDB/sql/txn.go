@@ -850,8 +850,13 @@ func executeSelectInTx(
 	// Collect all referenced document field paths for RowFieldProjector.
 	pathToSlot := make(map[string]int)
 	var paths []string
+	needsDoc := cs.DocColIdx >= 0
 	resolveDocSlot := func(path string) int {
-		if path == "_id" || path == "_doc" {
+		if path == "_id" {
+			return -1
+		}
+		if path == "_doc" {
+			needsDoc = true
 			return -1
 		}
 		if idx, ok := pathToSlot[path]; ok {
@@ -878,7 +883,7 @@ func executeSelectInTx(
 
 	// Grouped / Aggregate query path.
 	if plan.GroupBy != nil {
-		res, err := executeGroupedSelectInTx(ctx, col, tx, sel.From.Name, plan, qParams, resolveDocSlot, &paths, compiledFilter, docFmt, opts, maxMem)
+		res, err := executeGroupedSelectInTx(ctx, col, tx, sel.From.Name, plan, qParams, resolveDocSlot, &paths, &needsDoc, compiledFilter, docFmt, opts, maxMem)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -921,7 +926,7 @@ func executeSelectInTx(
 			_ = mat.Close()
 		}
 	}()
-	if docFmt == collections.DocumentFormatTemplateV1 && cs.DocColIdx >= 0 {
+	if docFmt == collections.DocumentFormatTemplateV1 && needsDoc {
 		mat, err = col.NewStoredDocumentJSONMaterializer()
 		if err != nil {
 			return nil, nil, err
@@ -1025,6 +1030,15 @@ func executeSelectInTx(
 	var staged []stagedRow
 	var memUsed int64
 	var scanned int64
+	stopAfter := 0
+	if !plan.Distinct && len(plan.OrderBy) == 0 && plan.Limit > 0 {
+		off := plan.Offset
+		if off < 0 {
+			off = 0
+		}
+		stopAfter = off + plan.Limit
+	}
+	stoppedEarly := false
 	truncated, err := tx.Scan(sel.From.Name, maxScan, func(rec collections.DocumentRecord) (bool, error) {
 		scanned++
 		if scanned&255 == 0 {
@@ -1052,12 +1066,16 @@ func executeSelectInTx(
 			return false, query.ErrMemoryLimitExceeded
 		}
 		staged = append(staged, stagedRow{row: row, orderVals: orderVals})
+		if stopAfter > 0 && len(staged) >= stopAfter {
+			stoppedEarly = true
+			return false, nil
+		}
 		return true, nil
 	})
 	if err != nil {
 		return nil, nil, err
 	}
-	if truncated && opts.MaxScanDocs > 0 {
+	if truncated && !stoppedEarly && opts.MaxScanDocs > 0 {
 		return nil, nil, query.ErrScanLimitExceeded
 	}
 
@@ -1317,6 +1335,7 @@ func executeGroupedSelectInTx(
 	qParams []query.Value,
 	resolveDocSlot func(string) int,
 	pathsPtr *[]string,
+	needsDocPtr *bool,
 	compiledFilter *query.CompiledExpr,
 	docFmt collections.DocumentFormat,
 	opts query.QueryOptions,
@@ -1397,6 +1416,20 @@ func executeGroupedSelectInTx(
 		defer func() { _ = proj.Close() }()
 	}
 
+	var mat *collections.StoredDocumentJSONMaterializer
+	defer func() {
+		if mat != nil {
+			_ = mat.Close()
+		}
+	}()
+	if docFmt == collections.DocumentFormatTemplateV1 && needsDocPtr != nil && *needsDocPtr {
+		var matErr error
+		mat, matErr = col.NewStoredDocumentJSONMaterializer()
+		if matErr != nil {
+			return nil, matErr
+		}
+	}
+
 	arena := query.NewByteArena(maxMem)
 	defer arena.Release()
 
@@ -1450,6 +1483,7 @@ func executeGroupedSelectInTx(
 			ID:        rec.ID,
 			Document:  rec.Document,
 			DocFormat: docFmt,
+			Mat:       mat,
 		}
 		if compiledFilter != nil {
 			ok, err := compiledFilter.EvalBool(tuple, meta, arena, query.NullSemanticsSQL)

@@ -738,6 +738,37 @@ func TestSQLTxn_CountDistinctMemoryBudgetEnforced(t *testing.T) {
 	}
 }
 
+func TestSQLTxn_UnorderedLimitStopsEarly(t *testing.T) {
+	mgr, cleanup := openTestManager(t)
+	defer cleanup()
+	db := tdbsql.OpenDB(mgr, tdbsql.WithMaxScanDocs(1))
+	defer func() { _ = db.Close() }()
+
+	if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+		Name:    "docs",
+		Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatJSON},
+	}); err != nil {
+		t.Fatalf("create table: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO docs (_id, x) VALUES ('d1', 1), ('d2', 2)`); err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+
+	tx, err := db.Begin()
+	if err != nil {
+		t.Fatalf("Begin: %v", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var id string
+	if err := tx.QueryRow(`SELECT _id FROM docs LIMIT 1`).Scan(&id); err != nil {
+		t.Fatalf("SELECT _id LIMIT 1 with MaxScanDocs(1): %v", err)
+	}
+	if id != "d1" && id != "d2" {
+		t.Fatalf("unexpected id %q", id)
+	}
+}
+
 func TestSQLTxn_MaxResultBytesEnforcedOnPointAndGroupedPaths(t *testing.T) {
 	mgr, cleanup := openTestManager(t)
 	defer cleanup()
