@@ -1567,14 +1567,38 @@ func ExecAlterTableAddColumn(ctx context.Context, mgr *collections.CollectionMan
 		}
 	}
 
-	// Check whether table has any existing rows.
+	// Check whether table has any existing rows (honoring RLS authorization).
+	policy := col.RLSPolicy()
 	nonEmpty := false
-	_, err = col.ScanDocumentIDsFunc(1, func(_ []byte) (bool, error) {
-		nonEmpty = true
-		return false, nil
-	})
-	if err != nil {
-		return err
+	if policy.Enabled {
+		p, ok := collections.PrincipalFromContext(ctx)
+		if !ok {
+			return collections.ErrRLSMissingPrincipal
+		}
+		if !p.AllowBypass {
+			return fmt.Errorf("%w: ALTER TABLE ADD COLUMN on RLS-enabled table %q requires an AllowBypass principal", collections.ErrRLSDenied, stmt.Table)
+		}
+		cp, cErr := query.Compile(col, mgr, query.QueryPlan{
+			CollectionName: stmt.Table,
+			PostProject:    []query.NamedExpr{{Name: "_id", Expr: query.Field("_id")}},
+			Limit:          1,
+		}, query.QueryOptions{NullSemantics: query.NullSemanticsSQL})
+		if cErr != nil {
+			return cErr
+		}
+		res, eErr := cp.Execute(ctx)
+		if eErr != nil {
+			return eErr
+		}
+		nonEmpty = len(res.Rows) > 0
+	} else {
+		_, err = col.ScanDocumentIDsFunc(1, func(_ []byte) (bool, error) {
+			nonEmpty = true
+			return false, nil
+		})
+		if err != nil {
+			return err
+		}
 	}
 	if !colDef.Nullable && nonEmpty {
 		return fmt.Errorf("treedb/sql: cannot add NOT NULL column %q without default to non-empty table %q", colDef.Name, stmt.Table)
@@ -1690,6 +1714,11 @@ func ExecAlterTableAddColumn(ctx context.Context, mgr *collections.CollectionMan
 		return err
 	}
 	published = true
+	if policy.Enabled {
+		if newCol, oErr := mgr.OpenCollection(stmt.Table); oErr == nil {
+			newCol.SetRLSPolicy(policy)
+		}
+	}
 	return nil
 }
 

@@ -3802,5 +3802,43 @@ func TestSQLDialect_CodexFinalRegressions(t *testing.T) {
 		if _, err := db.Query(`SELECT obj->'', ROW_NUMBER() OVER () FROM cfr_json`); !errors.Is(err, tdbsql.ErrUnsupportedSQL) {
 			t.Fatalf("empty JSON-arrow key in extended query err=%v, want ErrUnsupportedSQL", err)
 		}
+
+		// Codex 4817599719: ALTER TABLE ADD COLUMN on RLS-enabled table requires AllowBypass and preserves all tenants' rows.
+		if _, err := db.Exec(`CREATE TABLE cfr_rls_alt (id INT PRIMARY KEY, tenant_id TEXT)`); err != nil {
+			t.Fatalf("create cfr_rls_alt: %v", err)
+		}
+		if _, err := db.Exec(`INSERT INTO cfr_rls_alt (id, tenant_id) VALUES (1, 't-a'), (2, 't-b')`); err != nil {
+			t.Fatalf("insert cfr_rls_alt: %v", err)
+		}
+		rlsCol, err := mgr.OpenCollection("cfr_rls_alt")
+		if err != nil {
+			t.Fatalf("open cfr_rls_alt: %v", err)
+		}
+		rlsCol.SetRLSPolicy(collections.RLSPolicy{Enabled: true, TenantField: "tenant_id"})
+		if _, err := db.ExecContext(context.Background(), `ALTER TABLE cfr_rls_alt ADD COLUMN note TEXT`); !errors.Is(err, collections.ErrRLSMissingPrincipal) {
+			t.Fatalf("ALTER RLS table without principal err=%v, want ErrRLSMissingPrincipal", err)
+		}
+		tenantCtx := collections.WithPrincipal(context.Background(), collections.Principal{TenantID: "t-a", SubjectID: "u1"})
+		if _, err := db.ExecContext(tenantCtx, `ALTER TABLE cfr_rls_alt ADD COLUMN note TEXT`); !errors.Is(err, collections.ErrRLSDenied) {
+			t.Fatalf("ALTER RLS table with non-bypass principal err=%v, want ErrRLSDenied", err)
+		}
+		adminCtx := collections.WithPrincipal(context.Background(), collections.Principal{SubjectID: "admin", AllowBypass: true})
+		if _, err := db.ExecContext(adminCtx, `ALTER TABLE cfr_rls_alt ADD COLUMN note TEXT`); err != nil {
+			t.Fatalf("ALTER RLS table with AllowBypass principal: %v", err)
+		}
+		var allCnt int64
+		if err := db.QueryRowContext(adminCtx, `SELECT COUNT(*) FROM cfr_rls_alt`).Scan(&allCnt); err != nil {
+			t.Fatalf("count cfr_rls_alt as admin: %v", err)
+		}
+		if allCnt != 2 {
+			t.Fatalf("cfr_rls_alt admin count after ALTER got %d, want 2", allCnt)
+		}
+		var tenantACnt int64
+		if err := db.QueryRowContext(tenantCtx, `SELECT COUNT(*) FROM cfr_rls_alt`).Scan(&tenantACnt); err != nil {
+			t.Fatalf("count cfr_rls_alt as tenant-a: %v", err)
+		}
+		if tenantACnt != 1 {
+			t.Fatalf("cfr_rls_alt tenant-a count after ALTER got %d, want 1", tenantACnt)
+		}
 	})
 }
