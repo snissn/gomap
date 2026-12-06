@@ -393,3 +393,92 @@ func TestEncryption_CommandWALReopenUncheckpointedV2(t *testing.T) {
 		})
 	}
 }
+
+func TestEncryption_ValueLogRewriteOffline_IncompressibleSingleton(t *testing.T) {
+	for _, comp := range []struct {
+		name string
+		mode ValueLogCompressionMode
+	}{
+		{name: "compression_off", mode: ValueLogCompressionOff},
+		{name: "compression_auto", mode: ValueLogCompressionAuto},
+	} {
+		t.Run(comp.name, func(t *testing.T) {
+			dir := t.TempDir()
+			ring, err := crypto.NewSingleKeyRing(1, bytes.Repeat([]byte{0x77}, crypto.AES256KeySize))
+			if err != nil {
+				t.Fatalf("NewSingleKeyRing: %v", err)
+			}
+			opts := Options{
+				Dir:               dir,
+				EncryptionKeyRing: ring,
+				ValueLog: ValueLogOptions{
+					PointerThreshold: 1,
+					Compression:      comp.mode,
+				},
+			}
+			d, err := Open(opts)
+			if err != nil {
+				t.Fatalf("Open: %v", err)
+			}
+			// Deterministic incompressible payload so it stays uncompressed even under Auto.
+			incompressible := make([]byte, 2048)
+			var state uint64 = 0x9e3779b97f4a7c15
+			for i := range incompressible {
+				state ^= state << 13
+				state ^= state >> 7
+				state ^= state << 17
+				incompressible[i] = byte(state)
+			}
+			fc, err := crypto.NewFrameCipher(ring)
+			if err != nil {
+				t.Fatalf("NewFrameCipher: %v", err)
+			}
+			fileID, err := valuelog.EncodeFileID(0, 1)
+			if err != nil {
+				t.Fatalf("EncodeFileID: %v", err)
+			}
+			segPath := filepath.Join(resolveStorageLayout(dir).valueVLogDir, "value-l0-000001.log")
+			vw, err := valuelog.NewWriter(segPath, fileID)
+			if err != nil {
+				t.Fatalf("valuelog.NewWriter: %v", err)
+			}
+			vw.SetCipher(fc)
+			ptr, err := vw.Append(0, nil, 1, incompressible)
+			if err != nil {
+				t.Fatalf("vw.Append: %v", err)
+			}
+			if err := vw.Close(); err != nil {
+				t.Fatalf("vw.Close: %v", err)
+			}
+			if err := d.RegisterValueLogSegment(segPath, fileID); err != nil {
+				t.Fatalf("RegisterValueLogSegment: %v", err)
+			}
+			b := d.NewBatch()
+			if err := b.(*Batch).SetPointer([]byte("singleton-key"), ptr); err != nil {
+				t.Fatalf("SetPointer: %v", err)
+			}
+			if err := b.WriteSync(); err != nil {
+				t.Fatalf("WriteSync: %v", err)
+			}
+			_ = b.Close()
+			if err := d.Close(); err != nil {
+				t.Fatalf("Close: %v", err)
+			}
+			if _, err := ValueLogRewriteOffline(opts); err != nil {
+				t.Fatalf("ValueLogRewriteOffline(%s): %v", comp.name, err)
+			}
+			reopened, err := Open(opts)
+			if err != nil {
+				t.Fatalf("Open(reopen after offline rewrite): %v", err)
+			}
+			defer func() { _ = reopened.Close() }()
+			got, err := reopened.Get([]byte("singleton-key"))
+			if err != nil {
+				t.Fatalf("reopened.Get: %v", err)
+			}
+			if !bytes.Equal(got, incompressible) {
+				t.Fatalf("reopened value mismatch after offline rewrite: got len=%d want len=%d", len(got), len(incompressible))
+			}
+		})
+	}
+}
