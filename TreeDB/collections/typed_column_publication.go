@@ -598,6 +598,7 @@ type typedColumnPartReconstructionCache struct {
 	Prepared     *columnPhysicalScanSnapshotView
 	ReadCache    *columnPhysicalAssetReadCache
 	SelectionKey string
+	PointOnly    bool
 
 	CacheHits        uint64
 	CacheMisses      uint64
@@ -726,6 +727,36 @@ func (c *Collection) typedColumnPartValuesForVisibleRowAtSnapshotIntoWithCachePr
 		}
 		if cache != nil {
 			cache.PartLoads++
+		}
+		if cache == nil || cache.PointOnly {
+			var dictCache *typedColumnPointDictCache
+			if !c.nativeOperationLocalReads {
+				dictCache = c.ensureTypedColumnPointDictCache()
+			}
+			pointValues, handled, pointErr := typedColumnPartPointValuesFromBytesWithDictCache(typedColumnAdapterOptions{
+				Fields:          fields,
+				SchemaVersion:   uint32(cfg.SchemaHash),
+				DictionaryModes: typedColumnValuesByCodeDictionaryModes(fields),
+			}, ref.Ref, raw, physicalRow.RowIndex, selected, dst, dictCache)
+			if pointErr != nil {
+				if closeReadCache {
+					if closeErr := readCache.close(); closeErr != nil {
+						pointErr = errors.Join(pointErr, closeErr)
+					}
+				}
+				return typedColumnPartVisibleValues{}, fmt.Errorf("collections: typed-column reconstruction point decode generation=%d part_id=%d: %w", ref.Ref.Generation, ref.Ref.PartID, pointErr)
+			}
+			if handled {
+				if closeReadCache {
+					if closeErr := readCache.close(); closeErr != nil {
+						return typedColumnPartVisibleValues{}, closeErr
+					}
+				}
+				if cache != nil {
+					cache.TypedPartDecodes++
+				}
+				return typedColumnPartVisibleValues{Values: pointValues}, nil
+			}
 		}
 		part, err := typedColumnAdapterPartFromBytesForReconstruction(typedColumnAdapterOptions{
 			Fields:          fields,

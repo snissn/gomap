@@ -198,6 +198,7 @@ type CollectionReadView struct {
 	pointRowBlocks                  map[documentRowPartKey]*columnPhysicalRowReaderBlock
 	pointRowProjection              *columnPhysicalScanProjection
 	orderedPointRowRefs             bool // ephemeral GetInto and bounded range views avoid a full part lookup map
+	singleRowPointRead              bool // ephemeral single-row GetInto avoids full typed_column_part decode
 	validatedPointRowRefs           *columnPhysicalScanSnapshotView
 	forceAssetReadAtFallbackForTest bool
 	rlsEnforce                      bool
@@ -1772,6 +1773,13 @@ func (v *CollectionReadView) fetchColumnStoreDocumentsByRowRef(response Document
 		return out, err
 	}
 	typedColumnCache := v.typedColumnReconstructionCacheForConfig(cfg)
+	if v.singleRowPointRead && len(out.Results) == 1 && typedColumnCache != nil {
+		prevPointOnly := typedColumnCache.PointOnly
+		typedColumnCache.PointOnly = true
+		defer func() {
+			typedColumnCache.PointOnly = prevPointOnly
+		}()
+	}
 	manifestRootID := v.catalog.rootID(collectionColumnManifestRootName(v.catalog.meta.Name))
 	typedScratch := make([]columnDeclaredValue, 0, len(columnStoreTypedColumnPartFields(cfg)))
 	mergeScratch := make([]columnDeclaredValue, 0, len(cfg.Columns))
