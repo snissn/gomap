@@ -586,3 +586,87 @@ func TestHybridRemoteReadWriteColumnAssetsAndVectorSearch(t *testing.T) {
 		}
 	}
 }
+
+func TestHybridRemoteColumnAssets_LocalShadowAndCachedAllocatorFloor(t *testing.T) {
+	// Part 1: Warm the per-directory allocator cache, then mount its next FileID
+	// remotely in the same process; nextColumnAssetSegmentFileIDCached must
+	// revalidate against remotecolumn.Lookup and advance past it without collision.
+	t.Run("cached-allocator-revalidates-against-newly-mounted-remote-id", func(t *testing.T) {
+		rootDir := t.TempDir()
+		ns, err := columnAssetManagerNamespaceForRoot(rootDir, "docs/column-assets")
+		if err != nil {
+			t.Fatalf("columnAssetManagerNamespaceForRoot: %v", err)
+		}
+		if err := ensureColumnAssetManagerNamespace(ns); err != nil {
+			t.Fatalf("ensureColumnAssetManagerNamespace: %v", err)
+		}
+		cleanSegDir := filepath.Clean(ns.SegmentDir)
+		cache := &columnAssetSegmentAllocationCache{}
+
+		firstID, err := nextColumnAssetSegmentFileIDCached(ns, cleanSegDir, cache)
+		if err != nil {
+			t.Fatalf("initial nextColumnAssetSegmentFileIDCached: %v", err)
+		}
+		advanceColumnAssetSegmentFileIDCache(cleanSegDir, cache, firstID)
+		cachedNextID := cache.nextFileID
+		if cachedNextID <= firstID {
+			t.Fatalf("expected cachedNextID (%d) > firstID (%d)", cachedNextID, firstID)
+		}
+
+		// Mount cachedNextID (and cachedNextID+1) remotely in the same process.
+		p1 := filepath.Clean(filepath.Join(cleanSegDir, columnAssetSegmentFileName(cachedNextID)))
+		p2 := filepath.Clean(filepath.Join(cleanSegDir, columnAssetSegmentFileName(cachedNextID+1)))
+		unreg1 := remotecolumn.Register(p1, 16, bytes.NewReader(make([]byte, 16)), nil)
+		defer func() { _ = unreg1() }()
+		unreg2 := remotecolumn.Register(p2, 16, bytes.NewReader(make([]byte, 16)), nil)
+		defer func() { _ = unreg2() }()
+
+		gotID, err := nextColumnAssetSegmentFileIDCached(ns, cleanSegDir, cache)
+		if err != nil {
+			t.Fatalf("post-mount nextColumnAssetSegmentFileIDCached: %v", err)
+		}
+		if gotID <= cachedNextID+1 {
+			t.Fatalf("cached allocator collided with mounted remote IDs: got %d, want > %d", gotID, cachedNextID+1)
+		}
+	})
+
+	// Part 2: When a mounted remote .tca segment also has a local shadow file at
+	// the exact same canonical path, reachability planning must still classify it
+	// as ColumnAssetReachabilitySegmentRemoteImmutable (never eligible for GC/debt).
+	t.Run("local-shadow-of-mounted-remote-segment-stays-remote-immutable", func(t *testing.T) {
+		rootDir := t.TempDir()
+		ns, err := columnAssetManagerNamespaceForRoot(rootDir, "docs/column-assets")
+		if err != nil {
+			t.Fatalf("columnAssetManagerNamespaceForRoot: %v", err)
+		}
+		if err := ensureColumnAssetManagerNamespace(ns); err != nil {
+			t.Fatalf("ensureColumnAssetManagerNamespace: %v", err)
+		}
+		const segID uint32 = 7
+		shadowPath := filepath.Clean(filepath.Join(ns.SegmentDir, columnAssetSegmentFileName(segID)))
+		if err := os.WriteFile(shadowPath, []byte("local-shadow-bytes"), 0o600); err != nil {
+			t.Fatalf("write local shadow file: %v", err)
+		}
+		remotePayload := bytes.Repeat([]byte("R"), 64)
+		unreg := remotecolumn.Register(shadowPath, int64(len(remotePayload)), bytes.NewReader(remotePayload), nil)
+		defer func() { _ = unreg() }()
+
+		plan, err := buildColumnAssetReachabilityPlan(context.Background(), columnAssetReachabilityInput{
+			rootDir:        rootDir,
+			namespace:      "docs/column-assets",
+			segmentDetails: true,
+		})
+		if err != nil {
+			t.Fatalf("planColumnAssetReachability: %v", err)
+		}
+		if plan.Segments.RemoteImmutableSkipped != 1 || plan.Segments.BytesRemoteImmutableSkipped != int64(len(remotePayload)) {
+			t.Fatalf("expected 1 remote-immutable skipped shadow segment (%d bytes), got %+v", len(remotePayload), plan.Segments)
+		}
+		if plan.Segments.Reclaimable != 0 || plan.Segments.Unknown != 0 || plan.Segments.Total != 0 {
+			t.Fatalf("expected shadowed remote segment excluded from local reclaimable/unknown/total counts, got %+v", plan.Segments)
+		}
+		if len(plan.SegmentEntries) != 1 || plan.SegmentEntries[0].Status != ColumnAssetReachabilitySegmentRemoteImmutable {
+			t.Fatalf("expected SegmentEntries[0].Status=%q, got %+v", ColumnAssetReachabilitySegmentRemoteImmutable, plan.SegmentEntries)
+		}
+	})
+}

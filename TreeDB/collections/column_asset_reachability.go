@@ -1049,6 +1049,22 @@ func buildColumnAssetReachabilityPlan(ctx context.Context, input columnAssetReac
 			}
 		}
 		rangeSet := rangesByFile[segment.fileID]
+		if _, remoteSize, isRemote := remotecolumn.Lookup(segment.path); isRemote {
+			delete(rangesByFile, segment.fileID)
+			plan.Segments.RemoteImmutableSkipped++
+			plan.Segments.BytesRemoteImmutableSkipped = addColumnAssetReachabilityBytes(plan.Segments.BytesRemoteImmutableSkipped, remoteSize)
+			if input.detailed || input.segmentDetails {
+				plan.SegmentEntries = append(plan.SegmentEntries, ColumnAssetReachabilitySegmentEntry{
+					Namespace: input.namespace,
+					FileID:    segment.fileID,
+					Path:      segment.path,
+					Bytes:     remoteSize,
+					Status:    ColumnAssetReachabilitySegmentRemoteImmutable,
+					RefCount:  rangeSet.count,
+				})
+			}
+			continue
+		}
 		logicalRefCount := rangeSet.count
 		_, ownedSegment := input.ownedSegments[segment.fileID]
 		if owned, ok := input.ownedSegments[segment.fileID]; ok {

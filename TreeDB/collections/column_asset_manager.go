@@ -1296,7 +1296,7 @@ func newNextColumnPhysicalAssetSegmentAppender(rootDir string, cfg ColumnStoreCo
 			advanceColumnAssetSegmentFileIDCache(cleanSegmentDir, allocatorCache, fileID)
 			return appender, nil
 		}
-		if !errors.Is(err, os.ErrExist) {
+		if !errors.Is(err, os.ErrExist) && !errors.Is(err, ErrRemoteColumnAssetImmutable) {
 			return nil, err
 		}
 		fileID, err = resetColumnAssetSegmentFileIDCache(namespace, cleanSegmentDir, allocatorCache)
@@ -1357,7 +1357,7 @@ func newNextColumnPhysicalAssetSegmentAppenderWithStableResources(rootDir string
 			advanceColumnAssetSegmentFileIDCache(cleanSegmentDir, allocatorCache, fileID)
 			return nil, err
 		}
-		if !errors.Is(err, os.ErrExist) {
+		if !errors.Is(err, os.ErrExist) && !errors.Is(err, ErrRemoteColumnAssetImmutable) {
 			return nil, err
 		}
 		fileID, err = resetColumnAssetSegmentFileIDCache(namespace, cleanSegmentDir, allocatorCache)
@@ -1370,6 +1370,10 @@ func newNextColumnPhysicalAssetSegmentAppenderWithStableResources(rootDir string
 func nextColumnAssetSegmentFileIDCached(namespace columnAssetManagerNamespace, cleanSegmentDir string, cache *columnAssetSegmentAllocationCache) (uint32, error) {
 	if cache != nil && cache.valid && cache.segmentDir == cleanSegmentDir {
 		if cache.nextFileID == 0 || cache.nextFileID >= columnAssetDirectViewSegmentFileIDBase {
+			return resetColumnAssetSegmentFileIDCache(namespace, cleanSegmentDir, cache)
+		}
+		candidatePath := filepath.Clean(filepath.Join(cleanSegmentDir, columnAssetSegmentFileName(cache.nextFileID)))
+		if _, _, isRemote := remotecolumn.Lookup(candidatePath); isRemote {
 			return resetColumnAssetSegmentFileIDCache(namespace, cleanSegmentDir, cache)
 		}
 		return cache.nextFileID, nil
