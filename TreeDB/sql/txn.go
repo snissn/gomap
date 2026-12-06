@@ -252,14 +252,14 @@ func extractJSONFieldsForTx(rawJSON []byte, paths []string, rowSchema *collectio
 	if len(paths) == 0 {
 		return nil
 	}
-	var root any
 	dec := json.NewDecoder(strings.NewReader(string(rawJSON)))
 	dec.UseNumber()
-	if err := dec.Decode(&root); err != nil {
+	root, err := decodeOrderedJSONValue(dec)
+	if err != nil {
 		return err
 	}
 	for i, path := range paths {
-		v := lookupJSONPathValue(root, path)
+		v := lookupOrderedJSONPathValue(root, path)
 		if rowSchema != nil {
 			v = coerceRowSchemaQueryValue(rowSchema, path, v)
 		}
@@ -300,21 +300,108 @@ func coerceRowSchemaQueryValue(schema *collections.RowSchema, path string, v que
 	return v
 }
 
-func lookupJSONPathValue(root any, path string) query.Value {
+func decodeOrderedJSONValue(dec *json.Decoder) (query.Value, error) {
+	tok, err := dec.Token()
+	if err != nil {
+		return query.Value{}, err
+	}
+	return decodeOrderedJSONToken(dec, tok)
+}
+
+func decodeOrderedJSONToken(dec *json.Decoder, tok json.Token) (query.Value, error) {
+	switch x := tok.(type) {
+	case nil:
+		return query.NullValue(), nil
+	case bool:
+		return query.BoolValue(x), nil
+	case string:
+		return query.StringValue(x), nil
+	case json.Number:
+		if i64, err := x.Int64(); err == nil {
+			return query.Int64Value(i64), nil
+		}
+		if u64, err := strconv.ParseUint(x.String(), 10, 64); err == nil {
+			return query.Uint64Value(u64), nil
+		}
+		if f64, err := x.Float64(); err == nil {
+			return query.Float64Value(f64), nil
+		}
+		return query.StringValue(x.String()), nil
+	case float64:
+		return query.Float64Value(x), nil
+	case json.Delim:
+		switch x {
+		case '{':
+			var pairs []query.Value
+			for dec.More() {
+				ktok, err := dec.Token()
+				if err != nil {
+					return query.Value{}, err
+				}
+				key, ok := ktok.(string)
+				if !ok {
+					return query.Value{}, fmt.Errorf("sql: expected JSON object key string, got %T", ktok)
+				}
+				val, err := decodeOrderedJSONValue(dec)
+				if err != nil {
+					return query.Value{}, err
+				}
+				pairs = append(pairs, query.StringValue(key), val)
+			}
+			endTok, err := dec.Token()
+			if err != nil {
+				return query.Value{}, err
+			}
+			if d, ok := endTok.(json.Delim); !ok || d != '}' {
+				return query.Value{}, fmt.Errorf("sql: expected JSON object closing brace")
+			}
+			return query.ObjectValue(pairs), nil
+		case '[':
+			var elems []query.Value
+			for dec.More() {
+				elem, err := decodeOrderedJSONValue(dec)
+				if err != nil {
+					return query.Value{}, err
+				}
+				elems = append(elems, elem)
+			}
+			endTok, err := dec.Token()
+			if err != nil {
+				return query.Value{}, err
+			}
+			if d, ok := endTok.(json.Delim); !ok || d != ']' {
+				return query.Value{}, fmt.Errorf("sql: expected JSON array closing bracket")
+			}
+			return query.ArrayValue(elems), nil
+		default:
+			return query.Value{}, fmt.Errorf("sql: unexpected JSON delimiter %q", x)
+		}
+	default:
+		return anyToQueryValue(x), nil
+	}
+}
+
+func lookupOrderedJSONPathValue(root query.Value, path string) query.Value {
 	cur := root
 	parts := strings.Split(path, ".")
 	for _, p := range parts {
-		m, ok := cur.(map[string]any)
-		if !ok {
+		if cur.Kind != query.KindObject {
 			return query.MissingValue()
 		}
-		next, exists := m[p]
-		if !exists {
+		found := false
+		var next query.Value
+		for i := 0; i+1 < len(cur.Elems); i += 2 {
+			if cur.Elems[i].AsString() == p {
+				next = cur.Elems[i+1]
+				found = true
+			}
+		}
+		if !found {
 			return query.MissingValue()
 		}
 		cur = next
 	}
-	return anyToQueryValue(cur)
+	return cur
 }
 
 func anyToQueryValue(v any) query.Value {
@@ -395,13 +482,13 @@ func fillTupleFromScalarsForTx(
 			return err
 		}
 	case collections.DocumentFormatBSON:
-		var m bson.M
-		if err := bson.Unmarshal(doc, &m); err != nil {
+		var docD bson.D
+		if err := bson.Unmarshal(doc, &docD); err != nil {
 			return err
 		}
 		for i, s := range scalars {
 			if s.Kind == collections.ProjectedScalarOther {
-				v, err := lookupBSONPathValue(m, paths[i])
+				v, err := lookupBSONPathValue(docD, paths[i])
 				if err != nil {
 					return err
 				}
@@ -412,21 +499,21 @@ func fillTupleFromScalarsForTx(
 	default:
 		rawJSON = doc
 	}
-	var root any
 	dec := json.NewDecoder(strings.NewReader(string(rawJSON)))
 	dec.UseNumber()
-	if err := dec.Decode(&root); err != nil {
+	root, err := decodeOrderedJSONValue(dec)
+	if err != nil {
 		return err
 	}
 	for i, s := range scalars {
 		if s.Kind == collections.ProjectedScalarOther {
-			tuple[i] = lookupJSONPathValue(root, paths[i])
+			tuple[i] = lookupOrderedJSONPathValue(root, paths[i])
 		}
 	}
 	return nil
 }
 
-func lookupBSONPathValue(root bson.M, path string) (query.Value, error) {
+func lookupBSONPathValue(root any, path string) (query.Value, error) {
 	var cur any = root
 	parts := strings.Split(path, ".")
 	for _, p := range parts {

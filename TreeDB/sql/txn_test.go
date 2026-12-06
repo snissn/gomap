@@ -1075,3 +1075,46 @@ func TestSQLTxn_BSONDecimal128PreservesExactInt64(t *testing.T) {
 		t.Fatalf("tx4 COUNT(DISTINCT ObjectID vs hex string): got %d, want 2", distinctOID)
 	}
 }
+
+func TestSQLTxn_PreservesJSONObjectFieldOrder(t *testing.T) {
+	mgr, cleanup := openTestManager(t)
+	defer cleanup()
+	db := tdbsql.OpenDB(mgr)
+	defer func() { _ = db.Close() }()
+
+	if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+		Name: "ordered_objs",
+		Options: collections.CollectionOptions{
+			DocumentFormat: collections.DocumentFormatJSON,
+		},
+	}); err != nil {
+		t.Fatalf("create collection: %v", err)
+	}
+	col, err := mgr.OpenCollection("ordered_objs")
+	if err != nil {
+		t.Fatalf("open collection: %v", err)
+	}
+	if _, err := col.InsertBatch(
+		[][]byte{[]byte("r1"), []byte("r2")},
+		[][]byte{[]byte(`{"obj":{"z":1,"a":2}}`), []byte(`{"obj":{"a":2,"z":1}}`)},
+	); err != nil {
+		t.Fatalf("InsertBatch: %v", err)
+	}
+
+	var autoDistinct int64
+	if err := db.QueryRow(`SELECT COUNT(DISTINCT obj) FROM ordered_objs`).Scan(&autoDistinct); err != nil {
+		t.Fatalf("autocommit COUNT(DISTINCT obj): %v", err)
+	}
+	tx, err := db.Begin()
+	if err != nil {
+		t.Fatalf("Begin: %v", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	var txDistinct int64
+	if err := tx.QueryRow(`SELECT COUNT(DISTINCT obj) FROM ordered_objs`).Scan(&txDistinct); err != nil {
+		t.Fatalf("tx COUNT(DISTINCT obj): %v", err)
+	}
+	if txDistinct != autoDistinct || txDistinct != 2 {
+		t.Fatalf("COUNT(DISTINCT obj): tx=%d, autocommit=%d, want 2", txDistinct, autoDistinct)
+	}
+}
