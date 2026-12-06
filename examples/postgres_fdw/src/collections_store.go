@@ -4265,7 +4265,7 @@ func (cs *collSession) handleQueryOpen(p []byte, out []byte) ([]byte, error) {
 		if !hasStagedFull && entry.useRowAPI && allPhysFull && canStreamProjectTypes(outTypes) {
 			projFields := make([]string, len(projCols))
 			for i, ci := range projCols {
-				projFields[i] = entry.spec.Columns[ci].Name
+				projFields[i] = escapeTemplatePatchPath(entry.spec.Columns[ci].Name)
 			}
 			if proj, perr := entry.col.NewRowFieldProjector(projFields, collections.RowFieldProjectorOptions{}); perr == nil {
 				pkCur, _ := entry.col.OpenPrimaryKeyRangeCursor(collections.PrimaryKeyRangeScanOptions{})
@@ -4378,7 +4378,7 @@ func (cs *collSession) handleQueryOpen(p []byte, out []byte) ([]byte, error) {
 				}
 				projFields := make([]string, len(projCols))
 				for i, ci := range projCols {
-					projFields[i] = entry.spec.Columns[ci].Name
+					projFields[i] = escapeTemplatePatchPath(entry.spec.Columns[ci].Name)
 				}
 				proj, perr := entry.col.NewRowFieldProjector(projFields, collections.RowFieldProjectorOptions{})
 				if perr == nil {
@@ -4486,7 +4486,7 @@ func (cs *collSession) handleQueryOpen(p []byte, out []byte) ([]byte, error) {
 						}
 						projFields := make([]string, len(projCols))
 						for i, ci := range projCols {
-							projFields[i] = entry.spec.Columns[ci].Name
+							projFields[i] = escapeTemplatePatchPath(entry.spec.Columns[ci].Name)
 						}
 						proj, perr := entry.col.NewRowFieldProjector(projFields, collections.RowFieldProjectorOptions{})
 						if perr == nil {
