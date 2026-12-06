@@ -181,7 +181,7 @@ func (p *primaryIterator) choose() {
 			return
 		}
 		p.slot[0] = CursorItem{PageID: e.Operand.Ref.Page, Ref: e.Operand.Ref, Node: n, Index: 0}
-		p.delta = Iterator{tree: &p.baseTree, stack: p.slot[:], currKey: k, flags: flags, valid: true, ptrOK: flags&node.FlagPointer == 0, mode: normalizeIteratorMode(p.opts.Mode), slabAppender: p.base.slabAppender, slabKeyReader: p.base.slabKeyReader, slabKeyAppender: p.base.slabKeyAppender}
+		p.delta = Iterator{tree: &p.baseTree, stack: p.slot[:], currKey: k, flags: flags, valid: true, ptrOK: flags&node.FlagPointer == 0, mode: normalizeIteratorMode(p.opts.Mode), vlogAppender: p.base.vlogAppender, vlogKeyReader: p.base.vlogKeyReader, vlogKeyAppender: p.base.vlogKeyAppender}
 		p.valid = true
 		return
 	}

@@ -216,3 +216,59 @@ func TestErrorCodeForPrePublicationCapacityErrors(t *testing.T) {
 		})
 	}
 }
+
+func TestErrorCodeForConcurrentMutationConflicts(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		err           error
+		wantCode      iwire.ErrorCode
+		wantRetryable bool
+	}{
+		{
+			name:          "collections_concurrent_mutation",
+			err:           collections.ErrConcurrentMutation,
+			wantCode:      iwire.ErrCatalogChanged,
+			wantRetryable: true,
+		},
+		{
+			name:          "backend_concurrent_modification",
+			err:           backenddb.ErrConcurrentModification,
+			wantCode:      iwire.ErrCatalogChanged,
+			wantRetryable: true,
+		},
+		{
+			name:          "wrapped_concurrent_modification",
+			err:           fmt.Errorf("patch commit: %w", backenddb.ErrConcurrentModification),
+			wantCode:      iwire.ErrCatalogChanged,
+			wantRetryable: true,
+		},
+		{
+			name:          "concurrent_mutation_with_commit_ambiguous",
+			err:           errors.Join(collections.ErrConcurrentMutation, collections.ErrCommitAmbiguous),
+			wantCode:      iwire.ErrCommitAmbiguous,
+			wantRetryable: false,
+		},
+		{
+			name:          "concurrent_modification_with_accepted_publication",
+			err:           acceptedPublicationError{err: backenddb.ErrConcurrentModification},
+			wantCode:      iwire.ErrCommitAmbiguous,
+			wantRetryable: false,
+		},
+		{
+			name:          "concurrent_mutation_with_recovery_required",
+			err:           errors.Join(collections.ErrConcurrentMutation, collections.ErrRecoveryRequired),
+			wantCode:      iwire.ErrDurabilityUnavailable,
+			wantRetryable: false,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			code := errorCodeFor(tc.err)
+			if code != tc.wantCode {
+				t.Fatalf("errorCodeFor(%v)=%v want %v", tc.err, code, tc.wantCode)
+			}
+			if got := retryableError(tc.err, code); got != tc.wantRetryable {
+				t.Fatalf("retryableError(%v, %v)=%v want %v", tc.err, code, got, tc.wantRetryable)
+			}
+		})
+	}
+}

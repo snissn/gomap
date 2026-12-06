@@ -172,33 +172,33 @@ type SlabReader interface {
 
 // Optional fast path for append-style pointer reads that can reuse caller
 // buffers and avoid extra allocations.
-type slabUnsafeAppender interface {
+type vlogUnsafeAppender interface {
 	ReadUnsafeAppend(ptr page.ValuePtr, dst []byte) ([]byte, error)
 }
 
 // Optional fast path for batched append-style pointer reads.
-type slabUnsafeBatchAppender interface {
+type vlogUnsafeBatchAppender interface {
 	ReadUnsafeAppendBatch(ptrs []page.ValuePtr, dst [][]byte) ([][]byte, error)
 }
 
 // Optional fast path for scratch-based unsafe reads. Callers can provide a
 // reusable dst buffer to avoid allocating decode scratch and extra copies.
-type slabUnsafeToReader interface {
+type vlogUnsafeToReader interface {
 	ReadUnsafeTo(ptr page.ValuePtr, dst []byte) ([]byte, bool, error)
 }
 
 // Optional key-aware pointer reads for outer-leaf block payloads.
-type slabUnsafeKeyReader interface {
+type vlogUnsafeKeyReader interface {
 	ReadUnsafeForKey(ptr page.ValuePtr, key []byte) ([]byte, error)
 }
 
 // Optional key-aware append-style pointer reads.
-type slabUnsafeKeyAppender interface {
+type vlogUnsafeKeyAppender interface {
 	ReadUnsafeAppendForKey(ptr page.ValuePtr, key []byte, dst []byte) ([]byte, error)
 }
 
 // Optional key-aware batched append-style pointer reads.
-type slabUnsafeKeyBatchAppender interface {
+type vlogUnsafeKeyBatchAppender interface {
 	ReadUnsafeAppendBatchForKeys(ptrs []page.ValuePtr, keys [][]byte, dst [][]byte) ([][]byte, error)
 }
 
@@ -259,7 +259,7 @@ type leafLogPageChecksumVerifyMarker interface {
 }
 
 // Optional capability gate for key-aware pointer read interfaces.
-type slabKeyAwareCapability interface {
+type vlogKeyAwareCapability interface {
 	KeyAwareEnabled() bool
 }
 
@@ -273,19 +273,19 @@ type GetManyViewFunc func(index int, key []byte, value []byte, found bool) error
 //
 // Returning false allows tree leaf-ref readers to skip per-page checksum
 // validation on hot paths (unsafe; intended for explicitly relaxed profiles).
-type slabReadChecksumCapability interface {
+type vlogReadChecksumCapability interface {
 	ReadChecksumEnabled() bool
 }
 
 func keyAwarePointerReadsEnabled(sr SlabReader) bool {
-	if gate, ok := sr.(slabKeyAwareCapability); ok {
+	if gate, ok := sr.(vlogKeyAwareCapability); ok {
 		return gate.KeyAwareEnabled()
 	}
 	return true
 }
 
-func slabReadChecksumEnabled(sr SlabReader) bool {
-	if gate, ok := sr.(slabReadChecksumCapability); ok {
+func vlogReadChecksumEnabled(sr SlabReader) bool {
+	if gate, ok := sr.(vlogReadChecksumCapability); ok {
 		return gate.ReadChecksumEnabled()
 	}
 	return true
@@ -294,13 +294,13 @@ func slabReadChecksumEnabled(sr SlabReader) bool {
 type Tree struct {
 	negativeFilter      *NegativeFilter
 	pager               *pager.Pager
-	slabReader          SlabReader
-	slabAppender        slabUnsafeAppender
-	slabBatcher         slabUnsafeBatchAppender
-	slabToReader        slabUnsafeToReader
-	slabKeyReader       slabUnsafeKeyReader
-	slabKeyAppender     slabUnsafeKeyAppender
-	slabKeyBatcher      slabUnsafeKeyBatchAppender
+	vlogReader          SlabReader
+	vlogAppender        vlogUnsafeAppender
+	vlogBatcher         vlogUnsafeBatchAppender
+	vlogToReader        vlogUnsafeToReader
+	vlogKeyReader       vlogUnsafeKeyReader
+	vlogKeyAppender     vlogUnsafeKeyAppender
+	vlogKeyBatcher      vlogUnsafeKeyBatchAppender
 	leafLogToReader     leafLogPageUnsafeToReader
 	leafLogToState      leafLogPageUnsafeToStateReader
 	leafLogView         leafLogPageUnsafeViewReader
@@ -315,18 +315,18 @@ type Tree struct {
 func New(p *pager.Pager, sr SlabReader, root uint64) *Tree {
 	t := &Tree{
 		pager:      p,
-		slabReader: sr,
+		vlogReader: sr,
 		rootPageID: root,
 	}
 	keyAwareEnabled := keyAwarePointerReadsEnabled(sr)
-	if app, ok := sr.(slabUnsafeAppender); ok {
-		t.slabAppender = app
+	if app, ok := sr.(vlogUnsafeAppender); ok {
+		t.vlogAppender = app
 	}
-	if batcher, ok := sr.(slabUnsafeBatchAppender); ok {
-		t.slabBatcher = batcher
+	if batcher, ok := sr.(vlogUnsafeBatchAppender); ok {
+		t.vlogBatcher = batcher
 	}
-	if toer, ok := sr.(slabUnsafeToReader); ok {
-		t.slabToReader = toer
+	if toer, ok := sr.(vlogUnsafeToReader); ok {
+		t.vlogToReader = toer
 	}
 	if leafToReader, ok := sr.(leafLogPageUnsafeToReader); ok {
 		t.leafLogToReader = leafToReader
@@ -344,14 +344,14 @@ func New(p *pager.Pager, sr SlabReader, root uint64) *Tree {
 		t.leafLogVerifyMarker = marker
 	}
 	if keyAwareEnabled {
-		if keyReader, ok := sr.(slabUnsafeKeyReader); ok {
-			t.slabKeyReader = keyReader
+		if keyReader, ok := sr.(vlogUnsafeKeyReader); ok {
+			t.vlogKeyReader = keyReader
 		}
-		if keyAppender, ok := sr.(slabUnsafeKeyAppender); ok {
-			t.slabKeyAppender = keyAppender
+		if keyAppender, ok := sr.(vlogUnsafeKeyAppender); ok {
+			t.vlogKeyAppender = keyAppender
 		}
-		if keyBatcher, ok := sr.(slabUnsafeKeyBatchAppender); ok {
-			t.slabKeyBatcher = keyBatcher
+		if keyBatcher, ok := sr.(vlogUnsafeKeyBatchAppender); ok {
+			t.vlogKeyBatcher = keyBatcher
 		}
 	}
 	return t
@@ -393,21 +393,21 @@ func (t *Tree) Reset(p *pager.Pager, sr SlabReader, root uint64) {
 	t.pageLimit = 0
 	t.pageNamespace = 0
 	t.primaryLocal = false
-	t.slabReader = sr
-	if app, ok := sr.(slabUnsafeAppender); ok {
-		t.slabAppender = app
+	t.vlogReader = sr
+	if app, ok := sr.(vlogUnsafeAppender); ok {
+		t.vlogAppender = app
 	} else {
-		t.slabAppender = nil
+		t.vlogAppender = nil
 	}
-	if batcher, ok := sr.(slabUnsafeBatchAppender); ok {
-		t.slabBatcher = batcher
+	if batcher, ok := sr.(vlogUnsafeBatchAppender); ok {
+		t.vlogBatcher = batcher
 	} else {
-		t.slabBatcher = nil
+		t.vlogBatcher = nil
 	}
-	if toer, ok := sr.(slabUnsafeToReader); ok {
-		t.slabToReader = toer
+	if toer, ok := sr.(vlogUnsafeToReader); ok {
+		t.vlogToReader = toer
 	} else {
-		t.slabToReader = nil
+		t.vlogToReader = nil
 	}
 	if leafToReader, ok := sr.(leafLogPageUnsafeToReader); ok {
 		t.leafLogToReader = leafToReader
@@ -435,25 +435,25 @@ func (t *Tree) Reset(p *pager.Pager, sr SlabReader, root uint64) {
 		t.leafLogVerifyMarker = nil
 	}
 	if keyAwarePointerReadsEnabled(sr) {
-		if keyReader, ok := sr.(slabUnsafeKeyReader); ok {
-			t.slabKeyReader = keyReader
+		if keyReader, ok := sr.(vlogUnsafeKeyReader); ok {
+			t.vlogKeyReader = keyReader
 		} else {
-			t.slabKeyReader = nil
+			t.vlogKeyReader = nil
 		}
-		if keyAppender, ok := sr.(slabUnsafeKeyAppender); ok {
-			t.slabKeyAppender = keyAppender
+		if keyAppender, ok := sr.(vlogUnsafeKeyAppender); ok {
+			t.vlogKeyAppender = keyAppender
 		} else {
-			t.slabKeyAppender = nil
+			t.vlogKeyAppender = nil
 		}
-		if keyBatcher, ok := sr.(slabUnsafeKeyBatchAppender); ok {
-			t.slabKeyBatcher = keyBatcher
+		if keyBatcher, ok := sr.(vlogUnsafeKeyBatchAppender); ok {
+			t.vlogKeyBatcher = keyBatcher
 		} else {
-			t.slabKeyBatcher = nil
+			t.vlogKeyBatcher = nil
 		}
 	} else {
-		t.slabKeyReader = nil
-		t.slabKeyAppender = nil
-		t.slabKeyBatcher = nil
+		t.vlogKeyReader = nil
+		t.vlogKeyAppender = nil
+		t.vlogKeyBatcher = nil
 	}
 	t.rootPageID = root
 }
@@ -468,9 +468,9 @@ func (t *Tree) Reset(p *pager.Pager, sr SlabReader, root uint64) {
 // with a dynamic key-aware capability must continue to use Reset.
 type AppendReadBindings struct {
 	Reader        SlabReader
-	Appender      slabUnsafeAppender
-	Batcher       slabUnsafeBatchAppender
-	ToReader      slabUnsafeToReader
+	Appender      vlogUnsafeAppender
+	Batcher       vlogUnsafeBatchAppender
+	ToReader      vlogUnsafeToReader
 	LeafToReader  leafLogPageUnsafeToReader
 	LeafToState   leafLogPageUnsafeToStateReader
 	LeafView      leafLogPageUnsafeViewReader
@@ -489,10 +489,10 @@ func (t *Tree) ResetAppendReadBindings(p *pager.Pager, b *AppendReadBindings, ro
 	}
 	*t = Tree{
 		pager:               p,
-		slabReader:          b.Reader,
-		slabAppender:        b.Appender,
-		slabBatcher:         b.Batcher,
-		slabToReader:        b.ToReader,
+		vlogReader:          b.Reader,
+		vlogAppender:        b.Appender,
+		vlogBatcher:         b.Batcher,
+		vlogToReader:        b.ToReader,
 		leafLogToReader:     b.LeafToReader,
 		leafLogToState:      b.LeafToState,
 		leafLogView:         b.LeafView,
@@ -512,7 +512,7 @@ func (t *Tree) shouldVerifyLeafRefChecksum() bool {
 	if t == nil {
 		return true
 	}
-	return slabReadChecksumEnabled(t.slabReader)
+	return vlogReadChecksumEnabled(t.vlogReader)
 }
 
 func (t *Tree) loadNodeView(pageID uint64, verifyAlways bool) (node.Node, error) {
@@ -528,8 +528,8 @@ func (t *Tree) loadLeafLogNodeView(ptr page.LogRecordRef, iterator bool) (node.N
 }
 
 func (t *Tree) loadLeafLogNodeViewInto(dst *node.Node, ptr page.LogRecordRef, iterator bool) error {
-	if t.slabReader == nil {
-		return errors.New("missing slab reader")
+	if t.vlogReader == nil {
+		return errors.New("missing value-log reader")
 	}
 	var (
 		data  []byte
@@ -541,7 +541,7 @@ func (t *Tree) loadLeafLogNodeViewInto(dst *node.Node, ptr page.LogRecordRef, it
 	} else if t.leafLogToReader != nil {
 		data, _, err = t.leafLogToReader.ReadLeafLogPageUnsafeTo(ptr, nil)
 	} else {
-		data, err = t.slabReader.ReadUnsafe(ptr.ValuePtr())
+		data, err = t.vlogReader.ReadUnsafe(ptr.ValuePtr())
 	}
 	if err != nil {
 		return err
@@ -1105,7 +1105,7 @@ func (t *Tree) lookupLeafValueView(key []byte, dst []byte, appendMode bool) ([]b
 		)
 
 		if appendMode {
-			if currRef.Kind == page.ChildRefLeafLog && t.slabReader != nil {
+			if currRef.Kind == page.ChildRefLeafLog && t.vlogReader != nil {
 				ptr := currRef.Log
 				var (
 					data  []byte
@@ -1159,9 +1159,9 @@ func (t *Tree) lookupLeafValueView(key []byte, dst []byte, appendMode bool) ([]b
 							putLeafRefPageScratch(leafScratch)
 							leafScratch = nil
 						}
-					} else if t.slabToReader != nil {
+					} else if t.vlogToReader != nil {
 						var usedDst bool
-						data, usedDst, err = t.slabToReader.ReadUnsafeTo(ptr.ValuePtr(), leafScratch.buf)
+						data, usedDst, err = t.vlogToReader.ReadUnsafeTo(ptr.ValuePtr(), leafScratch.buf)
 						if err != nil {
 							putLeafRefPageScratch(leafScratch)
 							return nil, page.ValuePtr{}, 0, page.LegacyEntryRevision, false, err
@@ -1172,8 +1172,8 @@ func (t *Tree) lookupLeafValueView(key []byte, dst []byte, appendMode bool) ([]b
 							putLeafRefPageScratch(leafScratch)
 							leafScratch = nil
 						}
-					} else if t.slabAppender != nil {
-						data, err = t.slabAppender.ReadUnsafeAppend(ptr.ValuePtr(), leafScratch.buf[:0])
+					} else if t.vlogAppender != nil {
+						data, err = t.vlogAppender.ReadUnsafeAppend(ptr.ValuePtr(), leafScratch.buf[:0])
 						if err != nil {
 							putLeafRefPageScratch(leafScratch)
 							return nil, page.ValuePtr{}, 0, page.LegacyEntryRevision, false, err
@@ -1332,14 +1332,14 @@ func (t *Tree) GetUnsafe(key []byte) ([]byte, error) {
 		return nil, ErrKeyNotFound
 	}
 	if flags&node.FlagPointer != 0 {
-		if t.slabKeyReader != nil {
-			out, err := t.slabKeyReader.ReadUnsafeForKey(ptr, key)
+		if t.vlogKeyReader != nil {
+			out, err := t.vlogKeyReader.ReadUnsafeForKey(ptr, key)
 			if err != nil {
 				return nil, err
 			}
 			return out, nil
 		}
-		out, err := t.slabReader.ReadUnsafe(ptr)
+		out, err := t.vlogReader.ReadUnsafe(ptr)
 		if err != nil {
 			return nil, err
 		}
@@ -1349,9 +1349,9 @@ func (t *Tree) GetUnsafe(key []byte) ([]byte, error) {
 }
 
 func (t *Tree) appendPointerValueForKey(key []byte, ptr page.ValuePtr, dst []byte) ([]byte, error) {
-	if t.slabKeyAppender != nil {
+	if t.vlogKeyAppender != nil {
 		oldLen := len(dst)
-		tail, err := t.slabKeyAppender.ReadUnsafeAppendForKey(ptr, key, dst[oldLen:oldLen])
+		tail, err := t.vlogKeyAppender.ReadUnsafeAppendForKey(ptr, key, dst[oldLen:oldLen])
 		if err != nil {
 			return dst, err
 		}
@@ -1373,8 +1373,8 @@ func (t *Tree) appendPointerValueForKey(key []byte, ptr page.ValuePtr, dst []byt
 		recordTreeGetAppendPointer(len(tail))
 		return append(dst[:oldLen], tail...), nil
 	}
-	if t.slabKeyReader != nil {
-		out, err := t.slabKeyReader.ReadUnsafeForKey(ptr, key)
+	if t.vlogKeyReader != nil {
+		out, err := t.vlogKeyReader.ReadUnsafeForKey(ptr, key)
 		if err != nil {
 			return dst, err
 		}
@@ -1385,9 +1385,9 @@ func (t *Tree) appendPointerValueForKey(key []byte, ptr page.ValuePtr, dst []byt
 		recordTreeGetAppendPointer(len(out))
 		return append(dst, out...), nil
 	}
-	if t.slabAppender != nil {
+	if t.vlogAppender != nil {
 		oldLen := len(dst)
-		tail, err := t.slabAppender.ReadUnsafeAppend(ptr, dst[oldLen:oldLen])
+		tail, err := t.vlogAppender.ReadUnsafeAppend(ptr, dst[oldLen:oldLen])
 		if err != nil {
 			return dst, err
 		}
@@ -1409,7 +1409,7 @@ func (t *Tree) appendPointerValueForKey(key []byte, ptr page.ValuePtr, dst []byt
 		recordTreeGetAppendPointer(len(tail))
 		return append(dst[:oldLen], tail...), nil
 	}
-	out, err := t.slabReader.ReadUnsafe(ptr)
+	out, err := t.vlogReader.ReadUnsafe(ptr)
 	if err != nil {
 		return dst, err
 	}
@@ -1883,8 +1883,8 @@ func (t *Tree) loadLeafNodeForGetMany(dst *node.Node, ref page.ChildRef, verifyA
 		}
 		return lease, nil
 	}
-	if t.slabReader == nil {
-		return lease, errors.New("missing slab reader")
+	if t.vlogReader == nil {
+		return lease, errors.New("missing value-log reader")
 	}
 
 	ptr := ref.Log
@@ -1948,16 +1948,16 @@ func (t *Tree) loadLeafNodeForGetMany(dst *node.Node, ref page.ChildRef, verifyA
 			putLeafRefPageScratch(leafScratch)
 			return lease, err
 		}
-	} else if t.slabToReader != nil {
+	} else if t.vlogToReader != nil {
 		var err error
-		data, usedScratch, err = t.slabToReader.ReadUnsafeTo(ptr.ValuePtr(), leafScratch.buf)
+		data, usedScratch, err = t.vlogToReader.ReadUnsafeTo(ptr.ValuePtr(), leafScratch.buf)
 		if err != nil {
 			putLeafRefPageScratch(leafScratch)
 			return lease, err
 		}
-	} else if t.slabAppender != nil {
+	} else if t.vlogAppender != nil {
 		var err error
-		data, err = t.slabAppender.ReadUnsafeAppend(ptr.ValuePtr(), leafScratch.buf[:0])
+		data, err = t.vlogAppender.ReadUnsafeAppend(ptr.ValuePtr(), leafScratch.buf[:0])
 		if err != nil {
 			putLeafRefPageScratch(leafScratch)
 			return lease, err
@@ -1967,7 +1967,7 @@ func (t *Tree) loadLeafNodeForGetMany(dst *node.Node, ref page.ChildRef, verifyA
 		putLeafRefPageScratch(leafScratch)
 		leafScratch = nil
 		var err error
-		data, err = t.slabReader.ReadUnsafe(ptr.ValuePtr())
+		data, err = t.vlogReader.ReadUnsafe(ptr.ValuePtr())
 		if err != nil {
 			return lease, err
 		}
@@ -1992,7 +1992,7 @@ func (t *Tree) loadLeafNodeForGetMany(dst *node.Node, ref page.ChildRef, verifyA
 }
 
 func (t *Tree) pointerValueViewForKey(key []byte, ptr page.ValuePtr, scratch **leafRefPageScratch) ([]byte, error) {
-	if t.slabKeyAppender != nil || (t.slabKeyReader == nil && t.slabAppender != nil) {
+	if t.vlogKeyAppender != nil || (t.vlogKeyReader == nil && t.vlogAppender != nil) {
 		if *scratch == nil {
 			*scratch = getLeafRefPageScratch()
 		}
@@ -2000,18 +2000,18 @@ func (t *Tree) pointerValueViewForKey(key []byte, ptr page.ValuePtr, scratch **l
 		// the returned view: oversized output stays temporary and the pool keeps
 		// only its original page-sized backing, reused after each callback.
 		dst := (*scratch).buf[:0]
-		if t.slabKeyAppender != nil {
-			return t.slabKeyAppender.ReadUnsafeAppendForKey(ptr, key, dst)
+		if t.vlogKeyAppender != nil {
+			return t.vlogKeyAppender.ReadUnsafeAppendForKey(ptr, key, dst)
 		}
-		return t.slabAppender.ReadUnsafeAppend(ptr, dst)
+		return t.vlogAppender.ReadUnsafeAppend(ptr, dst)
 	}
-	if t.slabKeyReader != nil {
-		return t.slabKeyReader.ReadUnsafeForKey(ptr, key)
+	if t.vlogKeyReader != nil {
+		return t.vlogKeyReader.ReadUnsafeForKey(ptr, key)
 	}
-	if t.slabReader == nil {
-		return nil, errors.New("missing slab reader")
+	if t.vlogReader == nil {
+		return nil, errors.New("missing value-log reader")
 	}
-	return t.slabReader.ReadUnsafe(ptr)
+	return t.vlogReader.ReadUnsafe(ptr)
 }
 
 func (t *Tree) visitLeafValueFromNode(n *node.Node, key []byte, outIndex int, fn GetManyViewFunc, pointerScratch **leafRefPageScratch) error {

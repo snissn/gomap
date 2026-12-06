@@ -130,9 +130,9 @@ func TestTreeGenericResetRetainsDynamicKeyPolicy(t *testing.T) {
 			if r.calls != before+1 {
 				t.Fatal("ordinary Reset omitted current key policy call")
 			}
-			if (tr.slabKeyReader != nil) != tc.enabled ||
-				(tr.slabKeyAppender != nil) != tc.enabled ||
-				(tr.slabKeyBatcher != nil) != tc.enabled {
+			if (tr.vlogKeyReader != nil) != tc.enabled ||
+				(tr.vlogKeyAppender != nil) != tc.enabled ||
+				(tr.vlogKeyBatcher != nil) != tc.enabled {
 				t.Fatal("ordinary Reset ignored changed policy on same reader")
 			}
 		})

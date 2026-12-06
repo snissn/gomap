@@ -291,6 +291,8 @@ func errorCodeFor(err error) iwire.ErrorCode {
 		return iwire.ErrDocumentExists
 	case errors.Is(err, collections.ErrUniqueIndexConflict):
 		return iwire.ErrUniqueIndexConflict
+	case errors.Is(err, collections.ErrConcurrentMutation), errors.Is(err, backenddb.ErrConcurrentModification):
+		return iwire.ErrCatalogChanged
 	case errors.Is(err, collections.ErrResponseTooLarge),
 		errors.Is(err, collections.ErrMutationNotAccepted) && errors.Is(err, memtable.ErrCOWCapacity),
 		errors.Is(err, dictdb.ErrReadDefinitionCapacity):
@@ -336,6 +338,13 @@ func retryableError(err error, code iwire.ErrorCode) bool {
 	switch code {
 	case iwire.ErrTimeout, iwire.ErrCanceled, iwire.ErrResourceExhausted, iwire.ErrDurabilityUnavailable, iwire.ErrConsistencyUnavailable:
 		return true
+	case iwire.ErrCatalogChanged:
+		if backenddb.CommitPublicationAccepted(err) ||
+			errors.Is(err, collections.ErrCommitAmbiguous) ||
+			errors.Is(err, raftcluster.ErrCommitAmbiguous) {
+			return false
+		}
+		return errors.Is(err, collections.ErrConcurrentMutation) || errors.Is(err, backenddb.ErrConcurrentModification)
 	default:
 		return false
 	}
