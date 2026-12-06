@@ -230,6 +230,16 @@ func rowColTypeToOID(t collections.RowColumnType) uint32 {
 	}
 }
 
+func rowColTypeToParamOID(t collections.RowColumnType) uint32 {
+	if t == collections.RowColUint64 {
+		// Decode untyped text parameters against uint64 columns as numeric
+		// int64 (OIDInt8) rather than OIDText so predicates like `u = $1`
+		// compare numerically instead of as strings.
+		return OIDInt8
+	}
+	return rowColTypeToOID(t)
+}
+
 func valueToOID(v any) uint32 {
 	switch v.(type) {
 	case int64, int, int32, uint32:

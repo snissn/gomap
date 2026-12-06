@@ -1618,7 +1618,7 @@ func TestPGWire_ExtendedBinaryExpressionOIDConsistency(t *testing.T) {
 		t.Fatalf("expected RowDescription, got %q %v", typ, err)
 	}
 	cols := parseRowDescription(payload)
-	wantOIDs := []uint32{OIDInt8, OIDBool, OIDFloat8, OIDFloat8, OIDInt8, OIDText}
+	wantOIDs := []uint32{OIDText, OIDBool, OIDFloat8, OIDFloat8, OIDText, OIDText}
 	if len(cols) != len(wantOIDs) {
 		t.Fatalf("RowDescription cols=%d, want %d", len(cols), len(wantOIDs))
 	}
@@ -1636,8 +1636,8 @@ func TestPGWire_ExtendedBinaryExpressionOIDConsistency(t *testing.T) {
 	if len(row) != len(wantOIDs) {
 		t.Fatalf("DataRow cols=%d, want %d", len(row), len(wantOIDs))
 	}
-	if len(row[0]) != 8 || int64(binary.BigEndian.Uint64(row[0])) != 2 {
-		t.Fatalf("col 0 (id+1) binary = %x, want int64(2)", row[0])
+	if string(row[0]) != "2" {
+		t.Fatalf("col 0 (id+1 -> OIDText) binary = %x (%q), want UTF-8 %q", row[0], string(row[0]), "2")
 	}
 	if len(row[1]) != 1 || row[1][0] != 1 {
 		t.Fatalf("col 1 (id>0) binary = %x, want bool(true)", row[1])
@@ -1648,8 +1648,8 @@ func TestPGWire_ExtendedBinaryExpressionOIDConsistency(t *testing.T) {
 	if len(row[3]) != 8 || math.Float64frombits(binary.BigEndian.Uint64(row[3])) != 12.5 {
 		t.Fatalf("col 3 (n+f) binary = %x, want float64(12.5)", row[3])
 	}
-	if len(row[4]) != 8 || int64(binary.BigEndian.Uint64(row[4])) != -10 {
-		t.Fatalf("col 4 (-n) binary = %x, want int64(-10)", row[4])
+	if string(row[4]) != "-10" {
+		t.Fatalf("col 4 (-n -> OIDText) binary = %x (%q), want UTF-8 %q", row[4], string(row[4]), "-10")
 	}
 	// Fallback OIDText column returning int64(1) must encode as UTF-8 text "1", not 8 binary bytes.
 	if string(row[5]) != "1" {
@@ -2453,6 +2453,9 @@ func TestPGWire_Uint64ColumnUsesOIDTextAndPreservesFullRange(t *testing.T) {
 	if got := rowColTypeToOID(collections.RowColUint64); got != OIDText {
 		t.Fatalf("rowColTypeToOID(RowColUint64) = %d, want OIDText (%d)", got, OIDText)
 	}
+	if got := rowColTypeToParamOID(collections.RowColUint64); got != OIDInt8 {
+		t.Fatalf("rowColTypeToParamOID(RowColUint64) = %d, want OIDInt8 (%d)", got, OIDInt8)
+	}
 
 	env := startTestServer(t, Config{DefaultEngine: "row"})
 	c := dialPG(t, "tcp", env.addr, false)
@@ -2510,6 +2513,36 @@ func TestPGWire_Uint64ColumnUsesOIDTextAndPreservesFullRange(t *testing.T) {
 	if len(res.rows) != 2 || string(res.rows[0][0]) != "18446744073709551615" || string(res.rows[1][0]) != "42" {
 		t.Fatalf("simple rows = %q, want [18446744073709551615, 42]", res.rows)
 	}
+
+	// Extended query with omitted Parse param OID filtering on a uint64 column
+	// must infer OIDInt8 for $1 so text parameter "42" decodes numerically and matches.
+	c.writeParse("q_u64_param", `SELECT id FROM u64_vals WHERE u = $1`, nil)
+	c.writeDescribe('S', "q_u64_param")
+	c.writeBind("", "q_u64_param", []int16{FormatText}, [][]byte{[]byte("42")}, []int16{FormatText})
+	c.writeExecute("", 0)
+	c.writeSync()
+
+	expectMsg(t, c, respParseComplete)
+	typ, payload, err = c.readMsg()
+	if err != nil || typ != respParamDescription {
+		t.Fatalf("expected ParameterDescription, got %q %v", typ, err)
+	}
+	if len(payload) != 6 || binary.BigEndian.Uint16(payload[:2]) != 1 || binary.BigEndian.Uint32(payload[2:6]) != OIDInt8 {
+		t.Fatalf("ParameterDescription = %x, want 1x OIDInt8(%d)", payload, OIDInt8)
+	}
+	expectMsg(t, c, respRowDescription)
+	expectMsg(t, c, respBindComplete)
+
+	typ, payload, err = c.readMsg()
+	if err != nil || typ != respDataRow {
+		t.Fatalf("expected matching DataRow for u = $1 ('42'), got %q %v", typ, err)
+	}
+	matchRow := parseDataRow(payload)
+	if len(matchRow) != 1 || string(matchRow[0]) != "2" {
+		t.Fatalf("u = $1 ('42') row = %q, want [\"2\"]", matchRow)
+	}
+	expectCommandComplete(t, c, "SELECT 1")
+	expectReady(t, c, 'I')
 }
 
 func TestPGWire_ChainedTxnTerminationRejectedFailClosed(t *testing.T) {
@@ -2780,6 +2813,95 @@ func TestPGWire_AbsMinInt64Binary(t *testing.T) {
 		}
 	}
 	expectCommandComplete(t, c, "SELECT 2")
+	expectReady(t, c, 'I')
+}
+
+func TestPGWire_UnaryNegAndIntArithPromotionBinary(t *testing.T) {
+	env := startTestServer(t, Config{DefaultEngine: "row"})
+	c := dialPG(t, "tcp", env.addr, false)
+	defer c.close()
+
+	if res := c.simpleQuery(`CREATE TABLE arith_ints (id bigint NOT NULL PRIMARY KEY, n bigint NOT NULL)`); res.err != nil {
+		t.Fatalf("CREATE TABLE arith_ints: %v", res.err)
+	}
+	if res := c.simpleQuery(`INSERT INTO arith_ints (id, n) VALUES (1, -9223372036854775808), (2, 5)`); res.err != nil {
+		t.Fatalf("INSERT arith_ints: %v", res.err)
+	}
+
+	// Unary negation of MinInt64 promotes to uint64(9223372036854775808);
+	// RowDescription must advertise OIDText (25) and transmit exact decimal text in binary format.
+	c.writeParse("neg_min", `SELECT -n FROM arith_ints ORDER BY id`, nil)
+	c.writeBind("", "neg_min", nil, nil, []int16{FormatBinary})
+	c.writeDescribe('P', "")
+	c.writeExecute("", 0)
+	c.writeSync()
+
+	expectMsg(t, c, respParseComplete)
+	expectMsg(t, c, respBindComplete)
+
+	typ, payload, err := c.readMsg()
+	if err != nil || typ != respRowDescription {
+		t.Fatalf("expected RowDescription, got %q %v", typ, err)
+	}
+	cols := parseRowDescription(payload)
+	if len(cols) != 1 || cols[0].OID != OIDText || cols[0].Format != FormatBinary {
+		t.Fatalf("RowDescription = %+v, want 1 col (OIDText=%d, FormatBinary=%d)", cols, OIDText, FormatBinary)
+	}
+
+	wantNeg := []string{"9223372036854775808", "-5"}
+	for i, want := range wantNeg {
+		typ, payload, err = c.readMsg()
+		if err != nil || typ != respDataRow {
+			t.Fatalf("row %d: expected DataRow, got %q %v", i, typ, err)
+		}
+		row := parseDataRow(payload)
+		if len(row) != 1 || string(row[0]) != want {
+			t.Fatalf("row %d: -n = %q (%x), want %q", i, string(row[0]), row[0], want)
+		}
+	}
+	expectCommandComplete(t, c, "SELECT 2")
+	expectReady(t, c, 'I')
+
+	// Binary +, -, * on integer operands advertise OIDText (25) so overflow promotions
+	// match their advertised wire type cleanly in binary format.
+	c.writeParse("int_arith", `SELECT n + 1, n - 1, n * 2 FROM arith_ints WHERE id = 2`, nil)
+	c.writeBind("", "int_arith", nil, nil, []int16{FormatBinary})
+	c.writeDescribe('P', "")
+	c.writeExecute("", 0)
+	c.writeSync()
+
+	expectMsg(t, c, respParseComplete)
+	expectMsg(t, c, respBindComplete)
+
+	typ, payload, err = c.readMsg()
+	if err != nil || typ != respRowDescription {
+		t.Fatalf("expected RowDescription, got %q %v", typ, err)
+	}
+	cols = parseRowDescription(payload)
+	if len(cols) != 3 {
+		t.Fatalf("RowDescription cols=%d, want 3", len(cols))
+	}
+	for i, col := range cols {
+		if col.OID != OIDText || col.Format != FormatBinary {
+			t.Fatalf("col[%d] = (OID=%d, fmt=%d), want (OIDText=%d, FormatBinary=%d)", i, col.OID, col.Format, OIDText, FormatBinary)
+		}
+	}
+
+	typ, payload, err = c.readMsg()
+	if err != nil || typ != respDataRow {
+		t.Fatalf("expected DataRow, got %q %v", typ, err)
+	}
+	row := parseDataRow(payload)
+	wantArith := []string{"6", "4", "10"}
+	if len(row) != len(wantArith) {
+		t.Fatalf("DataRow cols=%d, want %d", len(row), len(wantArith))
+	}
+	for i, want := range wantArith {
+		if string(row[i]) != want {
+			t.Fatalf("arith col[%d] = %q (%x), want %q", i, string(row[i]), row[i], want)
+		}
+	}
+	expectCommandComplete(t, c, "SELECT 1")
 	expectReady(t, c, 'I')
 }
 
