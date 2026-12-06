@@ -67,6 +67,15 @@ type ClusterSingleOwnerStatus struct {
 	LeaderHint string
 	// Reason provides an optional diagnostic explanation when not admitted.
 	Reason string
+	// DatabaseWideOwned reports whether the local GroupID is verified to own
+	// every collection in the target database (for example, a single-group
+	// deployment). Default is false so database-wide $changeStream (aggregate: 1)
+	// fails closed unless full-database ownership is explicitly confirmed.
+	DatabaseWideOwned bool
+	// OwnsDatabase optionally verifies whether the local GroupID owns every
+	// collection in dbName. When non-nil, it takes precedence over
+	// DatabaseWideOwned for database-wide $changeStream admission.
+	OwnsDatabase func(dbName string) bool
 }
 
 // ClusterSingleOwnerProvider is an optional extension interface that a
@@ -249,6 +258,23 @@ func (s *Server) authorizeClusterChangeStream(ctx context.Context, db, collectio
 	if !st.Leader {
 		doc, err2 := commandError(commandCodeNotWritablePrimary, "NotWritablePrimary", clusterNotPrimaryMessage("$changeStream", st))
 		return st, doc, err2, false
+	}
+	if dbWide {
+		dbOwned := false
+		if st.OwnsDatabase != nil {
+			dbOwned = st.OwnsDatabase(db)
+		} else {
+			dbOwned = st.DatabaseWideOwned
+		}
+		if !dbOwned {
+			doc, err2 := commandError(
+				commandCodeBadValue,
+				"BadValue",
+				"database-wide $changeStream requires verified single-owner database locality",
+			)
+			return st, doc, err2, false
+		}
+		return st, nil, nil, true
 	}
 	if !dbWide && collection != "" {
 		if router, ok := s.ClusterSubmitter.(treenativewire.ClusterRouteProvider); ok {

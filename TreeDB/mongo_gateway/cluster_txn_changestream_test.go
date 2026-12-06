@@ -3,12 +3,14 @@ package mongogateway
 import (
 	"context"
 	"fmt"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 
 	"github.com/snissn/gomap/TreeDB/collections"
 	backenddb "github.com/snissn/gomap/TreeDB/db"
+	iwire "github.com/snissn/gomap/TreeDB/internal/nativewire"
 	"github.com/snissn/gomap/TreeDB/mongo_gateway/wire"
 	treenativewire "github.com/snissn/gomap/TreeDB/nativewire"
 	"go.mongodb.org/mongo-driver/v2/bson"
@@ -57,6 +59,9 @@ type testSingleOwnerClusterSubmitter struct {
 	term              uint64
 	leaderHint        string
 	reason            string
+	databaseWideOwned bool
+	ownsDatabase      func(string) bool
+	commitErr         error
 	routes            map[string]string // "db.collection" -> groupID
 	replicas          []*collections.CollectionManager
 	replicatedCommits []recordedClusterTxnCommit
@@ -122,16 +127,36 @@ func (s *testSingleOwnerClusterSubmitter) SubmitCommandEntryV1(_ context.Context
 	return treenativewire.ClusterSubmitResult{}, nil
 }
 
+func (s *testSingleOwnerClusterSubmitter) setDatabaseWideOwned(owned bool) {
+	s.mu.Lock()
+	s.databaseWideOwned = owned
+	s.mu.Unlock()
+}
+
+func (s *testSingleOwnerClusterSubmitter) setOwnsDatabase(fn func(string) bool) {
+	s.mu.Lock()
+	s.ownsDatabase = fn
+	s.mu.Unlock()
+}
+
+func (s *testSingleOwnerClusterSubmitter) setCommitErr(err error) {
+	s.mu.Lock()
+	s.commitErr = err
+	s.mu.Unlock()
+}
+
 func (s *testSingleOwnerClusterSubmitter) ClusterSingleOwnerStatus(_ context.Context) (ClusterSingleOwnerStatus, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	return ClusterSingleOwnerStatus{
-		SingleOwner: s.singleOwner,
-		Leader:      s.leader,
-		GroupID:     s.groupID,
-		Term:        s.term,
-		LeaderHint:  s.leaderHint,
-		Reason:      s.reason,
+		SingleOwner:       s.singleOwner,
+		Leader:            s.leader,
+		GroupID:           s.groupID,
+		Term:              s.term,
+		LeaderHint:        s.leaderHint,
+		Reason:            s.reason,
+		DatabaseWideOwned: s.databaseWideOwned,
+		OwnsDatabase:      s.ownsDatabase,
 	}, nil
 }
 
@@ -140,6 +165,11 @@ func (s *testSingleOwnerClusterSubmitter) SubmitReplicatedTransaction(ctx contex
 	if !s.singleOwner || !s.leader || s.groupID == "" || groupID != s.groupID || (expectedTerm != 0 && expectedTerm != s.term) {
 		s.mu.Unlock()
 		return ErrClusterTxnSteppedDown
+	}
+	if s.commitErr != nil {
+		err := s.commitErr
+		s.mu.Unlock()
+		return err
 	}
 	replicas := append([]*collections.CollectionManager(nil), s.replicas...)
 	s.mu.Unlock()
@@ -832,4 +862,155 @@ func BenchmarkClusterChangeStreamDispatch(b *testing.B) {
 			b.Fatalf("changeStreamGetMoreResponse: handled=%v err=%v resp=%v", handled, err, bson.Raw(resp))
 		}
 	}
+}
+
+func TestClusterSingleOwnerTxnAmbiguousCommitOutcome(t *testing.T) {
+	cases := []struct {
+		name      string
+		commitErr error
+	}{
+		{
+			name: "NativeWireErrorErrCommitAmbiguous",
+			commitErr: &treenativewire.WireError{
+				Code:      iwire.ErrCommitAmbiguous,
+				Retryable: true,
+				Message:   "replicated commit outcome unknown",
+			},
+		},
+		{
+			name: "NativeProtocolErrorErrCommitAmbiguous",
+			commitErr: &iwire.ProtocolError{
+				Code:   iwire.ErrCommitAmbiguous,
+				Reason: "consensus commit response lost",
+			},
+		},
+		{
+			name:      "CollectionsErrCommitAmbiguous",
+			commitErr: fmt.Errorf("replicated commit uncertain: %w", collections.ErrCommitAmbiguous),
+		},
+	}
+
+	for i, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			sub := newTestSingleOwnerClusterSubmitter("group-a", true)
+			sub.setCommitErr(tc.commitErr)
+			server, _ := openClusterTestGatewayServer(t, 0, sub)
+
+			lsid := testSessionDoc(byte(0x70 + i))
+			txnNum := int64(1)
+
+			insResp := serveCommand(t, server, 1, bson.D{
+				{Key: "insert", Value: "items"},
+				{Key: "documents", Value: bson.A{bson.D{{Key: "_id", Value: "k1"}, {Key: "v", Value: int32(1)}}}},
+				{Key: "lsid", Value: lsid},
+				{Key: "txnNumber", Value: txnNum},
+				{Key: "startTransaction", Value: true},
+				{Key: "autocommit", Value: false},
+				{Key: "$db", Value: "app"},
+			})
+			assertOK(t, insResp)
+
+			commitCmd := bson.D{
+				{Key: "commitTransaction", Value: int32(1)},
+				{Key: "lsid", Value: lsid},
+				{Key: "txnNumber", Value: txnNum},
+				{Key: "autocommit", Value: false},
+				{Key: "$db", Value: "admin"},
+			}
+			firstCommit := serveCommand(t, server, 2, commitCmd)
+			assertCommandError(t, firstCommit, "InternalError")
+			assertHasErrorLabel(t, bson.Raw(firstCommit), "UnknownTransactionCommitResult")
+
+			// Subsequent commitTransaction retry must preserve the ambiguous outcome
+			// and NOT return NoSuchTransaction (which would happen if the txn were marked aborted).
+			retryCommit := serveCommand(t, server, 3, commitCmd)
+			assertCommandError(t, retryCommit, "InternalError")
+			if codeName := bson.Raw(retryCommit).Lookup("codeName").StringValue(); codeName == "NoSuchTransaction" {
+				t.Fatalf("retry commitTransaction returned NoSuchTransaction; ambiguous outcome was lost: %v", bson.Raw(retryCommit))
+			}
+			assertHasErrorLabel(t, bson.Raw(retryCommit), "UnknownTransactionCommitResult")
+		})
+	}
+}
+
+func TestClusterChangeStreamDatabaseWideOwnership(t *testing.T) {
+	sub := newTestSingleOwnerClusterSubmitter("group-a", true)
+	server, mgr := openClusterTestGatewayServer(t, 16, sub)
+
+	dbWideCmd := func(dbName string) bson.D {
+		return bson.D{
+			{Key: "aggregate", Value: int32(1)},
+			{Key: "pipeline", Value: bson.A{bson.D{{Key: "$changeStream", Value: bson.D{}}}}},
+			{Key: "cursor", Value: bson.D{}},
+			{Key: "$db", Value: dbName},
+		}
+	}
+
+	// 1. Default status (DatabaseWideOwned=false, OwnsDatabase=nil) fails closed with BadValue.
+	defaultResp := serveCommand(t, server, 1, dbWideCmd("app"))
+	assertCommandError(t, defaultResp, "BadValue")
+	if msg := bson.Raw(defaultResp).Lookup("errmsg").StringValue(); !strings.Contains(msg, "database-wide $changeStream requires verified single-owner database locality") {
+		t.Fatalf("unexpected default db-wide errmsg=%q", msg)
+	}
+
+	// 2. OwnsDatabase callback denies multi-group database and admits verified single-owner database.
+	sub.setOwnsDatabase(func(dbName string) bool {
+		return dbName == "single_db"
+	})
+	multiResp := serveCommand(t, server, 2, dbWideCmd("multi_db"))
+	assertCommandError(t, multiResp, "BadValue")
+
+	singleOpen := serveCommand(t, server, 3, dbWideCmd("single_db"))
+	assertOK(t, singleOpen)
+	singleCursorID := bson.Raw(singleOpen).Lookup("cursor", "id").Int64()
+	if singleCursorID == 0 {
+		t.Fatalf("expected non-zero cursor id for verified single_db database-wide $changeStream")
+	}
+
+	if _, err := mgr.CreateCollection(server.defaultCollectionMeta("single_db.orders")); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	coll, err := mgr.OpenCollection("single_db.orders")
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+	rawDoc, err := bson.Marshal(bson.D{{Key: "_id", Value: "ord-1"}, {Key: "v", Value: int32(1)}})
+	if err != nil {
+		t.Fatalf("bson.Marshal: %v", err)
+	}
+	if _, err := coll.Insert([]byte("ord-1"), rawDoc); err != nil {
+		t.Fatalf("Insert: %v", err)
+	}
+
+	singleGM := serveCommand(t, server, 4, bson.D{
+		{Key: "getMore", Value: singleCursorID},
+		{Key: "collection", Value: "$cmd.aggregate"},
+		{Key: "maxTimeMS", Value: int32(250)},
+		{Key: "$db", Value: "single_db"},
+	})
+	assertOK(t, singleGM)
+	batchVals, err := bson.Raw(singleGM).Lookup("cursor", "nextBatch").Array().Values()
+	if err != nil || len(batchVals) != 1 {
+		t.Fatalf("expected 1 db-wide change event, got len=%d err=%v", len(batchVals), err)
+	}
+	if gotID := batchVals[0].Document().Lookup("documentKey", "_id").StringValue(); gotID != "ord-1" {
+		t.Fatalf("db-wide event _id=%q want ord-1", gotID)
+	}
+
+	// 3. DatabaseWideOwned=true (with OwnsDatabase=nil) admits db-wide stream,
+	//    and revoking DatabaseWideOwned fails closed on subsequent getMore.
+	sub.setOwnsDatabase(nil)
+	sub.setDatabaseWideOwned(true)
+	flagOpen := serveCommand(t, server, 5, dbWideCmd("app"))
+	assertOK(t, flagOpen)
+	flagCursorID := bson.Raw(flagOpen).Lookup("cursor", "id").Int64()
+
+	sub.setDatabaseWideOwned(false)
+	revokedGM := serveCommand(t, server, 6, bson.D{
+		{Key: "getMore", Value: flagCursorID},
+		{Key: "collection", Value: "$cmd.aggregate"},
+		{Key: "maxTimeMS", Value: int32(100)},
+		{Key: "$db", Value: "app"},
+	})
+	assertCommandError(t, revokedGM, "BadValue")
 }

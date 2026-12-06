@@ -1021,7 +1021,8 @@ func (s *Server) commitTransactionResponse(ctx context.Context, command wire.Doc
 			reply, replyErr = mongoUnknownCommitResultError(mongoTxnCodeInternalError, "InternalError", commitErr.Error())
 			return reply, replyErr
 		}
-		if errors.Is(commitErr, collections.ErrCommitAmbiguous) {
+		nativeCode, hasNativeCode := mongoClusterNativeErrorCodeOf(commitErr)
+		if errors.Is(commitErr, collections.ErrCommitAmbiguous) || (hasNativeCode && nativeCode == iwire.ErrCommitAmbiguous) {
 			outcomeKind = mongoTxnOutcomeAmbiguous
 			reply, replyErr = mongoUnknownCommitResultError(mongoTxnCodeInternalError, "InternalError", commitErr.Error())
 			storedReply = reply
@@ -1031,7 +1032,7 @@ func (s *Server) commitTransactionResponse(ctx context.Context, command wire.Doc
 			reply, replyErr = mongoTransientTxnError(mongoTxnCodeTransactionCoordinatorSteppedDown, "TransactionCoordinatorSteppedDown", commitErr.Error())
 			return reply, replyErr
 		}
-		if nativeCode, ok := mongoClusterNativeErrorCodeOf(commitErr); ok && nativeCode == iwire.ErrReadOnly {
+		if hasNativeCode && nativeCode == iwire.ErrReadOnly {
 			reply, replyErr = mongoTransientTxnError(mongoTxnCodeTransactionCoordinatorSteppedDown, "TransactionCoordinatorSteppedDown", commitErr.Error())
 			return reply, replyErr
 		}
