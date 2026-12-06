@@ -2084,3 +2084,165 @@ func TestRLS_QueryRowsWithIndexes_AndMultikeyCovering(t *testing.T) {
 		t.Fatalf("CollectionReadView.GetIntoWithFormat leaked unauthorized bytes into caller dst backing array")
 	}
 }
+
+func TestRLS_MutateByFilterBypass(t *testing.T) {
+	_, mgr := openRLSTestManager(t)
+	if _, err := mgr.CreateCollection(&CollectionMeta{
+		Name: "events_json",
+		Options: CollectionOptions{
+			DocumentFormat: DocumentFormatJSON,
+		},
+	}); err != nil {
+		t.Fatalf("CreateCollection(json): %v", err)
+	}
+	col, err := mgr.OpenCollection("events_json")
+	if err != nil {
+		t.Fatalf("OpenCollection(json): %v", err)
+	}
+	col.SetRLSPolicy(RLSPolicy{Enabled: true, TenantField: "tenant_id"})
+
+	if _, err := mgr.CreateCollection(&CollectionMeta{
+		Name: "events_tv1",
+		Options: CollectionOptions{
+			DocumentFormat: DocumentFormatTemplateV1,
+		},
+	}); err != nil {
+		t.Fatalf("CreateCollection(tv1): %v", err)
+	}
+	colTV1, err := mgr.OpenCollection("events_tv1")
+	if err != nil {
+		t.Fatalf("OpenCollection(tv1): %v", err)
+	}
+	colTV1.SetRLSPolicy(RLSPolicy{Enabled: true, TenantField: "tenant_id"})
+
+	ctxA := WithPrincipal(context.Background(), Principal{TenantID: "tenant-a"})
+	ctxBypass := WithPrincipal(context.Background(), Principal{AllowBypass: true})
+
+	if _, err := col.InsertContext(ctxA, []byte("j1"), []byte(`{"tenant_id":"tenant-a","status":"old"}`)); err != nil {
+		t.Fatalf("InsertContext(j1): %v", err)
+	}
+	if _, err := col.InsertContext(ctxA, []byte("j2"), []byte(`{"tenant_id":"tenant-a","status":"old"}`)); err != nil {
+		t.Fatalf("InsertContext(j2): %v", err)
+	}
+
+	// Single-document empty-filter update with AllowBypass must succeed.
+	mut := DocumentMutation{Ops: []FieldMutation{{Op: FieldOpSet, Path: "status", Value: FieldString("patched")}}}
+	res, err := col.MutateByFilter(ctxBypass, DocumentFilter{}, mut, MutateByFilterOptions{Multi: false})
+	if err != nil {
+		t.Fatalf("MutateByFilter(json, single, bypass) err=%v", err)
+	}
+	if res.MatchedCount != 1 || res.ModifiedCount != 1 {
+		t.Fatalf("MutateByFilter(json, single, bypass) res=%+v, want matched=1 modified=1", res)
+	}
+
+	// Multi-document update with AllowBypass must update all matching documents.
+	mutAll := DocumentMutation{Ops: []FieldMutation{{Op: FieldOpSet, Path: "status", Value: FieldString("all-updated")}}}
+	res, err = col.MutateByFilter(ctxBypass, DocumentFilter{}, mutAll, MutateByFilterOptions{Multi: true})
+	if err != nil {
+		t.Fatalf("MutateByFilter(json, multi, bypass) err=%v", err)
+	}
+	if res.MatchedCount != 2 || res.ModifiedCount != 2 {
+		t.Fatalf("MutateByFilter(json, multi, bypass) res=%+v, want matched=2 modified=2", res)
+	}
+
+	// Upsert with AllowBypass when filter matches nothing must succeed.
+	upsertMut := DocumentMutation{Ops: []FieldMutation{
+		{Op: FieldOpSet, Path: "tenant_id", Value: FieldString("tenant-a")},
+		{Op: FieldOpSet, Path: "status", Value: FieldString("upserted")},
+	}}
+	res, err = col.MutateByFilter(ctxBypass, DocumentFilter{
+		Predicates: []FieldPredicate{{Field: "status", Op: FilterOpEq, Value: FieldString("missing")}},
+	}, upsertMut, MutateByFilterOptions{
+		Multi:    false,
+		Upsert:   true,
+		UpsertID: []byte("j3"),
+	})
+	if err != nil {
+		t.Fatalf("MutateByFilter(json, upsert, bypass) err=%v", err)
+	}
+	if !res.Upserted || string(res.UpsertedID) != "j3" {
+		t.Fatalf("MutateByFilter(json, upsert, bypass) res=%+v, want Upserted=true UpsertedID=j3", res)
+	}
+
+	// Template-v1 multi-document empty-filter patch fast path with AllowBypass must succeed.
+	tv1Doc, err := EncodeTemplateV1DocumentJSON([]byte(`{"tenant_id":"tenant-a","status":"old"}`))
+	if err != nil {
+		t.Fatalf("EncodeTemplateV1DocumentJSON: %v", err)
+	}
+	if _, err := colTV1.InsertContext(ctxA, []byte("t1"), tv1Doc); err != nil {
+		t.Fatalf("InsertContext(t1): %v", err)
+	}
+	res, err = colTV1.MutateByFilter(ctxBypass, DocumentFilter{}, mutAll, MutateByFilterOptions{Multi: true})
+	if err != nil {
+		t.Fatalf("MutateByFilter(tv1, multi, bypass) err=%v", err)
+	}
+	if res.MatchedCount != 1 || res.ModifiedCount != 1 {
+		t.Fatalf("MutateByFilter(tv1, multi, bypass) res=%+v, want matched=1 modified=1", res)
+	}
+}
+
+func TestRLS_DeleteBatchColumnShreddedNonColumn(t *testing.T) {
+	dir := prepareColumnAssetReachabilityCommandWALDirM15A(t)
+	database := openCollectionCommandWALDB(t, dir)
+	mgr := NewCollectionManager(database)
+	t.Cleanup(func() {
+		_ = mgr.Close()
+		_ = database.Close()
+	})
+	if _, err := mgr.CreateCollection(&CollectionMeta{
+		Name: "shredded_rls",
+		Options: CollectionOptions{
+			DocumentFormat: DocumentFormatJSON,
+			PrimaryLayout:  PrimaryLayoutColumnShredded,
+			ColumnStore: &ColumnStoreConfig{
+				Enabled: true,
+				Columns: []ColumnStoreColumn{
+					{Name: "tenant_id", Path: "tenant_id", ValueType: ColumnStoreValueString},
+					{Name: "kind", Path: "kind", ValueType: ColumnStoreValueString},
+				},
+				RetainedPayload:         ColumnRetainedPayloadNonColumn,
+				RetainedPayloadEncoding: ColumnRetainedPayloadEncodingJSON,
+				Reconstruction:          ColumnReconstructionRetainedPayloadAndColumns,
+			},
+		},
+	}); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection("shredded_rls")
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+	col.SetRLSPolicy(RLSPolicy{Enabled: true, TenantField: "tenant_id"})
+
+	ctxA := WithPrincipal(context.Background(), Principal{TenantID: "tenant-a"})
+	ctxB := WithPrincipal(context.Background(), Principal{TenantID: "tenant-b"})
+
+	if _, err := col.InsertContext(ctxA, []byte("a1"), []byte(`{"tenant_id":"tenant-a","kind":"span","body":"alpha"}`)); err != nil {
+		t.Fatalf("InsertContext(a1): %v", err)
+	}
+	if _, err := col.InsertContext(ctxB, []byte("b1"), []byte(`{"tenant_id":"tenant-b","kind":"span","body":"beta"}`)); err != nil {
+		t.Fatalf("InsertContext(b1): %v", err)
+	}
+
+	// Verify GetContext reconstructs tenant_id and authorizes tenant A.
+	if doc, err := col.GetContext(ctxA, []byte("a1")); err != nil || !bytes.Contains(doc, []byte(`"tenant-a"`)) {
+		t.Fatalf("GetContext(A, a1) err=%v doc=%s", err, doc)
+	}
+
+	// Cross-tenant DeleteBatchContext must fail closed with ErrNotFound and delete nothing.
+	if n, err := col.DeleteBatchContext(ctxA, [][]byte{[]byte("b1")}); !errors.Is(err, ErrNotFound) || n != 0 {
+		t.Fatalf("DeleteBatchContext(A, b1) n=%d err=%v, want 0/ErrNotFound", n, err)
+	}
+
+	// Owned DeleteBatchContext must reconstruct tenant_id from shredded column and delete cleanly.
+	if n, err := col.DeleteBatchContext(ctxA, [][]byte{[]byte("a1")}); err != nil || n != 1 {
+		t.Fatalf("DeleteBatchContext(A, a1) n=%d err=%v, want 1/nil", n, err)
+	}
+	if _, err := col.GetContext(ctxA, []byte("a1")); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("GetContext(A, a1 after delete) err=%v, want ErrNotFound", err)
+	}
+	// Tenant B's document remains intact.
+	if _, err := col.GetContext(ctxB, []byte("b1")); err != nil {
+		t.Fatalf("GetContext(B, b1) err=%v, want nil", err)
+	}
+}

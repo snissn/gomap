@@ -16096,6 +16096,13 @@ func (c *Collection) deleteBatchOnceWithPredicate(documentIDs [][]byte, commandW
 					continue
 				}
 			}
+			if len(deleteDoc) > 0 && columnStoreCanReconstructDocument(c.currentMeta()) {
+				deleteDoc, err = c.reconstructColumnDocumentAtSnapshot(snap, catalog, documentID, deleteDoc)
+				if err != nil {
+					_ = snap.Close()
+					return 0, err
+				}
+			}
 			accepted, predErr := predicate(deleteDoc)
 			if predErr != nil {
 				_ = snap.Close()
@@ -16124,15 +16131,15 @@ func (c *Collection) deleteBatchOnceWithPredicate(documentIDs [][]byte, commandW
 						continue
 					}
 				}
+				if len(priorDoc) > 0 && columnStoreCanReconstructDocument(c.currentMeta()) {
+					priorDoc, err = c.reconstructColumnDocumentAtSnapshot(snap, catalog, documentID, priorDoc)
+					if err != nil {
+						_ = snap.Close()
+						return 0, err
+					}
+				}
 				resolvedDoc = priorDoc
 				docResolved = true
-			}
-			if len(priorDoc) > 0 && columnStoreCanReconstructDocument(c.currentMeta()) {
-				priorDoc, err = c.reconstructColumnDocumentAtSnapshot(snap, catalog, documentID, priorDoc)
-				if err != nil {
-					_ = snap.Close()
-					return 0, err
-				}
 			}
 			item.priorDoc = bytes.Clone(priorDoc)
 		}
@@ -17057,6 +17064,10 @@ func (c *Collection) UpdateBatch(items []UpdateBatchItem) ([]UpdateBatchResult, 
 	if c.RLSEnabled() {
 		return nil, ErrRLSMissingPrincipal
 	}
+	return c.updateBatchUnchecked(items)
+}
+
+func (c *Collection) updateBatchUnchecked(items []UpdateBatchItem) ([]UpdateBatchResult, error) {
 	if c != nil && c.nativeJSON != nil {
 		return c.nativeUpdateBatch(items)
 	}
@@ -17119,6 +17130,10 @@ func (c *Collection) UpdateBatchIfNoSecondaryUniqueIndexChanges(items []UpdateBa
 	if c.RLSEnabled() {
 		return nil, false, ErrRLSMissingPrincipal
 	}
+	return c.updateBatchIfNoSecondaryUniqueIndexChangesUnchecked(items)
+}
+
+func (c *Collection) updateBatchIfNoSecondaryUniqueIndexChangesUnchecked(items []UpdateBatchItem) ([]UpdateBatchResult, bool, error) {
 	if c != nil && c.nativeJSON != nil {
 		return c.nativeUpdateBatchMode(items, updateBatchModeNoSecondaryUniqueIndexChanges, nil)
 	}

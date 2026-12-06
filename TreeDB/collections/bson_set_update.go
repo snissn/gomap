@@ -60,6 +60,10 @@ func (c *Collection) UpdateBSONSet(documentID []byte, fields []BSONSetField) (bo
 	if c.RLSEnabled() {
 		return false, false, ErrRLSMissingPrincipal
 	}
+	return c.updateBSONSetUnchecked(documentID, fields)
+}
+
+func (c *Collection) updateBSONSetUnchecked(documentID []byte, fields []BSONSetField) (bool, bool, error) {
 	if c != nil && c.nativeJSON != nil {
 		return c.nativeUpdateBSONSet(documentID, fields)
 	}

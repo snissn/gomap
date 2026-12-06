@@ -179,7 +179,7 @@ func (c *Collection) mutateTemplateV1GeneralDocument(id []byte, mut DocumentMuta
 	defer func() { _ = mat.Close() }()
 
 	var jsonScratch []byte
-	matched, modified, err := c.Update(id, func(current []byte) ([]byte, bool, error) {
+	matched, modified, err := c.updateWithChangeOpUnchecked(id, func(current []byte) ([]byte, bool, error) {
 		raw, err := mat.MaterializeJSONInto(jsonScratch[:0], current)
 		if err != nil {
 			return nil, false, err
@@ -194,7 +194,7 @@ func (c *Collection) mutateTemplateV1GeneralDocument(id []byte, mut DocumentMuta
 			return nil, false, err
 		}
 		return encoded, true, nil
-	})
+	}, ChangeOpUpdate, nil)
 	if err != nil {
 		return MutateResult{}, err
 	}
