@@ -3022,7 +3022,16 @@ no typed-column SortKey trailer; typed-column-owned unsupported, nullable,
 descending, or wider-than-8 SortKeys fail closed.
 The durable Issue `#1755` scalar path represents bool, int64, float32,
 double/float64, and string fields. Int64 typed-column fields use `delta_varint`
-by default; a non-null scalar `typed_column_part` field that explicitly sets
+by default, and also support `double_delta_varint` and `delta_bitpack`
+(`EncodingDeltaBitpack`, Issue `#6456`): a versioned frame-of-reference bitpacked
+delta stream consisting of a 9-byte header (`version = 1` uint8 + `firstValue`
+int64 LE) followed by `ceil(max(rows-1, 0) / 128)` blocks, each carrying a 9-byte
+header (`bitWidth` uint8 in `0..64` + `minDelta` int64 LE) and
+`ceil(blockRows * bitWidth / 8)` bytes of LSB-first packed unsigned offsets
+`uint64(delta_i - minDelta)` (0 payload bytes when `bitWidth == 0`, unused high
+bits in the final byte must be zero, fail-closed on invalid version, `bitWidth > 64`,
+non-zero padding bits, or truncated/trailing bytes). A non-null scalar
+`typed_column_part` field that explicitly sets
 `fixed_width_encoding: "little_endian"` uses an uncompressed native raw
 little-endian payload: `raw_int64` for `int64` (`rows * 8` bytes),
 `raw_float32` for `float32` (`rows * 4` IEEE-754 bits), or `raw_float64` for

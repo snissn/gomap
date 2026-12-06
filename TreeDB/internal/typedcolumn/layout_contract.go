@@ -609,7 +609,7 @@ func physicalColumnLayoutForContract(logicalType string, def ColumnDefinition) c
 		// values are byte-aligned and never reinterpreted as text.
 		direct := def.Compression == CompressionNone && def.FixedWidthElements == 0 && logicalType == "bytes" && def.Type == ColumnTypeBytes
 		return columnPartContractLayout{elementSize: 1, alignment: 1, endian: ColumnPartLayoutEndianLittle, lengthMultiple: 1, direct: direct}
-	case EncodingDeltaVarint, EncodingDoubleDeltaVarint:
+	case EncodingDeltaVarint, EncodingDoubleDeltaVarint, EncodingDeltaBitpack:
 		streaming := logicalType == "int64"
 		statsPruning := streaming
 		return columnPartContractLayout{endian: ColumnPartLayoutEndianCodecDefined, streaming: streaming, stats: statsPruning, pruning: statsPruning}
