@@ -511,3 +511,237 @@ scalaru8_amd64_avx512_store:
 scalaru8_amd64_avx512_done:
 	VZEROUPPER
 	RET
+
+// func scalarU8CenteredDotAMD64SSE2(row []byte, query []ScalarU8CenteredCode, querySum int64) int64
+TEXT ·scalarU8CenteredDotAMD64SSE2(SB), NOSPLIT, $0-64
+	MOVQ row_base+0(FP), BX
+	MOVQ row_len+8(FP), DX
+	MOVQ query_base+24(FP), CX
+	MOVQ querySum+48(FP), R12
+
+	PXOR X7, X7
+	PXOR X0, X0
+	XORQ R13, R13
+
+	MOVQ DX, AX
+	SHRQ $4, AX
+	JZ scalaru8_single_sse2_reduce
+
+scalaru8_single_sse2_loop16:
+	MOVOU (BX), X1
+	MOVOU X1, X2
+	PUNPCKLBW X7, X1
+	PUNPCKHBW X7, X2
+	MOVOU (CX), X3
+	MOVOU 16(CX), X4
+	PMADDWL X3, X1
+	PMADDWL X4, X2
+	PADDL X1, X0
+	PADDL X2, X0
+	ADDQ $16, BX
+	ADDQ $32, CX
+	DECQ AX
+	JNZ scalaru8_single_sse2_loop16
+
+scalaru8_single_sse2_reduce:
+	MOVOU X0, X1
+	PSRLO $8, X1
+	PADDL X1, X0
+	MOVOU X0, X1
+	PSRLO $4, X1
+	PADDL X1, X0
+	MOVQ X0, AX
+	MOVLQSX AX, AX
+	ADDQ AX, R13
+
+	ANDQ $15, DX
+	JZ scalaru8_single_sse2_store
+
+scalaru8_single_sse2_tail:
+	MOVBQZX (BX), AX
+	MOVWQSX (CX), R14
+	IMULQ R14, AX
+	ADDQ AX, R13
+	INCQ BX
+	ADDQ $2, CX
+	DECQ DX
+	JNZ scalaru8_single_sse2_tail
+
+scalaru8_single_sse2_store:
+	LEAQ (R13)(R13*1), AX
+	MOVQ R12, R14
+	SHLQ $8, R14
+	SUBQ R12, R14
+	SUBQ R14, AX
+	MOVQ AX, ret+56(FP)
+	RET
+
+// func scalarU8CenteredDotAMD64AVX2(row []byte, query []ScalarU8CenteredCode, querySum int64) int64
+TEXT ·scalarU8CenteredDotAMD64AVX2(SB), NOSPLIT, $0-64
+	MOVQ row_base+0(FP), BX
+	MOVQ row_len+8(FP), DX
+	MOVQ query_base+24(FP), CX
+	MOVQ querySum+48(FP), R12
+
+	VPXOR Y0, Y0, Y0
+	VPXOR Y5, Y5, Y5
+	XORQ R13, R13
+
+	MOVQ DX, AX
+	SHRQ $5, AX
+	JZ scalaru8_single_avx2_tail16
+
+scalaru8_single_avx2_loop32:
+	VPMOVZXBW (BX), Y1
+	VPMOVZXBW 16(BX), Y2
+	VMOVDQU (CX), Y3
+	VMOVDQU 32(CX), Y4
+	VPMADDWD Y3, Y1, Y1
+	VPMADDWD Y4, Y2, Y2
+	VPADDD Y1, Y0, Y0
+	VPADDD Y2, Y5, Y5
+	ADDQ $32, BX
+	ADDQ $64, CX
+	DECQ AX
+	JNZ scalaru8_single_avx2_loop32
+
+scalaru8_single_avx2_tail16:
+	ANDQ $31, DX
+	CMPQ DX, $16
+	JL scalaru8_single_avx2_reduce
+	VPMOVZXBW (BX), Y1
+	VMOVDQU (CX), Y3
+	VPMADDWD Y3, Y1, Y1
+	VPADDD Y1, Y0, Y0
+	ADDQ $16, BX
+	ADDQ $32, CX
+	SUBQ $16, DX
+
+scalaru8_single_avx2_reduce:
+	VPADDD Y5, Y0, Y0
+	VEXTRACTI128 $1, Y0, X1
+	VPADDD X1, X0, X0
+	VPSRLDQ $8, X0, X1
+	VPADDD X1, X0, X0
+	VPSRLDQ $4, X0, X1
+	VPADDD X1, X0, X0
+	VMOVQ X0, AX
+	MOVLQSX AX, AX
+	ADDQ AX, R13
+
+	TESTQ DX, DX
+	JZ scalaru8_single_avx2_store
+
+scalaru8_single_avx2_tail:
+	MOVBQZX (BX), AX
+	MOVWQSX (CX), R14
+	IMULQ R14, AX
+	ADDQ AX, R13
+	INCQ BX
+	ADDQ $2, CX
+	DECQ DX
+	JNZ scalaru8_single_avx2_tail
+
+scalaru8_single_avx2_store:
+	VZEROUPPER
+	LEAQ (R13)(R13*1), AX
+	MOVQ R12, R14
+	SHLQ $8, R14
+	SUBQ R12, R14
+	SUBQ R14, AX
+	MOVQ AX, ret+56(FP)
+	RET
+
+// func scalarU8CenteredDotAMD64AVX512VNNI(row []byte, query []ScalarU8CenteredCode, querySum int64) int64
+TEXT ·scalarU8CenteredDotAMD64AVX512VNNI(SB), NOSPLIT, $0-64
+	MOVQ row_base+0(FP), BX
+	MOVQ row_len+8(FP), DX
+	MOVQ query_base+24(FP), CX
+	MOVQ querySum+48(FP), R12
+
+	VPXORD Z0, Z0, Z0
+	VPXORD Z5, Z5, Z5
+	XORQ R13, R13
+
+	MOVQ DX, AX
+	SHRQ $6, AX
+	JZ scalaru8_single_avx512_tail32
+
+scalaru8_single_avx512_loop64:
+	VPMOVZXBW (BX), Z1
+	VMOVDQU16 (CX), Z2
+	VPDPWSSD Z1, Z2, Z0
+	VPMOVZXBW 32(BX), Z3
+	VMOVDQU16 64(CX), Z4
+	VPDPWSSD Z3, Z4, Z5
+	ADDQ $64, BX
+	ADDQ $128, CX
+	DECQ AX
+	JNZ scalaru8_single_avx512_loop64
+
+scalaru8_single_avx512_tail32:
+	ANDQ $63, DX
+	CMPQ DX, $32
+	JL scalaru8_single_avx512_reduce
+	VPMOVZXBW (BX), Z1
+	VMOVDQU16 (CX), Z2
+	VPDPWSSD Z1, Z2, Z0
+	ADDQ $32, BX
+	ADDQ $64, CX
+	SUBQ $32, DX
+
+scalaru8_single_avx512_reduce:
+	VPADDD Z5, Z0, Z0
+	VEXTRACTF32X8 $1, Z0, Y1
+	VPADDD Y1, Y0, Y0
+	VEXTRACTI128 $1, Y0, X1
+	VPADDD X1, X0, X0
+	VPSRLDQ $8, X0, X1
+	VPADDD X1, X0, X0
+	VPSRLDQ $4, X0, X1
+	VPADDD X1, X0, X0
+	VMOVQ X0, AX
+	MOVLQSX AX, AX
+	ADDQ AX, R13
+
+	CMPQ DX, $16
+	JL scalaru8_single_avx512_scalar_tail
+	VPMOVZXBW (BX), Y1
+	VMOVDQU (CX), Y3
+	VPMADDWD Y3, Y1, Y1
+	VEXTRACTI128 $1, Y1, X2
+	VPADDD X2, X1, X1
+	VPSRLDQ $8, X1, X2
+	VPADDD X2, X1, X1
+	VPSRLDQ $4, X1, X2
+	VPADDD X2, X1, X1
+	VMOVQ X1, AX
+	MOVLQSX AX, AX
+	ADDQ AX, R13
+	ADDQ $16, BX
+	ADDQ $32, CX
+	SUBQ $16, DX
+
+scalaru8_single_avx512_scalar_tail:
+	TESTQ DX, DX
+	JZ scalaru8_single_avx512_store
+
+scalaru8_single_avx512_scalar_loop:
+	MOVBQZX (BX), AX
+	MOVWQSX (CX), R14
+	IMULQ R14, AX
+	ADDQ AX, R13
+	INCQ BX
+	ADDQ $2, CX
+	DECQ DX
+	JNZ scalaru8_single_avx512_scalar_loop
+
+scalaru8_single_avx512_store:
+	VZEROUPPER
+	LEAQ (R13)(R13*1), AX
+	MOVQ R12, R14
+	SHLQ $8, R14
+	SUBQ R12, R14
+	SUBQ R14, AX
+	MOVQ AX, ret+56(FP)
+	RET

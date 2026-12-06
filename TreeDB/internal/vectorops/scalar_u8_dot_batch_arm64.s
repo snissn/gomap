@@ -446,3 +446,384 @@ scalaru8_arm64_i32_store:
 
 scalaru8_arm64_i32_done:
 	RET
+
+// ARMv8.2-A SDOT Vd.4S, Vn.16B, Vm.16B
+#define SDOT_4S(vd, vn, vm) WORD $(0x4E809400 | ((vm)<<16) | ((vn)<<5) | (vd))
+
+// func dotScalarU8CenteredIndexedARM64SDOT(dst []int64, codes []byte, queryHalf []int8, rowByteSums []uint32, rowIDs []uint32, dims int, rows int, querySum int64)
+//
+// Prepared-byte ARM64 SDOT kernel. Each unsigned row byte c is biased by XOR 0x80
+// into signed int8 b = c - 128, and SDOT accumulates S = sum((c - 128) * queryHalf).
+// Since q_i = 2*queryHalf_i + 1 and sum(q) = 2*sum(queryHalf) + dims, the exact
+// centered score is:
+//
+//   4*S + 2*rowByteSum + querySum - 256*dims
+TEXT ·dotScalarU8CenteredIndexedARM64SDOT(SB), NOSPLIT, $0-144
+	MOVD dst_base+0(FP), R0
+	MOVD codes_base+24(FP), R1
+	MOVD queryHalf_base+48(FP), R2
+	MOVD rowByteSums_base+72(FP), R3
+	MOVD rowIDs_base+96(FP), R4
+	MOVD dims+120(FP), R5
+	MOVD rows+128(FP), R6
+	MOVD querySum+136(FP), R7
+
+	// Precompute biasConst = querySum - 256*dims in R7.
+	LSL $8, R5, R8
+	SUB R8, R7, R7
+
+	// Broadcast 0x80 into all 16 byte lanes of V31 for unsigned->signed bias.
+	MOVD $0x8080808080808080, R8
+	VDUP R8, V31.D2
+
+scalaru8_arm64_sdot_four_loop:
+	CMP $4, R6
+	BLT scalaru8_arm64_sdot_row_loop
+
+	MOVWU (R4), R8
+	MOVWU 4(R4), R9
+	MOVWU 8(R4), R10
+	MOVWU 12(R4), R11
+	ADD $16, R4
+
+	MOVWU (R3)(R8<<2), R20
+	MOVWU (R3)(R9<<2), R21
+	MOVWU (R3)(R10<<2), R22
+	MOVWU (R3)(R11<<2), R23
+
+	MUL R5, R8, R8
+	MUL R5, R9, R9
+	MUL R5, R10, R10
+	MUL R5, R11, R11
+	ADD R1, R8, R8
+	ADD R1, R9, R9
+	ADD R1, R10, R10
+	ADD R1, R11, R11
+
+	MOVD R2, R12
+	MOVD R5, R13
+
+	VEOR V0.B16, V0.B16, V0.B16
+	VEOR V1.B16, V1.B16, V1.B16
+	VEOR V2.B16, V2.B16, V2.B16
+	VEOR V3.B16, V3.B16, V3.B16
+	VEOR V4.B16, V4.B16, V4.B16
+	VEOR V5.B16, V5.B16, V5.B16
+	VEOR V6.B16, V6.B16, V6.B16
+	VEOR V7.B16, V7.B16, V7.B16
+
+	CMP $32, R13
+	BLT scalaru8_arm64_sdot_four_tail16
+
+scalaru8_arm64_sdot_four_loop32:
+	VLD1.P 16(R12), [V16.B16]
+	VLD1.P 16(R12), [V17.B16]
+
+	VLD1.P 16(R8), [V18.B16]
+	VLD1.P 16(R8), [V19.B16]
+	VEOR V31.B16, V18.B16, V18.B16
+	VEOR V31.B16, V19.B16, V19.B16
+	SDOT_4S(0, 18, 16)
+	SDOT_4S(4, 19, 17)
+
+	VLD1.P 16(R9), [V20.B16]
+	VLD1.P 16(R9), [V21.B16]
+	VEOR V31.B16, V20.B16, V20.B16
+	VEOR V31.B16, V21.B16, V21.B16
+	SDOT_4S(1, 20, 16)
+	SDOT_4S(5, 21, 17)
+
+	VLD1.P 16(R10), [V22.B16]
+	VLD1.P 16(R10), [V23.B16]
+	VEOR V31.B16, V22.B16, V22.B16
+	VEOR V31.B16, V23.B16, V23.B16
+	SDOT_4S(2, 22, 16)
+	SDOT_4S(6, 23, 17)
+
+	VLD1.P 16(R11), [V24.B16]
+	VLD1.P 16(R11), [V25.B16]
+	VEOR V31.B16, V24.B16, V24.B16
+	VEOR V31.B16, V25.B16, V25.B16
+	SDOT_4S(3, 24, 16)
+	SDOT_4S(7, 25, 17)
+
+	SUB $32, R13
+	CMP $32, R13
+	BGE scalaru8_arm64_sdot_four_loop32
+
+scalaru8_arm64_sdot_four_tail16:
+	CMP $16, R13
+	BLT scalaru8_arm64_sdot_four_reduce
+
+	VLD1.P 16(R12), [V16.B16]
+
+	VLD1.P 16(R8), [V18.B16]
+	VEOR V31.B16, V18.B16, V18.B16
+	SDOT_4S(0, 18, 16)
+
+	VLD1.P 16(R9), [V20.B16]
+	VEOR V31.B16, V20.B16, V20.B16
+	SDOT_4S(1, 20, 16)
+
+	VLD1.P 16(R10), [V22.B16]
+	VEOR V31.B16, V22.B16, V22.B16
+	SDOT_4S(2, 22, 16)
+
+	VLD1.P 16(R11), [V24.B16]
+	VEOR V31.B16, V24.B16, V24.B16
+	SDOT_4S(3, 24, 16)
+
+	SUB $16, R13
+
+scalaru8_arm64_sdot_four_reduce:
+	VADD V4.S4, V0.S4, V0.S4
+	VADD V5.S4, V1.S4, V1.S4
+	VADD V6.S4, V2.S4, V2.S4
+	VADD V7.S4, V3.S4, V3.S4
+
+	WORD $0x4EA02800              // SADDLP V0.2D, V0.4S
+	WORD $0x4EA02821              // SADDLP V1.2D, V1.4S
+	WORD $0x4EA02842              // SADDLP V2.2D, V2.4S
+	WORD $0x4EA02863              // SADDLP V3.2D, V3.4S
+
+	VMOV V0.D[0], R14
+	VMOV V0.D[1], R24
+	ADD R24, R14, R14
+
+	VMOV V1.D[0], R15
+	VMOV V1.D[1], R24
+	ADD R24, R15, R15
+
+	VMOV V2.D[0], R16
+	VMOV V2.D[1], R24
+	ADD R24, R16, R16
+
+	VMOV V3.D[0], R17
+	VMOV V3.D[1], R24
+	ADD R24, R17, R17
+
+scalaru8_arm64_sdot_four_scalar_tail:
+	CBZ R13, scalaru8_arm64_sdot_four_store
+	MOVB (R12), R24
+	MOVBU (R8), R25
+	SUB $128, R25, R25
+	MUL R24, R25, R25
+	ADD R25, R14, R14
+
+	MOVBU (R9), R25
+	SUB $128, R25, R25
+	MUL R24, R25, R25
+	ADD R25, R15, R15
+
+	MOVBU (R10), R25
+	SUB $128, R25, R25
+	MUL R24, R25, R25
+	ADD R25, R16, R16
+
+	MOVBU (R11), R25
+	SUB $128, R25, R25
+	MUL R24, R25, R25
+	ADD R25, R17, R17
+
+	ADD $1, R8
+	ADD $1, R9
+	ADD $1, R10
+	ADD $1, R11
+	ADD $1, R12
+	SUB $1, R13
+	B scalaru8_arm64_sdot_four_scalar_tail
+
+scalaru8_arm64_sdot_four_store:
+	LSL $2, R14, R14
+	ADD R20<<1, R14, R14
+	ADD R7, R14, R14
+	MOVD R14, (R0)
+
+	LSL $2, R15, R15
+	ADD R21<<1, R15, R15
+	ADD R7, R15, R15
+	MOVD R15, 8(R0)
+
+	LSL $2, R16, R16
+	ADD R22<<1, R16, R16
+	ADD R7, R16, R16
+	MOVD R16, 16(R0)
+
+	LSL $2, R17, R17
+	ADD R23<<1, R17, R17
+	ADD R7, R17, R17
+	MOVD R17, 24(R0)
+
+	ADD $32, R0
+	SUB $4, R6
+	B scalaru8_arm64_sdot_four_loop
+
+scalaru8_arm64_sdot_row_loop:
+	CBZ R6, scalaru8_arm64_sdot_done
+
+	MOVWU (R4), R8
+	ADD $4, R4
+	MOVWU (R3)(R8<<2), R20
+	MUL R5, R8, R8
+	ADD R1, R8, R8
+	MOVD R2, R12
+	MOVD R5, R13
+
+	VEOR V0.B16, V0.B16, V0.B16
+	VEOR V1.B16, V1.B16, V1.B16
+
+	CMP $32, R13
+	BLT scalaru8_arm64_sdot_row_tail16
+
+scalaru8_arm64_sdot_row_loop32:
+	VLD1.P 16(R12), [V16.B16]
+	VLD1.P 16(R12), [V17.B16]
+	VLD1.P 16(R8), [V18.B16]
+	VLD1.P 16(R8), [V19.B16]
+	VEOR V31.B16, V18.B16, V18.B16
+	VEOR V31.B16, V19.B16, V19.B16
+	SDOT_4S(0, 18, 16)
+	SDOT_4S(1, 19, 17)
+	SUB $32, R13
+	CMP $32, R13
+	BGE scalaru8_arm64_sdot_row_loop32
+
+scalaru8_arm64_sdot_row_tail16:
+	CMP $16, R13
+	BLT scalaru8_arm64_sdot_row_reduce
+	VLD1.P 16(R12), [V16.B16]
+	VLD1.P 16(R8), [V18.B16]
+	VEOR V31.B16, V18.B16, V18.B16
+	SDOT_4S(0, 18, 16)
+	SUB $16, R13
+
+scalaru8_arm64_sdot_row_reduce:
+	VADD V1.S4, V0.S4, V0.S4
+	WORD $0x4EA02800              // SADDLP V0.2D, V0.4S
+	VMOV V0.D[0], R14
+	VMOV V0.D[1], R24
+	ADD R24, R14, R14
+
+scalaru8_arm64_sdot_row_scalar_tail:
+	CBZ R13, scalaru8_arm64_sdot_row_store
+	MOVB (R12), R24
+	MOVBU (R8), R25
+	SUB $128, R25, R25
+	MUL R24, R25, R25
+	ADD R25, R14, R14
+	ADD $1, R8
+	ADD $1, R12
+	SUB $1, R13
+	B scalaru8_arm64_sdot_row_scalar_tail
+
+scalaru8_arm64_sdot_row_store:
+	LSL $2, R14, R14
+	ADD R20<<1, R14, R14
+	ADD R7, R14, R14
+	MOVD R14, (R0)
+	ADD $8, R0
+	SUB $1, R6
+	B scalaru8_arm64_sdot_row_loop
+
+scalaru8_arm64_sdot_done:
+	RET
+
+// func scalarU8CenteredDotARM64Int32(row []byte, query []ScalarU8CenteredCode, querySum int64) int64
+TEXT ·scalarU8CenteredDotARM64Int32(SB), NOSPLIT, $0-64
+	MOVD row_base+0(FP), R9
+	MOVD row_len+8(FP), R11
+	MOVD query_base+24(FP), R10
+	MOVD querySum+48(FP), R6
+
+	VEOR V0.B16, V0.B16, V0.B16
+	VEOR V1.B16, V1.B16, V1.B16
+	VEOR V2.B16, V2.B16, V2.B16
+	VEOR V3.B16, V3.B16, V3.B16
+	VEOR V4.B16, V4.B16, V4.B16
+	VEOR V5.B16, V5.B16, V5.B16
+	VEOR V6.B16, V6.B16, V6.B16
+	VEOR V7.B16, V7.B16, V7.B16
+
+	CMP $32, R11
+	BLT scalaru8_single_arm64_tail16
+
+scalaru8_single_arm64_loop32:
+	VLD1.P 16(R9), [V16.B16]
+	VLD1.P 16(R9), [V17.B16]
+	VLD1.P 32(R10), [V20.H8, V21.H8]
+	VLD1.P 32(R10), [V22.H8, V23.H8]
+
+	VUXTL V16.B8, V24.H8
+	VUXTL2 V16.B16, V25.H8
+	VUXTL V17.B8, V26.H8
+	VUXTL2 V17.B16, V27.H8
+
+	WORD $0x0E788280              // SMLAL V0.4S, V20.4H, V24.4H
+	WORD $0x4E788281              // SMLAL2 V1.4S, V20.8H, V24.8H
+	WORD $0x0E7982A2              // SMLAL V2.4S, V21.4H, V25.4H
+	WORD $0x4E7982A3              // SMLAL2 V3.4S, V21.8H, V25.8H
+	WORD $0x0E7A82C4              // SMLAL V4.4S, V22.4H, V26.4H
+	WORD $0x4E7A82C5              // SMLAL2 V5.4S, V22.8H, V26.8H
+	WORD $0x0E7B82E6              // SMLAL V6.4S, V23.4H, V27.4H
+	WORD $0x4E7B82E7              // SMLAL2 V7.4S, V23.8H, V27.8H
+
+	SUB $32, R11
+	CMP $32, R11
+	BGE scalaru8_single_arm64_loop32
+
+scalaru8_single_arm64_tail16:
+	CMP $16, R11
+	BLT scalaru8_single_arm64_reduce
+
+	VLD1.P 16(R9), [V16.B16]
+	VLD1.P 32(R10), [V20.H8, V21.H8]
+	VUXTL V16.B8, V24.H8
+	VUXTL2 V16.B16, V25.H8
+
+	WORD $0x0E788280              // SMLAL V0.4S, V20.4H, V24.4H
+	WORD $0x4E788281              // SMLAL2 V1.4S, V20.8H, V24.8H
+	WORD $0x0E7982A2              // SMLAL V2.4S, V21.4H, V25.4H
+	WORD $0x4E7982A3              // SMLAL2 V3.4S, V21.8H, V25.8H
+	SUB $16, R11
+
+scalaru8_single_arm64_reduce:
+	WORD $0x4EA02800              // SADDLP V0.2D, V0.4S
+	WORD $0x4EA02821              // SADDLP V1.2D, V1.4S
+	WORD $0x4EA02842              // SADDLP V2.2D, V2.4S
+	WORD $0x4EA02863              // SADDLP V3.2D, V3.4S
+	WORD $0x4EA02884              // SADDLP V4.2D, V4.4S
+	WORD $0x4EA028A5              // SADDLP V5.2D, V5.4S
+	WORD $0x4EA028C6              // SADDLP V6.2D, V6.4S
+	WORD $0x4EA028E7              // SADDLP V7.2D, V7.4S
+	WORD $0x4EE48400              // ADD V0.2D, V0.2D, V4.2D
+	WORD $0x4EE58421              // ADD V1.2D, V1.2D, V5.2D
+	WORD $0x4EE68442              // ADD V2.2D, V2.2D, V6.2D
+	WORD $0x4EE78463              // ADD V3.2D, V3.2D, V7.2D
+	WORD $0x4EE28400              // ADD V0.2D, V0.2D, V2.2D
+	WORD $0x4EE38421              // ADD V1.2D, V1.2D, V3.2D
+	WORD $0x4EE18400              // ADD V0.2D, V0.2D, V1.2D
+	VMOV V0.D[0], R12
+	VMOV V0.D[1], R13
+	ADD R13, R12, R12
+
+scalaru8_single_arm64_scalar_tail:
+	CBZ R11, scalaru8_single_arm64_store
+	MOVBU (R9), R13
+	MOVH (R10), R14
+	SXTH R14, R14
+	MUL R13, R14, R13
+	ADD R13, R12, R12
+	ADD $1, R9
+	ADD $2, R10
+	SUB $1, R11
+	B scalaru8_single_arm64_scalar_tail
+
+scalaru8_single_arm64_store:
+	MOVD R12, R13
+	LSL $1, R13
+	MOVD R6, R14
+	LSL $8, R14
+	SUB R6, R14, R14
+	SUB R14, R13, R13
+	MOVD R13, ret+56(FP)
+	RET

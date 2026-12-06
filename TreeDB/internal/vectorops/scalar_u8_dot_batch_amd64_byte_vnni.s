@@ -29,7 +29,7 @@
 //   4*sum(queryHalf*row) + 2*sum(row) - 255*sum(query)
 //
 // Preconditions are established by the focused tests: rows <= len(dst,rowIDs),
-// dims > 0 and divisible by 64, all rows are in range, and side arrays match.
+// dims > 0, all rows are in range, and side arrays match.
 TEXT ·dotScalarU8CenteredIndexedPreparedByte(SB), NOSPLIT, $0-144
 	MOVQ dst_base+0(FP), DI
 	MOVQ codes_base+24(FP), SI
@@ -77,6 +77,8 @@ scalaru8_byte_four_loop:
 	VPXORD Z12, Z12, Z12
 	CMPQ R10, $768
 	JE scalaru8_byte_four_unrolled768
+	TESTQ AX, AX
+	JZ scalaru8_byte_four_tail
 
 scalaru8_byte_four_loop64:
 	VMOVDQU8 (CX), Z3
@@ -95,6 +97,27 @@ scalaru8_byte_four_loop64:
 	ADDQ $64, CX
 	DECQ AX
 	JNZ scalaru8_byte_four_loop64
+
+scalaru8_byte_four_tail:
+	MOVQ R10, AX
+	ANDQ $63, AX
+	JZ scalaru8_byte_four_reduce
+	VMOVQ CX, X15
+	MOVQ AX, CX
+	MOVQ $1, R13
+	SHLQ CL, R13
+	DECQ R13
+	KMOVQ R13, K1
+	VMOVQ X15, CX
+	VMOVDQU8.Z (CX), K1, Z3
+	VMOVDQU8.Z (BX), K1, Z1
+	VPDPBUSD Z3, Z1, Z0
+	VMOVDQU8.Z (R15), K1, Z1
+	VPDPBUSD Z3, Z1, Z8
+	VMOVDQU8.Z (R14), K1, Z1
+	VPDPBUSD Z3, Z1, Z10
+	VMOVDQU8.Z (DX), K1, Z1
+	VPDPBUSD Z3, Z1, Z12
 	JMP scalaru8_byte_four_reduce
 
 scalaru8_byte_four_unrolled768:
@@ -209,6 +232,8 @@ scalaru8_byte_pair_loop:
 	VPXORD Z8, Z8, Z8
 	CMPQ R10, $768
 	JE scalaru8_byte_pair_unrolled768
+	TESTQ AX, AX
+	JZ scalaru8_byte_pair_tail
 
 scalaru8_byte_pair_loop64:
 	VMOVDQU8 (CX), Z3
@@ -221,6 +246,23 @@ scalaru8_byte_pair_loop64:
 	ADDQ $64, CX
 	DECQ AX
 	JNZ scalaru8_byte_pair_loop64
+
+scalaru8_byte_pair_tail:
+	MOVQ R10, AX
+	ANDQ $63, AX
+	JZ scalaru8_byte_pair_reduce
+	VMOVQ CX, X15
+	MOVQ AX, CX
+	MOVQ $1, R13
+	SHLQ CL, R13
+	DECQ R13
+	KMOVQ R13, K1
+	VMOVQ X15, CX
+	VMOVDQU8.Z (CX), K1, Z3
+	VMOVDQU8.Z (BX), K1, Z1
+	VPDPBUSD Z3, Z1, Z0
+	VMOVDQU8.Z (R15), K1, Z1
+	VPDPBUSD Z3, Z1, Z8
 	JMP scalaru8_byte_pair_reduce
 
 scalaru8_byte_pair_unrolled768:
@@ -291,6 +333,8 @@ scalaru8_byte_row_loop:
 	MOVQ R10, AX
 	SHRQ $6, AX
 	VPXORD Z0, Z0, Z0
+	TESTQ AX, AX
+	JZ scalaru8_byte_row_tail
 
 scalaru8_byte_row_loop64:
 	VMOVDQU8 (CX), Z3
@@ -300,6 +344,23 @@ scalaru8_byte_row_loop64:
 	ADDQ $64, CX
 	DECQ AX
 	JNZ scalaru8_byte_row_loop64
+
+scalaru8_byte_row_tail:
+	MOVQ R10, AX
+	ANDQ $63, AX
+	JZ scalaru8_byte_row_reduce
+	VMOVQ CX, X15
+	MOVQ AX, CX
+	MOVQ $1, R13
+	SHLQ CL, R13
+	DECQ R13
+	KMOVQ R13, K1
+	VMOVQ X15, CX
+	VMOVDQU8.Z (CX), K1, Z3
+	VMOVDQU8.Z (BX), K1, Z1
+	VPDPBUSD Z3, Z1, Z0
+
+scalaru8_byte_row_reduce:
 
 	VEXTRACTF32X8 $1, Z0, Y1
 	VPADDD Y1, Y0, Y0

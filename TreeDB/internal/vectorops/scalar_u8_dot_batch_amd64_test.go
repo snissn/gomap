@@ -141,7 +141,10 @@ func TestDotScalarU8CenteredIndexedAMD64AVX512VNNIPreparedByteParity(t *testing.
 	if !dotScalarU8CenteredIndexedAMD64AVX512VNNIAvailable {
 		t.Skip("AVX-512 VNNI unavailable")
 	}
-	for _, dims := range []int{64, 128, 256, 768, 1536} {
+	for _, dims := range []int{64, 65, 100, 128, 256, 300, 384, 768, 1000, 1536} {
+		if !DotScalarU8CenteredIndexedPreparedByteEligible(dims) {
+			t.Fatalf("DotScalarU8CenteredIndexedPreparedByteEligible(%d)=false want true on AVX-512 VNNI", dims)
+		}
 		for _, rows := range []int{1, 2, 3, 4, 5, 6, 7, 8, 17} {
 			t.Run(fmt.Sprintf("dims=%d/rows=%d", dims, rows), func(t *testing.T) {
 				const baseRows = 53
@@ -157,6 +160,29 @@ func TestDotScalarU8CenteredIndexedAMD64AVX512VNNIPreparedByteParity(t *testing.
 				assertInt64SliceExact(t, got, want)
 			})
 		}
+	}
+}
+
+func TestScalarU8CenteredDotAMD64KernelsParity(t *testing.T) {
+	for _, dims := range []int{16, 17, 31, 32, 33, 64, 65, 100, 300, 384, 768, 1000, 1536} {
+		t.Run(fmt.Sprintf("dims=%d", dims), func(t *testing.T) {
+			row := scalarU8DotBatchTestCodes(1, dims)
+			query := scalarU8DotBatchTestQuery(t, dims, 83)
+			want := scalarU8CenteredDotScalar(query, row)
+			if got := scalarU8CenteredDotAMD64SSE2(row, query.values, query.CenteredSum()); got != want {
+				t.Fatalf("SSE2 dims=%d got=%d want=%d", dims, got, want)
+			}
+			if dotScalarU8CenteredIndexedAMD64AVX2Available {
+				if got := scalarU8CenteredDotAMD64AVX2(row, query.values, query.CenteredSum()); got != want {
+					t.Fatalf("AVX2 dims=%d got=%d want=%d", dims, got, want)
+				}
+			}
+			if dotScalarU8CenteredIndexedAMD64AVX512VNNIAvailable {
+				if got := scalarU8CenteredDotAMD64AVX512VNNI(row, query.values, query.CenteredSum()); got != want {
+					t.Fatalf("AVX512VNNI dims=%d got=%d want=%d", dims, got, want)
+				}
+			}
+		})
 	}
 }
 

@@ -1,0 +1,161 @@
+//go:build amd64 && !purego
+
+#include "textflag.h"
+
+// func dotInt8AMD64AVX2(a, b []int8) int64
+TEXT ·dotInt8AMD64AVX2(SB), NOSPLIT, $0-56
+	MOVQ a_base+0(FP), SI
+	MOVQ a_len+8(FP), DX
+	MOVQ b_base+24(FP), DI
+
+	VPXOR Y0, Y0, Y0
+	VPXOR Y5, Y5, Y5
+	XORQ R13, R13
+
+	MOVQ DX, AX
+	SHRQ $5, AX
+	JZ dot_int8_avx2_tail16
+
+dot_int8_avx2_loop32:
+	VPMOVSXBW (SI), Y1
+	VPMOVSXBW (DI), Y2
+	VPMADDWD Y1, Y2, Y1
+	VPADDD Y1, Y0, Y0
+	VPMOVSXBW 16(SI), Y3
+	VPMOVSXBW 16(DI), Y4
+	VPMADDWD Y3, Y4, Y3
+	VPADDD Y3, Y5, Y5
+	ADDQ $32, SI
+	ADDQ $32, DI
+	DECQ AX
+	JNZ dot_int8_avx2_loop32
+
+dot_int8_avx2_tail16:
+	ANDQ $31, DX
+	CMPQ DX, $16
+	JL dot_int8_avx2_reduce
+	VPMOVSXBW (SI), Y1
+	VPMOVSXBW (DI), Y2
+	VPMADDWD Y1, Y2, Y1
+	VPADDD Y1, Y0, Y0
+	ADDQ $16, SI
+	ADDQ $16, DI
+	SUBQ $16, DX
+
+dot_int8_avx2_reduce:
+	VPADDD Y5, Y0, Y0
+	VEXTRACTI128 $1, Y0, X1
+	VPADDD X1, X0, X0
+	VPSRLDQ $8, X0, X1
+	VPADDD X1, X0, X0
+	VPSRLDQ $4, X0, X1
+	VPADDD X1, X0, X0
+	VMOVQ X0, AX
+	MOVLQSX AX, AX
+	ADDQ AX, R13
+
+	TESTQ DX, DX
+	JZ dot_int8_avx2_done
+
+dot_int8_avx2_scalar_tail:
+	MOVBQSX (SI), AX
+	MOVBQSX (DI), CX
+	IMULQ CX, AX
+	ADDQ AX, R13
+	INCQ SI
+	INCQ DI
+	DECQ DX
+	JNZ dot_int8_avx2_scalar_tail
+
+dot_int8_avx2_done:
+	VZEROUPPER
+	MOVQ R13, ret+48(FP)
+	RET
+
+// func dotInt8AMD64AVX512VNNI(a, b []int8) int64
+TEXT ·dotInt8AMD64AVX512VNNI(SB), NOSPLIT, $0-56
+	MOVQ a_base+0(FP), SI
+	MOVQ a_len+8(FP), DX
+	MOVQ b_base+24(FP), DI
+
+	VPXORD Z0, Z0, Z0
+	VPXORD Z5, Z5, Z5
+	XORQ R13, R13
+
+	MOVQ DX, AX
+	SHRQ $6, AX
+	JZ dot_int8_avx512_tail32
+
+dot_int8_avx512_loop64:
+	VPMOVSXBW (SI), Z1
+	VPMOVSXBW (DI), Z2
+	VPDPWSSD Z1, Z2, Z0
+	VPMOVSXBW 32(SI), Z3
+	VPMOVSXBW 32(DI), Z4
+	VPDPWSSD Z3, Z4, Z5
+	ADDQ $64, SI
+	ADDQ $64, DI
+	DECQ AX
+	JNZ dot_int8_avx512_loop64
+
+dot_int8_avx512_tail32:
+	ANDQ $63, DX
+	CMPQ DX, $32
+	JL dot_int8_avx512_reduce
+	VPMOVSXBW (SI), Z1
+	VPMOVSXBW (DI), Z2
+	VPDPWSSD Z1, Z2, Z0
+	ADDQ $32, SI
+	ADDQ $32, DI
+	SUBQ $32, DX
+
+dot_int8_avx512_reduce:
+	VPADDD Z5, Z0, Z0
+	VEXTRACTF32X8 $1, Z0, Y1
+	VPADDD Y1, Y0, Y0
+	VEXTRACTI128 $1, Y0, X1
+	VPADDD X1, X0, X0
+	VPSRLDQ $8, X0, X1
+	VPADDD X1, X0, X0
+	VPSRLDQ $4, X0, X1
+	VPADDD X1, X0, X0
+	VMOVQ X0, AX
+	MOVLQSX AX, AX
+	ADDQ AX, R13
+
+	CMPQ DX, $16
+	JL dot_int8_avx512_scalar_tail
+	VPMOVSXBW (SI), Y1
+	VPMOVSXBW (DI), Y2
+	VPMADDWD Y1, Y2, Y1
+	VEXTRACTI128 $1, Y1, X2
+	VPADDD X2, X1, X1
+	VPSRLDQ $8, X1, X2
+	VPADDD X2, X1, X1
+	VPSRLDQ $4, X1, X2
+	VPADDD X2, X1, X1
+	VMOVQ X1, AX
+	MOVLQSX AX, AX
+	ADDQ AX, R13
+	ADDQ $16, SI
+	ADDQ $16, DI
+	SUBQ $16, DX
+
+dot_int8_avx512_scalar_tail:
+	TESTQ DX, DX
+	JZ dot_int8_avx512_done
+
+dot_int8_avx512_scalar_loop:
+	MOVBQSX (SI), AX
+	MOVBQSX (DI), CX
+	IMULQ CX, AX
+	ADDQ AX, R13
+	INCQ SI
+	INCQ DI
+	DECQ DX
+	JNZ dot_int8_avx512_scalar_loop
+
+dot_int8_avx512_done:
+	VZEROUPPER
+	MOVQ R13, ret+48(FP)
+	RET

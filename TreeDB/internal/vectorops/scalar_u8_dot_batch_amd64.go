@@ -26,7 +26,7 @@ func scalarU8DotBatchImplementationAMD64() string {
 const (
 	dotScalarU8CenteredIndexedAMD64MinDims           = 16
 	dotScalarU8CenteredIndexedAMD64MinRows           = 1
-	dotScalarU8CenteredIndexedAMD64AVX512VNNIMinDims = 128
+	dotScalarU8CenteredIndexedAMD64AVX512VNNIMinDims = 64
 	// The amd64 SIMD kernels accumulate into signed 32-bit vector lanes and reduce
 	// once per row. At 32,768 dimensions, the worst-case full-row scalar_u8 dot
 	// product is 65,025*32,768 = 2,130,739,200, which still fits int32. Larger
@@ -40,7 +40,22 @@ func dotScalarU8CenteredIndexedOptimizedEligible(rows, dims int) bool {
 }
 
 func dotScalarU8CenteredIndexedPreparedByteEligible(dims int) bool {
-	return dotScalarU8CenteredIndexedAMD64AVX512VNNIAvailable && dims >= dotScalarU8CenteredIndexedAMD64AVX512VNNIMinDims && dims <= dotScalarU8CenteredIndexedAMD64MaxSIMDDims && dims%64 == 0
+	return dotScalarU8CenteredIndexedAMD64AVX512VNNIAvailable && dims >= dotScalarU8CenteredIndexedAMD64AVX512VNNIMinDims && dims <= dotScalarU8CenteredIndexedAMD64MaxSIMDDims
+}
+
+func scalarU8CenteredDot(query ScalarU8CenteredQuery, row []byte) int64 {
+	dims := len(row)
+	if dims < dotScalarU8CenteredIndexedAMD64MinDims || dims > dotScalarU8CenteredIndexedAMD64MaxSIMDDims {
+		return scalarU8CenteredDotScalar(query, row)
+	}
+	querySum := query.CenteredSum()
+	if dotScalarU8CenteredIndexedAMD64AVX512VNNIAvailable && dims >= dotScalarU8CenteredIndexedAMD64AVX512VNNIMinDims {
+		return scalarU8CenteredDotAMD64AVX512VNNI(row, query.values, querySum)
+	}
+	if dotScalarU8CenteredIndexedAMD64AVX2Available {
+		return scalarU8CenteredDotAMD64AVX2(row, query.values, querySum)
+	}
+	return scalarU8CenteredDotAMD64SSE2(row, query.values, querySum)
 }
 
 // DotScalarU8CenteredIndexed writes integer dot products for row-major scalar_u8
@@ -122,3 +137,7 @@ func dotScalarU8CenteredIndexedAMD64AVX512VNNI(dst []int64, codes []byte, query 
 // dots with AVX-512 byte VNNI. The Go wrapper validates all shapes, prepared
 // query halves, row sums, CPU features, and the int32 accumulation bound.
 func dotScalarU8CenteredIndexedPreparedByte(dst []int64, codes []byte, queryHalf []int8, rowByteSums []uint32, rowIDs []uint32, dims int, rows int, querySum int64)
+
+func scalarU8CenteredDotAMD64SSE2(row []byte, query []ScalarU8CenteredCode, querySum int64) int64
+func scalarU8CenteredDotAMD64AVX2(row []byte, query []ScalarU8CenteredCode, querySum int64) int64
+func scalarU8CenteredDotAMD64AVX512VNNI(row []byte, query []ScalarU8CenteredCode, querySum int64) int64
