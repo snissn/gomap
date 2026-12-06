@@ -2856,4 +2856,16 @@ func TestQueryReadyDirectGroupInt64AndPred1ParallelParity(t *testing.T) {
 	if _, err := opPrefixOvf.runDirect(QueryReadyExecutionStats{}); !errors.Is(err, ErrQueryReadyInt64SumOverflow) {
 		t.Fatalf("cancelling-prefix overflow got err=%v want ErrQueryReadyInt64SumOverflow", err)
 	}
+
+	// MinInt64 + MinInt64 wraps to 0 in two's complement; must still detect overflow!
+	opMinOvf := buildOp(QueryReadyOperatorGroupSumInt64, 1, false,
+		[][]int64{{math.MinInt64, math.MinInt64}, {0}},
+		[][]int{{0, 0}, {0}},
+		nil)
+	if _, ok := opMinOvf.runDirectGroupInt64Parallel(QueryReadyExecutionStats{}, 2); ok {
+		t.Fatalf("expected ok=false fallback on MinInt64+MinInt64 overflow")
+	}
+	if _, err := opMinOvf.runDirect(QueryReadyExecutionStats{}); !errors.Is(err, ErrQueryReadyInt64SumOverflow) {
+		t.Fatalf("MinInt64+MinInt64 got err=%v want ErrQueryReadyInt64SumOverflow", err)
+	}
 }

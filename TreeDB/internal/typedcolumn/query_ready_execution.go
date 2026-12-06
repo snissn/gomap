@@ -4987,7 +4987,7 @@ func (r *QueryReadyOperator) runDirectGroupInt64Parallel(stats QueryReadyExecuti
 								pAcc[c] = next
 							} else {
 								next := pNeg[c] + v
-								if next > 0 {
+								if next >= 0 {
 									workerErrs[worker] = ErrQueryReadyInt64SumOverflow
 									return
 								}
@@ -5012,7 +5012,7 @@ func (r *QueryReadyOperator) runDirectGroupInt64Parallel(stats QueryReadyExecuti
 								pAcc[c] = next
 							} else {
 								next := pNeg[c] + v
-								if next > 0 {
+								if next >= 0 {
 									workerErrs[worker] = ErrQueryReadyInt64SumOverflow
 									return
 								}
