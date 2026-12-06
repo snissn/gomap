@@ -790,45 +790,177 @@ func TestPGWire_ExtendedErrorUntilSync(t *testing.T) {
 // --- 4. Transaction State Machine ('I'/'T'/'E', 25P02, 40001) & CancelRequest ---
 
 func TestPGWire_TxnReadOnlyStateMachine(t *testing.T) {
-	env := startTestServer(t, Config{DefaultEngine: "row"})
+	env := startTestServer(t, Config{})
 	c := dialPG(t, "tcp", env.addr, false)
 	defer c.close()
 
-	if res := c.simpleQuery(`CREATE TABLE t (id bigint NOT NULL PRIMARY KEY, v bigint NOT NULL)`); res.err != nil {
+	if res := c.simpleQuery(`CREATE TABLE t WITH (document_format = 'json')`); res.err != nil {
 		t.Fatalf("CREATE TABLE: %v", res.err)
 	}
-	if res := c.simpleQuery(`INSERT INTO t (id, v) VALUES (1, 10)`); res.err != nil {
+	if res := c.simpleQuery(`INSERT INTO t (_id, v) VALUES ('1', 10)`); res.err != nil {
 		t.Fatalf("INSERT: %v", res.err)
 	}
 
 	// BEGIN READ ONLY -> 'T'
 	res := c.simpleQuery("BEGIN READ ONLY")
 	if res.err != nil || res.tag != "BEGIN" || res.state != 'T' {
-		t.Fatalf("BEGIN READ ONLY: %+v", res)
+		t.Fatalf("BEGIN READ ONLY: err=%v res=%+v", res.err, res)
 	}
 
 	// Valid read in 'T' stays in 'T'
-	res = c.simpleQuery("SELECT v FROM t WHERE id = 1")
+	res = c.simpleQuery("SELECT v FROM t WHERE _id = '1'")
 	if res.err != nil || res.state != 'T' || len(res.rows) != 1 {
-		t.Fatalf("SELECT in T: %+v", res)
+		t.Fatalf("SELECT in T: err=%v res=%+v", res.err, res)
 	}
 
 	// Write in READ ONLY txn fails -> transitions to 'E'
-	res = c.simpleQuery("INSERT INTO t (id, v) VALUES (2, 20)")
+	res = c.simpleQuery("INSERT INTO t (_id, v) VALUES ('2', 20)")
 	if res.err == nil || res.state != 'E' {
-		t.Fatalf("expected error + 'E' state, got %+v", res)
+		t.Fatalf("expected error + 'E' state, got err=%v res=%+v", res.err, res)
 	}
 
 	// Subsequent statement in 'E' must be rejected with 25P02 and stay in 'E'
-	res = c.simpleQuery("SELECT v FROM t WHERE id = 1")
+	res = c.simpleQuery("SELECT v FROM t WHERE _id = '1'")
 	if res.err == nil || res.err.Code != SQLStateInFailedTxn || res.state != 'E' {
-		t.Fatalf("expected 25P02 + 'E', got %+v", res)
+		t.Fatalf("expected 25P02 + 'E', got err=%v res=%+v", res.err, res)
 	}
 
 	// Per PG spec, COMMIT while in 'E' rolls back and returns tag "ROLLBACK" + state 'I'
 	res = c.simpleQuery("COMMIT")
 	if res.err != nil || res.tag != "ROLLBACK" || res.state != 'I' {
-		t.Fatalf("COMMIT in 'E': expected tag=ROLLBACK state='I', got %+v", res)
+		t.Fatalf("COMMIT in 'E': expected tag=ROLLBACK state='I', got err=%v res=%+v", res.err, res)
+	}
+}
+
+func TestPGWire_LiveMVCCTransactions(t *testing.T) {
+	env := startTestServer(t, Config{})
+	c1 := dialPG(t, "tcp", env.addr, false)
+	defer c1.close()
+	c2 := dialPG(t, "tcp", env.addr, false)
+	defer c2.close()
+
+	// Use a JSON-format table so MVCC transactions work on both legacy and nativeJSON managers.
+	if res := c1.simpleQuery(`CREATE TABLE accounts WITH (document_format = 'json')`); res.err != nil {
+		t.Fatalf("CREATE TABLE: %v", res.err)
+	}
+	if res := c1.simpleQuery(`INSERT INTO accounts (_id, owner, balance) VALUES ('a1', 'alice', 100), ('a2', 'bob', 200)`); res.err != nil {
+		t.Fatalf("seed INSERT: %v", res.err)
+	}
+
+	// 1. BEGIN -> 'T', RYOW inside BEGIN, snapshot isolation for c2, COMMIT -> 'I'.
+	if res := c1.simpleQuery("BEGIN"); res.err != nil || res.tag != "BEGIN" || res.state != 'T' {
+		t.Fatalf("BEGIN: %+v", res)
+	}
+	if res := c1.simpleQuery(`INSERT INTO accounts (_id, owner, balance) VALUES ('a3', 'carol', 300)`); res.err != nil || res.state != 'T' {
+		t.Fatalf("tx INSERT: %+v", res)
+	}
+	if res := c1.simpleQuery(`UPDATE accounts SET balance = balance - 25 WHERE _id = 'a1'`); res.err != nil || res.state != 'T' {
+		t.Fatalf("tx UPDATE: %+v", res)
+	}
+	// RYOW: c1 sees its own uncommitted insert and update.
+	res := c1.simpleQuery(`SELECT balance FROM accounts WHERE _id = 'a1'`)
+	if res.err != nil || res.state != 'T' || len(res.rows) != 1 || string(res.rows[0][0]) != "75" {
+		t.Fatalf("RYOW a1: %+v", res)
+	}
+	res = c1.simpleQuery(`SELECT balance FROM accounts WHERE _id = 'a3'`)
+	if res.err != nil || res.state != 'T' || len(res.rows) != 1 || string(res.rows[0][0]) != "300" {
+		t.Fatalf("RYOW a3: %+v", res)
+	}
+	// Snapshot isolation: c2 must not see c1's uncommitted writes.
+	res = c2.simpleQuery(`SELECT balance FROM accounts WHERE _id = 'a1'`)
+	if res.err != nil || res.state != 'I' || len(res.rows) != 1 || string(res.rows[0][0]) != "100" {
+		t.Fatalf("c2 before commit a1: %+v", res)
+	}
+	res = c2.simpleQuery(`SELECT balance FROM accounts WHERE _id = 'a3'`)
+	if res.err != nil || res.state != 'I' || len(res.rows) != 0 {
+		t.Fatalf("c2 before commit a3: %+v", res)
+	}
+	// COMMIT -> 'I', and c2 now sees committed writes.
+	if res := c1.simpleQuery("COMMIT"); res.err != nil || res.tag != "COMMIT" || res.state != 'I' {
+		t.Fatalf("COMMIT: %+v", res)
+	}
+	res = c2.simpleQuery(`SELECT balance FROM accounts WHERE _id = 'a1'`)
+	if res.err != nil || len(res.rows) != 1 || string(res.rows[0][0]) != "75" {
+		t.Fatalf("c2 after commit a1: %+v", res)
+	}
+	res = c2.simpleQuery(`SELECT balance FROM accounts WHERE _id = 'a3'`)
+	if res.err != nil || len(res.rows) != 1 || string(res.rows[0][0]) != "300" {
+		t.Fatalf("c2 after commit a3: %+v", res)
+	}
+
+	// 2. BEGIN -> write -> ROLLBACK -> 'I', writes discarded.
+	if res := c1.simpleQuery("BEGIN"); res.err != nil || res.state != 'T' {
+		t.Fatalf("BEGIN 2: %+v", res)
+	}
+	if res := c1.simpleQuery(`UPDATE accounts SET balance = 9999 WHERE _id = 'a1'`); res.err != nil || res.state != 'T' {
+		t.Fatalf("tx2 UPDATE: %+v", res)
+	}
+	if res := c1.simpleQuery(`INSERT INTO accounts (_id, owner, balance) VALUES ('a4', 'dave', 400)`); res.err != nil || res.state != 'T' {
+		t.Fatalf("tx2 INSERT: %+v", res)
+	}
+	if res := c1.simpleQuery("ROLLBACK"); res.err != nil || res.tag != "ROLLBACK" || res.state != 'I' {
+		t.Fatalf("ROLLBACK: %+v", res)
+	}
+	res = c1.simpleQuery(`SELECT balance FROM accounts WHERE _id = 'a1'`)
+	if res.err != nil || res.state != 'I' || len(res.rows) != 1 || string(res.rows[0][0]) != "75" {
+		t.Fatalf("a1 after ROLLBACK: %+v", res)
+	}
+	res = c1.simpleQuery(`SELECT balance FROM accounts WHERE _id = 'a4'`)
+	if res.err != nil || res.state != 'I' || len(res.rows) != 0 {
+		t.Fatalf("a4 after ROLLBACK: %+v", res)
+	}
+
+	// 3. Error inside active txn -> 'E', subsequent non-ROLLBACK fails with 25P02 until ROLLBACK resets to 'I'.
+	if res := c1.simpleQuery("BEGIN"); res.err != nil || res.state != 'T' {
+		t.Fatalf("BEGIN 3: %+v", res)
+	}
+	if res := c1.simpleQuery(`UPDATE accounts SET balance = 500 WHERE _id = 'a2'`); res.err != nil || res.state != 'T' {
+		t.Fatalf("tx3 UPDATE: %+v", res)
+	}
+	// Trigger an error (syntax error / nonexistent table).
+	if res := c1.simpleQuery(`SELECT * FROM nonexistent_table`); res.err == nil || res.state != 'E' {
+		t.Fatalf("expected error + 'E' state, got %+v", res)
+	}
+	// Subsequent queries must fail with 25P02 and remain in 'E'.
+	if res := c1.simpleQuery(`SELECT balance FROM accounts WHERE _id = 'a2'`); res.err == nil || res.err.Code != SQLStateInFailedTxn || res.state != 'E' {
+		t.Fatalf("expected 25P02 + 'E' on SELECT, got %+v", res)
+	}
+	if res := c1.simpleQuery(`BEGIN`); res.err == nil || res.err.Code != SQLStateInFailedTxn || res.state != 'E' {
+		t.Fatalf("expected 25P02 + 'E' on BEGIN, got %+v", res)
+	}
+	// ROLLBACK resets to 'I' and discards prior staged update.
+	if res := c1.simpleQuery("ROLLBACK"); res.err != nil || res.tag != "ROLLBACK" || res.state != 'I' {
+		t.Fatalf("ROLLBACK after 'E': %+v", res)
+	}
+	res = c1.simpleQuery(`SELECT balance FROM accounts WHERE _id = 'a2'`)
+	if res.err != nil || res.state != 'I' || len(res.rows) != 1 || string(res.rows[0][0]) != "200" {
+		t.Fatalf("a2 after failed-txn ROLLBACK: %+v", res)
+	}
+
+	// 4. Live optimistic write-write conflict -> collections.ErrTxnConflict mapped to SQLSTATE 40001.
+	if res := c1.simpleQuery("BEGIN"); res.err != nil || res.state != 'T' {
+		t.Fatalf("c1 BEGIN conflict: %+v", res)
+	}
+	if res := c2.simpleQuery("BEGIN"); res.err != nil || res.state != 'T' {
+		t.Fatalf("c2 BEGIN conflict: %+v", res)
+	}
+	if res := c1.simpleQuery(`UPDATE accounts SET balance = 111 WHERE _id = 'a1'`); res.err != nil || res.state != 'T' {
+		t.Fatalf("c1 UPDATE conflict: %+v", res)
+	}
+	if res := c2.simpleQuery(`UPDATE accounts SET balance = 222 WHERE _id = 'a1'`); res.err != nil || res.state != 'T' {
+		t.Fatalf("c2 UPDATE conflict: %+v", res)
+	}
+	if res := c1.simpleQuery("COMMIT"); res.err != nil || res.tag != "COMMIT" || res.state != 'I' {
+		t.Fatalf("c1 COMMIT conflict: %+v", res)
+	}
+	res = c2.simpleQuery("COMMIT")
+	if res.err == nil || res.err.Code != SQLStateSerializationFailure || res.state != 'I' {
+		t.Fatalf("c2 COMMIT conflict: expected SQLSTATE 40001 + 'I', got %+v", res)
+	}
+	// Verify c2 is cleanly recovered and sees c1's committed value.
+	res = c2.simpleQuery(`SELECT balance FROM accounts WHERE _id = 'a1'`)
+	if res.err != nil || res.state != 'I' || len(res.rows) != 1 || string(res.rows[0][0]) != "111" {
+		t.Fatalf("c2 after conflict recovery: %+v", res)
 	}
 }
 

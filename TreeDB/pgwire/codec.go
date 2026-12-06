@@ -150,6 +150,9 @@ func MapError(err error) *PGError {
 	if errors.Is(err, tdbsql.ErrUnsupportedSQL) || errors.Is(err, tdbsql.ErrTransactionsUnsupported) {
 		return &PGError{Code: SQLStateFeatureNotSupported, Message: err.Error()}
 	}
+	if errors.Is(err, collections.ErrTxnConflict) {
+		return &PGError{Code: SQLStateSerializationFailure, Message: err.Error()}
+	}
 	if errors.Is(err, collections.ErrCollectionNotFound) {
 		return &PGError{Code: SQLStateUndefinedTable, Message: err.Error()}
 	}
