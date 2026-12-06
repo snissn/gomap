@@ -148,10 +148,12 @@ func (s *Server) clusterMultiGroupChangeStreamSupported() bool {
 }
 
 func formatClusterTxnID(key mongoTxnKey) string {
-	if key.principal.Username != "" {
-		return fmt.Sprintf("%s:%x:%d", key.principal.Username, key.sessionUUID, key.txnNumber)
-	}
-	return fmt.Sprintf("%x:%d", key.sessionUUID, key.txnNumber)
+	return fmt.Sprintf("v1:%d:%s:%d:%s:%d:%x:%d",
+		len(key.principal.AuthDB), key.principal.AuthDB,
+		len(key.principal.Username), key.principal.Username,
+		key.principal.Incarnation,
+		key.sessionUUID, key.txnNumber,
+	)
 }
 
 func isClusterCommitAmbiguousError(err error) bool {

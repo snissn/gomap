@@ -2078,3 +2078,23 @@ func mustMarshalBSON(t *testing.T, doc bson.D) []byte {
 	}
 	return raw
 }
+
+func TestFormatClusterTxnID_PrincipalDisambiguation(t *testing.T) {
+	uuid := [16]byte{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16}
+	cases := []mongoTxnKey{
+		{principal: AuthUser{}, sessionUUID: uuid, txnNumber: 1},
+		{principal: AuthUser{AuthDB: "admin", Username: "alice", Incarnation: 1}, sessionUUID: uuid, txnNumber: 1},
+		{principal: AuthUser{AuthDB: "app", Username: "alice", Incarnation: 1}, sessionUUID: uuid, txnNumber: 1},
+		{principal: AuthUser{AuthDB: "admin", Username: "alice", Incarnation: 2}, sessionUUID: uuid, txnNumber: 1},
+		{principal: AuthUser{AuthDB: "a:b", Username: "c", Incarnation: 1}, sessionUUID: uuid, txnNumber: 1},
+		{principal: AuthUser{AuthDB: "a", Username: "b:c", Incarnation: 1}, sessionUUID: uuid, txnNumber: 1},
+	}
+	seen := make(map[string]int, len(cases))
+	for i, k := range cases {
+		id := formatClusterTxnID(k)
+		if prev, dup := seen[id]; dup {
+			t.Fatalf("collision between case %d and case %d: id=%q", prev, i, id)
+		}
+		seen[id] = i
+	}
+}
