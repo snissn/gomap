@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	backenddb "github.com/snissn/gomap/TreeDB/db"
 	"github.com/snissn/gomap/TreeDB/internal/memtable"
 )
 
@@ -779,6 +780,9 @@ func TestDocumentFilterTemplateV1NativeAdmissionBudgetEnforced(t *testing.T) {
 		t.Fatalf("compileDocumentFilter: %v", err)
 	}
 
+	if err := mat.nativeRead.database.JoinNativeSemanticCleanup(); err != nil && !errors.Is(err, backenddb.ErrNativeSemanticUnsupported) {
+		t.Fatalf("JoinNativeSemanticCleanup: %v", err)
+	}
 	budget, ok := mat.nativeRead.capture.NativeAllocator().(*memtable.COWBudget)
 	if !ok {
 		t.Fatalf("expected *memtable.COWBudget, got %T", mat.nativeRead.capture.NativeAllocator())
@@ -787,10 +791,25 @@ func TestDocumentFilterTemplateV1NativeAdmissionBudgetEnforced(t *testing.T) {
 	if err != nil {
 		t.Fatalf("AcquireExternal(0): %v", err)
 	}
-	avail := budget.Limits().MaxInFlightBytes - budget.Stats().ReservedBytes
-	if err := blocker.Resize(avail); err != nil {
-		blocker.Close()
-		t.Fatalf("Resize(%d): %v", avail, err)
+	var held uint64
+	for {
+		avail := budget.Limits().MaxInFlightBytes - budget.Stats().ReservedBytes
+		if avail > 0 {
+			held += avail
+			if err := blocker.Resize(held); err != nil {
+				blocker.Close()
+				t.Fatalf("Resize(%d): %v", held, err)
+			}
+		}
+		probe, probeErr := budget.AcquireExternal(0)
+		if errors.Is(probeErr, memtable.ErrCOWCapacity) {
+			break
+		}
+		if probeErr != nil {
+			blocker.Close()
+			t.Fatalf("probe AcquireExternal(0): %v", probeErr)
+		}
+		probe.Close()
 	}
 
 	var scratch []byte
