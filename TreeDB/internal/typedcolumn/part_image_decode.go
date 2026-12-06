@@ -2293,6 +2293,10 @@ func (i ColumnPartImage) DictionaryValuesAtCodes(codes map[string]int64) (map[st
 	if err := i.validateForRead(); err != nil {
 		return nil, err
 	}
+	lowCardinality, err := i.lowCardinalityColumnCardinalities()
+	if err != nil {
+		return nil, err
+	}
 	sections := i.sectionsByKind(ColumnPartImageSectionDictionaries)
 	if len(sections) == 0 {
 		return nil, fmt.Errorf("typedcolumn: missing dictionary section")
@@ -2306,15 +2310,15 @@ func (i ColumnPartImage) DictionaryValuesAtCodes(codes map[string]int64) (map[st
 	}
 	switch sections[0].Encoding {
 	case 0:
-		return lookupRawDictionarySectionValuesAtCodes(dictionaryBytes, codes)
+		return lookupRawDictionarySectionValuesAtCodes(dictionaryBytes, codes, lowCardinality)
 	case EncodingDictionaryDense:
-		return lookupDenseDictionarySectionValuesAtCodes(dictionaryBytes, codes)
+		return lookupDenseDictionarySectionValuesAtCodes(dictionaryBytes, codes, lowCardinality)
 	default:
 		return nil, fmt.Errorf("typedcolumn: dictionaries encoding=%s is unsupported", sections[0].Encoding)
 	}
 }
 
-func lookupRawDictionarySectionValuesAtCodes(dictionaryBytes []byte, codes map[string]int64) (map[string]string, error) {
+func lookupRawDictionarySectionValuesAtCodes(dictionaryBytes []byte, codes map[string]int64, lowCardinality map[string]uint32) (map[string]string, error) {
 	dec := columnPartImageDecoder{data: dictionaryBytes}
 	count, err := dec.u32()
 	if err != nil {
@@ -2347,6 +2351,7 @@ func lookupRawDictionarySectionValuesAtCodes(dictionaryBytes []byte, codes map[s
 		if uint64(entryCount) > uint64(len(data)-off)/12 {
 			return nil, fmt.Errorf("typedcolumn: dictionary entries count=%d exceeds remaining bytes=%d", entryCount, len(data)-off)
 		}
+		cardinality, isLowCard := lowCardinality[name]
 		targetCode, needed := codes[name]
 		if !needed {
 			for j := 0; j < entries; j++ {
@@ -2362,6 +2367,9 @@ func lookupRawDictionarySectionValuesAtCodes(dictionaryBytes []byte, codes map[s
 			}
 			continue
 		}
+		if isLowCard && uint64(entries) != uint64(cardinality) {
+			return nil, fmt.Errorf("typedcolumn: dictionary %s entry count %d does not match cardinality %d", name, entries, cardinality)
+		}
 		found := false
 		for j := 0; j < entries; j++ {
 			if len(data)-off < 12 {
@@ -2373,17 +2381,20 @@ func lookupRawDictionarySectionValuesAtCodes(dictionaryBytes []byte, codes map[s
 			if strLen < 0 || strLen > len(data)-off {
 				return nil, fmt.Errorf("typedcolumn: truncated dictionary value")
 			}
-			if !found && code == targetCode {
+			if code == targetCode {
+				if found {
+					return nil, fmt.Errorf("typedcolumn: duplicate dictionary code %d in %s", code, name)
+				}
 				out[name] = string(data[off : off+strLen])
 				found = true
-				if len(out) == len(codes) {
-					return out, nil
-				}
 			}
 			off += strLen
 		}
 		if !found {
 			return nil, fmt.Errorf("typedcolumn: missing dictionary value for column %s code %d", name, targetCode)
+		}
+		if len(out) == len(codes) {
+			return out, nil
 		}
 	}
 	if len(out) != len(codes) {
@@ -2396,7 +2407,7 @@ func lookupRawDictionarySectionValuesAtCodes(dictionaryBytes []byte, codes map[s
 	return out, nil
 }
 
-func lookupDenseDictionarySectionValuesAtCodes(dictionaryBytes []byte, codes map[string]int64) (map[string]string, error) {
+func lookupDenseDictionarySectionValuesAtCodes(dictionaryBytes []byte, codes map[string]int64, lowCardinality map[string]uint32) (map[string]string, error) {
 	dec := columnPartImageDecoder{data: dictionaryBytes}
 	magic, err := dec.u32()
 	if err != nil {
@@ -2439,6 +2450,7 @@ func lookupDenseDictionarySectionValuesAtCodes(dictionaryBytes []byte, codes map
 		if err != nil {
 			return nil, err
 		}
+		cardinality, isLowCard := lowCardinality[name]
 		targetCode, needed := codes[name]
 		if !needed {
 			for j := 0; j < entries; j++ {
@@ -2447,6 +2459,9 @@ func lookupDenseDictionarySectionValuesAtCodes(dictionaryBytes []byte, codes map
 				}
 			}
 			continue
+		}
+		if isLowCard && uint64(entries) != uint64(cardinality) {
+			return nil, fmt.Errorf("typedcolumn: dictionary %s entry count %d does not match cardinality %d", name, entries, cardinality)
 		}
 		if targetCode < 0 || uint64(targetCode) >= uint64(entries) {
 			return nil, fmt.Errorf("typedcolumn: dictionary %s code %d outside cardinality %d", name, targetCode, entries)

@@ -10992,11 +10992,14 @@ type typedColumnPointDictCacheEntry struct {
 // asset. It uses 2-hit admission so a one-off cold touch pays only the single-code
 // lookup, while repeated point reads against a part resolve codes in O(1).
 type typedColumnPointDictCache struct {
-	mu          sync.RWMutex
-	seenOnce    map[typedColumnPointDictCacheKey]struct{}
-	entries     map[typedColumnPointDictCacheKey]*typedColumnPointDictCacheEntry
-	order       []typedColumnPointDictCacheKey
-	approxBytes int64
+	mu                sync.RWMutex
+	seenOnce          map[typedColumnPointDictCacheKey]struct{}
+	inFlight          map[typedColumnPointDictCacheKey]struct{}
+	oversized         map[typedColumnPointDictCacheKey]struct{}
+	metadataValidated map[typedColumnPointDictCacheKey]struct{}
+	entries           map[typedColumnPointDictCacheKey]*typedColumnPointDictCacheEntry
+	order             []typedColumnPointDictCacheKey
+	approxBytes       int64
 }
 
 func (c *Collection) ensureTypedColumnPointDictCache() *typedColumnPointDictCache {
@@ -11007,11 +11010,36 @@ func (c *Collection) ensureTypedColumnPointDictCache() *typedColumnPointDictCach
 	defer c.typedColumnOneShotMu.Unlock()
 	if c.typedColumnPointDicts == nil {
 		c.typedColumnPointDicts = &typedColumnPointDictCache{
-			seenOnce: make(map[typedColumnPointDictCacheKey]struct{}, typedColumnPointDictCacheMaxEntries*2),
-			entries:  make(map[typedColumnPointDictCacheKey]*typedColumnPointDictCacheEntry, typedColumnPointDictCacheMaxEntries),
+			seenOnce:          make(map[typedColumnPointDictCacheKey]struct{}, typedColumnPointDictCacheMaxEntries*2),
+			inFlight:          make(map[typedColumnPointDictCacheKey]struct{}, typedColumnPointDictCacheMaxEntries),
+			oversized:         make(map[typedColumnPointDictCacheKey]struct{}, typedColumnPointDictCacheMaxEntries),
+			metadataValidated: make(map[typedColumnPointDictCacheKey]struct{}, typedColumnPointDictCacheMaxEntries*2),
+			entries:           make(map[typedColumnPointDictCacheKey]*typedColumnPointDictCacheEntry, typedColumnPointDictCacheMaxEntries),
 		}
 	}
 	return c.typedColumnPointDicts
+}
+
+func (dc *typedColumnPointDictCache) isMetadataValidated(key typedColumnPointDictCacheKey) bool {
+	if dc == nil {
+		return false
+	}
+	dc.mu.RLock()
+	_, ok := dc.metadataValidated[key]
+	dc.mu.RUnlock()
+	return ok
+}
+
+func (dc *typedColumnPointDictCache) markMetadataValidated(key typedColumnPointDictCacheKey) {
+	if dc == nil {
+		return
+	}
+	dc.mu.Lock()
+	if len(dc.metadataValidated) >= typedColumnPointDictCacheMaxEntries*4 {
+		clear(dc.metadataValidated)
+	}
+	dc.metadataValidated[key] = struct{}{}
+	dc.mu.Unlock()
 }
 
 func typedColumnPointDictKeyForRef(ref ColumnAssetRef) (typedColumnPointDictCacheKey, bool) {
@@ -11046,8 +11074,15 @@ func (dc *typedColumnPointDictCache) markSeenAndShouldAdmit(key typedColumnPoint
 	if _, ok := dc.entries[key]; ok {
 		return false
 	}
+	if _, busy := dc.inFlight[key]; busy {
+		return false
+	}
+	if _, over := dc.oversized[key]; over {
+		return false
+	}
 	if _, seen := dc.seenOnce[key]; seen {
 		delete(dc.seenOnce, key)
+		dc.inFlight[key] = struct{}{}
 		return true
 	}
 	if len(dc.seenOnce) >= typedColumnPointDictCacheMaxEntries*4 {
@@ -11055,6 +11090,15 @@ func (dc *typedColumnPointDictCache) markSeenAndShouldAdmit(key typedColumnPoint
 	}
 	dc.seenOnce[key] = struct{}{}
 	return false
+}
+
+func (dc *typedColumnPointDictCache) finishAdmit(key typedColumnPointDictCacheKey) {
+	if dc == nil {
+		return
+	}
+	dc.mu.Lock()
+	delete(dc.inFlight, key)
+	dc.mu.Unlock()
 }
 
 func (dc *typedColumnPointDictCache) store(key typedColumnPointDictCacheKey, valuesByCode map[string][]string) {
@@ -11068,11 +11112,18 @@ func (dc *typedColumnPointDictCache) store(key typedColumnPointDictCacheKey, val
 			approx += int64(len(s))
 		}
 	}
-	if approx <= 0 || approx > typedColumnPointDictCacheMaxBytes {
+	if approx <= 0 {
 		return
 	}
 	dc.mu.Lock()
 	defer dc.mu.Unlock()
+	if approx > typedColumnPointDictCacheMaxBytes {
+		if len(dc.oversized) >= typedColumnPointDictCacheMaxEntries*4 {
+			clear(dc.oversized)
+		}
+		dc.oversized[key] = struct{}{}
+		return
+	}
 	if _, exists := dc.entries[key]; exists {
 		return
 	}
@@ -11132,6 +11183,21 @@ func typedColumnPartPointValuesFromBytesWithDictCache(
 		return nil, true, err
 	}
 	applyTypedColumnAdapterStoredDefinitions(columns, part)
+	dictKey, hasKey := typedColumnPointDictKeyForRef(ref)
+	if !hasKey || dictCache == nil || !dictCache.isMetadataValidated(dictKey) {
+		decodedMeta, err := image.DictionariesForModes(map[string]typedcolumn.DictionaryDecodeMode{
+			typedColumnAdapterMetadataDictionary: {Forward: true},
+		})
+		if err != nil {
+			return nil, true, err
+		}
+		if err := validateTypedColumnAdapterMetadata(decodedMeta.Forward, columns); err != nil {
+			return nil, true, err
+		}
+		if hasKey && dictCache != nil {
+			dictCache.markMetadataValidated(dictKey)
+		}
+	}
 	if selected != nil && len(selected) != len(columns) {
 		return nil, true, fmt.Errorf("collections: typed-column point reconstruction projection columns=%d want %d", len(selected), len(columns))
 	}
@@ -11274,7 +11340,6 @@ func typedColumnPartPointValuesFromBytesWithDictCache(
 	}
 
 	if len(dictCodes) > 0 {
-		dictKey, hasKey := typedColumnPointDictKeyForRef(ref)
 		var cached *typedColumnPointDictCacheEntry
 		if hasKey && dictCache != nil {
 			cached = dictCache.lookup(dictKey)
@@ -11306,8 +11371,12 @@ func typedColumnPartPointValuesFromBytesWithDictCache(
 					modes[col.Definition.Name] = typedcolumn.DictionaryDecodeMode{ValuesByCode: true}
 				}
 			}
-			if decodedDicts, err := image.DictionariesForModes(modes); err == nil && len(decodedDicts.ValuesByCode) > 0 {
+			decodedDicts, err := image.DictionariesForModes(modes)
+			if err == nil && len(decodedDicts.ValuesByCode) > 0 {
 				dictCache.store(dictKey, decodedDicts.ValuesByCode)
+			}
+			dictCache.finishAdmit(dictKey)
+			if err == nil && len(decodedDicts.ValuesByCode) > 0 {
 				allResolved := true
 				for _, idx := range dictIndices {
 					col := columns[idx]
@@ -11368,37 +11437,11 @@ func findTypedColumnPartRowByPrimaryID(
 ) (int, error) {
 	target := int64(primaryID)
 	var ids []int64
+	foundRow := -1
 
-	// Fast path 1: identity check (when part is in primary-ID order, primaryID == partRow).
-	checkedBlock := findTypedColumnBlockForRow(primaryCol.Blocks, primaryID)
-	if checkedBlock >= 0 {
-		block := primaryCol.Blocks[checkedBlock]
-		if !block.Granule.HasMinMax || (target >= block.Granule.Min && target <= block.Granule.Max) {
-			var err error
-			ids, err = reader.DecodeInt64Into(ids[:0], block.Granule)
-			if err != nil {
-				return -1, err
-			}
-			if len(ids) != block.Descriptor.RowCount {
-				return -1, fmt.Errorf("collections: typed-column primary-id block %d decoded rows=%d want %d", checkedBlock, len(ids), block.Descriptor.RowCount)
-			}
-			local := primaryID - block.Descriptor.FirstRow
-			if local >= 0 && local < len(ids) && ids[local] == target {
-				return primaryID, nil
-			}
-			for i, v := range ids {
-				if v == target {
-					return block.Descriptor.FirstRow + i, nil
-				}
-			}
-		}
-	}
-
-	// Fast path 2: sorted/reordered part — prune granules by min/max and decode only matching blocks.
+	// Scan only blocks whose [Min, Max] range can contain target, rejecting any
+	// duplicate primary_id identically to the full-part locator builder.
 	for blockIdx, block := range primaryCol.Blocks {
-		if blockIdx == checkedBlock {
-			continue
-		}
 		if block.Granule.HasMinMax && (target < block.Granule.Min || target > block.Granule.Max) {
 			continue
 		}
@@ -11416,10 +11459,15 @@ func findTypedColumnPartRowByPrimaryID(
 				if partRow < 0 || partRow >= totalRows {
 					return -1, fmt.Errorf("collections: typed-column primary-id=%d mapped to out-of-range row=%d", primaryID, partRow)
 				}
-				return partRow, nil
+				if foundRow >= 0 {
+					return -1, fmt.Errorf("collections: typed-column reconstruction duplicate primary_id=%d", primaryID)
+				}
+				foundRow = partRow
 			}
 		}
 	}
-
+	if foundRow >= 0 {
+		return foundRow, nil
+	}
 	return -1, fmt.Errorf("collections: typed-column reconstruction missing primary_id=%d", primaryID)
 }
