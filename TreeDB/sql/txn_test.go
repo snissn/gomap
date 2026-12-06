@@ -736,6 +736,11 @@ func TestSQLTxn_CountDistinctMemoryBudgetEnforced(t *testing.T) {
 	if err := tx.QueryRow(`SELECT COUNT(DISTINCT s) FROM bigvals`).Scan(&cnt); err == nil {
 		t.Fatalf("COUNT(DISTINCT s) expected ErrMemoryLimitExceeded, got count=%d", cnt)
 	}
+	// Group-by on large string keys must also charge retained key bytes against maxMem.
+	var grp string
+	if err := tx.QueryRow(`SELECT s, COUNT(*) FROM bigvals GROUP BY s`).Scan(&grp, &cnt); err == nil {
+		t.Fatalf("GROUP BY large string expected ErrMemoryLimitExceeded, got (%q, %d)", grp, cnt)
+	}
 }
 
 func TestSQLTxn_UnorderedLimitStopsEarly(t *testing.T) {

@@ -1259,24 +1259,52 @@ func (a *txAggAccum) add(v query.Value, memUsed *int64, maxMem int64) error {
 			return nil
 		}
 		if !a.hasVal {
+			owned := query.CloneValueOwned(v)
+			if memUsed != nil {
+				*memUsed += query.ValueApproxBytes(owned)
+				if maxMem > 0 && *memUsed > maxMem {
+					return query.ErrMemoryLimitExceeded
+				}
+			}
 			a.hasVal = true
-			a.best = query.CloneValueOwned(v)
+			a.best = owned
 			return nil
 		}
 		if cmp, ok := query.CompareValues(v, a.best, query.NullSemanticsSQL); ok && cmp < 0 {
-			a.best = query.CloneValueOwned(v)
+			owned := query.CloneValueOwned(v)
+			if memUsed != nil {
+				*memUsed += query.ValueApproxBytes(owned) - query.ValueApproxBytes(a.best)
+				if maxMem > 0 && *memUsed > maxMem {
+					return query.ErrMemoryLimitExceeded
+				}
+			}
+			a.best = owned
 		}
 	case query.AggMax:
 		if v.IsNullOrMissing() {
 			return nil
 		}
 		if !a.hasVal {
+			owned := query.CloneValueOwned(v)
+			if memUsed != nil {
+				*memUsed += query.ValueApproxBytes(owned)
+				if maxMem > 0 && *memUsed > maxMem {
+					return query.ErrMemoryLimitExceeded
+				}
+			}
 			a.hasVal = true
-			a.best = query.CloneValueOwned(v)
+			a.best = owned
 			return nil
 		}
 		if cmp, ok := query.CompareValues(v, a.best, query.NullSemanticsSQL); ok && cmp > 0 {
-			a.best = query.CloneValueOwned(v)
+			owned := query.CloneValueOwned(v)
+			if memUsed != nil {
+				*memUsed += query.ValueApproxBytes(owned) - query.ValueApproxBytes(a.best)
+				if maxMem > 0 && *memUsed > maxMem {
+					return query.ErrMemoryLimitExceeded
+				}
+			}
+			a.best = owned
 		}
 	}
 	return nil
@@ -1514,13 +1542,17 @@ func executeGroupedSelectInTx(
 			}
 		}
 		if gs == nil {
-			gs = newGroup(keyBuf)
-			buckets[h] = append(buckets[h], len(groups))
-			groups = append(groups, gs)
-			memUsed += 128 + int64(len(gb.Keys)+len(gb.Aggs))*32
+			groupBytes := int64(128) + int64(len(gb.Keys)+len(gb.Aggs))*32
+			for _, kv := range keyBuf {
+				groupBytes += query.ValueApproxBytes(kv)
+			}
+			memUsed += groupBytes
 			if maxMem > 0 && memUsed > maxMem {
 				return false, query.ErrMemoryLimitExceeded
 			}
+			gs = newGroup(keyBuf)
+			buckets[h] = append(buckets[h], len(groups))
+			groups = append(groups, gs)
 		}
 		for i, ag := range gb.Aggs {
 			if ag.Op == query.AggCountStar {
