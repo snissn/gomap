@@ -357,7 +357,12 @@ func validateTrustedFloat32ProjectionRetainedJSONWithOwnership(ids [][]byte, pro
 			return nil, fmt.Errorf("collections: validated float32 projection retained JSON row %d must be a valid JSON object", row)
 		}
 		rowID := string(ids[row])
-		if rawID, valType, _, err := jsonparser.Get(trimmed, "id"); err == nil && valType == jsonparser.String {
+		rawID, valType, _, err := jsonparser.Get(trimmed, "id")
+		if err != nil {
+			return nil, fmt.Errorf("collections: validated float32 projection retained JSON row %d id: %w", row, err)
+		}
+		switch valType {
+		case jsonparser.String:
 			id, serr := jsonparser.ParseString(rawID)
 			if serr != nil {
 				return nil, fmt.Errorf("collections: validated float32 projection retained JSON row %d id: %w", row, serr)
@@ -365,8 +370,10 @@ func validateTrustedFloat32ProjectionRetainedJSONWithOwnership(ids [][]byte, pro
 			if id != rowID {
 				return nil, fmt.Errorf("collections: validated float32 projection retained JSON row %d id=%q want %q", row, id, ids[row])
 			}
-		} else if err != nil && err != jsonparser.KeyPathNotFoundError {
-			return nil, fmt.Errorf("collections: validated float32 projection retained JSON row %d id: %w", row, err)
+		case jsonparser.Number:
+			// Allow numeric JSON "id" (e.g. int4/int8 primary keys with binary-encoded ids[row]).
+		default:
+			return nil, fmt.Errorf("collections: validated float32 projection retained JSON row %d id must be a string or number", row)
 		}
 		if _, exists := seenIDs[rowID]; exists {
 			return nil, fmt.Errorf("collections: validated float32 projection retained JSON duplicate id at row %d", row)

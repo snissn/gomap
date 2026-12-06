@@ -94,3 +94,59 @@ func TestVectorValidatedFloat32ProjectionPreFlushBufferedRead(t *testing.T) {
 		}
 	}
 }
+
+func TestVectorValidatedFloat32ProjectionFallbackNonPrimaryIDColumn(t *testing.T) {
+	dir := t.TempDir()
+	owner, err := openFDWOwner(dir)
+	if err != nil {
+		t.Fatalf("openFDWOwner: %v", err)
+	}
+	defer func() { _ = owner.Close() }()
+
+	const dim = 4
+	spec := fdwTableSpec{
+		Store:        "vec_non_pk_id_test",
+		Engine:       wireEngineVector,
+		PKIdx:        0,
+		VectorCol:    "emb",
+		VectorDim:    dim,
+		VectorMetric: "cosine",
+		Columns: []fdwColumnSpec{
+			{Name: "pk", Type: colTypeInt8, NotNull: true},
+			{Name: "id", Type: colTypeText, NotNull: true},
+			{Name: "emb", Type: colTypeFloat4Array, NotNull: true},
+		},
+	}
+	entry, _, err := owner.openOrCreateCollection(spec, false)
+	if err != nil {
+		t.Fatalf("openOrCreateCollection: %v", err)
+	}
+	if entry.useValidatedFloat32Proj {
+		t.Fatalf("expected non-primary id text column schema to fall back from useValidatedFloat32Proj")
+	}
+
+	pk, _ := encodePKBytes(colTypeInt8, collCell{i64: 42})
+	ops := []stagedMutOp{{
+		cells: []collCell{
+			{i64: 42},
+			{str: "ordinary-label-not-matching-pk"},
+			{vec: []float32{1, 0, 0, 0}},
+		},
+	}}
+	if err := insertCellsBatch(entry, [][]byte{pk}, ops); err != nil {
+		t.Fatalf("insertCellsBatch fallback failed: %v", err)
+	}
+	raw, err := entry.col.Get(pk)
+	if err != nil || raw == nil {
+		t.Fatalf("Get(42): raw=%v err=%v", raw != nil, err)
+	}
+	cs := newCollSession(owner)
+	defer cs.abort()
+	cells, err := cs.decodeStoredDocumentForEntry(entry, raw)
+	if err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if cells[1].str != "ordinary-label-not-matching-pk" || len(cells[2].vec) != dim {
+		t.Fatalf("unexpected decoded row: id=%q vecLen=%d", cells[1].str, len(cells[2].vec))
+	}
+}

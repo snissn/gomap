@@ -1272,7 +1272,12 @@ func (o *fdwOwner) buildCollEntryLocked(spec fdwTableSpec, col *collections.Coll
 		cfg := meta.Options.ColumnStore
 		csCol := cfg.Columns[0]
 		vIdx := meta.VectorIndexes[0]
-		retainedOK := cfg.RetainedPayload == collections.ColumnRetainedPayloadNonColumn &&
+		pkOK := int(spec.PKIdx) < len(spec.Columns) &&
+			spec.Columns[spec.PKIdx].Name == "id" &&
+			(spec.Columns[spec.PKIdx].Type == colTypeInt8 ||
+				spec.Columns[spec.PKIdx].Type == colTypeInt4 ||
+				spec.Columns[spec.PKIdx].Type == colTypeText)
+		retainedOK := pkOK && cfg.RetainedPayload == collections.ColumnRetainedPayloadNonColumn &&
 			cfg.RetainedPayloadEncoding == collections.ColumnRetainedPayloadEncodingJSON
 		for _, idx := range meta.Indexes {
 			if idx.Field == spec.VectorCol {
@@ -5750,8 +5755,9 @@ func insertCellsBatch(entry *collEntry, ids [][]byte, ops []stagedMutOp) error {
 		wantDim := entry.vecColDims
 		canFast := true
 		vecs := make([][]float32, len(ops))
+		pkIdx := int(entry.spec.PKIdx)
 		for k, op := range ops {
-			if vecIdx >= len(op.cells) {
+			if vecIdx >= len(op.cells) || pkIdx >= len(op.cells) || op.cells[pkIdx].isNull {
 				canFast = false
 				break
 			}
