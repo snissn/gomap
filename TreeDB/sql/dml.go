@@ -51,6 +51,11 @@ func ExecInsert(
 		return 0, err
 	}
 	defer acquireTableReadLock(mgr, stmt.Table)()
+	if _, isView, err := lookupView(ctx, mgr, stmt.Table); err != nil {
+		return 0, err
+	} else if isView {
+		return 0, fmt.Errorf("%w: cannot INSERT into view %q", ErrUnsupportedSQL, stmt.Table)
+	}
 	col, err := openOrAutoCreateCollection(mgr, stmt.Table, defaultFormat)
 	if err != nil {
 		return 0, err

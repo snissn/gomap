@@ -2628,4 +2628,25 @@ func TestSQLDialect_Round7Regressions(t *testing.T) {
 	if _, err := db.Query(`SELECT id FROM t_corr_derived WHERE EXISTS (SELECT 1 FROM u_corr_case a JOIN u_corr_case b ON b.id = t_corr_derived.id)`); !errors.Is(err, tdbsql.ErrUnsupportedSQL) {
 		t.Fatalf("correlated EXISTS in JOIN ON: expected ErrUnsupportedSQL, got %v", err)
 	}
+
+	// Round 12: INSERT into a persisted view with WithDefaultFormat enabled must fail closed
+	// and must not auto-create a physical collection shadowing the view.
+	dbAuto := tdbsql.OpenDB(mgr, tdbsql.WithDefaultFormat(collections.DocumentFormatJSON))
+	defer func() { _ = dbAuto.Close() }()
+	if _, err := dbAuto.Exec(`CREATE VIEW v_insert_guard AS SELECT id FROM t_corr_derived`); err != nil {
+		t.Fatalf("CREATE VIEW v_insert_guard: %v", err)
+	}
+	if _, err := dbAuto.Exec(`INSERT INTO v_insert_guard (_id, doc) VALUES ('k1', '{"id":99}')`); !errors.Is(err, tdbsql.ErrUnsupportedSQL) {
+		t.Fatalf("INSERT INTO view with WithDefaultFormat: expected ErrUnsupportedSQL, got %v", err)
+	}
+	if _, err := mgr.OpenCollection("v_insert_guard"); !errors.Is(err, collections.ErrCollectionNotFound) {
+		t.Fatalf("expected no physical collection shadowing view, got err=%v", err)
+	}
+	var viewCount int64
+	if err := dbAuto.QueryRow(`SELECT COUNT(*) FROM v_insert_guard`).Scan(&viewCount); err != nil {
+		t.Fatalf("SELECT COUNT(*) FROM v_insert_guard: %v", err)
+	}
+	if viewCount != 2 {
+		t.Fatalf("SELECT COUNT(*) FROM v_insert_guard got %d, want 2", viewCount)
+	}
 }
