@@ -13,7 +13,7 @@ import (
 func TestTypedGraphHybridSelectedOwnerSurvivesConcurrentPublication4767(t *testing.T) {
 	requireTypedGraphPublicServingTest(t)
 	meta := typedMinimaCollectionMeta()
-	meta.VectorIndexes[0].QuantizedIndexes = []QuantizedVectorIndexDefinition{{Name: "embedding.scalar_u8.legacy"}}
+	meta.VectorIndexes[0].QuantizedIndexes = []QuantizedVectorIndexDefinition{{Name: "embedding.scalar_u8.legacy", ScalarU8Calibration: &ScalarU8CalibrationConfig{Mode: ScalarU8CalibrationModeLegacy}}}
 	_, db, col := openTypedMinimaCollectionMeta(t, meta)
 	defer db.Close()
 	ids := [][]byte{[]byte("a"), []byte("b"), []byte("c")}
@@ -137,7 +137,7 @@ func TestTypedGraphHybridSelectedOwnerSurvivesConcurrentPublication4767(t *testi
 func TestTypedGraphHybridScalarStrategiesPreserveSourceCandidates4767(t *testing.T) {
 	requireTypedGraphPublicServingTest(t)
 	meta := typedMinimaCollectionMeta()
-	meta.VectorIndexes[0].QuantizedIndexes = []QuantizedVectorIndexDefinition{{Name: "embedding.scalar_u8.legacy"}}
+	meta.VectorIndexes[0].QuantizedIndexes = []QuantizedVectorIndexDefinition{{Name: "embedding.scalar_u8.legacy", ScalarU8Calibration: &ScalarU8CalibrationConfig{Mode: ScalarU8CalibrationModeLegacy}}}
 	_, db, col := openTypedMinimaCollectionMeta(t, meta)
 	defer db.Close()
 	ids := [][]byte{[]byte("nearest-denied"), []byte("farther-allowed")}

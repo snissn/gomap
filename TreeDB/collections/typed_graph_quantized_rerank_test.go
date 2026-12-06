@@ -149,7 +149,7 @@ func TestTypedGraphQuantizedRerankLegacyScalarU8DefinitionRejectsOutOfScopePlane
 func TestTypedGraphPublicScalarU8QuantizedRerank(t *testing.T) {
 	requireTypedGraphPublicServingTest(t)
 	meta := typedMinimaCollectionMeta()
-	meta.VectorIndexes[0].QuantizedIndexes = []QuantizedVectorIndexDefinition{{Name: "embedding.scalar_u8.legacy"}}
+	meta.VectorIndexes[0].QuantizedIndexes = []QuantizedVectorIndexDefinition{{Name: "embedding.scalar_u8.legacy", ScalarU8Calibration: &ScalarU8CalibrationConfig{Mode: ScalarU8CalibrationModeLegacy}}}
 	_, db, col := openTypedMinimaCollectionMeta(t, meta)
 	defer db.Close()
 
@@ -296,7 +296,7 @@ func TestTypedGraphPublicScalarU8QuantizedRerankBudgetAdmission(t *testing.T) {
 	setup := func(t *testing.T, searchCandidates int) (*Collection, func()) {
 		t.Helper()
 		meta := typedMinimaCollectionMeta()
-		meta.VectorIndexes[0].QuantizedIndexes = []QuantizedVectorIndexDefinition{{Name: "embedding.scalar_u8.legacy"}}
+		meta.VectorIndexes[0].QuantizedIndexes = []QuantizedVectorIndexDefinition{{Name: "embedding.scalar_u8.legacy", ScalarU8Calibration: &ScalarU8CalibrationConfig{Mode: ScalarU8CalibrationModeLegacy}}}
 		_, db, col := openTypedMinimaCollectionMeta(t, meta)
 		ids := [][]byte{[]byte("a"), []byte("b"), []byte("c")}
 		retained := [][]byte{[]byte(`{"id":"a"}`), []byte(`{"id":"b"}`), []byte(`{"id":"c"}`)}
@@ -464,7 +464,7 @@ func TestTypedGraphPublicScalarU8QuantizedRerankZeroBaseAssetValidation(t *testi
 	setup := func(t *testing.T) fixture {
 		t.Helper()
 		meta := typedMinimaCollectionMeta()
-		meta.VectorIndexes[0].QuantizedIndexes = []QuantizedVectorIndexDefinition{{Name: "embedding.scalar_u8.legacy"}}
+		meta.VectorIndexes[0].QuantizedIndexes = []QuantizedVectorIndexDefinition{{Name: "embedding.scalar_u8.legacy", ScalarU8Calibration: &ScalarU8CalibrationConfig{Mode: ScalarU8CalibrationModeLegacy}}}
 		_, db, col := openTypedMinimaCollectionMeta(t, meta)
 		if _, err := col.RebuildVectorIndex("embedding_graph"); err != nil {
 			_ = db.Close()
@@ -662,7 +662,7 @@ func TestTypedGraphPublicScalarU8QuantizedRerankFilterBoundary(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			meta := typedMinimaCollectionMeta()
 			meta.VectorIndexes[0].M = 16
-			meta.VectorIndexes[0].QuantizedIndexes = []QuantizedVectorIndexDefinition{{Name: "embedding.scalar_u8.legacy"}}
+			meta.VectorIndexes[0].QuantizedIndexes = []QuantizedVectorIndexDefinition{{Name: "embedding.scalar_u8.legacy", ScalarU8Calibration: &ScalarU8CalibrationConfig{Mode: ScalarU8CalibrationModeLegacy}}}
 			if tc.normalized {
 				meta.VectorIndexes[0].Representation = VectorIndexRepresentationCosineNormalizedF32V1
 			}
@@ -785,7 +785,7 @@ func TestTypedGraphPublicScalarU8QuantizedRerankLiveSuffixAndRebuild(t *testing.
 	closer := []float32{0.9, 0.1, 0, 0, 0, 0, 0, 0}
 	farther := []float32{0, 1, 0, 0, 0, 0, 0, 0}
 	meta := typedMinimaCollectionMeta()
-	meta.VectorIndexes[0].QuantizedIndexes = []QuantizedVectorIndexDefinition{{Name: "embedding.scalar_u8.legacy"}}
+	meta.VectorIndexes[0].QuantizedIndexes = []QuantizedVectorIndexDefinition{{Name: "embedding.scalar_u8.legacy", ScalarU8Calibration: &ScalarU8CalibrationConfig{Mode: ScalarU8CalibrationModeLegacy}}}
 	_, db, col := openTypedMinimaCollectionMeta(t, meta)
 	defer db.Close()
 	ids := [][]byte{[]byte("closer"), []byte("farther"), []byte("replaced")}
@@ -941,7 +941,7 @@ func TestTypedGraphPublicScalarU8QuantizedRerankReopen(t *testing.T) {
 	requireTypedGraphPublicServingTest(t)
 	dir, db, col := openTypedMinimaCollectionMeta(t, func() CollectionMeta {
 		meta := typedMinimaCollectionMeta()
-		meta.VectorIndexes[0].QuantizedIndexes = []QuantizedVectorIndexDefinition{{Name: "embedding.scalar_u8.legacy"}}
+		meta.VectorIndexes[0].QuantizedIndexes = []QuantizedVectorIndexDefinition{{Name: "embedding.scalar_u8.legacy", ScalarU8Calibration: &ScalarU8CalibrationConfig{Mode: ScalarU8CalibrationModeLegacy}}}
 		return meta
 	}())
 	query := []float32{1, 0, 0, 0, 0, 0, 0, 0}

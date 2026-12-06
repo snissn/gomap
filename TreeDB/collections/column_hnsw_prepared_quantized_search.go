@@ -249,7 +249,7 @@ func (r *columnVectorGraphPhysicalRowReader) SearchCosineScalarU8PreparedTravers
 	}
 	var results []columnVectorGraphNativeSearchResult
 	var stats columnVectorGraphNativeSearchStats
-	if columnHNSWPreparedScalarU8RawDotTraversalEnabled && r.def.Metric == VectorMetricCosine {
+	if columnHNSWPreparedScalarU8RawDotTraversalEnabled && scorer.alphaLookup == nil && r.def.Metric == VectorMetricCosine {
 		results, stats, err = pack.searchCosinePreparedRawDotTraversal(query, packOpts, scratch, &scratch.preparedScalarU8Plane)
 	} else {
 		results, stats, err = pack.searchCosinePreparedScorePlane(query, packOpts, scratch, &scratch.preparedScalarU8Plane)

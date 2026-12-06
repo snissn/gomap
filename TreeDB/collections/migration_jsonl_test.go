@@ -1071,3 +1071,72 @@ func TestMigrationJSONL_NonObjectJSONValues(t *testing.T) {
 		}
 	}
 }
+
+func TestImportJSONLPreservesLegacyScalarU8WhenOmitted(t *testing.T) {
+	// Export a legacy scalar_u8 collection and strip scalar_u8_calibration from
+	// the serialized JSONL to simulate an export produced before per_granule_alpha
+	// became the default for newly declared scalar_u8 indexes.
+	_, srcDB, _, _ := openColumnGraphLegacyQuantizedGuardrailTestCollection1926(t, nil)
+	defer func() { _ = srcDB.Close() }()
+	srcMgr := NewCollectionManager(srcDB)
+	var legacyBuf bytes.Buffer
+	if _, err := ExportManagerJSONL(srcMgr, &legacyBuf, ExportJSONLOptions{}); err != nil {
+		t.Fatalf("ExportManagerJSONL legacy: %v", err)
+	}
+	lines := strings.Split(strings.TrimSuffix(legacyBuf.String(), "\n"), "\n")
+	if len(lines) != 3 {
+		t.Fatalf("expected 3 JSONL lines (header, collection, trailer), got %d", len(lines))
+	}
+	colLine := strings.Replace(lines[1], `,"scalar_u8_calibration":{"mode":"legacy","alpha_policy":{}}`, "", 1)
+	if colLine == lines[1] {
+		t.Fatalf("expected legacy calibration field in exported JSONL: %s", lines[1])
+	}
+	h := sha256.New()
+	h.Write([]byte(colLine + "\n"))
+	trailer := fmt.Sprintf(`{"type":"trailer","collections":1,"documents":0,"sha256":"%s"}`, hex.EncodeToString(h.Sum(nil)))
+	historicalJSONL := strings.Join([]string{lines[0], colLine, trailer}, "\n") + "\n"
+
+	// Importing a pre-default JSONL export into a fresh DB must preserve legacy v1.
+	dstDB := openMigrationCommandWALTestDBAt(t, t.TempDir())
+	dstMgr := NewCollectionManager(dstDB)
+	if _, err := ImportManagerJSONL(dstMgr, strings.NewReader(historicalJSONL), ImportJSONLOptions{}); err != nil {
+		t.Fatalf("ImportManagerJSONL fresh: %v", err)
+	}
+	dstCol, err := dstMgr.OpenCollection("docs")
+	if err != nil {
+		t.Fatalf("OpenCollection fresh: %v", err)
+	}
+	gotCal := dstCol.Meta().VectorIndexes[0].QuantizedIndexes[0].ScalarU8Calibration
+	if gotCal == nil || gotCal.Mode != ScalarU8CalibrationModeLegacy {
+		t.Fatalf("imported historical scalar_u8_calibration=%+v want legacy", gotCal)
+	}
+
+	// Re-importing the same historical export into the existing legacy collection
+	// must pass schema compatibility checks.
+	if _, err := ImportManagerJSONL(dstMgr, strings.NewReader(historicalJSONL), ImportJSONLOptions{}); err != nil {
+		t.Fatalf("ImportManagerJSONL existing legacy: %v", err)
+	}
+
+	// Exporting and importing a newly declared default scalar_u8 collection must
+	// retain per_granule_alpha.
+	_, newSrcDB, _, _ := openColumnGraphQuantizedGuardrailTestCollection1926(t, nil)
+	defer func() { _ = newSrcDB.Close() }()
+	newSrcMgr := NewCollectionManager(newSrcDB)
+	var defaultBuf bytes.Buffer
+	if _, err := ExportManagerJSONL(newSrcMgr, &defaultBuf, ExportJSONLOptions{}); err != nil {
+		t.Fatalf("ExportManagerJSONL default: %v", err)
+	}
+	newDstDB := openMigrationCommandWALTestDBAt(t, t.TempDir())
+	newDstMgr := NewCollectionManager(newDstDB)
+	if _, err := ImportManagerJSONL(newDstMgr, bytes.NewReader(defaultBuf.Bytes()), ImportJSONLOptions{}); err != nil {
+		t.Fatalf("ImportManagerJSONL default: %v", err)
+	}
+	newDstCol, err := newDstMgr.OpenCollection("docs")
+	if err != nil {
+		t.Fatalf("OpenCollection default: %v", err)
+	}
+	gotDefaultCal := newDstCol.Meta().VectorIndexes[0].QuantizedIndexes[0].ScalarU8Calibration
+	if gotDefaultCal == nil || gotDefaultCal.Mode != ScalarU8CalibrationModePerGranuleAlpha {
+		t.Fatalf("imported default scalar_u8_calibration=%+v want per_granule_alpha", gotDefaultCal)
+	}
+}

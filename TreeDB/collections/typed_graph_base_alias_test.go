@@ -311,6 +311,7 @@ func assertTypedGraphSelectedMetadataInventory(t *testing.T, assets []columnVect
 		want[columnVectorIndexStateAssetRoleRowRefs] = 1
 		if quantized > 0 {
 			want[columnVectorIndexStateAssetRoleQuantizedCodes] = quantized
+			want[columnVectorIndexStateAssetRoleQuantizedAlpha] = quantized
 		}
 	}
 	got := make(map[string]int)

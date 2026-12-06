@@ -1260,6 +1260,7 @@ func importJSONL(mgr *CollectionManager, r io.Reader, opts ImportJSONLOptions, s
 				return stats, fmt.Errorf("collections: JSONL line %d collection %q: %w", lineNum, colName, err)
 			}
 			meta := sanitizeCollectionMetaForMigration(rec.Meta)
+			preserveLegacyScalarU8CalibrationOnMeta(&meta)
 			effectiveFormat := selectEffectiveImportFormat(colName, meta, targetFmt, overrides, preserveBSON, preserveTypedStorage)
 			meta.Options.DocumentFormat = canonicalCollectionOptionDocumentFormatForEngine(engine, effectiveFormat)
 			if meta.Options.ColumnStore != nil && meta.Options.ColumnStore.Enabled && meta.Options.ColumnStore.RetainedPayload == ColumnRetainedPayloadFull {

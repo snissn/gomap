@@ -333,7 +333,7 @@ func TestTypedMetadataVectorDocumentIdentity4769(t *testing.T) {
 func TestTypedMetadataNormalizedColdFoldRaceAndGC4769(t *testing.T) {
 	requireTypedGraphPublicServingTest(t)
 	meta := cosineNormalizedF32V1TestMeta()
-	meta.VectorIndexes[0].QuantizedIndexes = []QuantizedVectorIndexDefinition{{Name: "embedding.scalar_u8.legacy"}}
+	meta.VectorIndexes[0].QuantizedIndexes = []QuantizedVectorIndexDefinition{{Name: "embedding.scalar_u8.legacy", ScalarU8Calibration: &ScalarU8CalibrationConfig{Mode: ScalarU8CalibrationModeLegacy}}}
 	dir, db, col, ids := seedTypedMetadataWithMeta4769(t, 8, 8, meta)
 	defer func() { db.Close() }()
 	ctx := context.Background()

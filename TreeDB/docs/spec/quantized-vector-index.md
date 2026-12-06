@@ -48,12 +48,10 @@ to `codec="scalar_u8"` and `version=1`; they also accept explicit
 `codec="rabitq_1bit_fastscan", version=1`, and
 `codec="brq_1bit", version=1` declarations.
 
-`scalar_u8` declarations may also carry `scalar_u8_calibration`. Omitted config
-preserves the legacy scalar_u8 v1 contract and remains the default for new
-`scalar_u8` declarations after the #2845 no-promote gate. Explicit legacy config
-is `{"mode":"legacy"}` and is behaviorally identical to omission. Persisted
-collection metadata for these semantics uses collection metadata version `5`.
-The explicit per-existing-granule alpha opt-in contract is:
+`scalar_u8` declarations may also carry `scalar_u8_calibration`. Omitted or
+empty `scalar_u8_calibration` on new `scalar_u8` declarations defaults to
+per-granule `max_abs` calibration (promoted following the #6532 / #6543
+bare-metal codec bake-off and outlier-embedding study):
 
 ```json
 {
@@ -62,6 +60,11 @@ The explicit per-existing-granule alpha opt-in contract is:
   "alpha_policy": { "name": "max_abs" }
 }
 ```
+
+Explicit legacy config is `{"mode":"legacy"}` and preserves the legacy
+`scalar_u8` v1 single-scale contract (used for backward compatibility and the
+private typed dense quantized rerank seam). Persisted collection metadata for
+these semantics uses collection metadata version `5`.
 
 The only grouping source in this contract is `storage_layout_granule`: builders
 must use existing disk-local storage/layout granules or row groups exposed by the
@@ -95,6 +98,17 @@ No-document buffered serving is available through both lower-level
 `QuantizedIndexName` select an explicit quantized mode; document materialization,
 projections, filters, and benchmark-debug stats remain outside this buffered
 collection route.
+
+### Recommended Codec Tiers (Based on Bare-Metal Bake-Off #6532 / #6543)
+
+| Tier | Codec | Score-Plane Size vs FP32 | Best Fit |
+| --- | --- | ---: | --- |
+| **Exact Base (default)** | `fp32` (`exact`) | `1.00×` | Authoritative exact scores; zero quantization approximation. |
+| **Default Quantized Plane** | `scalar_u8` (`per_granule_alpha`, `max_abs`) | `~3.8–4.0×` smaller | Best general-purpose speed/recall/memory balance (`2.3×–3.6×` higher 8T QPS than `fp32`, strong `quantized_only` recall, and `fp32`-parity with `quantized_rerank` on both Gaussian and heavy-tailed outlier embeddings). |
+| **Near-Exact Without Rerank** | `float16` (`fp16`) / `bfloat16` (`bf16`) | `~2.0×` smaller | Drop-in ~2× memory reduction with near-exact precision without rerank (`<0.002` Recall@10 delta in bare-metal benchmarks, including heavy-tailed outlier embeddings) and `1.5×–1.8×` higher throughput than `fp32`. |
+| **Wide Dynamic Range (1-Byte)** | `fp8_e4m3` (`fp8`) | `~3.7–3.9×` smaller | Extreme-outlier / wide-dynamic-range embeddings where a 4-bit exponent preserves outlier channels with zero `inv_norm` reads; pair with `quantized_rerank` for `fp32`-parity recall. |
+| **High Compression (4-Bit)** | `sq4` | `~6.7–7.8×` smaller | Memory-constrained workloads paired with `quantized_rerank`. |
+| **Extreme Compression (1-Bit)** | `rabitq_1bit`, `rabitq_1bit_fastscan`, `brq_1bit` | `~16–21×` smaller | Very large high-dimensional (`>=768D`) memory-bound corpora paired with larger `quantized_rerank` budgets (`>=128–256`). |
 
 ### Private typed filtered scalar-u8 candidate collection (#4684)
 
@@ -471,8 +485,12 @@ The #2845 per-granule-alpha scalar_u8 gate recorded a latest-main count=10 10k x
 matrix in `scalar-u8-alpha-default-gate-2845.md`. Alpha improved the production
 gate collection recall from 81.25% to 100% on that fixture and kept hot rows at
 `0 B/op`, `0 allocs/op`, but collection buffered runtime regressed on several
-rows. Therefore omitted `scalar_u8_calibration` remains legacy, and
-per-granule-alpha remains explicit opt-in.
+rows at the time. That historical no-promote conclusion has since been superseded
+by the default promotion: omitted `scalar_u8_calibration` on newly declared
+`scalar_u8` indexes now defaults to `per_granule_alpha` (`max_abs`), while
+`{"mode":"legacy"}` is the explicit legacy path (and persisted metadata or
+historical JSONL imports that omit `scalar_u8_calibration` retain legacy v1
+identity).
 
 ## Acceleration and future work boundaries
 

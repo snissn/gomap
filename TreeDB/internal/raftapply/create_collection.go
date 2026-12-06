@@ -339,6 +339,17 @@ func decodeCreateCollectionMetaV1(raw []byte) (collections.CollectionMeta, error
 	if off != len(raw) {
 		return collections.CollectionMeta{}, codedError(raftentry.ErrorMalformedEntryV1, "raftapply: collection_meta has %d trailing bytes", len(raw)-off)
 	}
+	// Historical wire versions <= 6 predate per_granule_alpha default promotion
+	// and never encoded scalar_u8_calibration; preserve legacy v1 identity so
+	// replayed creates match persisted legacy metadata across nodes.
+	for i := range vectorIndexes {
+		for j := range vectorIndexes[i].QuantizedIndexes {
+			q := &vectorIndexes[i].QuantizedIndexes[j]
+			if (q.Codec == "" || q.Codec == collections.QuantizedVectorCodecScalarU8) && q.ScalarU8Calibration == nil {
+				q.ScalarU8Calibration = &collections.ScalarU8CalibrationConfig{Mode: collections.ScalarU8CalibrationModeLegacy}
+			}
+		}
+	}
 	return collections.CollectionMeta{
 		Name: name,
 		Options: collections.CollectionOptions{

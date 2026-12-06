@@ -170,15 +170,14 @@ func decodeTypedGraphBaseControl(raw []byte, collection string) (CollectionMeta,
 	if count < 3 || count > typedGraphBaseMaxRoots || uint64(binary.LittleEndian.Uint32(raw[8:12])) != uint64(len(raw)-typedGraphBaseControlHeader) {
 		return CollectionMeta{}, errors.New("collections: invalid typed graph base control bounds")
 	}
-	meta, err := decodeCollectionMeta(raw[typedGraphBaseControlHeader:])
+	meta, omittedSlots, err := decodeCollectionMetaWithOmittedScalarU8(raw[typedGraphBaseControlHeader:])
 	if err != nil {
 		return CollectionMeta{}, err
 	}
 	// The fixed input cap bounds the existing metadata decoder. Require its
 	// canonical encoding too: duplicate/unknown fields cannot smuggle a second
 	// interpretation or an arbitrary nested descriptor set into this record.
-	canonical, err := encodeNormalizedCollectionMeta(meta)
-	if err != nil || !bytes.Equal(canonical, raw[typedGraphBaseControlHeader:]) {
+	if !matchesCanonicalCollectionMetaBytes(meta, raw[typedGraphBaseControlHeader:], omittedSlots) {
 		return CollectionMeta{}, errors.New("collections: noncanonical typed graph base metadata")
 	}
 	roots, err := typedGraphBaseRootNames(meta)

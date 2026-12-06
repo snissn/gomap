@@ -1,6 +1,7 @@
 package collections
 
 import (
+	"bytes"
 	"fmt"
 	"strconv"
 
@@ -66,27 +67,59 @@ type ScalarU8CalibrationConfig struct {
 	AlphaPolicy ScalarU8AlphaPolicy         `json:"alpha_policy,omitempty"`
 }
 
+// DefaultScalarU8CalibrationConfig returns the default calibration policy for
+// new scalar_u8 quantized vector index declarations: per-granule max_abs
+// scaling aligned to existing storage layout granules.
+func DefaultScalarU8CalibrationConfig() *ScalarU8CalibrationConfig {
+	return &ScalarU8CalibrationConfig{
+		Mode:        ScalarU8CalibrationModePerGranuleAlpha,
+		Grouping:    ScalarU8CalibrationGroupingStorageLayoutGranule,
+		AlphaPolicy: ScalarU8AlphaPolicy{Name: ScalarU8AlphaPolicyMaxAbs},
+	}
+}
+
 // NormalizeScalarU8CalibrationConfig validates and canonicalizes the optional
-// scalar_u8 calibration config on q. Nil preserves the legacy scalar_u8 v1
-// behavior and empty codec identity; explicit empty/legacy configs normalize to
-// legacy mode so callers that send the field get deterministic metadata back.
+// scalar_u8 calibration config on q. For scalar_u8, nil or an empty mode
+// defaults to per_granule_alpha (storage_layout_granule, max_abs); explicit
+// {"mode":"legacy"} preserves the legacy scalar_u8 v1 behavior and empty codec
+// identity.
 func NormalizeScalarU8CalibrationConfig(defName string, index int, q QuantizedVectorIndexDefinition) (*ScalarU8CalibrationConfig, error) {
 	return normalizeScalarU8CalibrationConfig(defName, index, q)
 }
 
 func normalizeScalarU8CalibrationConfig(defName string, index int, q QuantizedVectorIndexDefinition) (*ScalarU8CalibrationConfig, error) {
-	if q.ScalarU8Calibration == nil {
-		return nil, nil
-	}
 	if q.Codec == "" {
 		q.Codec = QuantizedVectorCodecScalarU8
+	}
+	if q.ScalarU8Calibration == nil {
+		if q.Codec == QuantizedVectorCodecScalarU8 {
+			return DefaultScalarU8CalibrationConfig(), nil
+		}
+		return nil, nil
 	}
 	if q.Codec != QuantizedVectorCodecScalarU8 {
 		return nil, fmt.Errorf("collections: vector index %q quantized index[%d] scalar_u8_calibration requires codec %q", defName, index, QuantizedVectorCodecScalarU8)
 	}
 	cfg := *q.ScalarU8Calibration
 	switch cfg.Mode {
-	case "", ScalarU8CalibrationModeLegacy:
+	case "":
+		if cfg.Grouping != "" || !scalarU8AlphaPolicyZero(cfg.AlphaPolicy) {
+			cfg.Mode = ScalarU8CalibrationModePerGranuleAlpha
+			if cfg.Grouping == "" {
+				cfg.Grouping = ScalarU8CalibrationGroupingStorageLayoutGranule
+			}
+			if cfg.Grouping != ScalarU8CalibrationGroupingStorageLayoutGranule {
+				return nil, fmt.Errorf("collections: vector index %q quantized index %q scalar_u8 per_granule_alpha grouping=%q is unsupported", defName, q.Name, cfg.Grouping)
+			}
+			policy, err := normalizeScalarU8AlphaPolicy(defName, q.Name, cfg.AlphaPolicy)
+			if err != nil {
+				return nil, err
+			}
+			cfg.AlphaPolicy = policy
+			return &cfg, nil
+		}
+		return DefaultScalarU8CalibrationConfig(), nil
+	case ScalarU8CalibrationModeLegacy:
 		if cfg.Grouping != "" {
 			return nil, fmt.Errorf("collections: vector index %q quantized index %q legacy scalar_u8 calibration cannot set grouping %q", defName, q.Name, cfg.Grouping)
 		}
@@ -143,8 +176,61 @@ func scalarU8CalibrationConfigClone(in *ScalarU8CalibrationConfig) *ScalarU8Cali
 	return &out
 }
 
+type scalarU8CalibrationSlot struct {
+	vectorIndex    int
+	quantizedIndex int
+}
+
+// preserveLegacyScalarU8CalibrationOnMeta marks omitted scalar_u8 calibration
+// in historical persisted metadata, JSONL exports, or command-WAL/Raft payloads
+// as explicit legacy v1, returning the exact slots that were originally nil.
+func preserveLegacyScalarU8CalibrationOnMeta(meta *CollectionMeta) []scalarU8CalibrationSlot {
+	if meta == nil {
+		return nil
+	}
+	var omitted []scalarU8CalibrationSlot
+	for i := range meta.VectorIndexes {
+		for j := range meta.VectorIndexes[i].QuantizedIndexes {
+			q := &meta.VectorIndexes[i].QuantizedIndexes[j]
+			if (q.Codec == "" || q.Codec == QuantizedVectorCodecScalarU8) && q.ScalarU8Calibration == nil {
+				q.ScalarU8Calibration = &ScalarU8CalibrationConfig{Mode: ScalarU8CalibrationModeLegacy}
+				omitted = append(omitted, scalarU8CalibrationSlot{vectorIndex: i, quantizedIndex: j})
+			}
+		}
+	}
+	return omitted
+}
+
+// matchesCanonicalCollectionMetaBytes verifies that raw matches
+// encodeNormalizedCollectionMeta(meta), or when omittedSlots is non-empty,
+// matches the historical pre-promotion canonical encoding with only those
+// originally-omitted scalar_u8 slots cleared back to nil (preserving any
+// explicitly-encoded legacy slots in mixed declarations).
+func matchesCanonicalCollectionMetaBytes(meta CollectionMeta, raw []byte, omittedSlots []scalarU8CalibrationSlot) bool {
+	canonical, err := encodeNormalizedCollectionMeta(meta)
+	if err != nil {
+		return false
+	}
+	if bytes.Equal(canonical, raw) {
+		return true
+	}
+	if len(omittedSlots) == 0 {
+		return false
+	}
+	historical := meta
+	historical.VectorIndexes = copyVectorIndexDefinitions(meta.VectorIndexes)
+	for _, slot := range omittedSlots {
+		if slot.vectorIndex >= 0 && slot.vectorIndex < len(historical.VectorIndexes) &&
+			slot.quantizedIndex >= 0 && slot.quantizedIndex < len(historical.VectorIndexes[slot.vectorIndex].QuantizedIndexes) {
+			historical.VectorIndexes[slot.vectorIndex].QuantizedIndexes[slot.quantizedIndex].ScalarU8Calibration = nil
+		}
+	}
+	historicalCanonical, histErr := encodeNormalizedCollectionMeta(historical)
+	return histErr == nil && bytes.Equal(historicalCanonical, raw)
+}
+
 func scalarU8CalibrationConfigEqual(a, b *ScalarU8CalibrationConfig) bool {
-	if scalarU8CalibrationConfigLegacyEquivalent(a) && scalarU8CalibrationConfigLegacyEquivalent(b) {
+	if scalarU8CalibrationConfigDefaultEquivalent(a) && scalarU8CalibrationConfigDefaultEquivalent(b) {
 		return true
 	}
 	return scalarU8CalibrationConfigStrictEqual(a, b)
@@ -157,13 +243,16 @@ func scalarU8CalibrationConfigStrictEqual(a, b *ScalarU8CalibrationConfig) bool 
 	return *a == *b
 }
 
-func scalarU8CalibrationConfigLegacyEquivalent(cfg *ScalarU8CalibrationConfig) bool {
+func scalarU8CalibrationConfigDefaultEquivalent(cfg *ScalarU8CalibrationConfig) bool {
 	if cfg == nil {
 		return true
 	}
-	return (cfg.Mode == "" || cfg.Mode == ScalarU8CalibrationModeLegacy) &&
-		cfg.Grouping == "" &&
-		scalarU8AlphaPolicyZero(cfg.AlphaPolicy)
+	if cfg.Mode == "" && cfg.Grouping == "" && scalarU8AlphaPolicyZero(cfg.AlphaPolicy) {
+		return true
+	}
+	return cfg.Mode == ScalarU8CalibrationModePerGranuleAlpha &&
+		(cfg.Grouping == "" || cfg.Grouping == ScalarU8CalibrationGroupingStorageLayoutGranule) &&
+		(scalarU8AlphaPolicyZero(cfg.AlphaPolicy) || cfg.AlphaPolicy == ScalarU8AlphaPolicy{Name: ScalarU8AlphaPolicyMaxAbs})
 }
 
 func scalarU8CalibrationMode(q QuantizedVectorIndexDefinition) ScalarU8CalibrationMode {

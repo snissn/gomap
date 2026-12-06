@@ -22,7 +22,7 @@ func TestColumnGraphScalarU8QuantizedAssetRebuildPrepareReopen1926(t *testing.T)
 		{id: "doc-b", vector: []float32{0.5, -0.5, 0.25}},
 		{id: "doc-c", vector: []float32{-0.25, 0.75, 0}},
 	}
-	dir, d, col, def := openColumnGraphQuantizedGuardrailTestCollection1926(t, rows)
+	dir, d, col, def := openColumnGraphLegacyQuantizedGuardrailTestCollection1926(t, rows)
 	status, err := col.RebuildVectorIndex(def.Name)
 	if err != nil {
 		t.Fatalf("RebuildVectorIndex: %v", err)
@@ -900,7 +900,7 @@ func TestColumnGraphScalarU8QuantizedOnlyUsesPreparedCodes1926(t *testing.T) {
 		{id: "doc-quantized", vector: []float32{-0.22174846, 0.8332732, 0.28568664}},
 	}
 	query := []float32{-0.23968919, -0.60389674, 0.9352316}
-	_, d, col, def := openColumnGraphQuantizedGuardrailTestCollection1926(t, rows)
+	_, d, col, def := openColumnGraphLegacyQuantizedGuardrailTestCollection1926(t, rows)
 	defer func() { _ = d.Close() }()
 	if _, err := col.RebuildVectorIndex(def.Name); err != nil {
 		t.Fatalf("RebuildVectorIndex: %v", err)
@@ -931,7 +931,7 @@ func TestColumnGraphScalarU8CenteredQueryScratch2258(t *testing.T) {
 		{id: "doc-c", vector: []float32{-0.75, 0.25, 0.5}},
 	}
 	query := []float32{0.2, -0.4, 0.9}
-	_, d, col, def := openColumnGraphQuantizedGuardrailTestCollection1926(t, rows)
+	_, d, col, def := openColumnGraphLegacyQuantizedGuardrailTestCollection1926(t, rows)
 	defer func() { _ = d.Close() }()
 	if _, err := col.RebuildVectorIndex(def.Name); err != nil {
 		t.Fatalf("RebuildVectorIndex: %v", err)
@@ -1108,13 +1108,12 @@ func TestColumnGraphScalarU8QuantizedScoreOrdinalsUsesScalarU8BatchKernel2260(t 
 		t.Fatalf("scoreOrdinals len=%d want %d", len(scores), len(ordinals))
 	}
 	for i, ordinal := range ordinals {
-		row, ok := scorer.codeRows.RowBytes(ordinal)
-		if !ok {
+		if _, ok := scorer.codeRows.RowBytes(ordinal); !ok {
 			t.Fatalf("row %d unavailable", ordinal)
 		}
-		want, ok := scalarU8CenteredQuantizedCosineScore(scorer.centeredQuery, row)
-		if !ok {
-			t.Fatalf("scalar score row %d unavailable", ordinal)
+		want, err := scorer.scoreOrdinal(ordinal, &scratch, nil)
+		if err != nil {
+			t.Fatalf("scalar score row %d: %v", ordinal, err)
 		}
 		if math.Abs(scores[i]-want) > 1e-12 {
 			t.Fatalf("batch score ordinal=%d got=%v want scalar=%v", ordinal, scores[i], want)
@@ -1136,9 +1135,9 @@ func TestColumnGraphScalarU8QuantizedScoreOrdinalsUsesScalarU8BatchKernel2260(t 
 	if err != nil {
 		t.Fatalf("scoreOrdinals single fallback: %v", err)
 	}
-	wantSingle, ok := scalarU8CenteredQuantizedCosineScore(scorer.centeredQuery, mustColumnGraphQuantizedCodeRowForTest2260(t, scorer, ordinals[0]))
-	if !ok || len(single) != 1 || math.Abs(single[0]-wantSingle) > 1e-12 {
-		t.Fatalf("single score=%v ok=%v want %v", single, ok, wantSingle)
+	wantSingle, err := scorer.scoreOrdinal(ordinals[0], &scratch, nil)
+	if err != nil || len(single) != 1 || math.Abs(single[0]-wantSingle) > 1e-12 {
+		t.Fatalf("single score=%v err=%v want %v", single, err, wantSingle)
 	}
 	if vectorops.DotScalarU8CenteredIndexedOptimizedEligible(1, shape.dims) {
 		if singleStats.ScoreBatchOptimizedCalls != 1 || singleStats.ScoreBatchScalarFallbackCalls != 0 || singleStats.QuantizedScoreCalls != 1 {
@@ -1177,22 +1176,13 @@ func TestColumnGraphScalarU8QuantizedScoreOrdinalsUsesScalarU8BatchKernel2260(t 
 	}
 }
 
-func mustColumnGraphQuantizedCodeRowForTest2260(tb testing.TB, scorer columnVectorGraphScalarU8QuantizedScorer, ordinal int) []byte {
-	tb.Helper()
-	row, ok := scorer.codeRows.RowBytes(ordinal)
-	if !ok {
-		tb.Fatalf("row %d unavailable", ordinal)
-	}
-	return row
-}
-
 func TestColumnGraphScalarU8QuantizedRerankExactRanksCandidateSet1926(t *testing.T) {
 	rows := []columnGraphRebuildInputRowV2A{
 		{id: "doc-exact", vector: []float32{0.40633525, -0.06700023, -0.027197814}},
 		{id: "doc-quantized", vector: []float32{-0.22174846, 0.8332732, 0.28568664}},
 	}
 	query := []float32{-0.23968919, -0.60389674, 0.9352316}
-	_, d, col, def := openColumnGraphQuantizedGuardrailTestCollection1926(t, rows)
+	_, d, col, def := openColumnGraphLegacyQuantizedGuardrailTestCollection1926(t, rows)
 	defer func() { _ = d.Close() }()
 	if _, err := col.RebuildVectorIndex(def.Name); err != nil {
 		t.Fatalf("RebuildVectorIndex: %v", err)
@@ -1369,7 +1359,7 @@ func TestColumnGraphScalarU8QuantizedModesConcurrentSearch1926(t *testing.T) {
 		{id: "doc-c", vector: []float32{0, 0, 1}},
 		{id: "doc-d", vector: []float32{0.5, 0.5, 0}},
 	}
-	_, d, col, def := openColumnGraphQuantizedGuardrailTestCollection1926(t, rows)
+	_, d, col, def := openColumnGraphLegacyQuantizedGuardrailTestCollection1926(t, rows)
 	defer func() { _ = d.Close() }()
 	if _, err := col.RebuildVectorIndex(def.Name); err != nil {
 		t.Fatalf("RebuildVectorIndex: %v", err)
@@ -1603,6 +1593,62 @@ func scalarU8AlphaQuantizedTopKForCodesForTest2844(tb testing.TB, ids []string, 
 	out := make([]columnVectorGraphNativeSearchResult, len(top))
 	for i, candidate := range top {
 		out[i] = columnVectorGraphNativeSearchResult{Ordinal: candidate.ordinal, ID: []byte(ids[candidate.ordinal]), Score: candidate.score}
+	}
+	return out
+}
+
+func scalarU8PerGranuleAlphaTopKForTest(tb testing.TB, rows []columnGraphRebuildInputRowV2A, query []float32, topK int) []columnVectorGraphNativeSearchResult {
+	tb.Helper()
+	queryInvNorm, err := columnVectorGraphInvNorm(query)
+	if err != nil {
+		tb.Fatalf("columnVectorGraphInvNorm query: %v", err)
+	}
+	queryAlpha := columnVectorGraphScalarU8MaxAbsQueryAlpha(query, queryInvNorm)
+	queryCodeScale := queryInvNorm * (1 / queryAlpha)
+	queryCodes := make([]byte, len(query))
+	for i, value := range query {
+		queryCodes[i] = columnVectorGraphScalarU8Code(value * queryCodeScale)
+	}
+	queryCentered, _, ok := vectorops.PrepareScalarU8CenteredQuery(make([]vectorops.ScalarU8CenteredCode, 0, len(queryCodes)), queryCodes, len(queryCodes))
+	if !ok {
+		tb.Fatalf("PrepareScalarU8CenteredQuery query dims=%d", len(queryCodes))
+	}
+	var granuleAlpha float32
+	rowInvNorms := make([]float32, len(rows))
+	for ordinal, row := range rows {
+		invNorm, err := columnVectorGraphInvNorm(row.vector)
+		if err != nil {
+			tb.Fatalf("columnVectorGraphInvNorm row %d: %v", ordinal, err)
+		}
+		rowInvNorms[ordinal] = invNorm
+		for _, value := range row.vector {
+			absVal := float32(math.Abs(float64(value * invNorm)))
+			if absVal > granuleAlpha {
+				granuleAlpha = absVal
+			}
+		}
+	}
+	if !validColumnVectorGraphScalarU8Alpha(granuleAlpha) {
+		granuleAlpha = 1
+	}
+	scoreScale := (float64(queryAlpha) / columnVectorGraphScalarU8CodeScale) * float64(granuleAlpha)
+	var top []columnVectorGraphSearchCandidate
+	rowCodes := make([]byte, len(query))
+	for ordinal, row := range rows {
+		rowCodeScale := rowInvNorms[ordinal] * (1 / granuleAlpha)
+		for i, value := range row.vector {
+			rowCodes[i] = columnVectorGraphScalarU8Code(value * rowCodeScale)
+		}
+		dot, ok := vectorops.ScalarU8CenteredDot(queryCentered, rowCodes)
+		if !ok {
+			tb.Fatalf("ScalarU8CenteredDot row %d", ordinal)
+		}
+		score := float64(dot) * scoreScale
+		top = insertColumnGraphTopForTest(top, topK, columnVectorGraphSearchCandidate{ordinal: ordinal, score: score})
+	}
+	out := make([]columnVectorGraphNativeSearchResult, len(top))
+	for i, candidate := range top {
+		out[i] = columnVectorGraphNativeSearchResult{Ordinal: candidate.ordinal, ID: []byte(rows[candidate.ordinal].id), Score: candidate.score}
 	}
 	return out
 }
@@ -1863,7 +1909,10 @@ func attachScalarU8QuantizedAssetForReader1926(tb testing.TB, reader *columnVect
 		tb.Fatal("reader missing catalog typed-storage metadata")
 	}
 	def := reader.def
-	def.QuantizedIndexes = []QuantizedVectorIndexDefinition{{Name: "embedding.scalar_u8.fast"}}
+	def.QuantizedIndexes = []QuantizedVectorIndexDefinition{{
+		Name:                "embedding.scalar_u8.fast",
+		ScalarU8Calibration: &ScalarU8CalibrationConfig{Mode: ScalarU8CalibrationModeLegacy},
+	}}
 	def, err := normalizeVectorIndexDefinition(def)
 	if err != nil {
 		tb.Fatalf("normalizeVectorIndexDefinition with quantized index: %v", err)

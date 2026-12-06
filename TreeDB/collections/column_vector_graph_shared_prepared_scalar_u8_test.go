@@ -86,7 +86,7 @@ func TestColumnGraphSharedPreparedLegacyScalarU8AssetAttachment(t *testing.T) {
 		{id: "doc-1", vector: []float32{-1, 0, 0}},
 		{id: "doc-2", vector: []float32{1, 0, 0}},
 	}
-	_, db, collection, def := openColumnGraphQuantizedGuardrailTestCollection1926(t, rows)
+	_, db, collection, def := openColumnGraphLegacyQuantizedGuardrailTestCollection1926(t, rows)
 	defer func() { _ = db.Close() }()
 	if _, err := collection.RebuildVectorIndex(def.Name); err != nil {
 		t.Fatalf("RebuildVectorIndex: %v", err)

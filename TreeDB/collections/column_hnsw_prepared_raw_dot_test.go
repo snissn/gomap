@@ -105,7 +105,7 @@ func TestScalarU8PreparedTraversalRawDotQuantizedOnlyParity2658(t *testing.T) {
 		{id: "doc-e", vector: []float32{0, 1, 0}},
 		{id: "doc-f", vector: []float32{0, 0, 1}}, // quantized tie with doc-e; top-k boundary keeps lower ordinal.
 	}
-	_, d, col, def := openColumnGraphQuantizedGuardrailTestCollection1926(t, rows)
+	_, d, col, def := openColumnGraphLegacyQuantizedGuardrailTestCollection1926(t, rows)
 	defer func() { _ = d.Close() }()
 	if _, err := col.RebuildVectorIndex(def.Name); err != nil {
 		t.Fatalf("RebuildVectorIndex: %v", err)

@@ -190,7 +190,7 @@ func openTypedGraphVectorReadViewBenchFixture(tb testing.TB, dims, rows int, rep
 	meta.VectorIndexes[0].M = 16
 	meta.VectorIndexes[0].EfSearch = typedGraphVectorReadViewBenchEfSearch
 	meta.VectorIndexes[0].Representation = representation
-	meta.VectorIndexes[0].QuantizedIndexes = []QuantizedVectorIndexDefinition{{Name: typedGraphVectorReadViewBenchQuantizedName}}
+	meta.VectorIndexes[0].QuantizedIndexes = []QuantizedVectorIndexDefinition{{Name: typedGraphVectorReadViewBenchQuantizedName, ScalarU8Calibration: &ScalarU8CalibrationConfig{Mode: ScalarU8CalibrationModeLegacy}}}
 	meta.Options.ColumnStore.Columns[0].VectorDims = dims
 	_, db, col := openTypedMinimaCollectionMeta(tb, meta)
 	serving := typedGraphPublicTestOptions()
@@ -373,7 +373,7 @@ func BenchmarkCosineNormalizedF32V1PackedRerank64(b *testing.B) {
 	meta.VectorIndexes[0].Dimensions = dims
 	meta.VectorIndexes[0].M = 16
 	meta.VectorIndexes[0].Representation = VectorIndexRepresentationCosineNormalizedF32V1
-	meta.VectorIndexes[0].QuantizedIndexes = []QuantizedVectorIndexDefinition{{Name: "embedding.scalar_u8.legacy"}}
+	meta.VectorIndexes[0].QuantizedIndexes = []QuantizedVectorIndexDefinition{{Name: "embedding.scalar_u8.legacy", ScalarU8Calibration: &ScalarU8CalibrationConfig{Mode: ScalarU8CalibrationModeLegacy}}}
 	meta.Options.ColumnStore.Columns[0].VectorDims = dims
 	_, db, col := openTypedMinimaCollectionMeta(b, meta)
 	defer func() { _ = db.Close() }()

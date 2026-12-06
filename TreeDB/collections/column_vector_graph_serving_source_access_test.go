@@ -520,7 +520,7 @@ func openTypedGraphServingScalarU8SourceFixtureWithRepresentation(t testing.TB, 
 	meta := typedMinimaCollectionMeta()
 	const quantizedName = "embedding.scalar_u8.legacy"
 	meta.VectorIndexes[0].Representation = representation
-	meta.VectorIndexes[0].QuantizedIndexes = []QuantizedVectorIndexDefinition{{Name: quantizedName}}
+	meta.VectorIndexes[0].QuantizedIndexes = []QuantizedVectorIndexDefinition{{Name: quantizedName, ScalarU8Calibration: &ScalarU8CalibrationConfig{Mode: ScalarU8CalibrationModeLegacy}}}
 	_, db, col := openTypedMinimaCollectionMeta(t, meta)
 	ids := [][]byte{[]byte("a"), []byte("b"), []byte("c"), []byte("d")}
 	retained := [][]byte{[]byte(`{"id":"a"}`), []byte(`{"id":"b"}`), []byte(`{"id":"c"}`), []byte(`{"id":"d"}`)}
