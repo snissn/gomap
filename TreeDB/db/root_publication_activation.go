@@ -104,6 +104,8 @@ type rootPublicationVisibleInstallV1 struct {
 	skipConditionalRootConflict     bool
 	oldUserRootID                   uint64
 	newUserRootID                   uint64
+	retired                         []uint64
+	physicalRootRewrites            map[uint64]uint64
 	recordVacuumMutation            func()
 	conditionalMutation             conditionalCommitMutation
 	rootReuseLocked                 bool
@@ -437,6 +439,7 @@ func (db *DB) prepareRootPublicationVisibleInstallV1(
 	next page.MetaPageBody,
 	oldUserRootID uint64,
 	newUserRootID uint64,
+	retired []uint64,
 	syncWrite bool,
 	post finalizeCommitPost,
 	leafManifest *leafGenerationManifest,
@@ -453,7 +456,8 @@ func (db *DB) prepareRootPublicationVisibleInstallV1(
 	}
 	install := &rootPublicationVisibleInstallV1{
 		metadata: metadata, metadataCharge: metadataCharge, db: db, idx: idx, next: next,
-		oldUserRootID: oldUserRootID, newUserRootID: newUserRootID, post: post,
+		oldUserRootID: oldUserRootID, newUserRootID: newUserRootID, retired: retired,
+		physicalRootRewrites: opts.physicalRootRewrites, post: post,
 		negativeCoverage: opts.negativeCoverage, commandWALPublish: opts.commandWALPublish,
 		skipConditionalRootConflict: opts.skipConditionalRootConflict,
 		recordVacuumMutation:        opts.recordVacuumMutation, conditionalMutation: opts.conditionalMutation,
@@ -663,6 +667,7 @@ func (install *rootPublicationVisibleInstallV1) activate(activateAllocator func(
 		db.leafGenerationStateVersion = newState.LeafGenerationStateVersion
 	}
 
+	db.applyPhysicalRootRewriteCommit(install.idx.pager, install.retired, install.physicalRootRewrites, install.next.CommitSeq)
 	db.state.Store(newState)
 	if install.commandWALPublish {
 		previousApplied := uint64(0)
@@ -1305,7 +1310,7 @@ func (db *DB) finalizeQueuedRootPublicationV1(
 
 	post.vlogRefDelta = vlogRefDelta
 	install, err := db.prepareRootPublicationVisibleInstallV1(
-		idx, next, oldUserRootID, newUserRootID, syncWrite, post,
+		idx, next, oldUserRootID, newUserRootID, retired, syncWrite, post,
 		leafManifest, leafManifestRawFileIDs, opts,
 	)
 	if err != nil {
