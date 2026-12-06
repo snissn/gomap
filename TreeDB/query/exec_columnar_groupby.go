@@ -1146,12 +1146,37 @@ func (cp *CompiledPlan) execColumnarPairHashCountDistinct(
 	return rows, true, err
 }
 
+const maxSafeFloatPartSum = math.MaxFloat64 / 2
+
 type fastFloatAggAccum struct {
 	count  int64
 	sum    float64
+	absSum float64
 	ext    float64
 	hasNaN bool
 	seen   bool
+}
+
+func fastFloatSumSafe(acc *fastFloatAggAccum, existing float64, hasExisting bool) bool {
+	if acc.count == 0 {
+		return true
+	}
+	if math.IsInf(acc.absSum, 0) || math.IsNaN(acc.absSum) || acc.absSum > maxSafeFloatPartSum {
+		return false
+	}
+	if math.IsInf(acc.sum, 0) || math.IsNaN(acc.sum) {
+		return false
+	}
+	if hasExisting {
+		if math.IsInf(existing, 0) || math.IsNaN(existing) {
+			return false
+		}
+		absExisting := math.Abs(existing)
+		if absExisting > maxSafeFloatPartSum || absExisting+acc.absSum > maxSafeFloatPartSum {
+			return false
+		}
+	}
+	return true
 }
 
 func fastFloatAggColumnsReady(batch *collections.ProjectedColumnBatch, aggs []fastIntAggSpec) bool {
@@ -1242,6 +1267,7 @@ func updateFastFloatAggsRow(batch *collections.ProjectedColumnBatch, aggs []fast
 		case AggSum, AggAvg:
 			if v == v || sem == NullSemanticsMongo {
 				acc.sum += v
+				acc.absSum += math.Abs(v)
 				acc.count++
 			}
 		case AggMin:
@@ -1338,6 +1364,7 @@ func accumulateDictKeyFloatPart(
 						v := vals[r]
 						if v == v || sem == NullSemanticsMongo {
 							acc.sum += v
+							acc.absSum += math.Abs(v)
 							acc.count++
 						}
 					}
@@ -1352,6 +1379,7 @@ func accumulateDictKeyFloatPart(
 						v := vals[r]
 						if v == v || sem == NullSemanticsMongo {
 							acc.sum += v
+							acc.absSum += math.Abs(v)
 							acc.count++
 						}
 					}
@@ -1446,8 +1474,21 @@ func accumulateDictKeyFloatPart(
 				}
 			}
 			if a0.op == AggSum || a0.op == AggAvg {
+				hasExisting := len(tbl.entries) > 0
 				for ci := range partAggs {
-					if partAggs[ci].count > 0 && (math.IsInf(partAggs[ci].sum, 0) || math.IsNaN(partAggs[ci].sum)) {
+					if partAggs[ci].count == 0 {
+						continue
+					}
+					var existing float64
+					var found bool
+					if hasExisting {
+						scratch.GroupKeys[0] = StringBytesValue(keyCol.DictBytes[ci])
+						if idx := tbl.findGroup(scratch.GroupKeys); idx >= 0 {
+							existing = tbl.currentSumFloat(&tbl.aggs[idx])
+							found = true
+						}
+					}
+					if !fastFloatSumSafe(&partAggs[ci], existing, found) {
 						return false, nil
 					}
 				}
@@ -1507,23 +1548,55 @@ func accumulateDictKeyFloatPart(
 		}
 	}
 
-	for ai, a := range aggs {
-		if a.op != AggSum && a.op != AggAvg {
-			continue
+	hasSumAgg := false
+	for _, a := range aggs {
+		if a.op == AggSum || a.op == AggAvg {
+			hasSumAgg = true
+			break
 		}
+	}
+	if hasSumAgg {
+		hasExisting := len(tbl.entries) > 0
 		for ci := 0; ci < dictLen; ci++ {
 			if active[ci] == 0 {
 				continue
 			}
-			acc := &partAggs[ci*numAggs+ai]
-			if acc.count > 0 && (math.IsInf(acc.sum, 0) || math.IsNaN(acc.sum)) {
-				return false, nil
+			existingIdx := -1
+			if hasExisting {
+				scratch.GroupKeys[0] = StringBytesValue(keyCol.DictBytes[ci])
+				existingIdx = tbl.findGroup(scratch.GroupKeys)
+			}
+			base := ci * numAggs
+			for ai, a := range aggs {
+				if a.op != AggSum && a.op != AggAvg {
+					continue
+				}
+				var existing float64
+				if existingIdx >= 0 {
+					existing = tbl.currentSumFloat(&tbl.aggs[existingIdx*numAggs+ai])
+				}
+				if !fastFloatSumSafe(&partAggs[base+ai], existing, existingIdx >= 0) {
+					return false, nil
+				}
 			}
 		}
 		if hasNullKey {
-			acc := &nullAggs[ai]
-			if acc.count > 0 && (math.IsInf(acc.sum, 0) || math.IsNaN(acc.sum)) {
-				return false, nil
+			existingIdx := -1
+			if hasExisting {
+				scratch.GroupKeys[0] = NullValue()
+				existingIdx = tbl.findGroup(scratch.GroupKeys)
+			}
+			for ai, a := range aggs {
+				if a.op != AggSum && a.op != AggAvg {
+					continue
+				}
+				var existing float64
+				if existingIdx >= 0 {
+					existing = tbl.currentSumFloat(&tbl.aggs[existingIdx*numAggs+ai])
+				}
+				if !fastFloatSumSafe(&nullAggs[ai], existing, existingIdx >= 0) {
+					return false, nil
+				}
 			}
 		}
 	}
