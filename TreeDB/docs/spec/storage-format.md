@@ -3261,7 +3261,12 @@ asset IDs `quantized/<name>/scalar_u8/<hash>/codes` plus
 and physical encoding `raw_float32_uint32`. Declared `rabitq_1bit` v1 score planes
 use `packed_bit_vector` over `raw_packed_bit_vector` with asset IDs
 `quantized/<name>/packed_codes`; prototype `brq_1bit` v1 score planes use asset
-IDs `quantized/<name>/brq_1bit/packed_codes`. The vector-index-state checksum
+IDs `quantized/<name>/brq_1bit/packed_codes`. Declared `float16` v1 score planes
+use `float16_vector` over `raw_float16_vector` with asset IDs
+`quantized/<name>/float16/codes`; declared `bfloat16` v1 score planes use
+`bfloat16_vector` over `raw_bfloat16_vector` with asset IDs
+`quantized/<name>/bfloat16/codes` (unit-normalized for `Cosine`, raw
+unnormalized for `InnerProduct` and `L2`). The vector-index-state checksum
 includes the control record, but the record's base checksum excludes
 vector-index derived records so stale-state checks compare against authoritative
 collection data. See `vector-index-state-manifest.md` and
@@ -4116,7 +4121,10 @@ ids `quantized/<name>/codes` with `byte_vector` / `raw_fixed_bytes`, while
 `rabitq_1bit` v1 assets use asset ids `quantized/<name>/packed_codes` and
 prototype `brq_1bit` v1 assets use asset ids
 `quantized/<name>/brq_1bit/packed_codes` with `packed_bit_vector` /
-`raw_packed_bit_vector`. Query modes that select quantized assets fail closed
+`raw_packed_bit_vector`, `float16` v1 assets use asset ids
+`quantized/<name>/float16/codes` with `float16_vector` / `raw_float16_vector`,
+and `bfloat16` v1 assets use asset ids `quantized/<name>/bfloat16/codes` with
+`bfloat16_vector` / `raw_bfloat16_vector`. Query modes that select quantized assets fail closed
 when matching state is absent or stale. Old
 adjacency-source refs are `#1989-quarantined` compatibility. Current graph
 manifests may still contain row graph refs and legacy layer-source trailer refs

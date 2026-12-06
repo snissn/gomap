@@ -155,7 +155,7 @@ func (c *Collection) searchHybridWithCandidateBudgetPolicy(opts HybridSearchOpti
 		}
 		baseState = hybridSearchDBStateToken(c.db)
 	}
-	if hybridVectorQuerySelectsQuantizedRerank(plan.vector) {
+	if hybridVectorQuerySelectsQuantizedRerank(plan.vector) && c.typedGraphServingPolicy() != nil {
 		view, acquiredNanos, openErr := c.openTypedGraphHybridReadView(plan.context, plan.vector.IndexName)
 		if openErr != nil {
 			return hybridSearchFailClosed(response, HybridFailClosedReasonVectorIndexUnavailable, hybridVectorCandidateError(openErr, plan.vector.IndexName))

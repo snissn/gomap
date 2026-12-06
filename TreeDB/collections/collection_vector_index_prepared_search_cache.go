@@ -717,7 +717,7 @@ func promoteCollectionVectorIndexPreparedScalarU8QuantizedAssets(reader *columnV
 }
 
 func collectionVectorIndexPreparedQuantizedAssetShareable(status columnVectorGraphQuantizedAssetLoadStatus) bool {
-	return status.Definition.Codec == QuantizedVectorCodecScalarU8 && status.Prepared != nil && status.Err == nil && status.resource != nil
+	return (status.Definition.Codec == QuantizedVectorCodecScalarU8 || status.Definition.Codec == QuantizedVectorCodecFloat16 || status.Definition.Codec == QuantizedVectorCodecBFloat16) && status.Prepared != nil && status.Err == nil && status.resource != nil
 }
 
 func (p *collectionVectorIndexPreparedSearch) hasSharedQuantizedAsset(name string) bool {
@@ -989,8 +989,20 @@ func (p *collectionVectorIndexPreparedSearch) SearchQuantizedWithBuffer(opts Vec
 		results, searchStats, err = reader.SearchCosineScalarU8PreparedTraversal(pack, opts.Query, searchOpts, &buffer.searchScratch)
 		response.Stats = vectorIndexSearchStatsFromInternal(searchStats, columnPhysicalRowReaderStats{})
 		p.routeStats.apply(&response.Stats)
+	} else if pack, ok := collectionHalfPrecisionPreparedTraversalPackForReader(reader, queryMode, statsMode, opts.QuantizedIndexName); ok {
+		results, searchStats, err = reader.SearchCosineHalfPrecisionPreparedTraversal(pack, opts.Query, searchOpts, &buffer.searchScratch)
+		response.Stats = vectorIndexSearchStatsFromInternal(searchStats, columnPhysicalRowReaderStats{})
+		p.routeStats.apply(&response.Stats)
 	} else if reader.rabitqHNSWSearchPackPreparedRouteEligible(queryMode, opts.QuantizedIndexName, statsMode) {
 		results, searchStats, err = reader.searchRabitQCosinePreparedHNSWPack(opts.Query, searchOpts, &buffer.searchScratch)
+		response.Stats = vectorIndexSearchStatsFromInternal(searchStats, columnPhysicalRowReaderStats{})
+		if err != nil && searchStats.QuantizedScorerActive == 0 && searchStats.QuantizedScoreCalls == 0 {
+			p.routeStats.apply(&response.Stats)
+		} else {
+			vectorIndexSearchRouteStatsForHNSWSearchPackRoute(reader.hnswSearchPack.routeStats(reader.hnswSearchPackStatus, reader.hnswSearchPackOpenNanos)).apply(&response.Stats)
+		}
+	} else if reader.brqHNSWSearchPackPreparedRouteEligible(queryMode, opts.QuantizedIndexName, statsMode) {
+		results, searchStats, err = reader.searchBRQCosinePreparedHNSWPack(opts.Query, searchOpts, &buffer.searchScratch)
 		response.Stats = vectorIndexSearchStatsFromInternal(searchStats, columnPhysicalRowReaderStats{})
 		if err != nil && searchStats.QuantizedScorerActive == 0 && searchStats.QuantizedScoreCalls == 0 {
 			p.routeStats.apply(&response.Stats)

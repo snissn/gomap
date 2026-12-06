@@ -42,8 +42,9 @@ not to all current typed routes.
 `VectorIndexDefinition.QuantizedIndexes` declares one or more named derived score
 planes for a `column_graph` vector index. Current normalized declarations default
 to `codec="scalar_u8"` and `version=1`; they also accept explicit
-`codec="rabitq_1bit", version=1` and `codec="brq_1bit", version=1`
-declarations.
+`codec="float16", version=1` (alias `"fp16"`), `codec="bfloat16", version=1`
+(alias `"bf16"`), `codec="rabitq_1bit", version=1`, and
+`codec="brq_1bit", version=1` declarations.
 
 `scalar_u8` declarations may also carry `scalar_u8_calibration`. Omitted config
 preserves the legacy scalar_u8 v1 contract and remains the default for new
@@ -73,8 +74,8 @@ Search uses an explicit mode:
 | Mode | Score plane | Returned scores | Exact vector/norm reads | Notes |
 | --- | --- | --- | --- | --- |
 | `exact` / zero value | Authoritative `float32_vector` / prepared exact pack | Exact metric score (`Cosine`, `InnerProduct`, or negative squared `L2`) | Yes, for scored candidates or prepared pack scoring | Existing/default behavior. Quantized-only options are rejected in exact mode. `hnsw_search_pack_v1` persists unit-normalized FP32 vectors for `Cosine` and raw unnormalized FP32 vectors for `InnerProduct` and `L2`. |
-| `quantized_only` | Selected prepared `scalar_u8`, `rabitq_1bit`, or `brq_1bit` codes | Selected-codec estimated metric score (`Cosine`, `InnerProduct`, or `L2`) | No for `Cosine`; `inv_norm_by_ordinal` only for `InnerProduct` and `L2` | Traversal and final ranking use the quantized scorer. `Cosine` performs zero norm reads; `InnerProduct` and `L2` read `inv_norm_by_ordinal` for norm decomposition (`norm(q)*norm(v)*c_hat` and `-max(0, norm(q)^2 + norm(v)^2 - 2*norm(q)*norm(v)*c_hat)`). No hidden exact fallback, FP32 vector reads, or document materialization. |
-| `quantized_rerank` | Selected prepared `scalar_u8`, `rabitq_1bit`, or `brq_1bit` codes for traversal, authoritative vectors for rerank | Exact metric score over the quantized shortlist | Yes, only for the trimmed quantized shortlist (plus `inv_norm_by_ordinal` during `InnerProduct`/`L2` quantized traversal) | Traversal still collects the normalized `ef_search` candidate pool, then trims to `QuantizedRerankCandidates` before exact rerank. |
+| `quantized_only` | Selected prepared `scalar_u8`, `float16`, `bfloat16`, `rabitq_1bit`, or `brq_1bit` codes | Selected-codec estimated metric score (`Cosine`, `InnerProduct`, or `L2`) | No for `Cosine`, `float16`, and `bfloat16`; `inv_norm_by_ordinal` only for `InnerProduct` and `L2` on unit-direction codecs (`scalar_u8`, `rabitq_1bit`, `brq_1bit`) | Traversal and final ranking use the quantized scorer. `float16` and `bfloat16` store unit-normalized vectors for `Cosine` and raw unnormalized vectors for `InnerProduct`/`L2`, so they score all three metrics directly with zero norm reads (`DotFloat16Float32`/`DotBFloat16Float32` and `-L2SquaredFloat16Float32`/`-L2SquaredBFloat16Float32`). Unit-direction codecs (`scalar_u8`, `rabitq_1bit`, `brq_1bit`) perform zero norm reads for `Cosine` and read `inv_norm_by_ordinal` for `InnerProduct`/`L2` norm decomposition (`norm(q)*norm(v)*c_hat` and `-max(0, norm(q)^2 + norm(v)^2 - 2*norm(q)*norm(v)*c_hat)`). No hidden exact fallback, FP32 vector reads, or document materialization. |
+| `quantized_rerank` | Selected prepared `scalar_u8`, `float16`, `bfloat16`, `rabitq_1bit`, or `brq_1bit` codes for traversal, authoritative vectors for rerank | Exact metric score over the quantized shortlist | Yes, only for the trimmed quantized shortlist (plus `inv_norm_by_ordinal` during `InnerProduct`/`L2` traversal on unit-direction codecs) | Traversal still collects the normalized `ef_search` candidate pool, then trims to `QuantizedRerankCandidates` before exact rerank. |
 
 `QuantizedRerankCandidates=0` means the normalized `ef_search` candidate set.
 Non-zero values must be at least `TopK`. Returned `quantized_rerank` results are
@@ -252,6 +253,25 @@ promote a new vector-specific granule size. Prepare validates code row count,
 alpha granule count, config hash/bytes, base graph identity, schema/ref/checksum
 identity, finite positive alpha values, and row-count sums before exposing code
 rows plus alpha lookup state.
+
+Each declared `float16` v1 score plane rebuilds one TVIS vector-index-state
+asset with role `quantized_codes`, asset id `quantized/<name>/float16/codes`,
+logical type `float16_vector`, and physical encoding `raw_float16_vector`
+(2 bytes/dim, 2× smaller than FP32). Each declared `bfloat16` v1 score plane
+rebuilds one TVIS vector-index-state asset with role `quantized_codes`, asset
+id `quantized/<name>/bfloat16/codes`, logical type `bfloat16_vector`, and
+physical encoding `raw_bfloat16_vector` (2 bytes/dim, 2× smaller than FP32).
+For `Cosine`, `float16` and `bfloat16` store unit-normalized vectors so
+`quantized_only` scores directly via `DotFloat16Float32` / `DotBFloat16Float32`
+against the unit-normalized query with zero norm reads. For `InnerProduct` and
+`L2`, `float16` and `bfloat16` store raw (unnormalized) vectors (with finite
+coordinates clamped to finite format range `±65504` for IEEE-754 binary16) so
+magnitudes are preserved natively and `InnerProduct` / `L2` score directly via
+`Dot*` / `-L2Squared*` with zero norm-decomposition approximation and zero norm
+reads. Both codecs align their typed-column code sections to 64 bytes and
+support prepared `hnsw_search_pack_v1` traversal, filtered ANN (`exact_bitmap`,
+`bitmap_gated_hnsw`, `oversampled_post_filter`), online delta overlays, and
+Hybrid `BM25F + HNSW RRF` rerank.
 
 Each declared `rabitq_1bit` v1 score plane also rebuilds one TVIS
 vector-index-state asset, with role `quantized_codes`, asset id

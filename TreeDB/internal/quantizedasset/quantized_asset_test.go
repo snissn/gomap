@@ -407,6 +407,36 @@ func TestPrepareFailsClosedDenseCodesRequireUnsignedPhysicalType1932(t *testing.
 	}
 }
 
+func TestPrepareHalfPrecisionDenseCodeColumns6501(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		columnType  typedcolumn.ColumnType
+		encoding    typedcolumn.Encoding
+		logicalType columnsemantics.LogicalType
+	}{
+		{name: "float16_vector", columnType: typedcolumn.ColumnTypeFloat16Vector, encoding: typedcolumn.EncodingRawFloat16Vector, logicalType: columnsemantics.LogicalFloat16Vector},
+		{name: "bfloat16_vector", columnType: typedcolumn.ColumnTypeBFloat16Vector, encoding: typedcolumn.EncodingRawBFloat16Vector, logicalType: columnsemantics.LogicalBFloat16Vector},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fixture := buildDensePhysicalCodeFixture1932(t, tc.columnType, tc.encoding, tc.logicalType, 2)
+			prepared, err := Prepare(fixture.prepareRequest())
+			if err != nil {
+				t.Fatalf("Prepare(%s): %v", tc.name, err)
+			}
+			view, ok := prepared.CodeRowView(RoleCodes)
+			if !ok || !view.Valid() {
+				t.Fatalf("CodeRowView(RoleCodes) ok=%v valid=%v", ok, view.Valid())
+			}
+			if view.Rows() != fixture.rows || view.ElementsPerRow() != 4 || view.BytesPerRow() != 8 {
+				t.Fatalf("CodeRowView shape rows/elements/bytes=(%d,%d,%d) want (%d,4,8)", view.Rows(), view.ElementsPerRow(), view.BytesPerRow(), fixture.rows)
+			}
+			if row, ok := view.RowBytes(1); !ok || len(row) != 8 {
+				t.Fatalf("RowBytes(1) ok=%v len=%d want 8", ok, len(row))
+			}
+		})
+	}
+}
+
 func TestPreparedDenseUint32ScratchAccess1932(t *testing.T) {
 	fixture := buildDenseUint32QuantizedFixture1932(t)
 	prepared, err := Prepare(fixture.prepareRequest())

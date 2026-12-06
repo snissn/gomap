@@ -715,12 +715,12 @@ func validateRoleType(role Role, cert typedcolumn.ColumnPartLayoutContractColumn
 		if cert.Type == typedcolumn.ColumnTypeFixedBytes && cert.Encoding == typedcolumn.EncodingRawFixedBytes && cert.LogicalType == string(columnsemantics.LogicalByteVector) {
 			return nil
 		}
-		if wantLogical, wantEncoding, ok := unsignedDenseCodePhysical(cert.Type); ok {
+		if wantLogical, wantEncoding, ok := denseCodePhysical(cert.Type); ok {
 			if cert.Encoding == wantEncoding && cert.LogicalType == wantLogical {
 				return nil
 			}
 		}
-		return fmt.Errorf("quantizedasset: role %q type/logical/encoding=(%s,%q,%s) is not a fixed-byte or unsigned dense code column", role, cert.Type, cert.LogicalType, cert.Encoding)
+		return fmt.Errorf("quantizedasset: role %q type/logical/encoding=(%s,%q,%s) is not a fixed-byte, float16/bfloat16, or unsigned dense code column", role, cert.Type, cert.LogicalType, cert.Encoding)
 	case RolePackedCodes:
 		bits, ok := typedcolumn.PackedUintVectorBits(cert.Type)
 		wantEncoding, encOK := typedcolumn.PackedUintVectorEncoding(cert.Type)
@@ -835,7 +835,7 @@ func KnownRole(role Role) bool {
 	}
 }
 
-func unsignedDenseCodePhysical(t typedcolumn.ColumnType) (logical string, encoding typedcolumn.Encoding, ok bool) {
+func denseCodePhysical(t typedcolumn.ColumnType) (logical string, encoding typedcolumn.Encoding, ok bool) {
 	switch t {
 	case typedcolumn.ColumnTypeUint8Vector:
 		return string(columnsemantics.LogicalUint8Vector), typedcolumn.EncodingRawUint8Vector, true
@@ -845,6 +845,10 @@ func unsignedDenseCodePhysical(t typedcolumn.ColumnType) (logical string, encodi
 		return string(columnsemantics.LogicalUint32Vector), typedcolumn.EncodingRawUint32Vector, true
 	case typedcolumn.ColumnTypeUint64Vector:
 		return string(columnsemantics.LogicalUint64Vector), typedcolumn.EncodingRawUint64Vector, true
+	case typedcolumn.ColumnTypeFloat16Vector:
+		return string(columnsemantics.LogicalFloat16Vector), typedcolumn.EncodingRawFloat16Vector, true
+	case typedcolumn.ColumnTypeBFloat16Vector:
+		return string(columnsemantics.LogicalBFloat16Vector), typedcolumn.EncodingRawBFloat16Vector, true
 	default:
 		return "", 0, false
 	}
