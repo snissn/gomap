@@ -190,6 +190,7 @@ type mongoTxnManager struct {
 	sessionHighWater map[mongoSessionKey]mongoTxnSessionHighWater
 	hwOrder          []mongoTxnSessionOrderItem
 	completed        map[mongoTxnKey]mongoTxnOutcome
+	pendingRecovery  map[mongoTxnKey]mongoTxnOutcome
 	order            []mongoTxnOrderItem
 	nextSeq          uint64
 	idleTimeout      time.Duration
@@ -209,6 +210,7 @@ func newMongoTxnManager() *mongoTxnManager {
 		sessionActive:    make(map[mongoSessionKey]mongoTxnKey, 16),
 		sessionHighWater: make(map[mongoSessionKey]mongoTxnSessionHighWater, 16),
 		completed:        make(map[mongoTxnKey]mongoTxnOutcome, 64),
+		pendingRecovery:  make(map[mongoTxnKey]mongoTxnOutcome, 8),
 		idleTimeout:      mongoTxnIdleTimeout,
 	}
 }
@@ -398,6 +400,14 @@ func (m *mongoTxnManager) recordCompletedLocked(key mongoTxnKey, kind mongoTxnOu
 	m.recordCompletedWithRetryLocked(key, kind, reply, nil, now)
 }
 
+func (m *mongoTxnManager) lookupOutcomeLocked(key mongoTxnKey) (mongoTxnOutcome, bool) {
+	if out, ok := m.pendingRecovery[key]; ok {
+		return out, true
+	}
+	out, ok := m.completed[key]
+	return out, ok
+}
+
 func (m *mongoTxnManager) recordCompletedWithRetryLocked(key mongoTxnKey, kind mongoTxnOutcomeKind, reply wire.Document, retryState *multiShard2PCState, now int64) {
 	m.recordSessionHighWaterLocked(key.sessionKey(), key.txnNumber, now)
 	m.nextSeq++
@@ -406,13 +416,20 @@ func (m *mongoTxnManager) recordCompletedWithRetryLocked(key mongoTxnKey, kind m
 	if len(reply) > 0 {
 		stored = append(wire.Document(nil), reply...)
 	}
-	m.completed[key] = mongoTxnOutcome{
+	out := mongoTxnOutcome{
 		kind:            kind,
 		reply:           stored,
 		multiShardRetry: retryState,
 		createdAt:       now,
 		seq:             seq,
 	}
+	if retryState != nil && retryState.canRetryCommit() {
+		delete(m.completed, key)
+		m.pendingRecovery[key] = out
+		return
+	}
+	delete(m.pendingRecovery, key)
+	m.completed[key] = out
 	m.order = append(m.order, mongoTxnOrderItem{key: key, seq: seq})
 	for len(m.completed) > mongoTxnMaxCompleted && len(m.order) > 0 {
 		head := m.order[0]
@@ -662,7 +679,7 @@ func (s *Server) acquireTxnForCommand(ctx context.Context, hdr mongoTxnHeader) (
 				doc, err := commandError(commandCodeBadValue, "BadValue", "transaction already active for (lsid, txnNumber)")
 				return nil, doc, err
 			}
-			if out, done := mgr.completed[hdr.key]; done {
+			if out, done := mgr.lookupOutcomeLocked(hdr.key); done {
 				mgr.mu.Unlock()
 				abortMongoTxnEntries(expired, mgr.onTxnClosed)
 				switch out.kind {
@@ -754,7 +771,7 @@ func (s *Server) acquireTxnForCommand(ctx context.Context, hdr mongoTxnHeader) (
 				doc, err := commandError(commandCodeBadValue, "BadValue", "transaction already active for (lsid, txnNumber)")
 				return nil, doc, err
 			}
-			if out, done := mgr.completed[hdr.key]; done {
+			if out, done := mgr.lookupOutcomeLocked(hdr.key); done {
 				mgr.mu.Unlock()
 				abortMongoTxnEntries(expired2, mgr.onTxnClosed)
 				abortLocalTx()
@@ -831,7 +848,7 @@ func (s *Server) acquireTxnForCommand(ctx context.Context, hdr mongoTxnHeader) (
 
 		entry, ok := mgr.active[hdr.key]
 		if !ok {
-			out, done := mgr.completed[hdr.key]
+			out, done := mgr.lookupOutcomeLocked(hdr.key)
 			mgr.mu.Unlock()
 			abortMongoTxnEntries(expired, mgr.onTxnClosed)
 			if done {
@@ -924,7 +941,7 @@ func (s *Server) commitTransactionResponse(ctx context.Context, command wire.Doc
 	expired := mgr.sweepLocked(now)
 	entry, active := mgr.active[hdr.key]
 	if !active {
-		out, done := mgr.completed[hdr.key]
+		out, done := mgr.lookupOutcomeLocked(hdr.key)
 		mgr.mu.Unlock()
 		abortMongoTxnEntries(expired, mgr.onTxnClosed)
 		if done {
@@ -1207,7 +1224,7 @@ func (s *Server) abortTransactionResponse(ctx context.Context, command wire.Docu
 	expired := mgr.sweepLocked(now)
 	entry, active := mgr.active[hdr.key]
 	if !active {
-		out, done := mgr.completed[hdr.key]
+		out, done := mgr.lookupOutcomeLocked(hdr.key)
 		mgr.mu.Unlock()
 		abortMongoTxnEntries(expired, mgr.onTxnClosed)
 		if done {

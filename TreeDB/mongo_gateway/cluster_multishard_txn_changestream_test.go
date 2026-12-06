@@ -2098,3 +2098,101 @@ func TestFormatClusterTxnID_PrincipalDisambiguation(t *testing.T) {
 		seen[id] = i
 	}
 }
+
+func TestClusterMultiShard2PC_PendingRecoverySurvivesOutcomeCacheEvictionAndTTL(t *testing.T) {
+	sub := newTestMultiShardSubmitter()
+	sub.setRoute("app", "users", "group-a", 1)
+	sub.setRoute("app", "orders", "group-b", 1)
+	sub.commitErrByGroup["group-b"] = errors.New("transient shard commit timeout")
+
+	server, _ := openClusterTestGatewayServer(t, 0, sub)
+
+	lsid := testSessionDoc(0x9a)
+	assertOK(t, serveCommand(t, server, 1, bson.D{
+		{Key: "insert", Value: "users"},
+		{Key: "documents", Value: bson.A{bson.D{{Key: "_id", Value: "u-evict"}}}},
+		{Key: "$db", Value: "app"},
+		{Key: "lsid", Value: lsid},
+		{Key: "txnNumber", Value: int64(1)},
+		{Key: "autocommit", Value: false},
+		{Key: "startTransaction", Value: true},
+	}))
+	assertOK(t, serveCommand(t, server, 2, bson.D{
+		{Key: "insert", Value: "orders"},
+		{Key: "documents", Value: bson.A{bson.D{{Key: "_id", Value: "o-evict"}}}},
+		{Key: "$db", Value: "app"},
+		{Key: "lsid", Value: lsid},
+		{Key: "txnNumber", Value: int64(1)},
+		{Key: "autocommit", Value: false},
+	}))
+
+	// First commitTransaction fails in Phase 2 -> UnknownTransactionCommitResult,
+	// retaining recovery state outside the evictable completed outcome cache.
+	resp1 := serveCommand(t, server, 3, bson.D{
+		{Key: "commitTransaction", Value: int32(1)},
+		{Key: "$db", Value: "admin"},
+		{Key: "lsid", Value: lsid},
+		{Key: "txnNumber", Value: int64(1)},
+		{Key: "autocommit", Value: false},
+	})
+	raw1 := bson.Raw(resp1)
+	if okVal, _ := raw1.Lookup("ok").DoubleOK(); okVal != 0 {
+		t.Fatalf("expected ambiguous commit error on first attempt, got ok=%v", okVal)
+	}
+	if !responseHasErrorLabel(raw1, "UnknownTransactionCommitResult") {
+		t.Fatalf("expected UnknownTransactionCommitResult label")
+	}
+
+	// Overflow the completed outcome cache past mongoTxnMaxCompleted and advance
+	// past mongoTxnCompletedOutcomeTT to prove pendingRecovery is never evicted.
+	mgr := server.txnManagerForServer()
+	now := time.Now().UnixNano()
+	mgr.mu.Lock()
+	if len(mgr.pendingRecovery) != 1 {
+		mgr.mu.Unlock()
+		t.Fatalf("expected 1 pendingRecovery entry, got %d", len(mgr.pendingRecovery))
+	}
+	for i := 0; i < mongoTxnMaxCompleted+64; i++ {
+		var uuid [16]byte
+		uuid[0] = 0xfe
+		uuid[1] = byte(i >> 8)
+		uuid[2] = byte(i)
+		mgr.recordCompletedLocked(mongoTxnKey{sessionUUID: uuid, txnNumber: 1}, mongoTxnOutcomeCommitted, nil, now)
+	}
+	mgr.sweepLocked(now + int64(2*mongoTxnCompletedOutcomeTT))
+	if len(mgr.completed) != 0 {
+		mgr.mu.Unlock()
+		t.Fatalf("expected evictable completed cache to expire after TTL, got %d entries", len(mgr.completed))
+	}
+	if len(mgr.pendingRecovery) != 1 {
+		mgr.mu.Unlock()
+		t.Fatalf("expected pendingRecovery to survive capacity eviction and TTL sweep, got %d", len(mgr.pendingRecovery))
+	}
+	mgr.mu.Unlock()
+
+	// Clear transient Phase-2 error and retry commitTransaction -> must converge
+	// to ok: 1, commit both shards, and move out of pendingRecovery into completed.
+	sub.mu.Lock()
+	delete(sub.commitErrByGroup, "group-b")
+	sub.mu.Unlock()
+
+	resp2 := serveCommand(t, server, 4, bson.D{
+		{Key: "commitTransaction", Value: int32(1)},
+		{Key: "$db", Value: "admin"},
+		{Key: "lsid", Value: lsid},
+		{Key: "txnNumber", Value: int64(1)},
+		{Key: "autocommit", Value: false},
+	})
+	assertOK(t, resp2)
+
+	mgr.mu.Lock()
+	if len(mgr.pendingRecovery) != 0 {
+		mgr.mu.Unlock()
+		t.Fatalf("expected pendingRecovery to be cleared after Phase-2 convergence, got %d", len(mgr.pendingRecovery))
+	}
+	if len(mgr.completed) != 1 {
+		mgr.mu.Unlock()
+		t.Fatalf("expected finalized outcome in completed cache, got %d", len(mgr.completed))
+	}
+	mgr.mu.Unlock()
+}
