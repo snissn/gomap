@@ -275,6 +275,13 @@ func coerceRowSchemaQueryValue(schema *collections.RowSchema, path string, v que
 			if v.Kind == query.KindInt64 && v.I64 >= 0 {
 				return query.Uint64Value(uint64(v.I64))
 			}
+		case collections.RowColFloat64:
+			switch v.Kind {
+			case query.KindInt64:
+				return query.Float64Value(float64(v.I64))
+			case query.KindUint64:
+				return query.Float64Value(float64(v.U64))
+			}
 		}
 		break
 	}

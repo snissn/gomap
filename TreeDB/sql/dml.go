@@ -1078,15 +1078,36 @@ func applyOpsToMap(m map[string]any, ops []compiledUpdateOp) error {
 		switch op.Kind {
 		case updateOpSet:
 			val := queryValueToGo(op.Val)
-			if op.RowCol != nil && op.RowCol.Type == collections.RowColJSON && !op.Val.IsNullOrMissing() {
-				if op.Val.Kind == query.KindString || op.Val.Kind == query.KindBytes {
-					var parsed any
-					dec := json.NewDecoder(bytes.NewReader(op.Val.Bytes))
-					dec.UseNumber()
-					if err := dec.Decode(&parsed); err != nil {
-						return fmt.Errorf("treedb/sql: invalid JSON for column %q: %w", op.RowCol.Name, err)
+			if op.IsVec {
+				val = op.Vec
+			}
+			if op.RowCol != nil && !op.Val.IsNullOrMissing() {
+				switch op.RowCol.Type {
+				case collections.RowColJSON:
+					if op.Val.Kind == query.KindString || op.Val.Kind == query.KindBytes {
+						var parsed any
+						dec := json.NewDecoder(bytes.NewReader(op.Val.Bytes))
+						dec.UseNumber()
+						if err := dec.Decode(&parsed); err != nil {
+							return fmt.Errorf("treedb/sql: invalid JSON for column %q: %w", op.RowCol.Name, err)
+						}
+						val = parsed
 					}
-					val = parsed
+				case collections.RowColFloat32Vector:
+					if !op.IsVec && (op.Val.Kind == query.KindString || op.Val.Kind == query.KindBytes) {
+						var vec []float32
+						if err := json.Unmarshal(op.Val.Bytes, &vec); err != nil {
+							return fmt.Errorf("treedb/sql: invalid VECTOR for column %q: %w", op.RowCol.Name, err)
+						}
+						val = vec
+					}
+				case collections.RowColFloat64:
+					switch op.Val.Kind {
+					case query.KindInt64:
+						val = float64(op.Val.I64)
+					case query.KindUint64:
+						val = float64(op.Val.U64)
+					}
 				}
 			}
 			setNestedMap(m, op.Path, val)
