@@ -155,6 +155,7 @@ type Writer struct {
 	dictEncoderKey         dictCodecKey
 	dictFrameEncodeLevel   zstd.EncoderLevel
 	dictFrameEnableEntropy bool
+	dictCodec              BlockCodec
 	blockCodec             BlockCodec
 	blockCompression       bool
 	noBenefit              uint8
@@ -987,6 +988,22 @@ func (w *Writer) SetBlockCompression(codec BlockCodec, enabled bool) {
 	}
 	w.blockCodec = normalizeBlockCodec(codec)
 	w.blockCompression = enabled
+}
+
+// SetDictCodec selects the codec used when appending dictionary-compressed
+// frames (dictID != 0). BlockCodecLZ4 selects LZ4 dictionary compression;
+// all other values select the default ZSTD dictionary codec.
+func (w *Writer) SetDictCodec(codec BlockCodec) {
+	if w == nil {
+		return
+	}
+	codec = normalizeDictCodec(codec)
+	if w.dictCodec != codec {
+		w.dictCodec = codec
+		w.skipDictID = 0
+		w.noBenefit = 0
+		w.skipRemain = 0
+	}
 }
 
 func (w *Writer) SetEncodeSampleStride(stride uint64) {
@@ -2113,6 +2130,12 @@ func (w *Writer) AppendFrameWithStatsInto(dictID uint64, dict []byte, records []
 		if w.shouldSkipCompression(rawPayloadBytes) && !forceDictProbe {
 			return writeRaw(false, 0)
 		}
+		if rawPayloadBytes == 0 {
+			return writeRaw(false, 0)
+		}
+		if w.dictCodec == BlockCodecLZ4 {
+			return w.appendLZ4DictFrameWithStatsInto(dictID, dict, records, &offsets, rawPayloadBytes, dst)
+		}
 
 		level := normalizeDictFrameEncodeLevel(w.dictFrameEncodeLevel)
 		noEntropy := !w.dictFrameEnableEntropy
@@ -2127,9 +2150,6 @@ func (w *Writer) AppendFrameWithStatsInto(dictID uint64, dict []byte, records []
 		}
 		if codecs == nil || codecs.encPool == nil {
 			return nil, FrameStats{}, ErrMissingDict
-		}
-		if rawPayloadBytes == 0 {
-			return writeRaw(false, 0)
 		}
 
 		prefixLen := FrameHeaderSize + (k * 8) + ((k + 1) * 4)
@@ -2779,6 +2799,129 @@ func (w *Writer) appendBlockFrameWithStats(records []Record, rawPayloadBytes int
 	}
 
 	w.observeProducedFrame(FrameHeader{Version: FrameVersion, Flags: flags, K: uint8(k), Reserved: uint8(w.blockCodec)}, dst[0], k)
+	return dst, FrameStats{
+		Records:            k,
+		RawPayloadBytes:    rawPayloadBytes,
+		StoredPayloadBytes: len(encoded),
+		Attempted:          true,
+		Kept:               true,
+		EncodeNs:           encodeNs,
+	}, nil
+}
+
+func (w *Writer) appendLZ4DictFrameWithStatsInto(dictID uint64, dict []byte, records []Record, offsets *[MaxFrameK + 1]uint32, rawPayloadBytes int, dst []page.ValuePtr) ([]page.ValuePtr, FrameStats, error) {
+	k := len(records)
+	writeRaw := func(attempted bool, encodeNs int64) ([]page.ValuePtr, FrameStats, error) {
+		ptrs, stats, err := w.appendRawFrameWithDictID(dictID, records, offsets, rawPayloadBytes, dst)
+		if err != nil {
+			return nil, FrameStats{}, err
+		}
+		if attempted {
+			stats.Attempted = true
+			stats.EncodeNs = encodeNs
+		}
+		return ptrs, stats, nil
+	}
+
+	payload := records[0].Value
+	if k > 1 {
+		if cap(w.rawScratch) < rawPayloadBytes {
+			w.rawScratch = make([]byte, rawPayloadBytes)
+		}
+		payload = w.rawScratch[:rawPayloadBytes]
+		off := 0
+		for i := range records {
+			off += copy(payload[off:], records[i].Value)
+		}
+	}
+
+	encodeStart := w.sampleEncodeStart()
+	encoded, encodeErr := encodeDictLZ4PayloadWithScratch(payload, dict, w.blockScratch[:0], &w.blockCodecScratch)
+	encodeNs := w.sampleEncodeEnd(encodeStart, rawPayloadBytes, k)
+	if encoded != nil {
+		w.blockScratch = encoded[:0]
+	}
+	keepCompressed := false
+	if encodeErr == nil {
+		keepCompressed = w.shouldKeepCompressed(rawPayloadBytes, len(encoded), encodeNs)
+		if !keepCompressed && shouldForceKeepLargeDictCompressed(rawPayloadBytes, len(encoded)) {
+			keepCompressed = true
+		}
+	}
+	if encodeErr != nil && !errors.Is(encodeErr, errEncodedTooLarge) {
+		return nil, FrameStats{}, encodeErr
+	}
+	if !keepCompressed {
+		if w.noBenefit < 0xff {
+			w.noBenefit++
+		}
+		w.skipRemain = dictSkipFramesAggressive(w.noBenefit, rawPayloadBytes, len(encoded), encodeNs, w.keepIoNsPerStoredByte, w.keepSafetyMargin)
+		return writeRaw(true, encodeNs)
+	}
+	w.noBenefit = 0
+	w.skipRemain = 0
+
+	bodyLen := FrameHeaderSize + (k * 8) + ((k + 1) * 4) + len(encoded)
+	if limits.MaxRecordSize > 0 && int64(HeaderSize+bodyLen) > limits.MaxRecordSize {
+		return nil, FrameStats{}, ErrRecordTooLarge
+	}
+	if bodyLen > int(^uint32(0)) {
+		return nil, FrameStats{}, ErrRecordTooLarge
+	}
+	if recordSizeExceedsMax(uint32(bodyLen)) {
+		return nil, FrameStats{}, ErrRecordTooLarge
+	}
+
+	recordLen := HeaderSize + bodyLen
+	start := w.size
+	if cap(w.scratch) < recordLen {
+		w.scratch = make([]byte, recordLen)
+	}
+	buf := w.scratch[:recordLen]
+	buf[4] = Version
+	buf[5] = recordFlagGrouped
+	buf[6] = 0
+	buf[7] = 0
+	binary.LittleEndian.PutUint64(buf[8:16], 0)
+	binary.LittleEndian.PutUint32(buf[16:20], uint32(bodyLen))
+
+	frameOff := HeaderSize
+	buf[frameOff] = FrameVersion
+	buf[frameOff+1] = FrameFlagCompressed
+	buf[frameOff+2] = byte(k)
+	buf[frameOff+3] = byte(BlockCodecLZ4)
+	binary.LittleEndian.PutUint64(buf[frameOff+4:frameOff+12], dictID)
+	frameOff += FrameHeaderSize
+	for i := 0; i < k; i++ {
+		binary.LittleEndian.PutUint64(buf[frameOff:frameOff+8], records[i].RID)
+		frameOff += 8
+	}
+	for i := 0; i < k+1; i++ {
+		binary.LittleEndian.PutUint32(buf[frameOff:frameOff+4], offsets[i])
+		frameOff += 4
+	}
+	copy(buf[frameOff:], encoded)
+
+	sum := crc.Checksum(buf[4:])
+	binary.LittleEndian.PutUint32(buf[0:4], sum)
+	if err := w.writeBytes(buf); err != nil {
+		return nil, FrameStats{}, err
+	}
+	w.size += int64(recordLen)
+
+	recordLenHint := uint32(headerWithoutCRC) + uint32(bodyLen)
+	if recordLenHint > page.ValuePtrGroupedMaxRecordLen {
+		recordLenHint = 0
+	}
+	for i := range records {
+		dst[i] = page.ValuePtr{
+			Offset: uint64(start + 4),
+			Length: page.ValuePtrMarkGrouped(recordLenHint, uint8(i)),
+			FileID: w.fileID,
+		}
+	}
+
+	w.observeProducedFrame(FrameHeader{Version: FrameVersion, Flags: FrameFlagCompressed, K: uint8(k), Reserved: uint8(BlockCodecLZ4), DictID: dictID}, dst[0], k)
 	return dst, FrameStats{
 		Records:            k,
 		RawPayloadBytes:    rawPayloadBytes,

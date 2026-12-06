@@ -3188,7 +3188,7 @@ func (db *DB) appendValueLogForRecordsObserved(l *lane, records []valuelog.Recor
 }
 
 func fallbackAutoVlogWriteMode(mode vlogCompressionMode, writeMode vlogCompressionWriteMode, allowDictFallback bool) vlogCompressionWriteMode {
-	if writeMode != vlogWriteDict {
+	if !isVlogWriteDictMode(writeMode) {
 		return writeMode
 	}
 	if mode == vlogCompressionAuto {
@@ -3436,12 +3436,14 @@ func (db *DB) newValueLogCompressionSelector() *vlogCompressionSelector {
 	if normalizeVlogCompressionMode(db.valueLogCompressionMode) == vlogCompressionAuto && normalizeVlogAutoPolicy(db.valueLogAutoPolicy) != vlogAutoThroughput {
 		seedCodec = valuelog.BlockCodecLZ4
 	}
-	return newVlogCompressionSelectorWithSeed(
+	sel := newVlogCompressionSelectorWithSeed(
 		normalizeVlogAutoPolicy(db.valueLogAutoPolicy),
 		uint64(db.valueLogIncompressibleHold),
 		uint64(db.valueLogIncompressibleProbe),
 		seedCodec,
 	)
+	sel.disableDictLZ4 = db.cow != nil
+	return sel
 }
 
 func (db *DB) initLeafLogAppendState(maxLeafVlogSeq int) {
@@ -13641,6 +13643,7 @@ func Open(dir string, backend BackendDB, opts Options) (*DB, error) {
 			uint64(valueLogIncompressibleProbe),
 			selectorSeedCodec,
 		)
+		lanes[i].vlogCompressionSelector.disableDictLZ4 = cowMode
 	}
 	if valueLogGenerationPolicyUint8 == uint8(backenddb.ValueLogGenerationHotWarmCold) && len(lanes) >= 3 {
 		// Reserve one lane for warm and one for cold; remaining lanes serve hot.
@@ -15422,6 +15425,7 @@ type vlogDictPrepareTask struct {
 	fi               int
 	dictID           uint64
 	dict             []byte
+	dictCodec        valuelog.BlockCodec
 	records          []valuelog.Record
 	blockCodec       valuelog.BlockCodec
 	blockCompression bool
@@ -16496,6 +16500,13 @@ func (db *DB) vlogDictPrepareLoop(l *lane) {
 		}
 		if !task.blockCompression {
 			preparer.SetDictFrameEncoderOptions(task.level, task.enableEntropy)
+			if task.dictID != 0 {
+				preparer.SetDictCodec(task.dictCodec)
+			} else {
+				preparer.SetDictCodec(valuelog.BlockCodecNone)
+			}
+		} else {
+			preparer.SetDictCodec(valuelog.BlockCodecNone)
 		}
 		preparer.SetBlockCompression(task.blockCodec, task.blockCompression)
 		preparer.SetKeepPolicy(task.ioNsPerStored, task.encodeNsPerRaw, task.safetyMargin)
@@ -16973,16 +16984,16 @@ func (db *DB) flushVlogRequests(l *lane, requests []vlogWriteRequest) {
 		writeMode := requests[idx].writeMode
 		blockCodec := normalizeSelectorBlockCodec(requests[idx].blockCodec)
 		dictID := requests[idx].dictID
-		if writeMode != vlogWriteDict {
+		if !isVlogWriteDictMode(writeMode) {
 			dictID = 0
 		}
 		dict := lookupVlogDictBytes(dictID, singleDictID, singleDict, dictByID)
-		if dictID == 0 || len(dict) == 0 || writeMode != vlogWriteDict {
+		if dictID == 0 || len(dict) == 0 || !isVlogWriteDictMode(writeMode) {
 			dictID = 0
 			dict = nil
-			if writeMode == vlogWriteDict {
+			if isVlogWriteDictMode(writeMode) {
 				writeMode = fallbackAutoVlogWriteMode(mode, writeMode, allowDictFallback)
-				if writeMode == vlogWriteDict {
+				if isVlogWriteDictMode(writeMode) {
 					writeMode = vlogWriteOff
 				}
 			}
@@ -17005,14 +17016,14 @@ func (db *DB) flushVlogRequests(l *lane, requests []vlogWriteRequest) {
 		rawBytes := len(requests[i].value)
 		end := i + 1
 		retainedStorageFirst := false
-		if !templateOnly && mode != vlogCompressionOff && writeMode != vlogWriteDict {
+		if !templateOnly && mode != vlogCompressionOff && !isVlogWriteDictMode(writeMode) {
 			retainedRawBytes := 0
 			retainedMaxValLen := 0
 			retainedProbe := false
 			retainedEnd := i
 			for retainedEnd < len(requests) {
 				next := normalizeQueuedRequest(retainedEnd)
-				if next.writeMode == vlogWriteDict && next.dictID != 0 {
+				if isVlogWriteDictMode(next.writeMode) && next.dictID != 0 {
 					break
 				}
 				if !valueLogPayloadLooksRetainedJSONLike(requests[retainedEnd].value) {
@@ -17066,7 +17077,7 @@ func (db *DB) flushVlogRequests(l *lane, requests []vlogWriteRequest) {
 				unitPayloadBytes = rawBytes / recordsInPlan
 			}
 			retainedStorageFirst = !templateOnly && db.retainedStorageFirstValueLogAuto(rawBytes, unitPayloadBytes, records[i:end])
-			if retainedStorageFirst && mode != vlogCompressionOff && writeMode != vlogWriteDict {
+			if retainedStorageFirst && mode != vlogCompressionOff && !isVlogWriteDictMode(writeMode) {
 				writeMode = vlogWriteBlock
 				blockCodec = chooseRetainedStorageFirstBlockCodec(l, db.valueLogBlockCodec, mode)
 				dictID = 0
@@ -17076,7 +17087,7 @@ func (db *DB) flushVlogRequests(l *lane, requests []vlogWriteRequest) {
 
 		k := 1
 		if end-i > 1 {
-			if writeMode == vlogWriteDict && dictID != 0 {
+			if isVlogWriteDictMode(writeMode) && dictID != 0 {
 				k = db.valueLogDictK(dictID)
 				k = db.chooseValueLogDictWriteK(k, end-i, rawBytes)
 				if db.disableJournal {
@@ -17101,7 +17112,7 @@ func (db *DB) flushVlogRequests(l *lane, requests []vlogWriteRequest) {
 				k = maxKBySize
 			}
 		}
-		if writeMode == vlogWriteDict && dictID != 0 {
+		if isVlogWriteDictMode(writeMode) && dictID != 0 {
 			k = db.clampValueLogDictK(k)
 		} else {
 			if k < 1 {
@@ -17133,7 +17144,7 @@ func (db *DB) flushVlogRequests(l *lane, requests []vlogWriteRequest) {
 	preparedErr := error(nil)
 	for pi := range plans {
 		plan := &plans[pi]
-		if plan.writeMode != vlogWriteDict || plan.dictID == 0 || len(plan.dict) == 0 {
+		if !isVlogWriteDictMode(plan.writeMode) || plan.dictID == 0 || len(plan.dict) == 0 {
 			continue
 		}
 		keepIoNs := ioNsPerStored
@@ -17414,7 +17425,7 @@ func (db *DB) flushVlogRequests(l *lane, requests []vlogWriteRequest) {
 		beforePlanSize := w.Size()
 		planStoredBytes := 0
 		segment := records[plan.start:plan.end]
-		if plan.writeMode != vlogWriteDict || plan.dictID == 0 {
+		if !isVlogWriteDictMode(plan.writeMode) || plan.dictID == 0 {
 			if len(segment) == 1 {
 				ptrs[plan.start], err = w.Append(0, nil, segment[0].RID, segment[0].Value)
 				if err == nil {
@@ -18074,7 +18085,7 @@ func (db *DB) shouldQueueValueLogOne(l *lane, dictID uint64, valueLen int, durab
 		return true
 	}
 	// Dict path benefits from queue coalescing even for small values.
-	if writeMode == vlogWriteDict && dictID != 0 {
+	if isVlogWriteDictMode(writeMode) && dictID != 0 {
 		return true
 	}
 	// Always queue large values.
@@ -18110,7 +18121,11 @@ func (db *DB) prepareAppendFrames(
 	if len(records) == 0 {
 		return nil, 0, nil
 	}
-	dictCompression := writeMode == vlogWriteDict && dictID != 0 && len(dict) > 0
+	dictCompression := isVlogWriteDictMode(writeMode) && dictID != 0 && len(dict) > 0
+	dictCodec := valuelog.BlockCodecNone
+	if writeMode == vlogWriteDictLZ4 {
+		dictCodec = valuelog.BlockCodecLZ4
+	}
 	blockCompression := writeMode == vlogWriteBlock && dictID == 0
 	if !dictCompression && !blockCompression {
 		return nil, 0, nil
@@ -18153,6 +18168,11 @@ func (db *DB) prepareAppendFrames(
 		preparer := getVlogFramePreparer()
 		defer putVlogFramePreparer(preparer)
 		preparer.SetDictFrameEncoderOptions(db.valueLogDictFrameEncodeLevel, db.valueLogDictFrameEnableEntropy)
+		if dictCompression {
+			preparer.SetDictCodec(dictCodec)
+		} else {
+			preparer.SetDictCodec(valuelog.BlockCodecNone)
+		}
 		preparer.SetBlockCompression(blockCodec, blockCompression)
 		preparer.SetKeepPolicy(ioNsPerStoredByte, encodeNsPerRawByte, safetyMargin)
 		preparer.SetEncodeSampleStride(0)
@@ -18218,6 +18238,7 @@ func (db *DB) prepareAppendFrames(
 			fi:               fi,
 			dictID:           dictID,
 			dict:             dict,
+			dictCodec:        dictCodec,
 			records:          records[start:end],
 			blockCodec:       blockCodec,
 			blockCompression: blockCompression,
@@ -18408,7 +18429,7 @@ func (db *DB) appendValueLogInternalObserved(l *lane, dictID uint64, dict []byte
 	outerLeafPayloadsOnly := payloadKindForFallback == vlogPayloadKindOuterLeaf
 	dictFallbackWriteMode := func(current vlogCompressionWriteMode) vlogCompressionWriteMode {
 		next := fallbackAutoVlogWriteMode(mode, current, allowDictFallback)
-		if mode == vlogCompressionDict && next == vlogWriteDict && outerLeafPayloadsOnly {
+		if mode == vlogCompressionDict && isVlogWriteDictMode(next) && outerLeafPayloadsOnly {
 			// Keep explicit dict mode strict for value payloads, but avoid writing
 			// known outer-leaf pages raw when dict is bypassed.
 			return vlogWriteBlock
@@ -18455,7 +18476,7 @@ func (db *DB) appendValueLogInternalObserved(l *lane, dictID uint64, dict []byte
 	}
 	probeCompression := selectorProbe
 	paused := false
-	if writeMode != vlogWriteDict {
+	if !isVlogWriteDictMode(writeMode) {
 		dictID = 0
 		dict = nil
 		normalizeNoDictBlockCodec()
@@ -18570,7 +18591,11 @@ func (db *DB) appendValueLogInternalObserved(l *lane, dictID uint64, dict []byte
 	finalWriteMode := vlogWriteOff
 	switch {
 	case dictID != 0 && len(dict) > 0:
-		finalWriteMode = vlogWriteDict
+		if writeMode == vlogWriteDictLZ4 {
+			finalWriteMode = vlogWriteDictLZ4
+		} else {
+			finalWriteMode = vlogWriteDict
+		}
 	case blockMode:
 		finalWriteMode = vlogWriteBlock
 	default:
@@ -18725,7 +18750,7 @@ func (db *DB) appendValueLogInternalObserved(l *lane, dictID uint64, dict []byte
 	hasRawInto := rawWriterInto != nil
 	hasRawBufferedInto := rawBufferedInto != nil
 	usePreparedFrames := preparedAppender != nil && len(preparedDictFrames) > 0 &&
-		(finalWriteMode == vlogWriteDict || finalWriteMode == vlogWriteBlock)
+		(isVlogWriteDictMode(finalWriteMode) || finalWriteMode == vlogWriteBlock)
 	segmentStartSize := w.Size()
 
 	if policySetter != nil && !usePreparedFrames {
@@ -19324,7 +19349,7 @@ func (db *DB) appendValueLogOneInternal(l *lane, dictID uint64, dict []byte, rid
 	retainedStorageFirstValue := db.retainedStorageFirstValueLogAutoValue(value)
 	dictFallbackWriteMode := func(current vlogCompressionWriteMode) vlogCompressionWriteMode {
 		next := fallbackAutoVlogWriteMode(mode, current, allowDictFallback)
-		if mode == vlogCompressionDict && next == vlogWriteDict && outerLeafPayload {
+		if mode == vlogCompressionDict && isVlogWriteDictMode(next) && outerLeafPayload {
 			// In explicit dict mode, keep outer-leaf pages on block codecs when
 			// dict compression is bypassed.
 			return vlogWriteBlock
@@ -19363,7 +19388,7 @@ func (db *DB) appendValueLogOneInternal(l *lane, dictID uint64, dict []byte, rid
 		blockCodec = chooseRetainedStorageFirstBlockCodec(l, db.valueLogBlockCodec, mode)
 	}
 	probeCompression := selectorProbe
-	if writeMode != vlogWriteDict {
+	if !isVlogWriteDictMode(writeMode) {
 		dictID = 0
 		dict = nil
 		normalizeNoDictBlockCodec()
@@ -19408,7 +19433,11 @@ func (db *DB) appendValueLogOneInternal(l *lane, dictID uint64, dict []byte, rid
 	finalWriteMode := vlogWriteOff
 	switch {
 	case dictID != 0:
-		finalWriteMode = vlogWriteDict
+		if writeMode == vlogWriteDictLZ4 {
+			finalWriteMode = vlogWriteDictLZ4
+		} else {
+			finalWriteMode = vlogWriteDict
+		}
 	case writeMode == vlogWriteBlock:
 		finalWriteMode = vlogWriteBlock
 	default:
@@ -29916,6 +29945,13 @@ func (db *DB) setVlogWriterMode(l *lane, w valueWriter, mode vlogCompressionWrit
 		return
 	}
 	setter.SetBlockCompression(codec, mode == vlogWriteBlock)
+	if dcSetter, ok := any(w).(dictCodecSetter); ok {
+		if mode == vlogWriteDictLZ4 {
+			dcSetter.SetDictCodec(valuelog.BlockCodecLZ4)
+		} else {
+			dcSetter.SetDictCodec(valuelog.BlockCodecNone)
+		}
+	}
 	if l != nil {
 		l.vlogModeWriter = w
 		l.vlogModeSet = true
@@ -31233,7 +31269,7 @@ func (db *DB) allowAutoDictSampling(l *lane, writeMode vlogCompressionWriteMode,
 	if !bootstrap && l != nil && l.vlogCompressionSelector != nil {
 		allow = l.vlogCompressionSelector.allowDictSampling(writeMode)
 	}
-	if !allow || bootstrap || writeMode == vlogWriteDict {
+	if !allow || bootstrap || isVlogWriteDictMode(writeMode) {
 		return allow
 	}
 	if unitPayloadBytes <= 256 {

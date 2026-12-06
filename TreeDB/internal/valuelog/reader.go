@@ -1077,6 +1077,29 @@ func decodeFramePayloadTo(header FrameHeader, payload []byte, dictLookup DictLoo
 		}
 		return decodeBlockPayload(header.Reserved, payload, rawLen, dst)
 	}
+	if header.DictID != 0 && header.Flags&FrameFlagCompressed != 0 && header.Reserved != 0 {
+		if BlockCodec(header.Reserved) != BlockCodecLZ4 {
+			return nil, UnsupportedBlockCodecError{CodecID: header.Reserved}
+		}
+		if dictLookup == nil {
+			return nil, ErrMissingDict
+		}
+		dict, err := dictLookup(header.DictID)
+		if err != nil {
+			return nil, err
+		}
+		if len(dict) == 0 {
+			return nil, ErrMissingDict
+		}
+		if dst == nil {
+			dst = make([]byte, 0, rawLen)
+		} else if cap(dst) < int(rawLen) {
+			dst = make([]byte, 0, rawLen)
+		} else {
+			dst = dst[:0:rawLen]
+		}
+		return decodeDictLZ4Payload(payload, dict, rawLen, dst)
+	}
 	var dec *zstd.Decoder
 	var release func()
 	if header.DictID != 0 {
