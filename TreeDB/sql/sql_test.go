@@ -113,17 +113,25 @@ func TestSQLFailClosedUnsupported(t *testing.T) {
 		})
 	}
 
-	// Verify read-write BeginTx fails closed with ErrTransactionsUnsupported.
+	// Verify read-write Begin and BeginTx succeed and commit/rollback cleanly.
 	mgr, cleanup := openTestManager(t)
 	defer cleanup()
 	db := tdbsql.OpenDB(mgr)
 	defer func() { _ = db.Close() }()
 
-	if _, err := db.Begin(); !errors.Is(err, tdbsql.ErrTransactionsUnsupported) {
-		t.Fatalf("Begin(): expected ErrTransactionsUnsupported, got %v", err)
+	tx, err := db.Begin()
+	if err != nil {
+		t.Fatalf("Begin(): expected nil error, got %v", err)
 	}
-	if _, err := db.BeginTx(context.Background(), &stdsql.TxOptions{ReadOnly: false}); !errors.Is(err, tdbsql.ErrTransactionsUnsupported) {
-		t.Fatalf("BeginTx(ReadOnly=false): expected ErrTransactionsUnsupported, got %v", err)
+	if err := tx.Rollback(); err != nil {
+		t.Fatalf("Begin().Rollback(): %v", err)
+	}
+	tx2, err := db.BeginTx(context.Background(), &stdsql.TxOptions{ReadOnly: false})
+	if err != nil {
+		t.Fatalf("BeginTx(ReadOnly=false): expected nil error, got %v", err)
+	}
+	if err := tx2.Commit(); err != nil {
+		t.Fatalf("BeginTx(ReadOnly=false).Commit(): %v", err)
 	}
 }
 
@@ -1468,10 +1476,10 @@ func TestSQLCodeRabbitFixes(t *testing.T) {
 
 		_, err := db.BeginTx(context.Background(), &stdsql.TxOptions{
 			ReadOnly:  true,
-			Isolation: stdsql.LevelSerializable,
+			Isolation: stdsql.LevelReadUncommitted,
 		})
 		if !errors.Is(err, tdbsql.ErrTransactionsUnsupported) {
-			t.Fatalf("expected ErrTransactionsUnsupported for LevelSerializable, got %v", err)
+			t.Fatalf("expected ErrTransactionsUnsupported for LevelReadUncommitted, got %v", err)
 		}
 	})
 }

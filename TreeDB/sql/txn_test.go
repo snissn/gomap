@@ -1,0 +1,650 @@
+package sql_test
+
+import (
+	"context"
+	stdsql "database/sql"
+	"errors"
+	"fmt"
+	"path/filepath"
+	"testing"
+
+	"github.com/snissn/gomap/TreeDB/collections"
+	tdbsql "github.com/snissn/gomap/TreeDB/sql"
+)
+
+func createTestAccountsTable(t *testing.T, db *stdsql.DB) {
+	t.Helper()
+	if _, err := db.Exec(`CREATE TABLE accounts WITH (document_format = 'json')`); err != nil {
+		t.Fatalf("CREATE TABLE accounts: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO accounts (_id, owner, balance) VALUES ('a1', 'alice', 100), ('a2', 'bob', 200)`); err != nil {
+		t.Fatalf("seed accounts: %v", err)
+	}
+}
+
+func TestSQLTxn_BeginCommitAndRollback(t *testing.T) {
+	mgr, cleanup := openTestManager(t)
+	defer cleanup()
+	db := tdbsql.OpenDB(mgr)
+	defer func() { _ = db.Close() }()
+	createTestAccountsTable(t, db)
+
+	// 1. Begin -> INSERT + UPDATE -> Commit.
+	tx, err := db.Begin()
+	if err != nil {
+		t.Fatalf("db.Begin(): %v", err)
+	}
+	if _, err := tx.Exec(`INSERT INTO accounts (_id, owner, balance) VALUES ('a3', 'carol', 300)`); err != nil {
+		t.Fatalf("tx INSERT: %v", err)
+	}
+	if _, err := tx.Exec(`UPDATE accounts SET balance = balance - 25 WHERE _id = 'a1'`); err != nil {
+		t.Fatalf("tx UPDATE a1: %v", err)
+	}
+	if _, err := tx.Exec(`UPDATE accounts SET balance = balance + 25 WHERE _id = 'a2'`); err != nil {
+		t.Fatalf("tx UPDATE a2: %v", err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatalf("tx.Commit(): %v", err)
+	}
+
+	var b1, b2, b3 int64
+	if err := db.QueryRow(`SELECT balance FROM accounts WHERE _id = 'a1'`).Scan(&b1); err != nil || b1 != 75 {
+		t.Fatalf("a1 balance after commit: got (%d, %v), want (75, nil)", b1, err)
+	}
+	if err := db.QueryRow(`SELECT balance FROM accounts WHERE _id = 'a2'`).Scan(&b2); err != nil || b2 != 225 {
+		t.Fatalf("a2 balance after commit: got (%d, %v), want (225, nil)", b2, err)
+	}
+	if err := db.QueryRow(`SELECT balance FROM accounts WHERE _id = 'a3'`).Scan(&b3); err != nil || b3 != 300 {
+		t.Fatalf("a3 balance after commit: got (%d, %v), want (300, nil)", b3, err)
+	}
+
+	// 2. Begin -> INSERT + UPDATE + DELETE -> Rollback.
+	tx2, err := db.Begin()
+	if err != nil {
+		t.Fatalf("db.Begin() #2: %v", err)
+	}
+	if _, err := tx2.Exec(`INSERT INTO accounts (_id, owner, balance) VALUES ('a4', 'dave', 400)`); err != nil {
+		t.Fatalf("tx2 INSERT: %v", err)
+	}
+	if _, err := tx2.Exec(`UPDATE accounts SET balance = 9999 WHERE _id = 'a1'`); err != nil {
+		t.Fatalf("tx2 UPDATE: %v", err)
+	}
+	if _, err := tx2.Exec(`DELETE FROM accounts WHERE _id = 'a2'`); err != nil {
+		t.Fatalf("tx2 DELETE: %v", err)
+	}
+	if err := tx2.Rollback(); err != nil {
+		t.Fatalf("tx2.Rollback(): %v", err)
+	}
+
+	// Verify state unchanged after rollback.
+	if err := db.QueryRow(`SELECT balance FROM accounts WHERE _id = 'a1'`).Scan(&b1); err != nil || b1 != 75 {
+		t.Fatalf("a1 balance after rollback: got (%d, %v), want (75, nil)", b1, err)
+	}
+	if err := db.QueryRow(`SELECT balance FROM accounts WHERE _id = 'a2'`).Scan(&b2); err != nil || b2 != 225 {
+		t.Fatalf("a2 balance after rollback: got (%d, %v), want (225, nil)", b2, err)
+	}
+	var cnt int64
+	if err := db.QueryRow(`SELECT COUNT(*) FROM accounts`).Scan(&cnt); err != nil || cnt != 3 {
+		t.Fatalf("account count after rollback: got (%d, %v), want (3, nil)", cnt, err)
+	}
+}
+
+func TestSQLTxn_RYOW_PointAndScan(t *testing.T) {
+	mgr, cleanup := openTestManager(t)
+	defer cleanup()
+	db := tdbsql.OpenDB(mgr)
+	defer func() { _ = db.Close() }()
+	createTestAccountsTable(t, db)
+
+	tx, err := db.Begin()
+	if err != nil {
+		t.Fatalf("Begin: %v", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	// Stage INSERT, UPDATE, and DELETE.
+	if _, err := tx.Exec(`INSERT INTO accounts (_id, owner, balance) VALUES ('a3', 'carol', 300), ('a4', 'alice', 50)`); err != nil {
+		t.Fatalf("tx INSERT: %v", err)
+	}
+	if _, err := tx.Exec(`UPDATE accounts SET balance = balance + 40 WHERE owner = 'alice'`); err != nil {
+		t.Fatalf("tx UPDATE WHERE owner='alice': %v", err)
+	}
+	if _, err := tx.Exec(`DELETE FROM accounts WHERE _id = 'a2'`); err != nil {
+		t.Fatalf("tx DELETE a2: %v", err)
+	}
+
+	// Point lookup RYOW (_id = ? fast path).
+	var b1, b3, b4 int64
+	if err := tx.QueryRow(`SELECT balance FROM accounts WHERE _id = ?`, "a1").Scan(&b1); err != nil || b1 != 140 {
+		t.Fatalf("RYOW point a1: got (%d, %v), want (140, nil)", b1, err)
+	}
+	if err := tx.QueryRow(`SELECT balance FROM accounts WHERE _id = 'a3'`).Scan(&b3); err != nil || b3 != 300 {
+		t.Fatalf("RYOW point a3: got (%d, %v), want (300, nil)", b3, err)
+	}
+	if err := tx.QueryRow(`SELECT balance FROM accounts WHERE _id = ?`, "a4").Scan(&b4); err != nil || b4 != 90 {
+		t.Fatalf("RYOW point a4: got (%d, %v), want (90, nil)", b4, err)
+	}
+	var deleted int64
+	if err := tx.QueryRow(`SELECT balance FROM accounts WHERE _id = 'a2'`).Scan(&deleted); !errors.Is(err, stdsql.ErrNoRows) {
+		t.Fatalf("RYOW point deleted a2: expected ErrNoRows, got (%d, %v)", deleted, err)
+	}
+
+	// Scan with WHERE + ORDER BY + LIMIT.
+	rows, err := tx.Query(`SELECT _id, balance FROM accounts WHERE balance >= 90 ORDER BY balance DESC LIMIT 2`)
+	if err != nil {
+		t.Fatalf("RYOW scan: %v", err)
+	}
+	var gotIDs []string
+	var gotBals []int64
+	for rows.Next() {
+		var id string
+		var bal int64
+		if err := rows.Scan(&id, &bal); err != nil {
+			t.Fatalf("scan row: %v", err)
+		}
+		gotIDs = append(gotIDs, id)
+		gotBals = append(gotBals, bal)
+	}
+	_ = rows.Close()
+	if len(gotIDs) != 2 || gotIDs[0] != "a3" || gotBals[0] != 300 || gotIDs[1] != "a1" || gotBals[1] != 140 {
+		t.Fatalf("RYOW scan order/limit: got ids=%v bals=%v, want [a3 a1] [300 140]", gotIDs, gotBals)
+	}
+
+	// Scan with GROUP BY + aggregates.
+	gRows, err := tx.Query(`SELECT owner, COUNT(*) AS cnt, SUM(balance) AS total FROM accounts GROUP BY owner ORDER BY total DESC`)
+	if err != nil {
+		t.Fatalf("RYOW group by: %v", err)
+	}
+	type grp struct {
+		owner string
+		cnt   int64
+		total int64
+	}
+	var grps []grp
+	for gRows.Next() {
+		var g grp
+		if err := gRows.Scan(&g.owner, &g.cnt, &g.total); err != nil {
+			t.Fatalf("scan grp: %v", err)
+		}
+		grps = append(grps, g)
+	}
+	_ = gRows.Close()
+	if len(grps) != 2 || grps[0] != (grp{"carol", 1, 300}) || grps[1] != (grp{"alice", 2, 230}) {
+		t.Fatalf("RYOW group by: got %+v, want [{carol 1 300} {alice 2 230}]", grps)
+	}
+
+	if err := tx.Commit(); err != nil {
+		t.Fatalf("Commit: %v", err)
+	}
+}
+
+func TestSQLTxn_SnapshotIsolationTwoConns(t *testing.T) {
+	mgr, cleanup := openTestManager(t)
+	defer cleanup()
+	db := tdbsql.OpenDB(mgr)
+	defer func() { _ = db.Close() }()
+	db.SetMaxOpenConns(4)
+	createTestAccountsTable(t, db)
+
+	ctx := context.Background()
+	tx1, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatalf("tx1 BeginTx: %v", err)
+	}
+	defer func() { _ = tx1.Rollback() }()
+
+	// tx1 stages a write (not yet committed).
+	if _, err := tx1.Exec(`INSERT INTO accounts (_id, owner, balance) VALUES ('a3', 'carol', 300)`); err != nil {
+		t.Fatalf("tx1 INSERT: %v", err)
+	}
+
+	// Concurrent connection (tx2) must NOT see tx1's uncommitted row.
+	tx2, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatalf("tx2 BeginTx: %v", err)
+	}
+	var cnt2 int64
+	if err := tx2.QueryRow(`SELECT COUNT(*) FROM accounts`).Scan(&cnt2); err != nil || cnt2 != 2 {
+		t.Fatalf("tx2 should see 2 rows before tx1 commits, got (%d, %v)", cnt2, err)
+	}
+
+	// tx2 inserts 'a4' and updates 'a2', then commits.
+	if _, err := tx2.Exec(`INSERT INTO accounts (_id, owner, balance) VALUES ('a4', 'dave', 400)`); err != nil {
+		t.Fatalf("tx2 INSERT: %v", err)
+	}
+	if _, err := tx2.Exec(`UPDATE accounts SET balance = 250 WHERE _id = 'a2'`); err != nil {
+		t.Fatalf("tx2 UPDATE: %v", err)
+	}
+	if err := tx2.Commit(); err != nil {
+		t.Fatalf("tx2 Commit: %v", err)
+	}
+
+	// tx1 MUST still see its original snapshot (a2=200, no a4) + its own staged a3.
+	var a2InTx1 int64
+	if err := tx1.QueryRow(`SELECT balance FROM accounts WHERE _id = 'a2'`).Scan(&a2InTx1); err != nil || a2InTx1 != 200 {
+		t.Fatalf("tx1 snapshot isolation a2: got (%d, %v), want (200, nil)", a2InTx1, err)
+	}
+	var a4InTx1 int64
+	if err := tx1.QueryRow(`SELECT balance FROM accounts WHERE _id = 'a4'`).Scan(&a4InTx1); !errors.Is(err, stdsql.ErrNoRows) {
+		t.Fatalf("tx1 snapshot isolation a4: expected ErrNoRows, got (%d, %v)", a4InTx1, err)
+	}
+
+	// tx1 commits non-conflicting a3; both a3 and a4 must be visible afterward.
+	if err := tx1.Commit(); err != nil {
+		t.Fatalf("tx1 Commit: %v", err)
+	}
+	var totalCnt int64
+	if err := db.QueryRow(`SELECT COUNT(*) FROM accounts`).Scan(&totalCnt); err != nil || totalCnt != 4 {
+		t.Fatalf("final count: got (%d, %v), want (4, nil)", totalCnt, err)
+	}
+}
+
+func TestSQLTxn_WriteWriteConflictAndRecovery(t *testing.T) {
+	mgr, cleanup := openTestManager(t)
+	defer cleanup()
+	db := tdbsql.OpenDB(mgr)
+	defer func() { _ = db.Close() }()
+	db.SetMaxOpenConns(4)
+	createTestAccountsTable(t, db)
+
+	ctx := context.Background()
+	conn1, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatalf("conn1: %v", err)
+	}
+	defer func() { _ = conn1.Close() }()
+	conn2, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatalf("conn2: %v", err)
+	}
+	defer func() { _ = conn2.Close() }()
+
+	tx1, err := conn1.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatalf("tx1 BeginTx: %v", err)
+	}
+	defer func() { _ = tx1.Rollback() }()
+	tx2, err := conn2.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatalf("tx2 BeginTx: %v", err)
+	}
+	defer func() { _ = tx2.Rollback() }()
+
+	if _, err := tx1.ExecContext(ctx, `UPDATE accounts SET balance = 111 WHERE _id = 'a1'`); err != nil {
+		t.Fatalf("tx1 UPDATE: %v", err)
+	}
+	if _, err := tx2.ExecContext(ctx, `UPDATE accounts SET balance = 222 WHERE _id = 'a1'`); err != nil {
+		t.Fatalf("tx2 UPDATE: %v", err)
+	}
+
+	if err := tx1.Commit(); err != nil {
+		t.Fatalf("tx1 Commit: %v", err)
+	}
+	if err := tx2.Commit(); !errors.Is(err, collections.ErrTxnConflict) {
+		t.Fatalf("tx2 Commit: expected collections.ErrTxnConflict, got %v", err)
+	}
+
+	// Verify conn2 is cleanly recovered and not wedged after conflict.
+	var bal int64
+	if err := conn2.QueryRowContext(ctx, `SELECT balance FROM accounts WHERE _id = 'a1'`).Scan(&bal); err != nil || bal != 111 {
+		t.Fatalf("conn2 read after conflict: got (%d, %v), want (111, nil)", bal, err)
+	}
+	tx3, err := conn2.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatalf("conn2 new BeginTx after conflict: %v", err)
+	}
+	if _, err := tx3.ExecContext(ctx, `UPDATE accounts SET balance = 333 WHERE _id = 'a1'`); err != nil {
+		t.Fatalf("tx3 UPDATE: %v", err)
+	}
+	if err := tx3.Commit(); err != nil {
+		t.Fatalf("tx3 Commit: %v", err)
+	}
+	if err := db.QueryRow(`SELECT balance FROM accounts WHERE _id = 'a1'`).Scan(&bal); err != nil || bal != 333 {
+		t.Fatalf("a1 after recovery commit: got (%d, %v), want (333, nil)", bal, err)
+	}
+}
+
+func TestSQLTxn_SQLControlStatementsAndMixingGuard(t *testing.T) {
+	mgr, cleanup := openTestManager(t)
+	defer cleanup()
+	db := tdbsql.OpenDB(mgr)
+	defer func() { _ = db.Close() }()
+	createTestAccountsTable(t, db)
+
+	ctx := context.Background()
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatalf("db.Conn: %v", err)
+	}
+	defer func() { _ = conn.Close() }()
+
+	// COMMIT / ROLLBACK with no active txn must error.
+	if _, err := conn.ExecContext(ctx, `COMMIT`); err == nil {
+		t.Fatalf("expected error for COMMIT with no active txn")
+	}
+	if _, err := conn.ExecContext(ctx, `ROLLBACK`); err == nil {
+		t.Fatalf("expected error for ROLLBACK with no active txn")
+	}
+
+	// SQL BEGIN with comments/whitespace/semicolon -> INSERT -> COMMIT.
+	if _, err := conn.ExecContext(ctx, "/* start */ -- comment\n  begin transaction ; "); err != nil {
+		t.Fatalf("SQL BEGIN TRANSACTION: %v", err)
+	}
+	// Nested BEGIN must fail closed.
+	if _, err := conn.ExecContext(ctx, `BEGIN`); !errors.Is(err, tdbsql.ErrTransactionsUnsupported) {
+		t.Fatalf("nested BEGIN: expected ErrTransactionsUnsupported, got %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `INSERT INTO accounts (_id, owner, balance) VALUES ('s1', 'sql1', 50)`); err != nil {
+		t.Fatalf("SQL txn INSERT: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `COMMIT WORK;`); err != nil {
+		t.Fatalf("SQL COMMIT WORK: %v", err)
+	}
+
+	var bal int64
+	if err := conn.QueryRowContext(ctx, `SELECT balance FROM accounts WHERE _id = 's1'`).Scan(&bal); err != nil || bal != 50 {
+		t.Fatalf("s1 after SQL COMMIT: got (%d, %v), want (50, nil)", bal, err)
+	}
+
+	// SQL BEGIN -> INSERT -> ROLLBACK.
+	if _, err := conn.ExecContext(ctx, `BEGIN`); err != nil {
+		t.Fatalf("SQL BEGIN #2: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `INSERT INTO accounts (_id, owner, balance) VALUES ('s2', 'sql2', 60)`); err != nil {
+		t.Fatalf("SQL txn INSERT s2: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `ROLLBACK TRANSACTION`); err != nil {
+		t.Fatalf("SQL ROLLBACK TRANSACTION: %v", err)
+	}
+	if err := conn.QueryRowContext(ctx, `SELECT balance FROM accounts WHERE _id = 's2'`).Scan(&bal); !errors.Is(err, stdsql.ErrNoRows) {
+		t.Fatalf("s2 after SQL ROLLBACK: expected ErrNoRows, got (%d, %v)", bal, err)
+	}
+
+	// Mixing guard: driver-managed tx must reject SQL BEGIN/COMMIT/ROLLBACK.
+	tx, err := conn.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatalf("conn.BeginTx: %v", err)
+	}
+	for _, q := range []string{"BEGIN", "COMMIT", "ROLLBACK"} {
+		if _, err := tx.ExecContext(ctx, q); !errors.Is(err, tdbsql.ErrTransactionsUnsupported) {
+			t.Fatalf("mixing guard %q in driver tx: expected ErrTransactionsUnsupported, got %v", q, err)
+		}
+	}
+	if err := tx.Rollback(); err != nil {
+		t.Fatalf("tx.Rollback: %v", err)
+	}
+}
+
+func TestSQLTxn_ReadOnlySnapshotAndIsolationLevels(t *testing.T) {
+	mgr, cleanup := openTestManager(t)
+	defer cleanup()
+	db := tdbsql.OpenDB(mgr)
+	defer func() { _ = db.Close() }()
+	db.SetMaxOpenConns(4)
+	createTestAccountsTable(t, db)
+
+	ctx := context.Background()
+
+	// Unsupported isolation level fails closed.
+	if _, err := db.BeginTx(ctx, &stdsql.TxOptions{Isolation: stdsql.LevelReadUncommitted}); !errors.Is(err, tdbsql.ErrTransactionsUnsupported) {
+		t.Fatalf("LevelReadUncommitted: expected ErrTransactionsUnsupported, got %v", err)
+	}
+
+	// Read-only transaction pins a snapshot and rejects writes & DDL.
+	roTx, err := db.BeginTx(ctx, &stdsql.TxOptions{ReadOnly: true, Isolation: stdsql.LevelSnapshot})
+	if err != nil {
+		t.Fatalf("BeginTx ReadOnly Snapshot: %v", err)
+	}
+
+	// Concurrent writer updates a1 and commits.
+	if _, err := db.Exec(`UPDATE accounts SET balance = 777 WHERE _id = 'a1'`); err != nil {
+		t.Fatalf("concurrent UPDATE: %v", err)
+	}
+
+	// Read-only tx MUST still see a1=100 from its pinned snapshot.
+	var bal int64
+	if err := roTx.QueryRow(`SELECT balance FROM accounts WHERE _id = 'a1'`).Scan(&bal); err != nil || bal != 100 {
+		t.Fatalf("read-only snapshot a1: got (%d, %v), want (100, nil)", bal, err)
+	}
+	if _, err := roTx.Exec(`UPDATE accounts SET balance = 0 WHERE _id = 'a1'`); !errors.Is(err, tdbsql.ErrTransactionsUnsupported) {
+		t.Fatalf("read-only UPDATE: expected ErrTransactionsUnsupported, got %v", err)
+	}
+	if _, err := roTx.Exec(`CREATE TABLE should_fail`); !errors.Is(err, tdbsql.ErrTransactionsUnsupported) {
+		t.Fatalf("read-only DDL: expected ErrTransactionsUnsupported, got %v", err)
+	}
+	if err := roTx.Commit(); err != nil {
+		t.Fatalf("read-only Commit: %v", err)
+	}
+
+	// LevelSerializable detects read-write conflicts.
+	sTx, err := db.BeginTx(ctx, &stdsql.TxOptions{Isolation: stdsql.LevelSerializable})
+	if err != nil {
+		t.Fatalf("BeginTx Serializable: %v", err)
+	}
+	if err := sTx.QueryRow(`SELECT balance FROM accounts WHERE _id = 'a1'`).Scan(&bal); err != nil || bal != 777 {
+		t.Fatalf("serializable read a1: got (%d, %v), want (777, nil)", bal, err)
+	}
+	// Concurrent write to a1 (which sTx read).
+	if _, err := db.Exec(`UPDATE accounts SET balance = 888 WHERE _id = 'a1'`); err != nil {
+		t.Fatalf("concurrent UPDATE a1: %v", err)
+	}
+	// sTx writes a2 (disjoint key), Commit should detect read-set conflict on a1.
+	if _, err := sTx.Exec(`UPDATE accounts SET balance = 201 WHERE _id = 'a2'`); err != nil {
+		t.Fatalf("sTx UPDATE a2: %v", err)
+	}
+	if err := sTx.Commit(); !errors.Is(err, collections.ErrTxnConflict) {
+		t.Fatalf("serializable Commit conflict: expected collections.ErrTxnConflict, got %v", err)
+	}
+}
+
+func TestSQLTxn_ResetSessionAndCloseAbort(t *testing.T) {
+	mgr, cleanup := openTestManager(t)
+	defer cleanup()
+	db := tdbsql.OpenDB(mgr)
+	defer func() { _ = db.Close() }()
+	db.SetMaxOpenConns(1)
+	db.SetMaxIdleConns(1)
+	createTestAccountsTable(t, db)
+
+	ctx := context.Background()
+
+	// Borrow conn, open SQL BEGIN, insert uncommitted row, return conn to pool.
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatalf("db.Conn: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `BEGIN`); err != nil {
+		t.Fatalf("SQL BEGIN: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `INSERT INTO accounts (_id, owner, balance) VALUES ('leak1', 'ghost', 1)`); err != nil {
+		t.Fatalf("SQL INSERT: %v", err)
+	}
+	if err := conn.Close(); err != nil {
+		t.Fatalf("conn.Close (return to pool): %v", err)
+	}
+
+	// Next query reuses the pooled connection; ResetSession must have aborted the uncommitted txn.
+	var bal int64
+	if err := db.QueryRow(`SELECT balance FROM accounts WHERE _id = 'leak1'`).Scan(&bal); !errors.Is(err, stdsql.ErrNoRows) {
+		t.Fatalf("leak1 after ResetSession: expected ErrNoRows, got (%d, %v)", bal, err)
+	}
+	// A fresh BEGIN on the reused connection must succeed (no stale activeTx).
+	tx, err := db.Begin()
+	if err != nil {
+		t.Fatalf("Begin after ResetSession: %v", err)
+	}
+	if err := tx.Rollback(); err != nil {
+		t.Fatalf("Rollback: %v", err)
+	}
+
+	// Close() on a direct driver connection with uncommitted SQL BEGIN must abort cleanly.
+	db.SetMaxIdleConns(0) // force physical Close() on conn.Close()
+	conn2, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatalf("db.Conn #2: %v", err)
+	}
+	if _, err := conn2.ExecContext(ctx, `BEGIN`); err != nil {
+		t.Fatalf("SQL BEGIN #2: %v", err)
+	}
+	if _, err := conn2.ExecContext(ctx, `INSERT INTO accounts (_id, owner, balance) VALUES ('leak2', 'ghost2', 2)`); err != nil {
+		t.Fatalf("SQL INSERT #2: %v", err)
+	}
+	if err := conn2.Close(); err != nil {
+		t.Fatalf("conn2.Close: %v", err)
+	}
+	if err := db.QueryRow(`SELECT balance FROM accounts WHERE _id = 'leak2'`).Scan(&bal); !errors.Is(err, stdsql.ErrNoRows) {
+		t.Fatalf("leak2 after physical Close: expected ErrNoRows, got (%d, %v)", bal, err)
+	}
+}
+
+func TestSQLTxn_FailClosedGuardsAndNonPoisoningErrors(t *testing.T) {
+	mgr, cleanup := openTestManager(t)
+	defer cleanup()
+	db := tdbsql.OpenDB(mgr)
+	defer func() { _ = db.Close() }()
+	createTestAccountsTable(t, db)
+
+	tx, err := db.Begin()
+	if err != nil {
+		t.Fatalf("Begin: %v", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	// 1. Updating _id fails closed with ErrUnsupportedSQL.
+	if _, err := tx.Exec(`UPDATE accounts SET _id = 'a99' WHERE _id = 'a1'`); !errors.Is(err, tdbsql.ErrUnsupportedSQL) {
+		t.Fatalf("UPDATE _id in txn: expected ErrUnsupportedSQL, got %v", err)
+	}
+
+	// 2. DDL inside transaction fails closed with ErrTransactionsUnsupported.
+	for _, ddl := range []string{
+		`CREATE TABLE t_in_tx`,
+		`DROP TABLE accounts`,
+		`CREATE INDEX idx_bal ON accounts (balance)`,
+	} {
+		if _, err := tx.Exec(ddl); !errors.Is(err, tdbsql.ErrTransactionsUnsupported) {
+			t.Fatalf("DDL %q in txn: expected ErrTransactionsUnsupported, got %v", ddl, err)
+		}
+	}
+
+	// 3. Duplicate _id insert fails, but does NOT poison the transaction.
+	if _, err := tx.Exec(`INSERT INTO accounts (_id, owner, balance) VALUES ('a1', 'dup', 999)`); !errors.Is(err, collections.ErrDocumentExists) {
+		t.Fatalf("duplicate INSERT in txn: expected ErrDocumentExists, got %v", err)
+	}
+
+	// Subsequent valid statement + Commit must still succeed.
+	if _, err := tx.Exec(`INSERT INTO accounts (_id, owner, balance) VALUES ('a5', 'eve', 500)`); err != nil {
+		t.Fatalf("valid INSERT after failed statement: %v", err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatalf("Commit after non-poisoning errors: %v", err)
+	}
+
+	var bal int64
+	if err := db.QueryRow(`SELECT balance FROM accounts WHERE _id = 'a5'`).Scan(&bal); err != nil || bal != 500 {
+		t.Fatalf("a5 after commit: got (%d, %v), want (500, nil)", bal, err)
+	}
+}
+
+func TestSQLTxn_ReopenDurability(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "txn-reopen-db")
+
+	db1, err := stdsql.Open("treedb", dir)
+	if err != nil {
+		t.Fatalf("sql.Open #1: %v", err)
+	}
+	createTestAccountsTable(t, db1)
+
+	txCommit, err := db1.Begin()
+	if err != nil {
+		t.Fatalf("txCommit Begin: %v", err)
+	}
+	if _, err := txCommit.Exec(`INSERT INTO accounts (_id, owner, balance) VALUES ('c1', 'committed', 1234)`); err != nil {
+		t.Fatalf("txCommit INSERT: %v", err)
+	}
+	if _, err := txCommit.Exec(`UPDATE accounts SET balance = 555 WHERE _id = 'a1'`); err != nil {
+		t.Fatalf("txCommit UPDATE: %v", err)
+	}
+	if err := txCommit.Commit(); err != nil {
+		t.Fatalf("txCommit Commit: %v", err)
+	}
+
+	txAbort, err := db1.Begin()
+	if err != nil {
+		t.Fatalf("txAbort Begin: %v", err)
+	}
+	if _, err := txAbort.Exec(`INSERT INTO accounts (_id, owner, balance) VALUES ('r1', 'rolledback', 9999)`); err != nil {
+		t.Fatalf("txAbort INSERT: %v", err)
+	}
+	if err := txAbort.Rollback(); err != nil {
+		t.Fatalf("txAbort Rollback: %v", err)
+	}
+
+	if err := db1.Close(); err != nil {
+		t.Fatalf("db1.Close: %v", err)
+	}
+
+	// Reopen fresh DB from disk and verify durability.
+	db2, err := stdsql.Open("treedb", dir)
+	if err != nil {
+		t.Fatalf("sql.Open #2: %v", err)
+	}
+	defer func() { _ = db2.Close() }()
+
+	var bal int64
+	if err := db2.QueryRow(`SELECT balance FROM accounts WHERE _id = 'c1'`).Scan(&bal); err != nil || bal != 1234 {
+		t.Fatalf("reopen c1: got (%d, %v), want (1234, nil)", bal, err)
+	}
+	if err := db2.QueryRow(`SELECT balance FROM accounts WHERE _id = 'a1'`).Scan(&bal); err != nil || bal != 555 {
+		t.Fatalf("reopen a1: got (%d, %v), want (555, nil)", bal, err)
+	}
+	if err := db2.QueryRow(`SELECT balance FROM accounts WHERE _id = 'r1'`).Scan(&bal); !errors.Is(err, stdsql.ErrNoRows) {
+		t.Fatalf("reopen r1: expected ErrNoRows, got (%d, %v)", bal, err)
+	}
+}
+
+func TestSQLTxn_Formats(t *testing.T) {
+	for _, format := range []collections.DocumentFormat{
+		collections.DocumentFormatJSON,
+		collections.DocumentFormatBSON,
+	} {
+		t.Run(string(format), func(t *testing.T) {
+			mgr, cleanup := openTestManager(t)
+			defer cleanup()
+			if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+				Name:    "docs",
+				Options: collections.CollectionOptions{DocumentFormat: format},
+			}); err != nil {
+				t.Fatalf("CreateCollection(%s): %v", format, err)
+			}
+			db := tdbsql.OpenDB(mgr)
+			defer func() { _ = db.Close() }()
+
+			tx, err := db.Begin()
+			if err != nil {
+				t.Fatalf("Begin: %v", err)
+			}
+			if _, err := tx.Exec(`INSERT INTO docs (_id, name, score) VALUES ('d1', 'alpha', 10), ('d2', 'beta', 20)`); err != nil {
+				t.Fatalf("INSERT: %v", err)
+			}
+			if _, err := tx.Exec(`UPDATE docs SET score = score + 5 WHERE _id = 'd1'`); err != nil {
+				t.Fatalf("UPDATE: %v", err)
+			}
+			var score int64
+			if err := tx.QueryRow(`SELECT score FROM docs WHERE _id = 'd1'`).Scan(&score); err != nil || score != 15 {
+				t.Fatalf("RYOW SELECT d1: got (%d, %v), want (15, nil)", score, err)
+			}
+			if err := tx.Commit(); err != nil {
+				t.Fatalf("Commit: %v", err)
+			}
+
+			if err := db.QueryRow(`SELECT score FROM docs WHERE _id = 'd1'`).Scan(&score); err != nil || score != 15 {
+				t.Fatalf("post-commit SELECT d1: got (%d, %v), want (15, nil)", score, err)
+			}
+			var sum int64
+			if err := db.QueryRow(`SELECT SUM(score) FROM docs`).Scan(&sum); err != nil || sum != 35 {
+				t.Fatalf("post-commit SUM: got (%d, %v), want (35, nil)", sum, err)
+			}
+			_ = fmt.Sprintf("format=%s ok", format)
+		})
+	}
+}

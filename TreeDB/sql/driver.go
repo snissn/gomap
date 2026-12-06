@@ -275,7 +275,9 @@ func parseDSN(dsn string) (dir string, format collections.DocumentFormat, durabi
 type sqlConn struct {
 	connector                 *Connector
 	closeConnectorOnConnClose bool
+	activeTx                  *collections.Transaction
 	inReadOnlyTx              bool
+	txManagedByDriver         bool
 }
 
 var (
@@ -284,6 +286,7 @@ var (
 	_ driver.ExecerContext      = (*sqlConn)(nil)
 	_ driver.ConnPrepareContext = (*sqlConn)(nil)
 	_ driver.ConnBeginTx        = (*sqlConn)(nil)
+	_ driver.SessionResetter    = (*sqlConn)(nil)
 	_ driver.NamedValueChecker  = (*sqlConn)(nil)
 )
 
@@ -307,44 +310,31 @@ func (c *sqlConn) PrepareContext(ctx context.Context, queryStr string) (driver.S
 }
 
 func (c *sqlConn) Close() error {
-	c.inReadOnlyTx = false
+	abortErr := c.abortActiveTx()
 	if c.closeConnectorOnConnClose {
-		return c.connector.Close()
+		if err := c.connector.Close(); err != nil && abortErr == nil {
+			abortErr = err
+		}
 	}
-	return nil
+	return abortErr
+}
+
+func (c *sqlConn) ResetSession(ctx context.Context) error {
+	abortErr := c.abortActiveTx()
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+	}
+	return abortErr
 }
 
 func (c *sqlConn) Begin() (driver.Tx, error) {
-	return nil, ErrTransactionsUnsupported
+	return c.beginMVCC(context.Background(), driver.TxOptions{})
 }
 
 func (c *sqlConn) BeginTx(ctx context.Context, opts driver.TxOptions) (driver.Tx, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	if !opts.ReadOnly || opts.Isolation != 0 {
-		return nil, ErrTransactionsUnsupported
-	}
-	c.inReadOnlyTx = true
-	return &readOnlyTx{conn: c}, nil
-}
-
-type readOnlyTx struct {
-	conn *sqlConn
-}
-
-func (t *readOnlyTx) Commit() error {
-	if t.conn != nil {
-		t.conn.inReadOnlyTx = false
-	}
-	return nil
-}
-
-func (t *readOnlyTx) Rollback() error {
-	if t.conn != nil {
-		t.conn.inReadOnlyTx = false
-	}
-	return nil
+	return c.beginMVCC(ctx, opts)
 }
 
 // CheckNamedValue implements driver.NamedValueChecker so []float32 vectors
@@ -384,6 +374,9 @@ func (c *sqlConn) QueryContext(ctx context.Context, queryStr string, args []driv
 }
 
 func (c *sqlConn) ExecContext(ctx context.Context, queryStr string, args []driver.NamedValue) (driver.Result, error) {
+	if kind, ok := matchSQLTxnControl(queryStr); ok {
+		return c.execSQLTxnControl(ctx, kind, args)
+	}
 	stmt, err := c.connector.cfg.parseCache.Parse(queryStr)
 	if err != nil {
 		return nil, err
@@ -394,6 +387,9 @@ func (c *sqlConn) ExecContext(ctx context.Context, queryStr string, args []drive
 func (c *sqlConn) execQueryAST(ctx context.Context, stmt Stmt, args []driver.NamedValue) (driver.Rows, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
+	}
+	if c.activeTx != nil {
+		return c.execQueryASTInTx(ctx, stmt, args)
 	}
 	if _, ok := stmt.(*ShowTablesStmt); ok {
 		if len(args) != 0 {
@@ -440,6 +436,9 @@ func (c *sqlConn) execQueryAST(ctx context.Context, stmt Stmt, args []driver.Nam
 func (c *sqlConn) execDMLAST(ctx context.Context, stmt Stmt, args []driver.NamedValue) (driver.Result, error) {
 	if c.inReadOnlyTx {
 		return nil, fmt.Errorf("%w: write statements are not permitted in read-only transactions", ErrTransactionsUnsupported)
+	}
+	if c.activeTx != nil {
+		return c.execDMLASTInTx(ctx, stmt, args)
 	}
 	if expected := stmtNumParams(stmt); expected >= 0 && len(args) != expected {
 		return nil, fmt.Errorf("%w: expected %d statement arguments, got %d", ErrSyntax, expected, len(args))

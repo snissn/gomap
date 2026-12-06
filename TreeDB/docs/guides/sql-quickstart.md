@@ -123,6 +123,45 @@ db, err := sql.Open("treedb", "file:///path/to/dir?format=template-v1")
   - `DELETE FROM col WHERE ...`: fast `_id` point delete or query-resolved
     chunked `DeleteBatch`.
 
+## Transactions (MVCC Snapshot Isolation)
+
+`TreeDB/sql` supports single-node COW MVCC transactions backed by
+`CollectionManager.BeginTransaction` via both Go's `database/sql` transaction
+API and standalone SQL transaction control statements:
+
+- **`database/sql` API**: `db.Begin()` and `db.BeginTx(ctx, opts)` with
+  `LevelDefault`, `LevelSnapshot`, or `LevelSerializable` (read-set validation).
+  Read-only transactions (`ReadOnly: true`) pin a consistent MVCC snapshot and
+  reject write/DDL statements with `ErrTransactionsUnsupported`.
+- **SQL transaction control**: `BEGIN [TRANSACTION | WORK]`,
+  `COMMIT [TRANSACTION | WORK]`, and `ROLLBACK [TRANSACTION | WORK]` on a
+  pinned `*sql.Conn` (cannot be mixed with driver-managed `db.Begin()`/`BeginTx`).
+- **Semantics**: snapshot isolation across connections, read-your-own-writes
+  (RYOW) for point lookups (`WHERE _id = ?`) and scans, atomic all-or-nothing
+  `Commit()`, and optimistic write-write conflict detection returning
+  `collections.ErrTxnConflict`.
+- **Session cleanup**: returning a connection to the pool (`ResetSession`) or
+  closing a connection automatically aborts any uncommitted transaction.
+
+```go
+tx, err := db.Begin()
+if err != nil {
+	log.Fatal(err)
+}
+defer tx.Rollback()
+
+if _, err := tx.Exec(`UPDATE accounts SET balance = balance - 25 WHERE _id = 'a1'`); err != nil {
+	log.Fatal(err)
+}
+if _, err := tx.Exec(`UPDATE accounts SET balance = balance + 25 WHERE _id = 'a2'`); err != nil {
+	log.Fatal(err)
+}
+if err := tx.Commit(); err != nil {
+	// Check errors.Is(err, collections.ErrTxnConflict) for optimistic conflicts.
+	log.Fatal(err)
+}
+```
+
 ## Fail-Closed Dialect & Transaction Boundaries
 
 `TreeDB/sql` fails closed with `ErrUnsupportedSQL` for constructs outside the
@@ -135,6 +174,13 @@ embedded analytical/document subset:
 - Unsupported SQL DDL (`ALTER`, `TRUNCATE`, `CREATE VIEW`, `DROP VIEW`, `DROP INDEX`)
 - Multi-statement `;` batches
 
-Read-write transactions (`db.Begin()` or `db.BeginTx(ctx, &sql.TxOptions{ReadOnly: false})`)
-fail closed with `ErrTransactionsUnsupported`. Query-wide `UPDATE` and `DELETE`
-execute as chunked by-ID mutations (non-atomic across chunks).
+Unsupported transaction constructs fail closed with `ErrTransactionsUnsupported`:
+
+- Nested transactions and savepoints (`SAVEPOINT` / `ROLLBACK TO`)
+- DDL (`CREATE TABLE`, `DROP TABLE`, `CREATE INDEX`) inside a transaction
+- Unsupported isolation levels (e.g. `sql.LevelReadUncommitted`)
+- Mixing SQL `BEGIN`/`COMMIT`/`ROLLBACK` inside a driver-managed `db.Begin()`/`BeginTx`
+
+Autocommit query-wide `UPDATE` and `DELETE` execute as chunked by-ID mutations
+(non-atomic across chunks); wrap multi-row mutations in a transaction when
+atomic all-or-nothing commit is required.

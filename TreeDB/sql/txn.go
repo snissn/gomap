@@ -1,0 +1,1498 @@
+package sql
+
+import (
+	"context"
+	stdsql "database/sql"
+	"database/sql/driver"
+	"encoding/json"
+	"fmt"
+	"math"
+	"sort"
+	"strings"
+
+	"github.com/snissn/gomap/TreeDB/collections"
+	"github.com/snissn/gomap/TreeDB/query"
+	"go.mongodb.org/mongo-driver/v2/bson"
+)
+
+type sqlTxnControlKind uint8
+
+const (
+	sqlTxnControlNone sqlTxnControlKind = iota
+	sqlTxnControlBegin
+	sqlTxnControlCommit
+	sqlTxnControlRollback
+)
+
+// matchSQLTxnControl checks whether queryStr is a standalone SQL transaction
+// control statement (BEGIN / COMMIT / ROLLBACK [TRANSACTION | WORK] [;]) with
+// optional leading/trailing whitespace and SQL comments (-- or /* */).
+// It performs zero heap allocations on both matching and non-matching inputs.
+func matchSQLTxnControl(queryStr string) (sqlTxnControlKind, bool) {
+	n := len(queryStr)
+	i := skipSQLSpaceAndComments(queryStr, 0)
+	if i >= n {
+		return sqlTxnControlNone, false
+	}
+
+	// Fast reject on first byte before scanning word.
+	switch queryStr[i] {
+	case 'b', 'B', 'c', 'C', 'r', 'R':
+	default:
+		return sqlTxnControlNone, false
+	}
+
+	// Read first identifier word.
+	w1Start := i
+	for i < n && isASCIILetter(queryStr[i]) {
+		i++
+	}
+	if i == w1Start {
+		return sqlTxnControlNone, false
+	}
+	// If followed immediately by identifier-continuation char (e.g., digit or '_'), not a keyword.
+	if i < n && (queryStr[i] == '_' || (queryStr[i] >= '0' && queryStr[i] <= '9')) {
+		return sqlTxnControlNone, false
+	}
+	w1 := queryStr[w1Start:i]
+
+	var kind sqlTxnControlKind
+	switch {
+	case strings.EqualFold(w1, "BEGIN"):
+		kind = sqlTxnControlBegin
+	case strings.EqualFold(w1, "COMMIT"):
+		kind = sqlTxnControlCommit
+	case strings.EqualFold(w1, "ROLLBACK"):
+		kind = sqlTxnControlRollback
+	default:
+		return sqlTxnControlNone, false
+	}
+
+	i = skipSQLSpaceAndComments(queryStr, i)
+	if i < n && isASCIILetter(queryStr[i]) {
+		w2Start := i
+		for i < n && isASCIILetter(queryStr[i]) {
+			i++
+		}
+		if i < n && (queryStr[i] == '_' || (queryStr[i] >= '0' && queryStr[i] <= '9')) {
+			return sqlTxnControlNone, false
+		}
+		w2 := queryStr[w2Start:i]
+		if !strings.EqualFold(w2, "TRANSACTION") && !strings.EqualFold(w2, "WORK") {
+			return sqlTxnControlNone, false
+		}
+		i = skipSQLSpaceAndComments(queryStr, i)
+	}
+
+	// Optional single trailing semicolon.
+	if i < n && queryStr[i] == ';' {
+		i++
+		i = skipSQLSpaceAndComments(queryStr, i)
+	}
+
+	if i != n {
+		return sqlTxnControlNone, false
+	}
+	return kind, true
+}
+
+func isASCIILetter(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+func skipSQLSpaceAndComments(s string, i int) int {
+	n := len(s)
+	for i < n {
+		c := s[i]
+		if c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v' {
+			i++
+			continue
+		}
+		if c == '-' && i+1 < n && s[i+1] == '-' {
+			i += 2
+			for i < n && s[i] != '\n' {
+				i++
+			}
+			continue
+		}
+		if c == '/' && i+1 < n && s[i+1] == '*' {
+			i += 2
+			closed := false
+			for i+1 < n {
+				if s[i] == '*' && s[i+1] == '/' {
+					i += 2
+					closed = true
+					break
+				}
+				i++
+			}
+			if !closed {
+				return n
+			}
+			continue
+		}
+		break
+	}
+	return i
+}
+
+// sqlTx implements driver.Tx backed by a Wave D1 COW MVCC collections.Transaction.
+type sqlTx struct {
+	conn     *sqlConn
+	tx       *collections.Transaction
+	readOnly bool
+	done     bool
+}
+
+func (t *sqlTx) Commit() error {
+	if t == nil || t.done || t.tx == nil {
+		return fmt.Errorf("treedb/sql: transaction already closed")
+	}
+	t.done = true
+	tx := t.tx
+	t.tx = nil
+	if t.conn != nil {
+		t.conn.clearActiveTx(tx)
+	}
+	if t.readOnly {
+		return tx.Abort()
+	}
+	if err := tx.Commit(context.Background()); err != nil {
+		_ = tx.Abort()
+		return err
+	}
+	return nil
+}
+
+func (t *sqlTx) Rollback() error {
+	if t == nil || t.done || t.tx == nil {
+		return fmt.Errorf("treedb/sql: transaction already closed")
+	}
+	t.done = true
+	tx := t.tx
+	t.tx = nil
+	if t.conn != nil {
+		t.conn.clearActiveTx(tx)
+	}
+	return tx.Abort()
+}
+
+func (c *sqlConn) clearActiveTx(tx *collections.Transaction) {
+	if c.activeTx == tx {
+		c.activeTx = nil
+		c.inReadOnlyTx = false
+		c.txManagedByDriver = false
+	}
+}
+
+func (c *sqlConn) abortActiveTx() error {
+	if c.activeTx == nil {
+		c.inReadOnlyTx = false
+		c.txManagedByDriver = false
+		return nil
+	}
+	tx := c.activeTx
+	c.activeTx = nil
+	c.inReadOnlyTx = false
+	c.txManagedByDriver = false
+	return tx.Abort()
+}
+
+func (c *sqlConn) beginMVCC(ctx context.Context, opts driver.TxOptions) (driver.Tx, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if c.activeTx != nil {
+		return nil, fmt.Errorf("%w: nested transactions are not supported", ErrTransactionsUnsupported)
+	}
+	var txOpts collections.TransactionOptions
+	txOpts.ReadOnly = opts.ReadOnly
+	switch stdsql.IsolationLevel(opts.Isolation) {
+	case stdsql.LevelDefault, stdsql.LevelSnapshot:
+		// Snapshot isolation (default MVCC semantics).
+	case stdsql.LevelSerializable:
+		txOpts.TrackReadSet = true
+	default:
+		return nil, fmt.Errorf("%w: isolation level %s is not supported", ErrTransactionsUnsupported, stdsql.IsolationLevel(opts.Isolation))
+	}
+
+	tx, err := c.connector.mgr.BeginTransaction(txOpts)
+	if err != nil {
+		return nil, err
+	}
+	c.activeTx = tx
+	c.inReadOnlyTx = opts.ReadOnly
+	c.txManagedByDriver = true
+	return &sqlTx{
+		conn:     c,
+		tx:       tx,
+		readOnly: opts.ReadOnly,
+	}, nil
+}
+
+func (c *sqlConn) execSQLTxnControl(ctx context.Context, kind sqlTxnControlKind, args []driver.NamedValue) (driver.Result, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if len(args) != 0 {
+		return nil, fmt.Errorf("%w: transaction control statement takes no arguments, got %d", ErrSyntax, len(args))
+	}
+	if c.txManagedByDriver {
+		return nil, fmt.Errorf("%w: cannot execute SQL transaction control inside a driver-managed transaction", ErrTransactionsUnsupported)
+	}
+
+	switch kind {
+	case sqlTxnControlBegin:
+		if c.activeTx != nil {
+			return nil, fmt.Errorf("%w: nested transactions are not supported", ErrTransactionsUnsupported)
+		}
+		tx, err := c.connector.mgr.BeginTransaction()
+		if err != nil {
+			return nil, err
+		}
+		c.activeTx = tx
+		c.inReadOnlyTx = false
+		c.txManagedByDriver = false
+		return driver.RowsAffected(0), nil
+
+	case sqlTxnControlCommit:
+		if c.activeTx == nil {
+			return nil, fmt.Errorf("%w: COMMIT with no active transaction", ErrTransactionsUnsupported)
+		}
+		tx := c.activeTx
+		c.activeTx = nil
+		c.inReadOnlyTx = false
+		c.txManagedByDriver = false
+		if err := tx.Commit(ctx); err != nil {
+			_ = tx.Abort()
+			return nil, err
+		}
+		return driver.RowsAffected(0), nil
+
+	case sqlTxnControlRollback:
+		if c.activeTx == nil {
+			return nil, fmt.Errorf("%w: ROLLBACK with no active transaction", ErrTransactionsUnsupported)
+		}
+		tx := c.activeTx
+		c.activeTx = nil
+		c.inReadOnlyTx = false
+		c.txManagedByDriver = false
+		if err := tx.Abort(); err != nil {
+			return nil, err
+		}
+		return driver.RowsAffected(0), nil
+
+	default:
+		return nil, fmt.Errorf("%w: unknown transaction control statement", ErrSyntax)
+	}
+}
+
+// --- Transactional DML ---
+
+func (c *sqlConn) execDMLASTInTx(ctx context.Context, stmt Stmt, args []driver.NamedValue) (driver.Result, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if c.inReadOnlyTx {
+		return nil, fmt.Errorf("%w: write statements are not permitted in read-only transactions", ErrTransactionsUnsupported)
+	}
+	switch stmt.(type) {
+	case *CreateTableStmt, *DropTableStmt, *CreateIndexStmt:
+		return nil, fmt.Errorf("%w: DDL statements are not permitted inside a transaction", ErrTransactionsUnsupported)
+	}
+	if expected := stmtNumParams(stmt); expected >= 0 && len(args) != expected {
+		return nil, fmt.Errorf("%w: expected %d statement arguments, got %d", ErrSyntax, expected, len(args))
+	}
+	params, err := convertNamedValues(args)
+	if err != nil {
+		return nil, err
+	}
+
+	switch s := stmt.(type) {
+	case *InsertStmt:
+		n, err := execInsertInTx(ctx, c.connector.mgr, c.activeTx, s, params)
+		if err != nil {
+			return nil, err
+		}
+		return driver.RowsAffected(n), nil
+
+	case *UpdateStmt:
+		n, err := execUpdateInTx(ctx, c.connector.mgr, c.activeTx, s, params, c.connector.cfg.queryOpts)
+		if err != nil {
+			return nil, err
+		}
+		return driver.RowsAffected(n), nil
+
+	case *DeleteStmt:
+		n, err := execDeleteInTx(ctx, c.connector.mgr, c.activeTx, s, params, c.connector.cfg.queryOpts)
+		if err != nil {
+			return nil, err
+		}
+		return driver.RowsAffected(n), nil
+
+	default:
+		return nil, fmt.Errorf("%w: Exec requires INSERT, UPDATE, DELETE, CREATE, or DROP", ErrSyntax)
+	}
+}
+
+func execInsertInTx(
+	ctx context.Context,
+	mgr *collections.CollectionManager,
+	tx *collections.Transaction,
+	stmt *InsertStmt,
+	params []ParamValue,
+) (int64, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	meta, err := tx.Meta(stmt.Table)
+	if err != nil {
+		return 0, err
+	}
+	col, err := mgr.OpenCollection(stmt.Table)
+	if err != nil {
+		return 0, err
+	}
+	format := normalizeDocFormat(col.StorageLayoutSummary().DocumentFormat)
+
+	idColIdx, docColIdx, err := resolveInsertColumnLayout(meta, stmt)
+	if err != nil {
+		return 0, err
+	}
+
+	if meta.Options.RowSchema != nil {
+		if docColIdx >= 0 {
+			return 0, fmt.Errorf("%w: raw %q document insert is not supported on strict row-schema table %q; insert declared columns instead", ErrUnsupportedSQL, stmt.Columns[docColIdx], stmt.Table)
+		}
+		ids, rowValues, err := prepareInsertRowSchema(meta.Options.RowSchema, stmt, params, idColIdx)
+		if err != nil {
+			return 0, err
+		}
+		docs, err := encodeRowSchemaValuesForTx(meta.Options.RowSchema, rowValues, format)
+		if err != nil {
+			return 0, err
+		}
+		var inserted int64
+		for i := range ids {
+			if err := ctx.Err(); err != nil {
+				return inserted, err
+			}
+			if _, err := tx.Insert(stmt.Table, ids[i], docs[i]); err != nil {
+				return inserted, err
+			}
+			inserted++
+		}
+		return inserted, nil
+	}
+
+	ids, docs, err := prepareInsertDocs(stmt, params, format, idColIdx, docColIdx)
+	if err != nil {
+		return 0, err
+	}
+
+	if format == collections.DocumentFormatTemplateV1 {
+		var enc collections.TemplateV1Encoder
+		for i, rawJSON := range docs {
+			b, err := enc.EncodeDocumentJSON(rawJSON)
+			if err != nil {
+				return 0, err
+			}
+			docs[i] = b
+		}
+	}
+
+	var inserted int64
+	for i := range ids {
+		if err := ctx.Err(); err != nil {
+			return inserted, err
+		}
+		id := ids[i]
+		if len(id) == 0 {
+			id = []byte(bson.NewObjectID().Hex())
+		}
+		if _, err := tx.Insert(stmt.Table, id, docs[i]); err != nil {
+			return inserted, err
+		}
+		inserted++
+	}
+	return inserted, nil
+}
+
+func encodeRowSchemaValuesForTx(schema *collections.RowSchema, rows [][]collections.RowValue, format collections.DocumentFormat) ([][]byte, error) {
+	docs := make([][]byte, len(rows))
+	var enc collections.TemplateV1Encoder
+	for ri, cells := range rows {
+		m := make(map[string]any, len(schema.Columns))
+		for ci, col := range schema.Columns {
+			rv := cells[ci]
+			if rv.IsNull {
+				m[col.Name] = nil
+				continue
+			}
+			switch col.Type {
+			case collections.RowColInt64:
+				m[col.Name] = rv.Int64
+			case collections.RowColUint64:
+				m[col.Name] = rv.Uint64
+			case collections.RowColFloat64:
+				m[col.Name] = rv.Float64
+			case collections.RowColBool:
+				m[col.Name] = rv.Bool
+			case collections.RowColString:
+				m[col.Name] = rv.String
+			case collections.RowColBytes:
+				m[col.Name] = rv.Bytes
+			case collections.RowColJSON:
+				m[col.Name] = json.RawMessage(rv.Bytes)
+			case collections.RowColFloat32Vector:
+				m[col.Name] = rv.Float32Vector
+			default:
+				return nil, fmt.Errorf("treedb/sql: unsupported row_schema type %q for column %q", col.Type, col.Name)
+			}
+		}
+		raw, err := encodeMapForFormat(m, format)
+		if err != nil {
+			return nil, err
+		}
+		if format == collections.DocumentFormatTemplateV1 {
+			raw, err = enc.EncodeDocumentJSON(raw)
+			if err != nil {
+				return nil, err
+			}
+		}
+		docs[ri] = raw
+	}
+	return docs, nil
+}
+
+func execUpdateInTx(
+	ctx context.Context,
+	mgr *collections.CollectionManager,
+	tx *collections.Transaction,
+	stmt *UpdateStmt,
+	params []ParamValue,
+	qOpts query.QueryOptions,
+) (int64, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	meta, err := tx.Meta(stmt.Table)
+	if err != nil {
+		return 0, err
+	}
+	col, err := mgr.OpenCollection(stmt.Table)
+	if err != nil {
+		return 0, err
+	}
+	format := normalizeDocFormat(col.StorageLayoutSummary().DocumentFormat)
+
+	ops, err := compileUpdateOps(stmt.Assignments, params, meta.Options.RowSchema)
+	if err != nil {
+		return 0, err
+	}
+
+	// Fast path: WHERE _id = ?
+	if pointID, ok, err := extractPointIDPredicate(stmt.Where, params); err != nil {
+		return 0, err
+	} else if ok {
+		matched, _, err := tx.Update(stmt.Table, pointID, func(current []byte) ([]byte, bool, error) {
+			return patchDocBytesForTx(col, format, current, ops)
+		})
+		if err != nil {
+			return 0, err
+		}
+		if matched {
+			return 1, nil
+		}
+		return 0, nil
+	}
+
+	// General WHERE: resolve matching _ids from the transaction's RYOW view.
+	ids, err := resolveMatchingIDsInTx(ctx, col, mgr, tx, stmt.Table, stmt.Where, params, qOpts)
+	if err != nil {
+		return 0, err
+	}
+	var affected int64
+	for _, id := range ids {
+		if err := ctx.Err(); err != nil {
+			return affected, err
+		}
+		matched, _, err := tx.Update(stmt.Table, id, func(current []byte) ([]byte, bool, error) {
+			return patchDocBytesForTx(col, format, current, ops)
+		})
+		if err != nil {
+			return affected, err
+		}
+		if matched {
+			affected++
+		}
+	}
+	return affected, nil
+}
+
+func patchDocBytesForTx(
+	col *collections.Collection,
+	format collections.DocumentFormat,
+	current []byte,
+	ops []compiledUpdateOp,
+) ([]byte, bool, error) {
+	switch format {
+	case collections.DocumentFormatBSON:
+		return patchBSONDocument(current, ops)
+	case collections.DocumentFormatTemplateV1:
+		mat, err := col.NewStoredDocumentJSONMaterializer()
+		if err != nil {
+			return nil, false, err
+		}
+		defer func() { _ = mat.Close() }()
+		rawJSON, err := mat.MaterializeJSONInto(nil, current)
+		if err != nil {
+			return nil, false, err
+		}
+		patchedJSON, changed, err := patchJSONDocument(rawJSON, ops)
+		if err != nil || !changed {
+			return nil, false, err
+		}
+		var enc collections.TemplateV1Encoder
+		reencoded, err := enc.EncodeDocumentJSON(patchedJSON)
+		if err != nil {
+			return nil, false, err
+		}
+		return reencoded, true, nil
+	default:
+		return patchJSONDocument(current, ops)
+	}
+}
+
+func execDeleteInTx(
+	ctx context.Context,
+	mgr *collections.CollectionManager,
+	tx *collections.Transaction,
+	stmt *DeleteStmt,
+	params []ParamValue,
+	qOpts query.QueryOptions,
+) (int64, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	if _, err := tx.Meta(stmt.Table); err != nil {
+		return 0, err
+	}
+	col, err := mgr.OpenCollection(stmt.Table)
+	if err != nil {
+		return 0, err
+	}
+
+	// Fast path: WHERE _id = ?
+	if pointID, ok, err := extractPointIDPredicate(stmt.Where, params); err != nil {
+		return 0, err
+	} else if ok {
+		deleted, err := tx.Delete(stmt.Table, pointID)
+		if err != nil {
+			return 0, err
+		}
+		if deleted {
+			return 1, nil
+		}
+		return 0, nil
+	}
+
+	ids, err := resolveMatchingIDsInTx(ctx, col, mgr, tx, stmt.Table, stmt.Where, params, qOpts)
+	if err != nil {
+		return 0, err
+	}
+	var deletedCount int64
+	for _, id := range ids {
+		if err := ctx.Err(); err != nil {
+			return deletedCount, err
+		}
+		deleted, err := tx.Delete(stmt.Table, id)
+		if err != nil {
+			return deletedCount, err
+		}
+		if deleted {
+			deletedCount++
+		}
+	}
+	return deletedCount, nil
+}
+
+func resolveMatchingIDsInTx(
+	ctx context.Context,
+	col *collections.Collection,
+	mgr *collections.CollectionManager,
+	tx *collections.Transaction,
+	table string,
+	where Expr,
+	params []ParamValue,
+	qOpts query.QueryOptions,
+) ([][]byte, error) {
+	sel := &SelectStmt{
+		Select: []SelectItem{{Expr: &IdentExpr{Parts: []string{"_id"}}}},
+		From:   TableRef{Name: table},
+		Where:  where,
+	}
+	_, res, err := executeSelectInTx(ctx, col, mgr, tx, sel, params, qOpts)
+	if err != nil {
+		return nil, err
+	}
+	ids := make([][]byte, 0, len(res.Rows))
+	for _, r := range res.Rows {
+		var id []byte
+		if len(r.ID) > 0 {
+			id = append([]byte(nil), r.ID...)
+		} else if len(r.Values) > 0 && (r.Values[0].Kind == query.KindString || r.Values[0].Kind == query.KindBytes) {
+			id = append([]byte(nil), r.Values[0].Bytes...)
+		}
+		if len(id) > 0 {
+			ids = append(ids, id)
+		}
+	}
+	return ids, nil
+}
+
+// --- Transactional SELECT (RYOW Point-Get & Scan) ---
+
+func (c *sqlConn) execQueryASTInTx(ctx context.Context, stmt Stmt, args []driver.NamedValue) (driver.Rows, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if _, ok := stmt.(*ShowTablesStmt); ok {
+		if len(args) != 0 {
+			return nil, fmt.Errorf("%w: SHOW TABLES takes no arguments, got %d", ErrSyntax, len(args))
+		}
+		tables, err := ListTables(ctx, c.connector.mgr)
+		if err != nil {
+			return nil, err
+		}
+		return &showTablesRows{tables: tables}, nil
+	}
+	sel, ok := stmt.(*SelectStmt)
+	if !ok {
+		return nil, fmt.Errorf("%w: Query requires a SELECT, EXPLAIN SELECT, or SHOW TABLES statement", ErrSyntax)
+	}
+	if len(args) != sel.NumParam {
+		return nil, fmt.Errorf("%w: expected %d query arguments, got %d", ErrSyntax, sel.NumParam, len(args))
+	}
+	params, err := convertNamedValues(args)
+	if err != nil {
+		return nil, err
+	}
+	col, err := c.connector.mgr.OpenCollection(sel.From.Name)
+	if err != nil {
+		return nil, err
+	}
+	if sel.Explain {
+		cs, err := CompileSelect(col, c.connector.mgr, sel, params, c.connector.cfg.queryOpts)
+		if err != nil {
+			return nil, err
+		}
+		return &explainRows{plan: cs.Plan.Explain()}, nil
+	}
+	cs, res, err := executeSelectInTx(ctx, col, c.connector.mgr, c.activeTx, sel, params, c.connector.cfg.queryOpts)
+	if err != nil {
+		return nil, err
+	}
+	return newQueryRows(cs, res), nil
+}
+
+func executeSelectInTx(
+	ctx context.Context,
+	col *collections.Collection,
+	mgr *collections.CollectionManager,
+	tx *collections.Transaction,
+	sel *SelectStmt,
+	params []ParamValue,
+	opts query.QueryOptions,
+) (*CompiledSelect, *query.QueryResult, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err
+	}
+	if _, err := tx.Meta(sel.From.Name); err != nil {
+		return nil, nil, err
+	}
+
+	qParams := make([]query.Value, len(params))
+	for i, p := range params {
+		if p.IsVec {
+			qParams[i] = query.NullValue()
+		} else {
+			qParams[i] = p.Val
+		}
+	}
+
+	sc := &selectCompiler{
+		col:          col,
+		meta:         col.Meta(),
+		stmt:         sel,
+		params:       params,
+		primaryTable: sel.From.Name,
+		primaryAlias: sel.From.Alias,
+		aggIndex:     make(map[string]string),
+		docColIdx:    -1,
+	}
+	if sel.Unnest != nil {
+		sc.unnestAlias = sel.Unnest.Alias
+	}
+	if sel.Join != nil {
+		sc.joinTable = sel.Join.Table
+		sc.joinAlias = sel.Join.Alias
+	}
+
+	plan, err := sc.buildPlan()
+	if err != nil {
+		return nil, nil, err
+	}
+
+	if plan.TextSearch != nil || plan.VectorSearch != nil || plan.HybridSearch != nil {
+		return nil, nil, fmt.Errorf("%w: ranked search (MATCH/VECTOR_DISTANCE) is not supported inside a transaction", ErrUnsupportedSQL)
+	}
+	if plan.Lookup != nil || plan.Unnest != nil {
+		return nil, nil, fmt.Errorf("%w: JOIN and UNNEST are not supported inside a transaction", ErrUnsupportedSQL)
+	}
+
+	docFmt := normalizeDocFormat(col.StorageLayoutSummary().DocumentFormat)
+	cs := &CompiledSelect{
+		Explain:      sel.Explain,
+		LimitZero:    sc.limitZero,
+		PostDistinct: sc.postDistinct,
+		PostLimit:    sc.postLimit,
+		PostOffset:   sc.postOffset,
+		Columns:      sc.outColumns,
+		JoinExtracts: sc.joinExtracts,
+		AsTextCols:   sc.asTextCols,
+		DocColIdx:    sc.docColIdx,
+		DocFormat:    docFmt,
+		Collection:   col,
+	}
+	if cs.LimitZero {
+		return cs, &query.QueryResult{Columns: cs.Columns}, nil
+	}
+
+	// Collect all referenced document field paths for RowFieldProjector.
+	pathToSlot := make(map[string]int)
+	var paths []string
+	resolveDocSlot := func(path string) int {
+		if path == "_id" || path == "_doc" {
+			return -1
+		}
+		if idx, ok := pathToSlot[path]; ok {
+			return idx
+		}
+		idx := len(paths)
+		pathToSlot[path] = idx
+		paths = append(paths, path)
+		return idx
+	}
+
+	var compiledFilter *query.CompiledExpr
+	if plan.Filter != nil {
+		compiledFilter, err = query.CompileExpr(plan.Filter, resolveDocSlot, qParams)
+		if err != nil {
+			return nil, nil, err
+		}
+	}
+
+	maxMem := opts.MaxMemoryBytes
+	if maxMem <= 0 {
+		maxMem = query.DefaultMaxMemoryBytes
+	}
+
+	// Grouped / Aggregate query path.
+	if plan.GroupBy != nil {
+		res, err := executeGroupedSelectInTx(ctx, col, tx, sel.From.Name, plan, qParams, resolveDocSlot, &paths, compiledFilter, docFmt, opts, maxMem)
+		if err != nil {
+			return nil, nil, err
+		}
+		res.Columns = cs.Columns
+		return cs, res, nil
+	}
+
+	// Non-grouped query path: compile PostProject and OrderBy against doc slots.
+	compiledProj := make([]*query.CompiledExpr, len(plan.PostProject))
+	for i, ne := range plan.PostProject {
+		compiledProj[i], err = query.CompileExpr(ne.Expr, resolveDocSlot, qParams)
+		if err != nil {
+			return nil, nil, err
+		}
+	}
+	compiledOrder := make([]*query.CompiledExpr, len(plan.OrderBy))
+	for i, ob := range plan.OrderBy {
+		expr := ob.Expr
+		if expr == nil && ob.Field != "" {
+			expr = query.Field(ob.Field)
+		}
+		compiledOrder[i], err = query.CompileExpr(expr, resolveDocSlot, qParams)
+		if err != nil {
+			return nil, nil, err
+		}
+	}
+
+	var proj *collections.RowFieldProjector
+	if len(paths) > 0 {
+		proj, err = col.NewRowFieldProjector(paths, collections.RowFieldProjectorOptions{})
+		if err != nil {
+			return nil, nil, err
+		}
+		defer func() { _ = proj.Close() }()
+	}
+
+	var mat *collections.StoredDocumentJSONMaterializer
+	defer func() {
+		if mat != nil {
+			_ = mat.Close()
+		}
+	}()
+	if docFmt == collections.DocumentFormatTemplateV1 && cs.DocColIdx >= 0 {
+		mat, err = col.NewStoredDocumentJSONMaterializer()
+		if err != nil {
+			return nil, nil, err
+		}
+	}
+
+	arena := query.NewByteArena(maxMem)
+	defer arena.Release()
+
+	scalars := make([]collections.ProjectedScalar, len(paths))
+	tuple := make([]query.Value, len(paths))
+
+	evalDoc := func(id, doc []byte) (query.Row, []query.Value, bool, error) {
+		if proj != nil {
+			if _, err := proj.Extract(doc, scalars); err != nil {
+				return query.Row{}, nil, false, err
+			}
+			for i, s := range scalars {
+				tuple[i] = query.ValueFromProjectedScalar(s)
+			}
+		}
+		meta := query.RowMeta{
+			ID:        id,
+			Document:  doc,
+			DocFormat: docFmt,
+			Mat:       mat,
+		}
+		if compiledFilter != nil {
+			ok, err := compiledFilter.EvalBool(tuple, meta, arena, query.NullSemanticsSQL)
+			if err != nil {
+				return query.Row{}, nil, false, err
+			}
+			if !ok {
+				return query.Row{}, nil, false, nil
+			}
+		}
+		vals := make([]query.Value, len(compiledProj))
+		for i, ce := range compiledProj {
+			v, err := ce.Eval(tuple, meta, arena, query.NullSemanticsSQL)
+			if err != nil {
+				return query.Row{}, nil, false, err
+			}
+			vals[i] = query.CloneValueOwned(v)
+		}
+		var orderVals []query.Value
+		if len(compiledOrder) > 0 {
+			orderVals = make([]query.Value, len(compiledOrder))
+			for i, ce := range compiledOrder {
+				v, err := ce.Eval(tuple, meta, arena, query.NullSemanticsSQL)
+				if err != nil {
+					return query.Row{}, nil, false, err
+				}
+				orderVals[i] = query.CloneValueOwned(v)
+			}
+		}
+		return query.Row{
+			ID:     append([]byte(nil), id...),
+			Values: vals,
+		}, orderVals, true, nil
+	}
+
+	type stagedRow struct {
+		row       query.Row
+		orderVals []query.Value
+	}
+
+	// Point-lookup fast path: WHERE _id = ? (uses tx.GetInto directly, zero full scan).
+	if pointID, ok, err := extractPointIDPredicate(sel.Where, params); err != nil {
+		return nil, nil, err
+	} else if ok {
+		rawDoc, found, err := tx.GetInto(sel.From.Name, pointID, nil)
+		if err != nil {
+			return nil, nil, err
+		}
+		if !found || plan.Offset >= 1 {
+			return cs, &query.QueryResult{Columns: cs.Columns}, nil
+		}
+		row, _, matched, err := evalDoc(pointID, rawDoc)
+		if err != nil {
+			return nil, nil, err
+		}
+		if !matched {
+			return cs, &query.QueryResult{Columns: cs.Columns}, nil
+		}
+		return cs, &query.QueryResult{
+			Columns: cs.Columns,
+			Rows:    []query.Row{row},
+		}, nil
+	}
+
+	// General scan path via tx.Scan (snapshot + staged RYOW merge).
+	maxScan := math.MaxInt
+	if opts.MaxScanDocs > 0 && opts.MaxScanDocs < int64(maxScan) {
+		maxScan = int(opts.MaxScanDocs)
+	}
+
+	var staged []stagedRow
+	var memUsed int64
+	var scanned int64
+	truncated, err := tx.Scan(sel.From.Name, maxScan, func(rec collections.DocumentRecord) (bool, error) {
+		scanned++
+		if scanned&255 == 0 {
+			if err := ctx.Err(); err != nil {
+				return false, err
+			}
+		}
+		arena.Reset()
+		row, orderVals, matched, err := evalDoc(rec.ID, rec.Document)
+		if err != nil {
+			return false, err
+		}
+		if !matched {
+			return true, nil
+		}
+		rowBytes := int64(len(row.ID)) + 64
+		for _, v := range row.Values {
+			rowBytes += query.ValueApproxBytes(v)
+		}
+		for _, v := range orderVals {
+			rowBytes += query.ValueApproxBytes(v)
+		}
+		memUsed += rowBytes
+		if maxMem > 0 && memUsed > maxMem {
+			return false, query.ErrMemoryLimitExceeded
+		}
+		staged = append(staged, stagedRow{row: row, orderVals: orderVals})
+		return true, nil
+	})
+	if err != nil {
+		return nil, nil, err
+	}
+	if truncated && opts.MaxScanDocs > 0 {
+		return nil, nil, query.ErrScanLimitExceeded
+	}
+
+	// DISTINCT
+	if plan.Distinct && len(staged) > 1 {
+		seen := make(map[uint64][]int, len(staged))
+		deduped := staged[:0]
+		for _, sr := range staged {
+			h := query.HashValueTuple(sr.row.Values)
+			dup := false
+			for _, prevIdx := range seen[h] {
+				if valueTuplesEqual(deduped[prevIdx].row.Values, sr.row.Values) {
+					dup = true
+					break
+				}
+			}
+			if !dup {
+				seen[h] = append(seen[h], len(deduped))
+				deduped = append(deduped, sr)
+			}
+		}
+		staged = deduped
+	}
+
+	// ORDER BY
+	if len(plan.OrderBy) > 0 && len(staged) > 1 {
+		sort.SliceStable(staged, func(i, j int) bool {
+			for k, ob := range plan.OrderBy {
+				cmp := query.CompareForSort(staged[i].orderVals[k], staged[j].orderVals[k], query.NullSemanticsSQL, ob.Desc, ob.NullsLast)
+				if cmp != 0 {
+					return cmp < 0
+				}
+			}
+			return false
+		})
+	}
+
+	// OFFSET & LIMIT
+	start := plan.Offset
+	if start < 0 {
+		start = 0
+	}
+	if start > len(staged) {
+		start = len(staged)
+	}
+	staged = staged[start:]
+	if plan.Limit > 0 && len(staged) > plan.Limit {
+		staged = staged[:plan.Limit]
+	}
+
+	outRows := make([]query.Row, len(staged))
+	var resultBytes int64
+	for i, sr := range staged {
+		outRows[i] = sr.row
+		if opts.MaxResultBytes > 0 {
+			resultBytes += int64(len(sr.row.ID))
+			for _, v := range sr.row.Values {
+				resultBytes += query.ValueApproxBytes(v)
+			}
+			if resultBytes > opts.MaxResultBytes {
+				return nil, nil, query.ErrResultSizeExceeded
+			}
+		}
+	}
+
+	return cs, &query.QueryResult{
+		Columns: cs.Columns,
+		Rows:    outRows,
+	}, nil
+}
+
+type txAggAccum struct {
+	op       query.AggOp
+	count    int64
+	sumInt   int64
+	sumFloat float64
+	hasFloat bool
+	hasVal   bool
+	best     query.Value
+	distinct map[uint64][]query.Value
+}
+
+func (a *txAggAccum) add(v query.Value) {
+	switch a.op {
+	case query.AggCountStar:
+		a.count++
+	case query.AggCount:
+		if !v.IsNullOrMissing() {
+			a.count++
+		}
+	case query.AggCountDistinct:
+		if v.IsNullOrMissing() {
+			return
+		}
+		if a.distinct == nil {
+			a.distinct = make(map[uint64][]query.Value, 8)
+		}
+		h := query.HashValue(v)
+		for _, prev := range a.distinct[h] {
+			if query.ValuesEqualForGroup(prev, v, query.NullSemanticsSQL) {
+				return
+			}
+		}
+		a.distinct[h] = append(a.distinct[h], query.CloneValueOwned(v))
+		a.count++
+	case query.AggSum, query.AggAvg:
+		if v.IsNullOrMissing() {
+			return
+		}
+		switch v.Kind {
+		case query.KindInt64:
+			a.count++
+			a.hasVal = true
+			if a.hasFloat {
+				a.sumFloat += float64(v.I64)
+			} else {
+				sum, err := checkedAddInt64(a.sumInt, v.I64, "")
+				if err != nil {
+					a.hasFloat = true
+					a.sumFloat = float64(a.sumInt) + float64(v.I64)
+				} else {
+					a.sumInt = sum
+				}
+			}
+		case query.KindUint64:
+			a.count++
+			a.hasVal = true
+			if !a.hasFloat && v.U64 <= math.MaxInt64 {
+				sum, err := checkedAddInt64(a.sumInt, int64(v.U64), "")
+				if err == nil {
+					a.sumInt = sum
+					return
+				}
+			}
+			if !a.hasFloat {
+				a.hasFloat = true
+				a.sumFloat = float64(a.sumInt)
+			}
+			a.sumFloat += float64(v.U64)
+		case query.KindFloat64:
+			a.count++
+			a.hasVal = true
+			if !a.hasFloat {
+				a.hasFloat = true
+				a.sumFloat = float64(a.sumInt)
+			}
+			a.sumFloat += v.F64
+		}
+	case query.AggMin:
+		if v.IsNullOrMissing() {
+			return
+		}
+		if !a.hasVal {
+			a.hasVal = true
+			a.best = query.CloneValueOwned(v)
+			return
+		}
+		if cmp, ok := query.CompareValues(v, a.best, query.NullSemanticsSQL); ok && cmp < 0 {
+			a.best = query.CloneValueOwned(v)
+		}
+	case query.AggMax:
+		if v.IsNullOrMissing() {
+			return
+		}
+		if !a.hasVal {
+			a.hasVal = true
+			a.best = query.CloneValueOwned(v)
+			return
+		}
+		if cmp, ok := query.CompareValues(v, a.best, query.NullSemanticsSQL); ok && cmp > 0 {
+			a.best = query.CloneValueOwned(v)
+		}
+	}
+}
+
+func (a *txAggAccum) result() query.Value {
+	switch a.op {
+	case query.AggCountStar, query.AggCount, query.AggCountDistinct:
+		return query.Int64Value(a.count)
+	case query.AggSum:
+		if !a.hasVal {
+			return query.NullValue()
+		}
+		if a.hasFloat {
+			return query.Float64Value(a.sumFloat)
+		}
+		return query.Int64Value(a.sumInt)
+	case query.AggAvg:
+		if a.count == 0 {
+			return query.NullValue()
+		}
+		if a.hasFloat {
+			return query.Float64Value(a.sumFloat / float64(a.count))
+		}
+		return query.Float64Value(float64(a.sumInt) / float64(a.count))
+	case query.AggMin, query.AggMax:
+		if !a.hasVal {
+			return query.NullValue()
+		}
+		return a.best
+	default:
+		return query.NullValue()
+	}
+}
+
+func executeGroupedSelectInTx(
+	ctx context.Context,
+	col *collections.Collection,
+	tx *collections.Transaction,
+	tableName string,
+	plan query.QueryPlan,
+	qParams []query.Value,
+	resolveDocSlot func(string) int,
+	pathsPtr *[]string,
+	compiledFilter *query.CompiledExpr,
+	docFmt collections.DocumentFormat,
+	opts query.QueryOptions,
+	maxMem int64,
+) (*query.QueryResult, error) {
+	gb := plan.GroupBy
+	compiledKeys := make([]*query.CompiledExpr, len(gb.Keys))
+	for i, k := range gb.Keys {
+		var err error
+		compiledKeys[i], err = query.CompileExpr(k.Expr, resolveDocSlot, qParams)
+		if err != nil {
+			return nil, err
+		}
+	}
+	compiledAggArgs := make([]*query.CompiledExpr, len(gb.Aggs))
+	for i, ag := range gb.Aggs {
+		if ag.Expr != nil {
+			var err error
+			compiledAggArgs[i], err = query.CompileExpr(ag.Expr, resolveDocSlot, qParams)
+			if err != nil {
+				return nil, err
+			}
+		}
+	}
+
+	// Build post-group slot map (keys followed by aggs).
+	groupSlot := make(map[string]int, len(gb.Keys)+len(gb.Aggs))
+	for i, k := range gb.Keys {
+		groupSlot[k.Name] = i
+	}
+	for i, ag := range gb.Aggs {
+		groupSlot[ag.Name] = len(gb.Keys) + i
+	}
+	resolveGroupSlot := func(name string) int {
+		if idx, ok := groupSlot[name]; ok {
+			return idx
+		}
+		return -1
+	}
+
+	var compiledHaving *query.CompiledExpr
+	if plan.Having != nil {
+		var err error
+		compiledHaving, err = query.CompileExpr(plan.Having, resolveGroupSlot, qParams)
+		if err != nil {
+			return nil, err
+		}
+	}
+	compiledProj := make([]*query.CompiledExpr, len(plan.PostProject))
+	for i, ne := range plan.PostProject {
+		var err error
+		compiledProj[i], err = query.CompileExpr(ne.Expr, resolveGroupSlot, qParams)
+		if err != nil {
+			return nil, err
+		}
+	}
+	compiledOrder := make([]*query.CompiledExpr, len(plan.OrderBy))
+	for i, ob := range plan.OrderBy {
+		expr := ob.Expr
+		if expr == nil && ob.Field != "" {
+			expr = query.Field(ob.Field)
+		}
+		var err error
+		compiledOrder[i], err = query.CompileExpr(expr, resolveGroupSlot, qParams)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	paths := *pathsPtr
+	var proj *collections.RowFieldProjector
+	if len(paths) > 0 {
+		var err error
+		proj, err = col.NewRowFieldProjector(paths, collections.RowFieldProjectorOptions{})
+		if err != nil {
+			return nil, err
+		}
+		defer func() { _ = proj.Close() }()
+	}
+
+	arena := query.NewByteArena(maxMem)
+	defer arena.Release()
+
+	type groupState struct {
+		keys []query.Value
+		aggs []txAggAccum
+	}
+	var groups []*groupState
+	buckets := make(map[uint64][]int)
+
+	newGroup := func(keys []query.Value) *groupState {
+		aggs := make([]txAggAccum, len(gb.Aggs))
+		for i, ag := range gb.Aggs {
+			aggs[i].op = ag.Op
+		}
+		ownedKeys := make([]query.Value, len(keys))
+		for i, kv := range keys {
+			ownedKeys[i] = query.CloneValueOwned(kv)
+		}
+		return &groupState{keys: ownedKeys, aggs: aggs}
+	}
+
+	scalars := make([]collections.ProjectedScalar, len(paths))
+	tuple := make([]query.Value, len(paths))
+	keyBuf := make([]query.Value, len(gb.Keys))
+
+	maxScan := math.MaxInt
+	if opts.MaxScanDocs > 0 && opts.MaxScanDocs < int64(maxScan) {
+		maxScan = int(opts.MaxScanDocs)
+	}
+
+	var memUsed int64
+	var scanned int64
+	truncated, err := tx.Scan(tableName, maxScan, func(rec collections.DocumentRecord) (bool, error) {
+		scanned++
+		if scanned&255 == 0 {
+			if err := ctx.Err(); err != nil {
+				return false, err
+			}
+		}
+		arena.Reset()
+		if proj != nil {
+			if _, err := proj.Extract(rec.Document, scalars); err != nil {
+				return false, err
+			}
+			for i, s := range scalars {
+				tuple[i] = query.ValueFromProjectedScalar(s)
+			}
+		}
+		meta := query.RowMeta{
+			ID:        rec.ID,
+			Document:  rec.Document,
+			DocFormat: docFmt,
+		}
+		if compiledFilter != nil {
+			ok, err := compiledFilter.EvalBool(tuple, meta, arena, query.NullSemanticsSQL)
+			if err != nil {
+				return false, err
+			}
+			if !ok {
+				return true, nil
+			}
+		}
+		for i, ke := range compiledKeys {
+			kv, err := ke.Eval(tuple, meta, arena, query.NullSemanticsSQL)
+			if err != nil {
+				return false, err
+			}
+			if kv.Kind == query.KindMissing {
+				kv = query.NullValue()
+			}
+			keyBuf[i] = kv
+		}
+
+		h := query.HashValueTuple(keyBuf)
+		var gs *groupState
+		for _, idx := range buckets[h] {
+			if valueTuplesEqual(groups[idx].keys, keyBuf) {
+				gs = groups[idx]
+				break
+			}
+		}
+		if gs == nil {
+			gs = newGroup(keyBuf)
+			buckets[h] = append(buckets[h], len(groups))
+			groups = append(groups, gs)
+			memUsed += 128 + int64(len(gb.Keys)+len(gb.Aggs))*32
+			if maxMem > 0 && memUsed > maxMem {
+				return false, query.ErrMemoryLimitExceeded
+			}
+		}
+		for i, ag := range gb.Aggs {
+			if ag.Op == query.AggCountStar {
+				gs.aggs[i].add(query.NullValue())
+				continue
+			}
+			av, err := compiledAggArgs[i].Eval(tuple, meta, arena, query.NullSemanticsSQL)
+			if err != nil {
+				return false, err
+			}
+			gs.aggs[i].add(av)
+		}
+		return true, nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	if truncated && opts.MaxScanDocs > 0 {
+		return nil, query.ErrScanLimitExceeded
+	}
+
+	// Ungrouped aggregate on empty input produces 1 row (SQL semantics: COUNT(*)=0, SUM=NULL).
+	if len(groups) == 0 && len(gb.Keys) == 0 {
+		groups = append(groups, newGroup(nil))
+	}
+
+	type stagedRow struct {
+		row       query.Row
+		orderVals []query.Value
+	}
+	staged := make([]stagedRow, 0, len(groups))
+	grpTuple := make([]query.Value, len(gb.Keys)+len(gb.Aggs))
+	var emptyMeta query.RowMeta
+
+	for _, gs := range groups {
+		arena.Reset()
+		copy(grpTuple, gs.keys)
+		for i := range gs.aggs {
+			grpTuple[len(gb.Keys)+i] = gs.aggs[i].result()
+		}
+		if compiledHaving != nil {
+			ok, err := compiledHaving.EvalBool(grpTuple, emptyMeta, arena, query.NullSemanticsSQL)
+			if err != nil {
+				return nil, err
+			}
+			if !ok {
+				continue
+			}
+		}
+		vals := make([]query.Value, len(compiledProj))
+		for i, ce := range compiledProj {
+			v, err := ce.Eval(grpTuple, emptyMeta, arena, query.NullSemanticsSQL)
+			if err != nil {
+				return nil, err
+			}
+			vals[i] = query.CloneValueOwned(v)
+		}
+		var orderVals []query.Value
+		if len(compiledOrder) > 0 {
+			orderVals = make([]query.Value, len(compiledOrder))
+			for i, ce := range compiledOrder {
+				v, err := ce.Eval(grpTuple, emptyMeta, arena, query.NullSemanticsSQL)
+				if err != nil {
+					return nil, err
+				}
+				orderVals[i] = query.CloneValueOwned(v)
+			}
+		}
+		staged = append(staged, stagedRow{
+			row:       query.Row{Values: vals},
+			orderVals: orderVals,
+		})
+	}
+
+	if plan.Distinct && len(staged) > 1 {
+		seen := make(map[uint64][]int, len(staged))
+		deduped := staged[:0]
+		for _, sr := range staged {
+			h := query.HashValueTuple(sr.row.Values)
+			dup := false
+			for _, prevIdx := range seen[h] {
+				if valueTuplesEqual(deduped[prevIdx].row.Values, sr.row.Values) {
+					dup = true
+					break
+				}
+			}
+			if !dup {
+				seen[h] = append(seen[h], len(deduped))
+				deduped = append(deduped, sr)
+			}
+		}
+		staged = deduped
+	}
+
+	if len(plan.OrderBy) > 0 && len(staged) > 1 {
+		sort.SliceStable(staged, func(i, j int) bool {
+			for k, ob := range plan.OrderBy {
+				cmp := query.CompareForSort(staged[i].orderVals[k], staged[j].orderVals[k], query.NullSemanticsSQL, ob.Desc, ob.NullsLast)
+				if cmp != 0 {
+					return cmp < 0
+				}
+			}
+			return false
+		})
+	}
+
+	start := plan.Offset
+	if start < 0 {
+		start = 0
+	}
+	if start > len(staged) {
+		start = len(staged)
+	}
+	staged = staged[start:]
+	if plan.Limit > 0 && len(staged) > plan.Limit {
+		staged = staged[:plan.Limit]
+	}
+
+	outRows := make([]query.Row, len(staged))
+	for i, sr := range staged {
+		outRows[i] = sr.row
+	}
+	return &query.QueryResult{Rows: outRows}, nil
+}
+
+func valueTuplesEqual(a, b []query.Value) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if !query.ValuesEqualForGroup(a[i], b[i], query.NullSemanticsSQL) {
+			return false
+		}
+	}
+	return true
+}
