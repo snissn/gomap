@@ -14328,6 +14328,17 @@ func (c *Collection) insertBatchOnceWithLockState(
 		plan.stats.BufferedIndexedBypassBatches = 1
 	}
 	if len(meta.TextIndexes) > 0 && !commandWALIndexedBufferedMode {
+		if !preflightPersistedConflicts {
+			if err := plan.checkPersistedConflicts(snap, catalog); err != nil {
+				closePlanningSnapshot()
+				resetCollectionRunTables(plan.runs)
+				if commandWALIntent == nil || commandWALIntent.AssignedLSN() == 0 {
+					err = mutationNotAcceptedError(err)
+				}
+				return nil, err
+			}
+			preflightPersistedConflicts = true
+		}
 		if err := appendTextIndexInsertPlanDeltas(snap, catalog, plannerOptions, plan); err != nil {
 			closePlanningSnapshot()
 			resetCollectionRunTables(plan.runs)
