@@ -621,6 +621,14 @@ func (ec *extendedExecCtx) evalSelect(stmt *SelectStmt, outer *outerScope) (*mem
 			}
 		}
 		if hasStar {
+			slotToQual := make(map[int]string, len(src.columns))
+			for k, sIdx := range src.colIndex {
+				if strings.ContainsRune(k, '.') {
+					if _, exists := slotToQual[sIdx]; !exists {
+						slotToQual[sIdx] = k
+					}
+				}
+			}
 			expanded := make([]SelectItem, 0, len(selItems)+len(src.columns))
 			for _, item := range selItems {
 				if !item.Star {
@@ -631,8 +639,14 @@ func (ec *extendedExecCtx) evalSelect(stmt *SelectStmt, outer *outerScope) (*mem
 					if src.isHidden(colIdx) {
 						continue
 					}
+					parts := []string{colName}
+					if idx, ok := src.colIndex[colName]; !ok || idx != colIdx {
+						if qk, ok := slotToQual[colIdx]; ok {
+							parts = strings.Split(qk, ".")
+						}
+					}
 					expanded = append(expanded, SelectItem{
-						Expr: &IdentExpr{Parts: []string{colName}},
+						Expr: &IdentExpr{Parts: parts},
 					})
 				}
 			}

@@ -3653,5 +3653,14 @@ func TestSQLDialect_CodexFinalRegressions(t *testing.T) {
 		if nestedID != 1 {
 			t.Fatalf("nested SELECT * GROUP BY got %d, want 1", nestedID)
 		}
+
+		// Codex 4817371398: Grouped JOIN SELECT * preserves right-hand slots for overlapping column names.
+		var lID, lX, rID, rX, jCnt int64
+		if err := db.QueryRow(`WITH l AS (SELECT 1 AS id, 10 AS x), r AS (SELECT 1 AS id, 20 AS x) SELECT *, COUNT(*) FROM l JOIN r ON l.id = r.id GROUP BY l.id, l.x, r.id, r.x`).Scan(&lID, &lX, &rID, &rX, &jCnt); err != nil {
+			t.Fatalf("grouped JOIN SELECT *: %v", err)
+		}
+		if lID != 1 || lX != 10 || rID != 1 || rX != 20 || jCnt != 1 {
+			t.Fatalf("grouped JOIN SELECT * got (%d,%d,%d,%d,%d), want (1,10,1,20,1)", lID, lX, rID, rX, jCnt)
+		}
 	})
 }
