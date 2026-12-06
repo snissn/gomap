@@ -984,3 +984,102 @@ func TestPGCast_PrecedenceOverJSONExtractAndMinInt64(t *testing.T) {
 		t.Fatalf("-9223372036854775808::float8::text = %q, want %q", gotChained, wantChained)
 	}
 }
+
+func TestPGCast_DMLInsertAndUpdate(t *testing.T) {
+	mgr, cleanup := openTestManager(t)
+	defer cleanup()
+	db := tdbsql.OpenDB(mgr)
+	defer func() { _ = db.Close() }()
+
+	if _, err := db.Exec(`CREATE TABLE pg_cast_dml (_id TEXT PRIMARY KEY, n INT, s TEXT, b BOOL)`); err != nil {
+		t.Fatalf("CREATE TABLE pg_cast_dml: %v", err)
+	}
+
+	if _, err := db.Exec(`INSERT INTO pg_cast_dml (_id, n, s, b) VALUES ('1', int4 '42', varchar(3) 'abcdef', bool 'y')`); err != nil {
+		t.Fatalf("INSERT typed literals: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO pg_cast_dml (_id, n, s, b) VALUES ('2', '43'::int4, 'hello'::varchar(4), 'off'::bool)`); err != nil {
+		t.Fatalf("INSERT postfix casts: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO pg_cast_dml (_id, n, s, b) VALUES ('3', -5::int4, 123::text, NOT false)`); err != nil {
+		t.Fatalf("INSERT unary + cast: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO pg_cast_dml (_id, n, s, b) VALUES ('4', ?::int4, ?::varchar(2), ?::bool)`, "77", "xyz", "t"); err != nil {
+		t.Fatalf("INSERT parameterized casts: %v", err)
+	}
+
+	type row struct {
+		id string
+		n  int64
+		s  string
+		b  bool
+	}
+	queryRows := func() []row {
+		t.Helper()
+		rows, err := db.Query(`SELECT _id, n, s, b FROM pg_cast_dml ORDER BY _id`)
+		if err != nil {
+			t.Fatalf("SELECT pg_cast_dml: %v", err)
+		}
+		defer func() { _ = rows.Close() }()
+		var out []row
+		for rows.Next() {
+			var r row
+			if err := rows.Scan(&r.id, &r.n, &r.s, &r.b); err != nil {
+				t.Fatalf("Scan pg_cast_dml: %v", err)
+			}
+			out = append(out, r)
+		}
+		if err := rows.Err(); err != nil {
+			t.Fatalf("rows.Err: %v", err)
+		}
+		return out
+	}
+
+	wantInsert := []row{
+		{"1", 42, "abc", true},
+		{"2", 43, "hell", false},
+		{"3", -5, "123", true},
+		{"4", 77, "xy", true},
+	}
+	gotInsert := queryRows()
+	if len(gotInsert) != len(wantInsert) {
+		t.Fatalf("after INSERT got %d rows, want %d", len(gotInsert), len(wantInsert))
+	}
+	for i := range wantInsert {
+		if gotInsert[i] != wantInsert[i] {
+			t.Fatalf("after INSERT row[%d] = %+v, want %+v", i, gotInsert[i], wantInsert[i])
+		}
+	}
+
+	if _, err := db.Exec(`UPDATE pg_cast_dml SET n = '99'::int4, s = varchar(2) 'updated' WHERE _id = '1'`); err != nil {
+		t.Fatalf("UPDATE with casts: %v", err)
+	}
+	if _, err := db.Exec(`UPDATE pg_cast_dml SET n = -10::int4 WHERE _id = '2'`); err != nil {
+		t.Fatalf("UPDATE with unary cast: %v", err)
+	}
+
+	wantUpdate := []row{
+		{"1", 99, "up", true},
+		{"2", -10, "hell", false},
+		{"3", -5, "123", true},
+		{"4", 77, "xy", true},
+	}
+	gotUpdate := queryRows()
+	for i := range wantUpdate {
+		if gotUpdate[i] != wantUpdate[i] {
+			t.Fatalf("after UPDATE row[%d] = %+v, want %+v", i, gotUpdate[i], wantUpdate[i])
+		}
+	}
+
+	// Invalid casts in DML must return errors.
+	badDML := []string{
+		`INSERT INTO pg_cast_dml (_id, n) VALUES ('bad1', 'abc'::int4)`,
+		`INSERT INTO pg_cast_dml (_id, b) VALUES ('bad2', bool 'maybe')`,
+		`UPDATE pg_cast_dml SET n = 'notanint'::int4 WHERE _id = '1'`,
+	}
+	for _, q := range badDML {
+		if _, err := db.Exec(q); err == nil {
+			t.Fatalf("%s: expected error, got nil", q)
+		}
+	}
+}

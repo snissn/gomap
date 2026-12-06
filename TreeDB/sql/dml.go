@@ -1351,6 +1351,22 @@ func evalDMLExpr(e Expr, params []ParamValue) (query.Value, error) {
 			return query.ArrayValue(elems), nil
 		}
 		return params[n.Index].Val, nil
+	case *UnaryExpr:
+		v, err := evalDMLExpr(n.Child, params)
+		if err != nil {
+			return query.Value{}, err
+		}
+		return evalStaticUnaryValue(n.Op, v)
+	case *CastExpr:
+		v, err := evalDMLExpr(n.Expr, params)
+		if err != nil {
+			return query.Value{}, err
+		}
+		normTarget, err := normalizeCastTargetType(n.TargetType)
+		if err != nil {
+			return query.Value{}, err
+		}
+		return evalSQLCastValue(v, normTarget)
 	default:
 		return query.Value{}, fmt.Errorf("%w: unsupported DML value expression %T", ErrUnsupportedSQL, e)
 	}
