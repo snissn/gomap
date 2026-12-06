@@ -442,6 +442,28 @@ func (db *DB) beginFlushCoordinatorWork(bytes int64) {
 	db.signalFlushCoordinatorWaiters()
 }
 
+// ForegroundFlushedBytes returns the cumulative bytes successfully flushed by
+// the caching layer to the backend since DB open.
+func (db *DB) ForegroundFlushedBytes() uint64 {
+	if db == nil {
+		return 0
+	}
+	return db.foregroundFlushedBytes.Load()
+}
+
+// SetWriteVolumeObserver registers (or clears, when fn == nil) a lightweight
+// observer notified after successful cached flush work completes.
+func (db *DB) SetWriteVolumeObserver(fn func(deltaBytes int64)) {
+	if db == nil {
+		return
+	}
+	if fn == nil {
+		db.writeVolumeObserver.Store(nil)
+		return
+	}
+	db.writeVolumeObserver.Store(&fn)
+}
+
 func (db *DB) finishFlushCoordinatorWork(bytes int64, success bool) {
 	if db == nil {
 		return
@@ -452,6 +474,11 @@ func (db *DB) finishFlushCoordinatorWork(bytes int64, success bool) {
 	}
 	if !success {
 		db.flushCoordinatorErrors.Add(1)
+	} else if bytes > 0 {
+		db.foregroundFlushedBytes.Add(uint64(bytes))
+		if fnPtr := db.writeVolumeObserver.Load(); fnPtr != nil && *fnPtr != nil {
+			(*fnPtr)(bytes)
+		}
 	}
 	db.signalFlushCoordinatorWaiters()
 }

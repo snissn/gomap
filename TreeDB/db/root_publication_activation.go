@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"sort"
@@ -113,6 +114,7 @@ type rootPublicationVisibleInstallV1 struct {
 	conditionalRecorded             bool
 	activated                       bool
 	postActivationCompleted         bool
+	publishedWriteBytes             int64
 }
 
 // rootPublicationSealBaseV1 preserves only the publisher-time fields that
@@ -656,6 +658,8 @@ func (install *rootPublicationVisibleInstallV1) activate(activateAllocator func(
 		}
 		install.conditionalRecorded = true
 	}
+	oldTotalPages := db.meta.TotalPages
+	oldSysRootID := db.meta.SystemRootPageID
 	db.meta = install.next
 	db.advanceEntryRevisionFloor(page.EntryRevision(install.next.MaxEntryRevision))
 	install.post.oldState = db.state.Load()
@@ -679,6 +683,16 @@ func (install *rootPublicationVisibleInstallV1) activate(activateAllocator func(
 	db.publishSnapshotView(install.idx, newState, db.valueLogManager, install.preparedView, install.negativeCoverage)
 	admission.Commit()
 	db.mu.Unlock()
+	commitWriteBytes := int64(len(install.retired)) * page.PageSize
+	if install.next.TotalPages > oldTotalPages {
+		if allocBytes := int64(install.next.TotalPages-oldTotalPages) * page.PageSize; allocBytes > commitWriteBytes {
+			commitWriteBytes = allocBytes
+		}
+	}
+	if commitWriteBytes == 0 && (install.newUserRootID != install.oldUserRootID || install.next.SystemRootPageID != oldSysRootID) {
+		commitWriteBytes = page.PageSize
+	}
+	install.publishedWriteBytes = commitWriteBytes
 	install.valueLogSet = nil
 	install.activated = true
 	return nil
@@ -1553,6 +1567,19 @@ func (db *DB) finalizeQueuedRootPublicationV1(
 		pack.afterActivation()
 	}
 	releaseDurablePublish()
+	publishedBytes := install.publishedWriteBytes
+	prevDep := db.lastPublishedDepBytes.Swap(dependencyBytes)
+	if dependencyBytes > prevDep {
+		deltaDep := dependencyBytes - prevDep
+		depInt64 := int64(math.MaxInt64)
+		if deltaDep <= uint64(math.MaxInt64) {
+			depInt64 = int64(deltaDep)
+		}
+		publishedBytes = saturatingAddInt64(publishedBytes, depInt64)
+	}
+	if publishedBytes > 0 {
+		db.observePublishedWriteBytes(publishedBytes)
+	}
 	if opts.onAccepted != nil {
 		opts.onAccepted()
 	}

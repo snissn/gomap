@@ -9997,6 +9997,8 @@ type DB struct {
 	flushApplyUnits                                              atomic.Uint64
 	flushApplyEntries                                            atomic.Uint64
 	flushApplyBytes                                              atomic.Uint64
+	foregroundFlushedBytes                                       atomic.Uint64
+	writeVolumeObserver                                          atomic.Pointer[func(int64)]
 	flushApplyPlanningNs                                         atomic.Uint64
 	flushApplyBuildNs                                            atomic.Uint64
 	flushApplyBackendWriteNs                                     atomic.Uint64

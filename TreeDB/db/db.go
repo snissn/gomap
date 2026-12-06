@@ -384,7 +384,12 @@ type DB struct {
 
 	storageMaintenanceHooksMu    sync.Mutex
 	storageMaintenanceHooks      []storageMaintenanceHookEntry
+	storageMaintenanceCoordHooks []storageMaintenanceCoordHookEntry
+	storageMaintenanceCoordEpoch atomic.Uint64
 	nextStorageMaintenanceHookID uint64
+	publishedWriteBytes          atomic.Uint64
+	lastPublishedDepBytes        atomic.Uint64
+	writeVolumeObserver          atomic.Pointer[func(int64)]
 	statsProvidersMu             sync.Mutex
 	statsProviders               []statsProviderEntry
 	nextStatsProviderID          uint64
@@ -4757,6 +4762,8 @@ func (db *DB) finalizeCommitLockedWithOptions(newRootID uint64, sysRootID uint64
 	watermarkWait += time.Since(lockStart)
 	holdStart := time.Now()
 	oldUserRootID := db.meta.UserRootPageID
+	oldSysRootID := db.meta.SystemRootPageID
+	oldTotalPages := db.meta.TotalPages
 	nextMeta := db.meta
 	nextMeta.CommitSeq++
 	nextMeta.UserRootPageID = newRootID
@@ -5009,6 +5016,18 @@ func (db *DB) finalizeCommitLockedWithOptions(newRootID uint64, sysRootID uint64
 	rootReuseLocked = false
 	watermarkHold += time.Since(holdStart)
 	db.observePublishWatermark(watermarkWait, watermarkHold, watermarkWait+watermarkHold)
+	commitWriteBytes := int64(metrics.IndexWriteBytes) + int64(metrics.SlabWriteBytes) + int64(metrics.PrimaryBytesWritten)
+	if retiredBytes := int64(len(retired)) * page.PageSize; retiredBytes > commitWriteBytes {
+		commitWriteBytes = retiredBytes
+	}
+	if nextMeta.TotalPages > oldTotalPages {
+		if allocBytes := int64(nextMeta.TotalPages-oldTotalPages) * page.PageSize; allocBytes > commitWriteBytes {
+			commitWriteBytes = allocBytes
+		}
+	}
+	if commitWriteBytes == 0 && (newRootID != oldUserRootID || sysRootID != oldSysRootID) {
+		commitWriteBytes = page.PageSize
+	}
 
 	// The reachability tracker is publication input for the next durable
 	// candidate, so advance it before durablePublishMu can pass to another
@@ -5047,6 +5066,9 @@ func (db *DB) finalizeCommitLockedWithOptions(newRootID uint64, sysRootID uint64
 		_ = inline.update.finish(true)
 	}
 	releaseDurablePublish()
+	if commitWriteBytes > 0 {
+		db.observePublishedWriteBytes(commitWriteBytes)
+	}
 	if opts.onAccepted != nil {
 		opts.onAccepted()
 	}
