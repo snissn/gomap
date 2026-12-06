@@ -50,6 +50,9 @@ func ExecInsert(
 	if err := ctx.Err(); err != nil {
 		return 0, err
 	}
+	if stmt.Table == reservedViewsCollection {
+		return 0, fmt.Errorf("treedb/sql: cannot INSERT into reserved collection %q", stmt.Table)
+	}
 	unlock, err := acquireTableReadLock(ctx, mgr, stmt.Table)
 	if err != nil {
 		return 0, err
@@ -126,6 +129,9 @@ func ExecUpdate(
 	if chunkSize <= 0 {
 		chunkSize = defaultDMLChunkSize
 	}
+	if stmt.Table == reservedViewsCollection {
+		return 0, stats, fmt.Errorf("treedb/sql: cannot UPDATE reserved collection %q", stmt.Table)
+	}
 	unlock, err := acquireTableReadLock(ctx, mgr, stmt.Table)
 	if err != nil {
 		return 0, stats, err
@@ -199,6 +205,9 @@ func ExecDelete(
 	}
 	if chunkSize <= 0 {
 		chunkSize = defaultDMLChunkSize
+	}
+	if stmt.Table == reservedViewsCollection {
+		return 0, fmt.Errorf("treedb/sql: cannot DELETE from reserved collection %q", stmt.Table)
 	}
 	unlock, err := acquireTableReadLock(ctx, mgr, stmt.Table)
 	if err != nil {

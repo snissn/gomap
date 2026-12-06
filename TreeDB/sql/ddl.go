@@ -984,6 +984,9 @@ func ExecDropTable(ctx context.Context, mgr *collections.CollectionManager, stmt
 	if stmt == nil {
 		return fmt.Errorf("%w: nil DROP TABLE statement", ErrSyntax)
 	}
+	if stmt.Name == reservedViewsCollection {
+		return fmt.Errorf("treedb/sql: cannot drop reserved collection %q", stmt.Name)
+	}
 	unlock, err := acquireTableWriteLock(ctx, mgr, stmt.Name)
 	if err != nil {
 		return err
@@ -1009,6 +1012,9 @@ func ExecCreateIndex(ctx context.Context, mgr *collections.CollectionManager, st
 	}
 	if stmt == nil {
 		return fmt.Errorf("%w: nil CREATE INDEX statement", ErrSyntax)
+	}
+	if stmt.Table == reservedViewsCollection {
+		return fmt.Errorf("treedb/sql: cannot create index on reserved collection %q", stmt.Table)
 	}
 	unlock, err := acquireTableWriteLock(ctx, mgr, stmt.Table)
 	if err != nil {
@@ -1383,6 +1389,9 @@ func ExecDropIndex(ctx context.Context, mgr *collections.CollectionManager, stmt
 	}
 	if stmt == nil {
 		return fmt.Errorf("%w: nil DROP INDEX statement", ErrSyntax)
+	}
+	if stmt.Table == reservedViewsCollection {
+		return fmt.Errorf("treedb/sql: cannot drop index on reserved collection %q", stmt.Table)
 	}
 	unlock, err := acquireTableWriteLock(ctx, mgr, stmt.Table)
 	if err != nil {
@@ -1789,6 +1798,11 @@ func ExecCreateView(ctx context.Context, mgr *collections.CollectionManager, stm
 	if stmt.Name == reservedViewsCollection {
 		return fmt.Errorf("treedb/sql: view name %q is reserved", stmt.Name)
 	}
+	unlock, err := acquireTableWriteLock(ctx, mgr, stmt.Name)
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	existsTable, err := tableExists(mgr, stmt.Name)
 	if err != nil {
 		return err

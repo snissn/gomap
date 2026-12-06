@@ -6,6 +6,7 @@ import (
 	"math/big"
 	"sort"
 	"strings"
+	"unsafe"
 
 	"github.com/snissn/gomap/TreeDB/query"
 )
@@ -80,6 +81,9 @@ func (p *windowEvalPlan) reserveExprIdents(e Expr) {
 		p.reserveExprIdents(n.Pattern)
 	case *JSONPathExpr:
 		p.reserveExprIdents(n.Target)
+		if len(n.Path) > 0 {
+			p.reserveIdent(n.Path[0])
+		}
 	case *FuncExpr:
 		for _, a := range n.Args {
 			p.reserveExprIdents(a)
@@ -452,7 +456,8 @@ func evalSingleWindow(tbl *memTable, we *WindowExpr, params []ParamValue, budget
 	hasOrder := len(orderExprs) > 0
 	var orderKeys [][]query.Value
 	if hasOrder {
-		perRowKeyBytes := int64(24) + int64(len(orderExprs))*32
+		valSlotBytes := int64(unsafe.Sizeof(query.Value{}))
+		perRowKeyBytes := int64(24) + int64(len(orderExprs))*valSlotBytes
 		if err := reserveMatrixBytes(budget, numRows, 24+perRowKeyBytes); err != nil {
 			return nil, err
 		}
@@ -482,7 +487,7 @@ func evalSingleWindow(tbl *memTable, we *WindowExpr, params []ParamValue, budget
 	// Evaluate primary argument values across rows once if needed.
 	var arg0Vals []query.Value
 	if len(argExprs) >= 1 {
-		if err := reserveMatrixBytes(budget, numRows, 32); err != nil {
+		if err := reserveMatrixBytes(budget, numRows, int64(unsafe.Sizeof(query.Value{}))); err != nil {
 			return nil, err
 		}
 		arg0Vals = make([]query.Value, numRows)

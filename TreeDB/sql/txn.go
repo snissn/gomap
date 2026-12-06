@@ -734,6 +734,9 @@ func (c *sqlConn) execDMLASTInTx(ctx context.Context, stmt Stmt, args []driver.N
 
 	switch s := stmt.(type) {
 	case *InsertStmt:
+		if s.Table == reservedViewsCollection {
+			return nil, fmt.Errorf("treedb/sql: cannot INSERT into reserved collection %q", s.Table)
+		}
 		n, err := execInsertInTx(ctx, c.connector.mgr, c.activeTx, &c.stagedTemplateJSON, s, params)
 		if err != nil {
 			return nil, err
@@ -741,6 +744,9 @@ func (c *sqlConn) execDMLASTInTx(ctx context.Context, stmt Stmt, args []driver.N
 		return driver.RowsAffected(n), nil
 
 	case *UpdateStmt:
+		if s.Table == reservedViewsCollection {
+			return nil, fmt.Errorf("treedb/sql: cannot UPDATE reserved collection %q", s.Table)
+		}
 		n, err := execUpdateInTx(ctx, c.connector.mgr, c.activeTx, &c.stagedTemplateJSON, s, params, c.connector.cfg.queryOpts)
 		if err != nil {
 			return nil, err
@@ -748,6 +754,9 @@ func (c *sqlConn) execDMLASTInTx(ctx context.Context, stmt Stmt, args []driver.N
 		return driver.RowsAffected(n), nil
 
 	case *DeleteStmt:
+		if s.Table == reservedViewsCollection {
+			return nil, fmt.Errorf("treedb/sql: cannot DELETE from reserved collection %q", s.Table)
+		}
 		n, err := execDeleteInTx(ctx, c.connector.mgr, c.activeTx, &c.stagedTemplateJSON, s, params, c.connector.cfg.queryOpts)
 		if err != nil {
 			return nil, err

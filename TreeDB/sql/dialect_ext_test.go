@@ -3491,4 +3491,115 @@ func TestSQLDialect_CodexFinalRegressions(t *testing.T) {
 			t.Fatalf("uncorrelated schemaless EXISTS got %v, want [1 2]", ids)
 		}
 	})
+
+	// 6. CodeRabbit round 3 regressions (all 9 findings).
+	t.Run("coderabbit_round3_regressions", func(t *testing.T) {
+		// 4817241105: Reject _treedb_sql_views as DROP TABLE / DML target.
+		if _, err := db.Exec(`CREATE TABLE cr3_base (id INT PRIMARY KEY)`); err != nil {
+			t.Fatalf("create cr3_base: %v", err)
+		}
+		if _, err := db.Exec(`CREATE VIEW cr3_v AS SELECT id FROM cr3_base`); err != nil {
+			t.Fatalf("create cr3_v: %v", err)
+		}
+		for _, badSQL := range []string{
+			`DROP TABLE _treedb_sql_views`,
+			`INSERT INTO _treedb_sql_views (_id) VALUES ('bad')`,
+			`UPDATE _treedb_sql_views SET name = 'bad'`,
+			`DELETE FROM _treedb_sql_views`,
+		} {
+			if _, err := db.Exec(badSQL); err == nil {
+				t.Fatalf("expected error for %q", badSQL)
+			}
+		}
+
+		// 4817241111: Grouped ORDER BY ordinal stays positional even when GROUP BY 2 aliases constant 1.
+		if _, err := db.Exec(`CREATE TABLE cr3_ord (x INT, y INT)`); err != nil {
+			t.Fatalf("create cr3_ord: %v", err)
+		}
+		if _, err := db.Exec(`INSERT INTO cr3_ord (_id, x, y) VALUES ('r1', 30, 1), ('r2', 10, 1), ('r3', 20, 1)`); err != nil {
+			t.Fatalf("insert cr3_ord: %v", err)
+		}
+		rows, err := db.Query(`SELECT x, 1 AS c, COUNT(*) FROM cr3_ord GROUP BY x, 2 ORDER BY 1`)
+		if err != nil {
+			t.Fatalf("grouped ORDER BY 1: %v", err)
+		}
+		var xs []int64
+		for rows.Next() {
+			var x, c, cnt int64
+			if err := rows.Scan(&x, &c, &cnt); err != nil {
+				_ = rows.Close()
+				t.Fatalf("scan grouped ORDER BY 1: %v", err)
+			}
+			xs = append(xs, x)
+		}
+		_ = rows.Close()
+		if len(xs) != 3 || xs[0] != 10 || xs[1] != 20 || xs[2] != 30 {
+			t.Fatalf("grouped ORDER BY 1 got %v, want [10 20 30]", xs)
+		}
+
+		// 4817241114: Local CTE in scalar subquery over schemaless collection is not resolved as physical collection.
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{Name: "cr3_docs"}); err != nil {
+			t.Fatalf("create cr3_docs: %v", err)
+		}
+		dCol, err := mgr.OpenCollection("cr3_docs")
+		if err != nil {
+			t.Fatalf("open cr3_docs: %v", err)
+		}
+		if _, err := dCol.Insert([]byte("d1"), []byte(`{"x":42,"tags":[1,2]}`)); err != nil {
+			t.Fatalf("insert cr3_docs: %v", err)
+		}
+		var scalarOne, scalarX int64
+		if err := db.QueryRow(`SELECT (WITH c AS (SELECT * FROM cr3_docs) SELECT 1 FROM c) FROM (SELECT 7 AS x) o`).Scan(&scalarOne); err != nil {
+			t.Fatalf("local CTE scalar subquery (SELECT 1): %v", err)
+		}
+		if scalarOne != 1 {
+			t.Fatalf("local CTE scalar subquery (SELECT 1) got %d, want 1", scalarOne)
+		}
+		if err := db.QueryRow(`SELECT (WITH c AS (SELECT * FROM cr3_docs) SELECT _doc->'x' FROM c) FROM (SELECT 7 AS x) o`).Scan(&scalarX); err != nil {
+			t.Fatalf("local CTE scalar subquery (_doc->'x'): %v", err)
+		}
+		if scalarX != 42 {
+			t.Fatalf("local CTE scalar subquery (_doc->'x') got %d, want 42", scalarX)
+		}
+
+		// 4817241124: EXISTS with UNNEST over schemaless inner column colliding with outer column.
+		var exUnnest bool
+		if err := db.QueryRow(`SELECT EXISTS (SELECT 1 FROM cr3_docs CROSS JOIN UNNEST(tags) AS tag) FROM (SELECT 7 AS tags) o`).Scan(&exUnnest); err != nil {
+			t.Fatalf("EXISTS with schemaless UNNEST: %v", err)
+		}
+		if !exUnnest {
+			t.Fatalf("EXISTS with schemaless UNNEST got false, want true")
+		}
+
+		// 4817241131: JSON key matching __win_0 does not return synthetic window column value.
+		var jsonWin stdsql.NullInt64
+		var winRN int64
+		if err := db.QueryRow(`SELECT _doc->'__win_0', ROW_NUMBER() OVER () FROM (SELECT 7 AS x) d`).Scan(&jsonWin, &winRN); err != nil {
+			t.Fatalf("JSON key __win_0 with window: %v", err)
+		}
+		if jsonWin.Valid || winRN != 1 {
+			t.Fatalf("SELECT _doc->'__win_0', ROW_NUMBER() OVER () got (%+v, %d), want (NULL, 1)", jsonWin, winRN)
+		}
+
+		// 4817241136: Window sort-key reservation accounts for full query.Value width (80B).
+		if _, err := db.Exec(`CREATE TABLE cr3_win_mem (id INT PRIMARY KEY)`); err != nil {
+			t.Fatalf("create cr3_win_mem: %v", err)
+		}
+		var valParts []string
+		for i := 1; i <= 1000; i++ {
+			valParts = append(valParts, fmt.Sprintf("(%d)", i))
+		}
+		if _, err := db.Exec(`INSERT INTO cr3_win_mem (id) VALUES ` + strings.Join(valParts, ",")); err != nil {
+			t.Fatalf("insert cr3_win_mem: %v", err)
+		}
+		memDB := tdbsql.OpenDB(mgr, tdbsql.WithMaxMemoryBytes(1<<20))
+		defer func() { _ = memDB.Close() }()
+		ordTerms20 := make([]string, 20)
+		for i := range ordTerms20 {
+			ordTerms20[i] = "id"
+		}
+		if _, err := memDB.Query(`SELECT ROW_NUMBER() OVER (ORDER BY ` + strings.Join(ordTerms20, ", ") + `) FROM cr3_win_mem`); !errors.Is(err, query.ErrMemoryLimitExceeded) {
+			t.Fatalf("20 window ORDER BY terms over 1000 rows err=%v, want ErrMemoryLimitExceeded", err)
+		}
+	})
 }

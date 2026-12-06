@@ -558,6 +558,19 @@ func (c *sqlConn) execQueryAST(ctx context.Context, stmt Stmt, args []driver.Nam
 				return execExtendedSelect(ctx, c.connector.mgr, sel, params, c.connector.cfg.queryOpts)
 			}
 		}
+		if sel.Unnest != nil && sel.Unnest.AfterJoin && sel.Unnest.Path != "" {
+			root := sel.Unnest.Path
+			if dot := strings.IndexByte(root, '.'); dot >= 0 {
+				root = root[:dot]
+			}
+			if root != sel.From.Alias && root != sel.From.Name {
+				fromCols, fromKnown := collectTableRefColumns(sel.From, c.connector.mgr, nil)
+				joinCols, joinKnown := collectTableRefColumns(TableRef{Name: sel.Join.Table, Alias: sel.Join.Alias}, c.connector.mgr, nil)
+				if (fromKnown && !fromCols[root]) && (!joinKnown || joinCols[root]) {
+					return execExtendedSelect(ctx, c.connector.mgr, sel, params, c.connector.cfg.queryOpts)
+				}
+			}
+		}
 	}
 	cs, err := CompileSelect(col, c.connector.mgr, sel, params, c.connector.cfg.queryOpts)
 	if err != nil {

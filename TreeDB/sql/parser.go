@@ -2504,5 +2504,5 @@ func postJoinUnnestNeedsExtended(stmt *SelectStmt, u *UnnestClause) bool {
 			return false
 		}
 	}
-	return true
+	return false
 }

@@ -626,7 +626,7 @@ func (ec *extendedExecCtx) evalSelect(stmt *SelectStmt, outer *outerScope) (*mem
 	}
 
 	if hasAgg {
-		src, selItems, orderBy, err = ec.execMemGroupBy(src, selItems, groupBy, groupByPositional, having, orderBy)
+		src, selItems, orderBy, err = ec.execMemGroupBy(src, selItems, groupBy, groupByPositional, having, orderBy, orderByPositional)
 		if err != nil {
 			return nil, err
 		}
@@ -2086,26 +2086,128 @@ func combineAndConjuncts(conjs []Expr) Expr {
 	return cur
 }
 
-func (ec *extendedExecCtx) resolveInnerScope(sub *SelectStmt, scopeCTEs map[string]*memTable) (map[string]bool, map[string]bool, error) {
-	innerAliases, innerCols := collectInnerScope(sub, ec.mgr, scopeCTEs)
+func collectMemTableCols(tbl *memTable) map[string]bool {
+	cols := make(map[string]bool, len(tbl.columns)+4)
+	docIdx := -1
+	for i, c := range tbl.columns {
+		if c == "_doc" {
+			docIdx = i
+		}
+		if i < len(tbl.hidden) && tbl.hidden[i] {
+			continue
+		}
+		cols[c] = true
+	}
+	if docIdx >= 0 {
+		for _, row := range tbl.rows {
+			if docIdx >= len(row) {
+				continue
+			}
+			v := row[docIdx]
+			if v.Kind == query.KindObject {
+				for i := 0; i+1 < len(v.Elems); i += 2 {
+					cols[v.Elems[i].AsString()] = true
+				}
+			} else if v.Kind == query.KindBytes || v.Kind == query.KindString {
+				raw := v.Bytes
+				if len(raw) > 0 && raw[0] == '{' {
+					var obj map[string]any
+					if json.Unmarshal(raw, &obj) == nil {
+						for k := range obj {
+							cols[k] = true
+						}
+					}
+				}
+			}
+		}
+	}
+	return cols
+}
+
+func (ec *extendedExecCtx) resolveInnerScope(sub *SelectStmt, outer *outerScope, scopeCTEs map[string]*memTable) (map[string]bool, map[string]bool, error) {
+	return ec.resolveInnerScopeWithUnnest(sub, outer, scopeCTEs, true, nil)
+}
+
+func (ec *extendedExecCtx) resolveInnerScopeWithUnnest(sub *SelectStmt, outer *outerScope, scopeCTEs map[string]*memTable, includeUnnest bool, unnestPathExpr Expr) (map[string]bool, map[string]bool, error) {
+	innerAliases, innerCols := collectInnerScopeWithUnnest(sub, ec.mgr, scopeCTEs, includeUnnest)
 	if innerCols != nil {
 		return innerAliases, innerCols, nil
 	}
+	// Only materialize schemaless inner sources when an outer reference is actually
+	// possible; uncorrelated subqueries (e.g. LIMIT 0 over a huge schemaless collection)
+	// must not scan the source just to classify correlation.
+	if outer == nil {
+		return innerAliases, nil, nil
+	}
+	if unnestPathExpr != nil {
+		if !exprRefsOuter(unnestPathExpr, outer, innerAliases, nil, ec.mgr, scopeCTEs) {
+			return innerAliases, nil, nil
+		}
+	} else if !selectRefsOuter(sub, outer, innerAliases, nil, ec.mgr, scopeCTEs) {
+		return innerAliases, nil, nil
+	}
+
+	// Build local CTE scope (keeping unknown-schema local CTE names distinct from
+	// physical collections so a local CTE is never misresolved via loadTableSource).
+	effCTEs := scopeCTEs
+	localCTENames := make(map[string]bool, len(sub.With))
+	if len(sub.With) > 0 {
+		effCTEs = make(map[string]*memTable, len(scopeCTEs)+len(sub.With))
+		for k, v := range scopeCTEs {
+			effCTEs[k] = v
+		}
+		for _, cte := range sub.With {
+			localCTENames[cte.Name] = true
+			advanceLocalCTESchema(effCTEs, cte, ec.mgr)
+		}
+		// Materialize any unknown-schema non-recursive local CTEs that do not reference
+		// outer so their columns can be resolved accurately.
+		prevCTEs := ec.ctes
+		matCTEs := make(map[string]*memTable, len(ec.ctes)+len(sub.With))
+		for k, v := range ec.ctes {
+			matCTEs[k] = v
+		}
+		ec.ctes = matCTEs
+		for _, cte := range sub.With {
+			if cte.Query == nil {
+				continue
+			}
+			if _, hasSchema := effCTEs[cte.Name]; hasSchema {
+				continue
+			}
+			cAliases, cCols, cErr := ec.resolveInnerScope(cte.Query, outer, matCTEs)
+			if cErr != nil {
+				ec.ctes = prevCTEs
+				return nil, nil, cErr
+			}
+			if selectRefsOuter(cte.Query, outer, cAliases, cCols, ec.mgr, matCTEs) {
+				continue
+			}
+			tbl, evalErr := ec.evalSelect(cte.Query, nil)
+			if evalErr != nil {
+				ec.ctes = prevCTEs
+				return nil, nil, evalErr
+			}
+			matCTEs[cte.Name] = tbl
+			colMap := collectMemTableCols(tbl)
+			colList := make([]string, 0, len(colMap))
+			for cn := range colMap {
+				colList = append(colList, cn)
+			}
+			effCTEs[cte.Name] = &memTable{columns: colList}
+		}
+		ec.ctes = prevCTEs
+	}
+
 	// Resolve materialized column names for schemaless inner collections/views
 	// so unqualified correlation checks classify local vs outer columns accurately.
-	fromCols, fromKnown := collectTableRefColumns(sub.From, ec.mgr, scopeCTEs)
-	if !fromKnown && sub.From.Subquery == nil && sub.From.Name != "" && scopeCTEs[sub.From.Name] == nil {
+	fromCols, fromKnown := collectTableRefColumns(sub.From, ec.mgr, effCTEs)
+	if !fromKnown && sub.From.Subquery == nil && sub.From.Name != "" && effCTEs[sub.From.Name] == nil && !localCTENames[sub.From.Name] {
 		tbl, err := ec.loadTableSource(sub.From.Name, sub.From.Alias)
 		if err != nil {
 			return nil, nil, err
 		}
-		fromCols = make(map[string]bool, len(tbl.columns)+1)
-		for i, c := range tbl.columns {
-			if i < len(tbl.hidden) && tbl.hidden[i] {
-				continue
-			}
-			fromCols[c] = true
-		}
+		fromCols = collectMemTableCols(tbl)
 		if _, openErr := ec.mgr.OpenCollection(sub.From.Name); openErr == nil {
 			fromCols["_doc"] = true
 		}
@@ -2119,19 +2221,13 @@ func (ec *extendedExecCtx) resolveInnerScope(sub *SelectStmt, scopeCTEs map[stri
 		cols = fromCols
 	} else {
 		joinRef := TableRef{Name: sub.Join.Table, Alias: sub.Join.Alias}
-		joinCols, joinKnown := collectTableRefColumns(joinRef, ec.mgr, scopeCTEs)
-		if !joinKnown && sub.Join.Table != "" && scopeCTEs[sub.Join.Table] == nil {
+		joinCols, joinKnown := collectTableRefColumns(joinRef, ec.mgr, effCTEs)
+		if !joinKnown && sub.Join.Table != "" && effCTEs[sub.Join.Table] == nil && !localCTENames[sub.Join.Table] {
 			tbl, err := ec.loadTableSource(sub.Join.Table, sub.Join.Alias)
 			if err != nil {
 				return nil, nil, err
 			}
-			joinCols = make(map[string]bool, len(tbl.columns)+1)
-			for i, c := range tbl.columns {
-				if i < len(tbl.hidden) && tbl.hidden[i] {
-					continue
-				}
-				joinCols[c] = true
-			}
+			joinCols = collectMemTableCols(tbl)
 			if _, openErr := ec.mgr.OpenCollection(sub.Join.Table); openErr == nil {
 				joinCols["_doc"] = true
 			}
@@ -2148,7 +2244,7 @@ func (ec *extendedExecCtx) resolveInnerScope(sub *SelectStmt, scopeCTEs map[stri
 			cols[k] = true
 		}
 	}
-	if sub.Unnest != nil && sub.Unnest.Alias != "" {
+	if includeUnnest && sub.Unnest != nil && sub.Unnest.Alias != "" {
 		cols[sub.Unnest.Alias] = true
 	}
 	return innerAliases, cols, nil
@@ -2160,7 +2256,7 @@ func (ec *extendedExecCtx) resolveSubqueriesInExpr(e Expr, outer *outerScope, ou
 	}
 	switch n := e.(type) {
 	case *SubqueryExpr:
-		innerAliases, innerCols, err := ec.resolveInnerScope(n.Query, ec.ctes)
+		innerAliases, innerCols, err := ec.resolveInnerScope(n.Query, outer, ec.ctes)
 		if err != nil {
 			return nil, err
 		}
@@ -2183,7 +2279,7 @@ func (ec *extendedExecCtx) resolveSubqueriesInExpr(e Expr, outer *outerScope, ou
 		return &LiteralExpr{Val: tbl.rows[0][0]}, nil
 
 	case *InSubqueryExpr:
-		innerAliases, innerCols, err := ec.resolveInnerScope(n.Query, ec.ctes)
+		innerAliases, innerCols, err := ec.resolveInnerScope(n.Query, outer, ec.ctes)
 		if err != nil {
 			return nil, err
 		}
@@ -2400,7 +2496,7 @@ func (ec *extendedExecCtx) resolveExistsSubquery(ex *ExistsExpr, outer *outerSco
 			advanceLocalCTESchema(scopeCTEs, cte, ec.mgr)
 		}
 	}
-	innerAliases, innerCols, err := ec.resolveInnerScope(sub, scopeCTEs)
+	innerAliases, innerCols, err := ec.resolveInnerScope(sub, outer, scopeCTEs)
 	if err != nil {
 		return nil, err
 	}
@@ -2416,8 +2512,12 @@ func (ec *extendedExecCtx) resolveExistsSubquery(ex *ExistsExpr, outer *outerSco
 		return nil, fmt.Errorf("%w: correlated EXISTS does not support outer references in JOIN ON", ErrUnsupportedSQL)
 	}
 	if sub.Unnest != nil && sub.Unnest.Path != "" {
-		preAliases, preCols := collectInnerScopeWithUnnest(sub, ec.mgr, scopeCTEs, false)
-		if exprRefsOuter(&IdentExpr{Parts: strings.Split(sub.Unnest.Path, ".")}, outer, preAliases, preCols, ec.mgr, scopeCTEs) {
+		unnestExpr := &IdentExpr{Parts: strings.Split(sub.Unnest.Path, ".")}
+		preAliases, preCols, err := ec.resolveInnerScopeWithUnnest(sub, outer, scopeCTEs, false, unnestExpr)
+		if err != nil {
+			return nil, err
+		}
+		if exprRefsOuter(unnestExpr, outer, preAliases, preCols, ec.mgr, scopeCTEs) {
 			return nil, fmt.Errorf("%w: correlated EXISTS does not support outer references in UNNEST", ErrUnsupportedSQL)
 		}
 	}
@@ -2692,6 +2792,7 @@ func (ec *extendedExecCtx) execMemGroupBy(
 	groupByPositional []bool,
 	having Expr,
 	orderBy []OrderByItem,
+	orderByPositional []bool,
 ) (*memTable, []SelectItem, []OrderByItem, error) {
 	// Collect SELECT aliases for GROUP BY alias resolution (with input-column precedence).
 	selectAliases := make(map[string]Expr, len(selItems))
@@ -3054,6 +3155,9 @@ func (ec *extendedExecCtx) execMemGroupBy(
 	newOrd := make([]OrderByItem, len(orderBy))
 	for i, ob := range orderBy {
 		newOrd[i] = ob
+		if i < len(orderByPositional) && orderByPositional[i] {
+			continue
+		}
 		re, err := rewriteAggExpr(ob.Expr, true)
 		if err != nil {
 			return nil, nil, nil, err
