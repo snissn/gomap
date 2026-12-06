@@ -65,6 +65,9 @@ func (c columnHNSWSearchPackPreparedChunks[T]) at(index uint64) (T, bool) {
 	if index >= c.length || len(c.values) == 0 {
 		return zero, false
 	}
+	if len(c.values) == 1 {
+		return c.values[0][index], true
+	}
 	chunk := sort.Search(len(c.values), func(i int) bool { return c.starts[i+1] > index })
 	if chunk >= len(c.values) {
 		return zero, false
@@ -78,6 +81,9 @@ func (c columnHNSWSearchPackPreparedChunks[T]) span(start, end uint64) ([]T, boo
 	}
 	if start == end {
 		return nil, true
+	}
+	if len(c.values) == 1 {
+		return c.values[0][start:end], true
 	}
 	chunk := sort.Search(len(c.values), func(i int) bool { return c.starts[i+1] > start })
 	if chunk >= len(c.values) || end > c.starts[chunk+1] {

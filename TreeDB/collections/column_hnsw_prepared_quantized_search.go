@@ -3,6 +3,9 @@ package collections
 import (
 	"context"
 	"fmt"
+	"unsafe"
+
+	"github.com/snissn/gomap/TreeDB/internal/vectorops"
 )
 
 var errColumnHNSWPreparedQuantizedTraversalUnavailable = fmt.Errorf("%w: scalar_u8 hnsw prepared quantized traversal unavailable", ErrVectorIndexSearchUnavailable)
@@ -79,6 +82,16 @@ func (p *columnHNSWPreparedScalarU8ScorePlane) scoreRawDotRowIDsPrevalidated(row
 func (p *columnHNSWPreparedScalarU8ScorePlane) scoreAndPushFrontierVisitedRowIDsPrevalidated(rowIDs []uint32, topK int, scratch *columnVectorGraphNativeSearchScratch, stats *columnVectorGraphNativeSearchStats) (int, error) {
 	if p == nil || !p.ready {
 		return 0, errColumnHNSWPreparedTraversalScorePlaneUnavailable
+	}
+	if payload, ok := p.scorer.codeRows.PayloadBytes(); ok && len(payload) > 0 && p.scorer.dims > 0 {
+		stride := p.scorer.dims
+		limit := min(len(rowIDs), 2)
+		for i := 0; i < limit; i++ {
+			off := int(rowIDs[i]) * stride
+			if off >= 0 && off < len(payload) {
+				vectorops.PrefetchT0(unsafe.Pointer(&payload[off]))
+			}
+		}
 	}
 	return p.scorer.scoreAndPushFrontierVisitedRowIDsPrevalidated(rowIDs, topK, scratch, stats)
 }
@@ -1101,6 +1114,16 @@ func (p *columnHNSWPreparedSQ4ScorePlane) scoreGreedyBestRowIDsPrevalidated(rowI
 func (p *columnHNSWPreparedSQ4ScorePlane) scoreAndPushFrontierVisitedRowIDsPrevalidated(rowIDs []uint32, topK int, scratch *columnVectorGraphNativeSearchScratch, stats *columnVectorGraphNativeSearchStats) (int, error) {
 	if p == nil || !p.ready {
 		return 0, errColumnHNSWPreparedTraversalScorePlaneUnavailable
+	}
+	if len(p.scorer.codePayload) > 0 && p.scorer.packedBytes > 0 {
+		stride := p.scorer.packedBytes
+		limit := min(len(rowIDs), 2)
+		for i := 0; i < limit; i++ {
+			off := int(rowIDs[i]) * stride
+			if off >= 0 && off < len(p.scorer.codePayload) {
+				vectorops.PrefetchT0(unsafe.Pointer(&p.scorer.codePayload[off]))
+			}
+		}
 	}
 	return p.scorer.scoreAndPushFrontierVisitedRowIDsPrevalidated(rowIDs, topK, scratch, stats)
 }
