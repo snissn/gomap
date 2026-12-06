@@ -57,10 +57,11 @@ func dotFloat32IndexedPrevalidated(dst []float32, base []float32, query []float3
 	return dotFloat32BatchStatus(rows, true)
 }
 
-// DotFloat32Strided writes dot products for row-major base rows at i*stride
-// using the per-row DotFloat32 fallback. It writes min(len(dst), rowCount) scores
-// for valid full-row shapes. Invalid shapes leave dst unchanged and return
-// Invalid=true. stride and dims are in float32 elements; stride must be >= dims.
+// DotFloat32Strided writes dot products for row-major base rows at i*stride.
+// Eligible arm64 shapes use a 4-row unrolled NEON strided kernel; tiny/short
+// shapes retain the per-row DotFloat32 fallback. Invalid shapes leave dst
+// unchanged and return Invalid=true. stride and dims are in float32 elements;
+// stride must be >= dims.
 func DotFloat32Strided(dst []float32, base []float32, query []float32, rowCount, dims, stride int) DotFloat32BatchStatus {
 	rows := dotFloat32StridedRows(dst, rowCount)
 	if rows == 0 {
@@ -69,10 +70,18 @@ func DotFloat32Strided(dst []float32, base []float32, query []float32, rowCount,
 	if !dotFloat32StridedShapeOK(base, query, rows, dims, stride) {
 		return dotFloat32BatchInvalidStatus()
 	}
-	dotFloat32StridedScalar(dst, base, query, rows, dims, stride)
-	return dotFloat32BatchStatus(rows, false)
+	if !dotFloat32IndexedOptimizedEligible(rows, dims) {
+		dotFloat32StridedScalar(dst, base, query, rows, dims, stride)
+		return dotFloat32BatchStatus(rows, false)
+	}
+	dotFloat32StridedARM64Kernel(dst, base, query, rows, dims, stride)
+	return dotFloat32BatchStatus(rows, true)
 }
 
 // dotFloat32IndexedARM64 computes rows indexed dot products. The Go wrapper must
 // validate all slice lengths, row IDs, dims, and rows before calling.
 func dotFloat32IndexedARM64(dst []float32, base []float32, query []float32, rowIDs []uint32, dims int, rows int)
+
+// dotFloat32StridedARM64Kernel computes rows strided dot products using a 4-row
+// unrolled NEON kernel. The Go wrapper validates all bounds before calling.
+func dotFloat32StridedARM64Kernel(dst []float32, base []float32, query []float32, rows, dims, stride int)

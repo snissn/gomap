@@ -165,3 +165,192 @@ indexed_arm64_store:
 
 indexed_arm64_done:
 	RET
+
+// 4-row unrolled strided FP32 dot product kernel (ARM64 NEON).
+// func dotFloat32StridedARM64Kernel(dst []float32, base []float32, query []float32, rows, dims, stride int)
+TEXT ·dotFloat32StridedARM64Kernel(SB), NOSPLIT, $0-96
+	MOVD dst_base+0(FP), R0
+	MOVD base_base+24(FP), R1
+	MOVD query_base+48(FP), R2
+	MOVD rows+72(FP), R3
+	MOVD dims+80(FP), R4
+	MOVD stride+88(FP), R5
+	LSL $2, R5
+
+strided_arm64_row4:
+	CMP $4, R3
+	BLT strided_arm64_row1
+	MOVD R1, R6
+	ADD R5, R6, R7
+	ADD R5, R7, R8
+	ADD R5, R8, R9
+	ADD R5, R9, R1
+	MOVD R2, R10
+	MOVD R4, R11
+
+	VEOR V0.B16, V0.B16, V0.B16
+	VEOR V1.B16, V1.B16, V1.B16
+	VEOR V2.B16, V2.B16, V2.B16
+	VEOR V3.B16, V3.B16, V3.B16
+
+strided_arm64_4row_loop16:
+	CMP $16, R11
+	BLT strided_arm64_4row_loop4
+	VLD1.P 64(R10), [V16.S4, V17.S4, V18.S4, V19.S4]
+
+	VLD1.P 64(R6), [V20.S4, V21.S4, V22.S4, V23.S4]
+	WORD $0x4E30CE80 // FMLA V0.4S, V20.4S, V16.4S
+	WORD $0x4E31CEA0 // FMLA V0.4S, V21.4S, V17.4S
+	WORD $0x4E32CEC0 // FMLA V0.4S, V22.4S, V18.4S
+	WORD $0x4E33CEE0 // FMLA V0.4S, V23.4S, V19.4S
+
+	VLD1.P 64(R7), [V20.S4, V21.S4, V22.S4, V23.S4]
+	WORD $0x4E30CE81 // FMLA V1.4S, V20.4S, V16.4S
+	WORD $0x4E31CEA1 // FMLA V1.4S, V21.4S, V17.4S
+	WORD $0x4E32CEC1 // FMLA V1.4S, V22.4S, V18.4S
+	WORD $0x4E33CEE1 // FMLA V1.4S, V23.4S, V19.4S
+
+	VLD1.P 64(R8), [V20.S4, V21.S4, V22.S4, V23.S4]
+	WORD $0x4E30CE82 // FMLA V2.4S, V20.4S, V16.4S
+	WORD $0x4E31CEA2 // FMLA V2.4S, V21.4S, V17.4S
+	WORD $0x4E32CEC2 // FMLA V2.4S, V22.4S, V18.4S
+	WORD $0x4E33CEE2 // FMLA V2.4S, V23.4S, V19.4S
+
+	VLD1.P 64(R9), [V20.S4, V21.S4, V22.S4, V23.S4]
+	WORD $0x4E30CE83 // FMLA V3.4S, V20.4S, V16.4S
+	WORD $0x4E31CEA3 // FMLA V3.4S, V21.4S, V17.4S
+	WORD $0x4E32CEC3 // FMLA V3.4S, V22.4S, V18.4S
+	WORD $0x4E33CEE3 // FMLA V3.4S, V23.4S, V19.4S
+
+	SUB $16, R11
+	B strided_arm64_4row_loop16
+
+strided_arm64_4row_loop4:
+	CMP $4, R11
+	BLT strided_arm64_4row_reduce
+	VLD1.P 16(R10), [V16.S4]
+
+	VLD1.P 16(R6), [V20.S4]
+	WORD $0x4E30CE80 // FMLA V0.4S, V20.4S, V16.4S
+
+	VLD1.P 16(R7), [V20.S4]
+	WORD $0x4E30CE81 // FMLA V1.4S, V20.4S, V16.4S
+
+	VLD1.P 16(R8), [V20.S4]
+	WORD $0x4E30CE82 // FMLA V2.4S, V20.4S, V16.4S
+
+	VLD1.P 16(R9), [V20.S4]
+	WORD $0x4E30CE83 // FMLA V3.4S, V20.4S, V16.4S
+
+	SUB $4, R11
+	B strided_arm64_4row_loop4
+
+strided_arm64_4row_reduce:
+	WORD $0x6E20D400 // FADDP V0.4S, V0.4S, V0.4S
+	WORD $0x7E30D800 // FADDP S0, V0.2S
+	WORD $0x6E21D421 // FADDP V1.4S, V1.4S, V1.4S
+	WORD $0x7E30D821 // FADDP S1, V1.2S
+	WORD $0x6E22D442 // FADDP V2.4S, V2.4S, V2.4S
+	WORD $0x7E30D842 // FADDP S2, V2.2S
+	WORD $0x6E23D463 // FADDP V3.4S, V3.4S, V3.4S
+	WORD $0x7E30D863 // FADDP S3, V3.2S
+
+	CBZ R11, strided_arm64_4row_store
+
+strided_arm64_4row_scalar:
+	FMOVS (R10), F16
+
+	FMOVS (R6), F20
+	FMULS F16, F20, F20
+	FADDS F0, F20, F0
+
+	FMOVS (R7), F20
+	FMULS F16, F20, F20
+	FADDS F1, F20, F1
+
+	FMOVS (R8), F20
+	FMULS F16, F20, F20
+	FADDS F2, F20, F2
+
+	FMOVS (R9), F20
+	FMULS F16, F20, F20
+	FADDS F3, F20, F3
+
+	ADD $4, R10
+	ADD $4, R6
+	ADD $4, R7
+	ADD $4, R8
+	ADD $4, R9
+	SUB $1, R11
+	CBNZ R11, strided_arm64_4row_scalar
+
+strided_arm64_4row_store:
+	FMOVS F0, (R0)
+	FMOVS F1, 4(R0)
+	FMOVS F2, 8(R0)
+	FMOVS F3, 12(R0)
+	ADD $16, R0
+	SUB $4, R3
+	B strided_arm64_row4
+
+strided_arm64_row1:
+	CBZ R3, strided_arm64_done
+	MOVD R1, R6
+	ADD R5, R1, R1
+	MOVD R2, R10
+	MOVD R4, R11
+
+	VEOR V0.B16, V0.B16, V0.B16
+	VEOR V1.B16, V1.B16, V1.B16
+	VEOR V2.B16, V2.B16, V2.B16
+	VEOR V3.B16, V3.B16, V3.B16
+
+strided_arm64_1row_loop16:
+	CMP $16, R11
+	BLT strided_arm64_1row_loop4
+	VLD1.P 64(R10), [V16.S4, V17.S4, V18.S4, V19.S4]
+	VLD1.P 64(R6), [V20.S4, V21.S4, V22.S4, V23.S4]
+	WORD $0x4E30CE80 // FMLA V0.4S, V20.4S, V16.4S
+	WORD $0x4E31CEA1 // FMLA V1.4S, V21.4S, V17.4S
+	WORD $0x4E32CEC2 // FMLA V2.4S, V22.4S, V18.4S
+	WORD $0x4E33CEE3 // FMLA V3.4S, V23.4S, V19.4S
+	SUB $16, R11
+	B strided_arm64_1row_loop16
+
+strided_arm64_1row_loop4:
+	WORD $0x4E22D400 // FADD V0.4S, V0.4S, V2.4S
+	WORD $0x4E23D421 // FADD V1.4S, V1.4S, V3.4S
+	WORD $0x4E21D400 // FADD V0.4S, V0.4S, V1.4S
+
+strided_arm64_1row_tail4:
+	CMP $4, R11
+	BLT strided_arm64_1row_reduce
+	VLD1.P 16(R10), [V16.S4]
+	VLD1.P 16(R6), [V20.S4]
+	WORD $0x4E30CE80 // FMLA V0.4S, V20.4S, V16.4S
+	SUB $4, R11
+	B strided_arm64_1row_tail4
+
+strided_arm64_1row_reduce:
+	WORD $0x6E20D400 // FADDP V0.4S, V0.4S, V0.4S
+	WORD $0x7E30D800 // FADDP S0, V0.2S
+
+strided_arm64_1row_scalar:
+	CBZ R11, strided_arm64_1row_store
+	FMOVS (R10), F1
+	FMOVS (R6), F2
+	FMULS F1, F2, F1
+	FADDS F0, F1, F0
+	ADD $4, R10
+	ADD $4, R6
+	SUB $1, R11
+	B strided_arm64_1row_scalar
+
+strided_arm64_1row_store:
+	FMOVS F0, (R0)
+	ADD $4, R0
+	SUB $1, R3
+	B strided_arm64_row1
+
+strided_arm64_done:
+	RET
