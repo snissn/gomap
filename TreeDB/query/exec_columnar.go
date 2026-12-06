@@ -367,10 +367,12 @@ func (cp *CompiledPlan) execColumnarGroupBy(
 	}
 
 	var (
-		scanCount atomic.Int64
-		totalMem  atomic.Int64
-		workerTbl = make([]*arenaGroupTable, workers)
-		workerScr = make([]*ExecutorScratch, workers)
+		scanCount        atomic.Int64
+		totalMem         atomic.Int64
+		workerTbl        = make([]*arenaGroupTable, workers)
+		workerScr        = make([]*ExecutorScratch, workers)
+		workerSelRows    = make([][]int, workers)
+		workerLutScratch = make([][]uint8, workers)
 	)
 	defer func() {
 		for _, s := range workerScr {
@@ -444,9 +446,8 @@ func (cp *CompiledPlan) execColumnarGroupBy(
 			}
 		}
 		if hasFastFilter && maxScan <= 0 {
-			var selRows []int
-			var lutScratch []uint8
-			if matched, ok := evalColumnarFastFilterMask(batch, fastFilter, selRows, &lutScratch, cp.opts.NullSemantics); ok {
+			if matched, ok := evalColumnarFastFilterMask(batch, fastFilter, workerSelRows[workerID][:0], &workerLutScratch[workerID], cp.opts.NullSemantics); ok {
+				workerSelRows[workerID] = matched[:0]
 				visCount := int64(batch.Rows)
 				if batch.Visible != nil {
 					visCount = 0

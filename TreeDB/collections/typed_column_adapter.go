@@ -10610,6 +10610,261 @@ func typedColumnAdapterDecodeProjectedBatchWithMask(
 			}
 		}
 
+		if field.Nullable {
+			partCol, pOK := part.Part.Columns[col.Definition.Name]
+			if pOK && partCol.Definition.Encoding == typedcolumn.EncodingNullableInt64 {
+				var nScratch typedColumnAdapterNullableScanScratch
+				valid := prev.Valid
+				if cap(valid) < rowCount {
+					valid = make([]bool, rowCount)
+				} else {
+					valid = valid[:rowCount]
+					clear(valid)
+				}
+				missing := prev.Missing
+				if cap(missing) < rowCount {
+					missing = make([]bool, rowCount)
+				} else {
+					missing = missing[:rowCount]
+					clear(missing)
+				}
+				allValid := true
+				anyMissing := false
+				handled := false
+
+				switch field.ValueType {
+				case ColumnStoreValueInt64:
+					ints := prev.Int64s
+					if cap(ints) < rowCount {
+						ints = make([]int64, rowCount)
+					} else {
+						ints = ints[:rowCount]
+					}
+					for blockIdx, block := range partCol.Blocks {
+						dVals, dNulls, dDefs, derr := nScratch.reader.DecodeNullableInt64Into(nScratch.values[:0], nScratch.nulls[:0], nScratch.defaults[:0], block.Granule)
+						if derr != nil {
+							return 0, false, fmt.Errorf("collections: typed-column adapter nullable column %q block %d: %w", col.Definition.Name, blockIdx, derr)
+						}
+						nScratch.values, nScratch.nulls, nScratch.defaults = dVals, dNulls, dDefs
+						first := block.Descriptor.FirstRow
+						if first < 0 || first+len(dVals) > rowCount {
+							return 0, false, fmt.Errorf("collections: typed-column adapter nullable column %q block %d out of bounds", col.Definition.Name, blockIdx)
+						}
+						for j, raw := range dVals {
+							r := first + j
+							if dDefs[j] {
+								allValid = false
+								anyMissing = true
+								missing[r] = true
+								continue
+							}
+							if dNulls[j] {
+								allValid = false
+								continue
+							}
+							valid[r] = true
+							ints[r] = raw
+						}
+					}
+					dst.Kind = ProjectedColumnInt64
+					dst.Int64s = ints
+					handled = true
+
+				case ColumnStoreValueDouble, ColumnStoreValueFloat32:
+					flts := prev.Float64s
+					if cap(flts) < rowCount {
+						flts = make([]float64, rowCount)
+					} else {
+						flts = flts[:rowCount]
+					}
+					isF32 := field.ValueType == ColumnStoreValueFloat32
+					for blockIdx, block := range partCol.Blocks {
+						dVals, dNulls, dDefs, derr := nScratch.reader.DecodeNullableInt64Into(nScratch.values[:0], nScratch.nulls[:0], nScratch.defaults[:0], block.Granule)
+						if derr != nil {
+							return 0, false, fmt.Errorf("collections: typed-column adapter nullable column %q block %d: %w", col.Definition.Name, blockIdx, derr)
+						}
+						nScratch.values, nScratch.nulls, nScratch.defaults = dVals, dNulls, dDefs
+						first := block.Descriptor.FirstRow
+						if first < 0 || first+len(dVals) > rowCount {
+							return 0, false, fmt.Errorf("collections: typed-column adapter nullable column %q block %d out of bounds", col.Definition.Name, blockIdx)
+						}
+						for j, raw := range dVals {
+							r := first + j
+							if dDefs[j] {
+								allValid = false
+								anyMissing = true
+								missing[r] = true
+								continue
+							}
+							if dNulls[j] {
+								allValid = false
+								continue
+							}
+							valid[r] = true
+							if isF32 {
+								flts[r] = float64(math.Float32frombits(uint32(raw)))
+							} else {
+								flts[r] = math.Float64frombits(uint64(raw))
+							}
+						}
+					}
+					dst.Kind = ProjectedColumnFloat64
+					dst.Float64s = flts
+					handled = true
+
+				case ColumnStoreValueBool:
+					bools := prev.Bools
+					if cap(bools) < rowCount {
+						bools = make([]bool, rowCount)
+					} else {
+						bools = bools[:rowCount]
+					}
+					for blockIdx, block := range partCol.Blocks {
+						dVals, dNulls, dDefs, derr := nScratch.reader.DecodeNullableInt64Into(nScratch.values[:0], nScratch.nulls[:0], nScratch.defaults[:0], block.Granule)
+						if derr != nil {
+							return 0, false, fmt.Errorf("collections: typed-column adapter nullable column %q block %d: %w", col.Definition.Name, blockIdx, derr)
+						}
+						nScratch.values, nScratch.nulls, nScratch.defaults = dVals, dNulls, dDefs
+						first := block.Descriptor.FirstRow
+						if first < 0 || first+len(dVals) > rowCount {
+							return 0, false, fmt.Errorf("collections: typed-column adapter nullable column %q block %d out of bounds", col.Definition.Name, blockIdx)
+						}
+						for j, raw := range dVals {
+							r := first + j
+							if dDefs[j] {
+								allValid = false
+								anyMissing = true
+								missing[r] = true
+								continue
+							}
+							if dNulls[j] {
+								allValid = false
+								continue
+							}
+							valid[r] = true
+							bools[r] = raw != 0
+						}
+					}
+					dst.Kind = ProjectedColumnBool
+					dst.Bools = bools
+					handled = true
+
+				case ColumnStoreValueString:
+					if field.Dictionary && len(col.Dictionary) > 0 {
+						maxCode := int64(-1)
+						for _, code := range col.Dictionary {
+							if code > maxCode {
+								maxCode = code
+							}
+						}
+						if maxCode >= 0 && maxCode < int64(len(col.Dictionary))*2+1024 {
+							dict := prev.Dict
+							dictBytes := prev.DictBytes
+							need := int(maxCode + 1)
+							if cap(dict) < need {
+								dict = make([]string, need)
+								dictBytes = make([][]byte, need)
+							} else {
+								dict = dict[:need]
+								dictBytes = dictBytes[:need]
+								clear(dict)
+								clear(dictBytes)
+							}
+							totalBytes := 0
+							for s, code := range col.Dictionary {
+								if code >= 0 && code <= maxCode {
+									dict[code] = s
+									totalBytes += len(s)
+								}
+							}
+							var dictArena []byte
+							var dictOffsets []uint32
+							if totalBytes <= math.MaxUint32 {
+								dictArena = prev.DictArena
+								if cap(dictArena) < totalBytes {
+									dictArena = make([]byte, 0, totalBytes)
+								} else {
+									dictArena = dictArena[:0]
+								}
+								dictOffsets = prev.DictOffsets
+								if cap(dictOffsets) < need+1 {
+									dictOffsets = make([]uint32, need+1)
+								} else {
+									dictOffsets = dictOffsets[:need+1]
+								}
+								for code := 0; code < need; code++ {
+									start := len(dictArena)
+									dictOffsets[code] = uint32(start)
+									if s := dict[code]; len(s) > 0 {
+										dictArena = append(dictArena, s...)
+										dictBytes[code] = dictArena[start:len(dictArena)]
+									} else {
+										dictBytes[code] = nil
+									}
+								}
+								dictOffsets[need] = uint32(len(dictArena))
+							} else {
+								for code := 0; code < need; code++ {
+									if s := dict[code]; len(s) > 0 {
+										dictBytes[code] = []byte(s)
+									}
+								}
+							}
+							codes := prev.DictCodes
+							if cap(codes) < rowCount {
+								codes = make([]int64, rowCount)
+							} else {
+								codes = codes[:rowCount]
+							}
+							for blockIdx, block := range partCol.Blocks {
+								dVals, dNulls, dDefs, derr := nScratch.reader.DecodeNullableInt64Into(nScratch.values[:0], nScratch.nulls[:0], nScratch.defaults[:0], block.Granule)
+								if derr != nil {
+									return 0, false, fmt.Errorf("collections: typed-column adapter nullable column %q block %d: %w", col.Definition.Name, blockIdx, derr)
+								}
+								nScratch.values, nScratch.nulls, nScratch.defaults = dVals, dNulls, dDefs
+								first := block.Descriptor.FirstRow
+								if first < 0 || first+len(dVals) > rowCount {
+									return 0, false, fmt.Errorf("collections: typed-column adapter nullable column %q block %d out of bounds", col.Definition.Name, blockIdx)
+								}
+								for j, raw := range dVals {
+									r := first + j
+									if dDefs[j] {
+										allValid = false
+										anyMissing = true
+										missing[r] = true
+										continue
+									}
+									if dNulls[j] {
+										allValid = false
+										continue
+									}
+									valid[r] = true
+									codes[r] = raw
+								}
+							}
+							dst.Kind = ProjectedColumnString
+							dst.Dict = dict
+							dst.DictBytes = dictBytes
+							dst.DictArena = dictArena
+							dst.DictOffsets = dictOffsets
+							dst.DictCodes = codes
+							handled = true
+						}
+					}
+				}
+				if handled {
+					if !allValid {
+						dst.Valid = valid
+					}
+					if anyMissing {
+						dst.Missing = missing
+					}
+					batch.Columns[i] = dst
+					continue
+				}
+			}
+		}
+
 		// Generic fallback for nullable columns, floats, narrow ints, or alternative encodings.
 		vals, err := part.scanColumnValues(col.Definition.Name)
 		if err != nil {

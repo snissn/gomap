@@ -443,3 +443,167 @@ func TestColumnarProjectedFloat64AndFloat32MultiAggParity(t *testing.T) {
 		}
 	}
 }
+
+func TestColumnarNullableAndFilteredFloat64Float32MultiAggParity(t *testing.T) {
+	ctx := context.Background()
+	opts := treedb.Options{
+		Dir:                              t.TempDir(),
+		Durability:                       treedb.DurabilityWALOffRelaxed,
+		DisableBackgroundPrune:           true,
+		BackgroundCheckpointInterval:     -1,
+		BackgroundCheckpointIdleDuration: -1,
+		ValueLog:                         treedb.ValueLogOptions{PointerThreshold: 256},
+	}
+	d, cleanup, err := treedb.OpenBackendWithCachedLeafLog(opts)
+	if err != nil {
+		t.Fatalf("OpenBackendWithCachedLeafLog: %v", err)
+	}
+	mgr := collections.NewCollectionManager(d)
+	t.Cleanup(func() {
+		_ = mgr.Close()
+		_ = cleanup()
+	})
+
+	cols := []collections.ColumnStoreColumn{
+		{Name: "grp", Path: "grp", ValueType: collections.ColumnStoreValueString, Owner: collections.TypedStorageOwnerColumnPart, Dictionary: true, Nullable: true},
+		{Name: "f64", Path: "f64", ValueType: collections.ColumnStoreValueDouble, Owner: collections.TypedStorageOwnerColumnPart, Nullable: true},
+		{Name: "f32", Path: "f32", ValueType: collections.ColumnStoreValueFloat32, Owner: collections.TypedStorageOwnerColumnPart, Nullable: true},
+		{Name: "i64", Path: "i64", ValueType: collections.ColumnStoreValueInt64, Owner: collections.TypedStorageOwnerColumnPart, Nullable: true},
+		{Name: "flag", Path: "flag", ValueType: collections.ColumnStoreValueBool, Owner: collections.TypedStorageOwnerColumnPart, Nullable: true},
+	}
+	colOpts, err := collections.NewColumnCollectionOptions(collections.EnginePresetConfig{
+		DocumentFormat:  collections.DocumentFormatJSON,
+		RetainedPayload: collections.ColumnRetainedPayloadNonColumn,
+		Columns:         cols,
+	})
+	if err != nil {
+		t.Fatalf("NewColumnCollectionOptions: %v", err)
+	}
+	if _, err := mgr.CreateCollection(&collections.CollectionMeta{Name: "flt_nullable", Options: colOpts}); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection("flt_nullable")
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+
+	const n = 2000
+	ids := make([][]byte, n)
+	docs := make([][]byte, n)
+	wantUnfilteredSum64 := make(map[string]float64)
+	wantFilteredSum64 := make(map[string]float64)
+	wantFilteredCnt64 := make(map[string]int64)
+	wantFilteredSum32 := make(map[string]float64)
+	for i := 0; i < n; i++ {
+		ids[i] = []byte(fmt.Sprintf("%06d", i))
+		g := fmt.Sprintf("g%02d", i%10)
+		flag := (i % 3) != 0
+		f64Null := (i % 17) == 0
+		f32Null := (i % 19) == 0
+		v64 := float64(i%100)*0.5 + 1.25
+		v32 := float32(i%50)*0.25 + 0.5
+		if f64Null && f32Null {
+			docs[i] = []byte(fmt.Sprintf(`{"grp":%q,"f64":null,"f32":null,"i64":%d,"flag":%t}`, g, i, flag))
+		} else if f64Null {
+			docs[i] = []byte(fmt.Sprintf(`{"grp":%q,"f64":null,"f32":%.4f,"i64":%d,"flag":%t}`, g, v32, i, flag))
+		} else if f32Null {
+			docs[i] = []byte(fmt.Sprintf(`{"grp":%q,"f64":%.4f,"f32":null,"i64":%d,"flag":%t}`, g, v64, i, flag))
+		} else {
+			docs[i] = []byte(fmt.Sprintf(`{"grp":%q,"f64":%.4f,"f32":%.4f,"i64":%d,"flag":%t}`, g, v64, v32, i, flag))
+		}
+		if !f64Null {
+			wantUnfilteredSum64[g] += v64
+		}
+		if i >= 500 && flag {
+			if !f64Null {
+				wantFilteredSum64[g] += v64
+				wantFilteredCnt64[g]++
+			}
+			if !f32Null {
+				wantFilteredSum32[g] += float64(v32)
+			}
+		}
+	}
+	if _, err := col.InsertBatch(ids, docs); err != nil {
+		t.Fatalf("InsertBatch: %v", err)
+	}
+
+	// 1. Unfiltered GROUP BY on nullable columns.
+	planUnfiltered := QueryPlan{
+		CollectionName: "flt_nullable",
+		GroupBy: &GroupBySpec{
+			Keys: []NamedExpr{{Name: "grp", Expr: Field("grp")}},
+			Aggs: []AggSpec{
+				{Name: "sum64", Op: AggSum, Expr: Field("f64")},
+			},
+		},
+		OrderBy: []OrderBySpec{{Field: "grp"}},
+	}
+	cpUnf, err := Compile(col, nil, planUnfiltered, QueryOptions{NullSemantics: NullSemanticsSQL})
+	if err != nil {
+		t.Fatalf("Compile unfiltered: %v", err)
+	}
+	resUnf, err := cpUnf.Execute(ctx)
+	if err != nil {
+		t.Fatalf("Execute unfiltered: %v", err)
+	}
+	if resUnf.Stats.Route != RouteColumnarScan {
+		t.Fatalf("unfiltered route=%s want %s", resUnf.Stats.Route, RouteColumnarScan)
+	}
+	if len(resUnf.Rows) != len(wantUnfilteredSum64) {
+		t.Fatalf("unfiltered group count=%d want %d", len(resUnf.Rows), len(wantUnfilteredSum64))
+	}
+	for _, r := range resUnf.Rows {
+		g := r.Values[0].AsString()
+		got, _ := r.Values[1].AsFloat64()
+		if math.Abs(got-wantUnfilteredSum64[g]) > 1e-6 {
+			t.Fatalf("unfiltered grp=%s sum64=%v want %v", g, got, wantUnfilteredSum64[g])
+		}
+	}
+
+	// 2. Filtered GROUP BY (i64 >= 500 AND flag = true) on nullable float64/float32/dict.
+	planFiltered := QueryPlan{
+		CollectionName: "flt_nullable",
+		Filter: And(
+			Gte(Field("i64"), Lit(Int64Value(500))),
+			Eq(Field("flag"), Lit(BoolValue(true))),
+		),
+		GroupBy: &GroupBySpec{
+			Keys: []NamedExpr{{Name: "grp", Expr: Field("grp")}},
+			Aggs: []AggSpec{
+				{Name: "sum64", Op: AggSum, Expr: Field("f64")},
+				{Name: "cnt64", Op: AggCount, Expr: Field("f64")},
+				{Name: "sum32", Op: AggSum, Expr: Field("f32")},
+			},
+		},
+		OrderBy: []OrderBySpec{{Field: "grp"}},
+	}
+	cpFlt, err := Compile(col, nil, planFiltered, QueryOptions{NullSemantics: NullSemanticsSQL})
+	if err != nil {
+		t.Fatalf("Compile filtered: %v", err)
+	}
+	resFlt, err := cpFlt.Execute(ctx)
+	if err != nil {
+		t.Fatalf("Execute filtered: %v", err)
+	}
+	if resFlt.Stats.Route != RouteColumnarScan {
+		t.Fatalf("filtered route=%s want %s", resFlt.Stats.Route, RouteColumnarScan)
+	}
+	if len(resFlt.Rows) != len(wantFilteredSum64) {
+		t.Fatalf("filtered group count=%d want %d", len(resFlt.Rows), len(wantFilteredSum64))
+	}
+	for _, r := range resFlt.Rows {
+		g := r.Values[0].AsString()
+		got64, _ := r.Values[1].AsFloat64()
+		if math.Abs(got64-wantFilteredSum64[g]) > 1e-6 {
+			t.Fatalf("filtered grp=%s sum64=%v want %v", g, got64, wantFilteredSum64[g])
+		}
+		if r.Values[2].I64 != wantFilteredCnt64[g] {
+			t.Fatalf("filtered grp=%s cnt64=%d want %d", g, r.Values[2].I64, wantFilteredCnt64[g])
+		}
+		got32, _ := r.Values[3].AsFloat64()
+		if math.Abs(got32-wantFilteredSum32[g]) > 1e-3 {
+			t.Fatalf("filtered grp=%s sum32=%v want %v", g, got32, wantFilteredSum32[g])
+		}
+	}
+}
