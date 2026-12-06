@@ -488,3 +488,125 @@ func TestTwoPCRecoveryReaper_CrashReloadConvergenceAndCleanShutdown(t *testing.T
 		t.Fatalf("reaper.Close idempotent: %v", err)
 	}
 }
+
+func TestTwoPCShardParticipant_DurablePrepareLogReloadAndResolvedOp(t *testing.T) {
+	ctx := context.Background()
+	mgr := openTestCollectionManagerForTwoPC(t)
+	if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+		Name:    "app.items",
+		Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatJSON},
+	}); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection("app.items")
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+	if _, err := col.Insert([]byte("existing"), []byte(`{"_id":"existing","v":1}`)); err != nil {
+		t.Fatalf("seed Insert: %v", err)
+	}
+
+	prepLog := filepath.Join(t.TempDir(), "participant-a.jsonl")
+	p1, err := OpenShard2PCParticipant(Shard2PCParticipantOptions{
+		GroupID:        "group-a",
+		PrepareLogPath: prepLog,
+		Manager:        mgr,
+		TermFn:         func() uint64 { return 3 },
+	})
+	if err != nil {
+		t.Fatalf("OpenShard2PCParticipant p1: %v", err)
+	}
+
+	// Prepare a Put on a brand-new key ("fresh") and a Put on an existing key ("existing").
+	rcpt, err := p1.Prepare(ctx, "txn-durable-1", 3, []Shard2PCWrite{
+		{
+			Collection: "app.items",
+			DocumentID: []byte("fresh"),
+			Document:   []byte(`{"_id":"fresh","v":10}`),
+			Op:         Shard2PCWritePut,
+		},
+		{
+			Collection: "app.items",
+			DocumentID: []byte("existing"),
+			Document:   []byte(`{"_id":"existing","v":2}`),
+			Op:         Shard2PCWritePut,
+		},
+	})
+	if err != nil {
+		t.Fatalf("Prepare p1: %v", err)
+	}
+	if err := p1.Close(); err != nil {
+		t.Fatalf("Close p1: %v", err)
+	}
+
+	// Append a torn trailing line to verify WAL tail truncation on reopen.
+	f, err := os.OpenFile(prepLog, os.O_WRONLY|os.O_APPEND, 0o600)
+	if err != nil {
+		t.Fatalf("OpenFile torn tail: %v", err)
+	}
+	_, _ = f.WriteString(`{"op":"prepare","payload":{"txn_id":"torn"`)
+	_ = f.Close()
+
+	// Reopen a brand-new Shard2PCParticipant from disk and verify locks + ResolvedOp survived!
+	var observedOps []Shard2PCWriteOp
+	p2, err := OpenShard2PCParticipant(Shard2PCParticipantOptions{
+		GroupID:        "group-a",
+		PrepareLogPath: prepLog,
+		Manager:        mgr,
+		TermFn:         func() uint64 { return 3 },
+		CommitFn: func(commitCtx context.Context, writes []Shard2PCWrite) error {
+			for _, w := range writes {
+				observedOps = append(observedOps, w.ResolvedOp)
+			}
+			return applyShard2PCWritesToManager(commitCtx, mgr, writes)
+		},
+	})
+	if err != nil {
+		t.Fatalf("OpenShard2PCParticipant p2: %v", err)
+	}
+	defer func() { _ = p2.Close() }()
+
+	if p2.PreparedCount() != 1 || p2.LockedKeyCount() != 2 {
+		t.Fatalf("reopened participant state: prepared=%d locks=%d, want 1 and 2", p2.PreparedCount(), p2.LockedKeyCount())
+	}
+	// Conflicting prepare on locked key must still fail after restart.
+	if _, err := p2.Prepare(ctx, "txn-conflict", 3, []Shard2PCWrite{{
+		Collection: "app.items",
+		DocumentID: []byte("fresh"),
+		Document:   []byte(`{"_id":"fresh","v":99}`),
+		Op:         Shard2PCWritePut,
+	}}); !errors.Is(err, collections.ErrTxnConflict) {
+		t.Fatalf("expected ErrTxnConflict on reloaded lock, got %v", err)
+	}
+
+	// Commit using original CommitToken succeeds and replays exact ResolvedOp values.
+	if err := p2.Commit(ctx, "txn-durable-1", rcpt.CommitToken); err != nil {
+		t.Fatalf("Commit p2: %v", err)
+	}
+	if len(observedOps) != 2 || observedOps[0] != Shard2PCWriteInsert || observedOps[1] != Shard2PCWriteUpdate {
+		t.Fatalf("unexpected persisted ResolvedOps: %v, want [Insert Update]", observedOps)
+	}
+	if p2.PreparedCount() != 0 || p2.LockedKeyCount() != 0 {
+		t.Fatalf("expected 0 prepared/locks after commit, got %d/%d", p2.PreparedCount(), p2.LockedKeyCount())
+	}
+
+	// Reopen a third time and verify Commit remains idempotent after durable commit log entry.
+	if err := p2.Close(); err != nil {
+		t.Fatalf("Close p2: %v", err)
+	}
+	p3, err := OpenShard2PCParticipant(Shard2PCParticipantOptions{
+		GroupID:        "group-a",
+		PrepareLogPath: prepLog,
+		Manager:        mgr,
+	})
+	if err != nil {
+		t.Fatalf("OpenShard2PCParticipant p3: %v", err)
+	}
+	defer func() { _ = p3.Close() }()
+	if err := p3.Commit(ctx, "txn-durable-1", rcpt.CommitToken); err != nil {
+		t.Fatalf("post-restart idempotent Commit p3: %v", err)
+	}
+	if err := p3.Abort(ctx, "txn-durable-1"); !errors.Is(err, ErrTwoPCAlreadyCommitted) {
+		t.Fatalf("post-restart Abort of committed txn: got %v, want ErrTwoPCAlreadyCommitted", err)
+	}
+}

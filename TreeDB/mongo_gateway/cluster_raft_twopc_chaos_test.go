@@ -2,10 +2,12 @@ package mongogateway
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"path/filepath"
 	"runtime"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -144,11 +146,12 @@ func openChaosRaftGroupCluster(t *testing.T, groupID string) *chaosRaftGroupClus
 		}
 		fsmRef := fsm
 		adapterReplica := &RaftShardReplica{
-			NodeID:         id,
-			Manager:        mgr,
-			Provider:       provider,
-			Submitter:      sub,
-			CatalogVersion: fsmRef.CurrentCatalogVersion,
+			NodeID:                  id,
+			Manager:                 mgr,
+			Provider:                provider,
+			Submitter:               sub,
+			CatalogVersion:          fsmRef.CurrentCatalogVersion,
+			AppliedIdempotencyGuard: fsmRef.AppliedIdempotencyGuardV1,
 		}
 		node := &chaosRaftReplicaNode{
 			id:        id,
@@ -510,7 +513,13 @@ func TestRaftMultiShard2PC_CoordinatorRestartConvergesViaReaper(t *testing.T) {
 	groupA.waitForLeader(t, ctx, "")
 	groupB.waitForLeader(t, ctx, "")
 
-	logPath := filepath.Join(t.TempDir(), "coordinator-crash.jsonl")
+	stateDir := t.TempDir()
+	logPath := filepath.Join(stateDir, "coordinator-crash.jsonl")
+	prepLogA := filepath.Join(stateDir, "participant-shard-a.jsonl")
+	prepLogB := filepath.Join(stateDir, "participant-shard-b.jsonl")
+	groupA.shardGroup.PrepareLogPath = prepLogA
+	groupB.shardGroup.PrepareLogPath = prepLogB
+
 	store1, err := raftcluster.OpenTwoPCCoordinatorStore(logPath)
 	if err != nil {
 		t.Fatalf("OpenTwoPCCoordinatorStore: %v", err)
@@ -593,8 +602,20 @@ func TestRaftMultiShard2PC_CoordinatorRestartConvergesViaReaper(t *testing.T) {
 		t.Fatalf("expected 1 reloaded pending commit decision, got %+v", pending)
 	}
 
+	// Reconstruct FRESH RaftShardGroup and Shard2PCParticipant instances from
+	// disk prepare logs (proving zero reliance on pre-crash in-memory pointers).
+	freshGroupA := &RaftShardGroup{
+		GroupID:        "shard-a",
+		Replicas:       groupA.shardGroup.Replicas,
+		PrepareLogPath: prepLogA,
+	}
+	freshGroupB := &RaftShardGroup{
+		GroupID:        "shard-b",
+		Replicas:       groupB.shardGroup.Replicas,
+		PrepareLogPath: prepLogB,
+	}
 	sub2, err := NewRaftMultiShardClusterSubmitter(RaftMultiShardClusterSubmitterOptions{
-		Groups: []*RaftShardGroup{groupA.shardGroup, groupB.shardGroup},
+		Groups: []*RaftShardGroup{freshGroupA, freshGroupB},
 		Routes: map[string]string{
 			"app.orders":   "shard-a",
 			"app.payments": "shard-b",
@@ -1020,4 +1041,236 @@ func TestRaftMultiShardChangeStream_V2CompositeTokenSurvivesLeaderFailover(t *te
 		t.Fatalf("expected resumed v2 changeStream NOT to replay a1/b1, got %v", resumedSeen)
 	}
 	_ = fmt.Sprintf("verified v2 composite resume across failover onto %s", newLeaderB.id)
+}
+
+// (f) Phase-2 partial failure after op 0 (Put of a brand-new doc) commits to
+// Raft and op 1 fails transiently: retrying Commit MUST reuse the exact
+// deterministic command kind (CommandInsertBatch) resolved during Prepare so
+// Raft idempotency replay observes identical command digests and converges.
+func TestRaftMultiShard2PC_Phase2PartialFailureRetryPreservesDeterministicCommandBytes(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), raftMultiShardChaosTimeout())
+	defer cancel()
+
+	groupA := openChaosRaftGroupCluster(t, "shard-a")
+	groupA.waitForLeader(t, ctx, "")
+
+	stateDir := t.TempDir()
+	groupA.shardGroup.PrepareLogPath = filepath.Join(stateDir, "participant-a.jsonl")
+
+	store, err := raftcluster.OpenTwoPCCoordinatorStore(filepath.Join(stateDir, "twopc-partial.jsonl"))
+	if err != nil {
+		t.Fatalf("OpenTwoPCCoordinatorStore: %v", err)
+	}
+	defer func() { _ = store.Close() }()
+
+	sub, err := NewRaftMultiShardClusterSubmitter(RaftMultiShardClusterSubmitterOptions{
+		Groups: []*RaftShardGroup{groupA.shardGroup},
+		Routes: map[string]string{
+			"app.items": "shard-a",
+		},
+		CoordinatorStore: store,
+		StartReaper:      false,
+	})
+	if err != nil {
+		t.Fatalf("NewRaftMultiShardClusterSubmitter: %v", err)
+	}
+	defer func() { _ = sub.Close() }()
+
+	var failOp1Once atomic.Bool
+	failOp1Once.Store(true)
+	sub.beforeShardWriteHook = func(groupID, txnID string, writeIdx int) error {
+		if groupID == "shard-a" && writeIdx == 1 && failOp1Once.CompareAndSwap(true, false) {
+			return errors.New("injected transient failure before op 1")
+		}
+		return nil
+	}
+
+	raw1, _ := bson.Marshal(bson.D{{Key: "_id", Value: "put-new-1"}, {Key: "v", Value: int32(11)}})
+	id1, doc1, err := prepareInsertDocument(raw1, collections.DocumentFormatBSON)
+	if err != nil {
+		t.Fatalf("prepareInsertDocument 1: %v", err)
+	}
+	raw2, _ := bson.Marshal(bson.D{{Key: "_id", Value: "put-new-2"}, {Key: "v", Value: int32(22)}})
+	id2, doc2, err := prepareInsertDocument(raw2, collections.DocumentFormatBSON)
+	if err != nil {
+		t.Fatalf("prepareInsertDocument 2: %v", err)
+	}
+
+	_, termA, err := sub.ResolveRouteGroup(ctx, "app", "items")
+	if err != nil {
+		t.Fatalf("ResolveRouteGroup: %v", err)
+	}
+	txnID := "txn-partial-put-retry"
+	rcpt, err := sub.PrepareShardTransaction(ctx, txnID, "shard-a", termA, []ClusterTxnWrite{
+		{
+			Collection: "app.items",
+			DocumentID: id1,
+			Document:   doc1,
+			Op:         ClusterTxnWritePut,
+		},
+		{
+			Collection: "app.items",
+			DocumentID: id2,
+			Document:   doc2,
+			Op:         ClusterTxnWritePut,
+		},
+	})
+	if err != nil {
+		t.Fatalf("PrepareShardTransaction: %v", err)
+	}
+	if err := sub.RecordCoordinatorDecision(ctx, txnID, DecisionCommit, []ShardParticipant{{
+		GroupID:     "shard-a",
+		Term:        rcpt.Term,
+		PrepareLSN:  rcpt.PrepareLSN,
+		CommitToken: rcpt.CommitToken,
+	}}); err != nil {
+		t.Fatalf("RecordCoordinatorDecision: %v", err)
+	}
+
+	// First Commit attempt: op 0 commits to Raft (putting "put-new-1" into live DB),
+	// then op 1 fails with injected transient error.
+	if err := sub.CommitShardTransaction(ctx, txnID, "shard-a", rcpt.CommitToken); err == nil {
+		t.Fatalf("expected first CommitShardTransaction to fail on injected op 1 fault")
+	}
+
+	// Confirm op 0 is already live in shard-a before retry!
+	leaderA := groupA.waitForLeader(t, ctx, "")
+	waitForDocumentOnNode(t, ctx, leaderA, "app.items", id1)
+
+	// Retry Commit: must replay op 0 with identical CommandInsertBatch bytes/digest
+	// (NOT switch to CommandReplaceBatch!) and then commit op 1 cleanly.
+	if err := sub.CommitShardTransaction(ctx, txnID, "shard-a", rcpt.CommitToken); err != nil {
+		t.Fatalf("retry CommitShardTransaction failed (deterministic command digest regression): %v", err)
+	}
+	if pending := store.PendingRecoveries(); len(pending) != 0 {
+		t.Fatalf("expected 0 pending recoveries after retry convergence, got %+v", pending)
+	}
+	for _, n := range groupA.nodes {
+		d1 := waitForDocumentOnNode(t, ctx, n, "app.items", id1)
+		if v, ok := d1.Lookup("v").Int32OK(); !ok || v != 11 {
+			t.Fatalf("node %s put-new-1 v=%d (ok=%v), want 11", n.id, v, ok)
+		}
+		d2 := waitForDocumentOnNode(t, ctx, n, "app.items", id2)
+		if v, ok := d2.Lookup("v").Int32OK(); !ok || v != 22 {
+			t.Fatalf("node %s put-new-2 v=%d (ok=%v), want 22", n.id, v, ok)
+		}
+	}
+}
+
+// (g) Ordinary non-transactional Mongo insert/update/delete commands through
+// mongo_gateway.Server route strictly to the owning shard (shard-b, while
+// shard-a is alphabetically first) and receive accurate counts from
+// ResponseSections.
+func TestRaftMultiShard_OrdinaryCommandsRouteToOwningShardAndReturnCounts(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), raftMultiShardChaosTimeout())
+	defer cancel()
+
+	groupA := openChaosRaftGroupCluster(t, "shard-a")
+	groupB := openChaosRaftGroupCluster(t, "shard-b")
+	groupA.waitForLeader(t, ctx, "")
+	groupB.waitForLeader(t, ctx, "")
+
+	sub, err := NewRaftMultiShardClusterSubmitter(RaftMultiShardClusterSubmitterOptions{
+		Groups: []*RaftShardGroup{groupA.shardGroup, groupB.shardGroup},
+		Routes: map[string]string{
+			"app.users":  "shard-a",
+			"app.orders": "shard-b",
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewRaftMultiShardClusterSubmitter: %v", err)
+	}
+	defer func() { _ = sub.Close() }()
+
+	server := &Server{
+		ClusterSubmitter:        sub,
+		ClusterIdempotencyNonce: "raft-ordinary-routing",
+		ClusterCatalogVersion: func(c context.Context) (uint64, error) {
+			leaderB, _, err := groupB.shardGroup.ResolveLeader(c)
+			if err != nil {
+				return 0, err
+			}
+			v, _, err := leaderB.CatalogVersion(c)
+			return v, err
+		},
+		DefaultCollectionOptions: collections.CollectionOptions{
+			DocumentFormat: collections.DocumentFormatBSON,
+		},
+	}
+
+	// 1. Ordinary insert into app.orders (owned by shard-b, NOT shard-a).
+	insResp := serveCommand(t, server, 1, bson.D{
+		{Key: "insert", Value: "orders"},
+		{Key: "documents", Value: bson.A{
+			bson.D{{Key: "_id", Value: "ord-100"}, {Key: "status", Value: "new"}},
+		}},
+		{Key: "$db", Value: "app"},
+	})
+	if okv, _ := bson.Raw(insResp).Lookup("ok").DoubleOK(); okv != 1.0 {
+		t.Fatalf("ordinary insert failed: %s", bson.Raw(insResp).String())
+	}
+	if n, ok := bson.Raw(insResp).Lookup("n").Int32OK(); !ok || n != 1 {
+		t.Fatalf("ordinary insert n=%d (ok=%v), want 1 (resp=%s)", n, ok, bson.Raw(insResp).String())
+	}
+
+	// Verify document landed on ALL replicas of shard-b and NEVER on shard-a.
+	ordKey := encodeTestStringID(t, "ord-100")
+	for _, n := range groupB.nodes {
+		doc := waitForDocumentOnNode(t, ctx, n, "app.orders", ordKey)
+		if st, ok := doc.Lookup("status").StringValueOK(); !ok || st != "new" {
+			t.Fatalf("shard-b node %s ord-100 status=%q (ok=%v), want new", n.id, st, ok)
+		}
+	}
+	for _, n := range groupA.nodes {
+		if col, err := n.manager.OpenCollection("app.orders"); err == nil && col != nil {
+			t.Fatalf("shard-a node %s unexpectedly created app.orders owned by shard-b", n.id)
+		}
+	}
+
+	// 2. Ordinary update ($set) on app.orders -> routed to shard-b, returns n=1, nModified=1.
+	updResp := serveCommand(t, server, 2, bson.D{
+		{Key: "update", Value: "orders"},
+		{Key: "updates", Value: bson.A{
+			bson.D{
+				{Key: "q", Value: bson.D{{Key: "_id", Value: "ord-100"}}},
+				{Key: "u", Value: bson.D{{Key: "$set", Value: bson.D{{Key: "status", Value: "shipped"}}}}},
+			},
+		}},
+		{Key: "$db", Value: "app"},
+	})
+	if okv, _ := bson.Raw(updResp).Lookup("ok").DoubleOK(); okv != 1.0 {
+		t.Fatalf("ordinary update failed: %s", bson.Raw(updResp).String())
+	}
+	if n, ok := bson.Raw(updResp).Lookup("n").Int32OK(); !ok || n != 1 {
+		t.Fatalf("ordinary update n=%d (ok=%v), want 1 (resp=%s)", n, ok, bson.Raw(updResp).String())
+	}
+	if nMod, ok := bson.Raw(updResp).Lookup("nModified").Int32OK(); !ok || nMod != 1 {
+		t.Fatalf("ordinary update nModified=%d (ok=%v), want 1 (resp=%s)", nMod, ok, bson.Raw(updResp).String())
+	}
+
+	// 3. Ordinary delete on app.orders -> routed to shard-b, returns n=1.
+	delResp := serveCommand(t, server, 3, bson.D{
+		{Key: "delete", Value: "orders"},
+		{Key: "deletes", Value: bson.A{
+			bson.D{
+				{Key: "q", Value: bson.D{{Key: "_id", Value: "ord-100"}}},
+				{Key: "limit", Value: int32(1)},
+			},
+		}},
+		{Key: "$db", Value: "app"},
+	})
+	assertOK(t, delResp)
+	if n, ok := bson.Raw(delResp).Lookup("n").Int32OK(); !ok || n != 1 {
+		t.Fatalf("ordinary delete n=%d (ok=%v), want 1 (resp=%s)", n, ok, bson.Raw(delResp).String())
+	}
+
+	// 4. Unrouted collection fails closed instead of silently writing to shard-a.
+	unroutedResp := serveCommand(t, server, 4, bson.D{
+		{Key: "insert", Value: "unknown_col"},
+		{Key: "documents", Value: bson.A{bson.D{{Key: "_id", Value: "u1"}}}},
+		{Key: "$db", Value: "app"},
+	})
+	if okVal, _ := bson.Raw(unroutedResp).Lookup("ok").DoubleOK(); okVal == 1.0 {
+		t.Fatalf("expected unrouted collection insert to fail closed, got ok=1")
+	}
 }

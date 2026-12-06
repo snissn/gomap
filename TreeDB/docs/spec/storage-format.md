@@ -5971,3 +5971,68 @@ or `Options.RemoteColumnAssets` is rejected fail-closed unless
     alongside newly created local hot `.log`/`.tca` segments, failing closed if
     `prev` omits any mounted remote object or does not match its recorded
     `object_key`/`bytes`/`sha256` identity.
+
+## Multi-Group Raft 2PC Coordinator & Participant Logs
+
+Cross-shard two-phase commit (`TreeDB/internal/raftcluster`) persists
+coordinator decisions (`TwoPCCoordinatorStore`) and per-shard participant
+prepare state (`Shard2PCParticipant` when `PrepareLogPath` is configured) in
+append-only, CRC32-checksummed JSONL WAL files.
+
+### Envelope format and integrity
+
+Every line is a newline-terminated JSON object:
+
+```json
+{"op":"<op>","payload":<canonical-json-object>,"crc32":<uint32-ieee>}
+```
+
+- `crc32` is the IEEE CRC-32 checksum (`hash/crc32.ChecksumIEEE`) computed over
+  the exact raw JSON bytes of `payload`.
+- **Torn-tail recovery vs. fail-closed mid-file corruption:** On open, lines are
+  replayed sequentially from offset `0`. A truncated final line at EOF (missing
+  trailing `\n`, incomplete JSON, or mismatched tail `crc32`) is truncated back
+  to the last valid line boundary. Any malformed envelope, unknown `op`, or
+  `crc32` mismatch before EOF fails closed with `ErrTwoPCCorruptLog`.
+
+### Coordinator decision log (`TwoPCCoordinatorStore`)
+
+- `op: "decision"` — payload `TwoPCRecord` (`txn_id`, `decision` `1=abort` /
+  `2=commit`, `participants[]` with `group_id`/`term`/`prepare_lsn`/`commit_token`,
+  `resolved`, `created_at`, `updated_at`). `RecordDecision` appends and calls
+  `file.Sync()` (`fsync`) before returning. Re-recording the same decision for
+  an existing `txn_id` is idempotent; recording a conflicting decision fails
+  closed with `ErrTwoPCConflictingDecision`.
+- `op: "resolve"` — payload `{"txn_id","updated_at"}`. `MarkResolved` appends
+  and calls `file.Sync()` once all participants converge so resolved
+  transactions are excluded from `PendingRecoveries()` after restart.
+
+### Participant prepare log (`Shard2PCParticipant`)
+
+- `op: "prepare"` — payload `{"txn_id","receipt","writes","lock_keys","prepared_at"}`.
+  `Prepare` resolves each write's deterministic Phase-2 Raft command kind
+  (`resolved_op`: insert vs. replace vs. delete) once against live shard state,
+  appends the prepare record, and calls `file.Sync()` **before** returning the
+  Phase-1 `Shard2PCPrepareReceipt`. Because `resolved_op` is persisted, retries
+  after partial Phase-2 failures emit identical Raft command bytes and
+  idempotency digests.
+- `op: "commit"` — payload `{"txn_id","commit_token","updated_at"}`. Appended
+  and `fsync`ed after Phase-2 Raft commit succeeds and per-key prepare locks are
+  released, keeping post-restart `Commit` calls idempotent and rejecting late
+  `Abort` calls with `ErrTwoPCAlreadyCommitted`.
+- `op: "abort"` — payload `{"txn_id","updated_at"}`. Appended and `fsync`ed on
+  explicit `Abort` or stale-lock expiry (`AbortStalePrepared`), releasing
+  per-key locks and preventing late `Prepare`/`Commit` for aborted transactions.
+
+### Durability boundary and background recovery
+
+- Phase-1 prepare is not acknowledged until the participant's `"prepare"` line
+  is `fsync`ed to disk.
+- Phase-2 commit begins only after the coordinator's `"decision"` (`commit`)
+  line is `fsync`ed to disk.
+- On restart, `OpenTwoPCCoordinatorStore` and `OpenShard2PCParticipant` replay
+  their respective logs to reconstruct unresolved decisions, in-doubt prepared
+  writes, per-key locks, commit tokens, and monotonic LSN/token counters.
+  `TwoPCRecoveryReaper` then asynchronously drives every unresolved
+  `PendingRecoveries()` entry to convergence across participants and records
+  `"resolve"`.

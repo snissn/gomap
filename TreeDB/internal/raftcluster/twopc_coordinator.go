@@ -19,7 +19,8 @@ import (
 )
 
 var (
-	// ErrTwoPCStoreClosed is returned when operating on a closed TwoPCCoordinatorStore.
+	// ErrTwoPCStoreClosed is returned when operating on a closed TwoPCCoordinatorStore
+	// or a Shard2PCParticipant whose durable prepare log has been closed.
 	ErrTwoPCStoreClosed = errors.New("raftcluster: 2pc coordinator store closed")
 	// ErrTwoPCConflictingDecision is returned when attempting to record a
 	// decision that conflicts with an already durable decision for the same txnID.
@@ -43,8 +44,8 @@ var (
 	// ErrTwoPCStaleTerm is returned when Prepare observes a leadership term that
 	// does not match the caller's expected term.
 	ErrTwoPCStaleTerm = errors.New("raftcluster: 2pc stale leadership term")
-	// ErrTwoPCCorruptLog is returned when a non-tail entry in the coordinator
-	// decision log fails CRC32 or JSON validation.
+	// ErrTwoPCCorruptLog is returned when a non-tail entry in a coordinator
+	// decision log or participant prepare log fails CRC32 or JSON validation.
 	ErrTwoPCCorruptLog = errors.New("raftcluster: 2pc coordinator log corrupted")
 )
 
@@ -128,7 +129,125 @@ type twoPCResolvePayload struct {
 const (
 	twoPCLogOpDecision = "decision"
 	twoPCLogOpResolve  = "resolve"
+
+	twoPCPrepareLogOpPrepare = "prepare"
+	twoPCPrepareLogOpCommit  = "commit"
+	twoPCPrepareLogOpAbort   = "abort"
 )
+
+func openAndReplayChecksummedJSONL(path string, handle func(env twoPCLogEnvelope, offset int64) error) (*os.File, error) {
+	if path == "" {
+		return nil, errors.New("raftcluster: 2pc log path is required")
+	}
+	dir := filepath.Dir(path)
+	if dir != "" && dir != "." {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			return nil, fmt.Errorf("raftcluster: mkdir 2pc log dir: %w", err)
+		}
+	}
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return nil, fmt.Errorf("raftcluster: open 2pc log %q: %w", path, err)
+	}
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		_ = f.Close()
+		return nil, fmt.Errorf("raftcluster: seek 2pc log: %w", err)
+	}
+
+	reader := bufio.NewReader(f)
+	var validOffset int64
+	for {
+		line, err := reader.ReadBytes('\n')
+		if err != nil && !errors.Is(err, io.EOF) {
+			_ = f.Close()
+			return nil, fmt.Errorf("raftcluster: read 2pc log: %w", err)
+		}
+		if len(line) == 0 && errors.Is(err, io.EOF) {
+			break
+		}
+		atEOF := errors.Is(err, io.EOF)
+		trimmed := bytes.TrimSpace(line)
+		if len(trimmed) == 0 {
+			validOffset += int64(len(line))
+			if atEOF {
+				break
+			}
+			continue
+		}
+
+		// A line without a trailing newline at EOF may be a torn write.
+		if atEOF && line[len(line)-1] != '\n' {
+			if truncErr := f.Truncate(validOffset); truncErr != nil {
+				_ = f.Close()
+				return nil, fmt.Errorf("raftcluster: truncate torn 2pc tail: %w", truncErr)
+			}
+			break
+		}
+
+		var env twoPCLogEnvelope
+		if unmarshalErr := json.Unmarshal(trimmed, &env); unmarshalErr != nil {
+			if atEOF {
+				if truncErr := f.Truncate(validOffset); truncErr != nil {
+					_ = f.Close()
+					return nil, fmt.Errorf("raftcluster: truncate corrupt 2pc tail: %w", truncErr)
+				}
+				break
+			}
+			_ = f.Close()
+			return nil, fmt.Errorf("%w: invalid envelope at offset %d: %v", ErrTwoPCCorruptLog, validOffset, unmarshalErr)
+		}
+		if crc32.ChecksumIEEE(env.Payload) != env.CRC32 {
+			if atEOF {
+				if truncErr := f.Truncate(validOffset); truncErr != nil {
+					_ = f.Close()
+					return nil, fmt.Errorf("raftcluster: truncate bad-crc 2pc tail: %w", truncErr)
+				}
+				break
+			}
+			_ = f.Close()
+			return nil, fmt.Errorf("%w: crc32 mismatch at offset %d", ErrTwoPCCorruptLog, validOffset)
+		}
+
+		if err := handle(env, validOffset); err != nil {
+			_ = f.Close()
+			return nil, err
+		}
+
+		validOffset += int64(len(line))
+		if atEOF {
+			break
+		}
+	}
+	if _, err := f.Seek(validOffset, io.SeekStart); err != nil {
+		_ = f.Close()
+		return nil, fmt.Errorf("raftcluster: seek 2pc log end: %w", err)
+	}
+	return f, nil
+}
+
+func appendChecksummedJSONL(f *os.File, op string, payload any) error {
+	payloadBytes, err := json.Marshal(payload)
+	if err != nil {
+		return fmt.Errorf("raftcluster: marshal 2pc payload: %w", err)
+	}
+	env := twoPCLogEnvelope{
+		Op:      op,
+		Payload: payloadBytes,
+		CRC32:   crc32.ChecksumIEEE(payloadBytes),
+	}
+	line, err := json.Marshal(env)
+	if err != nil {
+		return fmt.Errorf("raftcluster: marshal 2pc envelope: %w", err)
+	}
+	line = append(line, '\n')
+	if _, err := f.Write(line); err != nil {
+		return fmt.Errorf("raftcluster: write 2pc log: %w", err)
+	}
+	if err := f.Sync(); err != nil {
+		return fmt.Errorf("raftcluster: fsync 2pc log: %w", err)
+	}
+	return nil
+}
 
 // TwoPCCoordinatorStore is a durable, append-only checksummed JSONL decision
 // log for cross-shard 2PC transactions. Each RecordDecision and MarkResolved
@@ -149,99 +268,27 @@ func OpenTwoPCCoordinatorStore(path string) (*TwoPCCoordinatorStore, error) {
 	if path == "" {
 		return nil, errors.New("raftcluster: 2pc coordinator store path is required")
 	}
-	dir := filepath.Dir(path)
-	if dir != "" && dir != "." {
-		if err := os.MkdirAll(dir, 0o755); err != nil {
-			return nil, fmt.Errorf("raftcluster: mkdir 2pc store dir: %w", err)
-		}
-	}
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600)
-	if err != nil {
-		return nil, fmt.Errorf("raftcluster: open 2pc store %q: %w", path, err)
-	}
-
 	s := &TwoPCCoordinatorStore{
 		path:    path,
-		file:    f,
 		records: make(map[string]TwoPCRecord),
 		now:     time.Now,
 	}
-	if err := s.replayLocked(); err != nil {
-		_ = f.Close()
-		return nil, err
-	}
-	return s, nil
-}
-
-func (s *TwoPCCoordinatorStore) replayLocked() error {
-	if _, err := s.file.Seek(0, io.SeekStart); err != nil {
-		return fmt.Errorf("raftcluster: seek 2pc store: %w", err)
-	}
-	reader := bufio.NewReader(s.file)
-	var validOffset int64
-	for {
-		line, err := reader.ReadBytes('\n')
-		if err != nil && !errors.Is(err, io.EOF) {
-			return fmt.Errorf("raftcluster: read 2pc store: %w", err)
-		}
-		if len(line) == 0 && errors.Is(err, io.EOF) {
-			break
-		}
-		atEOF := errors.Is(err, io.EOF)
-		trimmed := bytes.TrimSpace(line)
-		if len(trimmed) == 0 {
-			validOffset += int64(len(line))
-			if atEOF {
-				break
-			}
-			continue
-		}
-
-		// A line without a trailing newline at EOF may be a torn write.
-		if atEOF && line[len(line)-1] != '\n' {
-			if truncErr := s.file.Truncate(validOffset); truncErr != nil {
-				return fmt.Errorf("raftcluster: truncate torn 2pc tail: %w", truncErr)
-			}
-			break
-		}
-
-		var env twoPCLogEnvelope
-		if unmarshalErr := json.Unmarshal(trimmed, &env); unmarshalErr != nil {
-			if atEOF {
-				if truncErr := s.file.Truncate(validOffset); truncErr != nil {
-					return fmt.Errorf("raftcluster: truncate corrupt 2pc tail: %w", truncErr)
-				}
-				break
-			}
-			return fmt.Errorf("%w: invalid envelope at offset %d: %v", ErrTwoPCCorruptLog, validOffset, unmarshalErr)
-		}
-		if crc32.ChecksumIEEE(env.Payload) != env.CRC32 {
-			if atEOF {
-				if truncErr := s.file.Truncate(validOffset); truncErr != nil {
-					return fmt.Errorf("raftcluster: truncate bad-crc 2pc tail: %w", truncErr)
-				}
-				break
-			}
-			return fmt.Errorf("%w: crc32 mismatch at offset %d", ErrTwoPCCorruptLog, validOffset)
-		}
-
+	f, err := openAndReplayChecksummedJSONL(path, func(env twoPCLogEnvelope, offset int64) error {
 		switch env.Op {
 		case twoPCLogOpDecision:
 			var rec TwoPCRecord
 			if uErr := json.Unmarshal(env.Payload, &rec); uErr != nil {
-				return fmt.Errorf("%w: decode decision at offset %d: %v", ErrTwoPCCorruptLog, validOffset, uErr)
+				return fmt.Errorf("%w: decode decision at offset %d: %v", ErrTwoPCCorruptLog, offset, uErr)
 			}
 			if rec.TxnID == "" || !validTwoPCDecision(rec.Decision) {
-				return fmt.Errorf("%w: invalid decision record at offset %d", ErrTwoPCCorruptLog, validOffset)
+				return fmt.Errorf("%w: invalid decision record at offset %d", ErrTwoPCCorruptLog, offset)
 			}
 			if existing, exists := s.records[rec.TxnID]; exists {
 				// Preserve the first durable decision if a duplicate was logged.
-				if existing.Decision == rec.Decision {
-					if rec.Resolved {
-						existing.Resolved = true
-						existing.UpdatedAt = rec.UpdatedAt
-						s.records[rec.TxnID] = existing
-					}
+				if existing.Decision == rec.Decision && rec.Resolved {
+					existing.Resolved = true
+					existing.UpdatedAt = rec.UpdatedAt
+					s.records[rec.TxnID] = existing
 				}
 			} else {
 				s.records[rec.TxnID] = rec.Clone()
@@ -249,7 +296,7 @@ func (s *TwoPCCoordinatorStore) replayLocked() error {
 		case twoPCLogOpResolve:
 			var res twoPCResolvePayload
 			if uErr := json.Unmarshal(env.Payload, &res); uErr != nil {
-				return fmt.Errorf("%w: decode resolve at offset %d: %v", ErrTwoPCCorruptLog, validOffset, uErr)
+				return fmt.Errorf("%w: decode resolve at offset %d: %v", ErrTwoPCCorruptLog, offset, uErr)
 			}
 			if rec, exists := s.records[res.TxnID]; exists {
 				rec.Resolved = true
@@ -259,42 +306,15 @@ func (s *TwoPCCoordinatorStore) replayLocked() error {
 				s.records[res.TxnID] = rec
 			}
 		default:
-			return fmt.Errorf("%w: unknown log op %q at offset %d", ErrTwoPCCorruptLog, env.Op, validOffset)
+			return fmt.Errorf("%w: unknown log op %q at offset %d", ErrTwoPCCorruptLog, env.Op, offset)
 		}
-
-		validOffset += int64(len(line))
-		if atEOF {
-			break
-		}
-	}
-	if _, err := s.file.Seek(validOffset, io.SeekStart); err != nil {
-		return fmt.Errorf("raftcluster: seek 2pc store end: %w", err)
-	}
-	return nil
-}
-
-func (s *TwoPCCoordinatorStore) appendEntryLocked(op string, payload any) error {
-	payloadBytes, err := json.Marshal(payload)
+		return nil
+	})
 	if err != nil {
-		return fmt.Errorf("raftcluster: marshal 2pc payload: %w", err)
+		return nil, err
 	}
-	env := twoPCLogEnvelope{
-		Op:      op,
-		Payload: payloadBytes,
-		CRC32:   crc32.ChecksumIEEE(payloadBytes),
-	}
-	line, err := json.Marshal(env)
-	if err != nil {
-		return fmt.Errorf("raftcluster: marshal 2pc envelope: %w", err)
-	}
-	line = append(line, '\n')
-	if _, err := s.file.Write(line); err != nil {
-		return fmt.Errorf("raftcluster: write 2pc log: %w", err)
-	}
-	if err := s.file.Sync(); err != nil {
-		return fmt.Errorf("raftcluster: fsync 2pc log: %w", err)
-	}
-	return nil
+	s.file = f
+	return s, nil
 }
 
 // RecordDecision durably persists the coordinator decision for txnID.
@@ -338,7 +358,7 @@ func (s *TwoPCCoordinatorStore) RecordDecision(ctx context.Context, txnID string
 		CreatedAt:    now,
 		UpdatedAt:    now,
 	}
-	if err := s.appendEntryLocked(twoPCLogOpDecision, rec); err != nil {
+	if err := appendChecksummedJSONL(s.file, twoPCLogOpDecision, rec); err != nil {
 		return err
 	}
 	s.records[txnID] = rec
@@ -368,7 +388,7 @@ func (s *TwoPCCoordinatorStore) MarkResolved(ctx context.Context, txnID string) 
 		return nil
 	}
 	now := s.now().UTC()
-	if err := s.appendEntryLocked(twoPCLogOpResolve, twoPCResolvePayload{
+	if err := appendChecksummedJSONL(s.file, twoPCLogOpResolve, twoPCResolvePayload{
 		TxnID:     txnID,
 		UpdatedAt: now,
 	}); err != nil {
@@ -445,13 +465,19 @@ const (
 
 // Shard2PCWrite describes one document mutation in a shard's 2PC prepare batch.
 type Shard2PCWrite struct {
-	Collection           string
-	DocumentID           []byte
-	Document             []byte
-	Op                   Shard2PCWriteOp
-	HasExpectedPrev      bool
-	ExpectedPrevFound    bool
-	ExpectedPrevDocument []byte
+	Collection string          `json:"collection"`
+	DocumentID []byte          `json:"document_id"`
+	Document   []byte          `json:"document,omitempty"`
+	Op         Shard2PCWriteOp `json:"op"`
+	// ResolvedOp captures the deterministic Phase-2 Raft command kind resolved
+	// once during Prepare (for example resolving Shard2PCWritePut to either
+	// Shard2PCWriteInsert or Shard2PCWriteUpdate based on live existence at
+	// Prepare time). Reusing ResolvedOp guarantees identical Raft command
+	// digests across Phase-2 retries.
+	ResolvedOp           Shard2PCWriteOp `json:"resolved_op,omitempty"`
+	HasExpectedPrev      bool            `json:"has_expected_prev,omitempty"`
+	ExpectedPrevFound    bool            `json:"expected_prev_found,omitempty"`
+	ExpectedPrevDocument []byte          `json:"expected_prev_document,omitempty"`
 }
 
 func cloneShard2PCWrite(w Shard2PCWrite) Shard2PCWrite {
@@ -462,12 +488,32 @@ func cloneShard2PCWrite(w Shard2PCWrite) Shard2PCWrite {
 }
 
 // Shard2PCPrepareReceipt is returned by Shard2PCParticipant.Prepare upon
-// acquiring per-key prepare locks and validating OCC preconditions.
+// acquiring per-key prepare locks, validating OCC preconditions, and durably
+// persisting the prepare record (when PrepareLogPath is configured).
 type Shard2PCPrepareReceipt struct {
-	GroupID     string
-	Term        uint64
-	PrepareLSN  uint64
-	CommitToken uint64
+	GroupID     string `json:"group_id"`
+	Term        uint64 `json:"term"`
+	PrepareLSN  uint64 `json:"prepare_lsn"`
+	CommitToken uint64 `json:"commit_token"`
+}
+
+type shard2PCPrepareLogRecord struct {
+	TxnID      string                 `json:"txn_id"`
+	Receipt    Shard2PCPrepareReceipt `json:"receipt"`
+	Writes     []Shard2PCWrite        `json:"writes"`
+	LockKeys   []string               `json:"lock_keys"`
+	PreparedAt time.Time              `json:"prepared_at"`
+}
+
+type shard2PCCommitLogRecord struct {
+	TxnID       string    `json:"txn_id"`
+	CommitToken uint64    `json:"commit_token"`
+	UpdatedAt   time.Time `json:"updated_at"`
+}
+
+type shard2PCAbortLogRecord struct {
+	TxnID     string    `json:"txn_id"`
+	UpdatedAt time.Time `json:"updated_at"`
 }
 
 type twoPCTxnIDCtxKey struct{}
@@ -493,6 +539,11 @@ func TwoPCTxnIDFromContext(ctx context.Context) string {
 // Shard2PCParticipantOptions configures a per-shard Shard2PCParticipant.
 type Shard2PCParticipantOptions struct {
 	GroupID string
+	// PrepareLogPath optionally enables durable checksummed JSONL persistence of
+	// prepared writes, locks, commit tokens, and resolved commit/abort outcomes.
+	// When non-empty, use OpenShard2PCParticipant so Prepare fsyncs before
+	// acknowledging Phase 1 and restarts reload prepared state from disk.
+	PrepareLogPath string
 	// Manager is the shard's live CollectionManager used for OCC precondition
 	// verification during Prepare and as the default atomic commit target when
 	// CommitFn is nil.
@@ -522,8 +573,9 @@ type shardPreparedTxn struct {
 }
 
 // Shard2PCParticipant implements the per-shard 2PC state machine with per-key
-// prepare locking, OCC read-precondition validation, idempotent
-// Prepare/Commit/Abort, and stale prepared-lock expiration.
+// prepare locking, OCC read-precondition validation, optional durable prepare
+// WAL persistence, idempotent Prepare/Commit/Abort, and stale prepared-lock
+// expiration.
 type Shard2PCParticipant struct {
 	mu         sync.Mutex
 	groupID    string
@@ -534,6 +586,10 @@ type Shard2PCParticipant struct {
 	isLeaderFn func() bool
 	now        func() time.Time
 
+	logPath string
+	logFile *os.File
+	closed  bool
+
 	nextLSN   uint64
 	nextToken uint64
 	locks     map[string]string
@@ -542,7 +598,9 @@ type Shard2PCParticipant struct {
 	aborted   map[string]struct{}
 }
 
-// NewShard2PCParticipant constructs a new per-shard 2PC participant.
+// NewShard2PCParticipant constructs a new in-memory per-shard 2PC participant.
+// For crash-safe persistence of prepared state across restarts, set
+// opts.PrepareLogPath and call OpenShard2PCParticipant.
 func NewShard2PCParticipant(opts Shard2PCParticipantOptions) *Shard2PCParticipant {
 	nowFn := opts.Now
 	if nowFn == nil {
@@ -556,11 +614,129 @@ func NewShard2PCParticipant(opts Shard2PCParticipantOptions) *Shard2PCParticipan
 		termFn:     opts.TermFn,
 		isLeaderFn: opts.IsLeaderFn,
 		now:        nowFn,
+		logPath:    opts.PrepareLogPath,
 		locks:      make(map[string]string),
 		prepared:   make(map[string]*shardPreparedTxn),
 		committed:  make(map[string]uint64),
 		aborted:    make(map[string]struct{}),
 	}
+}
+
+// OpenShard2PCParticipant constructs a per-shard 2PC participant and, when
+// opts.PrepareLogPath is non-empty, opens and replays its durable checksummed
+// JSONL prepare WAL so in-doubt prepared transactions, per-key locks, commit
+// tokens, and resolved commit/abort outcomes survive process restarts.
+func OpenShard2PCParticipant(opts Shard2PCParticipantOptions) (*Shard2PCParticipant, error) {
+	p := NewShard2PCParticipant(opts)
+	if opts.PrepareLogPath == "" {
+		return p, nil
+	}
+	f, err := openAndReplayChecksummedJSONL(opts.PrepareLogPath, func(env twoPCLogEnvelope, offset int64) error {
+		switch env.Op {
+		case twoPCPrepareLogOpPrepare:
+			var rec shard2PCPrepareLogRecord
+			if uErr := json.Unmarshal(env.Payload, &rec); uErr != nil {
+				return fmt.Errorf("%w: decode prepare at offset %d: %v", ErrTwoPCCorruptLog, offset, uErr)
+			}
+			if rec.TxnID == "" {
+				return fmt.Errorf("%w: empty txn_id in prepare at offset %d", ErrTwoPCCorruptLog, offset)
+			}
+			if rec.Receipt.PrepareLSN > p.nextLSN {
+				p.nextLSN = rec.Receipt.PrepareLSN
+			}
+			if rec.Receipt.CommitToken > p.nextToken {
+				p.nextToken = rec.Receipt.CommitToken
+			}
+			if _, done := p.committed[rec.TxnID]; done {
+				return nil
+			}
+			if _, done := p.aborted[rec.TxnID]; done {
+				return nil
+			}
+			writes := make([]Shard2PCWrite, len(rec.Writes))
+			for i, w := range rec.Writes {
+				writes[i] = cloneShard2PCWrite(w)
+			}
+			lockKeys := append([]string(nil), rec.LockKeys...)
+			if len(lockKeys) == 0 && len(writes) > 0 {
+				seen := make(map[string]struct{}, len(writes))
+				for _, w := range writes {
+					k := shard2PCLockKey(w.Collection, w.DocumentID)
+					if _, dup := seen[k]; !dup {
+						seen[k] = struct{}{}
+						lockKeys = append(lockKeys, k)
+					}
+				}
+			}
+			for _, k := range lockKeys {
+				p.locks[k] = rec.TxnID
+			}
+			p.prepared[rec.TxnID] = &shardPreparedTxn{
+				receipt:    rec.Receipt,
+				writes:     writes,
+				lockKeys:   lockKeys,
+				preparedAt: rec.PreparedAt,
+			}
+		case twoPCPrepareLogOpCommit:
+			var rec shard2PCCommitLogRecord
+			if uErr := json.Unmarshal(env.Payload, &rec); uErr != nil {
+				return fmt.Errorf("%w: decode commit at offset %d: %v", ErrTwoPCCorruptLog, offset, uErr)
+			}
+			if rec.CommitToken > p.nextToken {
+				p.nextToken = rec.CommitToken
+			}
+			if prep, ok := p.prepared[rec.TxnID]; ok {
+				for _, k := range prep.lockKeys {
+					if p.locks[k] == rec.TxnID {
+						delete(p.locks, k)
+					}
+				}
+				delete(p.prepared, rec.TxnID)
+			}
+			p.committed[rec.TxnID] = rec.CommitToken
+		case twoPCPrepareLogOpAbort:
+			var rec shard2PCAbortLogRecord
+			if uErr := json.Unmarshal(env.Payload, &rec); uErr != nil {
+				return fmt.Errorf("%w: decode abort at offset %d: %v", ErrTwoPCCorruptLog, offset, uErr)
+			}
+			if prep, ok := p.prepared[rec.TxnID]; ok {
+				for _, k := range prep.lockKeys {
+					if p.locks[k] == rec.TxnID {
+						delete(p.locks, k)
+					}
+				}
+				delete(p.prepared, rec.TxnID)
+			}
+			p.aborted[rec.TxnID] = struct{}{}
+		default:
+			return fmt.Errorf("%w: unknown prepare log op %q at offset %d", ErrTwoPCCorruptLog, env.Op, offset)
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	p.logFile = f
+	return p, nil
+}
+
+// Close closes the participant's durable prepare log file, if open. Idempotent.
+func (p *Shard2PCParticipant) Close() error {
+	if p == nil {
+		return nil
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.closed {
+		return nil
+	}
+	p.closed = true
+	if p.logFile == nil {
+		return nil
+	}
+	err := p.logFile.Close()
+	p.logFile = nil
+	return err
 }
 
 func shard2PCLockKey(collection string, docID []byte) string {
@@ -577,8 +753,10 @@ func (p *Shard2PCParticipant) liveManager() *collections.CollectionManager {
 }
 
 // Prepare validates leadership, term, per-key prepare locks, OCC read
-// preconditions, and Insert duplicate-key checks, then locks all touched keys
-// for txnID. Repeated Prepare calls for the same txnID are idempotent.
+// preconditions, and Insert duplicate-key checks, resolves deterministic
+// Phase-2 command kinds, durably fsyncs the prepare record (when configured),
+// and locks all touched keys for txnID. Repeated Prepare calls for the same
+// txnID are idempotent.
 func (p *Shard2PCParticipant) Prepare(ctx context.Context, txnID string, expectedTerm uint64, writes []Shard2PCWrite) (Shard2PCPrepareReceipt, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -592,6 +770,10 @@ func (p *Shard2PCParticipant) Prepare(ctx context.Context, txnID string, expecte
 
 	p.mu.Lock()
 	defer p.mu.Unlock()
+
+	if p.closed {
+		return Shard2PCPrepareReceipt{}, ErrTwoPCStoreClosed
+	}
 
 	if p.isLeaderFn != nil && !p.isLeaderFn() {
 		return Shard2PCPrepareReceipt{}, ErrNotLeader
@@ -636,73 +818,102 @@ func (p *Shard2PCParticipant) Prepare(ctx context.Context, txnID string, expecte
 		}
 	}
 
-	// Validate OCC preconditions and Insert duplicate-key checks against live CollectionManager.
-	mgr := p.liveManager()
-	if mgr != nil {
-		type keyBaseline struct {
-			committedFound bool
-			committedDoc   []byte
-			logicalExists  bool
-		}
-		baselines := make(map[string]*keyBaseline, len(lockKeys))
-		for _, w := range writes {
-			key := shard2PCLockKey(w.Collection, w.DocumentID)
-			b, loaded := baselines[key]
-			if !loaded {
-				liveDoc, liveFound, err := readLiveCollectionDoc(mgr, w.Collection, w.DocumentID)
-				if err != nil {
-					return Shard2PCPrepareReceipt{}, err
-				}
-				b = &keyBaseline{
-					committedFound: liveFound,
-					committedDoc:   liveDoc,
-					logicalExists:  liveFound,
-				}
-				baselines[key] = b
-			}
-			if w.HasExpectedPrev {
-				if b.committedFound != w.ExpectedPrevFound {
-					return Shard2PCPrepareReceipt{}, collections.ErrTxnConflict
-				}
-				if b.committedFound && !bytes.Equal(b.committedDoc, w.ExpectedPrevDocument) {
-					return Shard2PCPrepareReceipt{}, collections.ErrTxnConflict
-				}
-			}
-			switch w.Op {
-			case Shard2PCWriteInsert:
-				if b.logicalExists {
-					return Shard2PCPrepareReceipt{}, collections.ErrDocumentExists
-				}
-				b.logicalExists = true
-			case Shard2PCWritePut, Shard2PCWriteUpdate:
-				b.logicalExists = true
-			case Shard2PCWriteDelete:
-				b.logicalExists = false
-			}
-		}
-	}
-
-	// Acquire locks and record prepared state.
-	for _, key := range lockKeys {
-		p.locks[key] = txnID
-	}
-	p.nextLSN++
-	p.nextToken++
-	receipt := Shard2PCPrepareReceipt{
-		GroupID:     p.groupID,
-		Term:        curTerm,
-		PrepareLSN:  p.nextLSN,
-		CommitToken: p.nextToken,
-	}
 	clonedWrites := make([]Shard2PCWrite, len(writes))
 	for i, w := range writes {
 		clonedWrites[i] = cloneShard2PCWrite(w)
+	}
+
+	// Validate OCC preconditions, Insert duplicate-key checks, and resolve
+	// deterministic Phase-2 write kinds against the live CollectionManager.
+	mgr := p.liveManager()
+	type keyBaseline struct {
+		committedFound bool
+		committedDoc   []byte
+		logicalExists  bool
+	}
+	baselines := make(map[string]*keyBaseline, len(lockKeys))
+	for i := range clonedWrites {
+		w := &clonedWrites[i]
+		key := shard2PCLockKey(w.Collection, w.DocumentID)
+		b, loaded := baselines[key]
+		if !loaded {
+			var liveDoc []byte
+			var liveFound bool
+			if mgr != nil {
+				var err error
+				liveDoc, liveFound, err = readLiveCollectionDoc(mgr, w.Collection, w.DocumentID)
+				if err != nil {
+					return Shard2PCPrepareReceipt{}, err
+				}
+			}
+			b = &keyBaseline{
+				committedFound: liveFound,
+				committedDoc:   liveDoc,
+				logicalExists:  liveFound,
+			}
+			baselines[key] = b
+		}
+		if mgr != nil && w.HasExpectedPrev {
+			if b.committedFound != w.ExpectedPrevFound {
+				return Shard2PCPrepareReceipt{}, collections.ErrTxnConflict
+			}
+			if b.committedFound && !bytes.Equal(b.committedDoc, w.ExpectedPrevDocument) {
+				return Shard2PCPrepareReceipt{}, collections.ErrTxnConflict
+			}
+		}
+		switch w.Op {
+		case Shard2PCWriteInsert:
+			if mgr != nil && b.logicalExists {
+				return Shard2PCPrepareReceipt{}, collections.ErrDocumentExists
+			}
+			w.ResolvedOp = Shard2PCWriteInsert
+			b.logicalExists = true
+		case Shard2PCWritePut, Shard2PCWriteUpdate:
+			if b.logicalExists {
+				w.ResolvedOp = Shard2PCWriteUpdate
+			} else {
+				w.ResolvedOp = Shard2PCWriteInsert
+			}
+			b.logicalExists = true
+		case Shard2PCWriteDelete:
+			w.ResolvedOp = Shard2PCWriteDelete
+			b.logicalExists = false
+		}
+	}
+
+	nextLSN := p.nextLSN + 1
+	nextToken := p.nextToken + 1
+	receipt := Shard2PCPrepareReceipt{
+		GroupID:     p.groupID,
+		Term:        curTerm,
+		PrepareLSN:  nextLSN,
+		CommitToken: nextToken,
+	}
+	preparedAt := p.now().UTC()
+
+	// Persist prepare record durably BEFORE acknowledging Phase 1.
+	if p.logFile != nil {
+		if err := appendChecksummedJSONL(p.logFile, twoPCPrepareLogOpPrepare, shard2PCPrepareLogRecord{
+			TxnID:      txnID,
+			Receipt:    receipt,
+			Writes:     clonedWrites,
+			LockKeys:   lockKeys,
+			PreparedAt: preparedAt,
+		}); err != nil {
+			return Shard2PCPrepareReceipt{}, err
+		}
+	}
+
+	p.nextLSN = nextLSN
+	p.nextToken = nextToken
+	for _, key := range lockKeys {
+		p.locks[key] = txnID
 	}
 	p.prepared[txnID] = &shardPreparedTxn{
 		receipt:    receipt,
 		writes:     clonedWrites,
 		lockKeys:   lockKeys,
-		preparedAt: p.now(),
+		preparedAt: preparedAt,
 	}
 	return receipt, nil
 }
@@ -727,7 +938,8 @@ func readLiveCollectionDoc(mgr *collections.CollectionManager, colName string, d
 
 // Commit validates commitToken, applies the prepared writes via CommitFn (or
 // CollectionManager atomic Transaction when CommitFn is nil), releases prepare
-// locks, and records txnID as committed. Safe for concurrent idempotent retries.
+// locks, and records txnID as committed (durably when PrepareLogPath is set).
+// Safe for concurrent idempotent retries.
 func (p *Shard2PCParticipant) Commit(ctx context.Context, txnID string, commitToken uint64) error {
 	if ctx == nil {
 		ctx = context.Background()
@@ -741,6 +953,10 @@ func (p *Shard2PCParticipant) Commit(ctx context.Context, txnID string, commitTo
 
 	for {
 		p.mu.Lock()
+		if p.closed {
+			p.mu.Unlock()
+			return ErrTwoPCStoreClosed
+		}
 		if tok, ok := p.committed[txnID]; ok {
 			p.mu.Unlock()
 			if commitToken != 0 && tok != 0 && commitToken != tok {
@@ -800,6 +1016,16 @@ func (p *Shard2PCParticipant) Commit(ctx context.Context, txnID string, commitTo
 			// Retain prepared state and locks so Commit can be retried to convergence.
 			p.mu.Unlock()
 			return applyErr
+		}
+		if p.logFile != nil {
+			if logErr := appendChecksummedJSONL(p.logFile, twoPCPrepareLogOpCommit, shard2PCCommitLogRecord{
+				TxnID:       txnID,
+				CommitToken: prep.receipt.CommitToken,
+				UpdatedAt:   p.now().UTC(),
+			}); logErr != nil {
+				p.mu.Unlock()
+				return logErr
+			}
 		}
 		for _, key := range prep.lockKeys {
 			if p.locks[key] == txnID {
@@ -887,6 +1113,10 @@ func (p *Shard2PCParticipant) Abort(ctx context.Context, txnID string) error {
 
 	for {
 		p.mu.Lock()
+		if p.closed {
+			p.mu.Unlock()
+			return ErrTwoPCStoreClosed
+		}
 		if _, ok := p.aborted[txnID]; ok {
 			p.mu.Unlock()
 			return nil
@@ -906,12 +1136,29 @@ func (p *Shard2PCParticipant) Abort(ctx context.Context, txnID string) error {
 					return ctx.Err()
 				}
 			}
+			if p.logFile != nil {
+				if logErr := appendChecksummedJSONL(p.logFile, twoPCPrepareLogOpAbort, shard2PCAbortLogRecord{
+					TxnID:     txnID,
+					UpdatedAt: p.now().UTC(),
+				}); logErr != nil {
+					p.mu.Unlock()
+					return logErr
+				}
+			}
 			for _, key := range prep.lockKeys {
 				if p.locks[key] == txnID {
 					delete(p.locks, key)
 				}
 			}
 			delete(p.prepared, txnID)
+		} else if p.logFile != nil {
+			if logErr := appendChecksummedJSONL(p.logFile, twoPCPrepareLogOpAbort, shard2PCAbortLogRecord{
+				TxnID:     txnID,
+				UpdatedAt: p.now().UTC(),
+			}); logErr != nil {
+				p.mu.Unlock()
+				return logErr
+			}
 		}
 		p.aborted[txnID] = struct{}{}
 		p.mu.Unlock()
@@ -927,6 +1174,9 @@ func (p *Shard2PCParticipant) AbortStalePrepared(maxAge time.Duration) []string 
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if p.closed {
+		return nil
+	}
 	now := p.now()
 	var aborted []string
 	for txnID, prep := range p.prepared {
@@ -934,6 +1184,14 @@ func (p *Shard2PCParticipant) AbortStalePrepared(maxAge time.Duration) []string 
 			continue
 		}
 		if now.Sub(prep.preparedAt) >= maxAge {
+			if p.logFile != nil {
+				if err := appendChecksummedJSONL(p.logFile, twoPCPrepareLogOpAbort, shard2PCAbortLogRecord{
+					TxnID:     txnID,
+					UpdatedAt: now.UTC(),
+				}); err != nil {
+					continue
+				}
+			}
 			for _, key := range prep.lockKeys {
 				if p.locks[key] == txnID {
 					delete(p.locks, key)
