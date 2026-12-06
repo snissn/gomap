@@ -9,6 +9,8 @@ import (
 	"math/rand"
 	"os"
 	"path/filepath"
+	"runtime"
+	"strconv"
 	"testing"
 	"time"
 
@@ -36,6 +38,11 @@ type indexStats struct {
 }
 
 func inspectIndexDB(t testing.TB, dir string) indexStats {
+	t.Helper()
+	return inspectIndexDBFromRoot(t, dir, 0)
+}
+
+func inspectIndexDBFromRoot(t testing.TB, dir string, userRoot uint64) indexStats {
 	t.Helper()
 	var st indexStats
 	st.pageFlagCounts = make(map[uint16]int)
@@ -81,20 +88,45 @@ func inspectIndexDB(t testing.TB, dir string) indexStats {
 		return st
 	}
 
-	// Scan all internal pages and compute child references to identify root(s) and exact tree height.
+	// The whole-file comparison reports every internal page. If a user root
+	// was supplied, follow only that tree, not the separate system tree.
 	internalSet := make(map[uint64]bool)
 	referenced := make(map[uint64]bool)
 	childrenOf := make(map[uint64][]uint64)
-
-	for pid := 2; pid < numPages; pid++ {
+	pageIDs := []uint64{userRoot}
+	visited := make(map[uint64]bool)
+	for i := 0; ; i++ {
+		pid := uint64(i + 2)
+		if userRoot == 0 {
+			if pid >= uint64(numPages) {
+				break
+			}
+		} else {
+			if i == len(pageIDs) {
+				break
+			}
+			pid = pageIDs[i]
+			if pid < 2 || pid >= uint64(numPages) || visited[pid] {
+				t.Fatalf("invalid or repeated user-tree page %d", pid)
+			}
+			visited[pid] = true
+		}
 		p := data[pid*page.PageSize : (pid+1)*page.PageSize]
 		hdr := page.DecodeHeader(p)
-		if hdr.Flags == 0 {
+		if hdr.Flags == 0 && userRoot == 0 {
 			continue
 		}
 		n := node.NewNode(p)
+		if userRoot != 0 {
+			if hdr.PageID != pid || (n.Type() != page.PageTypeInternal && n.Type() != page.PageTypeLeaf) {
+				t.Fatalf("invalid user-tree page %d: header=%+v", pid, hdr)
+			}
+			if n.Type() == page.PageTypeInternal && n.Count() == 0 {
+				t.Fatalf("empty internal page %d in user tree", pid)
+			}
+		}
 		if n.Type() == page.PageTypeInternal && n.Count() > 0 {
-			internalSet[uint64(pid)] = true
+			internalSet[pid] = true
 			st.pageFlagCounts[hdr.Flags]++
 			st.internalPages++
 			cnt := int(n.Count())
@@ -107,10 +139,15 @@ func inspectIndexDB(t testing.TB, dir string) indexStats {
 				st.upperChildren += int64(cnt)
 				var kids []uint64
 				if err := n.WalkInternalChildren(&kids, nil); err == nil {
-					childrenOf[uint64(pid)] = kids
+					childrenOf[pid] = kids
 					for _, cid := range kids {
 						referenced[cid] = true
 					}
+					if userRoot != 0 {
+						pageIDs = append(pageIDs, kids...)
+					}
+				} else if userRoot != 0 {
+					t.Fatalf("read children of user-tree page %d: %v", pid, err)
 				}
 			}
 		}
@@ -230,6 +267,67 @@ type approachConfig struct {
 	compactCR bool
 }
 
+// openIndexCompressionFixture returns the DB and the operation that compacts its
+// checkpointed index before the caller inspects persisted pages or reopens it.
+func openIndexCompressionFixture(t *testing.T, opts treedb.Options) (*treedb.DB, func()) {
+	t.Helper()
+	db, err := treedb.Open(opts)
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	closed := false
+	t.Cleanup(func() {
+		if !closed {
+			if err := db.Close(); err != nil {
+				t.Errorf("close index compression fixture: %v", err)
+			}
+		}
+	})
+	return db, func() {
+		t.Helper()
+		if runtime.GOOS != "windows" {
+			if err := db.VacuumIndexOnline(context.Background()); err != nil {
+				t.Fatalf("vacuum index online: %v", err)
+			}
+		}
+		closed = true
+		if err := db.Close(); err != nil {
+			t.Fatalf("close: %v", err)
+		}
+		if runtime.GOOS == "windows" {
+			// Index vacuum is supported only offline on Windows. Compare a
+			// rebuilt index here too, not the unvacuumed checkpoint file.
+			if err := treedb.VacuumIndexOffline(opts); err != nil {
+				t.Fatalf("vacuum index offline: %v", err)
+			}
+		}
+	}
+}
+
+func inspectCompactedIndexFixture(t *testing.T, opts treedb.Options) indexStats {
+	t.Helper()
+	if runtime.GOOS != "windows" {
+		return inspectIndexDB(t, opts.Dir)
+	}
+	// The offline rebuild can retain an uncompressed system-tree root. Read
+	// the active user root from a read-only reopen and check every internal
+	// page reachable from that root against the fixture's compression policy.
+	opts.ReadOnly = true
+	db, err := treedb.Open(opts)
+	if err != nil {
+		t.Fatalf("reopen rebuilt index read-only: %v", err)
+	}
+	root, rootErr := strconv.ParseUint(db.Stats()["treedb.root_page"], 10, 64)
+	if err := db.Close(); err != nil {
+		t.Fatalf("close read-only index: %v", err)
+	}
+	if rootErr != nil || root < 2 {
+		t.Fatalf("read rebuilt user root %d: %v", root, rootErr)
+	}
+	t.Logf("offline rebuilt index: inspecting persisted user tree at root page %d", root)
+	return inspectIndexDBFromRoot(t, opts.Dir, root)
+}
+
 func runInternalIndexWorkload(t *testing.T, workload string, cfg approachConfig, keys [][]byte, valSize int) {
 	t.Helper()
 	dir := t.TempDir()
@@ -237,10 +335,7 @@ func runInternalIndexWorkload(t *testing.T, workload string, cfg approachConfig,
 	opts.IndexShortestSeparators = cfg.shortSep
 	opts.IndexInternalPrefixCompression = cfg.prefix
 	opts.IndexInternalCompactChildRefs = cfg.compactCR
-	db, err := treedb.Open(opts)
-	if err != nil {
-		t.Fatalf("open: %v", err)
-	}
+	db, closeAndVacuum := openIndexCompressionFixture(t, opts)
 
 	val := bytes.Repeat([]byte("v"), valSize)
 	t0 := time.Now()
@@ -268,14 +363,9 @@ func runInternalIndexWorkload(t *testing.T, workload string, cfg approachConfig,
 	if err := db.Checkpoint(); err != nil {
 		t.Fatalf("checkpoint: %v", err)
 	}
-	if err := db.VacuumIndexOnline(context.Background()); err != nil {
-		t.Fatalf("vacuum index: %v", err)
-	}
-	if err := db.Close(); err != nil {
-		t.Fatalf("close: %v", err)
-	}
+	closeAndVacuum()
 
-	st := inspectIndexDB(t, dir)
+	st := inspectCompactedIndexFixture(t, opts)
 	if st.internalPages == 0 {
 		t.Fatalf("[%s | %s] expected internal pages > 0", workload, cfg.name)
 	}
@@ -382,10 +472,8 @@ func TestInternalIndexCompressionComparison(t *testing.T) {
 
 func TestInternalIndexCompressionDefaultEnabled(t *testing.T) {
 	dir := t.TempDir()
-	db, err := treedb.Open(treedb.Options{Dir: dir})
-	if err != nil {
-		t.Fatalf("open: %v", err)
-	}
+	opts := treedb.Options{Dir: dir}
+	db, closeAndVacuum := openIndexCompressionFixture(t, opts)
 	keys := generateReactLikeKeys(12000)
 	val := bytes.Repeat([]byte("v"), 128)
 	b := db.NewBatch()
@@ -403,14 +491,9 @@ func TestInternalIndexCompressionDefaultEnabled(t *testing.T) {
 	if err := db.Checkpoint(); err != nil {
 		t.Fatalf("checkpoint: %v", err)
 	}
-	if err := db.VacuumIndexOnline(context.Background()); err != nil {
-		t.Fatalf("vacuum: %v", err)
-	}
-	if err := db.Close(); err != nil {
-		t.Fatalf("close: %v", err)
-	}
+	closeAndVacuum()
 
-	st := inspectIndexDB(t, dir)
+	st := inspectCompactedIndexFixture(t, opts)
 	if st.internalPages == 0 {
 		t.Fatalf("expected internal pages > 0")
 	}
