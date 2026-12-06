@@ -779,12 +779,10 @@ func runVacuumOnlineCatchupWitness(t *testing.T, profile treedb.Profile, seed in
 	} else {
 		// Retry up to 10 bounded attempts while issuing one synchronized mutation
 		// burst per attempt during VacuumIndexOnline's rebuild phase so we
-		// deterministically witness real online vacuum tail catch-up work both
-		// with and without -race.
-		maxAttempts := 1
-		if expectBackendTail {
-			maxAttempts = 10
-		}
+		// deterministically witness real concurrent foreground writes (and
+		// backend tail catch-up when expectBackendTail is true) both with and
+		// without -race.
+		const maxAttempts = 10
 		for attempt := 0; attempt < maxAttempts; attempt++ {
 			select {
 			case err := <-writerErrCh:
@@ -809,9 +807,10 @@ func runVacuumOnlineCatchupWitness(t *testing.T, profile treedb.Profile, seed in
 				}
 				break
 			}
-			if catchupMutations > 0 {
+			if writesDone.Load() > writesBeforeVacuum && (!expectBackendTail || catchupMutations > 0) {
 				break
 			}
+			time.Sleep(5 * time.Millisecond)
 		}
 	}
 

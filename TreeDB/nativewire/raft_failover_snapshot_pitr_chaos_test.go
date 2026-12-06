@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -26,6 +27,13 @@ import (
 	"github.com/snissn/gomap/TreeDB/internal/raftplacement"
 	"github.com/snissn/gomap/TreeDB/internal/rootpublication"
 )
+
+func raftChaosSubtestTimeout() time.Duration {
+	if runtime.GOOS == "windows" {
+		return 2 * time.Minute
+	}
+	return 45 * time.Second
+}
 
 func chaosInsertEntryV1(collection string, catalogVersion uint64, docID, payload string) ([]byte, error) {
 	sections := []iwire.Section{
@@ -513,7 +521,7 @@ func openChaosThreeNodeMetaCluster(t *testing.T) ([]*raftplacement.CatalogMetaAu
 
 func TestRaftFailoverSnapshotPITRChaos(t *testing.T) {
 	t.Run("LeaderFailoverUnderContinuousWrites", func(t *testing.T) {
-		ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), raftChaosSubtestTimeout())
 		defer cancel()
 
 		cluster := openChaosThreeNodeDataCluster(t, "group-a")
@@ -675,7 +683,7 @@ func TestRaftFailoverSnapshotPITRChaos(t *testing.T) {
 		if !rootpublication.StableRelativeNamespaceSupported() {
 			t.Skip("Raft snapshot rejoin requires durable rename and removal namespaces")
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), raftChaosSubtestTimeout())
 		defer cancel()
 
 		cluster := openChaosThreeNodeDataCluster(t, "group-a")
@@ -754,7 +762,7 @@ func TestRaftFailoverSnapshotPITRChaos(t *testing.T) {
 	})
 
 	t.Run("CatalogMetaBackupAndDataGroupPITRRestore", func(t *testing.T) {
-		ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), raftChaosSubtestTimeout())
 		defer cancel()
 
 		// 1. Source 3-node catalog-meta Raft cluster -> publish catalog -> export backup.

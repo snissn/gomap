@@ -2307,8 +2307,8 @@ func mergeOrderedRootPublishMetrics(dst *adaptive.Metrics, src adaptive.Metrics)
 	}
 	dst.Splits += src.Splits
 	dst.IndexWriteBytes += src.IndexWriteBytes
-	dst.SlabWriteBytes += src.SlabWriteBytes
-	dst.SlabDeadBytes += src.SlabDeadBytes
+	dst.ValueLogWriteBytes += src.ValueLogWriteBytes
+	dst.ValueLogDeadBytes += src.ValueLogDeadBytes
 	dst.ZipperApplyOps += src.ZipperApplyOps
 	dst.ZipperNodeLoads += src.ZipperNodeLoads
 	dst.ZipperPagerNodeLoads += src.ZipperPagerNodeLoads

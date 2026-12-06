@@ -128,7 +128,7 @@ func (m *Metrics) finishLocked(reason string) {
 		return
 	}
 	ratio := float64(m.TotalStored) / float64(m.TotalRaw)
-	log.Printf("treedb: slab compression summary slab=%d raw=%d stored=%d ratio=%.3f records=%d compressed=%d full=%d reason=%s",
+	log.Printf("treedb: value-log compression summary segment=%d raw=%d stored=%d ratio=%.3f records=%d compressed=%d full=%d reason=%s",
 		m.SlabID,
 		m.TotalRaw,
 		m.TotalStored,
