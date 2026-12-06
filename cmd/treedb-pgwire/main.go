@@ -53,12 +53,31 @@ func run(args []string) error {
 		return err
 	}
 
-	backend, err := backenddb.Open(opts)
-	if err != nil {
-		return fmt.Errorf("open treedb backend: %w", err)
+	var (
+		backend    *backenddb.DB
+		closeStore func() error
+	)
+	if opts.CommandWAL {
+		owner, err := treedb.Open(opts)
+		if err != nil {
+			return fmt.Errorf("open treedb native owner: %w", err)
+		}
+		backend, err = owner.NativeSemanticBackend()
+		if err != nil {
+			_ = owner.Close()
+			return fmt.Errorf("activate native semantic backend: %w", err)
+		}
+		closeStore = owner.Close
+	} else {
+		var err error
+		backend, err = backenddb.Open(opts)
+		if err != nil {
+			return fmt.Errorf("open treedb backend: %w", err)
+		}
+		closeStore = backend.Close
 	}
 	defer func() {
-		_ = backend.Close()
+		_ = closeStore()
 	}()
 
 	mgr := collections.NewCollectionManager(backend)

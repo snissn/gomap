@@ -22,7 +22,6 @@ import (
 
 	treedb "github.com/snissn/gomap/TreeDB"
 	"github.com/snissn/gomap/TreeDB/collections"
-	backenddb "github.com/snissn/gomap/TreeDB/db"
 	tdbsql "github.com/snissn/gomap/TreeDB/sql"
 )
 
@@ -195,19 +194,17 @@ func runBenchmark(ctx context.Context, cfg config, out io.Writer) error {
 	}
 
 	opts := openTunedOptions(dir)
-	// Collection catalog index mutations (CREATE INDEX) are rejected under
-	// command_wal_v2 until catalog index commands are supported. Opening the
-	// backend with DurabilityDurable + CommandWAL=false preserves synchronous
-	// fsync-on-commit durability while permitting CREATE INDEX.
-	opts.ResolvedProfile = ""
-	opts.CommandWAL = false
-	backend, err := backenddb.Open(opts)
+	owner, err := treedb.Open(opts)
 	if err != nil {
-		return fmt.Errorf("open treedb backend: %w", err)
+		return fmt.Errorf("open treedb owner: %w", err)
 	}
 	defer func() {
-		_ = backend.Close()
+		_ = owner.Close()
 	}()
+	backend, err := owner.NativeSemanticBackend()
+	if err != nil {
+		return fmt.Errorf("activate native semantic backend: %w", err)
+	}
 
 	mgr := collections.NewCollectionManager(backend)
 	defer func() {
@@ -282,7 +279,7 @@ func runBenchmark(ctx context.Context, cfg config, out io.Writer) error {
 	}
 
 	// 4. Post-run checkpoint & WAL-excluded disk footprint.
-	if err := backend.Checkpoint(); err != nil {
+	if err := owner.Checkpoint(); err != nil {
 		return fmt.Errorf("checkpoint: %w", err)
 	}
 	postCkptBytes, err := dirBytes(dir, false)
