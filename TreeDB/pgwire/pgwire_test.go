@@ -2021,6 +2021,289 @@ func TestPGWire_JoinQualifiedColumnOIDs(t *testing.T) {
 	}
 }
 
+func TestPGWire_PipelinedImplicitTxnRollback(t *testing.T) {
+	env := startTestServer(t, Config{DefaultEngine: "row"})
+	c := dialPG(t, "tcp", env.addr, false)
+	defer c.close()
+
+	// 1) Document table (JSON format for MVCC): pipeline two INSERTs before a single Sync
+	// where the 2nd fails with duplicate _id (23505). The 1st row must be rolled back.
+	if res := c.simpleQuery(`CREATE TABLE pipe_doc ENGINE = document WITH (document_format = 'json')`); res.err != nil {
+		t.Fatalf("CREATE TABLE pipe_doc: %v", res.err)
+	}
+	c.writeParse("ins_doc", `INSERT INTO pipe_doc (_id, val) VALUES ($1, $2)`, nil)
+	c.writeBind("", "ins_doc", nil, [][]byte{[]byte("d1"), []byte("first")}, nil)
+	c.writeExecute("", 0)
+	c.writeBind("", "ins_doc", nil, [][]byte{[]byte("d1"), []byte("dup")}, nil)
+	c.writeExecute("", 0)
+	c.writeSync()
+
+	expectMsg(t, c, respParseComplete)
+	expectMsg(t, c, respBindComplete)
+	expectCommandComplete(t, c, "INSERT 0 1")
+	expectMsg(t, c, respBindComplete)
+	typ, payload, err := c.readMsg()
+	if err != nil || typ != respError {
+		t.Fatalf("doc pipeline: expected ErrorResponse on 2nd INSERT, got %q %v", typ, err)
+	}
+	if pgErr := parseErrorPayload(payload); pgErr.Code != SQLStateUniqueViolation {
+		t.Fatalf("doc pipeline: expected SQLSTATE %s, got %v", SQLStateUniqueViolation, pgErr)
+	}
+	expectReady(t, c, 'I')
+
+	if res := c.simpleQuery(`SELECT COUNT(*) FROM pipe_doc`); res.err != nil || len(res.rows) != 1 || string(res.rows[0][0]) != "0" {
+		t.Fatalf("doc pipeline: expected 0 rows after rollback, got %+v", res)
+	}
+
+	// 2) Separate Parse+Bind+Execute INSERTs before Sync on a JSON document table
+	// where the 2nd collides on _id. The 1st row must be rolled back.
+	if res := c.simpleQuery(`CREATE TABLE pipe_doc2 ENGINE = document WITH (document_format = 'json')`); res.err != nil {
+		t.Fatalf("CREATE TABLE pipe_doc2: %v", res.err)
+	}
+	c.writeParse("ins_doc_1", `INSERT INTO pipe_doc2 (_id, val) VALUES ($1, $2)`, nil)
+	c.writeBind("", "ins_doc_1", nil, [][]byte{[]byte("k10"), []byte("a")}, nil)
+	c.writeExecute("", 0)
+	c.writeParse("ins_doc_2", `INSERT INTO pipe_doc2 (_id, val) VALUES ($1, $2)`, nil)
+	c.writeBind("", "ins_doc_2", nil, [][]byte{[]byte("k10"), []byte("b")}, nil)
+	c.writeExecute("", 0)
+	c.writeSync()
+
+	expectMsg(t, c, respParseComplete)
+	expectMsg(t, c, respBindComplete)
+	expectCommandComplete(t, c, "INSERT 0 1")
+	expectMsg(t, c, respParseComplete)
+	expectMsg(t, c, respBindComplete)
+	typ, payload, err = c.readMsg()
+	if err != nil || typ != respError {
+		t.Fatalf("doc2 pipeline: expected ErrorResponse on 2nd INSERT, got %q %v", typ, err)
+	}
+	if pgErr := parseErrorPayload(payload); pgErr.Code != SQLStateUniqueViolation {
+		t.Fatalf("doc2 pipeline: expected SQLSTATE %s, got %v", SQLStateUniqueViolation, pgErr)
+	}
+	expectReady(t, c, 'I')
+
+	if res := c.simpleQuery(`SELECT COUNT(*) FROM pipe_doc2`); res.err != nil || len(res.rows) != 1 || string(res.rows[0][0]) != "0" {
+		t.Fatalf("doc2 pipeline: expected 0 rows after rollback, got %+v", res)
+	}
+
+	// 3) Successful pipeline: INSERT + SELECT + INSERT before Sync sees uncommitted
+	// row and commits both at Sync.
+	c.writeParse("sel_doc2", `SELECT val FROM pipe_doc2 WHERE _id = $1`, nil)
+	c.writeBind("", "ins_doc_1", nil, [][]byte{[]byte("k1"), []byte("one")}, nil)
+	c.writeExecute("", 0)
+	c.writeBind("", "sel_doc2", nil, [][]byte{[]byte("k1")}, nil)
+	c.writeExecute("", 0)
+	c.writeBind("", "ins_doc_1", nil, [][]byte{[]byte("k2"), []byte("two")}, nil)
+	c.writeExecute("", 0)
+	c.writeSync()
+
+	expectMsg(t, c, respParseComplete)
+	expectMsg(t, c, respBindComplete)
+	expectCommandComplete(t, c, "INSERT 0 1")
+	expectMsg(t, c, respBindComplete)
+	typ, payload, err = c.readMsg()
+	if err != nil || typ != respDataRow {
+		t.Fatalf("pipeline read-your-writes: expected DataRow, got %q %v", typ, err)
+	}
+	if row := parseDataRow(payload); len(row) != 1 || string(row[0]) != "one" {
+		t.Fatalf("pipeline read-your-writes: got %q, want one", row)
+	}
+	expectCommandComplete(t, c, "SELECT 1")
+	expectMsg(t, c, respBindComplete)
+	expectCommandComplete(t, c, "INSERT 0 1")
+	expectReady(t, c, 'I')
+
+	if res := c.simpleQuery(`SELECT COUNT(*) FROM pipe_doc2`); res.err != nil || len(res.rows) != 1 || string(res.rows[0][0]) != "2" {
+		t.Fatalf("pipeline commit: expected 2 rows after Sync, got %+v", res)
+	}
+
+	// 4) Single-statement extended INSERT on a template-v1 row-schema table still succeeds
+	// via fallback when legacy multi-doc txns reject template-v1.
+	if res := c.simpleQuery(`CREATE TABLE pipe_row (id bigint NOT NULL PRIMARY KEY, val text NOT NULL)`); res.err != nil {
+		t.Fatalf("CREATE TABLE pipe_row: %v", res.err)
+	}
+	c.writeParse("ins_row", `INSERT INTO pipe_row (id, val) VALUES ($1, $2)`, nil)
+	c.writeBind("", "ins_row", nil, [][]byte{[]byte("1"), []byte("ok")}, nil)
+	c.writeExecute("", 0)
+	c.writeSync()
+	expectMsg(t, c, respParseComplete)
+	expectMsg(t, c, respBindComplete)
+	expectCommandComplete(t, c, "INSERT 0 1")
+	expectReady(t, c, 'I')
+	if res := c.simpleQuery(`SELECT val FROM pipe_row WHERE id = 1`); res.err != nil || len(res.rows) != 1 || string(res.rows[0][0]) != "ok" {
+		t.Fatalf("template-v1 fallback INSERT: got %+v", res)
+	}
+}
+
+func TestPGWire_BeginIsolationLevelAndReadOnlyWhitespace(t *testing.T) {
+	env := startTestServer(t, Config{DefaultEngine: "row"})
+	c := dialPG(t, "tcp", env.addr, false)
+	defer c.close()
+
+	if res := c.simpleQuery(`CREATE TABLE txn_opts ENGINE = document WITH (document_format = 'json')`); res.err != nil {
+		t.Fatalf("CREATE TABLE txn_opts: %v", res.err)
+	}
+
+	// 1) Unsupported isolation levels and modes must fail closed with 0A000 and remain idle.
+	rejected := []string{
+		"BEGIN ISOLATION LEVEL SERIALIZABLE",
+		"BEGIN TRANSACTION ISOLATION LEVEL SERIALIZABLE",
+		"START TRANSACTION ISOLATION LEVEL SERIALIZABLE",
+		"BEGIN ISOLATION LEVEL READ COMMITTED",
+		"BEGIN ISOLATION LEVEL READ UNCOMMITTED",
+		"BEGIN DEFERRABLE",
+		"BEGIN NOT DEFERRABLE",
+		"BEGIN BOGUS_MODE",
+	}
+	for _, stmt := range rejected {
+		res := c.simpleQuery(stmt)
+		if res.err == nil {
+			t.Fatalf("%q: expected error, got nil (txState=%q)", stmt, c.state)
+		}
+		if res.err.Code != SQLStateFeatureNotSupported {
+			t.Fatalf("%q: expected SQLSTATE %s, got %v", stmt, SQLStateFeatureNotSupported, res.err)
+		}
+		if c.state != 'I' {
+			t.Fatalf("%q: expected idle state 'I', got %q", stmt, c.state)
+		}
+	}
+
+	// 2) REPEATABLE READ maps to snapshot isolation and succeeds.
+	if res := c.simpleQuery("BEGIN ISOLATION LEVEL REPEATABLE READ"); res.err != nil || c.state != 'T' {
+		t.Fatalf("BEGIN REPEATABLE READ failed: err=%v state=%q", res.err, c.state)
+	}
+	if res := c.simpleQuery(`INSERT INTO txn_opts (_id, val) VALUES ('1', 'ok')`); res.err != nil {
+		t.Fatalf("INSERT in REPEATABLE READ: %v", res.err)
+	}
+	if res := c.simpleQuery("COMMIT"); res.err != nil || c.state != 'I' {
+		t.Fatalf("COMMIT failed: err=%v state=%q", res.err, c.state)
+	}
+
+	// 3) READ ONLY separated by newline, tabs, multiple spaces, or comments must enforce read-only.
+	readOnlyStmts := []string{
+		"BEGIN READ\nONLY",
+		"BEGIN\tREAD\t\tONLY",
+		"BEGIN /* comment */ READ /* mid */ ONLY",
+		"START TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ\nONLY",
+	}
+	for _, stmt := range readOnlyStmts {
+		if res := c.simpleQuery(stmt); res.err != nil || c.state != 'T' {
+			t.Fatalf("%q: expected BEGIN success in 'T', got err=%v state=%q", stmt, res.err, c.state)
+		}
+		res := c.simpleQuery(`INSERT INTO txn_opts (_id, val) VALUES ('2', 'should_fail')`)
+		if res.err == nil {
+			t.Fatalf("%q: expected INSERT to fail in read-only transaction, got nil", stmt)
+		}
+		if res.err.Code != SQLStateFeatureNotSupported {
+			t.Fatalf("%q: expected SQLSTATE %s on write in read-only tx, got %v", stmt, SQLStateFeatureNotSupported, res.err)
+		}
+		if c.state != 'E' {
+			t.Fatalf("%q: expected failed tx state 'E', got %q", stmt, c.state)
+		}
+		if rb := c.simpleQuery("ROLLBACK"); rb.err != nil || c.state != 'I' {
+			t.Fatalf("%q: ROLLBACK failed: err=%v state=%q", stmt, rb.err, c.state)
+		}
+	}
+
+	if res := c.simpleQuery(`SELECT COUNT(*) FROM txn_opts`); res.err != nil || len(res.rows) != 1 || string(res.rows[0][0]) != "1" {
+		t.Fatalf("expected 1 row in txn_opts, got %+v", res)
+	}
+}
+
+func TestPGWire_SchemalessAggregateBinaryOIDs(t *testing.T) {
+	env := startTestServer(t, Config{DefaultEngine: "row"})
+	c := dialPG(t, "tcp", env.addr, false)
+	defer c.close()
+
+	if res := c.simpleQuery(`CREATE TABLE agg_doc ENGINE = document`); res.err != nil {
+		t.Fatalf("CREATE TABLE agg_doc: %v", res.err)
+	}
+	if res := c.simpleQuery(`INSERT INTO agg_doc (_id, n, label) VALUES ('d1', 1.5, 'hello')`); res.err != nil {
+		t.Fatalf("INSERT agg_doc d1: %v", res.err)
+	}
+	if res := c.simpleQuery(`INSERT INTO agg_doc (_id, n, label) VALUES ('d2', 2.5, 'world')`); res.err != nil {
+		t.Fatalf("INSERT agg_doc d2: %v", res.err)
+	}
+
+	// Binary extended query on schemaless document aggregates must advertise OIDText (25),
+	// not OIDInt8 (20), and transmit UTF-8 text bytes ("4", "hello") matching OIDText.
+	c.writeParse("agg_doc_q", `SELECT SUM(n), MIN(label) FROM agg_doc`, nil)
+	c.writeBind("", "agg_doc_q", nil, nil, []int16{FormatBinary})
+	c.writeDescribe('P', "")
+	c.writeExecute("", 0)
+	c.writeSync()
+
+	expectMsg(t, c, respParseComplete)
+	expectMsg(t, c, respBindComplete)
+
+	typ, payload, err := c.readMsg()
+	if err != nil || typ != respRowDescription {
+		t.Fatalf("agg_doc: expected RowDescription, got %q %v", typ, err)
+	}
+	cols := parseRowDescription(payload)
+	if len(cols) != 2 {
+		t.Fatalf("agg_doc: RowDescription cols=%d, want 2", len(cols))
+	}
+	if cols[0].OID != OIDText || cols[0].Format != FormatBinary {
+		t.Fatalf("agg_doc: SUM(n) col = (OID=%d, fmt=%d), want (OID=%d, fmt=%d)", cols[0].OID, cols[0].Format, OIDText, FormatBinary)
+	}
+	if cols[1].OID != OIDText || cols[1].Format != FormatBinary {
+		t.Fatalf("agg_doc: MIN(label) col = (OID=%d, fmt=%d), want (OID=%d, fmt=%d)", cols[1].OID, cols[1].Format, OIDText, FormatBinary)
+	}
+
+	typ, payload, err = c.readMsg()
+	if err != nil || typ != respDataRow {
+		t.Fatalf("agg_doc: expected DataRow, got %q %v", typ, err)
+	}
+	row := parseDataRow(payload)
+	if len(row) != 2 {
+		t.Fatalf("agg_doc: DataRow cols=%d, want 2", len(row))
+	}
+	if string(row[0]) != "4" {
+		t.Fatalf("agg_doc: SUM(n) = %q (%x), want %q", string(row[0]), row[0], "4")
+	}
+	if string(row[1]) != "hello" {
+		t.Fatalf("agg_doc: MIN(label) = %q (%x), want %q", string(row[1]), row[1], "hello")
+	}
+	expectCommandComplete(t, c, "SELECT 1")
+	expectReady(t, c, 'I')
+
+	// Typed RowSchema table aggregates must still preserve concrete OIDInt8 (20).
+	if res := c.simpleQuery(`CREATE TABLE agg_row (id bigint NOT NULL PRIMARY KEY, n bigint NOT NULL)`); res.err != nil {
+		t.Fatalf("CREATE TABLE agg_row: %v", res.err)
+	}
+	if res := c.simpleQuery(`INSERT INTO agg_row (id, n) VALUES (1, 10), (2, 20)`); res.err != nil {
+		t.Fatalf("INSERT agg_row: %v", res.err)
+	}
+	c.writeParse("agg_row_q", `SELECT SUM(n), MIN(n) FROM agg_row`, nil)
+	c.writeBind("", "agg_row_q", nil, nil, []int16{FormatBinary})
+	c.writeDescribe('P', "")
+	c.writeExecute("", 0)
+	c.writeSync()
+
+	expectMsg(t, c, respParseComplete)
+	expectMsg(t, c, respBindComplete)
+	typ, payload, err = c.readMsg()
+	if err != nil || typ != respRowDescription {
+		t.Fatalf("agg_row: expected RowDescription, got %q %v", typ, err)
+	}
+	cols = parseRowDescription(payload)
+	if len(cols) != 2 || cols[0].OID != OIDInt8 || cols[1].OID != OIDInt8 {
+		t.Fatalf("agg_row: RowDescription = %+v, want both OIDInt8 (%d)", cols, OIDInt8)
+	}
+	typ, payload, err = c.readMsg()
+	if err != nil || typ != respDataRow {
+		t.Fatalf("agg_row: expected DataRow, got %q %v", typ, err)
+	}
+	row = parseDataRow(payload)
+	if len(row) != 2 || len(row[0]) != 8 || int64(binary.BigEndian.Uint64(row[0])) != 30 ||
+		len(row[1]) != 8 || int64(binary.BigEndian.Uint64(row[1])) != 10 {
+		t.Fatalf("agg_row: binary values = (%x, %x), want (30, 10)", row[0], row[1])
+	}
+	expectCommandComplete(t, c, "SELECT 1")
+	expectReady(t, c, 'I')
+}
+
 // --- 7. Benchmarks ---
 
 func setupBenchTable(b *testing.B, rows int64) (*testEnv, *pgClient) {

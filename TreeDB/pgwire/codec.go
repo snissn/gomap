@@ -147,7 +147,9 @@ func MapError(err error) *PGError {
 	if errors.Is(err, tdbsql.ErrSyntax) {
 		return &PGError{Code: SQLStateSyntaxError, Message: err.Error()}
 	}
-	if errors.Is(err, tdbsql.ErrUnsupportedSQL) || errors.Is(err, tdbsql.ErrTransactionsUnsupported) {
+	if errors.Is(err, tdbsql.ErrUnsupportedSQL) ||
+		errors.Is(err, tdbsql.ErrTransactionsUnsupported) ||
+		errors.Is(err, collections.ErrTxnUnsupportedSchema) {
 		return &PGError{Code: SQLStateFeatureNotSupported, Message: err.Error()}
 	}
 	if errors.Is(err, collections.ErrTxnConflict) {

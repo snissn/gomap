@@ -440,13 +440,14 @@ func (p *portal) closeRows() {
 }
 
 type connHandler struct {
-	srv     *Server
-	nc      net.Conn
-	wc      *wireConn
-	sqlConn *stdsql.Conn
-	tx      *stdsql.Tx
-	pid     int32
-	secret  int32
+	srv        *Server
+	nc         net.Conn
+	wc         *wireConn
+	sqlConn    *stdsql.Conn
+	tx         *stdsql.Tx
+	implicitTx *stdsql.Tx
+	pid        int32
+	secret     int32
 
 	txState       byte // 'I' idle, 'T' in txn, 'E' failed txn
 	skipUntilSync bool
@@ -504,6 +505,7 @@ func (c *connHandler) cleanup() {
 		_ = c.tx.Rollback()
 		c.tx = nil
 	}
+	c.rollbackImplicitTx()
 	if c.sqlConn != nil {
 		_ = c.sqlConn.Close()
 		c.sqlConn = nil
@@ -610,6 +612,12 @@ func (c *connHandler) runLoop() {
 				return
 			}
 		case msgSync:
+			if err := c.commitImplicitTx(); err != nil {
+				pgErr := MapError(err)
+				if werr := c.wc.writeErrorResponse(pgErr.Code, pgErr.Message); werr != nil {
+					return
+				}
+			}
 			if err := c.wc.writeReadyForQuery(c.txState); err != nil {
 				return
 			}
@@ -631,6 +639,7 @@ func (c *connHandler) runLoop() {
 }
 
 func (c *connHandler) failExtended(err error) error {
+	c.rollbackImplicitTx()
 	if c.txState == 'T' {
 		c.txState = 'E'
 	}
@@ -673,6 +682,11 @@ func (c *connHandler) handleSimpleQuery(payload []byte) error {
 	}
 	if hasMultipleStatements(trimmed) {
 		return c.failSimple(errMultiStatement)
+	}
+	if c.implicitTx != nil {
+		if err := c.commitImplicitTx(); err != nil {
+			return c.failSimple(err)
+		}
 	}
 
 	ctx, done := c.beginActiveCtx()
@@ -1081,6 +1095,11 @@ func (c *connHandler) handleExecute(payload []byte) error {
 		if c.txState == 'E' {
 			return c.failExtended(ErrInFailedTxn)
 		}
+		if c.implicitTx != nil {
+			if err := c.commitImplicitTx(); err != nil {
+				return c.failExtended(err)
+			}
+		}
 		n, err := c.handleCopy(ctx, ps.rawSQL)
 		if err != nil {
 			return c.failExtended(err)
@@ -1167,7 +1186,29 @@ func (c *connHandler) handleExecute(payload []byte) error {
 		if c.txState == 'E' {
 			return c.failExtended(ErrInFailedTxn)
 		}
+		startedImplicit := false
+		if c.tx == nil {
+			if isDMLAST(ps.ast) {
+				if c.implicitTx == nil {
+					if err := c.ensureImplicitTx(); err != nil {
+						if !errors.Is(err, tdbsql.ErrTransactionsUnsupported) {
+							return c.failExtended(err)
+						}
+					} else {
+						startedImplicit = true
+					}
+				}
+			} else if c.implicitTx != nil {
+				if err := c.commitImplicitTx(); err != nil {
+					return c.failExtended(err)
+				}
+			}
+		}
 		res, err := c.execPrepared(ctx, ps, p.args)
+		if err != nil && startedImplicit && (errors.Is(err, tdbsql.ErrTransactionsUnsupported) || errors.Is(err, collections.ErrTxnUnsupportedSchema)) {
+			c.rollbackImplicitTx()
+			res, err = c.execPrepared(ctx, ps, p.args)
+		}
 		if err != nil {
 			return c.failExtended(err)
 		}
@@ -1303,9 +1344,55 @@ func (c *connHandler) streamRowsSimple(rows *stdsql.Rows, cols []colDesc) (int64
 	return count, nil
 }
 
-func (c *connHandler) queryDB(ctx context.Context, query string, args ...any) (*stdsql.Rows, error) {
+func (c *connHandler) activeTx() *stdsql.Tx {
 	if c.tx != nil {
-		return c.tx.QueryContext(ctx, query, args...)
+		return c.tx
+	}
+	return c.implicitTx
+}
+
+func (c *connHandler) ensureImplicitTx() error {
+	if c.tx != nil || c.implicitTx != nil || c.sqlConn == nil {
+		return nil
+	}
+	tx, err := c.sqlConn.BeginTx(c.srv.baseCtx, &stdsql.TxOptions{})
+	if err != nil {
+		return err
+	}
+	c.implicitTx = tx
+	return nil
+}
+
+func (c *connHandler) commitImplicitTx() error {
+	if c.implicitTx == nil {
+		return nil
+	}
+	tx := c.implicitTx
+	c.implicitTx = nil
+	return tx.Commit()
+}
+
+func (c *connHandler) rollbackImplicitTx() {
+	if c.implicitTx == nil {
+		return
+	}
+	tx := c.implicitTx
+	c.implicitTx = nil
+	_ = tx.Rollback()
+}
+
+func isDMLAST(ast tdbsql.Stmt) bool {
+	switch ast.(type) {
+	case *tdbsql.InsertStmt, *tdbsql.UpdateStmt, *tdbsql.DeleteStmt:
+		return true
+	default:
+		return false
+	}
+}
+
+func (c *connHandler) queryDB(ctx context.Context, query string, args ...any) (*stdsql.Rows, error) {
+	if tx := c.activeTx(); tx != nil {
+		return tx.QueryContext(ctx, query, args...)
 	}
 	if c.sqlConn == nil {
 		return nil, &PGError{Code: SQLStateInternalError, Message: "no SQL connection"}
@@ -1314,8 +1401,8 @@ func (c *connHandler) queryDB(ctx context.Context, query string, args ...any) (*
 }
 
 func (c *connHandler) execDB(ctx context.Context, query string, args ...any) (stdsql.Result, error) {
-	if c.tx != nil {
-		return c.tx.ExecContext(ctx, query, args...)
+	if tx := c.activeTx(); tx != nil {
+		return tx.ExecContext(ctx, query, args...)
 	}
 	if c.sqlConn == nil {
 		return nil, &PGError{Code: SQLStateInternalError, Message: "no SQL connection"}
@@ -1324,8 +1411,8 @@ func (c *connHandler) execDB(ctx context.Context, query string, args ...any) (st
 }
 
 func (c *connHandler) queryPrepared(ctx context.Context, ps *preparedStmt, args []any) (*stdsql.Rows, error) {
-	if c.tx != nil {
-		return c.tx.QueryContext(ctx, ps.rewrittenSQL, args...)
+	if tx := c.activeTx(); tx != nil {
+		return tx.QueryContext(ctx, ps.rewrittenSQL, args...)
 	}
 	if ps.stmt != nil {
 		return ps.stmt.QueryContext(ctx, args...)
@@ -1334,8 +1421,8 @@ func (c *connHandler) queryPrepared(ctx context.Context, ps *preparedStmt, args 
 }
 
 func (c *connHandler) execPrepared(ctx context.Context, ps *preparedStmt, args []any) (stdsql.Result, error) {
-	if c.tx != nil {
-		return c.tx.ExecContext(ctx, ps.rewrittenSQL, args...)
+	if tx := c.activeTx(); tx != nil {
+		return tx.ExecContext(ctx, ps.rewrittenSQL, args...)
 	}
 	if ps.stmt != nil {
 		return ps.stmt.ExecContext(ctx, args...)
@@ -1360,34 +1447,146 @@ func isTxnEndStatement(s string) bool {
 	return kw == "ROLLBACK" || kw == "ABORT" || kw == "COMMIT" || kw == "END"
 }
 
+func tokenizeSQL(s string) ([]tdbsql.Token, error) {
+	lex := tdbsql.NewLexer(s)
+	var toks []tdbsql.Token
+	for {
+		tok := lex.Next()
+		if tok.Kind == tdbsql.TokError {
+			return nil, &PGError{Code: SQLStateSyntaxError, Message: fmt.Sprintf("syntax error near %q", tok.Raw)}
+		}
+		if tok.Kind == tdbsql.TokEOF || tok.Kind == tdbsql.TokSemicolon {
+			break
+		}
+		toks = append(toks, tok)
+	}
+	return toks, nil
+}
+
+func parseBeginTxOptions(toks []tdbsql.Token) (*stdsql.TxOptions, error) {
+	opts := &stdsql.TxOptions{}
+	i := 0
+	for i < len(toks) {
+		if i > 0 && toks[i].Kind == tdbsql.TokComma {
+			i++
+			if i >= len(toks) || toks[i].Kind == tdbsql.TokComma {
+				return nil, &PGError{Code: SQLStateSyntaxError, Message: "syntax error in transaction options"}
+			}
+		} else if i == 0 && toks[i].Kind == tdbsql.TokComma {
+			return nil, &PGError{Code: SQLStateSyntaxError, Message: "syntax error in transaction options"}
+		}
+
+		kw := strings.ToUpper(toks[i].Raw)
+		switch kw {
+		case "READ":
+			if i+1 >= len(toks) {
+				return nil, &PGError{Code: SQLStateSyntaxError, Message: "incomplete READ transaction mode"}
+			}
+			next := strings.ToUpper(toks[i+1].Raw)
+			switch next {
+			case "ONLY":
+				opts.ReadOnly = true
+			case "WRITE":
+				opts.ReadOnly = false
+			default:
+				return nil, &PGError{Code: SQLStateSyntaxError, Message: fmt.Sprintf("invalid READ transaction mode %q", toks[i+1].Raw)}
+			}
+			i += 2
+
+		case "ISOLATION":
+			if i+2 >= len(toks) || !strings.EqualFold(toks[i+1].Raw, "LEVEL") {
+				return nil, &PGError{Code: SQLStateSyntaxError, Message: "expected ISOLATION LEVEL <level>"}
+			}
+			lvl1 := strings.ToUpper(toks[i+2].Raw)
+			switch lvl1 {
+			case "SERIALIZABLE":
+				opts.Isolation = stdsql.LevelSerializable
+				i += 3
+			case "REPEATABLE":
+				if i+3 >= len(toks) || !strings.EqualFold(toks[i+3].Raw, "READ") {
+					return nil, &PGError{Code: SQLStateSyntaxError, Message: "expected REPEATABLE READ"}
+				}
+				opts.Isolation = stdsql.LevelSnapshot
+				i += 4
+			case "READ":
+				if i+3 >= len(toks) {
+					return nil, &PGError{Code: SQLStateSyntaxError, Message: "incomplete READ isolation level"}
+				}
+				lvl2 := strings.ToUpper(toks[i+3].Raw)
+				switch lvl2 {
+				case "COMMITTED":
+					opts.Isolation = stdsql.LevelReadCommitted
+				case "UNCOMMITTED":
+					opts.Isolation = stdsql.LevelReadUncommitted
+				default:
+					return nil, &PGError{Code: SQLStateSyntaxError, Message: fmt.Sprintf("invalid isolation level READ %q", toks[i+3].Raw)}
+				}
+				i += 4
+			default:
+				return nil, fmt.Errorf("%w: unsupported isolation level %q", tdbsql.ErrTransactionsUnsupported, toks[i+2].Raw)
+			}
+
+		case "DEFERRABLE":
+			return nil, fmt.Errorf("%w: DEFERRABLE transaction mode is not supported", tdbsql.ErrTransactionsUnsupported)
+
+		case "NOT":
+			if i+1 < len(toks) && strings.EqualFold(toks[i+1].Raw, "DEFERRABLE") {
+				return nil, fmt.Errorf("%w: NOT DEFERRABLE transaction mode is not supported", tdbsql.ErrTransactionsUnsupported)
+			}
+			return nil, fmt.Errorf("%w: unsupported transaction mode %q", tdbsql.ErrTransactionsUnsupported, toks[i].Raw)
+
+		default:
+			return nil, fmt.Errorf("%w: unsupported transaction mode %q", tdbsql.ErrTransactionsUnsupported, toks[i].Raw)
+		}
+	}
+	return opts, nil
+}
+
 func (c *connHandler) tryHandleTxnControl(ctx context.Context, s string) (bool, error) {
 	if hasMultipleStatements(s) {
 		return true, errMultiStatement
 	}
-	upper := strings.ToUpper(s)
-	fields := strings.Fields(upper)
-	if len(fields) == 0 {
+	toks, err := tokenizeSQL(s)
+	if err != nil {
 		return false, nil
 	}
-	switch fields[0] {
+	if len(toks) == 0 {
+		return false, nil
+	}
+	cmd := strings.ToUpper(toks[0].Raw)
+	switch cmd {
 	case "BEGIN", "START":
-		if fields[0] == "START" && (len(fields) < 2 || fields[1] != "TRANSACTION") {
-			return false, nil
+		optStart := 1
+		if cmd == "START" {
+			if len(toks) < 2 || !strings.EqualFold(toks[1].Raw, "TRANSACTION") {
+				return false, nil
+			}
+			optStart = 2
+		} else if len(toks) >= 2 && (strings.EqualFold(toks[1].Raw, "TRANSACTION") || strings.EqualFold(toks[1].Raw, "WORK")) {
+			optStart = 2
 		}
 		if c.txState == 'E' {
 			return true, ErrInFailedTxn
+		}
+		txOpts, err := parseBeginTxOptions(toks[optStart:])
+		if err != nil {
+			return true, err
 		}
 		if c.txState == 'T' {
 			// PG allows nested BEGIN as a no-op warning.
 			return true, c.wc.writeCommandComplete("BEGIN")
 		}
+		if c.implicitTx != nil {
+			if err := c.commitImplicitTx(); err != nil {
+				return true, err
+			}
+		}
 		if c.sqlConn == nil {
 			return true, &PGError{Code: SQLStateInternalError, Message: "no SQL connection"}
 		}
-		readOnly := strings.Contains(upper, "READ ONLY")
 		// Pass the server/connection-lifetime context to BeginTx (not the per-query ctx,
 		// because database/sql cancels the entire transaction if BeginTx's ctx is canceled).
-		tx, err := c.sqlConn.BeginTx(c.srv.baseCtx, &stdsql.TxOptions{ReadOnly: readOnly})
+		tx, err := c.sqlConn.BeginTx(c.srv.baseCtx, txOpts)
 		if err != nil {
 			return true, err
 		}
@@ -1402,10 +1601,14 @@ func (c *connHandler) tryHandleTxnControl(ctx context.Context, s string) (bool, 
 				_ = c.tx.Rollback()
 				c.tx = nil
 			}
+			c.rollbackImplicitTx()
 			c.txState = 'I'
 			return true, c.wc.writeCommandComplete("ROLLBACK")
 		}
 		if c.txState == 'I' || c.tx == nil {
+			if err := c.commitImplicitTx(); err != nil {
+				return true, err
+			}
 			return true, c.wc.writeCommandComplete("COMMIT")
 		}
 		err := c.tx.Commit()
@@ -1418,13 +1621,14 @@ func (c *connHandler) tryHandleTxnControl(ctx context.Context, s string) (bool, 
 
 	case "ROLLBACK", "ABORT":
 		// Reject ROLLBACK TO SAVEPOINT fail-closed.
-		if len(fields) >= 2 && fields[1] == "TO" {
+		if len(toks) >= 2 && strings.EqualFold(toks[1].Raw, "TO") {
 			return true, &PGError{Code: SQLStateFeatureNotSupported, Message: "savepoints are not supported"}
 		}
 		if c.tx != nil {
 			_ = c.tx.Rollback()
 			c.tx = nil
 		}
+		c.rollbackImplicitTx()
 		c.txState = 'I'
 		return true, c.wc.writeCommandComplete("ROLLBACK")
 
@@ -2027,7 +2231,7 @@ func inferExprOID(e tdbsql.Expr, scope *selectSchemaScope) uint32 {
 					return inner
 				}
 			}
-			return OIDInt8
+			return 0
 		case "LOWER", "UPPER":
 			return OIDText
 		}
@@ -2216,12 +2420,12 @@ func trimSQL(s string) string {
 }
 
 func firstKeywordUpper(s string) string {
-	s = strings.TrimSpace(s)
-	i := 0
-	for i < len(s) && !isSpaceByte(s[i]) && s[i] != '(' && s[i] != ';' {
-		i++
+	lex := tdbsql.NewLexer(s)
+	tok := lex.Next()
+	if tok.Kind == tdbsql.TokEOF || tok.Kind == tdbsql.TokError {
+		return ""
 	}
-	return strings.ToUpper(s[:i])
+	return strings.ToUpper(tok.Raw)
 }
 
 func isSpaceByte(b byte) bool {
