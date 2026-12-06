@@ -2185,16 +2185,6 @@ func EvalCastValue(v Value, target string, arena *ByteArena) (Value, error) {
 			}
 		}
 		return Int64Value(n), nil
-	case "NUMERIC", "DECIMAL":
-		if len(mods) > 0 {
-			prec := mods[0]
-			scale := 0
-			if len(mods) == 2 {
-				scale = mods[1]
-			}
-			return evalNumericCastValue(v, prec, scale)
-		}
-		fallthrough
 	case "FLOAT4", "REAL":
 		switch v.Kind {
 		case KindFloat64:
@@ -2229,6 +2219,16 @@ func EvalCastValue(v Value, target string, arena *ByteArena) (Value, error) {
 		default:
 			return NullValue(), nil
 		}
+	case "NUMERIC", "DECIMAL":
+		if len(mods) > 0 {
+			prec := mods[0]
+			scale := 0
+			if len(mods) == 2 {
+				scale = mods[1]
+			}
+			return evalNumericCastValue(v, prec, scale)
+		}
+		fallthrough
 	case "FLOAT", "FLOAT8", "FLOAT64", "DOUBLE", "DOUBLE PRECISION":
 		switch v.Kind {
 		case KindFloat64:

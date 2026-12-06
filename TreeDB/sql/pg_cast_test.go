@@ -6,6 +6,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/snissn/gomap/TreeDB/query"
 	tdbsql "github.com/snissn/gomap/TreeDB/sql"
 )
 
@@ -1319,5 +1320,23 @@ func TestPGCast_Float4PrecisionAndRange(t *testing.T) {
 	}
 	if err := db.QueryRow(`SELECT s::float4 FROM pg_cast_f4 WHERE _id = '2'`).Scan(&dummy); err == nil {
 		t.Fatalf("dynamic string 1e100::float4: expected overflow error, got nil")
+	}
+}
+
+func TestPGCast_QueryEvalCastValueUnmodifiedNumeric(t *testing.T) {
+	v1, err := query.EvalCastValue(query.StringValue("16777217"), "NUMERIC", nil)
+	if err != nil {
+		t.Fatalf("EvalCastValue(16777217, NUMERIC): %v", err)
+	}
+	if v1.Kind != query.KindFloat64 || v1.F64 != 16777217 {
+		t.Fatalf("EvalCastValue(16777217, NUMERIC) = (%v, %v), want (KindFloat64, 16777217)", v1.Kind, v1.F64)
+	}
+
+	v2, err := query.EvalCastValue(query.StringValue("1e100"), "DECIMAL", nil)
+	if err != nil {
+		t.Fatalf("EvalCastValue(1e100, DECIMAL): %v", err)
+	}
+	if v2.Kind != query.KindFloat64 || v2.F64 != 1e100 {
+		t.Fatalf("EvalCastValue(1e100, DECIMAL) = (%v, %v), want (KindFloat64, 1e100)", v2.Kind, v2.F64)
 	}
 }
