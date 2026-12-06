@@ -1515,36 +1515,165 @@ func accumulateDictKeyFloatPart(
 	var hasNullKey bool
 	var nullAggs []fastFloatAggAccum
 
-	updateRow := func(r int) {
-		if keyNullable && columnarRowIsNullOrMissing(keyCol, r) {
-			if !hasNullKey {
-				hasNullKey = true
-				nullAggs = make([]fastFloatAggAccum, numAggs)
+	// Dense zero-closure hot path when group key, visibility, and all agg columns are non-null.
+	allDenseCols := !keyNullable && batch.Visible == nil
+	if allDenseCols {
+		for _, a := range aggs {
+			if a.colSlot >= 0 {
+				col := &batch.Columns[a.colSlot]
+				if col.Valid != nil || col.Missing != nil {
+					allDenseCols = false
+					break
+				}
 			}
-			updateFastFloatAggsRow(batch, aggs, nullAggs, r, sem)
-			return
 		}
-		c := codes[r]
-		if c < 0 || int(c) >= dictLen {
-			return
-		}
-		ci := int(c)
-		active[ci] = 1
-		base := ci * numAggs
-		updateFastFloatAggsRow(batch, aggs, partAggs[base:base+numAggs], r, sem)
 	}
 
-	if filtered {
-		for _, r := range matched {
-			updateRow(r)
+	if allDenseCols {
+		uDict := uint32(dictLen)
+		if !filtered {
+			for r, c := range codes {
+				uc := uint32(c)
+				if uc >= uDict {
+					continue
+				}
+				active[uc] = 1
+				dst := partAggs[int(uc)*numAggs:]
+				for ai, a := range aggs {
+					acc := &dst[ai]
+					if a.op == AggCountStar {
+						acc.count++
+						acc.seen = true
+						continue
+					}
+					v := batch.Columns[a.colSlot].Float64s[r]
+					acc.seen = true
+					switch a.op {
+					case AggCount:
+						acc.count++
+					case AggSum, AggAvg:
+						if v == v || sem == NullSemanticsMongo {
+							acc.sum += v
+							acc.absSum += math.Abs(v)
+							acc.count++
+						}
+					case AggMin:
+						if acc.count == 0 {
+							acc.ext = v
+							acc.hasNaN = v != v
+						} else if !acc.hasNaN && v == v {
+							if v < acc.ext {
+								acc.ext = v
+							}
+						} else if cmp, ok := CompareValues(Float64Value(v), Float64Value(acc.ext), sem); ok && cmp < 0 {
+							acc.ext = v
+							acc.hasNaN = v != v
+						}
+						acc.count++
+					case AggMax:
+						if acc.count == 0 {
+							acc.ext = v
+							acc.hasNaN = v != v
+						} else if !acc.hasNaN && v == v {
+							if v > acc.ext {
+								acc.ext = v
+							}
+						} else if cmp, ok := CompareValues(Float64Value(v), Float64Value(acc.ext), sem); ok && cmp > 0 {
+							acc.ext = v
+							acc.hasNaN = v != v
+						}
+						acc.count++
+					}
+				}
+			}
+		} else {
+			for _, r := range matched {
+				uc := uint32(codes[r])
+				if uc >= uDict {
+					continue
+				}
+				active[uc] = 1
+				dst := partAggs[int(uc)*numAggs:]
+				for ai, a := range aggs {
+					acc := &dst[ai]
+					if a.op == AggCountStar {
+						acc.count++
+						acc.seen = true
+						continue
+					}
+					v := batch.Columns[a.colSlot].Float64s[r]
+					acc.seen = true
+					switch a.op {
+					case AggCount:
+						acc.count++
+					case AggSum, AggAvg:
+						if v == v || sem == NullSemanticsMongo {
+							acc.sum += v
+							acc.absSum += math.Abs(v)
+							acc.count++
+						}
+					case AggMin:
+						if acc.count == 0 {
+							acc.ext = v
+							acc.hasNaN = v != v
+						} else if !acc.hasNaN && v == v {
+							if v < acc.ext {
+								acc.ext = v
+							}
+						} else if cmp, ok := CompareValues(Float64Value(v), Float64Value(acc.ext), sem); ok && cmp < 0 {
+							acc.ext = v
+							acc.hasNaN = v != v
+						}
+						acc.count++
+					case AggMax:
+						if acc.count == 0 {
+							acc.ext = v
+							acc.hasNaN = v != v
+						} else if !acc.hasNaN && v == v {
+							if v > acc.ext {
+								acc.ext = v
+							}
+						} else if cmp, ok := CompareValues(Float64Value(v), Float64Value(acc.ext), sem); ok && cmp > 0 {
+							acc.ext = v
+							acc.hasNaN = v != v
+						}
+						acc.count++
+					}
+				}
+			}
 		}
 	} else {
-		vis := batch.Visible
-		for r := 0; r < batch.Rows; r++ {
-			if vis != nil && !vis[r] {
-				continue
+		updateRow := func(r int) {
+			if keyNullable && columnarRowIsNullOrMissing(keyCol, r) {
+				if !hasNullKey {
+					hasNullKey = true
+					nullAggs = make([]fastFloatAggAccum, numAggs)
+				}
+				updateFastFloatAggsRow(batch, aggs, nullAggs, r, sem)
+				return
 			}
-			updateRow(r)
+			c := codes[r]
+			if c < 0 || int(c) >= dictLen {
+				return
+			}
+			ci := int(c)
+			active[ci] = 1
+			base := ci * numAggs
+			updateFastFloatAggsRow(batch, aggs, partAggs[base:base+numAggs], r, sem)
+		}
+
+		if filtered {
+			for _, r := range matched {
+				updateRow(r)
+			}
+		} else {
+			vis := batch.Visible
+			for r := 0; r < batch.Rows; r++ {
+				if vis != nil && !vis[r] {
+					continue
+				}
+				updateRow(r)
+			}
 		}
 	}
 
