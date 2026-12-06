@@ -108,19 +108,21 @@ func closeColumnVectorGraphQuantizedAssetLoadStatuses(statuses map[string]column
 }
 
 type columnVectorGraphQuantizedAssetLoadStatus struct {
-	Definition       QuantizedVectorIndexDefinition
-	Asset            columnVectorIndexStateAssetSnapshot
-	Prepared         *quantizedasset.Prepared
-	ScalarU8Alpha    *columnVectorGraphScalarU8AlphaLookup
-	ScalarU8CodeSums []uint32
-	RabitQPlan       *rabitq.Plan
-	BRQPlan          *brq.Plan
-	Err              error
-	Health           columnVectorGraphQuantizedAssetHealth
-	OpenNanos        uint64
-	MappedBytes      uint64
-	HeapCopyBytes    uint64
-	ActiveHandles    int64
+	Definition              QuantizedVectorIndexDefinition
+	Asset                   columnVectorIndexStateAssetSnapshot
+	Prepared                *quantizedasset.Prepared
+	ScalarU8Alpha           *columnVectorGraphScalarU8AlphaLookup
+	ScalarU8CodeSums        []uint32
+	RabitQPlan              *rabitq.Plan
+	RabitQFastScanBlocks    []byte
+	RabitQFastScanRowScales []float64
+	BRQPlan                 *brq.Plan
+	Err                     error
+	Health                  columnVectorGraphQuantizedAssetHealth
+	OpenNanos               uint64
+	MappedBytes             uint64
+	HeapCopyBytes           uint64
+	ActiveHandles           int64
 
 	resource     *columnVectorGraphQuantizedAssetResource
 	ownsResource bool
@@ -2055,6 +2057,9 @@ func loadColumnVectorGraphQuantizedAssetsForReader(rootDir, collection string, c
 						continue
 					}
 					status.RabitQPlan = plan
+					if q.Codec == QuantizedVectorCodecRaBitQ1BitFastScan {
+						status.RabitQFastScanBlocks, status.RabitQFastScanRowScales = prepareColumnVectorGraphRabitQFastScanDerived(prepared, plan)
+					}
 				case brq.CodecName:
 					plan, planErr := brq.NewPlan(def.Dimensions, brq.DefaultConfig())
 					if planErr != nil {
@@ -2419,6 +2424,9 @@ func loadColumnVectorGraphQuantizedAssetResourceStatusWithSourceAccess(ctx conte
 			return status, status.Err
 		}
 		status.RabitQPlan = plan
+		if q.Codec == QuantizedVectorCodecRaBitQ1BitFastScan {
+			status.RabitQFastScanBlocks, status.RabitQFastScanRowScales = prepareColumnVectorGraphRabitQFastScanDerived(prepared, plan)
+		}
 	case brq.CodecName:
 		plan, planErr := brq.NewPlan(def.Dimensions, brq.DefaultConfig())
 		if planErr != nil {
@@ -2692,6 +2700,74 @@ func prepareColumnVectorGraphScalarU8CodeSums(prepared *quantizedasset.Prepared,
 		}
 	}
 	return sums
+}
+
+func prepareColumnVectorGraphRabitQFastScanDerived(prepared *quantizedasset.Prepared, plan *rabitq.Plan) ([]byte, []float64) {
+	if prepared == nil || plan == nil {
+		return nil, nil
+	}
+	rows := prepared.Rows()
+	if rows <= 0 {
+		return nil, nil
+	}
+	bytesPerCode := plan.BytesPerCode()
+	codeDims := plan.CodeDimensions()
+	if bytesPerCode <= 0 || codeDims <= 0 {
+		return nil, nil
+	}
+	codeRows, ok := prepared.CodeRowView(quantizedasset.RolePackedCodes)
+	if !ok || codeRows.Rows() != rows || codeRows.BytesPerRow() != bytesPerCode {
+		return nil, nil
+	}
+	codePayload, ok := codeRows.PayloadBytes()
+	if !ok || len(codePayload) != rows*bytesPerCode {
+		return nil, nil
+	}
+	codeCountPayload, ok := prepared.Uint32Payload(quantizedasset.RoleCodeCount)
+	if !ok || len(codeCountPayload) != rows*4 {
+		return nil, nil
+	}
+	qdpInvPayload, ok := prepared.Float32Payload(quantizedasset.RoleQuantizedDotProductInv)
+	if !ok || len(qdpInvPayload) != rows*4 {
+		return nil, nil
+	}
+
+	blockWidth := vectorops.RaBitQFastScanBlockWidth
+	blockBytes := vectorops.RaBitQFastScanBlockBytes(bytesPerCode)
+	numBlocks := (rows + blockWidth - 1) / blockWidth
+	blocks := make([]byte, numBlocks*blockBytes)
+	for blk := 0; blk < numBlocks; blk++ {
+		startRow := blk * blockWidth
+		count := rows - startRow
+		if count > blockWidth {
+			count = blockWidth
+		}
+		vectorops.PackRaBitQFastScanBlock32Flat(
+			blocks[blk*blockBytes:(blk+1)*blockBytes],
+			codePayload[startRow*bytesPerCode:(startRow+count)*bytesPerCode],
+			bytesPerCode,
+			count,
+		)
+	}
+
+	rowScales := make([]float64, rows)
+	maxCodeCount := uint32(codeDims)
+	codeDimsF := float64(codeDims)
+	for row := 0; row < rows; row++ {
+		side := row * 4
+		if binary.LittleEndian.Uint32(codeCountPayload[side:side+4]) > maxCodeCount {
+			continue
+		}
+		qdpInv := math.Float32frombits(binary.LittleEndian.Uint32(qdpInvPayload[side : side+4]))
+		if !(qdpInv > 0) || math.IsInf(float64(qdpInv), 0) {
+			continue
+		}
+		scale := 1.0 / (float64(qdpInv) * codeDimsF)
+		if scale > 0 && !math.IsNaN(scale) && !math.IsInf(scale, 0) {
+			rowScales[row] = scale
+		}
+	}
+	return blocks, rowScales
 }
 
 func columnVectorGraphScalarU8AlphaLookupFromPrepared(q QuantizedVectorIndexDefinition, prepared *quantizedasset.Prepared) (*columnVectorGraphScalarU8AlphaLookup, error) {

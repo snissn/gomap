@@ -187,6 +187,65 @@ func TestRaBitQFastScanBlock32_ZeroAllocs(t *testing.T) {
 	if allocsScore != 0 {
 		t.Fatalf("RaBitQFastScanBlock32 allocs=%v want 0", allocsScore)
 	}
+	var byteOffsets [32]int
+	for v := range byteOffsets {
+		byteOffsets[v] = v * codeBytes
+	}
+	allocsIndexed := testing.AllocsPerRun(50, func() {
+		if !PackRaBitQFastScanBlock32Indexed(block, flat, byteOffsets[:], codeBytes) {
+			t.Fatal("PackRaBitQFastScanBlock32Indexed returned false")
+		}
+	})
+	if allocsIndexed != 0 {
+		t.Fatalf("PackRaBitQFastScanBlock32Indexed allocs=%v want 0", allocsIndexed)
+	}
+}
+
+func TestPackRaBitQFastScanBlock32Indexed(t *testing.T) {
+	rng := rand.New(rand.NewSource(653002))
+	for _, codeBytes := range []int{1, 7, 8, 9, 15, 16, 17, 64, 128, 256} {
+		const numRows = 64
+		flat := make([]byte, numRows*codeBytes)
+		for i := range flat {
+			flat[i] = byte(rng.Intn(256))
+		}
+		for _, count := range []int{1, 4, 15, 16, 31, 32} {
+			offsets := make([]int, count)
+			codes := make([][]byte, count)
+			for v := 0; v < count; v++ {
+				row := (v*19 + 5) % numRows
+				off := row * codeBytes
+				offsets[v] = off
+				codes[v] = flat[off : off+codeBytes]
+			}
+			want := make([]byte, RaBitQFastScanBlockBytes(codeBytes))
+			PackRaBitQFastScanBlock32(want, codes, codeBytes)
+
+			got := make([]byte, RaBitQFastScanBlockBytes(codeBytes))
+			if !PackRaBitQFastScanBlock32Indexed(got, flat, offsets, codeBytes) {
+				t.Fatalf("codeBytes=%d count=%d returned false", codeBytes, count)
+			}
+			for b := 0; b < codeBytes; b++ {
+				for v := 0; v < count; v++ {
+					if got[b*RaBitQFastScanBlockWidth+v] != want[b*RaBitQFastScanBlockWidth+v] {
+						t.Fatalf("codeBytes=%d count=%d b=%d v=%d got=%#x want=%#x", codeBytes, count, b, v, got[b*RaBitQFastScanBlockWidth+v], want[b*RaBitQFastScanBlockWidth+v])
+					}
+				}
+			}
+		}
+
+		// Out-of-bounds offsets must return false cleanly.
+		dst := make([]byte, RaBitQFastScanBlockBytes(codeBytes))
+		if PackRaBitQFastScanBlock32Indexed(dst, flat, []int{-1}, codeBytes) {
+			t.Fatalf("codeBytes=%d negative offset accepted", codeBytes)
+		}
+		if PackRaBitQFastScanBlock32Indexed(dst, flat, []int{len(flat) - codeBytes + 1}, codeBytes) {
+			t.Fatalf("codeBytes=%d OOB offset accepted", codeBytes)
+		}
+		if PackRaBitQFastScanBlock32Indexed(dst[:RaBitQFastScanBlockBytes(codeBytes)-1], flat, []int{0}, codeBytes) {
+			t.Fatalf("codeBytes=%d short dst accepted", codeBytes)
+		}
+	}
 }
 
 func BenchmarkRaBitQFastScanBlock32(b *testing.B) {
