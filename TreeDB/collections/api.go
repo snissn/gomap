@@ -726,6 +726,43 @@ func (m *StoredDocumentJSONMaterializer) PatchTemplateV1Document(document []byte
 	return wrapTemplateV1IngestEnvelope(recResolver.records, hashDoc), true, nil
 }
 
+// StoredDocumentTemplateV1IngestEnvelope converts a stored (TD1D) or ingest
+// (TD1I/TD1H) template-v1 document into a self-contained TD1I+TD1H ingest
+// envelope carrying all referenced template definitions, preserving all native
+// value types (bytes, int64, uint64, float64, nested objects/arrays) without
+// JSON round-tripping.
+func (m *StoredDocumentJSONMaterializer) StoredDocumentTemplateV1IngestEnvelope(document []byte) ([]byte, error) {
+	if m == nil {
+		return nil, errCollectionNil
+	}
+	if m.documentFormat != DocumentFormatTemplateV1 {
+		return nil, fmt.Errorf("collections: StoredDocumentTemplateV1IngestEnvelope requires template-v1 format, got %q", m.documentFormat)
+	}
+	if m.beginForegroundRead != nil {
+		endRead := m.beginForegroundRead()
+		defer endRead()
+	}
+	resolver := m.activeTemplateV1Resolver()
+	storedDoc := document
+	if hasTemplateV1Magic(document, templateV1InputMagic) || hasTemplateV1Magic(document, templateV1InsertDocumentMagic) {
+		prepared, _, _, nextResolver, err := prepareTemplateV1InsertDocuments([][]byte{document}, resolver, false, false)
+		if err != nil {
+			return nil, err
+		}
+		storedDoc = prepared[0]
+		resolver = nextResolver
+	}
+	recResolver := &recordingTemplateV1Resolver{
+		base: resolver,
+		seen: make(map[[32]byte]struct{}, 4),
+	}
+	hashDoc, err := convertStoredTemplateV1ToHashDocument(nil, storedDoc, recResolver)
+	if err != nil {
+		return nil, err
+	}
+	return wrapTemplateV1IngestEnvelope(recResolver.records, hashDoc), nil
+}
+
 // StoredDocumentJSON materializes one stored collection document as JSON bytes.
 func (m *StoredDocumentJSONMaterializer) StoredDocumentJSON(document []byte) ([]byte, error) {
 	if m == nil {

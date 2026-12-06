@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/snissn/gomap/TreeDB/collections"
+	"github.com/snissn/gomap/TreeDB/query"
 	tdbsql "github.com/snissn/gomap/TreeDB/sql"
 	"go.mongodb.org/mongo-driver/v2/bson"
 )
@@ -406,5 +407,67 @@ func TestSQLDocumentTableRejectsNotNullConstraint(t *testing.T) {
 	}
 	if _, err := db.Exec(`ALTER TABLE doc_nn ADD COLUMN req TEXT NOT NULL`); err == nil || !strings.Contains(err.Error(), "NOT NULL") {
 		t.Fatalf("expected NOT NULL rejection on ALTER TABLE ENGINE = document, got %v", err)
+	}
+}
+
+func TestSQLDocumentTableAlterPreservesNativeTemplateV1Bytes(t *testing.T) {
+	mgr, cleanup := openNonWALBackendTestManager(t, t.TempDir())
+	defer cleanup()
+	db := tdbsql.OpenDB(mgr)
+	defer func() { _ = db.Close() }()
+
+	if _, err := db.Exec(`CREATE TABLE tpl_bin (title TEXT) ENGINE = document`); err != nil {
+		t.Fatalf("CREATE TABLE tpl_bin: %v", err)
+	}
+	col, err := mgr.OpenCollection("tpl_bin")
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+
+	wantBin := []byte{0xde, 0xad}
+	rawDoc, err := collections.EncodeTemplateV1Document([]string{"title", "bin"}, []any{"native", wantBin})
+	if err != nil {
+		t.Fatalf("EncodeTemplateV1Document: %v", err)
+	}
+	if _, err := col.Insert([]byte("t1"), rawDoc); err != nil {
+		t.Fatalf("col.Insert: %v", err)
+	}
+
+	if _, err := db.Exec(`ALTER TABLE tpl_bin ADD COLUMN extra TEXT`); err != nil {
+		t.Fatalf("ALTER TABLE tpl_bin ADD COLUMN extra: %v", err)
+	}
+
+	colAfter, err := mgr.OpenCollection("tpl_bin")
+	if err != nil {
+		t.Fatalf("OpenCollection after ALTER: %v", err)
+	}
+	cp, err := query.Compile(colAfter, mgr, query.QueryPlan{
+		CollectionName: "tpl_bin",
+		PostProject: []query.NamedExpr{
+			{Name: "bin", Expr: query.Field("bin")},
+		},
+	}, query.QueryOptions{NullSemantics: query.NullSemanticsSQL})
+	if err != nil {
+		t.Fatalf("query.Compile: %v", err)
+	}
+	res, err := cp.Execute(context.Background())
+	if err != nil {
+		t.Fatalf("cp.Execute: %v", err)
+	}
+	if len(res.Rows) != 1 {
+		t.Fatalf("got %d rows, want 1", len(res.Rows))
+	}
+	v := res.Rows[0].Values[0]
+	if v.Kind != query.KindBytes || !bytes.Equal(v.Bytes, wantBin) {
+		t.Fatalf("bin value after ALTER = (kind=%v, bytes=%x), want (KindBytes, %x)", v.Kind, v.Bytes, wantBin)
+	}
+
+	// Verify positional INSERT works after ALTER as well.
+	if _, err := db.Exec(`INSERT INTO tpl_bin VALUES ('second', 'ok')`); err != nil {
+		t.Fatalf("positional INSERT after ALTER: %v", err)
+	}
+	var cnt int64
+	if err := db.QueryRow(`SELECT COUNT(*) FROM tpl_bin`).Scan(&cnt); err != nil || cnt != 2 {
+		t.Fatalf("COUNT(*) got %d err=%v, want 2", cnt, err)
 	}
 }

@@ -1964,63 +1964,51 @@ func execAlterDocumentTableAddColumn(
 		}
 	}
 
+	// Read all existing document IDs (honoring RLS) and copy raw payloads
+	// losslessly across all formats: BSON/JSON bytes are copied bit-for-bit,
+	// and template-v1 stored documents are re-enveloped as self-contained
+	// TD1I+TD1H with their template definitions so native types (including
+	// raw bytes, int64, uint64, etc.) are preserved without JSON round-trips.
+	cp, err := query.Compile(col, mgr, query.QueryPlan{
+		CollectionName: table,
+		PostProject: []query.NamedExpr{
+			{Name: "_id", Expr: query.Field("_id")},
+		},
+	}, query.QueryOptions{NullSemantics: query.NullSemanticsSQL})
+	if err != nil {
+		return err
+	}
+	res, err := cp.Execute(ctx)
+	if err != nil {
+		return err
+	}
+
 	format := normalizeDocFormat(col.StorageLayoutSummary().DocumentFormat)
-	var savedIDs [][]byte
-	var savedDocs [][]byte
-	if format == collections.DocumentFormatTemplateV1 {
-		cp, err := query.Compile(col, mgr, query.QueryPlan{
-			CollectionName: table,
-			PostProject: []query.NamedExpr{
-				{Name: "_id", Expr: query.Field("_id")},
-				{Name: "_doc", Expr: query.Field("_doc")},
-			},
-		}, query.QueryOptions{NullSemantics: query.NullSemanticsSQL})
+	var mat *collections.StoredDocumentJSONMaterializer
+	if format == collections.DocumentFormatTemplateV1 && len(res.Rows) > 0 {
+		mat, err = col.NewStoredDocumentJSONMaterializer()
 		if err != nil {
 			return err
 		}
-		res, err := cp.Execute(ctx)
-		if err != nil {
-			return err
+		defer func() { _ = mat.Close() }()
+	}
+
+	savedIDs := make([][]byte, len(res.Rows))
+	savedDocs := make([][]byte, len(res.Rows))
+	for i, r := range res.Rows {
+		idBytes := []byte(r.Values[0].AsString())
+		rawDoc, getErr := col.GetContext(ctx, idBytes)
+		if getErr != nil {
+			return getErr
 		}
-		savedIDs = make([][]byte, len(res.Rows))
-		savedDocs = make([][]byte, len(res.Rows))
-		for i, r := range res.Rows {
-			idBytes := []byte(r.Values[0].AsString())
-			savedIDs[i] = idBytes
-			docBytes, encErr := encodeDocQueryValueForFormat(r.Values[1], format, idBytes)
-			if encErr != nil {
-				return encErr
-			}
-			savedDocs[i] = docBytes
-		}
-	} else {
-		// Preserve original raw BSON/JSON bytes bit-for-bit (avoiding lossy
-		// Extended JSON round-trips for native BSON types such as ObjectID,
-		// DateTime, and Binary).
-		cp, err := query.Compile(col, mgr, query.QueryPlan{
-			CollectionName: table,
-			PostProject: []query.NamedExpr{
-				{Name: "_id", Expr: query.Field("_id")},
-			},
-		}, query.QueryOptions{NullSemantics: query.NullSemanticsSQL})
-		if err != nil {
-			return err
-		}
-		res, err := cp.Execute(ctx)
-		if err != nil {
-			return err
-		}
-		savedIDs = make([][]byte, len(res.Rows))
-		savedDocs = make([][]byte, len(res.Rows))
-		for i, r := range res.Rows {
-			idBytes := []byte(r.Values[0].AsString())
-			rawDoc, getErr := col.GetContext(ctx, idBytes)
+		if mat != nil {
+			rawDoc, getErr = mat.StoredDocumentTemplateV1IngestEnvelope(rawDoc)
 			if getErr != nil {
 				return getErr
 			}
-			savedIDs[i] = idBytes
-			savedDocs[i] = rawDoc
 		}
+		savedIDs[i] = idBytes
+		savedDocs[i] = rawDoc
 	}
 
 	extended := make([]string, len(existingDeclared)+1)
@@ -2069,27 +2057,8 @@ func execAlterDocumentTableAddColumn(
 			if end > len(savedIDs) {
 				end = len(savedIDs)
 			}
-			chunkIDs := savedIDs[start:end]
-			chunkDocs := savedDocs[start:end]
-			if format == collections.DocumentFormatTemplateV1 {
-				encoded := make([][]byte, len(chunkDocs))
-				for i, rawJSON := range chunkDocs {
-					// Use a fresh encoder per document so each staged TD1I is
-					// self-contained and accepted by context-aware InsertBatchContext.
-					var enc collections.TemplateV1Encoder
-					b, encErr := enc.EncodeDocumentJSON(rawJSON)
-					if encErr != nil {
-						return encErr
-					}
-					encoded[i] = b
-				}
-				if _, err := tempCol.InsertBatchContext(ctx, chunkIDs, encoded); err != nil {
-					return err
-				}
-			} else {
-				if _, err := tempCol.InsertBatchContext(ctx, chunkIDs, chunkDocs); err != nil {
-					return err
-				}
+			if _, err := tempCol.InsertBatchContext(ctx, savedIDs[start:end], savedDocs[start:end]); err != nil {
+				return err
 			}
 		}
 	}
@@ -2106,30 +2075,6 @@ func execAlterDocumentTableAddColumn(
 		}
 	}
 	return nil
-}
-
-func encodeDocQueryValueForFormat(v query.Value, format collections.DocumentFormat, id []byte) ([]byte, error) {
-	switch v.Kind {
-	case query.KindBytes, query.KindString:
-		return encodeRawDocForFormat(v.Bytes, format, id)
-	case query.KindObject:
-		m, ok := queryValueToGo(v).(map[string]any)
-		if !ok || m == nil {
-			m = map[string]any{}
-		}
-		if format == collections.DocumentFormatBSON && len(id) > 0 {
-			if _, exists := m["_id"]; !exists {
-				m["_id"] = string(id)
-			}
-		}
-		return encodeMapForFormat(m, format)
-	default:
-		m := map[string]any{}
-		if format == collections.DocumentFormatBSON && len(id) > 0 {
-			m["_id"] = string(id)
-		}
-		return encodeMapForFormat(m, format)
-	}
 }
 
 func queryValueToRowValue(v query.Value, typ collections.RowColumnType) (collections.RowValue, error) {
