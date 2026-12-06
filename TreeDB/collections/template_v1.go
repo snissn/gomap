@@ -516,12 +516,11 @@ func prepareTemplateV1InsertDocumentsWithOptions(documents [][]byte, fallback te
 	return prepared, publishRecords, learnedTemplates, resolver, nil
 }
 
-// templateV1SeenRawRecords deduplicates bit-for-bit identical inline TD1T
-// records across a batch without allocating in the common case (<=4 templates).
+// templateV1SeenRawRecords deduplicates up to 8 bit-for-bit identical inline
+// TD1T records across a batch using fixed stack storage (zero heap allocations).
 type templateV1SeenRawRecords struct {
-	inline      [4]templateV1SeenRawEntry
+	inline      [8]templateV1SeenRawEntry
 	inlineCount int
-	more        map[[32]byte][]byte
 }
 
 type templateV1SeenRawEntry struct {
@@ -538,36 +537,22 @@ func (s *templateV1SeenRawRecords) matches(hash [32]byte, raw []byte) bool {
 			return bytes.Equal(s.inline[i].raw, raw)
 		}
 	}
-	if s.more != nil {
-		if prev, ok := s.more[hash]; ok {
-			return bytes.Equal(prev, raw)
-		}
-	}
 	return false
 }
 
-func (s *templateV1SeenRawRecords) add(hash [32]byte, raw []byte) (usedMap bool) {
+func (s *templateV1SeenRawRecords) add(hash [32]byte, raw []byte) {
 	if s == nil {
-		return false
+		return
 	}
 	for i := 0; i < s.inlineCount; i++ {
 		if s.inline[i].hash == hash {
-			return false
+			return
 		}
 	}
 	if s.inlineCount < len(s.inline) {
 		s.inline[s.inlineCount] = templateV1SeenRawEntry{hash: hash, raw: raw}
 		s.inlineCount++
-		return false
 	}
-	if s.more == nil {
-		s.more = make(map[[32]byte][]byte, 8)
-	}
-	if _, exists := s.more[hash]; !exists {
-		s.more[hash] = raw
-		return true
-	}
-	return false
 }
 
 func parseTemplateV1InsertDocument(raw []byte, allowStored bool) (templateV1ParsedInsertDocument, error) {

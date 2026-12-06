@@ -107,9 +107,8 @@ func nativeTemplateEnvelopeScanDedup(raw []byte, seen *templateV1SeenRawRecords)
 		if seen != nil && seen.matches(hash, recordRaw) {
 			continue
 		}
-		usedMap := false
 		if seen != nil {
-			usedMap = seen.add(hash, recordRaw)
+			seen.add(hash, recordRaw)
 		}
 		if unseenRecords >= limit {
 			return 0, 0, 0, memtable.ErrCOWCapacity
@@ -122,13 +121,6 @@ func nativeTemplateEnvelopeScanDedup(raw []byte, seen *templateV1SeenRawRecords)
 		extra := recCharge + recSliceElem
 		if extra < recCharge {
 			return 0, 0, 0, memtable.ErrCOWCapacity
-		}
-		if usedMap {
-			// Bound overflow dedup map bucket growth when >4 unique templates appear.
-			if 128 > ^uint64(0)-extra {
-				return 0, 0, 0, memtable.ErrCOWCapacity
-			}
-			extra += 128
 		}
 		if extra > ^uint64(0)-parseCharge {
 			return 0, 0, 0, memtable.ErrCOWCapacity
