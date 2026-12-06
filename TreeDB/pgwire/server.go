@@ -15,6 +15,8 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
+	"time"
 
 	"github.com/snissn/gomap/TreeDB/collections"
 	"github.com/snissn/gomap/TreeDB/query"
@@ -117,8 +119,17 @@ func (s *Server) Listen(network, addr string) (net.Listener, error) {
 			if fi.Mode()&os.ModeSocket == 0 {
 				return nil, fmt.Errorf("pgwire: refusing to remove non-socket path %q", addr)
 			}
-			if err := os.Remove(addr); err != nil {
-				return nil, fmt.Errorf("pgwire: remove stale unix socket %q: %w", addr, err)
+			probeConn, dialErr := net.DialTimeout("unix", addr, 200*time.Millisecond)
+			if dialErr == nil {
+				_ = probeConn.Close()
+				return nil, fmt.Errorf("pgwire: unix socket %q is already in use", addr)
+			}
+			if errors.Is(dialErr, syscall.ECONNREFUSED) {
+				if err := os.Remove(addr); err != nil && !os.IsNotExist(err) {
+					return nil, fmt.Errorf("pgwire: remove stale unix socket %q: %w", addr, err)
+				}
+			} else if !errors.Is(dialErr, os.ErrNotExist) {
+				return nil, fmt.Errorf("pgwire: probe existing unix socket %q: %w", addr, dialErr)
 			}
 		} else if !os.IsNotExist(err) {
 			return nil, fmt.Errorf("pgwire: stat unix socket %q: %w", addr, err)
@@ -2328,12 +2339,13 @@ func inferExprOID(e tdbsql.Expr, scope *selectSchemaScope) uint32 {
 			return OIDInt8
 		case "AVG", "BM25_SCORE", "VECTOR_DISTANCE", "ROUND":
 			return OIDFloat8
-		case "SUM":
+		case "SUM", "ABS":
 			if len(x.Args) > 0 {
 				if inner := inferExprOID(x.Args[0], scope); inner != 0 {
-					// Integer SUM can exceed signed int64 and promote to uint64/float64
-					// (returned as ASCII decimal string by TreeDB/sql). Advertise OIDText
-					// so both text and binary wire encodings always match the advertised type.
+					// Integer SUM and ABS(math.MinInt64) can exceed signed int64 and
+					// promote to uint64/float64 (returned as ASCII decimal string by
+					// TreeDB/sql). Advertise OIDText so both text and binary wire
+					// encodings always match the advertised type.
 					if isIntOID(inner) {
 						return OIDText
 					}
@@ -2341,7 +2353,7 @@ func inferExprOID(e tdbsql.Expr, scope *selectSchemaScope) uint32 {
 				}
 			}
 			return 0
-		case "MIN", "MAX", "ABS":
+		case "MIN", "MAX":
 			if len(x.Args) > 0 {
 				if inner := inferExprOID(x.Args[0], scope); inner != 0 {
 					return inner

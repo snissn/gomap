@@ -2738,6 +2738,103 @@ func TestPGWire_CopyCancelStalledProducer(t *testing.T) {
 	}
 }
 
+func TestPGWire_AbsMinInt64Binary(t *testing.T) {
+	env := startTestServer(t, Config{DefaultEngine: "row"})
+	c := dialPG(t, "tcp", env.addr, false)
+	defer c.close()
+
+	if res := c.simpleQuery(`CREATE TABLE abs_ints (id bigint NOT NULL PRIMARY KEY, n bigint NOT NULL)`); res.err != nil {
+		t.Fatalf("CREATE TABLE abs_ints: %v", res.err)
+	}
+	if res := c.simpleQuery(`INSERT INTO abs_ints (id, n) VALUES (1, -9223372036854775808), (2, -42)`); res.err != nil {
+		t.Fatalf("INSERT abs_ints: %v", res.err)
+	}
+
+	c.writeParse("abs_big", `SELECT ABS(n) FROM abs_ints ORDER BY id`, nil)
+	c.writeBind("", "abs_big", nil, nil, []int16{FormatBinary})
+	c.writeDescribe('P', "")
+	c.writeExecute("", 0)
+	c.writeSync()
+
+	expectMsg(t, c, respParseComplete)
+	expectMsg(t, c, respBindComplete)
+
+	typ, payload, err := c.readMsg()
+	if err != nil || typ != respRowDescription {
+		t.Fatalf("expected RowDescription, got %q %v", typ, err)
+	}
+	cols := parseRowDescription(payload)
+	if len(cols) != 1 || cols[0].OID != OIDText || cols[0].Format != FormatBinary {
+		t.Fatalf("RowDescription = %+v, want 1 col (OIDText=%d, FormatBinary=%d)", cols, OIDText, FormatBinary)
+	}
+
+	wantRows := []string{"9223372036854775808", "42"}
+	for i, want := range wantRows {
+		typ, payload, err = c.readMsg()
+		if err != nil || typ != respDataRow {
+			t.Fatalf("row %d: expected DataRow, got %q %v", i, typ, err)
+		}
+		row := parseDataRow(payload)
+		if len(row) != 1 || string(row[0]) != want {
+			t.Fatalf("row %d: ABS(n) = %q (%x), want %q", i, string(row[0]), row[0], want)
+		}
+	}
+	expectCommandComplete(t, c, "SELECT 2")
+	expectReady(t, c, 'I')
+}
+
+func TestPGWire_UnixSocketActiveListenerNotUnlinked(t *testing.T) {
+	tmpDir := t.TempDir()
+	sockPath := filepath.Join(tmpDir, "active.sock")
+
+	opts := treedb.OptionsFor(treedb.ProfileFast, filepath.Join(tmpDir, "db"))
+	opts.BackgroundCheckpointInterval = -1
+	opts.BackgroundCheckpointIdleDuration = -1
+	backend, cleanup, err := treedb.OpenBackendWithCachedLeafLog(opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cleanup()
+	mgr := collections.NewCollectionManager(backend)
+	defer mgr.Close()
+
+	srv1 := New(mgr, Config{})
+	ln1, err := srv1.Listen("unix", sockPath)
+	if err != nil {
+		t.Fatalf("srv1.Listen unix: %v", err)
+	}
+	done1 := make(chan error, 1)
+	go func() { done1 <- srv1.Serve(ln1) }()
+	defer func() {
+		_ = srv1.Close()
+		<-done1
+	}()
+
+	// Verify server 1 accepts connections.
+	c1 := dialPG(t, "unix", sockPath, false)
+	if res := c1.simpleQuery("SELECT 1"); res.err != nil || len(res.rows) != 1 || string(res.rows[0][0]) != "1" {
+		c1.close()
+		t.Fatalf("srv1 initial SELECT 1: %+v", res)
+	}
+	c1.close()
+
+	// Attempting to start a second server on the same active socket path must fail
+	// without unlinking server 1's socket.
+	srv2 := New(mgr, Config{})
+	defer srv2.Close()
+	if ln2, err := srv2.Listen("unix", sockPath); err == nil {
+		_ = ln2.Close()
+		t.Fatalf("expected srv2.Listen on active unix socket %q to fail", sockPath)
+	}
+
+	// Verify server 1's socket is still intact and accepts new connections cleanly.
+	c2 := dialPG(t, "unix", sockPath, false)
+	defer c2.close()
+	if res := c2.simpleQuery("SELECT 1"); res.err != nil || len(res.rows) != 1 || string(res.rows[0][0]) != "1" {
+		t.Fatalf("srv1 post-conflict SELECT 1: %+v", res)
+	}
+}
+
 // --- 7. Benchmarks ---
 
 func setupBenchTable(b *testing.B, rows int64) (*testEnv, *pgClient) {
