@@ -640,15 +640,17 @@ func (m *HashSorted) PreferSortedPointProbes(first, last []byte, refCount int) b
 	if m == nil || refCount <= 0 {
 		return false
 	}
+	if refCount == 1 {
+		return true
+	}
 	m.mu.RLock()
 	frozen := m.frozen
 	count := len(m.items)
 	m.mu.RUnlock()
+	// Mutable HashSorted tables do not have a finalized sorted slice;
+	// NewIterator copies and sorts the entire map. Prefer O(1) hash probes.
 	if !frozen {
-		return false
-	}
-	if refCount == 1 {
-		return true
+		return refCount <= 256 || refCount < count
 	}
 	if first64, ok := appendOnlyKeyU64(first); ok {
 		if last64, ok := appendOnlyKeyU64(last); ok && last64 >= first64 {
