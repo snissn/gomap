@@ -1,0 +1,331 @@
+//go:build amd64 && !purego
+
+#include "textflag.h"
+
+// 16-byte 0x0F low-nibble mask and 0x07 SQ4ZeroCode bias for 8-wide FP32 AVX2+FMA SQ4 L2 kernels.
+DATA sq4L2FastLowNibbleMask<>+0(SB)/8, $0x0f0f0f0f0f0f0f0f
+DATA sq4L2FastLowNibbleMask<>+8(SB)/8, $0x0f0f0f0f0f0f0f0f
+GLOBL sq4L2FastLowNibbleMask<>(SB), (RODATA|NOPTR), $16
+
+DATA sq4L2FastSevenMask<>+0(SB)/8, $0x0707070707070707
+DATA sq4L2FastSevenMask<>+8(SB)/8, $0x0707070707070707
+GLOBL sq4L2FastSevenMask<>(SB), (RODATA|NOPTR), $16
+
+// func l2SquaredSQ4Float32FastAVX2(code *byte, query *float32, n int, scale float32) float64
+// Precondition: CPU has AVX2+FMA3, n is a positive multiple of 8.
+// Computes sum_{i=0}^{n-1} (scale*(float32(nibble[i])-7.0) - query[i])^2 in 8-wide FP32,
+// widening the final 8 lanes to FP64 for horizontal reduction.
+TEXT ·l2SquaredSQ4Float32FastAVX2(SB), NOSPLIT, $0-40
+	MOVQ         code+0(FP), SI
+	MOVQ         query+8(FP), DI
+	MOVQ         n+16(FP), CX
+	VBROADCASTSS scale+24(FP), Y13
+
+	VMOVDQU sq4L2FastLowNibbleMask<>(SB), X14
+	VMOVDQU sq4L2FastSevenMask<>(SB), X15
+	VXORPS  Y0, Y0, Y0
+	VXORPS  Y1, Y1, Y1
+	VXORPS  Y2, Y2, Y2
+	VXORPS  Y3, Y3, Y3
+
+	CMPQ CX, $32
+	JL   l2_sq4_fast_avx2_tail16
+
+l2_sq4_fast_avx2_loop32:
+	// Load 16 packed SQ4 bytes (32 nibbles) -> X4 (dims 0..15) and X5 (dims 16..31) in [-7..+8].
+	VMOVDQU    (SI), X4
+	VPAND      X14, X4, X6
+	VPSRLW     $4, X4, X7
+	VPAND      X14, X7, X7
+	VPUNPCKLBW X7, X6, X4
+	VPUNPCKHBW X7, X6, X5
+	VPSUBB     X15, X4, X4
+	VPSUBB     X15, X5, X5
+
+	// Dims 0..7
+	VPMOVSXBD   X4, Y6
+	VCVTDQ2PS   Y6, Y6
+	VFMSUB213PS 0(DI), Y13, Y6
+	VFMADD231PS Y6, Y6, Y0
+
+	// Dims 8..15
+	VPSRLDQ     $8, X4, X4
+	VPMOVSXBD   X4, Y7
+	VCVTDQ2PS   Y7, Y7
+	VFMSUB213PS 32(DI), Y13, Y7
+	VFMADD231PS Y7, Y7, Y1
+
+	// Dims 16..23
+	VPMOVSXBD   X5, Y8
+	VCVTDQ2PS   Y8, Y8
+	VFMSUB213PS 64(DI), Y13, Y8
+	VFMADD231PS Y8, Y8, Y2
+
+	// Dims 24..31
+	VPSRLDQ     $8, X5, X5
+	VPMOVSXBD   X5, Y9
+	VCVTDQ2PS   Y9, Y9
+	VFMSUB213PS 96(DI), Y13, Y9
+	VFMADD231PS Y9, Y9, Y3
+
+	ADDQ $16, SI
+	ADDQ $128, DI
+	SUBQ $32, CX
+	CMPQ CX, $32
+	JGE  l2_sq4_fast_avx2_loop32
+
+l2_sq4_fast_avx2_tail16:
+	CMPQ CX, $16
+	JL   l2_sq4_fast_avx2_tail8
+
+	VMOVQ       (SI), X4
+	VPSRLW      $4, X4, X5
+	VPUNPCKLBW  X5, X4, X4
+	VPAND       X14, X4, X4
+	VPSUBB      X15, X4, X4
+
+	VPMOVSXBD   X4, Y6
+	VPSRLDQ     $8, X4, X4
+	VPMOVSXBD   X4, Y7
+	VCVTDQ2PS   Y6, Y6
+	VCVTDQ2PS   Y7, Y7
+	VFMSUB213PS 0(DI), Y13, Y6
+	VFMSUB213PS 32(DI), Y13, Y7
+	VFMADD231PS Y6, Y6, Y0
+	VFMADD231PS Y7, Y7, Y1
+
+	ADDQ $8, SI
+	ADDQ $64, DI
+	SUBQ $16, CX
+
+l2_sq4_fast_avx2_tail8:
+	CMPQ CX, $8
+	JL   l2_sq4_fast_avx2_reduce
+
+	VMOVD       (SI), X4
+	VPSRLW      $4, X4, X5
+	VPUNPCKLBW  X5, X4, X4
+	VPAND       X14, X4, X4
+	VPSUBB      X15, X4, X4
+
+	VPMOVSXBD   X4, Y6
+	VCVTDQ2PS   Y6, Y6
+	VFMSUB213PS 0(DI), Y13, Y6
+	VFMADD231PS Y6, Y6, Y0
+
+l2_sq4_fast_avx2_reduce:
+	VADDPS       Y1, Y0, Y0
+	VADDPS       Y3, Y2, Y2
+	VADDPS       Y2, Y0, Y0
+	VCVTPS2PD    X0, Y1
+	VEXTRACTF128 $1, Y0, X0
+	VCVTPS2PD    X0, Y0
+	VADDPD       Y1, Y0, Y0
+	VEXTRACTF128 $1, Y0, X1
+	VADDPD       X1, X0, X0
+	VUNPCKHPD    X0, X0, X1
+	VADDSD       X1, X0, X0
+	VMOVSD       X0, ret+32(FP)
+	VZEROUPPER
+	RET
+
+// func l2SquaredSQ4Float32Batch4FastAVX2(c0, c1, c2, c3 *byte, s0, s1, s2, s3 float32, query *float32, n int, out *float64)
+// Precondition: CPU has AVX2+FMA3, n is a positive multiple of 8.
+TEXT ·l2SquaredSQ4Float32Batch4FastAVX2(SB), NOSPLIT, $0-72
+	MOVQ         c0+0(FP), R8
+	MOVQ         c1+8(FP), R9
+	MOVQ         c2+16(FP), R10
+	MOVQ         c3+24(FP), R11
+	VBROADCASTSS s0+32(FP), Y4
+	VBROADCASTSS s1+36(FP), Y5
+	VBROADCASTSS s2+40(FP), Y6
+	VBROADCASTSS s3+44(FP), Y7
+	MOVQ         query+48(FP), DI
+	MOVQ         n+56(FP), CX
+	MOVQ         out+64(FP), DX
+
+	VMOVDQU sq4L2FastLowNibbleMask<>(SB), X14
+	VMOVDQU sq4L2FastSevenMask<>(SB), X15
+	VXORPS  Y0, Y0, Y0
+	VXORPS  Y1, Y1, Y1
+	VXORPS  Y2, Y2, Y2
+	VXORPS  Y3, Y3, Y3
+
+	CMPQ CX, $16
+	JL   l2_sq4_b4_fast_avx2_tail8
+
+l2_sq4_b4_fast_avx2_loop16:
+	// Load 16 shared float32 query values once for all 4 rows.
+	VMOVUPS 0(DI), Y8
+	VMOVUPS 32(DI), Y9
+
+	// Row 0
+	VMOVQ       (R8), X10
+	VPSRLW      $4, X10, X11
+	VPUNPCKLBW  X11, X10, X10
+	VPAND       X14, X10, X10
+	VPSUBB      X15, X10, X10
+	VPMOVSXBD   X10, Y11
+	VPSRLDQ     $8, X10, X10
+	VPMOVSXBD   X10, Y10
+	VCVTDQ2PS   Y11, Y11
+	VCVTDQ2PS   Y10, Y10
+	VFMSUB213PS Y8, Y4, Y11
+	VFMSUB213PS Y9, Y4, Y10
+	VFMADD231PS Y11, Y11, Y0
+	VFMADD231PS Y10, Y10, Y0
+
+	// Row 1
+	VMOVQ       (R9), X10
+	VPSRLW      $4, X10, X11
+	VPUNPCKLBW  X11, X10, X10
+	VPAND       X14, X10, X10
+	VPSUBB      X15, X10, X10
+	VPMOVSXBD   X10, Y11
+	VPSRLDQ     $8, X10, X10
+	VPMOVSXBD   X10, Y10
+	VCVTDQ2PS   Y11, Y11
+	VCVTDQ2PS   Y10, Y10
+	VFMSUB213PS Y8, Y5, Y11
+	VFMSUB213PS Y9, Y5, Y10
+	VFMADD231PS Y11, Y11, Y1
+	VFMADD231PS Y10, Y10, Y1
+
+	// Row 2
+	VMOVQ       (R10), X10
+	VPSRLW      $4, X10, X11
+	VPUNPCKLBW  X11, X10, X10
+	VPAND       X14, X10, X10
+	VPSUBB      X15, X10, X10
+	VPMOVSXBD   X10, Y11
+	VPSRLDQ     $8, X10, X10
+	VPMOVSXBD   X10, Y10
+	VCVTDQ2PS   Y11, Y11
+	VCVTDQ2PS   Y10, Y10
+	VFMSUB213PS Y8, Y6, Y11
+	VFMSUB213PS Y9, Y6, Y10
+	VFMADD231PS Y11, Y11, Y2
+	VFMADD231PS Y10, Y10, Y2
+
+	// Row 3
+	VMOVQ       (R11), X10
+	VPSRLW      $4, X10, X11
+	VPUNPCKLBW  X11, X10, X10
+	VPAND       X14, X10, X10
+	VPSUBB      X15, X10, X10
+	VPMOVSXBD   X10, Y11
+	VPSRLDQ     $8, X10, X10
+	VPMOVSXBD   X10, Y10
+	VCVTDQ2PS   Y11, Y11
+	VCVTDQ2PS   Y10, Y10
+	VFMSUB213PS Y8, Y7, Y11
+	VFMSUB213PS Y9, Y7, Y10
+	VFMADD231PS Y11, Y11, Y3
+	VFMADD231PS Y10, Y10, Y3
+
+	ADDQ $8, R8
+	ADDQ $8, R9
+	ADDQ $8, R10
+	ADDQ $8, R11
+	ADDQ $64, DI
+	SUBQ $16, CX
+	CMPQ CX, $16
+	JGE  l2_sq4_b4_fast_avx2_loop16
+
+l2_sq4_b4_fast_avx2_tail8:
+	CMPQ CX, $8
+	JL   l2_sq4_b4_fast_avx2_reduce
+
+	VMOVUPS 0(DI), Y8
+
+	// Row 0
+	VMOVD       (R8), X10
+	VPSRLW      $4, X10, X11
+	VPUNPCKLBW  X11, X10, X10
+	VPAND       X14, X10, X10
+	VPSUBB      X15, X10, X10
+	VPMOVSXBD   X10, Y10
+	VCVTDQ2PS   Y10, Y10
+	VFMSUB213PS Y8, Y4, Y10
+	VFMADD231PS Y10, Y10, Y0
+
+	// Row 1
+	VMOVD       (R9), X10
+	VPSRLW      $4, X10, X11
+	VPUNPCKLBW  X11, X10, X10
+	VPAND       X14, X10, X10
+	VPSUBB      X15, X10, X10
+	VPMOVSXBD   X10, Y10
+	VCVTDQ2PS   Y10, Y10
+	VFMSUB213PS Y8, Y5, Y10
+	VFMADD231PS Y10, Y10, Y1
+
+	// Row 2
+	VMOVD       (R10), X10
+	VPSRLW      $4, X10, X11
+	VPUNPCKLBW  X11, X10, X10
+	VPAND       X14, X10, X10
+	VPSUBB      X15, X10, X10
+	VPMOVSXBD   X10, Y10
+	VCVTDQ2PS   Y10, Y10
+	VFMSUB213PS Y8, Y6, Y10
+	VFMADD231PS Y10, Y10, Y2
+
+	// Row 3
+	VMOVD       (R11), X10
+	VPSRLW      $4, X10, X11
+	VPUNPCKLBW  X11, X10, X10
+	VPAND       X14, X10, X10
+	VPSUBB      X15, X10, X10
+	VPMOVSXBD   X10, Y10
+	VCVTDQ2PS   Y10, Y10
+	VFMSUB213PS Y8, Y7, Y10
+	VFMADD231PS Y10, Y10, Y3
+
+l2_sq4_b4_fast_avx2_reduce:
+	// Reduce Y0 (8x float32) -> out[0] (float64)
+	VCVTPS2PD    X0, Y4
+	VEXTRACTF128 $1, Y0, X0
+	VCVTPS2PD    X0, Y0
+	VADDPD       Y4, Y0, Y0
+	VEXTRACTF128 $1, Y0, X4
+	VADDPD       X4, X0, X0
+	VUNPCKHPD    X0, X0, X4
+	VADDSD       X4, X0, X0
+	VMOVSD       X0, 0(DX)
+
+	// Reduce Y1 -> out[1]
+	VCVTPS2PD    X1, Y4
+	VEXTRACTF128 $1, Y1, X1
+	VCVTPS2PD    X1, Y1
+	VADDPD       Y4, Y1, Y1
+	VEXTRACTF128 $1, Y1, X4
+	VADDPD       X4, X1, X1
+	VUNPCKHPD    X1, X1, X4
+	VADDSD       X4, X1, X1
+	VMOVSD       X1, 8(DX)
+
+	// Reduce Y2 -> out[2]
+	VCVTPS2PD    X2, Y4
+	VEXTRACTF128 $1, Y2, X2
+	VCVTPS2PD    X2, Y2
+	VADDPD       Y4, Y2, Y2
+	VEXTRACTF128 $1, Y2, X4
+	VADDPD       X4, X2, X2
+	VUNPCKHPD    X2, X2, X4
+	VADDSD       X4, X2, X2
+	VMOVSD       X2, 16(DX)
+
+	// Reduce Y3 -> out[3]
+	VCVTPS2PD    X3, Y4
+	VEXTRACTF128 $1, Y3, X3
+	VCVTPS2PD    X3, Y3
+	VADDPD       Y4, Y3, Y3
+	VEXTRACTF128 $1, Y3, X4
+	VADDPD       X4, X3, X3
+	VUNPCKHPD    X3, X3, X4
+	VADDSD       X4, X3, X3
+	VMOVSD       X3, 24(DX)
+
+	VZEROUPPER
+	RET

@@ -2811,7 +2811,7 @@ func (s *columnVectorGraphSQ4QuantizedScorer) scaleAt(ordinal int) float64 {
 func (s *columnVectorGraphSQ4QuantizedScorer) scoreSingleRow(row []byte, scale float64) (float64, bool) {
 	var score float64
 	if s.metric == VectorMetricL2 {
-		score = -vectorops.L2SquaredSQ4Float32(row, s.dims, scale, s.query)
+		score = -vectorops.L2SquaredSQ4Float32Fast(row, s.dims, scale, s.query)
 	} else {
 		rawDot := vectorops.DotSQ4Int8Query(row, s.queryInt8, s.dims) - s.qBias
 		score = float64(rawDot) * s.qScale * scale
@@ -2825,7 +2825,7 @@ func (s *columnVectorGraphSQ4QuantizedScorer) scoreSingleRow(row []byte, scale f
 func (s *columnVectorGraphSQ4QuantizedScorer) scoreBatch4Rows(r0, r1, r2, r3 []byte, s0, s1, s2, s3 float64) ([4]float64, bool) {
 	var out [4]float64
 	if s.metric == VectorMetricL2 {
-		d := vectorops.L2SquaredSQ4Float32Batch4(r0, r1, r2, r3, s.dims, s0, s1, s2, s3, s.query)
+		d := vectorops.L2SquaredSQ4Float32Batch4Fast(r0, r1, r2, r3, s.dims, s0, s1, s2, s3, s.query)
 		out = [4]float64{-d[0], -d[1], -d[2], -d[3]}
 	} else {
 		dots := vectorops.DotSQ4Int8QueryBatch4(r0, r1, r2, r3, s.queryInt8, s.dims)

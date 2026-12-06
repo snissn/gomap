@@ -453,3 +453,118 @@ func TestSQ4OnlineDeltaAndCompaction6529(t *testing.T) {
 		})
 	}
 }
+
+func TestSQ4L2FastPathRecallParityAndZeroAllocs(t *testing.T) {
+	const (
+		dims = 128
+		rows = 240
+		topK = 10
+	)
+	qDefs := []QuantizedVectorIndexDefinition{
+		{Name: "q_sq4", Codec: QuantizedVectorCodecSQ4, Version: 1},
+	}
+	docs, queries := makeMetricParityDataset(dims, rows, true)
+	dir := t.TempDir()
+	db, col, def := openHalfPrecisionTestCollection6501(t, dir, VectorMetricL2, dims, qDefs, docs, false)
+	defer func() { _ = db.Close() }()
+
+	// Verify high Recall@10 for L2 quantized-only and quantized-rerank modes.
+	var recallOnly, recallRerank float64
+	var buf VectorIndexSearchBuffer
+	for qi, q := range queries {
+		gt := groundTruthTopK(VectorMetricL2, docs, q, topK, "")
+		respOnly, err := col.SearchVectorIndexWithBuffer(VectorIndexSearchOptions{
+			IndexName:          def.Name,
+			Query:              q,
+			TopK:               topK,
+			EfSearch:           128,
+			QueryMode:          VectorIndexQueryModeQuantizedOnly,
+			QuantizedIndexName: "q_sq4",
+		}, &buf)
+		if err != nil {
+			t.Fatalf("L2 quantized_only q=%d: %v", qi, err)
+		}
+		recallOnly += recallAtK(respOnly.Results, gt)
+
+		respRerank, err := col.SearchVectorIndexWithBuffer(VectorIndexSearchOptions{
+			IndexName:                 def.Name,
+			Query:                     q,
+			TopK:                      topK,
+			EfSearch:                  128,
+			QueryMode:                 VectorIndexQueryModeQuantizedRerank,
+			QuantizedIndexName:        "q_sq4",
+			QuantizedRerankCandidates: 48,
+		}, &buf)
+		if err != nil {
+			t.Fatalf("L2 quantized_rerank q=%d: %v", qi, err)
+		}
+		recallRerank += recallAtK(respRerank.Results, gt)
+	}
+	avgOnly := recallOnly / float64(len(queries))
+	avgRerank := recallRerank / float64(len(queries))
+	t.Logf("L2 SQ4 dims=%d avg Recall@%d: quantized_only=%.4f quantized_rerank=%.4f", dims, topK, avgOnly, avgRerank)
+	if avgOnly < 0.85 {
+		t.Fatalf("L2 quantized_only Recall@%d = %.4f < 0.85", topK, avgOnly)
+	}
+	if avgRerank < 0.98 {
+		t.Fatalf("L2 quantized_rerank Recall@%d = %.4f < 0.98", topK, avgRerank)
+	}
+
+	// Verify 0-alloc steady-state L2 SQ4 search with buffer reuse.
+	opts := VectorIndexSearchOptions{
+		IndexName:          def.Name,
+		Query:              queries[0],
+		TopK:               topK,
+		EfSearch:           64,
+		QueryMode:          VectorIndexQueryModeQuantizedOnly,
+		QuantizedIndexName: "q_sq4",
+	}
+	// Warm up buffer.
+	if _, err := col.SearchVectorIndexWithBuffer(opts, &buf); err != nil {
+		t.Fatalf("warmup search: %v", err)
+	}
+	allocs := testing.AllocsPerRun(50, func() {
+		if _, err := col.SearchVectorIndexWithBuffer(opts, &buf); err != nil {
+			t.Fatalf("search: %v", err)
+		}
+	})
+	if allocs > 0 {
+		t.Fatalf("steady-state L2 SQ4 SearchVectorIndexWithBuffer allocs/op=%v want 0", allocs)
+	}
+}
+
+func BenchmarkSQ4L2HNSWSearch(b *testing.B) {
+	const (
+		dims = 768
+		rows = 1000
+		topK = 10
+	)
+	qDefs := []QuantizedVectorIndexDefinition{
+		{Name: "q_sq4", Codec: QuantizedVectorCodecSQ4, Version: 1},
+	}
+	docs, queries := makeMetricParityDataset(dims, rows, true)
+	dir := b.TempDir()
+	db, col, def := openHalfPrecisionTestCollection6501ForBench(b, dir, VectorMetricL2, dims, qDefs, docs)
+	defer func() { _ = db.Close() }()
+
+	var buf VectorIndexSearchBuffer
+	opts := VectorIndexSearchOptions{
+		IndexName:          def.Name,
+		Query:              queries[0],
+		TopK:               topK,
+		EfSearch:           64,
+		QueryMode:          VectorIndexQueryModeQuantizedOnly,
+		QuantizedIndexName: "q_sq4",
+	}
+	if _, err := col.SearchVectorIndexWithBuffer(opts, &buf); err != nil {
+		b.Fatalf("warmup: %v", err)
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		opts.Query = queries[i%len(queries)]
+		if _, err := col.SearchVectorIndexWithBuffer(opts, &buf); err != nil {
+			b.Fatalf("search: %v", err)
+		}
+	}
+}
