@@ -16,6 +16,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/snissn/gomap/TreeDB/internal/crc"
 	"github.com/zeebo/xxh3"
 )
 
@@ -29,8 +30,6 @@ const (
 	queryReadyBasePartEntryBytes   = 144
 	queryReadyBasePayloadAlignment = 4096
 )
-
-var queryReadyBaseCRCTable = crc32.MakeTable(crc32.Castagnoli)
 
 // queryReadyBasePartChecksum computes the 128-bit XXH3 integrity digest stored
 // in the first 16 bytes of a 32-byte QRBG v5 checksum field (with bytes [16:32]
@@ -242,7 +241,7 @@ func BuildQueryReadyBaseGeneration(identity QueryReadyBaseIdentity, inputs []Que
 				copy(dst, result.Bytes)
 				copy(dst[gdOffset:], globalDictBytes)
 			}
-			gdCRC := crc32.Checksum(globalDictBytes, queryReadyBaseCRCTable)
+			gdCRC := crc.ChecksumCastagnoli(globalDictBytes)
 			binary.LittleEndian.PutUint64(dst[72:80], uint64(len(dst)))
 			binary.LittleEndian.PutUint64(dst[80:88], uint64(gdOffset))
 			binary.LittleEndian.PutUint64(dst[88:96], uint64(len(globalDictBytes)))
@@ -696,7 +695,7 @@ func (p *QueryReadyBaseStreamingPlan) Emit(load func(int) (QueryReadyBasePartInp
 			copy(grown[gdOffset:], globalDictBytes)
 			out = grown
 		}
-		gdCRC := crc32.Checksum(globalDictBytes, queryReadyBaseCRCTable)
+		gdCRC := crc.ChecksumCastagnoli(globalDictBytes)
 		binary.LittleEndian.PutUint64(out[72:80], uint64(len(out)))
 		binary.LittleEndian.PutUint64(out[80:88], uint64(gdOffset))
 		binary.LittleEndian.PutUint64(out[88:96], uint64(len(globalDictBytes)))
@@ -704,7 +703,7 @@ func (p *QueryReadyBaseStreamingPlan) Emit(load func(int) (QueryReadyBasePartInp
 		clear(out[100:128])
 	}
 	table := out[queryReadyBaseHeaderBytes : queryReadyBaseHeaderBytes+len(p.parts)*queryReadyBasePartEntryBytes]
-	binary.LittleEndian.PutUint32(out[56:60], crc32.Checksum(table, queryReadyBaseCRCTable))
+	binary.LittleEndian.PutUint32(out[56:60], crc.ChecksumCastagnoli(table))
 	binary.LittleEndian.PutUint32(out[52:56], queryReadyBaseHeaderChecksum(out[:queryReadyBaseHeaderBytes]))
 	return QueryReadyBaseBuildResult{Bytes: out, Dependencies: dependencies, Stats: QueryReadyBaseBuildStats{Parts: len(p.parts), Rows: rows, InputBytes: inputBytes, OutputBytes: int64(len(out)), PeakEncodedBufferBytes: int64(len(out)), BytesCopied: inputBytes + executionBytes, BytesHashed: inputBytes + executionBytes, BytesChecksummed: int64(len(table) + queryReadyBaseHeaderBytes), ExecutionBytes: executionBytes, ExecutionColumns: executionColumns, ValidationTime: p.validationTime, BuildTime: time.Since(started) + p.validationTime}}, nil
 }
@@ -909,7 +908,7 @@ func (p *QueryReadyBaseStreamingPlan) EmitToReadWriterAt(rw interface {
 	}
 
 	table := headerAndTable[queryReadyBaseHeaderBytes:headerAndTableLen]
-	binary.LittleEndian.PutUint32(headerAndTable[56:60], crc32.Checksum(table, queryReadyBaseCRCTable))
+	binary.LittleEndian.PutUint32(headerAndTable[56:60], crc.ChecksumCastagnoli(table))
 	binary.LittleEndian.PutUint32(headerAndTable[52:56], queryReadyBaseHeaderChecksum(headerAndTable[:queryReadyBaseHeaderBytes]))
 	if err := writeAllAt(rw, headerAndTable, 0); err != nil {
 		return QueryReadyBaseBuildResult{}, err
@@ -1246,7 +1245,7 @@ func encodeQueryReadyBaseGeneration(identity QueryReadyBaseIdentity, plan queryR
 		executionColumns += parts[i].executionColumns
 	}
 	table := out[queryReadyBaseHeaderBytes : queryReadyBaseHeaderBytes+tableBytes]
-	binary.LittleEndian.PutUint32(out[56:60], crc32.Checksum(table, queryReadyBaseCRCTable))
+	binary.LittleEndian.PutUint32(out[56:60], crc.ChecksumCastagnoli(table))
 	binary.LittleEndian.PutUint32(out[52:56], queryReadyBaseHeaderChecksum(out[:queryReadyBaseHeaderBytes]))
 	return QueryReadyBaseBuildResult{
 		Bytes:        out,
@@ -1388,7 +1387,7 @@ func openQueryReadyBaseGeneration(data []byte, expected QueryReadyBaseIdentity, 
 		return nil, fmt.Errorf("typedcolumn: query-ready base part table bytes=%d exceed image bytes=%d", tableEnd, len(data))
 	}
 	table := data[queryReadyBaseHeaderBytes:tableEnd]
-	if got, want := crc32.Checksum(table, queryReadyBaseCRCTable), binary.LittleEndian.Uint32(data[56:60]); got != want {
+	if got, want := crc.ChecksumCastagnoli(table), binary.LittleEndian.Uint32(data[56:60]); got != want {
 		return nil, fmt.Errorf("typedcolumn: query-ready base table checksum=%08x want %08x", got, want)
 	}
 	payloadOffset64 := binary.LittleEndian.Uint64(data[64:72])
@@ -1803,7 +1802,7 @@ func queryReadyBaseHeaderChecksum(header []byte) uint32 {
 	for i := 52; i < 56; i++ {
 		copyHeader[i] = 0
 	}
-	return crc32.Checksum(copyHeader, queryReadyBaseCRCTable)
+	return crc.ChecksumCastagnoli(copyHeader)
 }
 
 func gf2MatrixTimes(mat *[32]uint32, vec uint32) uint32 {
@@ -1825,7 +1824,7 @@ func gf2MatrixSquare(square, mat *[32]uint32) {
 
 // crc32cCombine combines two Castagnoli CRC-32C checksums crc1 = CRC(a) and
 // crc2 = CRC(b) (where len(b) == len2) into CRC(a || b) using GF(2) matrix
-// squaring. It is bit-exact with crc32.Checksum(append(a, b...), queryReadyBaseCRCTable).
+// squaring. It is bit-exact with crc.ChecksumCastagnoli(append(a, b...)).
 func crc32cCombine(crc1, crc2 uint32, len2 int64) uint32 {
 	if len2 <= 0 {
 		return crc1
@@ -1870,14 +1869,14 @@ func crc32cCombine(crc1, crc2 uint32, len2 int64) uint32 {
 // checksums in order via crc32cCombine.
 func parallelCRC32C(data []byte, workers int) uint32 {
 	if len(data) < 4<<20 || workers <= 1 {
-		return crc32.Checksum(data, queryReadyBaseCRCTable)
+		return crc.ChecksumCastagnoli(data)
 	}
 	chunks := workers
 	if maxChunks := len(data) / (1 << 20); chunks > maxChunks {
 		chunks = maxChunks
 	}
 	if chunks <= 1 {
-		return crc32.Checksum(data, queryReadyBaseCRCTable)
+		return crc.ChecksumCastagnoli(data)
 	}
 	chunkSize := len(data) / chunks
 	crcs := make([]uint32, chunks)
@@ -1898,10 +1897,10 @@ func parallelCRC32C(data []byte, workers int) uint32 {
 		chunk := data[start:end]
 		go func() {
 			defer wg.Done()
-			crcs[idx] = crc32.Checksum(chunk, queryReadyBaseCRCTable)
+			crcs[idx] = crc.ChecksumCastagnoli(chunk)
 		}()
 	}
-	crcs[0] = crc32.Checksum(data[:chunkSize], queryReadyBaseCRCTable)
+	crcs[0] = crc.ChecksumCastagnoli(data[:chunkSize])
 	wg.Wait()
 	combined := crcs[0]
 	for i := 1; i < chunks; i++ {
