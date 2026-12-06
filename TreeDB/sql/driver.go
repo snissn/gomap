@@ -308,7 +308,7 @@ type sqlConn struct {
 	stagedTemplateJSON        map[string]map[string][]byte
 	txDDLUnlock               func()
 	tempMu                    sync.Mutex
-	tempTables                map[string]struct{}
+	tempTables                map[string]uint64
 }
 
 var (
@@ -340,12 +340,15 @@ func (c *sqlConn) PrepareContext(ctx context.Context, queryStr string) (driver.S
 	}, nil
 }
 
-func (c *sqlConn) trackTempTable(name string) {
+func (c *sqlConn) trackTempTable(name string, ownerToken uint64) {
+	if ownerToken == 0 {
+		return
+	}
 	c.tempMu.Lock()
 	if c.tempTables == nil {
-		c.tempTables = make(map[string]struct{})
+		c.tempTables = make(map[string]uint64)
 	}
-	c.tempTables[name] = struct{}{}
+	c.tempTables[name] = ownerToken
 	c.tempMu.Unlock()
 }
 
@@ -361,9 +364,13 @@ func (c *sqlConn) dropTempTables() error {
 		c.tempMu.Unlock()
 		return nil
 	}
-	names := make([]string, 0, len(c.tempTables))
-	for name := range c.tempTables {
-		names = append(names, name)
+	type ownedTemp struct {
+		name  string
+		token uint64
+	}
+	tracked := make([]ownedTemp, 0, len(c.tempTables))
+	for name, token := range c.tempTables {
+		tracked = append(tracked, ownedTemp{name: name, token: token})
 	}
 	clear(c.tempTables)
 	c.tempMu.Unlock()
@@ -372,16 +379,24 @@ func (c *sqlConn) dropTempTables() error {
 		return nil
 	}
 	var firstErr error
-	for _, name := range names {
-		err := ExecDropTable(context.Background(), c.connector.mgr, &DropTableStmt{
-			Name:     name,
-			IfExists: true,
-		})
+	for _, item := range tracked {
+		err := execDropOwnedTempTable(context.Background(), c.connector.mgr, item.name, item.token)
 		if err != nil && firstErr == nil {
 			firstErr = err
 		}
 	}
 	return firstErr
+}
+
+func appendExplainAnalyzeNotes(plan query.ExplainPlan, opts *ExplainOptions, rowCount int, elapsed time.Duration) query.ExplainPlan {
+	notes := make([]string, len(plan.Notes), len(plan.Notes)+2)
+	copy(notes, plan.Notes)
+	notes = append(notes, fmt.Sprintf("analyze: rows=%d", rowCount))
+	if opts == nil || opts.Timing == nil || *opts.Timing {
+		notes = append(notes, fmt.Sprintf("actual_time=%s", elapsed))
+	}
+	plan.Notes = notes
+	return plan
 }
 
 func (c *sqlConn) Close() error {
@@ -630,14 +645,7 @@ func (c *sqlConn) execQueryAST(ctx context.Context, stmt Stmt, args []driver.Nam
 					rowCount = len(res.Rows)
 				}
 			}
-			elapsed := time.Since(start)
-			notes := make([]string, len(plan.Notes), len(plan.Notes)+2)
-			copy(notes, plan.Notes)
-			notes = append(notes, fmt.Sprintf("analyze: rows=%d", rowCount))
-			if sel.ExplainOpts.Timing == nil || *sel.ExplainOpts.Timing {
-				notes = append(notes, fmt.Sprintf("actual_time=%s", elapsed))
-			}
-			plan.Notes = notes
+			plan = appendExplainAnalyzeNotes(plan, sel.ExplainOpts, rowCount, time.Since(start))
 		}
 		return &explainRows{plan: plan}, nil
 	}
@@ -689,12 +697,12 @@ func (c *sqlConn) execDMLAST(ctx context.Context, stmt Stmt, args []driver.Named
 		return driver.RowsAffected(n), nil
 
 	case *CreateTableStmt:
-		var created bool
-		if err := execCreateTable(ctx, c.connector.mgr, s, &created); err != nil {
+		var tempOwner uint64
+		if err := execCreateTable(ctx, c.connector.mgr, s, &tempOwner); err != nil {
 			return nil, err
 		}
-		if created && s.Temporary {
-			c.trackTempTable(s.Name)
+		if tempOwner != 0 {
+			c.trackTempTable(s.Name, tempOwner)
 		}
 		return driver.RowsAffected(0), nil
 

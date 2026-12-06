@@ -12,6 +12,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 	"unsafe"
 
 	"github.com/snissn/gomap/TreeDB/collections"
@@ -326,7 +327,7 @@ func execExtendedSelect(
 	params []ParamValue,
 	opts query.QueryOptions,
 ) (driver.Rows, error) {
-	if stmt.Explain {
+	if stmt.Explain && (stmt.ExplainOpts == nil || !stmt.ExplainOpts.Analyze) {
 		plan := query.ExplainPlan{
 			Engine: collections.EngineDefault,
 			Route:  "sql_extended",
@@ -334,6 +335,7 @@ func execExtendedSelect(
 		}
 		return &explainRows{plan: plan}, nil
 	}
+	start := time.Now()
 	qParams := make([]query.Value, len(params))
 	for i, p := range params {
 		if p.IsVec {
@@ -355,6 +357,15 @@ func execExtendedSelect(
 	tbl, err := ec.evalSelect(stmt, nil)
 	if err != nil {
 		return nil, err
+	}
+	if stmt.Explain {
+		plan := query.ExplainPlan{
+			Engine: collections.EngineDefault,
+			Route:  "sql_extended",
+			Notes:  []string{"executed via TreeDB/sql extended executor (CTE/subquery/window/view/outer-join)"},
+		}
+		plan = appendExplainAnalyzeNotes(plan, stmt.ExplainOpts, len(tbl.rows), time.Since(start))
+		return &explainRows{plan: plan}, nil
 	}
 	return &memTableRows{cols: tbl.columns, rows: tbl.rows}, nil
 }

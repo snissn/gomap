@@ -493,3 +493,181 @@ func TestCreateTempTableConcurrentConnections(t *testing.T) {
 		}
 	}
 }
+
+func TestCreateTempTableCrossConnOwnershipSafety(t *testing.T) {
+	mgr, cleanup := openTestManager(t)
+	defer cleanup()
+
+	db := stdsql.OpenDB(tdbsql.NewConnector(mgr))
+	defer db.Close()
+	db.SetMaxIdleConns(0)
+
+	ctx := context.Background()
+
+	// Scenario 1: Conn A creates temp table, Conn B drops it and recreates as permanent.
+	// Closing Conn A must NOT drop Conn B's permanent table.
+	connA, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatalf("db.Conn A: %v", err)
+	}
+	connB, err := db.Conn(ctx)
+	if err != nil {
+		_ = connA.Close()
+		t.Fatalf("db.Conn B: %v", err)
+	}
+
+	if _, err := connA.ExecContext(ctx, `CREATE TEMP TABLE cross_t (id INT PRIMARY KEY, v TEXT)`); err != nil {
+		t.Fatalf("connA CREATE TEMP TABLE: %v", err)
+	}
+	if _, err := connB.ExecContext(ctx, `DROP TABLE cross_t`); err != nil {
+		t.Fatalf("connB DROP TABLE: %v", err)
+	}
+	if _, err := connB.ExecContext(ctx, `CREATE TABLE cross_t (id INT PRIMARY KEY, v TEXT)`); err != nil {
+		t.Fatalf("connB CREATE permanent TABLE: %v", err)
+	}
+	if _, err := connB.ExecContext(ctx, `INSERT INTO cross_t (id, v) VALUES (1, 'permanent')`); err != nil {
+		t.Fatalf("connB INSERT: %v", err)
+	}
+
+	if err := connA.Close(); err != nil {
+		t.Fatalf("connA.Close: %v", err)
+	}
+
+	var got string
+	if err := connB.QueryRowContext(ctx, `SELECT v FROM cross_t WHERE id = 1`).Scan(&got); err != nil {
+		t.Fatalf("permanent cross_t should survive connA.Close: %v", err)
+	}
+	if got != "permanent" {
+		t.Fatalf("cross_t v = %q, want %q", got, "permanent")
+	}
+	if err := connB.Close(); err != nil {
+		t.Fatalf("connB.Close: %v", err)
+	}
+
+	// Scenario 2: Conn C creates temp table, Conn D drops it and creates its own temp table
+	// with the same name. Closing C must NOT drop D's temp table; closing D MUST drop it.
+	connC, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatalf("db.Conn C: %v", err)
+	}
+	connD, err := db.Conn(ctx)
+	if err != nil {
+		_ = connC.Close()
+		t.Fatalf("db.Conn D: %v", err)
+	}
+	if _, err := connC.ExecContext(ctx, `CREATE TEMP TABLE cross_t2 (id INT PRIMARY KEY)`); err != nil {
+		t.Fatalf("connC CREATE TEMP TABLE: %v", err)
+	}
+	if _, err := connD.ExecContext(ctx, `DROP TABLE cross_t2`); err != nil {
+		t.Fatalf("connD DROP TABLE: %v", err)
+	}
+	if _, err := connD.ExecContext(ctx, `CREATE TEMP TABLE cross_t2 (id INT PRIMARY KEY)`); err != nil {
+		t.Fatalf("connD CREATE TEMP TABLE: %v", err)
+	}
+	if _, err := connD.ExecContext(ctx, `INSERT INTO cross_t2 (id) VALUES (99)`); err != nil {
+		t.Fatalf("connD INSERT: %v", err)
+	}
+
+	if err := connC.Close(); err != nil {
+		t.Fatalf("connC.Close: %v", err)
+	}
+
+	var gotID int
+	if err := connD.QueryRowContext(ctx, `SELECT id FROM cross_t2 WHERE id = 99`).Scan(&gotID); err != nil {
+		t.Fatalf("connD temp table cross_t2 should survive connC.Close: %v", err)
+	}
+	if gotID != 99 {
+		t.Fatalf("cross_t2 id = %d, want 99", gotID)
+	}
+
+	if err := connD.Close(); err != nil {
+		t.Fatalf("connD.Close: %v", err)
+	}
+	if _, err := db.QueryContext(ctx, `SELECT * FROM cross_t2`); err == nil {
+		t.Fatalf("expected connD temp table cross_t2 to be dropped after connD.Close")
+	}
+}
+
+func TestExplainAnalyzeExtendedExecutor(t *testing.T) {
+	mgr, cleanup := openTestManager(t)
+	defer cleanup()
+
+	db := stdsql.OpenDB(tdbsql.NewConnector(mgr))
+	defer db.Close()
+
+	if _, err := db.Exec(`CREATE TABLE exp_ext (id INT PRIMARY KEY, val TEXT)`); err != nil {
+		t.Fatalf("CREATE TABLE: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO exp_ext (id, val) VALUES (1, 'a'), (2, 'b'), (3, 'c')`); err != nil {
+		t.Fatalf("INSERT: %v", err)
+	}
+
+	var engine, route, idxs, preds, notes string
+	if err := db.QueryRow(`EXPLAIN ANALYZE WITH sub AS (SELECT id, val FROM exp_ext WHERE id >= 2) SELECT id FROM sub`).Scan(&engine, &route, &idxs, &preds, &notes); err != nil {
+		t.Fatalf("EXPLAIN ANALYZE WITH: %v", err)
+	}
+	if route != "sql_extended" {
+		t.Fatalf("route = %q, want sql_extended", route)
+	}
+	if !strings.Contains(notes, "analyze: rows=2") || !strings.Contains(notes, "actual_time=") {
+		t.Fatalf("EXPLAIN ANALYZE WITH notes = %q, want analyze: rows=2 and actual_time=", notes)
+	}
+
+	if err := db.QueryRow(`EXPLAIN (ANALYZE, TIMING OFF) WITH sub AS (SELECT id, val FROM exp_ext WHERE id >= 2) SELECT id FROM sub`).Scan(&engine, &route, &idxs, &preds, &notes); err != nil {
+		t.Fatalf("EXPLAIN (ANALYZE, TIMING OFF) WITH: %v", err)
+	}
+	if !strings.Contains(notes, "analyze: rows=2") {
+		t.Fatalf("EXPLAIN (ANALYZE, TIMING OFF) WITH notes = %q, want analyze: rows=2", notes)
+	}
+	if strings.Contains(notes, "actual_time=") {
+		t.Fatalf("TIMING OFF should omit actual_time, got %q", notes)
+	}
+}
+
+func TestExplainAnalyzeInTransaction(t *testing.T) {
+	mgr, cleanup := openTestManager(t)
+	defer cleanup()
+
+	db := stdsql.OpenDB(tdbsql.NewConnector(mgr))
+	defer db.Close()
+
+	if _, err := db.Exec(`CREATE TABLE exp_tx ENGINE = document WITH (document_format = 'json')`); err != nil {
+		t.Fatalf("CREATE TABLE: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO exp_tx (_id, val) VALUES ('1', 'a'), ('2', 'b')`); err != nil {
+		t.Fatalf("INSERT: %v", err)
+	}
+
+	ctx := context.Background()
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatalf("BeginTx: %v", err)
+	}
+	defer tx.Rollback()
+
+	if _, err := tx.ExecContext(ctx, `INSERT INTO exp_tx (_id, val) VALUES ('3', 'uncommitted')`); err != nil {
+		t.Fatalf("tx INSERT: %v", err)
+	}
+
+	var engine, route, idxs, preds, notes string
+	if err := tx.QueryRowContext(ctx, `EXPLAIN ANALYZE SELECT _id, val FROM exp_tx`).Scan(&engine, &route, &idxs, &preds, &notes); err != nil {
+		t.Fatalf("tx EXPLAIN ANALYZE: %v", err)
+	}
+	if !strings.Contains(notes, "analyze: rows=3") || !strings.Contains(notes, "actual_time=") {
+		t.Fatalf("tx EXPLAIN ANALYZE notes = %q, want analyze: rows=3 (including uncommitted row) and actual_time=", notes)
+	}
+
+	if err := tx.QueryRowContext(ctx, `EXPLAIN (ANALYZE, TIMING OFF) SELECT _id, val FROM exp_tx`).Scan(&engine, &route, &idxs, &preds, &notes); err != nil {
+		t.Fatalf("tx EXPLAIN (ANALYZE, TIMING OFF): %v", err)
+	}
+	if !strings.Contains(notes, "analyze: rows=3") {
+		t.Fatalf("tx EXPLAIN (ANALYZE, TIMING OFF) notes = %q, want analyze: rows=3", notes)
+	}
+	if strings.Contains(notes, "actual_time=") {
+		t.Fatalf("TIMING OFF in tx should omit actual_time, got %q", notes)
+	}
+
+	if err := tx.Commit(); err != nil {
+		t.Fatalf("Commit: %v", err)
+	}
+}
