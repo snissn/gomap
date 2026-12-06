@@ -387,20 +387,18 @@ func TestHybridRemoteReadWrite_OpenWriteReopenWALReplayAndFileIDFloor(t *testing
 		}
 	}
 
-	// 2. RemoteColumnAssets remains fail-closed even with AllowHybridRemoteReadWrite == true (until O-2b).
+	// 2. RemoteColumnAssets fails closed when AllowHybridRemoteReadWrite == false.
 	{
-		segs, _ := makeCapturedRemoteSegs(captured)
 		opts := OptionsFor(ProfileDurable, dstDir)
 		opts.ReadOnly = false
-		opts.ValueLog.RemoteSegments = segs
-		opts.ValueLog.AllowHybridRemoteReadWrite = true
+		opts.ValueLog.AllowHybridRemoteReadWrite = false
 		opts.RemoteColumnAssets = []RemoteColumnAsset{{
 			Path:   "column_assets/ns/assets/segments/segment-000001.tca",
 			Size:   4,
 			Reader: bytes.NewReader([]byte("test")),
 		}}
 		if _, err := Open(opts); err == nil {
-			t.Fatal("expected RW Open with RemoteColumnAssets to remain fail-closed")
+			t.Fatal("expected RW Open with RemoteColumnAssets and AllowHybridRemoteReadWrite=false to fail closed")
 		}
 	}
 
@@ -703,6 +701,67 @@ func TestHybridRemoteReadWrite_MaintenanceSkipsRemoteSegmentsAndZeroActionableDe
 		t.Fatalf("Close: %v", err)
 	}
 	rw = nil
+}
+
+func TestHybridRemoteReadWrite_ExplicitRemoteOnlySourceFileIDsRewriteIsNoOp(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("durable-root snapshot rebind requires POSIX durable rename and removal namespaces")
+	}
+	dstDir, captured, _ := buildRemoteIndexOnlyFixture(t, 32)
+	var remoteValFileID uint32
+	for _, c := range captured {
+		if strings.HasPrefix(c.path, "value_vlog/") {
+			fid, ok := ParseValueLogSegmentFileID(c.path)
+			if ok {
+				remoteValFileID = fid
+				break
+			}
+		}
+	}
+	if remoteValFileID == 0 {
+		t.Fatal("expected at least one remote value_vlog segment")
+	}
+
+	segs, _ := makeCapturedRemoteSegs(captured)
+	opts := OptionsFor(ProfileDurable, dstDir)
+	opts.ReadOnly = false
+	opts.IndexOuterLeavesInValueLog = true
+	opts.ValueLog.PointerThreshold = 64
+	opts.ValueLog.RemoteSegments = segs
+	opts.ValueLog.AllowHybridRemoteReadWrite = true
+
+	rw, err := Open(opts)
+	if err != nil {
+		t.Fatalf("Hybrid RW Open: %v", err)
+	}
+	defer func() { _ = rw.Close() }()
+
+	// Write local mutable values so local value_vlog segments exist.
+	b := rw.NewBatch()
+	for i := 0; i < 16; i++ {
+		if err := b.Set([]byte(fmt.Sprintf("local-hot-%02d", i)), bytes.Repeat([]byte("local-mutable-"), 16)); err != nil {
+			t.Fatalf("Set local hot: %v", err)
+		}
+	}
+	if err := b.WriteSync(); err != nil {
+		t.Fatalf("WriteSync: %v", err)
+	}
+	_ = b.Close()
+	if err := rw.Checkpoint(); err != nil {
+		t.Fatalf("Checkpoint: %v", err)
+	}
+
+	// Explicitly requesting ONLY the immutable remote FileID must be a no-op
+	// and must NOT fall back to rewriting local mutable segments.
+	rwStats, err := rw.ValueLogRewriteOnline(context.Background(), db.ValueLogRewriteOnlineOptions{
+		SourceFileIDs: []uint32{remoteValFileID},
+	})
+	if err != nil {
+		t.Fatalf("ValueLogRewriteOnline(remote-only SourceFileIDs): %v", err)
+	}
+	if rwStats.RecordsCopied != 0 || rwStats.SourceSegmentsRequested != 0 || rwStats.SegmentsAfter != rwStats.SegmentsBefore {
+		t.Fatalf("expected remote-only SourceFileIDs rewrite to be a no-op, got %+v", rwStats)
+	}
 }
 
 func TestHybridRemoteReadWrite_PendingWALReplayAndStandaloneLeafLogRespectRemoteFloor(t *testing.T) {

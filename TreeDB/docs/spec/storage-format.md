@@ -5877,23 +5877,30 @@ alignments cannot alias or poison cached bytes:
 ## Hybrid Cold-Remote / Hot-Local Read-Write Mode (`AllowHybridRemoteReadWrite`)
 
 When `Options.ReadOnly` is `false`, mounting `Options.ValueLog.RemoteSegments`
-is rejected fail-closed unless `Options.ValueLog.AllowHybridRemoteReadWrite` is
-explicitly set to `true` (`Options.RemoteColumnAssets` remains rejected on
-read-write opens).
+or `Options.RemoteColumnAssets` is rejected fail-closed unless
+`Options.ValueLog.AllowHybridRemoteReadWrite` is explicitly set to `true`.
 
 - **Pre-WAL-replay remote wiring:** Mounted `RemoteSegments` (`value_vlog/*.log`
-  and `leaf_vlog/*.log`) are registered on `valuelog.Manager` before command-WAL
-  or primary-capsule recovery replay runs, so WAL replay and durable-root
-  selection resolve cold remote pointers deterministically across reopens.
-- **Persistent per-lane `FileID` allocation floor:** For every lane with mounted
-  remote segments, local segment allocation advances strictly past the maximum
-  remote sequence in that lane (`valuelog.EncodeFileID(lane, seq)`). Mounting a
-  remote segment whose sequence equals `maxSegmentSeq` (`(1<<23)-1`) fails
-  closed with `valuelog.ErrSegmentIDRange` so new local segments can never
-  collide with remote `FileID`s.
+  and `leaf_vlog/*.log`) and `RemoteColumnAssets` (`column_assets/**/*.tca`) are
+  registered before command-WAL or primary-capsule recovery replay runs, so WAL
+  replay, typed-column reads, and durable-root selection resolve cold remote
+  pointers deterministically across reopens.
+- **Persistent per-lane `FileID` and per-namespace `.tca` allocation floors:**
+  For every value-log/leaf-log lane with mounted remote segments, local segment
+  allocation advances strictly past the maximum remote sequence in that lane
+  (`valuelog.EncodeFileID(lane, seq)`, failing closed with
+  `valuelog.ErrSegmentIDRange` at `maxSegmentSeq`, `(1<<23)-1`). Similarly, for
+  every typed-column asset namespace with mounted remote `.tca` files, local
+  `.tca` segment allocation starts strictly above the highest mounted remote
+  `.tca` segment ID so new local `.tca` segments never collide with mounted
+  remote `.tca` files.
+- **Fail-closed remote `.tca` immutability:** Any mutation or rewrite path that
+  attempts to modify or delete a mounted remote `.tca` segment fails closed with
+  `ErrRemoteColumnAssetImmutable`.
 - **Remote dependency & leaf-generation admission:** Durable-root dependency
-  validation admits mounted remote `value_vlog` and `leaf_vlog` segments without
-  requiring local files on disk, and leaf-generation manifest reconciliation
-  preserves mounted remote `leaf_vlog` FileIDs alongside local files.
+  validation admits mounted remote `value_vlog`, `leaf_vlog`, and
+  `column_assets/**/*.tca` entries without requiring local files on disk, and
+  leaf-generation manifest reconciliation preserves mounted remote `leaf_vlog`
+  FileIDs alongside local files.
 - **Immutable remote maintenance boundary:** See
   [value-log lifecycle](value-log-lifecycle.md#hybrid-cold-remote-immutable-maintenance-exclusions).

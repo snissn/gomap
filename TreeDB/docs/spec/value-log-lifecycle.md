@@ -1319,9 +1319,11 @@ See [storage format](storage-format.md#systemrootpageid-dictionary-and-template-
 ## Hybrid cold-remote immutable maintenance exclusions
 
 In hybrid read-write mode (`Options.ValueLog.AllowHybridRemoteReadWrite == true`),
-mounted cold `RemoteSegments` (`value_vlog/*.log` and `leaf_vlog/*.log`) are
-treated as immutable read-only backing storage while all new mutations allocate
-fresh local segments strictly above each lane's remote `FileID` floor:
+mounted cold `RemoteSegments` (`value_vlog/*.log` and `leaf_vlog/*.log`) and
+`RemoteColumnAssets` (`column_assets/**/*.tca`) are treated as immutable
+read-only backing storage while all new mutations allocate fresh local segments
+strictly above each lane's remote `FileID` floor and each namespace's remote
+`.tca` segment-ID floor:
 
 - **Preservation across manifest reconciliation:** Leaf-generation manifest
   loading and reconciliation preserve mounted remote `leaf_vlog` FileIDs
@@ -1329,9 +1331,11 @@ fresh local segments strictly above each lane's remote `FileID` floor:
   whether cold keys remain live or have been overwritten/deleted locally.
 - **Zero destructive action and zero actionable remote debt:** `ValueLogGC`,
   `ValueLogRewriteOnline`, `LeafGenerationPlan`, `LeafGenerationGC`,
-  `CompactStoragePlan`, and `CompactStorage` skip mounted remote segments and
-  remote-backed leaf generations without rewriting, unlinking, or closing their
-  `io.ReaderAt` handles.
+  `ColumnAssetGC`, `compactTypedStorage`, `CompactStoragePlan`, and
+  `CompactStorage` skip mounted remote `.log` segments, remote-backed leaf
+  generations, and mounted remote `.tca` segments without rewriting, unlinking,
+  or closing their `io.ReaderAt` handles. Direct mutation attempts against a
+  mounted remote `.tca` segment fail closed with `ErrRemoteColumnAssetImmutable`.
 - **Explicit observability:** Skipped remote storage is excluded from actionable
   debt counters (`SegmentsEligible`, `SegmentsSelected`, `GenerationsEligible`,
   `RemainingDebt.*`) and reported separately under `RemoteImmutableSkipped*`

@@ -1076,8 +1076,96 @@ func (db *DB) captureDurableRootResourcesFromBaseV1(idx *indexGen, next page.Met
 	return db.captureDurableRootResourcesFromBaseWithRefCountsV1(idx, next, delta, base, additional, requirements, mutation, appendMutation, requirementWork, requirementsFallback, valueLogPublicationLocked, timing, nil, nil)
 }
 
+func (db *DB) isRemoteColumnAssetObligationV1(obligation rootpublication.StableLogicalObligation) bool {
+	if db == nil || !db.allowHybridRemoteReadWrite || len(db.remoteColumnAssets) == 0 {
+		return false
+	}
+	if obligation.Namespace == "" || obligation.FileID == 0 {
+		return false
+	}
+	ns := filepath.ToSlash(filepath.Clean(obligation.Namespace))
+	diagnosticPath := fmt.Sprintf("%s/%s/assets/segments/segment-%06d.tca", columnAssetDirName, ns, obligation.FileID)
+	return db.HasRemoteColumnAsset(diagnosticPath)
+}
+
+func (db *DB) filterRemoteColumnAssetObligationsV1(in []rootpublication.StableLogicalObligation) []rootpublication.StableLogicalObligation {
+	if len(in) == 0 || db == nil || !db.allowHybridRemoteReadWrite || len(db.remoteColumnAssets) == 0 {
+		return in
+	}
+	var out []rootpublication.StableLogicalObligation
+	for i, ob := range in {
+		if db.isRemoteColumnAssetObligationV1(ob) {
+			if out == nil {
+				out = make([]rootpublication.StableLogicalObligation, 0, len(in)-1)
+				out = append(out, in[:i]...)
+			}
+			continue
+		}
+		if out != nil {
+			out = append(out, ob)
+		}
+	}
+	if out != nil {
+		return out
+	}
+	return in
+}
+
+type remoteFilteredObligationStreamV1 struct {
+	db    *DB
+	inner rootpublication.StableLogicalObligationRequirementStream
+}
+
+func (s remoteFilteredObligationStreamV1) Walk(visit func(rootpublication.StableLogicalObligation) error) (rootpublication.StableResourceClosureWork, error) {
+	return s.inner.Walk(func(ob rootpublication.StableLogicalObligation) error {
+		if s.db.isRemoteColumnAssetObligationV1(ob) {
+			return nil
+		}
+		return visit(ob)
+	})
+}
+
+func (s remoteFilteredObligationStreamV1) Lookup(ob rootpublication.StableLogicalObligation) (rootpublication.StableLogicalObligation, bool, error) {
+	if s.db.isRemoteColumnAssetObligationV1(ob) {
+		return rootpublication.StableLogicalObligation{}, false, nil
+	}
+	return s.inner.Lookup(ob)
+}
+
+func (db *DB) filterRemoteColumnAssetRequirementsV1(req rootpublication.StableLogicalObligationRequirements) rootpublication.StableLogicalObligationRequirements {
+	if db == nil || !db.allowHybridRemoteReadWrite || len(db.remoteColumnAssets) == 0 {
+		return req
+	}
+	req.Obligations = db.filterRemoteColumnAssetObligationsV1(req.Obligations)
+	if len(req.Streams) > 0 {
+		streams := make([]rootpublication.StableLogicalObligationRequirementStream, len(req.Streams))
+		for i, s := range req.Streams {
+			if s == nil {
+				continue
+			}
+			streams[i] = remoteFilteredObligationStreamV1{db: db, inner: s}
+		}
+		req.Streams = streams
+	}
+	return req
+}
+
+func (db *DB) filterRemoteColumnAssetMutationV1(mut rootpublication.StableLogicalObligationMutation) rootpublication.StableLogicalObligationMutation {
+	if db == nil || !db.allowHybridRemoteReadWrite || len(db.remoteColumnAssets) == 0 {
+		return mut
+	}
+	mut.Added = db.filterRemoteColumnAssetObligationsV1(mut.Added)
+	mut.Removed = db.filterRemoteColumnAssetObligationsV1(mut.Removed)
+	return mut
+}
+
 func (db *DB) captureDurableRootResourcesFromBaseWithRefCountsV1(idx *indexGen, next page.MetaPageBody, delta *valueLogRefDelta, base *rootpublication.StableResourceSet, additional *rootpublication.StableResourceSet, requirements rootpublication.StableLogicalObligationRequirements, mutation rootpublication.StableLogicalObligationMutation, appendMutation rootpublication.StableLogicalObligationMutation, requirementWork rootpublication.StableResourceClosureWork, requirementsFallback func() (rootpublication.StableLogicalObligationRequirements, rootpublication.StableResourceClosureWork, error), valueLogPublicationLocked bool, timing *CommandWALPublishTiming, scanned *candidateValueLogRefCountsV1, limits *PreparedRootPublicationLimits) (result *rootpublication.StableResourceSet, retErr error) {
 	defer db.finishResourceCapture(&result, &retErr)
+	if db.allowHybridRemoteReadWrite && len(db.remoteColumnAssets) > 0 {
+		requirements = db.filterRemoteColumnAssetRequirementsV1(requirements)
+		mutation = db.filterRemoteColumnAssetMutationV1(mutation)
+		appendMutation = db.filterRemoteColumnAssetMutationV1(appendMutation)
+	}
 	if additional != nil {
 		defer func(original *rootpublication.StableResourceSet) {
 			retErr = errors.Join(retErr, db.retainResourceCleanupError(original.ReleaseWithError()))
@@ -1251,6 +1339,9 @@ func (db *DB) captureDurableRootResourcesFromBaseWithRefCountsV1(idx *indexGen, 
 			}
 			if fallbackErr != nil {
 				return fmt.Errorf("materialize durable-root exact requirements fallback: %w", fallbackErr)
+			}
+			if db.allowHybridRemoteReadWrite && len(db.remoteColumnAssets) > 0 {
+				exact = db.filterRemoteColumnAssetRequirementsV1(exact)
 			}
 			mergedRequirements, mergeErr := rootpublication.MergeStableLogicalObligationRequirements(requirements, exact)
 			if mergeErr != nil {
@@ -3608,7 +3699,7 @@ func (db *DB) validateGenericDurableDependencyEntryWithMetadataV1(builder *rootp
 	if db == nil || builder == nil {
 		return fmt.Errorf("%w: durable dependency validator unavailable", rootpublication.ErrUnresolvedResource)
 	}
-	if db.readOnly && isRemoteColumnAssetKindV1(entry.Kind) {
+	if db.remoteValueLogSegmentsAdmitted() && isRemoteColumnAssetKindV1(entry.Kind) {
 		if _, size, ok := db.lookupRemoteColumnAsset(entry.DiagnosticPath); ok {
 			if err := validateRemoteColumnDurableDependencyMetadataV1(size, entry, physicalOnly); err != nil {
 				return err

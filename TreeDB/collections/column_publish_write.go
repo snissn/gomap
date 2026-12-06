@@ -1774,13 +1774,17 @@ func (context columnPhysicalAssetBuildContext) prepareRows(prepared ColumnPublis
 			}
 			appendGroups := make(map[uint32]*appendGroup)
 			appendGroupOrder := make([]uint32, 0, 2)
+			defaultFileID, err := defaultWritableColumnAssetSegmentFileID(session.rootDir, session.cfg.AssetManager)
+			if err != nil {
+				return err
+			}
 			for i, asset := range pendingAssets {
 				if asset.hasRef {
 					continue
 				}
 				fileID := asset.fileID
-				if fileID == 0 {
-					fileID = columnAssetM12ASegmentFileID
+				if fileID == 0 || (fileID == columnAssetM12ASegmentFileID && defaultFileID != columnAssetM12ASegmentFileID) {
+					fileID = defaultFileID
 				}
 				group := appendGroups[fileID]
 				if group == nil {

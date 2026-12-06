@@ -15,6 +15,7 @@ import (
 
 	backenddb "github.com/snissn/gomap/TreeDB/db"
 	"github.com/snissn/gomap/TreeDB/internal/mappedresource"
+	"github.com/snissn/gomap/TreeDB/internal/remotecolumn"
 	"github.com/snissn/gomap/TreeDB/internal/rootpublication"
 	"github.com/snissn/gomap/TreeDB/internal/typedcolumn"
 )
@@ -80,11 +81,12 @@ const (
 type ColumnAssetReachabilitySegmentStatus string
 
 const (
-	ColumnAssetReachabilitySegmentProtected   ColumnAssetReachabilitySegmentStatus = "protected"
-	ColumnAssetReachabilitySegmentReclaimable ColumnAssetReachabilitySegmentStatus = "reclaimable"
-	ColumnAssetReachabilitySegmentMixed       ColumnAssetReachabilitySegmentStatus = "mixed"
-	ColumnAssetReachabilitySegmentUnknown     ColumnAssetReachabilitySegmentStatus = "unknown"
-	ColumnAssetReachabilitySegmentMissing     ColumnAssetReachabilitySegmentStatus = "missing"
+	ColumnAssetReachabilitySegmentProtected       ColumnAssetReachabilitySegmentStatus = "protected"
+	ColumnAssetReachabilitySegmentReclaimable     ColumnAssetReachabilitySegmentStatus = "reclaimable"
+	ColumnAssetReachabilitySegmentMixed           ColumnAssetReachabilitySegmentStatus = "mixed"
+	ColumnAssetReachabilitySegmentUnknown         ColumnAssetReachabilitySegmentStatus = "unknown"
+	ColumnAssetReachabilitySegmentMissing         ColumnAssetReachabilitySegmentStatus = "missing"
+	ColumnAssetReachabilitySegmentRemoteImmutable ColumnAssetReachabilitySegmentStatus = "remote_immutable_skipped"
 )
 
 type ColumnAssetReachabilitySource string
@@ -174,6 +176,7 @@ type ColumnAssetReachabilitySegmentStats struct {
 	Mixed                       int
 	Unknown                     int
 	Missing                     int
+	RemoteImmutableSkipped      int
 	OutOfBoundsRefs             int
 	QuarantineSegments          int
 	QuarantineSegmentMismatches int
@@ -183,6 +186,7 @@ type ColumnAssetReachabilitySegmentStats struct {
 	BytesWholeReclaimable       int64
 	BytesUnknown                int64
 	BytesQuarantined            int64
+	BytesRemoteImmutableSkipped int64
 }
 
 // ColumnAssetReachabilityMappedResourceStats summarizes active #1736
@@ -1045,6 +1049,22 @@ func buildColumnAssetReachabilityPlan(ctx context.Context, input columnAssetReac
 			}
 		}
 		rangeSet := rangesByFile[segment.fileID]
+		if _, remoteSize, isRemote := remotecolumn.Lookup(segment.path); isRemote {
+			delete(rangesByFile, segment.fileID)
+			plan.Segments.RemoteImmutableSkipped++
+			plan.Segments.BytesRemoteImmutableSkipped = addColumnAssetReachabilityBytes(plan.Segments.BytesRemoteImmutableSkipped, remoteSize)
+			if input.detailed || input.segmentDetails {
+				plan.SegmentEntries = append(plan.SegmentEntries, ColumnAssetReachabilitySegmentEntry{
+					Namespace: input.namespace,
+					FileID:    segment.fileID,
+					Path:      segment.path,
+					Bytes:     remoteSize,
+					Status:    ColumnAssetReachabilitySegmentRemoteImmutable,
+					RefCount:  rangeSet.count,
+				})
+			}
+			continue
+		}
 		logicalRefCount := rangeSet.count
 		_, ownedSegment := input.ownedSegments[segment.fileID]
 		if owned, ok := input.ownedSegments[segment.fileID]; ok {
@@ -1157,6 +1177,22 @@ func buildColumnAssetReachabilityPlan(ctx context.Context, input columnAssetReac
 			}
 		}
 		ranges := rangesByFile[fileID]
+		segPath := columnAssetReachabilitySegmentPath(namespace.SegmentDir, columnAssetSegmentFileName(fileID))
+		if _, remoteSize, isRemote := remotecolumn.Lookup(segPath); isRemote {
+			plan.Segments.RemoteImmutableSkipped++
+			plan.Segments.BytesRemoteImmutableSkipped = addColumnAssetReachabilityBytes(plan.Segments.BytesRemoteImmutableSkipped, remoteSize)
+			if input.detailed || input.segmentDetails {
+				plan.SegmentEntries = append(plan.SegmentEntries, ColumnAssetReachabilitySegmentEntry{
+					Namespace: input.namespace,
+					FileID:    fileID,
+					Path:      segPath,
+					Bytes:     remoteSize,
+					Status:    ColumnAssetReachabilitySegmentRemoteImmutable,
+					RefCount:  ranges.count,
+				})
+			}
+			continue
+		}
 		// An absent segment referenced exclusively by reclaimable CandidateRefs
 		// (with no protected, pinned, quarantine, owned, or uncertain references)
 		// has already been reclaimed/unlinked (for example by an earlier GC or
@@ -1171,7 +1207,7 @@ func buildColumnAssetReachabilityPlan(ctx context.Context, input columnAssetReac
 			plan.SegmentEntries = append(plan.SegmentEntries, ColumnAssetReachabilitySegmentEntry{
 				Namespace: input.namespace,
 				FileID:    fileID,
-				Path:      columnAssetReachabilitySegmentPath(namespace.SegmentDir, columnAssetSegmentFileName(fileID)),
+				Path:      segPath,
 				Status:    ColumnAssetReachabilitySegmentMissing,
 				RefCount:  ranges.count,
 			})
