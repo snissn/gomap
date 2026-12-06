@@ -1724,7 +1724,10 @@ func ExecAlterTableAddColumn(ctx context.Context, mgr *collections.CollectionMan
 		Type:     mc.rowType,
 		Nullable: colDef.Nullable,
 	}
-	newSchema := &collections.RowSchema{Columns: newCols}
+	newSchema := &collections.RowSchema{
+		Columns:              newCols,
+		OrderedPrimaryKeyIDs: meta.Options.RowSchema.OrderedPrimaryKeyIDs,
+	}
 	if err := collections.ValidateRowSchema(newSchema); err != nil {
 		return err
 	}

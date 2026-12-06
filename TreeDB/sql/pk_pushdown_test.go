@@ -545,5 +545,32 @@ func TestSQLPrimaryKeyPushdown_ReopenPersistenceAndNativeContract(t *testing.T) 
 		if _, _, err := col.PatchRow(goodID, []collections.RowFieldPatch{{Column: "id", Value: collections.RowInt64(99)}}); err == nil {
 			t.Fatalf("expected PatchRow to reject primary_key mutation when OrderedPrimaryKeyIDs=true")
 		}
+
+		// ALTER TABLE ADD COLUMN must preserve OrderedPrimaryKeyIDs and PK pushdown.
+		if _, err := db.Exec(`ALTER TABLE strict_pk ADD COLUMN more TEXT`); err != nil {
+			t.Fatalf("ALTER TABLE strict_pk ADD COLUMN: %v", err)
+		}
+		colAfter, err := mgr.OpenCollection("strict_pk")
+		if err != nil {
+			t.Fatalf("OpenCollection after ALTER TABLE: %v", err)
+		}
+		if colAfter.Meta().Options.RowSchema == nil || !colAfter.Meta().Options.RowSchema.OrderedPrimaryKeyIDs {
+			t.Fatalf("expected OrderedPrimaryKeyIDs=true to survive ALTER TABLE ADD COLUMN")
+		}
+		stmt, err := tdbsql.Parse(`SELECT id, val, more FROM strict_pk WHERE id = $1`)
+		if err != nil {
+			t.Fatalf("Parse after ALTER: %v", err)
+		}
+		cs, err := tdbsql.CompileSelect(colAfter, mgr, stmt.(*tdbsql.SelectStmt), []tdbsql.ParamValue{{Val: query.Int64Value(42)}}, query.QueryOptions{})
+		if err != nil {
+			t.Fatalf("CompileSelect after ALTER: %v", err)
+		}
+		res, err := cs.Plan.Execute(context.Background())
+		if err != nil {
+			t.Fatalf("Execute after ALTER: %v", err)
+		}
+		if cs.Plan.Explain().Route != query.RoutePrimaryKeyRange || res.Stats.PrimaryDocsRead != 1 || len(res.Rows) != 1 {
+			t.Fatalf("post-ALTER PK seek route=%s read=%d rows=%d want primary_key_range/1/1", cs.Plan.Explain().Route, res.Stats.PrimaryDocsRead, len(res.Rows))
+		}
 	})
 }
