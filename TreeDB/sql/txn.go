@@ -1374,6 +1374,9 @@ func (c *sqlConn) execQueryASTInTx(ctx context.Context, stmt Stmt, args []driver
 		return nil, err
 	}
 	if sel.Explain {
+		if err := validateExplainOptions(sel.ExplainOpts); err != nil {
+			return nil, err
+		}
 		cs, err := CompileSelect(col, c.connector.mgr, sel, params, c.connector.cfg.queryOpts)
 		if err != nil {
 			return nil, err

@@ -514,6 +514,9 @@ func tableExists(mgr *collections.CollectionManager, name string) (bool, error) 
 
 // ExecCreateTable executes a parsed CREATE TABLE statement against mgr.
 func ExecCreateTable(ctx context.Context, mgr *collections.CollectionManager, stmt *CreateTableStmt) error {
+	if stmt != nil && stmt.Temporary {
+		return fmt.Errorf("%w: CREATE TEMP TABLE requires a session-backed database/sql connection rather than ExecCreateTable", ErrUnsupportedSQL)
+	}
 	return execCreateTable(ctx, mgr, stmt, nil)
 }
 

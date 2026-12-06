@@ -52,8 +52,8 @@ func TestParseExplainOptions(t *testing.T) {
 			},
 		},
 		{
-			name: "all_pg_options_json",
-			sql:  `EXPLAIN (ANALYZE ON, VERBOSE TRUE, COSTS OFF, BUFFERS ON, TIMING FALSE, SUMMARY OFF, SETTINGS ON, WAL ON, MEMORY TRUE, FORMAT JSON) SELECT id FROM items`,
+			name: "all_pg_options_text",
+			sql:  `EXPLAIN (ANALYZE ON, VERBOSE TRUE, COSTS OFF, BUFFERS ON, TIMING FALSE, SUMMARY OFF, SETTINGS ON, WAL ON, MEMORY TRUE, FORMAT TEXT) SELECT id FROM items`,
 			wantOpts: &tdbsql.ExplainOptions{
 				Analyze:  true,
 				Verbose:  true,
@@ -64,23 +64,13 @@ func TestParseExplainOptions(t *testing.T) {
 				Settings: true,
 				WAL:      true,
 				Memory:   true,
-				Format:   "JSON",
+				Format:   "TEXT",
 			},
 		},
 		{
 			name:     "format_text",
 			sql:      `EXPLAIN (FORMAT TEXT) SELECT id FROM items`,
 			wantOpts: &tdbsql.ExplainOptions{Format: "TEXT"},
-		},
-		{
-			name:     "format_xml",
-			sql:      `EXPLAIN (FORMAT XML) SELECT id FROM items`,
-			wantOpts: &tdbsql.ExplainOptions{Format: "XML"},
-		},
-		{
-			name:     "format_yaml",
-			sql:      `EXPLAIN (FORMAT YAML) SELECT id FROM items`,
-			wantOpts: &tdbsql.ExplainOptions{Format: "YAML"},
 		},
 		{
 			name:     "legacy_analyze",
@@ -181,6 +171,21 @@ func TestParseExplainOptionsErrors(t *testing.T) {
 			name:    "bad_format_value",
 			sql:     `EXPLAIN (FORMAT CSV) SELECT 1`,
 			wantErr: tdbsql.ErrSyntax,
+		},
+		{
+			name:    "unsupported_format_json",
+			sql:     `EXPLAIN (FORMAT JSON) SELECT 1`,
+			wantErr: tdbsql.ErrUnsupportedSQL,
+		},
+		{
+			name:    "unsupported_format_xml",
+			sql:     `EXPLAIN (FORMAT XML) SELECT 1`,
+			wantErr: tdbsql.ErrUnsupportedSQL,
+		},
+		{
+			name:    "unsupported_format_yaml",
+			sql:     `EXPLAIN (FORMAT YAML) SELECT 1`,
+			wantErr: tdbsql.ErrUnsupportedSQL,
 		},
 		{
 			name:    "missing_format_value",
@@ -881,7 +886,8 @@ func TestTempTableCleanupOnPooledConnReset(t *testing.T) {
 	}
 	defer func() { _ = c2.Close() }()
 
-	if _, err := c2.QueryContext(ctx, `SELECT v FROM t_pool`); err == nil {
+	if rows, err := c2.QueryContext(ctx, `SELECT v FROM t_pool`); err == nil {
+		_ = rows.Close()
 		t.Fatalf("expected t_pool from session 1 to be dropped on pooled connection reset")
 	}
 	if _, err := c2.ExecContext(ctx, `CREATE TEMP TABLE t_pool (id INT PRIMARY KEY, v TEXT)`); err != nil {
@@ -896,5 +902,46 @@ func TestTempTableCleanupOnPooledConnReset(t *testing.T) {
 	}
 	if got != "sess2" {
 		t.Fatalf("session 2 t_pool v = %q, want %q", got, "sess2")
+	}
+}
+
+func TestExecCreateTableRejectsTemporary(t *testing.T) {
+	mgr, cleanup := openTestManager(t)
+	defer cleanup()
+
+	stmt, err := tdbsql.Parse(`CREATE TEMP TABLE unowned_tmp (id INT PRIMARY KEY)`)
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	createStmt, ok := stmt.(*tdbsql.CreateTableStmt)
+	if !ok {
+		t.Fatalf("expected *CreateTableStmt, got %T", stmt)
+	}
+	err = tdbsql.ExecCreateTable(context.Background(), mgr, createStmt)
+	if !errors.Is(err, tdbsql.ErrUnsupportedSQL) {
+		t.Fatalf("ExecCreateTable(Temporary=true) err = %v, want ErrUnsupportedSQL", err)
+	}
+}
+
+func TestExplainUnsupportedFormatsRejected(t *testing.T) {
+	mgr, cleanup := openTestManager(t)
+	defer cleanup()
+
+	db := stdsql.OpenDB(tdbsql.NewConnector(mgr))
+	defer db.Close()
+
+	ctx := context.Background()
+	if _, err := db.ExecContext(ctx, `CREATE TABLE fmt_items (id INT PRIMARY KEY)`); err != nil {
+		t.Fatalf("CREATE TABLE: %v", err)
+	}
+	for _, format := range []string{"JSON", "XML", "YAML"} {
+		rows, err := db.QueryContext(ctx, fmt.Sprintf(`EXPLAIN (FORMAT %s) SELECT id FROM fmt_items`, format))
+		if err == nil {
+			_ = rows.Close()
+			t.Fatalf("EXPLAIN (FORMAT %s) unexpectedly succeeded", format)
+		}
+		if !errors.Is(err, tdbsql.ErrUnsupportedSQL) {
+			t.Fatalf("EXPLAIN (FORMAT %s) err = %v, want ErrUnsupportedSQL", format, err)
+		}
 	}
 }

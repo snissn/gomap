@@ -342,8 +342,10 @@ func (p *parser) parseExplain() (Stmt, error) {
 					return nil, fmt.Errorf("%w: expected FORMAT value (TEXT, JSON, XML, YAML), got %q at offset %d", ErrSyntax, p.cur.Raw, p.cur.Pos)
 				}
 				switch formatVal {
-				case "TEXT", "JSON", "XML", "YAML":
+				case "TEXT":
 					opts.Format = formatVal
+				case "JSON", "XML", "YAML":
+					return nil, fmt.Errorf("%w: EXPLAIN FORMAT %s is not supported (only TEXT is supported)", ErrUnsupportedSQL, formatVal)
 				default:
 					return nil, fmt.Errorf("%w: unsupported EXPLAIN FORMAT %q", ErrSyntax, formatVal)
 				}

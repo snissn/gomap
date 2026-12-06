@@ -359,7 +359,10 @@ func (c *sqlConn) untrackTempTable(name string) {
 	c.tempMu.Unlock()
 }
 
-func (c *sqlConn) dropTempTables() error {
+func (c *sqlConn) dropTempTables(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	c.tempMu.Lock()
 	if len(c.tempTables) == 0 {
 		c.tempMu.Unlock()
@@ -373,20 +376,41 @@ func (c *sqlConn) dropTempTables() error {
 	for name, token := range c.tempTables {
 		tracked = append(tracked, ownedTemp{name: name, token: token})
 	}
-	clear(c.tempTables)
 	c.tempMu.Unlock()
 
 	if c.connector == nil || c.connector.mgr == nil {
+		c.tempMu.Lock()
+		for _, item := range tracked {
+			if c.tempTables[item.name] == item.token {
+				delete(c.tempTables, item.name)
+			}
+		}
+		c.tempMu.Unlock()
 		return nil
 	}
 	var firstErr error
 	for _, item := range tracked {
-		err := execDropOwnedTempTable(context.Background(), c.connector.mgr, item.name, item.token)
-		if err != nil && firstErr == nil {
+		err := execDropOwnedTempTable(ctx, c.connector.mgr, item.name, item.token)
+		if err == nil || errors.Is(err, collections.ErrCollectionNotFound) {
+			c.tempMu.Lock()
+			if c.tempTables[item.name] == item.token {
+				delete(c.tempTables, item.name)
+			}
+			c.tempMu.Unlock()
+			continue
+		}
+		if firstErr == nil {
 			firstErr = err
 		}
 	}
 	return firstErr
+}
+
+func validateExplainOptions(opts *ExplainOptions) error {
+	if opts == nil || opts.Format == "" || strings.EqualFold(opts.Format, "TEXT") {
+		return nil
+	}
+	return fmt.Errorf("%w: EXPLAIN FORMAT %s is not supported (only TEXT is supported)", ErrUnsupportedSQL, opts.Format)
 }
 
 func countDriverRows(rows driver.Rows) (int, error) {
@@ -418,7 +442,7 @@ func appendExplainAnalyzeNotes(plan query.ExplainPlan, opts *ExplainOptions, row
 
 func (c *sqlConn) Close() error {
 	abortErr := c.abortActiveTx()
-	if err := c.dropTempTables(); err != nil && abortErr == nil {
+	if err := c.dropTempTables(context.Background()); err != nil && abortErr == nil {
 		abortErr = err
 	}
 	if c.closeConnectorOnConnClose {
@@ -431,8 +455,8 @@ func (c *sqlConn) Close() error {
 
 func (c *sqlConn) ResetSession(ctx context.Context) error {
 	abortErr := c.abortActiveTx()
-	if err := c.dropTempTables(); err != nil && abortErr == nil {
-		abortErr = err
+	if err := c.dropTempTables(ctx); err != nil {
+		return driver.ErrBadConn
 	}
 	if ctx != nil {
 		if err := ctx.Err(); err != nil {
@@ -652,6 +676,9 @@ func (c *sqlConn) execQueryAST(ctx context.Context, stmt Stmt, args []driver.Nam
 		return nil, err
 	}
 	if cs.Explain {
+		if err := validateExplainOptions(sel.ExplainOpts); err != nil {
+			return nil, err
+		}
 		plan := cs.Plan.Explain()
 		if sel.ExplainOpts != nil && sel.ExplainOpts.Analyze {
 			rowCount := 0
