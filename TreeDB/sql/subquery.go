@@ -98,11 +98,12 @@ func (b *memBudget) checkResultRows(rows [][]query.Value) error {
 // memTable is a bounded in-memory relational table used for CTEs, derived tables,
 // views, subqueries, RIGHT/FULL joins, and window function evaluation.
 type memTable struct {
-	columns     []string
-	hidden      []bool          // optional per-column flag; hidden columns are omitted from SELECT *
-	colIndex    map[string]int  // maps column names and alias.col names -> slot index
-	rootAliases map[string]bool // table names/aliases that act as JSON document roots (e.g. t->'x')
-	rows        [][]query.Value
+	columns      []string
+	hidden       []bool          // optional per-column flag; hidden columns are omitted from SELECT *
+	colIndex     map[string]int  // maps column names and alias.col names -> slot index
+	rootAliases  map[string]bool // table names/aliases that act as JSON document roots (e.g. t->'x')
+	databaseName string
+	rows         [][]query.Value
 }
 
 func (t *memTable) isHidden(colIdx int) bool {
@@ -570,6 +571,8 @@ func (ec *extendedExecCtx) evalSelect(stmt *SelectStmt, outer *outerScope) (*mem
 		curScope.columns[c] = true
 	}
 
+	src.databaseName = DatabaseNameFromContext(ec.ctx)
+
 	// 4. Resolve subqueries in WHERE and filter rows.
 	if stmt.Where != nil {
 		resolvedWhere, err := ec.resolveSubqueriesInExpr(stmt.Where, curScope, src)
@@ -958,7 +961,7 @@ func (ec *extendedExecCtx) evalSelect(stmt *SelectStmt, outer *outerScope) (*mem
 }
 
 func (ec *extendedExecCtx) evalNativeSelect(col *collections.Collection, stmt *SelectStmt) (*memTable, error) {
-	cs, err := CompileSelect(col, ec.mgr, stmt, ec.params, ec.opts)
+	cs, err := compileSelectWithDatabase(col, ec.mgr, stmt, ec.params, ec.opts, DatabaseNameFromContext(ec.ctx))
 	if err != nil {
 		return nil, err
 	}
@@ -3488,6 +3491,7 @@ func (ec *extendedExecCtx) execMemGroupBy(
 		outCols = append(outCols, a.name)
 	}
 	grpTbl := newMemTable(outCols)
+	grpTbl.databaseName = src.databaseName
 	grpTbl.rows = make([][]query.Value, 0, len(groups))
 	for _, gs := range groups {
 		row := make([]query.Value, len(outCols))
@@ -4317,6 +4321,16 @@ func lowerExprForMem(e Expr, tbl *memTable, params []ParamValue) (*query.Expr, e
 				return nil, fmt.Errorf("%w: VERSION() takes no arguments", ErrSyntax)
 			}
 			return query.Lit(query.StringValue("PostgreSQL 17.0 (TreeDB)")), nil
+		}
+		if n.Name == "CURRENT_DATABASE" {
+			if len(n.Args) != 0 {
+				return nil, fmt.Errorf("%w: CURRENT_DATABASE() takes no arguments", ErrSyntax)
+			}
+			dbName := "postgres"
+			if tbl != nil && tbl.databaseName != "" {
+				dbName = tbl.databaseName
+			}
+			return query.Lit(query.StringValue(dbName)), nil
 		}
 		if n.Name == "JSON_EXTRACT" {
 			if len(n.Args) != 2 {

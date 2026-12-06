@@ -2442,14 +2442,17 @@ func (ce *CompiledExpr) evalPGMathFunc(tuple []Value, meta RowMeta, arena *ByteA
 		if b.IsNullOrMissing() {
 			return NullValue(), nil
 		}
-		if a.Kind == KindInt64 && b.Kind == KindInt64 {
-			if b.I64 == 0 {
+		if (a.Kind == KindInt64 || a.Kind == KindUint64) && (b.Kind == KindInt64 || b.Kind == KindUint64) {
+			if (b.Kind == KindInt64 && b.I64 == 0) || (b.Kind == KindUint64 && b.U64 == 0) {
 				return Value{}, errors.New("division by zero")
 			}
-			if a.I64 == math.MinInt64 && b.I64 == -1 {
-				return Int64Value(0), nil
+			if a.Kind == KindInt64 && b.Kind == KindInt64 {
+				if a.I64 == math.MinInt64 && b.I64 == -1 {
+					return Int64Value(0), nil
+				}
+				return Int64Value(a.I64 % b.I64), nil
 			}
-			return Int64Value(a.I64 % b.I64), nil
+			return evalUnsignedOrMixedIntBinary(OpMod, a, b, semantics)
 		}
 		fa, okA := a.AsFloat64()
 		fb, okB := b.AsFloat64()
@@ -3111,17 +3114,26 @@ func (ce *CompiledExpr) evalPGStringFunc(tuple []Value, meta RowMeta, arena *Byt
 			}
 			return StringBytesValue(nil), nil
 		}
-		parts := strings.Split(s, delim)
-		var idx int64
-		if field > 0 {
-			idx = field - 1
-		} else {
-			idx = int64(len(parts)) + field
+		target := field
+		if target < 0 {
+			totalParts := int64(strings.Count(s, delim)) + 1
+			target = totalParts + field + 1
+			if target <= 0 {
+				return StringBytesValue(nil), nil
+			}
 		}
-		if idx < 0 || idx >= int64(len(parts)) {
-			return StringBytesValue(nil), nil
+		pos := 0
+		for cur := int64(1); cur < target; cur++ {
+			idx := strings.Index(s[pos:], delim)
+			if idx < 0 {
+				return StringBytesValue(nil), nil
+			}
+			pos += idx + len(delim)
 		}
-		return scalarStringResult(parts[idx], arena)
+		if idx := strings.Index(s[pos:], delim); idx >= 0 {
+			return scalarStringResult(s[pos:pos+idx], arena)
+		}
+		return scalarStringResult(s[pos:], arena)
 
 	case fnInitcap:
 		if len(ce.args) != 1 {

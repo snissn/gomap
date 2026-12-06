@@ -671,7 +671,7 @@ func (c *sqlConn) execQueryAST(ctx context.Context, stmt Stmt, args []driver.Nam
 			return execExtendedSelect(ctx, c.connector.mgr, sel, params, c.connector.cfg.queryOpts)
 		}
 	}
-	cs, err := CompileSelect(col, c.connector.mgr, sel, params, c.connector.cfg.queryOpts)
+	cs, err := compileSelectWithDatabase(col, c.connector.mgr, sel, params, c.connector.cfg.queryOpts, DatabaseNameFromContext(ctx))
 	if err != nil {
 		return nil, err
 	}

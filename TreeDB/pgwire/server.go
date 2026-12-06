@@ -498,8 +498,17 @@ type connHandler struct {
 	activeCancel context.CancelFunc
 }
 
+func (c *connHandler) databaseName() string {
+	if c != nil {
+		if dbName := c.params["database"]; dbName != "" {
+			return dbName
+		}
+	}
+	return "treedb"
+}
+
 func (c *connHandler) beginActiveCtx() (context.Context, context.CancelFunc) {
-	ctx, cancel := context.WithCancel(c.srv.baseCtx)
+	ctx, cancel := context.WithCancel(tdbsql.WithDatabaseName(c.srv.baseCtx, c.databaseName()))
 	c.activeMu.Lock()
 	c.activeCancel = cancel
 	c.activeMu.Unlock()
@@ -1476,6 +1485,7 @@ func isDMLAST(ast tdbsql.Stmt) bool {
 }
 
 func (c *connHandler) queryDB(ctx context.Context, query string, args ...any) (*stdsql.Rows, error) {
+	ctx = tdbsql.WithDatabaseName(ctx, c.databaseName())
 	if tx := c.activeTx(); tx != nil {
 		return tx.QueryContext(ctx, query, args...)
 	}
@@ -1486,6 +1496,7 @@ func (c *connHandler) queryDB(ctx context.Context, query string, args ...any) (*
 }
 
 func (c *connHandler) execDB(ctx context.Context, query string, args ...any) (stdsql.Result, error) {
+	ctx = tdbsql.WithDatabaseName(ctx, c.databaseName())
 	if tx := c.activeTx(); tx != nil {
 		return tx.ExecContext(ctx, query, args...)
 	}
@@ -1496,6 +1507,7 @@ func (c *connHandler) execDB(ctx context.Context, query string, args ...any) (st
 }
 
 func (c *connHandler) queryPrepared(ctx context.Context, ps *preparedStmt, args []any) (*stdsql.Rows, error) {
+	ctx = tdbsql.WithDatabaseName(ctx, c.databaseName())
 	if tx := c.activeTx(); tx != nil {
 		return tx.QueryContext(ctx, ps.rewrittenSQL, args...)
 	}
@@ -1506,6 +1518,7 @@ func (c *connHandler) queryPrepared(ctx context.Context, ps *preparedStmt, args 
 }
 
 func (c *connHandler) execPrepared(ctx context.Context, ps *preparedStmt, args []any) (stdsql.Result, error) {
+	ctx = tdbsql.WithDatabaseName(ctx, c.databaseName())
 	if tx := c.activeTx(); tx != nil {
 		return tx.ExecContext(ctx, ps.rewrittenSQL, args...)
 	}

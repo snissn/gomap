@@ -1,6 +1,7 @@
 package sql
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"math"
@@ -46,12 +47,48 @@ type CompiledSelect struct {
 
 // CompileSelect lowers a parsed SelectStmt onto a TreeDB/query CompiledPlan
 // with NullSemanticsSQL.
+type databaseNameCtxKey struct{}
+
+// WithDatabaseName attaches the active connection database name to ctx so
+// scalar functions such as current_database() reflect the session database.
+func WithDatabaseName(ctx context.Context, name string) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if name == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, databaseNameCtxKey{}, name)
+}
+
+// DatabaseNameFromContext returns the active database name attached to ctx, or
+// "postgres" when none is set.
+func DatabaseNameFromContext(ctx context.Context) string {
+	if ctx != nil {
+		if name, ok := ctx.Value(databaseNameCtxKey{}).(string); ok && name != "" {
+			return name
+		}
+	}
+	return "postgres"
+}
+
 func CompileSelect(
 	col *collections.Collection,
 	resolver query.CollectionResolver,
 	stmt *SelectStmt,
 	params []ParamValue,
 	opts query.QueryOptions,
+) (*CompiledSelect, error) {
+	return compileSelectWithDatabase(col, resolver, stmt, params, opts, "postgres")
+}
+
+func compileSelectWithDatabase(
+	col *collections.Collection,
+	resolver query.CollectionResolver,
+	stmt *SelectStmt,
+	params []ParamValue,
+	opts query.QueryOptions,
+	databaseName string,
 ) (*CompiledSelect, error) {
 	if col == nil {
 		return nil, fmt.Errorf("%w: nil collection", ErrSyntax)
@@ -76,6 +113,7 @@ func CompileSelect(
 
 	c := &selectCompiler{
 		col:          col,
+		databaseName: databaseName,
 		meta:         col.Meta(),
 		stmt:         stmt,
 		params:       params,
@@ -135,6 +173,7 @@ func CompileSelect(
 
 type selectCompiler struct {
 	col          *collections.Collection
+	databaseName string
 	meta         collections.CollectionMeta
 	stmt         *SelectStmt
 	params       []ParamValue
@@ -1104,6 +1143,16 @@ func (c *selectCompiler) lowerFunc(fn *FuncExpr, inPostGroup bool, groupKeyNames
 			return nil, fmt.Errorf("%w: VERSION() takes no arguments", ErrSyntax)
 		}
 		return query.Lit(query.StringValue("PostgreSQL 17.0 (TreeDB)")), nil
+
+	case "CURRENT_DATABASE":
+		if len(fn.Args) != 0 {
+			return nil, fmt.Errorf("%w: CURRENT_DATABASE() takes no arguments", ErrSyntax)
+		}
+		dbName := c.databaseName
+		if dbName == "" {
+			dbName = "postgres"
+		}
+		return query.Lit(query.StringValue(dbName)), nil
 
 	case "VECTOR_DISTANCE":
 		return c.registerVectorSearch(fn)

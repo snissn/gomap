@@ -1,8 +1,10 @@
 package sql_test
 
 import (
+	"context"
 	stdsql "database/sql"
 	"math"
+	"strings"
 	"testing"
 
 	"github.com/snissn/gomap/TreeDB/query"
@@ -472,5 +474,66 @@ func TestPGScalarFuncs_EdgeAndErrorCases(t *testing.T) {
 		if err == nil {
 			t.Fatalf("%s: expected error, got nil (val=%v)", q, sink)
 		}
+	}
+}
+
+func TestPGScalarFuncs_CodexRound1Regressions(t *testing.T) {
+	mgr, cleanup := openTestManager(t)
+	defer cleanup()
+	db := tdbsql.OpenDB(mgr)
+	defer func() { _ = db.Close() }()
+
+	// 1. P2 4819316116: Preserve exact integer precision for uint64 / mixed MOD.
+	var modRes int64
+	if err := db.QueryRow(`SELECT mod(18446744073709551615, 2)`).Scan(&modRes); err != nil {
+		t.Fatalf("mod(uint64_max, 2): %v", err)
+	}
+	if modRes != 1 {
+		t.Fatalf("mod(18446744073709551615, 2): got %d, want 1", modRes)
+	}
+	if err := db.QueryRow(`SELECT mod(18446744073709551615, 10)`).Scan(&modRes); err != nil {
+		t.Fatalf("mod(uint64_max, 10): %v", err)
+	}
+	if modRes != 5 {
+		t.Fatalf("mod(18446744073709551615, 10): got %d, want 5", modRes)
+	}
+
+	// 2. P2 4819316117: Zero-slice-alloc split_part on delimiter-dense inputs + overlapping delims.
+	dense := "head" + strings.Repeat(",", 200000) + "tail"
+	var part string
+	if err := db.QueryRow(`SELECT split_part(?, ',', 1)`, dense).Scan(&part); err != nil || part != "head" {
+		t.Fatalf("split_part(dense, 1): got (%q, %v), want head", part, err)
+	}
+	if err := db.QueryRow(`SELECT split_part(?, ',', -1)`, dense).Scan(&part); err != nil || part != "tail" {
+		t.Fatalf("split_part(dense, -1): got (%q, %v), want tail", part, err)
+	}
+	if err := db.QueryRow(`SELECT split_part('aaa', 'aa', -1)`).Scan(&part); err != nil || part != "a" {
+		t.Fatalf("split_part(aaa, aa, -1): got (%q, %v), want a", part, err)
+	}
+	if err := db.QueryRow(`SELECT split_part('aaa', 'aa', -2)`).Scan(&part); err != nil || part != "" {
+		t.Fatalf("split_part(aaa, aa, -2): got (%q, %v), want empty", part, err)
+	}
+
+	// 3. P2 4819316119: Connection-aware current_database() via WithDatabaseName.
+	ctx := tdbsql.WithDatabaseName(context.Background(), "customdb")
+	var gotDB string
+	var one int64
+	if err := db.QueryRowContext(ctx, `SELECT current_database(), 1`).Scan(&gotDB, &one); err != nil {
+		t.Fatalf("current_database() static: %v", err)
+	}
+	if gotDB != "customdb" || one != 1 {
+		t.Fatalf("current_database() static: got (%q, %d), want (customdb, 1)", gotDB, one)
+	}
+	if _, err := db.Exec(`CREATE TABLE db_probe (id INT PRIMARY KEY)`); err != nil {
+		t.Fatalf("create db_probe: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO db_probe (id) VALUES (1)`); err != nil {
+		t.Fatalf("insert db_probe: %v", err)
+	}
+	if err := db.QueryRowContext(ctx, `SELECT current_database() FROM db_probe`).Scan(&gotDB); err != nil {
+		t.Fatalf("current_database() dynamic: %v", err)
+	}
+	if gotDB != "customdb" {
+		t.Fatalf("current_database() dynamic: got %q, want customdb", gotDB)
 	}
 }
