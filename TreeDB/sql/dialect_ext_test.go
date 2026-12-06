@@ -3867,5 +3867,35 @@ func TestSQLDialect_CodexFinalRegressions(t *testing.T) {
 		if _, err := memDB.Query(`WITH c AS (SELECT id FROM cr3_win_mem) SELECT ` + strings.Join(distExprs, ", ") + ` FROM c`); !errors.Is(err, query.ErrMemoryLimitExceeded) {
 			t.Fatalf("30 COUNT(DISTINCT) over 1000 rows under 1MiB err=%v, want ErrMemoryLimitExceeded", err)
 		}
+
+		// Codex 4817743900: Bare SELECT alias takes precedence over grouping key in grouped ORDER BY.
+		aliasOrdRows, err := db.Query(`SELECT -id AS id, COUNT(*) FROM (SELECT id FROM cfr_sl_outer) d GROUP BY id ORDER BY id`)
+		if err != nil {
+			t.Fatalf("grouped ORDER BY SELECT alias: %v", err)
+		}
+		var negIDs []int64
+		for aliasOrdRows.Next() {
+			var nid, cnt int64
+			if err := aliasOrdRows.Scan(&nid, &cnt); err != nil {
+				_ = aliasOrdRows.Close()
+				t.Fatalf("scan grouped ORDER BY alias: %v", err)
+			}
+			negIDs = append(negIDs, nid)
+		}
+		_ = aliasOrdRows.Close()
+		if len(negIDs) != 2 || negIDs[0] != -2 || negIDs[1] != -1 {
+			t.Fatalf("grouped ORDER BY SELECT alias got %v, want [-2 -1]", negIDs)
+		}
+
+		// Codex 4817743902: Per-group aggregate accumulator state is charged against MaxMemoryBytes.
+		memDB6M := tdbsql.OpenDB(mgr, tdbsql.WithMaxMemoryBytes(6<<20))
+		defer func() { _ = memDB6M.Close() }()
+		sumExprs := make([]string, 30)
+		for i := range sumExprs {
+			sumExprs[i] = fmt.Sprintf("SUM(id + %d)", i)
+		}
+		if _, err := memDB6M.Query(`WITH c AS (SELECT id FROM cr3_win_mem) SELECT id, ` + strings.Join(sumExprs, ", ") + ` FROM c GROUP BY id`); !errors.Is(err, query.ErrMemoryLimitExceeded) {
+			t.Fatalf("30 SUM aggregates over 1000 groups under 6MiB err=%v, want ErrMemoryLimitExceeded", err)
+		}
 	})
 }

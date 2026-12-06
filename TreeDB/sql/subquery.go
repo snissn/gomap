@@ -3218,6 +3218,12 @@ func (ec *extendedExecCtx) execMemGroupBy(
 		if i < len(orderByPositional) && orderByPositional[i] {
 			continue
 		}
+		if id, ok := ob.Expr.(*IdentExpr); ok && len(id.Parts) == 1 {
+			if aliased, found := rewrittenSelectAliases[id.Parts[0]]; found {
+				newOrd[i].Expr = aliased
+				continue
+			}
+		}
 		re, err := rewriteAggExpr(ob.Expr, true)
 		if err != nil {
 			return nil, nil, nil, err
@@ -3231,7 +3237,23 @@ func (ec *extendedExecCtx) execMemGroupBy(
 		accs         []windowAggAcc
 		distinctSets []map[uint64][]query.Value
 	}
-	newGroupState := func(keys []query.Value) *groupState {
+	distinctAggCount := 0
+	for _, a := range aggs {
+		if a.distinct {
+			distinctAggCount++
+		}
+	}
+	perGroupBaseBytes := int64(unsafe.Sizeof(groupState{})) +
+		int64(len(aggs))*int64(unsafe.Sizeof(windowAggAcc{})) +
+		int64(distinctAggCount)*64 + 32
+	if distinctAggCount > 0 {
+		perGroupBaseBytes += int64(len(aggs)) * 8
+	}
+	newGroupState := func(keys []query.Value) (*groupState, error) {
+		charge := perGroupBaseBytes + int64(len(keys))*int64(unsafe.Sizeof(query.Value{}))
+		if err := ec.budget.addBytes(charge); err != nil {
+			return nil, err
+		}
 		accs := make([]windowAggAcc, len(aggs))
 		var dSets []map[uint64][]query.Value
 		for i, a := range aggs {
@@ -3243,7 +3265,7 @@ func (ec *extendedExecCtx) execMemGroupBy(
 				dSets[i] = make(map[uint64][]query.Value)
 			}
 		}
-		return &groupState{keys: keys, accs: accs, distinctSets: dSets}
+		return &groupState{keys: keys, accs: accs, distinctSets: dSets}, nil
 	}
 
 	buckets := make(map[uint64][]*groupState)
@@ -3261,7 +3283,11 @@ func (ec *extendedExecCtx) execMemGroupBy(
 		var gs *groupState
 		if len(grpExprs) == 0 {
 			if len(groups) == 0 {
-				gs = newGroupState(nil)
+				var err error
+				gs, err = newGroupState(nil)
+				if err != nil {
+					return nil, nil, nil, err
+				}
 				groups = append(groups, gs)
 			} else {
 				gs = groups[0]
@@ -3277,7 +3303,11 @@ func (ec *extendedExecCtx) execMemGroupBy(
 			if gs == nil {
 				kCopy := make([]query.Value, len(keyBuf))
 				copy(kCopy, keyBuf)
-				gs = newGroupState(kCopy)
+				var err error
+				gs, err = newGroupState(kCopy)
+				if err != nil {
+					return nil, nil, nil, err
+				}
 				groups = append(groups, gs)
 				buckets[h] = append(buckets[h], gs)
 			}
@@ -3322,7 +3352,11 @@ func (ec *extendedExecCtx) execMemGroupBy(
 
 	// Scalar aggregate without GROUP BY on empty input produces 1 row.
 	if len(groups) == 0 && len(grpExprs) == 0 {
-		groups = append(groups, newGroupState(nil))
+		gs, err := newGroupState(nil)
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		groups = append(groups, gs)
 	}
 
 	// Build grouped memTable.
