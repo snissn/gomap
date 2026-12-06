@@ -15,6 +15,11 @@ func (n *Node) Compact() error {
 	}
 
 	count := n.Count()
+	if n.Type() == page.PageTypeInternal && n.internalPrefixCompressed() {
+		// Prefix-compressed internal pages are already densely packed by Builder.
+		n.UpdateChecksum()
+		return nil
+	}
 	if count == 0 {
 		// Nothing to do.
 		n.UpdateChecksum()

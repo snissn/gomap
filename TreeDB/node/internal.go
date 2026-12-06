@@ -209,6 +209,9 @@ func (n *Node) GetInternalChildID(index uint16) (uint64, error) {
 }
 
 func (n *Node) GetInternalChildRef(index uint16) (page.ChildRef, error) {
+	if n.internalPrefixCompressed() {
+		return n.getInternalPrefixChildRef(index)
+	}
 	if n.internalLeafLogRefs() {
 		offset, err := n.getOffset(index)
 		if err != nil {
@@ -266,6 +269,9 @@ func (n *Node) WalkInternalChildren(stack *[]uint64, visit func(page.LeafLogPtr)
 		return ErrInvalidType
 	}
 	children := *stack
+	if n.internalPrefixCompressed() {
+		return n.walkInternalPrefixChildren(stack, visit)
+	}
 	if n.internalBaseDelta() {
 		meta, err := n.internalBaseDeltaMeta()
 		if err != nil {
@@ -332,6 +338,9 @@ func (n *Node) ForEachInternalChildID(fn func(uint64) error) error {
 	}
 	if n.internalLeafLogRefs() {
 		return ErrInvalidType
+	}
+	if n.internalPrefixCompressed() {
+		return n.forEachInternalPrefixChildID(fn)
 	}
 	if n.internalBaseDelta() {
 		meta, err := n.internalBaseDeltaMeta()
@@ -410,6 +419,9 @@ func (n *Node) GetInternalEntryView(index uint16) (key []byte, childID uint64, e
 }
 
 func (n *Node) GetInternalEntryRefView(index uint16) (key []byte, childRef page.ChildRef, err error) {
+	if n.internalPrefixCompressed() {
+		return n.getInternalPrefixEntryRefView(index)
+	}
 	if n.internalLeafLogRefs() {
 		offset, err := n.getOffset(index)
 		if err != nil {
@@ -511,6 +523,13 @@ func (n *Node) InternalFenceBounds() (low, high []byte, ok bool, err error) {
 // Logic: Find largest index i such that Entry[i].Key <= key.
 // If key < Entry[0].Key, returns index 0 (Left-most child rule usually handles this).
 func (n *Node) SearchInternal(key []byte) (uint16, bool) {
+	if n.internalPrefixCompressed() {
+		idx, _, found, err := n.searchInternalPrefix(key)
+		if err != nil {
+			return 0, false
+		}
+		return idx, found
+	}
 	if n.internalBaseDelta() {
 		meta, err := n.internalBaseDeltaMeta()
 		if err != nil {
@@ -669,6 +688,16 @@ func (n *Node) SearchInternal(key []byte) (uint16, bool) {
 // search. The found return value matches SearchInternal: true when key is >= at
 // least one separator in this page.
 func (n *Node) SearchInternalChildID(key []byte) (childID uint64, found bool, err error) {
+	if n.internalPrefixCompressed() {
+		_, ref, found, err := n.searchInternalPrefix(key)
+		if err != nil {
+			return 0, false, err
+		}
+		if ref.Kind != page.ChildRefPage {
+			return 0, false, ErrInvalidType
+		}
+		return ref.Page, found, nil
+	}
 	if n.internalLeafLogRefs() {
 		ref, found, err := n.SearchInternalChildRef(key)
 		if err != nil {
@@ -1183,6 +1212,10 @@ func (n *Node) SearchInternalChildID(key []byte) (childID uint64, found bool, er
 }
 
 func (n *Node) SearchInternalChildRef(key []byte) (childRef page.ChildRef, found bool, err error) {
+	if n.internalPrefixCompressed() {
+		_, ref, found, err := n.searchInternalPrefix(key)
+		return ref, found, err
+	}
 	if !n.internalLeafLogRefs() {
 		childID, found, err := n.SearchInternalChildID(key)
 		if err != nil {

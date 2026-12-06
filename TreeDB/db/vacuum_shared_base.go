@@ -146,7 +146,7 @@ func (s *vacuumSharedBase) build(db *DB, snapshot *Snapshot, root uint64, alloc 
 		recording := newVacuumRecordingAllocator(alloc)
 		result, err = bulk.BuildWithOptions(iter, recording, s.pager, bulk.BuildOptions{
 			LeafPrefixCompression: db.leafPrefixCompression, LeafColumnar: db.indexColumnarLeaves,
-			PackedValuePtr: db.indexPackedValuePtr, InternalBaseDelta: db.indexInternalBaseDelta && !db.indexOuterLeavesInValueLog,
+			PackedValuePtr: db.indexPackedValuePtr, InternalBaseDelta: db.indexInternalBaseDelta && !db.indexOuterLeavesInValueLog, InternalPrefixCompression: db.indexInternalPrefixCompression, InternalCompactChildRefs: db.indexInternalCompactChildRefs, ShortestSeparators: db.indexShortestSeparators,
 			LeafPageLog: leafLog,
 		})
 		err = errors.Join(err, iter.Close())

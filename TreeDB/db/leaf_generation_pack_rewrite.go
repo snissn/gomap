@@ -1012,9 +1012,12 @@ func (c *leafRefRewriteCtx) rewriteNode(id uint64) (uint64, bool, error) {
 		if err != nil {
 			return id, false, err
 		}
-		// Staging mixes virtual private IDs and ordinary source IDs. Full-width
-		// child refs avoid the uint32 span limit of base-delta encoding.
-		b := node.NewBuilder(buf, page.PageTypeInternal)
+		// Staging mixes virtual private IDs and ordinary source IDs. Prefix-compressed
+		// internal pages use 64-bit zigzag uvarint deltas (no uint32 span limit).
+		b := node.NewBuilderWithOptions(buf, page.PageTypeInternal, node.BuilderOptions{
+			InternalPrefixCompression: n.InternalPrefixCompressedEnabled(),
+			InternalCompactChildRefs:  n.InternalCompactChildRefsEnabled(),
+		})
 		b.SetPageID(newID)
 		if low, high, ok, err := n.InternalFenceBounds(); err != nil {
 			return id, false, err
@@ -1055,6 +1058,8 @@ func (c *leafRefRewriteCtx) initSystemZipper(base *zipper.Zipper, reader zipper.
 	z.SetPrimaryDirectory(false)
 	z.SetOuterLeavesInValueLog(outer)
 	z.SetIndexInternalBaseDelta(c.db.indexInternalBaseDelta && !outer)
+	z.SetIndexInternalPrefixCompression(c.db.indexInternalPrefixCompression, c.db.indexInternalCompactChildRefs)
+	z.SetIndexShortestSeparators(c.db.indexShortestSeparators)
 	if !outer {
 		log = nil
 	} else {
@@ -1268,8 +1273,12 @@ func cloneLeafGenerationPackStagedNode(staged *pager.Pager, id uint64, alloc *le
 		return 0, err
 	}
 	// Virtual and source IDs may differ by more than uint32, so staged nodes use
-	// full-width refs. Publish keeps that representation for the rewritten path.
-	b := node.NewBuilder(buf, page.PageTypeInternal)
+	// full-width or prefix-compressed 64-bit zigzag refs. Publish preserves that
+	// representation for the rewritten path.
+	b := node.NewBuilderWithOptions(buf, page.PageTypeInternal, node.BuilderOptions{
+		InternalPrefixCompression: n.InternalPrefixCompressedEnabled(),
+		InternalCompactChildRefs:  n.InternalCompactChildRefsEnabled(),
+	})
 	b.SetPageID(newID)
 	if low, high, ok, err := n.InternalFenceBounds(); err != nil {
 		return 0, err

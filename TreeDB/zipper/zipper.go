@@ -193,7 +193,10 @@ type Zipper struct {
 	leafPrefixCompression         bool
 	indexColumnarLeaves           bool
 	indexPackedValuePtr           bool
-	indexInternalBaseDelta        bool
+	indexInternalBaseDelta         bool
+	indexInternalPrefixCompression bool
+	indexInternalCompactChildRefs  bool
+	indexShortestSeparators        bool
 	primaryDirectory              bool
 	primaryArena                  *primaryarena.Arena
 	primaryConstructionOutputV6   *primaryarena.ReadRootConstructionV6
@@ -1372,7 +1375,10 @@ func (z *Zipper) CloneWithPagerAllocator(p *pager.Pager, a PageAllocator) *Zippe
 		leafPrefixCompression:        z.leafPrefixCompression,
 		indexColumnarLeaves:          z.indexColumnarLeaves,
 		indexPackedValuePtr:          z.indexPackedValuePtr,
-		indexInternalBaseDelta:       z.indexInternalBaseDelta,
+		indexInternalBaseDelta:         z.indexInternalBaseDelta,
+		indexInternalPrefixCompression: z.indexInternalPrefixCompression,
+		indexInternalCompactChildRefs:  z.indexInternalCompactChildRefs,
+		indexShortestSeparators:        z.indexShortestSeparators,
 		primaryDirectory:             z.primaryDirectory,
 		primaryArena:                 arena,
 		primaryConstructorV6:         z.primaryConstructorV6,
@@ -1421,6 +1427,15 @@ func (z *Zipper) SetIndexPackedValuePtr(enabled bool) {
 
 func (z *Zipper) SetIndexInternalBaseDelta(enabled bool) {
 	z.indexInternalBaseDelta = enabled
+}
+
+func (z *Zipper) SetIndexInternalPrefixCompression(enabled bool, compactChildRefs bool) {
+	z.indexInternalPrefixCompression = enabled
+	z.indexInternalCompactChildRefs = enabled && compactChildRefs
+}
+
+func (z *Zipper) SetIndexShortestSeparators(enabled bool) {
+	z.indexShortestSeparators = enabled
 }
 
 func (z *Zipper) SetOuterLeavesInValueLog(enabled bool) {
@@ -1604,7 +1619,9 @@ func (z *Zipper) newPooledBuilderForType(data []byte, typ page.PageType, ops []b
 	}
 	opts := node.BuilderOptions{}
 	if z != nil {
-		opts.InternalBaseDelta = z.indexInternalBaseDelta
+		opts.InternalBaseDelta = z.indexInternalBaseDelta && !z.indexInternalPrefixCompression
+		opts.InternalPrefixCompression = z.indexInternalPrefixCompression
+		opts.InternalCompactChildRefs = z.indexInternalCompactChildRefs
 	}
 	b.ResetWithOptions(data, typ, opts)
 	return b
@@ -1626,9 +1643,11 @@ func (z *Zipper) newBuilderForType(data []byte, typ page.PageType, ops []batch.E
 	if typ == page.PageTypeLeaf {
 		return z.newLeafBuilder(data, ops)
 	}
-	if z != nil && z.indexInternalBaseDelta {
+	if z != nil && (z.indexInternalPrefixCompression || z.indexInternalBaseDelta) {
 		return node.NewBuilderWithOptions(data, typ, node.BuilderOptions{
-			InternalBaseDelta: z.indexInternalBaseDelta,
+			InternalBaseDelta:         z.indexInternalBaseDelta && !z.indexInternalPrefixCompression,
+			InternalPrefixCompression: z.indexInternalPrefixCompression,
+			InternalCompactChildRefs:  z.indexInternalCompactChildRefs,
 		})
 	}
 	return node.NewBuilder(data, typ)
@@ -1656,6 +1675,11 @@ func (z *Zipper) leafSoftFull(b *node.Builder, entrySize int) bool {
 func (z *Zipper) internalSoftFull(b *node.Builder, entrySize int) bool {
 	if z.internalReserveBytes <= 0 || b == nil || b.Count() == 0 {
 		return false
+	}
+	if z.indexInternalPrefixCompression {
+		// Prefix-compressed internal entries are typically 10-32 bytes; avoid
+		// comparing uncompressed key lengths against compressed FreeSpace.
+		return b.FreeSpace() < 32+z.internalReserveBytes
 	}
 	return b.FreeSpace() < entrySize+node.DirectoryEntrySize+z.internalReserveBytes
 }
@@ -2755,7 +2779,9 @@ func (z *Zipper) mergeLeaf(oldNode *node.Node, builder *node.Builder, ops []batc
 		metrics.SlabDeadBytesByFile[ptr.FileID] += int64(ptr.Length)
 	}
 	var (
-		oldLoaded   bool
+		oldLoaded      bool
+		prevLeafKeyBuf []byte
+		hasPrevLeafKey bool
 		oldKey      []byte
 		oldVal      []byte
 		oldPtr      page.ValuePtr
@@ -2927,7 +2953,11 @@ func (z *Zipper) mergeLeaf(oldNode *node.Node, builder *node.Builder, ops []batc
 			// entries are not a complete key set.
 			// Split keys escape this call via the returned []Split, so detach
 			// from source buffers into apply-lifetime scratch.
-			splitE.Key = scratch.cloneSplitKey(key)
+			if z.indexShortestSeparators && hasPrevLeafKey {
+				splitE.Key = node.ShortestSeparatorInto(prevLeafKeyBuf, key, &scratch.splitKeyArena)
+			} else {
+				splitE.Key = scratch.cloneSplitKey(key)
+			}
 			if splits == nil {
 				splitSegment = newMergeSplitSegment(scratch)
 				splits = splitSegment.data
@@ -2951,6 +2981,10 @@ func (z *Zipper) mergeLeaf(oldNode *node.Node, builder *node.Builder, ops []batc
 			}
 		} else if err != nil {
 			return page.ChildRef{}, nil, err
+		}
+		if z.indexShortestSeparators {
+			prevLeafKeyBuf = append(prevLeafKeyBuf[:0], key...)
+			hasPrevLeafKey = true
 		}
 	}
 
@@ -3053,7 +3087,7 @@ func (z *Zipper) mergeInternal(oldNode *node.Node, builder *node.Builder, ops []
 		}
 	}
 
-	copyKeys := oldNode.InternalBaseDeltaEnabled()
+	copyKeys := oldNode.InternalKeysScratchBacked()
 	var keyArena []byte
 	if copyKeys {
 		if v := internalKeyArenaPool.Get(); v != nil {
@@ -3098,7 +3132,7 @@ func (z *Zipper) mergeInternal(oldNode *node.Node, builder *node.Builder, ops []
 		}
 		if z.internalSoftFull(target, entrySize) {
 			err = node.ErrNodeFull
-		} else if copySourceLeafLog && childRef.Kind == page.ChildRefLeafLog && oldNode.InternalLeafLogRefsEnabled() {
+		} else if copySourceLeafLog && childRef.Kind == page.ChildRefLeafLog && oldNode.InternalLeafLogRefsEnabled() && !oldNode.InternalPrefixCompressedEnabled() && !z.indexInternalPrefixCompression {
 			err = target.AddInternalLeafLogChildFromNode(oldNode, sourceIndex)
 			if err == nil {
 				recordZipperInternalChildRef(metrics, childRef)

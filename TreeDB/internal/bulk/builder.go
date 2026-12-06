@@ -78,7 +78,10 @@ type levelBuilder struct {
 type BuildOptions struct {
 	LeafPrefixCompression bool
 	LeafColumnar          bool
-	InternalBaseDelta     bool
+	InternalBaseDelta         bool
+	InternalPrefixCompression bool
+	InternalCompactChildRefs  bool
+	ShortestSeparators        bool
 	PackedValuePtr        bool
 	EntryRevisions        bool
 	LeafPageLog           LeafPageAppender
@@ -175,9 +178,11 @@ func BuildWithScan(scan func(emit EntryEmitter) error, alloc Allocator, p *pager
 		if typ == page.PageTypeLeaf {
 			return newLeafBuilder(buf, opts)
 		}
-		if opts.InternalBaseDelta {
+		if opts.InternalPrefixCompression || opts.InternalBaseDelta {
 			return node.NewBuilderWithOptions(buf, typ, node.BuilderOptions{
-				InternalBaseDelta: opts.InternalBaseDelta,
+				InternalBaseDelta:         opts.InternalBaseDelta && !opts.InternalPrefixCompression,
+				InternalPrefixCompression: opts.InternalPrefixCompression,
+				InternalCompactChildRefs:  opts.InternalCompactChildRefs,
 			})
 		}
 		return node.NewBuilder(buf, typ)
@@ -399,6 +404,8 @@ func BuildWithScan(scan func(emit EntryEmitter) error, alloc Allocator, p *pager
 	}
 
 	emitted := false
+	var lastEmittedLeafKey []byte
+	var prevLeafMaxKey []byte
 	emitEntry := func(key, val []byte, ptr page.ValuePtr, flags byte, revision page.EntryRevision) error {
 		if !emitted {
 			if err := ensureLevel(0); err != nil {
@@ -408,19 +415,33 @@ func BuildWithScan(scan func(emit EntryEmitter) error, alloc Allocator, p *pager
 		}
 		lb := levels[0]
 		if lb.startKey == nil {
-			lb.startKey = append([]byte(nil), key...)
+			if opts.ShortestSeparators && len(prevLeafMaxKey) > 0 {
+				lb.startKey = node.ShortestSeparator(prevLeafMaxKey, key)
+			} else {
+				lb.startKey = append([]byte(nil), key...)
+			}
 		}
 
 		err := lb.builder.AddLeafEntryWithRevision(key, val, flags, ptr, revision)
 		if err == node.ErrNodeFull {
+			if opts.ShortestSeparators {
+				prevLeafMaxKey = append(prevLeafMaxKey[:0], lastEmittedLeafKey...)
+			}
 			if err := flush(0); err != nil {
 				return err
 			}
 			lb = levels[0]
 			if lb.startKey == nil {
-				lb.startKey = append([]byte(nil), key...)
+				if opts.ShortestSeparators && len(prevLeafMaxKey) > 0 {
+					lb.startKey = node.ShortestSeparator(prevLeafMaxKey, key)
+				} else {
+					lb.startKey = append([]byte(nil), key...)
+				}
 			}
 			err = lb.builder.AddLeafEntryWithRevision(key, val, flags, ptr, revision)
+		}
+		if err == nil && opts.ShortestSeparators {
+			lastEmittedLeafKey = append(lastEmittedLeafKey[:0], key...)
 		}
 		return err
 	}

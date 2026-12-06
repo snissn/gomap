@@ -1343,7 +1343,7 @@ func (z *Zipper) stitchSpanNativeRecursive(ref page.ChildRef, low, high []byte, 
 		return ref, nil, false, nil
 	case page.PageTypeInternal:
 		count := oldNode.Count()
-		copyKeys := oldNode.InternalBaseDeltaEnabled()
+		copyKeys := oldNode.InternalKeysScratchBacked()
 		writer := spanNativeSplitLevelWriter{z: z, metrics: metrics, scratch: scratch}
 		defer writer.abort()
 		changed := false

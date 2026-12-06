@@ -570,6 +570,10 @@ func (db *DB) orderedRootZipperForOptionsWithAllocator(idx *indexGen, opts order
 	}
 	z.SetOuterLeavesInValueLog(opts.outerLeavesInValueLog)
 	z.SetIndexInternalBaseDelta(opts.internalBaseDelta && !opts.outerLeavesInValueLog)
+	if db != nil {
+		z.SetIndexInternalPrefixCompression(db.indexInternalPrefixCompression, db.indexInternalCompactChildRefs)
+		z.SetIndexShortestSeparators(db.indexShortestSeparators)
+	}
 	if opts.outerLeavesInValueLog {
 		if opts.leafPageLog == nil {
 			return nil, errors.New("ordered root value-log leaf storage requires a leaf page log")

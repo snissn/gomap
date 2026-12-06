@@ -268,6 +268,9 @@ type DB struct {
 	indexColumnarLeaves            bool
 	indexPackedValuePtr            bool
 	indexInternalBaseDelta         bool
+	indexInternalPrefixCompression bool
+	indexInternalCompactChildRefs  bool
+	indexShortestSeparators        bool
 	indexOuterLeavesInValueLog     bool
 	indexSystemLeavesInPager       bool
 	indexAdaptiveLeafEncoding      bool
@@ -1553,6 +1556,18 @@ type Options struct {
 	IndexPackedValuePtr bool
 	// IndexInternalBaseDelta enables the experimental internal-node base-delta encoding.
 	IndexInternalBaseDelta bool
+
+	// IndexInternalPrefixCompression enables restart-point prefix compression on
+	// internal index pages (for both page-ID and leaf-log child refs).
+	IndexInternalPrefixCompression bool
+
+	// IndexInternalCompactChildRefs enables compact delta/table child reference
+	// encoding alongside IndexInternalPrefixCompression.
+	IndexInternalCompactChildRefs bool
+
+	// IndexShortestSeparators enables shortest-separator suffix truncation on
+	// leaf splits and bulk builds.
+	IndexShortestSeparators bool
 	// IndexPrimaryDirectory explicitly selects the pre-alpha complete base-and-delta PRIMARY.
 	// Fresh stores default to DATA; existing PRIMARY arenas retain their original format.
 	IndexPrimaryDirectory bool
@@ -3142,6 +3157,9 @@ func openWithLock(opts Options, lock *lockfile.Lock, nativeSemanticOwner bool) (
 		indexColumnarLeaves:            opts.IndexColumnarLeaves,
 		indexPackedValuePtr:            opts.IndexPackedValuePtr,
 		indexInternalBaseDelta:         opts.IndexInternalBaseDelta,
+		indexInternalPrefixCompression: opts.IndexInternalPrefixCompression,
+		indexInternalCompactChildRefs:  opts.IndexInternalCompactChildRefs,
+		indexShortestSeparators:        opts.IndexShortestSeparators,
 		indexOuterLeavesInValueLog:     opts.IndexOuterLeavesInValueLog,
 		indexSystemLeavesInPager:       systemPagerLeaves,
 		indexAdaptiveLeafEncoding:      opts.IndexAdaptiveLeafEncoding,
@@ -3207,6 +3225,8 @@ func openWithLock(opts Options, lock *lockfile.Lock, nativeSemanticOwner bool) (
 	gen.zipper.SetIndexColumnarLeaves(opts.IndexColumnarLeaves)
 	gen.zipper.SetIndexPackedValuePtr(opts.IndexPackedValuePtr)
 	gen.zipper.SetIndexInternalBaseDelta(opts.IndexInternalBaseDelta)
+	gen.zipper.SetIndexInternalPrefixCompression(opts.IndexInternalPrefixCompression, opts.IndexInternalCompactChildRefs)
+	gen.zipper.SetIndexShortestSeparators(opts.IndexShortestSeparators)
 	gen.zipper.SetPrimaryDirectory(opts.IndexPrimaryDirectory)
 	if err := db.attachPrimaryArenaV5(gen, opts); err != nil {
 		return nil, err
@@ -6409,7 +6429,10 @@ func (db *DB) CompactIndex() (retErr error) {
 		LeafPrefixCompression: db.leafPrefixCompression,
 		LeafColumnar:          db.indexColumnarLeaves,
 		PackedValuePtr:        db.indexPackedValuePtr,
-		InternalBaseDelta:     db.indexInternalBaseDelta,
+		InternalBaseDelta:         db.indexInternalBaseDelta,
+		InternalPrefixCompression: db.indexInternalPrefixCompression,
+		InternalCompactChildRefs:  db.indexInternalCompactChildRefs,
+		ShortestSeparators:        db.indexShortestSeparators,
 		// Preserve the leaf storage kind so subsequent partial zipper writes
 		// cannot mix pager and leaf-log children in one internal node. Ordinary
 		// commit preparation below flushes and registers this producer's output.

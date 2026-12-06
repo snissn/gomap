@@ -788,6 +788,8 @@ func (db *DB) vacuumIndexOnlineRebuildV1(ctx context.Context, lockMaintenance bo
 	newZ.SetIndexColumnarLeaves(db.indexColumnarLeaves)
 	newZ.SetIndexPackedValuePtr(db.indexPackedValuePtr)
 	newZ.SetIndexInternalBaseDelta(db.indexInternalBaseDelta)
+	newZ.SetIndexInternalPrefixCompression(db.indexInternalPrefixCompression, db.indexInternalCompactChildRefs)
+	newZ.SetIndexShortestSeparators(db.indexShortestSeparators)
 	newZ.SetAdaptiveLeafEncoding(db.indexAdaptiveLeafEncoding)
 	newZ.SetMaintenanceOpsPerCoalesce(db.maintenanceOpsPerCoalesce)
 	newZ.SetLeafPageReader(db.leafPageReader(db.valueLogManager))
@@ -1011,7 +1013,10 @@ func (db *DB) vacuumIndexOnlineRebuildV1(ctx context.Context, lockMaintenance bo
 			LeafPrefixCompression: db.leafPrefixCompression,
 			LeafColumnar:          db.indexColumnarLeaves,
 			PackedValuePtr:        db.indexPackedValuePtr,
-			InternalBaseDelta:     db.indexInternalBaseDelta && !db.indexOuterLeavesInValueLog,
+			InternalBaseDelta:         db.indexInternalBaseDelta && !db.indexOuterLeavesInValueLog,
+		InternalPrefixCompression: db.indexInternalPrefixCompression,
+		InternalCompactChildRefs:  db.indexInternalCompactChildRefs,
+		ShortestSeparators:        db.indexShortestSeparators,
 			LeafPageLog:           leafLog,
 		}
 		newRoot, err = bulk.BuildWithOptions(baseIter, newAlloc, newPager, buildOpts)
@@ -1155,7 +1160,10 @@ func (db *DB) vacuumIndexOnlineRebuildV1(ctx context.Context, lockMaintenance bo
 				LeafPrefixCompression: db.leafPrefixCompression,
 				LeafColumnar:          db.indexColumnarLeaves,
 				PackedValuePtr:        db.indexPackedValuePtr,
-				InternalBaseDelta:     effectiveInternalBaseDelta,
+				InternalBaseDelta:         effectiveInternalBaseDelta,
+		InternalPrefixCompression: db.indexInternalPrefixCompression,
+		InternalCompactChildRefs:  db.indexInternalCompactChildRefs,
+		ShortestSeparators:        db.indexShortestSeparators,
 			}, collectionRootReplacements)
 		}
 		if err != nil {
@@ -2134,7 +2142,10 @@ func (db *DB) rebuildRecoverableRootWithPublicationLockV1(ctx context.Context, r
 			LeafPrefixCompression: db.leafPrefixCompression,
 			LeafColumnar:          db.indexColumnarLeaves,
 			PackedValuePtr:        db.indexPackedValuePtr,
-			InternalBaseDelta:     db.indexInternalBaseDelta && !db.indexOuterLeavesInValueLog,
+			InternalBaseDelta:         db.indexInternalBaseDelta && !db.indexOuterLeavesInValueLog,
+		InternalPrefixCompression: db.indexInternalPrefixCompression,
+		InternalCompactChildRefs:  db.indexInternalCompactChildRefs,
+		ShortestSeparators:        db.indexShortestSeparators,
 			LeafPageLog:           leafLog,
 		})
 		err = errors.Join(err, iter.Close())
@@ -2167,7 +2178,10 @@ func (db *DB) rebuildRecoverableRootWithPublicationLockV1(ctx context.Context, r
 			LeafPrefixCompression: db.leafPrefixCompression,
 			LeafColumnar:          db.indexColumnarLeaves,
 			PackedValuePtr:        db.indexPackedValuePtr,
-			InternalBaseDelta:     effectiveInternalBaseDelta,
+			InternalBaseDelta:         effectiveInternalBaseDelta,
+		InternalPrefixCompression: db.indexInternalPrefixCompression,
+		InternalCompactChildRefs:  db.indexInternalCompactChildRefs,
+		ShortestSeparators:        db.indexShortestSeparators,
 		}, replacements)
 	}
 	if err != nil {
@@ -2260,7 +2274,10 @@ func (db *DB) vacuumCollectionBuildOptions() bulk.BuildOptions {
 		LeafPrefixCompression: db.leafPrefixCompression,
 		LeafColumnar:          db.indexColumnarLeaves,
 		PackedValuePtr:        db.indexPackedValuePtr,
-		InternalBaseDelta:     db.indexInternalBaseDelta && !db.indexOuterLeavesInValueLog,
+		InternalBaseDelta:         db.indexInternalBaseDelta && !db.indexOuterLeavesInValueLog,
+		InternalPrefixCompression: db.indexInternalPrefixCompression,
+		InternalCompactChildRefs:  db.indexInternalCompactChildRefs,
+		ShortestSeparators:        db.indexShortestSeparators,
 	}
 }
 
@@ -2507,7 +2524,9 @@ type vacuumInternalTreeBuilder struct {
 	alloc interface {
 		Alloc(hint uint64) (uint64, error)
 	}
-	internalBaseDelta bool
+	internalBaseDelta         bool
+	internalPrefixCompression bool
+	internalCompactChildRefs  bool
 	levels            []*vacuumInternalTreeLevelBuilder
 	children          int
 }
@@ -2515,13 +2534,21 @@ type vacuumInternalTreeBuilder struct {
 func newVacuumInternalTreeBuilder(p *pager.Pager, alloc interface {
 	Alloc(hint uint64) (uint64, error)
 }, internalBaseDelta bool) (*vacuumInternalTreeBuilder, error) {
+	return newVacuumInternalTreeBuilderWithOptions(p, alloc, internalBaseDelta, false, false)
+}
+
+func newVacuumInternalTreeBuilderWithOptions(p *pager.Pager, alloc interface {
+	Alloc(hint uint64) (uint64, error)
+}, internalBaseDelta, internalPrefixCompression, internalCompactChildRefs bool) (*vacuumInternalTreeBuilder, error) {
 	if p == nil || alloc == nil {
 		return nil, errors.New("vacuum: missing pager/allocator")
 	}
 	b := &vacuumInternalTreeBuilder{
-		p:                 p,
-		alloc:             alloc,
-		internalBaseDelta: internalBaseDelta,
+		p:                         p,
+		alloc:                     alloc,
+		internalBaseDelta:         internalBaseDelta,
+		internalPrefixCompression: internalPrefixCompression,
+		internalCompactChildRefs:  internalCompactChildRefs,
 	}
 	if err := b.ensureLevel(0); err != nil {
 		return nil, err
@@ -2532,8 +2559,12 @@ func newVacuumInternalTreeBuilder(p *pager.Pager, alloc interface {
 func (b *vacuumInternalTreeBuilder) newNodeBuilder() (*node.Builder, error) {
 	buf := make([]byte, page.PageSize)
 	var nb *node.Builder
-	if b.internalBaseDelta {
-		nb = node.NewBuilderWithOptions(buf, page.PageTypeInternal, node.BuilderOptions{InternalBaseDelta: true})
+	if b.internalPrefixCompression || b.internalBaseDelta {
+		nb = node.NewBuilderWithOptions(buf, page.PageTypeInternal, node.BuilderOptions{
+			InternalBaseDelta:         b.internalBaseDelta && !b.internalPrefixCompression,
+			InternalPrefixCompression: b.internalPrefixCompression,
+			InternalCompactChildRefs:  b.internalCompactChildRefs,
+		})
 	} else {
 		nb = node.NewBuilder(buf, page.PageTypeInternal)
 	}
@@ -2690,7 +2721,16 @@ func vacuumBuildInternalTreeFromLeafRefsWithObserver(src *pager.Pager, rootID ui
 	if rootID == 0 {
 		return 0, errors.New("vacuum: missing root id")
 	}
-	builder, err := newVacuumInternalTreeBuilder(dst, alloc, internalBaseDelta)
+	prefixComp := false
+	compactCR := false
+	if rootData, rerr := src.Get(rootID); rerr == nil {
+		rn := node.NewNode(rootData)
+		if rn.Type() == page.PageTypeInternal && rn.InternalPrefixCompressedEnabled() {
+			prefixComp = true
+			compactCR = rn.InternalCompactChildRefsEnabled()
+		}
+	}
+	builder, err := newVacuumInternalTreeBuilderWithOptions(dst, alloc, internalBaseDelta, prefixComp, compactCR)
 	if err != nil {
 		return 0, err
 	}
@@ -2855,7 +2895,9 @@ func (c *vacuumCloneCtx) cloneNode(oldID uint64) (uint64, error) {
 
 		buf := make([]byte, page.PageSize)
 		b := node.NewBuilderWithOptions(buf, page.PageTypeInternal, node.BuilderOptions{
-			InternalBaseDelta: c.internalBaseDelta || n.InternalBaseDeltaEnabled(),
+			InternalBaseDelta:         (c.internalBaseDelta || n.InternalBaseDeltaEnabled()) && !n.InternalPrefixCompressedEnabled(),
+			InternalPrefixCompression: n.InternalPrefixCompressedEnabled(),
+			InternalCompactChildRefs:  n.InternalCompactChildRefsEnabled(),
 		})
 		b.SetPageID(newID)
 		if low, high, ok, err := n.InternalFenceBounds(); err != nil {
