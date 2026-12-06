@@ -747,7 +747,7 @@ func (f *File) readViaMmapView(ptr page.ValuePtr, verifyCRC bool) ([]byte, error
 			// scratch, since readViaMmapView may hand out views into cached raw.
 			raw = make([]byte, 0, zstdDecodeDstCap(rawLen))
 		} else {
-			raw = f.takeDecodeScratch(zstdDecodeDstCap(rawLen))
+			raw = f.takeDecodeScratch(decodeScratchCapForRawLen(rawLen))
 		}
 
 		raw, err := decodeFramePayloadWithCipherTo(frame, payload[prefixLen:], f.dictLookup, f.cipher, f.ID, uint64(start), rawLen, raw)

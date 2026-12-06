@@ -369,7 +369,7 @@ func BenchmarkLZ4DictVsZSTDDict(b *testing.B) {
 				})
 
 				b.Run(fmt.Sprintf("%s/%dB/%s/decode", ds, sz, tc.name), func(b *testing.B) {
-					dst := make([]byte, sz)
+					dst := make([]byte, sz+zstdDecodeFastSlack)
 					b.SetBytes(int64(sz))
 					b.ReportAllocs()
 					b.ResetTimer()

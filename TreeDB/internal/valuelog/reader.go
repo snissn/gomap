@@ -39,6 +39,19 @@ func zstdDecodeDstCap(rawLen uint32) int {
 	return n + zstdDecodeFastSlack
 }
 
+// decodeScratchCapForRawLen returns the pooled scratch capacity to request for
+// a frame of rawLen bytes. It includes zstdDecodeFastSlack unless adding slack
+// would push an otherwise pool-eligible <= 4 MiB frame past
+// maxLargeDecodeScratchKeep (where it would bypass the large scratch pool).
+func decodeScratchCapForRawLen(rawLen uint32) int {
+	n := int(rawLen)
+	need := zstdDecodeDstCap(rawLen)
+	if n <= maxLargeDecodeScratchKeep && need > maxLargeDecodeScratchKeep {
+		return maxLargeDecodeScratchKeep
+	}
+	return need
+}
+
 const (
 	smallDecodeScratchPoolEntries = 128
 	largeDecodeScratchPoolEntries = 16
@@ -1649,7 +1662,7 @@ func decodeRecordWithCipher(header []byte, payload []byte, ptr page.ValuePtr, ve
 		if end < start || end > rawLen {
 			return nil, ErrCorrupt
 		}
-		scratch := getDecodeScratch(zstdDecodeDstCap(rawLen))
+		scratch := getDecodeScratch(decodeScratchCapForRawLen(rawLen))
 		raw, err := decodeFramePayloadWithCipherTo(frameHeader, framePayload, dictLookup, fc, ptr.FileID, ptr.Offset-4, rawLen, scratch)
 		if err != nil {
 			putDecodeScratch(scratch)
