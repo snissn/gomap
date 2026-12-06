@@ -13,6 +13,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/snissn/gomap/TreeDB/collections"
 	"github.com/snissn/gomap/TreeDB/query"
@@ -1377,7 +1378,20 @@ func (c *sqlConn) execQueryASTInTx(ctx context.Context, stmt Stmt, args []driver
 		if err != nil {
 			return nil, err
 		}
-		return newExplainRows(cs.Collection, cs.Plan.Explain()), nil
+		plan := cs.Plan.Explain()
+		if sel.ExplainOpts != nil && sel.ExplainOpts.Analyze {
+			start := time.Now()
+			txCS, res, err := executeSelectInTx(ctx, col, c.connector.mgr, c.activeTx, c.stagedTemplateJSON, sel, params, c.connector.cfg.queryOpts)
+			if err != nil {
+				return nil, err
+			}
+			rowCount, err := countDriverRows(newQueryRows(txCS, res))
+			if err != nil {
+				return nil, err
+			}
+			plan = appendExplainAnalyzeNotes(plan, sel.ExplainOpts, rowCount, time.Since(start))
+		}
+		return newExplainRows(cs.Collection, plan), nil
 	}
 	cs, res, err := executeSelectInTx(ctx, col, c.connector.mgr, c.activeTx, c.stagedTemplateJSON, sel, params, c.connector.cfg.queryOpts)
 	if err != nil {
