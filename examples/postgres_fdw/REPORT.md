@@ -174,15 +174,15 @@ Following the completion of MVCC transactions (`#6421` / PR `#6426`) and the pur
 
 1. **PG 17 Heap (`heap_t`)**: `psycopg2` (`libpq`) over loopback TCP → PostgreSQL 17.12 heap (`fsync=on, synchronous_commit=on`).
 2. **PG 17 + TreeDB FDW (`ipc_t`)**: `psycopg2` (`libpq`) over loopback TCP → PostgreSQL 17.12 → `treedb_ipc` → shared TreeDB owner (`ProfileCommandWALDurable`, `CommitSync`).
-3. **TreeDB `pgwire` (`pgwire_t`)**: identical `psycopg2` (`libpq`) over loopback TCP → `cmd/treedb-pgwire` (`ENGINE = row`, `DurabilityDurable`, synchronous fsync-on-commit) → `TreeDB/sql` (zero PostgreSQL process).
-4. **TreeDB Native Go `database/sql` (`native_t`)**: in-process Go `database/sql` (`native_sql_bench`, `ENGINE = row`, `DurabilityDurable`, synchronous fsync-on-commit) → `TreeDB/sql` (zero TCP / wire framing).
+3. **TreeDB `pgwire` (`pgwire_t`)**: identical `psycopg2` (`libpq`) over loopback TCP → `cmd/treedb-pgwire` (`-default-engine row -bench-tuning`, `DurabilityDurable`, synchronous fsync-on-commit) → `TreeDB/sql` (zero PostgreSQL process).
+4. **TreeDB Native Go `database/sql` (`native_t`)**: in-process Go `database/sql` (`native_sql_bench`, `ENGINE = row`, identical `PointerThreshold=1536, ValueLogCompressionOff, cow_btree, 1 shard` bench tuning, `DurabilityDurable`, synchronous fsync-on-commit) → `TreeDB/sql` (zero TCP / wire framing).
 
 ### Environment, commit, and reproduction
 
 - **Host:** bare-metal Linux `6.8.0-138-generic` x86_64 (`host185`, exclusive compute lease), Intel Core i5-11400F @ 2.60 GHz (6 cores / 12 threads), 31 GiB RAM, NVMe.
 - **Toolchains:** Go `1.26.3`, PostgreSQL `17.12` (PGDG private prefix), `psycopg2 2.9.7`, `GOMAXPROCS=4`.
 - **Base commit:** `5dc8622ea109d5eef15f0c6600e74d3787532c14` (`origin/main` after S1 `#6426` + S3 `#6427`).
-- **Raw capture:** [`results/four_way_sql.jsonl`](results/four_way_sql.jsonl) (257 JSONL records; 3 repetitions, medians reported below; all 4 parity/crash/cancel checks passed).
+- **Raw capture:** [`results/four_way_sql.jsonl`](results/four_way_sql.jsonl) (257 JSONL records; 3 repetitions, medians reported below; all 4 parity/crash/cancel checks passed; matched `-bench-tuning` between `pgwire_t` and `native_t`).
 - **Reproduce:**
   ```sh
   PG_PRIVATE_PREFIX=/path/to/pg17 FOUR_WAY=1 NETWORK=tcp ROWS=64000 ITERATIONS=500 REPS=3 bash replay.sh
@@ -192,34 +192,34 @@ Following the completion of MVCC transactions (`#6421` / PR `#6426`) and the pur
 
 | Metric | PG 17 Heap (`heap_t`) | PG 17 + TreeDB FDW (`ipc_t`) | TreeDB `pgwire` (`pgwire_t`) | TreeDB Native Go `database/sql` (`native_t`) |
 |---|---:|---:|---:|---:|
-| Bulk load throughput | 154,911 rows/s (`COPY`) | 156,112 rows/s (`COPY`) | **372,472 rows/s** (`COPY`, **2.40× PG Heap**) | **480,091 rows/s** (`LOAD_BATCH_INSERT`, **3.10× PG Heap**) |
+| Bulk load throughput | 170,347 rows/s (`COPY`) | 170,680 rows/s (`COPY`) | **398,986 rows/s** (`COPY`, **2.34× PG Heap**) | **485,871 rows/s** (`LOAD_BATCH_INSERT`, **2.85× PG Heap**) |
 | WAL-excluded post-checkpoint disk | — | 64.33 MiB (raw owner dir) | 0.25 MiB (pre-checkpoint) | **12.00 MiB** (post-checkpoint WAL-excluded) |
 
 ### 1-Client & 4-Client Query / Update Matrix (64,000 rows, median of 3 reps, TCP loopback for arms 1–3)
 
 | Workload | PG 17 Heap (`qps / p50`) | PG 17 + TreeDB FDW (`qps / p50`) | TreeDB `pgwire` (`qps / p50`) | TreeDB Native Go `database/sql` (`qps / p50`) |
 |---|---:|---:|---:|---:|
-| **1c `secondary`** (`WHERE bucket = $1`) | 22,515 / 37.1 µs | 15,158 / 57.1 µs | 12,875 / 69.0 µs | **34,036 / 27.6 µs (1.51× PG Heap)** |
-| **1c `secondary_keyonly`** (`SELECT id ...`) | 26,625 / 30.8 µs | 16,325 / 52.8 µs | 13,551 / 65.0 µs | **37,148 / 25.5 µs (1.40× PG Heap)** |
-| **4c `secondary`** (`WHERE bucket = $1`) | **63,195 / 47.0 µs** | 38,809 / 85.0 µs | 30,597 / 98.7 µs | 44,137 / 56.8 µs (**1.14× FDW**) |
-| **4c `secondary_keyonly`** (`SELECT id ...`) | **71,159 / 39.2 µs** | 43,676 / 76.3 µs | 29,170 / 101.8 µs | 42,049 / 48.6 µs |
-| **1c `point`** (`WHERE id = $1`)* | **26,710 / 27.4 µs** | 18,054 / 47.8 µs | 130 / 7,246.5 µs* | 131 / 7,108.6 µs* |
-| **1c `hot`** (`WHERE id = $1`)* | **31,090 / 25.8 µs** | 20,178 / 42.7 µs | 133 / 7,179.5 µs* | 138 / 7,094.7 µs* |
-| **1c `range8`** (`WHERE id BETWEEN ...`)* | **15,186 / 59.0 µs** | 12,914 / 61.8 µs | 109 / 8,462.7 µs* | 131 / 7,370.7 µs* |
-| **1c `range128`** (`WHERE id BETWEEN ...`)* | **9,377 / 97.6 µs** | 7,425 / 121.8 µs | 128 / 7,564.8 µs* | 133 / 7,311.0 µs* |
-| **1c `update`** (durable synced)* | **309 / 3,206.3 µs** | 299 / 3,313.7 µs | 159 / 5,957.2 µs* | 181 / 5,322.4 µs* |
-| **4c `point`** (`WHERE id = $1`)* | **81,266 / 36.8 µs** | 53,912 / 61.9 µs | 170 / 22,466.7 µs* | 176 / 21,718.5 µs* |
-| **4c `hot`** (`WHERE id = $1`)* | **88,547 / 33.5 µs** | 53,832 / 61.6 µs | 171 / 22,631.8 µs* | 177 / 21,798.0 µs* |
-| **4c `range8`** (`WHERE id BETWEEN ...`)* | **47,040 / 70.1 µs** | 42,280 / 79.2 µs | 151 / 25,543.8 µs* | 159 / 24,263.9 µs* |
-| **4c `range128`** (`WHERE id BETWEEN ...`)* | **26,124 / 127.3 µs** | 20,490 / 173.8 µs | 146 / 26,123.2 µs* | 155 / 24,574.2 µs* |
-| **4c `update`** (durable synced)* | 641 / 6,182.8 µs | **648 / 6,187.9 µs** | 208 / 18,381.5 µs* | 210 / 18,204.6 µs* |
-| **4c `mixed_rw`** (3R+1W, R/W qps)* | **1,868 R / 309 W** | 1,828 R / 302 W | 134 R / 22 W* | 141 R / 23 W* |
+| **1c `secondary`** (`WHERE bucket = $1`) | 22,152 / 37.9 µs | 13,412 / 63.6 µs | 11,641 / 70.9 µs | **34,341 / 27.4 µs (1.55× PG Heap)** |
+| **1c `secondary_keyonly`** (`SELECT id ...`) | 26,021 / 31.7 µs | 16,146 / 51.7 µs | 13,540 / 66.2 µs | **37,215 / 25.6 µs (1.43× PG Heap)** |
+| **4c `secondary`** (`WHERE bucket = $1`) | **60,246 / 47.7 µs** | 39,516 / 84.1 µs | 29,607 / 102.9 µs | 42,471 / 58.6 µs (**1.07× FDW**) |
+| **4c `secondary_keyonly`** (`SELECT id ...`) | **74,070 / 39.6 µs** | 43,112 / 76.6 µs | 28,277 / 106.5 µs | 42,458 / 48.7 µs |
+| **1c `point`** (`WHERE id = $1`)* | **28,936 / 26.8 µs** | 19,431 / 43.9 µs | 135 / 7,059.2 µs* | 140 / 6,776.2 µs* |
+| **1c `hot`** (`WHERE id = $1`)* | **31,151 / 25.6 µs** | 17,775 / 46.3 µs | 136 / 7,064.2 µs* | 133 / 7,161.8 µs* |
+| **1c `range8`** (`WHERE id BETWEEN ...`)* | **15,017 / 59.2 µs** | 14,569 / 58.8 µs | 128 / 7,566.7 µs* | 115 / 8,209.1 µs* |
+| **1c `range128`** (`WHERE id BETWEEN ...`)* | **9,370 / 98.9 µs** | 7,163 / 128.9 µs | 120 / 7,530.6 µs* | 133 / 7,499.6 µs* |
+| **1c `update`** (durable synced)* | **299 / 3,330.7 µs** | 288 / 3,339.2 µs | 153 / 6,168.6 µs* | 179 / 5,342.3 µs* |
+| **4c `point`** (`WHERE id = $1`)* | **85,124 / 35.9 µs** | 55,343 / 60.9 µs | 169 / 22,655.1 µs* | 175 / 21,724.7 µs* |
+| **4c `hot`** (`WHERE id = $1`)* | **81,924 / 32.8 µs** | 53,217 / 61.4 µs | 168 / 22,639.7 µs* | 174 / 21,917.4 µs* |
+| **4c `range8`** (`WHERE id BETWEEN ...`)* | **42,236 / 78.0 µs** | 40,032 / 84.6 µs | 151 / 25,466.6 µs* | 156 / 24,265.3 µs* |
+| **4c `range128`** (`WHERE id BETWEEN ...`)* | **28,138 / 110.1 µs** | 20,175 / 175.0 µs | 144 / 26,466.4 µs* | 157 / 24,126.1 µs* |
+| **4c `update`** (durable synced)* | **644 / 6,163.5 µs** | 638 / 6,201.3 µs | 195 / 19,254.6 µs* | 208 / 18,156.2 µs* |
+| **4c `mixed_rw`** (3R+1W, R/W qps)* | **1,896 R / 313 W** | 1,813 R / 300 W | 130 R / 21 W* | 140 R / 23 W* |
 
-*\*Root cause of the `point`/`hot`/`range`/`update` gap on `pgwire_t` and `native_t`:* `TreeDB/sql` stores the declared `PRIMARY KEY` column (`id`) as the collection's ordered `_id`, but its SQL planner does not yet rewrite `WHERE id = $1` or `WHERE id BETWEEN $1 AND $2` predicates into direct `_id` point/range seeks. Consequently, `point`, `hot`, `range8`, `range128`, `update`, and `mixed_rw` execute a full 64,000-row collection scan (~7.1 ms @ 1c) on both `pgwire` and `native_sql`, whereas `secondary` and `secondary_keyonly` (which hit `idx_bucket`) execute in **25.5–27.6 µs** (**260× faster**).
+*\*Root cause of the `point`/`hot`/`range`/`update` gap on `pgwire_t` and `native_t`:* `TreeDB/sql` stores the declared `PRIMARY KEY` column (`id`) as the collection's ordered `_id`, but its SQL planner does not yet rewrite `WHERE id = $1` or `WHERE id BETWEEN $1 AND $2` predicates into direct `_id` point/range seeks. Consequently, `point`, `hot`, `range8`, `range128`, `update`, and `mixed_rw` execute a full 64,000-row collection scan (~6.8–7.2 ms @ 1c) on both `pgwire` and `native_sql`, whereas `secondary` and `secondary_keyonly` (which hit `idx_bucket`) execute in **25.6–27.4 µs** (**250× faster**).
 
-### Layer-by-Layer Latency Decomposition (1c Indexed `secondary` / `secondary_keyonly`)
+### Layer-by-Layer Latency Decomposition (1c Indexed `secondary` / `secondary_keyonly`, Matched `-bench-tuning`)
 
-1. **TreeDB Native Go `database/sql` (`25.5–27.6 µs` p50):** Embedded execution eliminates both TCP/socket IPC and wire serialization, beating PostgreSQL 17 Heap (`30.8–37.1 µs`) by **1.40–1.51×** on single-client indexed reads and **3.10×** on bulk load (`480k` vs `155k` rows/s).
-2. **TreeDB `pgwire` (`65.0–69.0 µs` p50):** Adds **~39.5–41.4 µs** over embedded `database/sql` for `psycopg2`/`libpq` loopback TCP + PG wire v3 framing/decoding, while eliminating the PostgreSQL server process entirely and achieving **2.40×** PG Heap `COPY` throughput (`372k` vs `155k` rows/s).
-3. **PG 17 + TreeDB FDW (`52.8–57.1 µs` p50):** Currently slightly faster than `pgwire` on 1c indexed reads due to PostgreSQL's C executor + prepared binary `treedb_ipc` fast path, and currently much faster on `WHERE id = ...` because the FDW pushes primary-key seeks directly to TreeDB's ordered keyspace.
-4. **Top Optimization Target for `TreeDB/sql`:** Adding `PRIMARY KEY` column → `_id` point/range pushdown in `TreeDB/sql`'s planner will close the entire 260× `point`/`hot`/`range`/`update` scan gap for both `pgwire` and native Go `database/sql`.
+1. **TreeDB Native Go `database/sql` (`25.6–27.4 µs` p50):** Embedded execution eliminates both TCP/socket IPC and wire serialization, beating PostgreSQL 17 Heap (`31.7–37.9 µs`) by **1.43–1.55×** on single-client indexed reads and **2.85×** on bulk load (`486k` vs `170k` rows/s).
+2. **TreeDB `pgwire` (`66.2–70.9 µs` p50):** Under matched `-bench-tuning`, adds **~40.6–43.5 µs** over embedded `database/sql` for `psycopg2`/`libpq` loopback TCP + PG wire v3 framing/decoding, while eliminating the PostgreSQL server process entirely and achieving **2.34×** PG Heap `COPY` throughput (`399k` vs `170k` rows/s).
+3. **PG 17 + TreeDB FDW (`51.7–63.6 µs` p50):** Slightly faster than `pgwire` on 1c indexed reads due to PostgreSQL's C executor + prepared binary `treedb_ipc` fast path, and much faster on `WHERE id = ...` because the FDW pushes primary-key seeks directly to TreeDB's ordered keyspace.
+4. **Top Optimization Target for `TreeDB/sql`:** Adding `PRIMARY KEY` column → `_id` point/range pushdown in `TreeDB/sql`'s planner will close the entire 250× `point`/`hot`/`range`/`update` scan gap for both `pgwire` and native Go `database/sql`.

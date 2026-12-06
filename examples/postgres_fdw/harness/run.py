@@ -77,6 +77,7 @@ class PGWireServer:
                 self.durability,
                 "-default-engine",
                 self.default_engine,
+                "-bench-tuning",
             ],
             stdout=subprocess.PIPE,
             stderr=self.logs,
@@ -861,8 +862,10 @@ def cell(cluster, table, op, clients, rows, n, rep, payload_bytes=128):
                     else rng.randrange(min(rows - 257, 32) if op == "hot" else rows - 257)
                 )
                 encoded = encode_op_args(table, op, arity, k, range_rows, payload_bytes)
+                total_d = 0
                 while True:
                     r, d = wire.timed_execute("q", encoded)
+                    total_d += d
                     try:
                         try:
                             wire.check(r, 1 if op == "update" else 2)
@@ -889,7 +892,7 @@ def cell(cluster, table, op, clients, rows, n, rep, payload_bytes=128):
                         break
                     finally:
                         wire.pq.PQclear(r)
-                ns.append(d)
+                ns.append(total_d)
             end = time.monotonic()
             return t0, end, ns, retries
 
@@ -983,8 +986,10 @@ def mixed_cell(cluster, table, rows, n, rep, payload_bytes=128):
             for _ in range(iters):
                 k = rng.randrange(rows - 257)
                 encoded = encode_op_args(table, op_name, arity, k, 128, payload_bytes)
+                total_d = 0
                 while True:
                     r, d = wire.timed_execute("q", encoded)
+                    total_d += d
                     try:
                         try:
                             wire.check(r, 1 if is_writer else 2)
@@ -996,7 +1001,7 @@ def mixed_cell(cluster, table, rows, n, rep, payload_bytes=128):
                         break
                     finally:
                         wire.pq.PQclear(r)
-                ns.append(d)
+                ns.append(total_d)
             end = time.monotonic()
             return is_writer, t0, end, ns, retries
 

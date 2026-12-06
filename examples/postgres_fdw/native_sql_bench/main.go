@@ -431,10 +431,9 @@ func execTimedOp(
 	if op == "update" {
 		updateArgs := []any{k, makeBlob(k, payloadBytes)}
 		var retries int64
+		t0 := time.Now()
 		for {
-			t0 := time.Now()
 			res, err := stmt.ExecContext(ctx, updateArgs...)
-			d := time.Since(t0).Nanoseconds()
 			if err != nil {
 				if isRetryableConflict(err) {
 					retries++
@@ -449,7 +448,7 @@ func execTimedOp(
 			if aff != 1 {
 				return 0, retries, fmt.Errorf("update id=%d affected=%d want 1", k, aff)
 			}
-			return d, retries, nil
+			return time.Since(t0).Nanoseconds(), retries, nil
 		}
 	}
 
