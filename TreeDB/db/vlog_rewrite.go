@@ -2773,6 +2773,7 @@ func (db *DB) applyRewriteSwapBatchToCollectionRootWithOwner(target *collectionR
 	}
 	vlogRefDelta = nil
 	db.finalizeCommitPostWork(post)
+	db.recordPhysicalRootRewrite(idx.pager, collectionRoot, newCollectionRoot)
 	target.rootID = newCollectionRoot
 	target.systemRoot = newSystemRoot
 	db.clearLeafGenerationReachabilityCaches()

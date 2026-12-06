@@ -1917,8 +1917,9 @@ func (db *DB) rewriteLeafRefsOnline(ctx context.Context, writer *rewriteWriter, 
 		runStats.ApplyStages.CollectionPublishTimeNanos += time.Since(collectionPublishStarted).Nanoseconds()
 	}
 	relocationFinish := func(bool) {}
+	var rootRelocations map[uint64]uint64
 	if len(descriptors) > 0 {
-		rootRelocations := make(map[uint64]uint64, len(descriptors))
+		rootRelocations = make(map[uint64]uint64, len(descriptors))
 		for _, descriptor := range descriptors {
 			next := descriptor.rootID
 			if staged, ok := leafCtx.lookupInternalRemap(next); ok {
@@ -2005,6 +2006,7 @@ func (db *DB) rewriteLeafRefsOnline(ctx context.Context, writer *rewriteWriter, 
 				}
 			}
 		}
+		db.recordPhysicalRootRewrites(idx.pager, rootRelocations)
 		relocationFinish(true)
 		relocationCommitted = true
 	}

@@ -837,6 +837,9 @@ type DB struct {
 	collectionRelocationMu     sync.Mutex
 	collectionRelocationID     uint64
 	collectionRelocation       CollectionRootRelocationPrepare
+	physicalRootRewritesMu     sync.RWMutex
+	physicalRootRewritesPager  *pager.Pager
+	physicalRootRewrites       map[uint64]uint64
 }
 
 // These hooks let package tests attach producer-side fixtures to the exact DB
