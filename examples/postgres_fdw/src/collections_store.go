@@ -37,6 +37,7 @@ const (
 	collSubQueryClose    byte = 6
 	collSubTxnEnd        byte = 7
 	collSubRebuildVector byte = 8
+	collSubMultiGet      byte = 9
 
 	wireEngineRow      byte = 1
 	wireEngineDocument byte = 2
@@ -1309,6 +1310,7 @@ const (
 	collStreamFullScan
 	collStreamPKRange
 	collStreamDocIDs
+	collStreamMultiGet
 )
 
 type collCursor struct {
@@ -1337,6 +1339,8 @@ type collCursor struct {
 	projVals       []collections.ProjectedScalar
 	limitRemaining int64 // < 0 means unlimited
 	pinnedVersion  uint64
+	projMask       uint64
+	explicit       bool
 	streamDone     bool
 }
 
@@ -2364,6 +2368,8 @@ func (s *conn) dispatchCollection(p []byte, out []byte) ([]byte, error) {
 		return s.coll.handleTxnEnd(body, out)
 	case collSubRebuildVector:
 		return s.coll.handleRebuildVectorIndex(body, out)
+	case collSubMultiGet:
+		return s.coll.handleMultiGet(body, out)
 	default:
 		return nil, errBadRequest
 	}
@@ -2678,6 +2684,243 @@ func (cs *collSession) handleGet(p []byte, out []byte) ([]byte, error) {
 	cs.typeScratch = types[:0]
 	cs.projCellScratch = projCells[:0]
 	return appendEncodedWireRow(out, types, projCells), nil
+}
+
+func (cs *collSession) handleMultiGet(p []byte, out []byte) ([]byte, error) {
+	if len(p) < 9 {
+		return nil, errBadRequest
+	}
+	handle := le.Uint32(p[:4])
+	flags := p[4]
+	nKeys := int(le.Uint32(p[5:9]))
+	p = p[9:]
+	const maxMultiGetKeys = 16384
+	if nKeys < 0 || nKeys > maxMultiGetKeys {
+		return nil, errBadRequest
+	}
+	entry, err := cs.lookupHandle(handle)
+	if err != nil {
+		return nil, err
+	}
+	pkType := entry.spec.Columns[entry.spec.PKIdx].Type
+	docIDs := make([][]byte, 0, nKeys)
+	seen := make(map[string]struct{}, nKeys)
+	for i := 0; i < nKeys; i++ {
+		pkBytes, rest, perr := readPKWire(p, pkType)
+		pkNotFound := errors.Is(perr, errPKOutOfRange) || errors.Is(perr, errEmptyTextPK)
+		if perr != nil && !pkNotFound {
+			return nil, perr
+		}
+		p = rest
+		if pkNotFound {
+			continue
+		}
+		ks := string(pkBytes)
+		if _, dup := seen[ks]; dup {
+			continue
+		}
+		seen[ks] = struct{}{}
+		docIDs = append(docIDs, pkBytes)
+	}
+	if len(p) != 8 {
+		return nil, errBadRequest
+	}
+	projMask := le.Uint64(p)
+
+	explicit := (flags&collFlagExplicitTxn) != 0 || cs.explicitTxn
+	if cs.hasStagedWrites(entry.spec.Store) {
+		return nil, errors.New("ERR_RYW: read-your-writes on uncommitted collection writes is not supported")
+	}
+
+	if len(docIDs) == 0 {
+		out = le.AppendUint64(out, 0)
+		out = le.AppendUint32(out, 1<<31)
+		return out, nil
+	}
+
+	var outTypes []byte
+	if projMask == 0 {
+		outTypes = make([]byte, len(entry.spec.Columns))
+		for i, c := range entry.spec.Columns {
+			outTypes[i] = c.Type
+		}
+	} else {
+		for i, c := range entry.spec.Columns {
+			if i < 64 && (projMask&(1<<uint(i))) != 0 {
+				outTypes = append(outTypes, c.Type)
+			}
+		}
+	}
+
+	entry.mu.RLock()
+	defer entry.mu.RUnlock()
+
+	var pinnedVer uint64
+	if explicit {
+		cs.explicitTxn = true
+		pr, perr := cs.ensurePinnedReadLocked(entry)
+		if perr != nil {
+			return nil, perr
+		}
+		if rerr := cs.recordReadVersionLocked(entry.spec.Store, pr.pinnedVersion); rerr != nil {
+			return nil, rerr
+		}
+		pinnedVer = pr.pinnedVersion
+	} else {
+		autocommitRO := (flags&collFlagAutocommitRO) != 0 && len(cs.staged) == 0 && len(cs.readVersions) == 0
+		if !autocommitRO {
+			if rerr := cs.recordReadVersionLocked(entry.spec.Store, entry.version.Load()); rerr != nil {
+				return nil, rerr
+			}
+		}
+		pinnedVer = entry.version.Load()
+	}
+
+	cur := &collCursor{
+		outTypes:      outTypes,
+		active:        true,
+		stream:        true,
+		streamMode:    collStreamMultiGet,
+		entry:         entry,
+		docIDs:        docIDs,
+		docIDPos:      0,
+		pinnedVersion: pinnedVer,
+		projMask:      projMask,
+		explicit:      explicit,
+	}
+	cidPos := len(out)
+	out = le.AppendUint64(out, 0)
+	out, terminal, serr := cs.encodeStreamMultiGetPageLocked(out, cur)
+	if serr != nil {
+		cur.close()
+		return nil, serr
+	}
+	if !terminal {
+		cs.nextCursor++
+		cur.id = cs.nextCursor
+		cs.cursors[cur.id] = cur
+		le.PutUint64(out[cidPos:cidPos+8], cur.id)
+	} else {
+		cur.close()
+	}
+	return out, nil
+}
+
+func (cs *collSession) encodeStreamMultiGetPageLocked(out []byte, cur *collCursor) ([]byte, bool, error) {
+	at := len(out)
+	out = le.AppendUint32(out, 0)
+	const maxPageBytes = 1 << 20
+	const maxBodyBytes = maxFrame - frameHeaderLen
+
+	if cur.streamDone || cur.docIDPos >= len(cur.docIDs) {
+		cur.streamDone = true
+		le.PutUint32(out[at:at+4], 1<<31)
+		return out, true, nil
+	}
+
+	entry := cur.entry
+	if !cur.explicit && cur.pinnedVersion != 0 && entry.version.Load() != cur.pinnedVersion {
+		return nil, false, errors.New("ERR_UNSUPPORTED: concurrent modification invalidated multi-point cursor")
+	}
+
+	var pr *pinnedReadEntry
+	if cur.explicit {
+		var perr error
+		pr, perr = cs.ensurePinnedReadLocked(entry)
+		if perr != nil {
+			return nil, false, perr
+		}
+	}
+
+	startLen := len(out)
+	n := 0
+	for cur.docIDPos < len(cur.docIDs) && len(out)-startLen < maxPageBytes {
+		pkBytes := cur.docIDs[cur.docIDPos]
+		var cells []collCell
+		var found bool
+		var err error
+		if cur.explicit {
+			resp, ferr := pr.view.FetchDocumentsByID([][]byte{pkBytes}, collections.DocumentFetchOptions{})
+			if ferr != nil {
+				return nil, false, ferr
+			}
+			if len(resp.Results) == 1 && resp.Results[0].Found {
+				found = true
+				cells, err = cs.decodeStoredDocumentForEntry(entry, resp.Results[0].Document)
+				if err != nil {
+					return nil, false, err
+				}
+			}
+		} else if entry.useRowAPI {
+			vals, ok, gerr := entry.col.GetRow(pkBytes, cs.rowValScratch[:0])
+			if gerr != nil {
+				return nil, false, gerr
+			}
+			cs.rowValScratch = vals[:0]
+			found = ok
+			if found {
+				ncols := len(entry.spec.Columns)
+				if cap(cs.cellScratch) < ncols {
+					cs.cellScratch = make([]collCell, ncols)
+				}
+				cells = cs.cellScratch[:ncols]
+				for i, c := range entry.spec.Columns {
+					cells[i] = rowValueToCell(c, vals[i])
+				}
+			}
+		} else {
+			raw, gerr := entry.col.Get(pkBytes)
+			if gerr != nil {
+				return nil, false, gerr
+			}
+			if raw != nil {
+				found = true
+				cells, err = cs.decodeStoredDocumentForEntry(entry, raw)
+				if err != nil {
+					return nil, false, err
+				}
+			}
+		}
+
+		if !found {
+			cur.docIDPos++
+			continue
+		}
+
+		prevLen := len(out)
+		if cur.projMask == 0 {
+			out = appendEncodedWireRow(out, cur.outTypes, cells)
+		} else {
+			projCells := cs.projCellScratch[:0]
+			for i := range entry.spec.Columns {
+				if i < 64 && (cur.projMask&(1<<uint(i))) != 0 {
+					projCells = append(projCells, cells[i])
+				}
+			}
+			cs.projCellScratch = projCells[:0]
+			out = appendEncodedWireRow(out, cur.outTypes, projCells)
+		}
+		if len(out) > maxBodyBytes {
+			if n > 0 {
+				out = out[:prevLen]
+				break
+			}
+			return nil, false, fmt.Errorf("ERR_FRAME_LIMIT: single result row exceeds maximum IPC frame size (%d bytes)", maxBodyBytes)
+		}
+		n++
+		cur.docIDPos++
+	}
+
+	terminal := cur.docIDPos >= len(cur.docIDs)
+	if terminal {
+		cur.streamDone = true
+	}
+	flags := uint32(n)
+	if terminal {
+		flags |= 1 << 31
+	}
+	le.PutUint32(out[at:at+4], flags)
+	return out, terminal, nil
 }
 
 func (cs *collSession) handleMutBatch(p []byte, out []byte, kvHasWrites bool) ([]byte, error) {
@@ -5021,6 +5264,8 @@ func (cs *collSession) encodeStreamCursorPage(out []byte, cur *collCursor) ([]by
 		return cs.encodeStreamPKRangePageLocked(out, cur)
 	case collStreamDocIDs:
 		return cs.encodeStreamDocIDsPageLocked(out, cur)
+	case collStreamMultiGet:
+		return cs.encodeStreamMultiGetPageLocked(out, cur)
 	default:
 		return cs.encodeStreamCursorPageLocked(out, cur)
 	}

@@ -1268,6 +1268,60 @@ def run_suite(args):
                 assert emp is None, f"empty table SUM(bigint) should be NULL, got {emp}"
                 print("  PASS: F_SUM_INT8 (SUM(bigint) -> exact numeric) pushdown + >2^64 / <-2^63 overflow + NULL/empty parity")
 
+                # Verify P4-W2: float8 SUM/MIN/MAX/AVG pushdown + WHERE pk = ANY($1) / IN (...) batched MULTI_GET
+                c.query("DROP FOREIGN TABLE IF EXISTS p4w2_hyb, p4w2_col, p4w2_row, p4w2_empty")
+                c.query("""CREATE FOREIGN TABLE p4w2_hyb (
+                    id bigint NOT NULL, grp text NOT NULL, score float8
+                ) SERVER tdb OPTIONS (store 'p4w2_hyb', engine 'hybrid', pk 'id', columns 'id,grp,score')""")
+                c.query("""CREATE FOREIGN TABLE p4w2_col (
+                    id bigint NOT NULL, grp text NOT NULL, score float8
+                ) SERVER tdb OPTIONS (store 'p4w2_col', engine 'column', pk 'id', columns 'id,grp,score')""")
+                c.query("""CREATE FOREIGN TABLE p4w2_row (
+                    id bigint NOT NULL, grp text NOT NULL, score float8
+                ) SERVER tdb OPTIONS (store 'p4w2_row', engine 'row', pk 'id')""")
+                c.query("""CREATE FOREIGN TABLE p4w2_empty (
+                    id bigint NOT NULL, grp text NOT NULL, score float8
+                ) SERVER tdb OPTIONS (store 'p4w2_empty', engine 'hybrid', pk 'id', columns 'id,grp,score')""")
+                for tbl in ("p4w2_hyb", "p4w2_col", "p4w2_row"):
+                    c.query(f"""INSERT INTO {tbl} VALUES
+                        (1, 'a', 1.5), (2, 'a', 2.5), (3, 'a', NULL),
+                        (4, 'b', -10.25), (5, 'b', 20.75), (6, 'c', NULL)""")
+                    ex_f8 = "\n".join(r[0].decode() for r in c.query(
+                        f"EXPLAIN SELECT grp, SUM(score), MIN(score), MAX(score), AVG(score) FROM {tbl} GROUP BY grp"
+                    )[2])
+                    assert "Foreign Scan" in ex_f8 and "Aggregate" not in ex_f8, f"{tbl} float8 agg not pushed: {ex_f8}"
+                    rows = {
+                        r[0].decode(): tuple(None if v is None else round(float(v.decode()), 6) for v in r[1:])
+                        for r in c.query(
+                            f"SELECT grp, SUM(score), MIN(score), MAX(score), AVG(score) FROM {tbl} GROUP BY grp ORDER BY grp"
+                        )[2]
+                    }
+                    assert rows == {
+                        "a": (4.0, 1.5, 2.5, 2.0),
+                        "b": (10.5, -10.25, 20.75, 5.25),
+                        "c": (None, None, None, None),
+                    }, f"{tbl} float8 agg mismatch: {rows}"
+                emp_f8 = c.query("SELECT COUNT(*), SUM(score), MIN(score), MAX(score), AVG(score) FROM p4w2_empty")[2][0]
+                assert emp_f8 == (b"0", None, None, None, None), f"empty float8 agg mismatch: {emp_f8}"
+
+                # WHERE pk = ANY(...) / IN (...) batched MULTI_GET pushdown
+                for tbl in ("p4w2_row", "p4w2_hyb"):
+                    ex_mg = "\n".join(r[0].decode() for r in c.query(
+                        f"EXPLAIN SELECT id, grp FROM {tbl} WHERE id IN (4, 1, 4, 999, 2)"
+                    )[2])
+                    assert "collection_multi_point" in ex_mg, f"{tbl} IN not pushed to collection_multi_point: {ex_mg}"
+                    got = sorted((int(r[0].decode()), r[1].decode()) for r in c.query(
+                        f"SELECT id, grp FROM {tbl} WHERE id IN (4, 1, 4, 999, 2)"
+                    )[2])
+                    assert got == [(1, "a"), (2, "a"), (4, "b")], f"{tbl} IN mismatch: {got}"
+                    got_any = sorted((int(r[0].decode()), r[1].decode()) for r in c.query(
+                        f"SELECT id, grp FROM {tbl} WHERE id = ANY(ARRAY[5, NULL, 1, 5, 999]::bigint[]) AND grp = 'a'"
+                    )[2])
+                    assert got_any == [(1, "a")], f"{tbl} ANY+residual mismatch: {got_any}"
+                    got_null = c.query(f"SELECT COUNT(*) FROM {tbl} WHERE id = ANY(ARRAY[NULL, NULL]::bigint[])")[2][0][0]
+                    assert got_null == b"0", f"{tbl} ANY all-NULL mismatch: {got_null}"
+                print("  PASS: P4-W2 float8 SUM/MIN/MAX/AVG pushdown + WHERE pk = ANY/IN batched MULTI_GET parity")
+
         print("ALL 9 E4+F4 POSTGRES 17 MULTI-ENGINE E2E SUITES PASSED!")
     except BaseException as exc:
         if "private cluster cleanup failed" in str(exc) or (
