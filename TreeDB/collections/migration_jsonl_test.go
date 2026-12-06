@@ -1083,7 +1083,7 @@ func TestImportJSONLPreservesLegacyScalarU8WhenOmitted(t *testing.T) {
 	if _, err := ExportManagerJSONL(srcMgr, &legacyBuf, ExportJSONLOptions{}); err != nil {
 		t.Fatalf("ExportManagerJSONL legacy: %v", err)
 	}
-	historicalJSONL := strings.Replace(legacyBuf.String(), `,"scalar_u8_calibration":{"mode":"legacy"}`, "", 1)
+	historicalJSONL := strings.Replace(legacyBuf.String(), `,"scalar_u8_calibration":{"mode":"legacy","alpha_policy":{}}`, "", 1)
 	if historicalJSONL == legacyBuf.String() {
 		t.Fatalf("expected legacy calibration field in exported JSONL: %s", legacyBuf.String())
 	}
