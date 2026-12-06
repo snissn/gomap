@@ -7,6 +7,7 @@ import (
 
 	"github.com/snissn/compress/zstd"
 	"github.com/snissn/gomap/TreeDB/internal/crc"
+	"github.com/snissn/gomap/TreeDB/internal/crypto"
 )
 
 type Reader struct {
@@ -20,6 +21,10 @@ type Reader struct {
 	scanHeader        [segmentHeaderSize]byte
 	scanRaw           []byte
 	scanDecoded       []byte
+	cipher            *crypto.FrameCipher
+	laneID            uint32
+	segmentID         uint32
+	cipherScratch     []byte
 }
 
 func NewReader(path string) (*Reader, error) {
@@ -44,6 +49,9 @@ func NewReaderWithOptions(path string, opts Options) (*Reader, error) {
 		f:              f,
 		ownsFile:       true,
 		maxSegmentSize: normalizeMaxSegmentSize(opts.MaxSegmentSize),
+		cipher:         opts.Cipher,
+		laneID:         opts.LaneID,
+		segmentID:      opts.SegmentID,
 	}, nil
 }
 
@@ -66,6 +74,9 @@ func NewReaderFromFileWithOptions(file *os.File, opts Options) (*Reader, error) 
 	return &Reader{input: input, fixed: state,
 		f:              file,
 		maxSegmentSize: normalizeMaxSegmentSize(opts.MaxSegmentSize),
+		cipher:         opts.Cipher,
+		laneID:         opts.LaneID,
+		segmentID:      opts.SegmentID,
 	}, nil
 }
 
@@ -118,6 +129,14 @@ func (r *Reader) readSegmentPayloadForCommandScan() ([]byte, error) {
 }
 
 func (r *Reader) readSegmentPayloadWithCompressionBuffers(commandMode, allowCompressed bool, header *[segmentHeaderSize]byte, rawBuf, decodedBuf *[]byte) ([]byte, error) {
+	var segOffset int64
+	if r.cipher != nil {
+		var offErr error
+		segOffset, offErr = r.Offset()
+		if offErr != nil {
+			return nil, offErr
+		}
+	}
 	if commandMode && r.fixed != nil {
 		offset, err := r.Offset()
 		if err != nil {
@@ -129,6 +148,7 @@ func (r *Reader) readSegmentPayloadWithCompressionBuffers(commandMode, allowComp
 			}
 			return nil, partial
 		}
+		segOffset = offset
 	}
 	if n, err := io.ReadFull(r.input, header[:]); err != nil {
 		if commandMode && n > 0 && (err == io.EOF || err == io.ErrUnexpectedEOF) {
@@ -140,8 +160,12 @@ func (r *Reader) readSegmentPayloadWithCompressionBuffers(commandMode, allowComp
 	lengthField := binary.LittleEndian.Uint32(header[0:4])
 	wantCRC := binary.LittleEndian.Uint32(header[4:8])
 	compressed := lengthField&segmentFlagCompressed != 0
+	encrypted := lengthField&segmentFlagEncrypted != 0
 	if compressed && !allowCompressed {
 		return nil, ErrCommandWALV2CompressedRecordUnsupported
+	}
+	if encrypted && r.cipher == nil {
+		return nil, crypto.ErrMissingKeyRing
 	}
 	length := lengthField & segmentLenMask
 	if r.maxSegmentSize > 0 && int64(length) > r.maxSegmentSize {
@@ -160,6 +184,21 @@ func (r *Reader) readSegmentPayloadWithCompressionBuffers(commandMode, allowComp
 	}
 	if crc.Checksum(payload) != wantCRC {
 		return nil, ErrCorrupt
+	}
+
+	if encrypted {
+		var dst []byte
+		if rawBuf != nil || compressed {
+			dst = r.cipherScratch[:0]
+		}
+		plain, openErr := openWALPayloadAt(r.cipher, r.laneID, r.segmentID, uint64(segOffset), dst, payload)
+		if openErr != nil {
+			return nil, openErr
+		}
+		if rawBuf != nil || compressed {
+			r.cipherScratch = plain[:0]
+		}
+		payload = plain
 	}
 
 	if compressed {

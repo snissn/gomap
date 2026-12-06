@@ -199,6 +199,27 @@ class TestWorkflowYAMLContracts(unittest.TestCase):
         self.assertNotIn("windows-caching-heavy-1", raw)
         self.assertIn("go vet -trimpath", raw)
         self.assertIn("go test -trimpath", raw)
+        ubuntu_steps = doc["jobs"]["treedb-ubuntu"]["steps"]
+        fuzz_step = next(
+            (s for s in ubuntu_steps if s.get("name") == "Run bounded storagefuzz native fuzz and stress sweep (Linux)"),
+            None,
+        )
+        self.assertIsNotNone(fuzz_step, "missing storagefuzz native fuzz/stress step in treedb-ubuntu")
+        self.assertEqual(str(fuzz_step.get("if", "")), "${{ runner.os == 'Linux' && matrix.shard == 1 }}")
+        self.assertEqual(str((fuzz_step.get("env") or {}).get("TREEDB_STORAGEFUZZ_STRESS", "")), "1")
+        self.assertIn("TestStorage(CutMatrix|ProcessKill)", str(fuzz_step.get("run", "")))
+        self.assertIn("-fuzz '^FuzzStorageKV$'", str(fuzz_step.get("run", "")))
+        self.assertIn("-fuzztime=10s", str(fuzz_step.get("run", "")))
+
+        race_steps = doc["jobs"]["treedb-race"]["steps"]
+        race_stress_step = next(
+            (s for s in race_steps if s.get("name") == "Run storagefuzz -race stress (Linux)"),
+            None,
+        )
+        self.assertIsNotNone(race_stress_step, "missing storagefuzz -race stress step in treedb-race")
+        self.assertEqual(str(race_stress_step.get("if", "")), "${{ matrix.shard == 1 }}")
+        self.assertEqual(str((race_stress_step.get("env") or {}).get("TREEDB_STORAGEFUZZ_STRESS", "")), "1")
+        self.assertIn("TestStorageRaceStress", str(race_stress_step.get("run", "")))
         # No non-matrix job in ci-full-sweep.yml may reference matrix.*
         for job_name, job in doc["jobs"].items():
             if isinstance(job, dict) and "strategy" not in job:
@@ -267,6 +288,36 @@ class TestCIScopeRouter(unittest.TestCase):
         self.assertIn(
             "github.com/snissn/gomap/TreeDB/internal/authorityinventory",
             plan["test_packages"],
+        )
+
+    def test_surgical_treedb_storage_change_includes_storagefuzz(self) -> None:
+        pkg_to_dir = dict(
+            SAMPLE_PKG_TO_DIR,
+            **{"github.com/snissn/gomap/TreeDB/internal/storagefuzz": "TreeDB/internal/storagefuzz"},
+        )
+        pkg_to_imports = dict(
+            SAMPLE_PKG_TO_IMPORTS,
+            **{"github.com/snissn/gomap/TreeDB/internal/storagefuzz": []},
+        )
+        db_plan = self._plan(
+            changed_files=["TreeDB/db/db.go"],
+            pkg_to_dir=pkg_to_dir,
+            pkg_to_imports=pkg_to_imports,
+        )
+        self.assertEqual(db_plan["tier"], "surgical")
+        self.assertIn(
+            "github.com/snissn/gomap/TreeDB/internal/storagefuzz",
+            db_plan["test_packages"],
+        )
+        # Unrelated downstream packages (like mongo_gateway) stay narrow.
+        gw_plan = self._plan(
+            changed_files=["TreeDB/mongo_gateway/server.go"],
+            pkg_to_dir=pkg_to_dir,
+            pkg_to_imports=pkg_to_imports,
+        )
+        self.assertNotIn(
+            "github.com/snissn/gomap/TreeDB/internal/storagefuzz",
+            gw_plan["test_packages"],
         )
 
     def test_tier05_draft_pr_preflight_only(self) -> None:

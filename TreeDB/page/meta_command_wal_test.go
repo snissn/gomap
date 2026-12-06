@@ -9,8 +9,6 @@ func TestMetaPageBodyAppliedCommandLSNRoundTrip(t *testing.T) {
 		SystemRootPageID:  33,
 		FreelistHeadID:    44,
 		TotalPages:        55,
-		ActiveSlabID:      66,
-		ActiveSlabTail:    77,
 		LastCommitHeight:  88,
 		AppliedCommandLSN: 99,
 		MaxEntryRevision:  100,

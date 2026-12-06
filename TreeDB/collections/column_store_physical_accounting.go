@@ -395,7 +395,7 @@ func columnStoreRowAssetPayloadAccounting(raw []byte, ref ColumnAssetRef, expect
 	if ref.Kind != ColumnAssetKindTCS1PartImage {
 		return ColumnStoreRowAssetByteAccounting{}, fmt.Errorf("row asset kind=%q want %q", ref.Kind, ColumnAssetKindTCS1PartImage)
 	}
-	if int64(len(raw)) != ref.Length {
+	if _, ok := columnAssetMatchesDecryptedRef(raw, ref); !ok {
 		return ColumnStoreRowAssetByteAccounting{}, fmt.Errorf("row asset bytes=%d does not match ref length=%d", len(raw), ref.Length)
 	}
 	cur := manifestCursor{raw: raw}

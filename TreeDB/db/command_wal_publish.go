@@ -17,6 +17,7 @@ import (
 	batchpkg "github.com/snissn/gomap/TreeDB/batch"
 	"github.com/snissn/gomap/TreeDB/internal/adaptive"
 	"github.com/snissn/gomap/TreeDB/internal/commitlog"
+	"github.com/snissn/gomap/TreeDB/internal/crypto"
 	"github.com/snissn/gomap/TreeDB/internal/durabilitycut"
 	"github.com/snissn/gomap/TreeDB/internal/rootpublication"
 	"github.com/snissn/gomap/TreeDB/internal/transactionowner"
@@ -727,9 +728,12 @@ type commandWALSegmentScanOptions struct {
 	seenLSNAppliedLSN uint64
 	seenLSNMax        uint64
 	maxWorkers        int
+	cipher            *crypto.FrameCipher
+	laneID            uint32
+	segmentID         uint32
 }
 
-func requireNoUnappliedCommandWALFrames(dir string, appliedLSN uint64, maxSegmentBytes int64) error {
+func requireNoUnappliedCommandWALFrames(dir string, appliedLSN uint64, maxSegmentBytes int64, fc *crypto.FrameCipher) error {
 	segments, err := listWALSegments(dir)
 	if err != nil {
 		return err
@@ -743,7 +747,11 @@ func requireNoUnappliedCommandWALFrames(dir string, appliedLSN uint64, maxSegmen
 		if !isCommandWALLaneSegment(seg) {
 			continue
 		}
-		scan, err := scanCommandWALSegmentWithSeen(seg.path, maxSegmentBytes, seg.seq == activeByLane[seg.lane], seenLSNs, appliedLSN)
+		scan, err := scanCommandWALSegmentWithOptions(seg.path, maxSegmentBytes, seg.seq == activeByLane[seg.lane], commandWALSegmentScanOptions{
+			seenLSNs:          seenLSNs,
+			seenLSNAppliedLSN: appliedLSN,
+			cipher:            fc,
+		})
 		if err != nil {
 			return err
 		}
@@ -793,7 +801,17 @@ func scanCommandWALSegmentWithOptions(path string, maxSegmentBytes int64, allowT
 	// payloads. TODO(command-wal): cache validated per-segment min/max LSN
 	// summaries once the cleanup manifest/catalog is introduced so restart
 	// does not rescan old covered typed bytes.
-	r, err := commitlog.NewReaderWithOptions(path, commitlog.Options{MaxSegmentSize: maxSegmentBytes})
+	readOpts := commitlog.Options{
+		MaxSegmentSize: maxSegmentBytes,
+		Cipher:         opts.cipher,
+	}
+	if opts.cipher != nil {
+		if lane, seq, isVLog, ok := parseLogSeq(filepath.Base(path)); ok && !isVLog {
+			readOpts.LaneID = uint32(lane)
+			readOpts.SegmentID = uint32(seq)
+		}
+	}
+	r, err := commitlog.NewReaderWithOptions(path, readOpts)
 	if err != nil {
 		return commandWALSegmentScanResult{}, err
 	}
@@ -802,7 +820,19 @@ func scanCommandWALSegmentWithOptions(path string, maxSegmentBytes int64, allowT
 }
 
 func scanCommandWALSegmentFileWithOptions(file *os.File, maxSegmentBytes int64, allowTerminalTail bool, opts commandWALSegmentScanOptions) (commandWALSegmentScanResult, error) {
-	r, err := commitlog.NewReaderFromFileWithOptions(file, commitlog.Options{MaxSegmentSize: maxSegmentBytes})
+	readOpts := commitlog.Options{
+		MaxSegmentSize: maxSegmentBytes,
+		Cipher:         opts.cipher,
+		LaneID:         opts.laneID,
+		SegmentID:      opts.segmentID,
+	}
+	if readOpts.Cipher != nil && readOpts.LaneID == 0 && readOpts.SegmentID == 0 && file != nil {
+		if lane, seq, isVLog, ok := parseLogSeq(filepath.Base(file.Name())); ok && !isVLog {
+			readOpts.LaneID = uint32(lane)
+			readOpts.SegmentID = uint32(seq)
+		}
+	}
+	r, err := commitlog.NewReaderFromFileWithOptions(file, readOpts)
 	if err != nil {
 		return commandWALSegmentScanResult{}, err
 	}
@@ -933,6 +963,7 @@ type commandWALCleanupScan struct {
 	capturedJournal    *commitlog.CommandJournalCleanupSnapshot
 	options            commandWALSegmentScanOptions
 	maxSegmentBytes    int64
+	cipher             *crypto.FrameCipher
 	beforeSegment      func(string)
 	decisions          []commandWALSegmentCleanupDecision
 	lineageErr         error
@@ -1001,7 +1032,12 @@ func (s *commandWALCleanupScan) scanFile(seg logSegment, file *os.File, active b
 	if active {
 		readBuffer = nil
 	}
-	r, err := readBuffer.Open(file, commitlog.Options{MaxSegmentSize: s.maxSegmentBytes})
+	r, err := readBuffer.Open(file, commitlog.Options{
+		MaxSegmentSize: s.maxSegmentBytes,
+		Cipher:         s.cipher,
+		LaneID:         uint32(seg.lane),
+		SegmentID:      uint32(seg.seq),
+	})
 	if err != nil {
 		s.hardErr = errors.Join(s.hardErr, fmt.Errorf("open reader for command WAL segment %s: %w", filepath.Base(seg.path), err))
 		return false

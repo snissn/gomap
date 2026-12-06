@@ -94,9 +94,6 @@ func TestKnownNonAuthoritySurfacesFailClosed(t *testing.T) {
 		"collections.ColumnAssetKind.ColumnAssetKindQueryReadyBase":             ActivationNonAuthoritative,
 		"collections.ColumnAssetKind.ColumnAssetKindQueryReadyDelta":            ActivationNonAuthoritative,
 		"collections.ColumnAssetKind.ColumnAssetKindQueryReadyConsolidatedBase": ActivationNonAuthoritative,
-		"collections.LegacyVectorSidecar":                                       ActivationNonAuthoritative,
-		"page.MetaPageBody.ActiveSlabID":                                        ActivationQuarantined,
-		"page.MetaPageBody.ActiveSlabTail":                                      ActivationQuarantined,
 	}
 	for _, row := range Rows {
 		state, ok := want[row.Field]

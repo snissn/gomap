@@ -370,7 +370,7 @@ func appendColumnVectorGraphRowRefStatePayload(appender *columnPhysicalAssetSegm
 }
 
 func validateColumnVectorGraphPreparedRowRefStateRef(payload columnVectorGraphPreparedRowRefStatePayload, ref ColumnAssetRef, generation uint64) error {
-	if ref.Namespace != payload.Config.AssetManager.Namespace || ref.Kind != ColumnAssetKindTCS1TypedColumnPart || ref.Generation != generation || ref.PartID != payload.PartID || ref.Length != payload.Bytes {
+	if ref.Namespace != payload.Config.AssetManager.Namespace || ref.Kind != ColumnAssetKindTCS1TypedColumnPart || ref.Generation != generation || ref.PartID != payload.PartID || !columnAssetMatchesDecryptedRefLen(payload.Bytes, ref) {
 		return fmt.Errorf("collections: invalid column_graph row-ref state asset ref %+v", ref)
 	}
 	if ref.Offset%8 != 0 {
@@ -652,7 +652,14 @@ func openColumnVectorGraphRowRefStateFieldDirectViewWithSourceAccess(rootDir, co
 }
 
 func openColumnVectorGraphRowRefStateFieldDirectViewFromRaw(rootDir, collection string, state columnVectorIndexStateSnapshot, asset columnVectorIndexStateAssetSnapshot, field columnVectorGraphRowRefStateField, manager *mappedresource.Manager, sourceCfg ColumnStoreConfig, adapterColumn typedColumnAdapterColumn, raw []byte, access *columnVectorGraphSourceAccess) (typeddecode.PreparedInt64DirectView, bool, error) {
-	if int64(len(raw)) != asset.AssetBytes || int64(len(raw)) != asset.Ref.Length {
+	if hasColumnAssetEncryptedEnvelope(raw) {
+		plain, decErr := OpenColumnAssetBlock(columnAssetCipherForRoot(rootDir), asset.Ref.FileID, asset.Ref.Offset, raw)
+		if decErr != nil {
+			return typeddecode.PreparedInt64DirectView{}, false, decErr
+		}
+		raw = plain
+	}
+	if !columnAssetMatchesLogicalBytes(int64(len(raw)), asset.AssetBytes, asset.Ref) {
 		return typeddecode.PreparedInt64DirectView{}, false, fmt.Errorf("bytes=%d manifest=%d ref=%d", len(raw), asset.AssetBytes, asset.Ref.Length)
 	}
 	image, err := typedcolumn.ParseColumnPartImage(raw)
