@@ -21446,6 +21446,18 @@ func (c *Collection) updateBatchOnce(items []updateBatchItem, mode updateBatchMo
 						}
 						c.setMeta(plan.meta)
 						if commandWALBufferedMode {
+							if useBufferedRead && plan.bufferedBase {
+								// Publishing a CommandWAL no-op drains pending buffered writes,
+								// which can advance on-disk catalog/manifest metadata and
+								// invalidate pre-flush plan.meta. Flush first and replan against
+								// the durable post-flush snapshot.
+								if err := c.flushBufferedWritesWithVectorAdmissionLocked(); err != nil {
+									return err
+								}
+								useBufferedRead = false
+								replan = true
+								return nil
+							}
 							intent, err := c.newCollectionUpdateCommandWALIntent(nil, nil)
 							if err != nil {
 								return err
