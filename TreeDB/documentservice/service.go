@@ -258,6 +258,9 @@ func (s *Service) createIndexLocked(ctx context.Context, req CreateIndexRequest)
 	if err != nil {
 		return IndexInfo{}, err
 	}
+	if req.TypedInput && metric != MetricCosine {
+		return IndexInfo{}, serviceErrorf(CodeUnsupported, "typed_input requires metric %q", MetricCosine)
+	}
 	if existingMeta != nil && vectorOptions.strategy != defaultStrategy {
 		return IndexInfo{}, serviceError(CodeConflict, "existing index has incompatible vector strategy")
 	}

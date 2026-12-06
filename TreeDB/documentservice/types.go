@@ -703,17 +703,11 @@ func scalarU8QuantizedRerankCapabilityDeclared(def collections.VectorIndexDefini
 	return false
 }
 
-// typedDenseQuantizedRerankCapabilityDeclared reports whether a typed
+// typedDenseQuantizedRerankCapabilityDeclared reports whether a typed cosine
 // float32 column_graph index declares a legacy scalar_u8/v1 asset supported by
-// the public typed quantized rerank validator (validatePublicTypedScalarU8Index)
-// across cosine, l2, or inner_product metrics.
+// the public typed quantized rerank validator and EnsureColumnGraphServing.
 func typedDenseQuantizedRerankCapabilityDeclared(def collections.VectorIndexDefinition) bool {
-	if def.Strategy != collections.VectorIndexStrategyColumnGraph || def.Encoding != collections.VectorIndexEncodingFloat32 {
-		return false
-	}
-	switch def.Metric {
-	case collections.VectorMetricCosine, collections.VectorMetricL2, collections.VectorMetricInnerProduct:
-	default:
+	if def.Strategy != collections.VectorIndexStrategyColumnGraph || def.Metric != collections.VectorMetricCosine || def.Encoding != collections.VectorIndexEncodingFloat32 {
 		return false
 	}
 	for _, q := range def.QuantizedIndexes {
