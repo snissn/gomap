@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"os"
 	"strconv"
@@ -1542,6 +1543,31 @@ func parseBeginTxOptions(toks []tdbsql.Token) (*stdsql.TxOptions, error) {
 	return opts, nil
 }
 
+func parseEndTxOptions(toks []tdbsql.Token) error {
+	i := 0
+	if i < len(toks) && (strings.EqualFold(toks[i].Raw, "TRANSACTION") || strings.EqualFold(toks[i].Raw, "WORK")) {
+		i++
+	}
+	if i == len(toks) {
+		return nil
+	}
+	if strings.EqualFold(toks[i].Raw, "AND") {
+		if i+2 < len(toks) &&
+			strings.EqualFold(toks[i+1].Raw, "NO") &&
+			strings.EqualFold(toks[i+2].Raw, "CHAIN") &&
+			i+3 == len(toks) {
+			return nil
+		}
+		if i+1 < len(toks) && strings.EqualFold(toks[i+1].Raw, "CHAIN") {
+			return fmt.Errorf("%w: chained transactions (AND CHAIN) are not supported", tdbsql.ErrTransactionsUnsupported)
+		}
+	}
+	if strings.EqualFold(toks[i].Raw, "TO") {
+		return fmt.Errorf("%w: savepoints are not supported", tdbsql.ErrTransactionsUnsupported)
+	}
+	return fmt.Errorf("%w: unsupported transaction termination option %q", tdbsql.ErrTransactionsUnsupported, toks[i].Raw)
+}
+
 func (c *connHandler) tryHandleTxnControl(ctx context.Context, s string) (bool, error) {
 	if hasMultipleStatements(s) {
 		return true, errMultiStatement
@@ -1595,6 +1621,9 @@ func (c *connHandler) tryHandleTxnControl(ctx context.Context, s string) (bool, 
 		return true, c.wc.writeCommandComplete("BEGIN")
 
 	case "COMMIT", "END":
+		if err := parseEndTxOptions(toks[1:]); err != nil {
+			return true, err
+		}
 		if c.txState == 'E' {
 			// Per PG spec, COMMIT in a failed transaction rolls back and returns ROLLBACK tag.
 			if c.tx != nil {
@@ -1620,9 +1649,8 @@ func (c *connHandler) tryHandleTxnControl(ctx context.Context, s string) (bool, 
 		return true, c.wc.writeCommandComplete("COMMIT")
 
 	case "ROLLBACK", "ABORT":
-		// Reject ROLLBACK TO SAVEPOINT fail-closed.
-		if len(toks) >= 2 && strings.EqualFold(toks[1].Raw, "TO") {
-			return true, &PGError{Code: SQLStateFeatureNotSupported, Message: "savepoints are not supported"}
+		if err := parseEndTxOptions(toks[1:]); err != nil {
+			return true, err
 		}
 		if c.tx != nil {
 			_ = c.tx.Rollback()
@@ -2190,8 +2218,13 @@ func inferExprOID(e tdbsql.Expr, scope *selectSchemaScope) uint32 {
 		return scope.lookupIdentOID(x)
 	case *tdbsql.LiteralExpr:
 		switch x.Val.Kind {
-		case query.KindInt64, query.KindUint64:
+		case query.KindInt64:
 			return OIDInt8
+		case query.KindUint64:
+			if x.Val.U64 <= math.MaxInt64 {
+				return OIDInt8
+			}
+			return OIDText
 		case query.KindFloat64:
 			return OIDFloat8
 		case query.KindBool:

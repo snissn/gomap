@@ -2448,6 +2448,153 @@ func TestPGWire_SchemalessCaseBinaryOIDFallback(t *testing.T) {
 	expectReady(t, c, 'I')
 }
 
+func TestPGWire_Uint64ColumnUsesOIDTextAndPreservesFullRange(t *testing.T) {
+	if got := rowColTypeToOID(collections.RowColUint64); got != OIDText {
+		t.Fatalf("rowColTypeToOID(RowColUint64) = %d, want OIDText (%d)", got, OIDText)
+	}
+
+	env := startTestServer(t, Config{DefaultEngine: "row"})
+	c := dialPG(t, "tcp", env.addr, false)
+	defer c.close()
+
+	if res := c.simpleQuery(`CREATE TABLE u64_vals (id bigint NOT NULL PRIMARY KEY, u uint64 NOT NULL)`); res.err != nil {
+		t.Fatalf("CREATE TABLE: %v", res.err)
+	}
+	if res := c.simpleQuery(`INSERT INTO u64_vals (id, u) VALUES (1, 18446744073709551615), (2, 42)`); res.err != nil {
+		t.Fatalf("INSERT: %v", res.err)
+	}
+
+	// Extended query requesting binary format for the uint64 column must advertise
+	// OIDText (25) and transmit exact ASCII decimal digits for both >MaxInt64 and <=MaxInt64.
+	c.writeParse("q_u64", `SELECT u FROM u64_vals ORDER BY id`, nil)
+	c.writeBind("", "q_u64", nil, nil, []int16{FormatBinary})
+	c.writeDescribe('P', "")
+	c.writeExecute("", 0)
+	c.writeSync()
+
+	expectMsg(t, c, respParseComplete)
+	expectMsg(t, c, respBindComplete)
+
+	typ, payload, err := c.readMsg()
+	if err != nil || typ != respRowDescription {
+		t.Fatalf("expected RowDescription, got %q %v", typ, err)
+	}
+	cols := parseRowDescription(payload)
+	if len(cols) != 1 || cols[0].OID != OIDText || cols[0].Format != FormatBinary {
+		t.Fatalf("RowDescription = %+v, want single OIDText(%d) FormatBinary", cols, OIDText)
+	}
+
+	want := []string{"18446744073709551615", "42"}
+	for i, w := range want {
+		typ, payload, err = c.readMsg()
+		if err != nil || typ != respDataRow {
+			t.Fatalf("row %d: expected DataRow, got %q %v", i, typ, err)
+		}
+		row := parseDataRow(payload)
+		if len(row) != 1 || string(row[0]) != w {
+			t.Fatalf("row %d: DataRow = %q (%x), want %q", i, row, row, w)
+		}
+	}
+	expectCommandComplete(t, c, "SELECT 2")
+	expectReady(t, c, 'I')
+
+	// Simple text query must also return the exact uint64 values with OIDText.
+	res := c.simpleQuery(`SELECT u FROM u64_vals ORDER BY id`)
+	if res.err != nil {
+		t.Fatalf("simple SELECT u64: %v", res.err)
+	}
+	if len(res.cols) != 1 || res.cols[0].OID != OIDText {
+		t.Fatalf("simple cols = %+v, want OIDText(%d)", res.cols, OIDText)
+	}
+	if len(res.rows) != 2 || string(res.rows[0][0]) != "18446744073709551615" || string(res.rows[1][0]) != "42" {
+		t.Fatalf("simple rows = %q, want [18446744073709551615, 42]", res.rows)
+	}
+}
+
+func TestPGWire_ChainedTxnTerminationRejectedFailClosed(t *testing.T) {
+	env := startTestServer(t, Config{})
+	c := dialPG(t, "tcp", env.addr, false)
+	defer c.close()
+
+	if res := c.simpleQuery(`CREATE TABLE chain_t WITH (document_format = 'json')`); res.err != nil {
+		t.Fatalf("CREATE TABLE: %v", res.err)
+	}
+
+	// BEGIN -> INSERT -> COMMIT AND CHAIN must fail with 0A000 before committing,
+	// transition the active transaction to 'E', and ROLLBACK must undo the insert.
+	if res := c.simpleQuery(`BEGIN`); res.err != nil || res.state != 'T' {
+		t.Fatalf("BEGIN: err=%v state=%q", res.err, res.state)
+	}
+	if res := c.simpleQuery(`INSERT INTO chain_t (_id, v) VALUES ('1', 'uncommitted')`); res.err != nil || res.state != 'T' {
+		t.Fatalf("INSERT: err=%v state=%q", res.err, res.state)
+	}
+	res := c.simpleQuery(`COMMIT AND CHAIN`)
+	if res.err == nil {
+		t.Fatalf("COMMIT AND CHAIN: expected error, got success")
+	}
+	if res.err.Code != SQLStateFeatureNotSupported {
+		t.Fatalf("COMMIT AND CHAIN: SQLSTATE = %s, want %s (%v)", res.err.Code, SQLStateFeatureNotSupported, res.err)
+	}
+	if res.state != 'E' {
+		t.Fatalf("COMMIT AND CHAIN: state = %q, want 'E'", res.state)
+	}
+	// ROLLBACK AND CHAIN while in 'E' must also fail with 0A000 and keep 'E'.
+	res = c.simpleQuery(`ROLLBACK AND CHAIN`)
+	if res.err == nil || res.err.Code != SQLStateFeatureNotSupported || res.state != 'E' {
+		t.Fatalf("ROLLBACK AND CHAIN in 'E': err=%v state=%q, want 0A000 and 'E'", res.err, res.state)
+	}
+	// Plain ROLLBACK cleans up the aborted transaction and rolls back the insert.
+	if res := c.simpleQuery(`ROLLBACK`); res.err != nil || res.state != 'I' {
+		t.Fatalf("ROLLBACK: err=%v state=%q", res.err, res.state)
+	}
+	check := c.simpleQuery(`SELECT count(*) FROM chain_t`)
+	if check.err != nil || len(check.rows) != 1 || string(check.rows[0][0]) != "0" {
+		t.Fatalf("after ROLLBACK: rows = %q err = %v, want count 0", check.rows, check.err)
+	}
+
+	// ROLLBACK AND CHAIN in an active transaction must fail with 0A000 and transition to 'E'.
+	if res := c.simpleQuery(`BEGIN`); res.err != nil || res.state != 'T' {
+		t.Fatalf("BEGIN 2: err=%v state=%q", res.err, res.state)
+	}
+	if res := c.simpleQuery(`INSERT INTO chain_t (_id, v) VALUES ('2', 'uncommitted2')`); res.err != nil || res.state != 'T' {
+		t.Fatalf("INSERT 2: err=%v state=%q", res.err, res.state)
+	}
+	res = c.simpleQuery(`ROLLBACK WORK AND CHAIN`)
+	if res.err == nil || res.err.Code != SQLStateFeatureNotSupported || res.state != 'E' {
+		t.Fatalf("ROLLBACK WORK AND CHAIN: err=%v state=%q, want 0A000 and 'E'", res.err, res.state)
+	}
+	if res := c.simpleQuery(`ROLLBACK`); res.err != nil || res.state != 'I' {
+		t.Fatalf("ROLLBACK 2: err=%v state=%q", res.err, res.state)
+	}
+	check = c.simpleQuery(`SELECT count(*) FROM chain_t`)
+	if check.err != nil || len(check.rows) != 1 || string(check.rows[0][0]) != "0" {
+		t.Fatalf("after ROLLBACK 2: rows = %q err = %v, want count 0", check.rows, check.err)
+	}
+
+	// COMMIT AND NO CHAIN (with optional WORK/TRANSACTION) succeeds and commits.
+	if res := c.simpleQuery(`BEGIN`); res.err != nil || res.state != 'T' {
+		t.Fatalf("BEGIN 3: err=%v state=%q", res.err, res.state)
+	}
+	if res := c.simpleQuery(`INSERT INTO chain_t (_id, v) VALUES ('3', 'committed')`); res.err != nil || res.state != 'T' {
+		t.Fatalf("INSERT 3: err=%v state=%q", res.err, res.state)
+	}
+	if res := c.simpleQuery(`COMMIT TRANSACTION AND NO CHAIN`); res.err != nil || res.state != 'I' || res.tag != "COMMIT" {
+		t.Fatalf("COMMIT TRANSACTION AND NO CHAIN: err=%v state=%q tag=%q", res.err, res.state, res.tag)
+	}
+	check = c.simpleQuery(`SELECT count(*) FROM chain_t`)
+	if check.err != nil || len(check.rows) != 1 || string(check.rows[0][0]) != "1" {
+		t.Fatalf("after COMMIT AND NO CHAIN: rows = %q err = %v, want count 1", check.rows, check.err)
+	}
+
+	// Unknown trailing tokens on COMMIT/ROLLBACK outside a transaction also fail with 0A000 cleanly.
+	for _, stmt := range []string{`COMMIT AND CHAIN`, `ROLLBACK AND CHAIN`, `COMMIT PREPARED 'x'`, `ROLLBACK TRANSACTION TO SAVEPOINT sp1`} {
+		r := c.simpleQuery(stmt)
+		if r.err == nil || r.err.Code != SQLStateFeatureNotSupported || r.state != 'I' {
+			t.Fatalf("%s outside txn: err=%v state=%q, want 0A000 and 'I'", stmt, r.err, r.state)
+		}
+	}
+}
+
 // --- 7. Benchmarks ---
 
 func setupBenchTable(b *testing.B, rows int64) (*testEnv, *pgClient) {

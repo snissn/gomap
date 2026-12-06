@@ -207,8 +207,13 @@ func oidTypeSize(oid uint32) int16 {
 
 func rowColTypeToOID(t collections.RowColumnType) uint32 {
 	switch t {
-	case collections.RowColInt64, collections.RowColUint64:
+	case collections.RowColInt64:
 		return OIDInt8
+	case collections.RowColUint64:
+		// PostgreSQL bigint (OIDInt8) is signed 64-bit and cannot represent
+		// uint64 values above math.MaxInt64. Advertise OIDText so the full
+		// uint64 range encodes losslessly as ASCII decimal in text and binary.
+		return OIDText
 	case collections.RowColFloat64:
 		return OIDFloat8
 	case collections.RowColBool:
