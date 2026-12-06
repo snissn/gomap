@@ -466,10 +466,13 @@ type CollectionManager struct {
 	txnKeyVer      map[txnKeyID]uint64
 	txnEvictedSeq  uint64
 
-	changeStreamActive   atomic.Bool
-	changeStreamCommitMu sync.RWMutex
-	changeStreamInitMu   sync.Mutex
-	changeStreams        *changeStreamHub
+	changeStreamActive          atomic.Bool
+	changeStreamCommitMu        sync.RWMutex
+	changeStreamInitMu          sync.Mutex
+	changeStreams               *changeStreamHub
+	changeStreamShared          atomic.Pointer[sharedChangeStreamState]
+	changeStreamSharedCounted   bool
+	changeStreamTracksLifecycle bool
 }
 
 type collectionManagerOptions struct {
@@ -1959,7 +1962,7 @@ func OpenCollectionForRaftSourceV1(database *backenddb.DB, name string) (*Collec
 }
 
 func newCollectionManager(database *backenddb.DB, opts collectionManagerOptions) *CollectionManager {
-	manager := &CollectionManager{db: database}
+	manager := &CollectionManager{db: database, changeStreamTracksLifecycle: opts.registerBackendHooks}
 	if database != nil {
 		release, err := database.AdmitLegacyCommandProducer()
 		if errors.Is(err, backenddb.ErrNativeSemanticUnsupported) {

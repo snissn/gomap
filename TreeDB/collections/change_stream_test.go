@@ -3856,14 +3856,13 @@ func TestChangeStream_HooklessManagerReleasedOnDBClose(t *testing.T) {
 
 		sharedChangeStreamRegistryMu.Lock()
 		_, presentAfterClose := sharedChangeStreamRegistry[database]
-		remainingManagers := len(shared.managers)
 		remainingRefs := shared.refs
 		sharedChangeStreamRegistryMu.Unlock()
 		if presentAfterClose {
 			t.Fatal("expected database to be evicted from sharedChangeStreamRegistry on db.Close")
 		}
-		if remainingManagers != 0 || remainingRefs != 0 {
-			t.Fatalf("expected shared managers/refs cleared on db.Close, got managers=%d refs=%d", remainingManagers, remainingRefs)
+		if remainingRefs != 0 {
+			t.Fatalf("expected shared refs cleared on db.Close, got refs=%d", remainingRefs)
 		}
 		shared.hub.mu.Lock()
 		hubClosed := shared.hub.closed
@@ -3952,6 +3951,97 @@ func TestChangeStream_HooklessManagerReleasedOnDBClose(t *testing.T) {
 		ev2 := nextChangeEventWithTimeout(t, w2, 2*time.Second)
 		if string(ev2.DocumentID) != "k2" {
 			t.Fatalf("resumed docID=%q, want k2", string(ev2.DocumentID))
+		}
+	})
+
+	t.Run("TransientHooklessManagersNotRetained", func(t *testing.T) {
+		// Structural guarantee: sharedChangeStreamState must hold zero map fields
+		// and zero strong *CollectionManager references.
+		stateType := reflect.TypeOf(sharedChangeStreamState{})
+		mgrPtrType := reflect.TypeOf((*CollectionManager)(nil))
+		for i := 0; i < stateType.NumField(); i++ {
+			f := stateType.Field(i)
+			if f.Type.Kind() == reflect.Map {
+				t.Fatalf("sharedChangeStreamState must not contain map field %q (%s)", f.Name, f.Type)
+			}
+			if f.Type == mgrPtrType {
+				t.Fatalf("sharedChangeStreamState must not retain *CollectionManager field %q", f.Name)
+			}
+		}
+
+		dir := t.TempDir()
+		database, err := backenddb.Open(backenddb.Options{
+			Dir:        dir,
+			Durability: backenddb.DurabilityWALOffRelaxed,
+		})
+		if err != nil {
+			t.Fatalf("open db: %v", err)
+		}
+
+		mgr := NewCollectionManager(database)
+		_ = mustCreateAndOpenCollection(t, mgr, "raft.transient")
+		w, err := mgr.Watch(context.Background(), WatchOptions{Collection: "raft.transient"})
+		if err != nil {
+			t.Fatalf("Watch: %v", err)
+		}
+		defer func() { _ = w.Close() }()
+
+		shared := mgr.ensureSharedChangeStreamState()
+		if shared == nil {
+			t.Fatal("expected non-nil sharedChangeStreamState")
+		}
+		sharedChangeStreamRegistryMu.Lock()
+		refsBefore := shared.refs
+		sharedChangeStreamRegistryMu.Unlock()
+		if refsBefore != 1 {
+			t.Fatalf("refs before transient hookless managers = %d, want 1", refsBefore)
+		}
+
+		// Create 100 transient hookless replay managers on the open DB without calling Close().
+		var lastHookless *CollectionManager
+		for i := 0; i < 100; i++ {
+			transient := newCollectionManager(database, collectionManagerOptions{})
+			if transient.changeStreamShared.Load() != shared {
+				t.Fatalf("transient manager %d did not attach to shared state", i)
+			}
+			if !transient.changeStreamEnabled() {
+				t.Fatalf("transient manager %d did not inherit active change-stream state", i)
+			}
+			lastHookless = transient
+		}
+
+		sharedChangeStreamRegistryMu.Lock()
+		refsAfter := shared.refs
+		sharedChangeStreamRegistryMu.Unlock()
+		if refsAfter != refsBefore {
+			t.Fatalf("shared.refs grew after 100 transient hookless managers: got %d, want %d", refsAfter, refsBefore)
+		}
+
+		// Verify cross-visibility from a hookless manager to the hooked manager watcher.
+		colHookless, err := lastHookless.OpenCollection("raft.transient")
+		if err != nil {
+			t.Fatalf("lastHookless.OpenCollection: %v", err)
+		}
+		if _, err := colHookless.Insert([]byte("from-hookless"), []byte(`{"_id":"from-hookless","v":1}`)); err != nil {
+			t.Fatalf("colHookless.Insert: %v", err)
+		}
+		ev := nextChangeEventWithTimeout(t, w, 2*time.Second)
+		if string(ev.DocumentID) != "from-hookless" {
+			t.Fatalf("watcher got docID=%q, want from-hookless", string(ev.DocumentID))
+		}
+
+		if err := mgr.Close(); err != nil {
+			t.Fatalf("mgr.Close: %v", err)
+		}
+		if err := database.Close(); err != nil {
+			t.Fatalf("database.Close: %v", err)
+		}
+
+		sharedChangeStreamRegistryMu.Lock()
+		_, presentAfterClose := sharedChangeStreamRegistry[database]
+		sharedChangeStreamRegistryMu.Unlock()
+		if presentAfterClose {
+			t.Fatal("expected database evicted from sharedChangeStreamRegistry after close")
 		}
 	})
 }

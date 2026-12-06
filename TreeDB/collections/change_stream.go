@@ -182,7 +182,6 @@ type sharedChangeStreamState struct {
 	active          atomic.Bool
 	hub             *changeStreamHub
 	refs            int
-	managers        map[*CollectionManager]struct{}
 	closeUnregister func()
 }
 
@@ -214,12 +213,7 @@ func (s *sharedChangeStreamState) setActive(active bool) {
 	if s == nil {
 		return
 	}
-	sharedChangeStreamRegistryMu.Lock()
 	s.active.Store(active)
-	for mgr := range s.managers {
-		mgr.changeStreamActive.Store(active)
-	}
-	sharedChangeStreamRegistryMu.Unlock()
 }
 
 func (h *changeStreamHub) setActiveLocked(m *CollectionManager, active bool) {
@@ -374,7 +368,13 @@ type changeEventDraft struct {
 }
 
 func (m *CollectionManager) changeStreamEnabled() bool {
-	return m != nil && m.changeStreamActive.Load()
+	if m == nil {
+		return false
+	}
+	if shared := m.changeStreamShared.Load(); shared != nil {
+		return shared.active.Load() && !m.closing.Load()
+	}
+	return m.changeStreamActive.Load()
 }
 
 // enterChangeStreamCommit enters the linearizable change-stream commit
@@ -395,10 +395,8 @@ func (m *CollectionManager) changeStreamCommitLock() *sync.RWMutex {
 	if m == nil {
 		return nil
 	}
-	if m.backendDBForChangeStream() != nil {
-		if hub := m.changeStreams; hub != nil && hub.shared != nil {
-			return &hub.shared.commitMu
-		}
+	if shared := m.changeStreamShared.Load(); shared != nil {
+		return &shared.commitMu
 	}
 	return &m.changeStreamCommitMu
 }
@@ -409,12 +407,12 @@ func (m *CollectionManager) enterChangeStreamCommit() (captured bool, exclusive 
 		return false, false
 	}
 	commitMu.RLock()
-	if !m.changeStreamActive.Load() {
+	if !m.changeStreamEnabled() {
 		return false, false
 	}
 	commitMu.RUnlock()
 	commitMu.Lock()
-	if !m.changeStreamActive.Load() {
+	if !m.changeStreamEnabled() {
 		return false, true
 	}
 	return true, true
@@ -443,12 +441,12 @@ func (m *CollectionManager) backendDBForChangeStream() *backenddb.DB {
 }
 
 func attachManagerToSharedLocked(shared *sharedChangeStreamState, m *CollectionManager) {
-	if _, exists := shared.managers[m]; !exists {
-		shared.managers[m] = struct{}{}
+	if m.changeStreamTracksLifecycle && !m.changeStreamSharedCounted {
+		m.changeStreamSharedCounted = true
 		shared.refs++
 	}
 	m.changeStreams = shared.hub
-	m.changeStreamActive.Store(shared.active.Load())
+	m.changeStreamShared.Store(shared)
 }
 
 func (m *CollectionManager) ensureSharedChangeStreamStateLocked() *sharedChangeStreamState {
@@ -490,9 +488,8 @@ func (m *CollectionManager) ensureSharedChangeStreamStateLocked() *sharedChangeS
 			watchers:   make(map[*ChangeStream]struct{}),
 		}
 		shared = &sharedChangeStreamState{
-			db:       db,
-			hub:      hub,
-			managers: make(map[*CollectionManager]struct{}, 1),
+			db:  db,
+			hub: hub,
 		}
 		hub.shared = shared
 		sharedChangeStreamRegistry[db] = shared
@@ -536,26 +533,28 @@ func (m *CollectionManager) detachSharedChangeStreamState() {
 	if m == nil {
 		return
 	}
-	m.changeStreamInitMu.Lock()
-	hub := m.changeStreams
-	m.changeStreamInitMu.Unlock()
-	if hub == nil || hub.shared == nil {
+	shared := m.changeStreamShared.Load()
+	if shared == nil {
 		return
 	}
-	shared := hub.shared
 	var unregister func()
+	shared.commitMu.Lock()
+	shared.hub.mu.Lock()
 	sharedChangeStreamRegistryMu.Lock()
-	if _, ok := shared.managers[m]; ok {
-		delete(shared.managers, m)
-		shared.refs--
-		m.changeStreamActive.Store(false)
-		if shared.refs == 0 && sharedChangeStreamRegistry[shared.db] == shared {
+	if m.changeStreamSharedCounted {
+		m.changeStreamSharedCounted = false
+		if shared.refs > 0 {
+			shared.refs--
+		}
+		if shared.refs == 0 && (len(shared.hub.watchers) == 0 || shared.db.IsClosing()) && sharedChangeStreamRegistry[shared.db] == shared {
 			delete(sharedChangeStreamRegistry, shared.db)
 			unregister = shared.closeUnregister
 			shared.closeUnregister = nil
 		}
 	}
 	sharedChangeStreamRegistryMu.Unlock()
+	shared.hub.mu.Unlock()
+	shared.commitMu.Unlock()
 	if unregister != nil {
 		unregister()
 	}
@@ -1684,10 +1683,6 @@ func (s *sharedChangeStreamState) closeForDB() {
 	}
 	s.closeUnregister = nil
 	s.active.Store(false)
-	for mgr := range s.managers {
-		mgr.changeStreamActive.Store(false)
-		delete(s.managers, mgr)
-	}
 	s.refs = 0
 	sharedChangeStreamRegistryMu.Unlock()
 
@@ -1751,18 +1746,42 @@ func (m *CollectionManager) closeChangeStreams() {
 	defer commitMu.Unlock()
 
 	hub.mu.Lock()
+	if hub.closed {
+		if shared := hub.shared; shared != nil {
+			sharedChangeStreamRegistryMu.Lock()
+			if m.changeStreamSharedCounted {
+				m.changeStreamSharedCounted = false
+				if shared.refs > 0 {
+					shared.refs--
+				}
+			}
+			sharedChangeStreamRegistryMu.Unlock()
+		}
+		m.changeStreamActive.Store(false)
+		hub.mu.Unlock()
+		return
+	}
+
+	var watchers []*ChangeStream
+	if hub.shared != nil {
+		for w := range hub.watchers {
+			if w.manager == m {
+				watchers = append(watchers, w)
+				delete(hub.watchers, w)
+			}
+		}
+	}
+
 	isLast := true
 	if shared := hub.shared; shared != nil {
 		sharedChangeStreamRegistryMu.Lock()
-		if _, ok := shared.managers[m]; !ok {
-			sharedChangeStreamRegistryMu.Unlock()
-			hub.mu.Unlock()
-			return
+		if m.changeStreamSharedCounted {
+			m.changeStreamSharedCounted = false
+			if shared.refs > 0 {
+				shared.refs--
+			}
 		}
-		delete(shared.managers, m)
-		shared.refs--
-		m.changeStreamActive.Store(false)
-		isLast = shared.refs == 0
+		isLast = shared.refs == 0 && (len(hub.watchers) == 0 || shared.db.IsClosing())
 		if isLast && sharedChangeStreamRegistry[shared.db] == shared {
 			delete(sharedChangeStreamRegistry, shared.db)
 			unregister = shared.closeUnregister
@@ -1770,15 +1789,9 @@ func (m *CollectionManager) closeChangeStreams() {
 		}
 		sharedChangeStreamRegistryMu.Unlock()
 	}
+	m.changeStreamActive.Store(false)
 
-	var watchers []*ChangeStream
 	if !isLast {
-		for w := range hub.watchers {
-			if w.manager == m {
-				watchers = append(watchers, w)
-				delete(hub.watchers, w)
-			}
-		}
 		if !hub.historyPersist && len(hub.watchers) == 0 {
 			hub.disableCaptureLocked(m)
 		}
@@ -1805,7 +1818,6 @@ func (m *CollectionManager) closeChangeStreams() {
 		}
 		hub.historyClear()
 		hub.history = nil
-		watchers = make([]*ChangeStream, 0, len(hub.watchers))
 		for w := range hub.watchers {
 			watchers = append(watchers, w)
 			delete(hub.watchers, w)
