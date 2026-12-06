@@ -40,10 +40,26 @@ type CTEDef struct {
 	Query   *SelectStmt
 }
 
+// ExplainOptions holds parsed PostgreSQL EXPLAIN (...) option flags.
+// A nil *ExplainOptions on SelectStmt (when Explain == true) represents plain EXPLAIN.
+type ExplainOptions struct {
+	Analyze  bool
+	Verbose  bool
+	Costs    *bool // nil means default (true)
+	Buffers  bool
+	Timing   *bool // nil means default (true when Analyze)
+	Summary  *bool // nil means default
+	Settings bool
+	WAL      bool
+	Memory   bool
+	Format   string // normalized uppercase: "", "TEXT", "JSON", "XML", "YAML"
+}
+
 // SelectStmt represents [WITH ...] SELECT [DISTINCT] ... [FROM ...] [UNNEST ...] [JOIN ...]
 // [WHERE ...] [GROUP BY ...] [HAVING ...] [ORDER BY ...] [LIMIT ...] [OFFSET ...].
 type SelectStmt struct {
 	Explain     bool
+	ExplainOpts *ExplainOptions
 	Distinct    bool
 	With        []*CTEDef
 	Select      []SelectItem
@@ -166,12 +182,13 @@ type DDLOption struct {
 }
 
 // CreateTableStmt represents:
-// CREATE TABLE [IF NOT EXISTS] name [(col type [NOT NULL | NULL] [PRIMARY KEY], ...)]
+// CREATE [TEMP | TEMPORARY] TABLE [IF NOT EXISTS] name [(col type [NOT NULL | NULL] [PRIMARY KEY], ...)]
 //
 //	[ENGINE = document|row|column|hybrid|vector]
 //	[WITH (key = val, ...)]
 type CreateTableStmt struct {
 	Name        string
+	Temporary   bool
 	IfNotExists bool
 	Columns     []ColumnDef
 	Engine      string

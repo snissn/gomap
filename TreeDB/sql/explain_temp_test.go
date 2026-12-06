@@ -1,0 +1,495 @@
+package sql_test
+
+import (
+	"context"
+	stdsql "database/sql"
+	"errors"
+	"fmt"
+	"strings"
+	"sync"
+	"testing"
+
+	tdbsql "github.com/snissn/gomap/TreeDB/sql"
+)
+
+func boolPtr(v bool) *bool { return &v }
+
+func TestParseExplainOptions(t *testing.T) {
+	tests := []struct {
+		name     string
+		sql      string
+		wantOpts *tdbsql.ExplainOptions
+	}{
+		{
+			name:     "plain_explain",
+			sql:      `EXPLAIN SELECT id FROM items`,
+			wantOpts: nil,
+		},
+		{
+			name:     "costs_off",
+			sql:      `EXPLAIN (COSTS OFF) SELECT id FROM items`,
+			wantOpts: &tdbsql.ExplainOptions{Costs: boolPtr(false)},
+		},
+		{
+			name:     "costs_on",
+			sql:      `EXPLAIN (COSTS ON) SELECT id FROM items`,
+			wantOpts: &tdbsql.ExplainOptions{Costs: boolPtr(true)},
+		},
+		{
+			name:     "costs_false_true_numeric",
+			sql:      `EXPLAIN (COSTS FALSE, ANALYZE 1, BUFFERS 0) SELECT id FROM items`,
+			wantOpts: &tdbsql.ExplainOptions{Costs: boolPtr(false), Analyze: true, Buffers: false},
+		},
+		{
+			name: "analyze_buffers_timing_off",
+			sql:  `EXPLAIN (ANALYZE, BUFFERS, TIMING OFF) SELECT id FROM items`,
+			wantOpts: &tdbsql.ExplainOptions{
+				Analyze: true,
+				Buffers: true,
+				Timing:  boolPtr(false),
+			},
+		},
+		{
+			name: "all_pg_options_json",
+			sql:  `EXPLAIN (ANALYZE ON, VERBOSE TRUE, COSTS OFF, BUFFERS ON, TIMING FALSE, SUMMARY OFF, SETTINGS ON, WAL ON, MEMORY TRUE, FORMAT JSON) SELECT id FROM items`,
+			wantOpts: &tdbsql.ExplainOptions{
+				Analyze:  true,
+				Verbose:  true,
+				Costs:    boolPtr(false),
+				Buffers:  true,
+				Timing:   boolPtr(false),
+				Summary:  boolPtr(false),
+				Settings: true,
+				WAL:      true,
+				Memory:   true,
+				Format:   "JSON",
+			},
+		},
+		{
+			name:     "format_text",
+			sql:      `EXPLAIN (FORMAT TEXT) SELECT id FROM items`,
+			wantOpts: &tdbsql.ExplainOptions{Format: "TEXT"},
+		},
+		{
+			name:     "format_xml",
+			sql:      `EXPLAIN (FORMAT XML) SELECT id FROM items`,
+			wantOpts: &tdbsql.ExplainOptions{Format: "XML"},
+		},
+		{
+			name:     "format_yaml",
+			sql:      `EXPLAIN (FORMAT YAML) SELECT id FROM items`,
+			wantOpts: &tdbsql.ExplainOptions{Format: "YAML"},
+		},
+		{
+			name:     "legacy_analyze",
+			sql:      `EXPLAIN ANALYZE SELECT id FROM items`,
+			wantOpts: &tdbsql.ExplainOptions{Analyze: true},
+		},
+		{
+			name:     "legacy_analyse_verbose",
+			sql:      `EXPLAIN ANALYSE VERBOSE SELECT id FROM items`,
+			wantOpts: &tdbsql.ExplainOptions{Analyze: true, Verbose: true},
+		},
+		{
+			name:     "legacy_verbose",
+			sql:      `EXPLAIN VERBOSE SELECT id FROM items`,
+			wantOpts: &tdbsql.ExplainOptions{Verbose: true},
+		},
+		{
+			name:     "with_cte_costs_off",
+			sql:      `EXPLAIN (COSTS OFF) WITH cte AS (SELECT id FROM items) SELECT id FROM cte`,
+			wantOpts: &tdbsql.ExplainOptions{Costs: boolPtr(false)},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			stmt, err := tdbsql.Parse(tc.sql)
+			if err != nil {
+				t.Fatalf("Parse(%q): %v", tc.sql, err)
+			}
+			sel, ok := stmt.(*tdbsql.SelectStmt)
+			if !ok {
+				t.Fatalf("Parse(%q) returned %T, want *SelectStmt", tc.sql, stmt)
+			}
+			if !sel.Explain {
+				t.Fatalf("Parse(%q): Explain = false, want true", tc.sql)
+			}
+			if tc.wantOpts == nil {
+				if sel.ExplainOpts != nil {
+					t.Fatalf("Parse(%q): ExplainOpts = %+v, want nil", tc.sql, sel.ExplainOpts)
+				}
+				return
+			}
+			if sel.ExplainOpts == nil {
+				t.Fatalf("Parse(%q): ExplainOpts = nil, want %+v", tc.sql, tc.wantOpts)
+			}
+			got := sel.ExplainOpts
+			want := tc.wantOpts
+			checkBoolPtr := func(field string, g, w *bool) {
+				if (g == nil) != (w == nil) || (g != nil && *g != *w) {
+					t.Fatalf("%s: got %v, want %v", field, g, w)
+				}
+			}
+			if got.Analyze != want.Analyze {
+				t.Fatalf("Analyze: got %v, want %v", got.Analyze, want.Analyze)
+			}
+			if got.Verbose != want.Verbose {
+				t.Fatalf("Verbose: got %v, want %v", got.Verbose, want.Verbose)
+			}
+			checkBoolPtr("Costs", got.Costs, want.Costs)
+			if got.Buffers != want.Buffers {
+				t.Fatalf("Buffers: got %v, want %v", got.Buffers, want.Buffers)
+			}
+			checkBoolPtr("Timing", got.Timing, want.Timing)
+			checkBoolPtr("Summary", got.Summary, want.Summary)
+			if got.Settings != want.Settings {
+				t.Fatalf("Settings: got %v, want %v", got.Settings, want.Settings)
+			}
+			if got.WAL != want.WAL {
+				t.Fatalf("WAL: got %v, want %v", got.WAL, want.WAL)
+			}
+			if got.Memory != want.Memory {
+				t.Fatalf("Memory: got %v, want %v", got.Memory, want.Memory)
+			}
+			if got.Format != want.Format {
+				t.Fatalf("Format: got %q, want %q", got.Format, want.Format)
+			}
+		})
+	}
+}
+
+func TestParseExplainOptionsErrors(t *testing.T) {
+	tests := []struct {
+		name    string
+		sql     string
+		wantErr error
+	}{
+		{
+			name:    "empty_parens",
+			sql:     `EXPLAIN () SELECT 1`,
+			wantErr: tdbsql.ErrSyntax,
+		},
+		{
+			name:    "bad_bool_value",
+			sql:     `EXPLAIN (COSTS MAYBE) SELECT 1`,
+			wantErr: tdbsql.ErrSyntax,
+		},
+		{
+			name:    "bad_format_value",
+			sql:     `EXPLAIN (FORMAT CSV) SELECT 1`,
+			wantErr: tdbsql.ErrSyntax,
+		},
+		{
+			name:    "missing_format_value",
+			sql:     `EXPLAIN (FORMAT) SELECT 1`,
+			wantErr: tdbsql.ErrSyntax,
+		},
+		{
+			name:    "unknown_option",
+			sql:     `EXPLAIN (UNKNOWN_OPT) SELECT 1`,
+			wantErr: tdbsql.ErrUnsupportedSQL,
+		},
+		{
+			name:    "non_select_after_options",
+			sql:     `EXPLAIN (COSTS OFF) INSERT INTO items (id) VALUES (1)`,
+			wantErr: tdbsql.ErrUnsupportedSQL,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := tdbsql.Parse(tc.sql)
+			if err == nil {
+				t.Fatalf("Parse(%q) unexpectedly succeeded", tc.sql)
+			}
+			if !errors.Is(err, tc.wantErr) {
+				t.Fatalf("Parse(%q) err = %v, want %v", tc.sql, err, tc.wantErr)
+			}
+		})
+	}
+}
+
+func TestParseCreateTempTable(t *testing.T) {
+	tests := []struct {
+		name            string
+		sql             string
+		wantTemporary   bool
+		wantIfNotExists bool
+		wantName        string
+	}{
+		{
+			name:          "regular_table",
+			sql:           `CREATE TABLE t1 (id INT PRIMARY KEY)`,
+			wantTemporary: false,
+			wantName:      "t1",
+		},
+		{
+			name:          "temp_table",
+			sql:           `CREATE TEMP TABLE t2 (id INT PRIMARY KEY, label TEXT)`,
+			wantTemporary: true,
+			wantName:      "t2",
+		},
+		{
+			name:          "temporary_table",
+			sql:           `CREATE TEMPORARY TABLE t3 (id INT PRIMARY KEY, label TEXT)`,
+			wantTemporary: true,
+			wantName:      "t3",
+		},
+		{
+			name:            "temp_if_not_exists",
+			sql:             `CREATE TEMP TABLE IF NOT EXISTS t4 (id INT)`,
+			wantTemporary:   true,
+			wantIfNotExists: true,
+			wantName:        "t4",
+		},
+		{
+			name:            "temporary_if_not_exists",
+			sql:             `CREATE TEMPORARY TABLE IF NOT EXISTS t5 (id INT)`,
+			wantTemporary:   true,
+			wantIfNotExists: true,
+			wantName:        "t5",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			stmt, err := tdbsql.Parse(tc.sql)
+			if err != nil {
+				t.Fatalf("Parse(%q): %v", tc.sql, err)
+			}
+			ct, ok := stmt.(*tdbsql.CreateTableStmt)
+			if !ok {
+				t.Fatalf("Parse(%q) returned %T, want *CreateTableStmt", tc.sql, stmt)
+			}
+			if ct.Temporary != tc.wantTemporary {
+				t.Fatalf("Temporary = %v, want %v", ct.Temporary, tc.wantTemporary)
+			}
+			if ct.IfNotExists != tc.wantIfNotExists {
+				t.Fatalf("IfNotExists = %v, want %v", ct.IfNotExists, tc.wantIfNotExists)
+			}
+			if ct.Name != tc.wantName {
+				t.Fatalf("Name = %q, want %q", ct.Name, tc.wantName)
+			}
+		})
+	}
+
+	for _, bad := range []string{
+		`CREATE TEMP VIEW v AS SELECT 1`,
+		`CREATE TEMPORARY INDEX idx ON t (id)`,
+		`CREATE TEMP`,
+	} {
+		if _, err := tdbsql.Parse(bad); !errors.Is(err, tdbsql.ErrSyntax) {
+			t.Fatalf("Parse(%q) err = %v, want ErrSyntax", bad, err)
+		}
+	}
+}
+
+func TestExplainOptionsExecution(t *testing.T) {
+	mgr, cleanup := openTestManager(t)
+	defer cleanup()
+
+	db := stdsql.OpenDB(tdbsql.NewConnector(mgr))
+	defer db.Close()
+
+	if _, err := db.Exec(`CREATE TABLE exp_items (id INT PRIMARY KEY, val TEXT)`); err != nil {
+		t.Fatalf("CREATE TABLE: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO exp_items (id, val) VALUES (1, 'a'), (2, 'b'), (3, 'c')`); err != nil {
+		t.Fatalf("INSERT: %v", err)
+	}
+
+	// 1. EXPLAIN (COSTS OFF) SELECT ...
+	var engine, route, idxs, preds, notes string
+	if err := db.QueryRow(`EXPLAIN (COSTS OFF) SELECT id, val FROM exp_items WHERE id >= 2`).Scan(&engine, &route, &idxs, &preds, &notes); err != nil {
+		t.Fatalf("EXPLAIN (COSTS OFF): %v", err)
+	}
+	if engine == "" || route == "" {
+		t.Fatalf("EXPLAIN (COSTS OFF) empty plan: engine=%q route=%q", engine, route)
+	}
+
+	// 2. EXPLAIN (ANALYZE, BUFFERS, TIMING OFF) SELECT ...
+	if err := db.QueryRow(`EXPLAIN (ANALYZE, BUFFERS, TIMING OFF) SELECT id, val FROM exp_items WHERE id >= 2`).Scan(&engine, &route, &idxs, &preds, &notes); err != nil {
+		t.Fatalf("EXPLAIN (ANALYZE, BUFFERS, TIMING OFF): %v", err)
+	}
+	if !strings.Contains(notes, "analyze: rows=2") {
+		t.Fatalf("expected analyze row count in notes, got %q", notes)
+	}
+	if strings.Contains(notes, "actual_time=") {
+		t.Fatalf("TIMING OFF should omit actual_time, got %q", notes)
+	}
+
+	// 3. Legacy EXPLAIN ANALYZE SELECT ...
+	if err := db.QueryRow(`EXPLAIN ANALYZE SELECT id, val FROM exp_items WHERE id = $1`, 1).Scan(&engine, &route, &idxs, &preds, &notes); err != nil {
+		t.Fatalf("EXPLAIN ANALYZE: %v", err)
+	}
+	if !strings.Contains(notes, "analyze: rows=1") || !strings.Contains(notes, "actual_time=") {
+		t.Fatalf("EXPLAIN ANALYZE expected analyze rows and actual_time in notes, got %q", notes)
+	}
+
+	// 4. EXPLAIN (COSTS OFF) WITH ... SELECT ...
+	if err := db.QueryRow(`EXPLAIN (COSTS OFF) WITH sub AS (SELECT id, val FROM exp_items) SELECT id FROM sub`).Scan(&engine, &route, &idxs, &preds, &notes); err != nil {
+		t.Fatalf("EXPLAIN (COSTS OFF) WITH: %v", err)
+	}
+	if route == "" {
+		t.Fatalf("EXPLAIN (COSTS OFF) WITH returned empty route")
+	}
+}
+
+func TestCreateTempTableAndCleanupOnClose(t *testing.T) {
+	mgr, cleanup := openTestManager(t)
+	defer cleanup()
+
+	connector := tdbsql.NewConnector(mgr)
+	db := stdsql.OpenDB(connector)
+	defer db.Close()
+	// Force connection close on Conn.Close() so we can deterministically verify
+	// connection-scoped temp table cleanup.
+	db.SetMaxIdleConns(0)
+
+	ctx := context.Background()
+
+	// Create a permanent table to verify IF NOT EXISTS does not hijack ownership.
+	if _, err := db.ExecContext(ctx, `CREATE TABLE perm_tbl (id INT PRIMARY KEY, name TEXT)`); err != nil {
+		t.Fatalf("CREATE TABLE perm_tbl: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO perm_tbl (id, name) VALUES (1, 'keep')`); err != nil {
+		t.Fatalf("INSERT perm_tbl: %v", err)
+	}
+
+	// Open a dedicated connection, create TEMP and TEMPORARY tables, insert & query.
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatalf("db.Conn: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE TEMP TABLE tmp_a (id INT PRIMARY KEY, v TEXT)`); err != nil {
+		t.Fatalf("CREATE TEMP TABLE tmp_a: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE TEMPORARY TABLE tmp_b (id INT PRIMARY KEY, v INT)`); err != nil {
+		t.Fatalf("CREATE TEMPORARY TABLE tmp_b: %v", err)
+	}
+	// IF NOT EXISTS on an existing permanent table must not mark it as temporary.
+	if _, err := conn.ExecContext(ctx, `CREATE TEMP TABLE IF NOT EXISTS perm_tbl (id INT PRIMARY KEY, name TEXT)`); err != nil {
+		t.Fatalf("CREATE TEMP TABLE IF NOT EXISTS perm_tbl: %v", err)
+	}
+	// Create a temp table, explicitly DROP it, then create a permanent table with the same name.
+	if _, err := conn.ExecContext(ctx, `CREATE TEMP TABLE tmp_recreated (id INT PRIMARY KEY)`); err != nil {
+		t.Fatalf("CREATE TEMP TABLE tmp_recreated: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `DROP TABLE tmp_recreated`); err != nil {
+		t.Fatalf("DROP TABLE tmp_recreated: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE TABLE tmp_recreated (id INT PRIMARY KEY)`); err != nil {
+		t.Fatalf("CREATE TABLE tmp_recreated: %v", err)
+	}
+
+	if _, err := conn.ExecContext(ctx, `INSERT INTO tmp_a (id, v) VALUES (1, 'hello'), (2, 'world')`); err != nil {
+		t.Fatalf("INSERT tmp_a: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `INSERT INTO tmp_b (id, v) VALUES (10, 42)`); err != nil {
+		t.Fatalf("INSERT tmp_b: %v", err)
+	}
+
+	var gotV string
+	if err := conn.QueryRowContext(ctx, `SELECT v FROM tmp_a WHERE id = 2`).Scan(&gotV); err != nil {
+		t.Fatalf("SELECT tmp_a: %v", err)
+	}
+	if gotV != "world" {
+		t.Fatalf("tmp_a val = %q, want %q", gotV, "world")
+	}
+
+	var gotInt int
+	if err := conn.QueryRowContext(ctx, `SELECT v FROM tmp_b WHERE id = 10`).Scan(&gotInt); err != nil {
+		t.Fatalf("SELECT tmp_b: %v", err)
+	}
+	if gotInt != 42 {
+		t.Fatalf("tmp_b val = %d, want 42", gotInt)
+	}
+
+	// Close connection: tmp_a and tmp_b must be dropped; perm_tbl and tmp_recreated must survive.
+	if err := conn.Close(); err != nil {
+		t.Fatalf("conn.Close: %v", err)
+	}
+
+	for _, dropped := range []string{"tmp_a", "tmp_b"} {
+		if _, err := db.QueryContext(ctx, `SELECT * FROM `+dropped); err == nil {
+			t.Fatalf("expected temp table %q to be dropped after connection close", dropped)
+		}
+	}
+
+	var permName string
+	if err := db.QueryRowContext(ctx, `SELECT name FROM perm_tbl WHERE id = 1`).Scan(&permName); err != nil {
+		t.Fatalf("permanent table perm_tbl should survive temp IF NOT EXISTS + conn close: %v", err)
+	}
+	if permName != "keep" {
+		t.Fatalf("perm_tbl name = %q, want %q", permName, "keep")
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO tmp_recreated (id) VALUES (7)`); err != nil {
+		t.Fatalf("recreated permanent table should survive conn close: %v", err)
+	}
+}
+
+func TestCreateTempTableConcurrentConnections(t *testing.T) {
+	mgr, cleanup := openTestManager(t)
+	defer cleanup()
+
+	db := stdsql.OpenDB(tdbsql.NewConnector(mgr))
+	defer db.Close()
+	db.SetMaxIdleConns(0)
+
+	const workers = 6
+	var wg sync.WaitGroup
+	errs := make(chan error, workers)
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			ctx := context.Background()
+			conn, err := db.Conn(ctx)
+			if err != nil {
+				errs <- err
+				return
+			}
+			tbl := fmt.Sprintf("tmp_worker_%d", id)
+			if _, err := conn.ExecContext(ctx, fmt.Sprintf(`CREATE TEMP TABLE %s (id INT PRIMARY KEY, n INT)`, tbl)); err != nil {
+				_ = conn.Close()
+				errs <- err
+				return
+			}
+			if _, err := conn.ExecContext(ctx, fmt.Sprintf(`INSERT INTO %s (id, n) VALUES (1, %d)`, tbl, id*10)); err != nil {
+				_ = conn.Close()
+				errs <- err
+				return
+			}
+			var got int
+			if err := conn.QueryRowContext(ctx, fmt.Sprintf(`SELECT n FROM %s WHERE id = 1`, tbl)).Scan(&got); err != nil {
+				_ = conn.Close()
+				errs <- err
+				return
+			}
+			if got != id*10 {
+				_ = conn.Close()
+				errs <- fmt.Errorf("worker %d got %d, want %d", id, got, id*10)
+				return
+			}
+			if err := conn.Close(); err != nil {
+				errs <- err
+				return
+			}
+		}(i)
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			t.Fatalf("concurrent temp table error: %v", err)
+		}
+	}
+
+	for i := 0; i < workers; i++ {
+		tbl := fmt.Sprintf("tmp_worker_%d", i)
+		if _, err := db.Query(`SELECT * FROM ` + tbl); err == nil {
+			t.Fatalf("expected %q to be cleaned up after worker conn close", tbl)
+		}
+	}
+}

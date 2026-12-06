@@ -456,6 +456,10 @@ func tableExists(mgr *collections.CollectionManager, name string) (bool, error) 
 
 // ExecCreateTable executes a parsed CREATE TABLE statement against mgr.
 func ExecCreateTable(ctx context.Context, mgr *collections.CollectionManager, stmt *CreateTableStmt) error {
+	return execCreateTable(ctx, mgr, stmt, nil)
+}
+
+func execCreateTable(ctx context.Context, mgr *collections.CollectionManager, stmt *CreateTableStmt, created *bool) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -970,6 +974,9 @@ func ExecCreateTable(ctx context.Context, mgr *collections.CollectionManager, st
 		}
 	}
 
+	if created != nil {
+		*created = true
+	}
 	return nil
 }
 
