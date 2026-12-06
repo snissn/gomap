@@ -8,6 +8,7 @@ import (
 	"runtime"
 	"runtime/debug"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 )
@@ -809,7 +810,24 @@ func makeWave10BenchIDs(n int) [][]byte {
 
 func TestWave10SeenIDSetPool400kReuse(t *testing.T) {
 	const totalUnique = 400_000
-	ids := makeWave10BenchIDs(totalUnique)
+	// Use a trailing non-digit suffix so this test specifically exercises the
+	// 400k seenIDTable (512k slots + >4 MiB slab) pool reuse path rather than
+	// the dense-integer bitset fast path.
+	const idLen = 12 // "doc-0000000x" -> 400k * 12B = 4.8 MB (> old 4 MiB slab cap)
+	buf := make([]byte, totalUnique*idLen)
+	ids := make([][]byte, totalUnique)
+	for i := 0; i < totalUnique; i++ {
+		off := i * idLen
+		b := buf[off : off+idLen]
+		b[0], b[1], b[2], b[3] = 'd', 'o', 'c', '-'
+		v := i
+		for j := idLen - 2; j >= 4; j-- {
+			b[j] = byte('0' + v%10)
+			v /= 10
+		}
+		b[idLen-1] = 'x'
+		ids[i] = b
+	}
 
 	runPass := func() (*seenIDTable, int, int) {
 		var s seenIDSet
@@ -922,6 +940,251 @@ func BenchmarkWave10SeenIDSet400k(b *testing.B) {
 			b.Fatalf("unique=%d want %d", uniq, totalUnique)
 		}
 	}
+}
+
+func TestWave12SeenIDSetBitsetExactAndMigration(t *testing.T) {
+	t.Run("PureDenseBitsetAndZeroAllocPoolReuse", func(t *testing.T) {
+		const totalUnique = 400_000
+		const idLen = 11 // "doc_0000000"
+		buf := make([]byte, totalUnique*idLen)
+		ids := make([][]byte, totalUnique)
+		for i := 0; i < totalUnique; i++ {
+			off := i * idLen
+			b := buf[off : off+idLen]
+			b[0], b[1], b[2], b[3] = 'd', 'o', 'c', '_'
+			v := i
+			for j := idLen - 1; j >= 4; j-- {
+				b[j] = byte('0' + v%10)
+				v /= 10
+			}
+			ids[i] = b
+		}
+		wantDups := (totalUnique + 7) / 8
+
+		runPass := func() (*seenIDBitset, int, int) {
+			var s seenIDSet
+			uniqueCount := 0
+			dupCount := 0
+			for i, id := range ids {
+				if s.add(id, 0) {
+					uniqueCount++
+				} else {
+					dupCount++
+				}
+				if i&7 == 0 {
+					if s.add(id, 0) {
+						uniqueCount++
+					} else {
+						dupCount++
+					}
+				}
+			}
+			if s.table != nil {
+				t.Fatalf("expected pure dense IDs to stay in bitset mode, but table was allocated")
+			}
+			bs := s.bitset
+			s.release()
+			return bs, uniqueCount, dupCount
+		}
+
+		if !collectionsRaceEnabled {
+			prevProcs := runtime.GOMAXPROCS(1)
+			prevGC := debug.SetGCPercent(-1)
+			defer func() {
+				debug.SetGCPercent(prevGC)
+				runtime.GOMAXPROCS(prevProcs)
+			}()
+		}
+
+		bs1, uniq1, dup1 := runPass()
+		if uniq1 != totalUnique || dup1 != wantDups {
+			t.Fatalf("pass 1 counts: unique=%d (want %d) dup=%d (want %d)", uniq1, totalUnique, dup1, wantDups)
+		}
+		if bs1 == nil {
+			t.Fatal("expected non-nil seenIDBitset")
+		}
+
+		bs2, uniq2, dup2 := runPass()
+		if uniq2 != totalUnique || dup2 != wantDups {
+			t.Fatalf("pass 2 counts: unique=%d (want %d) dup=%d (want %d)", uniq2, totalUnique, dup2, wantDups)
+		}
+		if !collectionsRaceEnabled {
+			if bs2 != bs1 {
+				t.Fatalf("expected pooled seenIDBitset reuse (%p != %p)", bs2, bs1)
+			}
+			allocs := testing.AllocsPerRun(2, func() {
+				var s seenIDSet
+				uniq := 0
+				for _, id := range ids {
+					if s.add(id, 0) {
+						uniq++
+					}
+				}
+				s.release()
+				if uniq != totalUnique {
+					t.Fatalf("warm pass unique=%d want %d", uniq, totalUnique)
+				}
+			})
+			if allocs != 0 {
+				t.Fatalf("expected 0 allocs/op on warm 400k bitset reuse, got %.1f", allocs)
+			}
+		}
+	})
+
+	t.Run("MidScanMigrationParity", func(t *testing.T) {
+		verifyParity := func(name string, seq []string, wantBitsetAtEnd bool) {
+			t.Helper()
+			t.Run(name, func(t *testing.T) {
+				var s seenIDSet
+				defer s.release()
+				ref := make(map[string]struct{}, len(seq))
+				for i, id := range seq {
+					got := s.add([]byte(id), 0)
+					_, existed := ref[id]
+					want := !existed
+					if want {
+						ref[id] = struct{}{}
+					}
+					if got != want {
+						t.Fatalf("step %d id=%q: got %v want %v", i, id, got, want)
+					}
+				}
+				if wantBitsetAtEnd {
+					if s.bitset == nil || s.table != nil {
+						t.Fatalf("expected bitset mode at end (bitset=%p table=%p)", s.bitset, s.table)
+					}
+				} else {
+					if s.bitset != nil || s.table == nil {
+						t.Fatalf("expected table mode at end (bitset=%p table=%p)", s.bitset, s.table)
+					}
+				}
+			})
+		}
+
+		// (a) Different prefix triggers migration; previously inserted IDs remain exact.
+		verifyParity("different_prefix", []string{
+			"doc_0000000", "doc_0000001", "doc_0000063", "doc_0000064", "doc_0000001",
+			"usr_0000001", // triggers migration; must not collide with doc_0000001
+			"doc_0000000", "doc_0000001", "doc_0000063", "doc_0000064", "usr_0000001",
+			"doc_0000002", "usr_0000002", "doc_0000002",
+		}, false)
+
+		// (b) Different length (e.g. doc_001 vs doc_0001) MUST NOT collide.
+		verifyParity("different_length", []string{
+			"doc_001", "doc_002", "doc_001",
+			"doc_0001", // triggers migration; must not collide with doc_001
+			"doc_001", "doc_0001", "doc_01", "doc_1", "doc_01", "doc_1", "doc_002",
+		}, false)
+
+		// (b2) Empty prefix, different zero-padded lengths (001 vs 0001).
+		verifyParity("empty_prefix_different_length", []string{
+			"001", "000", "999", "001",
+			"0001", // triggers migration; must not collide with 001
+			"001", "0001", "000", "0000", "999",
+		}, false)
+
+		// (c) Non-digit byte in suffix triggers migration.
+		verifyParity("non_digit_char", []string{
+			"doc_0000010", "doc_0000011", "doc_0000010",
+			"doc_000001a", // triggers migration
+			"doc_0000010", "doc_0000011", "doc_000001a", "doc_000001b",
+		}, false)
+
+		// (d) val >= seenIDBitsetMaxBits (4194304) triggers migration; 4194303 stays in bitset.
+		verifyParity("max_bits_boundary_stay", []string{
+			"doc_0000000", "doc_4194303", "doc_0000000", "doc_4194303", "doc_2097152", "doc_2097152",
+		}, true)
+		verifyParity("val_ge_max_bits_migrate", []string{
+			"doc_0000000", "doc_4194303", "doc_4194303",
+			"doc_4194304", // == seenIDBitsetMaxBits, triggers migration
+			"doc_0000000", "doc_4194303", "doc_4194304", "doc_9999999", "doc_9999999",
+		}, false)
+
+		// (e) prefixLen > 64 immediately falls back to table; prefixLen == 64 stays in bitset.
+		p64 := strings.Repeat("p", 64)
+		p65 := strings.Repeat("p", 65)
+		verifyParity("prefix_len_64_bitset", []string{
+			p64 + "000001", p64 + "000002", p64 + "000001",
+		}, true)
+		verifyParity("prefix_len_65_table", []string{
+			p65 + "000001", p65 + "000002", p65 + "000001",
+		}, false)
+		verifyParity("prefix_len_64_to_65_migrate", []string{
+			p64 + "000001", p64 + "000002",
+			p65 + "000001", // triggers migration
+			p64 + "000001", p65 + "000001",
+		}, false)
+
+		// (f) >10 trailing digits: last 10 digits form the integer, leading digits are prefix.
+		verifyParity("more_than_10_digits_migrate", []string{
+			"0000000000001", "0000000000002", "0000000000001",
+			"0010000000001", // different prefix ("001" vs "000"), triggers migration
+			"0000000000001", "0000000000002", "0010000000001",
+		}, false)
+
+		// (g) Empty ID and non-digit-ending first ID immediately use table.
+		verifyParity("empty_and_nondigit_first", []string{
+			"", "doc_001", "", "doc_001",
+		}, false)
+		verifyParity("nondigit_first", []string{
+			"doc_abc", "doc_001", "doc_abc", "doc_001",
+		}, false)
+	})
+
+	t.Run("PooledReuseAcrossDifferentPrefixesNoStaleBits", func(t *testing.T) {
+		if !collectionsRaceEnabled {
+			prevProcs := runtime.GOMAXPROCS(1)
+			prevGC := debug.SetGCPercent(-1)
+			defer func() {
+				debug.SetGCPercent(prevGC)
+				runtime.GOMAXPROCS(prevProcs)
+			}()
+		}
+
+		// Scan 1: touches low and high word boundaries (0, 63, 64, 1000, 4194303).
+		var s1 seenIDSet
+		ids1 := []string{"alpha_0000000", "alpha_0000063", "alpha_0000064", "alpha_0001000", "alpha_4194303"}
+		for _, id := range ids1 {
+			if !s1.add([]byte(id), 0) {
+				t.Fatalf("scan 1: expected %q to be new", id)
+			}
+		}
+		bs1 := s1.bitset
+		if bs1 == nil {
+			t.Fatal("scan 1: expected bitset mode")
+		}
+		s1.release()
+
+		// Scan 2: different prefix with exact same numeric values -> must ALL be new (zero stale bits).
+		var s2 seenIDSet
+		ids2 := []string{"beta_0000000", "beta_0000063", "beta_0000064", "beta_0001000", "beta_4194303"}
+		for _, id := range ids2 {
+			if !s2.add([]byte(id), 0) {
+				t.Fatalf("scan 2: expected %q to be new (stale bit leaked!)", id)
+			}
+		}
+		bs2 := s2.bitset
+		if !collectionsRaceEnabled && bs2 != bs1 {
+			t.Fatalf("expected pooled bitset reuse across prefixes (%p != %p)", bs2, bs1)
+		}
+		// Trigger migration on s2 so migration's cleanup path returns bs2 to the pool.
+		if !s2.add([]byte("gamma_trigger"), 0) {
+			t.Fatal("scan 2: expected migration trigger ID to be new")
+		}
+		s2.release()
+
+		// Scan 3: reuse after migration -> must ALSO have zero stale bits.
+		var s3 seenIDSet
+		for _, id := range ids1 {
+			if !s3.add([]byte(id), 0) {
+				t.Fatalf("scan 3: expected %q to be new after migration cleanup", id)
+			}
+		}
+		if !collectionsRaceEnabled && s3.bitset != bs1 {
+			t.Fatalf("expected pooled bitset reuse after migration (%p != %p)", s3.bitset, bs1)
+		}
+		s3.release()
+	})
 }
 
 func BenchmarkWave11TextV2ORBlockMaxMultiBlock(b *testing.B) {
