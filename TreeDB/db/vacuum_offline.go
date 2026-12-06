@@ -229,9 +229,9 @@ func vacuumIndexOffline(opts Options, fail vacuumFailpoint) (retErr error) {
 	effectiveInternalBaseDelta := opts.IndexInternalBaseDelta && !opts.IndexOuterLeavesInValueLog
 
 	buildOpts := bulk.BuildOptions{
-		LeafPrefixCompression: opts.LeafPrefixCompression,
-		LeafColumnar:          opts.IndexColumnarLeaves,
-		PackedValuePtr:        opts.IndexPackedValuePtr,
+		LeafPrefixCompression:     opts.LeafPrefixCompression,
+		LeafColumnar:              opts.IndexColumnarLeaves,
+		PackedValuePtr:            opts.IndexPackedValuePtr,
 		InternalBaseDelta:         effectiveInternalBaseDelta,
 		InternalPrefixCompression: opts.IndexInternalPrefixCompression,
 		InternalCompactChildRefs:  opts.IndexInternalCompactChildRefs,

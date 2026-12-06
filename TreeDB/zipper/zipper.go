@@ -187,25 +187,25 @@ type Zipper struct {
 	leafRefCache          map[page.LeafLogPtr][]byte
 	leafRefCacheScratch   *mergeScratch
 
-	leafReserveBytes              int
-	internalReserveBytes          int
-	piggybackCompaction           bool
-	leafPrefixCompression         bool
-	indexColumnarLeaves           bool
-	indexPackedValuePtr           bool
+	leafReserveBytes               int
+	internalReserveBytes           int
+	piggybackCompaction            bool
+	leafPrefixCompression          bool
+	indexColumnarLeaves            bool
+	indexPackedValuePtr            bool
 	indexInternalBaseDelta         bool
 	indexInternalPrefixCompression bool
 	indexInternalCompactChildRefs  bool
 	indexShortestSeparators        bool
-	primaryDirectory              bool
-	primaryArena                  *primaryarena.Arena
-	primaryConstructionOutputV6   *primaryarena.ReadRootConstructionV6
-	primaryConstructionAbortErrV6 *error
-	primaryConstructionFailureV6  PrimaryConstructionFailureV6
-	primaryConstructorV6          func(*primaryarena.Arena, *iterator.OrdinalScanWork) (primaryarena.ReadRootConstructionV6, bool, error)
-	adaptiveLeafEncoding          bool
-	maintenanceOpsPerCoalesce     int
-	parallelMergePressure         ParallelMergePressureSource
+	primaryDirectory               bool
+	primaryArena                   *primaryarena.Arena
+	primaryConstructionOutputV6    *primaryarena.ReadRootConstructionV6
+	primaryConstructionAbortErrV6  *error
+	primaryConstructionFailureV6   PrimaryConstructionFailureV6
+	primaryConstructorV6           func(*primaryarena.Arena, *iterator.OrdinalScanWork) (primaryarena.ReadRootConstructionV6, bool, error)
+	adaptiveLeafEncoding           bool
+	maintenanceOpsPerCoalesce      int
+	parallelMergePressure          ParallelMergePressureSource
 
 	// Allocator/pager clones borrow from the same bounded cache. The cache
 	// owns only reset scratch, never a pager, allocator, or in-flight leaf cache.
@@ -1364,29 +1364,29 @@ func (z *Zipper) CloneWithPagerAllocator(p *pager.Pager, a PageAllocator) *Zippe
 		arena = nil
 	}
 	return &Zipper{
-		pager:                        p,
-		allocator:                    a,
-		outerLeavesInValueLog:        z.outerLeavesInValueLog,
-		leafPageLog:                  z.leafPageLog,
-		leafPageReader:               z.leafPageReader,
-		leafReserveBytes:             z.leafReserveBytes,
-		internalReserveBytes:         z.internalReserveBytes,
-		piggybackCompaction:          z.piggybackCompaction,
-		leafPrefixCompression:        z.leafPrefixCompression,
-		indexColumnarLeaves:          z.indexColumnarLeaves,
-		indexPackedValuePtr:          z.indexPackedValuePtr,
+		pager:                          p,
+		allocator:                      a,
+		outerLeavesInValueLog:          z.outerLeavesInValueLog,
+		leafPageLog:                    z.leafPageLog,
+		leafPageReader:                 z.leafPageReader,
+		leafReserveBytes:               z.leafReserveBytes,
+		internalReserveBytes:           z.internalReserveBytes,
+		piggybackCompaction:            z.piggybackCompaction,
+		leafPrefixCompression:          z.leafPrefixCompression,
+		indexColumnarLeaves:            z.indexColumnarLeaves,
+		indexPackedValuePtr:            z.indexPackedValuePtr,
 		indexInternalBaseDelta:         z.indexInternalBaseDelta,
 		indexInternalPrefixCompression: z.indexInternalPrefixCompression,
 		indexInternalCompactChildRefs:  z.indexInternalCompactChildRefs,
 		indexShortestSeparators:        z.indexShortestSeparators,
-		primaryDirectory:             z.primaryDirectory,
-		primaryArena:                 arena,
-		primaryConstructorV6:         z.primaryConstructorV6,
-		primaryConstructionFailureV6: z.primaryConstructionFailureV6,
-		adaptiveLeafEncoding:         z.adaptiveLeafEncoding,
-		maintenanceOpsPerCoalesce:    z.maintenanceOpsPerCoalesce,
-		parallelMergePressure:        z.parallelMergePressure,
-		scratchCache:                 z.sharedApplyScratchCache(),
+		primaryDirectory:               z.primaryDirectory,
+		primaryArena:                   arena,
+		primaryConstructorV6:           z.primaryConstructorV6,
+		primaryConstructionFailureV6:   z.primaryConstructionFailureV6,
+		adaptiveLeafEncoding:           z.adaptiveLeafEncoding,
+		maintenanceOpsPerCoalesce:      z.maintenanceOpsPerCoalesce,
+		parallelMergePressure:          z.parallelMergePressure,
+		scratchCache:                   z.sharedApplyScratchCache(),
 	}
 }
 
@@ -2782,11 +2782,11 @@ func (z *Zipper) mergeLeaf(oldNode *node.Node, builder *node.Builder, ops []batc
 		oldLoaded      bool
 		prevLeafKeyBuf []byte
 		hasPrevLeafKey bool
-		oldKey      []byte
-		oldVal      []byte
-		oldPtr      page.ValuePtr
-		oldRevision page.EntryRevision
-		oldFlags    byte
+		oldKey         []byte
+		oldVal         []byte
+		oldPtr         page.ValuePtr
+		oldRevision    page.EntryRevision
+		oldFlags       byte
 	)
 
 	for {

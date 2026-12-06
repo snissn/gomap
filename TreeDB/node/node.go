@@ -27,14 +27,14 @@ const (
 
 	smallSearchThreshold = 16
 
-	leafPrefixCompressedFlag uint16 = 0x8000
-	leafColumnarFlag         uint16 = 0x4000
-	leafPrefixV2Flag         uint16 = 0x2000
-	leafPackedValuePtrFlag   uint16 = 0x1000
-	internalBaseDeltaFlag    uint16 = 0x0800
-	leafColumnarV2Flag       uint16 = 0x0400
-	internalBaseDeltaU16Flag uint16 = 0x0200
-	internalFenceBoundsFlag  uint16 = 0x0100
+	leafPrefixCompressedFlag     uint16 = 0x8000
+	leafColumnarFlag             uint16 = 0x4000
+	leafPrefixV2Flag             uint16 = 0x2000
+	leafPackedValuePtrFlag       uint16 = 0x1000
+	internalBaseDeltaFlag        uint16 = 0x0800
+	leafColumnarV2Flag           uint16 = 0x0400
+	internalBaseDeltaU16Flag     uint16 = 0x0200
+	internalFenceBoundsFlag      uint16 = 0x0100
 	internalLeafLogRefsFlag      uint16 = 0x0080
 	leafEntryRevisionFlag        uint16 = 0x0040
 	internalPrefixCompressedFlag uint16 = 0x8000 // shares bit with leafPrefixCompressedFlag (disjoint by PageType)

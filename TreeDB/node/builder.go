@@ -20,33 +20,33 @@ func (b *Builder) internalChildTypeError(operation, reason string, incoming page
 // Builder facilitates O(N) sequential construction of a node.
 // It avoids the O(log N) search and O(N) shift of standard insertion.
 type Builder struct {
-	data                  []byte
-	pageID                uint64
-	pType                 page.PageType
-	count                 uint16
-	dirEnd                int // Offset where the next directory entry (offset) will be written
-	heapStart             int // Offset where the next heap entry will be written (grows down)
-	leafPrefixCompression bool
-	leafPrefixV2          bool
-	leafColumnar          bool
-	leafColumnarV2        bool
-	leafPackedValuePtr    bool
-	leafEntryRevisions    bool
+	data                      []byte
+	pageID                    uint64
+	pType                     page.PageType
+	count                     uint16
+	dirEnd                    int // Offset where the next directory entry (offset) will be written
+	heapStart                 int // Offset where the next heap entry will be written (grows down)
+	leafPrefixCompression     bool
+	leafPrefixV2              bool
+	leafColumnar              bool
+	leafColumnarV2            bool
+	leafPackedValuePtr        bool
+	leafEntryRevisions        bool
 	internalBaseDelta         bool
 	internalPrefixCompression bool
 	internalCompactChildRefs  bool
 	internalLeafLogRefs       bool
-	internalBaseChildID   uint64
-	internalBaseDeltaW    int
-	internalBaseHasChild  bool
-	internalBaseMinChild  uint64
-	internalBaseMaxChild  uint64
-	internalFenceBounds   bool
-	internalFenceLow      []byte
-	internalFenceHigh     []byte
-	leafPrevKeyBuf        [64]byte
-	leafPrevKey           []byte
-	leafIndex             int
+	internalBaseChildID       uint64
+	internalBaseDeltaW        int
+	internalBaseHasChild      bool
+	internalBaseMinChild      uint64
+	internalBaseMaxChild      uint64
+	internalFenceBounds       bool
+	internalFenceLow          []byte
+	internalFenceHigh         []byte
+	leafPrevKeyBuf            [64]byte
+	leafPrevKey               []byte
+	leafIndex                 int
 
 	leafColumnarV2Entries  []leafColumnarV2Entry
 	leafColumnarV2EntriesH *leafColumnarV2EntriesHandle
@@ -309,16 +309,16 @@ func (b *Builder) ResetWithOptions(data []byte, pType page.PageType, opts Builde
 	leafColumnarV2 := pType == page.PageTypeLeaf && opts.LeafColumnar && !leafPrefix
 	heapStart := len(data)
 	*b = Builder{
-		data:                  data,
-		pType:                 pType,
-		dirEnd:                NodeHeaderSize,
-		heapStart:             heapStart,
-		leafPrefixCompression: leafPrefix,
-		leafPrefixV2:          leafPrefix,
-		leafColumnar:          opts.LeafColumnar,
-		leafColumnarV2:        leafColumnarV2,
-		leafPackedValuePtr:    opts.PackedValuePtr,
-		leafEntryRevisions:    pType == page.PageTypeLeaf && opts.EntryRevisions,
+		data:                      data,
+		pType:                     pType,
+		dirEnd:                    NodeHeaderSize,
+		heapStart:                 heapStart,
+		leafPrefixCompression:     leafPrefix,
+		leafPrefixV2:              leafPrefix,
+		leafColumnar:              opts.LeafColumnar,
+		leafColumnarV2:            leafColumnarV2,
+		leafPackedValuePtr:        opts.PackedValuePtr,
+		leafEntryRevisions:        pType == page.PageTypeLeaf && opts.EntryRevisions,
 		internalBaseDelta:         opts.InternalBaseDelta && !opts.InternalPrefixCompression,
 		internalPrefixCompression: pType == page.PageTypeInternal && opts.InternalPrefixCompression,
 		internalCompactChildRefs:  pType == page.PageTypeInternal && opts.InternalPrefixCompression && opts.InternalCompactChildRefs,

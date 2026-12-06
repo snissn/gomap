@@ -76,15 +76,15 @@ type levelBuilder struct {
 }
 
 type BuildOptions struct {
-	LeafPrefixCompression bool
-	LeafColumnar          bool
+	LeafPrefixCompression     bool
+	LeafColumnar              bool
 	InternalBaseDelta         bool
 	InternalPrefixCompression bool
 	InternalCompactChildRefs  bool
 	ShortestSeparators        bool
-	PackedValuePtr        bool
-	EntryRevisions        bool
-	LeafPageLog           LeafPageAppender
+	PackedValuePtr            bool
+	EntryRevisions            bool
+	LeafPageLog               LeafPageAppender
 	// MaxOutputPages bounds emitted pager and leaf-log pages. Zero leaves the
 	// ordinary builder unrestricted. OutputPages receives the attempted count.
 	MaxOutputPages uint64

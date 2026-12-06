@@ -6426,9 +6426,9 @@ func (db *DB) CompactIndex() (retErr error) {
 		leafLog = db.leafPageLog
 	}
 	newRoot, err := bulk.BuildWithOptions(iter, alloc, idx.pager, bulk.BuildOptions{
-		LeafPrefixCompression: db.leafPrefixCompression,
-		LeafColumnar:          db.indexColumnarLeaves,
-		PackedValuePtr:        db.indexPackedValuePtr,
+		LeafPrefixCompression:     db.leafPrefixCompression,
+		LeafColumnar:              db.indexColumnarLeaves,
+		PackedValuePtr:            db.indexPackedValuePtr,
 		InternalBaseDelta:         db.indexInternalBaseDelta,
 		InternalPrefixCompression: db.indexInternalPrefixCompression,
 		InternalCompactChildRefs:  db.indexInternalCompactChildRefs,

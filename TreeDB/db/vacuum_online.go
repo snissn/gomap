@@ -1010,14 +1010,14 @@ func (db *DB) vacuumIndexOnlineRebuildV1(ctx context.Context, lockMaintenance bo
 			leafLog = db.leafPageLog
 		}
 		buildOpts := bulk.BuildOptions{
-			LeafPrefixCompression: db.leafPrefixCompression,
-			LeafColumnar:          db.indexColumnarLeaves,
-			PackedValuePtr:        db.indexPackedValuePtr,
+			LeafPrefixCompression:     db.leafPrefixCompression,
+			LeafColumnar:              db.indexColumnarLeaves,
+			PackedValuePtr:            db.indexPackedValuePtr,
 			InternalBaseDelta:         db.indexInternalBaseDelta && !db.indexOuterLeavesInValueLog,
-		InternalPrefixCompression: db.indexInternalPrefixCompression,
-		InternalCompactChildRefs:  db.indexInternalCompactChildRefs,
-		ShortestSeparators:        db.indexShortestSeparators,
-			LeafPageLog:           leafLog,
+			InternalPrefixCompression: db.indexInternalPrefixCompression,
+			InternalCompactChildRefs:  db.indexInternalCompactChildRefs,
+			ShortestSeparators:        db.indexShortestSeparators,
+			LeafPageLog:               leafLog,
 		}
 		newRoot, err = bulk.BuildWithOptions(baseIter, newAlloc, newPager, buildOpts)
 		err = errors.Join(err, baseIter.Close())
@@ -1157,13 +1157,13 @@ func (db *DB) vacuumIndexOnlineRebuildV1(ctx context.Context, lockMaintenance bo
 			newSysRoot, err = vacuumClonePagerTreeWithLeafRefs(basis.snapshot.idx.pager, basis.token.systemRootPageID, systemPages, newPager, effectiveInternalBaseDelta)
 		} else {
 			newSysRoot, systemLeafAppended, err = db.vacuumBuildSystemRoot(basis.snapshot.idx.pager, &basis.snapshot.reader, basis.token.systemRootPageID, systemPages, newPager, bulk.BuildOptions{
-				LeafPrefixCompression: db.leafPrefixCompression,
-				LeafColumnar:          db.indexColumnarLeaves,
-				PackedValuePtr:        db.indexPackedValuePtr,
+				LeafPrefixCompression:     db.leafPrefixCompression,
+				LeafColumnar:              db.indexColumnarLeaves,
+				PackedValuePtr:            db.indexPackedValuePtr,
 				InternalBaseDelta:         effectiveInternalBaseDelta,
-		InternalPrefixCompression: db.indexInternalPrefixCompression,
-		InternalCompactChildRefs:  db.indexInternalCompactChildRefs,
-		ShortestSeparators:        db.indexShortestSeparators,
+				InternalPrefixCompression: db.indexInternalPrefixCompression,
+				InternalCompactChildRefs:  db.indexInternalCompactChildRefs,
+				ShortestSeparators:        db.indexShortestSeparators,
 			}, collectionRootReplacements)
 		}
 		if err != nil {
@@ -2139,14 +2139,14 @@ func (db *DB) rebuildRecoverableRootWithPublicationLockV1(ctx context.Context, r
 			leafLog = db.leafPageLog
 		}
 		userRoot, err = bulk.BuildWithOptions(iter, alloc, newPager, bulk.BuildOptions{
-			LeafPrefixCompression: db.leafPrefixCompression,
-			LeafColumnar:          db.indexColumnarLeaves,
-			PackedValuePtr:        db.indexPackedValuePtr,
+			LeafPrefixCompression:     db.leafPrefixCompression,
+			LeafColumnar:              db.indexColumnarLeaves,
+			PackedValuePtr:            db.indexPackedValuePtr,
 			InternalBaseDelta:         db.indexInternalBaseDelta && !db.indexOuterLeavesInValueLog,
-		InternalPrefixCompression: db.indexInternalPrefixCompression,
-		InternalCompactChildRefs:  db.indexInternalCompactChildRefs,
-		ShortestSeparators:        db.indexShortestSeparators,
-			LeafPageLog:           leafLog,
+			InternalPrefixCompression: db.indexInternalPrefixCompression,
+			InternalCompactChildRefs:  db.indexInternalCompactChildRefs,
+			ShortestSeparators:        db.indexShortestSeparators,
+			LeafPageLog:               leafLog,
 		})
 		err = errors.Join(err, iter.Close())
 		if err == nil && leafLog != nil {
@@ -2175,13 +2175,13 @@ func (db *DB) rebuildRecoverableRootWithPublicationLockV1(ctx context.Context, r
 		systemRoot, err = vacuumClonePagerTreeWithLeafRefs(snapshot.idx.pager, root.SystemRootPageID, alloc, newPager, effectiveInternalBaseDelta)
 	} else {
 		systemRoot, systemLeafAppended, err = db.vacuumBuildSystemRoot(snapshot.idx.pager, &snapshot.reader, root.SystemRootPageID, alloc, newPager, bulk.BuildOptions{
-			LeafPrefixCompression: db.leafPrefixCompression,
-			LeafColumnar:          db.indexColumnarLeaves,
-			PackedValuePtr:        db.indexPackedValuePtr,
+			LeafPrefixCompression:     db.leafPrefixCompression,
+			LeafColumnar:              db.indexColumnarLeaves,
+			PackedValuePtr:            db.indexPackedValuePtr,
 			InternalBaseDelta:         effectiveInternalBaseDelta,
-		InternalPrefixCompression: db.indexInternalPrefixCompression,
-		InternalCompactChildRefs:  db.indexInternalCompactChildRefs,
-		ShortestSeparators:        db.indexShortestSeparators,
+			InternalPrefixCompression: db.indexInternalPrefixCompression,
+			InternalCompactChildRefs:  db.indexInternalCompactChildRefs,
+			ShortestSeparators:        db.indexShortestSeparators,
 		}, replacements)
 	}
 	if err != nil {
@@ -2271,9 +2271,9 @@ func (db *DB) vacuumCollectionBuildOptions() bulk.BuildOptions {
 		return bulk.BuildOptions{}
 	}
 	return bulk.BuildOptions{
-		LeafPrefixCompression: db.leafPrefixCompression,
-		LeafColumnar:          db.indexColumnarLeaves,
-		PackedValuePtr:        db.indexPackedValuePtr,
+		LeafPrefixCompression:     db.leafPrefixCompression,
+		LeafColumnar:              db.indexColumnarLeaves,
+		PackedValuePtr:            db.indexPackedValuePtr,
 		InternalBaseDelta:         db.indexInternalBaseDelta && !db.indexOuterLeavesInValueLog,
 		InternalPrefixCompression: db.indexInternalPrefixCompression,
 		InternalCompactChildRefs:  db.indexInternalCompactChildRefs,
@@ -2527,8 +2527,8 @@ type vacuumInternalTreeBuilder struct {
 	internalBaseDelta         bool
 	internalPrefixCompression bool
 	internalCompactChildRefs  bool
-	levels            []*vacuumInternalTreeLevelBuilder
-	children          int
+	levels                    []*vacuumInternalTreeLevelBuilder
+	children                  int
 }
 
 func newVacuumInternalTreeBuilder(p *pager.Pager, alloc interface {
