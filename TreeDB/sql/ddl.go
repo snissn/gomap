@@ -777,6 +777,9 @@ func execCreateTable(ctx context.Context, mgr *collections.CollectionManager, st
 
 	switch engine {
 	case collections.EngineDocument:
+		if hasPrimaryKey {
+			return fmt.Errorf("treedb/sql: PRIMARY KEY column %q is not supported on ENGINE = document", pkColName)
+		}
 		if hasColumnFilter {
 			return fmt.Errorf("treedb/sql: CREATE TABLE option \"columns\" is not supported for ENGINE = document")
 		}
@@ -1953,32 +1956,63 @@ func execAlterDocumentTableAddColumn(
 		}
 	}
 
-	cp, err := query.Compile(col, mgr, query.QueryPlan{
-		CollectionName: table,
-		PostProject: []query.NamedExpr{
-			{Name: "_id", Expr: query.Field("_id")},
-			{Name: "_doc", Expr: query.Field("_doc")},
-		},
-	}, query.QueryOptions{NullSemantics: query.NullSemanticsSQL})
-	if err != nil {
-		return err
-	}
-	res, err := cp.Execute(ctx)
-	if err != nil {
-		return err
-	}
-
 	format := normalizeDocFormat(col.StorageLayoutSummary().DocumentFormat)
-	savedIDs := make([][]byte, len(res.Rows))
-	savedDocs := make([][]byte, len(res.Rows))
-	for i, r := range res.Rows {
-		idBytes := []byte(r.Values[0].AsString())
-		savedIDs[i] = idBytes
-		docBytes, encErr := encodeDocQueryValueForFormat(r.Values[1], format, idBytes)
-		if encErr != nil {
-			return encErr
+	var savedIDs [][]byte
+	var savedDocs [][]byte
+	if format == collections.DocumentFormatTemplateV1 {
+		cp, err := query.Compile(col, mgr, query.QueryPlan{
+			CollectionName: table,
+			PostProject: []query.NamedExpr{
+				{Name: "_id", Expr: query.Field("_id")},
+				{Name: "_doc", Expr: query.Field("_doc")},
+			},
+		}, query.QueryOptions{NullSemantics: query.NullSemanticsSQL})
+		if err != nil {
+			return err
 		}
-		savedDocs[i] = docBytes
+		res, err := cp.Execute(ctx)
+		if err != nil {
+			return err
+		}
+		savedIDs = make([][]byte, len(res.Rows))
+		savedDocs = make([][]byte, len(res.Rows))
+		for i, r := range res.Rows {
+			idBytes := []byte(r.Values[0].AsString())
+			savedIDs[i] = idBytes
+			docBytes, encErr := encodeDocQueryValueForFormat(r.Values[1], format, idBytes)
+			if encErr != nil {
+				return encErr
+			}
+			savedDocs[i] = docBytes
+		}
+	} else {
+		// Preserve original raw BSON/JSON bytes bit-for-bit (avoiding lossy
+		// Extended JSON round-trips for native BSON types such as ObjectID,
+		// DateTime, and Binary).
+		cp, err := query.Compile(col, mgr, query.QueryPlan{
+			CollectionName: table,
+			PostProject: []query.NamedExpr{
+				{Name: "_id", Expr: query.Field("_id")},
+			},
+		}, query.QueryOptions{NullSemantics: query.NullSemanticsSQL})
+		if err != nil {
+			return err
+		}
+		res, err := cp.Execute(ctx)
+		if err != nil {
+			return err
+		}
+		savedIDs = make([][]byte, len(res.Rows))
+		savedDocs = make([][]byte, len(res.Rows))
+		for i, r := range res.Rows {
+			idBytes := []byte(r.Values[0].AsString())
+			rawDoc, getErr := col.GetContext(ctx, idBytes)
+			if getErr != nil {
+				return getErr
+			}
+			savedIDs[i] = idBytes
+			savedDocs[i] = rawDoc
+		}
 	}
 
 	extended := make([]string, len(existingDeclared)+1)
@@ -2030,20 +2064,22 @@ func execAlterDocumentTableAddColumn(
 			chunkIDs := savedIDs[start:end]
 			chunkDocs := savedDocs[start:end]
 			if format == collections.DocumentFormatTemplateV1 {
-				var enc collections.TemplateV1Encoder
 				encoded := make([][]byte, len(chunkDocs))
 				for i, rawJSON := range chunkDocs {
+					// Use a fresh encoder per document so each staged TD1I is
+					// self-contained and accepted by context-aware InsertBatchContext.
+					var enc collections.TemplateV1Encoder
 					b, encErr := enc.EncodeDocumentJSON(rawJSON)
 					if encErr != nil {
 						return encErr
 					}
 					encoded[i] = b
 				}
-				if _, err := tempCol.InsertBatchWithTemplateV1Encoder(chunkIDs, encoded, &enc); err != nil {
+				if _, err := tempCol.InsertBatchContext(ctx, chunkIDs, encoded); err != nil {
 					return err
 				}
 			} else {
-				if _, err := tempCol.InsertBatch(chunkIDs, chunkDocs); err != nil {
+				if _, err := tempCol.InsertBatchContext(ctx, chunkIDs, chunkDocs); err != nil {
 					return err
 				}
 			}

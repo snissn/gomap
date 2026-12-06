@@ -1,12 +1,15 @@
 package sql_test
 
 import (
+	"bytes"
+	"context"
 	stdsql "database/sql"
 	"strings"
 	"testing"
 
 	"github.com/snissn/gomap/TreeDB/collections"
 	tdbsql "github.com/snissn/gomap/TreeDB/sql"
+	"go.mongodb.org/mongo-driver/v2/bson"
 )
 
 func TestSQLDocumentEngineDeclaredColumnsPositionalInsertAlterAndReopen(t *testing.T) {
@@ -255,5 +258,136 @@ func TestSQLDocumentTableWithDeclaredDocColumnName(t *testing.T) {
 	}
 	if doc != "plain text" || n != 7 {
 		t.Fatalf("got (%q, %d), want (%q, %d)", doc, n, "plain text", 7)
+	}
+}
+
+func TestSQLDocumentTableRejectsPrimaryKey(t *testing.T) {
+	mgr, cleanup := openNonWALBackendTestManager(t, t.TempDir())
+	defer cleanup()
+	db := tdbsql.OpenDB(mgr)
+	defer func() { _ = db.Close() }()
+
+	if _, err := db.Exec(`CREATE TABLE bad_pk (id INT PRIMARY KEY, name TEXT) ENGINE = document`); err == nil || !strings.Contains(err.Error(), "PRIMARY KEY") {
+		t.Fatalf("expected PRIMARY KEY rejection on ENGINE = document, got %v", err)
+	}
+}
+
+func TestSQLDocumentTableAlterPreservesNativeBSONTypes(t *testing.T) {
+	mgr, cleanup := openNonWALBackendTestManager(t, t.TempDir())
+	defer cleanup()
+	db := tdbsql.OpenDB(mgr)
+	defer func() { _ = db.Close() }()
+
+	if _, err := db.Exec(`CREATE TABLE bson_native (title TEXT) ENGINE = document WITH (document_format = 'bson')`); err != nil {
+		t.Fatalf("CREATE TABLE bson_native: %v", err)
+	}
+	col, err := mgr.OpenCollection("bson_native")
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+
+	oid := bson.NewObjectID()
+	ts := bson.DateTime(1735689600000)
+	bin := bson.Binary{Subtype: 0x00, Data: []byte{0xde, 0xad, 0xbe, 0xef}}
+	rawBSON, err := bson.Marshal(bson.D{
+		{Key: "_id", Value: "b1"},
+		{Key: "title", Value: "native"},
+		{Key: "oid", Value: oid},
+		{Key: "ts", Value: ts},
+		{Key: "bin", Value: bin},
+	})
+	if err != nil {
+		t.Fatalf("bson.Marshal: %v", err)
+	}
+	if _, err := col.Insert([]byte("b1"), rawBSON); err != nil {
+		t.Fatalf("col.Insert: %v", err)
+	}
+
+	if _, err := db.Exec(`ALTER TABLE bson_native ADD COLUMN extra INT`); err != nil {
+		t.Fatalf("ALTER TABLE bson_native ADD COLUMN extra: %v", err)
+	}
+
+	colAfter, err := mgr.OpenCollection("bson_native")
+	if err != nil {
+		t.Fatalf("OpenCollection after ALTER: %v", err)
+	}
+	gotRaw, err := colAfter.Get([]byte("b1"))
+	if err != nil {
+		t.Fatalf("colAfter.Get: %v", err)
+	}
+	if !bytes.Equal(gotRaw, rawBSON) {
+		t.Fatalf("native BSON bytes altered across ALTER TABLE:\ngot:  %x\nwant: %x", gotRaw, rawBSON)
+	}
+
+	// Verify positional INSERT also works after ALTER.
+	if _, err := db.Exec(`INSERT INTO bson_native VALUES ('second', 42)`); err != nil {
+		t.Fatalf("positional INSERT after ALTER: %v", err)
+	}
+	var cnt int64
+	if err := db.QueryRow(`SELECT COUNT(*) FROM bson_native`).Scan(&cnt); err != nil || cnt != 2 {
+		t.Fatalf("COUNT(*) got %d err=%v, want 2", cnt, err)
+	}
+}
+
+func TestSQLDocumentTableAlterWithRLSEnabledNonEmpty(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		withOpt string
+	}{
+		{name: "template_v1", withOpt: ""},
+		{name: "bson", withOpt: " WITH (document_format = 'bson')"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mgr, cleanup := openNonWALBackendTestManager(t, t.TempDir())
+			defer cleanup()
+			db := tdbsql.OpenDB(mgr)
+			defer func() { _ = db.Close() }()
+
+			if _, err := db.Exec(`CREATE TABLE rls_doc (tenant TEXT, val INT) ENGINE = document` + tc.withOpt); err != nil {
+				t.Fatalf("CREATE TABLE rls_doc: %v", err)
+			}
+			if _, err := db.Exec(`INSERT INTO rls_doc VALUES ('t1', 10), ('t2', 20)`); err != nil {
+				t.Fatalf("INSERT rls_doc: %v", err)
+			}
+
+			col, err := mgr.OpenCollection("rls_doc")
+			if err != nil {
+				t.Fatalf("OpenCollection: %v", err)
+			}
+			policy := collections.RLSPolicy{
+				Enabled: true,
+				ReadPredicate: func(_ context.Context, p collections.Principal, _ []byte) (bool, error) {
+					return p.AllowBypass, nil
+				},
+			}
+			col.SetRLSPolicy(policy)
+
+			// Without AllowBypass principal, ALTER TABLE must fail closed.
+			if _, err := db.Exec(`ALTER TABLE rls_doc ADD COLUMN note TEXT`); err == nil {
+				t.Fatalf("expected RLS error without AllowBypass principal")
+			}
+
+			// With AllowBypass principal, ALTER TABLE succeeds on non-empty table and preserves rows + RLS policy.
+			bypassCtx := collections.WithPrincipal(context.Background(), collections.Principal{AllowBypass: true})
+			if _, err := db.ExecContext(bypassCtx, `ALTER TABLE rls_doc ADD COLUMN note TEXT`); err != nil {
+				t.Fatalf("ALTER TABLE rls_doc with AllowBypass: %v", err)
+			}
+
+			colAfter, err := mgr.OpenCollection("rls_doc")
+			if err != nil {
+				t.Fatalf("OpenCollection after ALTER: %v", err)
+			}
+			if !colAfter.RLSEnabled() {
+				t.Fatalf("expected RLS policy to remain enabled after ALTER TABLE")
+			}
+			if got := tdbsql.DeclaredSchemaColumns(colAfter.Meta()); len(got) != 3 || got[0] != "tenant" || got[1] != "val" || got[2] != "note" {
+				t.Fatalf("DeclaredSchemaColumns = %v, want [tenant val note]", got)
+			}
+
+			var cnt int64
+			if err := db.QueryRowContext(bypassCtx, `SELECT COUNT(*) FROM rls_doc`).Scan(&cnt); err != nil || cnt != 2 {
+				t.Fatalf("COUNT(*) with AllowBypass got %d err=%v, want 2", cnt, err)
+			}
+		})
 	}
 }
