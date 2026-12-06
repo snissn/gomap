@@ -2482,14 +2482,29 @@ func (ce *CompiledExpr) evalPGMathFunc(tuple []Value, meta RowMeta, arena *ByteA
 		if b.IsNullOrMissing() {
 			return NullValue(), nil
 		}
-		if a.Kind == KindInt64 && b.Kind == KindInt64 {
-			if b.I64 == 0 {
+		if (a.Kind == KindInt64 || a.Kind == KindUint64) && (b.Kind == KindInt64 || b.Kind == KindUint64) {
+			negA, magA := intOrUintSignMag(a)
+			negB, magB := intOrUintSignMag(b)
+			if magB == 0 {
 				return Value{}, errors.New("division by zero")
 			}
-			if a.I64 == math.MinInt64 && b.I64 == -1 {
+			q := magA / magB
+			if q == 0 {
+				return Int64Value(0), nil
+			}
+			if negA != negB {
+				if q == uint64(1)<<63 {
+					return Int64Value(math.MinInt64), nil
+				}
+				if q < uint64(1)<<63 {
+					return Int64Value(-int64(q)), nil
+				}
 				return Value{}, errors.New("bigint out of range")
 			}
-			return Int64Value(a.I64 / b.I64), nil
+			if a.Kind == KindInt64 && b.Kind == KindInt64 && q == uint64(1)<<63 {
+				return Value{}, errors.New("bigint out of range")
+			}
+			return nonNegMagnitudeValue(q), nil
 		}
 		fa, okA := a.AsFloat64()
 		fb, okB := b.AsFloat64()

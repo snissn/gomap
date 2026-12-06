@@ -537,3 +537,39 @@ func TestPGScalarFuncs_CodexRound1Regressions(t *testing.T) {
 		t.Fatalf("current_database() dynamic: got %q, want customdb", gotDB)
 	}
 }
+
+func TestPGScalarFuncs_CodexRound2DivUnsignedExact(t *testing.T) {
+	mgr, cleanup := openTestManager(t)
+	defer cleanup()
+	db := tdbsql.OpenDB(mgr)
+	defer func() { _ = db.Close() }()
+
+	// P2 4819394372: Exact integer division for uint64 and mixed int64/uint64 operands.
+	var got int64
+	if err := db.QueryRow(`SELECT div(18446744073709551615, 3)`).Scan(&got); err != nil {
+		t.Fatalf("div(uint64_max, 3): %v", err)
+	}
+	if got != 6148914691236517205 {
+		t.Fatalf("div(18446744073709551615, 3): got %d, want 6148914691236517205", got)
+	}
+	if err := db.QueryRow(`SELECT div(18446744073709551615, -3)`).Scan(&got); err != nil {
+		t.Fatalf("div(uint64_max, -3): %v", err)
+	}
+	if got != -6148914691236517205 {
+		t.Fatalf("div(18446744073709551615, -3): got %d, want -6148914691236517205", got)
+	}
+	var gotU uint64
+	if err := db.QueryRow(`SELECT div(18446744073709551615, 1)`).Scan(&gotU); err != nil {
+		t.Fatalf("div(uint64_max, 1): %v", err)
+	}
+	if gotU != 18446744073709551615 {
+		t.Fatalf("div(18446744073709551615, 1): got %d, want 18446744073709551615", gotU)
+	}
+	var sink any
+	if err := db.QueryRow(`SELECT div(18446744073709551615, 0)`).Scan(&sink); err == nil {
+		t.Fatalf("div(uint64_max, 0): expected division by zero error, got nil")
+	}
+	if err := db.QueryRow(`SELECT div(18446744073709551615, -1)`).Scan(&sink); err == nil {
+		t.Fatalf("div(uint64_max, -1): expected out-of-range error, got nil")
+	}
+}
