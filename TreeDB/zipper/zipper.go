@@ -2772,7 +2772,7 @@ func (z *Zipper) mergeLeaf(oldNode *node.Node, builder *node.Builder, ops []batc
 		if cfg.oldPointerRefs != nil {
 			cfg.oldPointerRefs.add(ptr.FileID, 1)
 		}
-		metrics.SlabDeadBytes += int(ptr.Length)
+		metrics.ValueLogDeadBytes += int(ptr.Length)
 	}
 	var (
 		oldLoaded      bool
@@ -3589,8 +3589,8 @@ func mergeMetrics(dst, src *adaptive.Metrics) {
 	dst.LeafFill += src.LeafFill
 	dst.Splits += src.Splits
 	dst.IndexWriteBytes += src.IndexWriteBytes
-	dst.SlabWriteBytes += src.SlabWriteBytes
-	dst.SlabDeadBytes += src.SlabDeadBytes
+	dst.ValueLogWriteBytes += src.ValueLogWriteBytes
+	dst.ValueLogDeadBytes += src.ValueLogDeadBytes
 	dst.ZipperApplyOps += src.ZipperApplyOps
 	dst.ZipperNodeLoads += src.ZipperNodeLoads
 	dst.ZipperPagerNodeLoads += src.ZipperPagerNodeLoads

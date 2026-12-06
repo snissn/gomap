@@ -27,11 +27,11 @@ type Metrics struct {
 	PrimaryBankRecords           uint64
 	PrimaryBankWorkBytes         uint64
 
-	LeafFill        float64 // 0..1
-	Splits          int
-	IndexWriteBytes int
-	SlabWriteBytes  int
-	SlabDeadBytes   int
+	LeafFill           float64 // 0..1
+	Splits             int
+	IndexWriteBytes    int
+	ValueLogWriteBytes int
+	ValueLogDeadBytes  int
 
 	// ZipperApply* fields are coarse counters/timers gathered while applying a
 	// batch to a B+Tree. Keep timings at scheduling/output boundaries rather than
@@ -105,10 +105,10 @@ type Controller struct {
 	commitsSinceUpdate int
 
 	// EWMA State (Exponentially Weighted Moving Averages)
-	leafFillAvg       float64
-	splitRateAvg      float64
-	slabDeadRatioAvg  float64
-	slabWriteBytesAvg float64
+	leafFillAvg           float64
+	splitRateAvg          float64
+	valueLogDeadRatioAvg  float64
+	valueLogWriteBytesAvg float64
 
 	// Config (Weights)
 	alpha float64 // EWMA alpha
@@ -139,15 +139,15 @@ func (c *Controller) RecordCommit(m Metrics) {
 	// Split rate is abstract, maybe per commit?
 	c.splitRateAvg = ewma(c.splitRateAvg, float64(m.Splits), c.alpha)
 
-	slabDeadRatio := 0.0
-	if m.SlabWriteBytes > 0 { // Avoid div by zero, approximate
+	valueLogDeadRatio := 0.0
+	if m.ValueLogWriteBytes > 0 { // Avoid div by zero, approximate
 		// This is tricky. Dead bytes vs Total bytes written?
-		// Spec says "slab_dead_ratio: sum(DeadBytes) / sum(TotalBytes)"
+		// Spec says "value_log_dead_ratio: sum(DeadBytes) / sum(TotalBytes)"
 		// If we track it per commit:
-		slabDeadRatio = float64(m.SlabDeadBytes) / float64(m.SlabWriteBytes)
+		valueLogDeadRatio = float64(m.ValueLogDeadBytes) / float64(m.ValueLogWriteBytes)
 	}
-	c.slabDeadRatioAvg = ewma(c.slabDeadRatioAvg, slabDeadRatio, c.alpha)
-	c.slabWriteBytesAvg = ewma(c.slabWriteBytesAvg, float64(m.SlabWriteBytes), c.alpha)
+	c.valueLogDeadRatioAvg = ewma(c.valueLogDeadRatioAvg, valueLogDeadRatio, c.alpha)
+	c.valueLogWriteBytesAvg = ewma(c.valueLogWriteBytesAvg, float64(m.ValueLogWriteBytes), c.alpha)
 
 	// 2. Check Interval
 	c.commitsSinceUpdate++
@@ -162,30 +162,30 @@ func (c *Controller) adjustThreshold() {
 	// Defaults:
 	targetLeafFill := 0.85
 	targetSplitRate := 0.0 // Ideal
-	targetSlabDead := 0.35
-	targetSlabWriteBytes := 64.0
+	targetValueLogDead := 0.35
+	targetValueLogWriteBytes := 64.0
 
 	// Weights (Index weights higher)
 	w1 := 2.0 // Leaf Fill
 	w2 := 2.0 // Split Rate
 
-	v1 := 1.0 // Slab Dead Ratio
-	v2 := 1.0 // Slab Write Bytes
+	v1 := 1.0 // Value-Log Dead Ratio
+	v2 := 1.0 // Value-Log Write Bytes
 
 	indexPressure := w1*max(0, targetLeafFill-c.leafFillAvg) +
 		w2*max(0, c.splitRateAvg-targetSplitRate)
 
-	slabWritePressure := 0.0
-	if targetSlabWriteBytes > 0 {
-		slabWritePressure = max(0, (c.slabWriteBytesAvg/targetSlabWriteBytes)-1.0)
+	valueLogWritePressure := 0.0
+	if targetValueLogWriteBytes > 0 {
+		valueLogWritePressure = max(0, (c.valueLogWriteBytesAvg/targetValueLogWriteBytes)-1.0)
 	}
 
-	slabPressure := v1*max(0, c.slabDeadRatioAvg-targetSlabDead) +
-		v2*slabWritePressure
+	valueLogPressure := v1*max(0, c.valueLogDeadRatioAvg-targetValueLogDead) +
+		v2*valueLogWritePressure
 
 	// Update Rule
 	delta := 0
-	diff := slabPressure - indexPressure
+	diff := valueLogPressure - indexPressure
 
 	// If diff is significant, move step
 	// We use a simple heuristic: if difference > 0.1?

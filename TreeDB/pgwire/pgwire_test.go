@@ -581,9 +581,19 @@ func TestPGWire_SessionCompat(t *testing.T) {
 	}
 }
 
+func shortUnixSocketDir(t *testing.T) string {
+	t.Helper()
+	dir, err := os.MkdirTemp("", "pgw-*")
+	if err != nil {
+		t.Fatalf("MkdirTemp unix socket dir: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	return dir
+}
+
 func TestPGWire_UnixSocketAndStaleCleanup(t *testing.T) {
 	tmpDir := t.TempDir()
-	sockPath := filepath.Join(tmpDir, "pg.sock")
+	sockPath := filepath.Join(shortUnixSocketDir(t), "pg.sock")
 
 	// Safety check: refuse to remove a regular file at sockPath.
 	regFile := filepath.Join(tmpDir, "not-a-socket")
@@ -2885,7 +2895,7 @@ func TestPGWire_UnaryNegAndIntArithPromotionBinary(t *testing.T) {
 
 func TestPGWire_UnixSocketActiveListenerNotUnlinked(t *testing.T) {
 	tmpDir := t.TempDir()
-	sockPath := filepath.Join(tmpDir, "active.sock")
+	sockPath := filepath.Join(shortUnixSocketDir(t), "active.sock")
 
 	opts := treedb.OptionsFor(treedb.ProfileFast, filepath.Join(tmpDir, "db"))
 	opts.BackgroundCheckpointInterval = -1

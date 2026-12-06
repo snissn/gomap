@@ -11,6 +11,7 @@ import (
 	"math"
 	"net"
 	"os"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -135,7 +136,7 @@ func (s *Server) Listen(network, addr string) (net.Listener, error) {
 				_ = probeConn.Close()
 				return nil, fmt.Errorf("pgwire: unix socket %q is already in use", addr)
 			}
-			if errors.Is(dialErr, syscall.ECONNREFUSED) {
+			if isUnixSocketConnRefused(dialErr) {
 				if err := os.Remove(addr); err != nil && !os.IsNotExist(err) {
 					return nil, fmt.Errorf("pgwire: remove stale unix socket %q: %w", addr, err)
 				}
@@ -167,6 +168,17 @@ func (s *Server) Listen(network, addr string) (net.Listener, error) {
 	s.ln = ln
 	s.mu.Unlock()
 	return ln, nil
+}
+
+// isUnixSocketConnRefused reports whether dialing an existing unix socket path
+// failed with connection refused, including Windows WSAECONNREFUSED (10061),
+// which does not match syscall.ECONNREFUSED in Go's stdlib syscall package.
+func isUnixSocketConnRefused(err error) bool {
+	if errors.Is(err, syscall.ECONNREFUSED) {
+		return true
+	}
+	const wsaeconnrefused = syscall.Errno(10061)
+	return runtime.GOOS == "windows" && errors.Is(err, wsaeconnrefused)
 }
 
 // Addr returns the bound listener address, or nil if not listening.
