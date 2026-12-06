@@ -1378,9 +1378,18 @@ type collSession struct {
 	cursors    map[uint64]*collCursor
 	nextCursor uint64
 
-	rowValScratch []collections.RowValue
-	cellScratch   []collCell
-	typeScratch   []byte
+	docMats map[string]*cachedDocMaterializer
+
+	rowValScratch   []collections.RowValue
+	cellScratch     []collCell
+	projCellScratch []collCell
+	typeScratch     []byte
+}
+
+type cachedDocMaterializer struct {
+	entry *collEntry
+	ver   uint64
+	mat   *collections.StoredDocumentJSONMaterializer
 }
 
 func newCollSession(owner *fdwOwner) *collSession {
@@ -1391,6 +1400,7 @@ func newCollSession(owner *fdwOwner) *collSession {
 		staged:        make(map[string]*stagedCollectionTxn),
 		pinnedReads:   make(map[string]*pinnedReadEntry),
 		cursors:       make(map[uint64]*collCursor),
+		docMats:       make(map[string]*cachedDocMaterializer),
 	}
 }
 
@@ -1407,6 +1417,16 @@ func (cs *collSession) closeAllPinnedReads() {
 			_ = pr.view.Close()
 		}
 		delete(cs.pinnedReads, k)
+	}
+	cs.closeAllDocMats()
+}
+
+func (cs *collSession) closeAllDocMats() {
+	for k, cm := range cs.docMats {
+		if cm != nil && cm.mat != nil {
+			_ = cm.mat.Close()
+		}
+		delete(cs.docMats, k)
 	}
 }
 
@@ -2490,13 +2510,36 @@ func (cs *collSession) lookupHandle(h uint32) (*collEntry, error) {
 
 func (cs *collSession) decodeStoredDocumentForEntry(entry *collEntry, raw []byte) ([]collCell, error) {
 	if len(raw) >= 4 && string(raw[:4]) == "TD1D" {
-		mat, err := entry.col.NewStoredDocumentJSONMaterializer()
-		if err != nil {
-			return nil, err
+		if cs.docMats == nil {
+			mat, err := entry.col.NewStoredDocumentJSONMaterializer()
+			if err != nil {
+				return nil, err
+			}
+			defer func() { _ = mat.Close() }()
+			jsonDoc, err := mat.StoredDocumentJSON(raw)
+			if err != nil {
+				return nil, err
+			}
+			return decodeJSONToCells(jsonDoc, entry.spec.Columns, entry.useRowAPI)
 		}
-		defer func() { _ = mat.Close() }()
-		jsonDoc, err := mat.StoredDocumentJSON(raw)
+		curVer := entry.version.Load()
+		cm := cs.docMats[entry.spec.Store]
+		if cm == nil || cm.entry != entry || cm.ver != curVer || cm.mat == nil {
+			if cm != nil && cm.mat != nil {
+				_ = cm.mat.Close()
+			}
+			mat, err := entry.col.NewStoredDocumentJSONMaterializer()
+			if err != nil {
+				delete(cs.docMats, entry.spec.Store)
+				return nil, err
+			}
+			cm = &cachedDocMaterializer{entry: entry, ver: curVer, mat: mat}
+			cs.docMats[entry.spec.Store] = cm
+		}
+		jsonDoc, err := cm.mat.StoredDocumentJSON(raw)
 		if err != nil {
+			_ = cm.mat.Close()
+			delete(cs.docMats, entry.spec.Store)
 			return nil, err
 		}
 		return decodeJSONToCells(jsonDoc, entry.spec.Columns, entry.useRowAPI)
@@ -2618,14 +2661,16 @@ func (cs *collSession) handleGet(p []byte, out []byte) ([]byte, error) {
 		}
 		return appendEncodedWireRow(out, types, cells), nil
 	}
-	var types []byte
-	var projCells []collCell
+	types := cs.typeScratch[:0]
+	projCells := cs.projCellScratch[:0]
 	for i, c := range entry.spec.Columns {
 		if i < 64 && (projMask&(1<<uint(i))) != 0 {
 			types = append(types, c.Type)
 			projCells = append(projCells, cells[i])
 		}
 	}
+	cs.typeScratch = types[:0]
+	cs.projCellScratch = projCells[:0]
 	return appendEncodedWireRow(out, types, projCells), nil
 }
 
