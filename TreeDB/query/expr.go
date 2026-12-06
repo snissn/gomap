@@ -2349,6 +2349,52 @@ func fitFixedCharUTF8Bytes(b []byte, width int, arena *ByteArena) ([]byte, error
 	return out, nil
 }
 
+// isValidDecimalNumericString checks PostgreSQL decimal numeric literal syntax:
+// [+-]?([0-9]+(\.[0-9]*)?|\.[0-9]+)([eE][+-]?[0-9]+)?
+// Rejecting rational fractions ("1/2") and non-decimal prefixes ("0x10") that
+// math/big.Rat.SetString otherwise accepts.
+func isValidDecimalNumericString(s string) bool {
+	i := 0
+	n := len(s)
+	if n == 0 {
+		return false
+	}
+	if s[i] == '+' || s[i] == '-' {
+		i++
+	}
+	intDigits := 0
+	for i < n && s[i] >= '0' && s[i] <= '9' {
+		i++
+		intDigits++
+	}
+	fracDigits := 0
+	if i < n && s[i] == '.' {
+		i++
+		for i < n && s[i] >= '0' && s[i] <= '9' {
+			i++
+			fracDigits++
+		}
+	}
+	if intDigits == 0 && fracDigits == 0 {
+		return false
+	}
+	if i < n && (s[i] == 'e' || s[i] == 'E') {
+		i++
+		if i < n && (s[i] == '+' || s[i] == '-') {
+			i++
+		}
+		expDigits := 0
+		for i < n && s[i] >= '0' && s[i] <= '9' {
+			i++
+			expDigits++
+		}
+		if expDigits == 0 {
+			return false
+		}
+	}
+	return i == n
+}
+
 func evalNumericCastValue(v Value, precision, scale int) (Value, error) {
 	if precision < 1 || scale < 0 || scale > precision {
 		return Value{}, fmt.Errorf("invalid numeric(%d,%d) precision/scale", precision, scale)
@@ -2377,6 +2423,9 @@ func evalNumericCastValue(v Value, precision, scale int) (Value, error) {
 		}
 	case KindString:
 		s := strings.TrimSpace(v.AsStringUnsafe())
+		if !isValidDecimalNumericString(s) {
+			return Value{}, fmt.Errorf("invalid input syntax for type numeric: %q", v.AsString())
+		}
 		var ok bool
 		r, ok = new(big.Rat).SetString(s)
 		if !ok {

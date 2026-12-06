@@ -3,6 +3,7 @@ package sql
 import (
 	"encoding/json"
 	"fmt"
+	"math"
 	"sort"
 	"strconv"
 	"strings"
@@ -1298,8 +1299,52 @@ func (c *selectCompiler) evalStaticValue(e Expr) (query.Value, error) {
 			return query.Value{}, err
 		}
 		return evalSQLCastValue(v, normTarget)
+	case *UnaryExpr:
+		v, err := c.evalStaticValue(n.Child)
+		if err != nil {
+			return query.Value{}, err
+		}
+		return evalStaticUnaryValue(n.Op, v)
 	default:
 		return query.Value{}, fmt.Errorf("%w: expected literal or parameter", ErrSyntax)
+	}
+}
+
+func evalStaticUnaryValue(op query.UnaryOp, v query.Value) (query.Value, error) {
+	switch op {
+	case query.OpNeg:
+		if v.IsNullOrMissing() {
+			return query.NullValue(), nil
+		}
+		switch v.Kind {
+		case query.KindInt64:
+			if v.I64 == math.MinInt64 {
+				return query.Uint64Value(uint64(1) << 63), nil
+			}
+			return query.Int64Value(-v.I64), nil
+		case query.KindUint64:
+			if v.U64 <= math.MaxInt64 {
+				return query.Int64Value(-int64(v.U64)), nil
+			}
+			if v.U64 == uint64(1)<<63 {
+				return query.Int64Value(math.MinInt64), nil
+			}
+			return query.Float64Value(-float64(v.U64)), nil
+		case query.KindFloat64:
+			return query.Float64Value(-v.F64), nil
+		default:
+			return query.Value{}, fmt.Errorf("%w: cannot negate value of kind %s", ErrSyntax, v.Kind)
+		}
+	case query.OpNot:
+		if v.IsNullOrMissing() {
+			return query.NullValue(), nil
+		}
+		if v.Kind == query.KindBool {
+			return query.BoolValue(!v.Bool), nil
+		}
+		return query.Value{}, fmt.Errorf("%w: NOT requires boolean operand, got %s", ErrSyntax, v.Kind)
+	default:
+		return query.Value{}, fmt.Errorf("%w: unsupported static unary operator", ErrSyntax)
 	}
 }
 

@@ -4392,6 +4392,12 @@ func evalStaticParamExpr(e Expr, params []ParamValue) (query.Value, error) {
 			return query.Value{}, err
 		}
 		return evalSQLCastValue(v, normTarget)
+	case *UnaryExpr:
+		v, err := evalStaticParamExpr(n.Child, params)
+		if err != nil {
+			return query.Value{}, err
+		}
+		return evalStaticUnaryValue(n.Op, v)
 	default:
 		return query.Value{}, fmt.Errorf("%w: expected literal or parameter", ErrSyntax)
 	}

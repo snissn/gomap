@@ -731,3 +731,104 @@ func TestPGCast_UnmodifiedCharDefaultLenAndNumericInfOverflow(t *testing.T) {
 		}
 	}
 }
+
+func TestPGCast_UnaryInListAndStrictDecimalNumeric(t *testing.T) {
+	mgr, cleanup := openTestManager(t)
+	defer cleanup()
+	db := tdbsql.OpenDB(mgr)
+	defer func() { _ = db.Close() }()
+
+	// Unary expressions wrapping casts in IN lists (FROM-less / in-memory path).
+	var gotBool bool
+	if err := db.QueryRow(`SELECT 1 IN (-1::int4, 1::int4)`).Scan(&gotBool); err != nil {
+		t.Fatalf("SELECT 1 IN (-1::int4, 1::int4): %v", err)
+	}
+	if !gotBool {
+		t.Fatalf("SELECT 1 IN (-1::int4, 1::int4): got false, want true")
+	}
+
+	if err := db.QueryRow(`SELECT -1 IN (-1::int4, 2::int4)`).Scan(&gotBool); err != nil {
+		t.Fatalf("SELECT -1 IN (-1::int4, 2::int4): %v", err)
+	}
+	if !gotBool {
+		t.Fatalf("SELECT -1 IN (-1::int4, 2::int4): got false, want true")
+	}
+
+	if err := db.QueryRow(`SELECT true IN (NOT false::bool)`).Scan(&gotBool); err != nil {
+		t.Fatalf("SELECT true IN (NOT false::bool): %v", err)
+	}
+	if !gotBool {
+		t.Fatalf("SELECT true IN (NOT false::bool): got false, want true")
+	}
+
+	// FROM-backed WHERE n IN (-1::int4, 1::int4).
+	if _, err := db.Exec(`CREATE TABLE pg_cast_r4 (_id TEXT PRIMARY KEY, n INT)`); err != nil {
+		t.Fatalf("CREATE TABLE pg_cast_r4: %v", err)
+	}
+	for _, r := range []struct {
+		id string
+		n  int
+	}{{"1", -1}, {"2", 0}, {"3", 1}} {
+		if _, err := db.Exec(`INSERT INTO pg_cast_r4 (_id, n) VALUES (?, ?)`, r.id, r.n); err != nil {
+			t.Fatalf("INSERT %s: %v", r.id, err)
+		}
+	}
+	rows, err := db.Query(`SELECT _id FROM pg_cast_r4 WHERE n IN (-1::int4, 1::int4) ORDER BY _id`)
+	if err != nil {
+		t.Fatalf("WHERE n IN (-1::int4, 1::int4): %v", err)
+	}
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			t.Fatalf("scan: %v", err)
+		}
+		ids = append(ids, id)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("rows.Err: %v", err)
+	}
+	_ = rows.Close()
+	if strings.Join(ids, ",") != "1,3" {
+		t.Fatalf("WHERE n IN (-1::int4, 1::int4): got %v, want [1 3]", ids)
+	}
+
+	// Strict decimal numeric syntax: reject fractions and hex prefixes.
+	badNumerics := []string{
+		`SELECT '1/2'::numeric(3,2)`,
+		`SELECT '0x10'::numeric(3,0)`,
+		`SELECT '0b101'::numeric(3,0)`,
+		`SELECT '0o77'::numeric(3,0)`,
+		`SELECT '.'::numeric(3,2)`,
+		`SELECT '1e'::numeric(3,0)`,
+		`SELECT '1_000'::numeric(5,0)`,
+	}
+	for _, q := range badNumerics {
+		var dummy float64
+		if err := db.QueryRow(q).Scan(&dummy); err == nil {
+			t.Fatalf("%s: expected invalid numeric syntax error, got nil (val=%v)", q, dummy)
+		}
+	}
+
+	// Valid decimal numeric literals still succeed.
+	goodNumerics := []struct {
+		query string
+		want  float64
+	}{
+		{`SELECT '-1.25'::numeric(5,2)`, -1.25},
+		{`SELECT '+1.25'::numeric(5,2)`, 1.25},
+		{`SELECT '.5'::numeric(3,2)`, 0.5},
+		{`SELECT '5.'::numeric(3,1)`, 5.0},
+		{`SELECT '1e2'::numeric(5,0)`, 100},
+		{`SELECT '1.5E-1'::numeric(4,2)`, 0.15},
+	}
+	for _, tc := range goodNumerics {
+		var got float64
+		if err := db.QueryRow(tc.query).Scan(&got); err != nil {
+			t.Fatalf("%s: unexpected error: %v", tc.query, err)
+		}
+		if got != tc.want {
+			t.Fatalf("%s: got %v, want %v", tc.query, got, tc.want)
+		}
+	}
+}
