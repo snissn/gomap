@@ -37,6 +37,7 @@ type mongoChangeStreamCursor struct {
 	stages          []mongoChangeStreamStage
 	dbWide          bool
 	dbName          string
+	collectionName  string
 	lastToken       collections.ChangeResumeToken
 	pendingEvent    collections.ChangeEvent
 	hasPendingEvent bool
@@ -486,7 +487,9 @@ func marshalChangeStreamCursorResponse(ns string, cursorID int64, batchKey strin
 
 func (s *Server) changeStreamAggregateResponse(ctx context.Context, command wire.Document, pipeline []wire.Document, cursorOwner int64) (wire.Document, error) {
 	if s.clusterSubmitterConfigured() {
-		return commandError(commandCodeBadValue, "BadValue", "Mongo gateway $changeStream is disabled in cluster mode")
+		if _, supported, _ := s.clusterSingleOwnerStatus(ctx); !supported {
+			return commandError(commandCodeBadValue, "BadValue", "Mongo gateway $changeStream is disabled in cluster mode")
+		}
 	}
 	if s.Collections == nil {
 		return commandError(commandCodeBadValue, "BadValue", "Mongo gateway collection manager is not configured")
@@ -523,17 +526,23 @@ func (s *Server) changeStreamAggregateResponse(ctx context.Context, command wire
 	}
 
 	dbWide := isAggregateDatabaseTarget(command)
-	var ns string
+	var (
+		ns         string
+		collection string
+	)
 	if dbWide {
 		ns = db + ".$cmd.aggregate"
 		watchOpts.CollectionPrefix = db + "."
 	} else {
-		collection, err := commandString(command, "aggregate")
+		collection, err = commandString(command, "aggregate")
 		if err != nil {
 			return commandError(commandCodeFailedToParse, "FailedToParse", err.Error())
 		}
 		ns = db + "." + collection
 		watchOpts.Collection = db + "." + collection
+	}
+	if _, errDoc, err, ok := s.authorizeClusterChangeStream(ctx, db, collection, dbWide); !ok {
+		return errDoc, err
 	}
 
 	stages, err := compileChangeStreamDownstreamStages(pipeline)
@@ -556,12 +565,13 @@ func (s *Server) changeStreamAggregateResponse(ctx context.Context, command wire
 	}
 
 	csCursor := &mongoChangeStreamCursor{
-		collections: s.Collections,
-		stream:      stream,
-		stages:      stages,
-		dbWide:      dbWide,
-		dbName:      db,
-		lastToken:   stream.ResumeToken(),
+		collections:    s.Collections,
+		stream:         stream,
+		stages:         stages,
+		dbWide:         dbWide,
+		dbName:         db,
+		collectionName: collection,
+		lastToken:      stream.ResumeToken(),
 	}
 
 	var firstBatch []wire.Document
@@ -792,6 +802,15 @@ func (s *Server) changeStreamGetMoreResponse(ctx context.Context, cursorID int64
 		doc, err := commandError(commandCodeCursorNotFound, "CursorNotFound", fmt.Sprintf("cursor not found: %d", cursorID))
 		return doc, true, err
 	}
+	if s.clusterSubmitterConfigured() {
+		if _, errDoc, err, ok := s.authorizeClusterChangeStream(ctx, csCursor.dbName, csCursor.collectionName, csCursor.dbWide); !ok {
+			csCursor.close()
+			s.cursorMu.Lock()
+			s.deleteCursorLocked(cursorID)
+			s.cursorMu.Unlock()
+			return errDoc, true, err
+		}
+	}
 
 	maxBatchBytes := s.maxChangeStreamBatchBytes()
 	batch, postToken, err := csCursor.drainImmediateIntoLocked(nil, 0, limit, maxBatchBytes)
@@ -882,6 +901,15 @@ func (s *Server) changeStreamGetMoreResponse(ctx context.Context, cursorID int64
 	}
 
 	if len(batch) == 0 && !csCursor.hasPendingEvent && !csCursor.invalidated {
+		if s.clusterSubmitterConfigured() {
+			if _, errDoc, err, ok := s.authorizeClusterChangeStream(ctx, csCursor.dbName, csCursor.collectionName, csCursor.dbWide); !ok {
+				csCursor.close()
+				s.cursorMu.Lock()
+				s.deleteCursorLocked(cursorID)
+				s.cursorMu.Unlock()
+				return errDoc, true, err
+			}
+		}
 		if scanned := csCursor.stream.LatestScannedToken(); scanned.Compare(csCursor.lastToken) > 0 {
 			csCursor.lastToken = scanned
 			postToken = scanned
