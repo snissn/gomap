@@ -13,6 +13,10 @@ func dotScalarU8CenteredIndexedPreparedByteEligible(dims int) bool { return fals
 func dotScalarU8CenteredIndexedPreparedByte(dst []int64, codes []byte, queryHalf []int8, rowByteSums []uint32, rowIDs []uint32, dims int, rows int, querySum int64) {
 }
 
+func scalarU8CenteredDot(query ScalarU8CenteredQuery, row []byte) int64 {
+	return scalarU8CenteredDotScalar(query, row)
+}
+
 // DotScalarU8CenteredIndexed writes integer dot products for row-major scalar_u8
 // code rows selected by rowIDs against a pre-centered scalar_u8 query. The
 // portable fallback writes min(len(dst), len(rowIDs)) scores for valid full-row

@@ -840,10 +840,14 @@ func vectorDistanceBetweenStoredNodes(left, right *vectorIndexNode, metric Vecto
 			return vectorDistanceBetweenFloat32NodesCosine(left, right)
 		}
 		var dot float64
-		for i := 0; i < dims; i++ {
-			leftValue := left.vectorValueAt(i)
-			rightValue := right.vectorValueAt(i)
-			dot += float64(leftValue * rightValue)
+		if len(left.vector) == 0 && len(right.vector) == 0 && len(left.quantized) == dims && len(right.quantized) == dims {
+			dot = float64(vectorops.DotInt8(left.quantized, right.quantized)) * float64(left.quantScale) * float64(right.quantScale)
+		} else {
+			for i := 0; i < dims; i++ {
+				leftValue := left.vectorValueAt(i)
+				rightValue := right.vectorValueAt(i)
+				dot += float64(leftValue * rightValue)
+			}
 		}
 		leftNorm := left.cachedNormSquared()
 		rightNorm := right.cachedNormSquared()
@@ -862,6 +866,10 @@ func vectorDistanceBetweenStoredNodes(left, right *vectorIndexNode, metric Vecto
 		}
 		return float32(sum), nil
 	case VectorMetricInnerProduct:
+		if len(left.vector) == 0 && len(right.vector) == 0 && len(left.quantized) == dims && len(right.quantized) == dims {
+			dot := float64(vectorops.DotInt8(left.quantized, right.quantized)) * float64(left.quantScale) * float64(right.quantScale)
+			return float32(-dot), nil
+		}
 		var dot float64
 		for i := 0; i < dims; i++ {
 			dot += float64(left.vectorValueAt(i)) * float64(right.vectorValueAt(i))

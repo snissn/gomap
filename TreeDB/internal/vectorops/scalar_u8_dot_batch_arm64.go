@@ -2,7 +2,18 @@
 
 package vectorops
 
-const scalarU8DotBatchImplementation = "indexed_arm64_neon"
+import "golang.org/x/sys/cpu"
+
+var dotScalarU8CenteredIndexedARM64SDOTAvailable = cpu.ARM64.HasASIMDDP
+
+var scalarU8DotBatchImplementation = scalarU8DotBatchImplementationARM64()
+
+func scalarU8DotBatchImplementationARM64() string {
+	if dotScalarU8CenteredIndexedARM64SDOTAvailable {
+		return "indexed_arm64_sdot"
+	}
+	return "indexed_arm64_neon"
+}
 
 const scalarU8DotBatchOptimizedAvailable = true
 
@@ -20,9 +31,20 @@ func dotScalarU8CenteredIndexedOptimizedEligible(rows, dims int) bool {
 	return rows >= dotScalarU8CenteredIndexedARM64MinRows && dims >= dotScalarU8CenteredIndexedARM64MinDims
 }
 
-func dotScalarU8CenteredIndexedPreparedByteEligible(dims int) bool { return false }
+func dotScalarU8CenteredIndexedPreparedByteEligible(dims int) bool {
+	return dotScalarU8CenteredIndexedARM64SDOTAvailable && dims >= dotScalarU8CenteredIndexedARM64MinDims && dims <= dotScalarU8CenteredIndexedARM64Int32MaxDims
+}
 
 func dotScalarU8CenteredIndexedPreparedByte(dst []int64, codes []byte, queryHalf []int8, rowByteSums []uint32, rowIDs []uint32, dims int, rows int, querySum int64) {
+	dotScalarU8CenteredIndexedARM64SDOT(dst, codes, queryHalf, rowByteSums, rowIDs, dims, rows, querySum)
+}
+
+func scalarU8CenteredDot(query ScalarU8CenteredQuery, row []byte) int64 {
+	dims := len(row)
+	if dims < dotScalarU8CenteredIndexedARM64MinDims || dims > dotScalarU8CenteredIndexedARM64Int32MaxDims {
+		return scalarU8CenteredDotScalar(query, row)
+	}
+	return scalarU8CenteredDotARM64Int32(row, query.values, query.CenteredSum())
 }
 
 // DotScalarU8CenteredIndexed writes integer dot products for row-major scalar_u8
@@ -89,3 +111,10 @@ func dotScalarU8CenteredIndexedARM64(dst []int64, codes []byte, query []ScalarU8
 // overflow. The Go wrapper must validate all slice lengths, row IDs, dims, and
 // rows before calling.
 func dotScalarU8CenteredIndexedARM64Int32(dst []int64, codes []byte, query []ScalarU8CenteredCode, rowIDs []uint32, dims int, rows int, querySum int64)
+
+// dotScalarU8CenteredIndexedARM64SDOT computes exact centered scalar_u8 dots
+// using ARMv8.2-A SDOT with XOR 0x80 bias correction and precomputed row byte
+// sums.
+func dotScalarU8CenteredIndexedARM64SDOT(dst []int64, codes []byte, queryHalf []int8, rowByteSums []uint32, rowIDs []uint32, dims int, rows int, querySum int64)
+
+func scalarU8CenteredDotARM64Int32(row []byte, query []ScalarU8CenteredCode, querySum int64) int64

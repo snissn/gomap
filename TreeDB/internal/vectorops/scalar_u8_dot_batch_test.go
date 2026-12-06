@@ -314,6 +314,131 @@ func TestDotScalarU8CenteredIndexedOverflowSensitiveDims(t *testing.T) {
 	assertInt64SliceExact(t, dst, want)
 }
 
+func TestDotScalarU8CenteredIndexedNonAlignedDimsPreparedByteParity(t *testing.T) {
+	t.Parallel()
+
+	for _, dims := range []int{64, 100, 300, 384, 768, 1000, 1536} {
+		for _, rows := range []int{1, 2, 3, 4, 5, 7, 8, 17} {
+			t.Run(fmt.Sprintf("dims=%d/rows=%d", dims, rows), func(t *testing.T) {
+				const baseRows = 53
+				codes := scalarU8DotBatchTestCodes(baseRows, dims)
+				baseQuery := scalarU8DotBatchTestQuery(t, dims, 79)
+				half := scalarU8DotBatchQueryHalf(baseQuery)
+				query, _, ok := PrepareScalarU8CenteredQueryFromCenteredWithHalf(baseQuery.values, half, dims, baseQuery.CenteredSum())
+				if !ok {
+					t.Fatalf("PrepareScalarU8CenteredQueryFromCenteredWithHalf dims=%d failed", dims)
+				}
+				rowSums := scalarU8DotBatchRowSums(codes, dims)
+				rowIDs := scalarU8DotBatchTestRowIDs(rows, baseRows)
+				got := make([]int64, rows)
+				want := make([]int64, rows)
+				status := DotScalarU8CenteredIndexedPrevalidatedWithByteSums(got, codes, rowSums, query, rowIDs, dims)
+				if status.Invalid || status.Rows != rows {
+					t.Fatalf("status=%+v want valid rows=%d", status, rows)
+				}
+				dotScalarU8CenteredIndexedScalar(want, codes, query, rowIDs, dims, rows)
+				assertInt64SliceExact(t, got, want)
+			})
+		}
+	}
+}
+
+func TestScalarU8SDOTBiasIdentity(t *testing.T) {
+	t.Parallel()
+
+	// Verify 4*sum((int8(c^0x80))*half) + 2*sum(c) + querySum - 256*dims == sum(q*(2*c-255))
+	// exhaustively over all 256x256 code pairs and across non-aligned dims.
+	for _, dims := range []int{1, 16, 64, 100, 300, 384, 768, 1000, 1536} {
+		codes := scalarU8DotBatchTestCodes(1, dims)
+		query := scalarU8DotBatchTestQuery(t, dims, 97)
+		half := scalarU8DotBatchQueryHalf(query)
+		var sdotSum int64
+		var rowByteSum int64
+		for i := 0; i < dims; i++ {
+			biased := int8(codes[i] ^ 0x80)
+			sdotSum += int64(biased) * int64(half[i])
+			rowByteSum += int64(codes[i])
+		}
+		got := 4*sdotSum + 2*rowByteSum + query.CenteredSum() - 256*int64(dims)
+		want := scalarU8CenteredDotScalar(query, codes)
+		if got != want {
+			t.Fatalf("SDOT bias identity mismatch dims=%d got=%d want=%d", dims, got, want)
+		}
+	}
+
+	const allPairsDims = 256
+	row := make([]byte, allPairsDims)
+	for i := range row {
+		row[i] = byte(i)
+	}
+	var rowByteSum int64
+	for _, c := range row {
+		rowByteSum += int64(c)
+	}
+	queryCodes := make([]byte, allPairsDims)
+	scratch := make([]ScalarU8CenteredCode, 0, allPairsDims)
+	for qc := 0; qc < 256; qc++ {
+		for i := range queryCodes {
+			queryCodes[i] = byte(qc)
+		}
+		query, _, ok := PrepareScalarU8CenteredQuery(scratch, queryCodes, allPairsDims)
+		if !ok {
+			t.Fatalf("PrepareScalarU8CenteredQuery qc=%d failed", qc)
+		}
+		half := scalarU8DotBatchQueryHalf(query)
+		var sdotSum int64
+		for i := 0; i < allPairsDims; i++ {
+			sdotSum += int64(int8(row[i]^0x80)) * int64(half[i])
+		}
+		got := 4*sdotSum + 2*rowByteSum + query.CenteredSum() - 256*int64(allPairsDims)
+		want := scalarU8CenteredDotScalar(query, row)
+		if got != want {
+			t.Fatalf("SDOT bias identity mismatch qc=%d got=%d want=%d", qc, got, want)
+		}
+	}
+}
+
+func TestScalarU8CenteredDotParity(t *testing.T) {
+	t.Parallel()
+
+	for _, dims := range []int{1, 7, 15, 16, 17, 31, 32, 33, 63, 64, 65, 100, 128, 300, 384, 768, 1000, 1536, 32768, 40000} {
+		t.Run(fmt.Sprintf("dims=%d", dims), func(t *testing.T) {
+			row := scalarU8DotBatchTestCodes(1, dims)
+			query := scalarU8DotBatchTestQuery(t, dims, 83)
+			got, ok := ScalarU8CenteredDot(query, row)
+			if !ok {
+				t.Fatalf("ScalarU8CenteredDot dims=%d rejected valid input", dims)
+			}
+			want := scalarU8CenteredDotScalar(query, row)
+			if got != want {
+				t.Fatalf("ScalarU8CenteredDot dims=%d got=%d want=%d", dims, got, want)
+			}
+		})
+	}
+}
+
+func BenchmarkScalarU8CenteredDot(b *testing.B) {
+	for _, dims := range []int{64, 100, 300, 384, 768, 1000, 1536} {
+		row := scalarU8DotBatchTestCodes(1, dims)
+		query := scalarU8DotBatchTestQuery(b, dims, 83)
+		b.Run(fmt.Sprintf("impl=simd/dims=%d", dims), func(b *testing.B) {
+			b.ReportAllocs()
+			b.SetBytes(int64(dims))
+			for i := 0; i < b.N; i++ {
+				dot, _ := ScalarU8CenteredDot(query, row)
+				scalarU8DotBatchIntSink += dot
+			}
+		})
+		b.Run(fmt.Sprintf("impl=scalar/dims=%d", dims), func(b *testing.B) {
+			b.ReportAllocs()
+			b.SetBytes(int64(dims))
+			for i := 0; i < b.N; i++ {
+				scalarU8DotBatchIntSink += scalarU8CenteredDotScalar(query, row)
+			}
+		})
+	}
+}
+
 func BenchmarkDotScalarU8CenteredIndexed(b *testing.B) {
 	benchmarkDotScalarU8CenteredIndexedMatrix(b, "optimized_or_fallback", func(dst []int64, codes []byte, query ScalarU8CenteredQuery, rowIDs []uint32, dims, rows int) ScalarU8DotBatchStatus {
 		return DotScalarU8CenteredIndexed(dst, codes, query, rowIDs, dims)

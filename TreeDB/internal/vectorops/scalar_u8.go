@@ -107,10 +107,14 @@ func ScalarU8CenteredDot(query ScalarU8CenteredQuery, row []byte) (int64, bool) 
 	if !query.Valid() || len(row) != len(query.values) {
 		return 0, false
 	}
+	return scalarU8CenteredDot(query, row), true
+}
+
+func scalarU8CenteredDotScalar(query ScalarU8CenteredQuery, row []byte) int64 {
 	var dot int64
 	for i, q := range query.values {
 		c := ScalarU8CenteredValue(row[i])
 		dot += int64(q) * int64(c)
 	}
-	return dot, true
+	return dot
 }
