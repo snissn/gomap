@@ -275,6 +275,12 @@ func TestLakehouse_IdempotentRerunPreTopKFilterAndStableCandleUpsert(t *testing.
 		t.Fatalf("BuildPatternVectorsBatch ETH #1 = (%d, %v), want >=6", nETH1, err)
 	}
 
+	candlesBeforeRerun, err := lh.ListCandles("BTC-USD")
+	if err != nil {
+		_ = lh.Close()
+		t.Fatalf("ListCandles before re-run: %v", err)
+	}
+
 	// Close and reopen the same --db directory, then re-run ingest + pattern rebuild.
 	if err := lh.Close(); err != nil {
 		t.Fatalf("Close #1: %v", err)
@@ -287,6 +293,18 @@ func TestLakehouse_IdempotentRerunPreTopKFilterAndStableCandleUpsert(t *testing.
 
 	if _, err := lh2.IngestTickBatch(btcTicks); err != nil {
 		t.Fatalf("IngestTickBatch BTC re-run: %v", err)
+	}
+	candlesAfterRerun, err := lh2.ListCandles("BTC-USD")
+	if err != nil {
+		t.Fatalf("ListCandles after re-run: %v", err)
+	}
+	if len(candlesAfterRerun) != len(candlesBeforeRerun) {
+		t.Fatalf("candle count after re-run=%d, want %d", len(candlesAfterRerun), len(candlesBeforeRerun))
+	}
+	for i := range candlesBeforeRerun {
+		if candlesAfterRerun[i].Ticks != candlesBeforeRerun[i].Ticks || candlesAfterRerun[i].Volume != candlesBeforeRerun[i].Volume {
+			t.Fatalf("candle[%d] drifted on duplicate re-ingest: got %+v, want %+v", i, candlesAfterRerun[i], candlesBeforeRerun[i])
+		}
 	}
 	nBTC2, err := lh2.BuildPatternVectorsBatch("BTC-USD", 4)
 	if err != nil || nBTC2 != nBTC1 {

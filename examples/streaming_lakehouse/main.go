@@ -300,13 +300,25 @@ func (l *Lakehouse) IngestTickBatch(ticks []Tick) ([]Candle, error) {
 
 	tickIDs := make([][]byte, 0, len(ticks))
 	tickDocs := make([][]byte, 0, len(ticks))
+	seenRawKeys := make(map[string]struct{}, len(ticks))
 
 	for i, t := range ticks {
+		rk := rawKey(t.ProductID, t.TimeNS)
+		rkStr := string(rk)
+		if _, dup := seenRawKeys[rkStr]; dup {
+			continue
+		}
+		seenRawKeys[rkStr] = struct{}{}
+		if existing, err := l.ingestDB.Get(rk); err != nil {
+			return nil, fmt.Errorf("check raw tick %s: %w", rkStr, err)
+		} else if len(existing) > 0 {
+			continue
+		}
 		tickBytes, err := json.Marshal(t)
 		if err != nil {
 			return nil, err
 		}
-		if err := streamBatch.Set(rawKey(t.ProductID, t.TimeNS), tickBytes); err != nil {
+		if err := streamBatch.Set(rk, tickBytes); err != nil {
 			return nil, err
 		}
 		tickIDs = append(tickIDs, []byte(fmt.Sprintf("%s-%020d-%04d", t.ProductID, t.TimeNS, i)))
@@ -347,6 +359,10 @@ func (l *Lakehouse) IngestTickBatch(ticks []Tick) ([]Candle, error) {
 			c.Ticks++
 		}
 		candlesByBucket[bk] = c
+	}
+
+	if len(tickIDs) == 0 {
+		return nil, nil
 	}
 
 	updatedCandles := make([]Candle, 0, len(candlesByBucket))
@@ -738,6 +754,20 @@ func main() {
 	}
 
 	buf := make([]Tick, 0, *batchSize)
+	flushBuf := func() {
+		if len(buf) == 0 {
+			return
+		}
+		if _, err := lh.IngestTickBatch(buf); err != nil {
+			log.Fatalf("ingest batch: %v", err)
+		}
+		last := buf[len(buf)-1]
+		tradeID := fmt.Sprintf("trade-%s-%d", *product, last.TimeNS)
+		if _, _, err := lh.ApplyLedgerDelta(tradeID, "Batch paper buy", -100.00); err != nil {
+			log.Fatalf("trade ledger: %v", err)
+		}
+		buf = buf[:0]
+	}
 	for i := 0; i < *ticks; i++ {
 		var t Tick
 		if *live {
@@ -752,18 +782,11 @@ func main() {
 		}
 		buf = append(buf, t)
 
-		if len(buf) >= *batchSize || i == *ticks-1 {
-			if _, err := lh.IngestTickBatch(buf); err != nil {
-				log.Fatalf("ingest batch: %v", err)
-			}
-			last := buf[len(buf)-1]
-			tradeID := fmt.Sprintf("trade-%s-%d", *product, last.TimeNS)
-			if _, _, err := lh.ApplyLedgerDelta(tradeID, "Batch paper buy", -100.00); err != nil {
-				log.Fatalf("trade ledger: %v", err)
-			}
-			buf = buf[:0]
+		if len(buf) >= *batchSize {
+			flushBuf()
 		}
 	}
+	flushBuf()
 
 	// 3. Build float32 pattern vectors and seal immutable segments via Checkpoint.
 	vecCount, err := lh.BuildPatternVectorsBatch(*product, 4)
