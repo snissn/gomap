@@ -4365,9 +4365,7 @@ func (r *Reader) ScanValidatedCommandFrameLSNs(maxWorkers int, onFrame func(lsn 
 				slot.err = crypto.ErrMissingKeyRing
 				return
 			}
-			var aadBuf [20]byte
-			aad := crypto.AppendWALAAD(aadBuf[:0], r.laneID, r.segmentID, uint64(slot.startOffset))
-			plain, err := r.cipher.OpenFrame(r.cipherScratch[:0], payload, aad)
+			plain, err := openWALPayloadAt(r.cipher, r.laneID, r.segmentID, uint64(slot.startOffset), r.cipherScratch[:0], payload)
 			if err != nil {
 				slot.err = err
 				return

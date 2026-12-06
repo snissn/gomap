@@ -448,7 +448,28 @@ func (w *Writer) SetAADIdentity(laneID, segmentID uint32) {
 	w.segmentID = segmentID
 }
 
+func isCommandFrameV2Plaintext(b []byte) bool {
+	return len(b) >= commandFrameHeaderSize &&
+		b[0] == commandFrameMagic[0] &&
+		b[1] == commandFrameMagic[1] &&
+		b[2] == commandFrameMagic[2] &&
+		b[3] == commandFrameMagic[3] &&
+		binary.LittleEndian.Uint16(b[4:6]) == CommandFrameVersionV2
+}
+
 func (w *Writer) sealWALPayloadAt(plaintext []byte, offset uint64) ([]byte, error) {
+	if isCommandFrameV2Plaintext(plaintext) {
+		var aadBuf [20 + commandFrameHeaderSize]byte
+		aad := crypto.AppendWALAAD(aadBuf[:0], w.laneID, w.segmentID, offset)
+		aad = append(aad, plaintext[:commandFrameHeaderSize]...)
+		dst := append(w.cipherOutScratch[:0], plaintext[:commandFrameHeaderSize]...)
+		sealed, err := w.cipher.SealFrame(dst, plaintext[commandFrameHeaderSize:], aad)
+		if err != nil {
+			return nil, err
+		}
+		w.cipherOutScratch = sealed[:0]
+		return sealed, nil
+	}
 	var aadBuf [20]byte
 	aad := crypto.AppendWALAAD(aadBuf[:0], w.laneID, w.segmentID, offset)
 	sealed, err := w.cipher.SealFrame(w.cipherOutScratch[:0], plaintext, aad)
@@ -457,6 +478,19 @@ func (w *Writer) sealWALPayloadAt(plaintext []byte, offset uint64) ([]byte, erro
 	}
 	w.cipherOutScratch = sealed[:0]
 	return sealed, nil
+}
+
+func openWALPayloadAt(fc *crypto.FrameCipher, laneID, segmentID uint32, offset uint64, dst, payload []byte) ([]byte, error) {
+	if isCommandFrameV2Plaintext(payload) {
+		var aadBuf [20 + commandFrameHeaderSize]byte
+		aad := crypto.AppendWALAAD(aadBuf[:0], laneID, segmentID, offset)
+		aad = append(aad, payload[:commandFrameHeaderSize]...)
+		dst = append(dst, payload[:commandFrameHeaderSize]...)
+		return fc.OpenFrame(dst, payload[commandFrameHeaderSize:], aad)
+	}
+	var aadBuf [20]byte
+	aad := crypto.AppendWALAAD(aadBuf[:0], laneID, segmentID, offset)
+	return fc.OpenFrame(dst, payload, aad)
 }
 
 // DurabilityStats returns a lock-free cumulative snapshot. Writer callers

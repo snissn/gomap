@@ -187,15 +187,13 @@ func (r *Reader) readSegmentPayloadWithCompressionBuffers(commandMode, allowComp
 	}
 
 	if encrypted {
-		var aadBuf [20]byte
-		aad := crypto.AppendWALAAD(aadBuf[:0], r.laneID, r.segmentID, uint64(segOffset))
 		var dst []byte
 		if rawBuf != nil || compressed {
 			dst = r.cipherScratch[:0]
 		}
-		plain, err := r.cipher.OpenFrame(dst, payload, aad)
-		if err != nil {
-			return nil, err
+		plain, openErr := openWALPayloadAt(r.cipher, r.laneID, r.segmentID, uint64(segOffset), dst, payload)
+		if openErr != nil {
+			return nil, openErr
 		}
 		if rawBuf != nil || compressed {
 			r.cipherScratch = plain[:0]

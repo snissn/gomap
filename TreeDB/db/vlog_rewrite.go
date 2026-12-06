@@ -5775,6 +5775,26 @@ func (it *rewriteIterator) rewritePtr(ptr page.ValuePtr) (page.ValuePtr, error) 
 			newPtr = reencoded
 		}
 	}
+	if !ok && it.writer != nil && it.writer.cipher != nil && it.readValue != nil {
+		val, readErr := it.readValue(ptr)
+		if readErr != nil {
+			return page.ValuePtr{}, readErr
+		}
+		rid, ridErr := it.writer.nextRecordRID()
+		if ridErr != nil {
+			return page.ValuePtr{}, ridErr
+		}
+		newPtr, err = it.writer.appendRawUnencodedValue(rid, val)
+		if err != nil {
+			return page.ValuePtr{}, err
+		}
+		it.ptrMap[key] = recordLoc{
+			offset: newPtr.Offset,
+			fileID: newPtr.FileID,
+			length: newPtr.Length,
+		}
+		return newPtr, nil
+	}
 	if !ok {
 		newPtr, err = it.writer.appendRaw(raw, ptr.Length)
 		if err != nil {
