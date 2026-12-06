@@ -175,6 +175,24 @@ func scalarU8CalibrationConfigClone(in *ScalarU8CalibrationConfig) *ScalarU8Cali
 	return &out
 }
 
+// preserveLegacyScalarU8CalibrationOnMeta marks omitted scalar_u8 calibration
+// in historical persisted metadata or JSONL exports as explicit legacy v1 so
+// reopening or importing pre-default collections retains their original codec
+// identity instead of reinterpreting them as per_granule_alpha.
+func preserveLegacyScalarU8CalibrationOnMeta(meta *CollectionMeta) {
+	if meta == nil {
+		return
+	}
+	for i := range meta.VectorIndexes {
+		for j := range meta.VectorIndexes[i].QuantizedIndexes {
+			q := &meta.VectorIndexes[i].QuantizedIndexes[j]
+			if (q.Codec == "" || q.Codec == QuantizedVectorCodecScalarU8) && q.ScalarU8Calibration == nil {
+				q.ScalarU8Calibration = &ScalarU8CalibrationConfig{Mode: ScalarU8CalibrationModeLegacy}
+			}
+		}
+	}
+}
+
 func scalarU8CalibrationConfigEqual(a, b *ScalarU8CalibrationConfig) bool {
 	if scalarU8CalibrationConfigDefaultEquivalent(a) && scalarU8CalibrationConfigDefaultEquivalent(b) {
 		return true
