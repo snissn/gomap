@@ -92,14 +92,25 @@ func TestAdaptiveMmapSpanCoalescing_GrowAndReopen(t *testing.T) {
 		t.Fatalf("Close: %v", err)
 	}
 
-	// Reopen RW with 256 KiB chunkSize: 12 MiB should map in 3 x 4 MiB spans.
+	// Async pregrow during Alloc may extend the 12 MiB file by one 4 MiB span
+	// before Close; compute the exact expected 4 MiB span count from file size.
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatalf("Stat(%s): %v", path, err)
+	}
+	wantMappings := int((info.Size() + (4 << 20) - 1) / (4 << 20))
+	if wantMappings < 3 || wantMappings > 4 {
+		t.Fatalf("unexpected file size=%d bytes (wantMappings=%d, want 3..4)", info.Size(), wantMappings)
+	}
+
+	// Reopen RW with 256 KiB chunkSize: file should map in wantMappings x 4 MiB spans.
 	rw, err := Open(path, chunkSize)
 	if err != nil {
 		t.Fatalf("Reopen RW: %v", err)
 	}
-	if got := countIssuedMappings(rw); got != 3 {
+	if got := countIssuedMappings(rw); got != wantMappings {
 		_ = rw.Close()
-		t.Fatalf("reopen RW issued mappings=%d want 3 for 12 MiB file", got)
+		t.Fatalf("reopen RW issued mappings=%d want %d for %d-byte file", got, wantMappings, info.Size())
 	}
 	for pid := uint64(1); pid < totalPages; pid += uint64(pagesPerChunk) {
 		data, err := rw.Get(pid)
@@ -121,9 +132,9 @@ func TestAdaptiveMmapSpanCoalescing_GrowAndReopen(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Reopen RO: %v", err)
 	}
-	if got := countIssuedMappings(ro); got != 3 {
+	if got := countIssuedMappings(ro); got != wantMappings {
 		_ = ro.Close()
-		t.Fatalf("reopen RO issued mappings=%d want 3 for 12 MiB file", got)
+		t.Fatalf("reopen RO issued mappings=%d want %d for %d-byte file", got, wantMappings, info.Size())
 	}
 	for pid := uint64(1); pid < totalPages; pid += uint64(pagesPerChunk) {
 		data, err := ro.Get(pid)
