@@ -1569,8 +1569,15 @@ func (db *DB) finalizeQueuedRootPublicationV1(
 	releaseDurablePublish()
 	publishedBytes := install.publishedWriteBytes
 	prevDep := db.lastPublishedDepBytes.Swap(dependencyBytes)
+	var deltaDep uint64
 	if dependencyBytes > prevDep {
-		deltaDep := dependencyBytes - prevDep
+		deltaDep = dependencyBytes - prevDep
+	} else if dependencyBytes < prevDep {
+		// Durable seal/checkpoint rebased rootPublicationDependencyBytesV1;
+		// count the newly accumulated dependency bytes since the seal.
+		deltaDep = dependencyBytes
+	}
+	if deltaDep > 0 {
 		depInt64 := int64(math.MaxInt64)
 		if deltaDep <= uint64(math.MaxInt64) {
 			depInt64 = int64(deltaDep)
