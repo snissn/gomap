@@ -114,10 +114,11 @@ type connTxnWatchState struct {
 	closed    bool
 	nextTxnID uint64
 	txns      map[uint64]*serverTxn
-	// recovery retains unresolved cross-shard 2PC commit and abort-cleanup
-	// states. Entries are never evicted by TTL or maxOpenTxnsPerConn capacity
-	// so idempotent TxnCommit / TxnAbort retries converge cleanly.
-	recovery    map[uint64]*multiShard2PCState
+	// recoveryIDs maps connection-local txnIDs to server-owned coordinator
+	// txnIDs for unresolved cross-shard 2PC commit/abort recovery entries.
+	// The authoritative recovery state lives on the Server and survives client
+	// disconnects.
+	recoveryIDs map[uint64]string
 	nextWatchID uint64
 	watches     map[uint64]*serverWatch
 }

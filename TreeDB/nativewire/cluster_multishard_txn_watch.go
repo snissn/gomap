@@ -25,7 +25,142 @@ const (
 	singleShardResumeTokenBytes         = 13
 	multiGroupMaxReconnectAttempts      = 3
 	defaultNativeWireDatabase           = "default"
+	multiShardRecoveryPollInterval      = 25 * time.Millisecond
 )
+
+type serverMultiShardRecovery struct {
+	mu      sync.Mutex
+	entries map[string]*multiShard2PCState
+	running bool
+}
+
+var serverMultiShardRecoveryMap sync.Map // *Server -> *serverMultiShardRecovery
+
+func (s *Server) multiShardRecoveryRegistry(create bool) *serverMultiShardRecovery {
+	if s == nil {
+		return nil
+	}
+	if existing, ok := serverMultiShardRecoveryMap.Load(s); ok {
+		return existing.(*serverMultiShardRecovery)
+	}
+	if !create {
+		return nil
+	}
+	reg := &serverMultiShardRecovery{
+		entries: make(map[string]*multiShard2PCState),
+	}
+	actual, _ := serverMultiShardRecoveryMap.LoadOrStore(s, reg)
+	return actual.(*serverMultiShardRecovery)
+}
+
+func (s *Server) retainMultiShardRecovery(provider ClusterMultiShardTxnProvider, state *multiShard2PCState) {
+	if s == nil || state == nil || state.txnID == "" {
+		return
+	}
+	reg := s.multiShardRecoveryRegistry(true)
+	reg.mu.Lock()
+	reg.entries[state.txnID] = state
+	startLoop := !reg.running && provider != nil && !s.closed.Load()
+	if startLoop {
+		reg.running = true
+		s.connWG.Add(1)
+	}
+	reg.mu.Unlock()
+
+	if startLoop {
+		go s.runMultiShardRecoveryLoop(reg, provider)
+	}
+}
+
+func (s *Server) lookupMultiShardRecovery(coordTxnID string) *multiShard2PCState {
+	reg := s.multiShardRecoveryRegistry(false)
+	if reg == nil || coordTxnID == "" {
+		return nil
+	}
+	reg.mu.Lock()
+	rec := reg.entries[coordTxnID]
+	reg.mu.Unlock()
+	return rec
+}
+
+func (s *Server) deleteMultiShardRecovery(coordTxnID string) {
+	reg := s.multiShardRecoveryRegistry(false)
+	if reg == nil || coordTxnID == "" {
+		return
+	}
+	reg.mu.Lock()
+	delete(reg.entries, coordTxnID)
+	reg.mu.Unlock()
+}
+
+func (s *Server) multiShardRecoveryCount() int {
+	reg := s.multiShardRecoveryRegistry(false)
+	if reg == nil {
+		return 0
+	}
+	reg.mu.Lock()
+	n := len(reg.entries)
+	reg.mu.Unlock()
+	return n
+}
+
+func (s *Server) runMultiShardRecoveryLoop(reg *serverMultiShardRecovery, provider ClusterMultiShardTxnProvider) {
+	defer s.connWG.Done()
+	ticker := time.NewTicker(multiShardRecoveryPollInterval)
+	defer ticker.Stop()
+
+	for {
+		if s.closed.Load() {
+			reg.mu.Lock()
+			reg.running = false
+			reg.mu.Unlock()
+			serverMultiShardRecoveryMap.Delete(s)
+			return
+		}
+
+		reg.mu.Lock()
+		if len(reg.entries) == 0 {
+			reg.running = false
+			reg.mu.Unlock()
+			return
+		}
+		snapshot := make([]*multiShard2PCState, 0, len(reg.entries))
+		for _, st := range reg.entries {
+			snapshot = append(snapshot, st)
+		}
+		reg.mu.Unlock()
+
+		for _, st := range snapshot {
+			if s.closed.Load() {
+				break
+			}
+			st.mu.Lock()
+			abortPending := st.abortPending
+			commitPending := st.decisionPending || st.decisionRecorded
+			txnID := st.txnID
+			st.mu.Unlock()
+
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			var err error
+			if abortPending {
+				err = redriveMultiShardAbortCleanup(ctx, provider, st)
+			} else if commitPending {
+				err = redriveMultiShardPhase2Commit(ctx, provider, st)
+			}
+			cancel()
+
+			if err == nil {
+				reg.mu.Lock()
+				if reg.entries[txnID] == st {
+					delete(reg.entries, txnID)
+				}
+				reg.mu.Unlock()
+			}
+		}
+
+		<-ticker.C
+	}
+}
 
 func (s *Server) clusterMultiShardTxnProvider() (ClusterMultiShardTxnProvider, bool) {
 	if s == nil || s.clusterSubmitter == nil {
@@ -719,8 +854,79 @@ func (s *Server) handleMultiShardTxnDelete(ctx context.Context, state *connState
 	})
 }
 
+func (s *Server) admitMultiShardAckPolicy(provider ClusterMultiShardTxnProvider, sections []iwire.Section) (iwire.AckPolicy, ClusterMultiShardAckBarrierProvider, error) {
+	fallback := iwire.AckRaftCommitted
+	switch s.defaultAckPolicy {
+	case 0, iwire.AckVisible, iwire.AckRaftCommitted:
+		fallback = iwire.AckRaftCommitted
+	default:
+		fallback = s.defaultAckPolicy
+	}
+	ack, err := ackPolicyFromSections(sections, fallback)
+	if err != nil {
+		return 0, nil, err
+	}
+	switch ack {
+	case iwire.AckVisible, iwire.AckRaftCommitted:
+		return ack, nil, nil
+	case iwire.AckFlushed, iwire.AckSynced:
+		barrier, ok := provider.(ClusterMultiShardAckBarrierProvider)
+		if !ok {
+			return 0, nil, protocolError(iwire.ErrUnsupportedFeature, "multi-shard txn_commit ack policy %d requires ClusterMultiShardAckBarrierProvider", ack)
+		}
+		return ack, barrier, nil
+	default:
+		return 0, nil, protocolError(iwire.ErrInvalidCommand, "unsupported ack policy %d", ack)
+	}
+}
+
+func satisfyMultiShardAckBarrier(ctx context.Context, barrier ClusterMultiShardAckBarrierProvider, ack iwire.AckPolicy, participants []ShardParticipant) error {
+	if barrier == nil || (ack != iwire.AckFlushed && ack != iwire.AckSynced) || len(participants) == 0 {
+		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	n := len(participants)
+	errs := make([]error, n)
+	maxConc := multiShard2PCMaxConcurrency
+	if n < maxConc {
+		maxConc = n
+	}
+	sem := make(chan struct{}, maxConc)
+	var wg sync.WaitGroup
+	for i, p := range participants {
+		wg.Add(1)
+		sem <- struct{}{}
+		go func(idx int, groupID string) {
+			defer wg.Done()
+			defer func() { <-sem }()
+			errs[idx] = barrier.SatisfyShardAckPolicy(ctx, groupID, ack)
+		}(i, p.GroupID)
+	}
+	wg.Wait()
+	for _, err := range errs {
+		if err != nil {
+			return mapMultiShardTxnError("txn_commit", err)
+		}
+	}
+	return nil
+}
+
+func (tw *connTxnWatchState) bindRecoveryID(txnID uint64, coordTxnID string) {
+	if coordTxnID == "" {
+		return
+	}
+	tw.mu.Lock()
+	if tw.recoveryIDs == nil {
+		tw.recoveryIDs = make(map[uint64]string)
+	}
+	tw.recoveryIDs[txnID] = coordTxnID
+	tw.mu.Unlock()
+}
+
 func (s *Server) handleMultiShardTxnCommit(ctx context.Context, state *connState, provider ClusterMultiShardTxnProvider, req iwire.TxnCommitRequest, sections []iwire.Section) ([]byte, error) {
-	ack, err := s.admitClusterTxnAckPolicy(sections)
+	ack, ackBarrier, err := s.admitMultiShardAckPolicy(provider, sections)
 	if err != nil {
 		return nil, err
 	}
@@ -731,15 +937,26 @@ func (s *Server) handleMultiShardTxnCommit(ctx context.Context, state *connState
 	if stx != nil {
 		delete(tw.txns, req.TxnID)
 	}
-	rec := tw.recovery[req.TxnID]
+	recCoordID := tw.recoveryIDs[req.TxnID]
 	tw.mu.Unlock()
 
 	if stx == nil {
-		if rec == nil {
+		if recCoordID == "" {
 			return nil, protocolError(iwire.ErrCursorNotFound, "transaction %d not found", req.TxnID)
+		}
+		rec := s.lookupMultiShardRecovery(recCoordID)
+		if rec == nil {
+			// Already converged by server-owned background recovery.
+			tw.mu.Lock()
+			delete(tw.recoveryIDs, req.TxnID)
+			tw.mu.Unlock()
+			return iwire.AppendSection(state.responseScratch(), iwire.Section{
+				ID: iwire.SectionTxnPayload,
+			})
 		}
 		rec.mu.Lock()
 		abortPending := rec.abortPending
+		participants := append([]ShardParticipant(nil), rec.participants...)
 		rec.mu.Unlock()
 		if abortPending {
 			return nil, protocolError(iwire.ErrCatalogChanged, "transaction %d aborted; abort cleanup pending", req.TxnID)
@@ -747,13 +964,12 @@ func (s *Server) handleMultiShardTxnCommit(ctx context.Context, state *connState
 		if err := redriveMultiShardPhase2Commit(ctx, provider, rec); err != nil {
 			return nil, protocolError(iwire.ErrCommitAmbiguous, "multi-shard commit retry pending: %v", err)
 		}
+		s.deleteMultiShardRecovery(recCoordID)
 		tw.mu.Lock()
-		delete(tw.recovery, req.TxnID)
+		delete(tw.recoveryIDs, req.TxnID)
 		tw.mu.Unlock()
-		if ack == iwire.AckFlushed || ack == iwire.AckSynced {
-			if _, err := s.satisfyMutationAckPolicyValue(ack, nil); err != nil {
-				return nil, err
-			}
+		if err := satisfyMultiShardAckBarrier(ctx, ackBarrier, ack, participants); err != nil {
+			return nil, err
 		}
 		return iwire.AppendSection(state.responseScratch(), iwire.Section{
 			ID: iwire.SectionTxnPayload,
@@ -769,7 +985,8 @@ func (s *Server) handleMultiShardTxnCommit(ctx context.Context, state *connState
 	res := executeMultiShard2PC(ctx, provider, coordTxnID, staged)
 	if res.err != nil {
 		if res.state != nil {
-			tw.retainRecovery(req.TxnID, res.state)
+			s.retainMultiShardRecovery(provider, res.state)
+			tw.bindRecoveryID(req.TxnID, res.state.txnID)
 		}
 		if res.ambiguous {
 			return nil, protocolError(iwire.ErrCommitAmbiguous, "multi-shard commit outcome ambiguous: %v", res.err)
@@ -777,8 +994,8 @@ func (s *Server) handleMultiShardTxnCommit(ctx context.Context, state *connState
 		return nil, mapMultiShardTxnError("txn_commit", res.err)
 	}
 
-	if ack == iwire.AckFlushed || ack == iwire.AckSynced {
-		if _, err := s.satisfyMutationAckPolicyValue(ack, nil); err != nil {
+	if res.state != nil {
+		if err := satisfyMultiShardAckBarrier(ctx, ackBarrier, ack, res.state.participants); err != nil {
 			return nil, err
 		}
 	}
@@ -794,7 +1011,7 @@ func (s *Server) handleMultiShardTxnAbort(ctx context.Context, state *connState,
 	if stx != nil {
 		delete(tw.txns, req.TxnID)
 	}
-	rec := tw.recovery[req.TxnID]
+	recCoordID := tw.recoveryIDs[req.TxnID]
 	tw.mu.Unlock()
 
 	if stx != nil {
@@ -802,8 +1019,17 @@ func (s *Server) handleMultiShardTxnAbort(ctx context.Context, state *connState,
 			ID: iwire.SectionTxnPayload,
 		})
 	}
-	if rec == nil {
+	if recCoordID == "" {
 		return nil, protocolError(iwire.ErrCursorNotFound, "transaction %d not found", req.TxnID)
+	}
+	rec := s.lookupMultiShardRecovery(recCoordID)
+	if rec == nil {
+		tw.mu.Lock()
+		delete(tw.recoveryIDs, req.TxnID)
+		tw.mu.Unlock()
+		return iwire.AppendSection(state.responseScratch(), iwire.Section{
+			ID: iwire.SectionTxnPayload,
+		})
 	}
 
 	rec.mu.Lock()
@@ -816,25 +1042,14 @@ func (s *Server) handleMultiShardTxnAbort(ctx context.Context, state *connState,
 	if err := redriveMultiShardAbortCleanup(ctx, provider, rec); err != nil {
 		return nil, mapMultiShardTxnError("txn_abort", err)
 	}
+	s.deleteMultiShardRecovery(recCoordID)
 	tw.mu.Lock()
-	delete(tw.recovery, req.TxnID)
+	delete(tw.recoveryIDs, req.TxnID)
 	tw.mu.Unlock()
 
 	return iwire.AppendSection(state.responseScratch(), iwire.Section{
 		ID: iwire.SectionTxnPayload,
 	})
-}
-
-func (tw *connTxnWatchState) retainRecovery(txnID uint64, state *multiShard2PCState) {
-	if state == nil {
-		return
-	}
-	tw.mu.Lock()
-	if tw.recovery == nil {
-		tw.recovery = make(map[uint64]*multiShard2PCState)
-	}
-	tw.recovery[txnID] = state
-	tw.mu.Unlock()
 }
 
 // --- Composite v2 resume token for multi-group $watch ---

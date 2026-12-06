@@ -214,6 +214,15 @@ type ClusterMultiShardTxnProvider interface {
 	AbortShardTransaction(ctx context.Context, txnID, groupID string) error
 }
 
+// ClusterMultiShardAckBarrierProvider is an optional extension interface that
+// a ClusterMultiShardTxnProvider may implement to enforce per-shard AckFlushed
+// or AckSynced durability barriers across every participating shard after
+// Phase-2 commit. When not implemented, multi-shard txn_commit fails closed
+// with ErrUnsupportedFeature for AckFlushed and AckSynced requests.
+type ClusterMultiShardAckBarrierProvider interface {
+	SatisfyShardAckPolicy(ctx context.Context, groupID string, ack iwire.AckPolicy) error
+}
+
 // GroupWatchSource streams committed change events for a single Raft
 // group/shard. *collections.ChangeStream satisfies this interface directly.
 type GroupWatchSource interface {
