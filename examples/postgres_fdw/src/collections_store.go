@@ -1378,7 +1378,8 @@ type collSession struct {
 	cursors    map[uint64]*collCursor
 	nextCursor uint64
 
-	docMats map[string]*cachedDocMaterializer
+	allowDocMatCache bool
+	docMat           *cachedDocMaterializer
 
 	rowValScratch   []collections.RowValue
 	cellScratch     []collCell
@@ -1386,21 +1387,24 @@ type collSession struct {
 	typeScratch     []byte
 }
 
+const docMatCacheTTL = 2 * time.Second
+
 type cachedDocMaterializer struct {
-	entry *collEntry
-	ver   uint64
-	mat   *collections.StoredDocumentJSONMaterializer
+	entry     *collEntry
+	ver       uint64
+	createdAt time.Time
+	mat       *collections.StoredDocumentJSONMaterializer
 }
 
 func newCollSession(owner *fdwOwner) *collSession {
 	return &collSession{
-		owner:         owner,
-		handles:       make(map[uint32]*collEntry),
-		handleByStore: make(map[string]uint32),
-		staged:        make(map[string]*stagedCollectionTxn),
-		pinnedReads:   make(map[string]*pinnedReadEntry),
-		cursors:       make(map[uint64]*collCursor),
-		docMats:       make(map[string]*cachedDocMaterializer),
+		owner:            owner,
+		handles:          make(map[uint32]*collEntry),
+		handleByStore:    make(map[string]uint32),
+		staged:           make(map[string]*stagedCollectionTxn),
+		pinnedReads:      make(map[string]*pinnedReadEntry),
+		cursors:          make(map[uint64]*collCursor),
+		allowDocMatCache: true,
 	}
 }
 
@@ -1421,12 +1425,16 @@ func (cs *collSession) closeAllPinnedReads() {
 	cs.closeAllDocMats()
 }
 
+func (cs *collSession) hasDocMat() bool {
+	return cs != nil && cs.docMat != nil && cs.docMat.mat != nil
+}
+
 func (cs *collSession) closeAllDocMats() {
-	for k, cm := range cs.docMats {
-		if cm != nil && cm.mat != nil {
-			_ = cm.mat.Close()
+	if cs.docMat != nil {
+		if cs.docMat.mat != nil {
+			_ = cs.docMat.mat.Close()
 		}
-		delete(cs.docMats, k)
+		cs.docMat = nil
 	}
 }
 
@@ -2510,7 +2518,7 @@ func (cs *collSession) lookupHandle(h uint32) (*collEntry, error) {
 
 func (cs *collSession) decodeStoredDocumentForEntry(entry *collEntry, raw []byte) ([]collCell, error) {
 	if len(raw) >= 4 && string(raw[:4]) == "TD1D" {
-		if cs.docMats == nil {
+		if !cs.allowDocMatCache {
 			mat, err := entry.col.NewStoredDocumentJSONMaterializer()
 			if err != nil {
 				return nil, err
@@ -2522,24 +2530,21 @@ func (cs *collSession) decodeStoredDocumentForEntry(entry *collEntry, raw []byte
 			}
 			return decodeJSONToCells(jsonDoc, entry.spec.Columns, entry.useRowAPI)
 		}
+		now := time.Now()
 		curVer := entry.version.Load()
-		cm := cs.docMats[entry.spec.Store]
-		if cm == nil || cm.entry != entry || cm.ver != curVer || cm.mat == nil {
-			if cm != nil && cm.mat != nil {
-				_ = cm.mat.Close()
-			}
+		cm := cs.docMat
+		if cm == nil || cm.entry != entry || cm.ver != curVer || cm.mat == nil || now.Sub(cm.createdAt) >= docMatCacheTTL {
+			cs.closeAllDocMats()
 			mat, err := entry.col.NewStoredDocumentJSONMaterializer()
 			if err != nil {
-				delete(cs.docMats, entry.spec.Store)
 				return nil, err
 			}
-			cm = &cachedDocMaterializer{entry: entry, ver: curVer, mat: mat}
-			cs.docMats[entry.spec.Store] = cm
+			cm = &cachedDocMaterializer{entry: entry, ver: curVer, createdAt: now, mat: mat}
+			cs.docMat = cm
 		}
 		jsonDoc, err := cm.mat.StoredDocumentJSON(raw)
 		if err != nil {
-			_ = cm.mat.Close()
-			delete(cs.docMats, entry.spec.Store)
+			cs.closeAllDocMats()
 			return nil, err
 		}
 		return decodeJSONToCells(jsonDoc, entry.spec.Columns, entry.useRowAPI)
