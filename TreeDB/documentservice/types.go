@@ -704,9 +704,9 @@ func scalarU8QuantizedRerankCapabilityDeclared(def collections.VectorIndexDefini
 }
 
 // typedDenseQuantizedRerankCapabilityDeclared reports whether a typed
-// float32 column_graph index declares a supported quantized rerank asset
-// (legacy scalar_u8/v1, float16/v1, or bfloat16/v1) across cosine, l2, or
-// inner_product metrics.
+// float32 column_graph index declares a legacy scalar_u8/v1 asset supported by
+// the public typed quantized rerank validator (validatePublicTypedScalarU8Index)
+// across cosine, l2, or inner_product metrics.
 func typedDenseQuantizedRerankCapabilityDeclared(def collections.VectorIndexDefinition) bool {
 	if def.Strategy != collections.VectorIndexStrategyColumnGraph || def.Encoding != collections.VectorIndexEncodingFloat32 {
 		return false
@@ -721,15 +721,7 @@ func typedDenseQuantizedRerankCapabilityDeclared(def collections.VectorIndexDefi
 		if codec == "" {
 			codec = collections.QuantizedVectorCodecScalarU8
 		}
-		if q.Version != 1 {
-			continue
-		}
-		switch codec {
-		case collections.QuantizedVectorCodecScalarU8:
-			if scalarU8CalibrationDefinitionIsLegacy(q) {
-				return true
-			}
-		case collections.QuantizedVectorCodecFloat16, collections.QuantizedVectorCodecBFloat16:
+		if codec == collections.QuantizedVectorCodecScalarU8 && q.Version == 1 && scalarU8CalibrationDefinitionIsLegacy(q) {
 			return true
 		}
 	}
