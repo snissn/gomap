@@ -2436,12 +2436,24 @@ func (ec *extendedExecCtx) resolveSubqueriesInExpr(e Expr, outer *outerScope, ou
 		if len(tbl.columns) != 1 {
 			return nil, fmt.Errorf("%w: IN subquery must return exactly 1 column, got %d", ErrSyntax, len(tbl.columns))
 		}
+		valSlotBytes := int64(unsafe.Sizeof(query.Value{}))
+		if nRows := int64(len(tbl.rows)); nRows > 0 {
+			// Reserve copied Values slice + compileCustomMemExpr hash-bucket lookup storage.
+			if err := ec.budget.addBytes(nRows*(2*valSlotBytes+32) + 64); err != nil {
+				return nil, err
+			}
+		}
 		vals := make([]query.Value, 0, len(tbl.rows))
 		hasNull := false
 		for _, r := range tbl.rows {
 			if r[0].IsNullOrMissing() {
 				hasNull = true
 			} else {
+				if extra := estimateValueBytes(r[0]) - valSlotBytes; extra > 0 {
+					if err := ec.budget.addBytes(extra); err != nil {
+						return nil, err
+					}
+				}
 				vals = append(vals, r[0])
 			}
 		}
@@ -2813,6 +2825,11 @@ func (ec *extendedExecCtx) resolveExistsSubquery(ex *ExistsExpr, outer *outerSco
 		return nil, err
 	}
 
+	if nRows := int64(len(innerTbl.rows)); nRows > 0 {
+		if err := ec.budget.addBytes(nRows*56 + 64); err != nil {
+			return nil, err
+		}
+	}
 	keySet := make(map[uint64][][]query.Value, len(innerTbl.rows))
 	for _, r := range innerTbl.rows {
 		hasNull := false

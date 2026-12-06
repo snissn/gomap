@@ -4008,5 +4008,14 @@ func TestSQLDialect_CodexFinalRegressions(t *testing.T) {
 		if len(truthIDs) != 2 || truthIDs[0] != 1 || truthIDs[1] != 2 {
 			t.Fatalf("numeric truthiness WHERE id with window got %v, want [1 2]", truthIDs)
 		}
+
+		// Codex 4818140391: IN-subquery lookup storage is charged against MaxMemoryBytes.
+		inExprs := make([]string, 8)
+		for i := range inExprs {
+			inExprs[i] = fmt.Sprintf("id IN (SELECT id FROM c) AS m%d", i)
+		}
+		if _, err := memDB.Query(`WITH c AS (SELECT id FROM cr3_win_mem) SELECT ` + strings.Join(inExprs, ", ") + ` FROM c WHERE 1 = 0`); !errors.Is(err, query.ErrMemoryLimitExceeded) {
+			t.Fatalf("8 repeated IN subqueries over 1000 rows under 1MiB err=%v, want ErrMemoryLimitExceeded", err)
+		}
 	})
 }
