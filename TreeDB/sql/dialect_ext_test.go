@@ -2537,3 +2537,29 @@ func TestSQLDialect_Round6Regressions(t *testing.T) {
 		}
 	})
 }
+
+func TestSQLDialect_Round7Regressions(t *testing.T) {
+	mgr, cleanup := openTestManager(t)
+	defer cleanup()
+	db := tdbsql.OpenDB(mgr)
+	defer func() { _ = db.Close() }()
+
+	if _, err := db.Exec(`CREATE TABLE t_corr_derived (id BIGINT PRIMARY KEY)`); err != nil {
+		t.Fatalf("CREATE TABLE: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO t_corr_derived (id) VALUES (1), (2)`); err != nil {
+		t.Fatalf("INSERT: %v", err)
+	}
+
+	var gotID int64
+	if err := db.QueryRow(`SELECT id FROM t_corr_derived WHERE EXISTS (SELECT 1 FROM (SELECT 1 AS x) d WHERE x = id)`).Scan(&gotID); err != nil {
+		t.Fatalf("correlated EXISTS over derived table: %v", err)
+	}
+	if gotID != 1 {
+		t.Fatalf("got id=%d, want 1", gotID)
+	}
+
+	if _, err := db.Query(`SELECT (SELECT x FROM (SELECT 1 AS x) d WHERE x = id) FROM t_corr_derived`); !errors.Is(err, tdbsql.ErrUnsupportedSQL) {
+		t.Fatalf("correlated scalar subquery over derived table: expected ErrUnsupportedSQL, got %v", err)
+	}
+}

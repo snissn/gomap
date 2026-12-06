@@ -1405,26 +1405,101 @@ func collectInnerScope(sub *SelectStmt, mgr *collections.CollectionManager, ctes
 	}
 
 	// Collect known inner column names when available (no FROM -> known empty,
-	// or CTEs / strict RowSchema tables). Schemaless collections remain nil (unknown).
+	// derived tables, CTEs, or strict RowSchema tables). Schemaless collections remain nil (unknown).
 	if sub.From.Name == "" && sub.From.Subquery == nil && sub.Join == nil {
 		cols = make(map[string]bool)
-	} else if sub.From.Name != "" && sub.Join == nil {
-		if cteTbl, ok := ctes[sub.From.Name]; ok {
-			cols = make(map[string]bool, len(cteTbl.columns))
-			for _, c := range cteTbl.columns {
-				cols[c] = true
-			}
-		} else if col, err := mgr.OpenCollection(sub.From.Name); err == nil {
-			if rs := col.Meta().Options.RowSchema; rs != nil {
-				cols = make(map[string]bool, len(rs.Columns)+1)
-				cols["_id"] = true
-				for _, c := range rs.Columns {
-					cols[c.Name] = true
+	} else {
+		fromCols, fromKnown := collectTableRefColumns(sub.From, mgr, ctes)
+		if fromKnown {
+			if sub.Join == nil {
+				cols = fromCols
+			} else {
+				joinRef := TableRef{Name: sub.Join.Table, Alias: sub.Join.Alias}
+				joinCols, joinKnown := collectTableRefColumns(joinRef, mgr, ctes)
+				if joinKnown {
+					cols = make(map[string]bool, len(fromCols)+len(joinCols))
+					for k := range fromCols {
+						cols[k] = true
+					}
+					for k := range joinCols {
+						cols[k] = true
+					}
 				}
 			}
 		}
 	}
 	return aliases, cols
+}
+
+func collectTableRefColumns(ref TableRef, mgr *collections.CollectionManager, ctes map[string]*memTable) (map[string]bool, bool) {
+	if ref.Subquery != nil {
+		return collectSelectOutputColumns(ref.Subquery, mgr, ctes)
+	}
+	if ref.Name == "" {
+		return make(map[string]bool), true
+	}
+	if cteTbl, ok := ctes[ref.Name]; ok {
+		cols := make(map[string]bool, len(cteTbl.columns))
+		for i, c := range cteTbl.columns {
+			if i < len(cteTbl.hidden) && cteTbl.hidden[i] {
+				continue
+			}
+			cols[c] = true
+		}
+		return cols, true
+	}
+	if mgr != nil {
+		if col, err := mgr.OpenCollection(ref.Name); err == nil {
+			if rs := col.Meta().Options.RowSchema; rs != nil {
+				cols := make(map[string]bool, len(rs.Columns)+1)
+				cols["_id"] = true
+				for _, c := range rs.Columns {
+					cols[c.Name] = true
+				}
+				return cols, true
+			}
+		}
+	}
+	return nil, false
+}
+
+func collectSelectOutputColumns(sel *SelectStmt, mgr *collections.CollectionManager, ctes map[string]*memTable) (map[string]bool, bool) {
+	if sel == nil {
+		return nil, false
+	}
+	cols := make(map[string]bool, len(sel.Select))
+	for i, item := range sel.Select {
+		if item.Star {
+			fromCols, ok := collectTableRefColumns(sel.From, mgr, ctes)
+			if !ok {
+				return nil, false
+			}
+			for k := range fromCols {
+				cols[k] = true
+			}
+			if sel.Join != nil {
+				joinRef := TableRef{Name: sel.Join.Table, Alias: sel.Join.Alias}
+				joinCols, ok := collectTableRefColumns(joinRef, mgr, ctes)
+				if !ok {
+					return nil, false
+				}
+				for k := range joinCols {
+					cols[k] = true
+				}
+			}
+			continue
+		}
+		if item.Alias != "" {
+			cols[item.Alias] = true
+			continue
+		}
+		if ident, ok := item.Expr.(*IdentExpr); ok && len(ident.Parts) > 0 {
+			cols[ident.Parts[len(ident.Parts)-1]] = true
+			continue
+		}
+		cols[fmt.Sprintf("col%d", i+1)] = true
+	}
+	return cols, true
 }
 
 func exprRefsOuter(e Expr, outer *outerScope, innerAliases, innerCols map[string]bool) bool {
