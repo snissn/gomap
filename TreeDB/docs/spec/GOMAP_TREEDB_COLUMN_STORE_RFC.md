@@ -993,7 +993,11 @@ sparse_default :=
 The default fixed-width alignment is byte-packed with no padding between
 values. Codecs that need a wider interpretation, such as `Delta(8)` or
 `T64`, receive the logical width from the column type and must reject
-misaligned raw byte counts.
+misaligned raw byte counts. Variable-length numeric codecs such as `delta_bitpack`
+and `pco` (TreeDB-internal PCO v1: order-preserving latents, automatic
+`Classic`/`IntMult`/`FloatMult`/`FloatQuant` mode selection, consecutive delta
+`0..3`, and 4-stream interleaved tANS) are validated against their bounded
+maximum raw payload size rather than fixed-width exact equality.
 
 String values are never stored as per-row length-prefixed blobs in the column
 format. They must use offsets plus chars, or dictionary keys plus dictionary

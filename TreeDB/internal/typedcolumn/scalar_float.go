@@ -4,6 +4,8 @@ import (
 	"errors"
 	"fmt"
 	"math"
+
+	"github.com/snissn/gomap/TreeDB/internal/typedcolumn/pco"
 )
 
 // BuildFloat32 returns a granule whose payload aliases builder-owned scratch until
@@ -16,23 +18,33 @@ func (b *GranuleBuilder) BuildFloat32(values []float32) (EncodedGranule, error) 
 	if err := validateGranuleDecodeRows(len(values)); err != nil {
 		return EncodedGranule{}, err
 	}
-	if b.cfg.Encoding != 0 && b.cfg.Encoding != EncodingRawFloat32 {
-		return EncodedGranule{}, fmt.Errorf("typedcolumn: float32 encoding=%s want %s", b.cfg.Encoding, EncodingRawFloat32)
+	enc := b.cfg.Encoding
+	if enc == 0 {
+		enc = EncodingRawFloat32
+	}
+	if enc != EncodingRawFloat32 && enc != EncodingPCO {
+		return EncodedGranule{}, fmt.Errorf("typedcolumn: float32 encoding=%s want %s or %s", b.cfg.Encoding, EncodingRawFloat32, EncodingPCO)
 	}
 	if err := validateCompression(b.cfg.Compression); err != nil {
 		return EncodedGranule{}, fmt.Errorf("typedcolumn: unsupported float32 compression %s", b.cfg.Compression)
 	}
-	raw, err := encodeFloat32Payload(b.raw[:0], values)
+	var raw []byte
+	var err error
+	if enc == EncodingPCO {
+		raw, err = pco.CompressFloat32(b.raw[:0], values, &b.pcoScratch)
+	} else {
+		raw, err = encodeFloat32Payload(b.raw[:0], values)
+	}
 	if err != nil {
 		return EncodedGranule{}, err
 	}
 	b.raw = raw
-	selection, err := admitCompressionInto(b.compressed[:0], raw, EncodingRawFloat32, b.cfg.Compression)
+	selection, err := admitCompressionInto(b.compressed[:0], raw, enc, b.cfg.Compression)
 	if err != nil {
 		return EncodedGranule{}, err
 	}
 	b.compressed = selection.Scratch
-	return newEncodedGranule(len(values), 0, 0, false, EncodingRawFloat32, selection), nil
+	return newEncodedGranule(len(values), 0, 0, false, enc, selection), nil
 }
 
 // BuildFloat64 returns a granule whose payload aliases builder-owned scratch until
@@ -45,23 +57,33 @@ func (b *GranuleBuilder) BuildFloat64(values []float64) (EncodedGranule, error) 
 	if err := validateGranuleDecodeRows(len(values)); err != nil {
 		return EncodedGranule{}, err
 	}
-	if b.cfg.Encoding != 0 && b.cfg.Encoding != EncodingRawFloat64 {
-		return EncodedGranule{}, fmt.Errorf("typedcolumn: float64 encoding=%s want %s", b.cfg.Encoding, EncodingRawFloat64)
+	enc := b.cfg.Encoding
+	if enc == 0 {
+		enc = EncodingRawFloat64
+	}
+	if enc != EncodingRawFloat64 && enc != EncodingPCO {
+		return EncodedGranule{}, fmt.Errorf("typedcolumn: float64 encoding=%s want %s or %s", b.cfg.Encoding, EncodingRawFloat64, EncodingPCO)
 	}
 	if err := validateCompression(b.cfg.Compression); err != nil {
 		return EncodedGranule{}, fmt.Errorf("typedcolumn: unsupported float64 compression %s", b.cfg.Compression)
 	}
-	raw, err := encodeFloat64Payload(b.raw[:0], values)
+	var raw []byte
+	var err error
+	if enc == EncodingPCO {
+		raw, err = pco.CompressFloat64(b.raw[:0], values, &b.pcoScratch)
+	} else {
+		raw, err = encodeFloat64Payload(b.raw[:0], values)
+	}
 	if err != nil {
 		return EncodedGranule{}, err
 	}
 	b.raw = raw
-	selection, err := admitCompressionInto(b.compressed[:0], raw, EncodingRawFloat64, b.cfg.Compression)
+	selection, err := admitCompressionInto(b.compressed[:0], raw, enc, b.cfg.Compression)
 	if err != nil {
 		return EncodedGranule{}, err
 	}
 	b.compressed = selection.Scratch
-	return newEncodedGranule(len(values), 0, 0, false, EncodingRawFloat64, selection), nil
+	return newEncodedGranule(len(values), 0, 0, false, enc, selection), nil
 }
 
 func (r *GranuleReader) DecodeFloat32(g EncodedGranule) ([]float32, error) {
@@ -74,12 +96,15 @@ func (r *GranuleReader) DecodeFloat32(g EncodedGranule) ([]float32, error) {
 }
 
 func (r *GranuleReader) DecodeFloat32Into(dst []float32, g EncodedGranule) ([]float32, error) {
-	if g.Encoding != EncodingRawFloat32 {
+	if g.Encoding != EncodingRawFloat32 && g.Encoding != EncodingPCO {
 		return nil, fmt.Errorf("typedcolumn: float32 decode got encoding %d", g.Encoding)
 	}
 	raw, err := r.decompressPayload(g)
 	if err != nil {
 		return nil, err
+	}
+	if g.Encoding == EncodingPCO {
+		return pco.DecompressFloat32(dst, raw, g.Rows, &r.pcoScratch)
 	}
 	return DecodeRawFloat32Payload(dst, raw, g.Rows)
 }
@@ -94,12 +119,15 @@ func (r *GranuleReader) DecodeFloat64(g EncodedGranule) ([]float64, error) {
 }
 
 func (r *GranuleReader) DecodeFloat64Into(dst []float64, g EncodedGranule) ([]float64, error) {
-	if g.Encoding != EncodingRawFloat64 {
+	if g.Encoding != EncodingRawFloat64 && g.Encoding != EncodingPCO {
 		return nil, fmt.Errorf("typedcolumn: float64 decode got encoding %d", g.Encoding)
 	}
 	raw, err := r.decompressPayload(g)
 	if err != nil {
 		return nil, err
+	}
+	if g.Encoding == EncodingPCO {
+		return pco.DecompressFloat64(dst, raw, g.Rows, &r.pcoScratch)
 	}
 	return DecodeRawFloat64Payload(dst, raw, g.Rows)
 }

@@ -12,6 +12,7 @@ import (
 	"github.com/snissn/compress/s2"
 	"github.com/snissn/compress/zstd"
 	"github.com/snissn/gomap/TreeDB/internal/colsimd"
+	"github.com/snissn/gomap/TreeDB/internal/typedcolumn/pco"
 	"github.com/snissn/lz4/v4"
 )
 
@@ -81,6 +82,9 @@ const (
 	EncodingDictionaryDense
 	// EncodingDeltaBitpack is the v1 block-wise delta + bit-packed int64 codec.
 	EncodingDeltaBitpack
+	// EncodingPCO is the v1 TreeDB-internal PCO (pcodec-inspired) numeric codec
+	// supporting int32, uint32, int64, uint64, float32, and float64.
+	EncodingPCO
 )
 
 func (e Encoding) String() string {
@@ -163,6 +167,8 @@ func (e Encoding) String() string {
 		return "dictionary_dense"
 	case EncodingDeltaBitpack:
 		return "delta_bitpack"
+	case EncodingPCO:
+		return "pco"
 	default:
 		return fmt.Sprintf("encoding_%d", e)
 	}
@@ -256,6 +262,7 @@ type GranuleBuilder struct {
 	encoded    []byte
 	compressed []byte
 	values64   []int64
+	pcoScratch pco.Scratch
 }
 
 func NewGranuleBuilder(cfg Config) *GranuleBuilder {
@@ -278,7 +285,13 @@ func (b *GranuleBuilder) BuildInt64(values []int64) (EncodedGranule, error) {
 		return EncodedGranule{}, err
 	}
 	min, max := minMax(values)
-	raw, err := encodeInt64Payload(b.raw[:0], values, b.cfg.Encoding)
+	var raw []byte
+	var err error
+	if b.cfg.Encoding == EncodingPCO {
+		raw, err = pco.CompressInt64(b.raw[:0], values, &b.pcoScratch)
+	} else {
+		raw, err = encodeInt64Payload(b.raw[:0], values, b.cfg.Encoding)
+	}
 	if err != nil {
 		return EncodedGranule{}, err
 	}
@@ -292,26 +305,27 @@ func (b *GranuleBuilder) BuildInt64(values []int64) (EncodedGranule, error) {
 }
 
 type GranuleReader struct {
-	raw       []byte
-	values    []int64
-	stored64  []int64
-	bools     []bool
-	nulls     []bool
-	defaults  []bool
-	codes     []uint32
-	int8s     []int8
-	uint8s    []uint8
-	int16s    []int16
-	uint16s   []uint16
-	int32s    []int32
-	uint32s   []uint32
-	uint64s   []uint64
-	float16s  []uint16
-	bfloat16s []uint16
-	float32s  []float32
-	float64s  []float64
-	offsets64 []uint64
-	u32values []uint32
+	raw        []byte
+	values     []int64
+	stored64   []int64
+	bools      []bool
+	nulls      []bool
+	defaults   []bool
+	codes      []uint32
+	int8s      []int8
+	uint8s     []uint8
+	int16s     []int16
+	uint16s    []uint16
+	int32s     []int32
+	uint32s    []uint32
+	uint64s    []uint64
+	float16s   []uint16
+	bfloat16s  []uint16
+	float32s   []float32
+	float64s   []float64
+	offsets64  []uint64
+	u32values  []uint32
+	pcoScratch pco.Scratch
 }
 
 func (r *GranuleReader) DecodeInt64(g EncodedGranule) ([]int64, error) {
@@ -327,6 +341,9 @@ func (r *GranuleReader) DecodeInt64Into(dst []int64, g EncodedGranule) ([]int64,
 	raw, err := r.decompressPayload(g)
 	if err != nil {
 		return nil, err
+	}
+	if g.Encoding == EncodingPCO {
+		return pco.DecompressInt64(dst, raw, g.Rows, &r.pcoScratch)
 	}
 	return decodeInt64Payload(dst, raw, g)
 }
@@ -354,6 +371,13 @@ func (r *GranuleReader) int64Cursor(g EncodedGranule) (int64Cursor, error) {
 		if raw[0] != deltaBitpackVersion {
 			return int64Cursor{}, errDeltaBitpackInvalidVersion(raw[0])
 		}
+	case EncodingPCO:
+		vals, err := pco.DecompressInt64(r.values[:0], raw, g.Rows, &r.pcoScratch)
+		if err != nil {
+			return int64Cursor{}, err
+		}
+		r.values = vals
+		cursor.pcoValues = vals
 	default:
 		return int64Cursor{}, fmt.Errorf("typedcolumn: unsupported encoding %s", g.Encoding)
 	}
@@ -489,6 +513,17 @@ func (r *GranuleReader) CountSumInt64(g EncodedGranule) (int, int64, error) {
 		}
 	case EncodingDeltaBitpack:
 		return countSumDeltaBitpack(raw, g.Rows)
+	case EncodingPCO:
+		vals, err := pco.DecompressInt64(r.values[:0], raw, g.Rows, &r.pcoScratch)
+		if err != nil {
+			return 0, 0, err
+		}
+		r.values = vals
+		for _, v := range vals {
+			if err := addCountSumInt64(&sum, v); err != nil {
+				return 0, 0, err
+			}
+		}
 	default:
 		return 0, 0, fmt.Errorf("typedcolumn: unsupported encoding %s", g.Encoding)
 	}
@@ -580,6 +615,12 @@ func decodeInt64Payload(dst []int64, raw []byte, g EncodedGranule) ([]int64, err
 	case EncodingDeltaBitpack:
 		var err error
 		out, err = decodeDeltaBitpack(out, raw, g.Rows)
+		if err != nil {
+			return nil, err
+		}
+	case EncodingPCO:
+		var err error
+		out, err = pco.DecompressInt64(out, raw, g.Rows, nil)
 		if err != nil {
 			return nil, err
 		}
@@ -680,6 +721,8 @@ func encodeInt64Payload(dst []byte, values []int64, encoding Encoding) ([]byte, 
 			return dst[:0], nil
 		}
 		return encodeDeltaBitpack(dst, values), nil
+	case EncodingPCO:
+		return pco.CompressInt64(dst, values, nil)
 	default:
 		return nil, fmt.Errorf("typedcolumn: unsupported encoding %s", encoding)
 	}
@@ -805,6 +848,7 @@ type int64Cursor struct {
 	bpBlockIdx   int
 	bpMinDelta   int64
 	bpBitWidth   uint8
+	pcoValues    []int64
 }
 
 func (c *int64Cursor) Next() (int64, error) {
@@ -917,6 +961,13 @@ func (c *int64Cursor) Next() (int64, error) {
 		c.bpBlockRem--
 		if c.bpBlockRem == 0 {
 			c.offset = c.bpBlockEnd
+		}
+		return v, nil
+	case EncodingPCO:
+		v := c.pcoValues[c.row]
+		c.row++
+		if c.row == c.rows {
+			c.offset = len(c.raw)
 		}
 		return v, nil
 	default:
@@ -1295,6 +1346,8 @@ func maxGranuleRawPayloadBytes(encoding Encoding, rows int) int {
 		return rows * binary.MaxVarintLen64
 	case EncodingDeltaBitpack:
 		return maxDeltaBitpackRawBytes(rows)
+	case EncodingPCO:
+		return pco.MaxEncodedBytes(rows, 8)
 	case EncodingNullableInt64:
 		return nullableInt64HeaderBytes + 2*bitmapBytes(rows) + rows*binary.MaxVarintLen64
 	case EncodingBoolBitpackRLE:
