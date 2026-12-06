@@ -1677,6 +1677,11 @@ func selectRefsOuter(sub *SelectStmt, outer *outerScope, innerAliases, innerCols
 	if joinRefsOuter(sub.Join, outer, innerAliases, innerCols, mgr, ctes) {
 		return true
 	}
+	if sub.Unnest != nil && sub.Unnest.Path != "" {
+		if exprRefsOuter(&IdentExpr{Parts: strings.Split(sub.Unnest.Path, ".")}, outer, innerAliases, innerCols, mgr, ctes) {
+			return true
+		}
+	}
 	for _, cte := range sub.With {
 		if cte.Query != nil {
 			cAliases, cCols := collectInnerScope(cte.Query, mgr, ctes)
@@ -2049,6 +2054,11 @@ func (ec *extendedExecCtx) resolveExistsSubquery(ex *ExistsExpr, outer *outerSco
 	if joinRefsOuter(sub.Join, outer, innerAliases, innerCols, ec.mgr, ec.ctes) {
 		return nil, fmt.Errorf("%w: correlated EXISTS does not support outer references in JOIN ON", ErrUnsupportedSQL)
 	}
+	if sub.Unnest != nil && sub.Unnest.Path != "" {
+		if exprRefsOuter(&IdentExpr{Parts: strings.Split(sub.Unnest.Path, ".")}, outer, innerAliases, innerCols, ec.mgr, ec.ctes) {
+			return nil, fmt.Errorf("%w: correlated EXISTS does not support outer references in UNNEST", ErrUnsupportedSQL)
+		}
+	}
 	for _, item := range sub.Select {
 		if !item.Star && exprRefsOuter(item.Expr, outer, innerAliases, innerCols, ec.mgr, ec.ctes) {
 			return nil, fmt.Errorf("%w: correlated EXISTS only supports equality predicates in WHERE", ErrUnsupportedSQL)
@@ -2312,6 +2322,15 @@ func (ec *extendedExecCtx) execMemGroupBy(
 	grpKeyNames := make([]string, len(groupBy))
 	grpCanon := make(map[string]string, len(groupBy))
 	grpSlotToName := make(map[int]string, len(groupBy))
+	normGroupIdent := func(path string) string {
+		if slot, subPath, ok := src.resolvePath(path); ok {
+			if subPath == "" {
+				return fmt.Sprintf("#slot:%d", slot)
+			}
+			return fmt.Sprintf("#slot:%d.%s", slot, subPath)
+		}
+		return path
+	}
 	for i, ge := range groupBy {
 		origExpr := ge
 		if lit, ok := ge.(*LiteralExpr); ok && lit.Val.Kind == query.KindInt64 {
@@ -2340,7 +2359,7 @@ func (ec *extendedExecCtx) execMemGroupBy(
 		grpExprs[i] = ce
 		kName := fmt.Sprintf("__grp_%d", i)
 		grpKeyNames[i] = kName
-		grpCanon[exprCanonicalKey(ge)] = kName
+		grpCanon[exprCanonicalKeyWith(ge, normGroupIdent)] = kName
 		if id, ok := ge.(*IdentExpr); ok {
 			grpCanon[id.Path()] = kName
 			if len(id.Parts) > 1 {
@@ -2353,7 +2372,7 @@ func (ec *extendedExecCtx) execMemGroupBy(
 			}
 		}
 		if origIdent, isIdent := origExpr.(*IdentExpr); isIdent && origExpr != ge {
-			grpCanon[exprCanonicalKey(origExpr)] = kName
+			grpCanon[exprCanonicalKeyWith(origExpr, normGroupIdent)] = kName
 			grpCanon[origIdent.Path()] = kName
 		}
 	}
@@ -2368,7 +2387,7 @@ func (ec *extendedExecCtx) execMemGroupBy(
 		if e == nil {
 			return nil, nil
 		}
-		if kName, ok := grpCanon[exprCanonicalKey(e)]; ok {
+		if kName, ok := grpCanon[exprCanonicalKeyWith(e, normGroupIdent)]; ok {
 			return &IdentExpr{Parts: []string{kName}}, nil
 		}
 		if id, ok := e.(*IdentExpr); ok {
@@ -2386,7 +2405,7 @@ func (ec *extendedExecCtx) execMemGroupBy(
 			if len(id.Parts) > 1 {
 				for k := len(id.Parts) - 1; k >= 1; k-- {
 					prefix := &IdentExpr{Parts: id.Parts[:k]}
-					if kName, found := grpCanon[exprCanonicalKey(prefix)]; found {
+					if kName, found := grpCanon[exprCanonicalKeyWith(prefix, normGroupIdent)]; found {
 						return &IdentExpr{Parts: append([]string{kName}, id.Parts[k:]...)}, nil
 					}
 				}

@@ -2681,4 +2681,38 @@ func TestSQLDialect_Round7Regressions(t *testing.T) {
 	if _, err := db.Query(`SELECT id FROM t_corr_derived WHERE EXISTS (SELECT 1 FROM u_nested_y WHERE EXISTS (SELECT 1 FROM v_nested_z WHERE z = id))`); !errors.Is(err, tdbsql.ErrUnsupportedSQL) {
 		t.Fatalf("nested unqualified outer correlation: expected ErrUnsupportedSQL, got %v", err)
 	}
+
+	// Round 14: outer reference inside subquery UNNEST path must fail closed (Codex 4816557341).
+	if _, err := mgr.CreateCollection(&collections.CollectionMeta{Name: "r14_unnest_docs"}); err != nil {
+		t.Fatalf("CreateCollection r14_unnest_docs: %v", err)
+	}
+	uCol, err := mgr.OpenCollection("r14_unnest_docs")
+	if err != nil {
+		t.Fatalf("OpenCollection r14_unnest_docs: %v", err)
+	}
+	if _, err := uCol.Insert([]byte("d1"), []byte(`{"id":1,"tags":[1,2]}`)); err != nil {
+		t.Fatalf("Insert d1: %v", err)
+	}
+	if _, err := db.Query(`SELECT id, (SELECT COUNT(*) FROM (SELECT 1 AS x) u CROSS JOIN UNNEST(d.tags) AS tag) FROM r14_unnest_docs d ORDER BY id`); !errors.Is(err, tdbsql.ErrUnsupportedSQL) {
+		t.Fatalf("correlated scalar subquery via UNNEST path: expected ErrUnsupportedSQL, got %v", err)
+	}
+
+	// Round 14: compound GROUP BY key with differing column qualification (Codex 4816557350).
+	gRows, err := db.Query(`WITH v AS (SELECT id FROM t_corr_derived) SELECT CAST(v.id AS TEXT), COUNT(*) FROM v GROUP BY CAST(id AS TEXT) ORDER BY CAST(v.id AS TEXT)`)
+	if err != nil {
+		t.Fatalf("qualified compound GROUP BY: %v", err)
+	}
+	defer func() { _ = gRows.Close() }()
+	var gOut []string
+	for gRows.Next() {
+		var txt string
+		var cnt int64
+		if err := gRows.Scan(&txt, &cnt); err != nil {
+			t.Fatalf("scan qualified compound GROUP BY: %v", err)
+		}
+		gOut = append(gOut, fmt.Sprintf("%s:%d", txt, cnt))
+	}
+	if strings.Join(gOut, ",") != "1:1,2:1" {
+		t.Fatalf("qualified compound GROUP BY got %v, want [1:1 2:1]", gOut)
+	}
 }
