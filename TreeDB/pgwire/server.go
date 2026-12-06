@@ -1670,9 +1670,19 @@ func (c *connHandler) tryHandleTxnControl(ctx context.Context, s string) (bool, 
 			return true, c.wc.writeCommandComplete("BEGIN")
 		}
 		if c.implicitTx != nil {
-			if err := c.commitImplicitTx(); err != nil {
-				return true, err
+			// Per PG extended-query pipeline semantics, BEGIN after a pipelined
+			// statement before Sync promotes the existing implicit transaction into
+			// an explicit transaction rather than committing it early.
+			if txOpts != nil && (txOpts.ReadOnly || (txOpts.Isolation != stdsql.LevelDefault && txOpts.Isolation != stdsql.LevelSnapshot && txOpts.Isolation != stdsql.LevelRepeatableRead)) {
+				return true, &PGError{
+					Code:    SQLStateFeatureNotSupported,
+					Message: "cannot promote active pipelined transaction with incompatible BEGIN options",
+				}
 			}
+			c.tx = c.implicitTx
+			c.implicitTx = nil
+			c.txState = 'T'
+			return true, c.wc.writeCommandComplete("BEGIN")
 		}
 		if c.sqlConn == nil {
 			return true, &PGError{Code: SQLStateInternalError, Message: "no SQL connection"}

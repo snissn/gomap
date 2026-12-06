@@ -669,3 +669,42 @@ func TestPGWire_ComputedPredicateParamOIDAndDMLPortalCompletion(t *testing.T) {
 	expectCommandComplete(t, c, "SELECT 1")
 	expectReady(t, c, 'I')
 }
+
+func TestPGWire_PipelinedInsertThenBeginPromotesImplicitTx(t *testing.T) {
+	env := startTestServer(t, Config{DefaultEngine: "document"})
+	c := dialPG(t, "tcp", env.addr, false)
+	defer c.close()
+
+	if _, err := env.mgr.CreateCollection(&collections.CollectionMeta{
+		Name:    "pipe_begin_docs",
+		Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatJSON},
+	}); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+
+	// Pipeline INSERT + BEGIN before the same Sync.
+	c.writeParse("s_ins", "INSERT INTO pipe_begin_docs (_id, doc) VALUES ($1, $2)", nil)
+	c.writeBind("", "s_ins", []int16{FormatText, FormatText}, [][]byte{[]byte("k1"), []byte(`{"v":1}`)}, nil)
+	c.writeExecute("", 0)
+	c.writeParse("s_beg", "BEGIN", nil)
+	c.writeBind("", "s_beg", nil, nil, nil)
+	c.writeExecute("", 0)
+	c.writeSync()
+
+	expectMsg(t, c, respParseComplete)
+	expectMsg(t, c, respBindComplete)
+	expectCommandComplete(t, c, "INSERT 0 1")
+	expectMsg(t, c, respParseComplete)
+	expectMsg(t, c, respBindComplete)
+	expectCommandComplete(t, c, "BEGIN")
+	expectReady(t, c, 'T')
+
+	// ROLLBACK must undo the preceding pipelined INSERT as well.
+	if res := c.simpleQuery("ROLLBACK"); res.err != nil {
+		t.Fatalf("ROLLBACK: %v", res.err)
+	}
+	res := c.simpleQuery("SELECT COUNT(*) FROM pipe_begin_docs")
+	if res.err != nil || len(res.rows) != 1 || string(res.rows[0][0]) != "0" {
+		t.Fatalf("expected COUNT(*)=0 after ROLLBACK of promoted implicit tx, got %+v", res)
+	}
+}
