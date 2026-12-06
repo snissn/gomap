@@ -95,7 +95,10 @@ func (rr remoteReaderAt) ReadAt(p []byte, off int64) (int, error) {
 	return n, err
 }
 
-const defaultFrameCacheMaxBytes = 4 << 20 // 4 MiB store-wide decoded grouped-frame budget
+const (
+	defaultFrameCacheMaxBytes       = 4 << 20 // 4 MiB store-wide decoded grouped-frame budget
+	cachedGroupedFrameOverheadBytes = (maxFrameK+1)*4 + 128
+)
 
 type frameCacheKey struct {
 	fileID uint32
@@ -105,6 +108,7 @@ type frameCacheKey struct {
 type cachedGroupedFrame struct {
 	verified bool
 	k        int
+	charged  int
 	offsets  [maxFrameK + 1]uint32
 	raw      []byte
 }
@@ -398,52 +402,66 @@ func (s *vlogStore) readTo(ptr page.ValuePtr, dst []byte, forceCopy bool) ([]byt
 }
 
 func (s *vlogStore) putCachedFrame(fileID uint32, start int64, verified bool, k int, offsets [maxFrameK + 1]uint32, raw []byte) {
-	size := len(raw)
+	charge := cap(raw) + cachedGroupedFrameOverheadBytes
 	s.cacheMu.Lock()
 	defer s.cacheMu.Unlock()
-	if s.cacheEntries == nil || s.cacheMaxBytes <= 0 || size > s.cacheMaxBytes {
+	if s.cacheEntries == nil || s.cacheMaxBytes <= 0 || charge > s.cacheMaxBytes {
 		return
 	}
 	key := frameCacheKey{fileID: fileID, start: start}
 	if prev, ok := s.cacheEntries[key]; ok {
-		s.cacheBytes -= len(prev.raw)
+		s.cacheBytes -= prev.charged
 		prev.verified = verified
 		prev.k = k
+		prev.charged = charge
 		prev.offsets = offsets
 		prev.raw = raw
-		s.cacheBytes += size
-		for s.cacheBytes > s.cacheMaxBytes && len(s.cacheOrder) > 0 {
-			evictKey := s.cacheOrder[0]
-			s.cacheOrder = s.cacheOrder[1:]
-			if evictKey == key {
-				continue
-			}
-			if evicted, exists := s.cacheEntries[evictKey]; exists {
-				s.cacheBytes -= len(evicted.raw)
-				delete(s.cacheEntries, evictKey)
-			}
-		}
+		s.cacheBytes += charge
+		s.evictCacheLocked(key)
 		return
 	}
-	for s.cacheBytes+size > s.cacheMaxBytes && len(s.cacheOrder) > 0 {
+	for s.cacheBytes+charge > s.cacheMaxBytes && len(s.cacheOrder) > 0 {
 		evictKey := s.cacheOrder[0]
+		s.cacheOrder[0] = frameCacheKey{}
 		s.cacheOrder = s.cacheOrder[1:]
 		if evicted, exists := s.cacheEntries[evictKey]; exists {
-			s.cacheBytes -= len(evicted.raw)
+			s.cacheBytes -= evicted.charged
 			delete(s.cacheEntries, evictKey)
 		}
 	}
-	if s.cacheBytes+size > s.cacheMaxBytes {
+	if len(s.cacheOrder) == 0 && cap(s.cacheOrder) > 64 {
+		s.cacheOrder = nil
+	}
+	if s.cacheBytes+charge > s.cacheMaxBytes {
 		return
 	}
 	s.cacheEntries[key] = &cachedGroupedFrame{
 		verified: verified,
 		k:        k,
+		charged:  charge,
 		offsets:  offsets,
 		raw:      raw,
 	}
 	s.cacheOrder = append(s.cacheOrder, key)
-	s.cacheBytes += size
+	s.cacheBytes += charge
+}
+
+func (s *vlogStore) evictCacheLocked(keep frameCacheKey) {
+	for s.cacheBytes > s.cacheMaxBytes && len(s.cacheOrder) > 0 {
+		evictKey := s.cacheOrder[0]
+		s.cacheOrder[0] = frameCacheKey{}
+		s.cacheOrder = s.cacheOrder[1:]
+		if evictKey == keep {
+			continue
+		}
+		if evicted, exists := s.cacheEntries[evictKey]; exists {
+			s.cacheBytes -= evicted.charged
+			delete(s.cacheEntries, evictKey)
+		}
+	}
+	if len(s.cacheOrder) == 0 && cap(s.cacheOrder) > 64 {
+		s.cacheOrder = nil
+	}
 }
 
 func (s *vlogStore) readFromCache(seg *vlogSegment, start int64, subIndex int, dst []byte, forceCopy bool) ([]byte, bool, bool) {
