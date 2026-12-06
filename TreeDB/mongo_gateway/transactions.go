@@ -83,15 +83,16 @@ type mongoTxnSessionOrderItem struct {
 }
 
 type mongoActiveTxn struct {
-	mu               sync.Mutex
-	tx               *collections.Transaction
-	lastActivity     int64 // unix nanos
-	closed           bool
-	clusterGroupID   string
-	clusterTerm      uint64
-	clusterWrites    []ClusterTxnWrite
-	multiShard       bool
-	multiShardWrites []stagedMultiShardWrite
+	mu                  sync.Mutex
+	tx                  *collections.Transaction
+	lastActivity        int64 // unix nanos
+	closed              bool
+	clusterGroupID      string
+	clusterTerm         uint64
+	clusterWrites       []ClusterTxnWrite
+	multiShard          bool
+	multiShardWrites    []stagedMultiShardWrite
+	multiShardBaselines map[string]multiShardDocBaseline
 
 	// Guarded by mongoTxnManager.mu until commitDone is closed:
 	committing  bool
@@ -146,14 +147,33 @@ func (e *mongoActiveTxn) recordMultiShardWrite(groupID string, term uint64, w Cl
 	if e == nil {
 		return
 	}
+	var expectedPrevDoc []byte
+	if w.ExpectedPrevFound && len(w.ExpectedPrevDocument) > 0 {
+		expectedPrevDoc = append([]byte(nil), w.ExpectedPrevDocument...)
+	}
+	if w.HasExpectedPrev {
+		if e.multiShardBaselines == nil {
+			e.multiShardBaselines = make(map[string]multiShardDocBaseline)
+		}
+		key := multiShardDocKey(groupID, w.Collection, w.DocumentID)
+		if _, exists := e.multiShardBaselines[key]; !exists {
+			e.multiShardBaselines[key] = multiShardDocBaseline{
+				found: w.ExpectedPrevFound,
+				doc:   append([]byte(nil), expectedPrevDoc...),
+			}
+		}
+	}
 	e.multiShardWrites = append(e.multiShardWrites, stagedMultiShardWrite{
 		groupID: groupID,
 		term:    term,
 		write: ClusterTxnWrite{
-			Collection: w.Collection,
-			DocumentID: append([]byte(nil), w.DocumentID...),
-			Document:   append([]byte(nil), w.Document...),
-			Op:         w.Op,
+			Collection:           w.Collection,
+			DocumentID:           append([]byte(nil), w.DocumentID...),
+			Document:             append([]byte(nil), w.Document...),
+			Op:                   w.Op,
+			HasExpectedPrev:      w.HasExpectedPrev,
+			ExpectedPrevFound:    w.ExpectedPrevFound,
+			ExpectedPrevDocument: expectedPrevDoc,
 		},
 	})
 }

@@ -90,6 +90,15 @@ type stagedMultiShardWrite struct {
 	write   ClusterTxnWrite
 }
 
+type multiShardDocBaseline struct {
+	found bool
+	doc   []byte
+}
+
+func multiShardDocKey(groupID, colName string, docID []byte) string {
+	return groupID + "\x00" + colName + "\x00" + string(docID)
+}
+
 type multiShard2PCState struct {
 	mu               sync.Mutex
 	txnID            string
@@ -445,7 +454,7 @@ func (s *Server) stageMultiShardTxnCommand(ctx context.Context, provider Cluster
 			if err != nil {
 				return commandError(commandCodeBadValue, "BadValue", err.Error())
 			}
-			_, exists, err := lookupMultiShardTxnDocument(ctx, provider, entry, staged, groupID, colName, id)
+			_, exists, baseFound, baseDoc, err := lookupMultiShardTxnDocument(ctx, provider, entry, staged, groupID, colName, id)
 			if err != nil {
 				return mongoClusterMutationCommandError(err)
 			}
@@ -453,10 +462,13 @@ func (s *Server) stageMultiShardTxnCommand(ctx context.Context, provider Cluster
 				return commandError(mongoTxnCodeDuplicateKey, "DuplicateKey", fmt.Sprintf("E11000 duplicate key error collection: %s", colName))
 			}
 			staged = append(staged, ClusterTxnWrite{
-				Collection: colName,
-				DocumentID: id,
-				Document:   payload,
-				Op:         ClusterTxnWriteInsert,
+				Collection:           colName,
+				DocumentID:           id,
+				Document:             payload,
+				Op:                   ClusterTxnWriteInsert,
+				HasExpectedPrev:      true,
+				ExpectedPrevFound:    baseFound,
+				ExpectedPrevDocument: baseDoc,
 			})
 		}
 		for _, w := range staged {
@@ -476,25 +488,22 @@ func (s *Server) stageMultiShardTxnCommand(ctx context.Context, provider Cluster
 		var matchedTotal, modifiedTotal int32
 		var upserted []mongoUpdateUpserted
 		for i, upd := range updates {
+			item, err := parseMongoUpdateItem(i, upd)
+			if err != nil {
+				return mongoUpdateParseCommandError(err)
+			}
 			rawUpd := bson.Raw(upd)
 			qDoc, ok := rawUpd.Lookup("q").DocumentOK()
 			if !ok {
 				return commandError(commandCodeBadValue, "BadValue", "update entry missing q document")
 			}
-			if _, ok := rawUpd.Lookup("u").DocumentOK(); !ok {
-				return commandError(commandCodeBadValue, "BadValue", "update entry missing u document")
-			}
 			idBytes, err := extractExactIDFilter(qDoc, "update")
 			if err != nil {
 				return commandError(commandCodeBadValue, "BadValue", err.Error())
 			}
-			item, err := parseMongoUpdateItem(i, upd)
-			if err != nil {
-				return mongoUpdateParseCommandError(err)
-			}
 			item.key = idBytes
 
-			existing, found, err := lookupMultiShardTxnDocument(ctx, provider, entry, staged, groupID, colName, idBytes)
+			existing, found, baseFound, baseDoc, err := lookupMultiShardTxnDocument(ctx, provider, entry, staged, groupID, colName, idBytes)
 			if err != nil {
 				return mongoClusterMutationCommandError(err)
 			}
@@ -511,10 +520,13 @@ func (s *Server) stageMultiShardTxnCommand(ctx context.Context, provider Cluster
 					return commandError(commandCodeBadValue, "BadValue", err.Error())
 				}
 				staged = append(staged, ClusterTxnWrite{
-					Collection: colName,
-					DocumentID: id,
-					Document:   payload,
-					Op:         ClusterTxnWritePut,
+					Collection:           colName,
+					DocumentID:           id,
+					Document:             payload,
+					Op:                   ClusterTxnWritePut,
+					HasExpectedPrev:      true,
+					ExpectedPrevFound:    baseFound,
+					ExpectedPrevDocument: baseDoc,
 				})
 				matchedTotal++
 				upserted = append(upserted, mongoUpdateUpserted{
@@ -537,10 +549,13 @@ func (s *Server) stageMultiShardTxnCommand(ctx context.Context, provider Cluster
 				op = ClusterTxnWritePut
 			}
 			staged = append(staged, ClusterTxnWrite{
-				Collection: colName,
-				DocumentID: idBytes,
-				Document:   replacement,
-				Op:         op,
+				Collection:           colName,
+				DocumentID:           idBytes,
+				Document:             replacement,
+				Op:                   op,
+				HasExpectedPrev:      true,
+				ExpectedPrevFound:    baseFound,
+				ExpectedPrevDocument: baseDoc,
 			})
 			modifiedTotal++
 		}
@@ -559,7 +574,10 @@ func (s *Server) stageMultiShardTxnCommand(ctx context.Context, provider Cluster
 		}
 		staged := make([]ClusterTxnWrite, 0, len(deletes))
 		var deleted int32
-		for _, del := range deletes {
+		for i, del := range deletes {
+			if _, err := parseMongoDeleteItem(i, del); err != nil {
+				return mongoUpdateParseCommandError(err)
+			}
 			qDoc, ok := bson.Raw(del).Lookup("q").DocumentOK()
 			if !ok {
 				return commandError(commandCodeBadValue, "BadValue", "delete entry missing q document")
@@ -568,7 +586,7 @@ func (s *Server) stageMultiShardTxnCommand(ctx context.Context, provider Cluster
 			if err != nil {
 				return commandError(commandCodeBadValue, "BadValue", err.Error())
 			}
-			_, found, err := lookupMultiShardTxnDocument(ctx, provider, entry, staged, groupID, colName, idBytes)
+			_, found, baseFound, baseDoc, err := lookupMultiShardTxnDocument(ctx, provider, entry, staged, groupID, colName, idBytes)
 			if err != nil {
 				return mongoClusterMutationCommandError(err)
 			}
@@ -576,9 +594,12 @@ func (s *Server) stageMultiShardTxnCommand(ctx context.Context, provider Cluster
 				continue
 			}
 			staged = append(staged, ClusterTxnWrite{
-				Collection: colName,
-				DocumentID: idBytes,
-				Op:         ClusterTxnWriteDelete,
+				Collection:           colName,
+				DocumentID:           idBytes,
+				Op:                   ClusterTxnWriteDelete,
+				HasExpectedPrev:      true,
+				ExpectedPrevFound:    baseFound,
+				ExpectedPrevDocument: baseDoc,
 			})
 			deleted++
 		}
@@ -598,6 +619,10 @@ func (s *Server) stageMultiShardTxnCommand(ctx context.Context, provider Cluster
 // lookupMultiShardTxnDocument provides read-your-writes lookup over uncommitted
 // mutations in pending (the current command batch) and entry.multiShardWrites,
 // falling back to provider.GetShardDocument for committed shard state.
+//
+// It also returns the transaction's first-observed committed baseline
+// (baseFound, baseDoc) for (groupID, colName, docID) so staged writes carry an
+// OCC read precondition validated at PrepareShardTransaction.
 func lookupMultiShardTxnDocument(
 	ctx context.Context,
 	provider ClusterMultiShardTxnProvider,
@@ -605,28 +630,44 @@ func lookupMultiShardTxnDocument(
 	pending []ClusterTxnWrite,
 	groupID, colName string,
 	docID []byte,
-) ([]byte, bool, error) {
+) (doc []byte, found bool, baseFound bool, baseDoc []byte, err error) {
 	for i := len(pending) - 1; i >= 0; i-- {
 		w := pending[i]
 		if w.Collection == colName && bytes.Equal(w.DocumentID, docID) {
+			bf, bd := w.ExpectedPrevFound, append([]byte(nil), w.ExpectedPrevDocument...)
 			if w.Op == ClusterTxnWriteDelete {
-				return nil, false, nil
+				return nil, false, bf, bd, nil
 			}
-			return append([]byte(nil), w.Document...), true, nil
+			return append([]byte(nil), w.Document...), true, bf, bd, nil
 		}
 	}
 	if entry != nil {
 		for i := len(entry.multiShardWrites) - 1; i >= 0; i-- {
 			sw := entry.multiShardWrites[i]
 			if sw.groupID == groupID && sw.write.Collection == colName && bytes.Equal(sw.write.DocumentID, docID) {
-				if sw.write.Op == ClusterTxnWriteDelete {
-					return nil, false, nil
+				bf, bd := sw.write.ExpectedPrevFound, append([]byte(nil), sw.write.ExpectedPrevDocument...)
+				if entry.multiShardBaselines != nil {
+					if b, ok := entry.multiShardBaselines[multiShardDocKey(groupID, colName, docID)]; ok {
+						bf = b.found
+						bd = append([]byte(nil), b.doc...)
+					}
 				}
-				return append([]byte(nil), sw.write.Document...), true, nil
+				if sw.write.Op == ClusterTxnWriteDelete {
+					return nil, false, bf, bd, nil
+				}
+				return append([]byte(nil), sw.write.Document...), true, bf, bd, nil
 			}
 		}
 	}
-	return provider.GetShardDocument(ctx, groupID, colName, docID)
+	curDoc, curFound, err := provider.GetShardDocument(ctx, groupID, colName, docID)
+	if err != nil {
+		return nil, false, false, nil, err
+	}
+	if !curFound {
+		return nil, false, false, nil, nil
+	}
+	cloned := append([]byte(nil), curDoc...)
+	return cloned, true, true, append([]byte(nil), cloned...), nil
 }
 
 func applyMongoUpdateToBSONDocument(update mongoUpdateItem, existing []byte) ([]byte, bool, error) {

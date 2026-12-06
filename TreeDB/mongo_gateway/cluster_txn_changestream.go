@@ -40,12 +40,21 @@ const (
 )
 
 // ClusterTxnWrite describes a single document mutation staged inside a
-// single-owner cluster transaction for replicated commit.
+// single-owner or cross-shard cluster transaction for replicated commit.
 type ClusterTxnWrite struct {
 	Collection string
 	DocumentID []byte
 	Document   []byte
 	Op         ClusterTxnWriteOp
+	// HasExpectedPrev reports whether this staged write carries an optimistic
+	// concurrency precondition captured from the transaction's first committed
+	// read of (groupID, Collection, DocumentID). When true, PrepareShardTransaction
+	// must verify that the shard's current committed document matches
+	// ExpectedPrevFound / ExpectedPrevDocument and return collections.ErrTxnConflict
+	// on mismatch.
+	HasExpectedPrev      bool
+	ExpectedPrevFound    bool
+	ExpectedPrevDocument []byte
 }
 
 // ClusterSingleOwnerStatus describes whether the local node is the single
