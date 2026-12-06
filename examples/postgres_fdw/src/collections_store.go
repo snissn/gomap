@@ -4254,6 +4254,57 @@ func (cs *collSession) handleQueryOpen(p []byte, out []byte) ([]byte, error) {
 			out = le.AppendUint32(out, 1<<31)
 			return out, nil
 		}
+		_, hasStagedFull := cs.staged[entry.spec.Store]
+		allPhysFull := true
+		for _, ci := range projCols {
+			if int(ci) >= len(entry.spec.Columns) {
+				allPhysFull = false
+				break
+			}
+		}
+		if !hasStagedFull && entry.useRowAPI && allPhysFull && canStreamProjectTypes(outTypes) {
+			projFields := make([]string, len(projCols))
+			for i, ci := range projCols {
+				projFields[i] = entry.spec.Columns[ci].Name
+			}
+			if proj, perr := entry.col.NewRowFieldProjector(projFields, collections.RowFieldProjectorOptions{}); perr == nil {
+				pkCur, _ := entry.col.OpenPrimaryKeyRangeCursor(collections.PrimaryKeyRangeScanOptions{})
+				cs.nextCursor++
+				cid := cs.nextCursor
+				cur := &collCursor{
+					id:             cid,
+					outTypes:       outTypes,
+					active:         true,
+					stream:         true,
+					streamMode:     collStreamPKRange,
+					entry:          entry,
+					projCols:       projCols,
+					pkCursor:       pkCur,
+					proj:           proj,
+					projVals:       make([]collections.ProjectedScalar, len(projCols)),
+					limitRemaining: limitVal,
+					pinnedVersion:  observedVer,
+					explicit:       explicit,
+				}
+				cs.cursors[cid] = cur
+				cidPos := len(out)
+				out = le.AppendUint64(out, cid)
+				out, terminal, serr := cs.encodeStreamPKRangePageLocked(out, cur)
+				entry.mu.RUnlock()
+				rlocked = false
+				if serr != nil {
+					cur.close()
+					delete(cs.cursors, cid)
+					return nil, serr
+				}
+				if terminal {
+					le.PutUint64(out[cidPos:cidPos+8], 0)
+					cur.close()
+					delete(cs.cursors, cid)
+				}
+				return out, nil
+			}
+		}
 		cs.nextCursor++
 		cid := cs.nextCursor
 		cur := &collCursor{
@@ -4356,6 +4407,7 @@ func (cs *collSession) handleQueryOpen(p []byte, out []byte) ([]byte, error) {
 						projVals:       make([]collections.ProjectedScalar, len(projCols)),
 						limitRemaining: limitVal,
 						pinnedVersion:  observedVer,
+						explicit:       explicit,
 					}
 					cs.cursors[cid] = cur
 					cidPos := len(out)
@@ -5286,7 +5338,7 @@ func (cs *collSession) encodeStreamPKRangePageLocked(out []byte, cur *collCursor
 		le.PutUint32(out[at:at+4], 1<<31)
 		return out, true, nil
 	}
-	if cur.pkCursor == nil && cur.entry.version.Load() != cur.pinnedVersion {
+	if cur.entry.version.Load() != cur.pinnedVersion {
 		return nil, false, errors.New("ERR_CONFLICT: concurrent write invalidated pinned collection scan snapshot")
 	}
 
