@@ -75,6 +75,7 @@ type Builder struct {
 	internalPrefixFiles       []uint32
 	internalPrefixStreamBytes int
 	internalPrefixState       internalPrefixChildDecodeState
+	internalPrefixFinalized   bool
 }
 
 const (
@@ -1144,12 +1145,15 @@ func (b *Builder) AddInternalLeafLogChildFromNode(src *Node, index uint16) error
 	if b.internalBaseDelta {
 		return b.internalChildTypeError("copy internal leaf-log child", "leaf-log child conflicts with base-delta encoding", page.ChildRefLeafLog)
 	}
-	if b.internalPrefixCompression {
+	if src.InternalPrefixCompressedEnabled() || b.internalPrefixCompression {
 		keyView, childRef, err := src.GetInternalEntryRefView(index)
 		if err != nil {
 			return err
 		}
-		return b.addInternalPrefixChild(keyView, childRef)
+		if b.internalPrefixCompression {
+			return b.addInternalPrefixChild(keyView, childRef)
+		}
+		return b.AddInternalChildRef(keyView, childRef)
 	}
 	if b.count > 0 && !b.internalLeafLogRefs {
 		return b.internalChildTypeError("copy internal leaf-log child", "leaf-log child conflicts with existing page children", page.ChildRefLeafLog)

@@ -311,7 +311,7 @@ func (n *Node) searchInternalPrefix(target []byte) (idx uint16, ref page.ChildRe
 			return 0, page.ChildRef{}, false, ErrCorruptedNode
 		}
 		kLen, kStart, ok := readUvarintFast(data, off, limit)
-		if !ok || kStart+int(kLen) > limit {
+		if !ok || kLen > uint64(limit-kStart) {
 			return 0, page.ChildRef{}, false, ErrCorruptedNode
 		}
 		if bytes.Compare(data[kStart:kStart+int(kLen)], target) <= 0 {
@@ -328,7 +328,7 @@ func (n *Node) searchInternalPrefix(target []byte) (idx uint16, ref page.ChildRe
 			return 0, page.ChildRef{}, false, ErrCorruptedNode
 		}
 		kLen, kStart, ok := readUvarintFast(data, off, limit)
-		if !ok || kStart+int(kLen) > limit {
+		if !ok || kLen > uint64(limit-kStart) {
 			return 0, page.ChildRef{}, false, ErrCorruptedNode
 		}
 		var tmpSt internalPrefixChildDecodeState
@@ -346,7 +346,7 @@ func (n *Node) searchInternalPrefix(target []byte) (idx uint16, ref page.ChildRe
 	}
 
 	kLen, kStart, ok := readUvarintFast(data, pos, limit)
-	if !ok || kStart+int(kLen) > limit {
+	if !ok || kLen > uint64(limit-kStart) {
 		return 0, page.ChildRef{}, false, ErrCorruptedNode
 	}
 	restartKey := data[kStart : kStart+int(kLen)]
@@ -369,7 +369,7 @@ func (n *Node) searchInternalPrefix(target []byte) (idx uint16, ref page.ChildRe
 	}
 	for i := curIdx + 1; i < endIdx; i++ {
 		sv, p1, ok := readUvarintFast(data, pos, limit)
-		if !ok {
+		if !ok || sv > uint64(len(data)) {
 			return 0, page.ChildRef{}, false, ErrCorruptedNode
 		}
 		sLen := int(sv)
@@ -379,7 +379,7 @@ func (n *Node) searchInternalPrefix(target []byte) (idx uint16, ref page.ChildRe
 			break
 		}
 		sufV, p2, ok := readUvarintFast(data, p1, limit)
-		if !ok || p2+int(sufV) > limit {
+		if !ok || sufV > uint64(limit-p2) {
 			return 0, page.ChildRef{}, false, ErrCorruptedNode
 		}
 		sufLen := int(sufV)
@@ -466,7 +466,7 @@ func (n *Node) getInternalPrefixChildRef(index uint16) (page.ChildRef, error) {
 			pos = npos
 		}
 		sufV, npos, ok := readUvarintFast(data, pos, limit)
-		if !ok || npos+int(sufV) > limit {
+		if !ok || sufV > uint64(limit-npos) {
 			return page.ChildRef{}, ErrCorruptedNode
 		}
 		pos = npos + int(sufV)
@@ -512,10 +512,13 @@ func (n *Node) getInternalPrefixEntryRefView(index uint16) ([]byte, page.ChildRe
 			pos = npos
 		}
 		sufV, npos, ok := readUvarintFast(data, pos, limit)
-		if !ok || npos+int(sufV) > limit {
+		if !ok || sufV > uint64(limit-npos) {
 			return nil, page.ChildRef{}, ErrCorruptedNode
 		}
 		sufLen := int(sufV)
+		if n.fixedKeyScratch && sLen+sufLen > cap(keyBuf) {
+			return nil, page.ChildRef{}, ErrCorruptedNode
+		}
 		keyBuf = append(keyBuf[:sLen], data[npos:npos+sufLen]...)
 		pos = npos + sufLen
 		rRef, np, derr := decodeInternalPrefixChild(data, pos, limit, isRestart, &m, &st)
@@ -552,7 +555,7 @@ func (n *Node) walkInternalPrefixChildren(stack *[]uint64, visit func(page.LeafL
 			pos = npos
 		}
 		sufV, npos, ok := readUvarintFast(data, pos, limit)
-		if !ok || npos+int(sufV) > limit {
+		if !ok || sufV > uint64(limit-npos) {
 			return ErrCorruptedNode
 		}
 		pos = npos + int(sufV)
@@ -597,7 +600,7 @@ func (n *Node) forEachInternalPrefixChildID(fn func(uint64) error) error {
 			pos = npos
 		}
 		sufV, npos, ok := readUvarintFast(data, pos, limit)
-		if !ok || npos+int(sufV) > limit {
+		if !ok || sufV > uint64(limit-npos) {
 			return ErrCorruptedNode
 		}
 		pos = npos + int(sufV)
@@ -756,7 +759,7 @@ func (b *Builder) addInternalPrefixChild(key []byte, ref page.ChildRef) error {
 		}
 		metaSize := b.internalPrefixMetaSize(true, numFiles)
 		headroom := 0
-		if b.count >= 4 {
+		if idx+1 >= 4 {
 			headroom = 32
 		}
 		total := NodeHeaderSize + newNumRestarts*DirectoryEntrySize + newStreamBytes + internalPrefixFooterTailSize + metaSize
@@ -793,7 +796,7 @@ func (b *Builder) addInternalPrefixChild(key []byte, ref page.ChildRef) error {
 		}
 		metaSize := b.internalPrefixMetaSize(false, 0)
 		headroom := 0
-		if b.count >= 4 {
+		if idx+1 >= 4 {
 			headroom = 32
 		}
 		total := NodeHeaderSize + newNumRestarts*DirectoryEntrySize + newStreamBytes + internalPrefixFooterTailSize + metaSize
@@ -817,6 +820,9 @@ func (b *Builder) addInternalPrefixChild(key []byte, ref page.ChildRef) error {
 }
 
 func (b *Builder) finishInternalPrefix() bool {
+	if b.internalPrefixFinalized {
+		return true
+	}
 	count := len(b.internalPrefixEntries)
 	if count == 0 {
 		b.releaseInternalPrefixScratch()
@@ -941,6 +947,7 @@ func (b *Builder) finishInternalPrefix() bool {
 
 	b.dirEnd = pos
 	b.heapStart = metaStart
+	b.internalPrefixFinalized = true
 	b.releaseInternalPrefixScratch()
 	return true
 }

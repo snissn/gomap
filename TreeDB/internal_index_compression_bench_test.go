@@ -233,12 +233,10 @@ type approachConfig struct {
 func runInternalIndexWorkload(t *testing.T, workload string, cfg approachConfig, keys [][]byte, valSize int) {
 	t.Helper()
 	dir := t.TempDir()
-	opts := treedb.Options{
-		Dir:                            dir,
-		IndexShortestSeparators:        cfg.shortSep,
-		IndexInternalPrefixCompression: cfg.prefix,
-		IndexInternalCompactChildRefs:  cfg.compactCR,
-	}
+	opts := treedb.OptionsFor(treedb.ProfileCommandWALDurable, dir)
+	opts.IndexShortestSeparators = cfg.shortSep
+	opts.IndexInternalPrefixCompression = cfg.prefix
+	opts.IndexInternalCompactChildRefs = cfg.compactCR
 	db, err := treedb.Open(opts)
 	if err != nil {
 		t.Fatalf("open: %v", err)
@@ -278,6 +276,19 @@ func runInternalIndexWorkload(t *testing.T, workload string, cfg approachConfig,
 	}
 
 	st := inspectIndexDB(t, dir)
+	if st.internalPages == 0 {
+		t.Fatalf("[%s | %s] expected internal pages > 0", workload, cfg.name)
+	}
+	wantPrefix := cfg.prefix
+	wantCompact := cfg.prefix && cfg.compactCR
+	for flags, cnt := range st.pageFlagCounts {
+		gotPrefix := flags&0x8000 != 0
+		gotCompact := flags&0x1000 != 0
+		if gotPrefix != wantPrefix || gotCompact != wantCompact {
+			t.Fatalf("[%s | %s] internal page flags=0x%04x (count=%d): got prefix=%t compact=%t, want prefix=%t compact=%t (all=%x)",
+				workload, cfg.name, flags, cnt, gotPrefix, gotCompact, wantPrefix, wantCompact, st.pageFlagCounts)
+		}
+	}
 
 	db2, err := treedb.Open(opts)
 	if err != nil {
@@ -424,6 +435,131 @@ func TestInternalIndexCompressionDefaultEnabled(t *testing.T) {
 		v, err := db2.Get(keys[i])
 		if err != nil || !bytes.Equal(v, val) {
 			t.Fatalf("Get(%d): err=%v len=%d", i, err, len(v))
+		}
+	}
+}
+
+func TestInternalIndexCompressionProfileOverrides(t *testing.T) {
+	keys := generateReactLikeKeys(4000)
+	val := bytes.Repeat([]byte("v"), 64)
+
+	cases := []approachConfig{
+		{name: "Disabled", shortSep: false, prefix: false, compactCR: false},
+		{name: "PrefixOnly", shortSep: false, prefix: true, compactCR: false},
+		{name: "PrefixCompact", shortSep: true, prefix: true, compactCR: true},
+	}
+
+	for _, cfg := range cases {
+		t.Run(cfg.name, func(t *testing.T) {
+			dir := t.TempDir()
+			opts := treedb.OptionsFor(treedb.ProfileCommandWALDurable, dir)
+			opts.IndexShortestSeparators = cfg.shortSep
+			opts.IndexInternalPrefixCompression = cfg.prefix
+			opts.IndexInternalCompactChildRefs = cfg.compactCR
+
+			db, err := treedb.Open(opts)
+			if err != nil {
+				t.Fatalf("open: %v", err)
+			}
+			b := db.NewBatch()
+			for _, k := range keys {
+				if err := b.Set(k, val); err != nil {
+					t.Fatalf("set: %v", err)
+				}
+			}
+			if err := b.Write(); err != nil {
+				t.Fatalf("write: %v", err)
+			}
+			if err := b.Close(); err != nil {
+				t.Fatalf("batch close: %v", err)
+			}
+			if err := db.Checkpoint(); err != nil {
+				t.Fatalf("checkpoint: %v", err)
+			}
+			if err := db.Close(); err != nil {
+				t.Fatalf("close: %v", err)
+			}
+
+			st := inspectIndexDB(t, dir)
+			if st.internalPages == 0 {
+				t.Fatalf("expected internal pages > 0")
+			}
+			wantPrefix := cfg.prefix
+			wantCompact := cfg.prefix && cfg.compactCR
+			for flags, cnt := range st.pageFlagCounts {
+				gotPrefix := flags&0x8000 != 0
+				gotCompact := flags&0x1000 != 0
+				if gotPrefix != wantPrefix || gotCompact != wantCompact {
+					t.Fatalf("internal page flags=0x%04x (count=%d): got prefix=%t compact=%t, want prefix=%t compact=%t (all=%x)",
+						flags, cnt, gotPrefix, gotCompact, wantPrefix, wantCompact, st.pageFlagCounts)
+				}
+			}
+		})
+	}
+}
+
+func TestInternalIndexCompressionReopenCompactChildRefs(t *testing.T) {
+	dir := t.TempDir()
+	opts := treedb.OptionsFor(treedb.ProfileCommandWALDurable, dir)
+	opts.IndexShortestSeparators = true
+	opts.IndexInternalPrefixCompression = true
+	opts.IndexInternalCompactChildRefs = true
+
+	db, err := treedb.Open(opts)
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	// Use enough keys with non-trivial values to produce both compact leaf-log
+	// internal pages (0x9083) and compact upper internal pages (0x9003).
+	keys := generateShortRandomKeys(25000, 99)
+	val := bytes.Repeat([]byte("z"), 256)
+	const batchSize = 2500
+	for i := 0; i < len(keys); i += batchSize {
+		end := i + batchSize
+		if end > len(keys) {
+			end = len(keys)
+		}
+		b := db.NewBatch()
+		for j := i; j < end; j++ {
+			if err := b.Set(keys[j], val); err != nil {
+				t.Fatalf("set: %v", err)
+			}
+		}
+		if err := b.Write(); err != nil {
+			t.Fatalf("write: %v", err)
+		}
+		if err := b.Close(); err != nil {
+			t.Fatalf("batch close: %v", err)
+		}
+	}
+	if err := db.Checkpoint(); err != nil {
+		t.Fatalf("checkpoint: %v", err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+
+	st := inspectIndexDB(t, dir)
+	if st.leafLogIntPages == 0 || st.upperIntPages == 0 {
+		t.Fatalf("expected both leaf-log and upper internal pages, got leafLog=%d upper=%d (flags=%x)",
+			st.leafLogIntPages, st.upperIntPages, st.pageFlagCounts)
+	}
+	for flags, cnt := range st.pageFlagCounts {
+		if flags&0x8000 == 0 || flags&0x1000 == 0 {
+			t.Fatalf("expected prefix+compact flags (0x8000|0x1000), saw 0x%04x count=%d (all=%x)", flags, cnt, st.pageFlagCounts)
+		}
+	}
+
+	db2, err := treedb.Open(opts)
+	if err != nil {
+		t.Fatalf("reopen: %v", err)
+	}
+	defer db2.Close()
+
+	for i, k := range keys {
+		got, err := db2.Get(k)
+		if err != nil || !bytes.Equal(got, val) {
+			t.Fatalf("reopen Get(%d): err=%v len=%d", i, err, len(got))
 		}
 	}
 }

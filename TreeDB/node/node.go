@@ -508,6 +508,13 @@ func (n *Node) FreeSpace() int {
 }
 
 func (n *Node) liveByteBounds() (dirEnd, heapStart int, ok bool) {
+	if n.Type() == page.PageTypeInternal && n.internalPrefixCompressed() {
+		m, err := n.parseInternalPrefixMeta()
+		if err != nil {
+			return 0, 0, false
+		}
+		return m.streamEnd, m.metaStart, true
+	}
 	count := n.Count()
 	dirEnd = NodeHeaderSize + int(count)*DirectoryEntrySize
 	if dirEnd < NodeHeaderSize || dirEnd > len(n.data) {

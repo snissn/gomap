@@ -2207,9 +2207,17 @@ entry in the page carries one fixed-width little-endian `u64` revision:
 
 Internal encoding flags:
 
-- `0x0800`: base-delta enabled
-- `0x0200`: delta width `u16` (otherwise `u32`)
-- `0x0100`: exact fence bounds persisted
+- `0x8000`: prefix-compressed restart-point internal page stream enabled
+  (`internalPrefixCompressedFlag`; shares bit with `leafPrefixCompressedFlag`,
+  disjoint by `PageType`; enabled by default in production profiles)
+- `0x1000`: compact child reference encoding enabled alongside `0x8000`
+  (`internalCompactChildRefsFlag`; shares bit with `leafPackedValuePtrFlag`,
+  disjoint by `PageType`; enabled by default in production profiles)
+- `0x0800`: base-delta enabled (mutually exclusive with `0x8000` and `0x0080`)
+- `0x0200`: delta width `u16` (otherwise `u32`, only with `0x0800`)
+- `0x0100`: exact fence bounds persisted (only with `0x0800`)
+- `0x0080`: leaf-log child references (`internalLeafLogRefsFlag`; combinable
+  with `0x8000` and `0x1000`)
 
 ### 6.1 Plain internal entry
 
@@ -2270,6 +2278,79 @@ Notes:
 - Current builders keep leaf-log children on internal pages that contain only
   leaf-log child refs. Base-delta page-child encoding is disabled for these
   pages.
+
+### 6.4 Prefix-Compressed Internal Pages (`0x8000` / `0x1000`)
+
+When `Options.IndexInternalPrefixCompression` is enabled (default in production
+profiles), non-empty internal pages use `0x8000` (`internalPrefixCompressedFlag`)
+with a restart-point directory, a forward-growing key-before-childRef entry
+stream, optional compact child-reference metadata (`0x1000`,
+`internalCompactChildRefsFlag`), and a 4-byte footer tail:
+
+```text
+[0..16)                  PageHeader (Flags includes 0x8000; optionally 0x1000 and/or 0x0080)
+[16..streamStart)        Restart directory: numRestarts * u16 LE stream byte offsets
+[streamStart..streamEnd) Forward-growing entry stream
+[streamEnd..metaStart)   Free gap bytes (live-byte accounting reports FreeSpace = metaStart - streamEnd)
+[metaStart..4092)        Compact child-ref metadata section (metaSize bytes; 0 when 0x1000 is clear)
+[4092..4096)             Footer tail: u16 LE streamEnd, u16 LE metaSize
+```
+
+Restart interval and stream bounds:
+
+- `internalPrefixRestartInterval = 16`.
+- `numRestarts = ceil(count / 16)` (0 when `count == 0`).
+- `streamStart = 16 + numRestarts * 2`, `metaStart = 4092 - metaSize`.
+- Each restart directory entry `r` stores the `u16 LE` byte offset of entry
+  `r * 16` within `[streamStart, streamEnd)`.
+
+Entry stream format (key stored before child reference to allow binary search on
+restart points and early-exit prefix scans without decoding child refs):
+
+- Restart entry (`i % 16 == 0`):
+  `uvarint(keyLen) || keyBytes[keyLen] || childRef`
+- Non-restart entry (`i % 16 != 0`):
+  `uvarint(sharedLen) || uvarint(suffixLen) || suffixBytes[suffixLen] || childRef`
+  where `sharedLen` is the byte prefix shared with entry `i-1`.
+
+Child reference encoding (`childRef`):
+
+- **Uncompressed child refs (`0x1000` clear, `metaSize == 0`)**:
+  - Page child (`0x0080` clear): fixed `u64 LE childPageID` (8 bytes).
+  - Leaf-log child (`0x0080` set): fixed 18-byte `LogRecordRef` (`u32 fileID`,
+    `u64 offset`, `u32 recordLengthHint`, `u16 subIndex`).
+- **Compact page child refs (`0x1000` set, `0x0080` clear)**:
+  - Metadata section (`metaSize == 8`): `u64 LE baseChildID` (minimum child page
+    ID on the page).
+  - Restart entry (`i % 16 == 0`): `uvarint(childPageID - baseChildID)`.
+  - Non-restart entry (`i % 16 != 0`):
+    `uvarint(zigzag64(int64(childPageID) - int64(prevChildID)))`.
+- **Compact leaf-log child refs (`0x1000` set, `0x0080` set)**:
+  - Metadata section (`metaSize == 2 + numFiles * 4`): `u16 LE numFiles`
+    followed by `numFiles` `u32 LE fileID` entries forming a page-local file-ID
+    table.
+  - Per-entry decode state (`prevOffset`, `prevLenFlags`, `prevLen24`) resets to
+    `0` at every restart entry (`i % 16 == 0`).
+  - Encoded entry: `u8 tag` followed by optional fields in order:
+    - `tag & 0x0F`: inline file table index `0..14`; `0x0F` indicates a
+      following `uvarint(fileIdx)`.
+    - `tag & 0x10`: if set, `uvarint(subIndex)` follows (otherwise `0`).
+    - `tag & 0x20`: if set, `u8 lenFlags` (upper 8 bits of `RecordLengthHint`)
+      follows (otherwise reuses `prevLenFlags`).
+    - `tag & 0x40`: if set, `uvarint(len24)` (lower 24 bits of
+      `RecordLengthHint`, `<= 0x00FFFFFF`) follows (otherwise reuses
+      `prevLen24`).
+    - Offset: `uvarint(offset)` at restart entries, or
+      `uvarint(zigzag64(int64(offset) - int64(prevOffset)))` at non-restart
+      entries.
+
+Validation rules:
+
+- Any page with `metaStart < 16`, `streamEnd > metaStart`,
+  `streamStart > streamEnd`, mismatched `metaSize`, out-of-range restart
+  offsets, varint key/suffix lengths exceeding remaining stream bytes,
+  `sharedLen > len(prevKey)`, or out-of-range `fileIdx` fails closed with
+  `ErrCorruptedNode`.
 
 The `system_pager_leaves` required feature is a fresh-store choice. New relaxed,
 unclustered MongoDB gateway stores with the ordinary BSON default select it.
