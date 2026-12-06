@@ -373,4 +373,27 @@ func TestLakehouse_IdempotentRerunPreTopKFilterAndStableCandleUpsert(t *testing.
 			t.Fatalf("expected only ETH-USD matches, got %+v", m)
 		}
 	}
+
+	// (d) Out-of-order / late ticks in the same minute must preserve chronological Open/Close.
+	lateMinute := t0.Add(20 * time.Minute)
+	laterTick := Tick{ProductID: "SOL-USD", Price: 155.0, Size: 2.0, TimeNS: lateMinute.Add(50 * time.Second).UnixNano()}
+	earlierTick := Tick{ProductID: "SOL-USD", Price: 145.0, Size: 3.0, TimeNS: lateMinute.Add(10 * time.Second).UnixNano()}
+	middleTick := Tick{ProductID: "SOL-USD", Price: 160.0, Size: 1.0, TimeNS: lateMinute.Add(30 * time.Second).UnixNano()}
+	if _, err := lh2.IngestTickBatch([]Tick{laterTick}); err != nil {
+		t.Fatalf("IngestTickBatch laterTick: %v", err)
+	}
+	if _, err := lh2.IngestTickBatch([]Tick{earlierTick, middleTick}); err != nil {
+		t.Fatalf("IngestTickBatch earlier+middle ticks: %v", err)
+	}
+	solCandles, err := lh2.ListCandles("SOL-USD")
+	if err != nil {
+		t.Fatalf("ListCandles SOL-USD: %v", err)
+	}
+	if len(solCandles) != 1 {
+		t.Fatalf("expected 1 SOL-USD candle, got %d", len(solCandles))
+	}
+	sc := solCandles[0]
+	if sc.Open != 145.0 || sc.Close != 155.0 || sc.High != 160.0 || sc.Low != 145.0 || sc.Ticks != 3 || sc.Volume != 6.0 {
+		t.Fatalf("out-of-order candle OHLCV mismatch: got %+v, want Open=145 Close=155 High=160 Low=145 Ticks=3 Volume=6", sc)
+	}
 }

@@ -1121,6 +1121,90 @@ func TestPublishIncrementalSnapshot_OOfDelta(t *testing.T) {
 	}
 }
 
+func TestPublishIncrementalSnapshot_DestinationAndIdentityGuards(t *testing.T) {
+	ctx := context.Background()
+	fsBackend, err := objstore.NewFSBackend(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewFSBackend: %v", err)
+	}
+
+	makeDB := func(dir string, seed byte) (*treedb.DB, map[string][]byte) {
+		opts := treedb.Options{
+			Dir:                        dir,
+			IndexOuterLeavesInValueLog: true,
+		}
+		opts.ValueLog.PointerThreshold = 64
+		d, err := treedb.Open(opts)
+		if err != nil {
+			t.Fatalf("Open %s: %v", dir, err)
+		}
+		want := make(map[string][]byte)
+		b := d.NewBatch()
+		for i := 0; i < 40; i++ {
+			k := fmt.Sprintf("guard-k-%04d", i)
+			v := bytes.Repeat([]byte{seed, byte(i)}, 256)
+			want[k] = v
+			if err := b.Set([]byte(k), v); err != nil {
+				t.Fatalf("Set: %v", err)
+			}
+		}
+		if err := b.WriteSync(); err != nil {
+			t.Fatalf("WriteSync: %v", err)
+		}
+		_ = b.Close()
+		if err := d.Checkpoint(); err != nil {
+			t.Fatalf("Checkpoint: %v", err)
+		}
+		return d, want
+	}
+
+	// 1. Cross-prefix destination provenance guard: publishing to empty prefix-b
+	// with prev from prefix-a must NOT skip uploading objects to prefix-b.
+	dirA := t.TempDir()
+	dbA, wantA := makeDB(dirA, 'A')
+	defer func() { _ = dbA.Close() }()
+
+	mA, err := objstore.PublishSnapshot(ctx, dbA, dirA, fsBackend, "prefix-a", objstore.PublishOptions{SnapshotID: "snap-a"})
+	if err != nil {
+		t.Fatalf("PublishSnapshot prefix-a: %v", err)
+	}
+	if _, err := objstore.PublishIncrementalSnapshot(ctx, dbA, dirA, fsBackend, "prefix-b", mA, objstore.PublishOptions{SnapshotID: "snap-b"}); err != nil {
+		t.Fatalf("PublishIncrementalSnapshot prefix-b with prev=mA: %v", err)
+	}
+	hB, err := objstore.OpenRemoteSnapshot(ctx, t.TempDir(), fsBackend, "prefix-b", objstore.OpenOptions{})
+	if err != nil {
+		t.Fatalf("OpenRemoteSnapshot prefix-b: %v", err)
+	}
+	defer func() { _ = hB.Close() }()
+	for k, wantVal := range wantA {
+		got, err := hB.DB.Get([]byte(k))
+		if err != nil || !bytes.Equal(got, wantVal) {
+			t.Fatalf("prefix-b Get(%s) mismatch: err=%v", k, err)
+		}
+	}
+
+	// 2. File identity guard: rebuilding a fresh DB with identical-size segments
+	// at the same relative paths must NOT reuse stale hashes from mA.
+	dirRebuilt := t.TempDir()
+	dbRebuilt, wantRebuilt := makeDB(dirRebuilt, 'Z')
+	defer func() { _ = dbRebuilt.Close() }()
+
+	if _, err := objstore.PublishIncrementalSnapshot(ctx, dbRebuilt, dirRebuilt, fsBackend, "prefix-a", mA, objstore.PublishOptions{SnapshotID: "snap-rebuilt"}); err != nil {
+		t.Fatalf("PublishIncrementalSnapshot rebuilt DB: %v", err)
+	}
+	hRebuilt, err := objstore.OpenRemoteSnapshot(ctx, t.TempDir(), fsBackend, "prefix-a", objstore.OpenOptions{})
+	if err != nil {
+		t.Fatalf("OpenRemoteSnapshot rebuilt DB: %v", err)
+	}
+	defer func() { _ = hRebuilt.Close() }()
+	for k, wantVal := range wantRebuilt {
+		got, err := hRebuilt.DB.Get([]byte(k))
+		if err != nil || !bytes.Equal(got, wantVal) {
+			t.Fatalf("rebuilt DB Get(%s) mismatch: got=%x want=%x err=%v", k, got[:min(8, len(got))], wantVal[:min(8, len(wantVal))], err)
+		}
+	}
+}
+
 func TestReadonlyPackageDoesNotImportObjstore(t *testing.T) {
 	readonlyDir, err := filepath.Abs(filepath.Join("..", "readonly"))
 	if err != nil {

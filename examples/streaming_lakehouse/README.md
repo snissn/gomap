@@ -35,7 +35,8 @@ go run ./examples/streaming_lakehouse \
   --open-remote
 ```
 
-Or publish to an HTTP/S3-compatible endpoint:
+Or publish to an HTTP endpoint that accepts unauthenticated `PUT`/`GET` (for
+example a local object-store gateway or signing proxy):
 
 ```sh
 go run ./examples/streaming_lakehouse \
@@ -45,6 +46,11 @@ go run ./examples/streaming_lakehouse \
   --publish-prefix btc-prod \
   --open-remote
 ```
+
+> Note: `--publish-url` constructs `objstore.NewHTTPBackend` without custom
+> headers or AWS SigV4 signing. To publish against an authenticated S3/R2/GCS
+> bucket, configure `objstore.NewHTTPBackend` in Go with a custom
+> `http.RoundTripper` or static auth headers.
 
 Run the end-to-end test suite:
 

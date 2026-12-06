@@ -40,6 +40,8 @@ type Candle struct {
 	Close       float64 `json:"close"`
 	Volume      float64 `json:"volume"`
 	Ticks       int64   `json:"ticks"`
+	OpenTimeNS  int64   `json:"open_time_ns,omitempty"`
+	CloseTimeNS int64   `json:"close_time_ns,omitempty"`
 }
 
 // LedgerEntry records an idempotent balance change.
@@ -334,7 +336,11 @@ func (l *Lakehouse) IngestTickBatch(ticks []Tick) ([]Candle, error) {
 		bk := candleBucketKey{product: t.ProductID, minuteStart: minuteStart}
 		c, ok := candlesByBucket[bk]
 		if !ok {
-			if existing, err := l.ingestDB.Get(candleKey(t.ProductID, minuteStart)); err == nil && len(existing) > 0 {
+			existing, err := l.ingestDB.Get(candleKey(t.ProductID, minuteStart))
+			if err != nil {
+				return nil, fmt.Errorf("read candle %s/%d: %w", t.ProductID, minuteStart, err)
+			}
+			if len(existing) > 0 {
 				if err := json.Unmarshal(existing, &c); err != nil {
 					return nil, err
 				}
@@ -351,15 +357,24 @@ func (l *Lakehouse) IngestTickBatch(ticks []Tick) ([]Candle, error) {
 				Close:       t.Price,
 				Volume:      t.Size,
 				Ticks:       1,
+				OpenTimeNS:  t.TimeNS,
+				CloseTimeNS: t.TimeNS,
 			}
 		} else if !alreadyArchived {
+			if c.OpenTimeNS == 0 || t.TimeNS < c.OpenTimeNS {
+				c.Open = t.Price
+				c.OpenTimeNS = t.TimeNS
+			}
+			if c.CloseTimeNS == 0 || t.TimeNS >= c.CloseTimeNS {
+				c.Close = t.Price
+				c.CloseTimeNS = t.TimeNS
+			}
 			if t.Price > c.High {
 				c.High = t.Price
 			}
 			if t.Price < c.Low {
 				c.Low = t.Price
 			}
-			c.Close = t.Price
 			c.Volume += t.Size
 			c.Ticks++
 		}
@@ -464,7 +479,11 @@ func (l *Lakehouse) PublishToObjstore(ctx context.Context, backend objstore.Back
 // idempotency key on ledgerDB (ProfileCommandWALDurable + WriteSync).
 func (l *Lakehouse) ApplyLedgerDelta(idempotencyKey, reason string, deltaUSD float64) (float64, bool, error) {
 	eKey := ledgerEntryKey(idempotencyKey)
-	if existing, err := l.ledgerDB.Get(eKey); err == nil && len(existing) > 0 {
+	existing, err := l.ledgerDB.Get(eKey)
+	if err != nil {
+		return 0, false, fmt.Errorf("check ledger entry %q: %w", idempotencyKey, err)
+	}
+	if len(existing) > 0 {
 		bal, err := l.GetBalanceUSD()
 		return bal, false, err
 	}
@@ -502,7 +521,10 @@ func (l *Lakehouse) ApplyLedgerDelta(idempotencyKey, reason string, deltaUSD flo
 // GetBalanceUSD returns the authoritative USD balance from ledgerDB.
 func (l *Lakehouse) GetBalanceUSD() (float64, error) {
 	b, err := l.ledgerDB.Get(ledgerBalanceKey("USD"))
-	if err != nil || len(b) == 0 {
+	if err != nil {
+		return 0, fmt.Errorf("read ledger balance: %w", err)
+	}
+	if len(b) == 0 {
 		return 0, nil
 	}
 	return strconv.ParseFloat(string(b), 64)
@@ -515,7 +537,10 @@ func (l *Lakehouse) GetLatestTick(product string) (Tick, error) {
 		return Tick{}, err
 	}
 	var t Tick
-	return t, json.Unmarshal(b, &t)
+	if err := json.Unmarshal(b, &t); err != nil {
+		return Tick{}, err
+	}
+	return t, nil
 }
 
 // ListCandles scans all 1-minute OHLCV candles for product from ingestDB.
@@ -833,7 +858,23 @@ func main() {
 	}
 
 	if backend != nil {
-		manifest, err := lh.PublishToObjstore(ctx, backend, *publishPrefix, nil, objstore.PublishOptions{})
+		var prevManifest *objstore.SnapshotManifest
+		manifestKey := objstore.DefaultManifestFileName
+		if cleanPrefix := strings.Trim(*publishPrefix, "/"); cleanPrefix != "" {
+			manifestKey = cleanPrefix + "/" + objstore.DefaultManifestFileName
+		}
+		rawPrev, err := backend.Get(ctx, manifestKey)
+		if err == nil {
+			var pm objstore.SnapshotManifest
+			if unmarshalErr := json.Unmarshal(rawPrev, &pm); unmarshalErr != nil {
+				log.Fatalf("decode prior manifest %q: %v", manifestKey, unmarshalErr)
+			}
+			prevManifest = &pm
+		} else if !errors.Is(err, objstore.ErrNotFound) {
+			log.Fatalf("load prior manifest %q: %v", manifestKey, err)
+		}
+
+		manifest, err := lh.PublishToObjstore(ctx, backend, *publishPrefix, prevManifest, objstore.PublishOptions{})
 		if err != nil {
 			log.Fatalf("publish snapshot: %v", err)
 		}
