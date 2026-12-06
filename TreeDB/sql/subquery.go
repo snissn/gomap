@@ -871,6 +871,9 @@ func (ec *extendedExecCtx) evalSelect(stmt *SelectStmt, outer *outerScope) (*mem
 
 	// 9. DISTINCT.
 	if stmt.Distinct && len(projRows) > 1 {
+		if err := ec.budget.addBytes(int64(len(projRows)) * 56); err != nil {
+			return nil, err
+		}
 		seen := make(map[uint64][][]query.Value, len(projRows))
 		deduped := make([][]query.Value, 0, len(projRows))
 		for _, row := range projRows {
@@ -1424,6 +1427,14 @@ func (ec *extendedExecCtx) execMemJoin(
 	}
 
 	// Hash build on right table (skipping NULL join keys).
+	valSlotBytes := int64(unsafe.Sizeof(query.Value{}))
+	if nRight := int64(len(right.rows)); nRight > 0 {
+		// Reserve rightKeys (nRight * sizeof(Value)), matchedRight (nRight * 1B),
+		// and hashBuckets map + bucket slice baseline before allocating.
+		if err := ec.budget.addBytes(nRight*(valSlotBytes+1+40) + 64); err != nil {
+			return nil, err
+		}
+	}
 	rightKeys := make([]query.Value, len(right.rows))
 	hashBuckets := make(map[uint64][]int, len(right.rows))
 	for rIdx, rRow := range right.rows {
@@ -1431,12 +1442,25 @@ func (ec *extendedExecCtx) execMemJoin(
 		if err != nil {
 			return nil, err
 		}
+		if extra := estimateValueBytes(kv) - valSlotBytes; extra > 0 {
+			if err := ec.budget.addBytes(extra); err != nil {
+				return nil, err
+			}
+		}
 		rightKeys[rIdx] = kv
 		if kv.IsNullOrMissing() {
 			continue
 		}
 		h := query.HashValue(kv)
-		hashBuckets[h] = append(hashBuckets[h], rIdx)
+		prev := hashBuckets[h]
+		oldCap := cap(prev)
+		next := append(prev, rIdx)
+		if newCap := cap(next); newCap > oldCap && oldCap > 0 {
+			if err := ec.budget.addBytes(int64(newCap-oldCap) * 8); err != nil {
+				return nil, err
+			}
+		}
+		hashBuckets[h] = next
 	}
 
 	emitLeftUnmatched := j.Kind == query.JoinLeft || j.IsFull

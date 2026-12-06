@@ -3916,5 +3916,12 @@ func TestSQLDialect_CodexFinalRegressions(t *testing.T) {
 		if len(synVals) != 2 || synVals[0] != -1 || synVals[1] != -2 {
 			t.Fatalf("synthetic __grp_0 alias ORDER BY got %v, want [-1 -2]", synVals)
 		}
+
+		// Codex 4817871015: Hash-join build storage is charged against MaxMemoryBytes.
+		memDB170K := tdbsql.OpenDB(mgr, tdbsql.WithMaxMemoryBytes(170_000))
+		defer func() { _ = memDB170K.Close() }()
+		if _, err := memDB170K.Query(`WITH l AS (SELECT 1 AS id WHERE 1 = 0), r AS (SELECT id FROM cr3_win_mem) SELECT r.id FROM l INNER JOIN r ON l.id = r.id`); !errors.Is(err, query.ErrMemoryLimitExceeded) {
+			t.Fatalf("hash join build over 1000 rows under 170KB err=%v, want ErrMemoryLimitExceeded", err)
+		}
 	})
 }
