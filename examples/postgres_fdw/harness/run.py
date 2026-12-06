@@ -11,11 +11,12 @@ import sys
 import tempfile
 import time
 import traceback
+from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 
 base = Path(__file__).resolve().parents[1]
-from pg_support import Binary, Cluster, I64, PGError
+from pg_support import Binary, Cluster, Conn, I64, LibPQ, PGError
 
 
 def quant(samples, q):
@@ -35,6 +36,75 @@ def dir_bytes(root: Path) -> int:
             except FileNotFoundError:
                 pass
     return total
+
+
+def dir_bytes_excl_wal(root: Path) -> int:
+    total = 0
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = [d for d in dirnames if d != "wal"]
+        for fn in filenames:
+            try:
+                total += (Path(dirpath) / fn).stat().st_size
+            except FileNotFoundError:
+                pass
+    return total
+
+
+class PGWireServer:
+    def __init__(self, area, output, pgwire_bin, durability="durable", default_engine="row"):
+        self.area = Path(area)
+        self.db_dir = self.area / "pgwire_db"
+        self.output = Path(output)
+        self.pgwire_bin = str(pgwire_bin)
+        self.durability = durability
+        self.default_engine = default_engine
+        self.logs = open(self.output / "pgwire.log", "ab", 0)
+        self.proc = None
+        self.addr = None
+        self.port = None
+
+    def start(self):
+        self.proc = subprocess.Popen(
+            [
+                self.pgwire_bin,
+                "-network",
+                "tcp",
+                "-addr",
+                "127.0.0.1:0",
+                "-dir",
+                str(self.db_dir),
+                "-durability",
+                self.durability,
+                "-default-engine",
+                self.default_engine,
+            ],
+            stdout=subprocess.PIPE,
+            stderr=self.logs,
+        )
+        self.addr = self.proc.stdout.readline().decode().strip()
+        assert self.addr, (self.proc.poll(), "pgwire startup", self.output)
+        self.port = int(self.addr.rsplit(":", 1)[1])
+
+    def stop(self, kill=False):
+        if self.proc and self.proc.poll() is None:
+            self.proc.send_signal(signal.SIGKILL if kill else signal.SIGTERM)
+            self.proc.wait(timeout=55)
+        if self.logs and not self.logs.closed:
+            self.logs.close()
+
+
+class PGWireCluster:
+    """Cluster-compatible wrapper around a running treedb-pgwire server."""
+
+    def __init__(self, port):
+        self.port = int(port)
+        self.password = ""
+        self.pq = LibPQ()
+
+    @contextmanager
+    def connection(self):
+        with Conn(self.pq, self.port, self.password) as db:
+            yield db
 
 
 class Owner:
@@ -709,8 +779,9 @@ def seed(conn, table, rows, payload_bytes=128):
     assert conn.scalar("select count(*) from " + table) == str(rows).encode()
 
 
-def prep(wire, name, sql, arity):
-    r = wire.pq.PQprepare(wire.conn.raw, name.encode(), sql.encode(), arity, (C.c_uint * arity)(*([20] * arity)))
+def prep(wire, name, sql, arity, param_types=None):
+    oids = param_types if param_types is not None else [20] * arity
+    r = wire.pq.PQprepare(wire.conn.raw, name.encode(), sql.encode(), arity, (C.c_uint * arity)(*oids))
     try:
         wire.check(r, 1)
     finally:
@@ -730,6 +801,10 @@ def qplan(table, op, payload_bytes=128):
     if op in ["point", "hot"]:
         return f"select id,bucket,payload from {table} where id=$1", 1
     if op == "update":
+        if table == "pgwire_t":
+            # TreeDB/sql currently rejects `SET payload = payload` (*sql.IdentExpr),
+            # so bind the identical payload bytes as $2 (bytea, OID 17).
+            return f"update {table} set payload=$2 where id=$1", 2
         return f"update {table} set payload=payload where id=$1", 1
     if op.startswith("range"):
         return f"select id,bucket,payload from {table} where id>=$1 and id<$2 order by id", 2
@@ -738,6 +813,18 @@ def qplan(table, op, payload_bytes=128):
     if op == "secondary_keyonly":
         return f"select id,bucket from {table} where bucket=$1 and id>=$2 and id<$3 order by id", 3
     raise ValueError((table, op))
+
+
+def is_retryable_pg_conflict(err: PGError) -> bool:
+    msg = str(err).lower()
+    return "40001" in msg or "conflict" in msg or "serialization" in msg or "concurrent" in msg
+
+
+def encode_op_args(table, op, arity, k, range_rows, payload_bytes):
+    if op == "update" and table == "pgwire_t":
+        return (I64.pack(k), make_blob(k, payload_bytes))
+    bind = [k] if arity == 1 else [k, k + range_rows] if arity == 2 else [k % 128, k, k + 256]
+    return tuple(I64.pack(x) for x in bind)
 
 
 def cell(cluster, table, op, clients, rows, n, rep, payload_bytes=128):
@@ -749,14 +836,16 @@ def cell(cluster, table, op, clients, rows, n, rep, payload_bytes=128):
         with cluster.connection() as conn:
             wire = Binary(conn)
             sql, arity = qplan(table, op, payload_bytes)
-            prep(wire, "q", sql, arity)
+            param_types = [20, 17] if (op == "update" and table == "pgwire_t") else None
+            prep(wire, "q", sql, arity, param_types)
             rng = random.Random(23 + 17 * i + 71 * rep)
             ns = []
+            retries = 0
             range_rows = 128 if op == "range128" else 8
             for j in range(12):
                 kk = (j * 31 + i) % max(1, rows - 300)
-                bind = [kk] if arity == 1 else [kk, kk + range_rows] if arity == 2 else [kk % 128, kk, kk + 256]
-                rr, _ = wire.timed_execute("q", tuple(I64.pack(x) for x in bind))
+                encoded = encode_op_args(table, op, arity, kk, range_rows, payload_bytes)
+                rr, _ = wire.timed_execute("q", encoded)
                 try:
                     wire.check(rr, 1 if op == "update" else 2)
                 finally:
@@ -771,30 +860,38 @@ def cell(cluster, table, op, clients, rows, n, rep, payload_bytes=128):
                     if op == "update"
                     else rng.randrange(min(rows - 257, 32) if op == "hot" else rows - 257)
                 )
-                args = [k] if arity == 1 else [k, k + range_rows] if arity == 2 else [k % 128, k, k + 256]
-                r, d = wire.timed_execute("q", tuple(I64.pack(x) for x in args))
-                try:
-                    wire.check(r, 1 if op == "update" else 2)
-                    if op != "update":
-                        nr = wire.pq.PQntuples(r)
-                        want = 1 if arity == 1 else range_rows if arity == 2 else 2
-                        assert nr == want, (table, op, k, nr, want)
-                        if not j % 32:
-                            for x in (0, nr - 1):
-                                v = k + (x if arity == 2 else x * 128 if arity == 3 else 0)
-                                assert I64.unpack(wire.bytes_at(r, x, 0))[0] == v and I64.unpack(wire.bytes_at(r, x, 1))[0] == v % 128
-                                if op != "secondary_keyonly":
-                                    want_payload = echo_payload_bytes if table in ["sql_echo", "ipc_echo"] else make_blob(v, payload_bytes)
-                                    if table == "ipc_echo":
-                                        want_payload = b"a" * 128
-                                    assert wire.bytes_at(r, x, 2) == want_payload
-                    else:
-                        assert wire.pq.PQcmdTuples(r) == b"1"
-                finally:
-                    wire.pq.PQclear(r)
+                encoded = encode_op_args(table, op, arity, k, range_rows, payload_bytes)
+                while True:
+                    r, d = wire.timed_execute("q", encoded)
+                    try:
+                        try:
+                            wire.check(r, 1 if op == "update" else 2)
+                        except PGError as exc:
+                            if op == "update" and table == "pgwire_t" and is_retryable_pg_conflict(exc):
+                                retries += 1
+                                continue
+                            raise
+                        if op != "update":
+                            nr = wire.pq.PQntuples(r)
+                            want = 1 if arity == 1 else range_rows if arity == 2 else 2
+                            assert nr == want, (table, op, k, nr, want)
+                            if not j % 32:
+                                for x in (0, nr - 1):
+                                    v = k + (x if arity == 2 else x * 128 if arity == 3 else 0)
+                                    assert I64.unpack(wire.bytes_at(r, x, 0))[0] == v and I64.unpack(wire.bytes_at(r, x, 1))[0] == v % 128
+                                    if op != "secondary_keyonly":
+                                        want_payload = echo_payload_bytes if table in ["sql_echo", "ipc_echo"] else make_blob(v, payload_bytes)
+                                        if table == "ipc_echo":
+                                            want_payload = b"a" * 128
+                                        assert wire.bytes_at(r, x, 2) == want_payload
+                        else:
+                            assert wire.pq.PQcmdTuples(r) == b"1"
+                        break
+                    finally:
+                        wire.pq.PQclear(r)
                 ns.append(d)
             end = time.monotonic()
-            return t0, end, ns
+            return t0, end, ns, retries
 
     if clients == 1:
         ret = [lane(0)]
@@ -835,8 +932,9 @@ def cell(cluster, table, op, clients, rows, n, rep, payload_bytes=128):
             _, status = os.waitpid(pid, 0)
             assert status == 0, (pid, payload)
             ret.append(json.loads(payload))
-    ns = [v for _, _, times in ret for v in times]
-    emit(
+    ns = [v for _, _, times, _ in ret for v in times]
+    total_retries = sum(x[3] for x in ret)
+    rec = dict(
         op=op,
         table=table,
         clients=clients,
@@ -848,6 +946,11 @@ def cell(cluster, table, op, clients, rows, n, rep, payload_bytes=128):
         p95_us=quant(ns, 0.95),
         p99_us=quant(ns, 0.99),
     )
+    if table == "pgwire_t" or total_retries:
+        rec["retries"] = total_retries
+    if table == "pgwire_t":
+        rec["engine"] = "treedb_pgwire"
+    emit(**rec)
 
 
 def mixed_cell(cluster, table, rows, n, rep, payload_bytes=128):
@@ -858,13 +961,15 @@ def mixed_cell(cluster, table, rows, n, rep, payload_bytes=128):
         is_writer = i == 0
         with cluster.connection() as conn:
             wire = Binary(conn)
-            sql, arity = qplan(table, "update" if is_writer else "range128", payload_bytes)
-            prep(wire, "q", sql, arity)
+            op_name = "update" if is_writer else "range128"
+            sql, arity = qplan(table, op_name, payload_bytes)
+            param_types = [20, 17] if (is_writer and table == "pgwire_t") else None
+            prep(wire, "q", sql, arity, param_types)
             rng = random.Random(101 + 19 * i + 73 * rep)
             for j in range(8):
                 kk = (j * 31 + i) % max(1, rows - 300)
-                bind = [kk] if is_writer else [kk, kk + 128]
-                rr, _ = wire.timed_execute("q", tuple(I64.pack(x) for x in bind))
+                encoded = encode_op_args(table, op_name, arity, kk, 128, payload_bytes)
+                rr, _ = wire.timed_execute("q", encoded)
                 try:
                     wire.check(rr, 1 if is_writer else 2)
                 finally:
@@ -873,18 +978,27 @@ def mixed_cell(cluster, table, rows, n, rep, payload_bytes=128):
             assert os.read(rd, 1) == b"G"
             t0 = time.monotonic()
             ns = []
+            retries = 0
             iters = max(10, n // 2) if is_writer else n
             for _ in range(iters):
                 k = rng.randrange(rows - 257)
-                args = [k] if is_writer else [k, k + 128]
-                r, d = wire.timed_execute("q", tuple(I64.pack(x) for x in args))
-                try:
-                    wire.check(r, 1 if is_writer else 2)
-                finally:
-                    wire.pq.PQclear(r)
+                encoded = encode_op_args(table, op_name, arity, k, 128, payload_bytes)
+                while True:
+                    r, d = wire.timed_execute("q", encoded)
+                    try:
+                        try:
+                            wire.check(r, 1 if is_writer else 2)
+                        except PGError as exc:
+                            if is_writer and table == "pgwire_t" and is_retryable_pg_conflict(exc):
+                                retries += 1
+                                continue
+                            raise
+                        break
+                    finally:
+                        wire.pq.PQclear(r)
                 ns.append(d)
             end = time.monotonic()
-            return is_writer, t0, end, ns
+            return is_writer, t0, end, ns, retries
 
     pipes = []
     for i in range(clients):
@@ -922,10 +1036,11 @@ def mixed_cell(cluster, table, rows, n, rep, payload_bytes=128):
         _, status = os.waitpid(pid, 0)
         assert status == 0, (pid, payload)
         ret.append(json.loads(payload))
-    w_ns = [v for is_w, _, _, times in ret if is_w for v in times]
-    r_ns = [v for is_w, _, _, times in ret if not is_w for v in times]
+    w_ns = [v for is_w, _, _, times, _ in ret if is_w for v in times]
+    r_ns = [v for is_w, _, _, times, _ in ret if not is_w for v in times]
+    total_retries = sum(x[4] for x in ret)
     wall = max(x[2] for x in ret) - min(x[1] for x in ret)
-    emit(
+    rec = dict(
         op="mixed_rw",
         table=table,
         clients=clients,
@@ -936,6 +1051,11 @@ def mixed_cell(cluster, table, rows, n, rep, payload_bytes=128):
         read_p50_us=quant(r_ns, 0.5),
         write_p50_us=quant(w_ns, 0.5),
     )
+    if table == "pgwire_t" or total_retries:
+        rec["retries"] = total_retries
+    if table == "pgwire_t":
+        rec["engine"] = "treedb_pgwire"
+    emit(**rec)
 
 
 def crash(cluster, owner, output):
@@ -1034,6 +1154,33 @@ def edge(cluster, own, output):
         c.query("delete from ipc_t where id>=-56 and id<=-55")
 
 
+def run_native_sql_bench(native_bin, rows, iterations, reps, payload_bytes, mixed):
+    cmd = [
+        str(native_bin),
+        "-rows",
+        str(rows),
+        "-iterations",
+        str(iterations),
+        "-reps",
+        str(reps),
+        "-payload-bytes",
+        str(payload_bytes),
+        f"-mixed={'true' if mixed else 'false'}",
+    ]
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=sys.stderr, text=True)
+    assert proc.stdout is not None
+    for line in proc.stdout:
+        line = line.strip()
+        if not line:
+            continue
+        # Validate JSONL before forwarding into the unified stream.
+        json.loads(line)
+        print(line, flush=True)
+    rc = proc.wait()
+    if rc != 0:
+        raise RuntimeError(f"native_sql_bench exited with status {rc}")
+
+
 if __name__ == "__main__":
     pa = argparse.ArgumentParser()
     pa.add_argument("--rows", type=int, default=120000)
@@ -1044,11 +1191,17 @@ if __name__ == "__main__":
     pa.add_argument("--output", required=True)
     pa.add_argument("--pg-prefix", default=str(base / "pg"))
     pa.add_argument("--owner-bin", default=str(base / "owner"))
+    pa.add_argument("--include-pgwire", action="store_true")
+    pa.add_argument("--pgwire-bin", default=None)
+    pa.add_argument("--pgwire-durability", choices=["durable", "relaxed", "fast"], default="durable")
+    pa.add_argument("--native-sql-bin", default=None)
     pa.add_argument("--no-crashes", action="store_true")
     pa.add_argument("--no-direct", action="store_true", help=argparse.SUPPRESS)
     pa.add_argument("--baseline-compat", action="store_true")
     pa.add_argument("--mixed", action="store_true")
     a = pa.parse_args()
+
+    pgwire_bin = a.pgwire_bin or (str(base / "treedb-pgwire") if a.include_pgwire else None)
 
     out = Path(a.output).resolve()
     out.mkdir(parents=True, exist_ok=True)
@@ -1064,6 +1217,12 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory(dir=out, prefix="owner-") as td:
         own = Owner(td, a.network, out, a.owner_bin)
         own.start()
+        pgwire_srv = None
+        pgwire_cluster = None
+        if pgwire_bin:
+            pgwire_srv = PGWireServer(td, out, pgwire_bin, durability=a.pgwire_durability, default_engine="row")
+            pgwire_srv.start()
+            pgwire_cluster = PGWireCluster(pgwire_srv.port)
         try:
             with Cluster(args, "ipc") as cluster:
                 with cluster.connection() as c:
@@ -1073,17 +1232,39 @@ if __name__ == "__main__":
                     c.query("CREATE SERVER svc FOREIGN DATA WRAPPER treedb_ipc")
                     for tbl, store in [("ipc_t", "bench"), ("ipc_echo", "echo")]:
                         c.query(f"CREATE FOREIGN TABLE {tbl} ({schema}) SERVER svc OPTIONS (store '{store}')")
+                if pgwire_cluster is not None:
+                    with pgwire_cluster.connection() as c:
+                        c.query("CREATE TABLE pgwire_t (id bigint NOT NULL PRIMARY KEY, bucket bigint NOT NULL, payload bytea NOT NULL)")
+                        c.query("CREATE INDEX idx_bucket ON pgwire_t (bucket, id)")
                 correctness(cluster, own, check_v2=not a.baseline_compat)
                 probe(cluster, a.network)
                 for t in ("heap_t", "ipc_t"):
                     with cluster.connection() as c:
                         seed(c, t, a.rows, a.payload_bytes)
                 emit(op="disk_footprint", table="ipc_t", rows=a.rows, payload_bytes=a.payload_bytes, bytes=dir_bytes(Path(td) / "db"))
+                if pgwire_cluster is not None:
+                    with pgwire_cluster.connection() as c:
+                        seed(c, "pgwire_t", a.rows, a.payload_bytes)
+                    pgw_raw = dir_bytes(pgwire_srv.db_dir)
+                    pgw_excl = dir_bytes_excl_wal(pgwire_srv.db_dir)
+                    emit(
+                        op="disk_footprint",
+                        table="pgwire_t",
+                        engine="treedb_pgwire",
+                        rows=a.rows,
+                        payload_bytes=a.payload_bytes,
+                        bytes=pgw_raw,
+                        disk_mib=round(pgw_raw / (1024 * 1024), 2),
+                        wal_excluded_bytes=pgw_excl,
+                        wal_excluded_disk_mib=round(pgw_excl / (1024 * 1024), 2),
+                    )
                 ops = ["point", "hot", "range8", "range128", "secondary", "secondary_keyonly", "update"]
                 for r in range(a.reps):
                     for clients in [1, 4]:
                         for op in ops:
                             ts = ["heap_t", "ipc_t"]
+                            if pgwire_cluster is not None:
+                                ts.append("pgwire_t")
                             if op == "point":
                                 ts += ["sql_echo", "ipc_echo"]
                             elif op in ("range8", "range128", "secondary", "secondary_keyonly") and a.payload_bytes == 128:
@@ -1094,12 +1275,24 @@ if __name__ == "__main__":
                                 ts.reverse()
                             for t in ts:
                                 n = max(10, a.iterations // (4 if op.startswith("range") or op.startswith("secondary") else 6 if op == "update" else 1))
-                                cell(cluster, t, op, clients, a.rows, n, r, a.payload_bytes)
+                                target_cluster = pgwire_cluster if t == "pgwire_t" else cluster
+                                cell(target_cluster, t, op, clients, a.rows, n, r, a.payload_bytes)
                     if a.mixed:
-                        for t in (["ipc_t", "heap_t"] if r % 2 else ["heap_t", "ipc_t"]):
-                            mixed_cell(cluster, t, a.rows, max(20, a.iterations // 4), r, a.payload_bytes)
+                        mixed_tables = ["heap_t", "ipc_t"]
+                        if pgwire_cluster is not None:
+                            mixed_tables.append("pgwire_t")
+                        if r % 2:
+                            mixed_tables.reverse()
+                        for t in mixed_tables:
+                            target_cluster = pgwire_cluster if t == "pgwire_t" else cluster
+                            mixed_cell(target_cluster, t, a.rows, max(20, a.iterations // 4), r, a.payload_bytes)
                 if not a.no_crashes:
                     crash(cluster, own, out)
                     edge(cluster, own, out)
         finally:
+            if pgwire_srv is not None:
+                pgwire_srv.stop()
             own.stop()
+
+    if a.native_sql_bin:
+        run_native_sql_bench(a.native_sql_bin, a.rows, a.iterations, a.reps, a.payload_bytes, a.mixed)
