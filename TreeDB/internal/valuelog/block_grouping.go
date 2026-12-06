@@ -3,7 +3,7 @@ package valuelog
 import "math"
 
 const (
-	defaultBlockTargetCompressedBytes = 4096
+	defaultBlockTargetCompressedBytes = 16384
 	minBlockTargetCompressedBytes     = 256
 	maxBlockTargetCompressedBytes     = 1 << 20
 )

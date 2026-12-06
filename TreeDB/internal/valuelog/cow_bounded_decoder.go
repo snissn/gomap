@@ -342,6 +342,17 @@ func (d *COWBoundedDecoder) Decode(frame FrameHeader, payload, dst []byte) ([]by
 	if frame.Version != FrameVersion || frame.Flags != FrameFlagCompressed || frame.K == 0 || uint64(len(dst)) > d.rawCap || frame.DictID != 0 && frame.Reserved != 0 {
 		return nil, ErrCorrupt
 	}
+	if BlockCodec(frame.Reserved) == BlockCodecZSTDByteSplit4 {
+		need := len(dst)
+		out, err := decodeByteSplit4Payload(payload, uint32(need), dst[:need:need])
+		if err != nil {
+			return nil, err
+		}
+		if len(out) != need || (need > 0 && unsafe.SliceData(out) != unsafe.SliceData(dst)) {
+			return nil, ErrCorrupt
+		}
+		return out, nil
+	}
 	if BlockCodec(frame.Reserved) != BlockCodecNone && BlockCodec(frame.Reserved) != BlockCodecZSTD {
 		return nil, ErrCOWReadUnsupported
 	}

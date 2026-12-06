@@ -208,7 +208,7 @@ func cowShapeCore(header, prefix []byte, n uint32, ptr page.ValuePtr, limits COW
 		s.frame = FrameHeader{Version: prefix[0], Flags: prefix[1], K: prefix[2], Reserved: prefix[3], DictID: binary.LittleEndian.Uint64(prefix[4:12])}
 		s.DictID, s.Compressed = s.frame.DictID, s.frame.Flags&FrameFlagCompressed != 0
 		if s.frame.Reserved != 0 {
-			if !s.Compressed || s.DictID != 0 || BlockCodec(s.frame.Reserved) > BlockCodecZSTD {
+			if !s.Compressed || s.DictID != 0 || BlockCodec(s.frame.Reserved) > BlockCodecZSTDByteSplit4 {
 				return COWRecordShape{}, ErrCOWReadUnsupported
 			}
 			s.Codec = BlockCodec(s.frame.Reserved)
@@ -1312,6 +1312,8 @@ func (d *COWDecoder) Decode(frame FrameHeader, payload, dst []byte) ([]byte, err
 	switch BlockCodec(frame.Reserved) {
 	case BlockCodecNone, BlockCodecZSTD:
 		out, err = d.decoder.DecodeAll(payload, dst[:0])
+	case BlockCodecZSTDByteSplit4:
+		out, err = decodeByteSplit4PayloadWithDecoder(d.decoder, payload, uint32(need), dst)
 	case BlockCodecSnappy:
 		var n int
 		n, err = s2.DecodedLen(payload)
