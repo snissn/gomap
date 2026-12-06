@@ -35,6 +35,31 @@ func raftChaosSubtestTimeout() time.Duration {
 	return 45 * time.Second
 }
 
+// chaosRaftConfig returns a HashiCorp Raft configuration with enough
+// coordination headroom for synchronous raftboltdb fsyncs on CI runners
+// (especially Windows NTFS, where FlushFileBuffers can exceed 40-60ms and
+// trigger infinite election/lease-stepdown livelocks under overly tight
+// timeouts).
+func chaosRaftConfig(id raftcluster.NodeID, trailingLogs uint64) *hraft.Config {
+	cfg := hraft.DefaultConfig()
+	cfg.LocalID = hraft.ServerID(id)
+	if runtime.GOOS == "windows" {
+		cfg.HeartbeatTimeout = 2 * time.Second
+		cfg.ElectionTimeout = 2 * time.Second
+		cfg.LeaderLeaseTimeout = 1 * time.Second
+	} else {
+		cfg.HeartbeatTimeout = 1 * time.Second
+		cfg.ElectionTimeout = 1 * time.Second
+		cfg.LeaderLeaseTimeout = 500 * time.Millisecond
+	}
+	cfg.CommitTimeout = 10 * time.Millisecond
+	if trailingLogs > 0 {
+		cfg.TrailingLogs = trailingLogs
+	}
+	cfg.LogOutput = io.Discard
+	return cfg
+}
+
 func chaosInsertEntryV1(collection string, catalogVersion uint64, docID, payload string) ([]byte, error) {
 	sections := []iwire.Section{
 		{ID: iwire.SectionCommandHeader, Bytes: iwire.AppendCommandHeader(nil, iwire.CommandHeader{ID: iwire.CommandInsertBatch, Version: 1})},
@@ -124,14 +149,7 @@ func openChaosThreeNodeDataCluster(t *testing.T, groupID raftcluster.GroupID) *c
 			_ = database.Close()
 			t.Fatalf("raftfsm.Open %s: %v", id, err)
 		}
-		raftCfg := hraft.DefaultConfig()
-		raftCfg.LocalID = hraft.ServerID(id)
-		raftCfg.HeartbeatTimeout = 60 * time.Millisecond
-		raftCfg.ElectionTimeout = 60 * time.Millisecond
-		raftCfg.LeaderLeaseTimeout = 40 * time.Millisecond
-		raftCfg.CommitTimeout = 10 * time.Millisecond
-		raftCfg.TrailingLogs = 2
-		raftCfg.LogOutput = io.Discard
+		raftCfg := chaosRaftConfig(id, 2)
 		provider, err := raftcluster.OpenHashicorpRaftProvider(raftcluster.HashicorpRaftProviderOptions{
 			Cluster:      cfg,
 			Applier:      fsm,
@@ -482,13 +500,7 @@ func openChaosThreeNodeMetaCluster(t *testing.T) ([]*raftplacement.CatalogMetaAu
 	root := t.TempDir()
 	for i, id := range nodeIDs {
 		authorities[i] = raftplacement.NewCatalogMetaAuthorityV1()
-		metaRaftCfg := hraft.DefaultConfig()
-		metaRaftCfg.LocalID = hraft.ServerID(id)
-		metaRaftCfg.HeartbeatTimeout = 60 * time.Millisecond
-		metaRaftCfg.ElectionTimeout = 60 * time.Millisecond
-		metaRaftCfg.LeaderLeaseTimeout = 40 * time.Millisecond
-		metaRaftCfg.CommitTimeout = 10 * time.Millisecond
-		metaRaftCfg.LogOutput = io.Discard
+		metaRaftCfg := chaosRaftConfig(id, 0)
 		p, err := raftcluster.OpenCatalogMetaRaftProviderV1(raftcluster.CatalogMetaRaftProviderOptionsV1{
 			Cluster: raftcluster.Config{
 				Dir:      filepath.Join(root, string(id)),
@@ -568,7 +580,7 @@ func TestRaftFailoverSnapshotPITRChaos(t *testing.T) {
 						writerErrMu.Unlock()
 						return
 					}
-					attemptCtx, attemptCancel := context.WithTimeout(ctx, time.Second)
+					attemptCtx, attemptCancel := context.WithTimeout(ctx, 3*time.Second)
 					_, err = n.submitter.SubmitCommandEntryV1(attemptCtx, entry, raftentry.RequestMetadataV1{
 						RequestID: 100 + seq,
 						AckPolicy: iwire.AckRaftCommitted,
@@ -923,4 +935,15 @@ func TestRaftFailoverSnapshotPITRChaos(t *testing.T) {
 			t.Fatalf("Close restoreLatest: %v", err)
 		}
 	})
+}
+
+func TestChaosRaftConfigProvidesSchedulingHeadroom(t *testing.T) {
+	cfg := chaosRaftConfig("node-a", 2)
+	if cfg.HeartbeatTimeout < time.Second || cfg.ElectionTimeout < time.Second || cfg.LeaderLeaseTimeout < 500*time.Millisecond {
+		t.Fatalf("chaosRaftConfig timeouts too tight for durable boltdb fsyncs: heartbeat=%s election=%s lease=%s",
+			cfg.HeartbeatTimeout, cfg.ElectionTimeout, cfg.LeaderLeaseTimeout)
+	}
+	if cfg.TrailingLogs != 2 {
+		t.Fatalf("TrailingLogs=%d want 2", cfg.TrailingLogs)
+	}
 }
