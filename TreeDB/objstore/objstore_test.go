@@ -56,12 +56,36 @@ func assertNoLocalLogOrTCAFiles(t *testing.T, dir string) {
 
 type countingPutBackend struct {
 	objstore.Backend
-	puts atomic.Int64
+	puts  atomic.Int64
+	stats atomic.Int64
+	mu    sync.Mutex
+	putK  []string
+	statK []string
 }
 
 func (c *countingPutBackend) Put(ctx context.Context, key string, data []byte, contentType string) error {
 	c.puts.Add(1)
+	c.mu.Lock()
+	c.putK = append(c.putK, key)
+	c.mu.Unlock()
 	return c.Backend.Put(ctx, key, data, contentType)
+}
+
+func (c *countingPutBackend) Stat(ctx context.Context, key string) (objstore.ObjectMeta, error) {
+	c.stats.Add(1)
+	c.mu.Lock()
+	c.statK = append(c.statK, key)
+	c.mu.Unlock()
+	return c.Backend.Stat(ctx, key)
+}
+
+func (c *countingPutBackend) resetCounts() {
+	c.puts.Store(0)
+	c.stats.Store(0)
+	c.mu.Lock()
+	c.putK = nil
+	c.statK = nil
+	c.mu.Unlock()
 }
 
 func (c *countingPutBackend) GetRangeVerified(ctx context.Context, key string, offset, length, expectedSize int64, expectedETag string) (objstore.RangeResponse, error) {
@@ -952,6 +976,148 @@ func TestBlockCache_BlockSizeIsolationAcrossReaders(t *testing.T) {
 	}
 	if !bytes.Equal(got8Disk, payload[8:16]) {
 		t.Fatalf("BlockSize Disk cache aliasing: rd8 ReadAt(8) = %q, want %q", got8Disk, payload[8:16])
+	}
+}
+
+func TestPublishIncrementalSnapshot_OOfDelta(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("durable-root snapshot rebind requires POSIX durable rename and removal namespaces")
+	}
+
+	ctx := context.Background()
+	srcDir := t.TempDir()
+	opts := treedb.OptionsFor(treedb.ProfileDurable, srcDir)
+	opts.IndexOuterLeavesInValueLog = true
+	opts.ValueLog.PointerThreshold = 64
+
+	d, err := treedb.Open(opts)
+	if err != nil {
+		t.Fatalf("treedb.Open RW: %v", err)
+	}
+
+	want := make(map[string][]byte)
+	writeBatch := func(dbHandle *treedb.DB, prefix string, count int) {
+		b := dbHandle.NewBatch()
+		for i := 0; i < count; i++ {
+			k := fmt.Sprintf("%s-%04d", prefix, i)
+			v := []byte(fmt.Sprintf("payload-%s-%04d-%s", prefix, i, strings.Repeat("incremental-segment-data-", 40)))
+			want[k] = v
+			if err := b.Set([]byte(k), v); err != nil {
+				t.Fatalf("batch Set %s: %v", k, err)
+			}
+		}
+		if err := b.WriteSync(); err != nil {
+			t.Fatalf("batch WriteSync %s: %v", prefix, err)
+		}
+		if err := b.Close(); err != nil {
+			t.Fatalf("batch Close %s: %v", prefix, err)
+		}
+	}
+
+	writeBatch(d, "wave1", 120)
+
+	fsBackend, err := objstore.NewFSBackend(t.TempDir())
+	if err != nil {
+		_ = d.Close()
+		t.Fatalf("NewFSBackend: %v", err)
+	}
+	counting := &countingPutBackend{Backend: fsBackend}
+
+	m1, err := objstore.PublishSnapshot(ctx, d, srcDir, counting, "inc-test", objstore.PublishOptions{
+		SnapshotID: "snap-inc-1",
+		BlockSize:  16 << 10,
+	})
+	if err != nil {
+		_ = d.Close()
+		t.Fatalf("PublishSnapshot wave1: %v", err)
+	}
+	if len(m1.RemoteSegments) < 2 {
+		_ = d.Close()
+		t.Fatalf("expected >=2 remote segments after wave1, got %d", len(m1.RemoteSegments))
+	}
+	// Close and reopen so wave1 segments are sealed immutable files and wave2
+	// rotates into fresh segments.
+	if err := d.Close(); err != nil {
+		t.Fatalf("Close after wave1: %v", err)
+	}
+	d, err = treedb.Open(opts)
+	if err != nil {
+		t.Fatalf("reopen RW for wave2: %v", err)
+	}
+	defer func() { _ = d.Close() }()
+
+	// Write wave 2 to create newly sealed segments while wave1 segments remain unchanged.
+	writeBatch(d, "wave2", 120)
+	if err := d.Checkpoint(); err != nil {
+		t.Fatalf("Checkpoint after wave2: %v", err)
+	}
+
+	delta, err := objstore.SealedSegmentsSince(srcDir, m1)
+	if err != nil {
+		t.Fatalf("SealedSegmentsSince: %v", err)
+	}
+	if len(delta.UnchangedSegments) == 0 {
+		t.Fatalf("expected >=1 unchanged sealed segment from wave1, got 0 (new=%v)", delta.NewSegments)
+	}
+	if len(delta.NewSegments) == 0 {
+		t.Fatalf("expected >=1 new/grown segment after wave2, got 0")
+	}
+
+	unchangedKeys := make(map[string]struct{}, len(delta.UnchangedSegments))
+	for _, ref := range delta.UnchangedSegments {
+		unchangedKeys["inc-test/"+ref.ObjectKey] = struct{}{}
+	}
+
+	counting.resetCounts()
+	m2, err := objstore.PublishIncrementalSnapshot(ctx, d, srcDir, counting, "inc-test", m1, objstore.PublishOptions{
+		SnapshotID: "snap-inc-2",
+		BlockSize:  16 << 10,
+	})
+	if err != nil {
+		t.Fatalf("PublishIncrementalSnapshot wave2: %v", err)
+	}
+
+	// Verify 0 Put and 0 Stat calls touched any unchanged segment object key.
+	counting.mu.Lock()
+	putKeys := append([]string(nil), counting.putK...)
+	statKeys := append([]string(nil), counting.statK...)
+	counting.mu.Unlock()
+	for _, k := range putKeys {
+		if _, isUnchanged := unchangedKeys[k]; isUnchanged {
+			t.Fatalf("PublishIncrementalSnapshot re-uploaded unchanged segment %q", k)
+		}
+	}
+	for _, k := range statKeys {
+		if _, isUnchanged := unchangedKeys[k]; isUnchanged {
+			t.Fatalf("PublishIncrementalSnapshot called Stat on unchanged segment %q (expected O(delta) skip)", k)
+		}
+	}
+	// Exact PUT budget: len(delta.NewSegments) + len(delta.NewColumnAssets) + 3 (meta + versioned manifest + pointer manifest).
+	wantMaxPuts := int64(len(delta.NewSegments) + len(delta.NewColumnAssets) + 3)
+	if got := counting.puts.Load(); got > wantMaxPuts {
+		t.Fatalf("expected <= %d PUTs on incremental publish, got %d (puts=%v)", wantMaxPuts, got, putKeys)
+	}
+	if len(m2.RemoteSegments) < len(m1.RemoteSegments) {
+		t.Fatalf("m2 remote segments shrank: %d < %d", len(m2.RemoteSegments), len(m1.RemoteSegments))
+	}
+
+	// Open m2 in a clean directory with zero local .log/.tca files and verify ALL wave1 + wave2 keys.
+	localIdxDir := t.TempDir()
+	h, err := objstore.OpenRemoteSnapshot(ctx, localIdxDir, fsBackend, "inc-test", objstore.OpenOptions{})
+	if err != nil {
+		t.Fatalf("OpenRemoteSnapshot m2: %v", err)
+	}
+	defer func() { _ = h.Close() }()
+	assertNoLocalLogOrTCAFiles(t, localIdxDir)
+
+	for k, wantVal := range want {
+		gotVal, err := h.DB.Get([]byte(k))
+		if err != nil {
+			t.Fatalf("Get(%s) from m2: %v", k, err)
+		}
+		if !bytes.Equal(gotVal, wantVal) {
+			t.Fatalf("Get(%s) mismatch from m2", k)
+		}
 	}
 }
 

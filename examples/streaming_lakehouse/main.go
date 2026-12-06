@@ -1,0 +1,825 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"log"
+	"math"
+	"math/rand"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"time"
+
+	treedb "github.com/snissn/gomap/TreeDB"
+	"github.com/snissn/gomap/TreeDB/collections"
+	"github.com/snissn/gomap/TreeDB/db"
+	"github.com/snissn/gomap/TreeDB/objstore"
+)
+
+// Tick represents a single market price update (live or simulated).
+type Tick struct {
+	ProductID string  `json:"product_id"`
+	Price     float64 `json:"price"`
+	Size      float64 `json:"size"`
+	TimeNS    int64   `json:"time_ns"`
+}
+
+// Candle represents a 1-minute OHLCV bar.
+type Candle struct {
+	ProductID   string  `json:"product_id"`
+	MinuteStart int64   `json:"minute_start"`
+	Open        float64 `json:"open"`
+	High        float64 `json:"high"`
+	Low         float64 `json:"low"`
+	Close       float64 `json:"close"`
+	Volume      float64 `json:"volume"`
+	Ticks       int64   `json:"ticks"`
+}
+
+// LedgerEntry records an idempotent balance change.
+type LedgerEntry struct {
+	ID       string  `json:"id"`
+	Reason   string  `json:"reason"`
+	DeltaUSD float64 `json:"delta_usd"`
+	TimeNS   int64   `json:"time_ns"`
+}
+
+// PatternDoc stores a normalized return vector for similarity search.
+type PatternDoc struct {
+	ProductID   string    `json:"product_id"`
+	MinuteStart int64     `json:"minute_start"`
+	Returns     []float32 `json:"returns"`
+}
+
+// PatternMatch is one nearest-neighbor price-pattern match.
+type PatternMatch struct {
+	ProductID   string
+	MinuteStart int64
+	Distance    float32
+	Similarity  float32
+}
+
+// TicksColumnStoreConfig returns the TreeDB ColumnStoreConfig for raw ticks.
+func TicksColumnStoreConfig() *collections.ColumnStoreConfig {
+	return &collections.ColumnStoreConfig{
+		Enabled: true,
+		Columns: []collections.ColumnStoreColumn{
+			{Name: "product_id", Path: "product_id", ValueType: collections.ColumnStoreValueString, Dictionary: true},
+			{Name: "time_ns", Path: "time_ns", ValueType: collections.ColumnStoreValueInt64},
+			{Name: "price", Path: "price", ValueType: collections.ColumnStoreValueDouble},
+			{Name: "size", Path: "size", ValueType: collections.ColumnStoreValueDouble},
+		},
+		SortKey: []collections.ColumnSortKey{
+			{Column: "product_id"},
+			{Column: "time_ns"},
+		},
+	}
+}
+
+// CandlesColumnStoreConfig returns the TreeDB ColumnStoreConfig for 1-minute candles.
+func CandlesColumnStoreConfig() *collections.ColumnStoreConfig {
+	return &collections.ColumnStoreConfig{
+		Enabled: true,
+		Columns: []collections.ColumnStoreColumn{
+			{Name: "product_id", Path: "product_id", ValueType: collections.ColumnStoreValueString, Dictionary: true},
+			{Name: "minute_start", Path: "minute_start", ValueType: collections.ColumnStoreValueInt64},
+			{Name: "open", Path: "open", ValueType: collections.ColumnStoreValueDouble},
+			{Name: "high", Path: "high", ValueType: collections.ColumnStoreValueDouble},
+			{Name: "low", Path: "low", ValueType: collections.ColumnStoreValueDouble},
+			{Name: "close", Path: "close", ValueType: collections.ColumnStoreValueDouble},
+			{Name: "volume", Path: "volume", ValueType: collections.ColumnStoreValueDouble},
+			{Name: "ticks", Path: "ticks", ValueType: collections.ColumnStoreValueInt64},
+		},
+		SortKey: []collections.ColumnSortKey{
+			{Column: "product_id"},
+			{Column: "minute_start"},
+		},
+	}
+}
+
+// PatternsColumnStoreConfig returns the TreeDB ColumnStoreConfig for return-vector patterns.
+func PatternsColumnStoreConfig(dims int) *collections.ColumnStoreConfig {
+	return &collections.ColumnStoreConfig{
+		Enabled: true,
+		Columns: []collections.ColumnStoreColumn{
+			{Name: "product_id", Path: "product_id", ValueType: collections.ColumnStoreValueString, Dictionary: true},
+			{Name: "minute_start", Path: "minute_start", ValueType: collections.ColumnStoreValueInt64},
+			{
+				Name:       "returns",
+				Path:       "returns",
+				ValueType:  collections.ColumnStoreValueFloat32Vector,
+				VectorDims: dims,
+			},
+		},
+		SortKey: []collections.ColumnSortKey{
+			{Column: "product_id"},
+			{Column: "minute_start"},
+		},
+	}
+}
+
+// Lakehouse demonstrates a single-binary streaming lakehouse built on TreeDB:
+//
+//  1. ledgerDB (ProfileCommandWALDurable): strict ACID WAL + WriteSync for
+//     idempotent balance updates and hot latest-tick state.
+//  2. ingestDB (ProfileNoWALFast / ProfileCommandWALRelaxed +
+//     IndexOuterLeavesInValueLog + ValueLog.PointerThreshold=64): micro-batched
+//     stream archive sealed via Checkpoint() and published incrementally via
+//     TreeDB/objstore for zero-local-log replay.
+//  3. analyticsDB (TreeDB/collections ColumnStoreConfig): typed columnar
+//     collections ("ticks", "candles_1m", "patterns") populated via InsertBatch
+//     and queried via SearchVectorsExact.
+type Lakehouse struct {
+	baseDir        string
+	streamDir      string
+	ledgerDB       *treedb.DB
+	ingestDB       *treedb.DB
+	analyticsDB    *db.DB
+	analyticsClose func() error
+	colMgr         *collections.CollectionManager
+	ticksCol       *collections.Collection
+	candlesCol     *collections.Collection
+	patternsCol    *collections.Collection
+}
+
+// OpenLakehouse initializes all three TreeDB stores under baseDir.
+func OpenLakehouse(baseDir string, fastIngest bool) (*Lakehouse, error) {
+	// 1. Strict durable DB for ACID ledger + hot state.
+	ledgerOpts := treedb.OptionsFor(treedb.ProfileCommandWALDurable, filepath.Join(baseDir, "ledger"))
+	ledgerDB, err := treedb.Open(ledgerOpts)
+	if err != nil {
+		return nil, fmt.Errorf("open ledger db: %w", err)
+	}
+
+	// 2. High-throughput analytical/archive DB tuned for bulk ingest & object-store offload.
+	streamDir := filepath.Join(baseDir, "stream")
+	profile := treedb.ProfileCommandWALRelaxed
+	if fastIngest {
+		profile = treedb.ProfileNoWALFast
+	}
+	ingestOpts := treedb.OptionsFor(profile, streamDir)
+	ingestOpts.IndexOuterLeavesInValueLog = true
+	ingestOpts.ValueLog.PointerThreshold = 64
+
+	ingestDB, err := treedb.Open(ingestOpts)
+	if err != nil {
+		_ = ledgerDB.Close()
+		return nil, fmt.Errorf("open ingest db: %w", err)
+	}
+
+	// 3. TreeDB/collections ColumnStore backend for ticks, candles_1m, and float32 pattern vectors.
+	analyticsOpts := treedb.OptionsFor(treedb.ProfileDurable, filepath.Join(baseDir, "analytics"))
+	analyticsDB, analyticsClose, err := treedb.OpenBackend(analyticsOpts)
+	if err != nil {
+		_ = ingestDB.Close()
+		_ = ledgerDB.Close()
+		return nil, fmt.Errorf("open analytics backend: %w", err)
+	}
+
+	colMgr := collections.NewCollectionManager(analyticsDB)
+	ensureCol := func(name string, cfg *collections.ColumnStoreConfig) (*collections.Collection, error) {
+		col, err := colMgr.OpenCollection(name)
+		if err == nil {
+			return col, nil
+		}
+		if !errors.Is(err, collections.ErrCollectionNotFound) {
+			return nil, err
+		}
+		if _, err := colMgr.CreateCollection(&collections.CollectionMeta{
+			Name: name,
+			Options: collections.CollectionOptions{
+				DocumentFormat: collections.DocumentFormatJSON,
+				ColumnStore:    cfg,
+			},
+		}); err != nil {
+			return nil, err
+		}
+		return colMgr.OpenCollection(name)
+	}
+
+	ticksCol, err := ensureCol("ticks", TicksColumnStoreConfig())
+	if err != nil {
+		_ = colMgr.Close()
+		_ = analyticsClose()
+		_ = ingestDB.Close()
+		_ = ledgerDB.Close()
+		return nil, fmt.Errorf("init ticks collection: %w", err)
+	}
+	candlesCol, err := ensureCol("candles_1m", CandlesColumnStoreConfig())
+	if err != nil {
+		_ = colMgr.Close()
+		_ = analyticsClose()
+		_ = ingestDB.Close()
+		_ = ledgerDB.Close()
+		return nil, fmt.Errorf("init candles_1m collection: %w", err)
+	}
+	patternsCol, err := ensureCol("patterns", PatternsColumnStoreConfig(4))
+	if err != nil {
+		_ = colMgr.Close()
+		_ = analyticsClose()
+		_ = ingestDB.Close()
+		_ = ledgerDB.Close()
+		return nil, fmt.Errorf("init patterns collection: %w", err)
+	}
+
+	return &Lakehouse{
+		baseDir:        baseDir,
+		streamDir:      streamDir,
+		ledgerDB:       ledgerDB,
+		ingestDB:       ingestDB,
+		analyticsDB:    analyticsDB,
+		analyticsClose: analyticsClose,
+		colMgr:         colMgr,
+		ticksCol:       ticksCol,
+		candlesCol:     candlesCol,
+		patternsCol:    patternsCol,
+	}, nil
+}
+
+// Close checkpoints ingestDB and closes all stores cleanly.
+func (l *Lakehouse) Close() error {
+	if l == nil {
+		return nil
+	}
+	var errs error
+	if l.ingestDB != nil {
+		errs = errors.Join(errs, l.ingestDB.Checkpoint(), l.ingestDB.Close())
+		l.ingestDB = nil
+	}
+	if l.colMgr != nil {
+		errs = errors.Join(errs, l.colMgr.Close())
+		l.colMgr = nil
+	}
+	if l.analyticsClose != nil {
+		errs = errors.Join(errs, l.analyticsClose())
+		l.analyticsClose = nil
+	}
+	if l.ledgerDB != nil {
+		errs = errors.Join(errs, l.ledgerDB.Close())
+		l.ledgerDB = nil
+	}
+	return errs
+}
+
+func hotKey(product string) []byte { return []byte("hot/latest/" + product) }
+func rawKey(product string, timeNS int64) []byte {
+	return []byte(fmt.Sprintf("raw/%s/%020d", product, timeNS))
+}
+func candleKey(product string, minuteNS int64) []byte {
+	return []byte(fmt.Sprintf("candle/1m/%s/%020d", product, minuteNS))
+}
+func patternKey(product string, minuteNS int64) []byte {
+	return []byte(fmt.Sprintf("pattern/%s/%020d", product, minuteNS))
+}
+func ledgerEntryKey(id string) []byte    { return []byte("ledger/entry/" + id) }
+func ledgerBalanceKey(ccy string) []byte { return []byte("ledger/balance/" + ccy) }
+
+// IngestTickBatch folds 1-minute OHLCV candles in memory, writes raw ticks and
+// candles in a pre-sized ingestDB batch, updates hot state in ledgerDB, and
+// bulk-inserts into TreeDB/collections ColumnStore via InsertBatch.
+func (l *Lakehouse) IngestTickBatch(ticks []Tick) ([]Candle, error) {
+	if len(ticks) == 0 {
+		return nil, nil
+	}
+
+	type candleBucketKey struct {
+		product     string
+		minuteStart int64
+	}
+	candlesByBucket := make(map[candleBucketKey]Candle)
+	latestByProduct := make(map[string]Tick)
+
+	streamBatch := l.ingestDB.NewBatchWithSize(len(ticks) * 2)
+	defer func() { _ = streamBatch.Close() }()
+
+	tickIDs := make([][]byte, 0, len(ticks))
+	tickDocs := make([][]byte, 0, len(ticks))
+
+	for i, t := range ticks {
+		tickBytes, err := json.Marshal(t)
+		if err != nil {
+			return nil, err
+		}
+		if err := streamBatch.Set(rawKey(t.ProductID, t.TimeNS), tickBytes); err != nil {
+			return nil, err
+		}
+		tickIDs = append(tickIDs, []byte(fmt.Sprintf("%s-%020d-%04d", t.ProductID, t.TimeNS, i)))
+		tickDocs = append(tickDocs, tickBytes)
+		latestByProduct[t.ProductID] = t
+
+		minuteStart := (t.TimeNS / int64(time.Minute)) * int64(time.Minute)
+		bk := candleBucketKey{product: t.ProductID, minuteStart: minuteStart}
+		c, ok := candlesByBucket[bk]
+		if !ok {
+			if existing, err := l.ingestDB.Get(candleKey(t.ProductID, minuteStart)); err == nil && len(existing) > 0 {
+				if err := json.Unmarshal(existing, &c); err != nil {
+					return nil, err
+				}
+				ok = true
+			}
+		}
+		if !ok {
+			c = Candle{
+				ProductID:   t.ProductID,
+				MinuteStart: minuteStart,
+				Open:        t.Price,
+				High:        t.Price,
+				Low:         t.Price,
+				Close:       t.Price,
+				Volume:      t.Size,
+				Ticks:       1,
+			}
+		} else {
+			if t.Price > c.High {
+				c.High = t.Price
+			}
+			if t.Price < c.Low {
+				c.Low = t.Price
+			}
+			c.Close = t.Price
+			c.Volume += t.Size
+			c.Ticks++
+		}
+		candlesByBucket[bk] = c
+	}
+
+	updatedCandles := make([]Candle, 0, len(candlesByBucket))
+	candleIDs := make([][]byte, 0, len(candlesByBucket))
+	candleDocs := make([][]byte, 0, len(candlesByBucket))
+	for _, c := range candlesByBucket {
+		b, err := json.Marshal(c)
+		if err != nil {
+			return nil, err
+		}
+		if err := streamBatch.Set(candleKey(c.ProductID, c.MinuteStart), b); err != nil {
+			return nil, err
+		}
+		updatedCandles = append(updatedCandles, c)
+		candleIDs = append(candleIDs, []byte(fmt.Sprintf("%s-%020d-%06d", c.ProductID, c.MinuteStart, c.Ticks)))
+		candleDocs = append(candleDocs, b)
+	}
+
+	if err := streamBatch.Write(); err != nil {
+		return nil, fmt.Errorf("write stream batch: %w", err)
+	}
+
+	hotBatch := l.ledgerDB.NewBatchWithSize(len(latestByProduct))
+	defer func() { _ = hotBatch.Close() }()
+	for product, t := range latestByProduct {
+		b, err := json.Marshal(t)
+		if err != nil {
+			return nil, err
+		}
+		if err := hotBatch.Set(hotKey(product), b); err != nil {
+			return nil, err
+		}
+	}
+	if err := hotBatch.Write(); err != nil {
+		return nil, fmt.Errorf("write hot batch: %w", err)
+	}
+
+	if _, err := l.ticksCol.InsertBatch(tickIDs, tickDocs); err != nil {
+		return nil, fmt.Errorf("column store ticks InsertBatch: %w", err)
+	}
+	if _, err := l.candlesCol.InsertBatch(candleIDs, candleDocs); err != nil {
+		return nil, fmt.Errorf("column store candles_1m InsertBatch: %w", err)
+	}
+
+	return updatedCandles, nil
+}
+
+// SealForObjectStore runs an explicit Checkpoint on ingestDB so all buffered
+// writes become immutable value_vlog / leaf_vlog segments.
+func (l *Lakehouse) SealForObjectStore() error {
+	return l.ingestDB.Checkpoint()
+}
+
+// PublishToObjstore publishes the stream archive snapshot to backend using
+// objstore.PublishIncrementalSnapshot (non-blocking O(delta) post-Checkpoint).
+func (l *Lakehouse) PublishToObjstore(ctx context.Context, backend objstore.Backend, prefix string, prev *objstore.SnapshotManifest, opts objstore.PublishOptions) (*objstore.SnapshotManifest, error) {
+	return objstore.PublishIncrementalSnapshot(ctx, l.ingestDB, l.streamDir, backend, prefix, prev, opts)
+}
+
+// ApplyLedgerDelta applies a balance delta exactly once using a deterministic
+// idempotency key on ledgerDB (ProfileCommandWALDurable + WriteSync).
+func (l *Lakehouse) ApplyLedgerDelta(idempotencyKey, reason string, deltaUSD float64) (float64, bool, error) {
+	eKey := ledgerEntryKey(idempotencyKey)
+	if existing, err := l.ledgerDB.Get(eKey); err == nil && len(existing) > 0 {
+		bal, err := l.GetBalanceUSD()
+		return bal, false, err
+	}
+
+	currentBal, err := l.GetBalanceUSD()
+	if err != nil {
+		return 0, false, err
+	}
+	newBal := currentBal + deltaUSD
+
+	entryBytes, err := json.Marshal(LedgerEntry{
+		ID:       idempotencyKey,
+		Reason:   reason,
+		DeltaUSD: deltaUSD,
+		TimeNS:   time.Now().UnixNano(),
+	})
+	if err != nil {
+		return 0, false, err
+	}
+
+	batch := l.ledgerDB.NewBatchWithSize(2)
+	defer func() { _ = batch.Close() }()
+	if err := batch.Set(eKey, entryBytes); err != nil {
+		return 0, false, err
+	}
+	if err := batch.Set(ledgerBalanceKey("USD"), []byte(strconv.FormatFloat(newBal, 'f', 2, 64))); err != nil {
+		return 0, false, err
+	}
+	if err := batch.WriteSync(); err != nil {
+		return 0, false, err
+	}
+	return newBal, true, nil
+}
+
+// GetBalanceUSD returns the authoritative USD balance from ledgerDB.
+func (l *Lakehouse) GetBalanceUSD() (float64, error) {
+	b, err := l.ledgerDB.Get(ledgerBalanceKey("USD"))
+	if err != nil || len(b) == 0 {
+		return 0, nil
+	}
+	return strconv.ParseFloat(string(b), 64)
+}
+
+// GetLatestTick returns the latest hot tick for product from ledgerDB.
+func (l *Lakehouse) GetLatestTick(product string) (Tick, error) {
+	b, err := l.ledgerDB.Get(hotKey(product))
+	if err != nil {
+		return Tick{}, err
+	}
+	var t Tick
+	return t, json.Unmarshal(b, &t)
+}
+
+// ListCandles scans all 1-minute OHLCV candles for product from ingestDB.
+func (l *Lakehouse) ListCandles(product string) ([]Candle, error) {
+	it, err := l.ingestDB.Iterator([]byte("candle/1m/"+product+"/"), []byte("candle/1m/"+product+"/\xff"))
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = it.Close() }()
+
+	var out []Candle
+	for ; it.Valid(); it.Next() {
+		var c Candle
+		if err := json.Unmarshal(it.Value(), &c); err != nil {
+			return nil, err
+		}
+		out = append(out, c)
+	}
+	return out, it.Error()
+}
+
+// BuildPatternVectorsBatch computes window-bar normalized float32 return
+// vectors for all candles and bulk-inserts them into both ingestDB and the
+// TreeDB/collections "patterns" ColumnStore collection.
+func (l *Lakehouse) BuildPatternVectorsBatch(product string, window int) (int, error) {
+	candles, err := l.ListCandles(product)
+	if err != nil || len(candles) < window+1 {
+		return 0, err
+	}
+
+	count := len(candles) - window
+	batch := l.ingestDB.NewBatchWithSize(count)
+	defer func() { _ = batch.Close() }()
+
+	ids := make([][]byte, 0, count)
+	docs := make([][]byte, 0, count)
+	for end := window; end < len(candles); end++ {
+		returns := make([]float32, window)
+		for i := 0; i < window; i++ {
+			prev := candles[end-window+i].Close
+			curr := candles[end-window+i+1].Close
+			if prev > 0 {
+				returns[i] = float32((curr - prev) / prev)
+			}
+		}
+		doc := PatternDoc{
+			ProductID:   product,
+			MinuteStart: candles[end].MinuteStart,
+			Returns:     returns,
+		}
+		b, err := json.Marshal(doc)
+		if err != nil {
+			return 0, err
+		}
+		if err := batch.Set(patternKey(product, doc.MinuteStart), b); err != nil {
+			return 0, err
+		}
+		ids = append(ids, []byte(fmt.Sprintf("%s-%020d", product, doc.MinuteStart)))
+		docs = append(docs, b)
+	}
+	if err := batch.Write(); err != nil {
+		return 0, err
+	}
+	if len(docs) > 0 {
+		if _, err := l.patternsCol.InsertBatch(ids, docs); err != nil {
+			return 0, fmt.Errorf("column store patterns InsertBatch: %w", err)
+		}
+	}
+	return count, nil
+}
+
+// FindSimilarPatterns queries the "patterns" collection using
+// TreeDB/collections SearchVectorsExact with cosine distance.
+func (l *Lakehouse) FindSimilarPatterns(product string, query []float32, topK int) ([]PatternMatch, error) {
+	res, err := l.patternsCol.SearchVectorsExact(query, collections.VectorSearchOptions{
+		Field:  "returns",
+		Metric: collections.VectorMetricCosine,
+		TopK:   topK,
+	})
+	if err != nil {
+		return nil, err
+	}
+	out := make([]PatternMatch, 0, len(res))
+	for _, r := range res {
+		var doc PatternDoc
+		if err := json.Unmarshal(r.Document, &doc); err != nil {
+			return nil, err
+		}
+		if product != "" && doc.ProductID != product {
+			continue
+		}
+		out = append(out, PatternMatch{
+			ProductID:   doc.ProductID,
+			MinuteStart: doc.MinuteStart,
+			Distance:    r.Distance,
+			Similarity:  1 - r.Distance,
+		})
+	}
+	return out, nil
+}
+
+// ReplayRawTicksFromDB streams archived raw ticks chronologically from any
+// *treedb.DB (local ingestDB or zero-local-log objstore.OpenRemoteSnapshot).
+func ReplayRawTicksFromDB(d *treedb.DB, product string, speed float64, onTick func(Tick)) (int, error) {
+	it, err := d.Iterator([]byte("raw/"+product+"/"), []byte("raw/"+product+"/\xff"))
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = it.Close() }()
+
+	count := 0
+	var prevNS int64
+	for ; it.Valid(); it.Next() {
+		var t Tick
+		if err := json.Unmarshal(it.Value(), &t); err != nil {
+			return count, err
+		}
+		if prevNS > 0 && speed > 0 {
+			delta := time.Duration(float64(t.TimeNS-prevNS) / speed)
+			if delta > 0 && delta < 100*time.Millisecond {
+				time.Sleep(delta)
+			}
+		}
+		prevNS = t.TimeNS
+		if onTick != nil {
+			onTick(t)
+		}
+		count++
+	}
+	return count, it.Error()
+}
+
+// ReplayRawTicks streams archived raw ticks from the local ingestDB.
+func (l *Lakehouse) ReplayRawTicks(product string, speed float64, onTick func(Tick)) (int, error) {
+	return ReplayRawTicksFromDB(l.ingestDB, product, speed, onTick)
+}
+
+func fetchCoinbaseTick(client *http.Client, product string) (Tick, error) {
+	resp, err := client.Get(fmt.Sprintf("https://api.exchange.coinbase.com/products/%s/ticker", product))
+	if err != nil {
+		return Tick{}, err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	var p struct {
+		Price string `json:"price"`
+		Size  string `json:"size"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&p); err != nil {
+		return Tick{}, err
+	}
+	price, err := strconv.ParseFloat(p.Price, 64)
+	if err != nil {
+		return Tick{}, err
+	}
+	size, _ := strconv.ParseFloat(p.Size, 64)
+	return Tick{ProductID: product, Price: price, Size: size, TimeNS: time.Now().UnixNano()}, nil
+}
+
+func generateSimulatedTicks(product string, count int, start time.Time, startPrice float64, seed int64) []Tick {
+	rng := rand.New(rand.NewSource(seed))
+	price := startPrice
+	out := make([]Tick, 0, count)
+	for i := 0; i < count; i++ {
+		price += (rng.Float64() - 0.49) * 45.0
+		out = append(out, Tick{
+			ProductID: product,
+			Price:     math.Round(price*100) / 100,
+			Size:      math.Round((0.01+rng.Float64()*0.5)*10000) / 10000,
+			TimeNS:    start.Add(time.Duration(i) * time.Second).UnixNano(),
+		})
+	}
+	return out
+}
+
+func main() {
+	dbDir := flag.String("db", "./treedb-lakehouse-data", "Base TreeDB storage directory")
+	product := flag.String("product", "BTC-USD", "Trading pair")
+	live := flag.Bool("live", false, "Poll live Coinbase Exchange ticker")
+	ticks := flag.Int("ticks", 2000, "Total ticks to ingest")
+	batchSize := flag.Int("batch-size", 500, "Micro-batch size for fast ingestion")
+	fastIngest := flag.Bool("fast-ingest", true, "Use ProfileNoWALFast + explicit Checkpoint for stream ingest")
+	replay := flag.Bool("replay", false, "Replay archived raw ticks after ingestion")
+	speed := flag.Float64("speed", 60.0, "Replay speed multiplier")
+	publishDir := flag.String("publish-dir", "", "Local FSBackend directory to publish objstore snapshot")
+	publishURL := flag.String("publish-url", "", "Remote HTTPBackend base URL to publish objstore snapshot")
+	publishPrefix := flag.String("publish-prefix", "lakehouse", "Object-store key prefix")
+	openRemote := flag.Bool("open-remote", false, "Open published snapshot via objstore.OpenRemoteSnapshot (zero local .log/.tca) and replay ticks")
+	flag.Parse()
+
+	ctx := context.Background()
+
+	var backend objstore.Backend
+	switch {
+	case strings.TrimSpace(*publishDir) != "":
+		b, err := objstore.NewFSBackend(*publishDir)
+		if err != nil {
+			log.Fatalf("init FSBackend: %v", err)
+		}
+		backend = b
+	case strings.TrimSpace(*publishURL) != "":
+		backend = objstore.NewHTTPBackend(*publishURL, nil, nil)
+	}
+
+	if *openRemote && *ticks == 0 {
+		if backend == nil {
+			log.Fatal("--open-remote requires --publish-dir or --publish-url")
+		}
+		runRemoteReplay(ctx, backend, *publishPrefix, *product, *speed)
+		return
+	}
+
+	lh, err := OpenLakehouse(*dbDir, *fastIngest)
+	if err != nil {
+		log.Fatalf("open lakehouse: %v", err)
+	}
+	defer func() {
+		if err := lh.Close(); err != nil {
+			log.Printf("close lakehouse: %v", err)
+		}
+	}()
+
+	// 1. Idempotent seed on strict ProfileCommandWALDurable ledgerDB.
+	bal, applied, err := lh.ApplyLedgerDelta("seed-initial-100k", "Initial paper trading seed", 100000.00)
+	if err != nil {
+		log.Fatalf("seed ledger: %v", err)
+	}
+	fmt.Printf("[Ledger] Seed #1: applied=%v  balance=$%.2f\n", applied, bal)
+	bal, applied, err = lh.ApplyLedgerDelta("seed-initial-100k", "Duplicate seed retry", 100000.00)
+	if err != nil {
+		log.Fatalf("seed ledger retry: %v", err)
+	}
+	fmt.Printf("[Ledger] Seed #2: applied=%v  balance=$%.2f\n", applied, bal)
+
+	// 2. Micro-batched tick ingestion.
+	start := time.Now()
+	httpClient := &http.Client{Timeout: 5 * time.Second}
+	var allTicks []Tick
+	if !*live {
+		allTicks = generateSimulatedTicks(*product, *ticks, time.Now().Add(-30*time.Minute), 84250.00, 42)
+	}
+
+	buf := make([]Tick, 0, *batchSize)
+	for i := 0; i < *ticks; i++ {
+		var t Tick
+		if *live {
+			t, err = fetchCoinbaseTick(httpClient, *product)
+			if err != nil {
+				log.Printf("coinbase fetch error: %v", err)
+				continue
+			}
+			time.Sleep(time.Second)
+		} else {
+			t = allTicks[i]
+		}
+		buf = append(buf, t)
+
+		if len(buf) >= *batchSize || i == *ticks-1 {
+			if _, err := lh.IngestTickBatch(buf); err != nil {
+				log.Fatalf("ingest batch: %v", err)
+			}
+			last := buf[len(buf)-1]
+			tradeID := fmt.Sprintf("trade-%s-%d", *product, last.TimeNS)
+			if _, _, err := lh.ApplyLedgerDelta(tradeID, "Batch paper buy", -100.00); err != nil {
+				log.Fatalf("trade ledger: %v", err)
+			}
+			buf = buf[:0]
+		}
+	}
+
+	// 3. Build float32 pattern vectors and seal immutable segments via Checkpoint.
+	vecCount, err := lh.BuildPatternVectorsBatch(*product, 4)
+	if err != nil {
+		log.Fatalf("build patterns: %v", err)
+	}
+	if err := lh.SealForObjectStore(); err != nil {
+		log.Fatalf("seal checkpoint: %v", err)
+	}
+	elapsed := time.Since(start)
+
+	latest, _ := lh.GetLatestTick(*product)
+	candles, _ := lh.ListCandles(*product)
+	finalBal, _ := lh.GetBalanceUSD()
+
+	fmt.Printf("\n[Ingest]  %d ticks in %s (%.0f ticks/sec, batch=%d, fast=%v)\n",
+		*ticks, elapsed.Round(time.Millisecond), float64(*ticks)/elapsed.Seconds(), *batchSize, *fastIngest)
+	fmt.Printf("[Hot]     Latest %s: $%.2f\n", latest.ProductID, latest.Price)
+	fmt.Printf("[Candles] %d 1-minute OHLCV bars | %d float32 pattern vectors\n", len(candles), vecCount)
+	fmt.Printf("[Ledger]  Authoritative balance: $%.2f\n", finalBal)
+
+	matches, err := lh.FindSimilarPatterns(*product, []float32{0.001, -0.0005, 0.002, 0.0015}, 3)
+	if err != nil {
+		log.Fatalf("pattern search: %v", err)
+	}
+	fmt.Printf("[Pattern] Top %d similar windows (SearchVectorsExact):\n", len(matches))
+	for _, m := range matches {
+		fmt.Printf("          %s  cosine=%.4f\n", time.Unix(0, m.MinuteStart).UTC().Format(time.RFC3339), m.Similarity)
+	}
+
+	if backend != nil {
+		manifest, err := lh.PublishToObjstore(ctx, backend, *publishPrefix, nil, objstore.PublishOptions{})
+		if err != nil {
+			log.Fatalf("publish snapshot: %v", err)
+		}
+		fmt.Printf("\n[Publish] snapshot=%s  meta=%d B  remote_segments=%d\n",
+			manifest.SnapshotID, manifest.MetaBytes, len(manifest.RemoteSegments))
+	}
+
+	if *openRemote {
+		if backend == nil {
+			log.Fatal("--open-remote requires --publish-dir or --publish-url")
+		}
+		runRemoteReplay(ctx, backend, *publishPrefix, *product, *speed)
+	} else if *replay {
+		fmt.Printf("\n[Replay]  Replaying raw %s ticks at %.0fx...\n", *product, *speed)
+		var minP, maxP float64
+		n, err := lh.ReplayRawTicks(*product, *speed, func(t Tick) {
+			if minP == 0 || t.Price < minP {
+				minP = t.Price
+			}
+			if t.Price > maxP {
+				maxP = t.Price
+			}
+		})
+		if err != nil {
+			log.Fatalf("replay: %v", err)
+		}
+		fmt.Printf("[Replay]  Replayed %d ticks ($%.2f – $%.2f)\n", n, minP, maxP)
+	}
+}
+
+func runRemoteReplay(ctx context.Context, backend objstore.Backend, prefix, product string, speed float64) {
+	remoteIdxDir, err := os.MkdirTemp("", "treedb-lakehouse-remote-*")
+	if err != nil {
+		log.Fatalf("create remote index dir: %v", err)
+	}
+	defer func() { _ = os.RemoveAll(remoteIdxDir) }()
+
+	handle, err := objstore.OpenRemoteSnapshot(ctx, remoteIdxDir, backend, prefix, objstore.OpenOptions{
+		PrefetchBlocks: 1,
+	})
+	if err != nil {
+		log.Fatalf("open remote snapshot: %v", err)
+	}
+	defer func() { _ = handle.Close() }()
+
+	var minP, maxP float64
+	n, err := ReplayRawTicksFromDB(handle.DB, product, speed, func(t Tick) {
+		if minP == 0 || t.Price < minP {
+			minP = t.Price
+		}
+		if t.Price > maxP {
+			maxP = t.Price
+		}
+	})
+	if err != nil {
+		log.Fatalf("remote replay: %v", err)
+	}
+	st := handle.Stats()
+	fmt.Printf("\n[Remote]  Replayed %d %s ticks ($%.2f – $%.2f) with 0 local .log/.tca files (range_calls=%d, ram_hits=%d, bytes_read=%d)\n",
+		n, product, minP, maxP, st.RangeCalls, st.RAMHits, st.BytesRead)
+}

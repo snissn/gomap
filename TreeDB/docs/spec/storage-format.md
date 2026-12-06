@@ -5849,6 +5849,7 @@ Each `RemoteObjectRef` records:
    - Uploads each immutable `.log` and `.tca` object to `objects/<sha256[:2]>/<sha256>/<base>` with `Stat` + byte-size deduplication.
    - Uploads `snapshots/<snapshot_id>/meta.tar.zst`.
    - Publishes the immutable versioned manifest `snapshots/<snapshot_id>/manifest.json` **before** atomically updating the mutable pointer `manifest.json`.
+   - **Incremental publish (`PublishIncrementalSnapshot` / `SealedSegmentsSince`):** Accepts a prior `*Manifest` (`prev`), computes the `O(delta)` set of newly sealed or grown `.log`/`.tca` segments via `SealedSegmentsSince`, reuses unchanged immutable `ObjectMeta` entries from `prev` without re-hashing or re-uploading them, and publishes the new `meta.tar.zst` + immutable/pointer manifests in the same order.
 2. **Open (`OpenRemoteSnapshot` / `OpenRemoteBackend`):**
    - Fetches and validates `manifest.json`.
    - Checks the local validity marker `.objstore_valid.json` (`{"snapshot_id", "meta_sha256", "manifest_sha256"}`). Existing local index metadata is reused only when all three fields match.

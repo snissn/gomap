@@ -239,12 +239,122 @@ func validateSafeRelPath(rel string) (string, error) {
 	return cleaned, nil
 }
 
+// SealedSegmentDelta describes the O(delta) diff of immutable remote segments
+// and column assets in localDir relative to a previous SnapshotManifest.
+type SealedSegmentDelta struct {
+	// UnchangedSegments are segments whose relative path and exact byte length
+	// match prev.RemoteSegments and can be reused without re-hashing or re-uploading.
+	UnchangedSegments []RemoteObjectRef
+	// NewSegments are DB-relative slash paths of newly sealed or grown .log segments.
+	NewSegments []string
+	// UnchangedColumnAssets are .tca assets whose relative path and exact byte
+	// length match prev.RemoteColumnAssets and can be reused directly.
+	UnchangedColumnAssets []RemoteObjectRef
+	// NewColumnAssets are DB-relative slash paths of newly sealed or grown .tca assets.
+	NewColumnAssets []string
+}
+
+// SealedSegmentsSince inspects localDir using filesystem metadata only (no file
+// reads or SHA-256 hashing) and partitions remote .log and .tca files into
+// unchanged entries from prev versus newly sealed/grown paths that require
+// hashing and upload.
+func SealedSegmentsSince(localDir string, prev *SnapshotManifest) (SealedSegmentDelta, error) {
+	if strings.TrimSpace(localDir) == "" {
+		return SealedSegmentDelta{}, errors.New("objstore: localDir is empty")
+	}
+	prevSegByPath := make(map[string]RemoteObjectRef)
+	prevAssetByPath := make(map[string]RemoteObjectRef)
+	if prev != nil {
+		for _, ref := range prev.RemoteSegments {
+			if isValidSHA256Hex(ref.SHA256) && ref.ObjectKey != "" {
+				prevSegByPath[ref.Path] = ref
+			}
+		}
+		for _, ref := range prev.RemoteColumnAssets {
+			if isValidSHA256Hex(ref.SHA256) && ref.ObjectKey != "" {
+				prevAssetByPath[ref.Path] = ref
+			}
+		}
+	}
+
+	var delta SealedSegmentDelta
+	err := filepath.WalkDir(localDir, func(absPath string, entry fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if absPath == localDir {
+			return nil
+		}
+		rel, err := filepath.Rel(localDir, absPath)
+		if err != nil {
+			return err
+		}
+		relSlash := filepath.ToSlash(rel)
+		base := path.Base(relSlash)
+		if entry.IsDir() {
+			if relSlash == "wal" || strings.HasPrefix(relSlash, "wal/") {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if base == "LOCK" || base == "INIT.LOCK" || base == validityMarkerFileName || strings.HasSuffix(base, ".tmp") {
+			return nil
+		}
+		if !entry.Type().IsRegular() {
+			return nil
+		}
+
+		switch {
+		case isRemoteSegmentRelPath(relSlash):
+			info, err := entry.Info()
+			if err != nil {
+				return err
+			}
+			if prevRef, ok := prevSegByPath[relSlash]; ok && prevRef.Bytes == info.Size() {
+				delta.UnchangedSegments = append(delta.UnchangedSegments, prevRef)
+			} else {
+				delta.NewSegments = append(delta.NewSegments, relSlash)
+			}
+		case isRemoteColumnAssetRelPath(relSlash):
+			info, err := entry.Info()
+			if err != nil {
+				return err
+			}
+			if prevRef, ok := prevAssetByPath[relSlash]; ok && prevRef.Bytes == info.Size() {
+				delta.UnchangedColumnAssets = append(delta.UnchangedColumnAssets, prevRef)
+			} else {
+				delta.NewColumnAssets = append(delta.NewColumnAssets, relSlash)
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return SealedSegmentDelta{}, fmt.Errorf("objstore: scan sealed segments in %q: %w", localDir, err)
+	}
+
+	sort.Slice(delta.UnchangedSegments, func(i, j int) bool { return delta.UnchangedSegments[i].Path < delta.UnchangedSegments[j].Path })
+	sort.Strings(delta.NewSegments)
+	sort.Slice(delta.UnchangedColumnAssets, func(i, j int) bool { return delta.UnchangedColumnAssets[i].Path < delta.UnchangedColumnAssets[j].Path })
+	sort.Strings(delta.NewColumnAssets)
+	return delta, nil
+}
+
 // PublishSnapshot checkpoints d (when non-nil), packages the full non-.log /
 // non-.tca metadata tree of localDir into a deterministic .tar.zst archive,
 // uploads immutable value_vlog/*.log, leaf_vlog/*.log, and column_assets/**/*.tca
 // files under content-addressed object keys with Stat+size deduplication, and
 // atomically publishes snapshots/<snapID>/manifest.json followed by manifest.json.
 func PublishSnapshot(ctx context.Context, d *treedb.DB, localDir string, backend Backend, prefix string, opts PublishOptions) (*SnapshotManifest, error) {
+	return PublishIncrementalSnapshot(ctx, d, localDir, backend, prefix, nil, opts)
+}
+
+// PublishIncrementalSnapshot runs d.Checkpoint() (when d is non-nil) and then,
+// strictly outside Checkpoint()'s critical section, diffs localDir against prev
+// so unchanged immutable .log/.tca files (matching path and exact byte size)
+// reuse prev's recorded SHA-256 and ObjectKey in O(1) without re-hashing or
+// network I/O. Only newly sealed or grown segments/assets are hashed and
+// uploaded (O(delta)), followed by the new metadata archive and manifests.
+func PublishIncrementalSnapshot(ctx context.Context, d *treedb.DB, localDir string, backend Backend, prefix string, prev *SnapshotManifest, opts PublishOptions) (*SnapshotManifest, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -268,9 +378,25 @@ func PublishSnapshot(ctx context.Context, d *treedb.DB, localDir string, backend
 		blockSize = DefaultBlockSize
 	}
 
+	prevSegByPath := make(map[string]RemoteObjectRef)
+	prevAssetByPath := make(map[string]RemoteObjectRef)
+	if prev != nil {
+		for _, ref := range prev.RemoteSegments {
+			if isValidSHA256Hex(ref.SHA256) && ref.ObjectKey != "" {
+				prevSegByPath[ref.Path] = ref
+			}
+		}
+		for _, ref := range prev.RemoteColumnAssets {
+			if isValidSHA256Hex(ref.SHA256) && ref.ObjectKey != "" {
+				prevAssetByPath[ref.Path] = ref
+			}
+		}
+	}
+
 	type walkedFile struct {
 		relSlash string
 		absPath  string
+		size     int64
 	}
 	var (
 		metaFiles     []walkedFile
@@ -308,7 +434,11 @@ func PublishSnapshot(ctx context.Context, d *treedb.DB, localDir string, backend
 			return nil
 		}
 
-		wf := walkedFile{relSlash: relSlash, absPath: absPath}
+		info, err := entry.Info()
+		if err != nil {
+			return err
+		}
+		wf := walkedFile{relSlash: relSlash, absPath: absPath, size: info.Size()}
 		switch {
 		case isRemoteSegmentRelPath(relSlash):
 			segmentFiles = append(segmentFiles, wf)
@@ -342,6 +472,12 @@ func PublishSnapshot(ctx context.Context, d *treedb.DB, localDir string, backend
 		}
 		raw, err := os.ReadFile(mf.absPath)
 		if err != nil {
+			if errors.Is(err, os.ErrNotExist) &&
+				(strings.HasPrefix(mf.relSlash, "leaf_vlog/") || strings.HasPrefix(mf.relSlash, "value_vlog/")) {
+				// Background pruning on a live open DB may remove a superseded
+				// generation manifest between WalkDir and ReadFile.
+				continue
+			}
 			_ = tw.Close()
 			_ = zw.Close()
 			return nil, fmt.Errorf("objstore: read metadata file %q: %w", mf.relSlash, err)
@@ -385,12 +521,20 @@ func PublishSnapshot(ctx context.Context, d *treedb.DB, localDir string, backend
 		return nil, fmt.Errorf("objstore: invalid snapshot_id %q", snapID)
 	}
 
-	uploadImmutable := func(files []walkedFile) ([]RemoteObjectRef, error) {
+	uploadImmutable := func(files []walkedFile, prevByPath map[string]RemoteObjectRef) ([]RemoteObjectRef, error) {
 		refs := make([]RemoteObjectRef, 0, len(files))
 		for _, wf := range files {
 			if err := ctx.Err(); err != nil {
 				return nil, err
 			}
+			// O(delta) fast path: unchanged immutable segment/asset matches prev
+			// path + exact byte length -> reuse prev ref with 0 file reads, 0 hashing,
+			// and 0 network calls.
+			if prevRef, ok := prevByPath[wf.relSlash]; ok && prevRef.Bytes == wf.size {
+				refs = append(refs, prevRef)
+				continue
+			}
+
 			raw, err := os.ReadFile(wf.absPath)
 			if err != nil {
 				return nil, fmt.Errorf("objstore: read remote object %q: %w", wf.relSlash, err)
@@ -427,11 +571,11 @@ func PublishSnapshot(ctx context.Context, d *treedb.DB, localDir string, backend
 		return refs, nil
 	}
 
-	remoteSegments, err := uploadImmutable(segmentFiles)
+	remoteSegments, err := uploadImmutable(segmentFiles, prevSegByPath)
 	if err != nil {
 		return nil, err
 	}
-	remoteColAssets, err := uploadImmutable(colAssetFiles)
+	remoteColAssets, err := uploadImmutable(colAssetFiles, prevAssetByPath)
 	if err != nil {
 		return nil, err
 	}
