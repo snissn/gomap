@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"math"
 	"math/rand"
+	"os"
+	"path/filepath"
 	"slices"
 	"testing"
 )
@@ -549,6 +551,147 @@ func BenchmarkDeltaCodecs(b *testing.B) {
 				b.ReportMetric(float64(g.StoredBytes), "stored_B/op")
 				typedColumnCodecBenchmarkSink += uint64(sum)
 			})
+		}
+	}
+}
+
+func TestBuildNullableInt64AllNullAndAllDefaultDeltaEncodings(t *testing.T) {
+	const rows = 32
+	allNulls := make([]bool, rows)
+	allDefaults := make([]bool, rows)
+	zeros := make([]int64, rows)
+	for i := range rows {
+		allNulls[i] = true
+		allDefaults[i] = true
+	}
+	if empty, err := encodeInt64Payload(nil, nil, EncodingDeltaBitpack); err != nil || len(empty) != 0 {
+		t.Fatalf("encodeInt64Payload(empty, delta_bitpack) = (%d, %v), want (0, nil)", len(empty), err)
+	}
+	for _, enc := range []Encoding{EncodingDeltaVarint, EncodingDoubleDeltaVarint} {
+		t.Run(enc.String(), func(t *testing.T) {
+			builder := NewGranuleBuilder(Config{Encoding: enc, Compression: CompressionNone})
+			var reader GranuleReader
+
+			// All-null granule filters out all values -> encodeInt64Payload receives empty slice.
+			gNull, err := builder.BuildNullableInt64(zeros, allNulls, nil, 0)
+			if err != nil {
+				t.Fatalf("BuildNullableInt64(all-null): %v", err)
+			}
+			vals, nulls, _, err := reader.DecodeNullableInt64(gNull)
+			if err != nil {
+				t.Fatalf("DecodeNullableInt64(all-null): %v", err)
+			}
+			if len(vals) != rows || len(nulls) != rows {
+				t.Fatalf("all-null lengths vals=%d nulls=%d want %d", len(vals), len(nulls), rows)
+			}
+			for i := range rows {
+				if !nulls[i] {
+					t.Fatalf("all-null row %d null=false", i)
+				}
+			}
+
+			// All-default granule also filters out all values.
+			const defVal = int64(77)
+			gDef, err := builder.BuildNullableInt64(zeros, nil, allDefaults, defVal)
+			if err != nil {
+				t.Fatalf("BuildNullableInt64(all-default): %v", err)
+			}
+			vals, nulls, defaults, err := reader.DecodeNullableInt64(gDef)
+			if err != nil {
+				t.Fatalf("DecodeNullableInt64(all-default): %v", err)
+			}
+			for i := range rows {
+				if nulls[i] || !defaults[i] || vals[i] != defVal {
+					t.Fatalf("all-default row %d got=(%d,null=%v,def=%v) want=(%d,false,true)", i, vals[i], nulls[i], defaults[i], defVal)
+				}
+			}
+		})
+	}
+}
+
+func TestDeltaBitpackPersistedPartImageReopen(t *testing.T) {
+	const rows = 1024
+	ids := make([]int64, rows)
+	ts := make([]int64, rows)
+	for i := range rows {
+		ids[i] = int64(i + 1)
+		ts[i] = 1_700_000_000 + int64(i)*10 + int64(i%7)
+	}
+	part, err := BuildColumnPart(6456, Options{
+		SchemaVersion: 1,
+		SchemaMode:    ColumnSchemaFixed,
+		Columns: []ColumnDefinition{
+			{Name: "id", Type: ColumnTypeInt64, Encoding: EncodingDeltaBitpack, Compression: CompressionNone, CompressionSet: true},
+			{Name: "ts", Type: ColumnTypeInt64, Encoding: EncodingDeltaBitpack, Compression: CompressionZSTD, CompressionSet: true},
+		},
+		LogicalPrimaryKey: LogicalPrimaryKey{Columns: []string{"id"}},
+		SortKey:           SortKey{Columns: []SortKeyColumn{{Column: "id"}}},
+		PartPolicy:        ColumnPartPolicy{RowsPerGranule: 256},
+		Compression:       ColumnCompressionPolicy{Default: CompressionNone},
+	}, Batch{
+		Rows: rows,
+		Columns: map[string][]int64{
+			"id": ids,
+			"ts": ts,
+		},
+	})
+	if err != nil {
+		t.Fatalf("BuildColumnPart: %v", err)
+	}
+	image, err := BuildColumnPartImage(part, ColumnPartImageOptions{
+		LayoutLogicalTypes: map[string]string{"id": "int64", "ts": "int64"},
+	})
+	if err != nil {
+		t.Fatalf("BuildColumnPartImage: %v", err)
+	}
+	encoded, _, err := EncodeTCS1ColumnPartImage(image)
+	if err != nil {
+		t.Fatalf("EncodeTCS1ColumnPartImage: %v", err)
+	}
+	partPath := filepath.Join(t.TempDir(), "part-delta-bitpack.tcs1")
+	if err := os.WriteFile(partPath, encoded, 0o600); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+
+	// Reopen from persisted TCS1 bytes and verify descriptor, stats, and full payload reconstruction.
+	rawBytes, err := os.ReadFile(partPath)
+	if err != nil {
+		t.Fatalf("ReadFile: %v", err)
+	}
+	reopenedImage, _, err := DecodeTCS1ColumnPartImage(rawBytes)
+	if err != nil {
+		t.Fatalf("DecodeTCS1ColumnPartImage: %v", err)
+	}
+	reopenedPart, err := ColumnPartFromImage(reopenedImage)
+	if err != nil {
+		t.Fatalf("ColumnPartFromImage: %v", err)
+	}
+
+	for colName, want := range map[string][]int64{"id": ids, "ts": ts} {
+		col := reopenedPart.Columns[colName]
+		if col.Definition.Encoding != EncodingDeltaBitpack {
+			t.Fatalf("%s reopened encoding=%s want %s", colName, col.Definition.Encoding, EncodingDeltaBitpack)
+		}
+		if len(col.Blocks) != 4 {
+			t.Fatalf("%s blocks=%d want 4", colName, len(col.Blocks))
+		}
+		var reader GranuleReader
+		var gotAll []int64
+		for bi, blk := range col.Blocks {
+			if blk.Descriptor.Encoding != EncodingDeltaBitpack {
+				t.Fatalf("%s block[%d] descriptor encoding=%s want %s", colName, bi, blk.Descriptor.Encoding, EncodingDeltaBitpack)
+			}
+			if !blk.Granule.HasMinMax {
+				t.Fatalf("%s block[%d] missing min/max stats after reopen", colName, bi)
+			}
+			vals, err := reader.DecodeInt64(blk.Granule)
+			if err != nil {
+				t.Fatalf("%s block[%d] DecodeInt64: %v", colName, bi, err)
+			}
+			gotAll = append(gotAll, vals...)
+		}
+		if !slices.Equal(gotAll, want) {
+			t.Fatalf("%s reopened values mismatch", colName)
 		}
 	}
 }

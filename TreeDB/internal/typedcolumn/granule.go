@@ -635,6 +635,9 @@ func encodeInt64Payload(dst []byte, values []int64, encoding Encoding) ([]byte, 
 	case EncodingRawInt64:
 		return encodeLittleEndian8Payload(dst, values, "raw int64")
 	case EncodingDeltaVarint:
+		if len(values) == 0 {
+			return dst[:0], nil
+		}
 		if cap(dst) < len(values)*2 {
 			dst = make([]byte, 0, len(values)*2)
 		} else {
@@ -649,6 +652,9 @@ func encodeInt64Payload(dst []byte, values []int64, encoding Encoding) ([]byte, 
 		}
 		return dst, nil
 	case EncodingDoubleDeltaVarint:
+		if len(values) == 0 {
+			return dst[:0], nil
+		}
 		if cap(dst) < len(values)*2 {
 			dst = make([]byte, 0, len(values)*2)
 		} else {
@@ -670,6 +676,9 @@ func encodeInt64Payload(dst []byte, values []int64, encoding Encoding) ([]byte, 
 		}
 		return dst, nil
 	case EncodingDeltaBitpack:
+		if len(values) == 0 {
+			return dst[:0], nil
+		}
 		return encodeDeltaBitpack(dst, values), nil
 	default:
 		return nil, fmt.Errorf("typedcolumn: unsupported encoding %s", encoding)
