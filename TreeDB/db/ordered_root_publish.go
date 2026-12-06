@@ -3125,6 +3125,20 @@ func (db *DB) publishOrderedRootDeltaGroupWithSystemDeltaBuilderWithMaintenanceP
 			return 0, nil, preApplyErr(err)
 		}
 	}
+	if commandWALIntent != nil || storageMaintenance {
+		// Drain any predecessor that already released writeMu/commitMu via
+		// finalizeCommitReleasingRootSerialization while still installing
+		// visible state under durablePublishMu. Run after checkWriteAdmissionLocked
+		// so online vacuum cutover (which holds durablePublishMu across its
+		// writeMu-released final sync) cannot deadlock. Because writeMu is held
+		// exclusively, no new publisher can enter durablePublishMu until this
+		// publication finalizes.
+		db.durablePublishMu.Lock()
+		db.durablePublishMu.Unlock()
+		if err = db.publicationPoisonedError(); err != nil {
+			return 0, nil, preApplyErr(err)
+		}
+	}
 	idxGen := db.idx.Load()
 	if idxGen == nil {
 		err = errOrderedRootPublishMissingIndex
@@ -4022,6 +4036,15 @@ func (db *DB) publishOrderedRootDeltaBatchGroupWithSystemDeltaBuilderSerialized(
 		if err = db.rejectUnloggedCommandWALRootPublish(); err != nil {
 			return 0, nil, err
 		}
+	} else {
+		// Drain any predecessor still installing visible state under
+		// durablePublishMu after releasing writeMu/commitMu. Run after
+		// checkWriteAdmissionLocked so online vacuum cutover cannot deadlock.
+		db.durablePublishMu.Lock()
+		db.durablePublishMu.Unlock()
+		if err = db.publicationPoisonedError(); err != nil {
+			return 0, nil, err
+		}
 	}
 	idxGen := db.idx.Load()
 	if idxGen == nil {
@@ -4280,6 +4303,18 @@ func (db *DB) publishOrderedRootDeltaBatchGroupWithCommandWALContextAndSystemDel
 	}
 	if !db.CommandWALEnabled() {
 		err = ErrCommandWALUnsupported
+		return 0, nil, err
+	}
+	// Drain any predecessor that already released writeMu/commitMu via
+	// finalizeCommitReleasingRootSerialization while still installing visible
+	// state under durablePublishMu. Run after checkWriteAdmissionLocked so
+	// online vacuum cutover (which holds durablePublishMu across its
+	// writeMu-released final sync) cannot deadlock. Because writeMu is held
+	// exclusively, no new publisher can enter durablePublishMu until this
+	// publication finalizes.
+	db.durablePublishMu.Lock()
+	db.durablePublishMu.Unlock()
+	if err = db.publicationPoisonedError(); err != nil {
 		return 0, nil, err
 	}
 	idxGen := db.idx.Load()
