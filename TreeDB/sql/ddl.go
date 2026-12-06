@@ -1327,7 +1327,7 @@ func ListTables(ctx context.Context, mgr *collections.CollectionManager) ([]Tabl
 
 	out := make([]TableInfo, 0, len(metas))
 	for _, meta := range metas {
-		if meta.Name == reservedViewsCollection {
+		if meta.Name == reservedViewsCollection || strings.HasPrefix(meta.Name, "__treedb_sql_alter_") {
 			continue
 		}
 		var summary collections.StorageLayoutSummary
@@ -1720,11 +1720,16 @@ func ExecAlterTableAddColumn(ctx context.Context, mgr *collections.CollectionMan
 		}
 	}()
 
+	tempCol, err := mgr.OpenCollection(tempName)
+	if err != nil {
+		return err
+	}
+	if policy.Enabled {
+		// Apply RLS policy to the staging collection BEFORE inserting any rows so
+		// another connection cannot read protected tenant data during migration.
+		tempCol.SetRLSPolicy(policy)
+	}
 	if len(savedIDs) > 0 {
-		tempCol, err := mgr.OpenCollection(tempName)
-		if err != nil {
-			return err
-		}
 		const chunkSize = 1024
 		for start := 0; start < len(savedIDs); start += chunkSize {
 			if err := ctx.Err(); err != nil {
@@ -1734,7 +1739,7 @@ func ExecAlterTableAddColumn(ctx context.Context, mgr *collections.CollectionMan
 			if end > len(savedIDs) {
 				end = len(savedIDs)
 			}
-			if _, err := tempCol.InsertRowBatch(savedIDs[start:end], savedRows[start:end]); err != nil {
+			if _, err := tempCol.InsertRowBatchContext(ctx, savedIDs[start:end], savedRows[start:end]); err != nil {
 				return err
 			}
 		}
