@@ -333,6 +333,7 @@ func ExecCreateTable(ctx context.Context, mgr *collections.CollectionManager, st
 	if stmt.Name == reservedViewsCollection {
 		return fmt.Errorf("treedb/sql: table name %q is reserved for internal SQL views", stmt.Name)
 	}
+	defer acquireTableWriteLock(mgr, stmt.Name)()
 	if _, isView, err := lookupView(ctx, mgr, stmt.Name); err != nil {
 		return err
 	} else if isView {
@@ -841,6 +842,7 @@ func ExecDropTable(ctx context.Context, mgr *collections.CollectionManager, stmt
 	if stmt == nil {
 		return fmt.Errorf("%w: nil DROP TABLE statement", ErrSyntax)
 	}
+	defer acquireTableWriteLock(mgr, stmt.Name)()
 	dropped, err := mgr.DropCollection(stmt.Name)
 	if err != nil {
 		return err
@@ -862,6 +864,7 @@ func ExecCreateIndex(ctx context.Context, mgr *collections.CollectionManager, st
 	if stmt == nil {
 		return fmt.Errorf("%w: nil CREATE INDEX statement", ErrSyntax)
 	}
+	defer acquireTableWriteLock(mgr, stmt.Table)()
 	col, err := mgr.OpenCollection(stmt.Table)
 	if err != nil {
 		return err
@@ -1231,6 +1234,7 @@ func ExecDropIndex(ctx context.Context, mgr *collections.CollectionManager, stmt
 	if stmt == nil {
 		return fmt.Errorf("%w: nil DROP INDEX statement", ErrSyntax)
 	}
+	defer acquireTableWriteLock(mgr, stmt.Table)()
 	col, err := mgr.OpenCollection(stmt.Table)
 	if err != nil {
 		if stmt.IfExists && errors.Is(err, collections.ErrCollectionNotFound) {

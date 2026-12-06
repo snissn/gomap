@@ -2871,6 +2871,31 @@ func exprHasCustomNode(e Expr) bool {
 			}
 		}
 		return false
+	case *FuncExpr:
+		for _, a := range n.Args {
+			if exprHasCustomNode(a) {
+				return true
+			}
+		}
+		return false
+	case *CastExpr:
+		return exprHasCustomNode(n.Expr)
+	case *BetweenExpr:
+		return exprHasCustomNode(n.Child) || exprHasCustomNode(n.Low) || exprHasCustomNode(n.High)
+	case *InExpr:
+		if exprHasCustomNode(n.Child) {
+			return true
+		}
+		for _, item := range n.List {
+			if exprHasCustomNode(item) {
+				return true
+			}
+		}
+		return false
+	case *LikeExpr:
+		return exprHasCustomNode(n.Child) || exprHasCustomNode(n.Pattern)
+	case *JSONPathExpr:
+		return exprHasCustomNode(n.Target)
 	default:
 		return false
 	}
@@ -3067,7 +3092,7 @@ func compileCustomMemExpr(e Expr, tbl *memTable, params []ParamValue) (func(row 
 				return query.NullValue(), nil
 			}, nil
 		}
-		return nil, fmt.Errorf("%w: unsupported binary operator with subquery predicate", ErrUnsupportedSQL)
+		return liftAndCompileCustomMemExpr(e, tbl, params)
 
 	case *UnaryExpr:
 		chCE, err := compileMemExpr(n.Child, tbl, params)
@@ -3089,7 +3114,7 @@ func compileCustomMemExpr(e Expr, tbl *memTable, params []ParamValue) (func(row 
 				return query.NullValue(), nil
 			}, nil
 		}
-		return nil, fmt.Errorf("%w: unsupported unary operator with subquery predicate", ErrUnsupportedSQL)
+		return liftAndCompileCustomMemExpr(e, tbl, params)
 
 	case *CaseExpr:
 		var opCE *compiledMemExpr
@@ -3154,12 +3179,206 @@ func compileCustomMemExpr(e Expr, tbl *memTable, params []ParamValue) (func(row 
 		}, nil
 
 	default:
+		if exprHasCustomNode(e) {
+			return liftAndCompileCustomMemExpr(e, tbl, params)
+		}
 		ce, err := compileMemExpr(e, tbl, params)
 		if err != nil {
 			return nil, err
 		}
 		return ce.eval, nil
 	}
+}
+
+// liftAndCompileCustomMemExpr replaces embedded resolved subquery predicate
+// nodes with synthetic column slots in a shallow-extended memTable so arbitrary
+// surrounding scalar expressions (COALESCE, CAST, comparisons, etc.) compile
+// through the standard query expression engine.
+func liftAndCompileCustomMemExpr(e Expr, tbl *memTable, params []ParamValue) (func(row []query.Value) (query.Value, error), error) {
+	baseCols := 0
+	if tbl != nil {
+		baseCols = len(tbl.columns)
+	}
+	var lifted []func(row []query.Value) (query.Value, error)
+	var liftedNames []string
+	var walk func(node Expr) (Expr, error)
+	walk = func(node Expr) (Expr, error) {
+		if node == nil {
+			return nil, nil
+		}
+		switch x := node.(type) {
+		case *resolvedInSubqueryExpr, *resolvedExistsExpr:
+			fn, err := compileCustomMemExpr(x, tbl, params)
+			if err != nil {
+				return nil, err
+			}
+			name := fmt.Sprintf("__custom_sub_%d", len(lifted))
+			lifted = append(lifted, fn)
+			liftedNames = append(liftedNames, name)
+			return &IdentExpr{Parts: []string{name}}, nil
+		case *BinaryExpr:
+			l, err := walk(x.Left)
+			if err != nil {
+				return nil, err
+			}
+			r, err := walk(x.Right)
+			if err != nil {
+				return nil, err
+			}
+			cp := *x
+			cp.Left = l
+			cp.Right = r
+			return &cp, nil
+		case *UnaryExpr:
+			ch, err := walk(x.Child)
+			if err != nil {
+				return nil, err
+			}
+			cp := *x
+			cp.Child = ch
+			return &cp, nil
+		case *FuncExpr:
+			args := make([]Expr, len(x.Args))
+			for i, a := range x.Args {
+				na, err := walk(a)
+				if err != nil {
+					return nil, err
+				}
+				args[i] = na
+			}
+			cp := *x
+			cp.Args = args
+			return &cp, nil
+		case *CastExpr:
+			ch, err := walk(x.Expr)
+			if err != nil {
+				return nil, err
+			}
+			cp := *x
+			cp.Expr = ch
+			return &cp, nil
+		case *BetweenExpr:
+			ch, err := walk(x.Child)
+			if err != nil {
+				return nil, err
+			}
+			lo, err := walk(x.Low)
+			if err != nil {
+				return nil, err
+			}
+			hi, err := walk(x.High)
+			if err != nil {
+				return nil, err
+			}
+			cp := *x
+			cp.Child = ch
+			cp.Low = lo
+			cp.High = hi
+			return &cp, nil
+		case *InExpr:
+			ch, err := walk(x.Child)
+			if err != nil {
+				return nil, err
+			}
+			list := make([]Expr, len(x.List))
+			for i, item := range x.List {
+				ni, err := walk(item)
+				if err != nil {
+					return nil, err
+				}
+				list[i] = ni
+			}
+			cp := *x
+			cp.Child = ch
+			cp.List = list
+			return &cp, nil
+		case *LikeExpr:
+			ch, err := walk(x.Child)
+			if err != nil {
+				return nil, err
+			}
+			pat, err := walk(x.Pattern)
+			if err != nil {
+				return nil, err
+			}
+			cp := *x
+			cp.Child = ch
+			cp.Pattern = pat
+			return &cp, nil
+		case *JSONPathExpr:
+			t, err := walk(x.Target)
+			if err != nil {
+				return nil, err
+			}
+			cp := *x
+			cp.Target = t
+			return &cp, nil
+		case *CaseExpr:
+			op, err := walk(x.Operand)
+			if err != nil {
+				return nil, err
+			}
+			el, err := walk(x.Else)
+			if err != nil {
+				return nil, err
+			}
+			whens := make([]CaseWhen, len(x.Whens))
+			for i, w := range x.Whens {
+				c, err := walk(w.Cond)
+				if err != nil {
+					return nil, err
+				}
+				r, err := walk(w.Result)
+				if err != nil {
+					return nil, err
+				}
+				whens[i] = CaseWhen{Cond: c, Result: r}
+			}
+			return &CaseExpr{Operand: op, Whens: whens, Else: el}, nil
+		default:
+			return node, nil
+		}
+	}
+	rewritten, err := walk(e)
+	if err != nil {
+		return nil, err
+	}
+	extCols := make([]string, baseCols+len(liftedNames))
+	extIdx := make(map[string]int, baseCols+len(liftedNames))
+	var extRoots map[string]bool
+	if tbl != nil {
+		copy(extCols, tbl.columns)
+		for k, v := range tbl.colIndex {
+			extIdx[k] = v
+		}
+		extRoots = tbl.rootAliases
+	}
+	for i, name := range liftedNames {
+		slot := baseCols + i
+		extCols[slot] = name
+		extIdx[name] = slot
+	}
+	extTbl := &memTable{
+		columns:     extCols,
+		colIndex:    extIdx,
+		rootAliases: extRoots,
+	}
+	ce, err := compileMemExpr(rewritten, extTbl, params)
+	if err != nil {
+		return nil, err
+	}
+	return func(row []query.Value) (query.Value, error) {
+		extRow := make([]query.Value, baseCols+len(lifted))
+		copy(extRow, row)
+		for i, fn := range lifted {
+			v, err := fn(row)
+			if err != nil {
+				return query.Value{}, err
+			}
+			extRow[baseCols+i] = v
+		}
+		return ce.eval(extRow)
+	}, nil
 }
 
 func lowerExprForMem(e Expr, tbl *memTable, params []ParamValue) (*query.Expr, error) {

@@ -2801,4 +2801,20 @@ func TestSQLDialect_Round7Regressions(t *testing.T) {
 	if len(wInGot) != 2 || !wInGot[0] || wInGot[1] {
 		t.Fatalf("SELECT ROW_NUMBER() OVER (...) IN (SELECT 1) got %v, want [true false]", wInGot)
 	}
+
+	// Round 18: resolved IN subquery predicates wrapped in scalar functions / CAST (Codex 4816704176).
+	var coalGot bool
+	if err := db.QueryRow(`SELECT COALESCE(1 IN (SELECT 1), FALSE)`).Scan(&coalGot); err != nil {
+		t.Fatalf("SELECT COALESCE(1 IN (SELECT 1), FALSE): %v", err)
+	}
+	if !coalGot {
+		t.Fatalf("COALESCE(1 IN (SELECT 1), FALSE) got %v, want true", coalGot)
+	}
+	var castGot string
+	if err := db.QueryRow(`SELECT CAST(1 IN (SELECT 1) AS TEXT)`).Scan(&castGot); err != nil {
+		t.Fatalf("SELECT CAST(1 IN (SELECT 1) AS TEXT): %v", err)
+	}
+	if castGot != "true" {
+		t.Fatalf("CAST(1 IN (SELECT 1) AS TEXT) got %q, want \"true\"", castGot)
+	}
 }
