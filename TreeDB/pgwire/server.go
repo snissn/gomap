@@ -713,8 +713,8 @@ func (c *connHandler) handleSimpleQuery(payload []byte) error {
 	if err != nil {
 		return c.failSimple(err)
 	}
-	trimmed := trimSQL(queryStr)
-	if trimmed == "" {
+	first, rest := splitSQLStatements(queryStr)
+	if first == "" {
 		if err := c.wc.writeEmptyQueryResponse(); err != nil {
 			return err
 		}
@@ -722,9 +722,6 @@ func (c *connHandler) handleSimpleQuery(payload []byte) error {
 			return err
 		}
 		return c.wc.flush()
-	}
-	if hasMultipleStatements(trimmed) {
-		return c.failSimple(errMultiStatement)
 	}
 	if c.implicitTx != nil {
 		c.closeAllPortals()
@@ -736,97 +733,16 @@ func (c *connHandler) handleSimpleQuery(payload []byte) error {
 	ctx, done := c.beginActiveCtx()
 	defer done()
 
-	// Transaction control statements are handled first (including in 'E' state).
-	if handled, err := c.tryHandleTxnControl(ctx, trimmed); handled {
-		if err != nil {
-			return c.failSimple(err)
-		}
-		if err := c.wc.writeReadyForQuery(c.txState); err != nil {
-			return err
-		}
-		return c.wc.flush()
+	if sqlErr, wireErr := c.execSimpleStatement(ctx, first); wireErr != nil {
+		return wireErr
+	} else if sqlErr != nil {
+		return c.failSimple(sqlErr)
 	}
-
-	// Reject all non-ROLLBACK/COMMIT commands while in failed transaction ('E').
-	if c.txState == 'E' {
-		return c.failSimple(ErrInFailedTxn)
-	}
-
-	// COPY ... FROM STDIN
-	if isCopyStatement(trimmed) {
-		n, err := c.handleCopy(ctx, trimmed, false)
-		if err != nil {
-			return c.failSimple(err)
-		}
-		if err := c.wc.writeCommandCompleteCount("COPY ", n); err != nil {
-			return err
-		}
-		if err := c.wc.writeReadyForQuery(c.txState); err != nil {
-			return err
-		}
-		return c.wc.flush()
-	}
-
-	// Session compatibility commands (SET, SHOW <guc>, RESET, DISCARD, DEALLOCATE, SELECT pg_backend_pid(), etc.).
-	if handled, err := c.tryHandleSession(trimmed, true, FormatText); handled {
-		if err != nil {
-			return c.failSimple(err)
-		}
-		if err := c.wc.writeReadyForQuery(c.txState); err != nil {
-			return err
-		}
-		return c.wc.flush()
-	}
-
-	// Regular SQL via TreeDB/sql.
-	execSQL := c.rewriteCreateTableDefaultEngine(trimmed)
-	parsed, parseErr := tdbsql.Parse(execSQL)
-	if parseErr != nil {
-		// If a custom DB is wired (mock driver in tests), fall through on unknown SQL only if mgr == nil.
-		if c.srv.mgr != nil {
-			return c.failSimple(parseErr)
-		}
-	}
-
-	isQuery, tag, hasCount := classifyStmt(parsed, execSQL)
-	if isQuery {
-		rows, err := c.queryDB(ctx, execSQL)
-		if err != nil {
-			return c.failSimple(err)
-		}
-		defer rows.Close()
-
-		cols, err := c.resolveRowsCols(rows, parsed, nil)
-		if err != nil {
-			return c.failSimple(err)
-		}
-		n, err := c.streamRowsSimple(rows, cols)
-		if err != nil {
-			return c.failSimple(err)
-		}
-		if hasCount {
-			if err := c.wc.writeCommandCompleteCount(tag, n); err != nil {
-				return err
-			}
-		} else {
-			if err := c.wc.writeCommandComplete(tag); err != nil {
-				return err
-			}
-		}
-	} else {
-		res, err := c.execDB(ctx, execSQL)
-		if err != nil {
-			return c.failSimple(err)
-		}
-		if hasCount {
-			n, _ := res.RowsAffected()
-			if err := c.wc.writeCommandCompleteCount(tag, n); err != nil {
-				return err
-			}
-		} else {
-			if err := c.wc.writeCommandComplete(tag); err != nil {
-				return err
-			}
+	for _, stmt := range rest {
+		if sqlErr, wireErr := c.execSimpleStatement(ctx, stmt); wireErr != nil {
+			return wireErr
+		} else if sqlErr != nil {
+			return c.failSimple(sqlErr)
 		}
 	}
 
@@ -834,6 +750,89 @@ func (c *connHandler) handleSimpleQuery(payload []byte) error {
 		return err
 	}
 	return c.wc.flush()
+}
+
+func (c *connHandler) execSimpleStatement(ctx context.Context, stmt string) (sqlErr error, wireErr error) {
+	// Transaction control statements are handled first (including in 'E' state).
+	if handled, err := c.tryHandleTxnControl(ctx, stmt); handled {
+		return err, nil
+	}
+
+	// Reject all non-ROLLBACK/COMMIT commands while in failed transaction ('E').
+	if c.txState == 'E' {
+		return ErrInFailedTxn, nil
+	}
+
+	// COPY ... FROM STDIN
+	if isCopyStatement(stmt) {
+		n, err := c.handleCopy(ctx, stmt, false)
+		if err != nil {
+			return err, nil
+		}
+		if err := c.wc.writeCommandCompleteCount("COPY ", n); err != nil {
+			return nil, err
+		}
+		return nil, nil
+	}
+
+	// Session compatibility commands (SET, SHOW <guc>, RESET, DISCARD, DEALLOCATE, SELECT pg_backend_pid(), etc.).
+	if handled, err := c.tryHandleSession(stmt, true, FormatText); handled {
+		return err, nil
+	}
+
+	// Regular SQL via TreeDB/sql.
+	execSQL := c.rewriteCreateTableDefaultEngine(stmt)
+	parsed, parseErr := tdbsql.Parse(execSQL)
+	if parseErr != nil {
+		// If a custom DB is wired (mock driver in tests), fall through on unknown SQL only if mgr == nil.
+		if c.srv.mgr != nil {
+			return parseErr, nil
+		}
+	}
+
+	isQuery, tag, hasCount := classifyStmt(parsed, execSQL)
+	if isQuery {
+		rows, err := c.queryDB(ctx, execSQL)
+		if err != nil {
+			return err, nil
+		}
+		defer rows.Close()
+
+		cols, err := c.resolveRowsCols(rows, parsed, nil)
+		if err != nil {
+			return err, nil
+		}
+		n, err := c.streamRowsSimple(rows, cols)
+		if err != nil {
+			return err, nil
+		}
+		if hasCount {
+			if err := c.wc.writeCommandCompleteCount(tag, n); err != nil {
+				return nil, err
+			}
+		} else {
+			if err := c.wc.writeCommandComplete(tag); err != nil {
+				return nil, err
+			}
+		}
+		return nil, nil
+	}
+
+	res, err := c.execDB(ctx, execSQL)
+	if err != nil {
+		return err, nil
+	}
+	if hasCount {
+		n, _ := res.RowsAffected()
+		if err := c.wc.writeCommandCompleteCount(tag, n); err != nil {
+			return nil, err
+		}
+	} else {
+		if err := c.wc.writeCommandComplete(tag); err != nil {
+			return nil, err
+		}
+	}
+	return nil, nil
 }
 
 func (c *connHandler) handleParse(payload []byte) error {
@@ -859,10 +858,11 @@ func (c *connHandler) handleParse(payload []byte) error {
 		off += 4
 	}
 
-	trimmed := trimSQL(queryStr)
-	if hasMultipleStatements(trimmed) {
+	first, rest := splitSQLStatements(queryStr)
+	if len(rest) > 0 {
 		return c.failExtended(errMultiStatement)
 	}
+	trimmed := first
 	if c.txState == 'E' && !isTxnEndStatement(trimmed) {
 		return c.failExtended(ErrInFailedTxn)
 	}
@@ -2724,36 +2724,230 @@ var errMultiStatement = &PGError{
 	Message: "multi-statement SQL batches are not supported",
 }
 
-// hasMultipleStatements reports whether s contains a non-empty SQL statement
-// following a top-level semicolon.
+// hasMultipleStatements reports whether s contains more than one non-empty
+// SQL statement separated by top-level semicolons.
 func hasMultipleStatements(s string) bool {
-	lex := tdbsql.NewLexer(s)
-	seenToken := false
-	seenSemiAfterToken := false
-	for {
-		tok := lex.Next()
-		if tok.Kind == tdbsql.TokEOF {
-			return false
+	_, rest := splitSQLStatements(s)
+	return len(rest) > 0
+}
+
+// splitSQLStatements splits a SQL payload into non-empty statements separated
+// by top-level semicolons. It respects PostgreSQL lexical constructs so
+// semicolons inside single-quoted strings ('...' with ” escapes, and E'...'
+// with backslash escapes), double-quoted identifiers ("..." with "" escapes),
+// line comments (-- ...\n), nested block comments (/* ... /* ... */ ... */),
+// and dollar-quoted strings ($$...$$ and $tag$...$tag$) do not split.
+//
+// Leading/trailing whitespace and comments around each statement are trimmed,
+// and empty/comment-only segments are skipped. The single-statement fast path
+// returns (first, nil) with zero heap allocations.
+func splitSQLStatements(s string) (first string, rest []string) {
+	n := len(s)
+	i := 0
+	codeStart := -1
+	codeEnd := -1
+
+	emit := func() {
+		if codeStart < 0 || codeEnd <= codeStart {
+			codeStart = -1
+			codeEnd = -1
+			return
 		}
-		if tok.Kind == tdbsql.TokSemicolon {
-			if seenToken {
-				seenSemiAfterToken = true
+		stmt := s[codeStart:codeEnd]
+		codeStart = -1
+		codeEnd = -1
+		if first == "" {
+			first = stmt
+		} else {
+			rest = append(rest, stmt)
+		}
+	}
+
+	markCode := func(start, end int) {
+		if codeStart < 0 {
+			codeStart = start
+		}
+		codeEnd = end
+	}
+
+	for i < n {
+		c := s[i]
+
+		// Whitespace
+		if isSpaceByte(c) || c == '\f' || c == '\v' {
+			i++
+			continue
+		}
+
+		// Line comment: -- ... \n
+		if c == '-' && i+1 < n && s[i+1] == '-' {
+			i += 2
+			for i < n && s[i] != '\n' {
+				i++
 			}
 			continue
 		}
-		if seenSemiAfterToken {
-			return true
+
+		// Nested block comment: /* ... /* ... */ ... */
+		if c == '/' && i+1 < n && s[i+1] == '*' {
+			commentStart := i
+			i += 2
+			depth := 1
+			for i < n && depth > 0 {
+				if s[i] == '/' && i+1 < n && s[i+1] == '*' {
+					depth++
+					i += 2
+				} else if s[i] == '*' && i+1 < n && s[i+1] == '/' {
+					depth--
+					i += 2
+				} else {
+					i++
+				}
+			}
+			if depth > 0 {
+				// Preserve unterminated block comments so the SQL parser reports
+				// a syntax error rather than silently treating them as empty.
+				markCode(commentStart, i)
+			}
+			continue
 		}
-		seenToken = true
+
+		// Top-level statement separator
+		if c == ';' {
+			emit()
+			i++
+			continue
+		}
+
+		// PostgreSQL escape string literal: E'...' or e'...'
+		if (c == 'E' || c == 'e') && i+1 < n && s[i+1] == '\'' && (i == 0 || !isSQLIdentContinue(s[i-1])) {
+			start := i
+			i += 2
+			for i < n {
+				if s[i] == '\\' {
+					if i+1 < n {
+						i += 2
+					} else {
+						i++
+					}
+					continue
+				}
+				if s[i] == '\'' {
+					if i+1 < n && s[i+1] == '\'' {
+						i += 2
+						continue
+					}
+					i++
+					break
+				}
+				i++
+			}
+			markCode(start, i)
+			continue
+		}
+
+		// Standard single-quoted string literal: '...'
+		if c == '\'' {
+			start := i
+			i++
+			for i < n {
+				if s[i] == '\'' {
+					if i+1 < n && s[i+1] == '\'' {
+						i += 2
+						continue
+					}
+					i++
+					break
+				}
+				i++
+			}
+			markCode(start, i)
+			continue
+		}
+
+		// Double-quoted identifier: "..."
+		if c == '"' {
+			start := i
+			i++
+			for i < n {
+				if s[i] == '"' {
+					if i+1 < n && s[i+1] == '"' {
+						i += 2
+						continue
+					}
+					i++
+					break
+				}
+				i++
+			}
+			markCode(start, i)
+			continue
+		}
+
+		// Dollar-quoted string literal: $$...$$ or $tag$...$tag$
+		if c == '$' {
+			if tagEnd := matchDollarQuoteTag(s, i); tagEnd > i {
+				start := i
+				tag := s[i:tagEnd]
+				i = tagEnd
+				if closeIdx := strings.Index(s[i:], tag); closeIdx >= 0 {
+					i += closeIdx + len(tag)
+				} else {
+					i = n
+				}
+				markCode(start, i)
+				continue
+			}
+		}
+
+		// Any other code byte
+		markCode(i, i+1)
+		i++
 	}
+
+	emit()
+	return first, rest
 }
 
-func trimSQL(s string) string {
-	s = strings.TrimSpace(s)
-	for strings.HasSuffix(s, ";") {
-		s = strings.TrimSpace(s[:len(s)-1])
+func isSQLIdentStart(b byte) bool {
+	return (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || b == '_' || b >= 0x80
+}
+
+func isSQLIdentContinue(b byte) bool {
+	return isSQLIdentStart(b) || (b >= '0' && b <= '9') || b == '$'
+}
+
+// matchDollarQuoteTag checks whether s[pos:] begins with a valid PostgreSQL
+// dollar-quote delimiter ($$ or $tag$ where tag starts with a letter,
+// underscore, or non-ASCII byte and continues with letters, digits,
+// underscores, or non-ASCII bytes). If valid, it returns the byte index
+// immediately after the closing '$' of the opening tag; otherwise 0.
+func matchDollarQuoteTag(s string, pos int) int {
+	n := len(s)
+	if pos >= n || s[pos] != '$' {
+		return 0
 	}
-	return s
+	j := pos + 1
+	if j >= n {
+		return 0
+	}
+	if s[j] == '$' {
+		return j + 1
+	}
+	if !isSQLIdentStart(s[j]) {
+		return 0
+	}
+	j++
+	for j < n && s[j] != '$' {
+		if !isSQLIdentStart(s[j]) && !(s[j] >= '0' && s[j] <= '9') {
+			return 0
+		}
+		j++
+	}
+	if j < n && s[j] == '$' {
+		return j + 1
+	}
+	return 0
 }
 
 func firstKeywordUpper(s string) string {
