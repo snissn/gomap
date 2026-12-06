@@ -49,6 +49,20 @@ func nativeTemplateParseCharge(source int) (uint64, error) {
 	return amount + extra, nil
 }
 
+// nativeTemplateDocConversionCharge bounds worst-case slotted conversion
+// expansion + offset scratch for a TD1H/TD1E document body (1-byte null/bool
+// fields can expand to ~5B stored slotted data + 8B offset slice entry = 13B/B).
+func nativeTemplateDocConversionCharge(docBytes uint64) (uint64, error) {
+	if docBytes == 0 {
+		return 0, nil
+	}
+	const maxExpansionFactor = 14
+	if docBytes > ^uint64(0)/maxExpansionFactor {
+		return 0, memtable.ErrCOWCapacity
+	}
+	return memtable.COWAllocationCharge(docBytes * maxExpansionFactor), nil
+}
+
 // nativeTemplateInsertDocumentParseCharge bounds the temporary allocations
 // performed by parseTemplateV1InsertDocument and prepareTemplateV1InsertDocuments
 // for a single insert document input (TD1E envelope, TD1H hash document, or
@@ -60,7 +74,7 @@ func nativeTemplateInsertDocumentParseCharge(raw []byte) (uint64, error) {
 		case 'D':
 			return 0, nil
 		case 'H':
-			return memtable.COWAllocationCharge(uint64(len(raw))), nil
+			return nativeTemplateDocConversionCharge(uint64(len(raw)))
 		}
 	}
 	pos := 0
@@ -91,9 +105,9 @@ func nativeTemplateInsertDocumentParseCharge(raw []byte) (uint64, error) {
 		pos += int(recordLen)
 	}
 	docBytes := uint64(len(raw) - pos)
-	var total uint64
-	if docBytes > 0 {
-		total = memtable.COWAllocationCharge(docBytes)
+	total, err := nativeTemplateDocConversionCharge(docBytes)
+	if err != nil {
+		return 0, err
 	}
 	if templateCount == 0 {
 		return total, nil
