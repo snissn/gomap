@@ -846,7 +846,7 @@ var typedStorageLegacyNameAllowlist = []typedStorageLegacyNameAllowlistEntry{
 	{path: "TreeDB/collections/column_physical_sortkey_pruning_1949_test.go", classification: typedStorageLegacyCompatibility, matchingLines: 4, occurrences: 5},
 	{path: "TreeDB/collections/column_projected_scan.go", classification: typedStorageLegacyCompatibility, matchingLines: 14, occurrences: 15},
 	{path: "TreeDB/collections/column_zone_meta.go", classification: typedStorageLegacyCompatibility, matchingLines: 2, occurrences: 2},
-	{path: "TreeDB/collections/typed_column_adapter.go", classification: typedStorageLegacyCompatibility, matchingLines: 121, occurrences: 131},
+	{path: "TreeDB/collections/typed_column_adapter.go", classification: typedStorageLegacyCompatibility, matchingLines: 124, occurrences: 135},
 	{path: "TreeDB/collections/typed_column_point_reconstruction_test.go", classification: typedStorageLegacyCompatibility, matchingLines: 2, occurrences: 2},
 	// #4618 reuses the existing configuration, producer and compaction APIs.
 	{path: "TreeDB/collections/typed_graph_fold_admission_test.go", classification: typedStorageLegacyCompatibility, matchingLines: 1, occurrences: 1},
@@ -986,6 +986,7 @@ var typedStorageLegacyNameAllowlist = []typedStorageLegacyNameAllowlistEntry{
 	{path: "TreeDB/docs/benchmarks/cow-c2-ci-repair-5046/leaf-reclamation-test-repair/original-windows/treedb-test.jsonl", classification: typedStorageLegacyCompatibility, matchingLines: 4, occurrences: 6},
 	// Retained benchmark configuration/Stats preserve public compatibility field names.
 	{path: "docs/benchmarks/treedb_quicksilver_generic_20261004/RESULTS.json", classification: typedStorageLegacyCompatibility, matchingLines: 559, occurrences: 559},
+	{path: "TreeDB/query/exec_columnar_groupby_dict_test.go", classification: typedStorageLegacyCompatibility, matchingLines: 4, occurrences: 4},
 	{path: "docs/benchmarks/treedb_jsonbench_canonical_contract.md", classification: typedStorageLegacyTrueColumn, matchingLines: 1, occurrences: 1},
 }
 
