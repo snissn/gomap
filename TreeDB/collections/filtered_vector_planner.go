@@ -847,6 +847,7 @@ func (c *Collection) SearchVectorIndexFiltered(ctx context.Context, opts VectorI
 			return resp, valErr
 		}
 	}
+	usedOnlinePreparedQuantizedPack := false
 	runGraphSearch := func(so columnVectorGraphNativeSearchOptions) ([]columnVectorGraphNativeSearchResult, columnVectorGraphNativeSearchStats, error) {
 		if so.QueryMode.quantized() && qView != nil {
 			if so.QueryMode == columnVectorGraphNativeSearchQueryModeQuantizedRerank {
@@ -855,10 +856,13 @@ func (c *Collection) SearchVectorIndexFiltered(ctx context.Context, opts VectorI
 				}
 			}
 			if u8Pack, ok := collectionScalarU8PreparedTraversalPackForReader(qView.reader, so.QueryMode, so.StatsMode, so.QuantizedIndexName); ok {
+				usedOnlinePreparedQuantizedPack = true
 				return qView.reader.SearchCosineScalarU8PreparedTraversal(u8Pack, opts.Query, so, &scratch)
 			} else if qView.reader.rabitqHNSWSearchPackPreparedRouteEligible(so.QueryMode, so.QuantizedIndexName, so.StatsMode) {
+				usedOnlinePreparedQuantizedPack = true
 				return qView.reader.searchRabitQCosinePreparedHNSWPack(opts.Query, so, &scratch)
 			} else if qView.reader.brqHNSWSearchPackPreparedRouteEligible(so.QueryMode, so.QuantizedIndexName, so.StatsMode) {
+				usedOnlinePreparedQuantizedPack = true
 				return qView.reader.searchBRQCosinePreparedHNSWPack(opts.Query, so, &scratch)
 			}
 			return qView.reader.SearchCosine(opts.Query, so, &scratch)
@@ -989,7 +993,12 @@ func (c *Collection) SearchVectorIndexFiltered(ctx context.Context, opts VectorI
 	resp.Results = merged
 	resp.Stats = vectorIndexSearchStatsFromInternal(searchStats, columnPhysicalRowReaderStats{})
 	if queryMode.quantized() && qView != nil {
-		vectorIndexSearchRouteStatsForQueryMode(qView.routeStats, queryMode).apply(&resp.Stats)
+		if usedOnlinePreparedQuantizedPack {
+			qView.routeStats.apply(&resp.Stats)
+			resp.Stats.SearchRouteHNSWSearchPack = 1
+		} else {
+			vectorIndexSearchRouteStatsForQueryMode(qView.routeStats, queryMode).apply(&resp.Stats)
+		}
 	} else {
 		resp.Stats.SearchRouteHNSWSearchPack = 1
 	}

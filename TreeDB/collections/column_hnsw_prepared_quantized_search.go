@@ -434,34 +434,67 @@ func (r *columnVectorGraphPhysicalRowReader) scoreAllowedOrdinalsScalarU8(
 	scratch.tombstoneDocIDFn = nil
 
 	var tileBuf [filteredVectorExactScoreTileSize]uint32
-	var dotBuf [filteredVectorExactScoreTileSize]int64
 	rowCountU32 := uint32(rowCount)
-	for start := 0; start < len(ordinals); start += filteredVectorExactScoreTileSize {
-		if err := ctx.Err(); err != nil {
-			return nil, stats, err
-		}
-		end := start + filteredVectorExactScoreTileSize
-		if end > len(ordinals) {
-			end = len(ordinals)
-		}
-		tile := tileBuf[:0]
-		for _, ord := range ordinals[start:end] {
-			if ord < rowCountU32 {
-				tile = append(tile, ord)
+	useCalibratedFloat := scorer.alphaLookup != nil
+	if useCalibratedFloat {
+		var scoreBuf [filteredVectorExactScoreTileSize]float64
+		for start := 0; start < len(ordinals); start += filteredVectorExactScoreTileSize {
+			if err := ctx.Err(); err != nil {
+				return nil, stats, err
+			}
+			end := start + filteredVectorExactScoreTileSize
+			if end > len(ordinals) {
+				end = len(ordinals)
+			}
+			tile := tileBuf[:0]
+			for _, ord := range ordinals[start:end] {
+				if ord < rowCountU32 {
+					tile = append(tile, ord)
+				}
+			}
+			if len(tile) == 0 {
+				continue
+			}
+			scores, err := scorer.scoreRowIDsPrevalidated(tile, scoreBuf[:len(tile)], scratch, &stats)
+			if err != nil {
+				return nil, stats, err
+			}
+			for i, ord := range tile {
+				scratch.insertTop(limit, columnVectorGraphSearchCandidate{
+					ordinal: int(ord),
+					score:   scores[i],
+				})
 			}
 		}
-		if len(tile) == 0 {
-			continue
-		}
-		dots, err := scorer.scoreRawDotRowIDsPrevalidated(tile, dotBuf[:len(tile)], scratch, &stats)
-		if err != nil {
-			return nil, stats, err
-		}
-		for i, ord := range tile {
-			scratch.insertRawDotTop(limit, columnVectorGraphRawDotSearchCandidate{
-				ordinal: int(ord),
-				dot:     dots[i],
-			})
+	} else {
+		var dotBuf [filteredVectorExactScoreTileSize]int64
+		for start := 0; start < len(ordinals); start += filteredVectorExactScoreTileSize {
+			if err := ctx.Err(); err != nil {
+				return nil, stats, err
+			}
+			end := start + filteredVectorExactScoreTileSize
+			if end > len(ordinals) {
+				end = len(ordinals)
+			}
+			tile := tileBuf[:0]
+			for _, ord := range ordinals[start:end] {
+				if ord < rowCountU32 {
+					tile = append(tile, ord)
+				}
+			}
+			if len(tile) == 0 {
+				continue
+			}
+			dots, err := scorer.scoreRawDotRowIDsPrevalidated(tile, dotBuf[:len(tile)], scratch, &stats)
+			if err != nil {
+				return nil, stats, err
+			}
+			for i, ord := range tile {
+				scratch.insertRawDotTop(limit, columnVectorGraphRawDotSearchCandidate{
+					ordinal: int(ord),
+					dot:     dots[i],
+				})
+			}
 		}
 	}
 	stats.Candidates = uint64(len(ordinals))
@@ -469,18 +502,33 @@ func (r *columnVectorGraphPhysicalRowReader) scoreAllowedOrdinalsScalarU8(
 	columnVectorGraphApplyQuantizedPreparedTraversalSetupStats(&stats, setupStats)
 	r.populateScalarU8PreparedTraversalSearchStats(&stats)
 
-	if len(scratch.rawDot.top) == 0 {
-		return nil, stats, nil
-	}
-	scratch.results = scratch.results[:0]
-	if queryMode == columnVectorGraphNativeSearchQueryModeQuantizedOnly {
-		scratch.promoteRawDotTopToFloat(topK)
-		if err := pack.fetchTopSearchResults(scratch, &stats); err != nil {
-			return nil, stats, err
+	if useCalibratedFloat {
+		if len(scratch.top) == 0 {
+			return nil, stats, nil
 		}
-		return scratch.results, stats, nil
+		scratch.results = scratch.results[:0]
+		if queryMode == columnVectorGraphNativeSearchQueryModeQuantizedOnly {
+			scratch.retainTopBestFirst(topK)
+			if err := pack.fetchTopSearchResults(scratch, &stats); err != nil {
+				return nil, stats, err
+			}
+			return scratch.results, stats, nil
+		}
+		scratch.retainTopBestFirst(limit)
+	} else {
+		if len(scratch.rawDot.top) == 0 {
+			return nil, stats, nil
+		}
+		scratch.results = scratch.results[:0]
+		if queryMode == columnVectorGraphNativeSearchQueryModeQuantizedOnly {
+			scratch.promoteRawDotTopToFloat(topK)
+			if err := pack.fetchTopSearchResults(scratch, &stats); err != nil {
+				return nil, stats, err
+			}
+			return scratch.results, stats, nil
+		}
+		scratch.promoteRawDotTopOrdinalsOnly(limit)
 	}
-	scratch.promoteRawDotTopOrdinalsOnly(limit)
 	if err := pack.exactRerankPreparedTraversalRowIDCandidates(query, topK, limit, opts.ScoreBatchMode, scratch, &stats); err != nil {
 		return nil, stats, err
 	}
