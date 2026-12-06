@@ -205,6 +205,14 @@ func PackRaBitQFastScanBlock32Flat(dst []byte, flatCodes []byte, codeBytes int, 
 		clear(dst[:need])
 		return
 	}
+	if count == RaBitQFastScanBlockWidth && codeBytes >= 8 {
+		var offsets [RaBitQFastScanBlockWidth]int
+		for v := 0; v < RaBitQFastScanBlockWidth; v++ {
+			offsets[v] = v * codeBytes
+		}
+		rabitqFastScanPack32IndexedDispatch(dst[:need], flatCodes, &offsets, codeBytes)
+		return
+	}
 	if count < RaBitQFastScanBlockWidth {
 		clear(dst[:need])
 	}
@@ -212,6 +220,59 @@ func PackRaBitQFastScanBlock32Flat(dst []byte, flatCodes []byte, codeBytes int, 
 		dstRow := dst[b*RaBitQFastScanBlockWidth:]
 		for v := 0; v < count; v++ {
 			dstRow[v] = flatCodes[v*codeBytes+b]
+		}
+	}
+}
+
+// PackRaBitQFastScanBlock32Indexed gathers and transposes up to 32 arbitrary
+// 1-bit code vectors from flatCodes (located at byteOffsets[v]) into a single
+// FastScan block in dst.
+//
+// For v >= len(byteOffsets), the contents of lane v in dst are unspecified
+// (callers scoring via RaBitQFastScanBlock32 should only read out[0:len(byteOffsets)]).
+// Returns false without modifying dst if arguments or any byte offset are out of bounds.
+func PackRaBitQFastScanBlock32Indexed(dst []byte, flatCodes []byte, byteOffsets []int, codeBytes int) bool {
+	count := len(byteOffsets)
+	if codeBytes <= 0 || count <= 0 || count > RaBitQFastScanBlockWidth {
+		return false
+	}
+	need := codeBytes * RaBitQFastScanBlockWidth
+	if len(dst) < need || len(flatCodes) < codeBytes {
+		return false
+	}
+	maxOff := len(flatCodes) - codeBytes
+	var offsets [RaBitQFastScanBlockWidth]int
+	for v := 0; v < count; v++ {
+		off := byteOffsets[v]
+		if off < 0 || off > maxOff {
+			return false
+		}
+		offsets[v] = off
+	}
+	if count < RaBitQFastScanBlockWidth {
+		pad := offsets[0]
+		for v := count; v < RaBitQFastScanBlockWidth; v++ {
+			offsets[v] = pad
+		}
+	}
+	rabitqFastScanPack32IndexedDispatch(dst[:need], flatCodes, &offsets, codeBytes)
+	return true
+}
+
+func rabitqFastScanPack32IndexedGeneric(dst []byte, flatCodes []byte, offsets *[RaBitQFastScanBlockWidth]int, codeBytes int) {
+	for v := 0; v < RaBitQFastScanBlockWidth; v++ {
+		off := offsets[v]
+		code := flatCodes[off : off+codeBytes]
+		b := 0
+		for ; b+4 <= codeBytes; b += 4 {
+			base := b * RaBitQFastScanBlockWidth
+			dst[base+v] = code[b]
+			dst[base+RaBitQFastScanBlockWidth+v] = code[b+1]
+			dst[base+2*RaBitQFastScanBlockWidth+v] = code[b+2]
+			dst[base+3*RaBitQFastScanBlockWidth+v] = code[b+3]
+		}
+		for ; b < codeBytes; b++ {
+			dst[b*RaBitQFastScanBlockWidth+v] = code[b]
 		}
 	}
 }

@@ -1195,6 +1195,8 @@ type columnVectorGraphRabitQFastScanQuantizedScorer struct {
 	queryLUT                      []uint8
 	lutScale                      float64
 	lutOffset                     float64
+	scaledLutScale                float64
+	scaledLutOffset               float64
 	bytesPerCode                  int
 	codeDimensions                int
 	numNibbles                    int
@@ -1329,6 +1331,8 @@ func (r *columnVectorGraphPhysicalRowReader) prepareRabitQFastScanQuantizedScore
 		queryLUT:                      scratch.quantizedRabitQFastScanLUT,
 		lutScale:                      lutScale,
 		lutOffset:                     lutOffset,
+		scaledLutScale:                lutScale / float64(codeDims),
+		scaledLutOffset:               lutOffset / float64(codeDims),
 		bytesPerCode:                  plan.BytesPerCode(),
 		codeDimensions:                codeDims,
 		numNibbles:                    numNibbles,
@@ -1355,8 +1359,7 @@ func (s *columnVectorGraphRabitQFastScanQuantizedScorer) scoreFromAcc(ordinal in
 	if !(qdpInv > 0) || math.IsInf(float64(qdpInv), 0) {
 		return 0, fmt.Errorf("%w: column_graph quantized index %q rabitq_1bit_fastscan quantized_dot_product_inv=%v invalid", ErrVectorIndexSearchUnavailable, s.indexName, qdpInv)
 	}
-	weightedSignDot := float64(acc)*s.lutScale + s.lutOffset
-	cosEst := weightedSignDot / (float64(qdpInv) * float64(s.codeDimensions))
+	cosEst := (float64(acc)*s.scaledLutScale + s.scaledLutOffset) / float64(qdpInv)
 	if math.IsNaN(cosEst) || math.IsInf(cosEst, 0) {
 		return 0, fmt.Errorf("%w: column_graph quantized index %q rabitq_1bit_fastscan cosine score ordinal=%d invalid", ErrVectorIndexSearchUnavailable, s.indexName, ordinal)
 	}
@@ -1428,7 +1431,14 @@ func (s *columnVectorGraphRabitQFastScanQuantizedScorer) scoreOrdinals(ordinals 
 	rows := s.codeRows.Rows()
 	bytesPerCode := s.bytesPerCode
 	blockBytes := vectorops.RaBitQFastScanBlockBytes(bytesPerCode)
+	scaledLutScale := s.scaledLutScale
+	scaledLutOffset := s.scaledLutOffset
+	maxCodeCount := uint32(s.codeDimensions)
+	isCosine := s.metric == VectorMetricCosine
+	codeCountPayload := s.codeCountPayload
+	qdpInvPayload := s.quantizedDotProductInvPayload
 	var blockOut [vectorops.RaBitQFastScanBlockWidth]uint16
+	var byteOffsets [vectorops.RaBitQFastScanBlockWidth]int
 
 	i := 0
 	for i < len(ordinals) {
@@ -1444,8 +1454,8 @@ func (s *columnVectorGraphRabitQFastScanQuantizedScorer) scoreOrdinals(ordinals 
 			continue
 		}
 
-		// Transpose up to 32 valid ordinals on demand into the bounded per-query
-		// scratch buffer and score via RaBitQFastScanBlock32.
+		// SIMD gather + transpose up to 32 valid ordinals into the bounded per-query
+		// scratch buffer and score via RaBitQFastScanBlock32 (zero heap sidecar).
 		rem := len(ordinals) - i
 		if rem >= 4 {
 			cnt := rem
@@ -1458,6 +1468,7 @@ func (s *columnVectorGraphRabitQFastScanQuantizedScorer) scoreOrdinals(ordinals 
 				if ord < 0 || ord >= rows {
 					break
 				}
+				byteOffsets[validCnt] = ord * bytesPerCode
 				validCnt++
 			}
 			if validCnt >= 4 {
@@ -1467,29 +1478,49 @@ func (s *columnVectorGraphRabitQFastScanQuantizedScorer) scoreOrdinals(ordinals 
 					scratch.quantizedRabitQFastScanBlock = scratch.quantizedRabitQFastScanBlock[:blockBytes]
 				}
 				block := scratch.quantizedRabitQFastScanBlock
-				for v := 0; v < validCnt; v++ {
-					start := ordinals[i+v] * bytesPerCode
-					code := s.codePayload[start : start+bytesPerCode]
-					b := 0
-					for ; b+4 <= bytesPerCode; b += 4 {
-						base := b * vectorops.RaBitQFastScanBlockWidth
-						block[base+v] = code[b]
-						block[base+vectorops.RaBitQFastScanBlockWidth+v] = code[b+1]
-						block[base+2*vectorops.RaBitQFastScanBlockWidth+v] = code[b+2]
-						block[base+3*vectorops.RaBitQFastScanBlockWidth+v] = code[b+3]
-					}
-					for ; b < bytesPerCode; b++ {
-						block[b*vectorops.RaBitQFastScanBlockWidth+v] = code[b]
-					}
-				}
-				vectorops.RaBitQFastScanBlock32(block, s.queryLUT, s.numNibbles, &blockOut)
-				for v := 0; v < validCnt; v++ {
-					score, err := s.scoreFromAcc(ordinals[i+v], blockOut[v])
+				if !vectorops.PackRaBitQFastScanBlock32Indexed(block, s.codePayload, byteOffsets[:validCnt], bytesPerCode) {
+					score, err := s.scoreOrdinalUnchecked(o0)
 					if err != nil {
 						columnVectorGraphNativeSearchFinishDistanceKernel(stats, scoreStart)
-						return dst[:i+v], err
+						return dst[:i], err
 					}
-					dst[i+v] = score
+					dst[i] = score
+					i++
+					continue
+				}
+				vectorops.RaBitQFastScanBlock32(block, s.queryLUT, s.numNibbles, &blockOut)
+				if isCosine {
+					ordSlice := ordinals[i : i+validCnt]
+					out := dst[i : i+validCnt]
+					for v := 0; v < validCnt; v++ {
+						ord := ordSlice[v]
+						side := ord * 4
+						if binary.LittleEndian.Uint32(codeCountPayload[side:side+4]) <= maxCodeCount {
+							qdpInv := math.Float32frombits(binary.LittleEndian.Uint32(qdpInvPayload[side : side+4]))
+							if qdpInv > 0 && !math.IsInf(float64(qdpInv), 0) {
+								cosEst := (float64(blockOut[v])*scaledLutScale + scaledLutOffset) / float64(qdpInv)
+								if !math.IsNaN(cosEst) && !math.IsInf(cosEst, 0) {
+									out[v] = cosEst
+									continue
+								}
+							}
+						}
+						score, err := s.scoreFromAcc(ord, blockOut[v])
+						if err != nil {
+							columnVectorGraphNativeSearchFinishDistanceKernel(stats, scoreStart)
+							return dst[:i+v], err
+						}
+						out[v] = score
+					}
+				} else {
+					for v := 0; v < validCnt; v++ {
+						score, err := s.scoreFromAcc(ordinals[i+v], blockOut[v])
+						if err != nil {
+							columnVectorGraphNativeSearchFinishDistanceKernel(stats, scoreStart)
+							return dst[:i+v], err
+						}
+						dst[i+v] = score
+					}
 				}
 				i += validCnt
 				continue
