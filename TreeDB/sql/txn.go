@@ -287,10 +287,68 @@ func anyToQueryValue(v any) query.Value {
 		return query.StringValue(x)
 	default:
 		if raw, err := json.Marshal(x); err == nil {
-			return query.BytesValue(raw)
+			return query.StringValue(string(raw))
 		}
 		return query.NullValue()
 	}
+}
+
+func fillTupleFromScalarsForTx(
+	col *collections.Collection,
+	docFmt collections.DocumentFormat,
+	doc []byte,
+	paths []string,
+	scalars []collections.ProjectedScalar,
+	tuple []query.Value,
+) error {
+	var hasOther bool
+	for i, s := range scalars {
+		if s.Kind == collections.ProjectedScalarOther {
+			hasOther = true
+		} else {
+			tuple[i] = query.ValueFromProjectedScalar(s)
+		}
+	}
+	if !hasOther {
+		return nil
+	}
+	var rawJSON []byte
+	switch docFmt {
+	case collections.DocumentFormatTemplateV1:
+		mat, err := col.NewStoredDocumentJSONMaterializer()
+		if err != nil {
+			return err
+		}
+		defer func() { _ = mat.Close() }()
+		rawJSON, err = mat.MaterializeJSONInto(nil, doc)
+		if err != nil {
+			return err
+		}
+	case collections.DocumentFormatBSON:
+		var m bson.M
+		if err := bson.Unmarshal(doc, &m); err != nil {
+			return err
+		}
+		var err error
+		rawJSON, err = json.Marshal(m)
+		if err != nil {
+			return err
+		}
+	default:
+		rawJSON = doc
+	}
+	var root any
+	dec := json.NewDecoder(strings.NewReader(string(rawJSON)))
+	dec.UseNumber()
+	if err := dec.Decode(&root); err != nil {
+		return err
+	}
+	for i, s := range scalars {
+		if s.Kind == collections.ProjectedScalarOther {
+			tuple[i] = lookupJSONPathValue(root, paths[i])
+		}
+	}
+	return nil
 }
 
 func (c *sqlConn) beginMVCC(ctx context.Context, opts driver.TxOptions) (driver.Tx, error) {
@@ -355,9 +413,7 @@ func (c *sqlConn) execSQLTxnControl(ctx context.Context, kind sqlTxnControlKind,
 			return nil, fmt.Errorf("%w: COMMIT with no active transaction", ErrTransactionsUnsupported)
 		}
 		tx := c.activeTx
-		c.activeTx = nil
-		c.inReadOnlyTx = false
-		c.txManagedByDriver = false
+		c.clearActiveTx(tx)
 		if err := tx.Commit(ctx); err != nil {
 			_ = tx.Abort()
 			return nil, err
@@ -369,9 +425,7 @@ func (c *sqlConn) execSQLTxnControl(ctx context.Context, kind sqlTxnControlKind,
 			return nil, fmt.Errorf("%w: ROLLBACK with no active transaction", ErrTransactionsUnsupported)
 		}
 		tx := c.activeTx
-		c.activeTx = nil
-		c.inReadOnlyTx = false
-		c.txManagedByDriver = false
+		c.clearActiveTx(tx)
 		if err := tx.Abort(); err != nil {
 			return nil, err
 		}
@@ -1110,16 +1164,16 @@ func executeSelectInTx(
 				if _, err := proj.Extract(doc, scalars); err != nil {
 					return query.Row{}, nil, false, err
 				}
-				for i, s := range scalars {
-					tuple[i] = query.ValueFromProjectedScalar(s)
+				if err := fillTupleFromScalarsForTx(col, docFmt, doc, paths, scalars, tuple); err != nil {
+					return query.Row{}, nil, false, err
 				}
 			}
 		} else if proj != nil {
 			if _, err := proj.Extract(doc, scalars); err != nil {
 				return query.Row{}, nil, false, err
 			}
-			for i, s := range scalars {
-				tuple[i] = query.ValueFromProjectedScalar(s)
+			if err := fillTupleFromScalarsForTx(col, docFmt, doc, paths, scalars, tuple); err != nil {
+				return query.Row{}, nil, false, err
 			}
 		}
 		meta := query.RowMeta{
@@ -1701,16 +1755,16 @@ func executeGroupedSelectInTx(
 				if _, err := proj.Extract(rec.Document, scalars); err != nil {
 					return false, err
 				}
-				for i, s := range scalars {
-					tuple[i] = query.ValueFromProjectedScalar(s)
+				if err := fillTupleFromScalarsForTx(col, docFmt, rec.Document, paths, scalars, tuple); err != nil {
+					return false, err
 				}
 			}
 		} else if proj != nil {
 			if _, err := proj.Extract(rec.Document, scalars); err != nil {
 				return false, err
 			}
-			for i, s := range scalars {
-				tuple[i] = query.ValueFromProjectedScalar(s)
+			if err := fillTupleFromScalarsForTx(col, docFmt, rec.Document, paths, scalars, tuple); err != nil {
+				return false, err
 			}
 		}
 		meta := query.RowMeta{

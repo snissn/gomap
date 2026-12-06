@@ -802,6 +802,44 @@ func TestSQLTxn_PointLookupMemoryBudgetEnforced(t *testing.T) {
 	}
 }
 
+func TestSQLTxn_StructuredFieldsMaterialized(t *testing.T) {
+	mgr, cleanup := openTestManager(t)
+	defer cleanup()
+	db := tdbsql.OpenDB(mgr)
+	defer func() { _ = db.Close() }()
+
+	if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+		Name:    "nested",
+		Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatJSON},
+	}); err != nil {
+		t.Fatalf("create table: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO nested (_id, _doc) VALUES ('n1', '{"obj":{"a":1},"arr":[1,2]}')`); err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+
+	tx, err := db.Begin()
+	if err != nil {
+		t.Fatalf("Begin: %v", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var objStr, arrStr string
+	if err := tx.QueryRow(`SELECT obj, arr FROM nested WHERE _id = 'n1'`).Scan(&objStr, &arrStr); err != nil {
+		t.Fatalf("SELECT obj, arr: %v", err)
+	}
+	if objStr == "" || arrStr == "" {
+		t.Fatalf("expected non-empty structured fields, got obj=%q arr=%q", objStr, arrStr)
+	}
+	var cObj, cArr int64
+	if err := tx.QueryRow(`SELECT COUNT(obj), COUNT(arr) FROM nested`).Scan(&cObj, &cArr); err != nil {
+		t.Fatalf("COUNT(obj), COUNT(arr): %v", err)
+	}
+	if cObj != 1 || cArr != 1 {
+		t.Fatalf("expected COUNT(obj)=1, COUNT(arr)=1, got (%d, %d)", cObj, cArr)
+	}
+}
+
 func TestSQLTxn_MaxResultBytesEnforcedOnPointAndGroupedPaths(t *testing.T) {
 	mgr, cleanup := openTestManager(t)
 	defer cleanup()
