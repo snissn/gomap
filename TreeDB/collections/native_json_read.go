@@ -1006,7 +1006,7 @@ func nativeCOWDecoderRetentionSizes(shape valuelog.COWRecordShape) (valuelog.COW
 	switch shape.Codec {
 	case valuelog.BlockCodecSnappy, valuelog.BlockCodecLZ4:
 		return valuelog.COWBlockDecoderRetentionSizes(shape.Codec, shape.RawBytes, shape.PayloadBytes())
-	case valuelog.BlockCodecZSTD:
+	case valuelog.BlockCodecZSTD, valuelog.BlockCodecZSTDByteSplit4:
 		return valuelog.COWBoundedDecoderRetentionSizes(shape.RawBytes, shape.PayloadBytes(), max(shape.RawBytes, 2048))
 	default:
 		return valuelog.COWDecoderAllocationSizes{}, valuelog.ErrCOWReadUnsupported
@@ -1050,7 +1050,7 @@ func newNativeCOWDecoder(shape valuelog.COWRecordShape, sizes valuelog.COWDecode
 	switch shape.Codec {
 	case valuelog.BlockCodecSnappy, valuelog.BlockCodecLZ4:
 		return valuelog.NewCOWBlockDecoder(shape.Codec, shape.RawBytes, shape.PayloadBytes(), admit)
-	case valuelog.BlockCodecZSTD:
+	case valuelog.BlockCodecZSTD, valuelog.BlockCodecZSTDByteSplit4:
 		return valuelog.NewCOWBoundedDecoder(0, nil, nil, shape.RawBytes, shape.PayloadBytes(), max(shape.RawBytes, 2048), receipt, base)
 	default:
 		return nil, valuelog.ErrCOWReadUnsupported

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math/bits"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -32,9 +33,13 @@ const (
 	maxFrameK           = 255
 	frameFlagCompressed = byte(1 << 0)
 
-	blockCodecSnappy = uint8(1)
-	blockCodecLZ4    = uint8(2)
-	blockCodecZSTD   = uint8(3)
+	blockCodecSnappy         = uint8(1)
+	blockCodecLZ4            = uint8(2)
+	blockCodecZSTD           = uint8(3)
+	blockCodecZSTDByteSplit4 = uint8(4)
+
+	byteSplit4FlagRot1     = byte(1 << 4)
+	byteSplit4ReservedMask = byte(0xE0)
 
 	laneBits              = 8
 	seqBits               = 31 - laneBits
@@ -618,9 +623,99 @@ func (s *vlogStore) decompressFrame(codecID uint8, dictID uint64, payload []byte
 			return nil, ErrCorrupt
 		}
 		return out, nil
+	case blockCodecZSTDByteSplit4:
+		return s.decompressByteSplit4Frame(payload, rawLen)
 	default:
 		return nil, fmt.Errorf("readonly: unsupported value-log block codec id %d", codecID)
 	}
+}
+
+func (s *vlogStore) decompressByteSplit4Frame(payload []byte, rawLen uint32) ([]byte, error) {
+	n := int(rawLen)
+	if n < 4 || len(payload) < 1 {
+		return nil, ErrCorrupt
+	}
+	flags := payload[0]
+	if flags&byteSplit4ReservedMask != 0 {
+		return nil, ErrCorrupt
+	}
+	planeMask := flags & 0x0F
+	rot1 := flags&byteSplit4FlagRot1 != 0
+
+	elems := n >> 2
+	tail := n & 3
+	pos := 1
+
+	var planes [4][]byte
+	compPlanes := bits.OnesCount8(planeMask)
+	var dec *zstd.Decoder
+	var decBuf []byte
+	if compPlanes > 0 {
+		var err error
+		dec, err = s.getZstdDecoder()
+		if err != nil {
+			return nil, err
+		}
+		defer s.zstdDecPool.Put(dec)
+		decBuf = make([]byte, 0, compPlanes*elems)
+	}
+
+	decOff := 0
+	for p := 0; p < 4; p++ {
+		if planeMask&(1<<uint(p)) != 0 {
+			if pos+4 > len(payload) {
+				return nil, ErrCorrupt
+			}
+			compLen := binary.LittleEndian.Uint32(payload[pos : pos+4])
+			pos += 4
+			if uint64(compLen) > uint64(len(payload)-pos) {
+				return nil, ErrCorrupt
+			}
+			planeOut, err := dec.DecodeAll(payload[pos:pos+int(compLen)], decBuf[decOff:decOff:decOff+elems])
+			if err != nil {
+				return nil, err
+			}
+			if len(planeOut) != elems {
+				return nil, ErrCorrupt
+			}
+			planes[p] = planeOut
+			decOff += elems
+			pos += int(compLen)
+		} else {
+			if elems > len(payload)-pos {
+				return nil, ErrCorrupt
+			}
+			planes[p] = payload[pos : pos+elems]
+			pos += elems
+		}
+	}
+
+	if pos+tail != len(payload) {
+		return nil, ErrCorrupt
+	}
+
+	out := make([]byte, n)
+	p0, p1, p2, p3 := planes[0], planes[1], planes[2], planes[3]
+	if rot1 {
+		for i := 0; i < elems; i++ {
+			u := uint32(p0[i])<<24 | uint32(p1[i])<<16 | uint32(p2[i])<<8 | uint32(p3[i])
+			u = bits.RotateLeft32(u, -1)
+			off := i << 2
+			binary.LittleEndian.PutUint32(out[off:off+4], u)
+		}
+	} else {
+		for i := 0; i < elems; i++ {
+			off := i << 2
+			out[off] = p3[i]
+			out[off+1] = p2[i]
+			out[off+2] = p1[i]
+			out[off+3] = p0[i]
+		}
+	}
+	if tail > 0 {
+		copy(out[n-tail:], payload[pos:])
+	}
+	return out, nil
 }
 
 func (s *vlogStore) getZstdDecoder() (*zstd.Decoder, error) {
