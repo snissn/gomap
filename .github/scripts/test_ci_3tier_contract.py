@@ -207,9 +207,13 @@ class TestWorkflowYAMLContracts(unittest.TestCase):
         self.assertIsNotNone(fuzz_step, "missing storagefuzz native fuzz/stress step in treedb-ubuntu")
         self.assertEqual(str(fuzz_step.get("if", "")), "${{ runner.os == 'Linux' && matrix.shard == 1 }}")
         self.assertEqual(str((fuzz_step.get("env") or {}).get("TREEDB_STORAGEFUZZ_STRESS", "")), "1")
-        self.assertIn("TestStorage(CutMatrix|ProcessKill)", str(fuzz_step.get("run", "")))
-        self.assertIn("-fuzz '^FuzzStorageKV$'", str(fuzz_step.get("run", "")))
-        self.assertIn("-fuzztime=10s", str(fuzz_step.get("run", "")))
+        fuzz_run = str(fuzz_step.get("run", ""))
+        self.assertIn("TestStorage(CutMatrix|ProcessKill|FaultInjectStress)", fuzz_run)
+        self.assertIn("Test(COWPressureEvictionFuzz|COWProcessKillStress|PITRBackupRestoreFuzz)", fuzz_run)
+        self.assertIn("-fuzz '^FuzzStorageKV$'", fuzz_run)
+        self.assertIn("-fuzztime=60s", fuzz_run)
+        self.assertIn("-fuzz '^FuzzStorageCollections$'", fuzz_run)
+        self.assertIn("-fuzztime=30s", fuzz_run)
 
         race_steps = doc["jobs"]["treedb-race"]["steps"]
         race_stress_step = next(
@@ -219,7 +223,9 @@ class TestWorkflowYAMLContracts(unittest.TestCase):
         self.assertIsNotNone(race_stress_step, "missing storagefuzz -race stress step in treedb-race")
         self.assertEqual(str(race_stress_step.get("if", "")), "${{ matrix.shard == 1 }}")
         self.assertEqual(str((race_stress_step.get("env") or {}).get("TREEDB_STORAGEFUZZ_STRESS", "")), "1")
-        self.assertIn("TestStorageRaceStress", str(race_stress_step.get("run", "")))
+        race_run = str(race_stress_step.get("run", ""))
+        self.assertIn("TestStorageRaceStress", race_run)
+        self.assertIn("TestCOWConcurrentRaceChaos", race_run)
         # No non-matrix job in ci-full-sweep.yml may reference matrix.*
         for job_name, job in doc["jobs"].items():
             if isinstance(job, dict) and "strategy" not in job:

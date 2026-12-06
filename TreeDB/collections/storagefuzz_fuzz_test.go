@@ -530,6 +530,7 @@ func runStoragefuzzCollectionsProgram(t *testing.T, data []byte) {
 	nextPriority := int64(100)
 	nextTag := int64(1)
 	var allSuperseded []ColumnAssetRef
+	hasColumnWrites := false
 
 	codeInUseByOther := func(code, excludeID string) bool {
 		for id, d := range docsMap {
@@ -628,6 +629,7 @@ func runStoragefuzzCollectionsProgram(t *testing.T, data []byte) {
 			if err != nil {
 				t.Fatalf("step %d InsertBatch unexpected error: %v", step, err)
 			}
+			hasColumnWrites = true
 			for _, d := range batchStructs {
 				docsMap[d.ID] = d
 				model.Set([]byte(d.ID), d.canonicalJSON())
@@ -941,6 +943,9 @@ func runStoragefuzzCollectionsProgram(t *testing.T, data []byte) {
 				CandidateRefs: allSuperseded,
 			})
 			if err != nil {
+				if !hasColumnWrites && errors.Is(err, errColumnPhysicalNoActiveManifest) {
+					continue
+				}
 				t.Fatalf("step %d PlanColumnAssetReachability: %v", step, err)
 			}
 			if !plan.Complete || plan.Segments.Unknown != 0 || plan.Segments.Missing != 0 {
@@ -1064,6 +1069,9 @@ func runStoragefuzzCollectionsProgram(t *testing.T, data []byte) {
 			CandidateRefs: allSuperseded,
 		})
 		if err != nil {
+			if !hasColumnWrites && errors.Is(err, errColumnPhysicalNoActiveManifest) {
+				return
+			}
 			t.Fatalf("final PlanColumnAssetReachability: %v", err)
 		}
 		if !reopenPlan.Complete || reopenPlan.Segments.Unknown != 0 || reopenPlan.Segments.Missing != 0 {

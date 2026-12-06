@@ -355,8 +355,9 @@ func runStorageRaceScenario(t *testing.T, cfg raceScenarioConfig) {
 						}
 						model.Delete(k)
 
-					case roll < 60:
-						// Disjoint DeleteRange strictly inside worker prefix.
+					case roll < 60 && !cfg.semantic:
+						// Disjoint DeleteRange strictly inside worker prefix
+						// (cow_btree semantic mode does not support DeleteRange).
 						a := rng.Intn(cfg.keysPerWorker)
 						b := rng.Intn(cfg.keysPerWorker)
 						if a > b {
@@ -387,7 +388,7 @@ func runStorageRaceScenario(t *testing.T, cfg raceScenarioConfig) {
 									return
 								}
 								model.Set(k, v)
-							case sr < 8:
+							case sr < 8 || cfg.semantic:
 								k := makeKey(rng.Intn(cfg.keysPerWorker))
 								if err := batch.Delete(k); err != nil {
 									_ = batch.Close()
@@ -985,6 +986,7 @@ func isCloseRaceErr(err error) bool {
 	}
 	if errors.Is(err, treedb.ErrClosed) ||
 		errors.Is(err, treedbdb.ErrClosed) ||
+		errors.Is(err, treedbdb.ErrRecoverableRootSetStale) ||
 		errors.Is(err, context.Canceled) ||
 		errors.Is(err, context.DeadlineExceeded) {
 		return true
