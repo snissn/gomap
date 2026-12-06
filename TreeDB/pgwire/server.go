@@ -2565,17 +2565,29 @@ func (c *connHandler) inferParamOIDs(ast tdbsql.Stmt) ([]uint32, error) {
 		}
 		collectExprParamOIDs(s.Where, scope, oids)
 	case *tdbsql.InsertStmt:
-		schemaOIDs := schemaParamOIDMap(c.lookupRowSchema(s.Table))
+		if s.Table == "" {
+			return nil, nil
+		}
+		col, err := c.srv.mgr.OpenCollection(s.Table)
+		if err != nil {
+			return nil, nil
+		}
+		meta := col.Meta()
+		schemaOIDs := schemaParamOIDMap(meta.Options.RowSchema)
 		if schemaOIDs == nil {
 			return nil, nil
 		}
+		cols := s.Columns
+		if len(cols) == 0 {
+			cols = tdbsql.DeclaredSchemaColumns(meta)
+		}
 		for _, row := range s.Rows {
 			for ci, expr := range row {
-				if ci >= len(s.Columns) {
+				if ci >= len(cols) {
 					break
 				}
 				if pe, ok := expr.(*tdbsql.ParamExpr); ok && pe.Index >= 0 && pe.Index < len(oids) {
-					if oid, found := schemaOIDs[s.Columns[ci]]; found {
+					if oid, found := schemaOIDs[cols[ci]]; found {
 						oids[pe.Index] = oid
 					}
 				}

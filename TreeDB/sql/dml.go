@@ -72,7 +72,7 @@ func ExecInsert(
 
 	effectiveStmt := stmt
 	if len(stmt.Columns) == 0 {
-		schemaCols := declaredSchemaColumns(meta)
+		schemaCols := DeclaredSchemaColumns(meta)
 		if len(schemaCols) == 0 {
 			return 0, fmt.Errorf("treedb/sql: positional INSERT INTO %q requires declared schema columns; specify an explicit column list", stmt.Table)
 		}
@@ -1789,7 +1789,9 @@ func nextAutoRowID() []byte {
 	return []byte(bson.NewObjectID().Hex())
 }
 
-func declaredSchemaColumns(meta collections.CollectionMeta) []string {
+// DeclaredSchemaColumns returns the ordered declared column names for a
+// collection, matching positional INSERT column resolution order.
+func DeclaredSchemaColumns(meta collections.CollectionMeta) []string {
 	if meta.Options.DeclaredColumns != nil && len(*meta.Options.DeclaredColumns) > 0 {
 		return append([]string(nil), (*meta.Options.DeclaredColumns)...)
 	}
