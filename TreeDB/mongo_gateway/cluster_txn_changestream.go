@@ -99,7 +99,13 @@ type ClusterSingleOwnerProvider interface {
 }
 
 func (s *Server) clusterSingleOwnerSupported() bool {
-	if s == nil || !s.clusterSubmitterConfigured() || s.Collections == nil {
+	if s == nil || !s.clusterSubmitterConfigured() {
+		return false
+	}
+	if _, ok := s.ClusterSubmitter.(ClusterMultiShardTxnProvider); ok {
+		return true
+	}
+	if s.Collections == nil {
 		return false
 	}
 	_, ok := s.ClusterSubmitter.(ClusterSingleOwnerProvider)

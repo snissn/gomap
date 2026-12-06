@@ -31,18 +31,21 @@ type mongoChangeStreamStage struct {
 }
 
 type mongoChangeStreamCursor struct {
-	mu              sync.Mutex
-	collections     *collections.CollectionManager
-	stream          *collections.ChangeStream
-	stages          []mongoChangeStreamStage
-	dbWide          bool
-	dbName          string
-	collectionName  string
-	lastToken       collections.ChangeResumeToken
-	pendingEvent    collections.ChangeEvent
-	hasPendingEvent bool
-	invalidated     bool
-	closed          atomic.Bool
+	mu                    sync.Mutex
+	collections           *collections.CollectionManager
+	stream                *collections.ChangeStream
+	multiGroup            *multiGroupChangeStream
+	stages                []mongoChangeStreamStage
+	dbWide                bool
+	dbName                string
+	collectionName        string
+	lastToken             collections.ChangeResumeToken
+	lastCompositeToken    CompositeResumeToken
+	pendingEvent          collections.ChangeEvent
+	pendingCompositeToken CompositeResumeToken
+	hasPendingEvent       bool
+	invalidated           bool
+	closed                atomic.Bool
 }
 
 func (s *Server) maxChangeStreamBatchBytes() int {
@@ -66,6 +69,9 @@ func (c *mongoChangeStreamCursor) close() {
 	}
 	if c.stream != nil {
 		_ = c.stream.Close()
+	}
+	if c.multiGroup != nil {
+		_ = c.multiGroup.Close()
 	}
 }
 
@@ -176,6 +182,62 @@ func parseChangeStreamOptions(stage wire.Document) (collections.WatchOptions, er
 	return opts, nil
 }
 
+func parseMultiGroupChangeStreamOptions(stage wire.Document) (resumeAfter *CompositeResumeToken, fullDocument string, err error) {
+	val := bson.Raw(stage).Lookup("$changeStream")
+	optsDoc, ok := val.DocumentOK()
+	if !ok {
+		return nil, "", errors.New("$changeStream specification must be a document")
+	}
+	elems, err := optsDoc.Elements()
+	if err != nil {
+		return nil, "", err
+	}
+	var startAfter *CompositeResumeToken
+	for _, elem := range elems {
+		key, err := elem.KeyErr()
+		if err != nil {
+			return nil, "", err
+		}
+		switch key {
+		case "resumeAfter":
+			tok, err := parseCompositeResumeTokenField(optsDoc, "resumeAfter")
+			if err != nil {
+				return nil, "", err
+			}
+			resumeAfter = tok
+		case "startAfter":
+			tok, err := parseCompositeResumeTokenField(optsDoc, "startAfter")
+			if err != nil {
+				return nil, "", err
+			}
+			startAfter = tok
+		case "fullDocument":
+			mode, ok := elem.Value().StringValueOK()
+			if !ok {
+				return nil, "", errors.New("$changeStream.fullDocument must be a string")
+			}
+			if mode != "default" && mode != "updateLookup" {
+				return nil, "", fmt.Errorf("unsupported $changeStream.fullDocument mode %q", mode)
+			}
+			fullDocument = mode
+		case "fullDocumentBeforeChange":
+			mode, ok := elem.Value().StringValueOK()
+			if !ok || mode != "off" {
+				return nil, "", errors.New("$changeStream.fullDocumentBeforeChange only supports 'off'")
+			}
+		default:
+			return nil, "", fmt.Errorf("unsupported $changeStream option %q", key)
+		}
+	}
+	if resumeAfter != nil && startAfter != nil {
+		return nil, "", errors.New("cannot specify both resumeAfter and startAfter")
+	}
+	if resumeAfter == nil && startAfter != nil {
+		resumeAfter = startAfter
+	}
+	return resumeAfter, fullDocument, nil
+}
+
 func compileChangeStreamDownstreamStages(pipeline []wire.Document) ([]mongoChangeStreamStage, error) {
 	if len(pipeline) <= 1 {
 		return nil, nil
@@ -236,14 +298,18 @@ func changeStreamProjectionExcludesID(fields map[string]struct{}) bool {
 }
 
 func formatInvalidateEventDocument(tok collections.ChangeResumeToken, clusterTime time.Time) (wire.Document, error) {
+	return formatInvalidateEventDocumentWithToken(tok.EncodeHex(), tok.OpIndex, clusterTime)
+}
+
+func formatInvalidateEventDocumentWithToken(tokenHex string, opIndex uint32, clusterTime time.Time) (wire.Document, error) {
 	tsSec := uint32(time.Now().Unix())
 	if !clusterTime.IsZero() && clusterTime.Unix() > 0 {
 		tsSec = uint32(clusterTime.Unix())
 	}
 	doc := bson.D{
-		{Key: "_id", Value: bson.D{{Key: "_data", Value: tok.EncodeHex()}}},
+		{Key: "_id", Value: bson.D{{Key: "_data", Value: tokenHex}}},
 		{Key: "operationType", Value: "invalidate"},
-		{Key: "clusterTime", Value: bson.Timestamp{T: tsSec, I: tok.OpIndex + 1}},
+		{Key: "clusterTime", Value: bson.Timestamp{T: tsSec, I: opIndex + 1}},
 	}
 	return marshalDocument(doc)
 }
@@ -392,8 +458,12 @@ func buildChangeEventUpdateDescription(mgr *collections.CollectionManager, ev co
 }
 
 func formatChangeEventDocument(mgr *collections.CollectionManager, ev collections.ChangeEvent) (wire.Document, error) {
+	return formatChangeEventDocumentWithToken(mgr, ev, ev.Token.EncodeHex())
+}
+
+func formatChangeEventDocumentWithToken(mgr *collections.CollectionManager, ev collections.ChangeEvent, tokenHex string) (wire.Document, error) {
 	if ev.OperationType == collections.ChangeOpInvalidate {
-		return formatInvalidateEventDocument(ev.Token, ev.ClusterTime)
+		return formatInvalidateEventDocumentWithToken(tokenHex, ev.Token.OpIndex, ev.ClusterTime)
 	}
 	nsDB, nsColl := ev.Collection, ""
 	if idx := strings.IndexByte(ev.Collection, '.'); idx >= 0 {
@@ -409,7 +479,7 @@ func formatChangeEventDocument(mgr *collections.CollectionManager, ev collection
 		nsDoc = append(nsDoc, bson.E{Key: "coll", Value: nsColl})
 	}
 	doc := bson.D{
-		{Key: "_id", Value: bson.D{{Key: "_data", Value: ev.Token.EncodeHex()}}},
+		{Key: "_id", Value: bson.D{{Key: "_data", Value: tokenHex}}},
 		{Key: "operationType", Value: string(ev.OperationType)},
 		{Key: "clusterTime", Value: bson.Timestamp{T: tsSec, I: ev.Token.OpIndex + 1}},
 		{Key: "ns", Value: nsDoc},
@@ -469,6 +539,10 @@ func applyChangeStreamStages(evDoc wire.Document, stages []mongoChangeStreamStag
 }
 
 func marshalChangeStreamCursorResponse(ns string, cursorID int64, batchKey string, batch []wire.Document, postToken collections.ChangeResumeToken) (wire.Document, error) {
+	return marshalChangeStreamCursorResponseWithToken(ns, cursorID, batchKey, batch, postToken.EncodeHex())
+}
+
+func marshalChangeStreamCursorResponseWithToken(ns string, cursorID int64, batchKey string, batch []wire.Document, postTokenHex string) (wire.Document, error) {
 	arr := make(bson.A, len(batch))
 	for i, d := range batch {
 		arr[i] = bson.Raw(d)
@@ -477,7 +551,7 @@ func marshalChangeStreamCursorResponse(ns string, cursorID int64, batchKey strin
 		{Key: batchKey, Value: arr},
 		{Key: "id", Value: cursorID},
 		{Key: "ns", Value: ns},
-		{Key: "postBatchResumeToken", Value: bson.D{{Key: "_data", Value: postToken.EncodeHex()}}},
+		{Key: "postBatchResumeToken", Value: bson.D{{Key: "_data", Value: postTokenHex}}},
 	}
 	return marshalDocument(bson.D{
 		{Key: "cursor", Value: cursorDoc},
@@ -486,13 +560,20 @@ func marshalChangeStreamCursorResponse(ns string, cursorID int64, batchKey strin
 }
 
 func (s *Server) changeStreamAggregateResponse(ctx context.Context, command wire.Document, pipeline []wire.Document, cursorOwner int64) (wire.Document, error) {
+	var (
+		useMultiGroup      bool
+		multiGroupProvider ClusterMultiGroupChangeStreamProvider
+		singleOwnerStatus  ClusterSingleOwnerStatus
+		singleSupported    bool
+	)
 	if s.clusterSubmitterConfigured() {
-		if _, supported, _ := s.clusterSingleOwnerStatus(ctx); !supported {
+		singleOwnerStatus, singleSupported, _ = s.clusterSingleOwnerStatus(ctx)
+		if mp, ok := s.ClusterSubmitter.(ClusterMultiGroupChangeStreamProvider); ok && !singleSupported {
+			useMultiGroup = true
+			multiGroupProvider = mp
+		} else if !singleSupported {
 			return commandError(commandCodeBadValue, "BadValue", "Mongo gateway $changeStream is disabled in cluster mode")
 		}
-	}
-	if s.Collections == nil {
-		return commandError(commandCodeBadValue, "BadValue", "Mongo gateway collection manager is not configured")
 	}
 
 	db, err := commandString(command, "$db")
@@ -517,14 +598,6 @@ func (s *Server) changeStreamAggregateResponse(ctx context.Context, command wire
 	}
 	explicitZeroBatchSize := batchSizeSet && batchSize == 0
 
-	watchOpts, err := parseChangeStreamOptions(pipeline[0])
-	if err != nil {
-		if errors.Is(err, collections.ErrChangeStreamInvalidToken) {
-			return commandError(commandCodeInvalidResumeToken, "InvalidResumeToken", err.Error())
-		}
-		return commandError(commandCodeBadValue, "BadValue", err.Error())
-	}
-
 	dbWide := isAggregateDatabaseTarget(command)
 	var (
 		ns         string
@@ -532,13 +605,45 @@ func (s *Server) changeStreamAggregateResponse(ctx context.Context, command wire
 	)
 	if dbWide {
 		ns = db + ".$cmd.aggregate"
-		watchOpts.CollectionPrefix = db + "."
 	} else {
 		collection, err = commandString(command, "aggregate")
 		if err != nil {
 			return commandError(commandCodeFailedToParse, "FailedToParse", err.Error())
 		}
 		ns = db + "." + collection
+	}
+
+	if !useMultiGroup && s.clusterSubmitterConfigured() {
+		if mp, ok := s.ClusterSubmitter.(ClusterMultiGroupChangeStreamProvider); ok && dbWide {
+			dbOwned := singleOwnerStatus.DatabaseWideOwned
+			if singleOwnerStatus.OwnsDatabase != nil {
+				dbOwned = singleOwnerStatus.OwnsDatabase(db)
+			}
+			if !dbOwned {
+				useMultiGroup = true
+				multiGroupProvider = mp
+			}
+		}
+	}
+
+	if useMultiGroup {
+		return s.multiGroupChangeStreamAggregateResponse(ctx, multiGroupProvider, db, collection, ns, dbWide, pipeline, batchSize, explicitZeroBatchSize, cursorOwner)
+	}
+
+	if s.Collections == nil {
+		return commandError(commandCodeBadValue, "BadValue", "Mongo gateway collection manager is not configured")
+	}
+
+	watchOpts, err := parseChangeStreamOptions(pipeline[0])
+	if err != nil {
+		if errors.Is(err, collections.ErrChangeStreamInvalidToken) {
+			return commandError(commandCodeInvalidResumeToken, "InvalidResumeToken", err.Error())
+		}
+		return commandError(commandCodeBadValue, "BadValue", err.Error())
+	}
+	if dbWide {
+		watchOpts.CollectionPrefix = db + "."
+	} else {
 		watchOpts.Collection = db + "." + collection
 	}
 	if _, errDoc, err, ok := s.authorizeClusterChangeStream(ctx, db, collection, dbWide); !ok {
@@ -634,6 +739,198 @@ func (s *Server) changeStreamAggregateResponse(ctx context.Context, command wire
 	s.cursorMu.Unlock()
 
 	return marshalChangeStreamCursorResponse(ns, cursorID, "firstBatch", firstBatch, postToken)
+}
+
+func (s *Server) multiGroupChangeStreamAggregateResponse(
+	ctx context.Context,
+	provider ClusterMultiGroupChangeStreamProvider,
+	db, collection, ns string,
+	dbWide bool,
+	pipeline []wire.Document,
+	batchSize int,
+	explicitZeroBatchSize bool,
+	cursorOwner int64,
+) (wire.Document, error) {
+	resumeAfter, _, err := parseMultiGroupChangeStreamOptions(pipeline[0])
+	if err != nil {
+		if errors.Is(err, collections.ErrChangeStreamInvalidToken) {
+			return commandError(commandCodeInvalidResumeToken, "InvalidResumeToken", err.Error())
+		}
+		return commandError(commandCodeBadValue, "BadValue", err.Error())
+	}
+	stages, err := compileChangeStreamDownstreamStages(pipeline)
+	if err != nil {
+		return commandError(commandCodeBadValue, "BadValue", err.Error())
+	}
+	if ctx != nil && ctx.Err() != nil {
+		return readCommandError(ctx, ctx.Err())
+	}
+	mgStream, err := openMultiGroupChangeStream(ctx, provider, db, collection, resumeAfter)
+	if err != nil {
+		if errors.Is(err, collections.ErrChangeStreamHistoryLost) {
+			return commandError(commandCodeChangeStreamHistoryLost, "ChangeStreamHistoryLost", err.Error())
+		}
+		if errors.Is(err, collections.ErrChangeStreamInvalidToken) {
+			return commandError(commandCodeInvalidResumeToken, "InvalidResumeToken", err.Error())
+		}
+		return readCommandError(ctx, err)
+	}
+
+	csCursor := &mongoChangeStreamCursor{
+		collections:        s.Collections,
+		multiGroup:         mgStream,
+		stages:             stages,
+		dbWide:             dbWide,
+		dbName:             db,
+		collectionName:     collection,
+		lastCompositeToken: mgStream.ResumeToken(),
+	}
+
+	var firstBatch []wire.Document
+	postToken := csCursor.lastCompositeToken.Clone()
+	invalidated := false
+	if !explicitZeroBatchSize {
+		csCursor.mu.Lock()
+		firstBatch, postToken, err = csCursor.drainMultiGroupImmediateIntoLocked(ctx, nil, 0, batchSize, s.maxChangeStreamBatchBytes())
+		if err == nil && len(firstBatch) == 0 && !csCursor.hasPendingEvent && !csCursor.invalidated {
+			scanned := csCursor.multiGroup.LatestScannedCompositeToken()
+			csCursor.lastCompositeToken = scanned
+			postToken = scanned
+		}
+		invalidated = csCursor.invalidated
+		csCursor.mu.Unlock()
+		if err != nil {
+			csCursor.close()
+			if errors.Is(err, collections.ErrChangeStreamHistoryLost) {
+				return commandError(commandCodeChangeStreamHistoryLost, "ChangeStreamHistoryLost", err.Error())
+			}
+			if errors.Is(err, errChangeStreamEventTooLarge) {
+				return commandError(commandCodeBSONObjectTooLarge, "BSONObjectTooLarge", err.Error())
+			}
+			return commandError(commandCodeBadValue, "BadValue", err.Error())
+		}
+	}
+
+	if invalidated {
+		csCursor.close()
+		return marshalChangeStreamCursorResponseWithToken(ns, 0, "firstBatch", firstBatch, postToken.EncodeHex())
+	}
+
+	var principal AuthUser
+	if user := s.authUser(cursorOwner); user != nil {
+		principal = *user
+	}
+
+	s.cursorMu.Lock()
+	if s.closed.Load() {
+		s.cursorMu.Unlock()
+		csCursor.close()
+		return commandError(commandCodeShutdownInProgress, "ShutdownInProgress", errServerClosed.Error())
+	}
+	s.reapExpiredCursorsLocked(time.Now())
+	if s.maxOpenCursors() > 0 && len(s.cursors) >= s.maxOpenCursors() {
+		s.cursorMu.Unlock()
+		csCursor.close()
+		return commandError(commandCodeBadValue, "BadValue", "maximum number of open cursors reached")
+	}
+	cursorID := s.nextCursorID.Add(1)
+	s.addCursorLocked(cursorID, &serverCursor{
+		ns:           ns,
+		owner:        cursorOwner,
+		principal:    principal,
+		changeStream: csCursor,
+		lastUsed:     time.Now(),
+	})
+	s.cursorMu.Unlock()
+
+	return marshalChangeStreamCursorResponseWithToken(ns, cursorID, "firstBatch", firstBatch, postToken.EncodeHex())
+}
+
+func (c *mongoChangeStreamCursor) drainMultiGroupImmediateIntoLocked(ctx context.Context, batch []wire.Document, batchBytes int, limit, maxBatchBytes int) ([]wire.Document, CompositeResumeToken, error) {
+	for !c.invalidated && (limit <= 0 || len(batch) < limit) {
+		var (
+			ev   collections.ChangeEvent
+			ctok CompositeResumeToken
+			ok   bool
+			err  error
+		)
+		if c.hasPendingEvent {
+			ev = c.pendingEvent
+			ctok = c.pendingCompositeToken
+			c.pendingEvent = collections.ChangeEvent{}
+			c.pendingCompositeToken = CompositeResumeToken{}
+			c.hasPendingEvent = false
+			ok = true
+		} else {
+			ev, ctok, ok, err = c.multiGroup.TryNext(ctx)
+			if err != nil {
+				return nil, c.lastCompositeToken.Clone(), err
+			}
+			if !ok {
+				break
+			}
+		}
+
+		doc, err := formatChangeEventDocumentWithToken(c.collections, ev, ctok.EncodeHex())
+		if err != nil {
+			if len(batch) > 0 {
+				c.pendingEvent = ev
+				c.pendingCompositeToken = ctok
+				c.hasPendingEvent = true
+				break
+			}
+			return nil, c.lastCompositeToken.Clone(), err
+		}
+		filtered, keep, err := applyChangeStreamStages(doc, c.stages)
+		if err != nil {
+			if len(batch) > 0 {
+				c.pendingEvent = ev
+				c.pendingCompositeToken = ctok
+				c.hasPendingEvent = true
+				break
+			}
+			return nil, c.lastCompositeToken.Clone(), err
+		}
+		isInvalidate := ev.OperationType == collections.ChangeOpInvalidate
+		if !keep {
+			c.lastCompositeToken = ctok
+			if isInvalidate {
+				c.invalidated = true
+				if c.multiGroup != nil {
+					_ = c.multiGroup.Close()
+				}
+				break
+			}
+			continue
+		}
+		docBytes := findBatchDocumentBytes(filtered, len(batch))
+		if findBatchOverheadBytes+docBytes > maxBatchBytes {
+			c.pendingEvent = ev
+			c.pendingCompositeToken = ctok
+			c.hasPendingEvent = true
+			if len(batch) > 0 {
+				break
+			}
+			return nil, c.lastCompositeToken.Clone(), errChangeStreamEventTooLarge
+		}
+		if len(batch) > 0 && findBatchOverheadBytes+batchBytes+docBytes > maxBatchBytes {
+			c.pendingEvent = ev
+			c.pendingCompositeToken = ctok
+			c.hasPendingEvent = true
+			break
+		}
+		c.lastCompositeToken = ctok
+		batch = append(batch, filtered)
+		batchBytes += docBytes
+		if isInvalidate {
+			c.invalidated = true
+			if c.multiGroup != nil {
+				_ = c.multiGroup.Close()
+			}
+			break
+		}
+	}
+	return batch, c.lastCompositeToken.Clone(), nil
 }
 
 func (c *mongoChangeStreamCursor) drainImmediate(limit, maxBatchBytes int) ([]wire.Document, collections.ChangeResumeToken, error) {
@@ -800,6 +1097,114 @@ func (s *Server) changeStreamGetMoreResponse(ctx context.Context, cursorID int64
 
 	if csCursor.closed.Load() {
 		doc, err := commandError(commandCodeCursorNotFound, "CursorNotFound", fmt.Sprintf("cursor not found: %d", cursorID))
+		return doc, true, err
+	}
+	if csCursor.multiGroup != nil {
+		maxBatchBytes := s.maxChangeStreamBatchBytes()
+		batch, postToken, err := csCursor.drainMultiGroupImmediateIntoLocked(ctx, nil, 0, limit, maxBatchBytes)
+		if err != nil {
+			return s.changeStreamCommandErrorAndCleanup(cursorID, err)
+		}
+		var awaitDuration time.Duration
+		if !maxTimeSet {
+			awaitDuration = defaultChangeStreamGetMoreAwait
+		} else if maxTimeMS > 0 {
+			awaitDuration = time.Duration(maxTimeMS) * time.Millisecond
+		}
+		if len(batch) == 0 && !csCursor.invalidated && awaitDuration > 0 {
+			if ctx == nil {
+				ctx = context.Background()
+			}
+			waitCtx, cancel := context.WithTimeout(ctx, awaitDuration)
+			defer cancel()
+			for len(batch) == 0 && !csCursor.invalidated {
+				if waitCtx.Err() != nil {
+					break
+				}
+				ev, ctok, nextErr := csCursor.multiGroup.Next(waitCtx)
+				if nextErr != nil {
+					if errors.Is(nextErr, context.DeadlineExceeded) {
+						break
+					}
+					if errors.Is(nextErr, context.Canceled) {
+						if ctx.Err() != nil {
+							doc, err2 := commandError(commandCodeShutdownInProgress, "Interrupted", ctx.Err().Error())
+							return doc, true, err2
+						}
+						break
+					}
+					return s.changeStreamCommandErrorAndCleanup(cursorID, nextErr)
+				}
+				doc, fmtErr := formatChangeEventDocumentWithToken(s.Collections, ev, ctok.EncodeHex())
+				if fmtErr != nil {
+					errDoc, err2 := commandError(commandCodeBadValue, "BadValue", fmtErr.Error())
+					return errDoc, true, err2
+				}
+				filtered, keep, stErr := applyChangeStreamStages(doc, csCursor.stages)
+				if stErr != nil {
+					errDoc, err2 := commandError(commandCodeBadValue, "BadValue", stErr.Error())
+					return errDoc, true, err2
+				}
+				isInvalidate := ev.OperationType == collections.ChangeOpInvalidate
+				if !keep {
+					csCursor.lastCompositeToken = ctok
+					postToken = ctok
+					if isInvalidate {
+						csCursor.invalidated = true
+						_ = csCursor.multiGroup.Close()
+						break
+					}
+					continue
+				}
+				docBytes := findBatchDocumentBytes(filtered, 0)
+				if findBatchOverheadBytes+docBytes > maxBatchBytes {
+					csCursor.pendingEvent = ev
+					csCursor.pendingCompositeToken = ctok
+					csCursor.hasPendingEvent = true
+					return changeStreamCommandError(cursorID, errChangeStreamEventTooLarge)
+				}
+				csCursor.lastCompositeToken = ctok
+				postToken = ctok
+				batch = append(batch, filtered)
+				if isInvalidate {
+					csCursor.invalidated = true
+					_ = csCursor.multiGroup.Close()
+					break
+				}
+				if !csCursor.invalidated && (limit <= 0 || len(batch) < limit) {
+					var extraErr error
+					batch, postToken, extraErr = csCursor.drainMultiGroupImmediateIntoLocked(ctx, batch, docBytes, limit, maxBatchBytes)
+					if extraErr != nil {
+						return changeStreamCommandError(cursorID, extraErr)
+					}
+				}
+				break
+			}
+		}
+		if len(batch) == 0 && !csCursor.hasPendingEvent && !csCursor.invalidated {
+			scanned := csCursor.multiGroup.LatestScannedCompositeToken()
+			csCursor.lastCompositeToken = scanned
+			postToken = scanned
+		}
+		invalidated := csCursor.invalidated
+		csCursor.mu.Unlock()
+		csLocked = false
+
+		responseCursorID := cursorID
+		if invalidated {
+			responseCursorID = 0
+			s.cursorMu.Lock()
+			s.deleteCursorLocked(cursorID)
+			s.cursorMu.Unlock()
+			csCursor.close()
+		} else {
+			s.cursorMu.Lock()
+			if cur := s.cursors[cursorID]; cur != nil {
+				cur.lastUsed = time.Now()
+			}
+			s.cursorMu.Unlock()
+		}
+		doc, err := marshalChangeStreamCursorResponseWithToken(ns, responseCursorID, "nextBatch", batch, postToken.EncodeHex())
 		return doc, true, err
 	}
 	if s.clusterSubmitterConfigured() {
