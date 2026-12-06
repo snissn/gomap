@@ -1272,11 +1272,20 @@ func (o *fdwOwner) buildCollEntryLocked(spec fdwTableSpec, col *collections.Coll
 		cfg := meta.Options.ColumnStore
 		csCol := cfg.Columns[0]
 		vIdx := meta.VectorIndexes[0]
-		retainedOK := (cfg.RetainedPayload == "" ||
-			cfg.RetainedPayload == collections.ColumnRetainedPayloadFull ||
-			cfg.RetainedPayload == collections.ColumnRetainedPayloadNonColumn) &&
-			(cfg.RetainedPayloadEncoding == "" ||
-				cfg.RetainedPayloadEncoding == collections.ColumnRetainedPayloadEncodingJSON)
+		retainedOK := cfg.RetainedPayload == collections.ColumnRetainedPayloadNonColumn &&
+			cfg.RetainedPayloadEncoding == collections.ColumnRetainedPayloadEncodingJSON
+		for _, idx := range meta.Indexes {
+			if idx.Field == spec.VectorCol {
+				retainedOK = false
+				break
+			}
+			for _, comp := range idx.Components {
+				if comp.Field == spec.VectorCol {
+					retainedOK = false
+					break
+				}
+			}
+		}
 		if retainedOK &&
 			csCol.Name == spec.VectorCol &&
 			csCol.Path == spec.VectorCol &&
@@ -5792,7 +5801,7 @@ func insertCellsBatch(entry *collEntry, ids [][]byte, ops []stagedMutOp) error {
 				docs[k] = doc
 			}
 			_, _, err := entry.col.InsertBatchWithStatsValidatedFloat32Projection(
-				ids, docs, entry.spec.VectorCol, entry.vectorMetric, vecs,
+				ids, docs, entry.spec.VectorCol, entry.vectorMetric, vecs, docs,
 			)
 			return err
 		}
