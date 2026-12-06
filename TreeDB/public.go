@@ -613,7 +613,15 @@ func writePathStatsInto(stats map[string]string, info writePathInfo) {
 }
 
 func (db *DB) ensureOpen() error {
-	if db == nil || (db.cached == nil && db.backend == nil) {
+	if db == nil {
+		return ErrClosed
+	}
+	if !db.lifecycleMu.TryRLock() {
+		return ErrClosed
+	}
+	open := db.cached != nil || db.backend != nil
+	db.lifecycleMu.RUnlock()
+	if !open {
 		return ErrClosed
 	}
 	return nil
