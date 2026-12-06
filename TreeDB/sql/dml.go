@@ -1098,6 +1098,29 @@ func applyOpsToMap(m map[string]any, ops []compiledUpdateOp) error {
 				// SQL arithmetic: NULL + delta remains NULL (missing stays unchanged).
 				continue
 			}
+			if op.RowCol != nil && op.RowCol.Type == collections.RowColFloat64 {
+				var base float64
+				switch cv := cur.(type) {
+				case float64:
+					base = cv
+				case int64:
+					base = float64(cv)
+				case int32:
+					base = float64(cv)
+				case uint64:
+					base = float64(cv)
+				case json.Number:
+					f, err := cv.Float64()
+					if err != nil {
+						return fmt.Errorf("treedb/sql: cannot increment non-numeric float field %q: %w", op.Path, err)
+					}
+					base = f
+				default:
+					return fmt.Errorf("treedb/sql: cannot increment non-numeric float field %q (%T)", op.Path, cur)
+				}
+				setNestedMap(m, op.Path, base+opFloatDelta(op))
+				continue
+			}
 			switch cv := cur.(type) {
 			case int64:
 				next, err := applyInt64Inc(cv, op)
