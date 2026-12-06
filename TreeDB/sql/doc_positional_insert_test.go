@@ -391,3 +391,20 @@ func TestSQLDocumentTableAlterWithRLSEnabledNonEmpty(t *testing.T) {
 		})
 	}
 }
+
+func TestSQLDocumentTableRejectsNotNullConstraint(t *testing.T) {
+	mgr, cleanup := openNonWALBackendTestManager(t, t.TempDir())
+	defer cleanup()
+	db := tdbsql.OpenDB(mgr)
+	defer func() { _ = db.Close() }()
+
+	if _, err := db.Exec(`CREATE TABLE bad_nn (a INT NOT NULL, b TEXT) ENGINE = document`); err == nil || !strings.Contains(err.Error(), "NOT NULL") {
+		t.Fatalf("expected NOT NULL rejection on CREATE TABLE ENGINE = document, got %v", err)
+	}
+	if _, err := db.Exec(`CREATE TABLE doc_nn (a INT) ENGINE = document`); err != nil {
+		t.Fatalf("CREATE TABLE doc_nn: %v", err)
+	}
+	if _, err := db.Exec(`ALTER TABLE doc_nn ADD COLUMN req TEXT NOT NULL`); err == nil || !strings.Contains(err.Error(), "NOT NULL") {
+		t.Fatalf("expected NOT NULL rejection on ALTER TABLE ENGINE = document, got %v", err)
+	}
+}

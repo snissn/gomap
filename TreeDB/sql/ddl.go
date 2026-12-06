@@ -780,6 +780,11 @@ func execCreateTable(ctx context.Context, mgr *collections.CollectionManager, st
 		if hasPrimaryKey {
 			return fmt.Errorf("treedb/sql: PRIMARY KEY column %q is not supported on ENGINE = document", pkColName)
 		}
+		for _, col := range stmt.Columns {
+			if !col.Nullable {
+				return fmt.Errorf("treedb/sql: NOT NULL constraint on column %q is not supported on ENGINE = document (use ENGINE = row or template_v1 ENGINE = hybrid)", col.Name)
+			}
+		}
 		if hasColumnFilter {
 			return fmt.Errorf("treedb/sql: CREATE TABLE option \"columns\" is not supported for ENGINE = document")
 		}
@@ -1744,6 +1749,9 @@ func ExecAlterTableAddColumn(ctx context.Context, mgr *collections.CollectionMan
 	if meta.Options.RowSchema == nil {
 		if colDef.Name == "_id" {
 			return fmt.Errorf("treedb/sql: declared column \"_id\" is only supported on tables with a strict row schema (ENGINE = row or template_v1 ENGINE = hybrid)")
+		}
+		if !colDef.Nullable {
+			return fmt.Errorf("treedb/sql: NOT NULL constraint on column %q is not supported on ENGINE = document (use ENGINE = row or template_v1 ENGINE = hybrid)", colDef.Name)
 		}
 		return execAlterDocumentTableAddColumn(ctx, mgr, col, meta, stmt.Table, colDef.Name)
 	}
