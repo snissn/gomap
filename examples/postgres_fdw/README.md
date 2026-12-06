@@ -8,6 +8,10 @@ From `examples/postgres_fdw/` (this directory), all Go modules resolve directly 
 
     NETWORK=unix PG_PRIVATE_PREFIX=/absolute/path/to/scratch-pg17 bash replay.sh
 
+To run the full **4-way SQL benchmark** (PostgreSQL 17 Heap vs PG 17 + TreeDB FDW vs TreeDB `pgwire` vs TreeDB Native Go `database/sql`, documented in `REPORT.md` with captured data in `results/four_way_sql.jsonl`):
+
+    FOUR_WAY=1 NETWORK=tcp ROWS=64000 ITERATIONS=500 REPS=3 PG_PRIVATE_PREFIX=/absolute/path/to/scratch-pg17 bash replay.sh
+
 Use `NETWORK=tcp` for the loopback TCP owner transport; `NETWORK=unix` is the default. For Unix socket paths, use a short scratch directory path. Client-to-PostgreSQL always uses loopback TCP, and the standalone stock document probe uses loopback TCP in both modes. For a fast smoke run, set `ROWS=4000 ITERATIONS=40 REPS=1`. `GOMAXPROCS` defaults to 4. The harness requires isolated scratch resources and runs real process-kill and cancellation tests against **only its own child processes**, removing private local data on normal exit. No public bind is opened; a fresh 256-bit private token is generated per run and checked prior to service.
 
 - `src/`: persistent TreeDB owner using the native frame codec and `TreeDB.ConditionalTxn` (including `SetIfAbsent` on insert).
