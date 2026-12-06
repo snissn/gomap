@@ -312,17 +312,17 @@ func (c *Collection) buildSourceReplacementPlanWithSourceImportV2(deleteIDs, ins
 		return fail(err)
 	}
 	defer resetCollectionRunTables(insertPlan.runs)
-	if len(meta.TextIndexes) > 0 {
-		if err := c.appendSourceTextDeltas(plan, insertIDs, insertDocs, plannerOptions); err != nil {
-			return fail(err)
-		}
-	}
 	replacing := make(map[string]struct{}, len(deleteIDs))
 	for _, id := range deleteIDs {
 		replacing[string(id)] = struct{}{}
 	}
 	if err := insertPlan.checkPersistedConflictsReplacing(snap, catalog, replacing); err != nil {
 		return fail(err)
+	}
+	if len(meta.TextIndexes) > 0 {
+		if err := c.appendSourceTextDeltas(plan, insertIDs, insertDocs, plannerOptions); err != nil {
+			return fail(err)
+		}
 	}
 	if hooks != nil && hooks.afterInsertPlan != nil {
 		if err := hooks.afterInsertPlan(); err != nil {
