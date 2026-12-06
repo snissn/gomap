@@ -842,3 +842,59 @@ func TestCreateTempTableSiblingManagersOwnershipSafety(t *testing.T) {
 		t.Fatalf("expected sibling_t2 to be dropped after connB2.Close")
 	}
 }
+
+func TestTempTableCleanupOnPooledConnReset(t *testing.T) {
+	mgr, cleanup := openTestManager(t)
+	defer cleanup()
+
+	db := stdsql.OpenDB(tdbsql.NewConnector(mgr))
+	defer db.Close()
+	db.SetMaxIdleConns(1)
+	db.SetMaxOpenConns(1)
+
+	ctx := context.Background()
+
+	// Session 1: create and populate a temporary table, then return the
+	// connection to the pool (not a physical driver Close).
+	c1, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatalf("db.Conn session 1: %v", err)
+	}
+	if _, err := c1.ExecContext(ctx, `CREATE TEMP TABLE t_pool (id INT PRIMARY KEY, v TEXT)`); err != nil {
+		_ = c1.Close()
+		t.Fatalf("session 1 CREATE TEMP TABLE: %v", err)
+	}
+	if _, err := c1.ExecContext(ctx, `INSERT INTO t_pool (id, v) VALUES (1, 'sess1')`); err != nil {
+		_ = c1.Close()
+		t.Fatalf("session 1 INSERT: %v", err)
+	}
+	if err := c1.Close(); err != nil {
+		t.Fatalf("c1.Close: %v", err)
+	}
+
+	// Session 2: reuse the same pooled connection; ResetSession must have
+	// dropped session 1's temp table so reads fail and recreating the same
+	// temp table name succeeds cleanly.
+	c2, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatalf("db.Conn session 2: %v", err)
+	}
+	defer func() { _ = c2.Close() }()
+
+	if _, err := c2.QueryContext(ctx, `SELECT v FROM t_pool`); err == nil {
+		t.Fatalf("expected t_pool from session 1 to be dropped on pooled connection reset")
+	}
+	if _, err := c2.ExecContext(ctx, `CREATE TEMP TABLE t_pool (id INT PRIMARY KEY, v TEXT)`); err != nil {
+		t.Fatalf("session 2 CREATE TEMP TABLE t_pool: %v", err)
+	}
+	if _, err := c2.ExecContext(ctx, `INSERT INTO t_pool (id, v) VALUES (2, 'sess2')`); err != nil {
+		t.Fatalf("session 2 INSERT: %v", err)
+	}
+	var got string
+	if err := c2.QueryRowContext(ctx, `SELECT v FROM t_pool WHERE id = 2`).Scan(&got); err != nil {
+		t.Fatalf("session 2 SELECT: %v", err)
+	}
+	if got != "sess2" {
+		t.Fatalf("session 2 t_pool v = %q, want %q", got, "sess2")
+	}
+}

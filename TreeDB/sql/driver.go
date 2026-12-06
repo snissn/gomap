@@ -431,6 +431,9 @@ func (c *sqlConn) Close() error {
 
 func (c *sqlConn) ResetSession(ctx context.Context) error {
 	abortErr := c.abortActiveTx()
+	if err := c.dropTempTables(); err != nil && abortErr == nil {
+		abortErr = err
+	}
 	if ctx != nil {
 		if err := ctx.Err(); err != nil {
 			return err
