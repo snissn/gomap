@@ -341,7 +341,7 @@ func newColumnVectorGraphInvNormStateSourceFromRaw(rootDir, collection string, d
 		}
 		raw = plain
 	}
-	if int64(len(raw)) != asset.AssetBytes || !columnAssetMatchesDecryptedRefLen(int64(len(raw)), asset.Ref) {
+	if !columnAssetMatchesLogicalBytes(int64(len(raw)), asset.AssetBytes, asset.Ref) {
 		return nil, typeddecode.ReasonPayloadLengthMismatch, fmt.Errorf("collections: column_graph %q inv_norm state bytes=%d manifest=%d ref=%d", def.Name, len(raw), asset.AssetBytes, asset.Ref.Length)
 	}
 	image, err := typedcolumn.ParseColumnPartImage(raw)
@@ -542,17 +542,7 @@ func acquireColumnVectorGraphInvNormStateSectionWithSourceAccess(access *columnV
 		AllowHeapCopy:  true,
 		ResourceRoot:   rootDir,
 	}
-	var handle *mappedresource.Handle
-	if access != nil {
-		handle, err = access.acquireRange(nil, rootDir, ref, manager, key, scope, opts)
-	} else {
-		path, pathErr := columnAssetSegmentPath(rootDir, ref)
-		if pathErr != nil {
-			return nil, pathErr
-		}
-		opts.ResourcePath = path
-		handle, err = manager.AcquireFileRange(key, scope, path, opts)
-	}
+	handle, err := acquireColumnVectorGraphSectionHandle(rootDir, ref, key.Offset, key.Length, manager, key, scope, opts, access)
 	if err != nil {
 		return nil, err
 	}

@@ -1,9 +1,12 @@
 package collections
 
 import (
+	"bytes"
+	"fmt"
 	"os"
 
 	"github.com/snissn/gomap/TreeDB/internal/crypto"
+	"github.com/snissn/gomap/TreeDB/internal/mappedresource"
 )
 
 const (
@@ -46,6 +49,57 @@ func hasColumnAssetEncryptedEnvelope(raw []byte) bool {
 
 func columnAssetMatchesDecryptedRefLen(plainLen int64, ref ColumnAssetRef) bool {
 	return plainLen == ref.Length || plainLen+columnAssetEncryptedOverhead == ref.Length
+}
+
+func columnAssetMatchesLogicalBytes(plainLen, assetBytes int64, ref ColumnAssetRef) bool {
+	if !columnAssetMatchesDecryptedRefLen(plainLen, ref) {
+		return false
+	}
+	return plainLen == assetBytes || plainLen+columnAssetEncryptedOverhead == assetBytes
+}
+
+func acquireColumnVectorGraphSectionHandle(
+	rootDir string,
+	ref ColumnAssetRef,
+	sectionOffset int64,
+	sectionLength int64,
+	manager *mappedresource.Manager,
+	key mappedresource.Key,
+	scope mappedresource.Scope,
+	opts mappedresource.AcquireOptions,
+	access *columnVectorGraphSourceAccess,
+) (*mappedresource.Handle, error) {
+	if columnAssetCipherForRoot(rootDir) != nil || columnAssetIsEncryptedOnDisk(rootDir, ref) {
+		var sectionBytes []byte
+		if err := withColumnVectorGraphSourceAsset(access, nil, rootDir, ref, opts.Reason, func(raw []byte) error {
+			plain := raw
+			if hasColumnAssetEncryptedEnvelope(raw) {
+				var decErr error
+				plain, decErr = OpenColumnAssetBlock(columnAssetCipherForRoot(rootDir), ref.FileID, ref.Offset, raw)
+				if decErr != nil {
+					return decErr
+				}
+			}
+			relOff := sectionOffset - ref.Offset
+			if relOff < 0 || sectionLength < 0 || relOff+sectionLength > int64(len(plain)) {
+				return fmt.Errorf("collections: decrypted section range [%d:%d] outside asset length=%d", relOff, relOff+sectionLength, len(plain))
+			}
+			sectionBytes = bytes.Clone(plain[relOff : relOff+sectionLength])
+			return nil
+		}); err != nil {
+			return nil, err
+		}
+		return manager.AcquireBytes(key, scope, mappedresource.SourceHeapCopy, sectionBytes, opts)
+	}
+	if access != nil {
+		return access.acquireRange(nil, rootDir, ref, manager, key, scope, opts)
+	}
+	path, pathErr := columnAssetSegmentPath(rootDir, ref)
+	if pathErr != nil {
+		return nil, pathErr
+	}
+	opts.ResourcePath = path
+	return manager.AcquireFileRange(key, scope, path, opts)
 }
 
 func columnAssetMatchesDecryptedRef(raw []byte, ref ColumnAssetRef) (encrypted bool, ok bool) {

@@ -377,7 +377,7 @@ func newColumnVectorGraphDocumentIDStateSourceFromRawImageWithSourceAccess(rootD
 		}
 		raw = plain
 	}
-	if int64(len(raw)) != asset.AssetBytes || !columnAssetMatchesDecryptedRefLen(int64(len(raw)), asset.Ref) {
+	if !columnAssetMatchesLogicalBytes(int64(len(raw)), asset.AssetBytes, asset.Ref) {
 		return nil, typeddecode.ReasonPayloadLengthMismatch, fmt.Errorf("collections: column_graph %q document-id state bytes=%d manifest=%d ref=%d", def.Name, len(raw), asset.AssetBytes, asset.Ref.Length)
 	}
 	image, err := typedcolumn.ParseColumnPartImage(raw)

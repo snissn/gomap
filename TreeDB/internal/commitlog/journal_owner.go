@@ -2055,11 +2055,8 @@ func (j *CommandJournal) appendRawKVSingleCommandLocked(baseAppliedLSN uint64, o
 	if err != nil {
 		return 0, err
 	}
-	if j.writer.maxSegmentSize > 0 && int64(size) > j.writer.maxSegmentSize {
-		return 0, ErrRecordTooLarge
-	}
-	if size > int(segmentLenMask) {
-		return 0, ErrRecordTooLarge
+	if err := j.writer.commandFrameSizeError(size); err != nil {
+		return 0, err
 	}
 	if err := j.emitDirectCommandWALAppendBeforeLocked(observe); err != nil {
 		return 0, err
@@ -2200,11 +2197,8 @@ func (j *CommandJournal) appendRawKVPointCommandTrustedWithRevisionLocked(baseAp
 	if err != nil {
 		return 0, err
 	}
-	if j.writer.maxSegmentSize > 0 && int64(size) > j.writer.maxSegmentSize {
-		return 0, ErrRecordTooLarge
-	}
-	if size > int(segmentLenMask) {
-		return 0, ErrRecordTooLarge
+	if err := j.writer.commandFrameSizeError(size); err != nil {
+		return 0, err
 	}
 	if err := j.emitDirectCommandWALAppendBeforeLocked(observe); err != nil {
 		return 0, err
@@ -2265,11 +2259,8 @@ func (j *CommandJournal) AppendRawKVBatchPayloadCommandTrustedWithRotateSync(bas
 	if err != nil {
 		return 0, err
 	}
-	if j.writer.maxSegmentSize > 0 && int64(size) > j.writer.maxSegmentSize {
-		return 0, ErrRecordTooLarge
-	}
-	if size > int(segmentLenMask) {
-		return 0, ErrRecordTooLarge
+	if err := j.writer.commandFrameSizeError(size); err != nil {
+		return 0, err
 	}
 	if err := j.maybeRotateForFrameLocked(size, syncCurrent); err != nil {
 		return 0, err
@@ -2320,11 +2311,8 @@ func (j *CommandJournal) appendRawKVBatchPayloadScanCommandTrusted(baseAppliedLS
 	if err != nil {
 		return 0, err
 	}
-	if j.writer.maxSegmentSize > 0 && int64(size) > j.writer.maxSegmentSize {
-		return 0, ErrRecordTooLarge
-	}
-	if size > int(segmentLenMask) {
-		return 0, ErrRecordTooLarge
+	if err := j.writer.commandFrameSizeError(size); err != nil {
+		return 0, err
 	}
 	if err := j.maybeRotateForFrameLocked(size, false); err != nil {
 		return 0, err
@@ -2383,11 +2371,8 @@ func (j *CommandJournal) appendCommandPayloadTrusted(kind CommandKind, scope Com
 	if err != nil {
 		return 0, err
 	}
-	if j.writer.maxSegmentSize > 0 && int64(size) > j.writer.maxSegmentSize {
-		return 0, ErrRecordTooLarge
-	}
-	if size > int(segmentLenMask) {
-		return 0, ErrRecordTooLarge
+	if err := j.writer.commandFrameSizeError(size); err != nil {
+		return 0, err
 	}
 	if err := j.maybeRotateForFrameLocked(size, false); err != nil {
 		return 0, err
@@ -2485,13 +2470,9 @@ func (j *CommandJournal) AppendRawKVBatchPayloadCommandTrustedAndFlushMeasured(b
 		timing.Append = time.Since(appendStart)
 		return 0, timing, err
 	}
-	if j.writer.maxSegmentSize > 0 && int64(size) > j.writer.maxSegmentSize {
+	if err := j.writer.commandFrameSizeError(size); err != nil {
 		timing.Append = time.Since(appendStart)
-		return 0, timing, ErrRecordTooLarge
-	}
-	if size > int(segmentLenMask) {
-		timing.Append = time.Since(appendStart)
-		return 0, timing, ErrRecordTooLarge
+		return 0, timing, err
 	}
 	observe := durabilitycut.Enabled()
 	if err := j.emitDirectCommandWALAppendBeforeLocked(observe); err != nil {
@@ -2548,11 +2529,8 @@ func (j *CommandJournal) AppendRawKVBatchPayloadScanCommandTrustedAndFlush(baseA
 	if err != nil {
 		return 0, err
 	}
-	if j.writer.maxSegmentSize > 0 && int64(size) > j.writer.maxSegmentSize {
-		return 0, ErrRecordTooLarge
-	}
-	if size > int(segmentLenMask) {
-		return 0, ErrRecordTooLarge
+	if err := j.writer.commandFrameSizeError(size); err != nil {
+		return 0, err
 	}
 	if err := j.maybeRotateForFrameLocked(size, sync); err != nil {
 		return 0, err

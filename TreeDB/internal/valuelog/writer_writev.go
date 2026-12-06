@@ -219,6 +219,9 @@ func (w *Writer) AppendRawFramesWritevInto(records []Record, k int, dst []page.V
 			stats.Records += frameStats.Records
 			stats.RawPayloadBytes += frameStats.RawPayloadBytes
 			stats.StoredPayloadBytes += frameStats.StoredPayloadBytes
+			stats.Attempted = stats.Attempted || frameStats.Attempted
+			stats.Kept = stats.Kept || frameStats.Kept
+			stats.EncodeNs += frameStats.EncodeNs
 		}
 		return dst, stats, nil
 	}
@@ -466,6 +469,9 @@ func (w *Writer) AppendRawFramesBufferedInto(records []Record, k int, dst []page
 			stats.Records += frameStats.Records
 			stats.RawPayloadBytes += frameStats.RawPayloadBytes
 			stats.StoredPayloadBytes += frameStats.StoredPayloadBytes
+			stats.Attempted = stats.Attempted || frameStats.Attempted
+			stats.Kept = stats.Kept || frameStats.Kept
+			stats.EncodeNs += frameStats.EncodeNs
 		}
 		return dst, stats, nil
 	}

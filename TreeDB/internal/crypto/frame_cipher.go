@@ -350,9 +350,63 @@ func AppendTCAAAD(dst []byte, assetID, blockOffset uint64) []byte {
 	return dst
 }
 
+type multiKeyRing struct {
+	rings []KeyRing
+}
+
+func (m *multiKeyRing) ActiveKey() (uint32, cipher.AEAD) {
+	for i := len(m.rings) - 1; i >= 0; i-- {
+		if m.rings[i] != nil {
+			if id, aead := m.rings[i].ActiveKey(); aead != nil {
+				return id, aead
+			}
+		}
+	}
+	return 0, nil
+}
+
+func (m *multiKeyRing) KeyByID(keyID uint32) (cipher.AEAD, error) {
+	for i := len(m.rings) - 1; i >= 0; i-- {
+		if m.rings[i] == nil {
+			continue
+		}
+		aead, err := m.rings[i].KeyByID(keyID)
+		if err == nil {
+			return aead, nil
+		}
+		if !errors.Is(err, ErrKeyNotFound) {
+			return nil, err
+		}
+	}
+	return nil, ErrKeyNotFound
+}
+
 type dirCipherEntry struct {
-	fc   *FrameCipher
-	refs int
+	fc      *FrameCipher
+	ciphers []*FrameCipher
+}
+
+func pickBestDirCipher(ciphers []*FrameCipher) *FrameCipher {
+	if len(ciphers) == 0 {
+		return nil
+	}
+	if len(ciphers) == 1 {
+		return ciphers[0]
+	}
+	rings := make([]KeyRing, 0, len(ciphers))
+	for _, c := range ciphers {
+		if c != nil && c.ring != nil {
+			rings = append(rings, c.ring)
+		}
+	}
+	if len(rings) == 0 {
+		return ciphers[len(ciphers)-1]
+	}
+	fc, err := NewFrameCipher(&multiKeyRing{rings: rings})
+	if err != nil {
+		return ciphers[len(ciphers)-1]
+	}
+	return fc
 }
 
 var (
@@ -364,9 +418,9 @@ var (
 // RegisterDirCipher associates an optional FrameCipher with a database root
 // directory so auxiliary segment layers (such as .tca column assets) can
 // resolve the active cipher without widening persisted authority structs.
-// Registrations are reference-counted so closing one read-only handle on a
-// shared directory does not revoke another live handle's cipher. Passing nil
-// decrements the reference count and removes the entry when it reaches zero.
+// Registrations are tracked per handle so closing one read-only handle on a
+// shared directory restores the surviving handle's cipher and never strips key
+// coverage. Passing nil pops one registration and removes the entry when empty.
 func RegisterDirCipher(dir string, fc *FrameCipher) {
 	if dir == "" {
 		return
@@ -376,11 +430,14 @@ func RegisterDirCipher(dir string, fc *FrameCipher) {
 	defer dirCipherMu.Unlock()
 	if fc == nil {
 		if entry, ok := dirCiphers[clean]; ok {
-			entry.refs--
-			if entry.refs <= 0 {
+			if len(entry.ciphers) > 0 {
+				entry.ciphers = entry.ciphers[:len(entry.ciphers)-1]
+			}
+			if len(entry.ciphers) == 0 {
 				delete(dirCiphers, clean)
 				activeDirCiphers.Add(-1)
 			} else {
+				entry.fc = pickBestDirCipher(entry.ciphers)
 				dirCiphers[clean] = entry
 			}
 		}
@@ -390,8 +447,8 @@ func RegisterDirCipher(dir string, fc *FrameCipher) {
 	if !ok {
 		activeDirCiphers.Add(1)
 	}
-	entry.fc = fc
-	entry.refs++
+	entry.ciphers = append(entry.ciphers, fc)
+	entry.fc = pickBestDirCipher(entry.ciphers)
 	dirCiphers[clean] = entry
 }
 
