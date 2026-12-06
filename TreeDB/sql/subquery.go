@@ -4203,6 +4203,58 @@ func lowerExprForMem(e Expr, tbl *memTable, params []ParamValue) (*query.Expr, e
 			}
 			return query.Lit(query.StringValue("TreeDB/sql")), nil
 		}
+		if n.Name == "JSON_EXTRACT" {
+			if len(n.Args) != 2 {
+				return nil, fmt.Errorf("%w: JSON_EXTRACT requires 2 arguments", ErrSyntax)
+			}
+			if tbl != nil {
+				if id, ok := n.Args[0].(*IdentExpr); ok && len(id.Parts) == 1 {
+					base := id.Parts[0]
+					isRoot := tbl.rootAliases[base]
+					isDoc := !isRoot && (base == "_doc" || (base == "doc" && tbl.resolveSlot("doc") < 0))
+					if isRoot || isDoc {
+						if pv, err := evalStaticParamExpr(n.Args[1], params); err == nil && pv.Kind == query.KindString {
+							p := strings.TrimPrefix(pv.AsString(), "$.")
+							p = strings.TrimPrefix(p, "$")
+							if p != "" && !strings.ContainsAny(p, "[]*") {
+								segs := strings.Split(p, ".")
+								if isRoot {
+									if slot, exists := tbl.colIndex[base+"."+segs[0]]; exists {
+										if len(segs) == 1 {
+											return query.Field(fmt.Sprintf("__slot_%d", slot)), nil
+										}
+										return query.Call("JSON_EXTRACT", query.Field(fmt.Sprintf("__slot_%d", slot)), query.Lit(query.StringValue("$."+strings.Join(segs[1:], ".")))), nil
+									}
+									if docSlot, exists := tbl.colIndex[base+"._doc"]; exists {
+										return query.Call("JSON_EXTRACT", query.Field(fmt.Sprintf("__slot_%d", docSlot)), query.Lit(pv)), nil
+									}
+									return query.Lit(query.NullValue()), nil
+								}
+								if slot, exists := tbl.colIndex[segs[0]]; exists {
+									if len(segs) == 1 {
+										return query.Field(fmt.Sprintf("__slot_%d", slot)), nil
+									}
+									return query.Call("JSON_EXTRACT", query.Field(fmt.Sprintf("__slot_%d", slot)), query.Lit(query.StringValue("$."+strings.Join(segs[1:], ".")))), nil
+								}
+								if docSlot, exists := tbl.colIndex["_doc"]; exists {
+									return query.Call("JSON_EXTRACT", query.Field(fmt.Sprintf("__slot_%d", docSlot)), query.Lit(pv)), nil
+								}
+								return query.Lit(query.NullValue()), nil
+							}
+						}
+						if isRoot {
+							if docSlot, exists := tbl.colIndex[base+"._doc"]; exists {
+								a1, err := lowerExprForMem(n.Args[1], tbl, params)
+								if err != nil {
+									return nil, err
+								}
+								return query.Call("JSON_EXTRACT", query.Field(fmt.Sprintf("__slot_%d", docSlot)), a1), nil
+							}
+						}
+					}
+				}
+			}
+		}
 		args := make([]*query.Expr, len(n.Args))
 		for i, a := range n.Args {
 			qa, err := lowerExprForMem(a, tbl, params)

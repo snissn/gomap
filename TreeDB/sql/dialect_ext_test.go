@@ -3923,5 +3923,24 @@ func TestSQLDialect_CodexFinalRegressions(t *testing.T) {
 		if _, err := memDB170K.Query(`WITH l AS (SELECT 1 AS id WHERE 1 = 0), r AS (SELECT id FROM cr3_win_mem) SELECT r.id FROM l INNER JOIN r ON l.id = r.id`); !errors.Is(err, query.ErrMemoryLimitExceeded) {
 			t.Fatalf("hash join build over 1000 rows under 170KB err=%v, want ErrMemoryLimitExceeded", err)
 		}
+
+		// Codex 4817933343: JSON_EXTRACT(t, '$.id') preserves document-root semantics in extended queries.
+		jeRows, err := db.Query(`SELECT JSON_EXTRACT(t, '$.id'), ROW_NUMBER() OVER (ORDER BY id) FROM cfr_sl_outer t ORDER BY id`)
+		if err != nil {
+			t.Fatalf("JSON_EXTRACT(t, '$.id') with window: %v", err)
+		}
+		var jeIDs []int64
+		for jeRows.Next() {
+			var jid, rn int64
+			if err := jeRows.Scan(&jid, &rn); err != nil {
+				_ = jeRows.Close()
+				t.Fatalf("scan JSON_EXTRACT(t, '$.id'): %v", err)
+			}
+			jeIDs = append(jeIDs, jid)
+		}
+		_ = jeRows.Close()
+		if len(jeIDs) != 2 || jeIDs[0] != 1 || jeIDs[1] != 2 {
+			t.Fatalf("JSON_EXTRACT(t, '$.id') with window got %v, want [1 2]", jeIDs)
+		}
 	})
 }
