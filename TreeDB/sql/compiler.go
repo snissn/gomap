@@ -1375,7 +1375,15 @@ func normalizeCastTargetType(raw string) (string, error) {
 			return "", fmt.Errorf("%w: length for type %s must be between 1 and %d", ErrSyntax, base, maxSQLCharTypmod)
 		}
 		return fmt.Sprintf("VARCHAR(%d)", mods[0]), nil
-	case "CHAR", "CHARACTER", "BPCHAR":
+	case "CHAR", "CHARACTER":
+		if len(mods) == 0 {
+			return "CHAR(1)", nil
+		}
+		if len(mods) != 1 || mods[0] < 1 || mods[0] > maxSQLCharTypmod {
+			return "", fmt.Errorf("%w: length for type %s must be between 1 and %d", ErrSyntax, base, maxSQLCharTypmod)
+		}
+		return fmt.Sprintf("CHAR(%d)", mods[0]), nil
+	case "BPCHAR":
 		if len(mods) == 0 {
 			return "TEXT", nil
 		}

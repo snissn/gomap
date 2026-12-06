@@ -635,3 +635,99 @@ func TestPGCast_BoundedCharTypmodAndInMemStaticCast(t *testing.T) {
 		t.Fatalf("CTE WHERE x IN ('1'::int4, '2'::int4): got %d, want 1", cteVal)
 	}
 }
+
+func TestPGCast_UnmodifiedCharDefaultLenAndNumericInfOverflow(t *testing.T) {
+	mgr, cleanup := openTestManager(t)
+	defer cleanup()
+	db := tdbsql.OpenDB(mgr)
+	defer func() { _ = db.Close() }()
+
+	// Unmodified CHAR / CHARACTER defaults to length 1; unmodified BPCHAR stays unbounded.
+	charCases := []struct {
+		query string
+		want  string
+	}{
+		{`SELECT 'abc'::char`, "a"},
+		{`SELECT ''::character`, " "},
+		{`SELECT ''::char`, " "},
+		{`SELECT 'abc'::character`, "a"},
+		{`SELECT CAST('abc' AS char)`, "a"},
+		{`SELECT char 'abc'`, "a"},
+		{`SELECT 'abc'::bpchar`, "abc"},
+		{`SELECT ''::bpchar`, ""},
+	}
+	for _, tc := range charCases {
+		var got string
+		if err := db.QueryRow(tc.query).Scan(&got); err != nil {
+			t.Fatalf("%s: unexpected error: %v", tc.query, err)
+		}
+		if got != tc.want {
+			t.Fatalf("%s: got %q, want %q", tc.query, got, tc.want)
+		}
+	}
+
+	// NUMERIC(P,S) values that overflow float64 to ±Inf must return an error.
+	infQueries := []string{
+		`SELECT '1e400'::numeric(500,0)`,
+		`SELECT '-1e400'::numeric(500,0)`,
+		`SELECT numeric(500,0) '1e400'`,
+		`SELECT CAST('-1e400' AS numeric(500,0))`,
+	}
+	for _, q := range infQueries {
+		var dummy float64
+		if err := db.QueryRow(q).Scan(&dummy); err == nil {
+			t.Fatalf("%s: expected overflow error, got nil (val=%v)", q, dummy)
+		}
+	}
+
+	// Dynamic FROM-backed coverage for unmodified CHAR/CHARACTER/BPCHAR and ±Inf overflow.
+	if _, err := db.Exec(`CREATE TABLE pg_cast_r3 (_id TEXT PRIMARY KEY, s TEXT, n TEXT)`); err != nil {
+		t.Fatalf("CREATE TABLE pg_cast_r3: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO pg_cast_r3 (_id, s, n) VALUES ('1', 'abc', '1e400')`); err != nil {
+		t.Fatalf("INSERT 1: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO pg_cast_r3 (_id, s, n) VALUES ('2', '', '-1e400')`); err != nil {
+		t.Fatalf("INSERT 2: %v", err)
+	}
+
+	rows, err := db.Query(`SELECT s::char, s::character, s::bpchar FROM pg_cast_r3 ORDER BY _id`)
+	if err != nil {
+		t.Fatalf("SELECT pg_cast_r3: %v", err)
+	}
+	defer func() { _ = rows.Close() }()
+
+	type r3Row struct {
+		c, ch, bp string
+	}
+	var got []r3Row
+	for rows.Next() {
+		var r r3Row
+		if err := rows.Scan(&r.c, &r.ch, &r.bp); err != nil {
+			t.Fatalf("scan: %v", err)
+		}
+		got = append(got, r)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("rows.Err: %v", err)
+	}
+	want := []r3Row{
+		{"a", "a", "abc"},
+		{" ", " ", ""},
+	}
+	if len(got) != len(want) {
+		t.Fatalf("got %d rows, want %d", len(got), len(want))
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("row[%d] = %+v, want %+v", i, got[i], want[i])
+		}
+	}
+
+	for _, id := range []string{"1", "2"} {
+		var dummy float64
+		if err := db.QueryRow(`SELECT n::numeric(500,0) FROM pg_cast_r3 WHERE _id = ?`, id).Scan(&dummy); err == nil {
+			t.Fatalf("dynamic numeric(500,0) for row %s: expected overflow error, got nil (val=%v)", id, dummy)
+		}
+	}
+}

@@ -2198,7 +2198,24 @@ func EvalCastValue(v Value, target string, arena *ByteArena) (Value, error) {
 			b = truncateUTF8Bytes(b, mods[0])
 		}
 		return StringBytesValue(b), nil
-	case "CHAR", "CHARACTER", "BPCHAR":
+	case "CHAR", "CHARACTER":
+		width := 1
+		if len(mods) == 1 {
+			if mods[0] < 1 || mods[0] > maxCharTypmod {
+				return Value{}, fmt.Errorf("length for type %s must be between 1 and %d", strings.ToLower(base), maxCharTypmod)
+			}
+			width = mods[0]
+		}
+		b, err := FormatValueString(v, arena)
+		if err != nil {
+			return Value{}, err
+		}
+		b, err = fitFixedCharUTF8Bytes(b, width, arena)
+		if err != nil {
+			return Value{}, err
+		}
+		return StringBytesValue(b), nil
+	case "BPCHAR":
 		if len(mods) == 1 && (mods[0] < 1 || mods[0] > maxCharTypmod) {
 			return Value{}, fmt.Errorf("length for type %s must be between 1 and %d", strings.ToLower(base), maxCharTypmod)
 		}
@@ -2395,6 +2412,9 @@ func evalNumericCastValue(v Value, precision, scale int) (Value, error) {
 		resRat.Neg(resRat)
 	}
 	f, _ := resRat.Float64()
+	if math.IsInf(f, 0) || math.IsNaN(f) {
+		return Value{}, fmt.Errorf("numeric field overflow for numeric(%d,%d)", precision, scale)
+	}
 	return Float64Value(f), nil
 }
 
