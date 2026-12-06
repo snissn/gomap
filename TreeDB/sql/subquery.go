@@ -1534,11 +1534,17 @@ func exprRefsOuter(e Expr, outer *outerScope, innerAliases, innerCols map[string
 		}
 		return false
 	case *InSubqueryExpr:
-		return exprRefsOuter(n.Child, outer, innerAliases, innerCols) || selectRefsOuter(n.Query, outer, innerAliases, innerCols, nil, nil)
+		if exprRefsOuter(n.Child, outer, innerAliases, innerCols) {
+			return true
+		}
+		nAliases, nCols := collectNestedSubqueryScope(n.Query, innerAliases, innerCols)
+		return selectRefsOuter(n.Query, outer, nAliases, nCols, nil, nil)
 	case *ExistsExpr:
-		return selectRefsOuter(n.Query, outer, innerAliases, innerCols, nil, nil)
+		nAliases, nCols := collectNestedSubqueryScope(n.Query, innerAliases, innerCols)
+		return selectRefsOuter(n.Query, outer, nAliases, nCols, nil, nil)
 	case *SubqueryExpr:
-		return selectRefsOuter(n.Query, outer, innerAliases, innerCols, nil, nil)
+		nAliases, nCols := collectNestedSubqueryScope(n.Query, innerAliases, innerCols)
+		return selectRefsOuter(n.Query, outer, nAliases, nCols, nil, nil)
 	case *LikeExpr:
 		return exprRefsOuter(n.Child, outer, innerAliases, innerCols) || exprRefsOuter(n.Pattern, outer, innerAliases, innerCols)
 	case *JSONPathExpr:
@@ -1580,6 +1586,28 @@ func exprRefsOuter(e Expr, outer *outerScope, innerAliases, innerCols map[string
 	default:
 		return false
 	}
+}
+
+func collectNestedSubqueryScope(sub *SelectStmt, parentAliases, parentCols map[string]bool) (map[string]bool, map[string]bool) {
+	subAliases, subCols := collectInnerScope(sub, nil, nil)
+	mergedAliases := make(map[string]bool, len(parentAliases)+len(subAliases))
+	for k := range parentAliases {
+		mergedAliases[k] = true
+	}
+	for k := range subAliases {
+		mergedAliases[k] = true
+	}
+	var mergedCols map[string]bool
+	if parentCols != nil && subCols != nil {
+		mergedCols = make(map[string]bool, len(parentCols)+len(subCols))
+		for k := range parentCols {
+			mergedCols[k] = true
+		}
+		for k := range subCols {
+			mergedCols[k] = true
+		}
+	}
+	return mergedAliases, mergedCols
 }
 
 func selectRefsOuter(sub *SelectStmt, outer *outerScope, innerAliases, innerCols map[string]bool, mgr *collections.CollectionManager, ctes map[string]*memTable) bool {
@@ -1904,7 +1932,30 @@ func (ec *extendedExecCtx) resolveSubqueriesInExpr(e Expr, outer *outerScope, ou
 		if err != nil {
 			return nil, err
 		}
-		return &WindowExpr{Func: fnExpr.(*FuncExpr), Over: n.Over}, nil
+		over := n.Over
+		if len(n.Over.PartitionBy) > 0 {
+			partBy := make([]Expr, len(n.Over.PartitionBy))
+			for i, p := range n.Over.PartitionBy {
+				rp, err := ec.resolveSubqueriesInExpr(p, outer, outerTbl)
+				if err != nil {
+					return nil, err
+				}
+				partBy[i] = rp
+			}
+			over.PartitionBy = partBy
+		}
+		if len(n.Over.OrderBy) > 0 {
+			orderBy := make([]OrderByItem, len(n.Over.OrderBy))
+			for i, ob := range n.Over.OrderBy {
+				ro, err := ec.resolveSubqueriesInExpr(ob.Expr, outer, outerTbl)
+				if err != nil {
+					return nil, err
+				}
+				orderBy[i] = OrderByItem{Expr: ro, Desc: ob.Desc}
+			}
+			over.OrderBy = orderBy
+		}
+		return &WindowExpr{Func: fnExpr.(*FuncExpr), Over: over}, nil
 
 	default:
 		return e, nil

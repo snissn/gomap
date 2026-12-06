@@ -2578,4 +2578,31 @@ func TestSQLDialect_Round7Regressions(t *testing.T) {
 	if _, err := db.Query(`SELECT id FROM t_corr_derived WHERE EXISTS (SELECT 1 FROM u_corr_case u WHERE CASE WHEN u.id = t_corr_derived.id THEN TRUE ELSE FALSE END = TRUE)`); !errors.Is(err, tdbsql.ErrUnsupportedSQL) {
 		t.Fatalf("mixed-scope CASE in correlated EXISTS: expected ErrUnsupportedSQL, got %v", err)
 	}
+
+	// Round 9: nested subquery re-declaring outermost table name must shadow outer alias cleanly.
+	rows, err := db.Query(`SELECT id FROM t_corr_derived WHERE EXISTS (SELECT 1 FROM t_corr_derived u WHERE EXISTS (SELECT 1 FROM t_corr_derived WHERE t_corr_derived.id = 1)) ORDER BY id`)
+	if err != nil {
+		t.Fatalf("nested EXISTS shadowing outer table: %v", err)
+	}
+	defer func() { _ = rows.Close() }()
+	var gotIDs []int64
+	for rows.Next() {
+		var v int64
+		if err := rows.Scan(&v); err != nil {
+			t.Fatalf("Scan: %v", err)
+		}
+		gotIDs = append(gotIDs, v)
+	}
+	if len(gotIDs) != 2 || gotIDs[0] != 1 || gotIDs[1] != 2 {
+		t.Fatalf("nested EXISTS got %v, want [1 2]", gotIDs)
+	}
+
+	// Round 9: scalar subquery inside window ORDER BY / PARTITION BY.
+	var firstID, firstRN int64
+	if err := db.QueryRow(`SELECT id, ROW_NUMBER() OVER (PARTITION BY (SELECT 1) ORDER BY (SELECT 1)) FROM t_corr_derived ORDER BY id LIMIT 1`).Scan(&firstID, &firstRN); err != nil {
+		t.Fatalf("scalar subquery in window spec: %v", err)
+	}
+	if firstID != 1 || firstRN != 1 {
+		t.Fatalf("window scalar subquery got (%d, %d), want (1, 1)", firstID, firstRN)
+	}
 }
