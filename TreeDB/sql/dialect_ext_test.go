@@ -3897,5 +3897,24 @@ func TestSQLDialect_CodexFinalRegressions(t *testing.T) {
 		if _, err := memDB6M.Query(`WITH c AS (SELECT id FROM cr3_win_mem) SELECT id, ` + strings.Join(sumExprs, ", ") + ` FROM c GROUP BY id`); !errors.Is(err, query.ErrMemoryLimitExceeded) {
 			t.Fatalf("30 SUM aggregates over 1000 groups under 6MiB err=%v, want ErrMemoryLimitExceeded", err)
 		}
+
+		// Codex 4817810397: Synthetic __grp_0 / __win_0 ORDER BY references are not captured by SELECT aliases.
+		synRows, err := db.Query(`WITH d AS (SELECT id FROM cfr_sl_outer) SELECT -id AS __grp_0, COUNT(*) FROM d GROUP BY id ORDER BY id`)
+		if err != nil {
+			t.Fatalf("synthetic __grp_0 alias ORDER BY: %v", err)
+		}
+		var synVals []int64
+		for synRows.Next() {
+			var v, cnt int64
+			if err := synRows.Scan(&v, &cnt); err != nil {
+				_ = synRows.Close()
+				t.Fatalf("scan synthetic __grp_0: %v", err)
+			}
+			synVals = append(synVals, v)
+		}
+		_ = synRows.Close()
+		if len(synVals) != 2 || synVals[0] != -1 || synVals[1] != -2 {
+			t.Fatalf("synthetic __grp_0 alias ORDER BY got %v, want [-1 -2]", synVals)
+		}
 	})
 }

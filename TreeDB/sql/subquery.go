@@ -681,6 +681,19 @@ func (ec *extendedExecCtx) evalSelect(stmt *SelectStmt, outer *outerScope) (*mem
 		}
 	}
 
+	// Capture bare ORDER BY identifiers BEFORE GROUP BY / window rewriting so
+	// synthetic identifiers (__grp_N, __agg_N, __win_N) can never be misbound to
+	// an unrelated SELECT alias with the same name.
+	origOrderByAlias := make([]string, len(orderBy))
+	for i, ob := range orderBy {
+		if i < len(orderByPositional) && orderByPositional[i] {
+			continue
+		}
+		if id, ok := ob.Expr.(*IdentExpr); ok && len(id.Parts) == 1 {
+			origOrderByAlias[i] = id.Parts[0]
+		}
+	}
+
 	if hasAgg {
 		src, selItems, orderBy, err = ec.execMemGroupBy(src, selItems, groupBy, groupByPositional, having, orderBy, orderByPositional)
 		if err != nil {
@@ -692,6 +705,9 @@ func (ec *extendedExecCtx) evalSelect(stmt *SelectStmt, outer *outerScope) (*mem
 	visibleCols := len(src.columns)
 	winPlan := newWindowEvalPlan(src.colIndex)
 	for i := range selItems {
+		if selItems[i].Alias != "" {
+			winPlan.reserveIdent(selItems[i].Alias)
+		}
 		if !selItems[i].Star && selItems[i].Expr != nil {
 			winPlan.reserveExprIdents(selItems[i].Expr)
 		}
@@ -783,8 +799,8 @@ func (ec *extendedExecCtx) evalSelect(stmt *SelectStmt, outer *outerScope) (*mem
 					continue
 				}
 			}
-			if id, ok := ob.Expr.(*IdentExpr); ok && len(id.Parts) == 1 {
-				if pIdx, found := aliasToOutIdx[id.Parts[0]]; found {
+			if i < len(origOrderByAlias) && origOrderByAlias[i] != "" {
+				if pIdx, found := aliasToOutIdx[origOrderByAlias[i]]; found {
 					evals[i] = orderKeyEval{fromProj: true, projIdx: pIdx}
 					continue
 				}
