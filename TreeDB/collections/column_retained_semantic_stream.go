@@ -1570,7 +1570,9 @@ func preparedSemanticStreamBlockFixedReserve(ids, documents [][]byte, columns in
 	cursorPeak := int64(preparedSemanticStreamMaxCursorDescriptors) *
 		(4*int64(unsafe.Sizeof(columnRetainedSemanticStreamV1JSONCursorNode{})) +
 			4*int64(unsafe.Sizeof(columnRetainedSemanticStreamV1JSONCursorMember{})) + 256)
-	declaredPeak := int64(len(documents))*(int64(unsafe.Sizeof(columnDeclaredRow{}))+int64(columns)*int64(unsafe.Sizeof(columnDeclaredValue{}))) +
+	declaredValueCap := columnDeclaredValueSlabAllocCap(len(documents) * columns)
+	declaredPeak := int64(len(documents))*int64(unsafe.Sizeof(columnDeclaredRow{})) +
+		int64(declaredValueCap)*int64(unsafe.Sizeof(columnDeclaredValue{})) +
 		idBytes + 2*int64(maxDocumentBytes)
 	locatorPeak := int64(columnRetainedSemanticStreamV1LocatorBlockArenaCapacity(len(documents))) +
 		int64(len(documents))*int64(unsafe.Sizeof([]byte{})) + sha256.Size
@@ -1836,6 +1838,9 @@ func preparedSemanticStreamBlockBackingBytes(block columnRetainedSemanticStreamV
 		for _, value := range row.Values {
 			bytes = saturatingAddNonNegativeInt64(bytes, int64(cap(value.Float32Vector)*4+cap(value.DenseNumericVector)+cap(value.Uint32List)*4+cap(value.AdjacencyList)*4+cap(value.Bytes)+cap(value.StringBytes)))
 		}
+	}
+	if tail := preparedDeclaredValueSlabTailBytes([][]columnDeclaredValue{block.declaredValues}); tail > 0 {
+		bytes = saturatingAddNonNegativeInt64(bytes, tail)
 	}
 	return bytes
 }
@@ -2755,6 +2760,27 @@ func columnDeclaredValueSlabBucketForCap(c int) (int, bool) {
 	return 0, false
 }
 
+func columnDeclaredValueSlabAllocCap(n int) int {
+	if n <= 0 {
+		return 0
+	}
+	if _, allocCap, ok := columnDeclaredValueSlabBucketForSize(n); ok {
+		return allocCap
+	}
+	return n
+}
+
+func preparedDeclaredValueSlabTailBytes(slabs [][]columnDeclaredValue) int64 {
+	var tail int64
+	elemBytes := int64(unsafe.Sizeof(columnDeclaredValue{}))
+	for _, slab := range slabs {
+		if extra := cap(slab) - len(slab); extra > 0 {
+			tail = saturatingAddNonNegativeInt64(tail, int64(extra)*elemBytes)
+		}
+	}
+	return tail
+}
+
 func acquireColumnDeclaredValueSlab(n int) []columnDeclaredValue {
 	if n <= 0 {
 		return nil
@@ -2844,7 +2870,7 @@ func newColumnRetainedSemanticStreamV1StoredBlockEncoderForCompression(compressi
 	var zstdScratch []byte
 	if !localScratch {
 		scratch = getColumnRetainedSemanticStreamV1RawBlockScratch()
-		if codec == ColumnStoreTypedColumnCompressionZSTD {
+		if enc != nil {
 			zstdScratch = getColumnRetainedSemanticStreamV1ZSTDScratch()
 		}
 	}

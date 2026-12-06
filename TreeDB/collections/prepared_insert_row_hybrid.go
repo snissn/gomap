@@ -974,7 +974,8 @@ func (c *Collection) prepHybridPrepareInsertBatchOwned(meta CollectionMeta, ids,
 		encodedDocBytes +
 		int64(cap(entries))*int64(unsafe.Sizeof(noIndexBatchEntry{})) +
 		int64(cap(orderedIDs)+cap(orderedDocs))*int64(unsafe.Sizeof([]byte{})) +
-		preparedDeclaredBackingBytes(retained.declaredRows, retained.declaredStringBackingBytes)
+		preparedDeclaredBackingBytes(retained.declaredRows, retained.declaredStringBackingBytes) +
+		preparedDeclaredValueSlabTailBytes(retained.declaredValueSlabs)
 	if columnStoreHasTypedColumnPartOwners(*cfg) &&
 		(ownedBeforeTyped > maxOwnedBytes || preparedTypedScalarPrepareReserve(len(ids), len(cfg.Columns)) > maxOwnedBytes-ownedBeforeTyped) {
 		return nil, fmt.Errorf("%w: typed preparation exceeds request credit", ErrPreparedInsertResourceLimit)

@@ -502,7 +502,8 @@ func (c *Collection) PrepareInsertBatchOwned(ids, documents [][]byte, maxOwnedBy
 	}
 	ownedBeforeTyped := inputBytes + int64(cap(entries))*int64(unsafe.Sizeof(noIndexBatchEntry{})) +
 		int64(cap(orderedIDs)+cap(orderedDocs)+cap(retained.documents))*int64(unsafe.Sizeof([]byte{})) +
-		preparedDeclaredBackingBytes(retained.declaredRows, retained.declaredStringBackingBytes)
+		preparedDeclaredBackingBytes(retained.declaredRows, retained.declaredStringBackingBytes) +
+		preparedDeclaredValueSlabTailBytes(retained.declaredValueSlabs)
 	ownedBeforeTyped = saturatingAddNonNegativeInt64(ownedBeforeTyped, retainedDocumentBytes)
 	semanticBytes, err := preparedSemanticStreamBackingBytes(retained.semanticStreamBlocks)
 	if err != nil {

@@ -2,8 +2,8 @@ package collections
 
 import (
 	"bytes"
-	"fmt"
 	"testing"
+	"unsafe"
 )
 
 func TestColumnDeclaredValueSlabSizeClassedPoolIsolationAndClear(t *testing.T) {
@@ -73,6 +73,24 @@ func TestSemanticStreamZSTDScratchPoolNoAliasing(t *testing.T) {
 	}
 }
 
+func TestPreparedDeclaredValueSlabTailBytesCharged(t *testing.T) {
+	const n = 40960 // maps to size-class cap 49152 (tail = 8192)
+	slab := acquireColumnDeclaredValueSlab(n)
+	defer releaseColumnDeclaredValueSlabs([][]columnDeclaredValue{slab})
+
+	wantTail := int64(cap(slab)-len(slab)) * int64(unsafe.Sizeof(columnDeclaredValue{}))
+	if wantTail <= 0 {
+		t.Fatalf("expected positive size-class tail for n=%d, cap=%d", n, cap(slab))
+	}
+	if got := preparedDeclaredValueSlabTailBytes([][]columnDeclaredValue{slab}); got != wantTail {
+		t.Fatalf("preparedDeclaredValueSlabTailBytes=%d want %d", got, wantTail)
+	}
+	block := columnRetainedSemanticStreamV1PreparedBlock{declaredValues: slab}
+	if got := preparedSemanticStreamBlockBackingBytes(block); got < wantTail {
+		t.Fatalf("preparedSemanticStreamBlockBackingBytes=%d < tail %d", got, wantTail)
+	}
+}
+
 func BenchmarkColumnDeclaredValueSlabMixedSizes(b *testing.B) {
 	b.ReportAllocs()
 	for i := 0; i < b.N; i++ {
@@ -85,24 +103,8 @@ func BenchmarkColumnDeclaredValueSlabMixedSizes(b *testing.B) {
 
 func BenchmarkPreparedSemanticStreamBlockPrepareAndEncode(b *testing.B) {
 	const rows = 2048
-	ids := make([][]byte, rows)
-	docs := make([][]byte, rows)
-	for i := 0; i < rows; i++ {
-		ids[i] = []byte(fmt.Sprintf("row-%08d", i))
-		docs[i] = []byte(fmt.Sprintf(
-			`{"did":"did:plc:user%04d","time_us":%d,"kind":"commit","commit":{"rev":"3lb%08x","operation":"create","collection":"app.bsky.feed.post","rkey":"rkey%06d","record":{"$type":"app.bsky.feed.post","text":"hello bluesky world number %d with some payload text","createdAt":"2026-12-06T12:00:00Z","langs":["en"]}}}`,
-			i%256, 1700000000000000+i, i, i, i,
-		))
-	}
-	cfg := ColumnStoreConfig{
-		Enabled:                 true,
-		RetainedPayloadEncoding: ColumnRetainedPayloadEncodingSemanticStreamV1,
-		Columns: []ColumnStoreColumn{
-			{Name: "did", Path: "did", ValueType: "string"},
-			{Name: "time_us", Path: "time_us", ValueType: "int64"},
-			{Name: "kind", Path: "kind", ValueType: "string"},
-		},
-	}
+	ids, docs := makeHeterogeneousSemanticStreamDocs(rows, 0)
+	cfg := *semanticStreamV2TestConfig()
 	rootPlan, useRootFastPath := columnRetainedSemanticStreamV1RootFastPathPlanForConfig(cfg, ids, rows)
 	retainedSkipTrie := columnRetainedSemanticStreamV1RetainedSkipTrieForConfig(cfg)
 	declaredPathTrie, _ := columnRetainedSemanticStreamV1DeclaredPathTrieForConfig(cfg, ids, rows)
