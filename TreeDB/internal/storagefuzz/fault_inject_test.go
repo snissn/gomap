@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"strings"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -24,14 +25,30 @@ const (
 )
 
 type faultInjectCase struct {
-	name             string
-	profile          treedb.Profile
-	memtableMode     string
-	point            durabilitycut.Point
-	resource         durabilitycut.Resource
-	trigger          faultTriggerKind
-	injectedErr      error
-	postMetaBoundary bool
+	name              string
+	profile           treedb.Profile
+	memtableMode      string
+	point             durabilitycut.Point
+	resource          durabilitycut.Resource
+	requirePathSubstr string
+	trigger           faultTriggerKind
+	injectedErr       error
+	postMetaBoundary  bool
+}
+
+func eventHasPathSubstr(event durabilitycut.Event, substr string) bool {
+	if substr == "" {
+		return true
+	}
+	if strings.Contains(event.Path, substr) {
+		return true
+	}
+	for _, p := range event.Paths {
+		if strings.Contains(p, substr) {
+			return true
+		}
+	}
+	return false
 }
 
 func buildFaultInjectOptions(dir string, profile treedb.Profile, memtableMode string) treedb.Options {
@@ -157,7 +174,7 @@ func runFaultInjectCase(t *testing.T, tc faultInjectCase, seed int64) {
 	}
 
 	// 2. Install serialized process-global durabilitycut fault injector scoped
-	// strictly to this test's root dir.
+	// strictly to this test's root dir and expected resource/path.
 	var injectedCount atomic.Int32
 	restore := durabilitycut.Install(func(event durabilitycut.Event) error {
 		if !crashEventBelongsToRoot(dir, event) {
@@ -167,6 +184,9 @@ func runFaultInjectCase(t *testing.T, tc faultInjectCase, seed int64) {
 			return nil
 		}
 		if tc.resource != "" && event.Resource != tc.resource {
+			return nil
+		}
+		if tc.requirePathSubstr != "" && !eventHasPathSubstr(event, tc.requirePathSubstr) {
 			return nil
 		}
 		injectedCount.Add(1)
@@ -182,6 +202,7 @@ func runFaultInjectCase(t *testing.T, tc faultInjectCase, seed int64) {
 	defer uninstall()
 
 	// 3. Execute the targeted operation and assert fail-closed error propagation.
+	preWALAppend := tc.point == durabilitycut.BeforeDependencyAppend && tc.resource == durabilitycut.ResourceCommandWAL
 	var opErr error
 	switch tc.trigger {
 	case faultTriggerSetSync:
@@ -192,9 +213,13 @@ func runFaultInjectCase(t *testing.T, tc faultInjectCase, seed int64) {
 			Seed:    uint16(seed + 21),
 			Length:  1536,
 		}).Materialize()
-		oracle.RecordInFlightWrite("fault/SetSync", func(m *storagefuzz.Model) {
-			m.Set(faultK, faultV)
-		})
+		// When injecting BEFORE Command WAL append, no LSN/frame can be written
+		// to the journal, so do NOT admit the failed key as an in-flight write.
+		if !preWALAppend {
+			oracle.RecordInFlightWrite("fault/SetSync", func(m *storagefuzz.Model) {
+				m.Set(faultK, faultV)
+			})
+		}
 		opErr = db.SetSync(faultK, faultV)
 
 	case faultTriggerBatchWriteSync:
@@ -246,16 +271,30 @@ func runFaultInjectCase(t *testing.T, tc faultInjectCase, seed int64) {
 		t.Fatalf("%s: operation error=%v does not wrap injected %v", tc.name, opErr, tc.injectedErr)
 	}
 
-	// 4. Close the faulted DB handle cleanly. A failed flush/checkpoint may
-	// surface the sticky injected error or ErrRecoveryRequired on Close.
+	// Post-meta-write failure (BeforeMetaSync) leaves publication ambiguous and
+	// MUST poison the handle with ErrRecoveryRequired, rejecting further writes.
+	if tc.postMetaBoundary {
+		if !errors.Is(opErr, treedb.ErrRecoveryRequired) {
+			t.Fatalf("%s: post-meta fault error=%v, want ErrRecoveryRequired", tc.name, opErr)
+		}
+		if err := db.Set([]byte("fault/after-poison"), []byte("must-refuse")); !errors.Is(err, treedb.ErrRecoveryRequired) {
+			t.Fatalf("%s: write after post-meta fault error=%v, want ErrRecoveryRequired", tc.name, err)
+		}
+	}
+
+	// 4. Close the faulted DB handle cleanly. Only documented fail-closed
+	// errors (ErrRecoveryRequired or the sticky injected error) are permitted.
 	closeErr := db.Close()
 	db = nil
-	if closeErr != nil && !tc.postMetaBoundary && !errors.Is(closeErr, treedb.ErrRecoveryRequired) && !errors.Is(closeErr, tc.injectedErr) {
+	if closeErr != nil && !errors.Is(closeErr, treedb.ErrRecoveryRequired) && !errors.Is(closeErr, tc.injectedErr) {
 		t.Fatalf("%s: Close after fault: %v", tc.name, closeErr)
 	}
 
-	// 5. Reopen without fault injection and verify HistoryOracle crash-prefix
-	// recovery (all prior durable state preserved, zero partial/corrupt state).
+	// 5. Reopen without fault injection and verify HistoryOracle recovery:
+	// - Pre-WAL-append injection must recover exact pre-fault state (RecoveryClean).
+	// - Checkpoint fault followed by clean Close (closeErr == nil) must preserve
+	//   all acknowledged staged writes (RecoveryClean).
+	// - Other sync/poisoned-close boundaries must match a legal crash prefix (RecoveryCrash).
 	reopened := openFaultInjectDB(t, dir, tc.profile, tc.memtableMode, tc.name+"/reopen1")
 	defer func() {
 		if reopened != nil {
@@ -263,8 +302,12 @@ func runFaultInjectCase(t *testing.T, tc faultInjectCase, seed int64) {
 		}
 	}()
 	reopenMap := dumpDBMap(t, reopened)
-	if err := oracle.ValidateRecovered(reopenMap, storagefuzz.RecoveryCrash); err != nil {
-		t.Fatalf("%s: post-fault reopen ValidateRecovered failed: %v", tc.name, err)
+	recoveryMode := storagefuzz.RecoveryCrash
+	if preWALAppend || (tc.trigger == faultTriggerCheckpoint && closeErr == nil) {
+		recoveryMode = storagefuzz.RecoveryClean
+	}
+	if err := oracle.ValidateRecovered(reopenMap, recoveryMode); err != nil {
+		t.Fatalf("%s: post-fault reopen ValidateRecovered(mode=%d) failed: %v", tc.name, recoveryMode, err)
 	}
 
 	// 6. Verify post-recovery writes + Checkpoint + clean reopen succeed.
@@ -319,7 +362,7 @@ func runFaultInjectCase(t *testing.T, tc faultInjectCase, seed int64) {
 	finalDB = nil
 }
 
-func TestFaultInjectSmoke(t *testing.T) {
+func TestStorageFaultInjectSmoke(t *testing.T) {
 	cases := []faultInjectCase{
 		// Command WAL Durable: WAL sync, value-log append, index sync, publication seal, meta write/sync.
 		{
@@ -396,14 +439,15 @@ func TestFaultInjectSmoke(t *testing.T) {
 			trigger:     faultTriggerCheckpoint,
 			injectedErr: syscall.EIO,
 		},
-		// NoWALFast: grouped dependency sync (value-log + outer-leaf), meta write.
+		// NoWALFast: grouped dependency sync carrying value_vlog path, meta write.
 		{
-			name:        "nowal_fast/dep_sync/ENOSPC",
-			profile:     treedb.ProfileNoWALFast,
-			point:       durabilitycut.BeforeDependencyFileSync,
-			resource:    "",
-			trigger:     faultTriggerCheckpoint,
-			injectedErr: syscall.ENOSPC,
+			name:              "nowal_fast/dep_sync/ENOSPC",
+			profile:           treedb.ProfileNoWALFast,
+			point:             durabilitycut.BeforeDependencyFileSync,
+			resource:          "",
+			requirePathSubstr: "value_vlog",
+			trigger:           faultTriggerCheckpoint,
+			injectedErr:       syscall.ENOSPC,
 		},
 		{
 			name:        "nowal_fast/meta_write/EIO",
@@ -434,7 +478,7 @@ func TestFaultInjectSmoke(t *testing.T) {
 	}
 }
 
-func TestFaultInjectStress(t *testing.T) {
+func TestStorageFaultInjectStress(t *testing.T) {
 	if testing.Short() || os.Getenv("TREEDB_STORAGEFUZZ_STRESS") != "1" {
 		t.Skip("skipping extended fault-injection matrix in short/non-stress mode (set TREEDB_STORAGEFUZZ_STRESS=1)")
 	}
