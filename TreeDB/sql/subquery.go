@@ -77,10 +77,11 @@ func (b *memBudget) addValues(vals []query.Value) error {
 // memTable is a bounded in-memory relational table used for CTEs, derived tables,
 // views, subqueries, RIGHT/FULL joins, and window function evaluation.
 type memTable struct {
-	columns  []string
-	hidden   []bool         // optional per-column flag; hidden columns are omitted from SELECT *
-	colIndex map[string]int // maps column names and alias.col names -> slot index
-	rows     [][]query.Value
+	columns     []string
+	hidden      []bool          // optional per-column flag; hidden columns are omitted from SELECT *
+	colIndex    map[string]int  // maps column names and alias.col names -> slot index
+	rootAliases map[string]bool // table names/aliases that act as JSON document roots (e.g. t->'x')
+	rows        [][]query.Value
 }
 
 func (t *memTable) isHidden(colIdx int) bool {
@@ -107,7 +108,9 @@ func (t *memTable) cloneWithAlias(alias, tableName string) *memTable {
 			idx[c] = i
 		}
 		if alias != "" {
-			idx[alias+"."+c] = i
+			if _, exists := idx[alias+"."+c]; !exists {
+				idx[alias+"."+c] = i
+			}
 		}
 		if tableName != "" && tableName != alias {
 			if _, exists := idx[tableName+"."+c]; !exists {
@@ -115,12 +118,81 @@ func (t *memTable) cloneWithAlias(alias, tableName string) *memTable {
 			}
 		}
 	}
-	return &memTable{
-		columns:  t.columns,
-		hidden:   t.hidden,
-		colIndex: idx,
-		rows:     t.rows,
+	var roots map[string]bool
+	if alias != "" || tableName != "" {
+		roots = make(map[string]bool, 2)
+		if alias != "" {
+			roots[alias] = true
+		}
+		if tableName != "" {
+			roots[tableName] = true
+		}
 	}
+	return &memTable{
+		columns:     t.columns,
+		hidden:      t.hidden,
+		colIndex:    idx,
+		rootAliases: roots,
+		rows:        t.rows,
+	}
+}
+
+// normalizeDerivedMemTable normalizes unaliased qualified identifier projections
+// (e.g. SELECT t.id FROM t) to their unqualified column names (id) when building
+// derived-table, CTE, or view output schemas so outer references like d.id resolve.
+func normalizeDerivedMemTable(tbl *memTable, stmt *SelectStmt) *memTable {
+	if tbl == nil || stmt == nil || len(tbl.columns) == 0 || len(stmt.Select) == 0 {
+		return tbl
+	}
+	starCount := 0
+	starIdx := -1
+	for i, item := range stmt.Select {
+		if item.Star {
+			starCount++
+			starIdx = i
+		}
+	}
+	var cols []string
+	normalizeItem := func(colIdx int, item SelectItem) {
+		if item.Star || item.Alias != "" || colIdx < 0 || colIdx >= len(tbl.columns) {
+			return
+		}
+		id, ok := item.Expr.(*IdentExpr)
+		if !ok || len(id.Parts) <= 1 {
+			return
+		}
+		shortName := id.Parts[len(id.Parts)-1]
+		if tbl.columns[colIdx] == shortName {
+			return
+		}
+		if cols == nil {
+			cols = make([]string, len(tbl.columns))
+			copy(cols, tbl.columns)
+		}
+		cols[colIdx] = shortName
+	}
+	if starCount == 0 && len(stmt.Select) == len(tbl.columns) {
+		for i, item := range stmt.Select {
+			normalizeItem(i, item)
+		}
+	} else if starCount == 1 && len(tbl.columns) >= len(stmt.Select)-1 {
+		for i := 0; i < starIdx; i++ {
+			normalizeItem(i, stmt.Select[i])
+		}
+		afterCount := len(stmt.Select) - 1 - starIdx
+		baseIdx := len(tbl.columns) - afterCount
+		for k := 0; k < afterCount; k++ {
+			normalizeItem(baseIdx+k, stmt.Select[starIdx+1+k])
+		}
+	}
+	if cols == nil {
+		return tbl
+	}
+	out := newMemTable(cols)
+	out.hidden = tbl.hidden
+	out.rootAliases = tbl.rootAliases
+	out.rows = tbl.rows
+	return out
 }
 
 func (t *memTable) resolvePath(path string) (slot int, subPath string, ok bool) {
@@ -292,6 +364,8 @@ func (ec *extendedExecCtx) evalSelect(stmt *SelectStmt, outer *outerScope) (*mem
 				renamed := newMemTable(cte.Columns)
 				renamed.rows = mat.rows
 				mat = renamed
+			} else {
+				mat = normalizeDerivedMemTable(mat, cte.Query)
 			}
 			ec.ctes[cte.Name] = mat
 		}
@@ -338,6 +412,7 @@ func (ec *extendedExecCtx) evalSelect(stmt *SelectStmt, outer *outerScope) (*mem
 		if err != nil {
 			return nil, err
 		}
+		subTbl = normalizeDerivedMemTable(subTbl, stmt.From.Subquery)
 		src = subTbl.cloneWithAlias(stmt.From.Alias, "")
 	} else {
 		src, err = ec.loadTableSource(stmt.From.Name, stmt.From.Alias)
@@ -807,6 +882,7 @@ func (ec *extendedExecCtx) loadTableSource(name, alias string) (*memTable, error
 	if err != nil {
 		return nil, err
 	}
+	viewTbl = normalizeDerivedMemTable(viewTbl, viewSel)
 	return viewTbl.cloneWithAlias(alias, name), nil
 }
 
@@ -855,11 +931,21 @@ func (ec *extendedExecCtx) applyMemUnnest(src *memTable, u *UnnestClause) (*memT
 		outHidden = make([]bool, len(outCols))
 		copy(outHidden, src.hidden)
 	}
+	var outRoots map[string]bool
+	if len(src.rootAliases) > 0 {
+		outRoots = make(map[string]bool, len(src.rootAliases))
+		for k, v := range src.rootAliases {
+			if k != alias {
+				outRoots[k] = v
+			}
+		}
+	}
 	return &memTable{
-		columns:  outCols,
-		hidden:   outHidden,
-		colIndex: outIdx,
-		rows:     outRows,
+		columns:     outCols,
+		hidden:      outHidden,
+		colIndex:    outIdx,
+		rootAliases: outRoots,
+		rows:        outRows,
 	}, nil
 }
 
@@ -1254,11 +1340,31 @@ func (ec *extendedExecCtx) execMemJoin(
 		copy(outHidden[:nLeft], left.hidden)
 		copy(outHidden[nLeft:], right.hidden)
 	}
+	outRoots := make(map[string]bool, len(left.rootAliases)+len(right.rootAliases)+4)
+	for k, v := range left.rootAliases {
+		outRoots[k] = v
+	}
+	for k, v := range right.rootAliases {
+		outRoots[k] = v
+	}
+	if leftAlias != "" {
+		outRoots[leftAlias] = true
+	}
+	if leftTable != "" {
+		outRoots[leftTable] = true
+	}
+	if rightAlias != "" {
+		outRoots[rightAlias] = true
+	}
+	if j.Table != "" {
+		outRoots[j.Table] = true
+	}
 	return &memTable{
-		columns:  outCols,
-		hidden:   outHidden,
-		colIndex: colIdx,
-		rows:     outRows,
+		columns:     outCols,
+		hidden:      outHidden,
+		colIndex:    colIdx,
+		rootAliases: outRoots,
+		rows:        outRows,
 	}, nil
 }
 
@@ -1890,6 +1996,7 @@ func (ec *extendedExecCtx) execMemGroupBy(
 	grpExprs := make([]*compiledMemExpr, len(groupBy))
 	grpKeyNames := make([]string, len(groupBy))
 	grpCanon := make(map[string]string, len(groupBy))
+	grpSlotToName := make(map[int]string, len(groupBy))
 	for i, ge := range groupBy {
 		origExpr := ge
 		if lit, ok := ge.(*LiteralExpr); ok && lit.Val.Kind == query.KindInt64 {
@@ -1924,6 +2031,11 @@ func (ec *extendedExecCtx) execMemGroupBy(
 			if len(id.Parts) > 1 {
 				grpCanon[id.Parts[len(id.Parts)-1]] = kName
 			}
+			if slot := src.resolveSlot(id.Path()); slot >= 0 {
+				if _, exists := grpSlotToName[slot]; !exists {
+					grpSlotToName[slot] = kName
+				}
+			}
 		}
 		if origIdent, isIdent := origExpr.(*IdentExpr); isIdent && origExpr != ge {
 			grpCanon[exprCanonicalKey(origExpr)] = kName
@@ -1934,9 +2046,10 @@ func (ec *extendedExecCtx) execMemGroupBy(
 	// Collect all non-window aggregate calls and rewrite expressions to reference __agg_N / __grp_N.
 	var aggs []memAggSpec
 	aggCanon := make(map[string]string)
+	rewrittenSelectAliases := make(map[string]Expr, len(selItems))
 
-	var rewriteAggExpr func(e Expr) (Expr, error)
-	rewriteAggExpr = func(e Expr) (Expr, error) {
+	var rewriteAggExpr func(e Expr, resolveAliases bool) (Expr, error)
+	rewriteAggExpr = func(e Expr, resolveAliases bool) (Expr, error) {
 		if e == nil {
 			return nil, nil
 		}
@@ -1947,12 +2060,46 @@ func (ec *extendedExecCtx) execMemGroupBy(
 			if kName, found := grpCanon[id.Path()]; found {
 				return &IdentExpr{Parts: []string{kName}}, nil
 			}
+			if slot, subPath, ok := src.resolvePath(id.Path()); ok {
+				if kName, found := grpSlotToName[slot]; found {
+					if subPath == "" {
+						return &IdentExpr{Parts: []string{kName}}, nil
+					}
+					return &IdentExpr{Parts: append([]string{kName}, strings.Split(subPath, ".")...)}, nil
+				}
+			}
+			if len(id.Parts) > 1 {
+				for k := len(id.Parts) - 1; k >= 1; k-- {
+					prefix := &IdentExpr{Parts: id.Parts[:k]}
+					if kName, found := grpCanon[exprCanonicalKey(prefix)]; found {
+						return &IdentExpr{Parts: append([]string{kName}, id.Parts[k:]...)}, nil
+					}
+				}
+			}
+			if resolveAliases {
+				if len(id.Parts) == 1 {
+					if aliased, found := rewrittenSelectAliases[id.Parts[0]]; found {
+						return aliased, nil
+					}
+				} else if len(id.Parts) > 1 {
+					if aliased, found := rewrittenSelectAliases[id.Parts[0]]; found {
+						if rid, ok := aliased.(*IdentExpr); ok {
+							parts := make([]string, 0, len(rid.Parts)+len(id.Parts)-1)
+							parts = append(parts, rid.Parts...)
+							parts = append(parts, id.Parts[1:]...)
+							return &IdentExpr{Parts: parts}, nil
+						}
+						path := append([]string(nil), id.Parts[1:]...)
+						return &JSONPathExpr{Target: aliased, Path: path}, nil
+					}
+				}
+			}
 		}
 		switch n := e.(type) {
 		case *WindowExpr:
 			newArgs := make([]Expr, len(n.Func.Args))
 			for i, a := range n.Func.Args {
-				ra, err := rewriteAggExpr(a)
+				ra, err := rewriteAggExpr(a, resolveAliases)
 				if err != nil {
 					return nil, err
 				}
@@ -1962,7 +2109,7 @@ func (ec *extendedExecCtx) execMemGroupBy(
 			newFn.Args = newArgs
 			newPart := make([]Expr, len(n.Over.PartitionBy))
 			for i, p := range n.Over.PartitionBy {
-				rp, err := rewriteAggExpr(p)
+				rp, err := rewriteAggExpr(p, resolveAliases)
 				if err != nil {
 					return nil, err
 				}
@@ -1970,7 +2117,7 @@ func (ec *extendedExecCtx) execMemGroupBy(
 			}
 			newOrd := make([]OrderByItem, len(n.Over.OrderBy))
 			for i, o := range n.Over.OrderBy {
-				ro, err := rewriteAggExpr(o.Expr)
+				ro, err := rewriteAggExpr(o.Expr, resolveAliases)
 				if err != nil {
 					return nil, err
 				}
@@ -2009,7 +2156,7 @@ func (ec *extendedExecCtx) execMemGroupBy(
 			default:
 				newArgs := make([]Expr, len(n.Args))
 				for i, a := range n.Args {
-					ra, err := rewriteAggExpr(a)
+					ra, err := rewriteAggExpr(a, resolveAliases)
 					if err != nil {
 						return nil, err
 					}
@@ -2021,46 +2168,46 @@ func (ec *extendedExecCtx) execMemGroupBy(
 			}
 
 		case *BinaryExpr:
-			l, err := rewriteAggExpr(n.Left)
+			l, err := rewriteAggExpr(n.Left, resolveAliases)
 			if err != nil {
 				return nil, err
 			}
-			r, err := rewriteAggExpr(n.Right)
+			r, err := rewriteAggExpr(n.Right, resolveAliases)
 			if err != nil {
 				return nil, err
 			}
 			return &BinaryExpr{Op: n.Op, Left: l, Right: r}, nil
 
 		case *UnaryExpr:
-			ch, err := rewriteAggExpr(n.Child)
+			ch, err := rewriteAggExpr(n.Child, resolveAliases)
 			if err != nil {
 				return nil, err
 			}
 			return &UnaryExpr{Op: n.Op, Child: ch}, nil
 
 		case *BetweenExpr:
-			ch, err := rewriteAggExpr(n.Child)
+			ch, err := rewriteAggExpr(n.Child, resolveAliases)
 			if err != nil {
 				return nil, err
 			}
-			lo, err := rewriteAggExpr(n.Low)
+			lo, err := rewriteAggExpr(n.Low, resolveAliases)
 			if err != nil {
 				return nil, err
 			}
-			hi, err := rewriteAggExpr(n.High)
+			hi, err := rewriteAggExpr(n.High, resolveAliases)
 			if err != nil {
 				return nil, err
 			}
 			return &BetweenExpr{Child: ch, Low: lo, High: hi, Negated: n.Negated}, nil
 
 		case *InExpr:
-			ch, err := rewriteAggExpr(n.Child)
+			ch, err := rewriteAggExpr(n.Child, resolveAliases)
 			if err != nil {
 				return nil, err
 			}
 			list := make([]Expr, len(n.List))
 			for i, item := range n.List {
-				ri, err := rewriteAggExpr(item)
+				ri, err := rewriteAggExpr(item, resolveAliases)
 				if err != nil {
 					return nil, err
 				}
@@ -2069,52 +2216,79 @@ func (ec *extendedExecCtx) execMemGroupBy(
 			return &InExpr{Child: ch, List: list, Negated: n.Negated}, nil
 
 		case *LikeExpr:
-			ch, err := rewriteAggExpr(n.Child)
+			ch, err := rewriteAggExpr(n.Child, resolveAliases)
 			if err != nil {
 				return nil, err
 			}
-			pat, err := rewriteAggExpr(n.Pattern)
+			pat, err := rewriteAggExpr(n.Pattern, resolveAliases)
 			if err != nil {
 				return nil, err
 			}
 			return &LikeExpr{Child: ch, Pattern: pat, CaseInsensitive: n.CaseInsensitive, Negated: n.Negated}, nil
 
 		case *JSONPathExpr:
-			t, err := rewriteAggExpr(n.Target)
+			t, err := rewriteAggExpr(n.Target, resolveAliases)
 			if err != nil {
 				return nil, err
 			}
 			return &JSONPathExpr{Target: t, Path: n.Path, AsText: n.AsText}, nil
 
 		case *CastExpr:
-			ch, err := rewriteAggExpr(n.Expr)
+			ch, err := rewriteAggExpr(n.Expr, resolveAliases)
 			if err != nil {
 				return nil, err
 			}
 			return &CastExpr{Expr: ch, TargetType: n.TargetType}, nil
 
 		case *CaseExpr:
-			op, err := rewriteAggExpr(n.Operand)
+			op, err := rewriteAggExpr(n.Operand, resolveAliases)
 			if err != nil {
 				return nil, err
 			}
-			el, err := rewriteAggExpr(n.Else)
+			el, err := rewriteAggExpr(n.Else, resolveAliases)
 			if err != nil {
 				return nil, err
 			}
 			whens := make([]CaseWhen, len(n.Whens))
 			for i, w := range n.Whens {
-				c, err := rewriteAggExpr(w.Cond)
+				c, err := rewriteAggExpr(w.Cond, resolveAliases)
 				if err != nil {
 					return nil, err
 				}
-				r, err := rewriteAggExpr(w.Result)
+				r, err := rewriteAggExpr(w.Result, resolveAliases)
 				if err != nil {
 					return nil, err
 				}
 				whens[i] = CaseWhen{Cond: c, Result: r}
 			}
 			return &CaseExpr{Operand: op, Whens: whens, Else: el}, nil
+
+		case *resolvedExistsExpr:
+			outerExprs := make([]Expr, len(n.OuterExprs))
+			for i, oe := range n.OuterExprs {
+				re, err := rewriteAggExpr(oe, resolveAliases)
+				if err != nil {
+					return nil, err
+				}
+				outerExprs[i] = re
+			}
+			return &resolvedExistsExpr{
+				OuterExprs: outerExprs,
+				KeySet:     n.KeySet,
+				Negated:    n.Negated,
+			}, nil
+
+		case *resolvedInSubqueryExpr:
+			ch, err := rewriteAggExpr(n.Child, resolveAliases)
+			if err != nil {
+				return nil, err
+			}
+			return &resolvedInSubqueryExpr{
+				Child:   ch,
+				Values:  n.Values,
+				HasNull: n.HasNull,
+				Negated: n.Negated,
+			}, nil
 
 		default:
 			return e, nil
@@ -2125,17 +2299,20 @@ func (ec *extendedExecCtx) execMemGroupBy(
 	for i, item := range selItems {
 		newSel[i] = item
 		if !item.Star && item.Expr != nil {
-			re, err := rewriteAggExpr(item.Expr)
+			re, err := rewriteAggExpr(item.Expr, false)
 			if err != nil {
 				return nil, nil, nil, err
 			}
 			newSel[i].Expr = re
+			if item.Alias != "" && !ambiguousAlias[item.Alias] {
+				rewrittenSelectAliases[item.Alias] = re
+			}
 		}
 	}
 	var newHaving Expr
 	if having != nil {
 		var err error
-		newHaving, err = rewriteAggExpr(having)
+		newHaving, err = rewriteAggExpr(having, true)
 		if err != nil {
 			return nil, nil, nil, err
 		}
@@ -2143,7 +2320,7 @@ func (ec *extendedExecCtx) execMemGroupBy(
 	newOrd := make([]OrderByItem, len(orderBy))
 	for i, ob := range orderBy {
 		newOrd[i] = ob
-		re, err := rewriteAggExpr(ob.Expr)
+		re, err := rewriteAggExpr(ob.Expr, false)
 		if err != nil {
 			return nil, nil, nil, err
 		}
@@ -2718,11 +2895,44 @@ func lowerExprForMem(e Expr, tbl *memTable, params []ParamValue) (*query.Expr, e
 			Negated:         n.Negated,
 		}, nil
 	case *JSONPathExpr:
-		target, err := lowerExprForMem(n.Target, tbl, params)
-		if err != nil {
-			return nil, err
+		var out *query.Expr
+		if tbl != nil && len(n.Path) > 0 {
+			if id, ok := n.Target.(*IdentExpr); ok && len(id.Parts) == 1 {
+				base := id.Parts[0]
+				if tbl.rootAliases[base] {
+					if slot, exists := tbl.colIndex[base+"."+n.Path[0]]; exists {
+						if len(n.Path) == 1 {
+							out = query.Field(fmt.Sprintf("__slot_%d", slot))
+						} else {
+							out = query.Call("JSON_EXTRACT", query.Field(fmt.Sprintf("__slot_%d", slot)), query.Lit(query.StringValue("$."+strings.Join(n.Path[1:], "."))))
+						}
+					} else if docSlot, exists := tbl.colIndex[base+"._doc"]; exists {
+						out = query.Call("JSON_EXTRACT", query.Field(fmt.Sprintf("__slot_%d", docSlot)), query.Lit(query.StringValue("$."+strings.Join(n.Path, "."))))
+					} else {
+						out = query.Lit(query.NullValue())
+					}
+				} else if base == "_doc" || (base == "doc" && tbl.resolveSlot("doc") < 0) {
+					if slot, exists := tbl.colIndex[n.Path[0]]; exists {
+						if len(n.Path) == 1 {
+							out = query.Field(fmt.Sprintf("__slot_%d", slot))
+						} else {
+							out = query.Call("JSON_EXTRACT", query.Field(fmt.Sprintf("__slot_%d", slot)), query.Lit(query.StringValue("$."+strings.Join(n.Path[1:], "."))))
+						}
+					} else if docSlot, exists := tbl.colIndex["_doc"]; exists {
+						out = query.Call("JSON_EXTRACT", query.Field(fmt.Sprintf("__slot_%d", docSlot)), query.Lit(query.StringValue("$."+strings.Join(n.Path, "."))))
+					} else {
+						out = query.Lit(query.NullValue())
+					}
+				}
+			}
 		}
-		out := query.Call("JSON_EXTRACT", target, query.Lit(query.StringValue("$."+strings.Join(n.Path, "."))))
+		if out == nil {
+			target, err := lowerExprForMem(n.Target, tbl, params)
+			if err != nil {
+				return nil, err
+			}
+			out = query.Call("JSON_EXTRACT", target, query.Lit(query.StringValue("$."+strings.Join(n.Path, "."))))
+		}
 		if n.AsText {
 			return query.Call("JSON_TEXT", out), nil
 		}

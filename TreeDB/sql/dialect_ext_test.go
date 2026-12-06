@@ -1952,3 +1952,305 @@ func TestRound3CodexFixes(t *testing.T) {
 		}
 	})
 }
+
+func TestRound4CodexFixes(t *testing.T) {
+	mgr, cleanup := openTestManager(t)
+	defer cleanup()
+
+	db := tdbsql.OpenDB(mgr)
+	defer func() { _ = db.Close() }()
+
+	if _, err := db.Exec(`CREATE TABLE r4_t (id BIGINT PRIMARY KEY, grp TEXT, x BIGINT)`); err != nil {
+		t.Fatalf("create r4_t: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO r4_t (id, grp, x) VALUES (1, 'a', 10), (2, 'b', 20)`); err != nil {
+		t.Fatalf("insert r4_t: %v", err)
+	}
+	if _, err := db.Exec(`CREATE TABLE r4_other (id BIGINT PRIMARY KEY, n BIGINT)`); err != nil {
+		t.Fatalf("create r4_other: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO r4_other (id, n) VALUES (1, 1)`); err != nil {
+		t.Fatalf("insert r4_other: %v", err)
+	}
+
+	// 1. Codex 4815991991: Resolve SELECT aliases before rewriting HAVING.
+	t.Run("having_select_alias_resolution", func(t *testing.T) {
+		var c int64
+		if err := db.QueryRow(`WITH v AS (SELECT id FROM r4_t) SELECT COUNT(*) AS c FROM v HAVING c > 1`).Scan(&c); err != nil {
+			t.Fatalf("HAVING aggregate alias: %v", err)
+		}
+		if c != 2 {
+			t.Fatalf("HAVING aggregate alias got %d, want 2", c)
+		}
+
+		rows, err := db.Query(`WITH v AS (SELECT grp, x FROM r4_t) SELECT grp, SUM(x) AS total FROM v GROUP BY grp HAVING total >= 20 ORDER BY grp`)
+		if err != nil {
+			t.Fatalf("HAVING grouped aggregate alias: %v", err)
+		}
+		defer func() { _ = rows.Close() }()
+		var grps []string
+		var totals []int64
+		for rows.Next() {
+			var g string
+			var tot int64
+			if err := rows.Scan(&g, &tot); err != nil {
+				t.Fatalf("scan grouped alias: %v", err)
+			}
+			grps = append(grps, g)
+			totals = append(totals, tot)
+		}
+		if len(grps) != 1 || grps[0] != "b" || totals[0] != 20 {
+			t.Fatalf("HAVING grouped alias got (%v, %v), want ([b], [20])", grps, totals)
+		}
+
+		var xp, cnt int64
+		if err := db.QueryRow(`WITH v AS (SELECT x FROM r4_t) SELECT x + 1 AS xp, COUNT(*) AS c FROM v GROUP BY x HAVING xp > 15 AND c >= 1`).Scan(&xp, &cnt); err != nil {
+			t.Fatalf("HAVING expr + agg alias: %v", err)
+		}
+		if xp != 21 || cnt != 1 {
+			t.Fatalf("HAVING expr + agg alias got (%d, %d), want (21, 1)", xp, cnt)
+		}
+	})
+
+	// 2. Codex 4815991995: Rewrite correlation keys inside resolved grouped predicates.
+	t.Run("grouped_resolved_predicates", func(t *testing.T) {
+		// Correlated EXISTS in SELECT list of grouped query (both match).
+		rows, err := db.Query(`SELECT id, EXISTS (SELECT 1 FROM r4_t u WHERE u.id = r4_t.id) FROM r4_t GROUP BY id ORDER BY id`)
+		if err != nil {
+			t.Fatalf("grouped correlated EXISTS: %v", err)
+		}
+		defer func() { _ = rows.Close() }()
+		var ids []int64
+		var flags []bool
+		for rows.Next() {
+			var id int64
+			var ok bool
+			if err := rows.Scan(&id, &ok); err != nil {
+				t.Fatalf("scan grouped EXISTS: %v", err)
+			}
+			ids = append(ids, id)
+			flags = append(flags, ok)
+		}
+		if len(ids) != 2 || ids[0] != 1 || ids[1] != 2 || !flags[0] || !flags[1] {
+			t.Fatalf("grouped EXISTS got ids=%v flags=%v, want [1 2] [true true]", ids, flags)
+		}
+
+		// Correlated EXISTS with selective matches (1 matches, 2 does not).
+		rows2, err := db.Query(`SELECT id, EXISTS (SELECT 1 FROM r4_other u WHERE u.id = r4_t.id) FROM r4_t GROUP BY id ORDER BY id`)
+		if err != nil {
+			t.Fatalf("grouped selective EXISTS: %v", err)
+		}
+		defer func() { _ = rows2.Close() }()
+		var flags2 []bool
+		for rows2.Next() {
+			var id int64
+			var ok bool
+			if err := rows2.Scan(&id, &ok); err != nil {
+				t.Fatalf("scan selective EXISTS: %v", err)
+			}
+			flags2 = append(flags2, ok)
+		}
+		if len(flags2) != 2 || !flags2[0] || flags2[1] {
+			t.Fatalf("grouped selective EXISTS got %v, want [true false]", flags2)
+		}
+
+		// Correlated EXISTS inside HAVING of grouped query.
+		var hID int64
+		if err := db.QueryRow(`SELECT id FROM r4_t GROUP BY id HAVING EXISTS (SELECT 1 FROM r4_other u WHERE u.id = r4_t.id)`).Scan(&hID); err != nil {
+			t.Fatalf("grouped HAVING EXISTS: %v", err)
+		}
+		if hID != 1 {
+			t.Fatalf("grouped HAVING EXISTS got %d, want 1", hID)
+		}
+
+		// IN (SELECT ...) in SELECT list and HAVING of grouped query.
+		rows3, err := db.Query(`SELECT id, id IN (SELECT id FROM r4_other) FROM r4_t GROUP BY id ORDER BY id`)
+		if err != nil {
+			t.Fatalf("grouped IN subquery: %v", err)
+		}
+		defer func() { _ = rows3.Close() }()
+		var inFlags []bool
+		for rows3.Next() {
+			var id int64
+			var ok bool
+			if err := rows3.Scan(&id, &ok); err != nil {
+				t.Fatalf("scan grouped IN: %v", err)
+			}
+			inFlags = append(inFlags, ok)
+		}
+		if len(inFlags) != 2 || !inFlags[0] || inFlags[1] {
+			t.Fatalf("grouped IN subquery got %v, want [true false]", inFlags)
+		}
+	})
+
+	// 3. Codex 4815991999: Preserve document-root aliases in JSON-path lowering.
+	t.Run("json_path_document_root_aliases", func(t *testing.T) {
+		rows, err := db.Query(`SELECT r4_t->'x', ROW_NUMBER() OVER (ORDER BY id) FROM r4_t ORDER BY id`)
+		if err != nil {
+			t.Fatalf("table-name JSON path with window: %v", err)
+		}
+		defer func() { _ = rows.Close() }()
+		var xs []int64
+		for rows.Next() {
+			var x, rn int64
+			if err := rows.Scan(&x, &rn); err != nil {
+				t.Fatalf("scan table-name JSON path: %v", err)
+			}
+			xs = append(xs, x)
+		}
+		if len(xs) != 2 || xs[0] != 10 || xs[1] != 20 {
+			t.Fatalf("r4_t->'x' with window got %v, want [10 20]", xs)
+		}
+
+		// Aliased table and ->> text extraction.
+		rows2, err := db.Query(`SELECT a->'x', a->>'x', ROW_NUMBER() OVER (ORDER BY a.id) FROM r4_t a ORDER BY a.id`)
+		if err != nil {
+			t.Fatalf("aliased JSON path with window: %v", err)
+		}
+		defer func() { _ = rows2.Close() }()
+		var texts []string
+		for rows2.Next() {
+			var x, rn int64
+			var txt string
+			if err := rows2.Scan(&x, &txt, &rn); err != nil {
+				t.Fatalf("scan aliased JSON path: %v", err)
+			}
+			texts = append(texts, txt)
+		}
+		if len(texts) != 2 || texts[0] != "10" || texts[1] != "20" {
+			t.Fatalf("a->>'x' with window got %v, want [10 20]", texts)
+		}
+
+		// doc / _doc document-root aliases.
+		rows3, err := db.Query(`SELECT doc->'x', _doc->'x', ROW_NUMBER() OVER (ORDER BY id) FROM r4_t ORDER BY id`)
+		if err != nil {
+			t.Fatalf("doc/_doc JSON path with window: %v", err)
+		}
+		defer func() { _ = rows3.Close() }()
+		var docXs []int64
+		for rows3.Next() {
+			var dx, udx, rn int64
+			if err := rows3.Scan(&dx, &udx, &rn); err != nil {
+				t.Fatalf("scan doc/_doc JSON path: %v", err)
+			}
+			if dx != udx {
+				t.Fatalf("doc->'x' (%d) != _doc->'x' (%d)", dx, udx)
+			}
+			docXs = append(docXs, dx)
+		}
+		if len(docXs) != 2 || docXs[0] != 10 || docXs[1] != 20 {
+			t.Fatalf("doc->'x' with window got %v, want [10 20]", docXs)
+		}
+
+		// Schemaless collection nested path via table alias.
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+			Name: "r4_sdoc",
+			Options: collections.CollectionOptions{
+				DocumentFormat: collections.DocumentFormatJSON,
+			},
+		}); err != nil {
+			t.Fatalf("create r4_sdoc: %v", err)
+		}
+		col, err := mgr.OpenCollection("r4_sdoc")
+		if err != nil {
+			t.Fatalf("open r4_sdoc: %v", err)
+		}
+		if _, err := col.InsertBatch(
+			[][]byte{[]byte("d1"), []byte("d2")},
+			[][]byte{[]byte(`{"meta":{"k":"v1"}}`), []byte(`{"meta":{"k":"v2"}}`)},
+		); err != nil {
+			t.Fatalf("insert r4_sdoc: %v", err)
+		}
+		rows4, err := db.Query(`SELECT s->'meta'->>'k', ROW_NUMBER() OVER (ORDER BY _id) FROM r4_sdoc s ORDER BY _id`)
+		if err != nil {
+			t.Fatalf("schemaless alias nested JSON path: %v", err)
+		}
+		defer func() { _ = rows4.Close() }()
+		var ks []string
+		for rows4.Next() {
+			var k string
+			var rn int64
+			if err := rows4.Scan(&k, &rn); err != nil {
+				t.Fatalf("scan schemaless alias path: %v", err)
+			}
+			ks = append(ks, k)
+		}
+		if len(ks) != 2 || ks[0] != "v1" || ks[1] != "v2" {
+			t.Fatalf("s->'meta'->>'k' got %v, want [v1 v2]", ks)
+		}
+	})
+
+	// 4. Codex 4815992002: Expose qualified projections under their derived column names.
+	t.Run("derived_table_qualified_projection_names", func(t *testing.T) {
+		// Derived table.
+		rows, err := db.Query(`SELECT d.id FROM (SELECT r4_t.id FROM r4_t) d ORDER BY d.id`)
+		if err != nil {
+			t.Fatalf("derived table qualified projection: %v", err)
+		}
+		defer func() { _ = rows.Close() }()
+		var ids []int64
+		for rows.Next() {
+			var id int64
+			if err := rows.Scan(&id); err != nil {
+				t.Fatalf("scan derived d.id: %v", err)
+			}
+			ids = append(ids, id)
+		}
+		if len(ids) != 2 || ids[0] != 1 || ids[1] != 2 {
+			t.Fatalf("derived d.id got %v, want [1 2]", ids)
+		}
+
+		// Derived table SELECT * exposes normalized column name "id".
+		starRows, err := db.Query(`SELECT * FROM (SELECT r4_t.id FROM r4_t) d ORDER BY id`)
+		if err != nil {
+			t.Fatalf("derived table star: %v", err)
+		}
+		defer func() { _ = starRows.Close() }()
+		cols, err := starRows.Columns()
+		if err != nil {
+			t.Fatalf("derived star Columns(): %v", err)
+		}
+		if len(cols) != 1 || cols[0] != "id" {
+			t.Fatalf("derived star columns = %v, want [id]", cols)
+		}
+
+		// CTE with qualified projection.
+		cteRows, err := db.Query(`WITH c AS (SELECT r4_t.id FROM r4_t) SELECT c.id FROM c ORDER BY c.id`)
+		if err != nil {
+			t.Fatalf("CTE qualified projection: %v", err)
+		}
+		defer func() { _ = cteRows.Close() }()
+		var cteIDs []int64
+		for cteRows.Next() {
+			var id int64
+			if err := cteRows.Scan(&id); err != nil {
+				t.Fatalf("scan CTE c.id: %v", err)
+			}
+			cteIDs = append(cteIDs, id)
+		}
+		if len(cteIDs) != 2 || cteIDs[0] != 1 || cteIDs[1] != 2 {
+			t.Fatalf("CTE c.id got %v, want [1 2]", cteIDs)
+		}
+
+		// View with qualified projection.
+		if _, err := db.Exec(`CREATE VIEW r4_v AS SELECT r4_t.id FROM r4_t`); err != nil {
+			t.Fatalf("create view r4_v: %v", err)
+		}
+		vRows, err := db.Query(`SELECT r4_v.id FROM r4_v ORDER BY r4_v.id`)
+		if err != nil {
+			t.Fatalf("view qualified projection: %v", err)
+		}
+		defer func() { _ = vRows.Close() }()
+		var vIDs []int64
+		for vRows.Next() {
+			var id int64
+			if err := vRows.Scan(&id); err != nil {
+				t.Fatalf("scan view r4_v.id: %v", err)
+			}
+			vIDs = append(vIDs, id)
+		}
+		if len(vIDs) != 2 || vIDs[0] != 1 || vIDs[1] != 2 {
+			t.Fatalf("view r4_v.id got %v, want [1 2]", vIDs)
+		}
+	})
+}
