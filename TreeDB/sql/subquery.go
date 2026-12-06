@@ -1687,6 +1687,10 @@ func collectSelectOutputColumnsSeen(sel *SelectStmt, mgr *collections.Collection
 }
 
 func exprRefsOuter(e Expr, outer *outerScope, innerAliases, innerCols map[string]bool, mgr *collections.CollectionManager, ctes map[string]*memTable) bool {
+	return exprRefsOuterWithAliases(e, outer, innerAliases, innerCols, nil, mgr, ctes)
+}
+
+func exprRefsOuterWithAliases(e Expr, outer *outerScope, innerAliases, innerCols, localAliases map[string]bool, mgr *collections.CollectionManager, ctes map[string]*memTable) bool {
 	if e == nil || outer == nil {
 		return false
 	}
@@ -1694,41 +1698,57 @@ func exprRefsOuter(e Expr, outer *outerScope, innerAliases, innerCols map[string
 	case *IdentExpr:
 		if len(n.Parts) >= 2 {
 			root := n.Parts[0]
-			if innerAliases[root] {
+			if innerAliases[root] || localAliases[root] {
 				return false
 			}
 			if outer.aliases[root] {
 				return true
 			}
-			if innerCols != nil && !innerCols[root] && outer.columns[root] {
-				return true
+			if innerCols != nil {
+				return !innerCols[root] && outer.columns[root]
 			}
-			return false
+			// Schemaless inner source: _id and _doc are always local on physical collections;
+			// any other unqualified root matching an outer column is potentially correlated.
+			if root == "_id" || root == "_doc" {
+				return false
+			}
+			return outer.columns[root]
 		}
-		if len(n.Parts) == 1 && innerCols != nil {
-			return !innerCols[n.Parts[0]] && outer.columns[n.Parts[0]]
+		if len(n.Parts) == 1 {
+			name := n.Parts[0]
+			if localAliases[name] {
+				return false
+			}
+			if innerCols != nil {
+				return !innerCols[name] && outer.columns[name]
+			}
+			if name == "_id" || name == "_doc" {
+				return false
+			}
+			return outer.columns[name]
 		}
 		return false
 	case *BinaryExpr:
-		return exprRefsOuter(n.Left, outer, innerAliases, innerCols, mgr, ctes) || exprRefsOuter(n.Right, outer, innerAliases, innerCols, mgr, ctes)
+		return exprRefsOuterWithAliases(n.Left, outer, innerAliases, innerCols, localAliases, mgr, ctes) ||
+			exprRefsOuterWithAliases(n.Right, outer, innerAliases, innerCols, localAliases, mgr, ctes)
 	case *UnaryExpr:
-		return exprRefsOuter(n.Child, outer, innerAliases, innerCols, mgr, ctes)
+		return exprRefsOuterWithAliases(n.Child, outer, innerAliases, innerCols, localAliases, mgr, ctes)
 	case *BetweenExpr:
-		return exprRefsOuter(n.Child, outer, innerAliases, innerCols, mgr, ctes) ||
-			exprRefsOuter(n.Low, outer, innerAliases, innerCols, mgr, ctes) ||
-			exprRefsOuter(n.High, outer, innerAliases, innerCols, mgr, ctes)
+		return exprRefsOuterWithAliases(n.Child, outer, innerAliases, innerCols, localAliases, mgr, ctes) ||
+			exprRefsOuterWithAliases(n.Low, outer, innerAliases, innerCols, localAliases, mgr, ctes) ||
+			exprRefsOuterWithAliases(n.High, outer, innerAliases, innerCols, localAliases, mgr, ctes)
 	case *InExpr:
-		if exprRefsOuter(n.Child, outer, innerAliases, innerCols, mgr, ctes) {
+		if exprRefsOuterWithAliases(n.Child, outer, innerAliases, innerCols, localAliases, mgr, ctes) {
 			return true
 		}
 		for _, item := range n.List {
-			if exprRefsOuter(item, outer, innerAliases, innerCols, mgr, ctes) {
+			if exprRefsOuterWithAliases(item, outer, innerAliases, innerCols, localAliases, mgr, ctes) {
 				return true
 			}
 		}
 		return false
 	case *InSubqueryExpr:
-		if exprRefsOuter(n.Child, outer, innerAliases, innerCols, mgr, ctes) {
+		if exprRefsOuterWithAliases(n.Child, outer, innerAliases, innerCols, localAliases, mgr, ctes) {
 			return true
 		}
 		nAliases, nCols := collectNestedSubqueryScope(n.Query, innerAliases, innerCols, mgr, ctes)
@@ -1740,39 +1760,42 @@ func exprRefsOuter(e Expr, outer *outerScope, innerAliases, innerCols map[string
 		nAliases, nCols := collectNestedSubqueryScope(n.Query, innerAliases, innerCols, mgr, ctes)
 		return selectRefsOuter(n.Query, outer, nAliases, nCols, mgr, ctes)
 	case *LikeExpr:
-		return exprRefsOuter(n.Child, outer, innerAliases, innerCols, mgr, ctes) || exprRefsOuter(n.Pattern, outer, innerAliases, innerCols, mgr, ctes)
+		return exprRefsOuterWithAliases(n.Child, outer, innerAliases, innerCols, localAliases, mgr, ctes) ||
+			exprRefsOuterWithAliases(n.Pattern, outer, innerAliases, innerCols, localAliases, mgr, ctes)
 	case *JSONPathExpr:
-		return exprRefsOuter(n.Target, outer, innerAliases, innerCols, mgr, ctes)
+		return exprRefsOuterWithAliases(n.Target, outer, innerAliases, innerCols, localAliases, mgr, ctes)
 	case *FuncExpr:
 		for _, a := range n.Args {
-			if exprRefsOuter(a, outer, innerAliases, innerCols, mgr, ctes) {
+			if exprRefsOuterWithAliases(a, outer, innerAliases, innerCols, localAliases, mgr, ctes) {
 				return true
 			}
 		}
 		return false
 	case *CastExpr:
-		return exprRefsOuter(n.Expr, outer, innerAliases, innerCols, mgr, ctes)
+		return exprRefsOuterWithAliases(n.Expr, outer, innerAliases, innerCols, localAliases, mgr, ctes)
 	case *CaseExpr:
-		if exprRefsOuter(n.Operand, outer, innerAliases, innerCols, mgr, ctes) || exprRefsOuter(n.Else, outer, innerAliases, innerCols, mgr, ctes) {
+		if exprRefsOuterWithAliases(n.Operand, outer, innerAliases, innerCols, localAliases, mgr, ctes) ||
+			exprRefsOuterWithAliases(n.Else, outer, innerAliases, innerCols, localAliases, mgr, ctes) {
 			return true
 		}
 		for _, w := range n.Whens {
-			if exprRefsOuter(w.Cond, outer, innerAliases, innerCols, mgr, ctes) || exprRefsOuter(w.Result, outer, innerAliases, innerCols, mgr, ctes) {
+			if exprRefsOuterWithAliases(w.Cond, outer, innerAliases, innerCols, localAliases, mgr, ctes) ||
+				exprRefsOuterWithAliases(w.Result, outer, innerAliases, innerCols, localAliases, mgr, ctes) {
 				return true
 			}
 		}
 		return false
 	case *WindowExpr:
-		if exprRefsOuter(n.Func, outer, innerAliases, innerCols, mgr, ctes) {
+		if exprRefsOuterWithAliases(n.Func, outer, innerAliases, innerCols, localAliases, mgr, ctes) {
 			return true
 		}
 		for _, p := range n.Over.PartitionBy {
-			if exprRefsOuter(p, outer, innerAliases, innerCols, mgr, ctes) {
+			if exprRefsOuterWithAliases(p, outer, innerAliases, innerCols, localAliases, mgr, ctes) {
 				return true
 			}
 		}
 		for _, o := range n.Over.OrderBy {
-			if exprRefsOuter(o.Expr, outer, innerAliases, innerCols, mgr, ctes) {
+			if exprRefsOuterWithAliases(o.Expr, outer, innerAliases, innerCols, localAliases, mgr, ctes) {
 				return true
 			}
 		}
@@ -1883,17 +1906,16 @@ func selectRefsOuter(sub *SelectStmt, outer *outerScope, innerAliases, innerCols
 		return true
 	}
 	allAliases, unambigAliases, hasAgg := collectSelectAliases(sub)
-	aliasCols := mergeColsWithAliases(innerCols, unambigAliases)
 	for _, ge := range sub.GroupBy {
 		if groupByExprRefsOuter(ge, outer, innerAliases, innerCols, unambigAliases, mgr, scopeCTEs) {
 			return true
 		}
 	}
-	if exprRefsOuter(sub.Having, outer, innerAliases, aliasCols, mgr, scopeCTEs) {
+	if exprRefsOuterWithAliases(sub.Having, outer, innerAliases, innerCols, unambigAliases, mgr, scopeCTEs) {
 		return true
 	}
 	for _, ob := range sub.OrderBy {
-		if orderByExprRefsOuter(ob.Expr, outer, innerAliases, innerCols, allAliases, aliasCols, hasAgg, mgr, scopeCTEs) {
+		if orderByExprRefsOuter(ob.Expr, outer, innerAliases, innerCols, allAliases, unambigAliases, hasAgg, mgr, scopeCTEs) {
 			return true
 		}
 	}
@@ -1935,20 +1957,6 @@ func collectSelectAliases(sub *SelectStmt) (allAliases, unambigAliases map[strin
 	return allAliases, unambigAliases, hasAgg
 }
 
-func mergeColsWithAliases(innerCols, aliases map[string]bool) map[string]bool {
-	if innerCols == nil || len(aliases) == 0 {
-		return innerCols
-	}
-	out := make(map[string]bool, len(innerCols)+len(aliases))
-	for k, v := range innerCols {
-		out[k] = v
-	}
-	for k := range aliases {
-		out[k] = true
-	}
-	return out
-}
-
 func groupByExprRefsOuter(ge Expr, outer *outerScope, innerAliases, innerCols, unambigAliases map[string]bool, mgr *collections.CollectionManager, scopeCTEs map[string]*memTable) bool {
 	if id, ok := ge.(*IdentExpr); ok && len(id.Parts) == 1 && unambigAliases[id.Parts[0]] {
 		return false
@@ -1956,15 +1964,14 @@ func groupByExprRefsOuter(ge Expr, outer *outerScope, innerAliases, innerCols, u
 	return exprRefsOuter(ge, outer, innerAliases, innerCols, mgr, scopeCTEs)
 }
 
-func orderByExprRefsOuter(oe Expr, outer *outerScope, innerAliases, innerCols, allAliases, aliasCols map[string]bool, hasAgg bool, mgr *collections.CollectionManager, scopeCTEs map[string]*memTable) bool {
+func orderByExprRefsOuter(oe Expr, outer *outerScope, innerAliases, innerCols, allAliases, unambigAliases map[string]bool, hasAgg bool, mgr *collections.CollectionManager, scopeCTEs map[string]*memTable) bool {
 	if id, ok := oe.(*IdentExpr); ok && len(id.Parts) == 1 && allAliases[id.Parts[0]] {
 		return false
 	}
-	cols := innerCols
 	if hasAgg {
-		cols = aliasCols
+		return exprRefsOuterWithAliases(oe, outer, innerAliases, innerCols, unambigAliases, mgr, scopeCTEs)
 	}
-	return exprRefsOuter(oe, outer, innerAliases, cols, mgr, scopeCTEs)
+	return exprRefsOuter(oe, outer, innerAliases, innerCols, mgr, scopeCTEs)
 }
 
 func exprRefsInner(e Expr, innerAliases, innerCols map[string]bool, outer *outerScope) bool {
@@ -1984,13 +1991,15 @@ func exprRefsInner(e Expr, innerAliases, innerCols map[string]bool, outer *outer
 			if innerCols != nil {
 				return innerCols[root]
 			}
-			return outer == nil || !outer.columns[root]
+			// Schemaless inner source: any unqualified root may exist on inner documents.
+			return true
 		}
 		if len(n.Parts) == 1 {
 			if innerCols != nil {
 				return innerCols[n.Parts[0]]
 			}
-			return outer == nil || !outer.columns[n.Parts[0]]
+			// Schemaless inner source: any unqualified identifier may exist on inner documents.
+			return true
 		}
 		return false
 	case *BinaryExpr:
@@ -2077,13 +2086,84 @@ func combineAndConjuncts(conjs []Expr) Expr {
 	return cur
 }
 
+func (ec *extendedExecCtx) resolveInnerScope(sub *SelectStmt, scopeCTEs map[string]*memTable) (map[string]bool, map[string]bool, error) {
+	innerAliases, innerCols := collectInnerScope(sub, ec.mgr, scopeCTEs)
+	if innerCols != nil {
+		return innerAliases, innerCols, nil
+	}
+	// Resolve materialized column names for schemaless inner collections/views
+	// so unqualified correlation checks classify local vs outer columns accurately.
+	fromCols, fromKnown := collectTableRefColumns(sub.From, ec.mgr, scopeCTEs)
+	if !fromKnown && sub.From.Subquery == nil && sub.From.Name != "" && scopeCTEs[sub.From.Name] == nil {
+		tbl, err := ec.loadTableSource(sub.From.Name, sub.From.Alias)
+		if err != nil {
+			return nil, nil, err
+		}
+		fromCols = make(map[string]bool, len(tbl.columns)+1)
+		for i, c := range tbl.columns {
+			if i < len(tbl.hidden) && tbl.hidden[i] {
+				continue
+			}
+			fromCols[c] = true
+		}
+		if _, openErr := ec.mgr.OpenCollection(sub.From.Name); openErr == nil {
+			fromCols["_doc"] = true
+		}
+		fromKnown = true
+	}
+	if !fromKnown {
+		return innerAliases, nil, nil
+	}
+	var cols map[string]bool
+	if sub.Join == nil {
+		cols = fromCols
+	} else {
+		joinRef := TableRef{Name: sub.Join.Table, Alias: sub.Join.Alias}
+		joinCols, joinKnown := collectTableRefColumns(joinRef, ec.mgr, scopeCTEs)
+		if !joinKnown && sub.Join.Table != "" && scopeCTEs[sub.Join.Table] == nil {
+			tbl, err := ec.loadTableSource(sub.Join.Table, sub.Join.Alias)
+			if err != nil {
+				return nil, nil, err
+			}
+			joinCols = make(map[string]bool, len(tbl.columns)+1)
+			for i, c := range tbl.columns {
+				if i < len(tbl.hidden) && tbl.hidden[i] {
+					continue
+				}
+				joinCols[c] = true
+			}
+			if _, openErr := ec.mgr.OpenCollection(sub.Join.Table); openErr == nil {
+				joinCols["_doc"] = true
+			}
+			joinKnown = true
+		}
+		if !joinKnown {
+			return innerAliases, nil, nil
+		}
+		cols = make(map[string]bool, len(fromCols)+len(joinCols))
+		for k := range fromCols {
+			cols[k] = true
+		}
+		for k := range joinCols {
+			cols[k] = true
+		}
+	}
+	if sub.Unnest != nil && sub.Unnest.Alias != "" {
+		cols[sub.Unnest.Alias] = true
+	}
+	return innerAliases, cols, nil
+}
+
 func (ec *extendedExecCtx) resolveSubqueriesInExpr(e Expr, outer *outerScope, outerTbl *memTable) (Expr, error) {
 	if e == nil {
 		return nil, nil
 	}
 	switch n := e.(type) {
 	case *SubqueryExpr:
-		innerAliases, innerCols := collectInnerScope(n.Query, ec.mgr, ec.ctes)
+		innerAliases, innerCols, err := ec.resolveInnerScope(n.Query, ec.ctes)
+		if err != nil {
+			return nil, err
+		}
 		if selectRefsOuter(n.Query, outer, innerAliases, innerCols, ec.mgr, ec.ctes) {
 			return nil, fmt.Errorf("%w: correlated scalar subqueries are not supported", ErrUnsupportedSQL)
 		}
@@ -2103,7 +2183,10 @@ func (ec *extendedExecCtx) resolveSubqueriesInExpr(e Expr, outer *outerScope, ou
 		return &LiteralExpr{Val: tbl.rows[0][0]}, nil
 
 	case *InSubqueryExpr:
-		innerAliases, innerCols := collectInnerScope(n.Query, ec.mgr, ec.ctes)
+		innerAliases, innerCols, err := ec.resolveInnerScope(n.Query, ec.ctes)
+		if err != nil {
+			return nil, err
+		}
 		if selectRefsOuter(n.Query, outer, innerAliases, innerCols, ec.mgr, ec.ctes) {
 			return nil, fmt.Errorf("%w: correlated IN subqueries are not supported", ErrUnsupportedSQL)
 		}
@@ -2317,7 +2400,10 @@ func (ec *extendedExecCtx) resolveExistsSubquery(ex *ExistsExpr, outer *outerSco
 			advanceLocalCTESchema(scopeCTEs, cte, ec.mgr)
 		}
 	}
-	innerAliases, innerCols := collectInnerScope(sub, ec.mgr, scopeCTEs)
+	innerAliases, innerCols, err := ec.resolveInnerScope(sub, scopeCTEs)
+	if err != nil {
+		return nil, err
+	}
 
 	// Non-WHERE clauses referencing outer are unsupported.
 	if sub.From.Subquery != nil {
@@ -2341,17 +2427,16 @@ func (ec *extendedExecCtx) resolveExistsSubquery(ex *ExistsExpr, outer *outerSco
 		}
 	}
 	allAliases, unambigAliases, hasAgg := collectSelectAliases(sub)
-	aliasCols := mergeColsWithAliases(innerCols, unambigAliases)
 	for _, ge := range sub.GroupBy {
 		if groupByExprRefsOuter(ge, outer, innerAliases, innerCols, unambigAliases, ec.mgr, scopeCTEs) {
 			return nil, fmt.Errorf("%w: correlated EXISTS does not support outer references in GROUP BY", ErrUnsupportedSQL)
 		}
 	}
-	if exprRefsOuter(sub.Having, outer, innerAliases, aliasCols, ec.mgr, scopeCTEs) {
+	if exprRefsOuterWithAliases(sub.Having, outer, innerAliases, innerCols, unambigAliases, ec.mgr, scopeCTEs) {
 		return nil, fmt.Errorf("%w: correlated EXISTS does not support outer references in HAVING", ErrUnsupportedSQL)
 	}
 	for _, ob := range sub.OrderBy {
-		if orderByExprRefsOuter(ob.Expr, outer, innerAliases, innerCols, allAliases, aliasCols, hasAgg, ec.mgr, scopeCTEs) {
+		if orderByExprRefsOuter(ob.Expr, outer, innerAliases, innerCols, allAliases, unambigAliases, hasAgg, ec.mgr, scopeCTEs) {
 			return nil, fmt.Errorf("%w: correlated EXISTS does not support outer references in ORDER BY", ErrUnsupportedSQL)
 		}
 	}

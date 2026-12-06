@@ -3425,4 +3425,70 @@ func TestSQLDialect_CodexFinalRegressions(t *testing.T) {
 			}
 		}
 	})
+
+	// 5. Codex 4817169236: Materialized schemaless inner columns classify
+	// unqualified outer correlations accurately (EXISTS returns matching outer
+	// row; correlated scalar subquery rejects with ErrUnsupportedSQL).
+	t.Run("schemaless_inner_correlation_classification", func(t *testing.T) {
+		if _, err := db.Exec(`CREATE TABLE cfr_sl_outer (id INT PRIMARY KEY)`); err != nil {
+			t.Fatalf("create cfr_sl_outer: %v", err)
+		}
+		if _, err := db.Exec(`INSERT INTO cfr_sl_outer (id) VALUES (1), (2)`); err != nil {
+			t.Fatalf("insert cfr_sl_outer: %v", err)
+		}
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{Name: "cfr_sl_u"}); err != nil {
+			t.Fatalf("create cfr_sl_u: %v", err)
+		}
+		uCol, err := mgr.OpenCollection("cfr_sl_u")
+		if err != nil {
+			t.Fatalf("open cfr_sl_u: %v", err)
+		}
+		if _, err := uCol.Insert([]byte("u1"), []byte(`{"y":1}`)); err != nil {
+			t.Fatalf("insert cfr_sl_u: %v", err)
+		}
+
+		// Unqualified correlated EXISTS against schemaless inner collection returns ID 1.
+		var gotUnqual int64
+		if err := db.QueryRow(`SELECT id FROM cfr_sl_outer WHERE EXISTS (SELECT 1 FROM cfr_sl_u WHERE y = id)`).Scan(&gotUnqual); err != nil {
+			t.Fatalf("unqualified schemaless EXISTS: %v", err)
+		}
+		if gotUnqual != 1 {
+			t.Fatalf("unqualified schemaless EXISTS got %d, want 1", gotUnqual)
+		}
+
+		// Correlated scalar subquery against schemaless inner collection rejects with ErrUnsupportedSQL.
+		if _, err := db.Query(`SELECT id, (SELECT y FROM cfr_sl_u WHERE y = id) FROM cfr_sl_outer`); !errors.Is(err, tdbsql.ErrUnsupportedSQL) {
+			t.Fatalf("correlated schemaless scalar subquery err=%v, want ErrUnsupportedSQL", err)
+		}
+
+		// Qualified predicate also returns ID 1.
+		var got int64
+		if err := db.QueryRow(`SELECT id FROM cfr_sl_outer t WHERE EXISTS (SELECT 1 FROM cfr_sl_u u WHERE u.y = t.id)`).Scan(&got); err != nil {
+			t.Fatalf("qualified schemaless EXISTS: %v", err)
+		}
+		if got != 1 {
+			t.Fatalf("qualified schemaless EXISTS got %d, want 1", got)
+		}
+
+		// Uncorrelated predicate without outer-column collision still succeeds.
+		rows, err := db.Query(`SELECT id FROM cfr_sl_outer WHERE EXISTS (SELECT 1 FROM cfr_sl_u WHERE y = 1) ORDER BY id`)
+		if err != nil {
+			t.Fatalf("uncorrelated schemaless EXISTS: %v", err)
+		}
+		defer func() { _ = rows.Close() }()
+		var ids []int64
+		for rows.Next() {
+			var id int64
+			if err := rows.Scan(&id); err != nil {
+				t.Fatalf("scan: %v", err)
+			}
+			ids = append(ids, id)
+		}
+		if err := rows.Err(); err != nil {
+			t.Fatalf("rows err: %v", err)
+		}
+		if len(ids) != 2 || ids[0] != 1 || ids[1] != 2 {
+			t.Fatalf("uncorrelated schemaless EXISTS got %v, want [1 2]", ids)
+		}
+	})
 }
