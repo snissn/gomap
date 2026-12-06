@@ -20,9 +20,9 @@ require (
 	github.com/klauspost/cpuid/v2 v2.2.10
 	github.com/mattn/go-sqlite3 v1.14.42
 	github.com/nutsdb/nutsdb v1.1.0
-	github.com/snissn/compress v1.20.5-snissn.0
+	github.com/snissn/compress v1.20.5-snissn.1
 	github.com/snissn/go-crc32-asm v0.0.0-20261024205709-cf438531a0f2
-	github.com/snissn/lz4/v4 v4.1.36-snissn.0
+	github.com/snissn/lz4/v4 v4.1.36-snissn.1
 	github.com/syndtr/goleveldb v1.0.1-0.20210819022825-2ae1ddf74ef7
 	github.com/tidwall/btree v1.8.1
 	github.com/tidwall/buntdb v1.3.2
