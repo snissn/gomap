@@ -158,31 +158,31 @@ WINDOWS_WEIGHTS: dict[str, float] = {
     "github.com/snissn/gomap/TreeDB/internal/rootpublication": 15.0,
 }
 
-# Dynamic sharding targets tuned for ~4-5 minute wall-clock on wide PRs.
-COMPILE_SHARD_MIN_PACKAGES = 45
-TARGET_NORMAL_SHARD_SECONDS = 135.0
-TARGET_MAIN_NORMAL_SHARD_SECONDS = 165.0
-NORMAL_SPLIT_THRESHOLD_SECONDS = 155.0
-MAX_SURGICAL_TEST_SHARDS = 8
-MAX_MAIN_TEST_SHARDS = 12
-MAX_NORMAL_SLICES_PER_PACKAGE = 4
+# Dynamic sharding targets tuned to pack CI into ~12-16 jobs on wide PRs
+# (reducing account-wide runner queue waits 2-3x while keeping shard wall-clock <8-10m).
+TARGET_NORMAL_SHARD_SECONDS = 260.0
+TARGET_MAIN_NORMAL_SHARD_SECONDS = 360.0
+NORMAL_SPLIT_THRESHOLD_SECONDS = 280.0
+MAX_SURGICAL_TEST_SHARDS = 4
+MAX_MAIN_TEST_SHARDS = 6
+MAX_NORMAL_SLICES_PER_PACKAGE = 3
 
-TARGET_RACE_SHARD_SECONDS = 145.0
-RACE_SPLIT_THRESHOLD_SECONDS = 175.0
-MAX_RACE_SHARDS = 12
-MAX_RACE_SLICES_PER_PACKAGE = 6
+TARGET_RACE_SHARD_SECONDS = 270.0
+RACE_SPLIT_THRESHOLD_SECONDS = 300.0
+MAX_RACE_SHARDS = 5
+MAX_RACE_SLICES_PER_PACKAGE = 4
 
-# OS-escalated sharding targets (<5m wall-clock on macOS and Windows, while
-# keeping tiny packages on 1 runner so 10x macOS billing isn't wasted).
-TARGET_MACOS_SHARD_SECONDS = 130.0
-MACOS_SPLIT_THRESHOLD_SECONDS = 140.0
-MAX_MACOS_SHARDS = 4
-MAX_MACOS_SLICES_PER_PACKAGE = 3
+# OS-escalated sharding targets (<8m wall-clock on macOS and Windows, while
+# keeping tiny packages on 1 runner and capping runner fan-out).
+TARGET_MACOS_SHARD_SECONDS = 240.0
+MACOS_SPLIT_THRESHOLD_SECONDS = 260.0
+MAX_MACOS_SHARDS = 2
+MAX_MACOS_SLICES_PER_PACKAGE = 2
 
-TARGET_WINDOWS_SHARD_SECONDS = 135.0
-WINDOWS_SPLIT_THRESHOLD_SECONDS = 150.0
-MAX_WINDOWS_SHARDS = 6
-MAX_WINDOWS_SLICES_PER_PACKAGE = 6
+TARGET_WINDOWS_SHARD_SECONDS = 260.0
+WINDOWS_SPLIT_THRESHOLD_SECONDS = 280.0
+MAX_WINDOWS_SHARDS = 3
+MAX_WINDOWS_SLICES_PER_PACKAGE = 3
 
 SPLIT_TEST_CHUNK_MAX_BYTES = 28000
 WINDOWS_SPLIT_TEST_CHUNK_MAX_BYTES = 12000
@@ -521,14 +521,10 @@ def pack_lpt(packages: list[str], weights: dict[str, float], shard_count: int) -
 
 
 def build_compile_shards(packages: list[str], *, include_empty_zero: bool = False) -> list[dict[str, Any]]:
-    """Split large vet/cross-compile cones into 2 parallel shards when >= 45 packages."""
+    """Pack vet/cross-compile cones into a single shard to minimize runner fan-out."""
     if not packages:
         return [{"id": 0, "packages": []}] if include_empty_zero else []
-    n_shards = 2 if len(packages) >= COMPILE_SHARD_MIN_PACKAGES else 1
-    if n_shards == 1:
-        return [{"id": 0, "packages": sorted(packages)}]
-    bins = pack_lpt(packages, NORMAL_WEIGHTS, n_shards)
-    return [{"id": i, "packages": b} for i, b in enumerate(bins)]
+    return [{"id": 0, "packages": sorted(packages)}]
 
 
 def build_weighted_shards(
@@ -917,7 +913,7 @@ def build_plan(
         slice_compile_overhead=45.0,
     )
 
-    # Build OS-escalated shards (macOS <=4 shards, Windows <=6 shards; tiny packages stay 1 shard).
+    # Build OS-escalated shards (macOS <=2 shards, Windows <=3 shards; tiny packages stay 1 shard).
     macos_pkg_weights = {p: MACOS_WEIGHTS.get(p, NORMAL_WEIGHTS.get(p, 2.0) * 1.3) for p in os_macos_packages}
     windows_pkg_weights = {p: WINDOWS_WEIGHTS.get(p, NORMAL_WEIGHTS.get(p, 2.0) * 2.5) for p in os_windows_packages}
     os_macos_shards = build_weighted_shards(
@@ -1341,7 +1337,7 @@ def cmd_run_shard(args: argparse.Namespace) -> int:
                 sl["index"],
                 sl["count"],
                 race=True,
-                timeout="12m",
+                timeout="15m",
                 repo=repo,
                 plan=plan,
                 compile_env=compile_env,
