@@ -649,7 +649,7 @@ func (f *File) groupedFrameCacheAllowsRaw(rawLen int) bool {
 	maxRaw := f.groupedFrameCacheMaxRaw
 	maxBytes := f.groupedFrameCacheMaxBytes
 	f.groupedMu.Unlock()
-	if entries <= 0 || rawLen <= 0 {
+	if entries <= 0 || rawLen < 0 {
 		return false
 	}
 	if maxRaw > 0 && rawLen > maxRaw {

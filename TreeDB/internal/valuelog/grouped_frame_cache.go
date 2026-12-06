@@ -330,7 +330,7 @@ func (c *groupedFrameCache) shardFor(start int64, verifyCRC bool) *groupedFrameC
 }
 
 func validateGroupedFrameCacheState(k int, offsets *[MaxFrameK + 1]uint32, rawLen int) bool {
-	if k <= 0 || k > MaxFrameK || rawLen <= 0 {
+	if k <= 0 || k > MaxFrameK || rawLen < 0 {
 		return false
 	}
 	prev := uint32(0)
@@ -368,7 +368,7 @@ func (c *groupedFrameCache) releaseRawNonBlocking(raw []byte, pooled bool) {
 }
 
 func (c *groupedFrameCache) releaseRawWithMode(raw []byte, pooled, nonBlocking bool) {
-	if c == nil || len(raw) == 0 {
+	if c == nil || (len(raw) == 0 && (!pooled || cap(raw) == 0)) {
 		return
 	}
 	c.releaseRetained(len(raw))
@@ -400,7 +400,7 @@ func (c *groupedFrameCache) readAppendTo(start int64, verifyCRC bool, expectedK 
 	if c == nil || c.capacity <= 0 || len(c.shards) == 0 {
 		return nil, false, nil, false
 	}
-	if expectedK <= 0 || expectedK > MaxFrameK || expectedRawLen == 0 || subIndex < 0 || subIndex >= expectedK {
+	if expectedK <= 0 || expectedK > MaxFrameK || subIndex < 0 || subIndex >= expectedK {
 		return nil, false, ErrCorrupt, true
 	}
 	var slots []groupedFrameCacheSlot
