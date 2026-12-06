@@ -27,11 +27,17 @@ func (j *CommandJournal) installBufferedWriterForTest(w io.Writer, size int) fun
 	j.mu.Lock()
 	defer j.mu.Unlock()
 	old := j.writer.bw
+	oldConfiguredSize := j.writer.bwConfiguredSize
+	oldPooledSize := j.writer.bwPooledSize
 	j.writer.bw = bufio.NewWriterSize(w, size)
+	j.writer.bwConfiguredSize = 0
+	j.writer.bwPooledSize = 0
 	return func() {
 		j.mu.Lock()
 		defer j.mu.Unlock()
 		j.writer.bw = old
+		j.writer.bwConfiguredSize = oldConfiguredSize
+		j.writer.bwPooledSize = oldPooledSize
 	}
 }
 

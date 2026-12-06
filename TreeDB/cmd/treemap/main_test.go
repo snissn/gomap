@@ -535,6 +535,9 @@ func TestCompactExhaustiveShrinksSmallFastProfileIndexAndPrunesCoveredWAL(t *tes
 			}
 			dir := t.TempDir()
 			opts := treedb.OptionsFor(treedb.ProfileCommandWALRelaxed, dir)
+			// Explicitly allocate 4 MiB index chunks so the small DB starts >= 4 MiB
+			// and tests shrinking chunk-allocated index.db below 1 MiB.
+			opts.ChunkSize = 4 << 20
 			opts.IndexOuterLeavesInValueLog = tc.outerLeaves
 			opts.IndexInternalBaseDelta = false
 			opts.KeepRecent = 1

@@ -619,6 +619,9 @@ func TestMaintainTextIndexesRunsStorageCompactionOnStorageDebtWithoutRewrite(t *
 		t.Helper()
 		dir := t.TempDir()
 		opts := treedb.OptionsFor(treedb.ProfileNoWALFast, dir)
+		// Explicitly allocate 4 MiB index chunks to seed initial index chunk_slack
+		// storage debt while text-index rewrite thresholds remain unmet.
+		opts.ChunkSize = 4 << 20
 		opts.IndexOuterLeavesInValueLog = true
 		opts.BackgroundIndexVacuumInterval = -1
 		opts.BackgroundCheckpointInterval = -1

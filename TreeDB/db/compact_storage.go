@@ -1418,7 +1418,7 @@ func (db *DB) compactStorageIndexChunkSlackReclaimable(opts CompactStorageOption
 		return false
 	}
 	replacementChunk := vacuumReplacementChunkSize(db.chunkSize, gen)
-	if replacementChunk <= 0 || db.chunkSize <= replacementChunk {
+	if replacementChunk <= 0 {
 		return false
 	}
 	info, err := os.Stat(filepath.Join(db.dir, indexFileName))
