@@ -1406,18 +1406,40 @@ func collectInnerScope(sub *SelectStmt, mgr *collections.CollectionManager, ctes
 		}
 	}
 
+	// Incorporate locally declared sub.With CTE schemas before collecting inner columns.
+	scopeCTEs := ctes
+	if len(sub.With) > 0 {
+		scopeCTEs = make(map[string]*memTable, len(ctes)+len(sub.With))
+		for k, v := range ctes {
+			scopeCTEs[k] = v
+		}
+		for _, cte := range sub.With {
+			if len(cte.Columns) > 0 {
+				scopeCTEs[cte.Name] = &memTable{columns: cte.Columns}
+			} else if cteCols, ok := collectSelectOutputColumns(cte.Query, mgr, scopeCTEs); ok {
+				colList := make([]string, 0, len(cteCols))
+				for cn := range cteCols {
+					colList = append(colList, cn)
+				}
+				scopeCTEs[cte.Name] = &memTable{columns: colList}
+			} else {
+				delete(scopeCTEs, cte.Name)
+			}
+		}
+	}
+
 	// Collect known inner column names when available (no FROM -> known empty,
 	// derived tables, CTEs, or strict RowSchema tables). Schemaless collections remain nil (unknown).
 	if sub.From.Name == "" && sub.From.Subquery == nil && sub.Join == nil {
 		cols = make(map[string]bool)
 	} else {
-		fromCols, fromKnown := collectTableRefColumns(sub.From, mgr, ctes)
+		fromCols, fromKnown := collectTableRefColumns(sub.From, mgr, scopeCTEs)
 		if fromKnown {
 			if sub.Join == nil {
 				cols = fromCols
 			} else {
 				joinRef := TableRef{Name: sub.Join.Table, Alias: sub.Join.Alias}
-				joinCols, joinKnown := collectTableRefColumns(joinRef, mgr, ctes)
+				joinCols, joinKnown := collectTableRefColumns(joinRef, mgr, scopeCTEs)
 				if joinKnown {
 					cols = make(map[string]bool, len(fromCols)+len(joinCols))
 					for k := range fromCols {
