@@ -83,16 +83,17 @@ type mongoTxnSessionOrderItem struct {
 }
 
 type mongoActiveTxn struct {
-	mu                  sync.Mutex
-	tx                  *collections.Transaction
-	lastActivity        int64 // unix nanos
-	closed              bool
-	clusterGroupID      string
-	clusterTerm         uint64
-	clusterWrites       []ClusterTxnWrite
-	multiShard          bool
-	multiShardWrites    []stagedMultiShardWrite
-	multiShardBaselines map[string]multiShardDocBaseline
+	mu                     sync.Mutex
+	tx                     *collections.Transaction
+	lastActivity           int64 // unix nanos
+	closed                 bool
+	clusterGroupID         string
+	clusterTerm            uint64
+	clusterWrites          []ClusterTxnWrite
+	multiShard             bool
+	multiShardWrites       []stagedMultiShardWrite
+	multiShardBaselines    map[string]multiShardDocBaseline
+	multiShardColSnapshots map[string]map[string][]byte
 
 	// Guarded by mongoTxnManager.mu until commitDone is closed:
 	committing  bool
@@ -1404,11 +1405,14 @@ func (s *Server) dispatchTransactionalCommand(ctx context.Context, name string, 
 		closeTxnCursors = true
 	}
 	if entry.multiShard {
+		if name == "getMore" {
+			return s.getMoreResponseForTxn(command, cursorOwner, true, hdr.key)
+		}
 		provider, ok := s.ClusterSubmitter.(ClusterMultiShardTxnProvider)
 		if !ok {
 			return commandError(commandCodeBadValue, "BadValue", "Mongo gateway cluster "+name+" is not supported")
 		}
-		resp, stageErr := s.stageMultiShardTxnCommand(ctx, provider, entry, name, command, sequences)
+		resp, stageErr := s.stageMultiShardTxnCommand(ctx, provider, entry, hdr.key, cursorOwner, name, command, sequences)
 		if stageErr != nil || !mongoCommandResponseOK(resp) || mongoCommandHasWriteErrors(resp) {
 			abortActiveTxn()
 		}

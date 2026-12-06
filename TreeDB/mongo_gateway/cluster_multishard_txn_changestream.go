@@ -503,7 +503,7 @@ func redriveMultiShardPhase2Commit(ctx context.Context, provider ClusterMultiSha
 	return firstErr
 }
 
-func (s *Server) stageMultiShardTxnCommand(ctx context.Context, provider ClusterMultiShardTxnProvider, entry *mongoActiveTxn, name string, command wire.Document, sequences []wire.DocumentSequence) (wire.Document, error) {
+func (s *Server) stageMultiShardTxnCommand(ctx context.Context, provider ClusterMultiShardTxnProvider, entry *mongoActiveTxn, txnKey mongoTxnKey, cursorOwner int64, name string, command wire.Document, sequences []wire.DocumentSequence) (wire.Document, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -578,6 +578,14 @@ func (s *Server) stageMultiShardTxnCommand(ctx context.Context, provider Cluster
 		if err != nil {
 			return commandError(commandCodeBadValue, "BadValue", err.Error())
 		}
+		batchSize, batchSizeSet, err := optionalInt32FieldWithPresence(command, "batchSize")
+		if err != nil {
+			return commandError(commandCodeFailedToParse, "FailedToParse", err.Error())
+		}
+		singleBatch, err := optionalBoolField(command, "singleBatch")
+		if err != nil {
+			return commandError(commandCodeFailedToParse, "FailedToParse", err.Error())
+		}
 		var rows []multiShardOverlayDoc
 		if exactID, ok := planExactIDKey(plan); ok {
 			doc, found, baseFound, baseDoc, err := lookupMultiShardTxnDocument(ctx, provider, entry, nil, groupID, colName, exactID)
@@ -630,18 +638,23 @@ func (s *Server) stageMultiShardTxnCommand(ctx context.Context, provider Cluster
 		if plan.limit > 0 && int(plan.limit) < len(matched) {
 			matched = matched[:plan.limit]
 		}
-		batch := matched
-		if plan.projection.mode != projectionNone && len(matched) > 0 {
-			batch = make([]wire.Document, 0, len(matched))
-			for _, doc := range matched {
-				proj, err := projectDocumentWithProjection(doc, plan.projection)
-				if err != nil {
-					return commandError(commandCodeBadValue, "BadValue", err.Error())
-				}
-				batch = append(batch, proj)
+		ns := db + "." + collection
+		if singleBatch {
+			normalizedBatchSize, err := normalizeBatchSize(int(batchSize), batchSizeSet, defaultCursorBatchSize)
+			if err != nil {
+				return commandError(commandCodeBadValue, "BadValue", err.Error())
 			}
+			firstBatch, _, err := documentsBatchWithLimit(matched, plan.projection, normalizedBatchSize, s.maxFindBatchBytes())
+			if err != nil {
+				return commandError(commandCodeBadValue, "BadValue", err.Error())
+			}
+			return marshalCursorResponseWithID(ns, 0, "firstBatch", firstBatch)
 		}
-		return marshalCursorResponseWithID(db+"."+collection, 0, "firstBatch", wireDocsToBSONArray(batch))
+		cursorID, firstBatch, err := s.openCursorForTransaction(ns, matched, plan.projection, int(batchSize), batchSizeSet, defaultCursorBatchSize, cursorOwner, txnKey)
+		if err != nil {
+			return commandError(commandCodeBadValue, "BadValue", err.Error())
+		}
+		return marshalCursorResponseWithID(ns, cursorID, "firstBatch", firstBatch)
 
 	case "count":
 		filter, err := commandOptionalDocument(command, "query")
@@ -724,6 +737,13 @@ func (s *Server) stageMultiShardTxnCommand(ctx context.Context, provider Cluster
 		if err := validateAggregateCursor(cursorDoc); err != nil {
 			return commandError(commandCodeBadValue, "BadValue", err.Error())
 		}
+		batchSize, batchSizeSet, err := optionalInt32FieldWithPresence(cursorDoc, "batchSize")
+		if err != nil {
+			return commandError(commandCodeFailedToParse, "FailedToParse", err.Error())
+		}
+		if _, err := normalizeBatchSize(int(batchSize), batchSizeSet, defaultCursorBatchSize); err != nil {
+			return commandError(commandCodeBadValue, "BadValue", err.Error())
+		}
 		stages, err := parseAggregateStages(pipeline)
 		if err != nil {
 			return commandError(commandCodeBadValue, "BadValue", err.Error())
@@ -765,7 +785,12 @@ func (s *Server) stageMultiShardTxnCommand(ctx context.Context, provider Cluster
 		if err != nil {
 			return commandError(commandCodeBadValue, "BadValue", err.Error())
 		}
-		return marshalCursorResponseWithID(db+"."+collection, 0, "firstBatch", wireDocsToBSONArray(resultDocs))
+		ns := db + "." + collection
+		cursorID, firstBatch, err := s.openCursorForTransaction(ns, resultDocs, compiledProjection{}, int(batchSize), batchSizeSet, defaultCursorBatchSize, cursorOwner, txnKey)
+		if err != nil {
+			return commandError(commandCodeBadValue, "BadValue", err.Error())
+		}
+		return marshalCursorResponseWithID(ns, cursorID, "firstBatch", firstBatch)
 
 	case "update":
 		updates, err := commandDocuments(command, sequences, "updates")
@@ -1015,14 +1040,6 @@ func (s *Server) stageMultiShardTxnCommand(ctx context.Context, provider Cluster
 	}
 }
 
-func wireDocsToBSONArray(docs []wire.Document) bson.A {
-	out := make(bson.A, len(docs))
-	for i, doc := range docs {
-		out[i] = bson.Raw(doc)
-	}
-	return out
-}
-
 type multiShardOverlayDoc struct {
 	id        []byte
 	doc       wire.Document
@@ -1031,10 +1048,12 @@ type multiShardOverlayDoc struct {
 }
 
 // scanMultiShardTxnCollection scans committed shard documents via
-// queryProvider.ScanShardDocuments, records first-read OCC baselines in
-// entry.multiShardBaselines for repeatable-read and prepare-time conflict
-// detection, and overlays uncommitted staged writes from entry.multiShardWrites
-// and pending (the current command batch) in deterministic _id order.
+// queryProvider.ScanShardDocuments on the first scan of (groupID, colName),
+// freezes that committed snapshot membership in entry.multiShardColSnapshots
+// (and records first-read OCC baselines in entry.multiShardBaselines so
+// subsequent scans never admit newly committed external phantoms), and overlays
+// uncommitted staged writes from entry.multiShardWrites and pending (the
+// current command batch) in deterministic _id order.
 func scanMultiShardTxnCollection(
 	ctx context.Context,
 	queryProvider ClusterMultiShardQueryProvider,
@@ -1042,67 +1061,97 @@ func scanMultiShardTxnCollection(
 	pending []ClusterTxnWrite,
 	groupID, colName string,
 ) ([]multiShardOverlayDoc, error) {
-	committedDocs, err := queryProvider.ScanShardDocuments(ctx, groupID, colName)
-	if err != nil {
-		return nil, err
-	}
-	overlay := make(map[string]multiShardOverlayDoc, len(committedDocs))
-	if entry != nil && entry.multiShardBaselines == nil {
-		entry.multiShardBaselines = make(map[string]multiShardDocBaseline)
-	}
-	for _, rawDoc := range committedDocs {
-		idVal := bson.Raw(rawDoc).Lookup("_id")
-		if idVal.IsZero() {
-			return nil, fmt.Errorf("shard document in %s.%s missing _id", groupID, colName)
+	colKey := groupID + "\x00" + colName
+	var overlay map[string]multiShardOverlayDoc
+
+	if entry != nil && entry.multiShardColSnapshots != nil {
+		if snap, scanned := entry.multiShardColSnapshots[colKey]; scanned {
+			overlay = make(map[string]multiShardOverlayDoc, len(snap))
+			for docIDStr, rawDoc := range snap {
+				cloned := append([]byte(nil), rawDoc...)
+				overlay[docIDStr] = multiShardOverlayDoc{
+					id:        []byte(docIDStr),
+					doc:       cloned,
+					baseFound: true,
+					baseDoc:   append([]byte(nil), cloned...),
+				}
+			}
 		}
-		docID, err := encodePrimaryKey(idVal)
+	}
+
+	if overlay == nil {
+		committedDocs, err := queryProvider.ScanShardDocuments(ctx, groupID, colName)
 		if err != nil {
 			return nil, err
 		}
-		cloned := append([]byte(nil), rawDoc...)
-		bKey := multiShardDocKey(groupID, colName, docID)
-		if entry != nil {
-			if b, exists := entry.multiShardBaselines[bKey]; exists {
-				if b.found {
-					baseClone := append([]byte(nil), b.doc...)
-					overlay[string(docID)] = multiShardOverlayDoc{
-						id:        docID,
-						doc:       baseClone,
-						baseFound: true,
-						baseDoc:   append([]byte(nil), baseClone...),
+		overlay = make(map[string]multiShardOverlayDoc, len(committedDocs))
+		snap := make(map[string][]byte, len(committedDocs))
+		if entry != nil && entry.multiShardBaselines == nil {
+			entry.multiShardBaselines = make(map[string]multiShardDocBaseline)
+		}
+		for _, rawDoc := range committedDocs {
+			idVal := bson.Raw(rawDoc).Lookup("_id")
+			if idVal.IsZero() {
+				return nil, fmt.Errorf("shard document in %s.%s missing _id", groupID, colName)
+			}
+			docID, err := encodePrimaryKey(idVal)
+			if err != nil {
+				return nil, err
+			}
+			cloned := append([]byte(nil), rawDoc...)
+			bKey := multiShardDocKey(groupID, colName, docID)
+			if entry != nil {
+				if b, exists := entry.multiShardBaselines[bKey]; exists {
+					if b.found {
+						baseClone := append([]byte(nil), b.doc...)
+						snap[string(docID)] = append([]byte(nil), baseClone...)
+						overlay[string(docID)] = multiShardOverlayDoc{
+							id:        docID,
+							doc:       baseClone,
+							baseFound: true,
+							baseDoc:   append([]byte(nil), baseClone...),
+						}
 					}
+					continue
 				}
-				continue
+				entry.multiShardBaselines[bKey] = multiShardDocBaseline{
+					found: true,
+					doc:   append([]byte(nil), cloned...),
+				}
 			}
-			entry.multiShardBaselines[bKey] = multiShardDocBaseline{
-				found: true,
-				doc:   append([]byte(nil), cloned...),
-			}
-		}
-		overlay[string(docID)] = multiShardOverlayDoc{
-			id:        docID,
-			doc:       cloned,
-			baseFound: true,
-			baseDoc:   append([]byte(nil), cloned...),
-		}
-	}
-	if entry != nil && len(entry.multiShardBaselines) > 0 {
-		prefix := groupID + "\x00" + colName + "\x00"
-		for bKey, b := range entry.multiShardBaselines {
-			if !strings.HasPrefix(bKey, prefix) || !b.found {
-				continue
-			}
-			docIDStr := bKey[len(prefix):]
-			if _, already := overlay[docIDStr]; already {
-				continue
-			}
-			baseClone := append([]byte(nil), b.doc...)
-			overlay[docIDStr] = multiShardOverlayDoc{
-				id:        []byte(docIDStr),
-				doc:       baseClone,
+			snap[string(docID)] = append([]byte(nil), cloned...)
+			overlay[string(docID)] = multiShardOverlayDoc{
+				id:        docID,
+				doc:       cloned,
 				baseFound: true,
-				baseDoc:   append([]byte(nil), baseClone...),
+				baseDoc:   append([]byte(nil), cloned...),
 			}
+		}
+		if entry != nil && len(entry.multiShardBaselines) > 0 {
+			prefix := groupID + "\x00" + colName + "\x00"
+			for bKey, b := range entry.multiShardBaselines {
+				if !strings.HasPrefix(bKey, prefix) || !b.found {
+					continue
+				}
+				docIDStr := bKey[len(prefix):]
+				if _, already := overlay[docIDStr]; already {
+					continue
+				}
+				baseClone := append([]byte(nil), b.doc...)
+				snap[docIDStr] = append([]byte(nil), baseClone...)
+				overlay[docIDStr] = multiShardOverlayDoc{
+					id:        []byte(docIDStr),
+					doc:       baseClone,
+					baseFound: true,
+					baseDoc:   append([]byte(nil), baseClone...),
+				}
+			}
+		}
+		if entry != nil {
+			if entry.multiShardColSnapshots == nil {
+				entry.multiShardColSnapshots = make(map[string]map[string][]byte)
+			}
+			entry.multiShardColSnapshots[colKey] = snap
 		}
 	}
 	applyWrite := func(w ClusterTxnWrite) {

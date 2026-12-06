@@ -549,6 +549,188 @@ func TestDriverE2E_CrossShardRYW_FindAggregateCountUpdateManyDeleteMany(t *testi
 		}
 	})
 
+	t.Run("BatchSizeAndGetMore_FindAndAggregate", func(t *testing.T) {
+		sub := newDriverMultiShardSubmitter()
+		sub.setRoute("app", "users", "group-a", 1)
+		sub.setRoute("app", "orders", "group-b", 1)
+		sub.seedDocument(t, "group-a", "app", "users", bson.D{
+			{Key: "_id", Value: "u1"}, {Key: "role", Value: "member"}, {Key: "score", Value: int32(10)},
+		})
+		sub.seedDocument(t, "group-a", "app", "users", bson.D{
+			{Key: "_id", Value: "u2"}, {Key: "role", Value: "member"}, {Key: "score", Value: int32(20)},
+		})
+		sub.seedDocument(t, "group-a", "app", "users", bson.D{
+			{Key: "_id", Value: "u3"}, {Key: "role", Value: "member"}, {Key: "score", Value: int32(30)},
+		})
+
+		client, cleanup := startDriverTestGatewayServer(t, sub)
+		defer cleanup()
+
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+
+		users := client.Database("app").Collection("users")
+		sess, err := client.StartSession()
+		if err != nil {
+			t.Fatalf("StartSession: %v", err)
+		}
+		defer sess.EndSession(ctx)
+
+		_, err = sess.WithTransaction(ctx, func(sessCtx context.Context) (any, error) {
+			// Find with batchSize=1 forces transactional cursor + getMore calls.
+			findCur, err := users.Find(sessCtx,
+				bson.D{{Key: "role", Value: "member"}},
+				options.Find().SetSort(bson.D{{Key: "score", Value: 1}}).SetBatchSize(1),
+			)
+			if err != nil {
+				return nil, err
+			}
+			if findCur.ID() == 0 {
+				t.Fatalf("expected non-zero cursor ID for batchSize=1 find over 3 docs")
+			}
+			var found []bson.M
+			if err := findCur.All(sessCtx, &found); err != nil {
+				return nil, err
+			}
+			if len(found) != 3 || found[0]["_id"] != "u1" || found[1]["_id"] != "u2" || found[2]["_id"] != "u3" {
+				t.Fatalf("expected [u1, u2, u3] across find+getMore, got %+v", found)
+			}
+
+			// Aggregate with batchSize=1 forces transactional cursor + getMore calls.
+			aggCur, err := users.Aggregate(sessCtx, mongo.Pipeline{
+				{{Key: "$match", Value: bson.D{{Key: "role", Value: "member"}}}},
+				{{Key: "$sort", Value: bson.D{{Key: "score", Value: -1}}}},
+			}, options.Aggregate().SetBatchSize(1))
+			if err != nil {
+				return nil, err
+			}
+			if aggCur.ID() == 0 {
+				t.Fatalf("expected non-zero cursor ID for batchSize=1 aggregate over 3 docs")
+			}
+			var aggDocs []bson.M
+			if err := aggCur.All(sessCtx, &aggDocs); err != nil {
+				return nil, err
+			}
+			if len(aggDocs) != 3 || aggDocs[0]["_id"] != "u3" || aggDocs[1]["_id"] != "u2" || aggDocs[2]["_id"] != "u1" {
+				t.Fatalf("expected [u3, u2, u1] across aggregate+getMore, got %+v", aggDocs)
+			}
+
+			// singleBatch=true with batchSize=1 returns only 1 doc and cursor.id=0.
+			var singleRes bson.M
+			if err := client.Database("app").RunCommand(sessCtx, bson.D{
+				{Key: "find", Value: "users"},
+				{Key: "filter", Value: bson.D{{Key: "role", Value: "member"}}},
+				{Key: "batchSize", Value: int32(1)},
+				{Key: "singleBatch", Value: true},
+			}).Decode(&singleRes); err != nil {
+				return nil, err
+			}
+			curMap, ok := singleRes["cursor"].(bson.D)
+			if !ok {
+				t.Fatalf("expected cursor document in singleBatch response, got %+v", singleRes)
+			}
+			var curID int64
+			var firstBatchLen int
+			for _, elem := range curMap {
+				switch elem.Key {
+				case "id":
+					curID, _ = elem.Value.(int64)
+				case "firstBatch":
+					if arr, ok := elem.Value.(bson.A); ok {
+						firstBatchLen = len(arr)
+					}
+				}
+			}
+			if curID != 0 || firstBatchLen != 1 {
+				t.Fatalf("singleBatch find expected id=0 firstBatchLen=1, got id=%d firstBatchLen=%d", curID, firstBatchLen)
+			}
+			return nil, nil
+		})
+		if err != nil {
+			t.Fatalf("WithTransaction batchSize+getMore failed: %v", err)
+		}
+	})
+
+	t.Run("SnapshotIsolation_NoPhantomOnRepeatedScan", func(t *testing.T) {
+		sub := newDriverMultiShardSubmitter()
+		sub.setRoute("app", "users", "group-a", 1)
+		sub.seedDocument(t, "group-a", "app", "users", bson.D{
+			{Key: "_id", Value: "u1"}, {Key: "role", Value: "member"},
+		})
+		sub.seedDocument(t, "group-a", "app", "users", bson.D{
+			{Key: "_id", Value: "u2"}, {Key: "role", Value: "member"},
+		})
+
+		client, cleanup := startDriverTestGatewayServer(t, sub)
+		defer cleanup()
+
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+
+		users := client.Database("app").Collection("users")
+		sess, err := client.StartSession()
+		if err != nil {
+			t.Fatalf("StartSession: %v", err)
+		}
+		defer sess.EndSession(ctx)
+
+		_, err = sess.WithTransaction(ctx, func(sessCtx context.Context) (any, error) {
+			firstCount, err := users.CountDocuments(sessCtx, bson.D{{Key: "role", Value: "member"}})
+			if err != nil {
+				return nil, err
+			}
+			if firstCount != 2 {
+				t.Fatalf("expected initial scan count=2, got %d", firstCount)
+			}
+
+			// External committed insert appears after the first collection scan.
+			sub.seedDocument(t, "group-a", "app", "users", bson.D{
+				{Key: "_id", Value: "u-phantom"}, {Key: "role", Value: "member"},
+			})
+
+			// Repeated scan must NOT admit the external phantom document.
+			secondCount, err := users.CountDocuments(sessCtx, bson.D{{Key: "role", Value: "member"}})
+			if err != nil {
+				return nil, err
+			}
+			if secondCount != 2 {
+				t.Fatalf("expected repeated scan count=2 (no phantom), got %d", secondCount)
+			}
+
+			cur, err := users.Find(sessCtx, bson.D{{Key: "role", Value: "member"}})
+			if err != nil {
+				return nil, err
+			}
+			var docs []bson.M
+			if err := cur.All(sessCtx, &docs); err != nil {
+				return nil, err
+			}
+			for _, d := range docs {
+				if d["_id"] == "u-phantom" {
+					t.Fatalf("phantom external document u-phantom leaked into repeated scan: %+v", docs)
+				}
+			}
+
+			// In-transaction RYW insert must still be visible on top of frozen snapshot.
+			if _, err := users.InsertOne(sessCtx, bson.D{
+				{Key: "_id", Value: "u-own"}, {Key: "role", Value: "member"},
+			}); err != nil {
+				return nil, err
+			}
+			thirdCount, err := users.CountDocuments(sessCtx, bson.D{{Key: "role", Value: "member"}})
+			if err != nil {
+				return nil, err
+			}
+			if thirdCount != 3 {
+				t.Fatalf("expected count=3 (2 snapshot + 1 RYW, no phantom), got %d", thirdCount)
+			}
+			return nil, nil
+		})
+		if err != nil {
+			t.Fatalf("WithTransaction snapshot isolation test failed: %v", err)
+		}
+	})
+
 	t.Run("FailClosed_WithoutQueryProvider", func(t *testing.T) {
 		sub := &driverMultiShardNoQuerySubmitter{testMultiShardSubmitter: newTestMultiShardSubmitter()}
 		sub.setRoute("app", "users", "group-a", 1)
