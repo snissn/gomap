@@ -25,7 +25,7 @@ type readChecksumCapability interface {
 
 // valueReader resolves value-log pointers for tree lookups/iterators.
 type valueReader struct {
-	vlogs         tree.SlabReader
+	vlogs         tree.ValueLogReader
 	leafPageCache *leafPageReadCache
 }
 
@@ -38,18 +38,18 @@ type uncheckedLeafPageBatchScratch struct {
 // ValueReaderForState returns a borrowed reader that resolves value-log pointers.
 // The caller must keep the Snapshot or explicitly acquired Set supplying state
 // alive through the last read. A shallow DB.State() result supplies no borrow.
-func ValueReaderForState(state *DBState) tree.SlabReader {
+func ValueReaderForState(state *DBState) tree.ValueLogReader {
 	if state == nil {
 		return nil
 	}
 	return newValueReader(state.ValueLogSet)
 }
 
-func newValueReader(vlogs tree.SlabReader) valueReader {
+func newValueReader(vlogs tree.ValueLogReader) valueReader {
 	return valueReader{vlogs: vlogs}
 }
 
-func (r *valueReader) reconfigure(vlogs tree.SlabReader, leafPageCache *leafPageReadCache) {
+func (r *valueReader) reconfigure(vlogs tree.ValueLogReader, leafPageCache *leafPageReadCache) {
 	if r == nil {
 		return
 	}

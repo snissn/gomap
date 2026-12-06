@@ -193,7 +193,7 @@ type leafRefRewriteCtx struct {
 	db  *DB
 
 	pager              *pager.Pager
-	leafReader         tree.SlabReader
+	leafReader         tree.ValueLogReader
 	leafToer           unsafeToReader
 	privateLeafReader  *valuelog.Manager
 	leafScratch        []byte

@@ -2818,7 +2818,7 @@ func (db *DB) canTrackRewriteValueLogRefDelta(baseSeq uint64, outerLeavesInValue
 	return db != nil && db.valueLogRefTracker != nil && db.canTrackValueLogRefs(baseSeq) && !outerLeavesInValueLog
 }
 
-func lookupCollectionRootDescriptorAliases(p *pager.Pager, reader tree.SlabReader, systemRootID uint64, key []byte, aliasKeys [][]byte, preferredRoot uint64) (uint64, [][]byte, bool, error) {
+func lookupCollectionRootDescriptorAliases(p *pager.Pager, reader tree.ValueLogReader, systemRootID uint64, key []byte, aliasKeys [][]byte, preferredRoot uint64) (uint64, [][]byte, bool, error) {
 	if p == nil {
 		return 0, nil, false, errors.New("vlog-rewrite: missing pager")
 	}

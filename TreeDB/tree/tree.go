@@ -165,7 +165,7 @@ func compareTreeKey(a, b []byte) int {
 	return bytes.Compare(a, b)
 }
 
-type SlabReader interface {
+type ValueLogReader interface {
 	Read(ptr page.ValuePtr) ([]byte, error)
 	ReadUnsafe(ptr page.ValuePtr) ([]byte, error)
 }
@@ -202,7 +202,7 @@ type vlogUnsafeKeyBatchAppender interface {
 	ReadUnsafeAppendBatchForKeys(ptrs []page.ValuePtr, keys [][]byte, dst [][]byte) ([][]byte, error)
 }
 
-// Optional fast path for leaf-log page reads. Unlike SlabReader, this receives
+// Optional fast path for leaf-log page reads. Unlike ValueLogReader, this receives
 // the typed leaf-log pointer so implementations can safely use page-only caches
 // without confusing ordinary value-log payloads with B-tree leaf pages.
 type leafLogPageUnsafeToReader interface {
@@ -277,14 +277,14 @@ type vlogReadChecksumCapability interface {
 	ReadChecksumEnabled() bool
 }
 
-func keyAwarePointerReadsEnabled(sr SlabReader) bool {
+func keyAwarePointerReadsEnabled(sr ValueLogReader) bool {
 	if gate, ok := sr.(vlogKeyAwareCapability); ok {
 		return gate.KeyAwareEnabled()
 	}
 	return true
 }
 
-func vlogReadChecksumEnabled(sr SlabReader) bool {
+func vlogReadChecksumEnabled(sr ValueLogReader) bool {
 	if gate, ok := sr.(vlogReadChecksumCapability); ok {
 		return gate.ReadChecksumEnabled()
 	}
@@ -294,7 +294,7 @@ func vlogReadChecksumEnabled(sr SlabReader) bool {
 type Tree struct {
 	negativeFilter      *NegativeFilter
 	pager               *pager.Pager
-	vlogReader          SlabReader
+	vlogReader          ValueLogReader
 	vlogAppender        vlogUnsafeAppender
 	vlogBatcher         vlogUnsafeBatchAppender
 	vlogToReader        vlogUnsafeToReader
@@ -312,7 +312,7 @@ type Tree struct {
 	primaryLocal        bool
 }
 
-func New(p *pager.Pager, sr SlabReader, root uint64) *Tree {
+func New(p *pager.Pager, sr ValueLogReader, root uint64) *Tree {
 	t := &Tree{
 		pager:      p,
 		vlogReader: sr,
@@ -359,7 +359,7 @@ func New(p *pager.Pager, sr SlabReader, root uint64) *Tree {
 
 // NewWithPageLimit restricts index-page reads to the selected root's durable
 // extent. A zero limit retains the ordinary tree's unrestricted pager behavior.
-func NewWithPageLimit(p *pager.Pager, sr SlabReader, root, totalPages uint64) *Tree {
+func NewWithPageLimit(p *pager.Pager, sr ValueLogReader, root, totalPages uint64) *Tree {
 	t := New(p, sr, root)
 	t.pageLimit = totalPages
 	return t
@@ -383,7 +383,7 @@ func NewWithLocalPrimaryBankExtent(p *pager.Pager, root, extent uint64) *Tree {
 }
 
 // Reset re-initializes the tree with new parameters for reuse.
-func (t *Tree) Reset(p *pager.Pager, sr SlabReader, root uint64) {
+func (t *Tree) Reset(p *pager.Pager, sr ValueLogReader, root uint64) {
 	if sr == nil {
 		*t = Tree{pager: p, rootPageID: root}
 		return
@@ -467,7 +467,7 @@ func (t *Tree) Reset(p *pager.Pager, sr SlabReader, root uint64) {
 // fields and does not retain the bundle itself. Arbitrary readers and readers
 // with a dynamic key-aware capability must continue to use Reset.
 type AppendReadBindings struct {
-	Reader        SlabReader
+	Reader        ValueLogReader
 	Appender      vlogUnsafeAppender
 	Batcher       vlogUnsafeBatchAppender
 	ToReader      vlogUnsafeToReader

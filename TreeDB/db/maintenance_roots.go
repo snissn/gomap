@@ -70,7 +70,7 @@ func (a *maintenanceRootAccumulator) add(kind maintenanceRootKind, rootID uint64
 	a.roots = append(a.roots, root)
 }
 
-func (a *maintenanceRootAccumulator) addSystemRootWithDescriptors(ctx context.Context, p *pager.Pager, reader tree.SlabReader, systemRootID uint64) error {
+func (a *maintenanceRootAccumulator) addSystemRootWithDescriptors(ctx context.Context, p *pager.Pager, reader tree.ValueLogReader, systemRootID uint64) error {
 	if systemRootID == 0 {
 		return nil
 	}
@@ -96,11 +96,11 @@ func maintenanceRootsForSnapshotWithContext(ctx context.Context, snap *Snapshot)
 	return collectMaintenanceRootsWithContext(ctx, snap.idx.pager, &snap.reader, snap.state)
 }
 
-func collectMaintenanceRoots(p *pager.Pager, reader tree.SlabReader, state *DBState) ([]maintenanceRoot, error) {
+func collectMaintenanceRoots(p *pager.Pager, reader tree.ValueLogReader, state *DBState) ([]maintenanceRoot, error) {
 	return collectMaintenanceRootsWithContext(context.Background(), p, reader, state)
 }
 
-func collectMaintenanceRootsWithContext(ctx context.Context, p *pager.Pager, reader tree.SlabReader, state *DBState) ([]maintenanceRoot, error) {
+func collectMaintenanceRootsWithContext(ctx context.Context, p *pager.Pager, reader tree.ValueLogReader, state *DBState) ([]maintenanceRoot, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -117,7 +117,7 @@ func collectMaintenanceRootsWithContext(ctx context.Context, p *pager.Pager, rea
 	return acc.roots, nil
 }
 
-func collectMaintenanceRootsForSystemRootWithContext(ctx context.Context, p *pager.Pager, reader tree.SlabReader, systemRootID uint64) ([]maintenanceRoot, error) {
+func collectMaintenanceRootsForSystemRootWithContext(ctx context.Context, p *pager.Pager, reader tree.ValueLogReader, systemRootID uint64) ([]maintenanceRoot, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -133,13 +133,13 @@ func collectMaintenanceRootsForSystemRootWithContext(ctx context.Context, p *pag
 // CollectMaintenanceRootIDs returns the deduplicated root IDs that storage
 // maintenance must preserve for the supplied state: the active user and system
 // roots plus collection roots referenced by system descriptors.
-func CollectMaintenanceRootIDs(p *pager.Pager, reader tree.SlabReader, state *DBState) ([]uint64, error) {
+func CollectMaintenanceRootIDs(p *pager.Pager, reader tree.ValueLogReader, state *DBState) ([]uint64, error) {
 	return CollectMaintenanceRootIDsWithContext(context.Background(), p, reader, state)
 }
 
 // CollectMaintenanceRootIDsWithContext is the context-aware form of
 // CollectMaintenanceRootIDs.
-func CollectMaintenanceRootIDsWithContext(ctx context.Context, p *pager.Pager, reader tree.SlabReader, state *DBState) ([]uint64, error) {
+func CollectMaintenanceRootIDsWithContext(ctx context.Context, p *pager.Pager, reader tree.ValueLogReader, state *DBState) ([]uint64, error) {
 	roots, err := collectMaintenanceRootsWithContext(ctx, p, reader, state)
 	if err != nil {
 		return nil, err
@@ -150,13 +150,13 @@ func CollectMaintenanceRootIDsWithContext(ctx context.Context, p *pager.Pager, r
 // CollectMaintenanceRootIDsForSystemRoot returns the deduplicated root IDs for
 // a system root plus collection roots referenced by that system root's
 // descriptors.
-func CollectMaintenanceRootIDsForSystemRoot(p *pager.Pager, reader tree.SlabReader, systemRootID uint64) ([]uint64, error) {
+func CollectMaintenanceRootIDsForSystemRoot(p *pager.Pager, reader tree.ValueLogReader, systemRootID uint64) ([]uint64, error) {
 	return CollectMaintenanceRootIDsForSystemRootWithContext(context.Background(), p, reader, systemRootID)
 }
 
 // CollectMaintenanceRootIDsForSystemRootWithContext is the context-aware form
 // of CollectMaintenanceRootIDsForSystemRoot.
-func CollectMaintenanceRootIDsForSystemRootWithContext(ctx context.Context, p *pager.Pager, reader tree.SlabReader, systemRootID uint64) ([]uint64, error) {
+func CollectMaintenanceRootIDsForSystemRootWithContext(ctx context.Context, p *pager.Pager, reader tree.ValueLogReader, systemRootID uint64) ([]uint64, error) {
 	roots, err := collectMaintenanceRootsForSystemRootWithContext(ctx, p, reader, systemRootID)
 	if err != nil {
 		return nil, err

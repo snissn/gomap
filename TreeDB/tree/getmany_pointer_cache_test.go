@@ -15,7 +15,7 @@ import (
 )
 
 type pointerViewReader struct {
-	tree.SlabReader
+	tree.ValueLogReader
 	leaf []byte
 }
 
@@ -39,7 +39,7 @@ func pointerViewLeaf(t *testing.T, ptrs []page.ValuePtr) ([]byte, [][]byte) {
 	}
 	return data, keys
 }
-func newTreeWithLeafLogRoot(t *testing.T, sr tree.SlabReader, key []byte, ptr page.LeafLogPtr) (*tree.Tree, func()) {
+func newTreeWithLeafLogRoot(t *testing.T, sr tree.ValueLogReader, key []byte, ptr page.LeafLogPtr) (*tree.Tree, func()) {
 	t.Helper()
 	p, err := pager.Open(filepath.Join(t.TempDir(), "index.db"), 65536)
 	if err != nil {
@@ -108,7 +108,7 @@ func TestTreeGetManyPointerViewVerifiedGroupedCache(t *testing.T) {
 		t.Fatal(err)
 	}
 	leaf, keys := pointerViewLeaf(t, ptrs)
-	r := &pointerViewReader{SlabReader: m, leaf: leaf}
+	r := &pointerViewReader{ValueLogReader: m, leaf: leaf}
 	// Expose the manager's actual append path rather than the map test appender.
 	sr := &pointerViewManagerAppender{pointerViewReader: r, manager: m}
 	tr, _ := newTreeWithLeafLogRoot(t, sr, nil, page.LeafLogPtr{FileID: 2, Offset: 100, RecordLengthHint: page.PageSize})

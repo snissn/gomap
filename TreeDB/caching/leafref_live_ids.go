@@ -23,22 +23,22 @@ type pageGetter interface {
 	Get(pageID uint64) ([]byte, error)
 }
 
-type fallbackSlabReader struct {
-	primary  tree.SlabReader
-	fallback tree.SlabReader
+type fallbackValueLogReader struct {
+	primary  tree.ValueLogReader
+	fallback tree.ValueLogReader
 }
 
-func newCachedLiveScanReader(primary, fallback tree.SlabReader) tree.SlabReader {
+func newCachedLiveScanReader(primary, fallback tree.ValueLogReader) tree.ValueLogReader {
 	if primary == nil {
 		return fallback
 	}
 	if fallback == nil || primary == fallback {
 		return primary
 	}
-	return fallbackSlabReader{primary: primary, fallback: fallback}
+	return fallbackValueLogReader{primary: primary, fallback: fallback}
 }
 
-func (r fallbackSlabReader) Read(ptr page.ValuePtr) ([]byte, error) {
+func (r fallbackValueLogReader) Read(ptr page.ValuePtr) ([]byte, error) {
 	if r.primary != nil {
 		val, err := r.primary.Read(ptr)
 		if err == nil {
@@ -54,7 +54,7 @@ func (r fallbackSlabReader) Read(ptr page.ValuePtr) ([]byte, error) {
 	return r.fallback.Read(ptr)
 }
 
-func (r fallbackSlabReader) ReadUnsafe(ptr page.ValuePtr) ([]byte, error) {
+func (r fallbackValueLogReader) ReadUnsafe(ptr page.ValuePtr) ([]byte, error) {
 	if r.primary != nil {
 		val, err := r.primary.ReadUnsafe(ptr)
 		if err == nil {
@@ -74,15 +74,15 @@ func isValueLogFileNotFound(err error) bool {
 	return errors.Is(err, valuelog.ErrFileNotFound)
 }
 
-func collectLeafRefValueLogLiveIDs(ctx context.Context, p pageGetter, rootID uint64, reader tree.SlabReader, live map[uint32]struct{}) error {
+func collectLeafRefValueLogLiveIDs(ctx context.Context, p pageGetter, rootID uint64, reader tree.ValueLogReader, live map[uint32]struct{}) error {
 	return collectLeafRefNestedValueLogLiveIDsWithMode(ctx, p, rootID, reader, live, true)
 }
 
-func collectLeafRefNestedValueLogLiveIDs(ctx context.Context, p pageGetter, rootID uint64, reader tree.SlabReader, live map[uint32]struct{}) error {
+func collectLeafRefNestedValueLogLiveIDs(ctx context.Context, p pageGetter, rootID uint64, reader tree.ValueLogReader, live map[uint32]struct{}) error {
 	return collectLeafRefNestedValueLogLiveIDsWithMode(ctx, p, rootID, reader, live, false)
 }
 
-func collectLeafRefNestedValueLogLiveIDsWithMode(ctx context.Context, p pageGetter, rootID uint64, reader tree.SlabReader, live map[uint32]struct{}, includeLeafLogIDs bool) error {
+func collectLeafRefNestedValueLogLiveIDsWithMode(ctx context.Context, p pageGetter, rootID uint64, reader tree.ValueLogReader, live map[uint32]struct{}, includeLeafLogIDs bool) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -99,7 +99,7 @@ func collectLeafRefNestedValueLogLiveIDsWithMode(ctx context.Context, p pageGett
 	})
 }
 
-func collectNestedLeafPageValueLogLiveIDs(ctx context.Context, ptr page.ValuePtr, reader tree.SlabReader, live map[uint32]struct{}) error {
+func collectNestedLeafPageValueLogLiveIDs(ctx context.Context, ptr page.ValuePtr, reader tree.ValueLogReader, live map[uint32]struct{}) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -144,6 +144,6 @@ func collectNestedLeafPageValueLogLiveIDs(ctx context.Context, ptr page.ValuePtr
 	return nil
 }
 
-func valueReaderForBackendState(state *backenddb.DBState) tree.SlabReader {
+func valueReaderForBackendState(state *backenddb.DBState) tree.ValueLogReader {
 	return backenddb.ValueReaderForState(state)
 }
