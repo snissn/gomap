@@ -22311,7 +22311,11 @@ func (c *Collection) buildUpdateBatchPlan(items []updateBatchItem, mode updateBa
 		if len(bufferedTemplateRuns) > 0 {
 			plannerOptions = collectionOptionsWithBufferedTemplateV1RunsResolver(plannerOptions, bufferedTemplateRuns)
 		}
-		if bufferedReadBlocked && retainedPayloadTransform {
+		// Text index updates (text-v2) resolve live document ordinals from the
+		// committed snapshot, not the buffered write domain overlay. When pending
+		// buffered writes exist on a text-indexed collection, flush first and
+		// replan against the committed snapshot before running update callbacks.
+		if (bufferedReadBlocked && retainedPayloadTransform) || (len(meta.TextIndexes) > 0 && (bufferedRead.enabled || bufferedReadBlocked)) {
 			plan := newUpdateBatchPlan()
 			*plan = updateBatchPlan{
 				results:                results,
