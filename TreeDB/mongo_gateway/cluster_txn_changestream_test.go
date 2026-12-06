@@ -213,6 +213,11 @@ func applyClusterTxnWritesToManager(ctx context.Context, mgr *collections.Collec
 	}
 	for _, w := range writes {
 		switch w.Op {
+		case ClusterTxnWriteInsert:
+			if _, err := rtx.Insert(w.Collection, w.DocumentID, w.Document); err != nil {
+				_ = rtx.Abort()
+				return err
+			}
 		case ClusterTxnWritePut:
 			replaced, err := rtx.Replace(w.Collection, w.DocumentID, w.Document)
 			if err != nil {

@@ -26,22 +26,35 @@ var ErrClusterTxnSteppedDown = errors.New("cluster transaction coordinator stepp
 type ClusterTxnWriteOp uint8
 
 const (
-	// ClusterTxnWritePut inserts or replaces a document in the target collection.
+	// ClusterTxnWritePut inserts or replaces a document in the target collection
+	// (replacement update or upsert semantics).
 	ClusterTxnWritePut ClusterTxnWriteOp = iota + 1
 	// ClusterTxnWriteDelete removes a document from the target collection.
 	ClusterTxnWriteDelete
 	// ClusterTxnWriteUpdate applies a modifier update to an existing document in
 	// the target collection, preserving update change-stream semantics.
 	ClusterTxnWriteUpdate
+	// ClusterTxnWriteInsert inserts a new document and requires strict
+	// duplicate-key enforcement (must fail rather than overwrite an existing _id).
+	ClusterTxnWriteInsert
 )
 
 // ClusterTxnWrite describes a single document mutation staged inside a
-// single-owner cluster transaction for replicated commit.
+// single-owner or cross-shard cluster transaction for replicated commit.
 type ClusterTxnWrite struct {
 	Collection string
 	DocumentID []byte
 	Document   []byte
 	Op         ClusterTxnWriteOp
+	// HasExpectedPrev reports whether this staged write carries an optimistic
+	// concurrency precondition captured from the transaction's first committed
+	// read of (groupID, Collection, DocumentID). When true, PrepareShardTransaction
+	// must verify that the shard's current committed document matches
+	// ExpectedPrevFound / ExpectedPrevDocument and return collections.ErrTxnConflict
+	// on mismatch.
+	HasExpectedPrev      bool
+	ExpectedPrevFound    bool
+	ExpectedPrevDocument []byte
 }
 
 // ClusterSingleOwnerStatus describes whether the local node is the single
@@ -99,7 +112,13 @@ type ClusterSingleOwnerProvider interface {
 }
 
 func (s *Server) clusterSingleOwnerSupported() bool {
-	if s == nil || !s.clusterSubmitterConfigured() || s.Collections == nil {
+	if s == nil || !s.clusterSubmitterConfigured() {
+		return false
+	}
+	if _, ok := s.ClusterSubmitter.(ClusterMultiShardTxnProvider); ok {
+		return true
+	}
+	if s.Collections == nil {
 		return false
 	}
 	_, ok := s.ClusterSubmitter.(ClusterSingleOwnerProvider)

@@ -3211,12 +3211,15 @@ Invariant:
   scoring unless callers explicitly select a named quantized score plane.
 - `quantized_only` returns estimated legacy scalar_u8, explicit
   per-granule-alpha scalar_u8, pure-Go `rabitq_1bit`, or prototype `brq_1bit`
-  scores from the selected named score plane and must not read exact vectors or
-  norms during scoring. Omitted `scalar_u8_calibration` remains legacy after the
-  #2845 no-promote gate; calibrated alpha is explicit opt-in.
+  scores from the selected named score plane. `Cosine` performs zero exact
+  vector or norm reads; `InnerProduct` and `L2` read `inv_norm_by_ordinal` for
+  norm decomposition without reading exact FP32 vectors. Omitted
+  `scalar_u8_calibration` remains legacy after the #2845 no-promote gate;
+  calibrated alpha is explicit opt-in.
 - `quantized_rerank` uses the selected quantized traversal over the normalized
   `ef_search` candidate pool, trims to `QuantizedRerankCandidates`, exact-reranks
-  only that shortlist by graph ordinal, and returns exact cosine scores.
+  only that shortlist by graph ordinal, and returns exact metric scores
+  (`Cosine`, `InnerProduct`, or negative squared `L2`).
 - Missing, stale, mismatched, unsupported, or unprepared quantized assets fail
   closed with no hidden exact fallback.
 - Public hybrid `quantized_rerank` uses the same admitted scalar-u8 traversal
@@ -3243,6 +3246,13 @@ Coverage:
     `brq_1bit` definition normalization, asset build/prepare/reopen, oracle
     parity, lower-level buffered quantized search, exact-read guardrails,
     allocation guardrails, BRQ counters, and fail-closed asset validation.
+  - `TreeDB/collections/column_vector_graph_quantized_metric_parity_test.go`
+    covers quantized metric parity (`Cosine`, `InnerProduct`, `L2`) across
+    `scalar_u8`, calibrated per-granule-alpha `scalar_u8`, `rabitq_1bit`, and
+    `brq_1bit` in `quantized_only` and `quantized_rerank` modes, including
+    Recall@10 on non-unit-norm datasets, zero-vector/zero-query edge cases,
+    filtered exact-bitmap, online-delta, reopen persistence, calibrated small-query
+    stability, and exact-only subnormal rebuild/search compatibility (#6499).
   - `TreeDB/collections/vector_index_search_test.go` covers public exact,
     quantized_only, quantized_rerank, searcher buffer, and missing-name behavior.
   - `TreeDB/collections/typed_graph_hybrid_test.go` covers coherent selected

@@ -32,7 +32,6 @@ func TestDeterministicFullMetadataSemanticErrors(t *testing.T) {
 		{name: "retired_strategy", from: `"strategy":"column_graph"`, to: `"strategy":"native_runtime"`, unsupported: true},
 		{name: "unsupported_metric_representation", from: `"metric":"cosine"`, to: `"metric":"l2","representation":"cosine_normalized_f32_v1"`, unsupported: true},
 		{name: "unsupported_encoding", from: `"strategy":"column_graph"`, to: `"encoding":"int8","strategy":"column_graph"`, unsupported: true},
-		{name: "unsupported_quantized_metric", from: `"metric":"cosine"`, to: `"metric":"l2","quantized_indexes":[{"name":"q","codec":"scalar_u8"}]`, unsupported: true},
 		{name: "malformed_strategy_type", from: `"strategy":"column_graph"`, to: `"strategy":17`},
 		{name: "invalid_dimensions", from: `"dimensions":2`, to: `"dimensions":-1`},
 	} {

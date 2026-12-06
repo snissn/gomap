@@ -17,7 +17,7 @@ import (
 )
 
 func TestClientCreateCollectionWholeRequestSyntaxBeforeCapability(t *testing.T) {
-	for _, capability := range []string{"retired", "l2", "int8"} {
+	for _, capability := range []string{"retired", "l2_cosine_representation", "int8"} {
 		t.Run(capability, func(t *testing.T) {
 			client, mgr, db := serveCommandWALCollectionPipe(t)
 			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -30,8 +30,9 @@ func TestClientCreateCollectionWholeRequestSyntaxBeforeCapability(t *testing.T) 
 				switch capability {
 				case "retired":
 					meta.VectorIndexes[0].Strategy = "native_runtime"
-				case "l2":
+				case "l2_cosine_representation":
 					meta.VectorIndexes[0].Metric = collections.VectorMetricL2
+					meta.VectorIndexes[0].Representation = collections.VectorIndexRepresentationCosineNormalizedF32V1
 				case "int8":
 					meta.VectorIndexes[0].Encoding = collections.VectorIndexEncodingInt8
 				case "bson":

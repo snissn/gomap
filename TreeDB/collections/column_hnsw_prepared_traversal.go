@@ -159,25 +159,8 @@ func (p *columnHNSWPreparedExactFP32ScorePlane) prepareForHNSWPreparedTraversal(
 	// read-only while the plane is active and use scoreTile* fields for staging;
 	// allocating a per-query copy would violate the zero-allocation seam contract.
 	normalizedQuery := scratch.scoreScratch.Float32Values[:pack.Header.VectorStride]
-	if opts.CanonicalNormalizedQuery {
-		if !pack.Header.ExternalNormalizedVectors {
-			return errors.New("collections: canonical normalized query requires topology-only hnsw pack")
-		}
-		// The private flag proves the selected typed-owner boundary already
-		// validated and normalized this slice. Keep the copy needed by the
-		// scorer, but do not rescan the query at each downstream score plane.
-		copy(normalizedQuery[:pack.Header.Dimensions], query)
-	} else {
-		queryInvNorm, err := columnVectorGraphInvNorm(query)
-		if err != nil {
-			return fmt.Errorf("collections: hnsw_search_pack_v1 prepared traversal exact query norm: %w: %w", errColumnVectorGraphNativeSearchQueryNormInvalid, err)
-		}
-		for i := 0; i < pack.Header.Dimensions; i++ {
-			normalizedQuery[i] = query[i] * queryInvNorm
-		}
-	}
-	if pack.Header.VectorStride > pack.Header.Dimensions {
-		clear(normalizedQuery[pack.Header.Dimensions:])
+	if err := pack.prepareNormalizedQuery(opts.Context, query, opts.CanonicalNormalizedQuery, normalizedQuery); err != nil {
+		return err
 	}
 	p.pack = pack
 	p.normalizedQuery = normalizedQuery

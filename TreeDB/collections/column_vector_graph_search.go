@@ -1565,16 +1565,14 @@ func (r *columnVectorGraphPhysicalRowReader) SearchCosine(query []float32, opts 
 	if scratch == nil {
 		return nil, columnVectorGraphNativeSearchStats{}, fmt.Errorf("collections: column_graph %q: %w", r.def.Name, errColumnVectorGraphNativeSearchScratchRequired)
 	}
-	var queryInvNorm float32 = 1
-	if r.def.Metric == VectorMetricCosine {
-		queryInvNorm, err = columnVectorGraphInvNorm(query)
+	var queryInvNorm float32
+	if r.def.Metric == VectorMetricCosine || queryMode.quantized() {
+		queryInvNorm, err = columnVectorGraphInvNormForMetric(r.def.Metric, query)
 		if err != nil {
 			return nil, columnVectorGraphNativeSearchStats{}, fmt.Errorf("collections: column_graph %q query norm: %w: %w", r.def.Name, errColumnVectorGraphNativeSearchQueryNormInvalid, err)
 		}
-	} else {
-		if err := validateFloat32Vector(query); err != nil {
-			return nil, columnVectorGraphNativeSearchStats{}, fmt.Errorf("collections: column_graph %q query: %w: %w", r.def.Name, errColumnVectorGraphNativeSearchQueryNormInvalid, err)
-		}
+	} else if err := validateColumnVectorGraphFiniteVector(query); err != nil {
+		return nil, columnVectorGraphNativeSearchStats{}, fmt.Errorf("collections: column_graph %q query norm: %w: %w", r.def.Name, errColumnVectorGraphNativeSearchQueryNormInvalid, err)
 	}
 	if opts.HasAllowedOrdinals || len(opts.TombstonedOrdinals) > 0 || len(opts.TombstonedDocIDs) > 0 {
 		var tombstoneDocIDFn func(int) ([]byte, bool)

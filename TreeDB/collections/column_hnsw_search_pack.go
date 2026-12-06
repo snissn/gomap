@@ -568,21 +568,30 @@ func encodeColumnHNSWSearchPackRows(input columnHNSWSearchPackBuildInput, rows [
 				if len(row.Vector) != input.Dimensions {
 					return fmt.Errorf("collections: hnsw search pack row[%d] vector dims=%d want %d", ordinal, len(row.Vector), input.Dimensions)
 				}
-				invNorm := row.InvNorm
-				if invNorm <= 0 || math.IsNaN(float64(invNorm)) || math.IsInf(float64(invNorm), 0) {
-					var err error
-					invNorm, err = columnVectorGraphInvNorm(row.Vector)
-					if err != nil {
-						return fmt.Errorf("collections: hnsw search pack row[%d] inverse norm: %w", ordinal, err)
-					}
-				}
 				base := ordinal * input.VectorStride * 4
-				for dim, value := range row.Vector {
-					normalized := value * invNorm
-					if math.IsNaN(float64(normalized)) || math.IsInf(float64(normalized), 0) {
-						return fmt.Errorf("collections: hnsw search pack row[%d] normalized vector[%d] is not finite", ordinal, dim)
+				if input.Metric == VectorMetricCosine {
+					invNorm := row.InvNorm
+					if invNorm <= 0 || math.IsNaN(float64(invNorm)) || math.IsInf(float64(invNorm), 0) {
+						var err error
+						invNorm, err = columnVectorGraphInvNorm(row.Vector)
+						if err != nil {
+							return fmt.Errorf("collections: hnsw search pack row[%d] inverse norm: %w", ordinal, err)
+						}
 					}
-					binary.LittleEndian.PutUint32(dst[base+dim*4:], math.Float32bits(normalized))
+					for dim, value := range row.Vector {
+						normalized := value * invNorm
+						if math.IsNaN(float64(normalized)) || math.IsInf(float64(normalized), 0) {
+							return fmt.Errorf("collections: hnsw search pack row[%d] normalized vector[%d] is not finite", ordinal, dim)
+						}
+						binary.LittleEndian.PutUint32(dst[base+dim*4:], math.Float32bits(normalized))
+					}
+				} else {
+					for dim, value := range row.Vector {
+						if math.IsNaN(float64(value)) || math.IsInf(float64(value), 0) {
+							return fmt.Errorf("collections: hnsw search pack row[%d] vector[%d] is not finite", ordinal, dim)
+						}
+						binary.LittleEndian.PutUint32(dst[base+dim*4:], math.Float32bits(value))
+					}
 				}
 			}
 			return nil

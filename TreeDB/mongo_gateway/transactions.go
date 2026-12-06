@@ -59,10 +59,11 @@ const (
 )
 
 type mongoTxnOutcome struct {
-	kind      mongoTxnOutcomeKind
-	reply     wire.Document
-	createdAt int64 // unix nanos
-	seq       uint64
+	kind            mongoTxnOutcomeKind
+	reply           wire.Document
+	multiShardRetry *multiShard2PCState
+	createdAt       int64 // unix nanos
+	seq             uint64
 }
 
 type mongoTxnOrderItem struct {
@@ -82,13 +83,16 @@ type mongoTxnSessionOrderItem struct {
 }
 
 type mongoActiveTxn struct {
-	mu             sync.Mutex
-	tx             *collections.Transaction
-	lastActivity   int64 // unix nanos
-	closed         bool
-	clusterGroupID string
-	clusterTerm    uint64
-	clusterWrites  []ClusterTxnWrite
+	mu                  sync.Mutex
+	tx                  *collections.Transaction
+	lastActivity        int64 // unix nanos
+	closed              bool
+	clusterGroupID      string
+	clusterTerm         uint64
+	clusterWrites       []ClusterTxnWrite
+	multiShard          bool
+	multiShardWrites    []stagedMultiShardWrite
+	multiShardBaselines map[string]multiShardDocBaseline
 
 	// Guarded by mongoTxnManager.mu until commitDone is closed:
 	committing  bool
@@ -139,6 +143,41 @@ func (e *mongoActiveTxn) recordClusterDelete(collection string, id []byte) {
 	})
 }
 
+func (e *mongoActiveTxn) recordMultiShardWrite(groupID string, term uint64, w ClusterTxnWrite) {
+	if e == nil {
+		return
+	}
+	var expectedPrevDoc []byte
+	if w.ExpectedPrevFound && len(w.ExpectedPrevDocument) > 0 {
+		expectedPrevDoc = append([]byte(nil), w.ExpectedPrevDocument...)
+	}
+	if w.HasExpectedPrev {
+		if e.multiShardBaselines == nil {
+			e.multiShardBaselines = make(map[string]multiShardDocBaseline)
+		}
+		key := multiShardDocKey(groupID, w.Collection, w.DocumentID)
+		if _, exists := e.multiShardBaselines[key]; !exists {
+			e.multiShardBaselines[key] = multiShardDocBaseline{
+				found: w.ExpectedPrevFound,
+				doc:   append([]byte(nil), expectedPrevDoc...),
+			}
+		}
+	}
+	e.multiShardWrites = append(e.multiShardWrites, stagedMultiShardWrite{
+		groupID: groupID,
+		term:    term,
+		write: ClusterTxnWrite{
+			Collection:           w.Collection,
+			DocumentID:           append([]byte(nil), w.DocumentID...),
+			Document:             append([]byte(nil), w.Document...),
+			Op:                   w.Op,
+			HasExpectedPrev:      w.HasExpectedPrev,
+			ExpectedPrevFound:    w.ExpectedPrevFound,
+			ExpectedPrevDocument: expectedPrevDoc,
+		},
+	})
+}
+
 type mongoAbortedTxn struct {
 	key   mongoTxnKey
 	entry *mongoActiveTxn
@@ -151,6 +190,7 @@ type mongoTxnManager struct {
 	sessionHighWater map[mongoSessionKey]mongoTxnSessionHighWater
 	hwOrder          []mongoTxnSessionOrderItem
 	completed        map[mongoTxnKey]mongoTxnOutcome
+	pendingRecovery  map[mongoTxnKey]mongoTxnOutcome
 	order            []mongoTxnOrderItem
 	nextSeq          uint64
 	idleTimeout      time.Duration
@@ -170,6 +210,7 @@ func newMongoTxnManager() *mongoTxnManager {
 		sessionActive:    make(map[mongoSessionKey]mongoTxnKey, 16),
 		sessionHighWater: make(map[mongoSessionKey]mongoTxnSessionHighWater, 16),
 		completed:        make(map[mongoTxnKey]mongoTxnOutcome, 64),
+		pendingRecovery:  make(map[mongoTxnKey]mongoTxnOutcome, 8),
 		idleTimeout:      mongoTxnIdleTimeout,
 	}
 }
@@ -356,6 +397,18 @@ func (m *mongoTxnManager) recordSessionHighWaterLocked(sessKey mongoSessionKey, 
 }
 
 func (m *mongoTxnManager) recordCompletedLocked(key mongoTxnKey, kind mongoTxnOutcomeKind, reply wire.Document, now int64) {
+	m.recordCompletedWithRetryLocked(key, kind, reply, nil, now)
+}
+
+func (m *mongoTxnManager) lookupOutcomeLocked(key mongoTxnKey) (mongoTxnOutcome, bool) {
+	if out, ok := m.pendingRecovery[key]; ok {
+		return out, true
+	}
+	out, ok := m.completed[key]
+	return out, ok
+}
+
+func (m *mongoTxnManager) recordCompletedWithRetryLocked(key mongoTxnKey, kind mongoTxnOutcomeKind, reply wire.Document, retryState *multiShard2PCState, now int64) {
 	m.recordSessionHighWaterLocked(key.sessionKey(), key.txnNumber, now)
 	m.nextSeq++
 	seq := m.nextSeq
@@ -363,12 +416,20 @@ func (m *mongoTxnManager) recordCompletedLocked(key mongoTxnKey, kind mongoTxnOu
 	if len(reply) > 0 {
 		stored = append(wire.Document(nil), reply...)
 	}
-	m.completed[key] = mongoTxnOutcome{
-		kind:      kind,
-		reply:     stored,
-		createdAt: now,
-		seq:       seq,
+	out := mongoTxnOutcome{
+		kind:            kind,
+		reply:           stored,
+		multiShardRetry: retryState,
+		createdAt:       now,
+		seq:             seq,
 	}
+	if retryState != nil && retryState.needsRecovery() {
+		delete(m.completed, key)
+		m.pendingRecovery[key] = out
+		return
+	}
+	delete(m.pendingRecovery, key)
+	m.completed[key] = out
 	m.order = append(m.order, mongoTxnOrderItem{key: key, seq: seq})
 	for len(m.completed) > mongoTxnMaxCompleted && len(m.order) > 0 {
 		head := m.order[0]
@@ -580,7 +641,8 @@ func mongoUnknownCommitResultError(code int32, codeName, message string) (wire.D
 }
 
 func (s *Server) acquireTxnForCommand(ctx context.Context, hdr mongoTxnHeader) (*mongoActiveTxn, wire.Document, error) {
-	if s.Collections == nil {
+	useMultiShard := s.clusterMultiShardTxnSupported()
+	if !useMultiShard && s.Collections == nil {
 		doc, err := commandError(commandCodeBadValue, "BadValue", "Mongo gateway collection manager is not configured")
 		return nil, doc, err
 	}
@@ -617,7 +679,7 @@ func (s *Server) acquireTxnForCommand(ctx context.Context, hdr mongoTxnHeader) (
 				doc, err := commandError(commandCodeBadValue, "BadValue", "transaction already active for (lsid, txnNumber)")
 				return nil, doc, err
 			}
-			if out, done := mgr.completed[hdr.key]; done {
+			if out, done := mgr.lookupOutcomeLocked(hdr.key); done {
 				mgr.mu.Unlock()
 				abortMongoTxnEntries(expired, mgr.onTxnClosed)
 				switch out.kind {
@@ -677,10 +739,19 @@ func (s *Server) acquireTxnForCommand(ctx context.Context, hdr mongoTxnHeader) (
 			mgr.mu.Unlock()
 			abortMongoTxnEntries(expired, mgr.onTxnClosed)
 
-			tx, err := s.Collections.BeginTransaction()
-			if err != nil {
-				doc, docErr := commandError(mongoTxnCodeInternalError, "InternalError", err.Error())
-				return nil, doc, docErr
+			var tx *collections.Transaction
+			if !useMultiShard {
+				var err error
+				tx, err = s.Collections.BeginTransaction()
+				if err != nil {
+					doc, docErr := commandError(mongoTxnCodeInternalError, "InternalError", err.Error())
+					return nil, doc, docErr
+				}
+			}
+			abortLocalTx := func() {
+				if tx != nil {
+					_ = tx.Abort()
+				}
 			}
 
 			now = time.Now().UnixNano()
@@ -689,21 +760,21 @@ func (s *Server) acquireTxnForCommand(ctx context.Context, hdr mongoTxnHeader) (
 			if mgr.closed {
 				mgr.mu.Unlock()
 				abortMongoTxnEntries(expired2, mgr.onTxnClosed)
-				_ = tx.Abort()
+				abortLocalTx()
 				doc, err := commandError(commandCodeShutdownInProgress, "ShutdownInProgress", "server is shutting down")
 				return nil, doc, err
 			}
 			if _, exists := mgr.active[hdr.key]; exists {
 				mgr.mu.Unlock()
 				abortMongoTxnEntries(expired2, mgr.onTxnClosed)
-				_ = tx.Abort()
+				abortLocalTx()
 				doc, err := commandError(commandCodeBadValue, "BadValue", "transaction already active for (lsid, txnNumber)")
 				return nil, doc, err
 			}
-			if out, done := mgr.completed[hdr.key]; done {
+			if out, done := mgr.lookupOutcomeLocked(hdr.key); done {
 				mgr.mu.Unlock()
 				abortMongoTxnEntries(expired2, mgr.onTxnClosed)
-				_ = tx.Abort()
+				abortLocalTx()
 				switch out.kind {
 				case mongoTxnOutcomeCommitted:
 					doc, err := commandError(mongoTxnCodeTransactionCommitted, "TransactionCommitted", "transaction already committed for (lsid, txnNumber)")
@@ -718,7 +789,7 @@ func (s *Server) acquireTxnForCommand(ctx context.Context, hdr mongoTxnHeader) (
 			if hw, hasHW := mgr.sessionHighWater[sessKey]; hasHW && hdr.key.txnNumber < hw.maxTxnNumber {
 				mgr.mu.Unlock()
 				abortMongoTxnEntries(expired2, mgr.onTxnClosed)
-				_ = tx.Abort()
+				abortLocalTx()
 				doc, err := commandError(mongoTxnCodeTransactionTooOld, "TransactionTooOld", "transaction number is older than highest transaction number seen on session")
 				return nil, doc, err
 			}
@@ -726,7 +797,7 @@ func (s *Server) acquireTxnForCommand(ctx context.Context, hdr mongoTxnHeader) (
 				if hdr.key.txnNumber < activeKey.txnNumber {
 					mgr.mu.Unlock()
 					abortMongoTxnEntries(expired2, mgr.onTxnClosed)
-					_ = tx.Abort()
+					abortLocalTx()
 					doc, err := commandError(mongoTxnCodeTransactionTooOld, "TransactionTooOld", "transaction number is older than active transaction on session")
 					return nil, doc, err
 				}
@@ -740,7 +811,7 @@ func (s *Server) acquireTxnForCommand(ctx context.Context, hdr mongoTxnHeader) (
 						}
 						mgr.mu.Unlock()
 						abortMongoTxnEntries(expired2, mgr.onTxnClosed)
-						_ = tx.Abort()
+						abortLocalTx()
 						select {
 						case <-doneCh:
 						case <-ctx.Done():
@@ -757,13 +828,14 @@ func (s *Server) acquireTxnForCommand(ctx context.Context, hdr mongoTxnHeader) (
 			if len(mgr.active) >= mongoTxnMaxActive {
 				mgr.mu.Unlock()
 				abortMongoTxnEntries(expired2, mgr.onTxnClosed)
-				_ = tx.Abort()
+				abortLocalTx()
 				doc, err := mongoTransientTxnError(mongoTxnCodeWriteConflict, "WriteConflict", "too many concurrent active transactions")
 				return nil, doc, err
 			}
 			entry := &mongoActiveTxn{
 				tx:           tx,
 				lastActivity: now,
+				multiShard:   useMultiShard,
 			}
 			mgr.active[hdr.key] = entry
 			mgr.sessionActive[sessKey] = hdr.key
@@ -776,7 +848,7 @@ func (s *Server) acquireTxnForCommand(ctx context.Context, hdr mongoTxnHeader) (
 
 		entry, ok := mgr.active[hdr.key]
 		if !ok {
-			out, done := mgr.completed[hdr.key]
+			out, done := mgr.lookupOutcomeLocked(hdr.key)
 			mgr.mu.Unlock()
 			abortMongoTxnEntries(expired, mgr.onTxnClosed)
 			if done {
@@ -840,12 +912,13 @@ func (s *Server) acquireTxnForCommand(ctx context.Context, hdr mongoTxnHeader) (
 }
 
 func (s *Server) commitTransactionResponse(ctx context.Context, command wire.Document, cursorOwner int64) (wire.Document, error) {
-	if s.clusterSubmitterConfigured() {
+	useMultiShard := s.clusterMultiShardTxnSupported()
+	if s.clusterSubmitterConfigured() && !useMultiShard {
 		if _, supported, _ := s.clusterSingleOwnerStatus(ctx); !supported {
 			return commandError(commandCodeBadValue, "BadValue", "Mongo gateway cluster commitTransaction is not supported")
 		}
 	}
-	if s.Collections == nil {
+	if !useMultiShard && s.Collections == nil {
 		return commandError(commandCodeBadValue, "BadValue", "Mongo gateway collection manager is not configured")
 	}
 	principal, errDoc, err, ok := s.txnPrincipalForOwner(cursorOwner)
@@ -868,7 +941,7 @@ func (s *Server) commitTransactionResponse(ctx context.Context, command wire.Doc
 	expired := mgr.sweepLocked(now)
 	entry, active := mgr.active[hdr.key]
 	if !active {
-		out, done := mgr.completed[hdr.key]
+		out, done := mgr.lookupOutcomeLocked(hdr.key)
 		mgr.mu.Unlock()
 		abortMongoTxnEntries(expired, mgr.onTxnClosed)
 		if done {
@@ -879,13 +952,29 @@ func (s *Server) commitTransactionResponse(ctx context.Context, command wire.Doc
 				}
 				return marshalDocument(bson.D{{Key: "ok", Value: 1.0}})
 			case mongoTxnOutcomeAmbiguous:
+				if out.multiShardRetry != nil && out.multiShardRetry.canRetryCommit() {
+					if provider, ok := s.ClusterSubmitter.(ClusterMultiShardTxnProvider); ok {
+						if retryErr := redriveMultiShardPhase2Commit(ctx, provider, out.multiShardRetry); retryErr == nil {
+							okDoc, okErr := marshalDocument(bson.D{{Key: "ok", Value: 1.0}})
+							if okErr != nil {
+								return nil, okErr
+							}
+							mgr.mu.Lock()
+							mgr.recordCompletedWithRetryLocked(hdr.key, mongoTxnOutcomeCommitted, okDoc, nil, time.Now().UnixNano())
+							mgr.mu.Unlock()
+							return okDoc, nil
+						} else {
+							return mongoUnknownCommitResultError(mongoTxnCodeInternalError, "InternalError", retryErr.Error())
+						}
+					}
+				}
 				if len(out.reply) > 0 {
 					return append(wire.Document(nil), out.reply...), nil
 				}
 				return mongoUnknownCommitResultError(mongoTxnCodeInternalError, "InternalError", "transaction commit outcome is ambiguous")
 			}
 		}
-		if s.clusterSubmitterConfigured() {
+		if s.clusterSubmitterConfigured() && !useMultiShard {
 			if _, errDoc, err, ok := s.authorizeClusterTransaction(ctx, "commitTransaction", true); !ok {
 				return errDoc, err
 			}
@@ -932,6 +1021,7 @@ func (s *Server) commitTransactionResponse(ctx context.Context, command wire.Doc
 		replyErr    error
 		outcomeKind = mongoTxnOutcomeAborted
 		storedReply wire.Document
+		storedRetry *multiShard2PCState
 	)
 	defer func() {
 		s.closeTransactionCursors(hdr.key)
@@ -941,17 +1031,55 @@ func (s *Server) commitTransactionResponse(ctx context.Context, command wire.Doc
 			entry.commitReply = append(wire.Document(nil), reply...)
 		}
 		entry.commitErr = replyErr
-		mgr.recordCompletedLocked(hdr.key, outcomeKind, storedReply, time.Now().UnixNano())
+		mgr.recordCompletedWithRetryLocked(hdr.key, outcomeKind, storedReply, storedRetry, time.Now().UnixNano())
 		mgr.deleteActiveLocked(hdr.key)
 		close(entry.commitDone)
 		mgr.mu.Unlock()
 	}()
 
 	entry.mu.Lock()
-	if entry.closed || entry.tx == nil {
+	if entry.closed || (!entry.multiShard && entry.tx == nil) {
 		entry.mu.Unlock()
 		reply, replyErr = mongoTransientTxnError(mongoTxnCodeNoSuchTransaction, "NoSuchTransaction", "transaction already closed")
 		return reply, replyErr
+	}
+	if entry.multiShard {
+		staged := append([]stagedMultiShardWrite(nil), entry.multiShardWrites...)
+		entry.closed = true
+		entry.mu.Unlock()
+
+		provider, ok := s.ClusterSubmitter.(ClusterMultiShardTxnProvider)
+		if !ok {
+			reply, replyErr = commandError(commandCodeBadValue, "BadValue", "Mongo gateway cluster commitTransaction is not supported")
+			return reply, replyErr
+		}
+		if beforeCommit != nil {
+			beforeCommit(hdr.key)
+		}
+		res := executeMultiShard2PC(ctx, provider, formatClusterTxnID(hdr.key), staged)
+		if res.err != nil {
+			if res.ambiguous {
+				outcomeKind = mongoTxnOutcomeAmbiguous
+				reply, replyErr = mapMultiShard2PCError(res)
+				storedReply = reply
+				if res.state != nil && res.state.canRetryCommit() {
+					storedRetry = res.state
+				}
+				return reply, replyErr
+			}
+			if res.state != nil && res.state.canRetryAbort() {
+				storedRetry = res.state
+			}
+			reply, replyErr = mapMultiShard2PCError(res)
+			return reply, replyErr
+		}
+		outcomeKind = mongoTxnOutcomeCommitted
+		reply, replyErr = marshalDocument(bson.D{{Key: "ok", Value: 1.0}})
+		if replyErr != nil {
+			return nil, replyErr
+		}
+		storedReply = reply
+		return reply, nil
 	}
 	if beforeCommit != nil {
 		beforeCommit(hdr.key)
@@ -1070,12 +1198,13 @@ func (s *Server) commitTransactionResponse(ctx context.Context, command wire.Doc
 }
 
 func (s *Server) abortTransactionResponse(ctx context.Context, command wire.Document, cursorOwner int64) (wire.Document, error) {
-	if s.clusterSubmitterConfigured() {
+	useMultiShard := s.clusterMultiShardTxnSupported()
+	if s.clusterSubmitterConfigured() && !useMultiShard {
 		if _, supported, _ := s.clusterSingleOwnerStatus(ctx); !supported {
 			return commandError(commandCodeBadValue, "BadValue", "Mongo gateway cluster abortTransaction is not supported")
 		}
 	}
-	if s.Collections == nil {
+	if !useMultiShard && s.Collections == nil {
 		return commandError(commandCodeBadValue, "BadValue", "Mongo gateway collection manager is not configured")
 	}
 	principal, errDoc, err, ok := s.txnPrincipalForOwner(cursorOwner)
@@ -1098,12 +1227,27 @@ func (s *Server) abortTransactionResponse(ctx context.Context, command wire.Docu
 	expired := mgr.sweepLocked(now)
 	entry, active := mgr.active[hdr.key]
 	if !active {
-		out, done := mgr.completed[hdr.key]
+		out, done := mgr.lookupOutcomeLocked(hdr.key)
 		mgr.mu.Unlock()
 		abortMongoTxnEntries(expired, mgr.onTxnClosed)
 		if done {
 			switch out.kind {
 			case mongoTxnOutcomeAborted:
+				if out.multiShardRetry != nil && out.multiShardRetry.canRetryAbort() {
+					if provider, ok := s.ClusterSubmitter.(ClusterMultiShardTxnProvider); ok {
+						if retryErr := redriveMultiShardAbortCleanup(ctx, provider, out.multiShardRetry); retryErr != nil {
+							return mongoTransientTxnError(mongoTxnCodeInternalError, "InternalError", retryErr.Error())
+						}
+						okDoc, okErr := marshalDocument(bson.D{{Key: "ok", Value: 1.0}})
+						if okErr != nil {
+							return nil, okErr
+						}
+						mgr.mu.Lock()
+						mgr.recordCompletedWithRetryLocked(hdr.key, mongoTxnOutcomeAborted, okDoc, nil, time.Now().UnixNano())
+						mgr.mu.Unlock()
+						return okDoc, nil
+					}
+				}
 				if len(out.reply) > 0 {
 					return append(wire.Document(nil), out.reply...), nil
 				}
@@ -1198,9 +1342,18 @@ func (s *Server) abortTransactionResponse(ctx context.Context, command wire.Docu
 }
 
 func (s *Server) dispatchTransactionalCommand(ctx context.Context, name string, command wire.Document, sequences []wire.DocumentSequence, cursorOwner int64) (wire.Document, error) {
-	ownerStatus, errDoc, err, ok := s.authorizeClusterTransaction(ctx, name, false)
-	if !ok {
-		return errDoc, err
+	useMultiShard := s.clusterMultiShardTxnSupported()
+	var ownerStatus ClusterSingleOwnerStatus
+	if !useMultiShard {
+		var (
+			errDoc wire.Document
+			err    error
+			ok     bool
+		)
+		ownerStatus, errDoc, err, ok = s.authorizeClusterTransaction(ctx, name, false)
+		if !ok {
+			return errDoc, err
+		}
 	}
 	if doc, rejected, err := rejectUnsupportedReadConcern(command); rejected {
 		return doc, err
@@ -1231,8 +1384,35 @@ func (s *Server) dispatchTransactionalCommand(ctx context.Context, name string, 
 
 	entry.mu.Lock()
 	defer entry.mu.Unlock()
-	if entry.closed || entry.tx == nil {
+	if entry.closed || (!entry.multiShard && entry.tx == nil) {
 		return mongoTransientTxnError(mongoTxnCodeNoSuchTransaction, "NoSuchTransaction", "transaction is no longer active")
+	}
+	abortActiveTxn := func() {
+		if !entry.closed && entry.tx != nil {
+			_ = entry.tx.Abort()
+			entry.closed = true
+		} else if !entry.closed {
+			entry.closed = true
+		}
+		mgr := s.txnManagerForServer()
+		mgr.mu.Lock()
+		if mgr.active[hdr.key] == entry && !entry.committing && !entry.aborting {
+			mgr.deleteActiveLocked(hdr.key)
+			mgr.recordCompletedLocked(hdr.key, mongoTxnOutcomeAborted, nil, time.Now().UnixNano())
+		}
+		mgr.mu.Unlock()
+		closeTxnCursors = true
+	}
+	if entry.multiShard {
+		provider, ok := s.ClusterSubmitter.(ClusterMultiShardTxnProvider)
+		if !ok {
+			return commandError(commandCodeBadValue, "BadValue", "Mongo gateway cluster "+name+" is not supported")
+		}
+		resp, stageErr := s.stageMultiShardTxnCommand(ctx, provider, entry, name, command, sequences)
+		if stageErr != nil || !mongoCommandResponseOK(resp) || mongoCommandHasWriteErrors(resp) {
+			abortActiveTxn()
+		}
+		return resp, stageErr
 	}
 	var recordEntry *mongoActiveTxn
 	if s.clusterSubmitterConfigured() {
@@ -1249,21 +1429,6 @@ func (s *Server) dispatchTransactionalCommand(ctx context.Context, name string, 
 			return routeDoc, routeErr
 		}
 		recordEntry = entry
-	}
-
-	abortActiveTxn := func() {
-		if !entry.closed && entry.tx != nil {
-			_ = entry.tx.Abort()
-			entry.closed = true
-		}
-		mgr := s.txnManagerForServer()
-		mgr.mu.Lock()
-		if mgr.active[hdr.key] == entry && !entry.committing && !entry.aborting {
-			mgr.deleteActiveLocked(hdr.key)
-			mgr.recordCompletedLocked(hdr.key, mongoTxnOutcomeAborted, nil, time.Now().UnixNano())
-		}
-		mgr.mu.Unlock()
-		closeTxnCursors = true
 	}
 
 	switch name {
