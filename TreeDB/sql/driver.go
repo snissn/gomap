@@ -6,6 +6,7 @@ import (
 	"database/sql/driver"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"net/url"
 	"strings"
@@ -307,6 +308,8 @@ type sqlConn struct {
 	txManagedByDriver         bool
 	stagedTemplateJSON        map[string]map[string][]byte
 	txDDLUnlock               func()
+	tempMu                    sync.Mutex
+	tempTables                map[string]uint64
 }
 
 var (
@@ -338,8 +341,86 @@ func (c *sqlConn) PrepareContext(ctx context.Context, queryStr string) (driver.S
 	}, nil
 }
 
+func (c *sqlConn) trackTempTable(name string, ownerToken uint64) {
+	if ownerToken == 0 {
+		return
+	}
+	c.tempMu.Lock()
+	if c.tempTables == nil {
+		c.tempTables = make(map[string]uint64)
+	}
+	c.tempTables[name] = ownerToken
+	c.tempMu.Unlock()
+}
+
+func (c *sqlConn) untrackTempTable(name string) {
+	c.tempMu.Lock()
+	delete(c.tempTables, name)
+	c.tempMu.Unlock()
+}
+
+func (c *sqlConn) dropTempTables() error {
+	c.tempMu.Lock()
+	if len(c.tempTables) == 0 {
+		c.tempMu.Unlock()
+		return nil
+	}
+	type ownedTemp struct {
+		name  string
+		token uint64
+	}
+	tracked := make([]ownedTemp, 0, len(c.tempTables))
+	for name, token := range c.tempTables {
+		tracked = append(tracked, ownedTemp{name: name, token: token})
+	}
+	clear(c.tempTables)
+	c.tempMu.Unlock()
+
+	if c.connector == nil || c.connector.mgr == nil {
+		return nil
+	}
+	var firstErr error
+	for _, item := range tracked {
+		err := execDropOwnedTempTable(context.Background(), c.connector.mgr, item.name, item.token)
+		if err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	return firstErr
+}
+
+func countDriverRows(rows driver.Rows) (int, error) {
+	defer func() { _ = rows.Close() }()
+	dest := make([]driver.Value, len(rows.Columns()))
+	count := 0
+	for {
+		err := rows.Next(dest)
+		if errors.Is(err, io.EOF) {
+			return count, nil
+		}
+		if err != nil {
+			return 0, err
+		}
+		count++
+	}
+}
+
+func appendExplainAnalyzeNotes(plan query.ExplainPlan, opts *ExplainOptions, rowCount int, elapsed time.Duration) query.ExplainPlan {
+	notes := make([]string, len(plan.Notes), len(plan.Notes)+2)
+	copy(notes, plan.Notes)
+	notes = append(notes, fmt.Sprintf("analyze: rows=%d", rowCount))
+	if opts == nil || opts.Timing == nil || *opts.Timing {
+		notes = append(notes, fmt.Sprintf("actual_time=%s", elapsed))
+	}
+	plan.Notes = notes
+	return plan
+}
+
 func (c *sqlConn) Close() error {
 	abortErr := c.abortActiveTx()
+	if err := c.dropTempTables(); err != nil && abortErr == nil {
+		abortErr = err
+	}
 	if c.closeConnectorOnConnClose {
 		if err := c.connector.Close(); err != nil && abortErr == nil {
 			abortErr = err
@@ -568,7 +649,24 @@ func (c *sqlConn) execQueryAST(ctx context.Context, stmt Stmt, args []driver.Nam
 		return nil, err
 	}
 	if cs.Explain {
-		return &explainRows{plan: cs.Plan.Explain()}, nil
+		plan := cs.Plan.Explain()
+		if sel.ExplainOpts != nil && sel.ExplainOpts.Analyze {
+			rowCount := 0
+			start := time.Now()
+			if !cs.LimitZero {
+				res, err := cs.Plan.Execute(ctx)
+				if err != nil {
+					return nil, err
+				}
+				n, err := countDriverRows(newQueryRows(cs, res))
+				if err != nil {
+					return nil, err
+				}
+				rowCount = n
+			}
+			plan = appendExplainAnalyzeNotes(plan, sel.ExplainOpts, rowCount, time.Since(start))
+		}
+		return &explainRows{plan: plan}, nil
 	}
 	if cs.LimitZero {
 		return newQueryRows(cs, nil), nil
@@ -618,8 +716,12 @@ func (c *sqlConn) execDMLAST(ctx context.Context, stmt Stmt, args []driver.Named
 		return driver.RowsAffected(n), nil
 
 	case *CreateTableStmt:
-		if err := ExecCreateTable(ctx, c.connector.mgr, s); err != nil {
+		var tempOwner uint64
+		if err := execCreateTable(ctx, c.connector.mgr, s, &tempOwner); err != nil {
 			return nil, err
+		}
+		if tempOwner != 0 {
+			c.trackTempTable(s.Name, tempOwner)
 		}
 		return driver.RowsAffected(0), nil
 
@@ -627,6 +729,7 @@ func (c *sqlConn) execDMLAST(ctx context.Context, stmt Stmt, args []driver.Named
 		if err := ExecDropTable(ctx, c.connector.mgr, s); err != nil {
 			return nil, err
 		}
+		c.untrackTempTable(s.Name)
 		return driver.RowsAffected(0), nil
 
 	case *CreateIndexStmt:

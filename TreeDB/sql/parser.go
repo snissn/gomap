@@ -277,21 +277,7 @@ func (p *parser) parseStatement() (Stmt, error) {
 	case TokBegin, TokCommit, TokRollback:
 		return nil, fmt.Errorf("%w: SQL transaction control (%s) is not supported", ErrUnsupportedSQL, strings.ToUpper(p.cur.Raw))
 	case TokExplain:
-		p.advance()
-		var sel *SelectStmt
-		switch p.cur.Kind {
-		case TokSelect:
-			sel, err = p.parseSelect()
-		case TokWith:
-			sel, err = p.parseWithSelect()
-		default:
-			return nil, fmt.Errorf("%w: EXPLAIN only supports SELECT statements", ErrUnsupportedSQL)
-		}
-		if err != nil {
-			return nil, err
-		}
-		sel.Explain = true
-		stmt = sel
+		stmt, err = p.parseExplain()
 	case TokSelect:
 		stmt, err = p.parseSelect()
 	case TokInsert:
@@ -321,6 +307,161 @@ func (p *parser) parseStatement() (Stmt, error) {
 		return nil, fmt.Errorf("%w: unexpected trailing token %q at offset %d", ErrSyntax, p.cur.Raw, p.cur.Pos)
 	}
 	return stmt, nil
+}
+
+func (p *parser) parseExplain() (Stmt, error) {
+	if _, err := p.expect(TokExplain); err != nil {
+		return nil, err
+	}
+	var opts *ExplainOptions
+	if p.cur.Kind == TokLParen {
+		p.advance()
+		if p.cur.Kind == TokRParen {
+			return nil, fmt.Errorf("%w: EXPLAIN option list cannot be empty", ErrSyntax)
+		}
+		opts = &ExplainOptions{}
+		for {
+			if p.cur.Kind != TokIdent {
+				return nil, fmt.Errorf("%w: expected EXPLAIN option name, got %q at offset %d", ErrSyntax, p.cur.Raw, p.cur.Pos)
+			}
+			optName := strings.ToUpper(p.cur.Raw)
+			optPos := p.cur.Pos
+			p.advance()
+
+			switch optName {
+			case "FORMAT":
+				var formatVal string
+				switch p.cur.Kind {
+				case TokIdent:
+					formatVal = strings.ToUpper(p.cur.Raw)
+					p.advance()
+				case TokString:
+					formatVal = strings.ToUpper(unescapeSQLQuote(p.cur.Raw, '\''))
+					p.advance()
+				default:
+					return nil, fmt.Errorf("%w: expected FORMAT value (TEXT, JSON, XML, YAML), got %q at offset %d", ErrSyntax, p.cur.Raw, p.cur.Pos)
+				}
+				switch formatVal {
+				case "TEXT", "JSON", "XML", "YAML":
+					opts.Format = formatVal
+				default:
+					return nil, fmt.Errorf("%w: unsupported EXPLAIN FORMAT %q", ErrSyntax, formatVal)
+				}
+			case "COSTS", "ANALYZE", "ANALYSE", "VERBOSE", "BUFFERS", "TIMING", "SUMMARY", "SETTINGS", "WAL", "MEMORY":
+				val := true
+				if p.cur.Kind != TokComma && p.cur.Kind != TokRParen {
+					parsed, ok := p.parseExplainBool()
+					if !ok {
+						return nil, fmt.Errorf("%w: invalid boolean value %q for EXPLAIN option %s at offset %d", ErrSyntax, p.cur.Raw, optName, p.cur.Pos)
+					}
+					val = parsed
+				}
+				switch optName {
+				case "COSTS":
+					v := val
+					opts.Costs = &v
+				case "ANALYZE", "ANALYSE":
+					opts.Analyze = val
+				case "VERBOSE":
+					opts.Verbose = val
+				case "BUFFERS":
+					opts.Buffers = val
+				case "TIMING":
+					v := val
+					opts.Timing = &v
+				case "SUMMARY":
+					v := val
+					opts.Summary = &v
+				case "SETTINGS":
+					opts.Settings = val
+				case "WAL":
+					opts.WAL = val
+				case "MEMORY":
+					opts.Memory = val
+				}
+			default:
+				return nil, fmt.Errorf("%w: unsupported EXPLAIN option %q at offset %d", ErrUnsupportedSQL, optName, optPos)
+			}
+
+			if p.cur.Kind == TokComma {
+				p.advance()
+				continue
+			}
+			break
+		}
+		if _, err := p.expect(TokRParen); err != nil {
+			return nil, err
+		}
+	} else {
+		// Legacy unparenthesized PostgreSQL syntax: EXPLAIN [ANALYZE] [VERBOSE] <stmt>.
+		for p.isIdentWord("ANALYZE") || p.isIdentWord("ANALYSE") || p.isIdentWord("VERBOSE") {
+			if opts == nil {
+				opts = &ExplainOptions{}
+			}
+			if p.isIdentWord("VERBOSE") {
+				opts.Verbose = true
+			} else {
+				opts.Analyze = true
+			}
+			p.advance()
+		}
+	}
+
+	var sel *SelectStmt
+	var err error
+	switch p.cur.Kind {
+	case TokSelect:
+		sel, err = p.parseSelect()
+	case TokWith:
+		sel, err = p.parseWithSelect()
+	default:
+		return nil, fmt.Errorf("%w: EXPLAIN only supports SELECT statements", ErrUnsupportedSQL)
+	}
+	if err != nil {
+		return nil, err
+	}
+	sel.Explain = true
+	sel.ExplainOpts = opts
+	return sel, nil
+}
+
+func (p *parser) parseExplainBool() (bool, bool) {
+	switch p.cur.Kind {
+	case TokTrue, TokOn:
+		p.advance()
+		return true, true
+	case TokFalse:
+		p.advance()
+		return false, true
+	case TokIdent:
+		switch strings.ToUpper(p.cur.Raw) {
+		case "ON", "TRUE":
+			p.advance()
+			return true, true
+		case "OFF", "FALSE":
+			p.advance()
+			return false, true
+		}
+	case TokInt:
+		switch p.cur.Raw {
+		case "1":
+			p.advance()
+			return true, true
+		case "0":
+			p.advance()
+			return false, true
+		}
+	case TokString:
+		switch strings.ToUpper(unescapeSQLQuote(p.cur.Raw, '\'')) {
+		case "ON", "TRUE", "1":
+			p.advance()
+			return true, true
+		case "OFF", "FALSE", "0":
+			p.advance()
+			return false, true
+		}
+	}
+	return false, false
 }
 
 func (p *parser) parseWithSelect() (*SelectStmt, error) {
@@ -1639,7 +1780,15 @@ func (p *parser) parseCreate() (Stmt, error) {
 		return p.parseCreateView(false)
 	}
 	if p.isIdentWord("TABLE") {
-		return p.parseCreateTable()
+		return p.parseCreateTable(false)
+	}
+	if p.isIdentWord("TEMP") || p.isIdentWord("TEMPORARY") {
+		kw := strings.ToUpper(p.cur.Raw)
+		p.advance()
+		if !p.isIdentWord("TABLE") {
+			return nil, fmt.Errorf("%w: expected TABLE after CREATE %s, got %q at offset %d", ErrSyntax, kw, p.cur.Raw, p.cur.Pos)
+		}
+		return p.parseCreateTable(true)
 	}
 	if p.isIdentWord("INDEX") {
 		return p.parseCreateIndex(IndexKindBTree, false)
@@ -1860,9 +2009,9 @@ func (p *parser) parseIfNotExists() (bool, error) {
 	return true, nil
 }
 
-func (p *parser) parseCreateTable() (*CreateTableStmt, error) {
+func (p *parser) parseCreateTable(temporary bool) (*CreateTableStmt, error) {
 	p.advance() // consume TABLE
-	stmt := &CreateTableStmt{}
+	stmt := &CreateTableStmt{Temporary: temporary}
 	ine, err := p.parseIfNotExists()
 	if err != nil {
 		return nil, err
