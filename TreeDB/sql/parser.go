@@ -595,6 +595,75 @@ func (p *parser) parseSubquerySelect() (*SelectStmt, error) {
 	return p.parseSelect()
 }
 
+// parseTableName parses an optional schema-qualified table or view name
+// ([schema.]name). Case-insensitive "public." is normalized to the bare table
+// name to match PostgreSQL default search_path = public; other schemas are
+// preserved as "schema.name".
+func (p *parser) parseTableName() (string, error) {
+	first, err := p.expectIdent()
+	if err != nil {
+		return "", err
+	}
+	if p.cur.Kind != TokDot {
+		return first, nil
+	}
+	p.advance() // consume "."
+	second, err := p.expectIdent()
+	if err != nil {
+		return "", err
+	}
+	if first == "" || second == "" {
+		return "", fmt.Errorf("%w: schema-qualified table name cannot have empty parts", ErrSyntax)
+	}
+	if strings.EqualFold(first, "public") {
+		return second, nil
+	}
+	return first + "." + second, nil
+}
+
+func (p *parser) parseCrossJoinTarget() (*JoinClause, error) {
+	j := &JoinClause{
+		Kind:    query.JoinInner,
+		IsCross: true,
+	}
+	if p.cur.Kind == TokLParen {
+		p.advance()
+		if p.cur.Kind != TokSelect && p.cur.Kind != TokWith {
+			return nil, fmt.Errorf("%w: parenthesized FROM source is not supported", ErrUnsupportedSQL)
+		}
+		sub, err := p.parseSubquerySelect()
+		if err != nil {
+			return nil, err
+		}
+		if _, err := p.expect(TokRParen); err != nil {
+			return nil, err
+		}
+		j.Subquery = sub
+	} else {
+		table, err := p.parseTableName()
+		if err != nil {
+			return nil, err
+		}
+		j.Table = table
+		j.Alias = table
+	}
+	if p.cur.Kind == TokAs {
+		p.advance()
+		a, err := p.expectIdent()
+		if err != nil {
+			return nil, err
+		}
+		j.Alias = a
+	} else if p.cur.Kind == TokIdent || p.cur.Kind == TokQuotedIdent {
+		a, err := p.expectIdent()
+		if err != nil {
+			return nil, err
+		}
+		j.Alias = a
+	}
+	return j, nil
+}
+
 func (p *parser) parseSelect() (*SelectStmt, error) {
 	if _, err := p.expect(TokSelect); err != nil {
 		return nil, err
@@ -658,7 +727,7 @@ func (p *parser) parseSelect() (*SelectStmt, error) {
 			stmt.From.Subquery = sub
 			stmt.HasExtended = true
 		} else {
-			tableName, err := p.expectIdent()
+			tableName, err := p.parseTableName()
 			if err != nil {
 				return nil, err
 			}
@@ -684,42 +753,62 @@ func (p *parser) parseSelect() (*SelectStmt, error) {
 			switch p.cur.Kind {
 			case TokComma:
 				p.advance()
-				if p.cur.Kind != TokUnnest {
-					return nil, fmt.Errorf("%w: comma-separated FROM tables are only supported for UNNEST", ErrUnsupportedSQL)
+				if p.cur.Kind == TokUnnest {
+					u, err := p.parseUnnest()
+					if err != nil {
+						return nil, err
+					}
+					if stmt.Unnest != nil {
+						return nil, fmt.Errorf("%w: multiple UNNEST clauses are not supported", ErrUnsupportedSQL)
+					}
+					u.AfterJoin = stmt.Join != nil
+					if postJoinUnnestNeedsExtended(stmt, u) {
+						stmt.HasExtended = true
+					}
+					stmt.Unnest = u
+					continue
 				}
-				u, err := p.parseUnnest()
+				j, err := p.parseCrossJoinTarget()
 				if err != nil {
 					return nil, err
 				}
-				if stmt.Unnest != nil {
-					return nil, fmt.Errorf("%w: multiple UNNEST clauses are not supported", ErrUnsupportedSQL)
+				stmt.HasExtended = true
+				if stmt.Join == nil {
+					stmt.Join = j
+				} else {
+					stmt.ExtraJoins = append(stmt.ExtraJoins, j)
 				}
-				u.AfterJoin = stmt.Join != nil
-				if postJoinUnnestNeedsExtended(stmt, u) {
-					stmt.HasExtended = true
-				}
-				stmt.Unnest = u
 
 			case TokCross:
 				p.advance()
 				if _, err := p.expect(TokJoin); err != nil {
 					return nil, err
 				}
-				if p.cur.Kind != TokUnnest {
-					return nil, fmt.Errorf("%w: CROSS JOIN is only supported with UNNEST", ErrUnsupportedSQL)
+				if p.cur.Kind == TokUnnest {
+					u, err := p.parseUnnest()
+					if err != nil {
+						return nil, err
+					}
+					if stmt.Unnest != nil {
+						return nil, fmt.Errorf("%w: multiple UNNEST clauses are not supported", ErrUnsupportedSQL)
+					}
+					u.AfterJoin = stmt.Join != nil
+					if postJoinUnnestNeedsExtended(stmt, u) {
+						stmt.HasExtended = true
+					}
+					stmt.Unnest = u
+					continue
 				}
-				u, err := p.parseUnnest()
+				j, err := p.parseCrossJoinTarget()
 				if err != nil {
 					return nil, err
 				}
-				if stmt.Unnest != nil {
-					return nil, fmt.Errorf("%w: multiple UNNEST clauses are not supported", ErrUnsupportedSQL)
+				stmt.HasExtended = true
+				if stmt.Join == nil {
+					stmt.Join = j
+				} else {
+					stmt.ExtraJoins = append(stmt.ExtraJoins, j)
 				}
-				u.AfterJoin = stmt.Join != nil
-				if postJoinUnnestNeedsExtended(stmt, u) {
-					stmt.HasExtended = true
-				}
-				stmt.Unnest = u
 
 			case TokUnnest:
 				u, err := p.parseUnnest()
@@ -966,7 +1055,7 @@ func (p *parser) parseJoin() (*JoinClause, error) {
 	if p.cur.Kind == TokLParen {
 		return nil, fmt.Errorf("%w: subqueries in JOIN are not supported", ErrUnsupportedSQL)
 	}
-	table, err := p.expectIdent()
+	table, err := p.parseTableName()
 	if err != nil {
 		return nil, err
 	}
@@ -1018,13 +1107,13 @@ func (p *parser) parseInsert() (*InsertStmt, error) {
 	if _, err := p.expect(TokInto); err != nil {
 		return nil, err
 	}
-	table, err := p.expectIdent()
+	table, err := p.parseTableName()
 	if err != nil {
 		return nil, err
 	}
 	stmt := &InsertStmt{Table: table}
 
-	if p.cur.Kind == TokLParen {
+	if p.cur.Kind == TokLParen && p.peekToken().Kind != TokSelect && p.peekToken().Kind != TokWith {
 		p.advance()
 		for {
 			colIdent, err := p.parseIdentPath()
@@ -1042,8 +1131,27 @@ func (p *parser) parseInsert() (*InsertStmt, error) {
 		}
 	}
 
-	if p.cur.Kind == TokSelect {
-		return nil, fmt.Errorf("%w: INSERT INTO ... SELECT is not supported", ErrUnsupportedSQL)
+	if p.cur.Kind == TokSelect || p.cur.Kind == TokWith {
+		sel, err := p.parseSubquerySelect()
+		if err != nil {
+			return nil, err
+		}
+		stmt.Select = sel
+		stmt.NumParam = p.maxParamIdx
+		return stmt, nil
+	}
+	if p.cur.Kind == TokLParen && (p.peekToken().Kind == TokSelect || p.peekToken().Kind == TokWith) {
+		p.advance()
+		sel, err := p.parseSubquerySelect()
+		if err != nil {
+			return nil, err
+		}
+		if _, err := p.expect(TokRParen); err != nil {
+			return nil, err
+		}
+		stmt.Select = sel
+		stmt.NumParam = p.maxParamIdx
+		return stmt, nil
 	}
 	if _, err := p.expect(TokValues); err != nil {
 		return nil, err
@@ -1084,7 +1192,7 @@ func (p *parser) parseUpdate() (*UpdateStmt, error) {
 	if _, err := p.expect(TokUpdate); err != nil {
 		return nil, err
 	}
-	table, err := p.expectIdent()
+	table, err := p.parseTableName()
 	if err != nil {
 		return nil, err
 	}
@@ -1132,7 +1240,7 @@ func (p *parser) parseDelete() (*DeleteStmt, error) {
 	if _, err := p.expect(TokFrom); err != nil {
 		return nil, err
 	}
-	table, err := p.expectIdent()
+	table, err := p.parseTableName()
 	if err != nil {
 		return nil, err
 	}
@@ -2121,7 +2229,7 @@ func (p *parser) parseCreateView(orReplace bool) (*CreateViewStmt, error) {
 	if _, err := p.expect(TokView); err != nil {
 		return nil, err
 	}
-	name, err := p.expectIdent()
+	name, err := p.parseTableName()
 	if err != nil {
 		return nil, err
 	}
@@ -2167,7 +2275,7 @@ func (p *parser) parseDrop() (Stmt, error) {
 			p.advance()
 			stmt.IfExists = true
 		}
-		name, err := p.expectIdent()
+		name, err := p.parseTableName()
 		if err != nil {
 			return nil, err
 		}
@@ -2194,7 +2302,7 @@ func (p *parser) parseDrop() (Stmt, error) {
 			return nil, fmt.Errorf("%w: DROP INDEX requires ON table_name", ErrUnsupportedSQL)
 		}
 		p.advance() // consume ON
-		tbl, err := p.expectIdent()
+		tbl, err := p.parseTableName()
 		if err != nil {
 			return nil, err
 		}
@@ -2212,7 +2320,7 @@ func (p *parser) parseDrop() (Stmt, error) {
 			p.advance()
 			stmt.IfExists = true
 		}
-		name, err := p.expectIdent()
+		name, err := p.parseTableName()
 		if err != nil {
 			return nil, err
 		}
@@ -2232,7 +2340,7 @@ func (p *parser) parseTruncate() (Stmt, error) {
 	if p.isIdentWord("TABLE") {
 		p.advance()
 	}
-	tbl, err := p.expectIdent()
+	tbl, err := p.parseTableName()
 	if err != nil {
 		return nil, err
 	}
@@ -2250,7 +2358,7 @@ func (p *parser) parseAlter() (Stmt, error) {
 		return nil, fmt.Errorf("%w: DDL statement ALTER %s is not supported", ErrUnsupportedSQL, strings.ToUpper(p.cur.Raw))
 	}
 	p.advance() // consume TABLE
-	tbl, err := p.expectIdent()
+	tbl, err := p.parseTableName()
 	if err != nil {
 		return nil, err
 	}
@@ -2312,7 +2420,7 @@ func (p *parser) parseCreateTable(temporary bool) (*CreateTableStmt, error) {
 	}
 	stmt.IfNotExists = ine
 
-	name, err := p.expectIdent()
+	name, err := p.parseTableName()
 	if err != nil {
 		return nil, err
 	}
@@ -2536,7 +2644,7 @@ func (p *parser) parseCreateIndex(kind IndexKind, unique bool) (*CreateIndexStmt
 	if _, err := p.expect(TokOn); err != nil {
 		return nil, err
 	}
-	tblName, err := p.expectIdent()
+	tblName, err := p.parseTableName()
 	if err != nil {
 		return nil, err
 	}

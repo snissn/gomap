@@ -3,15 +3,18 @@ package sql
 import (
 	"bytes"
 	"context"
+	"database/sql/driver"
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math"
 	"math/bits"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/snissn/gomap/TreeDB/collections"
 	"github.com/snissn/gomap/TreeDB/query"
@@ -47,8 +50,31 @@ func ExecInsert(
 	params []ParamValue,
 	defaultFormat collections.DocumentFormat,
 ) (int64, error) {
+	return execInsertWithQueryOpts(ctx, mgr, stmt, params, defaultFormat, query.QueryOptions{})
+}
+
+func execInsertWithQueryOpts(
+	ctx context.Context,
+	mgr *collections.CollectionManager,
+	stmt *InsertStmt,
+	params []ParamValue,
+	defaultFormat collections.DocumentFormat,
+	qOpts query.QueryOptions,
+) (int64, error) {
 	if err := ctx.Err(); err != nil {
 		return 0, err
+	}
+	selectColCount := -1
+	if stmt.Select != nil {
+		colCount, selRows, err := materializeSelectForInsert(ctx, mgr, stmt.Select, params, qOpts)
+		if err != nil {
+			return 0, err
+		}
+		selectColCount = colCount
+		copied := *stmt
+		copied.Select = nil
+		copied.Rows = valuesToLiteralExprRows(selRows)
+		stmt = &copied
 	}
 	if stmt.Table == reservedViewsCollection {
 		return 0, fmt.Errorf("treedb/sql: cannot INSERT into reserved collection %q", stmt.Table)
@@ -76,6 +102,9 @@ func ExecInsert(
 		if len(schemaCols) == 0 {
 			return 0, fmt.Errorf("treedb/sql: positional INSERT INTO %q requires declared schema columns; specify an explicit column list", stmt.Table)
 		}
+		if selectColCount >= 0 && selectColCount > len(schemaCols) {
+			return 0, fmt.Errorf("treedb/sql: INSERT into %q has more expressions (%d) than target columns (%d)", stmt.Table, selectColCount, len(schemaCols))
+		}
 		for _, row := range stmt.Rows {
 			if len(row) > len(schemaCols) {
 				return 0, fmt.Errorf("treedb/sql: INSERT into %q has more expressions (%d) than target columns (%d)", stmt.Table, len(row), len(schemaCols))
@@ -84,11 +113,16 @@ func ExecInsert(
 		copied := *stmt
 		copied.Columns = schemaCols
 		effectiveStmt = &copied
+	} else if selectColCount >= 0 && selectColCount != len(stmt.Columns) {
+		return 0, fmt.Errorf("%w: INSERT SELECT column count %d does not match target column count %d", ErrSyntax, selectColCount, len(stmt.Columns))
 	}
 
 	idColIdx, docColIdx, err := resolveInsertColumnLayout(meta, effectiveStmt)
 	if err != nil {
 		return 0, err
+	}
+	if len(effectiveStmt.Rows) == 0 {
+		return 0, nil
 	}
 
 	// Strict RowSchema tables always insert through execInsertRowSchema so
@@ -2223,4 +2257,145 @@ func evalExprToRowValue(expr Expr, params []ParamValue, col collections.RowColum
 
 func rowValueToIDBytes(col collections.RowColumnDef, v collections.RowValue) ([]byte, error) {
 	return EncodeRowPrimaryKeyID(col, v)
+}
+
+func materializeSelectForInsert(
+	ctx context.Context,
+	mgr *collections.CollectionManager,
+	sel *SelectStmt,
+	params []ParamValue,
+	qOpts query.QueryOptions,
+) (int, [][]query.Value, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, nil, err
+	}
+	if sel.Explain {
+		return 0, nil, fmt.Errorf("%w: EXPLAIN is not allowed in INSERT INTO ... SELECT", ErrUnsupportedSQL)
+	}
+	if sel.HasExtended {
+		rows, err := execExtendedSelect(ctx, mgr, sel, params, qOpts)
+		if err != nil {
+			return 0, nil, err
+		}
+		return drainDriverRowsToQueryValues(rows)
+	}
+	col, err := mgr.OpenCollection(sel.From.Name)
+	if err != nil {
+		if errors.Is(err, collections.ErrCollectionNotFound) {
+			if _, isView, vErr := lookupView(ctx, mgr, sel.From.Name); vErr == nil && isView {
+				rows, err := execExtendedSelect(ctx, mgr, sel, params, qOpts)
+				if err != nil {
+					return 0, nil, err
+				}
+				return drainDriverRowsToQueryValues(rows)
+			}
+		}
+		return 0, nil, err
+	}
+	if sel.Join != nil {
+		if _, jErr := mgr.OpenCollection(sel.Join.Table); errors.Is(jErr, collections.ErrCollectionNotFound) {
+			if _, isView, vErr := lookupView(ctx, mgr, sel.Join.Table); vErr == nil && isView {
+				rows, err := execExtendedSelect(ctx, mgr, sel, params, qOpts)
+				if err != nil {
+					return 0, nil, err
+				}
+				return drainDriverRowsToQueryValues(rows)
+			}
+		}
+		if postJoinUnnestResolvesToJoin(mgr, sel, nil) {
+			rows, err := execExtendedSelect(ctx, mgr, sel, params, qOpts)
+			if err != nil {
+				return 0, nil, err
+			}
+			return drainDriverRowsToQueryValues(rows)
+		}
+	}
+	cs, err := CompileSelect(col, mgr, sel, params, qOpts)
+	if err != nil {
+		return 0, nil, err
+	}
+	if cs.LimitZero {
+		return len(cs.Columns), nil, nil
+	}
+	res, err := cs.Plan.Execute(ctx)
+	if err != nil {
+		return 0, nil, err
+	}
+	return drainDriverRowsToQueryValues(newQueryRows(cs, res))
+}
+
+func drainDriverRowsToQueryValues(rows driver.Rows) (int, [][]query.Value, error) {
+	defer func() { _ = rows.Close() }()
+	if mt, ok := rows.(*memTableRows); ok {
+		nCols := len(mt.cols)
+		out := make([][]query.Value, len(mt.rows))
+		for i, r := range mt.rows {
+			rowCopy := make([]query.Value, nCols)
+			for j := 0; j < nCols; j++ {
+				if j < len(r) && r[j].Kind != query.KindMissing {
+					rowCopy[j] = r[j]
+				} else {
+					rowCopy[j] = query.NullValue()
+				}
+			}
+			out[i] = rowCopy
+		}
+		return nCols, out, nil
+	}
+	nCols := len(rows.Columns())
+	dest := make([]driver.Value, nCols)
+	var out [][]query.Value
+	for {
+		err := rows.Next(dest)
+		if errors.Is(err, io.EOF) {
+			return nCols, out, nil
+		}
+		if err != nil {
+			return 0, nil, err
+		}
+		rowVals := make([]query.Value, nCols)
+		for i, dv := range dest {
+			rowVals[i] = driverValueToQueryValue(dv)
+		}
+		out = append(out, rowVals)
+	}
+}
+
+func driverValueToQueryValue(dv driver.Value) query.Value {
+	switch v := dv.(type) {
+	case nil:
+		return query.NullValue()
+	case bool:
+		return query.BoolValue(v)
+	case int64:
+		return query.Int64Value(v)
+	case float64:
+		return query.Float64Value(v)
+	case string:
+		return query.StringValue(v)
+	case []byte:
+		return query.BytesValue(append([]byte(nil), v...))
+	case time.Time:
+		return query.StringValue(v.UTC().Format(time.RFC3339Nano))
+	default:
+		return query.StringValue(fmt.Sprint(v))
+	}
+}
+
+func valuesToLiteralExprRows(rows [][]query.Value) [][]Expr {
+	if len(rows) == 0 {
+		return nil
+	}
+	out := make([][]Expr, len(rows))
+	for i, r := range rows {
+		exprRow := make([]Expr, len(r))
+		for j, v := range r {
+			if v.Kind == query.KindMissing {
+				v = query.NullValue()
+			}
+			exprRow[j] = &LiteralExpr{Val: v}
+		}
+		out[i] = exprRow
+	}
+	return out
 }

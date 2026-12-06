@@ -782,7 +782,33 @@ func (c *sqlConn) execDMLASTInTx(ctx context.Context, stmt Stmt, args []driver.N
 		if err := c.acquireTxDDLReadLock(ctx); err != nil {
 			return nil, err
 		}
-		n, err := execInsertInTx(ctx, c.connector.mgr, c.activeTx, &c.stagedTemplateJSON, s, params)
+		selectColCount := -1
+		insStmt := s
+		if s.Select != nil {
+			if s.Select.Explain {
+				return nil, fmt.Errorf("%w: EXPLAIN is not allowed in INSERT INTO ... SELECT", ErrUnsupportedSQL)
+			}
+			var rows driver.Rows
+			var qErr error
+			if s.Select.From.Name == "" && len(s.Select.With) == 0 && s.Select.From.Subquery == nil && s.Select.Join == nil && len(s.Select.ExtraJoins) == 0 {
+				rows, qErr = execExtendedSelect(ctx, c.connector.mgr, s.Select, params, c.connector.cfg.queryOpts)
+			} else {
+				rows, qErr = c.execQueryASTInTx(ctx, s.Select, args)
+			}
+			if qErr != nil {
+				return nil, qErr
+			}
+			colCount, selRows, dErr := drainDriverRowsToQueryValues(rows)
+			if dErr != nil {
+				return nil, dErr
+			}
+			selectColCount = colCount
+			copied := *s
+			copied.Select = nil
+			copied.Rows = valuesToLiteralExprRows(selRows)
+			insStmt = &copied
+		}
+		n, err := execInsertInTx(ctx, c.connector.mgr, c.activeTx, &c.stagedTemplateJSON, insStmt, params, selectColCount)
 		if err != nil {
 			return nil, err
 		}
@@ -826,6 +852,7 @@ func execInsertInTx(
 	stagedTemplateJSON *map[string]map[string][]byte,
 	stmt *InsertStmt,
 	params []ParamValue,
+	selectColCount int,
 ) (int64, error) {
 	if err := ctx.Err(); err != nil {
 		return 0, err
@@ -840,9 +867,34 @@ func execInsertInTx(
 	}
 	format := normalizeDocFormat(col.StorageLayoutSummary().DocumentFormat)
 
+	effectiveStmt := stmt
+	if len(stmt.Columns) == 0 {
+		schemaCols := DeclaredSchemaColumns(meta)
+		if len(schemaCols) == 0 {
+			return 0, fmt.Errorf("treedb/sql: positional INSERT INTO %q requires declared schema columns; specify an explicit column list", stmt.Table)
+		}
+		if selectColCount >= 0 && selectColCount > len(schemaCols) {
+			return 0, fmt.Errorf("treedb/sql: INSERT into %q has more expressions (%d) than target columns (%d)", stmt.Table, selectColCount, len(schemaCols))
+		}
+		for _, row := range stmt.Rows {
+			if len(row) > len(schemaCols) {
+				return 0, fmt.Errorf("treedb/sql: INSERT into %q has more expressions (%d) than target columns (%d)", stmt.Table, len(row), len(schemaCols))
+			}
+		}
+		copied := *stmt
+		copied.Columns = schemaCols
+		effectiveStmt = &copied
+	} else if selectColCount >= 0 && selectColCount != len(stmt.Columns) {
+		return 0, fmt.Errorf("%w: INSERT SELECT column count %d does not match target column count %d", ErrSyntax, selectColCount, len(stmt.Columns))
+	}
+	stmt = effectiveStmt
+
 	idColIdx, docColIdx, err := resolveInsertColumnLayout(meta, stmt)
 	if err != nil {
 		return 0, err
+	}
+	if len(stmt.Rows) == 0 {
+		return 0, nil
 	}
 
 	if meta.Options.RowSchema != nil {

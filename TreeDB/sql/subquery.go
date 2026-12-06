@@ -514,18 +514,37 @@ func (ec *extendedExecCtx) evalSelect(stmt *SelectStmt, outer *outerScope) (*mem
 		}
 	}
 
-	// 3. Apply JOIN if present.
-	if stmt.Join != nil {
-		rightAlias := stmt.Join.Alias
+	// 3. Apply JOIN(s) if present (including comma-separated FROM cross-joins).
+	applyJoin := func(j *JoinClause, leftAlias, leftTable string) error {
+		rightAlias := j.Alias
 		if rightAlias == "" {
-			rightAlias = stmt.Join.Table
+			rightAlias = j.Table
 		}
-		rightTbl, err := ec.loadTableSource(stmt.Join.Table, rightAlias)
-		if err != nil {
+		var rightTbl *memTable
+		var jErr error
+		if j.Subquery != nil {
+			subTbl, sErr := ec.evalSelect(j.Subquery, outer)
+			if sErr != nil {
+				return sErr
+			}
+			subTbl = normalizeDerivedMemTable(subTbl, j.Subquery)
+			rightTbl = subTbl.cloneWithAlias(rightAlias, "")
+		} else {
+			rightTbl, jErr = ec.loadTableSource(j.Table, rightAlias)
+			if jErr != nil {
+				return jErr
+			}
+		}
+		src, jErr = ec.execMemJoin(src, leftAlias, leftTable, rightTbl, rightAlias, j)
+		return jErr
+	}
+	if stmt.Join != nil {
+		if err := applyJoin(stmt.Join, primaryAlias, stmt.From.Name); err != nil {
 			return nil, err
 		}
-		src, err = ec.execMemJoin(src, primaryAlias, stmt.From.Name, rightTbl, rightAlias, stmt.Join)
-		if err != nil {
+	}
+	for _, ej := range stmt.ExtraJoins {
+		if err := applyJoin(ej, "", ""); err != nil {
 			return nil, err
 		}
 	}
@@ -564,6 +583,13 @@ func (ec *extendedExecCtx) evalSelect(stmt *SelectStmt, outer *outerScope) (*mem
 			curScope.aliases[stmt.Join.Alias] = true
 		} else if stmt.Join.Table != "" {
 			curScope.aliases[stmt.Join.Table] = true
+		}
+	}
+	for _, ej := range stmt.ExtraJoins {
+		if ej.Alias != "" {
+			curScope.aliases[ej.Alias] = true
+		} else if ej.Table != "" {
+			curScope.aliases[ej.Table] = true
 		}
 	}
 	for _, c := range src.columns {
@@ -1369,6 +1395,108 @@ func (ec *extendedExecCtx) execMemJoin(
 	rightAlias string,
 	j *JoinClause,
 ) (*memTable, error) {
+	// Build combined column metadata & index (shared by CROSS JOIN and ON-based joins).
+	nLeft := len(left.columns)
+	nRight := len(right.columns)
+	outCols := make([]string, 0, nLeft+nRight)
+	outCols = append(outCols, left.columns...)
+	outCols = append(outCols, right.columns...)
+
+	colIdx := make(map[string]int, len(left.colIndex)+(nLeft+nRight)*3)
+	// Preserve already-qualified left entries from prior joins (e.g. FROM a, b, c).
+	for k, idx := range left.colIndex {
+		if strings.Contains(k, ".") {
+			colIdx[k] = idx
+		}
+	}
+	// Register qualified names for current left/right sources so they never collide.
+	for i, c := range left.columns {
+		if leftAlias != "" {
+			colIdx[leftAlias+"."+c] = i
+		}
+		if leftTable != "" && leftTable != leftAlias {
+			colIdx[leftTable+"."+c] = i
+		}
+	}
+	for i, c := range right.columns {
+		if rightAlias != "" {
+			colIdx[rightAlias+"."+c] = nLeft + i
+		}
+		if j.Table != "" && j.Table != rightAlias {
+			if _, exists := colIdx[j.Table+"."+c]; !exists {
+				colIdx[j.Table+"."+c] = nLeft + i
+			}
+		}
+	}
+	// Register unqualified names (left first, then right if not colliding).
+	for i, c := range left.columns {
+		if _, exists := colIdx[c]; !exists {
+			colIdx[c] = i
+		}
+	}
+	for i, c := range right.columns {
+		if _, exists := colIdx[c]; !exists {
+			colIdx[c] = nLeft + i
+		}
+	}
+
+	buildJoinedMemTable := func(outRows [][]query.Value) *memTable {
+		var outHidden []bool
+		if len(left.hidden) > 0 || len(right.hidden) > 0 {
+			outHidden = make([]bool, nLeft+nRight)
+			copy(outHidden[:nLeft], left.hidden)
+			copy(outHidden[nLeft:], right.hidden)
+		}
+		outRoots := make(map[string]bool, len(left.rootAliases)+len(right.rootAliases)+4)
+		for k, v := range left.rootAliases {
+			outRoots[k] = v
+		}
+		for k, v := range right.rootAliases {
+			outRoots[k] = v
+		}
+		if leftAlias != "" {
+			outRoots[leftAlias] = true
+		}
+		if leftTable != "" {
+			outRoots[leftTable] = true
+		}
+		if rightAlias != "" {
+			outRoots[rightAlias] = true
+		}
+		if j.Table != "" {
+			outRoots[j.Table] = true
+		}
+		return &memTable{
+			columns:     outCols,
+			hidden:      outHidden,
+			colIndex:    colIdx,
+			rootAliases: outRoots,
+			rows:        outRows,
+		}
+	}
+
+	if j.IsCross {
+		var outRows [][]query.Value
+		if len(left.rows) > 0 && len(right.rows) > 0 {
+			outRows = make([][]query.Value, 0, len(left.rows)*len(right.rows))
+			for _, lRow := range left.rows {
+				if err := ec.ctx.Err(); err != nil {
+					return nil, err
+				}
+				for _, rRow := range right.rows {
+					combined := make([]query.Value, nLeft+nRight)
+					copy(combined, lRow)
+					copy(combined[nLeft:], rRow)
+					if err := ec.budget.addValues(combined); err != nil {
+						return nil, err
+					}
+					outRows = append(outRows, combined)
+				}
+			}
+		}
+		return buildJoinedMemTable(outRows), nil
+	}
+
 	// Resolve which ON operand belongs to left vs right.
 	isLeftPref := func(path string) bool {
 		if leftAlias != "" {
@@ -1428,45 +1556,6 @@ func (ec *extendedExecCtx) execMemJoin(
 	rightKeyCE, err := compileMemExpr(&IdentExpr{Parts: strings.Split(rightKeyPath, ".")}, right, ec.params)
 	if err != nil {
 		return nil, err
-	}
-
-	// Build combined column index.
-	nLeft := len(left.columns)
-	nRight := len(right.columns)
-	outCols := make([]string, 0, nLeft+nRight)
-	outCols = append(outCols, left.columns...)
-	outCols = append(outCols, right.columns...)
-
-	colIdx := make(map[string]int, (nLeft+nRight)*3)
-	// First register qualified names so they never collide.
-	for i, c := range left.columns {
-		if leftAlias != "" {
-			colIdx[leftAlias+"."+c] = i
-		}
-		if leftTable != "" && leftTable != leftAlias {
-			colIdx[leftTable+"."+c] = i
-		}
-	}
-	for i, c := range right.columns {
-		if rightAlias != "" {
-			colIdx[rightAlias+"."+c] = nLeft + i
-		}
-		if j.Table != "" && j.Table != rightAlias {
-			if _, exists := colIdx[j.Table+"."+c]; !exists {
-				colIdx[j.Table+"."+c] = nLeft + i
-			}
-		}
-	}
-	// Register unqualified names (left first, then right if not colliding).
-	for i, c := range left.columns {
-		if _, exists := colIdx[c]; !exists {
-			colIdx[c] = i
-		}
-	}
-	for i, c := range right.columns {
-		if _, exists := colIdx[c]; !exists {
-			colIdx[c] = nLeft + i
-		}
 	}
 
 	// Hash build on right table (skipping NULL join keys).
@@ -1569,38 +1658,7 @@ func (ec *extendedExecCtx) execMemJoin(
 		}
 	}
 
-	var outHidden []bool
-	if len(left.hidden) > 0 || len(right.hidden) > 0 {
-		outHidden = make([]bool, nLeft+nRight)
-		copy(outHidden[:nLeft], left.hidden)
-		copy(outHidden[nLeft:], right.hidden)
-	}
-	outRoots := make(map[string]bool, len(left.rootAliases)+len(right.rootAliases)+4)
-	for k, v := range left.rootAliases {
-		outRoots[k] = v
-	}
-	for k, v := range right.rootAliases {
-		outRoots[k] = v
-	}
-	if leftAlias != "" {
-		outRoots[leftAlias] = true
-	}
-	if leftTable != "" {
-		outRoots[leftTable] = true
-	}
-	if rightAlias != "" {
-		outRoots[rightAlias] = true
-	}
-	if j.Table != "" {
-		outRoots[j.Table] = true
-	}
-	return &memTable{
-		columns:     outCols,
-		hidden:      outHidden,
-		colIndex:    colIdx,
-		rootAliases: outRoots,
-		rows:        outRows,
-	}, nil
+	return buildJoinedMemTable(outRows), nil
 }
 
 // --- Subquery Resolution (Scalar, IN, EXISTS) ---
@@ -1635,6 +1693,13 @@ func collectInnerScopeWithUnnest(sub *SelectStmt, mgr *collections.CollectionMan
 			aliases[sub.Join.Alias] = true
 		} else if sub.Join.Table != "" {
 			aliases[sub.Join.Table] = true
+		}
+	}
+	for _, ej := range sub.ExtraJoins {
+		if ej.Alias != "" {
+			aliases[ej.Alias] = true
+		} else if ej.Table != "" {
+			aliases[ej.Table] = true
 		}
 	}
 

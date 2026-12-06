@@ -1,0 +1,453 @@
+package sql_test
+
+import (
+	"context"
+	stdsql "database/sql"
+	"path/filepath"
+	"testing"
+
+	tdbsql "github.com/snissn/gomap/TreeDB/sql"
+)
+
+func openSchemaInsSelTestDB(t *testing.T) *stdsql.DB {
+	t.Helper()
+	dir := filepath.Join(t.TempDir(), "db")
+	db, err := stdsql.Open("treedb", dir)
+	if err != nil {
+		t.Fatalf("sql.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	return db
+}
+
+func TestSchemaQualifiedTableNames(t *testing.T) {
+	mgr, cleanup := openNonWALBackendTestManager(t, t.TempDir())
+	t.Cleanup(cleanup)
+	db := tdbsql.OpenDB(mgr)
+	t.Cleanup(func() { _ = db.Close() })
+
+	// public.t normalizes to t (case-insensitive "public").
+	if _, err := db.Exec(`CREATE TABLE public.items (id INT PRIMARY KEY, name TEXT)`); err != nil {
+		t.Fatalf("CREATE TABLE public.items: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO PUBLIC.items (id, name) VALUES (1, 'alpha'), (2, 'beta')`); err != nil {
+		t.Fatalf("INSERT INTO PUBLIC.items: %v", err)
+	}
+
+	// Unqualified SELECT sees rows inserted via PUBLIC.items.
+	var name string
+	if err := db.QueryRow(`SELECT name FROM items WHERE id = 1`).Scan(&name); err != nil {
+		t.Fatalf("SELECT FROM items: %v", err)
+	}
+	if name != "alpha" {
+		t.Fatalf("got %q, want alpha", name)
+	}
+
+	// Qualified SELECT, UPDATE, DELETE, ALTER, INDEX, VIEW, TRUNCATE, DROP.
+	if _, err := db.Exec(`UPDATE public.items SET name = 'alpha2' WHERE id = 1`); err != nil {
+		t.Fatalf("UPDATE public.items: %v", err)
+	}
+	if err := db.QueryRow(`SELECT name FROM public.items WHERE id = 1`).Scan(&name); err != nil {
+		t.Fatalf("SELECT FROM public.items: %v", err)
+	}
+	if name != "alpha2" {
+		t.Fatalf("got %q, want alpha2", name)
+	}
+
+	if _, err := db.Exec(`ALTER TABLE public.items ADD COLUMN score INT`); err != nil {
+		t.Fatalf("ALTER TABLE public.items: %v", err)
+	}
+	if _, err := db.Exec(`CREATE INDEX idx_items_name ON public.items (name)`); err != nil {
+		t.Fatalf("CREATE INDEX ON public.items: %v", err)
+	}
+	if _, err := db.Exec(`DROP INDEX idx_items_name ON public.items`); err != nil {
+		t.Fatalf("DROP INDEX ON public.items: %v", err)
+	}
+
+	if _, err := db.Exec(`CREATE VIEW public.v_items AS SELECT id, name FROM public.items`); err != nil {
+		t.Fatalf("CREATE VIEW public.v_items: %v", err)
+	}
+	var cnt int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM v_items`).Scan(&cnt); err != nil {
+		t.Fatalf("SELECT FROM v_items: %v", err)
+	}
+	if cnt != 2 {
+		t.Fatalf("view count = %d, want 2", cnt)
+	}
+	if _, err := db.Exec(`DROP VIEW public.v_items`); err != nil {
+		t.Fatalf("DROP VIEW public.v_items: %v", err)
+	}
+
+	if _, err := db.Exec(`DELETE FROM public.items WHERE id = 2`); err != nil {
+		t.Fatalf("DELETE FROM public.items: %v", err)
+	}
+	if err := db.QueryRow(`SELECT COUNT(*) FROM items`).Scan(&cnt); err != nil {
+		t.Fatalf("COUNT after DELETE: %v", err)
+	}
+	if cnt != 1 {
+		t.Fatalf("count after delete = %d, want 1", cnt)
+	}
+
+	if _, err := db.Exec(`TRUNCATE TABLE public.items`); err != nil {
+		t.Fatalf("TRUNCATE TABLE public.items: %v", err)
+	}
+	if err := db.QueryRow(`SELECT COUNT(*) FROM items`).Scan(&cnt); err != nil {
+		t.Fatalf("COUNT after TRUNCATE: %v", err)
+	}
+	if cnt != 0 {
+		t.Fatalf("count after truncate = %d, want 0", cnt)
+	}
+
+	// Non-public schema preserves "schema.table" and stays distinct from public.
+	if _, err := db.Exec(`CREATE TABLE myschema.items (id INT PRIMARY KEY, name TEXT)`); err != nil {
+		t.Fatalf("CREATE TABLE myschema.items: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO myschema.items (id, name) VALUES (10, 'other')`); err != nil {
+		t.Fatalf("INSERT INTO myschema.items: %v", err)
+	}
+	if err := db.QueryRow(`SELECT name FROM myschema.items WHERE id = 10`).Scan(&name); err != nil {
+		t.Fatalf("SELECT FROM myschema.items: %v", err)
+	}
+	if name != "other" {
+		t.Fatalf("got %q, want other", name)
+	}
+	// Bare items (public) is still empty.
+	if err := db.QueryRow(`SELECT COUNT(*) FROM items`).Scan(&cnt); err != nil {
+		t.Fatalf("COUNT bare items: %v", err)
+	}
+	if cnt != 0 {
+		t.Fatalf("bare items count = %d, want 0", cnt)
+	}
+
+	// JOIN across public and non-public schema tables.
+	if _, err := db.Exec(`INSERT INTO public.items (id, name) VALUES (10, 'pub10')`); err != nil {
+		t.Fatalf("INSERT public.items: %v", err)
+	}
+	var pubName, myName string
+	if err := db.QueryRow(`SELECT a.name, b.name FROM public.items a JOIN myschema.items b ON a.id = b.id`).Scan(&pubName, &myName); err != nil {
+		t.Fatalf("JOIN schema-qualified tables: %v", err)
+	}
+	if pubName != "pub10" || myName != "other" {
+		t.Fatalf("JOIN got (%q, %q), want (pub10, other)", pubName, myName)
+	}
+
+	if _, err := db.Exec(`DROP TABLE myschema.items`); err != nil {
+		t.Fatalf("DROP TABLE myschema.items: %v", err)
+	}
+	if _, err := db.Exec(`DROP TABLE public.items`); err != nil {
+		t.Fatalf("DROP TABLE public.items: %v", err)
+	}
+
+	// Invalid empty parts rejected.
+	if _, err := db.Exec(`CREATE TABLE "".bad (id INT)`); err == nil {
+		t.Fatalf("expected error for empty schema name")
+	}
+	if _, err := db.Exec(`CREATE TABLE bad."" (id INT)`); err == nil {
+		t.Fatalf("expected error for empty table name")
+	}
+}
+
+func TestInsertIntoSelect(t *testing.T) {
+	db := openSchemaInsSelTestDB(t)
+
+	if _, err := db.Exec(`CREATE TABLE src (id INT PRIMARY KEY, name TEXT, score INT)`); err != nil {
+		t.Fatalf("CREATE TABLE src: %v", err)
+	}
+	if _, err := db.Exec(`CREATE TABLE dst (id INT PRIMARY KEY, name TEXT, score INT)`); err != nil {
+		t.Fatalf("CREATE TABLE dst: %v", err)
+	}
+	if _, err := db.Exec(`CREATE TABLE pkless (name TEXT, score INT)`); err != nil {
+		t.Fatalf("CREATE TABLE pkless: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO src (id, name, score) VALUES (1, 'a', 10), (2, 'b', 20), (3, 'c', 30)`); err != nil {
+		t.Fatalf("INSERT src: %v", err)
+	}
+
+	// Explicit column list with bound parameter.
+	res, err := db.Exec(`INSERT INTO dst (id, name, score) SELECT id, name, score FROM src WHERE score >= $1`, 20)
+	if err != nil {
+		t.Fatalf("INSERT INTO dst SELECT with param: %v", err)
+	}
+	aff, err := res.RowsAffected()
+	if err != nil || aff != 2 {
+		t.Fatalf("RowsAffected = %d, %v; want 2", aff, err)
+	}
+
+	// Positional INSERT INTO ... SELECT on PK-less table (auto-generated IDs).
+	res, err = db.Exec(`INSERT INTO pkless SELECT name, score FROM src ORDER BY id`)
+	if err != nil {
+		t.Fatalf("positional INSERT INTO pkless SELECT: %v", err)
+	}
+	if aff, err := res.RowsAffected(); err != nil || aff != 3 {
+		t.Fatalf("pkless RowsAffected = %d, %v; want 3", aff, err)
+	}
+
+	// Self-insert on PK-less table (materializes before writing; must not loop).
+	res, err = db.Exec(`INSERT INTO pkless SELECT name, score FROM pkless`)
+	if err != nil {
+		t.Fatalf("self-insert pkless: %v", err)
+	}
+	if aff, err := res.RowsAffected(); err != nil || aff != 3 {
+		t.Fatalf("self-insert RowsAffected = %d, %v; want 3", aff, err)
+	}
+	var cnt int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM pkless`).Scan(&cnt); err != nil {
+		t.Fatalf("COUNT pkless: %v", err)
+	}
+	if cnt != 6 {
+		t.Fatalf("pkless count = %d, want 6", cnt)
+	}
+
+	// WITH CTE + INSERT INTO ... SELECT.
+	res, err = db.Exec(`INSERT INTO dst WITH top_src AS (SELECT id, name, score FROM src WHERE id = 1) SELECT id, name, score FROM top_src`)
+	if err != nil {
+		t.Fatalf("INSERT INTO dst WITH CTE SELECT: %v", err)
+	}
+	if aff, err := res.RowsAffected(); err != nil || aff != 1 {
+		t.Fatalf("CTE insert RowsAffected = %d, %v; want 1", aff, err)
+	}
+
+	// Literal SELECT without FROM + parenthesized SELECT.
+	res, err = db.Exec(`INSERT INTO dst (id, name, score) (SELECT 4, 'd', 40)`)
+	if err != nil {
+		t.Fatalf("INSERT INTO dst (SELECT literal): %v", err)
+	}
+	if aff, err := res.RowsAffected(); err != nil || aff != 1 {
+		t.Fatalf("literal insert RowsAffected = %d, %v; want 1", aff, err)
+	}
+
+	// Zero-row INSERT ... SELECT returns 0 rows cleanly.
+	res, err = db.Exec(`INSERT INTO dst (id, name, score) SELECT id, name, score FROM src WHERE id > 999`)
+	if err != nil {
+		t.Fatalf("zero-row INSERT SELECT: %v", err)
+	}
+	if aff, err := res.RowsAffected(); err != nil || aff != 0 {
+		t.Fatalf("zero-row RowsAffected = %d, %v; want 0", aff, err)
+	}
+
+	// Arity mismatches rejected cleanly (including when SELECT returns 0 rows).
+	if _, err := db.Exec(`INSERT INTO dst (id, name) SELECT id, name, score FROM src`); err == nil {
+		t.Fatalf("expected arity mismatch error for 3 SELECT cols into 2 target cols")
+	}
+	if _, err := db.Exec(`INSERT INTO dst (id, name) SELECT id FROM src WHERE id > 999`); err == nil {
+		t.Fatalf("expected arity mismatch error even when SELECT returns 0 rows")
+	}
+	if _, err := db.Exec(`INSERT INTO pkless SELECT id, name, score FROM src`); err == nil {
+		t.Fatalf("expected positional arity mismatch error (3 SELECT cols into 2-col table)")
+	}
+
+	if err := db.QueryRow(`SELECT COUNT(*) FROM dst`).Scan(&cnt); err != nil {
+		t.Fatalf("COUNT dst: %v", err)
+	}
+	if cnt != 4 {
+		t.Fatalf("dst count = %d, want 4", cnt)
+	}
+}
+
+func TestInsertIntoSelectInTransactionRYOW(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "db")
+	db, err := stdsql.Open("treedb", dir+"?format=json")
+	if err != nil {
+		t.Fatalf("sql.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	ctx := context.Background()
+
+	if _, err := db.Exec(`CREATE TABLE tx_src WITH (document_format = 'json')`); err != nil {
+		t.Fatalf("CREATE tx_src: %v", err)
+	}
+	if _, err := db.Exec(`CREATE TABLE tx_dst WITH (document_format = 'json')`); err != nil {
+		t.Fatalf("CREATE tx_dst: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO tx_src (id, name) VALUES (1, 'committed')`); err != nil {
+		t.Fatalf("seed tx_src: %v", err)
+	}
+
+	// Commit path with RYOW.
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatalf("BeginTx: %v", err)
+	}
+	if _, err := tx.Exec(`INSERT INTO tx_src (id, name) VALUES (2, 'uncommitted')`); err != nil {
+		_ = tx.Rollback()
+		t.Fatalf("tx INSERT tx_src: %v", err)
+	}
+	res, err := tx.Exec(`INSERT INTO tx_dst (id, name) SELECT id, name FROM tx_src`)
+	if err != nil {
+		_ = tx.Rollback()
+		t.Fatalf("tx INSERT INTO tx_dst SELECT: %v", err)
+	}
+	if aff, err := res.RowsAffected(); err != nil || aff != 2 {
+		_ = tx.Rollback()
+		t.Fatalf("tx RowsAffected = %d, %v; want 2 (RYOW)", aff, err)
+	}
+	// Literal SELECT inside transaction.
+	res, err = tx.Exec(`INSERT INTO tx_dst (id, name) SELECT 3, 'txlit'`)
+	if err != nil {
+		_ = tx.Rollback()
+		t.Fatalf("tx literal INSERT SELECT: %v", err)
+	}
+	if aff, err := res.RowsAffected(); err != nil || aff != 1 {
+		_ = tx.Rollback()
+		t.Fatalf("tx literal RowsAffected = %d, %v; want 1", aff, err)
+	}
+	var cnt int
+	if err := tx.QueryRow(`SELECT COUNT(*) FROM tx_dst`).Scan(&cnt); err != nil {
+		_ = tx.Rollback()
+		t.Fatalf("tx COUNT tx_dst: %v", err)
+	}
+	if cnt != 3 {
+		_ = tx.Rollback()
+		t.Fatalf("tx COUNT tx_dst = %d, want 3", cnt)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatalf("Commit: %v", err)
+	}
+	if err := db.QueryRow(`SELECT COUNT(*) FROM tx_dst`).Scan(&cnt); err != nil {
+		t.Fatalf("post-commit COUNT tx_dst: %v", err)
+	}
+	if cnt != 3 {
+		t.Fatalf("post-commit COUNT tx_dst = %d, want 3", cnt)
+	}
+
+	// Rollback path: staged INSERT ... SELECT must not persist.
+	tx2, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatalf("BeginTx 2: %v", err)
+	}
+	if _, err := tx2.Exec(`INSERT INTO tx_dst (id, name) SELECT 99, 'rolledback'`); err != nil {
+		_ = tx2.Rollback()
+		t.Fatalf("tx2 INSERT SELECT: %v", err)
+	}
+	if err := tx2.Rollback(); err != nil {
+		t.Fatalf("Rollback: %v", err)
+	}
+	if err := db.QueryRow(`SELECT COUNT(*) FROM tx_dst`).Scan(&cnt); err != nil {
+		t.Fatalf("post-rollback COUNT tx_dst: %v", err)
+	}
+	if cnt != 3 {
+		t.Fatalf("post-rollback COUNT tx_dst = %d, want 3", cnt)
+	}
+}
+
+func TestCommaSeparatedFromCrossJoins(t *testing.T) {
+	db := openSchemaInsSelTestDB(t)
+
+	if _, err := db.Exec(`CREATE TABLE a (id INT PRIMARY KEY, aval TEXT)`); err != nil {
+		t.Fatalf("CREATE a: %v", err)
+	}
+	if _, err := db.Exec(`CREATE TABLE b (id INT PRIMARY KEY, a_id INT, bval TEXT)`); err != nil {
+		t.Fatalf("CREATE b: %v", err)
+	}
+	if _, err := db.Exec(`CREATE TABLE c (id INT PRIMARY KEY, b_id INT, cval TEXT)`); err != nil {
+		t.Fatalf("CREATE c: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO a VALUES (1, 'a1'), (2, 'a2')`); err != nil {
+		t.Fatalf("INSERT a: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO b VALUES (10, 1, 'b10'), (20, 2, 'b20'), (30, 2, 'b30')`); err != nil {
+		t.Fatalf("INSERT b: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO c VALUES (100, 10, 'c100'), (200, 30, 'c200')`); err != nil {
+		t.Fatalf("INSERT c: %v", err)
+	}
+
+	// Full Cartesian product: 2 * 3 = 6 rows.
+	var cnt int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM a, b`).Scan(&cnt); err != nil {
+		t.Fatalf("SELECT COUNT(*) FROM a, b: %v", err)
+	}
+	if cnt != 6 {
+		t.Fatalf("FROM a, b count = %d, want 6", cnt)
+	}
+
+	// Explicit CROSS JOIN: also 6 rows.
+	if err := db.QueryRow(`SELECT COUNT(*) FROM a CROSS JOIN b`).Scan(&cnt); err != nil {
+		t.Fatalf("SELECT COUNT(*) FROM a CROSS JOIN b: %v", err)
+	}
+	if cnt != 6 {
+		t.Fatalf("FROM a CROSS JOIN b count = %d, want 6", cnt)
+	}
+
+	// Comma-separated FROM with WHERE join predicate + aliases.
+	rows, err := db.Query(`SELECT x.id, y.bval FROM a x, b AS y WHERE x.id = y.a_id ORDER BY y.id`)
+	if err != nil {
+		t.Fatalf("SELECT FROM a x, b AS y WHERE: %v", err)
+	}
+	defer rows.Close()
+	type pair struct {
+		id   int
+		bval string
+	}
+	var got []pair
+	for rows.Next() {
+		var p pair
+		if err := rows.Scan(&p.id, &p.bval); err != nil {
+			t.Fatalf("Scan: %v", err)
+		}
+		got = append(got, p)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("rows.Err: %v", err)
+	}
+	want := []pair{{1, "b10"}, {2, "b20"}, {2, "b30"}}
+	if len(got) != len(want) {
+		t.Fatalf("got %v, want %v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("row %d: got %v, want %v", i, got[i], want[i])
+		}
+	}
+
+	// 3-way comma-separated FROM a, b, c.
+	rows3, err := db.Query(`SELECT a.aval, b.bval, c.cval FROM a, b, c WHERE a.id = b.a_id AND b.id = c.b_id ORDER BY c.id`)
+	if err != nil {
+		t.Fatalf("3-way FROM a, b, c: %v", err)
+	}
+	defer rows3.Close()
+	var triples [][3]string
+	for rows3.Next() {
+		var tr [3]string
+		if err := rows3.Scan(&tr[0], &tr[1], &tr[2]); err != nil {
+			t.Fatalf("Scan 3-way: %v", err)
+		}
+		triples = append(triples, tr)
+	}
+	if err := rows3.Err(); err != nil {
+		t.Fatalf("rows3.Err: %v", err)
+	}
+	if len(triples) != 2 || triples[0] != [3]string{"a1", "b10", "c100"} || triples[1] != [3]string{"a2", "b30", "c200"} {
+		t.Fatalf("3-way got %v, want [{a1 b10 c100} {a2 b30 c200}]", triples)
+	}
+
+	// Comma-separated FROM with derived subquery.
+	var sumVal int
+	if err := db.QueryRow(`SELECT SUM(a.id + s.k) FROM a, (SELECT 10 AS k) s`).Scan(&sumVal); err != nil {
+		t.Fatalf("FROM a, (SELECT 10 AS k) s: %v", err)
+	}
+	if sumVal != 23 {
+		t.Fatalf("sumVal = %d, want 23", sumVal)
+	}
+
+	// Existing FROM t, UNNEST(...) remains intact.
+	if _, err := db.Exec(`INSERT INTO unnest_t (_id, doc) VALUES ('1', '{"tags":["go","sql"]}')`); err != nil {
+		t.Fatalf("INSERT unnest_t: %v", err)
+	}
+	uRows, err := db.Query(`SELECT tag FROM unnest_t, UNNEST(tags) AS tag ORDER BY tag`)
+	if err != nil {
+		t.Fatalf("FROM unnest_t, UNNEST: %v", err)
+	}
+	defer uRows.Close()
+	var tags []string
+	for uRows.Next() {
+		var tg string
+		if err := uRows.Scan(&tg); err != nil {
+			t.Fatalf("Scan tag: %v", err)
+		}
+		tags = append(tags, tg)
+	}
+	if len(tags) != 2 || tags[0] != "go" || tags[1] != "sql" {
+		t.Fatalf("UNNEST tags = %v, want [go sql]", tags)
+	}
+}

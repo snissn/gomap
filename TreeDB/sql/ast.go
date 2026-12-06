@@ -66,6 +66,7 @@ type SelectStmt struct {
 	From        TableRef
 	Unnest      *UnnestClause
 	Join        *JoinClause
+	ExtraJoins  []*JoinClause
 	Where       Expr
 	GroupBy     []Expr
 	Having      Expr
@@ -99,12 +100,14 @@ type UnnestClause struct {
 	AfterJoin bool
 }
 
-// JoinClause represents [INNER | LEFT [OUTER] | RIGHT [OUTER] | FULL [OUTER]] JOIN table [AS alias] ON left = right.
+// JoinClause represents [INNER | LEFT [OUTER] | RIGHT [OUTER] | FULL [OUTER] | CROSS] JOIN table [AS alias] [ON left = right].
 type JoinClause struct {
 	Kind       query.JoinKind
 	IsRight    bool
 	IsFull     bool
+	IsCross    bool
 	Table      string
+	Subquery   *SelectStmt
 	Alias      string
 	LeftField  string
 	RightField string
@@ -118,11 +121,12 @@ type OrderByItem struct {
 	HasNullsOrder bool
 }
 
-// InsertStmt represents INSERT INTO table (col1, col2, ...) VALUES (...), ...
+// InsertStmt represents INSERT INTO table [(col1, col2, ...)] VALUES (...), ... | SELECT ...
 type InsertStmt struct {
 	Table    string
 	Columns  []string
 	Rows     [][]Expr
+	Select   *SelectStmt
 	NumParam int
 }
 
