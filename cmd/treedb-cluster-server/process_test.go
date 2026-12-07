@@ -179,6 +179,12 @@ func (p *runningClusterProcess) stopGracefully(t *testing.T) {
 		}
 		if err := p.cmd.Process.Signal(sig); err != nil {
 			waitErr = err
+			_ = p.cmd.Process.Kill()
+			select {
+			case <-p.waitCh:
+			case <-time.After(5 * time.Second):
+			}
+			p.stopped = true
 			return
 		}
 		select {
@@ -423,24 +429,36 @@ func verifyCrossShardDocs(t *testing.T, client *mongo.Client) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
+	sess, err := client.StartSession()
+	if err != nil {
+		t.Fatalf("StartSession for cross-shard read: %v", err)
+	}
+	defer sess.EndSession(ctx)
+
 	var acct struct {
 		ID      string `bson:"_id"`
 		Balance int32  `bson:"balance"`
 	}
-	if err := client.Database("app").Collection("accounts").FindOne(ctx, bson.D{{Key: "_id", Value: "acct-1"}}).Decode(&acct); err != nil {
-		t.Fatalf("FindOne(app.accounts acct-1): %v", err)
-	}
-	if acct.ID != "acct-1" || acct.Balance != 900 {
-		t.Fatalf("unexpected accounts doc: %+v", acct)
-	}
-
 	var ledger struct {
 		ID      string `bson:"_id"`
 		Account string `bson:"account"`
 		Delta   int32  `bson:"delta"`
 	}
-	if err := client.Database("app").Collection("ledger").FindOne(ctx, bson.D{{Key: "_id", Value: "ledger-1"}}).Decode(&ledger); err != nil {
-		t.Fatalf("FindOne(app.ledger ledger-1): %v", err)
+
+	_, err = sess.WithTransaction(ctx, func(sessCtx context.Context) (any, error) {
+		if err := client.Database("app").Collection("accounts").FindOne(sessCtx, bson.D{{Key: "_id", Value: "acct-1"}}).Decode(&acct); err != nil {
+			return nil, err
+		}
+		if err := client.Database("app").Collection("ledger").FindOne(sessCtx, bson.D{{Key: "_id", Value: "ledger-1"}}).Decode(&ledger); err != nil {
+			return nil, err
+		}
+		return nil, nil
+	})
+	if err != nil {
+		t.Fatalf("cross-shard read transaction failed: %v", err)
+	}
+	if acct.ID != "acct-1" || acct.Balance != 900 {
+		t.Fatalf("unexpected accounts doc: %+v", acct)
 	}
 	if ledger.ID != "ledger-1" || ledger.Account != "acct-1" || ledger.Delta != -100 {
 		t.Fatalf("unexpected ledger doc: %+v", ledger)
