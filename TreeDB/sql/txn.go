@@ -1946,8 +1946,12 @@ func execUpdateInTx(
 			if err != nil {
 				return 0, err
 			}
-			if matched && changed && format == collections.DocumentFormatTemplateV1 && len(newRawJSON) > 0 {
-				setStagedTemplateJSON(stagedTemplateJSON, stmt.Table, pointID, newRawJSON)
+			if matched && changed && format == collections.DocumentFormatTemplateV1 {
+				if len(newRawJSON) > 0 {
+					setStagedTemplateJSON(stagedTemplateJSON, stmt.Table, pointID, newRawJSON)
+				} else {
+					deleteStagedTemplateJSON(*stagedTemplateJSON, stmt.Table, pointID)
+				}
 			}
 			if matched {
 				return 1, nil
@@ -2027,8 +2031,12 @@ func execUpdateInTx(
 				rollbackUpdates(i)
 				return 0, err
 			}
-			if format == collections.DocumentFormatTemplateV1 && len(pu.newRawJSON) > 0 {
-				setStagedTemplateJSON(stagedTemplateJSON, stmt.Table, pu.id, pu.newRawJSON)
+			if format == collections.DocumentFormatTemplateV1 {
+				if len(pu.newRawJSON) > 0 {
+					setStagedTemplateJSON(stagedTemplateJSON, stmt.Table, pu.id, pu.newRawJSON)
+				} else {
+					deleteStagedTemplateJSON(*stagedTemplateJSON, stmt.Table, pu.id)
+				}
 			}
 		}
 		affected++

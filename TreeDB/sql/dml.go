@@ -3147,6 +3147,9 @@ func evalMultiDMLJoin(
 			fromAlias = bareTableQualifier(fromRef.Name)
 		}
 	}
+	if fromRef.Lateral {
+		return nil, fmt.Errorf("%w: LATERAL is not supported in UPDATE FROM / DELETE USING", ErrUnsupportedSQL)
+	}
 	var fromTbl *memTable
 	if fromRef.TableFunc != nil {
 		fromTbl, err = ec.evalTableFunc(fromRef.TableFunc, fromRef.Alias, fromRef.ColumnAliases, nil)
@@ -3174,6 +3177,9 @@ func evalMultiDMLJoin(
 	}
 
 	for idx, j := range fromJoins {
+		if j.Lateral {
+			return nil, fmt.Errorf("%w: LATERAL is not supported in UPDATE FROM / DELETE USING", ErrUnsupportedSQL)
+		}
 		rightAlias := j.Alias
 		if rightAlias == "" {
 			if j.TableFunc != nil {

@@ -147,10 +147,8 @@ func TestMultiDML_Autocommit_UpdateFrom_And_DeleteUsing(t *testing.T) {
 			name = "row"
 		}
 		t.Run(name, func(t *testing.T) {
-			mgr, cleanup := openTestManager(t)
+			db, cleanup := openNativeReturningTestDB(t)
 			defer cleanup()
-			db := tdbsql.OpenDB(mgr)
-			defer func() { _ = db.Close() }()
 			createMultiDMLTables(t, db, rowEngine)
 
 			// 1. UPDATE ... FROM with aliases, expressions, and bound parameter.
@@ -307,7 +305,7 @@ func TestMultiDML_SelfJoin_And_DuplicateMatches(t *testing.T) {
 			}
 
 			// Self-join with aliases on both sides.
-			res, err := db.Exec(`UPDATE emp AS e SET salary = m.salary / 2 FROM emp AS m WHERE e.mgr_id = m.id`)
+			res, err := db.Exec(`UPDATE emp AS e SET salary = CAST(m.salary / 2 AS INT) FROM emp AS m WHERE e.mgr_id = m.id`)
 			if err != nil {
 				t.Fatalf("self-join UPDATE: %v", err)
 			}
@@ -394,10 +392,8 @@ func TestMultiDML_Transactions_RYOW_Savepoint_Snapshot_And_ReadOnly(t *testing.T
 			name = "row"
 		}
 		t.Run(name, func(t *testing.T) {
-			mgr, cleanup := openTestManager(t)
+			db, cleanup := openNativeReturningTestDB(t)
 			defer cleanup()
-			db := tdbsql.OpenDB(mgr)
-			defer func() { _ = db.Close() }()
 			createMultiDMLTables(t, db, rowEngine)
 
 			// 1. RYOW + SAVEPOINT + ROLLBACK TO SAVEPOINT + COMMIT.
@@ -556,10 +552,8 @@ func TestMultiDML_Transactions_RYOW_Savepoint_Snapshot_And_ReadOnly(t *testing.T
 }
 
 func TestMultiDML_AtomicStatementRollbackOnError(t *testing.T) {
-	mgr, cleanup := openTestManager(t)
+	db, cleanup := openNativeReturningTestDB(t)
 	defer cleanup()
-	db := tdbsql.OpenDB(mgr)
-	defer func() { _ = db.Close() }()
 	createMultiDMLTables(t, db, true) // ENGINE=row has NOT NULL on price
 
 	// Add a source row with NULL delta (via nullable note or CASE) that triggers
@@ -625,5 +619,68 @@ func TestMultiDML_ReturningStar_OnlyEmitsTargetColumns(t *testing.T) {
 	}
 	if id != 1 || name != "apple" || price != 125 || tag != "fruit" {
 		t.Fatalf("RETURNING * row = (%d, %q, %d, %q), want (1, 'apple', 125, 'fruit')", id, name, price, tag)
+	}
+}
+
+func TestMultiDML_ReviewRegressions(t *testing.T) {
+	db, cleanup := openNativeReturningTestDB(t)
+	defer cleanup()
+	createMultiDMLTables(t, db, true)
+
+	// 1. P1 regression: INSERT -> tx.Exec(UPDATE ... FROM) (no RETURNING) -> SELECT
+	// must read updated ENGINE=row value, not stale stagedTemplateJSON.
+	tx, err := db.Begin()
+	if err != nil {
+		t.Fatalf("Begin: %v", err)
+	}
+	if _, err := tx.Exec(`INSERT INTO items (id, name, price, tag) VALUES (9, 'fig', 100, 'new')`); err != nil {
+		_ = tx.Rollback()
+		t.Fatalf("tx INSERT item 9: %v", err)
+	}
+	if _, err := tx.Exec(`INSERT INTO adjustments (id, item_id, delta, note) VALUES (99, 9, 45, 'boost')`); err != nil {
+		_ = tx.Rollback()
+		t.Fatalf("tx INSERT adj 99: %v", err)
+	}
+	if _, err := tx.Exec(`UPDATE items AS i SET price = i.price + a.delta FROM adjustments AS a WHERE i.id = a.item_id AND i.id = 9`); err != nil {
+		_ = tx.Rollback()
+		t.Fatalf("tx Exec UPDATE FROM: %v", err)
+	}
+	var gotPrice int64
+	if err := tx.QueryRow(`SELECT price FROM items WHERE id = 9`).Scan(&gotPrice); err != nil || gotPrice != 145 {
+		_ = tx.Rollback()
+		t.Fatalf("RYOW after tx.Exec UPDATE FROM: price=(%d, %v), want (145, nil)", gotPrice, err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatalf("Commit: %v", err)
+	}
+
+	// 2. P2: LATERAL in UPDATE FROM / DELETE USING fails closed with ErrUnsupportedSQL.
+	if _, err := db.Exec(`UPDATE items AS i SET price = s.v FROM LATERAL (SELECT i.price + 1 AS v) AS s`); !errors.Is(err, tdbsql.ErrUnsupportedSQL) {
+		t.Fatalf("UPDATE FROM LATERAL err = %v, want ErrUnsupportedSQL", err)
+	}
+
+	// 3. P2: DELETE ... USING ... RETURNING * emits only target columns.
+	rows, err := db.Query(`DELETE FROM items AS i USING adjustments AS a WHERE i.id = a.item_id AND i.id = 9 RETURNING *`)
+	if err != nil {
+		t.Fatalf("DELETE USING RETURNING *: %v", err)
+	}
+	defer func() { _ = rows.Close() }()
+	cols, err := rows.Columns()
+	if err != nil {
+		t.Fatalf("Columns(): %v", err)
+	}
+	if fmt.Sprint(cols) != "[id name price tag]" {
+		t.Fatalf("DELETE RETURNING * columns = %v, want [id name price tag]", cols)
+	}
+	if !rows.Next() {
+		t.Fatalf("expected 1 row from DELETE USING RETURNING *")
+	}
+	var id, price int64
+	var name, tag string
+	if err := rows.Scan(&id, &name, &price, &tag); err != nil {
+		t.Fatalf("Scan: %v", err)
+	}
+	if id != 9 || name != "fig" || price != 145 || tag != "new" {
+		t.Fatalf("DELETE RETURNING * row = (%d, %q, %d, %q), want (9, 'fig', 145, 'new')", id, name, price, tag)
 	}
 }
