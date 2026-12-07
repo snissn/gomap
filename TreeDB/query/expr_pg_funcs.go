@@ -4490,24 +4490,26 @@ func applyJSONBNodeModify(cur jsonbNode, path []string, newVal jsonbNode, isInse
 		n := len(cur.elems)
 		if isLast {
 			if isInsert {
-				// jsonb_insert: compute insertion index.
+				// jsonb_insert: compute insertion index without signed integer overflow.
 				var pos int
 				if idx < 0 {
-					pos = n + idx
-					if flagBool { // insert_after
-						pos++
+					if idx < -n {
+						pos = 0
+					} else {
+						pos = n + idx
+						if flagBool { // insert_after
+							pos++
+						}
 					}
 				} else {
-					pos = idx
-					if flagBool { // insert_after
-						pos++
+					if idx >= n {
+						pos = n
+					} else {
+						pos = idx
+						if flagBool { // insert_after
+							pos++
+						}
 					}
-				}
-				if pos < 0 {
-					pos = 0
-				}
-				if pos > n {
-					pos = n
 				}
 				if err := budget.charge(int64(n+1) * nodeSize); err != nil {
 					return jsonbNode{}, err

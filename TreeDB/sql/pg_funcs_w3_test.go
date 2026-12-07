@@ -1648,3 +1648,30 @@ func TestPGWave3_CodexRound20Regressions(t *testing.T) {
 		}
 	}
 }
+
+func TestPGWave3_CodexRound21Regressions(t *testing.T) {
+	mgr, cleanup := openTestManager(t)
+	defer cleanup()
+	db := tdbsql.OpenDB(mgr)
+	defer func() { _ = db.Close() }()
+
+	// Clamp positive/negative jsonb_insert array indexes before applying insert_after
+	// so MaxInt does not overflow to MinInt and prepend (#4823934954).
+	for _, tc := range []struct {
+		sql  string
+		want string
+	}{
+		{`SELECT jsonb_insert('[1,2,3]', '{9223372036854775807}', '9', true)`, `[1,2,3,9]`},
+		{`SELECT jsonb_insert('[1,2,3]', '{9223372036854775807}', '9', false)`, `[1,2,3,9]`},
+		{`SELECT jsonb_insert('[1,2,3]', '{-9223372036854775808}', '9', true)`, `[9,1,2,3]`},
+		{`SELECT jsonb_insert('[1,2,3]', '{-9223372036854775808}', '9', false)`, `[9,1,2,3]`},
+	} {
+		var got string
+		if err := db.QueryRow(tc.sql).Scan(&got); err != nil {
+			t.Fatalf("%s: err: %v", tc.sql, err)
+		}
+		if got != tc.want {
+			t.Fatalf("%s = %q, want %q", tc.sql, got, tc.want)
+		}
+	}
+}
