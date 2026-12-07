@@ -2903,44 +2903,74 @@ func (ce *CompiledExpr) evalPGStringFunc(tuple []Value, meta RowMeta, arena *Byt
 		if targetLen > int64(maxScalarStringBytes) {
 			return Value{}, fmt.Errorf("requested pad length %d exceeds maximum %d bytes", targetLen, maxScalarStringBytes)
 		}
-		srcRunes := []rune(s)
-		if int64(len(srcRunes)) >= targetLen {
-			return scalarStringResult(string(srcRunes[:targetLen]), arena)
+		srcOff := 0
+		srcRuneCount := int64(0)
+		for srcRuneCount < targetLen && srcOff < len(s) {
+			_, sz := utf8.DecodeRuneInString(s[srcOff:])
+			srcOff += sz
+			srcRuneCount++
 		}
-		fillRunes := []rune(fill)
-		if len(fillRunes) == 0 {
+		if srcRuneCount >= targetLen {
+			return scalarStringResult(s[:srcOff], arena)
+		}
+		if len(fill) == 0 {
 			return scalarStringResult(s, arena)
 		}
-		padCount := int(targetLen) - len(srcRunes)
-		// Compute exact output byte size before allocating to enforce 10 MiB cap.
-		fullRepeats := padCount / len(fillRunes)
-		remRunes := padCount % len(fillRunes)
-		remBytes := 0
-		for i := 0; i < remRunes; i++ {
-			remBytes += utf8.RuneLen(fillRunes[i])
+		padCount := targetLen - srcRuneCount
+		fillOff := 0
+		fillRuneCount := int64(0)
+		for fillRuneCount < padCount && fillOff < len(fill) {
+			_, sz := utf8.DecodeRuneInString(fill[fillOff:])
+			fillOff += sz
+			fillRuneCount++
 		}
-		if len(fill) > 0 && fullRepeats > (maxScalarStringBytes-len(s)-remBytes)/len(fill) {
+		var fullRepeats int64
+		var remPrefix string
+		if fillRuneCount >= padCount {
+			remPrefix = fill[:fillOff]
+		} else {
+			fullRepeats = padCount / fillRuneCount
+			remRunes := padCount % fillRuneCount
+			remOff := 0
+			for i := int64(0); i < remRunes && remOff < len(fill); i++ {
+				_, sz := utf8.DecodeRuneInString(fill[remOff:])
+				remOff += sz
+			}
+			remPrefix = fill[:remOff]
+		}
+		// Compute exact output byte size before allocating to enforce 10 MiB cap.
+		baseBytes := len(s) + len(remPrefix)
+		if baseBytes > maxScalarStringBytes {
 			return Value{}, fmt.Errorf("pad result exceeds maximum length of %d bytes", maxScalarStringBytes)
 		}
-		totalBytes := len(s) + fullRepeats*len(fill) + remBytes
-		if totalBytes > maxScalarStringBytes {
-			return Value{}, fmt.Errorf("pad result length %d exceeds maximum %d bytes", totalBytes, maxScalarStringBytes)
+		if fullRepeats > int64(maxScalarStringBytes-baseBytes)/int64(len(fill)) {
+			return Value{}, fmt.Errorf("pad result exceeds maximum length of %d bytes", maxScalarStringBytes)
 		}
-		var b strings.Builder
-		b.Grow(totalBytes)
+		totalBytes := baseBytes + int(fullRepeats)*len(fill)
+		if totalBytes == 0 {
+			return StringBytesValue(nil), nil
+		}
+		var dst []byte
+		if arena != nil {
+			dst, err = arena.Alloc(totalBytes)
+			if err != nil {
+				return Value{}, err
+			}
+		} else {
+			dst = make([]byte, totalBytes)
+		}
+		off := 0
 		if ce.fn == fnRPad {
-			b.WriteString(s)
+			off += copy(dst[off:], s)
 		}
-		for i := 0; i < fullRepeats; i++ {
-			b.WriteString(fill)
+		for i := int64(0); i < fullRepeats; i++ {
+			off += copy(dst[off:], fill)
 		}
-		for i := 0; i < remRunes; i++ {
-			b.WriteRune(fillRunes[i])
-		}
+		off += copy(dst[off:], remPrefix)
 		if ce.fn == fnLPad {
-			b.WriteString(s)
+			off += copy(dst[off:], s)
 		}
-		return scalarStringResult(b.String(), arena)
+		return StringBytesValue(dst[:off]), nil
 
 	case fnRepeat:
 		if len(ce.args) != 2 {
@@ -3005,11 +3035,29 @@ func (ce *CompiledExpr) evalPGStringFunc(tuple []Value, meta RowMeta, arena *Byt
 		if !ok {
 			return NullValue(), nil
 		}
-		runes := []rune(s)
-		for i, j := 0, len(runes)-1; i < j; i, j = i+1, j-1 {
-			runes[i], runes[j] = runes[j], runes[i]
+		if len(s) == 0 {
+			return StringBytesValue(nil), nil
 		}
-		return scalarStringResult(string(runes), arena)
+		if len(s) > maxScalarStringBytes {
+			return Value{}, fmt.Errorf("reverse result length %d exceeds maximum %d bytes", len(s), maxScalarStringBytes)
+		}
+		var dst []byte
+		if arena != nil {
+			dst, err = arena.Alloc(len(s))
+			if err != nil {
+				return Value{}, err
+			}
+		} else {
+			dst = make([]byte, len(s))
+		}
+		outEnd := len(s)
+		for inOff := 0; inOff < len(s); {
+			_, sz := utf8.DecodeRuneInString(s[inOff:])
+			outEnd -= sz
+			copy(dst[outEnd:outEnd+sz], s[inOff:inOff+sz])
+			inOff += sz
+		}
+		return StringBytesValue(dst), nil
 
 	case fnReplace:
 		if len(ce.args) != 3 {

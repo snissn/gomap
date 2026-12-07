@@ -737,3 +737,30 @@ func TestPGScalarFuncs_CodexRound5SessionDBPropagation(t *testing.T) {
 		t.Fatalf("tx Commit: %v", err)
 	}
 }
+
+func TestPGScalarFuncs_CodexRound6PadAndReverseNoRuneSlice(t *testing.T) {
+	mgr, cleanup := openTestManager(t)
+	defer cleanup()
+	db := tdbsql.OpenDB(mgr)
+	defer func() { _ = db.Close() }()
+
+	// P2 4819666954: LPAD/RPAD truncation on large input and large fill string without []rune allocs.
+	large := "hé" + strings.Repeat("a", 500000) + "Ω!"
+	largeFill := "Ωé" + strings.Repeat("z", 500000)
+	var got string
+	if err := db.QueryRow(`SELECT lpad(?, 1, 'x')`, large).Scan(&got); err != nil || got != "h" {
+		t.Fatalf("lpad(large, 1): got (%q, %v), want h", got, err)
+	}
+	if err := db.QueryRow(`SELECT rpad(?, 2, 'x')`, large).Scan(&got); err != nil || got != "hé" {
+		t.Fatalf("rpad(large, 2): got (%q, %v), want hé", got, err)
+	}
+	if err := db.QueryRow(`SELECT lpad('hi', 4, ?)`, largeFill).Scan(&got); err != nil || got != "Ωéhi" {
+		t.Fatalf("lpad(hi, 4, largeFill): got (%q, %v), want Ωéhi", got, err)
+	}
+	if err := db.QueryRow(`SELECT rpad('hi', 4, ?)`, largeFill).Scan(&got); err != nil || got != "hiΩé" {
+		t.Fatalf("rpad(hi, 4, largeFill): got (%q, %v), want hiΩé", got, err)
+	}
+	if err := db.QueryRow(`SELECT reverse('héΩ!')`).Scan(&got); err != nil || got != "!Ωéh" {
+		t.Fatalf("reverse(héΩ!): got (%q, %v), want !Ωéh", got, err)
+	}
+}
