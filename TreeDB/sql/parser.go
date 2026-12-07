@@ -333,6 +333,8 @@ func (p *parser) parseStatement() (Stmt, error) {
 		stmt, err = p.parseExplain()
 	case TokSelect:
 		stmt, err = p.parseSelect()
+	case TokLParen:
+		stmt, err = p.parseParenthesizedSelect(0)
 	case TokInsert:
 		stmt, err = p.parseInsert()
 	case TokUpdate:
@@ -367,7 +369,7 @@ func (p *parser) parseExplain() (Stmt, error) {
 		return nil, err
 	}
 	var opts *ExplainOptions
-	if p.cur.Kind == TokLParen {
+	if p.cur.Kind == TokLParen && p.peekToken().Kind != TokSelect && p.peekToken().Kind != TokWith && p.peekToken().Kind != TokLParen {
 		p.advance()
 		if p.cur.Kind == TokRParen {
 			return nil, fmt.Errorf("%w: EXPLAIN option list cannot be empty", ErrSyntax)
@@ -469,6 +471,8 @@ func (p *parser) parseExplain() (Stmt, error) {
 		sel, err = p.parseSelect()
 	case TokWith:
 		sel, err = p.parseWithSelect()
+	case TokLParen:
+		sel, err = p.parseParenthesizedSelect(0)
 	default:
 		return nil, fmt.Errorf("%w: EXPLAIN only supports SELECT statements", ErrUnsupportedSQL)
 	}
@@ -578,21 +582,99 @@ func (p *parser) parseWithSelect() (*SelectStmt, error) {
 		}
 		p.advance()
 	}
-	sel, err := p.parseSelect()
+	var sel *SelectStmt
+	var err error
+	if p.cur.Kind == TokLParen {
+		sel, err = p.parseParenthesizedSelect(0)
+	} else {
+		sel, err = p.parseSelect()
+	}
 	if err != nil {
 		return nil, err
 	}
-	sel.With = ctes
+	if len(sel.With) > 0 {
+		sel.With = append(ctes, sel.With...)
+	} else {
+		sel.With = ctes
+	}
 	sel.HasExtended = true
 	sel.NumParam = p.maxParamIdx
 	return sel, nil
 }
 
 func (p *parser) parseSubquerySelect() (*SelectStmt, error) {
+	if p.cur.Kind == TokLParen {
+		return p.parseParenthesizedSelect(0)
+	}
 	if p.cur.Kind == TokWith {
 		return p.parseWithSelect()
 	}
 	return p.parseSelect()
+}
+
+const maxParenthesizedSelectDepth = 64
+
+func (p *parser) parseParenthesizedSelect(depth int) (*SelectStmt, error) {
+	if depth >= maxParenthesizedSelectDepth {
+		return nil, fmt.Errorf("%w: parenthesized SELECT nesting depth exceeds %d", ErrSyntax, maxParenthesizedSelectDepth)
+	}
+	if _, err := p.expect(TokLParen); err != nil {
+		return nil, err
+	}
+	var inner *SelectStmt
+	var err error
+	switch p.cur.Kind {
+	case TokSelect:
+		inner, err = p.parseSelect()
+	case TokWith:
+		inner, err = p.parseWithSelect()
+	case TokLParen:
+		inner, err = p.parseParenthesizedSelect(depth + 1)
+	default:
+		return nil, fmt.Errorf("%w: expected SELECT inside parenthesized query at offset %d", ErrSyntax, p.cur.Pos)
+	}
+	if err != nil {
+		return nil, err
+	}
+	if _, err := p.expect(TokRParen); err != nil {
+		return nil, err
+	}
+	orderBy, err := p.parseOrderByClause()
+	if err != nil {
+		return nil, err
+	}
+	limit, offset, err := p.parseLimitOffsetClauses()
+	if err != nil {
+		return nil, err
+	}
+	if len(orderBy) == 0 && limit == nil && offset == nil {
+		return inner, nil
+	}
+	if inner.Limit != nil || inner.Offset != nil || (len(inner.OrderBy) > 0 && len(orderBy) > 0) {
+		return &SelectStmt{
+			Select:      []SelectItem{{Star: true}},
+			From:        TableRef{Subquery: inner, Alias: "__paren_subq"},
+			OrderBy:     orderBy,
+			Limit:       limit,
+			Offset:      offset,
+			HasExtended: true,
+			NumParam:    p.maxParamIdx,
+		}, nil
+	}
+	if len(orderBy) > 0 {
+		inner.OrderBy = orderBy
+	}
+	if limit != nil {
+		inner.Limit = limit
+	}
+	if offset != nil {
+		inner.Offset = offset
+	}
+	if !inner.HasExtended {
+		inner.HasExtended = selectExprsNeedExtended(inner)
+	}
+	inner.NumParam = p.maxParamIdx
+	return inner, nil
 }
 
 // parseTableName parses an optional schema-qualified table or view name
@@ -635,7 +717,7 @@ func (p *parser) parseCrossJoinTarget() (*JoinClause, error) {
 	}
 	if p.cur.Kind == TokLParen {
 		p.advance()
-		if p.cur.Kind != TokSelect && p.cur.Kind != TokWith {
+		if p.cur.Kind != TokSelect && p.cur.Kind != TokWith && p.cur.Kind != TokLParen {
 			return nil, fmt.Errorf("%w: parenthesized FROM source is not supported", ErrUnsupportedSQL)
 		}
 		sub, err := p.parseSubquerySelect()
@@ -721,7 +803,7 @@ func (p *parser) parseSelect() (*SelectStmt, error) {
 		p.advance()
 		if p.cur.Kind == TokLParen {
 			p.advance()
-			if p.cur.Kind != TokSelect && p.cur.Kind != TokWith {
+			if p.cur.Kind != TokSelect && p.cur.Kind != TokWith && p.cur.Kind != TokLParen {
 				return nil, fmt.Errorf("%w: parenthesized FROM source is not supported", ErrUnsupportedSQL)
 			}
 			sub, err := p.parseSubquerySelect()
@@ -901,69 +983,19 @@ afterFrom:
 	}
 
 	// ORDER BY
-	if p.cur.Kind == TokOrder {
-		p.advance()
-		if _, err := p.expect(TokBy); err != nil {
-			return nil, err
-		}
-		for {
-			e, err := p.parseExpr()
-			if err != nil {
-				return nil, err
-			}
-			item := OrderByItem{Expr: e}
-			if p.cur.Kind == TokAsc {
-				p.advance()
-			} else if p.cur.Kind == TokDesc {
-				item.Desc = true
-				p.advance()
-			}
-			if p.cur.Kind == TokNulls {
-				p.advance()
-				item.HasNullsOrder = true
-				switch p.cur.Kind {
-				case TokFirst:
-					item.NullsLast = false
-					p.advance()
-				case TokLast:
-					item.NullsLast = true
-					p.advance()
-				default:
-					return nil, fmt.Errorf("%w: expected FIRST or LAST after NULLS at offset %d", ErrSyntax, p.cur.Pos)
-				}
-			}
-			stmt.OrderBy = append(stmt.OrderBy, item)
-			if p.cur.Kind != TokComma {
-				break
-			}
-			p.advance()
-		}
+	orderBy, err := p.parseOrderByClause()
+	if err != nil {
+		return nil, err
 	}
+	stmt.OrderBy = orderBy
 
 	// LIMIT / OFFSET (allow either order, at most one of each)
-	for p.cur.Kind == TokLimit || p.cur.Kind == TokOffset {
-		if p.cur.Kind == TokLimit {
-			if stmt.Limit != nil {
-				return nil, fmt.Errorf("%w: duplicate LIMIT clause at offset %d", ErrSyntax, p.cur.Pos)
-			}
-			p.advance()
-			e, err := p.parsePrimary()
-			if err != nil {
-				return nil, err
-			}
-			stmt.Limit = e
-		} else {
-			if stmt.Offset != nil {
-				return nil, fmt.Errorf("%w: duplicate OFFSET clause at offset %d", ErrSyntax, p.cur.Pos)
-			}
-			p.advance()
-			e, err := p.parsePrimary()
-			if err != nil {
-				return nil, err
-			}
-			stmt.Offset = e
-		}
+	limit, offset, err := p.parseLimitOffsetClauses()
+	if err != nil {
+		return nil, err
 	}
+	stmt.Limit = limit
+	stmt.Offset = offset
 
 	if stmt.Where != nil && exprContainsWindow(stmt.Where) {
 		return nil, fmt.Errorf("%w: window functions are not allowed in WHERE", ErrUnsupportedSQL)
@@ -982,6 +1014,77 @@ afterFrom:
 
 	stmt.NumParam = p.maxParamIdx
 	return stmt, nil
+}
+
+func (p *parser) parseOrderByClause() ([]OrderByItem, error) {
+	if p.cur.Kind != TokOrder {
+		return nil, nil
+	}
+	p.advance()
+	if _, err := p.expect(TokBy); err != nil {
+		return nil, err
+	}
+	var items []OrderByItem
+	for {
+		e, err := p.parseExpr()
+		if err != nil {
+			return nil, err
+		}
+		item := OrderByItem{Expr: e}
+		if p.cur.Kind == TokAsc {
+			p.advance()
+		} else if p.cur.Kind == TokDesc {
+			item.Desc = true
+			p.advance()
+		}
+		if p.cur.Kind == TokNulls {
+			p.advance()
+			item.HasNullsOrder = true
+			switch p.cur.Kind {
+			case TokFirst:
+				item.NullsLast = false
+				p.advance()
+			case TokLast:
+				item.NullsLast = true
+				p.advance()
+			default:
+				return nil, fmt.Errorf("%w: expected FIRST or LAST after NULLS at offset %d", ErrSyntax, p.cur.Pos)
+			}
+		}
+		items = append(items, item)
+		if p.cur.Kind != TokComma {
+			break
+		}
+		p.advance()
+	}
+	return items, nil
+}
+
+func (p *parser) parseLimitOffsetClauses() (limit Expr, offset Expr, err error) {
+	for p.cur.Kind == TokLimit || p.cur.Kind == TokOffset {
+		if p.cur.Kind == TokLimit {
+			if limit != nil {
+				return nil, nil, fmt.Errorf("%w: duplicate LIMIT clause at offset %d", ErrSyntax, p.cur.Pos)
+			}
+			p.advance()
+			e, err := p.parsePrimary()
+			if err != nil {
+				return nil, nil, err
+			}
+			limit = e
+		} else {
+			if offset != nil {
+				return nil, nil, fmt.Errorf("%w: duplicate OFFSET clause at offset %d", ErrSyntax, p.cur.Pos)
+			}
+			p.advance()
+			e, err := p.parsePrimary()
+			if err != nil {
+				return nil, nil, err
+			}
+			offset = e
+		}
+	}
+	return limit, offset, nil
 }
 
 func (p *parser) parseUnnest() (*UnnestClause, error) {
@@ -1341,7 +1444,7 @@ func (p *parser) parseExists(negated bool) (Expr, error) {
 }
 
 func (p *parser) parseComparison() (Expr, error) {
-	left, err := p.parseConcat()
+	left, err := p.parseGenericOp()
 	if err != nil {
 		return nil, err
 	}
@@ -1364,7 +1467,7 @@ func (p *parser) parseComparison() (Expr, error) {
 			op = query.OpGte
 		}
 		p.advance()
-		right, err := p.parseConcat()
+		right, err := p.parseGenericOp()
 		if err != nil {
 			return nil, err
 		}
@@ -1382,7 +1485,7 @@ func (p *parser) parseComparison() (Expr, error) {
 			if _, err := p.expect(TokFrom); err != nil {
 				return nil, err
 			}
-			right, err := p.parseConcat()
+			right, err := p.parseGenericOp()
 			if err != nil {
 				return nil, err
 			}
@@ -1449,14 +1552,14 @@ func (p *parser) parsePostfixPredicate(left Expr, negated bool) (Expr, error) {
 
 	case TokBetween:
 		p.advance()
-		low, err := p.parseConcat()
+		low, err := p.parseGenericOp()
 		if err != nil {
 			return nil, err
 		}
 		if _, err := p.expect(TokAnd); err != nil {
 			return nil, err
 		}
-		high, err := p.parseConcat()
+		high, err := p.parseGenericOp()
 		if err != nil {
 			return nil, err
 		}
@@ -1465,7 +1568,7 @@ func (p *parser) parsePostfixPredicate(left Expr, negated bool) (Expr, error) {
 	case TokLike, TokILike:
 		ci := p.cur.Kind == TokILike
 		p.advance()
-		pat, err := p.parseConcat()
+		pat, err := p.parseGenericOp()
 		if err != nil {
 			return nil, err
 		}
@@ -1476,22 +1579,47 @@ func (p *parser) parsePostfixPredicate(left Expr, negated bool) (Expr, error) {
 	}
 }
 
-// parseConcat parses PostgreSQL `||` concatenation at lower precedence than
-// additive/multiplicative arithmetic (`'a' || 1 + 2` == `'a' || (1 + 2)`).
-// Uses native query.OpConcat so NULL propagates per PostgreSQL semantics and
-// chained `||` parsing/lowering stays O(N) with zero operand duplication.
-func (p *parser) parseConcat() (Expr, error) {
+// parseGenericOp parses PostgreSQL's left-associative "(any other operator)"
+// precedence tier below +/- and above BETWEEN/IN/LIKE and comparisons:
+// bitwise (&, |, #, <<, >>), concat (||), and POSIX regex (~, ~*, !~, !~*).
+func (p *parser) parseGenericOp() (Expr, error) {
 	left, err := p.parseAdditive()
 	if err != nil {
 		return nil, err
 	}
-	for p.cur.Kind == TokConcat {
+	for p.cur.Kind == TokAmp || p.cur.Kind == TokPipe || p.cur.Kind == TokHash ||
+		p.cur.Kind == TokLShift || p.cur.Kind == TokRShift || p.cur.Kind == TokConcat ||
+		p.cur.Kind == TokTilde || p.cur.Kind == TokTildeStar ||
+		p.cur.Kind == TokBangTilde || p.cur.Kind == TokBangTildeStar {
+		var op query.BinaryOp
+		switch p.cur.Kind {
+		case TokAmp:
+			op = query.OpBitAnd
+		case TokPipe:
+			op = query.OpBitOr
+		case TokHash:
+			op = query.OpBitXor
+		case TokLShift:
+			op = query.OpBitShiftLeft
+		case TokRShift:
+			op = query.OpBitShiftRight
+		case TokConcat:
+			op = query.OpConcat
+		case TokTilde:
+			op = query.OpRegexMatch
+		case TokTildeStar:
+			op = query.OpRegexIMatch
+		case TokBangTilde:
+			op = query.OpRegexNotMatch
+		case TokBangTildeStar:
+			op = query.OpRegexNotIMatch
+		}
 		p.advance()
 		right, err := p.parseAdditive()
 		if err != nil {
 			return nil, err
 		}
-		left = &BinaryExpr{Op: query.OpConcat, Left: left, Right: right}
+		left = &BinaryExpr{Op: op, Left: left, Right: right}
 	}
 	return left, nil
 }
@@ -1517,7 +1645,7 @@ func (p *parser) parseAdditive() (Expr, error) {
 }
 
 func (p *parser) parseMultiplicative() (Expr, error) {
-	left, err := p.parseUnary()
+	left, err := p.parsePower()
 	if err != nil {
 		return nil, err
 	}
@@ -1532,7 +1660,7 @@ func (p *parser) parseMultiplicative() (Expr, error) {
 			op = query.OpMod
 		}
 		p.advance()
-		right, err := p.parseUnary()
+		right, err := p.parsePower()
 		if err != nil {
 			return nil, err
 		}
@@ -1541,7 +1669,33 @@ func (p *parser) parseMultiplicative() (Expr, error) {
 	return left, nil
 }
 
+func (p *parser) parsePower() (Expr, error) {
+	left, err := p.parseUnary()
+	if err != nil {
+		return nil, err
+	}
+	for p.cur.Kind == TokCaret {
+		p.advance()
+		right, err := p.parseUnary()
+		if err != nil {
+			return nil, err
+		}
+		left = &BinaryExpr{Op: query.OpPow, Left: left, Right: right}
+	}
+	return left, nil
+}
+
 func (p *parser) parseUnary() (Expr, error) {
+	if p.cur.Kind == TokTilde {
+		p.advance()
+		// Prefix bitwise NOT (~) belongs to PostgreSQL's generic-operator tier
+		// below arithmetic (+, -, *, /, %, ^), so ~1 + 2 parses as ~(1 + 2).
+		child, err := p.parseAdditive()
+		if err != nil {
+			return nil, err
+		}
+		return &UnaryExpr{Op: query.OpBitNot, Child: child}, nil
+	}
 	if p.cur.Kind == TokMinus {
 		p.advance()
 		if p.cur.Kind == TokInt && p.cur.Raw == "9223372036854775808" {

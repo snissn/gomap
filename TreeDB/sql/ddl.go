@@ -2183,6 +2183,24 @@ func lookupView(ctx context.Context, mgr *collections.CollectionManager, name st
 	return rec.SQL, true, nil
 }
 
+// LookupViewSelect looks up a persisted SQL view by name and returns its parsed
+// SELECT statement if present.
+func LookupViewSelect(ctx context.Context, mgr *collections.CollectionManager, name string) (*SelectStmt, bool, error) {
+	viewSQL, ok, err := lookupView(ctx, mgr, name)
+	if err != nil || !ok {
+		return nil, false, err
+	}
+	parsed, err := Parse(viewSQL)
+	if err != nil {
+		return nil, false, err
+	}
+	sel, ok := parsed.(*SelectStmt)
+	if !ok {
+		return nil, false, nil
+	}
+	return sel, true, nil
+}
+
 // ExecCreateView executes CREATE [OR REPLACE] VIEW name AS SELECT ...
 func ExecCreateView(ctx context.Context, mgr *collections.CollectionManager, stmt *CreateViewStmt) error {
 	if err := ctx.Err(); err != nil {

@@ -23,28 +23,38 @@ const (
 	TokParamN // $1, $2, ...
 
 	// Punctuation & operators
-	TokLParen      // (
-	TokRParen      // )
-	TokLBracket    // [
-	TokRBracket    // ]
-	TokComma       // ,
-	TokDot         // .
-	TokSemicolon   // ;
-	TokPlus        // +
-	TokMinus       // -
-	TokStar        // *
-	TokSlash       // /
-	TokPercent     // %
-	TokEq          // =
-	TokNeq         // != or <>
-	TokLt          // <
-	TokLte         // <=
-	TokGt          // >
-	TokGte         // >=
-	TokArrow       // ->
-	TokDoubleArrow // ->>
-	TokDoubleColon // ::
-	TokConcat      // ||
+	TokLParen        // (
+	TokRParen        // )
+	TokLBracket      // [
+	TokRBracket      // ]
+	TokComma         // ,
+	TokDot           // .
+	TokSemicolon     // ;
+	TokPlus          // +
+	TokMinus         // -
+	TokStar          // *
+	TokSlash         // /
+	TokPercent       // %
+	TokEq            // =
+	TokNeq           // != or <>
+	TokLt            // <
+	TokLte           // <=
+	TokGt            // >
+	TokGte           // >=
+	TokArrow         // ->
+	TokDoubleArrow   // ->>
+	TokDoubleColon   // ::
+	TokConcat        // ||
+	TokAmp           // &
+	TokPipe          // |
+	TokHash          // #
+	TokTilde         // ~
+	TokTildeStar     // ~*
+	TokBangTilde     // !~
+	TokBangTildeStar // !~*
+	TokLShift        // <<
+	TokRShift        // >>
+	TokCaret         // ^
 
 	// Keywords
 	TokSelect
@@ -333,19 +343,39 @@ func (l *Lexer) Next() Token {
 			l.pos++
 			return Token{Kind: TokNeq, Raw: s[start:l.pos], Pos: start}
 		}
+		if l.pos < n && s[l.pos] == '~' {
+			l.pos++
+			if l.pos < n && s[l.pos] == '*' {
+				l.pos++
+				return Token{Kind: TokBangTildeStar, Raw: s[start:l.pos], Pos: start}
+			}
+			return Token{Kind: TokBangTilde, Raw: s[start:l.pos], Pos: start}
+		}
 		return Token{Kind: TokError, Raw: "unexpected character '!'", Pos: start}
+	case '&':
+		return Token{Kind: TokAmp, Raw: s[start:l.pos], Pos: start}
+	case '|':
+		if l.pos < n && s[l.pos] == '|' {
+			l.pos++
+			return Token{Kind: TokConcat, Raw: s[start:l.pos], Pos: start}
+		}
+		return Token{Kind: TokPipe, Raw: s[start:l.pos], Pos: start}
+	case '#':
+		return Token{Kind: TokHash, Raw: s[start:l.pos], Pos: start}
+	case '^':
+		return Token{Kind: TokCaret, Raw: s[start:l.pos], Pos: start}
+	case '~':
+		if l.pos < n && s[l.pos] == '*' {
+			l.pos++
+			return Token{Kind: TokTildeStar, Raw: s[start:l.pos], Pos: start}
+		}
+		return Token{Kind: TokTilde, Raw: s[start:l.pos], Pos: start}
 	case ':':
 		if l.pos < n && s[l.pos] == ':' {
 			l.pos++
 			return Token{Kind: TokDoubleColon, Raw: s[start:l.pos], Pos: start}
 		}
 		return Token{Kind: TokError, Raw: "unexpected character ':'", Pos: start}
-	case '|':
-		if l.pos < n && s[l.pos] == '|' {
-			l.pos++
-			return Token{Kind: TokConcat, Raw: s[start:l.pos], Pos: start}
-		}
-		return Token{Kind: TokError, Raw: "unexpected character '|'", Pos: start}
 	case '<':
 		if l.pos < n && s[l.pos] == '=' {
 			l.pos++
@@ -355,11 +385,19 @@ func (l *Lexer) Next() Token {
 			l.pos++
 			return Token{Kind: TokNeq, Raw: s[start:l.pos], Pos: start}
 		}
+		if l.pos < n && s[l.pos] == '<' {
+			l.pos++
+			return Token{Kind: TokLShift, Raw: s[start:l.pos], Pos: start}
+		}
 		return Token{Kind: TokLt, Raw: s[start:l.pos], Pos: start}
 	case '>':
 		if l.pos < n && s[l.pos] == '=' {
 			l.pos++
 			return Token{Kind: TokGte, Raw: s[start:l.pos], Pos: start}
+		}
+		if l.pos < n && s[l.pos] == '>' {
+			l.pos++
+			return Token{Kind: TokRShift, Raw: s[start:l.pos], Pos: start}
 		}
 		return Token{Kind: TokGt, Raw: s[start:l.pos], Pos: start}
 	default:
