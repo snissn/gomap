@@ -34,6 +34,7 @@ type config struct {
 	dir          string
 	table        string
 	rows         int
+	vecRows      int
 	iterations   int
 	reps         int
 	payloadBytes int
@@ -61,6 +62,7 @@ func parseFlags(args []string) config {
 	fs.StringVar(&cfg.dir, "dir", "", "TreeDB data directory (default: temporary directory removed on exit)")
 	fs.StringVar(&cfg.table, "table", "native_t", "table name to create and benchmark")
 	fs.IntVar(&cfg.rows, "rows", 64000, "number of rows to seed")
+	fs.IntVar(&cfg.vecRows, "vec-rows", 50000, "number of 128d vectors to seed in --multi-engine mode")
 	fs.IntVar(&cfg.iterations, "iterations", 1000, "base timed iterations per client per rep")
 	fs.IntVar(&cfg.reps, "reps", 3, "number of benchmark repetitions")
 	fs.IntVar(&cfg.payloadBytes, "payload-bytes", 128, "payload size in bytes (must be >= 9)")

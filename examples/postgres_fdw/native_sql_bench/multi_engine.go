@@ -159,8 +159,11 @@ func runMultiEngineShowcase(ctx context.Context, cfg config, out io.Writer) erro
 		return err
 	}
 
-	// --- 2. ENGINE = vector (4,000 x 128d cosine ANN via pure SQL VECTOR_DISTANCE) ---
-	const vecRows = 4000
+	// --- 2. ENGINE = vector (cfg.vecRows x 128d cosine ANN via pure SQL VECTOR_DISTANCE + REINDEX TABLE) ---
+	vecRows := cfg.vecRows
+	if vecRows <= 0 {
+		vecRows = 50000
+	}
 	const vecDim = 128
 	if _, err := db.ExecContext(ctx, `CREATE TABLE vec_items (cat BIGINT NOT NULL, emb VECTOR(128) NOT NULL) ENGINE = vector WITH (vector_field = 'emb', vector_dim = 128, metric = 'cosine')`); err != nil {
 		return fmt.Errorf("create vec_items: %w", err)
@@ -181,6 +184,8 @@ func runMultiEngineShowcase(ctx context.Context, cfg config, out io.Writer) erro
 		return v
 	}
 
+	allVecs := make([][]float32, vecRows)
+
 	tv0 := time.Now()
 	const vecBatch = 500
 	for base := 0; base < vecRows; base += vecBatch {
@@ -193,8 +198,10 @@ func runMultiEngineShowcase(ctx context.Context, cfg config, out io.Writer) erro
 				sb.WriteByte(',')
 			}
 			id := base + i
+			v := makeUnitVec(int64(id + 1))
+			allVecs[id] = v
 			sb.WriteString("(?, ?, ?)")
-			args = append(args, fmt.Sprintf("v%06d", id), int64(id%10), makeUnitVec(int64(id+1)))
+			args = append(args, fmt.Sprintf("v%06d", id), int64(id%10), v)
 		}
 		if _, err := db.ExecContext(ctx, sb.String(), args...); err != nil {
 			return fmt.Errorf("seed vec_items batch %d: %w", base, err)
@@ -202,10 +209,19 @@ func runMultiEngineShowcase(ctx context.Context, cfg config, out io.Writer) erro
 	}
 	vecLoadSec := time.Since(tv0).Seconds()
 
+	tr0 := time.Now()
+	if _, err := db.ExecContext(ctx, `REINDEX TABLE vec_items`); err != nil {
+		return fmt.Errorf("reindex vec_items: %w", err)
+	}
+	reindexSec := time.Since(tr0).Seconds()
+
 	qVec := makeUnitVec(123456)
 	var vecEngine, vecRoute, vecIdxs, vecPreds, vecNotes string
 	if err := db.QueryRowContext(ctx, `EXPLAIN SELECT _id, VECTOR_DISTANCE(emb, ?) AS dist FROM vec_items ORDER BY dist ASC LIMIT 10`, qVec).Scan(&vecEngine, &vecRoute, &vecIdxs, &vecPreds, &vecNotes); err != nil {
 		return fmt.Errorf("explain vec ann: %w", err)
+	}
+	if vecRoute != "vector_filtered_ann" {
+		return fmt.Errorf("vec ann route = %q, want %q", vecRoute, "vector_filtered_ann")
 	}
 
 	vecStmt, err := db.PrepareContext(ctx, `SELECT _id, VECTOR_DISTANCE(emb, ?) AS dist FROM vec_items ORDER BY dist ASC LIMIT 10`)
@@ -213,8 +229,25 @@ func runMultiEngineShowcase(ctx context.Context, cfg config, out io.Writer) erro
 		return fmt.Errorf("prepare vec ann: %w", err)
 	}
 	defer func() { _ = vecStmt.Close() }()
-	const vecIters = 100
+
+	// Warmup 5 ANN queries.
+	for i := 0; i < 5; i++ {
+		rows, err := vecStmt.QueryContext(ctx, makeUnitVec(int64(800000+i)))
+		if err != nil {
+			return fmt.Errorf("vec ann warmup %d: %w", i, err)
+		}
+		for rows.Next() {
+		}
+		_ = rows.Close()
+	}
+
+	const (
+		vecIters     = 100
+		recallSample = 5
+		topK         = 10
+	)
 	vecLats := make([]float64, 0, vecIters)
+	recallSum := 0.0
 	for i := 0; i < vecIters; i++ {
 		qv := makeUnitVec(int64(900000 + i))
 		st := time.Now()
@@ -222,7 +255,7 @@ func runMultiEngineShowcase(ctx context.Context, cfg config, out io.Writer) erro
 		if err != nil {
 			return fmt.Errorf("vec ann iter %d: %w", i, err)
 		}
-		cnt := 0
+		gotIDs := make([]string, 0, topK)
 		for rows.Next() {
 			var id string
 			var dist float64
@@ -230,33 +263,70 @@ func runMultiEngineShowcase(ctx context.Context, cfg config, out io.Writer) erro
 				_ = rows.Close()
 				return err
 			}
-			cnt++
+			gotIDs = append(gotIDs, id)
 		}
 		rowErr := rows.Err()
 		_ = rows.Close()
 		if rowErr != nil {
 			return fmt.Errorf("vec ann iter %d rows: %w", i, rowErr)
 		}
-		if cnt != 10 {
-			return fmt.Errorf("vec ann returned %d rows, want 10", cnt)
+		if len(gotIDs) != topK {
+			return fmt.Errorf("vec ann returned %d rows, want %d", len(gotIDs), topK)
 		}
 		vecLats = append(vecLats, float64(time.Since(st).Microseconds())/1000.0)
+		if i < recallSample {
+			recallSum += exactCosineRecallAtK(allVecs, qv, gotIDs, topK)
+		}
 	}
 	sort.Float64s(vecLats)
 
 	if err := emit.emit(map[string]any{
-		"op":          "multi_engine_vector",
-		"engine":      vecEngine,
-		"ann_route":   vecRoute,
-		"rows":        vecRows,
-		"dim":         vecDim,
-		"load_rows_s": int64(float64(vecRows) / vecLoadSec),
-		"ann_p50_ms":  round1(vecLats[len(vecLats)/2]),
-		"ann_p95_ms":  round1(vecLats[(len(vecLats)*95)/100]),
+		"op":           "multi_engine_vector",
+		"engine":       vecEngine,
+		"ann_route":    vecRoute,
+		"rows":         vecRows,
+		"dim":          vecDim,
+		"load_rows_s":  int64(float64(vecRows) / vecLoadSec),
+		"reindex_sec":  math.Round(reindexSec*100) / 100,
+		"ann_p50_ms":   round1(vecLats[len(vecLats)/2]),
+		"ann_p95_ms":   round1(vecLats[(len(vecLats)*95)/100]),
+		"recall_at_10": math.Round((recallSum/float64(recallSample))*1000) / 1000,
 	}); err != nil {
 		return err
 	}
 	return nil
+}
+
+func exactCosineRecallAtK(allVecs [][]float32, qv []float32, gotIDs []string, k int) float64 {
+	type scored struct {
+		idx  int
+		dist float64
+	}
+	scores := make([]scored, len(allVecs))
+	for i, v := range allVecs {
+		var dot float64
+		for d := range v {
+			dot += float64(v[d]) * float64(qv[d])
+		}
+		scores[i] = scored{idx: i, dist: 1.0 - dot}
+	}
+	sort.Slice(scores, func(i, j int) bool {
+		if scores[i].dist != scores[j].dist {
+			return scores[i].dist < scores[j].dist
+		}
+		return scores[i].idx < scores[j].idx
+	})
+	exact := make(map[string]struct{}, k)
+	for i := 0; i < k && i < len(scores); i++ {
+		exact[fmt.Sprintf("v%06d", scores[i].idx)] = struct{}{}
+	}
+	hits := 0
+	for _, id := range gotIDs {
+		if _, ok := exact[id]; ok {
+			hits++
+		}
+	}
+	return float64(hits) / float64(k)
 }
 
 func drainGroupBy(ctx context.Context, db *stdsql.DB, wantGroups int) error {

@@ -795,6 +795,9 @@ func execCreateTableWithCreatedLocked(ctx context.Context, mgr *collections.Coll
 				return collections.ColumnStoreColumn{}, fmt.Errorf("treedb/sql: VECTOR column %q requires positive dimension (e.g. VECTOR(128)) or WITH (vector_dim = N)", col.Name)
 			}
 			out.VectorDims = dim
+			if !col.Nullable {
+				out.Owner = collections.TypedStorageOwnerColumnPart
+			}
 		}
 		return out, nil
 	}
@@ -4476,4 +4479,103 @@ func ExecDropView(ctx context.Context, mgr *collections.CollectionManager, stmt 
 		return fmt.Errorf("treedb/sql: view %q does not exist", stmt.Name)
 	}
 	return nil
+}
+
+func rebuildVectorIndexWithRetry(ctx context.Context, col *collections.Collection, indexName string) error {
+	const maxRebuildAttempts = 3
+	var rberr error
+	for attempt := 0; attempt < maxRebuildAttempts; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := col.Flush(); err != nil {
+			return err
+		}
+		_, rberr = col.RebuildVectorIndex(indexName)
+		if rberr == nil {
+			return nil
+		}
+		if !strings.Contains(rberr.Error(), "diff=manifest_progress") &&
+			!errors.Is(rberr, collections.ErrConcurrentMutation) {
+			return rberr
+		}
+	}
+	return rberr
+}
+
+// ExecReindex executes REINDEX TABLE name or REINDEX INDEX name ON table.
+// It flushes buffered writes/typed columns and rebuilds matching vector indexes
+// (reclaiming stale column asset segments after rebuild).
+func ExecReindex(ctx context.Context, mgr *collections.CollectionManager, stmt *ReindexStmt) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if mgr == nil {
+		return errors.New("treedb/sql: nil CollectionManager")
+	}
+	if stmt == nil {
+		return fmt.Errorf("%w: nil REINDEX statement", ErrSyntax)
+	}
+	if err := collections.ValidateCollectionName(stmt.Table); err != nil {
+		return err
+	}
+	if isReservedInternalCollection(stmt.Table) {
+		return fmt.Errorf("treedb/sql: table name %q is reserved", stmt.Table)
+	}
+	kind := strings.ToUpper(strings.TrimSpace(stmt.Kind))
+	if kind != "TABLE" && kind != "INDEX" {
+		return fmt.Errorf("%w: unsupported REINDEX kind %q", ErrUnsupportedSQL, stmt.Kind)
+	}
+	if kind == "INDEX" && strings.TrimSpace(stmt.Name) == "" {
+		return fmt.Errorf("%w: REINDEX INDEX requires an index name", ErrSyntax)
+	}
+
+	unlock, err := acquireTableWriteLock(ctx, mgr, stmt.Table)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+
+	col, err := mgr.OpenCollection(stmt.Table)
+	if err != nil {
+		return err
+	}
+	meta := col.Meta()
+
+	if kind == "TABLE" {
+		if err := col.Flush(); err != nil {
+			return err
+		}
+		for _, vi := range meta.VectorIndexes {
+			if err := rebuildVectorIndexWithRetry(ctx, col, vi.Name); err != nil {
+				return fmt.Errorf("treedb/sql: REINDEX TABLE %q vector index %q: %w", stmt.Table, vi.Name, err)
+			}
+		}
+		if len(meta.VectorIndexes) > 0 {
+			_, _ = col.ColumnAssetGC(ctx, collections.ColumnAssetGCOptions{})
+		}
+		return nil
+	}
+
+	// kind == "INDEX"
+	for _, vi := range meta.VectorIndexes {
+		if vi.Name == stmt.Name {
+			if err := rebuildVectorIndexWithRetry(ctx, col, vi.Name); err != nil {
+				return fmt.Errorf("treedb/sql: REINDEX INDEX %q ON %q: %w", stmt.Name, stmt.Table, err)
+			}
+			_, _ = col.ColumnAssetGC(ctx, collections.ColumnAssetGCOptions{})
+			return nil
+		}
+	}
+	for _, idx := range meta.Indexes {
+		if idx.Name == stmt.Name {
+			return col.Flush()
+		}
+	}
+	for _, ti := range meta.TextIndexes {
+		if ti.Name == stmt.Name {
+			return col.Flush()
+		}
+	}
+	return fmt.Errorf("treedb/sql: index %q does not exist on table %q", stmt.Name, stmt.Table)
 }

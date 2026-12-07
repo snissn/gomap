@@ -1006,6 +1006,12 @@ func (c *sqlConn) execDMLAST(ctx context.Context, stmt Stmt, args []driver.Named
 		}
 		return driver.RowsAffected(0), nil
 
+	case *ReindexStmt:
+		if err := ExecReindex(ctx, c.connector.mgr, s); err != nil {
+			return nil, err
+		}
+		return driver.RowsAffected(0), nil
+
 	case *TruncateTableStmt:
 		if err := ExecTruncateTable(ctx, c.connector.mgr, s); err != nil {
 			return nil, err
@@ -1064,7 +1070,7 @@ func stmtNumParams(ast Stmt) int {
 		return n.NumParam
 	case *CreateTableStmt:
 		return n.NumParam
-	case *DropTableStmt, *CreateIndexStmt, *DropIndexStmt,
+	case *DropTableStmt, *CreateIndexStmt, *DropIndexStmt, *ReindexStmt,
 		*TruncateTableStmt, *AlterTableAddColumnStmt, *CreateViewStmt, *DropViewStmt, *ShowTablesStmt:
 		return 0
 	default:

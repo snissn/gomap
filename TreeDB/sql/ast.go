@@ -281,6 +281,15 @@ type DropIndexStmt struct {
 
 func (*DropIndexStmt) stmtNode() {}
 
+// ReindexStmt represents REINDEX TABLE table or REINDEX INDEX name ON table.
+type ReindexStmt struct {
+	Kind  string // "TABLE" or "INDEX"
+	Name  string // index name when Kind == "INDEX"
+	Table string
+}
+
+func (*ReindexStmt) stmtNode() {}
+
 // TruncateTableStmt represents TRUNCATE [TABLE] table.
 type TruncateTableStmt struct {
 	Table string
