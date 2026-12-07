@@ -9,6 +9,7 @@ import (
 	"math/big"
 	"math/bits"
 	"regexp"
+	"regexp/syntax"
 	"strconv"
 	"strings"
 	"sync"
@@ -2049,7 +2050,7 @@ func pgParseDateTime(s, fmtStr string) (time.Time, error) {
 			for k := si - start; k < 3; k++ {
 				v *= 10
 			}
-			nsec = v * 1_000_000
+			nsec += v * 1_000_000
 			fi += 2
 		case hasPrefixFold(rest, "US"):
 			skipSpaces()
@@ -2064,7 +2065,7 @@ func pgParseDateTime(s, fmtStr string) (time.Time, error) {
 			for k := si - start; k < 6; k++ {
 				v *= 10
 			}
-			nsec = v * 1_000
+			nsec += v * 1_000
 			fi += 2
 		case hasPrefixFold(rest, "A.M.") || hasPrefixFold(rest, "P.M."):
 			skipSpaces()
@@ -2095,10 +2096,21 @@ func pgParseDateTime(s, fmtStr string) (time.Time, error) {
 			}
 			fi += 2
 		default:
-			// Match literal separator / whitespace.
-			if fmtStr[fi] == ' ' || fmtStr[fi] == '\t' {
+			// Match literal separator / whitespace. Outside FX mode, a non-alphanumeric
+			// template separator matches any single non-alphanumeric input separator.
+			c := fmtStr[fi]
+			if c == ' ' || c == '\t' {
 				skipSpaces()
-			} else if si < len(s) && s[si] == fmtStr[fi] {
+			} else if !isASCIIAlphaNum(c) {
+				skipSpaces()
+				if si < len(s) && !isASCIIAlphaNum(s[si]) {
+					_, ssz := utf8.DecodeRuneInString(s[si:])
+					if ssz <= 0 {
+						ssz = 1
+					}
+					si += ssz
+				}
+			} else if si < len(s) && s[si] == c {
 				si++
 			}
 			fi++
@@ -2131,6 +2143,10 @@ func pgParseDateTime(s, fmtStr string) (time.Time, error) {
 		return time.Time{}, fmt.Errorf("date/time field value out of range: %04d-%02d-%02d", year, month, day)
 	}
 	return res, nil
+}
+
+func isASCIIAlphaNum(c byte) bool {
+	return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
 }
 
 func (ce *CompiledExpr) evalToNumber(tuple []Value, meta RowMeta, arena *ByteArena, semantics NullSemantics) (Value, error) {
@@ -2342,9 +2358,46 @@ var pgLongestRegexpCache struct {
 	m  map[string]cachedRegexp
 }
 
-// compileCachedLongestRegexp compiles pat with POSIX/PostgreSQL leftmost-longest
-// match semantics (re.Longest()) before caching so shared regex objects remain
-// immutable and goroutine-safe.
+// pgRegexpIsGreedy reports whether pat uses greedy (longest-match) whole-RE
+// selection under PostgreSQL's POSIX matching rules: an alternation (|) is
+// always greedy; otherwise greediness follows the first quantified atom.
+func pgRegexpIsGreedy(pat string) bool {
+	ast, err := syntax.Parse(pat, syntax.Perl)
+	if err != nil || ast == nil {
+		return true
+	}
+	greedy, decided := pgASTIsGreedy(ast)
+	if !decided {
+		return true
+	}
+	return greedy
+}
+
+func pgASTIsGreedy(re *syntax.Regexp) (greedy bool, decided bool) {
+	if re == nil {
+		return true, false
+	}
+	switch re.Op {
+	case syntax.OpAlternate:
+		return true, true
+	case syntax.OpStar, syntax.OpPlus, syntax.OpQuest, syntax.OpRepeat:
+		return (re.Flags & syntax.NonGreedy) == 0, true
+	case syntax.OpCapture, syntax.OpConcat:
+		for _, sub := range re.Sub {
+			if g, ok := pgASTIsGreedy(sub); ok {
+				return g, true
+			}
+		}
+		return true, false
+	default:
+		return true, false
+	}
+}
+
+// compileCachedLongestRegexp compiles pat with PostgreSQL match selection:
+// calling re.Longest() before caching when the pattern is whole-RE greedy
+// (including alternations) while preserving non-greedy selection for patterns
+// whose first quantified atom is non-greedy.
 func compileCachedLongestRegexp(pat string) (*regexp.Regexp, regexpMatchMode, error) {
 	pgLongestRegexpCache.mu.RLock()
 	entry, ok := pgLongestRegexpCache.m[pat]
@@ -2357,7 +2410,9 @@ func compileCachedLongestRegexp(pat string) (*regexp.Regexp, regexpMatchMode, er
 	if err != nil {
 		return nil, regexpModeAnchored, err
 	}
-	re.Longest()
+	if pgRegexpIsGreedy(ownedPat) {
+		re.Longest()
+	}
 	mode := classifyRegexpMode(ownedPat)
 	pgLongestRegexpCache.mu.Lock()
 	if pgLongestRegexpCache.m == nil {

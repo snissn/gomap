@@ -755,3 +755,53 @@ func TestPGWave3_CodexRound3Regressions(t *testing.T) {
 		t.Fatalf("to_timestamp quoted literal skip = %q, want \"2024-02-03 10:20:30\"", dtOut)
 	}
 }
+
+func TestPGWave3_CodexRound4Regressions(t *testing.T) {
+	mgr, cleanup := openTestManager(t)
+	defer cleanup()
+	db := tdbsql.OpenDB(mgr)
+	defer func() { _ = db.Close() }()
+
+	// 1. Preserve non-greedy regex match selection while keeping longest-match for alternatives (#4820560754).
+	var mGot string
+	if err := db.QueryRow(`SELECT regexp_matches('abc', '.+?')`).Scan(&mGot); err != nil {
+		t.Fatalf("regexp_matches('abc', '.+?') err: %v", err)
+	}
+	if mGot != `["a"]` {
+		t.Fatalf("regexp_matches('abc', '.+?') = %q, want [\"a\"]", mGot)
+	}
+	var pos int64
+	if err := db.QueryRow(`SELECT regexp_instr('abc', '.+?', 1, 1, 1)`).Scan(&pos); err != nil {
+		t.Fatalf("regexp_instr('abc', '.+?', 1, 1, 1) err: %v", err)
+	}
+	if pos != 2 {
+		t.Fatalf("regexp_instr('abc', '.+?', 1, 1, 1) = %d, want 2", pos)
+	}
+	// Alternatives remain greedy (longest-match).
+	if err := db.QueryRow(`SELECT regexp_matches('ab', 'a|ab')`).Scan(&mGot); err != nil || mGot != `["ab"]` {
+		t.Fatalf("regexp_matches('ab', 'a|ab') = (%q, %v), want [\"ab\"]", mGot, err)
+	}
+
+	// 2. Consume alternate date/time separators outside FX mode (#4820560762).
+	var dtOut string
+	if err := db.QueryRow(`SELECT to_date('2024/02/03', 'YYYY-MM-DD')`).Scan(&dtOut); err != nil {
+		t.Fatalf("to_date alternate separator err: %v", err)
+	}
+	if dtOut != "2024-02-03" {
+		t.Fatalf("to_date('2024/02/03', 'YYYY-MM-DD') = %q, want \"2024-02-03\"", dtOut)
+	}
+	if err := db.QueryRow(`SELECT to_timestamp('2024/02/03 10-20-30', 'YYYY-MM-DD HH24:MI:SS')`).Scan(&dtOut); err != nil {
+		t.Fatalf("to_timestamp alternate separator err: %v", err)
+	}
+	if dtOut != "2024-02-03 10:20:30" {
+		t.Fatalf("to_timestamp alternate separator = %q, want \"2024-02-03 10:20:30\"", dtOut)
+	}
+
+	// 3. Accumulate MS and US fractional timestamp fields additively (#4820560770).
+	if err := db.QueryRow(`SELECT to_timestamp('2024-02-03 15:12:02.020.001230', 'YYYY-MM-DD HH24:MI:SS.MS.US')`).Scan(&dtOut); err != nil {
+		t.Fatalf("to_timestamp MS+US err: %v", err)
+	}
+	if dtOut != "2024-02-03 15:12:02.02123" {
+		t.Fatalf("to_timestamp MS+US = %q, want \"2024-02-03 15:12:02.02123\"", dtOut)
+	}
+}
