@@ -202,9 +202,6 @@ func TestPGSeq_HiddenFromTablesAndPerRow(t *testing.T) {
 	if _, err := db.Exec(`INSERT INTO seqrows VALUES (1),(2),(3)`); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := db.Exec(`SELECT 1 FROM seqrows`); err != nil {
-		t.Fatal(err)
-	}
 	conn, _ := db.Conn(context.Background())
 	defer func() { _ = conn.Close() }()
 	rows, err := conn.QueryContext(context.Background(), `SELECT nextval('perrow') FROM seqrows ORDER BY id`)
