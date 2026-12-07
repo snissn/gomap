@@ -553,6 +553,11 @@ func (ec *extendedExecCtx) evalSelect(stmt *SelectStmt, outer *outerScope) (*mem
 		}
 		var rightTbl *memTable
 		var jErr error
+		if j.Lateral && j.Subquery != nil {
+			if jErr = lateralCheckUncorrelated(j.Subquery, leftAliasesFor(stmt, primaryAlias, j)); jErr != nil {
+				return jErr
+			}
+		}
 		if j.TableFunc != nil {
 			rightTbl, jErr = ec.evalTableFunc(j.TableFunc, j.Alias, j.ColumnAliases, outer)
 			if jErr != nil {
@@ -1185,6 +1190,9 @@ func renameMemTableColumns(tbl *memTable, alias string, colAliases []string) (*m
 func (ec *extendedExecCtx) evalTableFunc(tf *TableFunc, alias string, colAliases []string, outer *outerScope) (*memTable, error) {
 	if tf == nil {
 		return nil, fmt.Errorf("%w: nil table function", ErrUnsupportedSQL)
+	}
+	if tf.Name == "UNNEST" || tf.Name == "PG_INPUT_ERROR_INFO" {
+		return ec.evalPGTableFunc(tf, alias, colAliases, outer)
 	}
 	if tf.Name != "GENERATE_SERIES" {
 		return nil, fmt.Errorf("%w: unsupported table function %q", ErrUnsupportedSQL, tf.Name)

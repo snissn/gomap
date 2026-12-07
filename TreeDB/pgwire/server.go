@@ -2695,6 +2695,17 @@ func describeTableFuncCols(tf *tdbsql.TableFunc, alias string, colAliases []stri
 	if tf == nil {
 		return nil
 	}
+	if strings.EqualFold(tf.Name, "PG_INPUT_ERROR_INFO") {
+		names := []string{"message", "detail", "hint", "sql_error_code"}
+		cols := make([]colDesc, len(names))
+		for i, n := range names {
+			if i < len(colAliases) && colAliases[i] != "" {
+				n = colAliases[i]
+			}
+			cols[i] = colDesc{Name: n, OID: uint32(OIDText)}
+		}
+		return cols
+	}
 	colName := ""
 	if len(colAliases) > 0 && colAliases[0] != "" {
 		colName = colAliases[0]
@@ -2709,7 +2720,15 @@ func describeTableFuncCols(tf *tdbsql.TableFunc, alias string, colAliases []stri
 	if strings.EqualFold(tf.Name, "GENERATE_SERIES") {
 		oid = OIDInt8
 	}
-	return []colDesc{{Name: colName, OID: oid}}
+	cols := []colDesc{{Name: colName, OID: oid}}
+	if tf.WithOrdinality {
+		ordName := "ordinality"
+		if len(colAliases) > 1 && colAliases[1] != "" {
+			ordName = colAliases[1]
+		}
+		cols = append(cols, colDesc{Name: ordName, OID: OIDInt8})
+	}
+	return cols
 }
 
 func applyColumnAliases(cols []colDesc, colAliases []string) []colDesc {
