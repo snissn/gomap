@@ -1855,12 +1855,20 @@ func pgFormatNumber(v Value, fmtStr string, arena *ByteArena) (string, error) {
 
 	// Build output.
 	out := make([]byte, 0, len(tokens)+8)
-	// Leading sign space or '-' when no explicit S/MI/PR sign specifier.
+	// Anchor implicit sign and leading 'S' right beside the first emitted digit
+	// (after insignificant leading padding), while keeping MI and trailing S positional.
+	var pendingSign byte
 	if !hasSign {
 		if neg {
-			out = append(out, '-')
+			pendingSign = '-'
 		} else if !fm {
-			out = append(out, ' ')
+			pendingSign = ' '
+		}
+	}
+	flushPendingSign := func() {
+		if pendingSign != 0 {
+			out = append(out, pendingSign)
+			pendingSign = 0
 		}
 	}
 	if isPR && neg {
@@ -1879,16 +1887,19 @@ func pgFormatNumber(v Value, fmtStr string, arena *ByteArena) (string, error) {
 		case '9', '0':
 			if !inFrac {
 				if overflow {
+					flushPendingSign()
 					out = append(out, '#')
 					emittedDigit = true
 				} else if intIdx < intOffset {
 					if firstZeroInt >= 0 && intIdx >= firstZeroInt {
+						flushPendingSign()
 						out = append(out, '0')
 						emittedDigit = true
 					} else if !fm {
 						out = append(out, ' ')
 					}
 				} else {
+					flushPendingSign()
 					d := intStr[intIdx-intOffset]
 					out = append(out, d)
 					emittedDigit = true
@@ -1896,8 +1907,10 @@ func pgFormatNumber(v Value, fmtStr string, arena *ByteArena) (string, error) {
 				intIdx++
 			} else {
 				if overflow {
+					flushPendingSign()
 					out = append(out, '#')
 				} else if fracIdx < effFracSlots {
+					flushPendingSign()
 					if fracIdx < len(fracStr) {
 						out = append(out, fracStr[fracIdx])
 					} else {
@@ -1907,10 +1920,12 @@ func pgFormatNumber(v Value, fmtStr string, arena *ByteArena) (string, error) {
 				fracIdx++
 			}
 		case '.':
+			flushPendingSign()
 			inFrac = true
 			out = append(out, '.')
 		case ',':
 			if overflow {
+				flushPendingSign()
 				out = append(out, ',')
 			} else if emittedDigit {
 				out = append(out, ',')
@@ -1920,10 +1935,18 @@ func pgFormatNumber(v Value, fmtStr string, arena *ByteArena) (string, error) {
 		case '$':
 			out = append(out, '$')
 		case 'S':
-			if neg {
-				out = append(out, '-')
+			if !emittedDigit && !inFrac {
+				if neg {
+					pendingSign = '-'
+				} else {
+					pendingSign = '+'
+				}
 			} else {
-				out = append(out, '+')
+				if neg {
+					out = append(out, '-')
+				} else {
+					out = append(out, '+')
+				}
 			}
 		case 'M':
 			if neg {
@@ -1941,6 +1964,7 @@ func pgFormatNumber(v Value, fmtStr string, arena *ByteArena) (string, error) {
 	}
 	_ = signPos
 	_ = isMI
+	flushPendingSign()
 	return string(out), nil
 }
 
@@ -4485,7 +4509,7 @@ func applyJSONBNodeModify(cur jsonbNode, path []string, newVal jsonbNode, isInse
 	case jsonbArray:
 		idx, err := strconv.Atoi(seg)
 		if err != nil {
-			return cur, nil
+			return jsonbNode{}, fmt.Errorf("path element %q is not an integer", seg)
 		}
 		n := len(cur.elems)
 		if isLast {

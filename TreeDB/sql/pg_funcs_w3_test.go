@@ -1675,3 +1675,46 @@ func TestPGWave3_CodexRound21Regressions(t *testing.T) {
 		}
 	}
 }
+
+func TestPGWave3_CodexRound22Regressions(t *testing.T) {
+	mgr, cleanup := openTestManager(t)
+	defer cleanup()
+	db := tdbsql.OpenDB(mgr)
+	defer func() { _ = db.Close() }()
+
+	// 1. Anchor implicit sign and leading 'S' next to first emitted digit (#4824089590).
+	for _, tc := range []struct {
+		sql  string
+		want string
+	}{
+		{`SELECT to_char(-12, '9999')`, "  -12"},
+		{`SELECT to_char(-12, 'S9999')`, "  -12"},
+		{`SELECT to_char(12, 'S9999')`, "  +12"},
+		{`SELECT to_char(12, '9999')`, "   12"},
+		{`SELECT to_char(-12, 'FM9999')`, "-12"},
+		{`SELECT to_char(-12, '0999')`, "-0012"},
+		{`SELECT to_char(-12, 'MI9999')`, "-  12"},
+		{`SELECT to_char(-12, '9999MI')`, "  12-"},
+		{`SELECT to_char(-12, '9999S')`, "  12-"},
+	} {
+		var got string
+		if err := db.QueryRow(tc.sql).Scan(&got); err != nil {
+			t.Fatalf("%s: err: %v", tc.sql, err)
+		}
+		if got != tc.want {
+			t.Fatalf("%s = %q, want %q", tc.sql, got, tc.want)
+		}
+	}
+
+	// 2. Return an error for noninteger JSON array path elements (#4824089606).
+	for _, badSQL := range []string{
+		`SELECT jsonb_set('[1,2]', '{x}', '3')`,
+		`SELECT jsonb_insert('[1,2]', '{x}', '3')`,
+		`SELECT jsonb_set('{"a":[1,2]}', '{a,foo}', '3')`,
+	} {
+		var s string
+		if err := db.QueryRow(badSQL).Scan(&s); err == nil {
+			t.Fatalf("%s: expected error for noninteger array path element, got %q", badSQL, s)
+		}
+	}
+}
