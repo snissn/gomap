@@ -2460,10 +2460,6 @@ func pgRewriteForNonZeroStart(pat string) (rewritten string, hasLineOrWordAnchor
 	return ast.String(), hasLineOrWordAnchor, nil
 }
 
-func isASCIIWordRune(r rune) bool {
-	return (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '_'
-}
-
 func pgRegexpIsGreedy(pat string) bool {
 	ast, err := syntax.Parse(pat, syntax.Perl)
 	if err != nil || ast == nil {
@@ -2778,14 +2774,14 @@ func pgFindAllRegexpMatches(s, fullPat string, re *regexp.Regexp, startByte, lim
 				break
 			}
 			if cand[0] == 0 && hasLineOrWord {
-				prevRune, _ := utf8.DecodeLastRuneInString(s[:pos])
-				sentinel := " "
-				if prevRune == '\n' {
-					sentinel = "\n"
-				} else if isASCIIWordRune(prevRune) {
-					sentinel = "a"
+				// Slice s[pos-prevSz:] in-place (zero allocation): (?s:\A.) consumes
+				// exactly the preceding UTF-8 rune so (?:rewrittenPat) starts at pos
+				// with exact full-string line/word-boundary context.
+				_, prevSz := utf8.DecodeLastRuneInString(s[:pos])
+				if prevSz <= 0 {
+					prevSz = 1
 				}
-				probe := sentinel + sub
+				probe := s[pos-prevSz:]
 				az := reAtZero.FindStringSubmatchIndex(probe)
 				if az == nil {
 					if len(sub) == 0 {
@@ -2798,13 +2794,13 @@ func pgFindAllRegexpMatches(s, fullPat string, re *regexp.Regexp, startByte, lim
 					pos += firstSz
 					continue
 				}
-				// Shift indices back by -1 (removing the 1-byte sentinel) and map to full s.
+				// Shift indices back by -prevSz and map to full s.
 				m = make([]int, len(az))
 				m[0] = pos
-				m[1] = pos + az[1] - 1
+				m[1] = pos + az[1] - prevSz
 				for k := 2; k < len(az); k++ {
 					if az[k] >= 0 {
-						m[k] = pos + az[k] - 1
+						m[k] = pos + az[k] - prevSz
 					} else {
 						m[k] = -1
 					}

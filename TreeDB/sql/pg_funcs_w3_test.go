@@ -1042,3 +1042,28 @@ func TestPGWave3_CodexRound8Regressions(t *testing.T) {
 		t.Fatalf("regexp_instr('a', 'a*', 1, 2) = %d, want 2", pos)
 	}
 }
+
+func TestPGWave3_CodexRound9Regressions(t *testing.T) {
+	mgr, cleanup := openTestManager(t)
+	defer cleanup()
+	db := tdbsql.OpenDB(mgr)
+	defer func() { _ = db.Close() }()
+
+	// P1: Zero-copy boundary probe in pgFindAllRegexpMatches avoids O(N^2) allocations (#4821034829).
+	// Verify both correctness and linear behavior on 10,000 'a' chars with '\b|a'.
+	var pos int64
+	if err := db.QueryRow(`SELECT regexp_instr($1, '\b|a', 1, 5000)`, strings.Repeat("a", 10000)).Scan(&pos); err != nil {
+		t.Fatalf("regexp_instr 10k '\\b|a' err: %v", err)
+	}
+	// Under PostgreSQL longest-match semantics on '\b|a', 'a' (len 1) beats '\b' (len 0) at pos 1..10000.
+	if pos != 5000 {
+		t.Fatalf("regexp_instr 10k '\\b|a' occ 5000 = %d, want 5000", pos)
+	}
+	// Verify multi-byte UTF-8 preceding rune works with in-place s[pos-prevSz:] slice.
+	if err := db.QueryRow(`SELECT regexp_instr('éaa', 'a+|^b', 2, 1, 0, 'n')`).Scan(&pos); err != nil {
+		t.Fatalf("regexp_instr utf8 prevRune err: %v", err)
+	}
+	if pos != 2 {
+		t.Fatalf("regexp_instr('éaa', 'a+|^b', 2, 1, 0, 'n') = %d, want 2", pos)
+	}
+}
