@@ -42,8 +42,26 @@ func TestFilteredVectorPlannerRouteSelection(t *testing.T) {
 	if p := planFilteredVectorRoute(35000, 100000, 10, 64); p.route != FilteredVectorRouteBitmapGatedHNSW {
 		t.Fatalf("s=0.35: got route %q, want %q", p.route, FilteredVectorRouteBitmapGatedHNSW)
 	}
-	// Very low selectivity clamps denominator at 0.02 and caps at maxBoundedEfSearch (4096).
-	pLow := planFilteredVectorRoute(5000, 1000000, 10, 100)
+	// Very low selectivity at 1M rows (1% = 10k docs, ef=128) selects ExactBitmap
+	// because scanning 10k vectors in SIMD batches costs far less than expanding
+	// ef=4096 HNSW nodes (~65k+ random neighbor distance evals).
+	if p := planFilteredVectorRoute(10000, 1000000, 10, 128); p.route != FilteredVectorRouteExactBitmap {
+		t.Fatalf("1M 1%% (M=10000, ef=128): got route %q, want %q", p.route, FilteredVectorRouteExactBitmap)
+	}
+	if p := planFilteredVectorRoute(20000, 1000000, 10, 128); p.route != FilteredVectorRouteExactBitmap {
+		t.Fatalf("1M 2%% (M=20000, ef=128): got route %q, want %q", p.route, FilteredVectorRouteExactBitmap)
+	}
+	// 10% at 1M rows (M=100k, ef=128) selects BitmapGatedHNSW with ef=1280.
+	p10 := planFilteredVectorRoute(100000, 1000000, 10, 128)
+	if p10.route != FilteredVectorRouteBitmapGatedHNSW {
+		t.Fatalf("1M 10%% (M=100000, ef=128): got route %q, want %q", p10.route, FilteredVectorRouteBitmapGatedHNSW)
+	}
+	if p10.effectiveEfSearch != 1280 {
+		t.Fatalf("1M 10%% (M=100000, ef=128): got effectiveEfSearch=%d, want 1280", p10.effectiveEfSearch)
+	}
+	// Very low selectivity above the exact-bitmap cost cap (M=50k out of 10M, s=0.005)
+	// clamps denominator at 0.02 and caps at maxBoundedEfSearch (4096).
+	pLow := planFilteredVectorRoute(50000, 10000000, 10, 100)
 	if pLow.route != FilteredVectorRouteBitmapGatedHNSW {
 		t.Fatalf("s=0.005: got route %q, want %q", pLow.route, FilteredVectorRouteBitmapGatedHNSW)
 	}
@@ -1084,5 +1102,213 @@ func TestVectorIndexSearcherCompileAndSearchFiltered(t *testing.T) {
 		TopK:  10,
 	}, staleFilter); !errors.Is(err, ErrVectorIndexSnapshotMismatch) {
 		t.Fatalf("stale filter err=%v, want ErrVectorIndexSnapshotMismatch", err)
+	}
+}
+
+func TestFilteredVectorExactPreparedCacheAndMultiCodec(t *testing.T) {
+	ctx := context.Background()
+	const (
+		totalRows = 400
+		dims      = 64
+		topK      = 10
+	)
+	vecs := make([][]float32, totalRows)
+	ids := make([][]byte, totalRows)
+	docs := make([][]byte, totalRows)
+	for i := 0; i < totalRows; i++ {
+		v := makeDeterministicUnitVec(i, dims)
+		vecs[i] = v
+		ids[i] = []byte(fmt.Sprintf("doc-%05d", i))
+		docs[i] = encodeFilteredVectorTestDoc(t, DocumentFormatJSON, string(ids[i]), fmt.Sprintf("b%d", i%10), i, fmt.Sprintf("body-%d", i), v)
+	}
+
+	def := VectorIndexDefinition{
+		Name:           "emb_idx",
+		Field:          "embedding",
+		Dimensions:     dims,
+		Metric:         VectorMetricCosine,
+		M:              16,
+		EfConstruction: 100,
+		EfSearch:       64,
+		Encoding:       VectorIndexEncodingFloat32,
+		Strategy:       VectorIndexStrategyColumnGraph,
+		QuantizedIndexes: []QuantizedVectorIndexDefinition{
+			{Name: "float16", Codec: QuantizedVectorCodecFloat16, Version: 1},
+			{Name: "scalar_u8", Codec: QuantizedVectorCodecScalarU8, Version: 1},
+			{Name: "sq4", Codec: QuantizedVectorCodecSQ4, Version: 1},
+		},
+	}
+	_, d, col, def := openColumnGraphRebuildTestCollectionWithDefV2A(t, t.TempDir(), def, nil)
+	defer func() {
+		_ = col.manager.Close()
+		_ = d.Close()
+	}()
+	if _, err := col.InsertBatch(ids, docs); err != nil {
+		t.Fatalf("InsertBatch: %v", err)
+	}
+	if _, err := col.RebuildVectorIndex(def.Name); err != nil {
+		t.Fatalf("RebuildVectorIndex: %v", err)
+	}
+
+	// Build an unsorted allow-set with duplicates and nonexistent IDs (40 live docs = 10%).
+	allowRaw := make([][]byte, 0, 90)
+	allowMap := make(map[string]struct{}, 40)
+	for i := totalRows - 1; i >= 0; i -= 10 {
+		allowRaw = append(allowRaw, ids[i], ids[i])
+		allowMap[string(ids[i])] = struct{}{}
+	}
+	allowRaw = append(allowRaw, []byte("doc-missing-1"), []byte("doc-missing-2"))
+	unsortedAllow := SortedDocIDSet{IDs: allowRaw}
+
+	query := vecs[9]
+	// Exact brute-force ground truth over allowMap.
+	type gtItem struct {
+		id    string
+		score float64
+	}
+	gtList := make([]gtItem, 0, len(allowMap))
+	for i := 0; i < totalRows; i++ {
+		if _, ok := allowMap[string(ids[i])]; !ok {
+			continue
+		}
+		var dot float64
+		for j := 0; j < dims; j++ {
+			dot += float64(query[j]) * float64(vecs[i][j])
+		}
+		gtList = append(gtList, gtItem{id: string(ids[i]), score: dot})
+	}
+	for i := 0; i < len(gtList); i++ {
+		for j := i + 1; j < len(gtList); j++ {
+			if gtList[j].score > gtList[i].score {
+				gtList[i], gtList[j] = gtList[j], gtList[i]
+			}
+		}
+	}
+	gtTopK := make(map[string]struct{}, topK)
+	for i := 0; i < topK; i++ {
+		gtTopK[gtList[i].id] = struct{}{}
+	}
+
+	modes := []struct {
+		name  string
+		opts  VectorIndexSearchOptions
+		exact bool
+	}{
+		{
+			name: "fp32_exact",
+			opts: VectorIndexSearchOptions{
+				IndexName: def.Name,
+				Query:     query,
+				TopK:      topK,
+				EfSearch:  64,
+				QueryMode: VectorIndexQueryModeExact,
+				StatsMode: VectorIndexSearchStatsModeProduction,
+			},
+			exact: true,
+		},
+		{
+			name: "float16_rerank",
+			opts: VectorIndexSearchOptions{
+				IndexName:                 def.Name,
+				Query:                     query,
+				TopK:                      topK,
+				EfSearch:                  64,
+				QueryMode:                 VectorIndexQueryModeQuantizedRerank,
+				QuantizedIndexName:        "float16",
+				QuantizedRerankCandidates: 40,
+				StatsMode:                 VectorIndexSearchStatsModeProduction,
+			},
+		},
+		{
+			name: "scalar_u8_rerank",
+			opts: VectorIndexSearchOptions{
+				IndexName:                 def.Name,
+				Query:                     query,
+				TopK:                      topK,
+				EfSearch:                  64,
+				QueryMode:                 VectorIndexQueryModeQuantizedRerank,
+				QuantizedIndexName:        "scalar_u8",
+				QuantizedRerankCandidates: 40,
+				StatsMode:                 VectorIndexSearchStatsModeProduction,
+			},
+		},
+		{
+			name: "sq4_rerank",
+			opts: VectorIndexSearchOptions{
+				IndexName:                 def.Name,
+				Query:                     query,
+				TopK:                      topK,
+				EfSearch:                  64,
+				QueryMode:                 VectorIndexQueryModeQuantizedRerank,
+				QuantizedIndexName:        "sq4",
+				QuantizedRerankCandidates: 40,
+				StatsMode:                 VectorIndexSearchStatsModeProduction,
+			},
+		},
+	}
+
+	for _, tc := range modes {
+		t.Run(tc.name, func(t *testing.T) {
+			// First call warms prepared cache; second call MUST hit prepared cache.
+			if _, err := col.SearchVectorIndexFiltered(ctx, tc.opts, unsortedAllow); err != nil {
+				t.Fatalf("warmup SearchVectorIndexFiltered: %v", err)
+			}
+			resp, err := col.SearchVectorIndexFiltered(ctx, tc.opts, unsortedAllow)
+			if err != nil {
+				t.Fatalf("cached SearchVectorIndexFiltered: %v", err)
+			}
+			if resp.Stats.HNSWSearchPackCacheHits == 0 {
+				t.Fatalf("%s: expected HNSWSearchPackCacheHits > 0 on second query, got 0 (stats=%+v)", tc.name, resp.Stats)
+			}
+			if resp.Stats.FilteredRoute != FilteredVectorRouteExactBitmap {
+				t.Fatalf("%s: route=%q, want %q", tc.name, resp.Stats.FilteredRoute, FilteredVectorRouteExactBitmap)
+			}
+			if resp.Stats.FilteredEligibleDocs != uint64(len(allowMap)) {
+				t.Fatalf("%s: eligible=%d, want %d", tc.name, resp.Stats.FilteredEligibleDocs, len(allowMap))
+			}
+			if len(resp.Results) != topK {
+				t.Fatalf("%s: len(results)=%d, want %d", tc.name, len(resp.Results), topK)
+			}
+			seen := make(map[string]struct{}, topK)
+			hits := 0
+			for _, r := range resp.Results {
+				idStr := string(r.ID)
+				if _, ok := allowMap[idStr]; !ok {
+					t.Fatalf("%s: returned disallowed doc %q", tc.name, idStr)
+				}
+				if _, dup := seen[idStr]; dup {
+					t.Fatalf("%s: returned duplicate doc %q", tc.name, idStr)
+				}
+				seen[idStr] = struct{}{}
+				if _, ok := gtTopK[idStr]; ok {
+					hits++
+				}
+			}
+			if tc.exact && hits != topK {
+				t.Fatalf("%s: ExactBitmap recall=%d/%d, want 100%%", tc.name, hits, topK)
+			}
+
+			// Verify IncludeDocuments works on the cached exact/quantized route.
+			docOpts := tc.opts
+			docOpts.IncludeDocuments = true
+			docResp, err := col.SearchVectorIndexFiltered(ctx, docOpts, unsortedAllow)
+			if err != nil {
+				t.Fatalf("%s IncludeDocuments: %v", tc.name, err)
+			}
+			if len(docResp.Results) != topK {
+				t.Fatalf("%s IncludeDocuments len=%d, want %d", tc.name, len(docResp.Results), topK)
+			}
+			for _, r := range docResp.Results {
+				if len(r.Document) == 0 {
+					t.Fatalf("%s IncludeDocuments: empty document for %q", tc.name, string(r.ID))
+				}
+			}
+		})
+	}
+
+	// Verify empty allow-set returns 0 results cleanly on cached exact path.
+	emptyResp, err := col.SearchVectorIndexFiltered(ctx, modes[0].opts, SortedDocIDSet{})
+	if err != nil || len(emptyResp.Results) != 0 {
+		t.Fatalf("empty allowSet on fp32 exact: len=%d err=%v", len(emptyResp.Results), err)
 	}
 }

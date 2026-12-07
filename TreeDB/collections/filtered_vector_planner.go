@@ -25,12 +25,14 @@ var filteredVectorSearchScratchPool = sync.Pool{
 }
 
 const (
-	filteredVectorExactBitmapMaxDocs   = 4096
-	filteredVectorBitmapGatedMaxSelect = 0.35
-	filteredVectorBitmapGatedMinSelect = 0.02
-	filteredVectorOversampleFactor     = 1.75
-	filteredVectorMaxBoundedEfSearch   = 4096
-	filteredVectorExactScoreTileSize   = 256
+	filteredVectorExactBitmapMaxDocs       = 4096
+	filteredVectorExactBitmapCostMaxDocs   = 32768
+	filteredVectorBitmapGatedHNSWCostRatio = 8
+	filteredVectorBitmapGatedMaxSelect     = 0.35
+	filteredVectorBitmapGatedMinSelect     = 0.02
+	filteredVectorOversampleFactor         = 1.75
+	filteredVectorMaxBoundedEfSearch       = 4096
+	filteredVectorExactScoreTileSize       = 256
 )
 
 // filteredVectorExactBitmapThresholdForTest overrides the 4096 exact-bitmap
@@ -53,9 +55,11 @@ type filteredVectorPlan struct {
 
 // planFilteredVectorRoute selects one of three cost-based execution routes for
 // filtered ANN search given M eligible live vectors out of N total live vectors:
-//  1. FilteredVectorRouteExactBitmap when M == 0, M <= 4096, or N <= 4096.
-//  2. FilteredVectorRouteBitmapGatedHNSW when M > 4096 and s = M/N <= 0.35.
-//  3. FilteredVectorRouteOversampledPostFilter when M > 4096 and s = M/N > 0.35.
+//  1. FilteredVectorRouteExactBitmap when M == 0, M <= threshold, N <= threshold,
+//     or when s <= 0.35 and scanning M vectors in SIMD ExactBitmap batches costs
+//     less than expanding effectiveEfSearch HNSW nodes (M <= min(32768, 8*ef)).
+//  2. FilteredVectorRouteBitmapGatedHNSW when M > exact cost crossover and s <= 0.35.
+//  3. FilteredVectorRouteOversampledPostFilter when M > threshold and s > 0.35.
 func planFilteredVectorRoute(eligibleCount, totalLiveCount, topK, baseEfSearch int) filteredVectorPlan {
 	if baseEfSearch < topK {
 		baseEfSearch = topK
@@ -92,6 +96,18 @@ func planFilteredVectorRoute(eligibleCount, totalLiveCount, topK, baseEfSearch i
 		}
 		if ef > totalLiveCount {
 			ef = totalLiveCount
+		}
+		if filteredVectorExactBitmapThresholdForTest == 0 {
+			exactCostLimit := ef * filteredVectorBitmapGatedHNSWCostRatio
+			if exactCostLimit > filteredVectorExactBitmapCostMaxDocs {
+				exactCostLimit = filteredVectorExactBitmapCostMaxDocs
+			}
+			if eligibleCount <= exactCostLimit {
+				return filteredVectorPlan{
+					route:       FilteredVectorRouteExactBitmap,
+					selectivity: s,
+				}
+			}
 		}
 		return filteredVectorPlan{
 			route:             FilteredVectorRouteBitmapGatedHNSW,
@@ -211,6 +227,12 @@ func (v *columnHNSWSearchPackPreparedView) scoreAllowedOrdinalsExact(
 	if err := scratch.prepareHNSWSearchPack(v.Header.Rows, v.Header.VectorStride, tileCap, topK, topK, 0, 0, 0); err != nil {
 		return nil, stats, fmt.Errorf("collections: hnsw_search_pack_v1 exact bitmap scratch prepare: %w", err)
 	}
+	// ordinals is already the pre-filtered live set; clear any residual filter/tombstone hooks.
+	scratch.hasAllowedOrdinals = false
+	scratch.allowedOrdinals = nil
+	scratch.tombstonedOrdinals = nil
+	scratch.tombstonedDocIDs = nil
+	scratch.tombstoneDocIDFn = nil
 	normalizedQuery := scratch.scoreScratch.Float32Values[:v.Header.VectorStride]
 	if err := v.prepareNormalizedQuery(ctx, query, false, normalizedQuery); err != nil {
 		return nil, stats, err
@@ -218,6 +240,7 @@ func (v *columnHNSWSearchPackPreparedView) scoreAllowedOrdinalsExact(
 
 	var scoreBuf [filteredVectorExactScoreTileSize]float64
 	var tileBuf [filteredVectorExactScoreTileSize]uint32
+	rowCountU32 := uint32(v.Header.Rows)
 	for start := 0; start < len(ordinals); start += filteredVectorExactScoreTileSize {
 		if err := ctx.Err(); err != nil {
 			return nil, stats, err
@@ -226,8 +249,15 @@ func (v *columnHNSWSearchPackPreparedView) scoreAllowedOrdinalsExact(
 		if end > len(ordinals) {
 			end = len(ordinals)
 		}
-		tile := tileBuf[:end-start]
-		copy(tile, ordinals[start:end])
+		tile := tileBuf[:0]
+		for _, ord := range ordinals[start:end] {
+			if ord < rowCountU32 {
+				tile = append(tile, ord)
+			}
+		}
+		if len(tile) == 0 {
+			continue
+		}
 		scores, err := v.scoreRowIDs(normalizedQuery, tile, scoreBuf[:len(tile)], scoreBatchMode, scratch, &stats)
 		if err != nil {
 			return nil, stats, err
@@ -518,7 +548,7 @@ func (c *Collection) searchVectorIndexFilteredUnchecked(ctx context.Context, opt
 		def = onlineSnap.def
 		hasBaseGraph = onlineSnap.baseGraphGeneration != 0 && onlineSnap.baseRowCount > 0
 	} else if status.Loaded {
-		if queryMode.quantized() {
+		if queryMode.quantized() || columnHNSWSearchPackStatsModeSupportedForSearch(statsMode) {
 			if prepared, _, acquireStats, pErr := c.acquireCollectionVectorIndexPreparedSearch(opts); pErr == nil {
 				resp, fErr := prepared.SearchFiltered(ctx, opts, allowSet)
 				acquireStats.apply(&resp.Stats)
@@ -530,27 +560,29 @@ func (c *Collection) searchVectorIndexFilteredUnchecked(ctx context.Context, opt
 				}
 				c.invalidateCollectionVectorIndexPreparedSearch(collectionVectorIndexPreparedSearchCacheSlotForOptions(opts, queryMode), prepared)
 			}
-			searcher, sErr := c.OpenVectorIndexSearcher(VectorIndexSearcherOptions{IndexName: opts.IndexName})
-			if sErr != nil {
-				return VectorIndexSearchResponse{IndexName: opts.IndexName, Strategy: status.Strategy, Status: status}, sErr
+			if queryMode.quantized() {
+				searcher, sErr := c.OpenVectorIndexSearcher(VectorIndexSearcherOptions{IndexName: opts.IndexName})
+				if sErr != nil {
+					return VectorIndexSearchResponse{IndexName: opts.IndexName, Strategy: status.Strategy, Status: status}, sErr
+				}
+				defer func() { _ = searcher.Close() }()
+				filter, fErr := searcher.CompileOrdinalFilter(allowSet)
+				if fErr != nil {
+					return VectorIndexSearchResponse{IndexName: opts.IndexName, Strategy: status.Strategy, Status: status}, fErr
+				}
+				return searcher.SearchFiltered(ctx, VectorIndexSearcherSearchOptions{
+					Query:                     opts.Query,
+					QueryMode:                 opts.QueryMode,
+					QuantizedIndexName:        opts.QuantizedIndexName,
+					QuantizedRerankCandidates: opts.QuantizedRerankCandidates,
+					TopK:                      opts.TopK,
+					EfSearch:                  opts.EfSearch,
+					IncludeDocuments:          opts.IncludeDocuments,
+					DocumentFetchOptions:      opts.DocumentFetchOptions,
+					StatsMode:                 opts.StatsMode,
+					scoreBatchMode:            opts.scoreBatchMode,
+				}, filter)
 			}
-			defer func() { _ = searcher.Close() }()
-			filter, fErr := searcher.CompileOrdinalFilter(allowSet)
-			if fErr != nil {
-				return VectorIndexSearchResponse{IndexName: opts.IndexName, Strategy: status.Strategy, Status: status}, fErr
-			}
-			return searcher.SearchFiltered(ctx, VectorIndexSearcherSearchOptions{
-				Query:                     opts.Query,
-				QueryMode:                 opts.QueryMode,
-				QuantizedIndexName:        opts.QuantizedIndexName,
-				QuantizedRerankCandidates: opts.QuantizedRerankCandidates,
-				TopK:                      opts.TopK,
-				EfSearch:                  opts.EfSearch,
-				IncludeDocuments:          opts.IncludeDocuments,
-				DocumentFetchOptions:      opts.DocumentFetchOptions,
-				StatsMode:                 opts.StatsMode,
-				scoreBatchMode:            opts.scoreBatchMode,
-			}, filter)
 		}
 		defs, _ := c.currentVectorIndexDefinitions()
 		foundDef, ok := findVectorIndex(defs, opts.IndexName)
@@ -1344,7 +1376,15 @@ func (p *collectionVectorIndexPreparedSearch) SearchFiltered(ctx context.Context
 	}
 
 	p.mu.RLock()
-	if p.closed || p.searcher == nil || p.searcher.closed || p.searcher.snapshot == nil {
+	if p.closed {
+		p.mu.RUnlock()
+		resp.Stats = VectorIndexSearchStats{HNSWSearchPackClosed: 1}
+		return resp, errColumnHNSWSearchPackPreparedViewClosed
+	}
+	if !queryMode.quantized() && p.searcher == nil && p.pack != nil {
+		return p.searchFilteredExactPackLocked(ctx, opts, allowSet, resp)
+	}
+	if p.searcher == nil || p.searcher.closed || p.searcher.snapshot == nil {
 		p.mu.RUnlock()
 		resp.Stats = VectorIndexSearchStats{HNSWSearchPackClosed: 1}
 		return resp, errColumnHNSWSearchPackPreparedViewClosed
@@ -1444,6 +1484,175 @@ func (p *collectionVectorIndexPreparedSearch) SearchFiltered(ctx context.Context
 			return docView, nil
 		},
 	)
+}
+
+// searchFilteredExactPackLocked executes exact FP32 filtered ANN directly
+// against a cached ExactHNSWPack prepared search entry (p.mu RLock held by
+// caller, released before return). It reuses the already-open mmap'd
+// hnsw_search_pack (including its zero-heap document_id_hash section) and
+// pooled scratch buffers so exact FP32 filtered search matches quantized
+// codecs' zero-reopen architecture.
+func (p *collectionVectorIndexPreparedSearch) searchFilteredExactPackLocked(
+	ctx context.Context,
+	opts VectorIndexSearchOptions,
+	allowSet SortedDocIDSet,
+	resp VectorIndexSearchResponse,
+) (VectorIndexSearchResponse, error) {
+	defer p.mu.RUnlock()
+	if p.collection == nil || p.collection.db == nil {
+		return resp, errors.New("collections: nil collection vector index prepared search")
+	}
+	pack := p.pack
+	if pack == nil {
+		return resp, ErrVectorIndexSearchUnavailable
+	}
+	switch pack.fastStatus(p.packStatus) {
+	case columnHNSWSearchPackPreparedStatusDirect, columnHNSWSearchPackPreparedStatusHeap:
+	default:
+		return resp, ErrVectorIndexSearchUnavailable
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return resp, err
+	}
+	if err := validateVectorIndexSearchRequest(opts.TopK, opts.EfSearch); err != nil {
+		return resp, err
+	}
+	if !opts.IncludeDocuments && documentFetchOptionsHasProjection(opts.DocumentFetchOptions) {
+		return resp, errors.New("collections: vector index document projection requires IncludeDocuments")
+	}
+	statsMode, err := columnVectorGraphNativeSearchStatsModeFromPublic(opts.StatsMode)
+	if err != nil {
+		return resp, err
+	}
+	if !columnHNSWSearchPackStatsModeSupportedForSearch(statsMode) {
+		return resp, ErrVectorIndexSearchUnavailable
+	}
+	if len(opts.Query) == 0 {
+		return resp, errors.New("collections: vector query cannot be empty")
+	}
+	if len(opts.Query) != pack.Header.Dimensions {
+		return resp, fmt.Errorf("collections: vector query dimension=%d want %d", len(opts.Query), pack.Header.Dimensions)
+	}
+	if err := validateFloat32Vector(opts.Query); err != nil {
+		return resp, fmt.Errorf("collections: vector query: %w", err)
+	}
+	if pack.Header.Metric == VectorMetricCosine {
+		if _, err := columnVectorGraphInvNorm(opts.Query); err != nil {
+			return resp, fmt.Errorf("collections: cosine vector query: %w", err)
+		}
+	}
+
+	var docView *CollectionReadView
+	if opts.IncludeDocuments && len(allowSet.IDs) > 0 {
+		var rvErr error
+		docView, rvErr = p.collection.openCollectionReadViewUnchecked()
+		if rvErr != nil {
+			return resp, rvErr
+		}
+		defer func() { _ = docView.Close() }()
+		if snapshotCommitSeq(docView.snapshot) != p.commitSeq || snapshotSystemRoot(docView.snapshot) != p.systemRoot {
+			return resp, ErrVectorIndexSearchUnavailable
+		}
+	}
+
+	endForegroundRead := p.collection.db.BeginForegroundRead()
+	defer endForegroundRead()
+
+	pooled := filteredVectorSearchScratchPool.Get().(*filteredVectorSearchPooledScratch)
+	defer func() {
+		if len(pooled.ordinals) > 0 && len(pooled.bitmap) > 0 {
+			if len(pooled.ordinals) <= len(pooled.bitmap)/2 {
+				for _, ord := range pooled.ordinals {
+					pooled.bitmap[ord>>6] = 0
+				}
+			} else {
+				clear(pooled.bitmap)
+			}
+		}
+		pooled.ordinals = pooled.ordinals[:0]
+		filteredVectorSearchScratchPool.Put(pooled)
+	}()
+
+	rowCount := pack.Header.Rows
+	var eligibleOrdinals []uint32
+	var allowBitmap []uint64
+	if len(allowSet.IDs) > 0 && rowCount > 0 {
+		words := (rowCount + 63) >> 6
+		if cap(pooled.bitmap) < words {
+			pooled.bitmap = make([]uint64, words)
+		} else {
+			pooled.bitmap = pooled.bitmap[:words]
+		}
+		pooled.ordinals, pooled.bitmap = pack.resolveDocIDsInto(allowSet.IDs, nil, nil, pooled.ordinals[:0], pooled.bitmap)
+		eligibleOrdinals = pooled.ordinals
+		allowBitmap = pooled.bitmap
+	}
+
+	M := len(eligibleOrdinals)
+	resp.Stats.FilteredEligibleDocs = uint64(M)
+	resp.Stats.FilteredTotalLiveVectors = uint64(rowCount)
+	if M == 0 || opts.TopK == 0 || rowCount == 0 {
+		p.routeStats.apply(&resp.Stats)
+		resp.Stats.SearchRouteHNSWSearchPack = 1
+		resp.Stats.FilteredRoute = FilteredVectorRouteExactBitmap
+		return resp, nil
+	}
+
+	baseEf := opts.EfSearch
+	if baseEf <= 0 {
+		baseEf = pack.Header.EfSearch
+	}
+	if baseEf <= 0 {
+		baseEf = defaultVectorIndexEfSearch
+	}
+	if baseEf < opts.TopK {
+		baseEf = opts.TopK
+	}
+	searchOpts := columnVectorGraphNativeSearchOptions{
+		Context:        ctx,
+		TopK:           opts.TopK,
+		EfSearch:       baseEf,
+		ScoreBatchMode: opts.scoreBatchMode,
+		StatsMode:      statsMode,
+		QueryMode:      columnVectorGraphNativeSearchQueryModeExact,
+	}
+	rawBase, searchStats, route, effEf, topUp, err := pack.searchFiltered3Route(
+		ctx,
+		opts.Query,
+		searchOpts,
+		eligibleOrdinals,
+		allowBitmap,
+		rowCount,
+		&pooled.searchScratch,
+	)
+	if err != nil {
+		return resp, err
+	}
+	var results []VectorIndexSearchResult
+	if len(rawBase) > 0 {
+		results, err = copyVectorIndexSearchResultsToOwned(rawBase)
+		if err != nil {
+			return resp, err
+		}
+	}
+	if opts.IncludeDocuments && len(results) > 0 {
+		if err := p.collection.populateFilteredVectorResultDocuments(ctx, docView, results, opts.DocumentFetchOptions); err != nil {
+			return resp, err
+		}
+	}
+	resp.Results = results
+	resp.Stats = vectorIndexSearchStatsFromInternal(searchStats, columnPhysicalRowReaderStats{})
+	p.routeStats.apply(&resp.Stats)
+	resp.Stats.SearchRouteHNSWSearchPack = 1
+	resp.Stats.FilteredRoute = route
+	resp.Stats.FilteredEligibleDocs = uint64(M)
+	resp.Stats.FilteredTotalLiveVectors = uint64(rowCount)
+	resp.Stats.FilteredEffectiveEfSearch = uint64(effEf)
+	resp.Stats.FilteredTopUpFallback = topUp
+	return resp, nil
 }
 
 // SearchFiltered executes cost-based filtered ANN (ExactBitmap, BitmapGatedHNSW,
