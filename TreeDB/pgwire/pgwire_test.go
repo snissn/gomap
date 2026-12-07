@@ -2303,17 +2303,17 @@ func TestPGWire_RejectUnsupportedSetTransactionModes(t *testing.T) {
 		t.Fatalf("CREATE TABLE set_txn_test: %v", res.err)
 	}
 
-	// 1) Inside an active transaction, SET TRANSACTION READ ONLY must be rejected with 0A000
+	// 1) Inside an active transaction, unsupported SET TRANSACTION isolation levels must be rejected with 0A000
 	// and transition the transaction into failed ('E') state until ROLLBACK restores 'I'.
 	if res := c.simpleQuery("BEGIN"); res.err != nil || c.state != 'T' {
 		t.Fatalf("BEGIN failed: err=%v state=%q", res.err, c.state)
 	}
-	res := c.simpleQuery("SET TRANSACTION READ ONLY")
+	res := c.simpleQuery("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE")
 	if res.err == nil || res.err.Code != SQLStateFeatureNotSupported {
-		t.Fatalf("SET TRANSACTION READ ONLY: expected SQLSTATE %s, got %v", SQLStateFeatureNotSupported, res.err)
+		t.Fatalf("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE: expected SQLSTATE %s, got %v", SQLStateFeatureNotSupported, res.err)
 	}
 	if c.state != 'E' {
-		t.Fatalf("SET TRANSACTION READ ONLY: expected failed tx state 'E', got %q", c.state)
+		t.Fatalf("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE: expected failed tx state 'E', got %q", c.state)
 	}
 	if ins := c.simpleQuery(`INSERT INTO set_txn_test (_id, val) VALUES ('1', 'blocked')`); ins.err == nil || ins.err.Code != SQLStateInFailedTxn {
 		t.Fatalf("INSERT after failed SET TRANSACTION: expected SQLSTATE %s, got %v", SQLStateInFailedTxn, ins.err)
@@ -2322,10 +2322,23 @@ func TestPGWire_RejectUnsupportedSetTransactionModes(t *testing.T) {
 		t.Fatalf("ROLLBACK failed: err=%v state=%q", rb.err, c.state)
 	}
 
-	// 2) Transaction-mode SET statements outside an active transaction must fail closed with 0A000 and remain idle.
-	rejected := []string{
+	// 2) SET TRANSACTION outside an active transaction returns 25P01 and remains idle.
+	for _, stmt := range []string{
 		"SET TRANSACTION READ ONLY",
 		"SET TRANSACTION ISOLATION LEVEL SERIALIZABLE",
+	} {
+		r := c.simpleQuery(stmt)
+		if r.err == nil || r.err.Code != SQLStateNoActiveSQLTransaction {
+			t.Fatalf("%q outside txn: expected SQLSTATE %s, got %v", stmt, SQLStateNoActiveSQLTransaction, r.err)
+		}
+		if c.state != 'I' {
+			t.Fatalf("%q outside txn: expected idle state 'I', got %q", stmt, c.state)
+		}
+	}
+
+	// 3) Unsupported transaction-mode SET statements outside an active transaction must fail closed with 0A000 and remain idle.
+	rejected := []string{
+		"SET TRANSACTION DEFERRABLE",
 		"SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY",
 		"SET default_transaction_isolation = 'serializable'",
 		"SET default_transaction_isolation='serializable'",
@@ -2534,7 +2547,7 @@ func TestPGWire_Uint64ColumnUsesOIDTextAndPreservesFullRange(t *testing.T) {
 	expectReady(t, c, 'I')
 }
 
-func TestPGWire_ChainedTxnTerminationRejectedFailClosed(t *testing.T) {
+func TestPGWire_ChainedTxnTerminationAndOptions(t *testing.T) {
 	env := startTestServer(t, Config{})
 	c := dialPG(t, "tcp", env.addr, false)
 	defer c.close()
@@ -2543,74 +2556,44 @@ func TestPGWire_ChainedTxnTerminationRejectedFailClosed(t *testing.T) {
 		t.Fatalf("CREATE TABLE: %v", res.err)
 	}
 
-	// BEGIN -> INSERT -> COMMIT AND CHAIN must fail with 0A000 before committing,
-	// transition the active transaction to 'E', and ROLLBACK must undo the insert.
+	// BEGIN -> INSERT -> COMMIT AND CHAIN commits row 1 and immediately starts a new tx ('T').
 	if res := c.simpleQuery(`BEGIN`); res.err != nil || res.state != 'T' {
 		t.Fatalf("BEGIN: err=%v state=%q", res.err, res.state)
 	}
-	if res := c.simpleQuery(`INSERT INTO chain_t (_id, v) VALUES ('1', 'uncommitted')`); res.err != nil || res.state != 'T' {
-		t.Fatalf("INSERT: err=%v state=%q", res.err, res.state)
+	if res := c.simpleQuery(`INSERT INTO chain_t (_id, v) VALUES ('1', 'committed1')`); res.err != nil || res.state != 'T' {
+		t.Fatalf("INSERT 1: err=%v state=%q", res.err, res.state)
 	}
-	res := c.simpleQuery(`COMMIT AND CHAIN`)
-	if res.err == nil {
-		t.Fatalf("COMMIT AND CHAIN: expected error, got success")
+	if res := c.simpleQuery(`COMMIT AND CHAIN`); res.err != nil || res.state != 'T' || res.tag != "COMMIT" {
+		t.Fatalf("COMMIT AND CHAIN: err=%v state=%q tag=%q, want COMMIT and 'T'", res.err, res.state, res.tag)
 	}
-	if res.err.Code != SQLStateFeatureNotSupported {
-		t.Fatalf("COMMIT AND CHAIN: SQLSTATE = %s, want %s (%v)", res.err.Code, SQLStateFeatureNotSupported, res.err)
-	}
-	if res.state != 'E' {
-		t.Fatalf("COMMIT AND CHAIN: state = %q, want 'E'", res.state)
-	}
-	// ROLLBACK AND CHAIN while in 'E' must also fail with 0A000 and keep 'E'.
-	res = c.simpleQuery(`ROLLBACK AND CHAIN`)
-	if res.err == nil || res.err.Code != SQLStateFeatureNotSupported || res.state != 'E' {
-		t.Fatalf("ROLLBACK AND CHAIN in 'E': err=%v state=%q, want 0A000 and 'E'", res.err, res.state)
-	}
-	// Plain ROLLBACK cleans up the aborted transaction and rolls back the insert.
-	if res := c.simpleQuery(`ROLLBACK`); res.err != nil || res.state != 'I' {
-		t.Fatalf("ROLLBACK: err=%v state=%q", res.err, res.state)
-	}
-	check := c.simpleQuery(`SELECT count(*) FROM chain_t`)
-	if check.err != nil || len(check.rows) != 1 || string(check.rows[0][0]) != "0" {
-		t.Fatalf("after ROLLBACK: rows = %q err = %v, want count 0", check.rows, check.err)
-	}
-
-	// ROLLBACK AND CHAIN in an active transaction must fail with 0A000 and transition to 'E'.
-	if res := c.simpleQuery(`BEGIN`); res.err != nil || res.state != 'T' {
-		t.Fatalf("BEGIN 2: err=%v state=%q", res.err, res.state)
-	}
-	if res := c.simpleQuery(`INSERT INTO chain_t (_id, v) VALUES ('2', 'uncommitted2')`); res.err != nil || res.state != 'T' {
+	// Insert row 2 in the chained tx, then ROLLBACK WORK AND CHAIN to discard it and keep 'T'.
+	if res := c.simpleQuery(`INSERT INTO chain_t (_id, v) VALUES ('2', 'rolledback2')`); res.err != nil || res.state != 'T' {
 		t.Fatalf("INSERT 2: err=%v state=%q", res.err, res.state)
 	}
-	res = c.simpleQuery(`ROLLBACK WORK AND CHAIN`)
-	if res.err == nil || res.err.Code != SQLStateFeatureNotSupported || res.state != 'E' {
-		t.Fatalf("ROLLBACK WORK AND CHAIN: err=%v state=%q, want 0A000 and 'E'", res.err, res.state)
+	if res := c.simpleQuery(`ROLLBACK WORK AND CHAIN`); res.err != nil || res.state != 'T' || res.tag != "ROLLBACK" {
+		t.Fatalf("ROLLBACK WORK AND CHAIN: err=%v state=%q tag=%q, want ROLLBACK and 'T'", res.err, res.state, res.tag)
 	}
-	if res := c.simpleQuery(`ROLLBACK`); res.err != nil || res.state != 'I' {
-		t.Fatalf("ROLLBACK 2: err=%v state=%q", res.err, res.state)
-	}
-	check = c.simpleQuery(`SELECT count(*) FROM chain_t`)
-	if check.err != nil || len(check.rows) != 1 || string(check.rows[0][0]) != "0" {
-		t.Fatalf("after ROLLBACK 2: rows = %q err = %v, want count 0", check.rows, check.err)
-	}
-
-	// COMMIT AND NO CHAIN (with optional WORK/TRANSACTION) succeeds and commits.
-	if res := c.simpleQuery(`BEGIN`); res.err != nil || res.state != 'T' {
-		t.Fatalf("BEGIN 3: err=%v state=%q", res.err, res.state)
-	}
-	if res := c.simpleQuery(`INSERT INTO chain_t (_id, v) VALUES ('3', 'committed')`); res.err != nil || res.state != 'T' {
+	// Insert row 3 in the third chained tx, then COMMIT TRANSACTION AND NO CHAIN to finish in 'I'.
+	if res := c.simpleQuery(`INSERT INTO chain_t (_id, v) VALUES ('3', 'committed3')`); res.err != nil || res.state != 'T' {
 		t.Fatalf("INSERT 3: err=%v state=%q", res.err, res.state)
 	}
 	if res := c.simpleQuery(`COMMIT TRANSACTION AND NO CHAIN`); res.err != nil || res.state != 'I' || res.tag != "COMMIT" {
 		t.Fatalf("COMMIT TRANSACTION AND NO CHAIN: err=%v state=%q tag=%q", res.err, res.state, res.tag)
 	}
-	check = c.simpleQuery(`SELECT count(*) FROM chain_t`)
-	if check.err != nil || len(check.rows) != 1 || string(check.rows[0][0]) != "1" {
-		t.Fatalf("after COMMIT AND NO CHAIN: rows = %q err = %v, want count 1", check.rows, check.err)
+	check := c.simpleQuery(`SELECT _id FROM chain_t ORDER BY _id`)
+	if check.err != nil || len(check.rows) != 2 || string(check.rows[0][0]) != "1" || string(check.rows[1][0]) != "3" {
+		t.Fatalf("after chained txns: rows = %q err = %v, want [1, 3]", check.rows, check.err)
 	}
 
-	// Unknown trailing tokens on COMMIT/ROLLBACK outside a transaction also fail with 0A000 cleanly.
-	for _, stmt := range []string{`COMMIT AND CHAIN`, `ROLLBACK AND CHAIN`, `COMMIT PREPARED 'x'`} {
+	// COMMIT AND CHAIN / ROLLBACK AND CHAIN outside a transaction return 25P01 cleanly.
+	for _, stmt := range []string{`COMMIT AND CHAIN`, `ROLLBACK AND CHAIN`} {
+		r := c.simpleQuery(stmt)
+		if r.err == nil || r.err.Code != SQLStateNoActiveSQLTransaction || r.state != 'I' {
+			t.Fatalf("%s outside txn: err=%v state=%q, want 25P01 and 'I'", stmt, r.err, r.state)
+		}
+	}
+	// Unknown trailing tokens on COMMIT/ROLLBACK outside a transaction still fail with 0A000 cleanly.
+	for _, stmt := range []string{`COMMIT PREPARED 'x'`, `COMMIT AND CHAIN EXTRA`} {
 		r := c.simpleQuery(stmt)
 		if r.err == nil || r.err.Code != SQLStateFeatureNotSupported || r.state != 'I' {
 			t.Fatalf("%s outside txn: err=%v state=%q, want 0A000 and 'I'", stmt, r.err, r.state)
@@ -3742,5 +3725,348 @@ func TestPGWire_TableFuncExtendedProtocolDescribe(t *testing.T) {
 	qualCols := ch.describeSelectASTWithContext(qualStarStmt, nil, false, nil, nil)
 	if len(qualCols) != 1 || qualCols[0].Name != "x" || qualCols[0].OID != OIDInt8 {
 		t.Fatalf("qualified star describe = %+v, want [{Name:x OID:%d}]", qualCols, OIDInt8)
+	}
+}
+
+func TestPGWire_CommitRollbackAndChainSemantics(t *testing.T) {
+	env := startTestServer(t, Config{DefaultEngine: "row"})
+	c := dialPG(t, "tcp", env.addr, false)
+	defer c.close()
+
+	if res := c.simpleQuery(`CREATE TABLE chain_sem (id bigint NOT NULL PRIMARY KEY, val text NOT NULL)`); res.err != nil {
+		t.Fatalf("CREATE TABLE: %v", res.err)
+	}
+	if res := c.simpleQuery(`SET application_name = 'base_app'`); res.err != nil {
+		t.Fatalf("SET application_name: %v", res.err)
+	}
+
+	// 1) COMMIT AND CHAIN in failed ('E') state emits ROLLBACK tag, discards aborted work,
+	// resets SET LOCAL, and immediately opens a fresh active transaction ('T').
+	if res := c.simpleQuery(`BEGIN`); res.err != nil || res.state != 'T' {
+		t.Fatalf("BEGIN: err=%v state=%q", res.err, res.state)
+	}
+	if res := c.simpleQuery(`SET LOCAL application_name = 'aborted_app'`); res.err != nil {
+		t.Fatalf("SET LOCAL: %v", res.err)
+	}
+	if res := c.simpleQuery(`INSERT INTO chain_sem (id, val) VALUES (1, 'discarded')`); res.err != nil {
+		t.Fatalf("INSERT 1: %v", res.err)
+	}
+	if res := c.simpleQuery(`SELECT * FROM missing_table_for_chain_test`); res.err == nil || res.state != 'E' {
+		t.Fatalf("expected error + state 'E', got err=%v state=%q", res.err, res.state)
+	}
+	if res := c.simpleQuery(`COMMIT AND CHAIN`); res.err != nil || res.state != 'T' || res.tag != "ROLLBACK" {
+		t.Fatalf("COMMIT AND CHAIN in 'E': err=%v state=%q tag=%q, want ROLLBACK and 'T'", res.err, res.state, res.tag)
+	}
+	if show := c.simpleQuery(`SHOW application_name`); show.err != nil || len(show.rows) != 1 || string(show.rows[0][0]) != "base_app" {
+		t.Fatalf("SHOW application_name after COMMIT AND CHAIN: got %+v, want base_app", show)
+	}
+	if res := c.simpleQuery(`INSERT INTO chain_sem (id, val) VALUES (2, 'kept')`); res.err != nil || res.state != 'T' {
+		t.Fatalf("INSERT 2 in chained tx: err=%v state=%q", res.err, res.state)
+	}
+	if res := c.simpleQuery(`COMMIT`); res.err != nil || res.state != 'I' {
+		t.Fatalf("COMMIT: err=%v state=%q", res.err, res.state)
+	}
+	chk := c.simpleQuery(`SELECT id, val FROM chain_sem ORDER BY id`)
+	if chk.err != nil || len(chk.rows) != 1 || string(chk.rows[0][0]) != "2" || string(chk.rows[0][1]) != "kept" {
+		t.Fatalf("after COMMIT AND CHAIN recovery: rows=%q err=%v, want [(2, kept)]", chk.rows, chk.err)
+	}
+
+	// 2) COMMIT AND CHAIN and ROLLBACK AND CHAIN preserve READ ONLY transaction characteristics.
+	if res := c.simpleQuery(`BEGIN READ ONLY`); res.err != nil || res.state != 'T' {
+		t.Fatalf("BEGIN READ ONLY: err=%v state=%q", res.err, res.state)
+	}
+	if res := c.simpleQuery(`COMMIT WORK AND CHAIN`); res.err != nil || res.state != 'T' || res.tag != "COMMIT" {
+		t.Fatalf("COMMIT WORK AND CHAIN: err=%v state=%q tag=%q", res.err, res.state, res.tag)
+	}
+	if ins := c.simpleQuery(`INSERT INTO chain_sem (id, val) VALUES (3, 'ro_blocked')`); ins.err == nil || ins.err.Code != SQLStateReadOnlySQLTransaction || ins.state != 'E' {
+		t.Fatalf("INSERT in chained READ ONLY tx: expected 25006 + 'E', got err=%v state=%q", ins.err, ins.state)
+	}
+	if res := c.simpleQuery(`ROLLBACK TRANSACTION AND CHAIN`); res.err != nil || res.state != 'T' || res.tag != "ROLLBACK" {
+		t.Fatalf("ROLLBACK TRANSACTION AND CHAIN: err=%v state=%q tag=%q", res.err, res.state, res.tag)
+	}
+	if ins := c.simpleQuery(`INSERT INTO chain_sem (id, val) VALUES (4, 'ro_blocked2')`); ins.err == nil || ins.err.Code != SQLStateReadOnlySQLTransaction || ins.state != 'E' {
+		t.Fatalf("INSERT after ROLLBACK AND CHAIN in READ ONLY tx: expected 25006 + 'E', got err=%v state=%q", ins.err, ins.state)
+	}
+	if res := c.simpleQuery(`ROLLBACK`); res.err != nil || res.state != 'I' {
+		t.Fatalf("ROLLBACK: err=%v state=%q", res.err, res.state)
+	}
+}
+
+func TestPGWire_SetLocalSavepointAware(t *testing.T) {
+	env := startTestServer(t, Config{DefaultEngine: "row"})
+	c := dialPG(t, "tcp", env.addr, false)
+	defer c.close()
+
+	expectShow := func(param, want string) {
+		t.Helper()
+		res := c.simpleQuery("SHOW " + param)
+		if res.err != nil || len(res.rows) != 1 || string(res.rows[0][0]) != want {
+			t.Fatalf("SHOW %s = %+v, want %q", param, res, want)
+		}
+	}
+
+	if res := c.simpleQuery(`SET application_name = 'orig'`); res.err != nil {
+		t.Fatalf("SET application_name: %v", res.err)
+	}
+	expectShow("application_name", "orig")
+
+	// 1) Outside a transaction, SET LOCAL is a no-op and does not persist.
+	if res := c.simpleQuery(`SET LOCAL application_name = 'ignored_outside'`); res.err != nil || res.state != 'I' || res.tag != "SET" {
+		t.Fatalf("SET LOCAL outside tx: err=%v state=%q tag=%q", res.err, res.state, res.tag)
+	}
+	expectShow("application_name", "orig")
+	if res := c.simpleQuery(`SET LOCAL custom_ephemeral = 'ignored'`); res.err != nil || res.state != 'I' {
+		t.Fatalf("SET LOCAL custom outside tx: err=%v state=%q", res.err, res.state)
+	}
+	if show := c.simpleQuery(`SHOW custom_ephemeral`); show.err == nil || show.err.Code != SQLStateUndefinedObject {
+		t.Fatalf("SHOW custom_ephemeral outside tx: expected 42704, got %+v", show)
+	}
+
+	// 2) Inside a transaction, SET LOCAL is visible during the tx and restored on COMMIT,
+	// and rolled back to savepoint state on ROLLBACK TO SAVEPOINT.
+	if res := c.simpleQuery(`BEGIN`); res.err != nil || res.state != 'T' {
+		t.Fatalf("BEGIN: err=%v state=%q", res.err, res.state)
+	}
+	if res := c.simpleQuery(`SET LOCAL application_name = 'tx_val'`); res.err != nil {
+		t.Fatalf("SET LOCAL tx_val: %v", res.err)
+	}
+	if res := c.simpleQuery(`SET LOCAL custom_ephemeral = 'tx_only'`); res.err != nil {
+		t.Fatalf("SET LOCAL custom_ephemeral: %v", res.err)
+	}
+	expectShow("application_name", "tx_val")
+	expectShow("custom_ephemeral", "tx_only")
+
+	if res := c.simpleQuery(`SAVEPOINT sp1`); res.err != nil {
+		t.Fatalf("SAVEPOINT sp1: %v", res.err)
+	}
+	if res := c.simpleQuery(`SET LOCAL application_name = 'sp1_val'`); res.err != nil {
+		t.Fatalf("SET LOCAL sp1_val: %v", res.err)
+	}
+	if res := c.simpleQuery(`SAVEPOINT sp2`); res.err != nil {
+		t.Fatalf("SAVEPOINT sp2: %v", res.err)
+	}
+	if res := c.simpleQuery(`SET LOCAL application_name = 'sp2_val'`); res.err != nil {
+		t.Fatalf("SET LOCAL sp2_val: %v", res.err)
+	}
+	if res := c.simpleQuery(`SET LOCAL sp2_only = 'gone_after_rb'`); res.err != nil {
+		t.Fatalf("SET LOCAL sp2_only: %v", res.err)
+	}
+	expectShow("application_name", "sp2_val")
+	expectShow("sp2_only", "gone_after_rb")
+
+	// ROLLBACK TO SAVEPOINT sp1 restores values to state at sp1 creation ('tx_val') and removes sp2_only.
+	if res := c.simpleQuery(`ROLLBACK TO SAVEPOINT sp1`); res.err != nil || res.state != 'T' {
+		t.Fatalf("ROLLBACK TO sp1: err=%v state=%q", res.err, res.state)
+	}
+	expectShow("application_name", "tx_val")
+	expectShow("custom_ephemeral", "tx_only")
+	if show := c.simpleQuery(`SHOW sp2_only`); show.err == nil || show.err.Code != SQLStateUndefinedObject {
+		t.Fatalf("SHOW sp2_only after ROLLBACK TO sp1: expected 42704, got %+v", show)
+	}
+
+	// RELEASE SAVEPOINT promotes inner SET LOCAL to outer savepoint depth.
+	if res := c.simpleQuery(`SAVEPOINT sp_inner`); res.err != nil {
+		t.Fatalf("SAVEPOINT sp_inner: %v", res.err)
+	}
+	if res := c.simpleQuery(`SET LOCAL application_name = 'released_val'`); res.err != nil {
+		t.Fatalf("SET LOCAL released_val: %v", res.err)
+	}
+	if res := c.simpleQuery(`RELEASE SAVEPOINT sp_inner`); res.err != nil {
+		t.Fatalf("RELEASE SAVEPOINT sp_inner: %v", res.err)
+	}
+	expectShow("application_name", "released_val")
+	// Rolling back to sp1 still undoes released_val because sp_inner was inside sp1.
+	if res := c.simpleQuery(`ROLLBACK TO SAVEPOINT sp1`); res.err != nil {
+		t.Fatalf("ROLLBACK TO sp1 (2): %v", res.err)
+	}
+	expectShow("application_name", "tx_val")
+
+	// COMMIT restores pre-tx values and removes newly-introduced local params.
+	if res := c.simpleQuery(`COMMIT`); res.err != nil || res.state != 'I' {
+		t.Fatalf("COMMIT: err=%v state=%q", res.err, res.state)
+	}
+	expectShow("application_name", "orig")
+	if show := c.simpleQuery(`SHOW custom_ephemeral`); show.err == nil || show.err.Code != SQLStateUndefinedObject {
+		t.Fatalf("SHOW custom_ephemeral after COMMIT: expected 42704, got %+v", show)
+	}
+
+	// 3) ROLLBACK also restores pre-tx values (including mixed-case built-in GUC TimeZone).
+	expectShow("TimeZone", "UTC")
+	if res := c.simpleQuery(`BEGIN`); res.err != nil {
+		t.Fatalf("BEGIN 2: %v", res.err)
+	}
+	if res := c.simpleQuery(`SET LOCAL TimeZone = 'America/New_York'`); res.err != nil {
+		t.Fatalf("SET LOCAL TimeZone: %v", res.err)
+	}
+	expectShow("TimeZone", "America/New_York")
+	if res := c.simpleQuery(`ROLLBACK`); res.err != nil || res.state != 'I' {
+		t.Fatalf("ROLLBACK 2: err=%v state=%q", res.err, res.state)
+	}
+	expectShow("TimeZone", "UTC")
+}
+
+func TestPGWire_SetTransaction(t *testing.T) {
+	env := startTestServer(t, Config{DefaultEngine: "row"})
+	c := dialPG(t, "tcp", env.addr, false)
+	defer c.close()
+
+	if res := c.simpleQuery(`CREATE TABLE set_tx_t (id bigint NOT NULL PRIMARY KEY, val text NOT NULL)`); res.err != nil {
+		t.Fatalf("CREATE TABLE: %v", res.err)
+	}
+
+	// 1) Outside a transaction -> 25P01.
+	if res := c.simpleQuery(`SET TRANSACTION READ ONLY`); res.err == nil || res.err.Code != SQLStateNoActiveSQLTransaction || res.state != 'I' {
+		t.Fatalf("SET TRANSACTION outside tx: err=%v state=%q, want 25P01 and 'I'", res.err, res.state)
+	}
+	// Empty SET TRANSACTION -> 42601.
+	if res := c.simpleQuery(`SET TRANSACTION`); res.err == nil || res.err.Code != SQLStateSyntaxError || res.state != 'I' {
+		t.Fatalf("SET TRANSACTION empty: err=%v state=%q, want 42601 and 'I'", res.err, res.state)
+	}
+
+	// 2) Inside a transaction before any query: SET TRANSACTION READ ONLY succeeds and blocks writes.
+	if res := c.simpleQuery(`BEGIN`); res.err != nil || res.state != 'T' {
+		t.Fatalf("BEGIN: err=%v state=%q", res.err, res.state)
+	}
+	if res := c.simpleQuery(`SET LOCAL application_name = 'tx_ro'`); res.err != nil {
+		t.Fatalf("SET LOCAL before SET TRANSACTION: %v", res.err)
+	}
+	if res := c.simpleQuery(`SET TRANSACTION READ ONLY`); res.err != nil || res.state != 'T' || res.tag != "SET" {
+		t.Fatalf("SET TRANSACTION READ ONLY: err=%v state=%q tag=%q", res.err, res.state, res.tag)
+	}
+	if show := c.simpleQuery(`SHOW application_name`); show.err != nil || len(show.rows) != 1 || string(show.rows[0][0]) != "tx_ro" {
+		t.Fatalf("SET LOCAL should survive SET TRANSACTION reopen: got %+v", show)
+	}
+	if ins := c.simpleQuery(`INSERT INTO set_tx_t (id, val) VALUES (1, 'blocked')`); ins.err == nil || ins.err.Code != SQLStateReadOnlySQLTransaction || ins.state != 'E' {
+		t.Fatalf("INSERT in SET TRANSACTION READ ONLY: expected 25006 + 'E', got err=%v state=%q", ins.err, ins.state)
+	}
+	// SET TRANSACTION in 'E' state returns 25P02.
+	if res := c.simpleQuery(`SET TRANSACTION READ WRITE`); res.err == nil || res.err.Code != SQLStateInFailedTxn || res.state != 'E' {
+		t.Fatalf("SET TRANSACTION in 'E': expected 25P02 + 'E', got err=%v state=%q", res.err, res.state)
+	}
+	if res := c.simpleQuery(`ROLLBACK`); res.err != nil || res.state != 'I' {
+		t.Fatalf("ROLLBACK: err=%v state=%q", res.err, res.state)
+	}
+
+	// 3) Option merging: BEGIN READ ONLY + SET TRANSACTION ISOLATION LEVEL REPEATABLE READ preserves READ ONLY.
+	if res := c.simpleQuery(`BEGIN READ ONLY`); res.err != nil {
+		t.Fatalf("BEGIN READ ONLY: %v", res.err)
+	}
+	if res := c.simpleQuery(`SET TRANSACTION ISOLATION LEVEL REPEATABLE READ`); res.err != nil || res.state != 'T' || res.tag != "SET" {
+		t.Fatalf("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ: err=%v state=%q tag=%q", res.err, res.state, res.tag)
+	}
+	if ins := c.simpleQuery(`INSERT INTO set_tx_t (id, val) VALUES (2, 'still_ro')`); ins.err == nil || ins.err.Code != SQLStateReadOnlySQLTransaction {
+		t.Fatalf("expected READ ONLY preserved after SET TRANSACTION ISOLATION LEVEL, got %+v", ins)
+	}
+	if res := c.simpleQuery(`ROLLBACK`); res.err != nil {
+		t.Fatalf("ROLLBACK: %v", res.err)
+	}
+
+	// 4) BEGIN READ ONLY + SET TRANSACTION READ WRITE allows writes.
+	if res := c.simpleQuery(`BEGIN READ ONLY`); res.err != nil {
+		t.Fatalf("BEGIN READ ONLY: %v", res.err)
+	}
+	if res := c.simpleQuery(`SET TRANSACTION READ WRITE`); res.err != nil || res.tag != "SET" {
+		t.Fatalf("SET TRANSACTION READ WRITE: err=%v tag=%q", res.err, res.tag)
+	}
+	if ins := c.simpleQuery(`INSERT INTO set_tx_t (id, val) VALUES (3, 'writable')`); ins.err != nil {
+		t.Fatalf("INSERT after SET TRANSACTION READ WRITE: %v", ins.err)
+	}
+	// 5) Calling SET TRANSACTION after a query/DML has executed returns 25001 and aborts the tx.
+	if res := c.simpleQuery(`SET TRANSACTION READ ONLY`); res.err == nil || res.err.Code != SQLStateActiveSQLTransaction || res.state != 'E' {
+		t.Fatalf("SET TRANSACTION after DML: expected 25001 + 'E', got err=%v state=%q", res.err, res.state)
+	}
+	if res := c.simpleQuery(`ROLLBACK`); res.err != nil || res.state != 'I' {
+		t.Fatalf("ROLLBACK: err=%v state=%q", res.err, res.state)
+	}
+
+	// Also verify SELECT 1 counts as an executed query before SET TRANSACTION.
+	if res := c.simpleQuery(`BEGIN`); res.err != nil {
+		t.Fatalf("BEGIN: %v", res.err)
+	}
+	if res := c.simpleQuery(`SELECT 1`); res.err != nil {
+		t.Fatalf("SELECT 1: %v", res.err)
+	}
+	if res := c.simpleQuery(`SET TRANSACTION READ ONLY`); res.err == nil || res.err.Code != SQLStateActiveSQLTransaction || res.state != 'E' {
+		t.Fatalf("SET TRANSACTION after SELECT 1: expected 25001 + 'E', got err=%v state=%q", res.err, res.state)
+	}
+	if res := c.simpleQuery(`ROLLBACK`); res.err != nil || res.state != 'I' {
+		t.Fatalf("ROLLBACK: err=%v state=%q", res.err, res.state)
+	}
+}
+
+func TestPGWire_MultiStmt_InTxSavepointsAndChain(t *testing.T) {
+	env := startTestServer(t, Config{DefaultEngine: "row"})
+	c := dialPG(t, "tcp", env.addr, false)
+	defer c.close()
+
+	if res := c.simpleQuery(`CREATE TABLE ms_sp (id bigint NOT NULL PRIMARY KEY, val text NOT NULL)`); res.err != nil {
+		t.Fatalf("CREATE TABLE: %v", res.err)
+	}
+	if res := c.simpleQuery(`SET application_name = 'outer_app'`); res.err != nil {
+		t.Fatalf("SET application_name: %v", res.err)
+	}
+
+	// 1) Full BEGIN; INSERT; SAVEPOINT; INSERT; ROLLBACK TO; COMMIT; in a single Simple Query message.
+	res := c.simpleQueryBatch(`
+		BEGIN;
+		INSERT INTO ms_sp (id, val) VALUES (1, 'keep');
+		SAVEPOINT s;
+		INSERT INTO ms_sp (id, val) VALUES (2, 'discard');
+		ROLLBACK TO s;
+		COMMIT;
+	`)
+	if res.err != nil || res.afterErrMsg != 0 || res.state != 'I' {
+		t.Fatalf("BEGIN..SAVEPOINT..ROLLBACK TO..COMMIT batch failed: %+v", res)
+	}
+	wantTags := []string{"BEGIN", "INSERT 0 1", "SAVEPOINT", "INSERT 0 1", "ROLLBACK", "COMMIT"}
+	if len(res.stmts) != len(wantTags) {
+		t.Fatalf("got %d stmts, want %d: %+v", len(res.stmts), len(wantTags), res.stmts)
+	}
+	for i, wt := range wantTags {
+		if res.stmts[i].tag != wt {
+			t.Fatalf("stmt[%d].tag = %q, want %q", i, res.stmts[i].tag, wt)
+		}
+	}
+	chk := c.simpleQuery(`SELECT id, val FROM ms_sp ORDER BY id`)
+	if chk.err != nil || len(chk.rows) != 1 || string(chk.rows[0][0]) != "1" || string(chk.rows[0][1]) != "keep" {
+		t.Fatalf("expected only row (1, keep), got %+v", chk)
+	}
+
+	// 2) Multi-statement Simple Query inside an already-open transaction with SET LOCAL + SAVEPOINT + COMMIT AND CHAIN.
+	if r := c.simpleQuery(`BEGIN`); r.err != nil || r.state != 'T' {
+		t.Fatalf("BEGIN: err=%v state=%q", r.err, r.state)
+	}
+	res = c.simpleQueryBatch(`
+		SET LOCAL application_name = 'tx_app';
+		INSERT INTO ms_sp (id, val) VALUES (10, 'in_tx');
+		SAVEPOINT sp1;
+		SET LOCAL application_name = 'sp_app';
+		SHOW application_name;
+		INSERT INTO ms_sp (id, val) VALUES (11, 'rolled_back');
+		ROLLBACK TO SAVEPOINT sp1;
+		SHOW application_name;
+		COMMIT AND CHAIN;
+		SHOW application_name;
+		INSERT INTO ms_sp (id, val) VALUES (12, 'chained');
+		COMMIT;
+	`)
+	if res.err != nil || res.afterErrMsg != 0 || res.state != 'I' {
+		t.Fatalf("in-tx multi-stmt batch failed: %+v", res)
+	}
+	if len(res.stmts) != 12 {
+		t.Fatalf("expected 12 stmt results, got %d: %+v", len(res.stmts), res.stmts)
+	}
+	if string(res.stmts[4].rows[0][0]) != "sp_app" {
+		t.Fatalf("SHOW inside sp1 = %q, want sp_app", res.stmts[4].rows[0][0])
+	}
+	if string(res.stmts[7].rows[0][0]) != "tx_app" {
+		t.Fatalf("SHOW after ROLLBACK TO sp1 = %q, want tx_app", res.stmts[7].rows[0][0])
+	}
+	if string(res.stmts[9].rows[0][0]) != "outer_app" {
+		t.Fatalf("SHOW after COMMIT AND CHAIN = %q, want outer_app", res.stmts[9].rows[0][0])
+	}
+	chk = c.simpleQuery(`SELECT id FROM ms_sp ORDER BY id`)
+	if chk.err != nil || len(chk.rows) != 3 || string(chk.rows[0][0]) != "1" || string(chk.rows[1][0]) != "10" || string(chk.rows[2][0]) != "12" {
+		t.Fatalf("expected rows [1, 10, 12], got %+v", chk)
 	}
 }
