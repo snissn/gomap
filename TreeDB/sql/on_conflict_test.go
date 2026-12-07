@@ -217,3 +217,80 @@ func TestSQL_OnConflictConcurrentAutocommit(t *testing.T) {
 		t.Fatalf("concurrent upsert total=%d, want %d (lost update!)", total, workers*iters)
 	}
 }
+
+func TestSQL_OnConflictPreservesByteaRowAndDottedUniqueAndConcurrentUnique(t *testing.T) {
+	ctx := context.Background()
+	db := openOnConflictTestDB(t)
+	db.SetMaxOpenConns(8)
+
+	// 1. ENGINE=row BYTEA column preserved across DO UPDATE of unrelated column.
+	if _, err := db.ExecContext(ctx, `CREATE TABLE blobs (id TEXT NOT NULL PRIMARY KEY, v BIGINT NOT NULL, payload BYTEA) ENGINE = row`); err != nil {
+		t.Fatalf("CREATE TABLE blobs: %v", err)
+	}
+	wantPayload := []byte{0x01, 0x02, 0x03}
+	if _, err := db.ExecContext(ctx, `INSERT INTO blobs (id, v, payload) VALUES ('b1', 10, ?)`, wantPayload); err != nil {
+		t.Fatalf("seed blob: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO blobs (id, v, payload) VALUES ('b1', 20, ?) ON CONFLICT (id) DO UPDATE SET v = EXCLUDED.v`, []byte{0x09}); err != nil {
+		t.Fatalf("upsert blob v: %v", err)
+	}
+	var gotV int64
+	var gotPayload []byte
+	if err := db.QueryRowContext(ctx, `SELECT v, payload FROM blobs WHERE id = 'b1'`).Scan(&gotV, &gotPayload); err != nil {
+		t.Fatalf("select blob: %v", err)
+	}
+	if gotV != 20 || string(gotPayload) != string(wantPayload) {
+		t.Fatalf("after upsert: v=%d payload=%x, want v=20 payload=%x", gotV, gotPayload, wantPayload)
+	}
+
+	// 2. Dotted nested unique index path resolved on ON CONFLICT DO NOTHING.
+	if _, err := db.ExecContext(ctx, `CREATE TABLE nested_u WITH (document_format = 'json')`); err != nil {
+		t.Fatalf("CREATE TABLE nested_u: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `CREATE UNIQUE INDEX idx_nested_country ON nested_u (author.country)`); err != nil {
+		t.Fatalf("CREATE UNIQUE INDEX dotted: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO nested_u (_id, _doc) VALUES ('n1', '{"author":{"country":"US"},"v":1}')`); err != nil {
+		t.Fatalf("seed nested_u: %v", err)
+	}
+	res, err := db.ExecContext(ctx, `INSERT INTO nested_u (_id, _doc) VALUES ('n2', '{"author":{"country":"US"},"v":2}') ON CONFLICT DO NOTHING`)
+	if err != nil {
+		t.Fatalf("dotted ON CONFLICT DO NOTHING: %v", err)
+	}
+	if n, _ := res.RowsAffected(); n != 0 {
+		t.Fatalf("dotted ON CONFLICT DO NOTHING RowsAffected=%d, want 0", n)
+	}
+
+	// 3. Concurrent autocommit upserts targeting a unique secondary index with distinct IDs.
+	if _, err := db.ExecContext(ctx, `CREATE TABLE sec_u WITH (document_format = 'json')`); err != nil {
+		t.Fatalf("CREATE TABLE sec_u: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `CREATE UNIQUE INDEX idx_sec_u_code ON sec_u (code)`); err != nil {
+		t.Fatalf("CREATE UNIQUE INDEX sec_u: %v", err)
+	}
+	const workers = 8
+	errCh := make(chan error, workers)
+	var wg sync.WaitGroup
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			q := fmt.Sprintf(`INSERT INTO sec_u (_id, code, v) VALUES ('id_%d', 'shared_code', 1) ON CONFLICT (code) DO UPDATE SET v = sec_u.v + EXCLUDED.v`, id)
+			if _, err := db.ExecContext(ctx, q); err != nil {
+				errCh <- fmt.Errorf("worker %d: %w", id, err)
+			}
+		}(w)
+	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatal(err)
+	}
+	var sumV int64
+	if err := db.QueryRowContext(ctx, `SELECT v FROM sec_u WHERE code = 'shared_code'`).Scan(&sumV); err != nil {
+		t.Fatalf("select sec_u: %v", err)
+	}
+	if sumV != workers {
+		t.Fatalf("concurrent unique secondary index upsert v=%d, want %d", sumV, workers)
+	}
+}

@@ -3,6 +3,7 @@ package sql
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -67,6 +68,10 @@ func execInsertOnConflictAutocommit(
 	selectColCount int,
 ) (int64, error) {
 	const maxConflictRetries = 64
+	// Track consecutive ErrUniqueIndexConflict retries where no targeted
+	// conflict was found so an untargeted secondary unique index violation
+	// fails promptly instead of burning all retries.
+	consecutiveUntargetedUnique := 0
 	for attempt := 0; attempt < maxConflictRetries; attempt++ {
 		if err := ctx.Err(); err != nil {
 			return 0, err
@@ -76,7 +81,7 @@ func execInsertOnConflictAutocommit(
 			return 0, err
 		}
 		var stagedTemplateJSON map[string]map[string][]byte
-		n, err := execInsertOnConflictInTx(ctx, mgr, tx, &stagedTemplateJSON, stmt, params, selectColCount)
+		n, target, err := execInsertOnConflictInTxWithTarget(ctx, mgr, tx, &stagedTemplateJSON, stmt, params, selectColCount)
 		if err != nil {
 			_ = tx.Abort()
 			return 0, err
@@ -86,7 +91,20 @@ func execInsertOnConflictAutocommit(
 			return n, nil
 		}
 		_ = tx.Abort()
-		if errors.Is(err, collections.ErrTxnConflict) {
+		retryable := errors.Is(err, collections.ErrTxnConflict)
+		if !retryable && errors.Is(err, collections.ErrUniqueIndexConflict) && len(target.uniqueFields) > 0 {
+			// Concurrent autocommit inserts with different IDs racing on the
+			// same previously-absent targeted unique secondary index key surface
+			// as ErrUniqueIndexConflict at Commit time. Retry against a fresh
+			// snapshot so the loser observes the winner's committed row.
+			consecutiveUntargetedUnique++
+			if consecutiveUntargetedUnique <= 2 {
+				retryable = true
+			}
+		} else {
+			consecutiveUntargetedUnique = 0
+		}
+		if retryable {
 			if attempt+1 < maxConflictRetries {
 				backoff := time.Duration(1+attempt%8) * 500 * time.Microsecond
 				timer := time.NewTimer(backoff)
@@ -113,20 +131,33 @@ func execInsertOnConflictInTx(
 	params []ParamValue,
 	selectColCount int,
 ) (int64, error) {
+	n, _, err := execInsertOnConflictInTxWithTarget(ctx, mgr, tx, stagedTemplateJSON, stmt, params, selectColCount)
+	return n, err
+}
+
+func execInsertOnConflictInTxWithTarget(
+	ctx context.Context,
+	mgr *collections.CollectionManager,
+	tx *collections.Transaction,
+	stagedTemplateJSON *map[string]map[string][]byte,
+	stmt *InsertStmt,
+	params []ParamValue,
+	selectColCount int,
+) (int64, onConflictTarget, error) {
 	if err := ctx.Err(); err != nil {
-		return 0, err
+		return 0, onConflictTarget{}, err
 	}
 	meta, err := tx.Meta(stmt.Table)
 	if err != nil {
-		return 0, err
+		return 0, onConflictTarget{}, err
 	}
 	target, err := validateOnConflictTarget(meta, stmt.OnConflict)
 	if err != nil {
-		return 0, err
+		return 0, onConflictTarget{}, err
 	}
 	col, err := mgr.OpenCollection(stmt.Table)
 	if err != nil {
-		return 0, err
+		return 0, target, err
 	}
 	format := normalizeDocFormat(col.StorageLayoutSummary().DocumentFormat)
 
@@ -134,30 +165,30 @@ func execInsertOnConflictInTx(
 	if len(stmt.Columns) == 0 {
 		schemaCols := DeclaredSchemaColumns(meta)
 		if len(schemaCols) == 0 {
-			return 0, fmt.Errorf("treedb/sql: positional INSERT INTO %q requires declared schema columns; specify an explicit column list", stmt.Table)
+			return 0, target, fmt.Errorf("treedb/sql: positional INSERT INTO %q requires declared schema columns; specify an explicit column list", stmt.Table)
 		}
 		if selectColCount >= 0 && selectColCount > len(schemaCols) {
-			return 0, fmt.Errorf("treedb/sql: INSERT into %q has more expressions (%d) than target columns (%d)", stmt.Table, selectColCount, len(schemaCols))
+			return 0, target, fmt.Errorf("treedb/sql: INSERT into %q has more expressions (%d) than target columns (%d)", stmt.Table, selectColCount, len(schemaCols))
 		}
 		for _, row := range stmt.Rows {
 			if len(row) > len(schemaCols) {
-				return 0, fmt.Errorf("treedb/sql: INSERT into %q has more expressions (%d) than target columns (%d)", stmt.Table, len(row), len(schemaCols))
+				return 0, target, fmt.Errorf("treedb/sql: INSERT into %q has more expressions (%d) than target columns (%d)", stmt.Table, len(row), len(schemaCols))
 			}
 		}
 		copied := *stmt
 		copied.Columns = schemaCols
 		effectiveStmt = &copied
 	} else if selectColCount >= 0 && selectColCount != len(stmt.Columns) {
-		return 0, fmt.Errorf("%w: INSERT SELECT column count %d does not match target column count %d", ErrSyntax, selectColCount, len(stmt.Columns))
+		return 0, target, fmt.Errorf("%w: INSERT SELECT column count %d does not match target column count %d", ErrSyntax, selectColCount, len(stmt.Columns))
 	}
 	stmt = effectiveStmt
 
 	idColIdx, docColIdx, err := resolveInsertColumnLayout(meta, stmt)
 	if err != nil {
-		return 0, err
+		return 0, target, err
 	}
 	if len(stmt.Rows) == 0 {
-		return 0, nil
+		return 0, target, nil
 	}
 
 	var (
@@ -168,20 +199,20 @@ func execInsertOnConflictInTx(
 	)
 	if meta.Options.RowSchema != nil {
 		if docColIdx >= 0 {
-			return 0, fmt.Errorf("%w: raw %q document insert is not supported on strict row-schema table %q; insert declared columns instead", ErrUnsupportedSQL, stmt.Columns[docColIdx], stmt.Table)
+			return 0, target, fmt.Errorf("%w: raw %q document insert is not supported on strict row-schema table %q; insert declared columns instead", ErrUnsupportedSQL, stmt.Columns[docColIdx], stmt.Table)
 		}
 		ids, rowValues, err = prepareInsertRowSchema(ctx, mgr, col, meta.Options.RowSchema, stmt, params, idColIdx)
 		if err != nil {
-			return 0, err
+			return 0, target, err
 		}
 		docs, rawJSONs, err = encodeRowSchemaValuesForTx(meta.Options.RowSchema, rowValues, format)
 		if err != nil {
-			return 0, err
+			return 0, target, err
 		}
 	} else {
 		ids, docs, err = prepareInsertDocs(stmt, params, format, idColIdx, docColIdx)
 		if err != nil {
-			return 0, err
+			return 0, target, err
 		}
 		if format == collections.DocumentFormatTemplateV1 {
 			rawJSONs = make([][]byte, len(docs))
@@ -190,7 +221,7 @@ func execInsertOnConflictInTx(
 				var enc collections.TemplateV1Encoder
 				b, err := enc.EncodeDocumentJSON(rawJSON)
 				if err != nil {
-					return 0, err
+					return 0, target, err
 				}
 				docs[i] = b
 			}
@@ -237,7 +268,7 @@ func execInsertOnConflictInTx(
 	for i := range ids {
 		if err := ctx.Err(); err != nil {
 			rollbackStmt()
-			return 0, err
+			return 0, target, err
 		}
 		proposedID := ids[i]
 		proposedDoc := docs[i]
@@ -252,10 +283,10 @@ func execInsertOnConflictInTx(
 			proposedFields = rowSchemaValuesToFieldMap(meta.Options.RowSchema, rowValues[i], proposedID)
 		} else {
 			var fErr error
-			proposedFields, fErr = decodeDocToFieldMap(col, format, proposedDoc, proposedRawJSON, len(proposedRawJSON) > 0, proposedID)
+			proposedFields, fErr = decodeDocToFieldMap(col, format, meta.Options.RowSchema, proposedDoc, proposedRawJSON, len(proposedRawJSON) > 0, proposedID)
 			if fErr != nil {
 				rollbackStmt()
-				return 0, fErr
+				return 0, target, fErr
 			}
 		}
 
@@ -269,7 +300,7 @@ func execInsertOnConflictInTx(
 			cur, found, gErr := tx.GetInto(stmt.Table, proposedID, nil)
 			if gErr != nil {
 				rollbackStmt()
-				return 0, gErr
+				return 0, target, gErr
 			}
 			if found {
 				conflictID = proposedID
@@ -278,10 +309,10 @@ func execInsertOnConflictInTx(
 			}
 		}
 		if !hasConflict && len(target.uniqueFields) > 0 {
-			cID, cDoc, cFound, uErr := findUniqueFieldConflictInTx(col, format, tx, *stagedTemplateJSON, stmt.Table, target.uniqueFields, proposedFields)
+			cID, cDoc, cFound, uErr := findUniqueFieldConflictInTx(col, format, meta.Options.RowSchema, tx, *stagedTemplateJSON, stmt.Table, target.uniqueFields, proposedFields)
 			if uErr != nil {
 				rollbackStmt()
-				return 0, uErr
+				return 0, target, uErr
 			}
 			if cFound {
 				conflictID = cID
@@ -294,7 +325,7 @@ func execInsertOnConflictInTx(
 			// No targeted conflict: perform normal insert (untargeted conflicts still fail with 23505).
 			if _, iErr := tx.Insert(stmt.Table, proposedID, proposedDoc); iErr != nil {
 				rollbackStmt()
-				return 0, iErr
+				return 0, target, iErr
 			}
 			undoLog = append(undoLog, undoEntry{
 				id:      append([]byte(nil), proposedID...),
@@ -316,14 +347,14 @@ func execInsertOnConflictInTx(
 		// ON CONFLICT DO UPDATE: reject affecting the same row twice in one statement.
 		if _, dup := affectedIDs[string(conflictID)]; dup {
 			rollbackStmt()
-			return 0, ErrOnConflictSecondUpdate
+			return 0, target, ErrOnConflictSecondUpdate
 		}
 
 		stagedRaw, hasStagedRaw := lookupStagedTemplateJSON(*stagedTemplateJSON, stmt.Table, conflictID)
-		existingFields, dErr := decodeDocToFieldMap(col, format, existingDoc, stagedRaw, hasStagedRaw, conflictID)
+		existingFields, dErr := decodeDocToFieldMap(col, format, meta.Options.RowSchema, existingDoc, stagedRaw, hasStagedRaw, conflictID)
 		if dErr != nil {
 			rollbackStmt()
-			return 0, dErr
+			return 0, target, dErr
 		}
 
 		evalTbl, evalRow := buildOnConflictEvalTable(stmt.Table, existingFields, proposedFields)
@@ -332,12 +363,12 @@ func execInsertOnConflictInTx(
 			ce, cErr := compileMemExpr(normWhere, evalTbl, params)
 			if cErr != nil {
 				rollbackStmt()
-				return 0, cErr
+				return 0, target, cErr
 			}
 			ok, bErr := ce.evalBool(evalRow)
 			if bErr != nil {
 				rollbackStmt()
-				return 0, bErr
+				return 0, target, bErr
 			}
 			if !ok {
 				// WHERE predicate did not match: skip update (0 rows affected).
@@ -352,12 +383,12 @@ func execInsertOnConflictInTx(
 			ce, cErr := compileMemExpr(normVal, evalTbl, params)
 			if cErr != nil {
 				rollbackStmt()
-				return 0, cErr
+				return 0, target, cErr
 			}
 			v, eErr := ce.eval(evalRow)
 			if eErr != nil {
 				rollbackStmt()
-				return 0, eErr
+				return 0, target, eErr
 			}
 			if v.Kind == query.KindMissing {
 				v = query.NullValue()
@@ -375,7 +406,7 @@ func execInsertOnConflictInTx(
 			for cIdx, colDef := range schema.Columns {
 				curVal, ok := existingFields[colDef.Name]
 				if !ok {
-					curVal = existingFields[strings.ToLower(colDef.Name)]
+					curVal, ok = existingFields[strings.ToLower(colDef.Name)]
 				}
 				if !ok || curVal.Kind == query.KindMissing {
 					curVal = query.NullValue()
@@ -383,7 +414,7 @@ func execInsertOnConflictInTx(
 				rv, rErr := queryValueToRowValue(curVal, colDef.Type)
 				if rErr != nil {
 					rollbackStmt()
-					return 0, rErr
+					return 0, target, rErr
 				}
 				updatedRow[cIdx] = rv
 			}
@@ -397,28 +428,28 @@ func execInsertOnConflictInTx(
 				}
 				if colIdx < 0 {
 					rollbackStmt()
-					return 0, fmt.Errorf("%w: column %q does not exist in table %q", ErrSyntax, assign.Column, stmt.Table)
+					return 0, target, fmt.Errorf("%w: column %q does not exist in table %q", ErrSyntax, assign.Column, stmt.Table)
 				}
 				colDef := schema.Columns[colIdx]
 				val := evaluatedVals[aIdx]
 				if val.IsNullOrMissing() && !colDef.Nullable {
 					rollbackStmt()
-					return 0, fmt.Errorf("treedb/sql: null value in column %q violates not-null constraint", colDef.Name)
+					return 0, target, fmt.Errorf("treedb/sql: null value in column %q violates not-null constraint", colDef.Name)
 				}
 				rv, rErr := queryValueToRowValue(val, colDef.Type)
 				if rErr != nil {
 					rollbackStmt()
-					return 0, rErr
+					return 0, target, rErr
 				}
 				if colDef.PrimaryKey {
 					newID, idErr := rowValueToIDBytes(colDef, rv)
 					if idErr != nil {
 						rollbackStmt()
-						return 0, idErr
+						return 0, target, idErr
 					}
 					if !bytes.Equal(newID, conflictID) {
 						rollbackStmt()
-						return 0, fmt.Errorf("%w: updating primary key column %q in ON CONFLICT DO UPDATE is not supported", ErrUnsupportedSQL, colDef.Name)
+						return 0, target, fmt.Errorf("%w: updating primary key column %q in ON CONFLICT DO UPDATE is not supported", ErrUnsupportedSQL, colDef.Name)
 					}
 				}
 				updatedRow[colIdx] = rv
@@ -426,7 +457,7 @@ func execInsertOnConflictInTx(
 			encDocs, encRawJSONs, encErr := encodeRowSchemaValuesForTx(schema, [][]collections.RowValue{updatedRow}, format)
 			if encErr != nil {
 				rollbackStmt()
-				return 0, encErr
+				return 0, target, encErr
 			}
 			replDoc = encDocs[0]
 			if len(encRawJSONs) > 0 {
@@ -446,7 +477,7 @@ func execInsertOnConflictInTx(
 			replDoc, patchedJSON, _, pErr = patchDocBytesForTx(col, format, existingDoc, stagedRaw, hasStagedRaw, ops)
 			if pErr != nil {
 				rollbackStmt()
-				return 0, pErr
+				return 0, target, pErr
 			}
 			if replDoc == nil {
 				replDoc = existingDoc
@@ -457,7 +488,7 @@ func execInsertOnConflictInTx(
 		prevDocCopy := append([]byte(nil), existingDoc...)
 		if _, rErr := tx.Replace(stmt.Table, conflictID, replDoc); rErr != nil {
 			rollbackStmt()
-			return 0, rErr
+			return 0, target, rErr
 		}
 		undoLog = append(undoLog, undoEntry{
 			id:          append([]byte(nil), conflictID...),
@@ -473,7 +504,7 @@ func execInsertOnConflictInTx(
 		affected++
 	}
 
-	return affected, nil
+	return affected, target, nil
 }
 
 func rowSchemaValuesToFieldMap(schema *collections.RowSchema, vals []collections.RowValue, id []byte) map[string]query.Value {
@@ -492,6 +523,7 @@ func rowSchemaValuesToFieldMap(schema *collections.RowSchema, vals []collections
 func decodeDocToFieldMap(
 	col *collections.Collection,
 	format collections.DocumentFormat,
+	schema *collections.RowSchema,
 	doc []byte,
 	stagedRawJSON []byte,
 	hasStagedRaw bool,
@@ -544,12 +576,73 @@ func decodeDocToFieldMap(
 			fields[string(root.Elems[i].Bytes)] = root.Elems[i+1]
 		}
 	}
+	// Restore base64-encoded BYTEA columns from materialized JSON back into raw
+	// query.KindBytes so RowSchema rebuilds and expressions preserve exact bytes.
+	if schema != nil {
+		for _, colDef := range schema.Columns {
+			if colDef.Type != collections.RowColBytes {
+				continue
+			}
+			v, ok := fields[colDef.Name]
+			if !ok {
+				continue
+			}
+			if v.Kind == query.KindString {
+				decoded, decErr := base64.StdEncoding.DecodeString(string(v.Bytes))
+				if decErr != nil {
+					return nil, fmt.Errorf("treedb/sql: decode base64 BYTEA column %q: %w", colDef.Name, decErr)
+				}
+				fields[colDef.Name] = query.BytesValue(decoded)
+			}
+		}
+	}
 	return fields, nil
+}
+
+// lookupFieldPath resolves top-level or dotted document paths (e.g.
+// "author.country") inside a decoded field map.
+func lookupFieldPath(fields map[string]query.Value, path string) (query.Value, bool) {
+	if v, ok := fields[path]; ok {
+		return v, true
+	}
+	parts := strings.Split(path, ".")
+	cur, ok := fields[parts[0]]
+	if !ok {
+		for k, kv := range fields {
+			if strings.EqualFold(k, parts[0]) {
+				cur = kv
+				ok = true
+				break
+			}
+		}
+	}
+	if !ok {
+		return query.Value{}, false
+	}
+	for _, seg := range parts[1:] {
+		if cur.Kind != query.KindObject {
+			return query.Value{}, false
+		}
+		matched := false
+		for i := 0; i+1 < len(cur.Elems); i += 2 {
+			k := string(cur.Elems[i].Bytes)
+			if k == seg || strings.EqualFold(k, seg) {
+				cur = cur.Elems[i+1]
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			return query.Value{}, false
+		}
+	}
+	return cur, true
 }
 
 func findUniqueFieldConflictInTx(
 	col *collections.Collection,
 	format collections.DocumentFormat,
+	schema *collections.RowSchema,
 	tx *collections.Transaction,
 	stagedTemplateJSON map[string]map[string][]byte,
 	table string,
@@ -563,16 +656,7 @@ func findUniqueFieldConflictInTx(
 	}
 	var checks []targetVal
 	for _, uf := range uniqueFields {
-		v, ok := proposedFields[uf]
-		if !ok {
-			for k, kv := range proposedFields {
-				if strings.EqualFold(k, uf) {
-					v = kv
-					ok = true
-					break
-				}
-			}
-		}
+		v, ok := lookupFieldPath(proposedFields, uf)
 		if ok && !v.IsNullOrMissing() {
 			checks = append(checks, targetVal{field: uf, val: v})
 		}
@@ -588,21 +672,12 @@ func findUniqueFieldConflictInTx(
 	)
 	_, err := tx.Scan(table, math.MaxInt, func(rec collections.DocumentRecord) (bool, error) {
 		stagedRaw, hasStaged := lookupStagedTemplateJSON(stagedTemplateJSON, table, rec.ID)
-		fm, err := decodeDocToFieldMap(col, format, rec.Document, stagedRaw, hasStaged, rec.ID)
+		fm, err := decodeDocToFieldMap(col, format, schema, rec.Document, stagedRaw, hasStaged, rec.ID)
 		if err != nil {
 			return false, err
 		}
 		for _, chk := range checks {
-			ev, ok := fm[chk.field]
-			if !ok {
-				for k, kv := range fm {
-					if strings.EqualFold(k, chk.field) {
-						ev = kv
-						ok = true
-						break
-					}
-				}
-			}
+			ev, ok := lookupFieldPath(fm, chk.field)
 			if ok && !ev.IsNullOrMissing() && queryValuesEqualForConflict(ev, chk.val) {
 				conflictID = append([]byte(nil), rec.ID...)
 				conflictDoc = append([]byte(nil), rec.Document...)
