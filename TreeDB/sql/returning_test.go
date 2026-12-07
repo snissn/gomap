@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"strings"
 	"sync"
 	"testing"
 
@@ -453,4 +454,70 @@ func TestDMLUpdateReturningConcurrentAtomicity(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestDMLDocumentInsertReturningConcurrentAtomicity(t *testing.T) {
+	db, _, cleanup := openPGDDLTestDB(t)
+	defer cleanup()
+	ctx := context.Background()
+
+	if _, err := db.ExecContext(ctx, "CREATE TABLE ric ENGINE = document"); err != nil {
+		t.Fatalf("CREATE TABLE ric: %v", err)
+	}
+
+	const nRows = 256
+	vals := make([]string, nRows)
+	for i := range vals {
+		vals[i] = "(1)"
+	}
+	insSQL := "INSERT INTO ric (v) VALUES " + strings.Join(vals, ",") + " RETURNING v"
+
+	stop := make(chan struct{})
+	var updWG sync.WaitGroup
+	updWG.Add(1)
+	go func() {
+		defer updWG.Done()
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+				_, _ = db.ExecContext(ctx, "UPDATE ric SET v = 2")
+			}
+		}
+	}()
+
+	for iter := 0; iter < 5; iter++ {
+		rows, err := db.QueryContext(ctx, insSQL)
+		if err != nil {
+			close(stop)
+			updWG.Wait()
+			t.Fatalf("iter %d INSERT RETURNING: %v", iter, err)
+		}
+		count := 0
+		for rows.Next() {
+			var v int64
+			if err := rows.Scan(&v); err != nil {
+				rows.Close()
+				close(stop)
+				updWG.Wait()
+				t.Fatalf("iter %d Scan: %v", iter, err)
+			}
+			if v != 1 {
+				rows.Close()
+				close(stop)
+				updWG.Wait()
+				t.Fatalf("iter %d saw concurrent UPDATE value %d in INSERT RETURNING (want 1)", iter, v)
+			}
+			count++
+		}
+		rows.Close()
+		if count != nRows {
+			close(stop)
+			updWG.Wait()
+			t.Fatalf("iter %d returned %d rows, want %d", iter, count, nRows)
+		}
+	}
+	close(stop)
+	updWG.Wait()
 }

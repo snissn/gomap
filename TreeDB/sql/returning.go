@@ -622,7 +622,7 @@ func execInsertReturning(
 	if err := prevalidateReturningProjection(collections.CollectionMeta{}, stmt.Table, DatabaseNameFromContext(ctx), stmt.Returning, params); err != nil {
 		return nil, err
 	}
-	unlock, err := acquireTableReadLock(ctx, mgr, stmt.Table)
+	unlock, err := acquireTableWriteLock(ctx, mgr, stmt.Table)
 	if err != nil {
 		return nil, err
 	}
