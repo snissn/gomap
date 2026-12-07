@@ -1137,11 +1137,13 @@ func (w *nativeTypedMaterialization) materializeRows(context columnPhysicalAsset
 	if len(input.sourceDeleteDocuments) != 0 {
 		rowPartID += 1 << 32
 	}
-	if err = w.buildDocuments(0, documents, plan, false, rowPartID); err != nil {
-		return err
-	}
-	if err = w.buildDocuments(2, documents, plan, true, rowPartID); err != nil {
-		return err
+	if !columnStoreOmitPrimaryKeyIndex(w.meta) {
+		if err = w.buildDocuments(0, documents, plan, false, rowPartID); err != nil {
+			return err
+		}
+		if err = w.buildDocuments(2, documents, plan, true, rowPartID); err != nil {
+			return err
+		}
 	}
 	if retained.semanticStreamBlocks != nil {
 		it := retained.semanticStreamBlocks.NewIterator(nil, nil)

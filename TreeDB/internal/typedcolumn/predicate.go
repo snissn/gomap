@@ -34,8 +34,9 @@ type PredicateDiagnostics struct {
 }
 
 type SortKeyColumnValues struct {
-	Name   string
-	Values []int64
+	Name      string
+	Direction SortKeyDirection
+	Values    []int64
 }
 
 type SortKeyBound struct {
@@ -132,8 +133,38 @@ func buildSortKeyMark(columns []SortKeyColumnValues, copyValues bool) (SortKeyMa
 	}
 	for prefixLen := 1; prefixLen <= len(columns); prefixLen++ {
 		prefixColumns := append([]string(nil), mark.Columns[:prefixLen]...)
-		prefixLower := append([]int64(nil), lower[:prefixLen]...)
-		upper, hasUpper := exclusiveUpperBound(last[:prefixLen])
+		hasDesc := false
+		for i := 0; i < prefixLen; i++ {
+			if columns[i].Direction == SortKeyDesc {
+				hasDesc = true
+				break
+			}
+		}
+		var prefixLower, prefixMax []int64
+		if !hasDesc {
+			prefixLower = append([]int64(nil), lower[:prefixLen]...)
+			prefixMax = last[:prefixLen]
+		} else {
+			prefixLower = make([]int64, prefixLen)
+			prefixMax = make([]int64, prefixLen)
+			for i := 0; i < prefixLen; i++ {
+				prefixLower[i] = columns[i].Values[0]
+				prefixMax[i] = columns[i].Values[0]
+			}
+			for row := 1; row < rows; row++ {
+				if compareSortKeyRowPrefixAsc(columns[:prefixLen], row, prefixLower) < 0 {
+					for i := 0; i < prefixLen; i++ {
+						prefixLower[i] = columns[i].Values[row]
+					}
+				}
+				if compareSortKeyRowPrefixAsc(columns[:prefixLen], row, prefixMax) > 0 {
+					for i := 0; i < prefixLen; i++ {
+						prefixMax[i] = columns[i].Values[row]
+					}
+				}
+			}
+		}
+		upper, hasUpper := exclusiveUpperBound(prefixMax)
 		mark.Prefixes[prefixLen-1] = SortKeyPrefixSummary{
 			Columns: prefixColumns,
 			Lower: SortKeyBound{
@@ -383,10 +414,30 @@ func compareSortKeyRows(columns []SortKeyColumnValues, left int, right int) int 
 	for _, column := range columns {
 		lv := column.Values[left]
 		rv := column.Values[right]
+		if lv == rv {
+			continue
+		}
+		if column.Direction == SortKeyDesc {
+			if lv > rv {
+				return -1
+			}
+			return 1
+		}
 		if lv < rv {
 			return -1
 		}
-		if lv > rv {
+		return 1
+	}
+	return 0
+}
+
+func compareSortKeyRowPrefixAsc(columns []SortKeyColumnValues, row int, bound []int64) int {
+	for i, column := range columns {
+		v := column.Values[row]
+		if v < bound[i] {
+			return -1
+		}
+		if v > bound[i] {
 			return 1
 		}
 	}

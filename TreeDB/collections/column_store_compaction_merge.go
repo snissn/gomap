@@ -1232,27 +1232,33 @@ func (c *Collection) columnStoreCompactInsertOnlyMerge(ctx context.Context, wind
 			}
 			rootNames := []string{state.rootName}
 			baseRootIDs := map[string]uint64{state.rootName: state.baseRoot}
-			locatorBaseRoot := state.catalog.rootID(locatorRootName)
-			locatorPolicy, err := collectionRootStoragePolicyForDB(c.db, state.meta, locatorRootName)
-			if err != nil {
-				_ = deltaIter.Close()
-				closeState()
-				return stats, cleanupWave(err)
+			var locatorBaseRoot uint64
+			var locatorPolicy backenddb.OrderedRootStoragePolicy
+			var locatorIter iterator.UnsafeIterator
+			var locatorTable memtable.Table
+			if !columnStoreOmitPrimaryKeyIndex(state.meta) {
+				locatorBaseRoot = state.catalog.rootID(locatorRootName)
+				locatorPolicy, err = collectionRootStoragePolicyForDB(c.db, state.meta, locatorRootName)
+				if err != nil {
+					_ = deltaIter.Close()
+					closeState()
+					return stats, cleanupWave(err)
+				}
+				locatorTable, err = buildColumnPrimaryRowLocatorTableForCompactionWave(waveLocators, columnPrimaryRowLocatorBuildOptions{
+					snap:                  state.snap,
+					roots:                 locatorRoots,
+					allowRange:            allowRange,
+					supersededGenerations: waveGenSet,
+				})
+				if err != nil {
+					_ = deltaIter.Close()
+					closeState()
+					return stats, cleanupWave(err)
+				}
+				locatorIter = locatorTable.NewIterator(nil, nil)
+				rootNames = append(rootNames, locatorRootName)
+				baseRootIDs[locatorRootName] = locatorBaseRoot
 			}
-			locatorTable, err := buildColumnPrimaryRowLocatorTableForCompactionWave(waveLocators, columnPrimaryRowLocatorBuildOptions{
-				snap:                  state.snap,
-				roots:                 locatorRoots,
-				allowRange:            allowRange,
-				supersededGenerations: waveGenSet,
-			})
-			if err != nil {
-				_ = deltaIter.Close()
-				closeState()
-				return stats, cleanupWave(err)
-			}
-			locatorIter := locatorTable.NewIterator(nil, nil)
-			rootNames = append(rootNames, locatorRootName)
-			baseRootIDs[locatorRootName] = locatorBaseRoot
 			preflight := c.columnStoreCompactionRootDescriptorPreflight(state, rootNames, baseRootIDs)
 			publishResources := mergedStableResources
 			mergedStableResources = nil
@@ -1264,11 +1270,13 @@ func (c *Collection) columnStoreCompactInsertOnlyMerge(ctx context.Context, wind
 					DurableResources:            publishResources,
 					DurableResourceRequirements: durableRequirements,
 				},
-				{
+			}
+			if locatorIter != nil {
+				orderedInputs = append(orderedInputs, backenddb.StorageMaintenanceRootDeltaPublishInput{
 					BaseRoot:      locatorBaseRoot,
 					Iter:          locatorIter,
 					StoragePolicy: locatorPolicy,
-				},
+				})
 			}
 			newSystemRoot, rootIDs, err := c.db.PublishOrderedRootDeltaGroupWithPreflightMaintenanceSystemDeltaBuilder(
 				storagemaintenance.ColumnAssetRewritePlan(),

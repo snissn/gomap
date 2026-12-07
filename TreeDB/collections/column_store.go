@@ -227,8 +227,14 @@ const (
 	ColumnAssetReadIntegritySkipChecksums ColumnAssetReadIntegrity = "skip_checksums"
 )
 
+// ErrPrimaryKeyIndexOmitted is returned when an operation requires per-row
+// primary-key (_id) B+Tree lookup or mutation on a collection configured with
+// ColumnStoreConfig.OmitPrimaryKeyIndex.
+var ErrPrimaryKeyIndexOmitted = errors.New("collections: primary key index is omitted for this append-only column store")
+
 type ColumnStoreConfig struct {
 	Enabled                                bool                              `json:"enabled,omitempty"`
+	OmitPrimaryKeyIndex                    bool                              `json:"omit_primary_key_index,omitempty"`
 	Columns                                []ColumnStoreColumn               `json:"columns,omitempty"`
 	SortKey                                []ColumnSortKey                   `json:"sort_key,omitempty"`
 	AggregateMetadata                      []ColumnAggregateMetadata         `json:"aggregate_metadata,omitempty"`
@@ -282,6 +288,18 @@ type ColumnStoreColumn struct {
 type ColumnSortKey struct {
 	Column    string              `json:"column"`
 	Direction ColumnSortDirection `json:"direction,omitempty"`
+	Desc      bool                `json:"desc,omitempty"`
+}
+
+func (k ColumnSortKey) effectiveDirection() ColumnSortDirection {
+	if k.Direction == ColumnSortDescending || k.Desc {
+		return ColumnSortDescending
+	}
+	return ColumnSortAscending
+}
+
+func columnStoreOmitPrimaryKeyIndex(meta CollectionMeta) bool {
+	return meta.Options.ColumnStore != nil && meta.Options.ColumnStore.Enabled && meta.Options.ColumnStore.OmitPrimaryKeyIndex
 }
 
 type ColumnAggregateMetadata struct {
@@ -544,6 +562,17 @@ func normalizeColumnStoreConfig(collection string, in *ColumnStoreConfig) (*Colu
 		}
 		if bitsPerElement, ok := columnStorePackedUintVectorBits(out.Columns[i].ValueType); ok && out.Columns[i].BitsPerElement == 0 {
 			out.Columns[i].BitsPerElement = bitsPerElement
+		}
+	}
+	for i := range out.SortKey {
+		sk := &out.SortKey[i]
+		if sk.Desc {
+			if sk.Direction != "" && sk.Direction != ColumnSortDescending {
+				return nil, fmt.Errorf("collections: sort key column %q conflicts between direction %q and desc=true", sk.Column, sk.Direction)
+			}
+			sk.Direction = ColumnSortDescending
+		} else if sk.Direction == ColumnSortDescending {
+			sk.Desc = true
 		}
 	}
 	if err := validateColumnStoreConfig(collection, out); err != nil {
@@ -839,6 +868,9 @@ func validateColumnStoreConfig(collection string, cfg ColumnStoreConfig) error {
 		default:
 			return fmt.Errorf("collections: unsupported sort direction %q", sortKey.Direction)
 		}
+		if sortKey.Desc && sortKey.Direction != "" && sortKey.Direction != ColumnSortDescending {
+			return fmt.Errorf("collections: sort key column %q conflicts between direction %q and desc=true", sortKey.Column, sortKey.Direction)
+		}
 		if !columnStoreColumnIsTypedColumnPart(col) {
 			allSortKeyColumnsTypedPart = false
 		}
@@ -849,9 +881,6 @@ func validateColumnStoreConfig(collection string, cfg ColumnStoreConfig) error {
 		}
 		for _, sortKey := range cfg.SortKey {
 			col := columnByName[sortKey.Column]
-			if sortKey.Direction == ColumnSortDescending {
-				return fmt.Errorf("collections: descending typed_column_part sort key column %q is not supported yet", sortKey.Column)
-			}
 			if col.Nullable {
 				return fmt.Errorf("collections: typed_column_part sort key column %q is nullable; null/default ordering is not defined", sortKey.Column)
 			}
@@ -893,6 +922,9 @@ func validateColumnStoreConfig(collection string, cfg ColumnStoreConfig) error {
 	case ColumnRetainedPayloadNonColumn, ColumnRetainedPayloadFull, ColumnRetainedPayloadNone:
 	default:
 		return fmt.Errorf("collections: unsupported retained payload policy %q", cfg.RetainedPayload)
+	}
+	if cfg.OmitPrimaryKeyIndex && cfg.RetainedPayload == ColumnRetainedPayloadFull {
+		return errors.New("collections: column_store omit_primary_key_index cannot be combined with full retained_payload")
 	}
 	if err := validateColumnRetainedPayloadEncoding(cfg.RetainedPayload, cfg.RetainedPayloadEncoding); err != nil {
 		return err
@@ -1296,7 +1328,8 @@ func defaultColumnAssetNamespace(collection string) string {
 }
 
 func columnStoreConfigEmpty(cfg ColumnStoreConfig) bool {
-	return len(cfg.Columns) == 0 &&
+	return !cfg.OmitPrimaryKeyIndex &&
+		len(cfg.Columns) == 0 &&
 		len(cfg.SortKey) == 0 &&
 		len(cfg.AggregateMetadata) == 0 &&
 		cfg.RetainedPayload == "" &&
@@ -1416,6 +1449,7 @@ func columnStoreConfigEqual(a, b *ColumnStoreConfig) bool {
 		return a == b
 	}
 	if a.Enabled != b.Enabled ||
+		a.OmitPrimaryKeyIndex != b.OmitPrimaryKeyIndex ||
 		a.RetainedPayload != b.RetainedPayload ||
 		a.RetainedPayloadEncoding != b.RetainedPayloadEncoding ||
 		a.Reconstruction != b.Reconstruction ||
@@ -1521,9 +1555,12 @@ func hashColumnStoreSchema(cfg *ColumnStoreConfig) uint64 {
 			writeHashString(&d, string(col.FixedWidthEncoding))
 		}
 	}
+	if cfg.OmitPrimaryKeyIndex {
+		writeHashBool(&d, true)
+	}
 	for _, sortKey := range cfg.SortKey {
 		writeHashString(&d, sortKey.Column)
-		writeHashString(&d, string(sortKey.Direction))
+		writeHashString(&d, string(sortKey.effectiveDirection()))
 	}
 	for _, aggregate := range cfg.AggregateMetadata {
 		writeHashString(&d, aggregate.Name)

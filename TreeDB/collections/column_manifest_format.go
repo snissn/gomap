@@ -1263,7 +1263,7 @@ func writeColumnManifestSortKey(b *bytes.Buffer, sortKeys []ColumnSortKey) {
 	writeManifestUint64(b, uint64(len(sortKeys)))
 	for _, sortKey := range sortKeys {
 		writeManifestString(b, sortKey.Column)
-		writeManifestString(b, string(sortKey.Direction))
+		writeManifestString(b, string(sortKey.effectiveDirection()))
 	}
 }
 
@@ -1283,7 +1283,7 @@ func readColumnManifestSortKey(cur *manifestCursor) []ColumnSortKey {
 	for i := uint64(0); i < count; i++ {
 		column := cur.string()
 		direction := ColumnSortDirection(cur.string())
-		out = append(out, ColumnSortKey{Column: column, Direction: direction})
+		out = append(out, ColumnSortKey{Column: column, Direction: direction, Desc: direction == ColumnSortDescending})
 	}
 	return out
 }

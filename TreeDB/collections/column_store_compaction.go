@@ -342,7 +342,7 @@ func (c *Collection) columnStoreCompact(ctx context.Context, opts ColumnStoreCom
 	var locatorBaseRoot uint64
 	var locatorPolicy backenddb.OrderedRootStoragePolicy
 	var locatorIter iterator.UnsafeIterator
-	if len(rows) > 0 {
+	if len(rows) > 0 && !columnStoreOmitPrimaryKeyIndex(state.meta) {
 		locatorRootName := collectionColumnRowLocatorRootName(state.meta.Name)
 		locatorBaseRoot = state.catalog.rootID(locatorRootName)
 		locatorPolicy, err = collectionRootStoragePolicyForDB(c.db, state.meta, locatorRootName)

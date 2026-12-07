@@ -759,8 +759,14 @@ func typedColumnAdapterSortKey(opts typedColumnAdapterOptions, columns []typedCo
 			return nil, fmt.Errorf("collections: typed-column adapter duplicate sort key column %q", sortKey.Column)
 		}
 		seen[column.Definition.Name] = struct{}{}
-		if sortKey.Direction != ColumnSortAscending {
-			return nil, fmt.Errorf("collections: typed-column adapter sort key column %q direction %q is unsupported; only ascending is supported", sortKey.Column, sortKey.Direction)
+		var direction typedcolumn.SortKeyDirection
+		switch sortKey.effectiveDirection() {
+		case ColumnSortAscending:
+			direction = typedcolumn.SortKeyAsc
+		case ColumnSortDescending:
+			direction = typedcolumn.SortKeyDesc
+		default:
+			return nil, fmt.Errorf("collections: typed-column adapter sort key column %q direction %q is unsupported", sortKey.Column, sortKey.Direction)
 		}
 		if column.Field.Nullable {
 			return nil, fmt.Errorf("collections: typed-column adapter sort key column %q is nullable; null/default ordering is not defined", sortKey.Column)
@@ -773,7 +779,7 @@ func typedColumnAdapterSortKey(opts typedColumnAdapterOptions, columns []typedCo
 				return nil, fmt.Errorf("collections: typed-column adapter sort key column %q: %w", sortKey.Column, err)
 			}
 		}
-		out = append(out, typedcolumn.SortKeyColumn{Column: column.Definition.Name, Direction: typedcolumn.SortKeyAsc})
+		out = append(out, typedcolumn.SortKeyColumn{Column: column.Definition.Name, Direction: direction})
 	}
 	return out, nil
 }
@@ -797,10 +803,12 @@ func columnSortKeysFromTypedColumnSortKeys(sortKeys []typedcolumn.SortKeyColumn)
 			continue
 		}
 		direction := ColumnSortAscending
+		desc := false
 		if sortKey.Direction == typedcolumn.SortKeyDesc {
 			direction = ColumnSortDescending
+			desc = true
 		}
-		out = append(out, ColumnSortKey{Column: sortKey.Column, Direction: direction})
+		out = append(out, ColumnSortKey{Column: sortKey.Column, Direction: direction, Desc: desc})
 	}
 	return out
 }

@@ -1184,7 +1184,9 @@ func validateColumnPreparedAssetForPlan(asset ColumnPreparedAsset) error {
 			return fmt.Errorf("collections: column prepared asset duplicate sort key column %q", sortKey.Column)
 		}
 		seenSortKeyColumns[sortKey.Column] = struct{}{}
-		if sortKey.Direction != ColumnSortAscending {
+		switch sortKey.effectiveDirection() {
+		case ColumnSortAscending, ColumnSortDescending:
+		default:
 			return fmt.Errorf("collections: column prepared asset sort key column %q direction %q is unsupported", sortKey.Column, sortKey.Direction)
 		}
 	}
