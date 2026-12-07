@@ -329,8 +329,9 @@ func TestPooledProjectionDictBatchAndInternerReuseParity(t *testing.T) {
 	first.release()
 	first.release() // idempotent
 
-	// Second batch with all non-null values must not see stale nulls from first batch.
-	allCommitRows := make([]columnDeclaredRow, 64)
+	// Second batch with all non-null values (same 256-row size class as first)
+	// must reuse the same bool/int64 slab buckets without seeing stale nulls/defaults.
+	allCommitRows := make([]columnDeclaredRow, 256)
 	for i := range allCommitRows {
 		allCommitRows[i] = columnDeclaredRow{
 			ID: []byte(fmt.Sprintf("c-%04d", i)),
@@ -352,6 +353,13 @@ func TestPooledProjectionDictBatchAndInternerReuseParity(t *testing.T) {
 		for r, isNull := range nulls {
 			if isNull {
 				t.Fatalf("stale null at column %q row %d after slab reuse", name, r)
+			}
+		}
+	}
+	for name, defaults := range second.Batch.Defaults {
+		for r, isDefault := range defaults {
+			if isDefault {
+				t.Fatalf("stale default at column %q row %d after slab reuse", name, r)
 			}
 		}
 	}
