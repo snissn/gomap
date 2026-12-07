@@ -997,6 +997,38 @@ func preflightUpdateReturningBudget(
 	if err != nil {
 		return err
 	}
+	// Stage slots for any newly introduced document fields (top-level or nested
+	// root) before applying update ops and compiling the preflight projection.
+	addedCols := 0
+	for _, op := range ops {
+		rootCol := op.Path
+		if dot := strings.IndexByte(rootCol, '.'); dot > 0 {
+			rootCol = rootCol[:dot]
+		}
+		if rootCol == "" || rootCol == "_id" || rootCol == "_doc" {
+			continue
+		}
+		if _, ok := pre.colIndex[rootCol]; ok {
+			continue
+		}
+		slot := len(pre.columns)
+		pre.columns = append(pre.columns, rootCol)
+		pre.colIndex[rootCol] = slot
+		if pre.hidden == nil {
+			pre.hidden = make([]bool, slot)
+		}
+		pre.hidden = append(pre.hidden, true)
+		addedCols++
+	}
+	if addedCols > 0 {
+		registerReturningTableAliases(pre, tableName)
+		for i := range pre.rows {
+			for j := 0; j < addedCols; j++ {
+				pre.rows[i] = append(pre.rows[i], query.NullValue())
+			}
+		}
+	}
+
 	// Apply SET/INC/UNSET updates (both top-level and nested JSON/object paths)
 	// to staged rows so post-update values, sizes, and branch choices are
 	// reflected in preflight projection and budget before committing.

@@ -698,3 +698,45 @@ func TestDMLUpdateReturningPreflightNormalizesTypedSetValues(t *testing.T) {
 		t.Fatalf("b was mutated to %q despite preflight RETURNING error (want %q)", string(gotB), "hello")
 	}
 }
+
+func TestDMLUpdateReturningPreflightStagesNewDocumentFields(t *testing.T) {
+	db, _, cleanup := openPGDDLTestDB(t)
+	defer cleanup()
+	ctx := context.Background()
+
+	if _, err := db.ExecContext(ctx, "CREATE TABLE docs"); err != nil {
+		t.Fatalf("CREATE TABLE docs: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, "INSERT INTO docs (_id, name) VALUES ('one', 'alpha')"); err != nil {
+		t.Fatalf("INSERT docs: %v", err)
+	}
+
+	// Introducing a previously absent top-level field 'fresh' must be staged in
+	// preflight so RETURNING sees fresh=1 and aborts before mutating the doc.
+	if _, err := db.QueryContext(ctx,
+		"UPDATE docs SET fresh = 1 WHERE _id = 'one' RETURNING REGEXP_REPLACE('abc', CASE WHEN fresh = 1 THEN '[' ELSE 'a' END, 'x')",
+	); err == nil {
+		t.Fatalf("expected invalid-regex error from RETURNING on newly introduced field fresh=1")
+	}
+	var fresh any
+	if err := db.QueryRowContext(ctx, "SELECT fresh FROM docs WHERE _id = 'one'").Scan(&fresh); err != nil {
+		t.Fatalf("SELECT fresh: %v", err)
+	}
+	if fresh != nil {
+		t.Fatalf("fresh was persisted as %v despite preflight RETURNING error (want nil)", fresh)
+	}
+
+	// Introducing a previously absent nested object path 'nested.a' must also be staged.
+	if _, err := db.QueryContext(ctx,
+		"UPDATE docs SET nested.a = 1 WHERE _id = 'one' RETURNING REGEXP_REPLACE('abc', CASE WHEN nested.a = 1 THEN '[' ELSE 'a' END, 'x')",
+	); err == nil {
+		t.Fatalf("expected invalid-regex error from RETURNING on newly introduced nested.a=1")
+	}
+	var nestedA any
+	if err := db.QueryRowContext(ctx, "SELECT nested.a FROM docs WHERE _id = 'one'").Scan(&nestedA); err != nil {
+		t.Fatalf("SELECT nested.a: %v", err)
+	}
+	if nestedA != nil {
+		t.Fatalf("nested.a was persisted as %v despite preflight RETURNING error (want nil)", nestedA)
+	}
+}
