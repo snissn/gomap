@@ -474,10 +474,39 @@ def run_case(dsn, tdb_dir: Path, n_rows: int, dims: int, n_queries: int, m: int,
 
 
 
+def assert_rows_equal(qname: str, pg_rows, tdb_rows, float_cols=(), rel_tol: float = 1e-6, abs_tol: float = 1e-6):
+    """Verify TreeDB and PostgreSQL return identical rows (within float tolerance for float_cols)."""
+    assert len(pg_rows) > 0, f"hybrid {qname} returned empty PostgreSQL result set"
+    assert len(pg_rows) == len(tdb_rows), f"hybrid {qname} row count mismatch: pg={len(pg_rows)} tdb={len(tdb_rows)}"
+    for r_idx, (pg_row, tdb_row) in enumerate(zip(pg_rows, tdb_rows)):
+        assert len(pg_row) == len(tdb_row), f"hybrid {qname} row {r_idx} col count mismatch: pg={len(pg_row)} tdb={len(tdb_row)}"
+        for c_idx, (pv, tv) in enumerate(zip(pg_row, tdb_row)):
+            if pv is None or tv is None:
+                assert pv is None and tv is None, f"hybrid {qname} row {r_idx} col {c_idx} NULL mismatch: pg={pv!r} tdb={tv!r}"
+                continue
+            ps = pv.decode() if isinstance(pv, (bytes, bytearray)) else str(pv)
+            ts = tv.decode() if isinstance(tv, (bytes, bytearray)) else str(tv)
+            if c_idx in float_cols:
+                pf, tf = float(ps), float(ts)
+                assert math.isfinite(pf) and math.isfinite(tf), f"hybrid {qname} row {r_idx} col {c_idx} non-finite: pg={pf} tdb={tf}"
+                assert math.isclose(pf, tf, rel_tol=rel_tol, abs_tol=abs_tol), (
+                    f"hybrid {qname} row {r_idx} col {c_idx} float mismatch: pg={pf} tdb={tf}"
+                )
+            else:
+                assert ps == ts, f"hybrid {qname} row {r_idx} col {c_idx} value mismatch: pg={ps!r} tdb={ts!r}"
+
+
 def run_codec_sweep_case(dsn, tdb_dir: Path, n_rows: int, dims: int, n_queries: int,
                          m: int, ef_c: int, ef_s: int, rerank: int,
-                         codecs: list, metric: str = "cosine", vector_rep: str = ""):
-    """Run pgvector once and benchmark each TreeDB quantized codec in its own isolated table."""
+                         codecs: list, metric: str = "cosine", vector_rep: str = "",
+                         reset_tdb_cmd: str = ""):
+    """Run pgvector once and benchmark each TreeDB quantized codec in its own isolated backend."""
+    if len(codecs) > 1 and not reset_tdb_cmd:
+        raise ValueError(
+            "--codec-sweep with multiple codecs requires --reset-tdb-cmd to isolate "
+            "<tdb_dir>/collections per codec, or invoke --codec-sweep with a single codec "
+            "against a fresh backend directory"
+        )
     pg_opclass, pg_op, tdb_metric = METRIC_SPEC[metric]
     eff_rep = vector_rep if metric == "cosine" else ""
     print(f"\n=== Matrix 3C Codec Pareto Sweep: {n_rows:,} x {dims}D metric={metric} codecs={','.join(codecs)} rep={eff_rep or 'legacy'} ===", flush=True)
@@ -524,10 +553,18 @@ def run_codec_sweep_case(dsn, tdb_dir: Path, n_rows: int, dims: int, n_queries: 
 
         codec_results = {}
         for codec in codecs:
+            if reset_tdb_cmd:
+                c.close()
+                subprocess.run(reset_tdb_cmd, shell=True, check=True)
+                c = Connection(dsn)
+            if (tdb_dir / "collections").exists():
+                raise RuntimeError(
+                    f"refusing to measure codec {codec!r} into non-empty backend directory "
+                    f"{tdb_dir / 'collections'}; pass --reset-tdb-cmd or start from a clean --tdb-dir"
+                )
             tdb_tbl = f"tdb_cs_{codec.replace('-', '_')}_{n_rows}_{dims}"
             tdb_store = f"cs_{codec[:10]}_{n_rows}_{dims}_{secrets.token_hex(3)}"
             c.query(f"DROP FOREIGN TABLE IF EXISTS {tdb_tbl}")
-            disk_before = wal_excl_mib(tdb_dir)
             rep_opt = f", vector_representation '{eff_rep}'" if eff_rep else ""
             c.query(
                 f"CREATE FOREIGN TABLE {tdb_tbl} (id bigint NOT NULL, cat text NOT NULL, emb float4[] NOT NULL) "
@@ -544,7 +581,8 @@ def run_codec_sweep_case(dsn, tdb_dir: Path, n_rows: int, dims: int, n_queries: 
             t1 = time.perf_counter()
             c.query(f"SELECT treedb_rebuild_vector_index('{tdb_tbl}'::regclass)")
             tdb_build_s = time.perf_counter() - t1
-            tdb_disk_mib = max(0.0, wal_excl_mib(tdb_dir) - disk_before)
+            disk_bd = wal_excl_breakdown(tdb_dir)
+            tdb_disk_mib = disk_bd["total_mib"]
 
             tdb_sql_unf = [f"SELECT id, treedb_vector_distance(emb, ARRAY[{','.join(f'{x:.5f}' for x in q)}]::float4[], '{tdb_metric}') AS d FROM {tdb_tbl} ORDER BY d LIMIT 10" for q in queries]
             tdb_sql_flt = [f"SELECT id, treedb_vector_distance(emb, ARRAY[{','.join(f'{x:.5f}' for x in q)}]::float4[], '{tdb_metric}') AS d FROM {tdb_tbl} WHERE cat = 'c0' ORDER BY d LIMIT 10" for q in queries]
@@ -569,6 +607,7 @@ def run_codec_sweep_case(dsn, tdb_dir: Path, n_rows: int, dims: int, n_queries: 
                 "load_s": round(tdb_load_s, 3),
                 "build_s": round(tdb_build_s, 3),
                 "disk_mib": round(tdb_disk_mib, 2),
+                "disk_breakdown": disk_bd,
                 "modes": modes,
             }
 
@@ -580,7 +619,6 @@ def run_codec_sweep_case(dsn, tdb_dir: Path, n_rows: int, dims: int, n_queries: 
             "vector_representation": eff_rep,
             "pgvector": {"load_s": round(pg_load_s, 3), "build_s": round(pg_build_s, 3), "disk_mib": round(pg_disk_mib, 2), "unfiltered": pg_unf, "filtered_10pct": pg_flt},
             "treedb_codecs": codec_results,
-            "tdb_disk_breakdown": wal_excl_breakdown(tdb_dir),
         }
     finally:
         c.close()
@@ -644,16 +682,16 @@ def run_hybrid_bench(dsn, tdb_dir: Path, n_rows: int, dims: int, n_queries: int,
 
         half = n_rows // 2
         sql_res = {}
-        for qname, tmpl in [
-            ("pk_point", "SELECT id, cat, f8 FROM {tbl} WHERE id = 12345"),
-            ("sec_idx_limit100", "SELECT id, cat, f8 FROM {tbl} WHERE cat = 'c0' ORDER BY id ASC LIMIT 100"),
-            ("count_star", "SELECT COUNT(*) FROM {tbl}"),
-            ("grp_float8_sum_min_max", "SELECT cat, COUNT(*), SUM(f8), MIN(f8), MAX(f8) FROM {tbl} GROUP BY cat ORDER BY cat"),
-            ("flt_grp_float8_sum_bool", f"SELECT cat, COUNT(*), SUM(f8) FROM {{tbl}} WHERE i8 >= {half} AND flag = true GROUP BY cat ORDER BY cat"),
+        for qname, tmpl, float_cols in [
+            ("pk_point", "SELECT id, cat, f8 FROM {tbl} WHERE id = 12345", (2,)),
+            ("sec_idx_limit100", "SELECT id, cat, f8 FROM {tbl} WHERE cat = 'c0' ORDER BY id ASC LIMIT 100", (2,)),
+            ("count_star", "SELECT COUNT(*) FROM {tbl}", ()),
+            ("grp_float8_sum_min_max", "SELECT cat, COUNT(*), SUM(f8), MIN(f8), MAX(f8) FROM {tbl} GROUP BY cat ORDER BY cat", (2, 3, 4)),
+            ("flt_grp_float8_sum_bool", f"SELECT cat, COUNT(*), SUM(f8) FROM {{tbl}} WHERE i8 >= {half} AND flag = true GROUP BY cat ORDER BY cat", (2,)),
         ]:
             pg_ms, pg_rows = med_ms(c, tmpl.replace("{tbl}", pg_tbl))
             tdb_ms, tdb_rows = med_ms(c, tmpl.replace("{tbl}", tdb_tbl))
-            assert len(pg_rows) == len(tdb_rows), f"hybrid {qname} row count mismatch"
+            assert_rows_equal(qname, pg_rows, tdb_rows, float_cols=float_cols)
             ratio = round(pg_ms / tdb_ms, 2) if tdb_ms > 0 else 0.0
             sql_res[qname] = {"treedb_hybrid_ms": tdb_ms, "pg_ms": pg_ms, "speedup_vs_pg": ratio}
             print(f"  HYBRID {qname:24s} | TreeDB={tdb_ms:6.3f} ms | PG={pg_ms:6.3f} ms | {ratio:.2f}x", flush=True)
@@ -696,6 +734,7 @@ def main():
     ap.add_argument("--vector-representation", default="", help="TreeDB vector_representation option (e.g. cosine_normalized_f32_v1)")
     ap.add_argument("--live-writes", type=int, default=0, help="Insert N post-rebuild vectors without rebuilding and verify online delta recall")
     ap.add_argument("--codec-sweep", default="", help="Comma-separated codecs for isolated Pareto sweep (e.g. scalar_u8,fp8_e4m3,sq4,rabitq_1bit_fastscan)")
+    ap.add_argument("--reset-tdb-cmd", default="", help="Shell command to stop treedb-ipc, wipe --tdb-dir, and start a fresh owner before each codec in --codec-sweep")
     ap.add_argument("--hybrid-bench", default="", help="Run unified single-table engine='hybrid' showcase (e.g. 50000x128)")
     ap.add_argument("--out-json", default="")
     args = ap.parse_args()
@@ -720,6 +759,7 @@ def main():
                     args.dsn, Path(args.tdb_dir), n_rows, dims, n_q,
                     args.m, args.ef_construction, args.ef_search, args.rerank,
                     codecs=sweep_codecs, metric=metric, vector_rep=args.vector_representation,
+                    reset_tdb_cmd=args.reset_tdb_cmd,
                 ))
     elif args.hybrid_bench:
         hr, hd = args.hybrid_bench.strip().lower().split("x")
