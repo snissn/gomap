@@ -759,6 +759,7 @@ var typedStorageLegacyNameAllowlist = []typedStorageLegacyNameAllowlistEntry{
 	{path: "TreeDB/collections/engine_preset.go", classification: typedStorageLegacyCompatibility, matchingLines: 4, occurrences: 6},
 	{path: "TreeDB/collections/engine_preset_test.go", classification: typedStorageLegacyCompatibility, matchingLines: 29, occurrences: 48},
 	{path: "TreeDB/query/explain_engine_test.go", classification: typedStorageLegacyCompatibility, matchingLines: 3, occurrences: 3},
+	{path: "TreeDB/query/fast_count_star_test.go", classification: typedStorageLegacyCompatibility, matchingLines: 3, occurrences: 3},
 	{path: "TreeDB/sql/ddl.go", classification: typedStorageLegacyCompatibility, matchingLines: 21, occurrences: 21},
 	{path: "TreeDB/collections/row_schema_test.go", classification: typedStorageLegacyCompatibility, matchingLines: 21, occurrences: 31},
 	{path: "TreeDB/collections/storage_layout_options.go", classification: typedStorageLegacyCompatibility, matchingLines: 61, occurrences: 81},

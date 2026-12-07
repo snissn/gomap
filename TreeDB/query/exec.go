@@ -196,6 +196,11 @@ func (cp *CompiledPlan) execColumnSidecar(ctx context.Context, stats *ExecutionS
 // --- Route 2: Covering Index-Only Query (PrimaryDocsRead == 0) ---
 
 func (cp *CompiledPlan) execCoveringIndex(ctx context.Context, stats *ExecutionStats) ([]Row, error) {
+	// Fast path: unfiltered global COUNT(*) (e.g. SELECT COUNT(*) FROM t)
+	// uses exact O(1) liveDocCount with 0 index or value-log reads.
+	if cp.canUseFastCountStar() {
+		return cp.execFastCountStar(ctx, stats)
+	}
 	res, err := cp.col.RunCoveringIndexQuery(ctx, *cp.coveringReq)
 	if err != nil {
 		return nil, err
@@ -2588,6 +2593,33 @@ func (cp *CompiledPlan) execParallelProjectedScan(ctx context.Context, stats *Ex
 	return cp.finishStagedPipeline(ctx, staged, stats)
 }
 
+func (cp *CompiledPlan) execFastCountStar(ctx context.Context, stats *ExecutionStats) ([]Row, error) {
+	maxScan := cp.opts.MaxScanDocs
+	cntOpts := collections.CountOptions{}
+	if maxScan > 0 && maxScan < int64(math.MaxInt) {
+		cntOpts.MaxScanDocuments = int(maxScan)
+	}
+	cntRes, err := cp.col.CountDocuments(ctx, collections.DocumentFilter{}, cntOpts)
+	if err != nil {
+		if maxScan > 0 && strings.Contains(err.Error(), "exceeded max scan limit") {
+			return nil, ErrScanLimitExceeded
+		}
+		return nil, err
+	}
+	if maxScan > 0 && cntRes.Count > maxScan {
+		return nil, ErrScanLimitExceeded
+	}
+	stats.RowsExamined = cntRes.Count
+	stats.PrimaryDocsRead = 0
+	stats.IndexCandidates = 0
+	stats.GroupsCreated = 1
+	tup := make([]Value, len(cp.groupAggs))
+	for i := range tup {
+		tup[i] = Int64Value(cntRes.Count)
+	}
+	return cp.finalizeGroupedTuples(ctx, [][]Value{tup}, stats)
+}
+
 func (cp *CompiledPlan) canUseFastCountStar() bool {
 	if len(cp.groupKeys) != 0 || cp.filterExpr != nil || len(cp.preProject) != 0 || cp.plan.Unnest != nil || cp.plan.Lookup != nil {
 		return false
@@ -2614,28 +2646,7 @@ func (cp *CompiledPlan) execParallelGroupBy(
 	// Fast path: unfiltered global COUNT(*) (e.g. SELECT COUNT(*) FROM t)
 	// uses exact O(1) liveDocCount / key-only primary ID scan with 0 value-log reads.
 	if cp.canUseFastCountStar() {
-		cntOpts := collections.CountOptions{}
-		if maxScan > 0 && maxScan < int64(math.MaxInt) {
-			cntOpts.MaxScanDocuments = int(maxScan)
-		}
-		cntRes, err := cp.col.CountDocuments(ctx, collections.DocumentFilter{}, cntOpts)
-		if err != nil {
-			if maxScan > 0 && strings.Contains(err.Error(), "exceeded max scan limit") {
-				return nil, ErrScanLimitExceeded
-			}
-			return nil, err
-		}
-		if maxScan > 0 && cntRes.Count > maxScan {
-			return nil, ErrScanLimitExceeded
-		}
-		stats.RowsExamined = cntRes.Count
-		stats.PrimaryDocsRead = 0
-		stats.GroupsCreated = 1
-		tup := make([]Value, len(cp.groupAggs))
-		for i := range tup {
-			tup[i] = Int64Value(cntRes.Count)
-		}
-		return cp.finalizeGroupedTuples(ctx, [][]Value{tup}, stats)
+		return cp.execFastCountStar(ctx, stats)
 	}
 
 	docFmt := cp.col.StorageLayoutSummary().DocumentFormat

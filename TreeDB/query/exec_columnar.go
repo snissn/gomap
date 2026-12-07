@@ -5,7 +5,6 @@ import (
 	"errors"
 	"math"
 	"runtime"
-	"strings"
 	"sync/atomic"
 
 	"github.com/snissn/gomap/TreeDB/collections"
@@ -21,28 +20,7 @@ func (cp *CompiledPlan) execColumnarScan(ctx context.Context, stats *ExecutionSt
 
 	// Preserve O(1) zero-payload COUNT(*) fast path.
 	if cp.hasGroupBy && cp.canUseFastCountStar() {
-		cntOpts := collections.CountOptions{}
-		if maxScan > 0 && maxScan < int64(math.MaxInt) {
-			cntOpts.MaxScanDocuments = int(maxScan)
-		}
-		cntRes, err := cp.col.CountDocuments(ctx, collections.DocumentFilter{}, cntOpts)
-		if err != nil {
-			if maxScan > 0 && strings.Contains(err.Error(), "exceeded max scan limit") {
-				return nil, ErrScanLimitExceeded
-			}
-			return nil, err
-		}
-		if maxScan > 0 && cntRes.Count > maxScan {
-			return nil, ErrScanLimitExceeded
-		}
-		stats.RowsExamined = cntRes.Count
-		stats.PrimaryDocsRead = 0
-		stats.GroupsCreated = 1
-		tup := make([]Value, len(cp.groupAggs))
-		for i := range tup {
-			tup[i] = Int64Value(cntRes.Count)
-		}
-		return cp.finalizeGroupedTuples(ctx, [][]Value{tup}, stats)
+		return cp.execFastCountStar(ctx, stats)
 	}
 
 	workers := cp.opts.Workers
