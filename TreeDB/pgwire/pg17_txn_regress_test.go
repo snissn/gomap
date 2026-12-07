@@ -452,7 +452,9 @@ func TestPGWire_PG17_TransactionsRegress(t *testing.T) {
 				mustExecOK(t, c1, `ROLLBACK TO SAVEPOINT sp_cp`, 'T')
 				mustScalarEq(t, c1, `SELECT COUNT(*) FROM tx_copy`, "2")
 				mustExecOK(t, c1, `COMMIT`, 'I')
-				mustScalarEq(t, c2, `SELECT SUM(v) FROM tx_copy`, "30")
+				rCopy := mustExecOK(t, c2, fmt.Sprintf(`SELECT %s, v FROM tx_copy ORDER BY %s`, eng.pkCol, eng.pkCol), 'I')
+				mustRowsEq(t, "committed COPY rows", rCopy.rows, [][]string{{"c1", "10"}, {"c2", "20"}})
+				mustScalarEq(t, c2, `SELECT SUM(CAST(v AS BIGINT)) FROM tx_copy`, "30")
 
 				// COPY inside BEGIN followed by ROLLBACK discards copied rows.
 				mustExecOK(t, c1, `BEGIN`, 'T')
