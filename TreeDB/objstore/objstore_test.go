@@ -1348,3 +1348,251 @@ func BenchmarkCachedRangeReaderAt_DiskHit(b *testing.B) {
 		}
 	}
 }
+
+func TestOpenHybridSnapshot_ColdReadsHotWritesReopenAndDeltaPublish(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("durable-root snapshot rebind requires POSIX durable rename and removal namespaces")
+	}
+
+	ctx := context.Background()
+	srcDir := t.TempDir()
+	srcOpts := treedb.OptionsFor(treedb.ProfileDurable, srcDir)
+	srcOpts.IndexOuterLeavesInValueLog = true
+	srcOpts.ValueLog.PointerThreshold = 64
+
+	srcDB, err := treedb.Open(srcOpts)
+	if err != nil {
+		t.Fatalf("Open src DB: %v", err)
+	}
+
+	want := make(map[string][]byte, 96)
+	b := srcDB.NewBatch()
+	for i := 0; i < 64; i++ {
+		k := fmt.Sprintf("cold-key-%04d", i)
+		v := []byte(fmt.Sprintf("cold-val-%04d-%s", i, strings.Repeat("immutable-cold-payload-", 10)))
+		want[k] = v
+		if err := b.Set([]byte(k), v); err != nil {
+			t.Fatalf("Set cold %s: %v", k, err)
+		}
+	}
+	if err := b.WriteSync(); err != nil {
+		t.Fatalf("WriteSync src: %v", err)
+	}
+	_ = b.Close()
+
+	backend, err := objstore.NewFSBackend(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewFSBackend: %v", err)
+	}
+	prefix := "hybrid-snap"
+	m1, err := objstore.PublishSnapshot(ctx, srcDB, srcDir, backend, prefix, objstore.PublishOptions{
+		SnapshotID: "cold-v1",
+		BlockSize:  16 << 10,
+	})
+	if err != nil {
+		t.Fatalf("PublishSnapshot cold-v1: %v", err)
+	}
+	if err := srcDB.Close(); err != nil {
+		t.Fatalf("Close srcDB: %v", err)
+	}
+	if len(m1.RemoteSegments) == 0 {
+		t.Fatal("expected >=1 remote segment in cold-v1")
+	}
+
+	// 1. Open cold-v1 in hybrid RW mode into a fresh localDir with RAM + disk range caches.
+	hybridDir := t.TempDir()
+	diskCache, err := objstore.NewDiskRangeBlockCache(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewDiskRangeBlockCache: %v", err)
+	}
+	ramCache := objstore.NewSharedRangeBlockCache(4 << 20)
+	dbOpts := treedb.OptionsFor(treedb.ProfileDurable, hybridDir)
+	dbOpts.IndexOuterLeavesInValueLog = true
+	dbOpts.ValueLog.PointerThreshold = 64
+
+	h1, err := objstore.OpenHybridSnapshot(ctx, hybridDir, backend, prefix, objstore.OpenOptions{
+		RAMCache:       ramCache,
+		DiskCache:      diskCache,
+		PrefetchBlocks: 1,
+		DBOptions:      &dbOpts,
+	})
+	if err != nil {
+		t.Fatalf("OpenHybridSnapshot #1: %v", err)
+	}
+
+	// Verify all cold keys stream from object storage with 0 cold .log files on disk.
+	for k, wantVal := range want {
+		got, err := h1.DB.Get([]byte(k))
+		if err != nil {
+			_ = h1.Close()
+			t.Fatalf("hybrid Get(%s): %v", k, err)
+		}
+		if !bytes.Equal(got, wantVal) {
+			_ = h1.Close()
+			t.Fatalf("hybrid Get(%s) mismatch", k)
+		}
+	}
+	if st := h1.Stats(); st.RangeCalls == 0 || st.BytesRead == 0 {
+		_ = h1.Close()
+		t.Fatalf("expected non-zero remote range reads on cold keys, got %+v", st)
+	}
+
+	// 2. Write local hot keys, overwrite some cold keys, delete some cold keys, Checkpoint,
+	// plus an uncheckpointed WAL batch to verify WAL replay on reopen.
+	hb := h1.DB.NewBatch()
+	for i := 0; i < 24; i++ {
+		k := fmt.Sprintf("hot-key-%04d", i)
+		v := []byte(fmt.Sprintf("hot-val-%04d-%s", i, strings.Repeat("local-hot-payload-", 10)))
+		want[k] = v
+		if err := hb.Set([]byte(k), v); err != nil {
+			_ = h1.Close()
+			t.Fatalf("Set hot %s: %v", k, err)
+		}
+	}
+	for i := 0; i < 8; i++ {
+		k := fmt.Sprintf("cold-key-%04d", i)
+		v := []byte(fmt.Sprintf("overwritten-%04d-%s", i, strings.Repeat("hot-override-", 10)))
+		want[k] = v
+		if err := hb.Set([]byte(k), v); err != nil {
+			_ = h1.Close()
+			t.Fatalf("Overwrite cold %s: %v", k, err)
+		}
+	}
+	deletedKeys := make([]string, 0, 8)
+	for i := 8; i < 16; i++ {
+		k := fmt.Sprintf("cold-key-%04d", i)
+		delete(want, k)
+		deletedKeys = append(deletedKeys, k)
+		if err := hb.Delete([]byte(k)); err != nil {
+			_ = h1.Close()
+			t.Fatalf("Delete cold %s: %v", k, err)
+		}
+	}
+	if err := hb.WriteSync(); err != nil {
+		_ = h1.Close()
+		t.Fatalf("WriteSync hot batch: %v", err)
+	}
+	_ = hb.Close()
+	if err := h1.DB.Checkpoint(); err != nil {
+		_ = h1.Close()
+		t.Fatalf("Checkpoint hybrid #1: %v", err)
+	}
+
+	// Uncheckpointed WAL batch before close.
+	wb := h1.DB.NewBatch()
+	for i := 0; i < 8; i++ {
+		k := fmt.Sprintf("wal-hot-%04d", i)
+		v := []byte(fmt.Sprintf("wal-val-%04d-%s", i, strings.Repeat("wal-replay-", 10)))
+		want[k] = v
+		if err := wb.Set([]byte(k), v); err != nil {
+			_ = h1.Close()
+			t.Fatalf("Set wal-hot %s: %v", k, err)
+		}
+	}
+	if err := wb.WriteSync(); err != nil {
+		_ = h1.Close()
+		t.Fatalf("WriteSync wal batch: %v", err)
+	}
+	_ = wb.Close()
+
+	if err := h1.Close(); err != nil {
+		t.Fatalf("Close hybrid #1: %v", err)
+	}
+
+	// 3. Reopen the SAME hybridDir via OpenHybridSnapshot: must preserve all local
+	// hot writes (checkpointed + WAL-replayed) AND cold reads.
+	h2, err := objstore.OpenHybridSnapshot(ctx, hybridDir, backend, prefix, objstore.OpenOptions{
+		RAMCache:       ramCache,
+		DiskCache:      diskCache,
+		PrefetchBlocks: 1,
+		DBOptions:      &dbOpts,
+	})
+	if err != nil {
+		t.Fatalf("OpenHybridSnapshot #2 (reopen): %v", err)
+	}
+	for k, wantVal := range want {
+		got, err := h2.DB.Get([]byte(k))
+		if err != nil {
+			_ = h2.Close()
+			t.Fatalf("reopen Get(%s): %v", k, err)
+		}
+		if !bytes.Equal(got, wantVal) {
+			_ = h2.Close()
+			t.Fatalf("reopen Get(%s) mismatch", k)
+		}
+	}
+	for _, k := range deletedKeys {
+		got, err := h2.DB.Get([]byte(k))
+		if err != nil {
+			_ = h2.Close()
+			t.Fatalf("reopen Get(deleted %s): %v", k, err)
+		}
+		if got != nil {
+			_ = h2.Close()
+			t.Fatalf("expected deleted cold key %s absent after reopen, got %d bytes", k, len(got))
+		}
+	}
+
+	// 4. Incremental delta publish from hybridDir carries forward cold remote
+	// segments + uploads only new local hot segments.
+	m2, err := objstore.PublishIncrementalSnapshot(ctx, h2.DB, hybridDir, backend, prefix, h2.Manifest, objstore.PublishOptions{
+		SnapshotID: "hybrid-delta-v2",
+		BlockSize:  16 << 10,
+	})
+	if err != nil {
+		_ = h2.Close()
+		t.Fatalf("PublishIncrementalSnapshot from hybridDir: %v", err)
+	}
+	if len(m2.RemoteSegments) <= len(m1.RemoteSegments) {
+		_ = h2.Close()
+		t.Fatalf("expected delta manifest to contain cold (%d) + new hot segments, got %d", len(m1.RemoteSegments), len(m2.RemoteSegments))
+	}
+	if err := h2.Close(); err != nil {
+		t.Fatalf("Close hybrid #2: %v", err)
+	}
+
+	// 5. Fail-closed check: opening hybridDir against the newer pointer manifest
+	// (hybrid-delta-v2 != cold-v1) must fail closed without wiping hybridDir.
+	if _, err := objstore.OpenHybridSnapshot(ctx, hybridDir, backend, prefix, objstore.OpenOptions{
+		DBOptions: &dbOpts,
+	}); err == nil {
+		t.Fatal("expected OpenHybridSnapshot on hybridDir with mismatched snapshot_id to fail closed")
+	}
+	// And opening hybridDir read-only via OpenRemoteSnapshot must also fail closed.
+	if _, err := objstore.OpenRemoteSnapshot(ctx, hybridDir, backend, prefix, objstore.OpenOptions{
+		ManifestKey: "snapshots/cold-v1/manifest.json",
+	}); err == nil {
+		t.Fatal("expected OpenRemoteSnapshot on hybridDir to fail closed")
+	}
+
+	// 6. Open the published delta snapshot (hybrid-delta-v2) in a fresh read-only
+	// index-only directory (0 local .log/.tca files) and verify ALL cold + hot keys!
+	roDir := t.TempDir()
+	roHandle, err := objstore.OpenRemoteSnapshot(ctx, roDir, backend, prefix, objstore.OpenOptions{
+		PrefetchBlocks: 1,
+	})
+	if err != nil {
+		t.Fatalf("OpenRemoteSnapshot hybrid-delta-v2: %v", err)
+	}
+	defer func() { _ = roHandle.Close() }()
+	assertNoLocalLogOrTCAFiles(t, roDir)
+
+	for k, wantVal := range want {
+		got, err := roHandle.DB.Get([]byte(k))
+		if err != nil {
+			t.Fatalf("delta RO Get(%s): %v", k, err)
+		}
+		if !bytes.Equal(got, wantVal) {
+			t.Fatalf("delta RO Get(%s) mismatch", k)
+		}
+	}
+	for _, k := range deletedKeys {
+		got, err := roHandle.DB.Get([]byte(k))
+		if err != nil {
+			t.Fatalf("delta RO Get(deleted %s): %v", k, err)
+		}
+		if got != nil {
+			t.Fatalf("expected deleted key %s absent in delta RO snapshot", k)
+		}
+	}
+}

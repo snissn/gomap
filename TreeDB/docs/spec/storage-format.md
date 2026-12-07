@@ -5906,3 +5906,32 @@ or `Options.RemoteColumnAssets` is rejected fail-closed unless
   FileIDs alongside local files.
 - **Immutable remote maintenance boundary:** See
   [value-log lifecycle](value-log-lifecycle.md#hybrid-cold-remote-immutable-maintenance-exclusions).
+- **Local-only background compaction and Band-2 `bloatRatio` accounting:**
+  `CompactStorageUsage` and background storage maintenance (`bgStorageMaintain`)
+  exclude mounted immutable remote `value_vlog`/`leaf_vlog` segments and remote
+  `.tca` column sidecar assets from both total storage bytes and reclaimable
+  debt. Band-2 `bloatRatio` is therefore computed strictly over local mutable
+  bytes (`index.db`, local `value_vlog`/`leaf_vlog`, and local `.tca` assets):
+  deleting or superseding cold remote keys never spins Band 2 or invalidates the
+  0-I/O clean latch, while local hot churn still crosses Band 2 and reclaims
+  local mutable segments once local bloat exceeds threshold without diluting
+  local ratios by the size of the remote cold store.
+- **Object-store hydration (`objstore.OpenHybridSnapshot`):**
+  `objstore.OpenHybridSnapshot(ctx, localDir, backend, prefix, opts)` hydrates
+  verified snapshot metadata (`meta.tar.zst`) into `localDir`, rebinds
+  durable-root identities with remote paths, mounts immutable remote `.log` and
+  `.tca` assets read-only through shared RAM and optional CRC-32C disk block
+  caches, and opens TreeDB with `ReadOnly: false` and
+  `ValueLog.AllowHybridRemoteReadWrite: true`. A hybrid validity marker
+  (`.objstore_valid.json` with `"hybrid": true` and the mounted remote paths) is
+  written only after `treedb.Open` succeeds:
+  - Reopening the same `localDir` against the same snapshot preserves all local
+    hot writes, WAL state, and local segments in place.
+  - Attempting to open a different snapshot into an already-initialized hybrid
+    `localDir` (or opening a hybrid `localDir` read-only in place via
+    `OpenRemoteSnapshot`) fails closed without overwriting local data.
+  - Calling `objstore.PublishIncrementalSnapshot` on a hybrid `localDir` with
+    the base `prev` manifest carries forward all mounted immutable remote
+    segments/assets from `prev` (without re-uploading them) alongside newly
+    created local hot `.log`/`.tca` segments, failing closed if `prev` does not
+    prove a mounted remote object.

@@ -417,3 +417,143 @@ func TestLakehouse_IdempotentRerunPreTopKFilterAndStableCandleUpsert(t *testing.
 		t.Fatalf("FindSimilarPatterns FLAT-USD with zero-magnitude vectors must not fail: %v", err)
 	}
 }
+
+func TestLakehouse_OpenHybridIngestQueryAndDeltaPublish(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("durable-root snapshot rebind requires POSIX durable rename and removal namespaces")
+	}
+
+	ctx := context.Background()
+	backend, err := objstore.NewFSBackend(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewFSBackend: %v", err)
+	}
+	const prefix = "btc-hybrid"
+
+	// 1. Seed cold wave-1 (6 minutes = 360 ticks) and publish initial cold snapshot.
+	seedLH, err := OpenLakehouse(t.TempDir(), true)
+	if err != nil {
+		t.Fatalf("OpenLakehouse seed: %v", err)
+	}
+	t0 := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	coldTicks := generateSimulatedTicks("BTC-USD", 360, t0, 84000.00, 101)
+	if _, err := seedLH.IngestTickBatch(coldTicks); err != nil {
+		_ = seedLH.Close()
+		t.Fatalf("IngestTickBatch coldTicks: %v", err)
+	}
+	coldManifest, err := seedLH.PublishToObjstore(ctx, backend, prefix, nil, objstore.PublishOptions{
+		SnapshotID: "cold-wave-1",
+		BlockSize:  16 << 10,
+	})
+	if err != nil {
+		_ = seedLH.Close()
+		t.Fatalf("PublishToObjstore cold-wave-1: %v", err)
+	}
+	if err := seedLH.Close(); err != nil {
+		t.Fatalf("Close seedLH: %v", err)
+	}
+	if len(coldManifest.RemoteSegments) == 0 {
+		t.Fatal("expected >=1 remote segment in cold-wave-1")
+	}
+
+	// 2. Open cold snapshot in hybrid mode (--open-hybrid) into a fresh baseDir.
+	hybridBase := t.TempDir()
+	hybridLH, err := OpenHybridLakehouse(ctx, hybridBase, true, backend, prefix, objstore.OpenOptions{
+		PrefetchBlocks: 1,
+	})
+	if err != nil {
+		t.Fatalf("OpenHybridLakehouse: %v", err)
+	}
+	defer func() {
+		if hybridLH != nil {
+			_ = hybridLH.Close()
+		}
+	}()
+
+	// Before any hot writes, streamDir must contain 0 local .log/.tca files and
+	// cold candles must stream from object storage.
+	assertNoLocalRemoteFiles(t, hybridLH.streamDir)
+	coldCandles, err := hybridLH.ListCandles("BTC-USD")
+	if err != nil {
+		t.Fatalf("hybrid ListCandles (cold only): %v", err)
+	}
+	if len(coldCandles) != 6 {
+		t.Fatalf("expected 6 cold candles, got %d", len(coldCandles))
+	}
+	if st := hybridLH.hybridHandle.Stats(); st.RangeCalls == 0 || st.BytesRead == 0 {
+		t.Fatalf("expected non-zero remote range stats reading cold candles, got %+v", st)
+	}
+
+	// 3. Ingest live hot tick micro-batch (6 more minutes = 360 ticks) locally.
+	hotTicks := generateSimulatedTicks("BTC-USD", 360, t0.Add(6*time.Minute), coldCandles[len(coldCandles)-1].Close, 202)
+	if _, err := hybridLH.IngestTickBatch(hotTicks); err != nil {
+		t.Fatalf("hybrid IngestTickBatch hotTicks: %v", err)
+	}
+
+	// Query seamlessly across cold+hot candles and cosine patterns.
+	allCandles, err := hybridLH.ListCandles("BTC-USD")
+	if err != nil {
+		t.Fatalf("hybrid ListCandles (cold+hot): %v", err)
+	}
+	if len(allCandles) != 12 {
+		t.Fatalf("expected 12 combined cold+hot candles, got %d", len(allCandles))
+	}
+	vecCount, err := hybridLH.BuildPatternVectorsBatch("BTC-USD", 4)
+	if err != nil {
+		t.Fatalf("hybrid BuildPatternVectorsBatch: %v", err)
+	}
+	if vecCount != 8 {
+		t.Fatalf("expected 8 cold+hot 4-bar pattern vectors (12-4), got %d", vecCount)
+	}
+	matches, err := hybridLH.FindSimilarPatterns("BTC-USD", []float32{0.001, -0.0005, 0.002, 0.0015}, 3)
+	if err != nil {
+		t.Fatalf("hybrid FindSimilarPatterns: %v", err)
+	}
+	if len(matches) != 3 {
+		t.Fatalf("expected 3 cosine pattern matches across cold+hot windows, got %d", len(matches))
+	}
+
+	// 4. Publish incremental delta snapshot from the hybrid lakehouse.
+	deltaManifest, err := hybridLH.PublishToObjstore(ctx, backend, prefix, hybridLH.hybridHandle.Manifest, objstore.PublishOptions{
+		SnapshotID: "hybrid-delta-2",
+		BlockSize:  16 << 10,
+	})
+	if err != nil {
+		t.Fatalf("hybrid PublishToObjstore delta: %v", err)
+	}
+	if len(deltaManifest.RemoteSegments) <= len(coldManifest.RemoteSegments) {
+		t.Fatalf("expected delta snapshot to include cold (%d) + new hot segments, got %d",
+			len(coldManifest.RemoteSegments), len(deltaManifest.RemoteSegments))
+	}
+	if err := hybridLH.Close(); err != nil {
+		t.Fatalf("Close hybridLH: %v", err)
+	}
+	hybridLH = nil
+
+	// 5. Verify a downstream zero-local-log OpenRemoteSnapshot replays ALL 720
+	// cold + hot ticks seamlessly from the published incremental delta snapshot.
+	remoteIdxDir := t.TempDir()
+	roHandle, err := objstore.OpenRemoteSnapshot(ctx, remoteIdxDir, backend, prefix, objstore.OpenOptions{
+		PrefetchBlocks: 1,
+	})
+	if err != nil {
+		t.Fatalf("OpenRemoteSnapshot hybrid-delta-2: %v", err)
+	}
+	defer func() { _ = roHandle.Close() }()
+	assertNoLocalRemoteFiles(t, remoteIdxDir)
+
+	var replayed []Tick
+	n, err := ReplayRawTicksFromDB(roHandle.DB, "BTC-USD", 0, func(tk Tick) {
+		replayed = append(replayed, tk)
+	})
+	if err != nil {
+		t.Fatalf("ReplayRawTicksFromDB delta: %v", err)
+	}
+	if n != len(coldTicks)+len(hotTicks) {
+		t.Fatalf("replayed %d ticks from hybrid delta snapshot, want %d", n, len(coldTicks)+len(hotTicks))
+	}
+	if replayed[0].TimeNS != coldTicks[0].TimeNS || replayed[len(replayed)-1].TimeNS != hotTicks[len(hotTicks)-1].TimeNS {
+		t.Fatalf("replayed tick boundaries mismatch: got [%d..%d], want [%d..%d]",
+			replayed[0].TimeNS, replayed[len(replayed)-1].TimeNS, coldTicks[0].TimeNS, hotTicks[len(hotTicks)-1].TimeNS)
+	}
+}

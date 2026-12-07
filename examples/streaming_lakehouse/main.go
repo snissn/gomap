@@ -144,6 +144,7 @@ type Lakehouse struct {
 	ledgerMu       sync.Mutex
 	ledgerDB       *treedb.DB
 	ingestDB       *treedb.DB
+	hybridHandle   *objstore.RemoteHandle
 	analyticsDB    *db.DB
 	analyticsClose func() error
 	colMgr         *collections.CollectionManager
@@ -154,14 +155,6 @@ type Lakehouse struct {
 
 // OpenLakehouse initializes all three TreeDB stores under baseDir.
 func OpenLakehouse(baseDir string, fastIngest bool) (*Lakehouse, error) {
-	// 1. Strict durable DB for ACID ledger + hot state.
-	ledgerOpts := treedb.OptionsFor(treedb.ProfileCommandWALDurable, filepath.Join(baseDir, "ledger"))
-	ledgerDB, err := treedb.Open(ledgerOpts)
-	if err != nil {
-		return nil, fmt.Errorf("open ledger db: %w", err)
-	}
-
-	// 2. High-throughput analytical/archive DB tuned for bulk ingest & object-store offload.
 	streamDir := filepath.Join(baseDir, "stream")
 	profile := treedb.ProfileCommandWALRelaxed
 	if fastIngest {
@@ -173,15 +166,60 @@ func OpenLakehouse(baseDir string, fastIngest bool) (*Lakehouse, error) {
 
 	ingestDB, err := treedb.Open(ingestOpts)
 	if err != nil {
-		_ = ledgerDB.Close()
 		return nil, fmt.Errorf("open ingest db: %w", err)
 	}
+	lh, err := initLakehouseStores(baseDir, streamDir, ingestDB, nil)
+	if err != nil {
+		_ = ingestDB.Close()
+		return nil, err
+	}
+	return lh, nil
+}
 
-	// 3. TreeDB/collections ColumnStore backend for ticks, candles_1m, and float32 pattern vectors.
+// OpenHybridLakehouse mounts a cold remote lakehouse snapshot read-only via
+// objstore.OpenHybridSnapshot into baseDir/stream while directing live hot tick
+// micro-batches, local ledger updates, and analytics collections to local
+// storage under baseDir.
+func OpenHybridLakehouse(ctx context.Context, baseDir string, fastIngest bool, backend objstore.Backend, prefix string, openOpts objstore.OpenOptions) (*Lakehouse, error) {
+	if backend == nil {
+		return nil, errors.New("open hybrid lakehouse: backend is nil")
+	}
+	streamDir := filepath.Join(baseDir, "stream")
+	profile := treedb.ProfileCommandWALRelaxed
+	if fastIngest {
+		profile = treedb.ProfileNoWALFast
+	}
+	ingestOpts := treedb.OptionsFor(profile, streamDir)
+	ingestOpts.IndexOuterLeavesInValueLog = true
+	ingestOpts.ValueLog.PointerThreshold = 64
+	if openOpts.DBOptions == nil {
+		openOpts.DBOptions = &ingestOpts
+	}
+
+	handle, err := objstore.OpenHybridSnapshot(ctx, streamDir, backend, prefix, openOpts)
+	if err != nil {
+		return nil, fmt.Errorf("open hybrid stream snapshot: %w", err)
+	}
+	lh, err := initLakehouseStores(baseDir, handle.LocalDir, handle.DB, handle)
+	if err != nil {
+		_ = handle.Close()
+		return nil, err
+	}
+	return lh, nil
+}
+
+func initLakehouseStores(baseDir, streamDir string, ingestDB *treedb.DB, hybridHandle *objstore.RemoteHandle) (*Lakehouse, error) {
+	// 1. Strict durable DB for ACID ledger + hot state.
+	ledgerOpts := treedb.OptionsFor(treedb.ProfileCommandWALDurable, filepath.Join(baseDir, "ledger"))
+	ledgerDB, err := treedb.Open(ledgerOpts)
+	if err != nil {
+		return nil, fmt.Errorf("open ledger db: %w", err)
+	}
+
+	// 2. TreeDB/collections typed storage backend for ticks, candles_1m, and float32 pattern vectors.
 	analyticsOpts := treedb.OptionsFor(treedb.ProfileDurable, filepath.Join(baseDir, "analytics"))
 	analyticsDB, analyticsClose, err := treedb.OpenBackend(analyticsOpts)
 	if err != nil {
-		_ = ingestDB.Close()
 		_ = ledgerDB.Close()
 		return nil, fmt.Errorf("open analytics backend: %w", err)
 	}
@@ -211,7 +249,6 @@ func OpenLakehouse(baseDir string, fastIngest bool) (*Lakehouse, error) {
 	if err != nil {
 		_ = colMgr.Close()
 		_ = analyticsClose()
-		_ = ingestDB.Close()
 		_ = ledgerDB.Close()
 		return nil, fmt.Errorf("init ticks collection: %w", err)
 	}
@@ -219,7 +256,6 @@ func OpenLakehouse(baseDir string, fastIngest bool) (*Lakehouse, error) {
 	if err != nil {
 		_ = colMgr.Close()
 		_ = analyticsClose()
-		_ = ingestDB.Close()
 		_ = ledgerDB.Close()
 		return nil, fmt.Errorf("init candles_1m collection: %w", err)
 	}
@@ -227,7 +263,6 @@ func OpenLakehouse(baseDir string, fastIngest bool) (*Lakehouse, error) {
 	if err != nil {
 		_ = colMgr.Close()
 		_ = analyticsClose()
-		_ = ingestDB.Close()
 		_ = ledgerDB.Close()
 		return nil, fmt.Errorf("init patterns collection: %w", err)
 	}
@@ -237,6 +272,7 @@ func OpenLakehouse(baseDir string, fastIngest bool) (*Lakehouse, error) {
 		streamDir:      streamDir,
 		ledgerDB:       ledgerDB,
 		ingestDB:       ingestDB,
+		hybridHandle:   hybridHandle,
 		analyticsDB:    analyticsDB,
 		analyticsClose: analyticsClose,
 		colMgr:         colMgr,
@@ -252,7 +288,14 @@ func (l *Lakehouse) Close() error {
 		return nil
 	}
 	var errs error
-	if l.ingestDB != nil {
+	if l.hybridHandle != nil {
+		if l.ingestDB != nil {
+			errs = errors.Join(errs, l.ingestDB.Checkpoint())
+			l.ingestDB = nil
+		}
+		errs = errors.Join(errs, l.hybridHandle.Close())
+		l.hybridHandle = nil
+	} else if l.ingestDB != nil {
 		errs = errors.Join(errs, l.ingestDB.Checkpoint(), l.ingestDB.Close())
 		l.ingestDB = nil
 	}
@@ -777,6 +820,7 @@ func main() {
 	publishURL := flag.String("publish-url", "", "Remote HTTPBackend base URL to publish objstore snapshot")
 	publishPrefix := flag.String("publish-prefix", "lakehouse", "Object-store key prefix")
 	openRemote := flag.Bool("open-remote", false, "Open published snapshot via objstore.OpenRemoteSnapshot (zero local .log/.tca) and replay ticks")
+	openHybrid := flag.Bool("open-hybrid", false, "Mount cold remote snapshot via objstore.OpenHybridSnapshot, ingest hot ticks locally, query cold+hot candles/patterns, and publish incremental delta")
 	flag.Parse()
 
 	ctx := context.Background()
@@ -793,7 +837,7 @@ func main() {
 		backend = objstore.NewHTTPBackend(*publishURL, nil, nil)
 	}
 
-	if *openRemote && *ticks == 0 {
+	if *openRemote && *ticks == 0 && !*openHybrid {
 		if backend == nil {
 			log.Fatal("--open-remote requires --publish-dir or --publish-url")
 		}
@@ -801,7 +845,20 @@ func main() {
 		return
 	}
 
-	lh, err := OpenLakehouse(*dbDir, *fastIngest)
+	var (
+		lh  *Lakehouse
+		err error
+	)
+	if *openHybrid {
+		if backend == nil {
+			log.Fatal("--open-hybrid requires --publish-dir or --publish-url")
+		}
+		lh, err = OpenHybridLakehouse(ctx, *dbDir, *fastIngest, backend, *publishPrefix, objstore.OpenOptions{
+			PrefetchBlocks: 1,
+		})
+	} else {
+		lh, err = OpenLakehouse(*dbDir, *fastIngest)
+	}
 	if err != nil {
 		log.Fatalf("open lakehouse: %v", err)
 	}
@@ -828,7 +885,18 @@ func main() {
 	httpClient := &http.Client{Timeout: 5 * time.Second}
 	var allTicks []Tick
 	if !*live {
-		allTicks = generateSimulatedTicks(*product, *ticks, time.Now().Add(-30*time.Minute), 84250.00, 42)
+		simStart := time.Now().Add(-30 * time.Minute)
+		simStartPrice := 84250.00
+		simSeed := int64(42)
+		if *openHybrid {
+			if existingCandles, err := lh.ListCandles(*product); err == nil && len(existingCandles) > 0 {
+				last := existingCandles[len(existingCandles)-1]
+				simStart = time.Unix(0, last.MinuteStart).Add(time.Minute)
+				simStartPrice = last.Close
+				simSeed = 99
+			}
+		}
+		allTicks = generateSimulatedTicks(*product, *ticks, simStart, simStartPrice, simSeed)
 	}
 
 	buf := make([]Tick, 0, *batchSize)
@@ -897,24 +965,33 @@ func main() {
 
 	if backend != nil {
 		var prevManifest *objstore.SnapshotManifest
-		manifestKey := objstore.DefaultManifestFileName
-		if cleanPrefix := strings.Trim(*publishPrefix, "/"); cleanPrefix != "" {
-			manifestKey = cleanPrefix + "/" + objstore.DefaultManifestFileName
-		}
-		rawPrev, err := backend.Get(ctx, manifestKey)
-		if err == nil {
-			var pm objstore.SnapshotManifest
-			if unmarshalErr := json.Unmarshal(rawPrev, &pm); unmarshalErr != nil {
-				log.Fatalf("decode prior manifest %q: %v", manifestKey, unmarshalErr)
+		if lh.hybridHandle != nil {
+			prevManifest = lh.hybridHandle.Manifest
+		} else {
+			manifestKey := objstore.DefaultManifestFileName
+			if cleanPrefix := strings.Trim(*publishPrefix, "/"); cleanPrefix != "" {
+				manifestKey = cleanPrefix + "/" + objstore.DefaultManifestFileName
 			}
-			prevManifest = &pm
-		} else if !errors.Is(err, objstore.ErrNotFound) {
-			log.Fatalf("load prior manifest %q: %v", manifestKey, err)
+			rawPrev, err := backend.Get(ctx, manifestKey)
+			if err == nil {
+				var pm objstore.SnapshotManifest
+				if unmarshalErr := json.Unmarshal(rawPrev, &pm); unmarshalErr != nil {
+					log.Fatalf("decode prior manifest %q: %v", manifestKey, unmarshalErr)
+				}
+				prevManifest = &pm
+			} else if !errors.Is(err, objstore.ErrNotFound) {
+				log.Fatalf("load prior manifest %q: %v", manifestKey, err)
+			}
 		}
 
 		manifest, err := lh.PublishToObjstore(ctx, backend, *publishPrefix, prevManifest, objstore.PublishOptions{})
 		if err != nil {
 			log.Fatalf("publish snapshot: %v", err)
+		}
+		if lh.hybridHandle != nil {
+			st := lh.hybridHandle.Stats()
+			fmt.Printf("\n[Hybrid]  Cold remote stats: range_calls=%d ram_hits=%d bytes_read=%d\n",
+				st.RangeCalls, st.RAMHits, st.BytesRead)
 		}
 		fmt.Printf("\n[Publish] snapshot=%s  meta=%d B  remote_segments=%d\n",
 			manifest.SnapshotID, manifest.MetaBytes, len(manifest.RemoteSegments))

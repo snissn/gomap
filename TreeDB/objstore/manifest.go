@@ -95,7 +95,7 @@ type PublishOptions struct {
 	VerifyPriorObjects bool
 }
 
-// OpenOptions configures OpenRemoteSnapshot and OpenRemoteBackend.
+// OpenOptions configures OpenRemoteSnapshot, OpenHybridSnapshot, and OpenRemoteBackend.
 type OpenOptions struct {
 	// ManifestKey overrides the manifest key relative to prefix (default "manifest.json").
 	ManifestKey string
@@ -111,12 +111,13 @@ type OpenOptions struct {
 	// PrefetchBlocks configures sequential coalesced prefetching on misses.
 	PrefetchBlocks int
 	// DBOptions provides optional base treedb.Options. Dir, ReadOnly,
-	// ValueLog.RemoteSegments, and RemoteColumnAssets are always set by objstore.
+	// ValueLog.AllowHybridRemoteReadWrite, ValueLog.RemoteSegments, and
+	// RemoteColumnAssets are always set by objstore.
 	DBOptions *treedb.Options
 }
 
-// RemoteHandle owns an open read-only *treedb.DB backed by remote object
-// storage with zero local .log or .tca files.
+// RemoteHandle owns an open read-only or hybrid read-write *treedb.DB backed
+// by remote object storage.
 type RemoteHandle struct {
 	DB        *treedb.DB
 	Manifest  *SnapshotManifest
@@ -210,9 +211,12 @@ func aggregateReaderStats(readers []*CachedRangeReaderAt) RangeReaderStats {
 }
 
 type localValidityMarker struct {
-	SnapshotID     string `json:"snapshot_id"`
-	MetaSHA256     string `json:"meta_sha256"`
-	ManifestSHA256 string `json:"manifest_sha256"`
+	SnapshotID             string   `json:"snapshot_id"`
+	MetaSHA256             string   `json:"meta_sha256"`
+	ManifestSHA256         string   `json:"manifest_sha256"`
+	Hybrid                 bool     `json:"hybrid,omitempty"`
+	RemoteSegmentPaths     []string `json:"remote_segment_paths,omitempty"`
+	RemoteColumnAssetPaths []string `json:"remote_column_asset_paths,omitempty"`
 }
 
 func joinPrefixKey(prefix string, parts ...string) string {
@@ -699,6 +703,54 @@ func PublishIncrementalSnapshot(ctx context.Context, d *treedb.DB, localDir stri
 		return nil, err
 	}
 
+	// If localDir was hydrated via OpenHybridSnapshot, carry forward its mounted
+	// immutable remote segments and column assets from the proven prev manifest
+	// (they do not exist as local files on disk in localDir). Fail closed if prev
+	// does not prove a mounted remote object so we never publish a manifest
+	// missing cold backing segments.
+	if marker, ok := readValidityMarker(localDir); ok && marker.Hybrid {
+		carryForward := func(mountedPaths []string, localRefs []RemoteObjectRef, prevByPath map[string]RemoteObjectRef, kind string) ([]RemoteObjectRef, error) {
+			if len(mountedPaths) == 0 {
+				return localRefs, nil
+			}
+			present := make(map[string]struct{}, len(localRefs))
+			for _, ref := range localRefs {
+				present[ref.Path] = struct{}{}
+			}
+			for _, relPath := range mountedPaths {
+				if _, ok := present[relPath]; ok {
+					continue
+				}
+				prevRef, ok := prevByPath[relPath]
+				if !ok {
+					return nil, fmt.Errorf("objstore: hybrid publish requires prev manifest containing mounted remote %s %q", kind, relPath)
+				}
+				if opts.VerifyPriorObjects {
+					fullPrevKey := joinPrefixKey(prefix, prevRef.ObjectKey)
+					meta, statErr := backend.Stat(ctx, fullPrevKey)
+					if statErr != nil {
+						return nil, fmt.Errorf("objstore: verify hybrid remote %s %q: %w", kind, fullPrevKey, statErr)
+					}
+					if meta.Size != prevRef.Bytes {
+						return nil, fmt.Errorf("objstore: hybrid remote %s %q size mismatch: got %d want %d", kind, fullPrevKey, meta.Size, prevRef.Bytes)
+					}
+					prevRef.ETag = meta.ETag
+				}
+				localRefs = append(localRefs, prevRef)
+			}
+			sort.Slice(localRefs, func(i, j int) bool { return localRefs[i].Path < localRefs[j].Path })
+			return localRefs, nil
+		}
+		remoteSegments, err = carryForward(marker.RemoteSegmentPaths, remoteSegments, prevSegByPath, "segment")
+		if err != nil {
+			return nil, err
+		}
+		remoteColAssets, err = carryForward(marker.RemoteColumnAssetPaths, remoteColAssets, prevAssetByPath, "column asset")
+		if err != nil {
+			return nil, err
+		}
+	}
+
 	metaRelKey := path.Join("snapshots", snapID, "meta.tar.zst")
 	metaFullKey := joinPrefixKey(prefix, metaRelKey)
 	if err := backend.Put(ctx, metaFullKey, metaBytes, "application/zstd"); err != nil {
@@ -908,7 +960,7 @@ type preparedRemoteOpen struct {
 	ramCache    *SharedRangeBlockCache
 	diskCache   *DiskRangeBlockCache
 	readers     []*CachedRangeReaderAt
-	roOpts      treedb.Options
+	dbOpts      treedb.Options
 }
 
 func (p *preparedRemoteOpen) closeReaders() {
@@ -919,7 +971,7 @@ func (p *preparedRemoteOpen) closeReaders() {
 	}
 }
 
-func prepareRemoteSnapshot(ctx context.Context, localIndexDir string, backend Backend, prefix string, opts OpenOptions) (*preparedRemoteOpen, error) {
+func prepareRemoteSnapshot(ctx context.Context, localIndexDir string, backend Backend, prefix string, opts OpenOptions, hybrid bool) (*preparedRemoteOpen, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -957,14 +1009,51 @@ func prepareRemoteSnapshot(ctx context.Context, localIndexDir string, backend Ba
 		SnapshotID:     manifest.SnapshotID,
 		MetaSHA256:     wantMetaSHA,
 		ManifestSHA256: manifestSHA,
+		Hybrid:         hybrid,
+	}
+	if hybrid {
+		if len(manifest.RemoteSegments) > 0 {
+			wantMarker.RemoteSegmentPaths = make([]string, 0, len(manifest.RemoteSegments))
+			for _, seg := range manifest.RemoteSegments {
+				wantMarker.RemoteSegmentPaths = append(wantMarker.RemoteSegmentPaths, seg.Path)
+			}
+			sort.Strings(wantMarker.RemoteSegmentPaths)
+		}
+		if len(manifest.RemoteColumnAssets) > 0 {
+			wantMarker.RemoteColumnAssetPaths = make([]string, 0, len(manifest.RemoteColumnAssets))
+			for _, asset := range manifest.RemoteColumnAssets {
+				wantMarker.RemoteColumnAssetPaths = append(wantMarker.RemoteColumnAssetPaths, asset.Path)
+			}
+			sort.Strings(wantMarker.RemoteColumnAssetPaths)
+		}
 	}
 
 	reusable := false
+	needsMarker := true
 	if existing, ok := readValidityMarker(cleanLocalDir); ok {
-		if existing.SnapshotID == wantMarker.SnapshotID &&
+		sameSnapshot := existing.SnapshotID == wantMarker.SnapshotID &&
 			strings.EqualFold(existing.MetaSHA256, wantMarker.MetaSHA256) &&
-			strings.EqualFold(existing.ManifestSHA256, wantMarker.ManifestSHA256) {
-			reusable = true
+			strings.EqualFold(existing.ManifestSHA256, wantMarker.ManifestSHA256)
+		if hybrid {
+			if existing.Hybrid {
+				if !sameSnapshot {
+					return nil, fmt.Errorf("objstore: hybrid localDir %q already initialized for snapshot %q (cannot overwrite with %q)", cleanLocalDir, existing.SnapshotID, wantMarker.SnapshotID)
+				}
+				reusable = true
+				needsMarker = false
+			} else if sameSnapshot {
+				// Upgrade an already-hydrated read-only snapshot directory to hybrid mode.
+				reusable = true
+				needsMarker = true
+			}
+		} else {
+			if existing.Hybrid {
+				return nil, fmt.Errorf("objstore: localIndexDir %q contains hybrid read-write state for snapshot %q (cannot open read-only in place)", cleanLocalDir, existing.SnapshotID)
+			}
+			if sameSnapshot {
+				reusable = true
+				needsMarker = false
+			}
 		}
 	}
 
@@ -1091,43 +1180,89 @@ func prepareRemoteSnapshot(ctx context.Context, localIndexDir string, backend Ba
 		})
 	}
 
-	var roOpts treedb.Options
+	var dbOpts treedb.Options
 	if opts.DBOptions != nil {
-		roOpts = *opts.DBOptions
+		dbOpts = *opts.DBOptions
 	}
-	roOpts.Dir = cleanLocalDir
-	roOpts.ReadOnly = true
-	roOpts.ValueLog.RemoteSegments = remoteSegs
-	roOpts.RemoteColumnAssets = remoteColAssets
+	dbOpts.Dir = cleanLocalDir
+	if hybrid {
+		dbOpts.ReadOnly = false
+		dbOpts.ValueLog.AllowHybridRemoteReadWrite = true
+	} else {
+		dbOpts.ReadOnly = true
+	}
+	dbOpts.ValueLog.RemoteSegments = remoteSegs
+	dbOpts.RemoteColumnAssets = remoteColAssets
 
 	return &preparedRemoteOpen{
 		cleanDir:    cleanLocalDir,
 		manifest:    &manifest,
 		marker:      wantMarker,
-		needsMarker: !reusable,
+		needsMarker: needsMarker,
 		ramCache:    ramCache,
 		diskCache:   opts.DiskCache,
 		readers:     readers,
-		roOpts:      roOpts,
+		dbOpts:      dbOpts,
 	}, nil
 }
 
 // OpenRemoteSnapshot downloads and verifies the snapshot metadata archive,
 // rebinds durable-root identities with remote paths, wires both
 // Options.ValueLog.RemoteSegments and Options.RemoteColumnAssets into
-// treedb.Open(roOpts), and writes the local validity marker ONLY after
+// treedb.Open(dbOpts), and writes the local validity marker ONLY after
 // treedb.Open succeeds.
 func OpenRemoteSnapshot(ctx context.Context, localIndexDir string, backend Backend, prefix string, opts OpenOptions) (*RemoteHandle, error) {
-	prep, err := prepareRemoteSnapshot(ctx, localIndexDir, backend, prefix, opts)
+	prep, err := prepareRemoteSnapshot(ctx, localIndexDir, backend, prefix, opts, false)
 	if err != nil {
 		return nil, err
 	}
 
-	openedDB, err := treedb.Open(prep.roOpts)
+	openedDB, err := treedb.Open(prep.dbOpts)
 	if err != nil {
 		prep.closeReaders()
 		_ = os.Remove(filepath.Join(prep.cleanDir, validityMarkerFileName))
 		return nil, fmt.Errorf("objstore: open remote snapshot: %w", err)
+	}
+
+	if prep.needsMarker {
+		if err := writeValidityMarker(prep.cleanDir, prep.marker); err != nil {
+			_ = openedDB.Close()
+			prep.closeReaders()
+			return nil, fmt.Errorf("objstore: write local validity marker: %w", err)
+		}
+	}
+
+	return &RemoteHandle{
+		DB:        openedDB,
+		Manifest:  prep.manifest,
+		RAMCache:  prep.ramCache,
+		DiskCache: prep.diskCache,
+		Readers:   prep.readers,
+		LocalDir:  prep.cleanDir,
+	}, nil
+}
+
+// OpenHybridSnapshot hydrates manifest/root snapshot metadata into localDir,
+// mounts remote immutable .log and .tca assets read-only via the shared RAM and
+// optional disk range caches, and opens TreeDB in hybrid read-write mode
+// (ReadOnly=false, ValueLog.AllowHybridRemoteReadWrite=true) so hot local writes
+// persist in localDir while cold reads stream from object storage. Reopening
+// localDir against the same snapshot preserves all local hot writes and WAL
+// state; attempting to open a different snapshot into an already-initialized
+// hybrid localDir fails closed without overwriting local data.
+func OpenHybridSnapshot(ctx context.Context, localDir string, backend Backend, prefix string, opts OpenOptions) (*RemoteHandle, error) {
+	prep, err := prepareRemoteSnapshot(ctx, localDir, backend, prefix, opts, true)
+	if err != nil {
+		return nil, err
+	}
+
+	openedDB, err := treedb.Open(prep.dbOpts)
+	if err != nil {
+		prep.closeReaders()
+		if prep.needsMarker {
+			_ = os.Remove(filepath.Join(prep.cleanDir, validityMarkerFileName))
+		}
+		return nil, fmt.Errorf("objstore: open hybrid snapshot: %w", err)
 	}
 
 	if prep.needsMarker {
@@ -1154,12 +1289,12 @@ func OpenRemoteSnapshot(ctx context.Context, localIndexDir string, backend Backe
 // RemoteColumnAssets wiring, and post-Open validity marker logic as
 // OpenRemoteSnapshot.
 func OpenRemoteBackend(ctx context.Context, localIndexDir string, backend Backend, prefix string, opts OpenOptions) (*RemoteBackendHandle, error) {
-	prep, err := prepareRemoteSnapshot(ctx, localIndexDir, backend, prefix, opts)
+	prep, err := prepareRemoteSnapshot(ctx, localIndexDir, backend, prefix, opts, false)
 	if err != nil {
 		return nil, err
 	}
 
-	openedBackend, closeFn, err := treedb.OpenBackend(prep.roOpts)
+	openedBackend, closeFn, err := treedb.OpenBackend(prep.dbOpts)
 	if err != nil {
 		prep.closeReaders()
 		_ = os.Remove(filepath.Join(prep.cleanDir, validityMarkerFileName))
