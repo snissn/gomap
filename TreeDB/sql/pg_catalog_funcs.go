@@ -1,6 +1,7 @@
 package sql
 
 import (
+	"context"
 	"fmt"
 	"math"
 	"strconv"
@@ -9,10 +10,35 @@ import (
 	"github.com/snissn/gomap/TreeDB/query"
 )
 
+type sessionParamLookupCtxKey struct{}
+
+// WithSessionParamLookup attaches a connection-scoped GUC/setting lookup
+// callback (e.g. from pgwire's active session state) to ctx so SQL
+// current_setting() reflects live SET changes.
+func WithSessionParamLookup(ctx context.Context, fn func(string) (string, bool)) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if fn == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, sessionParamLookupCtxKey{}, fn)
+}
+
+// SessionParamLookupFromContext returns the connection-scoped GUC lookup
+// callback attached via WithSessionParamLookup, or nil if unset.
+func SessionParamLookupFromContext(ctx context.Context) func(string) (string, bool) {
+	if ctx == nil {
+		return nil
+	}
+	fn, _ := ctx.Value(sessionParamLookupCtxKey{}).(func(string) (string, bool))
+	return fn
+}
+
 // lowerPGCatalogFunc lowers PostgreSQL catalog and introspection scalar
 // functions to query.CallCustom expressions. It returns (nil, false, nil) if
 // name is not handled here.
-func lowerPGCatalogFunc(name string, args []*query.Expr) (*query.Expr, bool, error) {
+func lowerPGCatalogFunc(name string, args []*query.Expr, sessionLookup func(string) (string, bool)) (*query.Expr, bool, error) {
 	upper := strings.ToUpper(strings.TrimSpace(name))
 	switch upper {
 	case "PG_TABLE_IS_VISIBLE":
@@ -49,7 +75,13 @@ func lowerPGCatalogFunc(name string, args []*query.Expr) (*query.Expr, bool, err
 		if len(args) < 1 || len(args) > 2 {
 			return nil, true, fmt.Errorf("%w: CURRENT_SETTING requires 1 or 2 arguments", ErrSyntax)
 		}
-		return query.CallCustom(upper, evalCurrentSetting, args...), true, nil
+		fn := evalCurrentSetting
+		if sessionLookup != nil {
+			fn = func(evalArgs []query.Value) (query.Value, error) {
+				return evalCurrentSettingWithLookup(evalArgs, sessionLookup)
+			}
+		}
+		return query.CallCustom(upper, fn, args...), true, nil
 
 	default:
 		return nil, false, nil
@@ -319,6 +351,10 @@ var pgDefaultSettings = map[string]string{
 }
 
 func evalCurrentSetting(args []query.Value) (query.Value, error) {
+	return evalCurrentSettingWithLookup(args, nil)
+}
+
+func evalCurrentSettingWithLookup(args []query.Value, sessionLookup func(string) (string, bool)) (query.Value, error) {
 	if len(args) < 1 || len(args) > 2 {
 		return query.Value{}, fmt.Errorf("%w: CURRENT_SETTING requires 1 or 2 arguments", ErrSyntax)
 	}
@@ -341,6 +377,11 @@ func evalCurrentSetting(args []query.Value) (query.Value, error) {
 	}
 	rawName := args[0].AsString()
 	key := strings.ToLower(strings.TrimSpace(rawName))
+	if sessionLookup != nil {
+		if val, ok := sessionLookup(key); ok {
+			return query.StringValue(val), nil
+		}
+	}
 	if val, ok := pgDefaultSettings[key]; ok {
 		return query.StringValue(val), nil
 	}

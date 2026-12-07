@@ -222,7 +222,7 @@ func (c *Connector) StreamSelectParams(
 	}
 	qopts := c.cfg.queryOpts
 	qopts.OmitRowID = true
-	cs, err := compileSelectWithDatabase(col, c.mgr, sel, params, qopts, DatabaseNameFromContext(ctx))
+	cs, err := compileSelectWithContext(ctx, col, c.mgr, sel, params, qopts, DatabaseNameFromContext(ctx))
 	if err != nil {
 		return nil, false, nil
 	}
@@ -907,7 +907,7 @@ func (c *sqlConn) execQueryAST(ctx context.Context, stmt Stmt, args []driver.Nam
 	}
 	qopts := c.connector.cfg.queryOpts
 	qopts.OmitRowID = true
-	cs, err := compileSelectWithDatabase(col, c.connector.mgr, sel, params, qopts, DatabaseNameFromContext(ctx))
+	cs, err := compileSelectWithContext(ctx, col, c.connector.mgr, sel, params, qopts, DatabaseNameFromContext(ctx))
 	if err != nil {
 		return nil, err
 	}

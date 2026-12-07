@@ -316,6 +316,29 @@ func TestPGWire_ClientAndORMCompatE2E(t *testing.T) {
 		if cl := cli.readUntilReady(t); cl.err != nil {
 			t.Fatalf("close statements error: %v", cl.err)
 		}
+
+		// Active session SET must be reflected by current_setting().
+		if r := cli.simpleQuery(`SET application_name = 'probe'`); r.err != nil {
+			t.Fatalf("SET application_name: %v", r.err)
+		}
+		cs := cli.simpleQuery(`SELECT current_setting('application_name')`)
+		if cs.err != nil || len(cs.rows) != 1 || string(cs.rows[0][0]) != "probe" {
+			t.Fatalf("current_setting('application_name') after SET = (%q, err=%v), want 'probe'", cs.rows, cs.err)
+		}
+
+		// pg_table_is_visible must advertise OIDBool and encode binary 1-byte bool.
+		cli.writeParse("pgx_vis", `SELECT pg_table_is_visible(c.oid) FROM pg_catalog.pg_class c WHERE c.relname = 'orm_users'`, nil)
+		cli.writeDescribe('S', "pgx_vis")
+		cli.writeBind("", "pgx_vis", nil, nil, []int16{FormatBinary})
+		cli.writeExecute("", 0)
+		cli.writeSync()
+		vis := cli.readUntilReady(t)
+		if vis.err != nil || len(vis.rows) != 1 || len(vis.rows[0][0]) != 1 || vis.rows[0][0][0] != 1 {
+			t.Fatalf("binary pg_table_is_visible = (%x, err=%v), want single byte 0x01", vis.rows, vis.err)
+		}
+		cli.writeClose('S', "pgx_vis")
+		cli.writeSync()
+		_ = cli.readUntilReady(t)
 	})
 
 	t.Run("orm_transactional_workflow", func(t *testing.T) {

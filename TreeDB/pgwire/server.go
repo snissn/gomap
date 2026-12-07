@@ -392,7 +392,7 @@ func (s *Server) serveConn(nc net.Conn) {
 		h.session["application_name"] = app
 	}
 	h.dbName = h.databaseName()
-	h.dbCtx = tdbsql.WithDatabaseName(s.baseCtx, h.dbName)
+	h.dbCtx = tdbsql.WithSessionParamLookup(tdbsql.WithDatabaseName(s.baseCtx, h.dbName), h.lookupSessionParam)
 
 	s.mu.Lock()
 	if s.closed {
@@ -636,7 +636,7 @@ func (c *connHandler) baseDatabaseCtx() context.Context {
 	} else {
 		base = context.Background()
 	}
-	return tdbsql.WithDatabaseName(base, c.databaseName())
+	return tdbsql.WithSessionParamLookup(tdbsql.WithDatabaseName(base, c.databaseName()), c.lookupSessionParam)
 }
 
 func (c *connHandler) beginActiveCtx() (context.Context, context.CancelFunc) {
@@ -1860,7 +1860,7 @@ func (c *connHandler) whereMatchesBarePK(table, pkCol string, where tdbsql.Expr)
 }
 
 func (c *connHandler) queryDB(ctx context.Context, query string, args ...any) (*stdsql.Rows, error) {
-	ctx = tdbsql.WithDatabaseName(ctx, c.databaseName())
+	ctx = c.queryContext(ctx)
 	if tx := c.activeTx(); tx != nil {
 		return tx.QueryContext(ctx, query, args...)
 	}
@@ -1871,7 +1871,7 @@ func (c *connHandler) queryDB(ctx context.Context, query string, args ...any) (*
 }
 
 func (c *connHandler) execDB(ctx context.Context, query string, args ...any) (stdsql.Result, error) {
-	ctx = tdbsql.WithDatabaseName(ctx, c.databaseName())
+	ctx = c.queryContext(ctx)
 	if tx := c.activeTx(); tx != nil {
 		return tx.ExecContext(ctx, query, args...)
 	}
@@ -1882,7 +1882,7 @@ func (c *connHandler) execDB(ctx context.Context, query string, args ...any) (st
 }
 
 func (c *connHandler) queryPrepared(ctx context.Context, ps *preparedStmt, args []any) (*stdsql.Rows, error) {
-	ctx = tdbsql.WithDatabaseName(ctx, c.databaseName())
+	ctx = c.queryContext(ctx)
 	if tx := c.activeTx(); tx != nil {
 		return tx.QueryContext(ctx, ps.rewrittenSQL, args...)
 	}
@@ -1893,7 +1893,7 @@ func (c *connHandler) queryPrepared(ctx context.Context, ps *preparedStmt, args 
 }
 
 func (c *connHandler) execPrepared(ctx context.Context, ps *preparedStmt, args []any) (stdsql.Result, error) {
-	ctx = tdbsql.WithDatabaseName(ctx, c.databaseName())
+	ctx = c.queryContext(ctx)
 	if tx := c.activeTx(); tx != nil {
 		return tx.ExecContext(ctx, ps.rewrittenSQL, args...)
 	}
@@ -2486,6 +2486,10 @@ func (c *connHandler) tryHandleSession(s string, sendRowDesc bool, format int16)
 		}
 	}
 	return false, nil
+}
+
+func (c *connHandler) queryContext(ctx context.Context) context.Context {
+	return tdbsql.WithSessionParamLookup(tdbsql.WithDatabaseName(ctx, c.databaseName()), c.lookupSessionParam)
 }
 
 func (c *connHandler) lookupSessionParam(param string) (string, bool) {
@@ -3497,7 +3501,7 @@ func inferExprOID(e tdbsql.Expr, scope *selectSchemaScope) uint32 {
 		return out
 	case *tdbsql.FuncExpr:
 		switch strings.ToUpper(x.Name) {
-		case "PG_INPUT_IS_VALID":
+		case "PG_INPUT_IS_VALID", "PG_TABLE_IS_VISIBLE":
 			return OIDBool
 		case "COUNT", "LENGTH", "WIDTH_BUCKET", "REGEXP_INSTR":
 			return OIDInt8
