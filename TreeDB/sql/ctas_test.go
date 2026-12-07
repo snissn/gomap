@@ -394,4 +394,56 @@ func TestCreateTableAsSelect(t *testing.T) {
 			t.Fatalf("got (%d, %d, %d), want (1, 20, 3)", a, b, c)
 		}
 	})
+
+	t.Run("case_mixed_branches_preserve_precision_in_ctas_with_no_data", func(t *testing.T) {
+		if _, err := db.Exec(`CREATE TABLE case_src (id BIGINT)`); err != nil {
+			t.Fatalf("CREATE TABLE case_src: %v", err)
+		}
+		if _, err := db.Exec(`INSERT INTO case_src (id) VALUES (1), (2)`); err != nil {
+			t.Fatalf("INSERT case_src: %v", err)
+		}
+		if _, err := db.Exec(`CREATE TABLE case_dst AS SELECT id, CASE WHEN id = 1 THEN 1.5 ELSE 9007199254740993 END AS n FROM case_src WITH NO DATA`); err != nil {
+			t.Fatalf("CTAS mixed CASE WITH NO DATA: %v", err)
+		}
+		if _, err := db.Exec(`INSERT INTO case_dst SELECT id, CASE WHEN id = 1 THEN 1.5 ELSE 9007199254740993 END FROM case_src`); err != nil {
+			t.Fatalf("INSERT mixed CASE into case_dst: %v", err)
+		}
+		var f float64
+		if err := db.QueryRow(`SELECT n FROM case_dst WHERE id = 1`).Scan(&f); err != nil {
+			t.Fatalf("SELECT case_dst id=1: %v", err)
+		}
+		if f != 1.5 {
+			t.Fatalf("id=1 n = %v, want 1.5", f)
+		}
+		var bigInt int64
+		if err := db.QueryRow(`SELECT n FROM case_dst WHERE id = 2`).Scan(&bigInt); err != nil {
+			t.Fatalf("SELECT case_dst id=2: %v", err)
+		}
+		if bigInt != 9007199254740993 {
+			t.Fatalf("id=2 n = %d, want 9007199254740993", bigInt)
+		}
+	})
+
+	t.Run("window_projection_infers_type_in_ctas_with_no_data", func(t *testing.T) {
+		if _, err := db.Exec(`CREATE TABLE win_src (id BIGINT, val DOUBLE)`); err != nil {
+			t.Fatalf("CREATE TABLE win_src: %v", err)
+		}
+		if _, err := db.Exec(`INSERT INTO win_src (id, val) VALUES (1, 10.5), (2, 20.5)`); err != nil {
+			t.Fatalf("INSERT win_src: %v", err)
+		}
+		if _, err := db.Exec(`CREATE TABLE win_dst AS SELECT ROW_NUMBER() OVER (ORDER BY id) AS rn, AVG(val) OVER () AS avg_v, LAG(id, 1, 0) OVER (ORDER BY id) AS prev_id FROM win_src WITH NO DATA`); err != nil {
+			t.Fatalf("CTAS window WITH NO DATA: %v", err)
+		}
+		if _, err := db.Exec(`INSERT INTO win_dst SELECT ROW_NUMBER() OVER (ORDER BY id), AVG(val) OVER (), LAG(id, 1, 0) OVER (ORDER BY id) FROM win_src`); err != nil {
+			t.Fatalf("INSERT window results into win_dst: %v", err)
+		}
+		var rn, prevID int64
+		var avgV float64
+		if err := db.QueryRow(`SELECT rn, avg_v, prev_id FROM win_dst ORDER BY rn LIMIT 1`).Scan(&rn, &avgV, &prevID); err != nil {
+			t.Fatalf("SELECT win_dst: %v", err)
+		}
+		if rn != 1 || avgV != 15.5 || prevID != 0 {
+			t.Fatalf("got (%d, %v, %d), want (1, 15.5, 0)", rn, avgV, prevID)
+		}
+	})
 }

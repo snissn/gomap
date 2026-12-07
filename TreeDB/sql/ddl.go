@@ -1288,6 +1288,7 @@ func inferCTASColumns(cols []string, projTypes []string, rows [][]query.Value, t
 
 const maxExactFloat64Int64 int64 = 1 << 53
 const maxExactFloat64Uint64 uint64 = 1 << 53
+const ctasTypeMixed = "__MIXED__"
 
 func inferCTASColumnType(rows [][]query.Value, colIdx int, colName string, fallbackType string) (string, bool) {
 	if colName == "_id" {
@@ -1359,6 +1360,9 @@ func inferCTASColumnType(rows [][]query.Value, colIdx int, colName string, fallb
 		}
 	}
 	if !hasNonNull {
+		if fallbackType == ctasTypeMixed {
+			return "TEXT", true
+		}
 		if fallbackType != "" {
 			return fallbackType, false
 		}
@@ -1711,23 +1715,63 @@ func inferCTASExprType(
 			return "DOUBLE"
 		case "LOWER", "UPPER", "CONCAT", "CONCAT_WS", "TRIM", "BTRIM", "LTRIM", "RTRIM", "SUBSTRING", "SUBSTR", "REPLACE", "LEFT", "RIGHT", "REPEAT", "REVERSE", "LPAD", "RPAD", "MD5", "CURRENT_DATABASE", "VERSION", "CURRENT_USER", "SESSION_USER", "CURRENT_SCHEMA", "PG_TYPEOF":
 			return "TEXT"
-		case "SUM", "MIN", "MAX", "ABS", "COALESCE", "NULLIF":
-			for _, a := range n.Args {
-				if t := inferCTASExprType(ctx, mgr, a, sourceTypes, params, cteSchemas); t != "" {
-					return t
-				}
+		case "SUM", "MIN", "MAX", "ABS", "NULLIF":
+			if len(n.Args) > 0 {
+				return inferCTASExprType(ctx, mgr, n.Args[0], sourceTypes, params, cteSchemas)
 			}
 			return ""
+		case "COALESCE":
+			branchTypes := make([]string, 0, len(n.Args))
+			for _, a := range n.Args {
+				if t := inferCTASExprType(ctx, mgr, a, sourceTypes, params, cteSchemas); t != "" {
+					branchTypes = append(branchTypes, t)
+				}
+			}
+			return unifyCTASBranchTypes(branchTypes)
 		default:
 			return ""
 		}
+	case *WindowExpr:
+		if n.Func == nil {
+			return ""
+		}
+		switch n.Func.Name {
+		case "ROW_NUMBER", "RANK", "DENSE_RANK", "NTILE", "COUNT":
+			return "BIGINT"
+		case "PERCENT_RANK", "CUME_DIST", "AVG":
+			return "DOUBLE"
+		case "SUM", "MIN", "MAX", "FIRST_VALUE", "LAST_VALUE", "NTH_VALUE":
+			if len(n.Func.Args) > 0 {
+				return inferCTASExprType(ctx, mgr, n.Func.Args[0], sourceTypes, params, cteSchemas)
+			}
+			return ""
+		case "LAG", "LEAD":
+			var branchTypes []string
+			if len(n.Func.Args) > 0 {
+				if t := inferCTASExprType(ctx, mgr, n.Func.Args[0], sourceTypes, params, cteSchemas); t != "" {
+					branchTypes = append(branchTypes, t)
+				}
+			}
+			if len(n.Func.Args) >= 3 {
+				if t := inferCTASExprType(ctx, mgr, n.Func.Args[2], sourceTypes, params, cteSchemas); t != "" {
+					branchTypes = append(branchTypes, t)
+				}
+			}
+			return unifyCTASBranchTypes(branchTypes)
+		default:
+			return inferCTASExprType(ctx, mgr, n.Func, sourceTypes, params, cteSchemas)
+		}
 	case *CaseExpr:
+		branchTypes := make([]string, 0, len(n.Whens)+1)
 		for _, w := range n.Whens {
 			if t := inferCTASExprType(ctx, mgr, w.Result, sourceTypes, params, cteSchemas); t != "" {
-				return t
+				branchTypes = append(branchTypes, t)
 			}
 		}
-		return inferCTASExprType(ctx, mgr, n.Else, sourceTypes, params, cteSchemas)
+		if t := inferCTASExprType(ctx, mgr, n.Else, sourceTypes, params, cteSchemas); t != "" {
+			branchTypes = append(branchTypes, t)
+		}
+		return unifyCTASBranchTypes(branchTypes)
 	case *SubqueryExpr:
 		if n.Query != nil {
 			_, sTypes, err := inferCTASProjectionSchema(ctx, mgr, n.Query, params, cteSchemas)
@@ -1739,6 +1783,26 @@ func inferCTASExprType(
 	default:
 		return ""
 	}
+}
+
+func unifyCTASBranchTypes(types []string) string {
+	unified := ""
+	for _, t := range types {
+		if t == "" {
+			continue
+		}
+		if t == ctasTypeMixed {
+			return ctasTypeMixed
+		}
+		if unified == "" {
+			unified = t
+			continue
+		}
+		if unified != t {
+			return ctasTypeMixed
+		}
+	}
+	return unified
 }
 
 func normCastScalarToCTASName(norm string) string {
