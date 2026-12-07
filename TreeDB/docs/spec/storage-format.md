@@ -987,6 +987,10 @@ collection buffers before capturing the root. This changes no format bytes or
 versions; see [the production and benchmark profile audit](no-wal-fast-audit.md) for the
 volatile ordinary-ACK and durable boundary contracts.
 
+The classic pgwire backend uses this same root publication for a nonempty durable
+`COPY FROM STDIN`. The wire acknowledgement follows the seal covering the copied
+rows and their persistent dependencies. See [pgwire COPY acknowledgement](write-path-and-durability.md#55-pgwire-copy-acknowledgement).
+
 Cached batch `WriteSync` must finish this sealed-root boundary for both USER
 leaf placements, including a direct backend bypass. Backend admission alone
 is insufficient. Earlier queued writes and persistent pointer payloads are

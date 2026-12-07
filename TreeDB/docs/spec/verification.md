@@ -1638,6 +1638,15 @@ Coverage:
 
 ## 6. Durability/Profile Defaults
 
+`TreeDB/pgwire/copy_durability_test.go` exercises the standalone server's classic
+backend through a loopback PostgreSQL client. `TestPGWire_DocumentCopyRootAcknowledgement`
+checks physical metadata sync before `CommandComplete` for simple document COPY
+and extended row COPY, an ambiguous `ErrorResponse` on an injected seal failure,
+and relaxed completion while the metadata write is held.
+For both durable successes, the test materializes the stable image captured at
+metadata sync, reopens it read-only before closing the original store, and reads
+the copied row by key.
+
 Authoritative production `no_wal_fast` boundaries (#4980) are covered by
 `TestNoWALFastBoundaryDrainsAcknowledgedCollectionBuffers` (separate managers,
 indexed/unindexed buffers, checkpoint/maintenance, point/batch/conditional/no-op
