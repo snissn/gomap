@@ -84,7 +84,7 @@ func lowerPGCatalogFunc(name string, args []*query.Expr, sessionLookup func(stri
 		return query.CallCustom(upper, fn, args...), true, nil
 
 	default:
-		return nil, false, nil
+		return lowerPGSeqFunc(upper, args, sessionLookup)
 	}
 }
 

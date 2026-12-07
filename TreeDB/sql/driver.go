@@ -210,7 +210,7 @@ func (c *Connector) StreamSelectParams(
 	}
 	if sel.Explain || sel.HasExtended || sel.Distinct || len(sel.With) > 0 ||
 		sel.From.Name == "" || sel.From.Subquery != nil ||
-		sel.Join != nil || len(sel.ExtraJoins) > 0 || sel.Unnest != nil {
+		sel.Join != nil || len(sel.ExtraJoins) > 0 || sel.Unnest != nil || selectCallsSeqFunc(sel) {
 		return nil, false, nil
 	}
 	if sel.NumParam >= 0 && len(params) != sel.NumParam {
@@ -484,6 +484,7 @@ type sqlConn struct {
 	txDDLUnlock               func()
 	tempMu                    sync.Mutex
 	tempTables                map[string]uint64
+	seqSess                   *seqSession
 
 	paramBuf        []ParamValue
 	streamRows      streamedRows
@@ -619,6 +620,7 @@ func appendExplainAnalyzeNotes(plan query.ExplainPlan, opts *ExplainOptions, row
 }
 
 func (c *sqlConn) Close() error {
+	c.seqSess = nil
 	abortErr := c.abortActiveTx()
 	if err := c.dropTempTables(context.Background()); err != nil && abortErr == nil {
 		abortErr = err
@@ -632,6 +634,7 @@ func (c *sqlConn) Close() error {
 }
 
 func (c *sqlConn) ResetSession(ctx context.Context) error {
+	c.seqSess = nil
 	abortErr := c.abortActiveTx()
 	if err := c.dropTempTables(ctx); err != nil {
 		return driver.ErrBadConn
@@ -809,6 +812,7 @@ func (c *sqlConn) execQueryAST(ctx context.Context, stmt Stmt, args []driver.Nam
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	ctx = c.withSeqSession(ctx)
 	if c.activeTx != nil {
 		return c.execQueryASTInTx(ctx, stmt, args)
 	}
@@ -960,6 +964,7 @@ func (c *sqlConn) execQueryAST(ctx context.Context, stmt Stmt, args []driver.Nam
 }
 
 func (c *sqlConn) execDMLAST(ctx context.Context, stmt Stmt, args []driver.NamedValue) (driver.Result, error) {
+	ctx = c.withSeqSession(ctx)
 	if c.inReadOnlyTx {
 		return nil, ErrReadOnlyTransaction
 	}

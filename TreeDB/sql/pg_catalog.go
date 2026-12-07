@@ -371,7 +371,7 @@ func listCatalogUserCollections(ctx context.Context, mgr *collections.Collection
 	}
 	names := make([]string, 0, len(metas))
 	for _, m := range metas {
-		if m.Name == reservedViewsCollection || strings.HasPrefix(m.Name, "__treedb_sql_alter_") {
+		if isReservedInternalCollection(m.Name) || strings.HasPrefix(m.Name, "__treedb_sql_alter_") {
 			continue
 		}
 		names = append(names, m.Name)

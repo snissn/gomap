@@ -1479,6 +1479,13 @@ func execUpdateReturning(
 	if err := validateReturningItems(stmt.Returning); err != nil {
 		return nil, stats, err
 	}
+	// RETURNING is projected both in the budget preflight and after the update;
+	// stateful sequence functions would advance twice per row.
+	for _, item := range stmt.Returning {
+		if exprCallsSeqFunc(item.Expr) {
+			return nil, stats, fmt.Errorf("%w: sequence functions in UPDATE ... RETURNING are not supported", ErrUnsupportedSQL)
+		}
+	}
 	if chunkSize <= 0 {
 		chunkSize = defaultDMLChunkSize
 	}
