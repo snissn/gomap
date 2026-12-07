@@ -1002,8 +1002,15 @@ func (idx *columnGraphHNSWBuilder) scoreIndexedNeighborBatchLocked(rowIDs []uint
 			}
 		}
 		for i := 0; i < count; i++ {
-			dist := -dotsBuf[i]
-			if math.IsNaN(float64(dist)) || math.IsInf(float64(dist), 0) {
+			dot64 := float64(dotsBuf[i])
+			dist := float32(-dot64)
+			normProdSq := queryNormSquared * idx.nodes[rowIDs[i]].normSquared
+			needsExact := math.IsNaN(dot64) || math.IsInf(dot64, 0) || dot64*dot64 < 1e-6*normProdSq
+			if !needsExact && hasBoundary {
+				margin := float64(idx.dimensions+2) * 0x1p-21 * math.Sqrt(normProdSq)
+				needsExact = math.Abs(float64(dist)-float64(boundaryDistance)) <= margin
+			}
+			if needsExact {
 				if context != nil {
 					context.recordRow(int(rowIDs[i]), false)
 				}
@@ -2148,18 +2155,30 @@ func (idx *columnGraphHNSWBuilder) selectLayerNeighborsLocked(vector []float32, 
 }
 
 func (idx *columnGraphHNSWBuilder) selectLayerNeighborsObservedLocked(vector []float32, vectorNormSquared float64, prepared *preparedFloat32CosineQuery, candidates []vectorIndexCandidate, layer, limit, excludeNodeID int, context *vectorIndexConstructionDecisionContextV1) []int {
-	selected := idx.selectLayerNeighborsWithScratchObservedLocked(vector, vectorNormSquared, prepared, candidates, layer, limit, excludeNodeID, nil, context)
-	if len(selected) == 0 {
+	scored := idx.selectLayerNeighborsCandidatesLocked(vector, vectorNormSquared, prepared, candidates, layer, limit, excludeNodeID, nil, context)
+	if len(scored) == 0 {
 		return nil
 	}
-	out := make([]int, len(selected))
-	for i := range selected {
-		out[i] = int(selected[i].nodeID)
+	out := make([]int, len(scored))
+	for i := range scored {
+		out[i] = scored[i].nodeID
 	}
 	return out
 }
 
 func (idx *columnGraphHNSWBuilder) selectLayerNeighborsWithScratchObservedLocked(vector []float32, vectorNormSquared float64, prepared *preparedFloat32CosineQuery, candidates []vectorIndexCandidate, layer, limit, excludeNodeID int, dotScratch *vectorIndexFrozenPrefixDiversityScratch, context *vectorIndexConstructionDecisionContextV1) []vectorIndexNeighbor {
+	scored := idx.selectLayerNeighborsCandidatesLocked(vector, vectorNormSquared, prepared, candidates, layer, limit, excludeNodeID, dotScratch, context)
+	if len(scored) == 0 {
+		return nil
+	}
+	out := make([]vectorIndexNeighbor, len(scored))
+	for i := range scored {
+		out[i] = vectorIndexNeighbor{nodeID: uint32(scored[i].nodeID), distance: scored[i].distance}
+	}
+	return out
+}
+
+func (idx *columnGraphHNSWBuilder) selectLayerNeighborsCandidatesLocked(vector []float32, vectorNormSquared float64, prepared *preparedFloat32CosineQuery, candidates []vectorIndexCandidate, layer, limit, excludeNodeID int, dotScratch *vectorIndexFrozenPrefixDiversityScratch, context *vectorIndexConstructionDecisionContextV1) []vectorIndexCandidate {
 	if limit <= 0 {
 		return nil
 	}
@@ -2248,11 +2267,7 @@ func (idx *columnGraphHNSWBuilder) selectLayerNeighborsWithScratchObservedLocked
 			trace.selectEdge(excludeNodeID, candidate.nodeID, layer, origin)
 		}
 	}
-	out := make([]vectorIndexNeighbor, len(scored))
-	for i := range scored {
-		out[i] = vectorIndexNeighbor{nodeID: uint32(scored[i].nodeID), distance: scored[i].distance}
-	}
-	return out
+	return scored
 }
 
 func (idx *columnGraphHNSWBuilder) sortVectorIndexCandidatesByDistanceLocked(candidates []vectorIndexCandidate) {
@@ -2551,8 +2566,15 @@ func (idx *columnGraphHNSWBuilder) vectorIndexCandidateIsDiverseWithFrozenPrefix
 						}
 					}
 					for i, existing := range chunk {
-						distance := -dotScratch.dots[i]
-						if math.IsNaN(float64(distance)) || math.IsInf(float64(distance), 0) {
+						dot64 := float64(dotScratch.dots[i])
+						distance := float32(-dot64)
+						normProdSq := candidateNode.normSquared * idx.nodes[existing.nodeID].normSquared
+						needsExact := math.IsNaN(dot64) || math.IsInf(dot64, 0) || dot64*dot64 < 1e-6*normProdSq
+						if !needsExact {
+							margin := float64(idx.dimensions+2) * 0x1p-21 * math.Sqrt(normProdSq)
+							needsExact = math.Abs(float64(distance)-float64(candidate.distance)) <= margin
+						}
+						if needsExact {
 							if context != nil {
 								context.recordRowFrom(candidate.nodeID, existing.nodeID, false)
 							}
