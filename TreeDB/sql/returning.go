@@ -264,7 +264,9 @@ func loadReturningMemTableByIDs(
 	meta := col.Meta()
 	dbName := DatabaseNameFromContext(ctx)
 	if len(ids) == 0 {
-		return buildEmptyReturningMemTable(meta, tableName, dbName), nil
+		tbl := buildEmptyReturningMemTable(meta, tableName, dbName)
+		tbl.sessionLookup = SessionParamLookupFromContext(ctx)
+		return tbl, nil
 	}
 
 	if schemaColNames := collectionDeclaredColumnNames(meta); len(schemaColNames) > 0 {
@@ -500,6 +502,7 @@ func loadReturningMemTableByIDs(
 
 	tbl := newMemTable(cols)
 	tbl.databaseName = dbName
+	tbl.sessionLookup = SessionParamLookupFromContext(ctx)
 	tbl.hidden = make([]bool, len(cols))
 	for i, c := range cols {
 		if c != "_id" && c != "_doc" {

@@ -472,5 +472,9 @@ func TestPGWire_ClientAndORMCompatE2E(t *testing.T) {
 		if vRes.err != nil || len(vRes.rows) != 1 || string(vRes.rows[0][1]) != "t" || string(vRes.rows[0][2]) != "integer" || string(vRes.rows[0][3]) != "tx_probe" {
 			t.Fatalf("SELECT from v_pg_compat = (%q, err=%v), want [orm_tx_users t integer tx_probe]", vRes.rows, vRes.err)
 		}
+		retRes := cli.simpleQuery(`UPDATE orm_tx_users SET balance = 101.0 WHERE id = 12 RETURNING current_setting('application_name')`)
+		if retRes.err != nil || len(retRes.rows) != 1 || string(retRes.rows[0][0]) != "tx_probe" {
+			t.Fatalf("schemaless UPDATE RETURNING current_setting = (%q, err=%v), want tx_probe", retRes.rows, retRes.err)
+		}
 	})
 }
