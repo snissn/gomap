@@ -95,10 +95,17 @@ func l2SquaredBFloat16Float32Batch4(a0, a1, a2, a3 []uint16, b []float32) [4]flo
 }
 
 func dotBFloat16Float32Fast(a []uint16, b []float32) float64 {
-	if bf16AMD64HasAVX2FMA && len(a) >= 8 {
+	if len(a) >= 8 {
 		n := len(a)
 		nVec := n &^ 7
-		sum := float64(dotBFloat16Float32FastAVX2(&a[0], &b[0], nVec))
+		var sum float64
+		if bf16AMD64HasAVX512 && n >= 16 {
+			sum = float64(dotBFloat16Float32FastAVX512(&a[0], &b[0], nVec))
+		} else if bf16AMD64HasAVX2FMA {
+			sum = float64(dotBFloat16Float32FastAVX2(&a[0], &b[0], nVec))
+		} else {
+			return dotBFloat16Float32(a, b)
+		}
 		if nVec < n {
 			sum += dotBFloat16Float32Scalar(a[nVec:], b[nVec:])
 		}
@@ -110,10 +117,17 @@ func dotBFloat16Float32Fast(a []uint16, b []float32) float64 {
 }
 
 func l2SquaredBFloat16Float32Fast(a []uint16, b []float32) float64 {
-	if bf16AMD64HasAVX2FMA && len(a) >= 8 {
+	if len(a) >= 8 {
 		n := len(a)
 		nVec := n &^ 7
-		sum := float64(l2SquaredBFloat16Float32FastAVX2(&a[0], &b[0], nVec))
+		var sum float64
+		if bf16AMD64HasAVX512 && n >= 16 {
+			sum = float64(l2SquaredBFloat16Float32FastAVX512(&a[0], &b[0], nVec))
+		} else if bf16AMD64HasAVX2FMA {
+			sum = float64(l2SquaredBFloat16Float32FastAVX2(&a[0], &b[0], nVec))
+		} else {
+			return l2SquaredBFloat16Float32(a, b)
+		}
 		if nVec < n {
 			sum += l2SquaredBFloat16Float32Scalar(a[nVec:], b[nVec:])
 		}
@@ -125,11 +139,17 @@ func l2SquaredBFloat16Float32Fast(a []uint16, b []float32) float64 {
 }
 
 func dotBFloat16Float32Batch4Fast(a0, a1, a2, a3 []uint16, b []float32) [4]float64 {
-	if bf16AMD64HasAVX2FMA && len(b) >= 8 {
+	if len(b) >= 8 {
 		var out32 [4]float32
 		n := len(b)
 		nVec := n &^ 7
-		dotBFloat16Float32Batch4FastAVX2(&a0[0], &a1[0], &a2[0], &a3[0], &b[0], nVec, &out32[0])
+		if bf16AMD64HasAVX512 && n >= 16 {
+			dotBFloat16Float32Batch4FastAVX512(&a0[0], &a1[0], &a2[0], &a3[0], &b[0], nVec, &out32[0])
+		} else if bf16AMD64HasAVX2FMA {
+			dotBFloat16Float32Batch4FastAVX2(&a0[0], &a1[0], &a2[0], &a3[0], &b[0], nVec, &out32[0])
+		} else {
+			return dotBFloat16Float32Batch4(a0, a1, a2, a3, b)
+		}
 		out := [4]float64{float64(out32[0]), float64(out32[1]), float64(out32[2]), float64(out32[3])}
 		if nVec < n {
 			tail := dotBFloat16Float32Batch4Scalar(a0[nVec:], a1[nVec:], a2[nVec:], a3[nVec:], b[nVec:])
@@ -156,11 +176,17 @@ func dotBFloat16Float32Batch4Fast(a0, a1, a2, a3 []uint16, b []float32) [4]float
 }
 
 func l2SquaredBFloat16Float32Batch4Fast(a0, a1, a2, a3 []uint16, b []float32) [4]float64 {
-	if bf16AMD64HasAVX2FMA && len(b) >= 8 {
+	if len(b) >= 8 {
 		var out32 [4]float32
 		n := len(b)
 		nVec := n &^ 7
-		l2SquaredBFloat16Float32Batch4FastAVX2(&a0[0], &a1[0], &a2[0], &a3[0], &b[0], nVec, &out32[0])
+		if bf16AMD64HasAVX512 && n >= 16 {
+			l2SquaredBFloat16Float32Batch4FastAVX512(&a0[0], &a1[0], &a2[0], &a3[0], &b[0], nVec, &out32[0])
+		} else if bf16AMD64HasAVX2FMA {
+			l2SquaredBFloat16Float32Batch4FastAVX2(&a0[0], &a1[0], &a2[0], &a3[0], &b[0], nVec, &out32[0])
+		} else {
+			return l2SquaredBFloat16Float32Batch4(a0, a1, a2, a3, b)
+		}
 		out := [4]float64{float64(out32[0]), float64(out32[1]), float64(out32[2]), float64(out32[3])}
 		if nVec < n {
 			tail := l2SquaredBFloat16Float32Batch4Scalar(a0[nVec:], a1[nVec:], a2[nVec:], a3[nVec:], b[nVec:])
