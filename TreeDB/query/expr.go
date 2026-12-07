@@ -57,6 +57,7 @@ const (
 	OpGte
 	OpIsDistinctFrom
 	OpIsNotDistinctFrom
+	OpConcat
 	OpAnd
 	OpOr
 )
@@ -90,6 +91,8 @@ func (op BinaryOp) String() string {
 		return "IS DISTINCT FROM"
 	case OpIsNotDistinctFrom:
 		return "IS NOT DISTINCT FROM"
+	case OpConcat:
+		return "||"
 	case OpAnd:
 		return "AND"
 	case OpOr:
@@ -1182,6 +1185,35 @@ func (ce *CompiledExpr) evalBinary(tuple []Value, meta RowMeta, arena *ByteArena
 			return BoolValue(eq), nil
 		}
 		return BoolValue(!eq), nil
+
+	case OpConcat:
+		if lv.IsNullOrMissing() || rv.IsNullOrMissing() {
+			return NullValue(), nil
+		}
+		lb, err := FormatValueString(lv, arena)
+		if err != nil {
+			return Value{}, err
+		}
+		rb, err := FormatValueString(rv, arena)
+		if err != nil {
+			return Value{}, err
+		}
+		total := len(lb) + len(rb)
+		if total == 0 {
+			return StringBytesValue(nil), nil
+		}
+		var dst []byte
+		if arena != nil {
+			dst, err = arena.Alloc(total)
+			if err != nil {
+				return Value{}, err
+			}
+		} else {
+			dst = make([]byte, total)
+		}
+		copy(dst, lb)
+		copy(dst[len(lb):], rb)
+		return StringBytesValue(dst), nil
 
 	case OpAdd, OpSub, OpMul, OpDiv, OpMod:
 		if lv.IsNullOrMissing() || rv.IsNullOrMissing() {

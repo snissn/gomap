@@ -1478,26 +1478,22 @@ func (p *parser) parsePostfixPredicate(left Expr, negated bool) (Expr, error) {
 
 // parseConcat parses PostgreSQL `||` concatenation at lower precedence than
 // additive/multiplicative arithmetic (`'a' || 1 + 2` == `'a' || (1 + 2)`).
-// Chained `||` operands are collected into a single flat CONCAT(...) call
-// (which propagates NULL under SQL semantics) so parsing/lowering stays O(N).
+// Uses native query.OpConcat so NULL propagates per PostgreSQL semantics and
+// chained `||` parsing/lowering stays O(N) with zero operand duplication.
 func (p *parser) parseConcat() (Expr, error) {
-	first, err := p.parseAdditive()
+	left, err := p.parseAdditive()
 	if err != nil {
 		return nil, err
 	}
-	if p.cur.Kind != TokConcat {
-		return first, nil
-	}
-	args := []Expr{first}
 	for p.cur.Kind == TokConcat {
 		p.advance()
-		next, err := p.parseAdditive()
+		right, err := p.parseAdditive()
 		if err != nil {
 			return nil, err
 		}
-		args = append(args, next)
+		left = &BinaryExpr{Op: query.OpConcat, Left: left, Right: right}
 	}
-	return &FuncExpr{Name: "CONCAT", Args: args}, nil
+	return left, nil
 }
 
 func (p *parser) parseAdditive() (Expr, error) {
