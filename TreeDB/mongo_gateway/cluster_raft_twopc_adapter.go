@@ -28,7 +28,23 @@ var (
 	_ ClusterMultiGroupChangeStreamProvider   = (*RaftMultiShardClusterSubmitter)(nil)
 	_ raftcluster.TwoPCParticipantDriver      = (*RaftMultiShardClusterSubmitter)(nil)
 	_ raftcluster.TwoPCPreparedLister         = (*RaftMultiShardClusterSubmitter)(nil)
+	_ ClusterTwoPCMetricsProvider             = (*RaftMultiShardClusterSubmitter)(nil)
 )
+
+// TwoPCClusterMetrics aggregates live 2PC coordinator, per-shard participant,
+// and recovery reaper telemetry for a multi-shard Raft cluster submitter.
+type TwoPCClusterMetrics struct {
+	Coordinator   raftcluster.TwoPCCoordinatorStats      `json:"coordinator"`
+	Participants  []raftcluster.Shard2PCParticipantStats `json:"participants"`
+	Reaper        raftcluster.TwoPCRecoveryReaperStats   `json:"reaper"`
+	ReaperEnabled bool                                   `json:"reaper_enabled"`
+}
+
+// ClusterTwoPCMetricsProvider is implemented by multi-shard cluster submitters
+// that expose live 2PC coordinator, participant, and recovery reaper telemetry.
+type ClusterTwoPCMetricsProvider interface {
+	TwoPCMetricsSnapshot() TwoPCClusterMetrics
+}
 
 // RaftShardReplica represents one replica node belonging to a Raft shard group.
 type RaftShardReplica struct {
@@ -258,6 +274,54 @@ func NewRaftMultiShardClusterSubmitter(opts RaftMultiShardClusterSubmitterOption
 	}
 
 	return s, nil
+}
+
+// TwoPCMetricsSnapshot returns a thread-safe point-in-time snapshot of live 2PC
+// coordinator, per-shard participant (sorted by GroupID), and recovery reaper
+// telemetry for s.
+func (s *RaftMultiShardClusterSubmitter) TwoPCMetricsSnapshot() TwoPCClusterMetrics {
+	if s == nil {
+		return TwoPCClusterMetrics{}
+	}
+	type groupPart struct {
+		groupID string
+		part    *raftcluster.Shard2PCParticipant
+	}
+	s.mu.RLock()
+	store := s.store
+	reaper := s.reaper
+	parts := make([]groupPart, 0, len(s.groupOrder))
+	for _, gid := range s.groupOrder {
+		var p *raftcluster.Shard2PCParticipant
+		if g := s.groups[gid]; g != nil {
+			p = g.Participant
+		}
+		parts = append(parts, groupPart{groupID: gid, part: p})
+	}
+	s.mu.RUnlock()
+
+	partStats := make([]raftcluster.Shard2PCParticipantStats, 0, len(parts))
+	for _, gp := range parts {
+		if gp.part != nil {
+			st := gp.part.Stats()
+			if st.GroupID == "" {
+				st.GroupID = gp.groupID
+			}
+			partStats = append(partStats, st)
+		} else {
+			partStats = append(partStats, raftcluster.Shard2PCParticipantStats{GroupID: gp.groupID})
+		}
+	}
+	sort.Slice(partStats, func(i, j int) bool {
+		return partStats[i].GroupID < partStats[j].GroupID
+	})
+
+	return TwoPCClusterMetrics{
+		Coordinator:   store.Stats(),
+		Participants:  partStats,
+		Reaper:        reaper.Stats(),
+		ReaperEnabled: reaper != nil,
+	}
 }
 
 // StartReaper starts the background TwoPCRecoveryReaper if configured.
