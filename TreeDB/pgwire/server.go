@@ -2693,6 +2693,30 @@ func (c *connHandler) queryContext(ctx context.Context) context.Context {
 }
 
 func (c *connHandler) lookupSessionParam(param string) (string, bool) {
+	if strings.EqualFold(param, "transaction_isolation") {
+		if c.tx != nil && c.txOpts != nil {
+			switch c.txOpts.Isolation {
+			case stdsql.LevelReadCommitted:
+				return "read committed", true
+			case stdsql.LevelSnapshot, stdsql.LevelRepeatableRead, stdsql.LevelDefault:
+				return "repeatable read", true
+			case stdsql.LevelSerializable:
+				return "serializable", true
+			case stdsql.LevelReadUncommitted:
+				return "read uncommitted", true
+			}
+		}
+		if v, ok := c.session["transaction_isolation"]; ok {
+			return v, true
+		}
+		return "repeatable read", true
+	}
+	if strings.EqualFold(param, "transaction_read_only") {
+		if c.tx != nil && c.txOpts != nil && c.txOpts.ReadOnly {
+			return "on", true
+		}
+		return "off", true
+	}
 	if v, ok := c.session[param]; ok {
 		return v, true
 	}

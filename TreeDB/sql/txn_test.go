@@ -1509,3 +1509,116 @@ func TestSQLTxnJoinCTESubqueryAndInsertSelect(t *testing.T) {
 		})
 	}
 }
+
+func TestSQLTxn_ReadCommitted(t *testing.T) {
+	ctx := context.Background()
+	mgr, cleanup := openTestManager(t)
+	defer cleanup()
+	db := tdbsql.OpenDB(mgr)
+	defer func() { _ = db.Close() }()
+
+	if _, err := db.ExecContext(ctx, `CREATE TABLE rc_items WITH (document_format = 'json')`); err != nil {
+		t.Fatalf("CREATE TABLE: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO rc_items (_id, id, v) VALUES ('1', '1', 10), ('2', '2', 20)`); err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+
+	// 1. READ COMMITTED sees newly committed updates and phantoms on subsequent statements,
+	// while preserving RYOW and SAVEPOINTs.
+	tx1, err := db.BeginTx(ctx, &stdsql.TxOptions{Isolation: stdsql.LevelReadCommitted})
+	if err != nil {
+		t.Fatalf("BeginTx READ COMMITTED: %v", err)
+	}
+	defer func() { _ = tx1.Rollback() }()
+
+	var v1 int64
+	if err := tx1.QueryRowContext(ctx, `SELECT v FROM rc_items WHERE id = '1'`).Scan(&v1); err != nil || v1 != 10 {
+		t.Fatalf("tx1 initial SELECT id=1: v=%d err=%v (want 10)", v1, err)
+	}
+	if _, err := tx1.ExecContext(ctx, `UPDATE rc_items SET v = 25 WHERE id = '2'`); err != nil {
+		t.Fatalf("tx1 UPDATE id=2: %v", err)
+	}
+	if _, err := tx1.ExecContext(ctx, `SAVEPOINT sp1`); err != nil {
+		t.Fatalf("tx1 SAVEPOINT: %v", err)
+	}
+	if _, err := tx1.ExecContext(ctx, `INSERT INTO rc_items (_id, id, v) VALUES ('tmp', 'tmp', 99)`); err != nil {
+		t.Fatalf("tx1 INSERT tmp: %v", err)
+	}
+
+	// Concurrent committed update on id=1 and insert of id=3.
+	tx2, err := db.BeginTx(ctx, &stdsql.TxOptions{Isolation: stdsql.LevelReadCommitted})
+	if err != nil {
+		t.Fatalf("BeginTx tx2: %v", err)
+	}
+	if _, err := tx2.ExecContext(ctx, `UPDATE rc_items SET v = 11 WHERE id = '1'`); err != nil {
+		t.Fatalf("tx2 UPDATE id=1: %v", err)
+	}
+	if _, err := tx2.ExecContext(ctx, `INSERT INTO rc_items (_id, id, v) VALUES ('3', '3', 30)`); err != nil {
+		t.Fatalf("tx2 INSERT id=3: %v", err)
+	}
+	if err := tx2.Commit(); err != nil {
+		t.Fatalf("tx2 Commit: %v", err)
+	}
+
+	// tx1 next SELECT refreshes snapshot: observes id=1 -> 11 and id=3 -> 30,
+	// while preserving RYOW id=2 -> 25 and id=tmp -> 99.
+	if err := tx1.QueryRowContext(ctx, `SELECT v FROM rc_items WHERE id = '1'`).Scan(&v1); err != nil || v1 != 11 {
+		t.Fatalf("tx1 refreshed SELECT id=1: v=%d err=%v (want 11)", v1, err)
+	}
+	var v2, v3, cnt int64
+	if err := tx1.QueryRowContext(ctx, `SELECT v FROM rc_items WHERE id = '2'`).Scan(&v2); err != nil || v2 != 25 {
+		t.Fatalf("tx1 RYOW SELECT id=2: v=%d err=%v (want 25)", v2, err)
+	}
+	if err := tx1.QueryRowContext(ctx, `SELECT v FROM rc_items WHERE id = '3'`).Scan(&v3); err != nil || v3 != 30 {
+		t.Fatalf("tx1 phantom SELECT id=3: v=%d err=%v (want 30)", v3, err)
+	}
+	if err := tx1.QueryRowContext(ctx, `SELECT COUNT(*) FROM rc_items`).Scan(&cnt); err != nil || cnt != 4 {
+		t.Fatalf("tx1 COUNT before rollback to sp1: %d err=%v (want 4)", cnt, err)
+	}
+	if _, err := tx1.ExecContext(ctx, `ROLLBACK TO SAVEPOINT sp1`); err != nil {
+		t.Fatalf("tx1 ROLLBACK TO SAVEPOINT: %v", err)
+	}
+	if err := tx1.QueryRowContext(ctx, `SELECT COUNT(*) FROM rc_items`).Scan(&cnt); err != nil || cnt != 3 {
+		t.Fatalf("tx1 COUNT after rollback to sp1: %d err=%v (want 3)", cnt, err)
+	}
+	if err := tx1.Commit(); err != nil {
+		t.Fatalf("tx1 Commit: %v", err)
+	}
+
+	// 2. Write-write conflict on modified row is still detected at commit.
+	c1, err := db.BeginTx(ctx, &stdsql.TxOptions{Isolation: stdsql.LevelReadCommitted})
+	if err != nil {
+		t.Fatalf("BeginTx c1: %v", err)
+	}
+	defer func() { _ = c1.Rollback() }()
+	if _, err := c1.ExecContext(ctx, `UPDATE rc_items SET v = 101 WHERE id = '1'`); err != nil {
+		t.Fatalf("c1 UPDATE: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `UPDATE rc_items SET v = 102 WHERE id = '1'`); err != nil {
+		t.Fatalf("concurrent UPDATE: %v", err)
+	}
+	if err := c1.Commit(); !errors.Is(err, collections.ErrTxnConflict) {
+		t.Fatalf("c1 Commit = %v, want ErrTxnConflict", err)
+	}
+
+	// 3. Explicit LevelRepeatableRead still pins a single snapshot.
+	rr, err := db.BeginTx(ctx, &stdsql.TxOptions{Isolation: stdsql.LevelRepeatableRead})
+	if err != nil {
+		t.Fatalf("BeginTx REPEATABLE READ: %v", err)
+	}
+	defer func() { _ = rr.Rollback() }()
+	var beforeRR, afterRR int64
+	if err := rr.QueryRowContext(ctx, `SELECT v FROM rc_items WHERE id = '1'`).Scan(&beforeRR); err != nil {
+		t.Fatalf("rr SELECT before: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `UPDATE rc_items SET v = 200 WHERE id = '1'`); err != nil {
+		t.Fatalf("outside UPDATE: %v", err)
+	}
+	if err := rr.QueryRowContext(ctx, `SELECT v FROM rc_items WHERE id = '1'`).Scan(&afterRR); err != nil {
+		t.Fatalf("rr SELECT after: %v", err)
+	}
+	if beforeRR != afterRR {
+		t.Fatalf("REPEATABLE READ saw concurrent commit: before=%d after=%d", beforeRR, afterRR)
+	}
+}

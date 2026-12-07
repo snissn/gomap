@@ -2171,3 +2171,157 @@ func TestCollectionTxn_NativeMultiCollectionReadOnlyTrackReadSet(t *testing.T) {
 		t.Fatalf("txConflict.Commit = %v, want ErrTxnConflict", err)
 	}
 }
+
+func TestCollectionTxn_ReadCommitted_RefreshSnapshot(t *testing.T) {
+	for _, mode := range []string{"legacy", "native"} {
+		t.Run(mode, func(t *testing.T) {
+			var mgr *CollectionManager
+			if mode == "native" {
+				mgr = openNativeTxnTestManager(t)
+			} else {
+				_, mgr, _ = openTxnTestManager(t)
+			}
+			if _, err := mgr.CreateCollection(&CollectionMeta{Name: "rc"}); err != nil {
+				t.Fatalf("CreateCollection: %v", err)
+			}
+			col, err := mgr.OpenCollection("rc")
+			if err != nil {
+				t.Fatalf("OpenCollection: %v", err)
+			}
+			if _, err := col.Insert([]byte("k1"), []byte(`{"v":10}`)); err != nil {
+				t.Fatalf("seed k1: %v", err)
+			}
+			if _, err := col.Insert([]byte("k2"), []byte(`{"v":20}`)); err != nil {
+				t.Fatalf("seed k2: %v", err)
+			}
+			if _, err := col.Insert([]byte("k3"), []byte(`{"v":30}`)); err != nil {
+				t.Fatalf("seed k3: %v", err)
+			}
+
+			// 1. Default REPEATABLE READ: RefreshSnapshot is a no-op.
+			rrTx, err := mgr.BeginTransaction()
+			if err != nil {
+				t.Fatalf("BeginTransaction RR: %v", err)
+			}
+			if rrTx.Isolation() != IsolationRepeatableRead {
+				t.Fatalf("default Isolation() = %v, want IsolationRepeatableRead", rrTx.Isolation())
+			}
+			if got, err := rrTx.Get("rc", []byte("k1")); err != nil || string(got) != `{"v":10}` {
+				t.Fatalf("rrTx initial Get k1 = %q, %v", got, err)
+			}
+
+			// 2. READ COMMITTED: observes newly committed writes after RefreshSnapshot
+			// while preserving own staged writes (RYOW), savepoints, and conflict detection.
+			rcTx, err := mgr.BeginTransaction(TransactionOptions{Isolation: IsolationReadCommitted})
+			if err != nil {
+				t.Fatalf("BeginTransaction RC: %v", err)
+			}
+			if rcTx.Isolation() != IsolationReadCommitted {
+				t.Fatalf("RC Isolation() = %v, want IsolationReadCommitted", rcTx.Isolation())
+			}
+			if got, err := rcTx.Get("rc", []byte("k1")); err != nil || string(got) != `{"v":10}` {
+				t.Fatalf("rcTx initial Get k1 = %q, %v", got, err)
+			}
+
+			// Stage a write on k1 and a savepointed write on k3 in rcTx.
+			if ok, err := rcTx.Replace("rc", []byte("k1"), []byte(`{"v":11}`)); err != nil || !ok {
+				t.Fatalf("rcTx Replace k1: ok=%v err=%v", ok, err)
+			}
+			if err := rcTx.Savepoint("sp1"); err != nil {
+				t.Fatalf("rcTx Savepoint: %v", err)
+			}
+			if ok, err := rcTx.Replace("rc", []byte("k3"), []byte(`{"v":31}`)); err != nil || !ok {
+				t.Fatalf("rcTx Replace k3: ok=%v err=%v", ok, err)
+			}
+			if err := rcTx.RollbackToSavepoint("sp1"); err != nil {
+				t.Fatalf("rcTx RollbackToSavepoint: %v", err)
+			}
+
+			// Concurrent transaction commits updates to k2 and k3 and inserts k4.
+			t2, err := mgr.BeginTransaction()
+			if err != nil {
+				t.Fatalf("BeginTransaction t2: %v", err)
+			}
+			if ok, err := t2.Replace("rc", []byte("k2"), []byte(`{"v":22}`)); err != nil || !ok {
+				t.Fatalf("t2 Replace k2: ok=%v err=%v", ok, err)
+			}
+			if ok, err := t2.Replace("rc", []byte("k3"), []byte(`{"v":33}`)); err != nil || !ok {
+				t.Fatalf("t2 Replace k3: ok=%v err=%v", ok, err)
+			}
+			if _, err := t2.Insert("rc", []byte("k4"), []byte(`{"v":44}`)); err != nil {
+				t.Fatalf("t2 Insert k4: %v", err)
+			}
+			if err := t2.Commit(context.Background()); err != nil {
+				t.Fatalf("t2 Commit: %v", err)
+			}
+
+			// RR tx ignores RefreshSnapshot and still sees old k2.
+			if err := rrTx.RefreshSnapshot(); err != nil {
+				t.Fatalf("rrTx RefreshSnapshot: %v", err)
+			}
+			if got, err := rrTx.Get("rc", []byte("k2")); err != nil || string(got) != `{"v":20}` {
+				t.Fatalf("rrTx Get k2 after refresh = %q, %v (want old 20)", got, err)
+			}
+			_ = rrTx.Abort()
+
+			// RC tx refreshes snapshot: sees k2=22, k3=33, k4=44, AND preserves RYOW k1=11.
+			if err := rcTx.RefreshSnapshot(); err != nil {
+				t.Fatalf("rcTx RefreshSnapshot: %v", err)
+			}
+			if got, err := rcTx.Get("rc", []byte("k1")); err != nil || string(got) != `{"v":11}` {
+				t.Fatalf("rcTx RYOW k1 after refresh = %q, %v (want 11)", got, err)
+			}
+			if got, err := rcTx.Get("rc", []byte("k2")); err != nil || string(got) != `{"v":22}` {
+				t.Fatalf("rcTx Get k2 after refresh = %q, %v (want 22)", got, err)
+			}
+			if got, err := rcTx.Get("rc", []byte("k3")); err != nil || string(got) != `{"v":33}` {
+				t.Fatalf("rcTx Get k3 after refresh = %q, %v (want 33)", got, err)
+			}
+			if got, err := rcTx.Get("rc", []byte("k4")); err != nil || string(got) != `{"v":44}` {
+				t.Fatalf("rcTx Get k4 after refresh = %q, %v (want 44)", got, err)
+			}
+
+			// Updating k2 and k3 after refresh captures fresh baselines and commits cleanly!
+			if ok, err := rcTx.Replace("rc", []byte("k2"), []byte(`{"v":25}`)); err != nil || !ok {
+				t.Fatalf("rcTx Replace k2: ok=%v err=%v", ok, err)
+			}
+			if ok, err := rcTx.Replace("rc", []byte("k3"), []byte(`{"v":35}`)); err != nil || !ok {
+				t.Fatalf("rcTx Replace k3: ok=%v err=%v", ok, err)
+			}
+			if err := rcTx.Commit(context.Background()); err != nil {
+				t.Fatalf("rcTx Commit: %v", err)
+			}
+			if err := rcTx.RefreshSnapshot(); !errors.Is(err, ErrTxnClosed) {
+				t.Fatalf("closed rcTx RefreshSnapshot = %v, want ErrTxnClosed", err)
+			}
+
+			// 3. Write-write conflict (including ABA) on a key modified before refresh is still detected.
+			rcConflict, err := mgr.BeginTransaction(TransactionOptions{Isolation: IsolationReadCommitted})
+			if err != nil {
+				t.Fatalf("BeginTransaction rcConflict: %v", err)
+			}
+			if ok, err := rcConflict.Replace("rc", []byte("k1"), []byte(`{"v":100}`)); err != nil || !ok {
+				t.Fatalf("rcConflict Replace k1: ok=%v err=%v", ok, err)
+			}
+			// Concurrent ABA on k1: 11 -> 999 -> 11.
+			for _, val := range []string{`{"v":999}`, `{"v":11}`} {
+				cTx, err := mgr.BeginTransaction()
+				if err != nil {
+					t.Fatalf("BeginTransaction ABA: %v", err)
+				}
+				if ok, err := cTx.Replace("rc", []byte("k1"), []byte(val)); err != nil || !ok {
+					t.Fatalf("ABA Replace k1=%s: ok=%v err=%v", val, ok, err)
+				}
+				if err := cTx.Commit(context.Background()); err != nil {
+					t.Fatalf("ABA Commit k1=%s: %v", val, err)
+				}
+			}
+			if err := rcConflict.RefreshSnapshot(); err != nil {
+				t.Fatalf("rcConflict RefreshSnapshot: %v", err)
+			}
+			if err := rcConflict.Commit(context.Background()); !errors.Is(err, ErrTxnConflict) {
+				t.Fatalf("rcConflict Commit = %v, want ErrTxnConflict", err)
+			}
+		})
+	}
+}
