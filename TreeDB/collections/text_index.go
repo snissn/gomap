@@ -31,6 +31,10 @@ const (
 	// (including whitespace and punctuation) to accelerate literal substring
 	// search.
 	TextAnalyzerTrigram TextAnalyzer = "trigram"
+	// TextAnalyzerSplitByNonAlpha lowercases Unicode letters and splits strictly
+	// on non-alphanumeric runes (unicode.IsLetter || unicode.IsDigit, excluding
+	// '_'), matching ClickHouse splitByNonAlpha and Lucene/Quickwit tokenization.
+	TextAnalyzerSplitByNonAlpha TextAnalyzer = "split_by_non_alpha"
 
 	// DefaultSimpleTextMaxTokenBytes is the default maximum UTF-8 byte length of
 	// a normalized token emitted by TextAnalyzerSimple when
@@ -113,6 +117,8 @@ func normalizeTextAnalyzer(analyzer TextAnalyzer) (TextAnalyzer, error) {
 		return TextAnalyzerCode, nil
 	case TextAnalyzerTrigram:
 		return TextAnalyzerTrigram, nil
+	case TextAnalyzerSplitByNonAlpha:
+		return TextAnalyzerSplitByNonAlpha, nil
 	default:
 		return "", fmt.Errorf("unsupported analyzer %q", analyzer)
 	}
