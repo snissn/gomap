@@ -2276,39 +2276,71 @@ func (db *DB) valueLogRewriteOnlineWithOwner(ctx context.Context, opts ValueLogR
 		}
 	}
 	if len(remoteFiles) > 0 {
-		recordIfRetiredRemote := func(id uint32) {
-			if _, isRemote := remoteFiles[id]; !isRemote {
-				return
-			}
-			if _, stillRef := referencedAfter[id]; stillRef {
-				return
-			}
-			stats.RetiredRemoteSegmentIDs = append(stats.RetiredRemoteSegmentIDs, id)
+		// Only advertise a mounted remote segment as retired when it is
+		// unreferenced across BOTH the visible root AND every independently
+		// recoverable durable-root slot / pending publication (matching the
+		// recoverable-root authority required before local segment retirement).
+		recoverableRoots, recErr := db.captureRecoverableRootSetWithMaintenanceLockHeld(context.Background())
+		if recErr != nil && !errors.Is(recErr, ErrRecoverableRootSetStale) {
+			return stats, recErr
 		}
-		if restrictSource {
-			if restrictSingleID {
-				recordIfRetiredRemote(singleSourceID)
-			} else {
-				for id := range sourceIDs {
-					recordIfRetiredRemote(id)
+		if recoverableRoots != nil {
+			defer recoverableRoots.Release()
+			recoverableReferenced, refErr := db.referencedValueLogSegmentsForRecoverableRootSet(context.Background(), recoverableRoots)
+			if refErr != nil && !errors.Is(refErr, ErrRecoverableRootSetStale) {
+				return stats, refErr
+			}
+			if refErr == nil {
+				pendingAppendIDs := db.pendingValueLogAppendFileIDs()
+				db.publishPrepareMu.Lock()
+				revalErr := recoverableRoots.revalidateWithPublishPrepareLockHeld()
+				db.publishPrepareMu.Unlock()
+				if revalErr != nil && !errors.Is(revalErr, ErrRecoverableRootSetStale) {
+					return stats, revalErr
 				}
-			}
-		} else {
-			for id := range remoteFiles {
-				recordIfRetiredRemote(id)
-			}
-		}
-		if len(stats.RetiredRemoteSegmentIDs) > 0 {
-			sort.Slice(stats.RetiredRemoteSegmentIDs, func(i, j int) bool {
-				return stats.RetiredRemoteSegmentIDs[i] < stats.RetiredRemoteSegmentIDs[j]
-			})
-			stats.RetiredRemoteSegmentPaths = make([]string, len(stats.RetiredRemoteSegmentIDs))
-			for i, id := range stats.RetiredRemoteSegmentIDs {
-				if f := remoteFiles[id]; f != nil {
-					if rel, relErr := durableDiagnosticPathV1(db.dir, f.Path); relErr == nil {
-						stats.RetiredRemoteSegmentPaths[i] = rel
+				if revalErr == nil {
+					recordIfRetiredRemote := func(id uint32) {
+						if _, isRemote := remoteFiles[id]; !isRemote {
+							return
+						}
+						if _, stillRef := referencedAfter[id]; stillRef {
+							return
+						}
+						if _, stillRec := recoverableReferenced[id]; stillRec {
+							return
+						}
+						if _, pending := pendingAppendIDs[id]; pending {
+							return
+						}
+						stats.RetiredRemoteSegmentIDs = append(stats.RetiredRemoteSegmentIDs, id)
+					}
+					if restrictSource {
+						if restrictSingleID {
+							recordIfRetiredRemote(singleSourceID)
+						} else {
+							for id := range sourceIDs {
+								recordIfRetiredRemote(id)
+							}
+						}
 					} else {
-						stats.RetiredRemoteSegmentPaths[i] = filepath.ToSlash(f.Path)
+						for id := range remoteFiles {
+							recordIfRetiredRemote(id)
+						}
+					}
+					if len(stats.RetiredRemoteSegmentIDs) > 0 {
+						sort.Slice(stats.RetiredRemoteSegmentIDs, func(i, j int) bool {
+							return stats.RetiredRemoteSegmentIDs[i] < stats.RetiredRemoteSegmentIDs[j]
+						})
+						stats.RetiredRemoteSegmentPaths = make([]string, len(stats.RetiredRemoteSegmentIDs))
+						for i, id := range stats.RetiredRemoteSegmentIDs {
+							if f := remoteFiles[id]; f != nil {
+								if rel, relErr := durableDiagnosticPathV1(db.dir, f.Path); relErr == nil {
+									stats.RetiredRemoteSegmentPaths[i] = rel
+								} else {
+									stats.RetiredRemoteSegmentPaths[i] = filepath.ToSlash(f.Path)
+								}
+							}
+						}
 					}
 				}
 			}

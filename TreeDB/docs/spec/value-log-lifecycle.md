@@ -1351,12 +1351,15 @@ strictly above each lane's remote `FileID` floor and each namespace's remote
   **local** value-log segments, updating index pointers atomically on commit.
   - **Non-destructive remote retirement invariant:** TreeDB NEVER calls
     `os.Remove`, `MarkZombie`, or `Close` on mounted remote segments during
-    rehydration or `ValueLogGC`. Once a selected remote segment has zero
-    remaining live references after the rewrite commit, its segment ID and
-    canonical diagnostic path are reported in deterministic ascending-ID order
-    in `ValueLogRewriteStats.RetiredRemoteSegmentIDs` and
-    `ValueLogRewriteStats.RetiredRemoteSegmentPaths` so the caller or
-    object-store lifecycle layer can unmount or garbage-collect the cold object
-    externally.
+    rehydration or `ValueLogGC`. A selected remote segment is reported in
+    deterministic ascending-ID order via
+    `ValueLogRewriteStats.RetiredRemoteSegmentIDs` and
+    `ValueLogRewriteStats.RetiredRemoteSegmentPaths` ONLY once it has zero
+    remaining references across BOTH the current visible root AND every
+    independently recoverable durable-root slot and pending publication (using
+    the same `RecoverableRootSet` reachability and revalidation authority as
+    local segment retirement), so the caller or object-store lifecycle layer
+    can safely unmount or garbage-collect the cold object externally without
+    breaking crash recovery.
 
 

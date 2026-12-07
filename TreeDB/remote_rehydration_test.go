@@ -107,22 +107,49 @@ func TestHybridRemoteRehydration_DefaultSkipsAndOptInRewritesToLocalAndSurvivesU
 			defaultStats.RetiredRemoteSegmentIDs, defaultStats.RetiredRemoteSegmentPaths)
 	}
 
-	// 2. Opt-in AllowRemoteRehydration == true copies live records into fresh
-	// local value-log segments and reports the newly unreferenced remote segments
-	// without closing or deleting them.
+	// 2. Opt-in AllowRemoteRehydration == true (SyncEachBatch: false) copies live
+	// records into fresh local value-log segments, but MUST NOT advertise the
+	// remote segment as retired while an independently recoverable durable-root
+	// slot still references it.
+	rehydStats1, err := rw.ValueLogRewriteOnline(ctx, db.ValueLogRewriteOnlineOptions{
+		AllowRemoteRehydration: true,
+		MinSegmentStaleRatio:   0.5,
+		MinSegmentStaleBytes:   1,
+	})
+	if err != nil {
+		t.Fatalf("ValueLogRewriteOnline (AllowRemoteRehydration=true, pass 1): %v", err)
+	}
+	if rehydStats1.RecordsCopied == 0 || rehydStats1.ValueRecordsCopied == 0 {
+		t.Fatalf("expected rehydration pass 1 to copy surviving live records, got %+v", rehydStats1)
+	}
+	if len(rehydStats1.RetiredRemoteSegmentIDs) != 0 || len(rehydStats1.RetiredRemoteSegmentPaths) != 0 {
+		t.Fatalf("pass 1 (SyncEachBatch=false) advertised retired remote segments while durable recovery slots still referenced them: ids=%v paths=%v",
+			rehydStats1.RetiredRemoteSegmentIDs, rehydStats1.RetiredRemoteSegmentPaths)
+	}
+
+	// Advance both dual-meta durable recovery slots past the pre-rewrite root.
+	for i := 0; i < 2; i++ {
+		if err := rw.SetSync([]byte(fmt.Sprintf("advance-slot-%d", i)), []byte("v")); err != nil {
+			t.Fatalf("SetSync advance slot %d: %v", i, err)
+		}
+		if err := rw.Checkpoint(); err != nil {
+			t.Fatalf("Checkpoint advance slot %d: %v", i, err)
+		}
+	}
+
+	// Now that no recoverable durable slot references the remote segment, a
+	// rehydration pass reports it in RetiredRemoteSegmentIDs/Paths without
+	// closing or deleting it.
 	rehydStats, err := rw.ValueLogRewriteOnline(ctx, db.ValueLogRewriteOnlineOptions{
 		AllowRemoteRehydration: true,
 		MinSegmentStaleRatio:   0.5,
 		MinSegmentStaleBytes:   1,
 	})
 	if err != nil {
-		t.Fatalf("ValueLogRewriteOnline (AllowRemoteRehydration=true): %v", err)
-	}
-	if rehydStats.RecordsCopied == 0 || rehydStats.ValueRecordsCopied == 0 {
-		t.Fatalf("expected rehydration to copy surviving live records, got %+v", rehydStats)
+		t.Fatalf("ValueLogRewriteOnline (AllowRemoteRehydration=true, pass 2): %v", err)
 	}
 	if len(rehydStats.RetiredRemoteSegmentIDs) == 0 {
-		t.Fatalf("expected RetiredRemoteSegmentIDs to be non-empty, got %+v", rehydStats)
+		t.Fatalf("expected RetiredRemoteSegmentIDs to be non-empty after recoverable slots advanced, got %+v", rehydStats)
 	}
 	if len(rehydStats.RetiredRemoteSegmentIDs) != len(rehydStats.RetiredRemoteSegmentPaths) {
 		t.Fatalf("mismatched RetiredRemoteSegmentIDs (%d) vs RetiredRemoteSegmentPaths (%d)",
@@ -279,6 +306,19 @@ func TestHybridRemoteRehydration_FullyDeadRemoteSegmentRetiredWithoutDelete(t *t
 	if err := rw.Checkpoint(); err != nil {
 		t.Fatalf("Checkpoint: %v", err)
 	}
+	// Advance the second dual-meta durable recovery slot past the pre-delete root.
+	if err := rw.SetSync([]byte("advance-dead-slot"), []byte("v")); err != nil {
+		t.Fatalf("SetSync advance-dead-slot: %v", err)
+	}
+	if err := rw.Checkpoint(); err != nil {
+		t.Fatalf("Checkpoint 2: %v", err)
+	}
+	if err := rw.DeleteSync([]byte("advance-dead-slot")); err != nil {
+		t.Fatalf("DeleteSync advance-dead-slot: %v", err)
+	}
+	if err := rw.Checkpoint(); err != nil {
+		t.Fatalf("Checkpoint 3: %v", err)
+	}
 
 	ctx := context.Background()
 	stats, err := rw.ValueLogRewriteOnline(ctx, db.ValueLogRewriteOnlineOptions{
@@ -380,16 +420,36 @@ func TestHybridRemoteRehydration_ExplicitSourceFileIDs(t *testing.T) {
 	}
 
 	// With AllowRemoteRehydration, explicit remote SourceFileIDs rehydrates all
-	// live records from that remote segment into fresh local storage.
+	// live records from that remote segment into fresh local storage. Pass 1
+	// (SyncEachBatch=false) must not advertise retirement while durable recovery
+	// slots still reference the remote segment.
+	rehydStats1, err := rw.ValueLogRewriteOnline(ctx, db.ValueLogRewriteOnlineOptions{
+		AllowRemoteRehydration: true,
+		SourceFileIDs:          []uint32{targetRemote.fileID},
+	})
+	if err != nil {
+		t.Fatalf("ValueLogRewriteOnline (explicit remote, pass 1): %v", err)
+	}
+	if rehydStats1.RecordsCopied == 0 {
+		t.Fatalf("expected explicit remote rehydration pass 1 to copy records, got %+v", rehydStats1)
+	}
+	if len(rehydStats1.RetiredRemoteSegmentIDs) != 0 {
+		t.Fatalf("pass 1 advertised retired remote segment while durable recovery slots still referenced it: %v", rehydStats1.RetiredRemoteSegmentIDs)
+	}
+	for i := 0; i < 2; i++ {
+		if err := rw.SetSync([]byte(fmt.Sprintf("explicit-advance-%d", i)), []byte("v")); err != nil {
+			t.Fatalf("SetSync explicit-advance-%d: %v", i, err)
+		}
+		if err := rw.Checkpoint(); err != nil {
+			t.Fatalf("Checkpoint explicit-advance-%d: %v", i, err)
+		}
+	}
 	rehydStats, err := rw.ValueLogRewriteOnline(ctx, db.ValueLogRewriteOnlineOptions{
 		AllowRemoteRehydration: true,
 		SourceFileIDs:          []uint32{targetRemote.fileID},
 	})
 	if err != nil {
-		t.Fatalf("ValueLogRewriteOnline (explicit remote, enabled): %v", err)
-	}
-	if rehydStats.RecordsCopied == 0 {
-		t.Fatalf("expected explicit remote rehydration to copy records, got %+v", rehydStats)
+		t.Fatalf("ValueLogRewriteOnline (explicit remote, pass 2): %v", err)
 	}
 	if len(rehydStats.RetiredRemoteSegmentIDs) != 1 || rehydStats.RetiredRemoteSegmentIDs[0] != targetRemote.fileID {
 		t.Fatalf("RetiredRemoteSegmentIDs = %v, want [%d]", rehydStats.RetiredRemoteSegmentIDs, targetRemote.fileID)
