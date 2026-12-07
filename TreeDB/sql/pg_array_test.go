@@ -54,6 +54,13 @@ func TestPGArrayLiteralsAndSubscripting(t *testing.T) {
 			t.Fatalf("got %q, want [[1,2],[3,4]]", s)
 		}
 
+		if err := db.QueryRow(`SELECT ARRAY[[1, 2], [3, 4]]`).Scan(&s); err != nil {
+			t.Fatalf("compact nested ARRAY: %v", err)
+		}
+		if s != "[[1,2],[3,4]]" {
+			t.Fatalf("got %q, want [[1,2],[3,4]]", s)
+		}
+
 		if err := db.QueryRow(`SELECT ARRAY[1, 2, 3]::text`).Scan(&s); err != nil {
 			t.Fatalf("ARRAY::text: %v", err)
 		}
@@ -314,8 +321,9 @@ func TestPGByteaNameOIDCasts(t *testing.T) {
 			`SELECT '4294967296'::oid`,
 			`SELECT 'abc'::oid`,
 		} {
-			if err := db.QueryRow(bad).Scan(&n); err == nil {
-				t.Fatalf("expected error for %s", bad)
+			var dummy any
+			if err := db.QueryRow(bad).Scan(&dummy); err == nil {
+				t.Fatalf("expected error for %s, got %v", bad, dummy)
 			}
 		}
 	})
@@ -344,6 +352,7 @@ func TestPGArrayCasts(t *testing.T) {
 		{"varchar_mod_array", `SELECT ARRAY['abcdef', 'xy']::varchar(3)[]`, `["abc","xy"]`},
 		{"nested_2d_int", `SELECT '{{1,2},{3,4}}'::int[]`, `[[1,2],[3,4]]`},
 		{"nested_2d_int_explicit", `SELECT '{{1,2},{3,4}}'::int[][]`, `[[1,2],[3,4]]`},
+		{"native_array_repeated_brackets", `SELECT ARRAY[1, 2]::int[][]`, `[1,2]`},
 		{"nested_array_to_text", `SELECT ARRAY[ARRAY[1, 2], ARRAY[3, 4]]::text[]`, `[["1","2"],["3","4"]]`},
 		{"cast_as_syntax", `SELECT CAST('{1,2,3}' AS int8[])`, `[1,2,3]`},
 	}
@@ -380,15 +389,19 @@ func TestPGArrayCasts(t *testing.T) {
 		`SELECT '` + strings.Repeat("{", 35) + "1" + strings.Repeat("}", 35) + `'::int[]`,
 	}
 	for _, q := range badCases {
-		var s string
-		if err := db.QueryRow(q).Scan(&s); err == nil {
-			t.Fatalf("expected error for %q, got %q", q, s)
+		var dummy any
+		if err := db.QueryRow(q).Scan(&dummy); err == nil {
+			t.Fatalf("expected error for %q, got %v", q, dummy)
 		}
 	}
 
-	// Bounded allocation guard: oversized array literal rejected before allocating.
+	// Bounded allocation guard: oversized array literal and cast-result expansion rejected before allocating.
 	oversized := "{" + strings.Repeat("a,", (10<<20)/2+10) + "a}"
 	if _, err := query.EvalCastValue(query.StringValue(oversized), "TEXT[]", nil); err == nil {
 		t.Fatalf("expected error for oversized array literal")
+	}
+	small128 := "{" + strings.Repeat("a,", 127) + "a}"
+	if _, err := query.EvalCastValue(query.StringValue(small128), "CHAR(10485760)[]", nil); err == nil {
+		t.Fatalf("expected error for oversized CHAR(N)[] cast expansion")
 	}
 }

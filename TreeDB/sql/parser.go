@@ -2099,13 +2099,23 @@ func (p *parser) parsePrimary() (Expr, error) {
 
 func (p *parser) parseArrayLiteral() (*ArrayExpr, error) {
 	p.advance() // consume ARRAY
+	return p.parseBracketArrayLiteral()
+}
+
+func (p *parser) parseBracketArrayLiteral() (*ArrayExpr, error) {
 	if _, err := p.expect(TokLBracket); err != nil {
 		return nil, err
 	}
 	var elems []Expr
 	if p.cur.Kind != TokRBracket {
 		for {
-			elem, err := p.parseExpr()
+			var elem Expr
+			var err error
+			if p.cur.Kind == TokLBracket {
+				elem, err = p.parseBracketArrayLiteral()
+			} else {
+				elem, err = p.parseExpr()
+			}
 			if err != nil {
 				return nil, err
 			}

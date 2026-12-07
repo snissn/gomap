@@ -1058,6 +1058,15 @@ func appendPGArrayBytes(buf *[]byte, v Value, depth int) error {
 				*buf = append(*buf, hexDigits[b>>4], hexDigits[b&0x0f])
 			}
 			*buf = append(*buf, '"')
+		case elem.Kind == KindObjectID:
+			need := 2 * len(elem.Bytes)
+			if len(*buf)+need > maxScalarStringBytes {
+				return fmt.Errorf("formatted array exceeds maximum size (%d bytes)", maxScalarStringBytes)
+			}
+			const hexDigits = "0123456789abcdef"
+			for _, b := range elem.Bytes {
+				*buf = append(*buf, hexDigits[b>>4], hexDigits[b&0x0f])
+			}
 		default:
 			eb, err := FormatValueString(elem, nil)
 			if err != nil {

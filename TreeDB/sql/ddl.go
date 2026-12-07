@@ -527,6 +527,9 @@ func ExecCreateTable(ctx context.Context, mgr *collections.CollectionManager, st
 		return fmt.Errorf("%w: CREATE TEMP TABLE requires a session-backed database/sql connection rather than ExecCreateTable", ErrUnsupportedSQL)
 	}
 	if stmt != nil && stmt.AsSelect != nil {
+		if stmt.NumParam > 0 {
+			return fmt.Errorf("%w: CREATE TABLE ... AS SELECT with parameters requires ExecContext", ErrSyntax)
+		}
 		_, err := execCreateTableAsSelect(ctx, mgr, stmt, nil, collections.DocumentFormatJSON, query.QueryOptions{}, nil)
 		return err
 	}
@@ -1168,12 +1171,12 @@ func execCreateTableAsSelect(
 	)
 	if stmt.WithNoData {
 		var err error
-		cols, projTypes, err = inferCTASProjectionSchema(ctx, mgr, stmt.AsSelect, params, nil)
+		cols, projTypes, err = inferCTASProjectionSchema(ctx, mgr, stmt.AsSelect, params, nil, nil)
 		if err != nil {
 			return 0, err
 		}
 	} else {
-		projCols, pTypes, projErr := inferCTASProjectionSchema(ctx, mgr, stmt.AsSelect, params, nil)
+		projCols, pTypes, projErr := inferCTASProjectionSchema(ctx, mgr, stmt.AsSelect, params, nil, nil)
 		var err error
 		cols, rows, err = materializeSelectWithCols(ctx, mgr, stmt.AsSelect, params, qOpts)
 		if err != nil {
@@ -1192,7 +1195,7 @@ func execCreateTableAsSelect(
 	createStmt.AsSelect = nil
 	createStmt.WithNoData = false
 	createStmt.Columns = colDefs
-	hasBytes, needsBSON, hasLargeUint64 := ctasInspectBSONRequirements(colDefs, rows)
+	hasBytes, needsBSON, hasLargeUint64 := ctasInspectBSONRequirements(colDefs, rows, stmt.AsSelect)
 	explicitDocFmt := ""
 	for _, opt := range createStmt.Options {
 		if opt.Key == "document_format" && !opt.IsList {
@@ -1257,25 +1260,34 @@ func execCreateTableAsSelect(
 	}
 	n, err := execInsertWithQueryOpts(ctx, mgr, insStmt, nil, defaultFormat, qOpts)
 	if err != nil {
-		_, _ = mgr.DropCollection(stmt.Name)
-		if tempOwnerOut != nil && *tempOwnerOut != 0 {
-			key := makeTableLockKey(mgr, stmt.Name)
-			tempTableOwnerMu.Lock()
-			if tempTableOwners[key] == *tempOwnerOut {
-				delete(tempTableOwners, key)
+		if _, dropErr := mgr.DropCollection(stmt.Name); dropErr == nil {
+			if tempOwnerOut != nil && *tempOwnerOut != 0 {
+				key := makeTableLockKey(mgr, stmt.Name)
+				tempTableOwnerMu.Lock()
+				if tempTableOwners[key] == *tempOwnerOut {
+					delete(tempTableOwners, key)
+				}
+				tempTableOwnerMu.Unlock()
+				*tempOwnerOut = 0
 			}
-			tempTableOwnerMu.Unlock()
-			*tempOwnerOut = 0
 		}
 		return 0, err
 	}
 	return n, nil
 }
 
-func ctasInspectBSONRequirements(colDefs []ColumnDef, rows [][]query.Value) (hasBytes bool, needsBSON bool, hasLargeUint64 bool) {
+func ctasInspectBSONRequirements(colDefs []ColumnDef, rows [][]query.Value, sel *SelectStmt) (hasBytes bool, needsBSON bool, hasLargeUint64 bool) {
 	for _, c := range colDefs {
 		if strings.EqualFold(c.TypeName, "BYTEA") {
 			hasBytes = true
+		}
+	}
+	if sel != nil {
+		for _, item := range sel.Select {
+			if !item.Star && exprHasNestedByteaProjection(item.Expr, false) {
+				hasBytes = true
+				needsBSON = true
+			}
 		}
 	}
 	var walk func(v query.Value, nested bool)
@@ -1283,7 +1295,7 @@ func ctasInspectBSONRequirements(colDefs []ColumnDef, rows [][]query.Value) (has
 		switch v.Kind {
 		case query.KindBytes:
 			hasBytes = true
-			if nested {
+			if nested || v.I64 != 0 {
 				needsBSON = true
 			}
 		case query.KindObjectID, query.KindDateTime:
@@ -1308,6 +1320,41 @@ func ctasInspectBSONRequirements(colDefs []ColumnDef, rows [][]query.Value) (has
 		}
 	}
 	return hasBytes, needsBSON, hasLargeUint64
+}
+
+func exprHasNestedByteaProjection(e Expr, insideArray bool) bool {
+	if e == nil {
+		return false
+	}
+	switch n := e.(type) {
+	case *ArrayExpr:
+		for _, elem := range n.Elements {
+			if exprHasNestedByteaProjection(elem, true) {
+				return true
+			}
+		}
+	case *CastExpr:
+		norm, err := normalizeCastTargetType(n.TargetType)
+		if err == nil {
+			if strings.HasSuffix(norm, "[]") {
+				base := norm
+				for strings.HasSuffix(base, "[]") {
+					base = strings.TrimSuffix(base, "[]")
+				}
+				if base == "BYTEA" {
+					return true
+				}
+			} else if insideArray && norm == "BYTEA" {
+				return true
+			}
+		}
+		return exprHasNestedByteaProjection(n.Expr, insideArray)
+	case *LiteralExpr:
+		if insideArray && n.Val.Kind == query.KindBytes {
+			return true
+		}
+	}
+	return false
 }
 
 func inferCTASColumns(cols []string, projTypes []string, rows [][]query.Value, tableName string) ([]ColumnDef, []string, bool, error) {
@@ -1492,12 +1539,34 @@ func rowColTypeToCTASName(t collections.RowColumnType) string {
 	}
 }
 
+func typedFieldTypeToCTASName(valType string) string {
+	switch strings.ToLower(strings.TrimSpace(valType)) {
+	case "int64":
+		return "BIGINT"
+	case "uint64":
+		return "UBIGINT"
+	case "double", "float64":
+		return "DOUBLE"
+	case "bool":
+		return "BOOL"
+	case "string":
+		return "TEXT"
+	case "bytes":
+		return "BYTEA"
+	case "float32_vector":
+		return "JSON"
+	default:
+		return ""
+	}
+}
+
 func inferCTASProjectionSchema(
 	ctx context.Context,
 	mgr *collections.CollectionManager,
 	sel *SelectStmt,
 	params []ParamValue,
 	outerCTEs map[string]ctasSourceSchema,
+	seenViews map[string]bool,
 ) ([]string, []string, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, nil, err
@@ -1513,7 +1582,7 @@ func inferCTASProjectionSchema(
 		if cte == nil || cte.Query == nil {
 			continue
 		}
-		cCols, cTypes, err := inferCTASProjectionSchema(ctx, mgr, cte.Query, params, cteSchemas)
+		cCols, cTypes, err := inferCTASProjectionSchema(ctx, mgr, cte.Query, params, cteSchemas, seenViews)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -1552,7 +1621,7 @@ func inferCTASProjectionSchema(
 
 	resolveTableRef := func(name string, sub *SelectStmt, alias string) error {
 		if sub != nil {
-			sCols, sTypes, err := inferCTASProjectionSchema(ctx, mgr, sub, params, cteSchemas)
+			sCols, sTypes, err := inferCTASProjectionSchema(ctx, mgr, sub, params, cteSchemas, seenViews)
 			if err != nil {
 				return err
 			}
@@ -1570,6 +1639,14 @@ func inferCTASProjectionSchema(
 		if err != nil {
 			if errors.Is(err, collections.ErrCollectionNotFound) {
 				if viewSQL, isView, vErr := lookupView(ctx, mgr, name); vErr == nil && isView {
+					if seenViews[name] {
+						return fmt.Errorf("%w: cyclic view reference %q", ErrUnsupportedSQL, name)
+					}
+					nextSeen := make(map[string]bool, len(seenViews)+1)
+					for k, v := range seenViews {
+						nextSeen[k] = v
+					}
+					nextSeen[name] = true
 					vStmt, pErr := Parse(viewSQL)
 					if pErr != nil {
 						return pErr
@@ -1578,7 +1655,7 @@ func inferCTASProjectionSchema(
 					if !ok {
 						return fmt.Errorf("treedb/sql: view %q does not contain a SELECT statement", name)
 					}
-					vCols, vTypes, vInferErr := inferCTASProjectionSchema(ctx, mgr, vSel, nil, nil)
+					vCols, vTypes, vInferErr := inferCTASProjectionSchema(ctx, mgr, vSel, nil, nil, nextSeen)
 					if vInferErr != nil {
 						return vInferErr
 					}
@@ -1599,8 +1676,25 @@ func inferCTASProjectionSchema(
 			addSource(alias, name, ctasSourceSchema{cols: sCols, types: sTypes})
 			return nil
 		}
+		typedByName := make(map[string]string)
+		if layout, layoutErr := collections.ResolveTypedStorageLayout(meta); layoutErr == nil && layout.Enabled {
+			for _, f := range layout.Fields {
+				if t := typedFieldTypeToCTASName(string(f.ValueType)); t != "" {
+					if f.Name != "" {
+						typedByName[f.Name] = t
+					}
+					if f.Path != "" {
+						typedByName[f.Path] = t
+					}
+				}
+			}
+		}
 		if decl := DeclaredSchemaColumns(meta); len(decl) > 0 {
-			addSource(alias, name, ctasSourceSchema{cols: decl, types: make([]string, len(decl))})
+			sTypes := make([]string, len(decl))
+			for i, d := range decl {
+				sTypes[i] = typedByName[d]
+			}
+			addSource(alias, name, ctasSourceSchema{cols: decl, types: sTypes})
 			return nil
 		}
 		addSource(alias, name, ctasSourceSchema{
@@ -1661,7 +1755,7 @@ func inferCTASProjectionSchema(
 		}
 		name := item.Alias
 		if name == "" {
-			name = defaultExprName(item.Expr, fmt.Sprintf("col%d", i+1))
+			name = defaultExprName(item.Expr, fmt.Sprintf("col%d", i))
 		}
 		outCols = append(outCols, name)
 		outTypes = append(outTypes, inferCTASExprType(ctx, mgr, item.Expr, sourceTypes, params, cteSchemas))
@@ -1766,6 +1860,9 @@ func inferCTASExprType(
 				return "DOUBLE"
 			}
 			if (lt == "BIGINT" && rt == "UBIGINT") || (lt == "UBIGINT" && rt == "BIGINT") {
+				return ctasTypeMixed
+			}
+			if n.Op == query.OpSub && (lt == "UBIGINT" || rt == "UBIGINT") {
 				return ctasTypeMixed
 			}
 			if lt == "UBIGINT" || rt == "UBIGINT" {
@@ -1883,7 +1980,7 @@ func inferCTASExprType(
 		return unifyCTASBranchTypes(branchTypes)
 	case *SubqueryExpr:
 		if n.Query != nil {
-			_, sTypes, err := inferCTASProjectionSchema(ctx, mgr, n.Query, params, cteSchemas)
+			_, sTypes, err := inferCTASProjectionSchema(ctx, mgr, n.Query, params, cteSchemas, nil)
 			if err == nil && len(sTypes) > 0 {
 				return sTypes[0]
 			}

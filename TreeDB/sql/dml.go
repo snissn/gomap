@@ -1490,10 +1490,14 @@ func queryValueToGo(v query.Value) any {
 	case query.KindString:
 		return v.AsString()
 	case query.KindBytes:
-		if len(v.Bytes) == 0 {
-			return []byte{}
+		data := []byte{}
+		if len(v.Bytes) > 0 {
+			data = append([]byte(nil), v.Bytes...)
 		}
-		return append([]byte(nil), v.Bytes...)
+		if v.I64 != 0 {
+			return bson.Binary{Subtype: byte(v.I64), Data: data}
+		}
+		return data
 	case query.KindDateTime:
 		return time.UnixMilli(v.I64).UTC()
 	case query.KindObjectID:

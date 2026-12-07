@@ -8,6 +8,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/snissn/gomap/TreeDB/collections"
+	backenddb "github.com/snissn/gomap/TreeDB/db"
 	tdbsql "github.com/snissn/gomap/TreeDB/sql"
 	"go.mongodb.org/mongo-driver/v2/bson"
 )
@@ -510,7 +512,19 @@ func TestCreateTableAsSelect(t *testing.T) {
 	})
 
 	t.Run("preserve_bson_objectid_and_datetime_in_ctas_objects", func(t *testing.T) {
-		if _, err := db.Exec(`CREATE TABLE bson_docs ENGINE = document WITH (document_format = 'bson')`); err != nil {
+		rawDB, err := backenddb.Open(backenddb.Options{Dir: t.TempDir()})
+		if err != nil {
+			t.Fatalf("treedb.Open: %v", err)
+		}
+		mgr := collections.NewCollectionManager(rawDB)
+		bDB := tdbsql.OpenDB(mgr)
+		defer func() {
+			_ = bDB.Close()
+			_ = mgr.Close()
+			_ = rawDB.Close()
+		}()
+
+		if _, err := bDB.Exec(`CREATE TABLE bson_docs ENGINE = document WITH (document_format = 'bson')`); err != nil {
 			t.Fatalf("CREATE TABLE bson_docs: %v", err)
 		}
 		oid := bson.NewObjectID()
@@ -524,18 +538,38 @@ func TestCreateTableAsSelect(t *testing.T) {
 		if err != nil {
 			t.Fatalf("bson.Marshal: %v", err)
 		}
-		if _, err := db.Exec(`INSERT INTO bson_docs (_id, _doc) VALUES ('d1', $1)`, rawDoc); err != nil {
+		if _, err := bDB.Exec(`INSERT INTO bson_docs (_id, _doc) VALUES ('d1', $1)`, rawDoc); err != nil {
 			t.Fatalf("INSERT bson_docs: %v", err)
 		}
-		if _, err := db.Exec(`CREATE TABLE bson_cp AS SELECT payload FROM bson_docs`); err != nil {
+		if _, err := bDB.Exec(`CREATE TABLE bson_cp AS SELECT _id, payload FROM bson_docs`); err != nil {
 			t.Fatalf("CTAS bson_cp: %v", err)
 		}
 		var oidIsNull, tsIsNull bool
-		if err := db.QueryRow(`SELECT payload.oid IS NULL, payload.ts IS NULL FROM bson_cp`).Scan(&oidIsNull, &tsIsNull); err != nil {
+		if err := bDB.QueryRow(`SELECT payload.oid IS NULL, payload.ts IS NULL FROM bson_cp`).Scan(&oidIsNull, &tsIsNull); err != nil {
 			t.Fatalf("SELECT bson_cp null check: %v", err)
 		}
 		if oidIsNull || tsIsNull {
 			t.Fatalf("expected non-null oid and ts in bson_cp, got oidIsNull=%v tsIsNull=%v", oidIsNull, tsIsNull)
+		}
+		col, err := mgr.OpenCollection("bson_cp")
+		if err != nil {
+			t.Fatalf("OpenCollection bson_cp: %v", err)
+		}
+		storedBSON, err := col.Get([]byte("d1"))
+		if err != nil {
+			t.Fatalf("col.Get bson_cp: %v", err)
+		}
+		var parsed struct {
+			Payload struct {
+				OID bson.ObjectID `bson:"oid"`
+				TS  time.Time     `bson:"ts"`
+			} `bson:"payload"`
+		}
+		if err := bson.Unmarshal(storedBSON, &parsed); err != nil {
+			t.Fatalf("bson.Unmarshal bson_cp: %v", err)
+		}
+		if parsed.Payload.OID != oid || !parsed.Payload.TS.UTC().Equal(ts) {
+			t.Fatalf("got oid=%v ts=%v, want oid=%v ts=%v", parsed.Payload.OID, parsed.Payload.TS, oid, ts)
 		}
 	})
 
@@ -608,6 +642,79 @@ func TestCreateTableAsSelect(t *testing.T) {
 		}
 		if len(b) != 0 {
 			t.Fatalf("raw[1] = %x, want empty bytes", b)
+		}
+	})
+
+	t.Run("preserve_bson_binary_subtype_in_ctas", func(t *testing.T) {
+		rawDB, err := backenddb.Open(backenddb.Options{Dir: t.TempDir()})
+		if err != nil {
+			t.Fatalf("treedb.Open: %v", err)
+		}
+		mgr := collections.NewCollectionManager(rawDB)
+		bDB := tdbsql.OpenDB(mgr)
+		defer func() {
+			_ = bDB.Close()
+			_ = mgr.Close()
+			_ = rawDB.Close()
+		}()
+
+		if _, err := bDB.Exec(`CREATE TABLE bson_sub_docs ENGINE = document WITH (document_format = 'bson')`); err != nil {
+			t.Fatalf("CREATE TABLE bson_sub_docs: %v", err)
+		}
+		rawDoc, err := bson.Marshal(bson.M{
+			"payload": bson.M{
+				"bin": bson.Binary{Subtype: 128, Data: []byte{0xca, 0xfe}},
+			},
+		})
+		if err != nil {
+			t.Fatalf("bson.Marshal: %v", err)
+		}
+		if _, err := bDB.Exec(`INSERT INTO bson_sub_docs (_id, _doc) VALUES ('d1', $1)`, rawDoc); err != nil {
+			t.Fatalf("INSERT bson_sub_docs: %v", err)
+		}
+		if _, err := bDB.Exec(`CREATE TABLE bson_sub_cp AS SELECT _id, payload FROM bson_sub_docs`); err != nil {
+			t.Fatalf("CTAS bson_sub_cp: %v", err)
+		}
+		col, err := mgr.OpenCollection("bson_sub_cp")
+		if err != nil {
+			t.Fatalf("OpenCollection bson_sub_cp: %v", err)
+		}
+		copiedDoc, err := col.Get([]byte("d1"))
+		if err != nil {
+			t.Fatalf("col.Get bson_sub_cp: %v", err)
+		}
+		var parsed struct {
+			Payload struct {
+				Bin bson.Binary `bson:"bin"`
+			} `bson:"payload"`
+		}
+		if err := bson.Unmarshal(copiedDoc, &parsed); err != nil {
+			t.Fatalf("bson.Unmarshal copiedDoc: %v", err)
+		}
+		if parsed.Payload.Bin.Subtype != 128 || !bytes.Equal(parsed.Payload.Bin.Data, []byte{0xca, 0xfe}) {
+			t.Fatalf("got subtype=%d data=%x, want subtype=128 data=cafe", parsed.Payload.Bin.Subtype, parsed.Payload.Bin.Data)
+		}
+	})
+
+	t.Run("unsigned_subtraction_ctas_with_no_data", func(t *testing.T) {
+		if _, err := db.Exec(`CREATE TABLE ubig_sub_src (u UBIGINT, v UBIGINT)`); err != nil {
+			t.Fatalf("CREATE TABLE ubig_sub_src: %v", err)
+		}
+		if _, err := db.Exec(`INSERT INTO ubig_sub_src (u, v) VALUES (1, 2)`); err != nil {
+			t.Fatalf("INSERT ubig_sub_src: %v", err)
+		}
+		if _, err := db.Exec(`CREATE TABLE ubig_sub_dst AS SELECT u - v AS n FROM ubig_sub_src WITH NO DATA`); err != nil {
+			t.Fatalf("CTAS u - v WITH NO DATA: %v", err)
+		}
+		if _, err := db.Exec(`INSERT INTO ubig_sub_dst SELECT u - v FROM ubig_sub_src`); err != nil {
+			t.Fatalf("INSERT u - v into ubig_sub_dst: %v", err)
+		}
+		var n int64
+		if err := db.QueryRow(`SELECT n FROM ubig_sub_dst`).Scan(&n); err != nil {
+			t.Fatalf("SELECT ubig_sub_dst: %v", err)
+		}
+		if n != -1 {
+			t.Fatalf("n = %d, want -1", n)
 		}
 	})
 }

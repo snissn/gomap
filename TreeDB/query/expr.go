@@ -3875,6 +3875,9 @@ func EvalArraySubscript(arr, idx Value) (Value, error) {
 	if arr.IsNullOrMissing() || idx.IsNullOrMissing() {
 		return NullValue(), nil
 	}
+	if arr.Kind != KindArray {
+		return Value{}, fmt.Errorf("cannot subscript value of type %s", arr.Kind)
+	}
 	var pos int64
 	switch idx.Kind {
 	case KindInt64:
@@ -3886,9 +3889,6 @@ func EvalArraySubscript(arr, idx Value) (Value, error) {
 		pos = int64(idx.U64)
 	default:
 		return Value{}, fmt.Errorf("array subscript must have integer type, got %s", idx.Kind)
-	}
-	if arr.Kind != KindArray {
-		return Value{}, fmt.Errorf("cannot subscript value of type %s", arr.Kind)
 	}
 	if pos < 1 || pos > int64(len(arr.Elems)) {
 		return NullValue(), nil
@@ -4295,40 +4295,70 @@ func evalOIDCastValue(v Value) (Value, error) {
 }
 
 func evalArrayCastValue(v Value, target string, arena *ByteArena) (Value, error) {
-	elemTarget := strings.TrimSuffix(target, "[]")
+	scalarTarget := strings.TrimSuffix(target, "[]")
+	for strings.HasSuffix(scalarTarget, "[]") {
+		scalarTarget = strings.TrimSuffix(scalarTarget, "[]")
+	}
+	minElemBytes := fixedCharCastMinBytes(scalarTarget)
 	switch v.Kind {
 	case KindArray:
-		if len(v.Elems) > maxArrayLiteralElems {
-			return Value{}, fmt.Errorf("array cast exceeds maximum element count (%d)", maxArrayLiteralElems)
-		}
-		out := make([]Value, len(v.Elems))
-		for i, elem := range v.Elems {
-			if elem.IsNullOrMissing() {
-				out[i] = NullValue()
-				continue
-			}
-			var casted Value
-			var err error
-			if elem.Kind == KindArray && !strings.HasSuffix(elemTarget, "[]") {
-				casted, err = evalArrayCastValue(elem, target, arena)
-			} else {
-				casted, err = EvalCastValue(elem, elemTarget, arena)
-			}
-			if err != nil {
-				return Value{}, err
-			}
-			out[i] = casted
-		}
-		return ArrayValue(out), nil
+		var budget int
+		return evalNativeArrayCast(v, scalarTarget, minElemBytes, arena, &budget, 1)
 	case KindString:
-		scalarTarget := elemTarget
-		for strings.HasSuffix(scalarTarget, "[]") {
-			scalarTarget = strings.TrimSuffix(scalarTarget, "[]")
-		}
-		return parsePGArrayLiteral(v.Bytes, scalarTarget, arena)
+		return parsePGArrayLiteral(v.Bytes, scalarTarget, minElemBytes, arena)
 	default:
 		return Value{}, fmt.Errorf("cannot cast type %s to %s", v.Kind, target)
 	}
+}
+
+func fixedCharCastMinBytes(scalarTarget string) int {
+	base, mods, err := parseQueryCastTarget(scalarTarget)
+	if err != nil {
+		return 0
+	}
+	if (base == "CHAR" || base == "CHARACTER" || base == "BPCHAR") && len(mods) == 1 && mods[0] > 0 {
+		return mods[0]
+	}
+	return 0
+}
+
+func evalNativeArrayCast(v Value, scalarTarget string, minElemBytes int, arena *ByteArena, budget *int, depth int) (Value, error) {
+	if depth > maxArrayLiteralDepth {
+		return Value{}, fmt.Errorf("array cast nesting depth exceeds maximum (%d)", maxArrayLiteralDepth)
+	}
+	if len(v.Elems) > maxArrayLiteralElems {
+		return Value{}, fmt.Errorf("array cast exceeds maximum element count (%d)", maxArrayLiteralElems)
+	}
+	out := make([]Value, len(v.Elems))
+	for i, elem := range v.Elems {
+		if elem.IsNullOrMissing() {
+			out[i] = NullValue()
+			continue
+		}
+		if elem.Kind == KindArray {
+			nested, err := evalNativeArrayCast(elem, scalarTarget, minElemBytes, arena, budget, depth+1)
+			if err != nil {
+				return Value{}, err
+			}
+			out[i] = nested
+			continue
+		}
+		if minElemBytes > 0 && *budget+minElemBytes > maxScalarStringBytes {
+			return Value{}, fmt.Errorf("array cast exceeds maximum decoded size (%d bytes)", maxScalarStringBytes)
+		}
+		casted, err := EvalCastValue(elem, scalarTarget, arena)
+		if err != nil {
+			return Value{}, err
+		}
+		if casted.Kind == KindString || casted.Kind == KindBytes {
+			*budget += len(casted.Bytes)
+			if *budget > maxScalarStringBytes {
+				return Value{}, fmt.Errorf("array cast exceeds maximum decoded size (%d bytes)", maxScalarStringBytes)
+			}
+		}
+		out[i] = casted
+	}
+	return ArrayValue(out), nil
 }
 
 type pgArrayParser struct {
@@ -4336,9 +4366,28 @@ type pgArrayParser struct {
 	s            string
 	pos          int
 	scalarTarget string
+	minElemBytes int
 	arena        *ByteArena
 	budgetBytes  int
+	resultBytes  int
 	elemCount    int
+}
+
+func (p *pgArrayParser) castElem(rawBytes []byte) (Value, error) {
+	if p.minElemBytes > 0 && p.resultBytes+p.minElemBytes > maxScalarStringBytes {
+		return Value{}, fmt.Errorf("array literal cast exceeds maximum output size (%d bytes)", maxScalarStringBytes)
+	}
+	val, err := EvalCastValue(StringBytesValue(rawBytes), p.scalarTarget, p.arena)
+	if err != nil {
+		return Value{}, err
+	}
+	if val.Kind == KindString || val.Kind == KindBytes {
+		p.resultBytes += len(val.Bytes)
+		if p.resultBytes > maxScalarStringBytes {
+			return Value{}, fmt.Errorf("array literal cast exceeds maximum output size (%d bytes)", maxScalarStringBytes)
+		}
+	}
+	return val, nil
 }
 
 func isPGArraySpace(c byte) bool {
@@ -4487,7 +4536,7 @@ func (p *pgArrayParser) parseQuotedElem() (Value, error) {
 			i++
 		}
 	}
-	return EvalCastValue(StringBytesValue(rawBytes), p.scalarTarget, p.arena)
+	return p.castElem(rawBytes)
 }
 
 func (p *pgArrayParser) parseUnquotedElem() (Value, error) {
@@ -4546,7 +4595,7 @@ func (p *pgArrayParser) parseUnquotedElem() (Value, error) {
 		} else {
 			rawBytes = p.raw[start:lastNonWSRawEnd]
 		}
-		return EvalCastValue(StringBytesValue(rawBytes), p.scalarTarget, p.arena)
+		return p.castElem(rawBytes)
 	}
 	rawBytes, err := p.allocBytes(lastNonWSDecoded)
 	if err != nil {
@@ -4564,10 +4613,10 @@ func (p *pgArrayParser) parseUnquotedElem() (Value, error) {
 		w++
 		j++
 	}
-	return EvalCastValue(StringBytesValue(rawBytes), p.scalarTarget, p.arena)
+	return p.castElem(rawBytes)
 }
 
-func parsePGArrayLiteral(raw []byte, scalarTarget string, arena *ByteArena) (Value, error) {
+func parsePGArrayLiteral(raw []byte, scalarTarget string, minElemBytes int, arena *ByteArena) (Value, error) {
 	if len(raw) > maxScalarStringBytes {
 		return Value{}, fmt.Errorf("array literal exceeds maximum input size (%d > %d bytes)", len(raw), maxScalarStringBytes)
 	}
@@ -4575,6 +4624,7 @@ func parsePGArrayLiteral(raw []byte, scalarTarget string, arena *ByteArena) (Val
 		raw:          raw,
 		s:            StringBytesValue(raw).AsStringUnsafe(),
 		scalarTarget: scalarTarget,
+		minElemBytes: minElemBytes,
 		arena:        arena,
 	}
 	val, err := p.parseArray(1)
