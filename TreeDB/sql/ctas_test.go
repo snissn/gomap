@@ -858,7 +858,7 @@ func TestCreateTableAsSelect(t *testing.T) {
 		if _, err := db.Exec(`CREATE TABLE uovf_src (u UBIGINT, v UBIGINT)`); err != nil {
 			t.Fatalf("CREATE TABLE uovf_src: %v", err)
 		}
-		if _, err := db.Exec(`INSERT INTO uovf_src (u, v) VALUES (18446744073709551615, 2), (10, 3)`); err != nil {
+		if _, err := db.Exec(`INSERT INTO uovf_src (u, v) VALUES (18446744073709551615, 2), (9007199254740993, 2)`); err != nil {
 			t.Fatalf("INSERT uovf_src: %v", err)
 		}
 		if _, err := db.Exec(`CREATE TABLE uovf_add_cp AS SELECT u + v AS n FROM uovf_src WITH NO DATA`); err != nil {
@@ -873,15 +873,105 @@ func TestCreateTableAsSelect(t *testing.T) {
 		if _, err := db.Exec(`INSERT INTO uovf_mul_cp SELECT u * v FROM uovf_src`); err != nil {
 			t.Fatalf("INSERT u * v into uovf_mul_cp: %v", err)
 		}
-		var addCnt, mulCnt int64
-		if err := db.QueryRow(`SELECT COUNT(*) FROM uovf_add_cp`).Scan(&addCnt); err != nil {
-			t.Fatalf("COUNT uovf_add_cp: %v", err)
+		var addExact string
+		if err := db.QueryRow(`SELECT n FROM uovf_add_cp ORDER BY n ASC LIMIT 1`).Scan(&addExact); err != nil {
+			t.Fatalf("SELECT exact add: %v", err)
 		}
-		if err := db.QueryRow(`SELECT COUNT(*) FROM uovf_mul_cp`).Scan(&mulCnt); err != nil {
-			t.Fatalf("COUNT uovf_mul_cp: %v", err)
+		if addExact != "9007199254740995" {
+			t.Fatalf("exact add = %q, want 9007199254740995", addExact)
 		}
-		if addCnt != 2 || mulCnt != 2 {
-			t.Fatalf("counts = (%d, %d), want (2, 2)", addCnt, mulCnt)
+		var addOverflow float64
+		if err := db.QueryRow(`SELECT n FROM uovf_add_cp ORDER BY n DESC LIMIT 1`).Scan(&addOverflow); err != nil {
+			t.Fatalf("SELECT overflow add: %v", err)
+		}
+		if addOverflow < 1.8e19 {
+			t.Fatalf("overflow add = %v, want ~1.8446744e19", addOverflow)
+		}
+		var mulExact string
+		if err := db.QueryRow(`SELECT n FROM uovf_mul_cp ORDER BY n ASC LIMIT 1`).Scan(&mulExact); err != nil {
+			t.Fatalf("SELECT exact mul: %v", err)
+		}
+		if mulExact != "18014398509481986" {
+			t.Fatalf("exact mul = %q, want 18014398509481986", mulExact)
+		}
+		var mulOverflow float64
+		if err := db.QueryRow(`SELECT n FROM uovf_mul_cp ORDER BY n DESC LIMIT 1`).Scan(&mulOverflow); err != nil {
+			t.Fatalf("SELECT overflow mul: %v", err)
+		}
+		if mulOverflow < 3.6e19 {
+			t.Fatalf("overflow mul = %v, want ~3.6893488e19", mulOverflow)
+		}
+	})
+
+	t.Run("mixed_case_arithmetic_ctas_with_no_data", func(t *testing.T) {
+		if _, err := db.Exec(`CREATE TABLE mix_arith_src (n BIGINT)`); err != nil {
+			t.Fatalf("CREATE TABLE mix_arith_src: %v", err)
+		}
+		if _, err := db.Exec(`INSERT INTO mix_arith_src (n) VALUES (1), (2)`); err != nil {
+			t.Fatalf("INSERT mix_arith_src: %v", err)
+		}
+		if _, err := db.Exec(`CREATE TABLE mix_arith_cp AS SELECT (CASE WHEN n=1 THEN 1.5 ELSE 2 END)+0 AS x FROM mix_arith_src WITH NO DATA`); err != nil {
+			t.Fatalf("CTAS mixed CASE + 0 WITH NO DATA: %v", err)
+		}
+		if _, err := db.Exec(`INSERT INTO mix_arith_cp SELECT (CASE WHEN n=1 THEN 1.5 ELSE 2 END)+0 FROM mix_arith_src`); err != nil {
+			t.Fatalf("INSERT mixed CASE + 0: %v", err)
+		}
+		var cnt int64
+		if err := db.QueryRow(`SELECT COUNT(*) FROM mix_arith_cp`).Scan(&cnt); err != nil {
+			t.Fatalf("COUNT mix_arith_cp: %v", err)
+		}
+		if cnt != 2 {
+			t.Fatalf("cnt = %d, want 2", cnt)
+		}
+	})
+
+	t.Run("temporal_cast_before_ctas_with_data_suffix", func(t *testing.T) {
+		if _, err := db.Exec(`CREATE TABLE ts_nodata_cp AS SELECT '2026-01-01'::timestamp WITH NO DATA`); err != nil {
+			t.Fatalf("CTAS ::timestamp WITH NO DATA: %v", err)
+		}
+		if _, err := db.Exec(`CREATE TABLE ts_data_cp AS SELECT '2026-01-01'::timestamp WITH DATA`); err != nil {
+			t.Fatalf("CTAS ::timestamp WITH DATA: %v", err)
+		}
+		if _, err := db.Exec(`CREATE TABLE tstz_nodata_cp AS SELECT '2026-01-01'::timestamp WITH TIME ZONE WITH NO DATA`); err != nil {
+			t.Fatalf("CTAS ::timestamp WITH TIME ZONE WITH NO DATA: %v", err)
+		}
+		var cnt int64
+		if err := db.QueryRow(`SELECT COUNT(*) FROM ts_nodata_cp`).Scan(&cnt); err != nil {
+			t.Fatalf("COUNT ts_nodata_cp: %v", err)
+		}
+		if cnt != 0 {
+			t.Fatalf("ts_nodata_cp count = %d, want 0", cnt)
+		}
+		if err := db.QueryRow(`SELECT COUNT(*) FROM ts_data_cp`).Scan(&cnt); err != nil {
+			t.Fatalf("COUNT ts_data_cp: %v", err)
+		}
+		if cnt != 1 {
+			t.Fatalf("ts_data_cp count = %d, want 1", cnt)
+		}
+	})
+
+	t.Run("coderabbit_round16_regressions", func(t *testing.T) {
+		// 4823051135: BYTEA array cast to TEXT does not require BSON and works on ENGINE = row.
+		if _, err := db.Exec(`CREATE TABLE bytea_arr_text_row ENGINE = row AS SELECT ARRAY['\x01'::bytea]::text AS s`); err != nil {
+			t.Fatalf("CTAS ENGINE=row ARRAY[bytea]::text: %v", err)
+		}
+
+		// 4823051152: static validation checks zero-arg builtin arity.
+		if _, err := db.Exec(`CREATE TABLE bad_arity_cp AS SELECT current_database(1) AS n WITH NO DATA`); err == nil {
+			t.Fatalf("expected error for current_database(1) WITH NO DATA")
+		}
+
+		// 4823051161: cyclic view wrapped in a cast is rejected.
+		if _, err := db.Exec(`CREATE VIEW cyc_cast_v AS SELECT (SELECT n FROM cyc_cast_v)::int AS n`); err != nil {
+			t.Fatalf("CREATE VIEW cyc_cast_v: %v", err)
+		}
+		if _, err := db.Exec(`CREATE TABLE cyc_cast_cp AS SELECT n FROM cyc_cast_v WITH NO DATA`); !errors.Is(err, tdbsql.ErrUnsupportedSQL) {
+			t.Fatalf("expected ErrUnsupportedSQL for cast-wrapped cyclic view, got %v", err)
+		}
+
+		// 4823051191: missing relation inside scalar subquery is rejected in WITH NO DATA.
+		if _, err := db.Exec(`CREATE TABLE missing_subq_cp AS SELECT (SELECT 1 FROM missing_subq_src_xyz) AS n WITH NO DATA`); err == nil {
+			t.Fatalf("expected error for missing relation in scalar subquery WITH NO DATA")
 		}
 	})
 }

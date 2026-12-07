@@ -1599,11 +1599,58 @@ func sanitizeForBSON(v any) any {
 	}
 }
 
+func sanitizeForJSON(v any) (any, bool) {
+	switch x := v.(type) {
+	case bson.Binary:
+		return x.Data, true
+	case map[string]any:
+		var out map[string]any
+		for k, val := range x {
+			sv, changed := sanitizeForJSON(val)
+			if out != nil {
+				out[k] = sv
+			} else if changed {
+				out = make(map[string]any, len(x))
+				for k2, v2 := range x {
+					if k2 == k {
+						break
+					}
+					out[k2] = v2
+				}
+				out[k] = sv
+			}
+		}
+		if out != nil {
+			return out, true
+		}
+		return x, false
+	case []any:
+		var out []any
+		for i, elem := range x {
+			se, changed := sanitizeForJSON(elem)
+			if out != nil {
+				out[i] = se
+			} else if changed {
+				out = make([]any, len(x))
+				copy(out[:i], x[:i])
+				out[i] = se
+			}
+		}
+		if out != nil {
+			return out, true
+		}
+		return x, false
+	default:
+		return v, false
+	}
+}
+
 func encodeMapForFormat(m map[string]any, format collections.DocumentFormat) ([]byte, error) {
 	if format == collections.DocumentFormatBSON {
 		return bson.Marshal(sanitizeForBSON(m))
 	}
-	return json.Marshal(m)
+	sanitized, _ := sanitizeForJSON(m)
+	return json.Marshal(sanitized)
 }
 
 func openOrAutoCreateCollection(mgr *collections.CollectionManager, name string, defaultFormat collections.DocumentFormat) (*collections.Collection, error) {

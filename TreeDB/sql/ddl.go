@@ -1344,12 +1344,13 @@ func exprHasNestedByteaProjection(e Expr, insideArray bool) bool {
 				for strings.HasSuffix(base, "[]") {
 					base = strings.TrimSuffix(base, "[]")
 				}
-				if base == "BYTEA" {
-					return true
-				}
-			} else if insideArray && norm == "BYTEA" {
-				return true
+				return base == "BYTEA"
 			}
+			if norm == "BYTEA" {
+				return insideArray
+			}
+			// Non-BYTEA casts (e.g. ::text, ::json, ::int) cannot produce native binary values.
+			return false
 		}
 		return exprHasNestedByteaProjection(n.Expr, insideArray)
 	case *LiteralExpr:
@@ -1753,8 +1754,12 @@ func validateExprStatic(e Expr) error {
 			}
 		}
 		switch n.Name {
+		case "VERSION", "CURRENT_DATABASE", "CURRENT_USER", "SESSION_USER", "CURRENT_SCHEMA":
+			if len(n.Args) != 0 {
+				return fmt.Errorf("%w: %s takes no arguments", ErrUnsupportedSQL, n.Name)
+			}
+			return nil
 		case "COUNT", "SUM", "AVG", "MIN", "MAX",
-			"VERSION", "CURRENT_DATABASE", "CURRENT_USER", "SESSION_USER", "CURRENT_SCHEMA",
 			"MATCH", "BM25_SCORE", "VECTOR_DISTANCE",
 			"ROW_NUMBER", "RANK", "DENSE_RANK", "LAG", "LEAD", "FIRST_VALUE", "LAST_VALUE":
 			return nil
@@ -2027,6 +2032,9 @@ func inferCTASExprType(
 		}
 		return ""
 	case *CastExpr:
+		// Walk the operand first so view cycles or missing relations inside
+		// wrapped subqueries are surfaced even though the cast fixes the type.
+		_ = inferCTASExprType(ctx, mgr, n.Expr, sourceTypes, params, cteSchemas, seenViews, errOut)
 		norm, err := normalizeCastTargetType(n.TargetType)
 		if err != nil {
 			return ""
@@ -2072,6 +2080,9 @@ func inferCTASExprType(
 		case query.OpAdd, query.OpSub, query.OpMul, query.OpMod:
 			lt := inferCTASExprType(ctx, mgr, n.Left, sourceTypes, params, cteSchemas, seenViews, errOut)
 			rt := inferCTASExprType(ctx, mgr, n.Right, sourceTypes, params, cteSchemas, seenViews, errOut)
+			if lt == ctasTypeMixed || rt == ctasTypeMixed {
+				return ctasTypeMixed
+			}
 			if lt == "DOUBLE" || rt == "DOUBLE" {
 				return "DOUBLE"
 			}
@@ -2081,11 +2092,14 @@ func inferCTASExprType(
 			if (n.Op == query.OpAdd || n.Op == query.OpSub || n.Op == query.OpMul) && (lt == "UBIGINT" || rt == "UBIGINT") {
 				return ctasTypeMixed
 			}
-			if lt == "UBIGINT" || rt == "UBIGINT" {
+			if lt == "UBIGINT" && rt == "UBIGINT" {
 				return "UBIGINT"
 			}
-			if lt == "BIGINT" || rt == "BIGINT" {
+			if lt == "BIGINT" && rt == "BIGINT" {
 				return "BIGINT"
+			}
+			if lt == "BIGINT" || rt == "BIGINT" || lt == "UBIGINT" || rt == "UBIGINT" {
+				return ctasTypeMixed
 			}
 			return ""
 		default:
@@ -2100,6 +2114,9 @@ func inferCTASExprType(
 		case "SIGN":
 			if len(n.Args) > 0 {
 				t := inferCTASExprType(ctx, mgr, n.Args[0], sourceTypes, params, cteSchemas, seenViews, errOut)
+				if t == ctasTypeMixed {
+					return ctasTypeMixed
+				}
 				if t == "DOUBLE" {
 					return "DOUBLE"
 				}
@@ -2112,17 +2129,23 @@ func inferCTASExprType(
 			if len(n.Args) == 2 {
 				lt := inferCTASExprType(ctx, mgr, n.Args[0], sourceTypes, params, cteSchemas, seenViews, errOut)
 				rt := inferCTASExprType(ctx, mgr, n.Args[1], sourceTypes, params, cteSchemas, seenViews, errOut)
+				if lt == ctasTypeMixed || rt == ctasTypeMixed {
+					return ctasTypeMixed
+				}
 				if lt == "DOUBLE" || rt == "DOUBLE" {
 					return "DOUBLE"
 				}
 				if (lt == "BIGINT" && rt == "UBIGINT") || (lt == "UBIGINT" && rt == "BIGINT") {
 					return ctasTypeMixed
 				}
-				if lt == "UBIGINT" || rt == "UBIGINT" {
+				if lt == "UBIGINT" && rt == "UBIGINT" {
 					return "UBIGINT"
 				}
-				if lt == "BIGINT" || rt == "BIGINT" {
+				if lt == "BIGINT" && rt == "BIGINT" {
 					return "BIGINT"
+				}
+				if lt == "BIGINT" || rt == "BIGINT" || lt == "UBIGINT" || rt == "UBIGINT" {
+					return ctasTypeMixed
 				}
 			}
 			return ""
@@ -2223,7 +2246,7 @@ func inferCTASExprType(
 		if n.Query != nil {
 			_, sTypes, err := inferCTASProjectionSchema(ctx, mgr, n.Query, params, cteSchemas, seenViews)
 			if err != nil {
-				if errors.Is(err, ErrUnsupportedSQL) && errOut != nil && *errOut == nil {
+				if errOut != nil && *errOut == nil {
 					*errOut = err
 				}
 				return ""

@@ -2430,16 +2430,21 @@ func (p *parser) parseCastTypeName() (string, error) {
 	// TIME / TIMESTAMP [WITH | WITHOUT] TIME ZONE
 	if upper == "TIME" || upper == "TIMESTAMP" || strings.HasPrefix(upper, "TIME(") || strings.HasPrefix(upper, "TIMESTAMP(") {
 		if p.cur.Kind == TokWith {
-			p.advance()
-			if !p.isIdentWord("TIME") {
-				return "", fmt.Errorf("%w: expected TIME after %s WITH at offset %d", ErrSyntax, upper, p.cur.Pos)
+			next := p.peekToken()
+			if next.Kind == TokIdent && (strings.EqualFold(next.Raw, "DATA") || strings.EqualFold(next.Raw, "NO")) {
+				// Leave CTAS `WITH [NO] DATA` suffix for the enclosing statement.
+			} else {
+				p.advance()
+				if !p.isIdentWord("TIME") {
+					return "", fmt.Errorf("%w: expected TIME after %s WITH at offset %d", ErrSyntax, upper, p.cur.Pos)
+				}
+				p.advance()
+				if !p.isIdentWord("ZONE") {
+					return "", fmt.Errorf("%w: expected ZONE after %s WITH TIME at offset %d", ErrSyntax, upper, p.cur.Pos)
+				}
+				p.advance()
+				upper += " WITH TIME ZONE"
 			}
-			p.advance()
-			if !p.isIdentWord("ZONE") {
-				return "", fmt.Errorf("%w: expected ZONE after %s WITH TIME at offset %d", ErrSyntax, upper, p.cur.Pos)
-			}
-			p.advance()
-			upper += " WITH TIME ZONE"
 		} else if p.isIdentWord("WITHOUT") {
 			p.advance()
 			if !p.isIdentWord("TIME") {
