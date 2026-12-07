@@ -1491,6 +1491,14 @@ func (c *connHandler) isSingleRowAtomicDML(ast tdbsql.Stmt) bool {
 			if a.Column == "_id" || (pkCol != "" && a.Column == pkCol) {
 				return false
 			}
+			// Require blind scalar assignments (literal or bound parameter) so
+			// read-dependent expressions (e.g. x = x + 1) retain MVCC transaction
+			// protection against concurrent lost updates.
+			switch a.Value.(type) {
+			case *tdbsql.LiteralExpr, *tdbsql.ParamExpr:
+			default:
+				return false
+			}
 		}
 		return c.whereMatchesBarePK(s.Table, pkCol, s.Where)
 	case *tdbsql.DeleteStmt:

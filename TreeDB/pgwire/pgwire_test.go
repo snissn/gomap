@@ -3336,4 +3336,11 @@ func TestPGWire_NextMsgIsSyncAndAutocommitFastPath(t *testing.T) {
 	if h.isSingleRowAtomicDML(astMutPK) {
 		t.Fatalf("expected isSingleRowAtomicDML == false for PK-mutating UPDATE")
 	}
+	astReadDep, err := tdbsql.Parse(`UPDATE ac_u SET val = val + 1 WHERE id = $1`)
+	if err != nil {
+		t.Fatalf("parse read-dependent UPDATE: %v", err)
+	}
+	if h.isSingleRowAtomicDML(astReadDep) {
+		t.Fatalf("expected isSingleRowAtomicDML == false for read-dependent UPDATE assignment")
+	}
 }
