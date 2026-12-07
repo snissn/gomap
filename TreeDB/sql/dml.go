@@ -1434,6 +1434,29 @@ func evalDMLExpr(e Expr, params []ParamValue) (query.Value, error) {
 			return query.Value{}, err
 		}
 		return evalSQLCastExprValue(n.Expr, v, n.TargetType)
+	case *ArrayExpr:
+		vals := make([]query.Value, len(n.Elements))
+		for i, elem := range n.Elements {
+			v, err := evalDMLExpr(elem, params)
+			if err != nil {
+				return query.Value{}, err
+			}
+			if v.Kind == query.KindMissing {
+				v = query.NullValue()
+			}
+			vals[i] = v
+		}
+		return query.ArrayValue(vals), nil
+	case *SubscriptExpr:
+		arr, err := evalDMLExpr(n.Target, params)
+		if err != nil {
+			return query.Value{}, err
+		}
+		idx, err := evalDMLExpr(n.Index, params)
+		if err != nil {
+			return query.Value{}, err
+		}
+		return query.EvalArraySubscript(arr, idx)
 	default:
 		return query.Value{}, fmt.Errorf("%w: unsupported DML value expression %T", ErrUnsupportedSQL, e)
 	}
@@ -2638,18 +2661,32 @@ func materializeSelectForInsert(
 	params []ParamValue,
 	qOpts query.QueryOptions,
 ) (int, [][]query.Value, error) {
-	if err := ctx.Err(); err != nil {
+	cols, rows, err := materializeSelectWithCols(ctx, mgr, sel, params, qOpts)
+	if err != nil {
 		return 0, nil, err
 	}
+	return len(cols), rows, nil
+}
+
+func materializeSelectWithCols(
+	ctx context.Context,
+	mgr *collections.CollectionManager,
+	sel *SelectStmt,
+	params []ParamValue,
+	qOpts query.QueryOptions,
+) ([]string, [][]query.Value, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err
+	}
 	if sel.Explain {
-		return 0, nil, fmt.Errorf("%w: EXPLAIN is not allowed in INSERT INTO ... SELECT", ErrUnsupportedSQL)
+		return nil, nil, fmt.Errorf("%w: EXPLAIN is not allowed in SELECT materialization", ErrUnsupportedSQL)
 	}
 	if sel.HasExtended {
 		rows, err := execExtendedSelect(ctx, mgr, sel, params, qOpts)
 		if err != nil {
-			return 0, nil, err
+			return nil, nil, err
 		}
-		return drainDriverRowsToQueryValues(rows)
+		return drainDriverRowsWithCols(rows)
 	}
 	col, err := mgr.OpenCollection(sel.From.Name)
 	if err != nil {
@@ -2657,43 +2694,53 @@ func materializeSelectForInsert(
 			if _, isView, vErr := lookupView(ctx, mgr, sel.From.Name); vErr == nil && isView {
 				rows, err := execExtendedSelect(ctx, mgr, sel, params, qOpts)
 				if err != nil {
-					return 0, nil, err
+					return nil, nil, err
 				}
-				return drainDriverRowsToQueryValues(rows)
+				return drainDriverRowsWithCols(rows)
 			}
 		}
-		return 0, nil, err
+		return nil, nil, err
 	}
 	if sel.Join != nil {
 		if _, jErr := mgr.OpenCollection(sel.Join.Table); errors.Is(jErr, collections.ErrCollectionNotFound) {
 			if _, isView, vErr := lookupView(ctx, mgr, sel.Join.Table); vErr == nil && isView {
 				rows, err := execExtendedSelect(ctx, mgr, sel, params, qOpts)
 				if err != nil {
-					return 0, nil, err
+					return nil, nil, err
 				}
-				return drainDriverRowsToQueryValues(rows)
+				return drainDriverRowsWithCols(rows)
 			}
 		}
 		if postJoinUnnestResolvesToJoin(mgr, sel, nil) {
 			rows, err := execExtendedSelect(ctx, mgr, sel, params, qOpts)
 			if err != nil {
-				return 0, nil, err
+				return nil, nil, err
 			}
-			return drainDriverRowsToQueryValues(rows)
+			return drainDriverRowsWithCols(rows)
 		}
 	}
-	cs, err := CompileSelect(col, mgr, sel, params, qOpts)
+	cs, err := compileSelectWithDatabase(col, mgr, sel, params, qOpts, DatabaseNameFromContext(ctx))
 	if err != nil {
-		return 0, nil, err
+		return nil, nil, err
 	}
 	if cs.LimitZero {
-		return len(cs.Columns), nil, nil
+		cols := append([]string(nil), cs.Columns...)
+		return cols, nil, nil
 	}
 	res, err := cs.Plan.Execute(ctx)
 	if err != nil {
-		return 0, nil, err
+		return nil, nil, err
 	}
-	return drainDriverRowsToQueryValues(newQueryRows(cs, res))
+	return drainDriverRowsWithCols(newQueryRows(cs, res))
+}
+
+func drainDriverRowsWithCols(rows driver.Rows) ([]string, [][]query.Value, error) {
+	cols := append([]string(nil), rows.Columns()...)
+	_, vals, err := drainDriverRowsToQueryValues(rows)
+	if err != nil {
+		return nil, nil, err
+	}
+	return cols, vals, nil
 }
 
 func drainDriverRowsToQueryValues(rows driver.Rows) (int, [][]query.Value, error) {

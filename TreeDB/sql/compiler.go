@@ -1111,6 +1111,50 @@ func (c *selectCompiler) lowerExprWithGroup(e Expr, inPostGroup bool, groupKeyNa
 		}
 		return lowerSQLCastExpr(n.Expr, inner, n.TargetType)
 
+	case *ArrayExpr:
+		args := make([]*query.Expr, len(n.Elements))
+		allLit := true
+		for i, elem := range n.Elements {
+			le, err := c.lowerExprWithGroup(elem, inPostGroup, groupKeyNames)
+			if err != nil {
+				return nil, err
+			}
+			if le == nil || le.Kind != query.ExprLiteral {
+				allLit = false
+			}
+			args[i] = le
+		}
+		if allLit {
+			vals := make([]query.Value, len(args))
+			for i, a := range args {
+				if a.Lit.Kind == query.KindMissing {
+					vals[i] = query.NullValue()
+				} else {
+					vals[i] = a.Lit
+				}
+			}
+			return query.Lit(query.ArrayValue(vals)), nil
+		}
+		return query.Call("MAKE_ARRAY", args...), nil
+
+	case *SubscriptExpr:
+		target, err := c.lowerExprWithGroup(n.Target, inPostGroup, groupKeyNames)
+		if err != nil {
+			return nil, err
+		}
+		idx, err := c.lowerExprWithGroup(n.Index, inPostGroup, groupKeyNames)
+		if err != nil {
+			return nil, err
+		}
+		if target != nil && target.Kind == query.ExprLiteral && idx != nil && idx.Kind == query.ExprLiteral {
+			v, err := query.EvalArraySubscript(target.Lit, idx.Lit)
+			if err != nil {
+				return nil, err
+			}
+			return query.Lit(v), nil
+		}
+		return query.Call("ARRAY_SUBSCRIPT", target, idx), nil
+
 	case *CaseExpr:
 		var args []*query.Expr
 		var opExpr *query.Expr
@@ -1367,6 +1411,29 @@ func (c *selectCompiler) evalStaticValue(e Expr) (query.Value, error) {
 			return query.Value{}, err
 		}
 		return evalSQLCastExprValue(n.Expr, v, n.TargetType)
+	case *ArrayExpr:
+		vals := make([]query.Value, len(n.Elements))
+		for i, elem := range n.Elements {
+			v, err := c.evalStaticValue(elem)
+			if err != nil {
+				return query.Value{}, err
+			}
+			if v.Kind == query.KindMissing {
+				v = query.NullValue()
+			}
+			vals[i] = v
+		}
+		return query.ArrayValue(vals), nil
+	case *SubscriptExpr:
+		arr, err := c.evalStaticValue(n.Target)
+		if err != nil {
+			return query.Value{}, err
+		}
+		idx, err := c.evalStaticValue(n.Index)
+		if err != nil {
+			return query.Value{}, err
+		}
+		return query.EvalArraySubscript(arr, idx)
 	case *UnaryExpr:
 		v, err := c.evalStaticValue(n.Child)
 		if err != nil {
@@ -1435,6 +1502,21 @@ const maxSQLCharTypmod = 10485760
 // type modifiers (VARCHAR(N), CHAR(N), NUMERIC(P,S)).
 func normalizeCastTargetType(raw string) (string, error) {
 	upper := strings.ToUpper(strings.TrimSpace(raw))
+	arrayDims := 0
+	for strings.HasSuffix(upper, "[]") {
+		upper = strings.TrimSpace(strings.TrimSuffix(upper, "[]"))
+		arrayDims++
+	}
+	if arrayDims > 0 {
+		if arrayDims > 32 {
+			return "", fmt.Errorf("%w: array cast nesting depth exceeds maximum (32)", ErrSyntax)
+		}
+		elemNorm, err := normalizeCastTargetType(upper)
+		if err != nil {
+			return "", err
+		}
+		return elemNorm + strings.Repeat("[]", arrayDims), nil
+	}
 	base := upper
 	var mods []int
 	if lp := strings.IndexByte(upper, '('); lp >= 0 {
@@ -1542,11 +1624,26 @@ func normalizeCastTargetType(raw string) (string, error) {
 			return "", fmt.Errorf("%w: precision for type %s must be between 0 and 6", ErrSyntax, base)
 		}
 		return "TEXT", nil
-	case "TEXT", "STRING", "NAME", "DATE", "INTERVAL", "JSON", "JSONB", "UUID":
+	case "TEXT", "STRING", "DATE", "INTERVAL", "JSON", "JSONB", "UUID":
 		if len(mods) > 0 {
 			return "", fmt.Errorf("%w: type %s does not accept type modifiers", ErrSyntax, base)
 		}
 		return "TEXT", nil
+	case "NAME":
+		if len(mods) > 0 {
+			return "", fmt.Errorf("%w: type %s does not accept type modifiers", ErrSyntax, base)
+		}
+		return "NAME", nil
+	case "BYTEA":
+		if len(mods) > 0 {
+			return "", fmt.Errorf("%w: type %s does not accept type modifiers", ErrSyntax, base)
+		}
+		return "BYTEA", nil
+	case "OID":
+		if len(mods) > 0 {
+			return "", fmt.Errorf("%w: type %s does not accept type modifiers", ErrSyntax, base)
+		}
+		return "OID", nil
 	case "BOOL", "BOOLEAN":
 		if len(mods) > 0 {
 			return "", fmt.Errorf("%w: type %s does not accept type modifiers", ErrSyntax, base)
@@ -1744,6 +1841,14 @@ func containsAggregate(e Expr) bool {
 		return containsAggregate(n.Target)
 	case *CastExpr:
 		return containsAggregate(n.Expr)
+	case *ArrayExpr:
+		for _, elem := range n.Elements {
+			if containsAggregate(elem) {
+				return true
+			}
+		}
+	case *SubscriptExpr:
+		return containsAggregate(n.Target) || containsAggregate(n.Index)
 	case *CaseExpr:
 		if containsAggregate(n.Operand) || containsAggregate(n.Else) {
 			return true
@@ -1809,6 +1914,15 @@ func (c *selectCompiler) exprReferencesAlias(e Expr, alias string) bool {
 		return false
 	case *CastExpr:
 		return c.exprReferencesAlias(n.Expr, alias)
+	case *ArrayExpr:
+		for _, elem := range n.Elements {
+			if c.exprReferencesAlias(elem, alias) {
+				return true
+			}
+		}
+		return false
+	case *SubscriptExpr:
+		return c.exprReferencesAlias(n.Target, alias) || c.exprReferencesAlias(n.Index, alias)
 	case *CaseExpr:
 		if c.exprReferencesAlias(n.Operand, alias) || c.exprReferencesAlias(n.Else, alias) {
 			return true
@@ -1873,6 +1987,15 @@ func (c *selectCompiler) exprReferencesForeign(e Expr) bool {
 		return false
 	case *CastExpr:
 		return c.exprReferencesForeign(n.Expr)
+	case *ArrayExpr:
+		for _, elem := range n.Elements {
+			if c.exprReferencesForeign(elem) {
+				return true
+			}
+		}
+		return false
+	case *SubscriptExpr:
+		return c.exprReferencesForeign(n.Target) || c.exprReferencesForeign(n.Index)
 	case *CaseExpr:
 		if c.exprReferencesForeign(n.Operand) || c.exprReferencesForeign(n.Else) {
 			return true
@@ -1964,6 +2087,13 @@ func (c *selectCompiler) collectForeignFields(e Expr) {
 		}
 	case *CastExpr:
 		c.collectForeignFields(n.Expr)
+	case *ArrayExpr:
+		for _, elem := range n.Elements {
+			c.collectForeignFields(elem)
+		}
+	case *SubscriptExpr:
+		c.collectForeignFields(n.Target)
+		c.collectForeignFields(n.Index)
 	case *CaseExpr:
 		c.collectForeignFields(n.Operand)
 		for _, w := range n.Whens {
@@ -2040,6 +2170,19 @@ func exprCanonicalKeyWith(e Expr, normIdent func(string) string) string {
 		return b.String()
 	case *CastExpr:
 		return "cast:" + n.TargetType + "(" + exprCanonicalKeyWith(n.Expr, normIdent) + ")"
+	case *ArrayExpr:
+		var b strings.Builder
+		b.WriteString("arr[")
+		for i, elem := range n.Elements {
+			if i > 0 {
+				b.WriteByte(',')
+			}
+			b.WriteString(exprCanonicalKeyWith(elem, normIdent))
+		}
+		b.WriteByte(']')
+		return b.String()
+	case *SubscriptExpr:
+		return "sub(" + exprCanonicalKeyWith(n.Target, normIdent) + "[" + exprCanonicalKeyWith(n.Index, normIdent) + "])"
 	case *CaseExpr:
 		var b strings.Builder
 		b.WriteString("case(")
@@ -2171,6 +2314,14 @@ func exprContainsVectorDistance(e Expr) bool {
 		return exprContainsVectorDistance(n.Child)
 	case *CastExpr:
 		return exprContainsVectorDistance(n.Expr)
+	case *ArrayExpr:
+		for _, elem := range n.Elements {
+			if exprContainsVectorDistance(elem) {
+				return true
+			}
+		}
+	case *SubscriptExpr:
+		return exprContainsVectorDistance(n.Target) || exprContainsVectorDistance(n.Index)
 	case *CaseExpr:
 		if exprContainsVectorDistance(n.Operand) || exprContainsVectorDistance(n.Else) {
 			return true
@@ -2369,6 +2520,13 @@ func (c *selectCompiler) collectReferencedInputCols(e Expr, out map[string]bool)
 		}
 	case *CastExpr:
 		c.collectReferencedInputCols(n.Expr, out)
+	case *ArrayExpr:
+		for _, elem := range n.Elements {
+			c.collectReferencedInputCols(elem, out)
+		}
+	case *SubscriptExpr:
+		c.collectReferencedInputCols(n.Target, out)
+		c.collectReferencedInputCols(n.Index, out)
 	case *CaseExpr:
 		c.collectReferencedInputCols(n.Operand, out)
 		for _, w := range n.Whens {

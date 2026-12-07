@@ -1894,15 +1894,29 @@ func (p *parser) parsePostfixCast() (Expr, error) {
 }
 
 func (p *parser) parsePostfixCastTail(expr Expr) (Expr, error) {
-	for p.cur.Kind == TokDoubleColon {
-		p.advance()
-		typeName, err := p.parseCastTypeName()
-		if err != nil {
-			return nil, err
+	for {
+		switch p.cur.Kind {
+		case TokDoubleColon:
+			p.advance()
+			typeName, err := p.parseCastTypeName()
+			if err != nil {
+				return nil, err
+			}
+			expr = &CastExpr{Expr: expr, TargetType: typeName}
+		case TokLBracket:
+			p.advance()
+			idxExpr, err := p.parseExpr()
+			if err != nil {
+				return nil, err
+			}
+			if _, err := p.expect(TokRBracket); err != nil {
+				return nil, err
+			}
+			expr = &SubscriptExpr{Target: expr, Index: idxExpr}
+		default:
+			return expr, nil
 		}
-		expr = &CastExpr{Expr: expr, TargetType: typeName}
 	}
-	return expr, nil
 }
 
 func evalStaticJSONPathKey(expr Expr, keyPos int) (string, error) {
@@ -2042,6 +2056,10 @@ func (p *parser) parsePrimary() (Expr, error) {
 		return p.parseCase()
 
 	case TokIdent, TokQuotedIdent:
+		// Check for PostgreSQL ARRAY[...] constructor literal.
+		if p.cur.Kind == TokIdent && strings.EqualFold(p.cur.Raw, "ARRAY") && p.peekToken().Kind == TokLBracket {
+			return p.parseArrayLiteral()
+		}
 		// Check for PostgreSQL typed string literals: <type_name> 'literal'
 		if p.cur.Kind == TokIdent {
 			if typedLit, ok := p.tryParseTypedStringLiteral(); ok {
@@ -2077,6 +2095,32 @@ func (p *parser) parsePrimary() (Expr, error) {
 		}
 		return nil, fmt.Errorf("%w: unexpected token %q in expression at offset %d", ErrSyntax, p.cur.Raw, p.cur.Pos)
 	}
+}
+
+func (p *parser) parseArrayLiteral() (*ArrayExpr, error) {
+	p.advance() // consume ARRAY
+	if _, err := p.expect(TokLBracket); err != nil {
+		return nil, err
+	}
+	var elems []Expr
+	if p.cur.Kind != TokRBracket {
+		for {
+			elem, err := p.parseExpr()
+			if err != nil {
+				return nil, err
+			}
+			elems = append(elems, elem)
+			if p.cur.Kind == TokComma {
+				p.advance()
+				continue
+			}
+			break
+		}
+	}
+	if _, err := p.expect(TokRBracket); err != nil {
+		return nil, err
+	}
+	return &ArrayExpr{Elements: elems}, nil
 }
 
 func (p *parser) parseIdentPath() (*IdentExpr, error) {
@@ -2295,7 +2339,7 @@ func isTypedLiteralTypeStart(upper string) bool {
 		"FLOAT", "FLOAT4", "FLOAT8", "FLOAT64", "REAL", "DOUBLE", "NUMERIC", "DECIMAL",
 		"TEXT", "STRING", "VARCHAR", "CHAR", "CHARACTER", "BPCHAR", "NAME",
 		"DATE", "TIME", "TIMESTAMP", "TIMESTAMPTZ", "INTERVAL",
-		"JSON", "JSONB", "UUID":
+		"JSON", "JSONB", "UUID", "BYTEA", "OID":
 		return true
 	default:
 		return false
@@ -2834,6 +2878,53 @@ func (p *parser) parseCreateTable(temporary bool) (*CreateTableStmt, error) {
 		break
 	}
 
+	if p.cur.Kind == TokAs {
+		p.advance() // consume AS
+		if len(stmt.Columns) > 0 {
+			return nil, fmt.Errorf("%w: CREATE TABLE ... AS SELECT does not support typed column definitions", ErrSyntax)
+		}
+		var sel *SelectStmt
+		var err error
+		if p.cur.Kind == TokLParen {
+			p.advance()
+			if p.cur.Kind != TokSelect && p.cur.Kind != TokWith {
+				return nil, fmt.Errorf("%w: expected SELECT or WITH in CREATE TABLE ... AS (...), got %q at offset %d", ErrSyntax, p.cur.Raw, p.cur.Pos)
+			}
+			sel, err = p.parseSubquerySelect()
+			if err != nil {
+				return nil, err
+			}
+			if _, err := p.expect(TokRParen); err != nil {
+				return nil, err
+			}
+		} else {
+			if p.cur.Kind != TokSelect && p.cur.Kind != TokWith {
+				return nil, fmt.Errorf("%w: expected SELECT or WITH after AS in CREATE TABLE, got %q at offset %d", ErrSyntax, p.cur.Raw, p.cur.Pos)
+			}
+			sel, err = p.parseSubquerySelect()
+			if err != nil {
+				return nil, err
+			}
+		}
+		if p.cur.Kind == TokWith {
+			p.advance()
+			if p.isIdentWord("NO") {
+				p.advance()
+				if !p.isIdentWord("DATA") {
+					return nil, fmt.Errorf("%w: expected DATA after WITH NO in CREATE TABLE ... AS SELECT, got %q at offset %d", ErrSyntax, p.cur.Raw, p.cur.Pos)
+				}
+				p.advance()
+				stmt.WithNoData = true
+			} else if p.isIdentWord("DATA") {
+				p.advance()
+			} else {
+				return nil, fmt.Errorf("%w: expected DATA or NO DATA after WITH in CREATE TABLE ... AS SELECT, got %q at offset %d", ErrSyntax, p.cur.Raw, p.cur.Pos)
+			}
+		}
+		stmt.AsSelect = sel
+		stmt.NumParam = p.maxParamIdx
+	}
+
 	return stmt, nil
 }
 
@@ -3264,6 +3355,14 @@ func exprContainsWindow(e Expr) bool {
 		}
 	case *CastExpr:
 		return exprContainsWindow(n.Expr)
+	case *ArrayExpr:
+		for _, elem := range n.Elements {
+			if exprContainsWindow(elem) {
+				return true
+			}
+		}
+	case *SubscriptExpr:
+		return exprContainsWindow(n.Target) || exprContainsWindow(n.Index)
 	case *CaseExpr:
 		if exprContainsWindow(n.Operand) || exprContainsWindow(n.Else) {
 			return true
@@ -3311,6 +3410,14 @@ func exprNeedsExtended(e Expr) bool {
 		}
 	case *CastExpr:
 		return exprNeedsExtended(n.Expr)
+	case *ArrayExpr:
+		for _, elem := range n.Elements {
+			if exprNeedsExtended(elem) {
+				return true
+			}
+		}
+	case *SubscriptExpr:
+		return exprNeedsExtended(n.Target) || exprNeedsExtended(n.Index)
 	case *CaseExpr:
 		if exprNeedsExtended(n.Operand) || exprNeedsExtended(n.Else) {
 			return true

@@ -2042,6 +2042,16 @@ func exprRefsOuterWithAliases(e Expr, outer *outerScope, innerAliases, innerCols
 		return false
 	case *CastExpr:
 		return exprRefsOuterWithAliases(n.Expr, outer, innerAliases, innerCols, localAliases, mgr, ctes)
+	case *ArrayExpr:
+		for _, elem := range n.Elements {
+			if exprRefsOuterWithAliases(elem, outer, innerAliases, innerCols, localAliases, mgr, ctes) {
+				return true
+			}
+		}
+		return false
+	case *SubscriptExpr:
+		return exprRefsOuterWithAliases(n.Target, outer, innerAliases, innerCols, localAliases, mgr, ctes) ||
+			exprRefsOuterWithAliases(n.Index, outer, innerAliases, innerCols, localAliases, mgr, ctes)
 	case *CaseExpr:
 		if exprRefsOuterWithAliases(n.Operand, outer, innerAliases, innerCols, localAliases, mgr, ctes) ||
 			exprRefsOuterWithAliases(n.Else, outer, innerAliases, innerCols, localAliases, mgr, ctes) {
@@ -2346,6 +2356,16 @@ func exprRefsInner(e Expr, innerAliases, innerCols map[string]bool, outer *outer
 		return false
 	case *CastExpr:
 		return exprRefsInner(n.Expr, innerAliases, innerCols, outer)
+	case *ArrayExpr:
+		for _, elem := range n.Elements {
+			if exprRefsInner(elem, innerAliases, innerCols, outer) {
+				return true
+			}
+		}
+		return false
+	case *SubscriptExpr:
+		return exprRefsInner(n.Target, innerAliases, innerCols, outer) ||
+			exprRefsInner(n.Index, innerAliases, innerCols, outer)
 	case *CaseExpr:
 		if exprRefsInner(n.Operand, innerAliases, innerCols, outer) || exprRefsInner(n.Else, innerAliases, innerCols, outer) {
 			return true
@@ -2721,6 +2741,38 @@ func (ec *extendedExecCtx) resolveSubqueriesInExpr(e Expr, outer *outerScope, ou
 		}
 		return &CastExpr{Expr: ch, TargetType: n.TargetType}, nil
 
+	case *ArrayExpr:
+		elems := make([]Expr, len(n.Elements))
+		changed := false
+		for i, elem := range n.Elements {
+			re, err := ec.resolveSubqueriesInExpr(elem, outer, outerTbl)
+			if err != nil {
+				return nil, err
+			}
+			elems[i] = re
+			if re != elem {
+				changed = true
+			}
+		}
+		if !changed {
+			return n, nil
+		}
+		return &ArrayExpr{Elements: elems}, nil
+
+	case *SubscriptExpr:
+		t, err := ec.resolveSubqueriesInExpr(n.Target, outer, outerTbl)
+		if err != nil {
+			return nil, err
+		}
+		idx, err := ec.resolveSubqueriesInExpr(n.Index, outer, outerTbl)
+		if err != nil {
+			return nil, err
+		}
+		if t == n.Target && idx == n.Index {
+			return n, nil
+		}
+		return &SubscriptExpr{Target: t, Index: idx}, nil
+
 	case *CaseExpr:
 		op, err := ec.resolveSubqueriesInExpr(n.Operand, outer, outerTbl)
 		if err != nil {
@@ -3093,6 +3145,14 @@ func containsNonWindowAggregate(e Expr) bool {
 		return containsNonWindowAggregate(n.Child) || containsNonWindowAggregate(n.Pattern)
 	case *CastExpr:
 		return containsNonWindowAggregate(n.Expr)
+	case *ArrayExpr:
+		for _, elem := range n.Elements {
+			if containsNonWindowAggregate(elem) {
+				return true
+			}
+		}
+	case *SubscriptExpr:
+		return containsNonWindowAggregate(n.Target) || containsNonWindowAggregate(n.Index)
 	case *CaseExpr:
 		if containsNonWindowAggregate(n.Operand) || containsNonWindowAggregate(n.Else) {
 			return true
@@ -3410,6 +3470,28 @@ func (ec *extendedExecCtx) execMemGroupBy(
 				return nil, err
 			}
 			return &CastExpr{Expr: ch, TargetType: n.TargetType}, nil
+
+		case *ArrayExpr:
+			elems := make([]Expr, len(n.Elements))
+			for i, elem := range n.Elements {
+				re, err := rewriteAggExpr(elem, resolveAliases)
+				if err != nil {
+					return nil, err
+				}
+				elems[i] = re
+			}
+			return &ArrayExpr{Elements: elems}, nil
+
+		case *SubscriptExpr:
+			t, err := rewriteAggExpr(n.Target, resolveAliases)
+			if err != nil {
+				return nil, err
+			}
+			idx, err := rewriteAggExpr(n.Index, resolveAliases)
+			if err != nil {
+				return nil, err
+			}
+			return &SubscriptExpr{Target: t, Index: idx}, nil
 
 		case *CaseExpr:
 			op, err := rewriteAggExpr(n.Operand, resolveAliases)
@@ -3769,6 +3851,15 @@ func exprHasCustomNode(e Expr) bool {
 		return false
 	case *CastExpr:
 		return exprHasCustomNode(n.Expr)
+	case *ArrayExpr:
+		for _, elem := range n.Elements {
+			if exprHasCustomNode(elem) {
+				return true
+			}
+		}
+		return false
+	case *SubscriptExpr:
+		return exprHasCustomNode(n.Target) || exprHasCustomNode(n.Index)
 	case *BetweenExpr:
 		return exprHasCustomNode(n.Child) || exprHasCustomNode(n.Low) || exprHasCustomNode(n.High)
 	case *InExpr:
@@ -4166,6 +4257,26 @@ func liftAndCompileCustomMemExpr(e Expr, tbl *memTable, params []ParamValue) (fu
 			cp := *x
 			cp.Expr = ch
 			return &cp, nil
+		case *ArrayExpr:
+			elems := make([]Expr, len(x.Elements))
+			for i, elem := range x.Elements {
+				ne, err := walk(elem)
+				if err != nil {
+					return nil, err
+				}
+				elems[i] = ne
+			}
+			return &ArrayExpr{Elements: elems}, nil
+		case *SubscriptExpr:
+			t, err := walk(x.Target)
+			if err != nil {
+				return nil, err
+			}
+			idx, err := walk(x.Index)
+			if err != nil {
+				return nil, err
+			}
+			return &SubscriptExpr{Target: t, Index: idx}, nil
 		case *BetweenExpr:
 			ch, err := walk(x.Child)
 			if err != nil {
@@ -4437,6 +4548,48 @@ func lowerExprForMem(e Expr, tbl *memTable, params []ParamValue) (*query.Expr, e
 			return nil, err
 		}
 		return lowerSQLCastExpr(n.Expr, ch, n.TargetType)
+	case *ArrayExpr:
+		args := make([]*query.Expr, len(n.Elements))
+		allLit := true
+		for i, elem := range n.Elements {
+			le, err := lowerExprForMem(elem, tbl, params)
+			if err != nil {
+				return nil, err
+			}
+			if le == nil || le.Kind != query.ExprLiteral {
+				allLit = false
+			}
+			args[i] = le
+		}
+		if allLit {
+			vals := make([]query.Value, len(args))
+			for i, a := range args {
+				if a.Lit.Kind == query.KindMissing {
+					vals[i] = query.NullValue()
+				} else {
+					vals[i] = a.Lit
+				}
+			}
+			return query.Lit(query.ArrayValue(vals)), nil
+		}
+		return query.Call("MAKE_ARRAY", args...), nil
+	case *SubscriptExpr:
+		target, err := lowerExprForMem(n.Target, tbl, params)
+		if err != nil {
+			return nil, err
+		}
+		idx, err := lowerExprForMem(n.Index, tbl, params)
+		if err != nil {
+			return nil, err
+		}
+		if target != nil && target.Kind == query.ExprLiteral && idx != nil && idx.Kind == query.ExprLiteral {
+			v, err := query.EvalArraySubscript(target.Lit, idx.Lit)
+			if err != nil {
+				return nil, err
+			}
+			return query.Lit(v), nil
+		}
+		return query.Call("ARRAY_SUBSCRIPT", target, idx), nil
 	case *CaseExpr:
 		var args []*query.Expr
 		var opExpr *query.Expr
@@ -4571,6 +4724,29 @@ func evalStaticParamExpr(e Expr, params []ParamValue) (query.Value, error) {
 			return query.Value{}, err
 		}
 		return evalSQLCastValue(v, normTarget)
+	case *ArrayExpr:
+		vals := make([]query.Value, len(n.Elements))
+		for i, elem := range n.Elements {
+			v, err := evalStaticParamExpr(elem, params)
+			if err != nil {
+				return query.Value{}, err
+			}
+			if v.Kind == query.KindMissing {
+				v = query.NullValue()
+			}
+			vals[i] = v
+		}
+		return query.ArrayValue(vals), nil
+	case *SubscriptExpr:
+		arr, err := evalStaticParamExpr(n.Target, params)
+		if err != nil {
+			return query.Value{}, err
+		}
+		idx, err := evalStaticParamExpr(n.Index, params)
+		if err != nil {
+			return query.Value{}, err
+		}
+		return query.EvalArraySubscript(arr, idx)
 	case *UnaryExpr:
 		v, err := evalStaticParamExpr(n.Child, params)
 		if err != nil {

@@ -2591,6 +2591,15 @@ func exprHasSubquery(e Expr) bool {
 		return false
 	case *CastExpr:
 		return exprHasSubquery(n.Expr)
+	case *ArrayExpr:
+		for _, elem := range n.Elements {
+			if exprHasSubquery(elem) {
+				return true
+			}
+		}
+		return false
+	case *SubscriptExpr:
+		return exprHasSubquery(n.Target) || exprHasSubquery(n.Index)
 	case *CaseExpr:
 		if exprHasSubquery(n.Operand) || exprHasSubquery(n.Else) {
 			return true

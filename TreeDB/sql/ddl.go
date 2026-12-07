@@ -526,10 +526,18 @@ func ExecCreateTable(ctx context.Context, mgr *collections.CollectionManager, st
 	if stmt != nil && stmt.Temporary {
 		return fmt.Errorf("%w: CREATE TEMP TABLE requires a session-backed database/sql connection rather than ExecCreateTable", ErrUnsupportedSQL)
 	}
+	if stmt != nil && stmt.AsSelect != nil {
+		_, err := execCreateTableAsSelect(ctx, mgr, stmt, nil, collections.DocumentFormatJSON, query.QueryOptions{}, nil)
+		return err
+	}
 	return execCreateTable(ctx, mgr, stmt, nil)
 }
 
 func execCreateTable(ctx context.Context, mgr *collections.CollectionManager, stmt *CreateTableStmt, tempOwnerOut *uint64) error {
+	return execCreateTableWithCreated(ctx, mgr, stmt, tempOwnerOut, nil)
+}
+
+func execCreateTableWithCreated(ctx context.Context, mgr *collections.CollectionManager, stmt *CreateTableStmt, tempOwnerOut *uint64, createdOut *bool) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -1105,7 +1113,198 @@ func execCreateTable(ctx context.Context, mgr *collections.CollectionManager, st
 		delete(tempTableOwners, key)
 	}
 	tempTableOwnerMu.Unlock()
+	if createdOut != nil {
+		*createdOut = true
+	}
 	return nil
+}
+
+func execCreateTableAsSelect(
+	ctx context.Context,
+	mgr *collections.CollectionManager,
+	stmt *CreateTableStmt,
+	params []ParamValue,
+	defaultFormat collections.DocumentFormat,
+	qOpts query.QueryOptions,
+	tempOwnerOut *uint64,
+) (int64, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	if mgr == nil {
+		return 0, errors.New("treedb/sql: nil CollectionManager")
+	}
+	if stmt == nil || stmt.AsSelect == nil {
+		return 0, fmt.Errorf("%w: nil CREATE TABLE AS SELECT statement", ErrSyntax)
+	}
+	if err := collections.ValidateCollectionName(stmt.Name); err != nil {
+		return 0, err
+	}
+	if stmt.Name == reservedViewsCollection {
+		return 0, fmt.Errorf("treedb/sql: table name %q is reserved for internal SQL views", stmt.Name)
+	}
+	if stmt.AsSelect.Explain {
+		return 0, fmt.Errorf("%w: EXPLAIN is not allowed in CREATE TABLE ... AS SELECT", ErrUnsupportedSQL)
+	}
+	if _, isView, err := lookupView(ctx, mgr, stmt.Name); err != nil {
+		return 0, err
+	} else if isView {
+		return 0, fmt.Errorf("treedb/sql: cannot create table %q: a view with the same name already exists", stmt.Name)
+	}
+	if stmt.IfNotExists {
+		exists, err := tableExists(mgr, stmt.Name)
+		if err != nil {
+			return 0, err
+		}
+		if exists {
+			return 0, nil
+		}
+	}
+
+	cols, rows, err := materializeSelectWithCols(ctx, mgr, stmt.AsSelect, params, qOpts)
+	if err != nil {
+		return 0, err
+	}
+	colDefs, colNames, mixedTypes, err := inferCTASColumns(cols, rows, stmt.Name)
+	if err != nil {
+		return 0, err
+	}
+
+	createStmt := *stmt
+	createStmt.AsSelect = nil
+	createStmt.WithNoData = false
+	createStmt.Columns = colDefs
+	if !createStmt.HasEngine && mixedTypes {
+		createStmt.Engine = "document"
+		createStmt.HasEngine = true
+	}
+
+	var created bool
+	if err := execCreateTableWithCreated(ctx, mgr, &createStmt, tempOwnerOut, &created); err != nil {
+		return 0, err
+	}
+	if !created {
+		return 0, nil
+	}
+	if stmt.WithNoData || len(rows) == 0 {
+		return 0, nil
+	}
+
+	insStmt := &InsertStmt{
+		Table:   stmt.Name,
+		Columns: colNames,
+		Rows:    valuesToLiteralExprRows(rows),
+	}
+	n, err := execInsertWithQueryOpts(ctx, mgr, insStmt, nil, defaultFormat, qOpts)
+	if err != nil {
+		_, _ = mgr.DropCollection(stmt.Name)
+		if tempOwnerOut != nil && *tempOwnerOut != 0 {
+			key := makeTableLockKey(mgr, stmt.Name)
+			tempTableOwnerMu.Lock()
+			if tempTableOwners[key] == *tempOwnerOut {
+				delete(tempTableOwners, key)
+			}
+			tempTableOwnerMu.Unlock()
+			*tempOwnerOut = 0
+		}
+		return 0, err
+	}
+	return n, nil
+}
+
+func inferCTASColumns(cols []string, rows [][]query.Value, tableName string) ([]ColumnDef, []string, bool, error) {
+	if len(cols) == 0 {
+		return nil, nil, false, fmt.Errorf("treedb/sql: CREATE TABLE %q AS SELECT produced zero columns", tableName)
+	}
+	defs := make([]ColumnDef, len(cols))
+	names := make([]string, len(cols))
+	seen := make(map[string]struct{}, len(cols))
+	mixedTypes := false
+
+	for i, raw := range cols {
+		name := strings.TrimSpace(raw)
+		if dot := strings.LastIndexByte(name, '.'); dot >= 0 && dot+1 < len(name) {
+			name = strings.TrimSpace(name[dot+1:])
+		}
+		if name == "" || name == "_doc" || name == "_score" || strings.ContainsAny(name, ".\\\x00") {
+			for k := i + 1; ; k++ {
+				cand := fmt.Sprintf("col%d", k)
+				if _, dup := seen[cand]; !dup {
+					name = cand
+					break
+				}
+			}
+		}
+		if _, dup := seen[name]; dup {
+			return nil, nil, false, fmt.Errorf("treedb/sql: duplicate column %q in CREATE TABLE %q", name, tableName)
+		}
+		seen[name] = struct{}{}
+		names[i] = name
+
+		typeName, colMixed := inferCTASColumnType(rows, i, name)
+		if colMixed {
+			mixedTypes = true
+		}
+		defs[i] = ColumnDef{
+			Name:     name,
+			TypeName: typeName,
+			Nullable: true,
+		}
+	}
+	return defs, names, mixedTypes, nil
+}
+
+func inferCTASColumnType(rows [][]query.Value, colIdx int, colName string) (string, bool) {
+	if colName == "_id" {
+		return "TEXT", false
+	}
+	inferred := ""
+	for _, row := range rows {
+		if colIdx >= len(row) {
+			continue
+		}
+		v := row[colIdx]
+		if v.IsNullOrMissing() {
+			continue
+		}
+		var t string
+		switch v.Kind {
+		case query.KindInt64:
+			t = "BIGINT"
+		case query.KindUint64:
+			t = "UBIGINT"
+		case query.KindFloat64:
+			t = "DOUBLE"
+		case query.KindBool:
+			t = "BOOL"
+		case query.KindString, query.KindDateTime, query.KindObjectID:
+			t = "TEXT"
+		case query.KindBytes:
+			t = "BYTEA"
+		case query.KindArray, query.KindObject:
+			t = "JSON"
+		default:
+			t = "TEXT"
+		}
+		if inferred == "" {
+			inferred = t
+			continue
+		}
+		if inferred == t {
+			continue
+		}
+		// Numeric widening: BIGINT/UBIGINT/DOUBLE promote cleanly to DOUBLE.
+		if (inferred == "BIGINT" || inferred == "UBIGINT" || inferred == "DOUBLE") &&
+			(t == "BIGINT" || t == "UBIGINT" || t == "DOUBLE") {
+			inferred = "DOUBLE"
+			continue
+		}
+		return "TEXT", true
+	}
+	if inferred == "" {
+		return "TEXT", false
+	}
+	return inferred, false
 }
 
 // ExecDropTable executes a parsed DROP TABLE [IF EXISTS] statement against mgr.
