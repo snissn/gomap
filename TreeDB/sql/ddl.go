@@ -2202,6 +2202,16 @@ func inferCTASExprType(
 		case "COUNT", "LENGTH", "CHAR_LENGTH", "CHARACTER_LENGTH", "STRLEN", "OCTET_LENGTH", "BIT_LENGTH", "ARRAY_LENGTH", "STRPOS", "POSITION", "ASCII", "EXTRACT":
 			return "BIGINT"
 		case "JSON_EXTRACT":
+			bsonRequired := sourceTypes[ctasBSONSourceKey] != ""
+			for i, a := range n.Args {
+				at := inferCTASExprType(ctx, mgr, a, sourceTypes, params, cteSchemas, seenViews, errOut)
+				if i == 0 && at == ctasTypeByteaArray {
+					bsonRequired = true
+				}
+			}
+			if bsonRequired {
+				return ctasTypeByteaArray
+			}
 			return ctasTypeMixed
 		case "MAKE_ARRAY":
 			for _, a := range n.Args {
@@ -2525,8 +2535,8 @@ func inferCTASArrayElemTypeAtDepth(
 		switch inner := n.Expr.(type) {
 		case *ArrayExpr:
 			_ = inferCTASArrayElemTypeAtDepth(ctx, mgr, inner, depth, sourceTypes, params, cteSchemas, seenViews, errOut)
-			hasNested, hasScalar := ctasArrayShapeAtDepth(inner, depth)
-			if hasNested && hasScalar {
+			hasNested, hasScalar, hasUnknown := ctasArrayShapeAtDepth(ctx, mgr, inner, depth, sourceTypes, params, cteSchemas, seenViews, errOut)
+			if hasUnknown || (hasNested && hasScalar) {
 				return mixedType
 			}
 			if hasNested {
@@ -2535,8 +2545,8 @@ func inferCTASArrayElemTypeAtDepth(
 			return scalarType
 		case *LiteralExpr:
 			if inner.Val.Kind == query.KindArray {
-				hasNested, hasScalar := ctasArrayShapeAtDepth(inner, depth)
-				if hasNested && hasScalar {
+				hasNested, hasScalar, hasUnknown := ctasArrayShapeAtDepth(ctx, mgr, inner, depth, sourceTypes, params, cteSchemas, seenViews, errOut)
+				if hasUnknown || (hasNested && hasScalar) {
 					return mixedType
 				}
 				if hasNested {
@@ -2637,9 +2647,19 @@ func evalCTASConstInt(expr Expr, params []ParamValue) (int64, bool) {
 	return 0, false
 }
 
-func ctasArrayShapeAtDepth(expr Expr, depth int) (hasNestedArray bool, hasScalar bool) {
+func ctasArrayShapeAtDepth(
+	ctx context.Context,
+	mgr *collections.CollectionManager,
+	expr Expr,
+	depth int,
+	sourceTypes map[string]string,
+	params []ParamValue,
+	cteSchemas map[string]ctasSourceSchema,
+	seenViews map[string]bool,
+	errOut *error,
+) (hasNestedArray bool, hasScalar bool, hasUnknown bool) {
 	if expr == nil || depth <= 0 {
-		return false, false
+		return false, false, false
 	}
 	switch n := expr.(type) {
 	case *ArrayExpr:
@@ -2661,17 +2681,24 @@ func ctasArrayShapeAtDepth(expr Expr, depth int) (hasNestedArray bool, hasScalar
 						hasScalar = true
 					}
 				default:
-					hasScalar = true
+					et := inferCTASExprType(ctx, mgr, elem, sourceTypes, params, cteSchemas, seenViews, errOut)
+					switch et {
+					case "BIGINT", "UBIGINT", "DOUBLE", "BOOL", "TEXT", "BYTEA":
+						hasScalar = true
+					default:
+						hasUnknown = true
+					}
 				}
 			} else {
-				hn, hs := ctasArrayShapeAtDepth(elem, depth-1)
+				hn, hs, hu := ctasArrayShapeAtDepth(ctx, mgr, elem, depth-1, sourceTypes, params, cteSchemas, seenViews, errOut)
 				hasNestedArray = hasNestedArray || hn
 				hasScalar = hasScalar || hs
+				hasUnknown = hasUnknown || hu
 			}
 		}
 	case *LiteralExpr:
 		if n.Val.Kind != query.KindArray {
-			return false, false
+			return false, false, false
 		}
 		for _, elem := range n.Val.Elems {
 			if elem.IsNullOrMissing() {
@@ -2684,13 +2711,16 @@ func ctasArrayShapeAtDepth(expr Expr, depth int) (hasNestedArray bool, hasScalar
 					hasScalar = true
 				}
 			} else {
-				hn, hs := ctasArrayShapeAtDepth(&LiteralExpr{Val: elem}, depth-1)
+				hn, hs, hu := ctasArrayShapeAtDepth(ctx, mgr, &LiteralExpr{Val: elem}, depth-1, sourceTypes, params, cteSchemas, seenViews, errOut)
 				hasNestedArray = hasNestedArray || hn
 				hasScalar = hasScalar || hs
+				hasUnknown = hasUnknown || hu
 			}
 		}
+	default:
+		hasUnknown = true
 	}
-	return hasNestedArray, hasScalar
+	return hasNestedArray, hasScalar, hasUnknown
 }
 
 // ExecDropTable executes a parsed DROP TABLE [IF EXISTS] statement against mgr.

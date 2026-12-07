@@ -1405,4 +1405,57 @@ func TestCreateTableAsSelect(t *testing.T) {
 			t.Fatalf("bson_jpath_cp n = %T(%v), want []byte(deadbeef)", binVal, binVal)
 		}
 	})
+
+	t.Run("round28_codex_regressions", func(t *testing.T) {
+		// 4824858500: JSON_EXTRACT over BSON source preserves BSON binary values.
+		if _, err := db.Exec(`CREATE TABLE bson_jext_src ENGINE = document WITH (document_format = 'bson')`); err != nil {
+			t.Fatalf("CREATE TABLE bson_jext_src: %v", err)
+		}
+		rawDoc, err := bson.Marshal(bson.M{
+			"payload": bson.M{
+				"bin": []byte{0xde, 0xad, 0xbe, 0xef},
+			},
+		})
+		if err != nil {
+			t.Fatalf("bson.Marshal: %v", err)
+		}
+		if _, err := db.Exec(`INSERT INTO bson_jext_src (_id, _doc) VALUES ('e1', $1)`, rawDoc); err != nil {
+			t.Fatalf("INSERT bson_jext_src: %v", err)
+		}
+		if _, err := db.Exec(`CREATE TABLE bson_jext_cp AS SELECT JSON_EXTRACT(payload, 'bin') AS n FROM bson_jext_src WITH NO DATA`); err != nil {
+			t.Fatalf("CTAS JSON_EXTRACT(payload, 'bin') WITH NO DATA: %v", err)
+		}
+		if _, err := db.Exec(`INSERT INTO bson_jext_cp SELECT JSON_EXTRACT(payload, 'bin') FROM bson_jext_src`); err != nil {
+			t.Fatalf("INSERT JSON_EXTRACT(payload, 'bin'): %v", err)
+		}
+		var binVal any
+		if err := db.QueryRow(`SELECT n FROM bson_jext_cp`).Scan(&binVal); err != nil {
+			t.Fatalf("SELECT n FROM bson_jext_cp: %v", err)
+		}
+		binBytes, ok := binVal.([]byte)
+		if !ok || !bytes.Equal(binBytes, []byte{0xde, 0xad, 0xbe, 0xef}) {
+			t.Fatalf("bson_jext_cp n = %T(%v), want []byte(deadbeef)", binVal, binVal)
+		}
+
+		// 4824858507: ARRAY[arr]::int[] with dynamic JSON column arr preserves array shape.
+		if _, err := db.Exec(`CREATE TABLE dyn_arr_src (arr JSON)`); err != nil {
+			t.Fatalf("CREATE TABLE dyn_arr_src: %v", err)
+		}
+		if _, err := db.Exec(`INSERT INTO dyn_arr_src (arr) VALUES (ARRAY[1, 2])`); err != nil {
+			t.Fatalf("INSERT dyn_arr_src: %v", err)
+		}
+		if _, err := db.Exec(`CREATE TABLE dyn_arr_cp AS SELECT (ARRAY[arr]::int[])[1] AS n FROM dyn_arr_src WITH NO DATA`); err != nil {
+			t.Fatalf("CTAS (ARRAY[arr]::int[])[1] WITH NO DATA: %v", err)
+		}
+		if _, err := db.Exec(`INSERT INTO dyn_arr_cp SELECT (ARRAY[arr]::int[])[1] FROM dyn_arr_src`); err != nil {
+			t.Fatalf("INSERT (ARRAY[arr]::int[])[1]: %v", err)
+		}
+		var arrStr string
+		if err := db.QueryRow(`SELECT n FROM dyn_arr_cp`).Scan(&arrStr); err != nil {
+			t.Fatalf("SELECT n FROM dyn_arr_cp: %v", err)
+		}
+		if arrStr != "[1,2]" {
+			t.Fatalf("dyn_arr_cp n = %q, want [1,2]", arrStr)
+		}
+	})
 }
