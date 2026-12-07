@@ -3404,12 +3404,21 @@ func TestPGWire_DirectStreamSelectTextBinaryAndSchemaChange(t *testing.T) {
 		t.Fatalf("binary row 2 = (%x, %q), want (3, ef)", b2[0], b2[2])
 	}
 
-	// Schema change after Parse must fall back and report cached-plan type mismatch.
+	// Schema change after Parse must fall back and report cached-plan type mismatch
+	// for both unaliased and aliased columns (including binary result format).
+	c.writeParse("sel_alias", "SELECT bucket AS b FROM ds_t WHERE id = 1", nil)
+	c.writeSync()
+	expectMsg(t, c, respParseComplete)
+	expectReady(t, c, 'I')
+
 	if res := c.simpleQuery(`DROP TABLE ds_t`); res.err != nil {
 		t.Fatalf("DROP TABLE: %v", res.err)
 	}
 	if res := c.simpleQuery(`CREATE TABLE ds_t (id bigint NOT NULL PRIMARY KEY, bucket text NOT NULL, payload bytea NOT NULL) ENGINE = row`); res.err != nil {
 		t.Fatalf("re-CREATE TABLE: %v", res.err)
+	}
+	if res := c.simpleQuery(`INSERT INTO ds_t (id, bucket, payload) VALUES (1, 'hello', 'eHg=')`); res.err != nil {
+		t.Fatalf("re-INSERT: %v", res.err)
 	}
 	c.writeBind("", "sel_rng", []int16{FormatText, FormatText}, [][]byte{[]byte("1"), []byte("3")}, nil)
 	c.writeExecute("", 0)
@@ -3418,6 +3427,16 @@ func TestPGWire_DirectStreamSelectTextBinaryAndSchemaChange(t *testing.T) {
 	typ, _, err := c.readMsg()
 	if err != nil || typ != 'E' {
 		t.Fatalf("expected ErrorResponse after schema change, got %q err=%v", typ, err)
+	}
+	expectReady(t, c, 'I')
+
+	c.writeBind("", "sel_alias", nil, nil, []int16{FormatBinary})
+	c.writeExecute("", 0)
+	c.writeSync()
+	expectMsg(t, c, respBindComplete)
+	typ, _, err = c.readMsg()
+	if err != nil || typ != 'E' {
+		t.Fatalf("expected ErrorResponse after aliased column schema change, got %q err=%v", typ, err)
 	}
 	expectReady(t, c, 'I')
 }
