@@ -136,6 +136,9 @@ type columnHNSWSearchPackPreparedView struct {
 	closeOnce      sync.Once
 	closeErr       error
 	closed         atomic.Bool
+
+	docIDIndexOnce sync.Once
+	docIDIndex     *columnHNSWSearchPackDocIDIndex
 }
 
 func (c *Collection) openColumnHNSWSearchPackPreparedViewForReader(collection string, cfg ColumnStoreConfig, def VectorIndexDefinition, graph columnVectorGraphManifestSnapshot, state columnVectorIndexStateSnapshot) (*columnHNSWSearchPackPreparedView, columnHNSWSearchPackPreparedStatus, uint64, error) {

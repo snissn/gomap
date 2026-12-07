@@ -1,0 +1,235 @@
+package collections
+
+import (
+	"context"
+	"fmt"
+	"math"
+	"math/rand"
+	"slices"
+	"sync"
+	"testing"
+)
+
+func TestColumnHNSWSearchPackDocIDIndexEdgeCases(t *testing.T) {
+	// Build a synthetic pack with unsorted docIDs, including a duplicate docID
+	// ("dup-id") at two ordinals, and test both single-chunk and multi-chunk views.
+	rawIDs := []string{"doc-003", "doc-001", "dup-id", "doc-004", "dup-id", "doc-002"}
+	var idBytes []byte
+	offsets := make([]uint64, len(rawIDs)+1)
+	for i, s := range rawIDs {
+		offsets[i] = uint64(len(idBytes))
+		idBytes = append(idBytes, s...)
+	}
+	offsets[len(rawIDs)] = uint64(len(idBytes))
+
+	makeSingleChunkPack := func() *columnHNSWSearchPackPreparedView {
+		return &columnHNSWSearchPackPreparedView{
+			Header:                 columnHNSWSearchPackHeader{Rows: len(rawIDs)},
+			DocumentIDOffsets:      offsets,
+			DocumentIDBytes:        idBytes,
+			documentIDOffsetChunks: newColumnHNSWSearchPackPreparedChunks([][]uint64{offsets}),
+			documentIDByteChunks:   newColumnHNSWSearchPackPreparedChunks([][]byte{idBytes}),
+		}
+	}
+
+	makeMultiChunkPack := func() *columnHNSWSearchPackPreparedView {
+		// Split offsets into two chunks to force the non-single-chunk path.
+		split := 3
+		off1 := append([]uint64(nil), offsets[:split]...)
+		off2 := append([]uint64(nil), offsets[split:]...)
+		return &columnHNSWSearchPackPreparedView{
+			Header:                 columnHNSWSearchPackHeader{Rows: len(rawIDs)},
+			documentIDOffsetChunks: newColumnHNSWSearchPackPreparedChunks([][]uint64{off1, off2}),
+			documentIDByteChunks:   newColumnHNSWSearchPackPreparedChunks([][]byte{idBytes}),
+		}
+	}
+
+	for _, tc := range []struct {
+		name string
+		pack *columnHNSWSearchPackPreparedView
+	}{
+		{"single_chunk", makeSingleChunkPack()},
+		{"multi_chunk", makeMultiChunkPack()},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			idx := tc.pack.getDocIDIndex()
+			if idx == nil || !idx.hasDuplicates {
+				t.Fatalf("expected hasDuplicates=true, got idx=%+v", idx)
+			}
+
+			// Unsorted allowIDs with duplicates and missing IDs.
+			allow := [][]byte{
+				[]byte("doc-004"),
+				[]byte("missing-1"),
+				[]byte("dup-id"),
+				[]byte("doc-001"),
+				[]byte("dup-id"), // duplicate in allowIDs
+				[]byte("doc-004"),
+				[]byte("missing-2"),
+			}
+			// Tombstone ordinal 2 (first "dup-id") and exclude "doc-001".
+			tombstones := []uint64{1 << 2}
+			excluded := map[string]struct{}{"doc-001": {}}
+
+			ords, bits := tc.pack.resolveDocIDsInto(allow, tombstones, excluded, nil, nil)
+			slices.Sort(ords)
+			want := []uint32{3, 4} // ord 3 ("doc-004") and ord 4 (second "dup-id")
+			if !slices.Equal(ords, want) {
+				t.Fatalf("ordinals=%v want %v", ords, want)
+			}
+			for ord := 0; ord < len(rawIDs); ord++ {
+				gotBit := onlineBitsetContains(bits, ord)
+				wantBit := ord == 3 || ord == 4
+				if gotBit != wantBit {
+					t.Fatalf("bitmap[%d]=%v want %v", ord, gotBit, wantBit)
+				}
+			}
+		})
+	}
+}
+
+func TestSearchVectorIndexFilteredConcurrentPooledScratchIsolation(t *testing.T) {
+	ctx := context.Background()
+	const (
+		totalRows = 400
+		dims      = 32
+		topK      = 10
+	)
+	rng := rand.New(rand.NewSource(9001))
+	vecs := make([][]float32, totalRows)
+	ids := make([][]byte, totalRows)
+	docs := make([][]byte, totalRows)
+	for i := 0; i < totalRows; i++ {
+		v := make([]float32, dims)
+		var norm2 float64
+		for d := 0; d < dims; d++ {
+			val := float32(rng.NormFloat64())
+			v[d] = val
+			norm2 += float64(val) * float64(val)
+		}
+		inv := float32(1.0 / math.Sqrt(norm2))
+		for d := 0; d < dims; d++ {
+			v[d] *= inv
+		}
+		vecs[i] = v
+		ids[i] = []byte(fmt.Sprintf("doc-%05d", i))
+		docs[i] = encodeFilteredVectorTestDoc(t, DocumentFormatJSON, string(ids[i]), fmt.Sprintf("b%d", i%8), i, "body", v)
+	}
+
+	def := VectorIndexDefinition{
+		Name:           "emb_idx",
+		Field:          "embedding",
+		Dimensions:     dims,
+		Metric:         VectorMetricCosine,
+		M:              16,
+		EfConstruction: 64,
+		EfSearch:       64,
+		Encoding:       VectorIndexEncodingFloat32,
+		Strategy:       VectorIndexStrategyColumnGraph,
+		QuantizedIndexes: []QuantizedVectorIndexDefinition{
+			{Name: "scalar_u8", Codec: QuantizedVectorCodecScalarU8, Version: 1},
+		},
+	}
+	_, d, col, def := openColumnGraphRebuildTestCollectionWithDefV2A(t, t.TempDir(), def, nil)
+	defer func() {
+		_ = col.manager.Close()
+		_ = d.Close()
+	}()
+	if _, err := col.InsertBatch(ids, docs); err != nil {
+		t.Fatalf("InsertBatch: %v", err)
+	}
+	if _, err := col.RebuildVectorIndex(def.Name); err != nil {
+		t.Fatalf("RebuildVectorIndex: %v", err)
+	}
+
+	// Force lower exact threshold so concurrent goroutines exercise both
+	// ExactBitmap and BitmapGatedHNSW routes simultaneously through the shared pool.
+	prevThresh := filteredVectorExactBitmapThresholdForTest
+	filteredVectorExactBitmapThresholdForTest = 40
+	t.Cleanup(func() { filteredVectorExactBitmapThresholdForTest = prevThresh })
+
+	// Create 8 disjoint bucket allow-sets (50 docs each) + 8 small subsets (20 docs each),
+	// intentionally passing unsorted/duplicated IDs on half of them.
+	type workerCase struct {
+		allowSet SortedDocIDSet
+		allowed  map[string]struct{}
+		query    []float32
+	}
+	cases := make([]workerCase, 16)
+	for w := 0; w < 16; w++ {
+		bucket := w % 8
+		small := w >= 8
+		var subset [][]byte
+		allowed := make(map[string]struct{})
+		for i := 0; i < totalRows; i++ {
+			if i%8 != bucket {
+				continue
+			}
+			if small && len(subset) >= 20 {
+				break
+			}
+			subset = append(subset, ids[i])
+			allowed[string(ids[i])] = struct{}{}
+		}
+		var set SortedDocIDSet
+		if w%2 == 0 {
+			set = NewSortedDocIDSet(subset)
+		} else {
+			// Unsorted + duplicated IDs directly in SortedDocIDSet.IDs.
+			unsorted := make([][]byte, 0, len(subset)+2)
+			for i := len(subset) - 1; i >= 0; i-- {
+				unsorted = append(unsorted, subset[i])
+			}
+			unsorted = append(unsorted, subset[0], []byte("nonexistent-doc"))
+			set = SortedDocIDSet{IDs: unsorted}
+		}
+		cases[w] = workerCase{allowSet: set, allowed: allowed, query: vecs[(w*17)%totalRows]}
+	}
+
+	var wg sync.WaitGroup
+	errCh := make(chan error, 16)
+	for w := 0; w < 16; w++ {
+		tc := cases[w]
+		wg.Add(1)
+		go func(worker int) {
+			defer wg.Done()
+			for iter := 0; iter < 40; iter++ {
+				resp, err := col.SearchVectorIndexFiltered(ctx, VectorIndexSearchOptions{
+					IndexName:                 def.Name,
+					Query:                     tc.query,
+					TopK:                      topK,
+					EfSearch:                  64,
+					QueryMode:                 VectorIndexQueryModeQuantizedRerank,
+					QuantizedIndexName:        "scalar_u8",
+					QuantizedRerankCandidates: 32,
+				}, tc.allowSet)
+				if err != nil {
+					errCh <- fmt.Errorf("worker %d iter %d: %w", worker, iter, err)
+					return
+				}
+				if len(resp.Results) != topK {
+					errCh <- fmt.Errorf("worker %d iter %d: len=%d want %d", worker, iter, len(resp.Results), topK)
+					return
+				}
+				seen := make(map[string]struct{}, len(resp.Results))
+				for _, r := range resp.Results {
+					id := string(r.ID)
+					if _, ok := tc.allowed[id]; !ok {
+						errCh <- fmt.Errorf("worker %d iter %d: leaked disallowed doc %q", worker, iter, id)
+						return
+					}
+					if _, dup := seen[id]; dup {
+						errCh <- fmt.Errorf("worker %d iter %d: duplicate doc %q", worker, iter, id)
+						return
+					}
+					seen[id] = struct{}{}
+				}
+			}
+		}(w)
+	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatal(err)
+	}
+}
