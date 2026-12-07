@@ -493,7 +493,7 @@ func (idx *columnGraphHNSWBuilder) bindFixedConstructionRowsLocked(rows []float3
 }
 
 func (idx *columnGraphHNSWBuilder) canPlanFrozenPrefixBatchLocked(documentIDs [][]byte) bool {
-	if (idx.mutationObserver == nil && !idx.parallelReciprocalLinks) || idx.encoding != VectorIndexEncodingFloat32 || idx.metric != VectorMetricCosine || len(documentIDs) < 2 || idx.m < len(documentIDs) || idx.constructionTrace != nil || idx.layer0ConstructionPolicy != nil || idx.qualityPostfillCandidates != nil {
+	if (idx.mutationObserver == nil && !idx.parallelReciprocalLinks) || idx.encoding != VectorIndexEncodingFloat32 || (idx.metric != VectorMetricCosine && idx.metric != VectorMetricL2 && idx.metric != VectorMetricInnerProduct) || len(documentIDs) < 2 || idx.m < len(documentIDs) || idx.constructionTrace != nil || idx.layer0ConstructionPolicy != nil || idx.qualityPostfillCandidates != nil {
 		return false
 	}
 	for i, documentID := range documentIDs {
@@ -1460,19 +1460,25 @@ func (idx *columnGraphHNSWBuilder) planFrozenPrefixInsertWithScratchLocked(ctx c
 	}
 	plan := vectorIndexFrozenPrefixInsert{documentID: documentID, vector: vector, level: idx.levelForDocumentID(documentID)}
 	norm := vectorNormSquared(vector)
-	prepared, err := prepareFloat32CosineQuery(vector, norm)
-	if err != nil {
-		return plan, err
+	var prepared preparedFloat32CosineQuery
+	var preparedPtr *preparedFloat32CosineQuery
+	if idx.metric == VectorMetricCosine {
+		var err error
+		prepared, err = prepareFloat32CosineQuery(vector, norm)
+		if err != nil {
+			return plan, err
+		}
+		preparedPtr = &prepared
 	}
 	for layer := maxLevel; layer > plan.level; layer-- {
 		if err := ctx.Err(); err != nil {
 			return plan, err
 		}
 		if observer == nil {
-			entry = idx.greedyNearestAtLayerLocked(vector, norm, &prepared, entry, layer)
+			entry = idx.greedyNearestAtLayerLocked(vector, norm, preparedPtr, entry, layer)
 		} else {
 			context := &vectorIndexConstructionDecisionContextV1{observer: observer, phase: vectorIndexConstructionDecisionPlanning, source: sourceNodeID, layer: layer, dimensions: idx.dimensions}
-			entry = idx.greedyNearestAtLayerObservedLocked(vector, norm, &prepared, entry, layer, context)
+			entry = idx.greedyNearestAtLayerObservedLocked(vector, norm, preparedPtr, entry, layer, context)
 		}
 	}
 	if scratch == nil {
@@ -1484,30 +1490,30 @@ func (idx *columnGraphHNSWBuilder) planFrozenPrefixInsertWithScratchLocked(ctx c
 	plan.neighbors = make([][]int, minInt(plan.level, maxLevel)+1)
 	for layer := len(plan.neighbors) - 1; layer >= 0; layer-- {
 		if observer == nil {
-			candidates := idx.searchLayerWithScratchLocked(vector, norm, &prepared, entry, idx.efConstruction, layer, scratch)
+			candidates := idx.searchLayerWithScratchLocked(vector, norm, preparedPtr, entry, idx.efConstruction, layer, scratch)
 			if err := scratch.finalContextErr(); err != nil {
 				return plan, err
 			}
 			if layer == 0 {
-				candidates = idx.admitRedundantConstructionNeighborhoodLocked(vector, norm, &prepared, candidates, sourceNodeID, -1, scratch, nil)
+				candidates = idx.admitRedundantConstructionNeighborhoodLocked(vector, norm, preparedPtr, candidates, sourceNodeID, -1, scratch, nil)
 				if err := scratch.finalContextErr(); err != nil {
 					return plan, err
 				}
 			}
-			plan.neighbors[layer] = idx.selectLayerNeighborsLocked(vector, norm, &prepared, candidates, layer, idx.maxNeighborsForLayer(layer), sourceNodeID)
+			plan.neighbors[layer] = idx.selectLayerNeighborsLocked(vector, norm, preparedPtr, candidates, layer, idx.maxNeighborsForLayer(layer), sourceNodeID)
 		} else {
 			context := &vectorIndexConstructionDecisionContextV1{observer: observer, phase: vectorIndexConstructionDecisionPlanning, source: sourceNodeID, layer: layer, dimensions: idx.dimensions}
-			candidates := idx.searchLayerWithScratchObservedLocked(vector, norm, &prepared, entry, idx.efConstruction, layer, scratch, context)
+			candidates := idx.searchLayerWithScratchObservedLocked(vector, norm, preparedPtr, entry, idx.efConstruction, layer, scratch, context)
 			if err := scratch.finalContextErr(); err != nil {
 				return plan, err
 			}
 			if layer == 0 {
-				candidates = idx.admitRedundantConstructionNeighborhoodLocked(vector, norm, &prepared, candidates, sourceNodeID, -1, scratch, context)
+				candidates = idx.admitRedundantConstructionNeighborhoodLocked(vector, norm, preparedPtr, candidates, sourceNodeID, -1, scratch, context)
 				if err := scratch.finalContextErr(); err != nil {
 					return plan, err
 				}
 			}
-			plan.neighbors[layer] = idx.selectLayerNeighborsObservedLocked(vector, norm, &prepared, candidates, layer, idx.maxNeighborsForLayer(layer), sourceNodeID, context)
+			plan.neighbors[layer] = idx.selectLayerNeighborsObservedLocked(vector, norm, preparedPtr, candidates, layer, idx.maxNeighborsForLayer(layer), sourceNodeID, context)
 		}
 		if len(plan.neighbors[layer]) > 0 {
 			entry = plan.neighbors[layer][0]
@@ -1786,17 +1792,6 @@ func (idx *columnGraphHNSWBuilder) selectConstructionDiverseCandidatesLocked(can
 		}
 		return candidates, len(candidates), 0, diversity, nil
 	}
-	if idx.metric == VectorMetricInnerProduct && !redundant {
-		recordDecision(candidates[:limit])
-		if !includeOrigins {
-			return candidates[:limit], limit, 0, nil, nil
-		}
-		diversity := make(map[int]bool, limit)
-		for _, candidate := range candidates[:limit] {
-			diversity[candidate.nodeID] = true
-		}
-		return candidates[:limit], limit, 0, diversity, nil
-	}
 	var selectedStack [128]vectorIndexCandidate
 	selected := selectedStack[:0]
 	if limit > len(selectedStack) {
@@ -1822,7 +1817,7 @@ func (idx *columnGraphHNSWBuilder) selectConstructionDiverseCandidatesLocked(can
 				}
 			}
 		}
-		if !identical && (idx.metric == VectorMetricInnerProduct || idx.vectorIndexCandidateIsDiverseWithFrozenPrefixScratchObservedLocked(candidate, selected, dotScratch, context)) {
+		if !identical && idx.vectorIndexCandidateIsDiverseWithFrozenPrefixScratchObservedLocked(candidate, selected, dotScratch, context) {
 			orderedHash = vectorIndexConstructionDecisionHashV1(orderedHash, uint64(candidate.nodeID+1)<<1|1)
 			selected = append(selected, candidate)
 		} else {
