@@ -300,8 +300,9 @@ func TestStandaloneNativeDictionaryCachePolicy(t *testing.T) {
 	t.Setenv(backenddb.LeafPageReadCacheEntriesEnvKey, "128")
 	t.Setenv("TREEDB_VLOG_GENERATION_LEAF_SEGMENT_TARGET_BYTES", "8388608")
 	// Keep the legacy external catalog for the late SYSTEM append and manifest
-	// coverage check below. The tested collection explicitly uses BSON.
-	opts := StandaloneOptions{Dir: t.TempDir(), Profile: treedb.ProfileCommandWALRelaxed,
+	// coverage check below (command_wal_durable keeps FreshSystemPagerLeaves=false).
+	// The tested collection explicitly uses BSON.
+	opts := StandaloneOptions{Dir: t.TempDir(), Profile: treedb.ProfileCommandWALDurable,
 		DefaultCollectionOptions: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatJSON}}
 	s, err := OpenStandaloneServer(opts)
 	if err != nil {
