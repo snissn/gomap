@@ -1323,7 +1323,8 @@ func vectorPartitionDomainSectionChunkRangesV1(raw []byte, pack columnHNSWSearch
 		columnHNSWSearchPackSectionRowRefPartID,
 		columnHNSWSearchPackSectionRowRefRowIndex,
 		columnHNSWSearchPackSectionRowRefAppliedLSN,
-		columnHNSWSearchPackSectionDocumentIDOffsets:
+		columnHNSWSearchPackSectionDocumentIDOffsets,
+		columnHNSWSearchPackSectionDocumentIDHash:
 		unit = 8
 	case columnHNSWSearchPackSectionAdjacencyNeighbors:
 		offsetsSection, err := columnHNSWSearchPackFindSection(pack.Sections, columnHNSWSearchPackSectionAdjacencyOffsets, section.Index)

@@ -14,8 +14,14 @@ import (
 	"github.com/snissn/gomap/TreeDB/internal/mappedresource"
 )
 
+type filteredVectorSearchPooledScratch struct {
+	searchScratch columnVectorGraphNativeSearchScratch
+	ordinals      []uint32
+	bitmap        []uint64
+}
+
 var filteredVectorSearchScratchPool = sync.Pool{
-	New: func() any { return &columnVectorGraphNativeSearchScratch{} },
+	New: func() any { return &filteredVectorSearchPooledScratch{} },
 }
 
 const (
@@ -369,25 +375,20 @@ func (v *columnHNSWSearchPackPreparedView) searchFiltered3Route(
 	}
 }
 
+func normalizeSortedDocIDSet(allowSet SortedDocIDSet) SortedDocIDSet {
+	if len(allowSet.IDs) <= 1 {
+		return allowSet
+	}
+	for i := 1; i < len(allowSet.IDs); i++ {
+		if bytes.Compare(allowSet.IDs[i-1], allowSet.IDs[i]) >= 0 {
+			return NewSortedDocIDSet(allowSet.IDs)
+		}
+	}
+	return allowSet
+}
+
 func (v *columnHNSWSearchPackPreparedView) eligibleOrdinalsForHybridScalarIDs(allowSet hybridScalarIDs, tombstones []uint64) ([]uint32, []uint64) {
-	if v == nil || !allowSet.present() || allowSet.len() == 0 || v.Header.Rows == 0 {
-		return nil, nil
-	}
-	rowCount := v.Header.Rows
-	ordinals := make([]uint32, 0, min(rowCount, allowSet.len()))
-	bits := make([]uint64, (rowCount+63)>>6)
-	for ord := 0; ord < rowCount; ord++ {
-		if onlineBitsetContains(tombstones, ord) {
-			continue
-		}
-		id, ok := v.documentIDForOrdinal(ord)
-		if !ok || !allowSet.contains(string(id)) {
-			continue
-		}
-		ordinals = append(ordinals, uint32(ord))
-		bits[ord>>6] |= uint64(1) << (uint(ord) & 63)
-	}
-	return ordinals, bits
+	return v.resolveHybridScalarIDs(allowSet, tombstones)
 }
 
 // rlsVectorAfterAllowSetTestHook is an optional test-only hook invoked between
@@ -472,20 +473,6 @@ func (c *Collection) searchVectorIndexFilteredUnchecked(ctx context.Context, opt
 	opts.Context = ctx
 	opts.AllowedDocIDs = nil
 
-	// Normalize allowSet to sorted deduplicated order so binary search is exact.
-	if len(allowSet.IDs) > 1 {
-		sorted := true
-		for i := 1; i < len(allowSet.IDs); i++ {
-			if bytes.Compare(allowSet.IDs[i-1], allowSet.IDs[i]) >= 0 {
-				sorted = false
-				break
-			}
-		}
-		if !sorted {
-			allowSet = NewSortedDocIDSet(allowSet.IDs)
-		}
-	}
-
 	queryMode, err := normalizeVectorIndexSearchQueryMode(opts.QueryMode, opts.QuantizedIndexName, opts.QuantizedRerankCandidates, opts.TopK)
 	if err != nil {
 		return VectorIndexSearchResponse{}, err
@@ -493,7 +480,7 @@ func (c *Collection) searchVectorIndexFilteredUnchecked(ctx context.Context, opt
 
 	// Ordinary native JSON column_graph path (exact mode).
 	if c.nativeJSON != nil && c.typedGraphServingPolicy() == nil && !queryMode.quantized() {
-		return c.searchNativeVectorFilteredOwned(ctx, opts, allowSet)
+		return c.searchNativeVectorFilteredOwned(ctx, opts, normalizeSortedDocIDSet(allowSet))
 	}
 
 	statsMode, err := columnVectorGraphNativeSearchStatsModeFromPublic(opts.StatsMode)
@@ -802,6 +789,7 @@ func (c *Collection) searchVectorIndexFilteredUnchecked(ctx context.Context, opt
 
 	eligibleDeltaCount := 0
 	if onlineSnap != nil && onlineSnap.delta != nil && onlineSnap.delta.liveCount > 0 && len(allowSet.IDs) > 0 {
+		allowSet = normalizeSortedDocIDSet(allowSet)
 		for slot := 0; slot < onlineSnap.delta.count; slot++ {
 			if onlineSnap.delta.IsSlotDead(slot) {
 				continue
@@ -812,39 +800,17 @@ func (c *Collection) searchVectorIndexFilteredUnchecked(ctx context.Context, opt
 		}
 	}
 
-	// Stream-match allowSet directly over mmap-backed pack.documentIDForOrdinal
-	// without retaining any full-dataset docID->ordinal map on the Go heap.
+	// Resolve allowSet to eligible base ordinals in O(|allowSet|) via the pack's
+	// lazily-cached pointer-free docID hash index.
 	var eligibleBaseOrdinals []uint32
 	var allowBitmap []uint64
 	excludedDocIDs := onlineSnap.baseExcludedDocIDs()
 	totalLive := onlineSnap.TotalLiveCount()
 	if pack != nil && len(allowSet.IDs) > 0 {
-
-		rowCount := pack.Header.Rows
 		if onlineSnap == nil {
-			totalLive = rowCount
+			totalLive = pack.Header.Rows
 		}
-		eligibleBaseOrdinals = make([]uint32, 0, min(len(allowSet.IDs), rowCount))
-		allowBitmap = make([]uint64, (rowCount+63)>>6)
-		for ord := 0; ord < rowCount; ord++ {
-			if onlineSnap.IsBaseOrdinalTombstoned(ord) {
-				continue
-			}
-			id, ok := pack.documentIDForOrdinal(ord)
-			if !ok {
-				continue
-			}
-			if len(excludedDocIDs) > 0 {
-				if _, excluded := excludedDocIDs[string(id)]; excluded {
-					continue
-				}
-			}
-			if !sortedDocIDSetContains(allowSet, id) {
-				continue
-			}
-			eligibleBaseOrdinals = append(eligibleBaseOrdinals, uint32(ord))
-			allowBitmap[ord>>6] |= uint64(1) << (uint(ord) & 63)
-		}
+		eligibleBaseOrdinals, allowBitmap = pack.resolveDocIDsInto(allowSet.IDs, onlineSnap.TombstoneBitset(), excludedDocIDs, nil, nil)
 	}
 
 	M := len(eligibleBaseOrdinals) + eligibleDeltaCount
@@ -1344,18 +1310,6 @@ func compileOrdinalFilterForPack(pack *columnHNSWSearchPackPreparedView, allowSe
 	if pack == nil {
 		return nil, ErrVectorIndexSearchUnavailable
 	}
-	if len(allowSet.IDs) > 1 {
-		sorted := true
-		for i := 1; i < len(allowSet.IDs); i++ {
-			if bytes.Compare(allowSet.IDs[i-1], allowSet.IDs[i]) >= 0 {
-				sorted = false
-				break
-			}
-		}
-		if !sorted {
-			allowSet = NewSortedDocIDSet(allowSet.IDs)
-		}
-	}
 	rowCount := pack.Header.Rows
 	if len(allowSet.IDs) == 0 || rowCount == 0 {
 		return &VectorIndexOrdinalFilter{
@@ -1365,19 +1319,7 @@ func compileOrdinalFilterForPack(pack *columnHNSWSearchPackPreparedView, allowSe
 			membershipDigest:     pack.Header.MembershipDigest,
 		}, nil
 	}
-	ordinals := make([]uint32, 0, min(len(allowSet.IDs), rowCount))
-	bitmap := make([]uint64, (rowCount+63)>>6)
-	for ord := 0; ord < rowCount; ord++ {
-		id, ok := pack.documentIDForOrdinal(ord)
-		if !ok {
-			continue
-		}
-		if !sortedDocIDSetContains(allowSet, id) {
-			continue
-		}
-		ordinals = append(ordinals, uint32(ord))
-		bitmap[ord>>6] |= uint64(1) << (uint(ord) & 63)
-	}
+	ordinals, bitmap := pack.resolveDocIDsInto(allowSet.IDs, nil, nil, nil, nil)
 	return &VectorIndexOrdinalFilter{
 		rowCount:             rowCount,
 		baseManifestGen:      pack.Header.BaseManifestGeneration,
@@ -1437,13 +1379,37 @@ func (p *collectionVectorIndexPreparedSearch) SearchFiltered(ctx context.Context
 	default:
 		return resp, ErrVectorIndexSearchUnavailable
 	}
-	filter, err := compileOrdinalFilterForPack(pack, allowSet)
-	if err != nil {
-		return resp, err
-	}
+	pooled := filteredVectorSearchScratchPool.Get().(*filteredVectorSearchPooledScratch)
+	defer func() {
+		if len(pooled.ordinals) > 0 && len(pooled.bitmap) > 0 {
+			if len(pooled.ordinals) <= len(pooled.bitmap)/2 {
+				for _, ord := range pooled.ordinals {
+					pooled.bitmap[ord>>6] = 0
+				}
+			} else {
+				clear(pooled.bitmap)
+			}
+		}
+		pooled.ordinals = pooled.ordinals[:0]
+		filteredVectorSearchScratchPool.Put(pooled)
+	}()
 
-	scratch := filteredVectorSearchScratchPool.Get().(*columnVectorGraphNativeSearchScratch)
-	defer filteredVectorSearchScratchPool.Put(scratch)
+	var filter VectorIndexOrdinalFilter
+	filter.rowCount = pack.Header.Rows
+	filter.baseManifestGen = pack.Header.BaseManifestGeneration
+	filter.baseManifestChecksum = pack.Header.BaseManifestChecksum
+	filter.membershipDigest = pack.Header.MembershipDigest
+	if len(allowSet.IDs) > 0 && pack.Header.Rows > 0 {
+		words := (pack.Header.Rows + 63) >> 6
+		if cap(pooled.bitmap) < words {
+			pooled.bitmap = make([]uint64, words)
+		} else {
+			pooled.bitmap = pooled.bitmap[:words]
+		}
+		pooled.ordinals, pooled.bitmap = pack.resolveDocIDsInto(allowSet.IDs, nil, nil, pooled.ordinals[:0], pooled.bitmap)
+		filter.ordinals = pooled.ordinals
+		filter.bitmap = pooled.bitmap
+	}
 
 	var docView *CollectionReadView
 	if opts.IncludeDocuments && p.searcher.snapshot != nil && p.searcher.catalog != nil {
@@ -1469,8 +1435,8 @@ func (p *collectionVectorIndexPreparedSearch) SearchFiltered(ctx context.Context
 			StatsMode:                 opts.StatsMode,
 			scoreBatchMode:            opts.scoreBatchMode,
 		},
-		filter,
-		scratch,
+		&filter,
+		&pooled.searchScratch,
 		func() (*CollectionReadView, error) {
 			if docView == nil {
 				return nil, ErrVectorIndexSearchUnavailable

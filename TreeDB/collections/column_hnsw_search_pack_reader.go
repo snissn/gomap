@@ -106,6 +106,7 @@ type columnHNSWSearchPackPreparedView struct {
 	RowRefAppliedLSNs   []int64
 	DocumentIDOffsets   []uint64
 	DocumentIDBytes     []byte
+	DocumentIDHash      []uint64
 
 	normalizedVectorChunks  columnHNSWSearchPackPreparedChunks[float32]
 	levelChunks             columnHNSWSearchPackPreparedChunks[uint16]
@@ -117,6 +118,7 @@ type columnHNSWSearchPackPreparedView struct {
 	rowRefAppliedLSNChunks  columnHNSWSearchPackPreparedChunks[int64]
 	documentIDOffsetChunks  columnHNSWSearchPackPreparedChunks[uint64]
 	documentIDByteChunks    columnHNSWSearchPackPreparedChunks[byte]
+	documentIDHashChunks    columnHNSWSearchPackPreparedChunks[uint64]
 
 	manager      *mappedresource.Manager
 	handle       *mappedresource.Handle
@@ -497,6 +499,7 @@ func (v *columnHNSWSearchPackPreparedView) retainedChunkMetadataBytes() uint64 {
 	bytes += columnHNSWSearchPackPreparedChunkMetadataBytes(v.rowRefAppliedLSNChunks)
 	bytes += columnHNSWSearchPackPreparedChunkMetadataBytes(v.documentIDOffsetChunks)
 	bytes += columnHNSWSearchPackPreparedChunkMetadataBytes(v.documentIDByteChunks)
+	bytes += columnHNSWSearchPackPreparedChunkMetadataBytes(v.documentIDHashChunks)
 	for i := range v.adjacencyOffsetChunks {
 		bytes += columnHNSWSearchPackPreparedChunkMetadataBytes(v.adjacencyOffsetChunks[i])
 		bytes += columnHNSWSearchPackPreparedChunkMetadataBytes(v.adjacencyNeighborChunks[i])
@@ -522,6 +525,7 @@ func (v *columnHNSWSearchPackPreparedView) bindFlatChunkAccessors() {
 	v.rowRefAppliedLSNChunks = newColumnHNSWSearchPackPreparedChunks([][]int64{v.RowRefAppliedLSNs})
 	v.documentIDOffsetChunks = newColumnHNSWSearchPackPreparedChunks([][]uint64{v.DocumentIDOffsets})
 	v.documentIDByteChunks = newColumnHNSWSearchPackPreparedChunks([][]byte{v.DocumentIDBytes})
+	v.documentIDHashChunks = newColumnHNSWSearchPackPreparedChunks([][]uint64{v.DocumentIDHash})
 }
 
 func columnHNSWSearchPackTypedChunks[T any](chunks [][]byte, name string, view func([]byte) ([]T, error)) ([][]T, error) {
@@ -976,6 +980,9 @@ func decodeColumnHNSWSearchPackEnvelopeMetadataWithContext(ctx context.Context, 
 	if version == columnHNSWSearchPackVersionV3 {
 		expectedSectionCount += 2
 	}
+	if columnHNSWSearchPackHasDocIDHash(version) {
+		expectedSectionCount++
+	}
 	if sectionCount32 != expectedSectionCount {
 		return columnHNSWSearchPack{}, opts, fmt.Errorf("collections: hnsw_search_pack_v1 section_count=%d want %d", sectionCount32, expectedSectionCount)
 	}
@@ -985,6 +992,9 @@ func decodeColumnHNSWSearchPackEnvelopeMetadataWithContext(ctx context.Context, 
 	}
 	if version == columnHNSWSearchPackVersionV3 {
 		maxSectionCount += 2
+	}
+	if columnHNSWSearchPackHasDocIDHash(version) {
+		maxSectionCount++
 	}
 	if sectionCount32 > maxSectionCount {
 		return columnHNSWSearchPack{}, opts, fmt.Errorf("collections: hnsw_search_pack_v1 section_count=%d exceeds cap", sectionCount32)
@@ -1362,7 +1372,27 @@ func (v *columnHNSWSearchPackPreparedView) prepareSectionViewsWithContext(ctx co
 	if v.DocumentIDBytes, err = v.sectionDirectBytes(raw, docBytesSection, 1, "document_id_bytes"); err != nil {
 		return err
 	}
-	return validateColumnHNSWSearchPackDocumentIDsWithContext(ctx, rows, v.DocumentIDOffsets, v.DocumentIDBytes)
+	if err := validateColumnHNSWSearchPackDocumentIDsWithContext(ctx, rows, v.DocumentIDOffsets, v.DocumentIDBytes); err != nil {
+		return err
+	}
+	if columnHNSWSearchPackHasDocIDHash(v.Header.Version) {
+		wantCap := columnHNSWSearchPackDocIDHashTableCap(v.Header.Rows)
+		docHashSection, err := columnHNSWSearchPackRequireSection(v.Sections, columnHNSWSearchPackSectionDocumentIDHash, 0, wantCap, 8)
+		if err != nil {
+			return err
+		}
+		docHashBytes, err := v.sectionDirectBytes(raw, docHashSection, 8, "document_id_hash")
+		if err != nil {
+			return err
+		}
+		if v.DocumentIDHash, err = mappedresource.Uint64View(docHashBytes); err != nil {
+			return fmt.Errorf("collections: hnsw_search_pack_v1 document_id_hash direct view: %w", err)
+		}
+		if err := validateColumnHNSWSearchPackDocIDHashWithContext(ctx, rows, v.DocumentIDHash); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func validateColumnHNSWSearchPackAdjacencyWithContext(ctx context.Context, layer int, rows uint64, offsets []uint64, neighbors []uint32) error {

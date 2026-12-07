@@ -346,7 +346,7 @@ func typedGraphCapturedBaseBackingBoundWithLegacyScalarU8Assets(rows, records, l
 		{parts, reflect.TypeFor[columnVectorGraphTypedColumnVectorPart]().Size() + 2*reflect.TypeFor[*columnVectorGraphTypedColumnVectorPart]().Size()},
 		{layers, reflect.TypeFor[columnVectorGraphLayer0AdjacencyDirectSource]().Size() + reflect.TypeFor[*columnVectorGraphLayer0AdjacencyDirectSource]().Size() + reflect.TypeFor[columnHNSWSearchPackPreparedLayer]().Size()},
 		{layers, 2 * reflect.TypeFor[columnHNSWSearchPackSection]().Size()},
-		{10, reflect.TypeFor[columnHNSWSearchPackSection]().Size()},
+		{11, reflect.TypeFor[columnHNSWSearchPackSection]().Size()},
 	} {
 		if !add(term.n, term.size) {
 			return 0, errTypedGraphOwnerBudget

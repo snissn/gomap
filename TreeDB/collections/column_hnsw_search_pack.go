@@ -136,7 +136,12 @@ const (
 	columnHNSWSearchPackSectionDocumentIDBytes    columnHNSWSearchPackSectionKind = 10
 	columnHNSWSearchPackSectionAuxiliaryOffsets   columnHNSWSearchPackSectionKind = 11
 	columnHNSWSearchPackSectionAuxiliaryNeighbors columnHNSWSearchPackSectionKind = 12
+	columnHNSWSearchPackSectionDocumentIDHash     columnHNSWSearchPackSectionKind = 13
 )
+
+func columnHNSWSearchPackHasDocIDHash(version uint16) bool {
+	return version == columnHNSWSearchPackVersionV1 || version == columnHNSWSearchPackVersionV4
+}
 
 func (k columnHNSWSearchPackSectionKind) String() string {
 	switch k {
@@ -164,6 +169,8 @@ func (k columnHNSWSearchPackSectionKind) String() string {
 		return "auxiliary_offsets"
 	case columnHNSWSearchPackSectionAuxiliaryNeighbors:
 		return "auxiliary_neighbors"
+	case columnHNSWSearchPackSectionDocumentIDHash:
+		return "document_id_hash"
 	default:
 		return fmt.Sprintf("unknown(%d)", uint16(k))
 	}
@@ -276,6 +283,7 @@ type columnHNSWSearchPack struct {
 	RowRefAppliedLSNs   []int64
 	DocumentIDOffsets   []uint64
 	DocumentIDBytes     []byte
+	DocumentIDHash      []uint64
 }
 
 type columnHNSWSearchPackHeader struct {
@@ -343,6 +351,7 @@ func encodeColumnHNSWSearchPack(input columnHNSWSearchPackBuildInput) ([]byte, e
 	if err := validateColumnHNSWSearchPackBuildInput(input); err != nil {
 		return nil, err
 	}
+	version, headerSize := columnHNSWSearchPackWireLayout(input)
 	sectionCount := 8 + 2*len(input.AdjacencyLayers)
 	if input.SourceV2 {
 		sectionCount -= 4
@@ -353,8 +362,10 @@ func encodeColumnHNSWSearchPack(input columnHNSWSearchPackBuildInput) ([]byte, e
 	if input.HasAuxiliaryNavigation {
 		sectionCount += 2
 	}
+	if columnHNSWSearchPackHasDocIDHash(version) {
+		sectionCount++
+	}
 	directoryLength := sectionCount * columnHNSWSearchPackSectionEntrySize
-	version, headerSize := columnHNSWSearchPackWireLayout(input)
 	directoryOffset := headerSize
 	dataOffset, ok := alignColumnHNSWSearchPackUint64(uint64(headerSize+directoryLength), uint64(columnHNSWSearchPackAlignment))
 	if !ok || dataOffset > uint64(math.MaxInt) {
@@ -429,6 +440,12 @@ func encodeColumnHNSWSearchPack(input columnHNSWSearchPackBuildInput) ([]byte, e
 	}
 	if err := appendSection(columnHNSWSearchPackSectionDocumentIDBytes, 0, columnHNSWSearchPackAlignment, input.DocumentIDBytes, uint64(len(input.DocumentIDBytes))); err != nil {
 		return nil, err
+	}
+	if columnHNSWSearchPackHasDocIDHash(version) {
+		docIDHash := buildColumnHNSWSearchPackDocIDHashTable(input.Rows, input.DocumentIDOffsets, input.DocumentIDBytes)
+		if err := appendSection(columnHNSWSearchPackSectionDocumentIDHash, 0, columnHNSWSearchPackAlignment, encodeUint64SliceLE(docIDHash), uint64(len(docIDHash))); err != nil {
+			return nil, err
+		}
 	}
 
 	return finishColumnHNSWSearchPack(raw, input, sections, version, headerSize, directoryOffset, directoryLength, dataOffset), nil
@@ -529,6 +546,7 @@ func encodeColumnHNSWSearchPackRows(input columnHNSWSearchPackBuildInput, rows [
 		section columnHNSWSearchPackSection
 		fill    func([]byte) error
 	}
+	version, headerSize := columnHNSWSearchPackWireLayout(input)
 	sectionCount := 8 + 2*len(input.AdjacencyLayers)
 	if input.SourceV2 {
 		sectionCount -= 4
@@ -539,8 +557,10 @@ func encodeColumnHNSWSearchPackRows(input columnHNSWSearchPackBuildInput, rows [
 	if input.HasAuxiliaryNavigation {
 		sectionCount += 2
 	}
+	if columnHNSWSearchPackHasDocIDHash(version) {
+		sectionCount++
+	}
 	directoryLength := sectionCount * columnHNSWSearchPackSectionEntrySize
-	version, headerSize := columnHNSWSearchPackWireLayout(input)
 	directoryOffset := headerSize
 	dataOffset, ok := alignColumnHNSWSearchPackUint64(uint64(headerSize+directoryLength), uint64(columnHNSWSearchPackAlignment))
 	if !ok || dataOffset > uint64(math.MaxInt) {
@@ -670,6 +690,12 @@ func encodeColumnHNSWSearchPackRows(input columnHNSWSearchPackBuildInput, rows [
 	if err := plan(columnHNSWSearchPackSectionDocumentIDBytes, 0, columnHNSWSearchPackAlignment, len(input.DocumentIDBytes), 1, func(dst []byte) error { copy(dst, input.DocumentIDBytes); return nil }); err != nil {
 		return nil, err
 	}
+	if columnHNSWSearchPackHasDocIDHash(version) {
+		docIDHash := buildColumnHNSWSearchPackDocIDHashTable(input.Rows, input.DocumentIDOffsets, input.DocumentIDBytes)
+		if err := planUint64(columnHNSWSearchPackSectionDocumentIDHash, 0, docIDHash); err != nil {
+			return nil, err
+		}
+	}
 
 	raw := make([]byte, int(cursor))
 	sections := make([]columnHNSWSearchPackSection, len(plans))
@@ -747,6 +773,7 @@ func planColumnHNSWSearchPackStream(input columnHNSWSearchPackBuildInput) (colum
 	if err := validateColumnHNSWSearchPackBuildInputWithoutVectors(input); err != nil {
 		return columnHNSWSearchPackStreamPlan{}, err
 	}
+	version, headerSize := columnHNSWSearchPackWireLayout(input)
 	sectionCount := 8 + 2*len(input.AdjacencyLayers)
 	if input.SourceV2 {
 		sectionCount -= 4
@@ -757,7 +784,9 @@ func planColumnHNSWSearchPackStream(input columnHNSWSearchPackBuildInput) (colum
 	if input.HasAuxiliaryNavigation {
 		sectionCount += 2
 	}
-	version, headerSize := columnHNSWSearchPackWireLayout(input)
+	if columnHNSWSearchPackHasDocIDHash(version) {
+		sectionCount++
+	}
 	directoryLength := sectionCount * columnHNSWSearchPackSectionEntrySize
 	dataOffset, ok := alignColumnHNSWSearchPackUint64(uint64(headerSize+directoryLength), uint64(columnHNSWSearchPackAlignment))
 	if !ok || dataOffset > uint64(math.MaxInt) {
@@ -821,6 +850,15 @@ func planColumnHNSWSearchPackStream(input columnHNSWSearchPackBuildInput) (colum
 	}
 	if err := add(columnHNSWSearchPackSectionDocumentIDBytes, 0, columnHNSWSearchPackAlignment, len(input.DocumentIDBytes), 1); err != nil {
 		return columnHNSWSearchPackStreamPlan{}, err
+	}
+	if columnHNSWSearchPackHasDocIDHash(version) {
+		hashCap := columnHNSWSearchPackDocIDHashTableCap(input.Rows)
+		if hashCap > uint64(math.MaxInt) {
+			return columnHNSWSearchPackStreamPlan{}, errors.New("collections: hnsw search pack document_id_hash length overflow")
+		}
+		if err := add(columnHNSWSearchPackSectionDocumentIDHash, 0, columnHNSWSearchPackAlignment, int(hashCap), 8); err != nil {
+			return columnHNSWSearchPackStreamPlan{}, err
+		}
 	}
 	return columnHNSWSearchPackStreamPlan{sections: sections, version: version, headerSize: headerSize, directoryLength: directoryLength, dataOffset: dataOffset, totalLength: cursor}, nil
 }
@@ -987,6 +1025,8 @@ func writeColumnHNSWSearchPackStreamSection(w io.Writer, scratch []byte, s colum
 			}
 		}
 		return nil
+	case columnHNSWSearchPackSectionDocumentIDHash:
+		return writeUint64(buildColumnHNSWSearchPackDocIDHashTable(input.Rows, input.DocumentIDOffsets, input.DocumentIDBytes))
 	default:
 		return fmt.Errorf("collections: unsupported hnsw search pack streamed section %s", s.Kind)
 	}
@@ -1139,6 +1179,9 @@ func decodeColumnHNSWSearchPack(raw []byte, opts columnHNSWSearchPackDecodeOptio
 	if version == columnHNSWSearchPackVersionV3 {
 		expectedSectionCount += 2
 	}
+	if columnHNSWSearchPackHasDocIDHash(version) {
+		expectedSectionCount++
+	}
 	if sectionCount32 != expectedSectionCount {
 		return columnHNSWSearchPack{}, fmt.Errorf("collections: hnsw_search_pack_v1 section_count=%d want %d", sectionCount32, expectedSectionCount)
 	}
@@ -1148,6 +1191,9 @@ func decodeColumnHNSWSearchPack(raw []byte, opts columnHNSWSearchPackDecodeOptio
 	}
 	if version == columnHNSWSearchPackVersionV3 {
 		maxSectionCount += 2
+	}
+	if columnHNSWSearchPackHasDocIDHash(version) {
+		maxSectionCount++
 	}
 	if sectionCount32 > maxSectionCount {
 		return columnHNSWSearchPack{}, fmt.Errorf("collections: hnsw_search_pack_v1 section_count=%d exceeds cap", sectionCount32)
@@ -1551,7 +1597,21 @@ func decodeColumnHNSWSearchPackSections(raw []byte, opts columnHNSWSearchPackDec
 		return fmt.Errorf("collections: hnsw_search_pack_v1 document_id_bytes=%d exceeds cap=%d", docBytesSection.Length, opts.MaxDocumentIDBytes)
 	}
 	pack.DocumentIDBytes = append([]byte(nil), raw[docBytesSection.Offset:docBytesSection.Offset+docBytesSection.Length]...)
-	return validateColumnHNSWSearchPackDocumentIDs(rows, pack.DocumentIDOffsets, pack.DocumentIDBytes)
+	if err := validateColumnHNSWSearchPackDocumentIDs(rows, pack.DocumentIDOffsets, pack.DocumentIDBytes); err != nil {
+		return err
+	}
+	if columnHNSWSearchPackHasDocIDHash(pack.Header.Version) {
+		wantCap := columnHNSWSearchPackDocIDHashTableCap(pack.Header.Rows)
+		docHashSection, err := columnHNSWSearchPackRequireSection(pack.Sections, columnHNSWSearchPackSectionDocumentIDHash, 0, wantCap, 8)
+		if err != nil {
+			return err
+		}
+		pack.DocumentIDHash = decodeUint64SliceLE(raw[docHashSection.Offset : docHashSection.Offset+docHashSection.Length])
+		if err := validateColumnHNSWSearchPackDocIDHash(rows, pack.DocumentIDHash); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func validateColumnVamanaPartitionGraphV1(ctx context.Context, offsets []uint64, neighbors []uint32) error {
@@ -1706,7 +1766,8 @@ func columnHNSWSearchPackKnownSection(kind columnHNSWSearchPackSectionKind) bool
 		columnHNSWSearchPackSectionDocumentIDOffsets,
 		columnHNSWSearchPackSectionDocumentIDBytes,
 		columnHNSWSearchPackSectionAuxiliaryOffsets,
-		columnHNSWSearchPackSectionAuxiliaryNeighbors:
+		columnHNSWSearchPackSectionAuxiliaryNeighbors,
+		columnHNSWSearchPackSectionDocumentIDHash:
 		return true
 	default:
 		return false
