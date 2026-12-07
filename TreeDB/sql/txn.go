@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unsafe"
 
 	"github.com/snissn/gomap/TreeDB/collections"
 	"github.com/snissn/gomap/TreeDB/query"
@@ -1105,28 +1106,29 @@ func (c *sqlConn) materializeSelectForInsertInTx(
 	}
 	var rows driver.Rows
 	var qErr error
-	if selectIsTableIndependent(sel) || isPureLiteralSelect(sel) {
-		rows, qErr = execExtendedSelect(ctx, c.connector.mgr, sel, params, c.connector.cfg.queryOpts)
-	} else if resolvesToVirtualCatalog(ctx, c.connector.mgr, sel.From.Name) && !sel.HasExtended &&
-		(sel.Join == nil || resolvesToVirtualCatalog(ctx, c.connector.mgr, sel.Join.Table)) && len(sel.ExtraJoins) == 0 {
-		rows, qErr = execExtendedSelect(ctx, c.connector.mgr, sel, params, c.connector.cfg.queryOpts)
-	} else if sel.HasExtended || sel.From.Name == "" {
-		return 0, nil, fmt.Errorf("%w: extended SELECT (CTEs, subqueries, window functions, outer joins) is not supported inside a transaction", ErrTransactionsUnsupported)
+	if sel.HasExtended || sel.From.Name == "" || sel.Join != nil || len(sel.ExtraJoins) > 0 || sel.Unnest != nil ||
+		resolvesToVirtualCatalog(ctx, c.connector.mgr, sel.From.Name) ||
+		(sel.Join != nil && resolvesToVirtualCatalog(ctx, c.connector.mgr, sel.Join.Table)) {
+		rows, qErr = c.execExtendedSelectInTx(ctx, sel, params)
 	} else {
 		col, err := c.connector.mgr.OpenCollection(sel.From.Name)
 		if err != nil {
 			if errors.Is(err, collections.ErrCollectionNotFound) {
 				if _, isView, vErr := lookupView(ctx, c.connector.mgr, sel.From.Name); vErr == nil && isView {
-					return 0, nil, fmt.Errorf("%w: views are not supported inside a transaction", ErrTransactionsUnsupported)
+					rows, qErr = c.execExtendedSelectInTx(ctx, sel, params)
+				} else {
+					return 0, nil, err
 				}
+			} else {
+				return 0, nil, err
 			}
-			return 0, nil, err
+		} else {
+			cs, res, err := executeSelectInTx(ctx, col, c.connector.mgr, c.activeTx, c.stagedTemplateJSON, sel, params, c.connector.cfg.queryOpts)
+			if err != nil {
+				return 0, nil, err
+			}
+			rows = newQueryRows(cs, res)
 		}
-		cs, res, err := executeSelectInTx(ctx, col, c.connector.mgr, c.activeTx, c.stagedTemplateJSON, sel, params, c.connector.cfg.queryOpts)
-		if err != nil {
-			return 0, nil, err
-		}
-		rows = newQueryRows(cs, res)
 	}
 	if qErr != nil {
 		return 0, nil, qErr
@@ -2194,21 +2196,16 @@ func (c *sqlConn) execQueryASTInTx(ctx context.Context, stmt Stmt, args []driver
 	if err != nil {
 		return nil, err
 	}
-	if resolvesToVirtualCatalog(ctx, c.connector.mgr, sel.From.Name) && !sel.HasExtended &&
-		(sel.Join == nil || resolvesToVirtualCatalog(ctx, c.connector.mgr, sel.Join.Table)) && len(sel.ExtraJoins) == 0 {
-		return execExtendedSelect(ctx, c.connector.mgr, sel, params, c.connector.cfg.queryOpts)
-	}
-	if sel.HasExtended || sel.From.Name == "" {
-		if isPureLiteralSelect(sel) {
-			return execExtendedSelect(ctx, c.connector.mgr, sel, params, c.connector.cfg.queryOpts)
-		}
-		return nil, fmt.Errorf("%w: extended SELECT (CTEs, subqueries, window functions, outer joins) is not supported inside a transaction", ErrTransactionsUnsupported)
+	if sel.HasExtended || sel.From.Name == "" || sel.Join != nil || len(sel.ExtraJoins) > 0 || sel.Unnest != nil ||
+		resolvesToVirtualCatalog(ctx, c.connector.mgr, sel.From.Name) ||
+		(sel.Join != nil && resolvesToVirtualCatalog(ctx, c.connector.mgr, sel.Join.Table)) {
+		return c.execExtendedSelectInTx(ctx, sel, params)
 	}
 	col, err := c.connector.mgr.OpenCollection(sel.From.Name)
 	if err != nil {
 		if errors.Is(err, collections.ErrCollectionNotFound) {
 			if _, isView, vErr := lookupView(ctx, c.connector.mgr, sel.From.Name); vErr == nil && isView {
-				return nil, fmt.Errorf("%w: views are not supported inside a transaction", ErrTransactionsUnsupported)
+				return c.execExtendedSelectInTx(ctx, sel, params)
 			}
 		}
 		return nil, err
@@ -2243,95 +2240,316 @@ func (c *sqlConn) execQueryASTInTx(ctx context.Context, stmt Stmt, args []driver
 	return newQueryRows(cs, res), nil
 }
 
-// isPureLiteralSelect reports whether sel is a tableless SELECT that performs
-// zero table/view reads (no FROM, CTEs, JOINs, UNNEST, EXPLAIN, subqueries, or
-// window functions) and is therefore snapshot-safe inside an active transaction.
-func isPureLiteralSelect(sel *SelectStmt) bool {
-	if sel == nil || sel.Explain || len(sel.With) > 0 || sel.From.Name != "" || sel.From.Subquery != nil ||
-		sel.From.TableFunc != nil || sel.Unnest != nil || sel.Join != nil || len(sel.ExtraJoins) > 0 {
-		return false
-	}
-	for _, item := range sel.Select {
-		if item.Star || !exprIsPureLiteralSafe(item.Expr) {
-			return false
+// execExtendedSelectInTx executes extended SELECTs (JOINs, CTEs, subqueries,
+// derived tables, window functions, views, UNNEST, and tableless queries)
+// against the active MVCC transaction's RYOW snapshot view.
+func (c *sqlConn) execExtendedSelectInTx(
+	ctx context.Context,
+	sel *SelectStmt,
+	params []ParamValue,
+) (driver.Rows, error) {
+	if sel.Explain {
+		if err := validateExplainOptions(sel.ExplainOpts); err != nil {
+			return nil, err
 		}
 	}
-	if !exprIsPureLiteralSafe(sel.Where) || !exprIsPureLiteralSafe(sel.Having) ||
-		!exprIsPureLiteralSafe(sel.Limit) || !exprIsPureLiteralSafe(sel.Offset) {
-		return false
-	}
-	for _, g := range sel.GroupBy {
-		if !exprIsPureLiteralSafe(g) {
-			return false
-		}
-	}
-	for _, ob := range sel.OrderBy {
-		if !exprIsPureLiteralSafe(ob.Expr) {
-			return false
-		}
-	}
-	return true
+	opts := c.connector.cfg.queryOpts
+	return execExtendedSelectWithLoader(ctx, c.connector.mgr, sel, params, opts, func(
+		loadCtx context.Context,
+		col *collections.Collection,
+		name, alias string,
+		budget *memBudget,
+	) (*memTable, error) {
+		return loadCollectionToMemTableInTx(loadCtx, col, c.activeTx, c.stagedTemplateJSON, name, alias, opts, budget)
+	})
 }
 
-func exprIsPureLiteralSafe(e Expr) bool {
-	if e == nil {
-		return true
+func loadCollectionToMemTableInTx(
+	ctx context.Context,
+	col *collections.Collection,
+	tx *collections.Transaction,
+	stagedTemplateJSON map[string]map[string][]byte,
+	name, alias string,
+	opts query.QueryOptions,
+	budget *memBudget,
+) (*memTable, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
-	switch n := e.(type) {
-	case *LiteralExpr, *ParamExpr, *IdentExpr:
-		return true
-	case *UnaryExpr:
-		return exprIsPureLiteralSafe(n.Child)
-	case *BinaryExpr:
-		return exprIsPureLiteralSafe(n.Left) && exprIsPureLiteralSafe(n.Right)
-	case *BetweenExpr:
-		return exprIsPureLiteralSafe(n.Child) && exprIsPureLiteralSafe(n.Low) && exprIsPureLiteralSafe(n.High)
-	case *InExpr:
-		if !exprIsPureLiteralSafe(n.Child) {
-			return false
-		}
-		for _, item := range n.List {
-			if !exprIsPureLiteralSafe(item) {
-				return false
-			}
-		}
-		return true
-	case *LikeExpr:
-		return exprIsPureLiteralSafe(n.Child) && exprIsPureLiteralSafe(n.Pattern)
-	case *JSONPathExpr:
-		return exprIsPureLiteralSafe(n.Target)
-	case *FuncExpr:
-		for _, arg := range n.Args {
-			if !exprIsPureLiteralSafe(arg) {
-				return false
-			}
-		}
-		return true
-	case *CastExpr:
-		return exprIsPureLiteralSafe(n.Expr)
-	case *ArrayExpr:
-		for _, elem := range n.Elements {
-			if !exprIsPureLiteralSafe(elem) {
-				return false
-			}
-		}
-		return true
-	case *SubscriptExpr:
-		return exprIsPureLiteralSafe(n.Target) && exprIsPureLiteralSafe(n.Index)
-	case *CaseExpr:
-		if !exprIsPureLiteralSafe(n.Operand) || !exprIsPureLiteralSafe(n.Else) {
-			return false
-		}
-		for _, w := range n.Whens {
-			if !exprIsPureLiteralSafe(w.Cond) || !exprIsPureLiteralSafe(w.Result) {
-				return false
-			}
-		}
-		return true
-	default:
-		// Fail closed on SubqueryExpr, InSubqueryExpr, ExistsExpr, WindowExpr, or unknown nodes.
-		return false
+	if _, err := tx.Meta(name); err != nil {
+		return nil, err
 	}
+
+	meta := col.Meta()
+	docFmt := normalizeDocFormat(col.StorageLayoutSummary().DocumentFormat)
+
+	var mat *collections.StoredDocumentJSONMaterializer
+	if docFmt == collections.DocumentFormatTemplateV1 {
+		var err error
+		mat, err = col.NewStoredDocumentJSONMaterializer()
+		if err != nil {
+			return nil, err
+		}
+		defer func() { _ = mat.Close() }()
+	}
+	var matBuf []byte
+
+	scanLimit := math.MaxInt
+	if opts.MaxScanDocs > 0 && opts.MaxScanDocs < int64(math.MaxInt) {
+		scanLimit = int(opts.MaxScanDocs)
+	}
+
+	materializeDocVal := func(id, raw []byte) ([]byte, query.Value, bool, error) {
+		if docFmt == collections.DocumentFormatTemplateV1 {
+			if stagedRaw, ok := lookupStagedTemplateJSON(stagedTemplateJSON, name, id); ok {
+				if len(stagedRaw) > 0 {
+					return stagedRaw, query.BytesValue(append([]byte(nil), stagedRaw...)), true, nil
+				}
+				return stagedRaw, query.NullValue(), true, nil
+			}
+			if len(raw) > 0 && raw[0] != '{' && mat != nil {
+				var mErr error
+				matBuf, mErr = mat.MaterializeJSONInto(matBuf[:0], raw)
+				if mErr != nil {
+					return nil, query.Value{}, false, mErr
+				}
+				raw = matBuf
+			}
+			if len(raw) > 0 {
+				return raw, query.BytesValue(append([]byte(nil), raw...)), false, nil
+			}
+			return raw, query.NullValue(), false, nil
+		}
+		if docFmt == collections.DocumentFormatBSON {
+			if len(raw) > 0 {
+				if extJSON, bErr := bson.MarshalExtJSON(bson.Raw(raw), false, false); bErr == nil {
+					return raw, query.BytesValue(extJSON), false, nil
+				}
+			}
+			return raw, query.NullValue(), false, nil
+		}
+		if len(raw) > 0 {
+			return raw, query.BytesValue(append([]byte(nil), raw...)), false, nil
+		}
+		return raw, query.NullValue(), false, nil
+	}
+
+	if schemaColNames := collectionDeclaredColumnNames(meta); len(schemaColNames) > 0 {
+		hasID := false
+		hasDoc := false
+		for _, cn := range schemaColNames {
+			if cn == "_id" {
+				hasID = true
+			} else if cn == "_doc" {
+				hasDoc = true
+			}
+		}
+		cols := make([]string, 0, len(schemaColNames)+2)
+		if !hasID {
+			cols = append(cols, "_id")
+		}
+		cols = append(cols, schemaColNames...)
+		docColIdx := -1
+		if !hasDoc {
+			docColIdx = len(cols)
+			cols = append(cols, "_doc")
+		}
+
+		projPaths := make([]string, 0, len(cols))
+		colToProj := make([]int, len(cols))
+		for i, cn := range cols {
+			if cn == "_id" || cn == "_doc" {
+				colToProj[i] = -1
+				continue
+			}
+			colToProj[i] = len(projPaths)
+			projPaths = append(projPaths, cn)
+		}
+
+		var proj *collections.RowFieldProjector
+		if len(projPaths) > 0 {
+			var err error
+			proj, err = col.NewRowFieldProjector(projPaths, collections.RowFieldProjectorOptions{})
+			if err != nil {
+				return nil, err
+			}
+			defer func() { _ = proj.Close() }()
+		}
+		scalars := make([]collections.ProjectedScalar, len(projPaths))
+		tuple := make([]query.Value, len(projPaths))
+
+		tbl := newMemTable(cols)
+		if docColIdx >= 0 {
+			tbl.hidden = make([]bool, len(cols))
+			tbl.hidden[docColIdx] = true
+		}
+
+		var scanned int64
+		truncated, err := tx.Scan(name, scanLimit, func(rec collections.DocumentRecord) (bool, error) {
+			scanned++
+			if scanned&255 == 0 {
+				if err := ctx.Err(); err != nil {
+					return false, err
+				}
+			}
+			rawJSON, docVal, isStaged, mErr := materializeDocVal(rec.ID, rec.Document)
+			if mErr != nil {
+				return false, mErr
+			}
+			if len(projPaths) > 0 {
+				if isStaged {
+					if err := extractJSONFieldsForTx(rawJSON, projPaths, meta.Options.RowSchema, tuple); err != nil {
+						return false, err
+					}
+				} else if proj != nil {
+					if _, err := proj.Extract(rec.Document, scalars); err != nil {
+						return false, err
+					}
+					if err := fillTupleFromScalarsForTx(col, docFmt, rec.Document, projPaths, scalars, tuple); err != nil {
+						return false, err
+					}
+				}
+			}
+			row := make([]query.Value, len(cols))
+			for i, cn := range cols {
+				if cn == "_id" {
+					row[i] = query.StringValue(string(rec.ID))
+				} else if cn == "_doc" {
+					row[i] = docVal
+				} else {
+					v := tuple[colToProj[i]]
+					if v.Kind == query.KindMissing {
+						row[i] = query.NullValue()
+					} else {
+						row[i] = query.CloneValueOwned(v)
+					}
+				}
+			}
+			if err := budget.addValues(row); err != nil {
+				return false, err
+			}
+			tbl.rows = append(tbl.rows, row)
+			return true, nil
+		})
+		if err != nil {
+			return nil, err
+		}
+		if truncated {
+			return nil, fmt.Errorf("%w: scan exceeded limit of %d documents", query.ErrScanLimitExceeded, scanLimit)
+		}
+		return tbl.cloneWithAlias(alias, name), nil
+	}
+
+	// Schemaless collection: scan tx RYOW snapshot and materialize top-level fields.
+	colSet := make(map[string]int)
+	cols := []string{"_id"}
+	colSet["_id"] = 0
+	var docFields []map[string]query.Value
+	var docIDs []string
+	var docPayloads []query.Value
+
+	decodeJSONFields := func(raw []byte) map[string]query.Value {
+		if len(raw) == 0 {
+			return nil
+		}
+		dec := json.NewDecoder(strings.NewReader(string(raw)))
+		dec.UseNumber()
+		root, dErr := decodeOrderedJSONValue(dec)
+		if dErr != nil || root.Kind != query.KindObject {
+			return nil
+		}
+		fields := make(map[string]query.Value, len(root.Elems)/2)
+		for i := 0; i+1 < len(root.Elems); i += 2 {
+			fields[root.Elems[i].AsString()] = root.Elems[i+1]
+		}
+		return fields
+	}
+
+	var scanned int64
+	truncated, err := tx.Scan(name, scanLimit, func(rec collections.DocumentRecord) (bool, error) {
+		scanned++
+		if scanned&255 == 0 {
+			if err := ctx.Err(); err != nil {
+				return false, err
+			}
+		}
+		raw, docVal, _, mErr := materializeDocVal(rec.ID, rec.Document)
+		if mErr != nil {
+			return false, mErr
+		}
+		var fields map[string]query.Value
+		switch docFmt {
+		case collections.DocumentFormatBSON:
+			var doc bson.D
+			if len(raw) > 0 && bson.Unmarshal(raw, &doc) == nil && len(doc) > 0 {
+				fields = make(map[string]query.Value, len(doc))
+				for _, elem := range doc {
+					if qv, qErr := bsonAnyToQueryValue(elem.Value); qErr == nil {
+						fields[elem.Key] = qv
+					} else {
+						fields[elem.Key] = query.ValueFromAny(elem.Value)
+					}
+				}
+			}
+		default:
+			fields = decodeJSONFields(raw)
+		}
+		docBytes := int64(56) + int64(len(rec.ID)) + estimateValueBytes(docVal)
+		for k, v := range fields {
+			docBytes += 48 + int64(len(k)) + estimateValueBytes(v)
+			if _, exists := colSet[k]; !exists {
+				colSet[k] = len(cols)
+				cols = append(cols, k)
+			}
+		}
+		if err := budget.addBytes(docBytes); err != nil {
+			return false, err
+		}
+		docIDs = append(docIDs, string(rec.ID))
+		docFields = append(docFields, fields)
+		docPayloads = append(docPayloads, docVal)
+		return true, nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	if truncated {
+		return nil, fmt.Errorf("%w: scan exceeded limit of %d documents", query.ErrScanLimitExceeded, scanLimit)
+	}
+	if len(cols) > 1 {
+		sort.Strings(cols[1:])
+	}
+
+	docColIdx := -1
+	if _, hasDoc := colSet["_doc"]; !hasDoc {
+		docColIdx = len(cols)
+		cols = append(cols, "_doc")
+	}
+	tbl := newMemTable(cols)
+	if docColIdx >= 0 {
+		tbl.hidden = make([]bool, len(cols))
+		tbl.hidden[docColIdx] = true
+	}
+	tbl.rows = make([][]query.Value, len(docFields))
+	rowOverhead := int64(24) + int64(len(cols))*int64(unsafe.Sizeof(query.Value{}))
+	for i, fields := range docFields {
+		if err := budget.addBytes(rowOverhead); err != nil {
+			return nil, err
+		}
+		row := make([]query.Value, len(cols))
+		row[0] = query.StringValue(docIDs[i])
+		for cIdx := 1; cIdx < len(cols); cIdx++ {
+			if cIdx == docColIdx {
+				row[cIdx] = docPayloads[i]
+			} else if val, ok := fields[cols[cIdx]]; ok {
+				row[cIdx] = val
+			} else {
+				row[cIdx] = query.NullValue()
+			}
+		}
+		tbl.rows[i] = row
+	}
+	return tbl.cloneWithAlias(alias, name), nil
 }
 
 func executeSelectInTx(
@@ -3286,121 +3504,4 @@ func valueTuplesEqual(a, b []query.Value) bool {
 		}
 	}
 	return true
-}
-
-func selectIsTableIndependent(sel *SelectStmt) bool {
-	if sel == nil {
-		return false
-	}
-	if sel.From.Name != "" || sel.From.Subquery != nil ||
-		len(sel.With) > 0 || sel.Join != nil || len(sel.ExtraJoins) > 0 || sel.Unnest != nil {
-		return false
-	}
-	if sel.From.TableFunc != nil {
-		for _, arg := range sel.From.TableFunc.Args {
-			if exprHasSubquery(arg) {
-				return false
-			}
-		}
-	}
-	if exprHasSubquery(sel.Where) || exprHasSubquery(sel.Having) ||
-		exprHasSubquery(sel.Limit) || exprHasSubquery(sel.Offset) {
-		return false
-	}
-	for _, item := range sel.Select {
-		if item.Star || exprHasSubquery(item.Expr) {
-			return false
-		}
-	}
-	for _, g := range sel.GroupBy {
-		if exprHasSubquery(g) {
-			return false
-		}
-	}
-	for _, o := range sel.OrderBy {
-		if exprHasSubquery(o.Expr) {
-			return false
-		}
-	}
-	return true
-}
-
-func exprHasSubquery(e Expr) bool {
-	if e == nil {
-		return false
-	}
-	switch n := e.(type) {
-	case *LiteralExpr, *ParamExpr, *IdentExpr:
-		return false
-	case *SubqueryExpr, *InSubqueryExpr, *ExistsExpr:
-		return true
-	case *BinaryExpr:
-		return exprHasSubquery(n.Left) || exprHasSubquery(n.Right)
-	case *UnaryExpr:
-		return exprHasSubquery(n.Child)
-	case *InExpr:
-		if exprHasSubquery(n.Child) {
-			return true
-		}
-		for _, item := range n.List {
-			if exprHasSubquery(item) {
-				return true
-			}
-		}
-		return false
-	case *BetweenExpr:
-		return exprHasSubquery(n.Child) || exprHasSubquery(n.Low) || exprHasSubquery(n.High)
-	case *LikeExpr:
-		return exprHasSubquery(n.Child) || exprHasSubquery(n.Pattern)
-	case *JSONPathExpr:
-		return exprHasSubquery(n.Target)
-	case *FuncExpr:
-		for _, arg := range n.Args {
-			if exprHasSubquery(arg) {
-				return true
-			}
-		}
-		return false
-	case *CastExpr:
-		return exprHasSubquery(n.Expr)
-	case *ArrayExpr:
-		for _, elem := range n.Elements {
-			if exprHasSubquery(elem) {
-				return true
-			}
-		}
-		return false
-	case *SubscriptExpr:
-		return exprHasSubquery(n.Target) || exprHasSubquery(n.Index)
-	case *CaseExpr:
-		if exprHasSubquery(n.Operand) || exprHasSubquery(n.Else) {
-			return true
-		}
-		for _, w := range n.Whens {
-			if exprHasSubquery(w.Cond) || exprHasSubquery(w.Result) {
-				return true
-			}
-		}
-		return false
-	case *WindowExpr:
-		if n.Func != nil && exprHasSubquery(n.Func) {
-			return true
-		}
-		if n.Over != nil {
-			for _, pe := range n.Over.PartitionBy {
-				if exprHasSubquery(pe) {
-					return true
-				}
-			}
-			for _, oe := range n.Over.OrderBy {
-				if exprHasSubquery(oe.Expr) {
-					return true
-				}
-			}
-		}
-		return false
-	default:
-		// Fail closed for any unrecognized expression type.
-		return true
-	}
 }

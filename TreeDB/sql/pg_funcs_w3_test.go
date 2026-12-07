@@ -1632,8 +1632,9 @@ func TestPGWave3_CodexRound20Regressions(t *testing.T) {
 	db := tdbsql.OpenDB(mgr)
 	defer func() { _ = db.Close() }()
 
-	// 1. P1: Reject transactional INSERT ... SELECT FROM generate_series(...) when
-	// table-function args contain a subquery instead of executing outside the txn (#4823697781).
+	// 1. P1: Transactional INSERT ... SELECT FROM generate_series(...) with a
+	// subquery arg must execute against the transaction's RYOW snapshot rather
+	// than reading live committed state outside the txn (#4823697781, #6795).
 	for _, name := range []string{"r20_src", "r20_dest"} {
 		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
 			Name:    name,
@@ -1650,11 +1651,20 @@ func TestPGWave3_CodexRound20Regressions(t *testing.T) {
 		_ = tx.Rollback()
 		t.Fatalf("stage insert r20_src: %v", err)
 	}
-	if _, err := tx.Exec(`INSERT INTO r20_dest (_id, id) SELECT 'd1', 7 FROM generate_series(1, (SELECT count(*) FROM r20_src))`); !errors.Is(err, tdbsql.ErrTransactionsUnsupported) {
+	if _, err := tx.Exec(`INSERT INTO r20_dest (_id, id) SELECT 'd1', 7 FROM generate_series(1, (SELECT count(*) FROM r20_src))`); err != nil {
 		_ = tx.Rollback()
-		t.Fatalf("expected ErrTransactionsUnsupported for transactional INSERT ... SELECT FROM generate_series with subquery arg, got %v", err)
+		t.Fatalf("transactional INSERT ... SELECT FROM generate_series with subquery arg: %v", err)
+	}
+	var destInTx int64
+	if err := tx.QueryRow(`SELECT count(*) FROM r20_dest`).Scan(&destInTx); err != nil || destInTx != 1 {
+		_ = tx.Rollback()
+		t.Fatalf("r20_dest count in tx = (%d, %v), want (1, nil)", destInTx, err)
 	}
 	_ = tx.Rollback()
+	var destAfterRollback int64
+	if err := db.QueryRow(`SELECT count(*) FROM r20_dest`).Scan(&destAfterRollback); err != nil || destAfterRollback != 0 {
+		t.Fatalf("r20_dest count after rollback = (%d, %v), want (0, nil)", destAfterRollback, err)
+	}
 
 	// 2. P2: Quote PG17 non-unreserved keywords (TYPE_FUNC_NAME_KEYWORD & COL_NAME_KEYWORD) in format('%I', ...) (#4823697790).
 	for _, tc := range []struct {

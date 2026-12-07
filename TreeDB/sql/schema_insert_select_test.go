@@ -517,7 +517,7 @@ func TestInsertIntoSelectPreservesNativeVectorAndUint64(t *testing.T) {
 	}
 }
 
-func TestInsertIntoSelectInTxRejectsTableReadingSubquery(t *testing.T) {
+func TestInsertIntoSelectInTxTableReadingSubquery(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "db")
 	db, err := stdsql.Open("treedb", dir+"?format=json")
 	if err != nil {
@@ -531,6 +531,9 @@ func TestInsertIntoSelectInTxRejectsTableReadingSubquery(t *testing.T) {
 	if _, err := db.Exec(`CREATE TABLE tx_sub_dst WITH (document_format = 'json')`); err != nil {
 		t.Fatalf("CREATE tx_sub_dst: %v", err)
 	}
+	if _, err := db.Exec(`INSERT INTO tx_sub_src (id, name) VALUES (1, 'base')`); err != nil {
+		t.Fatalf("seed tx_sub_src: %v", err)
+	}
 
 	tx, err := db.BeginTx(context.Background(), nil)
 	if err != nil {
@@ -538,15 +541,48 @@ func TestInsertIntoSelectInTxRejectsTableReadingSubquery(t *testing.T) {
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	if _, err := tx.Exec(`INSERT INTO tx_sub_src (id, name) VALUES (1, 'staged')`); err != nil {
+	// Concurrent committed write after tx started must NOT be visible in tx's snapshot.
+	if _, err := db.Exec(`INSERT INTO tx_sub_src (id, name) VALUES (99, 'concurrent')`); err != nil {
+		t.Fatalf("concurrent INSERT tx_sub_src: %v", err)
+	}
+
+	// Uncommitted staged write inside tx MUST be visible via RYOW.
+	if _, err := tx.Exec(`INSERT INTO tx_sub_src (id, name) VALUES (2, 'staged')`); err != nil {
 		t.Fatalf("tx INSERT tx_sub_src: %v", err)
 	}
-	_, err = tx.Exec(`INSERT INTO tx_sub_dst (id, name) SELECT (SELECT COUNT(*) FROM tx_sub_src), 'bypass'`)
-	if err == nil {
-		t.Fatalf("expected error for table-reading scalar subquery inside transaction INSERT SELECT, got nil")
+
+	if _, err := tx.Exec(`INSERT INTO tx_sub_dst (id, name) SELECT (SELECT COUNT(*) FROM tx_sub_src), 'ryow'`); err != nil {
+		t.Fatalf("tx INSERT INTO ... SELECT scalar subquery: %v", err)
 	}
-	if !errors.Is(err, tdbsql.ErrTransactionsUnsupported) {
-		t.Fatalf("got err %v, want ErrTransactionsUnsupported", err)
+
+	// Inside tx: COUNT(*) must be 2 (base + staged, excluding concurrent).
+	var gotID int64
+	var gotName string
+	if err := tx.QueryRow(`SELECT id, name FROM tx_sub_dst`).Scan(&gotID, &gotName); err != nil {
+		t.Fatalf("tx SELECT tx_sub_dst: %v", err)
+	}
+	if gotID != 2 || gotName != "ryow" {
+		t.Fatalf("tx tx_sub_dst = (%d, %q), want (2, \"ryow\")", gotID, gotName)
+	}
+
+	// Outside tx: uncommitted insert into tx_sub_dst must NOT be visible before commit.
+	var outsideCnt int64
+	if err := db.QueryRow(`SELECT COUNT(*) FROM tx_sub_dst`).Scan(&outsideCnt); err != nil {
+		t.Fatalf("outside COUNT tx_sub_dst: %v", err)
+	}
+	if outsideCnt != 0 {
+		t.Fatalf("outside tx_sub_dst count before commit = %d, want 0", outsideCnt)
+	}
+
+	if err := tx.Commit(); err != nil {
+		t.Fatalf("tx.Commit: %v", err)
+	}
+
+	if err := db.QueryRow(`SELECT id, name FROM tx_sub_dst`).Scan(&gotID, &gotName); err != nil {
+		t.Fatalf("post-commit SELECT tx_sub_dst: %v", err)
+	}
+	if gotID != 2 || gotName != "ryow" {
+		t.Fatalf("post-commit tx_sub_dst = (%d, %q), want (2, \"ryow\")", gotID, gotName)
 	}
 }
 
