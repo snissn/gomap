@@ -3344,3 +3344,80 @@ func TestPGWire_NextMsgIsSyncAndAutocommitFastPath(t *testing.T) {
 		t.Fatalf("expected isSingleRowAtomicDML == false for read-dependent UPDATE assignment")
 	}
 }
+
+func TestPGWire_DirectStreamSelectTextBinaryAndSchemaChange(t *testing.T) {
+	env := startTestServer(t, Config{DefaultEngine: "row"})
+	c := dialPG(t, "tcp", env.addr, false)
+	defer c.close()
+
+	if res := c.simpleQuery(`CREATE TABLE ds_t (id bigint NOT NULL PRIMARY KEY, bucket bigint NOT NULL, payload bytea NOT NULL) ENGINE = row`); res.err != nil {
+		t.Fatalf("CREATE TABLE: %v", res.err)
+	}
+	if res := c.simpleQuery(`INSERT INTO ds_t (id, bucket, payload) VALUES (1, 10, 'YWI='), (2, 10, 'Y2Q='), (3, 20, 'ZWY=')`); res.err != nil {
+		t.Fatalf("INSERT: %v", res.err)
+	}
+
+	// Text format extended-protocol point & range SELECT via StreamSelect fast path.
+	c.writeParse("sel_rng", "SELECT id, bucket, payload FROM ds_t WHERE id >= $1 AND id < $2 ORDER BY id", []uint32{OIDInt8, OIDInt8})
+	c.writeDescribe('S', "sel_rng")
+	c.writeBind("", "sel_rng", []int16{FormatText, FormatText}, [][]byte{[]byte("1"), []byte("3")}, []int16{FormatText, FormatText, FormatText})
+	c.writeExecute("", 0)
+	c.writeSync()
+
+	readRow := func() [][]byte {
+		t.Helper()
+		typ, payload, err := c.readMsg()
+		if err != nil || typ != respDataRow {
+			t.Fatalf("expected DataRow, got %q err=%v", typ, err)
+		}
+		return parseDataRow(payload)
+	}
+	expectMsg(t, c, respParseComplete)
+	expectMsg(t, c, respParamDescription)
+	expectMsg(t, c, respRowDescription)
+	expectMsg(t, c, respBindComplete)
+	r1 := readRow()
+	r2 := readRow()
+	expectCommandComplete(t, c, "SELECT 2")
+	expectReady(t, c, 'I')
+	if string(r1[0]) != "1" || string(r1[1]) != "10" || string(r1[2]) != `\x6162` {
+		t.Fatalf("text row 1 = %q, want [1 10 \\x6162]", r1)
+	}
+	if string(r2[0]) != "2" || string(r2[1]) != "10" || string(r2[2]) != `\x6364` {
+		t.Fatalf("text row 2 = %q, want [2 10 \\x6364]", r2)
+	}
+
+	// Binary format extended-protocol SELECT via StreamSelect fast path.
+	c.writeBind("", "sel_rng", []int16{FormatText, FormatText}, [][]byte{[]byte("2"), []byte("4")}, []int16{FormatBinary, FormatBinary, FormatBinary})
+	c.writeExecute("", 0)
+	c.writeSync()
+
+	expectMsg(t, c, respBindComplete)
+	b1 := readRow()
+	b2 := readRow()
+	expectCommandComplete(t, c, "SELECT 2")
+	expectReady(t, c, 'I')
+	if len(b1[0]) != 8 || binary.BigEndian.Uint64(b1[0]) != 2 || string(b1[2]) != "cd" {
+		t.Fatalf("binary row 1 = (%x, %q), want (2, cd)", b1[0], b1[2])
+	}
+	if len(b2[0]) != 8 || binary.BigEndian.Uint64(b2[0]) != 3 || string(b2[2]) != "ef" {
+		t.Fatalf("binary row 2 = (%x, %q), want (3, ef)", b2[0], b2[2])
+	}
+
+	// Schema change after Parse must fall back and report cached-plan type mismatch.
+	if res := c.simpleQuery(`DROP TABLE ds_t`); res.err != nil {
+		t.Fatalf("DROP TABLE: %v", res.err)
+	}
+	if res := c.simpleQuery(`CREATE TABLE ds_t (id bigint NOT NULL PRIMARY KEY, bucket text NOT NULL, payload bytea NOT NULL) ENGINE = row`); res.err != nil {
+		t.Fatalf("re-CREATE TABLE: %v", res.err)
+	}
+	c.writeBind("", "sel_rng", []int16{FormatText, FormatText}, [][]byte{[]byte("1"), []byte("3")}, nil)
+	c.writeExecute("", 0)
+	c.writeSync()
+	expectMsg(t, c, respBindComplete)
+	typ, _, err := c.readMsg()
+	if err != nil || typ != 'E' {
+		t.Fatalf("expected ErrorResponse after schema change, got %q err=%v", typ, err)
+	}
+	expectReady(t, c, 'I')
+}

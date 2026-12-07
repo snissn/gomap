@@ -1,0 +1,281 @@
+package main
+
+import (
+	"context"
+	stdsql "database/sql"
+	"fmt"
+	"io"
+	"math"
+	"math/rand"
+	"os"
+	"sort"
+	"strings"
+	"time"
+
+	treedb "github.com/snissn/gomap/TreeDB"
+	"github.com/snissn/gomap/TreeDB/collections"
+	tdbsql "github.com/snissn/gomap/TreeDB/sql"
+)
+
+// runMultiEngineShowcase benchmarks TreeDB's ENGINE = hybrid (HTAP columnar
+// sidecar GROUP BY + row-primary OLTP point reads) and ENGINE = vector
+// (native HNSW ANN via VECTOR_DISTANCE) directly through Go database/sql with
+// zero PostgreSQL server process and ProfileCommandWALDurable durability.
+func runMultiEngineShowcase(ctx context.Context, cfg config, out io.Writer) error {
+	dir := cfg.dir
+	cleanupDir := false
+	if dir == "" {
+		var err error
+		dir, err = os.MkdirTemp("", "treedb-multi-engine-sql-*")
+		if err != nil {
+			return err
+		}
+		cleanupDir = true
+	}
+	if cleanupDir {
+		defer func() { _ = os.RemoveAll(dir) }()
+	}
+
+	opts := treedb.OptionsFor(treedb.ProfileCommandWALDurable, dir)
+	opts.ValueLog.PointerThreshold = 1536
+	opts.ValueLog.Compression = treedb.ValueLogCompressionOff
+	opts.MemtableMode = "cow_btree"
+	opts.COWMemtableLimits = treedb.StandaloneCOWMemtableLimits()
+	opts.IndexOuterLeavesInValueLog = false
+	opts.LeafPageReadCacheEntries = -1
+	opts.MemtableShards = 1
+
+	owner, err := treedb.Open(opts)
+	if err != nil {
+		return fmt.Errorf("open treedb: %w", err)
+	}
+	defer func() { _ = owner.Close() }()
+	backend, err := owner.NativeSemanticBackend()
+	if err != nil {
+		return fmt.Errorf("native semantic backend: %w", err)
+	}
+	mgr := collections.NewCollectionManager(backend)
+	defer func() { _ = mgr.Close() }()
+	db := tdbsql.OpenDB(mgr)
+	defer func() { _ = db.Close() }()
+	db.SetMaxOpenConns(8)
+	db.SetMaxIdleConns(8)
+
+	emit := newJSONEmitter(out)
+
+	// --- 1. ENGINE = hybrid (HTAP: columnar sidecar GROUP BY + row-primary point lookup) ---
+	htapRows := cfg.rows
+	if htapRows <= 0 {
+		htapRows = 64000
+	}
+	if _, err := db.ExecContext(ctx, `CREATE TABLE htap_events (
+		id BIGINT NOT NULL PRIMARY KEY,
+		dept TEXT NOT NULL,
+		amount BIGINT NOT NULL
+	) ENGINE = hybrid WITH (columns = 'dept,amount')`); err != nil {
+		return fmt.Errorf("create htap_events: %w", err)
+	}
+
+	const numDepts = 50
+	const batchSize = 2000
+	depts := make([]string, numDepts)
+	for i := 0; i < numDepts; i++ {
+		depts[i] = fmt.Sprintf("dept_%02d", i)
+	}
+
+	t0 := time.Now()
+	for base := 0; base < htapRows; base += batchSize {
+		n := min(batchSize, htapRows-base)
+		var sb strings.Builder
+		sb.WriteString("INSERT INTO htap_events (id, dept, amount) VALUES ")
+		args := make([]any, 0, n*3)
+		for i := 0; i < n; i++ {
+			if i > 0 {
+				sb.WriteByte(',')
+			}
+			id := int64(base + i)
+			sb.WriteString("(?, ?, ?)")
+			args = append(args, id, depts[id%numDepts], (id*17)%10000)
+		}
+		if _, err := db.ExecContext(ctx, sb.String(), args...); err != nil {
+			return fmt.Errorf("seed htap_events batch %d: %w", base, err)
+		}
+	}
+	htapLoadSec := time.Since(t0).Seconds()
+
+	var hybEngine, hybRoute, hybIdxs, hybPreds, hybNotes string
+	if err := db.QueryRowContext(ctx, `EXPLAIN SELECT dept, COUNT(*), SUM(amount) FROM htap_events GROUP BY dept`).Scan(&hybEngine, &hybRoute, &hybIdxs, &hybPreds, &hybNotes); err != nil {
+		return fmt.Errorf("explain htap group by: %w", err)
+	}
+
+	// Warmup + timed GROUP BY analytics over ENGINE = hybrid.
+	for i := 0; i < 3; i++ {
+		if err := drainGroupBy(ctx, db, numDepts); err != nil {
+			return err
+		}
+	}
+	groupIters := 25
+	groupLats := make([]float64, 0, groupIters)
+	for i := 0; i < groupIters; i++ {
+		st := time.Now()
+		if err := drainGroupBy(ctx, db, numDepts); err != nil {
+			return err
+		}
+		groupLats = append(groupLats, float64(time.Since(st).Microseconds())/1000.0)
+	}
+	sort.Float64s(groupLats)
+
+	// Timed row-primary point lookups on the exact same ENGINE = hybrid table.
+	ptStmt, err := db.PrepareContext(ctx, `SELECT id, dept, amount FROM htap_events WHERE id = ?`)
+	if err != nil {
+		return fmt.Errorf("prepare htap point: %w", err)
+	}
+	defer func() { _ = ptStmt.Close() }()
+	rng := rand.New(rand.NewSource(42))
+	ptIters := 500
+	ptLats := make([]float64, 0, ptIters)
+	for i := 0; i < ptIters; i++ {
+		target := int64(rng.Intn(htapRows))
+		st := time.Now()
+		var gotID, gotAmt int64
+		var gotDept string
+		if err := ptStmt.QueryRowContext(ctx, target).Scan(&gotID, &gotDept, &gotAmt); err != nil {
+			return fmt.Errorf("htap point id=%d: %w", target, err)
+		}
+		ptLats = append(ptLats, float64(time.Since(st).Microseconds()))
+	}
+	sort.Float64s(ptLats)
+
+	_ = emit.emit(map[string]any{
+		"op":               "multi_engine_hybrid",
+		"engine":           hybEngine,
+		"groupby_route":    hybRoute,
+		"rows":             htapRows,
+		"load_rows_s":      int64(float64(htapRows) / htapLoadSec),
+		"groupby_p50_ms":   round1(groupLats[len(groupLats)/2]),
+		"groupby_p95_ms":   round1(groupLats[(len(groupLats)*95)/100]),
+		"point_p50_us":     round1(ptLats[len(ptLats)/2]),
+		"point_p95_us":     round1(ptLats[(len(ptLats)*95)/100]),
+	})
+
+	// --- 2. ENGINE = vector (10,000 x 128d cosine ANN via SQL VECTOR_DISTANCE) ---
+	const vecRows = 10000
+	const vecDim = 128
+	if _, err := db.ExecContext(ctx, `CREATE TABLE vec_items ENGINE = vector WITH (vector_field = 'emb', vector_dim = 128, metric = 'cosine')`); err != nil {
+		return fmt.Errorf("create vec_items: %w", err)
+	}
+	makeUnitVec := func(seed int64) []float32 {
+		r := rand.New(rand.NewSource(seed))
+		v := make([]float32, vecDim)
+		var norm float64
+		for j := 0; j < vecDim; j++ {
+			x := r.Float32()*2 - 1
+			v[j] = x
+			norm += float64(x) * float64(x)
+		}
+		inv := float32(1.0 / math.Sqrt(norm))
+		for j := range v {
+			v[j] *= inv
+		}
+		return v
+	}
+
+	tv0 := time.Now()
+	const vecBatch = 500
+	for base := 0; base < vecRows; base += vecBatch {
+		n := min(vecBatch, vecRows-base)
+		var sb strings.Builder
+		sb.WriteString("INSERT INTO vec_items (_id, cat, emb) VALUES ")
+		args := make([]any, 0, n*3)
+		for i := 0; i < n; i++ {
+			if i > 0 {
+				sb.WriteByte(',')
+			}
+			id := base + i
+			sb.WriteString("(?, ?, ?)")
+			args = append(args, fmt.Sprintf("v%06d", id), int64(id%10), makeUnitVec(int64(id+1)))
+		}
+		if _, err := db.ExecContext(ctx, sb.String(), args...); err != nil {
+			return fmt.Errorf("seed vec_items batch %d: %w", base, err)
+		}
+	}
+	vecLoadSec := time.Since(tv0).Seconds()
+
+	qVec := makeUnitVec(123456)
+	var vecEngine, vecRoute, vecIdxs, vecPreds, vecNotes string
+	if err := db.QueryRowContext(ctx, `EXPLAIN SELECT _id, VECTOR_DISTANCE(emb, ?) AS dist FROM vec_items ORDER BY dist ASC LIMIT 10`, qVec).Scan(&vecEngine, &vecRoute, &vecIdxs, &vecPreds, &vecNotes); err != nil {
+		return fmt.Errorf("explain vec ann: %w", err)
+	}
+
+	vecStmt, err := db.PrepareContext(ctx, `SELECT _id, VECTOR_DISTANCE(emb, ?) AS dist FROM vec_items ORDER BY dist ASC LIMIT 10`)
+	if err != nil {
+		return fmt.Errorf("prepare vec ann: %w", err)
+	}
+	defer func() { _ = vecStmt.Close() }()
+	const vecIters = 100
+	vecLats := make([]float64, 0, vecIters)
+	for i := 0; i < vecIters; i++ {
+		qv := makeUnitVec(int64(900000 + i))
+		st := time.Now()
+		rows, err := vecStmt.QueryContext(ctx, qv)
+		if err != nil {
+			return fmt.Errorf("vec ann iter %d: %w", i, err)
+		}
+		cnt := 0
+		for rows.Next() {
+			var id string
+			var dist float64
+			if err := rows.Scan(&id, &dist); err != nil {
+				_ = rows.Close()
+				return err
+			}
+			cnt++
+		}
+		_ = rows.Close()
+		if cnt != 10 {
+			return fmt.Errorf("vec ann returned %d rows, want 10", cnt)
+		}
+		vecLats = append(vecLats, float64(time.Since(st).Microseconds())/1000.0)
+	}
+	sort.Float64s(vecLats)
+
+	_ = emit.emit(map[string]any{
+		"op":          "multi_engine_vector",
+		"engine":      vecEngine,
+		"ann_route":   vecRoute,
+		"rows":        vecRows,
+		"dim":         vecDim,
+		"load_rows_s": int64(float64(vecRows) / vecLoadSec),
+		"ann_p50_ms":  round1(vecLats[len(vecLats)/2]),
+		"ann_p95_ms":  round1(vecLats[(len(vecLats)*95)/100]),
+	})
+	return nil
+}
+
+func drainGroupBy(ctx context.Context, db *stdsql.DB, wantGroups int) error {
+	rows, err := db.QueryContext(ctx, `SELECT dept, COUNT(*), SUM(amount) FROM htap_events GROUP BY dept ORDER BY dept`)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = rows.Close() }()
+	n := 0
+	for rows.Next() {
+		var dept string
+		var cnt, sum int64
+		if err := rows.Scan(&dept, &cnt, &sum); err != nil {
+			return err
+		}
+		n++
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	if n != wantGroups {
+		return fmt.Errorf("htap group by returned %d groups, want %d", n, wantGroups)
+	}
+	return nil
+}
+
+func round1(v float64) float64 {
+	return math.Round(v*10) / 10
+}

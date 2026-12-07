@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -13,6 +14,7 @@ import (
 	"strings"
 
 	"github.com/snissn/gomap/TreeDB/collections"
+	"github.com/snissn/gomap/TreeDB/query"
 	tdbsql "github.com/snissn/gomap/TreeDB/sql"
 )
 
@@ -584,6 +586,152 @@ func (wc *wireConn) writeDataRow(vals []any, cols []colDesc) error {
 	}
 	wc.writeBuf = b
 	return wc.writeMsg(respDataRow, b)
+}
+
+// writeQueryValueDataRow writes a PG wire DataRow directly from typed
+// query.Value slices without boxing through database/sql driver.Value or any.
+func (wc *wireConn) writeQueryValueDataRow(vals []query.Value, cols []colDesc) error {
+	b := wc.writeBuf[:0]
+	b = binary.BigEndian.AppendUint16(b, uint16(len(vals)))
+	for i := range vals {
+		v := vals[i]
+		if v.Kind == query.KindMissing || v.Kind == query.KindNull {
+			b = binary.BigEndian.AppendUint32(b, 0xffffffff) // -1 = NULL
+			continue
+		}
+		var oid uint32 = OIDText
+		var format int16 = FormatText
+		if i < len(cols) {
+			oid = cols[i].OID
+			format = cols[i].Format
+		}
+		lenPos := len(b)
+		b = append(b, 0, 0, 0, 0)
+		startPos := len(b)
+		var err error
+		if format == FormatBinary {
+			b, err = appendEncodedQueryValueBinary(b, v, oid)
+		} else {
+			b, err = appendEncodedQueryValueText(b, v, oid)
+		}
+		if err != nil {
+			wc.writeBuf = b[:0]
+			return err
+		}
+		binary.BigEndian.PutUint32(b[lenPos:lenPos+4], uint32(len(b)-startPos))
+	}
+	wc.writeBuf = b
+	return wc.writeMsg(respDataRow, b)
+}
+
+func appendEncodedQueryValueText(dst []byte, v query.Value, oid uint32) ([]byte, error) {
+	switch v.Kind {
+	case query.KindBool:
+		if v.Bool {
+			return append(dst, 't'), nil
+		}
+		return append(dst, 'f'), nil
+	case query.KindInt64:
+		return strconv.AppendInt(dst, v.I64, 10), nil
+	case query.KindUint64:
+		return strconv.AppendUint(dst, v.U64, 10), nil
+	case query.KindFloat64:
+		return strconv.AppendFloat(dst, v.F64, 'g', -1, 64), nil
+	case query.KindString:
+		return append(dst, v.Bytes...), nil
+	case query.KindBytes:
+		if oid == OIDBytea {
+			dst = append(dst, '\\', 'x')
+			encLen := hex.EncodedLen(len(v.Bytes))
+			start := len(dst)
+			if cap(dst)-start < encLen {
+				grown := make([]byte, start+encLen)
+				copy(grown, dst)
+				dst = grown
+			} else {
+				dst = dst[:start+encLen]
+			}
+			hex.Encode(dst[start:], v.Bytes)
+			return dst, nil
+		}
+		return append(dst, v.Bytes...), nil
+	case query.KindArray, query.KindObject:
+		raw, err := json.Marshal(queryValueToAnyForJSON(v))
+		if err != nil {
+			return dst, err
+		}
+		return append(dst, raw...), nil
+	default:
+		return dst, nil
+	}
+}
+
+func appendEncodedQueryValueBinary(dst []byte, v query.Value, oid uint32) ([]byte, error) {
+	switch oid {
+	case OIDText, OIDVarchar, OIDJSON:
+		return appendEncodedQueryValueText(dst, v, oid)
+	case OIDJSONB:
+		dst = append(dst, 1)
+		return appendEncodedQueryValueText(dst, v, oid)
+	}
+	switch v.Kind {
+	case query.KindInt64:
+		return appendEncodedBinary(dst, v.I64, oid)
+	case query.KindUint64:
+		if v.U64 <= math.MaxInt64 {
+			return appendEncodedBinary(dst, int64(v.U64), oid)
+		}
+		return appendEncodedBinary(dst, strconv.FormatUint(v.U64, 10), oid)
+	case query.KindFloat64:
+		return appendEncodedBinary(dst, v.F64, oid)
+	case query.KindBool:
+		return appendEncodedBinary(dst, v.Bool, oid)
+	case query.KindBytes:
+		return append(dst, v.Bytes...), nil
+	case query.KindString:
+		return append(dst, v.Bytes...), nil
+	case query.KindArray, query.KindObject:
+		raw, err := json.Marshal(queryValueToAnyForJSON(v))
+		if err != nil {
+			return dst, err
+		}
+		return append(dst, raw...), nil
+	default:
+		return dst, nil
+	}
+}
+
+func queryValueToAnyForJSON(v query.Value) any {
+	switch v.Kind {
+	case query.KindMissing, query.KindNull:
+		return nil
+	case query.KindBool:
+		return v.Bool
+	case query.KindInt64:
+		return v.I64
+	case query.KindUint64:
+		return v.U64
+	case query.KindFloat64:
+		return v.F64
+	case query.KindString:
+		return v.AsString()
+	case query.KindBytes:
+		return v.Bytes
+	case query.KindArray:
+		out := make([]any, len(v.Elems))
+		for i, e := range v.Elems {
+			out[i] = queryValueToAnyForJSON(e)
+		}
+		return out
+	case query.KindObject:
+		m := make(map[string]any, len(v.Elems)/2)
+		for i := 0; i+1 < len(v.Elems); i += 2 {
+			m[v.Elems[i].AsString()] = queryValueToAnyForJSON(v.Elems[i+1])
+		}
+		return m
+	default:
+		return nil
+	}
 }
 
 func (wc *wireConn) writeCopyInResponse(overallFormat int8, colFormats []int16) error {

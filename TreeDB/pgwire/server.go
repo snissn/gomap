@@ -52,13 +52,14 @@ type backendKey struct {
 
 // Server implements a pure-Go PostgreSQL Wire Protocol v3 server backed by TreeDB/sql.
 type Server struct {
-	mgr      *collections.CollectionManager
-	db       *stdsql.DB
-	ownsDB   bool
-	cfg      Config
-	nextPID  atomic.Int32
-	baseCtx  context.Context
-	cancelFn context.CancelFunc
+	mgr       *collections.CollectionManager
+	connector *tdbsql.Connector
+	db        *stdsql.DB
+	ownsDB    bool
+	cfg       Config
+	nextPID   atomic.Int32
+	baseCtx   context.Context
+	cancelFn  context.CancelFunc
 
 	mu       sync.Mutex
 	ln       net.Listener
@@ -77,8 +78,11 @@ func New(mgr *collections.CollectionManager, cfg Config) *Server {
 	}
 	cfg.DefaultEngine = strings.ToLower(strings.TrimSpace(cfg.DefaultEngine))
 
-	var db *stdsql.DB
-	ownsDB := false
+	var (
+		db        *stdsql.DB
+		connector *tdbsql.Connector
+		ownsDB    bool
+	)
 	if cfg.DB != nil {
 		db = cfg.DB
 	} else if mgr != nil {
@@ -87,20 +91,22 @@ func New(mgr *collections.CollectionManager, cfg Config) *Server {
 			opts = append(opts, tdbsql.WithDefaultFormat(cfg.DefaultFormat))
 		}
 		opts = append(opts, cfg.SQLOptions...)
-		db = tdbsql.OpenDB(mgr, opts...)
+		connector = tdbsql.NewConnector(mgr, opts...)
+		db = stdsql.OpenDB(connector)
 		ownsDB = true
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
 	s := &Server{
-		mgr:      mgr,
-		db:       db,
-		ownsDB:   ownsDB,
-		cfg:      cfg,
-		baseCtx:  ctx,
-		cancelFn: cancel,
-		conns:    make(map[net.Conn]struct{}),
-		backends: make(map[backendKey]*connHandler),
+		mgr:       mgr,
+		connector: connector,
+		db:        db,
+		ownsDB:    ownsDB,
+		cfg:       cfg,
+		baseCtx:   ctx,
+		cancelFn:  cancel,
+		conns:     make(map[net.Conn]struct{}),
+		backends:  make(map[backendKey]*connHandler),
 	}
 	s.nextPID.Store(1000)
 	return s
@@ -1214,6 +1220,55 @@ func (c *connHandler) handleExecute(payload []byte) error {
 				return c.wc.writeCommandCompleteCount(ps.tag, 0)
 			}
 			return c.wc.writeCommandComplete(ps.tag)
+		}
+		// Direct streaming fast path for autocommit, non-suspended simple SELECTs:
+		// bypasses database/sql.Stmt/Rows wrapper mutexes, context.WithCancel
+		// goroutine registration, and driver.Value/Rows.Scan boxing.
+		if p.rows == nil && c.tx == nil && c.implicitTx == nil && maxRows == 0 && c.srv.connector != nil && len(p.cols) > 0 {
+			if sel, ok := ps.ast.(*tdbsql.SelectStmt); ok {
+				streamCtx := tdbsql.WithDatabaseName(ctx, c.databaseName())
+				var streamRows int64
+				var wireErr error
+				_, handled, err := c.srv.connector.StreamSelect(streamCtx, sel, p.args, func(cols []string, schema *collections.RowSchema) bool {
+					if len(cols) != len(p.cols) {
+						return false
+					}
+					for i, name := range cols {
+						if p.cols[i].Name != name {
+							return false
+						}
+						if schema != nil {
+							for _, sc := range schema.Columns {
+								if sc.Name == name && rowColTypeToOID(sc.Type) != p.cols[i].OID {
+									return false
+								}
+							}
+						}
+					}
+					return true
+				}, func(vals []query.Value) error {
+					if werr := c.wc.writeQueryValueDataRow(vals, p.cols); werr != nil {
+						wireErr = werr
+						return werr
+					}
+					streamRows++
+					return nil
+				})
+				if handled {
+					p.rowsSent += streamRows
+					p.completed = true
+					if wireErr != nil {
+						return wireErr
+					}
+					if err != nil {
+						return c.failExtended(err)
+					}
+					if ps.tagHasCount {
+						return c.wc.writeCommandCompleteCount(ps.tag, p.rowsSent)
+					}
+					return c.wc.writeCommandComplete(ps.tag)
+				}
+			}
 		}
 		if p.rows == nil {
 			// Use a portal-scoped context (not the per-Execute ctx) so rows remain

@@ -31,6 +31,9 @@ type QueryOptions struct {
 	Workers           int   // <= 0 defaults to runtime.GOMAXPROCS(0)
 	Params            []Value
 	ExactIntSumString bool // opt-in: emit exact decimal string instead of lossy float64 when integer SUM overflows int64/uint64
+	// OmitRowID skips copying Row.ID into materialized QueryResult rows when
+	// callers (such as TreeDB/sql) only consume Row.Values.
+	OmitRowID bool
 }
 
 func (o QueryOptions) effectiveMaxMemoryBytes() int64 {

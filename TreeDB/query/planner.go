@@ -773,6 +773,17 @@ func (cp *CompiledPlan) selectRoute() error {
 		return nil
 	}
 
+	// 5c. Ordered Indexed Row Scan early-stop: when secondary index predicates
+	// exist and ORDER BY is already satisfied by ascending _id / ordered PK,
+	// RouteIndexedRowScan fetches only Offset+Limit primary documents in a
+	// single pass with zero heap or second-pass refetch (strictly dominating
+	// two-pass RouteLateMaterializedTopN).
+	if len(cp.indexPreds) > 0 && !cp.indexResidual && !cp.hasGroupBy && plan.Lookup == nil && !plan.Distinct && plan.Unnest == nil && !cp.needsFullDoc && !cp.scanNeedsRawDoc && len(plan.OrderBy) > 0 && cp.orderByMatchesPrimaryKeyAsc() {
+		cp.explain.Route = RouteIndexedRowScan
+		cp.explain.Notes = append(cp.explain.Notes, "lowered onto Collection.QueryRowsWithIndexes (order satisfied by primary key)")
+		return nil
+	}
+
 	// 6. Late-Materialized Top-N.
 	if cp.rlsReadCheck == nil && cp.tryPlanLateMaterializedTopN(meta) {
 		return nil
