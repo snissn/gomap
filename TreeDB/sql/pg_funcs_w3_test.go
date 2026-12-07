@@ -514,8 +514,14 @@ func TestPGWave3_JsonbSetAndInsert(t *testing.T) {
 
 	// jsonb_insert
 	assertJSONEq(`SELECT jsonb_insert('{"a":1}', '{b}', '2')`, `{"a":1,"b":2}`)
-	// Never overwrites existing object key
-	assertJSONEq(`SELECT jsonb_insert('{"a":1}', '{a}', '2')`, `{"a":1}`)
+	// Attempting to insert an already-existing object key raises an error per PG setPathObject (#4824694038).
+	var existingKeyOut string
+	if err := db.QueryRow(`SELECT jsonb_insert('{"a":1}', '{a}', '2')`).Scan(&existingKeyOut); err == nil {
+		t.Fatalf("expected error for jsonb_insert on existing object key, got %q", existingKeyOut)
+	}
+	if err := db.QueryRow(`SELECT jsonb_insert('{"a":{"x":1}}', '{a,x}', '2')`).Scan(&existingKeyOut); err == nil {
+		t.Fatalf("expected error for nested jsonb_insert on existing object key, got %q", existingKeyOut)
+	}
 	// Array insert before/after
 	assertJSONEq(`SELECT jsonb_insert('[1,2,3]', '{1}', '9')`, `[1,9,2,3]`)
 	assertJSONEq(`SELECT jsonb_insert('[1,2,3]', '{1}', '9', true)`, `[1,2,9,3]`)

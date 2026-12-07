@@ -4467,8 +4467,8 @@ func applyJSONBNodeModify(cur jsonbNode, path []string, newVal jsonbNode, isInse
 		if isLast {
 			if foundIdx >= 0 {
 				if isInsert {
-					// jsonb_insert never overwrites an existing object key.
-					return cur, nil
+					// PostgreSQL jsonb_insert raises an error if the target key already exists.
+					return jsonbNode{}, fmt.Errorf("cannot replace existing key %q", seg)
 				}
 				if err := budget.charge(int64(len(cur.vals)) * nodeSize); err != nil {
 					return jsonbNode{}, err
