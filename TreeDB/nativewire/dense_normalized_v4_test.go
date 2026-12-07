@@ -40,7 +40,7 @@ func newDenseNormalizedV4Test(t *testing.T) (*Server, *Client, documentservice.I
 		Name: "normalized-v4", Dimension: 2, Metric: documentservice.MetricCosine, TypedInput: true,
 		VectorIndexOptions: &documentservice.BenchmarkVectorIndexOptions{
 			Strategy: collections.VectorIndexStrategyColumnGraph, Representation: collections.VectorIndexRepresentationCosineNormalizedF32V1,
-			QuantizedIndexes: []documentservice.QuantizedIndexInfo{{Name: "embedding.scalar_u8.v1", Codec: collections.QuantizedVectorCodecScalarU8}},
+			QuantizedIndexes: []documentservice.QuantizedIndexInfo{{Name: "embedding.scalar_u8.v1", Codec: collections.QuantizedVectorCodecScalarU8, ScalarU8Calibration: &collections.ScalarU8CalibrationConfig{Mode: collections.ScalarU8CalibrationModeLegacy}}},
 		},
 		ScalarFields: []documentservice.ScalarFieldDeclaration{{Field: "meta.tenant", ValueType: documentservice.ScalarFieldString}},
 	})
@@ -854,7 +854,7 @@ func TestDenseNormalizedV4SurvivesServerRestart(t *testing.T) {
 		Name: "normalized-restart", Dimension: 2, Metric: documentservice.MetricCosine, TypedInput: true,
 		VectorIndexOptions: &documentservice.BenchmarkVectorIndexOptions{
 			Strategy: collections.VectorIndexStrategyColumnGraph, Representation: collections.VectorIndexRepresentationCosineNormalizedF32V1,
-			QuantizedIndexes: []documentservice.QuantizedIndexInfo{{Name: "embedding.scalar_u8.v1", Codec: collections.QuantizedVectorCodecScalarU8}},
+			QuantizedIndexes: []documentservice.QuantizedIndexInfo{{Name: "embedding.scalar_u8.v1", Codec: collections.QuantizedVectorCodecScalarU8, ScalarU8Calibration: &collections.ScalarU8CalibrationConfig{Mode: collections.ScalarU8CalibrationModeLegacy}}},
 		},
 	})
 	if err != nil {
