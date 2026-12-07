@@ -1088,6 +1088,12 @@ func (c *sqlConn) execDMLAST(ctx context.Context, stmt Stmt, args []driver.Named
 		}
 		return driver.RowsAffected(0), nil
 
+	case *AlterTableStmt:
+		if err := ExecAlterTable(ctx, c.connector.mgr, s); err != nil {
+			return nil, err
+		}
+		return driver.RowsAffected(0), nil
+
 	case *CreateViewStmt:
 		if err := ExecCreateView(ctx, c.connector.mgr, s); err != nil {
 			return nil, err
@@ -1135,7 +1141,7 @@ func stmtNumParams(ast Stmt) int {
 	case *CreateTableStmt:
 		return n.NumParam
 	case *DropTableStmt, *CreateIndexStmt, *DropIndexStmt, *ReindexStmt,
-		*TruncateTableStmt, *AlterTableAddColumnStmt, *CreateViewStmt, *DropViewStmt, *ShowTablesStmt:
+		*TruncateTableStmt, *AlterTableAddColumnStmt, *AlterTableStmt, *CreateViewStmt, *DropViewStmt, *ShowTablesStmt:
 		return 0
 	default:
 		return -1

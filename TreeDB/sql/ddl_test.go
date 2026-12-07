@@ -503,7 +503,7 @@ func TestSQLDDLFailClosedNegativeCases(t *testing.T) {
 
 		// Unsupported DDL still returns ErrUnsupportedSQL.
 		for _, unsup := range []string{
-			`ALTER TABLE dup_tbl DROP COLUMN x`,
+			`ALTER TABLE dup_tbl RENAME TO x`,
 			`DROP INDEX idx_missing`,
 			`SHOW DATABASES`,
 		} {
