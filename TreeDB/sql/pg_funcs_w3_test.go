@@ -876,3 +876,46 @@ func TestPGWave3_CodexRound5Regressions(t *testing.T) {
 		t.Fatalf("implicit generate_series alias innerVal = %d, want 1", innerVal)
 	}
 }
+
+func TestPGWave3_CodexRound6Regressions(t *testing.T) {
+	mgr, cleanup := openTestManager(t)
+	defer cleanup()
+	db := tdbsql.OpenDB(mgr)
+	defer func() { _ = db.Close() }()
+
+	// 1. regexp_instr with start > 1 must not let earlier matches consume eligible matches (#4820747205).
+	instrCases := []struct {
+		sql  string
+		want int64
+	}{
+		{`SELECT regexp_instr('abc', '^abc|bc', 2)`, 2},
+		{`SELECT regexp_instr('abc', '^abc|bc', 1)`, 1},
+		{`SELECT regexp_instr('abc', '^.', 2)`, 0},
+		{`SELECT regexp_instr('foobar', '\bbar', 4, 1)`, 0},
+		{`SELECT regexp_instr('foo bar', '\bbar', 4, 1)`, 5},
+	}
+	for _, tc := range instrCases {
+		var got int64
+		if err := db.QueryRow(tc.sql).Scan(&got); err != nil {
+			t.Fatalf("%s: err: %v", tc.sql, err)
+		}
+		if got != tc.want {
+			t.Fatalf("%s: got %d, want %d", tc.sql, got, tc.want)
+		}
+	}
+
+	// 2. FX mode enforces exact separator/whitespace matching in to_timestamp and to_date (#4820747213).
+	var dtOut string
+	if err := db.QueryRow(`SELECT to_timestamp('2000    JUN', 'FXYYYY MON')`).Scan(&dtOut); err == nil {
+		t.Fatalf("expected error for extra whitespace under FX mode, got %q", dtOut)
+	}
+	if err := db.QueryRow(`SELECT to_date('2024/02/03', 'FXYYYY-MM-DD')`).Scan(&dtOut); err == nil {
+		t.Fatalf("expected error for mismatched separator under FX mode, got %q", dtOut)
+	}
+	if err := db.QueryRow(`SELECT to_timestamp('2000 JUN', 'FXYYYY MON')`).Scan(&dtOut); err != nil || dtOut != "2000-06-01 00:00:00" {
+		t.Fatalf("to_timestamp('2000 JUN', 'FXYYYY MON') = (%q, %v), want 2000-06-01 00:00:00", dtOut, err)
+	}
+	if err := db.QueryRow(`SELECT to_date('2024-02-03', 'FXYYYY-MM-DD')`).Scan(&dtOut); err != nil || dtOut != "2024-02-03" {
+		t.Fatalf("to_date('2024-02-03', 'FXYYYY-MM-DD') = (%q, %v), want 2024-02-03", dtOut, err)
+	}
+}

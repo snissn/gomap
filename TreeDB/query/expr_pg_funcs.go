@@ -1857,7 +1857,16 @@ func pgParseDateTime(s, fmtStr string) (time.Time, error) {
 	loc := time.UTC
 
 	si := 0
+	fx := false
+	fi := 0
+	if hasPrefixFold(fmtStr, "FX") {
+		fx = true
+		fi = 2
+	}
 	skipSpaces := func() {
+		if fx {
+			return
+		}
 		for si < len(s) && (s[si] == ' ' || s[si] == '\t') {
 			si++
 		}
@@ -1878,7 +1887,7 @@ func pgParseDateTime(s, fmtStr string) (time.Time, error) {
 		return val, nil
 	}
 
-	for fi := 0; fi < len(fmtStr); {
+	for fi < len(fmtStr) {
 		if fmtStr[fi] == '"' {
 			fi++
 			for fi < len(fmtStr) && fmtStr[fi] != '"' {
@@ -2176,10 +2185,17 @@ func pgParseDateTime(s, fmtStr string) (time.Time, error) {
 			}
 			fi += 2
 		default:
-			// Match literal separator / whitespace. Outside FX mode, a non-alphanumeric
-			// template separator matches any single non-alphanumeric input separator.
+			// Match literal separator / whitespace. In FX mode, every template character
+			// must match the exact single input character; outside FX mode, whitespace
+			// skips runs of spaces/tabs and a non-alphanumeric separator matches any
+			// single non-alphanumeric input separator.
 			c := fmtStr[fi]
-			if c == ' ' || c == '\t' {
+			if fx {
+				if si >= len(s) || s[si] != c {
+					return time.Time{}, fmt.Errorf("invalid value %q for format %q: expected %q", s, fmtStr, c)
+				}
+				si++
+			} else if c == ' ' || c == '\t' {
 				skipSpaces()
 			} else if !isASCIIAlphaNum(c) {
 				skipSpaces()
@@ -2452,6 +2468,40 @@ var pgLongestRegexpCache struct {
 // pgRegexpIsGreedy reports whether pat uses greedy (longest-match) whole-RE
 // selection under PostgreSQL's POSIX matching rules: an alternation (|) is
 // always greedy; otherwise greediness follows the first quantified atom.
+// pgRewriteForNonZeroStart rewrites pat for searching a non-zero suffix s[startByte:]
+// by replacing start-of-text anchors (\A and non-multiline ^) with OpNoMatch so they
+// cannot spuriously match at startByte while still allowing other branches (e.g. ^abc|bc)
+// to match from startByte without being consumed by earlier matches.
+func pgRewriteForNonZeroStart(pat string) (rewritten string, hasLineOrWordAnchor bool, err error) {
+	ast, err := syntax.Parse(pat, syntax.Perl)
+	if err != nil {
+		return "", false, err
+	}
+	var walk func(n *syntax.Regexp)
+	walk = func(n *syntax.Regexp) {
+		if n == nil {
+			return
+		}
+		switch n.Op {
+		case syntax.OpBeginText:
+			n.Op = syntax.OpNoMatch
+			n.Sub = nil
+			n.Rune = nil
+		case syntax.OpBeginLine, syntax.OpWordBoundary, syntax.OpNoWordBoundary:
+			hasLineOrWordAnchor = true
+		}
+		for _, sub := range n.Sub {
+			walk(sub)
+		}
+	}
+	walk(ast)
+	return ast.String(), hasLineOrWordAnchor, nil
+}
+
+func isASCIIWordRune(r rune) bool {
+	return (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '_'
+}
+
 func pgRegexpIsGreedy(pat string) bool {
 	ast, err := syntax.Parse(pat, syntax.Perl)
 	if err != nil || ast == nil {
@@ -2883,7 +2933,8 @@ func (ce *CompiledExpr) evalRegexpInstr(tuple []Value, meta RowMeta, arena *Byte
 		return Value{}, fmt.Errorf("%w: regexp_instr occurrence N=%d exceeds match/capture budget (%d)", ErrMemoryLimitExceeded, nOcc, maxMatches)
 	}
 
-	// Find N-th occurrence while preserving full-string anchor/word-boundary context.
+	// Find N-th occurrence while preserving full-string anchor/word-boundary context
+	// and without letting earlier matches (< startByte) consume eligible matches at >= startByte.
 	var loc []int
 	baseOffset := 0
 	if start == 1 {
@@ -2901,23 +2952,61 @@ func (ce *CompiledExpr) evalRegexpInstr(tuple []Value, meta RowMeta, arena *Byte
 		}
 		loc = allLocs[nOcc-1]
 	} else {
-		allLocs := re.FindAllStringSubmatchIndex(s, maxMatches+1)
-		var seen int64
-		for _, m := range allLocs {
-			if m[0] < startByte {
-				continue
-			}
-			seen++
-			if seen == nOcc {
-				loc = m
-				break
-			}
+		rewrittenPat, hasLineOrWord, rwErr := pgRewriteForNonZeroStart(fullPat)
+		if rwErr != nil {
+			return Value{}, fmt.Errorf("invalid regular expression: %w", rwErr)
 		}
-		if loc == nil {
-			if len(allLocs) > maxMatches {
-				return Value{}, fmt.Errorf("%w: regexp_instr match count exceeds budget (%d)", ErrMemoryLimitExceeded, maxMatches)
+		reSuffix, _, cErr := compileCachedLongestRegexp(rewrittenPat)
+		if cErr != nil {
+			return Value{}, fmt.Errorf("invalid regular expression: %w", cErr)
+		}
+		if !hasLineOrWord {
+			baseOffset = startByte
+			allLocs := reSuffix.FindAllStringSubmatchIndex(s[startByte:], int(nOcc))
+			if int64(len(allLocs)) < nOcc {
+				return Int64Value(0), nil
 			}
-			return Int64Value(0), nil
+			loc = allLocs[nOcc-1]
+		} else {
+			// Preserve exact previous-rune context for OpBeginLine / \b / \B at startByte.
+			prevRune, _ := utf8.DecodeLastRuneInString(s[:startByte])
+			baseOffset = startByte
+			sub := s[startByte:]
+			allLocs := reSuffix.FindAllStringSubmatchIndex(sub, int(nOcc))
+			if len(allLocs) > 0 && allLocs[0][0] == 0 {
+				// Verify whether the byte-0 match on s[startByte:] is genuine given prevRune.
+				sentinel := " "
+				if prevRune == '\n' {
+					sentinel = "\n"
+				} else if isASCIIWordRune(prevRune) {
+					sentinel = "a"
+				}
+				probe := sentinel + sub
+				probeLocs := reSuffix.FindAllStringSubmatchIndex(probe, 2)
+				validAtZero := false
+				for _, pm := range probeLocs {
+					if pm[0] == 1 {
+						validAtZero = true
+						break
+					}
+				}
+				if !validAtZero {
+					// Byte-0 match was a spurious boundary; search from the next rune.
+					if len(sub) == 0 {
+						return Int64Value(0), nil
+					}
+					_, firstSz := utf8.DecodeRuneInString(sub)
+					if firstSz <= 0 {
+						firstSz = 1
+					}
+					baseOffset = startByte + firstSz
+					allLocs = reSuffix.FindAllStringSubmatchIndex(sub[firstSz:], int(nOcc))
+				}
+			}
+			if int64(len(allLocs)) < nOcc {
+				return Int64Value(0), nil
+			}
+			loc = allLocs[nOcc-1]
 		}
 	}
 
