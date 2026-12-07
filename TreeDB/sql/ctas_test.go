@@ -1155,4 +1155,40 @@ func TestCreateTableAsSelect(t *testing.T) {
 			t.Fatalf("(ARRAY[1,'2']::int[])[1] = %d, want 1", h)
 		}
 	})
+
+	t.Run("round21_untyped_doc_field_ctas_with_no_data", func(t *testing.T) {
+		if _, err := db.Exec(`CREATE TABLE untyped_docs ENGINE = document`); err != nil {
+			t.Fatalf("CREATE TABLE untyped_docs: %v", err)
+		}
+		if _, err := db.Exec(`INSERT INTO untyped_docs (_id, n) VALUES ('d1', 9007199254740993)`); err != nil {
+			t.Fatalf("INSERT untyped_docs: %v", err)
+		}
+		if _, err := db.Exec(`CREATE TABLE untyped_cp AS SELECT n FROM untyped_docs WITH NO DATA`); err != nil {
+			t.Fatalf("CTAS untyped n WITH NO DATA: %v", err)
+		}
+		if _, err := db.Exec(`INSERT INTO untyped_cp SELECT n FROM untyped_docs`); err != nil {
+			t.Fatalf("INSERT untyped n: %v", err)
+		}
+		var got string
+		if err := db.QueryRow(`SELECT n FROM untyped_cp`).Scan(&got); err != nil {
+			t.Fatalf("SELECT untyped_cp: %v", err)
+		}
+		if got != "9007199254740993" {
+			t.Fatalf("untyped_cp n = %q, want 9007199254740993", got)
+		}
+
+		if _, err := db.Exec(`CREATE TABLE untyped_coalesce_cp AS SELECT COALESCE(n, 1.5) AS n FROM untyped_docs WITH NO DATA`); err != nil {
+			t.Fatalf("CTAS COALESCE(untyped n, 1.5) WITH NO DATA: %v", err)
+		}
+		if _, err := db.Exec(`INSERT INTO untyped_coalesce_cp SELECT COALESCE(n, 1.5) FROM untyped_docs`); err != nil {
+			t.Fatalf("INSERT COALESCE(untyped n, 1.5): %v", err)
+		}
+		var gotCoalesce string
+		if err := db.QueryRow(`SELECT n FROM untyped_coalesce_cp`).Scan(&gotCoalesce); err != nil {
+			t.Fatalf("SELECT untyped_coalesce_cp: %v", err)
+		}
+		if gotCoalesce != "9007199254740993" {
+			t.Fatalf("untyped_coalesce_cp n = %q, want 9007199254740993", gotCoalesce)
+		}
+	})
 }

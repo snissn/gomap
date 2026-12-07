@@ -2012,14 +2012,29 @@ func inferCTASExprType(
 	case *IdentExpr:
 		p := n.Path()
 		if t, ok := sourceTypes[p]; ok {
+			if t == "" {
+				return ctasTypeMixed
+			}
 			return t
 		}
 		if len(n.Parts) > 1 {
-			if t, ok := sourceTypes[n.Parts[len(n.Parts)-1]]; ok {
+			last := n.Parts[len(n.Parts)-1]
+			if t, ok := sourceTypes[last]; ok {
+				if t == "" {
+					return ctasTypeMixed
+				}
 				return t
 			}
+			if last == "_id" {
+				return "TEXT"
+			}
+		} else if p == "_id" {
+			return "TEXT"
 		}
-		return ""
+		// Untyped document fields have dynamic runtime types; preserve lossless
+		// document fallback instead of defaulting to TEXT or letting sibling
+		// branches (e.g. COALESCE(n, 1.5)) narrow the column type.
+		return ctasTypeMixed
 	case *LiteralExpr:
 		switch n.Val.Kind {
 		case query.KindInt64:
