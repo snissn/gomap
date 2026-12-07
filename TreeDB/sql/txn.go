@@ -1429,7 +1429,7 @@ func (c *sqlConn) execQueryASTInTx(ctx context.Context, stmt Stmt, args []driver
 		if err := validateExplainOptions(sel.ExplainOpts); err != nil {
 			return nil, err
 		}
-		cs, err := CompileSelect(col, c.connector.mgr, sel, params, c.connector.cfg.queryOpts)
+		cs, err := compileSelectWithDatabase(col, c.connector.mgr, sel, params, c.connector.cfg.queryOpts, DatabaseNameFromContext(ctx))
 		if err != nil {
 			return nil, err
 		}
@@ -1483,6 +1483,7 @@ func executeSelectInTx(
 
 	sc := &selectCompiler{
 		col:          col,
+		databaseName: DatabaseNameFromContext(ctx),
 		meta:         col.Meta(),
 		stmt:         sel,
 		params:       params,
