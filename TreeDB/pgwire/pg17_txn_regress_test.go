@@ -2,7 +2,6 @@ package pgwire
 
 import (
 	"fmt"
-	"strings"
 	"sync"
 	"testing"
 )
@@ -863,17 +862,7 @@ func TestPGWire_PG17_InsertConflictRegress(t *testing.T) {
 				mustExecOK(t, s1, eng.upsertSQL("ic_conc", "k1", 5, true), 'T')
 				mustExecOK(t, s2, eng.upsertSQL("ic_conc", "k1", 7, true), 'T')
 				mustExecOK(t, s1, `COMMIT`, 'I')
-				res := s2.simpleQuery(`COMMIT`)
-				if res.err == nil {
-					t.Fatalf("RR concurrent ON CONFLICT commit: expected conflict error, got nil")
-				}
-				msg := strings.ToLower(res.err.Message)
-				if res.err.Code != "40001" && !strings.Contains(msg, "conflict") && !strings.Contains(msg, "concurrent") {
-					t.Fatalf("RR concurrent ON CONFLICT commit: got %v, want 40001/conflict", res.err)
-				}
-				if s2.state != 'I' {
-					mustExecOK(t, s2, `ROLLBACK`, 'I')
-				}
+				mustExecErrCode(t, s2, `COMMIT`, SQLStateSerializationFailure, 'I')
 				mustScalarEq(t, s1, fmt.Sprintf(`SELECT v FROM ic_conc WHERE %s = 'k1'`, eng.pkCol), "15")
 
 				// 2) READ COMMITTED: s2 opens RC tx before s1 commits, then upserts and observes s1's committed value.
@@ -892,14 +881,19 @@ func TestPGWire_PG17_InsertConflictRegress(t *testing.T) {
 				// 3) Multi-client concurrent autocommit ON CONFLICT DO UPDATE increments with zero lost updates.
 				const clients = 4
 				const iters = 8
+				conns := make([]*pgTestClient, clients)
+				for cid := 0; cid < clients; cid++ {
+					conns[cid] = dialPG(t, "tcp", env.addr, false)
+					defer conns[cid].close()
+				}
+				start := make(chan struct{})
 				errCh := make(chan error, clients)
 				var wg sync.WaitGroup
 				for cid := 0; cid < clients; cid++ {
 					wg.Add(1)
-					go func(id int) {
+					go func(id int, c *pgTestClient) {
 						defer wg.Done()
-						c := dialPG(t, "tcp", env.addr, false)
-						defer c.close()
+						<-start
 						for j := 0; j < iters; j++ {
 							r := c.simpleQuery(eng.upsertSQL("ic_conc", "counter", 1, true))
 							if r.err != nil {
@@ -907,8 +901,9 @@ func TestPGWire_PG17_InsertConflictRegress(t *testing.T) {
 								return
 							}
 						}
-					}(cid)
+					}(cid, conns[cid])
 				}
+				close(start)
 				wg.Wait()
 				close(errCh)
 				for err := range errCh {
