@@ -56,6 +56,8 @@ func TestPGWire_SQLLogicCompat(t *testing.T) {
 		{"not_in_with_null_nomatch", `SELECT 2 NOT IN (1, NULL)`, "<NULL>"},
 		{"case_when_null", `SELECT CASE NULL WHEN NULL THEN 'bad' ELSE 'ok' END`, "ok"},
 		{"concat_pipe_strings", `SELECT 'foo' || '-' || 'bar'`, "foo-bar"},
+		{"concat_pipe_lower_prec_than_add", `SELECT 'a' || 1 + 2`, "a3"},
+		{"concat_pipe_chain_20_linear", `SELECT 'a'||'b'||'c'||'d'||'e'||'f'||'g'||'h'||'i'||'j'||'k'||'l'||'m'||'n'||'o'||'p'||'q'||'r'||'s'||'t'`, "abcdefghijklmnopqrst"},
 		{"concat_pipe_null_rhs", `SELECT 'a' || NULL`, "<NULL>"},
 		{"concat_pipe_null_lhs", `SELECT NULL || 'b'`, "<NULL>"},
 		{"bool_and_unknown", `SELECT FALSE AND NULL`, "f"},
