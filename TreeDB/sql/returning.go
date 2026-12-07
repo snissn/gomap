@@ -445,9 +445,11 @@ func loadReturningMemTableByIDs(
 
 	tbl := newMemTable(cols)
 	tbl.databaseName = dbName
-	if !hasDoc && len(cols) > 2 {
-		tbl.hidden = make([]bool, len(cols))
-		tbl.hidden[docColIdx] = true
+	tbl.hidden = make([]bool, len(cols))
+	for i, c := range cols {
+		if c != "_id" && c != "_doc" {
+			tbl.hidden[i] = true
+		}
 	}
 	registerReturningTableAliases(tbl, tableName)
 

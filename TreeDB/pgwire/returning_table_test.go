@@ -105,3 +105,52 @@ doneExt:
 		t.Fatalf("extended INSERT RETURNING gotRowDesc=%v gotDataRow=%v tag=%q", gotRowDesc, gotDataRow, gotTag)
 	}
 }
+
+func TestPGWireDocumentReturningStarExtendedProtocol(t *testing.T) {
+	env := startTestServer(t, Config{DefaultEngine: "document"})
+
+	c := dialPG(t, "tcp", env.addr, false)
+	defer c.close()
+
+	r := c.simpleQuery(`CREATE TABLE docs ENGINE = document`)
+	if r.err != nil {
+		t.Fatalf("CREATE TABLE docs error: %v", r.err)
+	}
+
+	// Extended query protocol Parse -> Bind -> Describe -> Execute on schemaless document INSERT ... RETURNING *
+	c.writeParse("doc_ins_star", "INSERT INTO docs (_id, v, w) VALUES ($1, $2, $3) RETURNING *", nil)
+	c.writeBind("p_doc", "doc_ins_star", nil, [][]byte{[]byte("one"), []byte("3"), []byte("4")}, nil)
+	c.writeDescribe('P', "p_doc")
+	c.writeExecute("p_doc", 0)
+	c.writeSync()
+
+	var descCols int
+	var rowCols int
+	var gotTag string
+	for {
+		mt, body, err := c.readMsg()
+		if err != nil {
+			t.Fatalf("readMsg extended doc RETURNING *: %v", err)
+		}
+		switch mt {
+		case 'T':
+			if len(body) >= 2 {
+				descCols = int(body[0])<<8 | int(body[1])
+			}
+		case 'D':
+			if len(body) >= 2 {
+				rowCols = int(body[0])<<8 | int(body[1])
+			}
+		case 'C':
+			gotTag = string(body[:len(body)-1])
+		case 'E':
+			t.Fatalf("extended doc RETURNING * error: %v", parseErrorPayload(body))
+		case 'Z':
+			goto doneDoc
+		}
+	}
+doneDoc:
+	if descCols != 2 || rowCols != 2 || gotTag != "INSERT 0 1" {
+		t.Fatalf("extended doc RETURNING * descCols=%d rowCols=%d tag=%q, want 2/2/'INSERT 0 1'", descCols, rowCols, gotTag)
+	}
+}

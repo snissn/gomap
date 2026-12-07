@@ -415,3 +415,63 @@ func TestPGSerialPersistedHighWaterMarkAcrossDeleteAndReopen(t *testing.T) {
 		}
 	}
 }
+
+func TestPGSerialAddSecondSerialPreservesExistingCounter(t *testing.T) {
+	dir := t.TempDir()
+	ctx := context.Background()
+
+	{
+		d, err := backenddb.Open(backenddb.Options{Dir: dir, Durability: backenddb.DurabilityDurable})
+		if err != nil {
+			t.Fatalf("open backend 1: %v", err)
+		}
+		mgr := collections.NewCollectionManager(d)
+		db := tdbsql.OpenDB(mgr)
+
+		if _, err := db.ExecContext(ctx, "CREATE TABLE multi_seq (id SERIAL PRIMARY KEY, name TEXT)"); err != nil {
+			t.Fatalf("CREATE TABLE multi_seq: %v", err)
+		}
+		if _, err := db.ExecContext(ctx, "INSERT INTO multi_seq (name) VALUES ('r1'), ('r2'), ('r3')"); err != nil {
+			t.Fatalf("INSERT multi_seq: %v", err)
+		}
+		if _, err := db.ExecContext(ctx, "DELETE FROM multi_seq WHERE id >= 2"); err != nil {
+			t.Fatalf("DELETE multi_seq: %v", err)
+		}
+		if _, err := db.ExecContext(ctx, "ALTER TABLE multi_seq ADD COLUMN other SERIAL"); err != nil {
+			t.Fatalf("ALTER TABLE ADD COLUMN other SERIAL: %v", err)
+		}
+		var id, other int64
+		if err := db.QueryRowContext(ctx, "INSERT INTO multi_seq (name) VALUES ('r4') RETURNING id, other").Scan(&id, &other); err != nil {
+			t.Fatalf("INSERT after ALTER: %v", err)
+		}
+		if id != 4 || other != 2 {
+			t.Fatalf("got (id=%d, other=%d), want (4, 2)", id, other)
+		}
+		_ = db.Close()
+		_ = mgr.Close()
+		_ = d.Close()
+	}
+
+	// Reopen and verify both counters persisted independently.
+	{
+		d, err := backenddb.Open(backenddb.Options{Dir: dir, Durability: backenddb.DurabilityDurable})
+		if err != nil {
+			t.Fatalf("open backend 2: %v", err)
+		}
+		mgr := collections.NewCollectionManager(d)
+		db := tdbsql.OpenDB(mgr)
+		defer func() {
+			_ = db.Close()
+			_ = mgr.Close()
+			_ = d.Close()
+		}()
+
+		var id, other int64
+		if err := db.QueryRowContext(ctx, "INSERT INTO multi_seq (name) VALUES ('r5') RETURNING id, other").Scan(&id, &other); err != nil {
+			t.Fatalf("INSERT after reopen: %v", err)
+		}
+		if id != 5 || other != 3 {
+			t.Fatalf("after reopen got (id=%d, other=%d), want (5, 3)", id, other)
+		}
+	}
+}

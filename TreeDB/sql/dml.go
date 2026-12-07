@@ -2123,6 +2123,24 @@ func resetTableSerialSequences(mgr *collections.CollectionManager, table string)
 	serialSeqMu.Unlock()
 }
 
+func initColumnSerialSequence(mgr *collections.CollectionManager, table, colName string, initialVal int64) {
+	if mgr == nil {
+		return
+	}
+	key := serialSeqKey{dbID: mgr.BackendIdentity(), table: table, column: colName}
+	serialSeqMu.Lock()
+	defer serialSeqMu.Unlock()
+	if initialVal > 0 {
+		serialSeqMap[key] = initialVal
+		_ = savePersistedSerialValue(mgr, table, colName, initialVal)
+		return
+	}
+	delete(serialSeqMap, key)
+	if col, err := mgr.OpenCollection(reservedSequencesCollection); err == nil {
+		_, _ = col.DeleteDocument(serialSeqDocID(table, colName))
+	}
+}
+
 func seedSerialColumnMax(
 	ctx context.Context,
 	mgr *collections.CollectionManager,

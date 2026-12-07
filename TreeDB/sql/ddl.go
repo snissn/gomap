@@ -1966,7 +1966,7 @@ func ExecAlterTableAddColumn(ctx context.Context, mgr *collections.CollectionMan
 	}
 	published = true
 	if colDef.AutoIncrement {
-		resetTableSerialSequences(mgr, stmt.Table)
+		initColumnSerialSequence(mgr, stmt.Table, colDef.Name, int64(len(savedIDs)))
 	}
 	if policy.Enabled {
 		if newCol, oErr := mgr.OpenCollection(stmt.Table); oErr == nil {
