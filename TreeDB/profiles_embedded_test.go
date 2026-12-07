@@ -113,6 +113,7 @@ func TestAdaptiveDefaultAndEmbeddedFootprint(t *testing.T) {
 		makeOpts     func(dir string) Options
 		maxIndexSize int64
 		maxHeapDelta int64
+		maxWALSize   int64
 	}{
 		{
 			name:         "default_open",
@@ -127,6 +128,7 @@ func TestAdaptiveDefaultAndEmbeddedFootprint(t *testing.T) {
 			},
 			maxIndexSize: 512 << 10,
 			maxHeapDelta: 8 << 20,
+			maxWALSize:   2 << 20,
 		},
 	}
 
@@ -176,6 +178,20 @@ func TestAdaptiveDefaultAndEmbeddedFootprint(t *testing.T) {
 			if err := d.Checkpoint(); err != nil {
 				_ = d.Close()
 				t.Fatalf("Checkpoint: %v", err)
+			}
+			if tc.maxWALSize > 0 {
+				var walBytes int64
+				if entries, err := os.ReadDir(filepath.Join(dir, "wal")); err == nil {
+					for _, e := range entries {
+						if info, err := e.Info(); err == nil && !info.IsDir() {
+							walBytes += info.Size()
+						}
+					}
+				}
+				if walBytes > tc.maxWALSize {
+					_ = d.Close()
+					t.Fatalf("post-checkpoint embedded wal bytes=%d exceeds max %d", walBytes, tc.maxWALSize)
+				}
 			}
 			if err := d.Close(); err != nil {
 				t.Fatalf("Close: %v", err)

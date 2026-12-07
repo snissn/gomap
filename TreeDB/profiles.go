@@ -96,7 +96,7 @@ const (
 	embeddedMemtableShards                 = 2
 	embeddedJournalLanes                   = 1
 	embeddedChunkSize                      = 256 << 10
-	embeddedWALSegmentTargetBytes    int64 = 4 << 20
+	embeddedWALSegmentTargetBytes    int64 = 1 << 20
 	embeddedFlushBuildConcurrency          = 1
 	embeddedLeafPageReadCacheEntries       = 256
 	embeddedGroupedFrameCacheEntries       = 256
