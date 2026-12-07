@@ -336,7 +336,7 @@ func pgIsValidNumeric(trimmed string, mods []int) bool {
 	if len(mods) == 2 {
 		scale = mods[1]
 	}
-	if prec < 1 || scale < 0 || scale > prec {
+	if prec < 1 || prec > 1000 || scale < -1000 || scale > 1000 {
 		return false
 	}
 	maxIntDigits := int64(prec - scale)
@@ -2177,16 +2177,20 @@ func pgParseDateTime(s, fmtStr string) (time.Time, error) {
 			}
 			fi += 2
 		default:
-			// Match literal separator / whitespace. In FX mode, every template character
-			// must match the exact single input character; outside FX mode, whitespace
-			// skips runs of spaces/tabs and a non-alphanumeric separator matches any
-			// single non-alphanumeric input separator.
+			// Match literal separator / whitespace. In FX mode, each template separator
+			// consumes exactly one input rune without requiring character equality;
+			// outside FX mode, whitespace skips runs of spaces/tabs and a non-alphanumeric
+			// separator matches any single non-alphanumeric input separator.
 			c := fmtStr[fi]
 			if fx {
-				if si >= len(s) || s[si] != c {
-					return time.Time{}, fmt.Errorf("invalid value %q for format %q: expected %q", s, fmtStr, c)
+				if si >= len(s) {
+					return time.Time{}, fmt.Errorf("invalid value %q for format %q: unexpected end of input", s, fmtStr)
 				}
-				si++
+				_, ssz := utf8.DecodeRuneInString(s[si:])
+				if ssz <= 0 {
+					ssz = 1
+				}
+				si += ssz
 			} else if c == ' ' || c == '\t' {
 				skipSpaces()
 			} else if !isASCIIAlphaNum(c) {
@@ -2754,6 +2758,7 @@ func pgFindAllRegexpMatches(s, fullPat string, re *regexp.Regexp, startByte, lim
 	}
 	var reSuffix *regexp.Regexp
 	var reAtZero *regexp.Regexp
+	var reAfterPrev *regexp.Regexp
 	var hasLineOrWord bool
 	var suffixInit bool
 
@@ -2773,8 +2778,17 @@ func pgFindAllRegexpMatches(s, fullPat string, re *regexp.Regexp, startByte, lim
 		reSuffix = rs
 		hasLineOrWord = hlw
 		if hasLineOrWord {
-			// Anchor pattern immediately after a 1-byte sentinel so sentinel never consumes
-			// bytes from sub and exact prevRune context is visible to OpBeginLine / \b / \B.
+			// reAfterPrev uses non-greedy (?s:\A.+?) over s[pos-prevSz:] to locate
+			// the earliest valid match position >= pos in a single O(N) RE2 pass
+			// while preserving exact preceding-rune context for OpBeginLine/\b/\B.
+			apPat := "(?s:\\A.+?)(" + rewrittenPat + ")"
+			ap, _, err := compileCachedRegexp(apPat)
+			if err != nil {
+				return fmt.Errorf("invalid regular expression: %w", err)
+			}
+			reAfterPrev = ap
+			// reAtZero extracts exact PostgreSQL match selection (greedy or non-greedy)
+			// anchored immediately after the preceding rune at that match position.
 			azPat := "(?s:\\A.)(?:" + rewrittenPat + ")"
 			az, _, err := compileCachedLongestRegexp(azPat)
 			if err != nil {
@@ -2798,48 +2812,47 @@ func pgFindAllRegexpMatches(s, fullPat string, re *regexp.Regexp, startByte, lim
 			if err := initSuffix(); err != nil {
 				return nil, err
 			}
-			sub := s[pos:]
-			cand := reSuffix.FindStringSubmatchIndex(sub)
-			if cand == nil {
-				break
-			}
-			if cand[0] == 0 && hasLineOrWord {
-				// Slice s[pos-prevSz:] in-place (zero allocation): (?s:\A.) consumes
-				// exactly the preceding UTF-8 rune so (?:rewrittenPat) starts at pos
-				// with exact full-string line/word-boundary context.
-				_, prevSz := utf8.DecodeLastRuneInString(s[:pos])
-				if prevSz <= 0 {
-					prevSz = 1
+			if !hasLineOrWord {
+				sub := s[pos:]
+				cand := reSuffix.FindStringSubmatchIndex(sub)
+				if cand == nil {
+					break
 				}
-				probe := s[pos-prevSz:]
-				az := reAtZero.FindStringSubmatchIndex(probe)
-				if az == nil {
-					if len(sub) == 0 {
-						break
-					}
-					_, firstSz := utf8.DecodeRuneInString(sub)
-					if firstSz <= 0 {
-						firstSz = 1
-					}
-					pos += firstSz
-					continue
-				}
-				// Shift indices back by -prevSz and map to full s.
-				m = make([]int, len(az))
-				m[0] = pos
-				m[1] = pos + az[1] - prevSz
-				for k := 2; k < len(az); k++ {
-					if az[k] >= 0 {
-						m[k] = pos + az[k] - prevSz
+				m = make([]int, len(cand))
+				for k := range cand {
+					if cand[k] >= 0 {
+						m[k] = pos + cand[k]
 					} else {
 						m[k] = -1
 					}
 				}
 			} else {
-				m = make([]int, len(cand))
-				for k := range cand {
-					if cand[k] >= 0 {
-						m[k] = pos + cand[k]
+				// Single O(N) pass over zero-copy s[pos-prevSz:] finds the earliest
+				// genuine match >= pos with exact preceding-rune line/word context.
+				_, prevSz := utf8.DecodeLastRuneInString(s[:pos])
+				if prevSz <= 0 {
+					prevSz = 1
+				}
+				probe := s[pos-prevSz:]
+				ap := reAfterPrev.FindStringSubmatchIndex(probe)
+				if ap == nil {
+					break
+				}
+				matchPos := pos + ap[2] - prevSz
+				_, mPrevSz := utf8.DecodeLastRuneInString(s[:matchPos])
+				if mPrevSz <= 0 {
+					mPrevSz = 1
+				}
+				az := reAtZero.FindStringSubmatchIndex(s[matchPos-mPrevSz:])
+				if az == nil {
+					break
+				}
+				m = make([]int, len(az))
+				m[0] = matchPos
+				m[1] = matchPos + az[1] - mPrevSz
+				for k := 2; k < len(az); k++ {
+					if az[k] >= 0 {
+						m[k] = matchPos + az[k] - mPrevSz
 					} else {
 						m[k] = -1
 					}

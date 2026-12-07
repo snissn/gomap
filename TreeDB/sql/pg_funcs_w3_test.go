@@ -909,8 +909,8 @@ func TestPGWave3_CodexRound6Regressions(t *testing.T) {
 	if err := db.QueryRow(`SELECT to_timestamp('2000    JUN', 'FXYYYY MON')`).Scan(&dtOut); err == nil {
 		t.Fatalf("expected error for extra whitespace under FX mode, got %q", dtOut)
 	}
-	if err := db.QueryRow(`SELECT to_date('2024/02/03', 'FXYYYY-MM-DD')`).Scan(&dtOut); err == nil {
-		t.Fatalf("expected error for mismatched separator under FX mode, got %q", dtOut)
+	if err := db.QueryRow(`SELECT to_date('2024//02/03', 'FXYYYY-MM-DD')`).Scan(&dtOut); err == nil {
+		t.Fatalf("expected error for extra separator under FX mode, got %q", dtOut)
 	}
 	if err := db.QueryRow(`SELECT to_timestamp('2000 JUN', 'FXYYYY MON')`).Scan(&dtOut); err != nil || dtOut != "2000-06-01 00:00:00" {
 		t.Fatalf("to_timestamp('2000 JUN', 'FXYYYY MON') = (%q, %v), want 2000-06-01 00:00:00", dtOut, err)
@@ -1133,5 +1133,53 @@ func TestPGWave3_CodexRound10Regressions(t *testing.T) {
 	}
 	if err := db.QueryRow(`SELECT pg_input_is_valid('1e131071', 'numeric')`).Scan(&valid); err != nil || !valid {
 		t.Fatalf("pg_input_is_valid('1e131071', 'numeric') = (%v, %v), want true", valid, err)
+	}
+}
+
+func TestPGWave3_CodexRound11Regressions(t *testing.T) {
+	mgr, cleanup := openTestManager(t)
+	defer cleanup()
+	db := tdbsql.OpenDB(mgr)
+	defer func() { _ = db.Close() }()
+
+	// 1. P1: Single-pass O(N) boundary search avoids quadratic rescanning (#4822146538).
+	var pos int64
+	if err := db.QueryRow(`SELECT regexp_instr($1, '^a*$', 2, 1, 0, 'n')`, strings.Repeat("a", 20000)).Scan(&pos); err != nil {
+		t.Fatalf("regexp_instr 20k '^a*$' err: %v", err)
+	}
+	if pos != 0 {
+		t.Fatalf("regexp_instr 20k '^a*$' = %d, want 0", pos)
+	}
+
+	// 2. P2: FX separators consume exactly one char without requiring identical chars (#4822146546).
+	var dtOut string
+	if err := db.QueryRow(`SELECT to_date('2024/02/03', 'FXYYYY-MM-DD')`).Scan(&dtOut); err != nil || dtOut != "2024-02-03" {
+		t.Fatalf("to_date('2024/02/03', 'FXYYYY-MM-DD') = (%q, %v), want 2024-02-03", dtOut, err)
+	}
+	if err := db.QueryRow(`SELECT to_timestamp('2024/02/03 10-20-30', 'FXYYYY-MM-DD HH24:MI:SS')`).Scan(&dtOut); err != nil || dtOut != "2024-02-03 10:20:30" {
+		t.Fatalf("to_timestamp FX alt sep = (%q, %v), want 2024-02-03 10:20:30", dtOut, err)
+	}
+
+	// 3. P2: Allow PostgreSQL numeric scales outside 0..precision (-1000..1000) (#4822146551).
+	scaleCases := []struct {
+		val  string
+		typ  string
+		want bool
+	}{
+		{"0.00123", "numeric(3,5)", true},
+		{"0.009995", "numeric(3,5)", false},
+		{"0.01", "numeric(3,5)", false},
+		{"12000", "numeric(2,-3)", true},
+		{"99499", "numeric(2,-3)", true},
+		{"99500", "numeric(2,-3)", false},
+	}
+	for _, tc := range scaleCases {
+		var got bool
+		if err := db.QueryRow(`SELECT pg_input_is_valid($1, $2)`, tc.val, tc.typ).Scan(&got); err != nil {
+			t.Fatalf("pg_input_is_valid(%q, %q): err: %v", tc.val, tc.typ, err)
+		}
+		if got != tc.want {
+			t.Fatalf("pg_input_is_valid(%q, %q) = %v, want %v", tc.val, tc.typ, got, tc.want)
+		}
 	}
 }
