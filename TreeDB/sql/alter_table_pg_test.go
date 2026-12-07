@@ -91,6 +91,7 @@ func TestAlterTablePG_Parse(t *testing.T) {
 	for _, q := range []string{
 		`ALTER TABLE t ADD COLUMN x INT, DROP COLUMN y`,
 		`ALTER TABLE t ALTER COLUMN c SET STATISTICS 5`,
+		`ALTER TABLE t ALTER COLUMN c SET TYPE BIGINT`,
 		`ALTER TABLE t ALTER COLUMN c DROP IDENTITY`,
 		`ALTER TABLE t RENAME TO u`,
 	} {
@@ -270,6 +271,16 @@ func TestAlterTablePG_UsingStrictAndGuards(t *testing.T) {
 
 	// Guards.
 	alterExecErr(t, db, `ALTER TABLE t ALTER COLUMN n TYPE TEXT`, "SERIAL")
+	alterMustExec(t, db, `CREATE TABLE empty_t (id BIGINT PRIMARY KEY, j JSON, s TEXT, b BYTEA, n INT) ENGINE = row`)
+	for _, q := range []string{
+		`ALTER TABLE empty_t ALTER COLUMN j TYPE TEXT`,
+		`ALTER TABLE empty_t ALTER COLUMN b TYPE TEXT`,
+		`ALTER TABLE empty_t ALTER COLUMN s TYPE BIGINT`,
+		`ALTER TABLE empty_t ALTER COLUMN n TYPE BOOLEAN`,
+	} {
+		alterExecErr(t, db, q, "USING")
+	}
+	alterMustExec(t, db, `ALTER TABLE empty_t ALTER COLUMN n TYPE TEXT`)
 	alterExecErr(t, db, `ALTER TABLE t ALTER COLUMN f TYPE BIGINT USING max(f)`, "scalar expressions")
 	alterExecErr(t, db, `ALTER TABLE t ALTER COLUMN f TYPE BIGINT USING (SELECT 1)`, "")
 	if _, err := tdbsql.ParseUncached(`ALTER TABLE t ALTER COLUMN f TYPE TEXT USING f::text || $1`); !errors.Is(err, tdbsql.ErrUnsupportedSQL) {

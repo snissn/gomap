@@ -4725,6 +4725,9 @@ func ExecAlterTable(ctx context.Context, mgr *collections.CollectionManager, stm
 			if c.def.AutoIncrement && mc.rowType != collections.RowColInt64 {
 				return fmt.Errorf("%w: SERIAL column %q can only change to an integer type", ErrUnsupportedSQL, c.def.Name)
 			}
+			if act.Using == nil && mc.rowType != c.def.Type && !alterCanImplicitCast(c.def.Type, mc.rowType) {
+				return fmt.Errorf("treedb/sql: column %q cannot be cast to type %s automatically; specify USING", c.def.Name, act.TypeName)
+			}
 			if mc.rowType != c.def.Type || act.Using != nil {
 				c.retyped = true
 				c.def.Type = mc.rowType
@@ -4769,7 +4772,7 @@ func ExecAlterTable(ctx context.Context, mgr *collections.CollectionManager, stm
 			case c.usingIdx >= 0:
 				rv, cErr = alterStrictRowValue(vals[1+len(oldCols)+c.usingIdx], c.def.Type)
 			case c.retyped:
-				rv, cErr = alterImplicitCast(v, typ, c.def.Type)
+				rv, cErr = alterImplicitCast(v, c.def.Type)
 			default:
 				rv, cErr = queryValueToRowValue(v, typ)
 			}
@@ -4939,13 +4942,22 @@ func alterStrictRowValue(v query.Value, typ collections.RowColumnType) (collecti
 	return bad()
 }
 
-// alterImplicitCast converts v between compatible scalar types without USING.
-func alterImplicitCast(v query.Value, from, to collections.RowColumnType) (collections.RowValue, error) {
+func alterIsNumericType(t collections.RowColumnType) bool {
+	return t == collections.RowColInt64 || t == collections.RowColUint64 || t == collections.RowColFloat64
+}
+
+// alterCanImplicitCast reports whether ALTER COLUMN TYPE may convert from -> to without USING.
+func alterCanImplicitCast(from, to collections.RowColumnType) bool {
+	if to == collections.RowColString {
+		return alterIsNumericType(from) || from == collections.RowColBool
+	}
+	return alterIsNumericType(from) && alterIsNumericType(to)
+}
+
+// alterImplicitCast converts v to type to for casts accepted by alterCanImplicitCast.
+func alterImplicitCast(v query.Value, to collections.RowColumnType) (collections.RowValue, error) {
 	if v.IsNullOrMissing() {
 		return collections.RowNull(), nil
-	}
-	if from == collections.RowColJSON || from == collections.RowColBytes || from == collections.RowColFloat32Vector {
-		return collections.RowNull(), fmt.Errorf("cannot be cast to %s automatically; specify USING", to)
 	}
 	if to == collections.RowColString {
 		switch v.Kind {
@@ -4958,23 +4970,25 @@ func alterImplicitCast(v query.Value, from, to collections.RowColumnType) (colle
 		case query.KindBool:
 			return collections.RowString(strconv.FormatBool(v.Bool)), nil
 		}
-		return collections.RowString(v.AsString()), nil
+		return collections.RowNull(), fmt.Errorf("unexpected value kind for text cast; specify USING")
 	}
 	var f float64
-	var isInt bool
 	var i int64
-	switch from {
-	case collections.RowColInt64:
-		i, isInt, f = v.I64, true, float64(v.I64)
-	case collections.RowColUint64:
-		if v.U64 > math.MaxInt64 && to == collections.RowColInt64 {
-			return collections.RowNull(), fmt.Errorf("value %d out of range for bigint", v.U64)
+	isInt := true
+	switch v.Kind {
+	case query.KindInt64:
+		i, f = v.I64, float64(v.I64)
+	case query.KindUint64:
+		f = float64(v.U64)
+		if v.U64 > math.MaxInt64 {
+			isInt = false
+		} else {
+			i = int64(v.U64)
 		}
-		i, isInt, f = int64(v.U64), v.U64 <= math.MaxInt64, float64(v.U64)
-	case collections.RowColFloat64:
-		f = v.F64
+	case query.KindFloat64:
+		f, isInt = v.F64, false
 	default:
-		return collections.RowNull(), fmt.Errorf("cannot be cast to %s automatically; specify USING", to)
+		return collections.RowNull(), fmt.Errorf("unexpected value kind for numeric cast; specify USING")
 	}
 	switch to {
 	case collections.RowColFloat64:
@@ -4988,16 +5002,15 @@ func alterImplicitCast(v query.Value, from, to collections.RowColumnType) (colle
 		}
 		return collections.RowInt64(i), nil
 	case collections.RowColUint64:
-		if (isInt && i < 0) || (!isInt && (math.IsNaN(f) || f < 0 || f > 1.8e19)) {
-			return collections.RowNull(), fmt.Errorf("negative or out-of-range value for unsigned type")
-		}
-		if from == collections.RowColUint64 {
+		switch {
+		case v.Kind == query.KindUint64:
 			return collections.RowUint64(v.U64), nil
-		}
-		if isInt {
+		case isInt && i >= 0:
 			return collections.RowUint64(uint64(i)), nil
+		case !isInt && !math.IsNaN(f) && f >= 0 && f < 1.8e19:
+			return collections.RowUint64(uint64(math.Round(f))), nil
 		}
-		return collections.RowUint64(uint64(math.Round(f))), nil
+		return collections.RowNull(), fmt.Errorf("negative or out-of-range value for unsigned type")
 	}
 	return collections.RowNull(), fmt.Errorf("cannot be cast to %s automatically; specify USING", to)
 }

@@ -3291,8 +3291,8 @@ func (p *parser) parseAlterColumn() (AlterTableAction, error) {
 			if !p.isIdentWord("TYPE") {
 				return act, fmt.Errorf("%w: expected TYPE after SET DATA, got %q at offset %d", ErrSyntax, p.cur.Raw, p.cur.Pos)
 			}
-		case !p.isIdentWord("TYPE"):
-			return act, fmt.Errorf("%w: ALTER COLUMN SET %s is not supported", ErrUnsupportedSQL, strings.ToUpper(p.cur.Raw))
+		default:
+			return act, fmt.Errorf("%w: ALTER COLUMN SET %s is not supported (use SET DATA TYPE)", ErrUnsupportedSQL, strings.ToUpper(p.cur.Raw))
 		}
 		return p.parseAlterColumnType(act)
 	case p.cur.Kind == TokDrop:
