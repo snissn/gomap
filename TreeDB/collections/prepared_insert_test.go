@@ -275,6 +275,109 @@ func TestPreparedInsertLateRootPointProfilesColdAndWarm(t *testing.T) {
 	profile("b")
 }
 
+func TestPreparedInsertColumnStoreSucceedsWhenSystemRootAdvancesBeforeCommit(t *testing.T) {
+	dir := t.TempDir()
+	enableColumnRetainedPlacementCommandWAL(t, dir)
+	d := openColumnRetainedPlacementDB(t, dir, backenddb.Options{})
+	defer func() { _ = d.Close() }()
+	col := createColumnRetainedSemanticStreamCollection(t, d, "events")
+	other := createColumnRetainedSemanticStreamCollection(t, d, "other")
+
+	advanceUnrelatedSystemRoot := func(id string, rowID int) uint64 {
+		t.Helper()
+		before := d.State().SystemRootPageID
+		otherPrepared, err := other.PrepareInsertBatchOwned(
+			[][]byte{[]byte(id)},
+			[][]byte{[]byte(fmt.Sprintf(`{"row_id":%d,"kind":"other"}`, rowID))},
+			preparedInsertTestRequestLimit,
+		)
+		if err != nil {
+			t.Fatalf("prepare unrelated collection insert %q: %v", id, err)
+		}
+		if _, err := otherPrepared.Commit(); err != nil {
+			t.Fatalf("commit unrelated collection insert %q: %v", id, err)
+		}
+		after := d.State().SystemRootPageID
+		if after == before {
+			t.Fatalf("expected unrelated commit to advance SystemRootPageID from %d", before)
+		}
+		return after
+	}
+
+	// Cold prepared insert: prepare at S1, advance SystemRootPageID to S2 via
+	// unrelated commit (simulating concurrent background maintenance or another
+	// collection), then commit. Must profile live S2 and succeed without
+	// poisoning the command WAL.
+	coldBefore := d.State().SystemRootPageID
+	coldPrepared, err := col.PrepareInsertBatchOwned(
+		[][]byte{[]byte("a")},
+		[][]byte{[]byte(`{"row_id":1,"kind":"one"}`)},
+		preparedInsertTestRequestLimit,
+	)
+	if err != nil {
+		t.Fatalf("prepare cold batch: %v", err)
+	}
+	coldAfterUnrelated := advanceUnrelatedSystemRoot("other-1", 101)
+	if _, err := coldPrepared.Commit(); err != nil {
+		t.Fatalf("cold prepared commit after SystemRootPageID %d -> %d failed: %v", coldBefore, coldAfterUnrelated, err)
+	}
+	doc, err := col.Get([]byte("a"))
+	if err != nil || len(doc) == 0 {
+		t.Fatalf("get cold doc a: doc=%q err=%v", doc, err)
+	}
+
+	// Warm prepared insert with stale input.baseSystemRoot: verify both
+	// profilePreparedColumnLateRoots and Commit bind SystemPointProfile to the
+	// live SystemRootPageID.
+	warmBefore := d.State().SystemRootPageID
+	warmPrepared, err := col.PrepareInsertBatchOwned(
+		[][]byte{[]byte("b")},
+		[][]byte{[]byte(`{"row_id":2,"kind":"two"}`)},
+		preparedInsertTestRequestLimit,
+	)
+	if err != nil {
+		t.Fatalf("prepare warm batch: %v", err)
+	}
+	warmAfterUnrelated := advanceUnrelatedSystemRoot("other-2", 102)
+
+	primaryName := collectionPrimaryRootName("events")
+	streamName := collectionRetainedSemanticStreamRootName("events")
+	manifestName := collectionColumnManifestRootName("events")
+	locatorName := collectionColumnRowLocatorRootName("events")
+	rootNames := []string{primaryName, streamName, manifestName, locatorName}
+	col.catalogMu.RLock()
+	catalog := col.catalog
+	col.catalogMu.RUnlock()
+	if catalog == nil {
+		t.Fatal("missing catalog")
+	}
+	baseRootIDs := make(map[string]uint64, len(rootNames))
+	for _, name := range rootNames {
+		baseRootIDs[name] = catalog.rootID(name)
+	}
+	_, systemProfile, err := col.profilePreparedColumnLateRoots(columnWritePublishInput{
+		meta:           catalog.meta,
+		operation:      ColumnPublishOperationInsert,
+		rootNames:      rootNames[:2],
+		documents:      []columnWriteDocument{{ID: []byte("b")}},
+		baseSystemRoot: warmBefore, // intentionally stale pre-lock root
+	}, rootNames, baseRootIDs)
+	if err != nil {
+		t.Fatalf("profilePreparedColumnLateRoots with stale baseSystemRoot: %v", err)
+	}
+	if systemProfile.BaseRoot != warmAfterUnrelated || systemProfile.OutputPages == 0 {
+		t.Fatalf("systemProfile=%+v, want BaseRoot=%d OutputPages>0", systemProfile, warmAfterUnrelated)
+	}
+
+	if _, err := warmPrepared.Commit(); err != nil {
+		t.Fatalf("warm prepared commit after SystemRootPageID %d -> %d failed: %v", warmBefore, warmAfterUnrelated, err)
+	}
+	doc, err = col.Get([]byte("b"))
+	if err != nil || len(doc) == 0 {
+		t.Fatalf("get warm doc b: doc=%q err=%v", doc, err)
+	}
+}
+
 func TestPreparedInsertLateRootPointProfileAdmitsSequential16K(t *testing.T) {
 	dir := t.TempDir()
 	enableColumnRetainedPlacementCommandWAL(t, dir)

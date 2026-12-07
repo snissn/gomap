@@ -204,6 +204,55 @@ func TestPreparedCallerRootProfileRejectsBeforeCommandWAL(t *testing.T) {
 	}
 }
 
+func TestPreparedSystemPointProfileMismatchRejectsBeforeCommandWAL(t *testing.T) {
+	dir := t.TempDir()
+	enableCommandWALFormat(t, dir)
+	database := openCommandWALDB(t, dir)
+	defer database.Close()
+
+	liveSystemRoot := database.State().SystemRootPageID
+	for _, tc := range []struct {
+		name    string
+		profile PreparedRootPointProfile
+	}{
+		{
+			name:    "zero_output_pages",
+			profile: PreparedRootPointProfile{BaseRoot: liveSystemRoot, PointOps: 1, MaxKeyBytes: 64, OutputPages: 0},
+		},
+		{
+			name:    "stale_base_root",
+			profile: PreparedRootPointProfile{BaseRoot: liveSystemRoot + 999, PointOps: 1, MaxKeyBytes: 64, OutputPages: 4},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			intent := mustRawKVCommandWALIntent(t, database, "cmd/stale-sys-profile-"+tc.name, "1")
+			beforeApplied := database.State().AppliedCommandLSN
+			_, _, err := database.PublishStagedOrderedRootDeltaGroupWithPreflightCommandWALContextRootBuilderAndSystemDeltaBuilderWithPreparedLimits(
+				[]OrderedRootDeltaPublishInput{{Iter: mustFrozenSystemMemtable(t, "root/a", "value-a").NewIterator(nil, nil)}},
+				func() error { return nil }, intent, nil,
+				func(CommandWALPublishContext, []uint64) (iterator.UnsafeIterator, error) {
+					t.Fatal("system builder ran after pre-WAL system profile rejection")
+					return nil, nil
+				},
+				&PreparedRootPublicationLimits{
+					InitialPointCensusLimit: PreparedRootPointCensusLimit{MaxPages: 64, MaxOldEntries: 1024, MaxDepth: 8, MaxPointOps: 64},
+					MaxTotalOutputPages:     1024,
+					SystemPointProfile:      tc.profile,
+				},
+			)
+			if !errors.Is(err, ErrPreparedRootPointProfileLimit) || intent.AssignedLSN() != 0 {
+				t.Fatalf("pre-WAL system profile rejection=%v assigned=%d", err, intent.AssignedLSN())
+			}
+			if got := database.State().AppliedCommandLSN; got != beforeApplied {
+				t.Fatalf("rejected system profile advanced applied LSN: %d, want %d", got, beforeApplied)
+			}
+			if err := database.commandWALPoisonedError(); err != nil {
+				t.Fatalf("pre-WAL system profile rejection poisoned command WAL: %v", err)
+			}
+		})
+	}
+}
+
 func TestPreparedRootPointProfileRejectsUnsupportedShape(t *testing.T) {
 	database, err := Open(Options{Dir: t.TempDir(), DisableBackgroundPrune: true})
 	if err != nil {

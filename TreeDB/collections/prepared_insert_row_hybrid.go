@@ -1907,10 +1907,14 @@ func (p *PreparedInsertBatch) prepRowCommitWithSealReceipt() (outIDs [][]byte, r
 
 					preparedLimits := preparedInsertPublicationLimits()
 					preflight := func() error {
-						if err := profilePreparedSystem(baseSystemRoot, preparedLimits); err != nil {
+						if err := c.validateMutationRootDescriptors(current.Pager(), snapshotUserRoot(current), baseSystemRoot, baseCommitSeq); err != nil {
 							return err
 						}
-						return c.validateMutationRootDescriptors(current.Pager(), snapshotUserRoot(current), baseSystemRoot, baseCommitSeq)
+						state, ok := c.db.StateToken()
+						if !ok {
+							return backenddb.ErrClosed
+						}
+						return profilePreparedSystem(state.SystemRootPageID, preparedLimits)
 					}
 					newSystemRoot, rootIDs, err = c.db.PublishStagedOrderedRootDeltaGroupWithPreflightCommandWALContextRootBuilderAndSystemDeltaBuilderWithPreparedLimits(
 						ordered, preflight, intent, nil,
@@ -1926,10 +1930,14 @@ func (p *PreparedInsertBatch) prepRowCommitWithSealReceipt() (outIDs [][]byte, r
 					if deltaPayloadBytes > p.materializeReserve {
 						return fmt.Errorf("%w: ordered root delta payload %d exceeds materialize reserve %d", ErrPreparedInsertResourceLimit, deltaPayloadBytes, p.materializeReserve)
 					}
-					if err := profilePreparedSystem(baseSystemRoot, nil); err != nil {
+					if err := c.validateMutationRootDescriptors(snap.Pager(), snapshotUserRoot(snap), baseSystemRoot, baseCommitSeq); err != nil {
 						return err
 					}
-					return c.validateMutationRootDescriptors(snap.Pager(), snapshotUserRoot(snap), baseSystemRoot, baseCommitSeq)
+					state, ok := c.db.StateToken()
+					if !ok {
+						return backenddb.ErrClosed
+					}
+					return profilePreparedSystem(state.SystemRootPageID, nil)
 				}
 				newSystemRoot, rootIDs, err = c.db.PublishOrderedRootDeltaGroupWithPreflightAndSystemDeltaBuilder(
 					ordered, preflight,
