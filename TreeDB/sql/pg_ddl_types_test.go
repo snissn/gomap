@@ -553,3 +553,44 @@ func TestPGSerialTempTableCleanupResetsSequence(t *testing.T) {
 		t.Fatalf("permanent id after temp-table cleanup = %d, want 1", permID)
 	}
 }
+
+func TestTableShorthandInSubqueries(t *testing.T) {
+	db, _, cleanup := openPGDDLTestDB(t)
+	defer cleanup()
+	ctx := context.Background()
+
+	if _, err := db.ExecContext(ctx, "CREATE TABLE t_sub (id INT PRIMARY KEY, name TEXT)"); err != nil {
+		t.Fatalf("CREATE TABLE t_sub: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, "INSERT INTO t_sub (id, name) VALUES (1, 'a'), (2, 'b')"); err != nil {
+		t.Fatalf("INSERT t_sub: %v", err)
+	}
+
+	// Derived table: SELECT * FROM (TABLE t_sub) AS x
+	var cnt int64
+	if err := db.QueryRowContext(ctx, "SELECT COUNT(*) FROM (TABLE t_sub) AS x").Scan(&cnt); err != nil {
+		t.Fatalf("SELECT COUNT(*) FROM (TABLE t_sub) AS x: %v", err)
+	}
+	if cnt != 2 {
+		t.Fatalf("derived TABLE count = %d, want 2", cnt)
+	}
+
+	// EXISTS (TABLE t_sub)
+	var exists bool
+	if err := db.QueryRowContext(ctx, "SELECT EXISTS (TABLE t_sub)").Scan(&exists); err != nil {
+		t.Fatalf("SELECT EXISTS (TABLE t_sub): %v", err)
+	}
+	if !exists {
+		t.Fatalf("EXISTS (TABLE t_sub) = false, want true")
+	}
+
+	// Parenthesized (TABLE t_sub) ORDER BY ... LIMIT 1
+	rows, err := db.QueryContext(ctx, "(TABLE t_sub) ORDER BY id DESC LIMIT 1")
+	if err != nil {
+		t.Fatalf("(TABLE t_sub) ORDER BY id DESC LIMIT 1: %v", err)
+	}
+	defer rows.Close()
+	if !rows.Next() {
+		t.Fatalf("expected 1 row from (TABLE t_sub) ORDER BY id DESC LIMIT 1")
+	}
+}
