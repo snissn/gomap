@@ -1067,3 +1067,71 @@ func TestPGWave3_CodexRound9Regressions(t *testing.T) {
 		t.Fatalf("regexp_instr('éaa', 'a+|^b', 2, 1, 0, 'n') = %d, want 2", pos)
 	}
 }
+
+func TestPGWave3_CodexRound10Regressions(t *testing.T) {
+	mgr, cleanup := openTestManager(t)
+	defer cleanup()
+	db := tdbsql.OpenDB(mgr)
+	defer func() { _ = db.Close() }()
+
+	// 1. Bound JSON path allocations before copying elements (#4821507608).
+	bigPath := "{" + strings.Repeat("a", 5000) + "}"
+	cePath, err := query.CompileExpr(
+		query.Call("JSONB_SET",
+			query.Lit(query.StringValue("{}")),
+			query.Lit(query.StringValue(bigPath)),
+			query.Lit(query.StringValue("1")),
+			query.Lit(query.BoolValue(false)),
+		),
+		nil,
+		nil,
+	)
+	if err != nil {
+		t.Fatalf("CompileExpr jsonb_set path err: %v", err)
+	}
+	if _, err := cePath.Eval(nil, query.RowMeta{}, query.NewByteArena(1024), query.NullSemanticsSQL); !errors.Is(err, query.ErrMemoryLimitExceeded) {
+		t.Fatalf("expected ErrMemoryLimitExceeded for oversized JSONB path under 1KB ByteArena, got %v", err)
+	}
+
+	// 2. Bound numeric-format scratch allocations against the arena (#4821507616).
+	bigMask := "FM" + strings.Repeat("9", 5000)
+	ceFmt, err := query.CompileExpr(
+		query.Call("TO_CHAR", query.Lit(query.Int64Value(1)), query.Lit(query.StringValue(bigMask))),
+		nil,
+		nil,
+	)
+	if err != nil {
+		t.Fatalf("CompileExpr to_char mask err: %v", err)
+	}
+	if _, err := ceFmt.Eval(nil, query.RowMeta{}, query.NewByteArena(1024), query.NullSemanticsSQL); !errors.Is(err, query.ErrMemoryLimitExceeded) {
+		t.Fatalf("expected ErrMemoryLimitExceeded for oversized to_char numeric mask under 1KB ByteArena, got %v", err)
+	}
+
+	// 3. Trim optional fractional zeros before emitting literal suffixes (#4821507626).
+	fmtCases := []struct {
+		sql  string
+		want string
+	}{
+		{`SELECT to_char(1.2, 'FM9.99"0"')`, "1.20"},
+		{`SELECT to_char(1.2, 'FM9.99"USD"')`, "1.2USD"},
+		{`SELECT to_char(1.2, 'FM9.00"0"')`, "1.200"},
+	}
+	for _, tc := range fmtCases {
+		var got string
+		if err := db.QueryRow(tc.sql).Scan(&got); err != nil {
+			t.Fatalf("%s: err: %v", tc.sql, err)
+		}
+		if got != tc.want {
+			t.Fatalf("%s: got %q, want %q", tc.sql, got, tc.want)
+		}
+	}
+
+	// 4. Check unconstrained numeric limits (131,072 integer digits) before returning success (#4821507636).
+	var valid bool
+	if err := db.QueryRow(`SELECT pg_input_is_valid('1e131072', 'numeric')`).Scan(&valid); err != nil || valid {
+		t.Fatalf("pg_input_is_valid('1e131072', 'numeric') = (%v, %v), want false", valid, err)
+	}
+	if err := db.QueryRow(`SELECT pg_input_is_valid('1e131071', 'numeric')`).Scan(&valid); err != nil || !valid {
+		t.Fatalf("pg_input_is_valid('1e131071', 'numeric') = (%v, %v), want true", valid, err)
+	}
+}

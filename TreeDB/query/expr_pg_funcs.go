@@ -293,6 +293,41 @@ func pgIsValidNumeric(trimmed string, mods []int) bool {
 	if i != len(trimmed) {
 		return false
 	}
+
+	// Find most-significant non-zero digit power to enforce both PostgreSQL's
+	// unconstrained numeric limit (131,072 integer digits) and numeric(p,s) bounds.
+	const pgMaxNumericIntDigits int64 = 131072
+	fracStart := intStart + intDigits
+	if fracStart < len(trimmed) && trimmed[fracStart] == '.' {
+		fracStart++
+	}
+	hasNonZero := false
+	var rawMsbPow int64
+	for k := 0; k < intDigits; k++ {
+		if trimmed[intStart+k] != '0' {
+			rawMsbPow = int64(intDigits - 1 - k)
+			hasNonZero = true
+			break
+		}
+	}
+	if !hasNonZero {
+		for k := 0; k < fracDigits; k++ {
+			if trimmed[fracStart+k] != '0' {
+				rawMsbPow = int64(-1 - k)
+				hasNonZero = true
+				break
+			}
+		}
+	}
+	if !hasNonZero {
+		return true
+	}
+	// Overflow-safe check for rawMsbPow + expVal + 1 > pgMaxNumericIntDigits.
+	if expVal > pgMaxNumericIntDigits-rawMsbPow-1 {
+		return false
+	}
+	msbPow := rawMsbPow + expVal
+
 	if len(mods) == 0 {
 		return true
 	}
@@ -309,10 +344,6 @@ func pgIsValidNumeric(trimmed string, mods []int) bool {
 	// Helper to read digit at 10^pow from the parsed mantissa+exponent without allocation.
 	// Integer digits occupy raw powers [0 .. intDigits-1]; fractional digits occupy [-fracDigits .. -1].
 	// With exponent expVal, digit at power p corresponds to raw power r = p - expVal.
-	fracStart := intStart + intDigits
-	if fracStart < len(trimmed) && trimmed[fracStart] == '.' {
-		fracStart++
-	}
 	digitAtPow := func(p int64) byte {
 		r := p - expVal
 		if r >= 0 {
@@ -326,29 +357,6 @@ func pgIsValidNumeric(trimmed string, mods []int) bool {
 			return '0'
 		}
 		return trimmed[fracStart+int(fIdx)]
-	}
-
-	// Find most-significant non-zero digit power.
-	hasNonZero := false
-	var msbPow int64
-	for k := 0; k < intDigits; k++ {
-		if trimmed[intStart+k] != '0' {
-			msbPow = int64(intDigits-1-k) + expVal
-			hasNonZero = true
-			break
-		}
-	}
-	if !hasNonZero {
-		for k := 0; k < fracDigits; k++ {
-			if trimmed[fracStart+k] != '0' {
-				msbPow = int64(-1-k) + expVal
-				hasNonZero = true
-				break
-			}
-		}
-	}
-	if !hasNonZero {
-		return true
 	}
 
 	// Effective integer digits before rounding is msbPow + 1 (can be <= 0 for |x| < 1).
@@ -1144,7 +1152,7 @@ func (ce *CompiledExpr) evalToChar(tuple []Value, meta RowMeta, arena *ByteArena
 
 	switch vv.Kind {
 	case KindInt64, KindUint64, KindFloat64:
-		out, err := pgFormatNumber(vv, fmtStr)
+		out, err := pgFormatNumber(vv, fmtStr, arena)
 		if err != nil {
 			return Value{}, err
 		}
@@ -1167,7 +1175,7 @@ func (ce *CompiledExpr) evalToChar(tuple []Value, meta RowMeta, arena *ByteArena
 		// Fallback: numeric string formatted with numeric template.
 		s := strings.TrimSpace(vv.AsStringUnsafe())
 		if f, err := strconv.ParseFloat(s, 64); err == nil {
-			out, err := pgFormatNumber(Float64Value(f), fmtStr)
+			out, err := pgFormatNumber(Float64Value(f), fmtStr, arena)
 			if err != nil {
 				return Value{}, err
 			}
@@ -1430,7 +1438,7 @@ func hasPrefixFold(s, prefix string) bool {
 	return len(s) >= len(prefix) && strings.EqualFold(s[:len(prefix)], prefix)
 }
 
-func pgFormatNumber(v Value, fmtStr string) (string, error) {
+func pgFormatNumber(v Value, fmtStr string, arena *ByteArena) (string, error) {
 	// Parse PG numeric format mask.
 	fm := false
 	hasSign := false
@@ -1446,6 +1454,19 @@ func pgFormatNumber(v Value, fmtStr string) (string, error) {
 	type numMaskToken struct {
 		kind byte // '9', '0', '.', ',', '$', 'S', 'M', 'P', 'L' (literal)
 		ch   byte
+	}
+	// Preflight scratch token + output buffer allocation against both
+	// maxScalarStringBytes and the active ByteArena remaining budget.
+	scratchBytes := int64(len(fmtStr))*(int64(unsafe.Sizeof(numMaskToken{}))+1) + 8
+	budgetLimit := int64(maxScalarStringBytes)
+	if arena != nil && arena.maxBytes > 0 {
+		rem := arena.maxBytes - arena.UsedBytes()
+		if rem < budgetLimit {
+			budgetLimit = rem
+		}
+	}
+	if scratchBytes > budgetLimit {
+		return "", fmt.Errorf("%w: to_char numeric format scratch allocation (%d bytes) exceeds remaining memory budget (%d bytes)", ErrMemoryLimitExceeded, scratchBytes, budgetLimit)
 	}
 	tokens := make([]numMaskToken, 0, len(fmtStr))
 
@@ -1580,6 +1601,36 @@ func pgFormatNumber(v Value, fmtStr string) (string, error) {
 		fracStr = fracStr[:fracSlots]
 	}
 
+	// In FM mode, compute the trimmed fractional digit length before emitting
+	// fractional digits so literal suffixes after the decimal mask are untouched.
+	effFracSlots := fracSlots
+	if fm && fracSlots > 0 && !overflow {
+		// Count trailing optional '9' digit slots in the fractional part (ignoring literal tokens).
+		minFracSlots := fracSlots
+		seenFracIdx := fracSlots
+		for k := len(tokens) - 1; k >= 0 && seenFracIdx > 0; k-- {
+			if tokens[k].kind == '9' {
+				seenFracIdx--
+				minFracSlots = seenFracIdx
+			} else if tokens[k].kind == '0' {
+				break
+			} else if tokens[k].kind == '.' {
+				break
+			}
+		}
+		effFracSlots = fracSlots
+		for effFracSlots > minFracSlots {
+			d := byte('0')
+			if effFracSlots-1 < len(fracStr) {
+				d = fracStr[effFracSlots-1]
+			}
+			if d != '0' {
+				break
+			}
+			effFracSlots--
+		}
+	}
+
 	// Build output.
 	out := make([]byte, 0, len(tokens)+8)
 	// Leading sign space or '-' when no explicit S/MI/PR sign specifier.
@@ -1617,7 +1668,6 @@ func pgFormatNumber(v Value, fmtStr string) (string, error) {
 					}
 				} else {
 					d := intStr[intIdx-intOffset]
-					// Suppress lone leading zero when masked with '9' and fracSlots > 0? PG emits '0' if value == 0 and no frac, or '0' at last int slot if value == 0.
 					out = append(out, d)
 					emittedDigit = true
 				}
@@ -1625,20 +1675,18 @@ func pgFormatNumber(v Value, fmtStr string) (string, error) {
 			} else {
 				if overflow {
 					out = append(out, '#')
-				} else if fracIdx < len(fracStr) {
-					out = append(out, fracStr[fracIdx])
-				} else {
-					out = append(out, '0')
+				} else if fracIdx < effFracSlots {
+					if fracIdx < len(fracStr) {
+						out = append(out, fracStr[fracIdx])
+					} else {
+						out = append(out, '0')
+					}
 				}
 				fracIdx++
 			}
 		case '.':
 			inFrac = true
-			if overflow {
-				out = append(out, '.')
-			} else {
-				out = append(out, '.')
-			}
+			out = append(out, '.')
 		case ',':
 			if overflow {
 				out = append(out, ',')
@@ -1671,24 +1719,6 @@ func pgFormatNumber(v Value, fmtStr string) (string, error) {
 	}
 	_ = signPos
 	_ = isMI
-
-	// In FM mode, trim trailing zeros after decimal point if masked with '9' (keep '0' slots).
-	if fm && fracSlots > 0 && !overflow {
-		// Trim trailing '0's corresponding to trailing '9' tokens in fractional part.
-		trimLimit := 0
-		for k := len(tokens) - 1; k >= 0; k-- {
-			if tokens[k].kind == '9' {
-				trimLimit++
-			} else if tokens[k].kind == '0' || tokens[k].kind == '.' {
-				break
-			}
-		}
-		trimmed := 0
-		for trimmed < trimLimit && len(out) > 0 && out[len(out)-1] == '0' {
-			out = out[:len(out)-1]
-			trimmed++
-		}
-	}
 	return string(out), nil
 }
 
@@ -3092,7 +3122,7 @@ func (ce *CompiledExpr) evalJsonbModify(tuple []Value, meta RowMeta, arena *Byte
 	if err != nil {
 		return Value{}, fmt.Errorf("%s: %w", fnName, err)
 	}
-	path, err := parsePGTextArrayPath(pathVal, arena)
+	path, err := parsePGTextArrayPath(pathVal, arena, budget)
 	if err != nil {
 		return Value{}, fmt.Errorf("%s: %w", fnName, err)
 	}
@@ -3277,7 +3307,7 @@ func decodeJSONBTokenBounded(tok json.Token, dec *json.Decoder, arena *ByteArena
 	}
 }
 
-func parsePGTextArrayPath(v Value, arena *ByteArena) ([]string, error) {
+func parsePGTextArrayPath(v Value, arena *ByteArena, budget *jsonbMemBudget) ([]string, error) {
 	if v.Kind == KindArray {
 		if len(v.Elems) > maxJSONBPathDepth {
 			return nil, fmt.Errorf("path length %d exceeds maximum %d", len(v.Elems), maxJSONBPathDepth)
@@ -3291,6 +3321,12 @@ func parsePGTextArrayPath(v Value, arena *ByteArena) ([]string, error) {
 			if err != nil {
 				return nil, err
 			}
+			if len(s) > maxScalarStringBytes {
+				return nil, fmt.Errorf("path element length %d exceeds maximum %d bytes", len(s), maxScalarStringBytes)
+			}
+			if err := budget.charge(int64(len(s))); err != nil {
+				return nil, err
+			}
 			out[i] = string(append([]byte(nil), s...))
 		}
 		return out, nil
@@ -3298,6 +3334,12 @@ func parsePGTextArrayPath(v Value, arena *ByteArena) ([]string, error) {
 	s, ok, err := scalarValueAsString(v, arena)
 	if err != nil || !ok {
 		return nil, fmt.Errorf("path must be a text array")
+	}
+	if len(s) > maxScalarStringBytes {
+		return nil, fmt.Errorf("path length %d exceeds maximum %d bytes", len(s), maxScalarStringBytes)
+	}
+	if err := budget.charge(int64(len(s))); err != nil {
+		return nil, err
 	}
 	s = strings.TrimSpace(s)
 	if len(s) < 2 || s[0] != '{' || s[len(s)-1] != '}' {
