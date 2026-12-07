@@ -2300,6 +2300,12 @@ func schemaOIDMapWith(schema *collections.RowSchema, mapType func(collections.Ro
 	return m
 }
 
+type joinScopeEntry struct {
+	table string
+	alias string
+	oids  map[string]uint32
+}
+
 type selectSchemaScope struct {
 	primaryTable string
 	primaryAlias string
@@ -2309,20 +2315,71 @@ type selectSchemaScope struct {
 	joinAlias string
 	joinOIDs  map[string]uint32
 
+	extraJoins []joinScopeEntry
+
 	unnestAlias string
 	paramOIDs   []uint32
 }
 
+func colDescOIDMap(cols []colDesc) map[string]uint32 {
+	if len(cols) == 0 {
+		return nil
+	}
+	m := make(map[string]uint32, len(cols))
+	for _, col := range cols {
+		m[col.Name] = col.OID
+	}
+	return m
+}
+
+func describeTableFuncCols(tf *tdbsql.TableFunc, alias string, colAliases []string) []colDesc {
+	if tf == nil {
+		return nil
+	}
+	colName := ""
+	if len(colAliases) > 0 && colAliases[0] != "" {
+		colName = colAliases[0]
+	} else if alias != "" {
+		colName = alias
+	} else if tf.Name != "" {
+		colName = strings.ToLower(tf.Name)
+	} else {
+		colName = "generate_series"
+	}
+	oid := uint32(OIDText)
+	if strings.EqualFold(tf.Name, "GENERATE_SERIES") {
+		oid = OIDInt8
+	}
+	return []colDesc{{Name: colName, OID: oid}}
+}
+
+func applyColumnAliases(cols []colDesc, colAliases []string) []colDesc {
+	if len(colAliases) == 0 || len(cols) == 0 {
+		return cols
+	}
+	renamed := make([]colDesc, len(cols))
+	copy(renamed, cols)
+	for i := 0; i < len(colAliases) && i < len(renamed); i++ {
+		renamed[i].Name = colAliases[i]
+	}
+	return renamed
+}
+
 func (c *connHandler) buildSelectSchemaScope(s *tdbsql.SelectStmt) *selectSchemaScope {
-	return c.buildSelectSchemaScopeWith(s, schemaOIDMap)
+	return c.buildSelectSchemaScopeWith(s, schemaOIDMap, nil, nil, nil)
 }
 
 func (c *connHandler) buildSelectParamSchemaScope(s *tdbsql.SelectStmt) *selectSchemaScope {
-	return c.buildSelectSchemaScopeWith(s, schemaParamOIDMap)
+	return c.buildSelectSchemaScopeWith(s, schemaParamOIDMap, nil, nil, nil)
 }
 
-func (c *connHandler) buildSelectSchemaScopeWith(s *tdbsql.SelectStmt, mapSchema func(*collections.RowSchema) map[string]uint32) *selectSchemaScope {
+func (c *connHandler) buildSelectSchemaScopeWith(s *tdbsql.SelectStmt, mapSchema func(*collections.RowSchema) map[string]uint32, paramOIDs []uint32, ctes map[string][]colDesc, seenViews map[string]bool) *selectSchemaScope {
 	lookupOIDs := func(name string) map[string]uint32 {
+		if ctes != nil {
+			if cols, ok := ctes[name]; ok {
+				return colDescOIDMap(cols)
+			}
+		}
 		if m := mapSchema(c.lookupRowSchema(name)); len(m) > 0 {
 			return m
 		}
@@ -2340,13 +2397,55 @@ func (c *connHandler) buildSelectSchemaScopeWith(s *tdbsql.SelectStmt, mapSchema
 		primaryAlias: s.From.Alias,
 		primaryOIDs:  lookupOIDs(s.From.Name),
 	}
+	if s.From.TableFunc != nil {
+		if scope.primaryTable == "" && scope.primaryAlias == "" {
+			scope.primaryTable = strings.ToLower(s.From.TableFunc.Name)
+		}
+		scope.primaryOIDs = colDescOIDMap(describeTableFuncCols(s.From.TableFunc, s.From.Alias, s.From.ColumnAliases))
+	} else if s.From.Subquery != nil {
+		subCols := applyColumnAliases(c.describeSelectASTWithContext(s.From.Subquery, paramOIDs, true, ctes, seenViews), s.From.ColumnAliases)
+		scope.primaryOIDs = colDescOIDMap(subCols)
+	}
 	if s.Unnest != nil {
 		scope.unnestAlias = s.Unnest.Alias
 	}
 	if s.Join != nil {
 		scope.joinTable = s.Join.Table
 		scope.joinAlias = s.Join.Alias
-		scope.joinOIDs = lookupOIDs(s.Join.Table)
+		if s.Join.TableFunc != nil {
+			if scope.joinTable == "" && scope.joinAlias == "" {
+				scope.joinTable = strings.ToLower(s.Join.TableFunc.Name)
+			}
+			scope.joinOIDs = colDescOIDMap(describeTableFuncCols(s.Join.TableFunc, s.Join.Alias, s.Join.ColumnAliases))
+		} else if s.Join.Subquery != nil {
+			subCols := applyColumnAliases(c.describeSelectASTWithContext(s.Join.Subquery, paramOIDs, true, ctes, seenViews), s.Join.ColumnAliases)
+			scope.joinOIDs = colDescOIDMap(subCols)
+		} else {
+			scope.joinOIDs = lookupOIDs(s.Join.Table)
+		}
+	}
+	for _, ej := range s.ExtraJoins {
+		if ej == nil {
+			continue
+		}
+		entry := joinScopeEntry{
+			table: ej.Table,
+			alias: ej.Alias,
+		}
+		if ej.TableFunc != nil {
+			if entry.table == "" && entry.alias == "" {
+				entry.table = strings.ToLower(ej.TableFunc.Name)
+			}
+			entry.oids = colDescOIDMap(describeTableFuncCols(ej.TableFunc, ej.Alias, ej.ColumnAliases))
+		} else if ej.Subquery != nil {
+			subCols := applyColumnAliases(c.describeSelectASTWithContext(ej.Subquery, paramOIDs, true, ctes, seenViews), ej.ColumnAliases)
+			entry.oids = colDescOIDMap(subCols)
+		} else {
+			entry.oids = lookupOIDs(ej.Table)
+		}
+		if len(entry.oids) > 0 {
+			scope.extraJoins = append(scope.extraJoins, entry)
+		}
 	}
 	return scope
 }
@@ -2370,11 +2469,24 @@ func (s *selectSchemaScope) lookupIdentOID(id *tdbsql.IdentExpr) uint32 {
 	}
 	if len(id.Parts) == 1 {
 		col := id.Parts[0]
-		if (s.joinAlias != "" && col == s.joinAlias) || (s.unnestAlias != "" && col == s.unnestAlias) {
+		if s.unnestAlias != "" && col == s.unnestAlias {
 			return 0
+		}
+		if s.joinAlias != "" && col == s.joinAlias {
+			if oid, ok := s.joinOIDs[col]; ok {
+				return oid
+			}
 		}
 		if oid, ok := s.primaryOIDs[col]; ok {
 			return oid
+		}
+		if oid, ok := s.joinOIDs[col]; ok {
+			return oid
+		}
+		for _, ej := range s.extraJoins {
+			if oid, ok := ej.oids[col]; ok {
+				return oid
+			}
 		}
 		return 0
 	}
@@ -2385,6 +2497,14 @@ func (s *selectSchemaScope) lookupIdentOID(id *tdbsql.IdentExpr) uint32 {
 			return oid
 		}
 		return 0
+	}
+	for _, ej := range s.extraJoins {
+		if (ej.alias != "" && prefix == ej.alias) || (ej.table != "" && prefix == ej.table) {
+			if oid, ok := ej.oids[rest]; ok {
+				return oid
+			}
+			return 0
+		}
 	}
 	if s.unnestAlias != "" && prefix == s.unnestAlias {
 		return 0
@@ -2493,8 +2613,11 @@ func (c *connHandler) describeJoinStarCols(j *tdbsql.JoinClause, paramOIDs []uin
 	if j == nil {
 		return nil
 	}
+	if j.TableFunc != nil {
+		return describeTableFuncCols(j.TableFunc, j.Alias, j.ColumnAliases)
+	}
 	if j.Subquery != nil {
-		return c.describeSelectASTWithContext(j.Subquery, paramOIDs, true, ctes, seenViews)
+		return applyColumnAliases(c.describeSelectASTWithContext(j.Subquery, paramOIDs, true, ctes, seenViews), j.ColumnAliases)
 	}
 	if jCols, ok := c.describeNamedStarCols(j.Table, paramOIDs, ctes, seenViews); ok {
 		return jCols
@@ -2574,9 +2697,9 @@ func (c *connHandler) describeSelectASTWithContext(ast tdbsql.Stmt, paramOIDs []
 			}
 			ctes = nextCTEs
 		}
-		scope := c.buildSelectSchemaScope(s)
+		scope := c.buildSelectSchemaScopeWith(s, schemaOIDMap, paramOIDs, ctes, seenViews)
 		scope.paramOIDs = paramOIDs
-		extended := inExtended || s.HasExtended || len(s.With) > 0 || s.From.Subquery != nil
+		extended := inExtended || s.HasExtended || len(s.With) > 0 || s.From.Subquery != nil || s.From.TableFunc != nil
 		if !extended {
 			if _, ok := tdbsql.VirtualCatalogColumns(context.Background(), c.srv.mgr, s.From.Name); ok {
 				extended = true
@@ -2589,8 +2712,44 @@ func (c *connHandler) describeSelectASTWithContext(ast tdbsql.Stmt, paramOIDs []
 		cols := make([]colDesc, 0, len(s.Select))
 		for i, item := range s.Select {
 			if item.Star {
+				var qual string
+				if id, ok := item.Expr.(*tdbsql.IdentExpr); ok && len(id.Parts) > 0 {
+					qual = strings.ToLower(id.Parts[len(id.Parts)-1])
+				}
+				matchesQual := func(alias, name string) bool {
+					if qual == "" {
+						return true
+					}
+					if alias != "" {
+						return strings.ToLower(alias) == qual
+					}
+					return name != "" && strings.ToLower(name) == qual
+				}
+				if s.From.TableFunc != nil {
+					tfName := strings.ToLower(s.From.TableFunc.Name)
+					if matchesQual(s.From.Alias, tfName) {
+						cols = append(cols, describeTableFuncCols(s.From.TableFunc, s.From.Alias, s.From.ColumnAliases)...)
+					}
+					if qual == "" {
+						cols = c.appendExtendedJoinAndUnnestStarCols(cols, s, paramOIDs, ctes, seenViews)
+					} else {
+						for _, j := range append([]*tdbsql.JoinClause{s.Join}, s.ExtraJoins...) {
+							if j == nil {
+								continue
+							}
+							jName := j.Table
+							if jName == "" && j.TableFunc != nil {
+								jName = strings.ToLower(j.TableFunc.Name)
+							}
+							if matchesQual(j.Alias, jName) {
+								cols = append(cols, c.describeJoinStarCols(j, paramOIDs, ctes, seenViews)...)
+							}
+						}
+					}
+					continue
+				}
 				if s.From.Subquery != nil {
-					cols = append(cols, c.describeSelectASTWithContext(s.From.Subquery, paramOIDs, true, ctes, seenViews)...)
+					cols = append(cols, applyColumnAliases(c.describeSelectASTWithContext(s.From.Subquery, paramOIDs, true, ctes, seenViews), s.From.ColumnAliases)...)
 					cols = c.appendExtendedJoinAndUnnestStarCols(cols, s, paramOIDs, ctes, seenViews)
 					continue
 				}
@@ -2981,7 +3140,9 @@ func inferExprOID(e tdbsql.Expr, scope *selectSchemaScope) uint32 {
 		return out
 	case *tdbsql.FuncExpr:
 		switch strings.ToUpper(x.Name) {
-		case "COUNT", "LENGTH":
+		case "PG_INPUT_IS_VALID":
+			return OIDBool
+		case "COUNT", "LENGTH", "WIDTH_BUCKET", "REGEXP_INSTR":
 			return OIDInt8
 		case "AVG", "BM25_SCORE", "VECTOR_DISTANCE", "ROUND":
 			return OIDFloat8
@@ -3169,6 +3330,33 @@ func (c *connHandler) collectSelectParamOIDs(s *tdbsql.SelectStmt, oids []uint32
 		}
 	}
 	scope := c.buildSelectParamSchemaScope(s)
+	collectTableFuncParamOIDs := func(tf *tdbsql.TableFunc) {
+		if tf == nil {
+			return
+		}
+		for _, arg := range tf.Args {
+			if strings.EqualFold(tf.Name, "GENERATE_SERIES") {
+				target := arg
+				if ue, ok := target.(*tdbsql.UnaryExpr); ok && ue.Op == query.OpNeg {
+					target = ue.Child
+				}
+				if pe, ok := target.(*tdbsql.ParamExpr); ok && pe.Index >= 0 && pe.Index < len(oids) {
+					oids[pe.Index] = OIDInt8
+					continue
+				}
+			}
+			collectExprParamOIDs(arg, scope, oids)
+		}
+	}
+	collectTableFuncParamOIDs(s.From.TableFunc)
+	if s.Join != nil {
+		collectTableFuncParamOIDs(s.Join.TableFunc)
+	}
+	for _, ej := range s.ExtraJoins {
+		if ej != nil {
+			collectTableFuncParamOIDs(ej.TableFunc)
+		}
+	}
 	for _, item := range s.Select {
 		if !item.Star {
 			collectExprParamOIDs(item.Expr, scope, oids)

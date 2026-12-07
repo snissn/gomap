@@ -92,11 +92,21 @@ type SelectItem struct {
 	Alias string
 }
 
-// TableRef identifies a collection, CTE, view, or derived subquery in a FROM clause.
+// TableFunc represents a table-valued function in a FROM or JOIN clause
+// (e.g. generate_series(start, stop [, step])).
+type TableFunc struct {
+	Name string // normalized uppercase (e.g. "GENERATE_SERIES")
+	Args []Expr
+}
+
+// TableRef identifies a collection, CTE, view, derived subquery, or table-valued
+// function in a FROM clause.
 type TableRef struct {
-	Name     string
-	Subquery *SelectStmt
-	Alias    string
+	Name          string
+	Subquery      *SelectStmt
+	TableFunc     *TableFunc
+	Alias         string
+	ColumnAliases []string
 }
 
 // UnnestClause represents [CROSS JOIN | ,] UNNEST(path) [AS alias].
@@ -108,15 +118,17 @@ type UnnestClause struct {
 
 // JoinClause represents [INNER | LEFT [OUTER] | RIGHT [OUTER] | FULL [OUTER] | CROSS] JOIN table [AS alias] [ON left = right].
 type JoinClause struct {
-	Kind       query.JoinKind
-	IsRight    bool
-	IsFull     bool
-	IsCross    bool
-	Table      string
-	Subquery   *SelectStmt
-	Alias      string
-	LeftField  string
-	RightField string
+	Kind          query.JoinKind
+	IsRight       bool
+	IsFull        bool
+	IsCross       bool
+	Table         string
+	Subquery      *SelectStmt
+	TableFunc     *TableFunc
+	Alias         string
+	ColumnAliases []string
+	LeftField     string
+	RightField    string
 }
 
 // OrderByItem represents one ORDER BY expression and direction.

@@ -199,6 +199,27 @@ func (l *Lexer) Next() Token {
 	start := l.pos
 	c := s[l.pos]
 
+	// PostgreSQL escape string literal: E'...' or e'...'
+	if (c == 'E' || c == 'e') && l.pos+1 < n && s[l.pos+1] == '\'' {
+		l.pos += 2
+		for l.pos < n {
+			if s[l.pos] == '\\' && l.pos+1 < n {
+				l.pos += 2
+				continue
+			}
+			if s[l.pos] == '\'' {
+				if l.pos+1 < n && s[l.pos+1] == '\'' {
+					l.pos += 2
+					continue
+				}
+				l.pos++
+				return Token{Kind: TokString, Quote: 'E', Raw: s[start+2 : l.pos-1], Pos: start}
+			}
+			l.pos++
+		}
+		return Token{Kind: TokError, Raw: "unterminated escape string literal", Pos: start}
+	}
+
 	// Single-quoted string literal.
 	if c == '\'' {
 		l.pos++

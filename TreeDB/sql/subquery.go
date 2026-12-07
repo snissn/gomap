@@ -492,19 +492,34 @@ func (ec *extendedExecCtx) evalSelect(stmt *SelectStmt, outer *outerScope) (*mem
 	var err error
 	primaryAlias := stmt.From.Alias
 	if primaryAlias == "" {
-		primaryAlias = stmt.From.Name
+		if stmt.From.TableFunc != nil {
+			primaryAlias = strings.ToLower(stmt.From.TableFunc.Name)
+		} else {
+			primaryAlias = stmt.From.Name
+		}
 	}
 
-	if stmt.From.Name == "" && stmt.From.Subquery == nil {
+	if stmt.From.Name == "" && stmt.From.Subquery == nil && stmt.From.TableFunc == nil {
 		// Literal SELECT without FROM: 1 empty row.
 		src = newMemTable(nil)
 		src.rows = [][]query.Value{{}}
+	} else if stmt.From.TableFunc != nil {
+		src, err = ec.evalTableFunc(stmt.From.TableFunc, stmt.From.Alias, stmt.From.ColumnAliases, outer)
+		if err != nil {
+			return nil, err
+		}
 	} else if stmt.From.Subquery != nil {
 		subTbl, err := ec.evalSelect(stmt.From.Subquery, outer)
 		if err != nil {
 			return nil, err
 		}
 		subTbl = normalizeDerivedMemTable(subTbl, stmt.From.Subquery)
+		if len(stmt.From.ColumnAliases) > 0 {
+			subTbl, err = renameMemTableColumns(subTbl, stmt.From.Alias, stmt.From.ColumnAliases)
+			if err != nil {
+				return nil, err
+			}
+		}
 		src = subTbl.cloneWithAlias(stmt.From.Alias, "")
 	} else {
 		src, err = ec.loadTableSource(stmt.From.Name, stmt.From.Alias)
@@ -525,16 +540,31 @@ func (ec *extendedExecCtx) evalSelect(stmt *SelectStmt, outer *outerScope) (*mem
 	applyJoin := func(j *JoinClause, leftAlias, leftTable string) error {
 		rightAlias := j.Alias
 		if rightAlias == "" {
-			rightAlias = j.Table
+			if j.TableFunc != nil {
+				rightAlias = strings.ToLower(j.TableFunc.Name)
+			} else {
+				rightAlias = j.Table
+			}
 		}
 		var rightTbl *memTable
 		var jErr error
-		if j.Subquery != nil {
+		if j.TableFunc != nil {
+			rightTbl, jErr = ec.evalTableFunc(j.TableFunc, j.Alias, j.ColumnAliases, outer)
+			if jErr != nil {
+				return jErr
+			}
+		} else if j.Subquery != nil {
 			subTbl, sErr := ec.evalSelect(j.Subquery, outer)
 			if sErr != nil {
 				return sErr
 			}
 			subTbl = normalizeDerivedMemTable(subTbl, j.Subquery)
+			if len(j.ColumnAliases) > 0 {
+				subTbl, sErr = renameMemTableColumns(subTbl, rightAlias, j.ColumnAliases)
+				if sErr != nil {
+					return sErr
+				}
+			}
 			rightTbl = subTbl.cloneWithAlias(rightAlias, "")
 		} else {
 			rightTbl, jErr = ec.loadTableSource(j.Table, rightAlias)
@@ -577,15 +607,23 @@ func (ec *extendedExecCtx) evalSelect(stmt *SelectStmt, outer *outerScope) (*mem
 			curScope.columns[k] = v
 		}
 	}
-	registerScopeSourceAlias(curScope.aliases, stmt.From.Name, stmt.From.Alias)
+	registerScopeSourceAlias(curScope.aliases, stmt.From.Name, primaryAlias)
 	if stmt.Unnest != nil && stmt.Unnest.Alias != "" {
 		curScope.aliases[stmt.Unnest.Alias] = true
 	}
 	if stmt.Join != nil {
-		registerScopeSourceAlias(curScope.aliases, stmt.Join.Table, stmt.Join.Alias)
+		jAlias := stmt.Join.Alias
+		if jAlias == "" && stmt.Join.TableFunc != nil {
+			jAlias = strings.ToLower(stmt.Join.TableFunc.Name)
+		}
+		registerScopeSourceAlias(curScope.aliases, stmt.Join.Table, jAlias)
 	}
 	for _, ej := range stmt.ExtraJoins {
-		registerScopeSourceAlias(curScope.aliases, ej.Table, ej.Alias)
+		ejAlias := ej.Alias
+		if ejAlias == "" && ej.TableFunc != nil {
+			ejAlias = strings.ToLower(ej.TableFunc.Name)
+		}
+		registerScopeSourceAlias(curScope.aliases, ej.Table, ejAlias)
 	}
 	for _, c := range src.columns {
 		curScope.columns[c] = true
@@ -1032,6 +1070,236 @@ func (ec *extendedExecCtx) evalNativeSelect(col *collections.Collection, stmt *S
 		return nil, err
 	}
 	return tbl, nil
+}
+
+func exprHasIdent(e Expr) bool {
+	if e == nil {
+		return false
+	}
+	switch n := e.(type) {
+	case *IdentExpr:
+		return true
+	case *LiteralExpr, *ParamExpr:
+		return false
+	case *UnaryExpr:
+		return exprHasIdent(n.Child)
+	case *BinaryExpr:
+		return exprHasIdent(n.Left) || exprHasIdent(n.Right)
+	case *BetweenExpr:
+		return exprHasIdent(n.Child) || exprHasIdent(n.Low) || exprHasIdent(n.High)
+	case *InExpr:
+		if exprHasIdent(n.Child) {
+			return true
+		}
+		for _, item := range n.List {
+			if exprHasIdent(item) {
+				return true
+			}
+		}
+		return false
+	case *LikeExpr:
+		return exprHasIdent(n.Child) || exprHasIdent(n.Pattern)
+	case *JSONPathExpr:
+		return exprHasIdent(n.Target)
+	case *FuncExpr:
+		for _, arg := range n.Args {
+			if exprHasIdent(arg) {
+				return true
+			}
+		}
+		return false
+	case *CastExpr:
+		return exprHasIdent(n.Expr)
+	case *CaseExpr:
+		if exprHasIdent(n.Operand) || exprHasIdent(n.Else) {
+			return true
+		}
+		for _, w := range n.Whens {
+			if exprHasIdent(w.Cond) || exprHasIdent(w.Result) {
+				return true
+			}
+		}
+		return false
+	case *ArrayExpr:
+		for _, elem := range n.Elements {
+			if exprHasIdent(elem) {
+				return true
+			}
+		}
+		return false
+	case *SubscriptExpr:
+		return exprHasIdent(n.Target) || exprHasIdent(n.Index)
+	default:
+		return false
+	}
+}
+
+func tableFuncOutputColName(tf *TableFunc, alias string, colAliases []string) string {
+	if len(colAliases) > 0 {
+		return colAliases[0]
+	}
+	if alias != "" {
+		return alias
+	}
+	if tf != nil && tf.Name != "" {
+		return strings.ToLower(tf.Name)
+	}
+	return "generate_series"
+}
+
+func renameMemTableColumns(tbl *memTable, alias string, colAliases []string) (*memTable, error) {
+	visible := 0
+	for i := range tbl.columns {
+		if !tbl.isHidden(i) {
+			visible++
+		}
+	}
+	if len(colAliases) > visible {
+		return nil, fmt.Errorf("%w: table %q has %d columns available but %d columns specified", ErrSyntax, alias, visible, len(colAliases))
+	}
+	newCols := append([]string(nil), tbl.columns...)
+	idx := 0
+	for i := range newCols {
+		if tbl.isHidden(i) {
+			continue
+		}
+		if idx < len(colAliases) {
+			newCols[i] = colAliases[idx]
+			idx++
+		}
+	}
+	out := newMemTable(newCols)
+	out.hidden = tbl.hidden
+	out.databaseName = tbl.databaseName
+	out.rows = tbl.rows
+	return out, nil
+}
+
+func (ec *extendedExecCtx) evalTableFunc(tf *TableFunc, alias string, colAliases []string, outer *outerScope) (*memTable, error) {
+	if tf == nil {
+		return nil, fmt.Errorf("%w: nil table function", ErrUnsupportedSQL)
+	}
+	if tf.Name != "GENERATE_SERIES" {
+		return nil, fmt.Errorf("%w: unsupported table function %q", ErrUnsupportedSQL, tf.Name)
+	}
+	if len(tf.Args) < 2 || len(tf.Args) > 3 {
+		return nil, fmt.Errorf("%w: generate_series requires 2 or 3 arguments, got %d", ErrSyntax, len(tf.Args))
+	}
+	if len(colAliases) > 1 {
+		name := alias
+		if name == "" {
+			name = "generate_series"
+		}
+		return nil, fmt.Errorf("%w: table %q has 1 columns available but %d columns specified", ErrSyntax, name, len(colAliases))
+	}
+
+	colName := tableFuncOutputColName(tf, alias, colAliases)
+	tableAlias := alias
+	if tableAlias == "" {
+		tableAlias = "generate_series"
+	}
+	makeResult := func(rows [][]query.Value) *memTable {
+		tbl := newMemTable([]string{colName})
+		tbl.databaseName = DatabaseNameFromContext(ec.ctx)
+		tbl.rows = rows
+		return tbl.cloneWithAlias(tableAlias, "")
+	}
+
+	emptyTbl := newMemTable(nil)
+	emptyTbl.databaseName = DatabaseNameFromContext(ec.ctx)
+
+	argVals := make([]int64, len(tf.Args))
+	hasNull := false
+	for i, argExpr := range tf.Args {
+		resolvedArg, err := ec.resolveSubqueriesInExpr(argExpr, outer, emptyTbl)
+		if err != nil {
+			return nil, err
+		}
+		if exprHasIdent(resolvedArg) {
+			return nil, fmt.Errorf("%w: generate_series arguments cannot reference columns (lateral table functions are not supported)", ErrUnsupportedSQL)
+		}
+		ce, err := compileMemExpr(resolvedArg, emptyTbl, ec.params)
+		if err != nil {
+			return nil, err
+		}
+		v, err := ce.eval(nil)
+		if err != nil {
+			return nil, err
+		}
+		if v.IsNullOrMissing() {
+			hasNull = true
+			continue
+		}
+		switch v.Kind {
+		case query.KindInt64:
+			argVals[i] = v.I64
+		case query.KindUint64:
+			if v.U64 > math.MaxInt64 {
+				return nil, fmt.Errorf("generate_series: argument %d (%d) out of int64 range", i+1, v.U64)
+			}
+			argVals[i] = int64(v.U64)
+		default:
+			return nil, fmt.Errorf("generate_series: argument %d must be an integer, got %s", i+1, v.Kind)
+		}
+	}
+	if hasNull {
+		return makeResult(nil), nil
+	}
+
+	start := argVals[0]
+	stop := argVals[1]
+	step := int64(1)
+	if len(argVals) == 3 {
+		step = argVals[2]
+	}
+	if step == 0 {
+		return nil, fmt.Errorf("step size cannot equal zero")
+	}
+
+	var dist uint64
+	var ustep uint64
+	if step > 0 {
+		if start > stop {
+			return makeResult(nil), nil
+		}
+		dist = uint64(stop) - uint64(start)
+		ustep = uint64(step)
+	} else {
+		if start < stop {
+			return makeResult(nil), nil
+		}
+		dist = uint64(start) - uint64(stop)
+		// Exact unsigned magnitude of negative int64 (safe for math.MinInt64).
+		ustep = uint64(-(step + 1)) + 1
+	}
+
+	steps := dist / ustep
+	rowBytes := estimateRowBytes([]query.Value{query.Int64Value(0)})
+	rem := defaultExtendedMaxMemoryBytes
+	if ec.budget != nil && ec.budget.limit > 0 {
+		rem = ec.budget.limit - ec.budget.used
+	}
+	if rem < rowBytes || steps >= uint64(rem/rowBytes) {
+		return nil, fmt.Errorf("%w: generate_series row count exceeds query memory budget", query.ErrMemoryLimitExceeded)
+	}
+	count := int(steps + 1)
+	if ec.budget != nil {
+		if err := ec.budget.addBytes(int64(count) * rowBytes); err != nil {
+			return nil, err
+		}
+	}
+
+	vals := make([]query.Value, count)
+	rows := make([][]query.Value, count)
+	cur := start
+	for i := 0; i < count; i++ {
+		vals[i] = query.Int64Value(cur)
+		rows[i] = vals[i : i+1 : i+1]
+		if i+1 < count {
+			cur += step
+		}
+	}
+	return makeResult(rows), nil
 }
 
 func (ec *extendedExecCtx) loadTableSource(name, alias string) (*memTable, error) {
@@ -1679,11 +1947,14 @@ func (ec *extendedExecCtx) execMemJoin(
 func advanceLocalCTESchema(scopeCTEs map[string]*memTable, cte *CTEDef, mgr *collections.CollectionManager) {
 	if len(cte.Columns) > 0 {
 		scopeCTEs[cte.Name] = &memTable{columns: cte.Columns}
+	} else if orderedCols, ok := collectOrderedSelectOutputColumnsSeen(cte.Query, mgr, scopeCTEs, nil); ok {
+		scopeCTEs[cte.Name] = &memTable{columns: orderedCols}
 	} else if cteCols, ok := collectSelectOutputColumns(cte.Query, mgr, scopeCTEs); ok {
 		colList := make([]string, 0, len(cteCols))
 		for cn := range cteCols {
 			colList = append(colList, cn)
 		}
+		sort.Strings(colList)
 		scopeCTEs[cte.Name] = &memTable{columns: colList}
 	} else {
 		delete(scopeCTEs, cte.Name)
@@ -1696,12 +1967,24 @@ func collectInnerScope(sub *SelectStmt, mgr *collections.CollectionManager, ctes
 
 func collectInnerScopeWithUnnest(sub *SelectStmt, mgr *collections.CollectionManager, ctes map[string]*memTable, includeUnnest bool) (aliases map[string]bool, cols map[string]bool) {
 	aliases = make(map[string]bool)
-	registerScopeSourceAlias(aliases, sub.From.Name, sub.From.Alias)
+	fromAlias := sub.From.Alias
+	if fromAlias == "" && sub.From.TableFunc != nil {
+		fromAlias = strings.ToLower(sub.From.TableFunc.Name)
+	}
+	registerScopeSourceAlias(aliases, sub.From.Name, fromAlias)
 	if sub.Join != nil {
-		registerScopeSourceAlias(aliases, sub.Join.Table, sub.Join.Alias)
+		jAlias := sub.Join.Alias
+		if jAlias == "" && sub.Join.TableFunc != nil {
+			jAlias = strings.ToLower(sub.Join.TableFunc.Name)
+		}
+		registerScopeSourceAlias(aliases, sub.Join.Table, jAlias)
 	}
 	for _, ej := range sub.ExtraJoins {
-		registerScopeSourceAlias(aliases, ej.Table, ej.Alias)
+		ejAlias := ej.Alias
+		if ejAlias == "" && ej.TableFunc != nil {
+			ejAlias = strings.ToLower(ej.TableFunc.Name)
+		}
+		registerScopeSourceAlias(aliases, ej.Table, ejAlias)
 	}
 
 	// Incorporate locally declared sub.With CTE schemas before collecting inner columns.
@@ -1724,7 +2007,7 @@ func collectInnerScopeWithUnnest(sub *SelectStmt, mgr *collections.CollectionMan
 	}
 	allJoins = append(allJoins, sub.ExtraJoins...)
 
-	if sub.From.Name == "" && sub.From.Subquery == nil && len(allJoins) == 0 {
+	if sub.From.Name == "" && sub.From.Subquery == nil && sub.From.TableFunc == nil && len(allJoins) == 0 {
 		cols = make(map[string]bool)
 	} else {
 		fromCols, fromKnown := collectTableRefColumns(sub.From, mgr, scopeCTEs)
@@ -1738,7 +2021,7 @@ func collectInnerScopeWithUnnest(sub *SelectStmt, mgr *collections.CollectionMan
 				}
 				allKnown := true
 				for _, j := range allJoins {
-					joinRef := TableRef{Name: j.Table, Subquery: j.Subquery, Alias: j.Alias}
+					joinRef := TableRef{Name: j.Table, Subquery: j.Subquery, TableFunc: j.TableFunc, Alias: j.Alias, ColumnAliases: j.ColumnAliases}
 					joinCols, joinKnown := collectTableRefColumns(joinRef, mgr, scopeCTEs)
 					if !joinKnown {
 						allKnown = false
@@ -1789,7 +2072,14 @@ func collectTableRefColumns(ref TableRef, mgr *collections.CollectionManager, ct
 }
 
 func collectTableRefColumnsSeen(ref TableRef, mgr *collections.CollectionManager, ctes map[string]*memTable, seenViews map[string]bool) (map[string]bool, bool) {
+	if ref.TableFunc != nil {
+		colName := tableFuncOutputColName(ref.TableFunc, ref.Alias, ref.ColumnAliases)
+		return map[string]bool{colName: true}, true
+	}
 	if ref.Subquery != nil {
+		if len(ref.ColumnAliases) > 0 {
+			return collectAliasedSelectOutputColumnsSeen(ref.Subquery, ref.ColumnAliases, mgr, ctes, seenViews)
+		}
 		return collectSelectOutputColumnsSeen(ref.Subquery, mgr, ctes, seenViews)
 	}
 	if ref.Name == "" {
@@ -1847,6 +2137,209 @@ func collectTableRefColumnsSeen(ref TableRef, mgr *collections.CollectionManager
 	return nil, false
 }
 
+func collectAliasedSelectOutputColumnsSeen(sel *SelectStmt, colAliases []string, mgr *collections.CollectionManager, ctes map[string]*memTable, seenViews map[string]bool) (map[string]bool, bool) {
+	if sel == nil {
+		return nil, false
+	}
+	hasStar := false
+	for _, item := range sel.Select {
+		if item.Star {
+			hasStar = true
+			break
+		}
+	}
+	if !hasStar {
+		cols := make(map[string]bool, len(sel.Select))
+		for i, item := range sel.Select {
+			if i < len(colAliases) {
+				cols[colAliases[i]] = true
+				continue
+			}
+			if item.Alias != "" {
+				cols[item.Alias] = true
+				continue
+			}
+			if ident, ok := item.Expr.(*IdentExpr); ok && len(ident.Parts) > 0 {
+				cols[ident.Parts[len(ident.Parts)-1]] = true
+				continue
+			}
+			cols[defaultExprName(item.Expr, fmt.Sprintf("col%d", i))] = true
+		}
+		return cols, true
+	}
+	ordered, ok := collectOrderedSelectOutputColumnsSeen(sel, mgr, ctes, seenViews)
+	if !ok {
+		return nil, false
+	}
+	cols := make(map[string]bool, len(ordered)+len(colAliases))
+	for i, c := range ordered {
+		if i < len(colAliases) {
+			cols[colAliases[i]] = true
+		} else {
+			cols[c] = true
+		}
+	}
+	for i := len(ordered); i < len(colAliases); i++ {
+		cols[colAliases[i]] = true
+	}
+	return cols, true
+}
+
+func collectOrderedTableRefColumnsSeen(ref TableRef, mgr *collections.CollectionManager, ctes map[string]*memTable, seenViews map[string]bool) ([]string, bool) {
+	if ref.TableFunc != nil {
+		return []string{tableFuncOutputColName(ref.TableFunc, ref.Alias, ref.ColumnAliases)}, true
+	}
+	if ref.Subquery != nil {
+		ordered, ok := collectOrderedSelectOutputColumnsSeen(ref.Subquery, mgr, ctes, seenViews)
+		if !ok {
+			return nil, false
+		}
+		if len(ref.ColumnAliases) > 0 {
+			renamed := append([]string(nil), ordered...)
+			for i := 0; i < len(renamed) && i < len(ref.ColumnAliases); i++ {
+				renamed[i] = ref.ColumnAliases[i]
+			}
+			return renamed, true
+		}
+		return ordered, true
+	}
+	if ref.Name == "" {
+		return nil, true
+	}
+	if cteTbl, ok := ctes[ref.Name]; ok {
+		cols := make([]string, 0, len(cteTbl.columns))
+		for i, c := range cteTbl.columns {
+			if i < len(cteTbl.hidden) && cteTbl.hidden[i] {
+				continue
+			}
+			cols = append(cols, c)
+		}
+		return cols, true
+	}
+	if mgr != nil {
+		if col, err := mgr.OpenCollection(ref.Name); err == nil {
+			meta := col.Meta()
+			if rs := meta.Options.RowSchema; rs != nil {
+				hasID := false
+				for _, c := range rs.Columns {
+					if c.Name == "_id" {
+						hasID = true
+						break
+					}
+				}
+				cols := make([]string, 0, len(rs.Columns)+1)
+				if !hasID {
+					cols = append(cols, "_id")
+				}
+				for _, c := range rs.Columns {
+					cols = append(cols, c.Name)
+				}
+				return cols, true
+			}
+			if layout, lErr := collections.ResolveTypedStorageLayout(meta); lErr == nil && layout.Enabled && len(layout.Fields) > 0 {
+				cols := make([]string, 0, len(layout.Fields)+1)
+				cols = append(cols, "_id")
+				for _, f := range layout.Fields {
+					if f.Name != "" {
+						cols = append(cols, f.Name)
+					} else if f.Path != "" {
+						cols = append(cols, f.Path)
+					}
+				}
+				return cols, true
+			}
+		} else if !seenViews[ref.Name] {
+			if viewSQL, isView, vErr := lookupView(context.Background(), mgr, ref.Name); vErr == nil && isView && viewSQL != "" {
+				if parsed, pErr := Parse(viewSQL); pErr == nil {
+					if viewSel, ok := parsed.(*SelectStmt); ok {
+						nextSeen := make(map[string]bool, len(seenViews)+1)
+						for k := range seenViews {
+							nextSeen[k] = true
+						}
+						nextSeen[ref.Name] = true
+						return collectOrderedSelectOutputColumnsSeen(viewSel, mgr, nil, nextSeen)
+					}
+				}
+			}
+		}
+	}
+	return nil, false
+}
+
+func collectOrderedSelectOutputColumnsSeen(sel *SelectStmt, mgr *collections.CollectionManager, ctes map[string]*memTable, seenViews map[string]bool) ([]string, bool) {
+	if sel == nil {
+		return nil, false
+	}
+	scopeCTEs := ctes
+	if len(sel.With) > 0 {
+		scopeCTEs = make(map[string]*memTable, len(ctes)+len(sel.With))
+		for k, v := range ctes {
+			scopeCTEs[k] = v
+		}
+		for _, cte := range sel.With {
+			if len(cte.Columns) > 0 {
+				scopeCTEs[cte.Name] = &memTable{columns: cte.Columns}
+			} else if cteCols, ok := collectOrderedSelectOutputColumnsSeen(cte.Query, mgr, scopeCTEs, seenViews); ok {
+				scopeCTEs[cte.Name] = &memTable{columns: cteCols}
+			} else {
+				delete(scopeCTEs, cte.Name)
+			}
+		}
+	}
+	var out []string
+	for i, item := range sel.Select {
+		if item.Star {
+			fromCols, ok := collectOrderedTableRefColumnsSeen(sel.From, mgr, scopeCTEs, seenViews)
+			if !ok {
+				return nil, false
+			}
+			out = append(out, fromCols...)
+			if sel.Unnest != nil && !sel.Unnest.AfterJoin {
+				uCol := sel.Unnest.Alias
+				if uCol == "" {
+					uCol = sel.Unnest.Path
+				}
+				if uCol != "" {
+					out = append(out, uCol)
+				}
+			}
+			allJoins := make([]*JoinClause, 0, 1+len(sel.ExtraJoins))
+			if sel.Join != nil {
+				allJoins = append(allJoins, sel.Join)
+			}
+			allJoins = append(allJoins, sel.ExtraJoins...)
+			for _, j := range allJoins {
+				jRef := TableRef{Name: j.Table, Subquery: j.Subquery, TableFunc: j.TableFunc, Alias: j.Alias, ColumnAliases: j.ColumnAliases}
+				jCols, ok := collectOrderedTableRefColumnsSeen(jRef, mgr, scopeCTEs, seenViews)
+				if !ok {
+					return nil, false
+				}
+				out = append(out, jCols...)
+			}
+			if sel.Unnest != nil && sel.Unnest.AfterJoin {
+				uCol := sel.Unnest.Alias
+				if uCol == "" {
+					uCol = sel.Unnest.Path
+				}
+				if uCol != "" {
+					out = append(out, uCol)
+				}
+			}
+			continue
+		}
+		if item.Alias != "" {
+			out = append(out, item.Alias)
+			continue
+		}
+		if ident, ok := item.Expr.(*IdentExpr); ok && len(ident.Parts) > 0 {
+			out = append(out, ident.Parts[len(ident.Parts)-1])
+			continue
+		}
+		out = append(out, defaultExprName(item.Expr, fmt.Sprintf("col%d", i)))
+	}
+	return out, true
+}
+
 func collectSelectOutputColumns(sel *SelectStmt, mgr *collections.CollectionManager, ctes map[string]*memTable) (map[string]bool, bool) {
 	return collectSelectOutputColumnsSeen(sel, mgr, ctes, nil)
 }
@@ -1891,7 +2384,7 @@ func collectSelectOutputColumnsSeen(sel *SelectStmt, mgr *collections.Collection
 			}
 			allJoins = append(allJoins, sel.ExtraJoins...)
 			for _, j := range allJoins {
-				joinRef := TableRef{Name: j.Table, Subquery: j.Subquery, Alias: j.Alias}
+				joinRef := TableRef{Name: j.Table, Subquery: j.Subquery, TableFunc: j.TableFunc, Alias: j.Alias, ColumnAliases: j.ColumnAliases}
 				joinCols, ok := collectTableRefColumnsSeen(joinRef, mgr, scopeCTEs, seenViews)
 				if !ok {
 					return nil, false
@@ -2127,6 +2620,13 @@ func joinRefsOuter(j *JoinClause, outer *outerScope, innerAliases, innerCols map
 			return true
 		}
 	}
+	if j.TableFunc != nil {
+		for _, arg := range j.TableFunc.Args {
+			if exprRefsOuter(arg, outer, nil, nil, mgr, ctes) {
+				return true
+			}
+		}
+	}
 	for _, f := range []string{j.LeftField, j.RightField} {
 		if f == "" {
 			continue
@@ -2196,6 +2696,13 @@ func selectRefsOuter(sub *SelectStmt, outer *outerScope, innerAliases, innerCols
 		dAliases, dCols := collectInnerScope(sub.From.Subquery, mgr, scopeCTEs)
 		if selectRefsOuter(sub.From.Subquery, outer, dAliases, dCols, mgr, scopeCTEs) {
 			return true
+		}
+	}
+	if sub.From.TableFunc != nil {
+		for _, arg := range sub.From.TableFunc.Args {
+			if exprRefsOuter(arg, outer, nil, nil, mgr, scopeCTEs) {
+				return true
+			}
 		}
 	}
 	for _, item := range sub.Select {
@@ -2544,7 +3051,7 @@ func (ec *extendedExecCtx) resolveInnerScopeWithUnnest(sub *SelectStmt, outer *o
 			cols[k] = true
 		}
 		for _, j := range allJoins {
-			joinRef := TableRef{Name: j.Table, Subquery: j.Subquery, Alias: j.Alias}
+			joinRef := TableRef{Name: j.Table, Subquery: j.Subquery, TableFunc: j.TableFunc, Alias: j.Alias, ColumnAliases: j.ColumnAliases}
 			joinCols, joinKnown := collectTableRefColumns(joinRef, ec.mgr, effCTEs)
 			if !joinKnown && j.Subquery == nil && j.Table != "" && effCTEs[j.Table] == nil && !localCTENames[j.Table] {
 				tbl, err := ec.loadTableSource(j.Table, j.Alias)
@@ -2873,6 +3380,13 @@ func (ec *extendedExecCtx) resolveExistsSubquery(ex *ExistsExpr, outer *outerSco
 			return nil, fmt.Errorf("%w: correlated EXISTS does not support outer references in derived FROM", ErrUnsupportedSQL)
 		}
 	}
+	if sub.From.TableFunc != nil {
+		for _, arg := range sub.From.TableFunc.Args {
+			if exprRefsOuter(arg, outer, nil, nil, ec.mgr, scopeCTEs) {
+				return nil, fmt.Errorf("%w: correlated EXISTS does not support outer references in table function arguments", ErrUnsupportedSQL)
+			}
+		}
+	}
 	if joinRefsOuter(sub.Join, outer, innerAliases, innerCols, ec.mgr, scopeCTEs) {
 		return nil, fmt.Errorf("%w: correlated EXISTS does not support outer references in JOIN ON", ErrUnsupportedSQL)
 	}
@@ -3011,7 +3525,11 @@ func (ec *extendedExecCtx) resolveExistsSubquery(ex *ExistsExpr, outer *outerSco
 				ec.ctes[cte.Name] = mat
 			}
 		}
-		if sub.From.Subquery != nil {
+		if sub.From.TableFunc != nil {
+			if _, err := ec.evalTableFunc(sub.From.TableFunc, sub.From.Alias, sub.From.ColumnAliases, nil); err != nil {
+				return nil, err
+			}
+		} else if sub.From.Subquery != nil {
 			if _, err := ec.evalSelect(sub.From.Subquery, nil); err != nil {
 				return nil, err
 			}
@@ -3021,6 +3539,10 @@ func (ec *extendedExecCtx) resolveExistsSubquery(ex *ExistsExpr, outer *outerSco
 			}
 		}
 		validateJoinSource := func(j *JoinClause) error {
+			if j.TableFunc != nil {
+				_, err := ec.evalTableFunc(j.TableFunc, j.Alias, j.ColumnAliases, nil)
+				return err
+			}
 			if j.Subquery != nil {
 				_, err := ec.evalSelect(j.Subquery, outer)
 				return err

@@ -6,6 +6,8 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"unicode/utf16"
+	"unicode/utf8"
 
 	"github.com/snissn/gomap/TreeDB/query"
 )
@@ -769,6 +771,61 @@ func bareTableQualifier(tableName string) string {
 	return tableName
 }
 
+func (p *parser) parseTableFuncArgs(tableName string) (*TableFunc, error) {
+	bare := bareTableQualifier(tableName)
+	upper := strings.ToUpper(bare)
+	if upper != "GENERATE_SERIES" {
+		return nil, fmt.Errorf("%w: unsupported table function %q", ErrUnsupportedSQL, tableName)
+	}
+	if _, err := p.expect(TokLParen); err != nil {
+		return nil, err
+	}
+	var args []Expr
+	if p.cur.Kind != TokRParen {
+		for {
+			arg, err := p.parseExpr()
+			if err != nil {
+				return nil, err
+			}
+			args = append(args, arg)
+			if p.cur.Kind != TokComma {
+				break
+			}
+			p.advance()
+		}
+	}
+	if _, err := p.expect(TokRParen); err != nil {
+		return nil, err
+	}
+	if len(args) < 2 || len(args) > 3 {
+		return nil, fmt.Errorf("%w: generate_series requires 2 or 3 arguments, got %d", ErrSyntax, len(args))
+	}
+	return &TableFunc{Name: upper, Args: args}, nil
+}
+
+func (p *parser) parseOptionalColumnAliases() ([]string, error) {
+	if p.cur.Kind != TokLParen {
+		return nil, nil
+	}
+	p.advance()
+	var cols []string
+	for {
+		col, err := p.expectIdent()
+		if err != nil {
+			return nil, err
+		}
+		cols = append(cols, col)
+		if p.cur.Kind != TokComma {
+			break
+		}
+		p.advance()
+	}
+	if _, err := p.expect(TokRParen); err != nil {
+		return nil, err
+	}
+	return cols, nil
+}
+
 func (p *parser) parseCrossJoinTarget() (*JoinClause, error) {
 	j := &JoinClause{
 		Kind:    query.JoinInner,
@@ -792,8 +849,16 @@ func (p *parser) parseCrossJoinTarget() (*JoinClause, error) {
 		if err != nil {
 			return nil, err
 		}
-		j.Table = table
-		j.Alias = bareTableQualifier(table)
+		if p.cur.Kind == TokLParen {
+			tf, err := p.parseTableFuncArgs(table)
+			if err != nil {
+				return nil, err
+			}
+			j.TableFunc = tf
+		} else {
+			j.Table = table
+			j.Alias = bareTableQualifier(table)
+		}
 	}
 	if p.cur.Kind == TokAs {
 		p.advance()
@@ -802,12 +867,26 @@ func (p *parser) parseCrossJoinTarget() (*JoinClause, error) {
 			return nil, err
 		}
 		j.Alias = a
-	} else if p.cur.Kind == TokIdent || p.cur.Kind == TokQuotedIdent {
+		if j.TableFunc != nil || j.Subquery != nil {
+			cols, err := p.parseOptionalColumnAliases()
+			if err != nil {
+				return nil, err
+			}
+			j.ColumnAliases = cols
+		}
+	} else if isBareAliasToken(p.cur.Kind) {
 		a, err := p.expectIdent()
 		if err != nil {
 			return nil, err
 		}
 		j.Alias = a
+		if j.TableFunc != nil || j.Subquery != nil {
+			cols, err := p.parseOptionalColumnAliases()
+			if err != nil {
+				return nil, err
+			}
+			j.ColumnAliases = cols
+		}
 	}
 	return j, nil
 }
@@ -879,7 +958,16 @@ func (p *parser) parseSelect() (*SelectStmt, error) {
 			if err != nil {
 				return nil, err
 			}
-			stmt.From.Name = tableName
+			if p.cur.Kind == TokLParen {
+				tf, err := p.parseTableFuncArgs(tableName)
+				if err != nil {
+					return nil, err
+				}
+				stmt.From.TableFunc = tf
+				stmt.HasExtended = true
+			} else {
+				stmt.From.Name = tableName
+			}
 		}
 		if p.cur.Kind == TokAs {
 			p.advance()
@@ -888,12 +976,26 @@ func (p *parser) parseSelect() (*SelectStmt, error) {
 				return nil, err
 			}
 			stmt.From.Alias = alias
+			if stmt.From.TableFunc != nil || stmt.From.Subquery != nil {
+				cols, err := p.parseOptionalColumnAliases()
+				if err != nil {
+					return nil, err
+				}
+				stmt.From.ColumnAliases = cols
+			}
 		} else if p.isBareAlias() {
 			alias, err := p.expectIdent()
 			if err != nil {
 				return nil, err
 			}
 			stmt.From.Alias = alias
+			if stmt.From.TableFunc != nil || stmt.From.Subquery != nil {
+				cols, err := p.parseOptionalColumnAliases()
+				if err != nil {
+					return nil, err
+				}
+				stmt.From.ColumnAliases = cols
+			}
 		}
 		if stmt.From.Alias == "" && strings.Contains(stmt.From.Name, ".") {
 			stmt.From.Alias = bareTableQualifier(stmt.From.Name)
@@ -983,7 +1085,7 @@ func (p *parser) parseSelect() (*SelectStmt, error) {
 				if stmt.Join != nil {
 					return nil, fmt.Errorf("%w: multiple JOIN clauses are not supported", ErrUnsupportedSQL)
 				}
-				if j.IsRight || j.IsFull {
+				if j.IsRight || j.IsFull || j.TableFunc != nil {
 					stmt.HasExtended = true
 				}
 				stmt.Join = j
@@ -1231,7 +1333,19 @@ func (p *parser) parseJoin() (*JoinClause, error) {
 	if err != nil {
 		return nil, err
 	}
-	alias := bareTableQualifier(table)
+	var tableFunc *TableFunc
+	var alias string
+	var colAliases []string
+	if p.cur.Kind == TokLParen {
+		tf, err := p.parseTableFuncArgs(table)
+		if err != nil {
+			return nil, err
+		}
+		tableFunc = tf
+		table = ""
+	} else {
+		alias = bareTableQualifier(table)
+	}
 	if p.cur.Kind == TokAs {
 		p.advance()
 		a, err := p.expectIdent()
@@ -1239,12 +1353,26 @@ func (p *parser) parseJoin() (*JoinClause, error) {
 			return nil, err
 		}
 		alias = a
+		if tableFunc != nil {
+			cols, err := p.parseOptionalColumnAliases()
+			if err != nil {
+				return nil, err
+			}
+			colAliases = cols
+		}
 	} else if p.isBareAlias() {
 		a, err := p.expectIdent()
 		if err != nil {
 			return nil, err
 		}
 		alias = a
+		if tableFunc != nil {
+			cols, err := p.parseOptionalColumnAliases()
+			if err != nil {
+				return nil, err
+			}
+			colAliases = cols
+		}
 	}
 
 	if _, err := p.expect(TokOn); err != nil {
@@ -1262,13 +1390,15 @@ func (p *parser) parseJoin() (*JoinClause, error) {
 		return nil, err
 	}
 	return &JoinClause{
-		Kind:       kind,
-		IsRight:    isRight,
-		IsFull:     isFull,
-		Table:      table,
-		Alias:      alias,
-		LeftField:  left.Path(),
-		RightField: right.Path(),
+		Kind:          kind,
+		IsRight:       isRight,
+		IsFull:        isFull,
+		Table:         table,
+		TableFunc:     tableFunc,
+		Alias:         alias,
+		ColumnAliases: colAliases,
+		LeftField:     left.Path(),
+		RightField:    right.Path(),
 	}, nil
 }
 
@@ -1990,7 +2120,10 @@ func (p *parser) parsePrimary() (Expr, error) {
 		return &LiteralExpr{Val: query.Float64Value(f)}, nil
 
 	case TokString:
-		s := unescapeSQLQuote(p.cur.Raw, '\'')
+		s, err := decodeSQLStringToken(p.cur)
+		if err != nil {
+			return nil, err
+		}
 		p.advance()
 		return &LiteralExpr{Val: query.StringValue(s)}, nil
 
@@ -2062,7 +2195,11 @@ func (p *parser) parsePrimary() (Expr, error) {
 		}
 		// Check for PostgreSQL typed string literals: <type_name> 'literal'
 		if p.cur.Kind == TokIdent {
-			if typedLit, ok := p.tryParseTypedStringLiteral(); ok {
+			typedLit, ok, err := p.tryParseTypedStringLiteral()
+			if err != nil {
+				return nil, err
+			}
+			if ok {
 				return typedLit, nil
 			}
 		}
@@ -2360,22 +2497,169 @@ func isTypedLiteralTypeStart(upper string) bool {
 // literal of the form `<type_name> 'literal'`. If the tokens do not form a
 // type name immediately followed by a string literal, the parser state is
 // restored untouched and (nil, false) is returned.
-func (p *parser) tryParseTypedStringLiteral() (Expr, bool) {
+func (p *parser) tryParseTypedStringLiteral() (Expr, bool, error) {
 	if p.cur.Kind != TokIdent || !isTypedLiteralTypeStart(strings.ToUpper(p.cur.Raw)) {
-		return nil, false
+		return nil, false, nil
 	}
 	savedLex, savedCur, savedPeek, savedHasPeek := p.lex, p.cur, p.peek, p.hasPeek
 	typeName, err := p.parseCastTypeName()
 	if err != nil || p.cur.Kind != TokString {
 		p.lex, p.cur, p.peek, p.hasPeek = savedLex, savedCur, savedPeek, savedHasPeek
-		return nil, false
+		return nil, false, nil
 	}
-	s := unescapeSQLQuote(p.cur.Raw, '\'')
+	s, err := decodeSQLStringToken(p.cur)
+	if err != nil {
+		return nil, false, err
+	}
 	p.advance()
 	return &CastExpr{
 		Expr:       &LiteralExpr{Val: query.StringValue(s)},
 		TargetType: typeName,
-	}, true
+	}, true, nil
+}
+
+func sqlHexVal(c byte) (byte, bool) {
+	switch {
+	case c >= '0' && c <= '9':
+		return c - '0', true
+	case c >= 'a' && c <= 'f':
+		return c - 'a' + 10, true
+	case c >= 'A' && c <= 'F':
+		return c - 'A' + 10, true
+	default:
+		return 0, false
+	}
+}
+
+func decodeSQLStringToken(tok Token) (string, error) {
+	if tok.Quote != 'E' {
+		return unescapeSQLQuote(tok.Raw, '\''), nil
+	}
+	raw := tok.Raw
+	var b strings.Builder
+	b.Grow(len(raw))
+	hasRawHighByte := false
+	for i := 0; i < len(raw); i++ {
+		if raw[i] == '\'' && i+1 < len(raw) && raw[i+1] == '\'' {
+			b.WriteByte('\'')
+			i++
+			continue
+		}
+		if raw[i] == '\\' && i+1 < len(raw) {
+			i++
+			switch raw[i] {
+			case 'n':
+				b.WriteByte('\n')
+			case 'r':
+				b.WriteByte('\r')
+			case 't':
+				b.WriteByte('\t')
+			case 'b':
+				b.WriteByte('\b')
+			case 'f':
+				b.WriteByte('\f')
+			case 'x':
+				if i+1 >= len(raw) {
+					return "", fmt.Errorf("%w: invalid hexadecimal escape sequence in string literal at offset %d", ErrSyntax, tok.Pos)
+				}
+				d1, ok := sqlHexVal(raw[i+1])
+				if !ok {
+					return "", fmt.Errorf("%w: invalid hexadecimal escape sequence in string literal at offset %d", ErrSyntax, tok.Pos)
+				}
+				i++
+				val := int(d1)
+				if i+1 < len(raw) {
+					if d2, ok := sqlHexVal(raw[i+1]); ok {
+						i++
+						val = val*16 + int(d2)
+					}
+				}
+				if val == 0 {
+					return "", fmt.Errorf("%w: invalid byte sequence for encoding \"UTF8\": 0x00 in string literal at offset %d", ErrSyntax, tok.Pos)
+				}
+				if val >= 0x80 {
+					hasRawHighByte = true
+				}
+				b.WriteByte(byte(val))
+			case '0', '1', '2', '3', '4', '5', '6', '7':
+				val := int(raw[i] - '0')
+				for k := 0; k < 2 && i+1 < len(raw) && raw[i+1] >= '0' && raw[i+1] <= '7'; k++ {
+					i++
+					val = val*8 + int(raw[i]-'0')
+				}
+				if val == 0 || val > 255 {
+					return "", fmt.Errorf("%w: invalid octal escape sequence in string literal at offset %d", ErrSyntax, tok.Pos)
+				}
+				if val >= 0x80 {
+					hasRawHighByte = true
+				}
+				b.WriteByte(byte(val))
+			case 'u':
+				if i+4 >= len(raw) {
+					return "", fmt.Errorf("%w: invalid Unicode escape in string literal at offset %d", ErrSyntax, tok.Pos)
+				}
+				var cp rune
+				for k := 1; k <= 4; k++ {
+					d, ok := sqlHexVal(raw[i+k])
+					if !ok {
+						return "", fmt.Errorf("%w: invalid Unicode escape in string literal at offset %d", ErrSyntax, tok.Pos)
+					}
+					cp = (cp << 4) | rune(d)
+				}
+				i += 4
+				if cp == 0 {
+					return "", fmt.Errorf("%w: invalid Unicode escape value 0x0000 in string literal at offset %d", ErrSyntax, tok.Pos)
+				}
+				if cp >= 0xD800 && cp <= 0xDBFF {
+					if i+6 >= len(raw) || raw[i+1] != '\\' || raw[i+2] != 'u' {
+						return "", fmt.Errorf("%w: invalid Unicode surrogate pair in string literal at offset %d", ErrSyntax, tok.Pos)
+					}
+					var low rune
+					for k := 3; k <= 6; k++ {
+						d, ok := sqlHexVal(raw[i+k])
+						if !ok {
+							return "", fmt.Errorf("%w: invalid Unicode surrogate pair in string literal at offset %d", ErrSyntax, tok.Pos)
+						}
+						low = (low << 4) | rune(d)
+					}
+					if low < 0xDC00 || low > 0xDFFF {
+						return "", fmt.Errorf("%w: invalid Unicode surrogate pair in string literal at offset %d", ErrSyntax, tok.Pos)
+					}
+					i += 6
+					cp = utf16.DecodeRune(cp, low)
+				} else if cp >= 0xDC00 && cp <= 0xDFFF {
+					return "", fmt.Errorf("%w: invalid Unicode surrogate in string literal at offset %d", ErrSyntax, tok.Pos)
+				}
+				b.WriteRune(cp)
+			case 'U':
+				if i+8 >= len(raw) {
+					return "", fmt.Errorf("%w: invalid Unicode escape in string literal at offset %d", ErrSyntax, tok.Pos)
+				}
+				var cp uint32
+				for k := 1; k <= 8; k++ {
+					d, ok := sqlHexVal(raw[i+k])
+					if !ok {
+						return "", fmt.Errorf("%w: invalid Unicode escape in string literal at offset %d", ErrSyntax, tok.Pos)
+					}
+					cp = (cp << 4) | uint32(d)
+				}
+				i += 8
+				if cp == 0 || cp > utf8.MaxRune || (cp >= 0xD800 && cp <= 0xDFFF) {
+					return "", fmt.Errorf("%w: invalid Unicode escape value in string literal at offset %d", ErrSyntax, tok.Pos)
+				}
+				b.WriteRune(rune(cp))
+			default:
+				b.WriteByte(raw[i])
+			}
+			continue
+		}
+		b.WriteByte(raw[i])
+	}
+	res := b.String()
+	if hasRawHighByte && !utf8.ValidString(res) {
+		return "", fmt.Errorf("%w: invalid byte sequence for encoding \"UTF8\" in string literal at offset %d", ErrSyntax, tok.Pos)
+	}
+	return res, nil
 }
 
 // parseCastTypeName parses a PostgreSQL cast target type name including

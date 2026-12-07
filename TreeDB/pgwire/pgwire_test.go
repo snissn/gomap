@@ -3509,3 +3509,231 @@ func TestPGWire_PGCatalogAndInformationSchemaIntrospection(t *testing.T) {
 		t.Fatalf("SELECT * FROM pg_type row = %q (len=%d), want 10 cols starting with [20 int8]", starRow, len(starRow))
 	}
 }
+
+func TestPGWire_TableFuncExtendedProtocolDescribe(t *testing.T) {
+	env := startTestServer(t, Config{DefaultEngine: "row"})
+	c := dialPG(t, "tcp", env.addr, false)
+	defer c.close()
+
+	// 1. Primary FROM generate_series with column alias: SELECT * FROM generate_series(1, 3) AS g(x).
+	c.writeParse("gs_star", "SELECT * FROM generate_series(1, 3) AS g(x)", nil)
+	c.writeDescribe('S', "gs_star")
+	c.writeBind("", "gs_star", nil, nil, nil)
+	c.writeExecute("", 0)
+	c.writeSync()
+	expectMsg(t, c, respParseComplete)
+	expectMsg(t, c, respParamDescription)
+	typ, payload, err := c.readMsg()
+	if err != nil || typ != respRowDescription {
+		t.Fatalf("gs_star: expected RowDescription, got %q err=%v", typ, err)
+	}
+	cols := parseRowDescription(payload)
+	if len(cols) != 1 || cols[0].Name != "x" || cols[0].OID != OIDInt8 {
+		t.Fatalf("gs_star RowDescription = %+v, want [{Name:x OID:%d}]", cols, OIDInt8)
+	}
+	expectMsg(t, c, respBindComplete)
+	var got []string
+	for i := 0; i < 3; i++ {
+		typ, payload, err = c.readMsg()
+		if err != nil || typ != respDataRow {
+			t.Fatalf("gs_star row %d: expected DataRow, got %q err=%v", i, typ, err)
+		}
+		row := parseDataRow(payload)
+		if len(row) != 1 {
+			t.Fatalf("gs_star row %d len=%d, want 1", i, len(row))
+		}
+		got = append(got, string(row[0]))
+	}
+	expectCommandComplete(t, c, "SELECT 3")
+	expectReady(t, c, 'I')
+	if strings.Join(got, ",") != "1,2,3" {
+		t.Fatalf("gs_star rows = %v, want [1 2 3]", got)
+	}
+
+	// 2. Joined TableFunc sources (SELECT * and explicit projection).
+	for _, tc := range []struct {
+		stmtName string
+		query    string
+	}{
+		{"gs_join_star", "SELECT * FROM generate_series(1, 2) AS a(x) CROSS JOIN generate_series(10, 11) AS b(y) ORDER BY x, y"},
+		{"gs_join_proj", "SELECT x, y FROM generate_series(1, 2) AS a(x) CROSS JOIN generate_series(10, 11) AS b(y) ORDER BY x, y"},
+	} {
+		c.writeParse(tc.stmtName, tc.query, nil)
+		c.writeDescribe('S', tc.stmtName)
+		c.writeBind("", tc.stmtName, nil, nil, nil)
+		c.writeExecute("", 0)
+		c.writeSync()
+		expectMsg(t, c, respParseComplete)
+		expectMsg(t, c, respParamDescription)
+		typ, payload, err = c.readMsg()
+		if err != nil || typ != respRowDescription {
+			t.Fatalf("%s: expected RowDescription, got %q err=%v", tc.stmtName, typ, err)
+		}
+		cols = parseRowDescription(payload)
+		if len(cols) != 2 || cols[0].Name != "x" || cols[0].OID != OIDInt8 || cols[1].Name != "y" || cols[1].OID != OIDInt8 {
+			t.Fatalf("%s RowDescription = %+v, want [x:int8, y:int8]", tc.stmtName, cols)
+		}
+		expectMsg(t, c, respBindComplete)
+		for i := 0; i < 4; i++ {
+			typ, _, err = c.readMsg()
+			if err != nil || typ != respDataRow {
+				t.Fatalf("%s row %d: expected DataRow, got %q err=%v", tc.stmtName, i, typ, err)
+			}
+		}
+		expectCommandComplete(t, c, "SELECT 4")
+		expectReady(t, c, 'I')
+	}
+
+	// 3. Parameterized generate_series($1, $2) over extended protocol.
+	c.writeParse("gs_params", "SELECT * FROM generate_series($1, $2) AS g(x)", nil)
+	c.writeDescribe('S', "gs_params")
+	c.writeBind("", "gs_params", []int16{FormatText, FormatText}, [][]byte{[]byte("5"), []byte("6")}, nil)
+	c.writeExecute("", 0)
+	c.writeSync()
+	expectMsg(t, c, respParseComplete)
+	typ, payload, err = c.readMsg()
+	if err != nil || typ != respParamDescription {
+		t.Fatalf("gs_params: expected ParameterDescription, got %q err=%v", typ, err)
+	}
+	if len(payload) != 2+2*4 || binary.BigEndian.Uint16(payload[:2]) != 2 ||
+		binary.BigEndian.Uint32(payload[2:6]) != OIDInt8 || binary.BigEndian.Uint32(payload[6:10]) != OIDInt8 {
+		t.Fatalf("gs_params ParameterDescription unexpected: %x", payload)
+	}
+	typ, payload, err = c.readMsg()
+	if err != nil || typ != respRowDescription {
+		t.Fatalf("gs_params: expected RowDescription, got %q err=%v", typ, err)
+	}
+	cols = parseRowDescription(payload)
+	if len(cols) != 1 || cols[0].Name != "x" || cols[0].OID != OIDInt8 {
+		t.Fatalf("gs_params RowDescription = %+v, want [x:int8]", cols)
+	}
+	expectMsg(t, c, respBindComplete)
+	var pGot []string
+	for i := 0; i < 2; i++ {
+		typ, payload, err = c.readMsg()
+		if err != nil || typ != respDataRow {
+			t.Fatalf("gs_params row %d: expected DataRow, got %q err=%v", i, typ, err)
+		}
+		pGot = append(pGot, string(parseDataRow(payload)[0]))
+	}
+	expectCommandComplete(t, c, "SELECT 2")
+	expectReady(t, c, 'I')
+	if strings.Join(pGot, ",") != "5,6" {
+		t.Fatalf("gs_params rows = %v, want [5 6]", pGot)
+	}
+
+	// 4. Derived-table column alias over generate_series (both SELECT * and explicit SELECT y).
+	for _, tc := range []struct {
+		stmtName string
+		query    string
+	}{
+		{"gs_sub", "SELECT * FROM (SELECT * FROM generate_series(1, 2) AS g(x)) AS sub(y)"},
+		{"gs_sub_proj", "SELECT y FROM (SELECT * FROM generate_series(1, 2) AS g(x)) AS sub(y)"},
+	} {
+		c.writeParse(tc.stmtName, tc.query, nil)
+		c.writeDescribe('S', tc.stmtName)
+		c.writeBind("", tc.stmtName, nil, nil, nil)
+		c.writeExecute("", 0)
+		c.writeSync()
+		expectMsg(t, c, respParseComplete)
+		expectMsg(t, c, respParamDescription)
+		typ, payload, err = c.readMsg()
+		if err != nil || typ != respRowDescription {
+			t.Fatalf("%s: expected RowDescription, got %q err=%v", tc.stmtName, typ, err)
+		}
+		cols = parseRowDescription(payload)
+		if len(cols) != 1 || cols[0].Name != "y" || cols[0].OID != OIDInt8 {
+			t.Fatalf("%s RowDescription = %+v, want [y:int8]", tc.stmtName, cols)
+		}
+		expectMsg(t, c, respBindComplete)
+		for i := 0; i < 2; i++ {
+			typ, _, err = c.readMsg()
+			if err != nil || typ != respDataRow {
+				t.Fatalf("%s row %d: expected DataRow, got %q err=%v", tc.stmtName, i, typ, err)
+			}
+		}
+		expectCommandComplete(t, c, "SELECT 2")
+		expectReady(t, c, 'I')
+	}
+
+	// 5. Unary-negated parameter inside generate_series(3, 1, -$1).
+	c.writeParse("gs_neg_param", "SELECT * FROM generate_series(3, 1, -$1) AS g(x)", nil)
+	c.writeDescribe('S', "gs_neg_param")
+	c.writeBind("", "gs_neg_param", []int16{FormatText}, [][]byte{[]byte("1")}, nil)
+	c.writeExecute("", 0)
+	c.writeSync()
+	expectMsg(t, c, respParseComplete)
+	typ, payload, err = c.readMsg()
+	if err != nil || typ != respParamDescription {
+		t.Fatalf("gs_neg_param: expected ParameterDescription, got %q err=%v", typ, err)
+	}
+	if len(payload) != 2+4 || binary.BigEndian.Uint16(payload[:2]) != 1 || binary.BigEndian.Uint32(payload[2:6]) != OIDInt8 {
+		t.Fatalf("gs_neg_param ParameterDescription unexpected: %x", payload)
+	}
+	expectMsg(t, c, respRowDescription)
+	expectMsg(t, c, respBindComplete)
+	for i := 0; i < 3; i++ {
+		typ, _, err = c.readMsg()
+		if err != nil || typ != respDataRow {
+			t.Fatalf("gs_neg_param row %d: expected DataRow, got %q err=%v", i, typ, err)
+		}
+	}
+	expectCommandComplete(t, c, "SELECT 3")
+	expectReady(t, c, 'I')
+
+	// 6. Round 41: default qualifier on unaliased generate_series, alias-vs-column lookup, and qualified star AST describe.
+	for _, tc := range []struct {
+		stmtName string
+		query    string
+		wantCol  string
+		wantRows int
+	}{
+		{"gs_unaliased_qual", "SELECT generate_series.generate_series FROM generate_series(1, 2) CROSS JOIN generate_series(3, 4) AS b(y)", "generate_series", 4},
+		{"gs_alias_col_shadow", "SELECT b FROM generate_series(1, 2) AS a(b) CROSS JOIN generate_series(10, 11) AS b(y)", "b", 4},
+	} {
+		c.writeParse(tc.stmtName, tc.query, nil)
+		c.writeDescribe('S', tc.stmtName)
+		c.writeBind("", tc.stmtName, nil, nil, nil)
+		c.writeExecute("", 0)
+		c.writeSync()
+		expectMsg(t, c, respParseComplete)
+		expectMsg(t, c, respParamDescription)
+		typ, payload, err = c.readMsg()
+		if err != nil || typ != respRowDescription {
+			t.Fatalf("%s: expected RowDescription, got %q err=%v", tc.stmtName, typ, err)
+		}
+		cols = parseRowDescription(payload)
+		if len(cols) != 1 || cols[0].Name != tc.wantCol || cols[0].OID != OIDInt8 {
+			t.Fatalf("%s RowDescription = %+v, want [{Name:%s OID:%d}]", tc.stmtName, cols, tc.wantCol, OIDInt8)
+		}
+		expectMsg(t, c, respBindComplete)
+		for i := 0; i < tc.wantRows; i++ {
+			typ, _, err = c.readMsg()
+			if err != nil || typ != respDataRow {
+				t.Fatalf("%s row %d: expected DataRow, got %q err=%v", tc.stmtName, i, typ, err)
+			}
+		}
+		expectCommandComplete(t, c, fmt.Sprintf("SELECT %d", tc.wantRows))
+		expectReady(t, c, 'I')
+	}
+
+	// Verify qualified star AST (SELECT a.*) only expands the matching table-func source.
+	qualStarStmt := &tdbsql.SelectStmt{
+		Select: []tdbsql.SelectItem{{Star: true, Expr: &tdbsql.IdentExpr{Parts: []string{"a"}}}},
+		From: tdbsql.TableRef{
+			TableFunc:     &tdbsql.TableFunc{Name: "generate_series"},
+			Alias:         "a",
+			ColumnAliases: []string{"x"},
+		},
+		Join: &tdbsql.JoinClause{
+			TableFunc:     &tdbsql.TableFunc{Name: "generate_series"},
+			Alias:         "b",
+			ColumnAliases: []string{"y"},
+		},
+	}
+	ch := &connHandler{srv: env.srv}
+	qualCols := ch.describeSelectASTWithContext(qualStarStmt, nil, false, nil, nil)
+	if len(qualCols) != 1 || qualCols[0].Name != "x" || qualCols[0].OID != OIDInt8 {
+		t.Fatalf("qualified star describe = %+v, want [{Name:x OID:%d}]", qualCols, OIDInt8)
+	}
+}

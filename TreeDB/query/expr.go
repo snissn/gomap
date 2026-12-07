@@ -286,6 +286,17 @@ const (
 	fnCurrentUser
 	fnSessionUser
 	fnPgTypeof
+	fnPgInputIsValid
+	fnFormat
+	fnWidthBucket
+	fnToChar
+	fnToDate
+	fnToTimestamp
+	fnToNumber
+	fnRegexpMatches
+	fnRegexpInstr
+	fnJsonbSet
+	fnJsonbInsert
 )
 
 type dateTruncUnit uint8
@@ -511,6 +522,28 @@ func lookupFuncID(name string) (funcID, bool) {
 		return fnSessionUser, true
 	case "PG_TYPEOF":
 		return fnPgTypeof, true
+	case "PG_INPUT_IS_VALID":
+		return fnPgInputIsValid, true
+	case "FORMAT":
+		return fnFormat, true
+	case "WIDTH_BUCKET":
+		return fnWidthBucket, true
+	case "TO_CHAR":
+		return fnToChar, true
+	case "TO_DATE":
+		return fnToDate, true
+	case "TO_TIMESTAMP":
+		return fnToTimestamp, true
+	case "TO_NUMBER":
+		return fnToNumber, true
+	case "REGEXP_MATCHES":
+		return fnRegexpMatches, true
+	case "REGEXP_INSTR":
+		return fnRegexpInstr, true
+	case "JSONB_SET":
+		return fnJsonbSet, true
+	case "JSONB_INSERT":
+		return fnJsonbInsert, true
 	default:
 		return 0, false
 	}
@@ -1509,19 +1542,52 @@ func (ce *CompiledExpr) evalBinary(tuple []Value, meta RowMeta, arena *ByteArena
 			a, b := lv.I64, rv.I64
 			switch ce.binOp {
 			case OpAdd:
-				if semantics == NullSemanticsMongo && ((b > 0 && a > math.MaxInt64-b) || (b < 0 && a < math.MinInt64-b)) {
-					return Float64Value(float64(a) + float64(b)), nil
+				if (b > 0 && a > math.MaxInt64-b) || (b < 0 && a < math.MinInt64-b) {
+					if semantics == NullSemanticsMongo {
+						return Float64Value(float64(a) + float64(b)), nil
+					}
+					if b > 0 {
+						return Uint64Value(uint64(a) + uint64(b)), nil
+					}
+					return Value{}, errors.New("bigint out of range")
 				}
 				return Int64Value(a + b), nil
 			case OpSub:
-				if semantics == NullSemanticsMongo && ((b < 0 && a > math.MaxInt64+b) || (b > 0 && a < math.MinInt64+b)) {
-					return Float64Value(float64(a) - float64(b)), nil
+				if (b < 0 && a > math.MaxInt64+b) || (b > 0 && a < math.MinInt64+b) {
+					if semantics == NullSemanticsMongo {
+						return Float64Value(float64(a) - float64(b)), nil
+					}
+					if b < 0 {
+						return Uint64Value(uint64(a) - uint64(b)), nil
+					}
+					return Value{}, errors.New("bigint out of range")
 				}
 				return Int64Value(a - b), nil
 			case OpMul:
-				if semantics == NullSemanticsMongo && a != 0 && b != 0 {
+				if a != 0 && b != 0 {
 					if (a == math.MinInt64 && b == -1) || (b == math.MinInt64 && a == -1) || (a*b)/b != a {
-						return Float64Value(float64(a) * float64(b)), nil
+						if semantics == NullSemanticsMongo {
+							return Float64Value(float64(a) * float64(b)), nil
+						}
+						negA, magA := intOrUintSignMag(lv)
+						negB, magB := intOrUintSignMag(rv)
+						hi, lo := bits.Mul64(magA, magB)
+						if hi != 0 {
+							return Value{}, errors.New("bigint out of range")
+						}
+						if negA != negB {
+							if lo == 1<<63 {
+								return Int64Value(math.MinInt64), nil
+							}
+							if lo > 1<<63 {
+								return Value{}, errors.New("bigint out of range")
+							}
+							return Int64Value(-int64(lo)), nil
+						}
+						if lo <= math.MaxInt64 {
+							return Int64Value(int64(lo)), nil
+						}
+						return Uint64Value(lo), nil
 					}
 				}
 				return Int64Value(a * b), nil
@@ -2545,6 +2611,10 @@ func (ce *CompiledExpr) evalFunc(tuple []Value, meta RowMeta, arena *ByteArena, 
 
 	case fnVersion, fnCurrentDatabase, fnCurrentSchema, fnCurrentUser, fnSessionUser, fnPgTypeof:
 		return ce.evalPGSessionFunc(tuple, meta, arena, semantics)
+
+	case fnPgInputIsValid, fnFormat, fnWidthBucket, fnToChar, fnToDate, fnToTimestamp,
+		fnToNumber, fnRegexpMatches, fnRegexpInstr, fnJsonbSet, fnJsonbInsert:
+		return ce.evalPGWave3Func(tuple, meta, arena, semantics)
 	}
 	return NullValue(), nil
 }
@@ -5638,10 +5708,56 @@ func parseTimestampValue(v Value) (time.Time, bool) {
 				return t, true
 			}
 		}
+		if t, ok := parseExtendedYearTimestamp(s); ok {
+			return t, true
+		}
 		return time.Time{}, false
 	default:
 		return time.Time{}, false
 	}
+}
+
+// parseExtendedYearTimestamp parses ISO-like timestamps with >4-digit years
+// (e.g. "294276-12-31 23:59:59") or negative/BC years (e.g. "-4713-11-24 00:00:00")
+// emitted by formatPGTimestampValue.
+func parseExtendedYearTimestamp(s string) (time.Time, bool) {
+	neg := false
+	rest := s
+	if strings.HasPrefix(rest, "-") {
+		neg = true
+		rest = rest[1:]
+	}
+	dash := strings.IndexByte(rest, '-')
+	if dash < 1 || dash > 7 {
+		return time.Time{}, false
+	}
+	year, err := strconv.Atoi(rest[:dash])
+	if err != nil {
+		return time.Time{}, false
+	}
+	if neg {
+		year = -year
+	}
+	// Substitute a 4-digit leap/non-leap year matching year's leapness to reuse Go's layouts.
+	refYear := "2001"
+	if (year%4 == 0 && year%100 != 0) || year%400 == 0 {
+		refYear = "2000"
+	}
+	norm := refYear + rest[dash:]
+	for _, layout := range [...]string{
+		time.RFC3339Nano,
+		time.RFC3339,
+		"2006-01-02 15:04:05.999999999",
+		"2006-01-02 15:04:05",
+		"2006-01-02T15:04:05.999999999",
+		"2006-01-02T15:04:05",
+		"2006-01-02",
+	} {
+		if t, err := time.Parse(layout, norm); err == nil {
+			return time.Date(year, t.Month(), t.Day(), t.Hour(), t.Minute(), t.Second(), t.Nanosecond(), t.Location()), true
+		}
+	}
+	return time.Time{}, false
 }
 
 func allocDateTruncBuf(arena *ByteArena) ([]byte, error) {
