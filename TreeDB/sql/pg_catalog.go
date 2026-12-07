@@ -480,7 +480,7 @@ func virtualCatalogColumnDefs(canon string) []catalogColumnInfo {
 	}
 }
 
-func catalogColumnsForRelation(ctx context.Context, mgr *collections.CollectionManager, relName string, visitedViews map[string]struct{}) []catalogColumnInfo {
+func catalogColumnsForRelation(ctx context.Context, mgr *collections.CollectionManager, relName string, useExtendedSchemaless bool, visitedViews map[string]struct{}) []catalogColumnInfo {
 	if relName == "" {
 		return nil
 	}
@@ -489,7 +489,7 @@ func catalogColumnsForRelation(ctx context.Context, mgr *collections.CollectionM
 			meta := col.Meta()
 			hasExplicitSchema := (meta.Options.RowSchema != nil && len(meta.Options.RowSchema.Columns) > 0) ||
 				(meta.Options.DeclaredColumns != nil && len(*meta.Options.DeclaredColumns) > 0)
-			if !hasExplicitSchema {
+			if !hasExplicitSchema && useExtendedSchemaless {
 				ec := &extendedExecCtx{ctx: ctx, mgr: mgr}
 				if tbl, lErr := ec.loadCollectionToMemTable(col, col.Name(), ""); lErr == nil && tbl != nil {
 					out := make([]catalogColumnInfo, 0, len(tbl.columns))
@@ -734,6 +734,8 @@ func catalogColumnsForSelect(ctx context.Context, mgr *collections.CollectionMan
 		}
 	}
 
+	useExtendedSchemaless := sel.HasExtended || sel.Join != nil || len(sel.ExtraJoins) > 0 || sel.Unnest != nil || sel.From.Subquery != nil || len(sel.With) > 0
+
 	type viewRelSource struct {
 		name           string
 		alias          string
@@ -750,7 +752,7 @@ func catalogColumnsForSelect(ctx context.Context, mgr *collections.CollectionMan
 			if cteCols, ok := localCTEs[strings.ToLower(name)]; ok {
 				cols = cteCols
 			} else {
-				cols = catalogColumnsForRelation(ctx, mgr, name, visitedViews)
+				cols = catalogColumnsForRelation(ctx, mgr, name, useExtendedSchemaless, visitedViews)
 			}
 		default:
 			return
@@ -760,6 +762,22 @@ func catalogColumnsForSelect(ctx context.Context, mgr *collections.CollectionMan
 			alias:          alias,
 			cols:           cols,
 			nullableByJoin: nullable,
+		})
+	}
+	addUnnest := func() {
+		if sel.Unnest == nil || sel.Unnest.Alias == "" {
+			return
+		}
+		sources = append(sources, viewRelSource{
+			alias: sel.Unnest.Alias,
+			cols: []catalogColumnInfo{{
+				name:     sel.Unnest.Alias,
+				oid:      25,
+				typlen:   -1,
+				notNull:  false,
+				dataType: "text",
+				udtName:  "text",
+			}},
 		})
 	}
 	addJoin := func(j *JoinClause) {
@@ -775,9 +793,15 @@ func catalogColumnsForSelect(ctx context.Context, mgr *collections.CollectionMan
 		addSource(j.Table, j.Alias, j.Subquery, rightNullable)
 	}
 	addSource(sel.From.Name, sel.From.Alias, sel.From.Subquery, false)
+	if sel.Unnest != nil && !sel.Unnest.AfterJoin {
+		addUnnest()
+	}
 	addJoin(sel.Join)
 	for _, ej := range sel.ExtraJoins {
 		addJoin(ej)
+	}
+	if sel.Unnest != nil && sel.Unnest.AfterJoin {
+		addUnnest()
 	}
 
 	baseByName := make(map[string]catalogColumnInfo)
