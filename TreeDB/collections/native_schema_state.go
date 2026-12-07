@@ -202,6 +202,19 @@ func nativeSchemaBackingCharge(v reflect.Value, depth int) (uint64, error) {
 		if !add(bytes) {
 			return 0, memtable.ErrCOWCapacity
 		}
+	case reflect.Interface:
+		if v.IsNil() {
+			return 0, nil
+		}
+		elem := v.Elem()
+		total = memtable.COWAllocationCharge(uint64(elem.Type().Size()))
+		bytes, err := nativeSchemaBackingCharge(elem, depth+1)
+		if err != nil {
+			return 0, err
+		}
+		if !add(bytes) {
+			return 0, memtable.ErrCOWCapacity
+		}
 	case reflect.Slice:
 		if v.Len() == 0 {
 			return 0, nil
@@ -269,6 +282,15 @@ func nativeSchemaOwnStrings(v reflect.Value) {
 	case reflect.Slice, reflect.Array:
 		for i := 0; i < v.Len(); i++ {
 			nativeSchemaOwnStrings(v.Index(i))
+		}
+	case reflect.Interface:
+		if !v.IsNil() {
+			elem := v.Elem()
+			if elem.Kind() == reflect.String && v.CanSet() {
+				v.Set(reflect.ValueOf(strings.Clone(elem.String())))
+			} else if elem.Kind() == reflect.Pointer || elem.Kind() == reflect.Slice {
+				nativeSchemaOwnStrings(elem)
+			}
 		}
 	case reflect.String:
 		v.SetString(strings.Clone(v.String()))

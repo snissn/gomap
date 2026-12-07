@@ -755,7 +755,7 @@ func nativeIndexJSONBound(v reflect.Value, depth int) (uint64, error) {
 		return add(n)
 	}
 	switch v.Kind() {
-	case reflect.Pointer:
+	case reflect.Pointer, reflect.Interface:
 		if v.IsNil() {
 			return 4, nil
 		}

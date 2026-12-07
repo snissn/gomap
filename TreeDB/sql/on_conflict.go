@@ -18,9 +18,9 @@ import (
 )
 
 type uniqueIndexTarget struct {
-	name    string
-	fields  []string
-	partial bool
+	name          string
+	fields        []string
+	partialFilter *collections.IndexPartialFilter
 }
 
 type onConflictTarget struct {
@@ -64,7 +64,7 @@ func sameColumnSetFold(a, b []string) bool {
 	return true
 }
 
-func validateOnConflictTarget(meta collections.CollectionMeta, oc *OnConflictClause) (onConflictTarget, error) {
+func validateOnConflictTarget(meta collections.CollectionMeta, table string, oc *OnConflictClause, params []ParamValue) (onConflictTarget, error) {
 	if oc == nil {
 		return onConflictTarget{}, nil
 	}
@@ -75,11 +75,28 @@ func validateOnConflictTarget(meta collections.CollectionMeta, oc *OnConflictCla
 		}
 		if fields := indexDefinitionFields(idx); len(fields) > 0 {
 			allUnique = append(allUnique, uniqueIndexTarget{
-				name:    idx.Name,
-				fields:  fields,
-				partial: idx.PartialFilter != nil,
+				name:          idx.Name,
+				fields:        fields,
+				partialFilter: idx.PartialFilter,
 			})
 		}
+	}
+	if oc.ConstraintName != "" {
+		if strings.EqualFold(oc.ConstraintName, table+"_pkey") ||
+			(meta.Name != "" && strings.EqualFold(oc.ConstraintName, meta.Name+"_pkey")) {
+			return onConflictTarget{matchPK: true}, nil
+		}
+		for _, ui := range allUnique {
+			if ui.name == oc.ConstraintName {
+				return onConflictTarget{uniqueIndexNames: []string{ui.name}}, nil
+			}
+		}
+		for _, ui := range allUnique {
+			if strings.EqualFold(ui.name, oc.ConstraintName) {
+				return onConflictTarget{uniqueIndexNames: []string{ui.name}}, nil
+			}
+		}
+		return onConflictTarget{}, fmt.Errorf("%w: constraint %q", ErrInvalidOnConflictTarget, oc.ConstraintName)
 	}
 	if len(oc.TargetColumns) == 0 {
 		// ON CONFLICT DO NOTHING without target catches PK/_id and all unique indexes.
@@ -105,12 +122,23 @@ func validateOnConflictTarget(meta collections.CollectionMeta, oc *OnConflictCla
 			}
 		}
 	}
+	var wantFilter *collections.IndexPartialFilter
+	if oc.TargetWhere != nil {
+		if pf, err := compileSQLPartialIndexFilter(oc.TargetWhere, table, meta.Options.RowSchema, params); err == nil {
+			wantFilter = pf
+		}
+	}
 	var matchedNames []string
 	for _, ui := range allUnique {
-		if ui.partial {
+		if !sameColumnSetFold(oc.TargetColumns, ui.fields) {
 			continue
 		}
-		if sameColumnSetFold(oc.TargetColumns, ui.fields) {
+		if ui.partialFilter == nil {
+			// A non-partial unique index satisfies any (or no) ON CONFLICT index predicate.
+			matchedNames = append(matchedNames, ui.name)
+			continue
+		}
+		if oc.TargetWhere != nil && wantFilter != nil && partialFilterImpliesOrEquals(wantFilter, ui.partialFilter) {
 			matchedNames = append(matchedNames, ui.name)
 		}
 	}
@@ -118,6 +146,496 @@ func validateOnConflictTarget(meta collections.CollectionMeta, oc *OnConflictCla
 		return onConflictTarget{uniqueIndexNames: matchedNames}, nil
 	}
 	return onConflictTarget{}, fmt.Errorf("%w: (%s)", ErrInvalidOnConflictTarget, strings.Join(oc.TargetColumns, ", "))
+}
+
+func compileSQLPartialIndexFilter(expr Expr, table string, schema *collections.RowSchema, params []ParamValue) (*collections.IndexPartialFilter, error) {
+	if expr == nil {
+		return nil, nil
+	}
+	var conds []collections.IndexPartialCondition
+	if err := collectPartialFilterConditions(expr, table, schema, params, &conds); err != nil {
+		return nil, err
+	}
+	return collections.NormalizeIndexPartialFilter(&collections.IndexPartialFilter{Conditions: conds})
+}
+
+func collectPartialFilterConditions(expr Expr, table string, schema *collections.RowSchema, params []ParamValue, out *[]collections.IndexPartialCondition) error {
+	switch e := expr.(type) {
+	case *BinaryExpr:
+		if e.Op == query.OpAnd {
+			if err := collectPartialFilterConditions(e.Left, table, schema, params, out); err != nil {
+				return err
+			}
+			return collectPartialFilterConditions(e.Right, table, schema, params, out)
+		}
+		op, ok := binaryOpToPartialOp(e.Op)
+		if !ok {
+			return fmt.Errorf("%w: unsupported operator in partial index WHERE predicate", ErrUnsupportedSQL)
+		}
+		if ident, isIdent := e.Left.(*IdentExpr); isIdent {
+			val, isConst := extractPartialFilterConst(e.Right, params)
+			if !isConst {
+				return fmt.Errorf("%w: partial index WHERE predicate requires constant comparison value", ErrUnsupportedSQL)
+			}
+			field, ok := extractPartialFilterField(ident, table, schema)
+			if !ok {
+				return fmt.Errorf("%w: invalid column reference in partial index WHERE predicate", ErrSyntax)
+			}
+			if op == collections.IndexPartialOpNe {
+				*out = append(*out, collections.IndexPartialCondition{
+					Field: field,
+					Op:    collections.IndexPartialOpIsNull,
+					Value: false,
+				})
+			}
+			*out = append(*out, collections.IndexPartialCondition{
+				Field: field,
+				Op:    op,
+				Value: val,
+			})
+			return nil
+		}
+		if ident, isIdent := e.Right.(*IdentExpr); isIdent {
+			val, isConst := extractPartialFilterConst(e.Left, params)
+			if !isConst {
+				return fmt.Errorf("%w: partial index WHERE predicate requires constant comparison value", ErrUnsupportedSQL)
+			}
+			field, ok := extractPartialFilterField(ident, table, schema)
+			if !ok {
+				return fmt.Errorf("%w: invalid column reference in partial index WHERE predicate", ErrSyntax)
+			}
+			flipped := flipPartialOp(op)
+			if flipped == collections.IndexPartialOpNe {
+				*out = append(*out, collections.IndexPartialCondition{
+					Field: field,
+					Op:    collections.IndexPartialOpIsNull,
+					Value: false,
+				})
+			}
+			*out = append(*out, collections.IndexPartialCondition{
+				Field: field,
+				Op:    flipped,
+				Value: val,
+			})
+			return nil
+		}
+		return fmt.Errorf("%w: partial index WHERE predicate requires column comparison", ErrUnsupportedSQL)
+
+	case *IdentExpr:
+		field, ok := extractPartialFilterField(e, table, schema)
+		if !ok {
+			return fmt.Errorf("%w: invalid column reference in partial index WHERE predicate", ErrSyntax)
+		}
+		*out = append(*out, collections.IndexPartialCondition{
+			Field: field,
+			Op:    collections.IndexPartialOpEq,
+			Value: true,
+		})
+		return nil
+
+	case *UnaryExpr:
+		switch e.Op {
+		case query.OpNot:
+			if ident, ok := e.Child.(*IdentExpr); ok {
+				field, ok := extractPartialFilterField(ident, table, schema)
+				if !ok {
+					return fmt.Errorf("%w: invalid column reference in partial index WHERE predicate", ErrSyntax)
+				}
+				*out = append(*out, collections.IndexPartialCondition{
+					Field: field,
+					Op:    collections.IndexPartialOpEq,
+					Value: false,
+				})
+				return nil
+			}
+			if bin, ok := e.Child.(*BinaryExpr); ok {
+				if negOp, ok := negateComparisonOp(bin.Op); ok {
+					return collectPartialFilterConditions(&BinaryExpr{
+						Op:    negOp,
+						Left:  bin.Left,
+						Right: bin.Right,
+					}, table, schema, params, out)
+				}
+			}
+			return fmt.Errorf("%w: unsupported NOT expression in partial index WHERE predicate", ErrUnsupportedSQL)
+		case query.OpIsNotNull:
+			ident, ok := e.Child.(*IdentExpr)
+			if !ok {
+				return fmt.Errorf("%w: IS NOT NULL in partial index WHERE predicate requires column", ErrUnsupportedSQL)
+			}
+			field, ok := extractPartialFilterField(ident, table, schema)
+			if !ok {
+				return fmt.Errorf("%w: invalid column reference in partial index WHERE predicate", ErrSyntax)
+			}
+			*out = append(*out, collections.IndexPartialCondition{
+				Field: field,
+				Op:    collections.IndexPartialOpIsNull,
+				Value: false,
+			})
+			return nil
+		case query.OpIsNull:
+			ident, ok := e.Child.(*IdentExpr)
+			if !ok {
+				return fmt.Errorf("%w: IS NULL in partial index WHERE predicate requires column", ErrUnsupportedSQL)
+			}
+			field, ok := extractPartialFilterField(ident, table, schema)
+			if !ok {
+				return fmt.Errorf("%w: invalid column reference in partial index WHERE predicate", ErrSyntax)
+			}
+			*out = append(*out, collections.IndexPartialCondition{
+				Field: field,
+				Op:    collections.IndexPartialOpIsNull,
+				Value: true,
+			})
+			return nil
+		default:
+			return fmt.Errorf("%w: unsupported unary operator in partial index WHERE predicate", ErrUnsupportedSQL)
+		}
+
+	case *InExpr:
+		if e.Negated || len(e.List) == 0 {
+			return fmt.Errorf("%w: unsupported IN expression in partial index WHERE predicate", ErrUnsupportedSQL)
+		}
+		ident, ok := e.Child.(*IdentExpr)
+		if !ok {
+			return fmt.Errorf("%w: IN expression in partial index WHERE predicate requires column", ErrUnsupportedSQL)
+		}
+		field, ok := extractPartialFilterField(ident, table, schema)
+		if !ok {
+			return fmt.Errorf("%w: invalid column reference in partial index WHERE predicate", ErrSyntax)
+		}
+		vals := make([]any, 0, len(e.List))
+		for _, item := range e.List {
+			v, isConst := extractPartialFilterConst(item, params)
+			if !isConst {
+				return fmt.Errorf("%w: IN list in partial index WHERE predicate requires constant values", ErrUnsupportedSQL)
+			}
+			vals = append(vals, v)
+		}
+		*out = append(*out, collections.IndexPartialCondition{
+			Field:  field,
+			Op:     collections.IndexPartialOpIn,
+			Values: vals,
+		})
+		return nil
+
+	case *BetweenExpr:
+		if e.Negated {
+			return fmt.Errorf("%w: NOT BETWEEN is unsupported in partial index WHERE predicate", ErrUnsupportedSQL)
+		}
+		ident, ok := e.Child.(*IdentExpr)
+		if !ok {
+			return fmt.Errorf("%w: BETWEEN in partial index WHERE predicate requires column", ErrUnsupportedSQL)
+		}
+		field, ok := extractPartialFilterField(ident, table, schema)
+		if !ok {
+			return fmt.Errorf("%w: invalid column reference in partial index WHERE predicate", ErrSyntax)
+		}
+		low, okLow := extractPartialFilterConst(e.Low, params)
+		high, okHigh := extractPartialFilterConst(e.High, params)
+		if !okLow || !okHigh {
+			return fmt.Errorf("%w: BETWEEN bounds in partial index WHERE predicate require constants", ErrUnsupportedSQL)
+		}
+		*out = append(*out,
+			collections.IndexPartialCondition{Field: field, Op: collections.IndexPartialOpGte, Value: low},
+			collections.IndexPartialCondition{Field: field, Op: collections.IndexPartialOpLte, Value: high},
+		)
+		return nil
+
+	default:
+		return fmt.Errorf("%w: unsupported expression in partial index WHERE predicate", ErrUnsupportedSQL)
+	}
+}
+
+func binaryOpToPartialOp(op query.BinaryOp) (collections.IndexPartialOp, bool) {
+	switch op {
+	case query.OpEq:
+		return collections.IndexPartialOpEq, true
+	case query.OpNeq:
+		return collections.IndexPartialOpNe, true
+	case query.OpGt:
+		return collections.IndexPartialOpGt, true
+	case query.OpGte:
+		return collections.IndexPartialOpGte, true
+	case query.OpLt:
+		return collections.IndexPartialOpLt, true
+	case query.OpLte:
+		return collections.IndexPartialOpLte, true
+	default:
+		return "", false
+	}
+}
+
+func flipPartialOp(op collections.IndexPartialOp) collections.IndexPartialOp {
+	switch op {
+	case collections.IndexPartialOpGt:
+		return collections.IndexPartialOpLt
+	case collections.IndexPartialOpGte:
+		return collections.IndexPartialOpLte
+	case collections.IndexPartialOpLt:
+		return collections.IndexPartialOpGt
+	case collections.IndexPartialOpLte:
+		return collections.IndexPartialOpGte
+	default:
+		return op
+	}
+}
+
+func negateComparisonOp(op query.BinaryOp) (query.BinaryOp, bool) {
+	switch op {
+	case query.OpEq:
+		return query.OpNeq, true
+	case query.OpNeq:
+		return query.OpEq, true
+	case query.OpGt:
+		return query.OpLte, true
+	case query.OpGte:
+		return query.OpLt, true
+	case query.OpLt:
+		return query.OpGte, true
+	case query.OpLte:
+		return query.OpGt, true
+	default:
+		return 0, false
+	}
+}
+
+func extractPartialFilterField(ident *IdentExpr, table string, schema *collections.RowSchema) (string, bool) {
+	if ident == nil || len(ident.Parts) == 0 {
+		return "", false
+	}
+	parts := ident.Parts
+	if len(parts) >= 2 && table != "" && strings.EqualFold(parts[0], table) {
+		parts = parts[1:]
+	}
+	field := strings.Join(parts, ".")
+	if field == "" {
+		return "", false
+	}
+	if schema != nil {
+		for _, colDef := range schema.Columns {
+			if strings.EqualFold(colDef.Name, field) {
+				return colDef.Name, true
+			}
+		}
+	}
+	return field, true
+}
+
+func extractPartialFilterConst(expr Expr, params []ParamValue) (any, bool) {
+	switch e := expr.(type) {
+	case *LiteralExpr:
+		return queryValueToPartialScalar(e.Val)
+	case *ParamExpr:
+		if e.Index < 0 || e.Index >= len(params) {
+			return nil, false
+		}
+		return queryValueToPartialScalar(params[e.Index].Val)
+	case *UnaryExpr:
+		if e.Op == query.OpNeg {
+			v, ok := extractPartialFilterConst(e.Child, params)
+			if !ok {
+				return nil, false
+			}
+			switch n := v.(type) {
+			case int64:
+				if n == math.MinInt64 {
+					return -float64(n), true
+				}
+				return -n, true
+			case float64:
+				return -n, true
+			}
+		}
+		return nil, false
+	case *CastExpr:
+		v, ok := extractPartialFilterConst(e.Expr, params)
+		if !ok {
+			return nil, false
+		}
+		return castPartialFilterScalar(v, e.TargetType)
+	default:
+		return nil, false
+	}
+}
+
+func castPartialFilterScalar(v any, targetType string) (any, bool) {
+	switch strings.ToUpper(strings.TrimSpace(targetType)) {
+	case "BOOL", "BOOLEAN":
+		switch x := v.(type) {
+		case bool:
+			return x, true
+		case string:
+			switch strings.ToLower(strings.TrimSpace(x)) {
+			case "true", "t", "1", "yes", "on":
+				return true, true
+			case "false", "f", "0", "no", "off":
+				return false, true
+			}
+		}
+		return nil, false
+	case "TEXT", "VARCHAR", "CHAR", "CHARACTER VARYING", "STRING":
+		switch x := v.(type) {
+		case string:
+			return x, true
+		case bool:
+			if x {
+				return "true", true
+			}
+			return "false", true
+		case int64:
+			return fmt.Sprintf("%d", x), true
+		case float64:
+			return fmt.Sprintf("%g", x), true
+		}
+		return nil, false
+	case "INT", "INTEGER", "INT2", "INT4", "INT8", "SMALLINT", "BIGINT":
+		switch x := v.(type) {
+		case int64:
+			return x, true
+		case float64:
+			if !math.IsNaN(x) && !math.IsInf(x, 0) && x >= -9223372036854775808.0 && x < 9223372036854775808.0 {
+				return int64(x), true
+			}
+		}
+		return nil, false
+	case "FLOAT", "FLOAT4", "FLOAT8", "REAL", "DOUBLE", "DOUBLE PRECISION", "NUMERIC", "DECIMAL":
+		switch x := v.(type) {
+		case float64:
+			return x, true
+		case int64:
+			return float64(x), true
+		}
+		return nil, false
+	default:
+		return nil, false
+	}
+}
+
+func queryValueToPartialScalar(v query.Value) (any, bool) {
+	switch v.Kind {
+	case query.KindBool:
+		return v.Bool, true
+	case query.KindInt64:
+		return v.I64, true
+	case query.KindUint64:
+		if v.U64 <= math.MaxInt64 {
+			return int64(v.U64), true
+		}
+		return float64(v.U64), true
+	case query.KindFloat64:
+		if math.IsNaN(v.F64) || math.IsInf(v.F64, 0) {
+			return nil, false
+		}
+		return v.F64, true
+	case query.KindString:
+		return v.AsString(), true
+	default:
+		return nil, false
+	}
+}
+
+func partialFilterImpliesOrEquals(queryFilter, indexFilter *collections.IndexPartialFilter) bool {
+	if indexFilter == nil {
+		return true
+	}
+	if queryFilter == nil {
+		return false
+	}
+	normQ, err := collections.NormalizeIndexPartialFilter(queryFilter)
+	if err != nil {
+		return false
+	}
+	normI, err := collections.NormalizeIndexPartialFilter(indexFilter)
+	if err != nil {
+		return false
+	}
+	for _, ic := range normI.Conditions {
+		matched := false
+		for _, qc := range normQ.Conditions {
+			if partialConditionImplies(qc, ic) {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			return false
+		}
+	}
+	return true
+}
+
+func partialConditionImplies(qc, ic collections.IndexPartialCondition) bool {
+	if !strings.EqualFold(qc.Field, ic.Field) {
+		return false
+	}
+	if ic.Op == collections.IndexPartialOpIn {
+		if qc.Op == collections.IndexPartialOpEq {
+			for _, iv := range ic.Values {
+				if partialScalarValuesEqual(qc.Value, iv) {
+					return true
+				}
+			}
+			return false
+		}
+		if qc.Op != collections.IndexPartialOpIn || len(qc.Values) == 0 {
+			return false
+		}
+		for _, qv := range qc.Values {
+			found := false
+			for _, iv := range ic.Values {
+				if partialScalarValuesEqual(qv, iv) {
+					found = true
+					break
+				}
+			}
+			if !found {
+				return false
+			}
+		}
+		return true
+	}
+	if qc.Op != ic.Op {
+		return false
+	}
+	return partialScalarValuesEqual(qc.Value, ic.Value)
+}
+
+func partialScalarValuesEqual(a, b any) bool {
+	if a == nil && b == nil {
+		return true
+	}
+	if a == nil || b == nil {
+		return false
+	}
+	switch va := a.(type) {
+	case bool:
+		vb, ok := b.(bool)
+		return ok && va == vb
+	case string:
+		vb, ok := b.(string)
+		return ok && va == vb
+	case int64:
+		switch vb := b.(type) {
+		case int64:
+			return va == vb
+		case float64:
+			return !math.IsNaN(vb) && !math.IsInf(vb, 0) && math.Trunc(vb) == vb && vb >= -9223372036854775808.0 && vb < 9223372036854775808.0 && int64(vb) == va
+		default:
+			return false
+		}
+	case float64:
+		switch vb := b.(type) {
+		case float64:
+			return !math.IsNaN(va) && !math.IsNaN(vb) && va == vb
+		case int64:
+			return !math.IsNaN(va) && !math.IsInf(va, 0) && math.Trunc(va) == va && va >= -9223372036854775808.0 && va < 9223372036854775808.0 && int64(va) == vb
+		default:
+			return false
+		}
+	default:
+		return a == b
+	}
 }
 
 func execInsertOnConflictAutocommit(
@@ -290,7 +808,7 @@ func execInsertOnConflictInTxWithTarget(
 			return 0, onConflictTarget{}, nil, err
 		}
 	}
-	target, err := validateOnConflictTarget(meta, stmt.OnConflict)
+	target, err := validateOnConflictTarget(meta, stmt.Table, stmt.OnConflict, params)
 	if err != nil {
 		return 0, onConflictTarget{}, nil, err
 	}

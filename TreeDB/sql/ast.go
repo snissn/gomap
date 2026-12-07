@@ -193,12 +193,17 @@ const (
 	OnConflictDoUpdate
 )
 
-// OnConflictClause represents ON CONFLICT [(target_col, ...)] DO NOTHING | DO UPDATE SET ... [WHERE ...].
+// OnConflictClause represents:
+//
+//	ON CONFLICT [(target_col, ...) [WHERE index_predicate] | ON CONSTRAINT constraint_name]
+//	DO NOTHING | DO UPDATE SET ... [WHERE update_predicate]
 type OnConflictClause struct {
-	TargetColumns []string
-	Action        OnConflictAction
-	Assignments   []Assignment
-	Where         Expr
+	TargetColumns  []string
+	TargetWhere    Expr
+	ConstraintName string
+	Action         OnConflictAction
+	Assignments    []Assignment
+	Where          Expr
 }
 
 // InsertStmt represents INSERT INTO table [(col1, col2, ...)] VALUES (...), ... | SELECT ... [ON CONFLICT ...] [RETURNING ...].
@@ -323,7 +328,7 @@ type IndexColumnSpec struct {
 // CreateIndexStmt represents:
 // CREATE [UNIQUE | TEXT | VECTOR] INDEX [IF NOT EXISTS] name
 //
-//	ON table (col [ASC|DESC], ...) [WITH (key = val, ...)]
+//	ON table (col [ASC|DESC], ...) [WITH (key = val, ...)] [WHERE predicate]
 type CreateIndexStmt struct {
 	Name        string
 	Table       string
@@ -332,6 +337,7 @@ type CreateIndexStmt struct {
 	IfNotExists bool
 	Columns     []IndexColumnSpec
 	Options     []DDLOption
+	Where       Expr
 }
 
 func (*CreateIndexStmt) stmtNode() {}

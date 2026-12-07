@@ -3510,6 +3510,13 @@ func ExecCreateIndex(ctx context.Context, mgr *collections.CollectionManager, st
 		if valueType == collections.IndexValueBSONOrderedV2 || len(components) > 1 || components[0].Direction == collections.IndexDirectionDescending {
 			def.Components = components
 		}
+		if stmt.Where != nil {
+			pf, err := compileSQLPartialIndexFilter(stmt.Where, stmt.Table, meta.Options.RowSchema, nil)
+			if err != nil {
+				return fmt.Errorf("treedb/sql: CREATE INDEX WHERE predicate: %w", err)
+			}
+			def.PartialFilter = pf
+		}
 		if stmt.IfNotExists {
 			for _, existing := range meta.Indexes {
 				if existing.Name == stmt.Name {
@@ -3523,6 +3530,9 @@ func ExecCreateIndex(ctx context.Context, mgr *collections.CollectionManager, st
 		return nil
 
 	case IndexKindText:
+		if stmt.Where != nil {
+			return fmt.Errorf("%w: WHERE partial index predicate is only supported on B-tree indexes", ErrUnsupportedSQL)
+		}
 		if stmt.Unique {
 			return fmt.Errorf("%w: TEXT index cannot be UNIQUE", ErrSyntax)
 		}
@@ -3584,6 +3594,9 @@ func ExecCreateIndex(ctx context.Context, mgr *collections.CollectionManager, st
 		return nil
 
 	case IndexKindVector:
+		if stmt.Where != nil {
+			return fmt.Errorf("%w: WHERE partial index predicate is only supported on B-tree indexes", ErrUnsupportedSQL)
+		}
 		if stmt.Unique {
 			return fmt.Errorf("%w: VECTOR index cannot be UNIQUE", ErrSyntax)
 		}

@@ -1137,6 +1137,18 @@ func partialFilterToScalarFilterExpr(compiled *compiledPartialFilter) (*ScalarFi
 		switch cond.op {
 		case IndexPartialOpExists:
 			children = append(children, FilterExists(cond.field, cond.value.b))
+		case IndexPartialOpIsNull:
+			if cond.value.b {
+				children = append(children, FilterOr(
+					FilterExists(cond.field, false),
+					FilterLeaf(cond.field, ScalarFilterOpEq, ScalarNull()),
+				))
+			} else {
+				children = append(children, FilterAnd(
+					FilterExists(cond.field, true),
+					FilterLeaf(cond.field, ScalarFilterOpNe, ScalarNull()),
+				))
+			}
 		case IndexPartialOpIn:
 			vals := make([]ProjectedScalar, len(cond.values))
 			for i, v := range cond.values {

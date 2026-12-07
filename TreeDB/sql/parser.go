@@ -1704,7 +1704,18 @@ func (p *parser) parseOnConflictClause() (*OnConflictClause, error) {
 	p.advance()
 
 	clause := &OnConflictClause{}
-	if p.cur.Kind == TokLParen {
+	if p.cur.Kind == TokOn {
+		p.advance()
+		if !p.isIdentWord("CONSTRAINT") {
+			return nil, fmt.Errorf("%w: expected CONSTRAINT after ON CONFLICT ON at offset %d", ErrSyntax, p.cur.Pos)
+		}
+		p.advance()
+		constraintName, err := p.expectIdent()
+		if err != nil {
+			return nil, err
+		}
+		clause.ConstraintName = constraintName
+	} else if p.cur.Kind == TokLParen {
 		p.advance()
 		for {
 			colIdent, err := p.parseIdentPath()
@@ -1720,6 +1731,14 @@ func (p *parser) parseOnConflictClause() (*OnConflictClause, error) {
 		if _, err := p.expect(TokRParen); err != nil {
 			return nil, err
 		}
+		if p.cur.Kind == TokWhere {
+			p.advance()
+			targetWhere, err := p.parseExpr()
+			if err != nil {
+				return nil, err
+			}
+			clause.TargetWhere = targetWhere
+		}
 	}
 
 	if !p.isIdentWord("DO") {
@@ -1734,8 +1753,8 @@ func (p *parser) parseOnConflictClause() (*OnConflictClause, error) {
 	}
 	if p.cur.Kind == TokUpdate {
 		p.advance()
-		if len(clause.TargetColumns) == 0 {
-			return nil, fmt.Errorf("%w: ON CONFLICT DO UPDATE requires conflict target columns", ErrSyntax)
+		if len(clause.TargetColumns) == 0 && clause.ConstraintName == "" {
+			return nil, fmt.Errorf("%w: ON CONFLICT DO UPDATE requires conflict target columns or ON CONSTRAINT", ErrSyntax)
 		}
 		if _, err := p.expect(TokSet); err != nil {
 			return nil, err
@@ -4088,6 +4107,14 @@ func (p *parser) parseCreateIndex(kind IndexKind, unique bool) (*CreateIndexStmt
 			return nil, err
 		}
 		stmt.Options = opts
+	}
+	if p.cur.Kind == TokWhere {
+		p.advance()
+		whereExpr, err := p.parseExpr()
+		if err != nil {
+			return nil, err
+		}
+		stmt.Where = whereExpr
 	}
 	return stmt, nil
 }

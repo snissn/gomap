@@ -70,6 +70,37 @@ func TestPGWire_OnConflictIsolationAndConcurrency(t *testing.T) {
 		if res := c.simpleQuery(`INSERT INTO t (id, v) VALUES ('1', 10), ('1', 20) ON CONFLICT (id) DO UPDATE SET v = EXCLUDED.v`); res.err == nil || res.err.Code != SQLStateCardinalityViolation {
 			t.Fatalf("second update: err=%v, want SQLSTATE %s", res.err, SQLStateCardinalityViolation)
 		}
+
+		// Partial unique index inference and ON CONSTRAINT over PGWire.
+		if res := c.simpleQuery(`CREATE TABLE u (id TEXT PRIMARY KEY, email TEXT, active BOOLEAN, v INT) ENGINE = row`); res.err != nil {
+			t.Fatalf("CREATE TABLE u: %v", res.err)
+		}
+		if res := c.simpleQuery(`CREATE UNIQUE INDEX idx_u_active_email ON u (email) WHERE active = true`); res.err != nil {
+			t.Fatalf("CREATE UNIQUE INDEX partial: %v", res.err)
+		}
+		if res := c.simpleQuery(`INSERT INTO u (id, email, active, v) VALUES ('1', 'a@x.com', true, 10)`); res.err != nil {
+			t.Fatalf("seed u: %v", res.err)
+		}
+		// Non-matching predicate and missing predicate must return 42P10.
+		if res := c.simpleQuery(`INSERT INTO u (id, email, active, v) VALUES ('2', 'a@x.com', true, 20) ON CONFLICT (email) WHERE active = false DO NOTHING`); res.err == nil || res.err.Code != SQLStateInvalidColumnReference {
+			t.Fatalf("non-matching partial predicate: err=%v, want SQLSTATE %s", res.err, SQLStateInvalidColumnReference)
+		}
+		if res := c.simpleQuery(`INSERT INTO u (id, email, active, v) VALUES ('2', 'a@x.com', true, 20) ON CONFLICT (email) DO NOTHING`); res.err == nil || res.err.Code != SQLStateInvalidColumnReference {
+			t.Fatalf("missing partial predicate: err=%v, want SQLSTATE %s", res.err, SQLStateInvalidColumnReference)
+		}
+		if res := c.simpleQuery(`INSERT INTO u (id, email, active, v) VALUES ('2', 'a@x.com', true, 20) ON CONFLICT ON CONSTRAINT missing_constraint DO NOTHING`); res.err == nil || res.err.Code != SQLStateInvalidColumnReference {
+			t.Fatalf("unknown constraint: err=%v, want SQLSTATE %s", res.err, SQLStateInvalidColumnReference)
+		}
+		// Matching partial predicate and ON CONSTRAINT succeed.
+		if res := c.simpleQuery(`INSERT INTO u (id, email, active, v) VALUES ('2', 'a@x.com', true, 25) ON CONFLICT (email) WHERE active = true DO UPDATE SET v = EXCLUDED.v RETURNING id, v`); res.err != nil || len(res.rows) != 1 || string(res.rows[0][0]) != "1" || string(res.rows[0][1]) != "25" {
+			t.Fatalf("matching partial predicate RETURNING: rows=%q err=%v", res.rows, res.err)
+		}
+		if res := c.simpleQuery(`INSERT INTO u (id, email, active, v) VALUES ('3', 'a@x.com', true, 30) ON CONFLICT ON CONSTRAINT idx_u_active_email DO UPDATE SET v = EXCLUDED.v RETURNING id, v`); res.err != nil || len(res.rows) != 1 || string(res.rows[0][0]) != "1" || string(res.rows[0][1]) != "30" {
+			t.Fatalf("ON CONSTRAINT partial index RETURNING: rows=%q err=%v", res.rows, res.err)
+		}
+		if res := c.simpleQuery(`INSERT INTO u (id, email, active, v) VALUES ('1', 'b@x.com', false, 99) ON CONFLICT ON CONSTRAINT u_pkey DO NOTHING`); res.err != nil {
+			t.Fatalf("ON CONSTRAINT u_pkey DO NOTHING: %v", res.err)
+		}
 	})
 
 	t.Run("concurrent_autocommit_pgwire_row", func(t *testing.T) {
