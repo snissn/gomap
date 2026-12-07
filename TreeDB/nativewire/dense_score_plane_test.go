@@ -1874,7 +1874,7 @@ func TestDenseTypedQuantizedNativePublicPath(t *testing.T) {
 	defer cancel()
 	info, err := svc.CreateIndex(ctx, documentservice.CreateIndexRequest{Name: "typed-q", Dimension: 2, TypedInput: true,
 		VectorIndexOptions: &documentservice.BenchmarkVectorIndexOptions{Strategy: collections.VectorIndexStrategyColumnGraph,
-			QuantizedIndexes: []documentservice.QuantizedIndexInfo{{Name: "embedding.scalar_u8.public", Codec: collections.QuantizedVectorCodecScalarU8}}}})
+			QuantizedIndexes: []documentservice.QuantizedIndexInfo{{Name: "embedding.scalar_u8.public", Codec: collections.QuantizedVectorCodecScalarU8, ScalarU8Calibration: &collections.ScalarU8CalibrationConfig{Mode: collections.ScalarU8CalibrationModeLegacy}}}}})
 	if err != nil {
 		t.Fatal(err)
 	}
