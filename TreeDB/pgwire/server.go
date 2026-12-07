@@ -2309,10 +2309,23 @@ func (c *connHandler) buildSelectParamSchemaScope(s *tdbsql.SelectStmt) *selectS
 }
 
 func (c *connHandler) buildSelectSchemaScopeWith(s *tdbsql.SelectStmt, mapSchema func(*collections.RowSchema) map[string]uint32) *selectSchemaScope {
+	lookupOIDs := func(name string) map[string]uint32 {
+		if m := mapSchema(c.lookupRowSchema(name)); len(m) > 0 {
+			return m
+		}
+		if vcols, ok := tdbsql.VirtualCatalogColumns(context.Background(), c.srv.mgr, name); ok {
+			m := make(map[string]uint32, len(vcols))
+			for _, vc := range vcols {
+				m[vc.Name] = vc.OID
+			}
+			return m
+		}
+		return nil
+	}
 	scope := &selectSchemaScope{
 		primaryTable: s.From.Name,
 		primaryAlias: s.From.Alias,
-		primaryOIDs:  mapSchema(c.lookupRowSchema(s.From.Name)),
+		primaryOIDs:  lookupOIDs(s.From.Name),
 	}
 	if s.Unnest != nil {
 		scope.unnestAlias = s.Unnest.Alias
@@ -2320,7 +2333,7 @@ func (c *connHandler) buildSelectSchemaScopeWith(s *tdbsql.SelectStmt, mapSchema
 	if s.Join != nil {
 		scope.joinTable = s.Join.Table
 		scope.joinAlias = s.Join.Alias
-		scope.joinOIDs = mapSchema(c.lookupRowSchema(s.Join.Table))
+		scope.joinOIDs = lookupOIDs(s.Join.Table)
 	}
 	return scope
 }
