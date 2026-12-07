@@ -1848,5 +1848,35 @@ func TestCreateTableAsSelect(t *testing.T) {
 		if !bytes.Equal(rawGot, []byte{0xde, 0xad, 0xbe, 0xef}) {
 			t.Fatalf("public_bins_cp r = %x, want deadbeef", rawGot)
 		}
+
+		// 4826946335: PG array-literal string shape inference inspects beyond element 1
+		// and respects quoted strings / escapes.
+		if _, err := db.Exec(`CREATE TABLE arr_lit_nested_cp AS SELECT ('{NULL,{1,2}}'::int[])[2] AS n WITH NO DATA`); err != nil {
+			t.Fatalf("CTAS ('{NULL,{1,2}}'::int[])[2] WITH NO DATA: %v", err)
+		}
+		if _, err := db.Exec(`INSERT INTO arr_lit_nested_cp SELECT ('{NULL,{1,2}}'::int[])[2]`); err != nil {
+			t.Fatalf("INSERT arr_lit_nested_cp: %v", err)
+		}
+		var nestedArr string
+		if err := db.QueryRow(`SELECT n FROM arr_lit_nested_cp`).Scan(&nestedArr); err != nil {
+			t.Fatalf("SELECT arr_lit_nested_cp: %v", err)
+		}
+		if nestedArr != "[1,2]" {
+			t.Fatalf("arr_lit_nested_cp n = %q, want [1,2]", nestedArr)
+		}
+
+		if _, err := db.Exec(`CREATE TABLE arr_lit_quoted_cp ENGINE = row AS SELECT ('{"{not_array}",1}'::text[])[1] AS s WITH NO DATA`); err != nil {
+			t.Fatalf("CTAS ENGINE=row ('{\"{not_array}\",1}'::text[])[1] WITH NO DATA: %v", err)
+		}
+		if _, err := db.Exec(`INSERT INTO arr_lit_quoted_cp SELECT ('{"{not_array}",1}'::text[])[1]`); err != nil {
+			t.Fatalf("INSERT arr_lit_quoted_cp: %v", err)
+		}
+		var quotedElem string
+		if err := db.QueryRow(`SELECT s FROM arr_lit_quoted_cp`).Scan(&quotedElem); err != nil {
+			t.Fatalf("SELECT arr_lit_quoted_cp: %v", err)
+		}
+		if quotedElem != "{not_array}" {
+			t.Fatalf("arr_lit_quoted_cp s = %q, want {not_array}", quotedElem)
+		}
 	})
 }

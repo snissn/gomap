@@ -2873,25 +2873,14 @@ func inferCTASArrayElemTypeAtDepth(
 				return scalarType
 			}
 			if inner.Val.Kind == query.KindString {
-				s := inner.Val.AsString()
-				dims := 0
-				for pos := 0; pos < len(s); {
-					for pos < len(s) && (s[pos] == ' ' || s[pos] == '\t' || s[pos] == '\n' || s[pos] == '\r' || s[pos] == '\f' || s[pos] == '\v') {
-						pos++
-					}
-					if pos < len(s) && s[pos] == '{' {
-						dims++
-						pos++
-						continue
-					}
-					break
+				hasNested, hasScalar, hasUnknown := ctasPGArrayStringShapeAtDepth(inner.Val.AsString(), depth)
+				if hasUnknown || (hasNested && hasScalar) {
+					return mixedType
 				}
-				if dims > depth {
+				if hasNested {
 					return arrayType
 				}
-				if dims > 0 {
-					return scalarType
-				}
+				return scalarType
 			}
 			return mixedType
 		default:
@@ -2968,6 +2957,125 @@ func inferCTASArrayElemTypeAtDepth(
 		}
 		return ctasTypeMixed
 	}
+}
+
+func ctasPGArrayStringShapeAtDepth(s string, targetDepth int) (hasNested, hasScalar, hasUnknown bool) {
+	if targetDepth <= 0 {
+		return false, false, true
+	}
+	isSpace := func(b byte) bool {
+		return b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == '\f' || b == '\v'
+	}
+	i := 0
+	for i < len(s) && isSpace(s[i]) {
+		i++
+	}
+	if i >= len(s) || s[i] != '{' {
+		return false, false, true
+	}
+	curDepth := 0
+	seenRoot := false
+	for i < len(s) {
+		for i < len(s) && isSpace(s[i]) {
+			i++
+		}
+		if i >= len(s) {
+			break
+		}
+		switch s[i] {
+		case '{':
+			if seenRoot && curDepth == 0 {
+				return false, false, true
+			}
+			if curDepth == targetDepth {
+				hasNested = true
+			}
+			curDepth++
+			seenRoot = true
+			i++
+		case '}':
+			if curDepth <= 0 {
+				return false, false, true
+			}
+			curDepth--
+			i++
+			if curDepth == 0 {
+				for i < len(s) && isSpace(s[i]) {
+					i++
+				}
+				if i < len(s) {
+					return false, false, true
+				}
+				return hasNested, hasScalar, false
+			}
+		case ',':
+			if curDepth <= 0 {
+				return false, false, true
+			}
+			i++
+		case '"':
+			if curDepth <= 0 {
+				return false, false, true
+			}
+			i++
+			closed := false
+			for i < len(s) {
+				if s[i] == '\\' {
+					i += 2
+					if i > len(s) {
+						return false, false, true
+					}
+					continue
+				}
+				if s[i] == '"' {
+					i++
+					closed = true
+					break
+				}
+				i++
+			}
+			if !closed {
+				return false, false, true
+			}
+			if curDepth == targetDepth {
+				hasScalar = true
+			}
+		default:
+			if curDepth <= 0 {
+				return false, false, true
+			}
+			start := i
+			hasEscape := false
+			for i < len(s) && s[i] != ',' && s[i] != '}' && s[i] != '{' {
+				if s[i] == '\\' {
+					hasEscape = true
+					i += 2
+					if i > len(s) {
+						return false, false, true
+					}
+					continue
+				}
+				i++
+			}
+			if i < len(s) && s[i] == '{' {
+				return false, false, true
+			}
+			end := i
+			for end > start && isSpace(s[end-1]) {
+				end--
+			}
+			if curDepth == targetDepth && end > start {
+				tok := s[start:end]
+				if hasEscape || !strings.EqualFold(tok, "NULL") {
+					hasScalar = true
+				}
+			}
+		}
+	}
+	if curDepth != 0 || !seenRoot {
+		return false, false, true
+	}
+	return hasNested, hasScalar, false
 }
 
 func evalCTASConstInt(expr Expr, params []ParamValue) (int64, bool) {
