@@ -1019,4 +1019,54 @@ func TestCreateTableAsSelect(t *testing.T) {
 			t.Fatalf("expected error for missing relation in scalar subquery WITH NO DATA")
 		}
 	})
+
+	t.Run("round18_codex_regressions", func(t *testing.T) {
+		// 4823350855: ROUND with negative precision can widen BIGINT->UBIGINT.
+		if _, err := db.Exec(`CREATE TABLE round_neg_cp AS SELECT ROUND(9223372036854775807, -1) AS n WITH NO DATA`); err != nil {
+			t.Fatalf("CTAS ROUND negative precision WITH NO DATA: %v", err)
+		}
+		if _, err := db.Exec(`INSERT INTO round_neg_cp SELECT ROUND(9223372036854775807, -1)`); err != nil {
+			t.Fatalf("INSERT ROUND negative precision: %v", err)
+		}
+		var rounded string
+		if err := db.QueryRow(`SELECT n FROM round_neg_cp`).Scan(&rounded); err != nil {
+			t.Fatalf("SELECT round_neg_cp: %v", err)
+		}
+		if rounded != "9223372036854775810" {
+			t.Fatalf("ROUND(MaxInt64, -1) = %q, want 9223372036854775810", rounded)
+		}
+
+		// 4823350863: mixed-element array subscript uses lossless fallback instead of TEXT.
+		if _, err := db.Exec(`CREATE TABLE mix_arr_sub_cp AS SELECT (ARRAY[1, 2.5])[1] AS n WITH NO DATA`); err != nil {
+			t.Fatalf("CTAS mixed array subscript WITH NO DATA: %v", err)
+		}
+		if _, err := db.Exec(`INSERT INTO mix_arr_sub_cp SELECT (ARRAY[1, 2.5])[1]`); err != nil {
+			t.Fatalf("INSERT mixed array subscript [1]: %v", err)
+		}
+		if _, err := db.Exec(`INSERT INTO mix_arr_sub_cp SELECT (ARRAY[1, 2.5])[2]`); err != nil {
+			t.Fatalf("INSERT mixed array subscript [2]: %v", err)
+		}
+		var mixCnt int64
+		if err := db.QueryRow(`SELECT COUNT(*) FROM mix_arr_sub_cp`).Scan(&mixCnt); err != nil {
+			t.Fatalf("COUNT mix_arr_sub_cp: %v", err)
+		}
+		if mixCnt != 2 {
+			t.Fatalf("mix_arr_sub_cp count = %d, want 2", mixCnt)
+		}
+
+		// 4823350871: subscripting a 2D array cast with single [] suffix preserves 2D shape.
+		if _, err := db.Exec(`CREATE TABLE cast_2d_sub_cp AS SELECT (ARRAY[[1, 2], [3, 4]]::int[])[1] AS n WITH NO DATA`); err != nil {
+			t.Fatalf("CTAS 2D array::int[] subscript WITH NO DATA: %v", err)
+		}
+		if _, err := db.Exec(`INSERT INTO cast_2d_sub_cp SELECT (ARRAY[[1, 2], [3, 4]]::int[])[1]`); err != nil {
+			t.Fatalf("INSERT 2D array::int[] subscript: %v", err)
+		}
+		var subRow string
+		if err := db.QueryRow(`SELECT n FROM cast_2d_sub_cp`).Scan(&subRow); err != nil {
+			t.Fatalf("SELECT cast_2d_sub_cp: %v", err)
+		}
+		if subRow != "[1,2]" {
+			t.Fatalf("cast_2d_sub_cp = %q, want [1,2]", subRow)
+		}
+	})
 }

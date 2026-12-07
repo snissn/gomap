@@ -2151,9 +2151,21 @@ func inferCTASExprType(
 			return ""
 		case "AVG", "SQRT", "LN", "LOG", "EXP", "PI", "SIN", "COS", "TAN", "POWER", "POW", "DEGREES", "RADIANS":
 			return "DOUBLE"
-		case "CEIL", "CEILING", "FLOOR", "ROUND", "TRUNC":
+		case "CEIL", "CEILING", "FLOOR", "TRUNC":
 			if len(n.Args) > 0 {
 				if t := inferCTASExprType(ctx, mgr, n.Args[0], sourceTypes, params, cteSchemas, seenViews, errOut); t != "" {
+					return t
+				}
+			}
+			return "DOUBLE"
+		case "ROUND":
+			if len(n.Args) > 0 {
+				t := inferCTASExprType(ctx, mgr, n.Args[0], sourceTypes, params, cteSchemas, seenViews, errOut)
+				if len(n.Args) >= 2 && (t == "BIGINT" || t == "UBIGINT") {
+					// Negative-precision ROUND can widen BIGINT->UBIGINT or UBIGINT->DOUBLE.
+					return ctasTypeMixed
+				}
+				if t != "" {
 					return t
 				}
 			}
@@ -2345,13 +2357,48 @@ func inferCTASArrayElemTypeAtDepth(
 		if !strings.HasSuffix(norm, "[]") {
 			return ""
 		}
-		rem := norm
-		for i := 0; i < depth && strings.HasSuffix(rem, "[]"); i++ {
-			rem = strings.TrimSuffix(rem, "[]")
+		base := norm
+		for strings.HasSuffix(base, "[]") {
+			base = strings.TrimSuffix(base, "[]")
 		}
-		return normCastScalarToCTASName(rem)
+		scalarType := normCastScalarToCTASName(base)
+		// Runtime array casts strip all [] suffixes and preserve the input array's
+		// dimensionality, so infer shape from the cast operand rather than suffix count.
+		switch inner := n.Expr.(type) {
+		case *ArrayExpr:
+			elemType := inferCTASArrayElemTypeAtDepth(ctx, mgr, inner, depth, sourceTypes, params, cteSchemas, seenViews, errOut)
+			if elemType == "JSON" || elemType == ctasTypeMixed {
+				return elemType
+			}
+			return scalarType
+		case *LiteralExpr:
+			if inner.Val.Kind == query.KindArray {
+				elemType := inferCTASArrayElemTypeAtDepth(ctx, mgr, inner, depth, sourceTypes, params, cteSchemas, seenViews, errOut)
+				if elemType == "JSON" || elemType == ctasTypeMixed {
+					return elemType
+				}
+				return scalarType
+			}
+			if inner.Val.Kind == query.KindString {
+				trimmed := strings.TrimSpace(inner.Val.AsString())
+				dims := 0
+				for dims < len(trimmed) && trimmed[dims] == '{' {
+					dims++
+				}
+				if dims > depth {
+					return "JSON"
+				}
+				if dims > 0 {
+					return scalarType
+				}
+			}
+			return ctasTypeMixed
+		default:
+			_ = inferCTASExprType(ctx, mgr, n.Expr, sourceTypes, params, cteSchemas, seenViews, errOut)
+			return ctasTypeMixed
+		}
 	case *ArrayExpr:
-		inferred := ""
+		branchTypes := make([]string, 0, len(n.Elements))
 		for _, elem := range n.Elements {
 			var t string
 			if depth == 1 {
@@ -2359,23 +2406,16 @@ func inferCTASArrayElemTypeAtDepth(
 			} else {
 				t = inferCTASArrayElemTypeAtDepth(ctx, mgr, elem, depth-1, sourceTypes, params, cteSchemas, seenViews, errOut)
 			}
-			if t == "" {
-				continue
-			}
-			if inferred == "" {
-				inferred = t
-				continue
-			}
-			if inferred != t {
-				return ""
+			if t != "" {
+				branchTypes = append(branchTypes, t)
 			}
 		}
-		return inferred
+		return unifyCTASBranchTypes(branchTypes)
 	case *LiteralExpr:
 		if n.Val.Kind != query.KindArray {
 			return ""
 		}
-		inferred := ""
+		branchTypes := make([]string, 0, len(n.Val.Elems))
 		for _, elem := range n.Val.Elems {
 			if elem.IsNullOrMissing() {
 				continue
@@ -2386,18 +2426,11 @@ func inferCTASArrayElemTypeAtDepth(
 			} else {
 				t = inferCTASArrayElemTypeAtDepth(ctx, mgr, &LiteralExpr{Val: elem}, depth-1, sourceTypes, params, cteSchemas, seenViews, errOut)
 			}
-			if t == "" {
-				continue
-			}
-			if inferred == "" {
-				inferred = t
-				continue
-			}
-			if inferred != t {
-				return ""
+			if t != "" {
+				branchTypes = append(branchTypes, t)
 			}
 		}
-		return inferred
+		return unifyCTASBranchTypes(branchTypes)
 	default:
 		return ""
 	}
