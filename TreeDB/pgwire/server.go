@@ -575,24 +575,46 @@ func (p *portal) closeRows() {
 	}
 }
 
+const (
+	SQLStateActiveSQLTransaction = "25001"
+)
+
+type localSessionUndoEntry struct {
+	savepointDepth int
+	key            string
+	prevVal        string
+	hadPrev        bool
+}
+
+func cloneTxOptions(opts *stdsql.TxOptions) *stdsql.TxOptions {
+	if opts == nil {
+		return &stdsql.TxOptions{}
+	}
+	cp := *opts
+	return &cp
+}
+
 type connHandler struct {
 	srv        *Server
 	nc         net.Conn
 	wc         *wireConn
 	sqlConn    *stdsql.Conn
 	tx         *stdsql.Tx
+	txOpts     *stdsql.TxOptions
 	implicitTx *stdsql.Tx
 	pid        int32
 	secret     int32
 
 	txState             byte // 'I' idle, 'T' in txn, 'E' failed txn
+	txHasExecutedQuery  bool
 	skipUntilSync       bool
 	discardTrailingCopy bool
 
-	params  map[string]string
-	session map[string]string
-	dbName  string
-	dbCtx   context.Context
+	params           map[string]string
+	session          map[string]string
+	localSessionUndo []localSessionUndoEntry
+	dbName           string
+	dbCtx            context.Context
 
 	stmts          map[string]*preparedStmt
 	portals        map[string]*portal
@@ -761,6 +783,9 @@ func (c *connHandler) cleanup() {
 		_ = c.tx.Rollback()
 		c.tx = nil
 	}
+	c.txOpts = nil
+	c.txHasExecutedQuery = false
+	c.localSessionUndo = nil
 	c.rollbackImplicitTx()
 	if c.sqlConn != nil {
 		_ = c.sqlConn.Close()
@@ -997,6 +1022,9 @@ func (c *connHandler) execSimpleStatement(ctx context.Context, stmt string) (sql
 
 	// COPY ... FROM STDIN
 	if isCopyStatement(stmt) {
+		if c.tx != nil {
+			c.txHasExecutedQuery = true
+		}
 		n, err := c.handleCopy(ctx, stmt, false)
 		if err != nil {
 			return err, nil
@@ -1438,6 +1466,9 @@ func (c *connHandler) handleExecute(payload []byte) error {
 		if c.txState == 'E' {
 			return c.failExtended(ErrInFailedTxn)
 		}
+		if c.tx != nil {
+			c.txHasExecutedQuery = true
+		}
 		n, err := c.handleCopy(ctx, ps.rawSQL, true)
 		if err != nil {
 			return c.failExtended(err)
@@ -1861,6 +1892,9 @@ func (c *connHandler) whereMatchesBarePK(table, pkCol string, where tdbsql.Expr)
 
 func (c *connHandler) queryDB(ctx context.Context, query string, args ...any) (*stdsql.Rows, error) {
 	ctx = c.queryContext(ctx)
+	if c.tx != nil {
+		c.txHasExecutedQuery = true
+	}
 	if tx := c.activeTx(); tx != nil {
 		return tx.QueryContext(ctx, query, args...)
 	}
@@ -1872,6 +1906,9 @@ func (c *connHandler) queryDB(ctx context.Context, query string, args ...any) (*
 
 func (c *connHandler) execDB(ctx context.Context, query string, args ...any) (stdsql.Result, error) {
 	ctx = c.queryContext(ctx)
+	if c.tx != nil {
+		c.txHasExecutedQuery = true
+	}
 	if tx := c.activeTx(); tx != nil {
 		return tx.ExecContext(ctx, query, args...)
 	}
@@ -1883,6 +1920,9 @@ func (c *connHandler) execDB(ctx context.Context, query string, args ...any) (st
 
 func (c *connHandler) queryPrepared(ctx context.Context, ps *preparedStmt, args []any) (*stdsql.Rows, error) {
 	ctx = c.queryContext(ctx)
+	if c.tx != nil {
+		c.txHasExecutedQuery = true
+	}
 	if tx := c.activeTx(); tx != nil {
 		return tx.QueryContext(ctx, ps.rewrittenSQL, args...)
 	}
@@ -1894,6 +1934,9 @@ func (c *connHandler) queryPrepared(ctx context.Context, ps *preparedStmt, args 
 
 func (c *connHandler) execPrepared(ctx context.Context, ps *preparedStmt, args []any) (stdsql.Result, error) {
 	ctx = c.queryContext(ctx)
+	if c.tx != nil {
+		c.txHasExecutedQuery = true
+	}
 	if tx := c.activeTx(); tx != nil {
 		return tx.ExecContext(ctx, ps.rewrittenSQL, args...)
 	}
@@ -1910,9 +1953,24 @@ func isTxnControlStatement(s string) bool {
 	switch kw {
 	case "BEGIN", "START", "COMMIT", "END", "ROLLBACK", "ABORT", "SAVEPOINT", "RELEASE":
 		return true
+	case "SET":
+		return isSetTransactionStatement(s)
 	default:
 		return false
 	}
+}
+
+func isSetTransactionStatement(s string) bool {
+	lex := tdbsql.NewLexer(s)
+	t1 := lex.Next()
+	if t1.Kind == tdbsql.TokEOF || t1.Kind == tdbsql.TokError || !strings.EqualFold(t1.Raw, "SET") {
+		return false
+	}
+	t2 := lex.Next()
+	if t2.Kind == tdbsql.TokEOF || t2.Kind == tdbsql.TokError || t2.Kind == tdbsql.TokQuotedIdent {
+		return false
+	}
+	return strings.EqualFold(t2.Raw, "TRANSACTION")
 }
 
 func isTxnEndStatement(s string) bool {
@@ -1937,7 +1995,11 @@ func tokenizeSQL(s string) ([]tdbsql.Token, error) {
 }
 
 func parseBeginTxOptions(toks []tdbsql.Token) (*stdsql.TxOptions, error) {
-	opts := &stdsql.TxOptions{}
+	return parseTxOptionsInto(nil, toks)
+}
+
+func parseTxOptionsInto(base *stdsql.TxOptions, toks []tdbsql.Token) (*stdsql.TxOptions, error) {
+	opts := cloneTxOptions(base)
 	i := 0
 	for i < len(toks) {
 		if i > 0 && toks[i].Kind == tdbsql.TokComma {
@@ -2015,29 +2077,34 @@ func parseBeginTxOptions(toks []tdbsql.Token) (*stdsql.TxOptions, error) {
 	return opts, nil
 }
 
-func parseEndTxOptions(toks []tdbsql.Token) error {
+func parseEndTxOptions(toks []tdbsql.Token) (chain bool, err error) {
 	i := 0
-	if i < len(toks) && (strings.EqualFold(toks[i].Raw, "TRANSACTION") || strings.EqualFold(toks[i].Raw, "WORK")) {
+	if i < len(toks) && toks[i].Kind != tdbsql.TokQuotedIdent && (strings.EqualFold(toks[i].Raw, "TRANSACTION") || strings.EqualFold(toks[i].Raw, "WORK")) {
 		i++
 	}
 	if i == len(toks) {
-		return nil
+		return false, nil
 	}
-	if strings.EqualFold(toks[i].Raw, "AND") {
+	if toks[i].Kind != tdbsql.TokQuotedIdent && strings.EqualFold(toks[i].Raw, "AND") {
 		if i+2 < len(toks) &&
+			toks[i+1].Kind != tdbsql.TokQuotedIdent &&
+			toks[i+2].Kind != tdbsql.TokQuotedIdent &&
 			strings.EqualFold(toks[i+1].Raw, "NO") &&
 			strings.EqualFold(toks[i+2].Raw, "CHAIN") &&
 			i+3 == len(toks) {
-			return nil
+			return false, nil
 		}
-		if i+1 < len(toks) && strings.EqualFold(toks[i+1].Raw, "CHAIN") {
-			return fmt.Errorf("%w: chained transactions (AND CHAIN) are not supported", tdbsql.ErrTransactionsUnsupported)
+		if i+1 < len(toks) &&
+			toks[i+1].Kind != tdbsql.TokQuotedIdent &&
+			strings.EqualFold(toks[i+1].Raw, "CHAIN") &&
+			i+2 == len(toks) {
+			return true, nil
 		}
 	}
-	if strings.EqualFold(toks[i].Raw, "TO") {
-		return fmt.Errorf("%w: savepoints are not supported", tdbsql.ErrTransactionsUnsupported)
+	if toks[i].Kind != tdbsql.TokQuotedIdent && strings.EqualFold(toks[i].Raw, "TO") {
+		return false, fmt.Errorf("%w: savepoints are not supported", tdbsql.ErrTransactionsUnsupported)
 	}
-	return fmt.Errorf("%w: unsupported transaction termination option %q", tdbsql.ErrTransactionsUnsupported, toks[i].Raw)
+	return false, fmt.Errorf("%w: unsupported transaction termination option %q", tdbsql.ErrTransactionsUnsupported, toks[i].Raw)
 }
 
 func parseRollbackToSavepoint(toks []tdbsql.Token) (name string, isRollbackTo bool, err error) {
@@ -2108,6 +2175,9 @@ func (c *connHandler) tryHandleTxnControl(ctx context.Context, s string) (bool, 
 			}
 			c.tx = c.implicitTx
 			c.implicitTx = nil
+			c.txOpts = cloneTxOptions(txOpts)
+			c.txHasExecutedQuery = true
+			c.localSessionUndo = nil
 			c.txState = 'T'
 			return true, c.wc.writeCommandComplete("BEGIN")
 		}
@@ -2121,15 +2191,29 @@ func (c *connHandler) tryHandleTxnControl(ctx context.Context, s string) (bool, 
 			return true, err
 		}
 		c.tx = tx
+		c.txOpts = cloneTxOptions(txOpts)
+		c.txHasExecutedQuery = false
+		c.localSessionUndo = nil
 		c.txState = 'T'
 		return true, c.wc.writeCommandComplete("BEGIN")
 
 	case "COMMIT", "END":
-		if err := parseEndTxOptions(toks[1:]); err != nil {
+		chain, err := parseEndTxOptions(toks[1:])
+		if err != nil {
 			return true, err
 		}
+		if chain && c.txState == 'I' {
+			return true, &PGError{
+				Code:    SQLStateNoActiveSQLTransaction,
+				Message: "COMMIT AND CHAIN can only be used in transaction blocks",
+			}
+		}
+		chainOpts := cloneTxOptions(c.txOpts)
 		c.closeAllPortals()
 		c.savepointNames = nil
+		c.restoreLocalSessionAll()
+		c.txOpts = nil
+		c.txHasExecutedQuery = false
 		if c.txState == 'E' {
 			// Per PG spec, COMMIT in a failed transaction rolls back and returns ROLLBACK tag.
 			if c.tx != nil {
@@ -2137,6 +2221,21 @@ func (c *connHandler) tryHandleTxnControl(ctx context.Context, s string) (bool, 
 				c.tx = nil
 			}
 			c.rollbackImplicitTx()
+			if chain {
+				if c.sqlConn == nil {
+					c.txState = 'I'
+					return true, &PGError{Code: SQLStateInternalError, Message: "no SQL connection"}
+				}
+				newTx, beginErr := c.sqlConn.BeginTx(c.srv.baseCtx, cloneTxOptions(chainOpts))
+				if beginErr != nil {
+					c.txState = 'I'
+					return true, beginErr
+				}
+				c.tx = newTx
+				c.txOpts = cloneTxOptions(chainOpts)
+				c.txState = 'T'
+				return true, c.wc.writeCommandComplete("ROLLBACK")
+			}
 			c.txState = 'I'
 			return true, c.wc.writeCommandComplete("ROLLBACK")
 		}
@@ -2146,12 +2245,28 @@ func (c *connHandler) tryHandleTxnControl(ctx context.Context, s string) (bool, 
 			}
 			return true, c.wc.writeCommandComplete("COMMIT")
 		}
-		err := c.tx.Commit()
+		commitErr := c.tx.Commit()
 		c.tx = nil
-		c.txState = 'I'
-		if err != nil {
-			return true, err
+		if commitErr != nil {
+			c.txState = 'I'
+			return true, commitErr
 		}
+		if chain {
+			if c.sqlConn == nil {
+				c.txState = 'I'
+				return true, &PGError{Code: SQLStateInternalError, Message: "no SQL connection"}
+			}
+			newTx, beginErr := c.sqlConn.BeginTx(c.srv.baseCtx, cloneTxOptions(chainOpts))
+			if beginErr != nil {
+				c.txState = 'I'
+				return true, beginErr
+			}
+			c.tx = newTx
+			c.txOpts = cloneTxOptions(chainOpts)
+			c.txState = 'T'
+			return true, c.wc.writeCommandComplete("COMMIT")
+		}
+		c.txState = 'I'
 		return true, c.wc.writeCommandComplete("COMMIT")
 
 	case "ROLLBACK", "ABORT":
@@ -2170,10 +2285,11 @@ func (c *connHandler) tryHandleTxnControl(ctx context.Context, s string) (bool, 
 					return true, err
 				}
 				// Close only portals created after the target savepoint; preserve
-				// portals created before it.
+				// portals created before it, and restore SET LOCAL values after it.
 				for i := len(c.savepointNames) - 1; i >= 0; i-- {
 					if c.savepointNames[i] == spName {
 						c.closePortalsAfterSavepoint(i)
+						c.rollbackLocalSessionAfterSavepoint(i)
 						c.savepointNames = c.savepointNames[:i+1]
 						break
 					}
@@ -2184,18 +2300,83 @@ func (c *connHandler) tryHandleTxnControl(ctx context.Context, s string) (bool, 
 				return true, c.wc.writeCommandComplete("ROLLBACK")
 			}
 		}
-		if err := parseEndTxOptions(toks[1:]); err != nil {
+		chain, err := parseEndTxOptions(toks[1:])
+		if err != nil {
 			return true, err
 		}
+		if chain && c.txState == 'I' {
+			return true, &PGError{
+				Code:    SQLStateNoActiveSQLTransaction,
+				Message: "ROLLBACK AND CHAIN can only be used in transaction blocks",
+			}
+		}
+		chainOpts := cloneTxOptions(c.txOpts)
 		c.closeAllPortals()
 		c.savepointNames = nil
+		c.restoreLocalSessionAll()
+		c.txOpts = nil
+		c.txHasExecutedQuery = false
 		if c.tx != nil {
 			_ = c.tx.Rollback()
 			c.tx = nil
 		}
 		c.rollbackImplicitTx()
+		if chain {
+			if c.sqlConn == nil {
+				c.txState = 'I'
+				return true, &PGError{Code: SQLStateInternalError, Message: "no SQL connection"}
+			}
+			newTx, beginErr := c.sqlConn.BeginTx(c.srv.baseCtx, cloneTxOptions(chainOpts))
+			if beginErr != nil {
+				c.txState = 'I'
+				return true, beginErr
+			}
+			c.tx = newTx
+			c.txOpts = cloneTxOptions(chainOpts)
+			c.txState = 'T'
+			return true, c.wc.writeCommandComplete("ROLLBACK")
+		}
 		c.txState = 'I'
 		return true, c.wc.writeCommandComplete("ROLLBACK")
+
+	case "SET":
+		if len(toks) < 2 || toks[1].Kind == tdbsql.TokQuotedIdent || !strings.EqualFold(toks[1].Raw, "TRANSACTION") {
+			return false, nil
+		}
+		if c.txState == 'E' {
+			return true, ErrInFailedTxn
+		}
+		if len(toks) == 2 {
+			return true, &PGError{Code: SQLStateSyntaxError, Message: "syntax error at end of SET TRANSACTION"}
+		}
+		mergedOpts, err := parseTxOptionsInto(c.txOpts, toks[2:])
+		if err != nil {
+			return true, err
+		}
+		if c.tx == nil {
+			return true, &PGError{
+				Code:    SQLStateNoActiveSQLTransaction,
+				Message: "SET TRANSACTION can only be used in transaction blocks",
+			}
+		}
+		if c.txHasExecutedQuery {
+			return true, &PGError{
+				Code:    SQLStateActiveSQLTransaction,
+				Message: "SET TRANSACTION ISOLATION LEVEL must be called before any query",
+			}
+		}
+		if c.sqlConn == nil {
+			return true, &PGError{Code: SQLStateInternalError, Message: "no SQL connection"}
+		}
+		_ = c.tx.Rollback()
+		c.tx = nil
+		newTx, beginErr := c.sqlConn.BeginTx(c.srv.baseCtx, cloneTxOptions(mergedOpts))
+		if beginErr != nil {
+			return true, beginErr
+		}
+		c.tx = newTx
+		c.txOpts = cloneTxOptions(mergedOpts)
+		return true, c.wc.writeCommandComplete("SET")
 
 	case "SAVEPOINT":
 		if c.txState == 'E' {
@@ -2217,6 +2398,7 @@ func (c *connHandler) tryHandleTxnControl(ctx context.Context, s string) (bool, 
 		if _, err := c.tx.ExecContext(ctx, s); err != nil {
 			return true, err
 		}
+		c.txHasExecutedQuery = true
 		c.savepointNames = append(c.savepointNames, spName)
 		return true, c.wc.writeCommandComplete("SAVEPOINT")
 
@@ -2247,6 +2429,7 @@ func (c *connHandler) tryHandleTxnControl(ctx context.Context, s string) (bool, 
 		for i := len(c.savepointNames) - 1; i >= 0; i-- {
 			if c.savepointNames[i] == spName {
 				c.promotePortalsForRelease(i)
+				c.promoteLocalSessionForRelease(i)
 				c.savepointNames = c.savepointNames[:i]
 				break
 			}
@@ -2328,9 +2511,6 @@ func isUnsupportedSetTxnMode(s string) (string, bool) {
 		return "", false
 	}
 	idx := 1
-	if parts[idx] == "transaction" {
-		return "SET TRANSACTION", true
-	}
 	if parts[idx] == "session" && len(parts) >= 3 && parts[2] == "characteristics" {
 		return "SET SESSION CHARACTERISTICS AS TRANSACTION", true
 	}
@@ -2363,8 +2543,16 @@ func (c *connHandler) tryHandleSession(s string, sendRowDesc bool, format int16)
 			return true, fmt.Errorf("%w: %s is not supported", tdbsql.ErrTransactionsUnsupported, mode)
 		}
 		// Record simple SET [SESSION|LOCAL] key = val / SET key TO val.
-		if key, val, ok := parseSetSessionCmd(s); ok {
-			c.session[key] = val
+		if key, val, isLocal, ok := parseSetSessionCmd(s); ok {
+			if isLocal {
+				if c.tx != nil && c.txState == 'T' {
+					c.setLocalSessionParam(key, val)
+				}
+				// Outside an active transaction, SET LOCAL is a no-op per PG semantics.
+			} else {
+				actualKey, _, _ := c.findSessionKey(key)
+				c.session[actualKey] = val
+			}
 		}
 		return true, c.wc.writeCommandComplete("SET")
 
@@ -2433,6 +2621,9 @@ func (c *connHandler) tryHandleSession(s string, sendRowDesc bool, format int16)
 	case "SELECT":
 		switch normalizeNoSpaceLower(s) {
 		case "selectpg_backend_pid()":
+			if c.tx != nil {
+				c.txHasExecutedQuery = true
+			}
 			cols := []colDesc{{Name: "pg_backend_pid", OID: OIDInt4, Format: format}}
 			if sendRowDesc {
 				if err := c.wc.writeRowDescription(cols); err != nil {
@@ -2445,6 +2636,9 @@ func (c *connHandler) tryHandleSession(s string, sendRowDesc bool, format int16)
 			return true, c.wc.writeCommandComplete("SELECT 1")
 
 		case "selectversion()":
+			if c.tx != nil {
+				c.txHasExecutedQuery = true
+			}
 			cols := []colDesc{{Name: "version", OID: OIDText, Format: format}}
 			if sendRowDesc {
 				if err := c.wc.writeRowDescription(cols); err != nil {
@@ -2457,6 +2651,9 @@ func (c *connHandler) tryHandleSession(s string, sendRowDesc bool, format int16)
 			return true, c.wc.writeCommandComplete("SELECT 1")
 
 		case "selectcurrent_database()":
+			if c.tx != nil {
+				c.txHasExecutedQuery = true
+			}
 			dbName := c.params["database"]
 			if dbName == "" {
 				dbName = "treedb"
@@ -2473,6 +2670,9 @@ func (c *connHandler) tryHandleSession(s string, sendRowDesc bool, format int16)
 			return true, c.wc.writeCommandComplete("SELECT 1")
 
 		case "select1":
+			if c.tx != nil {
+				c.txHasExecutedQuery = true
+			}
 			cols := []colDesc{{Name: "?column?", OID: OIDInt4, Format: format}}
 			if sendRowDesc {
 				if err := c.wc.writeRowDescription(cols); err != nil {
@@ -2502,6 +2702,63 @@ func (c *connHandler) lookupSessionParam(param string) (string, bool) {
 		}
 	}
 	return "", false
+}
+
+func (c *connHandler) findSessionKey(key string) (actualKey, val string, found bool) {
+	if v, ok := c.session[key]; ok {
+		return key, v, true
+	}
+	for k, v := range c.session {
+		if strings.EqualFold(k, key) {
+			return k, v, true
+		}
+	}
+	return key, "", false
+}
+
+func (c *connHandler) setLocalSessionParam(key, val string) {
+	actualKey, prevVal, hadPrev := c.findSessionKey(key)
+	c.localSessionUndo = append(c.localSessionUndo, localSessionUndoEntry{
+		savepointDepth: len(c.savepointNames),
+		key:            actualKey,
+		prevVal:        prevVal,
+		hadPrev:        hadPrev,
+	})
+	c.session[actualKey] = val
+}
+
+func (c *connHandler) restoreLocalSessionAll() {
+	for i := len(c.localSessionUndo) - 1; i >= 0; i-- {
+		e := c.localSessionUndo[i]
+		if e.hadPrev {
+			c.session[e.key] = e.prevVal
+		} else {
+			delete(c.session, e.key)
+		}
+	}
+	c.localSessionUndo = nil
+}
+
+func (c *connHandler) rollbackLocalSessionAfterSavepoint(targetDepth int) {
+	i := len(c.localSessionUndo)
+	for i > 0 && c.localSessionUndo[i-1].savepointDepth > targetDepth {
+		i--
+		e := c.localSessionUndo[i]
+		if e.hadPrev {
+			c.session[e.key] = e.prevVal
+		} else {
+			delete(c.session, e.key)
+		}
+	}
+	c.localSessionUndo = c.localSessionUndo[:i]
+}
+
+func (c *connHandler) promoteLocalSessionForRelease(targetDepth int) {
+	for i := range c.localSessionUndo {
+		if c.localSessionUndo[i].savepointDepth > targetDepth {
+			c.localSessionUndo[i].savepointDepth = targetDepth
+		}
+	}
 }
 
 // --- CREATE TABLE -default-engine auto-injection ---
@@ -4268,7 +4525,7 @@ func stripSQLComments(s string) string {
 	return strings.TrimSpace(b.String())
 }
 
-func parseSetSessionCmd(s string) (key, val string, ok bool) {
+func parseSetSessionCmd(s string) (key, val string, isLocal, ok bool) {
 	i := 0
 	n := len(s)
 	skipSpace := func() {
@@ -4303,35 +4560,36 @@ func parseSetSessionCmd(s string) (key, val string, ok bool) {
 
 	kw := readWord()
 	if !strings.EqualFold(kw, "SET") {
-		return "", "", false
+		return "", "", false, false
 	}
 	w := readWord()
 	if w == "" {
-		return "", "", false
+		return "", "", false, false
 	}
-	if strings.EqualFold(w, "SESSION") || strings.EqualFold(w, "LOCAL") {
+	if w[0] != '"' && w[0] != '`' && (strings.EqualFold(w, "SESSION") || strings.EqualFold(w, "LOCAL")) {
+		isLocal = strings.EqualFold(w, "LOCAL")
 		w = readWord()
 		if w == "" {
-			return "", "", false
+			return "", "", false, false
 		}
 	}
 	key = strings.ToLower(unquoteToken(w))
 	skipSpace()
 	if i >= n {
-		return "", "", false
+		return "", "", false, false
 	}
 	if s[i] == '=' {
 		i++
 	} else {
 		op := readWord()
 		if !strings.EqualFold(op, "TO") {
-			return "", "", false
+			return "", "", false, false
 		}
 	}
 	skipSpace()
 	rawVal := strings.TrimSpace(s[i:])
 	if rawVal == "" {
-		return "", "", false
+		return "", "", false, false
 	}
 	if len(rawVal) >= 2 && rawVal[0] == '\'' && rawVal[len(rawVal)-1] == '\'' {
 		val = strings.ReplaceAll(rawVal[1:len(rawVal)-1], "''", "'")
@@ -4340,7 +4598,7 @@ func parseSetSessionCmd(s string) (key, val string, ok bool) {
 	} else {
 		val = rawVal
 	}
-	return key, val, true
+	return key, val, isLocal, true
 }
 
 func isSQLIdentStart(b byte) bool {
