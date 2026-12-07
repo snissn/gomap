@@ -1749,6 +1749,12 @@ func inferCTASExprType(
 			if lt == "DOUBLE" || rt == "DOUBLE" {
 				return "DOUBLE"
 			}
+			if (lt == "BIGINT" && rt == "UBIGINT") || (lt == "UBIGINT" && rt == "BIGINT") {
+				return ctasTypeMixed
+			}
+			if lt == "UBIGINT" || rt == "UBIGINT" {
+				return "UBIGINT"
+			}
 			if lt == "BIGINT" || rt == "BIGINT" {
 				return "BIGINT"
 			}
@@ -1760,11 +1766,40 @@ func inferCTASExprType(
 		return "BOOL"
 	case *FuncExpr:
 		switch n.Name {
-		case "COUNT", "LENGTH", "CHAR_LENGTH", "CHARACTER_LENGTH", "OCTET_LENGTH", "ARRAY_LENGTH", "STRPOS", "POSITION", "ASCII", "SIGN":
+		case "COUNT", "LENGTH", "CHAR_LENGTH", "CHARACTER_LENGTH", "OCTET_LENGTH", "ARRAY_LENGTH", "STRPOS", "POSITION", "ASCII":
 			return "BIGINT"
-		case "AVG", "SQRT", "LN", "LOG", "EXP", "PI", "SIN", "COS", "TAN", "POWER", "POW", "DEGREES", "RADIANS", "CEIL", "CEILING", "FLOOR":
+		case "SIGN":
+			if len(n.Args) > 0 {
+				t := inferCTASExprType(ctx, mgr, n.Args[0], sourceTypes, params, cteSchemas)
+				if t == "DOUBLE" {
+					return "DOUBLE"
+				}
+				if t == "BIGINT" || t == "UBIGINT" {
+					return "BIGINT"
+				}
+			}
 			return "DOUBLE"
-		case "ROUND", "TRUNC":
+		case "MOD", "DIV":
+			if len(n.Args) == 2 {
+				lt := inferCTASExprType(ctx, mgr, n.Args[0], sourceTypes, params, cteSchemas)
+				rt := inferCTASExprType(ctx, mgr, n.Args[1], sourceTypes, params, cteSchemas)
+				if lt == "DOUBLE" || rt == "DOUBLE" {
+					return "DOUBLE"
+				}
+				if (lt == "BIGINT" && rt == "UBIGINT") || (lt == "UBIGINT" && rt == "BIGINT") {
+					return ctasTypeMixed
+				}
+				if lt == "UBIGINT" || rt == "UBIGINT" {
+					return "UBIGINT"
+				}
+				if lt == "BIGINT" || rt == "BIGINT" {
+					return "BIGINT"
+				}
+			}
+			return ""
+		case "AVG", "SQRT", "LN", "LOG", "EXP", "PI", "SIN", "COS", "TAN", "POWER", "POW", "DEGREES", "RADIANS":
+			return "DOUBLE"
+		case "CEIL", "CEILING", "FLOOR", "ROUND", "TRUNC":
 			if len(n.Args) > 0 {
 				if t := inferCTASExprType(ctx, mgr, n.Args[0], sourceTypes, params, cteSchemas); t != "" {
 					return t

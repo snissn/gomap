@@ -538,4 +538,21 @@ func TestCreateTableAsSelect(t *testing.T) {
 			t.Fatalf("expected non-null oid and ts in bson_cp, got oidIsNull=%v tsIsNull=%v", oidIsNull, tsIsNull)
 		}
 	})
+
+	t.Run("ceil_floor_sign_mod_div_preserve_runtime_types_in_ctas_with_no_data", func(t *testing.T) {
+		if _, err := db.Exec(`CREATE TABLE math_dst AS SELECT CEIL(9007199254740993) AS c1, CEILING(9007199254740993) AS c2, FLOOR(9007199254740993) AS f1, SIGN(1.5) AS sf, MOD(10, 3) AS m, DIV(10, 3) AS d WITH NO DATA`); err != nil {
+			t.Fatalf("CTAS math_dst WITH NO DATA: %v", err)
+		}
+		if _, err := db.Exec(`INSERT INTO math_dst SELECT CEIL(9007199254740993), CEILING(9007199254740993), FLOOR(9007199254740993), SIGN(1.5), MOD(10, 3), DIV(10, 3)`); err != nil {
+			t.Fatalf("INSERT math_dst: %v", err)
+		}
+		var c1, c2, f1, m, d int64
+		var sf float64
+		if err := db.QueryRow(`SELECT c1, c2, f1, sf, m, d FROM math_dst`).Scan(&c1, &c2, &f1, &sf, &m, &d); err != nil {
+			t.Fatalf("SELECT math_dst: %v", err)
+		}
+		if c1 != 9007199254740993 || c2 != 9007199254740993 || f1 != 9007199254740993 || sf != 1.0 || m != 1 || d != 3 {
+			t.Fatalf("got (%d, %d, %d, %v, %d, %d), want (9007199254740993, 9007199254740993, 9007199254740993, 1, 1, 3)", c1, c2, f1, sf, m, d)
+		}
+	})
 }
