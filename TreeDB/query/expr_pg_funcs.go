@@ -933,12 +933,17 @@ func (ce *CompiledExpr) evalWidthBucket(tuple []Value, meta RowMeta, arena *Byte
 		return Value{}, fmt.Errorf("count must be greater than zero")
 	}
 
-	// Exact integer fast path (preserves full 64-bit precision above 2^53).
+	// Exact integer fast path (preserves full 64-bit precision above 2^53,
+	// including mixed signed int64 and unsigned uint64 arguments).
+	isIntKind := func(k ValueKind) bool { return k == KindInt64 || k == KindUint64 }
 	if ov.Kind == KindInt64 && b1v.Kind == KindInt64 && b2v.Kind == KindInt64 {
 		return evalWidthBucketInt64(ov.I64, b1v.I64, b2v.I64, count)
 	}
 	if ov.Kind == KindUint64 && b1v.Kind == KindUint64 && b2v.Kind == KindUint64 {
 		return evalWidthBucketUint64(ov.U64, b1v.U64, b2v.U64, count)
+	}
+	if isIntKind(ov.Kind) && isIntKind(b1v.Kind) && isIntKind(b2v.Kind) {
+		return evalWidthBucketMixedInt(ov, b1v, b2v, count)
 	}
 
 	op, ok1 := ov.AsFloat64()
@@ -957,10 +962,7 @@ func (ce *CompiledExpr) evalWidthBucket(tuple []Value, meta RowMeta, arena *Byte
 		return Value{}, fmt.Errorf("lower bound cannot equal upper bound")
 	}
 	if math.IsNaN(op) {
-		if count == math.MaxInt64 {
-			return Value{}, fmt.Errorf("width_bucket: bucket result overflows int64")
-		}
-		return Int64Value(count + 1), nil
+		return Value{}, fmt.Errorf("operand cannot be NaN")
 	}
 
 	var result int64
@@ -1024,6 +1026,53 @@ func evalWidthBucketInt64(op, b1, b2, count int64) (Value, error) {
 	hi, lo := bits.Mul64(num, uint64(count))
 	q, _ := bits.Div64(hi, lo, den)
 	return Int64Value(int64(q) + 1), nil
+}
+
+func valueToBigInt(v Value) *big.Int {
+	if v.Kind == KindUint64 {
+		return new(big.Int).SetUint64(v.U64)
+	}
+	return big.NewInt(v.I64)
+}
+
+func evalWidthBucketMixedInt(ov, b1v, b2v Value, count int64) (Value, error) {
+	op := valueToBigInt(ov)
+	b1 := valueToBigInt(b1v)
+	b2 := valueToBigInt(b2v)
+	cmpBounds := b1.Cmp(b2)
+	if cmpBounds == 0 {
+		return Value{}, fmt.Errorf("lower bound cannot equal upper bound")
+	}
+	var num, den *big.Int
+	if cmpBounds < 0 {
+		if op.Cmp(b1) < 0 {
+			return Int64Value(0), nil
+		}
+		if op.Cmp(b2) >= 0 {
+			if count == math.MaxInt64 {
+				return Value{}, fmt.Errorf("width_bucket: bucket result overflows int64")
+			}
+			return Int64Value(count + 1), nil
+		}
+		num = new(big.Int).Sub(op, b1)
+		den = new(big.Int).Sub(b2, b1)
+	} else {
+		if op.Cmp(b1) > 0 {
+			return Int64Value(0), nil
+		}
+		if op.Cmp(b2) <= 0 {
+			if count == math.MaxInt64 {
+				return Value{}, fmt.Errorf("width_bucket: bucket result overflows int64")
+			}
+			return Int64Value(count + 1), nil
+		}
+		num = new(big.Int).Sub(b1, op)
+		den = new(big.Int).Sub(b1, b2)
+	}
+	// Exact floor((num * count) / den) + 1. Since 0 <= num < den, quotient < count.
+	prod := new(big.Int).Mul(num, big.NewInt(count))
+	q := new(big.Int).Quo(prod, den)
+	return Int64Value(q.Int64() + 1), nil
 }
 
 func evalWidthBucketUint64(op, b1, b2 uint64, count int64) (Value, error) {

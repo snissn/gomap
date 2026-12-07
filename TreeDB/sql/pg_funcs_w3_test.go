@@ -1435,3 +1435,67 @@ func TestPGWave3_CodexRound16Regressions(t *testing.T) {
 		}
 	}
 }
+
+func TestPGWave3_CodexRound17Regressions(t *testing.T) {
+	// 1. Exact mixed signed/unsigned integer arithmetic in width_bucket (#4823294497).
+	ceMixed, err := query.CompileExpr(
+		query.Call("WIDTH_BUCKET",
+			query.Lit(query.Uint64Value(9007199254740993)),
+			query.Lit(query.Int64Value(9007199254740992)),
+			query.Lit(query.Int64Value(9007199254740994)),
+			query.Lit(query.Int64Value(2)),
+		),
+		nil,
+		nil,
+	)
+	if err != nil {
+		t.Fatalf("CompileExpr width_bucket mixed int err: %v", err)
+	}
+	v, err := ceMixed.Eval(nil, query.RowMeta{}, nil, query.NullSemanticsSQL)
+	if err != nil {
+		t.Fatalf("width_bucket mixed int eval err: %v", err)
+	}
+	if v.Kind != query.KindInt64 || v.I64 != 2 {
+		t.Fatalf("width_bucket(uint64(9007199254740993), 9007199254740992, 9007199254740994, 2) = (%s, %d), want 2", v.Kind, v.I64)
+	}
+
+	// Also verify mixed negative int64 bound with >MaxInt64 uint64 upper bound.
+	ceWide, err := query.CompileExpr(
+		query.Call("WIDTH_BUCKET",
+			query.Lit(query.Uint64Value(1<<63)),
+			query.Lit(query.Int64Value(-10)),
+			query.Lit(query.Uint64Value(math.MaxUint64)),
+			query.Lit(query.Int64Value(2)),
+		),
+		nil,
+		nil,
+	)
+	if err != nil {
+		t.Fatalf("CompileExpr width_bucket wide mixed err: %v", err)
+	}
+	v, err = ceWide.Eval(nil, query.RowMeta{}, nil, query.NullSemanticsSQL)
+	if err != nil {
+		t.Fatalf("width_bucket wide mixed eval err: %v", err)
+	}
+	if v.Kind != query.KindInt64 || v.I64 != 2 {
+		t.Fatalf("width_bucket wide mixed = (%s, %d), want 2", v.Kind, v.I64)
+	}
+
+	// 2. Reject NaN operand in width_bucket (#4823294521).
+	ceNaN, err := query.CompileExpr(
+		query.Call("WIDTH_BUCKET",
+			query.Lit(query.Float64Value(math.NaN())),
+			query.Lit(query.Int64Value(0)),
+			query.Lit(query.Int64Value(10)),
+			query.Lit(query.Int64Value(5)),
+		),
+		nil,
+		nil,
+	)
+	if err != nil {
+		t.Fatalf("CompileExpr width_bucket NaN err: %v", err)
+	}
+	if got, err := ceNaN.Eval(nil, query.RowMeta{}, nil, query.NullSemanticsSQL); err == nil {
+		t.Fatalf("width_bucket(NaN, 0, 10, 5): expected error, got (%s, %v)", got.Kind, got.I64)
+	}
+}
