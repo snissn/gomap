@@ -2628,10 +2628,4 @@ func TestTwoPCLogs_RetryRelativePathCurrentDirSyncAfterFailedInitialOpen(t *test
 		}
 	}
 
-	twoPCPendingDirMu.Lock()
-	_, dotPending := twoPCPendingDirSyncs["."]
-	twoPCPendingDirMu.Unlock()
-	if dotPending {
-		t.Fatal("expected twoPCPendingDirSyncs[\".\"] to be cleared after successful retry")
-	}
 }

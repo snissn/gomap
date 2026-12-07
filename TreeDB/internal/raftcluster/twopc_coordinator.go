@@ -257,11 +257,7 @@ func openAndReplayChecksummedJSONL(path string, handle func(env twoPCLogEnvelope
 
 var twoPCSyncFileFn = func(f *os.File) error { return f.Sync() }
 
-var (
-	twoPCSyncDirFn       = syncDirDefault
-	twoPCPendingDirMu    sync.Mutex
-	twoPCPendingDirSyncs = make(map[string]struct{})
-)
+var twoPCSyncDirFn = syncDirDefault
 
 func syncTwoPCLogDirs(dir string, createdDirs []string) error {
 	if dir == "" {
@@ -269,54 +265,34 @@ func syncTwoPCLogDirs(dir string, createdDirs []string) error {
 	}
 	cleanDir := filepath.Clean(dir)
 
-	var dirsToSync []string
-	seen := make(map[string]struct{}, len(createdDirs)+4)
-	addDir := func(d string) {
-		if d == "" {
-			d = "."
-		}
-		d = filepath.Clean(d)
-		if _, ok := seen[d]; ok {
-			return
-		}
-		seen[d] = struct{}{}
-		dirsToSync = append(dirsToSync, d)
-	}
-
-	// Always include the log file's parent directory unconditionally.
-	addDir(cleanDir)
+	required := make(map[string]struct{}, len(createdDirs)*2+1)
+	required[cleanDir] = struct{}{}
 	for _, cd := range createdDirs {
-		addDir(cd)
-		if parent := filepath.Dir(cd); parent != cd {
-			addDir(parent)
+		cleanCD := filepath.Clean(cd)
+		required[cleanCD] = struct{}{}
+		if parent := filepath.Dir(cleanCD); parent != cleanCD {
+			required[filepath.Clean(parent)] = struct{}{}
 		}
 	}
 
-	// Also include any ancestor of cleanDir that failed to sync on an earlier
-	// open attempt, and record all candidate dirs as pending until synced.
-	twoPCPendingDirMu.Lock()
+	// Statelessly walk and fsync the entire ancestor directory chain from
+	// cleanDir up to root/"." on every open/reopen so pending namespace syncs
+	// are always completed even across process restarts.
 	for cur := cleanDir; cur != ""; {
-		if _, pending := twoPCPendingDirSyncs[cur]; pending {
-			addDir(cur)
+		if err := twoPCSyncDirFn(cur); err != nil {
+			_, mustSync := required[cur]
+			if !mustSync && (errors.Is(err, os.ErrPermission) || errors.Is(err, syscall.EACCES) || errors.Is(err, syscall.EPERM) || errors.Is(err, syscall.EROFS)) {
+				// Read-only or unprivileged system ancestor (e.g. "/" in a
+				// restricted container) cannot be fsynced; continue walking.
+			} else {
+				return fmt.Errorf("raftcluster: sync 2pc log dir %q: %w", cur, err)
+			}
 		}
 		parent := filepath.Dir(cur)
 		if parent == cur {
 			break
 		}
 		cur = parent
-	}
-	for _, d := range dirsToSync {
-		twoPCPendingDirSyncs[d] = struct{}{}
-	}
-	twoPCPendingDirMu.Unlock()
-
-	for _, d := range dirsToSync {
-		if err := twoPCSyncDirFn(d); err != nil {
-			return fmt.Errorf("raftcluster: sync 2pc log dir %q: %w", d, err)
-		}
-		twoPCPendingDirMu.Lock()
-		delete(twoPCPendingDirSyncs, d)
-		twoPCPendingDirMu.Unlock()
 	}
 	return nil
 }
