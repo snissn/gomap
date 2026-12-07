@@ -984,10 +984,6 @@ func TestHybridRemoteReadWrite_PendingWALReplayAndStandaloneLeafLogRespectRemote
 }
 
 func TestHybridRemoteReadWrite_BgStorageMaintainLocalBloatRatioAndNoRemoteSpin(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("durable-root snapshot rebind requires POSIX durable rename and removal namespaces")
-	}
-
 	// 1. Direct assessment check: bloatRatio MUST be computed over local mutable
 	// bytes only (excluding mounted immutable remote bytes).
 	t.Run("assessBgStorageDebt-local-only-bloat-ratio", func(t *testing.T) {
