@@ -2221,6 +2221,7 @@ func (p *CommandJournalPool) WriterDurabilityStats() DurabilityStats {
 		agg.DirectorySyncCalls += s.DirectorySyncCalls
 		agg.DirectorySyncNs += s.DirectorySyncNs
 		agg.DirectorySyncErrors += s.DirectorySyncErrors
+		agg.FixedRotation.add(s.FixedRotation)
 	}
 	return agg
 }

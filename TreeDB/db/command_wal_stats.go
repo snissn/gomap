@@ -342,6 +342,32 @@ func writeCommandWALDurabilityStats(stats map[string]string, db *DB) {
 	stats["treedb.command_wal.directory_sync.calls_total"] = fmt.Sprintf("%d", snap.DirectorySyncCalls)
 	stats["treedb.command_wal.directory_sync.ns_total"] = fmt.Sprintf("%d", snap.DirectorySyncNs)
 	stats["treedb.command_wal.directory_sync.errors_total"] = fmt.Sprintf("%d", snap.DirectorySyncErrors)
+	fr := snap.FixedRotation
+	for _, kv := range [...]struct {
+		key string
+		val uint64
+	}{
+		{"rotations.forced_total", fr.ForcedRotations},
+		{"rotations.logical_total", fr.LogicalRotations},
+		{"rotations.pressure_total", fr.PressureRotations},
+		{"rotations.ns_total", fr.RotationNs},
+		{"rotations.ns_max", fr.RotationMaxNs},
+		{"ahead.started_total", fr.AheadStarted},
+		{"ahead.started_bytes_total", fr.AheadStartedBytes},
+		{"ahead.claims_total", fr.AheadClaims},
+		{"ahead.mismatches_total", fr.AheadMismatches},
+		{"ahead.waits_total", fr.AheadWaits},
+		{"ahead.wait_ns_total", fr.AheadWaitNs},
+		{"ahead.wait_ns_max", fr.AheadWaitMaxNs},
+		{"ahead.wait_timeouts_total", fr.AheadWaitTimeouts},
+		{"sync_reserve.count_total", fr.SyncReserves},
+		{"sync_reserve.bytes_total", fr.SyncReserveBytes},
+		{"sync_reserve.ns_total", fr.SyncReserveNs},
+		{"sync_reserve.ns_max", fr.SyncReserveMaxNs},
+		{"reserve.capacity_max_bytes", fr.ReserveCapacityMax},
+	} {
+		stats["treedb.command_wal.fixed."+kv.key] = fmt.Sprintf("%d", kv.val)
+	}
 }
 
 func (db *DB) observeCommandWALAccepted(lsn uint64) {

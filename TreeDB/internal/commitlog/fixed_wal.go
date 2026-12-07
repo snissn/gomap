@@ -27,7 +27,8 @@ const (
 	fixedWALAlignment               = 64
 	fixedWALDefaultCapacity         = 4_199_424
 	fixedWALDefaultPhysicalBudget   = 64 << 20
-	fixedWALBulkSteppingMinIncoming = 768 << 10
+	fixedWALBulkSteppingMinIncoming = 128 << 10
+	fixedWALBulkSteppingFastMin     = 512 << 10
 	fixedWALBulkSteppingMinFrames   = 8
 	fixedWALReadBufferSize          = 64 << 10
 	fixedWALPendingRetainMaxCap     = 16 << 20
@@ -352,27 +353,45 @@ func fixedSuccessorSizePlan(current *fixedWAL, budget int64, reason fixedWALRota
 			}
 		}
 	}
+	if reason == fixedWALPressureRotation && current != nil {
+		effectiveIncoming := max(plan.incoming, current.maxIncoming)
+		if effectiveIncoming >= fixedWALBulkSteppingMinIncoming {
+			bulkRequired, err := fixedWALFrameCapacity(effectiveIncoming)
+			if err != nil {
+				return fixedWALSizePlan{}, err
+			}
+			// Compressed bulk frames (>=128 KiB, e.g. 130-650 KiB batches) and
+			// multi-MiB frames quickly churn through small containers, adding
+			// extra zero-fill + fsync + directory sync barriers that contend
+			// with concurrent group-commit fdatasync.
+			// - For >=128 KiB frames on the initial 4 MiB container, skip 8 MiB
+			//   straight to 16 MiB (4 -> 16 -> 32 -> 64 MiB).
+			// - For >=512 KiB frames, step by 4x on each pressure rotation
+			//   (4 -> 16 -> 64 MiB), quantized to exact powers of two so
+			//   ahead-reserve and synchronous rotation plans match even when
+			//   tiny barrier frames interleave with bulk frames.
+			// - For multi-MiB frames, continue doubling until the successor
+			//   holds at least 8 frames or reaches the normal budget cap.
+			if normal < budget && (current.capacity <= base || effectiveIncoming >= fixedWALBulkSteppingFastMin) {
+				if normal >= budget-normal {
+					normal = budget
+				} else {
+					normal += normal
+				}
+			}
+			for normal < budget && normal/bulkRequired < fixedWALBulkSteppingMinFrames {
+				if normal >= budget-normal {
+					normal = budget
+					break
+				}
+				normal += normal
+			}
+		}
+	}
 	if plan.incoming > 0 {
 		required, err := fixedWALFrameCapacity(plan.incoming)
 		if err != nil {
 			return fixedWALSizePlan{}, err
-		}
-		if reason == fixedWALPressureRotation && current != nil {
-			if plan.incoming >= fixedWALBulkSteppingMinIncoming {
-				// Multi-MiB bulk frames quickly churn through 4 -> 8 -> 16 MiB
-				// containers (causing repeated directory fsyncs, zero-fills, and
-				// cleanup scans). Step in quantized doublings (matching both
-				// ahead-reserve and synchronous rotation across slightly varying
-				// frame sizes) until the successor holds at least 8 frames or
-				// reaches the normal budget cap.
-				for normal < budget && normal/required < fixedWALBulkSteppingMinFrames {
-					if normal >= budget-normal {
-						normal = budget
-						break
-					}
-					normal += normal
-				}
-			}
 		}
 		normal = max(normal, required)
 	}
@@ -1051,7 +1070,9 @@ func (w *Writer) prepareFixedSuccessorAheadWithParentSync(file **os.File, parent
 		if ahead != nil && state == nil && info.Size() == 0 && plan.capacity == ahead.state.capacity {
 			state, err = publishFixedWALReplacementWithParentSync(file, parent, ahead.file, ahead.name, ahead.state, syncParent)
 		} else {
+			initStart := time.Now()
 			state, err = initializeFixedWALWithParentSync(file, plan.capacity, parent, syncParent)
+			w.fixedRotation.observeSyncReserve(plan.capacity, time.Since(initStart))
 		}
 		if err != nil {
 			return nil, 0, selection, err
