@@ -231,6 +231,8 @@ func AnalyzeTextToSinkWithOptions(analyzer TextAnalyzer, options *TextAnalyzerOp
 			return analyzeSimpleTextToSinkAdmitted(text, effectiveSimpleTextMaxTokenBytes(options), sink, admit)
 		case TextAnalyzerCode:
 			return analyzeCodeTextToSinkAdmitted(text, effectiveSimpleTextMaxTokenBytes(options), sink, admit)
+		case TextAnalyzerSplitByNonAlpha:
+			return analyzeSplitByNonAlphaTextToSinkAdmitted(text, effectiveSimpleTextMaxTokenBytes(options), sink, admit)
 		default:
 			return fmt.Errorf("unsupported analyzer %q", normalized)
 		}
@@ -250,6 +252,8 @@ func AnalyzeTextToSinkWithOptions(analyzer TextAnalyzer, options *TextAnalyzerOp
 		return analyzeSimpleTextToSinkAdmitted(text, effectiveMaxTokenBytes, sink, admit)
 	case TextAnalyzerCode:
 		return analyzeCodeTextToSinkAdmitted(text, effectiveMaxTokenBytes, sink, admit)
+	case TextAnalyzerSplitByNonAlpha:
+		return analyzeSplitByNonAlphaTextToSinkAdmitted(text, effectiveMaxTokenBytes, sink, admit)
 	default:
 		return fmt.Errorf("unsupported analyzer %q", normalized)
 	}
@@ -599,4 +603,124 @@ func analyzeSimpleTextToSinkAdmitted(text string, maxTokenBytes int, sink TextTo
 
 func simpleTextTokenRune(r rune) bool {
 	return r == '_' || unicode.IsLetter(r) || unicode.IsDigit(r)
+}
+
+func splitByNonAlphaTokenRune(r rune) bool {
+	return unicode.IsLetter(r) || unicode.IsDigit(r)
+}
+
+func analyzeSplitByNonAlphaTextToSinkAdmitted(text string, maxTokenBytes int, sink TextTokenSink, admit func(uint64) error) error {
+	if maxTokenBytes <= 0 {
+		maxTokenBytes = DefaultSimpleTextMaxTokenBytes
+	}
+	var builder strings.Builder
+	start := -1
+	position := 0
+	oversized := false
+	flush := func(end int) error {
+		if start < 0 {
+			return nil
+		}
+		if oversized {
+			position++
+			oversized = false
+			builder.Reset()
+			start = -1
+			return nil
+		}
+		term := builder.String()
+		if term != "" {
+			if err := sink.AddTextToken(TextToken{
+				Term:        term,
+				Position:    position,
+				StartOffset: start,
+				EndOffset:   end,
+			}); err != nil {
+				return err
+			}
+			position++
+		}
+		builder.Reset()
+		start = -1
+		return nil
+	}
+	for i := 0; i < len(text); {
+		b := text[i]
+		if b < utf8.RuneSelf {
+			if (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') {
+				if start < 0 {
+					start = i
+				}
+				if !oversized {
+					if builder.Len()+1 > maxTokenBytes {
+						oversized = true
+						builder.Reset()
+					} else {
+						if admit != nil {
+							if err := growTextNormalizer(&builder, rune(b), admit); err != nil {
+								return err
+							}
+						}
+						builder.WriteByte(b)
+					}
+				}
+				i++
+				continue
+			}
+			if b >= 'A' && b <= 'Z' {
+				if start < 0 {
+					start = i
+				}
+				if !oversized {
+					lb := b + ('a' - 'A')
+					if builder.Len()+1 > maxTokenBytes {
+						oversized = true
+						builder.Reset()
+					} else {
+						if admit != nil {
+							if err := growTextNormalizer(&builder, rune(lb), admit); err != nil {
+								return err
+							}
+						}
+						builder.WriteByte(lb)
+					}
+				}
+				i++
+				continue
+			}
+			if err := flush(i); err != nil {
+				return err
+			}
+			i++
+			continue
+		}
+		r, size := utf8.DecodeRuneInString(text[i:])
+		if splitByNonAlphaTokenRune(r) {
+			if start < 0 {
+				start = i
+			}
+			if !oversized {
+				lr := unicode.ToLower(r)
+				width := utf8.RuneLen(lr)
+				if builder.Len()+width > maxTokenBytes {
+					oversized = true
+					builder.Reset()
+				} else {
+					if admit != nil {
+						if err := growTextNormalizer(&builder, lr, admit); err != nil {
+							return err
+						}
+					}
+					builder.WriteRune(lr)
+				}
+			}
+			i += size
+			continue
+		}
+		if err := flush(i); err != nil {
+			return err
+		}
+		i += size
+	}
+	return flush(len(text))
 }
