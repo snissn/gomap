@@ -2238,7 +2238,8 @@ func (cp *CompiledPlan) execIndexedRowScanCore(ctx context.Context, stats *Execu
 			var vals []Value
 			if numOutCols > 0 {
 				if valSlabPos+numOutCols > len(valSlab) {
-					valSlab = make([]Value, max(16, len(res.Rows)-i)*numOutCols)
+					chunk := min(256, max(16, len(res.Rows)-i))
+					valSlab = make([]Value, chunk*numOutCols)
 					valSlabPos = 0
 				}
 				vals = valSlab[valSlabPos : valSlabPos+numOutCols : valSlabPos+numOutCols]
