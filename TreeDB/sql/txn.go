@@ -896,8 +896,11 @@ func (c *sqlConn) beginMVCC(ctx context.Context, opts driver.TxOptions) (driver.
 	var txOpts collections.TransactionOptions
 	txOpts.ReadOnly = opts.ReadOnly
 	switch stdsql.IsolationLevel(opts.Isolation) {
-	case stdsql.LevelDefault, stdsql.LevelSnapshot:
+	case stdsql.LevelDefault, stdsql.LevelSnapshot, stdsql.LevelRepeatableRead:
 		// Snapshot isolation (default MVCC semantics).
+		txOpts.Isolation = collections.IsolationRepeatableRead
+	case stdsql.LevelReadCommitted:
+		txOpts.Isolation = collections.IsolationReadCommitted
 	default:
 		// Reject LevelSerializable (no range/phantom predicate locking) and
 		// other unsupported isolation levels fail-closed.
@@ -982,6 +985,13 @@ func (c *sqlConn) execSQLTxnControl(ctx context.Context, kind sqlTxnControlKind,
 	}
 }
 
+func (c *sqlConn) refreshReadCommittedSnapshot() error {
+	if c.activeTx == nil || c.activeTx.Isolation() != collections.IsolationReadCommitted {
+		return nil
+	}
+	return c.activeTx.RefreshSnapshot()
+}
+
 // --- Transactional DML ---
 
 func (c *sqlConn) execDMLASTInTx(ctx context.Context, stmt Stmt, args []driver.NamedValue) (driver.Result, error) {
@@ -1002,6 +1012,9 @@ func (c *sqlConn) execDMLASTInTx(ctx context.Context, stmt Stmt, args []driver.N
 	}
 	params, err := convertNamedValues(args)
 	if err != nil {
+		return nil, err
+	}
+	if err := c.refreshReadCommittedSnapshot(); err != nil {
 		return nil, err
 	}
 
@@ -2153,6 +2166,9 @@ func (c *sqlConn) execQueryASTInTx(ctx context.Context, stmt Stmt, args []driver
 		if err != nil {
 			return nil, err
 		}
+		if err := c.refreshReadCommittedSnapshot(); err != nil {
+			return nil, err
+		}
 		return c.execInsertReturningInTx(ctx, s, params)
 	case *UpdateStmt:
 		if len(s.Returning) == 0 {
@@ -2166,6 +2182,9 @@ func (c *sqlConn) execQueryASTInTx(ctx context.Context, stmt Stmt, args []driver
 		}
 		params, err := convertNamedValues(args)
 		if err != nil {
+			return nil, err
+		}
+		if err := c.refreshReadCommittedSnapshot(); err != nil {
 			return nil, err
 		}
 		return c.execUpdateReturningInTx(ctx, s, params)
@@ -2183,6 +2202,9 @@ func (c *sqlConn) execQueryASTInTx(ctx context.Context, stmt Stmt, args []driver
 		if err != nil {
 			return nil, err
 		}
+		if err := c.refreshReadCommittedSnapshot(); err != nil {
+			return nil, err
+		}
 		return c.execDeleteReturningInTx(ctx, s, params)
 	}
 	sel, ok := stmt.(*SelectStmt)
@@ -2197,6 +2219,9 @@ func (c *sqlConn) execQueryASTInTx(ctx context.Context, stmt Stmt, args []driver
 	}
 	params, err := convertNamedValues(args)
 	if err != nil {
+		return nil, err
+	}
+	if err := c.refreshReadCommittedSnapshot(); err != nil {
 		return nil, err
 	}
 	if sel.HasExtended || sel.From.Name == "" || sel.Join != nil || len(sel.ExtraJoins) > 0 || sel.Unnest != nil ||

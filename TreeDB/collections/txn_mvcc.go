@@ -171,6 +171,20 @@ func (t *txnRowLockTable) releaseAll(tx *Transaction, keys map[txnKeyID]RowLockM
 
 const txnKeyVerMaxEntries = 65536
 
+// IsolationLevel controls the snapshot visibility semantics of a Transaction.
+type IsolationLevel uint8
+
+const (
+	// IsolationRepeatableRead (default) pins a single database snapshot for the
+	// entire lifetime of the transaction (Snapshot Isolation).
+	IsolationRepeatableRead IsolationLevel = iota
+	// IsolationReadCommitted allows RefreshSnapshot to advance the read view to
+	// the latest committed state between statements while preserving staged
+	// writes, savepoints, row locks, and write-conflict detection on modified
+	// keys.
+	IsolationReadCommitted
+)
+
 // TransactionOptions configures a single-node COW MVCC multi-document
 // transaction opened via CollectionManager.BeginTransaction.
 type TransactionOptions struct {
@@ -179,6 +193,9 @@ type TransactionOptions struct {
 	// TrackReadSet records keys read by Get/GetInto and checks them for
 	// concurrent modification at Commit time (serializable read-set validation).
 	TrackReadSet bool
+	// Isolation selects the transaction isolation level. Zero value defaults to
+	// IsolationRepeatableRead (Snapshot Isolation).
+	Isolation IsolationLevel
 }
 
 type txnKeyID struct {
@@ -222,6 +239,7 @@ type txnCollectionState struct {
 	reads             map[string]struct{}
 	snapExisted       map[string]bool   // cached snapshot existence for written/read keys
 	snapDocCache      map[string][]byte // cached snapshot doc bytes for written/read keys
+	snapBaseSeq       map[string]uint64 // per-key txn sequence when baseline was captured
 	hasWrites         bool
 }
 
@@ -318,6 +336,197 @@ func (m *CollectionManager) BeginTransaction(opts ...TransactionOptions) (*Trans
 		snap:          snap,
 		nativeCapture: nativeCapture,
 	}, nil
+}
+
+// Isolation returns the configured isolation level of the transaction.
+func (tx *Transaction) Isolation() IsolationLevel {
+	if tx == nil {
+		return IsolationRepeatableRead
+	}
+	return tx.opts.Isolation
+}
+
+// RefreshSnapshot advances a READ COMMITTED transaction's read snapshot to the
+// latest committed database state while preserving all uncommitted staged
+// writes, savepoints, held row locks, and per-key conflict baselines for
+// already-modified or locked keys.
+//
+// For REPEATABLE READ (default) transactions, RefreshSnapshot is a no-op and
+// returns nil (or ErrTxnClosed if the transaction is already closed).
+func (tx *Transaction) RefreshSnapshot() error {
+	if tx == nil {
+		return ErrTxnClosed
+	}
+	tx.mu.Lock()
+	defer tx.mu.Unlock()
+	if tx.closed {
+		return ErrTxnClosed
+	}
+	if tx.opts.Isolation != IsolationReadCommitted {
+		return nil
+	}
+	m := tx.manager
+	if m == nil || m.isClosing() {
+		return backenddb.ErrClosed
+	}
+
+	if m.db != nil {
+		if err := retryOrderedRootPublishConflict(m.FlushAll); err != nil {
+			return err
+		}
+	}
+
+	m.txnCommitMu.Lock()
+	if m.isClosing() {
+		m.txnCommitMu.Unlock()
+		return backenddb.ErrClosed
+	}
+	newSeq := m.txnSeq.Load()
+	var (
+		newSnap          *backenddb.Snapshot
+		newNativeCapture backenddb.NativeSemanticCapture
+	)
+	if m.nativeJSON != nil {
+		if m.nativeJSON.db == nil {
+			m.txnCommitMu.Unlock()
+			return backenddb.ErrClosed
+		}
+		var err error
+		newNativeCapture, err = m.nativeJSON.db.CaptureNativeSemanticState()
+		if err != nil {
+			m.txnCommitMu.Unlock()
+			return err
+		}
+	} else if m.db != nil {
+		newSnap = m.db.AcquireSnapshot()
+		if newSnap == nil {
+			m.txnCommitMu.Unlock()
+			return backenddb.ErrClosed
+		}
+		newSnap.DetachForegroundRead()
+	}
+	m.txnCommitMu.Unlock()
+
+	type refreshedView struct {
+		view        *CollectionReadView
+		meta        CollectionMeta
+		incarnation uint64
+	}
+	rebuilt := make(map[string]refreshedView, len(tx.collections))
+	cleanupRebuilt := func() {
+		for _, rv := range rebuilt {
+			if rv.view != nil {
+				_ = rv.view.Close()
+			}
+		}
+		if newNativeCapture != nil {
+			_ = newNativeCapture.Close()
+		}
+		if newSnap != nil {
+			_ = newSnap.Close()
+		}
+	}
+
+	for name, st := range tx.collections {
+		var (
+			view        *CollectionReadView
+			meta        CollectionMeta
+			incarnation = st.nativeIncarnation
+			err         error
+		)
+		if m.nativeJSON != nil {
+			view, err = st.col.openNativeReadViewFromCapture(newNativeCapture)
+			if err != nil && !errors.Is(err, tree.ErrKeyNotFound) {
+				cleanupRebuilt()
+				return err
+			}
+			if errors.Is(err, tree.ErrKeyNotFound) {
+				view = nil
+			} else if view != nil && view.nativeRead != nil && view.nativeRead.collection != nil {
+				if !st.hasWrites && !tx.hasRowLockOnCollectionLocked(name) {
+					incarnation = view.nativeRead.collection.incarnation
+				}
+			}
+		} else {
+			catalog, catErr := st.col.catalogForSnapshot(newSnap)
+			if catErr != nil {
+				cleanupRebuilt()
+				return catErr
+			}
+			if catalog != nil {
+				view = newCollectionReadViewAtSnapshot(st.col, newSnap, catalog, false, mappedresource.ScopeCollectionReadView)
+			}
+		}
+		if view != nil {
+			meta, err = view.Meta()
+			if err != nil {
+				_ = view.Close()
+				cleanupRebuilt()
+				return err
+			}
+		} else {
+			meta = st.col.Meta()
+		}
+		rebuilt[name] = refreshedView{
+			view:        view,
+			meta:        meta,
+			incarnation: incarnation,
+		}
+	}
+
+	var closeErr error
+	for name, st := range tx.collections {
+		if st.view != nil {
+			closeErr = errors.Join(closeErr, st.view.Close())
+		}
+		rv := rebuilt[name]
+		st.view = rv.view
+		st.meta = rv.meta
+		st.nativeIncarnation = rv.incarnation
+
+		// Prune cached baselines for keys that are neither currently staged for
+		// write nor protected by a row lock held by this transaction, so future
+		// writes to those keys capture fresh baselines from the refreshed view.
+		for docKey := range st.snapExisted {
+			if st.writes != nil {
+				if _, written := st.writes[docKey]; written {
+					continue
+				}
+			}
+			if tx.rowLocks != nil {
+				if _, locked := tx.rowLocks[txnKeyID{collection: name, docID: docKey}]; locked {
+					continue
+				}
+			}
+			if tx.opts.TrackReadSet && st.reads != nil {
+				if _, tracked := st.reads[docKey]; tracked {
+					continue
+				}
+			}
+			delete(st.snapExisted, docKey)
+			delete(st.snapDocCache, docKey)
+			delete(st.snapBaseSeq, docKey)
+		}
+	}
+	if tx.nativeCapture != nil {
+		closeErr = errors.Join(closeErr, tx.nativeCapture.Close())
+	}
+	if tx.snap != nil {
+		closeErr = errors.Join(closeErr, tx.snap.Close())
+	}
+	tx.nativeCapture = newNativeCapture
+	tx.snap = newSnap
+	tx.startSeq = newSeq
+	return closeErr
+}
+
+func (tx *Transaction) hasRowLockOnCollectionLocked(colName string) bool {
+	for k := range tx.rowLocks {
+		if k.collection == colName {
+			return true
+		}
+	}
+	return false
 }
 
 // Meta returns the captured CollectionMeta for collectionName within the
@@ -1111,6 +1320,7 @@ func (tx *Transaction) closeLocked(commitMuHeld bool) error {
 		st.reads = nil
 		st.snapExisted = nil
 		st.snapDocCache = nil
+		st.snapBaseSeq = nil
 	}
 	tx.collections = nil
 	tx.savepoints = nil
@@ -1349,8 +1559,10 @@ func (tx *Transaction) captureSnapshotBaselineLocked(st *txnCollectionState, id 
 	if st.snapExisted == nil {
 		st.snapExisted = make(map[string]bool, 4)
 		st.snapDocCache = make(map[string][]byte, 4)
+		st.snapBaseSeq = make(map[string]uint64, 4)
 	}
 	st.snapExisted[key] = found
+	st.snapBaseSeq[key] = tx.startSeq
 	if found {
 		st.snapDocCache[key] = cloneTxnDocumentBytes(doc)
 	} else {
@@ -1398,11 +1610,17 @@ func (tx *Transaction) hasAnyReadsLocked() bool {
 
 func (tx *Transaction) checkKeyVersionConflictLocked(colName, docKey string) bool {
 	m := tx.manager
-	if m.txnEvictedSeq > tx.startSeq {
+	baseSeq := tx.startSeq
+	if st := tx.collections[colName]; st != nil && st.snapBaseSeq != nil {
+		if ks, ok := st.snapBaseSeq[docKey]; ok {
+			baseSeq = ks
+		}
+	}
+	if m.txnEvictedSeq > baseSeq {
 		return true
 	}
 	if m.txnKeyVer != nil {
-		if ver, ok := m.txnKeyVer[txnKeyID{collection: colName, docID: docKey}]; ok && ver > tx.startSeq {
+		if ver, ok := m.txnKeyVer[txnKeyID{collection: colName, docID: docKey}]; ok && ver > baseSeq {
 			return true
 		}
 	}

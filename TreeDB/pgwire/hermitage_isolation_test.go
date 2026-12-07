@@ -426,11 +426,361 @@ func TestPGWire_HermitageIsolationMatrix(t *testing.T) {
 				}
 				_ = hermitageExec(c1, `ROLLBACK`)
 
-				for _, level := range []string{"SERIALIZABLE", "READ COMMITTED", "READ UNCOMMITTED"} {
+				for _, level := range []string{"SERIALIZABLE", "READ UNCOMMITTED"} {
 					err := hermitageExec(c1, fmt.Sprintf("BEGIN ISOLATION LEVEL %s", level))
 					if err == nil || err.Code != "0A000" {
 						t.Fatalf("BEGIN ISOLATION LEVEL %s: got %v, want fail-closed 0A000", level, err)
 					}
+				}
+			})
+		})
+	}
+}
+
+// TestPGWire_HermitageReadCommitted verifies READ COMMITTED statement-level
+// snapshot isolation over live pgwire sessions for both JSON and native row
+// tables (snissn/gomap#6797).
+func TestPGWire_HermitageReadCommitted(t *testing.T) {
+	for _, spec := range []struct {
+		name    string
+		ddl     string
+		seedSQL string
+		insert3 string
+		insert4 string
+	}{
+		{
+			name:    "json",
+			ddl:     `CREATE TABLE hermitage_rc WITH (document_format = 'json')`,
+			seedSQL: `INSERT INTO hermitage_rc (_id, id, v) VALUES ('1', '1', 10), ('2', '2', 20)`,
+			insert3: `INSERT INTO hermitage_rc (_id, id, v) VALUES ('3', '3', 10)`,
+			insert4: `INSERT INTO hermitage_rc (_id, id, v) VALUES ('4', '4', 40)`,
+		},
+		{
+			name:    "row",
+			ddl:     `CREATE TABLE hermitage_rc (id TEXT PRIMARY KEY, v INT) ENGINE = row`,
+			seedSQL: `INSERT INTO hermitage_rc (id, v) VALUES ('1', 10), ('2', 20)`,
+			insert3: `INSERT INTO hermitage_rc (id, v) VALUES ('3', 10)`,
+			insert4: `INSERT INTO hermitage_rc (id, v) VALUES ('4', 40)`,
+		},
+	} {
+		t.Run(spec.name, func(t *testing.T) {
+			var env *testEnv
+			if spec.name == "row" {
+				env = startNativeTestServer(t, Config{})
+			} else {
+				env = startTestServer(t, Config{})
+			}
+			c1 := dialPG(t, "tcp", env.addr, false)
+			defer c1.close()
+			c2 := dialPG(t, "tcp", env.addr, false)
+			defer c2.close()
+
+			if err := hermitageExec(c1, spec.ddl); err != nil {
+				t.Fatalf("CREATE TABLE (%s): %v", spec.name, err)
+			}
+			reset := func(t *testing.T) {
+				t.Helper()
+				_ = hermitageExec(c1, `ROLLBACK`)
+				_ = hermitageExec(c2, `ROLLBACK`)
+				if err := hermitageExec(c1, `DELETE FROM hermitage_rc`); err != nil {
+					t.Fatalf("DELETE reset: %v", err)
+				}
+				if err := hermitageExec(c1, spec.seedSQL); err != nil {
+					t.Fatalf("seed: %v", err)
+				}
+			}
+
+			t.Run("ShowTransactionIsolation_And_SetTransaction", func(t *testing.T) {
+				reset(t)
+				iso, err := hermitageScalar(t, c1, `SHOW transaction_isolation`)
+				if err != nil || iso != "repeatable read" {
+					t.Fatalf("default SHOW transaction_isolation = %q, %v (want repeatable read)", iso, err)
+				}
+				if err := hermitageExec(c1, `BEGIN ISOLATION LEVEL READ COMMITTED`); err != nil {
+					t.Fatalf("BEGIN READ COMMITTED: %v", err)
+				}
+				iso, err = hermitageScalar(t, c1, `SHOW transaction_isolation`)
+				if err != nil || iso != "read committed" {
+					t.Fatalf("in-tx SHOW transaction_isolation = %q, %v (want read committed)", iso, err)
+				}
+				if err := hermitageExec(c1, `COMMIT`); err != nil {
+					t.Fatalf("COMMIT: %v", err)
+				}
+				iso, err = hermitageScalar(t, c1, `SHOW transaction_isolation`)
+				if err != nil || iso != "repeatable read" {
+					t.Fatalf("post-commit SHOW transaction_isolation = %q, %v (want repeatable read)", iso, err)
+				}
+
+				// SET TRANSACTION ISOLATION LEVEL READ COMMITTED before first query.
+				if err := hermitageExec(c1, `BEGIN`); err != nil {
+					t.Fatalf("BEGIN: %v", err)
+				}
+				if err := hermitageExec(c1, `SET TRANSACTION ISOLATION LEVEL READ COMMITTED`); err != nil {
+					t.Fatalf("SET TRANSACTION READ COMMITTED: %v", err)
+				}
+				iso, err = hermitageScalar(t, c1, `SHOW transaction_isolation`)
+				if err != nil || iso != "read committed" {
+					t.Fatalf("after SET TRANSACTION SHOW transaction_isolation = %q, %v (want read committed)", iso, err)
+				}
+				vBefore, err := hermitageScalar(t, c1, `SELECT v FROM hermitage_rc WHERE id = '1'`)
+				if err != nil || vBefore != "10" {
+					t.Fatalf("c1 SELECT before = %q, %v (want 10)", vBefore, err)
+				}
+				if err := hermitageExec(c2, `UPDATE hermitage_rc SET v = 77 WHERE id = '1'`); err != nil {
+					t.Fatalf("c2 UPDATE: %v", err)
+				}
+				vAfter, err := hermitageScalar(t, c1, `SELECT v FROM hermitage_rc WHERE id = '1'`)
+				if err != nil || vAfter != "77" {
+					t.Fatalf("c1 SELECT after SET TRANSACTION READ COMMITTED = %q, %v (want 77)", vAfter, err)
+				}
+				if err := hermitageExec(c1, `COMMIT`); err != nil {
+					t.Fatalf("COMMIT: %v", err)
+				}
+			})
+
+			t.Run("G0_DirtyWrite", func(t *testing.T) {
+				reset(t)
+				if err := hermitageExec(c1, `BEGIN ISOLATION LEVEL READ COMMITTED`); err != nil {
+					t.Fatalf("c1 BEGIN: %v", err)
+				}
+				if err := hermitageExec(c2, `BEGIN ISOLATION LEVEL READ COMMITTED`); err != nil {
+					t.Fatalf("c2 BEGIN: %v", err)
+				}
+				if err := hermitageExec(c1, `UPDATE hermitage_rc SET v = 11 WHERE id = '1'`); err != nil {
+					t.Fatalf("c1 UPDATE 1: %v", err)
+				}
+				if err := hermitageExec(c2, `UPDATE hermitage_rc SET v = 21 WHERE id = '1'`); err != nil && !isSerializationConflict(err) {
+					t.Fatalf("c2 UPDATE 1 unexpected err: %v", err)
+				}
+				if err := hermitageExec(c2, `UPDATE hermitage_rc SET v = 22 WHERE id = '2'`); err != nil && !isSerializationConflict(err) {
+					t.Fatalf("c2 UPDATE 2 unexpected err: %v", err)
+				}
+				ec2 := hermitageExec(c2, `COMMIT`)
+				if err := hermitageExec(c1, `UPDATE hermitage_rc SET v = 12 WHERE id = '2'`); err != nil && !isSerializationConflict(err) {
+					t.Fatalf("c1 UPDATE 2 unexpected err: %v", err)
+				}
+				ec1 := hermitageExec(c1, `COMMIT`)
+				if ec1 == nil && ec2 == nil {
+					t.Fatalf("G0 Dirty Write: both conflicting writers committed without conflict")
+				}
+				v1, err1 := hermitageScalar(t, c1, `SELECT v FROM hermitage_rc WHERE id = '1'`)
+				v2, err2 := hermitageScalar(t, c1, `SELECT v FROM hermitage_rc WHERE id = '2'`)
+				if err1 != nil || err2 != nil {
+					t.Fatalf("verify SELECT: err1=%v err2=%v", err1, err2)
+				}
+				if (v1 == "11" && v2 == "22") || (v1 == "21" && v2 == "12") {
+					t.Fatalf("G0 Dirty Write interleaved state observed: (%s, %s)", v1, v2)
+				}
+			})
+
+			t.Run("G1a_AbortedRead", func(t *testing.T) {
+				reset(t)
+				if err := hermitageExec(c1, `BEGIN ISOLATION LEVEL READ COMMITTED`); err != nil {
+					t.Fatalf("c1 BEGIN: %v", err)
+				}
+				if err := hermitageExec(c2, `BEGIN ISOLATION LEVEL READ COMMITTED`); err != nil {
+					t.Fatalf("c2 BEGIN: %v", err)
+				}
+				if err := hermitageExec(c1, `UPDATE hermitage_rc SET v = 101 WHERE id = '1'`); err != nil {
+					t.Fatalf("c1 UPDATE: %v", err)
+				}
+				during, err := hermitageScalar(t, c2, `SELECT v FROM hermitage_rc WHERE id = '1'`)
+				if err != nil {
+					t.Fatalf("c2 SELECT during: %v", err)
+				}
+				if err := hermitageExec(c1, `ROLLBACK`); err != nil {
+					t.Fatalf("c1 ROLLBACK: %v", err)
+				}
+				after, err := hermitageScalar(t, c2, `SELECT v FROM hermitage_rc WHERE id = '1'`)
+				if err != nil {
+					t.Fatalf("c2 SELECT after: %v", err)
+				}
+				if err := hermitageExec(c2, `COMMIT`); err != nil {
+					t.Fatalf("c2 COMMIT: %v", err)
+				}
+				if during != "10" || after != "10" {
+					t.Fatalf("G1a Aborted Read observed: during=%q after=%q want \"10\"", during, after)
+				}
+			})
+
+			t.Run("G1b_IntermediateRead", func(t *testing.T) {
+				reset(t)
+				if err := hermitageExec(c1, `BEGIN ISOLATION LEVEL READ COMMITTED`); err != nil {
+					t.Fatalf("c1 BEGIN: %v", err)
+				}
+				if err := hermitageExec(c2, `BEGIN ISOLATION LEVEL READ COMMITTED`); err != nil {
+					t.Fatalf("c2 BEGIN: %v", err)
+				}
+				if err := hermitageExec(c1, `UPDATE hermitage_rc SET v = 101 WHERE id = '1'`); err != nil {
+					t.Fatalf("c1 UPDATE 1: %v", err)
+				}
+				during, err := hermitageScalar(t, c2, `SELECT v FROM hermitage_rc WHERE id = '1'`)
+				if err != nil {
+					t.Fatalf("c2 SELECT during: %v", err)
+				}
+				if err := hermitageExec(c1, `UPDATE hermitage_rc SET v = 102 WHERE id = '1'`); err != nil {
+					t.Fatalf("c1 UPDATE 2: %v", err)
+				}
+				if err := hermitageExec(c1, `COMMIT`); err != nil {
+					t.Fatalf("c1 COMMIT: %v", err)
+				}
+				afterCommit, err := hermitageScalar(t, c2, `SELECT v FROM hermitage_rc WHERE id = '1'`)
+				if err != nil {
+					t.Fatalf("c2 SELECT after commit: %v", err)
+				}
+				if err := hermitageExec(c2, `COMMIT`); err != nil {
+					t.Fatalf("c2 COMMIT: %v", err)
+				}
+				if during != "10" {
+					t.Fatalf("G1b Intermediate Read observed: during=%q want \"10\"", during)
+				}
+				if afterCommit != "102" {
+					t.Fatalf("READ COMMITTED did not observe committed value: afterCommit=%q want \"102\"", afterCommit)
+				}
+			})
+
+			t.Run("G1c_CircularInformationFlow", func(t *testing.T) {
+				reset(t)
+				if err := hermitageExec(c1, `BEGIN ISOLATION LEVEL READ COMMITTED`); err != nil {
+					t.Fatalf("c1 BEGIN: %v", err)
+				}
+				if err := hermitageExec(c2, `BEGIN ISOLATION LEVEL READ COMMITTED`); err != nil {
+					t.Fatalf("c2 BEGIN: %v", err)
+				}
+				if err := hermitageExec(c1, `UPDATE hermitage_rc SET v = 11 WHERE id = '1'`); err != nil {
+					t.Fatalf("c1 UPDATE: %v", err)
+				}
+				if err := hermitageExec(c2, `UPDATE hermitage_rc SET v = 22 WHERE id = '2'`); err != nil {
+					t.Fatalf("c2 UPDATE: %v", err)
+				}
+				c1Sees2, err := hermitageScalar(t, c1, `SELECT v FROM hermitage_rc WHERE id = '2'`)
+				if err != nil {
+					t.Fatalf("c1 SELECT 2: %v", err)
+				}
+				c2Sees1, err := hermitageScalar(t, c2, `SELECT v FROM hermitage_rc WHERE id = '1'`)
+				if err != nil {
+					t.Fatalf("c2 SELECT 1: %v", err)
+				}
+				if err := hermitageExec(c1, `COMMIT`); err != nil {
+					t.Fatalf("c1 COMMIT: %v", err)
+				}
+				if err := hermitageExec(c2, `COMMIT`); err != nil {
+					t.Fatalf("c2 COMMIT: %v", err)
+				}
+				if c1Sees2 != "20" || c2Sees1 != "10" {
+					t.Fatalf("G1c Circular Information Flow: c1Sees2=%q (want 20) c2Sees1=%q (want 10)", c1Sees2, c2Sees1)
+				}
+			})
+
+			t.Run("NonRepeatableRead_And_PhantomVisibility", func(t *testing.T) {
+				reset(t)
+				if err := hermitageExec(c1, `BEGIN ISOLATION LEVEL READ COMMITTED`); err != nil {
+					t.Fatalf("c1 BEGIN: %v", err)
+				}
+				v1Before, err := hermitageScalar(t, c1, `SELECT v FROM hermitage_rc WHERE id = '1'`)
+				if err != nil || v1Before != "10" {
+					t.Fatalf("c1 SELECT 1 before = %q, %v (want 10)", v1Before, err)
+				}
+				cntBefore, err := hermitageScalar(t, c1, `SELECT COUNT(*) FROM hermitage_rc WHERE v = 10`)
+				if err != nil || cntBefore != "1" {
+					t.Fatalf("c1 COUNT before = %q, %v (want 1)", cntBefore, err)
+				}
+
+				if err := hermitageExec(c2, `BEGIN ISOLATION LEVEL READ COMMITTED`); err != nil {
+					t.Fatalf("c2 BEGIN: %v", err)
+				}
+				if err := hermitageExec(c2, `UPDATE hermitage_rc SET v = 99 WHERE id = '1'`); err != nil {
+					t.Fatalf("c2 UPDATE: %v", err)
+				}
+				if err := hermitageExec(c2, spec.insert3); err != nil {
+					t.Fatalf("c2 INSERT 3: %v", err)
+				}
+				if err := hermitageExec(c2, `COMMIT`); err != nil {
+					t.Fatalf("c2 COMMIT: %v", err)
+				}
+
+				v1After, err := hermitageScalar(t, c1, `SELECT v FROM hermitage_rc WHERE id = '1'`)
+				if err != nil || v1After != "99" {
+					t.Fatalf("c1 SELECT 1 after commit = %q, %v (want 99)", v1After, err)
+				}
+				v3After, err := hermitageScalar(t, c1, `SELECT v FROM hermitage_rc WHERE id = '3'`)
+				if err != nil || v3After != "10" {
+					t.Fatalf("c1 SELECT phantom 3 after commit = %q, %v (want 10)", v3After, err)
+				}
+				if err := hermitageExec(c1, `COMMIT`); err != nil {
+					t.Fatalf("c1 COMMIT: %v", err)
+				}
+			})
+
+			t.Run("RYOW_And_Savepoint_Preserved_Across_Refresh", func(t *testing.T) {
+				reset(t)
+				if err := hermitageExec(c1, `BEGIN ISOLATION LEVEL READ COMMITTED`); err != nil {
+					t.Fatalf("c1 BEGIN: %v", err)
+				}
+				if err := hermitageExec(c1, `UPDATE hermitage_rc SET v = 15 WHERE id = '1'`); err != nil {
+					t.Fatalf("c1 UPDATE 1: %v", err)
+				}
+				if err := hermitageExec(c1, `SAVEPOINT sp1`); err != nil {
+					t.Fatalf("c1 SAVEPOINT: %v", err)
+				}
+				if err := hermitageExec(c1, spec.insert4); err != nil {
+					t.Fatalf("c1 INSERT 4: %v", err)
+				}
+
+				// c2 commits a change to row 2 and inserts row 3.
+				if err := hermitageExec(c2, `UPDATE hermitage_rc SET v = 29 WHERE id = '2'`); err != nil {
+					t.Fatalf("c2 UPDATE 2: %v", err)
+				}
+				if err := hermitageExec(c2, spec.insert3); err != nil {
+					t.Fatalf("c2 INSERT 3: %v", err)
+				}
+
+				// c1 sees c2's committed rows AND its own staged writes.
+				v1, err := hermitageScalar(t, c1, `SELECT v FROM hermitage_rc WHERE id = '1'`)
+				if err != nil || v1 != "15" {
+					t.Fatalf("c1 RYOW id=1 = %q, %v (want 15)", v1, err)
+				}
+				v2, err := hermitageScalar(t, c1, `SELECT v FROM hermitage_rc WHERE id = '2'`)
+				if err != nil || v2 != "29" {
+					t.Fatalf("c1 refreshed id=2 = %q, %v (want 29)", v2, err)
+				}
+				v4, err := hermitageScalar(t, c1, `SELECT v FROM hermitage_rc WHERE id = '4'`)
+				if err != nil || v4 != "40" {
+					t.Fatalf("c1 RYOW id=4 = %q, %v (want 40)", v4, err)
+				}
+
+				// ROLLBACK TO SAVEPOINT drops row 4 but keeps row 1 and still sees row 2 & 3.
+				if err := hermitageExec(c1, `ROLLBACK TO SAVEPOINT sp1`); err != nil {
+					t.Fatalf("c1 ROLLBACK TO SAVEPOINT: %v", err)
+				}
+				cnt, err := hermitageScalar(t, c1, `SELECT COUNT(*) FROM hermitage_rc`)
+				if err != nil || cnt != "3" {
+					t.Fatalf("c1 COUNT after rollback to sp1 = %q, %v (want 3)", cnt, err)
+				}
+				if err := hermitageExec(c1, `COMMIT`); err != nil {
+					t.Fatalf("c1 COMMIT: %v", err)
+				}
+			})
+
+			t.Run("WriteWriteConflict_Detected_After_Refresh", func(t *testing.T) {
+				reset(t)
+				if err := hermitageExec(c1, `BEGIN ISOLATION LEVEL READ COMMITTED`); err != nil {
+					t.Fatalf("c1 BEGIN: %v", err)
+				}
+				if err := hermitageExec(c1, `UPDATE hermitage_rc SET v = 111 WHERE id = '1'`); err != nil {
+					t.Fatalf("c1 UPDATE 1: %v", err)
+				}
+				if err := hermitageExec(c2, `UPDATE hermitage_rc SET v = 222 WHERE id = '1'`); err != nil {
+					t.Fatalf("c2 UPDATE 1: %v", err)
+				}
+				// Trigger a refresh via a SELECT in c1, then commit.
+				v1, err := hermitageScalar(t, c1, `SELECT v FROM hermitage_rc WHERE id = '1'`)
+				if err != nil || v1 != "111" {
+					t.Fatalf("c1 RYOW id=1 = %q, %v (want 111)", v1, err)
+				}
+				ec1 := hermitageExec(c1, `COMMIT`)
+				if !isSerializationConflict(ec1) {
+					t.Fatalf("expected 40001 write-write conflict on c1 COMMIT, got %v", ec1)
 				}
 			})
 		})
