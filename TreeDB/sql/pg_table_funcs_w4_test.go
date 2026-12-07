@@ -168,12 +168,19 @@ func TestPGTableFuncsW4_Lateral(t *testing.T) {
 		t.Fatalf("leading lateral: got %v want %v", got, want)
 	}
 
+	got = w4Strings(t, db, `SELECT u.x FROM w4t a, LATERAL pg_catalog.unnest(ARRAY[1]) AS u(x) ORDER BY a.id`)
+	if want := []string{"1", "1"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("lateral schema-qualified: got %v want %v", got, want)
+	}
+
 	// Correlated references fail closed.
 	for _, q := range []string{
 		`SELECT * FROM w4t a, LATERAL (SELECT a.v AS k) s`,
 		`SELECT * FROM w4t a CROSS JOIN LATERAL (SELECT 1 AS k WHERE a.id = 1) s`,
 		`SELECT * FROM w4t a, LATERAL unnest(ARRAY[a.v]) AS u(x)`,
 		`SELECT * FROM w4t a, LATERAL unnest((SELECT ARRAY[a.v])) AS u(x)`,
+		`SELECT * FROM w4t a, unnest((SELECT ARRAY[a.v])) AS u(x)`,
+		`SELECT * FROM w4t a, LATERAL pg_catalog.unnest(ARRAY[a.v]) AS u(x)`,
 		`SELECT * FROM w4t a, LATERAL (SELECT v AS k) s`,
 		`SELECT * FROM w4t a, LATERAL (SELECT (SELECT a.v) AS k) s`,
 		`SELECT * FROM w4t a, LATERAL (SELECT 1 AS k LIMIT a.id) s`,

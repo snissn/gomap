@@ -826,8 +826,16 @@ func (p *parser) acceptLateral() bool {
 	}
 	saved := *p
 	p.advance()
-	ok := p.cur.Kind == TokLParen ||
-		((p.cur.Kind == TokIdent || p.cur.Kind == TokUnnest) && p.peekToken().Kind == TokLParen)
+	ok := p.cur.Kind == TokLParen
+	if !ok && (p.cur.Kind == TokIdent || p.cur.Kind == TokUnnest) {
+		if p.peekToken().Kind == TokDot { // schema.func(
+			p.advance()
+			p.advance()
+			ok = (p.cur.Kind == TokIdent || p.cur.Kind == TokUnnest) && p.peekToken().Kind == TokLParen
+		} else {
+			ok = p.peekToken().Kind == TokLParen
+		}
+	}
 	if !ok {
 		*p = saved
 	}

@@ -102,7 +102,7 @@ func (ec *extendedExecCtx) evalPGTableFunc(tf *TableFunc, alias string, colAlias
 
 // lateralLeftScope builds the outerScope visible to a LATERAL item attached
 // by join j: the enclosing outer scope plus every FROM source to its left.
-func (ec *extendedExecCtx) lateralLeftScope(stmt *SelectStmt, j *JoinClause, outer *outerScope) *outerScope {
+func (ec *extendedExecCtx) lateralLeftScope(stmt *SelectStmt, j *JoinClause, outer *outerScope, leftCols []string) *outerScope {
 	left := &outerScope{aliases: map[string]bool{}, columns: map[string]bool{}}
 	if outer != nil {
 		for k := range outer.aliases {
@@ -111,6 +111,9 @@ func (ec *extendedExecCtx) lateralLeftScope(stmt *SelectStmt, j *JoinClause, out
 		for k := range outer.columns {
 			left.columns[k] = true
 		}
+	}
+	for _, c := range leftCols {
+		left.columns[c] = true
 	}
 	refs := []TableRef{stmt.From}
 	for _, prev := range append([]*JoinClause{stmt.Join}, stmt.ExtraJoins...) {
@@ -137,15 +140,15 @@ func (ec *extendedExecCtx) lateralLeftScope(stmt *SelectStmt, j *JoinClause, out
 // lateralCheckJoin fails closed (ErrUnsupportedSQL) when the LATERAL item of
 // join j references any source to its left. Only non-correlated LATERAL is
 // supported.
-func (ec *extendedExecCtx) lateralCheckJoin(stmt *SelectStmt, j *JoinClause, outer *outerScope) error {
-	left := ec.lateralLeftScope(stmt, j, outer)
+func (ec *extendedExecCtx) lateralCheckJoin(stmt *SelectStmt, j *JoinClause, outer *outerScope, leftCols []string) error {
+	left := ec.lateralLeftScope(stmt, j, outer, leftCols)
 	correlated := false
 	switch {
 	case j.Subquery != nil:
 		sub := j.Subquery
-		a, c := collectInnerScope(sub, ec.mgr, ec.ctes)
-		if c == nil {
-			c = map[string]bool{}
+		a, c, err := ec.resolveInnerScope(sub, left, ec.ctes)
+		if err != nil {
+			return err
 		}
 		correlated = selectRefsOuter(sub, left, a, c, ec.mgr, ec.ctes) ||
 			exprRefsOuter(sub.Limit, left, a, c, ec.mgr, ec.ctes) ||
@@ -168,7 +171,11 @@ func tableFuncColumnNames(tf *TableFunc, alias string, colAliases []string) []st
 	switch tf.Name {
 	case "PG_INPUT_ERROR_INFO":
 		cols := []string{"message", "detail", "hint", "sql_error_code"}
-		copy(cols, colAliases)
+		for i, a := range colAliases {
+			if i < len(cols) && a != "" {
+				cols[i] = a
+			}
+		}
 		return cols
 	case "UNNEST":
 		cols := []string{tableFuncOutputColName(tf, alias, colAliases)}

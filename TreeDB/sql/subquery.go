@@ -553,8 +553,8 @@ func (ec *extendedExecCtx) evalSelect(stmt *SelectStmt, outer *outerScope) (*mem
 		}
 		var rightTbl *memTable
 		var jErr error
-		if j.Lateral {
-			if jErr = ec.lateralCheckJoin(stmt, j, outer); jErr != nil {
+		if j.Lateral || j.TableFunc != nil {
+			if jErr = ec.lateralCheckJoin(stmt, j, outer, src.columns); jErr != nil {
 				return jErr
 			}
 		}
