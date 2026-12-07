@@ -3897,6 +3897,30 @@ func (m *CollectionManager) CheckpointStorage() error {
 	return m.db.Checkpoint()
 }
 
+// SealLegacyDurableWrite completes an ordinary write on a classic backend
+// configured for durable acknowledgements without a command WAL. The caller
+// has already applied the write. Command-WAL and relaxed owners satisfy their
+// ordinary acknowledgement contract in the mutation itself.
+func (m *CollectionManager) SealLegacyDurableWrite() error {
+	if m == nil {
+		return backenddb.ErrClosed
+	}
+	if m.initializationError != nil {
+		return m.initializationError
+	}
+	if m.nativeJSON != nil {
+		return nil
+	}
+	if m.db == nil {
+		return backenddb.ErrClosed
+	}
+	if m.db.CommandWALEnabled() || m.db.DurabilityMode() != backenddb.DurabilityDurable {
+		return nil
+	}
+	_, err := m.syncCollectionStorageBoundary()
+	return err
+}
+
 // CanShareStandaloneJournalBoundary reports a scheduling snapshot for this
 // manager's constructor-fixed native backend and its original public completion
 // owner. It performs no activation, publication or I/O. False preserves the

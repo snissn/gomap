@@ -233,10 +233,19 @@ func (c *connHandler) handleCopy(ctx context.Context, sqlStr string, extended bo
 	meta := col.Meta()
 	schema := meta.Options.RowSchema
 
+	var count int64
 	if schema != nil {
-		return c.handleCopyRowSchema(ctx, col, schema, spec, extended)
+		count, err = c.handleCopyRowSchema(ctx, col, schema, spec, extended)
+	} else {
+		count, err = c.handleCopyDocument(ctx, col, spec, extended)
 	}
-	return c.handleCopyDocument(ctx, col, spec, extended)
+	if err != nil || count == 0 {
+		return count, err
+	}
+	if err := c.srv.mgr.SealLegacyDurableWrite(); err != nil {
+		return 0, MapError(&collections.CommitAmbiguousError{Operation: "COPY", Err: err})
+	}
+	return count, nil
 }
 
 type rowCopyMapping struct {

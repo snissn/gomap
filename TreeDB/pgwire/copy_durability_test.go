@@ -2,6 +2,7 @@ package pgwire
 
 import (
 	"errors"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -17,6 +18,7 @@ func TestPGWire_DocumentCopyRootAcknowledgement(t *testing.T) {
 		mode backenddb.DurabilityMode
 	}{
 		{"durable", backenddb.DurabilityDurable},
+		{"durable_row_extended", backenddb.DurabilityDurable},
 		{"durable_seal_error", backenddb.DurabilityDurable},
 		{"relaxed", backenddb.DurabilityWALOnRelaxed},
 	} {
@@ -50,7 +52,16 @@ func TestPGWire_DocumentCopyRootAcknowledgement(t *testing.T) {
 			if err := c.nc.SetDeadline(time.Now().Add(10 * time.Second)); err != nil {
 				t.Fatal(err)
 			}
-			if res := c.simpleQuery("CREATE TABLE copy_durable ENGINE = document"); res.err != nil {
+			ddl := "CREATE TABLE copy_durable ENGINE = document"
+			copySQL := "COPY copy_durable (_id, name) FROM STDIN (FORMAT text)"
+			data := "k1\talice\n"
+			extended := tc.name == "durable_row_extended"
+			if extended {
+				ddl = "CREATE TABLE copy_durable (id bigint NOT NULL PRIMARY KEY, name text NULL) ENGINE = row"
+				copySQL = "COPY copy_durable FROM STDIN (FORMAT text)"
+				data = "1\talice\n"
+			}
+			if res := c.simpleQuery(ddl); res.err != nil {
 				t.Fatal(res.err)
 			}
 			// Finish all DDL before observing the physical seal of the only
@@ -82,14 +93,23 @@ func TestPGWire_DocumentCopyRootAcknowledgement(t *testing.T) {
 			})
 			defer restore()
 			defer close(allowSeal)
-			if err := c.writeMsg(msgQuery, []byte("COPY copy_durable (_id, name) FROM STDIN (FORMAT text)\x00")); err != nil {
-				t.Fatal(err)
-			}
-			if err := c.w.Flush(); err != nil {
-				t.Fatal(err)
+			if extended {
+				c.writeParse("copy_rows", copySQL, nil)
+				c.writeBind("", "copy_rows", nil, nil, nil)
+				c.writeExecute("", 0)
+				c.writeSync()
+				expectMsg(t, c, respParseComplete)
+				expectMsg(t, c, respBindComplete)
+			} else {
+				if err := c.writeMsg(msgQuery, append([]byte(copySQL), 0)); err != nil {
+					t.Fatal(err)
+				}
+				if err := c.w.Flush(); err != nil {
+					t.Fatal(err)
+				}
 			}
 			expectMsg(t, c, respCopyInResponse)
-			if err := c.writeMsg(msgCopyData, []byte("k1\talice\n")); err != nil {
+			if err := c.writeMsg(msgCopyData, []byte(data)); err != nil {
 				t.Fatal(err)
 			}
 			if err := c.writeMsg(msgCopyDone, nil); err != nil {
@@ -99,7 +119,14 @@ func TestPGWire_DocumentCopyRootAcknowledgement(t *testing.T) {
 				t.Fatal(err)
 			}
 			if tc.name == "durable_seal_error" {
-				expectMsg(t, c, respError)
+				typ, payload, err := c.readMsg()
+				if err != nil || typ != respError {
+					t.Fatalf("after failed root seal: got %q (%v), want ErrorResponse", typ, err)
+				}
+				pgErr := parseErrorPayload(payload)
+				if pgErr.Code != SQLStateInternalError || !strings.Contains(pgErr.Message, "commit outcome ambiguous") || !strings.Contains(pgErr.Message, sealErr.Error()) {
+					t.Fatalf("expected ambiguous COPY error with physical seal cause, got %v", pgErr)
+				}
 				if !attempted.Load() {
 					t.Fatal("COPY failed before the injected physical seal error")
 				}
@@ -109,6 +136,9 @@ func TestPGWire_DocumentCopyRootAcknowledgement(t *testing.T) {
 			expectCommandComplete(t, c, "COPY 1")
 			if got, want := sealed.Load(), tc.mode == backenddb.DurabilityDurable; got != want {
 				t.Fatalf("at CommandComplete: physical root sealed = %v, want %v", got, want)
+			}
+			if extended {
+				c.writeSync()
 			}
 			expectReady(t, c, 'I')
 			if tc.mode == backenddb.DurabilityDurable {
