@@ -528,9 +528,9 @@ type Collection struct {
 	vectorPreparedSearchWaits            uint64
 	vectorPreparedSearchBuilds           uint64
 
-	vectorBufferedSearchMu            sync.Mutex
+	vectorBufferedSearchMu            sync.RWMutex
 	vectorBufferedSearch              map[collectionVectorIndexPreparedSearchCacheSlot]*collectionVectorIndexPreparedSearchCacheEntry
-	vectorBufferedSearchHits          uint64
+	vectorBufferedSearchHits          atomic.Uint64
 	vectorBufferedSearchMisses        uint64
 	vectorBufferedSearchWaits         uint64
 	vectorBufferedSearchBuilds        uint64
