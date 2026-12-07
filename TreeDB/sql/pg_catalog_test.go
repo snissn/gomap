@@ -152,4 +152,35 @@ func TestSQLPGCatalogAndInformationSchemaViews(t *testing.T) {
 	if err := tx.QueryRow(`SELECT typname FROM pg_catalog.pg_type WHERE oid = 25`).Scan(&txType); err != nil || txType != "text" {
 		t.Fatalf("in-tx pg_type(25) = (%q, %v), want ('text', nil)", txType, err)
 	}
+	_ = tx.Rollback()
+
+	// 8. Regression checks for Codex P2 findings:
+	// (a) pg_index JOIN pg_class on indexrelid = oid resolves primary-key index relation.
+	var pkeyName string
+	if err := db.QueryRow(`
+		SELECT c.relname
+		FROM pg_catalog.pg_index i
+		JOIN pg_catalog.pg_class c ON i.indexrelid = c.oid
+		WHERE i.indisprimary = true
+	`).Scan(&pkeyName); err != nil || pkeyName != "users_pkey" {
+		t.Fatalf("pg_index JOIN pg_class pkey = (%q, %v), want ('users_pkey', nil)", pkeyName, err)
+	}
+
+	// (b) Document table with DeclaredColumns reflects declared columns instead of _id/_doc fallback.
+	if _, err := db.Exec(`CREATE TABLE doc_metrics (val DOUBLE PRECISION) ENGINE = document`); err != nil {
+		t.Fatalf("CREATE TABLE doc_metrics: %v", err)
+	}
+	var docCol string
+	if err := db.QueryRow(`SELECT column_name FROM information_schema.columns WHERE table_name = 'doc_metrics'`).Scan(&docCol); err != nil || docCol != "val" {
+		t.Fatalf("doc_metrics declared column = (%q, %v), want ('val', nil)", docCol, err)
+	}
+
+	// (c) Underscore-prefixed user tables (e.g. _users) are NOT hidden from catalogs.
+	if _, err := db.Exec(`CREATE TABLE _users (id BIGINT NOT NULL PRIMARY KEY) ENGINE = row`); err != nil {
+		t.Fatalf("CREATE TABLE _users: %v", err)
+	}
+	var underscoreRel string
+	if err := db.QueryRow(`SELECT relname FROM pg_catalog.pg_class WHERE relname = '_users'`).Scan(&underscoreRel); err != nil || underscoreRel != "_users" {
+		t.Fatalf("_users in pg_class = (%q, %v), want ('_users', nil)", underscoreRel, err)
+	}
 }

@@ -197,7 +197,7 @@ func listCatalogUserCollections(ctx context.Context, mgr *collections.Collection
 	}
 	names := make([]string, 0, len(metas))
 	for _, m := range metas {
-		if strings.HasPrefix(m.Name, "_") {
+		if m.Name == reservedViewsCollection || strings.HasPrefix(m.Name, "__treedb_sql_alter_") {
 			continue
 		}
 		names = append(names, m.Name)
@@ -240,6 +240,96 @@ func listCatalogViewNames(ctx context.Context, mgr *collections.CollectionManage
 	return names, nil
 }
 
+type catalogColumnInfo struct {
+	name     string
+	oid      int64
+	typlen   int64
+	notNull  bool
+	dataType string
+	udtName  string
+}
+
+func typedColumnTypeToCatalogMeta(t collections.ColumnStoreValueType) (oid int64, typlen int64, dataType, udtName string) {
+	switch t {
+	case collections.ColumnStoreValueInt8, collections.ColumnStoreValueInt16:
+		return 21, 2, "smallint", "int2"
+	case collections.ColumnStoreValueInt32:
+		return 23, 4, "integer", "int4"
+	case collections.ColumnStoreValueInt64, collections.ColumnStoreValueUint8, collections.ColumnStoreValueUint16:
+		return 20, 8, "bigint", "int8"
+	case collections.ColumnStoreValueFloat32:
+		return 700, 4, "real", "float4"
+	case collections.ColumnStoreValueDouble:
+		return 701, 8, "double precision", "float8"
+	case collections.ColumnStoreValueBool:
+		return 16, 1, "boolean", "bool"
+	case collections.ColumnStoreValueString:
+		return 25, -1, "text", "text"
+	default:
+		return 25, -1, "text", "text"
+	}
+}
+
+func catalogColumnsForMeta(meta collections.CollectionMeta) []catalogColumnInfo {
+	if meta.Options.RowSchema != nil && len(meta.Options.RowSchema.Columns) > 0 {
+		out := make([]catalogColumnInfo, 0, len(meta.Options.RowSchema.Columns))
+		for _, sc := range meta.Options.RowSchema.Columns {
+			oid, typlen, dataType, udtName := rowColTypeToCatalogMeta(sc.Type)
+			out = append(out, catalogColumnInfo{
+				name:     sc.Name,
+				oid:      oid,
+				typlen:   typlen,
+				notNull:  !sc.Nullable || sc.PrimaryKey,
+				dataType: dataType,
+				udtName:  udtName,
+			})
+		}
+		return out
+	}
+	if meta.Options.DeclaredColumns != nil && len(*meta.Options.DeclaredColumns) > 0 {
+		typedByName := make(map[string]collections.ColumnStoreColumn)
+		if meta.Options.ColumnStore != nil {
+			for _, tc := range meta.Options.ColumnStore.Columns {
+				typedByName[tc.Name] = tc
+				if tc.Path != "" {
+					typedByName[tc.Path] = tc
+				}
+			}
+		}
+		if meta.Options.ColumnSidecars != nil {
+			for _, tc := range meta.Options.ColumnSidecars.Columns {
+				typedByName[tc.Name] = tc
+				if tc.Path != "" {
+					typedByName[tc.Path] = tc
+				}
+			}
+		}
+		declared := *meta.Options.DeclaredColumns
+		out := make([]catalogColumnInfo, 0, len(declared))
+		for _, name := range declared {
+			oid, typlen, dataType, udtName := int64(25), int64(-1), "text", "text"
+			notNull := name == "_id"
+			if tc, ok := typedByName[name]; ok {
+				oid, typlen, dataType, udtName = typedColumnTypeToCatalogMeta(tc.ValueType)
+				notNull = notNull || !tc.Nullable
+			}
+			out = append(out, catalogColumnInfo{
+				name:     name,
+				oid:      oid,
+				typlen:   typlen,
+				notNull:  notNull,
+				dataType: dataType,
+				udtName:  udtName,
+			})
+		}
+		return out
+	}
+	return []catalogColumnInfo{
+		{name: "_id", oid: 25, typlen: -1, notNull: true, dataType: "text", udtName: "text"},
+		{name: "_doc", oid: 3802, typlen: -1, notNull: false, dataType: "jsonb", udtName: "jsonb"},
+	}
+}
+
 func buildPGClassTable(ctx context.Context, mgr *collections.CollectionManager) (*memTable, error) {
 	tbl := newMemTable([]string{
 		"oid", "relname", "relnamespace", "relkind", "relpersistence",
@@ -251,19 +341,17 @@ func buildPGClassTable(ctx context.Context, mgr *collections.CollectionManager) 
 	}
 	for _, col := range cols {
 		meta := col.Meta()
-		natts := int64(2) // _id, _doc for schemaless document collections
-		if meta.Options.RowSchema != nil && len(meta.Options.RowSchema.Columns) > 0 {
-			natts = int64(len(meta.Options.RowSchema.Columns))
-		}
-		hasIdx := len(meta.Indexes) > 0 || len(meta.TextIndexes) > 0 || len(meta.VectorIndexes) > 0
+		catCols := catalogColumnsForMeta(meta)
+		hasPK := false
 		if meta.Options.RowSchema != nil {
 			for _, c := range meta.Options.RowSchema.Columns {
 				if c.PrimaryKey {
-					hasIdx = true
+					hasPK = true
 					break
 				}
 			}
 		}
+		hasIdx := hasPK || len(meta.Indexes) > 0 || len(meta.TextIndexes) > 0 || len(meta.VectorIndexes) > 0
 		tbl.rows = append(tbl.rows, []query.Value{
 			query.Int64Value(stableCatalogOID("table", meta.Name)),
 			query.StringValue(meta.Name),
@@ -271,10 +359,23 @@ func buildPGClassTable(ctx context.Context, mgr *collections.CollectionManager) 
 			query.StringValue("r"),
 			query.StringValue("p"),
 			query.BoolValue(hasIdx),
-			query.Int64Value(natts),
+			query.Int64Value(int64(len(catCols))),
 			query.Float64Value(0),
 			query.Int64Value(0),
 		})
+		if hasPK {
+			tbl.rows = append(tbl.rows, []query.Value{
+				query.Int64Value(stableCatalogOID("pkey", meta.Name)),
+				query.StringValue(meta.Name + "_pkey"),
+				query.Int64Value(pgNamespacePublicOID),
+				query.StringValue("i"),
+				query.StringValue("p"),
+				query.BoolValue(false),
+				query.Int64Value(1),
+				query.Float64Value(0),
+				query.Int64Value(0),
+			})
+		}
 		for _, idx := range meta.Indexes {
 			tbl.rows = append(tbl.rows, []query.Value{
 				query.Int64Value(stableCatalogOID("index", meta.Name+"."+idx.Name)),
@@ -317,43 +418,17 @@ func buildPGAttributeTable(ctx context.Context, mgr *collections.CollectionManag
 	for _, col := range cols {
 		meta := col.Meta()
 		relOID := stableCatalogOID("table", meta.Name)
-		if meta.Options.RowSchema != nil && len(meta.Options.RowSchema.Columns) > 0 {
-			for i, sc := range meta.Options.RowSchema.Columns {
-				oid, typlen, _, _ := rowColTypeToCatalogMeta(sc.Type)
-				tbl.rows = append(tbl.rows, []query.Value{
-					query.Int64Value(relOID),
-					query.StringValue(sc.Name),
-					query.Int64Value(oid),
-					query.Int64Value(typlen),
-					query.Int64Value(int64(i + 1)),
-					query.BoolValue(!sc.Nullable || sc.PrimaryKey),
-					query.BoolValue(false),
-					query.BoolValue(false),
-				})
-			}
-		} else {
-			tbl.rows = append(tbl.rows,
-				[]query.Value{
-					query.Int64Value(relOID),
-					query.StringValue("_id"),
-					query.Int64Value(25),
-					query.Int64Value(-1),
-					query.Int64Value(1),
-					query.BoolValue(true),
-					query.BoolValue(false),
-					query.BoolValue(false),
-				},
-				[]query.Value{
-					query.Int64Value(relOID),
-					query.StringValue("_doc"),
-					query.Int64Value(3802),
-					query.Int64Value(-1),
-					query.Int64Value(2),
-					query.BoolValue(false),
-					query.BoolValue(false),
-					query.BoolValue(false),
-				},
-			)
+		for i, cc := range catalogColumnsForMeta(meta) {
+			tbl.rows = append(tbl.rows, []query.Value{
+				query.Int64Value(relOID),
+				query.StringValue(cc.name),
+				query.Int64Value(cc.oid),
+				query.Int64Value(cc.typlen),
+				query.Int64Value(int64(i + 1)),
+				query.BoolValue(cc.notNull),
+				query.BoolValue(false),
+				query.BoolValue(false),
+			})
 		}
 	}
 	return tbl, nil
@@ -435,50 +510,22 @@ func buildInfoSchemaColumns(ctx context.Context, mgr *collections.CollectionMana
 	}
 	for _, col := range cols {
 		meta := col.Meta()
-		if meta.Options.RowSchema != nil && len(meta.Options.RowSchema.Columns) > 0 {
-			for i, sc := range meta.Options.RowSchema.Columns {
-				_, _, dataType, udtName := rowColTypeToCatalogMeta(sc.Type)
-				nullable := "YES"
-				if !sc.Nullable || sc.PrimaryKey {
-					nullable = "NO"
-				}
-				tbl.rows = append(tbl.rows, []query.Value{
-					query.StringValue(dbName),
-					query.StringValue("public"),
-					query.StringValue(meta.Name),
-					query.StringValue(sc.Name),
-					query.Int64Value(int64(i + 1)),
-					query.NullValue(),
-					query.StringValue(nullable),
-					query.StringValue(dataType),
-					query.StringValue(udtName),
-				})
+		for i, cc := range catalogColumnsForMeta(meta) {
+			nullable := "YES"
+			if cc.notNull {
+				nullable = "NO"
 			}
-		} else {
-			tbl.rows = append(tbl.rows,
-				[]query.Value{
-					query.StringValue(dbName),
-					query.StringValue("public"),
-					query.StringValue(meta.Name),
-					query.StringValue("_id"),
-					query.Int64Value(1),
-					query.NullValue(),
-					query.StringValue("NO"),
-					query.StringValue("text"),
-					query.StringValue("text"),
-				},
-				[]query.Value{
-					query.StringValue(dbName),
-					query.StringValue("public"),
-					query.StringValue(meta.Name),
-					query.StringValue("_doc"),
-					query.Int64Value(2),
-					query.NullValue(),
-					query.StringValue("YES"),
-					query.StringValue("jsonb"),
-					query.StringValue("jsonb"),
-				},
-			)
+			tbl.rows = append(tbl.rows, []query.Value{
+				query.StringValue(dbName),
+				query.StringValue("public"),
+				query.StringValue(meta.Name),
+				query.StringValue(cc.name),
+				query.Int64Value(int64(i + 1)),
+				query.NullValue(),
+				query.StringValue(nullable),
+				query.StringValue(cc.dataType),
+				query.StringValue(cc.udtName),
+			})
 		}
 	}
 	return tbl, nil
