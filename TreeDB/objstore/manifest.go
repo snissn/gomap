@@ -40,11 +40,29 @@ const (
 // RemoteObjectRef describes one immutable content-addressed remote segment or
 // column asset referenced by a SnapshotManifest.
 type RemoteObjectRef struct {
-	Path      string `json:"path"`
-	ObjectKey string `json:"object_key"`
-	Bytes     int64  `json:"bytes"`
-	SHA256    string `json:"sha256"`
-	ETag      string `json:"etag,omitempty"`
+	Path            string `json:"path"`
+	ObjectKey       string `json:"object_key"`
+	Bytes           int64  `json:"bytes"`
+	SHA256          string `json:"sha256"`
+	ETag            string `json:"etag,omitempty"`
+	ModTimeUnixNano int64  `json:"mod_time_unix_nano,omitempty"`
+
+	// localInfo captures the os.FileInfo observed when this ref was published
+	// in-process so same-process incremental publishes can verify os.SameFile.
+	localInfo fs.FileInfo `json:"-"`
+}
+
+func remoteObjectRefMatchesLocal(prevRef RemoteObjectRef, info fs.FileInfo) bool {
+	if info == nil || prevRef.Bytes != info.Size() {
+		return false
+	}
+	if prevRef.ModTimeUnixNano == 0 || info.ModTime().UnixNano() != prevRef.ModTimeUnixNano {
+		return false
+	}
+	if prevRef.localInfo != nil && !os.SameFile(prevRef.localInfo, info) {
+		return false
+	}
+	return true
 }
 
 // SnapshotManifest is the atomic manifest published for a quiesced TreeDB
@@ -70,6 +88,11 @@ type PublishOptions struct {
 	// BlockSize records the recommended Range block size in the manifest.
 	// Defaults to DefaultBlockSize (128 KiB).
 	BlockSize int64
+	// VerifyPriorObjects forces PublishIncrementalSnapshot to Stat each reused
+	// object key on the destination backend before skipping upload. Leave false
+	// for zero-call O(delta) reuse when the destination guarantees retention of
+	// objects referenced by prev's versioned manifest.
+	VerifyPriorObjects bool
 }
 
 // OpenOptions configures OpenRemoteSnapshot and OpenRemoteBackend.
@@ -239,12 +262,126 @@ func validateSafeRelPath(rel string) (string, error) {
 	return cleaned, nil
 }
 
+// SealedSegmentDelta describes the O(delta) diff of immutable remote segments
+// and column assets in localDir relative to a previous SnapshotManifest.
+type SealedSegmentDelta struct {
+	// UnchangedSegments are segments whose relative path and exact byte length
+	// match prev.RemoteSegments and can be reused without re-hashing or re-uploading.
+	UnchangedSegments []RemoteObjectRef
+	// NewSegments are DB-relative slash paths of newly sealed or grown .log segments.
+	NewSegments []string
+	// UnchangedColumnAssets are .tca assets whose relative path and exact byte
+	// length match prev.RemoteColumnAssets and can be reused directly.
+	UnchangedColumnAssets []RemoteObjectRef
+	// NewColumnAssets are DB-relative slash paths of newly sealed or grown .tca assets.
+	NewColumnAssets []string
+}
+
+// SealedSegmentsSince inspects localDir using filesystem metadata only (no file
+// reads or SHA-256 hashing) and partitions remote .log and .tca files into
+// unchanged entries from prev versus newly sealed/grown paths that require
+// hashing and upload.
+func SealedSegmentsSince(localDir string, prev *SnapshotManifest) (SealedSegmentDelta, error) {
+	if strings.TrimSpace(localDir) == "" {
+		return SealedSegmentDelta{}, errors.New("objstore: localDir is empty")
+	}
+	prevSegByPath := make(map[string]RemoteObjectRef)
+	prevAssetByPath := make(map[string]RemoteObjectRef)
+	if prev != nil {
+		for _, ref := range prev.RemoteSegments {
+			if isValidSHA256Hex(ref.SHA256) && ref.ObjectKey != "" {
+				prevSegByPath[ref.Path] = ref
+			}
+		}
+		for _, ref := range prev.RemoteColumnAssets {
+			if isValidSHA256Hex(ref.SHA256) && ref.ObjectKey != "" {
+				prevAssetByPath[ref.Path] = ref
+			}
+		}
+	}
+
+	var delta SealedSegmentDelta
+	err := filepath.WalkDir(localDir, func(absPath string, entry fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if absPath == localDir {
+			return nil
+		}
+		rel, err := filepath.Rel(localDir, absPath)
+		if err != nil {
+			return err
+		}
+		relSlash := filepath.ToSlash(rel)
+		base := path.Base(relSlash)
+		if entry.IsDir() {
+			if relSlash == "wal" || strings.HasPrefix(relSlash, "wal/") {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if base == "LOCK" || base == "INIT.LOCK" || base == validityMarkerFileName || strings.HasSuffix(base, ".tmp") {
+			return nil
+		}
+		if !entry.Type().IsRegular() {
+			return nil
+		}
+
+		switch {
+		case isRemoteSegmentRelPath(relSlash):
+			info, err := entry.Info()
+			if err != nil {
+				return err
+			}
+			if prevRef, ok := prevSegByPath[relSlash]; ok && remoteObjectRefMatchesLocal(prevRef, info) {
+				delta.UnchangedSegments = append(delta.UnchangedSegments, prevRef)
+			} else {
+				delta.NewSegments = append(delta.NewSegments, relSlash)
+			}
+		case isRemoteColumnAssetRelPath(relSlash):
+			info, err := entry.Info()
+			if err != nil {
+				return err
+			}
+			if prevRef, ok := prevAssetByPath[relSlash]; ok && remoteObjectRefMatchesLocal(prevRef, info) {
+				delta.UnchangedColumnAssets = append(delta.UnchangedColumnAssets, prevRef)
+			} else {
+				delta.NewColumnAssets = append(delta.NewColumnAssets, relSlash)
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return SealedSegmentDelta{}, fmt.Errorf("objstore: scan sealed segments in %q: %w", localDir, err)
+	}
+
+	sort.Slice(delta.UnchangedSegments, func(i, j int) bool { return delta.UnchangedSegments[i].Path < delta.UnchangedSegments[j].Path })
+	sort.Strings(delta.NewSegments)
+	sort.Slice(delta.UnchangedColumnAssets, func(i, j int) bool { return delta.UnchangedColumnAssets[i].Path < delta.UnchangedColumnAssets[j].Path })
+	sort.Strings(delta.NewColumnAssets)
+	return delta, nil
+}
+
 // PublishSnapshot checkpoints d (when non-nil), packages the full non-.log /
 // non-.tca metadata tree of localDir into a deterministic .tar.zst archive,
 // uploads immutable value_vlog/*.log, leaf_vlog/*.log, and column_assets/**/*.tca
 // files under content-addressed object keys with Stat+size deduplication, and
 // atomically publishes snapshots/<snapID>/manifest.json followed by manifest.json.
 func PublishSnapshot(ctx context.Context, d *treedb.DB, localDir string, backend Backend, prefix string, opts PublishOptions) (*SnapshotManifest, error) {
+	return PublishIncrementalSnapshot(ctx, d, localDir, backend, prefix, nil, opts)
+}
+
+// PublishIncrementalSnapshot runs d.Checkpoint() (when d is non-nil) and then,
+// strictly outside Checkpoint()'s critical section, diffs localDir against prev
+// so unchanged immutable .log/.tca files (matching path, byte size, mtime, and
+// in-process file identity) reuse prev's recorded SHA-256 and ObjectKey without
+// re-hashing or re-uploading. Unchecked reuse assumes the destination retains
+// all objects referenced by prev's versioned manifest; callers targeting
+// destinations that may prune referenced objects independently should pass
+// prev == nil (or PublishSnapshot) or set opts.VerifyPriorObjects = true.
+// Only newly sealed or grown segments/assets are hashed and uploaded (O(delta)),
+// followed by the new metadata archive and manifests.
+func PublishIncrementalSnapshot(ctx context.Context, d *treedb.DB, localDir string, backend Backend, prefix string, prev *SnapshotManifest, opts PublishOptions) (*SnapshotManifest, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -268,112 +405,179 @@ func PublishSnapshot(ctx context.Context, d *treedb.DB, localDir string, backend
 		blockSize = DefaultBlockSize
 	}
 
+	prevSegByPath := make(map[string]RemoteObjectRef)
+	prevAssetByPath := make(map[string]RemoteObjectRef)
+	if prev != nil && strings.TrimSpace(prev.SnapshotID) != "" {
+		// Prove destination provenance: only reuse object refs from prev when
+		// prev's versioned manifest exists at this exact backend + prefix AND
+		// its contents (SnapshotID, MetaSHA256, and matching RemoteObjectRefs)
+		// agree with prev. Fall back to normal hashing/uploading otherwise.
+		prevVersionedKey := joinPrefixKey(prefix, "snapshots", prev.SnapshotID, DefaultManifestFileName)
+		rawPrev, getErr := backend.Get(ctx, prevVersionedKey)
+		if getErr == nil {
+			var dstPrev SnapshotManifest
+			if json.Unmarshal(rawPrev, &dstPrev) == nil &&
+				dstPrev.SnapshotID == prev.SnapshotID &&
+				dstPrev.MetaSHA256 == prev.MetaSHA256 {
+				dstSegs := make(map[string]RemoteObjectRef, len(dstPrev.RemoteSegments))
+				for _, ref := range dstPrev.RemoteSegments {
+					dstSegs[ref.Path] = ref
+				}
+				dstAssets := make(map[string]RemoteObjectRef, len(dstPrev.RemoteColumnAssets))
+				for _, ref := range dstPrev.RemoteColumnAssets {
+					dstAssets[ref.Path] = ref
+				}
+				for _, ref := range prev.RemoteSegments {
+					if dstRef, ok := dstSegs[ref.Path]; ok &&
+						isValidSHA256Hex(ref.SHA256) && ref.ObjectKey != "" &&
+						dstRef.ObjectKey == ref.ObjectKey && dstRef.SHA256 == ref.SHA256 && dstRef.Bytes == ref.Bytes {
+						reused := ref
+						reused.ETag = dstRef.ETag
+						prevSegByPath[ref.Path] = reused
+					}
+				}
+				for _, ref := range prev.RemoteColumnAssets {
+					if dstRef, ok := dstAssets[ref.Path]; ok &&
+						isValidSHA256Hex(ref.SHA256) && ref.ObjectKey != "" &&
+						dstRef.ObjectKey == ref.ObjectKey && dstRef.SHA256 == ref.SHA256 && dstRef.Bytes == ref.Bytes {
+						reused := ref
+						reused.ETag = dstRef.ETag
+						prevAssetByPath[ref.Path] = reused
+					}
+				}
+			}
+		} else if !errors.Is(getErr, ErrNotFound) {
+			return nil, fmt.Errorf("objstore: verify prior snapshot %q: %w", prevVersionedKey, getErr)
+		}
+	}
+
 	type walkedFile struct {
 		relSlash string
 		absPath  string
 	}
 	var (
-		metaFiles     []walkedFile
 		segmentFiles  []walkedFile
 		colAssetFiles []walkedFile
+		metaBytes     []byte
 	)
 
-	err := filepath.WalkDir(localDir, func(absPath string, entry fs.DirEntry, walkErr error) error {
-		if walkErr != nil {
-			return walkErr
-		}
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		if absPath == localDir {
-			return nil
-		}
-		rel, err := filepath.Rel(localDir, absPath)
-		if err != nil {
-			return err
-		}
-		relSlash := filepath.ToSlash(rel)
-		base := path.Base(relSlash)
+	// Walk localDir and capture meta.tar.zst atomically. If background pruning
+	// removes a leaf_vlog/ or value_vlog/ metadata file between WalkDir and
+	// ReadFile, retry the walk + archive capture so we never publish a metadata
+	// archive missing a generation manifest referenced by index.db.
+	const maxMetaCaptureAttempts = 3
+	for attempt := 0; attempt < maxMetaCaptureAttempts; attempt++ {
+		var metaFiles []walkedFile
+		segmentFiles = nil
+		colAssetFiles = nil
 
-		if entry.IsDir() {
-			if relSlash == "wal" || strings.HasPrefix(relSlash, "wal/") {
-				return filepath.SkipDir
+		err := filepath.WalkDir(localDir, func(absPath string, entry fs.DirEntry, walkErr error) error {
+			if walkErr != nil {
+				return walkErr
+			}
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if absPath == localDir {
+				return nil
+			}
+			rel, err := filepath.Rel(localDir, absPath)
+			if err != nil {
+				return err
+			}
+			relSlash := filepath.ToSlash(rel)
+			base := path.Base(relSlash)
+
+			if entry.IsDir() {
+				if relSlash == "wal" || strings.HasPrefix(relSlash, "wal/") {
+					return filepath.SkipDir
+				}
+				return nil
+			}
+			if base == "LOCK" || base == "INIT.LOCK" || base == validityMarkerFileName || strings.HasSuffix(base, ".tmp") {
+				return nil
+			}
+			if !entry.Type().IsRegular() {
+				return nil
+			}
+
+			wf := walkedFile{relSlash: relSlash, absPath: absPath}
+			switch {
+			case isRemoteSegmentRelPath(relSlash):
+				segmentFiles = append(segmentFiles, wf)
+			case isRemoteColumnAssetRelPath(relSlash):
+				colAssetFiles = append(colAssetFiles, wf)
+			default:
+				metaFiles = append(metaFiles, wf)
 			}
 			return nil
-		}
-		if base == "LOCK" || base == "INIT.LOCK" || base == validityMarkerFileName || strings.HasSuffix(base, ".tmp") {
-			return nil
-		}
-		if !entry.Type().IsRegular() {
-			return nil
-		}
-
-		wf := walkedFile{relSlash: relSlash, absPath: absPath}
-		switch {
-		case isRemoteSegmentRelPath(relSlash):
-			segmentFiles = append(segmentFiles, wf)
-		case isRemoteColumnAssetRelPath(relSlash):
-			colAssetFiles = append(colAssetFiles, wf)
-		default:
-			metaFiles = append(metaFiles, wf)
-		}
-		return nil
-	})
-	if err != nil {
-		return nil, fmt.Errorf("objstore: walk localDir %q: %w", localDir, err)
-	}
-
-	sort.Slice(metaFiles, func(i, j int) bool { return metaFiles[i].relSlash < metaFiles[j].relSlash })
-	sort.Slice(segmentFiles, func(i, j int) bool { return segmentFiles[i].relSlash < segmentFiles[j].relSlash })
-	sort.Slice(colAssetFiles, func(i, j int) bool { return colAssetFiles[i].relSlash < colAssetFiles[j].relSlash })
-
-	// Build deterministic .tar.zst of all metadata files.
-	var metaBuf bytes.Buffer
-	zw, err := zstd.NewWriter(&metaBuf, zstd.WithEncoderLevel(zstd.SpeedDefault), zstd.WithEncoderConcurrency(1))
-	if err != nil {
-		return nil, fmt.Errorf("objstore: create zstd writer: %w", err)
-	}
-	tw := tar.NewWriter(zw)
-	for _, mf := range metaFiles {
-		if err := ctx.Err(); err != nil {
-			_ = tw.Close()
-			_ = zw.Close()
-			return nil, err
-		}
-		raw, err := os.ReadFile(mf.absPath)
+		})
 		if err != nil {
-			_ = tw.Close()
-			_ = zw.Close()
-			return nil, fmt.Errorf("objstore: read metadata file %q: %w", mf.relSlash, err)
+			return nil, fmt.Errorf("objstore: walk localDir %q: %w", localDir, err)
 		}
-		hdr := &tar.Header{
-			Typeflag: tar.TypeReg,
-			Name:     mf.relSlash,
-			Size:     int64(len(raw)),
-			Mode:     0o644,
-			ModTime:  time.Time{},
-			Format:   tar.FormatPAX,
-		}
-		if err := tw.WriteHeader(hdr); err != nil {
-			_ = tw.Close()
-			_ = zw.Close()
-			return nil, fmt.Errorf("objstore: tar header %q: %w", mf.relSlash, err)
-		}
-		if _, err := tw.Write(raw); err != nil {
-			_ = tw.Close()
-			_ = zw.Close()
-			return nil, fmt.Errorf("objstore: tar write %q: %w", mf.relSlash, err)
-		}
-	}
-	if err := tw.Close(); err != nil {
-		_ = zw.Close()
-		return nil, fmt.Errorf("objstore: close tar writer: %w", err)
-	}
-	if err := zw.Close(); err != nil {
-		return nil, fmt.Errorf("objstore: close zstd writer: %w", err)
-	}
 
-	metaBytes := metaBuf.Bytes()
+		sort.Slice(metaFiles, func(i, j int) bool { return metaFiles[i].relSlash < metaFiles[j].relSlash })
+		sort.Slice(segmentFiles, func(i, j int) bool { return segmentFiles[i].relSlash < segmentFiles[j].relSlash })
+		sort.Slice(colAssetFiles, func(i, j int) bool { return colAssetFiles[i].relSlash < colAssetFiles[j].relSlash })
+
+		// Build deterministic .tar.zst of all metadata files.
+		var metaBuf bytes.Buffer
+		zw, err := zstd.NewWriter(&metaBuf, zstd.WithEncoderLevel(zstd.SpeedDefault), zstd.WithEncoderConcurrency(1))
+		if err != nil {
+			return nil, fmt.Errorf("objstore: create zstd writer: %w", err)
+		}
+		tw := tar.NewWriter(zw)
+		retryCapture := false
+		for _, mf := range metaFiles {
+			if err := ctx.Err(); err != nil {
+				_ = tw.Close()
+				_ = zw.Close()
+				return nil, err
+			}
+			raw, err := os.ReadFile(mf.absPath)
+			if err != nil {
+				_ = tw.Close()
+				_ = zw.Close()
+				if errors.Is(err, os.ErrNotExist) &&
+					(strings.HasPrefix(mf.relSlash, "leaf_vlog/") || strings.HasPrefix(mf.relSlash, "value_vlog/")) &&
+					attempt+1 < maxMetaCaptureAttempts {
+					retryCapture = true
+					break
+				}
+				return nil, fmt.Errorf("objstore: read metadata file %q: %w", mf.relSlash, err)
+			}
+			hdr := &tar.Header{
+				Typeflag: tar.TypeReg,
+				Name:     mf.relSlash,
+				Size:     int64(len(raw)),
+				Mode:     0o644,
+				ModTime:  time.Time{},
+				Format:   tar.FormatPAX,
+			}
+			if err := tw.WriteHeader(hdr); err != nil {
+				_ = tw.Close()
+				_ = zw.Close()
+				return nil, fmt.Errorf("objstore: tar header %q: %w", mf.relSlash, err)
+			}
+			if _, err := tw.Write(raw); err != nil {
+				_ = tw.Close()
+				_ = zw.Close()
+				return nil, fmt.Errorf("objstore: tar write %q: %w", mf.relSlash, err)
+			}
+		}
+		if retryCapture {
+			continue
+		}
+		if err := tw.Close(); err != nil {
+			_ = zw.Close()
+			return nil, fmt.Errorf("objstore: close tar writer: %w", err)
+		}
+		if err := zw.Close(); err != nil {
+			return nil, fmt.Errorf("objstore: close zstd writer: %w", err)
+		}
+		metaBytes = metaBuf.Bytes()
+		break
+	}
 	metaSHA := sha256HexBytes(metaBytes)
 
 	nowUTC := time.Now().UTC()
@@ -385,15 +589,69 @@ func PublishSnapshot(ctx context.Context, d *treedb.DB, localDir string, backend
 		return nil, fmt.Errorf("objstore: invalid snapshot_id %q", snapID)
 	}
 
-	uploadImmutable := func(files []walkedFile) ([]RemoteObjectRef, error) {
+	uploadImmutable := func(files []walkedFile, prevByPath map[string]RemoteObjectRef) ([]RemoteObjectRef, error) {
 		refs := make([]RemoteObjectRef, 0, len(files))
 		for _, wf := range files {
 			if err := ctx.Err(); err != nil {
 				return nil, err
 			}
-			raw, err := os.ReadFile(wf.absPath)
+			// Stat AFTER meta.tar.zst capture so any append-only growth
+			// referenced by the captured metadata is guaranteed to be reflected
+			// in info.Size() and info.ModTime().
+			info, err := os.Stat(wf.absPath)
 			if err != nil {
-				return nil, fmt.Errorf("objstore: read remote object %q: %w", wf.relSlash, err)
+				return nil, fmt.Errorf("objstore: stat remote object %q: %w", wf.relSlash, err)
+			}
+			// O(delta) fast path: unchanged immutable segment/asset matches prev
+			// path + exact byte length + file identity -> reuse prev ref with 0
+			// file reads, 0 hashing, and (unless VerifyPriorObjects is set) 0
+			// object-key network calls.
+			if prevRef, ok := prevByPath[wf.relSlash]; ok && remoteObjectRefMatchesLocal(prevRef, info) {
+				canReuse := true
+				if opts.VerifyPriorObjects {
+					fullPrevKey := joinPrefixKey(prefix, prevRef.ObjectKey)
+					meta, statErr := backend.Stat(ctx, fullPrevKey)
+					if statErr == nil && meta.Size == prevRef.Bytes {
+						prevRef.ETag = meta.ETag
+					} else if statErr != nil && !errors.Is(statErr, ErrNotFound) {
+						return nil, fmt.Errorf("objstore: verify prior object %q: %w", fullPrevKey, statErr)
+					} else {
+						canReuse = false
+					}
+				}
+				if canReuse {
+					refs = append(refs, prevRef)
+					continue
+				}
+			}
+
+			// Read the file and verify pre/post stat consistency so we only
+			// record ModTimeUnixNano/localInfo when the stat matches the exact
+			// bytes hashed.
+			var (
+				raw       []byte
+				stableRef bool
+			)
+			for readAttempt := 0; readAttempt < 2; readAttempt++ {
+				if readAttempt > 0 {
+					info, err = os.Stat(wf.absPath)
+					if err != nil {
+						return nil, fmt.Errorf("objstore: stat remote object %q: %w", wf.relSlash, err)
+					}
+				}
+				raw, err = os.ReadFile(wf.absPath)
+				if err != nil {
+					return nil, fmt.Errorf("objstore: read remote object %q: %w", wf.relSlash, err)
+				}
+				postInfo, statPostErr := os.Stat(wf.absPath)
+				if statPostErr == nil &&
+					int64(len(raw)) == info.Size() &&
+					postInfo.Size() == info.Size() &&
+					postInfo.ModTime().Equal(info.ModTime()) &&
+					os.SameFile(info, postInfo) {
+					stableRef = true
+					break
+				}
 			}
 			sha := sha256HexBytes(raw)
 			base := path.Base(wf.relSlash)
@@ -416,22 +674,27 @@ func PublishSnapshot(ctx context.Context, d *treedb.DB, localDir string, backend
 				}
 			}
 
-			refs = append(refs, RemoteObjectRef{
+			ref := RemoteObjectRef{
 				Path:      wf.relSlash,
 				ObjectKey: objRelKey,
 				Bytes:     int64(len(raw)),
 				SHA256:    sha,
 				ETag:      etag,
-			})
+			}
+			if stableRef {
+				ref.ModTimeUnixNano = info.ModTime().UnixNano()
+				ref.localInfo = info
+			}
+			refs = append(refs, ref)
 		}
 		return refs, nil
 	}
 
-	remoteSegments, err := uploadImmutable(segmentFiles)
+	remoteSegments, err := uploadImmutable(segmentFiles, prevSegByPath)
 	if err != nil {
 		return nil, err
 	}
-	remoteColAssets, err := uploadImmutable(colAssetFiles)
+	remoteColAssets, err := uploadImmutable(colAssetFiles, prevAssetByPath)
 	if err != nil {
 		return nil, err
 	}
