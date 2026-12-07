@@ -567,7 +567,7 @@ func (p *FramePreparer) encodePayloadStreaming(enc *zstd.Encoder, records []Reco
 	}
 	p.encLimiter.buf = encDst
 	p.encLimiter.limit = rawPayloadBytes - 1
-	enc.Reset(&p.encLimiter)
+	enc.ResetContentSize(&p.encLimiter, int64(rawPayloadBytes))
 	var encodeErr error
 	for i := 0; i < len(records); i++ {
 		if _, encodeErr = enc.Write(records[i].Value); encodeErr != nil {

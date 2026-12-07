@@ -419,11 +419,12 @@ func (w *cowReadWorkspace) codecWithDictionary(shape valuelog.COWRecordShape, in
 			return nil, err
 		}
 	}
+	windowCap := valuelog.COWZSTDWindowCap(raw)
 	var sizes valuelog.COWDecoderAllocationSizes
 	if blockOnly {
 		sizes, err = valuelog.COWBlockDecoderRetentionSizes(shape.Codec, raw, input)
 	} else {
-		sizes, err = valuelog.COWBoundedDecoderRetentionSizes(raw, input, max(raw, 2048))
+		sizes, err = valuelog.COWBoundedDecoderRetentionSizes(raw, input, windowCap)
 	}
 	if err != nil {
 		owner.Close()
@@ -467,7 +468,7 @@ func (w *cowReadWorkspace) codecWithDictionary(shape valuelog.COWRecordShape, in
 		} else if w.snapshot != nil {
 			dictionaryOwner = w.snapshot
 		}
-		decoder, err = valuelog.NewCOWBoundedDecoder(shape.DictID, definition, dictionaryOwner, raw, input, max(raw, 2048), lease, bytes)
+		decoder, err = valuelog.NewCOWBoundedDecoder(shape.DictID, definition, dictionaryOwner, raw, input, windowCap, lease, bytes)
 	}
 	if err != nil {
 		lease.Close()
