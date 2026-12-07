@@ -41,6 +41,12 @@ type columnAssetRewriteOptions struct {
 	// preflight, while an error can still guarantee that no remap is published.
 	beforeRemapPublish               func([]ColumnAssetRef) error
 	releaseVectorPartitionReclaimIDs map[string]struct{}
+	// evacuateUnknownSegments permits rewriting manifest-protected refs out of
+	// segments classified as Unknown (untracked dead prefix/gap bytes) when no
+	// integrity or completeness hazard exists. This lets CompactStorage
+	// self-heal poisoned shared segments via streaming raw-byte asset copy
+	// (O(max single asset) RAM) instead of materializing all rows into memory.
+	evacuateUnknownSegments bool
 }
 
 // ColumnAssetRewriteStats summarizes mixed-segment rewrite/remap.
@@ -138,7 +144,15 @@ func (c *Collection) columnAssetRewrite(ctx context.Context, opts columnAssetRew
 		stats.Plan = columnAssetRewritePlanForDetail(stats.Plan, opts.Detailed)
 		return stats, err
 	}
-	if !plan.Complete {
+	planAcceptable := plan.Complete
+	if !planAcceptable && opts.evacuateUnknownSegments {
+		planAcceptable = plan.Refs.Uncertain == 0 &&
+			plan.Segments.Missing == 0 &&
+			plan.Segments.OutOfBoundsRefs == 0 &&
+			plan.Segments.QuarantineSegmentMismatches == 0 &&
+			plan.MappedResources.UnconvertiblePins == 0
+	}
+	if !planAcceptable {
 		stats.Plan = columnAssetRewritePlanForDetail(stats.Plan, opts.Detailed)
 		if opts.DryRun {
 			return stats, nil
@@ -161,12 +175,16 @@ func (c *Collection) columnAssetRewrite(ctx context.Context, opts columnAssetRew
 		stats.Plan = columnAssetRewritePlanForDetail(stats.Plan, opts.Detailed)
 		return stats, err
 	}
-	segments := columnAssetRewriteEligibleSegments(namespace.SegmentDir, plan, sourceMasks)
+	segments := columnAssetRewriteEligibleSegmentsWithOptions(namespace.SegmentDir, plan, sourceMasks, opts.evacuateUnknownSegments)
 	refs := columnAssetRewriteEligibleRefs(plan, sourceMasks, segments)
 	for _, entry := range segments {
 		stats.SegmentsEligible++
 		stats.BytesEligible += entry.ProtectedBytes
-		stats.BytesReclaimable += entry.ReclaimableBytes
+		reclaimable := entry.ReclaimableBytes
+		if opts.evacuateUnknownSegments && entry.Status == ColumnAssetReachabilitySegmentUnknown {
+			reclaimable += entry.UnknownBytes
+		}
+		stats.BytesReclaimable += reclaimable
 	}
 	stats.RefsEligible = len(refs)
 	var bytesToCopy int64
@@ -999,9 +1017,17 @@ func (c *Collection) buildColumnAssetRewriteSystemDeltaIteratorForMeta(baseMeta,
 }
 
 func columnAssetRewriteEligibleSegments(segmentDir string, plan ColumnAssetReachabilityPlan, sourceMasks map[ColumnAssetRef]columnAssetReachabilitySourceMask) map[uint32]ColumnAssetReachabilitySegmentEntry {
-	eligible := make(map[uint32]ColumnAssetReachabilitySegmentEntry, plan.Segments.Mixed)
+	return columnAssetRewriteEligibleSegmentsWithOptions(segmentDir, plan, sourceMasks, false)
+}
+
+func columnAssetRewriteEligibleSegmentsWithOptions(segmentDir string, plan ColumnAssetReachabilityPlan, sourceMasks map[ColumnAssetRef]columnAssetReachabilitySourceMask, evacuateUnknown bool) map[uint32]ColumnAssetReachabilitySegmentEntry {
+	capHint := plan.Segments.Mixed
+	if evacuateUnknown {
+		capHint += plan.Segments.Unknown
+	}
+	eligible := make(map[uint32]ColumnAssetReachabilitySegmentEntry, capHint)
 	for _, entry := range plan.SegmentEntries {
-		if columnAssetRewriteSegmentEligible(segmentDir, entry) {
+		if columnAssetRewriteSegmentEligibleWithOptions(segmentDir, entry, evacuateUnknown) {
 			eligible[entry.FileID] = entry
 		}
 	}
@@ -1009,11 +1035,23 @@ func columnAssetRewriteEligibleSegments(segmentDir string, plan ColumnAssetReach
 		if !columnAssetRewriteSourceMaskIsProtectedNonManifest(sourceMask) {
 			continue
 		}
-		if _, ok := eligible[ref.FileID]; !ok {
+		entry, ok := eligible[ref.FileID]
+		if !ok {
 			continue
 		}
 		if !columnAssetReachabilityRefCanContributeRange(ref, plan.Namespace) {
 			continue
+		}
+		if evacuateUnknown && entry.Status == ColumnAssetReachabilitySegmentUnknown {
+			// Copying active-manifest refs out of an Unknown segment never
+			// modifies or deletes the old segment, so durable-fallback/snapshot
+			// or prepared-search mapped-resource pins do not block evacuation;
+			// CompactStorage closes prepared caches and advances durable
+			// fallback before GC. Still block on in-flight writes/quarantine.
+			blockingMask := sourceMask & (columnAssetRewriteProtectedNonManifestSourceMask() &^ (columnAssetReachabilitySourcePinnedSnapshotMask | columnAssetReachabilitySourceMappedResourcePinMask))
+			if blockingMask == 0 {
+				continue
+			}
 		}
 		delete(eligible, ref.FileID)
 	}
@@ -1039,14 +1077,27 @@ func columnAssetRewriteEligibleRefs(plan ColumnAssetReachabilityPlan, sourceMask
 }
 
 func columnAssetRewriteSegmentEligible(segmentDir string, entry ColumnAssetReachabilitySegmentEntry) bool {
-	if entry.Status != ColumnAssetReachabilitySegmentMixed ||
-		entry.FileID == 0 ||
+	return columnAssetRewriteSegmentEligibleWithOptions(segmentDir, entry, false)
+}
+
+func columnAssetRewriteSegmentEligibleWithOptions(segmentDir string, entry ColumnAssetReachabilitySegmentEntry, evacuateUnknown bool) bool {
+	if entry.FileID == 0 ||
 		entry.Path == "" ||
 		entry.Bytes <= 0 ||
 		entry.RefCount == 0 ||
-		entry.ProtectedBytes <= 0 ||
-		entry.ReclaimableBytes <= 0 ||
-		entry.UnknownBytes != 0 {
+		entry.ProtectedBytes <= 0 {
+		return false
+	}
+	switch entry.Status {
+	case ColumnAssetReachabilitySegmentMixed:
+		if entry.ReclaimableBytes <= 0 || entry.UnknownBytes != 0 {
+			return false
+		}
+	case ColumnAssetReachabilitySegmentUnknown:
+		if !evacuateUnknown || entry.UnknownBytes <= 0 {
+			return false
+		}
+	default:
 		return false
 	}
 	cleanSegmentDir := filepath.Clean(segmentDir)

@@ -4480,10 +4480,13 @@ authority:
    `Unknown` segment that fail-closes reachability GC.
 2. When `CompactStoragePlan` observes an incomplete reachability plan with
    `Segments.Unknown > 0` where at least one `Unknown` segment still carries
-   live protected bytes on a non-native collection with live rows, it reports
-   typed-storage compaction debt and `CompactStorage` forces an isolated
-   evacuation compaction (`Force: true`) to move live parts out of the unknown
-   segment.
+   live protected bytes on a non-native collection with live rows (and no
+   integrity/completeness hazards such as uncertain refs, missing segments,
+   out-of-bounds refs, quarantine mismatches, or unconvertible pins exist), it
+   reports typed-storage rewrite debt and `CompactStorage` evacuates only the
+   live manifest refs out of the unknown segment into a fresh isolated segment
+   via streaming raw-byte `ColumnAssetRewrite` (`O(max single asset)` memory,
+   without materializing collection rows into RAM).
 3. Whenever typed-storage compaction, mixed-segment rewrite, vector-index
    rebuild, or dry-run eligible GC ran, `CompactStorage` advances the durable
    fallback root (`AdvanceColumnAssetDurableFallback`) before destructive
