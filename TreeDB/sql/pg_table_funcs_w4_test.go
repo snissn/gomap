@@ -60,6 +60,7 @@ func TestPGTableFuncsW4_Unnest(t *testing.T) {
 		{`SELECT * FROM unnest(ARRAY[1,2]) AS a CROSS JOIN unnest(ARRAY[3]) AS b`, []string{"1", "3", "2", "3"}},
 		{`SELECT a.a, b.b FROM unnest(ARRAY[1,2]) a, unnest(ARRAY[3]) b`, []string{"1", "3", "2", "3"}},
 		{`SELECT * FROM unnest(NULL)`, nil},
+		{`SELECT * FROM unnest(ARRAY[[1,2],[3,4]]) WITH ORDINALITY`, []string{"1", "1", "2", "2", "3", "3", "4", "4"}},
 		{`SELECT * FROM pg_catalog.unnest(ARRAY[5])`, []string{"5"}},
 	}
 	for _, tc := range cases {
@@ -118,6 +119,10 @@ func TestPGTableFuncsW4_PgInputErrorInfo(t *testing.T) {
 	if want := []string{"22P02"}; !reflect.DeepEqual(got, want) {
 		t.Fatalf("column aliases: got %v want %v", got, want)
 	}
+	got = w4Strings(t, db, `SELECT * FROM pg_input_error_info('x', NULL)`)
+	if want := []string{"<NULL>", "<NULL>", "<NULL>", "<NULL>"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("NULL type: got %v want %v", got, want)
+	}
 	// NULL input: strict function yields one all-NULL row.
 	got = w4Strings(t, db, `SELECT * FROM pg_input_error_info(NULL, 'int4')`)
 	if want := []string{"<NULL>", "<NULL>", "<NULL>", "<NULL>"}; !reflect.DeepEqual(got, want) {
@@ -168,6 +173,10 @@ func TestPGTableFuncsW4_Lateral(t *testing.T) {
 		`SELECT * FROM w4t a, LATERAL (SELECT a.v AS k) s`,
 		`SELECT * FROM w4t a CROSS JOIN LATERAL (SELECT 1 AS k WHERE a.id = 1) s`,
 		`SELECT * FROM w4t a, LATERAL unnest(ARRAY[a.v]) AS u(x)`,
+		`SELECT * FROM w4t a, LATERAL unnest((SELECT ARRAY[a.v])) AS u(x)`,
+		`SELECT * FROM w4t a, LATERAL (SELECT v AS k) s`,
+		`SELECT * FROM w4t a, LATERAL (SELECT (SELECT a.v) AS k) s`,
+		`SELECT * FROM w4t a, LATERAL (SELECT 1 AS k LIMIT a.id) s`,
 	} {
 		rows, err := db.Query(q)
 		if err == nil {

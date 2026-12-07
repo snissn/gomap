@@ -824,12 +824,14 @@ func (p *parser) acceptLateral() bool {
 	if p.cur.Kind != TokIdent || !strings.EqualFold(p.cur.Raw, "LATERAL") {
 		return false
 	}
-	switch p.peekToken().Kind {
-	case TokLParen, TokIdent, TokQuotedIdent, TokUnnest:
-		p.advance()
-		return true
+	saved := *p
+	p.advance()
+	ok := p.cur.Kind == TokLParen ||
+		((p.cur.Kind == TokIdent || p.cur.Kind == TokUnnest) && p.peekToken().Kind == TokLParen)
+	if !ok {
+		*p = saved
 	}
-	return false
+	return ok
 }
 
 // unnestIsTableFunc reports whether the UNNEST at the cursor is the
@@ -1381,6 +1383,7 @@ func (p *parser) parseJoin() (*JoinClause, error) {
 		return nil, fmt.Errorf("%w: unexpected join keyword %q", ErrSyntax, p.cur.Raw)
 	}
 
+	lateral := p.acceptLateral()
 	if p.cur.Kind == TokLParen {
 		return nil, fmt.Errorf("%w: subqueries in JOIN are not supported", ErrUnsupportedSQL)
 	}
@@ -1452,6 +1455,7 @@ func (p *parser) parseJoin() (*JoinClause, error) {
 		TableFunc:     tableFunc,
 		Alias:         alias,
 		ColumnAliases: colAliases,
+		Lateral:       lateral,
 		LeftField:     left.Path(),
 		RightField:    right.Path(),
 	}, nil

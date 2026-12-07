@@ -36,21 +36,16 @@ func (ec *extendedExecCtx) evalPGTableFunc(tf *TableFunc, alias string, colAlias
 	var rows [][]query.Value
 	switch tf.Name {
 	case "UNNEST":
-		cols = []string{tableFuncOutputColName(tf, alias, colAliases)}
-		if tf.WithOrdinality {
-			cols = append(cols, "ordinality")
-		}
+		cols = tableFuncColumnNames(tf, alias, colAliases)
 		if len(colAliases) > len(cols) {
 			return nil, fmt.Errorf("%w: table %q has %d columns available but %d columns specified", ErrSyntax, name, len(cols), len(colAliases))
-		}
-		if len(colAliases) > 1 {
-			cols[1] = colAliases[1]
 		}
 		switch a := args[0]; {
 		case a.IsNullOrMissing():
 		case a.Kind == query.KindArray:
-			rows = make([][]query.Value, len(a.Elems))
-			for i, e := range a.Elems {
+			flat := flattenArrayElems(nil, a.Elems)
+			rows = make([][]query.Value, len(flat))
+			for i, e := range flat {
 				row := []query.Value{e}
 				if tf.WithOrdinality {
 					row = append(row, query.Int64Value(int64(i+1)))
@@ -61,11 +56,10 @@ func (ec *extendedExecCtx) evalPGTableFunc(tf *TableFunc, alias string, colAlias
 			return nil, fmt.Errorf("%w: unnest requires an array argument, got %s", ErrSyntax, a.Kind)
 		}
 	case "PG_INPUT_ERROR_INFO":
-		cols = []string{"message", "detail", "hint", "sql_error_code"}
+		cols = tableFuncColumnNames(tf, alias, colAliases)
 		if len(colAliases) > len(cols) {
 			return nil, fmt.Errorf("%w: table %q has %d columns available but %d columns specified", ErrSyntax, name, len(cols), len(colAliases))
 		}
-		copy(cols, colAliases)
 		row := []query.Value{query.NullValue(), query.NullValue(), query.NullValue(), query.NullValue()}
 		if !args[0].IsNullOrMissing() && !args[1].IsNullOrMissing() {
 			var strs [2]string
@@ -106,47 +100,97 @@ func (ec *extendedExecCtx) evalPGTableFunc(tf *TableFunc, alias string, colAlias
 	return tbl.cloneWithAlias(alias, ""), nil
 }
 
-// leftAliasesFor lists the FROM aliases/names visible to join j from the
-// sources to its left.
-func leftAliasesFor(stmt *SelectStmt, primaryAlias string, j *JoinClause) []string {
-	out := []string{primaryAlias, stmt.From.Name}
+// lateralLeftScope builds the outerScope visible to a LATERAL item attached
+// by join j: the enclosing outer scope plus every FROM source to its left.
+func (ec *extendedExecCtx) lateralLeftScope(stmt *SelectStmt, j *JoinClause, outer *outerScope) *outerScope {
+	left := &outerScope{aliases: map[string]bool{}, columns: map[string]bool{}}
+	if outer != nil {
+		for k := range outer.aliases {
+			left.aliases[k] = true
+		}
+		for k := range outer.columns {
+			left.columns[k] = true
+		}
+	}
+	refs := []TableRef{stmt.From}
 	for _, prev := range append([]*JoinClause{stmt.Join}, stmt.ExtraJoins...) {
 		if prev == nil || prev == j {
 			break
 		}
-		out = append(out, prev.Alias, prev.Table)
+		refs = append(refs, TableRef{Name: prev.Table, Subquery: prev.Subquery, TableFunc: prev.TableFunc, Alias: prev.Alias, ColumnAliases: prev.ColumnAliases})
 	}
-	return out
-}
-
-// lateralCheckUncorrelated fails closed (ErrUnsupportedSQL) when a LATERAL
-// subquery references a qualified column of a source to its left. Only
-// non-correlated LATERAL derived tables are supported.
-func lateralCheckUncorrelated(sub *SelectStmt, left []string) error {
-	own := map[string]bool{sub.From.Alias: true, sub.From.Name: true}
-	for _, j := range append([]*JoinClause{sub.Join}, sub.ExtraJoins...) {
-		if j != nil {
-			own[j.Alias], own[j.Table] = true, true
+	for _, r := range refs {
+		alias := r.Alias
+		if alias == "" && r.TableFunc != nil {
+			alias = strings.ToLower(r.TableFunc.Name)
 		}
-	}
-	exprs := []Expr{sub.Where, sub.Having}
-	exprs = append(exprs, sub.GroupBy...)
-	for _, it := range sub.Select {
-		exprs = append(exprs, it.Expr)
-	}
-	for _, ob := range sub.OrderBy {
-		exprs = append(exprs, ob.Expr)
-	}
-	var c selectCompiler
-	for _, l := range left {
-		if l == "" || own[l] {
-			continue
-		}
-		for _, e := range exprs {
-			if c.exprReferencesAlias(e, l) {
-				return fmt.Errorf("%w: correlated LATERAL subquery referencing %q is not supported", ErrUnsupportedSQL, l)
+		registerScopeSourceAlias(left.aliases, r.Name, alias)
+		if cols, ok := collectTableRefColumns(r, ec.mgr, ec.ctes); ok {
+			for k := range cols {
+				left.columns[k] = true
 			}
 		}
 	}
+	return left
+}
+
+// lateralCheckJoin fails closed (ErrUnsupportedSQL) when the LATERAL item of
+// join j references any source to its left. Only non-correlated LATERAL is
+// supported.
+func (ec *extendedExecCtx) lateralCheckJoin(stmt *SelectStmt, j *JoinClause, outer *outerScope) error {
+	left := ec.lateralLeftScope(stmt, j, outer)
+	correlated := false
+	switch {
+	case j.Subquery != nil:
+		sub := j.Subquery
+		a, c := collectInnerScope(sub, ec.mgr, ec.ctes)
+		if c == nil {
+			c = map[string]bool{}
+		}
+		correlated = selectRefsOuter(sub, left, a, c, ec.mgr, ec.ctes) ||
+			exprRefsOuter(sub.Limit, left, a, c, ec.mgr, ec.ctes) ||
+			exprRefsOuter(sub.Offset, left, a, c, ec.mgr, ec.ctes)
+	case j.TableFunc != nil:
+		for _, arg := range j.TableFunc.Args {
+			if exprRefsOuter(arg, left, map[string]bool{}, map[string]bool{}, ec.mgr, ec.ctes) {
+				correlated = true
+			}
+		}
+	}
+	if correlated {
+		return fmt.Errorf("%w: correlated LATERAL references to FROM items on its left are not supported", ErrUnsupportedSQL)
+	}
 	return nil
+}
+
+// tableFuncColumnNames returns the output column names of a table function.
+func tableFuncColumnNames(tf *TableFunc, alias string, colAliases []string) []string {
+	switch tf.Name {
+	case "PG_INPUT_ERROR_INFO":
+		cols := []string{"message", "detail", "hint", "sql_error_code"}
+		copy(cols, colAliases)
+		return cols
+	case "UNNEST":
+		cols := []string{tableFuncOutputColName(tf, alias, colAliases)}
+		if tf.WithOrdinality {
+			cols = append(cols, "ordinality")
+			if len(colAliases) > 1 {
+				cols[1] = colAliases[1]
+			}
+		}
+		return cols
+	}
+	return []string{tableFuncOutputColName(tf, alias, colAliases)}
+}
+
+// flattenArrayElems appends the leaves of nested arrays in row-major order.
+func flattenArrayElems(dst []query.Value, elems []query.Value) []query.Value {
+	for _, e := range elems {
+		if e.Kind == query.KindArray {
+			dst = flattenArrayElems(dst, e.Elems)
+		} else {
+			dst = append(dst, e)
+		}
+	}
+	return dst
 }

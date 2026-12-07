@@ -553,8 +553,8 @@ func (ec *extendedExecCtx) evalSelect(stmt *SelectStmt, outer *outerScope) (*mem
 		}
 		var rightTbl *memTable
 		var jErr error
-		if j.Lateral && j.Subquery != nil {
-			if jErr = lateralCheckUncorrelated(j.Subquery, leftAliasesFor(stmt, primaryAlias, j)); jErr != nil {
+		if j.Lateral {
+			if jErr = ec.lateralCheckJoin(stmt, j, outer); jErr != nil {
 				return jErr
 			}
 		}
@@ -2090,8 +2090,11 @@ func collectTableRefColumns(ref TableRef, mgr *collections.CollectionManager, ct
 
 func collectTableRefColumnsSeen(ref TableRef, mgr *collections.CollectionManager, ctes map[string]*memTable, seenViews map[string]bool) (map[string]bool, bool) {
 	if ref.TableFunc != nil {
-		colName := tableFuncOutputColName(ref.TableFunc, ref.Alias, ref.ColumnAliases)
-		return map[string]bool{colName: true}, true
+		cols := make(map[string]bool, 4)
+		for _, c := range tableFuncColumnNames(ref.TableFunc, ref.Alias, ref.ColumnAliases) {
+			cols[c] = true
+		}
+		return cols, true
 	}
 	if ref.Subquery != nil {
 		if len(ref.ColumnAliases) > 0 {
