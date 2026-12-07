@@ -327,6 +327,19 @@ below; its `currentOp` aggregate pipeline still uses an unsupported stage.
 | Routed-cluster catalog binding (`ExpectedCatalogVersion`) | `supported subset` (Raft/nativewire layer) | `TreeDB/nativewire/routed_catalog_binding_test.go`, `TreeDB/internal/raftcluster/routed_read_test.go` | Request-only `ExpectedCatalogVersion` fail-closed guards are enforced across `GroupRoutedSubmitter`, `SingleGroupSubmitter`, `GroupRoutedReadIndexCoordinator`, and `/v1/group-read-proof`, with zero-alloc `ValidateCatalogRouteMetadata` / `ValidateRoutedCatalogBindingV1`. Mongo gateway token/ring reads and mutations remain fail-closed until end-to-end gateway-to-owner collection binding is wired. |
 | Point-In-Time Recovery (`ExportPITRBackup` / `RestorePITRBackup`) | `supported` (TreeDB `db` API) | `TreeDB/db/pitr_backup_test.go`, `TreeDB/nativewire/raft_failover_snapshot_pitr_chaos_test.go` | Exports consistent physical snapshot cuts with SHA-256 manifests (`BaseLSN`, `MinWALLSN`, `MaxLSN`) and Command-WAL prefixes, and restores fail-closed into empty target directories replaying WAL frames strictly up to `TargetLSN`. Exposed via the Go `TreeDB/db` API rather than a Mongo wire command. |
 
+## Multi-Shard Cluster Server CLI (`cmd/treedb-cluster-server`, Wave G3)
+
+`cmd/treedb-cluster-server` is the standalone multi-shard Raft + durable 2PC cluster server binary built on `mongogateway.OpenClusterBootstrap`.
+
+| Surface | Status | Details |
+|---|---|---|
+| Execution modes (`-mode`) | `supported` | `serve` (default: starts cluster, emits a single-line JSON `{"event":"ready",...}` readiness record on stdout, and shuts down cleanly on `SIGINT`/`SIGTERM`), `validate` (validates quickstart flags and/or JSON config and prints `{"valid":true,...}`), and `version` (prints binary/Go build metadata as JSON). |
+| Quickstart & override flags | `supported` | `-config`, `-data-dir` (default `/tmp/treedb-cluster-server`), `-profile` (default `command_wal_durable`), `-mongo-addr` (`127.0.0.1:27017`), `-native-addr` (`127.0.0.1:7100`), `-metrics-addr` (`127.0.0.1:9100`), `-shards` (`2`), `-replicas` (`1`), `-routes` (comma-separated `db.coll=groupID`), `-in-memory-transport`, `-reaper-interval` (`100ms`), `-orphan-abort-age` (`30s`), `-disable-reaper`, `-leader-election-timeout` (`15s`), and optional `-pprof`. Explicitly passed CLI flags override values from `-config` while unset flags preserve JSON config values. |
+| JSON config (`-config`) | `supported` | Bounded read (`<= 8 MiB`) with strict `DisallowUnknownFields()` decoding matching `mongogateway.ClusterBootstrapConfig`. Duration fields (`reaper_interval`, `orphan_abort_age`, `leader_election_timeout`) accept human-readable Go duration strings (e.g. `"100ms"`, `"30s"`) or non-negative integer nanoseconds. |
+| HTTP `/healthz` & `/readyz` | `supported` | Served on `-metrics-addr`. `/healthz` returns `200 OK` (`{"ok":true}`) when the HTTP listener is up; `/readyz` returns `200 OK` with `ClusterBootstrapStatus` when all shards have elected leaders and no 2PC coordinator/participant is fenced (`503 Service Unavailable` otherwise). |
+| HTTP `/metrics/twopc` & `/metrics` | `supported` | `/metrics/twopc` returns JSON `TwoPCClusterMetrics` (coordinator decisions/pending recoveries/fenced state, per-shard participant prepared/locked/committed/aborted stats, and recovery reaper stats). `/metrics` exposes Prometheus text format (`text/plain; version=0.0.4`), including `treedb_twopc_coordinator_*`, `treedb_twopc_participant_*`, `treedb_twopc_reaper_*`, and `treedb_cluster_shard_*`. |
+| Mongo `serverStatus` `metrics.treedb.twoPC` | `supported` | When backed by a `ClusterTwoPCMetricsProvider` submitter (including `cmd/treedb-cluster-server`), `serverStatus` includes `metrics.treedb.twoPC` with live coordinator, participant, and recovery reaper counters. |
+
 ## Benchmark-Only Surfaces
 
 | Surface | Status | Notes |
