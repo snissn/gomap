@@ -57,10 +57,10 @@ run_psql() { # args: sqlfile outfile
   local dsn="host=127.0.0.1 port=$PORT dbname=treedb user=postgres sslmode=disable"
   local vars=(-v "abs_srcdir=$REG" -v "abs_builddir=$REG" -v "libdir=$REG" -v "dlsuffix=.so" -v "regresslib=$REG/regress.so")
   if command -v psql >/dev/null 2>&1; then
-    timeout "$TEST_TIMEOUT" psql -X -a -q "${vars[@]}" "$dsn" -f "$1" >"$2" 2>&1 </dev/null
+    timeout "$TEST_TIMEOUT" psql -X -a -q "${vars[@]}" "$dsn" <"$1" >"$2" 2>&1
   else
-    timeout "$TEST_TIMEOUT" docker run --rm --network host -v "$REG:$REG" "$PSQL_IMAGE" \
-      psql -X -a -q "${vars[@]}" "$dsn" -f "$1" >"$2" 2>&1 </dev/null
+    timeout "$TEST_TIMEOUT" docker run -i --rm --network host -v "$REG:$REG" "$PSQL_IMAGE" \
+      psql -X -a -q "${vars[@]}" "$dsn" <"$1" >"$2" 2>&1
   fi
 }
 
