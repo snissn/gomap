@@ -3486,4 +3486,26 @@ func TestPGWire_PGCatalogAndInformationSchemaIntrospection(t *testing.T) {
 	if string(colsRes.rows[2][0]) != "balance" || string(colsRes.rows[2][2]) != "YES" {
 		t.Fatalf("col[2] = %q, want [balance bigint YES]", colsRes.rows[2])
 	}
+
+	// Prepared SELECT * FROM pg_catalog.pg_type via Parse/Bind/Execute must
+	// describe all 10 catalog columns and match live execution signature.
+	c.writeParse("q_type_star", "SELECT * FROM pg_catalog.pg_type WHERE typname = $1", []uint32{OIDText})
+	c.writeDescribe('S', "q_type_star")
+	c.writeBind("", "q_type_star", []int16{FormatText}, [][]byte{[]byte("int8")}, nil)
+	c.writeExecute("", 0)
+	c.writeSync()
+	expectMsg(t, c, respParseComplete)
+	expectMsg(t, c, respParamDescription)
+	expectMsg(t, c, respRowDescription)
+	expectMsg(t, c, respBindComplete)
+	typ, payload, err = c.readMsg()
+	if err != nil || typ != respDataRow {
+		t.Fatalf("expected DataRow for SELECT * FROM pg_type, got %q err=%v", typ, err)
+	}
+	starRow := parseDataRow(payload)
+	expectCommandComplete(t, c, "SELECT 1")
+	expectReady(t, c, 'I')
+	if len(starRow) != 10 || string(starRow[0]) != "20" || string(starRow[1]) != "int8" {
+		t.Fatalf("SELECT * FROM pg_type row = %q (len=%d), want 10 cols starting with [20 int8]", starRow, len(starRow))
+	}
 }

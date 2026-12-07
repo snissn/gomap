@@ -506,6 +506,35 @@ func catalogColumnsForMeta(meta collections.CollectionMeta) []catalogColumnInfo 
 	}
 }
 
+// VirtualCatalogColumn describes a single column of a built-in virtual
+// pg_catalog or information_schema metadata view for wire-protocol Describe.
+type VirtualCatalogColumn struct {
+	Name string
+	OID  uint32
+}
+
+// VirtualCatalogColumns returns the fixed column names and PostgreSQL type OIDs
+// for name when it resolves to a built-in virtual catalog view (i.e. not
+// shadowed by a physical collection or persisted user view).
+func VirtualCatalogColumns(ctx context.Context, mgr *collections.CollectionManager, name string) ([]VirtualCatalogColumn, bool) {
+	if !resolvesToVirtualCatalog(ctx, mgr, name) {
+		return nil, false
+	}
+	canon := normalizeVirtualCatalogName(name)
+	defs := virtualCatalogColumnDefs(canon)
+	if len(defs) == 0 {
+		return nil, false
+	}
+	out := make([]VirtualCatalogColumn, len(defs))
+	for i, d := range defs {
+		out[i] = VirtualCatalogColumn{
+			Name: d.name,
+			OID:  uint32(d.oid),
+		}
+	}
+	return out, true
+}
+
 func virtualCatalogColumnDefs(canon string) []catalogColumnInfo {
 	int8Col := func(name string) catalogColumnInfo {
 		return catalogColumnInfo{name: name, oid: 20, typlen: 8, notNull: true, dataType: "bigint", udtName: "int8"}

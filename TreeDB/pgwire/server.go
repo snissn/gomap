@@ -2453,6 +2453,13 @@ func (c *connHandler) describeNamedStarCols(name string, paramOIDs []uint32, cte
 			return c.describeSelectASTWithContext(viewSel, nil, true, nil, nextSeen), true
 		}
 	}
+	if vcols, ok := tdbsql.VirtualCatalogColumns(context.Background(), c.srv.mgr, name); ok {
+		out := make([]colDesc, len(vcols))
+		for i, vc := range vcols {
+			out[i] = colDesc{Name: vc.Name, OID: vc.OID}
+		}
+		return out, true
+	}
 	return nil, false
 }
 
@@ -2544,6 +2551,15 @@ func (c *connHandler) describeSelectASTWithContext(ast tdbsql.Stmt, paramOIDs []
 		scope := c.buildSelectSchemaScope(s)
 		scope.paramOIDs = paramOIDs
 		extended := inExtended || s.HasExtended || len(s.With) > 0 || s.From.Subquery != nil
+		if !extended {
+			if _, ok := tdbsql.VirtualCatalogColumns(context.Background(), c.srv.mgr, s.From.Name); ok {
+				extended = true
+			} else if s.Join != nil {
+				if _, ok := tdbsql.VirtualCatalogColumns(context.Background(), c.srv.mgr, s.Join.Table); ok {
+					extended = true
+				}
+			}
+		}
 		cols := make([]colDesc, 0, len(s.Select))
 		for i, item := range s.Select {
 			if item.Star {
