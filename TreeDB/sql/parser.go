@@ -3222,6 +3222,9 @@ func (p *parser) parseAlterTableActions(tbl string) (Stmt, error) {
 		}
 		stmt.Actions = append(stmt.Actions, act)
 		if p.cur.Kind != TokComma {
+			if p.maxParamIdx > 0 {
+				return nil, fmt.Errorf("%w: ALTER TABLE cannot contain parameters", ErrUnsupportedSQL)
+			}
 			return stmt, nil
 		}
 		p.advance()

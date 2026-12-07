@@ -1,6 +1,7 @@
 package sql
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -4677,12 +4678,8 @@ func ExecAlterTable(ctx context.Context, mgr *collections.CollectionManager, stm
 			if c.def.PrimaryKey || c.def.Name == "_id" {
 				return fmt.Errorf("%w: cannot drop primary key column %q", ErrUnsupportedSQL, c.def.Name)
 			}
-			for _, tix := range meta.TextIndexes {
-				for _, f := range tix.Fields {
-					if f.Field == c.def.Name {
-						return fmt.Errorf("%w: cannot drop column %q used by text index %q", ErrUnsupportedSQL, c.def.Name, tix.Name)
-					}
-				}
+			if tix := alterTextIndexOnColumn(meta, c.def.Name); tix != "" {
+				return fmt.Errorf("%w: cannot drop column %q used by text index %q", ErrUnsupportedSQL, c.def.Name, tix)
 			}
 			for _, ix := range alterIndexesOnColumn(meta, c.def.Name) {
 				if !act.Cascade {
@@ -4706,8 +4703,11 @@ func ExecAlterTable(ctx context.Context, mgr *collections.CollectionManager, stm
 			}
 			c.def.Nullable = true
 		case AlterActionSetType:
-			if c.def.PrimaryKey {
+			if c.def.PrimaryKey || c.def.Name == "_id" {
 				return fmt.Errorf("%w: cannot change the type of primary key column %q", ErrUnsupportedSQL, c.def.Name)
+			}
+			if tix := alterTextIndexOnColumn(meta, c.def.Name); tix != "" {
+				return fmt.Errorf("%w: cannot change type of column %q used by text index %q", ErrUnsupportedSQL, c.def.Name, tix)
 			}
 			if c.retyped {
 				return fmt.Errorf("%w: column %q type changed more than once in one ALTER TABLE", ErrUnsupportedSQL, c.def.Name)
@@ -4722,6 +4722,9 @@ func ExecAlterTable(ctx context.Context, mgr *collections.CollectionManager, stm
 			if mc.isVector || c.def.Type == collections.RowColFloat32Vector {
 				return fmt.Errorf("%w: ALTER COLUMN TYPE involving vector columns is not supported", ErrUnsupportedSQL)
 			}
+			if c.def.AutoIncrement && mc.rowType != collections.RowColInt64 {
+				return fmt.Errorf("%w: SERIAL column %q can only change to an integer type", ErrUnsupportedSQL, c.def.Name)
+			}
 			if mc.rowType != c.def.Type || act.Using != nil {
 				c.retyped = true
 				c.def.Type = mc.rowType
@@ -4730,6 +4733,11 @@ func ExecAlterTable(ctx context.Context, mgr *collections.CollectionManager, stm
 					usings = append(usings, act.Using)
 				}
 			}
+		}
+	}
+	for _, u := range usings {
+		if exprNeedsExtended(u) || containsAggregate(u) {
+			return fmt.Errorf("%w: ALTER COLUMN TYPE USING supports only scalar expressions over the table's columns", ErrUnsupportedSQL)
 		}
 	}
 	if len(plan) == 0 {
@@ -4768,7 +4776,7 @@ func ExecAlterTable(ctx context.Context, mgr *collections.CollectionManager, stm
 			if cErr != nil {
 				return fmt.Errorf("treedb/sql: column %q: %w", c.def.Name, cErr)
 			}
-			if rv.IsNull && !c.def.Nullable && !c.def.AutoIncrement {
+			if rv.IsNull && !c.def.Nullable {
 				return fmt.Errorf("treedb/sql: column %q of table %q contains null values", c.def.Name, stmt.Table)
 			}
 			out[j] = rv
@@ -4798,6 +4806,17 @@ func ExecAlterTable(ctx context.Context, mgr *collections.CollectionManager, stm
 		initColumnSerialSequence(mgr, stmt.Table, name, 0)
 	}
 	return nil
+}
+
+func alterTextIndexOnColumn(meta collections.CollectionMeta, name string) string {
+	for _, tix := range meta.TextIndexes {
+		for _, f := range tix.Fields {
+			if f.Field == name {
+				return tix.Name
+			}
+		}
+	}
+	return ""
 }
 
 func alterIndexesOnColumn(meta collections.CollectionMeta, name string) []string {
@@ -4855,18 +4874,78 @@ func alterReadRows(ctx context.Context, mgr *collections.CollectionManager, col 
 	return ids, rows, nil
 }
 
+// alterStrictRowValue converts a USING result to typ without the silent
+// coercions of queryValueToRowValue: mismatched kinds and out-of-range values are errors.
 func alterStrictRowValue(v query.Value, typ collections.RowColumnType) (collections.RowValue, error) {
-	rv, err := queryValueToRowValue(v, typ)
-	if err == nil && rv.IsNull && !v.IsNullOrMissing() {
-		return rv, fmt.Errorf("USING expression result cannot be converted to %s", typ)
+	if v.IsNullOrMissing() {
+		return collections.RowNull(), nil
 	}
-	return rv, err
+	bad := func() (collections.RowValue, error) {
+		return collections.RowNull(), fmt.Errorf("USING expression result cannot be converted to %s", typ)
+	}
+	switch typ {
+	case collections.RowColString:
+		if v.Kind == query.KindString {
+			return collections.RowString(v.AsString()), nil
+		}
+	case collections.RowColBytes:
+		if v.Kind == query.KindBytes {
+			return collections.RowBytes(append([]byte(nil), v.Bytes...)), nil
+		}
+	case collections.RowColJSON:
+		if v.Kind == query.KindString || v.Kind == query.KindBytes {
+			raw := bytes.TrimSpace([]byte(v.AsString()))
+			if v.Kind == query.KindBytes {
+				raw = bytes.TrimSpace(v.Bytes)
+			}
+			if !json.Valid(raw) {
+				return collections.RowNull(), errors.New("USING expression result is not valid JSON")
+			}
+			return collections.RowJSON(append([]byte(nil), raw...)), nil
+		}
+		return queryValueToRowValue(v, typ)
+	case collections.RowColInt64:
+		switch v.Kind {
+		case query.KindInt64:
+			return collections.RowInt64(v.I64), nil
+		case query.KindUint64:
+			if v.U64 <= math.MaxInt64 {
+				return collections.RowInt64(int64(v.U64)), nil
+			}
+		case query.KindFloat64:
+			if !math.IsNaN(v.F64) && v.F64 >= -9223372036854775808.0 && v.F64 < 9223372036854775808.0 {
+				return collections.RowInt64(int64(v.F64)), nil
+			}
+		}
+	case collections.RowColUint64:
+		switch v.Kind {
+		case query.KindUint64:
+			return collections.RowUint64(v.U64), nil
+		case query.KindInt64:
+			if v.I64 >= 0 {
+				return collections.RowUint64(uint64(v.I64)), nil
+			}
+		}
+	case collections.RowColFloat64:
+		if v.Kind == query.KindFloat64 || v.Kind == query.KindInt64 || v.Kind == query.KindUint64 {
+			f, _ := v.AsFloat64()
+			return collections.RowFloat64(f), nil
+		}
+	case collections.RowColBool:
+		if v.Kind == query.KindBool {
+			return collections.RowBool(v.Bool), nil
+		}
+	}
+	return bad()
 }
 
 // alterImplicitCast converts v between compatible scalar types without USING.
 func alterImplicitCast(v query.Value, from, to collections.RowColumnType) (collections.RowValue, error) {
 	if v.IsNullOrMissing() {
 		return collections.RowNull(), nil
+	}
+	if from == collections.RowColJSON || from == collections.RowColBytes || from == collections.RowColFloat32Vector {
+		return collections.RowNull(), fmt.Errorf("cannot be cast to %s automatically; specify USING", to)
 	}
 	if to == collections.RowColString {
 		switch v.Kind {

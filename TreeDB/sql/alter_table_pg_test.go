@@ -1,6 +1,7 @@
 package sql_test
 
 import (
+	"context"
 	stdsql "database/sql"
 	"errors"
 	"strings"
@@ -246,4 +247,41 @@ func TestAlterTablePG_Guards(t *testing.T) {
 	}
 	alterMustExec(t, db, `CREATE TABLE one (id BIGINT PRIMARY KEY, a TEXT) ENGINE = row`)
 	alterMustExec(t, db, `ALTER TABLE one ALTER COLUMN a TYPE BIGINT USING 1`)
+}
+
+func TestAlterTablePG_UsingStrictAndGuards(t *testing.T) {
+	db, _, cleanup := openPersistentTestDB(t, t.TempDir())
+	defer cleanup()
+	alterMustExec(t, db, `CREATE TABLE t (id BIGINT PRIMARY KEY, n SERIAL, j JSON, b BYTEA, s TEXT, f DOUBLE PRECISION) ENGINE = row`)
+	alterMustExec(t, db, `INSERT INTO t (id, j, s, f) VALUES (1, '{"a":1}', '{"k":2}', 2.5)`)
+	if _, err := db.Exec(`INSERT INTO t (id, b, s, f) VALUES ($1, $2, $3, $4)`, 2, []byte("zz"), "nope", 1.5); err != nil {
+		t.Fatalf("insert bytes row: %v", err)
+	}
+
+	// JSON/BYTEA -> TEXT must not silently wipe or copy raw data.
+	alterExecErr(t, db, `ALTER TABLE t ALTER COLUMN j TYPE TEXT`, "USING")
+	alterExecErr(t, db, `ALTER TABLE t ALTER COLUMN b TYPE TEXT`, "USING")
+	// USING results are kind-checked rather than coerced.
+	alterExecErr(t, db, `ALTER TABLE t ALTER COLUMN f TYPE BIGINT USING f * 1e30`, "cannot be converted")
+	alterExecErr(t, db, `ALTER TABLE t ALTER COLUMN f TYPE TEXT USING f`, "cannot be converted")
+	alterExecErr(t, db, `ALTER TABLE t ALTER COLUMN s TYPE JSON USING s`, "not valid JSON")
+	alterMustExec(t, db, `UPDATE t SET s = '[1]' WHERE id = 2`)
+	alterMustExec(t, db, `ALTER TABLE t ALTER COLUMN s TYPE JSON USING s`)
+
+	// Guards.
+	alterExecErr(t, db, `ALTER TABLE t ALTER COLUMN n TYPE TEXT`, "SERIAL")
+	alterExecErr(t, db, `ALTER TABLE t ALTER COLUMN f TYPE BIGINT USING max(f)`, "scalar expressions")
+	alterExecErr(t, db, `ALTER TABLE t ALTER COLUMN f TYPE BIGINT USING (SELECT 1)`, "")
+	if _, err := tdbsql.ParseUncached(`ALTER TABLE t ALTER COLUMN f TYPE TEXT USING f::text || $1`); !errors.Is(err, tdbsql.ErrUnsupportedSQL) {
+		t.Fatalf("USING with parameter err=%v, want ErrUnsupportedSQL", err)
+	}
+
+	tx, err := db.BeginTx(context.Background(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.Exec(`ALTER TABLE t DROP COLUMN f`); !errors.Is(err, tdbsql.ErrTransactionsUnsupported) {
+		t.Fatalf("ALTER in tx err=%v, want ErrTransactionsUnsupported", err)
+	}
+	_ = tx.Rollback()
 }
