@@ -1525,10 +1525,12 @@ func standaloneBackendOptions(cfg config, dir string) treedb.Options {
 	if cfg.TreeDBMemtableMode != "" {
 		opts.MemtableMode = cfg.TreeDBMemtableMode
 	}
-	isBSON := cfg.TreeDBDocumentFormat == collections.DocumentFormatBSON
-	opts.FreshSystemPagerLeaves = isBSON &&
+	ordinaryFormat := cfg.TreeDBDocumentFormat == collections.DocumentFormatBSON ||
+		cfg.TreeDBDocumentFormat == collections.DocumentFormatJSON ||
+		cfg.TreeDBDocumentFormat == collections.DocumentFormatTemplateV1
+	opts.FreshSystemPagerLeaves = ordinaryFormat &&
 		(cfg.TreeDBProfile == treedb.ProfileCommandWALRelaxed || cfg.TreeDBProfile == treedb.ProfileNoWALFast)
-	opts.FreshRelaxedStandaloneWALStream = isBSON &&
+	opts.FreshRelaxedStandaloneWALStream = ordinaryFormat &&
 		cfg.TreeDBProfile == treedb.ProfileCommandWALRelaxed
 	return opts
 }

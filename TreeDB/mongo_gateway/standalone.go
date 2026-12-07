@@ -238,6 +238,29 @@ func (opts StandaloneOptions) usesRelaxedStandaloneBSONPolicy() bool {
 		opts.Profile == treedb.ProfileCommandWALRelaxed && opts.ClusterSubmitter == nil
 }
 
+func (opts StandaloneOptions) usesOrdinaryStandaloneDocumentFormat() bool {
+	if opts.DefaultCollectionOptions.ColumnStore != nil {
+		return false
+	}
+	switch opts.DefaultCollectionOptions.DocumentFormat {
+	case collections.DocumentFormatBSON, collections.DocumentFormatJSON, collections.DocumentFormatTemplateV1:
+		return true
+	default:
+		return false
+	}
+}
+
+func (opts StandaloneOptions) usesRelaxedStandaloneWALStreamPolicy() bool {
+	return opts.usesOrdinaryStandaloneDocumentFormat() &&
+		opts.Profile == treedb.ProfileCommandWALRelaxed && opts.ClusterSubmitter == nil
+}
+
+func (opts StandaloneOptions) usesStandaloneSystemPagerLeavesPolicy() bool {
+	return opts.usesOrdinaryStandaloneDocumentFormat() &&
+		(opts.Profile == treedb.ProfileCommandWALRelaxed || opts.Profile == treedb.ProfileNoWALFast) &&
+		opts.ClusterSubmitter == nil
+}
+
 // ConfigureNativeSemanticBackend attaches a CollectionManager backed by a
 // NativeSemanticBackend (such as a standalone COW TreeDB owner) so the gateway
 // enables native insert buffering and command-WAL diagnostics without relying
@@ -264,16 +287,8 @@ func OpenStandaloneServer(opts StandaloneOptions) (*StandaloneServer, error) {
 
 	treeOpts := treedb.OptionsForSemantic(normalized.Profile, normalized.Dir)
 	treeOpts.COWMemtableLimits = normalized.COWMemtableLimits
-	freshOrdinaryBSON := normalized.usesRelaxedStandaloneBSONPolicy()
-	freshFastBSON := normalized.DefaultCollectionOptions.DocumentFormat == collections.DocumentFormatBSON &&
-		normalized.Profile == treedb.ProfileNoWALFast &&
-		normalized.ClusterSubmitter == nil
-	if normalized.DefaultCollectionOptions.ColumnStore != nil {
-		freshOrdinaryBSON = false
-		freshFastBSON = false
-	}
-	treeOpts.FreshSystemPagerLeaves = freshOrdinaryBSON || freshFastBSON
-	treeOpts.FreshRelaxedStandaloneWALStream = freshOrdinaryBSON
+	treeOpts.FreshSystemPagerLeaves = normalized.usesStandaloneSystemPagerLeavesPolicy()
+	treeOpts.FreshRelaxedStandaloneWALStream = normalized.usesRelaxedStandaloneWALStreamPolicy()
 	// Own the public DB for the entire server lifetime. The semantic backend
 	// borrows its complete COW cut; it must never be independently closed.
 	database, err := treedb.Open(treeOpts)
