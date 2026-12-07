@@ -73,6 +73,15 @@ func (cfg ClusterBootstrapConfig) Validate() error {
 	if _, ok := treedb.ParsePublicProfile(string(cfg.Profile), treedb.ProfileCommandWALDurable); !ok {
 		return fmt.Errorf("mongogateway: cluster bootstrap unsupported TreeDB profile %q; allowed: %s", cfg.Profile, treedb.ProfileFlagHelp)
 	}
+	if cfg.ReaperInterval < 0 {
+		return fmt.Errorf("mongogateway: cluster bootstrap reaper_interval must be >= 0 (got %s)", cfg.ReaperInterval)
+	}
+	if cfg.OrphanAbortAge < 0 {
+		return fmt.Errorf("mongogateway: cluster bootstrap orphan_abort_age must be >= 0 (got %s)", cfg.OrphanAbortAge)
+	}
+	if cfg.LeaderElectionTimeout < 0 {
+		return fmt.Errorf("mongogateway: cluster bootstrap leader_election_timeout must be >= 0 (got %s)", cfg.LeaderElectionTimeout)
+	}
 	if len(cfg.Shards) == 0 {
 		return errors.New("mongogateway: cluster bootstrap requires at least one shard")
 	}
@@ -128,10 +137,36 @@ func validateClusterPathSegment(kind, value string) error {
 	if value == "." || value == ".." || strings.Contains(value, "..") {
 		return fmt.Errorf("%s %q must not contain path traversal segments", kind, value)
 	}
-	if strings.ContainsAny(value, `/\`+"\x00") {
-		return fmt.Errorf("%s %q must not contain path separators or NUL bytes", kind, value)
+	if strings.ContainsAny(value, `/\:*?"<>|`+"\x00") {
+		return fmt.Errorf("%s %q must not contain path separators or Windows-reserved filename characters", kind, value)
+	}
+	for i := 0; i < len(value); i++ {
+		if value[i] < 0x20 {
+			return fmt.Errorf("%s %q must not contain control characters", kind, value)
+		}
+	}
+	if strings.HasSuffix(value, ".") {
+		return fmt.Errorf("%s %q must not end with a dot", kind, value)
+	}
+	if isWindowsReservedDeviceName(value) {
+		return fmt.Errorf("%s %q must not use a Windows-reserved device name", kind, value)
 	}
 	return nil
+}
+
+func isWindowsReservedDeviceName(value string) bool {
+	base := value
+	if dot := strings.IndexByte(base, '.'); dot >= 0 {
+		base = base[:dot]
+	}
+	switch strings.ToUpper(base) {
+	case "CON", "PRN", "AUX", "NUL",
+		"COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
+		"LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9":
+		return true
+	default:
+		return false
+	}
 }
 
 // ClusterShardStatus reports live leadership state for one Raft shard group.
@@ -188,9 +223,10 @@ type ClusterBootstrapServer struct {
 	nativeListener net.Listener
 	nativeAddr     string
 
-	metricsServer   *http.Server
-	metricsListener net.Listener
-	metricsAddr     string
+	metricsServer       *http.Server
+	metricsShutdownWait time.Duration
+	metricsListener     net.Listener
+	metricsAddr         string
 
 	serveCtx    context.Context
 	serveCancel context.CancelFunc
@@ -868,11 +904,18 @@ func (s *ClusterBootstrapServer) Close() error {
 			s.serveCancel()
 		}
 		if s.metricsServer != nil {
-			shutdownCtx, cancel := context.WithTimeout(context.Background(), defaultClusterMetricsShutdownWait)
+			wait := s.metricsShutdownWait
+			if wait <= 0 {
+				wait = defaultClusterMetricsShutdownWait
+			}
+			shutdownCtx, cancel := context.WithTimeout(context.Background(), wait)
 			err := s.metricsServer.Shutdown(shutdownCtx)
 			cancel()
 			if err != nil && !errors.Is(err, http.ErrServerClosed) {
 				errs = append(errs, err)
+				if closeErr := s.metricsServer.Close(); closeErr != nil && !errors.Is(closeErr, http.ErrServerClosed) {
+					errs = append(errs, closeErr)
+				}
 			}
 		}
 		if s.metricsListener != nil {
