@@ -881,7 +881,7 @@ func TestPGWire_PG17_InsertConflictRegress(t *testing.T) {
 				// 3) Multi-client concurrent autocommit ON CONFLICT DO UPDATE increments with zero lost updates.
 				const clients = 4
 				const iters = 8
-				conns := make([]*pgTestClient, clients)
+				conns := make([]*pgClient, clients)
 				for cid := 0; cid < clients; cid++ {
 					conns[cid] = dialPG(t, "tcp", env.addr, false)
 					defer conns[cid].close()
@@ -891,7 +891,7 @@ func TestPGWire_PG17_InsertConflictRegress(t *testing.T) {
 				var wg sync.WaitGroup
 				for cid := 0; cid < clients; cid++ {
 					wg.Add(1)
-					go func(id int, c *pgTestClient) {
+					go func(id int, c *pgClient) {
 						defer wg.Done()
 						<-start
 						for j := 0; j < iters; j++ {
