@@ -5924,6 +5924,15 @@ Each `RemoteObjectRef` records:
    - Enforces `ETag` consistency across reads (pinning the first observed ETag when not supplied by the manifest).
    - Returns `ErrRemoteSnapshotStale` on HTTP `404`, HTTP `416`, non-`206`, `Content-Range` mismatch, `ETag` drift, or short/mismatched body length **before** populating RAM or disk caches.
    - `SigV4Transport` and `NewS3SigV4Backend` sign `PUT`/`GET`/`HEAD`/`DELETE` requests using pure-stdlib AWS Signature Version 4 (`crypto/hmac` + `crypto/sha256`, zero external SDK dependencies) for private AWS S3 Standard, AWS S3 Express One Zone, Cloudflare R2, Latitude.sh Object Storage, and MinIO buckets. `HTTPBackend.Delete` and `FSBackend.Delete` provide idempotent cleanup for retired remote objects reported by `ValueLogRewriteStats.RetiredRemoteSegmentPaths`.
+4. **AWS S3 Express One Zone Backend (`NewS3ExpressBackend` / `S3ExpressConfig`):**
+   - Resolves the directory-bucket endpoint `https://<Bucket>.s3express-<AZID>.<Region>.amazonaws.com` (automatically extracting `<AZID>` from the `--<azid>--x-s3` bucket suffix when `AZID` is empty, or honoring an explicit `EndpointURL`).
+   - Exchanges IAM credentials via pure-stdlib `GET <EndpointURL>/?session` (`x-amz-create-session-mode: ReadWrite|ReadOnly`, SigV4 `Service: "s3"`) and parses `<CreateSessionResult>` XML via `encoding/xml` with zero external SDK dependencies and zero background goroutines.
+   - Caches active session credentials under a mutex + singleflight refresh guard, proactively refreshing `RefreshBefore` (default `45s`) prior to `Expiration`, and signs object requests with SigV4 `Service: "s3express"` plus `x-amz-s3session-token` (never sending `X-Amz-Security-Token` on S3 Express object requests).
+   - On HTTP `403`, invalidates the cached session, refreshes once via `CreateSession`, and retries replayable requests (`GET`/`HEAD`/`DELETE`, or `PUT` when `req.GetBody != nil`) once.
+5. **Content-Addressed Snapshot Mirror (`MirrorSnapshot` / `MirrorOptions` / `MirrorStats`):**
+   - Fetches and validates the source snapshot manifest (`manifest.json` or `MirrorOptions.ManifestKey`) from `src` and collects all immutable content-addressed objects (`RemoteSegments`, `RemoteColumnAssets`) plus `MetaFile` (`meta.tar.zst`).
+   - Mirrors objects with bounded worker concurrency (`MirrorOptions.Concurrency`, default `8`): skips objects already present on `dst` with matching byte size (and matching SHA-256 when `VerifyDestination` is enabled); otherwise fetches from `src`, verifies exact byte length and SHA-256 before writing to `dst`, and refreshes destination-side ETags in the mirrored manifest.
+   - Performs atomic cutover by publishing the immutable versioned manifest `snapshots/<snapshot_id>/manifest.json` before updating the moving pointer `manifest.json` on `dst` **only after** every referenced object and metadata archive are durably present on `dst`.
 
 ### Persistent `DiskRangeBlockCache` binary layout
 
