@@ -3284,4 +3284,40 @@ func TestPGWire_NextMsgIsSyncAndAutocommitFastPath(t *testing.T) {
 	if chk.err != nil || len(chk.rows) != 1 || string(chk.rows[0][0]) != "1" {
 		t.Fatalf("r0000 after rolled-back 513-row UPDATE = %+v, want x=1", chk)
 	}
+
+	// Regression: a RowSchema collection created via the Go API with PrimaryKey: true
+	// but OrderedPrimaryKeyIDs: false does NOT guarantee PK uniqueness across doc IDs,
+	// so whereMatchesSinglePK must return false for WHERE id = $1 and retain implicit
+	// MVCC transaction wrapping.
+	if _, err := env.mgr.CreateCollection(&collections.CollectionMeta{
+		Name: "np_pk",
+		Options: collections.CollectionOptions{
+			Engine:         collections.EngineRow,
+			DocumentFormat: collections.DocumentFormatTemplateV1,
+			RowSchema: &collections.RowSchema{
+				OrderedPrimaryKeyIDs: false,
+				Columns: []collections.RowColumnDef{
+					{Name: "id", Type: collections.RowColInt64, PrimaryKey: true},
+					{Name: "x", Type: collections.RowColInt64},
+				},
+			},
+		},
+	}); err != nil {
+		t.Fatalf("CreateCollection np_pk: %v", err)
+	}
+	h := &connHandler{srv: env.srv}
+	astOrdered, err := tdbsql.Parse(`UPDATE ac_u SET val = $1 WHERE id = $2`)
+	if err != nil {
+		t.Fatalf("parse ordered UPDATE: %v", err)
+	}
+	if !h.isSingleRowAtomicDML(astOrdered) {
+		t.Fatalf("expected isSingleRowAtomicDML == true for OrderedPrimaryKeyIDs table ac_u")
+	}
+	astUnordered, err := tdbsql.Parse(`UPDATE np_pk SET x = x + 1 WHERE id = 42`)
+	if err != nil {
+		t.Fatalf("parse unordered UPDATE: %v", err)
+	}
+	if h.isSingleRowAtomicDML(astUnordered) {
+		t.Fatalf("expected isSingleRowAtomicDML == false when OrderedPrimaryKeyIDs == false")
+	}
 }

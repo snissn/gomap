@@ -1499,7 +1499,7 @@ func (c *connHandler) whereMatchesSinglePK(table string, where tdbsql.Expr) bool
 		return false
 	}
 	pkCol := "_id"
-	if schema := c.lookupRowSchema(table); schema != nil {
+	if schema := c.lookupRowSchema(table); schema != nil && schema.OrderedPrimaryKeyIDs {
 		for _, col := range schema.Columns {
 			if col.PrimaryKey {
 				pkCol = col.Name
