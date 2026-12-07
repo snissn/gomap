@@ -1411,6 +1411,18 @@ func evalStaticUnaryValue(op query.UnaryOp, v query.Value) (query.Value, error) 
 			return query.BoolValue(!v.Bool), nil
 		}
 		return query.Value{}, fmt.Errorf("%w: NOT requires boolean operand, got %s", ErrSyntax, v.Kind)
+	case query.OpBitNot:
+		if v.IsNullOrMissing() {
+			return query.NullValue(), nil
+		}
+		switch v.Kind {
+		case query.KindInt64:
+			return query.Int64Value(^v.I64), nil
+		case query.KindUint64:
+			return query.Uint64Value(^v.U64), nil
+		default:
+			return query.Value{}, fmt.Errorf("%w: bitwise NOT requires integer operand, got %s", ErrSyntax, v.Kind)
+		}
 	default:
 		return query.Value{}, fmt.Errorf("%w: unsupported static unary operator", ErrSyntax)
 	}

@@ -1,0 +1,169 @@
+package pgwire
+
+import (
+	"testing"
+)
+
+func TestPGWire_ExtendedPGOpsParamOIDPropagation(t *testing.T) {
+	env := startTestServer(t, Config{DefaultEngine: "row"})
+	c := dialPG(t, "tcp", env.addr, false)
+	defer c.close()
+
+	cases := []struct {
+		name   string
+		sql    string
+		params [][]byte
+		want   string
+	}{
+		{
+			name:   "bitwise_and_params",
+			sql:    `SELECT $1 & $2`,
+			params: [][]byte{[]byte("6"), []byte("3")},
+			want:   "2",
+		},
+		{
+			name:   "bitwise_or_params",
+			sql:    `SELECT $1 | $2`,
+			params: [][]byte{[]byte("6"), []byte("3")},
+			want:   "7",
+		},
+		{
+			name:   "bitwise_xor_params",
+			sql:    `SELECT $1 # $2`,
+			params: [][]byte{[]byte("6"), []byte("3")},
+			want:   "5",
+		},
+		{
+			name:   "bitwise_shl_params",
+			sql:    `SELECT $1 << $2`,
+			params: [][]byte{[]byte("1"), []byte("4")},
+			want:   "16",
+		},
+		{
+			name:   "bitwise_not_param",
+			sql:    `SELECT ~$1`,
+			params: [][]byte{[]byte("5")},
+			want:   "-6",
+		},
+		{
+			name:   "power_params",
+			sql:    `SELECT $1 ^ $2`,
+			params: [][]byte{[]byte("2"), []byte("10")},
+			want:   "1024",
+		},
+		{
+			name:   "regex_params",
+			sql:    `SELECT $1 ~ $2`,
+			params: [][]byte{[]byte("foobar"), []byte("^foo")},
+			want:   "t",
+		},
+		{
+			name:   "concat_params",
+			sql:    `SELECT $1 || $2`,
+			params: [][]byte{[]byte("hi "), []byte("pg")},
+			want:   "hi pg",
+		},
+		{
+			name:   "concat_param_left_of_int",
+			sql:    `SELECT $1 || 42`,
+			params: [][]byte{[]byte("hello")},
+			want:   "hello42",
+		},
+		{
+			name:   "concat_param_right_of_int",
+			sql:    `SELECT 1 || $1`,
+			params: [][]byte{[]byte("x")},
+			want:   "1x",
+		},
+		{
+			name:   "power_param_fractional_right_of_int",
+			sql:    `SELECT 9 ^ $1`,
+			params: [][]byte{[]byte("0.5")},
+			want:   "3",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			// Pass nil param OIDs so pgwire must infer them from operator context.
+			c.writeParse(tc.name, tc.sql, nil)
+			c.writeBind("", tc.name, nil, tc.params, nil)
+			c.writeDescribe('P', "")
+			c.writeExecute("", 0)
+			c.writeSync()
+
+			expectMsg(t, c, respParseComplete)
+			expectMsg(t, c, respBindComplete)
+			expectMsg(t, c, respRowDescription)
+
+			typ, payload, err := c.readMsg()
+			if err != nil || typ != respDataRow {
+				t.Fatalf("expected DataRow, got %q %v (payload=%q)", typ, err, string(payload))
+			}
+			row := parseDataRow(payload)
+			if len(row) != 1 || string(row[0]) != tc.want {
+				t.Fatalf("%s: got %q, want %q", tc.sql, string(row[0]), tc.want)
+			}
+			expectMsg(t, c, respCommandComplete)
+			expectMsg(t, c, respReadyForQuery)
+		})
+	}
+
+	t.Run("bitwise_not_explicit_int8_result_oid", func(t *testing.T) {
+		c.writeParse("bitnot_i8", `SELECT ~$1`, []uint32{OIDInt8})
+		c.writeBind("", "bitnot_i8", nil, [][]byte{[]byte("5")}, nil)
+		c.writeDescribe('P', "")
+		c.writeExecute("", 0)
+		c.writeSync()
+
+		expectMsg(t, c, respParseComplete)
+		expectMsg(t, c, respBindComplete)
+		typ, payload, err := c.readMsg()
+		if err != nil || typ != respRowDescription {
+			t.Fatalf("expected RowDescription, got %q %v", typ, err)
+		}
+		cols := parseRowDescription(payload)
+		if len(cols) != 1 || cols[0].OID != OIDInt8 {
+			t.Fatalf("SELECT ~$1 with OIDInt8: got cols=%+v, want single OIDInt8", cols)
+		}
+		typ, payload, err = c.readMsg()
+		if err != nil || typ != respDataRow {
+			t.Fatalf("expected DataRow, got %q %v", typ, err)
+		}
+		row := parseDataRow(payload)
+		if len(row) != 1 || string(row[0]) != "-6" {
+			t.Fatalf("got %q, want -6", string(row[0]))
+		}
+		expectMsg(t, c, respCommandComplete)
+		expectMsg(t, c, respReadyForQuery)
+	})
+
+	t.Run("parenthesized_select_wrapper_describe_and_execute", func(t *testing.T) {
+		c.writeParse("paren_lim", `(SELECT 1 AS n LIMIT 1) LIMIT 1`, nil)
+		c.writeBind("", "paren_lim", nil, nil, nil)
+		c.writeDescribe('P', "")
+		c.writeExecute("", 0)
+		c.writeSync()
+
+		expectMsg(t, c, respParseComplete)
+		expectMsg(t, c, respBindComplete)
+		typ, payload, err := c.readMsg()
+		if err != nil || typ != respRowDescription {
+			t.Fatalf("expected RowDescription, got %q %v", typ, err)
+		}
+		cols := parseRowDescription(payload)
+		if len(cols) != 1 || cols[0].Name != "n" || cols[0].OID != OIDInt8 {
+			t.Fatalf("wrapper RowDescription got %+v, want [{Name:n OID:OIDInt8}]", cols)
+		}
+		typ, payload, err = c.readMsg()
+		if err != nil || typ != respDataRow {
+			t.Fatalf("expected DataRow, got %q %v (payload=%q)", typ, err, string(payload))
+		}
+		row := parseDataRow(payload)
+		if len(row) != 1 || string(row[0]) != "1" {
+			t.Fatalf("got %q, want 1", string(row[0]))
+		}
+		expectMsg(t, c, respCommandComplete)
+		expectMsg(t, c, respReadyForQuery)
+	})
+}

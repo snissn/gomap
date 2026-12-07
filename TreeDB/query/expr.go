@@ -61,6 +61,16 @@ const (
 	OpConcat
 	OpAnd
 	OpOr
+	OpBitAnd
+	OpBitOr
+	OpBitXor
+	OpBitShiftLeft
+	OpBitShiftRight
+	OpPow
+	OpRegexMatch
+	OpRegexIMatch
+	OpRegexNotMatch
+	OpRegexNotIMatch
 )
 
 // String returns the operator symbol.
@@ -98,6 +108,26 @@ func (op BinaryOp) String() string {
 		return "AND"
 	case OpOr:
 		return "OR"
+	case OpBitAnd:
+		return "&"
+	case OpBitOr:
+		return "|"
+	case OpBitXor:
+		return "#"
+	case OpBitShiftLeft:
+		return "<<"
+	case OpBitShiftRight:
+		return ">>"
+	case OpPow:
+		return "^"
+	case OpRegexMatch:
+		return "~"
+	case OpRegexIMatch:
+		return "~*"
+	case OpRegexNotMatch:
+		return "!~"
+	case OpRegexNotIMatch:
+		return "!~*"
 	default:
 		return fmt.Sprintf("op(%d)", op)
 	}
@@ -112,6 +142,7 @@ const (
 	OpIsNull
 	OpIsNotNull
 	OpExists
+	OpBitNot
 )
 
 // Expr is a logical expression AST node.
@@ -591,7 +622,22 @@ func CompileExpr(e *Expr, resolveSlot func(path string) int, params []Value) (*C
 		if err != nil {
 			return nil, err
 		}
-		return &CompiledExpr{kind: ExprBinary, binOp: e.BinOp, left: l, right: r, matchArrayElem: e.MatchArrayElem, mongoTypeBracket: e.MongoTypeBracket}, nil
+		ce := &CompiledExpr{kind: ExprBinary, binOp: e.BinOp, left: l, right: r, matchArrayElem: e.MatchArrayElem, mongoTypeBracket: e.MongoTypeBracket}
+		switch e.BinOp {
+		case OpRegexMatch, OpRegexIMatch, OpRegexNotMatch, OpRegexNotIMatch:
+			if r.kind == ExprLiteral && !r.lit.IsNullOrMissing() && !(l.kind == ExprLiteral && l.lit.IsNullOrMissing()) {
+				if r.lit.Kind != KindString && r.lit.Kind != KindBytes {
+					return nil, fmt.Errorf("%w: regex operator %s requires string pattern, got %s", ErrUnsupportedPlan, e.BinOp, r.lit.Kind)
+				}
+				ci := e.BinOp == OpRegexIMatch || e.BinOp == OpRegexNotIMatch
+				re, err := compileBoundedRegex(StringBytesValue(r.lit.Bytes).AsStringUnsafe(), ci)
+				if err != nil {
+					return nil, fmt.Errorf("%w: %v", ErrUnsupportedPlan, err)
+				}
+				ce.re = re
+			}
+		}
+		return ce, nil
 
 	case ExprUnary:
 		if e.Child == nil {
@@ -1136,6 +1182,18 @@ func (ce *CompiledExpr) evalUnary(tuple []Value, meta RowMeta, arena *ByteArena,
 		default:
 			return NullValue(), nil
 		}
+	case OpBitNot:
+		if v.IsNullOrMissing() {
+			return NullValue(), nil
+		}
+		switch v.Kind {
+		case KindInt64:
+			return Int64Value(^v.I64), nil
+		case KindUint64:
+			return Uint64Value(^v.U64), nil
+		default:
+			return Value{}, fmt.Errorf("bitwise NOT requires integer operand, got %s", v.Kind)
+		}
 	default:
 		return NullValue(), nil
 	}
@@ -1517,6 +1575,131 @@ func (ce *CompiledExpr) evalBinary(tuple []Value, meta RowMeta, arena *ByteArena
 			}
 			return Float64Value(math.Mod(lf, rf)), nil
 		}
+
+	case OpBitAnd, OpBitOr, OpBitXor, OpBitShiftLeft, OpBitShiftRight:
+		if lv.IsNullOrMissing() || rv.IsNullOrMissing() {
+			return NullValue(), nil
+		}
+		return evalBitwiseBinary(ce.binOp, lv, rv)
+
+	case OpPow:
+		if lv.IsNullOrMissing() || rv.IsNullOrMissing() {
+			return NullValue(), nil
+		}
+		fa, okA := lv.AsFloat64()
+		fb, okB := rv.AsFloat64()
+		if !okA || !okB {
+			return NullValue(), nil
+		}
+		if fa == 0 && fb < 0 {
+			return Value{}, errors.New("zero raised to a negative power is undefined")
+		}
+		if fa < 0 && !math.IsNaN(fb) && !math.IsInf(fb, 0) && math.Trunc(fb) != fb {
+			return Value{}, errors.New("a negative number raised to a non-integer power yields a complex result")
+		}
+		return Float64Value(math.Pow(fa, fb)), nil
+
+	case OpRegexMatch, OpRegexIMatch, OpRegexNotMatch, OpRegexNotIMatch:
+		if lv.IsNullOrMissing() || rv.IsNullOrMissing() {
+			return NullValue(), nil
+		}
+		if lv.Kind != KindString && lv.Kind != KindBytes {
+			return Value{}, fmt.Errorf("regex operator %s requires string left operand, got %s", ce.binOp, lv.Kind)
+		}
+		re := ce.re
+		if re == nil {
+			if rv.Kind != KindString && rv.Kind != KindBytes {
+				return Value{}, fmt.Errorf("regex operator %s requires string pattern, got %s", ce.binOp, rv.Kind)
+			}
+			ci := ce.binOp == OpRegexIMatch || ce.binOp == OpRegexNotIMatch
+			var err error
+			re, err = compileBoundedRegex(StringBytesValue(rv.Bytes).AsStringUnsafe(), ci)
+			if err != nil {
+				return Value{}, err
+			}
+		}
+		matched := re.MatchString(StringBytesValue(lv.Bytes).AsStringUnsafe())
+		if ce.binOp == OpRegexNotMatch || ce.binOp == OpRegexNotIMatch {
+			matched = !matched
+		}
+		return BoolValue(matched), nil
+	}
+	return NullValue(), nil
+}
+
+const maxRegexPatternBytes = 4096
+
+func compileBoundedRegex(pat string, caseInsensitive bool) (*regexp.Regexp, error) {
+	if len(pat) > maxRegexPatternBytes {
+		return nil, fmt.Errorf("regex pattern length %d exceeds maximum %d bytes", len(pat), maxRegexPatternBytes)
+	}
+	if caseInsensitive && !strings.HasPrefix(pat, "(?i)") {
+		pat = "(?i)" + pat
+	}
+	re, err := regexp.Compile(pat)
+	if err != nil {
+		return nil, fmt.Errorf("invalid regex pattern: %w", err)
+	}
+	return re, nil
+}
+
+func evalBitwiseBinary(op BinaryOp, lv, rv Value) (Value, error) {
+	if (lv.Kind != KindInt64 && lv.Kind != KindUint64) || (rv.Kind != KindInt64 && rv.Kind != KindUint64) {
+		return Value{}, fmt.Errorf("bitwise operator %s requires integer operands, got %s and %s", op, lv.Kind, rv.Kind)
+	}
+	if op == OpBitShiftLeft || op == OpBitShiftRight {
+		var shift uint
+		switch rv.Kind {
+		case KindInt64:
+			if rv.I64 < 0 || rv.I64 >= 64 {
+				return Value{}, fmt.Errorf("bitwise shift count %d out of range [0, 63]", rv.I64)
+			}
+			shift = uint(rv.I64)
+		case KindUint64:
+			if rv.U64 >= 64 {
+				return Value{}, fmt.Errorf("bitwise shift count %d out of range [0, 63]", rv.U64)
+			}
+			shift = uint(rv.U64)
+		}
+		if lv.Kind == KindInt64 {
+			if op == OpBitShiftLeft {
+				return Int64Value(lv.I64 << shift), nil
+			}
+			return Int64Value(lv.I64 >> shift), nil
+		}
+		if op == OpBitShiftLeft {
+			return Uint64Value(lv.U64 << shift), nil
+		}
+		return Uint64Value(lv.U64 >> shift), nil
+	}
+	if lv.Kind == KindInt64 && rv.Kind == KindInt64 {
+		switch op {
+		case OpBitAnd:
+			return Int64Value(lv.I64 & rv.I64), nil
+		case OpBitOr:
+			return Int64Value(lv.I64 | rv.I64), nil
+		case OpBitXor:
+			return Int64Value(lv.I64 ^ rv.I64), nil
+		}
+	}
+	var lu, ru uint64
+	if lv.Kind == KindUint64 {
+		lu = lv.U64
+	} else {
+		lu = uint64(lv.I64)
+	}
+	if rv.Kind == KindUint64 {
+		ru = rv.U64
+	} else {
+		ru = uint64(rv.I64)
+	}
+	switch op {
+	case OpBitAnd:
+		return Uint64Value(lu & ru), nil
+	case OpBitOr:
+		return Uint64Value(lu | ru), nil
+	case OpBitXor:
+		return Uint64Value(lu ^ ru), nil
 	}
 	return NullValue(), nil
 }

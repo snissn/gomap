@@ -822,7 +822,7 @@ func (c *connHandler) execSimpleStatement(ctx context.Context, stmt string) (sql
 		}
 		defer rows.Close()
 
-		cols, err := c.resolveRowsCols(rows, parsed, nil)
+		cols, err := c.resolveRowsCols(rows, parsed, nil, nil)
 		if err != nil {
 			return err, nil
 		}
@@ -963,7 +963,7 @@ func (c *connHandler) handleParse(payload []byte) error {
 		}
 
 		if ps.returnsRows {
-			ps.cols = c.describeSelectAST(parsed)
+			ps.cols = c.describeSelectASTWithParams(parsed, ps.paramOIDs)
 		}
 
 		// Pre-prepare against sqlConn for fast repeated Bind+Execute.
@@ -1229,7 +1229,7 @@ func (c *connHandler) handleExecute(payload []byte) error {
 			}
 			p.rows = rows
 			p.rowCancel = rowCancel
-			liveCols, err := c.resolveRowsCols(rows, ps.ast, nil)
+			liveCols, err := c.resolveRowsCols(rows, ps.ast, nil, ps.paramOIDs)
 			if err != nil {
 				p.closeRows()
 				return c.failExtended(err)
@@ -2254,6 +2254,7 @@ type selectSchemaScope struct {
 	joinOIDs  map[string]uint32
 
 	unnestAlias string
+	paramOIDs   []uint32
 }
 
 func (c *connHandler) buildSelectSchemaScope(s *tdbsql.SelectStmt) *selectSchemaScope {
@@ -2332,6 +2333,10 @@ func (s *selectSchemaScope) lookupIdentOID(id *tdbsql.IdentExpr) uint32 {
 }
 
 func (c *connHandler) describeSelectAST(ast tdbsql.Stmt) []colDesc {
+	return c.describeSelectASTWithParams(ast, nil)
+}
+
+func (c *connHandler) describeSelectASTWithParams(ast tdbsql.Stmt, paramOIDs []uint32) []colDesc {
 	switch s := ast.(type) {
 	case *tdbsql.ShowTablesStmt:
 		return []colDesc{
@@ -2353,9 +2358,14 @@ func (c *connHandler) describeSelectAST(ast tdbsql.Stmt) []colDesc {
 			}
 		}
 		scope := c.buildSelectSchemaScope(s)
+		scope.paramOIDs = paramOIDs
 		cols := make([]colDesc, 0, len(s.Select))
 		for i, item := range s.Select {
 			if item.Star {
+				if s.From.Subquery != nil {
+					cols = append(cols, c.describeSelectASTWithParams(s.From.Subquery, paramOIDs)...)
+					continue
+				}
 				// TreeDB/sql always expands SELECT * into (_id, _doc), including for
 				// row-schema tables and joins (see TreeDB/sql/compiler.go).
 				cols = append(cols,
@@ -2392,14 +2402,14 @@ func colsMatchSignature(cached, live []colDesc) bool {
 	return true
 }
 
-func (c *connHandler) resolveRowsCols(rows *stdsql.Rows, ast tdbsql.Stmt, formats []int16) ([]colDesc, error) {
+func (c *connHandler) resolveRowsCols(rows *stdsql.Rows, ast tdbsql.Stmt, formats []int16, paramOIDs []uint32) ([]colDesc, error) {
 	names, err := rows.Columns()
 	if err != nil {
 		return nil, err
 	}
 	var astCols []colDesc
 	if ast != nil {
-		astCols = c.describeSelectAST(ast)
+		astCols = c.describeSelectASTWithParams(ast, paramOIDs)
 	}
 	cols := make([]colDesc, len(names))
 	for i, name := range names {
@@ -2434,6 +2444,11 @@ func inferExprOID(e tdbsql.Expr, scope *selectSchemaScope) uint32 {
 	switch x := e.(type) {
 	case *tdbsql.IdentExpr:
 		return scope.lookupIdentOID(x)
+	case *tdbsql.ParamExpr:
+		if scope != nil && x.Index >= 0 && x.Index < len(scope.paramOIDs) {
+			return scope.paramOIDs[x.Index]
+		}
+		return 0
 	case *tdbsql.LiteralExpr:
 		switch x.Val.Kind {
 		case query.KindInt64:
@@ -2456,12 +2471,20 @@ func inferExprOID(e tdbsql.Expr, scope *selectSchemaScope) uint32 {
 		}
 	case *tdbsql.BinaryExpr:
 		switch x.Op {
-		case query.OpEq, query.OpNeq, query.OpLt, query.OpLte, query.OpGt, query.OpGte, query.OpIsDistinctFrom, query.OpIsNotDistinctFrom, query.OpAnd, query.OpOr:
+		case query.OpEq, query.OpNeq, query.OpLt, query.OpLte, query.OpGt, query.OpGte, query.OpIsDistinctFrom, query.OpIsNotDistinctFrom, query.OpAnd, query.OpOr,
+			query.OpRegexMatch, query.OpRegexIMatch, query.OpRegexNotMatch, query.OpRegexNotIMatch:
 			return OIDBool
+		case query.OpDiv, query.OpPow:
+			return OIDFloat8
 		case query.OpConcat:
 			return OIDText
-		case query.OpDiv:
-			return OIDFloat8
+		case query.OpBitAnd, query.OpBitOr, query.OpBitXor, query.OpBitShiftLeft, query.OpBitShiftRight:
+			l := inferExprOID(x.Left, scope)
+			r := inferExprOID(x.Right, scope)
+			if isIntOID(l) && isIntOID(r) {
+				return OIDInt8
+			}
+			return 0
 		case query.OpAdd, query.OpSub, query.OpMul:
 			l := inferExprOID(x.Left, scope)
 			r := inferExprOID(x.Right, scope)
@@ -2505,6 +2528,11 @@ func inferExprOID(e tdbsql.Expr, scope *selectSchemaScope) uint32 {
 					return OIDText
 				}
 				return inner
+			}
+			return 0
+		case query.OpBitNot:
+			if inner := inferExprOID(x.Child, scope); isIntOID(inner) {
+				return OIDInt8
 			}
 			return 0
 		default:
@@ -2740,8 +2768,12 @@ func inferParamExprOID(e tdbsql.Expr, scope *selectSchemaScope) uint32 {
 		}
 	case *tdbsql.BinaryExpr:
 		switch x.Op {
-		case query.OpDiv:
+		case query.OpDiv, query.OpPow:
 			return OIDFloat8
+		case query.OpConcat:
+			return OIDText
+		case query.OpBitAnd, query.OpBitOr, query.OpBitXor, query.OpBitShiftLeft, query.OpBitShiftRight:
+			return OIDInt8
 		case query.OpAdd, query.OpSub, query.OpMul, query.OpMod:
 			l := inferParamExprOID(x.Left, scope)
 			r := inferParamExprOID(x.Right, scope)
@@ -2752,10 +2784,9 @@ func inferParamExprOID(e tdbsql.Expr, scope *selectSchemaScope) uint32 {
 				return OIDInt8
 			}
 			return 0
-		case query.OpEq, query.OpNeq, query.OpLt, query.OpLte, query.OpGt, query.OpGte, query.OpIsDistinctFrom, query.OpIsNotDistinctFrom, query.OpAnd, query.OpOr:
+		case query.OpEq, query.OpNeq, query.OpLt, query.OpLte, query.OpGt, query.OpGte, query.OpIsDistinctFrom, query.OpIsNotDistinctFrom, query.OpAnd, query.OpOr,
+			query.OpRegexMatch, query.OpRegexIMatch, query.OpRegexNotMatch, query.OpRegexNotIMatch:
 			return OIDBool
-		case query.OpConcat:
-			return OIDText
 		default:
 			return 0
 		}
@@ -2763,6 +2794,8 @@ func inferParamExprOID(e tdbsql.Expr, scope *selectSchemaScope) uint32 {
 		switch x.Op {
 		case query.OpNeg:
 			return inferParamExprOID(x.Child, scope)
+		case query.OpBitNot:
+			return OIDInt8
 		case query.OpNot, query.OpIsNull, query.OpIsNotNull:
 			return OIDBool
 		default:
@@ -2778,40 +2811,64 @@ func inferParamExprOID(e tdbsql.Expr, scope *selectSchemaScope) uint32 {
 	}
 }
 
+// fixedBinaryOperandOID returns the parameter OID dictated directly by an
+// operator regardless of its sibling operand's type (e.g. || accepts text next
+// to numeric, ^ accepts float8 next to integer, regex ops require text).
+func fixedBinaryOperandOID(op query.BinaryOp) uint32 {
+	switch op {
+	case query.OpPow:
+		return OIDFloat8
+	case query.OpConcat, query.OpRegexMatch, query.OpRegexIMatch, query.OpRegexNotMatch, query.OpRegexNotIMatch:
+		return OIDText
+	default:
+		return 0
+	}
+}
+
+func defaultBinaryOperandOID(op query.BinaryOp) uint32 {
+	switch op {
+	case query.OpDiv:
+		return OIDFloat8
+	case query.OpBitAnd, query.OpBitOr, query.OpBitXor, query.OpBitShiftLeft, query.OpBitShiftRight:
+		return OIDInt8
+	default:
+		return 0
+	}
+}
+
 func collectExprParamOIDs(e tdbsql.Expr, scope *selectSchemaScope, out []uint32) {
 	if e == nil {
 		return
 	}
 	switch x := e.(type) {
 	case *tdbsql.BinaryExpr:
-		if x.Op == query.OpConcat {
-			if pe, ok := x.Right.(*tdbsql.ParamExpr); ok && pe.Index >= 0 && pe.Index < len(out) {
-				out[pe.Index] = OIDText
-			}
-			if pe, ok := x.Left.(*tdbsql.ParamExpr); ok && pe.Index >= 0 && pe.Index < len(out) {
-				out[pe.Index] = OIDText
-			}
-			collectExprParamOIDs(x.Left, scope, out)
-			collectExprParamOIDs(x.Right, scope, out)
-			return
-		}
+		fixedOID := fixedBinaryOperandOID(x.Op)
 		if pe, ok := x.Right.(*tdbsql.ParamExpr); ok && pe.Index >= 0 && pe.Index < len(out) {
-			if oid := inferParamExprOID(x.Left, scope); oid != 0 {
+			if fixedOID != 0 {
+				out[pe.Index] = fixedOID
+			} else if oid := inferParamExprOID(x.Left, scope); oid != 0 {
 				out[pe.Index] = oid
-			} else if x.Op == query.OpDiv {
-				out[pe.Index] = OIDFloat8
+			} else if def := defaultBinaryOperandOID(x.Op); def != 0 {
+				out[pe.Index] = def
 			}
 		}
 		if pe, ok := x.Left.(*tdbsql.ParamExpr); ok && pe.Index >= 0 && pe.Index < len(out) {
-			if oid := inferParamExprOID(x.Right, scope); oid != 0 {
+			if fixedOID != 0 {
+				out[pe.Index] = fixedOID
+			} else if oid := inferParamExprOID(x.Right, scope); oid != 0 {
 				out[pe.Index] = oid
-			} else if x.Op == query.OpDiv {
-				out[pe.Index] = OIDFloat8
+			} else if def := defaultBinaryOperandOID(x.Op); def != 0 {
+				out[pe.Index] = def
 			}
 		}
 		collectExprParamOIDs(x.Left, scope, out)
 		collectExprParamOIDs(x.Right, scope, out)
 	case *tdbsql.UnaryExpr:
+		if x.Op == query.OpBitNot {
+			if pe, ok := x.Child.(*tdbsql.ParamExpr); ok && pe.Index >= 0 && pe.Index < len(out) {
+				out[pe.Index] = OIDInt8
+			}
+		}
 		collectExprParamOIDs(x.Child, scope, out)
 	case *tdbsql.BetweenExpr:
 		colOID := inferParamExprOID(x.Child, scope)
