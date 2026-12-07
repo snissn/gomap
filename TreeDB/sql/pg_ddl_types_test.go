@@ -513,3 +513,43 @@ func TestPGSerialUnsignedRowColUint64AutoIncrement(t *testing.T) {
 		t.Fatalf("u64 auto-increment ids = (%d, %d, %d), want (1, 10, 11)", id1, id2, id3)
 	}
 }
+
+func TestPGSerialTempTableCleanupResetsSequence(t *testing.T) {
+	db, _, cleanup := openPGDDLTestDB(t)
+	defer cleanup()
+	ctx := context.Background()
+
+	// Create a TEMP SERIAL table on a pinned connection, issue ID 1, then close the connection.
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatalf("db.Conn: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, "CREATE TEMP TABLE tmp_seq_reuse (id SERIAL PRIMARY KEY, v TEXT)"); err != nil {
+		_ = conn.Close()
+		t.Fatalf("CREATE TEMP TABLE: %v", err)
+	}
+	var tmpID int64
+	if err := conn.QueryRowContext(ctx, "INSERT INTO tmp_seq_reuse (v) VALUES ('temp') RETURNING id").Scan(&tmpID); err != nil {
+		_ = conn.Close()
+		t.Fatalf("INSERT TEMP: %v", err)
+	}
+	if tmpID != 1 {
+		_ = conn.Close()
+		t.Fatalf("temp id = %d, want 1", tmpID)
+	}
+	if err := conn.Close(); err != nil {
+		t.Fatalf("conn.Close: %v", err)
+	}
+
+	// Create a permanent table with the same name; its sequence must start fresh at 1.
+	if _, err := db.ExecContext(ctx, "CREATE TABLE tmp_seq_reuse (id SERIAL PRIMARY KEY, v TEXT)"); err != nil {
+		t.Fatalf("CREATE permanent table: %v", err)
+	}
+	var permID int64
+	if err := db.QueryRowContext(ctx, "INSERT INTO tmp_seq_reuse (v) VALUES ('perm') RETURNING id").Scan(&permID); err != nil {
+		t.Fatalf("INSERT permanent: %v", err)
+	}
+	if permID != 1 {
+		t.Fatalf("permanent id after temp-table cleanup = %d, want 1", permID)
+	}
+}

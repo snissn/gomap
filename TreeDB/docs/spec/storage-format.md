@@ -5717,7 +5717,7 @@ Collection metadata under `options` also supports an optional `row_schema`
 field (`CollectionOptions.RowSchema`, JSON key `"row_schema"`, omitted when
 nil) declaring an immutable ordered list of strict typed columns (`int64`,
 `uint64`, `float64`, `bool`, `string`, `bytes`, `json`, `float32_vector`, each
-with `nullable` and optional single `primary_key` flags). `options.row_schema`
+with `nullable`, optional single `primary_key`, and optional `auto_increment` flags). `options.row_schema`
 is permitted only on `EngineRow` and `EngineHybrid` collections using
 `DocumentFormat="template-v1"`, and is rejected fail-closed on `EngineDocument`,
 `EngineColumn`, `EngineVector`, `EngineDefault`, or non-`template-v1` document
@@ -5832,6 +5832,17 @@ Collection metadata persists an optional boolean `ordered_primary_key_ids` on `o
 - `bool`: `"false"` or `"true"`.
 
 All encodings are valid UTF-8 (for string/numeric/bool types), injective, and strictly order-preserving under `bytes.Compare`. When `ordered_primary_key_ids` is `true`, all write paths (`TreeDB/sql` `INSERT`, `TreeDB/pgwire` `COPY FROM STDIN`, and native `Collection.InsertRowBatch` / `Collection.PatchRow`) enforce the invariant fail-closed so the SQL planner and DML fast paths can safely rewrite `WHERE <pk_col> = / BETWEEN / >= / <` and `ORDER BY <pk_col>` directly onto `_id` seeks (`RoutePrimaryKeyRange`). Pre-existing pre-alpha numeric-PK tables created with legacy ASCII decimal `_id` strings do not have `ordered_primary_key_ids: true` and must be rebuilt to use the ordered primary-key encoding.
+
+## SQL SERIAL Auto-Increment Metadata & Sequence Persistence (#6653)
+
+`options.row_schema.columns[]` (`collections.RowColumnDef`) supports an optional boolean `auto_increment` flag (`json:"auto_increment,omitempty"`). `ValidateRowSchema` enforces fail-closed that `auto_increment: true` is permitted only on non-nullable integer columns (`int64` or `uint64`); SQL `CREATE TABLE` and `ALTER TABLE ADD COLUMN` reject `SERIAL`/`SMALLSERIAL`/`BIGSERIAL` fail-closed on engines without a strict `RowSchema` (`document`, `column`, `vector`, or non-`template-v1` `hybrid`) and when combined with explicit `NULL`.
+
+To preserve monotonic `SERIAL` high-water marks across row deletions and database restarts, `TreeDB/sql` persists per-column sequence counters in an internal reserved JSON collection named `_treedb_sql_sequences` (hidden from `ListTables` / `SHOW TABLES` and rejected fail-closed for direct user DDL/DML, matching `_treedb_sql_views`):
+
+- **Document ID:** `<len(table)>:<tableName>:<columnName>` (length-prefixed so schema-qualified names such as `s.t` cannot collide across table/column boundaries).
+- **Document payload (JSON):** `{"table":"<tableName>","column":"<columnName>","value":<int64>}`.
+- **Persistence & reopen semantics:** Every auto-generated value and every explicit insert value exceeding the current high-water mark durably updates the column's `_treedb_sql_sequences` record. On first use after reopen, the counter initializes from `max(persisted, live_column_max)` so deleting the highest-numbered rows never causes previously issued IDs to be reused.
+- **Reset semantics:** Sequence records are cleared only on `DROP TABLE` (including automatic cleanup of connection-owned `TEMP` tables), `TRUNCATE TABLE`, or column-scoped initialization during `ALTER TABLE ... ADD COLUMN ... SERIAL` (which initializes only the newly added column to the backfilled row count while preserving all existing columns' counters).
 
 ## Experimental browser backing storage
 

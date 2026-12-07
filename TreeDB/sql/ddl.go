@@ -1169,9 +1169,12 @@ func execDropOwnedTempTable(ctx context.Context, mgr *collections.CollectionMana
 	}
 	tempTableOwnerMu.Unlock()
 
-	_, err = mgr.DropCollection(name)
+	dropped, err := mgr.DropCollection(name)
 	if err != nil {
 		return err
+	}
+	if dropped {
+		resetTableSerialSequences(mgr, name)
 	}
 	tempTableOwnerMu.Lock()
 	if tempTableOwners[key] == ownerToken {
