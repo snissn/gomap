@@ -303,9 +303,14 @@ func runStoragefuzzCollectionsEncryption(t *testing.T, seed int64, rounds int, b
 		verifyStoragefuzzEncCollectionParity(t, col, model, docs, keySpace, fmt.Sprintf("round%d_post_writes", r))
 
 		// 4. Compact storage, advance durable fallback, plan reachability, and run ColumnAssetGC.
+		// Record pre-compact manifest asset refs so superseded .tca segments that
+		// remain on disk (e.g., Windows dry-run GC where in-place unlink is skipped)
+		// are accounted for in PlanColumnAssetReachability CandidateRefs.
+		preCompactRefs := columnManifestAssetRefsForCollectionM12A(t, db, col)
 		if _, err := col.CompactStorage(ctx, CompactStorageOptions{}); err != nil {
 			t.Fatalf("round %d CompactStorage: %v", r, err)
 		}
+		allSuperseded = append(allSuperseded, preCompactRefs...)
 		if err := db.Checkpoint(); err != nil {
 			t.Fatalf("round %d post-compact Checkpoint: %v", r, err)
 		}
@@ -313,9 +318,10 @@ func runStoragefuzzCollectionsEncryption(t *testing.T, seed int64, rounds int, b
 			t.Fatalf("round %d AdvanceColumnAssetDurableFallback: %v", r, err)
 		}
 
+		activeCandidates := filterExistingTCACandidateRefs(db.ColumnAssetRootDir(), allSuperseded)
 		plan, err := col.PlanColumnAssetReachability(ctx, ColumnAssetReachabilityOptions{
 			Detailed:      true,
-			CandidateRefs: allSuperseded,
+			CandidateRefs: activeCandidates,
 		})
 		if err != nil {
 			t.Fatalf("round %d PlanColumnAssetReachability: %v", r, err)
@@ -329,7 +335,7 @@ func runStoragefuzzCollectionsEncryption(t *testing.T, seed int64, rounds int, b
 			DryRun:                   !exactDeleteSupported,
 			TruncateUnpublishedTails: false,
 			Detailed:                 true,
-			CandidateRefs:            allSuperseded,
+			CandidateRefs:            activeCandidates,
 		})
 		if err != nil {
 			t.Fatalf("round %d ColumnAssetGC: %v", r, err)
@@ -360,7 +366,14 @@ func runStoragefuzzCollectionsEncryption(t *testing.T, seed int64, rounds int, b
 	if err != nil {
 		t.Fatalf("writeColumnPhysicalAssetToManager(deadCandidate): %v", err)
 	}
-	if deadCandidate.FileID == beforeRewriteRefs[0].FileID {
+	deadSharesLiveSegment := false
+	for _, ref := range beforeRewriteRefs {
+		if ref.FileID == deadCandidate.FileID {
+			deadSharesLiveSegment = true
+			break
+		}
+	}
+	if deadSharesLiveSegment {
 		rewriteStats, err := col.ColumnAssetRewrite(ctx, ColumnAssetRewriteOptions{
 			CandidateRefs: []ColumnAssetRef{deadCandidate},
 		})
@@ -381,9 +394,10 @@ func runStoragefuzzCollectionsEncryption(t *testing.T, seed int64, rounds int, b
 		t.Fatalf("post-rewrite AdvanceColumnAssetDurableFallback: %v", err)
 	}
 
+	finalCandidates := filterExistingTCACandidateRefs(db.ColumnAssetRootDir(), allSuperseded)
 	gcPlan, err := col.PlanColumnAssetReachability(ctx, ColumnAssetReachabilityOptions{
 		Detailed:      true,
-		CandidateRefs: allSuperseded,
+		CandidateRefs: finalCandidates,
 	})
 	if err != nil {
 		t.Fatalf("post-rewrite PlanColumnAssetReachability: %v", err)
@@ -400,7 +414,7 @@ func runStoragefuzzCollectionsEncryption(t *testing.T, seed int64, rounds int, b
 		DryRun:                   !exactDeleteSupported,
 		TruncateUnpublishedTails: false,
 		Detailed:                 true,
-		CandidateRefs:            allSuperseded,
+		CandidateRefs:            finalCandidates,
 	})
 	if err != nil {
 		t.Fatalf("post-rewrite ColumnAssetGC: %v", err)
@@ -656,6 +670,30 @@ func runStoragefuzzCollectionsEncryption(t *testing.T, seed int64, rounds int, b
 			t.Fatalf("tampered .tca segment %s: expected ErrAuthFailed on column query, got qErr1=%v qErr2=%v", tamperedPath, qErr1, qErr2)
 		}
 	})
+}
+
+func filterExistingTCACandidateRefs(assetRoot string, refs []ColumnAssetRef) []ColumnAssetRef {
+	if len(refs) == 0 {
+		return nil
+	}
+	out := make([]ColumnAssetRef, 0, len(refs))
+	seen := make(map[ColumnAssetRef]struct{}, len(refs))
+	for _, ref := range refs {
+		if _, dup := seen[ref]; dup {
+			continue
+		}
+		segPath, err := columnAssetSegmentPath(assetRoot, ref)
+		if err != nil {
+			continue
+		}
+		info, err := os.Stat(segPath)
+		if err != nil || info.IsDir() || ref.Offset < 0 || ref.Offset+ref.Length > info.Size() {
+			continue
+		}
+		seen[ref] = struct{}{}
+		out = append(out, ref)
+	}
+	return out
 }
 
 func TestStorageCollectionsEncryptionSmoke(t *testing.T) {
