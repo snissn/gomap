@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math/bits"
 	"runtime"
 	"slices"
 	"sort"
@@ -38,7 +39,8 @@ const columnRetainedSemanticStreamV1ZSTDWindowSize = 1 << 20
 // unrolled assembly path instead of the bounds-exact _safe_ fallback.
 const zstdDecodeFastSlack = 32
 const columnRetainedSemanticStreamV1RawBlockScratchMaxRetainedBytes = 8 << 20
-const columnRetainedSemanticStreamV1RawBlockScratchPoolSlots = 4
+const columnRetainedSemanticStreamV1RawBlockScratchPoolSlots = 16
+const columnRetainedSemanticStreamV1ZSTDScratchMaxRetainedBytes = 4 << 20
 const columnRetainedSemanticStreamV2BlockKeySize = 8
 const preparedSemanticStreamEncoderReserveBytes = 8 << 20
 const preparedSemanticStreamBatchReserveBytes = 1 << 20
@@ -71,10 +73,34 @@ var (
 )
 
 var columnRetainedSemanticStreamV1RawBlockScratchPool = make(chan []byte, columnRetainedSemanticStreamV1RawBlockScratchPoolSlots)
+var columnRetainedSemanticStreamV1ZSTDScratchPool = make(chan []byte, columnRetainedSemanticStreamV1RawBlockScratchPoolSlots)
 var columnRetainedSemanticStreamV1ZSTDEncoderPool = make(chan *zstd.Encoder, max(columnRetainedSemanticStreamV1RawBlockScratchPoolSlots, min(runtime.GOMAXPROCS(0), 32)))
 var columnRetainedSemanticStreamV1ZSTDDecoderPool = make(chan *zstd.Decoder, max(columnRetainedSemanticStreamV1RawBlockScratchPoolSlots, min(runtime.GOMAXPROCS(0), 32)))
 var columnRetainedSemanticStreamV1LZ4CompressorPool = make(chan *lz4.Compressor, max(columnRetainedSemanticStreamV1RawBlockScratchPoolSlots, min(runtime.GOMAXPROCS(0), 32)))
-var columnDeclaredValueSlabPool sync.Pool
+
+// Size-classed slab pools (1x and 1.5x steps from 256 to 262144) avoid
+// cross-size misses between fixed-row prepared blocks, tail blocks, and
+// compaction/row-hybrid merge workers while bounding excess capacity <= 33%.
+var columnDeclaredValueSlabBucketCaps = [...]int{
+	256, 384, 512, 768, 1024, 1536, 2048, 3072,
+	4096, 6144, 8192, 12288, 16384, 24576, 32768, 49152,
+	65536, 98304, 131072, 196608, 262144,
+}
+var columnDeclaredValueSlabPools [len(columnDeclaredValueSlabBucketCaps)]sync.Pool
+
+// Power-of-2 pools for prepared semantic-stream per-path rawValues ([][]byte)
+// and rows ([]uint64) across capacities 8..8192 (indices 0..10).
+const (
+	semanticStreamSlicePoolMinCap   = 8
+	semanticStreamSlicePoolMaxCap   = 8192
+	semanticStreamSlicePoolMinShift = 3
+	semanticStreamSlicePoolBuckets  = 11
+)
+
+var (
+	semanticStreamRawValuesPools [semanticStreamSlicePoolBuckets]sync.Pool
+	semanticStreamRowsPools      [semanticStreamSlicePoolBuckets]sync.Pool
+)
 
 type columnRetainedSemanticStreamSpan struct {
 	start uint32
@@ -99,6 +125,7 @@ type columnRetainedSemanticStreamStreams struct {
 	root                 columnRetainedSemanticStreamPathNode
 	sourceDocs           [][]byte
 	quota                *preparedSemanticStreamBlockQuota
+	localScratch         bool
 	maxPaths             int // zero on the ordinary path
 	maxPathBytes         int
 	maxEntries           int
@@ -388,6 +415,73 @@ func (s *columnRetainedSemanticStreamStreams) reserveEntryHeaderGrowth(oldCap, n
 	return true
 }
 
+func semanticStreamPow2PoolIndex(n int) (int, bool) {
+	if n < semanticStreamSlicePoolMinCap || n > semanticStreamSlicePoolMaxCap || n&(n-1) != 0 {
+		return 0, false
+	}
+	return bits.TrailingZeros(uint(n)) - semanticStreamSlicePoolMinShift, true
+}
+
+func acquireSemanticStreamRawValues(length, capacity int, localScratch bool) [][]byte {
+	if !localScratch {
+		if idx, ok := semanticStreamPow2PoolIndex(capacity); ok {
+			if raw := semanticStreamRawValuesPools[idx].Get(); raw != nil {
+				holder := raw.(*[][]byte)
+				if cap(*holder) == capacity {
+					return (*holder)[:length]
+				}
+			}
+		}
+	}
+	return make([][]byte, length, capacity)
+}
+
+func releaseSemanticStreamRawValues(s [][]byte) {
+	if idx, ok := semanticStreamPow2PoolIndex(cap(s)); ok {
+		full := s[:cap(s)]
+		clear(full)
+		empty := full[:0]
+		semanticStreamRawValuesPools[idx].Put(&empty)
+	}
+}
+
+func acquireSemanticStreamRows(length, capacity int, localScratch bool) []uint64 {
+	if !localScratch {
+		if idx, ok := semanticStreamPow2PoolIndex(capacity); ok {
+			if raw := semanticStreamRowsPools[idx].Get(); raw != nil {
+				holder := raw.(*[]uint64)
+				if cap(*holder) == capacity {
+					return (*holder)[:length]
+				}
+			}
+		}
+	}
+	return make([]uint64, length, capacity)
+}
+
+func releaseSemanticStreamRows(s []uint64) {
+	if idx, ok := semanticStreamPow2PoolIndex(cap(s)); ok {
+		empty := s[:0]
+		semanticStreamRowsPools[idx].Put(&empty)
+	}
+}
+
+func (s *columnRetainedSemanticStreamStreams) release() {
+	if s == nil || s.localScratch {
+		return
+	}
+	for _, stream := range s.byKey {
+		if stream.rawValues != nil {
+			releaseSemanticStreamRawValues(stream.rawValues)
+			stream.rawValues = nil
+		}
+		if stream.rows != nil {
+			releaseSemanticStreamRows(stream.rows)
+			stream.rows = nil
+		}
+	}
+}
+
 func (s *columnRetainedSemanticStreamStreams) appendPreparedValue(p *columnRetainedSemanticStreamPath, row uint64, raw []byte) {
 	if len(p.rawValues) == cap(p.rawValues) {
 		oldCap := cap(p.rawValues)
@@ -398,9 +492,13 @@ func (s *columnRetainedSemanticStreamStreams) appendPreparedValue(p *columnRetai
 		if !s.reserveEntryHeaderGrowth(oldCap, newCap, int(unsafe.Sizeof([]byte{}))) {
 			return
 		}
-		grown := make([][]byte, len(p.rawValues), newCap)
-		copy(grown, p.rawValues)
+		old := p.rawValues
+		grown := acquireSemanticStreamRawValues(len(old), newCap, s.localScratch)
+		copy(grown, old)
 		p.rawValues = grown
+		if !s.localScratch {
+			releaseSemanticStreamRawValues(old)
+		}
 		s.quota.release(int64(oldCap) * int64(unsafe.Sizeof([]byte{})))
 	}
 	if p.rows != nil {
@@ -413,9 +511,13 @@ func (s *columnRetainedSemanticStreamStreams) appendPreparedValue(p *columnRetai
 			if !s.reserveEntryHeaderGrowth(oldCap, newCap, int(unsafe.Sizeof(uint64(0)))) {
 				return
 			}
-			grown := make([]uint64, len(p.rows), newCap)
-			copy(grown, p.rows)
+			old := p.rows
+			grown := acquireSemanticStreamRows(len(old), newCap, s.localScratch)
+			copy(grown, old)
 			p.rows = grown
+			if !s.localScratch {
+				releaseSemanticStreamRows(old)
+			}
 			s.quota.release(int64(oldCap) * int64(unsafe.Sizeof(uint64(0))))
 		}
 		p.rows = append(p.rows, row)
@@ -424,7 +526,7 @@ func (s *columnRetainedSemanticStreamStreams) appendPreparedValue(p *columnRetai
 		if !s.reserveEntryHeaderGrowth(0, capacity, int(unsafe.Sizeof(uint64(0)))) {
 			return
 		}
-		p.rows = make([]uint64, len(p.rawValues), capacity)
+		p.rows = acquireSemanticStreamRows(len(p.rawValues), capacity, s.localScratch)
 		for i := range p.rawValues {
 			p.rows[i] = uint64(i)
 		}
@@ -521,6 +623,7 @@ type columnRetainedSemanticStreamV1StoredBlockEncoder struct {
 	enc             *zstd.Encoder
 	lz4Comp         *lz4.Compressor
 	rawBlockScratch []byte
+	zstdScratch     []byte
 	outputBudget    int64 // prepared-only raw/compressed/wrapper peak; workspace is reserved separately
 }
 
@@ -1467,7 +1570,9 @@ func preparedSemanticStreamBlockFixedReserve(ids, documents [][]byte, columns in
 	cursorPeak := int64(preparedSemanticStreamMaxCursorDescriptors) *
 		(4*int64(unsafe.Sizeof(columnRetainedSemanticStreamV1JSONCursorNode{})) +
 			4*int64(unsafe.Sizeof(columnRetainedSemanticStreamV1JSONCursorMember{})) + 256)
-	declaredPeak := int64(len(documents))*(int64(unsafe.Sizeof(columnDeclaredRow{}))+int64(columns)*int64(unsafe.Sizeof(columnDeclaredValue{}))) +
+	declaredValueCap := columnDeclaredValueSlabAllocCap(len(documents) * columns)
+	declaredPeak := int64(len(documents))*int64(unsafe.Sizeof(columnDeclaredRow{})) +
+		int64(declaredValueCap)*int64(unsafe.Sizeof(columnDeclaredValue{})) +
 		idBytes + 2*int64(maxDocumentBytes)
 	locatorPeak := int64(columnRetainedSemanticStreamV1LocatorBlockArenaCapacity(len(documents))) +
 		int64(len(documents))*int64(unsafe.Sizeof([]byte{})) + sha256.Size
@@ -1517,6 +1622,7 @@ func prepareColumnRetainedSemanticStreamV1StorageBlockWithIDsConstructionAndBloc
 	if err != nil {
 		return columnRetainedSemanticStreamV1PreparedBlock{}, err
 	}
+	defer streams.release()
 	rows := prepared.rows
 	encoderStart := time.Now()
 	storedBlockEncoder, err := newColumnRetainedSemanticStreamV1StoredBlockEncoderForCompression(cfg.TypedColumnSectionCompression, localScratch)
@@ -1524,10 +1630,11 @@ func prepareColumnRetainedSemanticStreamV1StorageBlockWithIDsConstructionAndBloc
 		return columnRetainedSemanticStreamV1PreparedBlock{}, err
 	}
 	if blockBudget > 0 {
-		// Reuse a pooled buffer only when its capacity fits this block's
-		// checked hint. Prepared raw output can take ownership of that backing;
-		// an unrelated larger pooled buffer must not inflate its charge.
-		if cap(storedBlockEncoder.rawBlockScratch) > checkedRawHint+columnRetainedSemanticStreamV1RawBlockScratchGrowthSlack(checkedRawHint) {
+		// Reuse a pooled buffer whenever its capacity fits within a bounded
+		// window of this block's hint and budget; rare uncompressed fallbacks
+		// copy out if the pooled buffer is oversized.
+		maxReuseCap := max(2*(checkedRawHint+columnRetainedSemanticStreamV1RawBlockScratchGrowthSlack(checkedRawHint)), checkedRawHint+(256<<10))
+		if cap(storedBlockEncoder.rawBlockScratch) > maxReuseCap || int64(cap(storedBlockEncoder.rawBlockScratch)) > blockBudget/2 {
 			putColumnRetainedSemanticStreamV1RawBlockScratch(storedBlockEncoder.rawBlockScratch)
 			storedBlockEncoder.rawBlockScratch = nil
 		}
@@ -1599,6 +1706,13 @@ func collectColumnRetainedSemanticStreamV1StorageBlockWithIDsConstruction(
 	}
 	var metrics columnRetainedSemanticStreamV1PrepareMetrics
 	streams := newColumnRetainedSemanticStreamStreams()
+	streams.localScratch = localScratch
+	streamsReturned := false
+	defer func() {
+		if !streamsReturned {
+			streams.release()
+		}
+	}()
 	if blockBudget > 0 {
 		streams.quota = quota
 		streams.maxPaths = preparedSemanticStreamMaxBlockPaths
@@ -1703,6 +1817,7 @@ func collectColumnRetainedSemanticStreamV1StorageBlockWithIDsConstruction(
 			return columnRetainedSemanticStreamV1PreparedBlock{}, nil, 0, fmt.Errorf("%w: retained block %d exceeds raw encoding budget", ErrPreparedInsertResourceLimit, start)
 		}
 	}
+	streamsReturned = true
 	return columnRetainedSemanticStreamV1PreparedBlock{
 		start:                      start,
 		rows:                       rows,
@@ -1723,6 +1838,9 @@ func preparedSemanticStreamBlockBackingBytes(block columnRetainedSemanticStreamV
 		for _, value := range row.Values {
 			bytes = saturatingAddNonNegativeInt64(bytes, int64(cap(value.Float32Vector)*4+cap(value.DenseNumericVector)+cap(value.Uint32List)*4+cap(value.AdjacencyList)*4+cap(value.Bytes)+cap(value.StringBytes)))
 		}
+	}
+	if tail := preparedDeclaredValueSlabTailBytes([][]columnDeclaredValue{block.declaredValues}); tail > 0 {
+		bytes = saturatingAddNonNegativeInt64(bytes, tail)
 	}
 	return bytes
 }
@@ -2615,52 +2733,87 @@ func newColumnRetainedSemanticStreamV1StoredBlockEncoder() (*columnRetainedSeman
 
 const columnDeclaredValueSlabPoolMaxElements = 262144
 
+func columnDeclaredValueSlabBucketForSize(n int) (int, int, bool) {
+	if n <= 0 || n > columnDeclaredValueSlabPoolMaxElements {
+		return 0, 0, false
+	}
+	for i, capLimit := range columnDeclaredValueSlabBucketCaps {
+		if n <= capLimit {
+			return i, capLimit, true
+		}
+	}
+	return 0, 0, false
+}
+
+func columnDeclaredValueSlabBucketForCap(c int) (int, bool) {
+	if c < columnDeclaredValueSlabBucketCaps[0] || c > columnDeclaredValueSlabPoolMaxElements {
+		return 0, false
+	}
+	for i, capLimit := range columnDeclaredValueSlabBucketCaps {
+		if c == capLimit {
+			return i, true
+		}
+		if c < capLimit {
+			return 0, false
+		}
+	}
+	return 0, false
+}
+
+func columnDeclaredValueSlabAllocCap(n int) int {
+	if n <= 0 {
+		return 0
+	}
+	if _, allocCap, ok := columnDeclaredValueSlabBucketForSize(n); ok {
+		return allocCap
+	}
+	return n
+}
+
+func preparedDeclaredValueSlabTailBytes(slabs [][]columnDeclaredValue) int64 {
+	var tail int64
+	elemBytes := int64(unsafe.Sizeof(columnDeclaredValue{}))
+	for _, slab := range slabs {
+		if extra := cap(slab) - len(slab); extra > 0 {
+			tail = saturatingAddNonNegativeInt64(tail, int64(extra)*elemBytes)
+		}
+	}
+	return tail
+}
+
 func acquireColumnDeclaredValueSlab(n int) []columnDeclaredValue {
 	if n <= 0 {
 		return nil
 	}
-	if n <= columnDeclaredValueSlabPoolMaxElements {
-		if raw := columnDeclaredValueSlabPool.Get(); raw != nil {
+	if idx, allocCap, ok := columnDeclaredValueSlabBucketForSize(n); ok {
+		if raw := columnDeclaredValueSlabPools[idx].Get(); raw != nil {
 			holder := raw.(*[]columnDeclaredValue)
 			pooled := *holder
-			if cap(pooled) == n {
+			if cap(pooled) >= n {
 				return pooled[:n]
 			}
-			columnDeclaredValueSlabPool.Put(holder)
 		}
+		return make([]columnDeclaredValue, n, allocCap)
 	}
 	return make([]columnDeclaredValue, n)
 }
 
 func acquireColumnDeclaredValueSlabLoose(n int) []columnDeclaredValue {
-	if n <= 0 {
-		return nil
-	}
-	if n <= columnDeclaredValueSlabPoolMaxElements {
-		maxCap := n * 2
-		if n+4096 > maxCap {
-			maxCap = n + 4096
-		}
-		if raw := columnDeclaredValueSlabPool.Get(); raw != nil {
-			holder := raw.(*[]columnDeclaredValue)
-			pooled := *holder
-			if cap(pooled) >= n && cap(pooled) <= maxCap {
-				return pooled[:n]
-			}
-			columnDeclaredValueSlabPool.Put(holder)
-		}
-	}
-	return make([]columnDeclaredValue, n)
+	return acquireColumnDeclaredValueSlab(n)
 }
 
 func releaseColumnDeclaredValueSlabs(slabs [][]columnDeclaredValue) {
 	for _, slab := range slabs {
-		if len(slab) == 0 || cap(slab) > columnDeclaredValueSlabPoolMaxElements {
+		if len(slab) == 0 {
+			continue
+		}
+		idx, ok := columnDeclaredValueSlabBucketForCap(cap(slab))
+		if !ok {
 			continue
 		}
 		clear(slab)
 		s := slab[:0]
-		columnDeclaredValueSlabPool.Put(&s)
+		columnDeclaredValueSlabPools[idx].Put(&s)
 	}
 }
 
@@ -2714,14 +2867,19 @@ func newColumnRetainedSemanticStreamV1StoredBlockEncoderForCompression(compressi
 		}
 	}
 	var scratch []byte
+	var zstdScratch []byte
 	if !localScratch {
 		scratch = getColumnRetainedSemanticStreamV1RawBlockScratch()
+		if enc != nil {
+			zstdScratch = getColumnRetainedSemanticStreamV1ZSTDScratch()
+		}
 	}
 	return &columnRetainedSemanticStreamV1StoredBlockEncoder{
 		codec:           codec,
 		enc:             enc,
 		lz4Comp:         lz4Comp,
 		rawBlockScratch: scratch,
+		zstdScratch:     zstdScratch,
 		localScratch:    localScratch,
 	}, nil
 }
@@ -2730,13 +2888,15 @@ func (e *columnRetainedSemanticStreamV1StoredBlockEncoder) close() {
 	if e == nil {
 		return
 	}
-	// The pool has four slots of at most 8 MiB. Bounded callers charge that
+	// The pool has bounded slots of at most 8 MiB. Bounded callers charge that
 	// fixed idle pool separately from the request's in-use scratch; raw block
 	// fallbacks transfer ownership to the returned block and clear this field.
 	if !e.localScratch {
 		putColumnRetainedSemanticStreamV1RawBlockScratch(e.rawBlockScratch)
+		putColumnRetainedSemanticStreamV1ZSTDScratch(e.zstdScratch)
 	}
 	e.rawBlockScratch = nil
+	e.zstdScratch = nil
 	if e.lz4Comp != nil {
 		if !e.localScratch {
 			select {
@@ -2778,6 +2938,27 @@ func putColumnRetainedSemanticStreamV1RawBlockScratch(scratch []byte) {
 	}
 	select {
 	case columnRetainedSemanticStreamV1RawBlockScratchPool <- scratch[:0]:
+	default:
+	}
+}
+
+func getColumnRetainedSemanticStreamV1ZSTDScratch() []byte {
+	select {
+	case pooled := <-columnRetainedSemanticStreamV1ZSTDScratchPool:
+		if cap(pooled) <= columnRetainedSemanticStreamV1ZSTDScratchMaxRetainedBytes {
+			return pooled[:0]
+		}
+	default:
+	}
+	return nil
+}
+
+func putColumnRetainedSemanticStreamV1ZSTDScratch(scratch []byte) {
+	if scratch == nil || cap(scratch) == 0 || cap(scratch) > columnRetainedSemanticStreamV1ZSTDScratchMaxRetainedBytes {
+		return
+	}
+	select {
+	case columnRetainedSemanticStreamV1ZSTDScratchPool <- scratch[:0]:
 	default:
 	}
 }
@@ -2915,7 +3096,7 @@ func (e *columnRetainedSemanticStreamV1StoredBlockEncoder) encodeWithRawLimitBud
 	if e.enc == nil {
 		return nil, errors.New("collections: semantic-stream-v1 retained block zstd encoder is closed")
 	}
-	var compressed []byte
+	var dst []byte
 	if outputBudget > 0 {
 		maximumCompressed := e.enc.MaxEncodedSize(len(raw))
 		wrapperMaximum := len(columnRetainedSemanticStreamV1BlockZSTDMagic) + binary.MaxVarintLen64 + maximumCompressed
@@ -2923,9 +3104,15 @@ func (e *columnRetainedSemanticStreamV1StoredBlockEncoder) encodeWithRawLimitBud
 		if peak > outputBudget {
 			return nil, fmt.Errorf("%w: retained block output peak %d exceeds encoding budget %d", ErrPreparedInsertResourceLimit, peak, outputBudget)
 		}
-		compressed = e.enc.EncodeAll(raw, nil)
+		if cap(e.zstdScratch) <= 2*maximumCompressed+64<<10 {
+			dst = e.zstdScratch[:0]
+		}
 	} else {
-		compressed = e.enc.EncodeAll(raw, nil)
+		dst = e.zstdScratch[:0]
+	}
+	compressed := e.enc.EncodeAll(raw, dst)
+	if cap(compressed) <= columnRetainedSemanticStreamV1ZSTDScratchMaxRetainedBytes {
+		e.zstdScratch = compressed[:0]
 	}
 	var rawLengthHeader [binary.MaxVarintLen64]byte
 	storedLength := len(columnRetainedSemanticStreamV1BlockZSTDMagic) + binary.PutUvarint(rawLengthHeader[:], uint64(len(raw))) + len(compressed)

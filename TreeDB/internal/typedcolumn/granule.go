@@ -1125,8 +1125,6 @@ func decodeZstdPayload(label string, payload []byte, rawBytes int, dst []byte) (
 	}
 	if cap(decodeDst) >= needCap {
 		decodeDst = decodeDst[:0:needCap]
-	} else if cap(decodeDst) >= rawBytes {
-		decodeDst = decodeDst[:0:rawBytes]
 	} else {
 		decodeDst = make([]byte, 0, needCap)
 	}

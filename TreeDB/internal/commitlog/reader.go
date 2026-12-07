@@ -220,7 +220,7 @@ func (r *Reader) readSegmentPayloadWithCompressionBuffers(commandMode, allowComp
 			}
 			r.dec = dec
 		}
-		dst := resizeReaderBuffer(decodedBuf, int(rawLen))[:0]
+		dst := resizeReaderBuffer(decodedBuf, commitlogZstdDecodeDstCap(rawLen))[:0]
 		decoded, err := r.dec.DecodeAll(payload[4:], dst)
 		if err != nil || uint32(len(decoded)) != rawLen {
 			return nil, ErrCorrupt
@@ -232,6 +232,20 @@ func (r *Reader) readSegmentPayloadWithCompressionBuffers(commandMode, allowComp
 	}
 
 	return payload, nil
+}
+
+// commitlogZstdDecodeFastSlack is the trailing capacity slack (>= zstd's
+// compressedBlockOverAlloc = 32 B) needed so zstd.DecodeAll selects its fast
+// unrolled assembly path instead of the bounds-exact _safe_ fallback.
+const commitlogZstdDecodeFastSlack = 32
+
+func commitlogZstdDecodeDstCap(rawLen uint32) int {
+	maxInt := int(^uint(0) >> 1)
+	n := int(rawLen)
+	if n > maxInt-commitlogZstdDecodeFastSlack {
+		return n
+	}
+	return n + commitlogZstdDecodeFastSlack
 }
 
 func resizeReaderBuffer(buf *[]byte, size int) []byte {

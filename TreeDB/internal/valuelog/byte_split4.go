@@ -301,7 +301,9 @@ func decodeByteSplit4PayloadWithDecoder(dec *zstd.Decoder, payload []byte, rawLe
 	compPlanes := bits.OnesCount8(planeMask)
 	var decBuf []byte
 	if compPlanes > 0 {
-		decBuf = make([]byte, 0, compPlanes*elems)
+		// +zstdDecodeFastSlack (+32 B) ensures even the final compressed plane
+		// exits zstd's bounds-exact _safe_ asm fallback.
+		decBuf = make([]byte, 0, compPlanes*elems+zstdDecodeFastSlack)
 	}
 
 	for p := 0; p < 4; p++ {

@@ -3614,7 +3614,7 @@ func sectionPayloadBytesWithKnownRawLength(section ColumnPartImageSection, paylo
 		if rawBytes > maxRawBytes {
 			return nil, fmt.Errorf("typedcolumn: %s compressed raw bytes=%d exceeds max=%d", label, rawBytes, maxRawBytes)
 		}
-		return decodeZstdPayload(label+" section", payload, rawBytes, make([]byte, 0, rawBytes))
+		return decodeZstdPayload(label+" section", payload, rawBytes, nil)
 	default:
 		return nil, fmt.Errorf("typedcolumn: %s section compression=%s is unsupported", label, section.Compression)
 	}

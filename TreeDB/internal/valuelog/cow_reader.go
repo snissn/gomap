@@ -1351,12 +1351,20 @@ func (d *COWDecoder) Decode(frame FrameHeader, payload, dst []byte) ([]byte, err
 		return nil, ErrCorrupt
 	}
 	need := len(dst)
+	fastCap := need
+	if cap(dst) >= need+zstdDecodeFastSlack {
+		fastCap = need + zstdDecodeFastSlack
+	}
+	dstFast := dst[:0:fastCap]
 	dst = dst[:need:need]
 	var out []byte
 	var err error
 	switch BlockCodec(frame.Reserved) {
 	case BlockCodecNone, BlockCodecZSTD:
-		out, err = d.decoder.DecodeAll(payload, dst[:0])
+		out, err = d.decoder.DecodeAll(payload, dstFast)
+		if err == nil && len(out) == need {
+			out = out[:need:need]
+		}
 	case BlockCodecZSTDByteSplit4:
 		out, err = decodeByteSplit4PayloadWithDecoder(d.decoder, payload, uint32(need), dst)
 	case BlockCodecSnappy:
