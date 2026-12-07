@@ -29385,6 +29385,9 @@ func (c *Collection) ScanDocumentIDsFunc(maxDocuments int, fn func([]byte) (bool
 }
 
 func (c *Collection) scanDocumentIDsFuncUnchecked(maxDocuments int, fn func([]byte) (bool, error)) (bool, error) {
+	if c != nil && columnStoreOmitPrimaryKeyIndex(c.currentMeta()) {
+		return false, ErrPrimaryKeyIndexOmitted
+	}
 	if c != nil && c.nativeJSON != nil {
 		if fn == nil {
 			return false, errors.New("collections: scan callback is nil")
@@ -29464,6 +29467,9 @@ func (c *Collection) scanDocumentIDsFuncUnchecked(maxDocuments int, fn func([]by
 func (c *Collection) ScanDocumentIDsPhysicalFunc(maxEntries int, fn func([]byte) (bool, error)) (inspected int, truncated bool, err error) {
 	if c != nil && c.RLSEnabled() {
 		return 0, false, ErrRLSMissingPrincipal
+	}
+	if c != nil && columnStoreOmitPrimaryKeyIndex(c.currentMeta()) {
+		return 0, false, ErrPrimaryKeyIndexOmitted
 	}
 	if c != nil && c.nativeJSON != nil {
 		return c.nativeScanDocumentIDsPhysical(maxEntries, fn)
@@ -29560,6 +29566,9 @@ func (c *Collection) scanDocumentsFunc(afterID []byte, maxDocuments int, fn func
 }
 
 func (c *Collection) scanDocumentsFuncWithVectorMutationState(afterID []byte, maxDocuments int, fn func(DocumentRecord) (bool, error), admissionLocked, vectorMutationLocked bool) (bool, error) {
+	if c != nil && columnStoreOmitPrimaryKeyIndex(c.currentMeta()) {
+		return false, ErrPrimaryKeyIndexOmitted
+	}
 	if c != nil && c.nativeJSON != nil {
 		return c.nativeScanDocuments(afterID, maxDocuments, true, fn)
 	}

@@ -282,6 +282,9 @@ func (c *Collection) CountDocuments(ctx context.Context, filter DocumentFilter, 
 	// Covering index fast path (disabled when RLS is enforced because covering
 	// index entries do not evaluate document-level RLS policies).
 	meta := c.currentMeta()
+	if columnStoreOmitPrimaryKeyIndex(meta) {
+		return CountResult{}, ErrPrimaryKeyIndexOmitted
+	}
 	if !rlsEnforce {
 		if req, empty, ok := planCoveringCountQuery(meta, filter, opts.Limit, maxScan); ok {
 			if empty {
@@ -420,6 +423,9 @@ func (c *Collection) CountDocuments(ctx context.Context, filter DocumentFilter, 
 func (c *Collection) ScanDocumentsByFilter(ctx context.Context, filter DocumentFilter, maxResults int, maxScan int) ([]DocumentRecord, bool, error) {
 	if c == nil {
 		return nil, false, errCollectionNil
+	}
+	if columnStoreOmitPrimaryKeyIndex(c.currentMeta()) {
+		return nil, false, ErrPrimaryKeyIndexOmitted
 	}
 	if ctx == nil {
 		ctx = context.Background()
@@ -1412,12 +1418,18 @@ func (c *Collection) ScanBorrowedDocumentsRangeFunc(opts PrimaryKeyRangeScanOpti
 	if c.RLSEnabled() {
 		return false, ErrRLSMissingPrincipal
 	}
+	if c != nil && columnStoreOmitPrimaryKeyIndex(c.currentMeta()) {
+		return false, ErrPrimaryKeyIndexOmitted
+	}
 	return c.scanBorrowedDocumentsRangeFuncUnchecked(opts, maxDocuments, fn)
 }
 
 // ScanBorrowedDocumentsRangeFuncContext is the context-aware form of
 // ScanBorrowedDocumentsRangeFunc that enforces RLS when enabled.
 func (c *Collection) ScanBorrowedDocumentsRangeFuncContext(ctx context.Context, opts PrimaryKeyRangeScanOptions, maxDocuments int, fn func(BorrowedDocumentRecord) (bool, error)) (bool, error) {
+	if c != nil && columnStoreOmitPrimaryKeyIndex(c.currentMeta()) {
+		return false, ErrPrimaryKeyIndexOmitted
+	}
 	if !c.RLSEnabled() {
 		return c.scanBorrowedDocumentsRangeFuncUnchecked(opts, maxDocuments, fn)
 	}

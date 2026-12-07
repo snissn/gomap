@@ -533,6 +533,35 @@ func (c *Collection) loadColumnStoreCompactionStateWithBudget(ctx context.Contex
 }
 
 func (c *Collection) materializeColumnStoreCompactionRows(ctx context.Context, state columnStoreCompactionState, readIntegrity ColumnAssetReadIntegrity) ([]columnDeclaredRow, columnPhysicalScanDiagnostics, error) {
+	if columnStoreOmitPrimaryKeyIndex(state.meta) {
+		genSet := make(map[uint64]struct{}, len(state.records))
+		for _, rec := range state.records {
+			if !bytes.HasPrefix(rec.key, columnManifestPartRecordPrefixBytes) {
+				continue
+			}
+			part, err := decodeColumnManifestPartRecord(rec.value)
+			if err != nil {
+				return nil, columnPhysicalScanDiagnostics{}, err
+			}
+			if part.PartRole == ColumnManifestPartRoleTombstone {
+				continue
+			}
+			if part.AssetRef.Generation != 0 {
+				genSet[part.AssetRef.Generation] = struct{}{}
+			}
+		}
+		if len(genSet) == 0 {
+			return nil, columnPhysicalScanDiagnostics{}, nil
+		}
+		rows, physBytes, err := c.materializeInsertOnlyWindowRows(ctx, state, genSet, readIntegrity)
+		if err != nil {
+			return nil, columnPhysicalScanDiagnostics{}, err
+		}
+		return rows, columnPhysicalScanDiagnostics{
+			RowsScanned:          len(rows),
+			PhysicalBytesScanned: physBytes,
+		}, nil
+	}
 	visible, err := c.scanColumnPhysicalVisibleRowsAtSnapshotForTargetsWithReadCache(state.snap, state.catalog, state.meta.Name, state.baseRoot, state.cfg, true, nil, nil, readIntegrity, ctx, nil, len(state.cfg.Columns))
 	if err != nil {
 		return nil, visible.Diagnostics, err

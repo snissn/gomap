@@ -661,3 +661,145 @@ func TestColumnSortKeyMultiColumnAscDesc(t *testing.T) {
 		t.Fatalf("auth group count=%+v want auth=3", qRes.Groups)
 	}
 }
+
+func TestOmitPrimaryKeyIndexForcedCompactionPreservesRepeatedIDs(t *testing.T) {
+	dir := t.TempDir()
+	d := openOmitPKTestDB6720(t, dir)
+	defer func() { _ = d.Close() }()
+
+	mgr := NewCollectionManager(d)
+	_, err := mgr.CreateCollection(&CollectionMeta{
+		Name: "dup_logs",
+		Options: CollectionOptions{
+			PrimaryLayout: PrimaryLayoutColumnShredded,
+			ColumnStore: &ColumnStoreConfig{
+				Enabled:                 true,
+				OmitPrimaryKeyIndex:     true,
+				RetainedPayload:         ColumnRetainedPayloadNonColumn,
+				RetainedPayloadEncoding: ColumnRetainedPayloadEncodingSemanticStreamV1,
+				Columns: []ColumnStoreColumn{
+					{Name: "ServiceName", Path: "ServiceName", ValueType: ColumnStoreValueString, Owner: TypedStorageOwnerColumnPart, Dictionary: true},
+					{Name: "Timestamp", Path: "Timestamp", ValueType: ColumnStoreValueInt64, Owner: TypedStorageOwnerColumnPart},
+				},
+				SortKey: []ColumnSortKey{
+					{Column: "ServiceName", Desc: false},
+					{Column: "Timestamp", Desc: true},
+				},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection("dup_logs")
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+
+	// Append two batches that reuse the exact same document ID.
+	if _, err := col.InsertBatch([][]byte{[]byte("same-id")}, [][]byte{[]byte(`{"ServiceName":"auth","Timestamp":100}`)}); err != nil {
+		t.Fatalf("InsertBatch(1): %v", err)
+	}
+	if _, err := col.InsertBatch([][]byte{[]byte("same-id")}, [][]byte{[]byte(`{"ServiceName":"auth","Timestamp":200}`)}); err != nil {
+		t.Fatalf("InsertBatch(2): %v", err)
+	}
+
+	ctx := context.Background()
+	before, err := col.CountDocuments(ctx, DocumentFilter{}, CountOptions{})
+	if err != nil {
+		t.Fatalf("CountDocuments before force compact: %v", err)
+	}
+	if before.Count != 2 {
+		t.Fatalf("count before force compact=%d want 2", before.Count)
+	}
+
+	stats, err := col.ColumnStoreCompact(ctx, ColumnStoreCompactOptions{Force: true})
+	if err != nil {
+		t.Fatalf("ColumnStoreCompact(Force: true): %v", err)
+	}
+	if !stats.Compacted || stats.RowsCompacted != 2 {
+		t.Fatalf("force compact stats=%+v want Compacted=true RowsCompacted=2", stats)
+	}
+
+	after, err := col.CountDocuments(ctx, DocumentFilter{}, CountOptions{})
+	if err != nil {
+		t.Fatalf("CountDocuments after force compact: %v", err)
+	}
+	if after.Count != 2 {
+		t.Fatalf("count after force compact=%d want 2", after.Count)
+	}
+
+	activeGen := col.currentMeta().Options.ColumnStore.ActiveManifest.Generation
+	partRows := typedColumnPartRowsForGeneration1778(t, d, col, activeGen)
+	if len(partRows) != 2 {
+		t.Fatalf("compacted part rows=%d want 2", len(partRows))
+	}
+	if partRows[0].Values["Timestamp"].Int64 != 200 || partRows[1].Values["Timestamp"].Int64 != 100 {
+		t.Fatalf("compacted timestamps=[%d, %d] want [200, 100]", partRows[0].Values["Timestamp"].Int64, partRows[1].Values["Timestamp"].Int64)
+	}
+}
+
+func TestOmitPrimaryKeyIndexPrimaryScansFailClosed(t *testing.T) {
+	dir := t.TempDir()
+	d := openOmitPKTestDB6720(t, dir)
+	defer func() { _ = d.Close() }()
+
+	mgr := NewCollectionManager(d)
+	_, err := mgr.CreateCollection(&CollectionMeta{
+		Name: "scan_fail_closed",
+		Options: CollectionOptions{
+			PrimaryLayout: PrimaryLayoutColumnShredded,
+			ColumnStore: &ColumnStoreConfig{
+				Enabled:             true,
+				OmitPrimaryKeyIndex: true,
+				RetainedPayload:     ColumnRetainedPayloadNone,
+				Columns: []ColumnStoreColumn{
+					{Name: "ServiceName", Path: "ServiceName", ValueType: ColumnStoreValueString, Owner: TypedStorageOwnerColumnPart, Dictionary: true},
+					{Name: "Timestamp", Path: "Timestamp", ValueType: ColumnStoreValueInt64, Owner: TypedStorageOwnerColumnPart},
+				},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection("scan_fail_closed")
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+	if _, err := col.InsertBatch([][]byte{[]byte("r1")}, [][]byte{[]byte(`{"ServiceName":"auth","Timestamp":42}`)}); err != nil {
+		t.Fatalf("InsertBatch: %v", err)
+	}
+
+	ctx := context.Background()
+	if _, err := col.ScanBorrowedDocumentsFunc(10, func(BorrowedDocumentRecord) (bool, error) { return true, nil }); !errors.Is(err, ErrPrimaryKeyIndexOmitted) {
+		t.Fatalf("ScanBorrowedDocumentsFunc err=%v want ErrPrimaryKeyIndexOmitted", err)
+	}
+	if _, err := col.ScanBorrowedDocumentsAfterFunc([]byte("a"), 10, func(BorrowedDocumentRecord) (bool, error) { return true, nil }); !errors.Is(err, ErrPrimaryKeyIndexOmitted) {
+		t.Fatalf("ScanBorrowedDocumentsAfterFunc err=%v want ErrPrimaryKeyIndexOmitted", err)
+	}
+	if err := col.ScanBorrowedDocumentsParallel(ctx, ParallelRowScanOptions{}, func(int, func() (BorrowedDocumentRecord, bool, error)) error { return nil }); !errors.Is(err, ErrPrimaryKeyIndexOmitted) {
+		t.Fatalf("ScanBorrowedDocumentsParallel err=%v want ErrPrimaryKeyIndexOmitted", err)
+	}
+	if _, err := col.ScanBorrowedDocumentsRangeFunc(PrimaryKeyRangeScanOptions{}, 10, func(BorrowedDocumentRecord) (bool, error) { return true, nil }); !errors.Is(err, ErrPrimaryKeyIndexOmitted) {
+		t.Fatalf("ScanBorrowedDocumentsRangeFunc err=%v want ErrPrimaryKeyIndexOmitted", err)
+	}
+	if _, _, err := col.ScanDocuments(10); !errors.Is(err, ErrPrimaryKeyIndexOmitted) {
+		t.Fatalf("ScanDocuments err=%v want ErrPrimaryKeyIndexOmitted", err)
+	}
+	if _, err := col.ScanDocumentIDsFunc(10, func([]byte) (bool, error) { return true, nil }); !errors.Is(err, ErrPrimaryKeyIndexOmitted) {
+		t.Fatalf("ScanDocumentIDsFunc err=%v want ErrPrimaryKeyIndexOmitted", err)
+	}
+	if _, _, err := col.ScanDocumentIDsPhysicalFunc(10, func([]byte) (bool, error) { return true, nil }); !errors.Is(err, ErrPrimaryKeyIndexOmitted) {
+		t.Fatalf("ScanDocumentIDsPhysicalFunc err=%v want ErrPrimaryKeyIndexOmitted", err)
+	}
+	filter := DocumentFilter{
+		Predicates: []FieldPredicate{{Field: "ServiceName", Op: FilterOpEq, Value: FieldValue{Kind: FieldValueString, Str: "auth"}}},
+	}
+	if _, err := col.CountDocuments(ctx, filter, CountOptions{}); !errors.Is(err, ErrPrimaryKeyIndexOmitted) {
+		t.Fatalf("filtered CountDocuments err=%v want ErrPrimaryKeyIndexOmitted", err)
+	}
+	if _, _, err := col.ScanDocumentsByFilter(ctx, filter, 10, 10); !errors.Is(err, ErrPrimaryKeyIndexOmitted) {
+		t.Fatalf("ScanDocumentsByFilter err=%v want ErrPrimaryKeyIndexOmitted", err)
+	}
+}
