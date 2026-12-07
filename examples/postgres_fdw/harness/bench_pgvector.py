@@ -173,22 +173,11 @@ def copy_text(conn, sql, payload_bytes):
             pq.PQclear(res)
 
 
-def wal_excl_mib(root: Path) -> float:
-    total = 0
-    for p in root.rglob("*"):
-        if not p.is_file():
-            continue
-        rel = str(p.relative_to(root))
-        if rel.startswith("wal/") or "/wal/" in rel:
-            continue
-        total += p.stat().st_size
-    return total / (1024 * 1024)
-
-
 def wal_excl_breakdown(root: Path) -> dict:
-    """Return WAL-excluded MiB broken down by top-level subdir/file under root (and collections/*)."""
+    """Return exact WAL-excluded totals and per-subdir MiB breakdown under root."""
     if not root.exists():
-        return {}
+        return {"total_bytes": 0, "total_mib": 0.0, "buckets_mib": {}}
+    total_bytes = 0
     buckets = {}
     for p in root.rglob("*"):
         if not p.is_file():
@@ -197,12 +186,22 @@ def wal_excl_breakdown(root: Path) -> dict:
         parts = rel.parts
         if any(part.lower() in ("wal", "journal", "commitlog") for part in parts) or p.suffix.lower() == ".wal":
             continue
+        sz = p.stat().st_size
+        total_bytes += sz
         if len(parts) >= 2 and parts[0] == "collections":
             key = f"collections/{parts[1]}" if len(parts) == 2 else f"collections/{parts[1]}/{parts[2]}"
         else:
             key = parts[0]
-        buckets[key] = buckets.get(key, 0) + p.stat().st_size
-    return {k: round(v / (1024 * 1024), 2) for k, v in sorted(buckets.items(), key=lambda kv: -kv[1]) if v >= 65536}
+        buckets[key] = buckets.get(key, 0) + sz
+    return {
+        "total_bytes": total_bytes,
+        "total_mib": round(total_bytes / (1024 * 1024), 2),
+        "buckets_mib": {k: round(v / (1024 * 1024), 2) for k, v in sorted(buckets.items(), key=lambda kv: -kv[1]) if v >= 65536},
+    }
+
+
+def wal_excl_mib(root: Path) -> float:
+    return wal_excl_breakdown(root)["total_bytes"] / (1024 * 1024)
 
 
 def run_queries_1c(conn, sql_list, truths, setup_sqls=()):
@@ -582,7 +581,7 @@ def run_codec_sweep_case(dsn, tdb_dir: Path, n_rows: int, dims: int, n_queries: 
             c.query(f"SELECT treedb_rebuild_vector_index('{tdb_tbl}'::regclass)")
             tdb_build_s = time.perf_counter() - t1
             disk_bd = wal_excl_breakdown(tdb_dir)
-            tdb_disk_mib = disk_bd["total_mib"]
+            tdb_disk_mib = disk_bd["total_bytes"] / (1024 * 1024)
 
             tdb_sql_unf = [f"SELECT id, treedb_vector_distance(emb, ARRAY[{','.join(f'{x:.5f}' for x in q)}]::float4[], '{tdb_metric}') AS d FROM {tdb_tbl} ORDER BY d LIMIT 10" for q in queries]
             tdb_sql_flt = [f"SELECT id, treedb_vector_distance(emb, ARRAY[{','.join(f'{x:.5f}' for x in q)}]::float4[], '{tdb_metric}') AS d FROM {tdb_tbl} WHERE cat = 'c0' ORDER BY d LIMIT 10" for q in queries]
@@ -681,9 +680,10 @@ def run_hybrid_bench(dsn, tdb_dir: Path, n_rows: int, dims: int, n_queries: int,
         c.query(f"SELECT treedb_rebuild_vector_index('{tdb_tbl}'::regclass)")
 
         half = n_rows // 2
+        pk_target = min(12345, max(1, n_rows // 4))
         sql_res = {}
         for qname, tmpl, float_cols in [
-            ("pk_point", "SELECT id, cat, f8 FROM {tbl} WHERE id = 12345", (2,)),
+            ("pk_point", f"SELECT id, cat, f8 FROM {{tbl}} WHERE id = {pk_target}", (2,)),
             ("sec_idx_limit100", "SELECT id, cat, f8 FROM {tbl} WHERE cat = 'c0' ORDER BY id ASC LIMIT 100", (2,)),
             ("count_star", "SELECT COUNT(*) FROM {tbl}", ()),
             ("grp_float8_sum_min_max", "SELECT cat, COUNT(*), SUM(f8), MIN(f8), MAX(f8) FROM {tbl} GROUP BY cat ORDER BY cat", (2, 3, 4)),
