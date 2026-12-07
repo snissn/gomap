@@ -2095,7 +2095,7 @@ func inferCTASExprType(
 		return "BOOL"
 	case *FuncExpr:
 		switch n.Name {
-		case "COUNT", "LENGTH", "CHAR_LENGTH", "CHARACTER_LENGTH", "OCTET_LENGTH", "ARRAY_LENGTH", "STRPOS", "POSITION", "ASCII":
+		case "COUNT", "LENGTH", "CHAR_LENGTH", "CHARACTER_LENGTH", "OCTET_LENGTH", "BIT_LENGTH", "ARRAY_LENGTH", "STRPOS", "POSITION", "ASCII":
 			return "BIGINT"
 		case "SIGN":
 			if len(n.Args) > 0 {
@@ -2146,12 +2146,20 @@ func inferCTASExprType(
 				return t
 			}
 			return ""
-		case "SUM", "MIN", "MAX", "NULLIF":
+		case "SUM":
+			if len(n.Args) > 0 {
+				if inferCTASExprType(ctx, mgr, n.Args[0], sourceTypes, params, cteSchemas, seenViews, errOut) == "DOUBLE" {
+					return "DOUBLE"
+				}
+			}
+			// SUM over integer inputs can widen to uint64 or float64 on overflow.
+			return ctasTypeMixed
+		case "MIN", "MAX", "NULLIF":
 			if len(n.Args) > 0 {
 				return inferCTASExprType(ctx, mgr, n.Args[0], sourceTypes, params, cteSchemas, seenViews, errOut)
 			}
 			return ""
-		case "COALESCE":
+		case "COALESCE", "GREATEST", "LEAST":
 			branchTypes := make([]string, 0, len(n.Args))
 			for _, a := range n.Args {
 				if t := inferCTASExprType(ctx, mgr, a, sourceTypes, params, cteSchemas, seenViews, errOut); t != "" {
@@ -2171,7 +2179,15 @@ func inferCTASExprType(
 			return "BIGINT"
 		case "PERCENT_RANK", "CUME_DIST", "AVG":
 			return "DOUBLE"
-		case "SUM", "MIN", "MAX", "FIRST_VALUE", "LAST_VALUE", "NTH_VALUE":
+		case "SUM":
+			if len(n.Func.Args) > 0 {
+				if inferCTASExprType(ctx, mgr, n.Func.Args[0], sourceTypes, params, cteSchemas, seenViews, errOut) == "DOUBLE" {
+					return "DOUBLE"
+				}
+			}
+			// Window SUM over integer inputs can widen to uint64 or float64 on overflow.
+			return ctasTypeMixed
+		case "MIN", "MAX", "FIRST_VALUE", "LAST_VALUE", "NTH_VALUE":
 			if len(n.Func.Args) > 0 {
 				return inferCTASExprType(ctx, mgr, n.Func.Args[0], sourceTypes, params, cteSchemas, seenViews, errOut)
 			}

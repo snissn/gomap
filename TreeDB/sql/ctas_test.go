@@ -786,4 +786,71 @@ func TestCreateTableAsSelect(t *testing.T) {
 			}
 		}
 	})
+
+	t.Run("sum_bigint_overflow_ctas_with_no_data", func(t *testing.T) {
+		if _, err := db.Exec(`CREATE TABLE sum_ovf_src (n BIGINT)`); err != nil {
+			t.Fatalf("CREATE TABLE sum_ovf_src: %v", err)
+		}
+		if _, err := db.Exec(`INSERT INTO sum_ovf_src (n) VALUES (9223372036854775807), (1)`); err != nil {
+			t.Fatalf("INSERT sum_ovf_src: %v", err)
+		}
+		if _, err := db.Exec(`CREATE TABLE sum_ovf_cp AS SELECT SUM(n) AS n FROM sum_ovf_src WITH NO DATA`); err != nil {
+			t.Fatalf("CTAS SUM(n) WITH NO DATA: %v", err)
+		}
+		if _, err := db.Exec(`INSERT INTO sum_ovf_cp SELECT SUM(n) FROM sum_ovf_src`); err != nil {
+			t.Fatalf("INSERT SUM(n) into sum_ovf_cp: %v", err)
+		}
+		var got string
+		if err := db.QueryRow(`SELECT n FROM sum_ovf_cp`).Scan(&got); err != nil {
+			t.Fatalf("SELECT sum_ovf_cp: %v", err)
+		}
+		if got != "9223372036854775808" {
+			t.Fatalf("SUM(n) = %q, want 9223372036854775808", got)
+		}
+
+		if _, err := db.Exec(`CREATE TABLE wsum_ovf_cp AS SELECT SUM(n) OVER () AS n FROM sum_ovf_src WITH NO DATA`); err != nil {
+			t.Fatalf("CTAS window SUM(n) WITH NO DATA: %v", err)
+		}
+		if _, err := db.Exec(`INSERT INTO wsum_ovf_cp SELECT SUM(n) OVER () FROM sum_ovf_src`); err != nil {
+			t.Fatalf("INSERT window SUM(n) into wsum_ovf_cp: %v", err)
+		}
+		var wgot string
+		if err := db.QueryRow(`SELECT n FROM wsum_ovf_cp LIMIT 1`).Scan(&wgot); err != nil {
+			t.Fatalf("SELECT wsum_ovf_cp: %v", err)
+		}
+		if wgot != "9223372036854775808" {
+			t.Fatalf("window SUM(n) = %q, want 9223372036854775808", wgot)
+		}
+	})
+
+	t.Run("greatest_least_ctas_with_no_data", func(t *testing.T) {
+		if _, err := db.Exec(`CREATE TABLE gl_int_cp AS SELECT GREATEST(1, 2) AS g, LEAST(1, 2) AS l WITH NO DATA`); err != nil {
+			t.Fatalf("CTAS GREATEST/LEAST int WITH NO DATA: %v", err)
+		}
+		if _, err := db.Exec(`INSERT INTO gl_int_cp SELECT GREATEST(1, 2), LEAST(1, 2)`); err != nil {
+			t.Fatalf("INSERT GREATEST/LEAST int: %v", err)
+		}
+		var g, l int64
+		if err := db.QueryRow(`SELECT g, l FROM gl_int_cp`).Scan(&g, &l); err != nil {
+			t.Fatalf("SELECT gl_int_cp: %v", err)
+		}
+		if g != 2 || l != 1 {
+			t.Fatalf("got (%d, %d), want (2, 1)", g, l)
+		}
+
+		if _, err := db.Exec(`CREATE TABLE gl_mix_cp AS SELECT GREATEST(1, 2.5) AS g, LEAST(1, 2.5) AS l WITH NO DATA`); err != nil {
+			t.Fatalf("CTAS GREATEST/LEAST mixed WITH NO DATA: %v", err)
+		}
+		if _, err := db.Exec(`INSERT INTO gl_mix_cp SELECT GREATEST(1, 2.5), LEAST(1, 2.5)`); err != nil {
+			t.Fatalf("INSERT GREATEST/LEAST mixed: %v", err)
+		}
+		var gm float64
+		var lm int64
+		if err := db.QueryRow(`SELECT g, l FROM gl_mix_cp`).Scan(&gm, &lm); err != nil {
+			t.Fatalf("SELECT gl_mix_cp: %v", err)
+		}
+		if gm != 2.5 || lm != 1 {
+			t.Fatalf("got (%v, %d), want (2.5, 1)", gm, lm)
+		}
+	})
 }
