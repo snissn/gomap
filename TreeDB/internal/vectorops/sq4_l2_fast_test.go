@@ -450,8 +450,9 @@ func TestL2SquaredSQ4AsymmetricFloat32Batch4FastLaneConsistency(t *testing.T) {
 	copy(query, vec)
 	query[0] -= 8
 
-	code := make([]byte, (dims+1)/2)
-	minVal, scale := QuantizeSQ4Asymmetric(code, vec)
+	code := make([]byte, SQ4PackedBytes(dims))
+	minVal32, scale32 := Float32ToSQ4Asymmetric(code, vec)
+	minVal, scale := float64(minVal32), float64(scale32)
 	single := L2SquaredSQ4AsymmetricFloat32Fast(code, dims, minVal, scale, query)
 	batch := L2SquaredSQ4AsymmetricFloat32Batch4Fast(
 		code, code, code, code,
