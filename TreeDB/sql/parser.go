@@ -2583,7 +2583,8 @@ func isTypedLiteralTypeStart(upper string) bool {
 		"FLOAT", "FLOAT4", "FLOAT8", "FLOAT64", "REAL", "DOUBLE", "NUMERIC", "DECIMAL",
 		"TEXT", "STRING", "VARCHAR", "CHAR", "CHARACTER", "BPCHAR", "NAME",
 		"DATE", "TIME", "TIMESTAMP", "TIMESTAMPTZ", "INTERVAL",
-		"JSON", "JSONB", "UUID", "BYTEA", "OID":
+		"JSON", "JSONB", "UUID", "BYTEA", "OID",
+		"INET", "CIDR", "TIMETZ", "MONEY", "REGCLASS", "REGTYPE", "REGPROC":
 		return true
 	default:
 		return false

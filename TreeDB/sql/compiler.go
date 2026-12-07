@@ -1635,13 +1635,13 @@ func normalizeCastTargetType(raw string) (string, error) {
 			return "", fmt.Errorf("%w: length for type %s must be between 1 and %d", ErrSyntax, base, maxSQLCharTypmod)
 		}
 		return fmt.Sprintf("CHAR(%d)", mods[0]), nil
-	case "TIME", "TIME WITH TIME ZONE", "TIME WITHOUT TIME ZONE",
+	case "TIME", "TIME WITHOUT TIME ZONE",
 		"TIMESTAMP", "TIMESTAMPTZ", "TIMESTAMP WITH TIME ZONE", "TIMESTAMP WITHOUT TIME ZONE":
 		if len(mods) > 1 || (len(mods) == 1 && (mods[0] < 0 || mods[0] > 6)) {
 			return "", fmt.Errorf("%w: precision for type %s must be between 0 and 6", ErrSyntax, base)
 		}
 		return "TEXT", nil
-	case "TEXT", "STRING", "DATE", "INTERVAL", "JSON", "JSONB", "UUID":
+	case "TEXT", "STRING", "DATE", "JSON", "JSONB", "UUID":
 		if len(mods) > 0 {
 			return "", fmt.Errorf("%w: type %s does not accept type modifiers", ErrSyntax, base)
 		}
@@ -1651,6 +1651,21 @@ func normalizeCastTargetType(raw string) (string, error) {
 			return "", fmt.Errorf("%w: type %s does not accept type modifiers", ErrSyntax, base)
 		}
 		return "NAME", nil
+	case "TIMETZ", "TIME WITH TIME ZONE":
+		if len(mods) > 1 || (len(mods) == 1 && (mods[0] < 0 || mods[0] > 6)) {
+			return "", fmt.Errorf("%w: precision for type %s must be between 0 and 6", ErrSyntax, base)
+		}
+		return "TIMETZ", nil
+	case "INET", "CIDR", "MONEY", "REGCLASS", "REGTYPE", "REGPROC":
+		if len(mods) > 0 {
+			return "", fmt.Errorf("%w: type %s does not accept type modifiers", ErrSyntax, base)
+		}
+		return base, nil
+	case "INTERVAL":
+		if len(mods) > 1 || (len(mods) == 1 && (mods[0] < 0 || mods[0] > 6)) {
+			return "", fmt.Errorf("%w: precision for type %s must be between 0 and 6", ErrSyntax, base)
+		}
+		return "INTERVAL", nil
 	case "BYTEA":
 		if len(mods) > 0 {
 			return "", fmt.Errorf("%w: type %s does not accept type modifiers", ErrSyntax, base)
