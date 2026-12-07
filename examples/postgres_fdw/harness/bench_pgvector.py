@@ -117,7 +117,7 @@ def gen_queries(centers, dims, n_queries=50, seed=999):
     return qs
 
 
-def exact_topk(vecs, cats, qvec, k=10, filter_cat=None, metric="cosine"):
+def exact_topk_scored(vecs, cats, qvec, k=10, filter_cat=None, metric="cosine", id_offset=0):
     scored = []
     for i, v in enumerate(vecs):
         if filter_cat is not None and cats[i] != filter_cat:
@@ -128,9 +128,13 @@ def exact_topk(vecs, cats, qvec, k=10, filter_cat=None, metric="cosine"):
             dist = -sum(a * b for a, b in zip(qvec, v))
         else:
             dist = 1.0 - sum(a * b for a, b in zip(qvec, v))
-        scored.append((dist, i + 1))
+        scored.append((dist, id_offset + i + 1))
     scored.sort(key=lambda x: (x[0], x[1]))
-    return {row_id for _, row_id in scored[:k]}
+    return scored[:k]
+
+
+def exact_topk(vecs, cats, qvec, k=10, filter_cat=None, metric="cosine"):
+    return {row_id for _, row_id in exact_topk_scored(vecs, cats, qvec, k=k, filter_cat=filter_cat, metric=metric)}
 
 
 METRIC_SPEC = {
@@ -289,7 +293,8 @@ def run_case(dsn, tdb_dir: Path, n_rows: int, dims: int, n_queries: int, m: int,
     t_gen = time.perf_counter()
     vecs, cats, centers = gen_clustered_vectors(n_rows, dims, n_cats=10, seed=42)
     queries = gen_queries(centers, dims, n_queries=n_queries, seed=999)
-    truth_unf = [exact_topk(vecs, cats, q, k=10, filter_cat=None, metric=metric) for q in queries]
+    truth_unf_scored = [exact_topk_scored(vecs, cats, q, k=10, filter_cat=None, metric=metric) for q in queries]
+    truth_unf = [{row_id for _, row_id in s} for s in truth_unf_scored]
     truth_flt = [exact_topk(vecs, cats, q, k=10, filter_cat="c0", metric=metric) for q in queries]
     print(f"  Generated {n_rows:,}x{dims}D + exact ground truth in {time.perf_counter()-t_gen:.2f}s", flush=True)
 
@@ -429,9 +434,11 @@ def run_case(dsn, tdb_dir: Path, n_rows: int, dims: int, n_queries: int, m: int,
             t_lw = time.perf_counter()
             copy_text(c, f"COPY {tdb_tbl} FROM STDIN", "".join(lines).encode())
             lw_insert_ms = (time.perf_counter() - t_lw) * 1000.0
-            all_vecs = vecs + lw_vecs
-            all_cats = cats + lw_cats
-            lw_truth = [exact_topk(all_vecs, all_cats, q, k=10, filter_cat=None, metric=metric) for q in queries]
+            lw_truth = []
+            for base_scored, q in zip(truth_unf_scored, queries):
+                delta_scored = exact_topk_scored(lw_vecs, lw_cats, q, k=10, filter_cat=None, metric=metric, id_offset=n_rows)
+                merged = sorted(base_scored + delta_scored, key=lambda x: (x[0], x[1]))[:10]
+                lw_truth.append({row_id for _, row_id in merged})
             lw_setup = modes[f"{q_primary}+rerank"] if q_primary else modes["exact"]
             lw_q = run_queries_1c(c, tdb_sql_unf, lw_truth, lw_setup)
             lw_q["live_writes"] = live_writes

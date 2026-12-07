@@ -60,7 +60,8 @@ var (
 	secondaryValue = []byte{1}
 	helloBanner    = []byte("FDWTXN01")
 	faultFile      string
-	counts         [256]atomic.Uint64
+	counts             [256]atomic.Uint64
+	rpcRequestDeadline = 45 * time.Second
 )
 
 func decodeInt64(b []byte) int64     { return int64(binary.BigEndian.Uint64(b) ^ (1 << 63)) }
@@ -918,6 +919,17 @@ func (s *conn) pageSlot(out []byte, slot int) ([]byte, bool, error) {
 	return out, terminal, nil
 }
 
+
+func (s *conn) isIdle() bool {
+	if s.active || s.cursorCount > 0 {
+		return false
+	}
+	if s.coll != nil && (s.coll.explicitTxn || len(s.coll.staged) > 0 || len(s.coll.cursors) > 0 || len(s.coll.pinnedReads) > 0) {
+		return false
+	}
+	return true
+}
+
 func session(c net.Conn, db *td.DB, secret string) {
 	sessionWithOwner(c, &fdwOwner{db: db}, secret)
 }
@@ -974,9 +986,18 @@ func sessionWithOwner(c net.Conn, owner *fdwOwner, secret string) {
 				return
 			}
 			lastDeadline = time.Time{}
+		} else if hello && s.isIdle() && br.Buffered() == 0 {
+			// Healthy idle PostgreSQL backends hold persistent IPC sockets between
+			// transactions; do not drop them on an idle read timeout.
+			_ = c.SetDeadline(time.Time{})
+			if _, perr := br.Peek(1); perr != nil {
+				return
+			}
+			now = time.Now()
+			lastDeadline = time.Time{}
 		}
 		if lastDeadline.IsZero() || now.Sub(lastDeadline) > 5*time.Second {
-			_ = c.SetDeadline(now.Add(45 * time.Second))
+			_ = c.SetDeadline(now.Add(rpcRequestDeadline))
 			lastDeadline = now
 		}
 		if _, err := io.ReadFull(br, hdr[:]); err != nil {

@@ -485,10 +485,20 @@ static char *dial(void) {
   return NULL;
 }
 
+static void drop_if_peer_closed(void) {
+  if (fd < 0 || active || rxlen > rxpos)
+    return;
+  unsigned char probe;
+  ssize_t z = recv(fd, &probe, 1, MSG_PEEK | MSG_DONTWAIT);
+  if (z == 0 || (z < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR))
+    drop();
+}
+
 char *ipc_open(const char *store, bool write, bool want_oneshot,
                bool defer_begin) {
   if (active)
     return strdup("duplicate OPEN");
+  drop_if_peer_closed();
   if (fd < 0) {
     char *e = dial();
     if (e)
