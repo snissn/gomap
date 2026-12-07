@@ -36,7 +36,7 @@ type nativeBulkUniqueCheck struct {
 // bulk producers overlap CPU work (validation, sorting, index extraction,
 // canonical WAL encoding) across cores while opening against the latest cut
 // immediately before CommitNative.
-const nativeBulkWALPayloadPoolMaxCap = 4 << 20
+const nativeBulkWALPayloadPoolMaxCap = 8 << 20
 
 var nativeBulkWALPayloadPool = sync.Pool{
 	New: func() any {
@@ -1091,7 +1091,22 @@ func prepareNativeBulkInsertPreimage(m *NativeJSONManager, name string, ids, doc
 				payload, err = commitlog.EncodeCollectionInsertBatchByIDPayload(name, docs)
 			}
 		} else {
-			payload, err = commitlog.EncodeCollectionInsertBatchByIDPayloadCompressed(name, docs)
+			bufPtr := nativeBulkWALPayloadPool.Get().(*[]byte)
+			buf := (*bufPtr)[:0]
+			payload, err = commitlog.EncodeCollectionInsertBatchByIDPayloadCompressedTo(buf, name, docs)
+			if err != nil {
+				*bufPtr = buf[:0]
+				nativeBulkWALPayloadPool.Put(bufPtr)
+				return nil, err
+			}
+			if cap(payload) <= nativeBulkWALPayloadPoolMaxCap {
+				*bufPtr = payload
+				payloadPooled = bufPtr
+				p.payloadPooled = payloadPooled
+			} else {
+				*bufPtr = buf[:0]
+				nativeBulkWALPayloadPool.Put(bufPtr)
+			}
 		}
 		if err != nil {
 			return nil, err

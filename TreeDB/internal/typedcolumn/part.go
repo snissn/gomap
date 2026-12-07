@@ -107,6 +107,11 @@ type ColumnPartPolicy struct {
 	// inverted pruning index to low-cardinality columns. Zero uses
 	// DefaultMaxPruningValueRowIndexDistinct (256); negative disables the cap.
 	MaxPruningValueRowIndexDistinct int
+	// OmitContiguousLocatorMap skips allocating and populating the per-row
+	// ColumnPart.Locators map when the part has contiguous ascending primary IDs
+	// (base + partRow). LocatePrimaryID, BuildColumnPartImage, PrepareColumnPartImage,
+	// and accounting use the O(1) contiguous metadata directly.
+	OmitContiguousLocatorMap bool
 }
 
 type ColumnCompressionPolicy struct {
@@ -152,15 +157,21 @@ type Batch struct {
 	BytesColumns           map[string]RawBytesOffsets
 }
 
+type contiguousRowLocatorInfo struct {
+	valid bool
+	base  int64
+}
+
 type ColumnPart struct {
-	Options           Options
-	Descriptor        ColumnPartDescriptor
-	Columns           map[string]ColumnPartColumn
-	Marks             []SortKeyMark
-	Locators          map[int64]RowLocator
-	AggregateMetadata map[string]AggregateMetadata
-	ColumnStats       ColumnPartStats
-	PruningMetadata   ColumnPartPruning
+	Options            Options
+	Descriptor         ColumnPartDescriptor
+	Columns            map[string]ColumnPartColumn
+	Marks              []SortKeyMark
+	Locators           map[int64]RowLocator
+	contiguousLocators contiguousRowLocatorInfo
+	AggregateMetadata  map[string]AggregateMetadata
+	ColumnStats        ColumnPartStats
+	PruningMetadata    ColumnPartPruning
 }
 
 type ColumnPartDescriptor struct {
@@ -225,31 +236,33 @@ type RowLocator struct {
 }
 
 type ColumnPartBuilder struct {
-	opts      Options
-	order     []int
-	values64  []int64
-	codes32   []uint32
-	bools     []bool
-	nulls     []bool
-	defaults  []bool
-	float32s  []float32
-	float64s  []float64
-	int8s     []int8
-	u8s       []uint8
-	int16s    []int16
-	u16s      []uint16
-	int32s    []int32
-	u32s      []uint32
-	u64s      []uint64
-	float16s  []uint16
-	bfloat16s []uint16
-	denseRaw  []byte
-	packedRaw []byte
-	u32dense  []uint32
-	u32offset []uint64
-	bytesData []byte
-	bytesOff  []uint64
-	builder   *GranuleBuilder
+	opts          Options
+	order         []int
+	identityOrder bool
+	rows          int
+	values64      []int64
+	codes32       []uint32
+	bools         []bool
+	nulls         []bool
+	defaults      []bool
+	float32s      []float32
+	float64s      []float64
+	int8s         []int8
+	u8s           []uint8
+	int16s        []int16
+	u16s          []uint16
+	int32s        []int32
+	u32s          []uint32
+	u64s          []uint64
+	float16s      []uint16
+	bfloat16s     []uint16
+	denseRaw      []byte
+	packedRaw     []byte
+	u32dense      []uint32
+	u32offset     []uint64
+	bytesData     []byte
+	bytesOff      []uint64
+	builder       *GranuleBuilder
 }
 
 func NewColumnPartBuilder(opts Options) (*ColumnPartBuilder, error) {
@@ -285,12 +298,20 @@ func (b *ColumnPartBuilder) Build(partID uint64, batch Batch) (*ColumnPart, erro
 		b.opts.PartPolicy.RowsPerGranule = estimate.RowsPerMark
 	}
 	pkColumn := b.opts.LogicalPrimaryKey.Columns[0]
-	order, err := b.sortedOrder(batch, rows, pkColumn)
-	if err != nil {
-		return nil, err
+	identityOrder := b.canUseIdentitySortedOrder(batch, rows, pkColumn)
+	b.identityOrder = identityOrder
+	b.rows = rows
+	if !identityOrder || b.needsOrderSliceForColumns() {
+		order, err := b.sortedOrder(batch, rows, pkColumn)
+		if err != nil {
+			return nil, err
+		}
+		b.order = order
+	} else {
+		b.order = b.order[:0]
 	}
-	b.order = order
 
+	omitLocatorMap := b.opts.PartPolicy.OmitContiguousLocatorMap && identityOrder && rows > 0
 	part := &ColumnPart{
 		Options: b.opts,
 		Descriptor: ColumnPartDescriptor{
@@ -302,8 +323,15 @@ func (b *ColumnPartBuilder) Build(partID uint64, batch Batch) (*ColumnPart, erro
 			LogicalPrimaryKey: append([]string(nil), b.opts.LogicalPrimaryKey.Columns...),
 			SortKey:           append([]SortKeyColumn(nil), b.opts.SortKey.Columns...),
 		},
-		Columns:  make(map[string]ColumnPartColumn, len(b.opts.Columns)),
-		Locators: make(map[int64]RowLocator, rows),
+		Columns: make(map[string]ColumnPartColumn, len(b.opts.Columns)),
+	}
+	if omitLocatorMap {
+		part.contiguousLocators = contiguousRowLocatorInfo{
+			valid: true,
+			base:  batch.Columns[pkColumn][0],
+		}
+	} else {
+		part.Locators = make(map[int64]RowLocator, rows)
 	}
 
 	if err := b.buildGranulesAndLocators(part, batch, pkColumn); err != nil {
@@ -326,9 +354,11 @@ func (b *ColumnPartBuilder) Build(partID uint64, batch Batch) (*ColumnPart, erro
 			go func() {
 				defer wg.Done()
 				local := ColumnPartBuilder{
-					opts:    b.opts,
-					order:   b.order,
-					builder: NewGranuleBuilder(Config{}),
+					opts:          b.opts,
+					order:         b.order,
+					identityOrder: b.identityOrder,
+					rows:          b.rows,
+					builder:       NewGranuleBuilder(Config{}),
 				}
 				for idx := range colCh {
 					builtCols[idx], builtDescs[idx], builtErrs[idx] = local.buildColumn(batch, b.opts.Columns[idx])
@@ -370,8 +400,59 @@ func (b *ColumnPartBuilder) Build(partID uint64, batch Batch) (*ColumnPart, erro
 }
 
 func (p *ColumnPart) LocatePrimaryID(primaryID int64) (RowLocator, bool) {
+	if p.Locators == nil && p.contiguousLocators.valid {
+		return p.locateContiguousPrimaryID(primaryID)
+	}
 	locator, ok := p.Locators[primaryID]
 	return locator, ok
+}
+
+func (p *ColumnPart) locateContiguousPrimaryID(primaryID int64) (RowLocator, bool) {
+	rows := p.Descriptor.RowCount
+	if rows <= 0 || primaryID < p.contiguousLocators.base {
+		return RowLocator{}, false
+	}
+	offset := uint64(primaryID - p.contiguousLocators.base)
+	if offset >= uint64(rows) {
+		return RowLocator{}, false
+	}
+	partRow := int(offset)
+	granules := p.Descriptor.Granules
+	if len(granules) == 0 {
+		return RowLocator{}, false
+	}
+	if rpg := p.Options.PartPolicy.RowsPerGranule; rpg > 0 {
+		idx := partRow / rpg
+		if idx < len(granules) {
+			g := granules[idx]
+			if partRow >= g.FirstRow && partRow < g.FirstRow+g.RowCount {
+				return RowLocator{
+					PrimaryID:      primaryID,
+					PartID:         p.Descriptor.PartID,
+					PartRow:        partRow,
+					GranuleOrdinal: idx,
+					RowInGranule:   partRow - g.FirstRow,
+				}, true
+			}
+		}
+	}
+	idx := sort.Search(len(granules), func(i int) bool {
+		return granules[i].FirstRow+granules[i].RowCount > partRow
+	})
+	if idx >= len(granules) {
+		return RowLocator{}, false
+	}
+	g := granules[idx]
+	if partRow < g.FirstRow || partRow >= g.FirstRow+g.RowCount {
+		return RowLocator{}, false
+	}
+	return RowLocator{
+		PrimaryID:      primaryID,
+		PartID:         p.Descriptor.PartID,
+		PartRow:        partRow,
+		GranuleOrdinal: idx,
+		RowInGranule:   partRow - g.FirstRow,
+	}, true
 }
 
 func (p *ColumnPart) EncodedColumnBlocks(name string) ([]EncodedGranule, error) {
@@ -1787,41 +1868,84 @@ func (b *ColumnPartBuilder) canUseIdentitySortedOrder(batch Batch, rows int, pkC
 	return true
 }
 
+func (b *ColumnPartBuilder) rowCount() int {
+	if b.identityOrder {
+		return b.rows
+	}
+	return len(b.order)
+}
+
+func (b *ColumnPartBuilder) needsOrderSliceForColumns() bool {
+	for _, def := range b.opts.Columns {
+		switch def.Type {
+		case ColumnTypeInt64, ColumnTypeLowCardinalityCode, ColumnTypeBool,
+			ColumnTypeFloat32, ColumnTypeFloat64,
+			ColumnTypeInt8, ColumnTypeUint8, ColumnTypeInt16, ColumnTypeUint16,
+			ColumnTypeInt32, ColumnTypeUint32, ColumnTypeUint64,
+			ColumnTypeFloat16, ColumnTypeBFloat16:
+		default:
+			return true
+		}
+	}
+	return false
+}
+
 func (b *ColumnPartBuilder) buildGranulesAndLocators(part *ColumnPart, batch Batch, pkColumn string) error {
 	rowsPerGranule := b.opts.PartPolicy.RowsPerGranule
 	pkValues := batch.Columns[pkColumn]
-	for start := 0; start < len(b.order); start += rowsPerGranule {
-		end := min(start+rowsPerGranule, len(b.order))
+	totalRows := b.rowCount()
+	omitLocatorMap := part.Locators == nil && part.contiguousLocators.valid
+	if omitLocatorMap && totalRows > 0 {
+		lastPrimaryID := part.contiguousLocators.base + int64(totalRows-1)
+		if lastPrimaryID == math.MaxInt64 {
+			return fmt.Errorf("typedcolumn: primary id %d cannot form exclusive upper bound", lastPrimaryID)
+		}
+	}
+	for start := 0; start < totalRows; start += rowsPerGranule {
+		end := min(start+rowsPerGranule, totalRows)
 		ordinal := len(part.Descriptor.Granules)
 		idLower, idUpper := int64(math.MaxInt64), int64(math.MinInt64)
-		for partRow := start; partRow < end; partRow++ {
-			primaryID := pkValues[b.order[partRow]]
-			if primaryID == math.MaxInt64 {
-				return fmt.Errorf("typedcolumn: primary id %d cannot form exclusive upper bound", primaryID)
-			}
-			if _, exists := part.Locators[primaryID]; exists {
-				return fmt.Errorf("typedcolumn: duplicate primary id %d", primaryID)
-			}
-			if primaryID < idLower {
-				idLower = primaryID
-			}
-			if primaryID > idUpper {
-				idUpper = primaryID
-			}
-			part.Locators[primaryID] = RowLocator{
-				PrimaryID:      primaryID,
-				PartID:         part.Descriptor.PartID,
-				PartRow:        partRow,
-				GranuleOrdinal: ordinal,
-				RowInGranule:   partRow - start,
+		if omitLocatorMap {
+			idLower = part.contiguousLocators.base + int64(start)
+			idUpper = part.contiguousLocators.base + int64(end-1)
+		} else {
+			for partRow := start; partRow < end; partRow++ {
+				srcRow := partRow
+				if !b.identityOrder {
+					srcRow = b.order[partRow]
+				}
+				primaryID := pkValues[srcRow]
+				if primaryID == math.MaxInt64 {
+					return fmt.Errorf("typedcolumn: primary id %d cannot form exclusive upper bound", primaryID)
+				}
+				if _, exists := part.Locators[primaryID]; exists {
+					return fmt.Errorf("typedcolumn: duplicate primary id %d", primaryID)
+				}
+				if primaryID < idLower {
+					idLower = primaryID
+				}
+				if primaryID > idUpper {
+					idUpper = primaryID
+				}
+				part.Locators[primaryID] = RowLocator{
+					PrimaryID:      primaryID,
+					PartID:         part.Descriptor.PartID,
+					PartRow:        partRow,
+					GranuleOrdinal: ordinal,
+					RowInGranule:   partRow - start,
+				}
 			}
 		}
 		markColumns := make([]SortKeyColumnValues, len(b.opts.SortKey.Columns))
 		for i, sortColumn := range b.opts.SortKey.Columns {
 			values := make([]int64, end-start)
 			sourceValues := batch.Columns[sortColumn.Column]
-			for row := start; row < end; row++ {
-				values[row-start] = sourceValues[b.order[row]]
+			if b.identityOrder {
+				copy(values, sourceValues[start:end])
+			} else {
+				for row := start; row < end; row++ {
+					values[row-start] = sourceValues[b.order[row]]
+				}
 			}
 			markColumns[i] = SortKeyColumnValues{Name: sortColumn.Column, Values: values}
 		}
@@ -1853,8 +1977,9 @@ func (b *ColumnPartBuilder) buildColumn(batch Batch, def ColumnDefinition) (Colu
 	}
 	column := ColumnPartColumn{Definition: def}
 	descriptor := ColumnPartColumnDescriptor{Name: def.Name, Type: def.Type, FixedWidthElements: def.FixedWidthElements, BitsPerElement: def.BitsPerElement}
-	for start := 0; start < len(b.order); start += blockRows {
-		end := min(start+blockRows, len(b.order))
+	totalRows := b.rowCount()
+	for start := 0; start < totalRows; start += blockRows {
+		end := min(start+blockRows, totalRows)
 		g, err := b.buildColumnBlockGranule(batch, def, start, end)
 		if err != nil {
 			return ColumnPartColumn{}, ColumnPartColumnDescriptor{}, err
@@ -1884,6 +2009,9 @@ func (b *ColumnPartBuilder) buildColumnBlockGranule(batch Batch, def ColumnDefin
 	switch def.Type {
 	case ColumnTypeFloat32:
 		sourceValues := batch.Float32Columns[def.Name]
+		if b.identityOrder {
+			return b.builder.BuildFloat32(sourceValues[start:end])
+		}
 		b.float32s = ensureFloat32Len(b.float32s[:0], end-start)
 		for row := start; row < end; row++ {
 			b.float32s[row-start] = sourceValues[b.order[row]]
@@ -1891,6 +2019,9 @@ func (b *ColumnPartBuilder) buildColumnBlockGranule(batch Batch, def ColumnDefin
 		return b.builder.BuildFloat32(b.float32s)
 	case ColumnTypeFloat64:
 		sourceValues := batch.Float64Columns[def.Name]
+		if b.identityOrder {
+			return b.builder.BuildFloat64(sourceValues[start:end])
+		}
 		b.float64s = ensureFloat64Len(b.float64s[:0], end-start)
 		for row := start; row < end; row++ {
 			b.float64s[row-start] = sourceValues[b.order[row]]
@@ -1898,6 +2029,9 @@ func (b *ColumnPartBuilder) buildColumnBlockGranule(batch Batch, def ColumnDefin
 		return b.builder.BuildFloat64(b.float64s)
 	case ColumnTypeInt8:
 		sourceValues := batch.Int8Columns[def.Name]
+		if b.identityOrder {
+			return b.builder.BuildInt8(sourceValues[start:end])
+		}
 		b.int8s = ensureInt8Len(b.int8s[:0], end-start)
 		for row := start; row < end; row++ {
 			b.int8s[row-start] = sourceValues[b.order[row]]
@@ -1905,6 +2039,9 @@ func (b *ColumnPartBuilder) buildColumnBlockGranule(batch Batch, def ColumnDefin
 		return b.builder.BuildInt8(b.int8s)
 	case ColumnTypeUint8:
 		sourceValues := batch.Uint8Columns[def.Name]
+		if b.identityOrder {
+			return b.builder.BuildUint8(sourceValues[start:end])
+		}
 		b.u8s = ensureUint8Len(b.u8s[:0], end-start)
 		for row := start; row < end; row++ {
 			b.u8s[row-start] = sourceValues[b.order[row]]
@@ -1912,6 +2049,9 @@ func (b *ColumnPartBuilder) buildColumnBlockGranule(batch Batch, def ColumnDefin
 		return b.builder.BuildUint8(b.u8s)
 	case ColumnTypeInt16:
 		sourceValues := batch.Int16Columns[def.Name]
+		if b.identityOrder {
+			return b.builder.BuildInt16(sourceValues[start:end])
+		}
 		b.int16s = ensureInt16Len(b.int16s[:0], end-start)
 		for row := start; row < end; row++ {
 			b.int16s[row-start] = sourceValues[b.order[row]]
@@ -1919,6 +2059,9 @@ func (b *ColumnPartBuilder) buildColumnBlockGranule(batch Batch, def ColumnDefin
 		return b.builder.BuildInt16(b.int16s)
 	case ColumnTypeUint16:
 		sourceValues := batch.Uint16Columns[def.Name]
+		if b.identityOrder {
+			return b.builder.BuildUint16(sourceValues[start:end])
+		}
 		b.u16s = ensureUint16Len(b.u16s[:0], end-start)
 		for row := start; row < end; row++ {
 			b.u16s[row-start] = sourceValues[b.order[row]]
@@ -1926,6 +2069,9 @@ func (b *ColumnPartBuilder) buildColumnBlockGranule(batch Batch, def ColumnDefin
 		return b.builder.BuildUint16(b.u16s)
 	case ColumnTypeInt32:
 		sourceValues := batch.Int32Columns[def.Name]
+		if b.identityOrder {
+			return b.builder.BuildInt32(sourceValues[start:end])
+		}
 		b.int32s = ensureInt32Len(b.int32s[:0], end-start)
 		for row := start; row < end; row++ {
 			b.int32s[row-start] = sourceValues[b.order[row]]
@@ -1933,6 +2079,9 @@ func (b *ColumnPartBuilder) buildColumnBlockGranule(batch Batch, def ColumnDefin
 		return b.builder.BuildInt32(b.int32s)
 	case ColumnTypeUint32:
 		sourceValues := batch.Uint32Columns[def.Name]
+		if b.identityOrder {
+			return b.builder.BuildUint32(sourceValues[start:end])
+		}
 		b.u32s = ensureUint32Len(b.u32s[:0], end-start)
 		for row := start; row < end; row++ {
 			b.u32s[row-start] = sourceValues[b.order[row]]
@@ -1940,6 +2089,9 @@ func (b *ColumnPartBuilder) buildColumnBlockGranule(batch Batch, def ColumnDefin
 		return b.builder.BuildUint32(b.u32s)
 	case ColumnTypeUint64:
 		sourceValues := batch.Uint64Columns[def.Name]
+		if b.identityOrder {
+			return b.builder.BuildUint64(sourceValues[start:end])
+		}
 		b.u64s = ensureUint64Len(b.u64s[:0], end-start)
 		for row := start; row < end; row++ {
 			b.u64s[row-start] = sourceValues[b.order[row]]
@@ -1947,6 +2099,9 @@ func (b *ColumnPartBuilder) buildColumnBlockGranule(batch Batch, def ColumnDefin
 		return b.builder.BuildUint64(b.u64s)
 	case ColumnTypeFloat16:
 		sourceValues := batch.Float16Columns[def.Name]
+		if b.identityOrder {
+			return b.builder.BuildFloat16Bits(sourceValues[start:end])
+		}
 		b.float16s = ensureUint16Len(b.float16s[:0], end-start)
 		for row := start; row < end; row++ {
 			b.float16s[row-start] = sourceValues[b.order[row]]
@@ -1954,6 +2109,9 @@ func (b *ColumnPartBuilder) buildColumnBlockGranule(batch Batch, def ColumnDefin
 		return b.builder.BuildFloat16Bits(b.float16s)
 	case ColumnTypeBFloat16:
 		sourceValues := batch.BFloat16Columns[def.Name]
+		if b.identityOrder {
+			return b.builder.BuildBFloat16Bits(sourceValues[start:end])
+		}
 		b.bfloat16s = ensureUint16Len(b.bfloat16s[:0], end-start)
 		for row := start; row < end; row++ {
 			b.bfloat16s[row-start] = sourceValues[b.order[row]]
@@ -2017,33 +2175,51 @@ func (b *ColumnPartBuilder) buildColumnBlockGranule(batch Batch, def ColumnDefin
 	}
 
 	sourceValues := batch.Columns[def.Name]
-	b.values64 = ensureInt64Len(b.values64[:0], end-start)
-	for row := start; row < end; row++ {
-		b.values64[row-start] = sourceValues[b.order[row]]
+	var values64 []int64
+	if b.identityOrder {
+		values64 = sourceValues[start:end]
+	} else {
+		b.values64 = ensureInt64Len(b.values64[:0], end-start)
+		for row := start; row < end; row++ {
+			b.values64[row-start] = sourceValues[b.order[row]]
+		}
+		values64 = b.values64
 	}
 	if def.Encoding == EncodingNullableInt64 {
-		b.nulls = gatherOptionalBools(b.nulls[:0], batch.Nulls[def.Name], b.order, start, end)
-		b.defaults = gatherOptionalBools(b.defaults[:0], batch.Defaults[def.Name], b.order, start, end)
+		var nulls, defaults []bool
+		if b.identityOrder {
+			if src := batch.Nulls[def.Name]; len(src) > 0 {
+				nulls = src[start:end]
+			}
+			if src := batch.Defaults[def.Name]; len(src) > 0 {
+				defaults = src[start:end]
+			}
+		} else {
+			b.nulls = gatherOptionalBools(b.nulls[:0], batch.Nulls[def.Name], b.order, start, end)
+			b.defaults = gatherOptionalBools(b.defaults[:0], batch.Defaults[def.Name], b.order, start, end)
+			nulls = b.nulls
+			defaults = b.defaults
+		}
 		defaultValue, hasDefaultValue := batch.DefaultValues[def.Name]
 		if err := validateNullableInt64DefaultValue(def, defaultValue, hasDefaultValue); err != nil {
 			return EncodedGranule{}, err
 		}
-		for i, v := range b.values64 {
-			if boolAt(b.nulls, i) || boolAt(b.defaults, i) {
+		for i, v := range values64 {
+			if boolAt(nulls, i) || boolAt(defaults, i) {
 				continue
 			}
 			if err := validateNullableCarrierValue(def.Type, def.Name, v); err != nil {
 				return EncodedGranule{}, err
 			}
 		}
-		return b.builder.BuildNullableInt64(b.values64, b.nulls, b.defaults, defaultValue)
+		return b.builder.BuildNullableInt64(values64, nulls, defaults, defaultValue)
 	}
 	switch def.Type {
 	case ColumnTypeInt64:
-		return b.builder.BuildInt64(b.values64)
+		return b.builder.BuildInt64(values64)
 	case ColumnTypeLowCardinalityCode:
-		b.codes32 = ensureUint32Len(b.codes32[:0], len(b.values64))
-		for i, v := range b.values64 {
+		b.codes32 = ensureUint32Len(b.codes32[:0], len(values64))
+		for i, v := range values64 {
 			if v < 0 || v > math.MaxUint32 {
 				return EncodedGranule{}, fmt.Errorf("typedcolumn: code value %d outside uint32 for %s", v, def.Name)
 			}
@@ -2051,8 +2227,8 @@ func (b *ColumnPartBuilder) buildColumnBlockGranule(batch Batch, def ColumnDefin
 		}
 		return b.builder.BuildUint32Codes(b.codes32, def.Cardinality)
 	case ColumnTypeBool:
-		b.bools = ensureBoolLen(b.bools[:0], len(b.values64))
-		for i, v := range b.values64 {
+		b.bools = ensureBoolLen(b.bools[:0], len(values64))
+		for i, v := range values64 {
 			if v != 0 && v != 1 {
 				return EncodedGranule{}, fmt.Errorf("typedcolumn: bool value %d outside 0/1 for %s", v, def.Name)
 			}
