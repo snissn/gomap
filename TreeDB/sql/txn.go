@@ -1148,7 +1148,7 @@ func (c *sqlConn) execInsertReturningInTx(
 		return nil, ErrReadOnlyTransaction
 	}
 	if stmt.OnConflict != nil {
-		return nil, fmt.Errorf("%w: INSERT ... ON CONFLICT ... RETURNING is not supported", ErrUnsupportedSQL)
+		return c.execInsertOnConflictReturningInTx(ctx, stmt, params)
 	}
 	if err := validateReturningItems(stmt.Returning); err != nil {
 		return nil, err
