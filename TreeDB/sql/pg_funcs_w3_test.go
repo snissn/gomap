@@ -2527,3 +2527,43 @@ func TestPGWave3_CodexRound37Regressions(t *testing.T) {
 		}
 	}
 }
+
+func TestPGWave3_CodexRound38Regressions(t *testing.T) {
+	mgr, cleanup := openTestManager(t)
+	defer cleanup()
+	db := tdbsql.OpenDB(mgr)
+	defer func() { _ = db.Close() }()
+
+	// Codex P2 #4826818563: ISO week-date tokens in to_char(timestamp, fmt),
+	// quoted literal preservation, and explicit errors on unsupported tokens.
+	cases := []struct {
+		query string
+		want  string
+	}{
+		{`SELECT to_char('2006-10-19 00:00:00', 'IYYY-IW-ID')`, "2006-42-4"},
+		{`SELECT to_char('2005-01-01 00:00:00', 'IYYY-IW-ID')`, "2004-53-6"},
+		{`SELECT to_char('2019-12-30 00:00:00', 'IYYY-IW-ID')`, "2020-01-1"},
+		{`SELECT to_char('2006-10-19 00:00:00', 'IYY-IY-I')`, "006-06-6"},
+		{`SELECT to_char('2006-10-19 00:00:00', '"IYYY" YYYY')`, "IYYY 2006"},
+	}
+	for _, tc := range cases {
+		var got string
+		if err := db.QueryRow(tc.query).Scan(&got); err != nil {
+			t.Fatalf("%s: unexpected error: %v", tc.query, err)
+		}
+		if got != tc.want {
+			t.Fatalf("%s = %q, want %q", tc.query, got, tc.want)
+		}
+	}
+	for _, bad := range []string{
+		`SELECT to_char('2006-10-19 00:00:00', 'IYYY-IDDD')`,
+		`SELECT to_char('2006-10-19 00:00:00', 'YYYY-Q')`,
+		`SELECT to_char('2006-10-19 00:00:00', 'SSSS')`,
+		`SELECT to_char('2006-10-19 00:00:00', 'YYYY BC')`,
+	} {
+		var out any
+		if err := db.QueryRow(bad).Scan(&out); err == nil {
+			t.Fatalf("%s: expected error for unsupported format token, got %v", bad, out)
+		}
+	}
+}

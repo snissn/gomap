@@ -1617,6 +1617,24 @@ func pgFormatTimestamp(t time.Time, fmtStr string, arena *ByteArena) (string, er
 		rest := fmtStr[i:]
 		var err error
 		switch {
+		case hasPrefixFold(rest, "IYYY"):
+			isoY, _ := t.ISOWeek()
+			err = appendIntPad(isoY, 4, fm)
+			i += 4
+		case hasPrefixFold(rest, "IYY"):
+			isoY, _ := t.ISOWeek()
+			err = appendIntPad(isoY%1000, 3, fm)
+			i += 3
+		case hasPrefixFold(rest, "IY"):
+			isoY, _ := t.ISOWeek()
+			err = appendIntPad(isoY%100, 2, fm)
+			i += 2
+		case hasPrefixFold(rest, "IW"):
+			_, isoW := t.ISOWeek()
+			err = appendIntPad(isoW, 2, fm)
+			i += 2
+		case hasPrefixFold(rest, "IDDD"):
+			return "", fmt.Errorf("to_char: unsupported date/time format pattern in %q", fmtStr)
 		case hasPrefixFold(rest, "YYYY"):
 			err = appendIntPad(t.Year(), 4, fm)
 			i += 4
@@ -1706,6 +1724,8 @@ func pgFormatTimestamp(t time.Time, fmtStr string, arena *ByteArena) (string, er
 		case hasPrefixFold(rest, "MI"):
 			err = appendIntPad(t.Minute(), 2, fm)
 			i += 2
+		case hasPrefixFold(rest, "SSSS"):
+			return "", fmt.Errorf("to_char: unsupported date/time format pattern in %q", fmtStr)
 		case hasPrefixFold(rest, "SS"):
 			err = appendIntPad(t.Second(), 2, fm)
 			i += 2
@@ -1747,6 +1767,8 @@ func pgFormatTimestamp(t time.Time, fmtStr string, arena *ByteArena) (string, er
 				}
 			}
 			i += 2
+		case hasPrefixFold(rest, "TZH") || hasPrefixFold(rest, "TZM"):
+			return "", fmt.Errorf("to_char: unsupported date/time format pattern in %q", fmtStr)
 		case hasPrefixFold(rest, "TZ"):
 			zone, _ := t.Zone()
 			if zone == "" {
@@ -1772,6 +1794,16 @@ func pgFormatTimestamp(t time.Time, fmtStr string, arena *ByteArena) (string, er
 				err = appendBounded(fmt.Sprintf("%s%02d:%02d", sign, h, m))
 			}
 			i += 2
+		case hasPrefixFold(rest, "B.C.") || hasPrefixFold(rest, "A.D.") ||
+			hasPrefixFold(rest, "BC") || hasPrefixFold(rest, "AD") ||
+			hasPrefixFold(rest, "WW") || hasPrefixFold(rest, "CC") ||
+			hasPrefixFold(rest, "RM") || rest[0] == 'Q' || rest[0] == 'q' ||
+			rest[0] == 'J' || rest[0] == 'j':
+			return "", fmt.Errorf("to_char: unsupported date/time format pattern in %q", fmtStr)
+		case rest[0] == 'I' || rest[0] == 'i':
+			isoY, _ := t.ISOWeek()
+			err = appendIntPad(isoY%10, 1, fm)
+			i++
 		case rest[0] == 'D' || rest[0] == 'd':
 			err = appendIntPad(int(t.Weekday())+1, 1, fm)
 			i++
@@ -2524,6 +2556,8 @@ func pgParseDateTime(s, fmtStr string) (time.Time, error) {
 			}
 			minute = v
 			fi += 2
+		case hasPrefixFold(rest, "SSSS"):
+			return time.Time{}, fmt.Errorf("unsupported date/time format pattern in %q", fmtStr)
 		case hasPrefixFold(rest, "SS"):
 			v, err := readDigits(2, false)
 			if err != nil {
