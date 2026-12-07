@@ -3,6 +3,7 @@ package sql
 import (
 	"bytes"
 	"context"
+	"database/sql/driver"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -126,6 +127,31 @@ func execInsertOnConflictAutocommit(
 	params []ParamValue,
 	selectColCount int,
 ) (int64, error) {
+	n, _, err := execInsertOnConflictAutocommitCore(ctx, mgr, stmt, params, selectColCount, false, query.QueryOptions{})
+	return n, err
+}
+
+func execInsertOnConflictReturningAutocommit(
+	ctx context.Context,
+	mgr *collections.CollectionManager,
+	stmt *InsertStmt,
+	params []ParamValue,
+	selectColCount int,
+	qOpts query.QueryOptions,
+) (driver.Rows, error) {
+	_, rows, err := execInsertOnConflictAutocommitCore(ctx, mgr, stmt, params, selectColCount, true, qOpts)
+	return rows, err
+}
+
+func execInsertOnConflictAutocommitCore(
+	ctx context.Context,
+	mgr *collections.CollectionManager,
+	stmt *InsertStmt,
+	params []ParamValue,
+	selectColCount int,
+	wantReturning bool,
+	qOpts query.QueryOptions,
+) (int64, driver.Rows, error) {
 	const maxConflictRetries = 64
 	// Track consecutive ErrUniqueIndexConflict retries where no targeted
 	// conflict was found so an untargeted secondary unique index violation
@@ -133,21 +159,21 @@ func execInsertOnConflictAutocommit(
 	consecutiveUntargetedUnique := 0
 	for attempt := 0; attempt < maxConflictRetries; attempt++ {
 		if err := ctx.Err(); err != nil {
-			return 0, err
+			return 0, nil, err
 		}
 		tx, err := mgr.BeginTransaction()
 		if err != nil {
-			return 0, err
+			return 0, nil, err
 		}
 		var stagedTemplateJSON map[string]map[string][]byte
-		n, target, err := execInsertOnConflictInTxWithTarget(ctx, mgr, tx, &stagedTemplateJSON, stmt, params, selectColCount)
+		n, target, rows, err := execInsertOnConflictInTxWithTarget(ctx, mgr, tx, &stagedTemplateJSON, stmt, params, selectColCount, wantReturning, qOpts)
 		if err != nil {
 			_ = tx.Abort()
-			return 0, err
+			return 0, nil, err
 		}
 		err = tx.Commit(ctx)
 		if err == nil {
-			return n, nil
+			return n, rows, nil
 		}
 		_ = tx.Abort()
 		retryable := errors.Is(err, collections.ErrTxnConflict)
@@ -170,15 +196,62 @@ func execInsertOnConflictAutocommit(
 				select {
 				case <-ctx.Done():
 					timer.Stop()
-					return 0, ctx.Err()
+					return 0, nil, ctx.Err()
 				case <-timer.C:
 				}
 			}
 			continue
 		}
-		return 0, err
+		return 0, nil, err
 	}
-	return 0, collections.ErrTxnConflict
+	return 0, nil, collections.ErrTxnConflict
+}
+
+func (c *sqlConn) execInsertOnConflictReturningInTx(
+	ctx context.Context,
+	stmt *InsertStmt,
+	params []ParamValue,
+) (driver.Rows, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if c.inReadOnlyTx {
+		return nil, ErrReadOnlyTransaction
+	}
+	if err := validateReturningItems(stmt.Returning); err != nil {
+		return nil, err
+	}
+	if isReservedInternalCollection(stmt.Table) {
+		return nil, fmt.Errorf("treedb/sql: cannot INSERT into reserved collection %q", stmt.Table)
+	}
+	if err := c.acquireTxDDLReadLock(ctx); err != nil {
+		return nil, err
+	}
+	selectColCount := -1
+	effectiveStmt := stmt
+	if stmt.Select != nil {
+		colCount, selRows, err := c.materializeSelectForInsertInTx(ctx, stmt.Select, params)
+		if err != nil {
+			return nil, err
+		}
+		selectColCount = colCount
+		copied := *stmt
+		copied.Select = nil
+		copied.Rows = valuesToLiteralExprRows(selRows)
+		effectiveStmt = &copied
+	}
+	_, _, rows, err := execInsertOnConflictInTxWithTarget(
+		ctx,
+		c.connector.mgr,
+		c.activeTx,
+		&c.stagedTemplateJSON,
+		effectiveStmt,
+		params,
+		selectColCount,
+		true,
+		c.connector.cfg.queryOpts,
+	)
+	return rows, err
 }
 
 func execInsertOnConflictInTx(
@@ -190,7 +263,7 @@ func execInsertOnConflictInTx(
 	params []ParamValue,
 	selectColCount int,
 ) (int64, error) {
-	n, _, err := execInsertOnConflictInTxWithTarget(ctx, mgr, tx, stagedTemplateJSON, stmt, params, selectColCount)
+	n, _, _, err := execInsertOnConflictInTxWithTarget(ctx, mgr, tx, stagedTemplateJSON, stmt, params, selectColCount, false, query.QueryOptions{})
 	return n, err
 }
 
@@ -202,21 +275,28 @@ func execInsertOnConflictInTxWithTarget(
 	stmt *InsertStmt,
 	params []ParamValue,
 	selectColCount int,
-) (int64, onConflictTarget, error) {
+	wantReturning bool,
+	qOpts query.QueryOptions,
+) (int64, onConflictTarget, driver.Rows, error) {
 	if err := ctx.Err(); err != nil {
-		return 0, onConflictTarget{}, err
+		return 0, onConflictTarget{}, nil, err
 	}
 	meta, err := tx.Meta(stmt.Table)
 	if err != nil {
-		return 0, onConflictTarget{}, err
+		return 0, onConflictTarget{}, nil, err
+	}
+	if wantReturning {
+		if err := prevalidateReturningProjection(meta, stmt.Table, DatabaseNameFromContext(ctx), stmt.Returning, params); err != nil {
+			return 0, onConflictTarget{}, nil, err
+		}
 	}
 	target, err := validateOnConflictTarget(meta, stmt.OnConflict)
 	if err != nil {
-		return 0, onConflictTarget{}, err
+		return 0, onConflictTarget{}, nil, err
 	}
 	col, err := mgr.OpenCollection(stmt.Table)
 	if err != nil {
-		return 0, target, err
+		return 0, target, nil, err
 	}
 	format := normalizeDocFormat(col.StorageLayoutSummary().DocumentFormat)
 
@@ -224,30 +304,40 @@ func execInsertOnConflictInTxWithTarget(
 	if len(stmt.Columns) == 0 {
 		schemaCols := DeclaredSchemaColumns(meta)
 		if len(schemaCols) == 0 {
-			return 0, target, fmt.Errorf("treedb/sql: positional INSERT INTO %q requires declared schema columns; specify an explicit column list", stmt.Table)
+			return 0, target, nil, fmt.Errorf("treedb/sql: positional INSERT INTO %q requires declared schema columns; specify an explicit column list", stmt.Table)
 		}
 		if selectColCount >= 0 && selectColCount > len(schemaCols) {
-			return 0, target, fmt.Errorf("treedb/sql: INSERT into %q has more expressions (%d) than target columns (%d)", stmt.Table, selectColCount, len(schemaCols))
+			return 0, target, nil, fmt.Errorf("treedb/sql: INSERT into %q has more expressions (%d) than target columns (%d)", stmt.Table, selectColCount, len(schemaCols))
 		}
 		for _, row := range stmt.Rows {
 			if len(row) > len(schemaCols) {
-				return 0, target, fmt.Errorf("treedb/sql: INSERT into %q has more expressions (%d) than target columns (%d)", stmt.Table, len(row), len(schemaCols))
+				return 0, target, nil, fmt.Errorf("treedb/sql: INSERT into %q has more expressions (%d) than target columns (%d)", stmt.Table, len(row), len(schemaCols))
 			}
 		}
 		copied := *stmt
 		copied.Columns = schemaCols
 		effectiveStmt = &copied
 	} else if selectColCount >= 0 && selectColCount != len(stmt.Columns) {
-		return 0, target, fmt.Errorf("%w: INSERT SELECT column count %d does not match target column count %d", ErrSyntax, selectColCount, len(stmt.Columns))
+		return 0, target, nil, fmt.Errorf("%w: INSERT SELECT column count %d does not match target column count %d", ErrSyntax, selectColCount, len(stmt.Columns))
 	}
 	stmt = effectiveStmt
 
 	idColIdx, docColIdx, err := resolveInsertColumnLayout(meta, stmt)
 	if err != nil {
-		return 0, target, err
+		return 0, target, nil, err
 	}
 	if len(stmt.Rows) == 0 {
-		return 0, target, nil
+		if wantReturning {
+			budget := newMemBudget(qOpts)
+			emptyTbl := buildEmptyReturningMemTable(meta, stmt.Table, DatabaseNameFromContext(ctx))
+			emptyTbl.sessionLookup = SessionParamLookupFromContext(ctx)
+			rows, rErr := projectReturningMemTable(emptyTbl, stmt.Returning, params, budget)
+			if rErr != nil {
+				return 0, target, nil, rErr
+			}
+			return 0, target, rows, nil
+		}
+		return 0, target, nil, nil
 	}
 
 	var (
@@ -258,20 +348,20 @@ func execInsertOnConflictInTxWithTarget(
 	)
 	if meta.Options.RowSchema != nil {
 		if docColIdx >= 0 {
-			return 0, target, fmt.Errorf("%w: raw %q document insert is not supported on strict row-schema table %q; insert declared columns instead", ErrUnsupportedSQL, stmt.Columns[docColIdx], stmt.Table)
+			return 0, target, nil, fmt.Errorf("%w: raw %q document insert is not supported on strict row-schema table %q; insert declared columns instead", ErrUnsupportedSQL, stmt.Columns[docColIdx], stmt.Table)
 		}
 		ids, rowValues, err = prepareInsertRowSchema(ctx, mgr, col, meta.Options.RowSchema, stmt, params, idColIdx)
 		if err != nil {
-			return 0, target, err
+			return 0, target, nil, err
 		}
 		docs, rawJSONs, err = encodeRowSchemaValuesForTx(meta.Options.RowSchema, rowValues, format)
 		if err != nil {
-			return 0, target, err
+			return 0, target, nil, err
 		}
 	} else {
 		ids, docs, err = prepareInsertDocs(stmt, params, format, idColIdx, docColIdx)
 		if err != nil {
-			return 0, target, err
+			return 0, target, nil, err
 		}
 		if format == collections.DocumentFormatTemplateV1 {
 			rawJSONs = make([][]byte, len(docs))
@@ -280,7 +370,7 @@ func execInsertOnConflictInTxWithTarget(
 				var enc collections.TemplateV1Encoder
 				b, err := enc.EncodeDocumentJSON(rawJSON)
 				if err != nil {
-					return 0, target, err
+					return 0, target, nil, err
 				}
 				docs[i] = b
 			}
@@ -323,11 +413,21 @@ func execInsertOnConflictInTxWithTarget(
 	// enforces PostgreSQL's SQLSTATE 21000 ("cannot affect row a second time").
 	affectedIDs := make(map[string]struct{}, len(ids))
 	var affected int64
+	var (
+		budget  *memBudget
+		retIDs  [][]byte
+		retDocs [][]byte
+	)
+	if wantReturning {
+		budget = newMemBudget(qOpts)
+		retIDs = make([][]byte, 0, len(ids))
+		retDocs = make([][]byte, 0, len(ids))
+	}
 
 	for i := range ids {
 		if err := ctx.Err(); err != nil {
 			rollbackStmt()
-			return 0, target, err
+			return 0, target, nil, err
 		}
 		proposedID := ids[i]
 		proposedDoc := docs[i]
@@ -345,7 +445,7 @@ func execInsertOnConflictInTxWithTarget(
 			proposedFields, fErr = decodeDocToFieldMap(col, format, meta.Options.RowSchema, proposedDoc, proposedRawJSON, len(proposedRawJSON) > 0, proposedID)
 			if fErr != nil {
 				rollbackStmt()
-				return 0, target, fErr
+				return 0, target, nil, fErr
 			}
 		}
 
@@ -359,7 +459,7 @@ func execInsertOnConflictInTxWithTarget(
 			cur, found, gErr := tx.GetInto(stmt.Table, proposedID, nil)
 			if gErr != nil {
 				rollbackStmt()
-				return 0, target, gErr
+				return 0, target, nil, gErr
 			}
 			if found {
 				conflictID = proposedID
@@ -371,7 +471,7 @@ func execInsertOnConflictInTxWithTarget(
 			cID, cDoc, cFound, uErr := findUniqueIndexConflictInTx(col, meta, format, tx, *stagedTemplateJSON, stmt.Table, target.uniqueIndexNames, proposedDoc, proposedRawJSON)
 			if uErr != nil {
 				rollbackStmt()
-				return 0, target, uErr
+				return 0, target, nil, uErr
 			}
 			if cFound {
 				conflictID = cID
@@ -384,7 +484,7 @@ func execInsertOnConflictInTxWithTarget(
 			// No targeted conflict: perform normal insert (untargeted conflicts still fail with 23505).
 			if _, iErr := tx.Insert(stmt.Table, proposedID, proposedDoc); iErr != nil {
 				rollbackStmt()
-				return 0, target, iErr
+				return 0, target, nil, iErr
 			}
 			undoLog = append(undoLog, undoEntry{
 				id:      append([]byte(nil), proposedID...),
@@ -392,6 +492,18 @@ func execInsertOnConflictInTxWithTarget(
 			})
 			if format == collections.DocumentFormatTemplateV1 && len(proposedRawJSON) > 0 {
 				setStagedTemplateJSON(stagedTemplateJSON, stmt.Table, proposedID, proposedRawJSON)
+			}
+			if wantReturning {
+				retDoc := proposedDoc
+				if format == collections.DocumentFormatTemplateV1 && len(proposedRawJSON) > 0 {
+					retDoc = proposedRawJSON
+				}
+				if bErr := budget.addBytes(int64(len(proposedID)) + int64(len(retDoc)) + 48); bErr != nil {
+					rollbackStmt()
+					return 0, target, nil, bErr
+				}
+				retIDs = append(retIDs, append([]byte(nil), proposedID...))
+				retDocs = append(retDocs, append([]byte(nil), retDoc...))
 			}
 			affectedIDs[string(proposedID)] = struct{}{}
 			affected++
@@ -406,14 +518,14 @@ func execInsertOnConflictInTxWithTarget(
 		// ON CONFLICT DO UPDATE: reject affecting the same row twice in one statement.
 		if _, dup := affectedIDs[string(conflictID)]; dup {
 			rollbackStmt()
-			return 0, target, ErrOnConflictSecondUpdate
+			return 0, target, nil, ErrOnConflictSecondUpdate
 		}
 
 		stagedRaw, hasStagedRaw := lookupStagedTemplateJSON(*stagedTemplateJSON, stmt.Table, conflictID)
 		existingFields, dErr := decodeDocToFieldMap(col, format, meta.Options.RowSchema, existingDoc, stagedRaw, hasStagedRaw, conflictID)
 		if dErr != nil {
 			rollbackStmt()
-			return 0, target, dErr
+			return 0, target, nil, dErr
 		}
 
 		evalTbl, evalRow := buildOnConflictEvalTable(stmt.Table, existingFields, proposedFields)
@@ -422,12 +534,12 @@ func execInsertOnConflictInTxWithTarget(
 			ce, cErr := compileMemExpr(normWhere, evalTbl, params)
 			if cErr != nil {
 				rollbackStmt()
-				return 0, target, cErr
+				return 0, target, nil, cErr
 			}
 			ok, bErr := ce.evalBool(evalRow)
 			if bErr != nil {
 				rollbackStmt()
-				return 0, target, bErr
+				return 0, target, nil, bErr
 			}
 			if !ok {
 				// WHERE predicate did not match: skip update (0 rows affected).
@@ -442,12 +554,12 @@ func execInsertOnConflictInTxWithTarget(
 			ce, cErr := compileMemExpr(normVal, evalTbl, params)
 			if cErr != nil {
 				rollbackStmt()
-				return 0, target, cErr
+				return 0, target, nil, cErr
 			}
 			v, eErr := ce.eval(evalRow)
 			if eErr != nil {
 				rollbackStmt()
-				return 0, target, eErr
+				return 0, target, nil, eErr
 			}
 			if v.Kind == query.KindMissing {
 				v = query.NullValue()
@@ -473,7 +585,7 @@ func execInsertOnConflictInTxWithTarget(
 				rv, rErr := queryValueToRowValue(curVal, colDef.Type)
 				if rErr != nil {
 					rollbackStmt()
-					return 0, target, rErr
+					return 0, target, nil, rErr
 				}
 				updatedRow[cIdx] = rv
 			}
@@ -488,7 +600,7 @@ func execInsertOnConflictInTxWithTarget(
 				}
 				if colIdx < 0 {
 					rollbackStmt()
-					return 0, target, fmt.Errorf("%w: column %q does not exist in table %q", ErrSyntax, assign.Column, stmt.Table)
+					return 0, target, nil, fmt.Errorf("%w: column %q does not exist in table %q", ErrSyntax, assign.Column, stmt.Table)
 				}
 				colDef := schema.Columns[colIdx]
 				var (
@@ -510,17 +622,17 @@ func execInsertOnConflictInTxWithTarget(
 				}
 				if rErr != nil {
 					rollbackStmt()
-					return 0, target, rErr
+					return 0, target, nil, rErr
 				}
 				if colDef.PrimaryKey {
 					newID, idErr := rowValueToIDBytes(colDef, rv)
 					if idErr != nil {
 						rollbackStmt()
-						return 0, target, idErr
+						return 0, target, nil, idErr
 					}
 					if !bytes.Equal(newID, conflictID) {
 						rollbackStmt()
-						return 0, target, fmt.Errorf("%w: updating primary key column %q in ON CONFLICT DO UPDATE is not supported", ErrUnsupportedSQL, colDef.Name)
+						return 0, target, nil, fmt.Errorf("%w: updating primary key column %q in ON CONFLICT DO UPDATE is not supported", ErrUnsupportedSQL, colDef.Name)
 					}
 				}
 				updatedRow[colIdx] = rv
@@ -528,7 +640,7 @@ func execInsertOnConflictInTxWithTarget(
 			encDocs, encRawJSONs, encErr := encodeRowSchemaValuesForTx(schema, [][]collections.RowValue{updatedRow}, format)
 			if encErr != nil {
 				rollbackStmt()
-				return 0, target, encErr
+				return 0, target, nil, encErr
 			}
 			replDoc = encDocs[0]
 			if len(encRawJSONs) > 0 {
@@ -540,7 +652,7 @@ func execInsertOnConflictInTxWithTarget(
 				if strings.EqualFold(assign.Column, "_id") {
 					if evaluatedVals[aIdx].Kind != query.KindString || string(evaluatedVals[aIdx].Bytes) != string(conflictID) {
 						rollbackStmt()
-						return 0, target, fmt.Errorf("%w: updating _id in ON CONFLICT DO UPDATE is not supported", ErrUnsupportedSQL)
+						return 0, target, nil, fmt.Errorf("%w: updating _id in ON CONFLICT DO UPDATE is not supported", ErrUnsupportedSQL)
 					}
 					continue
 				}
@@ -555,18 +667,21 @@ func execInsertOnConflictInTxWithTarget(
 			replDoc, patchedJSON, _, pErr = patchDocBytesForTx(col, format, existingDoc, stagedRaw, hasStagedRaw, ops)
 			if pErr != nil {
 				rollbackStmt()
-				return 0, target, pErr
+				return 0, target, nil, pErr
 			}
 			if replDoc == nil {
 				replDoc = existingDoc
 			}
 			replRawJSON = patchedJSON
+			if len(ops) == 0 && len(replRawJSON) == 0 && hasStagedRaw && len(stagedRaw) > 0 {
+				replRawJSON = stagedRaw
+			}
 		}
 
 		prevDocCopy := append([]byte(nil), existingDoc...)
 		if _, rErr := tx.Replace(stmt.Table, conflictID, replDoc); rErr != nil {
 			rollbackStmt()
-			return 0, target, rErr
+			return 0, target, nil, rErr
 		}
 		undoLog = append(undoLog, undoEntry{
 			id:          append([]byte(nil), conflictID...),
@@ -582,11 +697,37 @@ func execInsertOnConflictInTxWithTarget(
 				deleteStagedTemplateJSON(*stagedTemplateJSON, stmt.Table, conflictID)
 			}
 		}
+		if wantReturning {
+			retDoc := replDoc
+			if format == collections.DocumentFormatTemplateV1 && len(replRawJSON) > 0 {
+				retDoc = replRawJSON
+			}
+			if bErr := budget.addBytes(int64(len(conflictID)) + int64(len(retDoc)) + 48); bErr != nil {
+				rollbackStmt()
+				return 0, target, nil, bErr
+			}
+			retIDs = append(retIDs, append([]byte(nil), conflictID...))
+			retDocs = append(retDocs, append([]byte(nil), retDoc...))
+		}
 		affectedIDs[string(conflictID)] = struct{}{}
 		affected++
 	}
 
-	return affected, target, nil
+	if wantReturning {
+		src, err := buildReturningMemTableFromStoredDocs(ctx, col, meta, stmt.Table, retIDs, retDocs, format, budget)
+		if err != nil {
+			rollbackStmt()
+			return 0, target, nil, err
+		}
+		rows, err := projectReturningMemTable(src, stmt.Returning, params, budget)
+		if err != nil {
+			rollbackStmt()
+			return 0, target, nil, err
+		}
+		return affected, target, rows, nil
+	}
+
+	return affected, target, nil, nil
 }
 
 func rowSchemaValuesToFieldMap(schema *collections.RowSchema, vals []collections.RowValue, id []byte) map[string]query.Value {

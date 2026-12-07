@@ -114,10 +114,13 @@ func TestSQL_OnConflictDoNothingAndDoUpdate_JSON(t *testing.T) {
 		t.Fatalf("invalid target expected ErrInvalidOnConflictTarget, got %v", err)
 	}
 
-	// ON CONFLICT ... RETURNING fails closed with ErrUnsupportedSQL.
-	_, err = db.QueryContext(ctx, `INSERT INTO items (_id, code, v) VALUES ('4', 'd', 40) ON CONFLICT DO NOTHING RETURNING _id`)
-	if !errors.Is(err, tdbsql.ErrUnsupportedSQL) {
-		t.Fatalf("ON CONFLICT RETURNING expected ErrUnsupportedSQL, got %v", err)
+	// ON CONFLICT ... RETURNING returns inserted row and omits DO NOTHING skipped row.
+	var retID string
+	if err := db.QueryRowContext(ctx, `INSERT INTO items (_id, code, v) VALUES ('4', 'd', 40) ON CONFLICT DO NOTHING RETURNING _id`).Scan(&retID); err != nil || retID != "4" {
+		t.Fatalf("ON CONFLICT RETURNING insert: got _id=%q err=%v, want '4'", retID, err)
+	}
+	if err := db.QueryRowContext(ctx, `INSERT INTO items (_id, code, v) VALUES ('4', 'd', 99) ON CONFLICT DO NOTHING RETURNING _id`).Scan(&retID); !errors.Is(err, stdsql.ErrNoRows) {
+		t.Fatalf("ON CONFLICT DO NOTHING skipped row expected ErrNoRows, got _id=%q err=%v", retID, err)
 	}
 }
 
@@ -467,5 +470,353 @@ func TestSQL_OnConflictPreservesByteaRowAndDottedUniqueAndConcurrentUnique(t *te
 	var tv1V int64
 	if err := db.QueryRowContext(ctx, `SELECT v FROM tv1_u WHERE _id = '1'`).Scan(&tv1V); err != nil || tv1V != 5 {
 		t.Fatalf("tv1_u after 2 sequential tx upserts: v=%d err=%v, want 5", tv1V, err)
+	}
+}
+
+func TestSQL_OnConflictReturning_AutocommitAndTx_JSON(t *testing.T) {
+	ctx := context.Background()
+	db := openOnConflictTestDB(t)
+
+	if _, err := db.ExecContext(ctx, `CREATE TABLE oc_json WITH (document_format = 'json')`); err != nil {
+		t.Fatalf("CREATE TABLE oc_json: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `CREATE UNIQUE INDEX idx_oc_json_code ON oc_json (code)`); err != nil {
+		t.Fatalf("CREATE UNIQUE INDEX: %v", err)
+	}
+
+	// 1. Autocommit: mixed insert + DO NOTHING returns only inserted rows in order.
+	rows, err := db.QueryContext(ctx, `INSERT INTO oc_json (_id, code, v) VALUES ('1', 'a', 10), ('2', 'b', 20) ON CONFLICT DO NOTHING RETURNING _id, code, v`)
+	if err != nil {
+		t.Fatalf("initial DO NOTHING RETURNING: %v", err)
+	}
+	type itemRow struct {
+		id   string
+		code string
+		v    int64
+	}
+	var got []itemRow
+	for rows.Next() {
+		var r itemRow
+		if err := rows.Scan(&r.id, &r.code, &r.v); err != nil {
+			t.Fatalf("scan: %v", err)
+		}
+		got = append(got, r)
+	}
+	_ = rows.Close()
+	if len(got) != 2 || got[0] != (itemRow{"1", "a", 10}) || got[1] != (itemRow{"2", "b", 20}) {
+		t.Fatalf("initial DO NOTHING RETURNING got %+v", got)
+	}
+
+	// Conflict on '1' skipped, '3' inserted, duplicate '3' skipped -> only '3' returned.
+	rows, err = db.QueryContext(ctx, `INSERT INTO oc_json (_id, code, v) VALUES ('1', 'a', 99), ('3', 'c', 30), ('3', 'c2', 31) ON CONFLICT DO NOTHING RETURNING _id, v`)
+	if err != nil {
+		t.Fatalf("mixed DO NOTHING RETURNING: %v", err)
+	}
+	type idV struct {
+		id string
+		v  int64
+	}
+	var gotIDV []idV
+	for rows.Next() {
+		var r idV
+		if err := rows.Scan(&r.id, &r.v); err != nil {
+			t.Fatalf("scan: %v", err)
+		}
+		gotIDV = append(gotIDV, r)
+	}
+	_ = rows.Close()
+	if len(gotIDV) != 1 || gotIDV[0] != (idV{"3", 30}) {
+		t.Fatalf("mixed DO NOTHING RETURNING got %+v, want [{3 30}]", gotIDV)
+	}
+
+	// 2. Autocommit: DO UPDATE with WHERE filter omits non-matching rows and returns updated rows.
+	rows, err = db.QueryContext(ctx, `INSERT INTO oc_json (_id, code, v) VALUES ('1', 'a', 5), ('2', 'b', 50) ON CONFLICT (_id) DO UPDATE SET v = oc_json.v + EXCLUDED.v WHERE oc_json.v < EXCLUDED.v RETURNING _id, oc_json.v, v + 1 AS next_v`)
+	if err != nil {
+		t.Fatalf("DO UPDATE WHERE RETURNING: %v", err)
+	}
+	var gotID string
+	var gotV, gotNext int64
+	count := 0
+	for rows.Next() {
+		if err := rows.Scan(&gotID, &gotV, &gotNext); err != nil {
+			t.Fatalf("scan: %v", err)
+		}
+		count++
+	}
+	_ = rows.Close()
+	if count != 1 || gotID != "2" || gotV != 70 || gotNext != 71 {
+		t.Fatalf("DO UPDATE WHERE RETURNING got count=%d id=%q v=%d next=%d, want 1,'2',70,71", count, gotID, gotV, gotNext)
+	}
+
+	// All rows filtered by WHERE -> 0 rows with intact column metadata.
+	rows, err = db.QueryContext(ctx, `INSERT INTO oc_json (_id, code, v) VALUES ('1', 'a', 1) ON CONFLICT (_id) DO UPDATE SET v = EXCLUDED.v WHERE oc_json.v < EXCLUDED.v RETURNING _id, v`)
+	if err != nil {
+		t.Fatalf("WHERE-filtered 0-row RETURNING: %v", err)
+	}
+	cols, err := rows.Columns()
+	if err != nil || len(cols) != 2 || cols[0] != "_id" || cols[1] != "v" {
+		_ = rows.Close()
+		t.Fatalf("0-row RETURNING columns=%v err=%v, want [_id v]", cols, err)
+	}
+	if rows.Next() {
+		_ = rows.Close()
+		t.Fatalf("expected 0 rows for WHERE-filtered DO UPDATE RETURNING")
+	}
+	_ = rows.Close()
+
+	// 3. Secondary unique index conflict DO UPDATE RETURNING returns existing row's _id with updated value.
+	var secID string
+	var secV int64
+	if err := db.QueryRowContext(ctx, `INSERT INTO oc_json (_id, code, v) VALUES ('999', 'b', 100) ON CONFLICT (code) DO UPDATE SET v = EXCLUDED.v RETURNING _id, v`).Scan(&secID, &secV); err != nil {
+		t.Fatalf("secondary unique DO UPDATE RETURNING: %v", err)
+	}
+	if secID != "2" || secV != 100 {
+		t.Fatalf("secondary unique DO UPDATE RETURNING got id=%q v=%d, want '2',100", secID, secV)
+	}
+
+	// 4. Explicit transaction: RYOW + SAVEPOINT + ROLLBACK TO SAVEPOINT + COMMIT.
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatalf("BeginTx: %v", err)
+	}
+	if err := tx.QueryRowContext(ctx, `INSERT INTO oc_json (_id, code, v) VALUES ('1', 'a', 5) ON CONFLICT (_id) DO UPDATE SET v = oc_json.v + EXCLUDED.v RETURNING _id, v`).Scan(&gotID, &gotV); err != nil {
+		_ = tx.Rollback()
+		t.Fatalf("tx DO UPDATE RETURNING: %v", err)
+	}
+	if gotID != "1" || gotV != 15 {
+		_ = tx.Rollback()
+		t.Fatalf("tx DO UPDATE RETURNING got id=%q v=%d, want '1',15", gotID, gotV)
+	}
+	if _, err := tx.ExecContext(ctx, `SAVEPOINT sp1`); err != nil {
+		_ = tx.Rollback()
+		t.Fatalf("SAVEPOINT sp1: %v", err)
+	}
+	if err := tx.QueryRowContext(ctx, `INSERT INTO oc_json (_id, code, v) VALUES ('4', 'd', 40) ON CONFLICT (_id) DO UPDATE SET v = EXCLUDED.v RETURNING _id, v`).Scan(&gotID, &gotV); err != nil || gotID != "4" || gotV != 40 {
+		_ = tx.Rollback()
+		t.Fatalf("tx savepoint insert RETURNING: id=%q v=%d err=%v", gotID, gotV, err)
+	}
+	if _, err := tx.ExecContext(ctx, `ROLLBACK TO SAVEPOINT sp1`); err != nil {
+		_ = tx.Rollback()
+		t.Fatalf("ROLLBACK TO SAVEPOINT sp1: %v", err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatalf("Commit: %v", err)
+	}
+	var v1 int64
+	if err := db.QueryRowContext(ctx, `SELECT v FROM oc_json WHERE _id = '1'`).Scan(&v1); err != nil || v1 != 15 {
+		t.Fatalf("after commit v1=%d err=%v, want 15", v1, err)
+	}
+	var cnt4 int64
+	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM oc_json WHERE _id = '4'`).Scan(&cnt4); err != nil || cnt4 != 0 {
+		t.Fatalf("after ROLLBACK TO SAVEPOINT row 4 count=%d err=%v, want 0", cnt4, err)
+	}
+
+	// 5. Explicit transaction ROLLBACK undoes ON CONFLICT RETURNING writes.
+	tx2, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatalf("BeginTx tx2: %v", err)
+	}
+	if err := tx2.QueryRowContext(ctx, `INSERT INTO oc_json (_id, code, v) VALUES ('1', 'a', 999) ON CONFLICT (_id) DO UPDATE SET v = EXCLUDED.v RETURNING v`).Scan(&gotV); err != nil || gotV != 999 {
+		_ = tx2.Rollback()
+		t.Fatalf("tx2 DO UPDATE RETURNING: v=%d err=%v, want 999", gotV, err)
+	}
+	if err := tx2.Rollback(); err != nil {
+		t.Fatalf("tx2 Rollback: %v", err)
+	}
+	if err := db.QueryRowContext(ctx, `SELECT v FROM oc_json WHERE _id = '1'`).Scan(&v1); err != nil || v1 != 15 {
+		t.Fatalf("after rollback v1=%d err=%v, want 15", v1, err)
+	}
+
+	// 6. Read-only transaction fails closed with ErrReadOnlyTransaction.
+	roTx, err := db.BeginTx(ctx, &stdsql.TxOptions{ReadOnly: true})
+	if err != nil {
+		t.Fatalf("BeginTx ReadOnly: %v", err)
+	}
+	if _, err := roTx.QueryContext(ctx, `INSERT INTO oc_json (_id, code, v) VALUES ('5', 'e', 50) ON CONFLICT DO NOTHING RETURNING _id`); !errors.Is(err, tdbsql.ErrReadOnlyTransaction) {
+		_ = roTx.Rollback()
+		t.Fatalf("read-only tx expected ErrReadOnlyTransaction, got %v", err)
+	}
+	_ = roTx.Rollback()
+
+	// 7. Runtime RETURNING error rolls back staged ON CONFLICT writes atomically within a tx.
+	txErr, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatalf("BeginTx txErr: %v", err)
+	}
+	if _, err := txErr.QueryContext(ctx, `INSERT INTO oc_json (_id, code, v) VALUES ('6', 'f', 60) ON CONFLICT (_id) DO UPDATE SET v = EXCLUDED.v RETURNING 1 / 0`); err == nil {
+		_ = txErr.Rollback()
+		t.Fatalf("expected runtime error for RETURNING 1 / 0")
+	}
+	if err := txErr.Commit(); err != nil {
+		t.Fatalf("txErr Commit: %v", err)
+	}
+	var cnt6 int64
+	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM oc_json WHERE _id = '6'`).Scan(&cnt6); err != nil || cnt6 != 0 {
+		t.Fatalf("after failed RETURNING 1/0 row 6 count=%d err=%v, want 0", cnt6, err)
+	}
+
+	// 8. INSERT ... SELECT ... ON CONFLICT ... RETURNING in autocommit and in tx.
+	var selID string
+	var selV int64
+	if err := db.QueryRowContext(ctx, `INSERT INTO oc_json (_id, code, v) SELECT '7', 'g', v + 5 FROM oc_json WHERE _id = '1' ON CONFLICT (_id) DO UPDATE SET v = EXCLUDED.v RETURNING _id, v`).Scan(&selID, &selV); err != nil || selID != "7" || selV != 20 {
+		t.Fatalf("autocommit INSERT SELECT ON CONFLICT RETURNING: id=%q v=%d err=%v, want '7',20", selID, selV, err)
+	}
+	txSel, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatalf("BeginTx txSel: %v", err)
+	}
+	if err := txSel.QueryRowContext(ctx, `INSERT INTO oc_json (_id, code, v) SELECT '7', 'g', v + 10 FROM oc_json WHERE _id = '7' ON CONFLICT (_id) DO UPDATE SET v = EXCLUDED.v RETURNING _id, v`).Scan(&selID, &selV); err != nil || selID != "7" || selV != 30 {
+		_ = txSel.Rollback()
+		t.Fatalf("tx INSERT SELECT ON CONFLICT RETURNING: id=%q v=%d err=%v, want '7',30", selID, selV, err)
+	}
+	if err := txSel.Commit(); err != nil {
+		t.Fatalf("txSel Commit: %v", err)
+	}
+}
+
+func TestSQL_OnConflictReturning_EngineRowAndDeclaredIDOrder(t *testing.T) {
+	ctx := context.Background()
+	db := openOnConflictTestDB(t)
+
+	if _, err := db.ExecContext(ctx, `CREATE TABLE kv_ret (id TEXT NOT NULL PRIMARY KEY, v BIGINT NOT NULL, tag TEXT) ENGINE = row`); err != nil {
+		t.Fatalf("CREATE TABLE kv_ret: %v", err)
+	}
+
+	// Autocommit INSERT + DO NOTHING RETURNING *.
+	rows, err := db.QueryContext(ctx, `INSERT INTO kv_ret (id, v, tag) VALUES ('k1', 10, 'init'), ('k2', 20, 'init') ON CONFLICT (id) DO NOTHING RETURNING *`)
+	if err != nil {
+		t.Fatalf("ENGINE=row initial DO NOTHING RETURNING *: %v", err)
+	}
+	cols, err := rows.Columns()
+	if err != nil || len(cols) != 3 || cols[0] != "id" || cols[1] != "v" || cols[2] != "tag" {
+		_ = rows.Close()
+		t.Fatalf("RETURNING * columns=%v err=%v, want [id v tag]", cols, err)
+	}
+	type kvRow struct {
+		id  string
+		v   int64
+		tag string
+	}
+	var got []kvRow
+	for rows.Next() {
+		var r kvRow
+		if err := rows.Scan(&r.id, &r.v, &r.tag); err != nil {
+			t.Fatalf("scan: %v", err)
+		}
+		got = append(got, r)
+	}
+	_ = rows.Close()
+	if len(got) != 2 || got[0] != (kvRow{"k1", 10, "init"}) || got[1] != (kvRow{"k2", 20, "init"}) {
+		t.Fatalf("ENGINE=row initial RETURNING * got %+v", got)
+	}
+
+	// Autocommit mixed insert + DO UPDATE + WHERE-skipped row on ENGINE=row.
+	rows, err = db.QueryContext(ctx, `INSERT INTO kv_ret (id, v, tag) VALUES ('k1', 5, 'skip'), ('k2', 30, 'upd'), ('k3', 40, 'new') ON CONFLICT (id) DO UPDATE SET v = kv_ret.v + EXCLUDED.v, tag = EXCLUDED.tag WHERE kv_ret.v < EXCLUDED.v RETURNING id, v, tag`)
+	if err != nil {
+		t.Fatalf("ENGINE=row DO UPDATE WHERE RETURNING: %v", err)
+	}
+	got = nil
+	for rows.Next() {
+		var r kvRow
+		if err := rows.Scan(&r.id, &r.v, &r.tag); err != nil {
+			t.Fatalf("scan: %v", err)
+		}
+		got = append(got, r)
+	}
+	_ = rows.Close()
+	if len(got) != 2 || got[0] != (kvRow{"k2", 50, "upd"}) || got[1] != (kvRow{"k3", 40, "new"}) {
+		t.Fatalf("ENGINE=row DO UPDATE WHERE RETURNING got %+v, want [{k2 50 upd} {k3 40 new}]", got)
+	}
+
+	// Explicit transaction RYOW + ON CONFLICT DO UPDATE RETURNING on ENGINE=row.
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatalf("BeginTx: %v", err)
+	}
+	var r kvRow
+	if err := tx.QueryRowContext(ctx, `INSERT INTO kv_ret (id, v, tag) VALUES ('k1', 100, 'tx1') ON CONFLICT (id) DO UPDATE SET v = kv_ret.v + EXCLUDED.v, tag = EXCLUDED.tag RETURNING id, v, tag`).Scan(&r.id, &r.v, &r.tag); err != nil {
+		_ = tx.Rollback()
+		t.Fatalf("tx1 ENGINE=row RETURNING: %v", err)
+	}
+	if r != (kvRow{"k1", 110, "tx1"}) {
+		_ = tx.Rollback()
+		t.Fatalf("tx1 got %+v, want {k1 110 tx1}", r)
+	}
+	// Second upsert on the same row in the same tx observes staged RYOW value.
+	if err := tx.QueryRowContext(ctx, `INSERT INTO kv_ret (id, v, tag) VALUES ('k1', 5, 'tx2') ON CONFLICT (id) DO UPDATE SET v = kv_ret.v + EXCLUDED.v, tag = EXCLUDED.tag RETURNING id, v, tag`).Scan(&r.id, &r.v, &r.tag); err != nil {
+		_ = tx.Rollback()
+		t.Fatalf("tx2 ENGINE=row RETURNING: %v", err)
+	}
+	if r != (kvRow{"k1", 115, "tx2"}) {
+		_ = tx.Rollback()
+		t.Fatalf("tx2 got %+v, want {k1 115 tx2}", r)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatalf("Commit: %v", err)
+	}
+
+	// Concurrent autocommit ON CONFLICT DO UPDATE RETURNING increments cleanly without duplicates.
+	const workers = 6
+	const iters = 5
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	seen := make(map[int64]int, workers*iters)
+	errCh := make(chan error, workers*iters)
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < iters; i++ {
+				var v int64
+				if err := db.QueryRowContext(ctx, `INSERT INTO kv_ret (id, v, tag) VALUES ('conc', 1, 'c') ON CONFLICT (id) DO UPDATE SET v = kv_ret.v + EXCLUDED.v RETURNING v`).Scan(&v); err != nil {
+					errCh <- err
+					return
+				}
+				mu.Lock()
+				seen[v]++
+				mu.Unlock()
+			}
+		}()
+	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatalf("concurrent ON CONFLICT RETURNING error: %v", err)
+	}
+	if len(seen) != workers*iters {
+		t.Fatalf("concurrent RETURNING unique values=%d, want %d (seen=%v)", len(seen), workers*iters, seen)
+	}
+	for want := int64(1); want <= workers*iters; want++ {
+		if seen[want] != 1 {
+			t.Fatalf("concurrent RETURNING value %d count=%d, want 1", want, seen[want])
+		}
+	}
+
+	// Declared _id at non-zero column index preserves declared column order in RETURNING *.
+	if _, err := db.ExecContext(ctx, `CREATE TABLE id_mid (a BIGINT, _id TEXT NOT NULL PRIMARY KEY, b TEXT)`); err != nil {
+		t.Fatalf("CREATE TABLE id_mid: %v", err)
+	}
+	rows, err = db.QueryContext(ctx, `INSERT INTO id_mid (a, _id, b) VALUES (7, 'm1', 'hi') ON CONFLICT (_id) DO UPDATE SET a = EXCLUDED.a RETURNING *`)
+	if err != nil {
+		t.Fatalf("id_mid RETURNING *: %v", err)
+	}
+	cols, err = rows.Columns()
+	if err != nil || len(cols) != 3 || cols[0] != "a" || cols[1] != "_id" || cols[2] != "b" {
+		_ = rows.Close()
+		t.Fatalf("id_mid RETURNING * columns=%v err=%v, want [a _id b]", cols, err)
+	}
+	if !rows.Next() {
+		_ = rows.Close()
+		t.Fatalf("id_mid RETURNING * expected 1 row")
+	}
+	var gotA int64
+	var gotMidID, gotB string
+	if err := rows.Scan(&gotA, &gotMidID, &gotB); err != nil {
+		_ = rows.Close()
+		t.Fatalf("id_mid scan: %v", err)
+	}
+	_ = rows.Close()
+	if gotA != 7 || gotMidID != "m1" || gotB != "hi" {
+		t.Fatalf("id_mid row=(%d, %q, %q), want (7, 'm1', 'hi')", gotA, gotMidID, gotB)
 	}
 }

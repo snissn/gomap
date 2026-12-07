@@ -236,18 +236,10 @@ func TestDMLReturningFailClosedTxBudgetAndCtx(t *testing.T) {
 		if _, err := roTx.ExecContext(ctx, "DELETE FROM tx_t WHERE id = 1 RETURNING id"); !errors.Is(err, tdbsql.ErrReadOnlyTransaction) {
 			t.Fatalf("expected ErrReadOnlyTransaction in read-only tx for ExecContext DELETE RETURNING, got %v", err)
 		}
+		if _, err := roTx.QueryContext(ctx, "INSERT INTO tx_t (id, v) VALUES (1, 10) ON CONFLICT (id) DO NOTHING RETURNING id"); !errors.Is(err, tdbsql.ErrReadOnlyTransaction) {
+			t.Fatalf("expected ErrReadOnlyTransaction in read-only tx for ON CONFLICT RETURNING, got %v", err)
+		}
 		_ = roTx.Rollback()
-
-		// ON CONFLICT ... RETURNING remains fail-closed inside a transaction (split to T2).
-		rwTx, err := db.BeginTx(ctx, nil)
-		if err != nil {
-			t.Fatalf("BeginTx RW: %v", err)
-		}
-		if _, err := rwTx.QueryContext(ctx, "INSERT INTO tx_t (id, v) VALUES (1, 10) ON CONFLICT (id) DO NOTHING RETURNING id"); !errors.Is(err, tdbsql.ErrUnsupportedSQL) {
-			_ = rwTx.Rollback()
-			t.Fatalf("expected ErrUnsupportedSQL in tx for ON CONFLICT RETURNING, got %v", err)
-		}
-		_ = rwTx.Rollback()
 
 		// Aggregate in RETURNING must fail closed.
 		if _, err := db.QueryContext(ctx, "INSERT INTO tx_t (v) VALUES (1) RETURNING COUNT(*)"); !errors.Is(err, tdbsql.ErrUnsupportedSQL) {

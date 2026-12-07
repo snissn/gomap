@@ -675,10 +675,24 @@ func buildReturningMemTableFromDocs(
 
 	schemaColNames := collectionDeclaredColumnNames(meta)
 	colSet := make(map[string]int)
-	cols := []string{"_id"}
-	colSet["_id"] = 0
+	hasDeclaredID := false
+	for _, cn := range schemaColNames {
+		if cn == "_id" {
+			hasDeclaredID = true
+			break
+		}
+	}
+	cols := make([]string, 0, len(schemaColNames)+2)
+	idColIdx := 0
+	if !hasDeclaredID {
+		colSet["_id"] = 0
+		cols = append(cols, "_id")
+	}
 	for _, cn := range schemaColNames {
 		if _, ok := colSet[cn]; !ok {
+			if cn == "_id" {
+				idColIdx = len(cols)
+			}
 			colSet[cn] = len(cols)
 			cols = append(cols, cn)
 		}
@@ -686,6 +700,9 @@ func buildReturningMemTableFromDocs(
 	if meta.Options.DeclaredColumns != nil {
 		for _, cn := range *meta.Options.DeclaredColumns {
 			if _, ok := colSet[cn]; !ok {
+				if cn == "_id" {
+					idColIdx = len(cols)
+				}
 				colSet[cn] = len(cols)
 				cols = append(cols, cn)
 			}
@@ -807,7 +824,7 @@ func buildReturningMemTableFromDocs(
 		for j := range row {
 			row[j] = query.NullValue()
 		}
-		row[0] = query.StringValue(idStr)
+		row[idColIdx] = query.StringValue(idStr)
 		for k, v := range docFields[i] {
 			if k == "_id" || k == "_doc" {
 				continue
@@ -1175,9 +1192,6 @@ func execInsertReturning(
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if stmt.OnConflict != nil {
-		return nil, fmt.Errorf("%w: INSERT ... ON CONFLICT ... RETURNING is not supported", ErrUnsupportedSQL)
-	}
 	if err := validateReturningItems(stmt.Returning); err != nil {
 		return nil, err
 	}
@@ -1218,6 +1232,9 @@ func execInsertReturning(
 	format := normalizeDocFormat(col.StorageLayoutSummary().DocumentFormat)
 	if err := prevalidateReturningProjection(meta, stmt.Table, DatabaseNameFromContext(ctx), stmt.Returning, params); err != nil {
 		return nil, err
+	}
+	if stmt.OnConflict != nil {
+		return execInsertOnConflictReturningAutocommit(ctx, mgr, stmt, params, selectColCount, qOpts)
 	}
 
 	effectiveStmt := stmt
