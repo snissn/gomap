@@ -1349,13 +1349,13 @@ func TestPGWire_CopyRejectedInTransaction(t *testing.T) {
 		t.Fatalf("CREATE TABLE cp_tx: %v", res.err)
 	}
 
-	// 1. Read-write transaction: BEGIN -> COPY fails closed with 0A000 and transitions to 'E'.
-	if res := c.simpleQuery("BEGIN"); res.err != nil || res.state != 'T' {
-		t.Fatalf("BEGIN: %+v", res)
+	// Read-only transaction: BEGIN READ ONLY -> COPY fails closed with 25006 and transitions to 'E'.
+	if res := c.simpleQuery("BEGIN READ ONLY"); res.err != nil || res.state != 'T' {
+		t.Fatalf("BEGIN READ ONLY: %+v", res)
 	}
 	res := c.simpleQuery("COPY cp_tx FROM STDIN (FORMAT text)")
-	if res.err == nil || res.err.Code != SQLStateFeatureNotSupported || res.state != 'E' {
-		t.Fatalf("expected 0A000 + 'E' on COPY in BEGIN, got %+v", res)
+	if res.err == nil || res.err.Code != SQLStateReadOnlySQLTransaction || res.state != 'E' {
+		t.Fatalf("expected 25006 + 'E' on COPY in BEGIN READ ONLY, got %+v", res)
 	}
 	// Subsequent statement in failed tx must get 25P02.
 	res = c.simpleQuery("SELECT COUNT(*) FROM cp_tx")
@@ -1370,13 +1370,13 @@ func TestPGWire_CopyRejectedInTransaction(t *testing.T) {
 		t.Fatalf("expected 0 rows after ROLLBACK, got %+v", res)
 	}
 
-	// 2. Read-only transaction: BEGIN READ ONLY -> COPY fails closed with 0A000 and transitions to 'E'.
+	// Read-only binary COPY also fails closed with 25006 and transitions to 'E'.
 	if res := c.simpleQuery("BEGIN READ ONLY"); res.err != nil || res.state != 'T' {
 		t.Fatalf("BEGIN READ ONLY: %+v", res)
 	}
 	res = c.simpleQuery("COPY cp_tx FROM STDIN (FORMAT binary)")
-	if res.err == nil || res.err.Code != SQLStateFeatureNotSupported || res.state != 'E' {
-		t.Fatalf("expected 0A000 + 'E' on COPY in BEGIN READ ONLY, got %+v", res)
+	if res.err == nil || res.err.Code != SQLStateReadOnlySQLTransaction || res.state != 'E' {
+		t.Fatalf("expected 25006 + 'E' on COPY BINARY in BEGIN READ ONLY, got %+v", res)
 	}
 	if res := c.simpleQuery("ROLLBACK"); res.err != nil || res.tag != "ROLLBACK" || res.state != 'I' {
 		t.Fatalf("ROLLBACK after failed READ ONLY COPY: %+v", res)

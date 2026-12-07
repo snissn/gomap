@@ -3,6 +3,7 @@ package pgwire
 import (
 	"bytes"
 	"context"
+	stdsql "database/sql"
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
@@ -19,7 +20,9 @@ import (
 )
 
 const (
-	copyInitialCap = 2000
+	copyInitialCap    = 2000
+	copyTxBatchRows   = 256
+	copyTxBatchParams = 8192
 )
 
 // copyMaxAtomicRows bounds the number of rows staged in memory for a single
@@ -216,7 +219,11 @@ func (c *connHandler) handleCopy(ctx context.Context, sqlStr string, extended bo
 	if err := ctx.Err(); err != nil {
 		return 0, err
 	}
-	if c.tx != nil || c.implicitTx != nil || c.txState == 'T' {
+	if c.txState == 'E' {
+		return 0, ErrInFailedTxn
+	}
+	tx := c.activeTx()
+	if tx == nil && c.txState == 'T' {
 		return 0, fmt.Errorf("COPY inside a transaction: %w", tdbsql.ErrTransactionsUnsupported)
 	}
 	if c.srv.mgr == nil {
@@ -235,17 +242,193 @@ func (c *connHandler) handleCopy(ctx context.Context, sqlStr string, extended bo
 
 	var count int64
 	if schema != nil {
-		count, err = c.handleCopyRowSchema(ctx, col, schema, spec, extended)
+		count, err = c.handleCopyRowSchema(ctx, tx, col, schema, spec, extended)
 	} else {
-		count, err = c.handleCopyDocument(ctx, col, spec, extended)
+		count, err = c.handleCopyDocument(ctx, tx, col, spec, extended)
 	}
 	if err != nil || count == 0 {
 		return count, err
 	}
-	if err := c.srv.mgr.SealLegacyDurableWrite(); err != nil {
-		return 0, MapError(&collections.CommitAmbiguousError{Operation: "COPY", Err: err})
+	if tx == nil {
+		if err := c.srv.mgr.SealLegacyDurableWrite(); err != nil {
+			return 0, MapError(&collections.CommitAmbiguousError{Operation: "COPY", Err: err})
+		}
 	}
 	return count, nil
+}
+
+func quotePGIdent(ident string) string {
+	return `"` + strings.ReplaceAll(ident, `"`, `""`) + `"`
+}
+
+func preflightCopyTx(ctx context.Context, tx *stdsql.Tx, table, probeCol string) error {
+	if tx == nil {
+		return nil
+	}
+	probeSQL := fmt.Sprintf("INSERT INTO %s (%s) SELECT NULL WHERE FALSE", quotePGIdent(table), quotePGIdent(probeCol))
+	if _, err := tx.ExecContext(ctx, probeSQL); err != nil {
+		return MapError(err)
+	}
+	return nil
+}
+
+func copyRowValueToSQLArg(sc collections.RowColumnDef, v collections.RowValue) (any, error) {
+	if v.IsNull {
+		return nil, nil
+	}
+	switch sc.Type {
+	case collections.RowColInt64:
+		return v.Int64, nil
+	case collections.RowColUint64:
+		if v.Uint64 > math.MaxInt64 {
+			return nil, &PGError{
+				Code:    SQLStateInvalidParameter,
+				Message: fmt.Sprintf("column %q uint64 value %d overflows int64 in transactional COPY", sc.Name, v.Uint64),
+			}
+		}
+		return int64(v.Uint64), nil
+	case collections.RowColFloat64:
+		return v.Float64, nil
+	case collections.RowColBool:
+		return v.Bool, nil
+	case collections.RowColString:
+		return v.String, nil
+	case collections.RowColBytes:
+		return v.Bytes, nil
+	case collections.RowColJSON:
+		return string(v.Bytes), nil
+	default:
+		return nil, &PGError{
+			Code:    SQLStateFeatureNotSupported,
+			Message: fmt.Sprintf("transactional COPY unsupported column type %q", sc.Type),
+		}
+	}
+}
+
+func execCopyInsertChunksInTx(
+	ctx context.Context,
+	tx *stdsql.Tx,
+	table string,
+	cols []string,
+	totalRows int,
+	fillRow func(rowIdx int, dst []any) error,
+) error {
+	numCols := len(cols)
+	if totalRows == 0 || numCols == 0 {
+		return nil
+	}
+	rowsPerChunk := copyTxBatchRows
+	if rowsPerChunk*numCols > copyTxBatchParams {
+		rowsPerChunk = copyTxBatchParams / numCols
+		if rowsPerChunk < 1 {
+			rowsPerChunk = 1
+		}
+	}
+
+	var prefix strings.Builder
+	prefix.WriteString("INSERT INTO ")
+	prefix.WriteString(quotePGIdent(table))
+	prefix.WriteString(" (")
+	for i, col := range cols {
+		if i > 0 {
+			prefix.WriteString(", ")
+		}
+		prefix.WriteString(quotePGIdent(col))
+	}
+	prefix.WriteString(") VALUES ")
+	prefixStr := prefix.String()
+
+	buildInsertSQL := func(chunkRows int) string {
+		var sb strings.Builder
+		sb.Grow(len(prefixStr) + chunkRows*(numCols*5+4))
+		sb.WriteString(prefixStr)
+		paramIdx := 1
+		for r := 0; r < chunkRows; r++ {
+			if r > 0 {
+				sb.WriteString(", ")
+			}
+			sb.WriteByte('(')
+			for ci := 0; ci < numCols; ci++ {
+				if ci > 0 {
+					sb.WriteString(", ")
+				}
+				sb.WriteByte('$')
+				sb.WriteString(strconv.Itoa(paramIdx))
+				paramIdx++
+			}
+			sb.WriteByte(')')
+		}
+		return sb.String()
+	}
+
+	var fullChunkSQL string
+	if totalRows >= rowsPerChunk {
+		fullChunkSQL = buildInsertSQL(rowsPerChunk)
+	}
+	args := make([]any, rowsPerChunk*numCols)
+
+	for start := 0; start < totalRows; start += rowsPerChunk {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		end := start + rowsPerChunk
+		if end > totalRows {
+			end = totalRows
+		}
+		chunkRows := end - start
+		chunkArgs := args[:chunkRows*numCols]
+		for r := 0; r < chunkRows; r++ {
+			rowSlice := chunkArgs[r*numCols : (r+1)*numCols]
+			if err := fillRow(start+r, rowSlice); err != nil {
+				return err
+			}
+		}
+		var stmtSQL string
+		if chunkRows == rowsPerChunk && fullChunkSQL != "" {
+			stmtSQL = fullChunkSQL
+		} else {
+			stmtSQL = buildInsertSQL(chunkRows)
+		}
+		if _, err := tx.ExecContext(ctx, stmtSQL, chunkArgs...); err != nil {
+			return MapError(err)
+		}
+	}
+	return nil
+}
+
+func execCopyRowBatchInTx(
+	ctx context.Context,
+	tx *stdsql.Tx,
+	table string,
+	schema *collections.RowSchema,
+	mapping *rowCopyMapping,
+	explicitCols []string,
+	ids [][]byte,
+	rows [][]collections.RowValue,
+) error {
+	cols := explicitCols
+	if len(cols) == 0 {
+		cols = make([]string, len(schema.Columns))
+		for i, sc := range schema.Columns {
+			cols[i] = sc.Name
+		}
+	}
+	return execCopyInsertChunksInTx(ctx, tx, table, cols, len(rows), func(rowIdx int, dst []any) error {
+		row := rows[rowIdx]
+		for ci := range cols {
+			if ci == mapping.copyIDIdx {
+				dst[ci] = string(ids[rowIdx])
+				continue
+			}
+			si := mapping.copyToSchemaIdx[ci]
+			arg, err := copyRowValueToSQLArg(schema.Columns[si], row[si])
+			if err != nil {
+				return err
+			}
+			dst[ci] = arg
+		}
+		return nil
+	})
 }
 
 type rowCopyMapping struct {
@@ -312,10 +495,21 @@ func buildRowCopyMapping(table string, schema *collections.RowSchema, explicitCo
 	return m, nil
 }
 
-func (c *connHandler) handleCopyRowSchema(ctx context.Context, col *collections.Collection, schema *collections.RowSchema, spec *copySpec, extended bool) (int64, error) {
+func (c *connHandler) handleCopyRowSchema(ctx context.Context, tx *stdsql.Tx, col *collections.Collection, schema *collections.RowSchema, spec *copySpec, extended bool) (int64, error) {
 	mapping, err := buildRowCopyMapping(spec.table, schema, spec.columns)
 	if err != nil {
 		return 0, err
+	}
+	if tx != nil {
+		probeCol := "_id"
+		if len(spec.columns) > 0 {
+			probeCol = spec.columns[0]
+		} else if len(schema.Columns) > 0 {
+			probeCol = schema.Columns[0].Name
+		}
+		if err := preflightCopyTx(ctx, tx, spec.table, probeCol); err != nil {
+			return 0, err
+		}
 	}
 	numCols := len(mapping.copyToSchemaIdx)
 	colFormats := make([]int16, numCols)
@@ -376,19 +570,30 @@ func (c *connHandler) handleCopyRowSchema(ctx context.Context, col *collections.
 		return 0, err
 	}
 	if len(rows) > 0 {
-		if _, err := col.InsertRowBatch(ids, rows); err != nil {
-			return 0, MapError(err)
+		if tx != nil {
+			if err := execCopyRowBatchInTx(ctx, tx, spec.table, schema, mapping, spec.columns, ids, rows); err != nil {
+				return 0, MapError(err)
+			}
+		} else {
+			if _, err := col.InsertRowBatch(ids, rows); err != nil {
+				return 0, MapError(err)
+			}
 		}
 	}
 	return int64(len(rows)), nil
 }
 
-func (c *connHandler) handleCopyDocument(ctx context.Context, col *collections.Collection, spec *copySpec, extended bool) (int64, error) {
+func (c *connHandler) handleCopyDocument(ctx context.Context, tx *stdsql.Tx, col *collections.Collection, spec *copySpec, extended bool) (int64, error) {
 	if len(spec.columns) == 0 {
 		return 0, &PGError{Code: SQLStateSyntaxError, Message: "COPY into document table requires an explicit column list"}
 	}
 	if spec.binary {
 		return 0, &PGError{Code: SQLStateFeatureNotSupported, Message: "COPY BINARY requires a typed row-schema table"}
+	}
+	if tx != nil {
+		if err := preflightCopyTx(ctx, tx, spec.table, spec.columns[0]); err != nil {
+			return 0, err
+		}
 	}
 	numCols := len(spec.columns)
 	colFormats := make([]int16, numCols)
@@ -410,13 +615,41 @@ func (c *connHandler) handleCopyDocument(ctx context.Context, col *collections.C
 
 	stream, stopCancel := newCopyDataReader(ctx, c.wc, c.nc)
 	defer stopCancel()
-	ids := make([][]byte, 0, copyInitialCap)
-	docs := make([][]byte, 0, copyInitialCap)
+	var ids [][]byte
+	var docs [][]byte
+	var txRows [][]any
+	if tx != nil {
+		txRows = make([][]any, 0, copyInitialCap)
+	} else {
+		ids = make([][]byte, 0, copyInitialCap)
+		docs = make([][]byte, 0, copyInitialCap)
+	}
 	maxRows := copyMaxAtomicRows
 
 	parseErr := readCopyTextLines(stream, c.srv.cfg.MaxFrameBytes, func(fields []copyTextField) error {
 		if len(fields) != numCols {
 			return &PGError{Code: SQLStateInvalidTextRepr, Message: fmt.Sprintf("COPY expected %d columns, got %d", numCols, len(fields))}
+		}
+		if tx != nil {
+			if len(txRows) >= maxRows {
+				return &PGError{
+					Code:    SQLStateProgramLimitExceeded,
+					Message: fmt.Sprintf("COPY exceeds maximum atomic import limit (%d rows)", maxRows),
+				}
+			}
+			rowVals := make([]any, numCols)
+			for i, f := range fields {
+				if i == idColIdx && f.isNull {
+					return &PGError{Code: SQLStateNotNullViolation, Message: "_id cannot be NULL"}
+				}
+				if f.isNull {
+					rowVals[i] = nil
+				} else {
+					rowVals[i] = string(f.data)
+				}
+			}
+			txRows = append(txRows, rowVals)
+			return nil
 		}
 		if len(docs) >= maxRows {
 			return &PGError{
@@ -469,6 +702,18 @@ func (c *connHandler) handleCopyDocument(ctx context.Context, col *collections.C
 	}
 	if err := ctx.Err(); err != nil {
 		return 0, err
+	}
+	if tx != nil {
+		if len(txRows) > 0 {
+			err := execCopyInsertChunksInTx(ctx, tx, spec.table, spec.columns, len(txRows), func(rowIdx int, dst []any) error {
+				copy(dst, txRows[rowIdx])
+				return nil
+			})
+			if err != nil {
+				return 0, err
+			}
+		}
+		return int64(len(txRows)), nil
 	}
 	if len(docs) > 0 {
 		var err error
