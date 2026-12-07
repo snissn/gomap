@@ -486,7 +486,30 @@ func catalogColumnsForRelation(ctx context.Context, mgr *collections.CollectionM
 	}
 	if mgr != nil {
 		if col, err := mgr.OpenCollection(relName); err == nil {
-			cols := catalogColumnsForMeta(col.Meta())
+			meta := col.Meta()
+			hasExplicitSchema := (meta.Options.RowSchema != nil && len(meta.Options.RowSchema.Columns) > 0) ||
+				(meta.Options.DeclaredColumns != nil && len(*meta.Options.DeclaredColumns) > 0)
+			if !hasExplicitSchema {
+				ec := &extendedExecCtx{ctx: ctx, mgr: mgr}
+				if tbl, lErr := ec.loadCollectionToMemTable(col, col.Name(), ""); lErr == nil && tbl != nil {
+					out := make([]catalogColumnInfo, 0, len(tbl.columns))
+					for i, colName := range tbl.columns {
+						if tbl.isHidden(i) {
+							continue
+						}
+						out = append(out, catalogColumnInfo{
+							name:     colName,
+							oid:      25,
+							typlen:   -1,
+							notNull:  colName == "_id",
+							dataType: "text",
+							udtName:  "text",
+						})
+					}
+					return out
+				}
+			}
+			cols := catalogColumnsForMeta(meta)
 			hasID := false
 			for _, c := range cols {
 				if c.name == "_id" {
