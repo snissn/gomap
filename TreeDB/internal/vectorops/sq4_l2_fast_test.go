@@ -492,4 +492,34 @@ func TestL2SquaredSQ4AsymmetricFloat32Batch4FastLaneConsistency(t *testing.T) {
 			t.Fatalf("self-query lane %d got=%v want single=%v", lane, got, gotSingle2)
 		}
 	}
+
+	// Large common offset with small spread must fall back to FP64 so
+	// reconstruction residuals are not rounded away in FP32.
+	vec3 := make([]float32, dims)
+	vec3[0] = 1e8
+	for i := 1; i < dims-1; i++ {
+		vec3[i] = 1e8 + 8
+	}
+	vec3[dims-1] = 1e8 + 80
+	query3 := make([]float32, dims)
+	copy(query3, vec3)
+	query3[0] -= 8
+	code3 := make([]byte, SQ4PackedBytes(dims))
+	m3, s3 := Float32ToSQ4Asymmetric(code3, vec3)
+	want3 := L2SquaredSQ4AsymmetricFloat32(code3, dims, float64(m3), float64(s3), query3)
+	gotSingle3 := L2SquaredSQ4AsymmetricFloat32Fast(code3, dims, float64(m3), float64(s3), query3)
+	if math.Abs(gotSingle3-want3) > 1e-6*math.Abs(want3) {
+		t.Fatalf("large-offset single=%v want FP64=%v", gotSingle3, want3)
+	}
+	gotBatch3 := L2SquaredSQ4AsymmetricFloat32Batch4Fast(
+		code3, code3, code3, code3, dims,
+		float64(m3), float64(m3), float64(m3), float64(m3),
+		float64(s3), float64(s3), float64(s3), float64(s3),
+		query3,
+	)
+	for lane, got := range gotBatch3 {
+		if math.Abs(got-want3) > 1e-6*math.Abs(want3) {
+			t.Fatalf("large-offset lane %d got=%v want FP64=%v", lane, got, want3)
+		}
+	}
 }

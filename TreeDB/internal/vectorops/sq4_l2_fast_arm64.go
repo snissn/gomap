@@ -54,7 +54,7 @@ func l2SquaredSQ4Float32FastARM64(code *byte, query *float32, n int, scale float
 func l2SquaredSQ4Float32Batch4FastARM64(c0, c1, c2, c3 *byte, s0, s1, s2, s3 float32, query *float32, n int, out *float64)
 
 func l2SquaredSQ4AsymmetricFloat32Fast(code []byte, dims int, minVal, scale float64, query []float32) float64 {
-	if dims >= 8 && sq4L2FastScaleSafe(minVal) && sq4L2FastScaleSafe(scale) {
+	if dims >= 8 && sq4L2AsymFastParamsSafe(minVal, scale) {
 		nVec := dims &^ 7
 		sum := l2SquaredSQ4AsymmetricFloat32FastARM64(&code[0], &query[0], nVec, float32(minVal), float32(scale))
 		if nVec < dims {
@@ -69,8 +69,8 @@ func l2SquaredSQ4AsymmetricFloat32Fast(code []byte, dims int, minVal, scale floa
 
 func l2SquaredSQ4AsymmetricFloat32Batch4Fast(c0, c1, c2, c3 []byte, dims int, m0, m1, m2, m3, s0, s1, s2, s3 float64, query []float32) [4]float64 {
 	if dims >= 8 &&
-		sq4L2FastScaleSafe(m0) && sq4L2FastScaleSafe(m1) && sq4L2FastScaleSafe(m2) && sq4L2FastScaleSafe(m3) &&
-		sq4L2FastScaleSafe(s0) && sq4L2FastScaleSafe(s1) && sq4L2FastScaleSafe(s2) && sq4L2FastScaleSafe(s3) {
+		sq4L2AsymFastParamsSafe(m0, s0) && sq4L2AsymFastParamsSafe(m1, s1) &&
+		sq4L2AsymFastParamsSafe(m2, s2) && sq4L2AsymFastParamsSafe(m3, s3) {
 		var out [4]float64
 		nVec := dims &^ 7
 		l2SquaredSQ4AsymmetricFloat32Batch4FastARM64(&c0[0], &c1[0], &c2[0], &c3[0], float32(m0), float32(m1), float32(m2), float32(m3), float32(s0), float32(s1), float32(s2), float32(s3), &query[0], nVec, &out[0])

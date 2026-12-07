@@ -17,6 +17,22 @@ func sq4L2FastScaleSafe(scale float64) bool {
 	return a >= sq4L2FastMinSafeScale && a <= sq4L2FastMaxSafeScale
 }
 
+const sq4L2AsymMaxOffsetToScaleRatio = 1024.0
+
+// sq4L2AsymFastParamsSafe checks that minVal and scale are within safe FP32
+// bounds and that |minVal| is not so large relative to |scale| that FP32
+// reconstruction (minVal + scale*code) would lose small residuals before
+// subtracting query.
+func sq4L2AsymFastParamsSafe(minVal, scale float64) bool {
+	if !sq4L2FastScaleSafe(minVal) || !sq4L2FastScaleSafe(scale) {
+		return false
+	}
+	if minVal == 0 || scale == 0 {
+		return true
+	}
+	return math.Abs(minVal) <= sq4L2AsymMaxOffsetToScaleRatio*math.Abs(scale)
+}
+
 func sq4L2FastResultSafe(v float64) bool {
 	return v >= sq4L2FastMinSafeResult && v <= sq4L2FastMaxSafeResult
 }
