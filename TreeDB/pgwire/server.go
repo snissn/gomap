@@ -2535,11 +2535,11 @@ func (c *connHandler) describeSelectASTWithContext(ast tdbsql.Stmt, paramOIDs []
 		}
 		return cols
 	case *tdbsql.InsertStmt:
-		return c.describeReturningAST(s.Table, s.Returning)
+		return c.describeReturningAST(s.Table, s.Returning, paramOIDs)
 	case *tdbsql.UpdateStmt:
-		return c.describeReturningAST(s.Table, s.Returning)
+		return c.describeReturningAST(s.Table, s.Returning, paramOIDs)
 	case *tdbsql.DeleteStmt:
-		return c.describeReturningAST(s.Table, s.Returning)
+		return c.describeReturningAST(s.Table, s.Returning, paramOIDs)
 	default:
 		return nil
 	}
@@ -2575,7 +2575,7 @@ func (c *connHandler) lookupTypedStorageLayout(table string) (collections.TypedS
 	return layout, true
 }
 
-func (c *connHandler) describeReturningAST(table string, items []tdbsql.SelectItem) []colDesc {
+func (c *connHandler) describeReturningAST(table string, items []tdbsql.SelectItem, paramOIDs []uint32) []colDesc {
 	if len(items) == 0 {
 		return nil
 	}
@@ -2596,6 +2596,7 @@ func (c *connHandler) describeReturningAST(table string, items []tdbsql.SelectIt
 	scope := &selectSchemaScope{
 		primaryTable: table,
 		primaryOIDs:  primaryOIDs,
+		paramOIDs:    paramOIDs,
 	}
 	cols := make([]colDesc, 0, len(items))
 	for i, item := range items {

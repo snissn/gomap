@@ -233,3 +233,71 @@ doneCol:
 		t.Fatalf("extended column RETURNING * descCols=%d rowCols=%d tag=%q, want 3/3/'INSERT 0 1'", descCols, rowCols, gotTag)
 	}
 }
+
+func TestPGWireReturningParamOIDAndBinaryFormat(t *testing.T) {
+	env := startTestServer(t, Config{DefaultEngine: "row"})
+
+	c := dialPG(t, "tcp", env.addr, false)
+	defer c.close()
+
+	r := c.simpleQuery(`CREATE TABLE ret_param_t (v TEXT)`)
+	if r.err != nil {
+		t.Fatalf("CREATE TABLE ret_param_t error: %v", r.err)
+	}
+
+	// Extended query protocol: INSERT ... RETURNING $1 with explicit OIDBool and FormatBinary result.
+	c.writeParse("ins_param_bool", "INSERT INTO ret_param_t (v) VALUES ('z') RETURNING $1", []uint32{OIDBool})
+	c.writeBind("p_bool", "ins_param_bool", []int16{FormatText}, [][]byte{[]byte("true")}, []int16{FormatBinary})
+	c.writeDescribe('P', "p_bool")
+	c.writeExecute("p_bool", 0)
+	c.writeSync()
+
+	var advertisedOID uint32
+	var cellBytes []byte
+	var gotTag string
+	for {
+		mt, body, err := c.readMsg()
+		if err != nil {
+			t.Fatalf("readMsg extended RETURNING $1: %v", err)
+		}
+		switch mt {
+		case 'T':
+			// Parse RowDescription: int16 numCols, then cstring name, int32 tableOID, int16 attrNum, int32 typeOID
+			if len(body) > 2 {
+				off := 2
+				for off < len(body) && body[off] != 0 {
+					off++
+				}
+				off++    // NUL
+				off += 6 // tableOID (4) + attrNum (2)
+				if off+4 <= len(body) {
+					advertisedOID = uint32(body[off])<<24 | uint32(body[off+1])<<16 | uint32(body[off+2])<<8 | uint32(body[off+3])
+				}
+			}
+		case 'D':
+			// Parse DataRow: int16 numCols (2), int32 len (4), payload
+			if len(body) >= 6 {
+				cellLen := int(int32(uint32(body[2])<<24 | uint32(body[3])<<16 | uint32(body[4])<<8 | uint32(body[5])))
+				if cellLen >= 0 && 6+cellLen <= len(body) {
+					cellBytes = append([]byte(nil), body[6:6+cellLen]...)
+				}
+			}
+		case 'C':
+			gotTag = string(body[:len(body)-1])
+		case 'E':
+			t.Fatalf("extended RETURNING $1 error: %v", parseErrorPayload(body))
+		case 'Z':
+			goto doneParam
+		}
+	}
+doneParam:
+	if advertisedOID != OIDBool {
+		t.Fatalf("advertised OID = %d, want OIDBool (%d)", advertisedOID, OIDBool)
+	}
+	if len(cellBytes) != 1 || cellBytes[0] != 1 {
+		t.Fatalf("binary bool cell = %x, want 01", cellBytes)
+	}
+	if gotTag != "INSERT 0 1" {
+		t.Fatalf("tag = %q, want INSERT 0 1", gotTag)
+	}
+}
