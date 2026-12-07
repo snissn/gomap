@@ -108,6 +108,8 @@ type SelectItem struct {
 type TableFunc struct {
 	Name string // normalized uppercase (e.g. "GENERATE_SERIES")
 	Args []Expr
+	// WithOrdinality adds a trailing 1-based "ordinality" column (UNNEST only).
+	WithOrdinality bool
 }
 
 // TableRef identifies a collection, CTE, view, derived subquery, or table-valued
@@ -118,6 +120,7 @@ type TableRef struct {
 	TableFunc     *TableFunc
 	Alias         string
 	ColumnAliases []string
+	Lateral       bool // LATERAL keyword preceded this source
 }
 
 // UnnestClause represents [CROSS JOIN | ,] UNNEST(path) [AS alias].
@@ -138,6 +141,7 @@ type JoinClause struct {
 	TableFunc     *TableFunc
 	Alias         string
 	ColumnAliases []string
+	Lateral       bool // LATERAL keyword preceded this source
 	LeftField     string
 	RightField    string
 }

@@ -776,7 +776,14 @@ func bareTableQualifier(tableName string) string {
 func (p *parser) parseTableFuncArgs(tableName string) (*TableFunc, error) {
 	bare := bareTableQualifier(tableName)
 	upper := strings.ToUpper(bare)
-	if upper != "GENERATE_SERIES" {
+	wantMin, wantMax := 2, 3
+	switch upper {
+	case "GENERATE_SERIES":
+	case "UNNEST":
+		wantMin, wantMax = 1, 1
+	case "PG_INPUT_ERROR_INFO":
+		wantMin, wantMax = 2, 2
+	default:
 		return nil, fmt.Errorf("%w: unsupported table function %q", ErrUnsupportedSQL, tableName)
 	}
 	if _, err := p.expect(TokLParen); err != nil {
@@ -799,10 +806,76 @@ func (p *parser) parseTableFuncArgs(tableName string) (*TableFunc, error) {
 	if _, err := p.expect(TokRParen); err != nil {
 		return nil, err
 	}
-	if len(args) < 2 || len(args) > 3 {
-		return nil, fmt.Errorf("%w: generate_series requires 2 or 3 arguments, got %d", ErrSyntax, len(args))
+	if len(args) < wantMin || len(args) > wantMax {
+		return nil, fmt.Errorf("%w: %s requires %d to %d arguments, got %d", ErrSyntax, strings.ToLower(upper), wantMin, wantMax, len(args))
 	}
-	return &TableFunc{Name: upper, Args: args}, nil
+	tf := &TableFunc{Name: upper, Args: args}
+	if upper == "UNNEST" && strings.EqualFold(p.cur.Raw, "WITH") && strings.EqualFold(p.peekToken().Raw, "ORDINALITY") {
+		p.advance()
+		p.advance()
+		tf.WithOrdinality = true
+	}
+	return tf, nil
+}
+
+// acceptLateral consumes a LATERAL keyword that precedes a FROM source
+// (parenthesized subquery, table function or table name).
+func (p *parser) acceptLateral() bool {
+	if p.cur.Kind != TokIdent || !strings.EqualFold(p.cur.Raw, "LATERAL") {
+		return false
+	}
+	saved := *p
+	p.advance()
+	afterLateral := *p
+	isName := func(k TokenKind) bool {
+		return k == TokIdent || k == TokQuotedIdent || k == TokUnnest
+	}
+	ok := p.cur.Kind == TokLParen
+	if !ok && isName(p.cur.Kind) {
+		if p.peekToken().Kind == TokDot { // schema.func(
+			p.advance()
+			p.advance()
+			ok = isName(p.cur.Kind) && p.peekToken().Kind == TokLParen
+		} else {
+			ok = p.peekToken().Kind == TokLParen
+		}
+	}
+	if !ok {
+		*p = saved
+		return false
+	}
+	*p = afterLateral
+	return true
+}
+
+// unnestIsTableFunc reports whether the UNNEST at the cursor is the
+// PostgreSQL table function unnest(<expr>) rather than the legacy
+// UNNEST(<column path>) clause.
+func (p *parser) unnestIsTableFunc() bool {
+	saved := *p
+	defer func() { *p = saved }()
+	p.advance() // UNNEST
+	if p.cur.Kind != TokLParen {
+		return false
+	}
+	p.advance()
+	switch p.cur.Kind {
+	case TokIdent:
+		if strings.EqualFold(p.cur.Raw, "ARRAY") && p.peekToken().Kind == TokLBracket {
+			return true
+		}
+		return p.peekToken().Kind == TokLParen
+	case TokQuotedIdent:
+		return false
+	default:
+		if isUnreservedKeyword(p.cur.Kind) {
+			if strings.EqualFold(p.cur.Raw, "ARRAY") && p.peekToken().Kind == TokLBracket {
+				return true
+			}
+			return p.peekToken().Kind == TokLParen
+		}
+	}
+	return true
 }
 
 func (p *parser) parseOptionalColumnAliases() ([]string, error) {
@@ -833,6 +906,7 @@ func (p *parser) parseCrossJoinTarget() (*JoinClause, error) {
 		Kind:    query.JoinInner,
 		IsCross: true,
 	}
+	j.Lateral = p.acceptLateral()
 	if p.cur.Kind == TokLParen {
 		p.advance()
 		sub, err := p.parseParenDerivedSource()
@@ -936,7 +1010,11 @@ func (p *parser) parseSelect() (*SelectStmt, error) {
 	if p.cur.Kind == TokFrom {
 		p.advance()
 		joinGroup := false
+		stmt.From.Lateral = p.acceptLateral()
 		if p.cur.Kind == TokLParen && p.parenFromIsJoinGroup() {
+			if stmt.From.Lateral {
+				return nil, fmt.Errorf("%w: LATERAL before a parenthesized join group", ErrUnsupportedSQL)
+			}
 			// FROM (a JOIN b ON ...) [JOIN c ON ...]: flatten left-associatively.
 			if err := p.parseFromJoinGroup(stmt, 0); err != nil {
 				return nil, err
@@ -1007,7 +1085,7 @@ func (p *parser) parseSelect() (*SelectStmt, error) {
 			case TokComma:
 				hasCommaJoin = true
 				p.advance()
-				if p.cur.Kind == TokUnnest {
+				if p.cur.Kind == TokUnnest && !p.unnestIsTableFunc() {
 					u, err := p.parseUnnest()
 					if err != nil {
 						return nil, err
@@ -1038,7 +1116,7 @@ func (p *parser) parseSelect() (*SelectStmt, error) {
 				if _, err := p.expect(TokJoin); err != nil {
 					return nil, err
 				}
-				if p.cur.Kind == TokUnnest {
+				if p.cur.Kind == TokUnnest && !p.unnestIsTableFunc() {
 					u, err := p.parseUnnest()
 					if err != nil {
 						return nil, err
@@ -1326,6 +1404,7 @@ func (p *parser) parseJoin() (*JoinClause, error) {
 		return nil, fmt.Errorf("%w: unexpected join keyword %q", ErrSyntax, p.cur.Raw)
 	}
 
+	lateral := p.acceptLateral()
 	if p.cur.Kind == TokLParen {
 		return nil, fmt.Errorf("%w: subqueries in JOIN are not supported", ErrUnsupportedSQL)
 	}
@@ -1397,6 +1476,7 @@ func (p *parser) parseJoin() (*JoinClause, error) {
 		TableFunc:     tableFunc,
 		Alias:         alias,
 		ColumnAliases: colAliases,
+		Lateral:       lateral,
 		LeftField:     left.Path(),
 		RightField:    right.Path(),
 	}, nil

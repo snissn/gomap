@@ -82,17 +82,30 @@ func (ce *CompiledExpr) evalPgInputIsValid(tuple []Value, meta RowMeta, arena *B
 		return NullValue(), err
 	}
 
+	return pgInputCheck(sv, s, tname)
+}
+
+// pgInputNormType normalizes a pg_input_* type name to its upper-case base
+// name and type modifiers.
+func pgInputNormType(tname string) (string, []int, error) {
 	normType := strings.TrimSpace(tname)
 	if len(normType) >= 11 && strings.EqualFold(normType[:11], "pg_catalog.") {
 		normType = normType[11:]
 	}
 	base, mods, err := parseQueryCastTarget(normType)
 	if err != nil {
-		return Value{}, fmt.Errorf("type %q does not exist", tname)
+		return "", nil, fmt.Errorf("type %q does not exist", tname)
 	}
 	// Collapse internal whitespace in multi-word type names like "double   precision".
-	base = collapseASCIIWhitespace(base)
+	return collapseASCIIWhitespace(base), mods, nil
+}
 
+// pgInputCheck validates s against the named type, returning a bool Value.
+func pgInputCheck(sv Value, s, tname string) (Value, error) {
+	base, mods, err := pgInputNormType(tname)
+	if err != nil {
+		return Value{}, err
+	}
 	trimmed := strings.TrimSpace(s)
 	switch base {
 	case "INT2", "SMALLINT":

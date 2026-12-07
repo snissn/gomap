@@ -918,18 +918,17 @@ func catalogColumnsForSelect(ec *extendedExecCtx, sel *SelectStmt, outerCTEs map
 		var err error
 		switch {
 		case tf != nil:
-			colName := tableFuncOutputColName(tf, alias, colAliases)
+			names := tableFuncColumnNames(tf, alias, colAliases)
 			if alias == "" {
 				alias = strings.ToLower(tf.Name)
 			}
-			cols = []catalogColumnInfo{{
-				name:     colName,
-				oid:      20,
-				typlen:   8,
-				notNull:  false,
-				dataType: "bigint",
-				udtName:  "int8",
-			}}
+			for i, n := range names {
+				ci := catalogColumnInfo{name: n, oid: 25, typlen: -1, dataType: "text", udtName: "text"}
+				if tf.Name == "GENERATE_SERIES" || (tf.WithOrdinality && i == 1) {
+					ci = catalogColumnInfo{name: n, oid: 20, typlen: 8, dataType: "bigint", udtName: "int8"}
+				}
+				cols = append(cols, ci)
+			}
 		case subq != nil:
 			cols, err = catalogColumnsForSelect(ec, subq, localCTEs, visitedViews)
 			if err == nil && len(colAliases) > 0 {
