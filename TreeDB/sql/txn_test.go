@@ -1146,3 +1146,115 @@ func TestSQLTxn_PreservesJSONObjectFieldOrder(t *testing.T) {
 		t.Fatalf("COUNT(DISTINCT obj): tx=%d, autocommit=%d, want 2", txDistinct, autoDistinct)
 	}
 }
+
+func TestSQLTxn_EngineRowTemplateV1_CommitRollbackRYOWAndConflict(t *testing.T) {
+	dir := t.TempDir()
+	db, err := stdsql.Open("treedb", dir)
+	if err != nil {
+		t.Fatalf("sql.Open: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+
+	if _, err := db.Exec(`CREATE TABLE row_tx (id BIGINT NOT NULL PRIMARY KEY, bucket BIGINT NOT NULL, note TEXT NOT NULL) ENGINE = row`); err != nil {
+		t.Fatalf("CREATE TABLE ENGINE = row: %v", err)
+	}
+	if _, err := db.Exec(`CREATE INDEX idx_row_tx_bucket ON row_tx (bucket)`); err != nil {
+		t.Fatalf("CREATE INDEX on DSN-opened ENGINE = row table: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO row_tx (id, bucket, note) VALUES (1, 10, 'seed1'), (2, 20, 'seed2')`); err != nil {
+		t.Fatalf("seed INSERT: %v", err)
+	}
+
+	// 1. BEGIN -> INSERT + RYOW SELECT + UPDATE + DELETE -> COMMIT.
+	tx, err := db.Begin()
+	if err != nil {
+		t.Fatalf("Begin #1: %v", err)
+	}
+	if _, err := tx.Exec(`INSERT INTO row_tx (id, bucket, note) VALUES (3, 30, 'staged3')`); err != nil {
+		_ = tx.Rollback()
+		t.Fatalf("tx INSERT: %v", err)
+	}
+	var gotNote string
+	if err := tx.QueryRow(`SELECT note FROM row_tx WHERE id = 3`).Scan(&gotNote); err != nil || gotNote != "staged3" {
+		_ = tx.Rollback()
+		t.Fatalf("RYOW SELECT id=3: got (%q, %v), want ('staged3', nil)", gotNote, err)
+	}
+	if _, err := tx.Exec(`UPDATE row_tx SET note = 'updated1', bucket = 11 WHERE id = 1`); err != nil {
+		_ = tx.Rollback()
+		t.Fatalf("tx UPDATE: %v", err)
+	}
+	if _, err := tx.Exec(`DELETE FROM row_tx WHERE id = 2`); err != nil {
+		_ = tx.Rollback()
+		t.Fatalf("tx DELETE: %v", err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatalf("tx.Commit(): %v", err)
+	}
+
+	var b1 int64
+	if err := db.QueryRow(`SELECT bucket, note FROM row_tx WHERE id = 1`).Scan(&b1, &gotNote); err != nil || b1 != 11 || gotNote != "updated1" {
+		t.Fatalf("id=1 after commit: got (%d, %q, %v), want (11, 'updated1', nil)", b1, gotNote, err)
+	}
+	var cnt int64
+	if err := db.QueryRow(`SELECT COUNT(*) FROM row_tx`).Scan(&cnt); err != nil || cnt != 2 {
+		t.Fatalf("COUNT(*) after commit: got (%d, %v), want (2, nil)", cnt, err)
+	}
+
+	// 2. BEGIN -> INSERT + UPDATE + DELETE -> ROLLBACK leaves state unchanged.
+	tx2, err := db.Begin()
+	if err != nil {
+		t.Fatalf("Begin #2: %v", err)
+	}
+	if _, err := tx2.Exec(`INSERT INTO row_tx (id, bucket, note) VALUES (4, 40, 'rolled_back')`); err != nil {
+		_ = tx2.Rollback()
+		t.Fatalf("tx2 INSERT: %v", err)
+	}
+	if _, err := tx2.Exec(`UPDATE row_tx SET note = 'dirty' WHERE id = 1`); err != nil {
+		_ = tx2.Rollback()
+		t.Fatalf("tx2 UPDATE: %v", err)
+	}
+	if _, err := tx2.Exec(`DELETE FROM row_tx WHERE id = 3`); err != nil {
+		_ = tx2.Rollback()
+		t.Fatalf("tx2 DELETE: %v", err)
+	}
+	if err := tx2.Rollback(); err != nil {
+		t.Fatalf("tx2.Rollback(): %v", err)
+	}
+	if err := db.QueryRow(`SELECT note FROM row_tx WHERE id = 1`).Scan(&gotNote); err != nil || gotNote != "updated1" {
+		t.Fatalf("id=1 after rollback: got (%q, %v), want ('updated1', nil)", gotNote, err)
+	}
+	if err := db.QueryRow(`SELECT COUNT(*) FROM row_tx`).Scan(&cnt); err != nil || cnt != 2 {
+		t.Fatalf("COUNT(*) after rollback: got (%d, %v), want (2, nil)", cnt, err)
+	}
+
+	// 3. Concurrent write-write conflict on the same row fails closed with ErrTxnConflict.
+	txA, err := db.Begin()
+	if err != nil {
+		t.Fatalf("Begin txA: %v", err)
+	}
+	txB, err := db.Begin()
+	if err != nil {
+		_ = txA.Rollback()
+		t.Fatalf("Begin txB: %v", err)
+	}
+	if _, err := txA.Exec(`UPDATE row_tx SET note = 'fromA' WHERE id = 1`); err != nil {
+		_ = txA.Rollback()
+		_ = txB.Rollback()
+		t.Fatalf("txA UPDATE: %v", err)
+	}
+	if _, err := txB.Exec(`UPDATE row_tx SET note = 'fromB' WHERE id = 1`); err != nil {
+		_ = txA.Rollback()
+		_ = txB.Rollback()
+		t.Fatalf("txB UPDATE: %v", err)
+	}
+	if err := txA.Commit(); err != nil {
+		_ = txB.Rollback()
+		t.Fatalf("txA.Commit(): %v", err)
+	}
+	if err := txB.Commit(); !errors.Is(err, collections.ErrTxnConflict) {
+		t.Fatalf("txB.Commit() err = %v, want collections.ErrTxnConflict", err)
+	}
+	if err := db.QueryRow(`SELECT note FROM row_tx WHERE id = 1`).Scan(&gotNote); err != nil || gotNote != "fromA" {
+		t.Fatalf("id=1 after conflict: got (%q, %v), want ('fromA', nil)", gotNote, err)
+	}
+}

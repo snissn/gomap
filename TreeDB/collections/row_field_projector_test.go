@@ -665,3 +665,134 @@ func TestRowFieldProjectorSlottedSkipAvoidsNestedTemplateLookup(t *testing.T) {
 		t.Fatalf("templateByID len=%d want 1 (only root template looked up)", got)
 	}
 }
+
+func TestRowFieldProjector_RowSchemaFastPath(t *testing.T) {
+	for _, native := range []bool{false, true} {
+		name := "backend"
+		if native {
+			name = "native"
+		}
+		t.Run(name, func(t *testing.T) {
+			owner, mgr, _ := openBorrowedScanFixture(t, t.TempDir(), native, 64, DocumentFormatTemplateV1, true)
+			defer func() {
+				_ = mgr.Close()
+				_ = owner.Close()
+			}()
+
+			schema := &RowSchema{
+				OrderedPrimaryKeyIDs: true,
+				Columns: []RowColumnDef{
+					{Name: "id", Type: RowColInt64, PrimaryKey: true},
+					{Name: "bucket", Type: RowColInt64},
+					{Name: "payload", Type: RowColBytes},
+					{Name: "note", Type: RowColString, Nullable: true},
+				},
+			}
+			if _, err := mgr.CreateCollection(&CollectionMeta{
+				Name: "row_fast",
+				Options: CollectionOptions{
+					Engine:         EngineRow,
+					DocumentFormat: DocumentFormatTemplateV1,
+					RowSchema:      schema,
+				},
+			}); err != nil {
+				t.Fatalf("CreateCollection: %v", err)
+			}
+			col, err := mgr.OpenCollection("row_fast")
+			if err != nil {
+				t.Fatalf("OpenCollection: %v", err)
+			}
+
+			idBytes, err := EncodeRowPrimaryKeyID(schema.Columns[0], RowInt64(42))
+			if err != nil {
+				t.Fatalf("EncodeRowPrimaryKeyID: %v", err)
+			}
+			rows := [][]RowValue{{RowInt64(42), RowInt64(7), RowBytes([]byte("hello-bytes")), RowString("hi")}}
+			if _, err := col.InsertRowBatch([][]byte{idBytes}, rows); err != nil {
+				t.Fatalf("InsertRowBatch: %v", err)
+			}
+			stored, err := col.Get(idBytes)
+			if err != nil {
+				t.Fatalf("Get: %v", err)
+			}
+
+			// Warm RowSchema collection must take the zero-snapshot fast path.
+			paths := []string{"id", "payload", "missing_col", "note", "id"}
+			proj, err := col.NewRowFieldProjector(paths, RowFieldProjectorOptions{})
+			if err != nil {
+				t.Fatalf("NewRowFieldProjector: %v", err)
+			}
+			defer func() { _ = proj.Close() }()
+			if proj.shared != nil {
+				t.Fatalf("expected lazy nil shared template state on warm RowSchema fast path")
+			}
+			if proj.rowSchemaFastID == 0 || proj.rowSchemaFastPlan == nil {
+				t.Fatalf("expected non-zero rowSchemaFastID and rowSchemaFastPlan")
+			}
+
+			out := make([]ProjectedScalar, len(paths))
+			matched, err := proj.Extract(stored, out)
+			if err != nil || !matched {
+				t.Fatalf("Extract: matched=%v err=%v", matched, err)
+			}
+			if proj.shared != nil {
+				t.Fatalf("expected shared template state to remain nil after fast-path Extract")
+			}
+			if out[0].Kind != ProjectedScalarInt64 || out[0].Int64 != 42 {
+				t.Fatalf("out[0]=%+v, want int64(42)", out[0])
+			}
+			if out[1].Kind != ProjectedScalarBytes || string(out[1].Bytes) != "hello-bytes" {
+				t.Fatalf("out[1]=%+v, want bytes(hello-bytes)", out[1])
+			}
+			if out[2].Kind != ProjectedScalarMissing {
+				t.Fatalf("out[2]=%+v, want missing", out[2])
+			}
+			if out[3].Kind != ProjectedScalarString || string(out[3].Bytes) != "hi" {
+				t.Fatalf("out[3]=%+v, want string(hi)", out[3])
+			}
+			if out[4].Kind != ProjectedScalarInt64 || out[4].Int64 != 42 {
+				t.Fatalf("out[4]=%+v, want duplicate int64(42)", out[4])
+			}
+
+			// Clone on a lazy fast-path projector must also avoid snapshot capture.
+			clone, err := proj.Clone()
+			if err != nil {
+				t.Fatalf("Clone: %v", err)
+			}
+			defer func() { _ = clone.Close() }()
+			if clone.shared != nil {
+				t.Fatalf("expected clone.shared == nil on lazy fast-path projector")
+			}
+			outClone := make([]ProjectedScalar, len(paths))
+			if matched, err := clone.Extract(stored, outClone); err != nil || !matched {
+				t.Fatalf("clone.Extract: matched=%v err=%v", matched, err)
+			}
+			if outClone[0].Int64 != 42 || string(outClone[1].Bytes) != "hello-bytes" || outClone[2].Kind != ProjectedScalarMissing {
+				t.Fatalf("unexpected clone output: %+v", outClone)
+			}
+
+			// Simulate cold reopen (rowTemplateID == 0): first projector learns rowTemplateID,
+			// second projector immediately hits the zero-snapshot fast path.
+			col.rowTemplateID.Store(0)
+			coldProj, err := col.NewRowFieldProjector(paths, RowFieldProjectorOptions{})
+			if err != nil {
+				t.Fatalf("cold NewRowFieldProjector: %v", err)
+			}
+			if _, err := coldProj.Extract(stored, out); err != nil {
+				t.Fatalf("cold Extract: %v", err)
+			}
+			_ = coldProj.Close()
+			if col.rowTemplateID.Load() == 0 {
+				t.Fatalf("expected cold Extract to learn col.rowTemplateID")
+			}
+			warmAgain, err := col.NewRowFieldProjector(paths, RowFieldProjectorOptions{})
+			if err != nil {
+				t.Fatalf("warmAgain NewRowFieldProjector: %v", err)
+			}
+			defer func() { _ = warmAgain.Close() }()
+			if warmAgain.shared != nil || warmAgain.rowSchemaFastID == 0 {
+				t.Fatalf("expected warmAgain to hit zero-snapshot fast path after cold learn")
+			}
+		})
+	}
+}

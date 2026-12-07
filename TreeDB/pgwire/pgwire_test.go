@@ -3175,3 +3175,172 @@ func TestPGWire_ExtendedPositionalInsertInfersParamOIDs(t *testing.T) {
 		t.Fatalf(`row[1] = [%q %q], want ["42" "t"]`, sel.rows[1][0], sel.rows[1][1])
 	}
 }
+
+func TestPGWire_NextMsgIsSyncAndAutocommitFastPath(t *testing.T) {
+	// Unit test wireConn.nextMsgIsSync() on buffered Sync vs non-Sync frames.
+	var raw bytes.Buffer
+	raw.Write([]byte{'S', 0, 0, 0, 4})
+	wc := newWireConn(&raw, 0)
+	// Before reading, bufio.Reader has 0 buffered bytes, so nextMsgIsSync must not block.
+	if wc.nextMsgIsSync() {
+		t.Fatalf("expected nextMsgIsSync() == false when buffer is empty")
+	}
+	// Prepend a 1-byte dummy frame + Sync so reading the first frame populates bufio.Reader.
+	raw.Reset()
+	raw.Write([]byte{'H', 0, 0, 0, 4}) // Flush
+	raw.Write([]byte{'S', 0, 0, 0, 4}) // Sync
+	wc = newWireConn(&raw, 0)
+	typ, _, err := wc.readMessage()
+	if err != nil || typ != 'H' {
+		t.Fatalf("readMessage Flush: typ=%q err=%v", typ, err)
+	}
+	if !wc.nextMsgIsSync() {
+		t.Fatalf("expected nextMsgIsSync() == true when Sync is buffered")
+	}
+
+	// Non-Sync buffered message (e.g. second Bind in a pipeline) must return false.
+	raw.Reset()
+	raw.Write([]byte{'H', 0, 0, 0, 4})
+	raw.Write([]byte{'B', 0, 0, 0, 6, 0, 0})
+	wc = newWireConn(&raw, 0)
+	typ, _, err = wc.readMessage()
+	if err != nil || typ != 'H' {
+		t.Fatalf("readMessage Flush: typ=%q err=%v", typ, err)
+	}
+	if wc.nextMsgIsSync() {
+		t.Fatalf("expected nextMsgIsSync() == false when Bind is buffered")
+	}
+
+	// End-to-end: single-statement extended-protocol UPDATE (Bind+Execute+Sync)
+	// on an ENGINE = row table executes directly without implicit MVCC txn wrapping
+	// and updates the row cleanly.
+	env := startTestServer(t, Config{DefaultEngine: "row"})
+	c := dialPG(t, "tcp", env.addr, false)
+	defer c.close()
+
+	if res := c.simpleQuery(`CREATE TABLE ac_u (id bigint NOT NULL PRIMARY KEY, val text NOT NULL) ENGINE = row`); res.err != nil {
+		t.Fatalf("CREATE TABLE: %v", res.err)
+	}
+	if res := c.simpleQuery(`INSERT INTO ac_u (id, val) VALUES (1, 'before'), (2, 'keep')`); res.err != nil {
+		t.Fatalf("INSERT: %v", res.err)
+	}
+
+	c.writeParse("upd_ac", "UPDATE ac_u SET val = $1 WHERE id = $2", []uint32{OIDText, OIDInt8})
+	c.writeBind("", "upd_ac", []int16{FormatText, FormatText}, [][]byte{[]byte("after"), []byte("1")}, nil)
+	c.writeExecute("", 0)
+	c.writeSync()
+
+	expectMsg(t, c, respParseComplete)
+	expectMsg(t, c, respBindComplete)
+	expectCommandComplete(t, c, "UPDATE 1")
+	expectReady(t, c, 'I')
+
+	sel := c.simpleQuery(`SELECT id, val FROM ac_u ORDER BY id`)
+	if sel.err != nil || len(sel.rows) != 2 {
+		t.Fatalf("SELECT after UPDATE: %+v", sel)
+	}
+	if string(sel.rows[0][1]) != "after" || string(sel.rows[1][1]) != "keep" {
+		t.Fatalf("rows after UPDATE = %q, %q; want after, keep", sel.rows[0][1], sel.rows[1][1])
+	}
+
+	// Regression: multi-batch (>512 rows) extended-protocol UPDATE followed
+	// immediately by buffered Sync MUST retain implicit MVCC transaction
+	// wrapping so an error on row 513 rolls back all 512 earlier rows.
+	if res := c.simpleQuery(`CREATE TABLE big_u WITH (document_format = 'json')`); res.err != nil {
+		t.Fatalf("CREATE TABLE big_u: %v", res.err)
+	}
+	var vals strings.Builder
+	vals.WriteString("INSERT INTO big_u (_id, x) VALUES ")
+	for i := 0; i < 513; i++ {
+		if i > 0 {
+			vals.WriteByte(',')
+		}
+		v := int64(1)
+		if i == 512 {
+			v = math.MaxInt64
+		}
+		fmt.Fprintf(&vals, "('r%04d', %d)", i, v)
+	}
+	if res := c.simpleQuery(vals.String()); res.err != nil {
+		t.Fatalf("seed 513 rows: %v", res.err)
+	}
+
+	c.writeParse("upd_all", "UPDATE big_u SET x = x + 1", nil)
+	c.writeBind("", "upd_all", nil, nil, nil)
+	c.writeExecute("", 0)
+	c.writeSync()
+
+	expectMsg(t, c, respParseComplete)
+	expectMsg(t, c, respBindComplete)
+	// Overflow on row 513 must return ErrorResponse ('E') followed by ReadyForQuery 'I'.
+	typ, _, err = c.readMsg()
+	if err != nil || typ != 'E' {
+		t.Fatalf("expected ErrorResponse on int64 overflow, got %q err=%v", typ, err)
+	}
+	expectReady(t, c, 'I')
+
+	// Verify row 0 (in the first 512-row chunk) was rolled back and remains 1.
+	chk := c.simpleQuery(`SELECT x FROM big_u WHERE _id = 'r0000'`)
+	if chk.err != nil || len(chk.rows) != 1 || string(chk.rows[0][0]) != "1" {
+		t.Fatalf("r0000 after rolled-back 513-row UPDATE = %+v, want x=1", chk)
+	}
+
+	// Regression: a RowSchema collection created via the Go API with PrimaryKey: true
+	// but OrderedPrimaryKeyIDs: false does NOT guarantee PK uniqueness across doc IDs,
+	// so whereMatchesSinglePK must return false for WHERE id = $1 and retain implicit
+	// MVCC transaction wrapping.
+	if _, err := env.mgr.CreateCollection(&collections.CollectionMeta{
+		Name: "np_pk",
+		Options: collections.CollectionOptions{
+			Engine:         collections.EngineRow,
+			DocumentFormat: collections.DocumentFormatTemplateV1,
+			RowSchema: &collections.RowSchema{
+				OrderedPrimaryKeyIDs: false,
+				Columns: []collections.RowColumnDef{
+					{Name: "id", Type: collections.RowColInt64, PrimaryKey: true},
+					{Name: "x", Type: collections.RowColInt64},
+				},
+			},
+		},
+	}); err != nil {
+		t.Fatalf("CreateCollection np_pk: %v", err)
+	}
+	h := &connHandler{srv: env.srv}
+	astOrdered, err := tdbsql.Parse(`UPDATE ac_u SET val = $1 WHERE id = $2`)
+	if err != nil {
+		t.Fatalf("parse ordered UPDATE: %v", err)
+	}
+	if !h.isSingleRowAtomicDML(astOrdered) {
+		t.Fatalf("expected isSingleRowAtomicDML == true for OrderedPrimaryKeyIDs table ac_u")
+	}
+	astUnordered, err := tdbsql.Parse(`UPDATE np_pk SET x = x + 1 WHERE id = 42`)
+	if err != nil {
+		t.Fatalf("parse unordered UPDATE: %v", err)
+	}
+	if h.isSingleRowAtomicDML(astUnordered) {
+		t.Fatalf("expected isSingleRowAtomicDML == false when OrderedPrimaryKeyIDs == false")
+	}
+	// Conjunctive conditional point updates (WHERE id = $1 AND val = $2) and
+	// PK-mutating updates must retain implicit MVCC transaction wrapping.
+	astConj, err := tdbsql.Parse(`UPDATE ac_u SET val = $1 WHERE id = $2 AND val = $3`)
+	if err != nil {
+		t.Fatalf("parse conjunctive UPDATE: %v", err)
+	}
+	if h.isSingleRowAtomicDML(astConj) {
+		t.Fatalf("expected isSingleRowAtomicDML == false for conjunctive WHERE predicate")
+	}
+	astMutPK, err := tdbsql.Parse(`UPDATE ac_u SET id = $1 WHERE id = $2`)
+	if err != nil {
+		t.Fatalf("parse PK-mutating UPDATE: %v", err)
+	}
+	if h.isSingleRowAtomicDML(astMutPK) {
+		t.Fatalf("expected isSingleRowAtomicDML == false for PK-mutating UPDATE")
+	}
+	astReadDep, err := tdbsql.Parse(`UPDATE ac_u SET val = val + 1 WHERE id = $1`)
+	if err != nil {
+		t.Fatalf("parse read-dependent UPDATE: %v", err)
+	}
+	if h.isSingleRowAtomicDML(astReadDep) {
+		t.Fatalf("expected isSingleRowAtomicDML == false for read-dependent UPDATE assignment")
+	}
+}

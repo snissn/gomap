@@ -15,6 +15,7 @@ import (
 
 	treedb "github.com/snissn/gomap/TreeDB"
 	"github.com/snissn/gomap/TreeDB/collections"
+	backenddb "github.com/snissn/gomap/TreeDB/db"
 	"github.com/snissn/gomap/TreeDB/query"
 )
 
@@ -188,16 +189,34 @@ func (d *treedbDriver) OpenConnector(dsn string) (driver.Connector, error) {
 	if err != nil {
 		return nil, err
 	}
-	opts := treedb.OptionsFor(treedb.ProfileDurable, dir)
+	var (
+		backend *backenddb.DB
+		cleanup func() error
+	)
 	if durability == "wal_off_relaxed" {
-		opts = treedb.OptionsFor(treedb.ProfileFast, dir)
-	}
-	opts.BackgroundCheckpointInterval = -1
-	opts.BackgroundCheckpointIdleDuration = -1
-
-	backend, cleanup, err := treedb.OpenBackendWithCachedLeafLog(opts)
-	if err != nil {
-		return nil, err
+		opts := treedb.OptionsFor(treedb.ProfileFast, dir)
+		opts.BackgroundCheckpointInterval = -1
+		opts.BackgroundCheckpointIdleDuration = -1
+		backend, cleanup, err = treedb.OpenBackendWithCachedLeafLog(opts)
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		opts := treedb.OptionsFor(treedb.ProfileCommandWALDurable, dir)
+		opts.MemtableMode = "cow_btree"
+		opts.COWMemtableLimits = treedb.StandaloneCOWMemtableLimits()
+		opts.BackgroundCheckpointInterval = -1
+		opts.BackgroundCheckpointIdleDuration = -1
+		owner, oerr := treedb.Open(opts)
+		if oerr != nil {
+			return nil, oerr
+		}
+		backend, err = owner.NativeSemanticBackend()
+		if err != nil {
+			_ = owner.Close()
+			return nil, err
+		}
+		cleanup = owner.Close
 	}
 	mgr := collections.NewCollectionManager(backend)
 	return &Connector{

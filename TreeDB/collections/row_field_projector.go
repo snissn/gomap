@@ -173,7 +173,51 @@ type RowFieldProjector struct {
 	templatePlans                map[templateV1PlanKey]*templateV1NodePlan
 	lastRootID                   uint64
 	lastRootPlan                 *templateV1NodePlan
+	lazyCol                      *Collection
+	rowSchemaFastID              uint64
+	rowSchemaFastPlan            *templateV1NodePlan
 	closed                       bool
+}
+
+func (c *Collection) tryBuildRowSchemaFastPlan(root *projectorPathNode, opts RowFieldProjectorOptions) (uint64, *templateV1NodePlan, bool) {
+	if opts.NormalizeExtendedJSONNumbers {
+		return 0, nil, false
+	}
+	rowTplID := c.rowTemplateID.Load()
+	if rowTplID == 0 {
+		return 0, nil, false
+	}
+	compiled, err := c.compiledRowSchema()
+	if err != nil || compiled == nil {
+		return 0, nil, false
+	}
+	for i := range root.children {
+		edge := &root.children[i]
+		if len(edge.child.children) > 0 {
+			return 0, nil, false
+		}
+		if colIdx, ok := compiled.colByName[edge.key]; ok {
+			if compiled.schema.Columns[colIdx].Type == RowColJSON {
+				return 0, nil, false
+			}
+		}
+	}
+	slottedSteps := make([]projSlottedStep, 0, len(root.children))
+	for i := range root.children {
+		edge := &root.children[i]
+		colIdx, ok := compiled.colByName[edge.key]
+		if !ok {
+			continue
+		}
+		slottedSteps = append(slottedSteps, projSlottedStep{
+			slotIdx: compiled.colToSorted[colIdx],
+			child:   edge.child,
+		})
+	}
+	return rowTplID, &templateV1NodePlan{
+		fieldCount:   len(compiled.sortedFields),
+		slottedSteps: slottedSteps,
+	}, true
 }
 
 func projSplitEscapedFieldPath(rawPath string) ([]string, error) {
@@ -281,110 +325,34 @@ func (c *Collection) newRowFieldProjectorWithBounds(paths []string, opts RowFiel
 	if err != nil {
 		return nil, err
 	}
+	if c.nativeJSON == nil && c.db == nil {
+		return nil, errCollectionDBNil
+	}
 
-	var format DocumentFormat
-	var nativeRead *NativeJSONRead
-	var templateResolver templateV1Resolver
-	var beginForegroundRead func() func()
-	var closeFn func() error
-
-	if c.nativeJSON != nil {
-		read := externalNativeRead
-		ownsRead := read == nil
-		if ownsRead {
-			read, err = c.nativeJSON.Capture(c.name)
-			if err != nil {
-				return nil, err
-			}
-		}
-		format = normalizedDocumentFormat(read.meta.Options.DocumentFormat)
-		if format == DocumentFormatTemplateV1 {
-			nativeRead = read
-			if ownsRead {
-				closeFn = read.Close
-			}
-		} else {
-			if ownsRead {
-				if err := read.Close(); err != nil {
-					return nil, err
-				}
-			}
-			if format != DocumentFormatJSON && format != DocumentFormatBSON {
-				return nil, backenddb.ErrNativeSemanticUnsupported
-			}
-		}
-	} else {
-		if c.db == nil {
-			return nil, errCollectionDBNil
-		}
+	// Fast path for warm RowSchema (ENGINE = row) collections: when the row
+	// template ID is already known and all requested paths are top-level
+	// non-JSON RowSchema columns, precompute the slotted-TD1D jump plan
+	// directly from the compiled RowSchema and defer snapshot/NativeJSONRead
+	// capture lazily (only acquired if a non-matching template ID is ever seen).
+	if externalNativeRead == nil && externalSnap == nil {
 		meta := c.currentMeta()
-		format, err = normalizeDocumentFormat(meta.Options.DocumentFormat)
-		if err != nil {
-			return nil, err
+		if meta.Options.RowSchema != nil && normalizedDocumentFormat(meta.Options.DocumentFormat) == DocumentFormatTemplateV1 {
+			if rowFastID, rowFastPlan, ok := c.tryBuildRowSchemaFastPlan(root, opts); ok {
+				return &RowFieldProjector{
+					format:            DocumentFormatTemplateV1,
+					numPaths:          len(paths),
+					root:              root,
+					lazyCol:           c,
+					rowSchemaFastID:   rowFastID,
+					rowSchemaFastPlan: rowFastPlan,
+				}, nil
+			}
 		}
-		switch format {
-		case DocumentFormatJSON, DocumentFormatBSON:
-		case DocumentFormatTemplateV1:
-			ownsSnap := externalSnap == nil
-			snap := externalSnap
-			if ownsSnap {
-				snap = c.db.AcquireSnapshot()
-				if snap == nil {
-					return nil, backenddb.ErrClosed
-				}
-			}
-			closeOnErr := true
-			var bufferedTemplateRuns []memtable.Table
-			defer func() {
-				if closeOnErr {
-					resetCollectionTables(bufferedTemplateRuns)
-					if ownsSnap {
-						_ = snap.Close()
-					}
-				}
-			}()
-			catalog := externalCatalog
-			if catalog == nil {
-				var err error
-				catalog, err = c.catalogForSnapshot(snap)
-				if err != nil {
-					return nil, err
-				}
-				if catalog == nil {
-					return nil, errCollectionNotFound
-				}
-			}
-			plannerOptions, err := collectionPlannerOptionsForDB(c.db, meta)
-			if err != nil {
-				return nil, err
-			}
-			plannerOptions = collectionOptionsWithTemplateV1Resolver(plannerOptions, snap, catalog)
-			bufferedTemplateRuns, err = cloneBufferedTemplateV1Runs(c.writeDomain, meta.Name)
-			if err != nil {
-				return nil, err
-			}
-			if ownsSnap && templateV1PlanningSnapshotNeedsRefresh(c.writeDomain, snap, bufferedTemplateRuns) {
-				_, _, plannerOptions, err = c.refreshTemplateV1PlanningSnapshot(&snap, false, bufferedTemplateRuns, false)
-				if err != nil {
-					return nil, err
-				}
-			}
-			if ownsSnap {
-				snap.DetachForegroundRead()
-			}
-			closeOnErr = false
-			templateResolver = plannerOptions.templateResolver
-			beginForegroundRead = c.db.BeginForegroundRead
-			closeFn = func() error {
-				resetCollectionTables(bufferedTemplateRuns)
-				if ownsSnap {
-					return snap.Close()
-				}
-				return nil
-			}
-		default:
-			return nil, fmt.Errorf("collections: unsupported document format %q", meta.Options.DocumentFormat)
-		}
+	}
+
+	format, shared, err := c.acquireProjectorTemplateState(externalNativeRead, externalSnap, externalCatalog)
+	if err != nil {
+		return nil, err
 	}
 
 	var needles []projNeedle
@@ -421,19 +389,154 @@ func (c *Collection) newRowFieldProjectorWithBounds(paths []string, opts RowFiel
 		normalizeExtendedJSONNumbers: opts.NormalizeExtendedJSONNumbers,
 	}
 	if format == DocumentFormatTemplateV1 {
-		shared := &sharedProjectorTemplateState{
-			templates:           make(map[uint64]*templateV1Template, 16),
-			nativeRead:          nativeRead,
-			templateResolver:    templateResolver,
-			beginForegroundRead: beginForegroundRead,
-			closeFn:             closeFn,
-		}
-		shared.refs.Store(1)
 		proj.shared = shared
+		proj.lazyCol = c
 		proj.templateByID = make(map[uint64]*templateV1Template, 16)
 		proj.templatePlans = make(map[templateV1PlanKey]*templateV1NodePlan, 16)
+		if rowFastID, rowFastPlan, ok := c.tryBuildRowSchemaFastPlan(root, opts); ok {
+			proj.rowSchemaFastID = rowFastID
+			proj.rowSchemaFastPlan = rowFastPlan
+		}
 	}
 	return proj, nil
+}
+
+func (c *Collection) acquireProjectorTemplateState(externalNativeRead *NativeJSONRead, externalSnap *backenddb.Snapshot, externalCatalog *collectionCatalog) (DocumentFormat, *sharedProjectorTemplateState, error) {
+	var format DocumentFormat
+	var nativeRead *NativeJSONRead
+	var templateResolver templateV1Resolver
+	var beginForegroundRead func() func()
+	var closeFn func() error
+	var err error
+
+	if c.nativeJSON != nil {
+		read := externalNativeRead
+		ownsRead := read == nil
+		if ownsRead {
+			read, err = c.nativeJSON.Capture(c.name)
+			if err != nil {
+				return "", nil, err
+			}
+		}
+		format = normalizedDocumentFormat(read.meta.Options.DocumentFormat)
+		if format == DocumentFormatTemplateV1 {
+			nativeRead = read
+			if ownsRead {
+				closeFn = read.Close
+			}
+		} else {
+			if ownsRead {
+				if err := read.Close(); err != nil {
+					return "", nil, err
+				}
+			}
+			if format != DocumentFormatJSON && format != DocumentFormatBSON {
+				return "", nil, backenddb.ErrNativeSemanticUnsupported
+			}
+		}
+	} else {
+		if c.db == nil {
+			return "", nil, errCollectionDBNil
+		}
+		meta := c.currentMeta()
+		format, err = normalizeDocumentFormat(meta.Options.DocumentFormat)
+		if err != nil {
+			return "", nil, err
+		}
+		switch format {
+		case DocumentFormatJSON, DocumentFormatBSON:
+		case DocumentFormatTemplateV1:
+			ownsSnap := externalSnap == nil
+			snap := externalSnap
+			if ownsSnap {
+				snap = c.db.AcquireSnapshot()
+				if snap == nil {
+					return "", nil, backenddb.ErrClosed
+				}
+			}
+			closeOnErr := true
+			var bufferedTemplateRuns []memtable.Table
+			defer func() {
+				if closeOnErr {
+					resetCollectionTables(bufferedTemplateRuns)
+					if ownsSnap {
+						_ = snap.Close()
+					}
+				}
+			}()
+			catalog := externalCatalog
+			if catalog == nil {
+				var err error
+				catalog, err = c.catalogForSnapshot(snap)
+				if err != nil {
+					return "", nil, err
+				}
+				if catalog == nil {
+					return "", nil, errCollectionNotFound
+				}
+			}
+			plannerOptions, err := collectionPlannerOptionsForDB(c.db, meta)
+			if err != nil {
+				return "", nil, err
+			}
+			plannerOptions = collectionOptionsWithTemplateV1Resolver(plannerOptions, snap, catalog)
+			bufferedTemplateRuns, err = cloneBufferedTemplateV1Runs(c.writeDomain, meta.Name)
+			if err != nil {
+				return "", nil, err
+			}
+			if ownsSnap && templateV1PlanningSnapshotNeedsRefresh(c.writeDomain, snap, bufferedTemplateRuns) {
+				_, _, plannerOptions, err = c.refreshTemplateV1PlanningSnapshot(&snap, false, bufferedTemplateRuns, false)
+				if err != nil {
+					return "", nil, err
+				}
+			}
+			if ownsSnap {
+				snap.DetachForegroundRead()
+			}
+			closeOnErr = false
+			templateResolver = plannerOptions.templateResolver
+			beginForegroundRead = c.db.BeginForegroundRead
+			closeFn = func() error {
+				resetCollectionTables(bufferedTemplateRuns)
+				if ownsSnap {
+					return snap.Close()
+				}
+				return nil
+			}
+		default:
+			return "", nil, fmt.Errorf("collections: unsupported document format %q", meta.Options.DocumentFormat)
+		}
+	}
+
+	if format != DocumentFormatTemplateV1 {
+		return format, nil, nil
+	}
+	shared := &sharedProjectorTemplateState{
+		templates:           make(map[uint64]*templateV1Template, 16),
+		nativeRead:          nativeRead,
+		templateResolver:    templateResolver,
+		beginForegroundRead: beginForegroundRead,
+		closeFn:             closeFn,
+	}
+	shared.refs.Store(1)
+	return format, shared, nil
+}
+
+func (p *RowFieldProjector) ensureTemplateState() error {
+	if p.shared != nil {
+		return nil
+	}
+	if p.lazyCol == nil {
+		return errTemplateV1MissingResolver
+	}
+	_, shared, err := p.lazyCol.acquireProjectorTemplateState(nil, nil, nil)
+	if err != nil {
+		return err
+	}
+	p.shared = shared
+	p.templateByID = make(map[uint64]*templateV1Template, 16)
+	p.templatePlans = make(map[templateV1PlanKey]*templateV1NodePlan, 16)
+	return nil
 }
 
 // Clone returns an independent single-goroutine RowFieldProjector sharing the
@@ -456,6 +559,9 @@ func (p *RowFieldProjector) Clone() (*RowFieldProjector, error) {
 		requiredNeedles:              p.requiredNeedles,
 		requiredAnyNeedles:           p.requiredAnyNeedles,
 		normalizeExtendedJSONNumbers: p.normalizeExtendedJSONNumbers,
+		lazyCol:                      p.lazyCol,
+		rowSchemaFastID:              p.rowSchemaFastID,
+		rowSchemaFastPlan:            p.rowSchemaFastPlan,
 	}
 	if p.shared != nil {
 		if !p.shared.retain() {
@@ -487,6 +593,9 @@ func (p *RowFieldProjector) Close() error {
 	p.templatePlans = nil
 	p.lastRootID = 0
 	p.lastRootPlan = nil
+	p.lazyCol = nil
+	p.rowSchemaFastID = 0
+	p.rowSchemaFastPlan = nil
 	shared := p.shared
 	p.shared = nil
 	if shared != nil {
@@ -1151,6 +1260,20 @@ func (p *RowFieldProjector) lookupTemplate(id uint64) (*templateV1Template, erro
 	shared.templates[id] = tpl
 	shared.mu.Unlock()
 	p.templateByID[id] = tpl
+	if p.lazyCol != nil && p.lazyCol.rowTemplateID.Load() == 0 {
+		if compiled, cerr := p.lazyCol.compiledRowSchema(); cerr == nil && compiled != nil && len(tpl.fields) == len(compiled.sortedFields) {
+			match := true
+			for i, f := range compiled.sortedFields {
+				if tpl.fields[i] != f {
+					match = false
+					break
+				}
+			}
+			if match {
+				p.lazyCol.rowTemplateID.Store(id)
+			}
+		}
+	}
 	return tpl, nil
 }
 
@@ -1233,6 +1356,17 @@ func (p *RowFieldProjector) extractTemplateV1(doc []byte, out []ProjectedScalar)
 	if err != nil {
 		return false, err
 	}
+	if rootRef.slotted && p.rowSchemaFastID != 0 && rootRef.templateID == p.rowSchemaFastID {
+		if err := p.projExtractSlottedPlan(p.rowSchemaFastPlan, rootRef.values, rootRef.wide, out); err != nil {
+			return false, err
+		}
+		return true, nil
+	}
+	if p.shared == nil {
+		if err := p.ensureTemplateState(); err != nil {
+			return false, err
+		}
+	}
 	if rootRef.slotted {
 		if err := p.projExtractSlottedObject(rootRef.templateID, rootRef.values, rootRef.wide, p.root, out); err != nil {
 			return false, err
@@ -1251,6 +1385,10 @@ func (p *RowFieldProjector) projExtractSlottedObject(templateID uint64, body []b
 	if err != nil {
 		return err
 	}
+	return p.projExtractSlottedPlan(plan, body, wide, out)
+}
+
+func (p *RowFieldProjector) projExtractSlottedPlan(plan *templateV1NodePlan, body []byte, wide bool, out []ProjectedScalar) error {
 	if len(plan.slottedSteps) == 0 {
 		return nil
 	}

@@ -134,6 +134,8 @@ func durabilityOptions(mode, dir string, benchTuning bool) (treedb.Options, erro
 		// Canonical durable Command WAL profile, required for typed column-store
 		// tables (-default-engine column or ENGINE = column).
 		opts = treedb.OptionsFor(treedb.ProfileCommandWALDurable, dir)
+		opts.MemtableMode = "cow_btree"
+		opts.COWMemtableLimits = treedb.StandaloneCOWMemtableLimits()
 	case "relaxed":
 		opts = treedb.Options{
 			Dir:        dir,

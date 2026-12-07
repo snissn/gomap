@@ -1288,7 +1288,7 @@ func (c *connHandler) handleExecute(payload []byte) error {
 			return c.wc.writeCommandComplete(ps.tag)
 		}
 		startedImplicit := false
-		if c.tx == nil && isDMLAST(ps.ast) && c.implicitTx == nil {
+		if c.tx == nil && isDMLAST(ps.ast) && c.implicitTx == nil && !(c.wc.nextMsgIsSync() && c.isSingleRowAtomicDML(ps.ast)) {
 			if err := c.ensureImplicitTx(); err != nil {
 				if !errors.Is(err, tdbsql.ErrTransactionsUnsupported) {
 					return c.failExtended(err)
@@ -1482,6 +1482,86 @@ func isDMLAST(ast tdbsql.Stmt) bool {
 	default:
 		return false
 	}
+}
+
+// isSingleRowAtomicDML reports whether ast is guaranteed to mutate at most one
+// document/row, so executing it directly outside an implicit MVCC transaction
+// preserves full statement-level atomicity even without multi-chunk rollback.
+// Multi-row or full-table UPDATE/DELETE (which execute in 512-row chunks in
+// TreeDB/sql) and multi-row INSERT/INSERT..SELECT return false and keep
+// implicit MVCC transaction wrapping.
+func (c *connHandler) isSingleRowAtomicDML(ast tdbsql.Stmt) bool {
+	switch s := ast.(type) {
+	case *tdbsql.InsertStmt:
+		return s.Select == nil && len(s.Rows) == 1
+	case *tdbsql.UpdateStmt:
+		pkCol := c.uniquePKCol(s.Table)
+		for _, a := range s.Assignments {
+			if a.Column == "_id" || (pkCol != "" && a.Column == pkCol) {
+				return false
+			}
+			// Require blind scalar assignments (literal or bound parameter) so
+			// read-dependent expressions (e.g. x = x + 1) retain MVCC transaction
+			// protection against concurrent lost updates.
+			switch a.Value.(type) {
+			case *tdbsql.LiteralExpr, *tdbsql.ParamExpr:
+			default:
+				return false
+			}
+		}
+		return c.whereMatchesBarePK(s.Table, pkCol, s.Where)
+	case *tdbsql.DeleteStmt:
+		return c.whereMatchesBarePK(s.Table, c.uniquePKCol(s.Table), s.Where)
+	default:
+		return false
+	}
+}
+
+func (c *connHandler) uniquePKCol(table string) string {
+	pkCol := "_id"
+	if schema := c.lookupRowSchema(table); schema != nil && schema.OrderedPrimaryKeyIDs {
+		for _, col := range schema.Columns {
+			if col.PrimaryKey {
+				return col.Name
+			}
+		}
+	}
+	return pkCol
+}
+
+// whereMatchesBarePK reports whether where is a bare primary-key equality
+// predicate (pk = literal/param) with no conjunctive AND/OR clauses, matching
+// TreeDB/sql's atomic single-row point-update/delete fast path.
+func (c *connHandler) whereMatchesBarePK(table, pkCol string, where tdbsql.Expr) bool {
+	if where == nil || table == "" {
+		return false
+	}
+	bin, ok := where.(*tdbsql.BinaryExpr)
+	if !ok || bin.Op != query.OpEq {
+		return false
+	}
+	isPKCol := func(e tdbsql.Expr) bool {
+		id, ok := e.(*tdbsql.IdentExpr)
+		if !ok {
+			return false
+		}
+		if len(id.Parts) == 1 {
+			return id.Parts[0] == pkCol || id.Parts[0] == "_id"
+		}
+		if len(id.Parts) == 2 && id.Parts[0] == table {
+			return id.Parts[1] == pkCol || id.Parts[1] == "_id"
+		}
+		return false
+	}
+	isScalarConst := func(e tdbsql.Expr) bool {
+		switch e.(type) {
+		case *tdbsql.LiteralExpr, *tdbsql.ParamExpr:
+			return true
+		default:
+			return false
+		}
+	}
+	return (isPKCol(bin.Left) && isScalarConst(bin.Right)) || (isPKCol(bin.Right) && isScalarConst(bin.Left))
 }
 
 func (c *connHandler) queryDB(ctx context.Context, query string, args ...any) (*stdsql.Rows, error) {
