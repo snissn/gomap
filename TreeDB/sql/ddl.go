@@ -2163,8 +2163,35 @@ func inferCTASExprType(
 			return "BIGINT"
 		case "JSON_EXTRACT":
 			return ctasTypeMixed
-		case "MAKE_ARRAY", "MAKE_OBJECT":
+		case "MAKE_ARRAY":
+			for _, a := range n.Args {
+				et := inferCTASExprType(ctx, mgr, a, sourceTypes, params, cteSchemas, seenViews, errOut)
+				if et == "BYTEA" || et == ctasTypeByteaArray {
+					return ctasTypeByteaArray
+				}
+			}
 			return "JSON"
+		case "MAKE_OBJECT":
+			for i := 1; i < len(n.Args); i += 2 {
+				et := inferCTASExprType(ctx, mgr, n.Args[i], sourceTypes, params, cteSchemas, seenViews, errOut)
+				if et == "BYTEA" || et == ctasTypeByteaArray {
+					return ctasTypeByteaArray
+				}
+			}
+			return "JSON"
+		case "COND":
+			if len(n.Args) >= 3 {
+				_ = inferCTASExprType(ctx, mgr, n.Args[0], sourceTypes, params, cteSchemas, seenViews, errOut)
+				branchTypes := make([]string, 0, 2)
+				if t := inferCTASExprType(ctx, mgr, n.Args[1], sourceTypes, params, cteSchemas, seenViews, errOut); t != "" {
+					branchTypes = append(branchTypes, t)
+				}
+				if t := inferCTASExprType(ctx, mgr, n.Args[2], sourceTypes, params, cteSchemas, seenViews, errOut); t != "" {
+					branchTypes = append(branchTypes, t)
+				}
+				return unifyCTASBranchTypes(branchTypes)
+			}
+			return ctasTypeMixed
 		case "SIGN":
 			if len(n.Args) > 0 {
 				t := inferCTASExprType(ctx, mgr, n.Args[0], sourceTypes, params, cteSchemas, seenViews, errOut)
@@ -2228,7 +2255,7 @@ func inferCTASExprType(
 				}
 			}
 			return "DOUBLE"
-		case "LOWER", "UPPER", "CONCAT", "CONCAT_WS", "TRIM", "BTRIM", "LTRIM", "RTRIM", "SUBSTRING", "SUBSTR", "REPLACE", "LEFT", "RIGHT", "REPEAT", "REVERSE", "LPAD", "RPAD", "MD5", "CURRENT_DATABASE", "VERSION", "CURRENT_USER", "SESSION_USER", "CURRENT_SCHEMA", "PG_TYPEOF":
+		case "LOWER", "UPPER", "CONCAT", "CONCAT_WS", "TRIM", "BTRIM", "LTRIM", "RTRIM", "RTRIM_SPACES", "SUBSTRING", "SUBSTR", "REPLACE", "REGEXP_REPLACE", "LEFT", "RIGHT", "REPEAT", "REVERSE", "LPAD", "RPAD", "SPLIT_PART", "INITCAP", "CHR", "MD5", "DATE_TRUNC", "JSON_TEXT", "CURRENT_DATABASE", "VERSION", "CURRENT_USER", "SESSION_USER", "CURRENT_SCHEMA", "PG_TYPEOF":
 			return "TEXT"
 		case "ABS":
 			if len(n.Args) > 0 {
@@ -2261,7 +2288,10 @@ func inferCTASExprType(
 			}
 			return unifyCTASBranchTypes(branchTypes)
 		default:
-			return ""
+			for _, a := range n.Args {
+				_ = inferCTASExprType(ctx, mgr, a, sourceTypes, params, cteSchemas, seenViews, errOut)
+			}
+			return ctasTypeMixed
 		}
 	case *WindowExpr:
 		if n.Func == nil {

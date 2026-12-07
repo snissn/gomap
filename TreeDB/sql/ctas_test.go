@@ -1258,4 +1258,37 @@ func TestCreateTableAsSelect(t *testing.T) {
 			t.Fatalf("a[1] = %T(%v), want []byte(deadbeef)", got, got)
 		}
 	})
+
+	t.Run("round24_codex_regressions", func(t *testing.T) {
+		// 4824309210: MAKE_ARRAY(bytea) selects BSON storage in WITH NO DATA CTAS.
+		if _, err := db.Exec(`CREATE TABLE make_arr_bytea_cp AS SELECT MAKE_ARRAY('\xdeadbeef'::bytea) AS a WITH NO DATA`); err != nil {
+			t.Fatalf("CTAS MAKE_ARRAY(bytea) WITH NO DATA: %v", err)
+		}
+		if _, err := db.Exec(`INSERT INTO make_arr_bytea_cp SELECT MAKE_ARRAY('\xdeadbeef'::bytea)`); err != nil {
+			t.Fatalf("INSERT MAKE_ARRAY(bytea): %v", err)
+		}
+		var got any
+		if err := db.QueryRow(`SELECT a[1] FROM make_arr_bytea_cp`).Scan(&got); err != nil {
+			t.Fatalf("SELECT a[1] FROM make_arr_bytea_cp: %v", err)
+		}
+		gotBytes, ok := got.([]byte)
+		if !ok || !bytes.Equal(gotBytes, []byte{0xde, 0xad, 0xbe, 0xef}) {
+			t.Fatalf("MAKE_ARRAY a[1] = %T(%v), want []byte(deadbeef)", got, got)
+		}
+
+		// 4824309217: COND inside COALESCE preserves exact 64-bit integer without narrowing to DOUBLE.
+		if _, err := db.Exec(`CREATE TABLE cond_coalesce_cp AS SELECT COALESCE(COND(true, 9007199254740993, 0), 1.5) AS n WITH NO DATA`); err != nil {
+			t.Fatalf("CTAS COALESCE(COND(...), 1.5) WITH NO DATA: %v", err)
+		}
+		if _, err := db.Exec(`INSERT INTO cond_coalesce_cp SELECT COALESCE(COND(true, 9007199254740993, 0), 1.5)`); err != nil {
+			t.Fatalf("INSERT COALESCE(COND(...), 1.5): %v", err)
+		}
+		var gotNum string
+		if err := db.QueryRow(`SELECT n FROM cond_coalesce_cp`).Scan(&gotNum); err != nil {
+			t.Fatalf("SELECT cond_coalesce_cp: %v", err)
+		}
+		if gotNum != "9007199254740993" {
+			t.Fatalf("cond_coalesce_cp n = %q, want 9007199254740993", gotNum)
+		}
+	})
 }
