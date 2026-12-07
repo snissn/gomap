@@ -2409,6 +2409,28 @@ func (c *connHandler) describeJoinStarCols(j *tdbsql.JoinClause, paramOIDs []uin
 	return nil
 }
 
+func describeUnnestStarCol(u *tdbsql.UnnestClause) colDesc {
+	name := u.Alias
+	if name == "" {
+		name = u.Path
+	}
+	return colDesc{Name: name, OID: OIDText}
+}
+
+func (c *connHandler) appendExtendedJoinAndUnnestStarCols(cols []colDesc, s *tdbsql.SelectStmt, paramOIDs []uint32) []colDesc {
+	if s.Unnest != nil && !s.Unnest.AfterJoin {
+		cols = append(cols, describeUnnestStarCol(s.Unnest))
+	}
+	cols = append(cols, c.describeJoinStarCols(s.Join, paramOIDs)...)
+	for _, ej := range s.ExtraJoins {
+		cols = append(cols, c.describeJoinStarCols(ej, paramOIDs)...)
+	}
+	if s.Unnest != nil && s.Unnest.AfterJoin {
+		cols = append(cols, describeUnnestStarCol(s.Unnest))
+	}
+	return cols
+}
+
 func (c *connHandler) describeSelectASTWithContext(ast tdbsql.Stmt, paramOIDs []uint32, inExtended bool) []colDesc {
 	switch s := ast.(type) {
 	case *tdbsql.ShowTablesStmt:
@@ -2438,19 +2460,13 @@ func (c *connHandler) describeSelectASTWithContext(ast tdbsql.Stmt, paramOIDs []
 			if item.Star {
 				if s.From.Subquery != nil {
 					cols = append(cols, c.describeSelectASTWithContext(s.From.Subquery, paramOIDs, true)...)
-					cols = append(cols, c.describeJoinStarCols(s.Join, paramOIDs)...)
-					for _, ej := range s.ExtraJoins {
-						cols = append(cols, c.describeJoinStarCols(ej, paramOIDs)...)
-					}
+					cols = c.appendExtendedJoinAndUnnestStarCols(cols, s, paramOIDs)
 					continue
 				}
 				if extended {
 					if starCols, ok := c.describeExtendedStarCols(s.From.Name); ok {
 						cols = append(cols, starCols...)
-						cols = append(cols, c.describeJoinStarCols(s.Join, paramOIDs)...)
-						for _, ej := range s.ExtraJoins {
-							cols = append(cols, c.describeJoinStarCols(ej, paramOIDs)...)
-						}
+						cols = c.appendExtendedJoinAndUnnestStarCols(cols, s, paramOIDs)
 						continue
 					}
 				}

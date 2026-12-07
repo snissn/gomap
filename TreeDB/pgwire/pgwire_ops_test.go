@@ -242,4 +242,27 @@ func TestPGWire_ExtendedPGOpsParamOIDPropagation(t *testing.T) {
 		expectMsg(t, c, respCommandComplete)
 		expectMsg(t, c, respReadyForQuery)
 	})
+
+	t.Run("derived_table_unnest_star_describe_and_execute", func(t *testing.T) {
+		c.writeParse("derived_unnest_star", `SELECT * FROM (SELECT NULL AS xs) s CROSS JOIN UNNEST(s.xs) AS elem`, nil)
+		c.writeBind("", "derived_unnest_star", nil, nil, nil)
+		c.writeDescribe('P', "")
+		c.writeExecute("", 0)
+		c.writeSync()
+
+		expectMsg(t, c, respParseComplete)
+		expectMsg(t, c, respBindComplete)
+		typ, payload, err := c.readMsg()
+		if err != nil || typ != respRowDescription {
+			t.Fatalf("expected RowDescription, got %q %v", typ, err)
+		}
+		cols := parseRowDescription(payload)
+		if len(cols) != 2 ||
+			cols[0].Name != "xs" || cols[0].OID != OIDText ||
+			cols[1].Name != "elem" || cols[1].OID != OIDText {
+			t.Fatalf("derived unnest star RowDescription got %+v, want [(xs, OIDText), (elem, OIDText)]", cols)
+		}
+		expectMsg(t, c, respCommandComplete)
+		expectMsg(t, c, respReadyForQuery)
+	})
 }
