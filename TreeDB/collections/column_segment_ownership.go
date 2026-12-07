@@ -121,7 +121,7 @@ func normalizeColumnManifestSegmentOwnership(records []columnManifestRecord, pro
 	if len(eligible) == 0 {
 		return records, nil
 	}
-	filtered := records[:0]
+	filtered := make([]columnManifestRecord, 0, len(records))
 	for _, record := range records {
 		if !bytes.HasPrefix(record.key, columnManifestSegmentOwnershipRecordPrefixBytes) {
 			filtered = append(filtered, record)

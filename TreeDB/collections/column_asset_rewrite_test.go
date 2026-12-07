@@ -17,6 +17,7 @@ import (
 	"github.com/snissn/gomap/TreeDB/internal/iterator"
 	"github.com/snissn/gomap/TreeDB/internal/mappedresource"
 	"github.com/snissn/gomap/TreeDB/internal/memtable"
+	"github.com/snissn/gomap/TreeDB/node"
 )
 
 func TestColumnAssetRewriteEligibleRefsAreDeterministicM15C(t *testing.T) {
@@ -1482,4 +1483,226 @@ func closeColumnAssetRewriteBenchmarkCaseM15C(tc columnAssetRewriteBenchmarkCase
 		return nil
 	}
 	return tc.d.Close()
+}
+
+func TestColumnAssetRewriteDeletesRemovedSegmentOwnershipRecords(t *testing.T) {
+	requireStandaloneColumnProductionAuthorityTest(t)
+	dir, d, col := openTypedMinimaCollection(t)
+	closed := false
+	defer func() {
+		if !closed {
+			_ = d.Close()
+		}
+	}()
+	insertColumnOwnedSegmentBatch(t, col, "stable")
+	if err := d.Checkpoint(); err != nil {
+		t.Fatalf("Checkpoint: %v", err)
+	}
+
+	beforeState, err := col.loadColumnAssetRewriteManifestState()
+	if err != nil {
+		t.Fatalf("loadColumnAssetRewriteManifestState(before): %v", err)
+	}
+	var ownedFileID uint32
+	for _, rec := range beforeState.records {
+		if !bytes.HasPrefix(rec.key, columnManifestSegmentOwnershipRecordPrefixBytes) {
+			continue
+		}
+		marker, decErr := decodeColumnManifestSegmentOwnershipForScan(rec.key, rec.value, beforeState.cfg.AssetManager.Namespace, beforeState.manifest.Generation)
+		if decErr != nil {
+			t.Fatalf("decodeColumnManifestSegmentOwnershipForScan: %v", decErr)
+		}
+		ownedFileID = marker.Ref.FileID
+		break
+	}
+	if ownedFileID == 0 {
+		t.Fatalf("expected insertColumnOwnedSegmentBatch to persist at least one segment ownership record in manifest root")
+	}
+
+	// Evacuate all live refs out of the producer-owned segment ownedFileID using
+	// the exact ColumnAssetRewrite copy -> patch -> normalize -> publish path so
+	// normalizeColumnManifestSegmentOwnership drops seg/<ownedFileID>.
+	allRefs := columnManifestAssetRefsForCollectionM12A(t, d, col)
+	var refsToMove []ColumnAssetRef
+	for _, ref := range allRefs {
+		if ref.FileID == ownedFileID {
+			refsToMove = append(refsToMove, ref)
+		}
+	}
+	if len(refsToMove) == 0 {
+		t.Fatalf("expected live manifest refs in producer-owned segment file=%d", ownedFileID)
+	}
+	remap, err := cCopyRefsForRewriteTest(t, col, beforeState, refsToMove)
+	if err != nil {
+		t.Fatalf("copyColumnAssetRewriteRefs: %v", err)
+	}
+	defer remap.releaseStableResources()
+
+	patchedRecords, patched, err := patchColumnAssetRewriteManifestRecordsWithMode(beforeState.records, remap.byOldRef, beforeState.cfg.AssetManager.Namespace, true, false)
+	if err != nil {
+		t.Fatalf("patchColumnAssetRewriteManifestRecordsWithMode: %v", err)
+	}
+	if patched != len(refsToMove) {
+		t.Fatalf("patched=%d want %d", patched, len(refsToMove))
+	}
+	patchedRecords, err = normalizeColumnManifestSegmentOwnership(patchedRecords, nil, beforeState.manifest.Generation, beforeState.cfg.AssetManager.Namespace)
+	if err != nil {
+		t.Fatalf("normalizeColumnManifestSegmentOwnership: %v", err)
+	}
+	sortColumnManifestRecords(patchedRecords)
+	updatedIdentity, err := columnAssetRewriteUpdatedIdentity(beforeState, patchedRecords)
+	if err != nil {
+		t.Fatalf("columnAssetRewriteUpdatedIdentity: %v", err)
+	}
+	updatedMeta, err := columnAssetRewriteUpdatedMeta(beforeState.meta, updatedIdentity)
+	if err != nil {
+		t.Fatalf("columnAssetRewriteUpdatedMeta: %v", err)
+	}
+	durableRequirements, err := stableColumnManifestDurableRequirements(patchedRecords, beforeState.manifest.Generation, beforeState.cfg.AssetManager.Namespace)
+	if err != nil {
+		t.Fatalf("stableColumnManifestDurableRequirements: %v", err)
+	}
+	durableRequirements, _, err = col.unionTypedGraphBaseRequirements(durableRequirements, beforeState.catalog.typedGraphBase)
+	if err != nil {
+		t.Fatalf("unionTypedGraphBaseRequirements: %v", err)
+	}
+	durableResources := remap.stableResources
+	remap.stableResources = nil
+	if _, _, err := col.publishColumnAssetRewriteManifestStateWithDurableClosure(beforeState, updatedMeta, updatedIdentity, patchedRecords, durableResources, durableRequirements); err != nil {
+		t.Fatalf("publishColumnAssetRewriteManifestStateWithDurableClosure: %v", err)
+	}
+
+	// Previously, stale seg/<ownedFileID> remained in the manifest root B-tree
+	// while ActiveManifest.Checksum excluded it, failing reachability/GC/reopen.
+	if _, err := col.PlanColumnAssetReachability(context.Background(), ColumnAssetReachabilityOptions{}); err != nil {
+		t.Fatalf("PlanColumnAssetReachability(post-rewrite): %v", err)
+	}
+	if _, err := col.ColumnAssetGC(context.Background(), ColumnAssetGCOptions{DryRun: true}); err != nil {
+		t.Fatalf("ColumnAssetGC(post-rewrite): %v", err)
+	}
+	afterState, err := col.loadColumnAssetRewriteManifestState()
+	if err != nil {
+		t.Fatalf("loadColumnAssetRewriteManifestState(after): %v", err)
+	}
+	staleKey := columnManifestSegmentOwnershipRecordKey(ownedFileID)
+	for _, rec := range afterState.records {
+		if bytes.Equal(rec.key, staleKey) {
+			t.Fatalf("stale segment ownership record %q remained in manifest root after rewrite", staleKey)
+		}
+	}
+
+	colName := col.Meta().Name
+	if err := d.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	closed = true
+
+	reopened := openTypedMinimaDB(t, dir)
+	defer func() { _ = reopened.Close() }()
+	reopenedCol, err := NewCollectionManager(reopened).OpenCollection(colName)
+	if err != nil {
+		t.Fatalf("OpenCollection(reopened): %v", err)
+	}
+	if _, err := reopenedCol.PlanColumnAssetReachability(context.Background(), ColumnAssetReachabilityOptions{}); err != nil {
+		t.Fatalf("PlanColumnAssetReachability(reopened): %v", err)
+	}
+}
+
+func cCopyRefsForRewriteTest(t *testing.T, col *Collection, state columnAssetRewriteManifestState, refs []ColumnAssetRef) (columnAssetRewriteCopyResult, error) {
+	t.Helper()
+	return col.copyColumnAssetRewriteRefs(context.Background(), state.cfg, refs)
+}
+
+func TestColumnAssetRewriteDeletesFirstOfTwoSegmentOwnershipRecords(t *testing.T) {
+	// Directly exercise the multi-segment partial-evacuation case: two
+	// producer-owned segments (file 2 and file 3) both have seg/<fileID>
+	// ownership markers in baseRecords; file 2's ref is remapped to file 4
+	// while file 3 retains its live ref.
+	refFile2 := ColumnAssetRef{Kind: ColumnAssetKindTCS1PartImage, Namespace: "owned", Generation: 1, PartID: 1, FileID: 2, Offset: 0, Length: 32, Checksum: 1}
+	refFile3 := ColumnAssetRef{Kind: ColumnAssetKindTCS1PartImage, Namespace: "owned", Generation: 1, PartID: 2, FileID: 3, Offset: 0, Length: 64, Checksum: 2}
+	refFile4 := ColumnAssetRef{Kind: ColumnAssetKindTCS1PartImage, Namespace: "owned", Generation: 1, PartID: 1, FileID: 4, Offset: 0, Length: 32, Checksum: 1}
+
+	makePartRecord := func(ref ColumnAssetRef) columnManifestRecord {
+		raw, err := encodeColumnManifestPartRecord(ColumnPreparedAsset{
+			Ref:          ref,
+			Rows:         1,
+			Bytes:        ref.Length,
+			PublishID:    1,
+			GenerationID: ref.Generation,
+			Reason:       string(ColumnPublishOperationInsert),
+		})
+		if err != nil {
+			t.Fatalf("encodeColumnManifestPartRecord: %v", err)
+		}
+		return columnManifestRecord{key: columnManifestPartRecordKey(ref.Generation, ref.PartID), value: raw}
+	}
+
+	baseSeed := []columnManifestRecord{makePartRecord(refFile2), makePartRecord(refFile3)}
+	baseRecords, err := normalizeColumnManifestSegmentOwnership(baseSeed, map[uint32]struct{}{2: {}, 3: {}}, 1, "owned")
+	if err != nil {
+		t.Fatalf("normalizeColumnManifestSegmentOwnership(seed): %v", err)
+	}
+	sortColumnManifestRecords(baseRecords)
+
+	keySeg2 := columnManifestSegmentOwnershipRecordKey(2)
+	keySeg3 := columnManifestSegmentOwnershipRecordKey(3)
+
+	// Snapshot baseRecords before in-place patching (matching ColumnAssetRewrite)
+	// and also verify normalizeColumnManifestSegmentOwnership does not clobber
+	// its input backing array.
+	savedBase := slices.Clone(baseRecords)
+	patched, patchedCount, err := patchColumnAssetRewriteManifestRecordsWithMode(baseRecords, map[ColumnAssetRef]ColumnAssetRef{refFile2: refFile4}, "owned", true, false)
+	if err != nil {
+		t.Fatalf("patchColumnAssetRewriteManifestRecordsWithMode: %v", err)
+	}
+	if patchedCount != 1 {
+		t.Fatalf("patchedCount=%d want 1", patchedCount)
+	}
+	normalized, err := normalizeColumnManifestSegmentOwnership(patched, nil, 1, "owned")
+	if err != nil {
+		t.Fatalf("normalizeColumnManifestSegmentOwnership(post-patch): %v", err)
+	}
+	sortColumnManifestRecords(normalized)
+
+	// Confirm the input slice passed to normalizeColumnManifestSegmentOwnership
+	// was not overwritten in place (seg/2 key must still be present in patched).
+	sawSeg2InInput := false
+	for _, rec := range patched {
+		if bytes.Equal(rec.key, keySeg2) {
+			sawSeg2InInput = true
+			break
+		}
+	}
+	if !sawSeg2InInput {
+		t.Fatalf("normalizeColumnManifestSegmentOwnership clobbered input backing array: seg/2 missing from input slice")
+	}
+
+	// Confirm the delta iterator emits an explicit tombstone for seg/2 and a
+	// live entry for seg/3.
+	var identity [columnManifestIdentityRecordSize]byte
+	iter := columnManifestRootRecordIteratorOwnedWithDeletes(identity, savedBase, normalized)
+	defer func() { _ = iter.Close() }()
+
+	sawSeg2Tombstone := false
+	sawSeg3Live := false
+	for _, entry := range iter.entries {
+		switch {
+		case bytes.Equal(entry.key, keySeg2):
+			if entry.flags&node.FlagTombstone == 0 {
+				t.Fatalf("expected seg/2 to be emitted as a tombstone, got flags=%v", entry.flags)
+			}
+			sawSeg2Tombstone = true
+		case bytes.Equal(entry.key, keySeg3):
+			if entry.flags&node.FlagTombstone != 0 {
+				t.Fatalf("expected seg/3 to remain live, got tombstone")
+			}
+			sawSeg3Live = true
+		}
+	}
+	if !sawSeg2Tombstone {
+		t.Fatalf("missing delete tombstone for evacuated seg/2")
+	}
+	if !sawSeg3Live {
+		t.Fatalf("missing live entry for retained seg/3")
+	}
 }

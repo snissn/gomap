@@ -1143,17 +1143,38 @@ func columnManifestRootMutationIterator(identityRecord [columnManifestIdentityRe
 // columnManifestRootRecordIteratorOwned avoids cloning record key/value slices
 // when the caller owns the records for the whole synchronous publish.
 func columnManifestRootRecordIteratorOwned(identityRecord [columnManifestIdentityRecordSize]byte, records []columnManifestRecord) *systemTargetIterator {
-	entries := make([]systemTargetEntry, 0, 1+len(records))
+	return columnManifestRootRecordIteratorOwnedWithDeletes(identityRecord, nil, records)
+}
+
+// columnManifestRootRecordIteratorOwnedWithDeletes emits all records in
+// nextRecords plus explicit delete tombstones for any key present in
+// baseRecords that is absent from nextRecords. Callers publishing a delta over
+// an existing BaseRoot must use this whenever records (such as obsolete
+// segment-ownership markers) may be dropped.
+func columnManifestRootRecordIteratorOwnedWithDeletes(identityRecord [columnManifestIdentityRecordSize]byte, baseRecords, nextRecords []columnManifestRecord) *systemTargetIterator {
+	entries := make([]systemTargetEntry, 0, 1+len(nextRecords))
 	identityValue := make([]byte, len(identityRecord))
 	copy(identityValue, identityRecord[:])
 	entries = append(entries, systemTargetEntry{
 		key:   newColumnManifestIdentityRecordKey(),
 		value: identityValue,
 	})
-	for _, record := range records {
+	seenKeys := make(map[string]struct{}, len(nextRecords))
+	for _, record := range nextRecords {
+		seenKeys[string(record.key)] = struct{}{}
 		entries = append(entries, systemTargetEntry{
 			key:   record.key,
 			value: record.value,
+		})
+	}
+	for _, prev := range baseRecords {
+		if _, ok := seenKeys[string(prev.key)]; ok {
+			continue
+		}
+		seenKeys[string(prev.key)] = struct{}{}
+		entries = append(entries, systemTargetEntry{
+			key:   prev.key,
+			flags: node.FlagTombstone,
 		})
 	}
 	sort.Slice(entries, func(i, j int) bool {
