@@ -122,6 +122,9 @@ func (ce *CompiledExpr) evalPgInputIsValid(tuple []Value, meta RowMeta, arena *B
 	case "TEXT", "STRING", "NAME":
 		return BoolValue(utf8.ValidString(s)), nil
 	case "VARCHAR", "CHARACTER VARYING":
+		if len(mods) > 1 {
+			return Value{}, fmt.Errorf("type modifier is not allowed for type %s with %d modifiers", strings.ToLower(base), len(mods))
+		}
 		if !utf8.ValidString(s) {
 			return BoolValue(false), nil
 		}
@@ -136,6 +139,9 @@ func (ce *CompiledExpr) evalPgInputIsValid(tuple []Value, meta RowMeta, arena *B
 		}
 		return BoolValue(true), nil
 	case "CHAR", "CHARACTER", "BPCHAR":
+		if len(mods) > 1 {
+			return Value{}, fmt.Errorf("type modifier is not allowed for type %s with %d modifiers", strings.ToLower(base), len(mods))
+		}
 		if !utf8.ValidString(s) {
 			return BoolValue(false), nil
 		}
@@ -594,8 +600,8 @@ func pgIsValidTimestamp(trimmed string) bool {
 	return false
 }
 
-// pgHasValidTZOffsetSyntax rejects timezone offset components >= 60 (e.g. +01:00:60)
-// that Go's time.Parse Z07:00:00 layout accepts without range-checking seconds.
+// pgHasValidTZOffsetSyntax rejects timezone offset minutes/seconds >= 60
+// (e.g. +01:60 or +01:00:60) that Go's time.Parse layouts accept without range-checking.
 func pgHasValidTZOffsetSyntax(s string) bool {
 	if len(s) >= 9 {
 		tail := s[len(s)-9:]
@@ -606,6 +612,18 @@ func pgHasValidTZOffsetSyntax(s string) bool {
 			mm := int(tail[4]-'0')*10 + int(tail[5]-'0')
 			ss := int(tail[7]-'0')*10 + int(tail[8]-'0')
 			if mm >= 60 || ss >= 60 {
+				return false
+			}
+			return true
+		}
+	}
+	if len(s) >= 6 {
+		tail := s[len(s)-6:]
+		if (tail[0] == '+' || tail[0] == '-') && tail[3] == ':' &&
+			tail[1] >= '0' && tail[1] <= '9' && tail[2] >= '0' && tail[2] <= '9' &&
+			tail[4] >= '0' && tail[4] <= '9' && tail[5] >= '0' && tail[5] <= '9' {
+			mm := int(tail[4]-'0')*10 + int(tail[5]-'0')
+			if mm >= 60 {
 				return false
 			}
 		}
@@ -923,7 +941,7 @@ func (ce *CompiledExpr) evalFormat(tuple []Value, meta RowMeta, arena *ByteArena
 					return 0, fmt.Errorf("format: too few arguments for format()")
 				}
 				if !argNull[wPos-1] {
-					wv, ok := scalarValueAsInt64(argVals[wPos-1])
+					wv, ok := pgFormatWidthInt64(argVals[wPos-1])
 					if !ok {
 						return 0, fmt.Errorf("format: width argument must be an integer")
 					}
@@ -1124,6 +1142,26 @@ func (ce *CompiledExpr) evalFormat(tuple []Value, meta RowMeta, arena *ByteArena
 		return Value{}, err
 	}
 	return StringBytesValue(dst[:written]), nil
+}
+
+func pgFormatWidthInt64(v Value) (int64, bool) {
+	switch v.Kind {
+	case KindInt64:
+		return v.I64, true
+	case KindUint64:
+		if v.U64 > math.MaxInt64 {
+			return 0, false
+		}
+		return int64(v.U64), true
+	case KindString, KindBytes:
+		i, err := strconv.ParseInt(strings.TrimSpace(v.AsStringUnsafe()), 10, 64)
+		if err != nil {
+			return 0, false
+		}
+		return i, true
+	default:
+		return 0, false
+	}
 }
 
 func pgNeedsIdentQuoting(s string) bool {
@@ -1508,18 +1546,10 @@ func (ce *CompiledExpr) evalToChar(tuple []Value, meta RowMeta, arena *ByteArena
 		return scalarStringResult(out, arena)
 	case KindDateTime:
 		t := time.UnixMilli(vv.I64).UTC()
-		out, err := pgFormatTimestamp(t, fmtStr, arena)
-		if err != nil {
-			return Value{}, err
-		}
-		return scalarStringResult(out, arena)
+		return pgFormatTimestampValue(t, fmtStr, arena)
 	case KindString, KindBytes:
 		if t, ok := parseTimestampValue(vv); ok {
-			out, err := pgFormatTimestamp(t, fmtStr, arena)
-			if err != nil {
-				return Value{}, err
-			}
-			return scalarStringResult(out, arena)
+			return pgFormatTimestampValue(t, fmtStr, arena)
 		}
 		// Fallback: numeric string formatted with numeric template.
 		s := strings.TrimSpace(vv.AsStringUnsafe())
@@ -1536,7 +1566,30 @@ func (ce *CompiledExpr) evalToChar(tuple []Value, meta RowMeta, arena *ByteArena
 	}
 }
 
-func pgFormatTimestamp(t time.Time, fmtStr string, arena *ByteArena) (string, error) {
+func pgFormatTimestampValue(t time.Time, fmtStr string, arena *ByteArena) (Value, error) {
+	n, err := pgFormatTimestampInto(t, fmtStr, arena, nil)
+	if err != nil {
+		return Value{}, err
+	}
+	if n == 0 {
+		return StringValue(""), nil
+	}
+	var dst []byte
+	if arena != nil {
+		dst, err = arena.Alloc(n)
+		if err != nil {
+			return Value{}, err
+		}
+	} else {
+		dst = make([]byte, n)
+	}
+	if _, err := pgFormatTimestampInto(t, fmtStr, arena, dst); err != nil {
+		return Value{}, err
+	}
+	return StringBytesValue(dst), nil
+}
+
+func pgFormatTimestampInto(t time.Time, fmtStr string, arena *ByteArena, dst []byte) (int, error) {
 	maxOut := maxScalarStringBytes
 	arenaBounded := false
 	if arena != nil && arena.maxBytes > 0 {
@@ -1549,31 +1602,40 @@ func pgFormatTimestamp(t time.Time, fmtStr string, arena *ByteArena) (string, er
 			arenaBounded = true
 		}
 	}
-	initCap := 64
-	if len(fmtStr) < initCap {
-		initCap = len(fmtStr)
-	}
-	if initCap > maxOut {
-		initCap = maxOut
-	}
-	var out []byte
-	if initCap > 0 {
-		out = make([]byte, 0, initCap)
-	}
+	outLen := 0
 	checkGrow := func(n int) error {
-		if n > maxOut-len(out) {
+		if dst != nil {
+			if n > len(dst)-outLen {
+				return fmt.Errorf("to_char internal buffer overflow")
+			}
+			return nil
+		}
+		if n > maxOut-outLen {
 			if arenaBounded {
-				return fmt.Errorf("%w: to_char timestamp output (%d bytes) exceeds remaining memory budget (%d bytes)", ErrMemoryLimitExceeded, len(out)+n, maxOut)
+				return fmt.Errorf("%w: to_char timestamp output (%d bytes) exceeds remaining memory budget (%d bytes)", ErrMemoryLimitExceeded, outLen+n, maxOut)
 			}
 			return fmt.Errorf("to_char result exceeds maximum length of %d bytes", maxScalarStringBytes)
 		}
+		return nil
+	}
+	appendByte := func(b byte) error {
+		if err := checkGrow(1); err != nil {
+			return err
+		}
+		if dst != nil {
+			dst[outLen] = b
+		}
+		outLen++
 		return nil
 	}
 	appendBounded := func(b string) error {
 		if err := checkGrow(len(b)); err != nil {
 			return err
 		}
-		out = append(out, b...)
+		if dst != nil {
+			copy(dst[outLen:], b)
+		}
+		outLen += len(b)
 		return nil
 	}
 	appendIntPad := func(val int, width int, fm bool) error {
@@ -1584,10 +1646,13 @@ func pgFormatTimestamp(t time.Time, fmtStr string, arena *ByteArena) (string, er
 			if err := checkGrow(pad + len(s)); err != nil {
 				return err
 			}
-			for k := 0; k < pad; k++ {
-				out = append(out, '0')
+			if dst != nil {
+				for k := 0; k < pad; k++ {
+					dst[outLen+k] = '0'
+				}
+				copy(dst[outLen+pad:], s)
 			}
-			out = append(out, s...)
+			outLen += pad + len(s)
 			return nil
 		}
 		return appendBounded(string(s))
@@ -1601,9 +1666,12 @@ func pgFormatTimestamp(t time.Time, fmtStr string, arena *ByteArena) (string, er
 			if err := checkGrow(pad); err != nil {
 				return err
 			}
-			for k := 0; k < pad; k++ {
-				out = append(out, ' ')
+			if dst != nil {
+				for k := 0; k < pad; k++ {
+					dst[outLen+k] = ' '
+				}
 			}
+			outLen += pad
 		}
 		return nil
 	}
@@ -1615,10 +1683,9 @@ func pgFormatTimestamp(t time.Time, fmtStr string, arena *ByteArena) (string, er
 				if fmtStr[i] == '\\' && i+1 < len(fmtStr) {
 					i++
 				}
-				if err := checkGrow(1); err != nil {
-					return "", err
+				if err := appendByte(fmtStr[i]); err != nil {
+					return 0, err
 				}
-				out = append(out, fmtStr[i])
 				i++
 			}
 			if i < len(fmtStr) && fmtStr[i] == '"' {
@@ -1656,7 +1723,7 @@ func pgFormatTimestamp(t time.Time, fmtStr string, arena *ByteArena) (string, er
 			err = appendIntPad(isoW, 2, fm)
 			i += 2
 		case hasPrefixFold(rest, "IDDD"):
-			return "", fmt.Errorf("to_char: unsupported date/time format pattern in %q", fmtStr)
+			return 0, fmt.Errorf("to_char: unsupported date/time format pattern in %q", fmtStr)
 		case hasPrefixFold(rest, "YYYY"):
 			err = appendIntPad(t.Year(), 4, fm)
 			i += 4
@@ -1747,7 +1814,7 @@ func pgFormatTimestamp(t time.Time, fmtStr string, arena *ByteArena) (string, er
 			err = appendIntPad(t.Minute(), 2, fm)
 			i += 2
 		case hasPrefixFold(rest, "SSSS"):
-			return "", fmt.Errorf("to_char: unsupported date/time format pattern in %q", fmtStr)
+			return 0, fmt.Errorf("to_char: unsupported date/time format pattern in %q", fmtStr)
 		case hasPrefixFold(rest, "SS"):
 			err = appendIntPad(t.Second(), 2, fm)
 			i += 2
@@ -1798,7 +1865,7 @@ func pgFormatTimestamp(t time.Time, fmtStr string, arena *ByteArena) (string, er
 			}
 			i += 2
 		case hasPrefixFold(rest, "TZH") || hasPrefixFold(rest, "TZM"):
-			return "", fmt.Errorf("to_char: unsupported date/time format pattern in %q", fmtStr)
+			return 0, fmt.Errorf("to_char: unsupported date/time format pattern in %q", fmtStr)
 		case hasPrefixFold(rest, "TZ"):
 			zone, _ := t.Zone()
 			if zone == "" {
@@ -1829,7 +1896,10 @@ func pgFormatTimestamp(t time.Time, fmtStr string, arena *ByteArena) (string, er
 			hasPrefixFold(rest, "WW") || hasPrefixFold(rest, "CC") ||
 			hasPrefixFold(rest, "RM") || rest[0] == 'Q' || rest[0] == 'q' ||
 			rest[0] == 'J' || rest[0] == 'j':
-			return "", fmt.Errorf("to_char: unsupported date/time format pattern in %q", fmtStr)
+			return 0, fmt.Errorf("to_char: unsupported date/time format pattern in %q", fmtStr)
+		case rest[0] == 'W' || rest[0] == 'w':
+			err = appendIntPad(((t.Day()-1)/7)+1, 1, fm)
+			i++
 		case rest[0] == 'I' || rest[0] == 'i':
 			isoY, _ := t.ISOWeek()
 			err = appendIntPad(isoY%10, 1, fm)
@@ -1841,17 +1911,14 @@ func pgFormatTimestamp(t time.Time, fmtStr string, arena *ByteArena) (string, er
 			err = appendIntPad(t.Year()%10, 1, fm)
 			i++
 		default:
-			if err := checkGrow(1); err != nil {
-				return "", err
-			}
-			out = append(out, fmtStr[i])
+			err = appendByte(fmtStr[i])
 			i++
 		}
 		if err != nil {
-			return "", err
+			return 0, err
 		}
 	}
-	return string(out), nil
+	return outLen, nil
 }
 
 func hasPrefixFold(s, prefix string) bool {
@@ -2781,6 +2848,17 @@ func pgParseDateTime(s, fmtStr string) (time.Time, error) {
 				hasTZ = true
 			}
 			fi += 2
+		case rest[0] == 'W' || rest[0] == 'w':
+			v, err := readDigits(1, false)
+			if err != nil {
+				return time.Time{}, err
+			}
+			if v < 1 || v > 5 {
+				return time.Time{}, fmt.Errorf("date/time field value out of range: week of month %d", v)
+			}
+			day = (v-1)*7 + 1
+			hasGreg = true
+			fi++
 		case hasPrefixFold(rest, "B.C.") || hasPrefixFold(rest, "A.D.") ||
 			hasPrefixFold(rest, "BC") || hasPrefixFold(rest, "AD") ||
 			hasPrefixFold(rest, "SSSS") || hasPrefixFold(rest, "DAY") ||
@@ -3232,25 +3310,35 @@ func pgRegexpIsGreedy(pat string) bool {
 	if err != nil || ast == nil {
 		return true
 	}
-	greedy, decided := pgASTIsGreedy(ast)
+	greedy, decided := pgASTIsGreedy(ast, pat)
 	if !decided {
 		return true
 	}
 	return greedy
 }
 
-func pgASTIsGreedy(re *syntax.Regexp) (greedy bool, decided bool) {
+func pgASTIsGreedy(re *syntax.Regexp, origPat string) (greedy bool, decided bool) {
 	if re == nil {
 		return true, false
 	}
 	switch re.Op {
 	case syntax.OpAlternate:
 		return true, true
-	case syntax.OpStar, syntax.OpPlus, syntax.OpQuest, syntax.OpRepeat:
+	case syntax.OpStar, syntax.OpPlus, syntax.OpQuest:
+		return (re.Flags & syntax.NonGreedy) == 0, true
+	case syntax.OpRepeat:
+		// PostgreSQL 17 distinguishes exact {N} (inherits atom greediness, e.g. 'a{2}b+?'
+		// is non-greedy) from explicit range {N,N} (which is greedy).
+		if re.Min == re.Max && !strings.Contains(origPat, fmt.Sprintf("{%d,%d}", re.Min, re.Max)) {
+			if len(re.Sub) > 0 {
+				return pgASTIsGreedy(re.Sub[0], origPat)
+			}
+			return true, false
+		}
 		return (re.Flags & syntax.NonGreedy) == 0, true
 	case syntax.OpCapture, syntax.OpConcat:
 		for _, sub := range re.Sub {
-			if g, ok := pgASTIsGreedy(sub); ok {
+			if g, ok := pgASTIsGreedy(sub, origPat); ok {
 				return g, true
 			}
 		}
@@ -3298,16 +3386,16 @@ func pgASTNeedsSubmatchRefine(re *syntax.Regexp) bool {
 	return false
 }
 
-func buildPGPOSIXSubmatchPlan(pat string, numSub int, wholeGreedy bool) *pgPOSIXSubmatchPlan {
+func buildPGPOSIXSubmatchPlan(pat string, numSub int, wholeGreedy bool) (*pgPOSIXSubmatchPlan, error) {
 	if wholeGreedy && numSub <= 0 {
-		return nil
+		return nil, nil
 	}
 	ast, err := syntax.Parse(pat, syntax.Perl)
 	if err != nil || ast == nil {
-		return nil
+		return nil, nil
 	}
 	if wholeGreedy && !pgASTNeedsSubmatchRefine(ast) {
-		return nil
+		return nil, nil
 	}
 	capGreedy := make([]bool, numSub+1)
 	for i := range capGreedy {
@@ -3320,7 +3408,7 @@ func buildPGPOSIXSubmatchPlan(pat string, numSub int, wholeGreedy bool) *pgPOSIX
 				return
 			}
 			if n.Op == syntax.OpCapture && n.Cap >= 1 && n.Cap <= numSub {
-				g, decided := pgASTIsGreedy(n)
+				g, decided := pgASTIsGreedy(n, pat)
 				if decided {
 					capGreedy[n.Cap] = g
 				}
@@ -3333,17 +3421,19 @@ func buildPGPOSIXSubmatchPlan(pat string, numSub int, wholeGreedy bool) *pgPOSIX
 	}
 	prog, err := syntax.Compile(ast.Simplify())
 	if err != nil || prog == nil {
-		return nil
+		return nil, nil
 	}
 	// Bound compiled program state size so submatch refinement remains O(bounded).
+	// When refinement is required but exceeds the instruction budget, fail closed
+	// rather than silently returning Go's leftmost-first capture tie-breaks.
 	if len(prog.Inst) > 512 || (numSub > 0 && len(prog.Inst)*2*numSub > 8192) {
-		return nil
+		return nil, fmt.Errorf("%w: regular expression POSIX submatch refinement exceeds instruction budget (%d instructions)", ErrMemoryLimitExceeded, len(prog.Inst))
 	}
 	return &pgPOSIXSubmatchPlan{
 		prog:        prog,
 		capGreedy:   capGreedy,
 		wholeGreedy: wholeGreedy,
-	}
+	}, nil
 }
 
 func pgEmptyOpContextAt(s string, pos int) syntax.EmptyOp {
@@ -3468,20 +3558,21 @@ func newPGPOSIXSubmatchScratch(plan *pgPOSIXSubmatchPlan) *pgPOSIXSubmatchScratc
 //     (e.g. 'a+?(bb|b)' on 'abb' -> whole match 'ab', cap1 'b').
 //   - When numSub > 0, resolves captured subexpression boundaries using PostgreSQL's
 //     left-to-right per-subexpression greediness priority (e.g. '(a|ab)(b?)' on 'ab' -> ["ab",""]).
-func pgRefinePOSIXSubmatches(s string, m []int, plan *pgPOSIXSubmatchPlan, scratch *pgPOSIXSubmatchScratch) []int {
+func pgRefinePOSIXSubmatches(s string, m []int, plan *pgPOSIXSubmatchPlan, scratch *pgPOSIXSubmatchScratch) ([]int, error) {
 	if plan == nil || len(m) < 2 || m[0] < 0 || m[1] < m[0] || m[1] > len(s) {
-		return m
+		return m, nil
 	}
 	prog := plan.prog
 	numInst := len(prog.Inst)
 	numSub := len(plan.capGreedy) - 1
 	numSlots := 2 * numSub
 	if len(m) != 2*(numSub+1) {
-		return m
+		return m, nil
 	}
-	// Bound total simulation work to prevent CPU spikes on huge matches.
+	// Bound total simulation work to prevent CPU spikes on huge matches;
+	// fail closed rather than silently returning non-POSIX capture tie-breaks.
 	if int64(numInst)*int64(m[1]-m[0]+1) > 2_000_000 {
-		return m
+		return nil, fmt.Errorf("%w: regular expression POSIX submatch refinement exceeds work budget", ErrMemoryLimitExceeded)
 	}
 	if scratch == nil {
 		scratch = newPGPOSIXSubmatchScratch(plan)
@@ -3633,7 +3724,7 @@ func pgRefinePOSIXSubmatches(s string, m []int, plan *pgPOSIXSubmatchPlan, scrat
 		// is the exact shortest whole match across all alternatives and quantifiers.
 		if !plan.wholeGreedy {
 			if out, ok := extractMatch(pos); ok {
-				return out
+				return out, nil
 			}
 		}
 
@@ -3663,7 +3754,7 @@ func pgRefinePOSIXSubmatches(s string, m []int, plan *pgPOSIXSubmatchPlan, scrat
 		}
 		currList = currList[:0]
 		if len(nextList) == 0 {
-			return m
+			return m, nil
 		}
 		currHas, nextHas = nextHas, currHas
 		currCaps, nextCaps = nextCaps, currCaps
@@ -3677,9 +3768,9 @@ func pgRefinePOSIXSubmatches(s string, m []int, plan *pgPOSIXSubmatchPlan, scrat
 	}
 
 	if out, ok := extractMatch(pos); ok {
-		return out
+		return out, nil
 	}
-	return m
+	return m, nil
 }
 
 // compileCachedLongestRegexp compiles pat with PostgreSQL match selection:
@@ -3707,7 +3798,10 @@ func compileCachedLongestRegexp(pat string) (*regexp.Regexp, regexpMatchMode, *p
 		re.Longest()
 	}
 	mode := classifyRegexpMode(ownedPat)
-	plan := buildPGPOSIXSubmatchPlan(ownedPat, re.NumSubexp(), greedy)
+	plan, err := buildPGPOSIXSubmatchPlan(ownedPat, re.NumSubexp(), greedy)
+	if err != nil {
+		return nil, regexpModeAnchored, nil, err
+	}
 	pgLongestRegexpCache.mu.Lock()
 	if pgLongestRegexpCache.m == nil {
 		pgLongestRegexpCache.m = make(map[string]pgCachedRegexp, 32)
@@ -3967,10 +4061,21 @@ func (ce *CompiledExpr) evalRegexpMatches(tuple []Value, meta RowMeta, arena *By
 	}
 
 	numSub := re.NumSubexp()
-	buildMatchArray := func(loc []int, totalOut *int) (Value, error) {
+	// Bound capture-slot, POSIX refinement scratch, and match-index allocations
+	// before running FindAll* so patterns with many capture groups or large NFA
+	// programs cannot exhaust memory or bypass the arena's memory budget.
+	maxMatches, perMatchBytes, scratchBytes, err := pgRegexpMatchLimitDetail(numSub, plan, arena)
+	if err != nil {
+		return Value{}, fmt.Errorf("regexp_matches: %w", err)
+	}
+
+	buildMatchArray := func(loc []int, totalOut *int, maxCaptureBytes int64) (Value, error) {
 		if numSub == 0 {
 			sub := s[loc[0]:loc[1]]
-			if len(sub) > maxScalarStringBytes-*totalOut {
+			if int64(*totalOut)+int64(len(sub)) > maxCaptureBytes {
+				if arena != nil && arena.maxBytes > 0 && maxCaptureBytes < int64(maxScalarStringBytes) {
+					return Value{}, fmt.Errorf("%w: regexp_matches capture bytes exceed remaining memory budget", ErrMemoryLimitExceeded)
+				}
 				return Value{}, fmt.Errorf("regexp_matches result exceeds maximum length of %d bytes", maxScalarStringBytes)
 			}
 			*totalOut += len(sub)
@@ -3988,7 +4093,10 @@ func (ce *CompiledExpr) evalRegexpMatches(tuple []Value, meta RowMeta, arena *By
 				continue
 			}
 			sub := s[lo:hi]
-			if len(sub) > maxScalarStringBytes-*totalOut {
+			if int64(*totalOut)+int64(len(sub)) > maxCaptureBytes {
+				if arena != nil && arena.maxBytes > 0 && maxCaptureBytes < int64(maxScalarStringBytes) {
+					return Value{}, fmt.Errorf("%w: regexp_matches capture bytes exceed remaining memory budget", ErrMemoryLimitExceeded)
+				}
 				return Value{}, fmt.Errorf("regexp_matches result exceeds maximum length of %d bytes", maxScalarStringBytes)
 			}
 			*totalOut += len(sub)
@@ -4001,12 +4109,18 @@ func (ce *CompiledExpr) evalRegexpMatches(tuple []Value, meta RowMeta, arena *By
 		return ArrayValue(elems), nil
 	}
 
-	// Bound capture-slot, POSIX refinement scratch, and match-index allocations
-	// before running FindAll* so patterns with many capture groups or large NFA
-	// programs cannot exhaust memory or bypass the arena's memory budget.
-	maxMatches, err := pgRegexpMatchLimit(numSub, plan, arena)
-	if err != nil {
-		return Value{}, fmt.Errorf("regexp_matches: %w", err)
+	captureBudgetFor := func(matchCount int) int64 {
+		capMax := int64(maxScalarStringBytes)
+		if arena != nil && arena.maxBytes > 0 {
+			rem := arena.maxBytes - arena.UsedBytes() - scratchBytes - int64(matchCount)*perMatchBytes
+			if rem < 0 {
+				rem = 0
+			}
+			if rem < capMax {
+				capMax = rem
+			}
+		}
+		return capMax
 	}
 
 	totalOut := 0
@@ -4016,9 +4130,12 @@ func (ce *CompiledExpr) evalRegexpMatches(tuple []Value, meta RowMeta, arena *By
 			return NullValue(), nil
 		}
 		if plan != nil {
-			loc = pgRefinePOSIXSubmatches(s, loc, plan, nil)
+			loc, err = pgRefinePOSIXSubmatches(s, loc, plan, nil)
+			if err != nil {
+				return Value{}, err
+			}
 		}
-		return buildMatchArray(loc, &totalOut)
+		return buildMatchArray(loc, &totalOut, captureBudgetFor(1))
 	}
 
 	// Global match: iterate using PostgreSQL's strict match stepper so adjacent
@@ -4034,9 +4151,10 @@ func (ce *CompiledExpr) evalRegexpMatches(tuple []Value, meta RowMeta, arena *By
 	if len(allLocs) > maxMatches {
 		return Value{}, fmt.Errorf("%w: regexp_matches match/capture allocation exceeds memory budget (limit %d matches for %d capture groups)", ErrMemoryLimitExceeded, maxMatches, numSub)
 	}
+	maxCaptureBytes := captureBudgetFor(len(allLocs))
 	matches := make([]Value, len(allLocs))
 	for i, loc := range allLocs {
-		mVal, err := buildMatchArray(loc, &totalOut)
+		mVal, err := buildMatchArray(loc, &totalOut, maxCaptureBytes)
 		if err != nil {
 			return Value{}, err
 		}
@@ -4193,7 +4311,11 @@ func pgFindAllRegexpMatches(s, fullPat string, re *regexp.Regexp, plan *pgPOSIXS
 			if refineScratch == nil {
 				refineScratch = newPGPOSIXSubmatchScratch(plan)
 			}
-			m = pgRefinePOSIXSubmatches(s, m, plan, refineScratch)
+			var rErr error
+			m, rErr = pgRefinePOSIXSubmatches(s, m, plan, refineScratch)
+			if rErr != nil {
+				return nil, rErr
+			}
 		}
 		results = append(results, m)
 		if m[1] > m[0] {
@@ -4248,6 +4370,11 @@ func (r *pgCountingRuneReader) ReadRune() (rune, int, error) {
 }
 
 func pgRegexpMatchLimit(numSub int, plan *pgPOSIXSubmatchPlan, arena *ByteArena) (int, error) {
+	maxMatches, _, _, err := pgRegexpMatchLimitDetail(numSub, plan, arena)
+	return maxMatches, err
+}
+
+func pgRegexpMatchLimitDetail(numSub int, plan *pgPOSIXSubmatchPlan, arena *ByteArena) (int, int64, int64, error) {
 	slotsPerMatch := numSub
 	if slotsPerMatch < 1 {
 		slotsPerMatch = 1
@@ -4266,16 +4393,16 @@ func pgRegexpMatchLimit(numSub int, plan *pgPOSIXSubmatchPlan, arena *ByteArena)
 		}
 	}
 	if budgetBytes < scratchBytes+perMatchBytes {
-		return 0, fmt.Errorf("%w: regex capture/refinement allocation (%d bytes scratch + %d bytes/match) exceeds remaining memory budget (%d bytes)", ErrMemoryLimitExceeded, scratchBytes, perMatchBytes, budgetBytes)
+		return 0, perMatchBytes, scratchBytes, fmt.Errorf("%w: regex capture/refinement allocation (%d bytes scratch + %d bytes/match) exceeds remaining memory budget (%d bytes)", ErrMemoryLimitExceeded, scratchBytes, perMatchBytes, budgetBytes)
 	}
 	maxMatches := (budgetBytes - scratchBytes) / perMatchBytes
 	if maxMatches > maxRegexpMatchesCount {
 		maxMatches = maxRegexpMatchesCount
 	}
 	if maxMatches < 1 {
-		return 0, fmt.Errorf("%w: regex capture allocation exceeds memory budget", ErrMemoryLimitExceeded)
+		return 0, perMatchBytes, scratchBytes, fmt.Errorf("%w: regex capture allocation exceeds memory budget", ErrMemoryLimitExceeded)
 	}
-	return int(maxMatches), nil
+	return int(maxMatches), perMatchBytes, scratchBytes, nil
 }
 
 func (ce *CompiledExpr) evalRegexpInstr(tuple []Value, meta RowMeta, arena *ByteArena, semantics NullSemantics) (Value, error) {
@@ -4639,6 +4766,9 @@ func parseJSONBArgNode(v Value, budget *jsonbMemBudget, depth int) (jsonbNode, e
 		keyPos := make(map[string]int)
 		for i := 0; i+1 < len(v.Elems); i += 2 {
 			k := v.Elems[i].AsString()
+			if strings.IndexByte(k, 0) >= 0 || !utf8.ValidString(k) {
+				return jsonbNode{}, fmt.Errorf("invalid input syntax for type jsonb")
+			}
 			vv, err := parseJSONBArgNode(v.Elems[i+1], budget, depth+1)
 			if err != nil {
 				return jsonbNode{}, err
@@ -4662,6 +4792,9 @@ func parseJSONBArgNode(v Value, budget *jsonbMemBudget, depth int) (jsonbNode, e
 		if depth > 0 {
 			// Inside an already-native KindObject/KindArray container, string/bytes
 			// children are native string values, not serialized JSON text.
+			if bytes.IndexByte(v.Bytes, 0) >= 0 || !utf8.Valid(v.Bytes) {
+				return jsonbNode{}, fmt.Errorf("invalid input syntax for type jsonb")
+			}
 			if err := budget.charge(int64(len(v.Bytes))); err != nil {
 				return jsonbNode{}, err
 			}
@@ -5090,26 +5223,47 @@ func parsePGTextArrayPath(v Value, arena *ByteArena, budget *jsonbMemBudget) ([]
 		}
 		if inner[i] == '"' {
 			i++
-			var elem []byte
+			start := i
+			hasEsc := false
+			decLen := 0
 			closed := false
 			for i < len(inner) {
 				if inner[i] == '\\' && i+1 < len(inner) {
-					elem = append(elem, inner[i+1])
+					hasEsc = true
+					decLen++
 					i += 2
 					continue
 				}
 				if inner[i] == '"' {
-					i++
 					closed = true
 					break
 				}
-				elem = append(elem, inner[i])
+				decLen++
 				i++
 			}
 			if !closed {
 				return nil, fmt.Errorf("malformed array literal: unterminated quote")
 			}
-			out = append(out, string(elem))
+			end := i
+			i++ // consume closing quote
+			if !hasEsc {
+				out = append(out, inner[start:end])
+			} else {
+				if err := budget.charge(int64(decLen)); err != nil {
+					return nil, err
+				}
+				elem := make([]byte, 0, decLen)
+				for j := start; j < end; {
+					if inner[j] == '\\' && j+1 < end {
+						elem = append(elem, inner[j+1])
+						j += 2
+						continue
+					}
+					elem = append(elem, inner[j])
+					j++
+				}
+				out = append(out, string(elem))
+			}
 			for i < len(inner) && isPGArrayWhitespace(inner[i]) {
 				i++
 			}
@@ -5148,7 +5302,7 @@ func parsePGTextArrayPath(v Value, arena *ByteArena, budget *jsonbMemBudget) ([]
 				}
 				c := inner[i]
 				elem = append(elem, c)
-				if c != ' ' && c != '\t' {
+				if !isPGArrayWhitespace(c) {
 					lastNonSpace = len(elem)
 				}
 				i++

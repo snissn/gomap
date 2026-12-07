@@ -2398,7 +2398,7 @@ func (c *connHandler) buildSelectSchemaScopeWith(s *tdbsql.SelectStmt, mapSchema
 		primaryOIDs:  lookupOIDs(s.From.Name),
 	}
 	if s.From.TableFunc != nil {
-		if scope.primaryTable == "" {
+		if scope.primaryTable == "" && scope.primaryAlias == "" {
 			scope.primaryTable = strings.ToLower(s.From.TableFunc.Name)
 		}
 		scope.primaryOIDs = colDescOIDMap(describeTableFuncCols(s.From.TableFunc, s.From.Alias, s.From.ColumnAliases))
@@ -2413,7 +2413,7 @@ func (c *connHandler) buildSelectSchemaScopeWith(s *tdbsql.SelectStmt, mapSchema
 		scope.joinTable = s.Join.Table
 		scope.joinAlias = s.Join.Alias
 		if s.Join.TableFunc != nil {
-			if scope.joinTable == "" {
+			if scope.joinTable == "" && scope.joinAlias == "" {
 				scope.joinTable = strings.ToLower(s.Join.TableFunc.Name)
 			}
 			scope.joinOIDs = colDescOIDMap(describeTableFuncCols(s.Join.TableFunc, s.Join.Alias, s.Join.ColumnAliases))
@@ -2433,7 +2433,7 @@ func (c *connHandler) buildSelectSchemaScopeWith(s *tdbsql.SelectStmt, mapSchema
 			alias: ej.Alias,
 		}
 		if ej.TableFunc != nil {
-			if entry.table == "" {
+			if entry.table == "" && entry.alias == "" {
 				entry.table = strings.ToLower(ej.TableFunc.Name)
 			}
 			entry.oids = colDescOIDMap(describeTableFuncCols(ej.TableFunc, ej.Alias, ej.ColumnAliases))
@@ -2476,7 +2476,6 @@ func (s *selectSchemaScope) lookupIdentOID(id *tdbsql.IdentExpr) uint32 {
 			if oid, ok := s.joinOIDs[col]; ok {
 				return oid
 			}
-			return 0
 		}
 		if oid, ok := s.primaryOIDs[col]; ok {
 			return oid
@@ -2713,9 +2712,40 @@ func (c *connHandler) describeSelectASTWithContext(ast tdbsql.Stmt, paramOIDs []
 		cols := make([]colDesc, 0, len(s.Select))
 		for i, item := range s.Select {
 			if item.Star {
+				var qual string
+				if id, ok := item.Expr.(*tdbsql.IdentExpr); ok && len(id.Parts) > 0 {
+					qual = strings.ToLower(id.Parts[len(id.Parts)-1])
+				}
+				matchesQual := func(alias, name string) bool {
+					if qual == "" {
+						return true
+					}
+					if alias != "" {
+						return strings.ToLower(alias) == qual
+					}
+					return name != "" && strings.ToLower(name) == qual
+				}
 				if s.From.TableFunc != nil {
-					cols = append(cols, describeTableFuncCols(s.From.TableFunc, s.From.Alias, s.From.ColumnAliases)...)
-					cols = c.appendExtendedJoinAndUnnestStarCols(cols, s, paramOIDs, ctes, seenViews)
+					tfName := strings.ToLower(s.From.TableFunc.Name)
+					if matchesQual(s.From.Alias, tfName) {
+						cols = append(cols, describeTableFuncCols(s.From.TableFunc, s.From.Alias, s.From.ColumnAliases)...)
+					}
+					if qual == "" {
+						cols = c.appendExtendedJoinAndUnnestStarCols(cols, s, paramOIDs, ctes, seenViews)
+					} else {
+						for _, j := range append([]*tdbsql.JoinClause{s.Join}, s.ExtraJoins...) {
+							if j == nil {
+								continue
+							}
+							jName := j.Table
+							if jName == "" && j.TableFunc != nil {
+								jName = strings.ToLower(j.TableFunc.Name)
+							}
+							if matchesQual(j.Alias, jName) {
+								cols = append(cols, c.describeJoinStarCols(j, paramOIDs, ctes, seenViews)...)
+							}
+						}
+					}
 					continue
 				}
 				if s.From.Subquery != nil {

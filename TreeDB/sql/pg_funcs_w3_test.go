@@ -936,8 +936,9 @@ func TestPGWave3_CodexRound7Regressions(t *testing.T) {
 	db := tdbsql.OpenDB(mgr)
 	defer func() { _ = db.Close() }()
 
-	// 1. P1: Bound JSON container allocations against ByteArena budget (#4820851264).
-	arrJSON := "[" + strings.Repeat("0,", 10000) + "0]"
+	// 1. P1: Bound JSON container allocations against ByteArena budget (#4820851264, #4827639363).
+	// Raw JSON is ~203 bytes (< 1 KiB), so failure specifically exercises decoded jsonbNode budgeting.
+	arrJSON := "[" + strings.Repeat("0,", 100) + "0]"
 	arena := query.NewByteArena(1024)
 	ce, err := query.CompileExpr(
 		query.Call("JSONB_SET",
@@ -952,12 +953,28 @@ func TestPGWave3_CodexRound7Regressions(t *testing.T) {
 		t.Fatalf("CompileExpr err: %v", err)
 	}
 	if _, err := ce.Eval(nil, query.RowMeta{}, arena, query.NullSemanticsSQL); !errors.Is(err, query.ErrMemoryLimitExceeded) {
-		t.Fatalf("expected ErrMemoryLimitExceeded for 10001-element JSON array under 1KB ByteArena, got %v", err)
+		t.Fatalf("expected ErrMemoryLimitExceeded for 101-element JSON array under 1KB ByteArena, got %v", err)
 	}
-	// Also test pre-parsed KindArray modification copy against 1KB ByteArena.
-	elems := make([]query.Value, 100)
+	// Also test pre-parsed KindArray modification copy against 1KB ByteArena:
+	// 8 null elements decode within 1 KiB (empty path "{}" succeeds), while "{0}" exceeds 1 KiB on mutation copy.
+	elems := make([]query.Value, 8)
 	for i := range elems {
-		elems[i] = query.Int64Value(int64(i))
+		elems[i] = query.NullValue()
+	}
+	ce2OK, err := query.CompileExpr(
+		query.Call("JSONB_SET",
+			query.Lit(query.ArrayValue(elems)),
+			query.Lit(query.StringValue("{}")),
+			query.Lit(query.Int64Value(99)),
+		),
+		nil,
+		nil,
+	)
+	if err != nil {
+		t.Fatalf("CompileExpr KindArray ok err: %v", err)
+	}
+	if _, err := ce2OK.Eval(nil, query.RowMeta{}, query.NewByteArena(1024), query.NullSemanticsSQL); err != nil {
+		t.Fatalf("expected 8-element KindArray decode with empty path to fit in 1KB ByteArena, got %v", err)
 	}
 	ce2, err := query.CompileExpr(
 		query.Call("JSONB_SET",
@@ -972,7 +989,7 @@ func TestPGWave3_CodexRound7Regressions(t *testing.T) {
 		t.Fatalf("CompileExpr KindArray err: %v", err)
 	}
 	if _, err := ce2.Eval(nil, query.RowMeta{}, query.NewByteArena(1024), query.NullSemanticsSQL); !errors.Is(err, query.ErrMemoryLimitExceeded) {
-		t.Fatalf("expected ErrMemoryLimitExceeded for KindArray copy under 1KB ByteArena, got %v", err)
+		t.Fatalf("expected ErrMemoryLimitExceeded for KindArray mutation copy under 1KB ByteArena, got %v", err)
 	}
 
 	// 2. P2: Preserve line context when retrying after a rejected boundary match (#4820851275).
@@ -2710,5 +2727,135 @@ func TestPGWave3_CodexRound40Regressions(t *testing.T) {
 		if err := db.QueryRow(`SELECT x FROM generate_series(20, 20) o(x) WHERE EXISTS (WITH c AS (SELECT 10 AS x, 20 AS z) SELECT 1 FROM (SELECT * FROM c) d(a) WHERE x = z)`).Scan(&x); err != nil || x != 20 {
 			t.Fatalf("iter %d: ordered CTE alias correlation = (%d, %v), want (20, nil)", iter, x, err)
 		}
+	}
+}
+
+func TestPGWave3_CodexRound41Regressions(t *testing.T) {
+	mgr, cleanup := openTestManager(t)
+	defer cleanup()
+	db := tdbsql.OpenDB(mgr)
+	defer func() { _ = db.Close() }()
+
+	// 1. Codex #4827632754: reject timezone offset minutes >= 60 in ±HH:MM form.
+	var valid bool
+	if err := db.QueryRow(`SELECT pg_input_is_valid('2024-01-01T00:00:00+01:60', 'timestamptz')`).Scan(&valid); err != nil || valid {
+		t.Fatalf("pg_input_is_valid(+01:60) = (%v, %v), want (false, nil)", valid, err)
+	}
+	if err := db.QueryRow(`SELECT pg_input_is_valid('2024-01-01T00:00:00+01:59', 'timestamptz')`).Scan(&valid); err != nil || !valid {
+		t.Fatalf("pg_input_is_valid(+01:59) = (%v, %v), want (true, nil)", valid, err)
+	}
+
+	// 2. Codex #4827632765: week-of-month pattern W in to_char and to_date.
+	var s string
+	if err := db.QueryRow(`SELECT to_char(to_timestamp('2024-01-08 00:00:00', 'YYYY-MM-DD HH24:MI:SS'), 'W')`).Scan(&s); err != nil || s != "2" {
+		t.Fatalf("to_char(2024-01-08, 'W') = (%q, %v), want ('2', nil)", s, err)
+	}
+	if err := db.QueryRow(`SELECT to_date('2024-01-2', 'YYYY-MM-W')`).Scan(&s); err != nil || s != "2024-01-08" {
+		t.Fatalf("to_date('2024-01-2', 'YYYY-MM-W') = (%q, %v), want ('2024-01-08', nil)", s, err)
+	}
+
+	// 3. CodeRabbit #4827639190: reject multiple type modifiers on varchar/char.
+	var badAny any
+	if err := db.QueryRow(`SELECT pg_input_is_valid('a', 'varchar(1,2)')`).Scan(&badAny); err == nil {
+		t.Fatalf("expected error for varchar(1,2), got %v", badAny)
+	}
+	if err := db.QueryRow(`SELECT pg_input_is_valid('a', 'char(1,2)')`).Scan(&badAny); err == nil {
+		t.Fatalf("expected error for char(1,2), got %v", badAny)
+	}
+
+	// 4. CodeRabbit #4827639238: format('%*s', ...) rejects floats and accepts integer strings.
+	if err := db.QueryRow(`SELECT format('%*s', 4.5, 'a')`).Scan(&badAny); err == nil {
+		t.Fatalf("expected error for format('%%*s', 4.5, 'a'), got %v", badAny)
+	}
+	if err := db.QueryRow(`SELECT format('%*s', '4', 'a')`).Scan(&s); err != nil || s != "   a" {
+		t.Fatalf("format('%%*s', '4', 'a') = (%q, %v), want ('   a', nil)", s, err)
+	}
+
+	// 5. CodeRabbit #4827639249: to_char supports extended >4-digit years produced by to_timestamp.
+	if err := db.QueryRow(`SELECT to_char(to_timestamp(9224318015999), 'YYYY-MM-DD')`).Scan(&s); err != nil || s != "294276-12-31" {
+		t.Fatalf("to_char(to_timestamp(9224318015999), 'YYYY-MM-DD') = (%q, %v), want ('294276-12-31', nil)", s, err)
+	}
+
+	// 6. CodeRabbit #4827639281: exact {N} quantifier inherits atom greediness, while {N,N} stays greedy.
+	if err := db.QueryRow(`SELECT regexp_matches('aabbb', 'a{2}b+?')`).Scan(&s); err != nil || s != `["aab"]` {
+		t.Fatalf("regexp_matches('aabbb', 'a{2}b+?') = (%q, %v), want ('[\"aab\"]', nil)", s, err)
+	}
+	if err := db.QueryRow(`SELECT regexp_matches('aabbb', 'a{2,2}b+?')`).Scan(&s); err != nil || s != `["aabbb"]` {
+		t.Fatalf("regexp_matches('aabbb', 'a{2,2}b+?') = (%q, %v), want ('[\"aabbb\"]', nil)", s, err)
+	}
+
+	// 7. CodeRabbit #4827639290: fail closed on over-budget POSIX submatch refinement.
+	if err := db.QueryRow(`SELECT regexp_matches('ab' || repeat('x', 520), '(a|ab)(b?)x{255}x{255}x{10}')`).Scan(&badAny); err == nil {
+		t.Fatalf("expected error for over-budget POSIX refinement, got %v", badAny)
+	}
+
+	// 8. CodeRabbit #4827639303: regexp_matches accounts for scratch + per-match overhead in arena budget.
+	ceRegex, err := query.CompileExpr(
+		query.Call("REGEXP_MATCHES",
+			query.Lit(query.StringValue(strings.Repeat("x", 900))),
+			query.Lit(query.StringValue("x+")),
+		),
+		nil,
+		nil,
+	)
+	if err != nil {
+		t.Fatalf("CompileExpr regexp_matches err: %v", err)
+	}
+	if _, err := ceRegex.Eval(nil, query.RowMeta{}, query.NewByteArena(1024), query.NullSemanticsSQL); !errors.Is(err, query.ErrMemoryLimitExceeded) {
+		t.Fatalf("expected ErrMemoryLimitExceeded for 900B match + overhead under 1KB ByteArena, got %v", err)
+	}
+
+	// 9. CodeRabbit #4827639313: native JSONB objects/arrays reject NUL bytes and invalid UTF-8.
+	ceNul, err := query.CompileExpr(
+		query.Call("JSONB_SET",
+			query.Lit(query.ObjectValue([]query.Value{query.StringValue("k\x00"), query.Int64Value(1)})),
+			query.Lit(query.StringValue("{a}")),
+			query.Lit(query.Int64Value(2)),
+		),
+		nil,
+		nil,
+	)
+	if err != nil {
+		t.Fatalf("CompileExpr jsonb NUL key err: %v", err)
+	}
+	if _, err := ceNul.Eval(nil, query.RowMeta{}, query.NewByteArena(64*1024), query.NullSemanticsSQL); err == nil {
+		t.Fatalf("expected error for NUL byte in native JSONB object key")
+	}
+	ceUTF8, err := query.CompileExpr(
+		query.Call("JSONB_SET",
+			query.Lit(query.ArrayValue([]query.Value{query.StringValue("\xff")})),
+			query.Lit(query.StringValue("{0}")),
+			query.Lit(query.Int64Value(2)),
+		),
+		nil,
+		nil,
+	)
+	if err != nil {
+		t.Fatalf("CompileExpr jsonb invalid UTF-8 err: %v", err)
+	}
+	if _, err := ceUTF8.Eval(nil, query.RowMeta{}, query.NewByteArena(64*1024), query.NullSemanticsSQL); err == nil {
+		t.Fatalf("expected error for invalid UTF-8 in native JSONB string value")
+	}
+
+	// 10. CodeRabbit #4827639343: unquoted PG array elements trim trailing newline/tab/CR.
+	if err := db.QueryRow("SELECT jsonb_set('{\"a\":1}', '{a\n}', '2')").Scan(&s); err != nil || s != `{"a":2}` {
+		t.Fatalf("jsonb_set with trailing newline in path = (%q, %v), want ('{\"a\":2}', nil)", s, err)
+	}
+
+	// 11. CodeRabbit #4827639382: reject non-literal column reference inside ARRAY[...] subscript in generate_series.
+	if err := db.QueryRow(`SELECT * FROM generate_series(1, (ARRAY[missing_col])[1])`).Scan(&badAny); err == nil {
+		t.Fatalf("expected error for non-literal ARRAY[missing_col][1] in generate_series, got %v", badAny)
+	}
+
+	// 12. CodeRabbit #4827639408: explicit _id column in row table does not duplicate _id in positional alias.
+	if _, err := db.Exec(`CREATE TABLE r41_explicit_id (_id TEXT, a INT)`); err != nil {
+		t.Fatalf("CREATE TABLE r41_explicit_id err: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO r41_explicit_id (_id, a) VALUES ('k1', 10)`); err != nil {
+		t.Fatalf("INSERT r41_explicit_id err: %v", err)
+	}
+	var gotA int64
+	if err := db.QueryRow(`SELECT a FROM generate_series(20, 20) o(a) WHERE EXISTS (SELECT 1 FROM (SELECT * FROM r41_explicit_id) d(k, b) WHERE a = 20)`).Scan(&gotA); err != nil || gotA != 20 {
+		t.Fatalf("explicit _id table alias correlation = (%d, %v), want (20, nil)", gotA, err)
 	}
 }

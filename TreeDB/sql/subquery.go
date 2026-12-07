@@ -1120,6 +1120,15 @@ func exprHasIdent(e Expr) bool {
 			}
 		}
 		return false
+	case *ArrayExpr:
+		for _, elem := range n.Elements {
+			if exprHasIdent(elem) {
+				return true
+			}
+		}
+		return false
+	case *SubscriptExpr:
+		return exprHasIdent(n.Target) || exprHasIdent(n.Index)
 	default:
 		return false
 	}
@@ -2211,8 +2220,17 @@ func collectOrderedTableRefColumnsSeen(ref TableRef, mgr *collections.Collection
 		if col, err := mgr.OpenCollection(ref.Name); err == nil {
 			meta := col.Meta()
 			if rs := meta.Options.RowSchema; rs != nil {
+				hasID := false
+				for _, c := range rs.Columns {
+					if c.Name == "_id" {
+						hasID = true
+						break
+					}
+				}
 				cols := make([]string, 0, len(rs.Columns)+1)
-				cols = append(cols, "_id")
+				if !hasID {
+					cols = append(cols, "_id")
+				}
 				for _, c := range rs.Columns {
 					cols = append(cols, c.Name)
 				}

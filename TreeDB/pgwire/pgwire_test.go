@@ -3680,4 +3680,60 @@ func TestPGWire_TableFuncExtendedProtocolDescribe(t *testing.T) {
 	}
 	expectCommandComplete(t, c, "SELECT 3")
 	expectReady(t, c, 'I')
+
+	// 6. Round 41: default qualifier on unaliased generate_series, alias-vs-column lookup, and qualified star AST describe.
+	for _, tc := range []struct {
+		stmtName string
+		query    string
+		wantCol  string
+		wantRows int
+	}{
+		{"gs_unaliased_qual", "SELECT generate_series.generate_series FROM generate_series(1, 2) CROSS JOIN generate_series(3, 4) AS b(y)", "generate_series", 4},
+		{"gs_alias_col_shadow", "SELECT b FROM generate_series(1, 2) AS a(b) CROSS JOIN generate_series(10, 11) AS b(y)", "b", 4},
+	} {
+		c.writeParse(tc.stmtName, tc.query, nil)
+		c.writeDescribe('S', tc.stmtName)
+		c.writeBind("", tc.stmtName, nil, nil, nil)
+		c.writeExecute("", 0)
+		c.writeSync()
+		expectMsg(t, c, respParseComplete)
+		expectMsg(t, c, respParamDescription)
+		typ, payload, err = c.readMsg()
+		if err != nil || typ != respRowDescription {
+			t.Fatalf("%s: expected RowDescription, got %q err=%v", tc.stmtName, typ, err)
+		}
+		cols = parseRowDescription(payload)
+		if len(cols) != 1 || cols[0].Name != tc.wantCol || cols[0].OID != OIDInt8 {
+			t.Fatalf("%s RowDescription = %+v, want [{Name:%s OID:%d}]", tc.stmtName, cols, tc.wantCol, OIDInt8)
+		}
+		expectMsg(t, c, respBindComplete)
+		for i := 0; i < tc.wantRows; i++ {
+			typ, _, err = c.readMsg()
+			if err != nil || typ != respDataRow {
+				t.Fatalf("%s row %d: expected DataRow, got %q err=%v", tc.stmtName, i, typ, err)
+			}
+		}
+		expectCommandComplete(t, c, fmt.Sprintf("SELECT %d", tc.wantRows))
+		expectReady(t, c, 'I')
+	}
+
+	// Verify qualified star AST (SELECT a.*) only expands the matching table-func source.
+	qualStarStmt := &tdbsql.SelectStmt{
+		Select: []tdbsql.SelectItem{{Star: true, Expr: &tdbsql.IdentExpr{Parts: []string{"a"}}}},
+		From: tdbsql.TableRef{
+			TableFunc:     &tdbsql.TableFunc{Name: "generate_series"},
+			Alias:         "a",
+			ColumnAliases: []string{"x"},
+		},
+		Join: &tdbsql.JoinClause{
+			TableFunc:     &tdbsql.TableFunc{Name: "generate_series"},
+			Alias:         "b",
+			ColumnAliases: []string{"y"},
+		},
+	}
+	ch := &connHandler{srv: env.srv}
+	qualCols := ch.describeSelectASTWithContext(qualStarStmt, nil, false, nil, nil)
+	if len(qualCols) != 1 || qualCols[0].Name != "x" || qualCols[0].OID != OIDInt8 {
+		t.Fatalf("qualified star describe = %+v, want [{Name:x OID:%d}]", qualCols, OIDInt8)
+	}
 }

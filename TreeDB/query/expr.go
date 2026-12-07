@@ -5708,10 +5708,56 @@ func parseTimestampValue(v Value) (time.Time, bool) {
 				return t, true
 			}
 		}
+		if t, ok := parseExtendedYearTimestamp(s); ok {
+			return t, true
+		}
 		return time.Time{}, false
 	default:
 		return time.Time{}, false
 	}
+}
+
+// parseExtendedYearTimestamp parses ISO-like timestamps with >4-digit years
+// (e.g. "294276-12-31 23:59:59") or negative/BC years (e.g. "-4713-11-24 00:00:00")
+// emitted by formatPGTimestampValue.
+func parseExtendedYearTimestamp(s string) (time.Time, bool) {
+	neg := false
+	rest := s
+	if strings.HasPrefix(rest, "-") {
+		neg = true
+		rest = rest[1:]
+	}
+	dash := strings.IndexByte(rest, '-')
+	if dash < 1 || dash > 7 {
+		return time.Time{}, false
+	}
+	year, err := strconv.Atoi(rest[:dash])
+	if err != nil {
+		return time.Time{}, false
+	}
+	if neg {
+		year = -year
+	}
+	// Substitute a 4-digit leap/non-leap year matching year's leapness to reuse Go's layouts.
+	refYear := "2001"
+	if (year%4 == 0 && year%100 != 0) || year%400 == 0 {
+		refYear = "2000"
+	}
+	norm := refYear + rest[dash:]
+	for _, layout := range [...]string{
+		time.RFC3339Nano,
+		time.RFC3339,
+		"2006-01-02 15:04:05.999999999",
+		"2006-01-02 15:04:05",
+		"2006-01-02T15:04:05.999999999",
+		"2006-01-02T15:04:05",
+		"2006-01-02",
+	} {
+		if t, err := time.Parse(layout, norm); err == nil {
+			return time.Date(year, t.Month(), t.Day(), t.Hour(), t.Minute(), t.Second(), t.Nanosecond(), t.Location()), true
+		}
+	}
+	return time.Time{}, false
 }
 
 func allocDateTruncBuf(arena *ByteArena) ([]byte, error) {
