@@ -589,3 +589,30 @@ func TestDMLUpdateReturningPreflightAppliesIncrement(t *testing.T) {
 		t.Fatalf("got %q, want %q", out, "xbc")
 	}
 }
+
+func TestDMLUpdateReturningPreflightAppliesNestedJSON(t *testing.T) {
+	db, _, cleanup := openPGDDLTestDB(t)
+	defer cleanup()
+	ctx := context.Background()
+
+	if _, err := db.ExecContext(ctx, "CREATE TABLE sj (id INT PRIMARY KEY, j JSON) ENGINE = row"); err != nil {
+		t.Fatalf("CREATE TABLE sj: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO sj (id, j) VALUES (1, '{"nested":0}')`); err != nil {
+		t.Fatalf("INSERT sj: %v", err)
+	}
+	// Updating j.nested = 1 selects the invalid regex branch '[' in RETURNING;
+	// preflight must catch this and abort BEFORE mutating j.nested.
+	if _, err := db.QueryContext(ctx,
+		"UPDATE sj SET j.nested = 1 WHERE id = 1 RETURNING REGEXP_REPLACE('abc', CASE WHEN j.nested = 1 THEN '[' ELSE 'a' END, 'x')",
+	); err == nil {
+		t.Fatalf("expected invalid-regex error from RETURNING on updated j.nested=1")
+	}
+	var nested int64
+	if err := db.QueryRowContext(ctx, "SELECT j.nested FROM sj WHERE id = 1").Scan(&nested); err != nil {
+		t.Fatalf("SELECT j.nested: %v", err)
+	}
+	if nested != 0 {
+		t.Fatalf("j.nested was mutated to %d despite preflight RETURNING error (want 0)", nested)
+	}
+}

@@ -6,6 +6,7 @@ import (
 	"database/sql/driver"
 	"encoding/json"
 	"fmt"
+	"strings"
 
 	"github.com/snissn/gomap/TreeDB/collections"
 	"github.com/snissn/gomap/TreeDB/query"
@@ -746,6 +747,63 @@ func buildReturningMemTableFromRawDocs(
 	return tbl, nil
 }
 
+func applyUpdateOpToQueryValue(cur query.Value, op compiledUpdateOp) query.Value {
+	switch op.Kind {
+	case updateOpSet:
+		if op.IsVec {
+			elems := make([]query.Value, len(op.Vec))
+			for i, f := range op.Vec {
+				elems[i] = query.Float64Value(float64(f))
+			}
+			return query.ArrayValue(elems)
+		}
+		return op.Val
+	case updateOpInc:
+		return applyUpdateIncToQueryValue(cur, op)
+	case updateOpUnset:
+		return query.NullValue()
+	default:
+		return cur
+	}
+}
+
+func applyNestedUpdateOpToQueryValue(cur query.Value, parts []string, op compiledUpdateOp) query.Value {
+	if len(parts) == 0 {
+		return applyUpdateOpToQueryValue(cur, op)
+	}
+	if cur.Kind == query.KindBytes && len(cur.Bytes) > 0 {
+		dec := json.NewDecoder(bytes.NewReader(cur.Bytes))
+		dec.UseNumber()
+		if decoded, err := decodeOrderedJSONValue(dec); err == nil {
+			cur = decoded
+		}
+	}
+	key := parts[0]
+	var elems []query.Value
+	if cur.Kind == query.KindObject {
+		elems = make([]query.Value, len(cur.Elems))
+		copy(elems, cur.Elems)
+	} else if op.Kind != updateOpSet {
+		return cur
+	}
+	for i := 0; i+1 < len(elems); i += 2 {
+		if elems[i].AsString() == key {
+			if len(parts) == 1 && op.Kind == updateOpUnset {
+				elems = append(elems[:i], elems[i+2:]...)
+				return query.ObjectValue(elems)
+			}
+			elems[i+1] = applyNestedUpdateOpToQueryValue(elems[i+1], parts[1:], op)
+			return query.ObjectValue(elems)
+		}
+	}
+	if op.Kind == updateOpSet {
+		child := applyNestedUpdateOpToQueryValue(query.NullValue(), parts[1:], op)
+		elems = append(elems, query.StringValue(key), child)
+		return query.ObjectValue(elems)
+	}
+	return cur
+}
+
 func applyUpdateIncToQueryValue(cur query.Value, op compiledUpdateOp) query.Value {
 	if cur.IsNullOrMissing() {
 		return cur
@@ -823,26 +881,19 @@ func preflightUpdateReturningBudget(
 	if err != nil {
 		return err
 	}
-	// Apply SET/INC/UNSET updates to staged rows so post-update values (and any
-	// enlarged sizes or branch changes) are reflected in preflight projection and budget.
+	// Apply SET/INC/UNSET updates (both top-level and nested JSON/object paths)
+	// to staged rows so post-update values, sizes, and branch choices are
+	// reflected in preflight projection and budget before committing.
 	for _, row := range pre.rows {
 		for _, op := range ops {
 			if slot, ok := pre.colIndex[op.Path]; ok && slot >= 0 && slot < len(row) {
-				switch op.Kind {
-				case updateOpSet:
-					if op.IsVec {
-						elems := make([]query.Value, len(op.Vec))
-						for i, f := range op.Vec {
-							elems[i] = query.Float64Value(float64(f))
-						}
-						row[slot] = query.ArrayValue(elems)
-					} else {
-						row[slot] = op.Val
-					}
-				case updateOpInc:
-					row[slot] = applyUpdateIncToQueryValue(row[slot], op)
-				case updateOpUnset:
-					row[slot] = query.NullValue()
+				row[slot] = applyUpdateOpToQueryValue(row[slot], op)
+				continue
+			}
+			if dot := strings.IndexByte(op.Path, '.'); dot > 0 && dot+1 < len(op.Path) {
+				rootCol := op.Path[:dot]
+				if slot, ok := pre.colIndex[rootCol]; ok && slot >= 0 && slot < len(row) {
+					row[slot] = applyNestedUpdateOpToQueryValue(row[slot], strings.Split(op.Path[dot+1:], "."), op)
 				}
 			}
 		}
