@@ -466,4 +466,30 @@ func TestL2SquaredSQ4AsymmetricFloat32Batch4FastLaneConsistency(t *testing.T) {
 			t.Fatalf("lane %d got=%v want single=%v (all=%v)", lane, got, single, batch)
 		}
 	}
+
+	// Self-query with large negative min and small positive coordinates must
+	// reconstruct (min + scale*code) before subtracting query on all architectures.
+	vec2 := make([]float32, dims)
+	vec2[0] = -1e8
+	for i := 1; i < dims; i++ {
+		vec2[i] = 1
+	}
+	code2 := make([]byte, SQ4PackedBytes(dims))
+	m2, s2 := Float32ToSQ4Asymmetric(code2, vec2)
+	want2 := L2SquaredSQ4AsymmetricFloat32(code2, dims, float64(m2), float64(s2), vec2)
+	gotSingle2 := L2SquaredSQ4AsymmetricFloat32Fast(code2, dims, float64(m2), float64(s2), vec2)
+	if math.Abs(gotSingle2-want2) > math.Max(1e-3*math.Abs(want2), 1e-3) {
+		t.Fatalf("self-query single=%v want=%v", gotSingle2, want2)
+	}
+	gotBatch2 := L2SquaredSQ4AsymmetricFloat32Batch4Fast(
+		code2, code2, code2, code2, dims,
+		float64(m2), float64(m2), float64(m2), float64(m2),
+		float64(s2), float64(s2), float64(s2), float64(s2),
+		vec2,
+	)
+	for lane, got := range gotBatch2 {
+		if got != gotSingle2 {
+			t.Fatalf("self-query lane %d got=%v want single=%v", lane, got, gotSingle2)
+		}
+	}
 }
