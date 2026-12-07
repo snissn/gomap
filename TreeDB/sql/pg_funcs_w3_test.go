@@ -919,3 +919,70 @@ func TestPGWave3_CodexRound6Regressions(t *testing.T) {
 		t.Fatalf("to_date('2024-02-03', 'FXYYYY-MM-DD') = (%q, %v), want 2024-02-03", dtOut, err)
 	}
 }
+
+func TestPGWave3_CodexRound7Regressions(t *testing.T) {
+	mgr, cleanup := openTestManager(t)
+	defer cleanup()
+	db := tdbsql.OpenDB(mgr)
+	defer func() { _ = db.Close() }()
+
+	// 1. P1: Bound JSON container allocations against ByteArena budget (#4820851264).
+	arrJSON := "[" + strings.Repeat("0,", 10000) + "0]"
+	arena := query.NewByteArena(1024)
+	ce, err := query.CompileExpr(
+		query.Call("JSONB_SET",
+			query.Lit(query.StringValue(arrJSON)),
+			query.Lit(query.StringValue("{0}")),
+			query.Lit(query.StringValue("1")),
+		),
+		nil,
+		nil,
+	)
+	if err != nil {
+		t.Fatalf("CompileExpr err: %v", err)
+	}
+	if _, err := ce.Eval(nil, query.RowMeta{}, arena, query.NullSemanticsSQL); !errors.Is(err, query.ErrMemoryLimitExceeded) {
+		t.Fatalf("expected ErrMemoryLimitExceeded for 10001-element JSON array under 1KB ByteArena, got %v", err)
+	}
+	// Also test pre-parsed KindArray modification copy against 1KB ByteArena.
+	elems := make([]query.Value, 100)
+	for i := range elems {
+		elems[i] = query.Int64Value(int64(i))
+	}
+	ce2, err := query.CompileExpr(
+		query.Call("JSONB_SET",
+			query.Lit(query.ArrayValue(elems)),
+			query.Lit(query.StringValue("{0}")),
+			query.Lit(query.Int64Value(99)),
+		),
+		nil,
+		nil,
+	)
+	if err != nil {
+		t.Fatalf("CompileExpr KindArray err: %v", err)
+	}
+	if _, err := ce2.Eval(nil, query.RowMeta{}, query.NewByteArena(1024), query.NullSemanticsSQL); !errors.Is(err, query.ErrMemoryLimitExceeded) {
+		t.Fatalf("expected ErrMemoryLimitExceeded for KindArray copy under 1KB ByteArena, got %v", err)
+	}
+
+	// 2. P2: Preserve line context when retrying after a rejected boundary match (#4820851275).
+	instrCases := []struct {
+		sql  string
+		arg  string
+		want int64
+	}{
+		{`SELECT regexp_instr($1, '^.', 2, 1, 0, 'n')`, "abc", 0},
+		{`SELECT regexp_instr($1, '^.', 2, 1, 0, 'n')`, "ab\nc", 4},
+		{`SELECT regexp_instr($1, '^.', 2, 2, 0, 'n')`, "a\nb\nc", 5},
+		{`SELECT regexp_instr($1, '^.', 3, 1, 0, 'n')`, "a\nb", 3},
+	}
+	for _, tc := range instrCases {
+		var got int64
+		if err := db.QueryRow(tc.sql, tc.arg).Scan(&got); err != nil {
+			t.Fatalf("%s (%q): err: %v", tc.sql, tc.arg, err)
+		}
+		if got != tc.want {
+			t.Fatalf("%s (%q): got %d, want %d", tc.sql, tc.arg, got, tc.want)
+		}
+	}
+}

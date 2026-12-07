@@ -2968,30 +2968,63 @@ func (ce *CompiledExpr) evalRegexpInstr(tuple []Value, meta RowMeta, arena *Byte
 			}
 			loc = allLocs[nOcc-1]
 		} else {
-			// Preserve exact previous-rune context for OpBeginLine / \b / \B at startByte.
-			prevRune, _ := utf8.DecodeLastRuneInString(s[:startByte])
-			baseOffset = startByte
-			sub := s[startByte:]
-			allLocs := reSuffix.FindAllStringSubmatchIndex(sub, int(nOcc))
-			if len(allLocs) > 0 && allLocs[0][0] == 0 {
-				// Verify whether the byte-0 match on s[startByte:] is genuine given prevRune.
-				sentinel := " "
-				if prevRune == '\n' {
-					sentinel = "\n"
-				} else if isASCIIWordRune(prevRune) {
-					sentinel = "a"
+			// Preserve exact previous-rune context for OpBeginLine / \b / \B across
+			// all candidate positions >= startByte without letting earlier matches
+			// consume eligible matches or introducing artificial line/word beginnings.
+			curStart := startByte
+			var seen int64
+			for curStart <= len(s) {
+				sub := s[curStart:]
+				m := reSuffix.FindStringSubmatchIndex(sub)
+				if m == nil {
+					return Int64Value(0), nil
 				}
-				probe := sentinel + sub
-				probeLocs := reSuffix.FindAllStringSubmatchIndex(probe, 2)
-				validAtZero := false
-				for _, pm := range probeLocs {
-					if pm[0] == 1 {
-						validAtZero = true
-						break
+				if m[0] == 0 {
+					prevRune, _ := utf8.DecodeLastRuneInString(s[:curStart])
+					sentinel := " "
+					if prevRune == '\n' {
+						sentinel = "\n"
+					} else if isASCIIWordRune(prevRune) {
+						sentinel = "a"
+					}
+					probeEnd := m[1]
+					if probeEnd < len(sub) {
+						_, nextSz := utf8.DecodeRuneInString(sub[probeEnd:])
+						if nextSz <= 0 {
+							nextSz = 1
+						}
+						probeEnd += nextSz
+					}
+					probe := sentinel + sub[:probeEnd]
+					probeLocs := reSuffix.FindAllStringSubmatchIndex(probe, 2)
+					validAtZero := false
+					for _, pm := range probeLocs {
+						if pm[0] == 1 {
+							validAtZero = true
+							break
+						}
+					}
+					if !validAtZero {
+						if len(sub) == 0 {
+							return Int64Value(0), nil
+						}
+						_, firstSz := utf8.DecodeRuneInString(sub)
+						if firstSz <= 0 {
+							firstSz = 1
+						}
+						curStart += firstSz
+						continue
 					}
 				}
-				if !validAtZero {
-					// Byte-0 match was a spurious boundary; search from the next rune.
+				seen++
+				if seen == nOcc {
+					baseOffset = curStart
+					loc = m
+					break
+				}
+				if m[1] > 0 {
+					curStart += m[1]
+				} else {
 					if len(sub) == 0 {
 						return Int64Value(0), nil
 					}
@@ -2999,14 +3032,12 @@ func (ce *CompiledExpr) evalRegexpInstr(tuple []Value, meta RowMeta, arena *Byte
 					if firstSz <= 0 {
 						firstSz = 1
 					}
-					baseOffset = startByte + firstSz
-					allLocs = reSuffix.FindAllStringSubmatchIndex(sub[firstSz:], int(nOcc))
+					curStart += firstSz
 				}
 			}
-			if int64(len(allLocs)) < nOcc {
+			if loc == nil {
 				return Int64Value(0), nil
 			}
-			loc = allLocs[nOcc-1]
 		}
 	}
 
@@ -3068,7 +3099,8 @@ func (ce *CompiledExpr) evalJsonbModify(tuple []Value, meta RowMeta, arena *Byte
 		return NullValue(), nil
 	}
 
-	target, err := parseJSONBArgValue(targetVal, arena)
+	budget := newJSONBMemBudget(arena)
+	target, err := parseJSONBArgValue(targetVal, arena, budget)
 	if err != nil {
 		return Value{}, fmt.Errorf("%s: %w", fnName, err)
 	}
@@ -3076,7 +3108,7 @@ func (ce *CompiledExpr) evalJsonbModify(tuple []Value, meta RowMeta, arena *Byte
 	if err != nil {
 		return Value{}, fmt.Errorf("%s: %w", fnName, err)
 	}
-	newVal, err := parseJSONBArgValue(newValRaw, arena)
+	newVal, err := parseJSONBArgValue(newValRaw, arena, budget)
 	if err != nil {
 		return Value{}, fmt.Errorf("%s: %w", fnName, err)
 	}
@@ -3087,11 +3119,40 @@ func (ce *CompiledExpr) evalJsonbModify(tuple []Value, meta RowMeta, arena *Byte
 		return Value{}, fmt.Errorf("%s: path depth %d exceeds maximum %d", fnName, len(path), maxJSONBPathDepth)
 	}
 
-	out := applyJSONBPathModify(target, path, newVal, isInsert, flagBool, 0)
+	out, err := applyJSONBPathModify(target, path, newVal, isInsert, flagBool, 0, budget)
+	if err != nil {
+		return Value{}, fmt.Errorf("%s: %w", fnName, err)
+	}
 	return out, nil
 }
 
-func parseJSONBArgValue(v Value, arena *ByteArena) (Value, error) {
+type jsonbMemBudget struct {
+	rem int64
+}
+
+func newJSONBMemBudget(arena *ByteArena) *jsonbMemBudget {
+	rem := int64(maxScalarStringBytes)
+	if arena != nil && arena.maxBytes > 0 {
+		arenaRem := arena.maxBytes - arena.UsedBytes()
+		if arenaRem < rem {
+			rem = arenaRem
+		}
+	}
+	return &jsonbMemBudget{rem: rem}
+}
+
+func (b *jsonbMemBudget) charge(n int64) error {
+	if b == nil {
+		return nil
+	}
+	if n < 0 || n > b.rem {
+		return fmt.Errorf("%w: jsonb allocation (%d bytes) exceeds remaining memory budget (%d bytes)", ErrMemoryLimitExceeded, n, b.rem)
+	}
+	b.rem -= n
+	return nil
+}
+
+func parseJSONBArgValue(v Value, arena *ByteArena, budget *jsonbMemBudget) (Value, error) {
 	switch v.Kind {
 	case KindObject, KindArray, KindBool, KindInt64, KindUint64, KindFloat64, KindNull:
 		return v, nil
@@ -3099,31 +3160,42 @@ func parseJSONBArgValue(v Value, arena *ByteArena) (Value, error) {
 		if len(v.Bytes) > maxScalarStringBytes {
 			return Value{}, fmt.Errorf("jsonb value length %d exceeds maximum %d bytes", len(v.Bytes), maxScalarStringBytes)
 		}
+		if budget != nil && int64(len(v.Bytes)) > budget.rem {
+			return Value{}, fmt.Errorf("%w: jsonb input length (%d bytes) exceeds remaining memory budget (%d bytes)", ErrMemoryLimitExceeded, len(v.Bytes), budget.rem)
+		}
 		dec := json.NewDecoder(bytes.NewReader(v.Bytes))
 		dec.UseNumber()
-		var raw any
-		if err := dec.Decode(&raw); err != nil {
-			return Value{}, fmt.Errorf("invalid input syntax for type json: %w", err)
+		val, err := decodeJSONBValueBounded(dec, arena, budget, 0)
+		if err != nil {
+			return Value{}, err
 		}
 		// Require EOF after the first JSON value (reject trailing values or malformed suffixes).
-		var extra any
-		if err := dec.Decode(&extra); err != io.EOF {
+		if _, err := dec.Token(); err != io.EOF {
 			if err == nil {
 				return Value{}, fmt.Errorf("invalid input syntax for type json: trailing data")
 			}
 			return Value{}, fmt.Errorf("invalid input syntax for type json: %w", err)
 		}
-		return jsonAnyToQueryValue(raw, arena, 0)
+		return val, nil
 	default:
 		return Value{}, fmt.Errorf("unsupported jsonb value kind %s", v.Kind)
 	}
 }
 
-func jsonAnyToQueryValue(raw any, arena *ByteArena, depth int) (Value, error) {
+func decodeJSONBValueBounded(dec *json.Decoder, arena *ByteArena, budget *jsonbMemBudget, depth int) (Value, error) {
 	if depth > maxJSONBDepth {
 		return Value{}, fmt.Errorf("json nesting depth exceeds maximum %d", maxJSONBDepth)
 	}
-	switch x := raw.(type) {
+	tok, err := dec.Token()
+	if err != nil {
+		return Value{}, fmt.Errorf("invalid input syntax for type json: %w", err)
+	}
+	return decodeJSONBTokenBounded(tok, dec, arena, budget, depth)
+}
+
+func decodeJSONBTokenBounded(tok json.Token, dec *json.Decoder, arena *ByteArena, budget *jsonbMemBudget, depth int) (Value, error) {
+	const valueSize = int64(unsafe.Sizeof(Value{}))
+	switch x := tok.(type) {
 	case nil:
 		return NullValue(), nil
 	case bool:
@@ -3140,37 +3212,73 @@ func jsonAnyToQueryValue(raw any, arena *ByteArena, depth int) (Value, error) {
 		}
 		f, err := strconv.ParseFloat(s, 64)
 		if err != nil {
-			return Value{}, err
+			return Value{}, fmt.Errorf("invalid input syntax for type json: %w", err)
 		}
 		return Float64Value(f), nil
 	case string:
+		if err := budget.charge(int64(len(x))); err != nil {
+			return Value{}, err
+		}
 		return scalarStringResult(x, arena)
-	case []any:
-		elems := make([]Value, len(x))
-		for i, e := range x {
-			ev, err := jsonAnyToQueryValue(e, arena, depth+1)
-			if err != nil {
-				return Value{}, err
+	case json.Delim:
+		switch x {
+		case '[':
+			if depth+1 > maxJSONBDepth {
+				return Value{}, fmt.Errorf("json nesting depth exceeds maximum %d", maxJSONBDepth)
 			}
-			elems[i] = ev
+			var elems []Value
+			for dec.More() {
+				if err := budget.charge(valueSize); err != nil {
+					return Value{}, err
+				}
+				ev, err := decodeJSONBValueBounded(dec, arena, budget, depth+1)
+				if err != nil {
+					return Value{}, err
+				}
+				elems = append(elems, ev)
+			}
+			endTok, err := dec.Token()
+			if err != nil || endTok != json.Delim(']') {
+				return Value{}, fmt.Errorf("invalid input syntax for type json: expected ']'")
+			}
+			return ArrayValue(elems), nil
+		case '{':
+			if depth+1 > maxJSONBDepth {
+				return Value{}, fmt.Errorf("json nesting depth exceeds maximum %d", maxJSONBDepth)
+			}
+			var elems []Value
+			for dec.More() {
+				keyTok, err := dec.Token()
+				if err != nil {
+					return Value{}, fmt.Errorf("invalid input syntax for type json: %w", err)
+				}
+				keyStr, ok := keyTok.(string)
+				if !ok {
+					return Value{}, fmt.Errorf("invalid input syntax for type json: expected string key")
+				}
+				if err := budget.charge(2*valueSize + int64(len(keyStr))); err != nil {
+					return Value{}, err
+				}
+				kv, err := scalarStringResult(keyStr, arena)
+				if err != nil {
+					return Value{}, err
+				}
+				vv, err := decodeJSONBValueBounded(dec, arena, budget, depth+1)
+				if err != nil {
+					return Value{}, err
+				}
+				elems = append(elems, kv, vv)
+			}
+			endTok, err := dec.Token()
+			if err != nil || endTok != json.Delim('}') {
+				return Value{}, fmt.Errorf("invalid input syntax for type json: expected '}'")
+			}
+			return ObjectValue(elems), nil
+		default:
+			return Value{}, fmt.Errorf("invalid input syntax for type json: unexpected delimiter %q", x)
 		}
-		return ArrayValue(elems), nil
-	case map[string]any:
-		elems := make([]Value, 0, len(x)*2)
-		for k, val := range x {
-			kv, err := scalarStringResult(k, arena)
-			if err != nil {
-				return Value{}, err
-			}
-			vv, err := jsonAnyToQueryValue(val, arena, depth+1)
-			if err != nil {
-				return Value{}, err
-			}
-			elems = append(elems, kv, vv)
-		}
-		return ObjectValue(elems), nil
 	default:
-		return Value{}, fmt.Errorf("unsupported json value %T", raw)
+		return Value{}, fmt.Errorf("unsupported json token %T", tok)
 	}
 }
 
@@ -3259,10 +3367,11 @@ func parsePGTextArrayPath(v Value, arena *ByteArena) ([]string, error) {
 	return out, nil
 }
 
-func applyJSONBPathModify(cur Value, path []string, newVal Value, isInsert, flagBool bool, depth int) Value {
+func applyJSONBPathModify(cur Value, path []string, newVal Value, isInsert, flagBool bool, depth int, budget *jsonbMemBudget) (Value, error) {
 	if len(path) == 0 || depth > maxJSONBDepth {
-		return cur
+		return cur, nil
 	}
+	const valueSize = int64(unsafe.Sizeof(Value{}))
 	seg := path[0]
 	isLast := len(path) == 1
 
@@ -3279,37 +3388,49 @@ func applyJSONBPathModify(cur Value, path []string, newVal Value, isInsert, flag
 			if foundIdx >= 0 {
 				if isInsert {
 					// jsonb_insert never overwrites an existing object key.
-					return cur
+					return cur, nil
+				}
+				if err := budget.charge(int64(len(cur.Elems)) * valueSize); err != nil {
+					return Value{}, err
 				}
 				cp := make([]Value, len(cur.Elems))
 				copy(cp, cur.Elems)
 				cp[foundIdx+1] = newVal
-				return ObjectValue(cp)
+				return ObjectValue(cp), nil
 			}
 			// Key not found.
 			if !isInsert && !flagBool {
 				// jsonb_set with create_missing=false does not add new keys.
-				return cur
+				return cur, nil
+			}
+			if err := budget.charge(int64(len(cur.Elems)+2)*valueSize + int64(len(seg))); err != nil {
+				return Value{}, err
 			}
 			cp := make([]Value, len(cur.Elems)+2)
 			copy(cp, cur.Elems)
 			cp[len(cur.Elems)] = StringValue(seg)
 			cp[len(cur.Elems)+1] = newVal
-			return ObjectValue(cp)
+			return ObjectValue(cp), nil
 		}
 		if foundIdx < 0 {
-			return cur
+			return cur, nil
 		}
-		updated := applyJSONBPathModify(cur.Elems[foundIdx+1], path[1:], newVal, isInsert, flagBool, depth+1)
+		updated, err := applyJSONBPathModify(cur.Elems[foundIdx+1], path[1:], newVal, isInsert, flagBool, depth+1, budget)
+		if err != nil {
+			return Value{}, err
+		}
+		if err := budget.charge(int64(len(cur.Elems)) * valueSize); err != nil {
+			return Value{}, err
+		}
 		cp := make([]Value, len(cur.Elems))
 		copy(cp, cur.Elems)
 		cp[foundIdx+1] = updated
-		return ObjectValue(cp)
+		return ObjectValue(cp), nil
 
 	case KindArray:
 		idx, err := strconv.Atoi(seg)
 		if err != nil {
-			return cur
+			return cur, nil
 		}
 		n := len(cur.Elems)
 		if isLast {
@@ -3333,11 +3454,14 @@ func applyJSONBPathModify(cur Value, path []string, newVal Value, isInsert, flag
 				if pos > n {
 					pos = n
 				}
+				if err := budget.charge(int64(n+1) * valueSize); err != nil {
+					return Value{}, err
+				}
 				cp := make([]Value, n+1)
 				copy(cp[:pos], cur.Elems[:pos])
 				cp[pos] = newVal
 				copy(cp[pos+1:], cur.Elems[pos:])
-				return ArrayValue(cp)
+				return ArrayValue(cp), nil
 			}
 			// jsonb_set on array.
 			origNeg := idx < 0
@@ -3346,41 +3470,53 @@ func applyJSONBPathModify(cur Value, path []string, newVal Value, isInsert, flag
 				resolved = n + resolved
 			}
 			if resolved >= 0 && resolved < n {
+				if err := budget.charge(int64(n) * valueSize); err != nil {
+					return Value{}, err
+				}
 				cp := make([]Value, n)
 				copy(cp, cur.Elems)
 				cp[resolved] = newVal
-				return ArrayValue(cp)
+				return ArrayValue(cp), nil
 			}
 			if !flagBool { // create_missing == false
-				return cur
+				return cur, nil
+			}
+			if err := budget.charge(int64(n+1) * valueSize); err != nil {
+				return Value{}, err
 			}
 			if origNeg && resolved < 0 {
 				// Negative index past start -> prepend.
 				cp := make([]Value, n+1)
 				cp[0] = newVal
 				copy(cp[1:], cur.Elems)
-				return ArrayValue(cp)
+				return ArrayValue(cp), nil
 			}
 			// Positive index >= n -> append.
 			cp := make([]Value, n+1)
 			copy(cp, cur.Elems)
 			cp[n] = newVal
-			return ArrayValue(cp)
+			return ArrayValue(cp), nil
 		}
 		resolved := idx
 		if resolved < 0 {
 			resolved = n + resolved
 		}
 		if resolved < 0 || resolved >= n {
-			return cur
+			return cur, nil
 		}
-		updated := applyJSONBPathModify(cur.Elems[resolved], path[1:], newVal, isInsert, flagBool, depth+1)
+		updated, err := applyJSONBPathModify(cur.Elems[resolved], path[1:], newVal, isInsert, flagBool, depth+1, budget)
+		if err != nil {
+			return Value{}, err
+		}
+		if err := budget.charge(int64(n) * valueSize); err != nil {
+			return Value{}, err
+		}
 		cp := make([]Value, n)
 		copy(cp, cur.Elems)
 		cp[resolved] = updated
-		return ArrayValue(cp)
+		return ArrayValue(cp), nil
 
 	default:
-		return cur
+		return cur, nil
 	}
 }
