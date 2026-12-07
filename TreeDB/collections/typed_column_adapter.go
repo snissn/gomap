@@ -371,9 +371,14 @@ var (
 	typedColumnBatchBoolSlabPools [len(typedColumnBatchBoolSlabSizes)]sync.Pool
 )
 
+const minPooledTypedColumnBatchSlabLen = 256
+
 func acquireTypedColumnBatchInt64Slab(needed int) ([]int64, *typedColumnInt64SlabHolder) {
 	if needed <= 0 {
 		return nil, nil
+	}
+	if needed < minPooledTypedColumnBatchSlabLen {
+		return make([]int64, needed), nil
 	}
 	for idx, size := range typedColumnBatchInt64SlabSizes {
 		if needed <= size {
@@ -407,6 +412,9 @@ func releaseTypedColumnBatchInt64Slab(holder *typedColumnInt64SlabHolder) {
 func acquireTypedColumnBatchBoolSlab(needed int) ([]bool, *typedColumnBoolSlabHolder) {
 	if needed <= 0 {
 		return nil, nil
+	}
+	if needed < minPooledTypedColumnBatchSlabLen {
+		return make([]bool, needed), nil
 	}
 	for idx, size := range typedColumnBatchBoolSlabSizes {
 		if needed <= size {

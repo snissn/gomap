@@ -346,14 +346,29 @@ func preparedTypedBatchBackingBytes(prepared *typedColumnAdapterPreparedBatch) i
 	owned := int64(cap(prepared.Columns))*int64(unsafe.Sizeof(typedColumnAdapterColumn{})) +
 		int64(cap(prepared.Options.Fields))*int64(unsafe.Sizeof(TypedStorageField{})) +
 		int64(cap(prepared.Options.SortKey))*int64(unsafe.Sizeof(ColumnSortKey{}))
+	var chargedInt64s int64
 	for _, values := range prepared.Batch.Columns {
+		chargedInt64s += int64(cap(values))
 		owned += int64(cap(values))*8 + mapEntryCharge
 	}
+	if prepared.pooledInt64Holder != nil {
+		if tail := int64(cap(prepared.pooledInt64Holder.buf)) - chargedInt64s; tail > 0 {
+			owned += tail * 8
+		}
+	}
+	var chargedBools int64
 	for _, values := range prepared.Batch.Nulls {
+		chargedBools += int64(cap(values))
 		owned += int64(cap(values)) + mapEntryCharge
 	}
 	for _, values := range prepared.Batch.Defaults {
+		chargedBools += int64(cap(values))
 		owned += int64(cap(values)) + mapEntryCharge
+	}
+	if prepared.pooledBoolHolder != nil {
+		if tail := int64(cap(prepared.pooledBoolHolder.buf)) - chargedBools; tail > 0 {
+			owned += tail
+		}
 	}
 	for _, column := range prepared.Columns {
 		owned += int64(len(column.Dictionary)+len(column.ReverseDictionary))*mapEntryCharge +

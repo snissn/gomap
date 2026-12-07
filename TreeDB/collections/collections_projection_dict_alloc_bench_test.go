@@ -308,6 +308,24 @@ func TestPooledProjectionDictBatchAndInternerReuseParity(t *testing.T) {
 			t.Fatalf("nulls %q cap=%d want %d", name, cap(nulls), len(rows))
 		}
 	}
+	if first.pooledInt64Holder == nil || first.pooledBoolHolder == nil {
+		t.Fatalf("expected pooled slab holders for 256-row batch")
+	}
+	backingWithHolders := preparedTypedBatchBackingBytes(first)
+	savedInt64Holder := first.pooledInt64Holder
+	savedBoolHolder := first.pooledBoolHolder
+	first.pooledInt64Holder = nil
+	first.pooledBoolHolder = nil
+	backingWithoutHolders := preparedTypedBatchBackingBytes(first)
+	first.pooledInt64Holder = savedInt64Holder
+	first.pooledBoolHolder = savedBoolHolder
+	wantTailBytes := int64(cap(savedInt64Holder.buf)-7*len(rows))*8 + int64(cap(savedBoolHolder.buf)-6*len(rows))
+	if wantTailBytes <= 0 {
+		t.Fatalf("expected positive pooled tail bytes, got %d", wantTailBytes)
+	}
+	if backingWithHolders-backingWithoutHolders != wantTailBytes {
+		t.Fatalf("preparedTypedBatchBackingBytes tail=%d want %d", backingWithHolders-backingWithoutHolders, wantTailBytes)
+	}
 	first.release()
 	first.release() // idempotent
 
