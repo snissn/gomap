@@ -966,7 +966,7 @@ func (c *Collection) publishColumnAssetRewriteManifestStateWithDurableClosure(st
 	identityRecord := encodeColumnManifestIdentityRecordArray(updatedIdentity)
 	ordered := []backenddb.StorageMaintenanceRootDeltaPublishInput{{
 		BaseRoot:                    state.baseRoot,
-		Iter:                        columnManifestRootRecordIteratorOwned(identityRecord, records),
+		Iter:                        columnManifestRootRecordIteratorOwnedWithDeletes(identityRecord, state.records, records),
 		StoragePolicy:               policy,
 		DurableResources:            durableResources,
 		DurableResourceRequirements: durableRequirements,
