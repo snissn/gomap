@@ -4813,7 +4813,14 @@ func parsePGTextArrayPath(v Value, arena *ByteArena, budget *jsonbMemBudget) ([]
 		return nil, fmt.Errorf("malformed array literal: %q", s)
 	}
 	inner := s[1 : len(s)-1]
-	if inner == "" {
+	allWS := true
+	for j := 0; j < len(inner); j++ {
+		if !isPGArrayWhitespace(inner[j]) {
+			allWS = false
+			break
+		}
+	}
+	if allWS {
 		return nil, nil
 	}
 	var out []string

@@ -3486,7 +3486,11 @@ func (ec *extendedExecCtx) resolveExistsSubquery(ex *ExistsExpr, outer *outerSco
 				ec.ctes[cte.Name] = mat
 			}
 		}
-		if sub.From.Subquery != nil {
+		if sub.From.TableFunc != nil {
+			if _, err := ec.evalTableFunc(sub.From.TableFunc, sub.From.Alias, sub.From.ColumnAliases, nil); err != nil {
+				return nil, err
+			}
+		} else if sub.From.Subquery != nil {
 			if _, err := ec.evalSelect(sub.From.Subquery, nil); err != nil {
 				return nil, err
 			}
@@ -3496,6 +3500,10 @@ func (ec *extendedExecCtx) resolveExistsSubquery(ex *ExistsExpr, outer *outerSco
 			}
 		}
 		validateJoinSource := func(j *JoinClause) error {
+			if j.TableFunc != nil {
+				_, err := ec.evalTableFunc(j.TableFunc, j.Alias, j.ColumnAliases, nil)
+				return err
+			}
 			if j.Subquery != nil {
 				_, err := ec.evalSelect(j.Subquery, outer)
 				return err

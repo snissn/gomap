@@ -2343,3 +2343,62 @@ func TestPGWave3_CodexRound34Regressions(t *testing.T) {
 		t.Fatalf("expected error for trailing comma in quoted path array, got %v", badOut)
 	}
 }
+
+func TestPGWave3_CodexRound35Regressions(t *testing.T) {
+	mgr, cleanup := openTestManager(t)
+	defer cleanup()
+	db := tdbsql.OpenDB(mgr)
+	defer func() { _ = db.Close() }()
+
+	// 1. Codex P2 #4826372500: whitespace-only JSONB path '{ }' is an empty path (leaves doc unchanged),
+	// whereas explicitly quoted '{""}' targets the empty-string key "".
+	var got string
+	if err := db.QueryRow(`SELECT jsonb_set('{"a":1}', '{ }', '2')`).Scan(&got); err != nil {
+		t.Fatalf("jsonb_set whitespace-only path err: %v", err)
+	}
+	if got != `{"a":1}` {
+		t.Fatalf("jsonb_set('{ }') = %q, want %q", got, `{"a":1}`)
+	}
+	if err := db.QueryRow(`SELECT jsonb_set('{"a":1}', '{""}', '2')`).Scan(&got); err != nil {
+		t.Fatalf("jsonb_set quoted empty-key path err: %v", err)
+	}
+	if got != `{"a":1,"":2}` {
+		t.Fatalf("jsonb_set('{\"\"}') = %q, want %q", got, `{"a":1,"":2}`)
+	}
+	if err := db.QueryRow(`SELECT jsonb_insert('{"a":1}', '{   }', '2')`).Scan(&got); err != nil {
+		t.Fatalf("jsonb_insert whitespace-only path err: %v", err)
+	}
+	if got != `{"a":1}` {
+		t.Fatalf("jsonb_insert('{   }') = %q, want %q", got, `{"a":1}`)
+	}
+
+	// 2. Codex P2 #4826372507: validate primary & joined TableFunc in aggregate EXISTS shortcut.
+	rows, err := db.Query(`SELECT a.x FROM generate_series(1, 3) a(x) WHERE EXISTS (SELECT count(*) FROM generate_series(1, 3) b(y) CROSS JOIN generate_series(1, 1) c(z) WHERE b.y = a.x) ORDER BY a.x`)
+	if err != nil {
+		t.Fatalf("correlated aggregate EXISTS with joined generate_series err: %v", err)
+	}
+	var xs []int64
+	for rows.Next() {
+		var x int64
+		if err := rows.Scan(&x); err != nil {
+			_ = rows.Close()
+			t.Fatalf("scan x: %v", err)
+		}
+		xs = append(xs, x)
+	}
+	_ = rows.Close()
+	if len(xs) != 3 || xs[0] != 1 || xs[1] != 2 || xs[2] != 3 {
+		t.Fatalf("correlated aggregate EXISTS rows = %v, want [1 2 3]", xs)
+	}
+
+	// Invalid zero-step generate_series in primary FROM or JOIN inside aggregate EXISTS must error.
+	for _, bad := range []string{
+		`SELECT a.x FROM generate_series(1, 3) a(x) WHERE EXISTS (SELECT count(*) FROM generate_series(1, 3, 0) b(y) WHERE b.y = a.x)`,
+		`SELECT a.x FROM generate_series(1, 3) a(x) WHERE EXISTS (SELECT count(*) FROM generate_series(1, 3) b(y) CROSS JOIN generate_series(1, 3, 0) c(z) WHERE b.y = a.x)`,
+	} {
+		if r, err := db.Query(bad); err == nil {
+			_ = r.Close()
+			t.Fatalf("%s: expected error for zero-step generate_series", bad)
+		}
+	}
+}
