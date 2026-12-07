@@ -2890,7 +2890,7 @@ func TestTwoPCCoordinatorAndParticipantAndReaperStats(t *testing.T) {
 		close(stopPoll)
 		wg.Wait()
 		_ = reaper.Close()
-		t.Fatalf("expected running reaper with SweepsTotal>=3, got %+v", st)
+		t.Fatalf("expected running reaper with SweepsTotal>=4, got %+v", st)
 	}
 
 	if err := reaper.Close(); err != nil {

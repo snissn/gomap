@@ -2284,6 +2284,11 @@ func (r *TwoPCRecoveryReaper) RunOnce(ctx context.Context) int {
 			stepCtx, cancel := context.WithTimeout(ctx, r.stepTimeout)
 			// Fence any late DecisionCommit by persisting DecisionAbort FIRST.
 			if err := r.store.RecordDecision(stepCtx, txnID, DecisionAbort, parts); err != nil {
+				if errors.Is(err, collections.ErrCommitAmbiguous) {
+					r.markOrphanTxn(txnID)
+				} else if existing, ok := r.store.LookupDecision(txnID); ok && existing.Decision == DecisionAbort {
+					r.markOrphanTxn(txnID)
+				}
 				if !errors.Is(err, ErrTwoPCConflictingDecision) {
 					recordErr(txnID, "", err)
 				}
@@ -2312,6 +2317,9 @@ func (r *TwoPCRecoveryReaper) RunOnce(ctx context.Context) int {
 		}
 	}
 
+	r.pruneOrphanTxns()
+
+	sweepEnd := r.now().UnixNano()
 	dur := time.Since(sweepStart).Nanoseconds()
 	if dur < 0 {
 		dur = 0
@@ -2321,7 +2329,7 @@ func (r *TwoPCRecoveryReaper) RunOnce(ctx context.Context) int {
 	r.resolvedTotal += uint64(resolved)
 	r.orphanAbortedTotal += orphanAborted
 	r.errorsTotal += sweepErrors
-	r.lastSweepUnixNano = r.now().UnixNano()
+	r.lastSweepUnixNano = sweepEnd
 	r.lastSweepDurationNanos = dur
 	if lastErr != "" {
 		r.lastError = lastErr
@@ -2350,6 +2358,35 @@ func (r *TwoPCRecoveryReaper) takeOrphanTxn(txnID string) bool {
 	return ok
 }
 
+func (r *TwoPCRecoveryReaper) pruneOrphanTxns() {
+	r.mu.Lock()
+	if len(r.orphanTxns) == 0 {
+		r.mu.Unlock()
+		return
+	}
+	ids := make([]string, 0, len(r.orphanTxns))
+	for id := range r.orphanTxns {
+		ids = append(ids, id)
+	}
+	r.mu.Unlock()
+
+	var prune []string
+	for _, id := range ids {
+		rec, exists := r.store.LookupDecision(id)
+		if !exists || rec.Resolved {
+			prune = append(prune, id)
+		}
+	}
+	if len(prune) == 0 {
+		return
+	}
+	r.mu.Lock()
+	for _, id := range prune {
+		delete(r.orphanTxns, id)
+	}
+	r.mu.Unlock()
+}
+
 // Close stops the background recovery loop and waits for it to exit cleanly.
 func (r *TwoPCRecoveryReaper) Close() error {
 	if r == nil {
@@ -2368,5 +2405,8 @@ func (r *TwoPCRecoveryReaper) Close() error {
 		cancel()
 	}
 	r.wg.Wait()
+	r.mu.Lock()
+	clear(r.orphanTxns)
+	r.mu.Unlock()
 	return nil
 }
