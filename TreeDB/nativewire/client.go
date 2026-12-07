@@ -43,6 +43,15 @@ type Client struct {
 	activeCompression             CompressionCodec
 	compressScratch               []byte
 	decompressScratch             []byte
+
+	closed              atomic.Bool
+	cancelWatchMu       sync.Mutex
+	cancelWatchDoneCh   <-chan struct{}
+	cancelWatchStop     func() bool
+	cancelWatchCallback chan struct{}
+	cancelWatchFired    atomic.Bool
+	lastConnDeadline    time.Time
+	hasLastConnDeadline bool
 }
 
 // requestNotSubmittedError marks failures before local handler dispatch or a
@@ -71,13 +80,15 @@ func (c *Client) Close() error {
 	if c == nil {
 		return nil
 	}
+	c.closed.Store(true)
+	var err error
 	if c.local != nil {
-		return c.local.close()
+		err = c.local.close()
+	} else if c.conn != nil {
+		err = c.conn.Close()
 	}
-	if c.conn == nil {
-		return nil
-	}
-	return c.conn.Close()
+	c.clearCancelWatch()
+	return err
 }
 
 // Hello performs the native-wire hello handshake.
@@ -272,14 +283,19 @@ func (c *Client) roundTripLockedStreamVersion(ctx context.Context, streamID uint
 		ctx = work.ctx
 	}
 	requestID := c.nextReq.Add(1)
-	if deadline, ok := ctxDeadline(ctx); ok {
-		_ = c.conn.SetDeadline(deadline)
+	if c.peerAdmission != nil {
+		if deadline, ok := ctxDeadline(ctx); ok {
+			_ = c.conn.SetDeadline(deadline)
+		}
+		stopCancel := c.interruptDeadlineOnContextCancel(ctx)
+		defer func() {
+			stopCancel()
+			_ = c.conn.SetDeadline(noDeadline)
+			c.hasLastConnDeadline = false
+		}()
+	} else if err := c.prepareWireContextLocked(ctx); err != nil {
+		return iwire.Header{}, nil, &requestNotSubmittedError{err}
 	}
-	stopCancel := c.interruptDeadlineOnContextCancel(ctx)
-	defer func() {
-		stopCancel()
-		_ = c.conn.SetDeadline(noDeadline)
-	}()
 	onWire := true
 	var err error
 	c.writeBody, err = writeFrameBuffered(c.conn, iwire.Header{
@@ -364,14 +380,19 @@ func (c *Client) roundTripLockedDiscardResponse(ctx context.Context, typ iwire.F
 		ctx = work.ctx
 	}
 	requestID := c.nextReq.Add(1)
-	if deadline, ok := ctxDeadline(ctx); ok {
-		_ = c.conn.SetDeadline(deadline)
+	if c.peerAdmission != nil {
+		if deadline, ok := ctxDeadline(ctx); ok {
+			_ = c.conn.SetDeadline(deadline)
+		}
+		stopCancel := c.interruptDeadlineOnContextCancel(ctx)
+		defer func() {
+			stopCancel()
+			_ = c.conn.SetDeadline(noDeadline)
+			c.hasLastConnDeadline = false
+		}()
+	} else if err := c.prepareWireContextLocked(ctx); err != nil {
+		return err
 	}
-	stopCancel := c.interruptDeadlineOnContextCancel(ctx)
-	defer func() {
-		stopCancel()
-		_ = c.conn.SetDeadline(noDeadline)
-	}()
 	onWire := true
 	var err error
 	c.writeBody, err = writeFrameBuffered(c.conn, iwire.Header{
@@ -424,6 +445,110 @@ func (c *Client) clearBorrowedResponseViews() {
 	} else {
 		c.denseResults = c.denseResults[:0]
 	}
+}
+
+func (c *Client) clearCancelWatch() {
+	if c == nil {
+		return
+	}
+	c.cancelWatchMu.Lock()
+	stop := c.cancelWatchStop
+	cbDone := c.cancelWatchCallback
+	c.cancelWatchDoneCh = nil
+	c.cancelWatchStop = nil
+	c.cancelWatchCallback = nil
+	c.cancelWatchMu.Unlock()
+	if stop != nil {
+		if !stop() {
+			<-cbDone
+		}
+	}
+}
+
+func (c *Client) prepareWireContextLocked(ctx context.Context) error {
+	if c == nil || c.conn == nil {
+		return io.ErrClosedPipe
+	}
+	var ctxDone <-chan struct{}
+	if ctx != nil {
+		ctxDone = ctx.Done()
+	}
+	deadline, ok := ctxDeadline(ctx)
+	if !ok {
+		deadline = noDeadline
+	}
+
+	c.cancelWatchMu.Lock()
+	fired := c.cancelWatchFired.Load()
+	needRebind := c.cancelWatchDoneCh != ctxDone || fired
+	if !needRebind {
+		// Fast path: watcher is already bound to this ctx and has not fired.
+		if !c.hasLastConnDeadline || !deadline.Equal(c.lastConnDeadline) {
+			if ctx != nil && ctx.Err() != nil {
+				c.cancelWatchMu.Unlock()
+				return ctx.Err()
+			}
+			_ = c.conn.SetDeadline(deadline)
+			c.lastConnDeadline = deadline
+			c.hasLastConnDeadline = true
+		}
+		c.cancelWatchMu.Unlock()
+		return nil
+	}
+
+	oldStop := c.cancelWatchStop
+	oldDone := c.cancelWatchCallback
+	c.cancelWatchDoneCh = nil
+	c.cancelWatchStop = nil
+	c.cancelWatchCallback = nil
+	c.cancelWatchMu.Unlock()
+
+	if oldStop != nil {
+		if !oldStop() {
+			<-oldDone
+		}
+	}
+
+	if ctx != nil && ctx.Err() != nil {
+		c.cancelWatchMu.Lock()
+		c.cancelWatchFired.Store(false)
+		c.hasLastConnDeadline = false
+		c.cancelWatchMu.Unlock()
+		return ctx.Err()
+	}
+
+	c.cancelWatchMu.Lock()
+	defer c.cancelWatchMu.Unlock()
+
+	c.cancelWatchFired.Store(false)
+	c.hasLastConnDeadline = false
+
+	if ctx != nil && ctx.Err() != nil {
+		return ctx.Err()
+	}
+
+	// Apply the normal deadline under cancelWatchMu BEFORE enabling the new
+	// cancellation callback so a concurrent cancellation can never have its
+	// immediate deadline overwritten.
+	_ = c.conn.SetDeadline(deadline)
+	c.lastConnDeadline = deadline
+	c.hasLastConnDeadline = true
+
+	if ctxDone != nil && !c.closed.Load() {
+		cbDone := make(chan struct{})
+		conn := c.conn
+		stop := context.AfterFunc(ctx, func() {
+			defer close(cbDone)
+			c.cancelWatchMu.Lock()
+			c.cancelWatchFired.Store(true)
+			_ = conn.SetDeadline(time.Now())
+			c.cancelWatchMu.Unlock()
+		})
+		c.cancelWatchDoneCh = ctxDone
+		c.cancelWatchStop = stop
+		c.cancelWatchCallback = cbDone
+	}
+	return nil
 }
 
 func (c *Client) interruptDeadlineOnContextCancel(ctx context.Context) func() {

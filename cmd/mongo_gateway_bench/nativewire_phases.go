@@ -87,16 +87,39 @@ func nativeWireFullCollectionName(cfg config) string {
 	return cfg.Database + "." + cfg.Collection
 }
 
-func runNativeWireConcurrentOpsWithStop(ctx context.Context, cfg config, target *benchTarget, workers, totalOps int, shouldStop func() bool, fn func(worker int, client *nativewire.Client, op int) error) error {
-	workers = effectiveConcurrentWorkers(workers, totalOps)
+func prewarmNativeWireClientPool(ctx context.Context, pool *nativeWireClientPool) error {
+	if pool == nil || len(pool.clients) == 0 {
+		return nil
+	}
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	errCh := make(chan error, len(pool.clients))
+	for _, client := range pool.clients {
+		wg.Add(1)
+		go func(c *nativewire.Client) {
+			defer wg.Done()
+			<-start
+			if err := c.Ping(ctx); err != nil {
+				errCh <- err
+			}
+		}(client)
+	}
+	close(start)
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func runNativeWireConcurrentOpsWithPool(ctx context.Context, clients []*nativewire.Client, totalOps int, shouldStop func() bool, fn func(worker int, client *nativewire.Client, op int) error) error {
+	workers := effectiveConcurrentWorkers(len(clients), totalOps)
 	if workers <= 0 {
 		return nil
 	}
-	pool, err := openNativeWireClientPool(ctx, cfg, target, workers, nativewire.CompressionNone)
-	if err != nil {
-		return err
-	}
-	defer pool.Close()
 
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -135,7 +158,7 @@ func runNativeWireConcurrentOpsWithStop(ctx context.Context, cfg config, target 
 					return
 				}
 			}
-		}(w, pool.clients[w])
+		}(w, clients[w])
 	}
 	wg.Wait()
 	if firstErr != nil {
@@ -148,11 +171,27 @@ func runNativeWirePingSweep(ctx context.Context, cfg config, target *benchTarget
 	if len(cfg.PingSweep) == 0 {
 		return nil, nil
 	}
+	maxPingClients := 0
+	for _, clients := range cfg.PingSweep {
+		w := effectiveConcurrentWorkers(clients, cfg.PingOps)
+		if w > maxPingClients {
+			maxPingClients = w
+		}
+	}
+	pool, err := openNativeWireClientPool(ctx, cfg, target, maxPingClients, nativewire.CompressionNone)
+	if err != nil {
+		return nil, err
+	}
+	defer pool.Close()
+	if err := prewarmNativeWireClientPool(ctx, pool); err != nil {
+		return nil, fmt.Errorf("prewarm nativewire pool for ping sweep: %w", err)
+	}
 	phases := make([]phaseResult, 0, len(cfg.PingSweep))
 	for _, clients := range cfg.PingSweep {
+		workers := effectiveConcurrentWorkers(clients, cfg.PingOps)
 		phaseName := fmt.Sprintf("concurrent_ping_c%d", clients)
 		phase, err := measureTreeDBProfiledPhase(target, profiler, phaseName, cfg.PingOps, func(sample func(time.Duration)) error {
-			return runNativeWireConcurrentOpsWithStop(ctx, cfg, target, clients, cfg.PingOps, nil, func(_ int, client *nativewire.Client, _ int) error {
+			return runNativeWireConcurrentOpsWithPool(ctx, pool.clients[:workers], cfg.PingOps, nil, func(_ int, client *nativewire.Client, _ int) error {
 				begin := time.Now()
 				err := client.Ping(ctx)
 				sample(time.Since(begin))
@@ -302,8 +341,17 @@ func runNativeWireCoreAndTier1Phases(ctx context.Context, cfg config, target *be
 				continue
 			}
 			phaseName := concurrentReadPhaseName(cfg, readKind, concurrentReaders)
+			readWorkers := effectiveConcurrentWorkers(concurrentReaders, cfg.ConcurrentReads)
+			readPool, err := openNativeWireClientPool(ctx, cfg, target, readWorkers, nativewire.CompressionNone)
+			if err != nil {
+				return err
+			}
+			if err := prewarmNativeWireClientPool(ctx, readPool); err != nil {
+				readPool.Close()
+				return fmt.Errorf("prewarm nativewire pool for %s: %w", phaseName, err)
+			}
 			p, err := measureTreeDBProfiledPhaseWithBudget(target, profiler, cfg, phaseName, cfg.ConcurrentReads, func(sample func(time.Duration), shouldStop func() bool) error {
-				return runNativeWireConcurrentOpsWithStop(ctx, cfg, target, concurrentReaders, cfg.ConcurrentReads, shouldStop, func(_ int, c *nativewire.Client, op int) error {
+				return runNativeWireConcurrentOpsWithPool(ctx, readPool.clients, cfg.ConcurrentReads, shouldStop, func(_ int, c *nativewire.Client, op int) error {
 					switch readKind {
 					case concurrentReadKindID:
 						ordinal := benchmarkDocumentOrdinal(op, 7, cfg.Documents)
@@ -336,6 +384,7 @@ func runNativeWireCoreAndTier1Phases(ctx context.Context, cfg config, target *be
 					}
 				})
 			})
+			readPool.Close()
 			if err != nil {
 				return err
 			}
@@ -347,8 +396,17 @@ func runNativeWireCoreAndTier1Phases(ctx context.Context, cfg config, target *be
 	for _, concurrentWriters := range concurrentWriterCounts(cfg) {
 		phaseName := fmt.Sprintf("concurrent_id_update_set_w%d", concurrentWriters)
 		concurrentUpdateCityValues := updatedCityValuesForUpdate()
+		writeWorkers := effectiveConcurrentWorkers(concurrentWriters, cfg.ConcurrentWrites)
+		writePool, err := openNativeWireClientPool(ctx, cfg, target, writeWorkers, nativewire.CompressionNone)
+		if err != nil {
+			return err
+		}
+		if err := prewarmNativeWireClientPool(ctx, writePool); err != nil {
+			writePool.Close()
+			return fmt.Errorf("prewarm nativewire pool for %s: %w", phaseName, err)
+		}
 		cWritePhase, err := measureTreeDBProfiledPhaseWithBudget(target, profiler, cfg, phaseName, cfg.ConcurrentWrites, func(sample func(time.Duration), shouldStop func() bool) error {
-			return runNativeWireConcurrentOpsWithStop(ctx, cfg, target, concurrentWriters, cfg.ConcurrentWrites, shouldStop, func(_ int, c *nativewire.Client, op int) error {
+			return runNativeWireConcurrentOpsWithPool(ctx, writePool.clients, cfg.ConcurrentWrites, shouldStop, func(_ int, c *nativewire.Client, op int) error {
 				ordinal := benchmarkDocumentOrdinal(op, 37, cfg.Documents)
 				id := nativeWireMongoPrimaryID(cfg.DocumentShape, ordinal)
 				mut := nativeWireSetUpdateMutation(concurrentUpdateOperation(op, concurrentWriters, cfg.ConcurrentWrites), ordinal, cfg.Documents, true, cfg.UpdateIndexedField, concurrentUpdateCityValues)
@@ -367,6 +425,7 @@ func runNativeWireCoreAndTier1Phases(ctx context.Context, cfg config, target *be
 				return nil
 			})
 		})
+		writePool.Close()
 		if err != nil {
 			return err
 		}
@@ -612,8 +671,17 @@ func runNativeWireConcurrentRangePhase(ctx context.Context, cfg config, target *
 			}
 		}()
 	}
+	poolWorkers := effectiveConcurrentWorkers(workers, ops)
+	pool, err := openNativeWireClientPool(ctx, cfg, target, poolWorkers, nativewire.CompressionNone)
+	if err != nil {
+		return phaseResult{}, err
+	}
+	defer pool.Close()
+	if err := prewarmNativeWireClientPool(ctx, pool); err != nil {
+		return phaseResult{}, fmt.Errorf("prewarm nativewire pool for %s: %w", phaseName, err)
+	}
 	return measureTreeDBProfiledPhaseWithBudget(target, profiler, cfg, phaseName, ops, func(sample func(time.Duration), shouldStop func() bool) error {
-		return runNativeWireConcurrentOpsWithStop(ctx, cfg, target, workers, ops, shouldStop, func(worker int, c *nativewire.Client, op int) error {
+		return runNativeWireConcurrentOpsWithPool(ctx, pool.clients, ops, shouldStop, func(worker int, c *nativewire.Client, op int) error {
 			minAge := rangeReadMinAge(op, cfg.Documents)
 			var mat *collections.StoredDocumentJSONMaterializer
 			if worker < len(mats) {
