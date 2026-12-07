@@ -1229,3 +1229,68 @@ func TestPGWave3_CodexRound12Regressions(t *testing.T) {
 		t.Fatalf("pg_input_is_valid('Infinity', 'numeric(10,2)') = (%v, %v), want false", valid, err)
 	}
 }
+
+func TestPGWave3_CodexRound13Regressions(t *testing.T) {
+	mgr, cleanup := openTestManager(t)
+	defer cleanup()
+	db := tdbsql.OpenDB(mgr)
+	defer func() { _ = db.Close() }()
+
+	// 1. Preserve exact JSON numbers (above uint64 / high-precision decimal / huge exponent)
+	// during jsonb_set and jsonb_insert path modifications (#4822749156).
+	jsonCases := []struct {
+		sql  string
+		want string
+	}{
+		{
+			`SELECT jsonb_set('{"id":18446744073709551617}', '{x}', '1')`,
+			`{"id":18446744073709551617,"x":1}`,
+		},
+		{
+			`SELECT jsonb_insert('{"id":18446744073709551617,"dec":0.100000000000000000000001,"big":1e500}', '{x}', '99999999999999999999999999999')`,
+			`{"id":18446744073709551617,"dec":0.100000000000000000000001,"big":1e500,"x":99999999999999999999999999999}`,
+		},
+		{
+			`SELECT jsonb_set('[18446744073709551617,2]', '{1}', '18446744073709551619')`,
+			`[18446744073709551617,18446744073709551619]`,
+		},
+	}
+	for _, tc := range jsonCases {
+		var got string
+		if err := db.QueryRow(tc.sql).Scan(&got); err != nil {
+			t.Fatalf("%s: err: %v", tc.sql, err)
+		}
+		if got != tc.want {
+			t.Fatalf("%s = %q, want %q", tc.sql, got, tc.want)
+		}
+	}
+
+	// 2. Apply PostgreSQL POSIX match selection to captured subexpressions (#4822749166).
+	var mGot string
+	if err := db.QueryRow(`SELECT regexp_matches('ab', '(a|ab)(b?)')`).Scan(&mGot); err != nil {
+		t.Fatalf("regexp_matches('ab', '(a|ab)(b?)') err: %v", err)
+	}
+	if mGot != `["ab",""]` {
+		t.Fatalf("regexp_matches('ab', '(a|ab)(b?)') = %q, want [\"ab\",\"\"]", mGot)
+	}
+	if err := db.QueryRow(`SELECT regexp_matches('ab', '(a|ab)(b?)', 'g')`).Scan(&mGot); err != nil {
+		t.Fatalf("regexp_matches('ab', '(a|ab)(b?)', 'g') err: %v", err)
+	}
+	if mGot != `[["ab",""]]` {
+		t.Fatalf("regexp_matches('ab', '(a|ab)(b?)', 'g') = %q, want [[\"ab\",\"\"]]", mGot)
+	}
+	var pos int64
+	if err := db.QueryRow(`SELECT regexp_instr('ab', '(a|ab)(b?)', 1, 1, 1, '', 1)`).Scan(&pos); err != nil {
+		t.Fatalf("regexp_instr('ab', '(a|ab)(b?)', 1, 1, 1, '', 1) err: %v", err)
+	}
+	if pos != 3 {
+		t.Fatalf("regexp_instr('ab', '(a|ab)(b?)', 1, 1, 1, '', 1) = %d, want 3", pos)
+	}
+	// Non-greedy first capture followed by greedy second capture with forced whole match.
+	if err := db.QueryRow(`SELECT regexp_matches('aaab', '(a+?)(a+)b')`).Scan(&mGot); err != nil {
+		t.Fatalf("regexp_matches('aaab', '(a+?)(a+)b') err: %v", err)
+	}
+	if mGot != `["a","aa"]` {
+		t.Fatalf("regexp_matches('aaab', '(a+?)(a+)b') = %q, want [\"a\",\"aa\"]", mGot)
+	}
+}
