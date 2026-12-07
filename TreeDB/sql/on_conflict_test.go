@@ -643,16 +643,16 @@ func TestSQL_OnConflictReturning_AutocommitAndTx_JSON(t *testing.T) {
 	if err != nil {
 		t.Fatalf("BeginTx txErr: %v", err)
 	}
-	if _, err := txErr.QueryContext(ctx, `INSERT INTO oc_json (_id, code, v) VALUES ('6', 'f', 60) ON CONFLICT (_id) DO UPDATE SET v = EXCLUDED.v RETURNING 1 / 0`); err == nil {
+	if _, err := txErr.QueryContext(ctx, `INSERT INTO oc_json (_id, code, v) VALUES ('6', 'f', 60) ON CONFLICT (_id) DO UPDATE SET v = EXCLUDED.v RETURNING CAST(code AS INT)`); err == nil {
 		_ = txErr.Rollback()
-		t.Fatalf("expected runtime error for RETURNING 1 / 0")
+		t.Fatalf("expected runtime error for RETURNING CAST(code AS INT)")
 	}
 	if err := txErr.Commit(); err != nil {
 		t.Fatalf("txErr Commit: %v", err)
 	}
 	var cnt6 int64
 	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM oc_json WHERE _id = '6'`).Scan(&cnt6); err != nil || cnt6 != 0 {
-		t.Fatalf("after failed RETURNING 1/0 row 6 count=%d err=%v, want 0", cnt6, err)
+		t.Fatalf("after failed RETURNING CAST(code AS INT) row 6 count=%d err=%v, want 0", cnt6, err)
 	}
 
 	// 8. INSERT ... SELECT ... ON CONFLICT ... RETURNING in autocommit and in tx.
