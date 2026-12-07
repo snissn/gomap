@@ -1339,4 +1339,21 @@ func TestCreateTableAsSelect(t *testing.T) {
 			t.Fatalf("bson_dst_nodata payload.bin = %T(%v), want []byte(deadbeef)", binVal, binVal)
 		}
 	})
+
+	t.Run("round26_mixed_bytea_branch_ctas_with_no_data", func(t *testing.T) {
+		if _, err := db.Exec(`CREATE TABLE mix_bytea_cp AS SELECT COALESCE('\xdeadbeef'::bytea, 'x') AS n WITH NO DATA`); err != nil {
+			t.Fatalf("CTAS COALESCE(bytea, text) WITH NO DATA: %v", err)
+		}
+		if _, err := db.Exec(`INSERT INTO mix_bytea_cp SELECT COALESCE('\xdeadbeef'::bytea, 'x')`); err != nil {
+			t.Fatalf("INSERT COALESCE(bytea, text): %v", err)
+		}
+		var got any
+		if err := db.QueryRow(`SELECT n FROM mix_bytea_cp`).Scan(&got); err != nil {
+			t.Fatalf("SELECT mix_bytea_cp: %v", err)
+		}
+		gotBytes, ok := got.([]byte)
+		if !ok || !bytes.Equal(gotBytes, []byte{0xde, 0xad, 0xbe, 0xef}) {
+			t.Fatalf("mix_bytea_cp n = %T(%v), want []byte(deadbeef)", got, got)
+		}
+	})
 }

@@ -2385,12 +2385,16 @@ func inferCTASExprType(
 func unifyCTASBranchTypes(types []string) string {
 	unified := ""
 	hasMixed := false
+	hasBytea := false
 	for _, t := range types {
 		if t == "" {
 			continue
 		}
 		if t == ctasTypeByteaArray {
 			return ctasTypeByteaArray
+		}
+		if t == "BYTEA" {
+			hasBytea = true
 		}
 		if t == ctasTypeMixed {
 			hasMixed = true
@@ -2405,6 +2409,9 @@ func unifyCTASBranchTypes(types []string) string {
 		}
 	}
 	if hasMixed {
+		if hasBytea {
+			return ctasTypeByteaArray
+		}
 		return ctasTypeMixed
 	}
 	return unified
