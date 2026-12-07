@@ -469,15 +469,29 @@ func virtualCatalogColumnDefs(canon string) []catalogColumnInfo {
 	}
 }
 
-func catalogColumnsForRelation(ctx context.Context, mgr *collections.CollectionManager, relName string, depth int) []catalogColumnInfo {
-	if relName == "" || depth > 8 {
+func catalogColumnsForRelation(ctx context.Context, mgr *collections.CollectionManager, relName string, visitedViews map[string]struct{}) []catalogColumnInfo {
+	if relName == "" {
 		return nil
 	}
 	if mgr != nil {
 		if col, err := mgr.OpenCollection(relName); err == nil {
-			return catalogColumnsForMeta(col.Meta())
+			cols := catalogColumnsForMeta(col.Meta())
+			hasID := false
+			for _, c := range cols {
+				if c.name == "_id" {
+					hasID = true
+					break
+				}
+			}
+			if !hasID {
+				out := make([]catalogColumnInfo, 0, len(cols)+1)
+				out = append(out, catalogColumnInfo{name: "_id", oid: 25, typlen: -1, notNull: true, dataType: "text", udtName: "text"})
+				out = append(out, cols...)
+				return out
+			}
+			return cols
 		}
-		if cols := catalogColumnsForView(ctx, mgr, relName, depth+1); len(cols) > 0 {
+		if cols := catalogColumnsForView(ctx, mgr, relName, visitedViews); len(cols) > 0 {
 			return cols
 		}
 	}
@@ -640,19 +654,27 @@ func inferViewExprCatalogMeta(e Expr, baseByName, baseByQualified map[string]cat
 	}
 }
 
-func catalogColumnsForView(ctx context.Context, mgr *collections.CollectionManager, viewName string, depth int) []catalogColumnInfo {
-	if mgr == nil || viewName == "" || depth > 8 {
+func catalogColumnsForView(ctx context.Context, mgr *collections.CollectionManager, viewName string, visitedViews map[string]struct{}) []catalogColumnInfo {
+	if mgr == nil || viewName == "" {
+		return nil
+	}
+	if visitedViews == nil {
+		visitedViews = make(map[string]struct{})
+	}
+	if _, seen := visitedViews[viewName]; seen {
 		return nil
 	}
 	sel, ok, err := LookupViewSelect(ctx, mgr, viewName)
 	if err != nil || !ok || sel == nil {
 		return nil
 	}
-	return catalogColumnsForSelect(ctx, mgr, sel, nil, depth)
+	visitedViews[viewName] = struct{}{}
+	defer delete(visitedViews, viewName)
+	return catalogColumnsForSelect(ctx, mgr, sel, nil, visitedViews)
 }
 
-func catalogColumnsForSelect(ctx context.Context, mgr *collections.CollectionManager, sel *SelectStmt, outerCTEs map[string][]catalogColumnInfo, depth int) []catalogColumnInfo {
-	if sel == nil || depth > 8 {
+func catalogColumnsForSelect(ctx context.Context, mgr *collections.CollectionManager, sel *SelectStmt, outerCTEs map[string][]catalogColumnInfo, visitedViews map[string]struct{}) []catalogColumnInfo {
+	if sel == nil {
 		return nil
 	}
 	localCTEs := outerCTEs
@@ -665,7 +687,7 @@ func catalogColumnsForSelect(ctx context.Context, mgr *collections.CollectionMan
 			if cte == nil || cte.Name == "" || cte.Query == nil {
 				continue
 			}
-			cols := catalogColumnsForSelect(ctx, mgr, cte.Query, localCTEs, depth+1)
+			cols := catalogColumnsForSelect(ctx, mgr, cte.Query, localCTEs, visitedViews)
 			if len(cte.Columns) > 0 {
 				renamed := make([]catalogColumnInfo, len(cols))
 				copy(renamed, cols)
@@ -689,12 +711,12 @@ func catalogColumnsForSelect(ctx context.Context, mgr *collections.CollectionMan
 		var cols []catalogColumnInfo
 		switch {
 		case subq != nil:
-			cols = catalogColumnsForSelect(ctx, mgr, subq, localCTEs, depth+1)
+			cols = catalogColumnsForSelect(ctx, mgr, subq, localCTEs, visitedViews)
 		case name != "":
 			if cteCols, ok := localCTEs[strings.ToLower(name)]; ok {
 				cols = cteCols
 			} else {
-				cols = catalogColumnsForRelation(ctx, mgr, name, depth+1)
+				cols = catalogColumnsForRelation(ctx, mgr, name, visitedViews)
 			}
 		default:
 			return
@@ -843,7 +865,7 @@ func buildPGClassTable(ctx context.Context, mgr *collections.CollectionManager) 
 	}
 	for _, vn := range views {
 		schema, relName := splitCatalogRelationName(vn)
-		vCols := catalogColumnsForView(ctx, mgr, vn, 0)
+		vCols := catalogColumnsForView(ctx, mgr, vn, nil)
 		tbl.rows = append(tbl.rows, []query.Value{
 			query.Int64Value(stableCatalogOID("view", vn)),
 			query.StringValue(relName),
@@ -886,7 +908,7 @@ func buildPGAttributeTable(ctx context.Context, mgr *collections.CollectionManag
 	}
 	for _, vn := range views {
 		relOID := stableCatalogOID("view", vn)
-		for i, cc := range catalogColumnsForView(ctx, mgr, vn, 0) {
+		for i, cc := range catalogColumnsForView(ctx, mgr, vn, nil) {
 			tbl.rows = append(tbl.rows, []query.Value{
 				query.Int64Value(relOID),
 				query.StringValue(cc.name),
@@ -1001,7 +1023,7 @@ func buildInfoSchemaColumns(ctx context.Context, mgr *collections.CollectionMana
 	}
 	for _, vn := range views {
 		schema, relName := splitCatalogRelationName(vn)
-		for i, cc := range catalogColumnsForView(ctx, mgr, vn, 0) {
+		for i, cc := range catalogColumnsForView(ctx, mgr, vn, nil) {
 			nullable := "YES"
 			if cc.notNull {
 				nullable = "NO"

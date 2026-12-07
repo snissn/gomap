@@ -233,8 +233,8 @@ func TestSQLPGCatalogAndInformationSchemaViews(t *testing.T) {
 		t.Fatalf("CREATE VIEW user_orders: %v", err)
 	}
 	var joinedViewNatts int64
-	if err := db.QueryRow(`SELECT relnatts FROM pg_catalog.pg_class WHERE relname = 'user_orders' AND relkind = 'v'`).Scan(&joinedViewNatts); err != nil || joinedViewNatts != 8 {
-		t.Fatalf("user_orders relnatts = (%d, %v), want (8, nil)", joinedViewNatts, err)
+	if err := db.QueryRow(`SELECT relnatts FROM pg_catalog.pg_class WHERE relname = 'user_orders' AND relkind = 'v'`).Scan(&joinedViewNatts); err != nil || joinedViewNatts != 10 {
+		t.Fatalf("user_orders relnatts = (%d, %v), want (10, nil)", joinedViewNatts, err)
 	}
 	var joinedOrderCol string
 	if err := db.QueryRow(`SELECT data_type FROM information_schema.columns WHERE table_name = 'user_orders' AND column_name = 'total'`).Scan(&joinedOrderCol); err != nil || joinedOrderCol != "double precision" {
@@ -307,5 +307,20 @@ func TestSQLPGCatalogAndInformationSchemaViews(t *testing.T) {
 	var catVNatts int64
 	if err := db.QueryRow(`SELECT relnatts FROM pg_catalog.pg_class WHERE relname = 'cat_v' AND relkind = 'v'`).Scan(&catVNatts); err != nil || catVNatts != 10 {
 		t.Fatalf("cat_v relnatts = (%d, %v), want (10, nil)", catVNatts, err)
+	}
+
+	// (k) Deep acyclic view chain (5 nested views) reflects synthetic _id + declared columns without truncation.
+	for i := 1; i <= 5; i++ {
+		src := "orders"
+		if i > 1 {
+			src = "chain_v" + string(rune('0'+i-1))
+		}
+		if _, err := db.Exec(`CREATE VIEW chain_v` + string(rune('0'+i)) + ` AS SELECT * FROM ` + src); err != nil {
+			t.Fatalf("CREATE VIEW chain_v%d: %v", i, err)
+		}
+	}
+	var chainNatts int64
+	if err := db.QueryRow(`SELECT relnatts FROM pg_catalog.pg_class WHERE relname = 'chain_v5' AND relkind = 'v'`).Scan(&chainNatts); err != nil || chainNatts != 4 {
+		t.Fatalf("chain_v5 relnatts = (%d, %v), want (4, nil)", chainNatts, err)
 	}
 }
