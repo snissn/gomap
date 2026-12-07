@@ -116,6 +116,10 @@ type OpenOptions struct {
 	BlockSize int64
 	// PrefetchBlocks configures sequential coalesced prefetching on misses.
 	PrefetchBlocks int
+	// PrefetchConcurrency bounds the number of concurrent HTTP Range GETs
+	// issued by PrefetchRange and multi-block ReadAt calls on mounted remote
+	// readers. Defaults to DefaultPrefetchConcurrency (8) when <= 0.
+	PrefetchConcurrency int
 	// DBOptions provides optional base treedb.Options. Dir, ReadOnly,
 	// ValueLog.AllowHybridRemoteReadWrite, ValueLog.RemoteSegments, and
 	// RemoteColumnAssets are always set by objstore.
@@ -1311,11 +1315,12 @@ func prepareRemoteSnapshot(ctx context.Context, localIndexDir string, backend Ba
 	}
 
 	baseReaderOpts := RangeReaderOptions{
-		BlockSize:        blockSize,
-		PrefetchBlocks:   opts.PrefetchBlocks,
-		RAMCache:         ramCache,
-		DiskCache:        diskCache,
-		DisableDataCache: opts.DisableDataCache,
+		BlockSize:           blockSize,
+		PrefetchBlocks:      opts.PrefetchBlocks,
+		PrefetchConcurrency: opts.PrefetchConcurrency,
+		RAMCache:            ramCache,
+		DiskCache:           diskCache,
+		DisableDataCache:    opts.DisableDataCache,
 	}
 
 	readers := make([]*CachedRangeReaderAt, 0, len(manifest.RemoteSegments)+len(manifest.RemoteColumnAssets))

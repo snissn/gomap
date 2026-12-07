@@ -84,6 +84,26 @@ func (c *SharedRangeBlockCache) Get(key BlockKey) ([]byte, bool) {
 	return data, true
 }
 
+// Has reports whether key is currently resident in the RAM cache without
+// mutating LRU recency or allocating.
+func (c *SharedRangeBlockCache) Has(key BlockKey) bool {
+	if c == nil || key.SegmentSHA256 == "" || key.BlockSize <= 0 || key.BlockIdx < 0 {
+		return false
+	}
+	c.mu.Lock()
+	_, ok := c.entries[key]
+	c.mu.Unlock()
+	return ok
+}
+
+// MaxBytes returns the configured capacity in bytes of the RAM cache.
+func (c *SharedRangeBlockCache) MaxBytes() int64 {
+	if c == nil {
+		return 0
+	}
+	return c.maxBytes
+}
+
 // Put inserts a copy of data under key, evicting least-recently-used entries as
 // needed to remain within maxBytes. Blocks larger than maxBytes are not cached.
 func (c *SharedRangeBlockCache) Put(key BlockKey, data []byte) {

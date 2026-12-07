@@ -20,10 +20,21 @@ import (
 )
 
 type countingRemoteColumnReader struct {
-	data   []byte
-	reads  atomic.Int64
-	bytes  atomic.Int64
-	closed atomic.Int64
+	data          []byte
+	reads         atomic.Int64
+	bytes         atomic.Int64
+	prefetchCalls atomic.Int64
+	prefetchBytes atomic.Int64
+	closed        atomic.Int64
+}
+
+func (r *countingRemoteColumnReader) PrefetchRange(_ context.Context, offset, length int64) error {
+	if offset < 0 || length < 0 {
+		return os.ErrInvalid
+	}
+	r.prefetchCalls.Add(1)
+	r.prefetchBytes.Add(length)
+	return nil
 }
 
 func (r *countingRemoteColumnReader) ReadAt(p []byte, off int64) (int, error) {
@@ -215,13 +226,21 @@ func TestReadOnlyRemoteColumnAssetsVectorSearch(t *testing.T) {
 		}
 	}
 
-	var totalColReads int64
+	var (
+		totalColReads    int64
+		totalColPrefetch int64
+	)
 	for _, r := range remoteColReaders {
 		totalColReads += r.reads.Load()
+		totalColPrefetch += r.prefetchCalls.Load()
 	}
 	if totalColReads == 0 {
 		_ = roDB.Close()
 		t.Fatalf("expected remote column asset readers to serve at least one ReadAt call")
+	}
+	if totalColPrefetch == 0 {
+		_ = roDB.Close()
+		t.Fatalf("expected cold remote column_graph HNSW search pack open to invoke PrefetchRange")
 	}
 
 	doc, err := roCol.Get([]byte("doc-000010"))

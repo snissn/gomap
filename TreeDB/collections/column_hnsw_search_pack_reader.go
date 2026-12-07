@@ -17,7 +17,28 @@ import (
 
 	internalcrc "github.com/snissn/gomap/TreeDB/internal/crc"
 	"github.com/snissn/gomap/TreeDB/internal/mappedresource"
+	"github.com/snissn/gomap/TreeDB/internal/remotecolumn"
 )
+
+type remoteColumnRangePrefetcher interface {
+	PrefetchRange(ctx context.Context, offset, length int64) error
+}
+
+func prefetchRemoteColumnAssetRange(ctx context.Context, path string, offset, length int64) error {
+	if path == "" || length <= 0 {
+		return nil
+	}
+	lease, ok := remotecolumn.Acquire(path)
+	if !ok {
+		return nil
+	}
+	defer func() { _ = lease.Release() }()
+	prefetcher, ok := lease.Reader().(remoteColumnRangePrefetcher)
+	if !ok {
+		return nil
+	}
+	return prefetcher.PrefetchRange(ctx, offset, length)
+}
 
 type columnHNSWSearchPackPreparedStatus string
 
@@ -199,15 +220,20 @@ func (c *Collection) openColumnHNSWSearchPackPreparedViewForReaderNoTimerWithSou
 		ResourceRoot:   c.db.ColumnAssetRootDir(),
 	}
 	var handle *mappedresource.Handle
-	if access != nil {
+	if path, pathErr := columnAssetSegmentPath(c.db.ColumnAssetRootDir(), asset.Ref); pathErr == nil {
+		if prefErr := prefetchRemoteColumnAssetRange(context.Background(), path, asset.Ref.Offset, asset.Ref.Length); prefErr != nil {
+			return nil, columnHNSWSearchPackPreparedStatusInvalid, prefErr
+		}
+		if access != nil {
+			handle, err = access.acquireRange(nil, c.db.ColumnAssetRootDir(), asset.Ref, manager, key, scope, opts)
+		} else {
+			opts.ResourcePath = path
+			handle, err = manager.AcquireFileRange(key, scope, path, opts)
+		}
+	} else if access != nil {
 		handle, err = access.acquireRange(nil, c.db.ColumnAssetRootDir(), asset.Ref, manager, key, scope, opts)
 	} else {
-		path, pathErr := columnAssetSegmentPath(c.db.ColumnAssetRootDir(), asset.Ref)
-		if pathErr != nil {
-			return nil, columnHNSWSearchPackPreparedStatusInvalid, pathErr
-		}
-		opts.ResourcePath = path
-		handle, err = manager.AcquireFileRange(key, scope, path, opts)
+		return nil, columnHNSWSearchPackPreparedStatusInvalid, pathErr
 	}
 	if err != nil {
 		return nil, columnHNSWSearchPackPreparedStatusInvalid, err

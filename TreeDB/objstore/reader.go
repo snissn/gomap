@@ -13,6 +13,15 @@ import (
 // DefaultBlockSize is the default block alignment used by CachedRangeReaderAt (128 KiB).
 const DefaultBlockSize int64 = 128 << 10
 
+// DefaultPrefetchConcurrency is the default bounded parallelism for
+// PrefetchRange and multi-block ReadAt calls when PrefetchConcurrency <= 0.
+const DefaultPrefetchConcurrency = 8
+
+const (
+	defaultPrefetchChunkBytes int64 = 512 << 10
+	defaultMaxChunkBlocks     int64 = 8
+)
+
 // RangeReaderStats reports atomic counters for a CachedRangeReaderAt.
 type RangeReaderStats struct {
 	RangeCalls      int64
@@ -36,13 +45,14 @@ func (s *RangeReaderStats) Add(other RangeReaderStats) {
 
 // RangeReaderOptions configures CachedRangeReaderAt.
 type RangeReaderOptions struct {
-	BlockSize        int64
-	PrefetchBlocks   int
-	RAMCache         *SharedRangeBlockCache
-	DiskCache        *DiskRangeBlockCache
-	DisableDataCache bool
-	ETag             string
-	Context          context.Context
+	BlockSize           int64
+	PrefetchBlocks      int
+	PrefetchConcurrency int
+	RAMCache            *SharedRangeBlockCache
+	DiskCache           *DiskRangeBlockCache
+	DisableDataCache    bool
+	ETag                string
+	Context             context.Context
 }
 
 type inflightBlock struct {
@@ -53,19 +63,21 @@ type inflightBlock struct {
 
 // CachedRangeReaderAt adapts an object-storage Backend into a block-cached
 // io.ReaderAt + io.Closer with singleflight miss deduplication, sequential
-// coalesced prefetch, ETag/size verification, and content-addressed
-// (SegmentSHA256, BlockIdx) RAM and optional CRC32C disk caching.
+// coalesced prefetch, parallel multi-block Range prefetching, ETag/size
+// verification, and content-addressed (SegmentSHA256, BlockIdx) RAM and
+// optional CRC32C disk caching.
 type CachedRangeReaderAt struct {
-	backend        Backend
-	verified       VerifiedRangeBackend
-	key            string
-	sha256         string
-	size           int64
-	blockSize      int64
-	prefetchBlocks int
-	ramCache       *SharedRangeBlockCache
-	diskCache      *DiskRangeBlockCache
-	ctx            context.Context
+	backend             Backend
+	verified            VerifiedRangeBackend
+	key                 string
+	sha256              string
+	size                int64
+	blockSize           int64
+	prefetchBlocks      int
+	prefetchConcurrency int
+	ramCache            *SharedRangeBlockCache
+	diskCache           *DiskRangeBlockCache
+	ctx                 context.Context
 
 	etagMu sync.Mutex
 	etag   string
@@ -108,6 +120,10 @@ func NewCachedRangeReaderAt(backend Backend, key, segmentSHA256 string, size int
 	if prefetch < 0 {
 		prefetch = 0
 	}
+	prefetchConcurrency := opts.PrefetchConcurrency
+	if prefetchConcurrency <= 0 {
+		prefetchConcurrency = DefaultPrefetchConcurrency
+	}
 	ramCache := opts.RAMCache
 	diskCache := opts.DiskCache
 	if opts.DisableDataCache {
@@ -121,18 +137,19 @@ func NewCachedRangeReaderAt(backend Backend, key, segmentSHA256 string, size int
 	}
 	vr, _ := backend.(VerifiedRangeBackend)
 	return &CachedRangeReaderAt{
-		backend:        backend,
-		verified:       vr,
-		key:            cleanedKey,
-		sha256:         sha,
-		size:           size,
-		blockSize:      blockSize,
-		prefetchBlocks: prefetch,
-		ramCache:       ramCache,
-		diskCache:      diskCache,
-		ctx:            ctx,
-		etag:           opts.ETag,
-		inflight:       make(map[BlockKey]*inflightBlock),
+		backend:             backend,
+		verified:            vr,
+		key:                 cleanedKey,
+		sha256:              sha,
+		size:                size,
+		blockSize:           blockSize,
+		prefetchBlocks:      prefetch,
+		prefetchConcurrency: prefetchConcurrency,
+		ramCache:            ramCache,
+		diskCache:           diskCache,
+		ctx:                 ctx,
+		etag:                opts.ETag,
+		inflight:            make(map[BlockKey]*inflightBlock),
 	}, nil
 }
 
@@ -224,8 +241,49 @@ func (r *CachedRangeReaderAt) ReadAt(p []byte, off int64) (int, error) {
 	var copied int
 	pos := off
 	end := off + want
+	var prefetchedThrough int64 = -1
+	if r.prefetchConcurrency > 1 {
+		startBlock := off / r.blockSize
+		endBlock := (end - 1) / r.blockSize
+		if endBlock > startBlock {
+			var windowBlocks int64
+			if r.ramCache != nil {
+				windowBlocks = (r.ramCache.MaxBytes() / 2) / r.blockSize
+			} else {
+				windowBlocks = endBlock - startBlock + 1
+			}
+			if windowBlocks > 1 {
+				winEnd := startBlock + windowBlocks - 1
+				if winEnd > endBlock {
+					winEnd = endBlock
+				}
+				if err := r.prefetchBlockRange(r.ctx, startBlock, winEnd); err != nil {
+					return 0, err
+				}
+				prefetchedThrough = winEnd
+			}
+		}
+	}
 	for pos < end {
 		blockIdx := pos / r.blockSize
+		if prefetchedThrough >= 0 && blockIdx > prefetchedThrough {
+			endBlock := (end - 1) / r.blockSize
+			if endBlock > blockIdx && r.ramCache != nil {
+				if windowBlocks := (r.ramCache.MaxBytes() / 2) / r.blockSize; windowBlocks > 1 {
+					winEnd := blockIdx + windowBlocks - 1
+					if winEnd > endBlock {
+						winEnd = endBlock
+					}
+					if err := r.prefetchBlockRange(r.ctx, blockIdx, winEnd); err != nil {
+						if copied > 0 {
+							r.bytesRead.Add(int64(copied))
+						}
+						return copied, err
+					}
+					prefetchedThrough = winEnd
+				}
+			}
+		}
 		blk, err := r.getBlock(blockIdx)
 		if err != nil {
 			if copied > 0 {
@@ -249,6 +307,325 @@ func (r *CachedRangeReaderAt) ReadAt(p []byte, off int64) (int, error) {
 		return copied, io.EOF
 	}
 	return copied, nil
+}
+
+func (r *CachedRangeReaderAt) blockKey(blockIdx int64) BlockKey {
+	return BlockKey{
+		SegmentSHA256: r.sha256,
+		BlockSize:     r.blockSize,
+		BlockIdx:      blockIdx,
+	}
+}
+
+func (r *CachedRangeReaderAt) prefetchChunkBlocks() int64 {
+	blocks := defaultPrefetchChunkBytes / r.blockSize
+	if blocks < 1 {
+		blocks = 1
+	}
+	if blocks > defaultMaxChunkBlocks {
+		blocks = defaultMaxChunkBlocks
+	}
+	if pref := int64(r.prefetchBlocks) + 1; pref > blocks {
+		blocks = pref
+	}
+	return blocks
+}
+
+// PrefetchRange warms the RAM and/or persistent disk block caches for the byte
+// range [offset, offset+length) using bounded parallel coalesced HTTP Range
+// GETs (up to PrefetchConcurrency concurrent workers), preserving singleflight
+// deduplication, CRC32C disk verification, and ErrRemoteSnapshotStale
+// fail-closed semantics.
+func (r *CachedRangeReaderAt) PrefetchRange(ctx context.Context, offset, length int64) error {
+	if r == nil {
+		return errors.New("objstore: reader is nil")
+	}
+	if r.closed.Load() {
+		return os.ErrClosed
+	}
+	if offset < 0 || length < 0 {
+		return os.ErrInvalid
+	}
+	if ctx == nil {
+		ctx = r.ctx
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if length == 0 || r.size == 0 || offset >= r.size {
+		return nil
+	}
+	if r.ramCache == nil && r.diskCache == nil {
+		return nil
+	}
+	end := offset + length
+	if end < offset || end > r.size {
+		end = r.size
+	}
+	startBlock := offset / r.blockSize
+	endBlock := (end - 1) / r.blockSize
+	return r.prefetchBlockRange(ctx, startBlock, endBlock)
+}
+
+type blockChunk struct {
+	start int64
+	end   int64 // inclusive
+}
+
+func (r *CachedRangeReaderAt) prefetchBlockRange(ctx context.Context, startBlock, endBlock int64) error {
+	if r.size == 0 || startBlock < 0 || endBlock < startBlock {
+		return nil
+	}
+	lastBlock := (r.size - 1) / r.blockSize
+	if startBlock > lastBlock {
+		return nil
+	}
+	if endBlock > lastBlock {
+		endBlock = lastBlock
+	}
+	if ctx == nil {
+		ctx = r.ctx
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	maxChunk := r.prefetchChunkBlocks()
+	var chunks []blockChunk
+	for idx := startBlock; idx <= endBlock; {
+		if r.ramCache != nil && r.ramCache.Has(r.blockKey(idx)) {
+			idx++
+			continue
+		}
+		chunkStart := idx
+		chunkEnd := idx
+		for chunkEnd+1 <= endBlock && (chunkEnd-chunkStart+1) < maxChunk {
+			if r.ramCache != nil && r.ramCache.Has(r.blockKey(chunkEnd+1)) {
+				break
+			}
+			chunkEnd++
+		}
+		chunks = append(chunks, blockChunk{start: chunkStart, end: chunkEnd})
+		idx = chunkEnd + 1
+	}
+	if len(chunks) == 0 {
+		return nil
+	}
+
+	workers := r.prefetchConcurrency
+	if workers < 1 {
+		workers = 1
+	}
+	if workers > len(chunks) {
+		workers = len(chunks)
+	}
+	if workers == 1 {
+		for _, ch := range chunks {
+			if err := r.fetchBlockChunk(ctx, ch.start, ch.end); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+
+	fetchCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	var (
+		wg       sync.WaitGroup
+		errMu    sync.Mutex
+		firstErr error
+		nextIdx  atomic.Int64
+	)
+	recordErr := func(err error) {
+		if err == nil {
+			return
+		}
+		errMu.Lock()
+		if firstErr == nil {
+			firstErr = err
+			cancel()
+		}
+		errMu.Unlock()
+	}
+
+	wg.Add(workers)
+	for w := 0; w < workers; w++ {
+		go func() {
+			defer wg.Done()
+			for {
+				if fetchCtx.Err() != nil {
+					return
+				}
+				i := int(nextIdx.Add(1) - 1)
+				if i >= len(chunks) {
+					return
+				}
+				ch := chunks[i]
+				if err := r.fetchBlockChunk(fetchCtx, ch.start, ch.end); err != nil {
+					recordErr(err)
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	if firstErr != nil {
+		return firstErr
+	}
+	return ctx.Err()
+}
+
+func (r *CachedRangeReaderAt) fetchBlockChunk(ctx context.Context, startBlock, endBlock int64) error {
+	if r.closed.Load() {
+		return os.ErrClosed
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	type ownedBlock struct {
+		idx  int64
+		key  BlockKey
+		call *inflightBlock
+		done bool
+	}
+
+	var (
+		owned     []ownedBlock
+		waitCalls []*inflightBlock
+	)
+
+	r.sfMu.Lock()
+	for idx := startBlock; idx <= endBlock; idx++ {
+		key := r.blockKey(idx)
+		if r.ramCache != nil && r.ramCache.Has(key) {
+			continue
+		}
+		if call, ok := r.inflight[key]; ok {
+			waitCalls = append(waitCalls, call)
+			continue
+		}
+		call := &inflightBlock{done: make(chan struct{})}
+		r.inflight[key] = call
+		owned = append(owned, ownedBlock{idx: idx, key: key, call: call})
+	}
+	r.sfMu.Unlock()
+
+	var retErr error
+	defer func() {
+		var pending []ownedBlock
+		for i := range owned {
+			if !owned[i].done {
+				owned[i].done = true
+				errToSet := retErr
+				if errToSet == nil {
+					errToSet = errors.New("objstore: aborted block fetch")
+				}
+				owned[i].call.err = errToSet
+				close(owned[i].call.done)
+				pending = append(pending, owned[i])
+			}
+		}
+		if len(pending) > 0 {
+			r.sfMu.Lock()
+			for _, ob := range pending {
+				delete(r.inflight, ob.key)
+			}
+			r.sfMu.Unlock()
+		}
+	}()
+
+	finishOwned := func(i int, data []byte, err error) {
+		ob := &owned[i]
+		if ob.done {
+			return
+		}
+		ob.done = true
+		ob.call.data = data
+		ob.call.err = err
+		close(ob.call.done)
+		r.sfMu.Lock()
+		delete(r.inflight, ob.key)
+		r.sfMu.Unlock()
+	}
+
+	var needOrigin []int
+	for i := range owned {
+		ob := owned[i]
+		if r.diskCache != nil {
+			if blk, ok := r.diskCache.Get(ob.key); ok {
+				if int64(len(blk)) == r.expectedBlockLen(ob.idx) {
+					r.diskHits.Add(1)
+					if r.ramCache != nil {
+						r.ramCache.Put(ob.key, blk)
+					}
+					finishOwned(i, blk, nil)
+					continue
+				}
+			}
+		}
+		needOrigin = append(needOrigin, i)
+	}
+
+	for runPos := 0; runPos < len(needOrigin); {
+		if r.closed.Load() {
+			retErr = os.ErrClosed
+			return retErr
+		}
+		if err := ctx.Err(); err != nil {
+			retErr = err
+			return err
+		}
+		runEndPos := runPos
+		for runEndPos+1 < len(needOrigin) && owned[needOrigin[runEndPos+1]].idx == owned[needOrigin[runEndPos]].idx+1 {
+			runEndPos++
+		}
+		firstIdx := owned[needOrigin[runPos]].idx
+		lastIdx := owned[needOrigin[runEndPos]].idx
+		startOff := firstIdx * r.blockSize
+		endOff := (lastIdx + 1) * r.blockSize
+		if endOff > r.size {
+			endOff = r.size
+		}
+		fetchLen := endOff - startOff
+		raw, err := r.fetchOriginRangeCtx(ctx, startOff, fetchLen)
+		if err != nil {
+			retErr = err
+			return err
+		}
+		var pos int64
+		for k := runPos; k <= runEndPos; k++ {
+			oi := needOrigin[k]
+			ob := owned[oi]
+			bLen := r.expectedBlockLen(ob.idx)
+			chunk := raw[pos : pos+bLen]
+			pos += bLen
+			if r.ramCache != nil {
+				r.ramCache.Put(ob.key, chunk)
+			}
+			if r.diskCache != nil {
+				// Best-effort disk cache write after all verifications have passed.
+				_ = r.diskCache.Put(ob.key, chunk)
+			}
+			finishOwned(oi, chunk, nil)
+		}
+		runPos = runEndPos + 1
+	}
+
+	for _, call := range waitCalls {
+		select {
+		case <-call.done:
+			if call.err != nil {
+				retErr = call.err
+				return call.err
+			}
+		case <-ctx.Done():
+			retErr = ctx.Err()
+			return ctx.Err()
+		}
+	}
+	return nil
 }
 
 func (r *CachedRangeReaderAt) getBlock(blockIdx int64) ([]byte, error) {
@@ -380,6 +757,13 @@ func (r *CachedRangeReaderAt) fetchRemoteBlocks(blockIdx int64) ([]byte, error) 
 }
 
 func (r *CachedRangeReaderAt) fetchOriginRange(startOff, fetchLen int64) ([]byte, error) {
+	return r.fetchOriginRangeCtx(r.ctx, startOff, fetchLen)
+}
+
+func (r *CachedRangeReaderAt) fetchOriginRangeCtx(ctx context.Context, startOff, fetchLen int64) ([]byte, error) {
+	if ctx == nil {
+		ctx = r.ctx
+	}
 	r.etagMu.Lock()
 	expectedETag := r.etag
 	r.etagMu.Unlock()
@@ -392,7 +776,7 @@ func (r *CachedRangeReaderAt) fetchOriginRange(startOff, fetchLen int64) ([]byte
 		err      error
 	)
 	if r.verified != nil {
-		res, verr := r.verified.GetRangeVerified(r.ctx, r.key, startOff, fetchLen, r.size, expectedETag)
+		res, verr := r.verified.GetRangeVerified(ctx, r.key, startOff, fetchLen, r.size, expectedETag)
 		if verr != nil {
 			// Never populate RAM or Disk cache on verification failure.
 			return nil, verr
@@ -400,7 +784,7 @@ func (r *CachedRangeReaderAt) fetchOriginRange(startOff, fetchLen int64) ([]byte
 		raw = res.Data
 		respETag = res.ETag
 	} else {
-		raw, err = r.backend.GetRange(r.ctx, r.key, startOff, fetchLen)
+		raw, err = r.backend.GetRange(ctx, r.key, startOff, fetchLen)
 		if err != nil {
 			return nil, err
 		}
