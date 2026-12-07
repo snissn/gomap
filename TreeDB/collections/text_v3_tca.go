@@ -52,11 +52,9 @@ type textV3TermBuilder struct {
 
 // TextV3Writer builds an immutable columnar inverted-index (.tca) asset.
 type TextV3Writer struct {
-	opts       TextV3WriterOptions
-	terms      map[string]*textV3TermBuilder
-	docCount   uint32
-	hasLastDoc bool
-	lastDocID  uint32
+	opts     TextV3WriterOptions
+	terms    map[string]*textV3TermBuilder
+	docCount uint32
 
 	// Reusable per-document scratch to avoid per-doc map allocations.
 	docPosScratch  map[string][]uint32
@@ -79,7 +77,8 @@ func NewTextV3Writer(opts TextV3WriterOptions) *TextV3Writer {
 }
 
 // AddDocument analyzes text with the writer's configured analyzer and indexes
-// its tokens for docID. Document IDs must be added in strictly increasing order.
+// its tokens for docID. Document IDs must be dense sequential ordinals starting
+// at 0 (0, 1, 2, ...) matching the columnar split row ordinals.
 func (w *TextV3Writer) AddDocument(docID uint32, text string) error {
 	if w == nil {
 		return errors.New("collections: nil TextV3Writer")
@@ -123,8 +122,9 @@ func (w *TextV3Writer) AddDocument(docID uint32, text string) error {
 	return nil
 }
 
-// AddTokens indexes pre-analyzed tokens for docID. Document IDs must be added
-// in strictly increasing order.
+// AddTokens indexes pre-analyzed tokens for docID. Document IDs must be dense
+// sequential ordinals starting at 0 (0, 1, 2, ...) matching the columnar split
+// row ordinals.
 func (w *TextV3Writer) AddTokens(docID uint32, tokens []TextToken) error {
 	if w == nil {
 		return errors.New("collections: nil TextV3Writer")
@@ -160,11 +160,11 @@ func (w *TextV3Writer) AddTokens(docID uint32, tokens []TextToken) error {
 }
 
 func (w *TextV3Writer) validateDocID(docID uint32) error {
-	if w.hasLastDoc && docID <= w.lastDocID {
-		return fmt.Errorf("collections: text-v3 docID %d must be strictly greater than previous docID %d", docID, w.lastDocID)
-	}
 	if w.docCount == ^uint32(0) {
 		return errors.New("collections: text-v3 docCount overflow")
+	}
+	if docID != w.docCount {
+		return fmt.Errorf("collections: text-v3 docID %d must equal next dense ordinal %d", docID, w.docCount)
 	}
 	return nil
 }
@@ -179,8 +179,6 @@ func (w *TextV3Writer) resetDocScratch() {
 }
 
 func (w *TextV3Writer) commitDocScratch(docID uint32) {
-	w.hasLastDoc = true
-	w.lastDocID = docID
 	w.docCount++
 
 	for _, term := range w.docOrder {
@@ -1028,6 +1026,9 @@ func (r *TextV3Reader) ReadPostings(info TextV3TermInfo) (*TextV3PostingIter, er
 		}
 		if b > 0 && maxDoc <= prevMaxDoc {
 			return nil, fmt.Errorf("%w: non-increasing posting block maxDoc", ErrTextV3Corrupt)
+		}
+		if maxDoc >= r.docCount {
+			return nil, fmt.Errorf("%w: posting block %d maxDoc %d >= docCount %d", ErrTextV3Corrupt, b, maxDoc, r.docCount)
 		}
 		if byteLen == 0 {
 			return nil, fmt.Errorf("%w: empty posting block %d payload", ErrTextV3Corrupt, b)
