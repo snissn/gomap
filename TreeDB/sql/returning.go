@@ -746,6 +746,59 @@ func buildReturningMemTableFromRawDocs(
 	return tbl, nil
 }
 
+func applyUpdateIncToQueryValue(cur query.Value, op compiledUpdateOp) query.Value {
+	if cur.IsNullOrMissing() {
+		return cur
+	}
+	if op.IsFloat {
+		if f, ok := cur.AsFloat64(); ok {
+			return query.Float64Value(f + op.DeltaF64)
+		}
+		return cur
+	}
+	if op.IsUint {
+		switch cur.Kind {
+		case query.KindUint64:
+			if op.DeltaNeg {
+				if cur.U64 >= op.DeltaU64 {
+					return query.Uint64Value(cur.U64 - op.DeltaU64)
+				}
+				return cur
+			}
+			return query.Uint64Value(cur.U64 + op.DeltaU64)
+		case query.KindInt64:
+			if op.DeltaNeg {
+				return query.Float64Value(float64(cur.I64) - float64(op.DeltaU64))
+			}
+			return query.Float64Value(float64(cur.I64) + float64(op.DeltaU64))
+		case query.KindFloat64:
+			if op.DeltaNeg {
+				return query.Float64Value(cur.F64 - float64(op.DeltaU64))
+			}
+			return query.Float64Value(cur.F64 + float64(op.DeltaU64))
+		default:
+			return cur
+		}
+	}
+	switch cur.Kind {
+	case query.KindInt64:
+		return query.Int64Value(cur.I64 + op.DeltaI64)
+	case query.KindUint64:
+		if op.DeltaI64 >= 0 {
+			return query.Uint64Value(cur.U64 + uint64(op.DeltaI64))
+		}
+		neg := uint64(-op.DeltaI64)
+		if cur.U64 >= neg {
+			return query.Uint64Value(cur.U64 - neg)
+		}
+		return cur
+	case query.KindFloat64:
+		return query.Float64Value(cur.F64 + float64(op.DeltaI64))
+	default:
+		return cur
+	}
+}
+
 func preflightUpdateReturningBudget(
 	ctx context.Context,
 	col *collections.Collection,
@@ -770,14 +823,24 @@ func preflightUpdateReturningBudget(
 	if err != nil {
 		return err
 	}
-	// Apply SET/UNSET value updates to staged rows so enlarged post-update values
-	// are accounted for in the memory budget and runtime projection before committing.
+	// Apply SET/INC/UNSET updates to staged rows so post-update values (and any
+	// enlarged sizes or branch changes) are reflected in preflight projection and budget.
 	for _, row := range pre.rows {
 		for _, op := range ops {
 			if slot, ok := pre.colIndex[op.Path]; ok && slot >= 0 && slot < len(row) {
 				switch op.Kind {
 				case updateOpSet:
-					row[slot] = op.Val
+					if op.IsVec {
+						elems := make([]query.Value, len(op.Vec))
+						for i, f := range op.Vec {
+							elems[i] = query.Float64Value(float64(f))
+						}
+						row[slot] = query.ArrayValue(elems)
+					} else {
+						row[slot] = op.Val
+					}
+				case updateOpInc:
+					row[slot] = applyUpdateIncToQueryValue(row[slot], op)
 				case updateOpUnset:
 					row[slot] = query.NullValue()
 				}

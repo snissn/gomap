@@ -567,3 +567,25 @@ func TestDMLReturningMemoryLimitPreventsMutation(t *testing.T) {
 		t.Fatalf("document INSERT committed despite RETURNING memory limit error: count=%d, want 0", cnt)
 	}
 }
+
+func TestDMLUpdateReturningPreflightAppliesIncrement(t *testing.T) {
+	db, _, cleanup := openPGDDLTestDB(t)
+	defer cleanup()
+	ctx := context.Background()
+
+	if _, err := db.ExecContext(ctx, "CREATE TABLE inc_ret (id INT PRIMARY KEY, v INT NOT NULL)"); err != nil {
+		t.Fatalf("CREATE TABLE inc_ret: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, "INSERT INTO inc_ret (id, v) VALUES (1, 0)"); err != nil {
+		t.Fatalf("INSERT seed: %v", err)
+	}
+	var out string
+	if err := db.QueryRowContext(ctx,
+		"UPDATE inc_ret SET v = v + 1 WHERE id = 1 RETURNING REGEXP_REPLACE('abc', CASE WHEN v = 0 THEN '[' ELSE 'a' END, 'x')",
+	).Scan(&out); err != nil {
+		t.Fatalf("UPDATE RETURNING with increment branch: %v", err)
+	}
+	if out != "xbc" {
+		t.Fatalf("got %q, want %q", out, "xbc")
+	}
+}
