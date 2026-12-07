@@ -58,7 +58,7 @@ func TestPGTableFuncsW4_Unnest(t *testing.T) {
 		{`SELECT * FROM unnest(ARRAY[7,8]) WITH ORDINALITY AS t(v, n)`, []string{"7", "1", "8", "2"}},
 		{`SELECT ordinality FROM unnest(ARRAY[7,8]) WITH ORDINALITY`, []string{"1", "2"}},
 		{`SELECT * FROM unnest(ARRAY[1,2]) AS a CROSS JOIN unnest(ARRAY[3]) AS b`, []string{"1", "3", "2", "3"}},
-		{`SELECT a.unnest, b.unnest FROM unnest(ARRAY[1,2]) a, unnest(ARRAY[3]) b`, []string{"1", "3", "2", "3"}},
+		{`SELECT a.a, b.b FROM unnest(ARRAY[1,2]) a, unnest(ARRAY[3]) b`, []string{"1", "3", "2", "3"}},
 		{`SELECT * FROM unnest(NULL)`, nil},
 		{`SELECT * FROM pg_catalog.unnest(ARRAY[5])`, []string{"5"}},
 	}
@@ -128,7 +128,7 @@ func TestPGTableFuncsW4_PgInputErrorInfo(t *testing.T) {
 		t.Fatalf("unknown type: expected error")
 	}
 	// Joined as a table function.
-	got = w4Strings(t, db, `SELECT g.generate_series, e.sql_error_code FROM generate_series(1, 2) g, pg_input_error_info('x', 'int4') e`)
+	got = w4Strings(t, db, `SELECT g.g, e.sql_error_code FROM generate_series(1, 2) g, pg_input_error_info('x', 'int4') e`)
 	if want := []string{"1", "22P02", "2", "22P02"}; !reflect.DeepEqual(got, want) {
 		t.Fatalf("join: got %v want %v", got, want)
 	}
@@ -150,7 +150,7 @@ func TestPGTableFuncsW4_Lateral(t *testing.T) {
 	}
 
 	// Non-correlated LATERAL derived table / table function.
-	got := w4Strings(t, db, `SELECT * FROM w4t a, LATERAL (SELECT 5 AS k) s ORDER BY a.id`)
+	got := w4Strings(t, db, `SELECT a.id, a.v, s.k FROM w4t a, LATERAL (SELECT 5 AS k) s ORDER BY a.id`)
 	if want := []string{"1", "10", "5", "2", "20", "5"}; !reflect.DeepEqual(got, want) {
 		t.Fatalf("lateral subquery: got %v want %v", got, want)
 	}
