@@ -1,0 +1,224 @@
+package sql
+
+import (
+	"context"
+	"fmt"
+	"math"
+	"math/rand"
+	"strconv"
+	"strings"
+
+	"github.com/snissn/gomap/TreeDB/collections"
+	"github.com/snissn/gomap/TreeDB/query"
+)
+
+// PostgreSQL sequence functions (nextval/setval/currval/lastval), random() and
+// getdatabaseencoding().
+//
+// Sequence state is persisted in the reserved _treedb_sql_sequences collection
+// (shared with SERIAL high-water marks, under a reserved pseudo-table key).
+// The lowered expressions need the owning connection's CollectionManager and
+// per-session "last value" state, but expression lowering has no connection
+// handle; the connection-scoped session lookup callback is already threaded to
+// every lowering site, so sequence operations are routed through it using a
+// reserved key prefix (see seqSession.wrap). Values come back encoded as
+// "v:<int64>" or "e:<message>".
+
+const (
+	seqLookupPrefix = "\x00pgseq\x00"
+	// seqPseudoTable namespaces sequence records away from real table SERIAL rows.
+	seqPseudoTable = "\x00pgseq"
+)
+
+// seqSession holds per-connection sequence state (currval/lastval).
+type seqSession struct {
+	mgr     *collections.CollectionManager
+	last    map[string]int64
+	lastSeq string
+	hasLast bool
+	base    func(string) (string, bool)
+}
+
+func newSeqSession(mgr *collections.CollectionManager) *seqSession {
+	s := &seqSession{mgr: mgr, last: make(map[string]int64)}
+	s.base = s.wrap(nil)
+	return s
+}
+
+// withSeqSession attaches the connection's sequence-aware lookup to ctx.
+func (c *sqlConn) withSeqSession(ctx context.Context) context.Context {
+	if c.seqSess == nil {
+		c.seqSess = newSeqSession(c.connector.mgr)
+	}
+	prev := SessionParamLookupFromContext(ctx)
+	if prev == nil {
+		return WithSessionParamLookup(ctx, c.seqSess.base)
+	}
+	return WithSessionParamLookup(ctx, c.seqSess.wrap(prev))
+}
+
+func (s *seqSession) wrap(prev func(string) (string, bool)) func(string) (string, bool) {
+	return func(key string) (string, bool) {
+		if !strings.HasPrefix(key, seqLookupPrefix) {
+			if prev != nil {
+				return prev(key)
+			}
+			return "", false
+		}
+		parts := strings.SplitN(key[len(seqLookupPrefix):], "\x00", 3)
+		for len(parts) < 3 {
+			parts = append(parts, "")
+		}
+		v, err := s.op(parts[0], parts[1], parts[2])
+		if err != nil {
+			return "e:" + err.Error(), true
+		}
+		return "v:" + strconv.FormatInt(v, 10), true
+	}
+}
+
+func normalizeSeqName(name string) string {
+	name = strings.TrimSpace(name)
+	name = strings.TrimPrefix(strings.ToLower(name), "public.")
+	if len(name) >= 2 && name[0] == '"' && name[len(name)-1] == '"' {
+		name = name[1 : len(name)-1]
+	}
+	return name
+}
+
+// op executes one sequence operation. arg carries "val" or "val\x00is_called"
+// for setval.
+func (s *seqSession) op(op, name, arg string) (int64, error) {
+	serialSeqMu.Lock()
+	defer serialSeqMu.Unlock()
+	switch op {
+	case "lastval":
+		if !s.hasLast {
+			return 0, fmt.Errorf("lastval is not yet defined in this session")
+		}
+		return s.last[s.lastSeq], nil
+	case "currval":
+		v, ok := s.last[name]
+		if !ok {
+			return 0, fmt.Errorf("currval of sequence %q is not yet defined in this session", name)
+		}
+		return v, nil
+	case "nextval":
+		cur, _, err := loadPersistedSerialValue(s.mgr, seqPseudoTable, name)
+		if err != nil {
+			return 0, err
+		}
+		if cur == math.MaxInt64 {
+			return 0, fmt.Errorf("nextval: reached maximum value of sequence %q (%d)", name, int64(math.MaxInt64))
+		}
+		next := cur + 1
+		if err := savePersistedSerialValue(s.mgr, seqPseudoTable, name, next); err != nil {
+			return 0, err
+		}
+		s.last[name], s.lastSeq, s.hasLast = next, name, true
+		return next, nil
+	case "setval":
+		valStr, calledStr, _ := strings.Cut(arg, "\x00")
+		val, _ := strconv.ParseInt(valStr, 10, 64)
+		stored := val
+		if calledStr == "f" {
+			// Next nextval must return val itself; the record holds the last issued value.
+			stored = val - 1
+		}
+		if err := savePersistedSerialValue(s.mgr, seqPseudoTable, name, stored); err != nil {
+			return 0, err
+		}
+		s.last[name] = val
+		return val, nil
+	}
+	return 0, fmt.Errorf("unknown sequence operation %q", op)
+}
+
+// lowerPGSeqFunc lowers sequence functions, random() and getdatabaseencoding().
+func lowerPGSeqFunc(upper string, args []*query.Expr, lookup func(string) (string, bool)) (*query.Expr, bool, error) {
+	need := func(lo, hi int) error {
+		if len(args) < lo || len(args) > hi {
+			return fmt.Errorf("%w: %s called with wrong number of arguments (%d)", ErrSyntax, upper, len(args))
+		}
+		return nil
+	}
+	switch upper {
+	case "RANDOM":
+		if err := need(0, 0); err != nil {
+			return nil, true, err
+		}
+		return query.CallCustom(upper, func([]query.Value) (query.Value, error) {
+			return query.Float64Value(rand.Float64()), nil
+		}), true, nil
+	case "GETDATABASEENCODING":
+		if err := need(0, 0); err != nil {
+			return nil, true, err
+		}
+		return query.CallCustom(upper, func([]query.Value) (query.Value, error) {
+			return query.StringValue("UTF8"), nil
+		}, args...), true, nil
+	case "LASTVAL":
+		if err := need(0, 0); err != nil {
+			return nil, true, err
+		}
+		return query.CallCustom(upper, func([]query.Value) (query.Value, error) {
+			return seqCall(lookup, "lastval", "", "")
+		}), true, nil
+	case "NEXTVAL", "CURRVAL":
+		if err := need(1, 1); err != nil {
+			return nil, true, err
+		}
+		op := strings.ToLower(upper)
+		return query.CallCustom(upper, func(a []query.Value) (query.Value, error) {
+			if a[0].IsNullOrMissing() {
+				return query.NullValue(), nil
+			}
+			return seqCall(lookup, op, normalizeSeqName(a[0].AsString()), "")
+		}, args...), true, nil
+	case "SETVAL":
+		if err := need(2, 3); err != nil {
+			return nil, true, err
+		}
+		return query.CallCustom(upper, func(a []query.Value) (query.Value, error) {
+			for _, v := range a {
+				if v.IsNullOrMissing() {
+					return query.NullValue(), nil
+				}
+			}
+			val, err := pgCatalogArgAsInt64(a[1], "bigint")
+			if err != nil {
+				return query.Value{}, err
+			}
+			called := true
+			if len(a) == 3 {
+				if called, err = pgCatalogArgAsBool(a[2]); err != nil {
+					return query.Value{}, err
+				}
+			}
+			flag := "t"
+			if !called {
+				flag = "f"
+			}
+			return seqCall(lookup, "setval", normalizeSeqName(a[0].AsString()), strconv.FormatInt(val, 10)+"\x00"+flag)
+		}, args...), true, nil
+	}
+	return nil, false, nil
+}
+
+func seqCall(lookup func(string) (string, bool), op, name, arg string) (query.Value, error) {
+	if lookup == nil {
+		return query.Value{}, fmt.Errorf("%s: sequences are unavailable in this context", op)
+	}
+	res, ok := lookup(seqLookupPrefix + op + "\x00" + name + "\x00" + arg)
+	if !ok || len(res) < 2 {
+		return query.Value{}, fmt.Errorf("%s: sequences are unavailable in this context", op)
+	}
+	if res[0] == 'e' {
+		return query.Value{}, fmt.Errorf("%s", res[2:])
+	}
+	n, err := strconv.ParseInt(res[2:], 10, 64)
+	if err != nil {
+		return query.Value{}, err
+	}
+	return query.Int64Value(n), nil
+}

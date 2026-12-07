@@ -484,6 +484,7 @@ type sqlConn struct {
 	txDDLUnlock               func()
 	tempMu                    sync.Mutex
 	tempTables                map[string]uint64
+	seqSess                   *seqSession
 
 	paramBuf        []ParamValue
 	streamRows      streamedRows
@@ -809,6 +810,7 @@ func (c *sqlConn) execQueryAST(ctx context.Context, stmt Stmt, args []driver.Nam
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	ctx = c.withSeqSession(ctx)
 	if c.activeTx != nil {
 		return c.execQueryASTInTx(ctx, stmt, args)
 	}
@@ -960,6 +962,7 @@ func (c *sqlConn) execQueryAST(ctx context.Context, stmt Stmt, args []driver.Nam
 }
 
 func (c *sqlConn) execDMLAST(ctx context.Context, stmt Stmt, args []driver.NamedValue) (driver.Result, error) {
+	ctx = c.withSeqSession(ctx)
 	if c.inReadOnlyTx {
 		return nil, ErrReadOnlyTransaction
 	}

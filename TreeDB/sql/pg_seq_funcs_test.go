@@ -1,0 +1,241 @@
+package sql_test
+
+import (
+	"context"
+	stdsql "database/sql"
+	"strings"
+	"testing"
+
+	tdbsql "github.com/snissn/gomap/TreeDB/sql"
+)
+
+func openSeqDB(t *testing.T) (*stdsql.DB, func()) {
+	t.Helper()
+	mgr, cleanup := openTestManager(t)
+	db := tdbsql.OpenDB(mgr)
+	return db, func() { _ = db.Close(); cleanup() }
+}
+
+func seqInt(t *testing.T, c *stdsql.Conn, q string) int64 {
+	t.Helper()
+	var n int64
+	if err := c.QueryRowContext(context.Background(), q).Scan(&n); err != nil {
+		t.Fatalf("%s: %v", q, err)
+	}
+	return n
+}
+
+func seqErr(t *testing.T, c *stdsql.Conn, q, want string) {
+	t.Helper()
+	var n int64
+	err := c.QueryRowContext(context.Background(), q).Scan(&n)
+	if err == nil || !strings.Contains(err.Error(), want) {
+		t.Fatalf("%s: err = %v, want containing %q", q, err, want)
+	}
+}
+
+func TestPGSeq_RandomAndEncoding(t *testing.T) {
+	db, done := openSeqDB(t)
+	defer done()
+	seen := map[float64]bool{}
+	for i := 0; i < 50; i++ {
+		var f float64
+		if err := db.QueryRow(`SELECT random()`).Scan(&f); err != nil {
+			t.Fatal(err)
+		}
+		if f < 0 || f >= 1 {
+			t.Fatalf("random() = %v out of [0,1)", f)
+		}
+		seen[f] = true
+	}
+	if len(seen) < 2 {
+		t.Fatalf("random() returned constant value")
+	}
+	var enc string
+	if err := db.QueryRow(`SELECT getdatabaseencoding()`).Scan(&enc); err != nil || enc != "UTF8" {
+		t.Fatalf("getdatabaseencoding() = %q, %v", enc, err)
+	}
+	if _, err := db.Exec(`CREATE TABLE rt (id INT PRIMARY KEY)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO rt VALUES (1),(2),(3)`); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := db.Query(`SELECT random() FROM rt`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = rows.Close() }()
+	vals := map[float64]bool{}
+	for rows.Next() {
+		var f float64
+		if err := rows.Scan(&f); err != nil {
+			t.Fatal(err)
+		}
+		vals[f] = true
+	}
+	if len(vals) < 2 {
+		t.Fatalf("random() per-row values not distinct: %v", vals)
+	}
+}
+
+func TestPGSeq_NextvalCurrvalLastvalSetval(t *testing.T) {
+	db, done := openSeqDB(t)
+	defer done()
+	ctx := context.Background()
+	c1, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = c1.Close() }()
+
+	seqErr(t, c1, `SELECT lastval()`, "lastval is not yet defined")
+	seqErr(t, c1, `SELECT currval('s1')`, "not yet defined")
+
+	for want := int64(1); want <= 3; want++ {
+		if got := seqInt(t, c1, `SELECT nextval('s1')`); got != want {
+			t.Fatalf("nextval = %d, want %d", got, want)
+		}
+	}
+	if got := seqInt(t, c1, `SELECT currval('s1')`); got != 3 {
+		t.Fatalf("currval = %d", got)
+	}
+	if got := seqInt(t, c1, `SELECT lastval()`); got != 3 {
+		t.Fatalf("lastval = %d", got)
+	}
+	// Name normalization.
+	if got := seqInt(t, c1, `SELECT nextval('public.S1')`); got != 4 {
+		t.Fatalf("normalized nextval = %d", got)
+	}
+	// lastval follows the most recent nextval across sequences.
+	if got := seqInt(t, c1, `SELECT nextval('s2')`); got != 1 {
+		t.Fatalf("s2 nextval = %d", got)
+	}
+	if got := seqInt(t, c1, `SELECT lastval()`); got != 1 {
+		t.Fatalf("lastval after s2 = %d", got)
+	}
+	if got := seqInt(t, c1, `SELECT currval('s1')`); got != 4 {
+		t.Fatalf("currval s1 = %d", got)
+	}
+
+	// setval defaults to is_called=true.
+	if got := seqInt(t, c1, `SELECT setval('s1', 10)`); got != 10 {
+		t.Fatalf("setval = %d", got)
+	}
+	if got := seqInt(t, c1, `SELECT currval('s1')`); got != 10 {
+		t.Fatalf("currval after setval = %d", got)
+	}
+	if got := seqInt(t, c1, `SELECT nextval('s1')`); got != 11 {
+		t.Fatalf("nextval after setval = %d", got)
+	}
+	// is_called=false: next nextval returns the value itself.
+	if got := seqInt(t, c1, `SELECT setval('s1', 20, false)`); got != 20 {
+		t.Fatalf("setval false = %d", got)
+	}
+	if got := seqInt(t, c1, `SELECT nextval('s1')`); got != 20 {
+		t.Fatalf("nextval after setval(false) = %d", got)
+	}
+	if got := seqInt(t, c1, `SELECT setval('s1', 30, true)`); got != 30 {
+		t.Fatalf("setval true = %d", got)
+	}
+	if got := seqInt(t, c1, `SELECT nextval('s1')`); got != 31 {
+		t.Fatalf("nextval after setval(true) = %d", got)
+	}
+
+	// Per-session: a second connection shares the persisted counter but not currval/lastval.
+	c2, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = c2.Close() }()
+	seqErr(t, c2, `SELECT currval('s1')`, "not yet defined")
+	seqErr(t, c2, `SELECT lastval()`, "not yet defined")
+	if got := seqInt(t, c2, `SELECT nextval('s1')`); got != 32 {
+		t.Fatalf("c2 nextval = %d", got)
+	}
+	if got := seqInt(t, c1, `SELECT currval('s1')`); got != 31 {
+		t.Fatalf("c1 currval changed by c2: %d", got)
+	}
+}
+
+func TestPGSeq_NullAndArity(t *testing.T) {
+	db, done := openSeqDB(t)
+	defer done()
+	var ns stdsql.NullInt64
+	if err := db.QueryRow(`SELECT nextval(NULL)`).Scan(&ns); err != nil || ns.Valid {
+		t.Fatalf("nextval(NULL) = %v, %v", ns, err)
+	}
+	if err := db.QueryRow(`SELECT setval('x', NULL)`).Scan(&ns); err != nil || ns.Valid {
+		t.Fatalf("setval(x, NULL) = %v, %v", ns, err)
+	}
+	for _, q := range []string{`SELECT nextval()`, `SELECT setval('x')`, `SELECT random(1)`, `SELECT lastval(1)`} {
+		if err := db.QueryRow(q).Scan(&ns); err == nil {
+			t.Fatalf("%s: expected arity error", q)
+		}
+	}
+}
+
+func TestPGSeq_PersistsAcrossReopen(t *testing.T) {
+	mgr, cleanup := openTestManager(t)
+	defer cleanup()
+	db := tdbsql.OpenDB(mgr)
+	var n int64
+	for i := 0; i < 3; i++ {
+		if err := db.QueryRow(`SELECT nextval('persist')`).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_ = db.Close()
+	db2 := tdbsql.OpenDB(mgr)
+	defer func() { _ = db2.Close() }()
+	if err := db2.QueryRow(`SELECT nextval('persist')`).Scan(&n); err != nil || n != 4 {
+		t.Fatalf("nextval after reopen = %d, %v", n, err)
+	}
+}
+
+func TestPGSeq_HiddenFromTablesAndPerRow(t *testing.T) {
+	db, done := openSeqDB(t)
+	defer done()
+	if _, err := db.Exec(`CREATE TABLE seqrows (id INT PRIMARY KEY)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO seqrows VALUES (1),(2),(3)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`SELECT 1 FROM seqrows`); err != nil {
+		t.Fatal(err)
+	}
+	conn, _ := db.Conn(context.Background())
+	defer func() { _ = conn.Close() }()
+	rows, err := conn.QueryContext(context.Background(), `SELECT nextval('perrow') FROM seqrows ORDER BY id`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = rows.Close() }()
+	want := int64(1)
+	for rows.Next() {
+		var n int64
+		if err := rows.Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		if n != want {
+			t.Fatalf("per-row nextval = %d, want %d", n, want)
+		}
+		want++
+	}
+	if want != 4 {
+		t.Fatalf("rows = %d", want-1)
+	}
+	trows, err := db.Query(`SHOW TABLES`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = trows.Close() }()
+	for trows.Next() {
+		var name string
+		_ = trows.Scan(&name)
+		if strings.Contains(name, "pgseq") || name == "_treedb_sql_sequences" {
+			t.Fatalf("reserved table leaked: %q", name)
+		}
+	}
+}
