@@ -1367,6 +1367,7 @@ func (p *Shard2PCParticipant) validateAndCollectUniqueColLocksLocked(ctx context
 	}
 
 	seenCols := make(map[string]struct{}, 4)
+	existingColSet := make(map[string]struct{}, 4)
 	uniqueColSet := make(map[string]struct{}, 4)
 	for _, w := range writes {
 		if _, seen := seenCols[w.Collection]; seen {
@@ -1380,6 +1381,7 @@ func (p *Shard2PCParticipant) validateAndCollectUniqueColLocksLocked(ctx context
 			}
 			return nil, err
 		}
+		existingColSet[w.Collection] = struct{}{}
 		meta := col.Meta()
 		for _, idx := range meta.Indexes {
 			if idx.Unique {
@@ -1388,28 +1390,30 @@ func (p *Shard2PCParticipant) validateAndCollectUniqueColLocksLocked(ctx context
 			}
 		}
 	}
-	if len(uniqueColSet) == 0 {
+	if len(existingColSet) == 0 {
 		return nil, nil
 	}
 
-	uniqueCols := make([]string, 0, len(uniqueColSet))
-	for colName := range uniqueColSet {
-		if p.ordinaryColInFlight[colName] > 0 {
-			return nil, fmt.Errorf("%w: collection %q has an in-flight ordinary mutation", collections.ErrTxnConflict, colName)
+	var uniqueCols []string
+	if len(uniqueColSet) > 0 {
+		uniqueCols = make([]string, 0, len(uniqueColSet))
+		for colName := range uniqueColSet {
+			if p.ordinaryColInFlight[colName] > 0 {
+				return nil, fmt.Errorf("%w: collection %q has an in-flight ordinary mutation", collections.ErrTxnConflict, colName)
+			}
+			if owner, locked := p.uniqueColLocks[colName]; locked && owner != txnID {
+				return nil, fmt.Errorf("%w: collection %q has an active prepared unique-index transaction %q", collections.ErrTxnConflict, colName, owner)
+			}
+			uniqueCols = append(uniqueCols, colName)
 		}
-		if owner, locked := p.uniqueColLocks[colName]; locked && owner != txnID {
-			return nil, fmt.Errorf("%w: collection %q has an active prepared unique-index transaction %q", collections.ErrTxnConflict, colName, owner)
-		}
-		uniqueCols = append(uniqueCols, colName)
+		sort.Strings(uniqueCols)
 	}
-	sort.Strings(uniqueCols)
 
-	// Dry-run every write touching a unique-indexed collection through a real
+	// Dry-run every write touching an existing collection through a real
 	// collections.Transaction in exact Phase-2 sequential order, calling
-	// tx.Validate(ctx) after each step so live committed documents, within-batch
-	// duplicates, in-place swaps, BSON types (ObjectID/numeric/DateTime),
-	// multikey intermediate arrays (e.g. items.v), partial-index filters, and
-	// sparse/null rules are validated with 100% fidelity to TreeDB/collections.
+	// tx.Validate(ctx) after each step so unique constraints, non-unique typed
+	// index value types, malformed docs, and schema rules are all validated
+	// with 100% fidelity to TreeDB/collections before acknowledging Prepare.
 	tx, err := mgr.BeginTransaction(collections.TransactionOptions{})
 	if err != nil {
 		return nil, err
@@ -1417,7 +1421,7 @@ func (p *Shard2PCParticipant) validateAndCollectUniqueColLocksLocked(ctx context
 	defer func() { _ = tx.Abort() }()
 
 	for _, w := range writes {
-		if _, hasUnique := uniqueColSet[w.Collection]; !hasUnique {
+		if _, exists := existingColSet[w.Collection]; !exists {
 			continue
 		}
 		op := w.ResolvedOp

@@ -2271,3 +2271,76 @@ func TestTwoPCShardParticipant_SyncFailureRetainsPrepareAndReopenCleansLocks(t *
 	}
 	release()
 }
+
+func TestTwoPCShardParticipant_NonUniqueTypedIndexTypeMismatchFailsAtPrepare(t *testing.T) {
+	ctx := context.Background()
+	mgr := openTestCollectionManagerForTwoPC(t)
+
+	if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+		Name:    "app.typed_nonuniq",
+		Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatBSON},
+		Indexes: []collections.IndexDefinition{{
+			Name:      "idx_age_int64",
+			Field:     "age",
+			ValueType: collections.IndexValueInt64,
+			Unique:    false,
+		}},
+	}); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+
+	p := NewShard2PCParticipant(Shard2PCParticipantOptions{
+		GroupID: "group-a",
+		Manager: mgr,
+	})
+
+	badDoc, err := bson.Marshal(bson.D{{Key: "_id", Value: "u1"}, {Key: "age", Value: "not-an-int64"}})
+	if err != nil {
+		t.Fatalf("marshal badDoc: %v", err)
+	}
+	goodDoc, err := bson.Marshal(bson.D{{Key: "_id", Value: "u2"}, {Key: "age", Value: int64(42)}})
+	if err != nil {
+		t.Fatalf("marshal goodDoc: %v", err)
+	}
+
+	// String value on a non-unique IndexValueInt64 index MUST fail closed at Phase-1 Prepare!
+	if _, err := p.Prepare(ctx, "txn-type-bad", 1, []Shard2PCWrite{{
+		Collection: "app.typed_nonuniq",
+		DocumentID: []byte("u1"),
+		Document:   badDoc,
+		Op:         Shard2PCWriteInsert,
+	}}); err == nil {
+		t.Fatal("expected Prepare to fail on string value for non-unique IndexValueInt64 index")
+	}
+	if p.PreparedCount() != 0 || p.LockedKeyCount() != 0 {
+		t.Fatalf("failed Prepare must leave 0 prepared/locks, got %d/%d", p.PreparedCount(), p.LockedKeyCount())
+	}
+
+	// Valid int64 value MUST succeed at Prepare & Commit, and non-unique collection
+	// must NOT block concurrent Prepare on another key!
+	rcpt1, err := p.Prepare(ctx, "txn-type-good-1", 1, []Shard2PCWrite{{
+		Collection: "app.typed_nonuniq",
+		DocumentID: []byte("u2"),
+		Document:   goodDoc,
+		Op:         Shard2PCWriteInsert,
+	}})
+	if err != nil {
+		t.Fatalf("Prepare goodDoc: %v", err)
+	}
+	goodDoc2, _ := bson.Marshal(bson.D{{Key: "_id", Value: "u3"}, {Key: "age", Value: int64(42)}})
+	rcpt2, err := p.Prepare(ctx, "txn-type-good-2", 1, []Shard2PCWrite{{
+		Collection: "app.typed_nonuniq",
+		DocumentID: []byte("u3"),
+		Document:   goodDoc2,
+		Op:         Shard2PCWriteInsert,
+	}})
+	if err != nil {
+		t.Fatalf("concurrent Prepare on non-unique collection should not be blocked by uniqueColLocks: %v", err)
+	}
+	if err := p.Commit(ctx, "txn-type-good-1", rcpt1.CommitToken); err != nil {
+		t.Fatalf("Commit txn-type-good-1: %v", err)
+	}
+	if err := p.Commit(ctx, "txn-type-good-2", rcpt2.CommitToken); err != nil {
+		t.Fatalf("Commit txn-type-good-2: %v", err)
+	}
+}
