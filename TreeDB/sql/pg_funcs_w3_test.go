@@ -606,3 +606,86 @@ func TestPGWave3_CodexRound1Regressions(t *testing.T) {
 		}
 	}
 }
+
+func TestPGWave3_CodexRound2Regressions(t *testing.T) {
+	mgr, cleanup := openTestManager(t)
+	defer cleanup()
+	db := tdbsql.OpenDB(mgr)
+	defer func() { _ = db.Close() }()
+
+	// 1. PostgreSQL regex newline modes: default allows '.' to match '\n', 'p' prevents it without enabling multiline anchors (#4820399176).
+	var mGot string
+	if err := db.QueryRow(`SELECT regexp_matches($1, 'a.b')`, "a\nb").Scan(&mGot); err != nil {
+		t.Fatalf("regexp_matches default dotAll err: %v", err)
+	}
+	if mGot != `["a\nb"]` {
+		t.Fatalf("regexp_matches('a\\nb', 'a.b') = %q, want [\"a\\nb\"]", mGot)
+	}
+	var ns stdsql.NullString
+	if err := db.QueryRow(`SELECT regexp_matches($1, 'a.b', 'p')`, "a\nb").Scan(&ns); err != nil || ns.Valid {
+		t.Fatalf("regexp_matches('a\\nb', 'a.b', 'p') = (%v, %v), want NULL", ns, err)
+	}
+	if err := db.QueryRow(`SELECT regexp_matches($1, '^b', 'p')`, "a\nb").Scan(&ns); err != nil || ns.Valid {
+		t.Fatalf("regexp_matches('a\\nb', '^b', 'p') = (%v, %v), want NULL", ns, err)
+	}
+	if err := db.QueryRow(`SELECT regexp_matches($1, '^b', 'n')`, "a\nb").Scan(&mGot); err != nil {
+		t.Fatalf("regexp_matches('a\\nb', '^b', 'n') err: %v", err)
+	}
+	if mGot != `["b"]` {
+		t.Fatalf("regexp_matches('a\\nb', '^b', 'n') = %q, want [\"b\"]", mGot)
+	}
+	var pos int64
+	if err := db.QueryRow(`SELECT regexp_instr($1, 'a.b')`, "a\nb").Scan(&pos); err != nil || pos != 1 {
+		t.Fatalf("regexp_instr('a\\nb', 'a.b') = (%d, %v), want 1", pos, err)
+	}
+	if err := db.QueryRow(`SELECT regexp_instr($1, 'a.b', 1, 1, 0, 'p')`, "a\nb").Scan(&pos); err != nil || pos != 0 {
+		t.Fatalf("regexp_instr('a\\nb', 'a.b', 'p') = (%d, %v), want 0", pos, err)
+	}
+
+	// 2. to_number: consume numeric template alongside input including quoted literals (#4820399182).
+	numCases := []struct {
+		sql  string
+		want float64
+	}{
+		{`SELECT to_number('12x34', '99"x"99')`, 1234},
+		{`SELECT to_number('12foo34.5', '99"foo"99.9')`, 1234.5},
+		{`SELECT to_number('12.5', '999.99')`, 12.5},
+		{`SELECT to_number('<123.45>', '999.99PR')`, -123.45},
+		{`SELECT to_number('123-', '999MI')`, -123},
+	}
+	for _, tc := range numCases {
+		var got float64
+		if err := db.QueryRow(tc.sql).Scan(&got); err != nil {
+			t.Fatalf("%s: err: %v", tc.sql, err)
+		}
+		if math.Abs(got-tc.want) > 1e-9 {
+			t.Fatalf("%s: got %v, want %v", tc.sql, got, tc.want)
+		}
+	}
+
+	// 3. pg_input_is_valid numeric(p,s): check precision after half-away-from-zero scale rounding (#4820399189).
+	validNumCases := []struct {
+		val  string
+		typ  string
+		want bool
+	}{
+		{"999.99", "numeric(4,1)", false},
+		{"999.95", "numeric(4,1)", false},
+		{"-999.95", "numeric(4,1)", false},
+		{"999.94", "numeric(4,1)", true},
+		{"999.89", "numeric(4,1)", true},
+		{"0.995", "numeric(2,2)", false},
+		{"0.994", "numeric(2,2)", true},
+		{"9.9995e2", "numeric(4,1)", false},
+		{"9.9994e2", "numeric(4,1)", true},
+	}
+	for _, tc := range validNumCases {
+		var got bool
+		if err := db.QueryRow(`SELECT pg_input_is_valid($1, $2)`, tc.val, tc.typ).Scan(&got); err != nil {
+			t.Fatalf("pg_input_is_valid(%q, %q): err: %v", tc.val, tc.typ, err)
+		}
+		if got != tc.want {
+			t.Fatalf("pg_input_is_valid(%q, %q) = %v, want %v", tc.val, tc.typ, got, tc.want)
+		}
+	}
+}

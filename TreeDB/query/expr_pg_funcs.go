@@ -300,18 +300,74 @@ func pgIsValidNumeric(trimmed string, mods []int) bool {
 	if prec < 1 || scale < 0 || scale > prec {
 		return false
 	}
-	// Count significant integer digits (ignoring leading zeros).
-	sigInt := 0
-	nzStart := intStart
-	for nzStart < intStart+intDigits && trimmed[nzStart] == '0' {
-		nzStart++
+	maxIntDigits := int64(prec - scale)
+
+	// Helper to read digit at 10^pow from the parsed mantissa+exponent without allocation.
+	// Integer digits occupy raw powers [0 .. intDigits-1]; fractional digits occupy [-fracDigits .. -1].
+	// With exponent expVal, digit at power p corresponds to raw power r = p - expVal.
+	fracStart := intStart + intDigits
+	if fracStart < len(trimmed) && trimmed[fracStart] == '.' {
+		fracStart++
 	}
-	sigInt = (intStart + intDigits) - nzStart
-	effInt := int64(sigInt) + expVal
-	if effInt > int64(prec-scale) {
+	digitAtPow := func(p int64) byte {
+		r := p - expVal
+		if r >= 0 {
+			if r >= int64(intDigits) {
+				return '0'
+			}
+			return trimmed[intStart+intDigits-1-int(r)]
+		}
+		fIdx := -r - 1
+		if fIdx >= int64(fracDigits) {
+			return '0'
+		}
+		return trimmed[fracStart+int(fIdx)]
+	}
+
+	// Find most-significant non-zero digit power.
+	hasNonZero := false
+	var msbPow int64
+	for k := 0; k < intDigits; k++ {
+		if trimmed[intStart+k] != '0' {
+			msbPow = int64(intDigits-1-k) + expVal
+			hasNonZero = true
+			break
+		}
+	}
+	if !hasNonZero {
+		for k := 0; k < fracDigits; k++ {
+			if trimmed[fracStart+k] != '0' {
+				msbPow = int64(-1-k) + expVal
+				hasNonZero = true
+				break
+			}
+		}
+	}
+	if !hasNonZero {
+		return true
+	}
+
+	// Effective integer digits before rounding is msbPow + 1 (can be <= 0 for |x| < 1).
+	if msbPow+1 > maxIntDigits {
 		return false
 	}
-	return true
+	if msbPow+1 < maxIntDigits {
+		return true
+	}
+
+	// msbPow + 1 == maxIntDigits: check whether half-away-from-zero rounding at
+	// scale carries all the way past msbPow and overflows maxIntDigits.
+	roundPow := -int64(scale) - 1
+	if digitAtPow(roundPow) < '5' {
+		return true
+	}
+	// Rounding carries past msbPow iff every kept digit from msbPow down to -scale is '9'.
+	for p := msbPow; p >= -int64(scale); p-- {
+		if digitAtPow(p) != '9' {
+			return true
+		}
+	}
+	return false
 }
 
 func pgFitsCharLimit(s string, maxRunes int) bool {
@@ -2089,57 +2145,156 @@ func (ce *CompiledExpr) evalToNumber(tuple []Value, meta RowMeta, arena *ByteAre
 		return nil
 	}
 
+	// Walk format template alongside input string per PostgreSQL numeric_to_number semantics.
 	neg := false
 	hasDot := false
 	hasDigits := false
 	si := 0
-	for si < len(s) && (s[si] == ' ' || s[si] == '\t') {
-		si++
+	skipInputSpaces := func() {
+		for si < len(s) && (s[si] == ' ' || s[si] == '\t') {
+			si++
+		}
 	}
-	// Leading sign or PR '<'
-	if si < len(s) {
-		switch s[si] {
-		case '-':
-			neg = true
-			si++
-		case '+':
-			si++
-		case '<':
-			neg = true
-			si++
+	consumeLeadingSign := func() {
+		skipInputSpaces()
+		if si < len(s) {
+			switch s[si] {
+			case '-':
+				neg = true
+				si++
+			case '+':
+				si++
+			case '<':
+				neg = true
+				si++
+			}
 		}
 	}
 
-	// Walk format string and input simultaneously, extracting digits and decimal point.
-	fmtHasDot := strings.ContainsAny(fmtStr, ".Dd")
-	for si < len(s) {
-		c := s[si]
+	inFrac := false
+	for fi := 0; fi < len(fmtStr); {
+		if fmtStr[fi] == '"' {
+			fi++
+			for fi < len(fmtStr) && fmtStr[fi] != '"' {
+				if fmtStr[fi] == '\\' && fi+1 < len(fmtStr) {
+					fi++
+				}
+				_, fsz := utf8.DecodeRuneInString(fmtStr[fi:])
+				if fsz <= 0 {
+					fsz = 1
+				}
+				fi += fsz
+				if si < len(s) {
+					_, ssz := utf8.DecodeRuneInString(s[si:])
+					if ssz <= 0 {
+						ssz = 1
+					}
+					si += ssz
+				}
+			}
+			if fi < len(fmtStr) && fmtStr[fi] == '"' {
+				fi++
+			}
+			continue
+		}
+
+		rest := fmtStr[fi:]
 		switch {
-		case c >= '0' && c <= '9':
-			if err := appendNum(c); err != nil {
-				return Value{}, err
+		case hasPrefixFold(rest, "FM"):
+			fi += 2
+		case hasPrefixFold(rest, "MI"):
+			skipInputSpaces()
+			if si < len(s) {
+				if s[si] == '-' {
+					neg = true
+					si++
+				} else if s[si] == '+' {
+					si++
+				}
 			}
-			hasDigits = true
-		case c == '.' && fmtHasDot && !hasDot:
-			if err := appendNum('.'); err != nil {
-				return Value{}, err
+			fi += 2
+		case hasPrefixFold(rest, "PR"):
+			skipInputSpaces()
+			if si < len(s) && s[si] == '>' {
+				si++
 			}
-			hasDot = true
-		case c == ',' || c == '$' || c == ' ' || c == '\t' || c == '>':
-			// Skip formatting separators/currency/whitespace.
-		case c == '-':
-			neg = true
-		case c == '+':
-			// positive sign
+			fi += 2
+		case hasPrefixFold(rest, "PL") || hasPrefixFold(rest, "SG"):
+			skipInputSpaces()
+			if si < len(s) {
+				if s[si] == '-' {
+					neg = true
+					si++
+				} else if s[si] == '+' {
+					si++
+				}
+			}
+			fi += 2
+		case fmtStr[fi] == 'S' || fmtStr[fi] == 's':
+			skipInputSpaces()
+			if si < len(s) {
+				if s[si] == '-' {
+					neg = true
+					si++
+				} else if s[si] == '+' {
+					si++
+				}
+			}
+			fi++
+		case fmtStr[fi] == '9' || fmtStr[fi] == '0':
+			if !hasDigits && !inFrac {
+				consumeLeadingSign()
+			}
+			if si < len(s) && s[si] >= '0' && s[si] <= '9' {
+				if err := appendNum(s[si]); err != nil {
+					return Value{}, err
+				}
+				hasDigits = true
+				si++
+			}
+			fi++
+		case fmtStr[fi] == '.' || fmtStr[fi] == 'D' || fmtStr[fi] == 'd':
+			inFrac = true
+			if !hasDot && si < len(s) && s[si] == '.' {
+				if err := appendNum('.'); err != nil {
+					return Value{}, err
+				}
+				hasDot = true
+				si++
+			}
+			fi++
+		case fmtStr[fi] == ',' || fmtStr[fi] == 'G' || fmtStr[fi] == 'g':
+			if si < len(s) && s[si] == ',' {
+				si++
+			}
+			fi++
+		case fmtStr[fi] == '$' || fmtStr[fi] == 'L' || fmtStr[fi] == 'l':
+			if !hasDigits {
+				consumeLeadingSign()
+			}
+			skipInputSpaces()
+			if si < len(s) && s[si] == '$' {
+				si++
+			}
+			fi++
+		case fmtStr[fi] == ' ' || fmtStr[fi] == '\t':
+			skipInputSpaces()
+			fi++
 		default:
-			// Allow stopping at trailing non-digit if we already parsed digits.
-			if hasDigits {
-				goto doneScan
+			_, fsz := utf8.DecodeRuneInString(fmtStr[fi:])
+			if fsz <= 0 {
+				fsz = 1
+			}
+			fi += fsz
+			if si < len(s) {
+				_, ssz := utf8.DecodeRuneInString(s[si:])
+				if ssz <= 0 {
+					ssz = 1
+				}
+				si += ssz
 			}
 		}
-		si++
 	}
-doneScan:
 	if !hasDigits {
 		return Float64Value(0), nil
 	}
@@ -2162,17 +2317,33 @@ func translatePGRegexpFlags(pattern, flags string, allowGlobal bool) (compiledPa
 	if len(pattern) > maxRegexpPatternBytes {
 		return "", false, fmt.Errorf("regular expression pattern length %d exceeds maximum %d bytes", len(pattern), maxRegexpPatternBytes)
 	}
-	var caseInsensitive, multiLine, dotAll bool
+	// PostgreSQL default newline mode is non-newline-sensitive ('s'):
+	// '.' matches '\n' (dotAll=true) and '^'/'$' match only string boundaries (multiLine=false).
+	caseInsensitive := false
+	multiLine := false
+	dotAll := true
 	for i := 0; i < len(flags); i++ {
 		switch flags[i] {
 		case 'i':
 			caseInsensitive = true
 		case 'c':
 			caseInsensitive = false
-		case 'm', 'n':
-			multiLine = true
-		case 's', 'p':
+		case 's':
+			// Non-newline-sensitive: '.' matches '\n', '^'/'$' match string boundaries.
 			dotAll = true
+			multiLine = false
+		case 'm', 'n':
+			// Newline-sensitive: '.' does not match '\n', '^'/'$' match line boundaries.
+			dotAll = false
+			multiLine = true
+		case 'p':
+			// Partial newline-sensitive: '.' does not match '\n', '^'/'$' match string boundaries.
+			dotAll = false
+			multiLine = false
+		case 'w':
+			// Inverse partial newline-sensitive: '.' matches '\n', '^'/'$' match line boundaries.
+			dotAll = true
+			multiLine = true
 		case 'g':
 			if !allowGlobal {
 				return "", false, fmt.Errorf("regexp_instr does not support the global option")
