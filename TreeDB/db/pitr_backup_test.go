@@ -162,7 +162,7 @@ func TestPITRBackupRestoreLatestLSN(t *testing.T) {
 
 	restoreDir := filepath.Join(t.TempDir(), "restored-latest")
 	res, err := RestorePITRBackup(archiveDir, restoreDir, PITRRestoreOptions{TargetLSN: 0})
-	if !rootpublication.StableRelativeNamespaceSupported() {
+	if !rootpublication.StableNamespaceCreationSupported() {
 		if !errors.Is(err, rootpublication.ErrNamespacePersistenceUnsupported) {
 			t.Fatalf("RestorePITRBackup(latest) on unsupported namespace: err=%v want ErrNamespacePersistenceUnsupported", err)
 		}

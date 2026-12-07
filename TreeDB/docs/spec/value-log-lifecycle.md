@@ -1358,8 +1358,10 @@ strictly above each lane's remote `FileID` floor and each namespace's remote
     remaining references across BOTH the current visible root AND every
     independently recoverable durable-root slot and pending publication (using
     the same `RecoverableRootSet` reachability and revalidation authority as
-    local segment retirement), so the caller or object-store lifecycle layer
-    can safely unmount or garbage-collect the cold object externally without
-    breaking crash recovery.
+    local segment retirement), AND zero active historical snapshot or in-flight
+    reader pins (`MinPinnedSnapshotCommitSeq() >= verifiedCommitSeq`) remain
+    that could still read an older basis, so the caller or object-store
+    lifecycle layer can safely unmount or garbage-collect the cold object
+    externally without breaking crash recovery or live snapshot reads.
 
 

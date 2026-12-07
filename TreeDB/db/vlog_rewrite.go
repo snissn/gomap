@@ -2279,13 +2279,22 @@ func (db *DB) valueLogRewriteOnlineWithOwner(ctx context.Context, opts ValueLogR
 		// Only advertise a mounted remote segment as retired when it is
 		// unreferenced across BOTH the visible root AND every independently
 		// recoverable durable-root slot / pending publication (matching the
-		// recoverable-root authority required before local segment retirement).
+		// recoverable-root authority required before local segment retirement),
+		// AND no historical snapshot or in-flight snapshot acquisition pins a
+		// commit older than the verified commit sequence.
 		recoverableRoots, recErr := db.captureRecoverableRootSetWithMaintenanceLockHeld(context.Background())
 		if recErr != nil && !errors.Is(recErr, ErrRecoverableRootSetStale) {
 			return stats, recErr
 		}
 		if recoverableRoots != nil {
-			defer recoverableRoots.Release()
+			releasedRecoverable := false
+			releaseRecoverable := func() {
+				if !releasedRecoverable {
+					releasedRecoverable = true
+					recoverableRoots.Release()
+				}
+			}
+			defer releaseRecoverable()
 			recoverableReferenced, refErr := db.referencedValueLogSegmentsForRecoverableRootSet(context.Background(), recoverableRoots)
 			if refErr != nil && !errors.Is(refErr, ErrRecoverableRootSetStale) {
 				return stats, refErr
@@ -2294,11 +2303,17 @@ func (db *DB) valueLogRewriteOnlineWithOwner(ctx context.Context, opts ValueLogR
 				pendingAppendIDs := db.pendingValueLogAppendFileIDs()
 				db.publishPrepareMu.Lock()
 				revalErr := recoverableRoots.revalidateWithPublishPrepareLockHeld()
+				verifiedCommitSeq := db.currentCommitSeq()
 				db.publishPrepareMu.Unlock()
+				// Release our own recoverable-root capture pin before sampling
+				// active snapshot/reader pins so we do not count ourselves.
+				releaseRecoverable()
 				if revalErr != nil && !errors.Is(revalErr, ErrRecoverableRootSetStale) {
 					return stats, revalErr
 				}
-				if revalErr == nil {
+				minPinnedSeq := db.MinPinnedSnapshotCommitSeq()
+				hasHistoricalReaderPin := minPinnedSeq == 0 || minPinnedSeq < verifiedCommitSeq
+				if revalErr == nil && !hasHistoricalReaderPin {
 					recordIfRetiredRemote := func(id uint32) {
 						if _, isRemote := remoteFiles[id]; !isRemote {
 							return

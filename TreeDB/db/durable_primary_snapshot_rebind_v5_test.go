@@ -83,7 +83,7 @@ func TestPrimarySnapshotRebindBothFilesDependenciesAndOlderSlot(t *testing.T) {
 			})
 			err = RebindDurableRootSnapshotV1(target)
 			restore()
-			if !errors.Is(err, cutErr) && (rootpublication.StableRelativeNamespaceSupported() || !errors.Is(err, rootpublication.ErrNamespacePersistenceUnsupported)) {
+			if !errors.Is(err, cutErr) && (rootpublication.StableNamespaceCreationSupported() || !errors.Is(err, rootpublication.ErrNamespacePersistenceUnsupported)) {
 				t.Fatalf("rebind cut %v", err)
 			}
 			for i, path := range paths {
@@ -100,7 +100,7 @@ func TestPrimarySnapshotRebindBothFilesDependenciesAndOlderSlot(t *testing.T) {
 				_ = copied.Close()
 				t.Fatal("copied dependency admitted without rebind")
 			}
-			if !rootpublication.StableRelativeNamespaceSupported() {
+			if !rootpublication.StableNamespaceCreationSupported() {
 				if err = RebindDurableRootSnapshotV1(target); !errors.Is(err, rootpublication.ErrNamespacePersistenceUnsupported) {
 					t.Fatalf("repeated platform refusal: %v", err)
 				}

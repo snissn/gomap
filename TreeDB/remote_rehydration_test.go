@@ -493,3 +493,110 @@ func TestHybridRemoteRehydration_ExplicitSourceFileIDs(t *testing.T) {
 		}
 	}
 }
+
+func TestHybridRemoteRehydration_DefersRetirementWhileHistoricalSnapshotOpen(t *testing.T) {
+	dstDir, captured, want := buildRemoteIndexOnlyFixture(t, 48)
+	segs, _ := makeCapturedRemoteSegs(captured)
+
+	opts := OptionsFor(ProfileDurable, dstDir)
+	opts.ReadOnly = false
+	opts.IndexOuterLeavesInValueLog = true
+	opts.ValueLog.PointerThreshold = 64
+	opts.ValueLog.RemoteSegments = segs
+	opts.ValueLog.AllowHybridRemoteReadWrite = true
+
+	rw, err := Open(opts)
+	if err != nil {
+		t.Fatalf("Open hybrid RW: %v", err)
+	}
+	defer func() {
+		if rw != nil {
+			_ = rw.Close()
+		}
+	}()
+
+	// Hold an open historical snapshot referencing all cold remote-backed keys.
+	snap := rw.AcquireSnapshot()
+	if snap == nil {
+		t.Fatalf("AcquireSnapshot returned nil")
+	}
+	defer func() {
+		if snap != nil {
+			_ = snap.Close()
+		}
+	}()
+
+	// Delete all cold keys and advance both dual-meta durable recovery slots past
+	// the pre-delete root while snap remains open.
+	b := rw.NewBatch()
+	for k := range want {
+		if err := b.Delete([]byte(k)); err != nil {
+			t.Fatalf("Delete %s: %v", k, err)
+		}
+	}
+	if err := b.WriteSync(); err != nil {
+		t.Fatalf("WriteSync deletes: %v", err)
+	}
+	if err := b.Close(); err != nil {
+		t.Fatalf("batch Close: %v", err)
+	}
+	if err := rw.Checkpoint(); err != nil {
+		t.Fatalf("Checkpoint 1: %v", err)
+	}
+	for i := 0; i < 2; i++ {
+		if err := rw.SetSync([]byte(fmt.Sprintf("snap-advance-%d", i)), []byte("v")); err != nil {
+			t.Fatalf("SetSync snap-advance-%d: %v", i, err)
+		}
+		if err := rw.Checkpoint(); err != nil {
+			t.Fatalf("Checkpoint snap-advance-%d: %v", i, err)
+		}
+	}
+
+	ctx := context.Background()
+	// While snap is open, remote segments MUST NOT be advertised as retired even
+	// though both durable recovery slots have advanced.
+	pinnedStats, err := rw.ValueLogRewriteOnline(ctx, db.ValueLogRewriteOnlineOptions{
+		AllowRemoteRehydration: true,
+		MinSegmentStaleRatio:   0.5,
+		MinSegmentStaleBytes:   1,
+	})
+	if err != nil {
+		t.Fatalf("ValueLogRewriteOnline while snapshot open: %v", err)
+	}
+	if len(pinnedStats.RetiredRemoteSegmentIDs) != 0 || len(pinnedStats.RetiredRemoteSegmentPaths) != 0 {
+		t.Fatalf("advertised retired remote segments while historical snapshot still open: ids=%v paths=%v",
+			pinnedStats.RetiredRemoteSegmentIDs, pinnedStats.RetiredRemoteSegmentPaths)
+	}
+
+	// Verify the historical snapshot still reads every cold remote-backed key cleanly.
+	for k, wantVal := range want {
+		gotVal, err := snap.Get([]byte(k))
+		if err != nil {
+			t.Fatalf("snap.Get(%s): %v", k, err)
+		}
+		if !bytes.Equal(gotVal, wantVal) {
+			t.Fatalf("snap.Get(%s) mismatch", k)
+		}
+	}
+
+	// Release the historical snapshot.
+	if err := snap.Close(); err != nil {
+		t.Fatalf("snap.Close: %v", err)
+	}
+	snap = nil
+
+	// Now that no historical snapshot or recoverable root references the remote
+	// value_vlog segment(s), a subsequent rehydration pass reports them as retired.
+	retiredStats, err := rw.ValueLogRewriteOnline(ctx, db.ValueLogRewriteOnlineOptions{
+		AllowRemoteRehydration: true,
+		MinSegmentStaleRatio:   0.5,
+		MinSegmentStaleBytes:   1,
+	})
+	if err != nil {
+		t.Fatalf("ValueLogRewriteOnline after snapshot close: %v", err)
+	}
+	if len(retiredStats.RetiredRemoteSegmentIDs) == 0 || len(retiredStats.RetiredRemoteSegmentIDs) != len(retiredStats.RetiredRemoteSegmentPaths) {
+		t.Fatalf("expected retired remote segments after snapshot close, got ids=%v paths=%v",
+			retiredStats.RetiredRemoteSegmentIDs, retiredStats.RetiredRemoteSegmentPaths)
+	}
+}
