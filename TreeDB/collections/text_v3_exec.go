@@ -860,6 +860,8 @@ func (r *TextV3Reader) planExpr(expr TextV3Expr) (*textV3Plan, error) {
 			return r.planExpr(e.children[0])
 		}
 		plans := make([]*textV3Plan, 0, len(e.children))
+		var flatTerms []TextV3TermInfo
+		allTerms := true
 		var sumCost uint64
 		for _, ch := range e.children {
 			p, err := r.planExpr(ch)
@@ -871,6 +873,13 @@ func (r *TextV3Reader) planExpr(expr TextV3Expr) (*textV3Plan, error) {
 			}
 			if p.kind == textV3PlanMatchAll {
 				return p, nil
+			}
+			if p.kind == textV3PlanTerm {
+				flatTerms = append(flatTerms, p.term)
+			} else if p.kind == textV3PlanOr && len(p.terms) > 0 && len(p.children) == 0 {
+				flatTerms = append(flatTerms, p.terms...)
+			} else {
+				allTerms = false
 			}
 			if p.kind == textV3PlanOr && len(p.children) > 0 {
 				plans = append(plans, p.children...)
@@ -885,6 +894,13 @@ func (r *TextV3Reader) planExpr(expr TextV3Expr) (*textV3Plan, error) {
 		}
 		if len(plans) == 1 {
 			return plans[0], nil
+		}
+		if allTerms && len(flatTerms) >= 2 {
+			return &textV3Plan{
+				kind:  textV3PlanOr,
+				cost:  sumCost,
+				terms: flatTerms,
+			}, nil
 		}
 		return &textV3Plan{
 			kind:     textV3PlanOr,
@@ -1232,14 +1248,15 @@ func (r *TextV3Reader) canUseBitsetForOr(plan *textV3Plan, earlyExit bool) bool 
 
 func (r *TextV3Reader) buildOrBitset(plan *textV3Plan) (*textV3Bitset, bool, error) {
 	if len(plan.terms) > 0 && len(plan.children) == 0 {
-		iters := make([]*TextV3PostingIter, len(plan.terms))
+		iters, err := r.ReadPostingsBatch(plan.terms)
+		if err != nil {
+			return nil, false, err
+		}
 		var maxDoc uint32
-		for i, info := range plan.terms {
-			pit, err := r.ReadPostings(info)
-			if err != nil {
-				return nil, false, err
+		for _, pit := range iters {
+			if pit == nil {
+				continue
 			}
-			iters[i] = pit
 			if m := pit.maxDocID(); m > maxDoc {
 				maxDoc = m
 			}
@@ -1249,6 +1266,9 @@ func (r *TextV3Reader) buildOrBitset(plan *textV3Plan) (*textV3Bitset, bool, err
 		}
 		bs := newTextV3Bitset(maxDoc)
 		for _, pit := range iters {
+			if pit == nil {
+				continue
+			}
 			for {
 				doc, ok := pit.Next()
 				if !ok {
@@ -1269,12 +1289,12 @@ func (r *TextV3Reader) buildOrBitset(plan *textV3Plan) (*textV3Bitset, bool, err
 	if maxDoc == 0 || maxDoc > textV3BitsetMaxDocs {
 		return nil, false, nil
 	}
+	iters, err := r.materializePlanSlice(plan.children, false)
+	if err != nil {
+		return nil, false, err
+	}
 	bs := newTextV3Bitset(maxDoc - 1)
-	for _, ch := range plan.children {
-		it, err := r.materializePlan(ch, false)
-		if err != nil {
-			return nil, false, err
-		}
+	for _, it := range iters {
 		for {
 			doc, ok := it.Next()
 			if !ok {
@@ -1295,6 +1315,48 @@ func (r *TextV3Reader) buildOrBitset(plan *textV3Plan) (*textV3Bitset, bool, err
 	return bs, true, nil
 }
 
+func (r *TextV3Reader) materializePlanSlice(plans []*textV3Plan, earlyExit bool) ([]textV3DocIter, error) {
+	iters := make([]textV3DocIter, len(plans))
+	var termInfos []TextV3TermInfo
+	var termSlots []int
+	for i, ch := range plans {
+		if ch.kind == textV3PlanTerm {
+			termInfos = append(termInfos, ch.term)
+			termSlots = append(termSlots, i)
+		}
+	}
+	if len(termInfos) >= 2 {
+		pits, err := r.ReadPostingsBatch(termInfos)
+		if err != nil {
+			return nil, err
+		}
+		for k, slot := range termSlots {
+			if pits[k] == nil {
+				iters[slot] = textV3EmptyIter{}
+			} else {
+				iters[slot] = &textV3PostingDocIter{it: pits[k]}
+			}
+		}
+	} else if len(termInfos) == 1 {
+		pit, err := r.ReadPostings(termInfos[0])
+		if err != nil {
+			return nil, err
+		}
+		iters[termSlots[0]] = &textV3PostingDocIter{it: pit}
+	}
+	for i, ch := range plans {
+		if iters[i] != nil {
+			continue
+		}
+		it, err := r.materializePlan(ch, earlyExit)
+		if err != nil {
+			return nil, err
+		}
+		iters[i] = it
+	}
+	return iters, nil
+}
+
 func (r *TextV3Reader) materializePlan(plan *textV3Plan, earlyExit bool) (textV3DocIter, error) {
 	switch plan.kind {
 	case textV3PlanEmpty:
@@ -1311,13 +1373,9 @@ func (r *TextV3Reader) materializePlan(plan *textV3Plan, earlyExit bool) (textV3
 		return &textV3PostingDocIter{it: pit}, nil
 
 	case textV3PlanAnd:
-		iters := make([]textV3DocIter, len(plan.children))
-		for i, ch := range plan.children {
-			it, err := r.materializePlan(ch, earlyExit)
-			if err != nil {
-				return nil, err
-			}
-			iters[i] = it
+		iters, err := r.materializePlanSlice(plan.children, earlyExit)
+		if err != nil {
+			return nil, err
 		}
 		sort.SliceStable(iters, func(i, j int) bool {
 			return iters[i].Cost() < iters[j].Cost()
@@ -1335,48 +1393,32 @@ func (r *TextV3Reader) materializePlan(plan *textV3Plan, earlyExit bool) (textV3
 			}
 		}
 		if len(plan.terms) > 0 && len(plan.children) == 0 {
-			if len(plan.terms) == 2 {
-				p0, err := r.ReadPostings(plan.terms[0])
-				if err != nil {
-					return nil, err
-				}
-				p1, err := r.ReadPostings(plan.terms[1])
-				if err != nil {
-					return nil, err
-				}
+			pits, err := r.ReadPostingsBatch(plan.terms)
+			if err != nil {
+				return nil, err
+			}
+			if len(pits) == 2 {
 				return &textV3Or2Iter{
-					a: &textV3PostingDocIter{it: p0},
-					b: &textV3PostingDocIter{it: p1},
+					a: &textV3PostingDocIter{it: pits[0]},
+					b: &textV3PostingDocIter{it: pits[1]},
 				}, nil
 			}
-			iters := make([]textV3DocIter, len(plan.terms))
-			for i, info := range plan.terms {
-				pit, err := r.ReadPostings(info)
-				if err != nil {
-					return nil, err
+			iters := make([]textV3DocIter, len(pits))
+			for i, pit := range pits {
+				if pit == nil {
+					iters[i] = textV3EmptyIter{}
+				} else {
+					iters[i] = &textV3PostingDocIter{it: pit}
 				}
-				iters[i] = &textV3PostingDocIter{it: pit}
 			}
 			return newTextV3OrHeapIter(iters), nil
 		}
-		if len(plan.children) == 2 {
-			a, err := r.materializePlan(plan.children[0], earlyExit)
-			if err != nil {
-				return nil, err
-			}
-			b, err := r.materializePlan(plan.children[1], earlyExit)
-			if err != nil {
-				return nil, err
-			}
-			return &textV3Or2Iter{a: a, b: b}, nil
+		iters, err := r.materializePlanSlice(plan.children, earlyExit)
+		if err != nil {
+			return nil, err
 		}
-		iters := make([]textV3DocIter, len(plan.children))
-		for i, ch := range plan.children {
-			it, err := r.materializePlan(ch, earlyExit)
-			if err != nil {
-				return nil, err
-			}
-			iters[i] = it
+		if len(iters) == 2 {
+			return &textV3Or2Iter{a: iters[0], b: iters[1]}, nil
 		}
 		return newTextV3OrHeapIter(iters), nil
 
@@ -1392,13 +1434,9 @@ func (r *TextV3Reader) materializePlan(plan *textV3Plan, earlyExit bool) (textV3
 		return &textV3NotIter{include: inc, exclude: exc}, nil
 
 	case textV3PlanMinMatch:
-		iters := make([]textV3DocIter, len(plan.children))
-		for i, ch := range plan.children {
-			it, err := r.materializePlan(ch, earlyExit)
-			if err != nil {
-				return nil, err
-			}
-			iters[i] = it
+		iters, err := r.materializePlanSlice(plan.children, earlyExit)
+		if err != nil {
+			return nil, err
 		}
 		return newTextV3MinMatchIter(plan.minMatch, iters), nil
 

@@ -22,6 +22,8 @@ const (
 	textV3PostingBlockMetaSize         = 9
 	textV3InitialTailReadBytes         = 64 << 10
 	textV3LexiconScanChunkBytes        = 4 << 20
+	textV3PostingsBatchMaxGap   uint64 = 64 << 10
+	textV3PostingsBatchMaxChunk uint64 = 4 << 20
 )
 
 var (
@@ -1062,6 +1064,97 @@ func (r *TextV3Reader) ReadPostings(info TextV3TermInfo) (*TextV3PostingIter, er
 	raw := make([]byte, info.PostingsLen)
 	if err := readFullAt(r.ra, raw, int64(info.PostingsOff)); err != nil {
 		return nil, fmt.Errorf("%w: read postings: %v", ErrTextV3Corrupt, err)
+	}
+	return r.parsePostingsIter(raw, info)
+}
+
+// ReadPostingsBatch fetches postings for multiple terms by coalescing nearby
+// byte ranges (gaps <= 64 KiB, chunks <= 4 MiB) into a minimal number of ReadAt
+// calls and returns iterators in the exact original infos order.
+func (r *TextV3Reader) ReadPostingsBatch(infos []TextV3TermInfo) ([]*TextV3PostingIter, error) {
+	if r == nil {
+		return nil, fmt.Errorf("%w: nil reader", ErrTextV3Corrupt)
+	}
+	if len(infos) == 0 {
+		return nil, nil
+	}
+
+	type indexedTerm struct {
+		origIdx int
+		info    TextV3TermInfo
+	}
+
+	out := make([]*TextV3PostingIter, len(infos))
+	sorted := make([]indexedTerm, 0, len(infos))
+	for i, info := range infos {
+		if info.DocFreq == 0 && info.PostingsLen == 0 {
+			continue
+		}
+		if err := r.validateTermInfoBounds(info); err != nil {
+			return nil, err
+		}
+		if info.PostingsLen < 4 {
+			return nil, fmt.Errorf("%w: postings slice too small (%d bytes)", ErrTextV3Corrupt, info.PostingsLen)
+		}
+		sorted = append(sorted, indexedTerm{origIdx: i, info: info})
+	}
+	if len(sorted) == 0 {
+		return out, nil
+	}
+
+	sort.Slice(sorted, func(i, j int) bool {
+		if sorted[i].info.PostingsOff != sorted[j].info.PostingsOff {
+			return sorted[i].info.PostingsOff < sorted[j].info.PostingsOff
+		}
+		return sorted[i].info.PostingsLen < sorted[j].info.PostingsLen
+	})
+
+	for gStart := 0; gStart < len(sorted); {
+		groupOff := sorted[gStart].info.PostingsOff
+		groupEnd := groupOff + uint64(sorted[gStart].info.PostingsLen)
+		gEnd := gStart + 1
+
+		for gEnd < len(sorted) {
+			nextOff := sorted[gEnd].info.PostingsOff
+			nextEnd := nextOff + uint64(sorted[gEnd].info.PostingsLen)
+			if nextOff > groupEnd && nextOff-groupEnd > textV3PostingsBatchMaxGap {
+				break
+			}
+			candEnd := groupEnd
+			if nextEnd > candEnd {
+				candEnd = nextEnd
+			}
+			if candEnd-groupOff > textV3PostingsBatchMaxChunk {
+				break
+			}
+			groupEnd = candEnd
+			gEnd++
+		}
+
+		buf := make([]byte, groupEnd-groupOff)
+		if err := readFullAt(r.ra, buf, int64(groupOff)); err != nil {
+			return nil, fmt.Errorf("%w: read postings batch: %v", ErrTextV3Corrupt, err)
+		}
+
+		for i := gStart; i < gEnd; i++ {
+			item := sorted[i]
+			relOff := item.info.PostingsOff - groupOff
+			slice := buf[relOff : relOff+uint64(item.info.PostingsLen)]
+			it, err := r.parsePostingsIter(slice, item.info)
+			if err != nil {
+				return nil, err
+			}
+			out[item.origIdx] = it
+		}
+		gStart = gEnd
+	}
+
+	return out, nil
+}
+
+func (r *TextV3Reader) parsePostingsIter(raw []byte, info TextV3TermInfo) (*TextV3PostingIter, error) {
+	if len(raw) < 4 {
+		return nil, fmt.Errorf("%w: postings slice too small (%d bytes)", ErrTextV3Corrupt, len(raw))
 	}
 
 	numBlocks := int(binary.LittleEndian.Uint32(raw[0:4]))

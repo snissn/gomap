@@ -18,6 +18,7 @@ type textV3CountingReaderAt struct {
 	totalReads     atomic.Int64
 	postingReads   atomic.Int64
 	lexiconReads   atomic.Int64
+	lexiconBytes   atomic.Int64
 	postingsEndOff uint64
 	lexiconStart   uint64
 }
@@ -30,6 +31,7 @@ func (c *textV3CountingReaderAt) ReadAt(p []byte, off int64) (int, error) {
 	}
 	if c.lexiconStart > 0 && uoff >= c.lexiconStart {
 		c.lexiconReads.Add(1)
+		c.lexiconBytes.Add(int64(len(p)))
 	}
 	return c.ra.ReadAt(p, off)
 }
@@ -470,28 +472,126 @@ func TestTextV3Exec_RegexpPrefixSeekAvoidsFullLexiconScan(t *testing.T) {
 	counter.lexiconStart = reader.lexiconOff
 
 	// Anchored prefix regexp should seek directly to tok042* blocks.
-	before := counter.lexiconReads.Load()
+	beforeBytes := counter.lexiconBytes.Load()
 	cnt, err := reader.Count(TextV3Regexp("tok042[0-9]{2}payload.*"))
 	if err != nil {
 		t.Fatalf("Count prefix regexp: %v", err)
 	}
-	prefixLexReads := counter.lexiconReads.Load() - before
+	prefixLexBytes := counter.lexiconBytes.Load() - beforeBytes
 	if cnt != 100 {
 		t.Fatalf("prefix regexp count: got %d want 100", cnt)
 	}
 
 	// Unanchored no-prefix regexp must scan all lexicon blocks.
-	before = counter.lexiconReads.Load()
+	beforeBytes = counter.lexiconBytes.Load()
 	cntAll, err := reader.Count(TextV3Regexp(".*042[0-9]{2}payload.*"))
 	if err != nil {
 		t.Fatalf("Count full regexp: %v", err)
 	}
-	fullLexReads := counter.lexiconReads.Load() - before
+	fullLexBytes := counter.lexiconBytes.Load() - beforeBytes
 	if cntAll != 100 {
 		t.Fatalf("full regexp count: got %d want 100", cntAll)
 	}
-	if prefixLexReads >= fullLexReads/4 {
-		t.Fatalf("expected prefix regexp to read far fewer lexicon blocks: prefix=%d full=%d", prefixLexReads, fullLexReads)
+	if prefixLexBytes >= fullLexBytes/4 {
+		t.Fatalf("expected prefix regexp to read far fewer lexicon bytes: prefix=%d full=%d", prefixLexBytes, fullLexBytes)
+	}
+}
+
+func TestTextV3CoalescedPostingsBatchReadAtCount(t *testing.T) {
+	// Index 100 consecutive "connNNN" terms plus surrounding filler terms so
+	// prefix expansion matches 100 contiguous terms in the postings section.
+	w := NewTextV3Writer(TextV3WriterOptions{Analyzer: TextAnalyzerSplitByNonAlpha})
+	const numConnTerms = 100
+	const docsPerTerm = 20
+	var docID uint32
+	for i := 0; i < numConnTerms; i++ {
+		term := fmt.Sprintf("conn%03d", i)
+		for j := 0; j < docsPerTerm; j++ {
+			if err := w.AddDocument(docID, fmt.Sprintf("aaa%03d %s zzz%03d", i, term, i)); err != nil {
+				t.Fatalf("AddDocument(%d): %v", docID, err)
+			}
+			docID++
+		}
+	}
+
+	var buf bytes.Buffer
+	if _, err := w.WriteTo(&buf); err != nil {
+		t.Fatalf("WriteTo: %v", err)
+	}
+	raw := buf.Bytes()
+	counter := &textV3CountingReaderAt{ra: bytes.NewReader(raw)}
+	reader, err := OpenTextV3Reader(counter, int64(len(raw)))
+	if err != nil {
+		t.Fatalf("OpenTextV3Reader: %v", err)
+	}
+	counter.postingsEndOff = reader.postingsOff + reader.postingsLen
+
+	// 1. Prefix query Count (bitset path): 100 terms coalesced into <= 2 posting ReadAt calls.
+	before := counter.postingReads.Load()
+	cnt, err := reader.Count(TextV3Prefix("conn"))
+	if err != nil {
+		t.Fatalf("Count(Prefix): %v", err)
+	}
+	postingReads := counter.postingReads.Load() - before
+	if cnt != numConnTerms*docsPerTerm {
+		t.Fatalf("Count(Prefix)=%d want %d", cnt, numConnTerms*docsPerTerm)
+	}
+	if postingReads > 2 {
+		t.Fatalf("expected <= 2 coalesced posting ReadAt calls for 100-term prefix Count, got %d", postingReads)
+	}
+
+	// 2. Prefix query CollectLimit (streaming early-exit path): also <= 2 posting ReadAt calls.
+	before = counter.postingReads.Load()
+	lim, err := reader.CollectLimit(TextV3Prefix("conn"), TextV3ExecOptions{}, 50)
+	if err != nil {
+		t.Fatalf("CollectLimit(Prefix): %v", err)
+	}
+	postingReadsLim := counter.postingReads.Load() - before
+	if len(lim) != 50 {
+		t.Fatalf("CollectLimit len=%d want 50", len(lim))
+	}
+	if postingReadsLim > 2 {
+		t.Fatalf("expected <= 2 coalesced posting ReadAt calls for 100-term prefix CollectLimit, got %d", postingReadsLim)
+	}
+
+	// 3. Direct ReadPostingsBatch preserves original unsorted order and handles duplicates.
+	var infos []TextV3TermInfo
+	if err := reader.ScanLexiconPrefix("conn", func(info TextV3TermInfo) (bool, error) {
+		infos = append(infos, info)
+		return true, nil
+	}); err != nil {
+		t.Fatalf("ScanLexiconPrefix: %v", err)
+	}
+	if len(infos) != numConnTerms {
+		t.Fatalf("expanded %d terms, want %d", len(infos), numConnTerms)
+	}
+	// Reverse order and duplicate the first element to test order preservation + overlap.
+	reversed := make([]TextV3TermInfo, len(infos)+1)
+	for i := range infos {
+		reversed[i] = infos[len(infos)-1-i]
+	}
+	reversed[len(infos)] = infos[0]
+
+	before = counter.postingReads.Load()
+	iters, err := reader.ReadPostingsBatch(reversed)
+	if err != nil {
+		t.Fatalf("ReadPostingsBatch: %v", err)
+	}
+	batchReads := counter.postingReads.Load() - before
+	if batchReads > 2 {
+		t.Fatalf("ReadPostingsBatch issued %d ReadAt calls, want <= 2", batchReads)
+	}
+	if len(iters) != len(reversed) {
+		t.Fatalf("ReadPostingsBatch len=%d want %d", len(iters), len(reversed))
+	}
+	// Verify reversed[0] is conn099 (docs [1980..1999]) and reversed[last] is conn000 (docs [0..19]).
+	firstDoc, ok := iters[0].Next()
+	if !ok || firstDoc != (numConnTerms-1)*docsPerTerm {
+		t.Fatalf("iters[0].Next()=%d,%v want %d,true", firstDoc, ok, (numConnTerms-1)*docsPerTerm)
+	}
+	lastDoc, ok := iters[len(iters)-1].Next()
+	if !ok || lastDoc != 0 {
+		t.Fatalf("iters[last].Next()=%d,%v want 0,true", lastDoc, ok)
 	}
 }
 
