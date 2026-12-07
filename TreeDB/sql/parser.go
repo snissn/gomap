@@ -307,7 +307,7 @@ func isBareAliasToken(k TokenKind) bool {
 }
 
 func (p *parser) isBareAlias() bool {
-	return isBareAliasToken(p.cur.Kind) && !p.isIdentWord("RETURNING")
+	return isBareAliasToken(p.cur.Kind) && !p.isIdentWord("RETURNING") && !p.isIdentWord("FOR")
 }
 
 func (p *parser) parseStatement() (Stmt, error) {
@@ -681,7 +681,11 @@ func (p *parser) parseParenthesizedSelect(depth int) (*SelectStmt, error) {
 	if err != nil {
 		return nil, err
 	}
-	if len(orderBy) == 0 && limit == nil && offset == nil {
+	locking, err := p.parseLockingClause()
+	if err != nil {
+		return nil, err
+	}
+	if len(orderBy) == 0 && limit == nil && offset == nil && locking == nil {
 		return inner, nil
 	}
 	if inner.Limit != nil || inner.Offset != nil || (len(inner.OrderBy) > 0 && len(orderBy) > 0) {
@@ -691,6 +695,7 @@ func (p *parser) parseParenthesizedSelect(depth int) (*SelectStmt, error) {
 			OrderBy:     orderBy,
 			Limit:       limit,
 			Offset:      offset,
+			Locking:     locking,
 			HasExtended: true,
 			NumParam:    p.maxParamIdx,
 		}, nil
@@ -703,6 +708,9 @@ func (p *parser) parseParenthesizedSelect(depth int) (*SelectStmt, error) {
 	}
 	if offset != nil {
 		inner.Offset = offset
+	}
+	if locking != nil {
+		inner.Locking = locking
 	}
 	if !inner.HasExtended {
 		inner.HasExtended = selectExprsNeedExtended(inner)
@@ -728,12 +736,17 @@ func (p *parser) parseTableShorthand() (*SelectStmt, error) {
 	if err != nil {
 		return nil, err
 	}
+	locking, err := p.parseLockingClause()
+	if err != nil {
+		return nil, err
+	}
 	stmt := &SelectStmt{
 		Select:   []SelectItem{{Star: true}},
 		From:     TableRef{Name: table},
 		OrderBy:  orderBy,
 		Limit:    limit,
 		Offset:   offset,
+		Locking:  locking,
 		NumParam: p.maxParamIdx,
 	}
 	stmt.HasExtended = selectExprsNeedExtended(stmt)
@@ -1236,6 +1249,13 @@ afterFrom:
 	stmt.Limit = limit
 	stmt.Offset = offset
 
+	// Optional row-locking clause: FOR [NO KEY] UPDATE | FOR [KEY] SHARE [OF ...] [NOWAIT | SKIP LOCKED]
+	locking, err := p.parseLockingClause()
+	if err != nil {
+		return nil, err
+	}
+	stmt.Locking = locking
+
 	if stmt.Where != nil && exprContainsWindow(stmt.Where) {
 		return nil, fmt.Errorf("%w: window functions are not allowed in WHERE", ErrUnsupportedSQL)
 	}
@@ -1324,6 +1344,72 @@ func (p *parser) parseLimitOffsetClauses() (limit Expr, offset Expr, err error) 
 		}
 	}
 	return limit, offset, nil
+}
+
+func (p *parser) parseLockingClause() (*SelectLockingClause, error) {
+	if !p.isIdentWord("FOR") {
+		return nil, nil
+	}
+	p.advance() // consume FOR
+	var mode RowLockMode
+	switch {
+	case p.cur.Kind == TokUpdate:
+		p.advance()
+		mode = RowLockUpdate
+	case p.isIdentWord("NO"):
+		p.advance()
+		if !p.isIdentWord("KEY") {
+			return nil, fmt.Errorf("%w: expected KEY after FOR NO at offset %d", ErrSyntax, p.cur.Pos)
+		}
+		p.advance()
+		if _, err := p.expect(TokUpdate); err != nil {
+			return nil, err
+		}
+		mode = RowLockNoKeyUpdate
+	case p.isIdentWord("SHARE"):
+		p.advance()
+		mode = RowLockShare
+	case p.isIdentWord("KEY"):
+		p.advance()
+		if !p.isIdentWord("SHARE") {
+			return nil, fmt.Errorf("%w: expected SHARE after FOR KEY at offset %d", ErrSyntax, p.cur.Pos)
+		}
+		p.advance()
+		mode = RowLockKeyShare
+	default:
+		return nil, fmt.Errorf("%w: expected UPDATE, NO KEY UPDATE, SHARE, or KEY SHARE after FOR at offset %d", ErrSyntax, p.cur.Pos)
+	}
+
+	clause := &SelectLockingClause{Mode: mode}
+
+	if p.isIdentWord("OF") {
+		p.advance()
+		for {
+			tbl, err := p.parseTableName()
+			if err != nil {
+				return nil, err
+			}
+			clause.Tables = append(clause.Tables, tbl)
+			if p.cur.Kind != TokComma {
+				break
+			}
+			p.advance()
+		}
+	}
+
+	if p.isIdentWord("NOWAIT") {
+		p.advance()
+		clause.Wait = RowLockNoWait
+	} else if p.isIdentWord("SKIP") {
+		p.advance()
+		if !p.isIdentWord("LOCKED") {
+			return nil, fmt.Errorf("%w: expected LOCKED after SKIP at offset %d", ErrSyntax, p.cur.Pos)
+		}
+		p.advance()
+		clause.Wait = RowLockSkipLocked
+	}
+
+	return clause, nil
 }
 
 func (p *parser) parseUnnest() (*UnnestClause, error) {
