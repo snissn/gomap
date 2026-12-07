@@ -3729,7 +3729,7 @@ func TestPGWire_TableFuncExtendedProtocolDescribe(t *testing.T) {
 }
 
 func TestPGWire_CommitRollbackAndChainSemantics(t *testing.T) {
-	env := startTestServer(t, Config{DefaultEngine: "row"})
+	env := startNativeTestServer(t, Config{DefaultEngine: "row"})
 	c := dialPG(t, "tcp", env.addr, false)
 	defer c.close()
 
@@ -3793,7 +3793,7 @@ func TestPGWire_CommitRollbackAndChainSemantics(t *testing.T) {
 }
 
 func TestPGWire_SetLocalSavepointAware(t *testing.T) {
-	env := startTestServer(t, Config{DefaultEngine: "row"})
+	env := startNativeTestServer(t, Config{DefaultEngine: "row"})
 	c := dialPG(t, "tcp", env.addr, false)
 	defer c.close()
 
@@ -3863,6 +3863,10 @@ func TestPGWire_SetLocalSavepointAware(t *testing.T) {
 	if show := c.simpleQuery(`SHOW sp2_only`); show.err == nil || show.err.Code != SQLStateUndefinedObject {
 		t.Fatalf("SHOW sp2_only after ROLLBACK TO sp1: expected 42704, got %+v", show)
 	}
+	// Recover from the failed ('E') state caused by SHOW sp2_only (42704) back to sp1.
+	if res := c.simpleQuery(`ROLLBACK TO SAVEPOINT sp1`); res.err != nil || res.state != 'T' {
+		t.Fatalf("ROLLBACK TO sp1 after SHOW error: err=%v state=%q", res.err, res.state)
+	}
 
 	// RELEASE SAVEPOINT promotes inner SET LOCAL to outer savepoint depth.
 	if res := c.simpleQuery(`SAVEPOINT sp_inner`); res.err != nil {
@@ -3906,7 +3910,7 @@ func TestPGWire_SetLocalSavepointAware(t *testing.T) {
 }
 
 func TestPGWire_SetTransaction(t *testing.T) {
-	env := startTestServer(t, Config{DefaultEngine: "row"})
+	env := startNativeTestServer(t, Config{DefaultEngine: "row"})
 	c := dialPG(t, "tcp", env.addr, false)
 	defer c.close()
 
@@ -3995,7 +3999,7 @@ func TestPGWire_SetTransaction(t *testing.T) {
 }
 
 func TestPGWire_MultiStmt_InTxSavepointsAndChain(t *testing.T) {
-	env := startTestServer(t, Config{DefaultEngine: "row"})
+	env := startNativeTestServer(t, Config{DefaultEngine: "row"})
 	c := dialPG(t, "tcp", env.addr, false)
 	defer c.close()
 
