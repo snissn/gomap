@@ -6068,3 +6068,103 @@ Every line is a newline-terminated JSON object:
   `TwoPCRecoveryReaper` then asynchronously drives every unresolved
   `PendingRecoveries()` entry to convergence across participants and records
   `"resolve"`.
+
+## Columnar Inverted-Index Asset (`text-v3` / `T3IX`)
+
+Immutable columnar inverted-index `.tca` assets (`TreeDB/collections/text_v3_*.go`,
+issue #6719) store sorted term lexicons, contiguous posting lists, and optional
+contiguous position lists in a single append-once binary file designed for cold
+object-storage HTTP `Range` reads over `io.ReaderAt` with zero per-`(ordinal, term)`
+B+Tree keys. All multi-byte fixed-width integers are little-endian.
+
+### Overall Layout
+
+```text
++--------------------------------------------------+
+| Header (16 B)                                    |  offset 0
++--------------------------------------------------+
+| Contiguous Postings Section                      |  [postingsOff, postingsOff+postingsLen)
++--------------------------------------------------+
+| Contiguous Positions Section (optional, 0 B off) |  [positionsOff, positionsOff+positionsLen)
++--------------------------------------------------+
+| Block-Indexed Front-Coded Lexicon Section        |  [lexiconOff, lexiconOff+lexiconLen)
++--------------------------------------------------+
+| Footer (variable, CRC32C-protected)              |  [footerOff, footerOff+footerLen)
++--------------------------------------------------+
+| Fixed Trailer (24 B, CRC32C-protected)           |  [size-24, size)
++--------------------------------------------------+
+```
+
+### Header (16 bytes, offset `0`)
+
+| Offset | Size | Field | Value / Notes |
+| --- | --- | --- | --- |
+| `0` | 4 | `magic` | ASCII `"T3IX"` |
+| `4` | 4 | `version` | `uint32(1)` |
+| `8` | 4 | `flags` | Bit `0` (`0x1`): `hasPositions`; all other bits reserved (must be `0`) |
+| `12` | 4 | `reserved` | `uint32(0)` (non-zero fails closed) |
+
+### Contiguous Postings Section
+
+Terms are serialized in ascending lexicographical byte order. Each term occupies
+one contiguous byte range `[PostingsOff, PostingsOff+PostingsLen)` (fetched in a
+single `ReadAt`), containing 128-doc blocks:
+
+- `numBlocks` (`uint32`)
+- `numBlocks` fixed 9-byte skip entries: `(maxDoc uint32, docCount uint8 [1..128], byteLen uint32)`
+- `numBlocks` block payloads concatenated in order. Each block begins with a
+  1-byte `mode`:
+  - `0..32`: LSB-first bitpacked deltas (`ceil(docCount * mode / 8)` bytes;
+    `mode == 0` encodes consecutive docIDs in 1 byte).
+  - `0xFF`: `docCount` uvarint-encoded deltas (selected when smaller than bitpacking).
+  - Delta encoding: for block `0`, `base = 0`; for block `b > 0`,
+    `base = prevBlock.maxDoc + 1`. `delta[0] = docID[0] - base`, and
+    `delta[j] = docID[j] - docID[j-1] - 1` for `j >= 1`.
+
+### Contiguous Positions Section (when `hasPositions` is set)
+
+Aligned 1:1 with the sorted terms and their 128-doc posting blocks. Each term
+occupies one contiguous byte range `[PositionsOff, PositionsOff+PositionsLen)`
+(fetched in a single `ReadAt`):
+
+- `numBlocks` (`uint32`, must match the term's posting `numBlocks`)
+- `numBlocks` per-block `byteLen` (`uint32`) entries enabling O(1) jump to block
+  `docIndex / 128`
+- `numBlocks` block payloads. Each document in the block encodes `tf` (`uvarint`,
+  `>= 1`) followed by `tf` non-decreasing delta-encoded positions (`pos[0]` as
+  `uvarint`, `pos[k] - pos[k-1]` as `uvarint`).
+
+### Block-Indexed Front-Coded Lexicon Section
+
+Sorted terms are grouped into blocks of up to `lexiconBlockSize = 64` terms:
+
+- `count` (`uint16`, `1..64`)
+- `count` front-coded entries:
+  - `sharedPrefixLen` (`uvarint`, `0` for entry `0`), `suffixLen` (`uvarint`),
+    `suffix` bytes
+  - `docFreq` (`uvarint`), `postingsOff` (`uvarint`), `postingsLen` (`uvarint`)
+  - If `hasPositions`: `positionsOff` (`uvarint`), `positionsLen` (`uvarint`)
+
+### Footer and Trailer (CRC32C)
+
+- **Footer** (`[footerOff, footerOff+footerLen)`): fixed 72-byte header
+  (`version uint32`, `flags uint32`, `docCount uint32`, `termCount uint32`,
+  `postingsOff/Len uint64`, `positionsOff/Len uint64`, `lexiconOff/Len uint64`,
+  `lexiconBlockSize uint32`, `numLexiconBlocks uint32`) followed by
+  `numLexiconBlocks` sparse index entries (`firstTermLen` uvarint + `firstTerm`,
+  `blockOff` relative to `lexiconOff` uvarint, `blockLen` uvarint, `termCount`
+  uvarint).
+- **Trailer** (last 24 bytes):
+  - `[0:8]` `footerOff` (`uint64`)
+  - `[8:12]` `footerLen` (`uint32`)
+  - `[12:16]` `footerCRC32C` (`uint32`, Castagnoli CRC-32C over `[footerOff, footerOff+footerLen)`)
+  - `[16:20]` `trailerCRC32C` (`uint32`, Castagnoli CRC-32C over `trailer[0:16] || trailer[20:24]`)
+  - `[20:24]` `magic` (`"T3IX"`)
+- **Fail-closed open:** `OpenTextV3Reader` reads up to the trailing 64 KiB (and
+  the 16-byte header if the file exceeds 64 KiB), validates header/trailer magic,
+  version, flags, reserved field, both CRC32C checksums, and all section/block
+  bounds, returning `ErrTextV3Corrupt` on any mismatch. If the entire lexicon
+  fits within the initial 64 KiB tail read, it is retained immutably in memory
+  for zero-`ReadAt` `LookupTerm` calls; otherwise `LookupTerm` performs at most
+  one `ReadAt` for the target lexicon block.
+

@@ -130,7 +130,7 @@ func MatchPhrase(
 		if maxSlop == 0 {
 			matched = matchTextV3ExactPhrase(posLists, exactIdx)
 		} else {
-			matched = matchTextV3SlopPhrase(posLists, maxSlop)
+			matched = matchTextV3SlopPhrase(posLists, maxSlop, exactIdx)
 		}
 		if matched {
 			if !onMatch(target) {
@@ -182,39 +182,49 @@ func matchTextV3ExactPhrase(posLists [][]uint32, idx []int) bool {
 	return false
 }
 
-func matchTextV3SlopPhrase(posLists [][]uint32, maxSlop int) bool {
-	if len(posLists) == 0 || len(posLists[0]) == 0 {
+// matchTextV3SlopPhrase checks whether there exist strictly increasing positions
+// p_0 < p_1 < ... < p_{k-1} (with p_i in posLists[i]) such that the total
+// intervening gap sum_{i=1..k-1} (p_i - p_{i-1} - 1) <= maxSlop.
+//
+// Because the sum telescopes to p_{k-1} - p_0 - (k - 1), for any fixed p_0,
+// greedily picking the earliest p_i > p_{i-1} at every step minimizes p_{k-1}
+// and is globally optimal. Moreover, as p_0 advances through sorted posLists[0],
+// each earliest successor index idx[i] moves monotonically forward, giving
+// O(sum len(posLists[i])) worst-case time with zero backtracking.
+func matchTextV3SlopPhrase(posLists [][]uint32, maxSlop int, idx []int) bool {
+	k := len(posLists)
+	if k == 0 {
 		return false
 	}
-	for _, start := range posLists[0] {
-		if matchTextV3SlopFrom(posLists, 1, start, 0, maxSlop) {
-			return true
+	for i := 0; i < k; i++ {
+		if len(posLists[i]) == 0 {
+			return false
 		}
+		idx[i] = 0
 	}
-	return false
-}
-
-func matchTextV3SlopFrom(posLists [][]uint32, termIdx int, prev uint32, usedSlop, maxSlop int) bool {
-	if termIdx >= len(posLists) {
+	if k == 1 {
 		return true
 	}
-	list := posLists[termIdx]
-	if len(list) == 0 || prev == ^uint32(0) {
-		return false
-	}
-	minPos := prev + 1
-	// Binary search for first position >= minPos.
-	lo := sort.Search(len(list), func(i int) bool {
-		return list[i] >= minPos
-	})
-	for i := lo; i < len(list); i++ {
-		pos := list[i]
-		gap := uint64(pos - prev - 1)
-		if gap > uint64(maxSlop-usedSlop) {
-			// Positions are sorted ascending; later positions only increase gap.
-			break
+	maxSpan := uint64(k-1) + uint64(maxSlop)
+	for _, start := range posLists[0] {
+		prev := start
+		for i := 1; i < k; i++ {
+			if prev == ^uint32(0) {
+				return false
+			}
+			minPos := prev + 1
+			list := posLists[i]
+			j := idx[i]
+			for j < len(list) && list[j] < minPos {
+				j++
+			}
+			idx[i] = j
+			if j >= len(list) {
+				return false
+			}
+			prev = list[j]
 		}
-		if matchTextV3SlopFrom(posLists, termIdx+1, pos, usedSlop+int(gap), maxSlop) {
+		if uint64(prev-start) <= maxSpan {
 			return true
 		}
 	}

@@ -457,6 +457,86 @@ func TestTextV3MatchPhraseAndSlop(t *testing.T) {
 	}
 }
 
+func TestTextV3MatchPhraseSlopLinearTimeNoBacktracking(t *testing.T) {
+	// Regression test for combinatorial backtracking: 50 repeated "a" tokens,
+	// filler, and a trailing "b" with maxSlop=50.
+	w := NewTextV3Writer(TextV3WriterOptions{
+		Analyzer:       TextAnalyzerSplitByNonAlpha,
+		StorePositions: true,
+	})
+	// Doc 0: 50 "a"s, then 55 "x"s, then "b" -> shortest span for 6-term phrase
+	// ("a","a","a","a","a","b") starts at pos 45..49 and hits "b" at pos 105:
+	// span = 105 - 45 = 60, gap = 60 - 5 = 55 > 50 (non-match, worst-case scan!).
+	var doc0 []TextToken
+	pos := 0
+	for i := 0; i < 50; i++ {
+		doc0 = append(doc0, TextToken{Term: "a", Position: pos})
+		pos++
+	}
+	for i := 0; i < 55; i++ {
+		doc0 = append(doc0, TextToken{Term: "x", Position: pos})
+		pos++
+	}
+	doc0 = append(doc0, TextToken{Term: "b", Position: pos})
+	if err := w.AddTokens(0, doc0); err != nil {
+		t.Fatalf("AddTokens(0): %v", err)
+	}
+
+	// Doc 1: 50 "a"s, then 50 "x"s, then "b" -> shortest span starts at pos 45..49
+	// and hits "b" at pos 100: gap = (100 - 45) - 5 = 50 <= 50 (exact boundary match!).
+	var doc1 []TextToken
+	pos = 0
+	for i := 0; i < 50; i++ {
+		doc1 = append(doc1, TextToken{Term: "a", Position: pos})
+		pos++
+	}
+	for i := 0; i < 50; i++ {
+		doc1 = append(doc1, TextToken{Term: "x", Position: pos})
+		pos++
+	}
+	doc1 = append(doc1, TextToken{Term: "b", Position: pos})
+	if err := w.AddTokens(1, doc1); err != nil {
+		t.Fatalf("AddTokens(1): %v", err)
+	}
+
+	data := buildTextV3Bytes(t, w)
+	r, err := OpenTextV3Reader(bytes.NewReader(data), int64(len(data)))
+	if err != nil {
+		t.Fatalf("OpenTextV3Reader: %v", err)
+	}
+
+	terms := []string{"a", "a", "a", "a", "a", "b"}
+	postings := make([]*TextV3PostingIter, len(terms))
+	positions := make([]*TextV3PositionIter, len(terms))
+	for i, term := range terms {
+		info, ok, err := r.LookupTerm(term)
+		if err != nil || !ok {
+			t.Fatalf("LookupTerm(%q): ok=%v err=%v", term, ok, err)
+		}
+		p, err := r.ReadPostings(info)
+		if err != nil {
+			t.Fatalf("ReadPostings(%q): %v", term, err)
+		}
+		pi, err := r.ReadPositions(info)
+		if err != nil {
+			t.Fatalf("ReadPositions(%q): %v", term, err)
+		}
+		postings[i] = p
+		positions[i] = pi
+	}
+
+	var matches []uint32
+	if err := MatchPhrase(postings, positions, 50, func(docID uint32) bool {
+		matches = append(matches, docID)
+		return true
+	}); err != nil {
+		t.Fatalf("MatchPhrase: %v", err)
+	}
+	if !slices.Equal(matches, []uint32{1}) {
+		t.Fatalf("matches=%v want [1]", matches)
+	}
+}
+
 func TestTextV3FailClosedCorruption(t *testing.T) {
 	w := NewTextV3Writer(TextV3WriterOptions{
 		Analyzer:       TextAnalyzerSplitByNonAlpha,
