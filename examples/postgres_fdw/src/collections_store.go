@@ -5554,7 +5554,9 @@ func rebuildEntryVectorIndexLocked(ctx context.Context, entry *collEntry) error 
 	if rberr != nil {
 		return rberr
 	}
-	// Reclaim stale/retry column asset (.tca) segments after RebuildVectorIndex.
+	// Advance durable fallback root and reclaim superseded pre-rebuild column asset
+	// (.tca) segments after RebuildVectorIndex so stale COPY parts do not linger on disk.
+	_ = entry.col.AdvanceColumnAssetDurableFallback(ctx)
 	_, _ = entry.col.ColumnAssetGC(ctx, collections.ColumnAssetGCOptions{})
 	entry.prewarmVectorSearchersLocked()
 	return nil
