@@ -32,10 +32,11 @@ const (
 
 // RowColumnDef defines one column in a strict RowSchema.
 type RowColumnDef struct {
-	Name       string        `json:"name"`
-	Type       RowColumnType `json:"type"`
-	Nullable   bool          `json:"nullable,omitempty"`
-	PrimaryKey bool          `json:"primary_key,omitempty"`
+	Name          string        `json:"name"`
+	Type          RowColumnType `json:"type"`
+	Nullable      bool          `json:"nullable,omitempty"`
+	PrimaryKey    bool          `json:"primary_key,omitempty"`
+	AutoIncrement bool          `json:"auto_increment,omitempty"`
 }
 
 // RowSchema defines an immutable, strict column schema for EngineRow and
@@ -213,6 +214,14 @@ func ValidateRowSchema(schema *RowSchema) error {
 			}
 			if col.Nullable {
 				return fmt.Errorf("collections: row_schema primary_key column %q cannot be nullable", col.Name)
+			}
+		}
+		if col.AutoIncrement {
+			if col.Type != RowColInt64 && col.Type != RowColUint64 {
+				return fmt.Errorf("collections: row_schema auto_increment column %q requires integer type (got %q)", col.Name, col.Type)
+			}
+			if col.Nullable {
+				return fmt.Errorf("collections: row_schema auto_increment column %q cannot be nullable", col.Name)
 			}
 		}
 	}

@@ -775,9 +775,58 @@ func (c *sqlConn) execQueryAST(ctx context.Context, stmt Stmt, args []driver.Nam
 		}
 		return &showTablesRows{tables: tables}, nil
 	}
+	switch s := stmt.(type) {
+	case *InsertStmt:
+		if len(s.Returning) == 0 {
+			return nil, fmt.Errorf("%w: Query requires a SELECT, EXPLAIN SELECT, SHOW TABLES, or DML RETURNING statement", ErrSyntax)
+		}
+		if c.inReadOnlyTx {
+			return nil, fmt.Errorf("%w: write statements are not permitted in read-only transactions", ErrTransactionsUnsupported)
+		}
+		if len(args) != s.NumParam {
+			return nil, fmt.Errorf("%w: expected %d query arguments, got %d", ErrSyntax, s.NumParam, len(args))
+		}
+		params, err := convertNamedValues(args)
+		if err != nil {
+			return nil, err
+		}
+		return execInsertReturning(ctx, c.connector.mgr, s, params, c.connector.cfg.defaultFormat, c.connector.cfg.queryOpts)
+	case *UpdateStmt:
+		if len(s.Returning) == 0 {
+			return nil, fmt.Errorf("%w: Query requires a SELECT, EXPLAIN SELECT, SHOW TABLES, or DML RETURNING statement", ErrSyntax)
+		}
+		if c.inReadOnlyTx {
+			return nil, fmt.Errorf("%w: write statements are not permitted in read-only transactions", ErrTransactionsUnsupported)
+		}
+		if len(args) != s.NumParam {
+			return nil, fmt.Errorf("%w: expected %d query arguments, got %d", ErrSyntax, s.NumParam, len(args))
+		}
+		params, err := convertNamedValues(args)
+		if err != nil {
+			return nil, err
+		}
+		rows, st, err := execUpdateReturning(ctx, c.connector.mgr, s, params, c.connector.cfg.queryOpts, c.connector.cfg.dmlChunkSize)
+		c.connector.recordUpdateStats(st)
+		return rows, err
+	case *DeleteStmt:
+		if len(s.Returning) == 0 {
+			return nil, fmt.Errorf("%w: Query requires a SELECT, EXPLAIN SELECT, SHOW TABLES, or DML RETURNING statement", ErrSyntax)
+		}
+		if c.inReadOnlyTx {
+			return nil, fmt.Errorf("%w: write statements are not permitted in read-only transactions", ErrTransactionsUnsupported)
+		}
+		if len(args) != s.NumParam {
+			return nil, fmt.Errorf("%w: expected %d query arguments, got %d", ErrSyntax, s.NumParam, len(args))
+		}
+		params, err := convertNamedValues(args)
+		if err != nil {
+			return nil, err
+		}
+		return execDeleteReturning(ctx, c.connector.mgr, s, params, c.connector.cfg.queryOpts, c.connector.cfg.dmlChunkSize)
+	}
 	sel, ok := stmt.(*SelectStmt)
 	if !ok {
-		return nil, fmt.Errorf("%w: Query requires a SELECT, EXPLAIN SELECT, or SHOW TABLES statement", ErrSyntax)
+		return nil, fmt.Errorf("%w: Query requires a SELECT, EXPLAIN SELECT, SHOW TABLES, or DML RETURNING statement", ErrSyntax)
 	}
 	if len(args) != sel.NumParam {
 		return nil, fmt.Errorf("%w: expected %d query arguments, got %d", ErrSyntax, sel.NumParam, len(args))
@@ -863,6 +912,17 @@ func (c *sqlConn) execDMLAST(ctx context.Context, stmt Stmt, args []driver.Named
 	}
 	switch s := stmt.(type) {
 	case *InsertStmt:
+		if len(s.Returning) > 0 {
+			rows, err := execInsertReturning(ctx, c.connector.mgr, s, params, c.connector.cfg.defaultFormat, c.connector.cfg.queryOpts)
+			if err != nil {
+				return nil, err
+			}
+			n, err := countAndCloseReturningRows(rows)
+			if err != nil {
+				return nil, err
+			}
+			return driver.RowsAffected(n), nil
+		}
 		n, err := execInsertWithQueryOpts(ctx, c.connector.mgr, s, params, c.connector.cfg.defaultFormat, c.connector.cfg.queryOpts)
 		if err != nil {
 			return nil, err
@@ -870,6 +930,18 @@ func (c *sqlConn) execDMLAST(ctx context.Context, stmt Stmt, args []driver.Named
 		return driver.RowsAffected(n), nil
 
 	case *UpdateStmt:
+		if len(s.Returning) > 0 {
+			rows, st, err := execUpdateReturning(ctx, c.connector.mgr, s, params, c.connector.cfg.queryOpts, c.connector.cfg.dmlChunkSize)
+			c.connector.recordUpdateStats(st)
+			if err != nil {
+				return nil, err
+			}
+			n, err := countAndCloseReturningRows(rows)
+			if err != nil {
+				return nil, err
+			}
+			return driver.RowsAffected(n), nil
+		}
 		n, st, err := ExecUpdate(ctx, c.connector.mgr, s, params, c.connector.cfg.queryOpts, c.connector.cfg.dmlChunkSize)
 		c.connector.recordUpdateStats(st)
 		if err != nil {
@@ -878,6 +950,17 @@ func (c *sqlConn) execDMLAST(ctx context.Context, stmt Stmt, args []driver.Named
 		return driver.RowsAffected(n), nil
 
 	case *DeleteStmt:
+		if len(s.Returning) > 0 {
+			rows, err := execDeleteReturning(ctx, c.connector.mgr, s, params, c.connector.cfg.queryOpts, c.connector.cfg.dmlChunkSize)
+			if err != nil {
+				return nil, err
+			}
+			n, err := countAndCloseReturningRows(rows)
+			if err != nil {
+				return nil, err
+			}
+			return driver.RowsAffected(n), nil
+		}
 		n, err := ExecDelete(ctx, c.connector.mgr, s, params, c.connector.cfg.queryOpts, c.connector.cfg.dmlChunkSize)
 		if err != nil {
 			return nil, err
@@ -1063,4 +1146,26 @@ func convertNamedValues(args []driver.NamedValue) ([]ParamValue, error) {
 		}
 	}
 	return params, nil
+}
+
+func countAndCloseReturningRows(rows driver.Rows) (int64, error) {
+	if rows == nil {
+		return 0, nil
+	}
+	defer rows.Close()
+	if mr, ok := rows.(*memTableRows); ok {
+		return int64(len(mr.rows)), nil
+	}
+	vals := make([]driver.Value, len(rows.Columns()))
+	var n int64
+	for {
+		err := rows.Next(vals)
+		if errors.Is(err, io.EOF) {
+			return n, nil
+		}
+		if err != nil {
+			return 0, err
+		}
+		n++
+	}
 }

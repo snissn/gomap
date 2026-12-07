@@ -760,11 +760,23 @@ func (c *sqlConn) execDMLASTInTx(ctx context.Context, stmt Stmt, args []driver.N
 	if c.inReadOnlyTx {
 		return nil, ErrReadOnlyTransaction
 	}
-	switch stmt.(type) {
+	switch s := stmt.(type) {
 	case *CreateTableStmt, *DropTableStmt, *CreateIndexStmt,
 		*DropIndexStmt, *TruncateTableStmt, *AlterTableAddColumnStmt,
 		*CreateViewStmt, *DropViewStmt:
 		return nil, fmt.Errorf("%w: DDL statements are not permitted inside a transaction", ErrTransactionsUnsupported)
+	case *InsertStmt:
+		if len(s.Returning) > 0 {
+			return nil, fmt.Errorf("%w: DML RETURNING statements are not supported inside a transaction", ErrTransactionsUnsupported)
+		}
+	case *UpdateStmt:
+		if len(s.Returning) > 0 {
+			return nil, fmt.Errorf("%w: DML RETURNING statements are not supported inside a transaction", ErrTransactionsUnsupported)
+		}
+	case *DeleteStmt:
+		if len(s.Returning) > 0 {
+			return nil, fmt.Errorf("%w: DML RETURNING statements are not supported inside a transaction", ErrTransactionsUnsupported)
+		}
 	}
 	if expected := stmtNumParams(stmt); expected >= 0 && len(args) != expected {
 		return nil, fmt.Errorf("%w: expected %d statement arguments, got %d", ErrSyntax, expected, len(args))
@@ -776,7 +788,7 @@ func (c *sqlConn) execDMLASTInTx(ctx context.Context, stmt Stmt, args []driver.N
 
 	switch s := stmt.(type) {
 	case *InsertStmt:
-		if s.Table == reservedViewsCollection {
+		if isReservedInternalCollection(s.Table) {
 			return nil, fmt.Errorf("treedb/sql: cannot INSERT into reserved collection %q", s.Table)
 		}
 		if err := c.acquireTxDDLReadLock(ctx); err != nil {
@@ -815,7 +827,7 @@ func (c *sqlConn) execDMLASTInTx(ctx context.Context, stmt Stmt, args []driver.N
 		return driver.RowsAffected(n), nil
 
 	case *UpdateStmt:
-		if s.Table == reservedViewsCollection {
+		if isReservedInternalCollection(s.Table) {
 			return nil, fmt.Errorf("treedb/sql: cannot UPDATE reserved collection %q", s.Table)
 		}
 		if err := c.acquireTxDDLReadLock(ctx); err != nil {
@@ -828,7 +840,7 @@ func (c *sqlConn) execDMLASTInTx(ctx context.Context, stmt Stmt, args []driver.N
 		return driver.RowsAffected(n), nil
 
 	case *DeleteStmt:
-		if s.Table == reservedViewsCollection {
+		if isReservedInternalCollection(s.Table) {
 			return nil, fmt.Errorf("treedb/sql: cannot DELETE from reserved collection %q", s.Table)
 		}
 		if err := c.acquireTxDDLReadLock(ctx); err != nil {
@@ -901,7 +913,7 @@ func execInsertInTx(
 		if docColIdx >= 0 {
 			return 0, fmt.Errorf("%w: raw %q document insert is not supported on strict row-schema table %q; insert declared columns instead", ErrUnsupportedSQL, stmt.Columns[docColIdx], stmt.Table)
 		}
-		ids, rowValues, err := prepareInsertRowSchema(meta.Options.RowSchema, stmt, params, idColIdx)
+		ids, rowValues, err := prepareInsertRowSchema(ctx, mgr, col, meta.Options.RowSchema, stmt, params, idColIdx)
 		if err != nil {
 			return 0, err
 		}
@@ -1402,9 +1414,23 @@ func (c *sqlConn) execQueryASTInTx(ctx context.Context, stmt Stmt, args []driver
 		}
 		return &showTablesRows{tables: tables}, nil
 	}
+	switch s := stmt.(type) {
+	case *InsertStmt:
+		if len(s.Returning) > 0 {
+			return nil, fmt.Errorf("%w: DML RETURNING statements are not supported inside a transaction", ErrTransactionsUnsupported)
+		}
+	case *UpdateStmt:
+		if len(s.Returning) > 0 {
+			return nil, fmt.Errorf("%w: DML RETURNING statements are not supported inside a transaction", ErrTransactionsUnsupported)
+		}
+	case *DeleteStmt:
+		if len(s.Returning) > 0 {
+			return nil, fmt.Errorf("%w: DML RETURNING statements are not supported inside a transaction", ErrTransactionsUnsupported)
+		}
+	}
 	sel, ok := stmt.(*SelectStmt)
 	if !ok {
-		return nil, fmt.Errorf("%w: Query requires a SELECT, EXPLAIN SELECT, or SHOW TABLES statement", ErrSyntax)
+		return nil, fmt.Errorf("%w: Query requires a SELECT, EXPLAIN SELECT, SHOW TABLES, or DML RETURNING statement", ErrSyntax)
 	}
 	if len(args) != sel.NumParam {
 		return nil, fmt.Errorf("%w: expected %d query arguments, got %d", ErrSyntax, sel.NumParam, len(args))

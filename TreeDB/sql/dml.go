@@ -6,6 +6,7 @@ import (
 	"database/sql/driver"
 	"encoding/base64"
 	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -14,6 +15,7 @@ import (
 	"math/bits"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/snissn/gomap/TreeDB/collections"
@@ -76,7 +78,7 @@ func execInsertWithQueryOpts(
 		copied.Rows = valuesToLiteralExprRows(selRows)
 		stmt = &copied
 	}
-	if stmt.Table == reservedViewsCollection {
+	if isReservedInternalCollection(stmt.Table) {
 		return 0, fmt.Errorf("treedb/sql: cannot INSERT into reserved collection %q", stmt.Table)
 	}
 	unlock, err := acquireTableReadLock(ctx, mgr, stmt.Table)
@@ -132,7 +134,7 @@ func execInsertWithQueryOpts(
 		if docColIdx >= 0 {
 			return 0, fmt.Errorf("%w: raw %q document insert is not supported on strict row-schema table %q; insert declared columns instead", ErrUnsupportedSQL, effectiveStmt.Columns[docColIdx], effectiveStmt.Table)
 		}
-		return execInsertRowSchema(col, meta.Options.RowSchema, effectiveStmt, params, idColIdx)
+		return execInsertRowSchema(ctx, mgr, col, meta.Options.RowSchema, effectiveStmt, params, idColIdx)
 	}
 
 	ids, docs, err := prepareInsertDocs(effectiveStmt, params, format, idColIdx, docColIdx)
@@ -179,7 +181,7 @@ func ExecUpdate(
 	if chunkSize <= 0 {
 		chunkSize = defaultDMLChunkSize
 	}
-	if stmt.Table == reservedViewsCollection {
+	if isReservedInternalCollection(stmt.Table) {
 		return 0, stats, fmt.Errorf("treedb/sql: cannot UPDATE reserved collection %q", stmt.Table)
 	}
 	unlock, err := acquireTableReadLock(ctx, mgr, stmt.Table)
@@ -256,7 +258,7 @@ func ExecDelete(
 	if chunkSize <= 0 {
 		chunkSize = defaultDMLChunkSize
 	}
-	if stmt.Table == reservedViewsCollection {
+	if isReservedInternalCollection(stmt.Table) {
 		return 0, fmt.Errorf("treedb/sql: cannot DELETE from reserved collection %q", stmt.Table)
 	}
 	unlock, err := acquireTableReadLock(ctx, mgr, stmt.Table)
@@ -1981,14 +1983,339 @@ func prepareInsertDocs(
 	return ids, docs, nil
 }
 
+type serialSeqKey struct {
+	dbID   any
+	table  string
+	column string
+}
+
+var (
+	serialSeqMu  sync.Mutex
+	serialSeqMap = make(map[serialSeqKey]int64)
+)
+
+type persistedSerialRecord struct {
+	Table  string `json:"table"`
+	Column string `json:"column"`
+	Value  int64  `json:"value"`
+}
+
+func serialSeqDocID(table, colName string) []byte {
+	return []byte(fmt.Sprintf("%d:%s:%s", len(table), table, colName))
+}
+
+func serialSeqTablePrefix(table string) string {
+	return fmt.Sprintf("%d:%s:", len(table), table)
+}
+
+func openOrCreateSequencesCollection(mgr *collections.CollectionManager) (*collections.Collection, error) {
+	col, err := mgr.OpenCollection(reservedSequencesCollection)
+	if err == nil {
+		return col, nil
+	}
+	if !errors.Is(err, collections.ErrCollectionNotFound) {
+		return nil, err
+	}
+	meta := collections.CollectionMeta{
+		Name: reservedSequencesCollection,
+		Options: collections.CollectionOptions{
+			DocumentFormat: collections.DocumentFormatJSON,
+		},
+	}
+	if _, _, err := mgr.CreateCollectionWithStatus(meta); err != nil {
+		return nil, err
+	}
+	return mgr.OpenCollection(reservedSequencesCollection)
+}
+
+func loadPersistedSerialValue(mgr *collections.CollectionManager, table, colName string) (int64, bool, error) {
+	if mgr == nil {
+		return 0, false, nil
+	}
+	col, err := mgr.OpenCollection(reservedSequencesCollection)
+	if err != nil {
+		if errors.Is(err, collections.ErrCollectionNotFound) {
+			return 0, false, nil
+		}
+		return 0, false, err
+	}
+	raw, err := col.Get(serialSeqDocID(table, colName))
+	if err != nil {
+		return 0, false, err
+	}
+	if len(raw) == 0 {
+		return 0, false, nil
+	}
+	var rec persistedSerialRecord
+	if err := json.Unmarshal(raw, &rec); err != nil {
+		return 0, false, fmt.Errorf("treedb/sql: corrupt SERIAL sequence metadata for %s.%s: %w", table, colName, err)
+	}
+	return rec.Value, true, nil
+}
+
+func savePersistedSerialValue(mgr *collections.CollectionManager, table, colName string, val int64) error {
+	if mgr == nil {
+		return nil
+	}
+	col, err := openOrCreateSequencesCollection(mgr)
+	if err != nil {
+		return err
+	}
+	id := serialSeqDocID(table, colName)
+	payload, err := json.Marshal(persistedSerialRecord{
+		Table:  table,
+		Column: colName,
+		Value:  val,
+	})
+	if err != nil {
+		return err
+	}
+	existing, err := col.Get(id)
+	if err != nil {
+		return err
+	}
+	if len(existing) > 0 {
+		matched, err := col.Replace(id, payload)
+		if err != nil {
+			return err
+		}
+		if matched {
+			return nil
+		}
+	}
+	_, err = col.InsertBatch([][]byte{id}, [][]byte{payload})
+	return err
+}
+
+func deletePersistedTableSerialSequences(mgr *collections.CollectionManager, table string) {
+	if mgr == nil {
+		return
+	}
+	col, err := mgr.OpenCollection(reservedSequencesCollection)
+	if err != nil {
+		return
+	}
+	prefix := serialSeqTablePrefix(table)
+	var toDelete [][]byte
+	_, _ = col.ScanDocumentIDsFunc(math.MaxInt, func(id []byte) (bool, error) {
+		if strings.HasPrefix(string(id), prefix) {
+			toDelete = append(toDelete, append([]byte(nil), id...))
+		}
+		return true, nil
+	})
+	if len(toDelete) > 0 {
+		_, _ = col.DeleteBatch(toDelete)
+	}
+}
+
+func resetTableSerialSequences(mgr *collections.CollectionManager, table string) {
+	if mgr == nil {
+		return
+	}
+	dbID := mgr.BackendIdentity()
+	serialSeqMu.Lock()
+	for k := range serialSeqMap {
+		if k.dbID == dbID && k.table == table {
+			delete(serialSeqMap, k)
+		}
+	}
+	deletePersistedTableSerialSequences(mgr, table)
+	serialSeqMu.Unlock()
+}
+
+func initColumnSerialSequence(mgr *collections.CollectionManager, table, colName string, initialVal int64) {
+	if mgr == nil {
+		return
+	}
+	key := serialSeqKey{dbID: mgr.BackendIdentity(), table: table, column: colName}
+	serialSeqMu.Lock()
+	defer serialSeqMu.Unlock()
+	if initialVal > 0 {
+		serialSeqMap[key] = initialVal
+		_ = savePersistedSerialValue(mgr, table, colName, initialVal)
+		return
+	}
+	delete(serialSeqMap, key)
+	if col, err := mgr.OpenCollection(reservedSequencesCollection); err == nil {
+		_, _ = col.DeleteDocument(serialSeqDocID(table, colName))
+	}
+}
+
+func seedSerialColumnMax(
+	ctx context.Context,
+	mgr *collections.CollectionManager,
+	col *collections.Collection,
+	table string,
+	colName string,
+) (int64, error) {
+	if col == nil {
+		return 0, nil
+	}
+	nonEmpty := false
+	if _, err := col.ScanDocumentIDsFunc(1, func(_ []byte) (bool, error) {
+		nonEmpty = true
+		return false, nil
+	}); err != nil {
+		return 0, err
+	}
+	if !nonEmpty {
+		return 0, nil
+	}
+	cp, err := query.Compile(col, mgr, query.QueryPlan{
+		CollectionName: table,
+		PostProject:    []query.NamedExpr{{Name: colName, Expr: query.Field(colName)}},
+	}, query.QueryOptions{NullSemantics: query.NullSemanticsSQL})
+	if err != nil {
+		return 0, err
+	}
+	res, err := cp.Execute(ctx)
+	if err != nil {
+		return 0, err
+	}
+	var maxVal int64
+	for _, r := range res.Rows {
+		if len(r.Values) == 0 {
+			continue
+		}
+		v := r.Values[0]
+		switch v.Kind {
+		case query.KindInt64:
+			if v.I64 > maxVal {
+				maxVal = v.I64
+			}
+		case query.KindUint64:
+			if v.U64 <= math.MaxInt64 && int64(v.U64) > maxVal {
+				maxVal = int64(v.U64)
+			}
+		}
+	}
+	return maxVal, nil
+}
+
+func nextSerialValue(
+	ctx context.Context,
+	mgr *collections.CollectionManager,
+	col *collections.Collection,
+	table string,
+	colName string,
+) (int64, error) {
+	var dbID any
+	if mgr != nil {
+		dbID = mgr.BackendIdentity()
+	}
+	key := serialSeqKey{dbID: dbID, table: table, column: colName}
+	serialSeqMu.Lock()
+	cur, ok := serialSeqMap[key]
+	serialSeqMu.Unlock()
+	if !ok {
+		persisted, _, err := loadPersistedSerialValue(mgr, table, colName)
+		if err != nil {
+			return 0, err
+		}
+		maxVal, err := seedSerialColumnMax(ctx, mgr, col, table, colName)
+		if err != nil {
+			return 0, err
+		}
+		if persisted > maxVal {
+			maxVal = persisted
+		}
+		serialSeqMu.Lock()
+		defer serialSeqMu.Unlock()
+		if existing, exists := serialSeqMap[key]; !exists || maxVal > existing {
+			serialSeqMap[key] = maxVal
+		}
+		cur = serialSeqMap[key]
+		if cur == math.MaxInt64 {
+			return 0, fmt.Errorf("treedb/sql: SERIAL sequence overflow on column %q", colName)
+		}
+		next := cur + 1
+		if err := savePersistedSerialValue(mgr, table, colName, next); err != nil {
+			return 0, err
+		}
+		serialSeqMap[key] = next
+		return next, nil
+	}
+	serialSeqMu.Lock()
+	defer serialSeqMu.Unlock()
+	cur = serialSeqMap[key]
+	if cur == math.MaxInt64 {
+		return 0, fmt.Errorf("treedb/sql: SERIAL sequence overflow on column %q", colName)
+	}
+	next := cur + 1
+	if err := savePersistedSerialValue(mgr, table, colName, next); err != nil {
+		return 0, err
+	}
+	serialSeqMap[key] = next
+	return next, nil
+}
+
+func observeSerialValue(
+	ctx context.Context,
+	mgr *collections.CollectionManager,
+	col *collections.Collection,
+	table string,
+	colName string,
+	val int64,
+) error {
+	var dbID any
+	if mgr != nil {
+		dbID = mgr.BackendIdentity()
+	}
+	key := serialSeqKey{dbID: dbID, table: table, column: colName}
+	serialSeqMu.Lock()
+	cur, ok := serialSeqMap[key]
+	if ok {
+		if val > cur {
+			if err := savePersistedSerialValue(mgr, table, colName, val); err != nil {
+				serialSeqMu.Unlock()
+				return err
+			}
+			serialSeqMap[key] = val
+		}
+		serialSeqMu.Unlock()
+		return nil
+	}
+	serialSeqMu.Unlock()
+	persisted, _, err := loadPersistedSerialValue(mgr, table, colName)
+	if err != nil {
+		return err
+	}
+	maxVal, err := seedSerialColumnMax(ctx, mgr, col, table, colName)
+	if err != nil {
+		return err
+	}
+	if persisted > maxVal {
+		maxVal = persisted
+	}
+	if val > maxVal {
+		maxVal = val
+	}
+	serialSeqMu.Lock()
+	defer serialSeqMu.Unlock()
+	if existing, exists := serialSeqMap[key]; !exists || maxVal > existing {
+		if err := savePersistedSerialValue(mgr, table, colName, maxVal); err != nil {
+			return err
+		}
+		serialSeqMap[key] = maxVal
+	}
+	return nil
+}
+
+func isDefaultKeywordExpr(expr Expr) bool {
+	id, ok := expr.(*IdentExpr)
+	return ok && len(id.Parts) == 1 && strings.EqualFold(id.Parts[0], "DEFAULT")
+}
+
 func execInsertRowSchema(
+	ctx context.Context,
+	mgr *collections.CollectionManager,
 	col *collections.Collection,
 	schema *collections.RowSchema,
 	stmt *InsertStmt,
 	params []ParamValue,
 	idColIdx int,
 ) (int64, error) {
-	ids, rowValues, err := prepareInsertRowSchema(schema, stmt, params, idColIdx)
+	ids, rowValues, err := prepareInsertRowSchema(ctx, mgr, col, schema, stmt, params, idColIdx)
 	if err != nil {
 		return 0, err
 	}
@@ -1999,6 +2326,9 @@ func execInsertRowSchema(
 }
 
 func prepareInsertRowSchema(
+	ctx context.Context,
+	mgr *collections.CollectionManager,
+	col *collections.Collection,
 	schema *collections.RowSchema,
 	stmt *InsertStmt,
 	params []ParamValue,
@@ -2052,7 +2382,7 @@ func prepareInsertRowSchema(
 		provided[si] = true
 	}
 	for si, sc := range schema.Columns {
-		if !provided[si] && !sc.Nullable {
+		if !provided[si] && !sc.Nullable && !sc.AutoIncrement {
 			return nil, nil, fmt.Errorf("treedb/sql: missing required NOT NULL column %q in INSERT into %q", sc.Name, stmt.Table)
 		}
 	}
@@ -2066,11 +2396,12 @@ func prepareInsertRowSchema(
 		}
 		for ci := len(row); ci < len(cols); ci++ {
 			si := insertToSchema[ci]
-			if si >= 0 && !schema.Columns[si].Nullable {
+			if si >= 0 && !schema.Columns[si].Nullable && !schema.Columns[si].AutoIncrement {
 				return nil, nil, fmt.Errorf("treedb/sql: missing required NOT NULL column %q in INSERT into %q", schema.Columns[si].Name, stmt.Table)
 			}
 		}
 		cells := make([]collections.RowValue, numSchemaCols)
+		assigned := make([]bool, numSchemaCols)
 		for si := range cells {
 			cells[si] = collections.RowNull()
 		}
@@ -2092,11 +2423,44 @@ func prepareInsertRowSchema(
 				continue
 			}
 			sc := schema.Columns[si]
+			if sc.AutoIncrement && isDefaultKeywordExpr(expr) {
+				continue
+			}
 			rv, err := evalExprToRowValue(expr, params, sc)
 			if err != nil {
 				return nil, nil, err
 			}
 			cells[si] = rv
+			assigned[si] = true
+			if sc.AutoIncrement && !rv.IsNull {
+				var obsVal int64
+				if sc.Type == collections.RowColUint64 {
+					if rv.Uint64 > math.MaxInt64 {
+						obsVal = math.MaxInt64
+					} else {
+						obsVal = int64(rv.Uint64)
+					}
+				} else {
+					obsVal = rv.Int64
+				}
+				if err := observeSerialValue(ctx, mgr, col, stmt.Table, sc.Name, obsVal); err != nil {
+					return nil, nil, err
+				}
+			}
+		}
+		for si, sc := range schema.Columns {
+			if sc.AutoIncrement && !assigned[si] {
+				nextVal, err := nextSerialValue(ctx, mgr, col, stmt.Table, sc.Name)
+				if err != nil {
+					return nil, nil, err
+				}
+				if sc.Type == collections.RowColUint64 {
+					cells[si] = collections.RowUint64(uint64(nextVal))
+				} else {
+					cells[si] = collections.RowInt64(nextVal)
+				}
+				assigned[si] = true
+			}
 		}
 		if idColIdx >= 0 && idColIdx < len(row) && hasDeclaredIDCol {
 			idBytes, err := rowValueToIDBytes(schema.Columns[idSchemaIdx], cells[idSchemaIdx])
@@ -2215,9 +2579,17 @@ func evalExprToRowValue(expr Expr, params []ParamValue, col collections.RowColum
 		case query.KindBytes:
 			return collections.RowBytes(append([]byte(nil), v.Bytes...)), nil
 		case query.KindString:
-			decoded, err := base64.StdEncoding.DecodeString(v.AsString())
+			s := v.AsString()
+			if strings.HasPrefix(s, "\\x") || strings.HasPrefix(s, "\\X") {
+				decoded, err := hex.DecodeString(s[2:])
+				if err != nil {
+					return collections.RowValue{}, fmt.Errorf("treedb/sql: column %q invalid hex bytea literal: %w", col.Name, err)
+				}
+				return collections.RowBytes(decoded), nil
+			}
+			decoded, err := base64.StdEncoding.DecodeString(s)
 			if err != nil {
-				return collections.RowValue{}, fmt.Errorf("treedb/sql: column %q requires bytes or valid base64 string: %w", col.Name, err)
+				return collections.RowValue{}, fmt.Errorf("treedb/sql: column %q requires bytes, hex (\\x...), or valid base64 string: %w", col.Name, err)
 			}
 			return collections.RowBytes(decoded), nil
 		default:

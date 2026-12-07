@@ -304,6 +304,10 @@ func isBareAliasToken(k TokenKind) bool {
 	return isUnreservedKeyword(k)
 }
 
+func (p *parser) isBareAlias() bool {
+	return isBareAliasToken(p.cur.Kind) && !p.isIdentWord("RETURNING")
+}
+
 func (p *parser) parseStatement() (Stmt, error) {
 	if p.cur.Kind == TokError {
 		return nil, fmt.Errorf("%w: %s at offset %d", ErrSyntax, p.cur.Raw, p.cur.Pos)
@@ -342,7 +346,11 @@ func (p *parser) parseStatement() (Stmt, error) {
 	case TokDelete:
 		stmt, err = p.parseDelete()
 	default:
-		return nil, fmt.Errorf("%w: unexpected statement starting with %q at offset %d", ErrSyntax, p.cur.Raw, p.cur.Pos)
+		if p.isIdentWord("TABLE") {
+			stmt, err = p.parseTableShorthand()
+		} else {
+			return nil, fmt.Errorf("%w: unexpected statement starting with %q at offset %d", ErrSyntax, p.cur.Raw, p.cur.Pos)
+		}
 	}
 	if err != nil {
 		return nil, err
@@ -369,7 +377,7 @@ func (p *parser) parseExplain() (Stmt, error) {
 		return nil, err
 	}
 	var opts *ExplainOptions
-	if p.cur.Kind == TokLParen && p.peekToken().Kind != TokSelect && p.peekToken().Kind != TokWith && p.peekToken().Kind != TokLParen {
+	if p.cur.Kind == TokLParen && !p.isPeekQueryStart() && p.peekToken().Kind != TokLParen {
 		p.advance()
 		if p.cur.Kind == TokRParen {
 			return nil, fmt.Errorf("%w: EXPLAIN option list cannot be empty", ErrSyntax)
@@ -474,7 +482,11 @@ func (p *parser) parseExplain() (Stmt, error) {
 	case TokLParen:
 		sel, err = p.parseParenthesizedSelect(0)
 	default:
-		return nil, fmt.Errorf("%w: EXPLAIN only supports SELECT statements", ErrUnsupportedSQL)
+		if p.isIdentWord("TABLE") {
+			sel, err = p.parseTableShorthand()
+		} else {
+			return nil, fmt.Errorf("%w: EXPLAIN only supports SELECT statements", ErrUnsupportedSQL)
+		}
 	}
 	if err != nil {
 		return nil, err
@@ -586,6 +598,8 @@ func (p *parser) parseWithSelect() (*SelectStmt, error) {
 	var err error
 	if p.cur.Kind == TokLParen {
 		sel, err = p.parseParenthesizedSelect(0)
+	} else if p.isIdentWord("TABLE") {
+		sel, err = p.parseTableShorthand()
 	} else {
 		sel, err = p.parseSelect()
 	}
@@ -602,12 +616,24 @@ func (p *parser) parseWithSelect() (*SelectStmt, error) {
 	return sel, nil
 }
 
+func (p *parser) isQueryStart() bool {
+	return p.cur.Kind == TokSelect || p.cur.Kind == TokWith || p.isIdentWord("TABLE")
+}
+
+func (p *parser) isPeekQueryStart() bool {
+	pk := p.peekToken()
+	return pk.Kind == TokSelect || pk.Kind == TokWith || (pk.Kind == TokIdent && strings.EqualFold(pk.Raw, "TABLE"))
+}
+
 func (p *parser) parseSubquerySelect() (*SelectStmt, error) {
 	if p.cur.Kind == TokLParen {
 		return p.parseParenthesizedSelect(0)
 	}
 	if p.cur.Kind == TokWith {
 		return p.parseWithSelect()
+	}
+	if p.isIdentWord("TABLE") {
+		return p.parseTableShorthand()
 	}
 	return p.parseSelect()
 }
@@ -631,7 +657,11 @@ func (p *parser) parseParenthesizedSelect(depth int) (*SelectStmt, error) {
 	case TokLParen:
 		inner, err = p.parseParenthesizedSelect(depth + 1)
 	default:
-		return nil, fmt.Errorf("%w: expected SELECT inside parenthesized query at offset %d", ErrSyntax, p.cur.Pos)
+		if p.isIdentWord("TABLE") {
+			inner, err = p.parseTableShorthand()
+		} else {
+			return nil, fmt.Errorf("%w: expected SELECT inside parenthesized query at offset %d", ErrSyntax, p.cur.Pos)
+		}
 	}
 	if err != nil {
 		return nil, err
@@ -677,6 +707,35 @@ func (p *parser) parseParenthesizedSelect(depth int) (*SelectStmt, error) {
 	return inner, nil
 }
 
+func (p *parser) parseTableShorthand() (*SelectStmt, error) {
+	if !p.isIdentWord("TABLE") {
+		return nil, fmt.Errorf("%w: expected TABLE, got %q at offset %d", ErrSyntax, p.cur.Raw, p.cur.Pos)
+	}
+	p.advance() // consume TABLE
+	table, err := p.parseTableName()
+	if err != nil {
+		return nil, err
+	}
+	orderBy, err := p.parseOrderByClause()
+	if err != nil {
+		return nil, err
+	}
+	limit, offset, err := p.parseLimitOffsetClauses()
+	if err != nil {
+		return nil, err
+	}
+	stmt := &SelectStmt{
+		Select:   []SelectItem{{Star: true}},
+		From:     TableRef{Name: table},
+		OrderBy:  orderBy,
+		Limit:    limit,
+		Offset:   offset,
+		NumParam: p.maxParamIdx,
+	}
+	stmt.HasExtended = selectExprsNeedExtended(stmt)
+	return stmt, nil
+}
+
 // parseTableName parses an optional schema-qualified table or view name
 // ([schema.]name). Case-insensitive "public." is normalized to the bare table
 // name to match PostgreSQL default search_path = public; other schemas are
@@ -717,7 +776,7 @@ func (p *parser) parseCrossJoinTarget() (*JoinClause, error) {
 	}
 	if p.cur.Kind == TokLParen {
 		p.advance()
-		if p.cur.Kind != TokSelect && p.cur.Kind != TokWith && p.cur.Kind != TokLParen {
+		if !p.isQueryStart() && p.cur.Kind != TokLParen {
 			return nil, fmt.Errorf("%w: parenthesized FROM source is not supported", ErrUnsupportedSQL)
 		}
 		sub, err := p.parseSubquerySelect()
@@ -783,7 +842,7 @@ func (p *parser) parseSelect() (*SelectStmt, error) {
 					return nil, err
 				}
 				item.Alias = alias
-			} else if isBareAliasToken(p.cur.Kind) {
+			} else if p.isBareAlias() {
 				alias, err := p.expectIdent()
 				if err != nil {
 					return nil, err
@@ -803,7 +862,7 @@ func (p *parser) parseSelect() (*SelectStmt, error) {
 		p.advance()
 		if p.cur.Kind == TokLParen {
 			p.advance()
-			if p.cur.Kind != TokSelect && p.cur.Kind != TokWith && p.cur.Kind != TokLParen {
+			if !p.isQueryStart() && p.cur.Kind != TokLParen {
 				return nil, fmt.Errorf("%w: parenthesized FROM source is not supported", ErrUnsupportedSQL)
 			}
 			sub, err := p.parseSubquerySelect()
@@ -829,7 +888,7 @@ func (p *parser) parseSelect() (*SelectStmt, error) {
 				return nil, err
 			}
 			stmt.From.Alias = alias
-		} else if isBareAliasToken(p.cur.Kind) {
+		} else if p.isBareAlias() {
 			alias, err := p.expectIdent()
 			if err != nil {
 				return nil, err
@@ -1109,7 +1168,7 @@ func (p *parser) parseUnnest() (*UnnestClause, error) {
 			return nil, err
 		}
 		alias = a
-	} else if isBareAliasToken(p.cur.Kind) {
+	} else if p.isBareAlias() {
 		a, err := p.expectIdent()
 		if err != nil {
 			return nil, err
@@ -1180,7 +1239,7 @@ func (p *parser) parseJoin() (*JoinClause, error) {
 			return nil, err
 		}
 		alias = a
-	} else if isBareAliasToken(p.cur.Kind) {
+	} else if p.isBareAlias() {
 		a, err := p.expectIdent()
 		if err != nil {
 			return nil, err
@@ -1226,7 +1285,7 @@ func (p *parser) parseInsert() (*InsertStmt, error) {
 	}
 	stmt := &InsertStmt{Table: table}
 
-	if p.cur.Kind == TokLParen && p.peekToken().Kind != TokSelect && p.peekToken().Kind != TokWith {
+	if p.cur.Kind == TokLParen && !p.isPeekQueryStart() {
 		p.advance()
 		for {
 			colIdent, err := p.parseIdentPath()
@@ -1244,16 +1303,21 @@ func (p *parser) parseInsert() (*InsertStmt, error) {
 		}
 	}
 
-	if p.cur.Kind == TokSelect || p.cur.Kind == TokWith {
+	if p.cur.Kind == TokSelect || p.cur.Kind == TokWith || p.isIdentWord("TABLE") {
 		sel, err := p.parseSubquerySelect()
 		if err != nil {
 			return nil, err
 		}
 		stmt.Select = sel
+		ret, err := p.parseReturningClause()
+		if err != nil {
+			return nil, err
+		}
+		stmt.Returning = ret
 		stmt.NumParam = p.maxParamIdx
 		return stmt, nil
 	}
-	if p.cur.Kind == TokLParen && (p.peekToken().Kind == TokSelect || p.peekToken().Kind == TokWith) {
+	if p.cur.Kind == TokLParen && p.isPeekQueryStart() {
 		p.advance()
 		sel, err := p.parseSubquerySelect()
 		if err != nil {
@@ -1263,6 +1327,11 @@ func (p *parser) parseInsert() (*InsertStmt, error) {
 			return nil, err
 		}
 		stmt.Select = sel
+		ret, err := p.parseReturningClause()
+		if err != nil {
+			return nil, err
+		}
+		stmt.Returning = ret
 		stmt.NumParam = p.maxParamIdx
 		return stmt, nil
 	}
@@ -1297,6 +1366,11 @@ func (p *parser) parseInsert() (*InsertStmt, error) {
 		}
 		p.advance()
 	}
+	ret, err := p.parseReturningClause()
+	if err != nil {
+		return nil, err
+	}
+	stmt.Returning = ret
 	stmt.NumParam = p.maxParamIdx
 	return stmt, nil
 }
@@ -1342,6 +1416,11 @@ func (p *parser) parseUpdate() (*UpdateStmt, error) {
 		}
 		stmt.Where = w
 	}
+	ret, err := p.parseReturningClause()
+	if err != nil {
+		return nil, err
+	}
+	stmt.Returning = ret
 	stmt.NumParam = p.maxParamIdx
 	return stmt, nil
 }
@@ -1366,8 +1445,57 @@ func (p *parser) parseDelete() (*DeleteStmt, error) {
 		}
 		stmt.Where = w
 	}
+	ret, err := p.parseReturningClause()
+	if err != nil {
+		return nil, err
+	}
+	stmt.Returning = ret
 	stmt.NumParam = p.maxParamIdx
 	return stmt, nil
+}
+
+func (p *parser) parseReturningClause() ([]SelectItem, error) {
+	if !p.isIdentWord("RETURNING") {
+		return nil, nil
+	}
+	p.advance() // consume RETURNING
+	if p.cur.Kind == TokEOF || p.cur.Kind == TokSemicolon {
+		return nil, fmt.Errorf("%w: RETURNING clause requires at least one expression or *", ErrSyntax)
+	}
+	var items []SelectItem
+	for {
+		var item SelectItem
+		if p.cur.Kind == TokStar {
+			item.Star = true
+			p.advance()
+		} else {
+			expr, err := p.parseExpr()
+			if err != nil {
+				return nil, err
+			}
+			item.Expr = expr
+			if p.cur.Kind == TokAs {
+				p.advance()
+				alias, err := p.parseAliasLabel()
+				if err != nil {
+					return nil, err
+				}
+				item.Alias = alias
+			} else if p.isBareAlias() {
+				alias, err := p.expectIdent()
+				if err != nil {
+					return nil, err
+				}
+				item.Alias = alias
+			}
+		}
+		items = append(items, item)
+		if p.cur.Kind != TokComma {
+			break
+		}
+		p.advance()
+	}
+	return items, nil
 }
 
 // --- Expression Precedence Climbing / Recursive Descent ---
@@ -1430,7 +1558,7 @@ func (p *parser) parseExists(negated bool) (Expr, error) {
 	if _, err := p.expect(TokLParen); err != nil {
 		return nil, err
 	}
-	if p.cur.Kind != TokSelect && p.cur.Kind != TokWith {
+	if !p.isQueryStart() {
 		return nil, fmt.Errorf("%w: EXISTS requires a SELECT subquery at offset %d", ErrSyntax, p.cur.Pos)
 	}
 	sub, err := p.parseSubquerySelect()
@@ -1521,7 +1649,7 @@ func (p *parser) parsePostfixPredicate(left Expr, negated bool) (Expr, error) {
 		if _, err := p.expect(TokLParen); err != nil {
 			return nil, err
 		}
-		if p.cur.Kind == TokSelect || p.cur.Kind == TokWith {
+		if p.isQueryStart() {
 			sub, err := p.parseSubquerySelect()
 			if err != nil {
 				return nil, err
@@ -1888,7 +2016,7 @@ func (p *parser) parsePrimary() (Expr, error) {
 
 	case TokLParen:
 		p.advance()
-		if p.cur.Kind == TokSelect || p.cur.Kind == TokWith {
+		if p.isQueryStart() {
 			sub, err := p.parseSubquerySelect()
 			if err != nil {
 				return nil, err
@@ -2443,7 +2571,7 @@ func (p *parser) parseCreateView(orReplace bool) (*CreateViewStmt, error) {
 	if _, err := p.expect(TokAs); err != nil {
 		return nil, err
 	}
-	if p.cur.Kind != TokSelect && p.cur.Kind != TokWith {
+	if !p.isQueryStart() {
 		return nil, fmt.Errorf("%w: CREATE VIEW requires a SELECT query at offset %d", ErrSyntax, p.cur.Pos)
 	}
 	startPos := p.cur.Pos
@@ -2709,6 +2837,15 @@ func (p *parser) parseCreateTable(temporary bool) (*CreateTableStmt, error) {
 	return stmt, nil
 }
 
+func isSerialSQLType(typeName string) bool {
+	switch typeName {
+	case "SERIAL", "SMALLSERIAL", "BIGSERIAL", "SERIAL2", "SERIAL4", "SERIAL8":
+		return true
+	default:
+		return false
+	}
+}
+
 func (p *parser) parseColumnDef() (ColumnDef, error) {
 	name, err := p.expectIdent()
 	if err != nil {
@@ -2718,11 +2855,13 @@ func (p *parser) parseColumnDef() (ColumnDef, error) {
 	if err != nil {
 		return ColumnDef{}, err
 	}
+	isSerial := isSerialSQLType(typeName)
 	col := ColumnDef{
-		Name:       name,
-		TypeName:   typeName,
-		VectorDims: vecDims,
-		Nullable:   true,
+		Name:          name,
+		TypeName:      typeName,
+		VectorDims:    vecDims,
+		Nullable:      !isSerial,
+		AutoIncrement: isSerial,
 	}
 	explicitNull := false
 	explicitNotNull := false
@@ -2741,8 +2880,8 @@ func (p *parser) parseColumnDef() (ColumnDef, error) {
 		}
 		if p.cur.Kind == TokNull {
 			p.advance()
-			if explicitNotNull || col.PrimaryKey {
-				return ColumnDef{}, fmt.Errorf("%w: column %q cannot be NULL when NOT NULL or PRIMARY KEY is specified", ErrSyntax, name)
+			if explicitNotNull || col.PrimaryKey || col.AutoIncrement {
+				return ColumnDef{}, fmt.Errorf("%w: column %q cannot be NULL when NOT NULL, PRIMARY KEY, or SERIAL is specified", ErrSyntax, name)
 			}
 			explicitNull = true
 			col.Nullable = true
@@ -2780,27 +2919,78 @@ func (p *parser) parseSQLColumnType() (string, int, error) {
 		upper = "VARCHAR"
 	}
 
-	// Handle VECTOR(N) or VARCHAR(N) / CHAR(N)
+	// Handle VECTOR(N), VARCHAR(N), CHAR(N), NUMERIC(p[,s]), DECIMAL(p[,s]), TIMESTAMP(p), TIMESTAMPTZ(p)
 	if p.cur.Kind == TokLParen {
 		p.advance()
 		if p.cur.Kind != TokInt {
-			return "", 0, fmt.Errorf("%w: expected positive integer type parameter for %s, got %q at offset %d", ErrSyntax, upper, p.cur.Raw, p.cur.Pos)
+			return "", 0, fmt.Errorf("%w: expected integer type parameter for %s, got %q at offset %d", ErrSyntax, upper, p.cur.Raw, p.cur.Pos)
 		}
 		n, err := strconv.Atoi(p.cur.Raw)
-		if err != nil || n <= 0 {
-			return "", 0, fmt.Errorf("%w: type parameter for %s must be a positive integer, got %q", ErrSyntax, upper, p.cur.Raw)
+		if err != nil {
+			return "", 0, fmt.Errorf("%w: invalid integer type parameter for %s: %q", ErrSyntax, upper, p.cur.Raw)
 		}
 		p.advance()
+		hasSecond := false
+		if p.cur.Kind == TokComma {
+			if upper != "NUMERIC" && upper != "DECIMAL" {
+				return "", 0, fmt.Errorf("%w: type %s does not accept two type parameters", ErrSyntax, upper)
+			}
+			hasSecond = true
+			p.advance()
+			if p.cur.Kind != TokInt {
+				return "", 0, fmt.Errorf("%w: expected non-negative integer scale for %s, got %q at offset %d", ErrSyntax, upper, p.cur.Raw, p.cur.Pos)
+			}
+			s, err := strconv.Atoi(p.cur.Raw)
+			if err != nil || s < 0 {
+				return "", 0, fmt.Errorf("%w: scale for %s must be a non-negative integer, got %q", ErrSyntax, upper, p.cur.Raw)
+			}
+			p.advance()
+		}
 		if _, err := p.expect(TokRParen); err != nil {
 			return "", 0, err
 		}
-		if upper == "VECTOR" {
+		switch upper {
+		case "VECTOR":
+			if n <= 0 {
+				return "", 0, fmt.Errorf("%w: type parameter for %s must be a positive integer, got %d", ErrSyntax, upper, n)
+			}
 			return "VECTOR", n, nil
-		}
-		if upper == "VARCHAR" || upper == "CHAR" {
+		case "VARCHAR", "CHAR":
+			if n <= 0 {
+				return "", 0, fmt.Errorf("%w: type parameter for %s must be a positive integer, got %d", ErrSyntax, upper, n)
+			}
 			return upper, 0, nil
+		case "NUMERIC", "DECIMAL":
+			if n <= 0 {
+				return "", 0, fmt.Errorf("%w: precision for %s must be a positive integer, got %d", ErrSyntax, upper, n)
+			}
+			_ = hasSecond
+			return upper, 0, nil
+		case "TIMESTAMP", "TIMESTAMPTZ":
+			if n < 0 {
+				return "", 0, fmt.Errorf("%w: precision for %s must be a non-negative integer, got %d", ErrSyntax, upper, n)
+			}
+			// Fall through to allow optional WITH/WITHOUT TIME ZONE after TIMESTAMP(p).
+		default:
+			return "", 0, fmt.Errorf("%w: type %s does not accept length/dimension parameter", ErrSyntax, upper)
 		}
-		return "", 0, fmt.Errorf("%w: type %s does not accept length/dimension parameter", ErrSyntax, upper)
+	}
+
+	// Handle TIMESTAMP [(p)] WITH TIME ZONE / TIMESTAMP [(p)] WITHOUT TIME ZONE
+	if upper == "TIMESTAMP" && (p.cur.Kind == TokWith || p.isIdentWord("WITHOUT")) {
+		withTZ := p.cur.Kind == TokWith
+		p.advance()
+		if !p.isIdentWord("TIME") {
+			return "", 0, fmt.Errorf("%w: expected TIME after TIMESTAMP WITH/WITHOUT, got %q at offset %d", ErrSyntax, p.cur.Raw, p.cur.Pos)
+		}
+		p.advance()
+		if !p.isIdentWord("ZONE") {
+			return "", 0, fmt.Errorf("%w: expected ZONE after TIMESTAMP WITH/WITHOUT TIME, got %q at offset %d", ErrSyntax, p.cur.Raw, p.cur.Pos)
+		}
+		p.advance()
+		if withTZ {
+			upper = "TIMESTAMPTZ"
+		}
 	}
 
 	// Handle FLOAT32[N] / FLOAT32[] / FLOAT4[N] / FLOAT4[]

@@ -2208,11 +2208,11 @@ func classifyStmt(ast tdbsql.Stmt, rawSQL string) (isQuery bool, tag string, has
 	case *tdbsql.ShowTablesStmt:
 		return true, "SHOW", false
 	case *tdbsql.InsertStmt:
-		return false, "INSERT 0 ", true
+		return len(s.Returning) > 0, "INSERT 0 ", true
 	case *tdbsql.UpdateStmt:
-		return false, "UPDATE ", true
+		return len(s.Returning) > 0, "UPDATE ", true
 	case *tdbsql.DeleteStmt:
-		return false, "DELETE ", true
+		return len(s.Returning) > 0, "DELETE ", true
 	case *tdbsql.CreateTableStmt:
 		return false, "CREATE TABLE", false
 	case *tdbsql.DropTableStmt:
@@ -2221,7 +2221,7 @@ func classifyStmt(ast tdbsql.Stmt, rawSQL string) (isQuery bool, tag string, has
 		return false, "CREATE INDEX", false
 	}
 	switch firstKeywordUpper(rawSQL) {
-	case "SELECT":
+	case "SELECT", "TABLE":
 		return true, "SELECT ", true
 	case "EXPLAIN":
 		return true, "EXPLAIN", false
@@ -2606,9 +2606,108 @@ func (c *connHandler) describeSelectASTWithContext(ast tdbsql.Stmt, paramOIDs []
 			cols = append(cols, colDesc{Name: name, OID: oid})
 		}
 		return cols
+	case *tdbsql.InsertStmt:
+		return c.describeReturningAST(s.Table, s.Returning, paramOIDs)
+	case *tdbsql.UpdateStmt:
+		return c.describeReturningAST(s.Table, s.Returning, paramOIDs)
+	case *tdbsql.DeleteStmt:
+		return c.describeReturningAST(s.Table, s.Returning, paramOIDs)
 	default:
 		return nil
 	}
+}
+
+func typedFieldValueTypeToOID(v string) uint32 {
+	switch v {
+	case "int8", "uint8", "int16", "uint16", "int32", "uint32", "int64", "uint64":
+		return OIDInt8
+	case "float32", "double":
+		return OIDFloat8
+	case "bool":
+		return OIDBool
+	case "bytes":
+		return OIDBytea
+	default:
+		return OIDText
+	}
+}
+
+func (c *connHandler) lookupTypedStorageLayout(table string) (collections.TypedStorageLayout, bool) {
+	if c.srv == nil || c.srv.mgr == nil || table == "" {
+		return collections.TypedStorageLayout{}, false
+	}
+	col, err := c.srv.mgr.OpenCollection(table)
+	if err != nil {
+		return collections.TypedStorageLayout{}, false
+	}
+	layout, err := collections.ResolveTypedStorageLayout(col.Meta())
+	if err != nil || !layout.Enabled || len(layout.Fields) == 0 {
+		return collections.TypedStorageLayout{}, false
+	}
+	return layout, true
+}
+
+func (c *connHandler) describeReturningAST(table string, items []tdbsql.SelectItem, paramOIDs []uint32) []colDesc {
+	if len(items) == 0 {
+		return nil
+	}
+	schema := c.lookupRowSchema(table)
+	primaryOIDs := schemaOIDMap(schema)
+	var typedLayout collections.TypedStorageLayout
+	hasTypedLayout := false
+	if schema == nil || len(schema.Columns) == 0 {
+		if layout, ok := c.lookupTypedStorageLayout(table); ok {
+			typedLayout = layout
+			hasTypedLayout = true
+			primaryOIDs = make(map[string]uint32, len(layout.Fields))
+			for _, f := range layout.Fields {
+				primaryOIDs[f.Name] = typedFieldValueTypeToOID(string(f.ValueType))
+			}
+		}
+	}
+	scope := &selectSchemaScope{
+		primaryTable: table,
+		primaryOIDs:  primaryOIDs,
+		paramOIDs:    paramOIDs,
+	}
+	cols := make([]colDesc, 0, len(items))
+	for i, item := range items {
+		if item.Star {
+			if schema != nil && len(schema.Columns) > 0 {
+				for _, sc := range schema.Columns {
+					oid := scope.primaryOIDs[sc.Name]
+					if oid == 0 {
+						oid = OIDText
+					}
+					cols = append(cols, colDesc{Name: sc.Name, OID: oid})
+				}
+			} else if hasTypedLayout {
+				for _, f := range typedLayout.Fields {
+					oid := scope.primaryOIDs[f.Name]
+					if oid == 0 {
+						oid = OIDText
+					}
+					cols = append(cols, colDesc{Name: f.Name, OID: oid})
+				}
+			} else {
+				cols = append(cols,
+					colDesc{Name: "_id", OID: OIDText},
+					colDesc{Name: "_doc", OID: OIDJSON},
+				)
+			}
+			continue
+		}
+		name := item.Alias
+		oid := inferExprOID(item.Expr, scope)
+		if name == "" {
+			name = inferExprName(item.Expr, i)
+		}
+		if oid == 0 {
+			oid = OIDText
+		}
+		cols = append(cols, colDesc{Name: name, OID: oid})
+	}
+	return cols
 }
 
 func colsMatchSignature(cached, live []colDesc) bool {
@@ -2952,17 +3051,12 @@ func (c *connHandler) inferParamOIDs(ast tdbsql.Stmt) ([]uint32, error) {
 	case *tdbsql.SelectStmt:
 		c.collectSelectParamOIDs(s, oids)
 	case *tdbsql.DeleteStmt:
-		schemaOIDs := schemaParamOIDMap(c.lookupRowSchema(s.Table))
-		if schemaOIDs == nil {
-			return nil, nil
-		}
+		schemaOIDs := c.lookupTableParamOIDMap(s.Table)
 		scope := &selectSchemaScope{primaryTable: s.Table, primaryOIDs: schemaOIDs}
 		collectExprParamOIDs(s.Where, scope, oids)
+		collectReturningParamOIDs(s.Returning, scope, oids)
 	case *tdbsql.UpdateStmt:
-		schemaOIDs := schemaParamOIDMap(c.lookupRowSchema(s.Table))
-		if schemaOIDs == nil {
-			return nil, nil
-		}
+		schemaOIDs := c.lookupTableParamOIDMap(s.Table)
 		scope := &selectSchemaScope{primaryTable: s.Table, primaryOIDs: schemaOIDs}
 		for _, a := range s.Assignments {
 			if pe, ok := a.Value.(*tdbsql.ParamExpr); ok && pe.Index >= 0 && pe.Index < len(oids) {
@@ -2974,35 +3068,41 @@ func (c *connHandler) inferParamOIDs(ast tdbsql.Stmt) ([]uint32, error) {
 			}
 		}
 		collectExprParamOIDs(s.Where, scope, oids)
+		collectReturningParamOIDs(s.Returning, scope, oids)
 	case *tdbsql.InsertStmt:
-		if s.Table == "" {
-			return nil, nil
+		if s.Select != nil {
+			c.collectSelectParamOIDs(s.Select, oids)
 		}
-		col, err := c.srv.mgr.OpenCollection(s.Table)
-		if err != nil {
-			return nil, nil
-		}
-		meta := col.Meta()
-		schemaOIDs := schemaParamOIDMap(meta.Options.RowSchema)
-		if schemaOIDs == nil {
-			return nil, nil
-		}
-		cols := s.Columns
-		if len(cols) == 0 {
-			cols = tdbsql.DeclaredSchemaColumns(meta)
-		}
-		for _, row := range s.Rows {
-			for ci, expr := range row {
-				if ci >= len(cols) {
-					break
+		var schemaOIDs map[string]uint32
+		if s.Table != "" {
+			if col, err := c.srv.mgr.OpenCollection(s.Table); err == nil {
+				meta := col.Meta()
+				schemaOIDs = schemaParamOIDMap(meta.Options.RowSchema)
+				if schemaOIDs == nil {
+					schemaOIDs = c.lookupTableParamOIDMap(s.Table)
 				}
-				if pe, ok := expr.(*tdbsql.ParamExpr); ok && pe.Index >= 0 && pe.Index < len(oids) {
-					if oid, found := schemaOIDs[cols[ci]]; found {
-						oids[pe.Index] = oid
+				if schemaOIDs != nil {
+					cols := s.Columns
+					if len(cols) == 0 {
+						cols = tdbsql.DeclaredSchemaColumns(meta)
+					}
+					for _, row := range s.Rows {
+						for ci, expr := range row {
+							if ci >= len(cols) {
+								break
+							}
+							if pe, ok := expr.(*tdbsql.ParamExpr); ok && pe.Index >= 0 && pe.Index < len(oids) {
+								if oid, found := schemaOIDs[cols[ci]]; found {
+									oids[pe.Index] = oid
+								}
+							}
+						}
 					}
 				}
 			}
 		}
+		scope := &selectSchemaScope{primaryTable: s.Table, primaryOIDs: schemaOIDs}
+		collectReturningParamOIDs(s.Returning, scope, oids)
 	}
 	return oids, nil
 }
@@ -3013,6 +3113,28 @@ func (c *connHandler) inferParamOIDs(ast tdbsql.Stmt) ([]uint32, error) {
 // overflow safety), parameter inference preserves numeric OIDs (OIDInt8 /
 // OIDFloat8) so text-encoded parameters like "43" in `WHERE n + 1 = $1`
 // decode as numbers rather than strings.
+func (c *connHandler) lookupTableParamOIDMap(table string) map[string]uint32 {
+	if m := schemaParamOIDMap(c.lookupRowSchema(table)); m != nil {
+		return m
+	}
+	if layout, ok := c.lookupTypedStorageLayout(table); ok {
+		m := make(map[string]uint32, len(layout.Fields))
+		for _, f := range layout.Fields {
+			m[f.Name] = typedFieldValueTypeToOID(string(f.ValueType))
+		}
+		return m
+	}
+	return nil
+}
+
+func collectReturningParamOIDs(items []tdbsql.SelectItem, scope *selectSchemaScope, oids []uint32) {
+	for _, item := range items {
+		if !item.Star && item.Expr != nil {
+			collectExprParamOIDs(item.Expr, scope, oids)
+		}
+	}
+}
+
 func (c *connHandler) collectSelectParamOIDs(s *tdbsql.SelectStmt, oids []uint32) {
 	if s == nil {
 		return
