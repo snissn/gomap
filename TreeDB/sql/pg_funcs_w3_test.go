@@ -1778,3 +1778,50 @@ func TestPGWave3_CodexRound24Regressions(t *testing.T) {
 		}
 	}
 }
+
+func TestPGWave3_CodexRound26Regressions(t *testing.T) {
+	mgr, cleanup := openTestManager(t)
+	defer cleanup()
+	db := tdbsql.OpenDB(mgr)
+	defer func() { _ = db.Close() }()
+
+	// 1. Parse YYY (and Y/YY/YYYY) year tokens in longest-prefix order (#4824888290).
+	for _, tc := range []struct {
+		sql  string
+		want string
+	}{
+		{`SELECT to_date('024-02-03', 'YYY-MM-DD')`, "2024-02-03"},
+		{`SELECT to_date('999-02-03', 'YYY-MM-DD')`, "1999-02-03"},
+		{`SELECT to_date('24-02-03', 'YY-MM-DD')`, "2024-02-03"},
+		{`SELECT to_date('95-02-03', 'YY-MM-DD')`, "1995-02-03"},
+		{`SELECT to_date('5-02-03', 'Y-MM-DD')`, "2005-02-03"},
+		{`SELECT to_timestamp('024-02-03 04:05:06', 'YYY-MM-DD HH24:MI:SS')`, "2024-02-03 04:05:06"},
+	} {
+		var got string
+		if err := db.QueryRow(tc.sql).Scan(&got); err != nil {
+			t.Fatalf("%s: err: %v", tc.sql, err)
+		}
+		if got != tc.want {
+			t.Fatalf("%s = %q, want %q", tc.sql, got, tc.want)
+		}
+	}
+
+	// 2. Round epoch timestamps to microseconds (with carry) before formatting (#4824888305).
+	for _, tc := range []struct {
+		sql  string
+		want string
+	}{
+		{`SELECT to_timestamp(0.9999999)`, "1970-01-01 00:00:01"},
+		{`SELECT to_timestamp(-0.9999999)`, "1969-12-31 23:59:59"},
+		{`SELECT to_timestamp(-0.0000009)`, "1969-12-31 23:59:59.999999"},
+		{`SELECT to_timestamp(1.2345678)`, "1970-01-01 00:00:01.234568"},
+	} {
+		var got string
+		if err := db.QueryRow(tc.sql).Scan(&got); err != nil {
+			t.Fatalf("%s: err: %v", tc.sql, err)
+		}
+		if got != tc.want {
+			t.Fatalf("%s = %q, want %q", tc.sql, got, tc.want)
+		}
+	}
+}

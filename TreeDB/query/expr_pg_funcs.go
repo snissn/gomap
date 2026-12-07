@@ -2025,15 +2025,15 @@ func (ce *CompiledExpr) evalToTimestamp(tuple []Value, meta RowMeta, arena *Byte
 				return Value{}, fmt.Errorf("to_timestamp: epoch out of range")
 			}
 			sec := int64(secF)
-			nsec := int64(math.Round(frac * 1e9))
-			if nsec >= 1_000_000_000 {
+			usec := int64(math.Round(frac * 1e6))
+			if usec >= 1_000_000 {
 				sec++
-				nsec -= 1_000_000_000
-			} else if nsec <= -1_000_000_000 {
+				usec -= 1_000_000
+			} else if usec <= -1_000_000 {
 				sec--
-				nsec += 1_000_000_000
+				usec += 1_000_000
 			}
-			t = time.Unix(sec, nsec).UTC()
+			t = time.Unix(sec, usec*1000).UTC()
 		default:
 			return Value{}, fmt.Errorf("to_timestamp(epoch) requires a numeric argument, got %s", ev.Kind)
 		}
@@ -2069,6 +2069,7 @@ func (ce *CompiledExpr) evalToTimestamp(tuple []Value, meta RowMeta, arena *Byte
 }
 
 func formatPGTimestampValue(t time.Time, arena *ByteArena) (Value, error) {
+	t = t.Round(time.Microsecond)
 	if t.Nanosecond() == 0 {
 		return scalarStringResult(t.Format("2006-01-02 15:04:05"), arena)
 	}
@@ -2165,6 +2166,17 @@ func pgParseDateTime(s, fmtStr string) (time.Time, error) {
 			}
 			year = v
 			fi += 4
+		case hasPrefixFold(rest, "YYY"):
+			v, err := readDigits(3, false)
+			if err != nil {
+				return time.Time{}, err
+			}
+			if v < 100 {
+				year = 2000 + v
+			} else {
+				year = 1000 + v
+			}
+			fi += 3
 		case hasPrefixFold(rest, "YY"):
 			v, err := readDigits(2, false)
 			if err != nil {
@@ -2176,6 +2188,13 @@ func pgParseDateTime(s, fmtStr string) (time.Time, error) {
 				year = 2000 + v
 			}
 			fi += 2
+		case rest[0] == 'Y' || rest[0] == 'y':
+			v, err := readDigits(1, false)
+			if err != nil {
+				return time.Time{}, err
+			}
+			year = 2000 + v
+			fi++
 		case hasPrefixFold(rest, "MONTH"):
 			skipSpaces()
 			matched := false
