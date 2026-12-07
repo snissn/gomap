@@ -434,3 +434,35 @@ func BenchmarkL2SquaredSQ4AsymmetricFloat32Fast(b *testing.B) {
 		})
 	}
 }
+
+func TestL2SquaredSQ4AsymmetricFloat32Batch4FastLaneConsistency(t *testing.T) {
+	t.Parallel()
+
+	// Regression test for batch-lane arithmetic order consistency (rows 0..3
+	// must all evaluate (min + scale*code) - query identically, matching single).
+	const dims = 128
+	vec := make([]float32, dims)
+	vec[0] = -1e8
+	for i := 1; i < dims; i++ {
+		vec[i] = 8
+	}
+	query := make([]float32, dims)
+	copy(query, vec)
+	query[0] -= 8
+
+	code := make([]byte, (dims+1)/2)
+	minVal, scale := QuantizeSQ4Asymmetric(code, vec)
+	single := L2SquaredSQ4AsymmetricFloat32Fast(code, dims, minVal, scale, query)
+	batch := L2SquaredSQ4AsymmetricFloat32Batch4Fast(
+		code, code, code, code,
+		dims,
+		minVal, minVal, minVal, minVal,
+		scale, scale, scale, scale,
+		query,
+	)
+	for lane, got := range batch {
+		if got != single {
+			t.Fatalf("lane %d got=%v want single=%v (all=%v)", lane, got, single, batch)
+		}
+	}
+}
