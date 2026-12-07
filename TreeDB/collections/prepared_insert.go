@@ -71,6 +71,7 @@ type PreparedInsertBatch struct {
 	typedBatch         *typedColumnAdapterPreparedBatch
 	preparedTypedImage *preparedTypedColumnPartImage
 	walPayload         []byte
+	walPayloadLease    *commandWALPayloadBufLease
 	walDurability      backenddb.DurabilityMode
 	prepareElapsed     time.Duration
 	ownedBytes         int64
@@ -469,6 +470,7 @@ func (c *Collection) PrepareInsertBatchOwned(ids, documents [][]byte, maxOwnedBy
 	start := time.Now()
 	type preparedWALResult struct {
 		payload    []byte
+		lease      *commandWALPayloadBufLease
 		durability backenddb.DurabilityMode
 		err        error
 	}
@@ -483,14 +485,21 @@ func (c *Collection) PrepareInsertBatchOwned(ids, documents [][]byte, maxOwnedBy
 			walDone = make(chan preparedWALResult, 1)
 			go func() {
 				docs := collectionDocumentsFromNoIndexEntries(entries)
+				lease := acquireCommandWALPayloadBuf()
 				var payload []byte
 				var encodeErr error
 				if walDurability == backenddb.DurabilityDurable {
-					payload, encodeErr = commitlog.EncodeCollectionInsertBatchByIDPayloadCompressed(walName, docs)
+					payload, encodeErr = commitlog.EncodeCollectionInsertBatchByIDPayloadCompressedTo(lease.buf[:0], walName, docs)
 				} else {
-					payload, encodeErr = commitlog.EncodeCollectionInsertBatchByIDPayload(walName, docs)
+					payload, encodeErr = commitlog.EncodeCollectionInsertBatchByIDPayloadTo(lease.buf[:0], walName, docs)
 				}
-				walDone <- preparedWALResult{payload: payload, durability: walDurability, err: encodeErr}
+				if encodeErr != nil {
+					releaseCommandWALPayloadBuf(lease)
+					lease = nil
+				} else {
+					lease.buf = payload
+				}
+				walDone <- preparedWALResult{payload: payload, lease: lease, durability: walDurability, err: encodeErr}
 			}()
 		}
 	}
@@ -502,10 +511,14 @@ func (c *Collection) PrepareInsertBatchOwned(ids, documents [][]byte, maxOwnedBy
 		walDone = nil
 		return res
 	}
-	defer func() { _ = waitWAL() }()
+	defer func() {
+		res := waitWAL()
+		releaseCommandWALPayloadBuf(res.lease)
+	}()
 	retained, err := prepareColumnRetainedSemanticStreamV1StorageDocumentsWithIDsBudgetAndAllocator(*cfg, orderedIDs, orderedDocs, semanticMaxOwned, c.semanticStreamBlockIDAllocator(nil, nil))
 	if err != nil {
-		waitWAL()
+		res := waitWAL()
+		releaseCommandWALPayloadBuf(res.lease)
 		return nil, err
 	}
 	// Count every retained owner before the typed builder allocates its batch and
@@ -604,14 +617,20 @@ func (c *Collection) PrepareInsertBatchOwned(ids, documents [][]byte, maxOwnedBy
 		return nil, walRes.err
 	}
 	var walPayload []byte
+	var walPayloadLease *commandWALPayloadBufLease
 	var walDurability backenddb.DurabilityMode
 	if walPayloadBytes := int64(cap(walRes.payload)); walPayloadBytes > 0 {
 		candidateOwned := saturatingAddNonNegativeInt64(ownedBytes, walPayloadBytes)
 		if candidateOwned <= maxOwnedBytes && commitBudget.total <= maxOwnedBytes-candidateOwned {
 			ownedBytes = candidateOwned
 			walPayload = walRes.payload
+			walPayloadLease = walRes.lease
 			walDurability = walRes.durability
+		} else {
+			releaseCommandWALPayloadBuf(walRes.lease)
 		}
+	} else {
+		releaseCommandWALPayloadBuf(walRes.lease)
 	}
 	if imgBytes := preparedTypedImage.estimatedBytes(); imgBytes > 0 {
 		candidateOwned := saturatingAddNonNegativeInt64(ownedBytes, imgBytes)
@@ -622,6 +641,7 @@ func (c *Collection) PrepareInsertBatchOwned(ids, documents [][]byte, maxOwnedBy
 		}
 	}
 	if ownedBytes > maxOwnedBytes || commitBudget.total > maxOwnedBytes-ownedBytes {
+		releaseCommandWALPayloadBuf(walPayloadLease)
 		if retained.semanticStreamBlocks != nil {
 			resetCollectionRunTable(retained.semanticStreamBlocks)
 		}
@@ -629,7 +649,7 @@ func (c *Collection) PrepareInsertBatchOwned(ids, documents [][]byte, maxOwnedBy
 	}
 	typedBatchOwned = true
 	return &PreparedInsertBatch{collection: c, meta: preparedInsertSchemaMeta(meta), ids: ids, documents: documents,
-		entries: entries, retained: retained, typedBatch: typedBatch, preparedTypedImage: preparedTypedImage, walPayload: walPayload, walDurability: walDurability,
+		entries: entries, retained: retained, typedBatch: typedBatch, preparedTypedImage: preparedTypedImage, walPayload: walPayload, walPayloadLease: walPayloadLease, walDurability: walDurability,
 		prepareElapsed: time.Since(start), ownedBytes: ownedBytes, commitReserve: commitBudget.total,
 		materializeReserve: commitBudget.materialization}, nil
 }
@@ -710,6 +730,10 @@ func (p *PreparedInsertBatch) release() {
 		releaseColumnDeclaredValueSlabs(p.retained.declaredValueSlabs)
 	}
 	p.typedBatch.release()
+	if p.walPayloadLease != nil {
+		releaseCommandWALPayloadBuf(p.walPayloadLease)
+		p.walPayloadLease = nil
+	}
 	p.ids, p.documents, p.entries, p.retained, p.typedBatch, p.preparedTypedImage, p.walPayload = nil, nil, nil, columnRetainedPayloadStorageDocuments{}, nil, nil, nil
 	p.meta = CollectionMeta{}
 	p.collection = nil

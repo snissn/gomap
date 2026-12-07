@@ -569,6 +569,7 @@ func buildTypedColumnPartImageFromPreparedBatchWithCodec(prepared *typedColumnAd
 	local := *prepared
 	local.Options = prepared.Options
 	local.Options.BuildCodec = codec
+	local.Options.OmitContiguousLocatorMap = true
 	var sourceCodecs nativeOrdinaryGraphSourceCodecs
 	if len(local.Columns) == 1 && local.Columns[0].Field.ValueType == ColumnStoreValueFloat32Vector {
 		bound, err := nativeOrdinaryGraphPendingSourceCodecForOptions(local.Options, local.Columns)
@@ -621,6 +622,7 @@ func prepareTypedColumnPartImageFromPreparedBatch(prepared *typedColumnAdapterPr
 	}
 	local := *prepared
 	local.Options = prepared.Options
+	local.Options.OmitContiguousLocatorMap = true
 	var sourceCodecs nativeOrdinaryGraphSourceCodecs
 	if len(local.Columns) == 1 && local.Columns[0].Field.ValueType == ColumnStoreValueFloat32Vector {
 		if bound, err := nativeOrdinaryGraphPendingSourceCodecForOptions(local.Options, local.Columns); err == nil {

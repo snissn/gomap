@@ -231,7 +231,17 @@ func (c *Collection) profilePreparedColumnLateRoots(input columnWritePublishInpu
 	}
 	systemKeys = append(systemKeys, []byte(systemCollectionDocumentGenerationKey(input.meta.Name)))
 	sort.Slice(systemKeys, func(i, j int) bool { return bytes.Compare(systemKeys[i], systemKeys[j]) < 0 })
-	system, err := c.db.ProfilePreparedRootPointKeys(input.baseSystemRoot, backenddb.OrderedRootStorageDefault, systemKeys, limit)
+	// Profile the live system root currently held under the ordered publication
+	// write lock, not input.baseSystemRoot captured before locking. Unrelated
+	// commits (such as background storage maintenance or other collections) may
+	// advance SystemRootPageID while leaving this collection's roots unchanged;
+	// profiling the stale pre-lock root would mismatch the live baseSystemRoot
+	// checked after the command WAL append.
+	state, ok := c.db.StateToken()
+	if !ok {
+		return nil, empty, backenddb.ErrClosed
+	}
+	system, err := c.db.ProfilePreparedRootPointKeys(state.SystemRootPageID, backenddb.OrderedRootStorageDefault, systemKeys, limit)
 	if err != nil {
 		return nil, empty, fmt.Errorf("%w: prepared system root profile: %v", ErrPreparedInsertResourceLimit, err)
 	}

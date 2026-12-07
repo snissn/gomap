@@ -208,9 +208,11 @@ func (p *PreparedColumnPartImage) Finalize(partID uint64) (ColumnPartImage, erro
 					len(sec.data) == rowLocatorContiguousPayloadBytes {
 					binary.LittleEndian.PutUint64(sec.data[8:16], partID)
 				} else {
-					for k, loc := range b.part.Locators {
-						loc.PartID = partID
-						b.part.Locators[k] = loc
+					if b.part.Locators != nil {
+						for k, loc := range b.part.Locators {
+							loc.PartID = partID
+							b.part.Locators[k] = loc
+						}
 					}
 					tmp := newTmp()
 					if err := tmp.addRowLocatorsSection(); err != nil {
@@ -658,11 +660,18 @@ func (b *columnPartImageBuilder) assemble() (ColumnPartImage, error) {
 	}
 	out := make([]byte, 0, imageBytes)
 	out = append(out, manifest...)
+	var alignPad [64]byte
 	for _, section := range b.sections {
 		if section.section.Offset < len(out) {
 			return ColumnPartImage{}, fmt.Errorf("typedcolumn: section %s offset=%d overlaps image bytes=%d", section.section.Kind, section.section.Offset, len(out))
 		}
-		out = append(out, make([]byte, section.section.Offset-len(out))...)
+		if pad := section.section.Offset - len(out); pad > 0 {
+			if pad <= len(alignPad) {
+				out = append(out, alignPad[:pad]...)
+			} else {
+				out = append(out, make([]byte, pad)...)
+			}
+		}
 		out = section.appendPayloadTo(out)
 	}
 	image := ColumnPartImage{
@@ -949,6 +958,34 @@ func (b *columnPartImageBuilder) addSortKeyMarksSection() error {
 }
 
 func (b *columnPartImageBuilder) addRowLocatorsSection() error {
+	if b.part.Locators == nil && b.part.contiguousLocators.valid {
+		rows := b.part.Descriptor.RowCount
+		if uint64(rows) > uint64(^uint32(0)) {
+			return fmt.Errorf("typedcolumn: row locator count=%d exceeds uint32", rows)
+		}
+		if _, err := rowLocatorSectionRawBytes(rows); err != nil {
+			return err
+		}
+		base := b.part.contiguousLocators.base
+		if rows > 0 && base > math.MaxInt64-int64(rows-1) {
+			return fmt.Errorf("typedcolumn: contiguous row locator base=%d rows=%d exceeds int64 primary id range", base, rows)
+		}
+		section := ColumnPartImageSection{
+			Kind:     ColumnPartImageSectionRowLocators,
+			Category: ColumnPartImageCategoryLocators,
+			Name:     "primary_id_locators",
+			Rows:     rows,
+			Encoding: EncodingRowLocatorContiguous,
+		}
+		enc := columnPartImageEncoder{buf: make([]byte, 0, rowLocatorContiguousPayloadBytes)}
+		enc.u32(rowLocatorContiguousMagic)
+		enc.u16(rowLocatorContiguousVersion)
+		enc.u16(0)
+		enc.u64(b.part.Descriptor.PartID)
+		enc.u64(uint64(rows))
+		enc.i64(base)
+		return b.appendSectionWithOptionalCompression(section, enc.bytes(), b.sectionCompression(section.Kind))
+	}
 	if err := validateDecodedRowLocators(b.part.Descriptor, b.part.Descriptor.PartID, b.part.Locators); err != nil {
 		return err
 	}
@@ -1007,7 +1044,7 @@ func encodeContiguousRowLocatorSection(desc ColumnPartDescriptor, locators map[i
 			return nil, false, nil
 		}
 	}
-	var enc columnPartImageEncoder
+	enc := columnPartImageEncoder{buf: make([]byte, 0, rowLocatorContiguousPayloadBytes)}
 	enc.u32(rowLocatorContiguousMagic)
 	enc.u16(rowLocatorContiguousVersion)
 	enc.u16(0)
@@ -1118,19 +1155,37 @@ func (b *columnPartImageBuilder) addDictionarySection() error {
 	if len(b.opts.Dictionaries) == 0 {
 		return nil
 	}
-	rawData, compactData, compactOK := encodeDictionarySectionPayloadsWithCapacity(b.opts.Dictionaries, b.encoderCapacity)
 	section := ColumnPartImageSection{
 		Kind:     ColumnPartImageSectionDictionaries,
 		Category: ColumnPartImageCategoryDictionaries,
 		Name:     "part_dictionaries",
 	}
 	compression := b.sectionCompression(section.Kind)
+	prepared := prepareDictionarySectionColumns(b.opts.Dictionaries)
+	if !canCompressImageSection(section, prepared.rawSize, compression) &&
+		(!prepared.compactOK || !canCompressImageSection(section, prepared.compactSize, compression)) {
+		if prepared.compactOK {
+			compactData := encodePreparedDictionaryCompact(prepared, b.encoderCapacity)
+			section.Encoding = EncodingDictionaryDense
+			section.Length = len(compactData)
+			section.RawBytes = len(compactData)
+			b.sections = append(b.sections, columnPartImageSectionData{section: section, data: compactData})
+			return nil
+		}
+		rawData := encodePreparedDictionaryRaw(prepared, b.encoderCapacity)
+		section.Length = len(rawData)
+		section.RawBytes = len(rawData)
+		b.sections = append(b.sections, columnPartImageSectionData{section: section, data: rawData})
+		return nil
+	}
+	rawData := encodePreparedDictionaryRaw(prepared, b.encoderCapacity)
 	rawSection, err := selectImageSectionPayload(section, rawData, compression)
 	if err != nil {
 		return err
 	}
 	selected := rawSection
-	if compactOK {
+	if prepared.compactOK {
+		compactData := encodePreparedDictionaryCompact(prepared, b.encoderCapacity)
 		compactSection := section
 		compactSection.Encoding = EncodingDictionaryDense
 		compactSelection, err := selectImageSectionPayload(compactSection, compactData, compression)
@@ -1145,50 +1200,154 @@ func (b *columnPartImageBuilder) addDictionarySection() error {
 	return nil
 }
 
-func encodeDictionarySectionPayloads(dictionaries map[string]map[string]int64) ([]byte, []byte, bool) {
-	return encodeDictionarySectionPayloadsWithCapacity(dictionaries, 0)
+type preparedDictionaryColumn struct {
+	name        string
+	denseValues []string
+	entries     []dictionaryImageEntry
 }
 
-func encodeDictionarySectionPayloadsWithCapacity(dictionaries map[string]map[string]int64, capacity int) ([]byte, []byte, bool) {
-	rawEnc := columnPartImageEncoder{buf: make([]byte, 0, capacity)}
-	compactEnc := columnPartImageEncoder{buf: make([]byte, 0, capacity)}
+type preparedDictionarySection struct {
+	columns     []preparedDictionaryColumn
+	rawSize     int
+	compactSize int
+	compactOK   bool
+}
+
+func prepareDictionarySectionColumns(dictionaries map[string]map[string]int64) preparedDictionarySection {
 	names := make([]string, 0, len(dictionaries))
 	for name := range dictionaries {
 		names = append(names, name)
 	}
 	sort.Strings(names)
-	rawEnc.u32(uint32(len(names)))
-	compactEnc.u32(dictionaryDenseMagic)
-	compactEnc.u16(dictionaryDenseVersion)
-	compactEnc.u16(0)
-	compactEnc.u32(uint32(len(names)))
-	compactOK := true
-	for _, name := range names {
+
+	out := preparedDictionarySection{
+		columns:     make([]preparedDictionaryColumn, len(names)),
+		rawSize:     4,
+		compactSize: 12,
+		compactOK:   true,
+	}
+	var seen []bool
+	for i, name := range names {
 		values := dictionaries[name]
-		entries := make([]dictionaryImageEntry, 0, len(values))
+		n := len(values)
+		colHeaderBytes := 4 + len(name) + 4
+		out.rawSize += colHeaderBytes
+		out.compactSize += colHeaderBytes
+
+		dense := true
+		var denseValues []string
+		if n > 0 {
+			denseValues = make([]string, n)
+			if cap(seen) < n {
+				seen = make([]bool, n)
+			} else {
+				seen = seen[:n]
+				clear(seen)
+			}
+			for value, code := range values {
+				if code < 0 || code >= int64(n) || seen[int(code)] {
+					dense = false
+					break
+				}
+				seen[int(code)] = true
+				denseValues[int(code)] = value
+			}
+		}
+		if dense {
+			for _, value := range denseValues {
+				valLen := 4 + len(value)
+				out.rawSize += 8 + valLen
+				out.compactSize += valLen
+			}
+			out.columns[i] = preparedDictionaryColumn{
+				name:        name,
+				denseValues: denseValues,
+			}
+			continue
+		}
+		entries := make([]dictionaryImageEntry, 0, n)
 		for value, code := range values {
 			entries = append(entries, dictionaryImageEntry{Value: value, Code: code})
 		}
-		sort.Slice(entries, func(i, j int) bool {
-			if entries[i].Code != entries[j].Code {
-				return entries[i].Code < entries[j].Code
+		sort.Slice(entries, func(a, b int) bool {
+			if entries[a].Code != entries[b].Code {
+				return entries[a].Code < entries[b].Code
 			}
-			return entries[i].Value < entries[j].Value
+			return entries[a].Value < entries[b].Value
 		})
-		rawEnc.str(name)
-		rawEnc.u32(uint32(len(entries)))
-		compactEnc.str(name)
-		compactEnc.u32(uint32(len(entries)))
 		for idx, entry := range entries {
-			rawEnc.i64(entry.Code)
-			rawEnc.str(entry.Value)
 			if entry.Code != int64(idx) {
-				compactOK = false
+				out.compactOK = false
 			}
-			compactEnc.str(entry.Value)
+			valLen := 4 + len(entry.Value)
+			out.rawSize += 8 + valLen
+			out.compactSize += valLen
+		}
+		out.columns[i] = preparedDictionaryColumn{
+			name:    name,
+			entries: entries,
 		}
 	}
-	return rawEnc.bytes(), compactEnc.bytes(), compactOK && len(compactEnc.bytes()) < len(rawEnc.bytes())
+	out.compactOK = out.compactOK && out.compactSize < out.rawSize
+	return out
+}
+
+func encodePreparedDictionaryRaw(prepared preparedDictionarySection, minCapacity int) []byte {
+	capacity := max(prepared.rawSize, minCapacity)
+	enc := columnPartImageEncoder{buf: make([]byte, 0, capacity)}
+	enc.u32(uint32(len(prepared.columns)))
+	for _, col := range prepared.columns {
+		enc.str(col.name)
+		if col.entries == nil {
+			enc.u32(uint32(len(col.denseValues)))
+			for idx, value := range col.denseValues {
+				enc.i64(int64(idx))
+				enc.str(value)
+			}
+			continue
+		}
+		enc.u32(uint32(len(col.entries)))
+		for _, entry := range col.entries {
+			enc.i64(entry.Code)
+			enc.str(entry.Value)
+		}
+	}
+	return enc.bytes()
+}
+
+func encodePreparedDictionaryCompact(prepared preparedDictionarySection, minCapacity int) []byte {
+	capacity := max(prepared.compactSize, minCapacity)
+	enc := columnPartImageEncoder{buf: make([]byte, 0, capacity)}
+	enc.u32(dictionaryDenseMagic)
+	enc.u16(dictionaryDenseVersion)
+	enc.u16(0)
+	enc.u32(uint32(len(prepared.columns)))
+	for _, col := range prepared.columns {
+		enc.str(col.name)
+		if col.entries == nil {
+			enc.u32(uint32(len(col.denseValues)))
+			for _, value := range col.denseValues {
+				enc.str(value)
+			}
+			continue
+		}
+		enc.u32(uint32(len(col.entries)))
+		for _, entry := range col.entries {
+			enc.str(entry.Value)
+		}
+	}
+	return enc.bytes()
+}
+
+func encodeDictionarySectionPayloads(dictionaries map[string]map[string]int64) ([]byte, []byte, bool) {
+	return encodeDictionarySectionPayloadsWithCapacity(dictionaries, 0)
+}
+
+func encodeDictionarySectionPayloadsWithCapacity(dictionaries map[string]map[string]int64, capacity int) ([]byte, []byte, bool) {
+	prepared := prepareDictionarySectionColumns(dictionaries)
+	rawBytes := encodePreparedDictionaryRaw(prepared, capacity)
+	compactBytes := encodePreparedDictionaryCompact(prepared, capacity)
+	return rawBytes, compactBytes, prepared.compactOK
 }
 
 func (b *columnPartImageBuilder) addColumnDataSections() error {

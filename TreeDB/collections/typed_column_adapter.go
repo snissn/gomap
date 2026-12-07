@@ -221,6 +221,7 @@ type typedColumnAdapterOptions struct {
 	Int64Encoding                   typedcolumn.Encoding
 	Int64EncodingSet                bool
 	AdaptiveMarkSizing              typedcolumn.ColumnAdaptiveMarkSizing
+	OmitContiguousLocatorMap        bool
 	Fields                          []TypedStorageField
 	SortKey                         []ColumnSortKey
 }
@@ -1595,7 +1596,7 @@ func typedColumnAdapterPartOptions(opts typedColumnAdapterOptions, columns []typ
 			Columns: []string{typedColumnAdapterPrimaryIDColumn},
 		},
 		SortKey:     typedcolumn.SortKey{Columns: sortKey},
-		PartPolicy:  typedcolumn.ColumnPartPolicy{RowsPerGranule: rowsPerGranule, AdaptiveMarkSizing: opts.AdaptiveMarkSizing},
+		PartPolicy:  typedcolumn.ColumnPartPolicy{RowsPerGranule: rowsPerGranule, AdaptiveMarkSizing: opts.AdaptiveMarkSizing, OmitContiguousLocatorMap: opts.OmitContiguousLocatorMap},
 		Compression: typedcolumn.ColumnCompressionPolicy{Default: typedcolumn.CompressionNone},
 	}, nil
 }
