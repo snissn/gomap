@@ -957,7 +957,7 @@ func (p *parser) parseCrossJoinTarget() (*JoinClause, error) {
 			}
 			j.ColumnAliases = cols
 		}
-	} else if isBareAliasToken(p.cur.Kind) {
+	} else if p.isBareAlias() {
 		a, err := p.expectIdent()
 		if err != nil {
 			return nil, err
@@ -1768,6 +1768,128 @@ func (p *parser) parseOnConflictClause() (*OnConflictClause, error) {
 	return nil, fmt.Errorf("%w: expected NOTHING or UPDATE after ON CONFLICT DO at offset %d", ErrSyntax, p.cur.Pos)
 }
 
+func (p *parser) parseDMLTableSourceList() (*TableRef, []*JoinClause, error) {
+	sel := &SelectStmt{}
+	joinGroup := false
+	sel.From.Lateral = p.acceptLateral()
+	if p.cur.Kind == TokLParen && p.parenFromIsJoinGroup() {
+		if sel.From.Lateral {
+			return nil, nil, fmt.Errorf("%w: LATERAL before a parenthesized join group", ErrUnsupportedSQL)
+		}
+		if err := p.parseFromJoinGroup(sel, 0); err != nil {
+			return nil, nil, err
+		}
+		joinGroup = true
+	} else if p.cur.Kind == TokLParen {
+		p.advance()
+		sub, err := p.parseParenDerivedSource()
+		if err != nil {
+			return nil, nil, err
+		}
+		sel.From.Subquery = sub
+	} else {
+		tableName, err := p.parseTableName()
+		if err != nil {
+			return nil, nil, err
+		}
+		if p.cur.Kind == TokLParen {
+			tf, err := p.parseTableFuncArgs(tableName)
+			if err != nil {
+				return nil, nil, err
+			}
+			sel.From.TableFunc = tf
+		} else {
+			sel.From.Name = tableName
+		}
+	}
+	if joinGroup {
+		// A parenthesized join group cannot take an alias.
+	} else if p.cur.Kind == TokAs {
+		p.advance()
+		alias, err := p.expectIdent()
+		if err != nil {
+			return nil, nil, err
+		}
+		sel.From.Alias = alias
+		if sel.From.TableFunc != nil || sel.From.Subquery != nil {
+			cols, err := p.parseOptionalColumnAliases()
+			if err != nil {
+				return nil, nil, err
+			}
+			sel.From.ColumnAliases = cols
+		}
+	} else if p.isBareAlias() {
+		alias, err := p.expectIdent()
+		if err != nil {
+			return nil, nil, err
+		}
+		sel.From.Alias = alias
+		if sel.From.TableFunc != nil || sel.From.Subquery != nil {
+			cols, err := p.parseOptionalColumnAliases()
+			if err != nil {
+				return nil, nil, err
+			}
+			sel.From.ColumnAliases = cols
+		}
+	}
+	if sel.From.Alias == "" && strings.Contains(sel.From.Name, ".") {
+		sel.From.Alias = bareTableQualifier(sel.From.Name)
+	}
+
+	hasCommaJoin := false
+	for {
+		switch p.cur.Kind {
+		case TokComma:
+			hasCommaJoin = true
+			p.advance()
+			j, err := p.parseCrossJoinTarget()
+			if err != nil {
+				return nil, nil, err
+			}
+			if sel.Join == nil {
+				sel.Join = j
+			} else {
+				sel.ExtraJoins = append(sel.ExtraJoins, j)
+			}
+
+		case TokCross:
+			p.advance()
+			if _, err := p.expect(TokJoin); err != nil {
+				return nil, nil, err
+			}
+			j, err := p.parseCrossJoinTarget()
+			if err != nil {
+				return nil, nil, err
+			}
+			if sel.Join == nil {
+				sel.Join = j
+			} else {
+				sel.ExtraJoins = append(sel.ExtraJoins, j)
+			}
+
+		case TokInner, TokLeft, TokRight, TokFull, TokJoin:
+			if hasCommaJoin {
+				return nil, nil, fmt.Errorf("%w: JOIN ... ON after a comma-separated FROM/USING item is not supported", ErrUnsupportedSQL)
+			}
+			j, err := p.parseJoin()
+			if err != nil {
+				return nil, nil, err
+			}
+			appendOnJoin(sel, j)
+
+		default:
+			var joins []*JoinClause
+			if sel.Join != nil {
+				joins = make([]*JoinClause, 0, 1+len(sel.ExtraJoins))
+				joins = append(joins, sel.Join)
+				joins = append(joins, sel.ExtraJoins...)
+			}
+			from := sel.From
+			return &from, joins, nil
+		}
+	}
+}
+
 func (p *parser) parseUpdate() (*UpdateStmt, error) {
 	if _, err := p.expect(TokUpdate); err != nil {
 		return nil, err
@@ -1776,10 +1898,25 @@ func (p *parser) parseUpdate() (*UpdateStmt, error) {
 	if err != nil {
 		return nil, err
 	}
+	var alias string
+	if p.cur.Kind == TokAs {
+		p.advance()
+		a, err := p.expectIdent()
+		if err != nil {
+			return nil, err
+		}
+		alias = a
+	} else if p.cur.Kind != TokSet && p.isBareAlias() {
+		a, err := p.expectIdent()
+		if err != nil {
+			return nil, err
+		}
+		alias = a
+	}
 	if _, err := p.expect(TokSet); err != nil {
 		return nil, err
 	}
-	stmt := &UpdateStmt{Table: table}
+	stmt := &UpdateStmt{Table: table, Alias: alias}
 	for {
 		colIdent, err := p.parseIdentPath()
 		if err != nil {
@@ -1800,6 +1937,15 @@ func (p *parser) parseUpdate() (*UpdateStmt, error) {
 			break
 		}
 		p.advance()
+	}
+	if p.cur.Kind == TokFrom {
+		p.advance()
+		fromRef, fromJoins, err := p.parseDMLTableSourceList()
+		if err != nil {
+			return nil, err
+		}
+		stmt.From = fromRef
+		stmt.FromJoins = fromJoins
 	}
 	if p.cur.Kind == TokWhere {
 		p.advance()
@@ -1829,7 +1975,31 @@ func (p *parser) parseDelete() (*DeleteStmt, error) {
 	if err != nil {
 		return nil, err
 	}
-	stmt := &DeleteStmt{Table: table}
+	var alias string
+	if p.cur.Kind == TokAs {
+		p.advance()
+		a, err := p.expectIdent()
+		if err != nil {
+			return nil, err
+		}
+		alias = a
+	} else if !p.isIdentWord("USING") && p.isBareAlias() {
+		a, err := p.expectIdent()
+		if err != nil {
+			return nil, err
+		}
+		alias = a
+	}
+	stmt := &DeleteStmt{Table: table, Alias: alias}
+	if p.isIdentWord("USING") {
+		p.advance()
+		usingRef, usingJoins, err := p.parseDMLTableSourceList()
+		if err != nil {
+			return nil, err
+		}
+		stmt.Using = usingRef
+		stmt.UsingJoins = usingJoins
+	}
 	if p.cur.Kind == TokWhere {
 		p.advance()
 		w, err := p.parseExpr()

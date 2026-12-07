@@ -38,10 +38,20 @@ func prevalidateReturningProjection(
 	items []SelectItem,
 	params []ParamValue,
 ) error {
+	return prevalidateReturningProjectionWithAlias(meta, tableName, "", dbName, items, params)
+}
+
+func prevalidateReturningProjectionWithAlias(
+	meta collections.CollectionMeta,
+	tableName, alias, dbName string,
+	items []SelectItem,
+	params []ParamValue,
+) error {
 	if err := validateReturningItems(items); err != nil {
 		return err
 	}
 	emptyTbl := buildEmptyReturningMemTable(meta, tableName, dbName)
+	registerReturningTableAlias(emptyTbl, alias)
 	for _, item := range items {
 		if item.Star {
 			continue
@@ -107,6 +117,117 @@ func registerReturningTableAliases(tbl *memTable, tableName string) {
 	tbl.rootAliases[tableName] = true
 	if bare != "" {
 		tbl.rootAliases[bare] = true
+	}
+}
+
+func registerReturningTableAlias(tbl *memTable, alias string) {
+	if tbl == nil || alias == "" {
+		return
+	}
+	for i, c := range tbl.columns {
+		tbl.colIndex[alias+"."+c] = i
+	}
+	if tbl.rootAliases == nil {
+		tbl.rootAliases = make(map[string]bool, 2)
+	}
+	tbl.rootAliases[alias] = true
+}
+
+// attachFromColsForReturning combines the target RETURNING memTable (left,
+// preserving target's visible columns for RETURNING *) with the matched
+// FROM/USING columns from joinRes (right, marked hidden so RETURNING * emits
+// only target columns while explicit s.col / unqualified source columns resolve).
+func attachFromColsForReturning(
+	targetTbl *memTable,
+	targetTable string,
+	targetAlias string,
+	joinRes *multiDMLJoinResult,
+	rowIndices []int,
+) *memTable {
+	fromTbl := joinRes.fromTbl
+	nTarget := len(targetTbl.columns)
+	nFrom := len(fromTbl.columns)
+
+	outCols := make([]string, 0, nTarget+nFrom)
+	outCols = append(outCols, targetTbl.columns...)
+	outCols = append(outCols, fromTbl.columns...)
+
+	outHidden := make([]bool, nTarget+nFrom)
+	copy(outHidden[:nTarget], targetTbl.hidden)
+	for i := 0; i < nFrom; i++ {
+		outHidden[nTarget+i] = true
+	}
+
+	colIdx := make(map[string]int, nTarget*2+len(fromTbl.colIndex)+nFrom)
+	outRoots := make(map[string]bool, 4+len(fromTbl.rootAliases))
+
+	if targetAlias != "" {
+		for i, c := range targetTbl.columns {
+			colIdx[targetAlias+"."+c] = i
+		}
+		outRoots[targetAlias] = true
+	} else {
+		bareTarget := bareTableQualifier(targetTable)
+		for i, c := range targetTbl.columns {
+			colIdx[targetTable+"."+c] = i
+			if bareTarget != "" && bareTarget != targetTable {
+				colIdx[bareTarget+"."+c] = i
+			}
+		}
+		outRoots[targetTable] = true
+		if bareTarget != "" {
+			outRoots[bareTarget] = true
+		}
+	}
+
+	for k, idx := range fromTbl.colIndex {
+		if strings.Contains(k, ".") {
+			if _, exists := colIdx[k]; !exists {
+				colIdx[k] = nTarget + idx
+			}
+		}
+	}
+	for k, v := range fromTbl.rootAliases {
+		outRoots[k] = v
+	}
+
+	for i, c := range targetTbl.columns {
+		if _, exists := colIdx[c]; !exists {
+			colIdx[c] = i
+		}
+	}
+	for i, c := range fromTbl.columns {
+		if _, exists := colIdx[c]; !exists {
+			colIdx[c] = nTarget + i
+		}
+	}
+
+	outRows := make([][]query.Value, len(targetTbl.rows))
+	for i, tRow := range targetTbl.rows {
+		row := make([]query.Value, nTarget+nFrom)
+		copy(row[:nTarget], tRow)
+		jIdx := i
+		if rowIndices != nil && i < len(rowIndices) {
+			jIdx = rowIndices[i]
+		}
+		if jIdx >= 0 && jIdx < len(joinRes.joinedTbl.rows) {
+			copy(row[nTarget:], joinRes.joinedTbl.rows[jIdx][joinRes.nTarget:])
+		} else {
+			for k := nTarget; k < nTarget+nFrom; k++ {
+				row[k] = query.NullValue()
+			}
+		}
+		outRows[i] = row
+	}
+
+	return &memTable{
+		columns:       outCols,
+		hidden:        outHidden,
+		colIndex:      colIdx,
+		rootAliases:   outRoots,
+		databaseName:  targetTbl.databaseName,
+		sessionLookup: targetTbl.sessionLookup,
+		rows:          outRows,
 	}
 }
 
@@ -1522,7 +1643,70 @@ func execUpdateReturning(
 	schema := meta.Options.RowSchema
 	format := normalizeDocFormat(col.StorageLayoutSummary().DocumentFormat)
 	budget := newMemBudget(qOpts)
-	if err := prevalidateReturningProjection(meta, stmt.Table, DatabaseNameFromContext(ctx), stmt.Returning, params); err != nil {
+
+	// Multi-table UPDATE ... FROM ... RETURNING execution.
+	if stmt.From != nil {
+		joinRes, err := evalMultiDMLJoin(ctx, mgr, stmt.Table, stmt.Alias, stmt.From, stmt.FromJoins, stmt.Where, params, qOpts, budget, nil)
+		if err != nil {
+			return nil, stats, err
+		}
+		allOps, err := evalMultiUpdateOps(joinRes, stmt.Assignments, params, schema)
+		if err != nil {
+			return nil, stats, err
+		}
+		matchedIDs := make([][]byte, 0, len(joinRes.matchedIDs))
+		postDocs := make([][]byte, 0, len(joinRes.matchedIDs))
+		rowIndices := make([]int, 0, len(joinRes.matchedIDs))
+		rowOpsList := make([][]compiledUpdateOp, 0, len(joinRes.matchedIDs))
+		for i, id := range joinRes.matchedIDs {
+			if err := ctx.Err(); err != nil {
+				return nil, stats, err
+			}
+			cur, found, err := col.GetInto(id, nil)
+			if err != nil {
+				return nil, stats, err
+			}
+			if !found {
+				continue
+			}
+			repl, _, changed, err := patchDocBytesForTx(col, format, cur, nil, false, allOps[i])
+			if err != nil {
+				return nil, stats, err
+			}
+			postDoc := cur
+			if changed {
+				postDoc = repl
+			}
+			matchedIDs = append(matchedIDs, id)
+			postDocs = append(postDocs, postDoc)
+			rowIndices = append(rowIndices, i)
+			rowOpsList = append(rowOpsList, allOps[i])
+		}
+		// Build and project RETURNING rows BEFORE applying mutations so
+		// runtime or budget errors leave zero partial writes.
+		targetRetTbl, err := buildReturningMemTableFromStoredDocs(ctx, col, meta, stmt.Table, matchedIDs, postDocs, format, budget)
+		if err != nil {
+			return nil, stats, err
+		}
+		retTbl := attachFromColsForReturning(targetRetTbl, stmt.Table, stmt.Alias, joinRes, rowIndices)
+		rows, err := projectReturningMemTable(retTbl, stmt.Returning, params, budget)
+		if err != nil {
+			return nil, stats, err
+		}
+		for i, id := range matchedIDs {
+			if err := ctx.Err(); err != nil {
+				return nil, stats, err
+			}
+			_, st, err := applyUpdateSingle(col, format, id, rowOpsList[i])
+			stats.add(st)
+			if err != nil {
+				return nil, stats, err
+			}
+		}
+		return rows, stats, nil
+	}
+
+	if err := prevalidateReturningProjectionWithAlias(meta, stmt.Table, stmt.Alias, DatabaseNameFromContext(ctx), stmt.Returning, params); err != nil {
 		return nil, stats, err
 	}
 
@@ -1531,7 +1715,7 @@ func execUpdateReturning(
 		return nil, stats, err
 	}
 
-	if pointID, ok, err := extractPointIDPredicateForSchema(stmt.Where, params, schema, stmt.Table, dmlImplicitAlias(stmt.Table)); err != nil {
+	if pointID, ok, err := extractPointIDPredicateForSchema(stmt.Where, params, schema, stmt.Table, dmlTargetAlias(stmt.Table, stmt.Alias)); err != nil {
 		return nil, stats, err
 	} else if ok {
 		if err := preflightUpdateReturningBudget(ctx, col, mgr, stmt.Table, [][]byte{pointID}, ops, stmt.Returning, params, qOpts); err != nil {
@@ -1550,11 +1734,12 @@ func execUpdateReturning(
 		if err != nil {
 			return nil, stats, err
 		}
+		registerReturningTableAlias(src, stmt.Alias)
 		rows, err := projectReturningMemTable(src, stmt.Returning, params, budget)
 		return rows, stats, err
 	}
 
-	ids, err := resolveMatchingIDs(ctx, col, mgr, stmt.Table, stmt.Where, params, qOpts)
+	ids, err := resolveMatchingIDs(ctx, col, mgr, stmt.Table, stmt.Alias, stmt.Where, params, qOpts)
 	if err != nil {
 		return nil, stats, err
 	}
@@ -1588,6 +1773,7 @@ func execUpdateReturning(
 	if err != nil {
 		return nil, stats, err
 	}
+	registerReturningTableAlias(src, stmt.Alias)
 	rows, err := projectReturningMemTable(src, stmt.Returning, params, budget)
 	return rows, stats, err
 }
@@ -1622,18 +1808,69 @@ func execDeleteReturning(
 		return nil, err
 	}
 	meta := col.Meta()
+	format := normalizeDocFormat(col.StorageLayoutSummary().DocumentFormat)
 	budget := newMemBudget(qOpts)
-	if err := prevalidateReturningProjection(meta, stmt.Table, DatabaseNameFromContext(ctx), stmt.Returning, params); err != nil {
+
+	// Multi-table DELETE ... USING ... RETURNING execution.
+	if stmt.Using != nil {
+		joinRes, err := evalMultiDMLJoin(ctx, mgr, stmt.Table, stmt.Alias, stmt.Using, stmt.UsingJoins, stmt.Where, params, qOpts, budget, nil)
+		if err != nil {
+			return nil, err
+		}
+		matchedIDs := make([][]byte, 0, len(joinRes.matchedIDs))
+		origDocs := make([][]byte, 0, len(joinRes.matchedIDs))
+		rowIndices := make([]int, 0, len(joinRes.matchedIDs))
+		for i, id := range joinRes.matchedIDs {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			cur, found, err := col.GetInto(id, nil)
+			if err != nil {
+				return nil, err
+			}
+			if !found {
+				continue
+			}
+			matchedIDs = append(matchedIDs, id)
+			origDocs = append(origDocs, cur)
+			rowIndices = append(rowIndices, i)
+		}
+		targetRetTbl, err := buildReturningMemTableFromStoredDocs(ctx, col, meta, stmt.Table, matchedIDs, origDocs, format, budget)
+		if err != nil {
+			return nil, err
+		}
+		retTbl := attachFromColsForReturning(targetRetTbl, stmt.Table, stmt.Alias, joinRes, rowIndices)
+		rows, err := projectReturningMemTable(retTbl, stmt.Returning, params, budget)
+		if err != nil {
+			return nil, err
+		}
+		for start := 0; start < len(matchedIDs); start += chunkSize {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			end := start + chunkSize
+			if end > len(matchedIDs) {
+				end = len(matchedIDs)
+			}
+			if _, err := col.DeleteBatch(matchedIDs[start:end]); err != nil {
+				return nil, err
+			}
+		}
+		return rows, nil
+	}
+
+	if err := prevalidateReturningProjectionWithAlias(meta, stmt.Table, stmt.Alias, DatabaseNameFromContext(ctx), stmt.Returning, params); err != nil {
 		return nil, err
 	}
 
-	if pointID, ok, err := extractPointIDPredicateForSchema(stmt.Where, params, meta.Options.RowSchema, stmt.Table, dmlImplicitAlias(stmt.Table)); err != nil {
+	if pointID, ok, err := extractPointIDPredicateForSchema(stmt.Where, params, meta.Options.RowSchema, stmt.Table, dmlTargetAlias(stmt.Table, stmt.Alias)); err != nil {
 		return nil, err
 	} else if ok {
 		pre, err := loadReturningMemTableByIDs(ctx, col, mgr, stmt.Table, [][]byte{pointID}, qOpts, budget)
 		if err != nil {
 			return nil, err
 		}
+		registerReturningTableAlias(pre, stmt.Alias)
 		rows, err := projectReturningMemTable(pre, stmt.Returning, params, budget)
 		if err != nil {
 			return nil, err
@@ -1649,12 +1886,13 @@ func execDeleteReturning(
 		return rows, nil
 	}
 
-	ids, err := resolveMatchingIDs(ctx, col, mgr, stmt.Table, stmt.Where, params, qOpts)
+	ids, err := resolveMatchingIDs(ctx, col, mgr, stmt.Table, stmt.Alias, stmt.Where, params, qOpts)
 	if err != nil {
 		return nil, err
 	}
 	if len(ids) == 0 {
 		emptyTbl := buildEmptyReturningMemTable(meta, stmt.Table, DatabaseNameFromContext(ctx))
+		registerReturningTableAlias(emptyTbl, stmt.Alias)
 		emptyTbl.sessionLookup = SessionParamLookupFromContext(ctx)
 		return projectReturningMemTable(emptyTbl, stmt.Returning, params, budget)
 	}
@@ -1663,6 +1901,7 @@ func execDeleteReturning(
 	if err != nil {
 		return nil, err
 	}
+	registerReturningTableAlias(pre, stmt.Alias)
 	rows, err := projectReturningMemTable(pre, stmt.Returning, params, budget)
 	if err != nil {
 		return nil, err
