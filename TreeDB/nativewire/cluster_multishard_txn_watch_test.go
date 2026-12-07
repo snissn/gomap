@@ -1585,6 +1585,142 @@ func TestNativeWireMultiShard2PCBackgroundRetiredCommitEnforcesAckBarrier(t *tes
 	}
 }
 
+func TestNativeWireMultiShard2PCCommitRetryAgainstLiveCompletedAbortState(t *testing.T) {
+	provider := newSimMultiShardClusterProvider(
+		map[string]string{"accounts": "group-a", "ledger": "group-b"},
+		[]string{"group-a", "group-b"},
+	)
+	var failAbort atomic.Bool
+	failAbort.Store(true)
+	provider.prepareHook = func(_ context.Context, _, groupID string, _ uint64, _ []ClusterTxnWrite) error {
+		if groupID == "group-b" {
+			return collections.ErrTxnConflict
+		}
+		return nil
+	}
+	provider.decisionErr = func(_ context.Context, _ string, decision CoordinatorTxnDecision, _ []ShardParticipant) error {
+		if decision == DecisionAbort && failAbort.Load() {
+			return errors.New("coordinator unavailable")
+		}
+		return nil
+	}
+	provider.abortHook = func(_ context.Context, _, groupID string) error {
+		if groupID == "group-a" && failAbort.Load() {
+			return errors.New("group-a unreachable")
+		}
+		return nil
+	}
+
+	srv, cli, cleanup := startMultiShardTestServerWithOpts(t, ServerOptions{
+		ClusterSubmitter: provider,
+	})
+	defer cleanup()
+
+	ctx := context.Background()
+	txnID, err := cli.BeginTxn(ctx)
+	if err != nil {
+		t.Fatalf("BeginTxn: %v", err)
+	}
+	if err := cli.TxnInsert(ctx, txnID, "accounts", []byte("a1"), []byte(`{"v":1}`)); err != nil {
+		t.Fatalf("TxnInsert accounts: %v", err)
+	}
+	if err := cli.TxnInsert(ctx, txnID, "ledger", []byte("l1"), []byte(`{"v":2}`)); err != nil {
+		t.Fatalf("TxnInsert ledger: %v", err)
+	}
+	if err := cli.CommitTxn(ctx, txnID); err == nil {
+		t.Fatalf("expected Phase-1 conflict error")
+	}
+
+	// Simulate the exact race window where abortPending has just cleared to false
+	// on the live recovery state before the entry is deleted from reg.entries.
+	reg := srv.multiShardRecoveryRegistry(false)
+	if reg == nil {
+		t.Fatalf("expected recovery registry to exist")
+	}
+	reg.mu.Lock()
+	var liveState *multiShard2PCState
+	for _, st := range reg.entries {
+		liveState = st
+		break
+	}
+	reg.mu.Unlock()
+	if liveState == nil {
+		t.Fatalf("expected live abort recovery state in registry")
+	}
+	liveState.mu.Lock()
+	liveState.abortPending = false
+	liveState.mu.Unlock()
+
+	// Calling redriveMultiShardPhase2Commit directly MUST reject without panicking.
+	if err := redriveMultiShardPhase2Commit(ctx, provider, liveState); !errors.Is(err, collections.ErrTxnConflict) {
+		t.Fatalf("expected ErrTxnConflict from redriveMultiShardPhase2Commit on decidedAbort state, got %v", err)
+	}
+
+	// Retrying CommitTxn on the client MUST return ErrCatalogChanged without panicking.
+	err = cli.CommitTxn(ctx, txnID)
+	var wireErr *WireError
+	if !errors.As(err, &wireErr) || wireErr.Code != iwire.ErrCatalogChanged {
+		t.Fatalf("expected ErrCatalogChanged on CommitTxn against live completed abort state, got %v", err)
+	}
+}
+
+func TestNativeWireMultiShard2PCAckBarrierFailureRetryConverges(t *testing.T) {
+	base := newSimMultiShardClusterProvider(
+		map[string]string{"accounts": "group-a", "ledger": "group-b"},
+		[]string{"group-a", "group-b"},
+	)
+	var failFirstBarrier atomic.Bool
+	failFirstBarrier.Store(true)
+	provider := &simMultiShardAckBarrierProvider{
+		simMultiShardClusterProvider: base,
+		ackHook: func(_ context.Context, groupID string, _ iwire.AckPolicy) error {
+			if groupID == "group-b" && failFirstBarrier.Load() {
+				return protocolError(iwire.ErrDurabilityUnavailable, "group-b sync transiently unavailable")
+			}
+			return nil
+		},
+	}
+
+	_, cli, cleanup := startMultiShardTestServerWithOpts(t, ServerOptions{
+		ClusterSubmitter: provider,
+		DefaultAckPolicy: iwire.AckSynced,
+	})
+	defer cleanup()
+
+	ctx := context.Background()
+	txnID, err := cli.BeginTxn(ctx)
+	if err != nil {
+		t.Fatalf("BeginTxn: %v", err)
+	}
+	if err := cli.TxnInsert(ctx, txnID, "accounts", []byte("a1"), []byte(`{"v":1}`)); err != nil {
+		t.Fatalf("TxnInsert accounts: %v", err)
+	}
+	if err := cli.TxnInsert(ctx, txnID, "ledger", []byte("l1"), []byte(`{"v":2}`)); err != nil {
+		t.Fatalf("TxnInsert ledger: %v", err)
+	}
+
+	// Initial commit commits Phase-2 but fails the AckSynced barrier on group-b.
+	err = cli.CommitTxn(ctx, txnID)
+	var wireErr *WireError
+	if !errors.As(err, &wireErr) || wireErr.Code != iwire.ErrDurabilityUnavailable {
+		t.Fatalf("expected ErrDurabilityUnavailable on initial ack barrier failure, got %v", err)
+	}
+
+	// Heal the barrier and retry CommitTxn: MUST succeed instead of returning ErrCursorNotFound!
+	failFirstBarrier.Store(false)
+	if err := cli.CommitTxn(ctx, txnID); err != nil {
+		t.Fatalf("CommitTxn retry after ack barrier failure failed: %v", err)
+	}
+
+	provider.mu.Lock()
+	callsA := len(provider.ackCalls["group-a"])
+	callsB := len(provider.ackCalls["group-b"])
+	provider.mu.Unlock()
+	if callsA < 2 || callsB < 2 {
+		t.Fatalf("expected barrier to be invoked on initial attempt and retry for both shards, got group-a=%d group-b=%d", callsA, callsB)
+	}
+}
+
 func BenchmarkNativeWireMultiShard2PCCommit(b *testing.B) {
 	provider := newSimMultiShardClusterProvider(
 		map[string]string{

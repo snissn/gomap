@@ -112,8 +112,11 @@ func (s *Server) lookupMultiShardRecoveryOrTerminal(coordTxnID string) (*multiSh
 }
 
 func (s *Server) retireMultiShardRecovery(coordTxnID string, committed bool, participants []ShardParticipant) {
-	reg := s.multiShardRecoveryRegistry(false)
-	if reg == nil || coordTxnID == "" {
+	if coordTxnID == "" {
+		return
+	}
+	reg := s.multiShardRecoveryRegistry(true)
+	if reg == nil {
 		return
 	}
 	reg.mu.Lock()
@@ -167,6 +170,7 @@ func (s *Server) runMultiShardRecoveryLoop(reg *serverMultiShardRecovery, provid
 				break
 			}
 			st.mu.Lock()
+			decidedAbort := st.decidedAbort
 			abortPending := st.abortPending
 			commitPending := st.decisionPending || st.decisionRecorded
 			txnID := st.txnID
@@ -175,7 +179,7 @@ func (s *Server) runMultiShardRecoveryLoop(reg *serverMultiShardRecovery, provid
 
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			var err error
-			if abortPending {
+			if decidedAbort || abortPending {
 				err = redriveMultiShardAbortCleanup(ctx, provider, st)
 			} else if commitPending {
 				err = redriveMultiShardPhase2Commit(ctx, provider, st)
@@ -187,7 +191,7 @@ func (s *Server) runMultiShardRecoveryLoop(reg *serverMultiShardRecovery, provid
 				if reg.entries[txnID] == st {
 					delete(reg.entries, txnID)
 					reg.recordTerminalLocked(txnID, multiShardTerminalOutcome{
-						committed:    !abortPending && commitPending,
+						committed:    !decidedAbort && !abortPending && commitPending,
 						participants: participants,
 					})
 				}
@@ -245,6 +249,7 @@ type multiShard2PCState struct {
 	txnID            string
 	decisionPending  bool
 	decisionRecorded bool
+	decidedAbort     bool
 	abortPending     bool
 	participants     []ShardParticipant
 	committedGroups  map[string]bool
@@ -607,6 +612,7 @@ func abortMultiShardWithRecovery(ctx context.Context, provider ClusterMultiShard
 	}
 	state := &multiShard2PCState{
 		txnID:         txnID,
+		decidedAbort:  true,
 		abortPending:  true,
 		participants:  participants,
 		abortedGroups: make(map[string]bool, len(participants)),
@@ -684,6 +690,10 @@ func redriveMultiShardPhase2Commit(ctx context.Context, provider ClusterMultiSha
 	}
 	state.mu.Lock()
 	defer state.mu.Unlock()
+
+	if state.decidedAbort {
+		return collections.ErrTxnConflict
+	}
 
 	if state.decisionPending {
 		if err := provider.RecordCoordinatorDecision(ctx, state.txnID, DecisionCommit, state.participants); err != nil {
@@ -1003,10 +1013,16 @@ func (s *Server) handleMultiShardTxnCommit(ctx context.Context, state *connState
 			})
 		}
 		rec.mu.Lock()
+		decidedAbort := rec.decidedAbort
 		abortPending := rec.abortPending
 		participants := append([]ShardParticipant(nil), rec.participants...)
 		rec.mu.Unlock()
-		if abortPending {
+		if decidedAbort || abortPending {
+			if !abortPending {
+				tw.mu.Lock()
+				delete(tw.recoveryIDs, req.TxnID)
+				tw.mu.Unlock()
+			}
 			return nil, protocolError(iwire.ErrCatalogChanged, "transaction %d aborted; abort cleanup pending", req.TxnID)
 		}
 		if err := redriveMultiShardPhase2Commit(ctx, provider, rec); err != nil {
@@ -1044,6 +1060,8 @@ func (s *Server) handleMultiShardTxnCommit(ctx context.Context, state *connState
 
 	if res.state != nil {
 		if err := satisfyMultiShardAckBarrier(ctx, ackBarrier, ack, res.state.participants); err != nil {
+			s.retireMultiShardRecovery(res.state.txnID, true, res.state.participants)
+			tw.bindRecoveryID(req.TxnID, res.state.txnID)
 			return nil, err
 		}
 	}
