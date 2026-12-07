@@ -735,6 +735,13 @@ func inferViewExprCatalogMeta(e Expr, baseByName, baseByQualified map[string]cat
 		}
 	case *CastExpr:
 		return catalogMetaForPGTypeName(x.TargetType)
+	case *WindowExpr:
+		if x.Func != nil {
+			m := inferViewExprCatalogMeta(x.Func, baseByName, baseByQualified)
+			m.notNull = false
+			return m
+		}
+		return textMeta
 	case *FuncExpr:
 		switch strings.ToUpper(x.Name) {
 		case "COUNT", "LENGTH", "CHAR_LENGTH", "CHARACTER_LENGTH", "OCTET_LENGTH",
