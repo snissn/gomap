@@ -161,41 +161,16 @@ func openAndReplayChecksummedJSONL(path string, handle func(env twoPCLogEnvelope
 			return nil, fmt.Errorf("raftcluster: mkdir 2pc log dir: %w", err)
 		}
 	}
-	_, statErr := os.Stat(path)
-	existed := statErr == nil
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {
 		return nil, fmt.Errorf("raftcluster: open 2pc log %q: %w", path, err)
 	}
-	if !existed || len(createdDirs) > 0 {
-		synced := make(map[string]struct{}, len(createdDirs)+2)
-		syncOnce := func(d string) error {
-			if d == "" {
-				d = "."
-			}
-			d = filepath.Clean(d)
-			if _, done := synced[d]; done {
-				return nil
-			}
-			synced[d] = struct{}{}
-			return twoPCSyncDirFn(d)
-		}
-		if err := syncOnce(dir); err != nil {
-			_ = f.Close()
-			return nil, fmt.Errorf("raftcluster: sync 2pc log parent dir %q: %w", dir, err)
-		}
-		for _, cd := range createdDirs {
-			if err := syncOnce(cd); err != nil {
-				_ = f.Close()
-				return nil, fmt.Errorf("raftcluster: sync 2pc log dir %q: %w", cd, err)
-			}
-			if parent := filepath.Dir(cd); parent != cd {
-				if err := syncOnce(parent); err != nil {
-					_ = f.Close()
-					return nil, fmt.Errorf("raftcluster: sync 2pc log ancestor dir %q: %w", parent, err)
-				}
-			}
-		}
+	// Always sync the log's parent directory plus any newly created or
+	// previously failed-to-sync ancestor directories before returning, so a
+	// failed namespace sync on initial open is retried until durable.
+	if err := syncTwoPCLogDirs(dir, createdDirs); err != nil {
+		_ = f.Close()
+		return nil, err
 	}
 	if _, err := f.Seek(0, io.SeekStart); err != nil {
 		_ = f.Close()
@@ -282,7 +257,69 @@ func openAndReplayChecksummedJSONL(path string, handle func(env twoPCLogEnvelope
 
 var twoPCSyncFileFn = func(f *os.File) error { return f.Sync() }
 
-var twoPCSyncDirFn = syncDirDefault
+var (
+	twoPCSyncDirFn       = syncDirDefault
+	twoPCPendingDirMu    sync.Mutex
+	twoPCPendingDirSyncs = make(map[string]struct{})
+)
+
+func syncTwoPCLogDirs(dir string, createdDirs []string) error {
+	if dir == "" {
+		dir = "."
+	}
+	cleanDir := filepath.Clean(dir)
+
+	var dirsToSync []string
+	seen := make(map[string]struct{}, len(createdDirs)+4)
+	addDir := func(d string) {
+		if d == "" {
+			d = "."
+		}
+		d = filepath.Clean(d)
+		if _, ok := seen[d]; ok {
+			return
+		}
+		seen[d] = struct{}{}
+		dirsToSync = append(dirsToSync, d)
+	}
+
+	// Always include the log file's parent directory unconditionally.
+	addDir(cleanDir)
+	for _, cd := range createdDirs {
+		addDir(cd)
+		if parent := filepath.Dir(cd); parent != cd {
+			addDir(parent)
+		}
+	}
+
+	// Also include any ancestor of cleanDir that failed to sync on an earlier
+	// open attempt, and record all candidate dirs as pending until synced.
+	twoPCPendingDirMu.Lock()
+	for cur := cleanDir; cur != "" && cur != "." && cur != string(filepath.Separator); {
+		if _, pending := twoPCPendingDirSyncs[cur]; pending {
+			addDir(cur)
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			break
+		}
+		cur = parent
+	}
+	for _, d := range dirsToSync {
+		twoPCPendingDirSyncs[d] = struct{}{}
+	}
+	twoPCPendingDirMu.Unlock()
+
+	for _, d := range dirsToSync {
+		if err := twoPCSyncDirFn(d); err != nil {
+			return fmt.Errorf("raftcluster: sync 2pc log dir %q: %w", d, err)
+		}
+		twoPCPendingDirMu.Lock()
+		delete(twoPCPendingDirSyncs, d)
+		twoPCPendingDirMu.Unlock()
+	}
+	return nil
+}
 
 func syncDirDefault(dir string) error {
 	if dir == "" {

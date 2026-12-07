@@ -2507,3 +2507,68 @@ func TestTwoPCLogs_SyncReplayedLogOnReopenAndFailClosed(t *testing.T) {
 		t.Fatalf("expected durable DecisionCommit after reopen sync, got ok=%v rec=%+v", ok, rec)
 	}
 }
+
+func TestTwoPCLogs_RetryDirSyncAfterFailedInitialOpen(t *testing.T) {
+	origSyncDir := twoPCSyncDirFn
+	t.Cleanup(func() { twoPCSyncDirFn = origSyncDir })
+
+	var (
+		mu         sync.Mutex
+		syncedDirs []string
+		failSync   atomic.Bool
+	)
+	failSync.Store(true)
+	twoPCSyncDirFn = func(dir string) error {
+		if failSync.Load() {
+			return syscall.EIO
+		}
+		mu.Lock()
+		syncedDirs = append(syncedDirs, filepath.Clean(dir))
+		mu.Unlock()
+		return origSyncDir(dir)
+	}
+
+	base := t.TempDir()
+	nestedParent := filepath.Join(base, "nested")
+	leafDir := filepath.Join(nestedParent, "retry")
+	logPath := filepath.Join(leafDir, "decisions.jsonl")
+
+	// 1. Initial open creates nested dirs + file, then fails directory sync with EIO.
+	if _, err := OpenTwoPCCoordinatorStore(logPath); err == nil {
+		t.Fatal("expected initial OpenTwoPCCoordinatorStore to fail when dir sync returns EIO")
+	}
+
+	// 2. Retry while EIO persists MUST still fail (even though file & dirs now exist!).
+	if _, err := OpenTwoPCCoordinatorStore(logPath); err == nil {
+		t.Fatal("expected retry OpenTwoPCCoordinatorStore to fail while dir sync still returns EIO")
+	}
+
+	// 3. Heal dir sync and retry: MUST sync leafDir, nestedParent, and base, then succeed!
+	failSync.Store(false)
+	store, err := OpenTwoPCCoordinatorStore(logPath)
+	if err != nil {
+		t.Fatalf("OpenTwoPCCoordinatorStore after dir sync healed: %v", err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatalf("Close store: %v", err)
+	}
+
+	mu.Lock()
+	got := append([]string(nil), syncedDirs...)
+	mu.Unlock()
+
+	contains := func(target string) bool {
+		target = filepath.Clean(target)
+		for _, d := range got {
+			if d == target {
+				return true
+			}
+		}
+		return false
+	}
+	for _, want := range []string{leafDir, nestedParent, base} {
+		if !contains(want) {
+			t.Fatalf("expected dir %q to be synced on retry after failed initial open, got %v", want, got)
+		}
+	}
+}
