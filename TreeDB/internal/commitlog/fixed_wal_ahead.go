@@ -202,11 +202,23 @@ func waitFixedWALAheadInit(done <-chan struct{}, timeout time.Duration) bool {
 	}
 }
 
+func fixedWALAheadOccupancyThreshold(capacity int64) int64 {
+	usable := capacity - fixedWALHeaderSize
+	if usable <= 0 {
+		return 0
+	}
+	if capacity >= 32<<20 {
+		return (usable * 3) / 4
+	}
+	return (usable + 1) / 2
+}
+
 // This is reached before an append that still fits, after a rotation's first
 // append drains pending stable rotations, or after a capture flush. Start
 // preparing the successor once occupancy (flushed physical bytes plus any
-// buffered unflushed group-commit bytes) has reached half capacity, or when
-// fewer than 3 additional frames of the incoming size will fit after this append.
+// buffered unflushed group-commit bytes) reaches the occupancy threshold (50%
+// on <32 MiB containers, 75% on >=32 MiB containers), or when fewer than 3
+// additional frames of the incoming size will fit after this append.
 // The worker sees only immutable scalars and a duplicated retained parent.
 func (j *CommandJournal) maybeStartFixedWALAheadLocked(incoming int64) error {
 	if j.fixedAhead != nil && j.fixedAhead.done {
@@ -232,7 +244,7 @@ func (j *CommandJournal) maybeStartFixedWALAheadLocked(incoming int64) error {
 			occupiedPhysical = current.capacity
 		}
 	}
-	halfReached := occupiedPhysical-fixedWALHeaderSize >= (current.capacity-fixedWALHeaderSize+1)/2
+	halfReached := occupiedPhysical-fixedWALHeaderSize >= fixedWALAheadOccupancyThreshold(current.capacity)
 	nextFrameOverflows := false
 	if !halfReached && incoming > 0 {
 		if projected, err := fixedWALExtentEnd(occupiedPhysical, incoming); err == nil {
@@ -291,6 +303,7 @@ func (j *CommandJournal) startFixedWALAheadSlotLocked(reason fixedWALRotationRea
 	}
 	j.fixedAhead = slot
 	j.fixedAheadWorkers++
+	w.fixedRotation.observeAheadStart(plannedCapacity)
 	go j.runFixedWALAhead(slot)
 	return nil
 }
@@ -411,11 +424,17 @@ func (j *CommandJournal) takeFixedWALAheadLocked(plan fixedWALSizePlan) (*fixedW
 		slot.budget != j.writer.fixedBudget || slot.target != j.segmentTargetBytes || j.writer.fixed == nil ||
 		slot.identity != j.writer.fixed.identity || slot.capacity != j.writer.fixed.capacity || slot.plannedCapacity != plan.capacity ||
 		!fixedWALCapacityFitsEmptyFrame(slot.plannedCapacity, plan.incoming) {
+		if j.writer != nil {
+			j.writer.fixedRotation.aheadMismatches.Add(1)
+		}
 		j.cancelFixedWALAheadLocked()
 		return nil, nil
 	}
 	if !slot.ready {
-		if !waitFixedWALAheadInit(slot.initDone, fixedWALAheadWaitTimeout) {
+		waitStart := time.Now()
+		initialized := waitFixedWALAheadInit(slot.initDone, fixedWALAheadWaitTimeout)
+		j.writer.fixedRotation.observeAheadWait(time.Since(waitStart), !initialized)
+		if !initialized {
 			j.cancelFixedWALAheadLocked()
 			return nil, nil
 		}
@@ -450,6 +469,7 @@ func (j *CommandJournal) takeFixedWALAheadLocked(plan fixedWALSizePlan) (*fixedW
 	slot.claimed = true
 	j.fixedAhead = nil
 	close(slot.signal)
+	j.writer.fixedRotation.aheadClaims.Add(1)
 	return slot.reserve, nil
 }
 

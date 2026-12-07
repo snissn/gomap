@@ -254,6 +254,7 @@ type Writer struct {
 	writeBytes             atomic.Uint64
 	writeNs                atomic.Uint64
 	writeErrors            atomic.Uint64
+	fixedRotation          fixedWALRotationCounters
 }
 
 type writerFileSink struct {
@@ -323,6 +324,7 @@ type DurabilityStats struct {
 	DirectorySyncCalls  uint64
 	DirectorySyncNs     uint64
 	DirectorySyncErrors uint64
+	FixedRotation       FixedWALRotationStats
 }
 
 func (w *Writer) ActiveBytes() int64 {
@@ -544,6 +546,7 @@ func (w *Writer) DurabilityStats() DurabilityStats {
 		DirectorySyncCalls:  w.directorySyncCalls.Load(),
 		DirectorySyncNs:     w.directorySyncNs.Load(),
 		DirectorySyncErrors: w.directorySyncErrors.Load(),
+		FixedRotation:       w.fixedRotation.snapshot(),
 	}
 }
 

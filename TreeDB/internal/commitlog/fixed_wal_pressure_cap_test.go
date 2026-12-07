@@ -60,7 +60,7 @@ func TestFixedWALPressureAdoptsAtAheadCap(t *testing.T) {
 			for cycle := 0; cycle < 2; cycle++ {
 				path := j.Path()
 				before := j.writer.fixed.capacity
-				for j.writer.fixed.physical-fixedWALHeaderSize < (before-fixedWALHeaderSize+1)/2 {
+				for j.writer.fixed.physical-fixedWALHeaderSize < fixedWALAheadOccupancyThreshold(before) {
 					appendFrame()
 				}
 				appendFrame() // Observe the flushed half threshold and start preparation.
@@ -152,11 +152,33 @@ func TestFixedWALPressureCapPreservesAtomicFrame(t *testing.T) {
 func TestFixedWALBulkPressureSteppingAndAheadAdoption(t *testing.T) {
 	current := &fixedWAL{capacity: fixedWALDefaultCapacity}
 	// Small and sub-threshold frames preserve 2x doubling.
-	for _, incoming := range []int64{256 << 10, 512 << 10} {
+	for _, incoming := range []int64{32 << 10, 64 << 10} {
 		plan, err := fixedSuccessorSizePlan(current, fixedWALDefaultPhysicalBudget, fixedWALPressureRotation, incoming)
 		if err != nil || plan.capacity != 2*fixedWALDefaultCapacity {
 			t.Fatalf("sub-threshold incoming=%d plan=%+v want capacity=%d err=%v", incoming, plan, 2*fixedWALDefaultCapacity, err)
 		}
+	}
+	// Compressed bulk frames (>=128 KiB) skip 8 MiB on the initial 4 MiB container
+	// (4 -> 16 -> 32 -> 64 MiB), >=512 KiB frames step 4x (4 -> 16 -> 64 MiB),
+	// and tiny interleaved barrier frames inherit the same plan via maxIncoming.
+	wantStep1 := int64(4 * fixedWALDefaultCapacity)
+	for _, incoming := range []int64{133 << 10, 256 << 10, 646 << 10} {
+		plan, err := fixedSuccessorSizePlan(current, fixedWALDefaultPhysicalBudget, fixedWALPressureRotation, incoming)
+		if err != nil || plan.capacity != wantStep1 {
+			t.Fatalf("compressed bulk incoming=%d plan=%+v want capacity=%d err=%v", incoming, plan, wantStep1, err)
+		}
+	}
+	barrierCurrent := &fixedWAL{capacity: fixedWALDefaultCapacity, maxIncoming: 646 << 10}
+	if plan, err := fixedSuccessorSizePlan(barrierCurrent, fixedWALDefaultPhysicalBudget, fixedWALPressureRotation, 128); err != nil || plan.capacity != wantStep1 {
+		t.Fatalf("barrier after bulk plan=%+v want capacity=%d err=%v", plan, wantStep1, err)
+	}
+	step2Med := &fixedWAL{capacity: wantStep1, maxIncoming: 133 << 10}
+	if plan, err := fixedSuccessorSizePlan(step2Med, fixedWALDefaultPhysicalBudget, fixedWALPressureRotation, 133<<10); err != nil || plan.capacity != 8*fixedWALDefaultCapacity {
+		t.Fatalf("second medium bulk step plan=%+v want capacity=%d err=%v", plan, 8*fixedWALDefaultCapacity, err)
+	}
+	step2Fast := &fixedWAL{capacity: wantStep1, maxIncoming: 646 << 10}
+	if plan, err := fixedSuccessorSizePlan(step2Fast, fixedWALDefaultPhysicalBudget, fixedWALPressureRotation, 646<<10); err != nil || plan.capacity != fixedWALDefaultPhysicalBudget {
+		t.Fatalf("second fast bulk step plan=%+v want capacity=%d err=%v", plan, fixedWALDefaultPhysicalBudget, err)
 	}
 	// Multi-MiB bulk frames quantize to the same power-of-two multiple (~32 MiB)
 	// across slightly varying sizes so ahead-reserve adoption matches exactly.

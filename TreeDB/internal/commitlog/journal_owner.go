@@ -783,6 +783,13 @@ func (j *CommandJournal) rotateActiveSegmentLockedObserved(syncCurrent, observe 
 	if j.segmentSeq == ^uint64(0) {
 		return ErrCommandWALSegmentSeqExhausted
 	}
+	if w, reason, start := j.writer, j.writer.fixedRotationReason, time.Now(); w.fixed != nil {
+		defer func() {
+			if retErr == nil {
+				w.fixedRotation.observeRotation(reason, time.Since(start))
+			}
+		}()
+	}
 	j.pendingCheckpointReserveSeq = 0
 	nextSeq := j.segmentSeq + 1
 	nextPath := filepath.Join(j.walDir, CommandSegmentName(j.lane, nextSeq))
@@ -1065,6 +1072,13 @@ func (j *CommandJournal) rotateActiveSegmentWithStableResourcesLocked(syncCurren
 	}
 	if j.writer == nil || j.writer.f == nil {
 		return nil, errors.New("commitlog: command journal is closed")
+	}
+	if w, reason, start := j.writer, j.writer.fixedRotationReason, time.Now(); w.fixed != nil {
+		defer func() {
+			if retErr == nil {
+				w.fixedRotation.observeRotation(reason, time.Since(start))
+			}
+		}()
 	}
 	if len(j.pendingStableRotations) != 0 {
 		return nil, fmt.Errorf("%w: drain pending stable command-WAL rotation before rotating again", rootpublication.ErrResourceOwnership)
