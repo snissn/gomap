@@ -2108,6 +2108,9 @@ func (ce *CompiledExpr) evalToDate(tuple []Value, meta RowMeta, arena *ByteArena
 	if err != nil {
 		return Value{}, err
 	}
+	if t.Year() > 5874897 {
+		return Value{}, fmt.Errorf("to_date: date out of range")
+	}
 	return scalarStringResult(t.Format("2006-01-02"), arena)
 }
 
@@ -2197,6 +2200,9 @@ func (ce *CompiledExpr) evalToTimestamp(tuple []Value, meta RowMeta, arena *Byte
 		if err != nil {
 			return Value{}, err
 		}
+		if t.Year() > 294276 {
+			return Value{}, fmt.Errorf("to_timestamp: timestamp out of range")
+		}
 		return formatPGTimestampValue(t, arena)
 	}
 	return Value{}, fmt.Errorf("to_timestamp requires 1 or 2 arguments")
@@ -2247,10 +2253,10 @@ func pgParseDateTime(s, fmtStr string) (time.Time, error) {
 	readDigits := func(maxDigits int, exact bool) (int, error) {
 		skipSpaces()
 		start := si
-		for si < len(s) && si-start < maxDigits && s[si] >= '0' && s[si] <= '9' {
+		for si < len(s) && (maxDigits <= 0 || si-start < maxDigits) && s[si] >= '0' && s[si] <= '9' {
 			si++
 		}
-		if si == start || (exact && si-start < maxDigits) {
+		if si == start || (exact && maxDigits > 0 && si-start < maxDigits) {
 			return 0, fmt.Errorf("invalid value %q for format %q", s, fmtStr)
 		}
 		val, err := strconv.Atoi(s[start:si])
@@ -2294,7 +2300,12 @@ func pgParseDateTime(s, fmtStr string) (time.Time, error) {
 		rest := fmtStr[fi:]
 		switch {
 		case hasPrefixFold(rest, "YYYY"):
-			v, err := readDigits(4, false)
+			after := rest[4:]
+			maxYearDigits := 4
+			if len(after) == 0 || (!isASCIIAlphaNum(after[0]) && !(after[0] == '"' && len(after) > 1 && after[1] >= '0' && after[1] <= '9')) {
+				maxYearDigits = 0
+			}
+			v, err := readDigits(maxYearDigits, false)
 			if err != nil {
 				return time.Time{}, err
 			}
@@ -2305,9 +2316,15 @@ func pgParseDateTime(s, fmtStr string) (time.Time, error) {
 			if err != nil {
 				return time.Time{}, err
 			}
-			if v < 100 {
+			// Match PostgreSQL formatting.c short-year adjustment for YYY.
+			switch {
+			case v < 70:
 				year = 2000 + v
-			} else {
+			case v < 100:
+				year = 1900 + v
+			case v < 520:
+				year = 2000 + v
+			default:
 				year = 1000 + v
 			}
 			fi += 3

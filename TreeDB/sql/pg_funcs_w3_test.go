@@ -2096,3 +2096,69 @@ func TestPGWave3_CodexRound30Regressions(t *testing.T) {
 		}
 	}
 }
+
+func TestPGWave3_CodexRound31Regressions(t *testing.T) {
+	mgr, cleanup := openTestManager(t)
+	defer cleanup()
+	db := tdbsql.OpenDB(mgr)
+	defer func() { _ = db.Close() }()
+
+	// 1. Codex P2 #4825712682: full PostgreSQL short-year adjustment for YYY in to_date and to_timestamp.
+	yyyCases := []struct {
+		query string
+		want  string
+	}{
+		{`SELECT to_date('069-02-03', 'YYY-MM-DD')`, "2069-02-03"},
+		{`SELECT to_date('070-02-03', 'YYY-MM-DD')`, "1970-02-03"},
+		{`SELECT to_date('095-02-03', 'YYY-MM-DD')`, "1995-02-03"},
+		{`SELECT to_date('100-02-03', 'YYY-MM-DD')`, "2100-02-03"},
+		{`SELECT to_date('200-02-03', 'YYY-MM-DD')`, "2200-02-03"},
+		{`SELECT to_date('519-02-03', 'YYY-MM-DD')`, "2519-02-03"},
+		{`SELECT to_date('520-02-03', 'YYY-MM-DD')`, "1520-02-03"},
+		{`SELECT to_date('700-02-03', 'YYY-MM-DD')`, "1700-02-03"},
+		{`SELECT to_timestamp('095-02-03 04:05:06', 'YYY-MM-DD HH24:MI:SS')`, "1995-02-03 04:05:06"},
+		{`SELECT to_timestamp('200-02-03 04:05:06', 'YYY-MM-DD HH24:MI:SS')`, "2200-02-03 04:05:06"},
+		{`SELECT to_timestamp('700-02-03 04:05:06', 'YYY-MM-DD HH24:MI:SS')`, "1700-02-03 04:05:06"},
+	}
+	for _, tc := range yyyCases {
+		var got string
+		if err := db.QueryRow(tc.query).Scan(&got); err != nil {
+			t.Fatalf("%s: unexpected error: %v", tc.query, err)
+		}
+		if got != tc.want {
+			t.Fatalf("%s = %q, want %q", tc.query, got, tc.want)
+		}
+	}
+
+	// 2. Codex P2 #4825712700: consume >4 digits for YYYY when followed by a non-digit separator
+	// or end of template, while keeping 4-digit boundary for adjacent numeric fields (YYYYMMDD).
+	yyyyCases := []struct {
+		query string
+		want  string
+	}{
+		{`SELECT to_date('12345-02-03', 'YYYY-MM-DD')`, "12345-02-03"},
+		{`SELECT to_date('20240203', 'YYYYMMDD')`, "2024-02-03"},
+		{`SELECT to_timestamp('12345-02-03 04:05:06', 'YYYY-MM-DD HH24:MI:SS')`, "12345-02-03 04:05:06"},
+		{`SELECT to_timestamp('20240203040506', 'YYYYMMDDHH24MISS')`, "2024-02-03 04:05:06"},
+	}
+	for _, tc := range yyyyCases {
+		var got string
+		if err := db.QueryRow(tc.query).Scan(&got); err != nil {
+			t.Fatalf("%s: unexpected error: %v", tc.query, err)
+		}
+		if got != tc.want {
+			t.Fatalf("%s = %q, want %q", tc.query, got, tc.want)
+		}
+	}
+
+	// Out-of-range years must fail closed.
+	for _, bad := range []string{
+		`SELECT to_timestamp('300000-01-01', 'YYYY-MM-DD')`,
+		`SELECT to_date('6000000-01-01', 'YYYY-MM-DD')`,
+	} {
+		var out any
+		if err := db.QueryRow(bad).Scan(&out); err == nil {
+			t.Fatalf("%s: expected out-of-range error, got %v", bad, out)
+		}
+	}
+}
