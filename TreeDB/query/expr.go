@@ -2809,39 +2809,52 @@ func (ce *CompiledExpr) evalPGStringFunc(tuple []Value, meta RowMeta, arena *Byt
 		if !ok {
 			return NullValue(), nil
 		}
-		runes := []rune(s)
-		rlen := int64(len(runes))
-		var out []rune
+		if n == 0 || len(s) == 0 {
+			return StringBytesValue(nil), nil
+		}
+		var out string
 		if ce.fn == fnLeft {
-			if n >= 0 {
-				if n >= rlen {
-					out = runes
-				} else {
-					out = runes[:n]
+			if n > 0 {
+				off := 0
+				for rem := n; rem > 0 && off < len(s); rem-- {
+					_, sz := utf8.DecodeRuneInString(s[off:])
+					off += sz
 				}
+				out = s[:off]
 			} else {
-				if n <= -rlen {
-					out = nil
-				} else {
-					out = runes[:rlen+n]
+				// Negative n: all but the last |n| characters.
+				if n == math.MinInt64 {
+					return StringBytesValue(nil), nil
 				}
+				end := len(s)
+				for rem := -n; rem > 0 && end > 0; rem-- {
+					_, sz := utf8.DecodeLastRuneInString(s[:end])
+					end -= sz
+				}
+				out = s[:end]
 			}
 		} else {
-			if n >= 0 {
-				if n >= rlen {
-					out = runes
-				} else {
-					out = runes[rlen-n:]
+			if n > 0 {
+				start := len(s)
+				for rem := n; rem > 0 && start > 0; rem-- {
+					_, sz := utf8.DecodeLastRuneInString(s[:start])
+					start -= sz
 				}
+				out = s[start:]
 			} else {
-				if n == math.MinInt64 || -n >= rlen {
-					out = nil
-				} else {
-					out = runes[-n:]
+				// Negative n: all but the first |n| characters.
+				if n == math.MinInt64 {
+					return StringBytesValue(nil), nil
 				}
+				start := 0
+				for rem := -n; rem > 0 && start < len(s); rem-- {
+					_, sz := utf8.DecodeRuneInString(s[start:])
+					start += sz
+				}
+				out = s[start:]
 			}
 		}
-		return scalarStringResult(string(out), arena)
+		return scalarStringResult(out, arena)
 
 	case fnLPad, fnRPad:
 		if len(ce.args) < 2 || len(ce.args) > 3 {

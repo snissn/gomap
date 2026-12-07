@@ -612,3 +612,65 @@ func TestPGScalarFuncs_CodexRound3SQLParsingAndSessionExprs(t *testing.T) {
 		t.Fatalf("dynamic mismatch: got (%q, %q, %q, %q, %q)", l, r, rep, cu, su)
 	}
 }
+
+func TestPGScalarFuncs_CodexRound4Regressions(t *testing.T) {
+	mgr, cleanup := openTestManager(t)
+	defer cleanup()
+	db := tdbsql.OpenDB(mgr)
+	defer func() { _ = db.Close() }()
+
+	// 1. P2 4819545487: DML UPDATE/DELETE predicates preserve session database from ctx.
+	if _, err := db.Exec(`CREATE TABLE dml_db_t (id INT PRIMARY KEY, s TEXT)`); err != nil {
+		t.Fatalf("create dml_db_t: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO dml_db_t (id, s) VALUES (1, 'one')`); err != nil {
+		t.Fatalf("insert dml_db_t: %v", err)
+	}
+	ctx := tdbsql.WithDatabaseName(context.Background(), "customdb")
+	res, err := db.ExecContext(ctx, `UPDATE dml_db_t SET s = 'two' WHERE current_database() = 'customdb'`)
+	if err != nil {
+		t.Fatalf("UPDATE with current_database(): %v", err)
+	}
+	if n, _ := res.RowsAffected(); n != 1 {
+		t.Fatalf("UPDATE with current_database() affected %d rows, want 1", n)
+	}
+	res, err = db.ExecContext(ctx, `DELETE FROM dml_db_t WHERE current_database() = 'postgres'`)
+	if err != nil {
+		t.Fatalf("DELETE mismatching current_database(): %v", err)
+	}
+	if n, _ := res.RowsAffected(); n != 0 {
+		t.Fatalf("DELETE mismatching current_database() affected %d rows, want 0", n)
+	}
+	var gotS string
+	if err := db.QueryRowContext(ctx, `SELECT s FROM dml_db_t WHERE id = 1`).Scan(&gotS); err != nil || gotS != "two" {
+		t.Fatalf("after UPDATE/DELETE: got (%q, %v), want two", gotS, err)
+	}
+
+	// 2. P2 4819545491: Zero-rune-slice-alloc LEFT and RIGHT on large inputs & UTF-8.
+	large := "hé" + strings.Repeat("a", 500000) + "Ω!"
+	var sub string
+	if err := db.QueryRow(`SELECT left(?, 0)`, large).Scan(&sub); err != nil || sub != "" {
+		t.Fatalf("left(large, 0): got (%q, %v), want empty", sub, err)
+	}
+	if err := db.QueryRow(`SELECT left(?, 2)`, large).Scan(&sub); err != nil || sub != "hé" {
+		t.Fatalf("left(large, 2): got (%q, %v), want hé", sub, err)
+	}
+	if err := db.QueryRow(`SELECT right(?, 2)`, large).Scan(&sub); err != nil || sub != "Ω!" {
+		t.Fatalf("right(large, 2): got (%q, %v), want Ω!", sub, err)
+	}
+	if err := db.QueryRow(`SELECT left('héllo', -2)`).Scan(&sub); err != nil || sub != "hél" {
+		t.Fatalf("left(héllo, -2): got (%q, %v), want hél", sub, err)
+	}
+	if err := db.QueryRow(`SELECT right('héllo', -2)`).Scan(&sub); err != nil || sub != "llo" {
+		t.Fatalf("right(héllo, -2): got (%q, %v), want llo", sub, err)
+	}
+
+	// 3. P2 4819545495: Bare CURRENT_SCHEMA without parentheses.
+	var cs1, cs2, cu, su string
+	if err := db.QueryRow(`SELECT current_schema, current_schema(), current_user, session_user`).Scan(&cs1, &cs2, &cu, &su); err != nil {
+		t.Fatalf("bare current_schema: %v", err)
+	}
+	if cs1 != "public" || cs2 != "public" || cu != "postgres" || su != "postgres" {
+		t.Fatalf("bare current_schema: got (%q, %q, %q, %q), want (public, public, postgres, postgres)", cs1, cs2, cu, su)
+	}
+}

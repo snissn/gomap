@@ -1339,7 +1339,7 @@ func resolveMatchingIDs(
 		From:   TableRef{Name: table},
 		Where:  where,
 	}
-	cs, err := CompileSelect(col, mgr, sel, params, qOpts)
+	cs, err := compileSelectWithDatabase(col, mgr, sel, params, qOpts, DatabaseNameFromContext(ctx))
 	if err != nil {
 		return nil, err
 	}

@@ -1617,9 +1617,9 @@ func (p *parser) parsePrimary() (Expr, error) {
 		if p.cur.Kind == TokIdent && p.peekToken().Kind == TokLParen {
 			return p.parseFuncCall()
 		}
-		// PostgreSQL niladic session expressions: CURRENT_USER, SESSION_USER.
+		// PostgreSQL niladic session expressions: CURRENT_USER, SESSION_USER, CURRENT_SCHEMA.
 		if p.cur.Kind == TokIdent && p.peekToken().Kind != TokDot {
-			if strings.EqualFold(p.cur.Raw, "CURRENT_USER") || strings.EqualFold(p.cur.Raw, "SESSION_USER") {
+			if strings.EqualFold(p.cur.Raw, "CURRENT_USER") || strings.EqualFold(p.cur.Raw, "SESSION_USER") || strings.EqualFold(p.cur.Raw, "CURRENT_SCHEMA") {
 				name := strings.ToUpper(p.cur.Raw)
 				p.advance()
 				return &FuncExpr{Name: name}, nil
