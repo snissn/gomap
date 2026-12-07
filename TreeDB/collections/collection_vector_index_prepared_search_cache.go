@@ -68,6 +68,13 @@ type collectionVectorIndexPreparedSearch struct {
 	capturedBase         *typedGraphCapturedBaseResources
 	searchStartedForTest func()
 
+	// primaryQuantizedReader is the immutable primary reader created when this
+	// quantized prepared entry is built (same instance as quantizedReaders[0]).
+	// All prepared HNSW traversal routes (scalar_u8, half-precision, fp8, sq4,
+	// rabitq_1bit, rabitq_1bit_fastscan, brq_1bit) are 100% read-only on this
+	// reader and share it concurrently under p.mu.RLock() without checking out
+	// per-worker readers or triggering lazy reader opens on concurrent bursts.
+	primaryQuantizedReader    *columnVectorGraphPhysicalRowReader
 	quantizedReadersMu        sync.Mutex
 	quantizedReaders          []*columnVectorGraphPhysicalRowReader
 	quantizedAvailableReaders []int
@@ -231,6 +238,24 @@ func (c *Collection) acquireCollectionVectorIndexPreparedSearchAtIdentity(opts V
 				return nil, response, acquireStats, err
 			}
 		}
+		// Fast path: check for a valid, already-built cache entry under RLock
+		// so concurrent searches do not serialize on vectorBufferedSearchMu.
+		c.vectorBufferedSearchMu.RLock()
+		if entry := c.vectorBufferedSearch[slot]; entry != nil && !entry.building && entry.err == nil && entry.nativeIdentity == identity && (identity.native || (entry.commitSeq == commitSeq && entry.systemRoot == systemRoot)) {
+			prepared := entry.prepared
+			c.vectorBufferedSearchMu.RUnlock()
+			if prepared != nil {
+				if hitResp, ok := prepared.readyAndResponseForSearch(); ok {
+					c.vectorBufferedSearchHits.Add(1)
+					acquireStats.HNSWSearchPackCacheHits++
+					return prepared, hitResp, acquireStats, nil
+				}
+			}
+			c.invalidateCollectionVectorIndexPreparedSearch(slot, prepared)
+			continue
+		}
+		c.vectorBufferedSearchMu.RUnlock()
+
 		var oldPrepared *collectionVectorIndexPreparedSearch
 		c.vectorBufferedSearchMu.Lock()
 		if c.vectorBufferedSearch == nil {
@@ -269,11 +294,13 @@ func (c *Collection) acquireCollectionVectorIndexPreparedSearchAtIdentity(opts V
 				return nil, response, acquireStats, err
 			}
 			prepared := entry.prepared
-			c.vectorBufferedSearchHits++
+			c.vectorBufferedSearchHits.Add(1)
 			acquireStats.HNSWSearchPackCacheHits++
 			c.vectorBufferedSearchMu.Unlock()
-			if prepared != nil && prepared.readyForCurrentSearch() {
-				return prepared, prepared.responseForSearch(), acquireStats, nil
+			if prepared != nil {
+				if hitResp, ok := prepared.readyAndResponseForSearch(); ok {
+					return prepared, hitResp, acquireStats, nil
+				}
 			}
 			c.invalidateCollectionVectorIndexPreparedSearch(slot, prepared)
 			continue
@@ -653,6 +680,7 @@ func (c *Collection) openCollectionVectorIndexPreparedQuantizedSearch(opts Vecto
 		systemRoot:                snapshotSystemRoot(snap),
 		response:                  response,
 		searcher:                  searcher,
+		primaryQuantizedReader:    reader,
 		quantizedReaders:          []*columnVectorGraphPhysicalRowReader{reader},
 		quantizedAvailableReaders: []int{0},
 		sharedQuantizedAssets:     sharedQuantizedAssets,
@@ -789,12 +817,7 @@ func collectionVectorIndexPreparedQuantizedSearchCacheKey(collection string, nam
 	return fmt.Sprintf("collection_buffered_quantized_v1|family=quantized|q=%s|codec=%s|version=%d|codec_config_hash=%d|codec_config=%x|code_dimensions=%d|code_width_bits=%d|max_decoded_blocks=%d|asset_id=%s|asset_schema=%d|asset_bytes=%d|asset_ref=%+v|alpha_asset_id=%s|alpha_schema=%d|alpha_bytes=%d|alpha_ref=%+v|%s", qdef.Name, qdef.Codec, qdef.Version, schema.Codec.ConfigHash, schema.Codec.Config, schema.CodeDimensions, schema.CodeWidthBits, maxDecodedBlocks, assetSet.Codes.AssetID, assetSet.Codes.SourceSchemaHash, assetSet.Codes.AssetBytes, refIdentity, assetSet.Alpha.AssetID, assetSet.Alpha.SourceSchemaHash, assetSet.Alpha.AssetBytes, alphaIdentity, base), nil
 }
 
-func (p *collectionVectorIndexPreparedSearch) readyForCurrentSearch() bool {
-	if p == nil {
-		return false
-	}
-	p.mu.RLock()
-	defer p.mu.RUnlock()
+func (p *collectionVectorIndexPreparedSearch) readyForCurrentSearchLocked() bool {
 	if p.closed {
 		return false
 	}
@@ -806,10 +829,7 @@ func (p *collectionVectorIndexPreparedSearch) readyForCurrentSearch() bool {
 		if p.searcher == nil || p.searcher.closed || p.searcher.snapshot == nil {
 			return false
 		}
-		p.quantizedReadersMu.Lock()
-		ready := len(p.quantizedReaders) > 0
-		p.quantizedReadersMu.Unlock()
-		return ready
+		return p.primaryQuantizedReader != nil
 	default:
 		if p.pack == nil {
 			return false
@@ -817,6 +837,30 @@ func (p *collectionVectorIndexPreparedSearch) readyForCurrentSearch() bool {
 		status := p.pack.fastStatus(p.packStatus)
 		return status == columnHNSWSearchPackPreparedStatusDirect || status == columnHNSWSearchPackPreparedStatusHeap
 	}
+}
+
+func (p *collectionVectorIndexPreparedSearch) readyForCurrentSearch() bool {
+	if p == nil {
+		return false
+	}
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	return p.readyForCurrentSearchLocked()
+}
+
+func (p *collectionVectorIndexPreparedSearch) readyAndResponseForSearch() (VectorIndexSearchResponse, bool) {
+	if p == nil {
+		return VectorIndexSearchResponse{}, false
+	}
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	if !p.readyForCurrentSearchLocked() {
+		return VectorIndexSearchResponse{}, false
+	}
+	response := p.response
+	response.Stats = VectorIndexSearchStats{}
+	response.Results = nil
+	return response, true
 }
 
 func (p *collectionVectorIndexPreparedSearch) responseForSearch() VectorIndexSearchResponse {
@@ -883,10 +927,9 @@ func (p *collectionVectorIndexPreparedSearch) SearchOwnedNoDocuments(opts Vector
 func (p *collectionVectorIndexPreparedSearch) SearchWithBuffer(opts VectorIndexSearchOptions, statsMode columnVectorGraphNativeSearchStatsMode, buffer *VectorIndexSearchBuffer) (VectorIndexSearchResponse, error) {
 	previousResults := buffer.results
 	buffer.resetView()
-	response := p.responseForSearch()
 	if p == nil {
 		clear(previousResults)
-		return response, errors.New("collections: nil collection vector index prepared search")
+		return VectorIndexSearchResponse{}, errors.New("collections: nil collection vector index prepared search")
 	}
 	endForegroundRead := noCollectionForegroundReadEnd
 	if p.collection != nil && p.collection.db != nil {
@@ -895,6 +938,9 @@ func (p *collectionVectorIndexPreparedSearch) SearchWithBuffer(opts VectorIndexS
 	defer endForegroundRead()
 	p.mu.RLock()
 	defer p.mu.RUnlock()
+	response := p.response
+	response.Stats = VectorIndexSearchStats{}
+	response.Results = nil
 	if p.closed || p.pack == nil {
 		clear(previousResults)
 		response.Stats = VectorIndexSearchStats{HNSWSearchPackClosed: 1, HNSWSearchPackFallbacks: 1}
@@ -940,7 +986,6 @@ func (p *collectionVectorIndexPreparedSearch) SearchQuantizedWithBuffer(opts Vec
 		clear(previousResults)
 		return VectorIndexSearchResponse{}, errors.New("collections: nil collection vector index prepared quantized search")
 	}
-	response := p.responseForSearch()
 	endForegroundRead := noCollectionForegroundReadEnd
 	if p.collection != nil && p.collection.db != nil {
 		endForegroundRead = p.collection.db.BeginForegroundRead()
@@ -950,10 +995,13 @@ func (p *collectionVectorIndexPreparedSearch) SearchQuantizedWithBuffer(opts Vec
 	statsMode, statsModeErr := columnVectorGraphNativeSearchStatsModeFromPublic(opts.StatsMode)
 	if statsModeErr != nil {
 		clear(previousResults)
-		return response, statsModeErr
+		return p.responseForSearch(), statsModeErr
 	}
 	p.mu.RLock()
-	if p.closed || p.searcher == nil || p.searcher.closed || p.searcher.snapshot == nil {
+	response := p.response
+	response.Stats = VectorIndexSearchStats{}
+	response.Results = nil
+	if p.closed || p.searcher == nil || p.searcher.closed || p.searcher.snapshot == nil || p.primaryQuantizedReader == nil {
 		p.mu.RUnlock()
 		clear(previousResults)
 		response.Stats = collectionVectorIndexPreparedQuantizedValidationStats(nil, p.routeStats, opts.QuantizedIndexName, queryMode)
@@ -961,30 +1009,18 @@ func (p *collectionVectorIndexPreparedSearch) SearchQuantizedWithBuffer(opts Vec
 		response.Stats.QuantizedAssetClosed = 1
 		return response, fmt.Errorf("%w: vector index %q collection buffered quantized prepared state is closed", ErrVectorIndexSearchUnavailable, p.indexName)
 	}
+	defer p.mu.RUnlock()
 	if p.searchStartedForTest != nil {
 		p.searchStartedForTest()
 	}
-	reader, readerIndex, checkoutStats, checkoutErr := p.checkoutCollectionVectorIndexPreparedQuantizedReader(opts, queryMode)
-	if checkoutErr != nil {
-		p.mu.RUnlock()
-		clear(previousResults)
-		response.Stats = checkoutStats
-		if response.Stats.SearchRouteQuantizedOnly == 0 && response.Stats.SearchRouteQuantizedRerank == 0 {
-			response.Stats = collectionVectorIndexPreparedQuantizedValidationStats(nil, p.routeStats, opts.QuantizedIndexName, queryMode)
-		}
-		return response, checkoutErr
-	}
-	defer func() {
-		p.returnCollectionVectorIndexPreparedQuantizedReader(readerIndex)
-		p.mu.RUnlock()
-	}()
-	if opts.TopK == 0 || reader.RowCount() == 0 {
-		response.Stats = collectionVectorIndexPreparedQuantizedValidationStats(reader, p.routeStats, opts.QuantizedIndexName, queryMode)
+	primary := p.primaryQuantizedReader
+	if opts.TopK == 0 || primary.RowCount() == 0 {
+		response.Stats = collectionVectorIndexPreparedQuantizedValidationStats(primary, p.routeStats, opts.QuantizedIndexName, queryMode)
 		if len(opts.Query) != p.dimensions {
 			clear(previousResults)
 			return response, fmt.Errorf("collections: column_graph %q query dims=%d want %d: %w", p.indexName, len(opts.Query), p.dimensions, errColumnVectorGraphNativeSearchQueryDimensionMismatch)
 		}
-		if err := reader.validateQuantizedNativeSearchOptions(queryMode, columnVectorGraphNativeSearchOptions{TopK: opts.TopK, QuantizedIndexName: opts.QuantizedIndexName, QuantizedRerankCandidates: opts.QuantizedRerankCandidates}); err != nil {
+		if err := primary.validateQuantizedNativeSearchOptions(queryMode, columnVectorGraphNativeSearchOptions{TopK: opts.TopK, QuantizedIndexName: opts.QuantizedIndexName, QuantizedRerankCandidates: opts.QuantizedRerankCandidates}); err != nil {
 			clear(previousResults)
 			return response, err
 		}
@@ -1003,39 +1039,53 @@ func (p *collectionVectorIndexPreparedSearch) SearchQuantizedWithBuffer(opts Vec
 	var results []columnVectorGraphNativeSearchResult
 	var searchStats columnVectorGraphNativeSearchStats
 	var err error
-	if pack, ok := collectionScalarU8PreparedTraversalPackForReader(reader, queryMode, statsMode, opts.QuantizedIndexName); ok {
-		results, searchStats, err = reader.SearchCosineScalarU8PreparedTraversal(pack, opts.Query, searchOpts, &buffer.searchScratch)
+	// All prepared HNSW traversal routes are strictly read-only on the reader's
+	// immutable pack/quantized views and write only to caller-owned buffer.searchScratch.
+	// Share primary concurrently under p.mu.RLock() without checking out exclusive
+	// per-worker readers or triggering lazy manifest scans on concurrent bursts.
+	if pack, ok := collectionScalarU8PreparedTraversalPackForReader(primary, queryMode, statsMode, opts.QuantizedIndexName); ok {
+		results, searchStats, err = primary.SearchCosineScalarU8PreparedTraversal(pack, opts.Query, searchOpts, &buffer.searchScratch)
 		response.Stats = vectorIndexSearchStatsFromInternal(searchStats, columnPhysicalRowReaderStats{})
 		p.routeStats.apply(&response.Stats)
-	} else if pack, ok := collectionHalfPrecisionPreparedTraversalPackForReader(reader, queryMode, statsMode, opts.QuantizedIndexName); ok {
-		results, searchStats, err = reader.SearchCosineHalfPrecisionPreparedTraversal(pack, opts.Query, searchOpts, &buffer.searchScratch)
+	} else if pack, ok := collectionHalfPrecisionPreparedTraversalPackForReader(primary, queryMode, statsMode, opts.QuantizedIndexName); ok {
+		results, searchStats, err = primary.SearchCosineHalfPrecisionPreparedTraversal(pack, opts.Query, searchOpts, &buffer.searchScratch)
 		response.Stats = vectorIndexSearchStatsFromInternal(searchStats, columnPhysicalRowReaderStats{})
 		p.routeStats.apply(&response.Stats)
-	} else if pack, ok := collectionFP8E4M3PreparedTraversalPackForReader(reader, queryMode, statsMode, opts.QuantizedIndexName); ok {
-		results, searchStats, err = reader.SearchCosineFP8E4M3PreparedTraversal(pack, opts.Query, searchOpts, &buffer.searchScratch)
+	} else if pack, ok := collectionFP8E4M3PreparedTraversalPackForReader(primary, queryMode, statsMode, opts.QuantizedIndexName); ok {
+		results, searchStats, err = primary.SearchCosineFP8E4M3PreparedTraversal(pack, opts.Query, searchOpts, &buffer.searchScratch)
 		response.Stats = vectorIndexSearchStatsFromInternal(searchStats, columnPhysicalRowReaderStats{})
 		p.routeStats.apply(&response.Stats)
-	} else if pack, ok := collectionSQ4PreparedTraversalPackForReader(reader, queryMode, statsMode, opts.QuantizedIndexName); ok {
-		results, searchStats, err = reader.SearchCosineSQ4PreparedTraversal(pack, opts.Query, searchOpts, &buffer.searchScratch)
+	} else if pack, ok := collectionSQ4PreparedTraversalPackForReader(primary, queryMode, statsMode, opts.QuantizedIndexName); ok {
+		results, searchStats, err = primary.SearchCosineSQ4PreparedTraversal(pack, opts.Query, searchOpts, &buffer.searchScratch)
 		response.Stats = vectorIndexSearchStatsFromInternal(searchStats, columnPhysicalRowReaderStats{})
 		p.routeStats.apply(&response.Stats)
-	} else if reader.rabitqHNSWSearchPackPreparedRouteEligible(queryMode, opts.QuantizedIndexName, statsMode) {
-		results, searchStats, err = reader.searchRabitQCosinePreparedHNSWPack(opts.Query, searchOpts, &buffer.searchScratch)
+	} else if primary.rabitqHNSWSearchPackPreparedRouteEligible(queryMode, opts.QuantizedIndexName, statsMode) {
+		results, searchStats, err = primary.searchRabitQCosinePreparedHNSWPack(opts.Query, searchOpts, &buffer.searchScratch)
 		response.Stats = vectorIndexSearchStatsFromInternal(searchStats, columnPhysicalRowReaderStats{})
 		if err != nil && searchStats.QuantizedScorerActive == 0 && searchStats.QuantizedScoreCalls == 0 {
 			p.routeStats.apply(&response.Stats)
 		} else {
-			vectorIndexSearchRouteStatsForHNSWSearchPackRoute(reader.hnswSearchPack.routeStats(reader.hnswSearchPackStatus, reader.hnswSearchPackOpenNanos)).apply(&response.Stats)
+			vectorIndexSearchRouteStatsForHNSWSearchPackRoute(primary.hnswSearchPack.routeStats(primary.hnswSearchPackStatus, primary.hnswSearchPackOpenNanos)).apply(&response.Stats)
 		}
-	} else if reader.brqHNSWSearchPackPreparedRouteEligible(queryMode, opts.QuantizedIndexName, statsMode) {
-		results, searchStats, err = reader.searchBRQCosinePreparedHNSWPack(opts.Query, searchOpts, &buffer.searchScratch)
+	} else if primary.brqHNSWSearchPackPreparedRouteEligible(queryMode, opts.QuantizedIndexName, statsMode) {
+		results, searchStats, err = primary.searchBRQCosinePreparedHNSWPack(opts.Query, searchOpts, &buffer.searchScratch)
 		response.Stats = vectorIndexSearchStatsFromInternal(searchStats, columnPhysicalRowReaderStats{})
 		if err != nil && searchStats.QuantizedScorerActive == 0 && searchStats.QuantizedScoreCalls == 0 {
 			p.routeStats.apply(&response.Stats)
 		} else {
-			vectorIndexSearchRouteStatsForHNSWSearchPackRoute(reader.hnswSearchPack.routeStats(reader.hnswSearchPackStatus, reader.hnswSearchPackOpenNanos)).apply(&response.Stats)
+			vectorIndexSearchRouteStatsForHNSWSearchPackRoute(primary.hnswSearchPack.routeStats(primary.hnswSearchPackStatus, primary.hnswSearchPackOpenNanos)).apply(&response.Stats)
 		}
 	} else {
+		reader, readerIndex, checkoutStats, checkoutErr := p.checkoutCollectionVectorIndexPreparedQuantizedReader(opts, queryMode)
+		if checkoutErr != nil {
+			clear(previousResults)
+			response.Stats = checkoutStats
+			if response.Stats.SearchRouteQuantizedOnly == 0 && response.Stats.SearchRouteQuantizedRerank == 0 {
+				response.Stats = collectionVectorIndexPreparedQuantizedValidationStats(nil, p.routeStats, opts.QuantizedIndexName, queryMode)
+			}
+			return response, checkoutErr
+		}
+		defer p.returnCollectionVectorIndexPreparedQuantizedReader(readerIndex)
 		results, searchStats, err = reader.SearchCosine(opts.Query, searchOpts, &buffer.searchScratch)
 		response.Stats = vectorIndexSearchStatsFromInternal(searchStats, columnPhysicalRowReaderStats{})
 		p.routeStats.apply(&response.Stats)
@@ -1148,6 +1198,7 @@ func (p *collectionVectorIndexPreparedSearch) Close() error {
 		err = errors.Join(err, p.pack.Close())
 		p.pack = nil
 	}
+	p.primaryQuantizedReader = nil
 	p.quantizedReadersMu.Lock()
 	for i, reader := range p.quantizedReaders {
 		if reader != nil {
@@ -1285,8 +1336,8 @@ func (c *Collection) hasCollectionVectorIndexPreparedSearchCacheEntries() bool {
 	if c == nil {
 		return false
 	}
-	c.vectorBufferedSearchMu.Lock()
-	defer c.vectorBufferedSearchMu.Unlock()
+	c.vectorBufferedSearchMu.RLock()
+	defer c.vectorBufferedSearchMu.RUnlock()
 	return len(c.vectorBufferedSearch) > 0
 }
 
@@ -1369,7 +1420,7 @@ func (c *Collection) collectionVectorIndexPreparedSearchCacheSnapshot() collecti
 	c.vectorBufferedSearchMu.Lock()
 	defer c.vectorBufferedSearchMu.Unlock()
 	snap := collectionVectorIndexPreparedSearchCacheSnapshot{
-		CacheHits:     c.vectorBufferedSearchHits,
+		CacheHits:     c.vectorBufferedSearchHits.Load(),
 		CacheMisses:   c.vectorBufferedSearchMisses,
 		CacheWaits:    c.vectorBufferedSearchWaits,
 		CacheBuilds:   c.vectorBufferedSearchBuilds,
