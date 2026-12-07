@@ -3,10 +3,13 @@ package nativewire
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"strings"
 	"unicode/utf8"
 
 	"github.com/snissn/gomap/TreeDB/collections"
+	backenddb "github.com/snissn/gomap/TreeDB/db"
+	"github.com/snissn/gomap/TreeDB/internal/memtable"
 	iwire "github.com/snissn/gomap/TreeDB/internal/nativewire"
 	"go.mongodb.org/mongo-driver/v2/bson"
 )
@@ -125,28 +128,85 @@ func (s *Server) insertBatch(state *connState, sections []iwire.Section, include
 	return s.insertBatchDecoded(collection, format, ids, docs, ack, includeResultIDs)
 }
 
+func isPrePublicationNativewireCOWCapacityError(err error) bool {
+	return errors.Is(err, collections.ErrMutationNotAccepted) &&
+		errors.Is(err, memtable.ErrCOWCapacity) &&
+		!errors.Is(err, collections.ErrCommitAmbiguous) &&
+		!errors.Is(err, collections.ErrRecoveryRequired) &&
+		!errors.Is(err, backenddb.ErrRecoveryRequired) &&
+		!backenddb.CommitPublicationAccepted(err)
+}
+
+type nativewireInsertBatchRunner func(ids, docs [][]byte) ([][]byte, error)
+
+func runNativewireInsertBatchWithCapacityFallback(ids, docs [][]byte, includeResultIDs bool, run nativewireInsertBatchRunner) ([][]byte, error) {
+	resultIDs, err := run(ids, docs)
+	if err == nil || len(ids) <= 1 || !isPrePublicationNativewireCOWCapacityError(err) {
+		return resultIDs, err
+	}
+	chunkSize := len(ids) / 2
+	if chunkSize < 1 {
+		chunkSize = 1
+	}
+	var allIDs [][]byte
+	if includeResultIDs {
+		allIDs = make([][]byte, 0, len(ids))
+	}
+	for offset := 0; offset < len(ids); {
+		chunkLen := chunkSize
+		if remaining := len(ids) - offset; remaining < chunkLen {
+			chunkLen = remaining
+		}
+		end := offset + chunkLen
+		chunkIDs, chunkErr := run(ids[offset:end], docs[offset:end])
+		if chunkErr == nil {
+			if includeResultIDs {
+				allIDs = append(allIDs, chunkIDs...)
+			}
+			offset = end
+			continue
+		}
+		if isPrePublicationNativewireCOWCapacityError(chunkErr) && chunkLen > 1 {
+			nextSize := chunkLen / 2
+			if nextSize < 1 {
+				nextSize = 1
+			}
+			chunkSize = nextSize
+			continue
+		}
+		if offset > 0 &&
+			!errors.Is(chunkErr, collections.ErrCommitAmbiguous) &&
+			!errors.Is(chunkErr, collections.ErrRecoveryRequired) &&
+			!errors.Is(chunkErr, backenddb.ErrRecoveryRequired) &&
+			!backenddb.CommitPublicationAccepted(chunkErr) {
+			return nil, fmt.Errorf("%w: partial insert_batch committed %d/%d documents before %w", collections.ErrCommitAmbiguous, offset, len(ids), chunkErr)
+		}
+		return nil, chunkErr
+	}
+	return allIDs, nil
+}
+
 func (s *Server) insertBatchDecoded(collection *collections.Collection, format collections.DocumentFormat, ids, docs [][]byte, ack AckPolicy, includeResultIDs bool) ([][]byte, int, iwire.AckPolicy, uint64, bool, error) {
 	if err := s.rejectClusterLocalMutation("insert_batch"); err != nil {
 		return nil, 0, 0, 0, false, err
 	}
-	var err error
-	var resultIDs [][]byte
 	if format == collections.DocumentFormatBSON {
 		if err := validateBSONDocuments(docs); err != nil {
 			return nil, 0, 0, 0, false, err
 		}
-		if includeResultIDs {
-			resultIDs, err = collection.InsertBatchValidatedBSON(ids, docs)
-		} else {
-			err = collection.NativewireInsertBatchNoResultIDs(ids, docs, true)
-		}
-	} else {
-		if includeResultIDs {
-			resultIDs, err = collection.InsertBatchFromWire(ids, docs)
-		} else {
-			err = collection.NativewireInsertBatchNoResultIDs(ids, docs, false)
-		}
 	}
+	resultIDs, err := runNativewireInsertBatchWithCapacityFallback(ids, docs, includeResultIDs, func(chunkIDs, chunkDocs [][]byte) ([][]byte, error) {
+		if format == collections.DocumentFormatBSON {
+			if includeResultIDs {
+				return collection.InsertBatchValidatedBSON(chunkIDs, chunkDocs)
+			}
+			return nil, collection.NativewireInsertBatchNoResultIDs(chunkIDs, chunkDocs, true)
+		}
+		if includeResultIDs {
+			return collection.InsertBatchFromWire(chunkIDs, chunkDocs)
+		}
+		return nil, collection.NativewireInsertBatchNoResultIDs(chunkIDs, chunkDocs, false)
+	})
 	if err != nil {
 		return nil, 0, 0, 0, false, metadataWrap(err)
 	}
