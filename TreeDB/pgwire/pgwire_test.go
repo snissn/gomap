@@ -3242,4 +3242,46 @@ func TestPGWire_NextMsgIsSyncAndAutocommitFastPath(t *testing.T) {
 	if string(sel.rows[0][1]) != "after" || string(sel.rows[1][1]) != "keep" {
 		t.Fatalf("rows after UPDATE = %q, %q; want after, keep", sel.rows[0][1], sel.rows[1][1])
 	}
+
+	// Regression: multi-batch (>512 rows) extended-protocol UPDATE followed
+	// immediately by buffered Sync MUST retain implicit MVCC transaction
+	// wrapping so an error on row 513 rolls back all 512 earlier rows.
+	if res := c.simpleQuery(`CREATE TABLE big_u WITH (document_format = 'json')`); res.err != nil {
+		t.Fatalf("CREATE TABLE big_u: %v", res.err)
+	}
+	var vals strings.Builder
+	vals.WriteString("INSERT INTO big_u (_id, x) VALUES ")
+	for i := 0; i < 513; i++ {
+		if i > 0 {
+			vals.WriteByte(',')
+		}
+		v := int64(1)
+		if i == 512 {
+			v = math.MaxInt64
+		}
+		fmt.Fprintf(&vals, "('r%04d', %d)", i, v)
+	}
+	if res := c.simpleQuery(vals.String()); res.err != nil {
+		t.Fatalf("seed 513 rows: %v", res.err)
+	}
+
+	c.writeParse("upd_all", "UPDATE big_u SET x = x + 1", nil)
+	c.writeBind("", "upd_all", nil, nil, nil)
+	c.writeExecute("", 0)
+	c.writeSync()
+
+	expectMsg(t, c, respParseComplete)
+	expectMsg(t, c, respBindComplete)
+	// Overflow on row 513 must return ErrorResponse ('E') followed by ReadyForQuery 'I'.
+	typ, _, err = c.readMsg()
+	if err != nil || typ != 'E' {
+		t.Fatalf("expected ErrorResponse on int64 overflow, got %q err=%v", typ, err)
+	}
+	expectReady(t, c, 'I')
+
+	// Verify row 0 (in the first 512-row chunk) was rolled back and remains 1.
+	chk := c.simpleQuery(`SELECT x FROM big_u WHERE _id = 'r0000'`)
+	if chk.err != nil || len(chk.rows) != 1 || string(chk.rows[0][0]) != "1" {
+		t.Fatalf("r0000 after rolled-back 513-row UPDATE = %+v, want x=1", chk)
+	}
 }
