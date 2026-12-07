@@ -1922,19 +1922,21 @@ func (context columnPhysicalAssetBuildContext) prepareRows(prepared ColumnPublis
 		return nil
 	}
 	type rowAssetPrepareResult struct {
-		config   ColumnStoreConfig
-		rows     []columnDeclaredRow
-		encoded  []byte
-		summary  columnPhysicalAssetSummary
-		duration time.Duration
+		config      ColumnStoreConfig
+		rows        []columnDeclaredRow
+		releaseRows func()
+		encoded     []byte
+		summary     columnPhysicalAssetSummary
+		duration    time.Duration
 	}
 	prepareRowAsset := func() (rowAssetPrepareResult, error) {
 		start := time.Now()
 		rowAssetConfig := columnStoreRowAssetConfig(hookInput.ColumnStore)
 		rowAssetRows := rows
+		var releaseRows func()
 		var err error
 		if rowSource == nil {
-			rowAssetRows, err = projectColumnDeclaredRowsForColumns(hookInput.ColumnStore.Columns, rowAssetConfig.Columns, rows)
+			rowAssetRows, releaseRows, err = projectColumnDeclaredRowsForColumnsPooled(hookInput.ColumnStore.Columns, rowAssetConfig.Columns, rows)
 			if err != nil {
 				return rowAssetPrepareResult{}, err
 			}
@@ -1958,14 +1960,18 @@ func (context columnPhysicalAssetBuildContext) prepareRows(prepared ColumnPublis
 			encoded, summary, err = encodeColumnPhysicalAssetFromSource(encodeInput, rowSource)
 		}
 		if err != nil {
+			if releaseRows != nil {
+				releaseRows()
+			}
 			return rowAssetPrepareResult{}, err
 		}
 		return rowAssetPrepareResult{
-			config:   rowAssetConfig,
-			rows:     rowAssetRows,
-			encoded:  encoded,
-			summary:  summary,
-			duration: time.Since(start),
+			config:      rowAssetConfig,
+			rows:        rowAssetRows,
+			releaseRows: releaseRows,
+			encoded:     encoded,
+			summary:     summary,
+			duration:    time.Since(start),
 		}, nil
 	}
 	type typedColumnPrepareResult struct {
@@ -2005,6 +2011,9 @@ func (context columnPhysicalAssetBuildContext) prepareRows(prepared ColumnPublis
 						codec = nil
 					}
 					preparedBatch, err = prepareTypedColumnPartBatchFromSourceWithOptionsValidatorAndCompactionZSTD(hookInput.ColumnStore, typedPartID, source, context.typedColumnOptionsValidator, input.allowCompactionZSTD)
+					if preparedBatch != nil {
+						defer preparedBatch.release()
+					}
 				}
 				if err == nil {
 					if input.preparedTypedImage != nil && preparedBatch == input.preparedTypedBatch {
@@ -2037,6 +2046,9 @@ func (context columnPhysicalAssetBuildContext) prepareRows(prepared ColumnPublis
 	if err != nil {
 		_, _ = waitTypedColumn()
 		return ColumnPublishPreparedAssets{}, err
+	}
+	if rowAsset.releaseRows != nil {
+		defer rowAsset.releaseRows()
 	}
 	typedColumn, err := waitTypedColumn()
 	if err != nil {

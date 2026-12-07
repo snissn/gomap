@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"sync"
 	"time"
 	"unsafe"
 
@@ -162,22 +163,117 @@ func columnStoreColumnNameSet(columns []ColumnStoreColumn) map[string]struct{} {
 	return present
 }
 
+const (
+	maxPooledColumnDeclaredProjectionRows   = 65536
+	maxPooledColumnDeclaredProjectionValues = 262144
+)
+
+type columnDeclaredRowProjectionWorkspace struct {
+	rows   []columnDeclaredRow
+	values []columnDeclaredValue
+}
+
+var columnDeclaredRowProjectionPool = sync.Pool{
+	New: func() any { return &columnDeclaredRowProjectionWorkspace{} },
+}
+
 // Projection is an internal read-only view consumed synchronously by encoders
 // and sidecar builders. All-column, empty and contiguous projections borrow
 // input storage; callers must keep rows alive and unchanged through consumption.
 func projectColumnDeclaredRowsForColumns(allColumns, selected []ColumnStoreColumn, rows []columnDeclaredRow) ([]columnDeclaredRow, error) {
+	out, _, _, err := projectColumnDeclaredRowsForColumnsInto(allColumns, selected, rows, nil, nil, false)
+	return out, err
+}
+
+// projectColumnDeclaredRowsForColumnsPooled returns a projected read-only view
+// backed by a pooled workspace. Callers must invoke the returned release
+// function once the projected rows are no longer needed and must keep rows
+// alive and unchanged through consumption.
+func projectColumnDeclaredRowsForColumnsPooled(allColumns, selected []ColumnStoreColumn, rows []columnDeclaredRow) ([]columnDeclaredRow, func(), error) {
+	if len(rows) == 0 {
+		out, err := projectColumnDeclaredRowsForColumns(allColumns, selected, rows)
+		return out, nil, err
+	}
+	ws := columnDeclaredRowProjectionPool.Get().(*columnDeclaredRowProjectionWorkspace)
+	out, usedRows, usedVals, err := projectColumnDeclaredRowsForColumnsInto(allColumns, selected, rows, ws.rows, ws.values, true)
+	if err != nil {
+		if len(usedRows) > 0 {
+			clear(usedRows)
+		}
+		if len(usedVals) > 0 {
+			clear(usedVals)
+		}
+		if cap(ws.rows) <= maxPooledColumnDeclaredProjectionRows {
+			ws.rows = ws.rows[:0]
+		} else {
+			ws.rows = nil
+		}
+		if cap(ws.values) <= maxPooledColumnDeclaredProjectionValues {
+			ws.values = ws.values[:0]
+		} else {
+			ws.values = nil
+		}
+		columnDeclaredRowProjectionPool.Put(ws)
+		return nil, nil, err
+	}
+	if usedRows == nil && usedVals == nil {
+		// Exact all-column passthrough borrowed rows directly.
+		columnDeclaredRowProjectionPool.Put(ws)
+		return out, nil, nil
+	}
+	if cap(usedRows) <= maxPooledColumnDeclaredProjectionRows {
+		ws.rows = usedRows
+	} else {
+		ws.rows = nil
+	}
+	if cap(usedVals) <= maxPooledColumnDeclaredProjectionValues {
+		ws.values = usedVals
+	} else {
+		ws.values = nil
+	}
+	release := func() {
+		if ws == nil {
+			return
+		}
+		if len(ws.rows) > 0 {
+			clear(ws.rows)
+			ws.rows = ws.rows[:0]
+		}
+		if len(ws.values) > 0 {
+			clear(ws.values)
+			ws.values = ws.values[:0]
+		}
+		columnDeclaredRowProjectionPool.Put(ws)
+		ws = nil
+	}
+	return out, release, nil
+}
+
+func projectColumnDeclaredRowsForColumnsInto(
+	allColumns, selected []ColumnStoreColumn,
+	rows []columnDeclaredRow,
+	rowBuf []columnDeclaredRow,
+	valBuf []columnDeclaredValue,
+	borrowIDs bool,
+) ([]columnDeclaredRow, []columnDeclaredRow, []columnDeclaredValue, error) {
+	allocOut := func(n int) []columnDeclaredRow {
+		if cap(rowBuf) >= n {
+			return rowBuf[:n]
+		}
+		return make([]columnDeclaredRow, n)
+	}
 	if len(selected) == 0 {
-		out := make([]columnDeclaredRow, len(rows))
+		out := allocOut(len(rows))
 		for rowIdx, row := range rows {
 			out[rowIdx] = columnDeclaredRow{ID: row.ID, Deleted: row.Deleted, Preserved: row.Preserved}
 			if row.Deleted {
 				continue
 			}
 			if len(row.Values) != len(allColumns) {
-				return nil, fmt.Errorf("collections: typed-storage row[%d] values=%d columns=%d", rowIdx, len(row.Values), len(allColumns))
+				return nil, out[:rowIdx+1], nil, fmt.Errorf("collections: typed-storage row[%d] values=%d columns=%d", rowIdx, len(row.Values), len(allColumns))
 			}
 		}
-		return out, nil
+		return out, out, nil, nil
 	}
 	if len(selected) == len(allColumns) {
 		all := true
@@ -188,48 +284,110 @@ func projectColumnDeclaredRowsForColumns(allColumns, selected []ColumnStoreColum
 			}
 		}
 		if all {
-			return rows, nil
+			return rows, nil, nil, nil
 		}
 	}
-	indexByName := make(map[string]int, len(allColumns))
-	for i, col := range allColumns {
-		indexByName[col.Name] = i
+	var stackIndexes [16]int
+	var selectedIndexes []int
+	if len(selected) <= len(stackIndexes) {
+		selectedIndexes = stackIndexes[:len(selected)]
+	} else {
+		selectedIndexes = make([]int, len(selected))
 	}
-	start, contiguous := indexByName[selected[0].Name]
-	for i, col := range selected {
-		index, ok := indexByName[col.Name]
-		if !ok || index != start+i {
-			contiguous = false
-			break
+	if len(allColumns) <= 16 {
+		for si, sel := range selected {
+			found := -1
+			for ai, col := range allColumns {
+				if col.Name == sel.Name {
+					found = ai
+					break
+				}
+			}
+			selectedIndexes[si] = found
+		}
+	} else {
+		indexByName := make(map[string]int, len(allColumns))
+		for i, col := range allColumns {
+			indexByName[col.Name] = i
+		}
+		for si, sel := range selected {
+			if idx, ok := indexByName[sel.Name]; ok {
+				selectedIndexes[si] = idx
+			} else {
+				selectedIndexes[si] = -1
+			}
 		}
 	}
-	out := make([]columnDeclaredRow, len(rows))
+	start := selectedIndexes[0]
+	contiguous := start >= 0
+	if contiguous {
+		for i, idx := range selectedIndexes {
+			if idx != start+i {
+				contiguous = false
+				break
+			}
+		}
+	}
+	if contiguous {
+		out := allocOut(len(rows))
+		end := start + len(selected)
+		for rowIdx, row := range rows {
+			out[rowIdx] = columnDeclaredRow{ID: row.ID, Deleted: row.Deleted, Preserved: row.Preserved}
+			if row.Deleted {
+				continue
+			}
+			if len(row.Values) != len(allColumns) {
+				return nil, out[:rowIdx+1], nil, fmt.Errorf("collections: typed-storage row[%d] values=%d columns=%d", rowIdx, len(row.Values), len(allColumns))
+			}
+			out[rowIdx].Values = row.Values[start:end:end]
+		}
+		return out, out, nil, nil
+	}
+	liveRows := 0
 	for rowIdx, row := range rows {
-		out[rowIdx] = columnDeclaredRow{ID: row.ID, Deleted: row.Deleted, Preserved: row.Preserved}
-		if !contiguous {
-			out[rowIdx].ID = bytes.Clone(row.ID)
-		}
 		if row.Deleted {
 			continue
 		}
 		if len(row.Values) != len(allColumns) {
-			return nil, fmt.Errorf("collections: typed-storage row[%d] values=%d columns=%d", rowIdx, len(row.Values), len(allColumns))
+			return nil, nil, nil, fmt.Errorf("collections: typed-storage row[%d] values=%d columns=%d", rowIdx, len(row.Values), len(allColumns))
 		}
-		if contiguous {
-			end := start + len(selected)
-			out[rowIdx].Values = row.Values[start:end:end]
-			continue
-		}
-		out[rowIdx].Values = make([]columnDeclaredValue, len(selected))
-		for selectedIdx, col := range selected {
-			allIdx, ok := indexByName[col.Name]
-			if !ok {
-				return nil, fmt.Errorf("collections: typed-storage selected column %q not found", col.Name)
+		liveRows++
+	}
+	if liveRows > 0 {
+		for si, allIdx := range selectedIndexes {
+			if allIdx < 0 {
+				return nil, nil, nil, fmt.Errorf("collections: typed-storage selected column %q not found", selected[si].Name)
 			}
-			out[rowIdx].Values[selectedIdx] = row.Values[allIdx]
 		}
 	}
-	return out, nil
+	out := allocOut(len(rows))
+	var valuesSlab []columnDeclaredValue
+	if totalVals := liveRows * len(selected); totalVals > 0 {
+		if cap(valBuf) >= totalVals {
+			valuesSlab = valBuf[:totalVals]
+		} else {
+			valuesSlab = make([]columnDeclaredValue, totalVals)
+		}
+	}
+	valOff := 0
+	selLen := len(selected)
+	for rowIdx, row := range rows {
+		id := row.ID
+		if !borrowIDs {
+			id = bytes.Clone(row.ID)
+		}
+		if row.Deleted {
+			out[rowIdx] = columnDeclaredRow{ID: id, Deleted: true, Preserved: row.Preserved}
+			continue
+		}
+		dst := valuesSlab[valOff : valOff+selLen : valOff+selLen]
+		valOff += selLen
+		for selectedIdx, allIdx := range selectedIndexes {
+			dst[selectedIdx] = row.Values[allIdx]
+		}
+		out[rowIdx] = columnDeclaredRow{ID: id, Values: dst, Preserved: row.Preserved}
+	}
+	return out, out, valuesSlab, nil
 }
 
 func typedColumnPartPublicationSortKey(cfg ColumnStoreConfig, fields []TypedStorageField) ([]ColumnSortKey, error) {
@@ -339,6 +497,7 @@ func buildTypedColumnPartImageFromSourceWithResult(cfg ColumnStoreConfig, genera
 	if err != nil {
 		return typedColumnPartImageBuildResult{}, err
 	}
+	defer prepared.release()
 	return buildTypedColumnPartImageFromPreparedBatchWithResult(prepared, partID)
 }
 
@@ -393,6 +552,7 @@ func buildTypedColumnPartImageForDeclaredRowsWithCodecAndCompactionZSTD(cfg Colu
 	if err != nil {
 		return typedColumnPartImageBuildResult{}, err
 	}
+	defer prepared.release()
 	return buildTypedColumnPartImageFromPreparedBatchWithCodec(prepared, partID, codec)
 }
 

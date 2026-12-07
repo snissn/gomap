@@ -333,10 +333,117 @@ type typedColumnAdapterPart struct {
 // typedColumnAdapterPreparedBatch contains only schema-bound row values and
 // dictionary codes. Part construction and its durable identity stay ordered.
 type typedColumnAdapterPreparedBatch struct {
-	Options typedColumnAdapterOptions
-	Columns []typedColumnAdapterColumn
-	Batch   typedcolumn.Batch
-	Metrics typedColumnAdapterBuildMetrics
+	Options           typedColumnAdapterOptions
+	Columns           []typedColumnAdapterColumn
+	Batch             typedcolumn.Batch
+	Metrics           typedColumnAdapterBuildMetrics
+	pooledInt64Holder *typedColumnInt64SlabHolder
+	pooledBoolHolder  *typedColumnBoolSlabHolder
+}
+
+func (p *typedColumnAdapterPreparedBatch) release() {
+	if p == nil {
+		return
+	}
+	if p.pooledInt64Holder != nil {
+		releaseTypedColumnBatchInt64Slab(p.pooledInt64Holder)
+		p.pooledInt64Holder = nil
+	}
+	if p.pooledBoolHolder != nil {
+		releaseTypedColumnBatchBoolSlab(p.pooledBoolHolder)
+		p.pooledBoolHolder = nil
+	}
+	p.Batch = typedcolumn.Batch{}
+}
+
+type typedColumnInt64SlabHolder struct {
+	buf []int64
+}
+
+type typedColumnBoolSlabHolder struct {
+	buf []bool
+}
+
+var (
+	typedColumnBatchInt64SlabSizes = [...]int{1024, 4096, 16384, 65536, 262144, 524288}
+	typedColumnBatchInt64SlabPools [len(typedColumnBatchInt64SlabSizes)]sync.Pool
+
+	typedColumnBatchBoolSlabSizes = [...]int{1024, 4096, 16384, 65536, 262144}
+	typedColumnBatchBoolSlabPools [len(typedColumnBatchBoolSlabSizes)]sync.Pool
+)
+
+const minPooledTypedColumnBatchSlabLen = 256
+
+func acquireTypedColumnBatchInt64Slab(needed int) ([]int64, *typedColumnInt64SlabHolder) {
+	if needed <= 0 {
+		return nil, nil
+	}
+	if needed < minPooledTypedColumnBatchSlabLen {
+		return make([]int64, needed), nil
+	}
+	for idx, size := range typedColumnBatchInt64SlabSizes {
+		if needed <= size {
+			if v := typedColumnBatchInt64SlabPools[idx].Get(); v != nil {
+				holder := v.(*typedColumnInt64SlabHolder)
+				slab := holder.buf[:needed]
+				clear(slab)
+				return slab, holder
+			}
+			buf := make([]int64, size)
+			holder := &typedColumnInt64SlabHolder{buf: buf}
+			return buf[:needed], holder
+		}
+	}
+	return make([]int64, needed), nil
+}
+
+func releaseTypedColumnBatchInt64Slab(holder *typedColumnInt64SlabHolder) {
+	if holder == nil {
+		return
+	}
+	c := cap(holder.buf)
+	for idx, size := range typedColumnBatchInt64SlabSizes {
+		if c == size {
+			typedColumnBatchInt64SlabPools[idx].Put(holder)
+			return
+		}
+	}
+}
+
+func acquireTypedColumnBatchBoolSlab(needed int) ([]bool, *typedColumnBoolSlabHolder) {
+	if needed <= 0 {
+		return nil, nil
+	}
+	if needed < minPooledTypedColumnBatchSlabLen {
+		return make([]bool, needed), nil
+	}
+	for idx, size := range typedColumnBatchBoolSlabSizes {
+		if needed <= size {
+			if v := typedColumnBatchBoolSlabPools[idx].Get(); v != nil {
+				holder := v.(*typedColumnBoolSlabHolder)
+				slab := holder.buf[:needed]
+				clear(slab)
+				return slab, holder
+			}
+			buf := make([]bool, size)
+			holder := &typedColumnBoolSlabHolder{buf: buf}
+			return buf[:needed], holder
+		}
+	}
+	return make([]bool, needed), nil
+}
+
+func releaseTypedColumnBatchBoolSlab(holder *typedColumnBoolSlabHolder) {
+	if holder == nil {
+		return
+	}
+	c := cap(holder.buf)
+	for idx, size := range typedColumnBatchBoolSlabSizes {
+		if c == size {
+			typedColumnBatchBoolSlabPools[idx].Put(holder)
+			return
+		}
+	}
 }
 
 type typedColumnAdapterBuildMetrics struct {
@@ -346,14 +453,24 @@ type typedColumnAdapterBuildMetrics struct {
 	PartBuild       time.Duration
 }
 
-const typedColumnAdapterStringDictionaryLinearLimit = 8
+const (
+	typedColumnAdapterStringDictionaryLinearLimit = 8
+	maxPooledTypedColumnStringDictionaryEntries   = 65536
+)
 
 type typedColumnAdapterStringDictionaryBuildState struct {
 	codeByValue           map[string]int64
+	mapBuf                map[string]int64
 	valuesByTemporaryCode []string
+	temporaryToFinal      []int64
 	lastValue             string
 	lastCode              int64
 	hasLast               bool
+	rowCountHint          int
+}
+
+var typedColumnAdapterStringDictionaryBuildStatePool = sync.Pool{
+	New: func() any { return &typedColumnAdapterStringDictionaryBuildState{} },
 }
 
 type typedColumnPartDecodedValues struct {
@@ -750,6 +867,7 @@ func buildTypedColumnAdapterPartFromSource(opts typedColumnAdapterOptions, rowSo
 	if err != nil {
 		return nil, err
 	}
+	defer prepared.release()
 	partID := opts.PartID
 	if partID == 0 {
 		partID = 1
@@ -770,17 +888,85 @@ func prepareTypedColumnAdapterBatchFromSource(opts typedColumnAdapterOptions, ro
 	if err != nil {
 		return nil, err
 	}
+	rowCount := rowSource.Len()
 	stringDictionaryStates := make([]*typedColumnAdapterStringDictionaryBuildState, len(columns))
+	defer releaseTypedColumnAdapterStringDictionaryBuildStates(stringDictionaryStates)
 	for i := range columns {
 		if typedColumnAdapterFusedStringDictionaryColumn(columns[i]) {
-			stringDictionaryStates[i] = newTypedColumnAdapterStringDictionaryBuildState()
+			stringDictionaryStates[i] = acquireTypedColumnAdapterStringDictionaryBuildState(rowCount)
 		}
 	}
 
-	rowCount := rowSource.Len()
 	batchAllocStart := time.Now()
-	batch := typedcolumn.Batch{Rows: rowCount, Columns: make(map[string][]int64, len(columns)+1), Nulls: make(map[string][]bool), Defaults: make(map[string][]bool)}
-	primaryIDs := make([]int64, rowCount)
+	int64Cols := 1 // primaryIDs
+	nullableBoolCols := 0
+	for _, column := range columns {
+		switch column.Definition.Type {
+		case typedcolumn.ColumnTypeFloat32,
+			typedcolumn.ColumnTypeFloat64,
+			typedcolumn.ColumnTypeFloat32Vector,
+			typedcolumn.ColumnTypeUint8Vector, typedcolumn.ColumnTypeInt8Vector,
+			typedcolumn.ColumnTypeUint16Vector, typedcolumn.ColumnTypeInt16Vector,
+			typedcolumn.ColumnTypeUint32Vector, typedcolumn.ColumnTypeInt32Vector,
+			typedcolumn.ColumnTypeUint64Vector, typedcolumn.ColumnTypeInt64Vector,
+			typedcolumn.ColumnTypeFloat16Vector, typedcolumn.ColumnTypeBFloat16Vector,
+			typedcolumn.ColumnTypeFloat64Vector,
+			typedcolumn.ColumnTypeFixedBytes,
+			typedcolumn.ColumnTypePackedBitVector, typedcolumn.ColumnTypePackedUint2Vector, typedcolumn.ColumnTypePackedUint4Vector,
+			typedcolumn.ColumnTypeUint32List,
+			typedcolumn.ColumnTypeBytes,
+			typedcolumn.ColumnTypeInt8,
+			typedcolumn.ColumnTypeUint8,
+			typedcolumn.ColumnTypeInt16,
+			typedcolumn.ColumnTypeUint16,
+			typedcolumn.ColumnTypeInt32,
+			typedcolumn.ColumnTypeUint32,
+			typedcolumn.ColumnTypeUint64,
+			typedcolumn.ColumnTypeFloat16,
+			typedcolumn.ColumnTypeBFloat16,
+			typedcolumn.ColumnTypeAdjacencyList:
+		default:
+			int64Cols++
+			if column.Field.Nullable {
+				nullableBoolCols += 2
+			}
+		}
+	}
+	int64Slab, int64Holder := acquireTypedColumnBatchInt64Slab(int64Cols * rowCount)
+	boolSlab, boolHolder := acquireTypedColumnBatchBoolSlab(nullableBoolCols * rowCount)
+	slabsOwned := false
+	defer func() {
+		if !slabsOwned {
+			releaseTypedColumnBatchInt64Slab(int64Holder)
+			releaseTypedColumnBatchBoolSlab(boolHolder)
+		}
+	}()
+	nullableCount := nullableBoolCols / 2
+	batch := typedcolumn.Batch{
+		Rows:     rowCount,
+		Columns:  make(map[string][]int64, int64Cols),
+		Nulls:    make(map[string][]bool, nullableCount),
+		Defaults: make(map[string][]bool, nullableCount),
+	}
+	int64Off := 0
+	boolOff := 0
+	nextInt64Slice := func() []int64 {
+		if rowCount == 0 {
+			return []int64{}
+		}
+		s := int64Slab[int64Off : int64Off+rowCount : int64Off+rowCount]
+		int64Off += rowCount
+		return s
+	}
+	nextBoolSlice := func() []bool {
+		if rowCount == 0 {
+			return []bool{}
+		}
+		s := boolSlab[boolOff : boolOff+rowCount : boolOff+rowCount]
+		boolOff += rowCount
+		return s
+	}
+	primaryIDs := nextInt64Slice()
 	batch.Columns[typedColumnAdapterPrimaryIDColumn] = primaryIDs
 	for _, column := range columns {
 		switch column.Definition.Type {
@@ -886,10 +1072,10 @@ func prepareTypedColumnAdapterBatchFromSource(opts typedColumnAdapterOptions, ro
 				batch.Uint32Vectors[column.Definition.Name] = make([]uint32, elements)
 			}
 		default:
-			batch.Columns[column.Definition.Name] = make([]int64, rowCount)
+			batch.Columns[column.Definition.Name] = nextInt64Slice()
 			if column.Field.Nullable {
-				batch.Nulls[column.Definition.Name] = make([]bool, rowCount)
-				batch.Defaults[column.Definition.Name] = make([]bool, rowCount)
+				batch.Nulls[column.Definition.Name] = nextBoolSlice()
+				batch.Defaults[column.Definition.Name] = nextBoolSlice()
 			}
 		}
 	}
@@ -912,7 +1098,15 @@ func prepareTypedColumnAdapterBatchFromSource(opts typedColumnAdapterOptions, ro
 	metrics.DictionaryBuild += time.Since(dictionaryStart)
 	// PartID belongs to the later ordered publication, not to this token.
 	opts.PartID = 0
-	return &typedColumnAdapterPreparedBatch{Options: opts, Columns: columns, Batch: batch, Metrics: metrics}, nil
+	slabsOwned = true
+	return &typedColumnAdapterPreparedBatch{
+		Options:           opts,
+		Columns:           columns,
+		Batch:             batch,
+		Metrics:           metrics,
+		pooledInt64Holder: int64Holder,
+		pooledBoolHolder:  boolHolder,
+	}, nil
 }
 
 func fillTypedColumnAdapterBatchFromDeclaredRows(
@@ -7655,6 +7849,54 @@ func newTypedColumnAdapterStringDictionaryBuildState() *typedColumnAdapterString
 	return &typedColumnAdapterStringDictionaryBuildState{}
 }
 
+func acquireTypedColumnAdapterStringDictionaryBuildState(rowCountHint int) *typedColumnAdapterStringDictionaryBuildState {
+	s := typedColumnAdapterStringDictionaryBuildStatePool.Get().(*typedColumnAdapterStringDictionaryBuildState)
+	s.rowCountHint = rowCountHint
+	return s
+}
+
+func (s *typedColumnAdapterStringDictionaryBuildState) release() {
+	if s == nil {
+		return
+	}
+	if len(s.valuesByTemporaryCode) > 0 {
+		clear(s.valuesByTemporaryCode)
+	}
+	if cap(s.valuesByTemporaryCode) > maxPooledTypedColumnStringDictionaryEntries {
+		s.valuesByTemporaryCode = nil
+	} else {
+		s.valuesByTemporaryCode = s.valuesByTemporaryCode[:0]
+	}
+	if s.codeByValue != nil {
+		if len(s.codeByValue) <= maxPooledTypedColumnStringDictionaryEntries {
+			clear(s.codeByValue)
+			s.mapBuf = s.codeByValue
+		} else {
+			s.mapBuf = nil
+		}
+		s.codeByValue = nil
+	}
+	if cap(s.temporaryToFinal) > maxPooledTypedColumnStringDictionaryEntries {
+		s.temporaryToFinal = nil
+	} else {
+		s.temporaryToFinal = s.temporaryToFinal[:0]
+	}
+	s.lastValue = ""
+	s.lastCode = 0
+	s.hasLast = false
+	s.rowCountHint = 0
+	typedColumnAdapterStringDictionaryBuildStatePool.Put(s)
+}
+
+func releaseTypedColumnAdapterStringDictionaryBuildStates(states []*typedColumnAdapterStringDictionaryBuildState) {
+	for i, state := range states {
+		if state != nil {
+			state.release()
+			states[i] = nil
+		}
+	}
+}
+
 func (s *typedColumnAdapterStringDictionaryBuildState) temporaryCode(value string) int64 {
 	if s.hasLast && s.lastValue == value {
 		return s.lastCode
@@ -7686,7 +7928,19 @@ func (s *typedColumnAdapterStringDictionaryBuildState) temporaryCode(value strin
 	code := int64(len(s.valuesByTemporaryCode))
 	s.valuesByTemporaryCode = append(s.valuesByTemporaryCode, value)
 	if len(s.valuesByTemporaryCode) > typedColumnAdapterStringDictionaryLinearLimit {
-		s.codeByValue = make(map[string]int64, len(s.valuesByTemporaryCode)*2)
+		if s.mapBuf != nil {
+			s.codeByValue = s.mapBuf
+			s.mapBuf = nil
+		} else {
+			initCap := len(s.valuesByTemporaryCode) * 2
+			if hint := s.rowCountHint / 2; hint > initCap {
+				if hint > 4096 {
+					hint = 4096
+				}
+				initCap = hint
+			}
+			s.codeByValue = make(map[string]int64, initCap)
+		}
 		for idx, existing := range s.valuesByTemporaryCode {
 			s.codeByValue[existing] = int64(idx)
 		}
@@ -7701,7 +7955,13 @@ func (s *typedColumnAdapterStringDictionaryBuildState) sortedDictionaryAndRecode
 	values := append([]string(nil), s.valuesByTemporaryCode...)
 	sort.Strings(values)
 	dict := make(map[string]int64, len(values))
-	temporaryToFinal := make([]int64, len(values))
+	var temporaryToFinal []int64
+	if cap(s.temporaryToFinal) >= len(values) {
+		temporaryToFinal = s.temporaryToFinal[:len(values)]
+	} else {
+		temporaryToFinal = make([]int64, len(values))
+		s.temporaryToFinal = temporaryToFinal
+	}
 	isIdentity := true
 	if s.codeByValue != nil {
 		for finalCode, value := range values {

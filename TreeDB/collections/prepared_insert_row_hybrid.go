@@ -994,6 +994,12 @@ func (c *Collection) prepHybridPrepareInsertBatchOwned(meta CollectionMeta, ids,
 	}
 
 	var typedBatch *typedColumnAdapterPreparedBatch
+	typedBatchOwned := false
+	defer func() {
+		if !typedBatchOwned {
+			typedBatch.release()
+		}
+	}()
 	if columnStoreHasTypedColumnPartOwners(*cfg) {
 		typedBatch, err = prepareTypedColumnPartBatchFromSource(*cfg, 0, newTypedColumnDeclaredRowSource(cfg.Columns, retained.declaredRows))
 		if err != nil {
@@ -1080,6 +1086,7 @@ func (c *Collection) prepHybridPrepareInsertBatchOwned(meta CollectionMeta, ids,
 		releaseCommandWALPayloadBuf(walPayloadLease)
 		return nil, fmt.Errorf("%w: prepared bytes %d plus commit reserve %d exceed %d", ErrPreparedInsertResourceLimit, ownedBytes, commitBudget.total, maxOwnedBytes)
 	}
+	typedBatchOwned = true
 	return &PreparedInsertBatch{
 		mode:               prepRowInsertModeHybridHTAP,
 		collection:         c,

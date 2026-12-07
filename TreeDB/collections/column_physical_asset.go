@@ -10,6 +10,7 @@ import (
 	"math"
 	"strconv"
 	"strings"
+	"sync"
 	"unsafe"
 
 	"github.com/buger/jsonparser"
@@ -664,11 +665,54 @@ func columnDeclaredJSONParserValueSupported(valueType ColumnStoreValueType) bool
 type columnDeclaredStringInterner struct {
 	values     []string
 	lookup     map[string]string
+	mapBuf     map[string]string
 	arena      []byte
 	arenaBytes int64
 	largeBytes int64
 	quota      *preparedSemanticStreamBlockQuota
 	err        error
+}
+
+const maxPooledColumnDeclaredStringInternerEntries = 65536
+
+var columnDeclaredStringInternerPool = sync.Pool{
+	New: func() any { return &columnDeclaredStringInterner{} },
+}
+
+func acquireColumnDeclaredStringInterner(quota *preparedSemanticStreamBlockQuota) *columnDeclaredStringInterner {
+	i := columnDeclaredStringInternerPool.Get().(*columnDeclaredStringInterner)
+	i.quota = quota
+	return i
+}
+
+func (i *columnDeclaredStringInterner) release() {
+	if i == nil {
+		return
+	}
+	if len(i.values) > 0 {
+		clear(i.values)
+	}
+	if cap(i.values) > columnDeclaredStringInternerLinearLimit*2 {
+		i.values = nil
+	} else {
+		i.values = i.values[:0]
+	}
+	if i.lookup != nil {
+		if len(i.lookup) <= maxPooledColumnDeclaredStringInternerEntries {
+			clear(i.lookup)
+			i.mapBuf = i.lookup
+		} else {
+			i.mapBuf = nil
+		}
+		i.lookup = nil
+	}
+	// Never retain arena across releases: returned interned strings reference it.
+	i.arena = nil
+	i.arenaBytes = 0
+	i.largeBytes = 0
+	i.quota = nil
+	i.err = nil
+	columnDeclaredStringInternerPool.Put(i)
 }
 
 const columnDeclaredStringArenaChunkSize = 64 << 10
@@ -754,11 +798,17 @@ func (i *columnDeclaredStringInterner) intern(value []byte) string {
 	}
 	i.values = append(i.values, interned)
 	if len(i.values) > columnDeclaredStringInternerLinearLimit {
-		i.lookup = make(map[string]string, len(i.values)*2)
-		for _, value := range i.values {
-			i.lookup[value] = value
+		if i.mapBuf != nil {
+			i.lookup = i.mapBuf
+			i.mapBuf = nil
+		} else {
+			i.lookup = make(map[string]string, 256)
 		}
-		i.values = nil
+		for _, v := range i.values {
+			i.lookup[v] = v
+		}
+		clear(i.values)
+		i.values = i.values[:0]
 	}
 	return interned
 }

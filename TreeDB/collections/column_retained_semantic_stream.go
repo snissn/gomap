@@ -1736,7 +1736,8 @@ func collectColumnRetainedSemanticStreamV1StorageBlockWithIDsConstruction(
 	var declaredValues []columnDeclaredValue
 	var declaredRowIDBytes []byte
 	if rootPlan.declaredRowsReady || useSemanticParserDeclaredRows {
-		declaredStringInterner = &columnDeclaredStringInterner{quota: quota}
+		declaredStringInterner = acquireColumnDeclaredStringInterner(quota)
+		defer declaredStringInterner.release()
 		declaredRows = make([]columnDeclaredRow, rows)
 		if !localScratch {
 			declaredValues = acquireColumnDeclaredValueSlab(rows * len(cfg.Columns))

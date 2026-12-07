@@ -347,14 +347,29 @@ func preparedTypedBatchBackingBytes(prepared *typedColumnAdapterPreparedBatch) i
 	owned := int64(cap(prepared.Columns))*int64(unsafe.Sizeof(typedColumnAdapterColumn{})) +
 		int64(cap(prepared.Options.Fields))*int64(unsafe.Sizeof(TypedStorageField{})) +
 		int64(cap(prepared.Options.SortKey))*int64(unsafe.Sizeof(ColumnSortKey{}))
+	var chargedInt64s int64
 	for _, values := range prepared.Batch.Columns {
+		chargedInt64s += int64(cap(values))
 		owned += int64(cap(values))*8 + mapEntryCharge
 	}
+	if prepared.pooledInt64Holder != nil {
+		if tail := int64(cap(prepared.pooledInt64Holder.buf)) - chargedInt64s; tail > 0 {
+			owned += tail * 8
+		}
+	}
+	var chargedBools int64
 	for _, values := range prepared.Batch.Nulls {
+		chargedBools += int64(cap(values))
 		owned += int64(cap(values)) + mapEntryCharge
 	}
 	for _, values := range prepared.Batch.Defaults {
+		chargedBools += int64(cap(values))
 		owned += int64(cap(values)) + mapEntryCharge
+	}
+	if prepared.pooledBoolHolder != nil {
+		if tail := int64(cap(prepared.pooledBoolHolder.buf)) - chargedBools; tail > 0 {
+			owned += tail
+		}
 	}
 	for _, column := range prepared.Columns {
 		owned += int64(len(column.Dictionary)+len(column.ReverseDictionary))*mapEntryCharge +
@@ -534,6 +549,12 @@ func (c *Collection) PrepareInsertBatchOwned(ids, documents [][]byte, maxOwnedBy
 		return nil, fmt.Errorf("%w: typed preparation exceeds request credit", ErrPreparedInsertResourceLimit)
 	}
 	var typedBatch *typedColumnAdapterPreparedBatch
+	typedBatchOwned := false
+	defer func() {
+		if !typedBatchOwned {
+			typedBatch.release()
+		}
+	}()
 	if columnStoreHasTypedColumnPartOwners(*cfg) {
 		typedBatch, err = prepareTypedColumnPartBatchFromSource(*cfg, 0, newTypedColumnDeclaredRowSource(cfg.Columns, retained.declaredRows))
 		if err != nil {
@@ -626,6 +647,7 @@ func (c *Collection) PrepareInsertBatchOwned(ids, documents [][]byte, maxOwnedBy
 		}
 		return nil, fmt.Errorf("%w: prepared bytes %d plus commit reserve %d exceed %d", ErrPreparedInsertResourceLimit, ownedBytes, commitBudget.total, maxOwnedBytes)
 	}
+	typedBatchOwned = true
 	return &PreparedInsertBatch{collection: c, meta: preparedInsertSchemaMeta(meta), ids: ids, documents: documents,
 		entries: entries, retained: retained, typedBatch: typedBatch, preparedTypedImage: preparedTypedImage, walPayload: walPayload, walPayloadLease: walPayloadLease, walDurability: walDurability,
 		prepareElapsed: time.Since(start), ownedBytes: ownedBytes, commitReserve: commitBudget.total,
@@ -707,6 +729,7 @@ func (p *PreparedInsertBatch) release() {
 	if len(p.retained.declaredValueSlabs) > 0 {
 		releaseColumnDeclaredValueSlabs(p.retained.declaredValueSlabs)
 	}
+	p.typedBatch.release()
 	if p.walPayloadLease != nil {
 		releaseCommandWALPayloadBuf(p.walPayloadLease)
 		p.walPayloadLease = nil

@@ -15546,6 +15546,10 @@ func (c *Collection) insertBatchNoIndex(
 		overlappedDeclaredRows []columnDeclaredRow
 		overlappedTypedPrepErr error
 	)
+	defer func() {
+		overlappedTypedPrepWG.Wait()
+		overlappedTypedBatch.release()
+	}()
 	overlappedTypedPrepEligible := execOpts.prepared == nil &&
 		execOpts.trustedFloat32Projection == nil &&
 		len(entries) > 0 &&
