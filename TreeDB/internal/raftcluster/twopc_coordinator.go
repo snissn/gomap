@@ -1985,6 +1985,7 @@ type TwoPCRecoveryReaper struct {
 	lastSweepUnixNano      int64
 	lastSweepDurationNanos int64
 	lastError              string
+	orphanTxns             map[string]struct{}
 }
 
 // TwoPCRecoveryReaperStats is a point-in-time telemetry snapshot of a
@@ -2059,6 +2060,7 @@ func NewTwoPCRecoveryReaper(opts TwoPCRecoveryReaperOptions) (*TwoPCRecoveryReap
 		orphanAbortAge: orphanAge,
 		now:            nowFn,
 		onError:        opts.OnError,
+		orphanTxns:     make(map[string]struct{}),
 	}, nil
 }
 
@@ -2170,6 +2172,9 @@ func (r *TwoPCRecoveryReaper) RunOnce(ctx context.Context) int {
 		if allOK {
 			if err := r.store.MarkResolved(stepCtx, rec.TxnID); err == nil {
 				resolved++
+				if r.takeOrphanTxn(rec.TxnID) {
+					orphanAborted++
+				}
 			} else {
 				recordErr(rec.TxnID, "", err)
 			}
@@ -2249,9 +2254,18 @@ func (r *TwoPCRecoveryReaper) RunOnce(ctx context.Context) int {
 						if !rec.Resolved {
 							if err := r.store.MarkResolved(stepCtx, txnID); err != nil {
 								recordErr(txnID, "", err)
+							} else {
+								resolved++
+								if r.takeOrphanTxn(txnID) {
+									orphanAborted++
+								}
+							}
+						} else {
+							resolved++
+							if r.takeOrphanTxn(txnID) {
+								orphanAborted++
 							}
 						}
-						resolved++
 					}
 					cancel()
 				}
@@ -2276,6 +2290,7 @@ func (r *TwoPCRecoveryReaper) RunOnce(ctx context.Context) int {
 				cancel()
 				continue
 			}
+			r.markOrphanTxn(txnID)
 			allOK := true
 			for _, gid := range groupIDs {
 				if err := r.driver.AbortShard(stepCtx, txnID, gid); err != nil && !errors.Is(err, ErrTwoPCNotPrepared) {
@@ -2286,7 +2301,9 @@ func (r *TwoPCRecoveryReaper) RunOnce(ctx context.Context) int {
 			if allOK {
 				if err := r.store.MarkResolved(stepCtx, txnID); err == nil {
 					resolved++
-					orphanAborted++
+					if r.takeOrphanTxn(txnID) {
+						orphanAborted++
+					}
 				} else {
 					recordErr(txnID, "", err)
 				}
@@ -2312,6 +2329,25 @@ func (r *TwoPCRecoveryReaper) RunOnce(ctx context.Context) int {
 	r.mu.Unlock()
 
 	return resolved
+}
+
+func (r *TwoPCRecoveryReaper) markOrphanTxn(txnID string) {
+	r.mu.Lock()
+	if r.orphanTxns == nil {
+		r.orphanTxns = make(map[string]struct{})
+	}
+	r.orphanTxns[txnID] = struct{}{}
+	r.mu.Unlock()
+}
+
+func (r *TwoPCRecoveryReaper) takeOrphanTxn(txnID string) bool {
+	r.mu.Lock()
+	_, ok := r.orphanTxns[txnID]
+	if ok {
+		delete(r.orphanTxns, txnID)
+	}
+	r.mu.Unlock()
+	return ok
 }
 
 // Close stops the background recovery loop and waits for it to exit cleanly.

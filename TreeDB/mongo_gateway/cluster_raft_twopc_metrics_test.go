@@ -36,6 +36,8 @@ func TestRaftMultiShard2PC_MetricsAndServerStatusLiveCommitAbortAndReaper(t *tes
 	defer func() { _ = store.Close() }()
 
 	// Pass groups in unsorted order (shard-b before shard-a) to verify deterministic sorting.
+	// Use a generous OrphanAbortAge (10s) so slow CI scheduling can never orphan-abort
+	// the live in-flight commit before its coordinator decision is recorded.
 	sub, err := NewRaftMultiShardClusterSubmitter(RaftMultiShardClusterSubmitterOptions{
 		Groups: []*RaftShardGroup{groupB.shardGroup, groupA.shardGroup},
 		Routes: map[string]string{
@@ -44,7 +46,7 @@ func TestRaftMultiShard2PC_MetricsAndServerStatusLiveCommitAbortAndReaper(t *tes
 		},
 		CoordinatorStore: store,
 		ReaperInterval:   20 * time.Millisecond,
-		OrphanAbortAge:   50 * time.Millisecond,
+		OrphanAbortAge:   10 * time.Second,
 		StartReaper:      true,
 	})
 	if err != nil {
@@ -87,24 +89,29 @@ func TestRaftMultiShard2PC_MetricsAndServerStatusLiveCommitAbortAndReaper(t *tes
 		{Key: "autocommit", Value: false},
 	}))
 
-	// 2. Live cross-shard 2PC abort (duplicate key conflict on shard-a triggers Phase-1 abort).
-	// First verify direct participant + coordinator abort via RecordDecision/AbortShard or explicit orphan recovery.
-	if _, err := groupA.shardGroup.Participant.Prepare(ctx, "orphan-metrics-txn", 0, []raftcluster.Shard2PCWrite{
+	// 2. Pending abort decision resolved asynchronously by the background reaper
+	// without depending on a short OrphanAbortAge.
+	if _, err := groupA.shardGroup.Participant.Prepare(ctx, "reaped-abort-metrics-txn", 0, []raftcluster.Shard2PCWrite{
 		{
 			Collection: "bank.accounts",
-			DocumentID: encodeTestStringID(t, "acct-orphan"),
-			Document:   mustDocument(t, bson.D{{Key: "_id", Value: "acct-orphan"}, {Key: "bal", Value: int32(1)}}),
+			DocumentID: encodeTestStringID(t, "acct-reaped-abort"),
+			Document:   mustDocument(t, bson.D{{Key: "_id", Value: "acct-reaped-abort"}, {Key: "bal", Value: int32(1)}}),
 			Op:         raftcluster.Shard2PCWriteInsert,
 		},
 	}); err != nil {
-		t.Fatalf("Prepare orphan-metrics-txn: %v", err)
+		t.Fatalf("Prepare reaped-abort-metrics-txn: %v", err)
+	}
+	if err := store.RecordDecision(ctx, "reaped-abort-metrics-txn", raftcluster.DecisionAbort, []raftcluster.TwoPCParticipant{
+		{GroupID: "shard-a"},
+	}); err != nil {
+		t.Fatalf("RecordDecision reaped-abort-metrics-txn: %v", err)
 	}
 
-	// Wait for the background reaper to fence & abort the orphan prepared transaction.
+	// Wait for the background reaper to resolve the pending abort decision.
 	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
 		snap := sub.TwoPCMetricsSnapshot()
-		if snap.Reaper.OrphanAbortedTotal >= 1 && snap.Coordinator.AbortDecisions >= 1 && snap.Coordinator.PendingRecoveries == 0 {
+		if snap.Reaper.ResolvedTotal >= 1 && snap.Coordinator.AbortDecisions >= 1 && snap.Coordinator.PendingRecoveries == 0 {
 			break
 		}
 		time.Sleep(15 * time.Millisecond)
@@ -128,7 +135,7 @@ func TestRaftMultiShard2PC_MetricsAndServerStatusLiveCommitAbortAndReaper(t *tes
 	if !snap.ReaperEnabled {
 		t.Fatalf("expected ReaperEnabled=true, got %+v", snap)
 	}
-	if !snap.Reaper.Running || snap.Reaper.SweepsTotal == 0 || snap.Reaper.OrphanAbortedTotal < 1 || snap.Reaper.ResolvedTotal < 1 {
+	if !snap.Reaper.Running || snap.Reaper.SweepsTotal == 0 || snap.Reaper.ResolvedTotal < 1 {
 		t.Fatalf("unexpected reaper metrics: %+v", snap.Reaper)
 	}
 	if snap.Coordinator.DecisionsRecorded < 2 || snap.Coordinator.CommitDecisions != 1 || snap.Coordinator.AbortDecisions != 1 || snap.Coordinator.ResolvedDecisions != 2 || snap.Coordinator.PendingRecoveries != 0 {
@@ -186,8 +193,8 @@ func TestRaftMultiShard2PC_MetricsAndServerStatusLiveCommitAbortAndReaper(t *tes
 	if v, ok := reaperDoc.Lookup("sweepsTotal").Int64OK(); !ok || v < 1 {
 		t.Fatalf("reaper.sweepsTotal=%d (ok=%v), want >=1: %s", v, ok, reaperDoc)
 	}
-	if v, ok := reaperDoc.Lookup("orphanAbortedTotal").Int64OK(); !ok || v < 1 {
-		t.Fatalf("reaper.orphanAbortedTotal=%d (ok=%v), want >=1: %s", v, ok, reaperDoc)
+	if v, ok := reaperDoc.Lookup("resolvedTotal").Int64OK(); !ok || v < 1 {
+		t.Fatalf("reaper.resolvedTotal=%d (ok=%v), want >=1: %s", v, ok, reaperDoc)
 	}
 
 	partsArr, ok := twoPC.Lookup("participants").ArrayOK()

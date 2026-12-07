@@ -2831,17 +2831,33 @@ func TestTwoPCCoordinatorAndParticipantAndReaperStats(t *testing.T) {
 		t.Fatalf("unexpected reaper stats after failing sweep: %+v", rst)
 	}
 
-	// Sweep 2: heal commit failure and advance clock past OrphanAbortAge.
+	// Sweep 2: heal commit failure and advance clock past OrphanAbortAge,
+	// while transiently failing AbortShard so orphan resolution must retry.
+	var failAbort atomic.Bool
+	failAbort.Store(true)
+	driver.failAbort = &failAbort
 	failCommit.Store(false)
 	advanceNow(time.Minute)
-	if n := reaper.RunOnce(ctx); n != 2 {
-		t.Fatalf("RunOnce sweep 2 resolved=%d, want 2", n)
+	if n := reaper.RunOnce(ctx); n != 1 {
+		t.Fatalf("RunOnce sweep 2 resolved=%d, want 1", n)
 	}
 	rst = reaper.Stats()
-	if rst.SweepsTotal != 2 || rst.ResolvedTotal != 2 ||
-		rst.OrphanAbortedTotal != 1 || rst.ErrorsTotal != 1 ||
+	if rst.SweepsTotal != 2 || rst.ResolvedTotal != 1 ||
+		rst.OrphanAbortedTotal != 0 || rst.ErrorsTotal != 2 {
+		t.Fatalf("unexpected reaper stats after orphan retry failure: %+v", rst)
+	}
+
+	// Sweep 3: heal AbortShard; the previously classified orphan resolves via step 1
+	// and must still increment OrphanAbortedTotal.
+	failAbort.Store(false)
+	if n := reaper.RunOnce(ctx); n != 1 {
+		t.Fatalf("RunOnce sweep 3 resolved=%d, want 1", n)
+	}
+	rst = reaper.Stats()
+	if rst.SweepsTotal != 3 || rst.ResolvedTotal != 2 ||
+		rst.OrphanAbortedTotal != 1 || rst.ErrorsTotal != 2 ||
 		rst.LastSweepDurationNanos < 0 {
-		t.Fatalf("unexpected reaper stats after recovery sweep: %+v", rst)
+		t.Fatalf("unexpected reaper stats after orphan retry recovery: %+v", rst)
 	}
 
 	// Start background reaper and poll Stats() concurrently under -race, then Close().
@@ -2865,12 +2881,12 @@ func TestTwoPCCoordinatorAndParticipantAndReaperStats(t *testing.T) {
 
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
-		if st := reaper.Stats(); st.Running && st.SweepsTotal >= 3 {
+		if st := reaper.Stats(); st.Running && st.SweepsTotal >= 4 {
 			break
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
-	if st := reaper.Stats(); !st.Running || st.SweepsTotal < 3 {
+	if st := reaper.Stats(); !st.Running || st.SweepsTotal < 4 {
 		close(stopPoll)
 		wg.Wait()
 		_ = reaper.Close()
@@ -2893,6 +2909,7 @@ func TestTwoPCCoordinatorAndParticipantAndReaperStats(t *testing.T) {
 type testTwoPCStatsDriver struct {
 	part       *Shard2PCParticipant
 	failCommit *atomic.Bool
+	failAbort  *atomic.Bool
 }
 
 func (d *testTwoPCStatsDriver) CommitShard(ctx context.Context, txnID, _ string, commitToken uint64) error {
@@ -2903,6 +2920,9 @@ func (d *testTwoPCStatsDriver) CommitShard(ctx context.Context, txnID, _ string,
 }
 
 func (d *testTwoPCStatsDriver) AbortShard(ctx context.Context, txnID, _ string) error {
+	if d.failAbort != nil && d.failAbort.Load() {
+		return errors.New("injected abort error")
+	}
 	return d.part.Abort(ctx, txnID)
 }
 
