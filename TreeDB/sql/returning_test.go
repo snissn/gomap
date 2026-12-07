@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"sync"
 	"testing"
 
 	"github.com/snissn/gomap/TreeDB/collections"
@@ -390,5 +391,66 @@ func TestDMLReturningRowSchemaNestedJSON(t *testing.T) {
 	}
 	if nested != 7 {
 		t.Fatalf("INSERT RETURNING j.nested = %d, want 7", nested)
+	}
+}
+
+func TestDMLUpdateReturningConcurrentAtomicity(t *testing.T) {
+	db, _, cleanup := openPGDDLTestDB(t)
+	defer cleanup()
+	ctx := context.Background()
+
+	if _, err := db.ExecContext(ctx, "CREATE TABLE rc (id INT PRIMARY KEY, v INT NOT NULL, tag TEXT)"); err != nil {
+		t.Fatalf("CREATE TABLE rc: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, "INSERT INTO rc (id, v, tag) VALUES (1, 0, 'x'), (2, 0, 'y')"); err != nil {
+		t.Fatalf("INSERT seed: %v", err)
+	}
+
+	const workers = 32
+	for _, tc := range []struct {
+		name string
+		sql  string
+	}{
+		{name: "point_pk", sql: "UPDATE rc SET v = v + 1 WHERE id = 1 RETURNING v"},
+		{name: "query_wide", sql: "UPDATE rc SET v = v + 1 WHERE tag = 'y' RETURNING v"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var wg sync.WaitGroup
+			results := make(chan int64, workers)
+			errs := make(chan error, workers)
+			for i := 0; i < workers; i++ {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					var v int64
+					if err := db.QueryRowContext(ctx, tc.sql).Scan(&v); err != nil {
+						errs <- err
+						return
+					}
+					results <- v
+				}()
+			}
+			wg.Wait()
+			close(results)
+			close(errs)
+			for err := range errs {
+				t.Fatalf("concurrent UPDATE RETURNING error: %v", err)
+			}
+			seen := make(map[int64]bool, workers)
+			for v := range results {
+				if seen[v] {
+					t.Fatalf("duplicate RETURNING value %d under concurrency", v)
+				}
+				seen[v] = true
+			}
+			if len(seen) != workers {
+				t.Fatalf("got %d distinct RETURNING values, want %d", len(seen), workers)
+			}
+			for i := int64(1); i <= workers; i++ {
+				if !seen[i] {
+					t.Fatalf("missing RETURNING value %d", i)
+				}
+			}
+		})
 	}
 }

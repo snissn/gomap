@@ -893,7 +893,7 @@ func execUpdateReturning(
 	if isReservedInternalCollection(stmt.Table) {
 		return nil, stats, fmt.Errorf("treedb/sql: cannot UPDATE reserved collection %q", stmt.Table)
 	}
-	unlock, err := acquireTableReadLock(ctx, mgr, stmt.Table)
+	unlock, err := acquireTableWriteLock(ctx, mgr, stmt.Table)
 	if err != nil {
 		return nil, stats, err
 	}
@@ -990,7 +990,7 @@ func execDeleteReturning(
 	if isReservedInternalCollection(stmt.Table) {
 		return nil, fmt.Errorf("treedb/sql: cannot DELETE from reserved collection %q", stmt.Table)
 	}
-	unlock, err := acquireTableReadLock(ctx, mgr, stmt.Table)
+	unlock, err := acquireTableWriteLock(ctx, mgr, stmt.Table)
 	if err != nil {
 		return nil, err
 	}
