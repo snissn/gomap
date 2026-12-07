@@ -2572,3 +2572,66 @@ func TestTwoPCLogs_RetryDirSyncAfterFailedInitialOpen(t *testing.T) {
 		}
 	}
 }
+
+func TestTwoPCLogs_RetryRelativePathCurrentDirSyncAfterFailedInitialOpen(t *testing.T) {
+	t.Chdir(t.TempDir())
+
+	origSyncDir := twoPCSyncDirFn
+	t.Cleanup(func() { twoPCSyncDirFn = origSyncDir })
+
+	var (
+		mu         sync.Mutex
+		syncedDirs []string
+		failSync   atomic.Bool
+	)
+	failSync.Store(true)
+	twoPCSyncDirFn = func(dir string) error {
+		if failSync.Load() {
+			return syscall.EIO
+		}
+		mu.Lock()
+		syncedDirs = append(syncedDirs, filepath.Clean(dir))
+		mu.Unlock()
+		return origSyncDir(dir)
+	}
+
+	relPath := filepath.Join("newdir", "sub", "decisions.jsonl")
+	if _, err := OpenTwoPCCoordinatorStore(relPath); err == nil {
+		t.Fatal("expected initial relative-path OpenTwoPCCoordinatorStore to fail on dir sync EIO")
+	}
+
+	failSync.Store(false)
+	store, err := OpenTwoPCCoordinatorStore(relPath)
+	if err != nil {
+		t.Fatalf("OpenTwoPCCoordinatorStore retry after dir sync healed: %v", err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatalf("Close store: %v", err)
+	}
+
+	mu.Lock()
+	got := append([]string(nil), syncedDirs...)
+	mu.Unlock()
+
+	contains := func(target string) bool {
+		target = filepath.Clean(target)
+		for _, d := range got {
+			if d == target {
+				return true
+			}
+		}
+		return false
+	}
+	for _, want := range []string{filepath.Join("newdir", "sub"), "newdir", "."} {
+		if !contains(want) {
+			t.Fatalf("expected relative dir %q to be synced on retry, got %v", want, got)
+		}
+	}
+
+	twoPCPendingDirMu.Lock()
+	_, dotPending := twoPCPendingDirSyncs["."]
+	twoPCPendingDirMu.Unlock()
+	if dotPending {
+		t.Fatal("expected twoPCPendingDirSyncs[\".\"] to be cleared after successful retry")
+	}
+}

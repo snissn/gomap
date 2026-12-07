@@ -295,7 +295,7 @@ func syncTwoPCLogDirs(dir string, createdDirs []string) error {
 	// Also include any ancestor of cleanDir that failed to sync on an earlier
 	// open attempt, and record all candidate dirs as pending until synced.
 	twoPCPendingDirMu.Lock()
-	for cur := cleanDir; cur != "" && cur != "." && cur != string(filepath.Separator); {
+	for cur := cleanDir; cur != ""; {
 		if _, pending := twoPCPendingDirSyncs[cur]; pending {
 			addDir(cur)
 		}
