@@ -1,0 +1,23 @@
+name: PG17 Regress Scorecard
+
+# Non-blocking informational scorecard (issue #6743, tracker #6742).
+# Fails only on server panics or server start failure, never on PG diffs.
+on:
+  schedule:
+    - cron: "0 7 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  scorecard:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Run PG17 regress scorecard
+        run: bash scripts/pg17_regress_scorecard.sh
