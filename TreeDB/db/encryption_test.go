@@ -603,7 +603,8 @@ func copyDirExcludingLock(src, dst string) error {
 		if rel == "." {
 			return nil
 		}
-		if filepath.Base(path) == "LOCK" {
+		base := filepath.Base(path)
+		if base == "LOCK" || filepath.Ext(base) == ".lock" {
 			return nil
 		}
 		target := filepath.Join(dst, rel)
