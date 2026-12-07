@@ -5891,11 +5891,12 @@ Each `RemoteObjectRef` records:
    - On miss or mismatch: deletes any stale `.objstore_valid.json`, downloads `meta_file`, verifies exact `meta_bytes` and `meta_sha256` before unpacking into a sibling staging directory, runs `db.RebindDurableRootSnapshotLayoutWithRemotePathsV1(ctx, stageDir, "", remotePathSet)`, and swaps the staged directory into `localIndexDir`.
    - Wires `Options.ValueLog.RemoteSegments` and `Options.RemoteColumnAssets` into read-only `treedb.Open` / `treedb.OpenBackend`.
    - Writes `.objstore_valid.json` via atomic temporary-file rename **only after open succeeds**; on open failure, readers are closed and no validity marker is left behind.
-3. **HTTP 206 Range verification (`HTTPBackend.GetRangeVerified`):**
+3. **HTTP 206 Range verification (`HTTPBackend.GetRangeVerified`) & Zero-Dep SigV4 (`SigV4Transport` / `NewS3SigV4Backend`):**
    - Forces `Accept-Encoding: identity` on all Range GETs (overriding any caller-supplied `Accept-Encoding`).
    - Requires HTTP `206 Partial Content`, empty or `identity` `Content-Encoding`, and a valid `Content-Range: bytes <start>-<end>/<total>` with `start == offset` and `total == expectedSize`.
    - Enforces `ETag` consistency across reads (pinning the first observed ETag when not supplied by the manifest).
    - Returns `ErrRemoteSnapshotStale` on HTTP `404`, HTTP `416`, non-`206`, `Content-Range` mismatch, `ETag` drift, or short/mismatched body length **before** populating RAM or disk caches.
+   - `SigV4Transport` and `NewS3SigV4Backend` sign `PUT`/`GET`/`HEAD`/`DELETE` requests using pure-stdlib AWS Signature Version 4 (`crypto/hmac` + `crypto/sha256`, zero external SDK dependencies) for private AWS S3 Standard, AWS S3 Express One Zone, Cloudflare R2, Latitude.sh Object Storage, and MinIO buckets. `HTTPBackend.Delete` and `FSBackend.Delete` provide idempotent cleanup for retired remote objects reported by `ValueLogRewriteStats.RetiredRemoteSegmentPaths`.
 
 ### Persistent `DiskRangeBlockCache` binary layout
 

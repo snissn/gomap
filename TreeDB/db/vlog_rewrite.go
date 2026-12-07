@@ -1426,6 +1426,14 @@ func selectRewriteSourceSegmentsWithStats(opts ValueLogRewriteOnlineOptions, fil
 		if !opts.RotateActiveSegments {
 			if recent := recentValueLogIDsForProtectedPaths(&valuelog.Set{Files: files}, valueLogKeepRecentSegmentsPerLane, opts.ProtectedPaths); len(recent) > 0 {
 				for id := range recent {
+					// Mounted immutable remote segments are never active local
+					// writers; when AllowRemoteRehydration is enabled, do not
+					// let recent-segment protection block rehydrating them.
+					if opts.AllowRemoteRehydration {
+						if rf := files[id]; rf != nil && rf.IsRemote() {
+							continue
+						}
+					}
 					protectedIDs[id] = struct{}{}
 				}
 			}
