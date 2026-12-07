@@ -3,11 +3,13 @@ package sql_test
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"errors"
 	"strings"
 	"sync"
 	"testing"
 
+	treedb "github.com/snissn/gomap/TreeDB"
 	"github.com/snissn/gomap/TreeDB/collections"
 	"github.com/snissn/gomap/TreeDB/query"
 	tdbsql "github.com/snissn/gomap/TreeDB/sql"
@@ -209,7 +211,7 @@ func TestDMLReturningBSONNativeTypes(t *testing.T) {
 }
 
 func TestDMLReturningFailClosedTxBudgetAndCtx(t *testing.T) {
-	// 1. Fail-closed inside activeTx and read-only tx
+	// 1. Fail-closed inside read-only tx, ON CONFLICT RETURNING in tx, aggregate in RETURNING, and canceled ctx.
 	{
 		db, _, cleanup := openPGDDLTestDB(t)
 		defer cleanup()
@@ -217,20 +219,35 @@ func TestDMLReturningFailClosedTxBudgetAndCtx(t *testing.T) {
 		if _, err := db.ExecContext(ctx, "CREATE TABLE tx_t (id SERIAL PRIMARY KEY, v INT)"); err != nil {
 			t.Fatalf("CREATE TABLE tx_t: %v", err)
 		}
-		tx, err := db.BeginTx(ctx, nil)
+		roTx, err := db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 		if err != nil {
-			t.Fatalf("BeginTx: %v", err)
+			t.Fatalf("BeginTx ReadOnly: %v", err)
 		}
-		defer func() { _ = tx.Rollback() }()
-		if _, err := tx.QueryContext(ctx, "INSERT INTO tx_t (v) VALUES (1) RETURNING id"); !errors.Is(err, tdbsql.ErrTransactionsUnsupported) {
-			t.Fatalf("expected ErrTransactionsUnsupported in activeTx for INSERT RETURNING, got %v", err)
+		defer func() { _ = roTx.Rollback() }()
+		if _, err := roTx.QueryContext(ctx, "INSERT INTO tx_t (v) VALUES (1) RETURNING id"); !errors.Is(err, tdbsql.ErrReadOnlyTransaction) {
+			t.Fatalf("expected ErrReadOnlyTransaction in read-only tx for INSERT RETURNING, got %v", err)
 		}
-		if _, err := tx.QueryContext(ctx, "UPDATE tx_t SET v = 2 WHERE id = 1 RETURNING id"); !errors.Is(err, tdbsql.ErrTransactionsUnsupported) {
-			t.Fatalf("expected ErrTransactionsUnsupported in activeTx for UPDATE RETURNING, got %v", err)
+		if _, err := roTx.QueryContext(ctx, "UPDATE tx_t SET v = 2 WHERE id = 1 RETURNING id"); !errors.Is(err, tdbsql.ErrReadOnlyTransaction) {
+			t.Fatalf("expected ErrReadOnlyTransaction in read-only tx for UPDATE RETURNING, got %v", err)
 		}
-		if _, err := tx.QueryContext(ctx, "DELETE FROM tx_t WHERE id = 1 RETURNING id"); !errors.Is(err, tdbsql.ErrTransactionsUnsupported) {
-			t.Fatalf("expected ErrTransactionsUnsupported in activeTx for DELETE RETURNING, got %v", err)
+		if _, err := roTx.QueryContext(ctx, "DELETE FROM tx_t WHERE id = 1 RETURNING id"); !errors.Is(err, tdbsql.ErrReadOnlyTransaction) {
+			t.Fatalf("expected ErrReadOnlyTransaction in read-only tx for DELETE RETURNING, got %v", err)
 		}
+		if _, err := roTx.ExecContext(ctx, "DELETE FROM tx_t WHERE id = 1 RETURNING id"); !errors.Is(err, tdbsql.ErrReadOnlyTransaction) {
+			t.Fatalf("expected ErrReadOnlyTransaction in read-only tx for ExecContext DELETE RETURNING, got %v", err)
+		}
+		_ = roTx.Rollback()
+
+		// ON CONFLICT ... RETURNING remains fail-closed inside a transaction (split to T2).
+		rwTx, err := db.BeginTx(ctx, nil)
+		if err != nil {
+			t.Fatalf("BeginTx RW: %v", err)
+		}
+		if _, err := rwTx.QueryContext(ctx, "INSERT INTO tx_t (id, v) VALUES (1, 10) ON CONFLICT (id) DO NOTHING RETURNING id"); !errors.Is(err, tdbsql.ErrUnsupportedSQL) {
+			_ = rwTx.Rollback()
+			t.Fatalf("expected ErrUnsupportedSQL in tx for ON CONFLICT RETURNING, got %v", err)
+		}
+		_ = rwTx.Rollback()
 
 		// Aggregate in RETURNING must fail closed.
 		if _, err := db.QueryContext(ctx, "INSERT INTO tx_t (v) VALUES (1) RETURNING COUNT(*)"); !errors.Is(err, tdbsql.ErrUnsupportedSQL) {
@@ -816,14 +833,404 @@ func TestDMLReturningExecPathValidation(t *testing.T) {
 		t.Fatalf("DELETE RETURNING RowsAffected = (%d, %v), want (2, nil)", n, err)
 	}
 
-	// ExecContext with RETURNING inside an explicit transaction must fail closed.
+	// ExecContext with RETURNING inside an explicit transaction succeeds and reports RowsAffected.
+	txDB, txCleanup := openNativeReturningTestDB(t)
+	defer txCleanup()
+	if _, err := txDB.ExecContext(ctx, "CREATE TABLE ret_exec (id INT PRIMARY KEY, v TEXT) ENGINE = row"); err != nil {
+		t.Fatalf("CREATE TABLE ret_exec (native): %v", err)
+	}
+	if _, err := txDB.ExecContext(ctx, "INSERT INTO ret_exec (id, v) VALUES (1, 'orig')"); err != nil {
+		t.Fatalf("seed ret_exec (native): %v", err)
+	}
+	tx, err := txDB.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatalf("BeginTx: %v", err)
+	}
+	res, err = tx.ExecContext(ctx, "INSERT INTO ret_exec (id, v) VALUES (10, 'ten'), (11, 'eleven') RETURNING id")
+	if err != nil {
+		_ = tx.Rollback()
+		t.Fatalf("tx.ExecContext INSERT RETURNING: %v", err)
+	}
+	if n, err := res.RowsAffected(); err != nil || n != 2 {
+		_ = tx.Rollback()
+		t.Fatalf("tx.ExecContext INSERT RETURNING RowsAffected = (%d, %v), want (2, nil)", n, err)
+	}
+	res, err = tx.ExecContext(ctx, "UPDATE ret_exec SET v = 'tx_upd' WHERE id >= 10 RETURNING id")
+	if err != nil {
+		_ = tx.Rollback()
+		t.Fatalf("tx.ExecContext UPDATE RETURNING: %v", err)
+	}
+	if n, err := res.RowsAffected(); err != nil || n != 2 {
+		_ = tx.Rollback()
+		t.Fatalf("tx.ExecContext UPDATE RETURNING RowsAffected = (%d, %v), want (2, nil)", n, err)
+	}
+	res, err = tx.ExecContext(ctx, "DELETE FROM ret_exec WHERE id = 1 RETURNING id")
+	if err != nil {
+		_ = tx.Rollback()
+		t.Fatalf("tx.ExecContext DELETE RETURNING: %v", err)
+	}
+	if n, err := res.RowsAffected(); err != nil || n != 1 {
+		_ = tx.Rollback()
+		t.Fatalf("tx.ExecContext DELETE RETURNING RowsAffected = (%d, %v), want (1, nil)", n, err)
+	}
+	if err := tx.Rollback(); err != nil {
+		t.Fatalf("tx.Rollback: %v", err)
+	}
+	// Rollback must preserve original row id=1 and discard rows 10, 11.
+	if err := txDB.QueryRowContext(ctx, "SELECT COUNT(*) FROM ret_exec").Scan(&cnt); err != nil {
+		t.Fatalf("SELECT COUNT after tx rollback: %v", err)
+	}
+	if cnt != 1 {
+		t.Fatalf("row count after tx rollback = %d, want 1", cnt)
+	}
+}
+
+func openNativeReturningTestDB(t *testing.T, opts ...tdbsql.Option) (*sql.DB, func()) {
+	t.Helper()
+	tOpts := treedb.OptionsFor(treedb.ProfileCommandWALDurable, t.TempDir())
+	tOpts.MemtableMode = "cow_btree"
+	tOpts.COWMemtableLimits = treedb.StandaloneCOWMemtableLimits()
+	tOpts.BackgroundCheckpointInterval = -1
+	tOpts.BackgroundCheckpointIdleDuration = -1
+	owner, err := treedb.Open(tOpts)
+	if err != nil {
+		t.Fatalf("treedb.Open: %v", err)
+	}
+	backend, err := owner.NativeSemanticBackend()
+	if err != nil {
+		_ = owner.Close()
+		t.Fatalf("NativeSemanticBackend: %v", err)
+	}
+	mgr := collections.NewCollectionManager(backend)
+	db := tdbsql.OpenDB(mgr, opts...)
+	return db, func() {
+		_ = db.Close()
+		_ = mgr.Close()
+		_ = owner.Close()
+	}
+}
+
+func TestDMLReturningInTx_RowEngine_RYOW_CommitRollbackSavepoint(t *testing.T) {
+	db, cleanup := openNativeReturningTestDB(t)
+	defer cleanup()
+	ctx := context.Background()
+
+	if _, err := db.ExecContext(ctx, `
+		CREATE TABLE tx_row_ret (
+			id BIGINT NOT NULL PRIMARY KEY,
+			name TEXT NOT NULL,
+			score BIGINT NOT NULL,
+			raw BYTEA NULL
+		) ENGINE = row
+	`); err != nil {
+		t.Fatalf("CREATE TABLE tx_row_ret: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO tx_row_ret (id, name, score, raw) VALUES (1, 'seed', 10, $1)`, []byte("abc")); err != nil {
+		t.Fatalf("seed insert: %v", err)
+	}
+
+	// 1. RYOW + COMMIT using *sql.Tx
 	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
 		t.Fatalf("BeginTx: %v", err)
 	}
-	if _, err := tx.ExecContext(ctx, "DELETE FROM ret_exec WHERE id = 1 RETURNING id"); err == nil || !errors.Is(err, tdbsql.ErrTransactionsUnsupported) {
+	var gotID, gotScore int64
+	var gotName string
+	var gotRaw []byte
+	if err := tx.QueryRowContext(ctx,
+		`INSERT INTO tx_row_ret (id, name, score, raw) VALUES (2, 'bob', 20, $1) RETURNING *`,
+		[]byte("xyz"),
+	).Scan(&gotID, &gotName, &gotScore, &gotRaw); err != nil {
 		_ = tx.Rollback()
-		t.Fatalf("tx.ExecContext DELETE RETURNING err = %v, want ErrTransactionsUnsupported", err)
+		t.Fatalf("tx INSERT RETURNING *: %v", err)
 	}
-	_ = tx.Rollback()
+	if gotID != 2 || gotName != "bob" || gotScore != 20 || string(gotRaw) != "xyz" {
+		_ = tx.Rollback()
+		t.Fatalf("tx INSERT RETURNING * = (%d, %q, %d, %q), want (2, bob, 20, xyz)", gotID, gotName, gotScore, string(gotRaw))
+	}
+
+	// UPDATE staged row via point-ID fast path + expression RETURNING
+	var doubled int64
+	if err := tx.QueryRowContext(ctx,
+		`UPDATE tx_row_ret SET score = score + 5, name = 'bobby' WHERE id = 2 RETURNING id, name, score * 2 AS doubled, raw`,
+	).Scan(&gotID, &gotName, &doubled, &gotRaw); err != nil {
+		_ = tx.Rollback()
+		t.Fatalf("tx point UPDATE RETURNING: %v", err)
+	}
+	if gotID != 2 || gotName != "bobby" || doubled != 50 || string(gotRaw) != "xyz" {
+		_ = tx.Rollback()
+		t.Fatalf("tx point UPDATE RETURNING = (%d, %q, %d, %q), want (2, bobby, 50, xyz)", gotID, gotName, doubled, string(gotRaw))
+	}
+
+	// UPDATE both committed and staged rows via general WHERE
+	rows, err := tx.QueryContext(ctx,
+		`UPDATE tx_row_ret SET score = score + 1 WHERE score >= 10 RETURNING id, score`,
+	)
+	if err != nil {
+		_ = tx.Rollback()
+		t.Fatalf("tx general UPDATE RETURNING: %v", err)
+	}
+	gotScores := map[int64]int64{}
+	for rows.Next() {
+		var id, sc int64
+		if err := rows.Scan(&id, &sc); err != nil {
+			_ = rows.Close()
+			_ = tx.Rollback()
+			t.Fatalf("scan general UPDATE RETURNING: %v", err)
+		}
+		gotScores[id] = sc
+	}
+	_ = rows.Close()
+	if len(gotScores) != 2 || gotScores[1] != 11 || gotScores[2] != 26 {
+		_ = tx.Rollback()
+		t.Fatalf("general UPDATE RETURNING scores = %v, want {1:11, 2:26}", gotScores)
+	}
+
+	// INSERT ... SELECT ... RETURNING with params in both SELECT and RETURNING
+	var insSelID, insSelScore int64
+	if err := tx.QueryRowContext(ctx,
+		`INSERT INTO tx_row_ret (id, name, score) SELECT id + 10, name, score FROM tx_row_ret WHERE id = $1 RETURNING id, score + $2`,
+		2, 100,
+	).Scan(&insSelID, &insSelScore); err != nil {
+		_ = tx.Rollback()
+		t.Fatalf("tx INSERT SELECT RETURNING: %v", err)
+	}
+	if insSelID != 12 || insSelScore != 126 {
+		_ = tx.Rollback()
+		t.Fatalf("tx INSERT SELECT RETURNING = (%d, %d), want (12, 126)", insSelID, insSelScore)
+	}
+
+	// DELETE ... RETURNING on newly staged row
+	if err := tx.QueryRowContext(ctx,
+		`DELETE FROM tx_row_ret WHERE id = 12 RETURNING id, name, score`,
+	).Scan(&gotID, &gotName, &gotScore); err != nil {
+		_ = tx.Rollback()
+		t.Fatalf("tx DELETE RETURNING: %v", err)
+	}
+	if gotID != 12 || gotName != "bobby" || gotScore != 26 {
+		_ = tx.Rollback()
+		t.Fatalf("tx DELETE RETURNING = (%d, %q, %d), want (12, bobby, 26)", gotID, gotName, gotScore)
+	}
+
+	// Uncommitted mutations must NOT be visible on another connection before Commit.
+	var outerCount int64
+	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM tx_row_ret`).Scan(&outerCount); err != nil {
+		_ = tx.Rollback()
+		t.Fatalf("outer count before commit: %v", err)
+	}
+	if outerCount != 1 {
+		_ = tx.Rollback()
+		t.Fatalf("outer count before commit = %d, want 1", outerCount)
+	}
+
+	if err := tx.Commit(); err != nil {
+		t.Fatalf("tx.Commit: %v", err)
+	}
+
+	// Committed state visible outside tx.
+	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM tx_row_ret`).Scan(&outerCount); err != nil {
+		t.Fatalf("outer count after commit: %v", err)
+	}
+	if outerCount != 2 {
+		t.Fatalf("outer count after commit = %d, want 2", outerCount)
+	}
+
+	// 2. SAVEPOINT + ROLLBACK TO SAVEPOINT via explicit SQL BEGIN
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatalf("db.Conn: %v", err)
+	}
+	defer func() { _ = conn.Close() }()
+
+	if _, err := conn.ExecContext(ctx, `BEGIN`); err != nil {
+		t.Fatalf("BEGIN: %v", err)
+	}
+	if err := conn.QueryRowContext(ctx,
+		`INSERT INTO tx_row_ret (id, name, score) VALUES (3, 'keep', 30) RETURNING id`,
+	).Scan(&gotID); err != nil || gotID != 3 {
+		_, _ = conn.ExecContext(ctx, `ROLLBACK`)
+		t.Fatalf("pre-sp INSERT RETURNING: id=%d err=%v", gotID, err)
+	}
+	if _, err := conn.ExecContext(ctx, `SAVEPOINT sp1`); err != nil {
+		_, _ = conn.ExecContext(ctx, `ROLLBACK`)
+		t.Fatalf("SAVEPOINT sp1: %v", err)
+	}
+	if err := conn.QueryRowContext(ctx,
+		`INSERT INTO tx_row_ret (id, name, score) VALUES (4, 'discard', 40) RETURNING id`,
+	).Scan(&gotID); err != nil || gotID != 4 {
+		_, _ = conn.ExecContext(ctx, `ROLLBACK`)
+		t.Fatalf("post-sp INSERT RETURNING: id=%d err=%v", gotID, err)
+	}
+	if err := conn.QueryRowContext(ctx,
+		`UPDATE tx_row_ret SET score = 999 WHERE id = 3 RETURNING score`,
+	).Scan(&gotScore); err != nil || gotScore != 999 {
+		_, _ = conn.ExecContext(ctx, `ROLLBACK`)
+		t.Fatalf("post-sp UPDATE RETURNING: score=%d err=%v", gotScore, err)
+	}
+	if err := conn.QueryRowContext(ctx,
+		`DELETE FROM tx_row_ret WHERE id = 1 RETURNING id`,
+	).Scan(&gotID); err != nil || gotID != 1 {
+		_, _ = conn.ExecContext(ctx, `ROLLBACK`)
+		t.Fatalf("post-sp DELETE RETURNING: id=%d err=%v", gotID, err)
+	}
+	if _, err := conn.ExecContext(ctx, `ROLLBACK TO SAVEPOINT sp1`); err != nil {
+		_, _ = conn.ExecContext(ctx, `ROLLBACK`)
+		t.Fatalf("ROLLBACK TO SAVEPOINT sp1: %v", err)
+	}
+	// Verify RYOW state after ROLLBACK TO SAVEPOINT: id=1 restored, id=3 score=30, id=4 gone.
+	if err := conn.QueryRowContext(ctx, `SELECT score FROM tx_row_ret WHERE id = 3`).Scan(&gotScore); err != nil || gotScore != 30 {
+		_, _ = conn.ExecContext(ctx, `ROLLBACK`)
+		t.Fatalf("post-rollback-to-sp id=3 score = (%d, %v), want (30, nil)", gotScore, err)
+	}
+	if err := conn.QueryRowContext(ctx, `SELECT COUNT(*) FROM tx_row_ret`).Scan(&outerCount); err != nil || outerCount != 3 {
+		_, _ = conn.ExecContext(ctx, `ROLLBACK`)
+		t.Fatalf("post-rollback-to-sp count = (%d, %v), want (3, nil)", outerCount, err)
+	}
+	if _, err := conn.ExecContext(ctx, `COMMIT`); err != nil {
+		t.Fatalf("COMMIT: %v", err)
+	}
+	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM tx_row_ret`).Scan(&outerCount); err != nil || outerCount != 3 {
+		t.Fatalf("committed count = (%d, %v), want (3, nil)", outerCount, err)
+	}
+}
+
+func TestDMLReturningInTx_JSONDocument_RYOW_RollbackSavepoint(t *testing.T) {
+	db, cleanup := openNativeReturningTestDB(t)
+	defer cleanup()
+	ctx := context.Background()
+
+	if _, err := db.ExecContext(ctx, `CREATE TABLE tx_json_ret ENGINE = document WITH (document_format = 'json')`); err != nil {
+		t.Fatalf("CREATE TABLE tx_json_ret: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO tx_json_ret (_id, name, score) VALUES ('k1', 'alice', 10)`); err != nil {
+		t.Fatalf("seed insert: %v", err)
+	}
+
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatalf("db.Conn: %v", err)
+	}
+	defer func() { _ = conn.Close() }()
+
+	if _, err := conn.ExecContext(ctx, `BEGIN`); err != nil {
+		t.Fatalf("BEGIN: %v", err)
+	}
+
+	var gotID, gotName string
+	var gotScore int64
+	if err := conn.QueryRowContext(ctx,
+		`INSERT INTO tx_json_ret (_id, name, score) VALUES ('k2', 'bob', 20) RETURNING _id, name, score`,
+	).Scan(&gotID, &gotName, &gotScore); err != nil {
+		_, _ = conn.ExecContext(ctx, `ROLLBACK`)
+		t.Fatalf("json tx INSERT RETURNING: %v", err)
+	}
+	if gotID != "k2" || gotName != "bob" || gotScore != 20 {
+		_, _ = conn.ExecContext(ctx, `ROLLBACK`)
+		t.Fatalf("json tx INSERT RETURNING = (%q, %q, %d), want (k2, bob, 20)", gotID, gotName, gotScore)
+	}
+
+	if _, err := conn.ExecContext(ctx, `SAVEPOINT s1`); err != nil {
+		_, _ = conn.ExecContext(ctx, `ROLLBACK`)
+		t.Fatalf("SAVEPOINT s1: %v", err)
+	}
+	if err := conn.QueryRowContext(ctx,
+		`UPDATE tx_json_ret SET score = score + 5 WHERE _id = 'k2' RETURNING _id, score`,
+	).Scan(&gotID, &gotScore); err != nil || gotID != "k2" || gotScore != 25 {
+		_, _ = conn.ExecContext(ctx, `ROLLBACK`)
+		t.Fatalf("json tx UPDATE RETURNING = (%q, %d, %v), want (k2, 25, nil)", gotID, gotScore, err)
+	}
+	if err := conn.QueryRowContext(ctx,
+		`DELETE FROM tx_json_ret WHERE name = 'alice' RETURNING _id, name, score`,
+	).Scan(&gotID, &gotName, &gotScore); err != nil || gotID != "k1" || gotName != "alice" || gotScore != 10 {
+		_, _ = conn.ExecContext(ctx, `ROLLBACK`)
+		t.Fatalf("json tx DELETE RETURNING = (%q, %q, %d, %v), want (k1, alice, 10, nil)", gotID, gotName, gotScore, err)
+	}
+
+	// Roll back to savepoint: k1 restored, k2 score back to 20.
+	if _, err := conn.ExecContext(ctx, `ROLLBACK TO SAVEPOINT s1`); err != nil {
+		_, _ = conn.ExecContext(ctx, `ROLLBACK`)
+		t.Fatalf("ROLLBACK TO SAVEPOINT s1: %v", err)
+	}
+	if err := conn.QueryRowContext(ctx, `SELECT score FROM tx_json_ret WHERE _id = 'k2'`).Scan(&gotScore); err != nil || gotScore != 20 {
+		_, _ = conn.ExecContext(ctx, `ROLLBACK`)
+		t.Fatalf("after sp rollback k2 score = (%d, %v), want (20, nil)", gotScore, err)
+	}
+	var cnt int64
+	if err := conn.QueryRowContext(ctx, `SELECT COUNT(*) FROM tx_json_ret`).Scan(&cnt); err != nil || cnt != 2 {
+		_, _ = conn.ExecContext(ctx, `ROLLBACK`)
+		t.Fatalf("after sp rollback count = (%d, %v), want (2, nil)", cnt, err)
+	}
+	if _, err := conn.ExecContext(ctx, `COMMIT`); err != nil {
+		t.Fatalf("COMMIT: %v", err)
+	}
+
+	// Full ROLLBACK test on JSON collection
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatalf("BeginTx rollback test: %v", err)
+	}
+	if err := tx.QueryRowContext(ctx,
+		`DELETE FROM tx_json_ret WHERE _id = 'k2' RETURNING _id`,
+	).Scan(&gotID); err != nil || gotID != "k2" {
+		_ = tx.Rollback()
+		t.Fatalf("tx DELETE RETURNING before rollback: %q %v", gotID, err)
+	}
+	if err := tx.Rollback(); err != nil {
+		t.Fatalf("tx.Rollback: %v", err)
+	}
+	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM tx_json_ret`).Scan(&cnt); err != nil || cnt != 2 {
+		t.Fatalf("count after full rollback = (%d, %v), want (2, nil)", cnt, err)
+	}
+}
+
+func TestDMLReturningInTx_MemoryBudgetAtomic(t *testing.T) {
+	db, cleanup := openNativeReturningTestDB(t, tdbsql.WithMaxMemoryBytes(256))
+	defer cleanup()
+	ctx := context.Background()
+
+	if _, err := db.ExecContext(ctx, `CREATE TABLE tx_mem_t (id BIGINT NOT NULL PRIMARY KEY, body TEXT NOT NULL) ENGINE = row`); err != nil {
+		t.Fatalf("CREATE TABLE tx_mem_t: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO tx_mem_t (id, body) VALUES (1, 'ok')`); err != nil {
+		t.Fatalf("seed insert: %v", err)
+	}
+	big := string(bytes.Repeat([]byte("z"), 1024))
+	if _, err := db.ExecContext(ctx, `INSERT INTO tx_mem_t (id, body) VALUES (9, $1)`, big); err != nil {
+		t.Fatalf("seed big row insert: %v", err)
+	}
+
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatalf("BeginTx: %v", err)
+	}
+	if _, err := tx.QueryContext(ctx, `INSERT INTO tx_mem_t (id, body) VALUES (2, $1) RETURNING *`, big); !errors.Is(err, query.ErrMemoryLimitExceeded) {
+		_ = tx.Rollback()
+		t.Fatalf("tx INSERT RETURNING memory budget err = %v, want ErrMemoryLimitExceeded", err)
+	}
+	if _, err := tx.QueryContext(ctx, `UPDATE tx_mem_t SET body = $1 WHERE id = 1 RETURNING *`, big); !errors.Is(err, query.ErrMemoryLimitExceeded) {
+		_ = tx.Rollback()
+		t.Fatalf("tx UPDATE RETURNING memory budget err = %v, want ErrMemoryLimitExceeded", err)
+	}
+	if _, err := tx.QueryContext(ctx, `DELETE FROM tx_mem_t WHERE id = 9 RETURNING *`); !errors.Is(err, query.ErrMemoryLimitExceeded) {
+		_ = tx.Rollback()
+		t.Fatalf("tx DELETE RETURNING memory budget err = %v, want ErrMemoryLimitExceeded", err)
+	}
+	// None of the failed statements should have mutated tx state.
+	var body string
+	if err := tx.QueryRowContext(ctx, `SELECT body FROM tx_mem_t WHERE id = 1`).Scan(&body); err != nil || body != "ok" {
+		_ = tx.Rollback()
+		t.Fatalf("tx state after budget failures: body=(%q, %v), want (ok, nil)", body, err)
+	}
+	var gotID int64
+	if err := tx.QueryRowContext(ctx, `SELECT id FROM tx_mem_t WHERE id = 9`).Scan(&gotID); err != nil || gotID != 9 {
+		_ = tx.Rollback()
+		t.Fatalf("tx row 9 after failed DELETE RETURNING = (%d, %v), want (9, nil)", gotID, err)
+	}
+	if err := tx.QueryRowContext(ctx, `SELECT id FROM tx_mem_t WHERE id = 2`).Scan(&gotID); !errors.Is(err, sql.ErrNoRows) {
+		_ = tx.Rollback()
+		t.Fatalf("tx row 2 after failed INSERT RETURNING = (%d, %v), want ErrNoRows", gotID, err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatalf("tx.Commit: %v", err)
+	}
 }

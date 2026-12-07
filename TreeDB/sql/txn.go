@@ -990,23 +990,11 @@ func (c *sqlConn) execDMLASTInTx(ctx context.Context, stmt Stmt, args []driver.N
 	if c.inReadOnlyTx {
 		return nil, ErrReadOnlyTransaction
 	}
-	switch s := stmt.(type) {
+	switch stmt.(type) {
 	case *CreateTableStmt, *DropTableStmt, *CreateIndexStmt,
 		*DropIndexStmt, *TruncateTableStmt, *AlterTableAddColumnStmt, *AlterTableStmt,
 		*CreateViewStmt, *DropViewStmt:
 		return nil, fmt.Errorf("%w: DDL statements are not permitted inside a transaction", ErrTransactionsUnsupported)
-	case *InsertStmt:
-		if len(s.Returning) > 0 {
-			return nil, fmt.Errorf("%w: DML RETURNING statements are not supported inside a transaction", ErrTransactionsUnsupported)
-		}
-	case *UpdateStmt:
-		if len(s.Returning) > 0 {
-			return nil, fmt.Errorf("%w: DML RETURNING statements are not supported inside a transaction", ErrTransactionsUnsupported)
-		}
-	case *DeleteStmt:
-		if len(s.Returning) > 0 {
-			return nil, fmt.Errorf("%w: DML RETURNING statements are not supported inside a transaction", ErrTransactionsUnsupported)
-		}
 	}
 	if expected := stmtNumParams(stmt); expected >= 0 && len(args) != expected {
 		return nil, fmt.Errorf("%w: expected %d statement arguments, got %d", ErrSyntax, expected, len(args))
@@ -1018,6 +1006,17 @@ func (c *sqlConn) execDMLASTInTx(ctx context.Context, stmt Stmt, args []driver.N
 
 	switch s := stmt.(type) {
 	case *InsertStmt:
+		if len(s.Returning) > 0 {
+			rows, err := c.execInsertReturningInTx(ctx, s, params)
+			if err != nil {
+				return nil, err
+			}
+			n, err := countAndCloseReturningRows(rows)
+			if err != nil {
+				return nil, err
+			}
+			return driver.RowsAffected(n), nil
+		}
 		if isReservedInternalCollection(s.Table) {
 			return nil, fmt.Errorf("treedb/sql: cannot INSERT into reserved collection %q", s.Table)
 		}
@@ -1027,22 +1026,9 @@ func (c *sqlConn) execDMLASTInTx(ctx context.Context, stmt Stmt, args []driver.N
 		selectColCount := -1
 		insStmt := s
 		if s.Select != nil {
-			if s.Select.Explain {
-				return nil, fmt.Errorf("%w: EXPLAIN is not allowed in INSERT INTO ... SELECT", ErrUnsupportedSQL)
-			}
-			var rows driver.Rows
-			var qErr error
-			if selectIsTableIndependent(s.Select) {
-				rows, qErr = execExtendedSelect(ctx, c.connector.mgr, s.Select, params, c.connector.cfg.queryOpts)
-			} else {
-				rows, qErr = c.execQueryASTInTx(ctx, s.Select, args)
-			}
-			if qErr != nil {
-				return nil, qErr
-			}
-			colCount, selRows, dErr := drainDriverRowsToQueryValues(rows)
-			if dErr != nil {
-				return nil, dErr
+			colCount, selRows, sErr := c.materializeSelectForInsertInTx(ctx, s.Select, params)
+			if sErr != nil {
+				return nil, sErr
 			}
 			selectColCount = colCount
 			copied := *s
@@ -1057,6 +1043,17 @@ func (c *sqlConn) execDMLASTInTx(ctx context.Context, stmt Stmt, args []driver.N
 		return driver.RowsAffected(n), nil
 
 	case *UpdateStmt:
+		if len(s.Returning) > 0 {
+			rows, err := c.execUpdateReturningInTx(ctx, s, params)
+			if err != nil {
+				return nil, err
+			}
+			n, err := countAndCloseReturningRows(rows)
+			if err != nil {
+				return nil, err
+			}
+			return driver.RowsAffected(n), nil
+		}
 		if isReservedInternalCollection(s.Table) {
 			return nil, fmt.Errorf("treedb/sql: cannot UPDATE reserved collection %q", s.Table)
 		}
@@ -1070,6 +1067,17 @@ func (c *sqlConn) execDMLASTInTx(ctx context.Context, stmt Stmt, args []driver.N
 		return driver.RowsAffected(n), nil
 
 	case *DeleteStmt:
+		if len(s.Returning) > 0 {
+			rows, err := c.execDeleteReturningInTx(ctx, s, params)
+			if err != nil {
+				return nil, err
+			}
+			n, err := countAndCloseReturningRows(rows)
+			if err != nil {
+				return nil, err
+			}
+			return driver.RowsAffected(n), nil
+		}
 		if isReservedInternalCollection(s.Table) {
 			return nil, fmt.Errorf("treedb/sql: cannot DELETE from reserved collection %q", s.Table)
 		}
@@ -1085,6 +1093,487 @@ func (c *sqlConn) execDMLASTInTx(ctx context.Context, stmt Stmt, args []driver.N
 	default:
 		return nil, fmt.Errorf("%w: Exec requires INSERT, UPDATE, DELETE, CREATE, or DROP", ErrSyntax)
 	}
+}
+
+func (c *sqlConn) materializeSelectForInsertInTx(
+	ctx context.Context,
+	sel *SelectStmt,
+	params []ParamValue,
+) (int, [][]query.Value, error) {
+	if sel.Explain {
+		return 0, nil, fmt.Errorf("%w: EXPLAIN is not allowed in INSERT INTO ... SELECT", ErrUnsupportedSQL)
+	}
+	var rows driver.Rows
+	var qErr error
+	if selectIsTableIndependent(sel) || isPureLiteralSelect(sel) {
+		rows, qErr = execExtendedSelect(ctx, c.connector.mgr, sel, params, c.connector.cfg.queryOpts)
+	} else if resolvesToVirtualCatalog(ctx, c.connector.mgr, sel.From.Name) && !sel.HasExtended &&
+		(sel.Join == nil || resolvesToVirtualCatalog(ctx, c.connector.mgr, sel.Join.Table)) && len(sel.ExtraJoins) == 0 {
+		rows, qErr = execExtendedSelect(ctx, c.connector.mgr, sel, params, c.connector.cfg.queryOpts)
+	} else if sel.HasExtended || sel.From.Name == "" {
+		return 0, nil, fmt.Errorf("%w: extended SELECT (CTEs, subqueries, window functions, outer joins) is not supported inside a transaction", ErrTransactionsUnsupported)
+	} else {
+		col, err := c.connector.mgr.OpenCollection(sel.From.Name)
+		if err != nil {
+			if errors.Is(err, collections.ErrCollectionNotFound) {
+				if _, isView, vErr := lookupView(ctx, c.connector.mgr, sel.From.Name); vErr == nil && isView {
+					return 0, nil, fmt.Errorf("%w: views are not supported inside a transaction", ErrTransactionsUnsupported)
+				}
+			}
+			return 0, nil, err
+		}
+		cs, res, err := executeSelectInTx(ctx, col, c.connector.mgr, c.activeTx, c.stagedTemplateJSON, sel, params, c.connector.cfg.queryOpts)
+		if err != nil {
+			return 0, nil, err
+		}
+		rows = newQueryRows(cs, res)
+	}
+	if qErr != nil {
+		return 0, nil, qErr
+	}
+	return drainDriverRowsToQueryValues(rows)
+}
+
+func (c *sqlConn) execInsertReturningInTx(
+	ctx context.Context,
+	stmt *InsertStmt,
+	params []ParamValue,
+) (driver.Rows, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if c.inReadOnlyTx {
+		return nil, ErrReadOnlyTransaction
+	}
+	if stmt.OnConflict != nil {
+		return nil, fmt.Errorf("%w: INSERT ... ON CONFLICT ... RETURNING is not supported", ErrUnsupportedSQL)
+	}
+	if err := validateReturningItems(stmt.Returning); err != nil {
+		return nil, err
+	}
+	if isReservedInternalCollection(stmt.Table) {
+		return nil, fmt.Errorf("treedb/sql: cannot INSERT into reserved collection %q", stmt.Table)
+	}
+	if err := c.acquireTxDDLReadLock(ctx); err != nil {
+		return nil, err
+	}
+	budget := newMemBudget(c.connector.cfg.queryOpts)
+	selectColCount := -1
+	effectiveStmt := stmt
+	if stmt.Select != nil {
+		colCount, selRows, err := c.materializeSelectForInsertInTx(ctx, stmt.Select, params)
+		if err != nil {
+			return nil, err
+		}
+		selectColCount = colCount
+		copied := *stmt
+		copied.Select = nil
+		copied.Rows = valuesToLiteralExprRows(selRows)
+		effectiveStmt = &copied
+	}
+	meta, err := c.activeTx.Meta(effectiveStmt.Table)
+	if err != nil {
+		return nil, err
+	}
+	col, err := c.connector.mgr.OpenCollection(effectiveStmt.Table)
+	if err != nil {
+		return nil, err
+	}
+	format := normalizeDocFormat(col.StorageLayoutSummary().DocumentFormat)
+	dbName := DatabaseNameFromContext(ctx)
+	if err := prevalidateReturningProjection(meta, effectiveStmt.Table, dbName, effectiveStmt.Returning, params); err != nil {
+		return nil, err
+	}
+
+	if len(effectiveStmt.Columns) == 0 {
+		schemaCols := DeclaredSchemaColumns(meta)
+		if len(schemaCols) == 0 {
+			return nil, fmt.Errorf("treedb/sql: positional INSERT INTO %q requires declared schema columns; specify an explicit column list", effectiveStmt.Table)
+		}
+		if selectColCount >= 0 && selectColCount > len(schemaCols) {
+			return nil, fmt.Errorf("treedb/sql: INSERT into %q has more expressions (%d) than target columns (%d)", effectiveStmt.Table, selectColCount, len(schemaCols))
+		}
+		for _, row := range effectiveStmt.Rows {
+			if len(row) > len(schemaCols) {
+				return nil, fmt.Errorf("treedb/sql: INSERT into %q has more expressions (%d) than target columns (%d)", effectiveStmt.Table, len(row), len(schemaCols))
+			}
+		}
+		copied := *effectiveStmt
+		copied.Columns = schemaCols
+		effectiveStmt = &copied
+	} else if selectColCount >= 0 && selectColCount != len(effectiveStmt.Columns) {
+		return nil, fmt.Errorf("%w: INSERT SELECT column count %d does not match target column count %d", ErrSyntax, selectColCount, len(effectiveStmt.Columns))
+	}
+
+	idColIdx, docColIdx, err := resolveInsertColumnLayout(meta, effectiveStmt)
+	if err != nil {
+		return nil, err
+	}
+	if len(effectiveStmt.Rows) == 0 {
+		emptyTbl := buildEmptyReturningMemTable(meta, effectiveStmt.Table, dbName)
+		emptyTbl.sessionLookup = SessionParamLookupFromContext(ctx)
+		return projectReturningMemTable(emptyTbl, effectiveStmt.Returning, params, budget)
+	}
+
+	if meta.Options.RowSchema != nil {
+		if docColIdx >= 0 {
+			return nil, fmt.Errorf("%w: raw %q document insert is not supported on strict row-schema table %q; insert declared columns instead", ErrUnsupportedSQL, effectiveStmt.Columns[docColIdx], effectiveStmt.Table)
+		}
+		ids, rowValues, err := prepareInsertRowSchema(ctx, c.connector.mgr, col, meta.Options.RowSchema, effectiveStmt, params, idColIdx)
+		if err != nil {
+			return nil, err
+		}
+		src, err := buildReturningMemTableFromRowSchema(effectiveStmt.Table, meta.Options.RowSchema, ids, rowValues, dbName, budget)
+		if err != nil {
+			return nil, err
+		}
+		src.sessionLookup = SessionParamLookupFromContext(ctx)
+		rows, err := projectReturningMemTable(src, effectiveStmt.Returning, params, budget)
+		if err != nil {
+			return nil, err
+		}
+		docs, rawJSONs, err := encodeRowSchemaValuesForTx(meta.Options.RowSchema, rowValues, format)
+		if err != nil {
+			return nil, err
+		}
+		if err := precheckTxInsertIDs(ctx, c.activeTx, effectiveStmt.Table, ids); err != nil {
+			return nil, err
+		}
+		for i := range ids {
+			if err := ctx.Err(); err != nil {
+				rollbackStagedTxInserts(c.activeTx, c.stagedTemplateJSON, effectiveStmt.Table, ids[:i])
+				return nil, err
+			}
+			if _, err := c.activeTx.Insert(effectiveStmt.Table, ids[i], docs[i]); err != nil {
+				rollbackStagedTxInserts(c.activeTx, c.stagedTemplateJSON, effectiveStmt.Table, ids[:i])
+				return nil, err
+			}
+			if format == collections.DocumentFormatTemplateV1 && len(rawJSONs) > i {
+				setStagedTemplateJSON(&c.stagedTemplateJSON, effectiveStmt.Table, ids[i], rawJSONs[i])
+			}
+		}
+		return rows, nil
+	}
+
+	ids, docs, err := prepareInsertDocs(effectiveStmt, params, format, idColIdx, docColIdx)
+	if err != nil {
+		return nil, err
+	}
+	for i := range ids {
+		if len(ids[i]) == 0 {
+			ids[i] = []byte(bson.NewObjectID().Hex())
+		}
+	}
+	rawFmt := format
+	if rawFmt == collections.DocumentFormatTemplateV1 {
+		rawFmt = collections.DocumentFormatJSON
+	}
+	src, err := buildReturningMemTableFromRawDocs(meta, effectiveStmt.Table, ids, docs, rawFmt, dbName, budget)
+	if err != nil {
+		return nil, err
+	}
+	src.sessionLookup = SessionParamLookupFromContext(ctx)
+	rows, err := projectReturningMemTable(src, effectiveStmt.Returning, params, budget)
+	if err != nil {
+		return nil, err
+	}
+
+	var rawJSONs [][]byte
+	if format == collections.DocumentFormatTemplateV1 {
+		rawJSONs = make([][]byte, len(docs))
+		for i, rawJSON := range docs {
+			rawJSONs[i] = rawJSON
+			var enc collections.TemplateV1Encoder
+			b, err := enc.EncodeDocumentJSON(rawJSON)
+			if err != nil {
+				return nil, err
+			}
+			docs[i] = b
+		}
+	}
+	if err := precheckTxInsertIDs(ctx, c.activeTx, effectiveStmt.Table, ids); err != nil {
+		return nil, err
+	}
+	for i := range ids {
+		if err := ctx.Err(); err != nil {
+			rollbackStagedTxInserts(c.activeTx, c.stagedTemplateJSON, effectiveStmt.Table, ids[:i])
+			return nil, err
+		}
+		if _, err := c.activeTx.Insert(effectiveStmt.Table, ids[i], docs[i]); err != nil {
+			rollbackStagedTxInserts(c.activeTx, c.stagedTemplateJSON, effectiveStmt.Table, ids[:i])
+			return nil, err
+		}
+		if format == collections.DocumentFormatTemplateV1 && len(rawJSONs) > i {
+			setStagedTemplateJSON(&c.stagedTemplateJSON, effectiveStmt.Table, ids[i], rawJSONs[i])
+		}
+	}
+	return rows, nil
+}
+
+func (c *sqlConn) execUpdateReturningInTx(
+	ctx context.Context,
+	stmt *UpdateStmt,
+	params []ParamValue,
+) (driver.Rows, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if c.inReadOnlyTx {
+		return nil, ErrReadOnlyTransaction
+	}
+	if err := validateReturningItems(stmt.Returning); err != nil {
+		return nil, err
+	}
+	if isReservedInternalCollection(stmt.Table) {
+		return nil, fmt.Errorf("treedb/sql: cannot UPDATE reserved collection %q", stmt.Table)
+	}
+	if err := c.acquireTxDDLReadLock(ctx); err != nil {
+		return nil, err
+	}
+	meta, err := c.activeTx.Meta(stmt.Table)
+	if err != nil {
+		return nil, err
+	}
+	col, err := c.connector.mgr.OpenCollection(stmt.Table)
+	if err != nil {
+		return nil, err
+	}
+	format := normalizeDocFormat(col.StorageLayoutSummary().DocumentFormat)
+	qOpts := c.connector.cfg.queryOpts
+	budget := newMemBudget(qOpts)
+	if err := prevalidateReturningProjection(meta, stmt.Table, DatabaseNameFromContext(ctx), stmt.Returning, params); err != nil {
+		return nil, err
+	}
+
+	ops, err := compileUpdateOps(stmt.Assignments, params, meta.Options.RowSchema)
+	if err != nil {
+		return nil, err
+	}
+
+	var ids [][]byte
+	if pointID, ok, err := extractPointIDPredicateForSchema(stmt.Where, params, meta.Options.RowSchema, stmt.Table, dmlImplicitAlias(stmt.Table)); err != nil {
+		return nil, err
+	} else if ok {
+		ids = [][]byte{pointID}
+	} else {
+		ids, err = resolveMatchingIDsInTx(ctx, col, c.connector.mgr, c.activeTx, c.stagedTemplateJSON, stmt.Table, stmt.Where, params, qOpts)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	type pendingTxUpdate struct {
+		id          []byte
+		original    []byte
+		replacement []byte
+		prevRawJSON []byte
+		hadPrevRaw  bool
+		newRawJSON  []byte
+		changed     bool
+	}
+	pending := make([]pendingTxUpdate, 0, len(ids))
+	matchedIDs := make([][]byte, 0, len(ids))
+	postDocs := make([][]byte, 0, len(ids))
+	for _, id := range ids {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		cur, found, err := c.activeTx.GetInto(stmt.Table, id, nil)
+		if err != nil {
+			return nil, err
+		}
+		if !found {
+			continue
+		}
+		stagedRaw, hasStagedRaw := lookupStagedTemplateJSON(c.stagedTemplateJSON, stmt.Table, id)
+		repl, patchedJSON, changed, err := patchDocBytesForTx(col, format, cur, stagedRaw, hasStagedRaw, ops)
+		if err != nil {
+			return nil, err
+		}
+		if err := budget.addBytes(int64(len(id)) + 24); err != nil {
+			return nil, err
+		}
+		postDoc := cur
+		if changed {
+			postDoc = repl
+		}
+		pending = append(pending, pendingTxUpdate{
+			id:          id,
+			original:    cur,
+			replacement: repl,
+			prevRawJSON: stagedRaw,
+			hadPrevRaw:  hasStagedRaw,
+			newRawJSON:  patchedJSON,
+			changed:     changed,
+		})
+		matchedIDs = append(matchedIDs, id)
+		postDocs = append(postDocs, postDoc)
+	}
+
+	// Build and project RETURNING rows BEFORE staging any tx mutations so
+	// memory-budget or runtime expression errors leave zero partial writes.
+	src, err := buildReturningMemTableFromStoredDocs(ctx, col, meta, stmt.Table, matchedIDs, postDocs, format, budget)
+	if err != nil {
+		return nil, err
+	}
+	rows, err := projectReturningMemTable(src, stmt.Returning, params, budget)
+	if err != nil {
+		return nil, err
+	}
+
+	rollbackUpdates := func(limit int) {
+		for j := limit - 1; j >= 0; j-- {
+			if pending[j].changed {
+				_, _ = c.activeTx.Replace(stmt.Table, pending[j].id, pending[j].original)
+				if format == collections.DocumentFormatTemplateV1 {
+					if pending[j].hadPrevRaw {
+						setStagedTemplateJSON(&c.stagedTemplateJSON, stmt.Table, pending[j].id, pending[j].prevRawJSON)
+					} else {
+						deleteStagedTemplateJSON(c.stagedTemplateJSON, stmt.Table, pending[j].id)
+					}
+				}
+			}
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	for i, pu := range pending {
+		if pu.changed {
+			if _, err := c.activeTx.Replace(stmt.Table, pu.id, pu.replacement); err != nil {
+				rollbackUpdates(i)
+				return nil, err
+			}
+			if format == collections.DocumentFormatTemplateV1 {
+				if len(pu.newRawJSON) > 0 {
+					setStagedTemplateJSON(&c.stagedTemplateJSON, stmt.Table, pu.id, pu.newRawJSON)
+				} else {
+					deleteStagedTemplateJSON(c.stagedTemplateJSON, stmt.Table, pu.id)
+				}
+			}
+		}
+	}
+	return rows, nil
+}
+
+func (c *sqlConn) execDeleteReturningInTx(
+	ctx context.Context,
+	stmt *DeleteStmt,
+	params []ParamValue,
+) (driver.Rows, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if c.inReadOnlyTx {
+		return nil, ErrReadOnlyTransaction
+	}
+	if err := validateReturningItems(stmt.Returning); err != nil {
+		return nil, err
+	}
+	if isReservedInternalCollection(stmt.Table) {
+		return nil, fmt.Errorf("treedb/sql: cannot DELETE from reserved collection %q", stmt.Table)
+	}
+	if err := c.acquireTxDDLReadLock(ctx); err != nil {
+		return nil, err
+	}
+	meta, err := c.activeTx.Meta(stmt.Table)
+	if err != nil {
+		return nil, err
+	}
+	col, err := c.connector.mgr.OpenCollection(stmt.Table)
+	if err != nil {
+		return nil, err
+	}
+	format := normalizeDocFormat(col.StorageLayoutSummary().DocumentFormat)
+	qOpts := c.connector.cfg.queryOpts
+	budget := newMemBudget(qOpts)
+	if err := prevalidateReturningProjection(meta, stmt.Table, DatabaseNameFromContext(ctx), stmt.Returning, params); err != nil {
+		return nil, err
+	}
+
+	var ids [][]byte
+	if pointID, ok, err := extractPointIDPredicateForSchema(stmt.Where, params, meta.Options.RowSchema, stmt.Table, dmlImplicitAlias(stmt.Table)); err != nil {
+		return nil, err
+	} else if ok {
+		ids = [][]byte{pointID}
+	} else {
+		ids, err = resolveMatchingIDsInTx(ctx, col, c.connector.mgr, c.activeTx, c.stagedTemplateJSON, stmt.Table, stmt.Where, params, qOpts)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	type pendingTxDelete struct {
+		id          []byte
+		original    []byte
+		prevRawJSON []byte
+		hadPrevRaw  bool
+		deleted     bool
+	}
+	pending := make([]pendingTxDelete, 0, len(ids))
+	matchedIDs := make([][]byte, 0, len(ids))
+	origDocs := make([][]byte, 0, len(ids))
+	for _, id := range ids {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		cur, found, err := c.activeTx.GetInto(stmt.Table, id, nil)
+		if err != nil {
+			return nil, err
+		}
+		if !found {
+			continue
+		}
+		if err := budget.addBytes(int64(len(id)) + 24); err != nil {
+			return nil, err
+		}
+		prevRaw, hadPrev := lookupStagedTemplateJSON(c.stagedTemplateJSON, stmt.Table, id)
+		pending = append(pending, pendingTxDelete{
+			id:          id,
+			original:    cur,
+			prevRawJSON: prevRaw,
+			hadPrevRaw:  hadPrev,
+		})
+		matchedIDs = append(matchedIDs, id)
+		origDocs = append(origDocs, cur)
+	}
+
+	// Build and project RETURNING rows BEFORE staging any deletes so
+	// memory-budget or runtime expression errors leave zero partial deletes.
+	src, err := buildReturningMemTableFromStoredDocs(ctx, col, meta, stmt.Table, matchedIDs, origDocs, format, budget)
+	if err != nil {
+		return nil, err
+	}
+	rows, err := projectReturningMemTable(src, stmt.Returning, params, budget)
+	if err != nil {
+		return nil, err
+	}
+
+	rollbackDeletes := func(limit int) {
+		for j := limit - 1; j >= 0; j-- {
+			if pending[j].deleted {
+				_, _ = c.activeTx.Insert(stmt.Table, pending[j].id, pending[j].original)
+				if pending[j].hadPrevRaw {
+					setStagedTemplateJSON(&c.stagedTemplateJSON, stmt.Table, pending[j].id, pending[j].prevRawJSON)
+				}
+			}
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	for i := range pending {
+		deleted, err := c.activeTx.Delete(stmt.Table, pending[i].id)
+		if err != nil {
+			rollbackDeletes(i)
+			return nil, err
+		}
+		if deleted {
+			pending[i].deleted = true
+			deleteStagedTemplateJSON(c.stagedTemplateJSON, stmt.Table, pending[i].id)
+		}
+	}
+	return rows, nil
 }
 
 func execInsertInTx(
@@ -1649,17 +2138,50 @@ func (c *sqlConn) execQueryASTInTx(ctx context.Context, stmt Stmt, args []driver
 	}
 	switch s := stmt.(type) {
 	case *InsertStmt:
-		if len(s.Returning) > 0 {
-			return nil, fmt.Errorf("%w: DML RETURNING statements are not supported inside a transaction", ErrTransactionsUnsupported)
+		if len(s.Returning) == 0 {
+			return nil, fmt.Errorf("%w: Query requires a SELECT, EXPLAIN SELECT, SHOW TABLES, or DML RETURNING statement", ErrSyntax)
 		}
+		if c.inReadOnlyTx {
+			return nil, ErrReadOnlyTransaction
+		}
+		if len(args) != s.NumParam {
+			return nil, fmt.Errorf("%w: expected %d query arguments, got %d", ErrSyntax, s.NumParam, len(args))
+		}
+		params, err := convertNamedValues(args)
+		if err != nil {
+			return nil, err
+		}
+		return c.execInsertReturningInTx(ctx, s, params)
 	case *UpdateStmt:
-		if len(s.Returning) > 0 {
-			return nil, fmt.Errorf("%w: DML RETURNING statements are not supported inside a transaction", ErrTransactionsUnsupported)
+		if len(s.Returning) == 0 {
+			return nil, fmt.Errorf("%w: Query requires a SELECT, EXPLAIN SELECT, SHOW TABLES, or DML RETURNING statement", ErrSyntax)
 		}
+		if c.inReadOnlyTx {
+			return nil, ErrReadOnlyTransaction
+		}
+		if len(args) != s.NumParam {
+			return nil, fmt.Errorf("%w: expected %d query arguments, got %d", ErrSyntax, s.NumParam, len(args))
+		}
+		params, err := convertNamedValues(args)
+		if err != nil {
+			return nil, err
+		}
+		return c.execUpdateReturningInTx(ctx, s, params)
 	case *DeleteStmt:
-		if len(s.Returning) > 0 {
-			return nil, fmt.Errorf("%w: DML RETURNING statements are not supported inside a transaction", ErrTransactionsUnsupported)
+		if len(s.Returning) == 0 {
+			return nil, fmt.Errorf("%w: Query requires a SELECT, EXPLAIN SELECT, SHOW TABLES, or DML RETURNING statement", ErrSyntax)
 		}
+		if c.inReadOnlyTx {
+			return nil, ErrReadOnlyTransaction
+		}
+		if len(args) != s.NumParam {
+			return nil, fmt.Errorf("%w: expected %d query arguments, got %d", ErrSyntax, s.NumParam, len(args))
+		}
+		params, err := convertNamedValues(args)
+		if err != nil {
+			return nil, err
+		}
+		return c.execDeleteReturningInTx(ctx, s, params)
 	}
 	sel, ok := stmt.(*SelectStmt)
 	if !ok {

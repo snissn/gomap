@@ -604,6 +604,58 @@ func buildReturningMemTableFromRawDocs(
 	dbName string,
 	budget *memBudget,
 ) (*memTable, error) {
+	return buildReturningMemTableFromDocs(context.Background(), nil, meta, tableName, ids, docs, docFmt, dbName, budget)
+}
+
+func buildReturningMemTableFromStoredDocs(
+	ctx context.Context,
+	col *collections.Collection,
+	meta collections.CollectionMeta,
+	tableName string,
+	ids [][]byte,
+	storedDocs [][]byte,
+	docFmt collections.DocumentFormat,
+	budget *memBudget,
+) (*memTable, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	dbName := DatabaseNameFromContext(ctx)
+	if len(ids) == 0 {
+		tbl := buildEmptyReturningMemTable(meta, tableName, dbName)
+		tbl.sessionLookup = SessionParamLookupFromContext(ctx)
+		return tbl, nil
+	}
+	tbl, err := buildReturningMemTableFromDocs(ctx, col, meta, tableName, ids, storedDocs, docFmt, dbName, budget)
+	if err != nil {
+		return nil, err
+	}
+	tbl.sessionLookup = SessionParamLookupFromContext(ctx)
+	return tbl, nil
+}
+
+func buildReturningMemTableFromDocs(
+	ctx context.Context,
+	col *collections.Collection,
+	meta collections.CollectionMeta,
+	tableName string,
+	ids [][]byte,
+	docs [][]byte,
+	docFmt collections.DocumentFormat,
+	dbName string,
+	budget *memBudget,
+) (*memTable, error) {
+	var mat *collections.StoredDocumentJSONMaterializer
+	if docFmt == collections.DocumentFormatTemplateV1 && col != nil {
+		var err error
+		mat, err = col.NewStoredDocumentJSONMaterializer()
+		if err != nil {
+			return nil, err
+		}
+		defer func() { _ = mat.Close() }()
+	}
+	var matBuf []byte
+
 	decodeJSONFields := func(raw []byte) map[string]query.Value {
 		if len(raw) == 0 {
 			return nil
@@ -645,6 +697,9 @@ func buildReturningMemTableFromRawDocs(
 	docPayloads := make([]query.Value, 0, len(ids))
 
 	for i, id := range ids {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		var raw []byte
 		if i < len(docs) {
 			raw = docs[i]
@@ -652,6 +707,21 @@ func buildReturningMemTableFromRawDocs(
 		var fields map[string]query.Value
 		var docVal query.Value
 		switch docFmt {
+		case collections.DocumentFormatTemplateV1:
+			if len(raw) > 0 && raw[0] != '{' && mat != nil {
+				var mErr error
+				matBuf, mErr = mat.MaterializeJSONInto(matBuf[:0], raw)
+				if mErr != nil {
+					return nil, mErr
+				}
+				raw = matBuf
+			}
+			fields = decodeJSONFields(raw)
+			if len(raw) > 0 {
+				docVal = query.BytesValue(append([]byte(nil), raw...))
+			} else {
+				docVal = query.NullValue()
+			}
 		case collections.DocumentFormatBSON:
 			var doc bson.D
 			if len(raw) > 0 && bson.Unmarshal(raw, &doc) == nil && len(doc) > 0 {
@@ -679,6 +749,11 @@ func buildReturningMemTableFromRawDocs(
 				docVal = query.BytesValue(append([]byte(nil), raw...))
 			} else {
 				docVal = query.NullValue()
+			}
+		}
+		if meta.Options.RowSchema != nil && len(fields) > 0 {
+			for k, v := range fields {
+				fields[k] = coerceRowSchemaQueryValue(meta.Options.RowSchema, k, v)
 			}
 		}
 		docBytes := int64(56) + int64(len(id)) + estimateValueBytes(docVal)
