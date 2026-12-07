@@ -1476,6 +1476,9 @@ func (v *CollectionReadView) fetchRemotePointRowUnresolved(
 			}
 			baseID := cur.u64()
 			if cur.err != nil {
+				if prefixLen < assetRef.Ref.Length {
+					return columnPhysicalVisibleRow{}, false, nil
+				}
 				return columnPhysicalVisibleRow{}, true, fmt.Errorf("collections: document row point fetch index generation=%d part_id=%d: %w", assetRef.Ref.Generation, assetRef.Ref.PartID, cur.err)
 			}
 			if header.RowCount > 0 && baseID > ^uint64(0)-uint64(header.RowCount-1) {
@@ -1492,6 +1495,16 @@ func (v *CollectionReadView) fetchRemotePointRowUnresolved(
 		entry = built
 		if hasCacheKey && dictCache != nil {
 			dictCache.storeRemoteRowHeader(cacheKey, built)
+		}
+	} else {
+		if err := validateColumnPhysicalAssetScanHeader(entry.header, assetRef.Ref, view.CollectionName, &view.Config); err != nil {
+			return columnPhysicalVisibleRow{}, true, fmt.Errorf("collections: document row point fetch header generation=%d part_id=%d: %w", assetRef.Ref.Generation, assetRef.Ref.PartID, err)
+		}
+		if assetRef.Reason != "" && entry.header.Operation != assetRef.Reason {
+			return columnPhysicalVisibleRow{}, true, fmt.Errorf("collections: document row point fetch operation=%q want %q", entry.header.Operation, assetRef.Reason)
+		}
+		if entry.header.ColumnCount != len(view.Config.Columns) {
+			return columnPhysicalVisibleRow{}, true, fmt.Errorf("collections: document row point fetch column_count=%d want %d", entry.header.ColumnCount, len(view.Config.Columns))
 		}
 	}
 

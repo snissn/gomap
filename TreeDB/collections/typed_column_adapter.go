@@ -11546,7 +11546,7 @@ var typedColumnPointReadScratchPool = sync.Pool{
 	},
 }
 
-func buildTypedColumnPointPartLayout(part *typedcolumn.ColumnPart, raw []byte, adapterCols []typedColumnAdapterColumn) (*typedColumnPointPartLayout, bool) {
+func buildTypedColumnPointPartLayout(image typedcolumn.ColumnPartImage, part *typedcolumn.ColumnPart, raw []byte, adapterCols []typedColumnAdapterColumn) (*typedColumnPointPartLayout, bool) {
 	if part == nil || len(raw) == 0 {
 		return nil, false
 	}
@@ -11581,12 +11581,30 @@ func buildTypedColumnPointPartLayout(part *typedcolumn.ColumnPart, raw []byte, a
 	}
 	copiedCols := make([]typedColumnAdapterColumn, len(adapterCols))
 	copy(copiedCols, adapterCols)
+	var (
+		dictSec typedcolumn.ColumnPartImageSection
+		hasDict bool
+	)
+	for _, sec := range image.Sections {
+		if sec.Kind == typedcolumn.ColumnPartImageSectionDictionaries {
+			dictSec = sec
+			hasDict = true
+			break
+		}
+	}
+	lowCardinality, err := typedcolumn.LowCardinalityColumnCardinalities(part.Columns)
+	if err != nil {
+		return nil, false
+	}
 	return &typedColumnPointPartLayout{
-		schemaVersion: part.Descriptor.SchemaVersion,
-		rowCount:      part.Descriptor.RowCount,
-		rawLen:        len(raw),
-		columns:       cols,
-		adapterCols:   copiedCols,
+		schemaVersion:  part.Descriptor.SchemaVersion,
+		rowCount:       part.Descriptor.RowCount,
+		rawLen:         len(raw),
+		columns:        cols,
+		adapterCols:    copiedCols,
+		dictSection:    dictSec,
+		hasDictSection: hasDict,
+		lowCardinality: lowCardinality,
 	}, true
 }
 
@@ -11927,7 +11945,7 @@ func typedColumnPartPointValuesFromBytesWithDictCache(
 				dictCache.markMetadataValidated(dictKey)
 			}
 		}
-		if built, ok := buildTypedColumnPointPartLayout(part, raw, columns); ok {
+		if built, ok := buildTypedColumnPointPartLayout(image, part, raw, columns); ok {
 			layout = built
 			if hasKey && dictCache != nil {
 				dictCache.storeLayout(dictKey, built)
