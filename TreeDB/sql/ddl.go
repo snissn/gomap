@@ -1994,6 +1994,9 @@ func inferCTASProjectionSchema(
 			if tableName != "" && tableName != alias {
 				sourceTypes[tableName+"."+col] = t
 			}
+			if tableName != "" && !strings.Contains(tableName, ".") {
+				sourceTypes["public."+tableName+"."+col] = t
+			}
 		}
 		if alias != "" {
 			if _, exists := sourceTypes[alias+"._id"]; !exists {
@@ -2003,6 +2006,11 @@ func inferCTASProjectionSchema(
 		if tableName != "" && tableName != alias {
 			if _, exists := sourceTypes[tableName+"._id"]; !exists {
 				sourceTypes[tableName+"._id"] = "TEXT"
+			}
+		}
+		if tableName != "" && !strings.Contains(tableName, ".") {
+			if _, exists := sourceTypes["public."+tableName+"._id"]; !exists {
+				sourceTypes["public."+tableName+"._id"] = "TEXT"
 			}
 		}
 	}
@@ -2202,12 +2210,14 @@ func inferCTASProjectionSchema(
 			uCol = sel.Unnest.Path
 		}
 		uType := ctasTypeMixed
-		if sourceTypes[ctasBSONSourceKey] != "" || sourceTypes[sel.Unnest.Path] == ctasTypeByteaArray {
+		if sourceTypes[ctasBSONSourceKey] != "" {
+			uType = ctasTypeByteaArray
+		} else if pt, ok := lookupCTASSourceType(sourceTypes, sel.Unnest.Path); ok && pt == ctasTypeByteaArray {
 			uType = ctasTypeByteaArray
 		} else if sel.Unnest.Path != "" {
 			parts := strings.Split(sel.Unnest.Path, ".")
 			for i := 1; i < len(parts); i++ {
-				if sourceTypes[strings.Join(parts[:i], ".")] == ctasTypeByteaArray {
+				if pt, ok := lookupCTASSourceType(sourceTypes, strings.Join(parts[:i], ".")); ok && pt == ctasTypeByteaArray {
 					uType = ctasTypeByteaArray
 					break
 				}
@@ -2254,6 +2264,18 @@ func inferCTASProjectionSchema(
 	return outCols, outTypes, nil
 }
 
+func lookupCTASSourceType(sourceTypes map[string]string, path string) (string, bool) {
+	if t, ok := sourceTypes[path]; ok {
+		return t, true
+	}
+	if len(path) > 7 && strings.EqualFold(path[:7], "public.") {
+		if t, ok := sourceTypes["public."+path[7:]]; ok {
+			return t, true
+		}
+	}
+	return "", false
+}
+
 func inferCTASExprType(
 	ctx context.Context,
 	mgr *collections.CollectionManager,
@@ -2270,7 +2292,7 @@ func inferCTASExprType(
 	switch n := e.(type) {
 	case *IdentExpr:
 		p := n.Path()
-		if t, ok := sourceTypes[p]; ok {
+		if t, ok := lookupCTASSourceType(sourceTypes, p); ok {
 			if t == "" {
 				if sourceTypes[ctasBSONSourceKey] != "" && p != "_id" {
 					return ctasTypeByteaArray
@@ -2287,7 +2309,7 @@ func inferCTASExprType(
 		// a derived table, CTE, or view.
 		for i := 1; i < len(n.Parts); i++ {
 			prefix := strings.Join(n.Parts[:i], ".")
-			if sourceTypes[prefix] == ctasTypeByteaArray {
+			if pt, ok := lookupCTASSourceType(sourceTypes, prefix); ok && pt == ctasTypeByteaArray {
 				return ctasTypeByteaArray
 			}
 		}

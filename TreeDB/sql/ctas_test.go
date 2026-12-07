@@ -1827,5 +1827,26 @@ func TestCreateTableAsSelect(t *testing.T) {
 		if _, err := db.Exec(`CREATE TABLE IF NOT EXISTS src AS SELECT SQRT(-1) AS n`); err != nil {
 			t.Fatalf("CTAS IF NOT EXISTS on existing table should skip SELECT: %v", err)
 		}
+
+		// 4826791746: public.-qualified source columns preserve BYTEA/BSON inference in WITH NO DATA.
+		if _, err := db.Exec(`CREATE TABLE public_bins (id BIGINT, raw BYTEA) ENGINE = row`); err != nil {
+			t.Fatalf("CREATE TABLE public_bins: %v", err)
+		}
+		if _, err := db.Exec(`INSERT INTO public_bins (id, raw) VALUES (1, '\xdeadbeef'::bytea)`); err != nil {
+			t.Fatalf("INSERT public_bins: %v", err)
+		}
+		if _, err := db.Exec(`CREATE TABLE public_bins_cp AS SELECT public.public_bins.raw AS r FROM public_bins WITH NO DATA`); err != nil {
+			t.Fatalf("CTAS public.public_bins.raw WITH NO DATA: %v", err)
+		}
+		if _, err := db.Exec(`INSERT INTO public_bins_cp SELECT public.public_bins.raw FROM public_bins`); err != nil {
+			t.Fatalf("INSERT public_bins_cp: %v", err)
+		}
+		var rawGot []byte
+		if err := db.QueryRow(`SELECT r FROM public_bins_cp`).Scan(&rawGot); err != nil {
+			t.Fatalf("SELECT public_bins_cp: %v", err)
+		}
+		if !bytes.Equal(rawGot, []byte{0xde, 0xad, 0xbe, 0xef}) {
+			t.Fatalf("public_bins_cp r = %x, want deadbeef", rawGot)
+		}
 	})
 }
