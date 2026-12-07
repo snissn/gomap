@@ -1928,7 +1928,16 @@ func inferCTASExprType(
 			return "DOUBLE"
 		case "LOWER", "UPPER", "CONCAT", "CONCAT_WS", "TRIM", "BTRIM", "LTRIM", "RTRIM", "SUBSTRING", "SUBSTR", "REPLACE", "LEFT", "RIGHT", "REPEAT", "REVERSE", "LPAD", "RPAD", "MD5", "CURRENT_DATABASE", "VERSION", "CURRENT_USER", "SESSION_USER", "CURRENT_SCHEMA", "PG_TYPEOF":
 			return "TEXT"
-		case "SUM", "MIN", "MAX", "ABS", "NULLIF":
+		case "ABS":
+			if len(n.Args) > 0 {
+				t := inferCTASExprType(ctx, mgr, n.Args[0], sourceTypes, params, cteSchemas, seenViews, errOut)
+				if t == "BIGINT" {
+					return "UBIGINT"
+				}
+				return t
+			}
+			return ""
+		case "SUM", "MIN", "MAX", "NULLIF":
 			if len(n.Args) > 0 {
 				return inferCTASExprType(ctx, mgr, n.Args[0], sourceTypes, params, cteSchemas, seenViews, errOut)
 			}

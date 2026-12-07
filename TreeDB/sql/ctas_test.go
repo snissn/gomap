@@ -726,4 +726,26 @@ func TestCreateTableAsSelect(t *testing.T) {
 			t.Fatalf("expected ErrUnsupportedSQL for cyclic view through scalar subquery, got %v", err)
 		}
 	})
+
+	t.Run("abs_min_int64_ctas_with_no_data", func(t *testing.T) {
+		if _, err := db.Exec(`CREATE TABLE abs_src (n BIGINT)`); err != nil {
+			t.Fatalf("CREATE TABLE abs_src: %v", err)
+		}
+		if _, err := db.Exec(`INSERT INTO abs_src (n) VALUES (-9223372036854775808), (-5)`); err != nil {
+			t.Fatalf("INSERT abs_src: %v", err)
+		}
+		if _, err := db.Exec(`CREATE TABLE abs_cp AS SELECT ABS(n) AS a FROM abs_src WITH NO DATA`); err != nil {
+			t.Fatalf("CTAS ABS(n) WITH NO DATA: %v", err)
+		}
+		if _, err := db.Exec(`INSERT INTO abs_cp SELECT ABS(n) FROM abs_src`); err != nil {
+			t.Fatalf("INSERT ABS(n) into abs_cp: %v", err)
+		}
+		var got string
+		if err := db.QueryRow(`SELECT a FROM abs_cp ORDER BY a DESC LIMIT 1`).Scan(&got); err != nil {
+			t.Fatalf("SELECT abs_cp: %v", err)
+		}
+		if got != "9223372036854775808" {
+			t.Fatalf("got %q, want 9223372036854775808", got)
+		}
+	})
 }
