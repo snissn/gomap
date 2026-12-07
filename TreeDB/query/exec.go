@@ -1406,7 +1406,8 @@ func (cp *CompiledPlan) execPrimaryKeyRangeCore(ctx context.Context, stats *Exec
 			return err
 		}
 		for pi := range cp.projectedFields {
-			if scratch.Projected[pi].Kind == collections.ProjectedScalarOther {
+			ps := &scratch.Projected[pi]
+			if ps.Kind == collections.ProjectedScalarOther {
 				m, err := ensureMat()
 				if err != nil {
 					return err
@@ -1417,7 +1418,7 @@ func (cp *CompiledPlan) execPrimaryKeyRangeCore(ctx context.Context, stats *Exec
 				}
 				scratch.Tuple[pi] = v
 			} else {
-				scratch.Tuple[pi] = ValueFromProjectedScalar(scratch.Projected[pi])
+				valueFromProjectedScalarInto(&scratch.Tuple[pi], ps)
 			}
 		}
 		return nil
@@ -1559,6 +1560,115 @@ func (cp *CompiledPlan) execPrimaryKeyRangeCore(ctx context.Context, stats *Exec
 		}
 
 		if emit != nil {
+			hasRLS := cp.rlsReadCheck != nil
+			hasResidual := spec.residualFilter && cp.filterExpr != nil
+			hasPreProject := len(cp.preProject) > 0
+			needMeta := hasRLS || hasResidual || hasPreProject || !allDirectSlots
+
+			// Ultra-fast direct-slot streaming path: no RLS, no residual filter,
+			// no pre/post expressions — project directly from RowFieldProjector
+			// into reusedVals in a single pass, skipping scratch.Tuple clear/copy,
+			// RowMeta construction, and RowArena resets.
+			if allDirectSlots && !needMeta && proj != nil && len(cp.projectedFields) > 0 {
+				var reusedVals []Value
+				if len(scratch.Tuple) >= numOutCols {
+					reusedVals = scratch.Tuple[:numOutCols]
+				} else {
+					reusedVals = make([]Value, numOutCols)
+				}
+				clear(reusedVals)
+				defer clear(reusedVals)
+
+				identitySlots := len(cp.projectedFields) == numOutCols
+				if identitySlots {
+					for ci := 0; ci < numOutCols; ci++ {
+						if directSlots[ci] != ci {
+							identitySlots = false
+							break
+						}
+					}
+				}
+				projected := scratch.Projected[:len(cp.projectedFields)]
+				var emitted int
+				var scanned int64
+				usedArena := false
+				_, err := cp.col.ScanBorrowedDocumentsRangeFuncContext(ctx, scanOpts, math.MaxInt, func(rec collections.BorrowedDocumentRecord) (bool, error) {
+					if scanned&1023 == 0 {
+						if err := ctx.Err(); err != nil {
+							return false, err
+						}
+					}
+					scanned++
+					if maxScan > 0 && scanned > maxScan {
+						return false, ErrScanLimitExceeded
+					}
+					stats.RowsExamined++
+					stats.PrimaryDocsRead++
+					if offsetRemaining > 0 {
+						offsetRemaining--
+						return true, nil
+					}
+					if _, err := proj.Extract(rec.Document, projected); err != nil {
+						return false, err
+					}
+					if identitySlots {
+						for ci := 0; ci < numOutCols; ci++ {
+							ps := &projected[ci]
+							if ps.Kind == collections.ProjectedScalarOther {
+								m, err := ensureMat()
+								if err != nil {
+									return false, err
+								}
+								v, err := extractStructuredFieldValue(docFmt, rec.Document, cp.projectedFields[ci], m, scratch, false)
+								if err != nil {
+									return false, err
+								}
+								reusedVals[ci] = v
+								usedArena = true
+							} else {
+								valueFromProjectedScalarInto(&reusedVals[ci], ps)
+							}
+						}
+					} else {
+						for ci := 0; ci < numOutCols; ci++ {
+							slot := directSlots[ci]
+							if slot < 0 {
+								reusedVals[ci] = Value{}
+								continue
+							}
+							ps := &projected[slot]
+							if ps.Kind == collections.ProjectedScalarOther {
+								m, err := ensureMat()
+								if err != nil {
+									return false, err
+								}
+								v, err := extractStructuredFieldValue(docFmt, rec.Document, cp.projectedFields[slot], m, scratch, false)
+								if err != nil {
+									return false, err
+								}
+								reusedVals[ci] = v
+								usedArena = true
+							} else {
+								valueFromProjectedScalarInto(&reusedVals[ci], ps)
+							}
+						}
+					}
+					if err := emit(reusedVals); err != nil {
+						return false, err
+					}
+					if usedArena {
+						scratch.RowArena.Reset()
+						usedArena = false
+					}
+					emitted++
+					if canEarlyStop && emitted >= limitTarget {
+						return false, nil
+					}
+					return true, nil
+				})
+				return nil, err
+			}
+
 			reusedVals := make([]Value, numOutCols)
 			var emitted int
 			var scanned int64
@@ -1578,11 +1688,10 @@ func (cp *CompiledPlan) execPrimaryKeyRangeCore(ctx context.Context, stats *Exec
 					return false, err
 				}
 				var meta RowMeta
-				needMeta := cp.rlsReadCheck != nil || (spec.residualFilter && cp.filterExpr != nil) || len(cp.preProject) > 0 || !allDirectSlots
 				if needMeta {
 					meta = cp.makeRowMeta(rec.ID, 0, false, rec.Document, mat)
 				}
-				if cp.rlsReadCheck != nil {
+				if hasRLS {
 					allowed, err := cp.checkRLSRow(rec.Document, docFmt, mat)
 					if err != nil {
 						return false, err
@@ -1592,7 +1701,7 @@ func (cp *CompiledPlan) execPrimaryKeyRangeCore(ctx context.Context, stats *Exec
 						return true, nil
 					}
 				}
-				if spec.residualFilter && cp.filterExpr != nil {
+				if hasResidual {
 					ok, err := cp.filterExpr.EvalBool(scratch.Tuple, meta, &scratch.RowArena, cp.opts.NullSemantics)
 					if err != nil {
 						return false, err

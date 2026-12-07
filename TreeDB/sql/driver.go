@@ -361,6 +361,13 @@ func (c *Connector) StreamSelectParams(
 		return nil, false, nil
 	}
 	defer c.releaseCollectionHandle(colHandle)
+	var pkFast preparedPKFastExec
+	if preparePKFastExec(col, sel, params, validateCols, &pkFast) {
+		handled, rerr := runPKFastExec(ctx, col, &pkFast, c.cfg.queryOpts.MaxScanDocs, emit)
+		if handled {
+			return pkFast.shape.outCols, true, rerr
+		}
+	}
 	qopts := c.cfg.queryOpts
 	qopts.OmitRowID = true
 	cs, err := compileSelectWithContext(ctx, col, c.mgr, sel, params, qopts, DatabaseNameFromContext(ctx))
@@ -1054,6 +1061,22 @@ func (c *sqlConn) execQueryAST(ctx context.Context, stmt Stmt, args []driver.Nam
 	}
 	qopts := c.connector.cfg.queryOpts
 	qopts.OmitRowID = true
+	if !sel.Explain && sel.Join == nil {
+		var pkFast preparedPKFastExec
+		if preparePKFastExec(col, sel, params, nil, &pkFast) {
+			sr := c.acquireStreamedRows(pkFast.shape.outCols, qopts.MaxMemoryBytes)
+			handled, rerr := runPKFastExec(ctx, col, &pkFast, qopts.MaxScanDocs, sr.appendFn)
+			if handled {
+				if rerr != nil {
+					_ = sr.Close()
+					return nil, rerr
+				}
+				sr.finalize()
+				return sr, nil
+			}
+			_ = sr.Close()
+		}
+	}
 	cs, err := compileSelectWithContext(ctx, col, c.connector.mgr, sel, params, qopts, DatabaseNameFromContext(ctx))
 	if err != nil {
 		return nil, err
@@ -1440,9 +1463,9 @@ type streamCell struct {
 }
 
 // streamedRows buffers rows directly from CompiledPlan.Stream into flat,
-// reusable pointer-free slabs (cells + strBuf + byteBuf), eliminating
-// []query.Row / QueryResult / ExplainPlan allocations and per-cell string and
-// []byte copies on Next().
+// reusable pointer-free slabs (cells + byteBuf) and a single-copy string slab
+// (strBuilder -> strSlab), eliminating []query.Row / QueryResult / ExplainPlan
+// allocations and redundant string copies.
 type streamedRows struct {
 	owner       *sqlConn
 	cols        []string
@@ -1451,8 +1474,10 @@ type streamedRows struct {
 	pos         int
 	closed      bool
 	maxMemBytes int64
+	usedBytes   int64
+	lastStrCap  int
 	cells       []streamCell
-	strBuf      []byte
+	strBuilder  strings.Builder
 	strSlab     string
 	byteBuf     []byte
 	appendFn    func([]query.Value) error
@@ -1491,8 +1516,9 @@ func (c *sqlConn) acquireStreamedRows(cols []string, maxMemBytes int64) *streame
 	r.pos = 0
 	r.closed = false
 	r.maxMemBytes = maxMemBytes
+	r.usedBytes = 0
 	r.cells = r.cells[:0]
-	r.strBuf = r.strBuf[:0]
+	r.strBuilder = strings.Builder{}
 	r.strSlab = ""
 	r.byteBuf = r.byteBuf[:0]
 	if r.appendFn == nil {
@@ -1501,90 +1527,140 @@ func (c *sqlConn) acquireStreamedRows(cols []string, maxMemBytes int64) *streame
 	return r
 }
 
-func (r *streamedRows) checkMemoryBudget(extraBytes int64) error {
-	used := int64(len(r.cells))*streamCellBytes + int64(len(r.strBuf)) + int64(len(r.byteBuf)) + extraBytes
-	if used > r.maxMemBytes {
-		return query.ErrMemoryLimitExceeded
+func (r *streamedRows) writeStrBytes(b []byte) int {
+	if r.strBuilder.Len() == 0 && r.lastStrCap > 0 {
+		grow := r.lastStrCap
+		if len(b) > grow {
+			grow = len(b)
+		}
+		if int64(grow) > r.maxMemBytes {
+			grow = int(r.maxMemBytes)
+		}
+		if grow > 0 {
+			r.strBuilder.Grow(grow)
+		}
 	}
-	return nil
+	off := r.strBuilder.Len()
+	_, _ = r.strBuilder.Write(b)
+	return off
 }
 
 func (r *streamedRows) appendRow(vals []query.Value) error {
-	rowExtra := int64(r.numCols) * streamCellBytes
-	for i := 0; i < r.numCols && i < len(vals); i++ {
-		if vals[i].Kind == query.KindString || vals[i].Kind == query.KindBytes {
-			rowExtra += int64(len(vals[i].Bytes))
+	nCols := r.numCols
+	used := r.usedBytes + int64(nCols)*streamCellBytes
+	if used > r.maxMemBytes {
+		return query.ErrMemoryLimitExceeded
+	}
+	base := len(r.cells)
+	need := base + nCols
+	if need > cap(r.cells) {
+		newCap := cap(r.cells) * 2
+		if newCap < need {
+			newCap = need
 		}
+		if newCap < 64*nCols {
+			newCap = 64 * nCols
+		}
+		grown := make([]streamCell, need, newCap)
+		copy(grown, r.cells)
+		r.cells = grown
+	} else {
+		r.cells = r.cells[:need]
 	}
-	if err := r.checkMemoryBudget(rowExtra); err != nil {
-		return err
-	}
-	for i := 0; i < r.numCols; i++ {
-		if i >= len(vals) {
-			r.cells = append(r.cells, streamCell{kind: query.KindNull})
+	rowCells := r.cells[base:need]
+	nVals := len(vals)
+	for i := 0; i < nCols; i++ {
+		if i >= nVals {
+			rowCells[i] = streamCell{kind: query.KindNull}
 			continue
 		}
-		v := vals[i]
+		v := &vals[i]
 		switch v.Kind {
 		case query.KindMissing, query.KindNull:
-			r.cells = append(r.cells, streamCell{kind: query.KindNull})
+			rowCells[i] = streamCell{kind: query.KindNull}
 		case query.KindBool:
 			var b int64
 			if v.Bool {
 				b = 1
 			}
-			r.cells = append(r.cells, streamCell{kind: query.KindBool, i64: b})
+			rowCells[i] = streamCell{kind: query.KindBool, i64: b}
 		case query.KindInt64:
-			r.cells = append(r.cells, streamCell{kind: query.KindInt64, i64: v.I64})
+			rowCells[i] = streamCell{kind: query.KindInt64, i64: v.I64}
 		case query.KindUint64:
 			if v.U64 <= math.MaxInt64 {
-				r.cells = append(r.cells, streamCell{kind: query.KindInt64, i64: int64(v.U64)})
+				rowCells[i] = streamCell{kind: query.KindInt64, i64: int64(v.U64)}
 			} else {
-				off := len(r.strBuf)
-				r.strBuf = strconv.AppendUint(r.strBuf, v.U64, 10)
-				r.cells = append(r.cells, streamCell{kind: query.KindString, i64: int64(off), size: len(r.strBuf) - off})
+				var numBuf [24]byte
+				s := strconv.AppendUint(numBuf[:0], v.U64, 10)
+				used += int64(len(s))
+				if used > r.maxMemBytes {
+					r.cells = r.cells[:base]
+					return query.ErrMemoryLimitExceeded
+				}
+				off := r.writeStrBytes(s)
+				rowCells[i] = streamCell{kind: query.KindString, i64: int64(off), size: len(s)}
 			}
 		case query.KindFloat64:
-			r.cells = append(r.cells, streamCell{kind: query.KindFloat64, i64: int64(math.Float64bits(v.F64))})
+			rowCells[i] = streamCell{kind: query.KindFloat64, i64: int64(math.Float64bits(v.F64))}
 		case query.KindString:
 			if len(v.Bytes) == 0 {
-				r.cells = append(r.cells, streamCell{kind: query.KindString})
+				rowCells[i] = streamCell{kind: query.KindString}
 			} else {
-				off := len(r.strBuf)
-				r.strBuf = append(r.strBuf, v.Bytes...)
-				r.cells = append(r.cells, streamCell{kind: query.KindString, i64: int64(off), size: len(v.Bytes)})
+				used += int64(len(v.Bytes))
+				if used > r.maxMemBytes {
+					r.cells = r.cells[:base]
+					return query.ErrMemoryLimitExceeded
+				}
+				off := r.writeStrBytes(v.Bytes)
+				rowCells[i] = streamCell{kind: query.KindString, i64: int64(off), size: len(v.Bytes)}
 			}
 		case query.KindBytes:
 			if len(v.Bytes) == 0 {
-				r.cells = append(r.cells, streamCell{kind: query.KindBytes})
+				rowCells[i] = streamCell{kind: query.KindBytes}
 			} else {
+				used += int64(len(v.Bytes))
+				if used > r.maxMemBytes {
+					r.cells = r.cells[:base]
+					return query.ErrMemoryLimitExceeded
+				}
 				off := len(r.byteBuf)
 				r.byteBuf = append(r.byteBuf, v.Bytes...)
-				r.cells = append(r.cells, streamCell{kind: query.KindBytes, i64: int64(off), size: len(v.Bytes)})
+				rowCells[i] = streamCell{kind: query.KindBytes, i64: int64(off), size: len(v.Bytes)}
 			}
 		case query.KindArray, query.KindObject:
-			b, err := json.Marshal(queryValueToJSONAny(v))
+			b, err := json.Marshal(queryValueToJSONAny(*v))
 			if err != nil {
+				r.cells = r.cells[:base]
 				return err
 			}
 			if len(b) == 0 {
-				r.cells = append(r.cells, streamCell{kind: query.KindString})
+				rowCells[i] = streamCell{kind: query.KindString}
 			} else {
-				off := len(r.strBuf)
-				r.strBuf = append(r.strBuf, b...)
-				r.cells = append(r.cells, streamCell{kind: query.KindString, i64: int64(off), size: len(b)})
+				used += int64(len(b))
+				if used > r.maxMemBytes {
+					r.cells = r.cells[:base]
+					return query.ErrMemoryLimitExceeded
+				}
+				off := r.writeStrBytes(b)
+				rowCells[i] = streamCell{kind: query.KindString, i64: int64(off), size: len(b)}
 			}
 		default:
-			r.cells = append(r.cells, streamCell{kind: query.KindNull})
+			rowCells[i] = streamCell{kind: query.KindNull}
 		}
 	}
+	r.usedBytes = used
 	r.numRows++
-	return r.checkMemoryBudget(0)
+	return nil
 }
 
 func (r *streamedRows) finalize() {
-	if len(r.strBuf) > 0 {
-		r.strSlab = string(r.strBuf)
+	if n := r.strBuilder.Len(); n > 0 {
+		r.strSlab = r.strBuilder.String()
+		r.strBuilder = strings.Builder{}
+		if n > maxRetainedStreamBytes {
+			n = maxRetainedStreamBytes
+		}
+		r.lastStrCap = n
 	}
 }
 
@@ -1598,18 +1674,15 @@ func (r *streamedRows) Close() error {
 	}
 	r.closed = true
 	r.cols = nil
+	r.strBuilder = strings.Builder{}
 	r.strSlab = ""
 	r.numRows = 0
 	r.pos = 0
+	r.usedBytes = 0
 	if cap(r.cells) > maxRetainedStreamCells {
 		r.cells = nil
 	} else {
 		r.cells = r.cells[:0]
-	}
-	if cap(r.strBuf) > maxRetainedStreamBytes {
-		r.strBuf = nil
-	} else {
-		r.strBuf = r.strBuf[:0]
 	}
 	if cap(r.byteBuf) > maxRetainedStreamBytes {
 		r.byteBuf = nil

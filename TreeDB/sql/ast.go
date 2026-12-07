@@ -120,6 +120,8 @@ type SelectStmt struct {
 	Locking     *SelectLockingClause
 	NumParam    int
 	HasExtended bool // true when CTEs, literal SELECT, subqueries, windows, or RIGHT/FULL joins are used
+
+	pkFast *pkSelectFastShape
 }
 
 func (*SelectStmt) stmtNode() {}

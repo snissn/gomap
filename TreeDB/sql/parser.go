@@ -172,7 +172,14 @@ func ParseUncached(sqlStr string) (Stmt, error) {
 		lex: NewLexer(sqlStr),
 	}
 	p.advance()
-	return p.parseStatement()
+	stmt, err := p.parseStatement()
+	if err != nil {
+		return nil, err
+	}
+	if sel, ok := stmt.(*SelectStmt); ok {
+		sel.pkFast = analyzePKFastShape(sel)
+	}
+	return stmt, nil
 }
 
 type parser struct {
