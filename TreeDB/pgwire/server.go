@@ -52,13 +52,14 @@ type backendKey struct {
 
 // Server implements a pure-Go PostgreSQL Wire Protocol v3 server backed by TreeDB/sql.
 type Server struct {
-	mgr      *collections.CollectionManager
-	db       *stdsql.DB
-	ownsDB   bool
-	cfg      Config
-	nextPID  atomic.Int32
-	baseCtx  context.Context
-	cancelFn context.CancelFunc
+	mgr       *collections.CollectionManager
+	connector *tdbsql.Connector
+	db        *stdsql.DB
+	ownsDB    bool
+	cfg       Config
+	nextPID   atomic.Int32
+	baseCtx   context.Context
+	cancelFn  context.CancelFunc
 
 	mu       sync.Mutex
 	ln       net.Listener
@@ -77,8 +78,11 @@ func New(mgr *collections.CollectionManager, cfg Config) *Server {
 	}
 	cfg.DefaultEngine = strings.ToLower(strings.TrimSpace(cfg.DefaultEngine))
 
-	var db *stdsql.DB
-	ownsDB := false
+	var (
+		db        *stdsql.DB
+		connector *tdbsql.Connector
+		ownsDB    bool
+	)
 	if cfg.DB != nil {
 		db = cfg.DB
 	} else if mgr != nil {
@@ -87,20 +91,22 @@ func New(mgr *collections.CollectionManager, cfg Config) *Server {
 			opts = append(opts, tdbsql.WithDefaultFormat(cfg.DefaultFormat))
 		}
 		opts = append(opts, cfg.SQLOptions...)
-		db = tdbsql.OpenDB(mgr, opts...)
+		connector = tdbsql.NewConnector(mgr, opts...)
+		db = stdsql.OpenDB(connector)
 		ownsDB = true
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
 	s := &Server{
-		mgr:      mgr,
-		db:       db,
-		ownsDB:   ownsDB,
-		cfg:      cfg,
-		baseCtx:  ctx,
-		cancelFn: cancel,
-		conns:    make(map[net.Conn]struct{}),
-		backends: make(map[backendKey]*connHandler),
+		mgr:       mgr,
+		connector: connector,
+		db:        db,
+		ownsDB:    ownsDB,
+		cfg:       cfg,
+		baseCtx:   ctx,
+		cancelFn:  cancel,
+		conns:     make(map[net.Conn]struct{}),
+		backends:  make(map[backendKey]*connHandler),
 	}
 	s.nextPID.Store(1000)
 	return s
@@ -1214,6 +1220,43 @@ func (c *connHandler) handleExecute(payload []byte) error {
 				return c.wc.writeCommandCompleteCount(ps.tag, 0)
 			}
 			return c.wc.writeCommandComplete(ps.tag)
+		}
+		// Direct streaming fast path for autocommit, non-suspended simple SELECTs:
+		// bypasses database/sql.Stmt/Rows wrapper mutexes, context.WithCancel
+		// goroutine registration, and driver.Value/Rows.Scan boxing.
+		if p.rows == nil && c.tx == nil && c.implicitTx == nil && maxRows == 0 && c.srv.connector != nil && len(p.cols) > 0 {
+			if sel, ok := ps.ast.(*tdbsql.SelectStmt); ok {
+				streamCtx := tdbsql.WithDatabaseName(ctx, c.databaseName())
+				var streamRows int64
+				var wireErr error
+				_, handled, err := c.srv.connector.StreamSelect(streamCtx, sel, p.args, func(cols []string, schema *collections.RowSchema) bool {
+					return c.validateStreamSelectCols(sel, cols, schema, p.cols)
+				}, func(vals []query.Value) error {
+					if werr := c.wc.writeQueryValueDataRow(vals, p.cols); werr != nil {
+						var encErr valueEncodeError
+						if !errors.As(werr, &encErr) {
+							wireErr = werr
+						}
+						return werr
+					}
+					streamRows++
+					return nil
+				})
+				if handled {
+					p.rowsSent += streamRows
+					p.completed = true
+					if wireErr != nil {
+						return wireErr
+					}
+					if err != nil {
+						return c.failExtended(err)
+					}
+					if ps.tagHasCount {
+						return c.wc.writeCommandCompleteCount(ps.tag, p.rowsSent)
+					}
+					return c.wc.writeCommandComplete(ps.tag)
+				}
+			}
 		}
 		if p.rows == nil {
 			// Use a portal-scoped context (not the per-Execute ctx) so rows remain
@@ -2575,6 +2618,73 @@ func (c *connHandler) resolveRowsCols(rows *stdsql.Rows, ast tdbsql.Stmt, format
 		cols[i] = colDesc{Name: name, OID: oid, Format: fmtCode}
 	}
 	return cols, nil
+}
+
+// validateStreamSelectCols verifies that the live query output names and
+// expression OIDs still match the prepared/bound portal column descriptors
+// before emitting any rows on the direct streaming fast path. On any mismatch,
+// returning false falls back to the standard path, which surfaces
+// "cached plan must not change result type".
+func (c *connHandler) validateStreamSelectCols(sel *tdbsql.SelectStmt, cols []string, schema *collections.RowSchema, cached []colDesc) bool {
+	if len(cols) != len(cached) {
+		return false
+	}
+	for i, name := range cols {
+		if cached[i].Name != name {
+			return false
+		}
+	}
+	// Fast zero-alloc check for simple single-table column projections (with or
+	// without output aliases, e.g. SELECT bucket AS b FROM t).
+	if schema != nil && sel.Join == nil && sel.Unnest == nil && len(sel.Select) == len(cached) {
+		allSimple := true
+		for i, item := range sel.Select {
+			if item.Star {
+				allSimple = false
+				break
+			}
+			id, ok := item.Expr.(*tdbsql.IdentExpr)
+			if !ok || len(id.Parts) == 0 {
+				allSimple = false
+				break
+			}
+			var colName string
+			if len(id.Parts) == 1 {
+				colName = id.Parts[0]
+			} else if len(id.Parts) == 2 && (id.Parts[0] == sel.From.Name || (sel.From.Alias != "" && id.Parts[0] == sel.From.Alias)) {
+				colName = id.Parts[1]
+			} else {
+				allSimple = false
+				break
+			}
+			found := false
+			for _, sc := range schema.Columns {
+				if sc.Name == colName {
+					if rowColTypeToOID(sc.Type) != cached[i].OID {
+						return false
+					}
+					found = true
+					break
+				}
+			}
+			if !found {
+				allSimple = false
+				break
+			}
+		}
+		if allSimple {
+			return true
+		}
+	}
+	liveAST := c.describeSelectAST(sel)
+	if len(liveAST) != len(cols) {
+		return false
+	}
+	liveCols := make([]colDesc, len(cols))
+	for i, name := range cols {
+		liveCols[i] = colDesc{Name: name, OID: liveAST[i].OID}
+	}
+	return colsMatchSignature(cached, liveCols)
 }
 
 func inferExprName(e tdbsql.Expr, idx int) string {

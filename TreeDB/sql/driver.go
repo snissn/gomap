@@ -163,6 +163,124 @@ func (c *Connector) ResetUpdateStats() {
 	c.statsMu.Unlock()
 }
 
+// StreamSelect executes a simple single-table SELECT directly against the
+// Connector's CollectionManager without database/sql.Stmt/Rows wrapper
+// overhead, streaming each row's typed query.Value slice directly into emit.
+// The slice passed to emit (and any borrowed Bytes inside its Values) is valid
+// only for the duration of the callback.
+//
+// Returns (cols, true, err) when handled directly, or (nil, false, nil) when
+// the statement requires the full database/sql driver path (e.g. EXPLAIN,
+// joins, views, CTEs, DISTINCT, post-filters, or mismatched column count).
+func (c *Connector) StreamSelect(
+	ctx context.Context,
+	sel *SelectStmt,
+	args []any,
+	validateCols func(cols []string, schema *collections.RowSchema) bool,
+	emit func(row []query.Value) error,
+) ([]string, bool, error) {
+	if c == nil || c.mgr == nil || sel == nil || emit == nil {
+		return nil, false, nil
+	}
+	if sel.Explain || sel.HasExtended || sel.Distinct || len(sel.With) > 0 ||
+		sel.From.Name == "" || sel.From.Subquery != nil ||
+		sel.Join != nil || len(sel.ExtraJoins) > 0 || sel.Unnest != nil {
+		return nil, false, nil
+	}
+	if sel.NumParam >= 0 && len(args) != sel.NumParam {
+		return nil, false, nil
+	}
+	params, err := convertAnyValues(args)
+	if err != nil {
+		return nil, false, nil
+	}
+	col, err := c.mgr.OpenCollection(sel.From.Name)
+	if err != nil {
+		return nil, false, nil
+	}
+	qopts := c.cfg.queryOpts
+	qopts.OmitRowID = true
+	cs, err := compileSelectWithDatabase(col, c.mgr, sel, params, qopts, DatabaseNameFromContext(ctx))
+	if err != nil {
+		return nil, false, nil
+	}
+	if cs.Explain || cs.PostDistinct || cs.PostLimit > 0 || cs.PostOffset > 0 ||
+		len(cs.JoinExtracts) > 0 || cs.DocColIdx >= 0 {
+		return nil, false, nil
+	}
+	for _, asText := range cs.AsTextCols {
+		if asText {
+			return nil, false, nil
+		}
+	}
+	if validateCols != nil && !validateCols(cs.Columns, col.Meta().Options.RowSchema) {
+		return nil, false, nil
+	}
+	if cs.LimitZero {
+		return cs.Columns, true, nil
+	}
+	if _, err := cs.Plan.Stream(ctx, emit); err != nil {
+		return cs.Columns, true, err
+	}
+	return cs.Columns, true, nil
+}
+
+func convertAnyValues(args []any) ([]ParamValue, error) {
+	if len(args) == 0 {
+		return nil, nil
+	}
+	params := make([]ParamValue, len(args))
+	for i, raw := range args {
+		switch v := raw.(type) {
+		case nil:
+			params[i] = ParamValue{Val: query.NullValue()}
+		case bool:
+			params[i] = ParamValue{Val: query.BoolValue(v)}
+		case int:
+			params[i] = ParamValue{Val: query.Int64Value(int64(v))}
+		case int8:
+			params[i] = ParamValue{Val: query.Int64Value(int64(v))}
+		case int16:
+			params[i] = ParamValue{Val: query.Int64Value(int64(v))}
+		case int32:
+			params[i] = ParamValue{Val: query.Int64Value(int64(v))}
+		case int64:
+			params[i] = ParamValue{Val: query.Int64Value(v)}
+		case uint:
+			if uint64(v) > math.MaxInt64 {
+				return nil, fmt.Errorf("treedb/sql: uint parameter %d overflows int64", v)
+			}
+			params[i] = ParamValue{Val: query.Int64Value(int64(v))}
+		case uint8:
+			params[i] = ParamValue{Val: query.Int64Value(int64(v))}
+		case uint16:
+			params[i] = ParamValue{Val: query.Int64Value(int64(v))}
+		case uint32:
+			params[i] = ParamValue{Val: query.Int64Value(int64(v))}
+		case uint64:
+			if v > math.MaxInt64 {
+				return nil, fmt.Errorf("treedb/sql: uint64 parameter %d overflows int64", v)
+			}
+			params[i] = ParamValue{Val: query.Int64Value(int64(v))}
+		case float32:
+			params[i] = ParamValue{Val: query.Float64Value(float64(v))}
+		case float64:
+			params[i] = ParamValue{Val: query.Float64Value(v)}
+		case string:
+			params[i] = ParamValue{Val: query.StringValue(v)}
+		case []byte:
+			params[i] = ParamValue{Val: query.BytesValue(v)}
+		case time.Time:
+			params[i] = ParamValue{Val: query.StringValue(v.Format(time.RFC3339Nano))}
+		case []float32:
+			params[i] = ParamValue{Vec: v, IsVec: true}
+		default:
+			return nil, fmt.Errorf("treedb/sql: unsupported parameter type %T", raw)
+		}
+	}
+	return params, nil
+}
+
 func (c *Connector) recordUpdateStats(s UpdateStats) {
 	c.statsMu.Lock()
 	c.updateStats.add(s)
@@ -690,7 +808,9 @@ func (c *sqlConn) execQueryAST(ctx context.Context, stmt Stmt, args []driver.Nam
 			return execExtendedSelect(ctx, c.connector.mgr, sel, params, c.connector.cfg.queryOpts)
 		}
 	}
-	cs, err := compileSelectWithDatabase(col, c.connector.mgr, sel, params, c.connector.cfg.queryOpts, DatabaseNameFromContext(ctx))
+	qopts := c.connector.cfg.queryOpts
+	qopts.OmitRowID = true
+	cs, err := compileSelectWithDatabase(col, c.connector.mgr, sel, params, qopts, DatabaseNameFromContext(ctx))
 	if err != nil {
 		return nil, err
 	}

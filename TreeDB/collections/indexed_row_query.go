@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"runtime"
 	"sort"
 	"strings"
@@ -643,7 +644,17 @@ func (c *Collection) queryNativeReadRowsWithIndexes(
 		return res, nil, err
 	}
 
-	docs := make([]resolvedPrimaryDoc, 0, winners.Len())
+	earlyStopDocs := 0
+	if req.Limit > 0 && compiledResidual == nil && len(req.OrderBy) == 0 && rlsCheck == nil {
+		if req.Offset >= 0 && req.Offset <= math.MaxInt-req.Limit {
+			earlyStopDocs = req.Offset + req.Limit
+		}
+	}
+	initDocCap := winners.Len()
+	if earlyStopDocs > 0 && earlyStopDocs < initDocCap {
+		initDocCap = earlyStopDocs
+	}
+	docs := make([]resolvedPrimaryDoc, 0, initDocCap)
 	ptrIndices := make([]int, 0)
 	typedMeta := nativeTypedMeta(r.meta)
 	for i, id := range winners.IDs {
@@ -661,6 +672,9 @@ func (c *Collection) queryNativeReadRowsWithIndexes(
 						rawDoc:        val,
 						reconstructed: true,
 					})
+					if earlyStopDocs > 0 && len(docs) >= earlyStopDocs {
+						break
+					}
 				}
 				continue
 			}
@@ -687,6 +701,9 @@ func (c *Collection) queryNativeReadRowsWithIndexes(
 			ptrIndices = append(ptrIndices, len(docs))
 		}
 		docs = append(docs, rec)
+		if earlyStopDocs > 0 && len(docs) >= earlyStopDocs {
+			break
+		}
 	}
 
 	// 3. Sort external ValuePtr reads by (FileID, Offset) for sequential
@@ -895,7 +912,17 @@ func (c *Collection) queryLegacySnapshotRowsWithIndexes(
 
 	// 2. Resolve primary B+Tree entries for winning IDs at the SAME snapshot.
 	primRootName := collectionPrimaryRootName(catalog.meta.Name)
-	docs := make([]resolvedPrimaryDoc, 0, winners.Len())
+	earlyStopDocs := 0
+	if req.Limit > 0 && compiledResidual == nil && len(req.OrderBy) == 0 && rlsCheck == nil {
+		if req.Offset >= 0 && req.Offset <= math.MaxInt-req.Limit {
+			earlyStopDocs = req.Offset + req.Limit
+		}
+	}
+	initDocCap := winners.Len()
+	if earlyStopDocs > 0 && earlyStopDocs < initDocCap {
+		initDocCap = earlyStopDocs
+	}
+	docs := make([]resolvedPrimaryDoc, 0, initDocCap)
 	ptrIndices := make([]int, 0)
 	for i, id := range winners.IDs {
 		if err := ctx.Err(); err != nil {
@@ -923,6 +950,9 @@ func (c *Collection) queryLegacySnapshotRowsWithIndexes(
 			ptrIndices = append(ptrIndices, len(docs))
 		}
 		docs = append(docs, rec)
+		if earlyStopDocs > 0 && len(docs) >= earlyStopDocs {
+			break
+		}
 	}
 
 	// 3. Sort external ValuePtr reads by (FileID, Offset).

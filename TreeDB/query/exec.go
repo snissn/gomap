@@ -34,6 +34,57 @@ func (cp *CompiledPlan) makeRowMeta(id []byte, score float64, hasScore bool, doc
 	}
 }
 
+// OutputColumns returns the compiled output column names in projection order.
+func (cp *CompiledPlan) OutputColumns() []string {
+	if cp == nil {
+		return nil
+	}
+	return cp.outputCols
+}
+
+// Stream executes the compiled physical plan and streams each output row's
+// typed Value slice directly into emit. The slice passed to emit (and any
+// borrowed Bytes inside its Values) is valid only for the duration of the
+// callback. For RoutePrimaryKeyRange and RouteIndexedRowScan direct-emit
+// shapes, Stream avoids materializing []Row, value slabs, and byte slabs.
+func (cp *CompiledPlan) Stream(ctx context.Context, emit func(vals []Value) error) (ExecutionStats, error) {
+	if cp == nil {
+		return ExecutionStats{}, fmt.Errorf("%w: compiled plan is nil", ErrUnsupportedPlan)
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return ExecutionStats{}, err
+	}
+	if !cp.col.RLSEnabled() && cp.opts.MaxResultBytes <= 0 && !cp.hasGroupBy && cp.plan.Lookup == nil && !cp.plan.Distinct && !cp.needsFullDoc {
+		switch cp.explain.Route {
+		case RoutePrimaryKeyRange:
+			if cp.pkRange != nil && (len(cp.plan.OrderBy) == 0 || cp.pkRange.orderSatisfied) {
+				stats := ExecutionStats{Route: RoutePrimaryKeyRange}
+				_, err := cp.execPrimaryKeyRangeCore(ctx, &stats, emit)
+				return stats, err
+			}
+		case RouteIndexedRowScan:
+			if cp.orderByMatchesPrimaryKeyAsc() {
+				stats := ExecutionStats{Route: RouteIndexedRowScan}
+				_, err := cp.execIndexedRowScanCore(ctx, &stats, emit)
+				return stats, err
+			}
+		}
+	}
+	res, err := cp.Execute(ctx)
+	if err != nil {
+		return ExecutionStats{}, err
+	}
+	for i := range res.Rows {
+		if err := emit(res.Rows[i].Values); err != nil {
+			return res.Stats, err
+		}
+	}
+	return res.Stats, nil
+}
+
 func (cp *CompiledPlan) Execute(ctx context.Context) (*QueryResult, error) {
 	if cp == nil {
 		return nil, fmt.Errorf("%w: compiled plan is nil", ErrUnsupportedPlan)
@@ -1278,6 +1329,10 @@ func (cp *CompiledPlan) execLateMaterializedTopN(ctx context.Context, stats *Exe
 // --- Route 5b: Primary Key (_id) Bounded Range Scan ---
 
 func (cp *CompiledPlan) execPrimaryKeyRange(ctx context.Context, stats *ExecutionStats) ([]Row, error) {
+	return cp.execPrimaryKeyRangeCore(ctx, stats, nil)
+}
+
+func (cp *CompiledPlan) execPrimaryKeyRangeCore(ctx context.Context, stats *ExecutionStats, emit func(vals []Value) error) ([]Row, error) {
 	spec := cp.pkRange
 	if spec == nil {
 		return cp.execParallelProjectedScan(ctx, stats)
@@ -1498,6 +1553,93 @@ func (cp *CompiledPlan) execPrimaryKeyRange(ctx context.Context, stats *Executio
 			}
 		}
 
+		if emit != nil {
+			reusedVals := make([]Value, numOutCols)
+			var emitted int
+			var scanned int64
+			_, err := cp.col.ScanBorrowedDocumentsRangeFuncContext(ctx, scanOpts, math.MaxInt, func(rec collections.BorrowedDocumentRecord) (bool, error) {
+				if scanned&1023 == 0 {
+					if err := ctx.Err(); err != nil {
+						return false, err
+					}
+				}
+				scanned++
+				if maxScan > 0 && scanned > maxScan {
+					return false, ErrScanLimitExceeded
+				}
+				stats.RowsExamined++
+				stats.PrimaryDocsRead++
+				if err := projectRecord(rec); err != nil {
+					return false, err
+				}
+				var meta RowMeta
+				needMeta := cp.rlsReadCheck != nil || (spec.residualFilter && cp.filterExpr != nil) || len(cp.preProject) > 0 || !allDirectSlots
+				if needMeta {
+					meta = cp.makeRowMeta(rec.ID, 0, false, rec.Document, mat)
+				}
+				if cp.rlsReadCheck != nil {
+					allowed, err := cp.checkRLSRow(rec.Document, docFmt, mat)
+					if err != nil {
+						return false, err
+					}
+					if !allowed {
+						scratch.RowArena.Reset()
+						return true, nil
+					}
+				}
+				if spec.residualFilter && cp.filterExpr != nil {
+					ok, err := cp.filterExpr.EvalBool(scratch.Tuple, meta, &scratch.RowArena, cp.opts.NullSemantics)
+					if err != nil {
+						return false, err
+					}
+					if !ok {
+						scratch.RowArena.Reset()
+						return true, nil
+					}
+				}
+				if offsetRemaining > 0 {
+					offsetRemaining--
+					scratch.RowArena.Reset()
+					return true, nil
+				}
+				for _, pp := range cp.preProject {
+					v, err := pp.expr.Eval(scratch.Tuple, meta, &scratch.RowArena, cp.opts.NullSemantics)
+					if err != nil {
+						return false, err
+					}
+					scratch.Tuple[pp.slotIdx] = v
+				}
+				if allDirectSlots {
+					for ci := 0; ci < numOutCols; ci++ {
+						slot := directSlots[ci]
+						if slot >= 0 {
+							reusedVals[ci] = scratch.Tuple[slot]
+						} else {
+							reusedVals[ci] = Value{}
+						}
+					}
+				} else {
+					for pi, pp := range cp.postProject {
+						v, err := pp.expr.Eval(scratch.Tuple, meta, &scratch.RowArena, cp.opts.NullSemantics)
+						if err != nil {
+							return false, err
+						}
+						reusedVals[pi] = v
+					}
+				}
+				if err := emit(reusedVals); err != nil {
+					return false, err
+				}
+				emitted++
+				scratch.RowArena.Reset()
+				if canEarlyStop && emitted >= limitTarget {
+					return false, nil
+				}
+				return true, nil
+			})
+			return nil, err
+		}
+
 		const (
 			valSlabRows   = 64
 			byteSlabChunk = 16 << 10
@@ -1639,8 +1781,12 @@ func (cp *CompiledPlan) execPrimaryKeyRange(ctx context.Context, stats *Executio
 			if maxMem > 0 && outMem > maxMem {
 				return false, ErrMemoryLimitExceeded
 			}
+			var rowID []byte
+			if !cp.opts.OmitRowID {
+				rowID = allocBytes(rec.ID)
+			}
 			rows = append(rows, Row{
-				ID:       allocBytes(rec.ID),
+				ID:       rowID,
 				Columns:  cp.outputCols,
 				Values:   vals,
 				Document: docCopy,
@@ -1752,13 +1898,65 @@ func (cp *CompiledPlan) execPrimaryKeyRange(ctx context.Context, stats *Executio
 
 // --- Route 5: Indexed Row Scan ---
 
+// orderByMatchesPrimaryKeyAsc reports whether cp.orderBy is either empty
+// or a single ascending sort on the resolved physical _id (outside
+// NullSemanticsMongo) or the collection's declared RowSchema PrimaryKey column
+// (when OrderedPrimaryKeyIDs is true and unshadowed by PreProject/PostProject
+// aliases). Because QueryRowsWithIndexes returns rows ordered by ascending _id
+// bytes, this order is already satisfied with zero in-memory sorting.
+func (cp *CompiledPlan) orderByMatchesPrimaryKeyAsc() bool {
+	if len(cp.orderBy) == 0 {
+		return true
+	}
+	if len(cp.orderBy) != 1 || cp.hasGroupBy {
+		return false
+	}
+	ob := cp.orderBy[0]
+	if ob.desc || ob.expr == nil || ob.expr.kind != ExprFieldRef || len(ob.expr.subPath) != 0 {
+		return false
+	}
+	if ob.expr.slotIdx == specialSlotID {
+		return cp.opts.NullSemantics != NullSemanticsMongo
+	}
+	if ob.expr.slotIdx < 0 || ob.expr.slotIdx >= len(cp.projectedFields) {
+		return false
+	}
+	for _, pp := range cp.preProject {
+		if pp.slotIdx == ob.expr.slotIdx {
+			return false
+		}
+	}
+	if ob.expr.slotIdx == cp.unnestAliasIdx || ob.expr.slotIdx == cp.unnestIndexIdx || ob.expr.slotIdx == cp.lookupAsIdx {
+		return false
+	}
+	if cp.col == nil {
+		return false
+	}
+	schema := cp.col.Meta().Options.RowSchema
+	if schema == nil || !schema.OrderedPrimaryKeyIDs {
+		return false
+	}
+	field := cp.projectedFields[ob.expr.slotIdx]
+	for _, col := range schema.Columns {
+		if col.PrimaryKey && col.Name == field {
+			return true
+		}
+	}
+	return false
+}
+
 func (cp *CompiledPlan) execIndexedRowScan(ctx context.Context, stats *ExecutionStats) ([]Row, error) {
+	return cp.execIndexedRowScanCore(ctx, stats, nil)
+}
+
+func (cp *CompiledPlan) execIndexedRowScanCore(ctx context.Context, stats *ExecutionStats, emit func(vals []Value) error) ([]Row, error) {
+	orderSatisfiedByID := cp.orderByMatchesPrimaryKeyAsc()
 	req := collections.IndexedRowQueryRequest{
 		Predicates:    cp.indexPreds,
 		Combinator:    cp.indexCombinator,
 		ProjectFields: cp.projectedFields,
 	}
-	if !cp.indexResidual && !cp.hasGroupBy && cp.plan.Lookup == nil && !cp.plan.Distinct && len(cp.plan.OrderBy) == 0 && cp.plan.Limit > 0 {
+	if !cp.indexResidual && !cp.hasGroupBy && cp.plan.Lookup == nil && !cp.plan.Distinct && orderSatisfiedByID && cp.plan.Limit > 0 {
 		req.Offset = cp.plan.Offset
 		req.Limit = cp.plan.Limit
 	}
@@ -1875,6 +2073,227 @@ func (cp *CompiledPlan) execIndexedRowScan(ctx context.Context, stats *Execution
 
 	// Non-GroupBy (or Lookup) path.
 	pushedOffsetLimit := req.Limit > 0
+	if cp.plan.Lookup == nil && !cp.plan.Distinct && orderSatisfiedByID {
+		numOutCols := len(cp.postProject)
+		usePostProject := numOutCols > 0
+		if !usePostProject {
+			numOutCols = len(cp.outputCols)
+		}
+		var stackDirectSlots [16]int
+		var directSlots []int
+		allDirectSlots := true
+		if numOutCols <= len(stackDirectSlots) {
+			directSlots = stackDirectSlots[:numOutCols]
+		} else {
+			directSlots = make([]int, numOutCols)
+		}
+		if usePostProject {
+			for pi, pp := range cp.postProject {
+				ce := pp.expr
+				if ce != nil && ce.kind == ExprFieldRef && ce.slotIdx >= 0 && len(ce.subPath) == 0 {
+					directSlots[pi] = ce.slotIdx
+				} else {
+					allDirectSlots = false
+					break
+				}
+			}
+		} else {
+			for ci, colName := range cp.outputCols {
+				if idx, ok := cp.slotIndex[colName]; ok && idx < cp.totalRowSlots {
+					directSlots[ci] = idx
+				} else {
+					directSlots[ci] = -1
+				}
+			}
+		}
+		offsetRemaining := 0
+		limitTarget := 0
+		if !pushedOffsetLimit {
+			offsetRemaining = cp.plan.Offset
+			limitTarget = cp.plan.Limit
+		}
+
+		if emit != nil {
+			reusedVals := make([]Value, numOutCols)
+			var emitted int
+			for i, r := range res.Rows {
+				if i&1023 == 0 {
+					if err := ctx.Err(); err != nil {
+						return nil, err
+					}
+				}
+				if cp.opts.MaxScanDocs > 0 && int64(i+1) > cp.opts.MaxScanDocs {
+					return nil, ErrScanLimitExceeded
+				}
+				clear(scratch.Tuple)
+				if err := populateIndexedRow(r); err != nil {
+					return nil, err
+				}
+				meta := RowMeta{ID: r.ID}
+				if cp.indexResidual && cp.filterExpr != nil {
+					ok, err := cp.filterExpr.EvalBool(scratch.Tuple, meta, &scratch.RowArena, cp.opts.NullSemantics)
+					if err != nil {
+						return nil, err
+					}
+					if !ok {
+						scratch.RowArena.Reset()
+						continue
+					}
+				}
+				if offsetRemaining > 0 {
+					offsetRemaining--
+					scratch.RowArena.Reset()
+					continue
+				}
+				for _, pp := range cp.preProject {
+					v, err := pp.expr.Eval(scratch.Tuple, meta, &scratch.RowArena, cp.opts.NullSemantics)
+					if err != nil {
+						return nil, err
+					}
+					scratch.Tuple[pp.slotIdx] = v
+				}
+				if allDirectSlots {
+					for ci := 0; ci < numOutCols; ci++ {
+						slot := directSlots[ci]
+						if slot >= 0 {
+							reusedVals[ci] = scratch.Tuple[slot]
+						} else {
+							reusedVals[ci] = Value{}
+						}
+					}
+				} else {
+					for pi, pp := range cp.postProject {
+						v, err := pp.expr.Eval(scratch.Tuple, meta, &scratch.RowArena, cp.opts.NullSemantics)
+						if err != nil {
+							return nil, err
+						}
+						reusedVals[pi] = v
+					}
+				}
+				if err := emit(reusedVals); err != nil {
+					return nil, err
+				}
+				emitted++
+				scratch.RowArena.Reset()
+				if limitTarget > 0 && emitted >= limitTarget {
+					break
+				}
+			}
+			return nil, nil
+		}
+
+		// Direct slab-backed []Row materialization (zero stagedRow, zero double-clone, zero sort).
+		// Cap initial slab chunk to 256 rows so large result sets respect MaxMemoryBytes
+		// incrementally instead of pre-allocating an unbounded value slab up front.
+		initCap := len(res.Rows)
+		if limitTarget > 0 && limitTarget < initCap {
+			initCap = limitTarget
+		}
+		if initCap > 256 {
+			initCap = 256
+		}
+		var valSlab []Value
+		if numOutCols > 0 && initCap > 0 {
+			valSlab = make([]Value, initCap*numOutCols)
+		}
+		valSlabPos := 0
+		rows := make([]Row, 0, initCap)
+		var outMem int64
+		for i, r := range res.Rows {
+			if i&1023 == 0 {
+				if err := ctx.Err(); err != nil {
+					return nil, err
+				}
+			}
+			if cp.opts.MaxScanDocs > 0 && int64(i+1) > cp.opts.MaxScanDocs {
+				return nil, ErrScanLimitExceeded
+			}
+			clear(scratch.Tuple)
+			if err := populateIndexedRow(r); err != nil {
+				return nil, err
+			}
+			meta := RowMeta{ID: r.ID}
+			if cp.indexResidual && cp.filterExpr != nil {
+				ok, err := cp.filterExpr.EvalBool(scratch.Tuple, meta, &scratch.RowArena, cp.opts.NullSemantics)
+				if err != nil {
+					return nil, err
+				}
+				if !ok {
+					scratch.RowArena.Reset()
+					continue
+				}
+			}
+			if offsetRemaining > 0 {
+				offsetRemaining--
+				scratch.RowArena.Reset()
+				continue
+			}
+			for _, pp := range cp.preProject {
+				v, err := pp.expr.Eval(scratch.Tuple, meta, &scratch.RowArena, cp.opts.NullSemantics)
+				if err != nil {
+					return nil, err
+				}
+				scratch.Tuple[pp.slotIdx] = v
+			}
+			var vals []Value
+			if numOutCols > 0 {
+				if valSlabPos+numOutCols > len(valSlab) {
+					chunk := min(256, max(16, len(res.Rows)-i))
+					valSlab = make([]Value, chunk*numOutCols)
+					valSlabPos = 0
+				}
+				vals = valSlab[valSlabPos : valSlabPos+numOutCols : valSlabPos+numOutCols]
+				valSlabPos += numOutCols
+			}
+			rowBytes := int64(len(r.ID)) + int64(numOutCols)*valueElemSize
+			if allDirectSlots {
+				for ci := 0; ci < numOutCols; ci++ {
+					slot := directSlots[ci]
+					if slot >= 0 {
+						// r.Values from QueryRowsWithIndexes are already owned,
+						// except when ProjectedScalarOther or preProject wrote into scratch.RowArena.
+						v := scratch.Tuple[slot]
+						if len(cp.preProject) > 0 || v.Kind == KindArray || v.Kind == KindObject || (slot < len(r.Values) && r.Values[slot].Kind == collections.ProjectedScalarOther) {
+							v = CloneValueOwned(v)
+						}
+						vals[ci] = v
+						rowBytes += ValueApproxBytes(v)
+					}
+				}
+			} else {
+				for pi, pp := range cp.postProject {
+					v, err := pp.expr.Eval(scratch.Tuple, meta, &scratch.RowArena, cp.opts.NullSemantics)
+					if err != nil {
+						return nil, err
+					}
+					vals[pi] = CloneValueOwned(v)
+					rowBytes += ValueApproxBytes(vals[pi])
+				}
+			}
+			outMem += rowBytes
+			if maxMem > 0 && outMem > maxMem {
+				return nil, ErrMemoryLimitExceeded
+			}
+			var rowID []byte
+			if !cp.opts.OmitRowID {
+				rowID = r.ID
+			}
+			rows = append(rows, Row{
+				ID:      rowID,
+				Columns: cp.outputCols,
+				Values:  vals,
+			})
+			scratch.RowArena.Reset()
+			if limitTarget > 0 && len(rows) >= limitTarget {
+				break
+			}
+		}
+		if outMem > stats.MemoryBytesUsed {
+			stats.MemoryBytesUsed = outMem
+		}
+		return rows, nil
+	}
+
 	staged := make([]stagedRow, 0, len(res.Rows))
 	var stagedMem int64
 	for i, r := range res.Rows {
@@ -3005,8 +3424,12 @@ func (cp *CompiledPlan) finalizeStagedRowsSkipOrder(ctx context.Context, staged 
 			return nil, ErrMemoryLimitExceeded
 		}
 
+		var rowID []byte
+		if !cp.opts.OmitRowID {
+			rowID = r.id
+		}
 		rows = append(rows, Row{
-			ID:       r.id,
+			ID:       rowID,
 			Columns:  cp.outputCols,
 			Values:   vals,
 			Document: r.doc,

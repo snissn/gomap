@@ -38,11 +38,18 @@ type config struct {
 	reps         int
 	payloadBytes int
 	mixed        bool
+	multiEngine  bool
 }
 
 func main() {
 	cfg := parseFlags(os.Args[1:])
-	if err := runBenchmark(context.Background(), cfg, os.Stdout); err != nil {
+	var err error
+	if cfg.multiEngine {
+		err = runMultiEngineShowcase(context.Background(), cfg, os.Stdout)
+	} else {
+		err = runBenchmark(context.Background(), cfg, os.Stdout)
+	}
+	if err != nil {
 		fmt.Fprintf(os.Stderr, "native_sql_bench: %v\n", err)
 		os.Exit(1)
 	}
@@ -58,6 +65,7 @@ func parseFlags(args []string) config {
 	fs.IntVar(&cfg.reps, "reps", 3, "number of benchmark repetitions")
 	fs.IntVar(&cfg.payloadBytes, "payload-bytes", 128, "payload size in bytes (must be >= 9)")
 	fs.BoolVar(&cfg.mixed, "mixed", true, "include 4-client mixed_rw (3R+1W) workload")
+	fs.BoolVar(&cfg.multiEngine, "multi-engine", false, "run ENGINE = hybrid (HTAP) + ENGINE = vector (ANN) SQL showcase")
 	_ = fs.Parse(args)
 	return cfg
 }
