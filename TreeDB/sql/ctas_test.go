@@ -1235,4 +1235,27 @@ func TestCreateTableAsSelect(t *testing.T) {
 			t.Fatalf("nested_path_cp v = %q, want \"hello\"", v)
 		}
 	})
+
+	t.Run("round23_typed_bytea_column_in_ctas_array_with_no_data", func(t *testing.T) {
+		if _, err := db.Exec(`CREATE TABLE bytea_col_src (raw BYTEA)`); err != nil {
+			t.Fatalf("CREATE TABLE bytea_col_src: %v", err)
+		}
+		if _, err := db.Exec(`INSERT INTO bytea_col_src (raw) VALUES ('\xdeadbeef'::bytea)`); err != nil {
+			t.Fatalf("INSERT bytea_col_src: %v", err)
+		}
+		if _, err := db.Exec(`CREATE TABLE bytea_arr_nodata_cp AS SELECT ARRAY[raw] AS a FROM bytea_col_src WITH NO DATA`); err != nil {
+			t.Fatalf("CTAS ARRAY[raw] WITH NO DATA: %v", err)
+		}
+		if _, err := db.Exec(`INSERT INTO bytea_arr_nodata_cp SELECT ARRAY[raw] FROM bytea_col_src`); err != nil {
+			t.Fatalf("INSERT ARRAY[raw]: %v", err)
+		}
+		var got any
+		if err := db.QueryRow(`SELECT a[1] FROM bytea_arr_nodata_cp`).Scan(&got); err != nil {
+			t.Fatalf("SELECT a[1] FROM bytea_arr_nodata_cp: %v", err)
+		}
+		gotBytes, ok := got.([]byte)
+		if !ok || !bytes.Equal(gotBytes, []byte{0xde, 0xad, 0xbe, 0xef}) {
+			t.Fatalf("a[1] = %T(%v), want []byte(deadbeef)", got, got)
+		}
+	})
 }

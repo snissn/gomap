@@ -1202,7 +1202,7 @@ func execCreateTableAsSelect(
 	createStmt.AsSelect = nil
 	createStmt.WithNoData = false
 	createStmt.Columns = colDefs
-	hasBytes, needsBSON, hasLargeUint64 := ctasInspectBSONRequirements(colDefs, rows, stmt.AsSelect)
+	hasBytes, needsBSON, hasLargeUint64 := ctasInspectBSONRequirements(colDefs, projTypes, rows, stmt.AsSelect)
 	explicitDocFmt := ""
 	for _, opt := range createStmt.Options {
 		if opt.Key == "document_format" && !opt.IsList {
@@ -1292,10 +1292,16 @@ func execCreateTableAsSelect(
 	return n, nil
 }
 
-func ctasInspectBSONRequirements(colDefs []ColumnDef, rows [][]query.Value, sel *SelectStmt) (hasBytes bool, needsBSON bool, hasLargeUint64 bool) {
+func ctasInspectBSONRequirements(colDefs []ColumnDef, projTypes []string, rows [][]query.Value, sel *SelectStmt) (hasBytes bool, needsBSON bool, hasLargeUint64 bool) {
 	for _, c := range colDefs {
 		if strings.EqualFold(c.TypeName, "BYTEA") {
 			hasBytes = true
+		}
+	}
+	for _, pt := range projTypes {
+		if pt == ctasTypeByteaArray {
+			hasBytes = true
+			needsBSON = true
 		}
 	}
 	if sel != nil {
@@ -1423,6 +1429,7 @@ func inferCTASColumns(cols []string, projTypes []string, rows [][]query.Value, t
 const maxExactFloat64Int64 int64 = 1 << 53
 const maxExactFloat64Uint64 uint64 = 1 << 53
 const ctasTypeMixed = "__MIXED__"
+const ctasTypeByteaArray = "__BYTEA_ARRAY__"
 
 func inferCTASColumnType(rows [][]query.Value, colIdx int, colName string, fallbackType string) (string, bool) {
 	if colName == "_id" {
@@ -1496,6 +1503,9 @@ func inferCTASColumnType(rows [][]query.Value, colIdx int, colName string, fallb
 	if !hasNonNull {
 		if fallbackType == ctasTypeMixed {
 			return "TEXT", true
+		}
+		if fallbackType == ctasTypeByteaArray {
+			return "JSON", true
 		}
 		if fallbackType != "" {
 			return fallbackType, false
@@ -2067,6 +2077,13 @@ func inferCTASExprType(
 			return ""
 		}
 		if strings.HasSuffix(norm, "[]") {
+			base := norm
+			for strings.HasSuffix(base, "[]") {
+				base = strings.TrimSuffix(base, "[]")
+			}
+			if base == "BYTEA" {
+				return ctasTypeByteaArray
+			}
 			return "JSON"
 		}
 		switch {
@@ -2082,6 +2099,12 @@ func inferCTASExprType(
 			return "TEXT"
 		}
 	case *ArrayExpr:
+		for _, elem := range n.Elements {
+			et := inferCTASExprType(ctx, mgr, elem, sourceTypes, params, cteSchemas, seenViews, errOut)
+			if et == "BYTEA" || et == ctasTypeByteaArray {
+				return ctasTypeByteaArray
+			}
+		}
 		return "JSON"
 	case *SubscriptExpr:
 		return inferCTASSubscriptType(ctx, mgr, n, sourceTypes, params, cteSchemas, seenViews, errOut)
@@ -2316,20 +2339,28 @@ func inferCTASExprType(
 
 func unifyCTASBranchTypes(types []string) string {
 	unified := ""
+	hasMixed := false
 	for _, t := range types {
 		if t == "" {
 			continue
 		}
+		if t == ctasTypeByteaArray {
+			return ctasTypeByteaArray
+		}
 		if t == ctasTypeMixed {
-			return ctasTypeMixed
+			hasMixed = true
+			continue
 		}
 		if unified == "" {
 			unified = t
 			continue
 		}
 		if unified != t {
-			return ctasTypeMixed
+			hasMixed = true
 		}
+	}
+	if hasMixed {
+		return ctasTypeMixed
 	}
 	return unified
 }
