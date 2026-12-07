@@ -1377,6 +1377,17 @@ func (p *parser) parseComparison() (Expr, error) {
 			negated = true
 			p.advance()
 		}
+		if p.cur.Kind == TokDistinct {
+			p.advance()
+			if _, err := p.expect(TokFrom); err != nil {
+				return nil, err
+			}
+			right, err := p.parseAdditive()
+			if err != nil {
+				return nil, err
+			}
+			return lowerIsDistinctFromExpr(left, right, negated), nil
+		}
 		if _, err := p.expect(TokNull); err != nil {
 			return nil, err
 		}
@@ -1461,20 +1472,81 @@ func (p *parser) parsePostfixPredicate(left Expr, negated bool) (Expr, error) {
 	}
 }
 
+func lowerIsDistinctFromExpr(left, right Expr, negated bool) Expr {
+	if negated {
+		// left IS NOT DISTINCT FROM right:
+		// CASE WHEN left IS NULL THEN (right IS NULL)
+		//      WHEN right IS NULL THEN FALSE
+		//      ELSE (left = right) END
+		return &CaseExpr{
+			Whens: []CaseWhen{
+				{
+					Cond:   &UnaryExpr{Op: query.OpIsNull, Child: left},
+					Result: &UnaryExpr{Op: query.OpIsNull, Child: right},
+				},
+				{
+					Cond:   &UnaryExpr{Op: query.OpIsNull, Child: right},
+					Result: &LiteralExpr{Val: query.BoolValue(false)},
+				},
+			},
+			Else: &BinaryExpr{Op: query.OpEq, Left: left, Right: right},
+		}
+	}
+	// left IS DISTINCT FROM right:
+	// CASE WHEN left IS NULL THEN (right IS NOT NULL)
+	//      WHEN right IS NULL THEN TRUE
+	//      ELSE (left <> right) END
+	return &CaseExpr{
+		Whens: []CaseWhen{
+			{
+				Cond:   &UnaryExpr{Op: query.OpIsNull, Child: left},
+				Result: &UnaryExpr{Op: query.OpIsNotNull, Child: right},
+			},
+			{
+				Cond:   &UnaryExpr{Op: query.OpIsNull, Child: right},
+				Result: &LiteralExpr{Val: query.BoolValue(true)},
+			},
+		},
+		Else: &BinaryExpr{Op: query.OpNeq, Left: left, Right: right},
+	}
+}
+
+func lowerConcatOperatorExpr(left, right Expr) Expr {
+	// Standard SQL / PostgreSQL `||` propagates NULL (unlike CONCAT(a, b)).
+	return &CaseExpr{
+		Whens: []CaseWhen{
+			{
+				Cond: &BinaryExpr{
+					Op:    query.OpOr,
+					Left:  &UnaryExpr{Op: query.OpIsNull, Child: left},
+					Right: &UnaryExpr{Op: query.OpIsNull, Child: right},
+				},
+				Result: &LiteralExpr{Val: query.NullValue()},
+			},
+		},
+		Else: &FuncExpr{Name: "CONCAT", Args: []Expr{left, right}},
+	}
+}
+
 func (p *parser) parseAdditive() (Expr, error) {
 	left, err := p.parseMultiplicative()
 	if err != nil {
 		return nil, err
 	}
-	for p.cur.Kind == TokPlus || p.cur.Kind == TokMinus {
-		op := query.OpAdd
-		if p.cur.Kind == TokMinus {
-			op = query.OpSub
-		}
+	for p.cur.Kind == TokPlus || p.cur.Kind == TokMinus || p.cur.Kind == TokConcat {
+		kind := p.cur.Kind
 		p.advance()
 		right, err := p.parseMultiplicative()
 		if err != nil {
 			return nil, err
+		}
+		if kind == TokConcat {
+			left = lowerConcatOperatorExpr(left, right)
+			continue
+		}
+		op := query.OpAdd
+		if kind == TokMinus {
+			op = query.OpSub
 		}
 		left = &BinaryExpr{Op: op, Left: left, Right: right}
 	}

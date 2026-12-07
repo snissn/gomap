@@ -44,6 +44,7 @@ const (
 	TokArrow       // ->
 	TokDoubleArrow // ->>
 	TokDoubleColon // ::
+	TokConcat      // ||
 
 	// Keywords
 	TokSelect
@@ -339,6 +340,12 @@ func (l *Lexer) Next() Token {
 			return Token{Kind: TokDoubleColon, Raw: s[start:l.pos], Pos: start}
 		}
 		return Token{Kind: TokError, Raw: "unexpected character ':'", Pos: start}
+	case '|':
+		if l.pos < n && s[l.pos] == '|' {
+			l.pos++
+			return Token{Kind: TokConcat, Raw: s[start:l.pos], Pos: start}
+		}
+		return Token{Kind: TokError, Raw: "unexpected character '|'", Pos: start}
 	case '<':
 		if l.pos < n && s[l.pos] == '=' {
 			l.pos++
