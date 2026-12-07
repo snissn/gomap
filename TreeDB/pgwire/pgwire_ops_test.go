@@ -81,6 +81,12 @@ func TestPGWire_ExtendedPGOpsParamOIDPropagation(t *testing.T) {
 			params: [][]byte{[]byte("0.5")},
 			want:   "3",
 		},
+		{
+			name:   "wrapped_paren_select_bitwise_params",
+			sql:    `(SELECT $1 & $2 LIMIT 1) LIMIT 1`,
+			params: [][]byte{[]byte("6"), []byte("3")},
+			want:   "2",
+		},
 	}
 
 	for _, tc := range cases {
@@ -162,6 +168,45 @@ func TestPGWire_ExtendedPGOpsParamOIDPropagation(t *testing.T) {
 		row := parseDataRow(payload)
 		if len(row) != 1 || string(row[0]) != "1" {
 			t.Fatalf("got %q, want 1", string(row[0]))
+		}
+		expectMsg(t, c, respCommandComplete)
+		expectMsg(t, c, respReadyForQuery)
+	})
+
+	t.Run("parenthesized_select_star_row_schema_wrapper", func(t *testing.T) {
+		if res := c.simpleQuery(`CREATE TABLE t_wrap_star (n INT, m TEXT)`); res.err != nil {
+			t.Fatalf("create table: %v", res.err)
+		}
+		if res := c.simpleQuery(`INSERT INTO t_wrap_star (n, m) VALUES (7, 'ok')`); res.err != nil {
+			t.Fatalf("insert: %v", res.err)
+		}
+
+		c.writeParse("paren_star", `(SELECT * FROM t_wrap_star LIMIT 1) LIMIT 1`, nil)
+		c.writeBind("", "paren_star", nil, nil, nil)
+		c.writeDescribe('P', "")
+		c.writeExecute("", 0)
+		c.writeSync()
+
+		expectMsg(t, c, respParseComplete)
+		expectMsg(t, c, respBindComplete)
+		typ, payload, err := c.readMsg()
+		if err != nil || typ != respRowDescription {
+			t.Fatalf("expected RowDescription, got %q %v", typ, err)
+		}
+		cols := parseRowDescription(payload)
+		if len(cols) != 3 ||
+			cols[0].Name != "_id" || cols[0].OID != OIDText ||
+			cols[1].Name != "n" || cols[1].OID != OIDInt8 ||
+			cols[2].Name != "m" || cols[2].OID != OIDText {
+			t.Fatalf("wrapper star RowDescription got %+v, want [(_id, OIDText), (n, OIDInt8), (m, OIDText)]", cols)
+		}
+		typ, payload, err = c.readMsg()
+		if err != nil || typ != respDataRow {
+			t.Fatalf("expected DataRow, got %q %v (payload=%q)", typ, err, string(payload))
+		}
+		row := parseDataRow(payload)
+		if len(row) != 3 || string(row[1]) != "7" || string(row[2]) != "ok" {
+			t.Fatalf("got %q, want [<_id> 7 ok]", row)
 		}
 		expectMsg(t, c, respCommandComplete)
 		expectMsg(t, c, respReadyForQuery)

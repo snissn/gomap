@@ -2337,6 +2337,60 @@ func (c *connHandler) describeSelectAST(ast tdbsql.Stmt) []colDesc {
 }
 
 func (c *connHandler) describeSelectASTWithParams(ast tdbsql.Stmt, paramOIDs []uint32) []colDesc {
+	return c.describeSelectASTWithContext(ast, paramOIDs, false)
+}
+
+func (c *connHandler) describeExtendedStarCols(table string) ([]colDesc, bool) {
+	if c.srv.mgr == nil || table == "" {
+		return nil, false
+	}
+	col, err := c.srv.mgr.OpenCollection(table)
+	if err != nil {
+		return nil, false
+	}
+	meta := col.Meta()
+	if rs := meta.Options.RowSchema; rs != nil && len(rs.Columns) > 0 {
+		hasID := false
+		for _, sc := range rs.Columns {
+			if sc.Name == "_id" {
+				hasID = true
+				break
+			}
+		}
+		out := make([]colDesc, 0, len(rs.Columns)+1)
+		if !hasID {
+			out = append(out, colDesc{Name: "_id", OID: OIDText})
+		}
+		for _, sc := range rs.Columns {
+			oid := rowColTypeToOID(sc.Type)
+			if oid == 0 {
+				oid = OIDText
+			}
+			out = append(out, colDesc{Name: sc.Name, OID: oid})
+		}
+		return out, true
+	}
+	if layout, err := collections.ResolveTypedStorageLayout(meta); err == nil && layout.Enabled && len(layout.Fields) > 0 {
+		hasID := false
+		for _, f := range layout.Fields {
+			if f.Name == "_id" {
+				hasID = true
+				break
+			}
+		}
+		out := make([]colDesc, 0, len(layout.Fields)+1)
+		if !hasID {
+			out = append(out, colDesc{Name: "_id", OID: OIDText})
+		}
+		for _, f := range layout.Fields {
+			out = append(out, colDesc{Name: f.Name, OID: OIDText})
+		}
+		return out, true
+	}
+	return nil, false
+}
+
+func (c *connHandler) describeSelectASTWithContext(ast tdbsql.Stmt, paramOIDs []uint32, inExtended bool) []colDesc {
 	switch s := ast.(type) {
 	case *tdbsql.ShowTablesStmt:
 		return []colDesc{
@@ -2359,15 +2413,26 @@ func (c *connHandler) describeSelectASTWithParams(ast tdbsql.Stmt, paramOIDs []u
 		}
 		scope := c.buildSelectSchemaScope(s)
 		scope.paramOIDs = paramOIDs
+		extended := inExtended || s.HasExtended || len(s.With) > 0 || s.From.Subquery != nil
 		cols := make([]colDesc, 0, len(s.Select))
 		for i, item := range s.Select {
 			if item.Star {
 				if s.From.Subquery != nil {
-					cols = append(cols, c.describeSelectASTWithParams(s.From.Subquery, paramOIDs)...)
+					cols = append(cols, c.describeSelectASTWithContext(s.From.Subquery, paramOIDs, true)...)
 					continue
 				}
-				// TreeDB/sql always expands SELECT * into (_id, _doc), including for
-				// row-schema tables and joins (see TreeDB/sql/compiler.go).
+				if extended {
+					if starCols, ok := c.describeExtendedStarCols(s.From.Name); ok {
+						cols = append(cols, starCols...)
+						if s.Join != nil {
+							if jCols, ok := c.describeExtendedStarCols(s.Join.Table); ok {
+								cols = append(cols, jCols...)
+							}
+						}
+						continue
+					}
+				}
+				// TreeDB/sql expands native SELECT * into (_id, _doc).
 				cols = append(cols,
 					colDesc{Name: "_id", OID: OIDText},
 					colDesc{Name: "_doc", OID: OIDJSON},
@@ -2662,26 +2727,7 @@ func (c *connHandler) inferParamOIDs(ast tdbsql.Stmt) ([]uint32, error) {
 
 	switch s := ast.(type) {
 	case *tdbsql.SelectStmt:
-		scope := c.buildSelectParamSchemaScope(s)
-		for _, item := range s.Select {
-			if !item.Star {
-				collectExprParamOIDs(item.Expr, scope, oids)
-			}
-		}
-		collectExprParamOIDs(s.Where, scope, oids)
-		for _, ge := range s.GroupBy {
-			collectExprParamOIDs(ge, scope, oids)
-		}
-		collectExprParamOIDs(s.Having, scope, oids)
-		for _, ob := range s.OrderBy {
-			collectExprParamOIDs(ob.Expr, scope, oids)
-		}
-		if pe, ok := s.Limit.(*tdbsql.ParamExpr); ok && pe.Index >= 0 && pe.Index < len(oids) {
-			oids[pe.Index] = OIDInt8
-		}
-		if pe, ok := s.Offset.(*tdbsql.ParamExpr); ok && pe.Index >= 0 && pe.Index < len(oids) {
-			oids[pe.Index] = OIDInt8
-		}
+		c.collectSelectParamOIDs(s, oids)
 	case *tdbsql.DeleteStmt:
 		schemaOIDs := schemaParamOIDMap(c.lookupRowSchema(s.Table))
 		if schemaOIDs == nil {
@@ -2744,6 +2790,48 @@ func (c *connHandler) inferParamOIDs(ast tdbsql.Stmt) ([]uint32, error) {
 // overflow safety), parameter inference preserves numeric OIDs (OIDInt8 /
 // OIDFloat8) so text-encoded parameters like "43" in `WHERE n + 1 = $1`
 // decode as numbers rather than strings.
+func (c *connHandler) collectSelectParamOIDs(s *tdbsql.SelectStmt, oids []uint32) {
+	if s == nil {
+		return
+	}
+	for _, cte := range s.With {
+		if cte != nil && cte.Query != nil {
+			c.collectSelectParamOIDs(cte.Query, oids)
+		}
+	}
+	if s.From.Subquery != nil {
+		c.collectSelectParamOIDs(s.From.Subquery, oids)
+	}
+	if s.Join != nil && s.Join.Subquery != nil {
+		c.collectSelectParamOIDs(s.Join.Subquery, oids)
+	}
+	for _, ej := range s.ExtraJoins {
+		if ej != nil && ej.Subquery != nil {
+			c.collectSelectParamOIDs(ej.Subquery, oids)
+		}
+	}
+	scope := c.buildSelectParamSchemaScope(s)
+	for _, item := range s.Select {
+		if !item.Star {
+			collectExprParamOIDs(item.Expr, scope, oids)
+		}
+	}
+	collectExprParamOIDs(s.Where, scope, oids)
+	for _, ge := range s.GroupBy {
+		collectExprParamOIDs(ge, scope, oids)
+	}
+	collectExprParamOIDs(s.Having, scope, oids)
+	for _, ob := range s.OrderBy {
+		collectExprParamOIDs(ob.Expr, scope, oids)
+	}
+	if pe, ok := s.Limit.(*tdbsql.ParamExpr); ok && pe.Index >= 0 && pe.Index < len(oids) {
+		oids[pe.Index] = OIDInt8
+	}
+	if pe, ok := s.Offset.(*tdbsql.ParamExpr); ok && pe.Index >= 0 && pe.Index < len(oids) {
+		oids[pe.Index] = OIDInt8
+	}
+}
+
 func inferParamExprOID(e tdbsql.Expr, scope *selectSchemaScope) uint32 {
 	if e == nil {
 		return 0
