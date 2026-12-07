@@ -692,6 +692,36 @@ func (s *RaftMultiShardClusterSubmitter) PrepareShardTransaction(ctx context.Con
 		return ShardPrepareReceipt{}, err
 	}
 
+	// Phase-2 Raft replication encodes insert/replace entries as
+	// DocumentFormatBSON; reject writes targeting existing non-BSON collections
+	// at Phase 1 so Phase 2 cannot fail deterministically after commit decision.
+	if leader.Manager != nil {
+		checkedCols := make(map[string]struct{}, len(writes))
+		for _, w := range writes {
+			if w.Op == ClusterTxnWriteDelete {
+				continue
+			}
+			if _, seen := checkedCols[w.Collection]; seen {
+				continue
+			}
+			checkedCols[w.Collection] = struct{}{}
+			col, openErr := leader.Manager.OpenCollection(w.Collection)
+			if openErr != nil {
+				if errors.Is(openErr, collections.ErrCollectionNotFound) {
+					continue
+				}
+				return ShardPrepareReceipt{}, openErr
+			}
+			fmtKind := col.Meta().Options.DocumentFormat
+			if fmtKind == "" {
+				fmtKind = collections.DocumentFormatJSON
+			}
+			if fmtKind != collections.DocumentFormatBSON {
+				return ShardPrepareReceipt{}, fmt.Errorf("mongogateway: 2pc prepare does not support non-BSON collection %q (format %q)", w.Collection, fmtKind)
+			}
+		}
+	}
+
 	prepCatVer, err := leaderCatalogVersion(ctx, leader)
 	if err != nil {
 		return ShardPrepareReceipt{}, err
@@ -1143,6 +1173,9 @@ func (s *RaftMultiShardClusterSubmitter) OpenGroupChangeStream(ctx context.Conte
 	leader, term, err := g.ResolveLeader(ctx)
 	if err != nil {
 		return nil, ErrClusterTxnSteppedDown
+	}
+	if err := waitLeaderReadIndex(ctx, groupID, leader, term); err != nil {
+		return nil, err
 	}
 	if leader.Manager == nil {
 		return nil, fmt.Errorf("mongogateway: group %q leader has nil CollectionManager", groupID)

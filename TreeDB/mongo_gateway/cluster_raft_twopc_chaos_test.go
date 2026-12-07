@@ -1819,3 +1819,92 @@ func TestRaftMultiShard2PC_RestartAfterPartialPhase2AndCatalogAdvanceConverges(t
 		t.Fatalf("expected cv-2 committed after restart convergence, found=%v err=%v", found, err)
 	}
 }
+
+func TestRaftMultiShard2PC_PrepareRejectsNonBSONCollectionFormat(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), raftMultiShardChaosTimeout())
+	defer cancel()
+
+	groupA := openChaosRaftGroupCluster(t, "shard-a")
+	groupA.waitForLeader(t, ctx, "")
+
+	sub, err := NewRaftMultiShardClusterSubmitter(RaftMultiShardClusterSubmitterOptions{
+		Groups: []*RaftShardGroup{groupA.shardGroup},
+		Routes: map[string]string{"app.json_only": "shard-a"},
+	})
+	if err != nil {
+		t.Fatalf("NewRaftMultiShardClusterSubmitter: %v", err)
+	}
+	defer func() { _ = sub.Close() }()
+
+	leaderA, termA, err := groupA.shardGroup.ResolveLeader(ctx)
+	if err != nil {
+		t.Fatalf("ResolveLeader: %v", err)
+	}
+	if _, err := leaderA.Manager.CreateCollection(&collections.CollectionMeta{
+		Name:    "app.json_only",
+		Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatJSON},
+	}); err != nil {
+		t.Fatalf("CreateCollection(JSON): %v", err)
+	}
+
+	rawDoc, _ := bson.Marshal(bson.D{{Key: "_id", Value: "j1"}, {Key: "v", Value: int32(1)}})
+	docID, encodedDoc, err := prepareInsertDocument(rawDoc, collections.DocumentFormatBSON)
+	if err != nil {
+		t.Fatalf("prepareInsertDocument: %v", err)
+	}
+
+	if _, err := sub.PrepareShardTransaction(ctx, "txn-json-reject", "shard-a", termA, []ClusterTxnWrite{{
+		Collection: "app.json_only",
+		DocumentID: docID,
+		Document:   encodedDoc,
+		Op:         ClusterTxnWriteInsert,
+	}}); err == nil {
+		t.Fatal("expected PrepareShardTransaction to reject BSON write against DocumentFormatJSON collection")
+	}
+	if groupA.shardGroup.Participant.PreparedCount() != 0 || groupA.shardGroup.Participant.LockedKeyCount() != 0 {
+		t.Fatalf("rejected prepare must leave 0 prepared/locks, got %d/%d",
+			groupA.shardGroup.Participant.PreparedCount(), groupA.shardGroup.Participant.LockedKeyCount())
+	}
+}
+
+func TestRaftMultiShardChangeStream_OpenGroupChangeStreamWaitsForReadIndexBarrier(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), raftMultiShardChaosTimeout())
+	defer cancel()
+
+	groupA := openChaosRaftGroupCluster(t, "shard-a")
+	groupA.waitForLeader(t, ctx, "")
+
+	leaderA, _, err := groupA.shardGroup.ResolveLeader(ctx)
+	if err != nil {
+		t.Fatalf("ResolveLeader: %v", err)
+	}
+
+	var readIndexCalls atomic.Int32
+	origReadIndex := leaderA.ReadIndex
+	if origReadIndex == nil && leaderA.Provider != nil {
+		origReadIndex = leaderA.Provider.ReadIndex
+	}
+	leaderA.ReadIndex = func(c context.Context, barrier raftcluster.ReadIndexBarrier) (raftcluster.ReadIndexProof, error) {
+		readIndexCalls.Add(1)
+		return origReadIndex(c, barrier)
+	}
+
+	sub, err := NewRaftMultiShardClusterSubmitter(RaftMultiShardClusterSubmitterOptions{
+		Groups:         []*RaftShardGroup{groupA.shardGroup},
+		DatabaseGroups: map[string][]string{"app": {"shard-a"}},
+	})
+	if err != nil {
+		t.Fatalf("NewRaftMultiShardClusterSubmitter: %v", err)
+	}
+	defer func() { _ = sub.Close() }()
+
+	src, err := sub.OpenGroupChangeStream(ctx, "shard-a", "app", "", nil, "")
+	if err != nil {
+		t.Fatalf("OpenGroupChangeStream: %v", err)
+	}
+	_ = src.Close()
+
+	if readIndexCalls.Load() < 1 {
+		t.Fatalf("expected OpenGroupChangeStream to invoke leader ReadIndex barrier, got %d calls", readIndexCalls.Load())
+	}
+}
