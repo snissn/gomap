@@ -2127,6 +2127,9 @@ func inferCTASExprType(
 		switch n.Op {
 		case query.OpNot, query.OpIsNull, query.OpIsNotNull, query.OpExists:
 			return "BOOL"
+		case query.OpBitNot:
+			_ = inferCTASExprType(ctx, mgr, n.Child, sourceTypes, params, cteSchemas, seenViews, errOut)
+			return "BIGINT"
 		case query.OpNeg:
 			t := inferCTASExprType(ctx, mgr, n.Child, sourceTypes, params, cteSchemas, seenViews, errOut)
 			if t == "BIGINT" || t == "UBIGINT" {
@@ -2134,18 +2137,38 @@ func inferCTASExprType(
 			}
 			return t
 		default:
-			return ""
+			_ = inferCTASExprType(ctx, mgr, n.Child, sourceTypes, params, cteSchemas, seenViews, errOut)
+			return ctasTypeMixed
 		}
 	case *BinaryExpr:
 		switch n.Op {
-		case query.OpEq, query.OpNeq, query.OpLt, query.OpLte, query.OpGt, query.OpGte, query.OpAnd, query.OpOr:
+		case query.OpEq, query.OpNeq, query.OpLt, query.OpLte, query.OpGt, query.OpGte,
+			query.OpIsDistinctFrom, query.OpIsNotDistinctFrom,
+			query.OpAnd, query.OpOr,
+			query.OpRegexMatch, query.OpRegexIMatch, query.OpRegexNotMatch, query.OpRegexNotIMatch:
 			return "BOOL"
-		case query.OpDiv:
+		case query.OpDiv, query.OpPow:
+			_ = inferCTASExprType(ctx, mgr, n.Left, sourceTypes, params, cteSchemas, seenViews, errOut)
+			_ = inferCTASExprType(ctx, mgr, n.Right, sourceTypes, params, cteSchemas, seenViews, errOut)
 			return "DOUBLE"
+		case query.OpBitAnd, query.OpBitOr, query.OpBitXor, query.OpBitShiftLeft, query.OpBitShiftRight:
+			_ = inferCTASExprType(ctx, mgr, n.Left, sourceTypes, params, cteSchemas, seenViews, errOut)
+			_ = inferCTASExprType(ctx, mgr, n.Right, sourceTypes, params, cteSchemas, seenViews, errOut)
+			return "BIGINT"
+		case query.OpConcat:
+			lt := inferCTASExprType(ctx, mgr, n.Left, sourceTypes, params, cteSchemas, seenViews, errOut)
+			rt := inferCTASExprType(ctx, mgr, n.Right, sourceTypes, params, cteSchemas, seenViews, errOut)
+			if lt == ctasTypeByteaArray || rt == ctasTypeByteaArray {
+				return ctasTypeByteaArray
+			}
+			if lt == "JSON" || rt == "JSON" || lt == ctasTypeMixed || rt == ctasTypeMixed {
+				return ctasTypeMixed
+			}
+			return "TEXT"
 		case query.OpAdd, query.OpSub, query.OpMul, query.OpMod:
 			lt := inferCTASExprType(ctx, mgr, n.Left, sourceTypes, params, cteSchemas, seenViews, errOut)
 			rt := inferCTASExprType(ctx, mgr, n.Right, sourceTypes, params, cteSchemas, seenViews, errOut)
-			if lt == ctasTypeMixed || rt == ctasTypeMixed {
+			if lt == ctasTypeMixed || rt == ctasTypeMixed || lt == ctasTypeByteaArray || rt == ctasTypeByteaArray {
 				return ctasTypeMixed
 			}
 			if lt == "DOUBLE" || rt == "DOUBLE" {
@@ -2166,9 +2189,11 @@ func inferCTASExprType(
 			if lt == "BIGINT" || rt == "BIGINT" || lt == "UBIGINT" || rt == "UBIGINT" {
 				return ctasTypeMixed
 			}
-			return ""
+			return ctasTypeMixed
 		default:
-			return ""
+			_ = inferCTASExprType(ctx, mgr, n.Left, sourceTypes, params, cteSchemas, seenViews, errOut)
+			_ = inferCTASExprType(ctx, mgr, n.Right, sourceTypes, params, cteSchemas, seenViews, errOut)
+			return ctasTypeMixed
 		}
 	case *InExpr, *BetweenExpr, *LikeExpr, *ExistsExpr, *InSubqueryExpr:
 		return "BOOL"
@@ -2358,9 +2383,12 @@ func inferCTASExprType(
 		}
 		return unifyCTASBranchTypes(branchTypes)
 	case *JSONPathExpr:
-		_ = inferCTASExprType(ctx, mgr, n.Target, sourceTypes, params, cteSchemas, seenViews, errOut)
+		targetType := inferCTASExprType(ctx, mgr, n.Target, sourceTypes, params, cteSchemas, seenViews, errOut)
 		if n.AsText {
 			return "TEXT"
+		}
+		if targetType == ctasTypeByteaArray || sourceTypes[ctasBSONSourceKey] != "" {
+			return ctasTypeByteaArray
 		}
 		return ctasTypeMixed
 	case *SubqueryExpr:
@@ -2577,7 +2605,9 @@ func inferCTASArrayElemTypeAtDepth(
 		}
 		return unifyCTASBranchTypes(branchTypes)
 	default:
-		_ = inferCTASExprType(ctx, mgr, target, sourceTypes, params, cteSchemas, seenViews, errOut)
+		if targetType := inferCTASExprType(ctx, mgr, target, sourceTypes, params, cteSchemas, seenViews, errOut); targetType == ctasTypeByteaArray {
+			return ctasTypeByteaArray
+		}
 		return ctasTypeMixed
 	}
 }

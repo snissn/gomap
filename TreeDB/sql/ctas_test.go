@@ -1356,4 +1356,53 @@ func TestCreateTableAsSelect(t *testing.T) {
 			t.Fatalf("mix_bytea_cp n = %T(%v), want []byte(deadbeef)", got, got)
 		}
 	})
+
+	t.Run("round27_codex_regressions", func(t *testing.T) {
+		// 4824729440: bitwise & and power ^ infer numeric types in WITH NO DATA CTAS.
+		if _, err := db.Exec(`CREATE TABLE bit_and_cp AS SELECT 1 & 1 AS b, COALESCE(9007199254740993 & 9007199254740993, 1.5) AS c, 2 ^ 3 AS p WITH NO DATA`); err != nil {
+			t.Fatalf("CTAS bitwise/pow WITH NO DATA: %v", err)
+		}
+		if _, err := db.Exec(`INSERT INTO bit_and_cp SELECT 1 & 1, COALESCE(9007199254740993 & 9007199254740993, 1.5), 2 ^ 3`); err != nil {
+			t.Fatalf("INSERT bitwise/pow: %v", err)
+		}
+		var b int64
+		var c string
+		var p float64
+		if err := db.QueryRow(`SELECT b, c, p FROM bit_and_cp`).Scan(&b, &c, &p); err != nil {
+			t.Fatalf("SELECT bit_and_cp: %v", err)
+		}
+		if b != 1 || c != "9007199254740993" || p != 8 {
+			t.Fatalf("bit_and_cp = (%d, %q, %v), want (1, \"9007199254740993\", 8)", b, c, p)
+		}
+
+		// 4824729448: native JSON-path -> over BSON source preserves BSON binary values.
+		if _, err := db.Exec(`CREATE TABLE bson_jpath_src ENGINE = document WITH (document_format = 'bson')`); err != nil {
+			t.Fatalf("CREATE TABLE bson_jpath_src: %v", err)
+		}
+		rawDoc, err := bson.Marshal(bson.M{
+			"payload": bson.M{
+				"bin": []byte{0xde, 0xad, 0xbe, 0xef},
+			},
+		})
+		if err != nil {
+			t.Fatalf("bson.Marshal: %v", err)
+		}
+		if _, err := db.Exec(`INSERT INTO bson_jpath_src (_id, _doc) VALUES ('j1', $1)`, rawDoc); err != nil {
+			t.Fatalf("INSERT bson_jpath_src: %v", err)
+		}
+		if _, err := db.Exec(`CREATE TABLE bson_jpath_cp AS SELECT payload->'bin' AS n FROM bson_jpath_src WITH NO DATA`); err != nil {
+			t.Fatalf("CTAS payload->'bin' WITH NO DATA: %v", err)
+		}
+		if _, err := db.Exec(`INSERT INTO bson_jpath_cp SELECT payload->'bin' FROM bson_jpath_src`); err != nil {
+			t.Fatalf("INSERT payload->'bin': %v", err)
+		}
+		var binVal any
+		if err := db.QueryRow(`SELECT n FROM bson_jpath_cp`).Scan(&binVal); err != nil {
+			t.Fatalf("SELECT n FROM bson_jpath_cp: %v", err)
+		}
+		binBytes, ok := binVal.([]byte)
+		if !ok || !bytes.Equal(binBytes, []byte{0xde, 0xad, 0xbe, 0xef}) {
+			t.Fatalf("bson_jpath_cp n = %T(%v), want []byte(deadbeef)", binVal, binVal)
+		}
+	})
 }
