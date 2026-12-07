@@ -2935,8 +2935,21 @@ func (ec *extendedExecCtx) resolveExistsSubquery(ex *ExistsExpr, outer *outerSco
 				return nil, err
 			}
 		}
+		validateJoinSource := func(j *JoinClause) error {
+			if j.Subquery != nil {
+				_, err := ec.evalSelect(j.Subquery, outer)
+				return err
+			}
+			_, err := ec.loadTableSource(j.Table, j.Alias)
+			return err
+		}
 		if sub.Join != nil {
-			if _, err := ec.loadTableSource(sub.Join.Table, sub.Join.Alias); err != nil {
+			if err := validateJoinSource(sub.Join); err != nil {
+				return nil, err
+			}
+		}
+		for _, ej := range sub.ExtraJoins {
+			if err := validateJoinSource(ej); err != nil {
 				return nil, err
 			}
 		}

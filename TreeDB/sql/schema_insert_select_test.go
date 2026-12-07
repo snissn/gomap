@@ -790,3 +790,90 @@ func TestSchemaQualifiedDMLImplicitBareQualifier(t *testing.T) {
 		t.Fatalf("Commit: %v", err)
 	}
 }
+
+func TestCompiledJoinForeignProjectionSchemaQualified(t *testing.T) {
+	db := openSchemaInsSelTestDB(t)
+
+	if _, err := db.Exec(`CREATE TABLE s.ja (id INT PRIMARY KEY)`); err != nil {
+		t.Fatalf("CREATE s.ja: %v", err)
+	}
+	if _, err := db.Exec(`CREATE TABLE s.jb (id INT PRIMARY KEY, val TEXT)`); err != nil {
+		t.Fatalf("CREATE s.jb: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO s.ja VALUES (10)`); err != nil {
+		t.Fatalf("INSERT s.ja: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO s.jb VALUES (10, 'hello')`); err != nil {
+		t.Fatalf("INSERT s.jb: %v", err)
+	}
+
+	var got int
+	if err := db.QueryRow(`SELECT jb.id + LENGTH(s.jb.val) FROM s.ja JOIN s.jb ON ja.id = jb.id`).Scan(&got); err != nil {
+		t.Fatalf("SELECT jb.id + LENGTH(s.jb.val): %v", err)
+	}
+	if got != 15 {
+		t.Fatalf("got %d, want 15", got)
+	}
+}
+
+func TestCompiledJoinOnPublicQualifiedOperands(t *testing.T) {
+	db := openSchemaInsSelTestDB(t)
+
+	if _, err := db.Exec(`CREATE TABLE public.pja (id INT PRIMARY KEY)`); err != nil {
+		t.Fatalf("CREATE public.pja: %v", err)
+	}
+	if _, err := db.Exec(`CREATE TABLE public.pjb (id INT PRIMARY KEY, val TEXT)`); err != nil {
+		t.Fatalf("CREATE public.pjb: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO public.pja VALUES (1)`); err != nil {
+		t.Fatalf("INSERT public.pja: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO public.pjb VALUES (1, 'ok')`); err != nil {
+		t.Fatalf("INSERT public.pjb: %v", err)
+	}
+
+	var val string
+	if err := db.QueryRow(`SELECT pjb.val FROM public.pja JOIN public.pjb ON public.pja.id = public.pjb.id`).Scan(&val); err != nil {
+		t.Fatalf("JOIN ON public-qualified operands: %v", err)
+	}
+	if val != "ok" {
+		t.Fatalf("got %q, want ok", val)
+	}
+}
+
+func TestExistsAggregateFastPathDerivedCrossJoin(t *testing.T) {
+	db := openSchemaInsSelTestDB(t)
+
+	if _, err := db.Exec(`CREATE TABLE ex_a (id INT PRIMARY KEY)`); err != nil {
+		t.Fatalf("CREATE ex_a: %v", err)
+	}
+	if _, err := db.Exec(`CREATE TABLE ex_b (id INT PRIMARY KEY)`); err != nil {
+		t.Fatalf("CREATE ex_b: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO ex_a VALUES (1), (2)`); err != nil {
+		t.Fatalf("INSERT ex_a: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO ex_b VALUES (1)`); err != nil {
+		t.Fatalf("INSERT ex_b: %v", err)
+	}
+
+	rows, err := db.Query(`SELECT ex_a.id FROM ex_a WHERE EXISTS (SELECT COUNT(*) FROM ex_b, (SELECT 1 AS y) c WHERE ex_b.id = ex_a.id) ORDER BY ex_a.id`)
+	if err != nil {
+		t.Fatalf("EXISTS aggregate fast path with derived cross-join: %v", err)
+	}
+	defer rows.Close()
+	var ids []int
+	for rows.Next() {
+		var id int
+		if err := rows.Scan(&id); err != nil {
+			t.Fatalf("Scan: %v", err)
+		}
+		ids = append(ids, id)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("rows.Err: %v", err)
+	}
+	if len(ids) != 2 || ids[0] != 1 || ids[1] != 2 {
+		t.Fatalf("got ids %v, want [1 2]", ids)
+	}
+}
